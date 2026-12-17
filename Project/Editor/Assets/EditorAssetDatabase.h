@@ -224,6 +224,11 @@ struct AssetPreimportRequest
     bool forceRebuildAll = false;
 };
 
+/// @brief Checks whether the import scheduler can compile an asset at this path.
+/// @param assetPath Project asset path, including the source filename.
+/// @return True if a registered shared importer accepts the source.
+bool IsPreimportableAsset(const std::string& assetPath);
+
 class AssetPreimportScheduler
 {
 public:

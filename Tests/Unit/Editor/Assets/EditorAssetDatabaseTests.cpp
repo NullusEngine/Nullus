@@ -3490,6 +3490,36 @@ TEST(EditorAssetDatabaseTests, StartupPreimportCacheHitAvoidsRecursiveSourceEnum
 #endif
 }
 
+TEST(EditorAssetDatabaseTests, StartupIndexReimportsEditedSceneAndReusesItsNewArtifact)
+{
+    using namespace NLS::Editor;
+    const auto root = MakeEditorAssetTestRoot();
+    const auto scenePath = root / "Assets/Scenes/Room.scene";
+    const auto fixture = std::filesystem::path(NLS_ROOT_DIR) / "Tests/Fixtures/ObjectGraph/simple_scene.objectgraph.json";
+    auto sceneText = ReadText(fixture);
+    WriteText(scenePath, sceneText);
+    PrepareStandardPbrFreshnessOnlyDependency(root);
+    StartupAssetPreimportOptions options;
+    options.projectRoot = root;
+    options.maxPreparedPrefabCachePreflightCount = 0u;
+    const auto first = RunBlockingStartupAssetPreimport(options);
+    ASSERT_TRUE(first.succeeded) << JoinDiagnosticSummaries(first.diagnostics);
+    ASSERT_EQ(first.importedAssetCount, 1u);
+    ASSERT_TRUE(RunBlockingStartupAssetPreimport(options).usedCache);
+
+    const auto name = sceneText.find("Main Scene");
+    ASSERT_NE(name, std::string::npos);
+    sceneText.replace(name, 10u, "Edited Scene");
+    WriteText(scenePath, sceneText);
+    const auto edited = RunBlockingStartupAssetPreimport(options);
+    ASSERT_TRUE(edited.succeeded) << JoinDiagnosticSummaries(edited.diagnostics);
+    EXPECT_EQ(edited.plannedAssetCount, 1u);
+    EXPECT_EQ(edited.importedAssetCount, 1u);
+    EXPECT_TRUE(AssetDatabase::IsArtifactManifestCurrentForAssetPath("Assets/Scenes/Room.scene", false, MakeProjectEditorAssetRoots(root)));
+    EXPECT_TRUE(RunBlockingStartupAssetPreimport(options).usedCache);
+    std::filesystem::remove_all(root);
+}
+
 TEST(EditorAssetDatabaseTests, StartupPreimportNegativeCacheSkipsUnchangedFailedSource)
 {
 #if defined(NLS_ENABLE_TEST_HOOKS)

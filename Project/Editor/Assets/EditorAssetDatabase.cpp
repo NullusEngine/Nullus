@@ -286,16 +286,16 @@ std::vector<AssetRefreshRequest> AssetRefreshScheduler::ConsumeRefreshRequests()
     return requests;
 }
 
+bool IsPreimportableAsset(const std::string& assetPath)
+{
+    return NLS::Cook::AssetCompiler::IsSupportedAssetType(NLS::Core::InferAssetTypeId(assetPath), assetPath);
+}
+
 namespace
 {
 std::string DefaultGeneratedPrefabSubAssetKey(const std::string& assetPath)
 {
     return "prefab:" + std::filesystem::path(assetPath).stem().generic_string();
-}
-
-bool IsPreimportableAsset(const std::string& assetPath)
-{
-    return NLS::Cook::AssetCompiler::IsSupportedAssetType(NLS::Core::InferAssetTypeId(assetPath), assetPath);
 }
 
 void SortPreimportableAssetPaths(std::vector<std::string>& assets)

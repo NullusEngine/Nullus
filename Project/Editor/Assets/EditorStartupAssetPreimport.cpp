@@ -52,8 +52,8 @@ namespace NLS::Editor
 namespace
 {
 constexpr const char* kProjectStandardPbrShaderPath = "Assets/Engine/Shaders/ShaderLab/StandardPBR.shader";
-// Older indexes could certify an owner after only its build inputs were republished.
-constexpr const char* kStartupAssetPreimportStampVersion = "12";
+// Indexes built from a fixed asset list omitted registered importers such as scenes.
+constexpr const char* kStartupAssetPreimportStampVersion = "13";
 constexpr const char* kStartupAssetPreimportStampPath = "Library/Editor/StartupAssetPreimport.stamp";
 constexpr std::array<uint8_t, 8u> kStartupAssetPreimportBinaryMagic {
     'N', 'L', 'S', 'S', 'P', 'I', 'D', 'X'};
@@ -669,35 +669,6 @@ std::filesystem::path GetStartupAssetPreimportStampPath(const std::filesystem::p
     return NLS::Core::NormalizeAssetPath(projectRoot) / kStartupAssetPreimportStampPath;
 }
 
-const std::array<NLS::Core::AssetType, 12u>& StartupPreimportAssetTypes()
-{
-    // UI documents, styles and localization tables are ordinary project assets
-    // with importers of their own. Leaving them out of this list meant a .ui file
-    // received its .meta but never an artifact manifest, so the Inspector object
-    // picker had no candidates and the runtime had nothing to load.
-    static constexpr std::array<NLS::Core::AssetType, 12u> kStartupPreimportAssetTypes = {
-        NLS::Core::AssetType::ModelScene,
-        NLS::Core::AssetType::Prefab,
-        NLS::Core::AssetType::Material,
-        NLS::Core::AssetType::Texture,
-        NLS::Core::AssetType::Shader,
-        NLS::Core::AssetType::VisualTreeAsset,
-        NLS::Core::AssetType::UIStyleSheet,
-        NLS::Core::AssetType::LocalizationTable,
-        NLS::Core::AssetType::AnimationClip,
-        NLS::Core::AssetType::BlendSpace,
-        NLS::Core::AssetType::BoneMask,
-        NLS::Core::AssetType::AnimationGraph
-    };
-    return kStartupPreimportAssetTypes;
-}
-
-bool IsStartupPreimportAssetType(const NLS::Core::AssetType assetType)
-{
-    const auto& assetTypes = StartupPreimportAssetTypes();
-    return std::find(assetTypes.begin(), assetTypes.end(), assetType) != assetTypes.end();
-}
-
 std::string StartupCompilerRevisions(NLS::Core::AssetType type, const std::filesystem::path& path)
 {
     const auto* descriptor = NLS::Core::FindAssetTypeDescriptor(type);
@@ -804,7 +775,7 @@ bool IsStartupPreimportSourcePath(const std::filesystem::path& editorAssetPath)
     {
         normalized.resize(normalized.size() - kMetaSuffix.size());
     }
-    return IsStartupPreimportAssetType(NLS::Core::InferAssetType(normalized));
+    return IsPreimportableAsset(normalized);
 }
 
 bool IsStartupMetaPath(const std::string& assetPath)
@@ -854,7 +825,7 @@ std::vector<std::string> BuildStartupPreimportCandidateAssetPaths(
         auto normalizedChangedPath = NormalizeEditorAssetPath(changedPath);
         if (IsStartupMetaPath(normalizedChangedPath))
             normalizedChangedPath.resize(normalizedChangedPath.size() - 5u);
-        if (IsStartupPreimportAssetType(NLS::Core::InferAssetType(normalizedChangedPath)))
+        if (IsPreimportableAsset(normalizedChangedPath))
             candidates.push_back(normalizedChangedPath);
 
         if (!includeDependencyOwners)
@@ -873,8 +844,7 @@ std::vector<std::string> BuildStartupPreimportCandidateAssetPaths(
             candidates.end(),
             [](const std::string& assetPath)
             {
-                return assetPath.empty() ||
-                    !IsStartupPreimportAssetType(NLS::Core::InferAssetType(assetPath));
+                return assetPath.empty() || !IsPreimportableAsset(assetPath);
             }),
         candidates.end());
     std::sort(candidates.begin(), candidates.end());
@@ -893,7 +863,7 @@ std::vector<std::filesystem::path> ResolveStartupChangedSourceAssetPaths(
         auto normalizedChangedPath = NormalizeEditorAssetPath(changedPath);
         if (IsStartupMetaPath(normalizedChangedPath))
             normalizedChangedPath.resize(normalizedChangedPath.size() - 5u);
-        if (!IsStartupPreimportAssetType(NLS::Core::InferAssetType(normalizedChangedPath)))
+        if (!IsPreimportableAsset(normalizedChangedPath))
             continue;
 
         std::filesystem::path fallbackPath;
@@ -1554,7 +1524,7 @@ std::optional<std::vector<std::string>> StaleStartupBuildInputOwners(const std::
         if (visited.contains(record.sourceAssetId) || record.sourcePath.empty())
             continue;
         const auto type = NLS::Core::InferAssetType(record.sourcePath);
-        if (!IsStartupPreimportAssetType(type) || record.targetPlatform != NLS::Core::ResolveArtifactTargetPlatform(type))
+        if (!IsPreimportableAsset(record.sourcePath) || record.targetPlatform != NLS::Core::ResolveArtifactTargetPlatform(type))
             continue;
         visited.insert(record.sourceAssetId);
         const auto manifest = catalog.BuildManifestForSource(record.sourceAssetId, record.targetPlatform);
@@ -1634,7 +1604,7 @@ std::optional<StartupAssetPreimportIndex> BuildStartupAssetPreimportIndex(
     for (const auto& source : index.sources)
     {
         const auto assetPath = ToStartupEditorAssetPath(source);
-        if (!IsStartupPreimportAssetType(NLS::Core::InferAssetType(assetPath)))
+        if (!IsPreimportableAsset(assetPath))
             continue;
         if (NLS::Editor::AssetDatabase::AssetPathToGUID(assetPath, databaseRoots).empty())
             continue;
@@ -2912,7 +2882,7 @@ StartupAssetPreimportCacheAnalysis AnalyzeStartupAssetPreimportCache(
             for (const auto& source : currentSources)
             {
                 const auto editorAssetPath = ToStartupEditorAssetPath(source);
-                if (IsStartupPreimportAssetType(NLS::Core::InferAssetType(editorAssetPath)))
+                if (IsPreimportableAsset(editorAssetPath))
                     analysis.candidatePreimportAssetPaths.push_back(editorAssetPath);
             }
         }
@@ -3550,8 +3520,7 @@ StartupAssetPreimportResult RunBlockingStartupAssetPreimport(
         else
         {
             NLS_LOG_INFO(
-                "[StartupAssetPreimport] Cached successful assets; failed sources will be retried next launch: " +
-                std::to_string(failedSourcePaths.size()));
+                "[StartupAssetPreimport] Cached successful assets. Unchanged failed sources: " + std::to_string(failedSourcePaths.size()));
         }
     }
     result.hadRunningJobsAfterCompletion = tracker.HasRunningJobs();

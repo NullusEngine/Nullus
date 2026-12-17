@@ -2788,6 +2788,12 @@ TEST(AssetThumbnailBehaviorTests, PrefabSceneAssemblyContinuationDoesNotInterlea
 
     ASSERT_EQ(service.GetThumbnail(secondRequest).status, AssetThumbnailServiceStatus::Pending);
     ASSERT_TRUE(service.HasQueuedReadyResidentThumbnail());
+#if defined(NLS_ENABLE_TEST_HOOKS)
+    service.SetGpuPreviewResourceRequestStartAgeForTesting(secondRequest, std::chrono::seconds(121));
+    EXPECT_EQ(service.GetThumbnail(secondRequest).status, AssetThumbnailServiceStatus::Pending);
+    service.MaintainPendingThumbnailRequests();
+    EXPECT_EQ(service.GetThumbnail(secondRequest).status, AssetThumbnailServiceStatus::Pending);
+#endif
     ASSERT_TRUE(service.GenerateNextThumbnail(renderer, true).has_value());
     ASSERT_EQ(renderer.renderedSubAssetKeys.size(), 2u);
     EXPECT_EQ(renderer.renderedSubAssetKeys[1], firstRequest.subAssetKey)

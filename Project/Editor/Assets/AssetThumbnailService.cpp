@@ -2707,6 +2707,12 @@ bool IsCompleteResidentThumbnailRequest(const AssetThumbnailRequest& request)
     return state.has_value() && state->complete;
 }
 
+bool WaitsForPrefabPreviewAdmission(const AssetThumbnailRequest& request)
+{
+    // Promotion can register an owner before the previous model releases the preview scene.
+    return request.importedPrefabThumbnailContinuation || (request.kind == AssetThumbnailKind::PrefabPreview && request.residentPreviewRevision != 0u && !request.residentPreviewPartial);
+}
+
 uint32_t ThumbnailRequestPriorityRank(const ThumbnailRequestPriority priority)
 {
     switch (priority)
@@ -7656,9 +7662,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
         // an invalidated map iterator.
         const auto deferral = m_gpuPreviewResourcePendingDeferralsByCacheKey.find(requestedCacheKey);
         const auto requestStart = m_gpuPreviewResourceRequestStartedAtByCacheKey.find(requestedCacheKey);
-        const bool waitingForImportedContinuationAdmission =
-            request.importedPrefabThumbnailContinuation &&
-            deferral == m_gpuPreviewResourcePendingDeferralsByCacheKey.end();
+        const bool waitingForAdmission = deferral == m_gpuPreviewResourcePendingDeferralsByCacheKey.end() && WaitsForPrefabPreviewAdmission(request);
         if (deferral != m_gpuPreviewResourcePendingDeferralsByCacheKey.end() &&
             deferral->second.resourceWorkActive)
         {
@@ -7675,11 +7679,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
         {
             resourceDeadlineStart = requestStart->second;
         }
-        const bool resourceTimedOut =
-            !sceneLoadDeadlineSuspended &&
-            !waitingForImportedContinuationAdmission &&
-            resourceDeadlineStart.time_since_epoch().count() != 0 &&
-            now - resourceDeadlineStart >= kGpuPreviewResourcePendingTimeout;
+        const bool resourceTimedOut = !sceneLoadDeadlineSuspended && !waitingForAdmission && resourceDeadlineStart.time_since_epoch().count() != 0 && now - resourceDeadlineStart >= kGpuPreviewResourcePendingTimeout;
         if (resourceTimedOut)
         {
             const auto timeoutEvaluation = EvaluateAssetThumbnailCache(
@@ -11133,13 +11133,7 @@ void AssetThumbnailService::ExpireStalledGpuPreviewResourceContinuations()
         }
 
         const auto deferral = m_gpuPreviewResourcePendingDeferralsByCacheKey.find(cacheKey);
-        // Imported Prefabs are serialized by asset. A later import can already
-        // have a stable request timer through its resident snapshot while it is
-        // still waiting for the preceding import to release the renderer lane.
-        // Its resource stall window begins only after its first resource pump.
-        if (deadlineRequest != nullptr &&
-            deadlineRequest->importedPrefabThumbnailContinuation &&
-            deferral == m_gpuPreviewResourcePendingDeferralsByCacheKey.end())
+        if (deadlineRequest != nullptr && deferral == m_gpuPreviewResourcePendingDeferralsByCacheKey.end() && WaitsForPrefabPreviewAdmission(*deadlineRequest))
         {
             continue;
         }

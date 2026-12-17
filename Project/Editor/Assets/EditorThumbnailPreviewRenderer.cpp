@@ -5,6 +5,7 @@
 #include "Assets/AssetThumbnailService.h"
 #include "Assets/AssetThumbnailPreviewCamera.h"
 #include "Assets/AssetDatabase.h"
+#include "Assets/AssetMeta.h"
 #include "Assets/ArtifactDatabasePatch.h"
 #include "Assets/ArtifactManifest.h"
 #include "Assets/EditorAssetDragDropBridge.h"
@@ -2269,10 +2270,10 @@ struct PreparedPrefabPreview
 
 bool ShouldDeferLargePrefabPreviewUntilResident(
     const size_t drawItemCount,
-    const bool residentSnapshotUsed)
+    const bool residentSnapshotUsed,
+    const NLS::Core::AssetType sourceType)
 {
-    return !residentSnapshotUsed &&
-        drawItemCount > kMaxColdGpuPreviewPrefabDrawItems;
+    return !residentSnapshotUsed && sourceType != NLS::Core::AssetType::ModelScene && drawItemCount > kMaxColdGpuPreviewPrefabDrawItems;
 }
 
 bool IsResidentSnapshotRegistrationPendingDiagnostic(const std::string& diagnostic)
@@ -2590,6 +2591,7 @@ PreparedPrefabPreview PreparePrefabPreviewInBackground(const AssetThumbnailReque
         }
     }
 
+    const auto sourceType = NLS::Core::InferAssetType(request.sourceAssetPath);
     std::optional<NLS::Engine::PrefabArtifact> prefab;
     if (!residentSnapshotUsed)
     {
@@ -2605,9 +2607,7 @@ PreparedPrefabPreview PreparePrefabPreviewInBackground(const AssetThumbnailReque
         loadRequest.source.sourceAssetPath = request.sourceAssetPath;
         loadRequest.source.prefabSubAssetKey = request.subAssetKey;
         loadRequest.source.sourceAssetId = request.assetId;
-        loadRequest.source.assetType = request.generatedSubAsset
-            ? NLS::Core::AssetType::ModelScene
-            : NLS::Core::AssetType::Prefab;
+        loadRequest.source.assetType = sourceType;
         loadRequest.loadMode = UnifiedPrefabLoadMode::Prewarm;
         loadRequest.ownerKind = UnifiedPrefabOwnerKind::AsyncJob;
         loadRequest.ownerScopeId = request.sourceAssetPath + "|" + request.subAssetKey;
@@ -2660,7 +2660,8 @@ PreparedPrefabPreview PreparePrefabPreviewInBackground(const AssetThumbnailReque
         {
             prepared.awaitResidentLoad = ShouldDeferLargePrefabPreviewUntilResident(
                 prepared.snapshot.drawItems.size(),
-                prepared.residentSnapshotUsed);
+                prepared.residentSnapshotUsed,
+                sourceType);
             if (prepared.awaitResidentLoad)
             {
                 recordPrepareCheckpoint(
@@ -2887,6 +2888,13 @@ struct PreviewCameraPlacement
     float farPlane = 0.0f;
 };
 
+PreviewCameraPlacement BuildMaterialPreviewCameraPlacement(const Render::Bounds& bounds)
+{
+    const auto diameter = (std::max)({bounds.size.x, bounds.size.y, bounds.size.z, 0.0001f});
+    const auto distance = diameter * MaterialDistanceInDiameters;
+    return {bounds.center, {0.0f, 0.0f, 1.0f}, distance, distance - diameter, distance + diameter};
+}
+
 PreviewCameraPlacement BuildMeshPreviewCameraPlacement(const Bounds& bounds)
 {
     const auto radius = ((bounds.max - bounds.min) * 0.5f).Length();
@@ -3073,6 +3081,13 @@ EditorThumbnailPreviewCameraDebugInfo BuildPrefabPreviewCameraDebugInfoForTestin
     return BuildCameraDebugInfoForTesting(BuildPrefabPreviewCameraPlacement(bounds));
 }
 
+EditorThumbnailPreviewCameraDebugInfo BuildMaterialPreviewCameraDebugInfoForTesting(
+    const NLS::Maths::Vector3& center,
+    const NLS::Maths::Vector3& size)
+{
+    return BuildCameraDebugInfoForTesting(BuildMaterialPreviewCameraPlacement({center, size}));
+}
+
 EditorThumbnailPreviewCameraDebugInfo BuildMeshPreviewCameraDebugInfoForTesting(
     const NLS::Maths::Vector3& boundsMin,
     const NLS::Maths::Vector3& boundsMax)
@@ -3218,11 +3233,13 @@ bool ThumbnailPrefabPreparationUsesResidentSnapshotForTesting(
 
 bool ShouldDeferLargePrefabPreviewUntilResidentForTesting(
     const size_t drawItemCount,
-    const bool residentSnapshotUsed)
+    const bool residentSnapshotUsed,
+    const std::string& sourceAssetPath)
 {
     return ShouldDeferLargePrefabPreviewUntilResident(
         drawItemCount,
-        residentSnapshotUsed);
+        residentSnapshotUsed,
+        NLS::Core::InferAssetType(sourceAssetPath));
 }
 
 bool ShouldDeferPrefabPreviewForResourceReadinessForTesting(
@@ -3610,7 +3627,7 @@ public:
             *sphere,
             *m_materialPreviewMaterial,
             warmupRequest.enablePreviewProxyPool);
-        ConfigureMaterialCamera(result.width, result.height);
+        ConfigureCamera(AssetThumbnailKind::MaterialSphere, BuildMaterialPreviewCameraPlacement(sphere->GetBounds()), result.width, result.height);
         RenderCurrentPreviewScene(warmupRequest, result);
         if (result.diagnostic != "thumbnail-gpu-preview-readback-pending")
             ClearPreviewObjects(false);
@@ -6371,7 +6388,7 @@ private:
             return result;
         }
 
-        ConfigureMaterialCamera(result.width, result.height);
+        ConfigureCamera(AssetThumbnailKind::MaterialSphere, BuildMaterialPreviewCameraPlacement(sphere->GetBounds()), result.width, result.height);
         RenderCurrentPreviewScene(request, result);
         if (request.temporaryMaterialOverride != nullptr)
             result.persistenceDeferred = true;
@@ -8018,31 +8035,14 @@ private:
             return;
         auto* transform = owner->GetTransform();
         transform->SetLocalPosition(placement.center - placement.direction * placement.distance);
-        const auto rotation = Maths::Quaternion::LookAt(placement.direction, Maths::Vector3::Up);
+        const bool material = kind == AssetThumbnailKind::MaterialSphere;
+        const auto rotation = material ? Maths::Quaternion::Identity : Maths::Quaternion::LookAt(placement.direction, Maths::Vector3::Up);
         transform->SetLocalRotation(rotation);
         ConfigureLighting(kind, rotation);
-        m_camera->SetFov(FieldOfViewDegrees);
+        m_camera->SetFov(material ? MaterialFieldOfViewDegrees : FieldOfViewDegrees);
         m_camera->SetNear(placement.nearPlane);
         m_camera->SetFar(placement.farPlane);
         m_camera->GetCamera()->CacheMatrices(static_cast<uint16_t>(width), static_cast<uint16_t>(height));
-    }
-
-    void ConfigureMaterialCamera(const uint32_t width, const uint32_t height)
-    {
-        auto* owner = m_camera->gameobject();
-        if (owner == nullptr)
-            return;
-
-        auto* transform = owner->GetTransform();
-        transform->SetLocalPosition({0.0f, 0.0f, -MaterialDistance});
-        transform->SetLocalRotation(Maths::Quaternion::Identity);
-        ConfigureLighting(AssetThumbnailKind::MaterialSphere, Maths::Quaternion::Identity);
-        m_camera->SetFov(MaterialFieldOfViewDegrees);
-        m_camera->SetNear(0.1f);
-        m_camera->SetFar(10.0f);
-        m_camera->GetCamera()->CacheMatrices(
-            static_cast<uint16_t>(width),
-            static_cast<uint16_t>(height));
     }
 
     NLS::Render::Driver& m_driver;

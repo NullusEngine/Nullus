@@ -40,9 +40,8 @@ namespace NLS::Editor
 {
 struct PreviewRenderableSnapshot;
 
-// Cold Prefabs above this topology size wait for a resident scene package.
-// Keep the same boundary in the service so GPU validation failures cannot
-// reopen a large artifact through the CPU fallback path.
+// Large authored Prefabs wait for resident resources. Large imported models
+// can stream on the GPU, but must not fall back to CPU rasterization.
 inline constexpr size_t kMaxColdGpuPreviewPrefabDrawItems = 64u;
 
 struct EditorThumbnailPreviewResult
@@ -195,6 +194,14 @@ EditorThumbnailPreviewCameraDebugInfo BuildPrefabPreviewCameraDebugInfoForTestin
     const NLS::Maths::Vector3& boundsMin,
     const NLS::Maths::Vector3& boundsMax);
 
+/// @brief Evaluates the material camera for a sphere in mesh space.
+/// @param center Center of the sphere bounds.
+/// @param size Full extent of the mesh along each axis.
+/// @return Camera position and clipping distances in mesh space.
+EditorThumbnailPreviewCameraDebugInfo BuildMaterialPreviewCameraDebugInfoForTesting(
+    const NLS::Maths::Vector3& center,
+    const NLS::Maths::Vector3& size);
+
 /// @brief Evaluates the default mesh orbit.
 /// @param boundsMin Minimum mesh-space corner.
 /// @param boundsMax Maximum mesh-space corner.
@@ -258,9 +265,15 @@ bool ThumbnailPreviewSnapshotIsCompleteForGpuPrefabPreviewForTesting(
     const PreviewRenderableSnapshot& snapshot);
 bool ThumbnailPrefabPreparationUsesResidentSnapshotForTesting(
     const AssetThumbnailRequest& request);
+/// @brief Checks whether a cold preview must wait for scene resources.
+/// @param drawItemCount Number of draws in the complete preview snapshot.
+/// @param residentSnapshotUsed Whether a resident snapshot is available.
+/// @param sourceAssetPath Source path used to identify model importers.
+/// @return True when a resident scene is required.
 bool ShouldDeferLargePrefabPreviewUntilResidentForTesting(
     size_t drawItemCount,
-    bool residentSnapshotUsed);
+    bool residentSnapshotUsed,
+    const std::string& sourceAssetPath = {});
 bool ShouldDeferPrefabPreviewForResourceReadinessForTesting(
     size_t pendingMeshResourceCount,
     size_t pendingMaterialResourceCount,

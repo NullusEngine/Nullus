@@ -6316,10 +6316,16 @@ TEST(AssetThumbnailBehaviorTests, LargeUnloadedPrefabDefersUntilResident)
 {
     using namespace NLS::Editor;
 
-    constexpr size_t kSourceDrawItemCount = 405u;
-    EXPECT_TRUE(ShouldDeferLargePrefabPreviewUntilResidentForTesting(
-        kSourceDrawItemCount,
-        false));
+    EXPECT_TRUE(ShouldDeferLargePrefabPreviewUntilResidentForTesting(405u, false, "Assets/World.prefab"));
+}
+
+TEST(AssetThumbnailBehaviorTests, ImportedModelsCanBuildLargePreviewsWithoutAnOpenScene)
+{
+    using namespace NLS::Editor;
+
+    EXPECT_FALSE(ShouldDeferLargePrefabPreviewUntilResidentForTesting(507u, false, "Assets/Building.fbx"));
+    EXPECT_FALSE(ShouldDeferLargePrefabPreviewUntilResidentForTesting(507u, false, "Assets/Building.FBX"));
+    EXPECT_FALSE(ShouldDeferLargePrefabPreviewUntilResidentForTesting(450u, false, "Assets/Building.gltf"));
 }
 
 TEST(AssetThumbnailBehaviorTests, MeshManagerPumpAsyncLoadsForPathsLeavesUnrelatedThumbnailRequestsPending)

@@ -562,8 +562,8 @@ bool UsesPreviewBlit(const AssetThumbnailRequest& request)
     return (request.kind == AssetThumbnailKind::Texture && request.previewRendererVersion == kTextureBlitRendererVersion) || (request.kind == AssetThumbnailKind::AudioWaveform && request.previewRendererVersion == kAudioBlitRendererVersion);
 }
 constexpr const char* kMeshGpuThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v20";
-constexpr const char* kPrefabThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v38";
-constexpr const char* kPbrMaterialThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v18";
+constexpr const char* kPrefabThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v39";
+constexpr const char* kPbrMaterialThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v19";
 
 std::string FallbackIconForKind(const AssetThumbnailKind kind)
 {

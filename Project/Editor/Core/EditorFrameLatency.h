@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 	/**
 	 * Resource headroom for Scene View, Game View, UI and preview submissions.

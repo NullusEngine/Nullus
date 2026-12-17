@@ -1,8 +1,10 @@
 #include "Core/SceneViewCameraInteractionStateMachine.h"
 
-namespace NLS::Editor::Core
+#include <array>
+
+namespace NLS::Editor
 {
-static_assert(static_cast<int>(SceneViewCameraInteractionStateId::Count) == 5,
+static_assert(static_cast<int>(SceneViewCameraInteractionStateId::Count) == 6,
     "Update SceneViewCameraInteractionStateMachine transitions when adding camera interaction states.");
 
 namespace
@@ -115,6 +117,7 @@ SceneViewCameraInteractionTransition SceneViewCameraInteractionStateMachine::Eva
     case SceneViewCameraInteractionStateId::Neutral:
         break;
 
+    case SceneViewCameraInteractionStateId::Zoom:
     case SceneViewCameraInteractionStateId::Count:
         return MakeTransition(p_currentState, SceneViewCameraInteractionStateId::Neutral);
     }
@@ -141,10 +144,43 @@ SceneViewCameraInteractionTransition SceneViewCameraInteractionStateMachine::Eva
     return MakeTransition(p_currentState, SceneViewCameraInteractionStateId::Neutral);
 }
 
+SceneViewCameraInteractionStateId ResolveSceneViewNavigation(
+    SceneViewNavigationButton button, bool alt, bool viewTool, bool rotationLocked, bool orthographic)
+{
+    using State = SceneViewCameraInteractionStateId;
+    switch (button)
+    {
+    case SceneViewNavigationButton::Middle: return State::Pan;
+    case SceneViewNavigationButton::Left:
+        if (alt && !rotationLocked) return State::Orbit;
+        return alt || viewTool ? State::Pan : State::Neutral;
+    case SceneViewNavigationButton::Right:
+        if (alt) return State::Zoom;
+        return rotationLocked ? State::Pan : (orthographic ? State::Orbit : State::Fly);
+    }
+    return State::Neutral;
+}
+
+SceneViewCameraInteractionTransition SceneViewCameraInteractionStateMachine::EvaluateCapturedNavigation(
+    SceneViewCameraInteractionStateId current, SceneViewCameraInteractionStateId requested,
+    bool canStart, bool buttonHeld)
+{
+    using State = SceneViewCameraInteractionStateId;
+    using Cursor::ECursorShape;
+    if (IsNavigationState(current))
+        return buttonHeld ? MakeTransition(current, current) : MakeNavigationExitTransition(current, State::Neutral);
+    if (!canStart || !IsNavigationState(requested)) return MakeTransition(current, State::Neutral);
+    constexpr std::array shapes{ECursorShape::FPS_VIEW, ECursorShape::PAN_VIEW,
+        ECursorShape::ORBIT_VIEW, ECursorShape::ZOOM};
+    return MakeActiveEntryTransition(current, requested,
+        shapes[static_cast<size_t>(requested) - static_cast<size_t>(State::Fly)]);
+}
+
 bool SceneViewCameraInteractionStateMachine::IsNavigationState(const SceneViewCameraInteractionStateId p_state)
 {
     return p_state == SceneViewCameraInteractionStateId::Fly ||
         p_state == SceneViewCameraInteractionStateId::Pan ||
-        p_state == SceneViewCameraInteractionStateId::Orbit;
+        p_state == SceneViewCameraInteractionStateId::Orbit ||
+        p_state == SceneViewCameraInteractionStateId::Zoom;
 }
-} // namespace NLS::Editor::Core
+} // namespace NLS::Editor

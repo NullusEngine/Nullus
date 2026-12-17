@@ -13,7 +13,7 @@
 #include <string_view>
 #include <vector>
 
-namespace NLS::Base::Profiling
+namespace NLS::Base
 {
 enum class PerformanceStageDomain : uint8_t
 {

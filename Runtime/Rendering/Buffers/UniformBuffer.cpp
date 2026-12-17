@@ -6,7 +6,7 @@
 
 #include <cstring>
 
-namespace NLS::Render::Buffers
+namespace NLS::Render
 {
 namespace
 {
@@ -26,12 +26,12 @@ namespace
 		std::memcpy(shadowData.data() + offset, data, size);
 	}
 
-	std::shared_ptr<NLS::Render::RHI::RHIDevice> TryGetExplicitDevice()
+	std::shared_ptr<NLS::Render::RHIDevice> TryGetExplicitDevice()
 	{
-		auto* driver = NLS::Render::Context::TryGetLocatedDriver();
+		auto* driver = NLS::Render::TryGetLocatedDriver();
 		if (driver == nullptr)
 			return nullptr;
-		return NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(*driver);
+		return NLS::Render::DriverRendererAccess::GetExplicitDevice(*driver);
 	}
 }
 
@@ -47,7 +47,7 @@ ScopedUniformBufferSnapshotBatch::~ScopedUniformBufferSnapshotBatch()
 }
 
 ExplicitUniformBufferSnapshot ScopedUniformBufferSnapshotBatch::Allocate(
-    const std::shared_ptr<RHI::RHIDevice>& device,
+    const std::shared_ptr<RHIDevice>& device,
     const std::vector<uint8_t>& data,
     const std::string& debugName)
 {
@@ -59,10 +59,10 @@ ExplicitUniformBufferSnapshot ScopedUniformBufferSnapshotBatch::Allocate(
     bool createdBuffer = false;
     if (m_page == nullptr || allocationSize > kSnapshotPageSize - m_cursor)
     {
-        RHI::RHIBufferDesc desc;
+        RHIBufferDesc desc;
         desc.size = kSnapshotPageSize;
-        desc.usage = RHI::BufferUsageFlags::Uniform;
-        desc.memoryUsage = RHI::MemoryUsage::CPUToGPU;
+        desc.usage = BufferUsageFlags::Uniform;
+        desc.memoryUsage = MemoryUsage::CPUToGPU;
         desc.debugName = "ImmutableUniformSnapshotPage";
         m_page = device->CreateBuffer(desc);
         m_cursor = 0u;
@@ -74,7 +74,7 @@ ExplicitUniformBufferSnapshot ScopedUniformBufferSnapshotBatch::Allocate(
         }
     }
 
-    RHI::RHIBufferUploadDesc uploadDesc;
+    RHIBufferUploadDesc uploadDesc;
     uploadDesc.data = data.data();
     uploadDesc.dataSize = data.size();
     uploadDesc.destinationOffset = m_cursor;
@@ -95,17 +95,17 @@ UniformBuffer::UniformBuffer(
     size_t p_size,
     uint32_t p_bindingPoint,
     uint32_t p_offset,
-    Settings::EAccessSpecifier p_accessSpecifier)
+    EAccessSpecifier p_accessSpecifier)
 {
     (void)p_bindingPoint;
     (void)p_offset;
     (void)p_accessSpecifier;
     m_size = p_size;
     m_shadowData.resize(m_size, 0u);
-    NLS::Render::RHI::RHIBufferDesc desc;
+    NLS::Render::RHIBufferDesc desc;
     desc.size = p_size;
-    desc.usage = NLS::Render::RHI::BufferUsageFlags::Uniform;
-    desc.memoryUsage = NLS::Render::RHI::MemoryUsage::CPUToGPU;
+    desc.usage = NLS::Render::BufferUsageFlags::Uniform;
+    desc.memoryUsage = NLS::Render::MemoryUsage::CPUToGPU;
     desc.debugName = "UniformBuffer";
 
     auto device = TryGetExplicitDevice();
@@ -151,15 +151,15 @@ ExplicitUniformBufferSnapshot UniformBuffer::CreateExplicitSnapshot(const std::s
     return { std::move(buffer), 0u, createdBuffer };
 }
 
-std::shared_ptr<NLS::Render::RHI::RHIBuffer> UniformBuffer::CreateExplicitSnapshotBuffer(const std::string& debugName) const
+std::shared_ptr<NLS::Render::RHIBuffer> UniformBuffer::CreateExplicitSnapshotBuffer(const std::string& debugName) const
 {
     if (m_size == 0)
         return nullptr;
 
-    NLS::Render::RHI::RHIBufferDesc desc;
+    NLS::Render::RHIBufferDesc desc;
     desc.size = m_size;
-    desc.usage = NLS::Render::RHI::BufferUsageFlags::Uniform;
-    desc.memoryUsage = NLS::Render::RHI::MemoryUsage::CPUToGPU;
+    desc.usage = NLS::Render::BufferUsageFlags::Uniform;
+    desc.memoryUsage = NLS::Render::MemoryUsage::CPUToGPU;
     desc.debugName = debugName.empty() ? "UniformBufferSnapshot" : debugName;
 
     auto device = TryGetExplicitDevice();
@@ -168,7 +168,7 @@ std::shared_ptr<NLS::Render::RHI::RHIBuffer> UniformBuffer::CreateExplicitSnapsh
         if (m_shadowData.empty())
             return device->CreateBuffer(desc);
 
-        NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+        NLS::Render::RHIBufferUploadDesc uploadDesc;
         uploadDesc.data = m_shadowData.data();
         uploadDesc.dataSize = m_shadowData.size();
         uploadDesc.debugName = desc.debugName + "InitialUpload";

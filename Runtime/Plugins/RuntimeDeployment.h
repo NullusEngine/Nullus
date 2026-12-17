@@ -13,6 +13,7 @@ NLS_PLUGINS_API std::string HashPluginBuildApprovalInputs(const std::filesystem:
 // installRoot must be a fresh build staging directory, not a live install.
 NLS_PLUGINS_API bool StageRuntimePlugins(const std::filesystem::path& project,
     const std::filesystem::path& installRoot, const std::string& platform,
-    const std::string& architecture, std::string* error = nullptr,const std::string& configuration = {});
+    const std::string& architecture, std::string* error = nullptr,const std::string& configuration = {},
+    const std::filesystem::path& enginePlugins = {});
 NLS_PLUGINS_API int RunRuntimePluginSelfTest(const std::filesystem::path& installRoot,std::function<void(PluginManager&)> registerSources = {});
 }

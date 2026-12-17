@@ -1,4 +1,8 @@
 #include "ManagedScriptBuildService.h"
+#include "Core/Filesystem/FileSystem.h"
+#include "Core/Filesystem/FileSystemQuery.h"
+#include "Build/RepositoryDotnetInvocation.h"
+#include "Debug/Logger.h"
 #include "ManagedScriptProjectPaths.h"
 #include "Profiling/Profiler.h"
 
@@ -7,6 +11,8 @@
 #include <Json/json.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <atomic>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
@@ -24,7 +30,7 @@
 #include <sys/wait.h>
 #endif
 
-namespace NLS::Editor::Scripting
+namespace NLS::Editor
 {
 namespace
 {
@@ -62,7 +68,10 @@ std::string BuildSourceDigest(
         managedProjectRoot / "Managed" / "Nullus.EngineScripts" / "Scripts",
         managedProjectRoot / "Managed" / "Nullus.GameScripts" / "Scripts"})
     {
-        if (!std::filesystem::is_directory(directory, error))
+        // The error_code below is the ITERATOR's, and a conversion cannot leave it with a stale value from the
+        // previous iteration: the old is_directory wrote it on every pass, so an explicit clear keeps that property.
+        error.clear();
+        if (!NLS::Core::FilesystemQuery::IsDirectory(directory).value)
             continue;
         for (const auto& entry : std::filesystem::recursive_directory_iterator(directory, error))
         {
@@ -95,6 +104,144 @@ std::string BuildSourceDigest(
     std::ostringstream output;
     output << std::hex << std::setw(16) << std::setfill('0') << hash;
     return output.str();
+}
+
+// Bump when the meaning of a published revision changes (artifact set,
+// compiler invocation, or the digest itself) so stale stamps never match.
+constexpr std::string_view kManagedBuildFormatVersion = "2";
+
+// Stamps record the last successful build's input digest next to the
+// published artifacts. A matching digest plus a complete artifact set means
+// the compiler can be skipped entirely.
+constexpr std::string_view kManagedBuildStampFileName = "GameScripts.stamp";
+
+void AppendFileFingerprint(
+    std::string& combined,
+    const std::filesystem::path& projectRoot,
+    const std::filesystem::path& file)
+{
+    std::error_code error;
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(file).value)
+        return;
+    combined += file.lexically_relative(projectRoot).generic_string();
+    combined.push_back('\n');
+    combined += ReadText(file);
+    combined.push_back('\n');
+}
+
+void AppendDirectorySources(
+    std::string& combined,
+    const std::filesystem::path& projectRoot,
+    const std::filesystem::path& directory,
+    const std::string_view extension)
+{
+    std::error_code error;
+    if (!NLS::Core::FilesystemQuery::IsDirectory(directory).value)
+        return;
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(directory, error))
+    {
+        if (error)
+            break;
+        if (!entry.is_regular_file(error) ||
+            entry.path().extension().generic_string() != extension)
+        {
+            continue;
+        }
+        // Generated and intermediate outputs under obj/bin are not inputs; they
+        // are rewritten by the build and would make every digest self-invalidating.
+        bool isBuildOutput = false;
+        for (const auto& part : entry.path())
+        {
+            const auto name = part.generic_string();
+            if (name == "obj" || name == "bin")
+            {
+                isBuildOutput = true;
+                break;
+            }
+        }
+        if (!isBuildOutput)
+            files.push_back(entry.path());
+    }
+    std::sort(files.begin(), files.end());
+    for (const auto& file : files)
+        AppendFileFingerprint(combined, projectRoot, file);
+}
+
+// Lists the files whose content can change the compiled output. Paths are made
+// relative to the project root so the digest is stable across checkout roots.
+void AppendBuildInputs(
+    std::string& combined,
+    const std::filesystem::path& projectRoot,
+    const std::filesystem::path& managedProjectRoot,
+    const ManagedScriptBuildRequest& request)
+{
+    AppendDirectorySources(combined, projectRoot, projectRoot / "Assets", ".cs");
+    AppendDirectorySources(combined, projectRoot, managedProjectRoot / "Managed", ".cs");
+    AppendDirectorySources(combined, projectRoot, managedProjectRoot / "Managed", ".csproj");
+
+    // MSBuild imports Directory.Build.props/targets from each directory between
+    // the project file and the drive root, so probe every level that can apply.
+    for (const auto& directory : {projectRoot, managedProjectRoot, managedProjectRoot / "Managed"})
+    {
+        for (const auto* buildFile : {
+            "Directory.Build.props",
+            "Directory.Build.targets",
+            "global.json",
+            "NuGet.Config"})
+        {
+            AppendFileFingerprint(combined, projectRoot, directory / buildFile);
+        }
+    }
+
+    combined += "configuration\n";
+    combined += request.configuration;
+    combined.push_back('\n');
+    combined += "expectedSchemaHash\n";
+    combined += request.expectedSchemaHash;
+    combined.push_back('\n');
+    combined += "formatVersion\n";
+    combined += kManagedBuildFormatVersion;
+    combined.push_back('\n');
+
+    if (!request.scriptApiManifest.empty())
+    {
+        combined += "scriptApiManifest\n";
+        combined += ReadText(request.scriptApiManifest);
+        combined.push_back('\n');
+    }
+}
+
+std::string MakeDigest(std::string_view combined)
+{
+    const auto hash = NLS::Scripting::MakeScriptContentHash(combined);
+    std::ostringstream output;
+    output << std::hex << std::setw(16) << std::setfill('0') << hash;
+    return output.str();
+}
+
+// Published artifacts a reused build must still find on disk. GameScripts is
+// content-addressed, so its exact names are resolved from the stamp instead.
+bool HasRequiredPublishedArtifacts(
+    const std::filesystem::path& outputRoot,
+    const std::filesystem::path& assembly,
+    const std::filesystem::path& symbols,
+    const std::filesystem::path& deps,
+    const std::filesystem::path& runtimeConfig)
+{
+    for (const auto& path : {assembly, symbols, deps, runtimeConfig,
+             outputRoot / "EngineScripts.dll",
+             outputRoot / "EngineScripts.deps.json",
+             outputRoot / "EngineScripts.runtimeconfig.json",
+             outputRoot / "Nullus.Managed.dll",
+             outputRoot / "Nullus.Managed.deps.json",
+             outputRoot / "Nullus.Editor.dll",
+             outputRoot / "Nullus.Editor.deps.json"})
+    {
+        if (!NLS::Core::FilesystemQuery::IsRegularFile(path).value)
+            return false;
+    }
+    return true;
 }
 
 #if defined(_WIN32)
@@ -265,6 +412,31 @@ std::future<ManagedScriptBuildResult> ManagedScriptBuildService::Start(ManagedSc
         std::move(m_activeBuild));
 }
 
+std::filesystem::path ManagedScriptBuildService::ResolveOutputRoot(
+    const ManagedScriptBuildRequest& p_request)
+{
+    return p_request.outputRoot.empty()
+        ? p_request.projectRoot / "Library" / "ScriptBuild" / "Managed"
+        : p_request.outputRoot;
+}
+
+std::string ManagedScriptBuildService::ComputeBuildInputDigest(
+    const ManagedScriptBuildRequest& p_request)
+{
+    if (p_request.projectRoot.empty())
+        return {};
+
+    const auto projectPaths = ResolveManagedScriptProject(p_request.projectRoot);
+    if (!projectPaths.has_value())
+        return {};
+
+    std::string combined;
+    AppendBuildInputs(combined, projectPaths->projectRoot, projectPaths->managedProjectRoot, p_request);
+    if (combined.empty())
+        return {};
+    return MakeDigest(combined);
+}
+
 std::filesystem::path ManagedScriptBuildService::ResolveRepositoryDotnet(
     const std::filesystem::path& projectRoot)
 {
@@ -287,7 +459,7 @@ std::filesystem::path ManagedScriptBuildService::ResolveRepositoryDotnet(
 #else
         const auto dotnet = root / "Tools" / "Dotnet" / "linux" / "x64" / "dotnet";
 #endif
-        if (std::filesystem::is_regular_file(dotnet, error))
+        if (NLS::Core::FilesystemQuery::IsRegularFile(dotnet).value)
             return dotnet;
         if (root == root.parent_path())
             break;
@@ -325,28 +497,41 @@ std::string ManagedScriptBuildService::BuildCommand(const ManagedScriptBuildRequ
     const auto dotnet = request.dotnetPath.empty()
         ? ResolveRepositoryDotnet(request.projectRoot)
         : request.dotnetPath;
-    const auto cliHome = outputRoot / ".dotnet-home";
+    const auto dotnetStateRoot = outputRoot / ".dotnet-state";
+    const auto cliHome = dotnetStateRoot / "home";
+    const auto scratchRoot = dotnetStateRoot / "temp";
+    const auto dotnetCommand = NLS::Build::BuildRepositoryDotnetInvocation(dotnet, request.projectRoot);
     const auto schemaArgument = request.scriptApiManifest.empty()
         ? std::string{}
         : " -p:NullusScriptApiManifest=" + Quote(request.scriptApiManifest);
 #if defined(_WIN32)
     const auto environmentPrefix =
+        "set \"NLS_DOTNET_STATE_ROOT=" + dotnetStateRoot.string() + "\" && "
         "set \"DOTNET_CLI_HOME=" + cliHome.string() + "\" && "
+        "set \"NUGET_SCRATCH=" + scratchRoot.string() + "\" && "
+        "set \"TEMP=" + scratchRoot.string() + "\" && "
+        "set \"TMP=" + scratchRoot.string() + "\" && "
         "set \"DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1\" && "
         "set \"DOTNET_NOLOGO=1\" && "
-        "set \"DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0\" && ";
+        "set \"DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0\" && "
+        "set \"NLS_MANAGED_BUILD_SERIALIZATION=-m:1\" && ";
 #else
     const auto environmentPrefix =
+        "NLS_DOTNET_STATE_ROOT=" + Quote(dotnetStateRoot) + " "
         "DOTNET_CLI_HOME=" + Quote(cliHome) + " "
+        "NUGET_SCRATCH=" + Quote(scratchRoot) + " "
+        "TEMP=" + Quote(scratchRoot) + " "
+        "TMP=" + Quote(scratchRoot) + " "
+        "TMPDIR=" + Quote(scratchRoot) + " "
         "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 "
         "DOTNET_NOLOGO=1 "
         "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0 ";
 #endif
-    const auto generatorBuild = environmentPrefix + Quote(dotnet) + " build " + Quote(generatorProject) +
+    const auto generatorBuild = environmentPrefix + dotnetCommand + " build " + Quote(generatorProject) +
         " --configuration " + request.configuration +
         " --no-restore --no-incremental --nologo --output " + Quote(staging) +
         " -p:ErrorLog=" + Quote(outputRoot / "generator.sarif");
-    const auto engineBuild = Quote(dotnet) + " build " + Quote(engineProject) +
+    const auto engineBuild = dotnetCommand + " build " + Quote(engineProject) +
         " --configuration " + request.configuration +
         " --no-restore --no-incremental --nologo --output " + Quote(staging) +
         " -p:NullusUsePrebuiltScriptGenerator=true" +
@@ -354,7 +539,7 @@ std::string ManagedScriptBuildService::BuildCommand(const ManagedScriptBuildRequ
         " -p:NullusScriptGeneratorPath=" + Quote(staging / "Nullus.ScriptGenerator.dll") +
         " -p:NullusUseScriptAnalysis=false" +
         " -p:ErrorLog=" + Quote(outputRoot / "engine.sarif");
-    const auto managedBuild = Quote(dotnet) + " build " + Quote(managedProject) +
+    const auto managedBuild = dotnetCommand + " build " + Quote(managedProject) +
         " --configuration " + request.configuration +
         " --no-restore --no-incremental --nologo --output " + Quote(staging) +
         " -p:NullusUsePrebuiltScriptGenerator=true" +
@@ -362,7 +547,7 @@ std::string ManagedScriptBuildService::BuildCommand(const ManagedScriptBuildRequ
         " -p:NullusScriptGeneratorPath=" + Quote(staging / "Nullus.ScriptGenerator.dll") +
         " -p:NullusUseScriptAnalysis=false" +
         " -p:ErrorLog=" + Quote(outputRoot / "managed.sarif");
-    const auto gameBuild = Quote(dotnet) + " build " + Quote(project) +
+    const auto gameBuild = dotnetCommand + " build " + Quote(project) +
         " --configuration " + request.configuration +
         " --no-restore --no-incremental --nologo" +
         " -p:NullusProjectAssets=" + Quote(request.projectRoot / "Assets") +
@@ -374,9 +559,9 @@ std::string ManagedScriptBuildService::BuildCommand(const ManagedScriptBuildRequ
         " -p:DebugType=portable -p:DebugSymbols=true -p:Optimize=false" +
         " -p:Deterministic=true -p:OutputPath=" + Quote(staging) +
         " -p:ErrorLog=" + Quote(diagnostics);
-    const auto editorScriptsBuild = Quote(dotnet) + " build " + Quote(editorScriptsProject) +
+    const auto editorScriptsBuild = dotnetCommand + " build " + Quote(editorScriptsProject) +
         " --configuration " + request.configuration +
-        " --no-restore --no-incremental --nologo -m:1" +
+        " --no-restore --no-incremental --nologo" +
         " -p:NullusProjectAssets=" + Quote(request.projectRoot / "Assets") +
         " -p:NullusGameScriptsPath=" + Quote(staging / "GameScripts.dll") +
         " -p:NullusUsePrebuiltScriptGenerator=true" +
@@ -420,17 +605,58 @@ ManagedScriptBuildResult ManagedScriptBuildService::Build(const ManagedScriptBui
     const auto outputRoot = request.outputRoot.empty()
         ? request.projectRoot / "Library" / "ScriptBuild" / "Managed"
         : request.outputRoot;
+    const auto dotnetStateRoot = outputRoot / ".dotnet-state";
     const auto staging = outputRoot / ".staging";
     const auto logPath = outputRoot / "last-build.log";
     result.sarifDiagnostics = outputRoot / "last-failure.sarif";
     result.sarifDiagnosticFiles = { outputRoot / "generator.sarif", outputRoot / "managed.sarif",
         outputRoot / "engine.sarif", result.sarifDiagnostics, outputRoot / "editor-scripts.sarif" };
     std::error_code error;
-    std::filesystem::create_directories(staging, error);
-    if (error)
+std::string directoryDiagnostics;
+    if (!NLS::Core::GetFileSystem().CreatePath(staging.string(), &directoryDiagnostics))
+
     {
         result.output = "Unable to create managed build output: " + error.message();
         return result;
+    }
+
+    // Skip the compiler when every input still matches the last successful
+    // build and its published artifacts are intact. The stamp is written only
+    // after a successful build, so a failed transaction never becomes reusable.
+    // It carries both the input digest (what to compare) and the revision
+    // digest (the content-addressed artifact names to reuse).
+    const auto stampPath = outputRoot / std::string(kManagedBuildStampFileName);
+    const auto inputDigest = ComputeBuildInputDigest(request);
+    if (!inputDigest.empty())
+    {
+        auto stampContents = ReadText(stampPath);
+        // Editors and copy tools may rewrite the stamp with CRLF; normalize so
+        // the comparison does not depend on the line ending.
+        std::erase(stampContents, '\r');
+        const auto stampNewline = stampContents.find('\n');
+        if (stampNewline != std::string::npos && stampContents.substr(0u, stampNewline) == inputDigest)
+        {
+            const auto revisionDigest = stampContents.substr(stampNewline + 1u);
+            if (!revisionDigest.empty())
+            {
+                const auto assembly = outputRoot / ("GameScripts." + revisionDigest + ".dll");
+                const auto symbols = outputRoot / ("GameScripts." + revisionDigest + ".pdb");
+                const auto deps = outputRoot / ("GameScripts." + revisionDigest + ".deps.json");
+                const auto runtimeConfig = outputRoot / ("GameScripts." + revisionDigest + ".runtimeconfig.json");
+                if (HasRequiredPublishedArtifacts(outputRoot, assembly, symbols, deps, runtimeConfig))
+                {
+                    result.succeeded = true;
+                    result.skippedUpToDate = true;
+                    result.exitCode = 0;
+                    result.assembly = assembly;
+                    result.symbols = symbols;
+                    result.deps = deps;
+                    result.runtimeConfig = runtimeConfig;
+                    result.output = "Managed C# build skipped: inputs are unchanged since the last successful build.";
+                    return result;
+                }
+            }
+        }
     }
 
     // Do not let a failed/incomplete build accidentally reuse an artifact from
@@ -455,19 +681,20 @@ ManagedScriptBuildResult ManagedScriptBuildService::Build(const ManagedScriptBui
         "Nullus.Managed.pdb",
         "Nullus.Managed.deps.json"})
     {
-        std::filesystem::remove(staging / artifact, error);
+        // Both results were cleared on the next line: the error_code only bought the non-throwing overload.
+        (void)NLS::Core::GetFileSystem().Delete((staging / artifact).string(), /*recurse=*/false);
         error.clear();
     }
     for (const auto& diagnosticFile : result.sarifDiagnosticFiles)
     {
-        std::filesystem::remove(diagnosticFile, error);
+        (void)NLS::Core::GetFileSystem().Delete(diagnosticFile.string(), /*recurse=*/false);
         error.clear();
     }
 
     const auto dotnet = request.dotnetPath.empty()
         ? ResolveRepositoryDotnet(request.projectRoot)
         : request.dotnetPath;
-    if (dotnet != std::filesystem::path("dotnet") && !std::filesystem::exists(dotnet))
+    if (dotnet != std::filesystem::path("dotnet") && !NLS::Core::FilesystemQuery::Exists(dotnet).value)
     {
         result.output = "Repository-local .NET SDK was not found: " + dotnet.string();
         return result;
@@ -485,15 +712,72 @@ ManagedScriptBuildResult ManagedScriptBuildService::Build(const ManagedScriptBui
         }
     }
     const auto diagnostics = outputRoot / "last-failure.sarif";
-    const auto command = "(" + BuildCommand(request) + ") > " + Quote(logPath) + " 2>&1";
+    const auto buildCommand = BuildCommand(request);
+    std::string command;
+#if defined(_WIN32)
+    static std::atomic<uint64_t> commandScriptSequence{0u};
+    const auto commandScriptPath = outputRoot / ("managed-build-" +
+        std::to_string(GetCurrentProcessId()) + "-" +
+        std::to_string(commandScriptSequence.fetch_add(1u, std::memory_order_relaxed)) + ".cmd");
+    {
+        std::ofstream script(commandScriptPath, std::ios::binary | std::ios::trunc);
+        if (!script)
+        {
+            result.output = "Unable to create managed build command script: " + commandScriptPath.string();
+            return result;
+        }
+        script << "@echo off\r\nchcp 65001 > nul\r\n";
+        size_t segmentBegin = 0u;
+        bool quoted = false;
+        for (size_t index = 0u; index < buildCommand.size(); ++index)
+        {
+            if (buildCommand[index] == '\"')
+                quoted = !quoted;
+            if (!quoted && index + 4u <= buildCommand.size() && buildCommand.compare(index, 4u, " && ") == 0)
+            {
+                script.write(buildCommand.data() + segmentBegin,
+                    static_cast<std::streamsize>(index - segmentBegin));
+                script << "\r\nif errorlevel 1 exit /b %errorlevel%\r\n";
+                index += 3u;
+                segmentBegin = index + 1u;
+            }
+        }
+        script.write(buildCommand.data() + segmentBegin,
+            static_cast<std::streamsize>(buildCommand.size() - segmentBegin));
+        script << "\r\nif errorlevel 1 exit /b %errorlevel%\r\n";
+        script.flush();
+        if (!script)
+        {
+            result.output = "Unable to write managed build command script: " + commandScriptPath.string();
+            std::error_code cleanupError;
+            std::filesystem::remove(commandScriptPath, cleanupError);
+            return result;
+        }
+    }
+    command = "call " + Quote(commandScriptPath) + " > " + Quote(logPath) + " 2>&1";
+#else
+    command = "(" + buildCommand + ") > " + Quote(logPath) + " 2>&1";
+#endif
     std::string launchError;
     result.exitCode = RunBuildCommand(command, launchError);
+#if defined(_WIN32)
+    std::error_code commandScriptCleanupError;
+    std::filesystem::remove(commandScriptPath, commandScriptCleanupError);
+#endif
     result.output = ReadText(logPath);
     if (!launchError.empty())
         result.output += "\n" + launchError;
     result.sarifDiagnostics = diagnostics;
     if (result.exitCode != 0)
+    {
+        // DOTNET_CLI_HOME/TEMP are transaction-local. Do not leave their
+        // directory tree in a caller-provided output folder after an early
+        // compiler failure; it can hide the real failure and prevents the
+        // output directory from being removed by callers/tests.
+        std::error_code cleanupError;
+        std::filesystem::remove_all(dotnetStateRoot, cleanupError);
         return result;
+    }
     if (!request.scriptApiManifest.empty() && ReadText(request.scriptApiManifest) != schemaContents)
     {
         result.output += "\nThe Script API manifest changed during C# compilation; rebuild the scripts.";
@@ -508,15 +792,19 @@ ManagedScriptBuildResult ManagedScriptBuildService::Build(const ManagedScriptBui
         staging);
     const auto filesEqual = [](const std::filesystem::path& left, const std::filesystem::path& right)
     {
-        std::error_code leftError;
-        std::error_code rightError;
-        if (!std::filesystem::is_regular_file(left, leftError)
-            || !std::filesystem::is_regular_file(right, rightError)
-            || leftError
-            || rightError
-            || std::filesystem::file_size(left, leftError) != std::filesystem::file_size(right, rightError)
-            || leftError
-            || rightError)
+        // Split into two questions because the error_codes were SHARED between the regular-file checks and the size
+        // reads: `.value` answers "is it a readable regular file" (false for a non-match and for a failed query
+        // alike), and the size comparison keeps its own error channel.
+        if (!NLS::Core::FilesystemQuery::IsRegularFile(left).value ||
+            !NLS::Core::FilesystemQuery::IsRegularFile(right).value)
+        {
+            return false;
+        }
+        std::error_code leftSizeError;
+        std::error_code rightSizeError;
+        const auto leftSize = std::filesystem::file_size(left, leftSizeError);
+        const auto rightSize = std::filesystem::file_size(right, rightSizeError);
+        if (leftSizeError || rightSizeError || leftSize != rightSize)
             return false;
         std::ifstream leftStream(left, std::ios::binary);
         std::ifstream rightStream(right, std::ios::binary);
@@ -530,7 +818,7 @@ ManagedScriptBuildResult ManagedScriptBuildService::Build(const ManagedScriptBui
     const auto copyArtifact = [&](std::string_view extension, std::filesystem::path& destination)
     {
         const auto source = staging / ("GameScripts" + std::string(extension));
-        if (!std::filesystem::exists(source))
+        if (!NLS::Core::FilesystemQuery::Exists(source).value)
         {
             error = std::make_error_code(std::errc::no_such_file_or_directory);
             return false;
@@ -585,7 +873,7 @@ ManagedScriptBuildResult ManagedScriptBuildService::Build(const ManagedScriptBui
     {
         const auto source = staging / artifact;
         const auto destination = outputRoot / artifact;
-        if (!std::filesystem::is_regular_file(source))
+        if (!NLS::Core::FilesystemQuery::IsRegularFile(source).value)
             return false;
         if (std::filesystem::copy_file(
                 source,
@@ -614,7 +902,7 @@ ManagedScriptBuildResult ManagedScriptBuildService::Build(const ManagedScriptBui
     {
         const auto source = staging / artifact;
         const auto destination = outputRoot / artifact;
-        if (!std::filesystem::is_regular_file(source))
+        if (!NLS::Core::FilesystemQuery::IsRegularFile(source).value)
             return false;
         if (std::filesystem::copy_file(
                 source,
@@ -648,16 +936,52 @@ ManagedScriptBuildResult ManagedScriptBuildService::Build(const ManagedScriptBui
         "GameScriptsEditor.deps.json"})
     {
         std::error_code presenceError;
-        if (!std::filesystem::is_regular_file(staging / artifact, presenceError))
+        if (!NLS::Core::FilesystemQuery::IsRegularFile(staging / artifact).value)
             continue;
         if (!copyRuntimeDependency(artifact))
         {
-            result.output += "\nManaged build completed but the GameScriptsEditor artifact was missing.";
+            result.output += "\nManaged build could not publish the GameScriptsEditor artifact '" +
+                std::string(artifact) + "' from '" + (staging / artifact).string() + "' to '" +
+                (outputRoot / artifact).string() + "'.";
             result.exitCode = -1;
             return result;
         }
     }
     result.succeeded = true;
+
+    // Record the inputs that produced this revision. Written last so a partial
+    // build never leaves a stamp that a later run would trust. The second line
+    // names the content-addressed artifacts the next run should reuse.
+    if (!inputDigest.empty())
+    {
+        const auto temporaryStamp = stampPath.string() + ".tmp";
+        {
+            std::ofstream stamp(temporaryStamp, std::ios::binary | std::ios::trunc);
+            stamp << inputDigest << '\n' << digest;
+            stamp.flush();
+            if (!stamp)
+            {
+                NLS_LOG_WARNING("Managed build could not write its up-to-date stamp: " + temporaryStamp);
+                std::error_code cleanupError;
+                std::filesystem::remove(temporaryStamp, cleanupError);
+                return result;
+            }
+        }
+        std::error_code renameError;
+        std::filesystem::rename(temporaryStamp, stampPath, renameError);
+        if (renameError)
+        {
+            std::error_code removeError;
+            std::filesystem::remove(stampPath, removeError);
+            std::filesystem::rename(temporaryStamp, stampPath, renameError);
+        }
+        if (renameError)
+        {
+            NLS_LOG_WARNING("Managed build could not commit its up-to-date stamp: " + stampPath.string());
+            std::error_code cleanupError;
+            std::filesystem::remove(temporaryStamp, cleanupError);
+        }
+    }
     return result;
 }
 

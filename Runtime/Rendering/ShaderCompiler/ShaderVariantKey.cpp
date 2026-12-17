@@ -2,7 +2,7 @@
 
 #include <sstream>
 
-namespace NLS::Render::ShaderCompiler
+namespace NLS::Render
 {
 	bool ShaderVariantKey::operator==(const ShaderVariantKey& other) const
 	{

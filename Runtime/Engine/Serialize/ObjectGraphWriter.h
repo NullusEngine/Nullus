@@ -8,7 +8,7 @@
 
 #include "Serialize/ObjectGraphDocument.h"
 
-namespace NLS::Engine::Serialize
+namespace NLS::Engine
 {
     class ObjectGraphWriter
     {
@@ -229,6 +229,18 @@ namespace NLS::Engine::Serialize
                     {"sourceObject", correspondence.sourceObject.GetGuid().ToString()},
                     {"instanceObject", correspondence.instanceObject.GetGuid().ToString()}
                 });
+            }
+
+            if (!prefabInstance.addedCorrespondence.empty())
+            {
+                json["addedCorrespondence"] = nlohmann::json::array();
+                for (const auto& correspondence : prefabInstance.addedCorrespondence)
+                {
+                    json["addedCorrespondence"].push_back({
+                        {"sourceObject", correspondence.sourceObject.GetGuid().ToString()},
+                        {"instanceObject", correspondence.instanceObject.GetGuid().ToString()}
+                    });
+                }
             }
 
             return json;

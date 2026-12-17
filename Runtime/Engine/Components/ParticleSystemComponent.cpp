@@ -10,13 +10,13 @@
 #include "SceneSystem/Scene.h"
 #include "Serialize/ObjectReferenceResolver.h"
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
 struct ParticleSystemComponent::State
 {
     std::unique_ptr<VFX::SystemInstance> instance;
     std::shared_ptr<VFX::SystemRenderProxy> proxy;
-    std::shared_ptr<Assets::ParticleSystemAsset> asset;
+    std::shared_ptr<ParticleSystemAsset> asset;
     std::shared_ptr<Physics::PhysicsWorld> physics;
     std::shared_ptr<const VFX::SystemFrame> scheduled;
     std::shared_ptr<const VFX::SystemFrame> published;
@@ -27,8 +27,8 @@ struct ParticleSystemComponent::State
 ParticleSystemComponent::ParticleSystemComponent() : m_state(std::make_unique<State>()) {}
 ParticleSystemComponent::~ParticleSystemComponent() = default;
 
-Serialize::PPtr<Assets::ParticleSystemAsset> ParticleSystemComponent::GetSystemReference() const { return system; }
-void ParticleSystemComponent::SetSystemReference(Serialize::PPtr<Assets::ParticleSystemAsset> reference)
+ObjectRef<ParticleSystemAsset> ParticleSystemComponent::GetSystemReference() const { return system; }
+void ParticleSystemComponent::SetSystemReference(ObjectRef<ParticleSystemAsset> reference)
 {
     system = reference; m_state->loadRequested = true; m_state->failedHash.clear();
     if (system.GetInstanceID() == NLS::InstanceID_None)
@@ -55,10 +55,10 @@ bool ParticleSystemComponent::SetCompiledSystem(std::shared_ptr<const VFX::Compi
 
 bool ParticleSystemComponent::ReloadSystem()
 {
-    Serialize::ObjectIdentifier identifier;
-    if (!Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(system.GetInstanceID(),identifier))
+    ObjectIdentifier identifier;
+    if (!PersistentManager::Instance().InstanceIDToObjectIdentifier(system.GetInstanceID(),identifier))
     { m_state->error = "Particle system reference is empty or invalid"; return false; }
-    auto asset = Assets::LoadParticleSystemAsset(identifier,m_state->error);
+    auto asset = LoadParticleSystemAsset(identifier,m_state->error);
     if (!asset) return false;
     if (m_state->asset == asset && m_state->instance && m_state->instance->Capture()->system == asset->Program()) return true;
     if (!SetCompiledSystem(asset->Program(),m_state->error)) return false;
@@ -70,10 +70,10 @@ void ParticleSystemComponent::PrepareForRendering()
     ResolveSceneCollisionWorld();
     if (system.GetInstanceID() != NLS::InstanceID_None)
     {
-        Serialize::ObjectIdentifier identifier;
-        if (Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(system.GetInstanceID(),identifier))
+        ObjectIdentifier identifier;
+        if (PersistentManager::Instance().InstanceIDToObjectIdentifier(system.GetInstanceID(),identifier))
         {
-            const auto* entry = Serialize::ResolveRuntimeAssetReferenceEntry(identifier);
+            const auto* entry = ResolveRuntimeAssetReferenceEntry(identifier);
             const auto hash = entry ? entry->contentHash : std::string{};
             if (m_state->loadRequested || (entry && (!m_state->asset || m_state->asset->ContentHash() != hash) && m_state->failedHash != hash))
             {
@@ -90,11 +90,11 @@ void ParticleSystemComponent::Publish()
     if (!m_state->instance || !m_state->proxy) return;
     const auto frame = m_state->instance->Capture();
     if (frame != m_state->published) { m_state->published = frame; MarkRenderStateChanged(); }
-    if (!Core::ServiceLocator::Contains<Render::Context::Driver>()) return;
-    const auto device = Render::Context::DriverRendererAccess::GetExplicitDevice(Core::ServiceLocator::Get<Render::Context::Driver>());
+    if (!Core::ServiceLocator::Contains<Render::Driver>()) return;
+    const auto device = Render::DriverRendererAccess::GetExplicitDevice(Core::ServiceLocator::Get<Render::Driver>());
     if (!device || frame == m_state->scheduled) return;
     m_state->scheduled = frame;
-    Render::Context::EnqueueRenderCommand<struct ParticleWorldFrame>([device,frame,proxy = m_state->proxy]
+    Render::EnqueueRenderCommand<struct ParticleWorldFrame>([device,frame,proxy = m_state->proxy]
     {
         std::string error;
         if (!proxy->Prepare(device,frame,error)) NLS_LOG_ERROR("Particle world update: "+error);

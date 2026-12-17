@@ -1,5 +1,6 @@
 #pragma once
 #include "ECS/Core/World.h"
+#include "Containers/Vector.h"
 #include <functional>
 #include <tuple>
 
@@ -43,15 +44,16 @@ public:
     const ComponentRegistry& Registry() const;
 private:
     friend class QueryPlan;
-    ChunkView(QueryPlan& plan, Detail::Chunk& chunk) : m_plan(plan), m_chunk(chunk) {}
+    ChunkView(QueryPlan& plan, Chunk& chunk) : m_plan(plan), m_chunk(chunk) {}
     QueryPlan& m_plan;
-    Detail::Chunk& m_chunk;
+    Chunk& m_chunk;
 };
 
 class NLS_ECS_API QueryPlan final
 {
 public:
     QueryPlan(World& world, QueryDescription description);
+    ~QueryPlan();
     QueryPlan(const QueryPlan&) = delete;
     QueryPlan& operator=(const QueryPlan&) = delete;
     void Configure(QueryDescription description);
@@ -65,15 +67,15 @@ private:
     friend class ChunkView;
     void Validate();
     void Refresh();
-    bool Matches(const Detail::Archetype& archetype) const;
-    bool Matches(const Detail::Chunk& chunk) const;
-    bool Matches(const Detail::Chunk& chunk, size_t row) const;
+    bool Matches(const Archetype& archetype) const;
+    bool Matches(const Chunk& chunk) const;
+    bool Matches(const Chunk& chunk, size_t row) const;
     bool Allows(ComponentId type, bool write) const;
-    void PrepareWrites(Detail::Chunk& chunk);
+    void PrepareWrites(Chunk& chunk);
     World& m_world;
     std::weak_ptr<const void> m_lifetime;
     QueryDescription m_description;
-    std::vector<Detail::Archetype*> m_matches;
+    NLS::Vector<Archetype*, NLS::Base::AllocationCategory::Engine> m_matches;
     size_t m_scannedArchetypes = 0;
     std::atomic_flag m_busy = ATOMIC_FLAG_INIT;
 };

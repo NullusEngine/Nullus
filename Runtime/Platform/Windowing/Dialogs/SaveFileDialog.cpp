@@ -5,7 +5,8 @@
 namespace NLS::Dialogs
 {
 SaveFileDialog::SaveFileDialog(std::string const& title, std::string const& initial_path /*= ""*/, std::vector<std::string> filters /*= {"All Files", "*"}*/, bool confirm_overwrite)
-    : sv(std::make_unique<pfd::save_file>(title, initial_path, filters, confirm_overwrite))
+    : sv(std::make_unique<pfd::save_file>(title, initial_path, filters,
+        confirm_overwrite ? pfd::opt::none : pfd::opt::force_overwrite))
 {
 }
 

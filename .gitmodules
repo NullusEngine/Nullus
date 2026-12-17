@@ -1,18 +1,3 @@
-[submodule "ThirdParty/glfw"]
-	path = ThirdParty/glfw
-	url = https://github.com/glfw/glfw.git
-[submodule "ThirdParty/assimp"]
-	path = ThirdParty/assimp
-	url = https://github.com/assimp/assimp.git
-[submodule "ThirdParty/ImGui"]
-	path = ThirdParty/ImGui
-	url = https://github.com/ocornut/imgui.git
-[submodule "ThirdParty/SPIRV-Cross"]
-	path = ThirdParty/SPIRV-Cross
-	url = https://github.com/KhronosGroup/SPIRV-Cross.git
-[submodule "ThirdParty/Tracy"]
-	path = ThirdParty/Tracy
-	url = https://github.com/wolfpld/tracy.git
-[submodule "ThirdParty/DirectXTex/src"]
-	path = ThirdParty/DirectXTex/src
-	url = https://github.com/microsoft/DirectXTex.git
+# All third-party dependencies are obtained through ThirdParty/dependencies.json.
+# No git submodules are used: libraries are fetched into ThirdParty/.cache so
+# the repository never carries vendor sources.

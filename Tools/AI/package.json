@@ -1,0 +1,33 @@
+{
+  "name": "@nullus/ai-control",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "description": "Nullus Control Host, native Editor Bridge identity and Capability authorization",
+  "engines": {
+    "node": "24.14.1",
+    "npm": "11.11.0"
+  },
+  "packageManager": "npm@11.11.0",
+  "scripts": {
+    "build:peer": "node scripts/build-native-peer.mjs",
+    "generate": "node scripts/generate-contracts.mjs",
+    "check:generated": "node scripts/generate-contracts.mjs --check",
+    "build": "npm run check:generated && tsc -p tsconfig.json",
+    "test": "npm run build && node --test --test-concurrency=1 dist/tests/*.test.js",
+    "validate:native": "node scripts/validate-native.mjs",
+    "test:editor": "node dist/tests/real-editor-e2e.js",
+    "test:linux-ui": "node dist/tests/linux-editor-ui-check.js",
+    "host": "node dist/src/host-main.js",
+    "adapter": "node dist/src/adapter-main.js",
+    "console": "node dist/src/console-main.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "ajv": "8.20.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,5 +1,7 @@
 #include "Rendering/Tooling/RenderDocEnvironment.h"
 
+#include "Filesystem/FileSystemQuery.h"
+
 #include <cstdlib>
 
 #include <Debug/Logger.h>
@@ -8,9 +10,9 @@
 #include <Windows.h>
 #endif
 
-namespace NLS::Render::Tooling
+namespace NLS::Render
 {
-	bool PreloadRenderDocIfAvailable(const Settings::RenderDocSettings& settings)
+	bool PreloadRenderDocIfAvailable(const RenderDocSettings& settings)
 	{
 #if defined(_WIN32)
 		// Check if RenderDoc Vulkan layer is already loaded (implicit layer from registry).
@@ -37,9 +39,12 @@ namespace NLS::Render::Tooling
 			if (const char* configuredPath = std::getenv("RENDERDOC_PATH"); configuredPath != nullptr && configuredPath[0] != '\0')
 			{
 				const std::filesystem::path configured(configuredPath);
-				if (std::filesystem::is_regular_file(configured))
+				// Kept separate from the directory test below: a configured path may be the DLL itself or a
+        // directory containing one, and collapsing the two tests would let a path that is neither be
+        // treated as either.
+        if (NLS::Core::FilesystemQuery::IsRegularFile(configured).value)
 					return configured.parent_path();
-				if (std::filesystem::is_directory(configured))
+				if (NLS::Core::FilesystemQuery::IsDirectory(configured).value)
 					return configured;
 			}
 
@@ -48,7 +53,7 @@ namespace NLS::Render::Tooling
 				if (const char* root = std::getenv(variableName); root != nullptr && root[0] != '\0')
 				{
 					const auto candidate = std::filesystem::path(root) / "RenderDoc";
-					if (std::filesystem::exists(candidate / "renderdoc.dll"))
+					if (NLS::Core::FilesystemQuery::Exists(candidate / "renderdoc.dll").value)
 						return candidate;
 				}
 			}
@@ -64,7 +69,7 @@ namespace NLS::Render::Tooling
 		}
 
 		const auto dllPath = installRoot / "renderdoc.dll";
-		if (!std::filesystem::exists(dllPath))
+		if (!NLS::Core::FilesystemQuery::Exists(dllPath).value)
 		{
 			NLS_LOG_INFO("PreloadRenderDocIfAvailable: renderdoc.dll not found at " + dllPath.string());
 			return false;

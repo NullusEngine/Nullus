@@ -2,7 +2,7 @@
 
 #include "Inspector/InspectorTypes.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 class NativeReflectionAdapter final : public IInspectorTargetAdapter
 {
@@ -13,4 +13,4 @@ public:
 
     [[nodiscard]] static Object* ResolveObject(const InspectorTargetHandle& handle);
 };
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

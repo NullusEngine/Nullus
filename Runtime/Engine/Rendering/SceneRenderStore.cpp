@@ -5,7 +5,7 @@
 #include <Rendering/Context/RenderingThreadSystem.h>
 #include <Rendering/Context/RhiCommandListExecutor.h>
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
     SceneRenderStore::SceneRenderStore(
         const uint64_t sceneId,
@@ -25,7 +25,7 @@ namespace NLS::Engine::Rendering
 
     void SceneRenderStore::RequireRenderThread()
     {
-        if (!NLS::Render::Context::RenderingThreadSystem::IsInRenderingThread())
+        if (!NLS::Render::RenderingThreadSystem::IsInRenderingThread())
             throw std::logic_error("SceneRenderStore contents require the render thread");
     }
 
@@ -45,7 +45,7 @@ namespace NLS::Engine::Rendering
     void SceneRenderStore::QueueRetiredResources(
         const SceneProxyResourceBinding& resources)
     {
-        if (resources.meshHandle == nullptr && resources.materialHandle == nullptr)
+        if (resources.meshHandle == nullptr && resources.materialHandle == nullptr && !resources.materialSnapshot)
             return;
 
         m_retiredResources.push_back({ resources, std::nullopt });
@@ -129,10 +129,12 @@ namespace NLS::Engine::Rendering
                 owners.push_back(retired.resources.meshHandle);
             if (retired.resources.materialHandle != nullptr)
                 owners.push_back(retired.resources.materialHandle);
+            if (retired.resources.materialSnapshot)
+                owners.push_back(retired.resources.materialSnapshot);
         }
         if (!owners.empty())
         {
-            const auto gpuFence = NLS::Render::Context::RhiCommandListExecutor::Get().DeferRelease(std::move(owners));
+            const auto gpuFence = NLS::Render::RhiCommandListExecutor::Get().DeferRelease(std::move(owners));
             for (auto& retired : m_retiredResources)
             {
                 if (retired.gpuFence.has_value())
@@ -254,7 +256,7 @@ namespace NLS::Engine::Rendering
                     if (slot.lightTransform == nullptr)
                         slot.lightTransform = std::make_unique<NLS::Maths::Transform>();
                     if (slot.light == nullptr)
-                        slot.light = std::make_unique<NLS::Render::Entities::Light>(slot.lightTransform.get());
+                        slot.light = std::make_unique<NLS::Render::Light>(slot.lightTransform.get());
                     slot.lightTransform->GenerateMatricesWorld(
                         command.transform.worldPosition,
                         command.transform.worldRotation,
@@ -339,7 +341,7 @@ namespace NLS::Engine::Rendering
                     if (slot->lightTransform == nullptr)
                         slot->lightTransform = std::make_unique<NLS::Maths::Transform>();
                     if (slot->light == nullptr)
-                        slot->light = std::make_unique<NLS::Render::Entities::Light>(slot->lightTransform.get());
+                        slot->light = std::make_unique<NLS::Render::Light>(slot->lightTransform.get());
                     slot->lightTransform->GenerateMatricesWorld(
                         command.transform.worldPosition,
                         command.transform.worldRotation,
@@ -425,7 +427,7 @@ namespace NLS::Engine::Rendering
     }
 
     void SceneRenderStore::ForEachLightInternal(
-        const std::function<void(const NLS::Render::Entities::Light&)>& visitor,
+        const std::function<void(const NLS::Render::Light&)>& visitor,
         std::span<const int32_t> hiddenObjectIds) const
     {
         if (!visitor)
@@ -489,7 +491,7 @@ namespace NLS::Engine::Rendering
     }
 
     void SceneRenderStore::ForEachLight(
-        const std::function<void(const NLS::Render::Entities::Light&)>& visitor,
+        const std::function<void(const NLS::Render::Light&)>& visitor,
         std::span<const int32_t> hiddenObjectIds) const
     {
         const auto view = Read();
@@ -568,7 +570,7 @@ namespace NLS::Engine::Rendering
     }
 
     void SceneRenderStore::ReadView::ForEachLight(
-        const std::function<void(const NLS::Render::Entities::Light&)>& visitor,
+        const std::function<void(const NLS::Render::Light&)>& visitor,
         std::span<const int32_t> hiddenObjectIds) const
     {
         RequireRenderThread();

@@ -16,7 +16,7 @@
 #include <dxgi1_6.h>
 #endif
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
 	namespace
 	{
@@ -24,7 +24,7 @@ namespace NLS::Render::Backend
 
 		bool ShouldLogDx12FrameFlow()
 		{
-			return NLS::Render::Settings::GetThreadDiagnosticsSettings().dx12LogFrameFlow;
+			return NLS::Render::GetThreadDiagnosticsSettings().dx12LogFrameFlow;
 		}
 
 #if defined(_WIN32)
@@ -88,8 +88,8 @@ namespace NLS::Render::Backend
 			}
 		}
 
-		NLS::Render::RHI::SwapchainDesc BuildResolvedDX12SwapchainDesc(
-			NLS::Render::RHI::SwapchainDesc desc,
+		NLS::Render::SwapchainDesc BuildResolvedDX12SwapchainDesc(
+			NLS::Render::SwapchainDesc desc,
 			bool allowTearing)
 		{
 			if (desc.imageCount == 0u)
@@ -111,13 +111,13 @@ namespace NLS::Render::Backend
 		m_desc.extent.width = width;
 		m_desc.extent.height = height;
 		m_desc.extent.depth = 1;
-		m_desc.dimension = NLS::Render::RHI::TextureDimension::Texture2D;
+		m_desc.dimension = NLS::Render::TextureDimension::Texture2D;
 		m_desc.format = format == DXGI_FORMAT_R16G16B16A16_FLOAT
-			? NLS::Render::RHI::TextureFormat::RGBA16F
-			: NLS::Render::RHI::TextureFormat::RGBA8;
+			? NLS::Render::TextureFormat::RGBA16F
+			: NLS::Render::TextureFormat::RGBA8;
 		m_desc.usage =
-			NLS::Render::RHI::TextureUsageFlags::ColorAttachment |
-			NLS::Render::RHI::TextureUsageFlags::Present;
+			NLS::Render::TextureUsageFlags::ColorAttachment |
+			NLS::Render::TextureUsageFlags::Present;
 		m_desc.debugName = "BackbufferTexture";
 	}
 #endif
@@ -127,14 +127,14 @@ namespace NLS::Render::Backend
 		return m_desc.debugName;
 	}
 
-	const NLS::Render::RHI::RHITextureDesc& NativeDX12BackbufferTexture::GetDesc() const
+	const NLS::Render::RHITextureDesc& NativeDX12BackbufferTexture::GetDesc() const
 	{
 		return m_desc;
 	}
 
-	NLS::Render::RHI::ResourceState NativeDX12BackbufferTexture::GetState() const
+	NLS::Render::ResourceState NativeDX12BackbufferTexture::GetState() const
 	{
-		return NLS::Render::RHI::ResourceState::Present;
+		return NLS::Render::ResourceState::Present;
 	}
 
 	bool NativeDX12BackbufferTexture::RequiresExternalClearValueMessageFilter() const
@@ -142,12 +142,12 @@ namespace NLS::Render::Backend
 		return true;
 	}
 
-	NLS::Render::RHI::NativeHandle NativeDX12BackbufferTexture::GetNativeImageHandle()
+	NLS::Render::NativeHandle NativeDX12BackbufferTexture::GetNativeImageHandle()
 	{
 #if defined(_WIN32)
-		return { NLS::Render::RHI::BackendType::DX12, static_cast<void*>(m_backbuffer.Get()) };
+		return { NLS::Render::BackendType::DX12, static_cast<void*>(m_backbuffer.Get()) };
 #else
-		return { NLS::Render::RHI::BackendType::DX12, nullptr };
+		return { NLS::Render::BackendType::DX12, nullptr };
 #endif
 	}
 
@@ -171,40 +171,40 @@ namespace NLS::Render::Backend
 		return "BackbufferView";
 	}
 
-	const NLS::Render::RHI::RHITextureViewDesc& NativeDX12BackbufferView::GetDesc() const
+	const NLS::Render::RHITextureViewDesc& NativeDX12BackbufferView::GetDesc() const
 	{
 		return m_desc;
 	}
 
-	const std::shared_ptr<NLS::Render::RHI::RHITexture>& NativeDX12BackbufferView::GetTexture() const
+	const std::shared_ptr<NLS::Render::RHITexture>& NativeDX12BackbufferView::GetTexture() const
 	{
 		return m_texture;
 	}
 
-	NLS::Render::RHI::NativeHandle NativeDX12BackbufferView::GetNativeRenderTargetView()
+	NLS::Render::NativeHandle NativeDX12BackbufferView::GetNativeRenderTargetView()
 	{
 #if defined(_WIN32)
-		return { NLS::Render::RHI::BackendType::DX12, reinterpret_cast<void*>(m_rtvHandle.ptr) };
+		return { NLS::Render::BackendType::DX12, reinterpret_cast<void*>(m_rtvHandle.ptr) };
 #else
-		return { NLS::Render::RHI::BackendType::DX12, nullptr };
+		return { NLS::Render::BackendType::DX12, nullptr };
 #endif
 	}
 
-	NLS::Render::RHI::NativeHandle NativeDX12BackbufferView::GetNativeDepthStencilView()
+	NLS::Render::NativeHandle NativeDX12BackbufferView::GetNativeDepthStencilView()
 	{
-		return { NLS::Render::RHI::BackendType::DX12, nullptr };
+		return { NLS::Render::BackendType::DX12, nullptr };
 	}
 
-	NLS::Render::RHI::NativeHandle NativeDX12BackbufferView::GetNativeShaderResourceView()
+	NLS::Render::NativeHandle NativeDX12BackbufferView::GetNativeShaderResourceView()
 	{
-		return { NLS::Render::RHI::BackendType::DX12, nullptr };
+		return { NLS::Render::BackendType::DX12, nullptr };
 	}
 
 #if defined(_WIN32)
 	NativeDX12Swapchain::NativeDX12Swapchain(
 		Microsoft::WRL::ComPtr<IDXGISwapChain3> swapchain,
 		ID3D12Device* device,
-		const NLS::Render::RHI::SwapchainDesc& desc)
+		const NLS::Render::SwapchainDesc& desc)
 		: m_swapchain(swapchain)
 		, m_device(device)
 		, m_desc(desc)
@@ -218,14 +218,15 @@ namespace NLS::Render::Backend
 			" imageCount=" +
 			std::to_string(m_imageCount));
 		RecreateBackbufferViews();
+		NLS_LOG_INFO("NativeDX12Swapchain created: flags=" + std::to_string(m_swapchainFlags));
 		NLS_LOG_INFO("NativeDX12Swapchain created: backbufferViews.size=" + std::to_string(m_backbufferViews.size()));
 	}
 
-	std::shared_ptr<NLS::Render::RHI::RHISwapchain> CreateNativeDX12Swapchain(
+	std::shared_ptr<NLS::Render::RHISwapchain> CreateNativeDX12Swapchain(
 		IDXGIFactory6* factory,
 		ID3D12Device* device,
 		ID3D12CommandQueue* graphicsQueue,
-		const NLS::Render::RHI::SwapchainDesc& desc)
+		const NLS::Render::SwapchainDesc& desc)
 	{
 		if (factory == nullptr || device == nullptr || graphicsQueue == nullptr || desc.nativeWindowHandle == nullptr)
 		{
@@ -250,52 +251,54 @@ namespace NLS::Render::Backend
 		swapChainDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 		swapChainDesc.BufferCount = desc.imageCount > 0 ? desc.imageCount : kDefaultDX12SwapchainImageCount;
 		swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-		swapChainDesc.Scaling = DXGI_SCALING_NONE;
-		const bool allowTearing = QueryDx12AllowTearingSupport(factory);
-		swapChainDesc.Flags = ResolveDX12SwapchainFlags(allowTearing);
-		NLS::Render::RHI::SwapchainDesc resolvedDesc = BuildResolvedDX12SwapchainDesc(desc, allowTearing);
+        const auto window = static_cast<HWND>(desc.nativeWindowHandle);
+        const bool isChild = (GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD) != 0;
+        // An owned top-level window is a popup (the editor's menus and dropdowns): it floats above
+        // its owner and never owns a display mode, so asking for ALLOW_MODE_SWITCH only makes the
+        // adapter reject the first CreateSwapChainForHwnd and costs a retry on every popup.
+        const bool isOwnedPopup = !isChild && GetWindow(window, GW_OWNER) != nullptr;
+        const bool allowTearing = QueryDx12AllowTearingSupport(factory);
+        const auto create = [&](bool modeSwitch, bool tearing)
+        {
+            swapChainDesc.Flags = ResolveDX12SwapchainFlags(tearing, modeSwitch);
+            swapChainDesc.Scaling = isChild ? DXGI_SCALING_STRETCH : DXGI_SCALING_NONE;
+            HRESULT result = factory->CreateSwapChainForHwnd(graphicsQueue, window, &swapChainDesc, nullptr, nullptr, swapChain1.ReleaseAndGetAddressOf());
+            if (FAILED(result) && swapChainDesc.Scaling == DXGI_SCALING_NONE)
+            {
+                swapChainDesc.Scaling = DXGI_SCALING_STRETCH;
+                result = factory->CreateSwapChainForHwnd(graphicsQueue, window, &swapChainDesc, nullptr, nullptr, swapChain1.ReleaseAndGetAddressOf());
+            }
+            return result;
+        };
 
-		HRESULT hr = factory->CreateSwapChainForHwnd(
-			graphicsQueue,
-			static_cast<HWND>(desc.nativeWindowHandle),
-			&swapChainDesc,
-			nullptr,
-			nullptr,
-			&swapChain1);
+        // Child surfaces never switch display modes. A rejected mode switch on a top-level
+        // window does not imply that the same window rejects tearing.
+        const auto tryMode = [&](bool modeSwitch)
+        {
+            const HRESULT result = create(modeSwitch, allowTearing);
+            return FAILED(result) && allowTearing ? create(modeSwitch, false) : result;
+        };
+        // Only a decorated top-level window can own a display mode. Child surfaces and owned
+        // popups ask for it first and are refused, which costs an extra CreateSwapChainForHwnd
+        // plus the mode-switch warning in the log.
+        const bool canOwnDisplayMode = !isChild && !isOwnedPopup;
+        HRESULT hr = tryMode(canOwnDisplayMode);
+        if (FAILED(hr) && canOwnDisplayMode)
+        {
+            hr = tryMode(false);
+            if (SUCCEEDED(hr))
+                NLS_LOG_WARNING("CreateNativeDX12Swapchain: exclusive display mode changes are unavailable for this window.");
+        }
 
-		if (FAILED(hr) && allowTearing)
-		{
-			swapChainDesc.Flags = ResolveDX12SwapchainFlags(false);
-			resolvedDesc.allowTearing = false;
-			hr = factory->CreateSwapChainForHwnd(
-				graphicsQueue,
-				static_cast<HWND>(desc.nativeWindowHandle),
-				&swapChainDesc,
-				nullptr,
-				nullptr,
-				&swapChain1);
-		}
-
-		if (FAILED(hr) && swapChainDesc.Scaling == DXGI_SCALING_NONE)
-		{
-			swapChainDesc.Scaling = DXGI_SCALING_STRETCH;
-			hr = factory->CreateSwapChainForHwnd(
-				graphicsQueue,
-				static_cast<HWND>(desc.nativeWindowHandle),
-				&swapChainDesc,
-				nullptr,
-				nullptr,
-				&swapChain1);
-		}
-
-		if (FAILED(hr))
+        if (FAILED(hr))
 		{
 			NLS_LOG_ERROR("CreateNativeDX12Swapchain: CreateSwapChainForHwnd failed with hr=" + std::to_string(hr));
 			return nullptr;
 		}
 
-		Microsoft::WRL::ComPtr<IDXGISwapChain3> swapChain3;
-		swapChain1.As(&swapChain3);
+        const auto resolvedDesc = BuildResolvedDX12SwapchainDesc(desc, (swapChainDesc.Flags & kDxgiSwapChainFlagAllowTearing) != 0u);
+        Microsoft::WRL::ComPtr<IDXGISwapChain3> swapChain3;
+        swapChain1.As(&swapChain3);
 		return std::make_shared<NativeDX12Swapchain>(swapChain3, device, resolvedDesc);
 	}
 #endif
@@ -305,7 +308,7 @@ namespace NLS::Render::Backend
 		return "NativeDX12Swapchain";
 	}
 
-	const NLS::Render::RHI::SwapchainDesc& NativeDX12Swapchain::GetDesc() const
+	const NLS::Render::SwapchainDesc& NativeDX12Swapchain::GetDesc() const
 	{
 		return m_desc;
 	}
@@ -315,9 +318,9 @@ namespace NLS::Render::Backend
 		return m_imageCount;
 	}
 
-	std::optional<NLS::Render::RHI::RHIAcquiredImage> NativeDX12Swapchain::AcquireNextImage(
-		const std::shared_ptr<NLS::Render::RHI::RHISemaphore>& signalSemaphore,
-		const std::shared_ptr<NLS::Render::RHI::RHIFence>& fence)
+	std::optional<NLS::Render::RHIAcquiredImage> NativeDX12Swapchain::AcquireNextImage(
+		const std::shared_ptr<NLS::Render::RHISemaphore>& signalSemaphore,
+		const std::shared_ptr<NLS::Render::RHIFence>& fence)
 	{
 		(void)fence;
 #if defined(_WIN32)
@@ -339,7 +342,7 @@ namespace NLS::Render::Backend
 				std::to_string(m_backbufferViews.size()));
 		}
 
-		NLS::Render::RHI::RHIAcquiredImage image;
+		NLS::Render::RHIAcquiredImage image;
 		image.imageIndex = currentIndex;
 		image.imageView = GetBackbufferView(currentIndex);
 
@@ -359,7 +362,7 @@ namespace NLS::Render::Backend
 #endif
 	}
 
-	std::shared_ptr<NLS::Render::RHI::RHITextureView> NativeDX12Swapchain::GetBackbufferView(uint32_t index)
+	std::shared_ptr<NLS::Render::RHITextureView> NativeDX12Swapchain::GetBackbufferView(uint32_t index)
 	{
 #if defined(_WIN32)
 		if (ShouldLogDx12FrameFlow())
@@ -400,6 +403,83 @@ namespace NLS::Render::Backend
 		return m_backbufferViews[index];
 	}
 
+	bool NativeDX12Swapchain::SetExclusiveFullscreen(bool enabled, uint32_t refreshRateHz)
+	{
+	#if defined(_WIN32)
+		if (m_swapchain == nullptr)
+			return false;
+
+		// A WARP device presents through the software rasterizer and has no display mode to own.
+		// The request is refused for the same reason rather than attempting it and failing:
+		// D3D12SwapChain.cpp "m_ExclusiveFullscreen = fullscreen && IsFullscreenAllowed() &&
+		// !IsD3D12RunningOnWARP()".
+		if (enabled)
+		{
+			// A software adapter has no display mode to own. IDXGIAdapter1 (not IDXGIAdapter) is
+			// what reports the software flag, through DXGI_ADAPTER_DESC1.
+			Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+			Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+			DXGI_ADAPTER_DESC1 adapterDesc{};
+			if (m_device != nullptr &&
+				SUCCEEDED(m_device->QueryInterface(IID_PPV_ARGS(&dxgiDevice))) &&
+				SUCCEEDED(dxgiDevice->GetAdapter(reinterpret_cast<IDXGIAdapter**>(adapter.GetAddressOf()))) &&
+				SUCCEEDED(adapter->GetDesc1(&adapterDesc)) &&
+				(adapterDesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u)
+			{
+				NLS_LOG_WARNING(
+					"NativeDX12Swapchain::SetExclusiveFullscreen: the adapter is a software device, "
+					"which cannot own the display mode; refusing the request.");
+				return false;
+			}
+		}
+		// ResizeTarget first: MSDN's guidance is that an application can resize the target
+		// window without knowing the swap chain's display mode, so the mode is stated while the
+		// swapchain is still windowed. Adjust does the same, in the same order
+		// (D3D12SwapChain.cpp:506 then :509).
+		DXGI_SWAP_CHAIN_DESC desc{};
+		if (FAILED(m_swapchain->GetDesc(&desc)))
+			return false;
+
+		DXGI_MODE_DESC mode{};
+		mode.Width = m_desc.width;
+		mode.Height = m_desc.height;
+		mode.RefreshRate.Numerator = refreshRateHz;
+		mode.RefreshRate.Denominator = refreshRateHz != 0u ? 1u : 0u;
+		mode.Format = desc.BufferDesc.Format;
+		mode.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
+		mode.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+
+		if (FAILED(m_swapchain->ResizeTarget(&mode)))
+		{
+			NLS_LOG_ERROR(
+				"NativeDX12Swapchain::SetExclusiveFullscreen: ResizeTarget failed for " +
+				std::to_string(m_desc.width) + "x" + std::to_string(m_desc.height) +
+				" @" + std::to_string(refreshRateHz) + "Hz");
+			return false;
+		}
+
+		if (FAILED(m_swapchain->SetFullscreenState(enabled ? TRUE : FALSE, nullptr)))
+		{
+			NLS_LOG_ERROR(
+				std::string("NativeDX12Swapchain::SetExclusiveFullscreen: SetFullscreenState failed; ") +
+				(enabled ? "entering" : "leaving") + " exclusive fullscreen");
+			return false;
+		}
+
+		// Re-calling ResizeTarget with a zeroed refresh rate is what MSDN
+		// recommends, and then declines to do it because it forces the monitor's native rate
+		// (case 975924). The same reasoning applies here, so the requested rate is kept.
+		m_desc.exclusiveFullscreen = enabled;
+		if (refreshRateHz != 0u)
+			m_desc.refreshRateHz = refreshRateHz;
+		return true;
+	#else
+		(void)enabled;
+		(void)refreshRateHz;
+		return false;
+	#endif
+	}
+
 	bool NativeDX12Swapchain::Resize(uint32_t width, uint32_t height)
 	{
 		if (width == 0u || height == 0u)
@@ -408,20 +488,33 @@ namespace NLS::Render::Backend
 #if defined(_WIN32)
 		if (m_swapchain != nullptr)
 		{
+			std::string backbufferReferenceCounts;
+			for (size_t index = 0u; index < m_backbufferViews.size(); ++index)
+			{
+				const auto& view = m_backbufferViews[index];
+				const long viewReferences = view.use_count();
+				const long textureReferences = view != nullptr ? view->GetTexture().use_count() : 0;
+				if (!backbufferReferenceCounts.empty())
+					backbufferReferenceCounts += ",";
+				backbufferReferenceCounts += std::to_string(index) + ":view=" +
+					std::to_string(viewReferences) + ":texture=" + std::to_string(textureReferences);
+			}
 			ReleaseBackbufferViews();
 			const HRESULT hr = m_swapchain->ResizeBuffers(
 				m_imageCount,
 				width,
 				height,
 				DXGI_FORMAT_R8G8B8A8_UNORM,
-				ResolveDX12SwapchainFlags(m_desc.allowTearing));
+				m_swapchainFlags);
 			if (FAILED(hr))
 			{
 				NLS_LOG_ERROR(
 					"NativeDX12Swapchain::Resize: ResizeBuffers failed with hr=" +
 					std::to_string(hr) +
 					" requested=" +
-					std::to_string(width) + "x" + std::to_string(height));
+					std::to_string(width) + "x" + std::to_string(height) +
+					" flags=" + std::to_string(m_swapchainFlags) +
+					" backbufferRefs={" + backbufferReferenceCounts + "}");
 				RecreateBackbufferViews();
 				return false;
 			}
@@ -433,10 +526,10 @@ namespace NLS::Render::Backend
 		return true;
 	}
 
-	NLS::Render::RHI::NativeHandle NativeDX12Swapchain::GetNativeSwapchainHandle()
+	NLS::Render::NativeHandle NativeDX12Swapchain::GetNativeSwapchainHandle()
 	{
 #if defined(_WIN32)
-		return { NLS::Render::RHI::BackendType::DX12, m_swapchain.Get() };
+		return { NLS::Render::BackendType::DX12, m_swapchain.Get() };
 #else
 		return {};
 #endif
@@ -463,6 +556,9 @@ namespace NLS::Render::Backend
 			NLS_LOG_ERROR("NativeDX12Swapchain::RecreateBackbufferViews: failed to query swapchain desc.");
 			return;
 		}
+			// Creation can retry with fewer flags after an adapter rejects the requested configuration.
+			// ResizeBuffers must use the flags of the live swapchain, not reconstruct the original request.
+			m_swapchainFlags = swapchainDesc.Flags;
 
 		const DXGI_FORMAT backbufferFormat = swapchainDesc.Format == DXGI_FORMAT_UNKNOWN
 			? DXGI_FORMAT_R8G8B8A8_UNORM

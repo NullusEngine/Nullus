@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 // Metadata for a script shipped by Nullus rather than imported from a game
 // project's Assets folder.  The ScriptAsset is still the single payload used
@@ -33,7 +33,7 @@ public:
 
     static const std::vector<BuiltInScriptDescriptor>& GetAll();
     static const BuiltInScriptDescriptor* FindByAssetId(
-        const NLS::Core::Assets::AssetId& assetId);
+        const NLS::Core::AssetId& assetId);
     static void Clear();
 };
 }

@@ -10,24 +10,24 @@
 #include <memory>
 #include <vector>
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	struct ShaderReflection;
 }
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 	struct NLS_RENDER_API DepthStencilStateDesc
 	{
 		bool depthTest = true;
 		bool depthWrite = true;
-		NLS::Render::Settings::EComparaisonAlgorithm depthCompare = NLS::Render::Settings::EComparaisonAlgorithm::LESS;
+		NLS::Render::EComparaisonAlgorithm depthCompare = NLS::Render::EComparaisonAlgorithm::LESS;
 	};
 
 	struct NLS_RENDER_API RasterStateDesc
 	{
 		bool culling = true;
-		NLS::Render::Settings::ECullFace cullFace = NLS::Render::Settings::ECullFace::BACK;
+		NLS::Render::ECullFace cullFace = NLS::Render::ECullFace::BACK;
 	};
 
 	struct NLS_RENDER_API BlendStateDesc
@@ -38,8 +38,8 @@ namespace NLS::Render::RHI
 
 	struct NLS_RENDER_API ShaderStageDesc
 	{
-		ShaderStage stage = ShaderStage::Vertex;
-		ShaderCompiler::ShaderTargetPlatform targetPlatform = ShaderCompiler::ShaderTargetPlatform::Unknown;
+		ShaderCompilationStage stage = ShaderCompilationStage::Vertex;
+		ShaderTargetPlatform targetPlatform = ShaderTargetPlatform::Unknown;
 		std::string entryPoint = "main";
 		std::vector<uint8_t> bytecode;
 	};
@@ -63,13 +63,13 @@ namespace NLS::Render::RHI
 	struct NLS_RENDER_API GraphicsPipelineDesc
 	{
 		std::vector<ShaderStageDesc> shaderStages;
-		std::shared_ptr<const NLS::Render::Resources::ShaderReflection> reflection;
+		std::shared_ptr<const NLS::Render::ShaderReflection> reflection;
 		PipelineLayoutDesc layout;
 		AttachmentLayoutDesc attachmentLayout;
 		RasterStateDesc rasterState;
 		DepthStencilStateDesc depthStencilState;
 		BlendStateDesc blendState;
-		NLS::Render::Settings::EPrimitiveMode primitiveMode = NLS::Render::Settings::EPrimitiveMode::TRIANGLES;
+		NLS::Render::EPrimitiveMode primitiveMode = NLS::Render::EPrimitiveMode::TRIANGLES;
 		int gpuInstances = 1;
 	};
 }

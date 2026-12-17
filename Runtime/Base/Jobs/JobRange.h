@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace NLS::Base::Jobs
+namespace NLS::Base
 {
     struct NLS_BASE_API JobBlockRange
     {

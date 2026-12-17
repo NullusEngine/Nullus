@@ -27,8 +27,8 @@ enum PlaneData
 
 namespace
 {
-using Mesh = NLS::Render::Resources::Mesh;
-using BoundingSphere = NLS::Render::Geometry::BoundingSphere;
+using Mesh = NLS::Render::Mesh;
+using BoundingSphere = NLS::Render::BoundingSphere;
 constexpr float kFrustumPlaneEpsilon = 0.00001f;
 
 void NormalizePlane(float frustum[6][4], int side)
@@ -45,7 +45,7 @@ void NormalizePlane(float frustum[6][4], int side)
 }
 }
 
-namespace NLS::Render::Data
+namespace NLS::Render
 {
 void Frustum::CalculateFrustum(const Maths::Matrix4& viewProjection)
 {
@@ -151,13 +151,13 @@ bool Frustum::BoundingSphereInFrustum(const BoundingSphere& boundingSphere, cons
 
 bool Frustum::BoundsInFrustum(const Bounds& bounds, const Maths::Matrix4& transform) const
 {
-	const auto corners = Render::Geometry::BuildBoundsCorners(bounds);
+	const auto corners = Render::BuildBoundsCorners(bounds);
 	for (int i = 0; i < 6; i++)
 	{
 		bool hasCornerInsidePlane = false;
 		for (const auto& corner : corners)
 		{
-			const auto point = Render::Geometry::TransformPoint(transform, corner);
+			const auto point = Render::TransformPoint(transform, corner);
 			if (m_frustum[i][A] * point.x + m_frustum[i][B] * point.y + m_frustum[i][C] * point.z + m_frustum[i][D] >= -kFrustumPlaneEpsilon)
 			{
 				hasCornerInsidePlane = true;

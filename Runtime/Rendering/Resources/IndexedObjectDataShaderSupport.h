@@ -11,13 +11,13 @@
 #include "Rendering/Resources/ShaderParameterStruct.h"
 #include "Rendering/Resources/ShaderReflection.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 inline constexpr uint32_t kIndexedObjectDataPushConstantSize =
-    sizeof(NLS::Render::Data::ObjectDrawConstants);
-inline constexpr NLS::Render::RHI::ShaderStageMask kIndexedObjectDataPushConstantStageMask =
-    NLS::Render::RHI::ShaderStageMask::Vertex |
-    NLS::Render::RHI::ShaderStageMask::Fragment;
+    sizeof(NLS::Render::ObjectDrawConstants);
+inline constexpr NLS::Render::ShaderStageMask kIndexedObjectDataPushConstantStageMask =
+    NLS::Render::ShaderStageMask::Vertex |
+    NLS::Render::ShaderStageMask::Fragment;
 
 static_assert(kIndexedObjectDataPushConstantSize == 16u);
 
@@ -39,7 +39,7 @@ struct ObjectDrawConstantsValidation
 {
     ObjectDrawConstantsStatus status = ObjectDrawConstantsStatus::Absent;
     std::string diagnostic;
-    NLS::Render::RHI::ShaderStageMask stageMask = NLS::Render::RHI::ShaderStageMask::None;
+    NLS::Render::ShaderStageMask stageMask = NLS::Render::ShaderStageMask::None;
 
     [[nodiscard]] bool IsCompatible() const
     {
@@ -58,8 +58,6 @@ struct IndexedObjectDataShaderValidation
     }
 };
 
-namespace Detail
-{
 struct ObjectDataDeclarationValidation
 {
     bool present = false;
@@ -78,13 +76,13 @@ inline ObjectDataDeclarationValidation ValidateParameterStructObjectData(
 
             const bool compatible =
                 parameterStruct.groupKind == ShaderParameterGroupKind::Object &&
-                parameterStruct.descriptorSet == NLS::Render::RHI::BindingPointMap::kObjectDescriptorSet &&
-                parameterStruct.registerSpace == NLS::Render::RHI::BindingPointMap::kObjectBindingSpace &&
-                member.type == NLS::Render::RHI::BindingType::StructuredBuffer &&
+                parameterStruct.descriptorSet == NLS::Render::BindingPointMap::kObjectDescriptorSet &&
+                parameterStruct.registerSpace == NLS::Render::BindingPointMap::kObjectBindingSpace &&
+                member.type == NLS::Render::BindingType::StructuredBuffer &&
                 member.binding == 0u &&
                 member.count == 1u &&
                 member.elementStride == sizeof(NLS::Maths::Matrix4) &&
-                NLS::Render::RHI::HasShaderStage(member.stageMask, NLS::Render::RHI::ShaderStageMask::Vertex);
+                NLS::Render::HasShaderStage(member.stageMask, NLS::Render::ShaderStageMask::Vertex);
             return { true, compatible };
         }
     }
@@ -101,11 +99,11 @@ inline ObjectDataDeclarationValidation ValidateReflectionObjectData(const Shader
 
         const bool compatible =
             property.kind == ShaderResourceKind::StructuredBuffer &&
-            property.bindingSpace == NLS::Render::RHI::BindingPointMap::kObjectBindingSpace &&
+            property.bindingSpace == NLS::Render::BindingPointMap::kObjectBindingSpace &&
             property.bindingIndex == 0u &&
             property.arraySize == 1 &&
             property.byteSize == sizeof(NLS::Maths::Matrix4) &&
-            NLS::Render::RHI::HasShaderStage(property.stageMask, NLS::Render::RHI::ShaderStageMask::Vertex);
+            NLS::Render::HasShaderStage(property.stageMask, NLS::Render::ShaderStageMask::Vertex);
         return { true, compatible };
     }
 
@@ -124,13 +122,13 @@ inline ObjectDataDeclarationValidation ValidateParameterStructInstanceObjectIndi
 
             const bool compatible =
                 parameterStruct.groupKind == ShaderParameterGroupKind::Object &&
-                parameterStruct.descriptorSet == NLS::Render::RHI::BindingPointMap::kObjectDescriptorSet &&
-                parameterStruct.registerSpace == NLS::Render::RHI::BindingPointMap::kObjectBindingSpace &&
-                member.type == NLS::Render::RHI::BindingType::StructuredBuffer &&
+                parameterStruct.descriptorSet == NLS::Render::BindingPointMap::kObjectDescriptorSet &&
+                parameterStruct.registerSpace == NLS::Render::BindingPointMap::kObjectBindingSpace &&
+                member.type == NLS::Render::BindingType::StructuredBuffer &&
                 member.binding == 1u &&
                 member.count == 1u &&
                 member.elementStride == sizeof(uint32_t) &&
-                NLS::Render::RHI::HasShaderStage(member.stageMask, NLS::Render::RHI::ShaderStageMask::Vertex);
+                NLS::Render::HasShaderStage(member.stageMask, NLS::Render::ShaderStageMask::Vertex);
             return { true, compatible };
         }
     }
@@ -148,11 +146,11 @@ inline ObjectDataDeclarationValidation ValidateReflectionInstanceObjectIndices(
 
         const bool compatible =
             property.kind == ShaderResourceKind::StructuredBuffer &&
-            property.bindingSpace == NLS::Render::RHI::BindingPointMap::kObjectBindingSpace &&
+            property.bindingSpace == NLS::Render::BindingPointMap::kObjectBindingSpace &&
             property.bindingIndex == 1u &&
             property.arraySize == 1 &&
             property.byteSize == sizeof(uint32_t) &&
-            NLS::Render::RHI::HasShaderStage(property.stageMask, NLS::Render::RHI::ShaderStageMask::Vertex);
+            NLS::Render::HasShaderStage(property.stageMask, NLS::Render::ShaderStageMask::Vertex);
         return { true, compatible };
     }
 
@@ -188,14 +186,13 @@ inline bool HasExpectedObjectDrawConstantMembers(const ShaderConstantBufferDesc&
     return true;
 }
 
-inline bool HasExpectedObjectDrawConstantStages(const NLS::Render::RHI::ShaderStageMask stageMask)
+inline bool HasExpectedObjectDrawConstantStages(const NLS::Render::ShaderStageMask stageMask)
 {
     const bool hasGraphicsConsumer =
-        NLS::Render::RHI::HasShaderStage(stageMask, NLS::Render::RHI::ShaderStageMask::Vertex) ||
-        NLS::Render::RHI::HasShaderStage(stageMask, NLS::Render::RHI::ShaderStageMask::Fragment);
+        NLS::Render::HasShaderStage(stageMask, NLS::Render::ShaderStageMask::Vertex) ||
+        NLS::Render::HasShaderStage(stageMask, NLS::Render::ShaderStageMask::Fragment);
     return hasGraphicsConsumer &&
-        !NLS::Render::RHI::HasShaderStage(stageMask, NLS::Render::RHI::ShaderStageMask::Compute);
-}
+        !NLS::Render::HasShaderStage(stageMask, NLS::Render::ShaderStageMask::Compute);
 }
 
 inline ObjectDrawConstantsValidation ValidateObjectDrawConstants(const Shader& shader)
@@ -220,7 +217,7 @@ inline ObjectDrawConstantsValidation ValidateObjectDrawConstants(const Shader& s
         return {};
 
     const bool usesObjectDrawBinding =
-        objectConstants->bindingSpace == NLS::Render::RHI::BindingPointMap::kObjectBindingSpace &&
+        objectConstants->bindingSpace == NLS::Render::BindingPointMap::kObjectBindingSpace &&
         objectConstants->bindingIndex == 1u;
     if (usesObjectDrawBinding && objectConstants->byteSize == sizeof(uint32_t))
         return {};
@@ -233,8 +230,8 @@ inline ObjectDrawConstantsValidation ValidateObjectDrawConstants(const Shader& s
         };
     }
 
-    if (!Detail::HasExpectedObjectDrawConstantStages(objectConstants->stageMask) ||
-        !Detail::HasExpectedObjectDrawConstantMembers(*objectConstants))
+    if (!HasExpectedObjectDrawConstantStages(objectConstants->stageMask) ||
+        !HasExpectedObjectDrawConstantMembers(*objectConstants))
     {
         return {
             ObjectDrawConstantsStatus::Incompatible,
@@ -250,11 +247,11 @@ inline IndexedObjectDataShaderValidation ValidateIndexedObjectDataShader(const S
     const auto parameterStructs = shader.GetParameterStructs();
     const auto reflection = shader.GetReflectionSnapshot();
     const auto objectData = !parameterStructs.empty()
-        ? Detail::ValidateParameterStructObjectData(parameterStructs)
-        : Detail::ValidateReflectionObjectData(*reflection);
+        ? ValidateParameterStructObjectData(parameterStructs)
+        : ValidateReflectionObjectData(*reflection);
     const auto instanceObjectIndices = !parameterStructs.empty()
-        ? Detail::ValidateParameterStructInstanceObjectIndices(parameterStructs)
-        : Detail::ValidateReflectionInstanceObjectIndices(*reflection);
+        ? ValidateParameterStructInstanceObjectIndices(parameterStructs)
+        : ValidateReflectionInstanceObjectIndices(*reflection);
 
     if (!objectData.present)
         return {};
@@ -289,9 +286,9 @@ inline IndexedObjectDataShaderValidation ValidateIndexedObjectDataShader(const S
             objectConstants.diagnostic
         };
     }
-    if (!NLS::Render::RHI::HasShaderStage(
+    if (!NLS::Render::HasShaderStage(
         objectConstants.stageMask,
-        NLS::Render::RHI::ShaderStageMask::Vertex))
+        NLS::Render::ShaderStageMask::Vertex))
     {
         return {
             IndexedObjectDataShaderStatus::Incompatible,
@@ -311,15 +308,15 @@ inline bool ShaderUsesInstanceObjectIndirection(const Shader& shader)
 {
     const auto parameterStructs = shader.GetParameterStructs();
     const auto indirection = !parameterStructs.empty()
-        ? Detail::ValidateParameterStructInstanceObjectIndices(parameterStructs)
-        : Detail::ValidateReflectionInstanceObjectIndices(*shader.GetReflectionSnapshot());
+        ? ValidateParameterStructInstanceObjectIndices(parameterStructs)
+        : ValidateReflectionInstanceObjectIndices(*shader.GetReflectionSnapshot());
     return indirection.present && indirection.compatible;
 }
 
-inline bool BackendSupportsIndexedObjectDataPushConstants(const NLS::Render::RHI::NativeBackendType backend)
+inline bool BackendSupportsIndexedObjectDataPushConstants(const NLS::Render::NativeBackendType backend)
 {
-    return backend == NLS::Render::RHI::NativeBackendType::DX12 ||
-        backend == NLS::Render::RHI::NativeBackendType::Vulkan ||
-        backend == NLS::Render::RHI::NativeBackendType::Metal;
+    return backend == NLS::Render::NativeBackendType::DX12 ||
+        backend == NLS::Render::NativeBackendType::Vulkan ||
+        backend == NLS::Render::NativeBackendType::Metal;
 }
 }

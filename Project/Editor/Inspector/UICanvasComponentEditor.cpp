@@ -9,23 +9,23 @@
 
 #include <Components/UICanvasComponent.h>
 #include <Core/ServiceLocator.h>
-#include <Engine/UI/UIDocumentSourceResolver.h>
+#include <UI/Documents/UIDocumentSourceResolver.h>
 
 #include "Core/Context.h"
 #include "Core/EditorActions.h"
 #include "Inspector/NativeReflectionAdapter.h"
 #include "Panels/UIDocumentDesigner.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 namespace
 {
-std::filesystem::path ResolveDocumentSourcePath(const Engine::UI::UIDocumentReference& reference)
+std::filesystem::path ResolveDocumentSourcePath(const NLS::UI::UIDocumentReference& reference)
 {
     // One resolution implementation for editor, designer and runtime. A second
     // join here used to fold the project assets folder into itself and produce
     // "<project>/Assets/Assets/<document>.ui" for "Assets/..." references.
-    const auto resolved = Engine::UI::ResolveUIDocumentSourcePath(reference);
+    const auto resolved = NLS::UI::ResolveUIDocumentSourcePath(reference);
     if (resolved.empty())
     {
         // Keep an absolute reference usable for diagnostics even when the host
@@ -40,8 +40,6 @@ std::filesystem::path ResolveDocumentSourcePath(const Engine::UI::UIDocumentRefe
 
 void UICanvasComponentEditor::OnInspectorGUI()
 {
-    serializedObject().Update();
-
     const auto document = serializedObject().FindProperty("document");
     if (!document)
     {
@@ -55,8 +53,8 @@ void UICanvasComponentEditor::OnInspectorGUI()
 
     const auto documentValue = document.GetValue();
     const auto reference = documentValue.IsValid()
-        ? documentValue.GetValue<Engine::UI::UIDocumentReference>()
-        : Engine::UI::UIDocumentReference {};
+        ? documentValue.GetValue<NLS::UI::UIDocumentReference>()
+        : NLS::UI::UIDocumentReference {};
     const auto sourcePath = ResolveDocumentSourcePath(reference);
     const auto targetHandle = target() != nullptr
         ? std::optional<InspectorTargetHandle>(*target())
@@ -67,14 +65,14 @@ void UICanvasComponentEditor::OnInspectorGUI()
         {
             if (!targetHandle.has_value())
                 return;
-            auto* canvas = dynamic_cast<Engine::Components::UICanvasComponent*>(
+            auto* canvas = dynamic_cast<Engine::UICanvasComponent*>(
                 NativeReflectionAdapter::ResolveObject(*targetHandle));
             if (canvas == nullptr)
                 return;
             const auto source = ResolveDocumentSourcePath(canvas->GetDocumentReference());
             if (source.empty())
                 return;
-            auto& designer = EDITOR_PANEL(NLS::Editor::Panels::UIDocumentDesigner, "UI Document Designer");
+            auto& designer = EDITOR_PANEL(NLS::Editor::UIDocumentDesigner, "UI Document Designer");
             if (designer.OpenDocument(source))
             {
                 designer.Open();
@@ -84,7 +82,7 @@ void UICanvasComponentEditor::OnInspectorGUI()
         !sourcePath.empty(),
         sourcePath.empty() ? "Assign a UI document first" : "Open this UI document in the UI Designer");
 
-    using Canvas = Engine::Components::UICanvasComponent;
+    using Canvas = Engine::UICanvasComponent;
     const auto readEnum = [this](const std::string_view path, const auto fallback)
     {
         const auto property = serializedObject().FindProperty(path);
@@ -123,4 +121,4 @@ void UICanvasComponentEditor::OnInspectorGUI()
 
     (void)ApplyModifiedProperties();
 }
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

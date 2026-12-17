@@ -7,7 +7,7 @@
 #include "Profiling/Profiler.h"
 #include "Rendering/Core/CompositeRenderer.h"
 
-namespace NLS::Render::Core
+namespace NLS::Render
 {
 namespace
 {
@@ -21,7 +21,7 @@ namespace
 
     RenderPreparationCounterSnapshot CaptureRenderPreparationCounterSnapshot(
         const CompositeRenderer& renderer,
-        const Resources::Material* material)
+        const Material* material)
     {
         RenderPreparationCounterSnapshot snapshot;
         snapshot.uniformBindingSetCreationCount = renderer.GetExplicitUniformBindingSetCreationCount();
@@ -36,7 +36,7 @@ namespace
 
     std::pair<uint64_t, uint64_t> CalculateRenderPreparationCounterDelta(
         const CompositeRenderer& renderer,
-        const Resources::Material* material,
+        const Material* material,
         const RenderPreparationCounterSnapshot& snapshot)
     {
         const auto materialBindingSetDelta = material != nullptr
@@ -55,12 +55,12 @@ namespace
     }
 }
 
-CompositeRenderer::CompositeRenderer(Context::Driver& p_driver)
+CompositeRenderer::CompositeRenderer(Driver& p_driver)
     : ABaseRenderer(p_driver)
 {
 }
 
-void CompositeRenderer::BeginFrame(const Data::FrameDescriptor& p_frameDescriptor)
+void CompositeRenderer::BeginFrame(const FrameDescriptor& p_frameDescriptor)
 {
     NLS_PROFILE_SCOPE();
     m_rendererStats.BeginFrame();
@@ -81,7 +81,7 @@ void CompositeRenderer::BeginFrame(const Data::FrameDescriptor& p_frameDescripto
     }
 }
 
-void CompositeRenderer::BeginFrameForBackgroundPreview(const Data::FrameDescriptor& p_frameDescriptor)
+void CompositeRenderer::BeginFrameForBackgroundPreview(const FrameDescriptor& p_frameDescriptor)
 {
     NLS_PROFILE_SCOPE();
     m_rendererStats.BeginFrame();
@@ -111,7 +111,7 @@ void CompositeRenderer::DrawFrame()
     DrawRegisteredPasses();
 }
 
-void CompositeRenderer::ExecutePass(Core::ARenderPass& pass)
+void CompositeRenderer::ExecutePass(ARenderPass& pass)
 {
     if (!m_compositeFrameActive)
         return;
@@ -119,7 +119,7 @@ void CompositeRenderer::ExecutePass(Core::ARenderPass& pass)
     ExecutePass(pass, CreatePipelineState());
 }
 
-void CompositeRenderer::ExecutePass(Core::ARenderPass& pass, PipelineState pso)
+void CompositeRenderer::ExecutePass(ARenderPass& pass, PipelineState pso)
 {
     if (!m_compositeFrameActive)
         return;
@@ -205,9 +205,9 @@ void CompositeRenderer::EndFrame()
     if (m_frameObjectBindingProvider != nullptr)
         m_frameObjectBindingProvider->EndFrame();
     ClearDescriptors();
-    if (Context::DriverRendererAccess::IsThreadedRenderingEnabled(m_driver))
+    if (DriverRendererAccess::IsThreadedRenderingEnabled(m_driver))
     {
-        if (const auto telemetry = Context::DriverRendererAccess::TryGetThreadedFrameTelemetry(m_driver);
+        if (const auto telemetry = DriverRendererAccess::TryGetThreadedFrameTelemetry(m_driver);
             telemetry.has_value())
         {
             m_rendererStats.SetThreadedFrameTelemetry(telemetry.value());
@@ -256,7 +256,7 @@ void CompositeRenderer::OnThreadedFramePublishFailed()
 
 void CompositeRenderer::DrawEntity(
     PipelineState p_pso,
-    const Entities::Drawable& p_drawable,
+    const Drawable& p_drawable,
     std::string_view lightMode
 )
 {
@@ -264,7 +264,7 @@ void CompositeRenderer::DrawEntity(
     if (!m_compositeFrameActive)
         return;
 
-    const bool usesThreadedRendering = Context::DriverRendererAccess::IsThreadedRenderingEnabled(m_driver);
+    const bool usesThreadedRendering = DriverRendererAccess::IsThreadedRenderingEnabled(m_driver);
 
     auto* effectiveMaterial = p_drawable.material;
     auto* effectiveShader = effectiveMaterial != nullptr
@@ -348,9 +348,9 @@ void CompositeRenderer::DrawEntity(
 }
 
 void CompositeRenderer::DrawEntity(
-    const Entities::Drawable& p_drawable,
-    Resources::MaterialPipelineStateOverrides pipelineOverrides,
-    Settings::EComparaisonAlgorithm depthCompareOverride,
+    const Drawable& p_drawable,
+    MaterialPipelineStateOverrides pipelineOverrides,
+    EComparaisonAlgorithm depthCompareOverride,
     std::string_view lightMode)
 {
     if (p_drawable.material == nullptr)
@@ -365,10 +365,10 @@ void CompositeRenderer::DrawEntity(
 }
 
 void CompositeRenderer::DrawEntity(
-    const Entities::Drawable& p_drawable,
-    Resources::Material& effectiveMaterial,
-    Resources::MaterialPipelineStateOverrides pipelineOverrides,
-    Settings::EComparaisonAlgorithm depthCompareOverride,
+    const Drawable& p_drawable,
+    Material& effectiveMaterial,
+    MaterialPipelineStateOverrides pipelineOverrides,
+    EComparaisonAlgorithm depthCompareOverride,
     std::string_view lightMode)
 {
     NLS_PROFILE_SCOPE();
@@ -376,7 +376,7 @@ void CompositeRenderer::DrawEntity(
         return;
 
     auto effectivePso = CreatePipelineState();
-    const bool usesThreadedRendering = Context::DriverRendererAccess::IsThreadedRenderingEnabled(m_driver);
+    const bool usesThreadedRendering = DriverRendererAccess::IsThreadedRenderingEnabled(m_driver);
 
     auto* effectiveShader = lightMode.empty()
         ? effectiveMaterial.GetShader()
@@ -464,8 +464,8 @@ void CompositeRenderer::DrawEntity(
 
 bool CompositeRenderer::CaptureRecordedDrawCommand(
     PipelineState p_pso,
-    const Entities::Drawable& p_drawable,
-    Context::RecordedDrawCommandInput& outDraw,
+    const Drawable& p_drawable,
+    RecordedDrawCommandInput& outDraw,
     std::string_view lightMode)
 {
     if (!m_compositeFrameActive)
@@ -497,7 +497,7 @@ bool CompositeRenderer::CaptureRecordedDrawCommand(
         return true;
     };
 
-    const bool usesThreadedRendering = Context::DriverRendererAccess::IsThreadedRenderingEnabled(m_driver);
+    const bool usesThreadedRendering = DriverRendererAccess::IsThreadedRenderingEnabled(m_driver);
 
     auto* effectiveMaterial = p_drawable.material;
     auto* effectiveShader = effectiveMaterial != nullptr
@@ -539,10 +539,10 @@ bool CompositeRenderer::CaptureRecordedDrawCommand(
 }
 
 bool CompositeRenderer::CaptureRecordedDrawCommand(
-    const Entities::Drawable& p_drawable,
-    Resources::MaterialPipelineStateOverrides pipelineOverrides,
-    Settings::EComparaisonAlgorithm depthCompareOverride,
-    Context::RecordedDrawCommandInput& outDraw)
+    const Drawable& p_drawable,
+    MaterialPipelineStateOverrides pipelineOverrides,
+    EComparaisonAlgorithm depthCompareOverride,
+    RecordedDrawCommandInput& outDraw)
 {
     return CaptureRecordedDrawCommand(
         p_drawable,
@@ -553,11 +553,11 @@ bool CompositeRenderer::CaptureRecordedDrawCommand(
 }
 
 bool CompositeRenderer::CaptureRecordedDrawCommand(
-    const Entities::Drawable& p_drawable,
-    Resources::MaterialPipelineStateOverrides pipelineOverrides,
-    Settings::EComparaisonAlgorithm depthCompareOverride,
+    const Drawable& p_drawable,
+    MaterialPipelineStateOverrides pipelineOverrides,
+    EComparaisonAlgorithm depthCompareOverride,
     std::string_view lightMode,
-    Context::RecordedDrawCommandInput& outDraw)
+    RecordedDrawCommandInput& outDraw)
 {
     if (!m_compositeFrameActive)
         return false;
@@ -589,7 +589,7 @@ bool CompositeRenderer::CaptureRecordedDrawCommand(
     };
 
     auto effectivePso = CreatePipelineState();
-    const bool usesThreadedRendering = Context::DriverRendererAccess::IsThreadedRenderingEnabled(m_driver);
+    const bool usesThreadedRendering = DriverRendererAccess::IsThreadedRenderingEnabled(m_driver);
 
     auto* effectiveMaterial = p_drawable.material;
     auto* effectiveShader = effectiveMaterial != nullptr
@@ -654,13 +654,13 @@ bool CompositeRenderer::HasFrameObjectBindingProvider() const
     return m_frameObjectBindingProvider != nullptr;
 }
 
-void CompositeRenderer::SetDebugDrawService(std::unique_ptr<Debug::DebugDrawService> service)
+void CompositeRenderer::SetDebugDrawService(std::unique_ptr<DebugDrawService> service)
 {
     NLS_ASSERT(!m_isDrawing, "You cannot swap the debug draw service while drawing.");
     m_debugDrawService = std::move(service);
 }
 
-Debug::DebugDrawService* CompositeRenderer::GetDebugDrawService() const
+DebugDrawService* CompositeRenderer::GetDebugDrawService() const
 {
     return m_debugDrawService.get();
 }
@@ -670,12 +670,12 @@ bool CompositeRenderer::HasDebugDrawService() const
     return m_debugDrawService != nullptr;
 }
 
-Data::FrameInfo CompositeRenderer::GetFrameInfo() const
+FrameInfo CompositeRenderer::GetFrameInfo() const
 {
     return m_rendererStats.GetFrameInfo();
 }
 
-Data::FrameInfo CompositeRenderer::GetCumulativeFrameInfo() const
+FrameInfo CompositeRenderer::GetCumulativeFrameInfo() const
 {
     return m_rendererStats.GetCumulativeFrameInfo();
 }
@@ -695,7 +695,7 @@ void CompositeRenderer::FinalizeFrameStatistics()
     m_rendererStats.EndFrame();
 }
 
-void CompositeRenderer::RecordPickingDiagnostics(const Data::PickingDiagnostics& diagnostics)
+void CompositeRenderer::RecordPickingDiagnostics(const PickingDiagnostics& diagnostics)
 {
     m_rendererStats.RecordPickingDiagnostics(diagnostics);
 }
@@ -712,7 +712,7 @@ void CompositeRenderer::RecordObjectDataRevisionReuse(const bool hit)
 }
 
 void CompositeRenderer::RecordObjectDataRevisionFallback(
-    const Data::ObjectDataRevisionFallbackReason reason)
+    const ObjectDataRevisionFallbackReason reason)
 {
     m_rendererStats.RecordObjectDataRevisionFallback(reason);
 }

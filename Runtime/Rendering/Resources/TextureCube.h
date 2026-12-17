@@ -12,7 +12,7 @@ namespace NLS
 {
     class Image;
 }
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	/**
 	* Texture CubeMap

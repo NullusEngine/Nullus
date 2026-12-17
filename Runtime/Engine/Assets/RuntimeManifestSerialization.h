@@ -6,13 +6,18 @@
 #include <optional>
 #include <string>
 
-namespace NLS::Engine::Assets
+namespace NLS::Engine
 {
-// Serialises the runtime asset manifest that shipped packages carry next to
-// their content. The JSON form is the interface between the build pipeline and
-// the player runtime; GUIDs stay canonical so both sides resolve identically.
+/// @brief Encodes a development or packaged runtime manifest.
+/// @param manifest Versioned reference and file metadata.
+/// @return JSON containing GUID keys in v1 or path and local ID pairs in v2.
+/// @throws std::invalid_argument For unsupported schemas or invalid packaged references.
 NLS_ENGINE_API std::string SerializeRuntimeAssetManifest(const RuntimeAssetManifest& manifest);
+/// @brief Decodes runtime metadata and validates packaged roots, references and preload lists.
+/// @param json Serialized manifest.
+/// @param diagnostics Optional failure detail.
+/// @return A readable manifest or no value on failure.
 NLS_ENGINE_API std::optional<RuntimeAssetManifest> DeserializeRuntimeAssetManifest(
     const std::string& json,
     std::string* diagnostics = nullptr);
-} // namespace NLS::Engine::Assets
+} // namespace NLS::Engine

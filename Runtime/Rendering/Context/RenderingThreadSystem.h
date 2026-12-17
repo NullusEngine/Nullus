@@ -10,15 +10,15 @@
 #include "Rendering/Settings/RhiThreadMode.h"
 #include "TaskGraph/TaskGraph.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     // The mode is a rendering setting so DriverSettings can hold it without the
     // settings layer depending on the context layer.
-    using RhiThreadMode = NLS::Render::Settings::RhiThreadMode;
+    using RhiThreadMode = NLS::Render::RhiThreadMode;
 
     // Mode names come from the settings layer so there is exactly one spelling
     // per mode across the engine.
-    using NLS::Render::Settings::ToString;
+    using NLS::Render::ToString;
 
     /**
      * Work the rendering thread system drives. The owning module registers one
@@ -48,7 +48,7 @@ namespace NLS::Render::Context
         RhiThreadMode rhiThreadMode = RhiThreadMode::DedicatedThread;
         IRenderingThreadTick* tick = nullptr;
         // Null selects the process-lifetime global TaskGraph.
-        NLS::Base::TaskGraph::TaskGraph* taskGraph = nullptr;
+        NLS::Base::TaskGraph* taskGraph = nullptr;
         bool registerGameThread = true;
         std::chrono::milliseconds idleWait { 2 };
         std::string renderThreadName = "Render Thread";
@@ -84,14 +84,14 @@ namespace NLS::Render::Context
     public:
         // Null registers startup identity without starting workers. Driver later
         // attaches its TaskGraph using the resolved RHI execution budget.
-        explicit ScopedGameThread(NLS::Base::TaskGraph::TaskGraph* graph = nullptr);
+        explicit ScopedGameThread(NLS::Base::TaskGraph* graph = nullptr);
         ~ScopedGameThread();
 
         ScopedGameThread(const ScopedGameThread&) = delete;
         ScopedGameThread& operator=(const ScopedGameThread&) = delete;
 
     private:
-        NLS::Base::TaskGraph::TaskGraph* m_graph;
+        NLS::Base::TaskGraph* m_graph;
     };
 
     /**
@@ -151,7 +151,7 @@ namespace NLS::Render::Context
         /** Includes suspended owners that still depend on their TaskGraph. */
         [[nodiscard]] static bool HasRenderingThreadOwners();
         [[nodiscard]] static bool IsInRhiThread();
-        [[nodiscard]] static NLS::Base::TaskGraph::NamedThread GetCurrentNamedThread();
+        [[nodiscard]] static NLS::Base::NamedThread GetCurrentNamedThread();
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
         /**
@@ -160,6 +160,14 @@ namespace NLS::Render::Context
          * every later FlushRenderingCommands wait for a drain nobody can run.
          */
         [[nodiscard]] static uint32_t GetActiveRenderThreadCountForTesting();
+
+        /**
+         * Drops a stranded owner count so a fixture can start from a known state.
+         * A suite whose owner object is destroyed without unwinding leaves the
+         * count behind, and every later fixture then aborts in SetUp on
+         * HasRenderingThreadOwners() before it can clean anything up.
+         */
+        static void ResetRenderingThreadOwnerCountForTesting();
 #endif
 
         /**

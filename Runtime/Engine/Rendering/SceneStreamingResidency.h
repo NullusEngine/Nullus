@@ -13,7 +13,7 @@
 #include "Rendering/LargeSceneSettings.h"
 #include "Rendering/RenderScene.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 	struct NLS_ENGINE_API ScenePrimitiveHandleStableHash
 	{
@@ -133,7 +133,7 @@ namespace NLS::Engine::Rendering
 		std::vector<StreamingResourceDependency> dependencyClosure;
 		std::vector<ResidencyTicket> tickets;
 		std::vector<PrimitiveDependencyBinding> primitiveDependencyBindings;
-		NLS::Render::Data::LargeSceneTelemetry telemetry;
+		NLS::Render::LargeSceneTelemetry telemetry;
 
 		[[nodiscard]] const ResidencyTicket* FindTicket(uint64_t dependencyId) const;
 	};
@@ -141,7 +141,7 @@ namespace NLS::Engine::Rendering
 	struct NLS_ENGINE_API StreamingCommitResult
 	{
 		std::vector<ResidencyTicket> tickets;
-		NLS::Render::Data::LargeSceneTelemetry telemetry;
+		NLS::Render::LargeSceneTelemetry telemetry;
 		bool cpuBudgetExhausted = false;
 		bool ioBudgetExhausted = false;
 		bool gpuUploadBudgetExhausted = false;
@@ -171,47 +171,44 @@ namespace NLS::Engine::Rendering
 			const LargeSceneSettings& settings,
 			const StreamingResidencyFramePins& framePins);
 
-	private:
-		struct PrimitiveDependencyBinding
-		{
-			ScenePrimitiveHandle primitive;
-			uint64_t dependencyId = 0u;
+        /**
+         * @brief Captures the current state of the primitives in the latest residency plan.
+         * @return A snapshot independent of subsequent requests and evictions.
+         */
+        [[nodiscard]] RepresentationResidencySnapshot BuildRepresentationSnapshot() const;
 
-			[[nodiscard]] bool operator==(const PrimitiveDependencyBinding& other) const noexcept
-			{
-				return primitive == other.primitive && dependencyId == other.dependencyId;
-			}
-		};
+        /**
+         * @brief Identifies the primitive bindings and readiness used by the current snapshot.
+         * @return Revision local to this residency tracker, independent of frame age and priority.
+         */
+        [[nodiscard]] uint64_t GetRepresentationRevision() const noexcept
+        {
+            return m_representationRevision;
+        }
 
-		struct PrimitiveDependencyBindingHash
-		{
-			[[nodiscard]] size_t operator()(const PrimitiveDependencyBinding& binding) const noexcept
-			{
-				size_t hash = ScenePrimitiveHandleStableHash{}(binding.primitive);
-				hash ^= static_cast<size_t>(binding.dependencyId) + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
-				return hash;
-			}
-		};
+    private:
+        struct RegisteredDependency
+        {
+            StreamingResourceDependency resource;
+            uint64_t planRevision = 0u;
+            size_t planIndex = 0u;
+        };
 
-		[[nodiscard]] const StreamingResourceDependency* FindDependency(uint64_t dependencyId) const;
-		// Cached plan interest. The dependency closure only depends on which
-		// primitives are being rendered, so it is rebuilt only when that set
-		// changes; per-frame ticket aging still runs on every Plan call.
-		StreamingResidencyPlan m_lastPlan;
+        struct PrimitiveDependencies
+        {
+            std::vector<uint64_t> ids;
+            uint64_t planRevision = 0u;
+        };
+        StreamingResidencyPlan m_lastPlan;
 		bool m_hasCachedPlanInterest = false;
 		std::vector<ScenePrimitiveHandle> m_cachedVisiblePrimitiveHandles;
 		std::vector<ScenePrimitiveHandle> m_cachedRepresentationStreamingInterest;
-		std::unordered_map<uint64_t, uint32_t> m_cachedRequestCounts;
-		std::unordered_set<uint64_t> m_planVisitedDependencyIds;
-		std::unordered_set<PrimitiveDependencyBinding, PrimitiveDependencyBindingHash>
-			m_planPrimitiveDependencyBindings;
-		StreamingCommitResult m_lastCommitResult;
-		std::unordered_set<uint64_t> m_commitResultDependencyIds;
-		void AppendDependencyClosure(
-			uint64_t dependencyId,
-			StreamingResidencyPlan& plan,
-			std::unordered_set<uint64_t>& visitedDependencyIds) const;
-		ResidencyTicket& GetOrCreateTicket(
+        uint64_t m_planRevision = 0u;
+        uint64_t m_representationRevision = 1u;
+        std::vector<uint32_t> m_requestCounts;
+        StreamingCommitResult m_lastCommitResult;
+        void AppendDependencyClosure(uint64_t dependencyId, bool directRequest);
+        ResidencyTicket& GetOrCreateTicket(
 			uint64_t dependencyId,
 			uint32_t basePriority,
 			uint64_t frameSerial,
@@ -222,21 +219,16 @@ namespace NLS::Engine::Rendering
 			ResidencyTicket& ticket,
 			const StreamingResourceDependency& dependency,
 			ResidencyTicketState state);
-		void AppendResultTicket(
-			StreamingCommitResult& result,
-			std::unordered_set<uint64_t>& resultDependencyIds,
-			const ResidencyTicket& ticket) const;
-		void ApplyMemoryBudgetEviction(
-			const StreamingResidencyPlan& plan,
-			const LargeSceneSettings& settings,
-			const StreamingResidencyFramePins& framePins,
-			std::unordered_set<uint64_t>& resultDependencyIds,
-			StreamingCommitResult& result);
+        void ApplyMemoryBudgetEviction(
+            const StreamingResidencyPlan& plan,
+            const LargeSceneSettings& settings,
+            const StreamingResidencyFramePins& framePins,
+            std::vector<const ResidencyTicket*>& resultTickets,
+            StreamingCommitResult& result);
 
-		std::unordered_map<uint64_t, StreamingResourceDependency> dependencies;
-		std::unordered_set<PrimitiveDependencyBinding, PrimitiveDependencyBindingHash> primitiveDependencyBindings;
-		std::unordered_map<ScenePrimitiveHandle, std::vector<uint64_t>, ScenePrimitiveHandleStableHash> dependencyIdsByPrimitive;
-		std::unordered_map<uint64_t, ResidencyTicket> tickets;
+        std::unordered_map<uint64_t, RegisteredDependency> dependencies;
+        std::unordered_map<ScenePrimitiveHandle, PrimitiveDependencies, ScenePrimitiveHandleStableHash> dependencyIdsByPrimitive;
+        std::unordered_map<uint64_t, ResidencyTicket> tickets;
 		std::unordered_set<uint64_t> residentDependencyIds;
 		uint64_t residentCpuBytes = 0u;
 		uint64_t residentGpuBytes = 0u;

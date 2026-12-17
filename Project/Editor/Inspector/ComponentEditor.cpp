@@ -9,7 +9,7 @@
 
 #include <Scripting/ScriptComponent.h>
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 namespace
 {
@@ -25,7 +25,7 @@ std::string LowerAscii(std::string value)
 
 
 ComponentEditorContext::ComponentEditorContext(
-    Serialization::SerializedObject& serializedObject,
+    SerializedObject& serializedObject,
     InspectorTargetSet targets,
     const std::string_view searchText,
     ComponentEditorContextCallbacks callbacks)
@@ -68,7 +68,7 @@ bool ComponentEditorContext::DrawDefaultInspector()
 }
 
 bool ComponentEditorContext::PropertyField(
-    const Serialization::SerializedProperty& property,
+    const SerializedProperty& property,
     ComponentEditorPropertyOptions options)
 {
     if (!property || !MatchesSearch(property))
@@ -144,7 +144,7 @@ bool ComponentEditorContext::MatchesSearch(
         LowerAscii(std::string(path)).find(needle) != std::string::npos;
 }
 
-bool ComponentEditorContext::MatchesSearch(const Serialization::SerializedProperty& property) const
+bool ComponentEditorContext::MatchesSearch(const SerializedProperty& property) const
 {
     return MatchesSearch(
         property.GetDisplayName(),
@@ -154,19 +154,48 @@ bool ComponentEditorContext::MatchesSearch(const Serialization::SerializedProper
         LowerAscii(std::string(property.GetTooltip())).find(LowerAscii(m_searchText)) != std::string::npos;
 }
 
-void ComponentEditor::UpdateSerializedObject(const PropertyNode& componentNode)
+void ComponentEditor::Draw(ComponentEditorContext& context)
 {
-    Serialization::SerializedTargetSet targets;
+    BeginInspectorGUI(context);
+    try
+    {
+        if (!m_enabled)
+        {
+            OnEnable();
+            m_enabled = true;
+        }
+        OnInspectorGUI();
+    }
+    catch (...)
+    {
+        EndInspectorGUI();
+        throw;
+    }
+    EndInspectorGUI();
+}
+
+void ComponentEditor::Disable()
+{
+    if (!m_enabled)
+        return;
+    OnDisable();
+    m_enabled = false;
+}
+
+void ComponentEditor::UpdateSerializedObject(const PropertyNode& componentNode,
+    const SerializedInspectorMode mode)
+{
+    SerializedTargetSet targets;
     targets.targets = GetPropertyNodeTargets(componentNode);
     if (targets.targets.empty() && componentNode.target.IsValid())
         targets.targets = {componentNode.target};
     targets.Normalize();
 
-    const bool useAccessorStream = Serialization::AccessorSerializedBackend::Supports(targets);
+    const bool useAccessorStream = AccessorSerializedBackend::Supports(targets);
     const bool nativeReflectionTargets = !useAccessorStream && !targets.Empty() && std::all_of(
         targets.targets.begin(), targets.targets.end(), [](const InspectorTargetHandle& target)
         {
-            const auto* object = Serialization::NativeReflectionSerializedBackend::Resolve(target);
+            const auto* object = NativeReflectionSerializedBackend::Resolve(target);
             return object != nullptr;
         });
     const auto backendKind = useAccessorStream
@@ -176,15 +205,16 @@ void ComponentEditor::UpdateSerializedObject(const PropertyNode& componentNode)
     // Refresh values for a stable binding. Reset also clears expansion state
     // and local structure revisions, so it belongs to a target/backend change.
     // Keep staged previews until the control commits or cancels its gesture.
-    if (m_boundBackend == backendKind && m_boundTargets == targets && m_serializedObject.IsValid())
+    if (m_boundBackend == backendKind && m_boundTargets == targets && m_boundMode == mode &&
+        m_serializedObject.IsValid())
     {
-        if (!m_serializedObject.HasModifiedProperties())
-            m_serializedObject.Update();
+        (void)m_serializedObject.UpdateIfRequiredOrScript();
         return;
     }
 
     m_boundTargets = targets;
     m_boundBackend = backendKind;
+    m_boundMode = mode;
 
     // Getter/setter-backed component state has a native byte-stream backend of
     // its own. Do not reconstruct an Inspector presentation merely to reach
@@ -194,7 +224,8 @@ void ComponentEditor::UpdateSerializedObject(const PropertyNode& componentNode)
     {
         m_serializedObject.Reset(
             std::move(targets),
-            Serialization::AccessorSerializedBackend::Create());
+            AccessorSerializedBackend::Create(),
+            mode);
         return;
     }
 
@@ -205,12 +236,12 @@ void ComponentEditor::UpdateSerializedObject(const PropertyNode& componentNode)
     // TypeTree is built from ScriptFieldDescriptor.
     if (nativeReflectionTargets)
     {
-        auto backend = Serialization::NativeReflectionSerializedBackend::Create();
+        auto backend = NativeReflectionSerializedBackend::Create();
         // Unsupported reflected layouts stay unavailable until their codec is
         // registered; there is no getter/setter bridge fallback.
-        if (backend->BuildTypeTree(targets, Serialization::SerializedInspectorMode::Normal).Succeeded())
+        if (backend->BuildTypeTree(targets, mode).Succeeded())
         {
-            m_serializedObject.Reset(std::move(targets), std::move(backend));
+            m_serializedObject.Reset(std::move(targets), std::move(backend), mode);
             return;
         }
     }
@@ -240,7 +271,7 @@ bool ComponentEditor::DrawDefaultInspector()
 }
 
 bool ComponentEditor::PropertyField(
-    const Serialization::SerializedProperty& property,
+    const SerializedProperty& property,
     ComponentEditorPropertyOptions options)
 {
     return m_context != nullptr && m_context->PropertyField(property, std::move(options));
@@ -288,4 +319,4 @@ void DefaultComponentEditor::OnInspectorGUI()
 {
     DrawDefaultInspector();
 }
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

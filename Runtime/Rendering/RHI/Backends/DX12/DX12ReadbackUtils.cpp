@@ -1,4 +1,6 @@
 #include "Rendering/RHI/Backends/DX12/DX12ReadbackUtils.h"
+#include "Containers/Vector.h"
+#include "Rendering/Assets/TextureMipGenerator.h"
 
 #if defined(_WIN32)
 #include <array>
@@ -25,7 +27,7 @@
 #include "Rendering/RHI/Core/RHIResource.h"
 #endif
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
 #if defined(_WIN32)
     namespace
@@ -101,11 +103,29 @@ namespace NLS::Render::RHI::DX12
 
     DX12ReadbackRequestValidation ValidateDX12ReadbackRequest(
         DXGI_FORMAT sourceFormat,
-        NLS::Render::Settings::EPixelDataFormat requestedFormat,
-        NLS::Render::Settings::EPixelDataType requestedType)
+        NLS::Render::EPixelDataFormat requestedFormat,
+        NLS::Render::EPixelDataType requestedType)
     {
         DX12ReadbackRequestValidation validation{};
 
+        if (requestedFormat == EPixelDataFormat::RGBA && requestedType == EPixelDataType::FLOAT && (sourceFormat == DXGI_FORMAT_R16G16B16A16_FLOAT || sourceFormat == DXGI_FORMAT_R32G32B32A32_FLOAT))
+        {
+            validation.supported = true;
+            validation.destinationBytesPerPixel = 16;
+            return validation;
+        }
+        const bool packedDepth = sourceFormat == DXGI_FORMAT_R24G8_TYPELESS || sourceFormat == DXGI_FORMAT_D24_UNORM_S8_UINT;
+        const bool floatDepth = sourceFormat == DXGI_FORMAT_D32_FLOAT || sourceFormat == DXGI_FORMAT_R32_TYPELESS;
+        if (requestedFormat == EPixelDataFormat::DEPTH_COMPONENT || requestedFormat == EPixelDataFormat::STENCIL_INDEX)
+        {
+            const bool stencil = requestedFormat == EPixelDataFormat::STENCIL_INDEX;
+            validation.supported = stencil ? packedDepth && requestedType == EPixelDataType::UNSIGNED_BYTE :
+                                             (packedDepth || floatDepth) && requestedType == EPixelDataType::FLOAT;
+            validation.destinationBytesPerPixel = stencil ? 1u : 4u;
+            if (!validation.supported)
+                validation.reason = "Requested depth/stencil plane does not match the source texture";
+            return validation;
+        }
         const uint32_t sourceBytesPerPixel = GetDX12ReadbackBytesPerPixel(sourceFormat);
         if (sourceBytesPerPixel == 0u)
         {
@@ -113,7 +133,7 @@ namespace NLS::Render::RHI::DX12
             return validation;
         }
 
-        if (requestedType != NLS::Render::Settings::EPixelDataType::UNSIGNED_BYTE)
+        if (requestedType != NLS::Render::EPixelDataType::UNSIGNED_BYTE)
         {
             validation.reason = "DX12 readback currently supports only UNSIGNED_BYTE destination data";
             return validation;
@@ -121,12 +141,12 @@ namespace NLS::Render::RHI::DX12
 
         switch (requestedFormat)
         {
-        case NLS::Render::Settings::EPixelDataFormat::RGB:
-        case NLS::Render::Settings::EPixelDataFormat::BGR:
+        case NLS::Render::EPixelDataFormat::RGB:
+        case NLS::Render::EPixelDataFormat::BGR:
             validation.destinationBytesPerPixel = 3u;
             break;
-        case NLS::Render::Settings::EPixelDataFormat::RGBA:
-        case NLS::Render::Settings::EPixelDataFormat::BGRA:
+        case NLS::Render::EPixelDataFormat::RGBA:
+        case NLS::Render::EPixelDataFormat::BGRA:
             validation.destinationBytesPerPixel = 4u;
             break;
         default:
@@ -149,8 +169,8 @@ namespace NLS::Render::RHI::DX12
         const std::shared_ptr<RHITexture>& texture,
         uint32_t width,
         uint32_t height,
-        NLS::Render::Settings::EPixelDataFormat format,
-        NLS::Render::Settings::EPixelDataType type,
+        NLS::Render::EPixelDataFormat format,
+        NLS::Render::EPixelDataType type,
         void* data)
     {
         if (texture == nullptr)
@@ -227,7 +247,8 @@ namespace NLS::Render::RHI::DX12
             uint64_t fenceValue = 0u;
             DX12ReadbackLayout layout{};
             DX12ReadbackRequestValidation validation{};
-            NLS::Render::Settings::EPixelDataFormat format = NLS::Render::Settings::EPixelDataFormat::RGB;
+            bool packedDepth = false;
+            NLS::Render::EPixelDataFormat format = NLS::Render::EPixelDataFormat::RGB;
             uint32_t width = 0u;
             uint32_t height = 0u;
             void* data = nullptr;
@@ -278,9 +299,9 @@ namespace NLS::Render::RHI::DX12
             return mutex;
         }
 
-        std::vector<DX12AbandonedReadbackRetirement>& DX12AbandonedReadbackRetirements()
+        NLS::Vector<DX12AbandonedReadbackRetirement, NLS::Base::AllocationCategory::Rendering>& DX12AbandonedReadbackRetirements()
         {
-            static std::vector<DX12AbandonedReadbackRetirement> retirements;
+            static NLS::Vector<DX12AbandonedReadbackRetirement, NLS::Base::AllocationCategory::Rendering> retirements;
             return retirements;
         }
 
@@ -354,9 +375,9 @@ namespace NLS::Render::RHI::DX12
             return mutex;
         }
 
-        std::vector<DX12ReadbackQuarantinedSubmission>& DX12ReadbackQuarantine()
+        NLS::Vector<DX12ReadbackQuarantinedSubmission, NLS::Base::AllocationCategory::Rendering>& DX12ReadbackQuarantine()
         {
-            static std::vector<DX12ReadbackQuarantinedSubmission> submissions;
+            static NLS::Vector<DX12ReadbackQuarantinedSubmission, NLS::Base::AllocationCategory::Rendering> submissions;
             return submissions;
         }
 
@@ -414,12 +435,12 @@ namespace NLS::Render::RHI::DX12
 
             std::lock_guard<std::mutex> lock(DX12ReadbackQuarantineMutex());
             DX12ReadbackQuarantine().push_back(std::move(submission));
-            NLS::Render::Context::MarkLocatedDriverUnsafeGpuWorkQuarantined(
+            NLS::Render::MarkLocatedDriverUnsafeGpuWorkQuarantined(
                 "DX12 readback queued GPU work without a reliable fence; quarantined submitted resources hr=" +
                 std::to_string(signalResult));
             if (FAILED(deviceStatus))
             {
-                NLS::Render::Context::MarkLocatedDriverDeviceLost(
+                NLS::Render::MarkLocatedDriverDeviceLost(
                     "DX12 readback detected device lost after ExecuteCommandLists; quarantined submitted resources hr=" +
                     std::to_string(deviceStatus));
             }
@@ -436,11 +457,44 @@ namespace NLS::Render::RHI::DX12
                 static_cast<size_t>(pendingCopy.width) *
                 static_cast<size_t>(pendingCopy.validation.destinationBytesPerPixel);
 
-            if ((pendingCopy.format == NLS::Render::Settings::EPixelDataFormat::RGB ||
-                 pendingCopy.format == NLS::Render::Settings::EPixelDataFormat::BGR) &&
-                pendingCopy.layout.bytesPerPixel >= 3u)
+            if (pendingCopy.validation.destinationBytesPerPixel == 16 && pendingCopy.layout.bytesPerPixel == 8)
             {
-                const bool swapRedBlue = pendingCopy.format == NLS::Render::Settings::EPixelDataFormat::BGR;
+                for (uint32_t row = 0; row < pendingCopy.height; ++row)
+                {
+                    for (uint32_t component = 0; component < pendingCopy.width * 4; ++component)
+                    {
+                        uint16_t value = 0;
+                        std::memcpy(&value, srcBytes + row * sourceRowPitch + component * 2, sizeof(value));
+                        const float converted = HalfBitsToFloat(value);
+                        std::memcpy(dstBytes + row * packedRowSize + component * 4, &converted, sizeof(converted));
+                    }
+                }
+                return;
+            }
+            if (pendingCopy.format == EPixelDataFormat::STENCIL_INDEX || (pendingCopy.format == EPixelDataFormat::DEPTH_COMPONENT && pendingCopy.packedDepth))
+            {
+                for (uint32_t row = 0; row < pendingCopy.height; ++row)
+                {
+                    for (uint32_t col = 0; col < pendingCopy.width; ++col)
+                    {
+                        const auto* pixel = srcBytes + row * sourceRowPitch + col * pendingCopy.layout.bytesPerPixel;
+                        const size_t offset = static_cast<size_t>(row) * pendingCopy.width + col;
+                        if (pendingCopy.format == EPixelDataFormat::STENCIL_INDEX)
+                            dstBytes[offset] = pixel[pendingCopy.layout.bytesPerPixel - 1];
+                        else
+                        {
+                            uint32_t packed = 0;
+                            std::memcpy(&packed, pixel, sizeof(packed));
+                            const float depth = static_cast<float>(packed & 0xFFFFFFu) / 16777215.0f;
+                            std::memcpy(dstBytes + offset * sizeof(depth), &depth, sizeof(depth));
+                        }
+                    }
+                }
+                return;
+            }
+            if ((pendingCopy.format == NLS::Render::EPixelDataFormat::RGB || pendingCopy.format == NLS::Render::EPixelDataFormat::BGR) && pendingCopy.layout.bytesPerPixel >= 3u)
+            {
+                const bool swapRedBlue = pendingCopy.format == NLS::Render::EPixelDataFormat::BGR;
                 for (uint32_t row = 0; row < pendingCopy.height; ++row)
                 {
                     for (uint32_t col = 0; col < pendingCopy.width; ++col)
@@ -456,15 +510,13 @@ namespace NLS::Render::RHI::DX12
                 return;
             }
 
-            if (pendingCopy.format == NLS::Render::Settings::EPixelDataFormat::BGRA &&
-                pendingCopy.layout.bytesPerPixel >= 4u)
+            if (pendingCopy.format == NLS::Render::EPixelDataFormat::BGRA && pendingCopy.layout.bytesPerPixel >= 4u)
             {
                 for (uint32_t row = 0; row < pendingCopy.height; ++row)
                 {
                     for (uint32_t col = 0; col < pendingCopy.width; ++col)
                     {
-                        const size_t srcIdx =
-                            row * sourceRowPitch + col * static_cast<size_t>(pendingCopy.layout.bytesPerPixel);
+                        const size_t srcIdx = row * sourceRowPitch + col * static_cast<size_t>(pendingCopy.layout.bytesPerPixel);
                         const size_t dstIdx = (static_cast<size_t>(row) * pendingCopy.width + col) * 4u;
                         dstBytes[dstIdx + 0] = srcBytes[srcIdx + 2];
                         dstBytes[dstIdx + 1] = srcBytes[srcIdx + 1];
@@ -805,8 +857,8 @@ namespace NLS::Render::RHI::DX12
         uint32_t y,
         uint32_t width,
         uint32_t height,
-        NLS::Render::Settings::EPixelDataFormat format,
-        NLS::Render::Settings::EPixelDataType type,
+        NLS::Render::EPixelDataFormat format,
+        NLS::Render::EPixelDataType type,
         void* data)
     {
         auto result = Begin(device, graphicsQueue, texture, x, y, width, height, format, type, data);
@@ -827,8 +879,8 @@ namespace NLS::Render::RHI::DX12
         uint32_t y,
         uint32_t width,
         uint32_t height,
-        NLS::Render::Settings::EPixelDataFormat format,
-        NLS::Render::Settings::EPixelDataType type,
+        NLS::Render::EPixelDataFormat format,
+        NLS::Render::EPixelDataType type,
         void* data)
     {
         RetireCompletedDX12AbandonedReadbacks();
@@ -848,7 +900,7 @@ namespace NLS::Render::RHI::DX12
             return inputValidation;
 
         auto imgHandle = texture->GetNativeImageHandle();
-        ID3D12Resource* srcResource = (imgHandle.backend == NLS::Render::RHI::BackendType::DX12)
+        ID3D12Resource* srcResource = (imgHandle.backend == NLS::Render::BackendType::DX12)
             ? static_cast<ID3D12Resource*>(imgHandle.handle)
             : nullptr;
         if (srcResource == nullptr)
@@ -860,7 +912,23 @@ namespace NLS::Render::RHI::DX12
         if (maxX > srcDesc.Width || maxY > static_cast<uint64_t>(srcDesc.Height))
             return { DX12ReadbackStatusCode::InvalidArgument, "ReadPixels region exceeds source texture bounds" };
 
-        const auto readbackLayout = BuildDX12ReadbackLayout(srcDesc.Format, width, height);
+        const bool plane = format == EPixelDataFormat::DEPTH_COMPONENT || format == EPixelDataFormat::STENCIL_INDEX;
+        const UINT subresource = format == EPixelDataFormat::STENCIL_INDEX ? srcDesc.MipLevels * srcDesc.DepthOrArraySize : 0;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+        auto readbackLayout = BuildDX12ReadbackLayout(srcDesc.Format, width, height);
+        if (plane)
+        {
+            if (x || y || width != srcDesc.Width || height != srcDesc.Height || srcDesc.SampleDesc.Count != 1 || !(srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+                return {DX12ReadbackStatusCode::UnsupportedFormat, "Depth/stencil readback requires a complete single-sample attachment"};
+            UINT64 bytes = 0;
+            UINT64 rowSize = 0;
+            device->GetCopyableFootprints(&srcDesc, subresource, 1, 0, &footprint, nullptr, &rowSize, &bytes);
+            if (rowSize != static_cast<UINT64>(width) * 4 && !(format == EPixelDataFormat::STENCIL_INDEX && rowSize == width))
+                return {DX12ReadbackStatusCode::UnsupportedFormat, "Unexpected plane layout"};
+            readbackLayout.bytesPerPixel = static_cast<uint32_t>(rowSize / width);
+            readbackLayout.rowPitch = footprint.Footprint.RowPitch;
+            readbackLayout.readbackSize = bytes;
+        }
         if (readbackLayout.bytesPerPixel == 0u || readbackLayout.readbackSize == 0u)
             return { DX12ReadbackStatusCode::UnsupportedFormat, "ReadPixels could not build a DX12 readback layout" };
 
@@ -968,7 +1036,7 @@ namespace NLS::Render::RHI::DX12
         toCopySourceBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         toCopySourceBarrier.Transition.pResource = srcResource;
         toCopySourceBarrier.Transition.StateBefore =
-            NLS::Render::Backend::NativeDX12CommandBuffer::ToD3D12ResourceState(sourceBarrierStates.beforeCopy);
+            NLS::Render::NativeDX12CommandBuffer::ToD3D12ResourceState(sourceBarrierStates.beforeCopy);
         toCopySourceBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
         toCopySourceBarrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         if (toCopySourceBarrier.Transition.StateBefore != toCopySourceBarrier.Transition.StateAfter)
@@ -977,7 +1045,7 @@ namespace NLS::Render::RHI::DX12
         D3D12_TEXTURE_COPY_LOCATION srcLocation{};
         srcLocation.pResource = srcResource;
         srcLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        srcLocation.SubresourceIndex = 0;
+        srcLocation.SubresourceIndex = subresource;
 
         D3D12_TEXTURE_COPY_LOCATION dstLocation{};
         dstLocation.pResource = slot->readbackResource.Get();
@@ -997,14 +1065,16 @@ namespace NLS::Render::RHI::DX12
         sourceBox.bottom = y + height;
         sourceBox.back = 1;
 
-        slot->commandList->CopyTextureRegion(&dstLocation, 0, 0, 0, &srcLocation, &sourceBox);
+        if (plane)
+            dstLocation.PlacedFootprint = footprint;
+        slot->commandList->CopyTextureRegion(&dstLocation, 0, 0, 0, &srcLocation, plane ? nullptr : &sourceBox);
 
         D3D12_RESOURCE_BARRIER toCommonBarrier{};
         toCommonBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         toCommonBarrier.Transition.pResource = srcResource;
         toCommonBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
         toCommonBarrier.Transition.StateAfter =
-            NLS::Render::Backend::NativeDX12CommandBuffer::ToD3D12ResourceState(sourceBarrierStates.afterCopy);
+            NLS::Render::NativeDX12CommandBuffer::ToD3D12ResourceState(sourceBarrierStates.afterCopy);
         toCommonBarrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         if (toCommonBarrier.Transition.StateBefore != toCommonBarrier.Transition.StateAfter)
             slot->commandList->ResourceBarrier(1, &toCommonBarrier);
@@ -1081,6 +1151,7 @@ namespace NLS::Render::RHI::DX12
         pendingCopy.layout = readbackLayout;
         pendingCopy.validation = validation;
         pendingCopy.format = format;
+        pendingCopy.packedDepth = texture->GetDesc().format == TextureFormat::Depth24Stencil8;
         pendingCopy.width = width;
         pendingCopy.height = height;
         pendingCopy.data = data;
@@ -1128,7 +1199,7 @@ namespace NLS::Render::RHI::DX12
             return BuildDX12DeviceRemovedReadbackFailure(preflightDeviceStatus, "BeginReadBuffer preflight");
 
         auto srcHandle = desc.source->GetNativeBufferHandle();
-        ID3D12Resource* srcResource = srcHandle.backend == NLS::Render::RHI::BackendType::DX12
+        ID3D12Resource* srcResource = srcHandle.backend == NLS::Render::BackendType::DX12
             ? static_cast<ID3D12Resource*>(srcHandle.handle)
             : nullptr;
         if (srcResource == nullptr)
@@ -1228,8 +1299,8 @@ namespace NLS::Render::RHI::DX12
             ? desc.sourceState
             : ResourceState::Unknown;
         const D3D12_RESOURCE_STATES sourceBefore =
-            NLS::Render::Backend::NativeDX12CommandBuffer::ToD3D12ResourceState(readbackSourceState);
-        if (sourceBefore != D3D12_RESOURCE_STATE_COPY_SOURCE)
+            NLS::Render::NativeDX12CommandBuffer::ToD3D12ResourceState(readbackSourceState);
+        if ((sourceBefore & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0)
         {
             D3D12_RESOURCE_BARRIER toCopySourceBarrier{};
             toCopySourceBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1247,7 +1318,7 @@ namespace NLS::Render::RHI::DX12
             desc.sourceOffset,
             desc.size);
 
-        if (sourceBefore != D3D12_RESOURCE_STATE_COPY_SOURCE)
+        if ((sourceBefore & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0)
         {
             D3D12_RESOURCE_BARRIER restoreSourceBarrier{};
             restoreSourceBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1279,7 +1350,7 @@ namespace NLS::Render::RHI::DX12
         const UINT64 fenceValue = ++slot->nextFenceValue;
         HRESULT executeDeviceStatus = S_OK;
         {
-            const auto operation = Context::RhiCommandListExecutor::Get().RunBackendOperation(
+            const auto operation = RhiCommandListExecutor::Get().RunBackendOperation(
                 "DX12::BeginReadBuffer",
                 [&]
                 {
@@ -1288,7 +1359,7 @@ namespace NLS::Render::RHI::DX12
                         for (const auto& waitSemaphore : desc.waitSemaphores)
                         {
                             auto* nativeSemaphore =
-                                dynamic_cast<NLS::Render::Backend::NativeDX12Semaphore*>(waitSemaphore.get());
+                                dynamic_cast<NLS::Render::NativeDX12Semaphore*>(waitSemaphore.get());
                             if (nativeSemaphore == nullptr || nativeSemaphore->GetFence() == nullptr)
                                 continue;
                             const HRESULT waitHr = graphicsQueue->Wait(
@@ -1376,8 +1447,8 @@ namespace NLS::Render::RHI::DX12
         uint32_t y,
         uint32_t width,
         uint32_t height,
-        NLS::Render::Settings::EPixelDataFormat format,
-        NLS::Render::Settings::EPixelDataType type,
+        NLS::Render::EPixelDataFormat format,
+        NLS::Render::EPixelDataType type,
         void* data)
     {
         DX12ReadbackContext context;

@@ -8,15 +8,15 @@
 int main(int argc, char** argv)
 {
     using namespace NLS::ECS;
-    using namespace NLS::Engine::ECSIntegration;
+    using namespace NLS::Engine;
     try
     {
         const std::filesystem::path path = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("tmp/ECSBakedScene.json");
         World schemas; RegisterTransformComponents(schemas); BakingPipeline pipeline(schemas.GetRegistryLifetime()); RegisterTransformBaker(pipeline);
-        const NLS::Engine::Serialize::ObjectId rootId{NLS::Guid::NewDeterministic("ECS.Baking.Demo.Root")};
-        const NLS::Engine::Serialize::ObjectId childId{NLS::Guid::NewDeterministic("ECS.Baking.Demo.Child")};
+        const NLS::Engine::ObjectId rootId{NLS::Guid::NewDeterministic("ECS.Baking.Demo.Root")};
+        const NLS::Engine::ObjectId childId{NLS::Guid::NewDeterministic("ECS.Baking.Demo.Child")};
         {
-            NLS::Engine::SceneSystem::Scene authoring;
+            NLS::Engine::Scene authoring;
             auto& root = authoring.CreateGameObject("authoring root"); auto& child = authoring.CreateGameObject("authoring child");
             root.GetTransform()->SetLocalPosition({7, 0, 0}); child.SetParent(root); child.GetTransform()->SetLocalPosition({4, 0, 0});
             const std::array sources{BakingSource{rootId, root.GetInstanceID()}, BakingSource{childId, child.GetInstanceID()}};

@@ -1,4 +1,5 @@
 #include "Undo/AssetFileUndo.h"
+#include "Core/Filesystem/FileSystem.h"
 #include "Undo/AssetUndoScope.h"
 #include "Undo/EditorUndoMutationContext.h"
 
@@ -16,9 +17,11 @@
 #include <vector>
 
 #include <Assets/AssetMeta.h>
-#include <Assets/NativeArtifactContainer.h>
+#include <Assets/SerializedFile.h>
+#include <Serialize/AssetDefinitionSerializer.h>
+#include "Core/Filesystem/FileSystemQuery.h"
 
-namespace NLS::Editor::Undo::AssetFile
+namespace NLS::Editor
 {
 namespace
 {
@@ -80,7 +83,7 @@ struct ReferenceFileSnapshot
 [[nodiscard]] std::optional<FileFingerprint> ReadFingerprint(const std::filesystem::path& path)
 {
     std::error_code error;
-    if (!std::filesystem::is_regular_file(path, error) || error)
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(path).value)
         return std::nullopt;
 
     std::ifstream input(path, std::ios::binary);
@@ -135,13 +138,13 @@ struct ReferenceFileSnapshot
 {
     NLS_EDITOR_UNDO_REQUIRE_MUTATION_CONTEXT("writing a serialized asset reference snapshot");
     std::error_code error;
-    if (path.parent_path().empty() || !std::filesystem::is_directory(path.parent_path(), error) || error)
+    if (path.parent_path().empty() || !NLS::Core::FilesystemQuery::IsDirectory(path.parent_path()).value)
         return false;
 
     const auto temporary = std::filesystem::path(
         path.generic_string() + ".nullus-undo-tmp-" +
         std::to_string(std::hash<std::string> {}(path.generic_string() + std::to_string(contents.size()))));
-    std::filesystem::remove(temporary, error);
+    (void)NLS::Core::GetFileSystem().Delete(temporary.string(), /*recurse=*/false);
     error.clear();
 
     {
@@ -153,7 +156,7 @@ struct ReferenceFileSnapshot
         output.close();
         if (!output)
         {
-            std::filesystem::remove(temporary, error);
+            (void)NLS::Core::GetFileSystem().Delete(temporary.string(), /*recurse=*/false);
             return false;
         }
     }
@@ -161,19 +164,21 @@ struct ReferenceFileSnapshot
     // POSIX rename replaces atomically. Windows does not allow that form when
     // the target exists, so use a copy replacement there and rely on the
     // command's exact before/after rollback if the replacement fails.
-    std::filesystem::rename(temporary, path, error);
-    if (!error)
+    // This helper keeps its own copy fallback below, so AtomicMove (no fallback) is the right primitive:
+    // Move would fall back only on cross-device and would narrow what this code intends.
+    std::string firstMoveDiagnostics;
+    if (NLS::Core::GetFileSystem().AtomicMove(temporary.string(), path.string(), &firstMoveDiagnostics))
         return true;
 
-    error.clear();
-    std::filesystem::copy_file(
-        temporary,
-        path,
-        std::filesystem::copy_options::overwrite_existing,
-        error);
-    std::error_code removeError;
-    std::filesystem::remove(temporary, removeError);
-    return !error && !removeError;
+    // The helper's own copy fallback. The original returned `!error && !removeError`, so a successful copy whose
+    // temp cleanup then failed was still a failure -- that is preserved by returning the delete's own result.
+    if (!NLS::Core::GetFileSystem().Copy(temporary.string(), path.string(),
+            NLS::Core::CopyOverwritePolicy::kOverwrite, nullptr))
+    {
+        (void)NLS::Core::GetFileSystem().Delete(temporary.string(), /*recurse=*/false);
+        return false;
+    }
+    return NLS::Core::GetFileSystem().Delete(temporary.string(), /*recurse=*/false);
 }
 
 [[nodiscard]] bool IsDescendantPath(
@@ -201,10 +206,11 @@ struct ReferenceFileSnapshot
 
 [[nodiscard]] std::optional<TreeSnapshot> CaptureTreeSnapshot(const std::filesystem::path& root)
 {
-    std::error_code error;
     TreeSnapshot snapshot;
-    snapshot.directory = std::filesystem::is_directory(root, error) && !error;
-    if (!snapshot.directory && (!std::filesystem::is_regular_file(root, error) || error))
+    std::error_code error;
+    // `&& !error` is what `.value` already expresses: a failed query gives false, same as a non-match.
+    snapshot.directory = NLS::Core::FilesystemQuery::IsDirectory(root).value;
+    if (!snapshot.directory && (!NLS::Core::FilesystemQuery::IsRegularFile(root).value))
         return std::nullopt;
 
     const auto appendFile = [&snapshot, &root](const std::filesystem::path& path) -> bool
@@ -253,7 +259,7 @@ struct ReferenceFileSnapshot
     const auto metaPath = MetaPathFor(root);
     if (std::filesystem::exists(metaPath, error))
     {
-        if (error || !std::filesystem::is_regular_file(metaPath, error) || error)
+        if (error || !NLS::Core::FilesystemQuery::IsRegularFile(metaPath).value)
             return std::nullopt;
         const auto contents = ReadContents(metaPath);
         if (!contents.has_value())
@@ -303,7 +309,10 @@ struct ReferenceFileSnapshot
     if (std::filesystem::exists(destination, error) || error)
         return false;
     error.clear();
-    return !std::filesystem::exists(MetaPathFor(destination), error) && !error;
+    // "Definitely absent": a failed query cannot answer for absence, which is what `&& !error` required.
+    const auto destinationMeta = NLS::Core::FilesystemQuery::Exists(MetaPathFor(destination));
+    return !destinationMeta.value &&
+        (destinationMeta.Ok() || destinationMeta.error == NLS::Core::kFileSystemErrorNotFound);
 }
 
 [[nodiscard]] bool IsPathInTree(
@@ -440,7 +449,7 @@ struct ReferenceFileSnapshot
 
     const auto assetsRoot = Normalize(projectRoot / "Assets");
     std::error_code error;
-    if (!std::filesystem::is_directory(assetsRoot, error) || error)
+    if (!NLS::Core::FilesystemQuery::IsDirectory(assetsRoot).value)
         return std::nullopt;
 
     std::vector<ReferenceFileSnapshot> snapshots;
@@ -459,7 +468,7 @@ struct ReferenceFileSnapshot
         if (!entry.is_regular_file(error) || error)
             return std::nullopt;
         const auto beforePath = Normalize(entry.path());
-        // Metadata carries the stable AssetId, not serialized PPtr paths.
+        // Metadata carries the stable AssetId, not serialized ObjectRef paths.
         if (beforePath.extension() == ".meta")
             continue;
         // A deleted tree disappears entirely. Snapshot only durable files that
@@ -561,26 +570,27 @@ struct ReferenceFileSnapshot
         return false;
 
     std::error_code error;
-    std::filesystem::create_directories(destination.parent_path(), error);
-    if (error)
+    std::string directoryDiagnostics;
+    if (!destination.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(destination.parent_path().string(), &directoryDiagnostics))
         return false;
 
     if (expected.rootMeta.has_value())
     {
-        std::filesystem::rename(MetaPathFor(source), MetaPathFor(destination), error);
-        if (error)
+        std::string metaMoveDiagnostics_sou;
+        if (!NLS::Core::GetFileSystem().AtomicMove(MetaPathFor(source).string(),
+                MetaPathFor(destination).string(), &metaMoveDiagnostics_sou))
             return false;
     }
 
-    std::filesystem::rename(source, destination, error);
-    if (!error)
+    std::string bodyMoveDiagnostics;
+    if (NLS::Core::GetFileSystem().AtomicMove(source.string(), destination.string(), &bodyMoveDiagnostics))
         return true;
 
     if (expected.rootMeta.has_value())
     {
-        std::error_code restoreError;
-        std::filesystem::rename(MetaPathFor(destination), MetaPathFor(source), restoreError);
-        rollbackFailed = static_cast<bool>(restoreError);
+        std::string restoreMoveDiagnostics;
+        rollbackFailed = !NLS::Core::GetFileSystem().AtomicMove(MetaPathFor(destination).string(),
+            MetaPathFor(source).string(), &restoreMoveDiagnostics);
     }
     return false;
 }
@@ -589,19 +599,24 @@ struct ReferenceFileSnapshot
 {
     std::error_code error;
     return !path.parent_path().empty() &&
-        std::filesystem::is_directory(path.parent_path(), error) && !error;
+        NLS::Core::FilesystemQuery::IsDirectory(path.parent_path()).value;
 }
 
 [[nodiscard]] bool DestinationIsVacant(const std::filesystem::path& path)
 {
-    std::error_code error;
-    const bool sourceExists = std::filesystem::exists(path, error);
-    if (error || sourceExists)
+    // "Vacant" means: the path is DEFINITELY absent, and so is its .meta. A query that could not be answered is
+    // not absence, which is what the old `error ||` guard drew.
+    const NLS::Core::StatusResult sourceExists = NLS::Core::FilesystemQuery::Exists(path);
+    if (sourceExists.value ||
+        (!sourceExists.Ok() && sourceExists.error != NLS::Core::kFileSystemErrorNotFound))
+    {
         return false;
+    }
 
-    error.clear();
-    const bool metaExists = std::filesystem::exists(MetaPathFor(path), error);
-    return !error && !metaExists;
+    const NLS::Core::StatusResult metaExists =
+        NLS::Core::FilesystemQuery::Exists(MetaPathFor(path));
+    return !metaExists.value &&
+        (metaExists.Ok() || metaExists.error == NLS::Core::kFileSystemErrorNotFound);
 }
 
 [[nodiscard]] std::optional<AssetFileBundle> BuildBundle(const std::filesystem::path& source)
@@ -614,7 +629,7 @@ struct ReferenceFileSnapshot
     bundle.source = source;
     bundle.meta = MetaPathFor(source);
     bundle.sourceFingerprint = *sourceFingerprint;
-    if (std::filesystem::exists(bundle.meta))
+    if (NLS::Core::FilesystemQuery::Exists(bundle.meta).value)
     {
         bundle.metaFingerprint = ReadFingerprint(bundle.meta);
         if (!bundle.metaFingerprint.has_value())
@@ -631,7 +646,7 @@ struct ReferenceFileSnapshot
 
     const auto metaPath = MetaPathFor(source);
     if (!bundle.metaFingerprint.has_value())
-        return !std::filesystem::exists(metaPath);
+        return !NLS::Core::FilesystemQuery::Exists(metaPath).value;
 
     const auto metaFingerprint = ReadFingerprint(metaPath);
     return metaFingerprint.has_value() && *metaFingerprint == *bundle.metaFingerprint;
@@ -641,18 +656,19 @@ struct ReferenceFileSnapshot
 {
     NLS_EDITOR_UNDO_REQUIRE_MUTATION_CONTEXT("copying an asset bundle");
     std::error_code error;
-    if (!BundleMatches(bundle, bundle.source) || std::filesystem::exists(destination) ||
-        std::filesystem::exists(MetaPathFor(destination)))
+    if (!BundleMatches(bundle, bundle.source) || NLS::Core::FilesystemQuery::Exists(destination).value ||
+        NLS::Core::FilesystemQuery::Exists(MetaPathFor(destination)).value)
     {
         return false;
     }
 
-    std::filesystem::create_directories(destination.parent_path(), error);
-    if (error)
+    std::string directoryDiagnostics;
+    if (!destination.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(destination.parent_path().string(), &directoryDiagnostics))
         return false;
 
-    std::filesystem::copy_file(bundle.source, destination, std::filesystem::copy_options::none, error);
-    if (error)
+    // `copy_options::none` means "fail if the destination exists", which is exactly kFail.
+    if (!NLS::Core::GetFileSystem().Copy(bundle.source.string(), destination.string(),
+            NLS::Core::CopyOverwritePolicy::kFail, nullptr))
         return false;
 
     return true;
@@ -666,33 +682,34 @@ struct ReferenceFileSnapshot
 {
     NLS_EDITOR_UNDO_REQUIRE_MUTATION_CONTEXT("moving an asset bundle");
     std::error_code error;
-    if (!BundleMatches(bundle, source) || std::filesystem::exists(destination) ||
-        std::filesystem::exists(MetaPathFor(destination)))
+    if (!BundleMatches(bundle, source) || NLS::Core::FilesystemQuery::Exists(destination).value ||
+        NLS::Core::FilesystemQuery::Exists(MetaPathFor(destination)).value)
     {
         return false;
     }
 
-    std::filesystem::create_directories(destination.parent_path(), error);
-    if (error)
+    std::string directoryDiagnostics;
+    if (!destination.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(destination.parent_path().string(), &directoryDiagnostics))
         return false;
 
     const bool hasMeta = bundle.metaFingerprint.has_value();
     if (hasMeta)
     {
-        std::filesystem::rename(MetaPathFor(source), MetaPathFor(destination), error);
-        if (error)
+        std::string metaMoveDiagnostics_sou;
+        if (!NLS::Core::GetFileSystem().AtomicMove(MetaPathFor(source).string(),
+                MetaPathFor(destination).string(), &metaMoveDiagnostics_sou))
             return false;
     }
 
-    std::filesystem::rename(source, destination, error);
-    if (!error)
+    std::string bodyMoveDiagnostics;
+    if (NLS::Core::GetFileSystem().AtomicMove(source.string(), destination.string(), &bodyMoveDiagnostics))
         return true;
 
     if (hasMeta)
     {
-        std::error_code restoreError;
-        std::filesystem::rename(MetaPathFor(destination), MetaPathFor(source), restoreError);
-        rollbackFailed = static_cast<bool>(restoreError);
+        std::string restoreMoveDiagnostics;
+        rollbackFailed = !NLS::Core::GetFileSystem().AtomicMove(MetaPathFor(destination).string(),
+            MetaPathFor(source).string(), &restoreMoveDiagnostics);
     }
     return false;
 }
@@ -705,31 +722,33 @@ struct ReferenceFileSnapshot
 {
     NLS_EDITOR_UNDO_REQUIRE_MUTATION_CONTEXT("moving an asset bundle to UndoTrash");
     std::error_code error;
-    std::filesystem::create_directories(stagingDirectory, error);
-    if (error)
+    std::string directoryDiagnostics;
+    if (!NLS::Core::GetFileSystem().CreatePath(stagingDirectory.string(), &directoryDiagnostics))
         return false;
 
     const auto stagedSource = stagingDirectory / destination.filename();
     const auto stagedMeta = stagingDirectory / MetaPathFor(destination).filename();
-    if (std::filesystem::exists(stagedSource) || std::filesystem::exists(stagedMeta))
+    if (NLS::Core::FilesystemQuery::Exists(stagedSource).value || NLS::Core::FilesystemQuery::Exists(stagedMeta).value)
         return false;
 
     if (hasMeta)
     {
-        std::filesystem::rename(MetaPathFor(destination), stagedMeta, error);
-        if (error)
+        std::string metaStageDiagnostics;
+        if (!NLS::Core::GetFileSystem().AtomicMove(MetaPathFor(destination).string(),
+                stagedMeta.string(), &metaStageDiagnostics))
             return false;
     }
 
-    std::filesystem::rename(destination, stagedSource, error);
-    if (!error)
+    std::string stageMoveDiagnostics;
+    if (NLS::Core::GetFileSystem().AtomicMove(destination.string(), stagedSource.string(),
+            &stageMoveDiagnostics))
         return true;
 
     if (hasMeta)
     {
-        std::error_code restoreError;
-        std::filesystem::rename(stagedMeta, MetaPathFor(destination), restoreError);
-        rollbackFailed = static_cast<bool>(restoreError);
+        std::string restoreMoveDiagnostics;
+        rollbackFailed = !NLS::Core::GetFileSystem().AtomicMove(stagedMeta.string(),
+            MetaPathFor(destination).string(), &restoreMoveDiagnostics);
     }
     return false;
 }
@@ -737,7 +756,7 @@ struct ReferenceFileSnapshot
 [[nodiscard]] bool WriteCreatedFile(
     const std::filesystem::path& destination,
     const std::string& contents,
-    const NLS::Core::Assets::AssetMeta& metadata,
+    const NLS::Core::AssetMeta& metadata,
     AssetFileBundle& createdBundle,
     bool& rollbackFailed)
 {
@@ -808,19 +827,19 @@ struct ReferenceFileSnapshot
     return path == "." ? std::string("Assets") : "Assets/" + path;
 }
 
-[[nodiscard]] NLS::Core::Assets::AssetId AssetIdForPath(const std::filesystem::path& assetPath)
+[[nodiscard]] NLS::Core::AssetId AssetIdForPath(const std::filesystem::path& assetPath)
 {
     if (assetPath.empty())
         return {};
 
-    const auto metadata = NLS::Core::Assets::AssetMeta::Load(MetaPathFor(assetPath));
-    return metadata.has_value() ? metadata->id : NLS::Core::Assets::AssetId {};
+    const auto metadata = NLS::Core::AssetMeta::Load(MetaPathFor(assetPath));
+    return metadata.has_value() ? metadata->id : NLS::Core::AssetId {};
 }
 
-[[nodiscard]] NLS::Core::Assets::AssetId AssetIdFromIdentifier(const std::string_view identifier)
+[[nodiscard]] NLS::Core::AssetId AssetIdFromIdentifier(const std::string_view identifier)
 {
     const auto guid = NLS::Guid::TryParse(identifier);
-    return guid.has_value() ? NLS::Core::Assets::AssetId(*guid) : NLS::Core::Assets::AssetId {};
+    return guid.has_value() ? NLS::Core::AssetId(*guid) : NLS::Core::AssetId {};
 }
 
 void AddUniqueScope(UndoCommandInfo& info, UndoScopeId scope)
@@ -834,7 +853,7 @@ void AddProjectAssetScope(
     UndoCommandInfo& info,
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& assetPath,
-    NLS::Core::Assets::AssetId expectedAssetId = {})
+    NLS::Core::AssetId expectedAssetId = {})
 {
     if (assetPath.empty())
         return;
@@ -852,7 +871,7 @@ void AddProjectAssetPathScopes(
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& source,
     const std::filesystem::path& destination,
-    NLS::Core::Assets::AssetId assetId = {})
+    NLS::Core::AssetId assetId = {})
 {
     if (!assetId.IsValid())
         assetId = AssetIdForPath(source);
@@ -867,7 +886,7 @@ void AddProjectAssetPathScopes(
     const std::filesystem::path& destination,
     const std::string& assetIdentifier,
     const AssetFileBundle& bundle,
-    const NLS::Core::Assets::AssetId destinationAssetId)
+    const NLS::Core::AssetId destinationAssetId)
 {
     UndoCommandInfo info;
     info.label = "Duplicate Asset";
@@ -893,7 +912,7 @@ public:
         std::filesystem::path projectRoot,
         std::filesystem::path destination,
         std::string contents,
-        NLS::Core::Assets::AssetMeta metadata)
+        NLS::Core::AssetMeta metadata)
         : m_info(std::move(info))
         , m_projectRoot(Normalize(projectRoot))
         , m_destination(Normalize(destination))
@@ -907,7 +926,7 @@ public:
         if (m_commandTrashRoot.empty())
             return;
         std::error_code error;
-        std::filesystem::remove_all(m_commandTrashRoot, error);
+        (void)NLS::Core::GetFileSystem().Delete(m_commandTrashRoot.string(), /*recurse=*/true);
     }
 
     [[nodiscard]] UndoCommandInfo GetInfo() const override
@@ -1007,7 +1026,7 @@ private:
     std::filesystem::path m_projectRoot;
     std::filesystem::path m_destination;
     std::string m_contents;
-    NLS::Core::Assets::AssetMeta m_metadata;
+    NLS::Core::AssetMeta m_metadata;
     std::optional<AssetFileBundle> m_createdBundle;
     std::filesystem::path m_commandTrashRoot;
     std::filesystem::path m_stagedSource;
@@ -1018,7 +1037,7 @@ class NativeMaterialCreateCommand final : public IEditorUndoCommand
 {
 public:
     NativeMaterialCreateCommand(UndoCommandPtr command,std::filesystem::path project,
-        std::filesystem::path source,NLS::Core::Assets::AssetId id)
+        std::filesystem::path source,NLS::Core::AssetId id)
         : m_command(std::move(command)),m_project(std::move(project)),m_source(std::move(source)),m_id(id) {}
     UndoCommandInfo GetInfo() const override {return m_command->GetInfo();}
     UndoValidationResult Validate(UndoDirection direction,const UndoExecutionContext& context) const override
@@ -1057,7 +1076,7 @@ private:
     }
     UndoCommandPtr m_command;
     std::filesystem::path m_project,m_source;
-    NLS::Core::Assets::AssetId m_id;
+    NLS::Core::AssetId m_id;
 };
 
 class CreateAssetDirectoryCommand final : public IEditorUndoCommand
@@ -1082,13 +1101,13 @@ public:
         {
             if (!HasExistingParentDirectory(m_directory))
                 return UndoValidationResult::Conflict("The target asset folder no longer exists.");
-            return !std::filesystem::exists(m_directory)
+            return !NLS::Core::FilesystemQuery::Exists(m_directory).value
                 ? UndoValidationResult::Ready()
                 : UndoValidationResult::Conflict("The created folder path is already occupied.");
         }
 
         std::error_code error;
-        if (!std::filesystem::is_directory(m_directory, error) || error)
+        if (!NLS::Core::FilesystemQuery::IsDirectory(m_directory).value)
             return UndoValidationResult::Conflict("The created folder no longer exists.");
         const bool empty = std::filesystem::is_empty(m_directory, error);
         return !error && empty
@@ -1106,14 +1125,16 @@ public:
         std::error_code error;
         if (direction == UndoDirection::Redo)
         {
-            if (!HasExistingParentDirectory(m_directory) || std::filesystem::exists(m_directory))
+            if (!HasExistingParentDirectory(m_directory) || NLS::Core::FilesystemQuery::Exists(m_directory).value)
                 return UndoStartResult::Failed("The created folder path is already occupied.");
-            return std::filesystem::create_directory(m_directory, error) && !error
-                ? UndoStartResult::Completed()
-                : UndoStartResult::Failed("The asset folder could not be created.");
+            // The parent was checked and the path was just proven unoccupied, so a false from here is a real
+            // failure -- `&& !error` was only restating that.
+            if (!NLS::Core::GetFileSystem().CreateSingleDirectory(m_directory.string()))
+                return UndoStartResult::Failed("The asset folder could not be created.");
+            return UndoStartResult::Completed();
         }
 
-        if (!std::filesystem::is_directory(m_directory, error) || error)
+        if (!NLS::Core::FilesystemQuery::IsDirectory(m_directory).value)
             return UndoStartResult::Failed("The created folder no longer exists.");
         error.clear();
         if (!std::filesystem::is_empty(m_directory, error) || error)
@@ -1121,9 +1142,10 @@ public:
             return UndoStartResult::Failed(
                 "The created folder contains content and cannot be removed safely.");
         }
-        return std::filesystem::remove(m_directory, error) && !error
-            ? UndoStartResult::Completed()
-            : UndoStartResult::Failed("The created folder could not be removed.");
+        // `IsDirectory` was just checked above, so the folder is there and a false here is a real failure.
+        if (!NLS::Core::GetFileSystem().Delete(m_directory.string(), /*recurse=*/false))
+            return UndoStartResult::Failed("The created folder could not be removed.");
+        return UndoStartResult::Completed();
     }
 
     bool TryMergeFrom(const IEditorUndoCommand&) override
@@ -1144,7 +1166,7 @@ public:
         AssetFileBundle bundle,
         std::filesystem::path projectRoot,
         std::filesystem::path destination,
-        NLS::Core::Assets::AssetId duplicateAssetId)
+        NLS::Core::AssetId duplicateAssetId)
         : m_info(std::move(info))
         , m_bundle(std::move(bundle))
         , m_projectRoot(Normalize(projectRoot))
@@ -1158,7 +1180,7 @@ public:
         if (m_commandTrashRoot.empty())
             return;
         std::error_code error;
-        std::filesystem::remove_all(m_commandTrashRoot, error);
+        (void)NLS::Core::GetFileSystem().Delete(m_commandTrashRoot.string(), /*recurse=*/true);
     }
 
     [[nodiscard]] UndoCommandInfo GetInfo() const override
@@ -1175,7 +1197,7 @@ public:
 
         if (direction == UndoDirection::Redo)
         {
-            return !std::filesystem::exists(m_destination) && !std::filesystem::exists(MetaPathFor(m_destination))
+            return !NLS::Core::FilesystemQuery::Exists(m_destination).value && !NLS::Core::FilesystemQuery::Exists(MetaPathFor(m_destination)).value
                 ? UndoValidationResult::Ready()
                 : UndoValidationResult::Conflict("The duplicate destination is already occupied.");
         }
@@ -1201,11 +1223,11 @@ public:
             applied = CopySourceFile(m_bundle, m_destination);
             if (applied)
             {
-                auto meta = NLS::Core::Assets::AssetMeta::Load(m_bundle.meta)
-                    .value_or(NLS::Core::Assets::AssetMeta::CreateForAsset(m_destination));
+                auto meta = NLS::Core::AssetMeta::Load(m_bundle.meta)
+                    .value_or(NLS::Core::AssetMeta::CreateForAsset(m_destination));
                 meta.id = m_duplicateAssetId;
-                meta.assetType = NLS::Core::Assets::InferAssetType(m_destination);
-                meta.importerId = NLS::Core::Assets::InferImporterId(meta.assetType);
+                meta.assetType = NLS::Core::InferAssetType(m_destination);
+                meta.importerId = NLS::Core::InferImporterId(meta.assetType);
                 if (!meta.Save(MetaPathFor(m_destination)))
                 {
                     std::error_code error;
@@ -1259,7 +1281,7 @@ private:
     AssetFileBundle m_bundle;
     std::filesystem::path m_projectRoot;
     std::filesystem::path m_destination;
-    NLS::Core::Assets::AssetId m_duplicateAssetId;
+    NLS::Core::AssetId m_duplicateAssetId;
     std::optional<FileFingerprint> m_destinationMetaFingerprint;
     std::filesystem::path m_commandTrashRoot;
     uint64_t m_removalGeneration = 0u;
@@ -1307,7 +1329,7 @@ public:
             return UndoValidationResult::Conflict(
                 "The asset bundle changed outside the Undo timeline.");
         }
-        return !std::filesystem::exists(targetPath) && !std::filesystem::exists(MetaPathFor(targetPath))
+        return !NLS::Core::FilesystemQuery::Exists(targetPath).value && !NLS::Core::FilesystemQuery::Exists(MetaPathFor(targetPath)).value
             ? UndoValidationResult::Ready()
             : UndoValidationResult::Conflict("The asset rename destination is already occupied.");
     }
@@ -1365,7 +1387,7 @@ public:
         if (m_commandTrashRoot.empty())
             return;
         std::error_code error;
-        std::filesystem::remove_all(m_commandTrashRoot, error);
+        (void)NLS::Core::GetFileSystem().Delete(m_commandTrashRoot.string(), /*recurse=*/true);
     }
 
     [[nodiscard]] UndoCommandInfo GetInfo() const override
@@ -1386,7 +1408,7 @@ public:
 
         if (m_stagedSource.empty() || !BundleMatches(m_bundle, m_stagedSource))
             return UndoValidationResult::Conflict("The deleted asset changed outside the Undo timeline.");
-        return !std::filesystem::exists(m_source) && !std::filesystem::exists(MetaPathFor(m_source))
+        return !NLS::Core::FilesystemQuery::Exists(m_source).value && !NLS::Core::FilesystemQuery::Exists(MetaPathFor(m_source)).value
             ? UndoValidationResult::Ready()
             : UndoValidationResult::Conflict("The deleted asset path is already occupied.");
     }
@@ -1422,7 +1444,7 @@ public:
         }
 
         if (m_stagedSource.empty() || !BundleMatches(m_bundle, m_stagedSource) ||
-            std::filesystem::exists(m_source) || std::filesystem::exists(MetaPathFor(m_source)))
+            NLS::Core::FilesystemQuery::Exists(m_source).value || NLS::Core::FilesystemQuery::Exists(MetaPathFor(m_source)).value)
         {
             return UndoStartResult::Failed("The deleted asset cannot be restored safely.");
         }
@@ -1474,7 +1496,7 @@ public:
         if (m_trashRoot.empty())
             return;
         std::error_code error;
-        std::filesystem::remove_all(m_trashRoot, error);
+        (void)NLS::Core::GetFileSystem().Delete(m_trashRoot.string(), /*recurse=*/true);
     }
 
     [[nodiscard]] UndoCommandInfo GetInfo() const override
@@ -1751,7 +1773,7 @@ void AddMutationAffected(UndoCommandInfo& info, const std::filesystem::path& pat
     const std::filesystem::path& destination,
     std::string assetIdentifier,
     const size_t estimatedBytes,
-    const NLS::Core::Assets::AssetId assetId = {})
+    const NLS::Core::AssetId assetId = {})
 {
     UndoCommandInfo info;
     info.label = label.empty() ? "Create Asset" : std::move(label);
@@ -1832,7 +1854,7 @@ UndoCommandPtr MakeCreateFileCommand(
     std::string contents,
     std::string assetIdentifier,
     std::string label,
-    NLS::Core::Assets::AssetId assetId)
+    NLS::Core::AssetId assetId)
 {
     const auto destination = Normalize(destinationPath);
     if (projectRoot.empty() || destination.empty() || !HasExistingParentDirectory(destination) ||
@@ -1841,7 +1863,7 @@ UndoCommandPtr MakeCreateFileCommand(
         return {};
     }
 
-    auto metadata = NLS::Core::Assets::AssetMeta::CreateForAsset(destination);
+    auto metadata = NLS::Core::AssetMeta::CreateForAsset(destination);
     if (assetId.IsValid())
         metadata.id = assetId;
     return std::make_unique<CreateAssetFileCommand>(
@@ -1859,21 +1881,24 @@ UndoCommandPtr MakeCreateFileCommand(
 }
 
 UndoCommandPtr MakeCreateMaterialCommand(const std::filesystem::path& projectRoot,
-    const std::filesystem::path& destinationPath,NLS::Render::Assets::MaterialAsset asset,std::string label)
+    const std::filesystem::path& destinationPath,const NLS::Render::MaterialAsset& sourceAsset,std::string label)
 {
     const auto project=Normalize(projectRoot),destination=Normalize(destinationPath);
     if (!IsDescendantPath(project/"Assets",destination) || destination.extension()!=".mat") return {};
-    auto id=NLS::Core::Assets::AssetId::New();
+    NLS::Render::MaterialAsset asset;
+    asset.CopyAuthoringStateFrom(sourceAsset);
+    auto id=NLS::Core::AssetId::New();
     asset.identity={id.ToString(),"material:main",destination.lexically_relative(project).generic_string()};
     std::string error;
     if (!asset.Validate(error)) return {};
-    const auto source=NLS::Render::Assets::SerializeMaterialAsset(asset);
-    NLS::Core::Assets::NativeArtifactMetadata metadata;
-    metadata.artifactType=NLS::Core::Assets::ArtifactType::Material;metadata.schemaName="material";
-    metadata.sourceAssetId=id;metadata.subAssetKey="material:main";
-    const auto bytes=NLS::Core::Assets::WriteNativeArtifactContainer(metadata,
-        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(source.data()),source.size()));
-    auto command=MakeCreateFileCommand(project,destination,std::string(reinterpret_cast<const char*>(bytes.data()),bytes.size()),
+    std::string source;
+    std::vector<NLS::Core::AssetDefinitionDiagnostic> diagnostics;
+    const NLS::Core::AssetDefinitionWriteOptions options {
+        NLS::Core::MakeAssetTypeId("material"), id, "material", NLS::Render::MaterialAsset::DefinitionSchemaVersion};
+    if (!NLS::Core::AssetDefinitionSerializer::Serialize(
+            NLS::meta::Variant(asset, NLS::meta::variant_policy::NoCopy {}), options, source, diagnostics))
+        return {};
+    auto command=MakeCreateFileCommand(project,destination,std::move(source),
         asset.identity.path,std::move(label),id);
     return command?std::make_unique<NativeMaterialCreateCommand>(std::move(command),project,destination,id):nullptr;
 }
@@ -1887,7 +1912,7 @@ UndoCommandPtr MakeCreateDirectoryCommand(
     const auto project = Normalize(projectRoot);
     const auto directory = Normalize(directoryPath);
     if (project.empty() || directory.empty() || directory == project ||
-        !HasExistingParentDirectory(directory) || std::filesystem::exists(directory))
+        !HasExistingParentDirectory(directory) || NLS::Core::FilesystemQuery::Exists(directory).value)
     {
         return {};
     }
@@ -1917,7 +1942,7 @@ UndoCommandPtr MakeDuplicateCommand(
     if (!bundle.has_value())
         return {};
 
-    const auto duplicateAssetId = NLS::Core::Assets::AssetId::New();
+    const auto duplicateAssetId = NLS::Core::AssetId::New();
     return std::make_unique<DuplicateAssetFileCommand>(
         BuildInfo(projectRoot, source, destination, assetIdentifier, *bundle, duplicateAssetId),
         *bundle,
@@ -1935,7 +1960,7 @@ UndoCommandPtr MakeRenameCommand(
     const auto source = Normalize(sourcePath);
     const auto destination = Normalize(destinationPath);
     if (projectRoot.empty() || source.empty() || destination.empty() || source == destination ||
-        std::filesystem::exists(destination) || std::filesystem::exists(MetaPathFor(destination)))
+        NLS::Core::FilesystemQuery::Exists(destination).value || NLS::Core::FilesystemQuery::Exists(MetaPathFor(destination)).value)
     {
         return {};
     }
@@ -1982,4 +2007,4 @@ UndoCommandPtr MakeDeleteCommand(
         projectRoot,
         source);
 }
-} // namespace NLS::Editor::Undo::AssetFile
+} // namespace NLS::Editor

@@ -93,7 +93,7 @@ bool InputScriptApi::Command(uint64_t id, uint32_t operation, const char* text, 
     if (operation == 22)
     {
         if (!ScriptEngineApi::IsAcceptingPlayRequests()) { error = "Play session is no longer active"; return false; }
-        const auto* component = dynamic_cast<Engine::Components::PlayerInputComponent*>(Object::IDToPointerNoThreadCheck(NativeObjectHandle{argument}.GetInstanceId()));
+        const auto* component = dynamic_cast<Engine::PlayerInputComponent*>(Object::IDToPointerNoThreadCheck(NativeObjectHandle{argument}.GetInstanceId()));
         const auto user = component ? component->GetInputUser() : nullptr;
         if (!user || !Core::ServiceLocator::Contains<Input::InputDomain>()) { error = "Player Input has no active input user"; return false; }
         const auto users = Core::ServiceLocator::Get<Input::InputDomain>().GetUsers();
@@ -140,17 +140,17 @@ bool InputScriptApi::Command(uint64_t id, uint32_t operation, const char* text, 
         {
             if (!it->second.session) return true; // finished operations have no active candidate
             const auto& binding = it->second.session->GetResult();
-            result = Input::FindBindingConflicts(*user, binding.binding, binding.parts, binding.chord.value_or(Input::Chord{})).size(); return true;
+            result = FindBindingConflicts(*user, binding.binding, binding.parts, binding.chord.value_or(Input::Chord{})).size(); return true;
         }
         const bool applied = operation == 11 || (it->second.session && it->second.session->Apply());
         if (!applied) error = "Rebinding did not complete";
         rebindings.erase(it); return applied;
     }
-    if (operation == 12) return Core::Inputs::SaveInputProfile(text ? text : "", user->GetProfile(), error);
+    if (operation == 12) return Core::SaveInputProfile(text ? text : "", user->GetProfile(), error);
     if (operation == 13)
     {
         Input::InputProfile profile; std::vector<std::string> diagnostics;
-        if (!Core::Inputs::LoadInputProfile(text ? text : "", profile, diagnostics)) { error = diagnostics.empty() ? "Profile load failed" : diagnostics.front(); return false; }
+        if (!Core::LoadInputProfile(text ? text : "", profile, diagnostics)) { error = diagnostics.empty() ? "Profile load failed" : diagnostics.front(); return false; }
         user->SetProfile(std::move(profile)); return true;
     }
     if (operation == 6 || operation == 7)
@@ -190,7 +190,7 @@ bool InputScriptApi::Command(uint64_t id, uint32_t operation, const char* text, 
 std::string InputScriptApi::BindingDisplayName(uint64_t userId, const char* text)
 {
     auto user = User(userId); auto guid = text ? Guid::TryParse(text) : std::nullopt;
-    return user && guid ? Windowing::Inputs::GetBindingDisplayName(*user, *guid) : std::string{};
+    return user && guid ? Windowing::GetBindingDisplayName(*user, *guid) : std::string{};
 }
 void InputScriptApi::Reset() { rebindings.clear(); }
 void InputScriptApi::UpdateRebindings()

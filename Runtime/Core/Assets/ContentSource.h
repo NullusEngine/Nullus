@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreDef.h"
+#include "Containers/Vector.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -11,7 +12,7 @@
 #include <string_view>
 #include <vector>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 class NpakArchive;
 
@@ -135,9 +136,10 @@ public:
 
 private:
     ContentSourceTable() = default;
+    ~ContentSourceTable();
 
     mutable std::mutex m_mutex;
-    std::vector<std::pair<std::string, std::shared_ptr<const IContentSource>>> m_mounts;
+    NLS::Vector<std::pair<std::string, std::shared_ptr<const IContentSource>>, NLS::Base::AllocationCategory::Engine> m_mounts;
 };
 
 // Convenience helpers for the player runtime and packaging tools.
@@ -152,4 +154,4 @@ NLS_CORE_API bool MountContentDirectory(
 NLS_CORE_API void ClearContentMounts();
 NLS_CORE_API bool HasContentMounts();
 NLS_CORE_API std::string NormalizeContentPath(const std::filesystem::path& path);
-} // namespace NLS::Core::Assets
+} // namespace NLS::Core

@@ -6,7 +6,7 @@
 
 #include "Rendering/FrameGraph/FrameGraphExecutionTypes.h"
 
-namespace NLS::Render::FrameGraph
+namespace NLS::Render
 {
     struct ForwardLightingResources
     {
@@ -21,10 +21,10 @@ namespace NLS::Render::FrameGraph
 
     struct LightGridCompileContext
     {
-        NLS::Render::Data::FrameDescriptor frameDescriptor{};
+        NLS::Render::FrameDescriptor frameDescriptor{};
         PreparedComputeDispatchSource preparedComputeSource;
         ForwardLightingResources forwardLightingResources;
-        std::shared_ptr<NLS::Render::RHI::RHIBindingSet> graphicsPassBindingSet;
+        std::shared_ptr<NLS::Render::RHIBindingSet> graphicsPassBindingSet;
     };
 
     struct PreparedSceneGraphExecution
@@ -34,7 +34,7 @@ namespace NLS::Render::FrameGraph
     };
 
     NLS_RENDER_API LightGridCompileContext BuildLightGridCompileContext(
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+        const NLS::Render::FrameDescriptor& frameDescriptor,
         PreparedComputeDispatchSource preparedComputeSource,
-        std::shared_ptr<NLS::Render::RHI::RHIBindingSet> graphicsPassBindingSet);
+        std::shared_ptr<NLS::Render::RHIBindingSet> graphicsPassBindingSet);
 }

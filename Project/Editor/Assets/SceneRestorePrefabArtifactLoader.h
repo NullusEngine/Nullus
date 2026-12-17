@@ -9,21 +9,21 @@
 #include "Assets/EditorAssetDragDropBridge.h"
 #include "Assets/EditorAssetPathUtils.h"
 
-namespace NLS::Engine::Assets
+namespace NLS::Engine
 {
     class PrefabArtifact;
 }
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
     class EditorAssetDragDropBridge;
 
-    inline std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact> LoadSceneRestorePrefabArtifactReady(
+    inline std::shared_ptr<const NLS::Engine::PrefabArtifact> LoadSceneRestorePrefabArtifactReady(
         EditorAssetDragDropBridge& prefabArtifactLoader,
         const std::filesystem::path& projectRoot,
         const std::string& assetPath,
         const std::string& subAssetKey,
-        NLS::Core::Assets::AssetId assetId,
+        NLS::Core::AssetId assetId,
         const std::filesystem::path& absoluteSourcePath,
         const std::string& sceneOwnerScope,
         const bool allowRepairReimport = true,
@@ -44,6 +44,17 @@ namespace NLS::Editor::Assets
             loadRequest.requiredReadiness = UnifiedPrefabReadiness::PrefabGraphOnly;
             loadRequest.allowPending = false;
         }
+        // Prefer the baked prepared artifact (hot cache, then the persistent
+        // prepared cache with its persisted source-to-runtime correspondence)
+        // before the unified load falls back to the cold prefab resolver.
+        const auto hotCacheKey = prefabArtifactLoader.TryFindImportedPrefabHotCacheKey(
+            assetPath,
+            subAssetKey,
+            assetId,
+            NLS::Core::InferAssetType(absoluteSourcePath),
+            loadRequest.requiredReadiness);
+        if (!hotCacheKey.has_value())
+            (void)prefabArtifactLoader.TryPreloadExistingPreparedPrefabHotCache(loadRequest);
         auto unifiedLoad = prefabArtifactLoader.LoadUnifiedPrefabShared(loadRequest);
         auto artifact = std::move(unifiedLoad.prefab);
         if (loadedKey != nullptr)
@@ -59,7 +70,7 @@ namespace NLS::Editor::Assets
             *diagnosticMessage = unifiedLoad.diagnosticMessage;
 
         const bool requiresRendererReadyRestore =
-            NLS::Core::Assets::InferAssetType(absoluteSourcePath) == NLS::Core::Assets::AssetType::ModelScene;
+            NLS::Core::InferAssetType(absoluteSourcePath) == NLS::Core::AssetType::ModelScene;
         const bool shouldRepairGeneratedModelRestore =
             requiresRendererReadyRestore &&
             !artifact &&

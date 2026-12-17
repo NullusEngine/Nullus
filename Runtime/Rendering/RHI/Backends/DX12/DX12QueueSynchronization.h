@@ -12,7 +12,7 @@ struct ID3D12CommandQueue;
 struct ID3D12CommandList;
 struct ID3D12Fence;
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
     struct DX12QueueSubmissionResult
     {
@@ -29,8 +29,6 @@ namespace NLS::Render::RHI::DX12
         std::uint64_t fenceValue,
         std::string debugName);
 
-    namespace Detail
-    {
         NLS_RENDER_API std::mutex* ResolveQueueMutex(ID3D12CommandQueue* queue);
         NLS_RENDER_API void ReleaseQueueMutex(ID3D12CommandQueue* queue);
         NLS_RENDER_API std::uint64_t ReserveQueueProfilerSubmitSequence(ID3D12CommandQueue* queue);
@@ -40,13 +38,12 @@ namespace NLS::Render::RHI::DX12
         NLS_RENDER_API void CompleteQueueProfilerSubmitSequence(
             ID3D12CommandQueue* queue,
             std::uint64_t sequence);
-    }
 
     class ScopedDX12QueueLock final
     {
     public:
         explicit ScopedDX12QueueLock(ID3D12CommandQueue* queue)
-            : m_mutex(Detail::ResolveQueueMutex(queue))
+            : m_mutex(ResolveQueueMutex(queue))
             , m_lock(m_mutex != nullptr
                 ? std::unique_lock<std::mutex>(*m_mutex)
                 : std::unique_lock<std::mutex>{})
@@ -71,13 +68,13 @@ namespace NLS::Render::RHI::DX12
             , m_sequence(sequence)
         {
             if (m_sequence != 0u)
-                Detail::WaitForQueueProfilerSubmitSequence(m_queue, m_sequence);
+                WaitForQueueProfilerSubmitSequence(m_queue, m_sequence);
         }
 
         ~ScopedDX12QueueProfilerSubmissionOrder()
         {
             if (m_sequence != 0u)
-                Detail::CompleteQueueProfilerSubmitSequence(m_queue, m_sequence);
+                CompleteQueueProfilerSubmitSequence(m_queue, m_sequence);
         }
 
         ScopedDX12QueueProfilerSubmissionOrder(const ScopedDX12QueueProfilerSubmissionOrder&) = delete;

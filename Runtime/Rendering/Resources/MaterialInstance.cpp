@@ -1,10 +1,9 @@
-#include "MaterialInstance.h"
+﻿#include "MaterialInstance.h"
+#include "Containers/Vector.h"
 #include "Shader.h"
 #include "Core/ServiceLocator.h"
 #include "Core/ResourceManagement/TextureManager.h"
 #include "Rendering/Assets/TextureArtifact.h"
-#include "Rendering/Context/Driver.h"
-#include "Rendering/Context/DriverAccess.h"
 #include "Rendering/Resources/Loaders/TextureLoader.h"
 #include "Math/Vector2.h"
 #include "Math/Vector3.h"
@@ -15,10 +14,11 @@
 #include <algorithm>
 #include <set>
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
-void Material::SetExternalBuffer(std::string name,std::shared_ptr<RHI::RHIBuffer> buffer)
+void Material::SetExternalBuffer(std::string name,std::shared_ptr<RHIBuffer> buffer)
 {
+    std::lock_guard lock(m_runtimeMutex);
     auto found=m_externalBuffers.find(name);
     if(found!=m_externalBuffers.end()&&found->second==buffer)return;
     if(buffer)m_externalBuffers[std::move(name)]=std::move(buffer);else m_externalBuffers.erase(name);
@@ -26,12 +26,14 @@ void Material::SetExternalBuffer(std::string name,std::shared_ptr<RHI::RHIBuffer
 }
 void Material::SetOwnedCubeTexture(const std::string& name,std::shared_ptr<TextureCube> texture)
 {
+    std::lock_guard lock(m_runtimeMutex);
     auto* pointer=texture.get();
     if(texture)m_ownedCubeTextures[name]=std::move(texture);else m_ownedCubeTextures.erase(name);
     SetRawParameter(name,pointer);
 }
 void Material::SetOwnedTexture2D(const std::string& name,std::shared_ptr<Texture2D> texture)
 {
+    std::lock_guard lock(m_runtimeMutex);
     auto* pointer=texture.get();
     if(texture)m_ownedTextures2D[name]=std::move(texture);else m_ownedTextures2D.erase(name);
     SetRawParameter(name,pointer);
@@ -43,37 +45,23 @@ bool ApplyMaterialCubeTexture(Material& material,std::string_view name,std::stri
     if(value.empty())
     {material.SetOwnedCubeTexture(std::string(name),{});material.ClearTextureResourcePath(std::string(name));error.clear();return true;}
     auto physical=std::filesystem::path(value);
-    if(!physical.is_absolute())physical=NLS::Core::ResourceManagement::TextureManager::ResolveResourcePath(value);
-    std::optional<Assets::TextureArtifactData> artifact;
+    if(!physical.is_absolute())physical=NLS::Core::TextureManager::ResolveResourcePath(value);
+    std::optional<TextureArtifactData> artifact;
     if(value=="white" || value=="black" || value=="bump")
     {
-        artifact.emplace();artifact->width=artifact->height=1;artifact->dimension=RHI::TextureDimension::TextureCube;artifact->arrayLayers=6;
+        artifact.emplace();artifact->width=artifact->height=1;artifact->dimension=TextureDimension::TextureCube;artifact->arrayLayers=6;
         for(uint32_t face=0;face<6;++face)
-        {Assets::TextureArtifactMip mip;mip.width=mip.height=1;mip.rowPitch=mip.slicePitch=4;
+        {TextureArtifactMip mip;mip.width=mip.height=1;mip.rowPitch=mip.slicePitch=4;
             mip.pixels=value=="black"?std::vector<uint8_t>{0,0,0,255}:value=="bump"?std::vector<uint8_t>{128,128,255,255}:std::vector<uint8_t>{255,255,255,255};
-            artifact->mips.push_back(std::move(mip));Assets::TextureArtifactSubresource sub;sub.arrayLayer=face;sub.width=sub.height=1;sub.rowPitch=sub.slicePitch=4;
+            artifact->mips.push_back(std::move(mip));TextureArtifactSubresource sub;sub.arrayLayer=face;sub.width=sub.height=1;sub.rowPitch=sub.slicePitch=4;
             artifact->subresources.push_back(sub);}
     }
-    else artifact=Assets::LoadTextureArtifact(physical);
-    if(!artifact || artifact->dimension!=RHI::TextureDimension::TextureCube || artifact->arrayLayers!=6 || artifact->subresources.size()!=artifact->mips.size())
+    else artifact=LoadTextureArtifact(physical);
+    if(!artifact)
     {error="Expected a native cubemap artifact: "+value;return false;}
-    auto cube=std::make_shared<TextureCube>();
-    if(auto* driver=Context::TryGetLocatedDriver())
-        if(const auto device=Context::DriverRendererAccess::GetExplicitDevice(*driver))
-        {
-            RHI::RHITextureDesc desc;desc.dimension=RHI::TextureDimension::TextureCube;desc.arrayLayers=6;
-            desc.extent={artifact->width,artifact->height,1};desc.format=artifact->format;
-            desc.colorSpace=artifact->colorSpace==Assets::TextureArtifactColorSpace::Srgb?RHI::TextureColorSpace::SRGB:RHI::TextureColorSpace::Linear;
-            desc.mipLevels=0;for(const auto& item:artifact->subresources)desc.mipLevels=std::max(desc.mipLevels,item.level+1);
-            desc.usage=RHI::TextureUsageFlags::Sampled;desc.debugName="MaterialCube:"+std::string(name);
-            RHI::RHITextureUploadDesc upload;upload.subresources.resize(6*desc.mipLevels);upload.extent=desc.extent;
-            for(size_t i=0;i<artifact->mips.size();++i)
-            {const auto& mip=artifact->mips[i];const auto& sub=artifact->subresources[i];
-                upload.subresources[sub.arrayLayer*desc.mipLevels+sub.level]={mip.PixelData(),mip.PixelSize()};upload.dataSize+=mip.PixelSize();}
-            const auto resource=device->CreateTexture(desc,upload);
-            if(!resource){error="Cannot upload material cubemap: "+value;return false;}
-            cube->SetRHITexture(resource);
-        }
+    auto cube=TextureLoader::CreateCubeFromArtifact(*artifact,&error);
+    if(!cube)
+    {error += ": "+value;return false;}
     material.SetOwnedCubeTexture(std::string(name),std::move(cube));
     material.SetTextureResourcePath(std::string(name),value);
     error.clear();return true;
@@ -81,7 +69,7 @@ bool ApplyMaterialCubeTexture(Material& material,std::string_view name,std::stri
 namespace
 {
 std::mutex& InstanceMutex(){static std::mutex mutex;return mutex;}
-std::vector<MaterialInstance*>& Instances(){static std::vector<MaterialInstance*> instances;return instances;}
+NLS::Vector<MaterialInstance*, Base::AllocationCategory::Rendering>& Instances(){static NLS::Vector<MaterialInstance*, Base::AllocationCategory::Rendering> instances;return instances;}
 }
 MaterialInstance::MaterialInstance(const Material& base)
     : m_base(base.CreateDynamicCopy()), m_material(base.CreateDynamicCopy()),m_baseId(base.GetInstanceId())
@@ -118,7 +106,7 @@ bool ApplyMaterialParameter(Material& material,std::string_view name, const Mate
         if(path=="white" || path=="black" || path=="bump")
         {
             const uint8_t r=path=="white"?255:path=="black"?0:128;
-            auto* texture=Loaders::TextureLoader::CreatePixel(r,r,path=="black"?0:255,255);
+            auto* texture=NLS::Render::TextureLoader::CreatePixel(r,r,path=="black"?0:255,255);
             if(!texture){error="Cannot create default material texture";return false;}
             texture->path=path;
             material.SetOwnedTexture2D(std::string(name),std::shared_ptr<Texture2D>(texture));material.SetTextureResourcePath(std::string(name),path);error.clear();return true;
@@ -126,9 +114,9 @@ bool ApplyMaterialParameter(Material& material,std::string_view name, const Mate
         Texture2D* texture=nullptr;
         if(!path.empty() && path!="white" && path!="black" && path!="bump")
         {
-            if(!NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>())
+            if(!NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
             {error="Texture manager is unavailable";return false;}
-            texture=NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::TextureManager>().GetResource(path);
+            texture=NLS::Core::ServiceLocator::Get<NLS::Core::TextureManager>().GetResource(path);
             if(!texture){error="Material texture cannot be resolved: "+path;return false;}
         }
         material.SetRawParameter(std::string(name),texture);

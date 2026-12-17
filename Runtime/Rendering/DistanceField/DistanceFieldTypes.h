@@ -9,7 +9,7 @@
 #include "RenderDef.h"
 #include "Reflection/Macros.h"
 
-namespace NLS::Render::DistanceField
+namespace NLS::Render
 {
     inline constexpr uint32_t BrickSize = 8;
     inline constexpr uint32_t BrickIntervals = 7;

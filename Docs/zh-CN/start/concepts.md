@@ -1,6 +1,6 @@
 # 核心概念与术语
 
-本页给出 Nullus 的基本对象模型，并把它与 Unity、Unreal 的常用概念对齐。术语不追求一一对应，只说明“在 Nullus 里，同样的目标应该找谁”。
+本页给出 Nullus 的基本对象模型：组成场景的类型、它们如何被标识，以及帧与线程同它们的关系。
 
 ## 对象模型
 
@@ -35,37 +35,11 @@ Nullus 采用命令式多线程渲染模型，三条逻辑通道分别是 Game�
 
 判断当前所在通道用 `IsInGameThread()`、`IsInRenderingThread()`、`IsInRhiThread()`。项目设置 `rhi_thread_mode` 可选 `none`、`dedicated_thread` 与 `tasks`。完整线程模型见[任务系统与线程模型](../architecture/jobs-threading.md)。
 
-## 与 Unity 的对照
+## 脚本接口
 
-| 目标 | Unity | Nullus |
-| --- | --- | --- |
-| 场景实体 | `GameObject` | `GameObject` |
-| 数据单元 | `Component` / `MonoBehaviour` | `Component` / 脚本组件 |
-| 资源 | `Asset` | `Asset`（带 GUID 与子资源） |
-| 资源浏览器 | Project 窗口 | Asset Browser |
-| 预设体 | Prefab | Prefab（含 Stage 与 Variant） |
-| 材质 | Shader + Material | ShaderLab + `.mat` 材质 |
-| 界面 | uGUI / UI Toolkit | UIDocument + `UICanvasComponent` |
-| 脚本 | C# | C# 与 Lua |
-| 序列化 | YAML | 反射驱动的对象图 JSON |
+`Object`、`Component`、`Behaviour`、`GameObject`、`Transform`、`Camera`、`Light` 在脚本侧沿用这些名称，生命周期回调为 `Awake`、`OnEnable`、`Start`、`Update`、`OnDisable`、`OnDestroy`。C# 侧不提供 MonoBehaviour 兼容类型。
 
-`Object`、`Component`、`Behaviour`、`GameObject`、`Transform`、`Camera`、`Light` 的脚本侧命名与 Unity 接近，生命周期回调同样叫 `Awake`、`OnEnable`、`Start`、`Update`、`OnDisable`、`OnDestroy`，降低迁移成本。C# 侧不提供 MonoBehaviour 兼容类型。
-
-## 与 Unreal 的对照
-
-| 目标 | Unreal | Nullus |
-| --- | --- | --- |
-| 场景实体 | `Actor` | `GameObject` |
-| 功能单元 | `Component` | `Component` |
-| 资源浏览器 | Content Browser | Asset Browser |
-| 关卡 | Level | Scene |
-| 蓝图类 | Blueprint | 无（用 C#/Lua 脚本组件代替） |
-| 材质 | Material + Material Instance | ShaderLab + `.mat` 材质 |
-| 反射 | UHT 生成 | MetaParser 生成 |
-| 任务调度 | TaskGraph | TaskGraph 与 JobSystem |
-| 渲染线程 | Game / Render / RHI | Game / Render / RHI |
-
-Nullus 的渲染线程模型刻意对齐 Unreal 的分工方式，但实现是独立的，不能据此推断存在 Unreal 的 API 或编辑器行为。
+渲染线程的划分是刻意设计的：渲染器运行在 game、render 与 RHI 三条通道上，每条通道都可独立验证。与其他引擎在结构上相似，并不代表这里存在对应的 API 或编辑器行为。
 
 ## 术语表
 

@@ -6,7 +6,7 @@
 
 #include "Rendering/Resources/UniformType.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	/**
 	* Data structure containing information about a uniform

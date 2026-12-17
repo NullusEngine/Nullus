@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <cctype>
 
-namespace NLS::Render::Settings
+namespace NLS::Render
 {
     namespace
     {
@@ -62,14 +62,14 @@ namespace NLS::Render::Settings
         }
     }
 
-    RhiThreadMode GetDefaultRhiThreadMode(const RHI::NativeBackendType backend)
+    RhiThreadMode GetDefaultRhiThreadMode(const NativeBackendType backend)
     {
         switch (backend)
         {
-        case RHI::NativeBackendType::DX12:
-        case RHI::NativeBackendType::Vulkan:
+        case NativeBackendType::DX12:
+        case NativeBackendType::Vulkan:
             return RhiThreadMode::Tasks;
-        case RHI::NativeBackendType::Metal:
+        case NativeBackendType::Metal:
             // Metal stays on a dedicated lane until thread ownership and
             // concurrent submission are validated on device.
             return RhiThreadMode::DedicatedThread;
@@ -91,8 +91,8 @@ namespace NLS::Render::Settings
     }
 
     bool SupportsRhiThreadMode(
-        const RHI::NativeBackendType backend,
-        const RHI::RHIDeviceCapabilities& capabilities,
+        const NativeBackendType backend,
+        const RHIDeviceCapabilities& capabilities,
         const RhiThreadMode mode)
     {
         (void)backend;
@@ -110,8 +110,8 @@ namespace NLS::Render::Settings
     }
 
     RhiThreadModeResolution ResolveRhiThreadMode(
-        const RHI::NativeBackendType backend,
-        const RHI::RHIDeviceCapabilities& capabilities,
+        const NativeBackendType backend,
+        const RHIDeviceCapabilities& capabilities,
         const RhiThreadModePreference preference)
     {
         RhiThreadModeResolution resolution;
@@ -147,8 +147,8 @@ namespace NLS::Render::Settings
         {
             resolution.summary +=
                 " rejected: backend does not advertise the RHI tasks lane capability";
-            const RHI::RHIDeviceFeatureState state =
-                capabilities.GetFeature(RHI::RHIDeviceFeature::RhiTasksMode);
+            const RHIDeviceFeatureState state =
+                capabilities.GetFeature(RHIDeviceFeature::RhiTasksMode);
             if (!state.reason.empty())
                 resolution.summary += " (" + state.reason + ")";
             return resolution;

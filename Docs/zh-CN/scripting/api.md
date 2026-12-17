@@ -54,6 +54,18 @@ UI 在 C# 中使用下方导出的元素句柄成员。Lua 用元素名调用 `c
 | `enabled` | 组件自身启用状态 |
 | `isActiveAndEnabled` | 自身启用且宿主在层级上激活 |
 
+## Inspector 字段属性
+
+C# 脚本组件的序列化字段可用 `[Delayed]` 延迟提交数值或字符串编辑。输入内容会保留在字段中，按 Enter 或离开字段后才提交；未标记的数值和字符串字段会在输入有效值时立即提交。
+
+`[Delayed]` 适用于整数、浮点数和字符串字段。将它用于其他字段类型时，Inspector 会显示类型提示。
+
+数组字段可以使用 `[NonReorderable]` 隐藏元素的上移、下移操作，同时保留添加、复制和删除操作。
+
+枚举字段可以使用 `[EnumButtons]` 显示为按钮组。带有 `[System.Flags]` 的枚举支持多选；默认隐藏带 `[Obsolete]` 的枚举项，可用 `[EnumButtons(includeObsolete: true)]` 将它们显示出来。
+
+Gradient 字段可以使用 `[GradientUsage(true)]` 允许 HDR 颜色键通道超过 `1`。第二个参数传入 `ColorSpace.Linear` 可让渐变预览按 Linear 色彩空间显示；默认使用 Gamma。
+
 ## GameObject
 
 | 成员 | 说明 |
@@ -78,7 +90,7 @@ GameObject cube = root.CreatePrimitive("Cube");
 cube.transform.localPosition = new Vector3(0.0f, 0.0f, 5.0f);
 ```
 
-这里的 `CreatePrimitive` 通过实例调用，例如 `root.CreatePrimitive("Cube")`。签名来自[当前托管绑定](../../../Managed/Nullus.Managed/GeneratedBindings.cs)，不是 Unity 的静态工厂。调用对象必须属于有效场景；不支持的图元类型或失效对象会导致创建失败。
+这里的 `CreatePrimitive` 通过实例调用，例如 `root.CreatePrimitive("Cube")`。签名来自[当前托管绑定](../../../Managed/Nullus.Managed/GeneratedBindings.cs)，不是静态工厂。调用对象必须属于有效场景；不支持的图元类型或失效对象会导致创建失败。
 
 ## Transform
 
@@ -124,7 +136,7 @@ UI 元素按名字寻址。当前脚本成员：
 
 | 成员 | 说明 |
 | --- | --- |
-| `LoadDocumentScript(string)` | 加载 UI 文档 |
+| `LoadDocumentScript(string)` | 加载 UI 文档；运行时按唯一 Manifest 源路径解析并经 AssetLoadService 加载 |
 | `GetDocumentGeneration()` | 取文档代次 |
 | `GetElementHandle(string)` | 由名字取元素句柄 |
 | `GetElementText(h)` / `SetElementText(h, string)` | 读写文本 |

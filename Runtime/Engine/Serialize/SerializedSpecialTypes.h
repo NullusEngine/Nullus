@@ -7,9 +7,9 @@
 #include "Math/Color.h"
 #include "Reflection/Array.h"
 #include "Reflection/ExternalReflectionRegistration.h"
-#include "Serialize/PPtr.h"
+#include "Serialize/ObjectRef.h"
 
-namespace NLS::Engine::Serialize
+namespace NLS::Engine
 {
 // Deterministic authoring representation of the external editor's Keyframe. Runtime spline
 // caches are deliberately excluded from serialized data.
@@ -61,6 +61,7 @@ struct NLS_ENGINE_API Gradient
     NLS::Array<GradientColorKey> colorKeys;
     NLS::Array<GradientAlphaKey> alphaKeys;
     int32_t mode = 0;
+    int32_t colorSpace = 0;
 
     friend bool operator==(const Gradient&, const Gradient&) = default;
 };
@@ -70,14 +71,14 @@ struct NLS_ENGINE_API Gradient
 // generic wrapper over the same fields.
 struct NLS_ENGINE_API ExposedReference
 {
-    PPtr<NLS::Engine::GameObject> defaultValue;
+    ObjectRef<NLS::Engine::GameObject> defaultValue;
     std::string exposedName;
 };
 
-NLS_META_EXTERNAL_TYPE_NAME(NLS::Engine::Serialize::AnimationCurveKeyframe)
-NLS_META_EXTERNAL_TYPE_NAME(NLS::Engine::Serialize::AnimationCurve)
-NLS_META_EXTERNAL_TYPE_NAME(NLS::Engine::Serialize::GradientColorKey)
-NLS_META_EXTERNAL_TYPE_NAME(NLS::Engine::Serialize::GradientAlphaKey)
-NLS_META_EXTERNAL_TYPE_NAME(NLS::Engine::Serialize::Gradient)
-NLS_META_EXTERNAL_TYPE_NAME(NLS::Engine::Serialize::ExposedReference)
-} // namespace NLS::Engine::Serialize
+NLS_META_EXTERNAL_TYPE_NAME(NLS::Engine::AnimationCurveKeyframe)
+NLS_META_EXTERNAL_TYPE_NAME(NLS::Engine::AnimationCurve)
+NLS_META_EXTERNAL_TYPE_NAME(NLS::Engine::GradientColorKey)
+NLS_META_EXTERNAL_TYPE_NAME(NLS::Engine::GradientAlphaKey)
+NLS_META_EXTERNAL_TYPE_NAME(NLS::Engine::Gradient)
+NLS_META_EXTERNAL_TYPE_NAME(NLS::Engine::ExposedReference)
+} // namespace NLS::Engine

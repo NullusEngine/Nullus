@@ -2,7 +2,7 @@
 
 #include <utility>
 
-namespace NLS::Render::FrameGraph
+namespace NLS::Render
 {
     namespace
     {
@@ -25,11 +25,11 @@ namespace NLS::Render::FrameGraph
     }
 
     LightGridCompileContext BuildLightGridCompileContext(
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+        const NLS::Render::FrameDescriptor& frameDescriptor,
         PreparedComputeDispatchSource preparedComputeSource,
-        std::shared_ptr<NLS::Render::RHI::RHIBindingSet> graphicsPassBindingSet)
+        std::shared_ptr<NLS::Render::RHIBindingSet> graphicsPassBindingSet)
     {
-        NLS::Render::Data::FrameDescriptor lightGridFrameDescriptor;
+        NLS::Render::FrameDescriptor lightGridFrameDescriptor;
         lightGridFrameDescriptor.renderWidth = frameDescriptor.renderWidth;
         lightGridFrameDescriptor.renderHeight = frameDescriptor.renderHeight;
         lightGridFrameDescriptor.camera = frameDescriptor.camera;

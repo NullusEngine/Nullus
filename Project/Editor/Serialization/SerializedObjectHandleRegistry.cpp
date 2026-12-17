@@ -2,7 +2,7 @@
 
 #include "Serialization/SerializedObject.h"
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 SerializedObjectHandle SerializedObjectHandleRegistry::Register(
     std::shared_ptr<SerializedObject> object)
@@ -81,4 +81,4 @@ void SerializedObjectHandleRegistry::InvalidateAll()
             entry.generation = 1u;
     }
 }
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

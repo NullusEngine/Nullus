@@ -9,8 +9,6 @@
 
 namespace NLS::Physics
 {
-namespace Detail
-{
 // The outer recursive gate groups public mutation calls into a single commit.
 // Read views release the gate once their shared state lock has been acquired,
 // so independent readers still run concurrently. Mutations always take gate
@@ -40,7 +38,6 @@ private:
     std::shared_mutex m_state;
     std::atomic<uint64_t> m_revision{0};
 };
-}
 
 class PhysicsWorld;
 class PhysicsWorld2D;
@@ -51,7 +48,7 @@ public:
     PhysicsMutationBatch(const PhysicsMutationBatch&) = delete;
     PhysicsMutationBatch& operator=(const PhysicsMutationBatch&) = delete;
 private:
-    PhysicsMutationBatch(std::shared_ptr<void> owner, Detail::WorldAccessMutex& access);
+    PhysicsMutationBatch(std::shared_ptr<void> owner, WorldAccessMutex& access);
     std::shared_ptr<void> m_owner;
     std::unique_lock<std::recursive_mutex> m_lock;
     friend class PhysicsWorld;

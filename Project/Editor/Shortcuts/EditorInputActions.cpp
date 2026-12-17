@@ -1,7 +1,7 @@
 #include "EditorShortcutService.h"
 #include <Core/ServiceLocator.h>
 
-namespace NLS::Editor::Shortcuts
+namespace NLS::Editor
 {
 Input::ActionSnapshot GetEditorInputState(EditorInputAction action)
 {

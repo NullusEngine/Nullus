@@ -16,10 +16,10 @@
 namespace NLS::Engine
 {
 class GameObject;
-namespace Components { class Component; }
+class Component;
 }
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 // Structural edits must survive a removed component's lifetime. Store the
 // ObjectGraph record, persistent component identity and original component
@@ -27,8 +27,8 @@ namespace NLS::Editor::Inspector
 // inside Undo commands.
 struct ComponentSnapshot
 {
-    Engine::Serialize::ObjectRecord record;
-    Engine::Serialize::ObjectIdentifier objectIdentifier;
+    Engine::ObjectRecord record;
+    Engine::ObjectIdentifier objectIdentifier;
     size_t originalIndex = 0u;
 };
 
@@ -60,7 +60,7 @@ struct ComponentStructureEditOperation
     std::optional<NLS::Scripting::ScriptAsset> scriptAsset;
     // Existing-component operations resolve this persistent identity from the
     // current owner only while Preview is executing.
-    Engine::Serialize::ObjectIdentifier componentIdentifier;
+    Engine::ObjectIdentifier componentIdentifier;
     size_t destinationIndex = 0u;
     ComponentSnapshot pastedValues;
 };
@@ -68,22 +68,22 @@ struct ComponentStructureEditOperation
 // Captures the persistent identity for a component. The PersistentManager
 // allocates a process-unique local identity for transient scene components
 // when they do not yet have an imported ObjectIdentifier.
-[[nodiscard]] std::optional<Engine::Serialize::ObjectIdentifier> CaptureComponentObjectIdentifier(
-    const Engine::Components::Component& component);
+[[nodiscard]] std::optional<Engine::ObjectIdentifier> CaptureComponentObjectIdentifier(
+    const Engine::Component& component);
 
 // Component structure history is scoped to the owning Scene or Prefab Stage.
 // The returned target retains only an ObjectIdentifier and resolves the owner
 // through PersistentManager at preview/undo/redo time.
-[[nodiscard]] std::optional<Undo::ObjectUndoTarget> CaptureComponentStructureOwner(
+[[nodiscard]] std::optional<ObjectUndoTarget> CaptureComponentStructureOwner(
     Engine::GameObject& gameObject,
-    const Undo::UndoCommandInfo& info);
+    const UndoCommandInfo& info);
 
 [[nodiscard]] ComponentSnapshot CaptureComponentSnapshot(
-    const Engine::Components::Component& component,
+    const Engine::Component& component,
     size_t originalIndex = 0u);
 [[nodiscard]] ComponentStructureSnapshot CaptureComponentStructure(const Engine::GameObject& gameObject);
 [[nodiscard]] bool ApplyComponentSnapshot(
-    Engine::Components::Component& component,
+    Engine::Component& component,
     const ComponentSnapshot& snapshot);
 [[nodiscard]] bool RestoreComponentStructure(
     Engine::GameObject& gameObject,
@@ -95,9 +95,9 @@ struct ComponentStructureEditOperation
 // The command resolves its ObjectUndoTarget each time it executes. It
 // intentionally owns only durable identifiers and ObjectGraph snapshots, never
 // the GameObject or Component pointers observed while the Inspector menu opened.
-[[nodiscard]] Undo::UndoCommandPtr MakeComponentStructureUndoCommand(
-    Undo::UndoCommandInfo info,
-    Undo::ObjectUndoTarget owner,
+[[nodiscard]] UndoCommandPtr MakeComponentStructureUndoCommand(
+    UndoCommandInfo info,
+    ObjectUndoTarget owner,
     ComponentStructureSnapshot before,
     ComponentStructureSnapshot after);
 
@@ -105,19 +105,19 @@ struct ComponentStructureEditOperation
 // action.  It is intentionally separate from the persistent command factory:
 // the operation is consumed during Preview and only the resulting before/after
 // snapshots are retained in history.
-[[nodiscard]] Undo::UndoEditPtr MakeComponentStructureUndoEdit(
-    Undo::UndoCommandInfo info,
-    Undo::ObjectUndoTarget owner,
+[[nodiscard]] UndoEditPtr MakeComponentStructureUndoEdit(
+    UndoCommandInfo info,
+    ObjectUndoTarget owner,
     ComponentStructureSnapshot before,
     ComponentStructureEditOperation operation);
 
 // Starts, previews and commits one synchronous structural action.  This is
 // shared by Inspector and component-picker entry points so no UI can mutate a
 // GameObject's component list and then attempt to record it afterwards.
-[[nodiscard]] Undo::UndoRequestResult ExecuteComponentStructureEdit(
-    Undo::EditorUndoService& undo,
-    Undo::UndoCommandInfo info,
-    Undo::ObjectUndoTarget owner,
+[[nodiscard]] UndoRequestResult ExecuteComponentStructureEdit(
+    EditorUndoService& undo,
+    UndoCommandInfo info,
+    ObjectUndoTarget owner,
     ComponentStructureSnapshot before,
     ComponentStructureEditOperation operation);
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

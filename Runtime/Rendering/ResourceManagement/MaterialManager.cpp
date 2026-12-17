@@ -3,6 +3,9 @@
 #include <Debug/Logger.h>
 #include <Jobs/BackgroundJobQueue.h>
 #include <Jobs/JobSystem.h>
+#include <Profiling/AllocationTracker.h>
+
+#include "Core/ResourceManagement/TextureManager.h"
 
 #include <algorithm>
 #include <atomic>
@@ -23,15 +26,21 @@
 
 #include "Assets/ArtifactManifest.h"
 #include "Assets/ArtifactLoadTelemetry.h"
-#include "Assets/NativeArtifactContainer.h"
+#include "Assets/SerializedFile.h"
 
 namespace
 {
-thread_local NLS::Core::ResourceManagement::ResourceLoadProgressCallback g_resourceLoadProgressCallback;
+thread_local NLS::Core::ResourceLoadProgressCallback g_resourceLoadProgressCallback;
+
+struct MaterialArtifactReadResult
+{
+    std::shared_ptr<NLS::Render::MaterialAsset> asset;
+    size_t payloadBytes = 0u;
+};
 
 struct AsyncMaterialArtifactRequest
 {
-    const NLS::Core::ResourceManagement::MaterialManager* owner = nullptr;
+    const NLS::Core::MaterialManager* owner = nullptr;
     std::string path;
 	std::string realPath;
 	std::optional<std::filesystem::file_time_type> writeTime;
@@ -40,20 +49,20 @@ struct AsyncMaterialArtifactRequest
 			size_t sharedInterestCount = 0u;
 			bool previewPriority = false;
 			bool retryCancelledCompletion = false;
-			NLS::Base::Jobs::JobHandle jobHandle;
-		std::future<std::string> future;
+			NLS::Base::JobHandle jobHandle;
+		std::future<MaterialArtifactReadResult> future;
 	};
 
 struct FailedMaterialArtifactLoad
 {
-	const NLS::Core::ResourceManagement::MaterialManager* owner = nullptr;
+	const NLS::Core::MaterialManager* owner = nullptr;
 	std::string realPath;
 	std::optional<std::filesystem::file_time_type> writeTime;
 };
 
 struct AsyncMaterialArtifactStateKey
 {
-	const NLS::Core::ResourceManagement::MaterialManager* owner = nullptr;
+	const NLS::Core::MaterialManager* owner = nullptr;
 	std::string path;
 	std::string realPath;
 
@@ -67,7 +76,7 @@ struct AsyncMaterialArtifactStateKeyHash
 {
 	[[nodiscard]] size_t operator()(const AsyncMaterialArtifactStateKey& key) const
 	{
-		return std::hash<const NLS::Core::ResourceManagement::MaterialManager*>{}(key.owner) ^
+		return std::hash<const NLS::Core::MaterialManager*>{}(key.owner) ^
 			(std::hash<std::string>{}(key.path) << 1u);
 	}
 };
@@ -91,9 +100,9 @@ struct TrackedMaterialArtifactPaths
 
 bool IsMaterialArtifactPath(const std::string& path)
 {
-	return NLS::Core::Assets::ReadNativeArtifactPayloadPrefixFromFile(
+	return NLS::Core::ReadSerializedFilePayloadPrefixFromFile(
 		path,
-		NLS::Core::Assets::ArtifactType::Material,
+		NLS::Core::ArtifactType::Material,
 		1u,
 		0u).has_value();
 }
@@ -124,10 +133,10 @@ bool ArtifactPathMatchesResolvedPath(
 }
 }
 
-namespace NLS::Core::ResourceManagement
+namespace NLS::Core
 {
-using Material = Render::Resources::Material;
-using MaterialLoader = Render::Resources::Loaders::MaterialLoader;
+using Material = Render::Material;
+using MaterialLoader = Render::MaterialLoader;
 
 ResourceLoadProgressScope::ResourceLoadProgressScope(ResourceLoadProgressCallback callback)
     : m_previousCallback(std::move(g_resourceLoadProgressCallback))
@@ -201,7 +210,7 @@ auto FindFailedMaterialLoadByEquivalentArtifactPath(
 	});
 }
 
-bool HasResolvedTextureDependencies(const NLS::Render::Resources::Material& material)
+bool HasResolvedTextureDependencies(const NLS::Render::Material& material)
 {
 	const auto& texturePaths = material.GetTextureResourcePaths();
 	if (texturePaths.empty())
@@ -217,7 +226,7 @@ bool HasResolvedTextureDependencies(const NLS::Render::Resources::Material& mate
 		if (uniform == uniforms.end())
 			return false;
 
-		const auto* texture = std::any_cast<NLS::Render::Resources::Texture2D*>(&uniform->second);
+		const auto* texture = std::any_cast<NLS::Render::Texture2D*>(&uniform->second);
 		if (texture == nullptr || *texture == nullptr)
 			return false;
 	}
@@ -279,13 +288,13 @@ struct MaterialArtifactJobPayload
 {
 	std::string realPath;
 	std::shared_ptr<std::atomic_bool> cancellationFlag;
-	std::promise<std::string> promise;
+	std::promise<MaterialArtifactReadResult> promise;
 };
 
 struct MaterialArtifactLoadSubmission
 {
-	NLS::Base::Jobs::JobHandle handle;
-	std::future<std::string> future;
+	NLS::Base::JobHandle handle;
+	std::future<MaterialArtifactReadResult> future;
 };
 
 void RunMaterialArtifactJob(void* userData)
@@ -299,7 +308,16 @@ void RunMaterialArtifactJob(void* userData)
 			payload->promise.set_value({});
 			return;
 		}
-		auto materialPayload = MaterialLoader::ReadSerializedPayload(payload->realPath);
+		MaterialArtifactReadResult materialPayload;
+		std::string readError;
+		materialPayload.asset = NLS::Render::MaterialLoader::ReadArtifact(
+			payload->realPath, {}, &readError, &materialPayload.payloadBytes);
+		if (!materialPayload.asset)
+		{
+			NLS_LOG_ERROR(
+				"Async material artifact read failed: " + payload->realPath +
+				" error=" + (readError.empty() ? std::string("unknown") : readError));
+		}
 		if (payload->cancellationFlag && payload->cancellationFlag->load(std::memory_order_acquire))
 		{
 			payload->promise.set_value({});
@@ -340,17 +358,17 @@ MaterialArtifactLoadSubmission StartMaterialArtifactLoad(const AsyncMaterialArti
 	payload->cancellationFlag = request.cancelled;
 	auto future = payload->promise.get_future();
 
-	NLS::Base::Jobs::BackgroundJobDesc desc;
+	NLS::Base::BackgroundJobDesc desc;
 	desc.function = RunMaterialArtifactJob;
 	desc.userData = payload.get();
 	desc.cancelFunction = CancelMaterialArtifactJob;
 	desc.cancelUserData = payload.get();
 	desc.priority = request.previewPriority
-		? NLS::Base::Jobs::JobPriority::High
-		: NLS::Base::Jobs::JobPriority::Normal;
+		? NLS::Base::JobPriority::High
+		: NLS::Base::JobPriority::Normal;
 	desc.debugName = "MaterialManager::AsyncArtifactLoad";
 
-	const auto handle = NLS::Base::Jobs::ScheduleBackgroundJob(desc);
+	const auto handle = NLS::Base::ScheduleBackgroundJob(desc);
 	if (handle.id == 0u)
 		return {};
 
@@ -368,7 +386,7 @@ size_t CountActiveMaterialRequests()
 				if (!entry.second.future.valid())
 					return false;
 				if (entry.second.jobHandle.id != 0u &&
-					NLS::Base::Jobs::IsCompleted(entry.second.jobHandle))
+					NLS::Base::IsCompleted(entry.second.jobHandle))
 				{
 					return false;
 				}
@@ -376,12 +394,25 @@ size_t CountActiveMaterialRequests()
 		}));
 }
 
+// Requests hold a slot from the moment they start until a pump retires them, not just
+// while their work is unfinished. Counting only the unfinished ones let a burst start
+// every request in turn -- each finished quickly and freed its slot immediately -- so a
+// large prefab drag produced one live future per material and the "bounded" cap never
+// applied. Counting all live futures is what the cap was always meant to bound.
+size_t CountLiveMaterialRequests()
+{
+	return static_cast<size_t>(std::count_if(
+		g_asyncMaterialRequests.begin(),
+		g_asyncMaterialRequests.end(),
+		[](const auto& entry) { return entry.second.future.valid(); }));
+}
+
 bool HasMaterialArtifactStartCapacity(const bool previewPriority)
 {
-	const auto activeCount = CountActiveMaterialRequests();
+	const auto liveCount = CountLiveMaterialRequests();
 	const auto limit = kMaxPendingAsyncMaterialArtifactRequests +
 		(previewPriority ? kMaxPreviewReservedAsyncMaterialArtifactRequests : 0u);
-	return activeCount < limit;
+	return liveCount < limit;
 }
 
 size_t CountQueuedMaterialRequestsForOwner(const MaterialManager& manager)
@@ -432,8 +463,8 @@ void PromoteQueuedMaterialArtifactLoads(
 					return paths == nullptr || MaterialRequestMatchesAnyTrackedPath(entry.second, *paths);
 				});
 		}
-		NLS::Core::Assets::RecordArtifactLoadTelemetry({
-			NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialPromote,
+		NLS::Core::RecordArtifactLoadTelemetry({
+			NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialPromote,
 			std::chrono::duration_cast<std::chrono::microseconds>(
 				std::chrono::steady_clock::now() - telemetryBegin),
 			g_asyncMaterialRequests.size(),
@@ -447,7 +478,7 @@ void PromoteQueuedMaterialArtifactLoads(
 					auto load = StartMaterialArtifactLoad(found->second);
 					if (!load.future.valid())
 					{
-						if (NLS::Base::Jobs::IsJobSystemInitialized())
+						if (NLS::Base::IsJobSystemInitialized())
 						{
 							g_failedAsyncMaterialArtifacts[found->first] =
 								{ found->second.owner, found->second.realPath, found->second.writeTime };
@@ -502,8 +533,8 @@ void PumpAsyncMaterialArtifactLoads(
 					return entry.second.future.valid() &&
 						entry.second.future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
 				});
-			NLS::Core::Assets::RecordArtifactLoadTelemetry({
-				NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialReadyScan,
+			NLS::Core::RecordArtifactLoadTelemetry({
+				NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialReadyScan,
 				std::chrono::duration_cast<std::chrono::microseconds>(
 					std::chrono::steady_clock::now() - readyScanTelemetryBegin),
 				g_asyncMaterialRequests.size(),
@@ -525,16 +556,16 @@ void PumpAsyncMaterialArtifactLoads(
 			g_asyncMaterialRequests.erase(found);
 		}
 
-		std::string xml;
+		MaterialArtifactReadResult decoded;
 		try
 		{
 			const auto futureGetTelemetryBegin = std::chrono::steady_clock::now();
-			xml = request.future.get();
-			NLS::Core::Assets::RecordArtifactLoadTelemetry({
-				NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialFutureGet,
+			decoded = request.future.get();
+			NLS::Core::RecordArtifactLoadTelemetry({
+				NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialFutureGet,
 				std::chrono::duration_cast<std::chrono::microseconds>(
 					std::chrono::steady_clock::now() - futureGetTelemetryBegin),
-				xml.size(),
+				decoded.payloadBytes,
 				request.path
 			});
 		}
@@ -578,7 +609,7 @@ void PumpAsyncMaterialArtifactLoads(
 				continue;
 			}
 		}
-		if (!xml.empty())
+		if (decoded.asset)
 		{
 			if (FindCachedMaterialByEquivalentArtifactPath(manager, request.realPath) != nullptr)
 			{
@@ -592,15 +623,13 @@ void PumpAsyncMaterialArtifactLoads(
 			try
 			{
 				const auto runtimeCreateTelemetryBegin = std::chrono::steady_clock::now();
-				material = MaterialLoader::CreateFromSerializedPayload(
-					request.realPath,
-					xml,
-					{ false, true });
-				NLS::Core::Assets::RecordArtifactLoadTelemetry({
-					NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialRuntimeCreate,
+				material = NLS::Render::MaterialLoader::CreateFromDefinition(
+					request.realPath, *decoded.asset, { false, true });
+				NLS::Core::RecordArtifactLoadTelemetry({
+					NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialRuntimeCreate,
 					std::chrono::duration_cast<std::chrono::microseconds>(
 						std::chrono::steady_clock::now() - runtimeCreateTelemetryBegin),
-					xml.size(),
+					decoded.payloadBytes,
 					request.path
 				});
 				if (material && material->IsValid())
@@ -608,8 +637,8 @@ void PumpAsyncMaterialArtifactLoads(
 					material->path = request.path;
 					const auto registerTelemetryBegin = std::chrono::steady_clock::now();
 					manager.RegisterResource(request.path, material);
-					NLS::Core::Assets::RecordArtifactLoadTelemetry({
-						NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialRegister,
+					NLS::Core::RecordArtifactLoadTelemetry({
+						NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialRegister,
 						std::chrono::duration_cast<std::chrono::microseconds>(
 							std::chrono::steady_clock::now() - registerTelemetryBegin),
 						1u,
@@ -621,9 +650,12 @@ void PumpAsyncMaterialArtifactLoads(
 				}
 				else
 				{
+					NLS_LOG_ERROR(
+						"Async material runtime creation produced an invalid material: " +
+						request.realPath);
 					if (material)
 					{
-						MaterialLoader::Destroy(material);
+						NLS::Render::MaterialLoader::Destroy(material);
 						material = nullptr;
 					}
 					std::lock_guard lock(g_asyncMaterialMutex);
@@ -649,7 +681,7 @@ void PumpAsyncMaterialArtifactLoads(
 			catch (const std::exception& exception)
 			{
 				if (material)
-					MaterialLoader::Destroy(material);
+					NLS::Render::MaterialLoader::Destroy(material);
 				NLS_LOG_ERROR(
 					std::string("Async material runtime creation failed: ") +
 					request.realPath +
@@ -662,7 +694,7 @@ void PumpAsyncMaterialArtifactLoads(
 			catch (...)
 			{
 				if (material)
-					MaterialLoader::Destroy(material);
+					NLS::Render::MaterialLoader::Destroy(material);
 				NLS_LOG_ERROR("Async material runtime creation failed: " + request.realPath + " error=unknown");
 				std::lock_guard lock(g_asyncMaterialMutex);
 				g_failedAsyncMaterialArtifacts[{ request.owner, request.path }] =
@@ -730,7 +762,7 @@ void ClearAsyncMaterialArtifactStateForOwner(const MaterialManager& manager)
 	for (auto& request : removedRequests)
 	{
 		if (request.jobHandle.id != 0u)
-			NLS::Base::Jobs::Complete(request.jobHandle);
+			NLS::Base::Complete(request.jobHandle);
 	}
 }
 }
@@ -742,19 +774,19 @@ Material* MaterialManager::CreateResource(const std::string& path)
 
 Material* MaterialManager::CreateResource(
 	const std::string& path,
-	const NLS::Render::Resources::Loaders::MaterialLoader::LoadOptions& options)
+	const NLS::Render::MaterialLoader::LoadOptions& options)
 {
 	const auto portablePath = std::filesystem::path(path).generic_string();
-	const auto portableArtifactPath = NLS::Core::Assets::TryMakePortableContentArtifactPath(portablePath);
+	const auto portableArtifactPath = NLS::Core::TryMakePortableContentArtifactPath(portablePath);
 	if (!portableArtifactPath.empty() &&
-		!NLS::Core::Assets::IsRuntimeArtifactPathAuthorized(portableArtifactPath))
+		!NLS::Core::IsRuntimeArtifactPathAuthorized(portableArtifactPath))
 	{
 		return nullptr;
 	}
 
 	std::string realPath = ResolveResourcePath(path);
 
-	Material* material = MaterialLoader::Create(realPath, options);
+	Material* material = NLS::Render::MaterialLoader::Create(realPath, options);
 	if (material)
 		material->path = path;
 
@@ -764,10 +796,15 @@ Material* MaterialManager::CreateResource(
 MaterialManager::~MaterialManager()
 {
 	ClearAsyncMaterialArtifactStateForOwner(*this);
+	// Release every version while the derived destroy hook is still valid.
+	UnloadResources();
+	CloseOwnerLifetime();
 }
 
 Material* MaterialManager::PrewarmArtifact(const std::string& path)
 {
+    if (auto published = LoadPublishedArtifact(path))
+        return *published;
 	if (auto* cached = GetResource(path, false))
 		return cached;
 	const auto realPath = ResolveResourcePath(path);
@@ -862,29 +899,74 @@ void MaterialManager::RebuildMaterialPathIndex()
 	}
 }
 
+namespace
+{
+void RegisterTrackedMaterialObject(const std::string& path, Render::Material* resource)
+{
+	if (resource == nullptr)
+		return;
+	std::vector<void*> references;
+	if (const auto* shader = resource->GetShader())
+		references.push_back(const_cast<void*>(static_cast<const void*>(shader)));
+	if (NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
+	{
+		auto& textureManager = NLS::Core::ServiceLocator::Get<NLS::Core::TextureManager>();
+		for (const auto& [name, texturePath] : resource->GetTextureResourcePaths())
+		{
+			(void)name;
+			if (texturePath.empty())
+				continue;
+			const auto texture = textureManager.TryGetArtifactResource(texturePath);
+			if (!texture.has_value() || *texture == nullptr)
+				continue;
+			auto* texturePointer = static_cast<void*>(*texture);
+			if (std::find(references.begin(), references.end(), texturePointer) == references.end())
+				references.push_back(texturePointer);
+		}
+	}
+	NLS::Base::AllocationTracker::RegisterTrackedObject(
+		resource,
+		"Material",
+		path,
+		sizeof(Render::Material),
+		NLS::Base::AllocationCategory::Rendering,
+		std::span<void*>(references.data(), references.size()));
+}
+}
+
 void MaterialManager::OnResourceRegistered(const std::string& path, Material* resource)
 {
-	std::lock_guard lock(m_materialPathIndexMutex);
-	IndexMaterialPath(path, resource);
-	if (resource != nullptr)
-		IndexMaterialPath(resource->path, resource);
+	{
+		std::lock_guard lock(m_materialPathIndexMutex);
+		IndexMaterialPath(path, resource);
+		if (resource != nullptr)
+			IndexMaterialPath(resource->path, resource);
+	}
+	RegisterTrackedMaterialObject(path, resource);
 }
 
 void MaterialManager::OnResourceUnregistered(const std::string& path, Material* resource)
 {
-	std::lock_guard lock(m_materialPathIndexMutex);
-	RemoveMaterialPathIndexEntries(path, resource);
+	{
+		std::lock_guard lock(m_materialPathIndexMutex);
+		RemoveMaterialPathIndexEntries(path, resource);
+	}
+	if (resource != nullptr)
+		NLS::Base::AllocationTracker::UnregisterTrackedObject(resource);
 }
 
 void MaterialManager::OnResourceMoved(const std::string& previousPath, const std::string& newPath, Material* resource)
 {
-	std::lock_guard lock(m_materialPathIndexMutex);
-	RemoveMaterialPathIndexEntries(previousPath, resource);
-	if (resource != nullptr)
-		resource->path = newPath;
-	IndexMaterialPath(newPath, resource);
-	if (resource != nullptr)
-		IndexMaterialPath(resource->path, resource);
+	{
+		std::lock_guard lock(m_materialPathIndexMutex);
+		RemoveMaterialPathIndexEntries(previousPath, resource);
+		if (resource != nullptr)
+			resource->path = newPath;
+		IndexMaterialPath(newPath, resource);
+		if (resource != nullptr)
+			IndexMaterialPath(resource->path, resource);
+	}
+	RegisterTrackedMaterialObject(newPath, resource);
 }
 
 void MaterialManager::OnAllResourcesUnregistered()
@@ -895,17 +977,19 @@ void MaterialManager::OnAllResourcesUnregistered()
 
 Material* MaterialManager::PrewarmArtifactWithDependencies(const std::string& path)
 {
+    if (auto published = LoadPublishedArtifact(path))
+        return *published;
 	if (auto* cached = GetResource(path, false))
 	{
 		if (!HasResolvedTextureDependencies(*cached))
-			NLS::Render::Resources::Loaders::MaterialLoader::Reload(*cached, ResolveResourcePath(path), {true, true});
+			NLS::Render::MaterialLoader::Reload(*cached, ResolveResourcePath(path), {true, true});
 		return HasResolvedTextureDependencies(*cached) ? cached : nullptr;
 	}
 	const auto realPath = ResolveResourcePath(path);
 	if (auto* cached = FindCachedMaterialByEquivalentArtifactPath(*this, realPath))
 	{
 		if (!HasResolvedTextureDependencies(*cached))
-			NLS::Render::Resources::Loaders::MaterialLoader::Reload(*cached, realPath, {true, true});
+			NLS::Render::MaterialLoader::Reload(*cached, realPath, {true, true});
 		return HasResolvedTextureDependencies(*cached) ? cached : nullptr;
 	}
 
@@ -921,13 +1005,15 @@ Material* MaterialManager::PrewarmArtifactWithDependencies(const std::string& pa
 Material* MaterialManager::LoadArtifactWithoutTextures(
     const std::string& path, const std::string& targetPlatform)
 {
+    if (auto published = LoadPublishedArtifact(path))
+        return *published;
 	if (auto* cached = GetResource(path, false))
 		return cached;
 	const auto realPath = ResolveResourcePath(path);
 	if (auto* cached = FindCachedMaterialByEquivalentArtifactPath(*this, realPath))
 		return cached;
 
-    NLS::Render::Resources::Loaders::MaterialLoader::LoadOptions options;
+    NLS::Render::MaterialLoader::LoadOptions options;
     options.loadMissingTextures = false;
     options.targetPlatform = targetPlatform;
 	auto* loaded = CreateResource(path, options);
@@ -1006,7 +1092,7 @@ MaterialManager::TryRequestAsyncArtifactInternal(
     }
 
     const bool trustedPreviewArtifactPath =
-        previewPriority && NLS::Core::Assets::IsContentStorageArtifactPath(path);
+        previewPriority && NLS::Core::IsContentStorageArtifactPath(path);
     if (!trustedPreviewArtifactPath && !IsMaterialArtifactPath(realPath))
         return result;
 
@@ -1083,7 +1169,7 @@ MaterialManager::TryRequestAsyncArtifactInternal(
                 request.jobHandle = load.handle;
                 request.future = std::move(load.future);
             }
-            else if (NLS::Base::Jobs::IsJobSystemInitialized())
+            else if (NLS::Base::IsJobSystemInitialized())
             {
                 g_failedAsyncMaterialArtifacts[{ this, path }] = {
                     this,
@@ -1166,7 +1252,7 @@ Material* MaterialManager::RequestAsyncArtifactInternal(
 	// artifacts. Do not read their payload header again on the UI thread; the
 	// background material loader remains the final type/validity check.
 	const bool trustedPreviewArtifactPath = previewPriority &&
-		NLS::Core::Assets::IsContentStorageArtifactPath(path);
+		NLS::Core::IsContentStorageArtifactPath(path);
 	if (!trustedPreviewArtifactPath && !IsMaterialArtifactPath(realPath))
 		return nullptr;
 
@@ -1226,7 +1312,7 @@ Material* MaterialManager::RequestAsyncArtifactInternal(
 						request.jobHandle = load.handle;
 						request.future = std::move(load.future);
 					}
-					else if (NLS::Base::Jobs::IsJobSystemInitialized())
+					else if (NLS::Base::IsJobSystemInitialized())
 					{
 						g_failedAsyncMaterialArtifacts[{ this, path }] = { this, realPath, writeTime };
 						return nullptr;
@@ -1350,7 +1436,7 @@ void MaterialManager::ClearAsyncArtifactRequestStateForTesting()
 	for (auto& request : removedRequests)
 	{
 		if (request.jobHandle.id != 0u)
-			NLS::Base::Jobs::Complete(request.jobHandle);
+			NLS::Base::Complete(request.jobHandle);
 	}
 }
 
@@ -1411,8 +1497,8 @@ void MaterialManager::PumpAsyncLoadsForPaths(
 		return;
 	const auto pathBuildTelemetryBegin = std::chrono::steady_clock::now();
 	const auto trackedPaths = BuildTrackedMaterialArtifactPaths(paths);
-	NLS::Core::Assets::RecordArtifactLoadTelemetry({
-		NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialPathBuild,
+	NLS::Core::RecordArtifactLoadTelemetry({
+		NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialPathBuild,
 		std::chrono::duration_cast<std::chrono::microseconds>(
 			std::chrono::steady_clock::now() - pathBuildTelemetryBegin),
 		paths.size(),
@@ -1426,7 +1512,7 @@ void MaterialManager::PumpAsyncLoadsForPaths(
 		allowReadyCompletionAfterStop);
 }
 
-void MaterialManager::ClearShaderReferences(const NLS::Render::Resources::Shader* shader)
+void MaterialManager::ClearShaderReferences(const NLS::Render::Shader* shader)
 {
 	if (shader == nullptr)
 		return;
@@ -1441,12 +1527,12 @@ void MaterialManager::ClearShaderReferences(const NLS::Render::Resources::Shader
 
 void MaterialManager::DestroyResource(Material* resource)
 {
-	MaterialLoader::Destroy(resource);
+	NLS::Render::MaterialLoader::Destroy(resource);
 }
 
 void MaterialManager::ReloadResource(Material* resource, const std::string& path)
 {
 	std::string realPath = ResolveResourcePath(path);
-	MaterialLoader::Reload(*resource, realPath);
+	NLS::Render::MaterialLoader::Reload(*resource, realPath);
 }
 }

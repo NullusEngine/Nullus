@@ -15,25 +15,22 @@
 #include "Rendering/Context/RhiCommandList.h"
 #include "Rendering/Context/RenderingThreadSystem.h"
 
-namespace NLS::Base::TaskGraph
-{
-    class TaskGraph;
-}
+namespace NLS::Base { class TaskGraph; }
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     class RHIDevice;
     class RHITexture;
     struct RHIReadbackResult;
 }
 
-namespace NLS::Render::Settings
+namespace NLS::Render
 {
     enum class EPixelDataFormat : uint8_t;
     enum class EPixelDataType : uint8_t;
 }
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     class Driver;
     struct RenderScenePackage;
@@ -50,17 +47,17 @@ namespace NLS::Render::Context
     struct NLS_RENDER_API RhiExecutorTargets
     {
         /** Acquires a command buffer for one batch. Runs on a translate worker. */
-        std::function<std::shared_ptr<RHI::RHICommandBuffer>(RHI::QueueType, uint64_t sequence)>
+        std::function<std::shared_ptr<RHICommandBuffer>(QueueType, uint64_t sequence)>
             acquireCommandBuffer;
         /** Releases the translated buffer. Runs after the GPU fence has retired. */
         std::function<void(const RhiTranslatedBatch&)> retireCommandBuffer;
         /** Submits the translated batch. Runs on the RHI lane only. */
-        std::function<RHI::RHIQueueOperationResult(const RhiTranslatedBatch&)> submit;
+        std::function<RHIQueueOperationResult(const RhiTranslatedBatch&)> submit;
         /** Presents after a batch that requested it. Runs on the RHI lane only. */
-        std::function<RHI::RHIQueueOperationResult(const RhiTranslatedBatch&)> present;
+        std::function<RHIQueueOperationResult(const RhiTranslatedBatch&)> present;
         /** Orders fresh retirement fences on every device queue, on the submit lane. */
-        std::function<RHI::RHIQueueOperationResult(
-            uint64_t, std::vector<std::shared_ptr<RHI::RHIFence>>&)> signalGpuFences;
+        std::function<RHIQueueOperationResult(
+            uint64_t, std::vector<std::shared_ptr<RHIFence>>&)> signalGpuFences;
 
         [[nodiscard]] bool IsValid() const
         {
@@ -72,15 +69,15 @@ namespace NLS::Render::Context
     struct NLS_RENDER_API RhiCommandListBatch
     {
         std::vector<std::shared_ptr<RhiCommandList>> commandLists;
-        std::function<std::shared_ptr<RHI::RHICommandBuffer>(size_t, RHI::QueueType, uint64_t)>
+        std::function<std::shared_ptr<RHICommandBuffer>(size_t, QueueType, uint64_t)>
             acquireCommandBuffer;
-        std::function<RHI::RHIQueueOperationResult(const std::vector<RhiTranslatedBatch>&)> submit;
-        std::function<RHI::RHIQueueOperationResult(const std::vector<RhiTranslatedBatch>&)> present;
+        std::function<RHIQueueOperationResult(const std::vector<RhiTranslatedBatch>&)> submit;
+        std::function<RHIQueueOperationResult(const std::vector<RhiTranslatedBatch>&)> present;
         std::function<void(const RhiTranslatedBatch&)> retireCommandBuffer;
         // Wake the owner once CPU work and cancelled translations have stopped.
         std::function<void()> onComplete;
         // A custom submit/present callback signals this fence for the whole batch.
-        std::shared_ptr<RHI::RHIFence> retirementFence;
+        std::shared_ptr<RHIFence> retirementFence;
         bool parallelTranslation = true;
         // A compiled queue plan commits transitions after each successful queue
         // submit, before its dependent readback or present operation.
@@ -90,6 +87,11 @@ namespace NLS::Render::Context
         bool submitSignalsFences = true;
         bool requestsPresent = false;
         std::string debugName;
+        // Queue-submission progress may satisfy a shallow render fence before a
+        // blocking Present returns. Batch completion and GPU retirement still
+        // wait for the entire operation; the next batch remains FIFO ordered.
+        bool publishSubmitProgressBeforePresent = false;
+        std::function<void()> onSubmitProgress;
     };
 
     /**
@@ -103,8 +105,8 @@ namespace NLS::Render::Context
     struct NLS_RENDER_API RhiSubmitLaneOperation final
     {
         RhiSubmitEvent completion;
-        std::shared_ptr<RHI::RHIQueueOperationResult> result =
-            std::make_shared<RHI::RHIQueueOperationResult>();
+        std::shared_ptr<RHIQueueOperationResult> result =
+            std::make_shared<RHIQueueOperationResult>();
     };
 
     /**
@@ -123,7 +125,7 @@ namespace NLS::Render::Context
     public:
         static RhiCommandListExecutor& Get();
         /** Binds all device queues to fresh retirement fences on the submit lane. */
-        static RhiExecutorTargets CreateDeviceTargets(const std::shared_ptr<RHI::RHIDevice>& device);
+        static RhiExecutorTargets CreateDeviceTargets(const std::shared_ptr<RHIDevice>& device);
 
         /**
          * Binds the executor to the rendering thread system. None mode may use
@@ -135,7 +137,7 @@ namespace NLS::Render::Context
         void Initialize(
             RhiThreadMode mode,
             RhiExecutorTargets targets,
-            NLS::Base::TaskGraph::TaskGraph* taskGraph = nullptr,
+            NLS::Base::TaskGraph* taskGraph = nullptr,
             const void* owner = nullptr,
             std::chrono::milliseconds cpuWaitTimeout = std::chrono::seconds(10));
         /**
@@ -153,6 +155,9 @@ namespace NLS::Render::Context
 
         /** Test/telemetry hook: which driver currently owns the submit lane. */
         [[nodiscard]] const void* GetOwner() const;
+        // Native operations advance the same sequence space as frame batches.
+        // Notify the current owner after that progress is visible to its fences.
+        bool SetNativeSubmissionProgressNotifier(const void* owner, std::function<void()> notifier);
 
         /** Accepts a closed command list and assigns its submission sequence. */
         bool Dispatch(const std::shared_ptr<RhiCommandList>& commandList);
@@ -173,34 +178,34 @@ namespace NLS::Render::Context
         static void DrainProducerOwnedThreadedSubmission(Driver& driver);
         static void ReadPixels(
             const Driver& driver, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-            Settings::EPixelDataFormat format, Settings::EPixelDataType type, void* data);
+            EPixelDataFormat format, EPixelDataType type, void* data);
         static void ReadPixels(
-            const Driver& driver, const std::shared_ptr<RHI::RHITexture>& texture,
+            const Driver& driver, const std::shared_ptr<RHITexture>& texture,
             uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-            Settings::EPixelDataFormat format, Settings::EPixelDataType type, void* data);
-        static RHI::RHIReadbackResult ReadPixelsChecked(
+            EPixelDataFormat format, EPixelDataType type, void* data);
+        static RHIReadbackResult ReadPixelsChecked(
             const Driver& driver, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-            Settings::EPixelDataFormat format, Settings::EPixelDataType type, void* data);
-        static RHI::RHIReadbackResult ReadPixelsChecked(
-            const Driver& driver, const std::shared_ptr<RHI::RHITexture>& texture,
+            EPixelDataFormat format, EPixelDataType type, void* data);
+        static RHIReadbackResult ReadPixelsChecked(
+            const Driver& driver, const std::shared_ptr<RHITexture>& texture,
             uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-            Settings::EPixelDataFormat format, Settings::EPixelDataType type, void* data);
-        static RHI::RHIReadbackResult BeginReadPixels(
+            EPixelDataFormat format, EPixelDataType type, void* data);
+        static RHIReadbackResult BeginReadPixels(
             const Driver& driver, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-            Settings::EPixelDataFormat format, Settings::EPixelDataType type, void* data);
-        static RHI::RHIReadbackResult BeginReadPixels(
-            const Driver& driver, const std::shared_ptr<RHI::RHITexture>& texture,
+            EPixelDataFormat format, EPixelDataType type, void* data);
+        static RHIReadbackResult BeginReadPixels(
+            const Driver& driver, const std::shared_ptr<RHITexture>& texture,
             uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-            Settings::EPixelDataFormat format, Settings::EPixelDataType type, void* data);
-        static RHI::RHIReadbackResult PollReadbackCompletion(
-            const Driver& driver, const RHI::RHIReadbackResult& readback);
+            EPixelDataFormat format, EPixelDataType type, void* data);
+        static RHIReadbackResult PollReadbackCompletion(
+            const Driver& driver, const RHIReadbackResult& readback);
         static void PresentSwapchain(Driver& driver);
 
         /** Backend operations inside an executor submit callback only. */
-        RHI::RHIQueueOperationResult SubmitNative(
-            const std::shared_ptr<RHI::RHIQueue>& queue, const RHI::RHISubmitDesc& desc);
-        RHI::RHIQueueOperationResult PresentNative(
-            const std::shared_ptr<RHI::RHIQueue>& queue, const RHI::RHIPresentDesc& desc);
+        RHIQueueOperationResult SubmitNative(
+            const std::shared_ptr<RHIQueue>& queue, const RHISubmitDesc& desc);
+        RHIQueueOperationResult PresentNative(
+            const std::shared_ptr<RHIQueue>& queue, const RHIPresentDesc& desc);
 
         /**
          * Runs one backend queue operation (submit or present) on the serialized
@@ -214,9 +219,9 @@ namespace NLS::Render::Context
          * Failures cancel later operations; exceptions report unconfirmed GPU work
          * so the caller preserves the affected resources.
          */
-        RHI::RHIQueueOperationResult RunOnSubmitLane(
+        RHIQueueOperationResult RunOnSubmitLane(
             std::string debugName,
-            const std::function<RHI::RHIQueueOperationResult()>& action,
+            const std::function<RHIQueueOperationResult()>& action,
             bool presents = false);
 
         /**
@@ -231,7 +236,7 @@ namespace NLS::Render::Context
          */
         RhiSubmitLaneOperation EnqueueOnSubmitLane(
             std::string debugName,
-            std::function<RHI::RHIQueueOperationResult()> action,
+            std::function<RHIQueueOperationResult()> action,
             bool presents = false);
 
         /**
@@ -240,14 +245,14 @@ namespace NLS::Render::Context
          * the only thread that can drive it, and reports a stuck lane as a
          * pipeline failure instead of hanging forever.
          */
-        RHI::RHIQueueOperationResult WaitForSubmitLaneOperation(
+        RHIQueueOperationResult WaitForSubmitLaneOperation(
             const RhiSubmitLaneOperation& operation,
             std::string debugName);
 
         /** Backend sub-operations share the active submission; external calls enter the FIFO. */
-        RHI::RHIQueueOperationResult RunBackendOperation(
+        RHIQueueOperationResult RunBackendOperation(
             std::string debugName,
-            const std::function<RHI::RHIQueueOperationResult()>& action,
+            const std::function<RHIQueueOperationResult()>& action,
             bool presents = false);
 
         /**

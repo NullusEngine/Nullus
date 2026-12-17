@@ -8,7 +8,7 @@ namespace NLS::Scripting
 class CoreClrHost;
 }
 
-namespace NLS::Editor::Scripting
+namespace NLS::Editor
 {
 struct EditorScriptBridgeResult
 {
@@ -42,4 +42,4 @@ void UninstallEditorScriptBridge(
     const NLS::Scripting::CoreClrHost& host,
     const std::filesystem::path& managedEditorAssembly,
     const std::filesystem::path& editorScriptsAssembly);
-} // namespace NLS::Editor::Scripting
+} // namespace NLS::Editor

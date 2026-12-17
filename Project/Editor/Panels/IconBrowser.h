@@ -1,42 +1,45 @@
 #pragma once
 
+#include "Icons/EditorIconCatalog.h"
+#include "Icons/EditorTheme.h"
+#include "UI/Panels/Panel.h"
+
 #include <string>
 
-#include <UI/Panels/PanelWindow.h>
-
-namespace NLS::Editor::Icons
+namespace NLS::Editor
 {
-    struct IconDefinition;
-}
+class IconService;
 
-namespace NLS::Editor::Panels
+// The editor host owns the arranged surface and its input routers. The browser owns the query,
+// selection and scroll position, which survive layout changes and catalogue reloads.
+class IconBrowser final : public UI::Panel
 {
-    /**
-    * Development window for browsing, previewing and reloading editor icons.
-    * Reads the runtime IconRegistry/IconService; the manifest is build-time only.
-    */
-    class IconBrowser : public UI::PanelWindow
-    {
-    public:
-        IconBrowser(
-            const std::string& p_title,
-            bool p_opened,
-            const UI::PanelWindowSettings& p_windowSettings);
+public:
+    IconBrowser(const std::string& title, bool opened, const IconRegistry& registry, IconService& icons);
+    std::unique_ptr<UI::UIElement> BuildContent(float width, float height) override;
+    /// @brief Tracks the current icon catalog, resources, filter, and viewport.
+    void PrepareContent() override;
+    /// @brief Refreshes live lookup counters without resolving the icons again.
+    /// @param root Current icon browser.
+    /// @param width Available width in points.
+    /// @param height Available height in points.
+    void UpdateContent(UI::UIElement& root, float width, float height) override;
+    void SetRasterScale(float pixelsPerPoint);
 
-    protected:
-        void _Draw_Impl() override;
+private:
+    bool MatchesFilter(const IconDefinition& definition, std::string_view lowerQuery, uint32_t pixels) const;
 
-    private:
-        bool MatchesFilter(const Icons::IconDefinition& p_definition);
-        void DrawToolbar();
-        void DrawGrid();
-        void DrawDetails();
-
-        char m_search[128] {};
-        int m_tokenIndex = 1; // Small
-        int m_stateIndex = 0; // Normal
-        int m_usageFilter = 0; // 0 all, 1 used, 2 unused
-        bool m_missingOnly = false;
-        std::string m_selectedId;
-    };
+    const IconRegistry& m_registry;
+    IconService& m_icons;
+    std::string m_query;
+    std::string m_selectedId;
+    IconToken m_token = IconToken::Small;
+    IconState m_state = IconState::Normal;
+    unsigned m_usageFilter = 0;
+    bool m_missingOnly = false;
+    float m_scrollY = 0.0f;
+    float m_rasterScale = 1.0f;
+    float m_scrollLimit = 0.0f;
+    float m_rowHeight = 0.0f;
+};
 }

@@ -13,12 +13,13 @@
 
 #include "RenderDef.h"
 
-namespace NLS::Base::TaskGraph
+namespace NLS::Base
 {
-    class TaskGraph;
-}
+class TaskEvent;
+class TaskGraph;
+} // namespace NLS::Base
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     /**
      * Sync depth of a render command fence. Mirrors UE's ESyncDepth.
@@ -69,6 +70,9 @@ namespace NLS::Render::Context
         [[nodiscard]] bool Succeeded() const;
         [[nodiscard]] RenderCommandStatus GetStatus() const;
         [[nodiscard]] std::string GetDiagnostic() const;
+        // Runs once on any terminal outcome, outside the event lock. A late
+        // subscriber runs immediately; callers own their callback's lifetime.
+        void NotifyOnCompletion(std::function<void()> notifier) const;
 
         [[nodiscard]] uint64_t GetSequence() const;
         void SetSequence(uint64_t sequence);
@@ -88,6 +92,14 @@ namespace NLS::Render::Context
     {
     public:
         explicit RenderCommandPipe(std::string debugName);
+
+        /// @brief Signals the consumer when a command makes an empty pipe runnable.
+        /// @param event Consumer event that must remain alive until unbound.
+        void BindWakeEvent(NLS::Base::TaskEvent& event);
+
+        /// @brief Detaches the matching consumer and finishes any notification in progress.
+        /// @param event Previously bound consumer event.
+        void UnbindWakeEvent(NLS::Base::TaskEvent& event);
 
         void Enqueue(std::function<void()> command, RenderCommandEvent completion = {});
 
@@ -119,6 +131,7 @@ namespace NLS::Render::Context
 
         mutable std::mutex m_mutex;
         std::deque<Command> m_commands;
+        NLS::Base::TaskEvent* m_wakeEvent = nullptr;
         std::string m_debugName;
         uint64_t m_executedCount = 0u;
         uint64_t m_discardedCount = 0u;
@@ -207,8 +220,8 @@ namespace NLS::Render::Context
          * the async pipe degrades to inline execution, which keeps the API usable
          * in tests and in the no-threaded-rendering path.
          */
-        static void SetTaskGraph(NLS::Base::TaskGraph::TaskGraph* taskGraph);
-        [[nodiscard]] static NLS::Base::TaskGraph::TaskGraph* GetTaskGraph();
+        static void SetTaskGraph(NLS::Base::TaskGraph* taskGraph);
+        [[nodiscard]] static NLS::Base::TaskGraph* GetTaskGraph();
 
         /** Enqueue on the serial main pipe. Safe to call from any thread. */
         static void Enqueue(std::function<void()> command, RenderCommandEvent completion = {});

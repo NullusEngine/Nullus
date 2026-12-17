@@ -17,16 +17,57 @@
 #include "Reflection/ReflectionDatabase.h"
 #include "Reflection/ReflectionModule.h"
 #include "Reflection/Type.h"
-#include "../../../Project/Editor/Panels/InspectorReflectionUtils.h"
 
+#include <cctype>
 #include <iostream>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 namespace
 {
 using NLS::meta::Field;
 using NLS::meta::Method;
 using NLS::meta::Type;
+
+std::string HumanizeEnumKey(const std::string_view key)
+{
+    std::string result;
+    result.reserve(key.size());
+    bool wordStart = true;
+    for (const char character : key)
+    {
+        if (character == '_')
+        {
+            result.push_back(' ');
+            wordStart = true;
+            continue;
+        }
+        result.push_back(wordStart
+            ? static_cast<char>(std::toupper(static_cast<unsigned char>(character)))
+            : static_cast<char>(std::tolower(static_cast<unsigned char>(character))));
+        wordStart = false;
+    }
+    return result;
+}
+
+// The inspector enum-choice helper moved out of the deleted
+// Editor/Panels/InspectorReflectionUtils.h. This test only needs the reflected
+// value-to-label mapping, so it builds it locally from the public reflection API.
+std::unordered_map<int, std::string> BuildEnumChoices(const Type& type)
+{
+    std::unordered_map<int, std::string> choices;
+    if (!type.IsValid() || !type.IsEnum())
+        return choices;
+    const auto enumeration = type.GetEnum();
+    for (const auto& key : enumeration.GetKeys())
+    {
+        const auto value = enumeration.GetValue(key);
+        if (value.IsValid())
+            choices.emplace(value.ToInt(), HumanizeEnumKey(key));
+    }
+    return choices;
+}
 
 struct TypeExpectation
 {
@@ -100,7 +141,7 @@ bool RequireInvalidType(const std::string& typeName)
 bool RequireTypeDrivenComponentLookup()
 {
     using namespace NLS::Engine;
-    using namespace NLS::Engine::Components;
+    using namespace NLS::Engine;
 
     GameObject actor("ReflectionActor", "Test");
     auto* camera = actor.AddComponent<CameraComponent>();
@@ -137,13 +178,12 @@ bool RequireTypeDrivenComponentLookup()
 
 bool RequireEnumChoiceMetadata()
 {
-    using namespace NLS::Render::Settings;
-    using namespace NLS::Engine::Components;
-    using NLS::Editor::Panels::BuildEnumChoices;
+    using namespace NLS::Render;
+    using namespace NLS::Engine;
 
-    const auto projectionChoices = BuildEnumChoices(Type::GetFromName("NLS::Render::Settings::EProjectionMode"));
-    const auto lightChoices = BuildEnumChoices(Type::GetFromName("NLS::Render::Settings::ELightType"));
-    const auto frustumChoices = BuildEnumChoices(Type::GetFromName("NLS::Engine::Components::MeshRenderer::EFrustumBehaviour"));
+    const auto projectionChoices = BuildEnumChoices(Type::GetFromName("NLS::Render::EProjectionMode"));
+    const auto lightChoices = BuildEnumChoices(Type::GetFromName("NLS::Render::ELightType"));
+    const auto frustumChoices = BuildEnumChoices(Type::GetFromName("NLS::Engine::MeshRenderer::EFrustumBehaviour"));
 
     if (!Require(projectionChoices.contains(static_cast<int>(EProjectionMode::ORTHOGRAPHIC)), "Projection mode enum choices should contain ORTHOGRAPHIC"))
         return false;
@@ -169,7 +209,7 @@ bool RequireInspectorPropertySupport()
     using namespace NLS;
     using namespace NLS::Maths;
 
-    const Type transformType = Type::GetFromName("NLS::Engine::Components::TransformComponent");
+    const Type transformType = Type::GetFromName("NLS::Engine::TransformComponent");
     if (!Require(transformType.IsValid(), "TransformComponent type should be registered for inspector support test"))
         return false;
 
@@ -189,14 +229,14 @@ bool RequireInspectorPropertySupport()
 
 bool RequireTypeKeysAreStable()
 {
-    const Type transformType = Type::GetFromName("NLS::Engine::Components::TransformComponent");
+    const Type transformType = Type::GetFromName("NLS::Engine::TransformComponent");
     if (!Require(transformType.IsValid(), "TransformComponent type should be registered for TypeKey test"))
         return false;
 
     const auto key = transformType.GetKey();
     if (!Require(key != NLS::meta::InvalidTypeKey, "TransformComponent should expose a non-zero 128-bit TypeKey"))
         return false;
-    if (!Require(key == NLS::meta::HashTypeKey("NLS::Engine::Components::TransformComponent"), "TransformComponent TypeKey should be stable from the qualified name"))
+    if (!Require(key == NLS::meta::HashTypeKey("NLS::Engine::TransformComponent"), "TransformComponent TypeKey should be stable from the qualified name"))
         return false;
 
     const auto method = transformType.GetMethod("SetLocalPosition");
@@ -291,24 +331,24 @@ int main()
         // External reflected value type with static methods
         {"NLS::Maths::Vector3", {"Length", "Normalised"}, {"Dot", "Cross"}, {"x", "y", "z"}, ""},
         // Reflected enum
-        {"NLS::Render::Settings::EProjectionMode", {}, {}, {}, ""},
+        {"NLS::Render::EProjectionMode", {}, {}, {}, ""},
         // Reflected struct/value type
-        {"NLS::Render::Geometry::BoundingSphere", {}, {}, {"position", "radius"}, ""},
+        {"NLS::Render::BoundingSphere", {}, {}, {"position", "radius"}, ""},
         // Core transform component used by the editor inspector
-        {"NLS::Engine::Components::TransformComponent", {"SetLocalPosition", "GetWorldMatrix"}, {}, {"localPosition", "localRotation", "localScale"}, "NLS::Engine::Components::Component"},
+        {"NLS::Engine::TransformComponent", {"SetLocalPosition", "GetWorldMatrix"}, {}, {"localPosition", "localRotation", "localScale"}, "NLS::Engine::Component"},
         // Engine type with explicit property + nested enum/struct-backed fields
-        {"NLS::Engine::Components::MeshFilter", {}, {}, {"mesh"}, "NLS::Engine::Components::Component"},
-        {"NLS::Engine::Components::MeshRenderer", {"FillWithMaterial", "GetUserMatrix"}, {}, {"frustumBehaviour", "customBoundingSphere", "materials", "userMatrixValues"}, "NLS::Engine::Components::Component"},
+        {"NLS::Engine::MeshFilter", {}, {}, {"mesh"}, "NLS::Engine::Component"},
+        {"NLS::Engine::MeshRenderer", {"FillWithMaterial", "GetUserMatrix"}, {}, {"frustumBehaviour", "customBoundingSphere", "materials", "userMatrixValues"}, "NLS::Engine::Component"},
         // Engine object with auto-inferred properties
         {"NLS::Engine::GameObject", {"GetName", "SetTag"}, {}, {"name", "tag"}, "NLS::Object"},
-        {"NLS::Engine::SceneSystem::Scene", {"Play", "GetGameObjects"}, {}, {}, "NLS::Object"},
+        {"NLS::Engine::Scene", {"Play", "GetGameObjects"}, {}, {}, "NLS::Object"},
     };
 
     bool allPassed = true;
     for (const TypeExpectation& expectation : expectations)
         allPassed = RequireValidType(expectation) && allPassed;
 
-    allPassed = RequireInvalidType("NLS::Engine::Components::MaterialRenderer") && allPassed;
+    allPassed = RequireInvalidType("NLS::Engine::MaterialRenderer") && allPassed;
     allPassed = RequireTypeDrivenComponentLookup() && allPassed;
     allPassed = RequireEnumChoiceMetadata() && allPassed;
     allPassed = RequireInspectorPropertySupport() && allPassed;

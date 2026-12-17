@@ -1,10 +1,10 @@
 #include "Rendering/RHI/Core/RHIPipelineStateUtils.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     namespace
     {
-        RHIColorWriteMask ToColorWriteMask(const NLS::Render::Data::PipelineState& pipelineState)
+        RHIColorWriteMask ToColorWriteMask(const NLS::Render::PipelineState& pipelineState)
         {
             RHIColorWriteMask mask = RHIColorWriteMask::None;
             if (pipelineState.colorWriting.r)
@@ -19,7 +19,7 @@ namespace NLS::Render::RHI
         }
 
         void ApplyLegacyBlendState(
-            const NLS::Render::Data::PipelineState& pipelineState,
+            const NLS::Render::PipelineState& pipelineState,
             RHIGraphicsPipelineDesc& desc)
         {
             const auto writeMask = ToColorWriteMask(pipelineState);
@@ -39,13 +39,13 @@ namespace NLS::Render::RHI
     }
 
     void ApplyPipelineStateToGraphicsPipelineDesc(
-        const NLS::Render::Data::PipelineState& pipelineState,
+        const NLS::Render::PipelineState& pipelineState,
         RHIGraphicsPipelineDesc& desc)
     {
         desc.rasterState.cullEnabled = pipelineState.culling;
         desc.rasterState.cullFace = pipelineState.cullFace;
         desc.rasterState.wireframe =
-            pipelineState.rasterizationMode == NLS::Render::Settings::ERasterizationMode::LINE;
+            pipelineState.rasterizationMode == NLS::Render::ERasterizationMode::LINE;
         desc.rasterState.multisampleEnable = pipelineState.multisample;
         ApplyLegacyBlendState(pipelineState, desc);
         desc.depthStencilState.depthTest = pipelineState.depthTest;

@@ -6,7 +6,7 @@
 
 #include "ProjectDebugWorkspace.h"
 
-namespace NLS::Editor::Debug
+namespace NLS::Editor
 {
 struct ExternalCodeEditorResult
 {

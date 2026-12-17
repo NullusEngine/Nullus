@@ -1,6 +1,6 @@
 #pragma once
 #include "RenderDef.h"
-namespace NLS::Render::Settings
+namespace NLS::Render
 {
 	/**
 	* Backend-agnostic pixel data format enumeration

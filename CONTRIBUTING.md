@@ -35,6 +35,14 @@ Please avoid large rewrites or architecture changes without opening an issue
 first. Nullus Engine is still evolving, and broad changes need discussion before
 review.
 
+## UI Development
+
+Follow the [UI development rules](./AGENTS.md#ui-开发规范) for changes to the
+Editor, Launcher, Game or UI Designer. Reuse controls from `Runtime/UI`, prefer
+NXML for fixed layouts and share NSS styles across controls. In the pull
+request, identify the controls you reused and report the tests and visual
+checks you ran in the affected applications.
+
 ## Pull Request Guidelines
 
 Before opening a pull request:
@@ -47,6 +55,9 @@ Before opening a pull request:
   `Docs/zh-CN/` and `Docs/en/` together and run
   `python Tools/Docs/nullus_docs.py check`;
 - do not hand-edit generated files under `Runtime/*/Gen/`;
+- keep C++ namespaces at most two segments (`NLS::<Module>`, module name taken
+  from the CMake target) and run `python Tools/Verify/namespaces.py --baseline`
+  before pushing; see `Docs/en/architecture/modules.md#namespaces` for the rule;
 - do not add third-party code, assets, binaries, or SDK files unless their
   license is clear and compatible with this repository;
 - do not include secrets, private keys, credentials, or private project data.

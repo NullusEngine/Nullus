@@ -4,7 +4,7 @@
 
 #include "Windowing/Cursor/ECursorShape.h"
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 enum class SceneViewCameraInteractionStateId
 {
@@ -13,6 +13,7 @@ enum class SceneViewCameraInteractionStateId
     Fly,
     Pan,
     Orbit,
+    Zoom,
     Count
 };
 
@@ -28,6 +29,11 @@ struct SceneViewCameraInteractionInputSnapshot
     bool middleDown = false;
     bool rightDown = false;
 };
+
+enum class SceneViewNavigationButton { Left, Middle, Right };
+
+SceneViewCameraInteractionStateId ResolveSceneViewNavigation(
+    SceneViewNavigationButton button, bool alt, bool viewTool, bool rotationLocked, bool orthographic);
 
 struct SceneViewCameraInteractionTransition
 {
@@ -70,6 +76,9 @@ public:
         SceneViewCameraInteractionStateId p_currentState,
         const SceneViewCameraInteractionInputSnapshot& p_input);
 
+    static SceneViewCameraInteractionTransition EvaluateCapturedNavigation(
+        SceneViewCameraInteractionStateId current, SceneViewCameraInteractionStateId requested,
+        bool canStart, bool buttonHeld);
     static bool IsNavigationState(SceneViewCameraInteractionStateId p_state);
 };
-} // namespace NLS::Editor::Core
+} // namespace NLS::Editor

@@ -5,17 +5,17 @@
 #include <chrono>
 #include <fstream>
 #include <unordered_map>
-#include "Assets/NativeArtifactContainer.h"
+#include "Assets/SerializedFile.h"
 #include "Json/json.hpp"
 #include "Rendering/Assets/DistanceFieldArtifact.h"
 #include "Rendering/Assets/SceneImportPipeline.h"
 
-namespace NLS::Render::DistanceField
+namespace NLS::Render
 {
 namespace
 {
 using Json = nlohmann::json;
-using namespace NLS::Core::Assets;
+using namespace NLS::Core;
 std::string Digest(std::string_view text)
 {return ToHexString(ComputeSha256(reinterpret_cast<const uint8_t*>(text.data()),text.size()));}
 Json SourceJson(const DistanceFieldSourceDescription& source)
@@ -76,24 +76,24 @@ std::vector<ArtifactPayload> Payloads(const Task& task,const MeshDistanceFieldAr
         for(uint32_t i=0;i<2;++i)main->mipPaths[i]=DistanceFieldSubAssetKey(key,i);
         if(level!=2)
             result.push_back({DistanceFieldSubAssetKey(key,level),ArtifactType::MeshDistanceField,"mesh-distance-field-mip",
-                key+" Distance Field Mip "+std::to_string(level),std::filesystem::path("distancefields")/(asset.buildIdentity+"-mip"+std::to_string(level)+".nldf"),SerializeDistanceFieldMip(asset.mips[level])});
+                key+" Distance Field Mip "+std::to_string(level),std::filesystem::path("distancefields")/(asset.buildIdentity+"-mip"+std::to_string(level)+".nldf"),SerializeDistanceFieldMipPayload(asset.mips[level])});
         result.push_back({DistanceFieldSubAssetKey(key),ArtifactType::MeshDistanceField,"mesh-distance-field",key+" Distance Field",
-            std::filesystem::path("distancefields")/(asset.buildIdentity+"-main.nldf"),SerializeDistanceFieldArtifact(*main)});
+            std::filesystem::path("distancefields")/(asset.buildIdentity+"-main.nldf"),SerializeDistanceFieldArtifactPayload(*main)});
     }
     return result;
 }
 }
 
-DistanceFieldSourceDescription DescribeDistanceFieldSource(const Assets::ImportedScene& scene,
-    const std::map<std::string,Assets::MeshArtifactData>& meshes)
+DistanceFieldSourceDescription DescribeDistanceFieldSource(const ImportedScene& scene,
+    const std::map<std::string,MeshArtifactData>& meshes)
 {
     DistanceFieldSourceDescription result;
-    std::map<std::string,std::vector<Assets::MeshArtifactData>> groups;
+    std::map<std::string,std::vector<MeshArtifactData>> groups;
     std::map<std::string,std::vector<std::string>> members;
     for(const auto& [key,mesh]:meshes)
     {
         const auto name=key.starts_with("mesh:")?key.substr(5):key;
-        const auto primitive=Assets::ParsePrimitiveMeshSourceKey(name);const auto logical=primitive?primitive->first:name;
+        const auto primitive=ParsePrimitiveMeshSourceKey(name);const auto logical=primitive?primitive->first:name;
         const bool deformed=std::any_of(scene.meshes.begin(),scene.meshes.end(),[&](const auto& m){return m.sourceKey==logical && m.morphTargetCount;}) ||
             std::any_of(scene.nodes.begin(),scene.nodes.end(),[&](const auto& n){return n.meshKey==logical && !n.skinKey.empty();});
         const bool participates=!deformed && (mesh.materialIndex>=scene.materials.size() || scene.materials[mesh.materialIndex].alphaMode!="BLEND");
@@ -103,18 +103,21 @@ DistanceFieldSourceDescription DescribeDistanceFieldSource(const Assets::Importe
     for(const auto& [key,sections]:groups)result.groups.push_back({key,ComputeDistanceFieldGeometryIdentity(sections),members[key]});
     result.identity=Digest(SourceJson(result).dump());return result;
 }
-std::vector<uint8_t> SerializeDistanceFieldSource(const DistanceFieldSourceDescription& source)
+std::vector<uint8_t> SerializeDistanceFieldSourcePayload(const DistanceFieldSourceDescription& source)
 {
     auto json=SourceJson(source);json["identity"]=Digest(json.dump());const auto text=json.dump();
-    NativeArtifactMetadata metadata;metadata.artifactType=ArtifactType::MeshDistanceFieldSource;metadata.schemaName="mesh-distance-field-source";metadata.schemaVersion=1;
-    return WriteNativeArtifactContainer(std::move(metadata),std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(text.data()),text.size()));
+    return {text.begin(),text.end()};
 }
-std::optional<DistanceFieldSourceDescription> DeserializeDistanceFieldSource(const std::vector<uint8_t>& bytes)
+std::vector<uint8_t> SerializeDistanceFieldSource(const DistanceFieldSourceDescription& source)
 {
-    const auto view=ReadNativeArtifactContainerView(bytes,ArtifactType::MeshDistanceFieldSource,1);if(!view)return {};
+    SerializedFileMetadata metadata;metadata.artifactType=ArtifactType::MeshDistanceFieldSource;metadata.schemaName="mesh-distance-field-source";metadata.schemaVersion=1;
+    return WriteSerializedFile(std::move(metadata),SerializeDistanceFieldSourcePayload(source));
+}
+std::optional<DistanceFieldSourceDescription> DeserializeDistanceFieldSourcePayload(const std::span<const uint8_t> bytes)
+{
     try
     {
-        auto j=Json::parse(view->payloadData,view->payloadData+view->payloadSize);
+        auto j=Json::parse(bytes.data(),bytes.data()+bytes.size());
         if(j.at("version").get<uint32_t>()!=1)return {};
         DistanceFieldSourceDescription source;source.identity=j.at("identity").get<std::string>();j.erase("identity");
         if(source.identity!=Digest(j.dump()) || j.at("meshes").size()>1000000 || j.at("groups").size()>1000000)return {};
@@ -136,10 +139,15 @@ std::optional<DistanceFieldSourceDescription> DeserializeDistanceFieldSource(con
     }
     catch(const Json::exception&){return {};}
 }
+std::optional<DistanceFieldSourceDescription> DeserializeDistanceFieldSource(const std::span<const uint8_t> bytes)
+{
+    const auto view=ReadSerializedFileView(bytes,ArtifactType::MeshDistanceFieldSource,1,NLS::Core::SerializedFilePayloadValidation::VerifyHash);if(!view)return {};
+    return DeserializeDistanceFieldSourcePayload({view->payloadData,view->payloadSize});
+}
 ArtifactPayload DistanceFieldSourcePayload(const DistanceFieldSourceDescription& source)
 {
     return {DistanceFieldSourceKey,ArtifactType::MeshDistanceFieldSource,"mesh-distance-field-source","Distance Field Build Input",
-        std::filesystem::path("distancefields")/(source.identity+"-source.ndfi"),SerializeDistanceFieldSource(source)};
+        std::filesystem::path("distancefields")/(source.identity+"-source.ndfi"),SerializeDistanceFieldSourcePayload(source)};
 }
 std::string DistanceFieldSourceManifestIdentity(const ArtifactManifest& manifest)
 {
@@ -234,7 +242,7 @@ DistanceFieldModelBuildResult DistanceFieldBuildService::Build(const DistanceFie
             if(asset)++result.stats.cachedMips;
             else
             {
-                std::vector<Assets::MeshArtifactData> meshes;meshes.reserve(task.members.size());
+                std::vector<MeshArtifactData> meshes;meshes.reserve(task.members.size());
                 for(const auto& key:task.members)
                 {
                     if(cancelled()){result.diagnostics.push_back("Distance field build cancelled");return result;}

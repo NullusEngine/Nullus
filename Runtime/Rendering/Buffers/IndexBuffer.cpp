@@ -5,31 +5,31 @@
 
 namespace
 {
-	std::shared_ptr<NLS::Render::RHI::RHIDevice> GetExplicitDevice()
+	std::shared_ptr<NLS::Render::RHIDevice> GetExplicitDevice()
 	{
-		auto& driver = NLS::Render::Context::RequireLocatedDriver("IndexBuffer");
-		return NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(driver);
+		auto& driver = NLS::Render::RequireLocatedDriver("IndexBuffer");
+		return NLS::Render::DriverRendererAccess::GetExplicitDevice(driver);
 	}
 }
 
-NLS::Render::Buffers::IndexBuffer::IndexBuffer(
+NLS::Render::IndexBuffer::IndexBuffer(
 	unsigned int* p_data,
 	size_t p_elements,
-	const NLS::Render::RHI::MemoryUsage memoryUsage)
+	const NLS::Render::MemoryUsage memoryUsage)
 {
 	if (p_data == nullptr || p_elements == 0u)
 		return;
 
-	NLS::Render::RHI::RHIBufferDesc desc;
+	NLS::Render::RHIBufferDesc desc;
 	desc.size = p_elements * sizeof(unsigned int);
-	desc.usage = NLS::Render::RHI::BufferUsageFlags::Index;
+	desc.usage = NLS::Render::BufferUsageFlags::Index;
 	desc.memoryUsage = memoryUsage;
 	desc.debugName = "IndexBuffer";
 
 	auto device = GetExplicitDevice();
 	if (device != nullptr)
 	{
-		NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+		NLS::Render::RHIBufferUploadDesc uploadDesc;
 		uploadDesc.data = p_data;
 		uploadDesc.dataSize = desc.size;
 		uploadDesc.debugName = "IndexBufferInitialUpload";
@@ -37,13 +37,13 @@ NLS::Render::Buffers::IndexBuffer::IndexBuffer(
 	}
 }
 
-NLS::Render::Buffers::IndexBuffer::IndexBuffer(
+NLS::Render::IndexBuffer::IndexBuffer(
 	std::vector<uint32_t>& p_data,
-	const NLS::Render::RHI::MemoryUsage memoryUsage) : IndexBuffer(p_data.data(), p_data.size(), memoryUsage)
+	const NLS::Render::MemoryUsage memoryUsage) : IndexBuffer(p_data.data(), p_data.size(), memoryUsage)
 {
 }
 
-NLS::Render::Buffers::IndexBuffer::~IndexBuffer()
+NLS::Render::IndexBuffer::~IndexBuffer()
 {
 	m_explicitBuffer.reset();
 }

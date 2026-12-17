@@ -1,7 +1,7 @@
 #pragma once
 #include "GameViewPresentation.h"
 #include <Scripting/GameInputFrame.h>
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 class GameViewInputRouter final
 {

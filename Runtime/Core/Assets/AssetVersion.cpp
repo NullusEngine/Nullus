@@ -4,7 +4,7 @@
 #include <sstream>
 #include <unordered_set>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 namespace
 {
@@ -15,6 +15,8 @@ bool IsSameDependency(const AssetDependencyRecord& lhs, const AssetDependencyRec
         lhs.hashOrVersion == rhs.hashOrVersion;
 }
 }
+
+AssetDependencyGraph::~AssetDependencyGraph() = default;
 
 std::string AssetVersion::MakeCacheKey() const
 {
@@ -73,7 +75,11 @@ void AssetDependencyGraph::ApplyDependencyChanges(const std::vector<AssetDepende
 
 std::vector<AssetId> AssetDependencyGraph::CollectDependents(AssetId changedAsset) const
 {
-    return CollectDependents(AssetDependencyKind::SourceAssetGuid, changedAsset.ToString());
+    const auto guid = changedAsset.ToString();
+    return CollectDependents({
+        {AssetDependencyKind::SourceAssetGuid, guid, {}},
+        {AssetDependencyKind::ImportedArtifact, guid, {}},
+        {AssetDependencyKind::LocalArtifactReference, guid, {}}});
 }
 
 std::vector<AssetId> AssetDependencyGraph::CollectDependents(
@@ -109,6 +115,7 @@ std::vector<AssetId> AssetDependencyGraph::CollectDependents(
             result.push_back(owner);
             frontier.push_back({AssetDependencyKind::SourceAssetGuid, owner.ToString()});
             frontier.push_back({AssetDependencyKind::ImportedArtifact, owner.ToString()});
+            frontier.push_back({AssetDependencyKind::LocalArtifactReference, owner.ToString()});
             frontier.push_back({AssetDependencyKind::PrefabBase, owner.ToString()});
             frontier.push_back({AssetDependencyKind::NestedPrefab, owner.ToString()});
             frontier.push_back({AssetDependencyKind::PrefabOverrideTarget, owner.ToString()});
@@ -153,7 +160,7 @@ std::vector<AssetId> AssetDependencyGraph::CollectPrefabDependents(AssetId prefa
     return CollectDependents(changedDependencies);
 }
 
-const std::vector<AssetDependencyRecord>* AssetDependencyGraph::GetDependencies(AssetId owner) const
+const NLS::Vector<AssetDependencyRecord, NLS::Base::AllocationCategory::Engine>* AssetDependencyGraph::GetDependencies(AssetId owner) const
 {
     const auto found = m_dependenciesByOwner.find(owner);
     if (found == m_dependenciesByOwner.end())
@@ -210,7 +217,7 @@ AssetHotReloadPolicy GetHotReloadPolicy(ArtifactType artifactType)
     case ArtifactType::ECSScene:
     case ArtifactType::ECSPrefab:
     case ArtifactType::Audio:
-    case ArtifactType::UIDocument:
+    case ArtifactType::VisualTreeAsset:
     case ArtifactType::UIStyleSheet:
     case ArtifactType::Font:
     case ArtifactType::LocalizationTable:

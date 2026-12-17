@@ -1,4 +1,5 @@
 #include "Rendering/RHI/Backends/DX12/DX12PipelineCacheBlobUtils.h"
+#include "Core/Filesystem/FileSystem.h"
 
 #include <algorithm>
 #include <cctype>
@@ -7,7 +8,9 @@
 #include <sstream>
 #include <system_error>
 
-namespace NLS::Render::RHI::DX12
+#include <Platform/SystemInfo.h>
+
+namespace NLS::Render
 {
     namespace
     {
@@ -49,10 +52,11 @@ namespace NLS::Render::RHI::DX12
 
     std::filesystem::path GetDX12PipelineCacheBlobRoot()
     {
-#if defined(_WIN32)
-        if (const char* localAppData = std::getenv("LOCALAPPDATA"); localAppData != nullptr && *localAppData != '\0')
-            return std::filesystem::path(localAppData) / "Nullus" / "PipelineCache";
-#endif
+        // The "where is the user's writable data" rule belongs to the platform layer; this file only
+        // decides which subdirectory of it to use. Platform::GetPersistentDataPath returns
+        // %LOCALAPPDATA%, so the resolved location is unchanged from the previous open-coded lookup.
+        if (const std::string persistent = NLS::Platform::GetPersistentDataPath(); !persistent.empty())
+            return std::filesystem::path(persistent) / "Nullus" / "PipelineCache";
         return std::filesystem::temp_directory_path() / "NullusPipelineCache";
     }
 
@@ -74,8 +78,9 @@ namespace NLS::Render::RHI::DX12
             return false;
 
         std::error_code error;
-        std::filesystem::create_directories(path.parent_path(), error);
-        if (error)
+std::string directoryDiagnostics;
+    if (!path.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(path.parent_path().string(), &directoryDiagnostics))
+
             return false;
 
         auto temporaryPath = path;
@@ -91,17 +96,19 @@ namespace NLS::Render::RHI::DX12
                 return false;
         }
 
-        std::filesystem::rename(temporaryPath, path, error);
-        if (!error)
+        // Two atomic attempts: rename, and if that fails clear the target and try once more. A copy fallback
+        // would leave two cache blobs where the code expects exactly one.
+        std::string renameDiagnostics;
+        if (NLS::Core::GetFileSystem().AtomicMove(temporaryPath.string(), path.string(),
+                &renameDiagnostics))
             return true;
 
-        std::filesystem::remove(path, error);
-        error.clear();
-        std::filesystem::rename(temporaryPath, path, error);
-        if (!error)
+        (void)NLS::Core::GetFileSystem().Delete(path.string(), /*recurse=*/false);
+        if (NLS::Core::GetFileSystem().AtomicMove(temporaryPath.string(), path.string(),
+                &renameDiagnostics))
             return true;
 
-        std::filesystem::remove(temporaryPath, error);
+        (void)NLS::Core::GetFileSystem().Delete(temporaryPath.string(), /*recurse=*/false);
         return false;
     }
 

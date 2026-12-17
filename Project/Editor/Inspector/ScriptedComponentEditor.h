@@ -6,14 +6,14 @@
 #include "Inspector/ComponentEditor.h"
 #include "Scripting/EditorScriptHost.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 // Bridges one managed ComponentEditor-derived class into the native Inspector.
 // The managed object never receives a raw component pointer: every value it
 // reads or writes goes through SerializedObject/SerializedProperty, which is
 // why PropertyField/DrawDefaultInspector are forwarded back into the same
 // ComponentEditorContext the native editors use.
-class ScriptedComponentEditor final : public ComponentEditor, public Scripting::IEditorScriptTarget
+class ScriptedComponentEditor final : public ComponentEditor, public IEditorScriptTarget
 {
 public:
     ScriptedComponentEditor(std::string editorTypeName, std::string targetTypeName);
@@ -45,10 +45,10 @@ private:
 
     std::string m_editorTypeName;
     std::string m_targetTypeName;
-    Scripting::EditorScriptHandle m_handle = 0u;
+    EditorScriptHandle m_handle = 0u;
     int32_t m_failureCount = 0;
     int32_t m_errorCount = 0;
     bool m_disabled = false;
     std::string m_lastError;
 };
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

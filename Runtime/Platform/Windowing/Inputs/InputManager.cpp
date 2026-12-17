@@ -1,5 +1,5 @@
 #include "InputManager.h"
-namespace NLS::Windowing::Inputs
+namespace NLS::Windowing
 {
 InputManager::InputManager(Window& window) : m_window(window),
     m_ownedInput(std::make_unique<Input::InputSystem>()), m_input(m_ownedInput.get()),
@@ -77,12 +77,18 @@ bool InputManager::IsMouseButtonReleased(EMouseButton button) const
 Maths::Vector2 InputManager::GetMousePosition() const
 {
     const auto* mouse = m_input->FindDevice(m_input->GetMouse());
-    return mouse && mouse->hasScreenPosition ? m_input->GetPointerScreenPosition() - m_window.GetPosition() : m_input->GetMousePosition();
+    // GetMousePosition falls back to client-relative coordinates. The screen-derived path must use the client
+    // origin too; the outer window origin includes the title bar and shifts picking below the pointer.
+    return mouse && mouse->hasScreenPosition ? m_input->GetPointerScreenPosition() - m_window.GetClientOriginOnScreen() : m_input->GetMousePosition();
 }
 bool InputManager::HasFocusedWindow() const
 {
     for (const auto& window : m_input->GetWindows()) if (window.registered && window.focused) return true;
     return false;
+}
+bool InputManager::IsPointerInsideWindow() const
+{
+    return m_window.IsCursorInsideWindow();
 }
 Maths::Vector2 InputManager::GetMouseDelta() const { return m_input->GetMouseDelta(); }
 Maths::Vector2 InputManager::GetMouseWheel() const { return m_input->GetMouseWheel(); }
@@ -105,8 +111,9 @@ const std::unordered_map<EKey, EKeyState>& InputManager::GetKeyEvents() const
 bool InputManager::HasTransientInputEvents() const { return m_input->HasTransientEvents() || !GetTextInput().empty(); }
 void InputManager::ClearEvents()
 {
+    const auto through = m_input->GetEventPumpSequence();
     m_input->EndFrame();
-    m_backend->GetTextInput().EndFrame();
+    m_backend->GetTextInput().EndFrame(through);
     m_legacyKeyEvents.clear();
     m_legacySequence = m_input->GetLastSequence();
 }

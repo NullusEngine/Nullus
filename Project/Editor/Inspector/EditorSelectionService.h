@@ -4,7 +4,7 @@
 
 #include "Inspector/InspectorTypes.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 enum class SelectionOperation { Replace, Add, Remove, Toggle };
 
@@ -51,4 +51,4 @@ public:
     EditorSelectionUpdate(const EditorSelectionUpdate&) = delete;
     EditorSelectionUpdate& operator=(const EditorSelectionUpdate&) = delete;
 };
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

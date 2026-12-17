@@ -4,7 +4,7 @@
 
 #include <vector>
 
-namespace NLS::Base::Jobs
+namespace NLS::Base
 {
     class NLS_BASE_API JobBatchDispatcher
     {

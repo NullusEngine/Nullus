@@ -20,13 +20,13 @@
 #include <unordered_set>
 #include <vector>
 
-namespace NLS::Engine::Assets
+namespace NLS::Engine
 {
 namespace
 {
 struct PrefabAssetReference
 {
-    Serialize::ObjectIdentifier reference;
+    ObjectIdentifier reference;
     std::string expectedType;
 };
 
@@ -43,17 +43,17 @@ struct PrefabResolvedAssetValidationStats
 };
 
 void AddDiagnostic(
-    Serialize::SerializationDiagnosticList& diagnostics,
-    Serialize::SerializationDiagnosticCode code,
-    Serialize::SerializationDiagnosticSeverity severity,
+    SerializationDiagnosticList& diagnostics,
+    SerializationDiagnosticCode code,
+    SerializationDiagnosticSeverity severity,
     std::string message)
 {
     diagnostics.Add({code, severity, std::move(message)});
 }
 
-const Serialize::ObjectRecord* FindObjectRecord(
-    const Serialize::ObjectGraphDocument& graph,
-    const Serialize::ObjectId& id)
+const ObjectRecord* FindObjectRecord(
+    const ObjectGraphDocument& graph,
+    const ObjectId& id)
 {
     for (const auto& record : graph.objects)
     {
@@ -63,8 +63,8 @@ const Serialize::ObjectRecord* FindObjectRecord(
     return nullptr;
 }
 
-const Serialize::PropertyRecord* FindProperty(
-    const Serialize::ObjectRecord& record,
+const PropertyRecord* FindProperty(
+    const ObjectRecord& record,
     const std::string& name)
 {
     for (const auto& property : record.properties)
@@ -95,12 +95,12 @@ bool ResolvedAssetReferencePathMatches(
 
 bool ResolvedAssetLocalIdentifierMatches(
     const PrefabResolvedAsset& resolved,
-    const Serialize::ObjectIdentifier& reference)
+    const ObjectIdentifier& reference)
 {
     if (resolved.subAssetKey.empty() || reference.localIdentifierInFile == 0)
         return false;
 
-    return Serialize::MakeLocalIdentifierInFile(
+    return MakeLocalIdentifierInFile(
         reference.guid,
         resolved.subAssetKey) == reference.localIdentifierInFile;
 }
@@ -149,7 +149,7 @@ PrefabResolvedAssetValidationIndex BuildResolvedAssetValidationIndex(const Prefa
         {
             index.referenceKeys.insert(MakeResolvedAssetLocalIdentifierKey(
                 assetId,
-                Serialize::MakeLocalIdentifierInFile(resolved.assetId.GetGuid(), resolved.subAssetKey)));
+                MakeLocalIdentifierInFile(resolved.assetId.GetGuid(), resolved.subAssetKey)));
         }
     }
 
@@ -158,7 +158,7 @@ PrefabResolvedAssetValidationIndex BuildResolvedAssetValidationIndex(const Prefa
 
 bool HasResolvedAsset(
     const PrefabResolvedAssetValidationIndex& index,
-    const Serialize::ObjectIdentifier& reference,
+    const ObjectIdentifier& reference,
     size_t& lookupCount)
 {
     ++lookupCount;
@@ -189,76 +189,27 @@ bool HasResolvedAsset(
     return false;
 }
 
-void ValidateResolvedAssetValue(
-    const PrefabResolvedAssetValidationIndex& resolvedAssetIndex,
-    const Serialize::PropertyValue& value,
-    Serialize::SerializationDiagnosticList& diagnostics,
-    size_t& lookupCount)
-{
-    switch (value.GetKind())
-    {
-    case Serialize::PropertyValue::Kind::ObjectReference:
-        if (value.GetObjectReference().guid.IsValid() &&
-            !HasResolvedAsset(resolvedAssetIndex, value.GetObjectReference(), lookupCount))
-        {
-            AddDiagnostic(
-                diagnostics,
-                Serialize::SerializationDiagnosticCode::MissingAsset,
-                Serialize::SerializationDiagnosticSeverity::Error,
-                "Prefab artifact contains an unresolved asset reference.");
-        }
-        break;
-    case Serialize::PropertyValue::Kind::Array:
-        for (const auto& item : value.GetArray())
-            ValidateResolvedAssetValue(resolvedAssetIndex, item, diagnostics, lookupCount);
-        break;
-    case Serialize::PropertyValue::Kind::Object:
-        for (const auto& property : value.GetObject())
-            ValidateResolvedAssetValue(resolvedAssetIndex, property.second, diagnostics, lookupCount);
-        break;
-    default:
-        break;
-    }
-}
-
 PrefabResolvedAssetValidationStats ValidateResolvedAssetReferences(
     const PrefabArtifact& artifact,
-    Serialize::SerializationDiagnosticList& diagnostics)
+    SerializationDiagnosticList& diagnostics)
 {
     const auto resolvedAssetIndex = BuildResolvedAssetValidationIndex(artifact);
     PrefabResolvedAssetValidationStats stats;
     stats.indexKeyCount = resolvedAssetIndex.assetIdsWithResolvedAssets.size() +
         resolvedAssetIndex.referenceKeys.size();
-    for (const auto& object : artifact.graph.objects)
+    artifact.graph.VisitAssetReferences([&](const ObjectIdentifier& reference, const ObjectRecord* object,
+        std::string_view, std::string_view)
     {
-        for (const auto& property : object.properties)
-            ValidateResolvedAssetValue(resolvedAssetIndex, property.value, diagnostics, stats.lookupCount);
-    }
+        if (object && !HasResolvedAsset(resolvedAssetIndex, reference, stats.lookupCount))
+        {
+            AddDiagnostic(
+                diagnostics,
+                SerializationDiagnosticCode::MissingAsset,
+                SerializationDiagnosticSeverity::Error,
+                "Prefab artifact contains an unresolved asset reference.");
+        }
+    });
     return stats;
-}
-
-void CollectAssetReferencesFromValue(
-    const Serialize::PropertyValue& value,
-    std::vector<PrefabAssetReference>& references,
-    const std::string& expectedType)
-{
-    switch (value.GetKind())
-    {
-    case Serialize::PropertyValue::Kind::ObjectReference:
-        if (value.GetObjectReference().guid.IsValid())
-            references.push_back({value.GetObjectReference(), expectedType});
-        break;
-    case Serialize::PropertyValue::Kind::Array:
-        for (const auto& item : value.GetArray())
-            CollectAssetReferencesFromValue(item, references, expectedType);
-        break;
-    case Serialize::PropertyValue::Kind::Object:
-        for (const auto& property : value.GetObject())
-            CollectAssetReferencesFromValue(property.second, references, expectedType);
-        break;
-    default:
-        break;
-    }
 }
 
 bool TypeNameHasSuffix(const std::string& typeName, const std::string_view suffix)
@@ -268,8 +219,8 @@ bool TypeNameHasSuffix(const std::string& typeName, const std::string_view suffi
 }
 
 std::string InferResolvedAssetTypeFromPropertyContext(
-    const Serialize::ObjectRecord& object,
-    const std::string& propertyName)
+    const ObjectRecord& object,
+    std::string_view propertyName)
 {
     if (TypeNameHasSuffix(object.typeName, "MeshFilter") && propertyName == "mesh")
         return "Mesh";
@@ -309,9 +260,9 @@ std::string InferResolvedAssetType(const PrefabAssetReference& assetReference)
 
 bool ResolvedAssetMatchesReference(
     const PrefabResolvedAsset& resolved,
-    const Serialize::ObjectIdentifier& reference)
+    const ObjectIdentifier& reference)
 {
-    if (resolved.assetId != NLS::Core::Assets::AssetId(reference.guid))
+    if (resolved.assetId != NLS::Core::AssetId(reference.guid))
         return false;
 
     if (reference.filePath.empty())
@@ -323,11 +274,11 @@ bool ResolvedAssetMatchesReference(
 
 std::optional<PrefabResolvedAsset> FindExistingResolvedAssetForReference(
     const std::vector<PrefabResolvedAsset>& resolvedAssets,
-    const Serialize::ObjectIdentifier& reference)
+    const ObjectIdentifier& reference)
 {
     if (reference.filePath.empty())
     {
-        const auto assetId = NLS::Core::Assets::AssetId(reference.guid);
+        const auto assetId = NLS::Core::AssetId(reference.guid);
         const PrefabResolvedAsset* candidate = nullptr;
         for (const auto& resolved : resolvedAssets)
         {
@@ -365,10 +316,10 @@ PrefabResolvedAsset BuildFallbackResolvedAsset(const PrefabAssetReference& asset
 {
     PrefabResolvedAsset resolved;
     const auto& reference = assetReference.reference;
-    resolved.assetId = NLS::Core::Assets::AssetId(reference.guid);
+    resolved.assetId = NLS::Core::AssetId(reference.guid);
     resolved.expectedType = InferResolvedAssetType(assetReference);
     resolved.subAssetKey = reference.filePath;
-    if (NLS::Core::Assets::IsContentStorageArtifactPath(reference.filePath))
+    if (NLS::Core::IsContentStorageArtifactPath(reference.filePath))
         resolved.artifactPath = reference.filePath;
     return resolved;
 }
@@ -390,7 +341,7 @@ bool ContainsResolvedAssetReference(
 
 struct PrefabResolvedAssetIndex
 {
-    std::unordered_map<NLS::Core::Assets::AssetId, std::vector<const PrefabResolvedAsset*>> byAssetId;
+    std::unordered_map<NLS::Core::AssetId, std::vector<const PrefabResolvedAsset*>> byAssetId;
 };
 
 struct PrefabRuntimeResolvedAssetCandidates
@@ -403,7 +354,7 @@ struct PrefabRuntimeResolvedAssetCandidates
 struct PrefabRuntimeResolvedAssetIndex
 {
     std::unordered_map<std::string, const PrefabResolvedAsset*> byReferenceKey;
-    std::unordered_map<NLS::Core::Assets::AssetId, PrefabRuntimeResolvedAssetCandidates> emptyReferenceCandidates;
+    std::unordered_map<NLS::Core::AssetId, PrefabRuntimeResolvedAssetCandidates> emptyReferenceCandidates;
 };
 
 struct RuntimeResolvedGraphStats
@@ -426,9 +377,9 @@ PrefabResolvedAssetIndex BuildPrefabResolvedAssetIndex(
 
 std::optional<PrefabResolvedAsset> FindExistingResolvedAssetForReference(
     const PrefabResolvedAssetIndex& index,
-    const Serialize::ObjectIdentifier& reference)
+    const ObjectIdentifier& reference)
 {
-    const auto assetId = NLS::Core::Assets::AssetId(reference.guid);
+    const auto assetId = NLS::Core::AssetId(reference.guid);
     const auto foundCandidates = index.byAssetId.find(assetId);
     if (foundCandidates == index.byAssetId.end())
         return std::nullopt;
@@ -467,7 +418,7 @@ std::optional<PrefabResolvedAsset> FindExistingResolvedAssetForReference(
 
 struct PrefabResolvedAssetKey
 {
-    NLS::Core::Assets::AssetId assetId;
+    NLS::Core::AssetId assetId;
     std::string subAssetKey;
     std::string artifactPath;
 
@@ -478,7 +429,7 @@ struct PrefabResolvedAssetKeyHash
 {
     size_t operator()(const PrefabResolvedAssetKey& key) const noexcept
     {
-        size_t hash = std::hash<NLS::Core::Assets::AssetId> {}(key.assetId);
+        size_t hash = std::hash<NLS::Core::AssetId> {}(key.assetId);
         const auto combine = [&hash](const size_t value)
         {
             hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6u) + (hash >> 2u);
@@ -568,7 +519,7 @@ PrefabRuntimeResolvedAssetIndex BuildPrefabRuntimeResolvedAssetIndex(
                 index,
                 MakeResolvedAssetLocalIdentifierKey(
                     assetId,
-                    Serialize::MakeLocalIdentifierInFile(resolved.assetId.GetGuid(), resolved.subAssetKey)),
+                    MakeLocalIdentifierInFile(resolved.assetId.GetGuid(), resolved.subAssetKey)),
                 resolved);
         }
     }
@@ -578,10 +529,10 @@ PrefabRuntimeResolvedAssetIndex BuildPrefabRuntimeResolvedAssetIndex(
 
 bool VisitBaseChain(
     const PrefabArtifact& artifact,
-    const std::unordered_map<NLS::Core::Assets::AssetId, const PrefabArtifact*>& artifactsById,
-    std::unordered_set<NLS::Core::Assets::AssetId>& visiting,
-    std::unordered_set<NLS::Core::Assets::AssetId>& visited,
-    Serialize::SerializationDiagnosticList& diagnostics)
+    const std::unordered_map<NLS::Core::AssetId, const PrefabArtifact*>& artifactsById,
+    std::unordered_set<NLS::Core::AssetId>& visiting,
+    std::unordered_set<NLS::Core::AssetId>& visited,
+    SerializationDiagnosticList& diagnostics)
 {
     if (!artifact.assetId.IsValid())
         return true;
@@ -593,8 +544,8 @@ bool VisitBaseChain(
     {
         AddDiagnostic(
             diagnostics,
-            Serialize::SerializationDiagnosticCode::InvalidPrefabOverride,
-            Serialize::SerializationDiagnosticSeverity::Error,
+            SerializationDiagnosticCode::InvalidPrefabOverride,
+            SerializationDiagnosticSeverity::Error,
             "Prefab base chain contains a cycle.");
         return false;
     }
@@ -606,8 +557,8 @@ bool VisitBaseChain(
         {
             AddDiagnostic(
                 diagnostics,
-                Serialize::SerializationDiagnosticCode::MissingAsset,
-                Serialize::SerializationDiagnosticSeverity::Error,
+                SerializationDiagnosticCode::MissingAsset,
+                SerializationDiagnosticSeverity::Error,
                 "Prefab base chain references a missing base prefab.");
             continue;
         }
@@ -620,33 +571,33 @@ bool VisitBaseChain(
     return true;
 }
 
-int PatchTypeOrder(Serialize::PatchOperationType type)
+int PatchTypeOrder(PatchOperationType type)
 {
     switch (type)
     {
-    case Serialize::PatchOperationType::ReplaceProperty:
+    case PatchOperationType::ReplaceProperty:
         return 0;
-    case Serialize::PatchOperationType::InsertOwned:
+    case PatchOperationType::InsertOwned:
         return 1;
-    case Serialize::PatchOperationType::RemoveOwned:
+    case PatchOperationType::RemoveOwned:
         return 2;
-    case Serialize::PatchOperationType::MoveOwned:
+    case PatchOperationType::MoveOwned:
         return 3;
-    case Serialize::PatchOperationType::AddPrefabInstance:
+    case PatchOperationType::AddPrefabInstance:
         return 4;
-    case Serialize::PatchOperationType::RemoveObject:
+    case PatchOperationType::RemoveObject:
         return 5;
     default:
         return 6;
     }
 }
 
-std::string PatchObjectKey(const Serialize::ObjectId& id)
+std::string PatchObjectKey(const ObjectId& id)
 {
     return id.IsValid() ? id.GetGuid().ToString() : std::string {};
 }
 
-std::string PatchDedupeKey(const Serialize::PatchOperation& patch)
+std::string PatchDedupeKey(const PatchOperation& patch)
 {
     std::string key;
     key += std::to_string(PatchTypeOrder(patch.type));
@@ -655,7 +606,7 @@ std::string PatchDedupeKey(const Serialize::PatchOperation& patch)
     key += "|";
     key += patch.property;
 
-    if (patch.type != Serialize::PatchOperationType::ReplaceProperty)
+    if (patch.type != PatchOperationType::ReplaceProperty)
     {
         key += "|";
         key += PatchObjectKey(patch.object);
@@ -664,7 +615,7 @@ std::string PatchDedupeKey(const Serialize::PatchOperation& patch)
     return key;
 }
 
-bool IsPatchLess(const Serialize::PatchOperation& lhs, const Serialize::PatchOperation& rhs)
+bool IsPatchLess(const PatchOperation& lhs, const PatchOperation& rhs)
 {
     const auto lhsTypeOrder = PatchTypeOrder(lhs.type);
     const auto rhsTypeOrder = PatchTypeOrder(rhs.type);
@@ -686,64 +637,27 @@ bool IsPatchLess(const Serialize::PatchOperation& lhs, const Serialize::PatchOpe
     return lhs.index < rhs.index;
 }
 
-bool IsNestedPrefabReferenceProperty(std::string_view propertyName)
-{
-    return propertyName == "nestedPrefab";
-}
-
 bool IsResolvedPrefabReference(
     const PrefabArtifact& artifact,
-    const Serialize::ObjectIdentifier& reference)
+    const ObjectIdentifier& reference)
 {
     return std::any_of(
         artifact.resolvedAssets.begin(),
         artifact.resolvedAssets.end(),
         [&reference](const PrefabResolvedAsset& resolved)
         {
-            return resolved.assetId == NLS::Core::Assets::AssetId(reference.guid) &&
+            return resolved.assetId == NLS::Core::AssetId(reference.guid) &&
                 resolved.expectedType == "Prefab" &&
                 (reference.filePath.empty() ||
                     ResolvedAssetReferencePathMatches(resolved, reference.filePath));
         });
 }
 
-void CollectNestedPrefabDependenciesFromValue(
-    const PrefabArtifact& artifact,
-    const Serialize::PropertyValue& value,
-    std::vector<NLS::Core::Assets::AssetId>& dependencies,
-    std::string_view propertyName = {})
-{
-    switch (value.GetKind())
-    {
-    case Serialize::PropertyValue::Kind::ObjectReference:
-    {
-        const auto& reference = value.GetObjectReference();
-        if (reference.guid.IsValid() &&
-            (IsNestedPrefabReferenceProperty(propertyName) ||
-                IsResolvedPrefabReference(artifact, reference)))
-        {
-            dependencies.emplace_back(reference.guid);
-        }
-        break;
-    }
-    case Serialize::PropertyValue::Kind::Array:
-        for (const auto& item : value.GetArray())
-            CollectNestedPrefabDependenciesFromValue(artifact, item, dependencies, propertyName);
-        break;
-    case Serialize::PropertyValue::Kind::Object:
-        for (const auto& property : value.GetObject())
-            CollectNestedPrefabDependenciesFromValue(artifact, property.second, dependencies, property.first);
-        break;
-    default:
-        break;
-    }
-}
-
 const PrefabResolvedAsset* FindRuntimeResolvedAsset(
     const PrefabRuntimeResolvedAssetIndex& index,
-    const Serialize::ObjectIdentifier& reference)
+    const ObjectIdentifier& reference)
 {
-    const auto assetId = NLS::Core::Assets::AssetId(reference.guid);
+    const auto assetId = NLS::Core::AssetId(reference.guid);
     const auto assetIdString = reference.guid.ToString();
     if (assetIdString.empty())
         return nullptr;
@@ -787,7 +701,7 @@ const PrefabResolvedAsset* FindRuntimeResolvedAsset(
 
 void ResolveObjectIdentifierInPlace(
     const PrefabRuntimeResolvedAssetIndex& index,
-    Serialize::PropertyValue& value,
+    PropertyValue& value,
     RuntimeResolvedGraphStats* stats)
 {
     if (stats != nullptr)
@@ -795,7 +709,7 @@ void ResolveObjectIdentifierInPlace(
 
     switch (value.GetKind())
     {
-    case Serialize::PropertyValue::Kind::ObjectReference:
+    case PropertyValue::Kind::ObjectReference:
     {
         auto& reference = value.GetMutableObjectReference();
         if (!reference.guid.IsValid())
@@ -811,13 +725,13 @@ void ResolveObjectIdentifierInPlace(
         }
         break;
     }
-    case Serialize::PropertyValue::Kind::Array:
+    case PropertyValue::Kind::Array:
     {
         for (auto& item : value.GetMutableArray())
             ResolveObjectIdentifierInPlace(index, item, stats);
         break;
     }
-    case Serialize::PropertyValue::Kind::Object:
+    case PropertyValue::Kind::Object:
     {
         for (auto& property : value.GetMutableObject())
             ResolveObjectIdentifierInPlace(index, property.second, stats);
@@ -849,12 +763,12 @@ uint64_t HashGuid(const NLS::Guid& guid)
     return static_cast<uint64_t>(std::hash<NLS::Guid> {}(guid));
 }
 
-uint64_t HashObjectId(const Serialize::ObjectId& id)
+uint64_t HashObjectId(const ObjectId& id)
 {
     return HashGuid(id.GetGuid());
 }
 
-uint64_t HashObjectIdentifier(const Serialize::ObjectIdentifier& identifier)
+uint64_t HashObjectIdentifier(const ObjectIdentifier& identifier)
 {
     uint64_t hash = HashGuid(identifier.guid);
     hash = HashCombine(hash, static_cast<uint64_t>(identifier.localIdentifierInFile));
@@ -863,39 +777,39 @@ uint64_t HashObjectIdentifier(const Serialize::ObjectIdentifier& identifier)
     return hash;
 }
 
-uint64_t HashPropertyValue(const Serialize::PropertyValue& value)
+uint64_t HashPropertyValue(const PropertyValue& value)
 {
     uint64_t hash = static_cast<uint64_t>(value.GetKind());
     switch (value.GetKind())
     {
-    case Serialize::PropertyValue::Kind::Null:
+    case PropertyValue::Kind::Null:
         break;
-    case Serialize::PropertyValue::Kind::Bool:
+    case PropertyValue::Kind::Bool:
         hash = HashCombine(hash, value.GetBool() ? 1u : 0u);
         break;
-    case Serialize::PropertyValue::Kind::Integer:
+    case PropertyValue::Kind::Integer:
         hash = HashCombine(hash, static_cast<uint64_t>(value.GetInteger()));
         break;
-    case Serialize::PropertyValue::Kind::Number:
+    case PropertyValue::Kind::Number:
         hash = HashCombine(hash, static_cast<uint64_t>(std::hash<double> {}(value.GetNumber())));
         break;
-    case Serialize::PropertyValue::Kind::String:
+    case PropertyValue::Kind::String:
         hash = HashCombine(hash, HashString(value.GetString()));
         break;
-    case Serialize::PropertyValue::Kind::Guid:
+    case PropertyValue::Kind::Guid:
         hash = HashCombine(hash, HashGuid(value.GetGuid()));
         break;
-    case Serialize::PropertyValue::Kind::OwnedReference:
+    case PropertyValue::Kind::OwnedReference:
         hash = HashCombine(hash, HashObjectId(value.GetObjectId()));
         break;
-    case Serialize::PropertyValue::Kind::ObjectReference:
+    case PropertyValue::Kind::ObjectReference:
         hash = HashCombine(hash, HashObjectIdentifier(value.GetObjectReference()));
         break;
-    case Serialize::PropertyValue::Kind::Array:
+    case PropertyValue::Kind::Array:
         for (const auto& item : value.GetArray())
             hash = HashCombine(hash, HashPropertyValue(item));
         break;
-    case Serialize::PropertyValue::Kind::Object:
+    case PropertyValue::Kind::Object:
         for (const auto& property : value.GetObject())
         {
             hash = HashCombine(hash, HashString(property.first));
@@ -906,7 +820,7 @@ uint64_t HashPropertyValue(const Serialize::PropertyValue& value)
     return hash;
 }
 
-uint64_t HashPatchOperation(const Serialize::PatchOperation& patch)
+uint64_t HashPatchOperation(const PatchOperation& patch)
 {
     uint64_t hash = static_cast<uint64_t>(patch.type);
     hash = HashCombine(hash, HashObjectId(patch.target));
@@ -918,7 +832,7 @@ uint64_t HashPatchOperation(const Serialize::PatchOperation& patch)
     return hash;
 }
 
-uint64_t HashObjectRecord(const Serialize::ObjectRecord& object)
+uint64_t HashObjectRecord(const ObjectRecord& object)
 {
     uint64_t hash = HashObjectId(object.id);
     hash = HashCombine(hash, HashString(object.typeName));
@@ -935,7 +849,7 @@ uint64_t HashObjectRecord(const Serialize::ObjectRecord& object)
     return hash;
 }
 
-uint64_t HashPrefabInstanceRecord(const Serialize::PrefabInstanceRecord& instance)
+uint64_t HashPrefabInstanceRecord(const PrefabInstanceRecord& instance)
 {
     uint64_t hash = HashObjectId(instance.instanceRoot);
     hash = HashCombine(hash, HashObjectIdentifier(instance.sourcePrefab));
@@ -949,10 +863,15 @@ uint64_t HashPrefabInstanceRecord(const Serialize::PrefabInstanceRecord& instanc
         hash = HashCombine(hash, HashObjectId(correspondence.sourceObject));
         hash = HashCombine(hash, HashObjectId(correspondence.instanceObject));
     }
+    for (const auto& correspondence : instance.addedCorrespondence)
+    {
+        hash = HashCombine(hash, HashObjectId(correspondence.sourceObject));
+        hash = HashCombine(hash, HashObjectId(correspondence.instanceObject));
+    }
     return hash;
 }
 
-uint64_t HashObjectGraphDocument(const Serialize::ObjectGraphDocument& graph)
+uint64_t HashObjectGraphDocument(const ObjectGraphDocument& graph)
 {
     uint64_t hash = HashString(graph.format);
     hash = HashCombine(hash, static_cast<uint64_t>(graph.version));
@@ -1020,7 +939,7 @@ uint64_t BuildValidationFingerprint(const PrefabArtifact& artifact)
     return hash == 0u ? 1u : hash;
 }
 
-Serialize::ObjectGraphDocument BuildRuntimeResolvedGraph(
+ObjectGraphDocument BuildRuntimeResolvedGraph(
     const PrefabArtifact& artifact,
     RuntimeResolvedGraphStats* stats = nullptr)
 {
@@ -1037,7 +956,7 @@ Serialize::ObjectGraphDocument BuildRuntimeResolvedGraph(
 }
 
 void AddRuntimeResolvedGraphStatsCounters(
-    NLS::Base::Profiling::PerformanceStageScope& scope,
+    NLS::Base::PerformanceStageScope& scope,
     const RuntimeResolvedGraphStats& stats)
 {
     scope.AddCounter("runtimeResolvedGraphIndexKeyCount", stats.indexKeyCount);
@@ -1064,7 +983,7 @@ std::mutex& PrefabValidationCacheMutex()
     return mutex;
 }
 
-std::shared_ptr<const Serialize::ObjectGraphDocument> GetOrBuildRuntimeResolvedGraph(
+std::shared_ptr<const ObjectGraphDocument> GetOrBuildRuntimeResolvedGraph(
     const PrefabArtifact& artifact,
     const uint64_t fingerprint,
     bool& cacheHit,
@@ -1080,7 +999,7 @@ std::shared_ptr<const Serialize::ObjectGraphDocument> GetOrBuildRuntimeResolvedG
         }
     }
 
-    auto graph = std::make_shared<Serialize::ObjectGraphDocument>(
+    auto graph = std::make_shared<ObjectGraphDocument>(
         BuildRuntimeResolvedGraph(artifact, stats));
 
     {
@@ -1100,9 +1019,9 @@ std::shared_ptr<const Serialize::ObjectGraphDocument> GetOrBuildRuntimeResolvedG
     return graph;
 }
 
-std::shared_ptr<const Serialize::ObjectGraphInstantiator::PrefabInstantiatePlan> GetOrBuildPrefabInstantiatePlan(
+std::shared_ptr<const ObjectGraphInstantiator::PrefabInstantiatePlan> GetOrBuildPrefabInstantiatePlan(
     const PrefabArtifact& artifact,
-    const Serialize::ObjectGraphDocument& graph,
+    const ObjectGraphDocument& graph,
     const uint64_t fingerprint,
     bool& cacheHit)
 {
@@ -1116,8 +1035,8 @@ std::shared_ptr<const Serialize::ObjectGraphInstantiator::PrefabInstantiatePlan>
         }
     }
 
-    auto plan = std::make_shared<Serialize::ObjectGraphInstantiator::PrefabInstantiatePlan>(
-        Serialize::ObjectGraphInstantiator::BuildPrefabInstantiatePlan(graph));
+    auto plan = std::make_shared<ObjectGraphInstantiator::PrefabInstantiatePlan>(
+        ObjectGraphInstantiator::BuildPrefabInstantiatePlan(graph));
 
     {
         std::lock_guard<std::mutex> lock(PrefabInstantiatePlanCacheMutex());
@@ -1138,16 +1057,16 @@ std::shared_ptr<const Serialize::ObjectGraphInstantiator::PrefabInstantiatePlan>
 
 void PrewarmPrefabMeshArtifacts(
     const PrefabArtifact& artifact,
-    NLS::Base::Profiling::PerformanceStageScope* uploadScope)
+    NLS::Base::PerformanceStageScope* uploadScope)
 {
-    if (!Core::ServiceLocator::Contains<Core::ResourceManagement::MeshManager>())
+    if (!Core::ServiceLocator::Contains<Core::MeshManager>())
         return;
 
-    NLS::Base::Profiling::PerformanceStageScope scope(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+    NLS::Base::PerformanceStageScope scope(
+        NLS::Base::PerformanceStageDomain::Prefab,
         "PrewarmMeshArtifacts",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
-    auto& meshManager = NLS_SERVICE(Core::ResourceManagement::MeshManager);
+        NLS::Base::PerformanceStageThread::Main);
+    auto& meshManager = NLS_SERVICE(Core::MeshManager);
     uint64_t attemptedCount = 0u;
     uint64_t loadedCount = 0u;
     for (const auto& resolved : artifact.resolvedAssets)
@@ -1167,16 +1086,16 @@ void PrewarmPrefabMeshArtifacts(
 
 void PrewarmPrefabMaterialArtifacts(
     const PrefabArtifact& artifact,
-    NLS::Base::Profiling::PerformanceStageScope* uploadScope)
+    NLS::Base::PerformanceStageScope* uploadScope)
 {
-    if (!Core::ServiceLocator::Contains<Core::ResourceManagement::MaterialManager>())
+    if (!Core::ServiceLocator::Contains<Core::MaterialManager>())
         return;
 
-    NLS::Base::Profiling::PerformanceStageScope scope(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+    NLS::Base::PerformanceStageScope scope(
+        NLS::Base::PerformanceStageDomain::Prefab,
         "PrewarmMaterialArtifacts",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
-    auto& materialManager = NLS_SERVICE(Core::ResourceManagement::MaterialManager);
+        NLS::Base::PerformanceStageThread::Main);
+    auto& materialManager = NLS_SERVICE(Core::MaterialManager);
     uint64_t attemptedCount = 0u;
     uint64_t loadedCount = 0u;
     for (const auto& resolved : artifact.resolvedAssets)
@@ -1196,10 +1115,10 @@ void PrewarmPrefabMaterialArtifacts(
 
 bool VisitNestedPrefabDependencies(
     const PrefabArtifact& artifact,
-    const std::unordered_map<NLS::Core::Assets::AssetId, const PrefabArtifact*>& artifactsById,
-    std::unordered_set<NLS::Core::Assets::AssetId>& visiting,
-    std::unordered_set<NLS::Core::Assets::AssetId>& visited,
-    Serialize::SerializationDiagnosticList& diagnostics)
+    const std::unordered_map<NLS::Core::AssetId, const PrefabArtifact*>& artifactsById,
+    std::unordered_set<NLS::Core::AssetId>& visiting,
+    std::unordered_set<NLS::Core::AssetId>& visited,
+    SerializationDiagnosticList& diagnostics)
 {
     if (!artifact.assetId.IsValid())
         return true;
@@ -1211,8 +1130,8 @@ bool VisitNestedPrefabDependencies(
     {
         AddDiagnostic(
             diagnostics,
-            Serialize::SerializationDiagnosticCode::InvalidPrefabOverride,
-            Serialize::SerializationDiagnosticSeverity::Error,
+            SerializationDiagnosticCode::InvalidPrefabOverride,
+            SerializationDiagnosticSeverity::Error,
             "Nested prefab dependency graph contains a cycle.");
         return false;
     }
@@ -1224,8 +1143,8 @@ bool VisitNestedPrefabDependencies(
         {
             AddDiagnostic(
                 diagnostics,
-                Serialize::SerializationDiagnosticCode::MissingAsset,
-                Serialize::SerializationDiagnosticSeverity::Error,
+                SerializationDiagnosticCode::MissingAsset,
+                SerializationDiagnosticSeverity::Error,
                 "Nested prefab dependency references a missing prefab.");
             continue;
         }
@@ -1239,7 +1158,7 @@ bool VisitNestedPrefabDependencies(
 }
 }
 
-const Serialize::ObjectId* PrefabArtifact::FindRuntimeObject(const Serialize::ObjectId& sourceObject) const
+const ObjectId* PrefabArtifact::FindRuntimeObject(const ObjectId& sourceObject) const
 {
     const auto found = sourceToRuntimeObject.find(sourceObject);
     if (found == sourceToRuntimeObject.end())
@@ -1247,17 +1166,17 @@ const Serialize::ObjectId* PrefabArtifact::FindRuntimeObject(const Serialize::Ob
     return &found->second;
 }
 
-Serialize::SerializationDiagnosticList PrefabArtifact::Validate() const
+SerializationDiagnosticList PrefabArtifact::Validate() const
 {
     return Validate(BuildRuntimeResolvedGraphFingerprint(*this));
 }
 
-Serialize::SerializationDiagnosticList PrefabArtifact::Validate(const uint64_t fingerprint) const
+SerializationDiagnosticList PrefabArtifact::Validate(const uint64_t fingerprint) const
 {
-    NLS::Base::Profiling::PerformanceStageScope validateScope(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+    NLS::Base::PerformanceStageScope validateScope(
+        NLS::Base::PerformanceStageDomain::Prefab,
         "ValidatePrefabArtifact",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageThread::Main);
     validateScope.AddCounter("objectCount", graph.objects.size());
     validateScope.AddCounter("validationGraphCopyCount", 0u);
 
@@ -1270,11 +1189,11 @@ Serialize::SerializationDiagnosticList PrefabArtifact::Validate(const uint64_t f
         }
     }
 
-    auto diagnostics = Serialize::ObjectGraphInstantiator::ValidatePrefabGraph(graph);
+    auto diagnostics = ObjectGraphInstantiator::ValidatePrefabGraph(graph);
     const auto resolvedAssetStats = ValidateResolvedAssetReferences(*this, diagnostics);
     validateScope.AddCounter("resolvedAssetIndexKeyCount", resolvedAssetStats.indexKeyCount);
     validateScope.AddCounter("resolvedAssetReferenceLookupCount", resolvedAssetStats.lookupCount);
-    auto cachedDiagnostics = std::make_shared<Serialize::SerializationDiagnosticList>(diagnostics);
+    auto cachedDiagnostics = std::make_shared<SerializationDiagnosticList>(diagnostics);
     {
         std::lock_guard<std::mutex> lock(PrefabValidationCacheMutex());
         if (validationDiagnostics && validationFingerprint == fingerprint)
@@ -1300,9 +1219,9 @@ uint64_t BuildPrefabRuntimeResolvedGraphFingerprint(const PrefabArtifact& artifa
     return BuildRuntimeResolvedGraphFingerprint(artifact);
 }
 
-std::string PrefabResolvedAssetTypeForArtifactType(const NLS::Core::Assets::ArtifactType type)
+std::string PrefabResolvedAssetTypeForArtifactType(const NLS::Core::ArtifactType type)
 {
-    using NLS::Core::Assets::ArtifactType;
+    using NLS::Core::ArtifactType;
     switch (type)
     {
     case ArtifactType::Mesh: return "Mesh";
@@ -1331,12 +1250,12 @@ std::string PrefabResolvedAssetTypeForArtifactType(const NLS::Core::Assets::Arti
 }
 
 std::vector<PrefabResolvedAsset> BuildPrefabValidationResolvedAssetsFromManifest(
-    const NLS::Core::Assets::ArtifactManifest& manifest)
+    const NLS::Core::ArtifactManifest& manifest)
 {
     std::vector<PrefabResolvedAsset> resolvedAssets;
     for (const auto& artifact : manifest.subAssets)
     {
-        if (artifact.artifactType == NLS::Core::Assets::ArtifactType::Prefab)
+        if (artifact.artifactType == NLS::Core::ArtifactType::Prefab)
             continue;
 
         auto expectedType = PrefabResolvedAssetTypeForArtifactType(artifact.artifactType);
@@ -1357,7 +1276,7 @@ std::vector<PrefabResolvedAsset> BuildPrefabValidationResolvedAssetsFromManifest
 }
 
 std::string FindPrefabValidationProofFingerprint(
-    const std::vector<NLS::Core::Assets::AssetDependencyRecord>& dependencies,
+    const std::vector<NLS::Core::AssetDependencyRecord>& dependencies,
     const std::string_view prefabSubAssetKey)
 {
     if (prefabSubAssetKey.empty())
@@ -1365,7 +1284,7 @@ std::string FindPrefabValidationProofFingerprint(
 
     for (const auto& dependency : dependencies)
     {
-        if (dependency.kind == NLS::Core::Assets::AssetDependencyKind::PrefabValidation &&
+        if (dependency.kind == NLS::Core::AssetDependencyKind::PrefabValidation &&
             dependency.value == prefabSubAssetKey &&
             !dependency.hashOrVersion.empty())
         {
@@ -1375,64 +1294,57 @@ std::string FindPrefabValidationProofFingerprint(
     return {};
 }
 
-std::vector<Serialize::ObjectIdentifier> CollectPrefabAssetReferences(
-    const Serialize::ObjectGraphDocument& graph)
+std::vector<ObjectIdentifier> CollectPrefabAssetReferences(
+    const ObjectGraphDocument& graph)
 {
-    std::vector<PrefabAssetReference> assetReferences;
-    for (const auto& object : graph.objects)
+    std::vector<ObjectIdentifier> references;
+    graph.VisitAssetReferences([&](const ObjectIdentifier& reference, const ObjectRecord* object,
+        std::string_view, std::string_view)
     {
-        for (const auto& property : object.properties)
-        {
-            CollectAssetReferencesFromValue(
-                property.value,
-                assetReferences,
-                InferResolvedAssetTypeFromPropertyContext(object, property.name));
-        }
-    }
-
-    std::vector<Serialize::ObjectIdentifier> references;
-    references.reserve(assetReferences.size());
-    for (auto& assetReference : assetReferences)
-        references.push_back(std::move(assetReference.reference));
+        if (object != nullptr)
+            references.push_back(reference);
+    });
     return references;
 }
 
 std::string ExtractPrefabAssetReferenceSubAssetKeyHint(const std::string& referencePath)
 {
-    const auto separator = referencePath.rfind('#');
-    const auto key = separator == std::string::npos ? referencePath : referencePath.substr(separator + 1);
-    for (const std::string_view prefix : {"sprite:", "texture:", "mesh:", "material:", "shader:", "prefab:",
-             "vfx-system:", "animation:", "audio:", "input-actions:"})
-        if (key.size() > prefix.size() && key.compare(0, prefix.size(), prefix) == 0)
-            return key;
-    return {};
+    const auto delimiter = referencePath.find(':');
+    if (delimiter >= 2u && delimiter != std::string::npos)
+    {
+        const auto prefix = std::string_view(referencePath).substr(0, delimiter);
+        if (prefix.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string_view::npos)
+            return referencePath;
+    }
+    const auto separator = referencePath.find('#');
+    return separator == std::string::npos ? std::string{} : referencePath.substr(separator + 1u);
 }
 
 std::vector<PrefabAssetReference> CollectPrefabAssetReferenceRecords(
-    const Serialize::ObjectGraphDocument& graph)
+    const ObjectGraphDocument& graph)
 {
     std::vector<PrefabAssetReference> references;
-    for (const auto& object : graph.objects)
+    graph.VisitAssetReferences([&](const ObjectIdentifier& reference, const ObjectRecord* object,
+        std::string_view field, std::string_view property)
     {
-        for (const auto& property : object.properties)
-        {
-            CollectAssetReferencesFromValue(
-                property.value,
-                references,
-                InferResolvedAssetTypeFromPropertyContext(object, property.name));
-        }
-    }
+        if (object == nullptr)
+            return;
+        auto expectedType = property == "nestedPrefab"
+            ? std::string("Prefab")
+            : InferResolvedAssetTypeFromPropertyContext(*object, field);
+        references.push_back({reference, std::move(expectedType)});
+    });
     return references;
 }
 
 std::vector<PrefabResolvedAsset> BuildPrefabResolvedAssetsFromReferences(
-    const Serialize::ObjectGraphDocument& graph)
+    const ObjectGraphDocument& graph)
 {
     return BuildPrefabResolvedAssetsFromReferences(graph, {});
 }
 
 std::vector<PrefabResolvedAsset> BuildPrefabResolvedAssetsFromReferences(
-    const Serialize::ObjectGraphDocument& graph,
+    const ObjectGraphDocument& graph,
     const std::vector<PrefabResolvedAsset>& existingResolvedAssets)
 {
     std::vector<PrefabResolvedAsset> resolvedAssets;
@@ -1460,14 +1372,14 @@ void RefreshPrefabResolvedAssetsFromReferences(PrefabArtifact& artifact)
 
 PrefabImportResult ImportPrefabArtifact(
     const std::string& sourceText,
-    NLS::Core::Assets::AssetId assetId)
+    NLS::Core::AssetId assetId)
 {
     return ImportPrefabArtifact(sourceText, assetId, {});
 }
 
 PrefabImportResult ImportPrefabArtifact(
     const std::string& sourceText,
-    NLS::Core::Assets::AssetId assetId,
+    NLS::Core::AssetId assetId,
     std::vector<PrefabResolvedAsset> resolvedAssets)
 {
     return ImportPrefabArtifact(sourceText, assetId, std::move(resolvedAssets), {});
@@ -1475,25 +1387,25 @@ PrefabImportResult ImportPrefabArtifact(
 
 PrefabImportResult ImportPrefabArtifact(
     const std::string& sourceText,
-    NLS::Core::Assets::AssetId assetId,
+    NLS::Core::AssetId assetId,
     std::vector<PrefabResolvedAsset> resolvedAssets,
     PrefabImportOptions options)
 {
-    NLS::Base::Profiling::PerformanceStageScope parseScope(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+    NLS::Base::PerformanceStageScope parseScope(
+        NLS::Base::PerformanceStageDomain::Prefab,
         "ParsePreparedPrefab",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageThread::Main);
 
     PrefabImportResult result;
     result.artifact.assetId = assetId;
     result.artifact.resolvedAssets = std::move(resolvedAssets);
 
-    const auto document = Serialize::ObjectGraphReader::Read(sourceText);
+    const auto document = ObjectGraphReader::Read(sourceText);
     if (!document.has_value())
     {
         result.diagnostics.Add({
-            Serialize::SerializationDiagnosticCode::UnsupportedFormat,
-            Serialize::SerializationDiagnosticSeverity::Error,
+            SerializationDiagnosticCode::UnsupportedFormat,
+            SerializationDiagnosticSeverity::Error,
             "Prefab source could not be parsed as a Nullus object graph document."
         });
         return result;
@@ -1502,27 +1414,27 @@ PrefabImportResult ImportPrefabArtifact(
     result.artifact.graph = std::move(*document);
     if (!options.trustResolvedAssets)
     {
-        NLS::Base::Profiling::PerformanceStageScope resolveScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+        NLS::Base::PerformanceStageScope resolveScope(
+            NLS::Base::PerformanceStageDomain::Prefab,
             "ResolveDependencies",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
+            NLS::Base::PerformanceStageThread::Main);
         RefreshPrefabResolvedAssetsFromReferences(result.artifact);
         resolveScope.AddCounter("dependencyCount", result.artifact.resolvedAssets.size());
         resolveScope.AddCounter("manifestResolvedAssetsTrusted", 0u);
     }
     else
     {
-        NLS::Base::Profiling::PerformanceStageScope resolveScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+        NLS::Base::PerformanceStageScope resolveScope(
+            NLS::Base::PerformanceStageDomain::Prefab,
             "ResolveDependencies",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
+            NLS::Base::PerformanceStageThread::Main);
         resolveScope.AddCounter("dependencyCount", result.artifact.resolvedAssets.size());
         resolveScope.AddCounter("manifestResolvedAssetsTrusted", 1u);
     }
     if (result.artifact.graph.basePrefab.has_value())
     {
         result.artifact.baseChain.push_back(
-            NLS::Core::Assets::AssetId(result.artifact.graph.basePrefab->guid));
+            NLS::Core::AssetId(result.artifact.graph.basePrefab->guid));
     }
 
     const auto runtimeResolvedGraphFingerprint = BuildRuntimeResolvedGraphFingerprint(result.artifact);
@@ -1537,24 +1449,24 @@ PrefabImportResult ImportPrefabArtifact(
     if (hasTrustedGraphValidation)
     {
         {
-            NLS::Base::Profiling::PerformanceStageScope validateScope(
-                NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+            NLS::Base::PerformanceStageScope validateScope(
+                NLS::Base::PerformanceStageDomain::Prefab,
                 "ValidatePrefabArtifact",
-                NLS::Base::Profiling::PerformanceStageThread::Main);
+                NLS::Base::PerformanceStageThread::Main);
             validateScope.AddCounter("objectCount", result.artifact.graph.objects.size());
             validateScope.AddCounter("graphValidationTrusted", 1u);
             result.artifact.validationFingerprint = runtimeResolvedGraphFingerprint;
             result.artifact.validationDiagnostics =
-                std::make_shared<const Serialize::SerializationDiagnosticList>();
+                std::make_shared<const SerializationDiagnosticList>();
         }
         if (options.trustResolvedAssets && !result.artifact.resolvedAssets.empty())
         {
-            NLS::Base::Profiling::PerformanceStageScope resolveScope(
-                NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+            NLS::Base::PerformanceStageScope resolveScope(
+                NLS::Base::PerformanceStageDomain::Prefab,
                 "ResolveExternalReferences",
-                NLS::Base::Profiling::PerformanceStageThread::Main);
+                NLS::Base::PerformanceStageThread::Main);
             RuntimeResolvedGraphStats runtimeResolvedGraphStats;
-            auto runtimeResolvedGraph = std::make_shared<Serialize::ObjectGraphDocument>(
+            auto runtimeResolvedGraph = std::make_shared<ObjectGraphDocument>(
                 BuildRuntimeResolvedGraph(result.artifact, &runtimeResolvedGraphStats));
             result.artifact.runtimeResolvedGraph = std::move(runtimeResolvedGraph);
             result.artifact.runtimeResolvedGraphFingerprint = runtimeResolvedGraphFingerprint;
@@ -1569,12 +1481,12 @@ PrefabImportResult ImportPrefabArtifact(
         result.diagnostics = result.artifact.Validate(runtimeResolvedGraphFingerprint);
         if (!result.diagnostics.HasErrors() && options.trustResolvedAssets && !result.artifact.resolvedAssets.empty())
         {
-            NLS::Base::Profiling::PerformanceStageScope resolveScope(
-                NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+            NLS::Base::PerformanceStageScope resolveScope(
+                NLS::Base::PerformanceStageDomain::Prefab,
                 "ResolveExternalReferences",
-                NLS::Base::Profiling::PerformanceStageThread::Main);
+                NLS::Base::PerformanceStageThread::Main);
             RuntimeResolvedGraphStats runtimeResolvedGraphStats;
-            auto runtimeResolvedGraph = std::make_shared<Serialize::ObjectGraphDocument>(
+            auto runtimeResolvedGraph = std::make_shared<ObjectGraphDocument>(
                 BuildRuntimeResolvedGraph(result.artifact, &runtimeResolvedGraphStats));
             result.artifact.runtimeResolvedGraph = std::move(runtimeResolvedGraph);
             result.artifact.runtimeResolvedGraphFingerprint = runtimeResolvedGraphFingerprint;
@@ -1589,22 +1501,22 @@ PrefabImportResult ImportPrefabArtifact(
 
 PrefabArtifactInstantiationResult InstantiatePrefabArtifact(
     PrefabArtifact& artifact,
-    SceneSystem::Scene& scene)
+    Scene& scene)
 {
     return InstantiatePrefabArtifact(artifact, scene, {});
 }
 
 PrefabArtifactInstantiationResult InstantiatePrefabArtifact(
     const PrefabArtifact& artifact,
-    SceneSystem::Scene& scene)
+    Scene& scene)
 {
     return InstantiatePrefabArtifact(artifact, scene, {});
 }
 
 PrefabArtifactInstantiationResult InstantiatePrefabArtifact(
     PrefabArtifact& artifact,
-    SceneSystem::Scene& scene,
-    const Serialize::LoadPolicy& policy)
+    Scene& scene,
+    const LoadPolicy& policy)
 {
     auto result = InstantiatePrefabArtifact(
         static_cast<const PrefabArtifact&>(artifact),
@@ -1617,13 +1529,13 @@ PrefabArtifactInstantiationResult InstantiatePrefabArtifact(
 
 PrefabArtifactInstantiationResult InstantiatePrefabArtifact(
     const PrefabArtifact& artifact,
-    SceneSystem::Scene& scene,
-    const Serialize::LoadPolicy& policy)
+    Scene& scene,
+    const LoadPolicy& policy)
 {
-    NLS::Base::Profiling::PerformanceStageScope totalScope(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+    NLS::Base::PerformanceStageScope totalScope(
+        NLS::Base::PerformanceStageDomain::Prefab,
         "TotalInstantiate",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageThread::Main);
     totalScope.AddCounter("objectCount", artifact.graph.objects.size());
     totalScope.AddCounter("dependencyCount", artifact.resolvedAssets.size());
     const auto artifactFingerprint = BuildRuntimeResolvedGraphFingerprint(artifact);
@@ -1635,14 +1547,14 @@ PrefabArtifactInstantiationResult InstantiatePrefabArtifact(
 
     if (policy.synchronousAssetReferencePrewarm)
     {
-        NLS::Base::Profiling::PerformanceStageScope waitScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+        NLS::Base::PerformanceStageScope waitScope(
+            NLS::Base::PerformanceStageDomain::Prefab,
             "WaitForResources",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
-        NLS::Base::Profiling::PerformanceStageScope uploadScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+            NLS::Base::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageScope uploadScope(
+            NLS::Base::PerformanceStageDomain::Prefab,
             "UploadGpuResources",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
+            NLS::Base::PerformanceStageThread::Main);
         uploadScope.AddCounter("dependencyCount", artifact.resolvedAssets.size());
         PrewarmPrefabMeshArtifacts(artifact, &uploadScope);
         PrewarmPrefabMaterialArtifacts(artifact, &uploadScope);
@@ -1650,15 +1562,15 @@ PrefabArtifactInstantiationResult InstantiatePrefabArtifact(
 
     const bool needsRuntimeResolvedGraph = !artifact.resolvedAssets.empty();
     const bool needsPrefabDocument = needsRuntimeResolvedGraph || !artifact.graph.overrides.empty();
-    Serialize::PrefabDocument document;
-    std::shared_ptr<const Serialize::ObjectGraphDocument> runtimeResolvedGraph;
+    PrefabDocument document;
+    std::shared_ptr<const ObjectGraphDocument> runtimeResolvedGraph;
     uint64_t runtimeResolvedGraphCopyCount = 0u;
     uint64_t runtimeResolvedGraphCacheHitCount = 0u;
     {
-        NLS::Base::Profiling::PerformanceStageScope resolveScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+        NLS::Base::PerformanceStageScope resolveScope(
+            NLS::Base::PerformanceStageDomain::Prefab,
             "ResolveExternalReferences",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
+            NLS::Base::PerformanceStageThread::Main);
         RuntimeResolvedGraphStats runtimeResolvedGraphStats;
         if (needsRuntimeResolvedGraph)
         {
@@ -1680,14 +1592,14 @@ PrefabArtifactInstantiationResult InstantiatePrefabArtifact(
         if (runtimeResolvedGraphCopyCount > 0u)
             AddRuntimeResolvedGraphStatsCounters(resolveScope, runtimeResolvedGraphStats);
     }
-    std::shared_ptr<const Serialize::ObjectGraphInstantiator::PrefabInstantiatePlan> instantiatePlan;
+    std::shared_ptr<const ObjectGraphInstantiator::PrefabInstantiatePlan> instantiatePlan;
     {
-        NLS::Base::Profiling::PerformanceStageScope planScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+        NLS::Base::PerformanceStageScope planScope(
+            NLS::Base::PerformanceStageDomain::Prefab,
             "PrepareInstantiatePlan",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
+            NLS::Base::PerformanceStageThread::Main);
 
-        const Serialize::ObjectGraphDocument* planGraph = nullptr;
+        const ObjectGraphDocument* planGraph = nullptr;
         if (runtimeResolvedGraph)
         {
             if (runtimeResolvedGraph->overrides.empty())
@@ -1723,13 +1635,14 @@ PrefabArtifactInstantiationResult InstantiatePrefabArtifact(
                 instantiatePlan->assetReferenceBindingCandidateCount);
         }
     }
-    const auto instantiated = [&]()
+
+    auto instantiated = [&]()
     {
         if (runtimeResolvedGraph)
         {
             if (runtimeResolvedGraph->overrides.empty())
             {
-                return Serialize::ObjectGraphInstantiator::InstantiatePrefabGraph(
+                return ObjectGraphInstantiator::InstantiatePrefabGraph(
                     *runtimeResolvedGraph,
                     scene,
                     policy,
@@ -1737,66 +1650,67 @@ PrefabArtifactInstantiationResult InstantiatePrefabArtifact(
             }
 
             document.graph = *runtimeResolvedGraph;
-            return Serialize::ObjectGraphInstantiator::InstantiatePrefab(document, scene, policy);
+            return ObjectGraphInstantiator::InstantiatePrefab(document, scene, policy);
         }
 
         return needsPrefabDocument
-            ? Serialize::ObjectGraphInstantiator::InstantiatePrefab(document, scene, policy)
-            : Serialize::ObjectGraphInstantiator::InstantiatePrefabGraph(
+            ? ObjectGraphInstantiator::InstantiatePrefab(document, scene, policy)
+            : ObjectGraphInstantiator::InstantiatePrefabGraph(
                 artifact.graph,
                 scene,
                 policy,
                 instantiatePlan.get());
     }();
+
     for (const auto& diagnostic : instantiated.diagnostics.GetItems())
         result.diagnostics.Add(diagnostic);
     if (result.diagnostics.HasErrors())
         return result;
 
     result.root = instantiated.root;
-    result.sourceToInstance = instantiated.sourceToInstance;
-    result.sourceByInstanceObject = instantiated.sourceByInstanceObject;
+    result.sourceToInstance = std::move(instantiated.sourceToInstance);
+    result.sourceByInstanceObject = std::move(instantiated.sourceByInstanceObject);
 
     if (!result.root)
     {
         AddDiagnostic(
             result.diagnostics,
-            Serialize::SerializationDiagnosticCode::MissingObject,
-            Serialize::SerializationDiagnosticSeverity::Error,
+            SerializationDiagnosticCode::MissingObject,
+            SerializationDiagnosticSeverity::Error,
             "Prefab artifact could not be instantiated.");
     }
 
     return result;
 }
 
-Serialize::SerializationDiagnosticList ValidatePrefabBaseChains(
+SerializationDiagnosticList ValidatePrefabBaseChains(
     const std::vector<PrefabArtifact>& artifacts)
 {
-    Serialize::SerializationDiagnosticList diagnostics;
-    std::unordered_map<NLS::Core::Assets::AssetId, const PrefabArtifact*> artifactsById;
+    SerializationDiagnosticList diagnostics;
+    std::unordered_map<NLS::Core::AssetId, const PrefabArtifact*> artifactsById;
     for (const auto& artifact : artifacts)
     {
         if (artifact.assetId.IsValid())
             artifactsById.emplace(artifact.assetId, &artifact);
     }
 
-    std::unordered_set<NLS::Core::Assets::AssetId> visited;
+    std::unordered_set<NLS::Core::AssetId> visited;
     for (const auto& artifact : artifacts)
     {
-        std::unordered_set<NLS::Core::Assets::AssetId> visiting;
+        std::unordered_set<NLS::Core::AssetId> visiting;
         VisitBaseChain(artifact, artifactsById, visiting, visited, diagnostics);
     }
     return diagnostics;
 }
 
-std::vector<Serialize::PatchOperation> NormalizePrefabOverridePatches(
-    const std::vector<Serialize::PatchOperation>& patches)
+std::vector<PatchOperation> NormalizePrefabOverridePatches(
+    const std::vector<PatchOperation>& patches)
 {
-    std::unordered_map<std::string, Serialize::PatchOperation> latestByKey;
+    std::unordered_map<std::string, PatchOperation> latestByKey;
     for (const auto& patch : patches)
         latestByKey[PatchDedupeKey(patch)] = patch;
 
-    std::vector<Serialize::PatchOperation> normalized;
+    std::vector<PatchOperation> normalized;
     normalized.reserve(latestByKey.size());
     for (auto& entry : latestByKey)
         normalized.push_back(std::move(entry.second));
@@ -1806,10 +1720,10 @@ std::vector<Serialize::PatchOperation> NormalizePrefabOverridePatches(
 }
 
 PrefabOverridePatchKind ClassifyPrefabOverridePatch(
-    const Serialize::PatchOperation& patch,
+    const PatchOperation& patch,
     const bool /*includeDefaultOverrides*/)
 {
-    if (patch.type == Serialize::PatchOperationType::ReplaceProperty &&
+    if (patch.type == PatchOperationType::ReplaceProperty &&
         (patch.property.rfind("transform.", 0u) == 0u ||
             patch.property.rfind("layer", 0u) == 0u))
     {
@@ -1818,32 +1732,32 @@ PrefabOverridePatchKind ClassifyPrefabOverridePatch(
 
     switch (patch.type)
     {
-    case Serialize::PatchOperationType::ReplaceProperty:
+    case PatchOperationType::ReplaceProperty:
         return PrefabOverridePatchKind::Property;
-    case Serialize::PatchOperationType::InsertOwned:
+    case PatchOperationType::InsertOwned:
         return patch.property == "components"
             ? PrefabOverridePatchKind::AddedComponent
             : PrefabOverridePatchKind::AddedGameObject;
-    case Serialize::PatchOperationType::RemoveOwned:
+    case PatchOperationType::RemoveOwned:
         return patch.property == "components"
             ? PrefabOverridePatchKind::RemovedComponent
             : PrefabOverridePatchKind::RemovedGameObject;
-    case Serialize::PatchOperationType::MoveOwned:
+    case PatchOperationType::MoveOwned:
         return patch.property == "components"
             ? PrefabOverridePatchKind::ReorderedComponent
             : PrefabOverridePatchKind::ReorderedGameObject;
-    case Serialize::PatchOperationType::AddPrefabInstance:
+    case PatchOperationType::AddPrefabInstance:
         return PrefabOverridePatchKind::NestedPrefab;
-    case Serialize::PatchOperationType::RemoveObject:
+    case PatchOperationType::RemoveObject:
         return PrefabOverridePatchKind::RemovedObject;
     default:
         return PrefabOverridePatchKind::Unknown;
     }
 }
 
-std::optional<Serialize::PropertyValue> ReadPrefabPropertyValue(
+std::optional<PropertyValue> ReadPrefabPropertyValue(
     const PrefabArtifact& artifact,
-    const Serialize::ObjectId& object,
+    const ObjectId& object,
     const std::string& propertyPath)
 {
     const auto* record = FindObjectRecord(artifact.graph, object);
@@ -1859,10 +1773,10 @@ std::optional<Serialize::PropertyValue> ReadPrefabPropertyValue(
 
 PrefabPropertyModification BuildPrefabPropertyModification(
     const PrefabArtifact& artifact,
-    const Serialize::ObjectId& sourceObject,
-    const Serialize::ObjectId& instanceObject,
+    const ObjectId& sourceObject,
+    const ObjectId& instanceObject,
     std::string propertyPath,
-    Serialize::PatchOperation patch,
+    PatchOperation patch,
     std::string owningPrefabLayer,
     const bool includeDefaultOverrides)
 {
@@ -1876,7 +1790,7 @@ PrefabPropertyModification BuildPrefabPropertyModification(
         ClassifyPrefabOverridePatch(modification.patch, includeDefaultOverrides) ==
         PrefabOverridePatchKind::DefaultOverride;
 
-    if (modification.patch.type == Serialize::PatchOperationType::ReplaceProperty)
+    if (modification.patch.type == PatchOperationType::ReplaceProperty)
     {
         modification.baseValue = ReadPrefabPropertyValue(
             artifact,
@@ -1887,15 +1801,16 @@ PrefabPropertyModification BuildPrefabPropertyModification(
     return modification;
 }
 
-std::vector<NLS::Core::Assets::AssetId> ExtractNestedPrefabDependencies(
+std::vector<NLS::Core::AssetId> ExtractNestedPrefabDependencies(
     const PrefabArtifact& artifact)
 {
-    std::vector<NLS::Core::Assets::AssetId> dependencies;
-    for (const auto& object : artifact.graph.objects)
+    std::vector<NLS::Core::AssetId> dependencies;
+    artifact.graph.VisitAssetReferences([&](const ObjectIdentifier& reference, const ObjectRecord*,
+        std::string_view, std::string_view property)
     {
-        for (const auto& property : object.properties)
-            CollectNestedPrefabDependenciesFromValue(artifact, property.value, dependencies, property.name);
-    }
+        if (property == "nestedPrefab" || property == "basePrefab" || IsResolvedPrefabReference(artifact, reference))
+            dependencies.emplace_back(reference.guid);
+    });
 
     std::sort(dependencies.begin(), dependencies.end(), [](const auto& lhs, const auto& rhs)
     {
@@ -1905,21 +1820,21 @@ std::vector<NLS::Core::Assets::AssetId> ExtractNestedPrefabDependencies(
     return dependencies;
 }
 
-Serialize::SerializationDiagnosticList ValidateNestedPrefabDependencies(
+SerializationDiagnosticList ValidateNestedPrefabDependencies(
     const std::vector<PrefabArtifact>& artifacts)
 {
-    Serialize::SerializationDiagnosticList diagnostics;
-    std::unordered_map<NLS::Core::Assets::AssetId, const PrefabArtifact*> artifactsById;
+    SerializationDiagnosticList diagnostics;
+    std::unordered_map<NLS::Core::AssetId, const PrefabArtifact*> artifactsById;
     for (const auto& artifact : artifacts)
     {
         if (artifact.assetId.IsValid())
             artifactsById.emplace(artifact.assetId, &artifact);
     }
 
-    std::unordered_set<NLS::Core::Assets::AssetId> visited;
+    std::unordered_set<NLS::Core::AssetId> visited;
     for (const auto& artifact : artifacts)
     {
-        std::unordered_set<NLS::Core::Assets::AssetId> visiting;
+        std::unordered_set<NLS::Core::AssetId> visiting;
         VisitNestedPrefabDependencies(artifact, artifactsById, visiting, visited, diagnostics);
     }
     return diagnostics;

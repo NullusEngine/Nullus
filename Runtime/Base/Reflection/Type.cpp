@@ -11,6 +11,10 @@
 
 #include "Variant.h"
 #include "Enum.h"
+#include "Argument.h"
+
+#include <charconv>
+#include <utility>
 
 #include "Constructor.h"
 #include "Destructor.h"
@@ -25,7 +29,12 @@
 
 #include "Debug/Assertion.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <type_traits>
 
 namespace NLS::meta
 {
@@ -33,6 +42,14 @@ namespace NLS::meta
     {
         // make sure we always have a reference to the gDatabase
         #define gDatabase ReflectionDatabase::Instance( )
+
+        Json SerializeNumericEnum(const Enum& enumeration, const Variant& instance)
+        {
+            const auto bits = enumeration.GetBits(instance);
+            return enumeration.GetUnderlyingType().IsSigned()
+                ? Json(static_cast<int64_t>(bits))
+                : Json(bits);
+        }
 
         std::string NormalizeTypeLookupName(const char* name)
         {
@@ -147,7 +164,14 @@ namespace NLS::meta
 
         bool Type::operator<(const Type &rhs) const
         {
-            return m_id < rhs.m_id || (m_id == rhs.m_id && m_generation < rhs.m_generation);
+            // Ordering includes generation so it stays consistent with
+            // operator==: a handle from an unloaded module must not sort or
+            // compare equal to a type that later reused the same slot.
+            if (m_id != rhs.m_id)
+                return m_id < rhs.m_id;
+            if (m_isArray != rhs.m_isArray)
+                return static_cast<uint8_t>(m_isArray) < static_cast<uint8_t>(rhs.m_isArray);
+            return m_generation < rhs.m_generation;
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -175,7 +199,7 @@ namespace NLS::meta
 
         bool Type::operator==(const Type &rhs) const
         {
-            return m_id == rhs.m_id && m_isArray == rhs.m_isArray;
+            return m_id == rhs.m_id && m_isArray == rhs.m_isArray && m_generation == rhs.m_generation;
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -208,17 +232,17 @@ namespace NLS::meta
 
         ///////////////////////////////////////////////////////////////////////
 
-        Type::List Type::GetTypes(void)
+        const Type::List &Type::GetTypes(void)
         {
-            auto count = gDatabase.types.size( );
-
-            List types;
-
-            // skip the first one, as it's reserved for unknown
-            for (TypeID i = 1; i < count; ++i)
-                types.emplace_back( i );
-
-            return types;
+            // GetTypes() is also the first reflection call in several startup
+            // paths, so it must construct the database like Instance() does.
+            // Returning an empty list here would silently skip type-driven
+            // registries (asset types, script manifests) that run before the
+            // first NLS_TYPEOF.
+            auto *db = ReflectionDatabase::TryGet( );
+            if (db == nullptr)
+                db = &ReflectionDatabase::Instance( );
+            return db->GetLiveTypes( );
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -355,11 +379,40 @@ namespace NLS::meta
 
         ///////////////////////////////////////////////////////////////////////
 
+        unsigned Type::GetGeneration(void) const
+        {
+            return m_generation;
+        }
+
+        ///////////////////////////////////////////////////////////////////////
+
         bool Type::IsPrimitive(void) const
         {
             if (!IsValid( ))
                 return false;
             return gDatabase.types[ m_id ].isPrimitive;
+        }
+
+        ///////////////////////////////////////////////////////////////////////
+
+        std::uint32_t Type::GetSize(void) const
+        {
+            return IsValid( ) ? gDatabase.types[ m_id ].size : 0u;
+        }
+
+        bool Type::HasStringJsonCodec() const
+        {
+            return IsValid() && !m_isArray && gDatabase.types[m_id].readStringJson != nullptr;
+        }
+
+        bool Type::CanDeserializeScalarJson(const Json& value) const
+        {
+            if (!IsValid() || m_isArray) return false;
+            const auto& data = gDatabase.types[m_id];
+            const auto reader = data.readNumericJson ? data.readNumericJson : data.readStringJson;
+            if (!reader) return false;
+            try { (void)reader(value); return true; }
+            catch (const std::exception&) { return false; }
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -407,6 +460,20 @@ namespace NLS::meta
             return gDatabase.types[ m_id ].isClass;
         }
 
+        bool Type::IsObject(void) const
+        {
+            return IsValid() && !IsArray() && gDatabase.types[m_id].isObject;
+        }
+
+        ///////////////////////////////////////////////////////////////////////
+
+        TypeKind Type::GetKind(void) const
+        {
+            if (!IsValid( ))
+                return TypeKind::Unknown;
+            return gDatabase.types[ m_id ].kind;
+        }
+
         ///////////////////////////////////////////////////////////////////////
 
         bool Type::IsArray(void) const
@@ -416,17 +483,17 @@ namespace NLS::meta
 
         ///////////////////////////////////////////////////////////////////////
 
-        std::string Type::GetName(void) const
+        const std::string &Type::GetName(void) const
         {
             if (!IsValid( ))
                 return gDatabase.types[ InvalidTypeID ].name;
 
-            auto &name = gDatabase.types[ m_id ].name;
-
-            if (IsArray( ))
-                return "Array<" + name + ">";
-
-            return name;
+            // Array spelling is precomputed in ClassifyTypes. Building it here
+            // would allocate on every call, and the read path is lock-free after
+            // Freeze so it cannot lazily cache either.
+            return IsArray( )
+                ? gDatabase.types[ m_id ].arrayName
+                : gDatabase.types[ m_id ].name;
         }
 
         const MetaManager &Type::GetMeta(void) const
@@ -495,17 +562,255 @@ namespace NLS::meta
 
         ///////////////////////////////////////////////////////////////////////
 
-        bool Type::DerivesFrom(const Type &other) const
+        bool Type::TryParseScalar(const std::string_view text, Variant &value) const
         {
-            if (!IsValid( ) || !other.IsValid( ))
+            switch (GetKind( ))
+            {
+            case TypeKind::Enum:
+                value = GetEnum( ).GetValue( std::string( text ) );
+                return value.IsValid( );
+            case TypeKind::Bool:
+                if (text == "true" || text == "1")
+                    value = Variant( true );
+                else if (text == "false" || text == "0")
+                    value = Variant( false );
+                else
+                    return false;
+                return true;
+            case TypeKind::String:
+                value = Variant( std::string( text ) );
+                return true;
+            case TypeKind::Float:
+                if (GetSize( ) == 4u)
+                {
+                    float parsed = 0.0f;
+                    const auto result = std::from_chars( text.data( ), text.data( ) + text.size( ), parsed );
+                    if (result.ec != std::errc( ) || result.ptr != text.data( ) + text.size( ))
+                        return false;
+                    value = Variant( parsed );
+                    return true;
+                }
+                if (GetSize( ) == 8u)
+                {
+                    double parsed = 0.0;
+                    const auto result = std::from_chars( text.data( ), text.data( ) + text.size( ), parsed );
+                    if (result.ec != std::errc( ) || result.ptr != text.data( ) + text.size( ))
+                        return false;
+                    value = Variant( parsed );
+                    return true;
+                }
                 return false;
-
-            auto &baseClasses = gDatabase.types[ m_id ].baseClasses;
-
-            return baseClasses.find( other ) != baseClasses.end( );
+            case TypeKind::SignedInteger:
+            {
+                int64_t parsed = 0;
+                const auto result = std::from_chars( text.data( ), text.data( ) + text.size( ), parsed );
+                if (result.ec != std::errc( ) || result.ptr != text.data( ) + text.size( ))
+                    return false;
+                switch (GetSize( ))
+                {
+                case 1u:
+                    if (!std::in_range<int8_t>( parsed ))
+                        return false;
+                    value = Variant( static_cast<int8_t>( parsed ) );
+                    return true;
+                case 2u:
+                    if (!std::in_range<int16_t>( parsed ))
+                        return false;
+                    value = Variant( static_cast<int16_t>( parsed ) );
+                    return true;
+                case 4u:
+                    if (!std::in_range<int32_t>( parsed ))
+                        return false;
+                    value = Variant( static_cast<int32_t>( parsed ) );
+                    return true;
+                case 8u:
+                    value = Variant( parsed );
+                    return true;
+                default:
+                    return false;
+                }
+            }
+            case TypeKind::UnsignedInteger:
+            {
+                uint64_t parsed = 0u;
+                const auto result = std::from_chars( text.data( ), text.data( ) + text.size( ), parsed );
+                if (result.ec != std::errc( ) || result.ptr != text.data( ) + text.size( ))
+                    return false;
+                switch (GetSize( ))
+                {
+                case 1u:
+                    if (!std::in_range<uint8_t>( parsed ))
+                        return false;
+                    value = Variant( static_cast<uint8_t>( parsed ) );
+                    return true;
+                case 2u:
+                    if (!std::in_range<uint16_t>( parsed ))
+                        return false;
+                    value = Variant( static_cast<uint16_t>( parsed ) );
+                    return true;
+                case 4u:
+                    if (!std::in_range<uint32_t>( parsed ))
+                        return false;
+                    value = Variant( static_cast<uint32_t>( parsed ) );
+                    return true;
+                case 8u:
+                    value = Variant( parsed );
+                    return true;
+                default:
+                    return false;
+                }
+            }
+            default:
+                return false;
+            }
         }
 
         ///////////////////////////////////////////////////////////////////////
+
+        std::string Type::FormatScalar(const Variant &value) const
+        {
+            if (!IsValid( ) || !value.IsValid( ) || value.GetType( ) != *this)
+                return {};
+
+            switch (GetKind( ))
+            {
+            case TypeKind::Bool:
+                return value.GetValue<bool>( ) ? "true" : "false";
+            case TypeKind::String:
+                return value.GetValue<std::string>( );
+            case TypeKind::Enum:
+                return GetEnum( ).GetKey( Argument( value ) );
+            case TypeKind::Float:
+            {
+                char buffer[64] { };
+                if (GetSize( ) == 4u)
+                {
+                    const auto result = std::to_chars( buffer, buffer + sizeof( buffer ), value.GetValue<float>( ) );
+                    return std::string( buffer, result.ptr );
+                }
+                if (GetSize( ) == 8u)
+                {
+                    const auto result = std::to_chars( buffer, buffer + sizeof( buffer ), value.GetValue<double>( ) );
+                    return std::string( buffer, result.ptr );
+                }
+                return {};
+            }
+            case TypeKind::SignedInteger:
+                switch (GetSize( ))
+                {
+                case 1u: return std::to_string( value.GetValue<int8_t>( ) );
+                case 2u: return std::to_string( value.GetValue<int16_t>( ) );
+                case 4u: return std::to_string( value.GetValue<int32_t>( ) );
+                case 8u: return std::to_string( value.GetValue<int64_t>( ) );
+                default: return {};
+                }
+            case TypeKind::UnsignedInteger:
+                switch (GetSize( ))
+                {
+                case 1u: return std::to_string( value.GetValue<uint8_t>( ) );
+                case 2u: return std::to_string( value.GetValue<uint16_t>( ) );
+                case 4u: return std::to_string( value.GetValue<uint32_t>( ) );
+                case 8u: return std::to_string( value.GetValue<uint64_t>( ) );
+                default: return {};
+                }
+            default:
+                return {};
+            }
+        }
+
+        ///////////////////////////////////////////////////////////////////////
+
+        namespace
+        {
+            // Builds the transitive ancestor list once per type: breadth-first
+            // over the declared base edges plus the ReflectionBase fallback
+            // edge. The list excludes the type itself and is cached on its
+            // TypeData, so repeated ancestry queries never allocate.
+            const std::vector<Type> &AncestorsOf(const Type &type)
+            {
+                auto &data = gDatabase.types[ type.GetID( ) ];
+                if (data.allBasesBuilt)
+                    return data.allBases;
+
+                std::vector<Type> result;
+                std::vector<Type> visited { type };
+                std::vector<Type> frontier { type };
+                for (size_t index = 0; index < frontier.size( ); ++index)
+                {
+                    for (const auto &base : frontier[ index ].GetBaseClasses( ))
+                    {
+                        if (std::find( visited.begin( ), visited.end( ), base ) != visited.end( ))
+                            continue;
+                        visited.push_back( base );
+                        result.push_back( base );
+                        frontier.push_back( base );
+                    }
+
+                    const auto reflectedBase = frontier[ index ].GetReflectedBaseType( );
+                    if (reflectedBase.IsValid( ) &&
+                        std::find( visited.begin( ), visited.end( ), reflectedBase ) == visited.end( ))
+                    {
+                        visited.push_back( reflectedBase );
+                        result.push_back( reflectedBase );
+                        frontier.push_back( reflectedBase );
+                    }
+                }
+
+                data.allBases = std::move( result );
+                data.allBasesBuilt = true;
+                return data.allBases;
+            }
+        }
+
+        bool Type::DerivesFrom(const Type &other) const
+        {
+            if (!IsValid( ) || !other.IsValid( ) || *this == other)
+                return false;
+
+            const auto &ancestors = AncestorsOf( *this );
+            return std::find( ancestors.begin( ), ancestors.end( ), other ) != ancestors.end( );
+        }
+
+        ///////////////////////////////////////////////////////////////////////
+
+        Type Type::GetReflectedBaseType(void) const
+        {
+            if (!IsValid( ))
+                return Type( );
+
+            const auto reflectedBaseKey = GetReflectedBaseKey( );
+            if (reflectedBaseKey == InvalidTypeKey)
+                return Type( );
+
+            const auto reflectedBaseId = gDatabase.FindType( reflectedBaseKey );
+            return reflectedBaseId == InvalidTypeID ? Type( ) : Type( reflectedBaseId );
+        }
+
+        ///////////////////////////////////////////////////////////////////////
+
+        bool Type::IsA(const Type &other) const
+        {
+            return *this == other || DerivesFrom( other );
+        }
+
+        ///////////////////////////////////////////////////////////////////////
+
+        TypeKey Type::GetReflectedBaseKey() const
+        {
+            return IsValid() ? gDatabase.types[m_id].reflectedBaseKey : InvalidTypeKey;
+        }
+
+        const void* Type::CastToReflectedBase(const Variant& value, const TypeKey base) const
+        {
+            if (!IsValid() || IsArray() || value.GetType() != *this)
+                return nullptr;
+
+            const auto& data = gDatabase.types[m_id];
+            if (data.reflectedBaseKey != base || !data.castToReflectedBase)
+                return nullptr;
+            const auto* object = value.m_base->GetObjectPointer();
+            return data.castToReflectedBase(object ? static_cast<const void*>(object) : value.getPtr(), object != nullptr);
+        }
 
         const Type::Set &Type::GetBaseClasses(void) const
         {
@@ -521,6 +826,72 @@ namespace NLS::meta
             if (!IsValid( ))
                 return gDatabase.types[ InvalidTypeID ].derivedClasses;
             return gDatabase.types[ m_id ].derivedClasses;
+        }
+
+        ///////////////////////////////////////////////////////////////////////
+
+        std::vector<Type> Type::GetBaseTypes(const bool transitive) const
+        {
+            if (!IsValid( ))
+                return {};
+
+            if (transitive)
+                return AncestorsOf( *this );
+
+            // Direct edges only: the declared bases plus the ReflectionBase
+            // fallback, which is an inheritance edge even without a C++ base.
+            std::vector<Type> result;
+            for (const auto &base : GetBaseClasses( ))
+                result.push_back( base );
+
+            const auto reflectedBase = GetReflectedBaseType( );
+            if (reflectedBase.IsValid( ) &&
+                std::find( result.begin( ), result.end( ), reflectedBase ) == result.end( ))
+            {
+                result.push_back( reflectedBase );
+            }
+            return result;
+        }
+
+        ///////////////////////////////////////////////////////////////////////
+
+        std::vector<Type> Type::GetDerivedTypes(const bool transitive) const
+        {
+            std::vector<Type> result;
+            if (!IsValid( ))
+                return result;
+
+            std::vector<Type> visited { *this };
+            std::vector<Type> frontier { *this };
+            const auto push = [&](const Type &derived)
+            {
+                if (!derived.IsValid( ) ||
+                    std::find( visited.begin( ), visited.end( ), derived ) != visited.end( ))
+                    return false;
+                visited.push_back( derived );
+                result.push_back( derived );
+                return true;
+            };
+
+            for (size_t index = 0; index < frontier.size( ); ++index)
+            {
+                for (const auto &derived : frontier[ index ].GetDerivedClasses( ))
+                    if (push( derived ) && transitive)
+                        frontier.push_back( derived );
+
+                // Children that declare this type through ReflectionBase have
+                // no C++ base edge, so the reverse index supplies them.
+                if (const auto *reflected = gDatabase.FindReflectedDerived( frontier[ index ].GetKey( ) ))
+                {
+                    for (const TypeID id : *reflected)
+                    {
+                        const Type derived( id );
+                        if (push( derived ) && transitive)
+                            frontier.push_back( derived );
+                    }
+                }
+            }
+            return result;
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -642,24 +1013,25 @@ namespace NLS::meta
 
         ///////////////////////////////////////////////////////////////////////
 
-        std::vector<Function> Type::GetStaticMethods(void) const
+        const std::vector<Function> &Type::GetStaticMethods(void) const
         {
+            static const std::vector<Function> empty;
             if (!IsValid( ))
-                return {};
+                return empty;
 
-            std::vector<Function> methods;
-
-            auto &handle = gDatabase.types[ m_id ].staticMethods;
-
-            for (auto &overload : handle)
+            auto &data = gDatabase.types[ m_id ];
+            if (!data.allStaticMethodsBuilt)
             {
-                for (auto &method : overload.second)
+                std::vector<Function> methods;
+                for (auto &overload : data.staticMethods)
                 {
-                    methods.emplace_back( method.second );
+                    for (auto &method : overload.second)
+                        methods.emplace_back( method.second );
                 }
+                data.allStaticMethods = std::move( methods );
+                data.allStaticMethodsBuilt = true;
             }
-
-            return methods;
+            return data.allStaticMethods;
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -690,9 +1062,77 @@ namespace NLS::meta
             if (!IsValid( ))
                 return gDatabase.types[ InvalidTypeID ].fields;
 
-            // @@@TODO: recursively get base class fields
-
             return gDatabase.types[ m_id ].fields;
+        }
+
+        ///////////////////////////////////////////////////////////////////////
+
+        namespace
+        {
+            // Collects the fields of `type`, then those of its base classes, with
+            // base classes preceding the derived ones. Order matters: a schema or a
+            // browse tree that lists fields should see them the way an instance
+            // lays them out, and a derived field that shadows a base field has to
+            // appear after the one it shadows.
+            void CollectFieldsWithBases(const Type& type, std::vector<Field>& out,
+                                        std::vector<Type>& visited)
+            {
+                if (!type.IsValid( ))
+                    return;
+                for (const auto& base : type.GetBaseClasses( ))
+                {
+                    if (std::find(visited.begin( ), visited.end( ), base) != visited.end( ))
+                        continue;
+                    visited.push_back(base);
+                    CollectFieldsWithBases(base, out, visited);
+                }
+
+                // `ReflectionBase` is the generated cast/ownership boundary
+                // used by reflected wrappers such as BuiltinAsset<T>. A type
+                // with no own fields may have no generated C++ base edge, even
+                // though TypeInfo still records that reflected base. Include
+                // that boundary as a fallback so empty derived assets inherit
+                // the common fields (for example Asset::name) as well.
+                const auto reflectedBaseKey = type.GetReflectedBaseKey( );
+                if (reflectedBaseKey != InvalidTypeKey)
+                {
+                    const auto reflectedBaseId = gDatabase.FindType(reflectedBaseKey);
+                    const Type reflectedBase(reflectedBaseId);
+                    if (reflectedBase.IsValid( ) &&
+                        std::find(visited.begin( ), visited.end( ), reflectedBase) == visited.end( ))
+                    {
+                        visited.push_back(reflectedBase);
+                        CollectFieldsWithBases(reflectedBase, out, visited);
+                    }
+                }
+                const auto& own = type.GetFields( );
+                // push_back rather than insert: Field deletes its copy assignment
+                // (inherited from MetaContainer), so a range insert is ill-formed
+                // even though copy construction is fine.
+                for (const auto& field : own)
+                    out.push_back(field);
+            }
+        }
+
+        const std::vector<Field> &Type::GetAllFields(void) const
+        {
+            static const std::vector<Field> empty;
+            if (!IsValid( ))
+                return empty;
+
+            auto &data = gDatabase.types[ m_id ];
+            if (!data.allFieldsBuilt)
+            {
+                // Seed the visited set with this type so a malformed base graph
+                // cannot fold the type back into its own ancestor walk.
+                std::vector<Field> fields;
+                std::vector<Type> visited;
+                visited.push_back( *this );
+                CollectFieldsWithBases( *this, fields, visited );
+                data.allFields = std::move( fields );
+                data.allFieldsBuilt = true;
+            }
+            return data.allFields;
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -724,7 +1164,7 @@ namespace NLS::meta
 
         ///////////////////////////////////////////////////////////////////////
 
-        Json Type::SerializeJson(const Variant &instance, bool invokeHook) const
+        Json Type::SerializeJson(const Variant& instance, bool invokeHook, bool (*includeField)(const Field&)) const
         {
             NLS_ASSERT(
                 *this == instance.GetType( ),
@@ -745,31 +1185,24 @@ namespace NLS::meta
                 {
                     auto value = wrapper.GetValue( i );
 
-                    array.emplace_back( 
-                        value.GetType( ).SerializeJson( value, invokeHook ) 
-                    );
+                    array.emplace_back(value.GetType().SerializeJson(value, invokeHook, includeField));
                 }
 
                 return array;
             }
 
-            if (*this == NLS_TYPEOF( bool ))
-            {
-                return { instance.ToBool( ) };
-            }
+            if (const auto writer = gDatabase.types[m_id].writeStringJson)
+                return writer(instance);
+
+            if (const auto writer = gDatabase.types[m_id].writeNumericJson)
+                return writer(instance);
 
             auto &meta = GetMeta( );
             auto isEnum = IsEnum( );
 
             // number, or non-associative enum
-            if (IsPrimitive( ) || meta.GetProperty<SerializeAsNumber>( ))
-            {
-                if (IsFloatingPoint( ) || !IsSigned( ))
-                    return { instance.ToDouble( ) };
- 
-                return { instance.ToInt( ) };
-            }
-
+            if (isEnum && meta.HasTag("SerializeAsNumber"))
+                return SerializeNumericEnum(GetEnum(), instance);
             // associative enum value
             if (isEnum)
             {
@@ -783,13 +1216,16 @@ namespace NLS::meta
             
             Json::object object { };
 
-            auto &fields = gDatabase.types[ m_id ].fields;
+            const auto inheritedFields = GetReflectedBaseKey() == InvalidTypeKey
+                ? std::vector<Field>{} : GetAllFields();
+            const auto& fields = inheritedFields.empty() ? gDatabase.types[m_id].fields : inheritedFields;
 
             for (auto &field : fields)
             {
-                auto value = field.GetValue( instance );
-
-                auto json = value.SerializeJson( );
+                if (includeField && !includeField(field))
+                    continue;
+                auto value = field.GetValue(instance);
+                auto json = value.GetType().SerializeJson(value, true, includeField);
 
                 value.m_base->OnSerialize( const_cast<Json::object&>( json.object_items( ) ) );
 
@@ -833,23 +1269,18 @@ namespace NLS::meta
                 return array;
             }
 
-            if (*this == NLS_TYPEOF( bool ))
-            {
-                return { instance.ToBool( ) };
-            }
+            if (const auto writer = gDatabase.types[m_id].writeStringJson)
+                return writer(instance);
+
+            if (const auto writer = gDatabase.types[m_id].writeNumericJson)
+                return writer(instance);
 
             auto &meta = GetMeta( );
             auto isEnum = IsEnum( );
 
             // number, or non-associative enum
-            if (IsPrimitive( ) || meta.GetProperty<SerializeAsNumber>( ))
-            {
-                if (IsFloatingPoint( ) || !IsSigned( ))
-                    return { instance.ToDouble( ) };
- 
-                return { instance.ToInt( ) };
-            }
-
+            if (isEnum && meta.HasTag("SerializeAsNumber"))
+                return SerializeNumericEnum(GetEnum(), instance);
             // associative enum value
             if (isEnum)
             {
@@ -863,7 +1294,9 @@ namespace NLS::meta
             
             Json::object object { };
 
-            auto &fields = gDatabase.types[ m_id ].fields;
+            const auto inheritedFields = GetReflectedBaseKey() == InvalidTypeKey
+                ? std::vector<Field>{} : GetAllFields();
+            const auto& fields = inheritedFields.empty() ? gDatabase.types[m_id].fields : inheritedFields;
 
             for (auto &field : fields)
             {
@@ -927,25 +1360,24 @@ namespace NLS::meta
 
                 return instance;
             }
-            // we have to handle all primitive types explicitly
+            else if (const auto reader = gDatabase.types[m_id].readStringJson)
+            {
+                return reader(value);
+            }
+            // The native type's registration owns its checked conversion.
             else if (IsPrimitive( ))
             {
-                if (*this == NLS_TYPEOF( int ))
-                    return { value.int_value( ) };
-                else if (*this == NLS_TYPEOF( unsigned int ))
-                    return { static_cast<unsigned int>( value.number_value( ) ) };
-                else if (*this == NLS_TYPEOF( bool ))
-                    return { value.bool_value( ) };
-                else if (*this == NLS_TYPEOF( float ))
-                    return { static_cast<float>( value.number_value( ) ) };
-                else if (*this == NLS_TYPEOF( double ))
-                    return { value.number_value( ) };
+                const auto reader = gDatabase.types[m_id].readNumericJson;
+                if (!reader) throw std::invalid_argument("Reflected numeric type has no JSON conversion.");
+                return reader(value);
             }
             else if (IsEnum( ))
             {
                 // number literal
-                if (value.is_number( ))
-                    return { value.int_value( ) };
+                if (value.native().is_number_unsigned())
+                    return GetEnum().FromBits(value.native().get<uint64_t>());
+                if (value.native().is_number_integer())
+                    return GetEnum().FromBits(static_cast<uint64_t>(value.native().get<int64_t>()));
 
                 // associative value
                 auto enumValue = GetEnum( ).GetValue( value.string_value( ) );
@@ -974,7 +1406,18 @@ namespace NLS::meta
 
     void Type::DeserializeJson(Variant &instance, const Json &value) const
     {
-        auto &fields = gDatabase.types[ m_id ].fields;
+	    if (IsArray() || IsPrimitive() || IsEnum() || HasStringJsonCodec() || *this == NLS_TYPEOF(std::string))
+	    {
+	        auto decoded = DeserializeJson(value);
+	        if (!instance.AssignFrom(decoded))
+	            throw std::invalid_argument("Cannot assign decoded value to reflected type '" + GetName() + "'.");
+	        return;
+	    }
+
+        const auto inheritedFields = GetReflectedBaseKey() == InvalidTypeKey
+            ? std::vector<Field>{} : GetAllFields();
+        const auto& fields = inheritedFields.empty() ? gDatabase.types[m_id].fields : inheritedFields;
+        const auto& serializedFields = value.object_items();
 
             for (auto &field : fields)
             {
@@ -986,10 +1429,16 @@ namespace NLS::meta
                     GetName( ).c_str( )
                 );
 
-                const auto fieldData = value[ field.GetName( ) ];
-
-                if (!fieldData.is_null( ))
+                auto sourceField = serializedFields.find(field.GetName());
+                if (sourceField == serializedFields.end())
                 {
+                    if (const auto* previousName = field.GetMeta().GetProperty<FormerlySerializedAs>())
+                        sourceField = serializedFields.find(previousName->name);
+                }
+
+                if (sourceField != serializedFields.end() && !sourceField->second.is_null())
+                {
+                    const auto& fieldData = sourceField->second;
                     auto fieldValue = fieldType.DeserializeJson( fieldData );
 
                     fieldValue.m_base->OnDeserialize( fieldData );

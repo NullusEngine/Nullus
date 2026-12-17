@@ -1,4 +1,5 @@
 #include "ScriptRuntimeSetup.h"
+#include "Core/Filesystem/FileSystem.h"
 
 #include "CoreClrScriptBackend.h"
 #include "Gen/MetaGenerated.h"
@@ -14,6 +15,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "Core/Filesystem/FileSystemQuery.h"
 
 namespace NLS::Scripting
 {
@@ -53,7 +55,7 @@ std::vector<std::filesystem::path> SearchRoots(const std::filesystem::path& proj
         const auto normalized = std::filesystem::weakly_canonical(projectRoot, error);
         roots.push_back(error ? projectRoot.lexically_normal() : normalized);
     }
-    appendAncestors(NLS::Platform::Process::ResolveInstallResourceRoots().installRoot);
+    appendAncestors(NLS::Platform::ResolveInstallResourceRoots().installRoot);
     appendAncestors(projectRoot);
     appendAncestors(std::filesystem::current_path());
     return roots;
@@ -67,11 +69,12 @@ std::filesystem::path FirstExisting(
     {
         if (candidate.empty())
             continue;
-        std::error_code error;
-        const bool exists = directory
-            ? std::filesystem::is_directory(candidate, error)
-            : std::filesystem::is_regular_file(candidate, error);
-        if (exists && !error)
+        // `exists && !error` is what `.value` already says: a failed query is false too. The ternary now returns
+        // the typed result, so the reason survives instead of being collapsed into a bare bool.
+        const NLS::Core::StatusResult exists = directory
+            ? NLS::Core::FilesystemQuery::IsDirectory(candidate)
+            : NLS::Core::FilesystemQuery::IsRegularFile(candidate);
+        if (exists.value)
             return candidate;
     }
     return {};
@@ -210,9 +213,10 @@ void ResolveManagedArtifacts(
             if (hash.empty())
                 continue;
             const auto assembly = directory / (std::string(prefix) + hash + ".dll");
-            if (!std::filesystem::is_regular_file(assembly, error))
+            // `error` belongs to the directory ITERATOR that produced this entry, and the line above already
+            // established it is clear; the query keeps its own reason.
+            if (!NLS::Core::FilesystemQuery::IsRegularFile(assembly).value)
             {
-                error.clear();
                 continue;
             }
             const auto time = entry.last_write_time(error);
@@ -237,7 +241,7 @@ void ResolveManagedArtifacts(
         const auto assembly = directory / "GameScripts.dll";
         std::error_code error;
         if (std::filesystem::is_regular_file(runtimeConfig, error) && !error &&
-            std::filesystem::is_regular_file(assembly, error) && !error)
+            NLS::Core::FilesystemQuery::IsRegularFile(assembly).value)
             return {runtimeConfig, assembly};
         return {};
     };
@@ -270,7 +274,7 @@ void ResolveManagedArtifacts(
         -> std::pair<std::filesystem::path, std::filesystem::path>
     {
         auto pair = findHashedPair(directory);
-        if (pair.first.empty() || std::filesystem::is_regular_file(directory / "Nullus.Managed.dll"))
+        if (pair.first.empty() || NLS::Core::FilesystemQuery::IsRegularFile(directory / "Nullus.Managed.dll").value)
             return pair;
 
         // Older Editor builds promoted only GameScripts.<hash>.* and left the
@@ -282,27 +286,24 @@ void ResolveManagedArtifacts(
         const auto stagedRuntimeConfig = findArtifact(staging, ".runtimeconfig.json");
         if (!stagedAssembly.empty()
             && !stagedRuntimeConfig.empty()
-            && std::filesystem::is_regular_file(staging / "Nullus.Managed.dll"))
+            && NLS::Core::FilesystemQuery::IsRegularFile(staging / "Nullus.Managed.dll").value)
         {
             bool repaired = true;
             for (const auto* artifact : {"Nullus.Managed.dll", "Nullus.Managed.pdb", "Nullus.Managed.deps.json"})
             {
                 const auto source = staging / artifact;
-                if (!std::filesystem::is_regular_file(source))
+                if (!NLS::Core::FilesystemQuery::IsRegularFile(source).value)
                     continue;
-                std::error_code copyError;
-                if (!std::filesystem::copy_file(
-                        source,
-                        directory / artifact,
-                        std::filesystem::copy_options::overwrite_existing,
-                        copyError)
-                    && !std::filesystem::is_regular_file(directory / artifact))
+                // Two-part condition preserved: the copy failed AND the destination is still not a regular file.
+                if (!NLS::Core::GetFileSystem().Copy(source.string(), (directory / artifact).string(),
+                        NLS::Core::CopyOverwritePolicy::kOverwrite, nullptr)
+                    && !NLS::Core::FilesystemQuery::IsRegularFile(directory / artifact).value)
                 {
                     repaired = false;
                     break;
                 }
             }
-            if (repaired && std::filesystem::is_regular_file(directory / "Nullus.Managed.dll"))
+            if (repaired && NLS::Core::FilesystemQuery::IsRegularFile(directory / "Nullus.Managed.dll").value)
                 return pair;
             // A locked or read-only cache can still be opened through staging;
             // this is a compatibility fallback for older project directories.

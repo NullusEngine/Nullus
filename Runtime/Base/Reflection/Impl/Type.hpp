@@ -49,6 +49,14 @@ namespace NLS::meta
         return DerivesFrom( NLS_TYPEOF( T ) );
     }
 
+        ///////////////////////////////////////////////////////////////////////
+
+    template<typename T>
+    bool Type::IsA(void) const
+    {
+        return IsA( NLS_TYPEOF( T ) );
+    }
+
     template<typename ClassType>
     Json Type::SerializeJson(const ClassType &instance, bool invokeHook)
     {

@@ -1,7 +1,7 @@
 #include "Properties/PropertyDrawerRegistry.h"
 #include <stdexcept>
 
-namespace NLS::Editor::Properties
+namespace NLS::Editor
 {
 PropertyDrawerRegistry& PropertyDrawerRegistry::Get()
 {
@@ -37,4 +37,4 @@ DrawerRegistrationToken PropertyDrawerRegistry::Register(PropertyDrawerRegistrat
     };
     return Register(std::move(registration));
 }
-} // namespace NLS::Editor::Properties
+} // namespace NLS::Editor

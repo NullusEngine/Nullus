@@ -11,8 +11,8 @@ struct Resources
 {
     std::shared_ptr<const Animation::Skeleton> skeleton;
     std::map<std::string,std::shared_ptr<const Animation::Clip>> clips;
-    std::map<std::string,Animation::BlendSpaceAsset> blendSpaces;
-    std::map<std::string,Animation::BoneMaskAsset> masks;
+    std::map<std::string,std::shared_ptr<const Animation::BlendSpaceAsset>> blendSpaces;
+    std::map<std::string,std::shared_ptr<const Animation::BoneMaskAsset>> masks;
 };
 struct CompileResult
 {
@@ -33,5 +33,5 @@ NLS_ANIMATION_COMPILER_API bool Deserialize(std::string_view source,Animation::B
 NLS_ANIMATION_COMPILER_API bool Deserialize(std::string_view source,Animation::ClipAsset& asset,std::string& error);
 NLS_ANIMATION_COMPILER_API std::vector<uint8_t> SerializeProgram(const Animation::AnimationProgram& program);
 NLS_ANIMATION_COMPILER_API std::shared_ptr<const Animation::AnimationProgram> DeserializeProgram(std::span<const uint8_t> bytes,std::string& error);
-NLS_ANIMATION_COMPILER_API Animation::GraphAsset CreateGraph(std::string name="Animation Graph");
+NLS_ANIMATION_COMPILER_API std::unique_ptr<Animation::GraphAsset> CreateGraph(std::string name="Animation Graph");
 }

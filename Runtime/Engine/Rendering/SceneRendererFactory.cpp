@@ -6,14 +6,14 @@
 
 #include "Components/MeshRenderer.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 std::vector<SceneRendererMaterialArtifactBinding> ResolveSceneRendererMaterialBindings(
-    const NLS::Engine::Assets::PrefabArtifact& prefab,
-    const NLS::Engine::Assets::RuntimeAssetDatabase& runtimeAssets)
+    const NLS::Engine::PrefabArtifact& prefab,
+    const NLS::Engine::RuntimeAssetDatabase& runtimeAssets)
 {
     const auto meshRendererTypeName =
-        NLS_TYPEOF(NLS::Engine::Components::MeshRenderer).GetName();
+        NLS_TYPEOF(NLS::Engine::MeshRenderer).GetName();
 
     std::vector<SceneRendererMaterialArtifactBinding> bindings;
     for (const auto& object : prefab.graph.objects)
@@ -24,12 +24,12 @@ std::vector<SceneRendererMaterialArtifactBinding> ResolveSceneRendererMaterialBi
         const auto materials = std::find_if(
             object.properties.begin(),
             object.properties.end(),
-            [](const NLS::Engine::Serialize::PropertyRecord& property)
+            [](const NLS::Engine::PropertyRecord& property)
             {
                 return property.name == "materials";
             });
         if (materials == object.properties.end() ||
-            materials->value.GetKind() != NLS::Engine::Serialize::PropertyValue::Kind::Array)
+            materials->value.GetKind() != NLS::Engine::PropertyValue::Kind::Array)
         {
             continue;
         }
@@ -41,21 +41,21 @@ std::vector<SceneRendererMaterialArtifactBinding> ResolveSceneRendererMaterialBi
             binding.rendererDebugName = object.debugName;
             binding.slotIndex = slotIndex++;
 
-            if (value.GetKind() == NLS::Engine::Serialize::PropertyValue::Kind::ObjectReference)
+            if (value.GetKind() == NLS::Engine::PropertyValue::Kind::ObjectReference)
             {
                 const auto& asset = value.GetObjectReference();
                 if (!asset.guid.IsValid())
                     continue;
 
                 binding.reference = {
-                    NLS::Core::Assets::AssetId(asset.guid),
+                    NLS::Core::AssetId(asset.guid),
                     asset.filePath
                 };
             }
 
             if (const auto* entry = runtimeAssets.Resolve(binding.reference))
             {
-                binding.resolved = entry->artifactType == NLS::Core::Assets::ArtifactType::Material;
+                binding.resolved = entry->artifactType == NLS::Core::ArtifactType::Material;
                 binding.artifactType = entry->artifactType;
                 binding.loaderId = entry->loaderId;
                 binding.artifactPath = entry->artifactPath;

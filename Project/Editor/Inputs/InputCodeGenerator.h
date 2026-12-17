@@ -2,7 +2,7 @@
 #include <Input/InputAction.h>
 #include <filesystem>
 
-namespace NLS::Editor::Inputs
+namespace NLS::Editor
 {
 // Editor/build adapter only. Generated wrappers resolve the host's InputUser;
 // they do not create a second input runtime or embed mutable action state.

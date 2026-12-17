@@ -15,9 +15,10 @@ uint32_t FindState(const StateMachine& machine,uint64_t id)
 }
 std::vector<BlendWeight> CalculateBlendWeights(const BlendSpace& b,float x,float y)
 {
-    const auto& samples=b.source.samples;if(samples.empty())return {};
+    if(!b.source)return {};
+    const auto& samples=b.source->samples;if(samples.empty())return {};
     if(samples.size()==1)return {{0,1}};
-    if(b.source.dimensions==1)
+    if(b.source->dimensions==1)
     {
         std::vector<uint32_t> order(samples.size());for(uint32_t i=0;i<order.size();++i)order[i]=i;
         std::sort(order.begin(),order.end(),[&](auto a,auto c){return samples[a].x<samples[c].x;});

@@ -8,14 +8,14 @@ The editor is both a consumer and a stress test of the UI system. This page cove
 
 Prerequisites: an editor built with `NLS_ENABLE_GAME_UI=ON` and an open, saved, runnable scene.
 
-1. Right-click in a project directory in the Asset Browser, choose `Create > UI Document`, and name it `HUD`. The editor creates a `.ui` file and opens UI Designer. Double-click the file to reopen it, or find the panel under `Window > UI Designer`.
-2. Search or click a control in the Palette to create it as a child of the selected element. You can also drag a control onto the canvas to create and position it at the drop point.
-3. Drag an element on the canvas to change its `offsetMin`, and drag any of the eight handles to resize. Grid snapping and alignment guides are toggled in the toolbar. When the parent uses `Stack`, `Flex` or `Grid`, position is owned by the layout and the handles report that direct manipulation is unavailable.
-4. The Inspector edits the full layout record (anchors, pivot, offsets, size, min/max size, margin, padding, spacing, aspect ratio, flexGrow, grid columns, clipping), style (background/text color, opacity, visible/enabled/interactive) and content (text, password, font size). Fields are driven by an editor-side reflected view model, so they share the scene Inspector's property widgets and metadata; mixed fields across a multi-selection show `—` and edits apply to every selected element. The 3x3 anchor presets re-anchor without moving the current rect.
-5. The Hierarchy supports inline rename with `F2` / double-click, drag reorder and reparent (dropping into the dragged subtree is rejected), a row context menu (add, duplicate, delete, show/hide, ordering) and per-row visibility toggles.
+1. Right-click in a project directory in the Asset Browser, choose `Create > UI Document`, and name it `HUD`. The editor creates a `.nxml` file and opens UI Designer. Double-click the file to reopen it, or find the panel under `Window > UI Designer`.
+2. Type a control name in `Library` under `Search controls`. Search ignores case and spaces. Click to insert under the selected node or drag onto a parent in the canvas. Absolute layouts use the drop position. Other layouts arrange children through the parent. Collapse `Containers`, `Controls` or `Fields` to save space. Searching expands matching groups.
+3. Select a node in the independently scrolling `Hierarchy` to outline it on the canvas. Use `Focus` to center the selection, `Fit` to frame the whole document, or `100%` for the original scale. Scroll over the canvas to zoom around the pointer.
+4. Use the Inspector to edit `Classes`, text, layout and visibility. The live preview supplies the writable scalar fields specific to each control. Select a `ProgressBar`, set `high-value` to `100`, then set `value` to `42`. With the default lower bound of zero, the bar should still show 42% after saving and reopening.
+5. Select `NXML` on the canvas toolbar to view the serialized document or `NSS` for sheet references and loaded rules. Click the active tab again to close it. These read-only previews show normalized content and may differ from the original source formatting. With an element selected, click `+  .name` or `-  .name` in the `NSS` view to add or remove a class. This undoable operation edits the NXML node and preserves its other classes and the external sheet.
 6. Shortcuts: `Del` delete, `Ctrl+D` duplicate, `Ctrl+C/V` copy/paste, arrow keys nudge 1px (`Shift` 10px), `F` frame all, `Shift+F` frame selection, `Ctrl+±` zoom, `Ctrl+0` 100%, `Ctrl+S` save, `Esc` cancel the active gesture.
-7. Saving writes the `.ui` document. Documents with warnings can be saved; validation errors disable saving. Clicking a row in Problems selects and frames the element. Closing, switching or reloading a dirty document asks Save / Discard / Cancel, and an external file change shows a Reload / Keep Local banner.
-8. Create an empty scene object named `HUD` and add `UICanvasComponent` through the Inspector's component selector. Drag the `.ui` file onto `Document` and set `Render Mode` to `Screen Overlay`.
+7. Saving writes the `.nxml` document. Documents with warnings can be saved; validation errors disable saving. Clicking a row in Problems selects and frames the element. Closing, switching or reloading a dirty document asks Save / Discard / Cancel, and an external file change shows a Reload / Keep Local banner.
+8. Create an empty scene object named `HUD` and add `UICanvasComponent` through the Inspector's component selector. Drag the `.nxml` file onto `Document` and set `Render Mode` to `Screen Overlay`.
 9. Save the scene and enter Play. The Game View shows the same layout as the designer canvas. For script control, give elements unique names and look them up through the Canvas API.
 
 The canvas preview uses the runtime `UIDocument` / `UIElement` layout engine: the instance is rebuilt when the document revision changes, and once the font atlas is uploaded it draws the same glyph quads as the Game View. Texture and font asset pickers and nine-slice borders remain follow-up work.
@@ -24,10 +24,9 @@ Designer state (grid, snapping, guides, wireframe, hidden elements) lives under 
 
 The editor provides a `UIDocumentDesigner` panel for opening and editing UI documents:
 
-- Opening a document builds the element tree following the `UIDocument` definition.
-- Selecting a node exposes layout, style, text, and control properties for editing.
-- The design model and the runtime instance are separate, so design-time changes never mutate a running `UIDocumentInstance`.
-- Saving writes the document JSON; refreshing re-instantiates and increments the generation.
+- Opening a NXML document imports it as a `VisualTreeAsset`. Hierarchy and property edits update the asset nodes directly.
+- The canvas instantiates a copy of the asset for preview. Template instances expand in the preview, and saving preserves their references and attribute overrides.
+- Undo and redo restore asset snapshots and node selection. Saving updates the NXML source through the NXML writer. Cooking embeds template trees in the `VisualTreeAssetCodec` artifact and tracks template source hashes, so runtime instances do not depend on source NXML files.
 
 Design-model validation shares the same parsing code as the runtime, so a document that parses in the designer parses at runtime. A parse failure reports a path-qualified diagnostic instead of silently dropping nodes.
 

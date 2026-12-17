@@ -14,7 +14,7 @@
 #include <thread>
 #include <vector>
 
-namespace NLS::Editor::Debugging
+namespace NLS::Editor
 {
 struct EditorDebugInstanceInfo
 {

@@ -1,0 +1,94 @@
+<?visual-tree-asset version="1"?>
+<NXML xmlns:ui="nullus:ui">
+  <style src="../Launcher.nss" />
+  <ui:VisualElement name="projects-page" class="launcher-root projects-page">
+    <ui:VisualElement name="projects-page-header" class="page-header">
+      <ui:VisualElement class="projects-page-heading">
+        <ui:Label name="projects-page-title" class="page-title" binding-path="projects.title" />
+        <ui:Label name="projects-page-subtitle" class="page-subtitle" binding-path="projects.subtitle" />
+      </ui:VisualElement>
+      <ui:VisualElement name="projects-page-actions" class="projects-page-actions">
+        <ui:Button name="projects-open-existing" class="hub-button secondary hub-button-with-leading-icon project-header-button project-header-open">
+          <ui:VisualElement class="hub-button-leading-content hub-button-leading-open">
+            <ui:Image name="projects-open-icon" class="hub-button-icon hub-leading-icon" />
+            <ui:Label name="projects-open-label" class="hub-button-label hub-leading-label" binding-path="projects.open-label" />
+          </ui:VisualElement>
+        </ui:Button>
+        <ui:Button name="projects-new" class="hub-button primary hub-button-with-leading-icon project-header-button project-header-new">
+          <ui:VisualElement class="hub-button-leading-content hub-button-leading-new">
+            <ui:Image name="projects-new-icon" class="hub-button-icon hub-leading-icon" />
+            <ui:Label name="projects-new-label" class="hub-button-label hub-leading-label" binding-path="projects.new-label" />
+          </ui:VisualElement>
+        </ui:Button>
+      </ui:VisualElement>
+    </ui:VisualElement>
+
+    <ui:VisualElement name="projects-toolbar" class="projects-toolbar">
+      <ui:VisualElement name="projects-filter-group" class="projects-filter-group">
+        <ui:Button name="projects-filter-recent" class="project-filter">
+          <ui:Label name="projects-filter-recent-label" class="project-filter-label" binding-path="projects.filter.recent-label" />
+          <ui:VisualElement class="project-filter-count">
+            <ui:Label name="projects-filter-recent-count" class="project-filter-count-label" binding-path="projects.filter.recent-count" />
+          </ui:VisualElement>
+        </ui:Button>
+        <ui:Button name="projects-filter-all" class="project-filter">
+          <ui:Label name="projects-filter-all-label" class="project-filter-label" binding-path="projects.filter.all-label" />
+        </ui:Button>
+        <ui:Button name="projects-filter-starred" class="project-filter">
+          <ui:Image name="projects-filter-starred-icon" class="project-filter-icon" />
+          <ui:Label name="projects-filter-starred-label" class="project-filter-label" binding-path="projects.filter.starred-label" />
+        </ui:Button>
+      </ui:VisualElement>
+      <ui:VisualElement name="projects-toolbar-actions" class="projects-toolbar-actions">
+        <ui:VisualElement name="projects-search-group" class="projects-search-group">
+          <ui:Image name="projects-search-icon" class="projects-search-icon" />
+          <ui:TextField name="projects-search" class="projects-search" />
+        </ui:VisualElement>
+        <ui:VisualElement class="projects-view-toggle">
+          <ui:Button name="projects-list-view" class="hub-icon-button project-view-button">
+            <ui:Image name="projects-list-view-icon" class="hub-button-icon" />
+          </ui:Button>
+          <ui:Button name="projects-grid-view" class="hub-icon-button project-view-button">
+            <ui:Image name="projects-grid-view-icon" class="hub-button-icon" />
+          </ui:Button>
+        </ui:VisualElement>
+      </ui:VisualElement>
+    </ui:VisualElement>
+
+    <ui:VisualElement name="projects-list-header" class="projects-list-header">
+      <ui:Button name="projects-col-name" class="project-column-header project-column-name">
+        <ui:Label name="projects-col-name-label" class="project-column-label" binding-path="projects.columns.name" />
+        <ui:Label name="projects-col-name-sort" class="project-sort-indicator" binding-path="projects.sort.name" />
+      </ui:Button>
+      <ui:Button name="projects-col-editor" class="project-column-header project-column-editor">
+        <ui:Label name="projects-col-editor-label" class="project-column-label project-column-editor-label" binding-path="projects.columns.editor" />
+        <ui:Label name="projects-col-editor-sort" class="project-sort-indicator" binding-path="projects.sort.editor" />
+      </ui:Button>
+      <ui:Button name="projects-col-modified" class="project-column-header project-column-modified">
+        <ui:Label name="projects-col-modified-label" class="project-column-label" binding-path="projects.columns.modified" />
+        <ui:Label name="projects-col-modified-sort" class="project-sort-indicator" binding-path="projects.sort.modified" />
+      </ui:Button>
+      <ui:VisualElement name="projects-col-path-header" class="project-column-header project-column-path">
+        <ui:Label name="projects-col-path-label" class="project-column-label" binding-path="projects.columns.path" />
+      </ui:VisualElement>
+      <ui:VisualElement name="projects-col-actions" class="project-column-header project-column-actions" />
+    </ui:VisualElement>
+
+    <ui:VisualElement name="projects-empty-state" class="projects-empty-state">
+      <ui:Label name="projects-empty-title" class="empty-state-title" binding-path="projects.empty.title" />
+      <ui:Label name="projects-empty-description" class="empty-state-description" binding-path="projects.empty.description" />
+      <ui:VisualElement name="projects-empty-actions" class="projects-empty-actions">
+        <ui:Button name="projects-empty-open" class="hub-button secondary empty-state-button empty-state-open">
+          <ui:Label name="projects-empty-open-label" class="hub-button-label" binding-path="projects.empty.open-label" />
+        </ui:Button>
+        <ui:Button name="projects-empty-new" class="hub-button primary empty-state-button empty-state-new">
+          <ui:Label name="projects-empty-new-label" class="hub-button-label" binding-path="projects.empty.new-label" />
+        </ui:Button>
+      </ui:VisualElement>
+    </ui:VisualElement>
+    <ui:GridViewControl name="projects-table" class="projects-list projects-table" />
+    <ui:ScrollView name="projects-grid" class="projects-list projects-grid hidden">
+      <ui:VisualElement name="projects-items" class="projects-items" />
+    </ui:ScrollView>
+  </ui:VisualElement>
+</NXML>

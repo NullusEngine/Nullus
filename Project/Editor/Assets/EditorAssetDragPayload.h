@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Assets/ArtifactManifest.h"
-#include "Assets/AssetDatabaseFacade.h"
+#include "Assets/AssetDatabase.h"
 #include "Assets/AssetId.h"
 
 #include <cstddef>
@@ -10,7 +10,7 @@
 #include <optional>
 #include <type_traits>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 constexpr const char* kEditorAssetDragPayloadType = "EditorAsset";
 // Contiguous EditorAssetDragPayload entries; ImGui owns the copied bytes.
@@ -24,7 +24,7 @@ struct EditorAssetDragPayload
     char assetPath[kEditorAssetDragPayloadPathCapacity] {};
     char assetGuid[kEditorAssetDragPayloadGuidCapacity] {};
     char subAssetKey[kEditorAssetDragPayloadSubAssetCapacity] {};
-    uint32_t artifactType = static_cast<uint32_t>(NLS::Core::Assets::ArtifactType::Unknown);
+    uint32_t artifactType = static_cast<uint32_t>(NLS::Core::ArtifactType::Unknown);
     uint8_t generatedModelPrefab = 0u;
     uint8_t imported = 0u;
     uint8_t scriptAsset = 0u;
@@ -41,9 +41,9 @@ EditorAssetDragPayload MakeEditorAssetDragPayload(
 
 EditorAssetDragPayload MakeEditorAssetDragPayload(
     const std::string& assetPath,
-    NLS::Core::Assets::AssetId assetId,
+    NLS::Core::AssetId assetId,
     const std::string& subAssetKey,
-    NLS::Core::Assets::ArtifactType artifactType,
+    NLS::Core::ArtifactType artifactType,
     bool generatedModelPrefab,
     bool imported,
     bool generatedBrowserSubAsset = false);
@@ -51,9 +51,9 @@ EditorAssetDragPayload MakeEditorAssetDragPayload(
 #if defined(NLS_ENABLE_TEST_HOOKS)
 EditorAssetDragPayload MakeEditorAssetDragPayloadForTesting(
     const std::string& assetPath,
-    NLS::Core::Assets::AssetId assetId,
+    NLS::Core::AssetId assetId,
     const std::string& subAssetKey,
-    NLS::Core::Assets::ArtifactType artifactType,
+    NLS::Core::ArtifactType artifactType,
     bool generatedModelPrefab,
     bool imported,
     bool generatedBrowserSubAsset = false);
@@ -61,14 +61,14 @@ EditorAssetDragPayload MakeEditorAssetDragPayloadForTesting(
 
 bool CanStoreEditorAssetDragPayload(
     const std::string& assetPath,
-    NLS::Core::Assets::AssetId assetId,
+    NLS::Core::AssetId assetId,
     const std::string& subAssetKey);
 
 std::string GetEditorAssetDragPayloadPath(const EditorAssetDragPayload& payload);
 std::string GetEditorAssetDragPayloadGuid(const EditorAssetDragPayload& payload);
 std::string GetEditorAssetDragPayloadSubAssetKey(const EditorAssetDragPayload& payload);
-NLS::Core::Assets::AssetId GetEditorAssetDragPayloadAssetId(const EditorAssetDragPayload& payload);
-NLS::Core::Assets::ArtifactType GetEditorAssetDragPayloadArtifactType(const EditorAssetDragPayload& payload);
+NLS::Core::AssetId GetEditorAssetDragPayloadAssetId(const EditorAssetDragPayload& payload);
+NLS::Core::ArtifactType GetEditorAssetDragPayloadArtifactType(const EditorAssetDragPayload& payload);
 bool IsEditorAssetDragPayloadGeneratedBrowserSubAsset(const EditorAssetDragPayload& payload);
 bool IsEditorAssetDragPayloadScript(const EditorAssetDragPayload& payload);
 bool CanMoveEditorAssetDragPayloadAsPhysicalProjectFile(const EditorAssetDragPayload& payload);

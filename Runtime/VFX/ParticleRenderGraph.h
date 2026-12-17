@@ -28,5 +28,5 @@ NLS_VFX_API std::shared_ptr<GpuSimulationPass> AddGpuSimulationPass(::FrameGraph
 NLS_VFX_API std::shared_ptr<SpriteRenderPass> AddSpriteRenderPass(::FrameGraph& graph,
     std::shared_ptr<GpuSimulationPass> simulation, std::shared_ptr<const SpriteRenderer> renderer,
     SpriteView view, FrameGraphResource color, FrameGraphResource depth = -1,
-    Render::RHI::LoadOp load = Render::RHI::LoadOp::Load, SpriteDrawContext context = {});
+    Render::LoadOp load = Render::LoadOp::Load, SpriteDrawContext context = {});
 }

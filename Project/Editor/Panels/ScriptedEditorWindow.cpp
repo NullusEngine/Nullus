@@ -1,11 +1,12 @@
 #include "Panels/ScriptedEditorWindow.h"
+#include "Panels/EditorPanelPrimitives.h"
 
 #include <exception>
 #include <utility>
 
-#include <imgui.h>
+#include "Scripting/EditorScriptGuiFrame.h"
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
 namespace
 {
@@ -14,10 +15,9 @@ constexpr int32_t kFailureThreshold = 3;
 
 ScriptedEditorWindow::ScriptedEditorWindow(
     const std::string& p_title,
-    std::string editorTypeName,
-    const UI::PanelWindowSettings& p_windowSettings)
-    : UI::PanelWindow(p_title, true, p_windowSettings)
-    , m_editorTypeName(std::move(editorTypeName))
+    std::string editorTypeName)
+    : UI::Panel({.name = p_title, .identity = "script-window/" + editorTypeName, .dock = UI::EPanelDock::Center,
+          .persistLayout = false}), m_editorTypeName(std::move(editorTypeName)), m_guiEvents(std::make_shared<ScriptGuiEvents>())
 {
 }
 
@@ -31,7 +31,7 @@ void ScriptedEditorWindow::EnsureManagedInstance()
     if (m_handle != 0u || m_disabled)
         return;
 
-    auto& host = Scripting::EditorScriptHost::Get();
+    auto& host = EditorScriptHost::Get();
     const auto* api = host.GetManagedApi();
     if (api == nullptr || api->createWindow == nullptr)
         return;
@@ -65,7 +65,7 @@ void ScriptedEditorWindow::ReleaseManagedInstance()
     if (m_handle == 0u)
         return;
 
-    auto& host = Scripting::EditorScriptHost::Get();
+    auto& host = EditorScriptHost::Get();
     const auto* api = host.GetManagedApi();
     if (api != nullptr)
     {
@@ -82,7 +82,9 @@ void ScriptedEditorWindow::ReleaseManagedInstance()
         }
     }
     host.UnregisterTarget(m_handle);
+    MarkContentDirty();
     m_handle = 0u;
+    m_guiEvents->edits.clear();
 }
 
 void ScriptedEditorWindow::ReportScriptError(std::string_view message)
@@ -90,65 +92,39 @@ void ScriptedEditorWindow::ReportScriptError(std::string_view message)
     m_lastError = std::string(message);
 }
 
-void ScriptedEditorWindow::OnBeforeDrawWidgets()
+void ScriptedEditorWindow::PrepareContent()
 {
-    if (!m_disabled)
-        EnsureManagedInstance();
+    const auto* api = EditorScriptHost::Get().GetManagedApi();
+    ObserveContent(api, m_disabled, m_lastError);
+    if (!m_disabled && api && api->onWindowGUI && (m_handle || api->createWindow))
+        MarkContentDirty();
+}
 
-    ImGui::PushID(static_cast<int>(m_handle & 0xFFFFFFFFu));
-
-    if (m_disabled)
+std::unique_ptr<UI::UIElement> ScriptedEditorWindow::BuildContent(float width, float height)
+{
+    if (!m_disabled) EnsureManagedInstance();
+    auto root = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, GetIdentity());
+    UI::UILayoutParams layout;
+    layout.size = {width, height};
+    root->SetLayout(layout);
+    ApplyPanelSurface(*root);
+    EditorScriptGuiFrame frame(m_handle, *root, m_guiEvents);
+    const auto* api = EditorScriptHost::Get().GetManagedApi();
+    if (m_disabled || !api || !api->onWindowGUI || !m_handle)
     {
-        ImGui::TextWrapped(
-            "Scripted editor window '%s' is unavailable: %s",
-            m_editorTypeName.c_str(),
-            m_lastError.empty() ? "the editor-scripts assembly is not loaded." : m_lastError.c_str());
-        ImGui::PopID();
-        return;
+        frame.Label("Scripted window unavailable: " + (m_lastError.empty() ? m_editorTypeName : m_lastError));
+        return root;
     }
-
-    const auto* api = Scripting::EditorScriptHost::Get().GetManagedApi();
-    if (api == nullptr || api->onWindowGUI == nullptr || m_handle == 0u)
-    {
-        ImGui::TextWrapped(
-            "Scripted editor window '%s' is unavailable: the editor-scripts assembly is not loaded.",
-            m_editorTypeName.c_str());
-        ImGui::PopID();
-        return;
-    }
-
     bool succeeded = false;
-    try
-    {
-        succeeded = api->onWindowGUI(m_handle) != 0u;
-    }
-    catch (const std::exception& exception)
-    {
-        m_lastError = exception.what();
-        succeeded = false;
-    }
-    catch (...)
-    {
-        m_lastError = "Unknown managed editor window exception.";
-        succeeded = false;
-    }
-
-    if (succeeded)
-    {
-        m_failureCount = 0;
-    }
+    try { succeeded = api->onWindowGUI(m_handle) != 0; }
+    catch (const std::exception& error) { m_lastError = error.what(); }
+    catch (...) { m_lastError = "Unknown managed editor window exception."; }
+    if (succeeded) m_failureCount = 0;
     else
     {
-        ++m_failureCount;
-        ImGui::TextColored(ImVec4(0.90f, 0.38f, 0.34f, 1.0f), "%s", m_lastError.c_str());
-        if (m_failureCount >= kFailureThreshold)
-            m_disabled = true;
+        frame.Label(m_lastError, {0.90f, 0.38f, 0.34f, 1});
+        if (++m_failureCount >= kFailureThreshold) m_disabled = true;
     }
-
-    ImGui::PopID();
+    return root;
 }
-
-void ScriptedEditorWindow::OnAfterDrawWidgets()
-{
 }
-} // namespace NLS::Editor::Panels

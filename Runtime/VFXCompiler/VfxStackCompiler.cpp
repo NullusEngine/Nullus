@@ -1,4 +1,5 @@
 #include <VFX/VfxAggregateLowering.h>
+#include "Core/Filesystem/FileSystemQuery.h"
 #include "VfxStackCompiler.h"
 #include <VFX/VfxTypeRules.h>
 #include <VFX/VfxCompileCache.h>
@@ -16,11 +17,11 @@
 #include <set>
 #include <sstream>
 
-namespace NLS::VFX::Authoring
+namespace NLS::VFX
 {
 namespace
 {
-const Graph& ScriptGraph(const ScriptVersion& version,Stage stage)
+const Graph& ScriptGraph(const ScriptVersion& version,AuthoringStage stage)
 {
     for (const auto& staged : version.stageGraphs)
         if (staged.stage == stage) return staged.graph;
@@ -37,7 +38,7 @@ std::string ScopedGraphId(std::string_view key)
 // Engine modules are distributed as graph assets. A bare module id from a
 // default/legacy system is resolved to the matching asset version; the
 // built-in lowering is only reachable from graph capture/generation.
-bool ResolveModuleAsset(const SourceLibrary& source,Module& module,Stage stage)
+bool ResolveModuleAsset(const SourceLibrary& source,Module& module,AuthoringStage stage)
 {
     if (module.scriptAsset.Empty() && module.script.empty()) return false;
     if (const auto* script = source.Script(EngineModuleAssetId(module.script)))
@@ -57,7 +58,7 @@ const SourceLibrary& DefaultEngineLibrary()
             std::filesystem::path("..")/"App"/"Assets"/"Engine",
             std::filesystem::path("..")/".."/"App"/"Assets"/"Engine"})
         {
-            if (!std::filesystem::exists(root)) continue;
+            if (!NLS::Core::FilesystemQuery::Exists(root).value) continue;
             const std::array roots{root};
             if (library.Refresh(roots,error)) break;
         }
@@ -82,20 +83,20 @@ bool EvaluateEmitterGraph(const Graph& source, std::map<std::string, float>& out
     for (const auto& node : graph.nodes)
         if (node.operation == Operation::WriteAttribute)
             attributes.push_back({node.name, node.type, {}});
-    Typed::TypeRegistry types;
-    Typed::Graph typed;
-    if (!Typed::TranslateGraph(graph, types, attributes, typed, error))
+    TypeRegistry types;
+    TypedGraph typed;
+    if (!TranslateGraph(graph, types, attributes, typed, error))
         return false;
-    std::unordered_map<Typed::ValueId, std::optional<Typed::Value>> constants;
+    std::unordered_map<ValueId, std::optional<TypedValue>> constants;
     for (const auto& node : typed.nodes)
         if (node.operation == Operation::WriteAttribute)
         {
             std::string constantError;
-            if (Typed::EvaluateConstant(typed, node.inputs[0], types, constants, constantError))
+            if (EvaluateConstant(typed, node.inputs[0], types, constants, constantError))
             {
                 const auto& value = *constants.at(node.inputs[0]);
-                outputs[node.name] = value.type == Typed::kBool  ? (std::bit_cast<int32_t>(value.scalar[0]) != 0 ? 1.0f : 0.0f) :
-                                     value.type == Typed::kInt32 ? static_cast<float>(std::bit_cast<int32_t>(value.scalar[0])) :
+                outputs[node.name] = value.type == kBool  ? (std::bit_cast<int32_t>(value.scalar[0]) != 0 ? 1.0f : 0.0f) :
+                                     value.type == kInt32 ? static_cast<float>(std::bit_cast<int32_t>(value.scalar[0])) :
                                                                    value.scalar[0];
             }
         }
@@ -1320,7 +1321,7 @@ public:
         {
             const auto minimum = Add(Operation::Maximum,scalar,{InputValue("Minimum Value",scalar),
                 Add(Operation::Constant,scalar)});
-            if (stack.stage == Stage::ParticleSpawn)
+            if (stack.stage == AuthoringStage::ParticleSpawn)
             {
                 Write("Particles.FadeValue",scalar,Add(Operation::Maximum,scalar,{InputValue("Initial Value",scalar),minimum}));
                 seen.insert(item.script); return true;
@@ -1343,7 +1344,7 @@ public:
         }
         else if (item.script == "InterpolateOverTime")
         {
-            if (stack.stage == Stage::ParticleSpawn)
+            if (stack.stage == AuthoringStage::ParticleSpawn)
             {
                 Write("Particles.InterpolatedValue",scalar,InputValue("Initial Value",scalar));
                 seen.insert(item.script); return true;
@@ -1451,7 +1452,7 @@ public:
         }
         else if (item.script == "InheritSourceMovement")
         {
-            if (stack.stage == Stage::ParticleSpawn)
+            if (stack.stage == AuthoringStage::ParticleSpawn)
             {
                 Write("Particles.Velocity",vector,Add(Operation::Multiply,vector,{InputValue("Source Velocity",vector),
                     InputValue("Applied Force Scale",scalar)}));
@@ -1898,7 +1899,7 @@ bool Compile(const System& source,const SourceLibrary& library,CompiledSystem& o
     System materialized; std::vector<SourceDependency> emitterDependencies;
     SourceLibrary effective = library;
     if (!effective.Resolve(source,materialized,emitterDependencies,issues)) return false;
-    struct PendingModule { Module* module; Stage stage; std::string emitter; };
+    struct PendingModule { Module* module; AuthoringStage stage; std::string emitter; };
     std::vector<PendingModule> unresolved;
     for (auto& emitter : materialized.emitters)
         for (auto& stack : emitter.stacks)
@@ -1914,7 +1915,7 @@ bool Compile(const System& source,const SourceLibrary& library,CompiledSystem& o
         const auto& engine = DefaultEngineLibrary();
         for (const auto& [id,script] : engine.Scripts())
             if (!effective.Script(id))
-            { std::string ignored; effective.Add(script,{},ignored); }
+            { std::string ignored; effective.Add(*script,{},ignored); }
         for (const auto& pending : unresolved)
             if (!ResolveModuleAsset(effective,*pending.module,pending.stage))
             {
@@ -2049,7 +2050,7 @@ bool Compile(const System& source,const SourceLibrary& library,CompiledSystem& o
         };
         for (const auto& stack : emitter.stacks)
         {
-            if (stack.stage == Stage::Simulation)
+            if (stack.stage == AuthoringStage::Simulation)
             {
                 SimulationStage stage; stage.id = stack.id; stage.name = stack.name; stage.enabled = stack.enabled; stage.iterations = stack.iterations;
                 stage.bindings = stack.bindings;
@@ -2088,16 +2089,16 @@ bool Compile(const System& source,const SourceLibrary& library,CompiledSystem& o
                 continue;
             }
             if (!stack.enabled) continue;
-            if (stack.stage == Stage::ParticleSpawn || stack.stage == Stage::ParticleUpdate)
+            if (stack.stage == AuthoringStage::ParticleSpawn || stack.stage == AuthoringStage::ParticleUpdate)
             {
-                auto& graph = stack.stage == Stage::ParticleSpawn ? settings.spawn : settings.update;
+                auto& graph = stack.stage == AuthoringStage::ParticleSpawn ? settings.spawn : settings.update;
                 graph.id = stack.id;
                 Builder builder(graph,materialized,emitter,stack,issues,effective,captured,settings.attributes);
                 zeroTransientAttributes(builder,stack);
                 // Partitioning reads the persisted birth ordinal. Populate it
                 // in the spawn graph whenever an update-stage module consumes
                 // it, so authors do not have to add a second module by hand.
-                const bool partitionsParticles = stack.stage == Stage::ParticleUpdate &&
+                const bool partitionsParticles = stack.stage == AuthoringStage::ParticleUpdate &&
                     std::any_of(stack.modules.begin(),stack.modules.end(),[&](const auto& module)
                     { return module.enabled && (moduleCapabilities(module) & ModuleCapability_PartitionParticles); });
                 if (partitionsParticles && settings.attributes.end() == std::find_if(
@@ -2132,7 +2133,7 @@ bool Compile(const System& source,const SourceLibrary& library,CompiledSystem& o
                     return version && std::any_of(version->graph.nodes.begin(),version->graph.nodes.end(),[](const auto& node)
                     { return node.operation == Operation::WriteAttribute && node.name == "Emitter.CollisionEnabled"; });
                 };
-                const bool hasCollision = stack.stage == Stage::ParticleUpdate &&
+                const bool hasCollision = stack.stage == AuthoringStage::ParticleUpdate &&
                     std::any_of(stack.modules.begin(),stack.modules.end(),[&](const auto& module) { return module.enabled && isCollisionModule(module); });
                 if (hasCollision)
                 {
@@ -2198,11 +2199,11 @@ bool Compile(const System& source,const SourceLibrary& library,CompiledSystem& o
                 }
                 builder.Finish();
             }
-            else if (stack.stage == Stage::EmitterUpdate || stack.stage == Stage::EmitterSpawn)
+            else if (stack.stage == AuthoringStage::EmitterUpdate || stack.stage == AuthoringStage::EmitterSpawn)
             {
-                auto& emitterGraph = stack.stage == Stage::EmitterUpdate ? settings.emitterUpdate : settings.emitterSpawn;
+                auto& emitterGraph = stack.stage == AuthoringStage::EmitterUpdate ? settings.emitterUpdate : settings.emitterSpawn;
                 emitterGraph.id = stack.id;
-                emitterGraph.stage = stack.stage == Stage::EmitterUpdate ? ScriptStage::EmitterUpdate : ScriptStage::EmitterSpawn;
+                emitterGraph.stage = stack.stage == AuthoringStage::EmitterUpdate ? ScriptStage::EmitterUpdate : ScriptStage::EmitterSpawn;
                 emitterGraph.nodes.clear(); emitterGraph.nextNodeId = 1;
                 std::vector<Attribute> emitterAttributes = settings.emitterAttributes;
                 if (emitterAttributes.empty())
@@ -2281,7 +2282,7 @@ bool Compile(const System& source,const SourceLibrary& library,CompiledSystem& o
                 }
                 builder.Finish();
                 settings.emitterAttributes = emitterAttributes;
-                if (stack.stage == Stage::EmitterUpdate)
+                if (stack.stage == AuthoringStage::EmitterUpdate)
                 {
                     std::map<std::string,float> outputs; std::string evaluateError;
                     if (!EvaluateEmitterGraph(emitterGraph,outputs,evaluateError))
@@ -2312,7 +2313,7 @@ bool Compile(const System& source,const SourceLibrary& library,CompiledSystem& o
                         }
                     }
                 }
-            else if (stack.stage == Stage::Event)
+            else if (stack.stage == AuthoringStage::Event)
             {
                 auto& eventHandler = settings.eventHandlers.emplace_back();
                 eventHandler.id = stack.id;
@@ -2563,7 +2564,7 @@ bool Compile(const System& source,const SourceLibrary& library,CompiledSystem& o
         if (const auto cached = cache->Get(cacheKey))
         {
             dependencies.clear(); for (auto& [id,value] : captured) dependencies.push_back(std::move(value));
-            if (resolved) *resolved = std::move(materialized);
+            if (resolved) resolved->SwapAuthoringState(materialized);
             output = *cached;
             return true;
         }
@@ -2582,10 +2583,10 @@ bool Compile(const System& source,const SourceLibrary& library,CompiledSystem& o
     }
     if (cache) cache->Put(cacheKey,std::make_shared<CompiledSystem>(candidate));
     dependencies.clear(); for (auto& [id,value] : captured) dependencies.push_back(std::move(value));
-    if (resolved) *resolved = std::move(materialized);
+    if (resolved) resolved->SwapAuthoringState(materialized);
     output = std::move(candidate); return true;
 }
-bool BuildModuleGraph(const Module& module,Graph& graph,std::string& error,Stage stage)
+bool BuildModuleGraph(const Module& module,Graph& graph,std::string& error,AuthoringStage stage)
 {
     const auto* definition = FindModule(module.script);
     if (!definition) { error = "Unknown module: "+module.script; return false; }
@@ -2599,11 +2600,11 @@ bool BuildModuleGraph(const Module& module,Graph& graph,std::string& error,Stage
     SourceLibrary library;
     std::map<std::string,SourceDependency> dependencies;
     graph = {}; graph.id = Guid::New().ToString();
-    graph.stage = stage == Stage::ParticleSpawn ? ScriptStage::ParticleSpawn :
-        stage == Stage::ParticleUpdate ? ScriptStage::ParticleUpdate :
-        stage == Stage::EmitterSpawn ? ScriptStage::EmitterSpawn :
-        stage == Stage::EmitterUpdate ? ScriptStage::EmitterUpdate :
-        stage == Stage::Event ? ScriptStage::Event : ScriptStage::SimulationStage;
+    graph.stage = stage == AuthoringStage::ParticleSpawn ? ScriptStage::ParticleSpawn :
+        stage == AuthoringStage::ParticleUpdate ? ScriptStage::ParticleUpdate :
+        stage == AuthoringStage::EmitterSpawn ? ScriptStage::EmitterSpawn :
+        stage == AuthoringStage::EmitterUpdate ? ScriptStage::EmitterUpdate :
+        stage == AuthoringStage::Event ? ScriptStage::Event : ScriptStage::SimulationStage;
     std::vector<Attribute> attributes;
     Builder builder(graph,system,emitter,stack,issues,library,dependencies,attributes);
     builder.BeginModuleCapture(module.script,definition->requiresModule);

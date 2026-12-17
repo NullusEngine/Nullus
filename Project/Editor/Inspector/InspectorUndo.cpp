@@ -11,7 +11,7 @@
 #include "Inspector/NativeReflectionAdapter.h"
 #include "Undo/AssetUndoScope.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 namespace
 {
@@ -31,43 +31,43 @@ std::string MakeTargetKey(const InspectorTargetHandle& target)
     return {};
 }
 
-std::optional<Undo::UndoScopeId> MakeOwningSceneScope(const InspectorTargetHandle& target)
+std::optional<UndoScopeId> MakeOwningSceneScope(const InspectorTargetHandle& target)
 {
-    if (!target.IsObjectTarget() || !NLS::Core::ServiceLocator::Contains<Core::Context>())
+    if (!target.IsObjectTarget() || !NLS::Core::ServiceLocator::Contains<Context>())
         return std::nullopt;
 
     auto* object = NativeReflectionAdapter::ResolveObject(target);
     auto* gameObject = dynamic_cast<Engine::GameObject*>(object);
     if (gameObject == nullptr)
     {
-        if (const auto* component = dynamic_cast<Engine::Components::Component*>(object))
+        if (const auto* component = dynamic_cast<Engine::Component*>(object))
             gameObject = component->gameobject();
     }
     if (gameObject == nullptr || gameObject->GetScene() == nullptr)
         return std::nullopt;
 
-    if (NLS::Core::ServiceLocator::Contains<Core::EditorActions>())
+    if (NLS::Core::ServiceLocator::Contains<EditorActions>())
     {
-        const auto scope = NLS::Core::ServiceLocator::Get<Core::EditorActions>().GetUndoScopeForScene(
+        const auto scope = NLS::Core::ServiceLocator::Get<EditorActions>().GetUndoScopeForScene(
             *gameObject->GetScene());
         if (scope.IsValid())
             return scope;
     }
 
-    const auto& context = NLS::Core::ServiceLocator::Get<Core::Context>();
+    const auto& context = NLS::Core::ServiceLocator::Get<Context>();
     if (context.activePrefabStage.has_value() &&
         context.activePrefabStage->stageScene.get() == gameObject->GetScene())
     {
         const auto& stage = *context.activePrefabStage;
         if (!stage.prefabAssetPath.empty())
-            return Undo::UndoScopeId {Undo::UndoScopeKind::PrefabStage, stage.prefabAssetPath, 0u};
+            return UndoScopeId {UndoScopeKind::PrefabStage, stage.prefabAssetPath, 0u};
     }
 
     if (context.sceneManager.GetCurrentScene() != gameObject->GetScene())
         return std::nullopt;
     const auto scenePath = context.sceneManager.GetCurrentSceneSourcePath();
-    return Undo::UndoScopeId {
-        Undo::UndoScopeKind::Scene,
+    return UndoScopeId {
+        UndoScopeKind::Scene,
         scenePath.empty() ? std::string("untitled-scene") : scenePath,
         0u};
 }
@@ -82,31 +82,31 @@ std::string MakeAffectedId(const InspectorTargetHandle& target, const PropertyPa
 }
 } // namespace
 
-Undo::UndoScopeId MakeInspectorAssetUndoScope(
+UndoScopeId MakeInspectorAssetUndoScope(
     const std::string& resourcePath,
     const std::string& assetId)
 {
-    return Undo::MakeAssetUndoScope(resourcePath, assetId);
+    return MakeAssetUndoScope(resourcePath, assetId);
 }
 
-Undo::UndoScopeId MakeInspectorUndoScope(const InspectorTargetHandle& target)
+UndoScopeId MakeInspectorUndoScope(const InspectorTargetHandle& target)
 {
     if (target.kind == InspectorTargetKind::AssetImporter || target.kind == InspectorTargetKind::Material)
         return MakeInspectorAssetUndoScope(target.resourcePath, target.assetId);
     if (target.kind == InspectorTargetKind::ProjectSettings)
-        return {Undo::UndoScopeKind::ProjectSettings, MakeTargetKey(target), 0u};
+        return {UndoScopeKind::ProjectSettings, MakeTargetKey(target), 0u};
     if (const auto ownerScope = MakeOwningSceneScope(target); ownerScope.has_value())
         return *ownerScope;
-    return {Undo::UndoScopeKind::Scene, MakeTargetKey(target), 0u};
+    return {UndoScopeKind::Scene, MakeTargetKey(target), 0u};
 }
 
-Undo::UndoCommandInfo BuildInspectorUndoCommandInfo(
+UndoCommandInfo BuildInspectorUndoCommandInfo(
     std::string label,
     const std::vector<InspectorTargetHandle>& targets,
     const PropertyPath& path,
     const bool allowMerge)
 {
-    Undo::UndoCommandInfo info;
+    UndoCommandInfo info;
     info.label = std::move(label);
     info.sourceModule = "Inspector";
     info.mergeKey = path.Empty() ? std::string {} : path.ToString();
@@ -120,4 +120,4 @@ Undo::UndoCommandInfo BuildInspectorUndoCommandInfo(
     }
     return info;
 }
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

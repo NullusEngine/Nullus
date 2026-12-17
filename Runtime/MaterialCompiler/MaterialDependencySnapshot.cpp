@@ -1,6 +1,8 @@
 #include "MaterialDependencySnapshot.h"
+#include "Core/Filesystem/FileSystem.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 #include <Json/json.hpp>
-#include "Assets/NativeArtifactContainer.h"
+#include "Assets/SerializedFile.h"
 #include <fstream>
 #include <regex>
 #include "Rendering/ShaderCompiler/ShaderCompiler.h"
@@ -11,7 +13,7 @@ namespace
 {
 std::string Hash(std::string_view text)
 {
-    return Core::Assets::ComputeNativeArtifactPayloadHash(reinterpret_cast<const uint8_t*>(text.data()),text.size());
+    return Core::ComputeSerializedFilePayloadHash(reinterpret_cast<const uint8_t*>(text.data()),text.size());
 }
 void Append(std::string& output,std::string_view text)
 { output+=std::to_string(text.size())+":"; output.append(text); }
@@ -45,8 +47,8 @@ bool MaterialDependencySnapshot::Save(const std::filesystem::path& path,std::str
             {"dependencies",source.dependencies},{"includes",source.includes}};
     try
     {
-        std::filesystem::create_directories(path.parent_path());
-        return Render::ShaderCompiler::WriteShaderArtifactTextAtomic(path.generic_string(),root.dump(),&error);
+        NLS::Core::GetFileSystem().CreatePath(path.parent_path().generic_string());
+        return Render::WriteShaderArtifactTextAtomic(path.generic_string(),root.dump(),&error);
     }
     catch(const std::exception& ex){error=ex.what();return false;}
 }
@@ -143,7 +145,7 @@ bool MaterialDependencySnapshot::Stage(const std::filesystem::path& root,std::st
             }
             rewritten+=content;
             const auto destination=StagePath(root,source.path);
-            std::filesystem::create_directories(destination.parent_path());
+            NLS::Core::GetFileSystem().CreatePath(destination.parent_path().generic_string());
             std::ifstream existing(destination,std::ios::binary);
             if (existing)
             {
@@ -151,7 +153,7 @@ bool MaterialDependencySnapshot::Stage(const std::filesystem::path& root,std::st
                 if (bytes!=rewritten) { error="Frozen material source cache content mismatch: "+destination.string(); return false; }
                 continue;
             }
-            if (!Render::ShaderCompiler::WriteShaderArtifactTextAtomic(destination.generic_string(),rewritten,&error)) return false;
+            if (!Render::WriteShaderArtifactTextAtomic(destination.generic_string(),rewritten,&error)) return false;
         }
         error.clear();return true;
     }

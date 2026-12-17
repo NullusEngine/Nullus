@@ -9,7 +9,7 @@
 #include <string_view>
 #include <utility>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
@@ -86,11 +86,11 @@ std::string SanitizeAssetName(std::string name)
     return name.empty() ? std::string("Prefab") : std::move(name);
 }
 
-NLS::Core::Assets::AssetId ResolveDestinationAssetId(const AssetDragDropRequest& request)
+NLS::Core::AssetId ResolveDestinationAssetId(const AssetDragDropRequest& request)
 {
     if (request.destinationAssetId.IsValid())
         return request.destinationAssetId;
-    return NLS::Core::Assets::AssetId::New();
+    return NLS::Core::AssetId::New();
 }
 
 std::filesystem::path ResolveDestinationPath(
@@ -101,9 +101,9 @@ std::filesystem::path ResolveDestinationPath(
         ? std::filesystem::path("Assets/Prefabs")
         : request.target.assetFolder;
     const auto desired = (folder / (SanitizeAssetName(defaultName) + ".prefab")).generic_string();
-    if (request.assetDatabase)
+    if (request.assetRoots)
     {
-        const auto unique = request.assetDatabase->GenerateUniqueAssetPath(desired);
+        const auto unique = NLS::Editor::AssetDatabase::GenerateUniqueAssetPath(desired, request.assetRoots);
         if (!unique.empty())
             return unique;
     }
@@ -124,22 +124,22 @@ void CopyPrefabOperationOutput(
 
 void AddSourceAssetRefresh(
     AssetDragDropResult& result,
-    const NLS::Core::Assets::AssetId assetId)
+    const NLS::Core::AssetId assetId)
 {
     if (!assetId.IsValid())
         return;
     result.dependencyRefreshRequests.push_back(
-        {NLS::Core::Assets::AssetDependencyKind::SourceAssetGuid, assetId.ToString(), {}});
+        {NLS::Core::AssetDependencyKind::SourceAssetGuid, assetId.ToString(), {}});
 }
 
 std::string ResolvePrefabSubAssetKey(
-    const NLS::Engine::Assets::PrefabArtifact& prefab,
+    const NLS::Engine::PrefabArtifact& prefab,
     const NLS::Engine::GameObject& fallbackRoot)
 {
     const auto rootRecord = std::find_if(
         prefab.graph.objects.begin(),
         prefab.graph.objects.end(),
-        [&prefab](const NLS::Engine::Serialize::ObjectRecord& record)
+        [&prefab](const NLS::Engine::ObjectRecord& record)
         {
             return record.id == prefab.graph.root;
         });
@@ -225,7 +225,7 @@ AssetDragDropResult AssetDragDropWorkflow::AssignMaterialToRenderer(
         return result;
     }
 
-    if (!targetObject->GetComponent<NLS::Engine::Components::MeshRenderer>())
+    if (!targetObject->GetComponent<NLS::Engine::MeshRenderer>())
     {
         AddDiagnostic(
             result,
@@ -246,9 +246,9 @@ AssetDragDropResult AssetDragDropWorkflow::AssignMaterialToRenderer(
     result.materialAssignments.push_back({
         targetObject,
         request.target.insertionIndex,
-        NLS::Engine::Serialize::ObjectIdentifier::Asset(
-            NLS::Engine::Serialize::AssetId(request.payload.assetId.GetGuid()),
-            NLS::Engine::Serialize::MakeLocalIdentifierInFile(
+        NLS::Engine::ObjectIdentifier::Asset(
+            NLS::Engine::AssetId(request.payload.assetId.GetGuid()),
+            NLS::Engine::MakeLocalIdentifierInFile(
                 request.payload.assetId.GetGuid(),
                 request.payload.subAssetKey.empty() ? std::string_view("material:Main") : std::string_view(request.payload.subAssetKey)),
             request.payload.subAssetKey.empty() ? std::string("material:Main") : request.payload.subAssetKey)
@@ -257,7 +257,7 @@ AssetDragDropResult AssetDragDropWorkflow::AssignMaterialToRenderer(
     {
         result.modifiedScenes.push_back(request.sceneAssetId);
         result.dependencyRefreshRequests.push_back(
-            {NLS::Core::Assets::AssetDependencyKind::SourceAssetGuid, request.sceneAssetId.ToString(), {}});
+            {NLS::Core::AssetDependencyKind::SourceAssetGuid, request.sceneAssetId.ToString(), {}});
     }
     result.modifiedAssets.push_back(request.payload.assetId);
     result.commandDescriptors.push_back({"dragdrop.assign-material", "Assign Material", true});
@@ -271,7 +271,7 @@ AssetDragDropResult AssetDragDropWorkflow::CreateMaterialFromTextureAndAssign(
     AssetDragDropResult result;
     result.operation = DragDropOperationKind::CreateMaterialAndAssign;
 
-    if (!request.assetDatabase)
+    if (!request.assetRoots)
     {
         AddDiagnostic(
             result,
@@ -295,7 +295,7 @@ AssetDragDropResult AssetDragDropWorkflow::CreateMaterialFromTextureAndAssign(
         ? std::filesystem::path("Assets/Materials")
         : request.target.assetFolder;
     const auto desiredPath = (folder / (materialName + ".mat")).generic_string();
-    const auto materialPath = request.assetDatabase->GenerateUniqueAssetPath(desiredPath);
+    const auto materialPath = NLS::Editor::AssetDatabase::GenerateUniqueAssetPath(desiredPath, request.assetRoots);
     if (materialPath.empty())
     {
         AddDiagnostic(
@@ -307,12 +307,12 @@ AssetDragDropResult AssetDragDropWorkflow::CreateMaterialFromTextureAndAssign(
 
     AssetObjectRecord materialAsset;
     materialAsset.name = materialName;
-    materialAsset.artifactType = NLS::Core::Assets::ArtifactType::Material;
+    materialAsset.artifactType = NLS::Core::ArtifactType::Material;
     materialAsset.loaderId = "material";
     materialAsset.serializedPayload = BuildDefaultShaderLabMaterialPayload() +
         "property _BaseMap Texture2D " + request.payload.assetId.ToString() + "#" +
         (request.payload.subAssetKey.empty() ? std::string("texture:Main") : request.payload.subAssetKey) + "\n";
-    if (!request.assetDatabase->CreateAsset(materialAsset, materialPath))
+    if (!NLS::Editor::AssetDatabase::CreateAsset(materialAsset, materialPath, request.assetRoots))
     {
         AddDiagnostic(
             result,
@@ -321,15 +321,20 @@ AssetDragDropResult AssetDragDropWorkflow::CreateMaterialFromTextureAndAssign(
         return result;
     }
 
-    const auto materialGuid = request.assetDatabase->AssetPathToGUID(materialPath);
-    const auto createdMaterialId = NLS::Core::Assets::AssetId(NLS::Guid::Parse(materialGuid));
+    const auto published = NLS::Editor::AssetDatabase::LoadMainAssetAtPath(materialPath, request.assetRoots);
+    if (!published || published->artifactType != NLS::Core::ArtifactType::Material || published->subAssetKey.empty())
+    {
+        AddDiagnostic(result, "dragdrop-material-unpublished", "The new material has no published primary object.");
+        return result;
+    }
+    const auto createdMaterialId = published->assetId;
     result.createdAssets.push_back(createdMaterialId);
     result.createdAssetPaths.push_back(materialPath);
 
     auto assignRequest = request;
     assignRequest.payload.kind = DragPayloadKind::MaterialAsset;
     assignRequest.payload.assetId = createdMaterialId;
-    assignRequest.payload.subAssetKey = "material:" + materialName;
+    assignRequest.payload.subAssetKey = published->subAssetKey;
     auto assigned = AssignMaterialToRenderer(assignRequest);
     assigned.operation = DragDropOperationKind::CreateMaterialAndAssign;
     assigned.createdAssets = std::move(result.createdAssets);
@@ -347,7 +352,7 @@ AssetDragDropResult AssetDragDropWorkflow::SaveHierarchyObjectAsPrefab(
     AssetDragDropResult result;
     result.operation = DragDropOperationKind::SaveAsPrefab;
 
-    if (!request.assetDatabase)
+    if (!request.assetRoots)
     {
         AddDiagnostic(result, "dragdrop-missing-asset-database", "Saving a prefab requires an asset database.");
         return result;
@@ -371,7 +376,7 @@ AssetDragDropResult AssetDragDropWorkflow::SaveHierarchyObjectAsPrefab(
     if (result.status != DragDropOperationStatus::Committed || !created.artifact.has_value())
         return result;
 
-    if (!request.assetDatabase->CreateTextAsset(created.prefabSourceText, destinationPath.generic_string(), destinationId))
+    if (!NLS::Editor::AssetDatabase::CreateTextAsset(created.prefabSourceText, destinationPath.generic_string(), destinationId, request.assetRoots))
     {
         result.status = DragDropOperationStatus::Failed;
         AddDiagnostic(result, "dragdrop-prefab-asset-write-failed", "Prefab source asset could not be written.");
@@ -420,7 +425,7 @@ AssetDragDropResult AssetDragDropWorkflow::SaveHierarchyObjectAsPrefab(
     {
         result.modifiedScenes.push_back(request.sceneAssetId);
         result.dependencyRefreshRequests.push_back(
-            {NLS::Core::Assets::AssetDependencyKind::SourceAssetGuid, request.sceneAssetId.ToString(), {}});
+            {NLS::Core::AssetDependencyKind::SourceAssetGuid, request.sceneAssetId.ToString(), {}});
     }
 
     result.commandDescriptors.push_back({"dragdrop.save-as-prefab", "Save As Prefab", true});
@@ -433,7 +438,7 @@ AssetDragDropResult AssetDragDropWorkflow::CreatePrefabVariantFromInstance(
     AssetDragDropResult result;
     result.operation = DragDropOperationKind::CreateVariant;
 
-    if (!request.assetDatabase)
+    if (!request.assetRoots)
     {
         AddDiagnostic(result, "dragdrop-missing-asset-database", "Creating a prefab variant requires an asset database.");
         return result;
@@ -468,7 +473,7 @@ AssetDragDropResult AssetDragDropWorkflow::CreatePrefabVariantFromInstance(
     if (result.status != DragDropOperationStatus::Committed || !created.artifact.has_value())
         return result;
 
-    if (!request.assetDatabase->CreateTextAsset(created.prefabSourceText, destinationPath.generic_string(), destinationId))
+    if (!NLS::Editor::AssetDatabase::CreateTextAsset(created.prefabSourceText, destinationPath.generic_string(), destinationId, request.assetRoots))
     {
         result.status = DragDropOperationStatus::Failed;
         AddDiagnostic(result, "dragdrop-prefab-asset-write-failed", "Prefab variant source asset could not be written.");
@@ -489,7 +494,7 @@ AssetDragDropResult AssetDragDropWorkflow::CreateUnpackedPrefabCopyFromInstance(
     AssetDragDropResult result;
     result.operation = DragDropOperationKind::CreateUnpackedCopy;
 
-    if (!request.assetDatabase)
+    if (!request.assetRoots)
     {
         AddDiagnostic(result, "dragdrop-missing-asset-database", "Creating an unpacked prefab copy requires an asset database.");
         return result;
@@ -515,10 +520,10 @@ AssetDragDropResult AssetDragDropWorkflow::CreateUnpackedPrefabCopyFromInstance(
 
     created.artifact->generatedModelPrefab = false;
     created.artifact->graph.basePrefab.reset();
-    created.prefabSourceText = NLS::Engine::Serialize::ObjectGraphWriter::Write(created.artifact->graph);
+    created.prefabSourceText = NLS::Engine::ObjectGraphWriter::Write(created.artifact->graph);
     result.artifact = created.artifact;
 
-    if (!request.assetDatabase->CreateTextAsset(created.prefabSourceText, destinationPath.generic_string(), destinationId))
+    if (!NLS::Editor::AssetDatabase::CreateTextAsset(created.prefabSourceText, destinationPath.generic_string(), destinationId, request.assetRoots))
     {
         result.status = DragDropOperationStatus::Failed;
         AddDiagnostic(result, "dragdrop-prefab-asset-write-failed", "Unpacked prefab copy source asset could not be written.");
@@ -604,7 +609,7 @@ AssetDragDropResult AssetDragDropWorkflow::InstantiatePrefabInHierarchy(
         {
             result.modifiedScenes.push_back(request.sceneAssetId);
             result.dependencyRefreshRequests.push_back(
-                {NLS::Core::Assets::AssetDependencyKind::SourceAssetGuid, request.sceneAssetId.ToString(), {}});
+                {NLS::Core::AssetDependencyKind::SourceAssetGuid, request.sceneAssetId.ToString(), {}});
         }
         result.modifiedAssets.push_back(request.payload.assetId);
         result.commandDescriptors.push_back({"dragdrop.instantiate-prefab", "Instantiate Prefab", true});

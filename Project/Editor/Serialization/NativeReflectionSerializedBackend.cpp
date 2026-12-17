@@ -4,24 +4,34 @@
 #include <functional>
 
 #include <Object/Object.h>
+#include <Reflection/ArrayWrapper.h>
+#include <Reflection/Field.h>
 #include <Reflection/Argument.h>
 #include <Serialize/NativeSerializedStream.h>
-#include <Serialize/ObjectGraphPPtr.h>
+#include <Serialize/ObjectGraphObjectRef.h>
 
-namespace NLS::Editor::Serialization
+#include "Assets/AssetImporterRegistry.h"
+#include "Inspector/EditorObjectResolver.h"
+#include "Inspector/InspectorTypes.h"
+
+namespace NLS::Editor
 {
 namespace
 {
-using Engine::Serialize::NativeSerializedStreamCodec;
-using Engine::Serialize::SerializedByteStream;
-using Engine::Serialize::SerializedReferenceTable;
+using Engine::NativeSerializedStreamCodec;
+using Engine::SerializedByteStream;
+using Engine::SerializedReferenceTable;
 
+uint64_t CombineRevision(uint64_t seed, uint64_t value)
+{
+    return seed ^ (value + 0x9e3779b97f4a7c15ULL + (seed << 6u) + (seed >> 2u));
+}
 bool SameType(const meta::Type& left, const meta::Type& right)
 {
     return left.IsValid() && right.IsValid() && (left == right || left.GetID() == right.GetID());
 }
 
-std::string RootFieldName(const Engine::Serialize::SerializedTypeTree& schema, std::string_view path)
+std::string RootFieldName(const Engine::SerializedTypeTree& schema, std::string_view path)
 {
     const auto rootPath = schema.GetPath(schema.GetRoot());
     if (!rootPath.empty() && path.size() > rootPath.size() && path.starts_with(rootPath) && path[rootPath.size()] == '.')
@@ -42,20 +52,16 @@ std::shared_ptr<NativeReflectionSerializedBackend> NativeReflectionSerializedBac
 
 Object* NativeReflectionSerializedBackend::Resolve(const SerializedTargetHandle& target)
 {
+    // Asset importers are plain editor-side reflected values, not NLS::Object
+    // instances, so they are handled by ImporterDraftSerializedBackend instead.
     if (!target.IsObjectTarget())
         return nullptr;
-    if (target.objectIdentifier.IsValid())
-    {
-        Engine::Serialize::InstanceID instanceId = Engine::Serialize::InstanceID_None;
-        if (!Engine::Serialize::PersistentManager::Instance().TryGetInstanceID(
-                target.objectIdentifier, instanceId))
-            return nullptr;
-        return Object::IDToPointer(instanceId);
-    }
-    return target.instanceId == Engine::Serialize::InstanceID_None ? nullptr : Object::IDToPointer(target.instanceId);
+    // Same shared resolver as the Inspector adapter.
+    return EditorObjectResolver::Resolve(
+        target, ObjectResolutionMode::IdentifierThenCache);
 }
 
-Engine::Serialize::TypeTreeResult NativeReflectionSerializedBackend::BuildTypeTree(
+Engine::TypeTreeResult NativeReflectionSerializedBackend::BuildTypeTree(
     const SerializedTargetSet& targets,
     const SerializedInspectorMode mode) const
 {
@@ -78,9 +84,9 @@ Engine::Serialize::TypeTreeResult NativeReflectionSerializedBackend::BuildTypeTr
     return {std::move(tree), {}};
 }
 
-Engine::Serialize::StreamResult NativeReflectionSerializedBackend::SerializeTarget(
+Engine::StreamResult NativeReflectionSerializedBackend::SerializeTarget(
     const SerializedTargetHandle& target,
-    std::shared_ptr<const Engine::Serialize::SerializedTypeTree> schema,
+    std::shared_ptr<const Engine::SerializedTypeTree> schema,
     SerializedReferenceTable& references) const
 {
     auto* object = Resolve(target);
@@ -120,7 +126,7 @@ ValidationResult NativeReflectionSerializedBackend::ValidateAndNormalize(
 ApplyResult NativeReflectionSerializedBackend::DeserializeTarget(
     const SerializedTargetHandle& target,
     const SerializedByteStream& stream,
-    const Undo::UndoExecutionContext&) const
+    const UndoExecutionContext&) const
 {
     auto* object = Resolve(target);
     const auto schema = stream.GetSchema();
@@ -173,15 +179,61 @@ ApplyResult NativeReflectionSerializedBackend::DeserializeTarget(
     return ApplyResult::Success();
 }
 
+uint64_t NativeReflectionSerializedBackend::GetValueRevision(const meta::Variant& value)
+{
+    if (!value.IsValid())
+        return 0u;
+    const auto type = value.GetType();
+    if (!type.IsValid())
+        return 0u;
+
+    uint64_t hash = CombineRevision(type.GetID(), type.GetGeneration());
+    if (value.IsArray())
+    {
+        const auto items = value.GetArray();
+        hash = CombineRevision(hash, items.Size());
+        for (size_t i = 0; i < items.Size(); ++i)
+            hash = CombineRevision(hash, GetValueRevision(items.GetValue(i)));
+        return hash;
+    }
+    if (type.IsPointer())
+        return CombineRevision(hash, reinterpret_cast<uintptr_t>(value.GetRawPointer()));
+    if (type.GetKind() == meta::TypeKind::String)
+        return CombineRevision(hash, std::hash<std::string_view>{}(value.GetValue<std::string>()));
+
+    const auto& fields = type.GetFields();
+    if (!fields.empty() && !type.IsEnum())
+    {
+        for (const auto& field : fields)
+        {
+            if (field.IsValid())
+                hash = CombineRevision(hash, GetValueRevision(field.GetValue(value)));
+        }
+        return hash;
+    }
+
+    // The codec stores leaf scalars and object handles by value. Never include a container's storage address.
+    const auto* data = static_cast<const char*>(value.GetRawPointer());
+    if (data && type.GetSize() && (type.IsPrimitive() || type.IsEnum() || type.GetKind() == meta::TypeKind::ObjectReference || Engine::Internal::IsObjectRefTypeName(type) || type.GetKind() == meta::TypeKind::LayerMask))
+        return CombineRevision(hash, std::hash<std::string_view>{}({data, type.GetSize()}));
+    return CombineRevision(hash, std::hash<std::string>{}(value.ToString()));
+}
 SerializedVersionStamp NativeReflectionSerializedBackend::GetVersion(
     const SerializedTargetHandle& target) const
 {
-    const auto* object = Resolve(target);
-    if (object == nullptr)
+    auto* object = Resolve(target);
+    if (!object)
         return {};
-    const auto typeHash = static_cast<uint64_t>(
-        std::hash<std::string>{}(object->GetType().GetName()));
-    const auto instance = static_cast<uint64_t>(object->GetInstanceID());
-    return {instance ^ (typeHash << 1u), typeHash, typeHash};
+    const auto type = object->GetType();
+    const auto schema = CombineRevision(type.GetID(), type.GetGeneration());
+    const auto identity = CombineRevision(static_cast<uint64_t>(object->GetInstanceID()), object->GetGeneration());
+    meta::Variant instance(object, meta::variant_policy::WrapObject{});
+    auto data = identity;
+    for (const auto& field : type.GetFields())
+    {
+        if (field.IsValid())
+            data = CombineRevision(data, GetValueRevision(field.GetValue(instance)));
+    }
+    return {data, schema, schema};
 }
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

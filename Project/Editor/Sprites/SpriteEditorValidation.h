@@ -3,7 +3,7 @@
 #if defined(NLS_ENABLE_TEST_HOOKS)
 #include <memory>
 
-namespace NLS::Editor::Sprites
+namespace NLS::Editor
 {
 class SpriteDocument;
 // Explicitly enabled by the validation runner; never injects desktop input.

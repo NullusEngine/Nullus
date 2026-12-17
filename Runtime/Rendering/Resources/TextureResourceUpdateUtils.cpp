@@ -1,12 +1,12 @@
 #include "Rendering/Resources/TextureResourceUpdateUtils.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     bool ShouldRecreateRHITexture(
-        const RHI::RHITextureDesc& existingDesc,
+        const RHITextureDesc& existingDesc,
         uint32_t width,
         uint32_t height,
-        RHI::TextureFormat format,
+        TextureFormat format,
         const void* initialData)
     {
         if (existingDesc.extent.width != width || existingDesc.extent.height != height)
@@ -19,10 +19,10 @@ namespace NLS::Render::Resources
     }
 
     bool CanUpdateRHITextureInPlace(
-        const RHI::RHITextureDesc& existingDesc,
+        const RHITextureDesc& existingDesc,
         uint32_t width,
         uint32_t height,
-        RHI::TextureFormat format,
+        TextureFormat format,
         const void* initialData)
     {
         return initialData != nullptr &&

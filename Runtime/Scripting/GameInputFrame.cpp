@@ -2,9 +2,9 @@
 #include <Windowing/Inputs/InputManager.h>
 namespace NLS::Scripting
 {
-GameInputFrame GameInputFrame::Capture(const Windowing::Inputs::InputManager& input)
+GameInputFrame GameInputFrame::Capture(const Windowing::InputManager& input)
 {
-    using namespace Windowing::Inputs;
+    using namespace NLS::Windowing;
     GameInputFrame frame;
     frame.focused = true;
     for (int i = 32; i <= 348; ++i)
@@ -31,7 +31,7 @@ GameInputFrame GameInputFrame::Capture(const Windowing::Inputs::InputManager& in
     frame.scroll = input.GetWheelMovement();
     frame.text = input.GetTextInput();
     const auto& text = input.GetPlatformBackend().GetTextInput();
-    frame.composition = text.GetCompositionText(); frame.compositionSequence = text.GetComposition().sequence; frame.composing = text.GetComposition().active;
+    frame.textOperations = text.GetOperations();
     return frame;
 }
 }

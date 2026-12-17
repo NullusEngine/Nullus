@@ -6,7 +6,7 @@
 #>
 #pragma once
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 class InspectorRegistry;
 }
@@ -14,7 +14,7 @@ class InspectorRegistry;
 namespace NLS::meta_generated
 {
 void <#= linkFunctionName #>();
-void <#= editorExtensionRegistrationFunctionName #>(::NLS::Editor::Inspector::InspectorRegistry& registry);
+void <#= editorExtensionRegistrationFunctionName #>(::NLS::Editor::InspectorRegistry& registry);
 }
 
 #define NLS_META_GENERATED_LINK_FUNCTION ::NLS::meta_generated::<#= linkFunctionName #>

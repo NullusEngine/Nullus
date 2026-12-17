@@ -1,7 +1,6 @@
 nls_add_runtime_target(
     NAME NLS_Input
     SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}
-    NO_REFLECTION
     LIBS NLS_Base NLS_Math
 )
 # The input kernel can be built and tested without windowing, assets or UI.

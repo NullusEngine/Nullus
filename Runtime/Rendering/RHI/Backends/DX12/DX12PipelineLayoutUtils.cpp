@@ -6,21 +6,21 @@
 
 namespace
 {
-    NLS::Render::RHI::DX12::DX12DescriptorHeapKind ToDescriptorHeapKind(
-        const NLS::Render::RHI::DX12::DX12DescriptorRangeCategory category)
+    NLS::Render::DX12DescriptorHeapKind ToDescriptorHeapKind(
+        const NLS::Render::DX12DescriptorRangeCategory category)
     {
-        using NLS::Render::RHI::DX12::DX12DescriptorHeapKind;
-        using NLS::Render::RHI::DX12::DX12DescriptorRangeCategory;
+        using NLS::Render::DX12DescriptorHeapKind;
+        using NLS::Render::DX12DescriptorRangeCategory;
 
         return category == DX12DescriptorRangeCategory::Sampler
             ? DX12DescriptorHeapKind::Sampler
             : DX12DescriptorHeapKind::Resource;
     }
 
-    NLS::Render::RHI::DX12::DX12DescriptorRangeCategory ToDescriptorRangeCategory(const NLS::Render::RHI::BindingType type)
+    NLS::Render::DX12DescriptorRangeCategory ToDescriptorRangeCategory(const NLS::Render::BindingType type)
     {
-        using NLS::Render::RHI::BindingType;
-        using NLS::Render::RHI::DX12::DX12DescriptorRangeCategory;
+        using NLS::Render::BindingType;
+        using NLS::Render::DX12DescriptorRangeCategory;
 
         switch (type)
         {
@@ -41,7 +41,7 @@ namespace
 
     struct DescriptorRangeKey
     {
-        NLS::Render::RHI::DX12::DX12DescriptorHeapKind heapKind = NLS::Render::RHI::DX12::DX12DescriptorHeapKind::Resource;
+        NLS::Render::DX12DescriptorHeapKind heapKind = NLS::Render::DX12DescriptorHeapKind::Resource;
         uint32_t set = 0;
 
         bool operator<(const DescriptorRangeKey& other) const
@@ -53,9 +53,9 @@ namespace
     };
 
 #if defined(_WIN32)
-    D3D12_DESCRIPTOR_RANGE_TYPE ToD3D12DescriptorRangeType(const NLS::Render::RHI::DX12::DX12DescriptorRangeCategory category)
+    D3D12_DESCRIPTOR_RANGE_TYPE ToD3D12DescriptorRangeType(const NLS::Render::DX12DescriptorRangeCategory category)
     {
-        using NLS::Render::RHI::DX12::DX12DescriptorRangeCategory;
+        using NLS::Render::DX12DescriptorRangeCategory;
 
         switch (category)
         {
@@ -74,7 +74,7 @@ namespace
 #endif
 }
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
     std::vector<DX12DescriptorTableDesc> BuildDX12DescriptorTableDescs(const RHIPipelineLayoutDesc& desc)
     {

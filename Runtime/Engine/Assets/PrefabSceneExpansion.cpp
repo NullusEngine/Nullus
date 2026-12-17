@@ -4,11 +4,10 @@
 #include <unordered_map>
 #include <unordered_set>
 
-namespace NLS::Engine::Assets
+namespace NLS::Engine
 {
 namespace
 {
-using namespace Serialize;
 using Index = std::unordered_map<ObjectId, size_t>;
 using IdMap = std::unordered_map<ObjectId, ObjectId>;
 
@@ -44,25 +43,10 @@ std::vector<ObjectId> Components(const ObjectRecord& record)
 
 void Remap(PropertyValue& value, const IdMap& ids, const std::unordered_map<int64_t, int64_t>& files)
 {
-    switch (value.GetKind())
-    {
-    case PropertyValue::Kind::OwnedReference:
-        if (const auto found = ids.find(value.GetObjectId()); found != ids.end())
-            value = PropertyValue::OwnedReference(found->second);
-        break;
-    case PropertyValue::Kind::ObjectReference:
-        if (auto& reference = value.GetMutableObjectReference(); reference.IsLocalObject())
-            if (const auto found = files.find(reference.localIdentifierInFile); found != files.end())
-                reference.localIdentifierInFile = found->second;
-        break;
-    case PropertyValue::Kind::Array:
-        for (auto& item : value.GetMutableArray()) Remap(item, ids, files);
-        break;
-    case PropertyValue::Kind::Object:
-        for (auto& item : value.GetMutableObject()) Remap(item.second, ids, files);
-        break;
-    default: break;
-    }
+    ObjectGraphReferenceRemap remap;
+    remap.objectIds = ids;
+    remap.localIdentifiers = files;
+    value = ObjectGraphReferenceRemapper::RemapValue(std::move(value), remap);
 }
 
 class Expander
@@ -79,9 +63,8 @@ public:
         const auto instances = document.prefabInstances;
         for (const auto& instance : instances)
         {
-            const auto key = instance.sourcePrefab.guid.ToString() + ":" +
-                std::to_string(instance.sourcePrefab.localIdentifierInFile) +
-                (instance.sourcePrefab.localIdentifierInFile ? std::string {} : ":" + instance.sourcePrefab.filePath);
+            const auto identity = instance.sourcePrefab.guid.IsValid() ? instance.sourcePrefab.guid.ToString() : instance.sourcePrefab.filePath;
+            const auto key = identity + ":" + std::to_string(instance.sourcePrefab.localIdentifierInFile);
             if (!instance.sourcePrefab.IsAsset()) { error = "Invalid Prefab source reference."; return false; }
             if (!cache.contains(key))
             {
@@ -129,16 +112,63 @@ public:
     }
 
 private:
-    bool Merge(ObjectGraphDocument& scene, const ObjectGraphDocument& source, const Serialize::PrefabInstanceRecord& instance)
+    bool Merge(ObjectGraphDocument& scene, const ObjectGraphDocument& source, const PrefabInstanceRecord& instance)
     {
         auto sceneIndex = MakeIndex(scene);
         const auto sourceIndex = MakeIndex(source);
         if (!sourceIndex.contains(source.root) || !sceneIndex.contains(instance.instanceRoot))
         { error = "Prefab instance root is missing."; return false; }
+        std::unordered_map<int64_t,ObjectId> sceneIdsByFile;
+        std::unordered_map<ObjectId,std::vector<ObjectId>> sceneChildren;
+        for(const auto& record:scene.objects)sceneIdsByFile.emplace(record.localIdentifierInFile,record.id);
+        for(const auto& record:scene.objects)
+        {
+            const auto* parent=Property(record,"parent");
+            if(!parent||parent->GetKind()!=PropertyValue::Kind::ObjectReference)continue;
+            const auto& reference=parent->GetObjectReference();
+            if(reference.IsLocalObject())if(const auto found=sceneIdsByFile.find(reference.localIdentifierInFile);found!=sceneIdsByFile.end())
+                sceneChildren[found->second].push_back(record.id);
+        }
         IdMap ids;
         for (const auto& pair : instance.correspondence) ids[pair.sourceObject] = pair.instanceObject;
+        for (const auto& pair : instance.addedCorrespondence) ids[pair.sourceObject] = pair.instanceObject;
         ids[source.root] = instance.instanceRoot;
-        for (const auto& added : instance.addedObjects) ids.try_emplace(added.id, added.id);
+        std::unordered_set<ObjectId> addedIds,usedSceneObjects;
+        for(const auto& added:instance.addedObjects)addedIds.insert(added.id);
+        for(const auto& [from,to]:ids)usedSceneObjects.insert(to);
+        const auto name=[](const ObjectRecord& record)
+        {
+            const auto* value=Property(record,"name");
+            return value&&value->GetKind()==PropertyValue::Kind::String?value->GetString():record.debugName;
+        };
+        // Scene-local additions can have different template and placeholder IDs.
+        // Recover their existing identities through their mapped parent before
+        // matching components, preserving references from other Scene objects.
+        std::vector<ObjectId> owners;
+        for(const auto& record:source.objects)if(ids.contains(record.id)&&sceneIndex.contains(ids.at(record.id)))owners.push_back(record.id);
+        std::unordered_set<ObjectId> visitedOwners;
+        for(size_t i=0;i<owners.size();++i)
+        {
+            const auto owner=owners[i];if(!visitedOwners.insert(owner).second)continue;
+            const auto* children=Property(source.objects[sourceIndex.at(owner)],"children");
+            if(!children||children->GetKind()!=PropertyValue::Kind::Array)continue;
+            for(const auto& child:children->GetArray())
+            {
+                if(child.GetKind()!=PropertyValue::Kind::OwnedReference)continue;
+                const auto childId=child.GetObjectId();
+                if(!sourceIndex.contains(childId)||!addedIds.contains(childId)||ids.contains(childId))continue;
+                const auto& added=source.objects[sourceIndex.at(childId)];
+                std::optional<ObjectId> match;
+                for(const auto& candidateId:sceneChildren[ids.at(owner)])
+                {
+                    const auto& candidate=scene.objects[sceneIndex.at(candidateId)];
+                    if(usedSceneObjects.contains(candidateId)||candidate.state!=ObjectRecordState::Stripped||candidate.typeName!=added.typeName||name(candidate)!=name(added))continue;
+                    if(match){error="Ambiguous scene-local Prefab child placeholders.";return false;}
+                    match=candidateId;
+                }
+                if(match){ids.emplace(childId,*match);usedSceneObjects.insert(*match);owners.push_back(childId);}
+            }
+        }
 
         // Scene correspondence tracks GameObjects. Recover existing component
         // identities by owner and type/order, including duplicate component types.
@@ -164,6 +194,7 @@ private:
                 }
             }
         }
+        for(const auto& added:instance.addedObjects)ids.try_emplace(added.id,added.id);
         std::unordered_set<ObjectId> destinations;
         std::unordered_set<int64_t> usedFiles;
         for (const auto& record : scene.objects) usedFiles.insert(record.localIdentifierInFile);
@@ -192,7 +223,7 @@ private:
             if (record.localIdentifierInFile) files.emplace(record.localIdentifierInFile, file);
         }
 
-        // Unity-style root placement is scene-local; the Prefab still supplies
+        // root placement in the reference layout is scene-local; the Prefab still supplies
         // component values, scale and all explicitly recorded overrides.
         std::unordered_map<std::string, PropertyValue> rootPlacement;
         ObjectId sourceTransform;
@@ -208,8 +239,13 @@ private:
             break;
         }
         std::unordered_set<ObjectId> previousStripped;
+        std::unordered_set<ObjectId> otherInstanceRoots;
+        for(const auto& other:scene.prefabInstances)if(other.instanceRoot!=instance.instanceRoot)otherInstanceRoots.insert(other.instanceRoot);
+        std::optional<PropertyValue> rootParent;
+        if(const auto* parent=Property(scene.objects[sceneIndex.at(instance.instanceRoot)],"parent"))rootParent=*parent;
         std::function<void(const ObjectId&)> collect = [&](const ObjectId& id)
         {
+            if(otherInstanceRoots.contains(id))return;
             const auto found = sceneIndex.find(id);
             if (found == sceneIndex.end() || scene.objects[found->second].state != ObjectRecordState::Stripped ||
                 !previousStripped.insert(id).second) return;
@@ -220,6 +256,8 @@ private:
                 else if (value.GetKind() == PropertyValue::Kind::Object) for (const auto& item : value.GetObject()) owned(item.second);
             };
             for (const auto& property : scene.objects[found->second].properties) owned(property.value);
+            if(const auto children=sceneChildren.find(id);children!=sceneChildren.end())
+                for(const auto& child:children->second)collect(child);
         };
         collect(instance.instanceRoot);
         if (scene.objects.size() + source.objects.size() > 1000000)
@@ -230,6 +268,8 @@ private:
             record.id = ids.at(sourceId);
             record.localIdentifierInFile = destinationFiles.at(sourceId);
             for (auto& property : record.properties) Remap(property.value, ids, files);
+            if(sourceId==source.root&&rootParent)
+                if(auto* parent=Property(record,"parent"))*parent=*rootParent;
             if (sourceId == sourceTransform)
                 for (const auto& [name, value] : rootPlacement)
                     if (auto* property = Property(record, name)) *property = value;
@@ -237,6 +277,8 @@ private:
             else { sceneIndex.emplace(record.id, scene.objects.size()); scene.objects.push_back(std::move(record)); }
         }
         std::erase_if(scene.objects, [&](const auto& record) { return previousStripped.contains(record.id) && !destinations.contains(record.id); });
+        for(auto& record:scene.objects)if(auto* objects=Property(record,"gameObjects");objects&&objects->GetKind()==PropertyValue::Kind::Array)
+            std::erase_if(objects->GetMutableArray(),[&](const auto& value){return value.GetKind()==PropertyValue::Kind::OwnedReference&&previousStripped.contains(value.GetObjectId())&&!destinations.contains(value.GetObjectId());});
         return true;
     }
 };
@@ -252,7 +294,14 @@ bool ExpandPrefabInstances(ObjectGraphDocument& document, const PrefabGraphResol
             return true;
     }
     auto expanded = document;
-    if (expanded.Validate().HasErrors()) { error = "Cannot expand an invalid authoring scene graph."; return false; }
+    const auto authoringDiagnostics = expanded.Validate();
+    if (authoringDiagnostics.HasErrors())
+    {
+        error = "Cannot expand an invalid authoring scene graph.";
+        for (const auto& diagnostic : authoringDiagnostics.GetItems())
+            error += " " + diagnostic.GetMessage();
+        return false;
+    }
     Expander expander {resolver, error};
     if (!expander.Visit(expanded, 0)) return false;
     document = std::move(expanded);

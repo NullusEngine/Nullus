@@ -1,7 +1,7 @@
 #pragma once
 #include "Properties/SourcePropertyDocument.h"
 
-namespace NLS::Editor::Materials::SourceTools
+namespace NLS::Editor
 {
-using MaterialSourceDocument = Properties::SourcePropertyDocument;
+using MaterialSourceDocument = SourcePropertyDocument;
 }

@@ -1,6 +1,10 @@
 #pragma once
 
 #include "BaseDef.h"
+#include "Reflection/Macros.h"
+#if !defined(__REFLECTION_PARSER__) && !defined(NLS_INPUT_NO_REFLECTION)
+#include "Guid.generated.h"
+#endif
 
 #include <array>
 #include <cstddef>
@@ -13,9 +17,14 @@
 
 namespace NLS
 {
-    class NLS_BASE_API Guid
+    CLASS(NLS_BASE_API Guid)
     {
     public:
+#if !defined(NLS_INPUT_NO_REFLECTION)
+        GENERATED_BODY()
+#endif
+        // Stable scalar text representation used by reflected serialization.
+        using ReflectionStringCodec = void;
         using Bytes = std::array<uint8_t, 16>;
 
         Guid() = default;

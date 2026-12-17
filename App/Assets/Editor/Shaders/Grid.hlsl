@@ -16,7 +16,10 @@ cbuffer ObjectConstants : register(b0, space3)
 cbuffer MaterialConstants : register(b0, space2)
 {
     float3 u_Color;
-    float u_PlaneXY;
+    float u_GridNormal;
+    float3 u_GridSpacing;
+    float u_GridOpacity;
+    float3 u_GridOrigin;
 };
 
 struct GridVSOutput
@@ -31,7 +34,8 @@ GridVSOutput VSMain(VSInput input)
     GridVSOutput output;
     const float4 worldPosition = mul(u_Model, float4(input.Position, 1.0f));
     output.PositionWS = worldPosition.xyz;
-    output.TexCoords = u_PlaneXY > 0.5f ? output.PositionWS.xy : output.PositionWS.xz;
+    const float3 grid = (output.PositionWS - u_GridOrigin) / max(u_GridSpacing, 0.0001f);
+    output.TexCoords = u_GridNormal < 0.5f ? grid.yz : (u_GridNormal > 1.5f ? grid.xy : grid.xz);
     output.PositionCS = mul(u_ViewProjection, worldPosition);
     return output;
 }
@@ -73,10 +77,11 @@ float SingleAxisMask(float coordinate, float spacing)
 
 float4 PSMain(GridVSOutput input) : SV_Target0
 {
-    const float height = u_PlaneXY > 0.5f ? abs(u_CameraWorldPos.z - input.PositionWS.z) : abs(u_CameraWorldPos.y - input.PositionWS.y);
-    const float viewDistance = u_PlaneXY > 0.5f ? length(u_CameraWorldPos.xy - input.PositionWS.xy) : length(u_CameraWorldPos.xz - input.PositionWS.xz);
-    const float3 viewDir = normalize(u_CameraWorldPos - input.PositionWS);
-    const float angleFade = smoothstep(0.05f, 0.16f, u_PlaneXY > 0.5f ? abs(viewDir.z) : abs(viewDir.y));
+    const float3 delta = u_CameraWorldPos - input.PositionWS;
+    const float3 normal = u_GridNormal < 0.5f ? float3(1, 0, 0) : (u_GridNormal > 1.5f ? float3(0, 0, 1) : float3(0, 1, 0));
+    const float height = abs(dot(delta, normal));
+    const float viewDistance = length(delta - normal * dot(delta, normal));
+    const float angleFade = smoothstep(0.05f, 0.16f, abs(dot(normalize(delta), normal)));
 
     const float minorGrid = GridLod(input.TexCoords, height, 1.0f, 2.0f, 4.0f);
     const float midGrid = GridLod(input.TexCoords, height, 5.0f, 10.0f, 20.0f);
@@ -106,5 +111,5 @@ float4 PSMain(GridVSOutput input) : SV_Target0
 
     const float alpha = saturate(minorAlpha + midAlpha + majorAlpha + axisAlpha + xAxisAlpha + zAxisAlpha) * angleFade;
     const float3 blendColor = color / max(alpha, 1e-4f);
-    return float4(blendColor, alpha);
+    return float4(blendColor, alpha * saturate(u_GridOpacity));
 }

@@ -1,6 +1,11 @@
-﻿
+
 
 #include "SceneSystem/SceneManager.h"
+#include "Core/Filesystem/FileSystem.h"
+#include "Assets/AssetLoadService.h"
+#include "Serialize/PathNamePersistentManager.h"
+#include "Assets/PrefabAsset.h"
+#include "Assets/PrefabSceneExpansion.h"
 #include "Components/LightComponent.h"
 #include "Components/SkyBoxComponent.h"
 #include "Components/CameraComponent.h"
@@ -10,17 +15,27 @@
 #include "Serialize/ObjectGraphSerializer.h"
 #include "Serialize/ObjectGraphWriter.h"
 #include "Serialize/ObjectGraphBinaryCache.h"
+#include "Serialize/ObjectGraphArtifact.h"
 #include "Profiling/PerformanceStageStats.h"
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <algorithm>
 #include <limits>
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <vector>
+
+#ifdef _WIN32
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #include <windows.h>
+    #include <psapi.h>
+    #pragma comment(lib, "Psapi.lib")
+#endif
 
 namespace
 {
@@ -48,7 +63,8 @@ namespace
     {
         std::error_code error;
         if (path.has_parent_path())
-            std::filesystem::create_directories(path.parent_path(), error);
+            // The result was never read here -- `error` is overwritten by the next call -- so the bool is dropped.
+            (void)NLS::Core::GetFileSystem().CreatePath(path.parent_path().string(), nullptr);
 
         const auto temporaryPath = path.string() + ".tmp";
         {
@@ -62,14 +78,24 @@ namespace
         }
 
         if (std::filesystem::exists(path, error))
-            std::filesystem::remove(path, error);
+            (void)NLS::Core::GetFileSystem().Delete(path.string(), /*recurse=*/false);
 
-        std::filesystem::rename(temporaryPath, path, error);
-        if (error)
+        // `error` was overwritten by the rename below in the original; AtomicMove reports through its own
+        // diagnostics, so the stale result from `exists` must be cleared explicitly to keep `return !error` honest.
+        error.clear();
+        std::string moveDiagnostics;
+        if (!NLS::Core::GetFileSystem().AtomicMove(temporaryPath, path.string(), &moveDiagnostics))
         {
+            // The failure channel stays `error` because `return !error` below is what the caller reads. Both calls
+            // map a real failure back into it, and "absent" keeps its old meaning of not being a failure.
             error.clear();
-            std::filesystem::copy_file(temporaryPath, path, std::filesystem::copy_options::overwrite_existing, error);
-            std::filesystem::remove(temporaryPath, error);
+            std::string copyDiagnostics;
+            if (!NLS::Core::GetFileSystem().Copy(temporaryPath, path.string(),
+                    NLS::Core::CopyOverwritePolicy::kOverwrite, &copyDiagnostics))
+                error = std::make_error_code(std::errc::io_error);
+            if (!NLS::Core::GetFileSystem().Delete(temporaryPath, /*recurse=*/false) &&
+                NLS::Core::GetFileSystem().LastError() != NLS::Core::kFileSystemErrorNotFound)
+                error = std::make_error_code(std::errc::io_error);
         }
 
         return !error;
@@ -81,9 +107,74 @@ namespace
         if (!file)
             return std::nullopt;
 
-        std::ostringstream stream;
-        stream << file.rdbuf();
-        return stream.str();
+        file.seekg(0, std::ios::end);
+        const auto size = file.tellg();
+        if (size < 0)
+            return std::nullopt;
+        file.seekg(0, std::ios::beg);
+
+        std::string text(static_cast<size_t>(size), '\0');
+        if (!text.empty())
+            file.read(text.data(), static_cast<std::streamsize>(text.size()));
+        if (!file.good() && !file.eof())
+            return std::nullopt;
+        return text;
+    }
+
+    std::optional<NLS::Engine::ObjectGraphDocument> ParseObjectGraphOnBackgroundThread(const std::string& text)
+    {
+        const auto captureToken = NLS::Base::PerformanceStageStatsCapture::GetActiveToken();
+        try
+        {
+            auto parseFuture = std::async(std::launch::async, [captureToken, &text]() -> std::optional<NLS::Engine::ObjectGraphDocument>
+            {
+                NLS::Base::PerformanceStageStatsCaptureScope captureScope(captureToken);
+                NLS::Base::PerformanceStageScope scope(
+                    NLS::Base::PerformanceStageDomain::Unknown,
+                    "SceneLoad.ParseObjectGraph",
+                    NLS::Base::PerformanceStageThread::Background);
+                try
+                {
+                    auto document = NLS::Engine::ObjectGraphReader::Read(text);
+                    if (document.has_value())
+                        scope.AddCounter("objectCount", document->objects.size());
+                    return document;
+                }
+                catch (...)
+                {
+                    return std::nullopt;
+                }
+            });
+            // Wait without pumping window messages; startup splash surfaces paint on their own threads.
+            return parseFuture.get();
+        }
+        catch (...)
+        {
+            // Thread creation can fail under heavy load; parsing inline keeps
+            // scene loading correct instead of failing the whole startup.
+            try
+            {
+                return NLS::Engine::ObjectGraphReader::Read(text);
+            }
+            catch (...)
+            {
+                return std::nullopt;
+            }
+        }
+    }
+
+    uint64_t GetProcessPeakWorkingSetBytes()
+    {
+#ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS_EX counters {};
+        counters.cb = sizeof(counters);
+        if (GetProcessMemoryInfo(GetCurrentProcess(),
+                reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)))
+        {
+            return static_cast<uint64_t>(counters.PeakWorkingSetSize);
+        }
+#endif
+        return 0u;
     }
 
     std::optional<std::vector<uint8_t>> ReadBinaryFile(const std::filesystem::path& path)
@@ -110,7 +201,8 @@ namespace
     {
         std::error_code error;
         if (path.has_parent_path())
-            std::filesystem::create_directories(path.parent_path(), error);
+            // The result was never read here -- `error` is overwritten by the next call -- so the bool is dropped.
+            (void)NLS::Core::GetFileSystem().CreatePath(path.parent_path().string(), nullptr);
 
         const auto temporaryPath = path.string() + ".tmp";
         {
@@ -124,14 +216,24 @@ namespace
         }
 
         if (std::filesystem::exists(path, error))
-            std::filesystem::remove(path, error);
+            (void)NLS::Core::GetFileSystem().Delete(path.string(), /*recurse=*/false);
 
-        std::filesystem::rename(temporaryPath, path, error);
-        if (error)
+        // `error` was overwritten by the rename below in the original; AtomicMove reports through its own
+        // diagnostics, so the stale result from `exists` must be cleared explicitly to keep `return !error` honest.
+        error.clear();
+        std::string moveDiagnostics;
+        if (!NLS::Core::GetFileSystem().AtomicMove(temporaryPath, path.string(), &moveDiagnostics))
         {
+            // The failure channel stays `error` because `return !error` below is what the caller reads. Both calls
+            // map a real failure back into it, and "absent" keeps its old meaning of not being a failure.
             error.clear();
-            std::filesystem::copy_file(temporaryPath, path, std::filesystem::copy_options::overwrite_existing, error);
-            std::filesystem::remove(temporaryPath, error);
+            std::string copyDiagnostics;
+            if (!NLS::Core::GetFileSystem().Copy(temporaryPath, path.string(),
+                    NLS::Core::CopyOverwritePolicy::kOverwrite, &copyDiagnostics))
+                error = std::make_error_code(std::errc::io_error);
+            if (!NLS::Core::GetFileSystem().Delete(temporaryPath, /*recurse=*/false) &&
+                NLS::Core::GetFileSystem().LastError() != NLS::Core::kFileSystemErrorNotFound)
+                error = std::make_error_code(std::errc::io_error);
         }
 
         return !error;
@@ -211,7 +313,7 @@ namespace
         {
         }
 
-        std::optional<NLS::Engine::Serialize::ObjectGraphDocument> Read(const SceneObjectGraphSourceStamp& stamp)
+        std::optional<NLS::Engine::ObjectGraphDocument> Read(const SceneObjectGraphSourceStamp& stamp)
         {
             if (!ReadMagic())
                 return std::nullopt;
@@ -232,7 +334,7 @@ namespace
                 return std::nullopt;
             }
 
-            auto document = NLS::Engine::Serialize::ObjectGraphBinaryCache::Read(data + position, payloadSize);
+            auto document = NLS::Engine::ObjectGraphBinaryCache::Read(data + position, payloadSize);
             if (!document.has_value() || document->Validate().HasErrors())
                 return std::nullopt;
             position += payloadSize;
@@ -316,7 +418,7 @@ namespace
         WriteU64(bytes, static_cast<uint64_t>(value));
     }
 
-    std::optional<NLS::Engine::Serialize::ObjectGraphDocument> ReadSceneObjectGraphCache(
+    std::optional<NLS::Engine::ObjectGraphDocument> ReadSceneObjectGraphCache(
         const std::filesystem::path& scenePath,
         const SceneObjectGraphSourceStamp& stamp,
         uint64_t& cacheByteCount)
@@ -334,9 +436,9 @@ namespace
     bool WriteSceneObjectGraphCache(
         const std::filesystem::path& scenePath,
         const SceneObjectGraphSourceStamp& stamp,
-        const NLS::Engine::Serialize::ObjectGraphDocument& document)
+        const NLS::Engine::ObjectGraphDocument& document)
     {
-        const auto payload = NLS::Engine::Serialize::ObjectGraphBinaryCache::Write(document);
+        const auto payload = NLS::Engine::ObjectGraphBinaryCache::Write(document);
         if (payload.empty() || payload.size() > std::numeric_limits<uint32_t>::max())
             return false;
 
@@ -353,27 +455,73 @@ namespace
     }
 
     void ReportSceneLoadProgress(
-        const NLS::Engine::SceneSystem::SceneLoadProgressCallback& callback,
+        const NLS::Engine::SceneLoadProgressCallback& callback,
         const float progress,
         const std::string& message)
     {
         if (callback)
             callback({std::clamp(progress, 0.0f, 1.0f), message});
     }
+
+    std::optional<std::string> MakeSceneManifestSourcePath(
+        const std::string& assetsRoot,
+        const std::string& requestedPath)
+    {
+        if (assetsRoot.empty() || requestedPath.empty())
+            return std::nullopt;
+
+        const std::filesystem::path root(assetsRoot);
+        const std::filesystem::path requested(requestedPath);
+        if (requested.is_absolute())
+            return std::nullopt;
+
+        const auto normalizedRoot = root.lexically_normal();
+        const auto candidate = (normalizedRoot / requested).lexically_normal();
+        const auto relative = candidate.lexically_relative(normalizedRoot);
+        if (relative.empty() || relative == "." || relative.is_absolute())
+            return std::nullopt;
+        for (const auto& component : relative)
+            if (component == "..")
+                return std::nullopt;
+
+        // Runtime manifests use project-relative `Assets/...` paths, while the
+        // SceneManager receives an absolute project Assets directory.
+        std::filesystem::path manifestRoot;
+        bool insideAssets = false;
+        for (const auto& component : normalizedRoot)
+        {
+            if (component == "Assets")
+            {
+                manifestRoot = component;
+                insideAssets = true;
+            }
+            else if (insideAssets)
+            {
+                manifestRoot /= component;
+            }
+        }
+        if (!insideAssets)
+            return std::nullopt;
+
+        const auto sourcePath = (manifestRoot / relative).lexically_normal().generic_string();
+        if (!sourcePath.starts_with("Assets/"))
+            return std::nullopt;
+        return sourcePath;
+    }
 }
 
 using namespace NLS;
-using namespace NLS::Engine::SceneSystem;
+using namespace NLS::Engine;
 
 namespace
 {
-    void PopulateEmptyLightedScene(Scene& scene)
+    void PopulateEmptyLightedScene(class Scene& scene)
     {
         auto& directionalLightGo = scene.CreateGameObject("Directional Light");
-        auto directionalLight = directionalLightGo.AddComponent<Engine::Components::LightComponent>();
+        auto directionalLight = directionalLightGo.AddComponent<Engine::LightComponent>();
         if (directionalLight)
         {
-            directionalLight->SetLightType(Render::Settings::ELightType::DIRECTIONAL);
+            directionalLight->SetLightType(Render::ELightType::DIRECTIONAL);
             directionalLight->SetIntensity(0.75f);
         }
         if (auto tr = directionalLightGo.GetTransform())
@@ -383,21 +531,21 @@ namespace
         }
 
         auto& ambientLightGo = scene.CreateGameObject("Ambient Light");
-        auto ambientLight = ambientLightGo.AddComponent<Engine::Components::LightComponent>();
+        auto ambientLight = ambientLightGo.AddComponent<Engine::LightComponent>();
         if (ambientLight)
         {
-            ambientLight->SetLightType(Render::Settings::ELightType::AMBIENT_SPHERE);
+            ambientLight->SetLightType(Render::ELightType::AMBIENT_SPHERE);
             ambientLight->SetRange(10000.0f);
             ambientLight->SetIntensity(0.1f);
         }
 
         auto& skyboxGo = scene.CreateGameObject("Skybox");
         AppendSceneManagerTrace("adding SkyBoxComponent");
-        skyboxGo.AddComponent<Engine::Components::SkyBoxComponent>();
+        skyboxGo.AddComponent<Engine::SkyBoxComponent>();
         AppendSceneManagerTrace("SkyBoxComponent added");
 
         auto& camera = scene.CreateGameObject("Main Camera");
-        if (auto cameraComponent = camera.AddComponent<Engine::Components::CameraComponent>())
+        if (auto cameraComponent = camera.AddComponent<Engine::CameraComponent>())
         {
             cameraComponent->SetClearColor({0.08f, 0.12f, 0.2f});
             cameraComponent->SetFrustumGeometryCulling(true);
@@ -450,7 +598,7 @@ void SceneManager::LoadAndPlayDelayed(const std::string& p_path, bool p_absolute
     };
 }
 
-bool SceneManager::BeginPlaySandbox(std::string* p_error)
+bool SceneManager::BeginPlaySandbox(std::string* p_error, bool preloadReferences)
 {
     if (m_currentScene && (m_currentScene->IsPhysicsMutationDeferred() || m_currentScene->IsPhysicsSynchronizing()))
     {
@@ -480,7 +628,7 @@ bool SceneManager::BeginPlaySandbox(std::string* p_error)
 
     // Build the entire clone before publishing it as the current scene. An
     // invalid graph or failed instantiation therefore leaves Edit untouched.
-    const auto document = Engine::Serialize::ObjectGraphSerializer::SerializeScene(*m_currentScene);
+    const auto document = Engine::ObjectGraphSerializer::SerializeScene(*m_currentScene);
     if (document.Validate().HasErrors())
     {
         if (p_error)
@@ -488,11 +636,40 @@ bool SceneManager::BeginPlaySandbox(std::string* p_error)
         return false;
     }
 
-    Engine::Serialize::LoadPolicy policy;
-    policy.deferAssetReferenceResolution = true;
-    policy.invalidReferencePolicy = Engine::Serialize::InvalidReferencePolicy::Preserve;
+    struct PlayRead
+    {
+        Engine::AssetLoadService* service = nullptr;
+        ~PlayRead()
+        {
+            if (service)
+                service->EndManifestRead();
+        }
+    } read;
+    const bool preload = preloadReferences && !Engine::PathNamePersistentManager::Active();
+    if (preload)
+    {
+        auto* assets = Core::ServiceLocator::Contains<Engine::AssetLoadService>() ? &Core::ServiceLocator::Get<Engine::AssetLoadService>() : nullptr;
+        if (!assets || !assets->BeginManifestRead())
+        {
+            if (p_error)
+                *p_error = "Play reference preloading requires an active editor asset publication.";
+            return false;
+        }
+        read.service = assets;
+        std::string error;
+        if (!assets->PreloadPlayReferences(document, error))
+        {
+            if (p_error)
+                *p_error = std::move(error);
+            return false;
+        }
+    }
+
+    Engine::LoadPolicy policy;
+    policy.deferAssetReferenceResolution = !preload;
+    policy.invalidReferencePolicy = Engine::InvalidReferencePolicy::Preserve;
     policy.suppressGameObjectCreatedEvents = true;
-    auto result = Engine::Serialize::ObjectGraphInstantiator::InstantiateScene(document, policy);
+    auto result = Engine::ObjectGraphInstantiator::InstantiateScene(document, policy);
     if (!result.scene)
     {
         if (p_error)
@@ -503,6 +680,7 @@ bool SceneManager::BeginPlaySandbox(std::string* p_error)
     m_editSceneBeforePlay = m_currentScene;
     m_playSceneSandbox = std::move(result.scene);
     m_currentScene = m_playSceneSandbox.get();
+    std::replace(m_sceneOrder.begin(), m_sceneOrder.end(), m_editSceneBeforePlay, m_currentScene);
     m_playSandboxDirty = false;
 
     // This is a view activation, not a disk load. In particular, do not emit
@@ -540,8 +718,11 @@ bool SceneManager::ReplacePlaySandbox(std::unique_ptr<Scene> p_replacement, std:
         m_playSceneSandbox->Stop();
 
     auto previousSandbox = std::move(m_playSceneSandbox);
+    SceneRemovingEvent.Invoke(*previousSandbox);
     m_playSceneSandbox = std::move(p_replacement);
     m_currentScene = m_playSceneSandbox.get();
+    std::replace(m_sceneOrder.begin(), m_sceneOrder.end(), previousSandbox.get(), m_currentScene);
+    SceneAddedEvent.Invoke(*m_currentScene);
     m_playSandboxDirty = false;
     // Bind host services and script runtimes before Awake on the replacement.
     SceneLoadEvent.Invoke();
@@ -583,8 +764,10 @@ bool SceneManager::DiscardPlaySandbox(std::string* p_error)
     // Publish the suspended Edit scene before sandbox destruction so every
     // destruction callback resolves the current scene to the durable state.
     m_currentScene = m_editSceneBeforePlay;
+    std::replace(m_sceneOrder.begin(), m_sceneOrder.end(), sandbox.get(), m_currentScene);
     m_editSceneBeforePlay = nullptr;
     m_playSandboxDirty = false;
+    SceneRemovingEvent.Invoke(*sandbox);
     sandbox.reset();
 
     // Mirror the activation notification used by existing editor views without
@@ -614,10 +797,13 @@ void SceneManager::LoadEmptyScene()
     m_lastLoadedSceneDocument.reset();
 
     m_currentScene = new Scene();
+    m_currentSceneSessionId = ++m_nextSceneSessionId;
+    m_sceneOrder.push_back(m_currentScene);
     MarkCurrentSceneClean();
 
     SceneLoadEvent.Invoke();
     SceneLoadSucceededEvent.Invoke();
+    LoadedScenesChangedEvent.Invoke();
 }
 
 void SceneManager::LoadEmptyLightedScene()
@@ -639,6 +825,8 @@ void SceneManager::LoadEmptyLightedScene()
     m_lastLoadedSceneDocument.reset();
 
     m_currentScene = new Scene();
+    m_currentSceneSessionId = ++m_nextSceneSessionId;
+    m_sceneOrder.push_back(m_currentScene);
     MarkCurrentSceneClean();
 
     SceneLoadEvent.Invoke();
@@ -646,6 +834,7 @@ void SceneManager::LoadEmptyLightedScene()
 
     AppendSceneManagerTrace("LoadEmptyLightedScene end");
     SceneLoadSucceededEvent.Invoke();
+    LoadedScenesChangedEvent.Invoke();
 }
 
 bool SceneManager::LoadScene(const std::string& p_path, bool p_absolute)
@@ -659,7 +848,7 @@ bool SceneManager::LoadScene(
     const SceneLoadProgressCallback& p_progressCallback)
 {
     if (m_currentScene && (m_currentScene->IsPhysicsMutationDeferred() || m_currentScene->IsPhysicsSynchronizing())) return false;
-    namespace Profiling = NLS::Base::Profiling;
+    namespace Profiling = Base;
 
     const bool replacingPlaySandbox = IsPlaySandboxActive();
 
@@ -670,7 +859,7 @@ bool SceneManager::LoadScene(
         return false;
 
     ReportSceneLoadProgress(p_progressCallback, 0.08f, "Checking scene object graph cache");
-    std::optional<Engine::Serialize::ObjectGraphDocument> document;
+    std::optional<Engine::ObjectGraphDocument> document;
     {
         Profiling::PerformanceStageScope scope(
             Profiling::PerformanceStageDomain::Unknown,
@@ -702,15 +891,7 @@ bool SceneManager::LoadScene(
     if (!document.has_value())
     {
         ReportSceneLoadProgress(p_progressCallback, 0.12f, "Parsing scene object graph");
-        {
-            Profiling::PerformanceStageScope scope(
-                Profiling::PerformanceStageDomain::Unknown,
-                "SceneLoad.ParseObjectGraph",
-                Profiling::PerformanceStageThread::Main);
-            document = Engine::Serialize::ObjectGraphReader::Read(*fileText);
-            if (document.has_value())
-                scope.AddCounter("objectCount", document->objects.size());
-        }
+        document = ParseObjectGraphOnBackgroundThread(*fileText);
     }
     if (!replacingPlaySandbox)
         m_lastLoadedSceneDocument.reset();
@@ -743,11 +924,11 @@ bool SceneManager::LoadScene(
         ReportSceneLoadProgress(p_progressCallback, 0.20f, "Preparing replacement Play scene");
     }
 
-    Engine::Serialize::LoadPolicy loadPolicy;
+    Engine::LoadPolicy loadPolicy;
     loadPolicy.deferAssetReferenceResolution = true;
-    loadPolicy.invalidReferencePolicy = Engine::Serialize::InvalidReferencePolicy::Preserve;
+    loadPolicy.invalidReferencePolicy = Engine::InvalidReferencePolicy::Preserve;
     loadPolicy.suppressGameObjectCreatedEvents = replacingPlaySandbox;
-    Engine::Serialize::SceneInstantiationResult sceneResult;
+    Engine::SceneInstantiationResult sceneResult;
     {
         Profiling::PerformanceStageScope scope(
             Profiling::PerformanceStageDomain::Unknown,
@@ -755,11 +936,11 @@ bool SceneManager::LoadScene(
             Profiling::PerformanceStageThread::Main);
         scope.AddCounter("objectCount", document->objects.size());
         scope.AddCounter("documentValidationCount", 1u);
-        Engine::Serialize::InstantiationProgressCallback instantiationProgressCallback;
+        Engine::InstantiationProgressCallback instantiationProgressCallback;
         if (p_progressCallback)
         {
             instantiationProgressCallback = [&p_progressCallback](
-                const Engine::Serialize::InstantiationProgress& progress)
+                const Engine::InstantiationProgress& progress)
             {
                 ReportSceneLoadProgress(
                     p_progressCallback,
@@ -767,7 +948,7 @@ bool SceneManager::LoadScene(
                     progress.message);
             };
         }
-        sceneResult = Engine::Serialize::ObjectGraphInstantiator::InstantiateScene(
+        sceneResult = Engine::ObjectGraphInstantiator::InstantiateScene(
             *document,
             loadPolicy,
             instantiationProgressCallback);
@@ -781,6 +962,8 @@ bool SceneManager::LoadScene(
             return false;
 
         m_currentScene = new Scene();
+        m_currentSceneSessionId = ++m_nextSceneSessionId;
+        m_sceneOrder.push_back(m_currentScene);
         m_lastLoadedSceneDocument.reset();
         {
             Profiling::PerformanceStageScope scope(
@@ -790,6 +973,7 @@ bool SceneManager::LoadScene(
             SceneLoadEvent.Invoke();
         }
         MarkCurrentSceneClean();
+        LoadedScenesChangedEvent.Invoke();
         return false;
     }
 
@@ -804,6 +988,8 @@ bool SceneManager::LoadScene(
     }
 
     m_currentScene = scene.release();
+    m_currentSceneSessionId = ++m_nextSceneSessionId;
+    m_sceneOrder.push_back(m_currentScene);
     m_lastLoadedSceneDocument = std::move(*document);
     ReportSceneLoadProgress(p_progressCallback, 0.92f, "Activating loaded scene");
     {
@@ -822,8 +1008,504 @@ bool SceneManager::LoadScene(
         MarkCurrentSceneClean();
     }
     SceneLoadSucceededEvent.Invoke();
+    LoadedScenesChangedEvent.Invoke();
+    if (const uint64_t peakBytes = GetProcessPeakWorkingSetBytes(); peakBytes > 0u)
+    {
+        NLS_LOG_INFO("[Startup] SceneLoad peakWorkingSetBytes=" + std::to_string(peakBytes));
+    }
     ReportSceneLoadProgress(p_progressCallback, 1.0f, "Scene loaded");
     return true;
+}
+
+SceneManager::AdditionalScene SceneManager::TakeCurrentSceneForTransfer()
+{
+    AdditionalScene record;
+    if (!m_currentScene)
+        return record;
+
+    record.scene.reset(m_currentScene);
+    record.sourcePath = m_currentSceneSourcePath;
+    record.loadedFromDisk = m_currentSceneLoadedFromPath;
+    record.dirty = m_currentSceneDirty;
+    record.sessionId = m_currentSceneSessionId;
+    record.lastLoadedDocument = std::move(m_lastLoadedSceneDocument);
+    record.name = record.sourcePath.empty()
+        ? "Untitled Scene"
+        : std::filesystem::path(record.sourcePath).stem().string();
+    if (record.name.empty())
+        record.name = "Untitled Scene";
+
+    std::erase(m_sceneOrder, m_currentScene);
+    m_currentScene = nullptr;
+    m_currentSceneSessionId = 0u;
+    ForgetCurrentSceneSourcePath();
+    MarkCurrentSceneClean();
+    return record;
+}
+
+SceneManager::AdditionalScene* SceneManager::FindAdditionalScene(const Scene& scene)
+{
+    const auto found = std::find_if(m_additionalScenes.begin(), m_additionalScenes.end(), [&scene](const auto& entry) {
+        return entry.scene.get() == &scene;
+    });
+    return found == m_additionalScenes.end() ? nullptr : &*found;
+}
+
+const SceneManager::AdditionalScene* SceneManager::FindAdditionalScene(const Scene& scene) const
+{
+    const auto found = std::find_if(m_additionalScenes.begin(), m_additionalScenes.end(), [&scene](const auto& entry) {
+        return entry.scene.get() == &scene;
+    });
+    return found == m_additionalScenes.end() ? nullptr : &*found;
+}
+
+bool SceneManager::LoadSceneAdditive(
+    const std::string& p_path,
+    const bool p_absolute,
+    const SceneLoadProgressCallback& p_progressCallback)
+{
+    if (p_path.empty() || IsPlaySandboxActive())
+        return false;
+    for (const auto* scene : m_sceneOrder)
+    {
+        if (scene == nullptr)
+            continue;
+        if (GetSceneSourcePath(*scene) == ((p_absolute ? std::string{} : m_sceneRootFolder) + p_path))
+            return false;
+        if (scene->IsPhysicsMutationDeferred() || scene->IsPhysicsSynchronizing())
+            return false;
+    }
+
+    SceneManager staging(m_sceneRootFolder);
+    if (!staging.LoadScene(p_path, p_absolute, p_progressCallback))
+        return false;
+
+    auto record = staging.TakeCurrentSceneForTransfer();
+    if (!record.scene)
+        return false;
+    record.sessionId = ++m_nextSceneSessionId;
+    auto* addedScene = record.scene.get();
+    m_sceneOrder.push_back(addedScene);
+    m_additionalScenes.push_back(std::move(record));
+    SceneAddedEvent.Invoke(*addedScene);
+    LoadedScenesChangedEvent.Invoke();
+    return true;
+}
+
+Scene& SceneManager::CreateEmptyAdditiveScene(std::string name)
+{
+    if (IsPlaySandboxActive())
+        throw std::logic_error("Cannot add an editor scene while the Play sandbox is active.");
+    if (name.empty())
+    {
+        std::size_t suffix = m_sceneOrder.size() + 1u;
+        name = "Untitled Scene " + std::to_string(suffix);
+    }
+    AdditionalScene record;
+    record.scene = std::make_unique<Scene>();
+    record.name = std::move(name);
+    record.sessionId = ++m_nextSceneSessionId;
+    auto* created = record.scene.get();
+    m_sceneOrder.push_back(created);
+    m_additionalScenes.push_back(std::move(record));
+    SceneAddedEvent.Invoke(*created);
+    LoadedScenesChangedEvent.Invoke();
+    return *created;
+}
+
+std::vector<LoadedSceneInfo> SceneManager::GetLoadedScenes() const
+{
+    std::vector<LoadedSceneInfo> scenes;
+    scenes.reserve(m_sceneOrder.size());
+    for (const auto* scene : m_sceneOrder)
+    {
+        if (scene == nullptr)
+            continue;
+        if (scene == m_currentScene)
+        {
+            auto name = m_currentSceneSourcePath.empty()
+                ? std::string("Untitled Scene")
+                : std::filesystem::path(m_currentSceneSourcePath).stem().string();
+            if (name.empty()) name = "Untitled Scene";
+            scenes.push_back({const_cast<Scene*>(scene), std::move(name), m_currentSceneSourcePath,
+                m_currentSceneSessionId, m_currentSceneLoadedFromPath, m_currentSceneDirty, true});
+            continue;
+        }
+        if (const auto* entry = FindAdditionalScene(*scene))
+            scenes.push_back({entry->scene.get(), entry->name, entry->sourcePath, entry->sessionId,
+                entry->loadedFromDisk, entry->dirty, false});
+    }
+    return scenes;
+}
+
+bool SceneManager::IsLoadedScene(const Scene& scene) const
+{
+    return &scene == m_currentScene || FindAdditionalScene(scene) != nullptr;
+}
+
+std::string SceneManager::GetSceneSourcePath(const Scene& scene) const
+{
+    if (&scene == m_currentScene)
+        return m_currentSceneSourcePath;
+    if (const auto* entry = FindAdditionalScene(scene))
+        return entry->sourcePath;
+    return {};
+}
+
+bool SceneManager::HasUnsavedSceneChanges(const Scene& scene) const
+{
+    if (&scene == m_currentScene)
+        return m_currentSceneDirty;
+    if (const auto* entry = FindAdditionalScene(scene))
+        return entry->dirty;
+    return false;
+}
+
+uint64_t SceneManager::GetSceneSessionId(const Scene& scene) const
+{
+    if (&scene == m_currentScene)
+        return m_currentSceneSessionId;
+    if (const auto* entry = FindAdditionalScene(scene))
+        return entry->sessionId;
+    return 0u;
+}
+
+void SceneManager::MarkSceneDirty(Scene& scene)
+{
+    if (&scene == m_currentScene)
+    {
+        MarkCurrentSceneDirty();
+        return;
+    }
+    if (auto* entry = FindAdditionalScene(scene))
+    {
+        scene.MarkRenderContentChanged();
+        if (!entry->dirty)
+        {
+            entry->dirty = true;
+            SceneDirtyStateChangedEvent.Invoke(scene, true);
+        }
+    }
+}
+
+void SceneManager::MarkSceneClean(Scene& scene)
+{
+    if (&scene == m_currentScene)
+    {
+        MarkCurrentSceneClean();
+        return;
+    }
+    if (auto* entry = FindAdditionalScene(scene); entry && entry->dirty)
+    {
+        entry->dirty = false;
+        SceneDirtyStateChangedEvent.Invoke(scene, false);
+    }
+}
+
+bool SceneManager::SaveScene(Scene& scene, const std::string& path)
+{
+    if (&scene == m_currentScene)
+        return SaveCurrentScene(path);
+    auto* entry = FindAdditionalScene(scene);
+    if (entry == nullptr || IsPlaySandboxActive() || path.empty() || !SaveSceneToPath(scene, path))
+        return false;
+    MarkSceneSaved(scene, path);
+    return true;
+}
+
+void SceneManager::MarkSceneSaved(Scene& scene, const std::string& path)
+{
+    if (path.empty())
+        return;
+    if (&scene == m_currentScene)
+    {
+        StoreCurrentSceneSourcePath(path);
+        MarkCurrentSceneClean();
+        return;
+    }
+    auto* entry = FindAdditionalScene(scene);
+    if (!entry)
+        return;
+    const bool wasDirty = entry->dirty;
+    entry->sourcePath = path;
+    entry->name = std::filesystem::path(path).stem().string();
+    if (entry->name.empty()) entry->name = "Untitled Scene";
+    entry->loadedFromDisk = true;
+    entry->dirty = false;
+    if (wasDirty)
+        SceneDirtyStateChangedEvent.Invoke(scene, false);
+    LoadedScenesChangedEvent.Invoke();
+}
+
+bool SceneManager::SetActiveScene(Scene& scene)
+{
+    if (&scene == m_currentScene)
+        return true;
+    if (IsPlaySandboxActive() || !m_currentScene ||
+        m_currentScene->IsPhysicsMutationDeferred() || m_currentScene->IsPhysicsSynchronizing())
+        return false;
+
+    const auto found = std::find_if(m_additionalScenes.begin(), m_additionalScenes.end(), [&scene](const auto& entry) {
+        return entry.scene.get() == &scene;
+    });
+    if (found == m_additionalScenes.end() || scene.IsPhysicsMutationDeferred() || scene.IsPhysicsSynchronizing())
+        return false;
+
+    const auto oldPath = m_currentSceneSourcePath;
+    const auto oldDirty = m_currentSceneDirty;
+    AdditionalScene previous;
+    previous.scene.reset(m_currentScene);
+    previous.sourcePath = std::move(m_currentSceneSourcePath);
+    previous.loadedFromDisk = m_currentSceneLoadedFromPath;
+    previous.dirty = m_currentSceneDirty;
+    previous.sessionId = m_currentSceneSessionId;
+    previous.lastLoadedDocument = std::move(m_lastLoadedSceneDocument);
+    previous.name = previous.sourcePath.empty()
+        ? "Untitled Scene"
+        : std::filesystem::path(previous.sourcePath).stem().string();
+    if (previous.name.empty()) previous.name = "Untitled Scene";
+
+    auto next = std::move(*found);
+    m_additionalScenes.erase(found);
+    m_currentScene = next.scene.release();
+    m_currentSceneSourcePath = std::move(next.sourcePath);
+    m_currentSceneLoadedFromPath = next.loadedFromDisk;
+    m_currentSceneDirty = next.dirty;
+    m_currentSceneSessionId = next.sessionId;
+    m_lastLoadedSceneDocument = std::move(next.lastLoadedDocument);
+    m_additionalScenes.push_back(std::move(previous));
+
+    if (oldPath != m_currentSceneSourcePath)
+        CurrentSceneSourcePathChangedEvent.Invoke(m_currentSceneSourcePath);
+    if (oldDirty != m_currentSceneDirty)
+        CurrentSceneDirtyStateChangedEvent.Invoke(m_currentSceneDirty);
+    SceneLoadEvent.Invoke();
+    LoadedScenesChangedEvent.Invoke();
+    return true;
+}
+
+bool SceneManager::UnloadScene(Scene& scene)
+{
+    if (IsPlaySandboxActive() || scene.IsPhysicsMutationDeferred() || scene.IsPhysicsSynchronizing())
+        return false;
+    if (&scene == m_currentScene)
+    {
+        if (m_additionalScenes.empty())
+        {
+            UnloadCurrentScene();
+            return m_currentScene == nullptr;
+        }
+        auto* replacement = m_additionalScenes.back().scene.get();
+        if (!replacement || !SetActiveScene(*replacement))
+            return false;
+    }
+    const auto found = std::find_if(m_additionalScenes.begin(), m_additionalScenes.end(), [&scene](const auto& entry) {
+        return entry.scene.get() == &scene;
+    });
+    if (found == m_additionalScenes.end())
+        return false;
+    SceneRemovingEvent.Invoke(scene);
+    std::erase(m_sceneOrder, &scene);
+    m_additionalScenes.erase(found);
+    SceneUnloadEvent.Invoke();
+    LoadedScenesChangedEvent.Invoke();
+    return true;
+}
+
+std::optional<ObjectGraphDocument> NLS::Engine::ReadSceneAsset(
+    const AssetLoadService& assets, const RuntimeAssetRef& reference, std::string& error)
+{
+    AssetLoadError loadError;
+    const auto loaded = assets.LoadArtifact(reference, loadError, Core::ArtifactType::Scene, "scene");
+    if (!loaded)
+    {
+        error = std::move(loadError.message);
+        return {};
+    }
+    auto document = ReadObjectGraphArtifact(loaded->container.payload);
+    if (!document || document->format != "Nullus.ObjectGraph.Scene")
+    {
+        error = "Scene artifact contains an invalid scene object graph.";
+        return {};
+    }
+    error.clear();
+    return document;
+}
+
+bool SceneManager::LoadSceneAsset(
+    AssetLoadService& assets,
+    const RuntimeAssetRef& reference,
+    const SceneLoadProgressCallback& progressCallback)
+{
+    const auto database = assets.BeginManifestRead();
+    if (!database)
+        return false;
+    struct ManifestReadGuard
+    {
+        AssetLoadService& assets;
+        ~ManifestReadGuard() { assets.EndManifestRead(); }
+    } manifestRead{assets};
+    return LoadPublishedScene(*database, &assets, reference, progressCallback);
+}
+
+bool SceneManager::LoadSceneAsset(
+    const RuntimeAssetDatabase& database,
+    const RuntimeAssetRef& reference,
+    const SceneLoadProgressCallback& progressCallback)
+{
+    return database.PlayerFiles() && LoadPublishedScene(database, nullptr, reference, progressCallback);
+}
+
+bool SceneManager::LoadPublishedScene(
+    const RuntimeAssetDatabase& database, const AssetLoadService* development,
+    const RuntimeAssetRef& reference, const SceneLoadProgressCallback& progressCallback)
+{
+    if (m_currentScene && (m_currentScene->IsPhysicsMutationDeferred() || m_currentScene->IsPhysicsSynchronizing()))
+        return false;
+    const bool replacingPlaySandbox = IsPlaySandboxActive();
+    const auto* sceneEntry = database.Resolve(reference);
+    if (!sceneEntry || sceneEntry->artifactType != Core::ArtifactType::Scene)
+        return false;
+    const auto read = [&](const RuntimeAssetManifestEntry& entry, std::string& error) -> std::optional<ObjectGraphDocument>
+    {
+        if (const auto* files = database.PlayerFiles())
+        {
+            const auto file = files->Read(entry.Reference(), entry.artifactType, error);
+            return file ? ReadObjectGraphArtifact(file->payload) : std::nullopt;
+        }
+        if (!development)
+            return std::nullopt;
+        AssetLoadError failure;
+        const auto artifact = development->LoadArtifact(entry.Reference(), failure, entry.artifactType, entry.loaderId);
+        if (!artifact)
+        {
+            error = std::move(failure.message);
+            return std::nullopt;
+        }
+        return ReadObjectGraphArtifact(artifact->container.payload);
+    };
+    std::string sceneError;
+    auto document = read(*sceneEntry, sceneError);
+    if (!document || document->format != "Nullus.ObjectGraph.Scene")
+        return false;
+    const PrefabGraphResolver prefabResolver =
+        [&](const ObjectIdentifier& identifier, std::string& error) -> std::optional<ObjectGraphDocument>
+    {
+        const auto* entry = database.ResolveObject(identifier);
+        if (!entry || entry->artifactType != Core::ArtifactType::Prefab)
+        {
+            error = "Scene artifact references a missing cooked Prefab.";
+            return std::nullopt;
+        }
+        auto prefab = read(*entry, error);
+        if (!prefab || prefab->format != "Nullus.ObjectGraph.Prefab")
+        {
+            if (error.empty())
+                error = "Cooked Prefab artifact contains an invalid ObjectGraph document.";
+            return std::nullopt;
+        }
+        return prefab;
+    };
+
+    std::string expansionError;
+    if (!ExpandPrefabInstances(*document, prefabResolver, expansionError))
+        return false;
+
+    if (!replacingPlaySandbox)
+    {
+        ReportSceneLoadProgress(progressCallback, 0.20f, "Unloading previous scene");
+        UnloadCurrentScene();
+    }
+    else
+    {
+        ReportSceneLoadProgress(progressCallback, 0.20f, "Preparing replacement Play scene");
+    }
+    LoadPolicy loadPolicy;
+    loadPolicy.deferAssetReferenceResolution = true;
+    loadPolicy.invalidReferencePolicy = InvalidReferencePolicy::Preserve;
+    loadPolicy.suppressGameObjectCreatedEvents = replacingPlaySandbox;
+    InstantiationProgressCallback instantiationProgress;
+    if (progressCallback)
+    {
+        instantiationProgress = [&progressCallback](const InstantiationProgress& progress)
+        {
+            ReportSceneLoadProgress(
+                progressCallback,
+                0.20f + progress.normalizedProgress * 0.70f,
+                progress.message);
+        };
+    }
+    auto result = ObjectGraphInstantiator::InstantiateScene(
+        *document,
+        loadPolicy,
+        instantiationProgress);
+    if (!result.scene && replacingPlaySandbox)
+        return false;
+
+    if (!result.scene)
+    {
+        m_currentScene = new Scene();
+        m_currentSceneSessionId = ++m_nextSceneSessionId;
+        m_sceneOrder.push_back(m_currentScene);
+        m_lastLoadedSceneDocument.reset();
+        SceneLoadEvent.Invoke();
+        MarkCurrentSceneClean();
+        LoadedScenesChangedEvent.Invoke();
+        return false;
+    }
+
+    if (replacingPlaySandbox)
+    {
+        std::string sandboxError;
+        if (!ReplacePlaySandbox(std::move(result.scene), &sandboxError))
+            return false;
+    }
+    else
+    {
+        m_currentScene = result.scene.release();
+        m_currentSceneSessionId = ++m_nextSceneSessionId;
+        m_sceneOrder.push_back(m_currentScene);
+    }
+
+    m_lastLoadedSceneDocument = std::move(*document);
+    StoreCurrentSceneSourcePath(database.PlayerFiles() ? "artifact:" + sceneEntry->filePath + "#" + std::to_string(sceneEntry->localIdentifierInFile) :
+                                                         "artifact:" + sceneEntry->assetId.ToString() + "/" + sceneEntry->subAssetKey);
+    MarkCurrentSceneClean();
+    if (!replacingPlaySandbox)
+        SceneLoadEvent.Invoke();
+    SceneLoadSucceededEvent.Invoke();
+    LoadedScenesChangedEvent.Invoke();
+    ReportSceneLoadProgress(progressCallback, 1.0f, "Scene loaded");
+    return true;
+}
+
+bool SceneManager::LoadSceneAssetBySourcePath(
+    AssetLoadService& assets,
+    const std::string& path,
+    const SceneLoadProgressCallback& progressCallback)
+{
+    const auto sourcePath = MakeSceneManifestSourcePath(m_sceneRootFolder, path);
+    if (!sourcePath.has_value())
+        return false;
+
+    const auto database = assets.CurrentManifestSnapshot();
+    if (!database)
+        return false;
+    const auto* entry = database->ResolveSourcePath(*sourcePath, Core::ArtifactType::Scene);
+    if (entry == nullptr)
+        return false;
+
+    return LoadSceneAsset(assets, entry->Reference(), progressCallback);
+}
+
+bool SceneManager::LoadSceneAssetBySourcePath(
+    const RuntimeAssetDatabase& database,
+    const std::string& path,
+    const SceneLoadProgressCallback& progressCallback)
+{
+    const auto source = MakeSceneManifestSourcePath(m_sceneRootFolder, path);
+    const auto* entry = source ? database.ResolveSourcePath(*source, Core::ArtifactType::Scene) : nullptr;
+    return entry && LoadSceneAsset(database, entry->Reference(), progressCallback);
 }
 
 bool SceneManager::SaveCurrentScene(const std::string& p_path)
@@ -839,7 +1521,7 @@ bool SceneManager::SaveCurrentScene(const std::string& p_path)
     return true;
 }
 
-bool SceneManager::SaveSceneToPath(const Scene& p_scene, const std::string& p_path)
+bool SceneManager::SaveSceneToPath(const class Scene& p_scene, const std::string& p_path)
 {
     if (p_scene.IsSerializationReadOnly())
     {
@@ -849,37 +1531,20 @@ bool SceneManager::SaveSceneToPath(const Scene& p_scene, const std::string& p_pa
     if (p_path.empty())
         return false;
 
-    const auto document = Engine::Serialize::ObjectGraphSerializer::SerializeScene(p_scene);
+    const auto document = Engine::ObjectGraphSerializer::SerializeScene(p_scene);
     if (document.Validate().HasErrors())
         return false;
 
-    return WriteTextFileAtomically(p_path, Engine::Serialize::ObjectGraphWriter::Write(document));
+    return WriteTextFileAtomically(p_path, Engine::ObjectGraphWriter::Write(document));
 }
-
-// bool SceneManager::LoadSceneFromMemory(tinyxml2::XMLDocument& p_doc)
-//{
-//	if (!p_doc.Error())
-//	{
-//		tinyxml2::XMLNode* root = p_doc.FirstChild();
-//		if (root)
-//		{
-//			tinyxml2::XMLNode* sceneNode = root->FirstChildElement("scene");
-//			if (sceneNode)
-//			{
-//				LoadEmptyScene();
-//				m_currentScene->OnDeserialize(p_doc, sceneNode);
-//				return true;
-//			}
-//		}
-//	}
-//
-//	Windowing::Dialogs::MessageBox message("Scene loading failed", "The scene you are trying to load was not found or corrupted", Windowing::Dialogs::MessageBox::EMessageType::ERROR, Windowing::Dialogs::MessageBox::EButtonLayout::OK, true);
-//	return false;
-// }
 
 void SceneManager::UnloadCurrentScene()
 {
     if (m_currentScene && (m_currentScene->IsPhysicsMutationDeferred() || m_currentScene->IsPhysicsSynchronizing())) return;
+    if (std::any_of(m_additionalScenes.begin(), m_additionalScenes.end(), [](const auto& entry) {
+            return entry.scene && (entry.scene->IsPhysicsMutationDeferred() || entry.scene->IsPhysicsSynchronizing());
+        }))
+        return;
     if (IsPlaySandboxActive())
     {
         // Runtime scene replacement during Play must not expose or destroy the
@@ -891,16 +1556,24 @@ void SceneManager::UnloadCurrentScene()
         return;
     }
 
+    const bool hadScenes = m_currentScene != nullptr || !m_additionalScenes.empty();
+    for (const auto& info : GetLoadedScenes())
+        if (info.scene)
+            SceneRemovingEvent.Invoke(*info.scene);
     m_lastLoadedSceneDocument.reset();
+    m_additionalScenes.clear();
+    m_sceneOrder.clear();
     if (m_currentScene)
     {
         delete m_currentScene;
         m_currentScene = nullptr;
         SceneUnloadEvent.Invoke();
     }
-
+    m_currentSceneSessionId = 0u;
     ForgetCurrentSceneSourcePath();
     MarkCurrentSceneClean();
+    if (hadScenes && m_currentScene == nullptr)
+        LoadedScenesChangedEvent.Invoke();
 }
 
 bool SceneManager::HasCurrentScene() const
@@ -908,14 +1581,22 @@ bool SceneManager::HasCurrentScene() const
     return m_currentScene;
 }
 
-Engine::SceneSystem::Scene* SceneManager::GetCurrentScene() const
+Engine::Scene* SceneManager::GetCurrentScene() const
 {
     return m_currentScene;
 }
 
-const Engine::Serialize::ObjectGraphDocument* SceneManager::GetLastLoadedSceneDocument() const
+const Engine::ObjectGraphDocument* SceneManager::GetLastLoadedSceneDocument() const
 {
     return m_lastLoadedSceneDocument ? &*m_lastLoadedSceneDocument : nullptr;
+}
+
+const Engine::ObjectGraphDocument* SceneManager::GetLastLoadedSceneDocument(const Scene& scene) const
+{
+    if (&scene == m_currentScene)
+        return GetLastLoadedSceneDocument();
+    const auto* entry = FindAdditionalScene(scene);
+    return entry && entry->lastLoadedDocument ? &*entry->lastLoadedDocument : nullptr;
 }
 
 std::string SceneManager::GetCurrentSceneSourcePath() const

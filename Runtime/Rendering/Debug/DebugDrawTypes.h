@@ -9,7 +9,7 @@
 #include "Rendering/Data/PipelineState.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::Debug
+namespace NLS::Render
 {
     enum class DebugDrawCategory : uint8_t
     {

@@ -9,9 +9,9 @@
 #include <stdexcept>
 #include <vector>
 
-namespace NLS::ECS::Detail
+namespace NLS::ECS
 {
-namespace Jobs = Base::Jobs;
+namespace Jobs = Base;
 struct JobBatch::Impl
 {
     struct Work
@@ -33,17 +33,17 @@ struct JobBatch::Impl
             finished.fetch_add(1, std::memory_order_release);
         }
     };
-    struct SingleJob : Jobs::IJob
+    struct SingleJob : Base::IJob
     {
         std::shared_ptr<Work> work;
         void Execute() { work->Execute(0); }
     };
-    struct ParallelJob : Jobs::IJobParallelFor
+    struct ParallelJob : Base::IJobParallelFor
     {
         std::shared_ptr<Work> work;
         void Execute(uint32_t index) { work->Execute(index); }
     };
-    struct Pending { Jobs::JobHandle handle; std::shared_ptr<Work> work; };
+    struct Pending { Base::JobHandle handle; std::shared_ptr<Work> work; };
     std::vector<Pending> pending;
     size_t jobCount = 0;
 };
@@ -51,10 +51,10 @@ namespace
 {
 void CheckScheduling()
 {
-    if (!Jobs::IsJobSystemInitialized()) throw std::logic_error("Initialize the shared JobSystem before scheduling ECS jobs");
+    if (!Base::IsJobSystemInitialized()) throw std::logic_error("Initialize the shared JobSystem before scheduling ECS jobs");
     // Reject before submitting anything: returning early from a forbidden wait
     // would otherwise leave callbacks accessing borrowed storage.
-    if (Jobs::IsJobSyncWaitDisallowedForCurrentThread()) throw std::logic_error("Joined ECS jobs require a scope that permits JobSystem completion");
+    if (Base::IsJobSyncWaitDisallowedForCurrentThread()) throw std::logic_error("Joined ECS jobs require a scope that permits JobSystem completion");
 }
 }
 JobBatch::JobBatch() : m_impl(std::make_unique<Impl>()) {}
@@ -69,8 +69,8 @@ void JobBatch::Add(std::function<void()> function, const char* debugName)
     work->function = [function = std::move(function)](size_t) { function(); }; work->expected = 1;
     m_impl->pending.push_back({{}, work}); // Allocate before scheduling.
     auto& pending = m_impl->pending.back();
-    Jobs::JobScheduleOptions options; options.debugName = debugName;
-    pending.handle = Jobs::Schedule(Impl::SingleJob{{}, std::move(work)}, options);
+    Base::JobScheduleOptions options; options.debugName = debugName;
+    pending.handle = Base::Schedule(Impl::SingleJob{{}, std::move(work)}, options);
     if (!pending.handle.id) { m_impl->pending.pop_back(); throw std::runtime_error("JobSystem rejected an ECS system job"); }
     ++m_impl->jobCount;
 }
@@ -83,10 +83,10 @@ void JobBatch::AddParallelFor(size_t count, size_t grain, std::function<void(siz
     auto work = std::make_shared<Impl::Work>(); work->function = std::move(function); work->expected = count;
     m_impl->pending.push_back({{}, work});
     auto& pending = m_impl->pending.back();
-    Jobs::JobParallelForScheduleOptions options; options.batchSize = static_cast<uint32_t>(grain); options.debugName = debugName;
-    const auto lanes = std::max(1u, Jobs::GetJobWorkerCount() + 1u);
-    const auto shards = Jobs::CalculateJobCountWithMinIndicesPerJob(static_cast<int>(count), static_cast<int>(grain), static_cast<int>(lanes));
-    pending.handle = Jobs::ScheduleParallelFor(Impl::ParallelJob{{}, std::move(work)}, static_cast<uint32_t>(count), options);
+    Base::JobParallelForScheduleOptions options; options.batchSize = static_cast<uint32_t>(grain); options.debugName = debugName;
+    const auto lanes = std::max(1u, Base::GetJobWorkerCount() + 1u);
+    const auto shards = Base::CalculateJobCountWithMinIndicesPerJob(static_cast<int>(count), static_cast<int>(grain), static_cast<int>(lanes));
+    pending.handle = Base::ScheduleParallelFor(Impl::ParallelJob{{}, std::move(work)}, static_cast<uint32_t>(count), options);
     if (!pending.handle.id) { m_impl->pending.pop_back(); throw std::runtime_error("JobSystem rejected an ECS parallel range"); }
     m_impl->jobCount += static_cast<size_t>(shards);
 }
@@ -95,7 +95,7 @@ void JobBatch::Wait()
     std::exception_ptr error;
     for (auto& pending : m_impl->pending)
     {
-        Jobs::Complete(pending.handle);
+        Base::Complete(pending.handle);
         auto& work = *pending.work;
         std::lock_guard lock(work.mutex);
         if (!error) error = work.error;

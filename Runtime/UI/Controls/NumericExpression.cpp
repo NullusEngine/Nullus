@@ -5,7 +5,7 @@
 #include <cstdlib>
 #include <vector>
 
-namespace NLS::UI::Controls
+namespace NLS::UI
 {
 namespace
 {
@@ -322,4 +322,4 @@ ExpressionValue EvaluateExpression(std::string_view text)
 {
     return Parser(text).Parse();
 }
-} // namespace NLS::UI::Controls
+} // namespace NLS::UI

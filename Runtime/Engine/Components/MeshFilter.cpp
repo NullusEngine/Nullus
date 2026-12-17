@@ -1,4 +1,5 @@
 #include "Components/MeshFilter.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
 #include "Components/MeshRenderer.h"
 #include "Core/ResourceManagement/MeshManager.h"
@@ -13,19 +14,19 @@
 #include <cctype>
 #include <filesystem>
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
 namespace
 {
-NLS::Engine::Serialize::ObjectIdentifier MakeMeshPathObjectIdentifier(const std::string& path)
+NLS::Engine::ObjectIdentifier MakeMeshPathObjectIdentifier(const std::string& path)
 {
     if (path.empty())
         return {};
 
     const auto guid = NLS::Guid::NewDeterministic("NLS.MeshReference:" + path);
-    return NLS::Engine::Serialize::ObjectIdentifier::Asset(
-        NLS::Engine::Serialize::AssetId(guid),
-        NLS::Engine::Serialize::MakeLocalIdentifierInFile(guid, path),
+    return NLS::Engine::ObjectIdentifier::Asset(
+        NLS::Engine::AssetId(guid),
+        NLS::Engine::MakeLocalIdentifierInFile(guid, path),
         path);
 }
 
@@ -35,14 +36,14 @@ bool MeshArtifactPathExists(const std::string& path)
         return false;
 
     std::error_code error;
-    const auto resolvedPath = Core::ResourceManagement::MeshManager::ResolveResourcePath(path);
+    const auto resolvedPath = Core::MeshManager::ResolveResourcePath(path);
     return !resolvedPath.empty() &&
-        std::filesystem::is_regular_file(resolvedPath, error) &&
-        NLS::Render::Assets::IsMeshArtifactFile(resolvedPath);
+        NLS::Core::FilesystemQuery::IsRegularFile(resolvedPath).value &&
+        NLS::Render::IsMeshArtifactFile(resolvedPath);
 }
 
-Render::Resources::Mesh* TryLoadCanonicalPrimitiveMesh(
-    Core::ResourceManagement::MeshManager& meshManager,
+Render::Mesh* TryLoadCanonicalPrimitiveMesh(
+    Core::MeshManager& meshManager,
     const std::string& path)
 {
     const auto primitiveType = NLS::Engine::TryGetPrimitiveTypeFromMeshResourcePath(path);
@@ -94,7 +95,7 @@ uint64_t MeshFilter::GetRenderRevision() const
     return m_renderRevision;
 }
 
-void MeshFilter::SetMesh(Render::Resources::Mesh* p_mesh)
+void MeshFilter::SetMesh(Render::Mesh* p_mesh)
 {
     m_transientMesh.reset();
     mesh = p_mesh;
@@ -116,13 +117,13 @@ void MeshFilter::SetMeshPath(const std::string& p_path)
         return;
     }
 
-    if (!Core::ServiceLocator::Contains<Core::ResourceManagement::MeshManager>())
+    if (!Core::ServiceLocator::Contains<Core::MeshManager>())
     {
         NotifyMeshChanged();
         return;
     }
 
-    auto& meshManager = NLS_SERVICE(Core::ResourceManagement::MeshManager);
+    auto& meshManager = NLS_SERVICE(Core::MeshManager);
     auto* resolvedMesh = meshManager.GetResource(p_path, false);
 
     if (resolvedMesh == nullptr)
@@ -131,17 +132,17 @@ void MeshFilter::SetMeshPath(const std::string& p_path)
         return;
     }
 
-    NLS::Engine::Serialize::ObjectIdentifier existingMeshIdentifier;
+    NLS::Engine::ObjectIdentifier existingMeshIdentifier;
     const bool meshAlreadyHasPersistentIdentity =
-        NLS::Engine::Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(
+        NLS::Engine::PersistentManager::Instance().InstanceIDToObjectIdentifier(
             resolvedMesh->GetInstanceID(),
             existingMeshIdentifier);
     auto identifier = MakeMeshPathObjectIdentifier(p_path);
     if (!meshAlreadyHasPersistentIdentity && identifier.IsValid())
     {
         const auto instanceID =
-            NLS::Engine::Serialize::PersistentManager::Instance().BindObjectIdentifier(*resolvedMesh, identifier);
-        if (instanceID != NLS::Engine::Serialize::InstanceID_None)
+            NLS::Engine::PersistentManager::Instance().BindObjectIdentifier(*resolvedMesh, identifier);
+        if (instanceID != NLS::Engine::InstanceID_None)
             mesh.SetInstanceID(instanceID);
     }
 
@@ -149,15 +150,15 @@ void MeshFilter::SetMeshPath(const std::string& p_path)
     m_meshPath = p_path;
 }
 
-void MeshFilter::SetResolvedMeshFromReference(Render::Resources::Mesh* p_mesh)
+void MeshFilter::SetResolvedMeshFromReference(Render::Mesh* p_mesh)
 {
     if (p_mesh)
     {
-        NLS::Engine::Serialize::ObjectIdentifier identifier;
-        if (NLS::Engine::Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(
+        NLS::Engine::ObjectIdentifier identifier;
+        if (NLS::Engine::PersistentManager::Instance().InstanceIDToObjectIdentifier(
                 mesh.GetInstanceID(),
                 identifier) &&
-            !NLS::Engine::Serialize::BindResolvedObjectReference(*p_mesh, mesh))
+            !NLS::Engine::BindResolvedObjectReference(*p_mesh, mesh))
         {
             return;
         }
@@ -165,7 +166,7 @@ void MeshFilter::SetResolvedMeshFromReference(Render::Resources::Mesh* p_mesh)
         m_transientMesh.reset();
         if (mesh.Get() != p_mesh)
             mesh = p_mesh;
-        if (NLS::Engine::Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(
+        if (NLS::Engine::PersistentManager::Instance().InstanceIDToObjectIdentifier(
                 mesh.GetInstanceID(),
                 identifier))
         {
@@ -176,8 +177,8 @@ void MeshFilter::SetResolvedMeshFromReference(Render::Resources::Mesh* p_mesh)
     else
     {
         m_transientMesh.reset();
-        NLS::Engine::Serialize::ObjectIdentifier identifier;
-        if (NLS::Engine::Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(
+        NLS::Engine::ObjectIdentifier identifier;
+        if (NLS::Engine::PersistentManager::Instance().InstanceIDToObjectIdentifier(
                 mesh.GetInstanceID(),
                 identifier))
         {
@@ -188,24 +189,24 @@ void MeshFilter::SetResolvedMeshFromReference(Render::Resources::Mesh* p_mesh)
     NotifyMeshChanged();
 }
 
-void MeshFilter::SetResolvedTransientMeshFromReference(std::shared_ptr<Render::Resources::Mesh> p_mesh)
+void MeshFilter::SetResolvedTransientMeshFromReference(std::shared_ptr<Render::Mesh> p_mesh)
 {
     auto* rawMesh = p_mesh.get();
     if (rawMesh)
     {
-        NLS::Engine::Serialize::ObjectIdentifier identifier;
+        NLS::Engine::ObjectIdentifier identifier;
         const bool hasPersistentIdentity =
-            NLS::Engine::Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(
+            NLS::Engine::PersistentManager::Instance().InstanceIDToObjectIdentifier(
                 mesh.GetInstanceID(),
                 identifier);
         const bool boundPersistentReference = !hasPersistentIdentity ||
-            NLS::Engine::Serialize::BindResolvedObjectReference(*rawMesh, mesh);
+            NLS::Engine::BindResolvedObjectReference(*rawMesh, mesh);
 
         m_transientMesh = std::move(p_mesh);
         if (boundPersistentReference && mesh.Get() != rawMesh)
             mesh = rawMesh;
         if (boundPersistentReference &&
-            NLS::Engine::Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(
+            NLS::Engine::PersistentManager::Instance().InstanceIDToObjectIdentifier(
                 mesh.GetInstanceID(),
                 identifier))
         {
@@ -233,7 +234,7 @@ std::shared_ptr<MeshFilter::Mesh> MeshFilter::GetResolvedTransientMesh() const
     return m_transientMesh;
 }
 
-Render::Resources::Mesh* MeshFilter::ResolveMesh()
+Render::Mesh* MeshFilter::ResolveMesh()
 {
     if (m_transientMesh)
         return m_transientMesh.get();
@@ -241,21 +242,21 @@ Render::Resources::Mesh* MeshFilter::ResolveMesh()
     if (auto* directMesh = mesh.Get())
         return directMesh;
 
-    NLS::Engine::Serialize::ObjectIdentifier identifier;
-    if (NLS::Engine::Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(
+    NLS::Engine::ObjectIdentifier identifier;
+    if (NLS::Engine::PersistentManager::Instance().InstanceIDToObjectIdentifier(
             mesh.GetInstanceID(),
             identifier) &&
         identifier.IsAsset())
     {
-        const auto path = NLS::Engine::Serialize::ResolveAssetReferencePath(identifier);
+        const auto path = NLS::Engine::ResolveAssetReferencePath(identifier);
         if (path.empty())
             return nullptr;
 
-        if (!Core::ServiceLocator::Contains<Core::ResourceManagement::MeshManager>())
+        if (!Core::ServiceLocator::Contains<Core::MeshManager>())
             return nullptr;
 
-        auto& meshManager = NLS_SERVICE(Core::ResourceManagement::MeshManager);
-        auto* resolvedMesh = meshManager.GetResource(path, false);
+        auto& meshManager = NLS_SERVICE(Core::MeshManager);
+        auto* resolvedMesh = meshManager.GetResource(path, PathNamePersistentManager::Active() != nullptr);
         if (!resolvedMesh)
         {
             const auto primitiveType = NLS::Engine::TryGetPrimitiveTypeFromMeshResourcePath(path);
@@ -270,7 +271,7 @@ Render::Resources::Mesh* MeshFilter::ResolveMesh()
             return nullptr;
         }
 
-        if (!NLS::Engine::Serialize::BindResolvedObjectReference(*resolvedMesh, mesh))
+        if (!NLS::Engine::BindResolvedObjectReference(*resolvedMesh, mesh))
             return nullptr;
 
         m_meshPath = path;
@@ -282,27 +283,27 @@ Render::Resources::Mesh* MeshFilter::ResolveMesh()
     if (m_meshPath.empty())
         return nullptr;
 
-    if (!Core::ServiceLocator::Contains<Core::ResourceManagement::MeshManager>())
+    if (!Core::ServiceLocator::Contains<Core::MeshManager>())
         return nullptr;
 
-    auto& meshManager = NLS_SERVICE(Core::ResourceManagement::MeshManager);
+    auto& meshManager = NLS_SERVICE(Core::MeshManager);
     auto* resolvedMesh = meshManager.GetResource(m_meshPath, false);
     if (!resolvedMesh)
         resolvedMesh = TryLoadCanonicalPrimitiveMesh(meshManager, m_meshPath);
     if (!resolvedMesh)
         return nullptr;
 
-    NLS::Engine::Serialize::ObjectIdentifier existingMeshIdentifier;
+    NLS::Engine::ObjectIdentifier existingMeshIdentifier;
     const bool meshAlreadyHasPersistentIdentity =
-        NLS::Engine::Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(
+        NLS::Engine::PersistentManager::Instance().InstanceIDToObjectIdentifier(
             resolvedMesh->GetInstanceID(),
             existingMeshIdentifier);
     auto meshPathIdentifier = MakeMeshPathObjectIdentifier(m_meshPath);
     if (!meshAlreadyHasPersistentIdentity && meshPathIdentifier.IsValid())
     {
         const auto meshPathInstanceID =
-            NLS::Engine::Serialize::PersistentManager::Instance().BindObjectIdentifier(*resolvedMesh, meshPathIdentifier);
-        if (meshPathInstanceID != NLS::Engine::Serialize::InstanceID_None)
+            NLS::Engine::PersistentManager::Instance().BindObjectIdentifier(*resolvedMesh, meshPathIdentifier);
+        if (meshPathInstanceID != NLS::Engine::InstanceID_None)
             mesh.SetInstanceID(meshPathInstanceID);
     }
 
@@ -315,40 +316,40 @@ std::string MeshFilter::GetModelPath() const
     return m_meshPath;
 }
 
-NLS::Engine::Serialize::PPtr<MeshFilter::Mesh> MeshFilter::GetMeshReference() const
+NLS::Engine::ObjectRef<MeshFilter::Mesh> MeshFilter::GetMeshReference() const
 {
     return mesh;
 }
 
-void MeshFilter::SetMeshReference(NLS::Engine::Serialize::PPtr<Mesh> p_reference)
+void MeshFilter::SetMeshReference(NLS::Engine::ObjectRef<Mesh> p_reference)
 {
     m_transientMesh.reset();
     mesh = p_reference;
-    NLS::Engine::Serialize::ObjectIdentifier identifier;
-    if (NLS::Engine::Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(mesh.GetInstanceID(), identifier))
-        SetModelPathHint(identifier.guid.IsValid() ? identifier.filePath : std::string {});
+    NLS::Engine::ObjectIdentifier identifier;
+    if (NLS::Engine::PersistentManager::Instance().InstanceIDToObjectIdentifier(mesh.GetInstanceID(), identifier))
+        SetModelPathHint(identifier.IsAsset() ? identifier.filePath : std::string{});
     else
         SetModelPathHint({});
 }
 
-void MeshFilter::SetMeshObjectIdentifier(const NLS::Engine::Serialize::ObjectIdentifier& p_identifier)
+void MeshFilter::SetMeshObjectIdentifier(const NLS::Engine::ObjectIdentifier& p_identifier)
 {
     SetMeshObjectIdentifierInternal(p_identifier, true);
 }
 
-void MeshFilter::SetDeferredMeshObjectIdentifierHint(const NLS::Engine::Serialize::ObjectIdentifier& p_identifier)
+void MeshFilter::SetDeferredMeshObjectIdentifierHint(const NLS::Engine::ObjectIdentifier& p_identifier)
 {
     SetMeshObjectIdentifierInternal(p_identifier, false);
 }
 
 void MeshFilter::SetMeshObjectIdentifierInternal(
-    const NLS::Engine::Serialize::ObjectIdentifier& p_identifier,
+    const NLS::Engine::ObjectIdentifier& p_identifier,
     const bool notify)
 {
     m_transientMesh.reset();
-    mesh = NLS::Engine::Serialize::PPtr<Mesh>(
-        NLS::Engine::Serialize::PersistentManager::Instance().ObjectIdentifierToInstanceID(p_identifier));
-    m_meshPath = p_identifier.guid.IsValid() ? p_identifier.filePath : std::string {};
+    mesh = NLS::Engine::ObjectRef<Mesh>(
+        NLS::Engine::PersistentManager::Instance().ObjectIdentifierToInstanceID(p_identifier));
+    m_meshPath = p_identifier.IsAsset() ? p_identifier.filePath : std::string{};
     m_failedMeshPath.clear();
     if (notify)
         NotifyMeshChanged();

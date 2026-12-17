@@ -9,7 +9,7 @@
 #include "Rendering/RHI/Core/RHIResource.h"
 #include "Rendering/RHI/RHITypes.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     inline bool IsEmptySubresourceRange(const RHISubresourceRange& range)
     {

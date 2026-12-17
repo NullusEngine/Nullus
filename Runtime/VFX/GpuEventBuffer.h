@@ -27,9 +27,9 @@ public:
     static constexpr uint32_t kEventsPerEmitter = 256;
     static constexpr uint32_t kRecordFloats = 12;
 
-    bool Initialize(std::shared_ptr<Render::RHI::RHIDevice> device,uint32_t emitterCount,std::string& error)
+    bool Initialize(std::shared_ptr<Render::RHIDevice> device,uint32_t emitterCount,std::string& error)
     {
-        using namespace Render::RHI;
+        using namespace NLS::Render;
         m_records.reset(); m_counts.reset(); m_emitterCount = 0;
         if (!device || !device->IsBackendReady() || emitterCount == 0 || emitterCount > 256)
         { error = "GPU event buffer requires a ready device and a bounded emitter count"; return false; }
@@ -51,16 +51,16 @@ public:
         m_records = std::move(eventRecords); m_counts = std::move(eventCounts); m_emitterCount = emitterCount;
         error.clear(); return true;
     }
-    [[nodiscard]] std::shared_ptr<Render::RHI::RHIBuffer> Records() const { return m_records; }
-    [[nodiscard]] std::shared_ptr<Render::RHI::RHIBuffer> Counts() const { return m_counts; }
+    [[nodiscard]] std::shared_ptr<Render::RHIBuffer> Records() const { return m_records; }
+    [[nodiscard]] std::shared_ptr<Render::RHIBuffer> Counts() const { return m_counts; }
     [[nodiscard]] uint32_t EmitterCount() const { return m_emitterCount; }
     [[nodiscard]] uint32_t Base(uint32_t emitterIndex) const { return emitterIndex*kEventsPerEmitter; }
     // Bounds the buffer so a stray index can never read outside the range.
     [[nodiscard]] uint32_t RecordCount() const { return m_emitterCount*kEventsPerEmitter; }
 
 private:
-    std::shared_ptr<Render::RHI::RHIBuffer> m_records;
-    std::shared_ptr<Render::RHI::RHIBuffer> m_counts;
+    std::shared_ptr<Render::RHIBuffer> m_records;
+    std::shared_ptr<Render::RHIBuffer> m_counts;
     uint32_t m_emitterCount = 0;
 };
 }

@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <limits>
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 namespace
 {
@@ -39,7 +39,7 @@ namespace
 
 	void AccumulateRequestedBytes(
 		const StreamingResourceDependency& dependency,
-		NLS::Render::Data::LargeSceneTelemetry& telemetry)
+		NLS::Render::LargeSceneTelemetry& telemetry)
 	{
 		telemetry.requestedCpuBytes += dependency.cpuBytes;
 		telemetry.requestedGpuBytes += dependency.gpuBytes;
@@ -47,7 +47,7 @@ namespace
 
 	void AccumulateResidentBytes(
 		const StreamingResourceDependency& dependency,
-		NLS::Render::Data::LargeSceneTelemetry& telemetry)
+		NLS::Render::LargeSceneTelemetry& telemetry)
 	{
 		telemetry.residentCpuBytes += dependency.cpuBytes;
 		telemetry.residentGpuBytes += dependency.gpuBytes;
@@ -159,21 +159,20 @@ void SceneStreamingResidency::RegisterDependency(const StreamingResourceDependen
 	// Runtime streaming re-registers every visible primitive each frame. When the
 	// payload is unchanged this must be a no-op: the cached plan stays valid and
 	// the residency byte counters are not churned.
-	if (existingDependencyIt != dependencies.end() &&
-		existingDependencyIt->second == dependency)
-	{
-		return;
-	}
+    if (existingDependencyIt != dependencies.end() && existingDependencyIt->second.resource == dependency)
+    {
+        return;
+    }
 
-	// A changed dependency (or a new child/fallback edge) invalidates the cached
+    // A changed dependency (or a new child/fallback edge) invalidates the cached
 	// closure derived from the previous registrations.
 	m_hasCachedPlanInterest = false;
 	const auto ticketIt = tickets.find(dependency.dependencyId);
 	if (existingDependencyIt != dependencies.end() && ticketIt != tickets.end())
 	{
-		const auto& existingDependency = existingDependencyIt->second;
-		if (IsResidentState(ticketIt->second.state))
-		{
+        const auto& existingDependency = existingDependencyIt->second.resource;
+        if (IsResidentState(ticketIt->second.state))
+        {
 			SaturatingSubtract(residentCpuBytes, existingDependency.cpuBytes);
 			SaturatingSubtract(residentGpuBytes, existingDependency.gpuBytes);
 			residentCpuBytes += dependency.cpuBytes;
@@ -187,14 +186,15 @@ void SceneStreamingResidency::RegisterDependency(const StreamingResourceDependen
 			requestedGpuBytes += dependency.gpuBytes;
 		}
 	}
-	dependencies[dependency.dependencyId] = dependency;
+    dependencies[dependency.dependencyId].resource = dependency;
+    ++m_representationRevision;
 }
 
 const StreamingResourceDependency* SceneStreamingResidency::TryGetDependency(
 	const uint64_t dependencyId) const
 {
 	const auto found = dependencies.find(dependencyId);
-	return found == dependencies.end() ? nullptr : &found->second;
+    return found == dependencies.end() ? nullptr : &found->second.resource;
 }
 
 void SceneStreamingResidency::RegisterPrimitiveDependency(
@@ -204,11 +204,11 @@ void SceneStreamingResidency::RegisterPrimitiveDependency(
 	if (!primitive.IsValid() || dependencyId == 0u)
 		return;
 
-	if (primitiveDependencyBindings.insert({ primitive, dependencyId }).second)
-	{
-		m_hasCachedPlanInterest = false;
-		dependencyIdsByPrimitive[primitive].push_back(dependencyId);
-	}
+    auto& ids = dependencyIdsByPrimitive[primitive].ids;
+    if (std::find(ids.begin(), ids.end(), dependencyId) != ids.end())
+        return;
+    ids.push_back(dependencyId);
+    m_hasCachedPlanInterest = false;
 }
 
 const StreamingResidencyPlan& SceneStreamingResidency::Plan(
@@ -217,69 +217,64 @@ const StreamingResidencyPlan& SceneStreamingResidency::Plan(
 {
 	(void)settings;
 
-	// The dependency closure is a pure function of which primitives are being
-	// rendered, so it is cached across frames. Rebuilding it every frame also
-	// re-copied every dependency (artifact id and child list included) and
-	// rebuilt three hash containers for no state change.
-	const bool closureUnchanged =
-		m_hasCachedPlanInterest &&
-		m_cachedVisiblePrimitiveHandles == input.visiblePrimitiveHandles &&
-		m_cachedRepresentationStreamingInterest == input.representationStreamingInterest;
+    // The closure is reusable, but ticket priority and age advance on every frame.
+    const bool closureUnchanged = m_hasCachedPlanInterest && m_cachedVisiblePrimitiveHandles == input.visiblePrimitiveHandles && m_cachedRepresentationStreamingInterest == input.representationStreamingInterest;
 
-	if (!closureUnchanged)
+    if (!closureUnchanged)
 	{
-		m_lastPlan.dependencyClosure.clear();
 		m_lastPlan.primitiveDependencyBindings.clear();
-		m_cachedRequestCounts.clear();
-		m_planVisitedDependencyIds.clear();
-		m_planPrimitiveDependencyBindings.clear();
+        m_requestCounts.clear();
+        ++m_planRevision;
+        ++m_representationRevision;
 
-		auto recordPrimitiveInterest = [&](const ScenePrimitiveHandle primitive)
-		{
+        auto recordPrimitiveInterest = [&](const ScenePrimitiveHandle primitive)
+        {
 			if (!primitive.IsValid())
 				return;
 			const auto dependenciesIt = dependencyIdsByPrimitive.find(primitive);
 			if (dependenciesIt == dependencyIdsByPrimitive.end())
 				return;
 
-			for (const auto dependencyId : dependenciesIt->second)
-			{
-				++m_cachedRequestCounts[dependencyId];
-				if (m_planPrimitiveDependencyBindings.insert({ primitive, dependencyId }).second)
-					m_lastPlan.primitiveDependencyBindings.push_back({ primitive, dependencyId });
-				AppendDependencyClosure(dependencyId, m_lastPlan, m_planVisitedDependencyIds);
-			}
-		};
+            auto& bindings = dependenciesIt->second;
+            const bool firstVisit = bindings.planRevision != m_planRevision;
+            bindings.planRevision = m_planRevision;
+            for (const auto dependencyId : bindings.ids)
+            {
+                if (firstVisit)
+                    m_lastPlan.primitiveDependencyBindings.push_back({primitive, dependencyId});
+                AppendDependencyClosure(dependencyId, true);
+            }
+        };
 
-		for (const auto primitive : input.visiblePrimitiveHandles)
+        for (const auto primitive : input.visiblePrimitiveHandles)
 			recordPrimitiveInterest(primitive);
 		for (const auto primitive : input.representationStreamingInterest)
 			recordPrimitiveInterest(primitive);
 
-		m_cachedVisiblePrimitiveHandles = input.visiblePrimitiveHandles;
+        m_lastPlan.dependencyClosure.resize(m_requestCounts.size());
+        m_cachedVisiblePrimitiveHandles = input.visiblePrimitiveHandles;
 		m_cachedRepresentationStreamingInterest = input.representationStreamingInterest;
 		m_hasCachedPlanInterest = true;
 	}
 
-	m_lastPlan.tickets.clear();
-	m_lastPlan.telemetry = {};
-	for (const auto& dependency : m_lastPlan.dependencyClosure)
-	{
-		const auto requestCountIt = m_cachedRequestCounts.find(dependency.dependencyId);
-		const uint32_t requestCount =
-			requestCountIt == m_cachedRequestCounts.end() ? 1u : std::max(1u, requestCountIt->second);
-		auto& ticket = GetOrCreateTicket(
-			dependency.dependencyId,
-			dependency.priority,
-			input.frameSerial,
-			requestCount);
-		ticket.priority = ComputeAgedPriority(ticket, dependency.priority, input.frameSerial);
-		m_lastPlan.tickets.push_back(ticket);
-		AccumulateRequestedBytes(dependency, m_lastPlan.telemetry);
-	}
+    m_lastPlan.tickets.resize(m_lastPlan.dependencyClosure.size());
+    m_lastPlan.telemetry = {};
+    for (size_t i = 0; i < m_lastPlan.dependencyClosure.size(); ++i)
+    {
+        const auto& dependency = m_lastPlan.dependencyClosure[i];
+        const uint32_t requestCount = std::max(1u, m_requestCounts[i]);
+        auto& ticket = GetOrCreateTicket(
+            dependency.dependencyId,
+            dependency.priority,
+            input.frameSerial,
+            requestCount);
+        ticket.priority = ComputeAgedPriority(ticket, dependency.priority, input.frameSerial);
+        m_lastPlan.tickets[i] = ticket;
+        AccumulateRequestedBytes(dependency, m_lastPlan.telemetry);
+    }
 
-	m_lastPlan.telemetry.streamingDependencyCount = static_cast<uint64_t>(m_lastPlan.dependencyClosure.size());
-	m_lastPlan.telemetry.streamingRequestCount = static_cast<uint64_t>(m_lastPlan.tickets.size());
+    m_lastPlan.telemetry.streamingDependencyCount = static_cast<uint64_t>(m_lastPlan.dependencyClosure.size());
+    m_lastPlan.telemetry.streamingRequestCount = static_cast<uint64_t>(m_lastPlan.tickets.size());
 	m_lastPlan.telemetry.residencyTicketCount = tickets.size();
 	return m_lastPlan;
 }
@@ -289,18 +284,15 @@ const StreamingCommitResult& SceneStreamingResidency::Commit(
 	const LargeSceneSettings& settings,
 	const StreamingResidencyFramePins& framePins)
 {
-	// Member-backed so the per-frame result is not copied out to the caller;
-	// ticket entries carry cancel-reason strings.
-	StreamingCommitResult& result = m_lastCommitResult;
-	result.tickets.clear();
-	result.telemetry = {};
-	result.cpuBudgetExhausted = false;
+    StreamingCommitResult& result = m_lastCommitResult;
+    std::vector<const ResidencyTicket*> resultTickets;
+    resultTickets.reserve(plan.dependencyClosure.size());
+    result.telemetry = {};
+    result.cpuBudgetExhausted = false;
 	result.ioBudgetExhausted = false;
 	result.gpuUploadBudgetExhausted = false;
 	result.cpuMemoryBudgetExhausted = false;
 	result.gpuMemoryBudgetExhausted = false;
-	std::unordered_set<uint64_t>& resultDependencyIds = m_commitResultDependencyIds;
-	resultDependencyIds.clear();
 	uint64_t cpuUsedUs = 0u;
 	uint64_t ioUsedBytes = 0u;
 	uint64_t gpuUploadUsedBytes = 0u;
@@ -312,9 +304,9 @@ const StreamingCommitResult& SceneStreamingResidency::Commit(
 			continue;
 
 		auto& ticket = ticketIt->second;
-		ticket.pinCount = IsDependencyPinned(dependency.dependencyId, framePins) ? 1u : 0u;
+        ticket.pinCount = IsDependencyPinned(dependency.dependencyId, framePins) ? 1u : 0u;
 
-		switch (ticket.state)
+        switch (ticket.state)
 		{
 		case ResidencyTicketState::Requested:
 			if (cpuUsedUs + dependency.cpuCommitUs <= settings.streamingCpuBudgetUs &&
@@ -357,25 +349,29 @@ const StreamingCommitResult& SceneStreamingResidency::Commit(
 				SetTicketState(ticket, dependency, ResidencyTicketState::VisibleResident);
 			break;
 		case ResidencyTicketState::EvictPending:
-			if (!IsDependencyPinned(dependency.dependencyId, framePins))
-				SetTicketState(ticket, dependency, ResidencyTicketState::Evicted);
+            if (ticket.pinCount == 0u)
+                SetTicketState(ticket, dependency, ResidencyTicketState::Evicted);
 			break;
 		default:
 			break;
 		}
 
-		AppendResultTicket(result, resultDependencyIds, ticket);
-	}
+        resultTickets.push_back(&ticket);
+    }
 
-	ApplyMemoryBudgetEviction(plan, settings, framePins, resultDependencyIds, result);
-	std::sort(
-		result.tickets.begin(),
-		result.tickets.end(),
-		[](const ResidencyTicket& left, const ResidencyTicket& right)
-		{
-			return left.dependencyId < right.dependencyId;
-		});
-	result.telemetry.residencyTicketCount = tickets.size();
+    ApplyMemoryBudgetEviction(plan, settings, framePins, resultTickets, result);
+    // Eviction can revisit a ticket. Sort pointers by ID and copy each final state once.
+    const auto byDependency = [](const ResidencyTicket* left, const ResidencyTicket* right)
+    {
+        return left->dependencyId < right->dependencyId;
+    };
+    if (!std::is_sorted(resultTickets.begin(), resultTickets.end(), byDependency))
+        std::sort(resultTickets.begin(), resultTickets.end(), byDependency);
+    const auto end = std::unique(resultTickets.begin(), resultTickets.end());
+    result.tickets.resize(static_cast<size_t>(end - resultTickets.begin()));
+    for (size_t i = 0; i < result.tickets.size(); ++i)
+        result.tickets[i] = *resultTickets[i];
+    result.telemetry.residencyTicketCount = tickets.size();
 	result.telemetry.residentCpuBytes = residentCpuBytes;
 	result.telemetry.residentGpuBytes = residentGpuBytes;
 	result.telemetry.requestedCpuBytes = requestedCpuBytes;
@@ -383,30 +379,63 @@ const StreamingCommitResult& SceneStreamingResidency::Commit(
 	return m_lastCommitResult;
 }
 
-const StreamingResourceDependency* SceneStreamingResidency::FindDependency(
-	const uint64_t dependencyId) const
+RepresentationResidencySnapshot SceneStreamingResidency::BuildRepresentationSnapshot() const
 {
-	const auto dependencyIt = dependencies.find(dependencyId);
-	return dependencyIt == dependencies.end() ? nullptr : &dependencyIt->second;
+    RepresentationResidencySnapshot snapshot;
+    const auto& bindings = m_lastPlan.primitiveDependencyBindings;
+    snapshot.readyPrimitiveResources.reserve(bindings.size());
+    snapshot.readyPrimitiveResourceSet.reserve(bindings.size());
+    for (const auto& binding : bindings)
+    {
+        const auto found = dependencies.find(binding.dependencyId);
+        if (found == dependencies.end() || found->second.planRevision != m_planRevision)
+            continue;
+        const auto ticket = tickets.find(binding.dependencyId);
+        if (ticket == tickets.end())
+            continue;
+        const auto& resource = found->second.resource;
+        const auto state = ticket->second.state;
+        if (!IsResidentState(state))
+        {
+            snapshot.MarkNotResident(binding.primitive);
+            continue;
+        }
+        if (resource.source == StreamingDependencySource::HLOD || resource.resourceType == StreamingResourceType::HLODProxy)
+            snapshot.MarkHLODProxyReady(binding.primitive);
+        else
+            snapshot.MarkReady(binding.primitive);
+    }
+    return snapshot;
 }
 
-void SceneStreamingResidency::AppendDependencyClosure(
-	const uint64_t dependencyId,
-	StreamingResidencyPlan& plan,
-	std::unordered_set<uint64_t>& visitedDependencyIds) const
+void SceneStreamingResidency::AppendDependencyClosure(const uint64_t dependencyId, const bool directRequest)
 {
-	if (dependencyId == 0u || !visitedDependencyIds.insert(dependencyId).second)
-		return;
+    auto found = dependencies.find(dependencyId);
+    if (found == dependencies.end())
+        return;
 
-	const auto* dependency = FindDependency(dependencyId);
-	if (dependency == nullptr)
-		return;
+    auto& entry = found->second;
+    const bool firstVisit = entry.planRevision != m_planRevision;
+    if (firstVisit)
+    {
+        entry.planRevision = m_planRevision;
+        entry.planIndex = m_requestCounts.size();
+        auto& closure = m_lastPlan.dependencyClosure;
+        if (entry.planIndex == closure.size())
+            closure.push_back(entry.resource);
+        else if (closure[entry.planIndex] != entry.resource)
+            closure[entry.planIndex] = entry.resource;
+        m_requestCounts.push_back(0u);
+    }
+    if (directRequest)
+        ++m_requestCounts[entry.planIndex];
+    if (!firstVisit)
+        return;
 
-	plan.dependencyClosure.push_back(*dependency);
-	for (const auto childDependencyId : dependency->childDependencyIds)
-		AppendDependencyClosure(childDependencyId, plan, visitedDependencyIds);
-	if (dependency->fallbackDependencyId.has_value())
-		AppendDependencyClosure(*dependency->fallbackDependencyId, plan, visitedDependencyIds);
+    for (const auto id : entry.resource.childDependencyIds)
+        AppendDependencyClosure(id, false);
+    if (entry.resource.fallbackDependencyId)
+        AppendDependencyClosure(*entry.resource.fallbackDependencyId, false);
 }
 
 ResidencyTicket& SceneStreamingResidency::GetOrCreateTicket(
@@ -415,8 +444,8 @@ ResidencyTicket& SceneStreamingResidency::GetOrCreateTicket(
 	const uint64_t frameSerial,
 	const uint32_t coalescedRequestCount)
 {
-	auto [ticketIt, inserted] = tickets.emplace(dependencyId, ResidencyTicket{});
-	auto& ticket = ticketIt->second;
+    auto [ticketIt, inserted] = tickets.try_emplace(dependencyId);
+    auto& ticket = ticketIt->second;
 	if (inserted)
 	{
 		ticket.ticketId = nextTicketId++;
@@ -424,12 +453,12 @@ ResidencyTicket& SceneStreamingResidency::GetOrCreateTicket(
 		ticket.priority = basePriority;
 		ticket.state = ResidencyTicketState::Requested;
 		ticket.requestFrame = frameSerial;
-		if (const auto* dependency = FindDependency(dependencyId); dependency != nullptr)
-		{
-			requestedCpuBytes += dependency->cpuBytes;
+        if (const auto* dependency = TryGetDependency(dependencyId); dependency != nullptr)
+        {
+            requestedCpuBytes += dependency->cpuBytes;
 			requestedGpuBytes += dependency->gpuBytes;
-		}
-	}
+        }
+    }
 	ticket.lastInterestFrame = frameSerial;
 	ticket.coalescedRequestCount = coalescedRequestCount;
 	return ticket;
@@ -462,8 +491,9 @@ void SceneStreamingResidency::SetTicketState(
 
 	const auto wasResident = IsResidentState(ticket.state);
 	const auto willBeResident = IsResidentState(state);
-	if (wasResident != willBeResident)
-	{
+    if (wasResident != willBeResident)
+    {
+        ++m_representationRevision;
 		if (wasResident)
 		{
 			SaturatingSubtract(residentCpuBytes, dependency.cpuBytes);
@@ -485,34 +515,12 @@ void SceneStreamingResidency::SetTicketState(
 	ticket.state = state;
 }
 
-void SceneStreamingResidency::AppendResultTicket(
-	StreamingCommitResult& result,
-	std::unordered_set<uint64_t>& resultDependencyIds,
-	const ResidencyTicket& ticket) const
-{
-	if (resultDependencyIds.insert(ticket.dependencyId).second)
-	{
-		result.tickets.push_back(ticket);
-		return;
-	}
-
-	auto ticketIt = std::find_if(
-		result.tickets.begin(),
-		result.tickets.end(),
-		[dependencyId = ticket.dependencyId](const ResidencyTicket& existing)
-		{
-			return existing.dependencyId == dependencyId;
-		});
-	if (ticketIt != result.tickets.end())
-		*ticketIt = ticket;
-}
-
 void SceneStreamingResidency::ApplyMemoryBudgetEviction(
-	const StreamingResidencyPlan& plan,
-	const LargeSceneSettings& settings,
-	const StreamingResidencyFramePins& framePins,
-	std::unordered_set<uint64_t>& resultDependencyIds,
-	StreamingCommitResult& result)
+    const StreamingResidencyPlan& plan,
+    const LargeSceneSettings& settings,
+    const StreamingResidencyFramePins& framePins,
+    std::vector<const ResidencyTicket*>& resultTickets,
+    StreamingCommitResult& result)
 {
 	if (residentCpuBytes <= settings.streamingCpuMemoryBudgetBytes &&
 		residentGpuBytes <= settings.streamingGpuMemoryBudgetBytes)
@@ -522,11 +530,11 @@ void SceneStreamingResidency::ApplyMemoryBudgetEviction(
 		return;
 	}
 
-	std::unordered_set<uint64_t> currentInterest;
-	for (const auto& dependency : plan.dependencyClosure)
-		currentInterest.insert(dependency.dependencyId);
+    std::unordered_set<uint64_t> currentInterest;
+    for (const auto& dependency : plan.dependencyClosure)
+        currentInterest.insert(dependency.dependencyId);
 
-	const auto residentIds = std::vector<uint64_t>(
+    const auto residentIds = std::vector<uint64_t>(
 		residentDependencyIds.begin(),
 		residentDependencyIds.end());
 	for (const auto dependencyId : residentIds)
@@ -539,9 +547,9 @@ void SceneStreamingResidency::ApplyMemoryBudgetEviction(
 			continue;
 		}
 
-		const auto* dependency = FindDependency(dependencyId);
-		if (dependency == nullptr)
-			continue;
+        const auto* dependency = TryGetDependency(dependencyId);
+        if (dependency == nullptr)
+            continue;
 		SetTicketState(ticketIt->second, *dependency, ResidencyTicketState::Resident);
 	}
 
@@ -551,9 +559,9 @@ void SceneStreamingResidency::ApplyMemoryBudgetEviction(
 	{
 		if (IsDependencyPinned(dependencyId, framePins))
 			continue;
-		const auto* dependency = FindDependency(dependencyId);
-		if (dependency == nullptr || !dependency->fallbackDependencyId.has_value())
-			continue;
+        const auto* dependency = TryGetDependency(dependencyId);
+        if (dependency == nullptr || !dependency->fallbackDependencyId.has_value())
+            continue;
 		const auto fallbackTicketIt = tickets.find(*dependency->fallbackDependencyId);
 		if (fallbackTicketIt == tickets.end() || !IsResidentState(fallbackTicketIt->second.state))
 			continue;
@@ -593,13 +601,13 @@ void SceneStreamingResidency::ApplyMemoryBudgetEviction(
 			continue;
 
 		SetTicketState(ticketIt->second, dependency, ResidencyTicketState::Evicted);
-		AppendResultTicket(result, resultDependencyIds, ticketIt->second);
-		if (dependency.fallbackDependencyId.has_value())
+        resultTickets.push_back(&ticketIt->second);
+        if (dependency.fallbackDependencyId.has_value())
 		{
 			const auto fallbackTicketIt = tickets.find(*dependency.fallbackDependencyId);
 			if (fallbackTicketIt != tickets.end())
-				AppendResultTicket(result, resultDependencyIds, fallbackTicketIt->second);
-		}
+                resultTickets.push_back(&fallbackTicketIt->second);
+        }
 		++result.telemetry.streamingEvictCount;
 	}
 

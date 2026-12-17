@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 enum class ImportDiagnosticSeverity
 {

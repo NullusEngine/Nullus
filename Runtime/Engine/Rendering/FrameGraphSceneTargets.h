@@ -2,15 +2,15 @@
 
 #include "Rendering/FrameGraph/ExternalResourceBridge.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
-    inline NLS::Render::FrameGraph::FrameGraphTexture::Desc MakeSceneColorTargetDesc(uint16_t width, uint16_t height)
+    inline NLS::Render::FrameGraphTexture::Desc MakeSceneColorTargetDesc(uint16_t width, uint16_t height)
     {
-        return NLS::Render::FrameGraph::MakeSceneColorTargetDesc(width, height);
+        return NLS::Render::MakeSceneColorTargetDesc(width, height);
     }
 
-    inline NLS::Render::FrameGraph::FrameGraphTexture::Desc MakeSceneDepthTargetDesc(uint16_t width, uint16_t height)
+    inline NLS::Render::FrameGraphTexture::Desc MakeSceneDepthTargetDesc(uint16_t width, uint16_t height)
     {
-        return NLS::Render::FrameGraph::MakeSceneDepthTargetDesc(width, height);
+        return NLS::Render::MakeSceneDepthTargetDesc(width, height);
     }
 }

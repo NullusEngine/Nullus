@@ -6,7 +6,7 @@
 #include "Rendering/Settings/DriverSettings.h"
 #include "Rendering/Settings/EGraphicsBackend.h"
 
-namespace NLS::Editor::Launch
+namespace NLS::Editor
 {
     enum class StartupResourcePipeline
     {
@@ -28,12 +28,14 @@ namespace NLS::Editor::Launch
 
     struct ParsedEditorLaunchArgs
     {
-        Render::Settings::RenderDocSettings renderDocSettings;
-        Render::Settings::EngineDiagnosticsSettings diagnosticsSettings;
-        std::optional<Render::Settings::EGraphicsBackend> backendOverride;
+        Render::RenderDocSettings renderDocSettings;
+        Render::EngineDiagnosticsSettings diagnosticsSettings;
+        std::optional<Render::EGraphicsBackend> backendOverride;
         std::optional<std::string> projectPathArgument;
         StartupResourcePipeline startupResourcePipeline = DefaultStartupResourcePipeline();
         bool prewarmAssetsOnly = false;
+        bool collectArtifactsGcOnly = false;
+        bool artifactsGcDryRun = false;
         bool dx12DebugLayer = false;
         bool hasRenderDocOverride = false;
         bool hasDiagnosticsOverride = false;

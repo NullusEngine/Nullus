@@ -29,11 +29,11 @@ struct MaterialGraphPort
 };
 struct MaterialGraphParameter
 {
-    Render::Resources::MaterialParameterId id = 0;
+    Render::MaterialParameterId id = 0;
     std::string name;
     std::string group;
     MaterialGraphType type = MaterialGraphType::Float;
-    Render::Resources::MaterialParameterValue value = 0.f;
+    Render::MaterialParameterValue value = 0.f;
     bool color = false;
     bool isStatic = false;
     std::optional<std::array<float,2>> range;
@@ -51,7 +51,7 @@ struct MaterialGraphNode
     std::vector<MaterialGraphPort> customOutputs;
     std::string code;
     std::vector<std::string> includes;
-    Render::Assets::MaterialAssetReference function;
+    Render::MaterialAssetReference function;
     std::array<float,2> position{};
 };
 struct MaterialGraphAsset
@@ -81,14 +81,14 @@ struct MaterialGraphDiagnostic
 };
 struct MaterialGraphSource
 {
-    Render::ShaderLab::ShaderLabAssetDesc shader;
-    Render::Resources::MaterialParameterSchema schema;
+    Render::ShaderLabAssetDesc shader;
+    Render::MaterialParameterSchema schema;
     std::vector<MaterialGraphDiagnostic> diagnostics;
-    std::vector<Render::Assets::MaterialAssetReference> dependencies;
+    std::vector<Render::MaterialAssetReference> dependencies;
     bool Succeeded() const {return diagnostics.empty();}
 };
 
-using MaterialGraphFunctionProvider=std::function<std::optional<MaterialGraphAsset>(const Render::Assets::MaterialAssetReference&)>;
+using MaterialGraphFunctionProvider=std::function<std::optional<MaterialGraphAsset>(const Render::MaterialAssetReference&)>;
 std::string SerializeMaterialGraph(const MaterialGraphAsset& asset);
 bool DeserializeMaterialGraph(std::string_view source,MaterialGraphAsset& asset,std::string& error);
 bool ValidateMaterialGraph(const MaterialGraphAsset& asset,std::string& error);

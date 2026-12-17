@@ -4,10 +4,10 @@
 
 #include <memory>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 constexpr uint32_t kDirectXTexTextureEncoderVersion = 1u;
 
 const char* GetDirectXTexTextureEncoderToolVersion();
-std::shared_ptr<NLS::Render::Assets::ITextureEncoder> CreateDirectXTexTextureEncoder();
+std::shared_ptr<NLS::Render::ITextureEncoder> CreateDirectXTexTextureEncoder();
 }

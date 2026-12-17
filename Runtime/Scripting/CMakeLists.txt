@@ -16,6 +16,8 @@ set(NLS_SCRIPTING_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/GameInputFrame.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ScriptEngineApi.h
     ${CMAKE_CURRENT_SOURCE_DIR}/ScriptEngineApi.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/EcsLuaBindings.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/EcsLuaBindings.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ScriptRuntimeSetup.h
     ${CMAKE_CURRENT_SOURCE_DIR}/ScriptRuntimeSetup.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ScriptComponent.h
@@ -70,7 +72,8 @@ else()
 endif()
 if(NLS_ENABLE_LUAPANDA_DEBUGGING AND TARGET NLS_LuaSocket)
     target_link_libraries(NLS_Scripting PRIVATE $<$<CONFIG:Debug>:NLS_LuaSocket>)
-    file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}/ThirdParty/LuaPanda/Debugger/LuaPanda.lua" _nls_luapanda_source_path)
+    nls_third_party_dir(luapanda _nls_luapanda_dir)
+    file(TO_CMAKE_PATH "${_nls_luapanda_dir}/LuaPanda.lua" _nls_luapanda_source_path)
     target_compile_definitions(NLS_Scripting PUBLIC
         NLS_HAS_LUAPANDA_SOCKET=$<IF:$<CONFIG:Debug>,1,0>
         NLS_LUAPANDA_SOURCE_PATH="${_nls_luapanda_source_path}")

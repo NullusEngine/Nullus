@@ -10,7 +10,7 @@
 
 #include "Rendering/Settings/DriverSettings.h"
 
-namespace NLS::Render::Tooling
+namespace NLS::Render
 {
 	inline std::optional<std::string> TryReadEnvironmentString(const char* variableName)
 	{
@@ -94,7 +94,7 @@ namespace NLS::Render::Tooling
 	}
 
 	inline void ApplyRenderDocEnvironmentOverrides(
-		Settings::RenderDocSettings& settings,
+		RenderDocSettings& settings,
 		std::string_view defaultCaptureDirectory,
 		std::string_view defaultLabel)
 	{
@@ -137,5 +137,5 @@ namespace NLS::Render::Tooling
 		}
 	}
 
-	NLS_RENDER_API bool PreloadRenderDocIfAvailable(const Settings::RenderDocSettings& settings);
+	NLS_RENDER_API bool PreloadRenderDocIfAvailable(const RenderDocSettings& settings);
 }

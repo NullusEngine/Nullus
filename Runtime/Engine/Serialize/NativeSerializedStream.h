@@ -12,11 +12,11 @@
 
 #include <Reflection/Type.h>
 
-#include "BinaryBuffer.h"
+#include "Serialize/BinaryBuffer.h"
 #include "EngineDef.h"
-#include "Serialize/PPtr.h"
+#include "Serialize/ObjectRef.h"
 
-namespace NLS::Engine::Serialize
+namespace NLS::Engine
 {
 using SerializedNodeId = uint32_t;
 using SerializedFieldId = uint64_t;
@@ -48,7 +48,16 @@ enum class SerializedNodeKind : uint8_t
     Vector3Int,
     RectInt,
     BoundsInt,
-    Opaque
+    Opaque,
+    // Append-only scalar property kinds shared with the reference format. Existing node
+    // ordinals are part of serialized schema hashes and must remain stable.
+    Hash128,
+    RenderingLayerMask,
+    EntityId,
+    Guid,
+    LoadableObjectId,
+    LoadableSceneId,
+    ManagedReference
 };
 
 enum class SerializedNumericKind : uint8_t
@@ -114,6 +123,15 @@ struct SerializedTypeTreeNode
     SerializedNumericKind numericKind = SerializedNumericKind::Unknown;
     int32_t fixedByteSize = -1;
     SerializedNodeFlags flags = SerializedNodeFlags::None;
+    // Presentation-only metadata (display name, tooltip, category, source
+    // property path). It is intentionally excluded from RecomputeHash so a
+    // label change never invalidates serialized data compatibility.
+    std::string displayName;
+    std::string tooltip;
+    std::string category;
+    std::string ownerTypeName;
+    std::string propertyPath;
+    bool advanced = false;
 };
 
 class NLS_ENGINE_API SerializedTypeTree final
@@ -332,4 +350,4 @@ public:
         std::span<const uint8_t> bytes, size_t sourceOrigin, size_t destinationOrigin,
         std::vector<uint8_t>& output);
 };
-} // namespace NLS::Engine::Serialize
+} // namespace NLS::Engine

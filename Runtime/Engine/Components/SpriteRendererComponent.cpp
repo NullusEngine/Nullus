@@ -2,9 +2,14 @@
 #include "Components/SpriteRendererComponent.h"
 #include <cmath>
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
 void SpriteRendererComponent::Changed() { ++m_revision; MarkRenderStateChanged(); }
+void SpriteRendererComponent::SetSortPoint(ESpriteSortPoint value)
+{
+    if(value!=ESpriteSortPoint::Center&&value!=ESpriteSortPoint::Pivot)return;
+    if(sortPoint!=value){sortPoint=value;Changed();}
+}
 void SpriteRendererComponent::SetDrawMode(ESpriteDrawMode value)
 {
     if(value!=ESpriteDrawMode::Simple&&value!=ESpriteDrawMode::Sliced&&value!=ESpriteDrawMode::Tiled)return;
@@ -15,7 +20,7 @@ void SpriteRendererComponent::SetSize(Maths::Vector2 value)
     if(!std::isfinite(value.x)||!std::isfinite(value.y)||value.x<=0||value.y<=0||value.x>1000000||value.y>1000000)return;
     if(size.x!=value.x||size.y!=value.y){size=value;Changed();}
 }
-void SpriteRendererComponent::SetSpriteReference(Serialize::PPtr<Assets::SpriteAsset> value)
+void SpriteRendererComponent::SetSpriteReference(ObjectRef<SpriteAsset> value)
 {
     if (sprite.GetInstanceID() == value.GetInstanceID()) return;
     sprite = value; m_asset.reset(); m_hash.clear(); m_error.clear(); Changed();
@@ -33,21 +38,21 @@ void SpriteRendererComponent::SetSortingLayer(std::string value)
     if (value.empty()) value = "Default";
     if (sortingLayer != value) { sortingLayer = std::move(value); Changed(); }
 }
-std::shared_ptr<const Core::Assets::SpriteArtifact> SpriteRendererComponent::CaptureSprite()
+std::shared_ptr<const Core::SpriteArtifact> SpriteRendererComponent::CaptureSprite()
 {
     SpriteAssetCaptureContext context;
     return CaptureSprite(context);
 }
-std::shared_ptr<const Core::Assets::SpriteArtifact> SpriteRendererComponent::CaptureSprite(SpriteAssetCaptureContext& context)
+std::shared_ptr<const Core::SpriteArtifact> SpriteRendererComponent::CaptureSprite(SpriteAssetCaptureContext& context)
 {
     NLS_PROFILE_NAMED_SCOPE("Sprite2D::CaptureAsset");
     auto [entry, inserted] = context.entries.try_emplace(sprite.GetInstanceID());
     auto& captured = entry->second;
     if (inserted)
     {
-        Serialize::ObjectIdentifier reference;
-        captured.validReference = Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(sprite.GetInstanceID(), reference);
-        if (captured.validReference) captured.asset = Assets::LoadSpriteAsset(reference, captured.error);
+        ObjectIdentifier reference;
+        captured.validReference = PersistentManager::Instance().InstanceIDToObjectIdentifier(sprite.GetInstanceID(), reference);
+        if (captured.validReference) captured.asset = LoadSpriteAsset(reference, captured.error);
         else captured.error = "Sprite reference is empty or invalid";
     }
     m_error = captured.error;

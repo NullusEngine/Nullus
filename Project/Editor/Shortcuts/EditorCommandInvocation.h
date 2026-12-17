@@ -2,7 +2,7 @@
 #include "EditorShortcutService.h"
 #include <Core/ServiceLocator.h>
 
-namespace NLS::Editor::Shortcuts
+namespace NLS::Editor
 {
 inline CommandResult InvokeEditorCommand(const std::string& id, const InvocationContext& context)
 {

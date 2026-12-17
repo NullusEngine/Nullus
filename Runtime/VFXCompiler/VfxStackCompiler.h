@@ -7,7 +7,7 @@ namespace NLS::VFX
 {
 class CompileCache;
 }
-namespace NLS::VFX::Authoring
+namespace NLS::VFX
 {
 // Lowers ordered module stacks to the common CPU/GPU expression IR. Attribute
 // reads see prior module writes; only final values become terminal graph writes.
@@ -20,5 +20,5 @@ NLS_VFX_COMPILER_API bool Compile(const System& source, const SourceLibrary& lib
 // policy modules (spawning, events, collision settings) have no graph form and
 // return false.
 NLS_VFX_COMPILER_API bool BuildModuleGraph(const Module& module, Graph& graph, std::string& error,
-    Stage stage = Stage::ParticleUpdate);
+    AuthoringStage stage = AuthoringStage::ParticleUpdate);
 }

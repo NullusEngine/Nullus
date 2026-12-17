@@ -1,4 +1,6 @@
+#include "Engine/Assets/GpuAssetLoaders.h"
 #include <filesystem>
+#include <Core/Modules/ModuleServices.h>
 #include <algorithm>
 #include <sstream>
 #include <utility>
@@ -7,8 +9,11 @@
 #include "Core/Context.h"
 
 #include <Core/ServiceLocator.h>
-#include <Engine/UI/UIDocumentResourceResolver.h>
-#include <Engine/UI/UIDocumentSourceResolver.h>
+#include <Reflection/JsonConfig.h>
+#include <fstream>
+#include <UI/Documents/UIDocumentResourceResolver.h>
+#include <Engine/UI/UIDocumentRuntimeResolver.h>
+#include <UI/Documents/UIDocumentSourceResolver.h>
 #include <Debug/Logger.h>
 #include <stdexcept>
 #include <Settings/ProjectLaunchOptions.h>
@@ -26,14 +31,15 @@
 #include <Threading/ExecutionThreadBudget.h>
 #include <Rendering/Context/RenderingThreadSystem.h>
 #include <thread>
+#include "Core/Filesystem/FileSystemQuery.h"
 using namespace NLS;
 using namespace NLS::Core;
-using namespace NLS::Core::ResourceManagement;
+using namespace NLS::Core;
 
 namespace
 {
 	void BindScriptComponentToRuntime(
-		NLS::Engine::Components::Component* component,
+		NLS::Engine::Component* component,
 		NLS::Scripting::ScriptRuntime& runtime)
 	{
 		if (auto* script = dynamic_cast<NLS::Scripting::ScriptComponent*>(component))
@@ -41,7 +47,7 @@ namespace
 	}
 
 	void BindScriptComponentsToRuntime(
-		NLS::Engine::SceneSystem::Scene* scene,
+		NLS::Engine::Scene* scene,
 		NLS::Scripting::ScriptRuntime& runtime)
 	{
 		if (!scene)
@@ -123,10 +129,10 @@ namespace
 		// root, never through the working directory or a development project
 		// above it. This keeps packaged games working from any cwd, including
 		// read-only installs and paths with non-ASCII characters.
-		const auto installRoots = NLS::Platform::Process::ResolveInstallResourceRoots();
+		const auto installRoots = NLS::Platform::ResolveInstallResourceRoots();
 		const auto packagedSettings = installRoots.installRoot / "Data" / "User" / "Game.ini";
 		std::error_code packagedError;
-		if (std::filesystem::is_regular_file(packagedSettings, packagedError))
+		if (NLS::Core::FilesystemQuery::IsRegularFile(packagedSettings).value)
 		{
 			result.settingsPath = packagedSettings.string();
 			result.assetsPath = (packagedSettings.parent_path() / "Assets").string() + Utils::PathParser::Separator();
@@ -136,7 +142,7 @@ namespace
 
 		const auto cwd = std::filesystem::current_path();
 		const auto workingDirectorySettings = cwd / "Data" / "User" / "Game.ini";
-		if (std::filesystem::exists(workingDirectorySettings))
+		if (NLS::Core::FilesystemQuery::Exists(workingDirectorySettings).value)
 		{
 			result.settingsPath = workingDirectorySettings.string();
 			result.assetsPath = (cwd / "Data" / "User" / "Assets").string() + Utils::PathParser::Separator();
@@ -147,7 +153,7 @@ namespace
 		for (auto probe = cwd; !probe.empty(); probe = probe.parent_path())
 		{
 			const auto testProject = probe / "TestProject" / "TestProject.nullus";
-			if (std::filesystem::exists(testProject))
+			if (NLS::Core::FilesystemQuery::Exists(testProject).value)
 			{
 				result.settingsPath = testProject.string();
 				result.assetsPath = (testProject.parent_path() / "Assets").string() + Utils::PathParser::Separator();
@@ -186,16 +192,93 @@ namespace
 		return result;
 	}
 
-	NLS::Render::Settings::EGraphicsBackend ResolveGraphicsBackend(NLS::Filesystem::IniFile& projectSettings)
+	// The display mode the project asks for, by name (PlayerSettings' d3d11FullscreenMode).
+	// Names rather than numbers so a project file stays readable and reordering the enum
+	// cannot silently change meaning.
+
+	// Serialized project settings (ProjectSettings/editor-settings.json) are
+	// the single source for these keys; the project INI is only a read-only
+	// migration fallback for projects never opened in the Editor.
+	NLS::Game::JsonProjectSettings LoadJsonProjectSettings(const std::filesystem::path& iniPath)
 	{
-		if (projectSettings.IsKeyExisting("graphics_backend"))
+		NLS::Game::JsonProjectSettings result;
+		const auto path = iniPath.parent_path() / "ProjectSettings" / "editor-settings.json";
+		std::ifstream file(path);
+		if (!file.is_open())
+			return result;
+		const std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+		std::string error;
+		const Json root = Json::parse(content, error);
+		if (!error.empty() || !root.is_object())
+			return result;
+		const Json player = root["objects"]["editor.project.player"]["fields"];
+		if (player.is_object())
 		{
-			return NLS::Render::Settings::ParseGraphicsBackendOrDefault(
-				projectSettings.Get<std::string>("graphics_backend"),
-				NLS::Render::Settings::GetPhase1RequiredRuntimeBackend());
+			if (player["fullscreen"].is_bool()) result.fullscreen = player["fullscreen"].bool_value();
+			if (player["vsync"].is_bool()) result.vsync = player["vsync"].bool_value();
+		}
+		const Json graphics = root["objects"]["editor.project.graphics"]["fields"];
+		if (graphics.is_object())
+		{
+			if (graphics["graphicsBackend"].is_string()) result.graphicsBackend = graphics["graphicsBackend"].string_value();
+			if (graphics["multiSampling"].is_bool()) result.multiSampling = graphics["multiSampling"].bool_value();
+			if (graphics["enableLightGrid"].is_bool()) result.enableLightGrid = graphics["enableLightGrid"].bool_value();
+			if (graphics["enableLOD"].is_bool()) result.enableLOD = graphics["enableLOD"].bool_value();
+			if (graphics["enableHLOD"].is_bool()) result.enableHLOD = graphics["enableHLOD"].bool_value();
+			if (graphics["enableHZBOcclusion"].is_bool()) result.enableHZBOcclusion = graphics["enableHZBOcclusion"].bool_value();
+		}
+		return result;
+	}
+
+	Windowing::FullscreenMode ResolveDisplayMode(NLS::Filesystem::IniFile& projectSettings, const NLS::Game::JsonProjectSettings& jsonSettings)
+	{
+		constexpr std::pair<const char*, Windowing::FullscreenMode> kModeNames[] = {
+			{ "ExclusiveFullscreen", Windowing::FullscreenMode::ExclusiveFullscreen },
+			{ "FullscreenWindow", Windowing::FullscreenMode::FullscreenWindow },
+			{ "MaximizedWindow", Windowing::FullscreenMode::MaximizedWindow },
+			{ "Windowed", Windowing::FullscreenMode::Windowed },
+		};
+
+		if (projectSettings.IsKeyExisting("fullscreen_mode"))
+		{
+			const auto requested = projectSettings.Get<std::string>("fullscreen_mode");
+			for (const auto& [name, mode] : kModeNames)
+				if (requested == name)
+					return mode;
+			NLS_LOG_WARNING("Unknown fullscreen_mode '" + requested + "'; opening windowed");
+			return Windowing::FullscreenMode::Windowed;
 		}
 
-		return NLS::Render::Settings::GetPhase1RequiredRuntimeBackend();
+		// Older project files carry only the boolean, whose meaning was always the borderless form
+		// (that is what Window.cpp:99-102 did with it). Keeping it working is required: an existing
+		// project must not start opening exclusive just because the field was widened.
+		if (jsonSettings.fullscreen.has_value())
+			return *jsonSettings.fullscreen
+				? Windowing::FullscreenMode::FullscreenWindow
+				: Windowing::FullscreenMode::Windowed;
+		if (projectSettings.IsKeyExisting("fullscreen"))
+			return projectSettings.Get<bool>("fullscreen")
+				? Windowing::FullscreenMode::FullscreenWindow
+				: Windowing::FullscreenMode::Windowed;
+
+		return Windowing::FullscreenMode::Invalid;
+	}
+	NLS::Render::EGraphicsBackend ResolveGraphicsBackend(NLS::Filesystem::IniFile& projectSettings, const NLS::Game::JsonProjectSettings& jsonSettings)
+	{
+		if (jsonSettings.graphicsBackend.has_value() && !jsonSettings.graphicsBackend->empty())
+		{
+			return NLS::Render::ParseGraphicsBackendOrDefault(
+				*jsonSettings.graphicsBackend,
+				NLS::Render::GetPhase1RequiredRuntimeBackend());
+		}
+		if (projectSettings.IsKeyExisting("graphics_backend"))
+		{
+			return NLS::Render::ParseGraphicsBackendOrDefault(
+				projectSettings.Get<std::string>("graphics_backend"),
+				NLS::Render::GetPhase1RequiredRuntimeBackend());
+		}
+
+		return NLS::Render::GetPhase1RequiredRuntimeBackend();
 	}
 
 	std::vector<std::pair<std::string, std::string>> ParseRuntimePrewarmAssetPacks(
@@ -220,10 +303,10 @@ namespace
 }
 
 Game::Context::Context(
-	std::optional<Render::Settings::RenderDocSettings> p_renderDocOverride,
-	std::optional<Render::Settings::EGraphicsBackend> p_backendOverride,
+	std::optional<Render::RenderDocSettings> p_renderDocOverride,
+	std::optional<Render::EGraphicsBackend> p_backendOverride,
 	std::optional<std::string> p_projectPathOverride)
-    : engineAssetsPath(EnsureTrailingPathSeparator(NLS::Platform::Process::ResolveInstallResourceRoots().engineAssetsRoot)), projectAssetsPath(ResolveGameProjectPaths(p_projectPathOverride).assetsPath),
+    : engineAssetsPath(EnsureTrailingPathSeparator(NLS::Platform::ResolveInstallResourceRoots().engineAssetsRoot)), projectAssetsPath(ResolveGameProjectPaths(p_projectPathOverride).assetsPath),
 	projectScriptsPath(ResolveGameProjectPaths(p_projectPathOverride).scriptsPath),
 	projectSettings(ResolveGameProjectPaths(p_projectPathOverride).settingsPath),
 	sceneManager(projectAssetsPath),
@@ -236,15 +319,15 @@ Game::Context::Context(
 	// A packaged player is detected from its install root. It mounts the
 	// shipped .npak archives and must never fall back to Library/ArtifactDB or
 	// a development project discovered by walking parent directories.
-	const auto packagedRuntime = RuntimeAssets::DetectPackagedRuntime(
-		NLS::Platform::Process::ResolveInstallResourceRoots().installRoot);
+	const auto packagedRuntime = DetectPackagedRuntime(
+		NLS::Platform::ResolveInstallResourceRoots().installRoot);
 		packagedContent = packagedRuntime.has_value();
 		runtimeContentRoot = packagedRuntime ? packagedRuntime->contentRoot :
-			RuntimeAssets::ResolveRuntimeArtifactDatabasePathForProjectSettings(resolvedProjectPaths.settingsPath).parent_path().parent_path();
+			ResolveRuntimeArtifactDatabasePathForProjectSettings(resolvedProjectPaths.settingsPath).parent_path().parent_path();
 	if (packagedRuntime.has_value())
 	{
 		std::string compatibilityError;
-		if (!RuntimeAssets::ValidatePackagedRuntimeCompatibility(*packagedRuntime, &compatibilityError))
+		if (!ValidatePackagedRuntimeCompatibility(*packagedRuntime, &compatibilityError))
 			throw std::runtime_error("Game startup failed: " + compatibilityError);
 		NLS_LOG_INFO(
 			"Game runtime using packaged content: " +
@@ -260,28 +343,19 @@ Game::Context::Context(
 	// Scene documents store "Assets/..." references. Resolve them against the
 	// project so a canvas assigned at runtime loads its document immediately
 	// instead of waiting for the deferred startup pass alone.
-	NLS::Engine::UI::SetUIDocumentSourcePathResolver(
-		[assetsPath = projectAssetsPath](const NLS::Engine::UI::UIDocumentReference& reference)
+	NLS::UI::SetUIDocumentSourcePathResolver(
+		[assetsPath = projectAssetsPath](const NLS::UI::UIDocumentReference& reference)
 		{
-			return NLS::Engine::UI::ResolveProjectUIDocumentPath(
+			return NLS::UI::ResolveProjectUIDocumentPath(
 				assetsPath,
 				reference.GetResourcePath());
 		});
 
 	if (!projectSettings.IsKeyExisting("start_scene"))
 		projectSettings.Add<std::string>("start_scene", "");
-	if (!projectSettings.IsKeyExisting("graphics_backend"))
-	{
-		projectSettings.Add<std::string>(
-			"graphics_backend",
-			NLS::Render::Settings::ToString(NLS::Render::Settings::GetPhase1RequiredRuntimeBackend()));
-	}
-	if (!projectSettings.IsKeyExisting("vsync"))
-		projectSettings.Add<bool>("vsync", true);
-	if (!projectSettings.IsKeyExisting("multi_sampling"))
-		projectSettings.Add<bool>("multi_sampling", true);
-	if (!projectSettings.IsKeyExisting("enable_light_grid"))
-		projectSettings.Add<bool>("enable_light_grid", true);
+	// HLOD proxy draw reduction. Off by default: it only helps scenes whose
+	// importer produced `hlod-proxy:` cluster artifacts, and costs a small
+	// per-frame visibility pass otherwise.
 	if (!projectSettings.IsKeyExisting("renderdoc_enabled"))
 		projectSettings.Add<bool>("renderdoc_enabled", false);
 	if (!projectSettings.IsKeyExisting("renderdoc_capture_after_frames"))
@@ -292,7 +366,7 @@ Game::Context::Context(
 	else
 		NLS_LOG_WARNING("Game runtime could not resolve a project settings file. Falling back to in-memory defaults.");
 
-	runtimeAssetDatabase = RuntimeAssets::LoadRuntimeAssetDatabaseForProjectSettings(
+	runtimeAssetDatabase = LoadRuntimeAssetDatabaseForProjectSettings(
 		resolvedProjectPaths.settingsPath,
 		packagedRuntime.has_value() ? &*packagedRuntime : nullptr);
 	if (runtimeAssetDatabase.has_value())
@@ -305,7 +379,7 @@ Game::Context::Context(
 		else
 		{
 			const auto artifactDatabasePath =
-				RuntimeAssets::ResolveRuntimeArtifactDatabasePathForProjectSettings(resolvedProjectPaths.settingsPath);
+				ResolveRuntimeArtifactDatabasePathForProjectSettings(resolvedProjectPaths.settingsPath);
 			NLS_LOG_INFO("Game runtime loaded ArtifactDB: " + artifactDatabasePath.string());
 		}
 	}
@@ -316,48 +390,49 @@ Game::Context::Context(
 	}
 
 	/* Settings */
-	Windowing::Settings::DeviceSettings deviceSettings;
+	Windowing::DeviceSettings deviceSettings;
 	deviceSettings.contextMajorVersion = 4;
 	deviceSettings.contextMinorVersion = 3;
 	deviceSettings.samples = 4;
 
-	Windowing::Settings::WindowSettings windowSettings;
+	Windowing::WindowSettings windowSettings;
 	windowSettings.title = "Nullus";
 	windowSettings.width = 1600;
 	windowSettings.height = 900;
 	windowSettings.maximized = false;
 	windowSettings.resizable = false;
-	windowSettings.fullscreen = false;
+	jsonProjectSettings = LoadJsonProjectSettings(resolvedProjectPaths.settingsPath);
+	windowSettings.fullscreenMode = ResolveDisplayMode(projectSettings, jsonProjectSettings);
 	windowSettings.samples = 4;
-	auto graphicsBackend = ResolveGraphicsBackend(projectSettings);
+	auto graphicsBackend = ResolveGraphicsBackend(projectSettings, jsonProjectSettings);
 	if (m_backendOverride.has_value())
 	{
 		graphicsBackend = m_backendOverride.value();
-		NLS_LOG_INFO("Using command-line backend override: " + std::string(NLS::Render::Settings::ToString(graphicsBackend)));
+		NLS_LOG_INFO("Using command-line backend override: " + std::string(NLS::Render::ToString(graphicsBackend)));
 	}
 	if (const auto restriction =
-		NLS::Render::Settings::GetPhase1BackendSelectionRestrictionMessage(graphicsBackend, "Game runtime");
+		NLS::Render::GetPhase1BackendSelectionRestrictionMessage(graphicsBackend, "Game runtime");
 		restriction.has_value())
 	{
 		throw std::runtime_error(*restriction);
 	}
-	windowSettings.clientAPI = Windowing::Settings::WindowClientAPI::NoAPI;
+	windowSettings.clientAPI = Windowing::WindowClientAPI::NoAPI;
 
-	NLS::Render::Data::PipelineState basePSO;
-	basePSO.multisample = projectSettings.GetOrDefault<bool>("multi_sampling", true);
+	NLS::Render::PipelineState basePSO;
+	basePSO.multisample = jsonProjectSettings.multiSampling.value_or(projectSettings.GetOrDefault<bool>("multi_sampling", true));
 
-	NLS::Render::Settings::DriverSettings driverSettings;
+	NLS::Render::DriverSettings driverSettings;
 	driverSettings.graphicsBackend = graphicsBackend;
 	std::string launchOptionsError;
-	const auto launchOptions = NLS::Engine::Settings::ReadProjectLaunchOptions(
+	const auto launchOptions = NLS::Engine::ReadProjectLaunchOptions(
 		resolvedProjectPaths.settingsPath, &launchOptionsError);
 	if (!launchOptionsError.empty())
 		throw std::runtime_error("Game: " + launchOptionsError);
 	driverSettings.rhiThreadMode = launchOptions.rhiThreadMode;
-	driverSettings.enableLightGrid = projectSettings.GetOrDefault<bool>("enable_light_grid", true);
+	driverSettings.enableLightGrid = jsonProjectSettings.enableLightGrid.value_or(projectSettings.GetOrDefault<bool>("enable_light_grid", true));
 	driverSettings.defaultPipelineState = basePSO;
 
-	Render::Settings::RenderDocSettings renderDocSettings;
+	Render::RenderDocSettings renderDocSettings;
 	renderDocSettings.enabled = projectSettings.GetOrDefault<bool>("renderdoc_enabled", false);
 	const int captureAfterFrames = projectSettings.GetOrDefault<int>("renderdoc_capture_after_frames", 0);
 	renderDocSettings.startupCaptureAfterFrames = captureAfterFrames > 0 ? static_cast<uint32_t>(captureAfterFrames) : 0u;
@@ -376,23 +451,25 @@ Game::Context::Context(
 			", captureAfterFrames=" + std::to_string(renderDocSettings.startupCaptureAfterFrames) + ")");
 	}
 
-	Render::Tooling::ApplyRenderDocEnvironmentOverrides(
+	Render::ApplyRenderDocEnvironmentOverrides(
 		driverSettings.renderDoc,
-		Render::Tooling::ResolveRenderDocDefaultCaptureDirectory(resolvedProjectPaths.settingsPath, "Game"),
+		Render::ResolveRenderDocDefaultCaptureDirectory(resolvedProjectPaths.settingsPath, "Game"),
 		"Game");
-	Render::Tooling::PreloadRenderDocIfAvailable(driverSettings.renderDoc);
+	Render::PreloadRenderDocIfAvailable(driverSettings.renderDoc);
 
 	/* Window creation */
 	device = std::make_unique<NLS::Context::Device>(deviceSettings);
 	window = std::make_unique<NLS::Windowing::Window>(*device, windowSettings);
 	window->SetIcon(engineAssetsPath + "Brand" + Utils::PathParser::Separator() + "NullusLogoMark.svg");
-	inputManager = std::make_unique<NLS::Windowing::Inputs::InputManager>(*window);
-	driverSettings.platformWindow = window->GetGlfwWindow();
+	inputManager = std::make_unique<NLS::Windowing::InputManager>(*window);
+	if (projectSettings.GetOrDefault<bool>("input_physical_devices", false) && !inputManager->GetPlatformBackend().EnablePhysicalDevices(true))
+		NLS_LOG_WARNING("Physical input unavailable: " + inputManager->GetPlatformBackend().GetPhysicalInputStatus().diagnostic);
+	driverSettings.window = window.get();
 
 		// Establish the application's shared scheduler before Driver acquires it.
 	StartJobSystemFromRenderingBudget();
 		/* Graphics context creation */
-		driver = std::make_unique<NLS::Render::Context::Driver>(driverSettings);
+		driver = std::make_unique<NLS::Render::Driver>(driverSettings);
 
 	const auto runtimeReadiness = driver->EvaluateGameMainRuntimeReadiness(graphicsBackend);
 	if (runtimeReadiness.primaryWarning.has_value())
@@ -405,21 +482,20 @@ Game::Context::Context(
 		throw std::runtime_error(runtimeReadiness.primaryWarning.value());
 	}
 
-	if (driver == nullptr || driver->GetActiveGraphicsBackend() == NLS::Render::Settings::EGraphicsBackend::NONE)
+	if (driver == nullptr || driver->GetActiveGraphicsBackend() == NLS::Render::EGraphicsBackend::NONE)
 	{
 		const std::string message =
 			"Game startup failed: could not create a usable RHI device for backend " +
-			std::string(NLS::Render::Settings::ToString(graphicsBackend)) + ".";
+			std::string(NLS::Render::ToString(graphicsBackend)) + ".";
 		NLS_LOG_ERROR(message);
 		throw std::runtime_error(message);
 	}
 
 	if (!driver->CreatePlatformSwapchain(
-		window->GetGlfwWindow(),
-		window->GetNativeWindowHandle(),
+		*window,
 		static_cast<uint32_t>(windowSettings.width),
 		static_cast<uint32_t>(windowSettings.height),
-		projectSettings.GetOrDefault<bool>("vsync", true)))
+		jsonProjectSettings.vsync.value_or(projectSettings.GetOrDefault<bool>("vsync", true))))
 	{
 		const std::string message = "Game startup failed: CreatePlatformSwapchain returned false.";
 		NLS_LOG_ERROR(message);
@@ -435,26 +511,45 @@ Game::Context::Context(
 
 
 	/* Service Locator providing */
-	ServiceLocator::Provide<NLS::Render::Context::Driver>(*driver);
+	ServiceLocator::Provide<NLS::Render::Driver>(*driver);
 	ServiceLocator::Provide<MeshManager>(meshManager);
 	ServiceLocator::Provide<TextureManager>(textureManager);
 	ServiceLocator::Provide<ShaderManager>(shaderManager);
 	ServiceLocator::Provide<MaterialManager>(materialManager);
 		ServiceLocator::Provide<ResourceLifetimeRegistry>(resourceLifetimeRegistry);
-	NLS::Engine::Rendering::BaseSceneRenderer::PreloadSceneFallbackShader(shaderManager);
+	NLS::UI::SetUIDocumentResourceResolver(NLS::Engine::CreateRuntimeUIDocumentResourceResolver());
 	if (runtimeAssetDatabase.has_value())
 	{
-		ServiceLocator::Provide<NLS::Engine::Assets::RuntimeAssetDatabase>(*runtimeAssetDatabase);
-		RuntimeAssets::RuntimeMaterialPrewarmOptions prewarmOptions;
+        runtimeAssetDatabase->Activate();
+        ServiceLocator::Provide<NLS::Engine::RuntimeAssetDatabase>(*runtimeAssetDatabase);
+        if (!runtimeAssetDatabase->PlayerFiles())
+        {
+            assetLoadService = std::make_shared<NLS::Engine::AssetLoadService>(*runtimeAssetDatabase, runtimeContentRoot, &resourceLifetimeRegistry);
+            ServiceLocator::Provide(*assetLoadService);
+        }
+        NLS::Engine::BindPublishedGpuAssets(
+            assetLoadService,
+            meshManager,
+            materialManager,
+            textureManager,
+            shaderManager,
+            packagedRuntime.has_value()
+                ? NLS::Engine::PublishedArtifactMissPolicy::RequirePublishedArtifact
+                : NLS::Engine::PublishedArtifactMissPolicy::AllowSourceFallback);
+	}
+	NLS::Engine::BaseSceneRenderer::PreloadSceneFallbackShader(shaderManager);
+	if (assetLoadService)
+	{
+		RuntimeMaterialPrewarmOptions prewarmOptions;
 		prewarmOptions.assetPacks = ParseRuntimePrewarmAssetPacks(
 			projectSettings.GetOrDefault<std::string>("runtime_prewarm_asset_packs", ""));
-		RuntimeAssets::PrewarmRuntimeMaterialAssets(*runtimeAssetDatabase, materialManager, prewarmOptions);
+		runtimePrewarmedMaterials = PrewarmRuntimeMaterialAssets(*assetLoadService, prewarmOptions);
 	}
 
 	NLS::Scripting::ScriptRuntimeSetupOptions scriptingOptions;
 	scriptingOptions.projectRoot = std::filesystem::path(resolvedProjectPaths.assetsPath).parent_path();
-    const auto deployedScriptApi = NLS::Platform::Process::ResolveInstallResourceRoots().installRoot / "Scripts" / "Api";
-    if (std::filesystem::is_regular_file(deployedScriptApi / "ScriptApi.bin"))
+    const auto deployedScriptApi = NLS::Platform::ResolveInstallResourceRoots().installRoot / "Scripts" / "Api";
+    if (NLS::Core::FilesystemQuery::IsRegularFile(deployedScriptApi / "ScriptApi.bin").value)
         scriptingOptions.scriptApiDirectory = deployedScriptApi;
 	if (packagedRuntime.has_value())
 	{
@@ -512,6 +607,7 @@ Game::Context::Context(
 
 Game::Context::~Context()
 {
+    NLS::Core::CloseHostModules();
 	if (m_sceneLoadListener != NLS::InvalidListenerID)
 	{
 		sceneManager.SceneLoadEvent.RemoveListener(m_sceneLoadListener);
@@ -526,30 +622,35 @@ Game::Context::~Context()
 	// Drain the job pool before the rendering threads unregister so no
 	// background continuation can outlive the thread it submits to.
 	if (m_jobSystemLifetime.ownsJobSystem)
-		NLS::Base::Jobs::DrainAcceptedJobs([]
+		NLS::Base::DrainAcceptedJobs([]
 		{
-			(void)NLS::Render::Context::RenderingThreadSystem::PumpGameThreadTasks(64u);
+			(void)NLS::Render::RenderingThreadSystem::PumpGameThreadTasks(64u);
 		});
 	ShutdownThreadedRendering();
-		if (!NLS::Render::Context::RenderingThreadSystem::HasRenderingThreadOwners())
-		NLS::Base::TaskGraph::ShutdownGlobalTaskGraph();
+		if (!NLS::Render::RenderingThreadSystem::HasRenderingThreadOwners())
+		NLS::Base::ShutdownGlobalTaskGraph();
 	ShutdownJobSystemIfOwned();
 	// Release UI texture registrations while the driver/services are still
 	// alive; the resolver's texture views must not outlive them.
-	NLS::Engine::UI::ClearUIDocumentResourceResolver();
+	NLS::UI::ClearUIDocumentResourceResolver();
 
+	runtimePrewarmedMaterials.clear();
 	meshManager.UnloadResources();
 	textureManager.UnloadResources();
 	shaderManager.UnloadResources();
 	materialManager.UnloadResources();
-		ServiceLocator::Remove<ResourceLifetimeRegistry>();
+    ServiceLocator::Remove<NLS::Engine::AssetLoadService>();
+    ServiceLocator::Remove<NLS::Engine::RuntimeAssetDatabase>();
+    if (runtimeAssetDatabase)
+        runtimeAssetDatabase->Deactivate();
+    ServiceLocator::Remove<ResourceLifetimeRegistry>();
 }
 
 void Game::Context::ShutdownThreadedRendering()
 {
 	if (driver != nullptr)
 	{
-		NLS::Engine::Rendering::SceneRenderStoreRegistry::ReleaseAll();
+		NLS::Engine::SceneRenderStoreRegistry::ReleaseAll();
 		driver->ShutdownThreadedRendering();
 	}
 }
@@ -559,8 +660,8 @@ void Game::Context::StartJobSystemFromRenderingBudget()
 	if (m_jobSystemLifetime.ownsJobSystem)
 		return;
 
-	const auto budget = NLS::Base::Threading::ResolveExecutionPoolBudget(std::thread::hardware_concurrency());
-	NLS::Base::Jobs::JobSystemConfig config;
+	const auto budget = NLS::Base::ResolveExecutionPoolBudget(std::thread::hardware_concurrency());
+	NLS::Base::JobSystemConfig config;
 	config.workerCount = driver != nullptr ? driver->GetBudgetedJobsForegroundWorkerCount() : budget.jobsForegroundWorkerCount;
 	config.backgroundWorkerCount = driver != nullptr ? driver->GetBudgetedJobsBackgroundWorkerCount() : budget.jobsBackgroundWorkerCount;
 	if (config.workerCount == 0u)
@@ -571,12 +672,12 @@ void Game::Context::StartJobSystemFromRenderingBudget()
 		return;
 	}
 
-	m_jobSystemLifetime.ownsJobSystem = NLS::Base::Jobs::TryInitializeJobSystem(config);
+	m_jobSystemLifetime.ownsJobSystem = NLS::Base::TryInitializeJobSystem(config);
 	NLS_LOG_INFO(
 		"Game jobs: foregroundWorkers=" +
-		std::to_string(NLS::Base::Jobs::GetJobWorkerCount()) +
+		std::to_string(NLS::Base::GetJobWorkerCount()) +
 		" backgroundWorkers=" +
-		std::to_string(NLS::Base::Jobs::GetBackgroundJobWorkerCount()) +
+		std::to_string(NLS::Base::GetBackgroundJobWorkerCount()) +
 		" requestedForegroundWorkers=" +
 		std::to_string(config.workerCount) +
 		" requestedBackgroundWorkers=" +
@@ -600,8 +701,8 @@ void Game::Context::JobSystemLifetime::Shutdown()
 	if (!ownsJobSystem)
 		return;
 
-		if (!NLS::Render::Context::RenderingThreadSystem::HasRenderingThreadOwners())
-		NLS::Base::TaskGraph::ShutdownGlobalTaskGraph();
+		if (!NLS::Render::RenderingThreadSystem::HasRenderingThreadOwners())
+		NLS::Base::ShutdownGlobalTaskGraph();
 	ownsJobSystem = false;
-	NLS::Base::Jobs::ShutdownJobSystem(NLS::Base::Jobs::JobSystemShutdownMode::DrainAcceptedWork);
+	NLS::Base::ShutdownJobSystem(NLS::Base::JobSystemShutdownMode::DrainAcceptedWork);
 }

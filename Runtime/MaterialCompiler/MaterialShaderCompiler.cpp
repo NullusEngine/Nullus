@@ -1,25 +1,26 @@
 #include "MaterialShaderCompiler.h"
 #include <algorithm>
 #include <fstream>
-#include <regex>
 #include <sstream>
 #include <set>
 #include <cmath>
 #include "Assets/AssetMeta.h"
-#include "Assets/NativeArtifactContainer.h"
+#include "Assets/SerializedFile.h"
 #include "Rendering/Resources/ShaderReflectionMerge.h"
 #include "Rendering/Resources/SpirvShaderReflection.h"
 #include "Rendering/Resources/ParticleMaterialInterface.h"
 #include "Rendering/ShaderCompiler/ShaderCompiler.h"
+#include "Rendering/ShaderCompiler/ShaderIncludeDirective.h"
 #include "Rendering/ShaderLab/ShaderLabParser.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
 namespace NLS::MaterialCompiler
 {
 namespace
 {
 std::optional<MaterialDependencySnapshot> FreezePassSources(const std::string& hlsl,
-    const MaterialShaderCompileOptions& options,const Render::Assets::ShaderArtifact& contract,
-    const Render::ShaderLab::ShaderLabPassDesc& pass,std::string& error)
+    const MaterialShaderCompileOptions& options,const Render::ShaderArtifact& contract,
+    const Render::ShaderLabPassDesc& pass,std::string& error)
 {
     std::map<std::string,MaterialDependencySource> sources=options.dependencies ? options.dependencies->sources :
         std::map<std::string,MaterialDependencySource>{};
@@ -28,8 +29,6 @@ std::optional<MaterialDependencySnapshot> FreezePassSources(const std::string& h
     sources[root]={root,normalize(options.generatedPath),hlsl,{},0,{}};
     std::vector<std::string> pending{root};
     std::set<std::string> diskInputs;
-    const std::regex includePattern(R"nls(^\s*#\s*include\s*["<]([^">]+)[">])nls");
-    const std::regex includeDirective(R"nls(^\s*#\s*include\b)nls");
     while (!pending.empty())
     {
         auto identity=std::move(pending.back()); pending.pop_back();
@@ -37,13 +36,11 @@ std::optional<MaterialDependencySnapshot> FreezePassSources(const std::string& h
         std::istringstream lines(source.content); std::string line;
         while (std::getline(lines,line))
         {
-            std::smatch match;
-            if (!std::regex_search(line,match,includePattern))
-            {
-                if (std::regex_search(line,includeDirective)) {error="Material includes must resolve to explicit files before snapshot capture";return std::nullopt;}
+            const auto directive = Render::ParseShaderIncludeDirective(line);
+            if (!directive)
                 continue;
-            }
-            const std::filesystem::path include=match[1].str();
+            if (directive->empty()) {error="Material includes must resolve to explicit files before snapshot capture";return std::nullopt;}
+            const std::filesystem::path include{std::string(*directive)};
             std::vector<std::filesystem::path> search{source.path.parent_path(),options.sourcePath.parent_path()};
             for (const auto& directory : options.includeDirectories) search.emplace_back(directory);
             std::filesystem::path resolved;
@@ -57,7 +54,7 @@ std::optional<MaterialDependencySnapshot> FreezePassSources(const std::string& h
                 const auto supplied=std::find_if(sources.begin(),sources.end(),[&](const auto& entry)
                     {return !entry.second.path.empty() && normalize(entry.second.path)==candidate;});
                 if (supplied!=sources.end()) {resolved=candidate;frozen=supplied->second;break;}
-                if (std::filesystem::is_regular_file(candidate)) {resolved=candidate;break;}
+                if (NLS::Core::FilesystemQuery::IsRegularFile(candidate).value) {resolved=candidate;break;}
             }
             if (resolved.empty()) {error="Missing material include: "+include.generic_string();return std::nullopt;}
             const auto key=resolved.generic_string(); source.dependencies.push_back(key);
@@ -71,18 +68,18 @@ std::optional<MaterialDependencySnapshot> FreezePassSources(const std::string& h
                 if (!file) {error="Cannot read material include: "+key;return std::nullopt;}
                 captured.content.assign(std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>());
                 diskInputs.insert(key);
-                std::ifstream metadata(Core::Assets::GetAssetMetaPath(resolved),std::ios::binary);
+                std::ifstream metadata(Core::GetAssetMetaPath(resolved),std::ios::binary);
                 if(metadata){const std::string bytes{std::istreambuf_iterator<char>(metadata),std::istreambuf_iterator<char>()};
-                    captured.metadataHash=Core::Assets::ComputeNativeArtifactPayloadHash(reinterpret_cast<const uint8_t*>(bytes.data()),bytes.size());}
+                    captured.metadataHash=Core::ComputeSerializedFilePayloadHash(reinterpret_cast<const uint8_t*>(bytes.data()),bytes.size());}
             }
             captured.identity=key;captured.path=resolved;
             sources.emplace(key,std::move(captured)); pending.push_back(key);
             if (sources.size()>16384) {error="Material dependency count exceeds its limit";return std::nullopt;}
         }
     }
-    std::string context=Render::ShaderCompiler::BuildShaderCompilerToolchainDependencyFingerprint();
-    context+=Render::Resources::SerializeMaterialParameterSchema(contract.parameterSchema);
-    const auto contractBytes=Render::Assets::SerializeShaderArtifact(contract);
+    std::string context=Render::BuildShaderCompilerToolchainDependencyFingerprint();
+    context+=Render::SerializeMaterialParameterSchema(contract.parameterSchema);
+    const auto contractBytes=Render::SerializeShaderArtifact(contract);
     context.append(reinterpret_cast<const char*>(contractBytes.data()),contractBytes.size());
     context+=";vertex="+pass.vertexEntry+";fragment="+pass.fragmentEntry+";compute="+pass.computeEntry;
     context+=";glsl="+std::to_string(options.generateGlsl);
@@ -104,18 +101,18 @@ std::optional<MaterialDependencySnapshot> FreezePassSources(const std::string& h
     return MaterialDependencySnapshot::Capture({root},provider,std::move(context),error);
 }
 }
-Render::Resources::MaterialParameterSchema BuildMaterialParameterSchema(
-    const Render::ShaderLab::ShaderLabAssetDesc& shader, std::string_view identity)
+Render::MaterialParameterSchema BuildMaterialParameterSchema(
+    const Render::ShaderLabAssetDesc& shader, std::string_view identity)
 {
     using namespace Render;
-    Resources::MaterialParameterSchema schema;
+    MaterialParameterSchema schema;
     for (const auto& property : shader.properties)
     {
-        Resources::MaterialParameterDesc desc;
-        desc.id = Resources::MakeMaterialParameterId(identity,property.name);
+        MaterialParameterDesc desc;
+        desc.id = MakeMaterialParameterId(identity,property.name);
         desc.name = property.name; desc.displayName = property.displayName;
-        using Type = ShaderLab::ShaderLabPropertyType;
-        using Uniform = Resources::UniformType;
+        using Type = ShaderLabPropertyType;
+        using Uniform = UniformType;
         switch (property.type)
         {
         case Type::Int: desc.type = Uniform::UNIFORM_INT; break;
@@ -133,20 +130,20 @@ Render::Resources::MaterialParameterSchema BuildMaterialParameterSchema(
         for(const auto& feature:pass.shaderFeatures)for(const auto& keyword:feature.keywords)
         {
             if(keyword.empty() || keyword=="_" || schema.Find(keyword))continue;
-            Resources::MaterialParameterDesc desc;
-            desc.id=Resources::MakeMaterialParameterId(identity,"keyword:"+keyword);
+            MaterialParameterDesc desc;
+            desc.id=MakeMaterialParameterId(identity,"keyword:"+keyword);
             desc.name=keyword;desc.displayName=keyword;desc.group="Static switches";
-            desc.type=Resources::UniformType::UNIFORM_BOOL;desc.defaultValue=false;desc.isStatic=true;
+            desc.type=UniformType::UNIFORM_BOOL;desc.defaultValue=false;desc.isStatic=true;
             schema.parameters.push_back(std::move(desc));
         }
     return schema;
 }
 
-Render::Assets::ShaderArtifact CompileMaterialPass(const Render::ShaderLab::ShaderLabPassDesc& pass,
-    const MaterialShaderCompileOptions& options, const Render::Resources::MaterialParameterSchema& schema)
+Render::ShaderArtifact CompileMaterialPass(const Render::ShaderLabPassDesc& pass,
+    const MaterialShaderCompileOptions& options, const Render::MaterialParameterSchema& schema)
 {
     using namespace Render;
-    Assets::ShaderArtifact artifact;
+    ShaderArtifact artifact;
     artifact.sourcePath = options.sourceIdentity.empty() ? options.sourcePath.generic_string() : options.sourceIdentity;
     artifact.subAssetKey = options.subAssetKey;
     artifact.parameterSchema = schema;
@@ -158,13 +155,13 @@ Render::Assets::ShaderArtifact CompileMaterialPass(const Render::ShaderLab::Shad
     {try{artifact.materialInterface.maximumWorldDisplacement=std::stof(it->second);
         artifact.materialInterface.usesWorldPositionOffset=artifact.materialInterface.maximumWorldDisplacement>0;}catch(const std::exception&){artifact.materialInterface.maximumWorldDisplacement=-1;} }
     if(auto it=pass.tags.values.find("BlendMode");it!=pass.tags.values.end())
-    {try{const auto value=std::stoi(it->second);artifact.materialInterface.blendMode=value>=0 && value<=4?static_cast<Resources::MaterialBlendMode>(value):static_cast<Resources::MaterialBlendMode>(255);}catch(const std::exception&){artifact.materialInterface.blendMode=static_cast<Resources::MaterialBlendMode>(255);} }
+    {try{const auto value=std::stoi(it->second);artifact.materialInterface.blendMode=value>=0 && value<=4?static_cast<MaterialBlendMode>(value):static_cast<MaterialBlendMode>(255);}catch(const std::exception&){artifact.materialInterface.blendMode=static_cast<MaterialBlendMode>(255);} }
     if (const auto lightMode = pass.tags.values.find("LightMode"); lightMode != pass.tags.values.end())
         artifact.shaderLabLightMode = lightMode->second;
     auto fail = [&artifact](std::string error)
     {
-        Assets::ShaderArtifactStage stage;
-        stage.output.status = ShaderCompiler::ShaderCompilationStatus::Failed;
+        ShaderArtifactStage stage;
+        stage.output.status = ShaderCompilationStatus::Failed;
         stage.output.diagnostics = std::move(error); artifact.stages.push_back(std::move(stage));
     };
     if (artifact.shaderLabLightMode == "ParticleSprite" &&
@@ -188,7 +185,7 @@ Render::Assets::ShaderArtifact CompileMaterialPass(const Render::ShaderLab::Shad
     }
     std::string error;
     if (!schema.Validate(error)) { fail(error); return artifact; }
-    const auto hlsl = ShaderLab::BuildShaderLabHlslForCompile(pass);
+    const auto hlsl = BuildShaderLabHlslForCompile(pass);
     auto frozen=FreezePassSources(hlsl,options,artifact,pass,error);
     if (!frozen) {fail(error);return artifact;}
     if (options.capturedDependencies) *options.capturedDependencies=std::make_shared<const MaterialDependencySnapshot>(*frozen);
@@ -209,28 +206,28 @@ Render::Assets::ShaderArtifact CompileMaterialPass(const Render::ShaderLab::Shad
     auto archiveId=artifact.dependencySnapshotId;archiveId=archiveId.substr(archiveId.find(':')+1);
     if(!frozen->Save(options.generatedPath.parent_path()/"MaterialSnapshots"/(archiveId+".json"),error))
     {fail(error);return artifact;}
-    ShaderCompiler::ShaderCompiler compiler;
+    ShaderCompiler compiler;
     compiler.SetCacheDatabasePath(options.cacheDatabasePath);
-    const auto targets = options.targets.empty() ? std::vector{ShaderCompiler::ShaderTargetPlatform::DXIL,
-        ShaderCompiler::ShaderTargetPlatform::SPIRV} : options.targets;
+    const auto targets = options.targets.empty() ? std::vector{ShaderTargetPlatform::DXIL,
+        ShaderTargetPlatform::SPIRV} : options.targets;
     for (const auto& variant : variants)
         for (const auto target : targets)
         {
-            Resources::ShaderVariantReflection reflected{target,variant.Hash(),{}};
-            const std::array entries = {std::pair{ShaderCompiler::ShaderStage::Vertex,pass.vertexEntry},
-                std::pair{ShaderCompiler::ShaderStage::Pixel,pass.fragmentEntry},
-                std::pair{ShaderCompiler::ShaderStage::Compute,pass.computeEntry}};
+            ShaderVariantReflection reflected{target,variant.Hash(),{}};
+            const std::array entries = {std::pair{ShaderCompilationStage::Vertex,pass.vertexEntry},
+                std::pair{ShaderCompilationStage::Pixel,pass.fragmentEntry},
+                std::pair{ShaderCompilationStage::Compute,pass.computeEntry}};
             for (const auto& [stage,entry] : entries)
             {
                 if (entry.empty()) continue;
-                ShaderCompiler::ShaderCompilationInput input;
+                ShaderCompilationInput input;
                 input.assetPath = codeSnapshot->StagePath(frozenRoot,options.generatedPath).string(); input.stage = stage;
                 input.options.targetPlatform = target; input.options.entryPoint = entry;
                 input.options.artifactDirectory=(options.generatedPath.parent_path()/"Bytecode").string();
-                input.options.targetProfile = stage == ShaderCompiler::ShaderStage::Vertex ? "vs_6_0" :
-                    stage == ShaderCompiler::ShaderStage::Pixel ? "ps_6_0" : "cs_6_0";
+                input.options.targetProfile = stage == ShaderCompilationStage::Vertex ? "vs_6_0" :
+                    stage == ShaderCompilationStage::Pixel ? "ps_6_0" : "cs_6_0";
                 input.options.includeDirectories={codeSnapshot->StagePath(frozenRoot,options.generatedPath).parent_path().string()};
-                input.options.macros = ShaderLab::BuildShaderLabKeywordMacros(variant);
+                input.options.macros = BuildShaderLabKeywordMacros(variant);
                 auto output = compiler.Compile(input);
                 for (auto& dependency : output.dependencyPaths)
                     for (const auto& [key,source] : codeSnapshot->sources)
@@ -239,30 +236,30 @@ Render::Assets::ShaderArtifact CompileMaterialPass(const Render::ShaderLab::Shad
                         {dependency=std::filesystem::absolute(source.path).lexically_normal()==
                             std::filesystem::absolute(options.generatedPath).lexically_normal()
                             ? options.sourcePath.generic_string() : source.path.generic_string();break;}
-                if (output.status != ShaderCompiler::ShaderCompilationStatus::Succeeded || output.bytecode.empty())
+                if (output.status != ShaderCompilationStatus::Succeeded || output.bytecode.empty())
                 { fail(output.diagnostics); return artifact; }
-                Resources::ShaderReflection stageReflection;
-                if (target == ShaderCompiler::ShaderTargetPlatform::SPIRV)
+                ShaderReflection stageReflection;
+                if (target == ShaderTargetPlatform::SPIRV)
                 {
-                    if (!Resources::ReflectSpirvShader(output.bytecode,stage,stageReflection,error))
+                    if (!ReflectSpirvShader(output.bytecode,stage,stageReflection,error))
                     { fail(error); return artifact; }
                 }
                 else stageReflection = compiler.Reflect(input,output);
-                if (!Resources::TryMergeShaderReflection(reflected.reflection,stageReflection,&error))
+                if (!TryMergeShaderReflection(reflected.reflection,stageReflection,&error))
                 { fail(error); return artifact; }
                 artifact.stages.push_back({stage,target,entry,input.options.targetProfile,std::move(output),variant.Hash()});
             }
-            if (artifact.shaderLabLightMode == "ParticleSprite" && !Resources::ValidateParticleSpriteReflection(reflected.reflection,error))
+            if (artifact.shaderLabLightMode == "ParticleSprite" && !ValidateParticleSpriteReflection(reflected.reflection,error))
             { fail(error); return artifact; }
             // Engine Frame/Object sets are supplied by existing fixed providers.
             // Material-space registers may vary freely; switching the engine
             // object ABI between keyword variants would select the wrong provider.
             const auto indexed=[](const auto& reflection)
             {return std::any_of(reflection.properties.begin(),reflection.properties.end(),[](const auto& p)
-                {return p.bindingSpace==3 && p.kind==Resources::ShaderResourceKind::StructuredBuffer && p.name=="ObjectData";});};
+                {return p.bindingSpace==3 && p.kind==ShaderResourceKind::StructuredBuffer && p.name=="ObjectData";});};
             const auto indirect=[](const auto& reflection)
             {return std::any_of(reflection.properties.begin(),reflection.properties.end(),[](const auto& p)
-                {return p.bindingSpace==3 && p.kind==Resources::ShaderResourceKind::StructuredBuffer && p.name=="InstanceObjectIndices";});};
+                {return p.bindingSpace==3 && p.kind==ShaderResourceKind::StructuredBuffer && p.name=="InstanceObjectIndices";});};
             for(const auto& previous:artifact.variantReflections)
                 if(previous.targetPlatform==target && (indexed(previous.reflection)!=indexed(reflected.reflection) ||
                     indirect(previous.reflection)!=indirect(reflected.reflection)))
@@ -270,7 +267,7 @@ Render::Assets::ShaderArtifact CompileMaterialPass(const Render::ShaderLab::Shad
             artifact.variantReflections.push_back(std::move(reflected));
         }
     if (!artifact.variantReflections.empty()) artifact.reflection = artifact.variantReflections.front().reflection;
-    if (options.generateGlsl) Assets::AppendGlslShaderArtifactStages(artifact);
+    if (options.generateGlsl) AppendGlslShaderArtifactStages(artifact);
     return artifact;
 }
 }

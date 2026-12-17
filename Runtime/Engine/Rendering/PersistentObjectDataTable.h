@@ -9,7 +9,7 @@
 #include "Rendering/SceneProxy.h"
 #include "EngineDef.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
     struct ObjectDataDirtyRange
     {

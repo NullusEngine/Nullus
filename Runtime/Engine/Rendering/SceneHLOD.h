@@ -10,7 +10,7 @@
 #include "Rendering/RenderScene.h"
 #include "Rendering/SceneStreamingResidency.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 	enum class HLODCompatibilityFlags : uint32_t
 	{

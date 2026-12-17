@@ -41,6 +41,11 @@
 
 namespace NLS::meta
 {
+    // Borrows a reflected object as a Variant without copying it. Used by
+    // reflection-driven UI attribute binding, where the concrete control type
+    // is only known at runtime.
+    struct raw_object_t { };
+    inline constexpr raw_object_t raw_object { };
     class Argument;
     class ArrayWrapper;
 
@@ -48,6 +53,10 @@ namespace NLS::meta
     {
     public:
         Variant(void);
+
+        // Borrows an already-constructed reflected object. The caller keeps
+        // ownership; the Variant must not outlive it.
+        Variant(void *data, const Type &type, raw_object_t);
 
         // Given a type that inherits from the engine-style Object root and
         // supplied with the "WrapObject" policy, use the object wrapper
@@ -134,6 +143,11 @@ namespace NLS::meta
         operator bool(void) const;
 
         Type GetType(void) const;
+        // Returns a borrowed Object pointer, or null for non-object values.
+        NLS::Object *GetObjectPointer(void) const;
+        /// @brief Exposes borrowed storage for a reflected constructor result.
+        /// @return The stored pointer value, value address, or null for an empty variant.
+        void* GetRawPointer(void) const;
         ArrayWrapper GetArray(void) const;
 
         void Swap(Variant &other);
@@ -145,6 +159,9 @@ namespace NLS::meta
         std::string ToString(void) const;
 
         Json SerializeJson(void) const;
+
+        // Assigns a decoded same-type value into this variant's storage.
+        bool AssignFrom(const Variant& source);
 
         template<typename T>
         T &GetValue(void) const;

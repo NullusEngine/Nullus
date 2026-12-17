@@ -8,11 +8,12 @@
 namespace NLS::Engine
 {
 class GameObject;
-namespace Assets { class RuntimeAssetDatabase; struct RuntimeAssetRef; }
-namespace SceneSystem { class Scene; }
-namespace ECSIntegration
-{
+class RuntimeAssetDatabase; struct RuntimeAssetRef;
+class Scene;
 class ECSAssetLoader;
+class RenderWorld;
+class PhysicsWorldBridge;
+class IRenderResourceResolver;
 // World-space pose for the hybrid adapter. Its plain value representation is
 // independent of the ABI and throwing copy constructors of legacy Math classes.
 struct WorldPose
@@ -49,13 +50,16 @@ public:
     ECS::World& GetWorld() { return m_world; }
     const ECS::World& GetWorld() const { return m_world; }
     ECS::SceneStreaming& Streaming() { return m_streaming; }
-    void ConfigureAssets(std::shared_ptr<const Assets::RuntimeAssetDatabase> database, std::filesystem::path contentRoot);
     void ConfigureAssets(std::shared_ptr<const ECSAssetLoader> loader);
-    ECS::SceneLoadHandle RequestSceneAsset(uint64_t chunk, const Assets::RuntimeAssetRef& asset,
+    ECS::SceneLoadHandle RequestSceneAsset(uint64_t chunk, const RuntimeAssetRef& asset,
         ECS::ArchiveLoadOptions options = {});
-    ECS::ArchiveInstance InstantiatePrefabAsset(const Assets::RuntimeAssetRef& asset,
+    ECS::ArchiveInstance InstantiatePrefabAsset(const RuntimeAssetRef& asset,
         std::span<const ECS::PrefabOverride> overrides = {}, uint64_t sceneOwner = 0, ECS::ArchiveLimits limits = {});
-    void AttachScene(SceneSystem::Scene& scene);
+    void AttachScene(Scene& scene);
+    void EnableRendering(std::shared_ptr<IRenderResourceResolver> resources = {});
+    RenderWorld* GetRendering() const { return m_rendering.get(); }
+    void EnablePhysics();
+    PhysicsWorldBridge* GetPhysics() const { return m_physics.get(); }
     void Link(ECS::Entity entity, GameObject& object, HybridLinkOptions options = {});
     bool Unlink(ECS::Entity entity);
     GameObject* ResolveGameObject(ECS::Entity entity) const;
@@ -79,6 +83,7 @@ private:
     uint64_t m_destroyListener = 0;
     std::unordered_map<ECS::Entity, HybridLink, ECS::EntityHash> m_links;
     std::unordered_map<InstanceID, ECS::Entity> m_objects;
+    std::unique_ptr<RenderWorld> m_rendering;
+    std::unique_ptr<PhysicsWorldBridge> m_physics;
 };
-}
 }

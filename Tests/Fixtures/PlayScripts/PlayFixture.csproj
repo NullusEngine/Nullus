@@ -13,6 +13,9 @@
   <ItemGroup>
     <Compile Include="Assets/PlaySessionProbe.cs" />
     <Compile Include="Assets/InputActionProbe.cs" />
+    <Compile Include="Assets/IconProbeBase.cs" />
+    <Compile Include="Assets/InheritedIconProbe.cs" />
+    <Compile Include="Assets/OverrideIconProbe.cs" />
     <Compile Include="../../../Managed/Nullus.GameScripts/GameScriptsMarker.cs" Link="GameScriptsMarker.cs" />
     <Reference Include="Nullus.Managed" HintPath="$(NullusManagedOutput)/Nullus.Managed.dll" Private="true" />
     <Reference Include="EngineScripts" HintPath="$(NullusFixtureOutput)/EngineScripts.dll" Private="true" />

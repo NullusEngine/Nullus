@@ -1,6 +1,6 @@
 #include "TaskGraph/TaskEvent.h"
 
-namespace NLS::Base::TaskGraph
+namespace NLS::Base
 {
     uint64_t TaskEvent::Trigger() noexcept
     {

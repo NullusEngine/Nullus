@@ -3,19 +3,19 @@
 #include <Engine/GameObject.h>
 #include <Engine/Components/TransformComponent.h>
 #include <Engine/SceneSystem/Scene.h>
-#include <Engine/Serialize/PPtr.h>
+#include <Engine/Serialize/ObjectRef.h>
 #include <algorithm>
 #include <set>
 
-namespace NLS::Engine::ECSIntegration
+namespace NLS::Engine
 {
-std::vector<BakingSource> CaptureSceneBakingSources(const SceneSystem::Scene& scene)
+std::vector<BakingSource> CaptureSceneBakingSources(const Scene& scene)
 {
     if (scene.IsSerializationReadOnly())
         throw std::invalid_argument("Baking is blocked while authoring types are unresolved");
     if (scene.IsPlaying())
         throw std::invalid_argument("Capture an Edit Scene for authoring Baking, not a running Play Scene");
-    auto& identities = Serialize::PersistentManager::Instance();
+    auto& identities = PersistentManager::Instance();
     identities.PruneObjectGraphIds(scene);
     std::vector<BakingSource> sources;
     sources.reserve(scene.GetGameObjects().size());
@@ -51,8 +51,11 @@ void ValidateCandidate(const ECS::WorldDocument& document, const std::shared_ptr
     load.resolveResource = [&](const ECS::ResourceDependency& dependency)
     {
         const auto guid = NLS::Guid::TryParse(dependency.guid);
-        if (!guid || !options.resourceRevision) return false;
-        const auto version = options.resourceRevision(*guid); return version && *version == dependency.hashOrVersion;
+        if (!guid) return false;
+        const auto version = options.resourceReferenceRevision
+            ? options.resourceReferenceRevision(*guid, dependency.subAssetKey)
+            : options.resourceRevision ? options.resourceRevision(*guid) : std::nullopt;
+        return version && (dependency.hashOrVersion.empty() || *version == dependency.hashOrVersion);
     };
     ECS::WorldArchive::Instantiate(validation, document, load);
     if (transform) validation.Systems().RunPhase(ECS::SystemPhase::LateUpdate, {});
@@ -63,17 +66,20 @@ std::string BakingCaptureContext::PrimaryId(const GameObject& object) const
     const auto found = m_ids.find(object.GetInstanceID()); return found == m_ids.end() ? std::string{} : found->second;
 }
 std::string BakingCaptureContext::DependsOnResource(const NLS::Guid& guid) const
+{ return DependsOnResource(guid, {}); }
+std::string BakingCaptureContext::DependsOnResource(const NLS::Guid& guid, std::string_view subAssetKey) const
 {
-    if (!guid.IsValid() || !m_options.resourceRevision) throw std::invalid_argument("Baker resource dependency needs a valid GUID and revision resolver");
-    const auto version = m_options.resourceRevision(guid);
+    if (!guid.IsValid() || (!m_options.resourceRevision && !m_options.resourceReferenceRevision))
+        throw std::invalid_argument("Baker resource dependency needs a valid GUID and revision resolver");
+    const auto version = m_options.resourceReferenceRevision ? m_options.resourceReferenceRevision(guid, subAssetKey) : m_options.resourceRevision(guid);
     if (!version) throw std::invalid_argument("Missing baker resource dependency: " + guid.ToString());
     const auto text = guid.ToString();
-    for (const auto& dependency : m_dependencies) if (dependency.guid == text)
+    for (const auto& dependency : m_dependencies) if (dependency.guid == text && dependency.subAssetKey == subAssetKey)
     {
         if (dependency.hashOrVersion != *version) throw std::invalid_argument("Resource changed while capturing baker inputs");
         return text;
     }
-    m_dependencies.push_back({text, *version}); return text;
+    m_dependencies.push_back({text, *version, std::string(subAssetKey)}); return text;
 }
 BakingOutput::BakingOutput(const ECS::ComponentRegistry& registry, std::string primary, std::string baker)
     : m_registry(registry), m_primary(std::move(primary)), m_baker(std::move(baker))
@@ -159,9 +165,10 @@ BakingResult BakingPipeline::Bake(std::span<const BakingSource> sources, const B
             if (!Resolve(instanceId)) throw std::invalid_argument("Capture callbacks must not destroy authoring objects");
             if (!snapshot) continue;
             ECS::ValidateComponentJson(*snapshot, options.limits.maxDepth);
-            std::sort(dependencies.begin(), dependencies.end(), [](const auto& a, const auto& b) { return a.guid < b.guid; });
+            std::sort(dependencies.begin(), dependencies.end(), [](const auto& a, const auto& b)
+                { return std::tie(a.guid, a.subAssetKey) < std::tie(b.guid, b.subAssetKey); });
             ECS::ComponentJson resourceInputs = ECS::ComponentJson::array();
-            for (const auto& dependency : dependencies) resourceInputs.push_back({dependency.guid, dependency.hashOrVersion});
+            for (const auto& dependency : dependencies) resourceInputs.push_back({dependency.guid, dependency.hashOrVersion, dependency.subAssetKey});
             auto fingerprint = ECS::ComponentJson{{"version", definition.version}, {"data", *snapshot}, {"resources", std::move(resourceInputs)}}.dump();
             captured.push_back({{id, bakerId}, &definition, std::move(*snapshot), std::move(fingerprint), std::move(dependencies)});
         }
@@ -180,7 +187,8 @@ BakingResult BakingPipeline::Bake(std::span<const BakingSource> sources, const B
                 candidateCache.emplace(input.key, Impl::CacheEntry{input.fingerprint, std::move(contribution)}); ++result.statistics.rebuilt;
             }
             for (const auto& [key, entry] : state.cache) if (!candidateCache.contains(key)) ++result.statistics.removed;
-            std::map<std::string, ECS::ArchivedEntity> entities; std::map<std::string, std::string> dependencies;
+            std::map<std::string, ECS::ArchivedEntity> entities;
+            std::map<std::pair<std::string, std::string>, std::string> dependencies;
             for (const auto& [key, entry] : candidateCache)
             {
                 for (const auto& [id, contribution] : entry.contribution->entities)
@@ -196,7 +204,7 @@ BakingResult BakingPipeline::Bake(std::span<const BakingSource> sources, const B
                 }
                 for (const auto& dependency : entry.contribution->resources)
                 {
-                    const auto [found, inserted] = dependencies.emplace(dependency.guid, dependency.hashOrVersion);
+                    const auto [found, inserted] = dependencies.emplace(std::make_pair(dependency.guid, dependency.subAssetKey), dependency.hashOrVersion);
                     if (!inserted && found->second != dependency.hashOrVersion) throw std::invalid_argument("Baking resource versions disagree");
                 }
             }
@@ -206,7 +214,7 @@ BakingResult BakingPipeline::Bake(std::span<const BakingSource> sources, const B
                 std::sort(entity.components.begin(), entity.components.end(), [](const auto& a, const auto& b) { return a.type < b.type; });
                 document.entities.push_back(std::move(entity));
             }
-            for (auto& [guid, version] : dependencies) document.resources.push_back({guid, version});
+            for (auto& [reference, version] : dependencies) document.resources.push_back({reference.first, version, reference.second});
             return document;
         };
         auto document = build(options.mode == BakingMode::Full);
@@ -256,7 +264,7 @@ bool BakingPreview::Apply(const BakingResult& result, const ECS::ArchiveLoadOpti
     if (m_instance.world) m_instance.Destroy(m_world);
     m_instance = std::move(candidate); m_artifact = result.artifact; return true;
 }
-ECS::Entity BakingPreview::FindAuthoring(const Serialize::ObjectId& id) const
+ECS::Entity BakingPreview::FindAuthoring(const ObjectId& id) const
 {
     (void)m_world.GetChangeToken();
     const auto found = m_instance.byAuthoringId.find(id.GetGuid().ToString());

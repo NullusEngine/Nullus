@@ -4,7 +4,7 @@
 
 #include "Rendering/Buffers/VertexBuffer.h"
 #include "Rendering/Settings/EDataType.h"
-namespace NLS::Render::Buffers
+namespace NLS::Render
 {
 /**
  * Backend-neutral vertex-input layout wrapper over the formal RHI surface.
@@ -35,11 +35,11 @@ public:
     void BindAttribute(
         uint32_t p_attribute,
         VertexBuffer<T>& p_vertexBuffer,
-        Settings::EDataType p_type,
+        EDataType p_type,
         uint64_t p_count,
         uint64_t p_stride,
         intptr_t p_offset) const;
 };
-} // namespace NLS::Render::Buffers
+} // namespace NLS::Render
 
 #include "Rendering/Buffers/VertexArray.inl"

@@ -21,12 +21,14 @@
 #include <Debug/Logger.h>
 
 #include "Assets/ArtifactLoadTelemetry.h"
+#include "Assets/ArtifactReader.h"
 #include "Assets/ContentSource.h"
+#include "Containers/Map.h"
 #include "Profiling/PerformanceStageStats.h"
-#include "Assets/ArtifactDatabase.h"
+#include "Assets/ImportedAssetDB.h"
 #include "Assets/ArtifactManifest.h"
 #include "Assets/AssetMeta.h"
-#include "Assets/NativeArtifactContainer.h"
+#include "Assets/SerializedFile.h"
 #include "Core/ResourceManagement/ShaderManager.h"
 #include "Core/ResourceManagement/TextureManager.h"
 #include "Core/ServiceLocator.h"
@@ -42,226 +44,11 @@
 
 namespace
 {
-    using UniformType = NLS::Render::Resources::UniformType;
-    using Material = NLS::Render::Resources::Material;
-    using MaterialSurfaceMode = NLS::Render::Resources::MaterialSurfaceMode;
-    using UniformInfo = NLS::Render::Resources::UniformInfo;
-    using Texture2D = NLS::Render::Resources::Texture2D;
-
-    std::vector<uint8_t> ReadAllBytes(const std::string& path)
-    {
-        NLS::Core::Assets::ArtifactLoadTelemetryRecord telemetry;
-        telemetry.stage = NLS::Core::Assets::ArtifactLoadTelemetryStage::NativeArtifactFileRead;
-        telemetry.path = path;
-        NLS::Core::Assets::RecordArtifactLoadTelemetry(telemetry);
-
-        if (NLS::Core::Assets::HasContentMounts())
-        {
-            std::vector<uint8_t> mounted;
-            if (NLS::Core::Assets::ContentSourceTable::Get().ReadAll(path, mounted, nullptr))
-                return mounted;
-        }
-
-        std::ifstream stream(path, std::ios::binary);
-        if (!stream)
-            return {};
-
-        return {
-            std::istreambuf_iterator<char>(stream),
-            std::istreambuf_iterator<char>()};
-    }
-
-    std::optional<std::string> TryReadNativeMaterialArtifactPayload(const std::vector<uint8_t>& bytes,
-        NLS::Core::Assets::NativeArtifactMetadata* metadata = nullptr)
-    {
-        const auto container = NLS::Core::Assets::ReadNativeArtifactContainerView(
-            bytes,
-            NLS::Core::Assets::ArtifactType::Material,
-            1u);
-        if (!container.has_value() || container->payloadSize == 0u)
-            return std::nullopt;
-        if(metadata)*metadata=container->metadata;
-
-        return std::string(
-            reinterpret_cast<const char*>(container->payloadData),
-            container->payloadSize);
-    }
-
-    std::string TryMakePortableContentArtifactFilePath(const std::string& path)
-    {
-        return NLS::Core::Assets::TryMakePortableContentArtifactPath(path);
-    }
-
-    bool IsAuthorizedMaterialArtifactPath(const std::string& path)
-    {
-        const auto portableArtifactPath = TryMakePortableContentArtifactFilePath(path);
-        return !portableArtifactPath.empty() &&
-            NLS::Core::Assets::IsRuntimeArtifactPathAuthorized(portableArtifactPath);
-    }
-
-    std::string ReadMaterialPayloadText(
-        const std::string& path,
-        const NLS::Render::Resources::Loaders::MaterialLoader::LoadOptions& options,
-        NLS::Core::Assets::NativeArtifactMetadata* metadata = nullptr)
-    {
-        NLS::Core::Assets::RecordArtifactLoadTelemetry({
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::CpuDeserialize});
-
-        const auto bytes = ReadAllBytes(path);
-        if (bytes.empty())
-            return {};
-
-        if (!options.allowSourceAssetNativeContainer && !IsAuthorizedMaterialArtifactPath(path))
-            return {};
-
-        if (auto artifactPayload = TryReadNativeMaterialArtifactPayload(bytes,metadata);
-            artifactPayload.has_value())
-            return *artifactPayload;
-
-        return {};
-    }
-
-    std::string Trim(std::string value)
-    {
-        const auto begin = value.find_first_not_of(" \t\r\n");
-        if (begin == std::string::npos)
-            return {};
-
-        const auto end = value.find_last_not_of(" \t\r\n");
-        return value.substr(begin, end - begin + 1);
-    }
-
-    bool StartsWith(const std::string_view value, const std::string_view prefix)
-    {
-        return value.size() >= prefix.size() && value.substr(0u, prefix.size()) == prefix;
-    }
-
-    std::vector<std::string> SplitWhitespace(const std::string& value)
-    {
-        std::vector<std::string> tokens;
-        std::istringstream stream(value);
-        std::string token;
-        while (stream >> token)
-            tokens.push_back(std::move(token));
-        return tokens;
-    }
-
-    std::string EscapeXml(const std::string& value)
-    {
-        std::string result;
-        result.reserve(value.size());
-
-        for (const char c : value)
-        {
-            switch (c)
-            {
-            case '&': result += "&amp;"; break;
-            case '<': result += "&lt;"; break;
-            case '>': result += "&gt;"; break;
-            case '"': result += "&quot;"; break;
-            default: result += c; break;
-            }
-        }
-
-        return result;
-    }
-
-    std::string UnescapeXml(std::string value)
-    {
-        const struct Replacement
-        {
-            std::string_view from;
-            std::string_view to;
-        } replacements[] =
-        {
-            { "&quot;", "\"" },
-            { "&gt;", ">" },
-            { "&lt;", "<" },
-            { "&amp;", "&" }
-        };
-
-        for (const auto& replacement : replacements)
-        {
-            size_t position = 0;
-            while ((position = value.find(replacement.from.data(), position)) != std::string::npos)
-            {
-                value.replace(position, replacement.from.size(), replacement.to.data());
-                position += replacement.to.size();
-            }
-        }
-
-        return value;
-    }
-
-    std::string GetTagValue(const std::string& xml, const std::string& tag)
-    {
-        const std::string openTag = "<" + tag + ">";
-        const std::string closeTag = "</" + tag + ">";
-
-        const auto open = xml.find(openTag);
-        if (open == std::string::npos)
-            return {};
-
-        const auto valueStart = open + openTag.size();
-        const auto close = xml.find(closeTag, valueStart);
-        if (close == std::string::npos)
-            return {};
-
-        return UnescapeXml(Trim(xml.substr(valueStart, close - valueStart)));
-    }
-
-    std::string GetLineValue(const std::string& payload, const std::string& key)
-    {
-        const auto marker = key + "=";
-        std::istringstream stream(payload);
-        std::string line;
-        while (std::getline(stream, line))
-        {
-            line = Trim(line);
-            if (line.rfind(marker, 0u) == 0u)
-                return NLS::Render::Resources::UnescapeMaterialField(line.substr(marker.size()));
-        }
-        return {};
-    }
-
-    std::vector<std::string> GetBlocks(const std::string& xml, const std::string& blockName)
-    {
-        std::vector<std::string> blocks;
-        const std::string openTag = "<" + blockName;
-        const std::string closeTag = "/>";
-
-        size_t searchFrom = 0;
-        while (true)
-        {
-            const auto open = xml.find(openTag, searchFrom);
-            if (open == std::string::npos)
-                break;
-
-            const auto close = xml.find(closeTag, open);
-            if (close == std::string::npos)
-                break;
-
-            blocks.emplace_back(xml.substr(open, close - open + closeTag.size()));
-            searchFrom = close + closeTag.size();
-        }
-
-        return blocks;
-    }
-
-    std::string GetAttributeValue(const std::string& block, const std::string& attribute)
-    {
-        const std::string marker = attribute + "=\"";
-        const auto begin = block.find(marker);
-        if (begin == std::string::npos)
-            return {};
-
-        const auto valueStart = begin + marker.size();
-        const auto valueEnd = block.find('"', valueStart);
-        if (valueEnd == std::string::npos)
-            return {};
-
-        return UnescapeXml(block.substr(valueStart, valueEnd - valueStart));
-    }
+    using UniformType = NLS::Render::UniformType;
+    using Material = NLS::Render::Material;
+    using MaterialSurfaceMode = NLS::Render::MaterialSurfaceMode;
+    using UniformInfo = NLS::Render::UniformInfo;
+    using Texture2D = NLS::Render::Texture2D;
 
     bool ParseBool(const std::string& value, bool fallback = false)
     {
@@ -270,29 +57,6 @@ namespace
         if (value == "false" || value == "0")
             return false;
         return fallback;
-    }
-
-    bool TryParseInt(const std::string& value, int& output)
-    {
-        const auto trimmed = Trim(value);
-        const auto* begin = trimmed.data();
-        const auto* end = begin + trimmed.size();
-        const auto result = std::from_chars(begin, end, output);
-        return result.ec == std::errc{} && result.ptr == end;
-    }
-
-    bool TryParseFloat(const std::string& value, float& output)
-    {
-        const auto trimmed = Trim(value);
-        const auto* begin = trimmed.data();
-        const auto* end = begin + trimmed.size();
-        errno = 0;
-        char* parseEnd = nullptr;
-        const float parsed = std::strtof(begin, &parseEnd);
-        if (errno != 0 || parseEnd != end)
-            return false;
-        output = parsed;
-        return true;
     }
 
     std::string ToLower(std::string value)
@@ -310,14 +74,12 @@ namespace
 
     bool IsForbiddenMaterialShaderSourceReference(const std::string& shaderPath)
     {
-        const auto extension = ToLower(std::filesystem::path(shaderPath).extension().generic_string());
-        return extension != ".shader" && extension != ".shadergraph";
+        return !NLS::Render::IsMaterialShaderSourcePath(shaderPath);
     }
 
     bool IsShaderLabSourceReference(const std::string& shaderPath)
     {
-        const auto extension=ToLower(std::filesystem::path(shaderPath).extension().generic_string());
-        return extension==".shader" || extension==".shadergraph";
+        return NLS::Render::IsMaterialShaderSourcePath(shaderPath);
     }
 
     bool ValidateShaderLabMaterialShaderReference(const std::string& shaderPath)
@@ -416,17 +178,17 @@ namespace
         return std::nullopt;
     }
 
-    std::shared_ptr<NLS::Core::Assets::ArtifactDatabase> LoadCachedArtifactDatabase(
+    std::shared_ptr<NLS::Core::ImportedAssetDB> LoadCachedArtifactDatabase(
         const std::filesystem::path& databasePath)
     {
         struct CacheEntry
         {
-            std::shared_ptr<NLS::Core::Assets::ArtifactDatabase> database;
+            std::shared_ptr<NLS::Core::ImportedAssetDB> database;
             std::optional<std::filesystem::file_time_type> writeTime;
         };
 
         static std::mutex cacheMutex;
-        static std::unordered_map<std::string, CacheEntry> cache;
+        static NLS::Map<std::string, CacheEntry, NLS::Base::AllocationCategory::Rendering> cache;
 
         const auto normalizedPath = databasePath.lexically_normal();
         const auto key = normalizedPath.generic_string();
@@ -441,7 +203,7 @@ namespace
             return found->second.database;
         }
 
-        auto database = std::make_shared<NLS::Core::Assets::ArtifactDatabase>();
+        auto database = std::make_shared<NLS::Core::ImportedAssetDB>();
         if (!database->Load(normalizedPath))
             return nullptr;
 
@@ -469,14 +231,14 @@ namespace
 
     std::optional<std::filesystem::path> ResolveArtifactDatabasePath(
         const std::string& materialPath,
-        const NLS::Render::Resources::Loaders::MaterialLoader::LoadOptions& options)
+        const NLS::Render::MaterialLoader::LoadOptions& options)
     {
         if (!options.artifactDatabasePath.empty())
             return options.artifactDatabasePath.lexically_normal();
         return TryResolveArtifactDatabasePathFromMaterialArtifactPath(materialPath);
     }
 
-    NLS::Core::Assets::AssetId ResolveShaderLabSourceAssetId(
+    NLS::Core::AssetId ResolveShaderLabSourceAssetId(
         const std::filesystem::path& projectRoot,
         const std::string& shaderSourcePath)
     {
@@ -485,19 +247,19 @@ namespace
             ? sourcePath
             : (projectRoot / sourcePath).lexically_normal();
 
-        if (const auto meta = NLS::Core::Assets::AssetMeta::Load(
-                NLS::Core::Assets::GetAssetMetaPath(absoluteSourcePath));
+        if (const auto meta = NLS::Core::AssetMeta::Load(
+                NLS::Core::GetAssetMetaPath(absoluteSourcePath));
             meta.has_value() && meta->id.IsValid())
         {
             return meta->id;
         }
 
-        return NLS::Core::Assets::AssetId(
+        return NLS::Core::AssetId(
             NLS::Guid::NewDeterministic(NormalizePortablePath(shaderSourcePath)));
     }
 
     std::vector<std::string> ResolveCachedShaderLabPassArtifactPaths(
-        const NLS::Core::Assets::ArtifactDatabase& database,
+        const NLS::Core::ImportedAssetDB& database,
         const std::filesystem::path& artifactDatabasePath,
         const std::string& shaderSourcePath,
         const std::string& targetPlatform)
@@ -509,7 +271,7 @@ namespace
         };
 
         static std::mutex cacheMutex;
-        static std::unordered_map<std::string, CacheEntry> cache;
+        static NLS::Map<std::string, CacheEntry, NLS::Base::AllocationCategory::Rendering> cache;
 
         const auto normalizedDatabasePath = artifactDatabasePath.lexically_normal();
         const auto normalizedSource = NormalizePortablePath(shaderSourcePath);
@@ -528,12 +290,12 @@ namespace
         const auto artifactRoot = ResolveArtifactPayloadRootFromDatabasePath(normalizedDatabasePath);
         const auto sourceAssetId = ResolveShaderLabSourceAssetId(sourceRoot, normalizedSource);
         std::vector<std::string> artifactPaths;
-        auto collectRecord = [&](const NLS::Core::Assets::ArtifactDatabaseRecord* record)
+        auto collectRecord = [&](const NLS::Core::ArtifactDatabaseRecord* record)
         {
             if (record == nullptr ||
-                record->status != NLS::Core::Assets::ArtifactRecordStatus::UpToDate ||
+                record->status != NLS::Core::ArtifactRecordStatus::UpToDate ||
                 (!targetPlatform.empty() && record->targetPlatform != targetPlatform) ||
-                record->artifactType != NLS::Core::Assets::ArtifactType::Shader ||
+                record->artifactType != NLS::Core::ArtifactType::Shader ||
                 record->artifactPath.empty())
             {
                 return;
@@ -551,7 +313,7 @@ namespace
         }
         if (matchedBySourceIdCount == 0u)
         {
-            database.VisitRecords([&](const NLS::Core::Assets::ArtifactDatabaseRecord& record)
+            database.VisitRecords([&](const NLS::Core::ArtifactDatabaseRecord& record)
             {
                 if (NormalizePortablePath(record.sourcePath) == normalizedSource)
                     collectRecord(&record);
@@ -569,28 +331,34 @@ namespace
         Material& material,
         const std::string& shaderSourcePath,
         const std::string& materialPath,
-        const NLS::Render::Resources::Loaders::MaterialLoader::LoadOptions& options)
+        const NLS::Render::MaterialLoader::LoadOptions& options)
     {
+        if (!options.resolvedShaderPasses.empty())
+        {
+            for (auto* shader : options.resolvedShaderPasses)
+                material.RegisterShaderLabPassShader(shader);
+            return;
+        }
         if (!options.shaderPassArtifactPaths.empty())
         {
-            if (!NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::ShaderManager>()) return;
-            auto& manager = NLS_SERVICE(NLS::Core::ResourceManagement::ShaderManager);
+            if (!NLS::Core::ServiceLocator::Contains<NLS::Core::ShaderManager>()) return;
+            auto& manager = NLS_SERVICE(NLS::Core::ShaderManager);
             for (const auto& path : options.shaderPassArtifactPaths)
                 if (auto* shader = manager.GetResource(path,options.loadMissingShaders)) material.RegisterShaderLabPassShader(shader);
             return;
         }
         if (shaderSourcePath.empty() ||
             !options.loadMissingShaders ||
-            !NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::ShaderManager>())
+            !NLS::Core::ServiceLocator::Contains<NLS::Core::ShaderManager>())
         {
             return;
         }
 
         const auto registeredArtifacts =
-            NLS::Render::Resources::Loaders::FindShaderPassArtifacts(shaderSourcePath);
+            NLS::Render::FindShaderPassArtifacts(shaderSourcePath);
         if (!registeredArtifacts.empty())
         {
-            auto& shaderManager = NLS_SERVICE(NLS::Core::ResourceManagement::ShaderManager);
+            auto& shaderManager = NLS_SERVICE(NLS::Core::ShaderManager);
             for (const auto& artifactResourcePath : registeredArtifacts)
             {
                 if (auto* shader = shaderManager.GetResource(artifactResourcePath, true))
@@ -613,20 +381,22 @@ namespace
             *artifactDatabasePath,
             shaderSourcePath,
             options.targetPlatform);
-        NLS::Core::Assets::RecordArtifactLoadTelemetry({
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialShaderPassResolve,
+        NLS::Core::RecordArtifactLoadTelemetry({
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialShaderPassResolve,
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - passResolveTelemetryBegin),
             passArtifactPaths.size(),
             shaderSourcePath
         });
 
-        auto& shaderManager = NLS_SERVICE(NLS::Core::ResourceManagement::ShaderManager);
+        auto& shaderManager = NLS_SERVICE(NLS::Core::ShaderManager);
+        size_t loadedPassCount = 0u;
+        NLS::Render::Shader* firstLoadedPass = nullptr;
         for (const auto& artifactResourcePath : passArtifactPaths)
         {
             const auto passLoadTelemetryBegin = std::chrono::steady_clock::now();
             auto* passShader = shaderManager.GetResource(artifactResourcePath, true);
-            NLS::Core::Assets::RecordArtifactLoadTelemetry({
+            NLS::Core::RecordArtifactLoadTelemetry({
                 options.shaderPassLoadTelemetryStage,
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - passLoadTelemetryBegin),
@@ -634,18 +404,38 @@ namespace
                 artifactResourcePath
             });
             if (passShader != nullptr)
+            {
+                if (firstLoadedPass == nullptr)
+                    firstLoadedPass = passShader;
+                ++loadedPassCount;
                 material.RegisterShaderLabPassShader(passShader);
+            }
+        }
+        if (material.GetShader() == nullptr)
+        {
+            std::string diagnostic =
+                "[MaterialPassResolve] material has no shader after pass registration: material=" +
+                materialPath + " source=" + shaderSourcePath + " resolvedPasses=" +
+                std::to_string(passArtifactPaths.size()) + " loadedPasses=" +
+                std::to_string(loadedPassCount) + " firstPass=" +
+                (passArtifactPaths.empty() ? std::string {} : passArtifactPaths.front());
+            if (firstLoadedPass != nullptr)
+            {
+                diagnostic += " firstLoadedSource=" + firstLoadedPass->GetImportedArtifactSourcePath() +
+                    " firstLoadedLightMode=" + firstLoadedPass->GetShaderLabLightMode();
+            }
+            NLS_LOG_WARNING(diagnostic);
         }
     }
 
     size_t PreloadShaderLabPassArtifactsFromArtifactDatabase(
         const std::string& materialPath,
         const std::string& shaderSourcePath,
-        const NLS::Render::Resources::Loaders::MaterialLoader::LoadOptions& options)
+        const NLS::Render::MaterialLoader::LoadOptions& options)
     {
         if (shaderSourcePath.empty() ||
             !options.loadMissingShaders ||
-            !NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::ShaderManager>())
+            !NLS::Core::ServiceLocator::Contains<NLS::Core::ShaderManager>())
         {
             return 0u;
         }
@@ -664,8 +454,8 @@ namespace
             *artifactDatabasePath,
             shaderSourcePath,
             options.targetPlatform);
-        NLS::Core::Assets::RecordArtifactLoadTelemetry({
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialShaderPassResolve,
+        NLS::Core::RecordArtifactLoadTelemetry({
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialShaderPassResolve,
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - passResolveTelemetryBegin),
             passArtifactPaths.size(),
@@ -673,12 +463,12 @@ namespace
         });
 
         size_t loadedCount = 0u;
-        auto& shaderManager = NLS_SERVICE(NLS::Core::ResourceManagement::ShaderManager);
+        auto& shaderManager = NLS_SERVICE(NLS::Core::ShaderManager);
         for (const auto& artifactResourcePath : passArtifactPaths)
         {
             const auto passLoadTelemetryBegin = std::chrono::steady_clock::now();
             auto* passShader = shaderManager.GetResource(artifactResourcePath, true);
-            NLS::Core::Assets::RecordArtifactLoadTelemetry({
+            NLS::Core::RecordArtifactLoadTelemetry({
                 options.shaderPassLoadTelemetryStage,
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - passLoadTelemetryBegin),
@@ -694,7 +484,7 @@ namespace
     std::vector<std::string> ResolveShaderLabPassArtifactPathsFromArtifactDatabase(
         const std::string& materialPath,
         const std::string& shaderSourcePath,
-        const NLS::Render::Resources::Loaders::MaterialLoader::LoadOptions& options)
+        const NLS::Render::MaterialLoader::LoadOptions& options)
     {
         if (shaderSourcePath.empty() || !options.loadMissingShaders)
             return {};
@@ -713,8 +503,8 @@ namespace
             *artifactDatabasePath,
             shaderSourcePath,
             options.targetPlatform);
-        NLS::Core::Assets::RecordArtifactLoadTelemetry({
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialShaderPassResolve,
+        NLS::Core::RecordArtifactLoadTelemetry({
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialShaderPassResolve,
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - passResolveTelemetryBegin),
             passArtifactPaths.size(),
@@ -738,250 +528,6 @@ namespace
         return "?";
     }
 
-    std::optional<NLS::Render::RHI::TextureWrap> ParseTextureWrap(const std::string& value)
-    {
-        const auto lowered = ToLower(value);
-        if (lowered == "clamp" || lowered == "clamptoedge")
-            return NLS::Render::RHI::TextureWrap::ClampToEdge;
-        if (lowered == "mirror" || lowered == "mirroredrepeat" || lowered == "mirrorrepeat")
-            return NLS::Render::RHI::TextureWrap::MirrorRepeat;
-        if (lowered == "clamptoborder")
-            return NLS::Render::RHI::TextureWrap::ClampToBorder;
-        if (lowered == "repeat")
-            return NLS::Render::RHI::TextureWrap::Repeat;
-        return std::nullopt;
-    }
-
-    std::optional<NLS::Render::RHI::TextureFilter> ParseTextureFilter(const std::string& value)
-    {
-        const auto lowered = ToLower(value);
-        if (lowered == "nearest" || lowered == "point")
-            return NLS::Render::RHI::TextureFilter::Nearest;
-        if (lowered == "linear" || lowered == "bilinear")
-            return NLS::Render::RHI::TextureFilter::Linear;
-        return std::nullopt;
-    }
-
-    std::string SamplerBindingNameForTextureSlot(const std::string& slotName)
-    {
-        if (slotName.empty())
-            return {};
-        if (slotName.front() == '_')
-            return "sampler" + slotName;
-        return "sampler_" + slotName;
-    }
-
-    void ApplyTextureSlotSamplerOverrides(Material& material, const std::string& xml)
-    {
-        for (const auto& block : GetBlocks(xml, "textureSlot"))
-        {
-            const auto samplerName = SamplerBindingNameForTextureSlot(GetAttributeValue(block, "name"));
-            if (samplerName.empty())
-                continue;
-
-            NLS::Render::RHI::SamplerDesc sampler;
-            if (const auto wrap = ParseTextureWrap(GetAttributeValue(block, "wrapS")); wrap.has_value())
-                sampler.wrapU = *wrap;
-            if (const auto wrap = ParseTextureWrap(GetAttributeValue(block, "wrapT")); wrap.has_value())
-                sampler.wrapV = *wrap;
-            sampler.wrapW = sampler.wrapV;
-            if (const auto filter = ParseTextureFilter(GetAttributeValue(block, "minFilter")); filter.has_value())
-                sampler.minFilter = *filter;
-            if (const auto filter = ParseTextureFilter(GetAttributeValue(block, "magFilter")); filter.has_value())
-                sampler.magFilter = *filter;
-
-            material.SetSamplerOverride(samplerName, sampler);
-        }
-    }
-
-    void ApplyShaderLabTextureSlotSamplerOverrides(Material& material, const std::string& payload)
-    {
-        std::istringstream stream(payload);
-        std::string line;
-        while (std::getline(stream, line))
-        {
-            line = Trim(line);
-            if (!StartsWith(line, "textureSlot "))
-                continue;
-
-            const auto tokens = SplitWhitespace(line);
-            if (tokens.size() < 2u)
-                continue;
-
-            const auto samplerName = SamplerBindingNameForTextureSlot(tokens[1]);
-            if (samplerName.empty())
-                continue;
-
-            const auto attributes = NLS::Render::Resources::ParseMaterialKeyValueTail(
-                line.substr(std::string("textureSlot ").size() + tokens[1].size()));
-            NLS::Render::RHI::SamplerDesc sampler;
-            if (const auto found = attributes.find("wrapS"); found != attributes.end())
-            {
-                if (const auto wrap = ParseTextureWrap(found->second); wrap.has_value())
-                    sampler.wrapU = *wrap;
-            }
-            if (const auto found = attributes.find("wrapT"); found != attributes.end())
-            {
-                if (const auto wrap = ParseTextureWrap(found->second); wrap.has_value())
-                    sampler.wrapV = *wrap;
-            }
-            sampler.wrapW = sampler.wrapV;
-            if (const auto found = attributes.find("minFilter"); found != attributes.end())
-            {
-                if (const auto filter = ParseTextureFilter(found->second); filter.has_value())
-                    sampler.minFilter = *filter;
-            }
-            if (const auto found = attributes.find("magFilter"); found != attributes.end())
-            {
-                if (const auto filter = ParseTextureFilter(found->second); filter.has_value())
-                    sampler.magFilter = *filter;
-            }
-
-            material.SetSamplerOverride(samplerName, sampler);
-        }
-    }
-
-    void ApplyShaderLabSamplerOverrides(Material& material, const std::string& payload)
-    {
-        std::istringstream stream(payload);
-        std::string line;
-        while (std::getline(stream, line))
-        {
-            line = Trim(line);
-            if (!StartsWith(line, "samplerOverride "))
-                continue;
-
-            const auto tokens = SplitWhitespace(line);
-            if (tokens.size() < 2u || tokens[1].empty())
-                continue;
-
-            const auto attributes = NLS::Render::Resources::ParseMaterialKeyValueTail(
-                line.substr(std::string("samplerOverride ").size() + tokens[1].size()));
-            if(const auto native=attributes.find("native");native!=attributes.end())
-            {if(const auto sampler=NLS::Render::Resources::DeserializeMaterialSampler(native->second))
-                {material.SetSamplerOverride(tokens[1],*sampler);continue;}}
-            NLS::Render::RHI::SamplerDesc sampler;
-            if (const auto found = attributes.find("wrapS"); found != attributes.end())
-            {
-                if (const auto wrap = ParseTextureWrap(found->second); wrap.has_value())
-                    sampler.wrapU = *wrap;
-            }
-            if (const auto found = attributes.find("wrapT"); found != attributes.end())
-            {
-                if (const auto wrap = ParseTextureWrap(found->second); wrap.has_value())
-                    sampler.wrapV = *wrap;
-            }
-            sampler.wrapW = sampler.wrapV;
-            if (const auto found = attributes.find("minFilter"); found != attributes.end())
-            {
-                if (const auto filter = ParseTextureFilter(found->second); filter.has_value())
-                    sampler.minFilter = *filter;
-            }
-            if (const auto found = attributes.find("magFilter"); found != attributes.end())
-            {
-                if (const auto filter = ParseTextureFilter(found->second); filter.has_value())
-                    sampler.magFilter = *filter;
-            }
-
-            material.SetSamplerOverride(tokens[1], sampler);
-        }
-    }
-
-    std::string UniformTypeToString(UniformType type)
-    {
-        switch (type)
-        {
-        case UniformType::UNIFORM_BOOL: return "bool";
-        case UniformType::UNIFORM_INT: return "int";
-        case UniformType::UNIFORM_FLOAT: return "float";
-        case UniformType::UNIFORM_FLOAT_VEC2: return "vec2";
-        case UniformType::UNIFORM_FLOAT_VEC3: return "vec3";
-        case UniformType::UNIFORM_FLOAT_VEC4: return "vec4";
-        case UniformType::UNIFORM_FLOAT_MAT4: return "mat4";
-        case UniformType::UNIFORM_SAMPLER_2D: return "sampler2D";
-        case UniformType::UNIFORM_SAMPLER_CUBE: return "samplerCube";
-        default: return {};
-        }
-    }
-
-    std::string SerializeUniformValue(UniformType type, const std::any& value)
-    {
-        using NLS::Maths::Matrix4;
-        using NLS::Maths::Vector2;
-        using NLS::Maths::Vector3;
-        using NLS::Maths::Vector4;
-
-        std::ostringstream stream;
-        stream.setf(std::ios::fixed);
-        stream.precision(6);
-
-        switch (type)
-        {
-        case UniformType::UNIFORM_BOOL:
-            return std::any_cast<bool>(value) ? "true" : "false";
-        case UniformType::UNIFORM_INT:
-            stream << std::any_cast<int>(value);
-            return stream.str();
-        case UniformType::UNIFORM_FLOAT:
-            stream << std::any_cast<float>(value);
-            return stream.str();
-        case UniformType::UNIFORM_FLOAT_VEC2:
-        {
-            const auto vec = std::any_cast<Vector2>(value);
-            stream << vec.x << ' ' << vec.y;
-            return stream.str();
-        }
-        case UniformType::UNIFORM_FLOAT_VEC3:
-        {
-            const auto vec = std::any_cast<Vector3>(value);
-            stream << vec.x << ' ' << vec.y << ' ' << vec.z;
-            return stream.str();
-        }
-        case UniformType::UNIFORM_FLOAT_VEC4:
-        {
-            const auto vec = std::any_cast<Vector4>(value);
-            stream << vec.x << ' ' << vec.y << ' ' << vec.z << ' ' << vec.w;
-            return stream.str();
-        }
-        case UniformType::UNIFORM_FLOAT_MAT4:
-        {
-            const auto mat = std::any_cast<Matrix4>(value);
-            for (size_t index = 0; index < 16; ++index)
-            {
-                if (index != 0)
-                    stream << ' ';
-                stream << mat.data[index];
-            }
-            return stream.str();
-        }
-        case UniformType::UNIFORM_SAMPLER_2D:
-        {
-            const auto texture = std::any_cast<Texture2D*>(value);
-            if (texture)
-                return texture->path;
-            break;
-        }
-        case UniformType::UNIFORM_SAMPLER_CUBE:
-            return "";
-        default:
-            return {};
-        }
-        return {};
-    }
-
-    template <size_t N>
-    bool ParseFloatArray(const std::string& value, std::array<float, N>& output)
-    {
-        std::istringstream stream(value);
-        for (size_t index = 0; index < N; ++index)
-        {
-            if (!(stream >> output[index]))
-                return false;
-        }
-
-        return true;
-    }
-
     template <typename T>
     void SetSerializedUniformValue(Material& material, const std::string& name, const T& value)
     {
@@ -994,170 +540,58 @@ namespace
         material.Set<T>(name, value);
     }
 
-    void ApplyUniformValue(
-        Material& material,
-        const UniformInfo& uniform,
-        const std::string& value,
-        const NLS::Render::Resources::Loaders::MaterialLoader::LoadOptions& options)
+    void ApplyMaterialTexture(
+        Material& material, const std::string& name, UniformType type,
+        const std::string& path, const NLS::Render::MaterialLoader::LoadOptions& options)
     {
-        using NLS::Maths::Matrix4;
-        using NLS::Maths::Vector2;
-        using NLS::Maths::Vector3;
-        using NLS::Maths::Vector4;
-
-        switch (uniform.type)
+        if (type == UniformType::UNIFORM_SAMPLER_CUBE)
         {
-        case UniformType::UNIFORM_BOOL:
-            SetSerializedUniformValue<bool>(material, uniform.name, ParseBool(value));
-            break;
-        case UniformType::UNIFORM_INT:
-        {
-            int parsed = 0;
-            if (TryParseInt(value, parsed))
-                SetSerializedUniformValue<int>(material, uniform.name, parsed);
-            else
-                NLS_LOG_ERROR("Failed to load material property '" + uniform.name + "': invalid int value '" + value + "'");
-            break;
-        }
-        case UniformType::UNIFORM_FLOAT:
-        {
-            float parsed = 0.0f;
-            if (TryParseFloat(value, parsed))
-                SetSerializedUniformValue<float>(material, uniform.name, parsed);
-            else
-                NLS_LOG_ERROR("Failed to load material property '" + uniform.name + "': invalid float value '" + value + "'");
-            break;
-        }
-        case UniformType::UNIFORM_FLOAT_VEC2:
-        {
-            std::array<float, 2> parsed{};
-            if (ParseFloatArray(value, parsed))
-                SetSerializedUniformValue<Vector2>(material, uniform.name, { parsed[0], parsed[1] });
-            break;
-        }
-        case UniformType::UNIFORM_FLOAT_VEC3:
-        {
-            std::array<float, 3> parsed{};
-            if (ParseFloatArray(value, parsed))
-                SetSerializedUniformValue<Vector3>(material, uniform.name, { parsed[0], parsed[1], parsed[2] });
-            break;
-        }
-        case UniformType::UNIFORM_FLOAT_VEC4:
-        {
-            std::array<float, 4> parsed{};
-            if (ParseFloatArray(value, parsed))
-                SetSerializedUniformValue<Vector4>(material, uniform.name, { parsed[0], parsed[1], parsed[2], parsed[3] });
-            break;
-        }
-        case UniformType::UNIFORM_FLOAT_MAT4:
-        {
-            std::array<float, 16> parsed{};
-            if (ParseFloatArray(value, parsed))
+            if (const auto found = options.resolvedCubeTextures.find(path); found != options.resolvedCubeTextures.end())
             {
-                Matrix4 matrix;
-                for (size_t index = 0; index < 16; ++index)
-                    matrix.data[index] = parsed[index];
-                SetSerializedUniformValue<Matrix4>(material, uniform.name, matrix);
+                material.SetTextureResourcePath(name, path);
+                material.SetOwnedCubeTexture(name, found->second);
             }
-            break;
-        }
-        case UniformType::UNIFORM_SAMPLER_2D:
-        {
-            if((value=="white" || value=="black" || value=="bump") && material.GetShader() && material.GetShader()->GetUniformInfo(uniform.name))
-            {std::string error;NLS::Render::Resources::ApplyMaterialParameter(material,uniform.name,value,error);break;}
-            if (!value.empty())
-                material.SetTextureResourcePath(uniform.name, value);
-            else
-                material.ClearTextureResourcePath(uniform.name);
-
-            auto* texture = static_cast<Texture2D*>(nullptr);
-            if (!value.empty() && options.loadMissingTextures)
+            else if (path.empty() || (!options.loadMissingTextures && path != "white" && path != "black" && path != "bump"))
             {
-                NLS::Base::Profiling::PerformanceStageScope scope(
-                    NLS::Base::Profiling::PerformanceStageDomain::Prefab,
-                    "PrewarmMaterialTextureDependency",
-                    NLS::Base::Profiling::PerformanceStageThread::Main);
-                texture = NLS_SERVICE(NLS::Core::ResourceManagement::TextureManager).GetArtifactResource(value, true);
+                material.SetTextureResourcePath(name, path);
+                SetSerializedUniformValue<NLS::Render::TextureCube*>(material, name, nullptr);
             }
-            if (!value.empty() && options.loadMissingTextures && !texture)
-                NLS_LOG_WARNING("Material texture failed to load and will use the default white texture: " + value);
-            SetSerializedUniformValue<Texture2D*>(material, uniform.name, texture);
-            break;
+            else
+            {
+                std::string error;
+                if (!NLS::Render::ApplyMaterialCubeTexture(material, name, path, error))
+                    NLS_LOG_ERROR(error);
+            }
+            return;
         }
-        case UniformType::UNIFORM_SAMPLER_CUBE:
+        if (type != UniformType::UNIFORM_SAMPLER_2D)
+            return;
+        if ((path == "white" || path == "black" || path == "bump") &&
+            material.GetShader() && material.GetShader()->GetUniformInfo(name))
         {
-            if(value.empty() || !options.loadMissingTextures)
-            {material.SetTextureResourcePath(uniform.name,value);SetSerializedUniformValue<NLS::Render::Resources::TextureCube*>(material,uniform.name,nullptr);break;}
             std::string error;
-            if(!NLS::Render::Resources::ApplyMaterialCubeTexture(material,uniform.name,value,error))NLS_LOG_ERROR(error);
-            break;
+            NLS::Render::ApplyMaterialParameter(material, name, path, error);
+            return;
         }
-        default:
-            break;
-        }
-    }
+        if (path.empty())
+            material.ClearTextureResourcePath(name);
+        else
+            material.SetTextureResourcePath(name, path);
 
-    std::optional<UniformType> ShaderLabPropertyTypeToUniformType(const std::string& type)
-    {
-        const auto lowered = ToLower(type);
-        if (lowered == "float" || lowered == "range")
-            return UniformType::UNIFORM_FLOAT;
-        if (lowered == "int")
-            return UniformType::UNIFORM_INT;
-        if (lowered == "vector" || lowered == "color")
-            return UniformType::UNIFORM_FLOAT_VEC4;
-        if (lowered == "texture2d")
-            return UniformType::UNIFORM_SAMPLER_2D;
-        if (lowered == "texturecube")
-            return UniformType::UNIFORM_SAMPLER_CUBE;
-        return std::nullopt;
-    }
-
-    std::string TextureWrapName(const NLS::Render::RHI::TextureWrap value)
-    {
-        using NLS::Render::RHI::TextureWrap;
-        switch (value)
+        auto* texture = static_cast<Texture2D*>(nullptr);
+        if (const auto found = options.resolvedTextures.find(path); found != options.resolvedTextures.end())
+            texture = found->second;
+        else if (!path.empty() && options.loadMissingTextures)
         {
-        case TextureWrap::ClampToEdge: return "ClampToEdge";
-        case TextureWrap::MirrorRepeat: return "MirrorRepeat";
-        case TextureWrap::ClampToBorder: return "ClampToBorder";
-        case TextureWrap::Repeat: return "Repeat";
+            NLS::Base::PerformanceStageScope scope(
+                NLS::Base::PerformanceStageDomain::Prefab,
+                "PrewarmMaterialTextureDependency",
+                NLS::Base::PerformanceStageThread::Main);
+            texture = NLS_SERVICE(NLS::Core::TextureManager).GetArtifactResource(path, true);
         }
-        return "Repeat";
-    }
-
-    std::string TextureFilterName(const NLS::Render::RHI::TextureFilter value)
-    {
-        using NLS::Render::RHI::TextureFilter;
-        switch (value)
-        {
-        case TextureFilter::Nearest: return "Nearest";
-        case TextureFilter::Linear: return "Linear";
-        }
-        return "Linear";
-    }
-
-    std::string UniformTypeToShaderLabPropertyType(
-        const UniformType type,
-        const std::string& shaderLabPropertyName)
-    {
-        switch (type)
-        {
-        case UniformType::UNIFORM_BOOL: return "Int";
-        case UniformType::UNIFORM_INT: return "Int";
-        case UniformType::UNIFORM_FLOAT: return "Float";
-        case UniformType::UNIFORM_FLOAT_VEC2:
-        case UniformType::UNIFORM_FLOAT_VEC3:
-            return "Vector";
-        case UniformType::UNIFORM_FLOAT_VEC4:
-            return shaderLabPropertyName.find("Color") != std::string::npos
-                ? "Color"
-                : "Vector";
-        case UniformType::UNIFORM_FLOAT_MAT4: return "Matrix";
-        case UniformType::UNIFORM_SAMPLER_2D: return "Texture2D";
-        case UniformType::UNIFORM_SAMPLER_CUBE: return "TextureCube";
-        default: return {};
-        }
+        if (!path.empty() && options.loadMissingTextures && !texture)
+            NLS_LOG_WARNING("Material texture failed to load and will use the default white texture: " + path);
+        SetSerializedUniformValue<Texture2D*>(material, name, texture);
     }
 
     std::optional<UniformType> InferSerializedMaterialPropertyType(const std::string& name, const std::any& value)
@@ -1188,223 +622,382 @@ namespace
         return std::nullopt;
     }
 
-    void ApplyShaderLabPropertyValue(
+    bool ApplyMaterialAsset(
         Material& material,
-        const std::string& propertyName,
-        const std::string& propertyType,
-        const std::string& value,
-        const NLS::Render::Resources::Loaders::MaterialLoader::LoadOptions& options)
+        const NLS::Render::ResolvedMaterialAsset& asset,
+        const NLS::Render::MaterialLoader::LoadOptions& options)
     {
-        const auto fallbackType = ShaderLabPropertyTypeToUniformType(propertyType);
-        if (!fallbackType.has_value())
-            return;
-
-        UniformInfo syntheticUniform;
-        syntheticUniform.name = propertyName;
-        syntheticUniform.type = *fallbackType;
-
-        const auto* shader = material.GetShader();
-        const auto reflectedUniform = shader != nullptr
-            ? shader->GetUniformInfo(propertyName)
-            : std::optional<UniformInfo> {};
-
-        ApplyUniformValue(
-            material,
-            reflectedUniform.has_value() ? *reflectedUniform : syntheticUniform,
-            value,
-            options);
-    }
-
-    bool ApplyShaderLabSerializedMaterial(
-        Material& material,
-        const std::string& payload,
-        const NLS::Render::Resources::Loaders::MaterialLoader::LoadOptions& options)
-    {
-        if (GetLineValue(payload, "shaderLabMaterialVersion") != "1")
-            return false;
-
-        const auto shaderPath = GetLineValue(payload, "shader");
-        if (!ValidateShaderLabMaterialShaderReference(shaderPath))
-            return false;
-
-        const auto surfaceMode = GetLineValue(payload, "surfaceMode");
-        auto parsedSurfaceMode = std::optional<NLS::Render::Resources::MaterialSurfaceMode> {};
-        if (!surfaceMode.empty())
-        {
-            parsedSurfaceMode = NLS::Render::Resources::ParseMaterialSurfaceMode(surfaceMode);
-            if (!parsedSurfaceMode.has_value())
-            {
-                NLS_LOG_ERROR("Failed to load ShaderLab material: invalid surfaceMode '" + surfaceMode + "'");
-                return false;
-            }
-        }
-
-        auto* shader = static_cast<NLS::Render::Resources::Shader*>(nullptr);
-        if (!shaderPath.empty())
-        {
-            if (IsShaderLabSourceReference(shaderPath))
-            {
-                material.SetShaderLabSourcePath(shaderPath);
-            }
-            else
-            {
-                shader = NLS_SERVICE(NLS::Core::ResourceManagement::ShaderManager).GetResource(
-                    shaderPath,
-                    options.loadMissingShaders);
-            }
-        }
-
-        material.ClearSamplerOverrides();
-        for (const auto& keyword : material.GetShaderLabKeywordNames())
-            material.DisableKeyword(keyword);
-        material.SetShader(shader);
-        if (shader != nullptr && !shaderPath.empty() && !IsShaderLabSourceReference(shaderPath))
-            material.SetShaderReferencePath(shaderPath);
+        const auto& shaderPath = asset.shader.path;
         if (!shaderPath.empty() && IsShaderLabSourceReference(shaderPath))
-        {
             material.SetShaderLabSourcePath(shaderPath);
-            RegisterShaderLabPassArtifactsFromArtifactDatabase(material, shaderPath, material.path.empty() ? std::string{} : material.path, options);
-        }
-        if(material.GetShader())
-            for(const auto& parameter:material.GetShader()->GetMaterialParameterSchema()->parameters)
-                if(parameter.isStatic && std::holds_alternative<bool>(parameter.defaultValue) && std::get<bool>(parameter.defaultValue))
-                    material.EnableKeyword(parameter.name);
+        else if (!options.resolvedShaderPasses.empty())
+            material.SetShader(options.resolvedShaderPasses.front());
+        else if (!shaderPath.empty() && NLS::Core::ServiceLocator::Contains<NLS::Core::ShaderManager>())
+            material.SetShader(NLS_SERVICE(NLS::Core::ShaderManager).GetResource(shaderPath, options.loadMissingShaders));
 
-        if (parsedSurfaceMode.has_value())
-            material.SetSurfaceMode(*parsedSurfaceMode);
-        else if(material.GetShader())
-            material.SetSurfaceMode(material.GetShader()->GetMaterialInterface()->blendMode>=NLS::Render::Resources::MaterialBlendMode::Alpha
-                ?MaterialSurfaceMode::Transparent:MaterialSurfaceMode::Opaque);
-
-        if (const auto doubleSided = GetLineValue(payload, "doubleSided"); !doubleSided.empty())
+        RegisterShaderLabPassArtifactsFromArtifactDatabase(material, shaderPath, material.path, options);
+        if (const auto* shader = material.GetShader())
         {
-            const bool isDoubleSided = ParseBool(doubleSided);
-            material.SetBackfaceCulling(!isDoubleSided);
+            for (const auto& parameter : shader->GetMaterialParameterSchema()->parameters)
+                if (parameter.isStatic && std::holds_alternative<bool>(parameter.defaultValue) &&
+                    std::get<bool>(parameter.defaultValue))
+                    material.EnableKeyword(parameter.name);
+            material.SetSurfaceMode(shader->GetMaterialInterface()->blendMode >= NLS::Render::MaterialBlendMode::Alpha
+                ? MaterialSurfaceMode::Transparent : MaterialSurfaceMode::Opaque);
+        }
+        if (const auto mode = asset.renderStateOverrides.find("surfaceMode"); mode != asset.renderStateOverrides.end())
+        {
+            const auto parsed = NLS::Render::ParseMaterialSurfaceMode(mode->second);
+            if (!parsed)
+                return false;
+            material.SetSurfaceMode(*parsed);
+        }
+        if (const auto state = asset.renderStateOverrides.find("doubleSided"); state != asset.renderStateOverrides.end())
+        {
+            material.SetBackfaceCulling(!ParseBool(state->second));
             material.SetFrontfaceCulling(false);
         }
-        if (const auto depthWrite = GetLineValue(payload, "depthWrite"); !depthWrite.empty())
-            material.SetDepthWriting(ParseBool(depthWrite, material.HasDepthWriting()));
+        if (const auto state = asset.renderStateOverrides.find("depthWrite"); state != asset.renderStateOverrides.end())
+            material.SetDepthWriting(ParseBool(state->second, material.HasDepthWriting()));
 
-        std::istringstream stream(payload);
-        std::string line;
-        while (std::getline(stream, line))
+        for (const auto& [name, enabled] : asset.staticParameters)
         {
-            line = Trim(line);
-            if (StartsWith(line, "keyword "))
-            {
-                auto tokens = SplitWhitespace(line);
-                if (tokens.size() >= 2u)
-                    material.EnableKeyword(tokens[1]);
-                continue;
-            }
-            if(StartsWith(line,"keywordOff "))
-            {material.DisableKeyword(Trim(line.substr(11)));continue;}
-            if (!StartsWith(line, "property "))
-                continue;
-
-            auto tokens = SplitWhitespace(line);
-            if (tokens.size() < 4u)
-                continue;
-
-            const auto propertyOffset = line.find(tokens[1], std::string("property ").size());
-            if (propertyOffset == std::string::npos)
-                continue;
-            const auto typeOffset = line.find(tokens[2], propertyOffset + tokens[1].size());
-            if (typeOffset == std::string::npos)
-                continue;
-            const auto valueStart = typeOffset + tokens[2].size();
-            ApplyShaderLabPropertyValue(
-                material,
-                tokens[1],
-                tokens[2],
-                NLS::Render::Resources::UnescapeMaterialField(Trim(line.substr(valueStart))),
-                options);
+            if (enabled)
+                material.EnableKeyword(name);
+            else
+                material.DisableKeyword(name);
         }
-
-        ApplyShaderLabTextureSlotSamplerOverrides(material, payload);
-        ApplyShaderLabSamplerOverrides(material, payload);
-        return true;
+        for (const auto& [name, parameter] : asset.parameters)
+        {
+            const auto reflected = material.GetShader() ? material.GetShader()->GetUniformInfo(name) : std::optional<UniformInfo>{};
+            const auto type = reflected ? reflected->type : parameter.type;
+            std::visit([&](const auto& value)
+            {
+                using T = std::decay_t<decltype(value)>;
+                if constexpr (std::is_same_v<T, bool> || std::is_same_v<T, int32_t> || std::is_same_v<T, float>)
+                    SetSerializedUniformValue(material, name, value);
+                else if constexpr (std::is_same_v<T, std::array<float, 4>>)
+                {
+                    if (type == UniformType::UNIFORM_FLOAT_VEC2)
+                        SetSerializedUniformValue(material, name, NLS::Maths::Vector2(value[0], value[1]));
+                    else if (type == UniformType::UNIFORM_FLOAT_VEC3)
+                        SetSerializedUniformValue(material, name, NLS::Maths::Vector3(value[0], value[1], value[2]));
+                    else
+                        SetSerializedUniformValue(material, name, NLS::Maths::Vector4(value[0], value[1], value[2], value[3]));
+                }
+                else if constexpr (std::is_same_v<T, std::array<float, 16>>)
+                {
+                    NLS::Maths::Matrix4 matrix;
+                    std::copy(value.begin(), value.end(), matrix.data);
+                    SetSerializedUniformValue(material, name, matrix);
+                }
+                else if constexpr (std::is_same_v<T, std::string>)
+                {
+                    ApplyMaterialTexture(material, name, type, value, options);
+                }
+            }, parameter.GetValue());
+        }
+        for (const auto& [name, sampler] : asset.samplerOverrides)
+            material.SetSamplerOverride(name, sampler);
+        return !shaderPath.empty() || !options.resolvedShaderPasses.empty();
     }
 
-    bool ApplySerializedMaterial(
-        Material& material,
-        const std::string& payload,
-        const NLS::Render::Resources::Loaders::MaterialLoader::LoadOptions& options)
+    std::optional<NLS::Render::MaterialParameterValue> ReadRuntimeMaterialValue(
+        const Material& material, const std::string& name, UniformType type, const std::any& value)
     {
-        if (GetLineValue(payload, "shaderLabMaterialVersion") != "1")
+        using namespace NLS::Maths;
+        switch (type)
         {
-            NLS_LOG_ERROR("Failed to load material: legacy XML material payloads are not supported");
-            return false;
+        case UniformType::UNIFORM_BOOL:
+            if (const auto* item = std::any_cast<bool>(&value)) return *item;
+            break;
+        case UniformType::UNIFORM_INT:
+            if (const auto* item = std::any_cast<int>(&value)) return static_cast<int32_t>(*item);
+            break;
+        case UniformType::UNIFORM_FLOAT:
+            if (const auto* item = std::any_cast<float>(&value)) return *item;
+            break;
+        case UniformType::UNIFORM_FLOAT_VEC2:
+            if (const auto* item = std::any_cast<Vector2>(&value))
+                return std::array<float, 4>{item->x, item->y, 0.0f, 0.0f};
+            break;
+        case UniformType::UNIFORM_FLOAT_VEC3:
+            if (const auto* item = std::any_cast<Vector3>(&value))
+                return std::array<float, 4>{item->x, item->y, item->z, 0.0f};
+            break;
+        case UniformType::UNIFORM_FLOAT_VEC4:
+            if (const auto* item = std::any_cast<Vector4>(&value))
+                return std::array<float, 4>{item->x, item->y, item->z, item->w};
+            break;
+        case UniformType::UNIFORM_FLOAT_MAT4:
+            if (const auto* item = std::any_cast<Matrix4>(&value))
+            {
+                std::array<float, 16> matrix;
+                std::copy(std::begin(item->data), std::end(item->data), matrix.begin());
+                return matrix;
+            }
+            break;
+        case UniformType::UNIFORM_SAMPLER_2D:
+        case UniformType::UNIFORM_SAMPLER_CUBE:
+        {
+            auto path = material.GetTextureResourcePath(name);
+            if (path.empty())
+                if (const auto* texture = std::any_cast<Texture2D*>(&value); texture && *texture)
+                    path = (*texture)->path;
+            return path;
+        }
+        default:
+            break;
+        }
+        return std::nullopt;
+    }
+
+    void CaptureMaterialState(Material& material, NLS::Render::MaterialAsset& state)
+    {
+        state.shader.path = ResolveMaterialShaderReferenceForSave(material);
+        state.renderStateOverrides["surfaceMode"] = MaterialSurfaceModeName(material.GetSurfaceMode());
+        state.renderStateOverrides["alphaMode"] = material.IsBlendable() ? "Blend" : "Opaque";
+        state.renderStateOverrides["doubleSided"] =
+            !material.HasBackfaceCulling() && !material.HasFrontfaceCulling() ? "true" : "false";
+        state.renderStateOverrides["depthWrite"] = material.HasDepthWriting() ? "true" : "false";
+        for (const auto& keyword : material.GetShaderLabKeywordNames())
+            state.staticParameters[keyword] = true;
+        state.samplerOverrides = material.GetSamplerOverrides();
+
+        const auto* shader = material.GetShader();
+        const auto schema = shader ? shader->GetMaterialParameterSchema() : nullptr;
+        for (const auto& [name, value] : material.GetUniformsData())
+        {
+            const auto uniform = shader ? shader->GetUniformInfo(name) : std::optional<UniformInfo>{};
+            const auto type = uniform ? std::optional<UniformType>{uniform->type}
+                                      : InferSerializedMaterialPropertyType(name, value);
+            if (!type)
+                continue;
+            auto converted = ReadRuntimeMaterialValue(material, name, *type, value);
+            if (!converted)
+                continue;
+            const auto* parameter = schema ? schema->Find(name) : nullptr;
+            state.parameters.push_back({parameter ? parameter->id : 0u, name, *type, std::move(*converted)});
+        }
+        for (const auto& [name, texturePath] : material.GetTextureResourcePaths())
+        {
+            const auto found = std::find_if(state.parameters.begin(), state.parameters.end(),
+                [&](const auto& parameter) { return parameter.name == name; });
+            if (found != state.parameters.end())
+                continue;
+            const auto uniform = shader ? shader->GetUniformInfo(name) : std::optional<UniformInfo>{};
+            const auto type = uniform ? uniform->type : UniformType::UNIFORM_SAMPLER_2D;
+            if (type == UniformType::UNIFORM_SAMPLER_2D || type == UniformType::UNIFORM_SAMPLER_CUBE)
+                state.parameters.push_back({0, name, type, texturePath});
+        }
+    }
+
+    bool ApplyMaterialChanges(const NLS::Render::MaterialAsset& current,
+        const NLS::Render::MaterialAsset& baseline, NLS::Render::MaterialAsset& definition)
+    {
+        if (current.shader.path != baseline.shader.path)
+        {
+            if (!definition.parent.Empty() || !ValidateShaderLabMaterialShaderReference(current.shader.path))
+                return false;
+            definition.shader = current.shader;
+        }
+        for (const auto& [name, value] : current.renderStateOverrides)
+        {
+            const auto previous = baseline.renderStateOverrides.find(name);
+            if (previous == baseline.renderStateOverrides.end() || previous->second != value)
+                definition.renderStateOverrides[name] = value;
+        }
+        for (const auto& [name, enabled] : current.staticParameters)
+            if (!baseline.staticParameters.contains(name))
+                definition.staticParameters[name] = enabled;
+        for (const auto& [name, enabled] : baseline.staticParameters)
+            if (!current.staticParameters.contains(name))
+                definition.staticParameters[name] = false;
+
+        for (const auto& parameter : current.parameters)
+        {
+            const auto previous = std::find_if(baseline.parameters.begin(), baseline.parameters.end(),
+                [&](const auto& value) { return value.name == parameter.name; });
+            if (previous != baseline.parameters.end() && previous->type == parameter.type && previous->GetValue() == parameter.GetValue())
+                continue;
+            const auto existing = std::find_if(definition.parameters.begin(), definition.parameters.end(),
+                [&](const auto& value)
+                { return value.name == parameter.name || (parameter.id && value.id == parameter.id); });
+            auto updated = parameter;
+            if (!updated.id && previous != baseline.parameters.end())
+                updated.id = previous->id;
+            if (existing == definition.parameters.end())
+                definition.parameters.push_back(std::move(updated));
+            else
+            {
+                const auto oldId = existing->id;
+                *existing = std::move(updated);
+                if (!existing->id)
+                    existing->id = oldId;
+            }
         }
 
-        if (!ApplyShaderLabSerializedMaterial(material,payload,options)) return false;
-        auto source=GetLineValue(payload,"materialAssetSource");
-        if (!source.empty()) source=NLS::Render::Resources::UnescapeMaterialField(source);
-        else source=payload;
-        std::string error;
-        if (auto asset=NLS::Render::Assets::DeserializeMaterialAsset(source,error))
-            material.SetAssetData(std::make_shared<const NLS::Render::Assets::MaterialAsset>(std::move(*asset)));
+        for (const auto& [name, sampler] : current.samplerOverrides)
+        {
+            const auto previous = baseline.samplerOverrides.find(name);
+            if (previous == baseline.samplerOverrides.end() ||
+                NLS::Render::SerializeMaterialSampler(previous->second) != NLS::Render::SerializeMaterialSampler(sampler))
+                definition.samplerOverrides[name] = sampler;
+        }
+        for (const auto& [name, sampler] : baseline.samplerOverrides)
+        {
+            if (current.samplerOverrides.contains(name))
+                continue;
+            if (!definition.parent.Empty() || !definition.samplerOverrides.erase(name))
+                return false; // Clearing an inherited sampler needs an explicit authoring operation.
+        }
         return true;
     }
 
 }
 
-namespace NLS::Render::Resources::Loaders
+namespace NLS::Render
 {
 Material* MaterialLoader::Create(const std::string& p_path)
 {
     return Create(p_path, {});
 }
 
-Material* MaterialLoader::Create(const std::string& p_path, const LoadOptions& options)
+std::shared_ptr<MaterialAsset> MaterialLoader::ReadArtifact(
+    const std::string& path, const LoadOptions& options, std::string* error, size_t* payloadBytes)
 {
-    std::string xml;
-    NLS::Core::Assets::NativeArtifactMetadata metadata;
+    std::string message;
+    Core::RecordArtifactLoadTelemetry({Core::ArtifactLoadTelemetryStage::CpuDeserialize});
+    if (options.allowSourceAssetNativeContainer && std::filesystem::path(path).extension() == ".mat")
     {
-        NLS::Base::Profiling::PerformanceStageScope scope(
-            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
-            "PrewarmMaterialArtifactRead",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
-        xml = ReadMaterialPayloadText(p_path, options,&metadata);
+        auto asset = LoadMaterialAsset(path, message);
+        if (error) *error = std::move(message);
+        return asset;
     }
-    if (xml.empty())
+    const auto portableArtifactPath = Core::TryMakePortableContentArtifactPath(path);
+    const auto container = Core::ReadArtifactFileChunked(path,
+        {Core::ArtifactType::Material, "material", Core::SerializedFilePayloadValidation::VerifyHash,
+            UINT64_MAX, !portableArtifactPath.empty()}, &message);
+    if (!container || container->payload.empty())
     {
-        NLS_LOG_ERROR("Failed to load material: " + p_path);
+        if (error) *error = std::move(message);
+        return {};
+    }
+    if (payloadBytes)
+        *payloadBytes = container->payload.size();
+    auto asset = std::make_shared<MaterialAsset>();
+    if (!DecodeMaterialArtifact(container->payload, container->metadata.sourceAssetId, *asset, message))
+    {
+        if (error) *error = std::move(message);
+        return {};
+    }
+    if (asset->identity.guid.empty())
+        asset->identity.guid = container->metadata.sourceAssetId.ToString();
+    if (asset->identity.subAssetKey.empty())
+        asset->identity.subAssetKey = container->metadata.subAssetKey;
+    if (error) error->clear();
+    return asset;
+}
+
+Material* MaterialLoader::Create(const std::string& path, const LoadOptions& options)
+{
+    std::string error;
+    auto definition = ReadArtifact(path, options, &error);
+    if (!definition)
+    {
+        NLS_LOG_ERROR("Failed to load material: " + path + " " + error);
         return nullptr;
     }
+    return CreateFromDefinition(path, *definition, options);
+}
 
-    NLS::Base::Profiling::PerformanceStageScope scope(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
-        "PrewarmMaterialDeserializeAndResolve",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
-    auto* material=CreateFromSerializedPayload(p_path,xml,options);
-    if(material && material->GetAssetData() && metadata.sourceAssetId.IsValid())
+Material* MaterialLoader::CreateFromDefinition(
+    const std::string& path, const MaterialAsset& asset, const LoadOptions& options)
+{
+    const auto provider = [&](const MaterialAssetReference& reference) -> std::shared_ptr<const MaterialAsset>
     {
-        auto asset=std::make_shared<NLS::Render::Assets::MaterialAsset>(*material->GetAssetData());
-        if(asset->identity.guid.empty())asset->identity.guid=metadata.sourceAssetId.ToString();
-        if(asset->identity.subAssetKey.empty())asset->identity.subAssetKey=metadata.subAssetKey;
-        material->SetAssetData(std::move(asset));
+        const auto databasePath = ResolveArtifactDatabasePath(path, options);
+        const auto database = databasePath ? LoadCachedArtifactDatabase(*databasePath) : nullptr;
+        if (!database)
+            return {};
+        const auto guid = Guid::TryParse(reference.guid);
+        const auto& records = database->GetRecords();
+        const auto found = std::find_if(records.begin(), records.end(), [&](const auto& record)
+        {
+            const bool identityMatches = guid ? record.sourceAssetId == Core::AssetId(*guid)
+                : !reference.path.empty() && NormalizePortablePath(record.sourcePath) == NormalizePortablePath(reference.path);
+            return identityMatches && record.artifactType == Core::ArtifactType::Material &&
+                record.status == Core::ArtifactRecordStatus::UpToDate &&
+                (options.targetPlatform.empty() || record.targetPlatform == options.targetPlatform) &&
+                (reference.subAssetKey.empty() ? record.subAssetKey == record.primarySubAssetKey
+                                               : record.subAssetKey == reference.subAssetKey);
+        });
+        if (found == records.end())
+            return {};
+        auto artifactPath = std::filesystem::path(found->artifactPath);
+        if (artifactPath.is_relative())
+            artifactPath = ResolveArtifactPayloadRootFromDatabasePath(*databasePath) / artifactPath;
+        return ReadArtifact(artifactPath.lexically_normal().string(), options);
+    };
+    std::string error;
+    const auto resolved = MaterialAssetResolver::Resolve(asset, provider, error);
+    if (!resolved)
+    {
+        NLS_LOG_ERROR("Failed to resolve material: " + error);
+        return nullptr;
     }
-    return material;
+    return CreateFromAsset(path, asset, *resolved, options);
 }
 
 Material* MaterialLoader::CreateFromSerializedPayload(
-    const std::string& p_path,
-    const std::string& p_xml,
-    const LoadOptions& options)
+    const std::string& path, const std::string& payload, const LoadOptions& options,
+    const Core::SerializedFileMetadata* metadata)
 {
-    if (p_xml.empty())
-        return nullptr;
-
-    auto* material = new Material();
-    material->path = p_path;
-    if (!ApplySerializedMaterial(*material, p_xml, options))
+    std::string error;
+    auto asset = DeserializeMaterialAsset(payload, error);
+    if (!asset)
     {
-        delete material;
+        NLS_LOG_ERROR("Failed to decode material: " + error);
         return nullptr;
     }
-    material->path = p_path;
-    return material;
+    if (metadata && metadata->sourceAssetId.IsValid())
+    {
+        if (asset->identity.guid.empty())
+            asset->identity.guid = metadata->sourceAssetId.ToString();
+        if (asset->identity.subAssetKey.empty())
+            asset->identity.subAssetKey = metadata->subAssetKey;
+    }
+    return CreateFromDefinition(path, *asset, options);
+}
+
+Material* MaterialLoader::CreateFromAsset(
+    const std::string& path, const MaterialAsset& asset, const ResolvedMaterialAsset& resolved,
+    const LoadOptions& options, const Core::SerializedFileMetadata* metadata)
+{
+    auto material = std::make_unique<Material>();
+    material->path = path;
+    if (!ApplyMaterialAsset(*material, resolved, options))
+        return nullptr;
+    auto definition = std::make_shared<MaterialAsset>();
+    definition->CopyAuthoringStateFrom(asset);
+    if (metadata && metadata->sourceAssetId.IsValid())
+    {
+        if (definition->identity.guid.empty())
+            definition->identity.guid = metadata->sourceAssetId.ToString();
+        if (definition->identity.subAssetKey.empty())
+            definition->identity.subAssetKey = metadata->subAssetKey;
+    }
+    material->SetAssetData(std::move(definition));
+    auto baseline = std::make_shared<MaterialAsset>();
+    CaptureMaterialState(*material, *baseline);
+    for (auto& parameter : baseline->parameters)
+    {
+        const auto source = resolved.parameters.find(parameter.name);
+        if (!parameter.id && source != resolved.parameters.end())
+            parameter.id = source->second.id;
+    }
+    material->SetAssetBaseline(std::move(baseline));
+    return material.release();
 }
 
 std::vector<std::string> MaterialLoader::ResolveShaderLabPassArtifactPaths(
@@ -1429,11 +1022,6 @@ size_t MaterialLoader::PreloadShaderLabPassArtifacts(
         options);
 }
 
-std::string MaterialLoader::ReadSerializedPayload(const std::string& p_path)
-{
-    return ReadMaterialPayloadText(p_path, {});
-}
-
 void MaterialLoader::Reload(Material& p_material, const std::string& p_path)
 {
     static_cast<void>(TryReload(p_material, p_path));
@@ -1449,18 +1037,13 @@ bool MaterialLoader::TryReload(Material& p_material, const std::string& p_path)
     return TryReload(p_material, p_path, {});
 }
 
-bool MaterialLoader::TryReload(Material& p_material, const std::string& p_path, const LoadOptions& options)
+bool MaterialLoader::TryReload(Material& material, const std::string& path, const LoadOptions& options)
 {
-    const auto xml = ReadMaterialPayloadText(p_path, options);
-    if (xml.empty())
-    {
-        NLS_LOG_ERROR("Failed to reload material: " + p_path);
+    std::unique_ptr<Material> replacement(Create(path, options));
+    if (!replacement)
         return false;
-    }
-
-    if (!ApplySerializedMaterial(p_material, xml, options))
-        return false;
-    p_material.path = p_path;
+    material.CopyRuntimeFrom(*replacement);
+    material.path = path;
     return true;
 }
 
@@ -1469,147 +1052,60 @@ void MaterialLoader::Save(Material& p_material, const std::string& p_path)
     static_cast<void>(TrySave(p_material, p_path));
 }
 
-bool MaterialLoader::TrySave(Material& p_material, const std::string& p_path)
+bool MaterialLoader::TrySave(Material& material, const std::string& path)
 {
-    if (p_material.IsDynamicInstance())
+    if (ToLower(std::filesystem::path(path).extension().string()) != ".mat")
     {
-        NLS_LOG_ERROR("Dynamic material instances cannot be saved as persistent assets: " + p_path);
+        NLS_LOG_ERROR("Material source must be saved to a .mat file: " + path);
         return false;
     }
-    std::ostringstream output;
-    output << "shaderLabMaterialVersion=1\n";
-    const auto shaderReference = ResolveMaterialShaderReferenceForSave(p_material);
-    if (!ValidateShaderLabMaterialShaderReference(shaderReference))
+    if (material.IsDynamicInstance())
     {
-        NLS_LOG_ERROR("Failed to save material: " + p_path);
+        NLS_LOG_ERROR("Dynamic material instances cannot be saved as persistent assets: " + path);
         return false;
     }
-    output << "shader=" << NLS::Render::Resources::EscapeMaterialField(shaderReference) << "\n";
-    output << "surfaceMode=" << MaterialSurfaceModeName(p_material.GetSurfaceMode()) << "\n";
-    output << "alphaMode=" << (p_material.IsBlendable() ? "Blend" : "Opaque") << "\n";
-    output << "doubleSided=" << ((!p_material.HasBackfaceCulling() && !p_material.HasFrontfaceCulling()) ? "true" : "false") << "\n";
-    output << "depthWrite=" << (p_material.HasDepthWriting() ? "true" : "false") << "\n";
-    for (const auto& keyword : p_material.GetShaderLabKeywordNames())
-        output << "keyword " << keyword << "\n";
-    for (const auto& [name, sampler] : p_material.GetSamplerOverrides())
-    {
-        output << "samplerOverride " << name
-            << " wrapS=" << TextureWrapName(sampler.wrapU)
-            << " wrapT=" << TextureWrapName(sampler.wrapV)
-            << " minFilter=" << TextureFilterName(sampler.minFilter)
-            << " magFilter=" << TextureFilterName(sampler.magFilter)
-            << "\n";
-    }
 
-    auto writeProperty = [&](const std::string& name, const std::string& type, const UniformType uniformType, const std::any& value)
+    MaterialAsset current;
+    CaptureMaterialState(material, current);
+    MaterialAsset definition;
+    definition.CopyAuthoringStateFrom(current);
+    if (material.GetAssetData())
     {
-        auto serializedValue = SerializeUniformValue(uniformType, value);
-        if (uniformType == UniformType::UNIFORM_SAMPLER_2D && serializedValue.empty())
-            serializedValue = p_material.GetTextureResourcePath(name);
-        if (serializedValue.empty() && uniformType != UniformType::UNIFORM_SAMPLER_2D)
-            return false;
-
-        output << "property " << name << ' ' << type << ' ' <<
-            (uniformType == UniformType::UNIFORM_SAMPLER_2D ||
-             uniformType == UniformType::UNIFORM_SAMPLER_CUBE
-                ? NLS::Render::Resources::EscapeMaterialField(serializedValue)
-                : serializedValue)
-            << "\n";
-        return true;
-    };
-
-    std::map<std::string, bool> savedProperties;
-    if (auto* shader = p_material.GetShader())
-    {
-        for (const auto& [name, value] : p_material.GetUniformsData())
+        definition.CopyAuthoringStateFrom(*material.GetAssetData());
+        if (const auto& baseline = material.GetAssetBaseline())
         {
-            const auto uniformInfo = shader->GetUniformInfo(name);
-            if (!uniformInfo.has_value() || !value.has_value())
-                continue;
-
-            const auto type = UniformTypeToShaderLabPropertyType(uniformInfo->type, name);
-            if (type.empty())
-                continue;
-
-            if (writeProperty(name, type, uniformInfo->type, value))
-                savedProperties[name] = true;
-        }
-    }
-    else
-    {
-        for (const auto& [name, value] : p_material.GetUniformsData())
-        {
-            if (!value.has_value())
-                continue;
-
-            const auto inferredType = InferSerializedMaterialPropertyType(name, value);
-            if (!inferredType.has_value())
-                continue;
-
-            const auto type = UniformTypeToShaderLabPropertyType(*inferredType, name);
-            if (type.empty())
-                continue;
-
-            if (writeProperty(name, type, *inferredType, value))
-                savedProperties[name] = true;
-        }
-    }
-
-    for (const auto& [name, path] : p_material.GetTextureResourcePaths())
-    {
-        if (savedProperties.find(name) != savedProperties.end())
-            continue;
-
-        auto type = std::string("Texture2D");
-        if (auto* shader = p_material.GetShader())
-        {
-            const auto uniformInfo = shader->GetUniformInfo(name);
-            if (!uniformInfo.has_value() ||
-                (uniformInfo->type != UniformType::UNIFORM_SAMPLER_2D &&
-                 uniformInfo->type != UniformType::UNIFORM_SAMPLER_CUBE))
+            for (auto& parameter : current.parameters)
             {
-                continue;
+                const auto previous = std::find_if(baseline->parameters.begin(), baseline->parameters.end(),
+                    [&](const auto& value) { return value.name == parameter.name; });
+                if (!parameter.id && previous != baseline->parameters.end())
+                    parameter.id = previous->id;
             }
-
-            type = UniformTypeToShaderLabPropertyType(uniformInfo->type, name);
-            if (type.empty())
-                continue;
         }
-
-        output << "property " << name << ' ' << type << ' ' <<
-            NLS::Render::Resources::EscapeMaterialField(path) << "\n";
+        if (!material.GetAssetBaseline() ||
+            !ApplyMaterialChanges(current, *material.GetAssetBaseline(), definition))
+        {
+            NLS_LOG_ERROR("Material changes cannot be saved without losing inheritance; use the material editor: " + path);
+            return false;
+        }
     }
+    else if (!ValidateShaderLabMaterialShaderReference(definition.shader.path))
+        return false;
 
-    const auto text = output.str();
-    const std::vector<uint8_t> payload(text.begin(), text.end());
-    NLS::Core::Assets::NativeArtifactMetadata metadata;
-    metadata.artifactType = NLS::Core::Assets::ArtifactType::Material;
-    metadata.schemaName = "material";
-    metadata.schemaVersion = 1u;
-    const auto bytes = NLS::Core::Assets::WriteNativeArtifactContainer(std::move(metadata), payload);
-
-    const auto parentPath = std::filesystem::path(p_path).parent_path();
-    std::error_code directoryError;
-    if (!parentPath.empty())
-        std::filesystem::create_directories(parentPath, directoryError);
-    if (directoryError)
+    std::string error;
+    if (!SaveMaterialAsset(definition, path, error))
     {
-        NLS_LOG_ERROR("Failed to create material directory: " + parentPath.string());
+        NLS_LOG_ERROR("Failed to save material: " + error);
         return false;
     }
-    std::ofstream file(p_path, std::ios::binary | std::ios::trunc);
-    if (!file)
-    {
-        NLS_LOG_ERROR("Failed to save material: " + p_path);
-        return false;
-    }
-    file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    file.flush();
-    if (!file)
-    {
-        NLS_LOG_ERROR("Failed to write material: " + p_path);
-        return false;
-    }
+    if (const auto metadata = Core::AssetMeta::Load(Core::GetAssetMetaPath(path)))
+        definition.identity.guid = metadata->id.ToString();
+    auto authored = std::make_shared<MaterialAsset>();
+    authored->CopyAuthoringStateFrom(definition);
+    material.SetAssetData(std::move(authored));
+    auto baseline = std::make_shared<MaterialAsset>();
+    baseline->CopyAuthoringStateFrom(current);
+    material.SetAssetBaseline(std::move(baseline));
     return true;
 }
 

@@ -6,13 +6,13 @@
 #include "Rendering/Context/DriverAccess.h"
 #include "Rendering/FrameGraph/FrameGraphExecutionContext.h"
 
-namespace NLS::Render::FrameGraph
+namespace NLS::Render
 {
     namespace
     {
         bool ApplyExternalSceneOutputAttachmentsToPassInput(
-            NLS::Render::Context::RenderPassCommandInput& passInput,
-            const NLS::Render::FrameGraph::ExternalSceneOutputAttachments& attachments)
+            NLS::Render::RenderPassCommandInput& passInput,
+            const NLS::Render::ExternalSceneOutputAttachments& attachments)
         {
             bool applied = false;
             if (passInput.usesColorAttachment &&
@@ -35,8 +35,8 @@ namespace NLS::Render::FrameGraph
         }
 
         void AppendUniqueTexture(
-            std::vector<std::shared_ptr<NLS::Render::RHI::RHITexture>>& textures,
-            const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture)
+            std::vector<std::shared_ptr<NLS::Render::RHITexture>>& textures,
+            const std::shared_ptr<NLS::Render::RHITexture>& texture)
         {
             if (texture == nullptr)
                 return;
@@ -47,9 +47,9 @@ namespace NLS::Render::FrameGraph
         }
 
         void AppendUniqueExtractionRange(
-            std::vector<NLS::Render::Context::TextureVisibilityTransition>& transitions,
-            const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
-            const NLS::Render::RHI::RHISubresourceRange& range)
+            std::vector<NLS::Render::TextureVisibilityTransition>& transitions,
+            const std::shared_ptr<NLS::Render::RHITexture>& texture,
+            const NLS::Render::RHISubresourceRange& range)
         {
             if (texture == nullptr)
                 return;
@@ -57,7 +57,7 @@ namespace NLS::Render::FrameGraph
             const auto found = std::find_if(
                 transitions.begin(),
                 transitions.end(),
-                [&texture, &range](const NLS::Render::Context::TextureVisibilityTransition& transition)
+                [&texture, &range](const NLS::Render::TextureVisibilityTransition& transition)
                 {
                     return transition.texture == texture &&
                         transition.subresourceRange.baseMipLevel == range.baseMipLevel &&
@@ -71,17 +71,17 @@ namespace NLS::Render::FrameGraph
             transitions.push_back({
                 texture,
                 range,
-                NLS::Render::RHI::ResourceState::Unknown,
-                NLS::Render::RHI::ResourceState::ShaderRead,
-                NLS::Render::RHI::PipelineStageMask::AllGraphics,
-                NLS::Render::RHI::PipelineStageMask::FragmentShader | NLS::Render::RHI::PipelineStageMask::ComputeShader,
-                NLS::Render::RHI::AccessMask::ColorAttachmentWrite | NLS::Render::RHI::AccessMask::DepthStencilWrite,
-                NLS::Render::RHI::AccessMask::ShaderRead
+                NLS::Render::ResourceState::Unknown,
+                NLS::Render::ResourceState::ShaderRead,
+                NLS::Render::PipelineStageMask::AllGraphics,
+                NLS::Render::PipelineStageMask::FragmentShader | NLS::Render::PipelineStageMask::ComputeShader,
+                NLS::Render::AccessMask::ColorAttachmentWrite | NLS::Render::AccessMask::DepthStencilWrite,
+                NLS::Render::AccessMask::ShaderRead
             });
         }
 
-        std::shared_ptr<NLS::Render::RHI::RHITexture> ResolveExternalSceneOutputColorTexture(
-            const NLS::Render::Data::FrameDescriptor& frame)
+        std::shared_ptr<NLS::Render::RHITexture> ResolveExternalSceneOutputColorTexture(
+            const NLS::Render::FrameDescriptor& frame)
         {
             auto* outputBuffer = ResolveExternalSceneOutputFramebuffer(frame);
             if (frame.outputColorTexture != nullptr)
@@ -93,8 +93,8 @@ namespace NLS::Render::FrameGraph
             return {};
         }
 
-        std::shared_ptr<NLS::Render::RHI::RHITexture> ResolveExternalSceneOutputDepthTexture(
-            const NLS::Render::Data::FrameDescriptor& frame)
+        std::shared_ptr<NLS::Render::RHITexture> ResolveExternalSceneOutputDepthTexture(
+            const NLS::Render::FrameDescriptor& frame)
         {
             auto* outputBuffer = ResolveExternalSceneOutputFramebuffer(frame);
             if (frame.outputDepthStencilTexture != nullptr)
@@ -106,12 +106,12 @@ namespace NLS::Render::FrameGraph
             return {};
         }
 
-        std::vector<std::shared_ptr<NLS::Render::RHI::RHITexture>> CollectExternalSceneOutputTextures(
-            const NLS::Render::Context::RenderScenePackage& renderScenePackage)
+        std::vector<std::shared_ptr<NLS::Render::RHITexture>> CollectExternalSceneOutputTextures(
+            const NLS::Render::RenderScenePackage& renderScenePackage)
         {
-            std::vector<std::shared_ptr<NLS::Render::RHI::RHITexture>> textures;
+            std::vector<std::shared_ptr<NLS::Render::RHITexture>> textures;
             const auto isKnownExternalTexture =
-                [&renderScenePackage](const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture)
+                [&renderScenePackage](const std::shared_ptr<NLS::Render::RHITexture>& texture)
             {
                 return texture != nullptr &&
                     texture != renderScenePackage.preferredReadbackTexture &&
@@ -145,7 +145,7 @@ namespace NLS::Render::FrameGraph
             return textures;
         }
 
-        uint64_t BuildExternalSceneOutputIdentity(const NLS::Render::Data::FrameDescriptor& frame)
+        uint64_t BuildExternalSceneOutputIdentity(const NLS::Render::FrameDescriptor& frame)
         {
             const auto colorTexture = ResolveExternalSceneOutputColorTexture(frame);
             if (colorTexture != nullptr)
@@ -169,7 +169,7 @@ namespace NLS::Render::FrameGraph
                 identities.push_back(identity);
         }
 
-        std::vector<uint64_t> BuildExternalSceneOutputIdentities(const NLS::Render::Data::FrameDescriptor& frame)
+        std::vector<uint64_t> BuildExternalSceneOutputIdentities(const NLS::Render::FrameDescriptor& frame)
         {
             std::vector<uint64_t> identities;
             const auto colorTexture = ResolveExternalSceneOutputColorTexture(frame);
@@ -210,8 +210,8 @@ namespace NLS::Render::FrameGraph
         desc.extent.width = width;
         desc.extent.height = height;
         desc.extent.depth = 1u;
-        desc.format = NLS::Render::RHI::TextureFormat::RGBA8;
-        desc.usage = NLS::Render::RHI::TextureUsageFlags::ColorAttachment | NLS::Render::RHI::TextureUsageFlags::Sampled;
+        desc.format = NLS::Render::TextureFormat::RGBA8;
+        desc.usage = NLS::Render::TextureUsageFlags::ColorAttachment | NLS::Render::TextureUsageFlags::Sampled;
         desc.debugName = "SceneColor";
         return desc;
     }
@@ -222,13 +222,13 @@ namespace NLS::Render::FrameGraph
         desc.extent.width = width;
         desc.extent.height = height;
         desc.extent.depth = 1u;
-        desc.format = NLS::Render::RHI::TextureFormat::Depth24Stencil8;
-        desc.usage = NLS::Render::RHI::TextureUsageFlags::DepthStencilAttachment | NLS::Render::RHI::TextureUsageFlags::Sampled;
+        desc.format = NLS::Render::TextureFormat::Depth24Stencil8;
+        desc.usage = NLS::Render::TextureUsageFlags::DepthStencilAttachment | NLS::Render::TextureUsageFlags::Sampled;
         desc.debugName = "SceneDepth";
         return desc;
     }
 
-    bool FrameTargetsSwapchain(const NLS::Render::Data::FrameDescriptor& frame)
+    bool FrameTargetsSwapchain(const NLS::Render::FrameDescriptor& frame)
     {
         return ResolveExternalSceneOutputFramebuffer(frame) == nullptr &&
             frame.outputColorTexture == nullptr &&
@@ -237,15 +237,15 @@ namespace NLS::Render::FrameGraph
             frame.outputDepthStencilView == nullptr;
     }
 
-    NLS::Render::Buffers::Framebuffer* ResolveExternalSceneOutputFramebuffer(
-        const NLS::Render::Data::FrameDescriptor& frame)
+    NLS::Render::Framebuffer* ResolveExternalSceneOutputFramebuffer(
+        const NLS::Render::FrameDescriptor& frame)
     {
         return frame.outputBuffer;
     }
 
     void SetExternalSceneOutputFramebuffer(
-        NLS::Render::Data::FrameDescriptor& frame,
-        NLS::Render::Buffers::Framebuffer* framebuffer)
+        NLS::Render::FrameDescriptor& frame,
+        NLS::Render::Framebuffer* framebuffer)
     {
         frame.outputBuffer = framebuffer;
         frame.outputColorTexture.reset();
@@ -265,8 +265,8 @@ namespace NLS::Render::FrameGraph
         frame.outputDepthStencilView = resources.depthStencilView;
     }
 
-    NLS::Render::Data::FrameDescriptor CaptureExternalSceneOutputSnapshot(
-        const NLS::Render::Data::FrameDescriptor& frame)
+    NLS::Render::FrameDescriptor CaptureExternalSceneOutputSnapshot(
+        const NLS::Render::FrameDescriptor& frame)
     {
         // Preserve every per-view option when freezing the frame. Resolve the
         // mutable framebuffer owner into retained attachment handles below.
@@ -293,7 +293,7 @@ namespace NLS::Render::FrameGraph
     }
 
     FrozenFrameDescriptor FreezeFrameDescriptor(
-        const NLS::Render::Data::FrameDescriptor& frame)
+        const NLS::Render::FrameDescriptor& frame)
     {
         FrozenFrameDescriptor frozen;
         frozen.descriptor = CaptureExternalSceneOutputSnapshot(frame);
@@ -302,7 +302,7 @@ namespace NLS::Render::FrameGraph
             return frozen;
 
         frozen.cameraTransform = std::make_shared<NLS::Maths::Transform>();
-        frozen.camera = std::make_shared<NLS::Render::Entities::Camera>(
+        frozen.camera = std::make_shared<NLS::Render::Camera>(
             frozen.cameraTransform.get());
 
         frozen.cameraTransform->SetWorldPosition(frame.camera->GetPosition());
@@ -321,6 +321,8 @@ namespace NLS::Render::FrameGraph
         // Layer filtering is part of the frame's visibility result, so a frozen
         // camera that dropped it would silently render layers the view excluded.
         frozen.camera->SetVisibleLayerMask(frame.camera->GetVisibleLayerMask());
+        frozen.camera->SetTransparencySortMode(frame.camera->GetTransparencySortMode());
+        frozen.camera->SetTransparencySortAxis(frame.camera->GetTransparencySortAxis());
         frozen.camera->CacheMatrices(frame.renderWidth, frame.renderHeight);
 
         // Point at the owned camera so nothing downstream can reach the live one.
@@ -331,7 +333,7 @@ namespace NLS::Render::FrameGraph
     void ImportSceneRenderTargets(
         ::FrameGraph& frameGraph,
         FrameGraphBlackboard& blackboard,
-        const NLS::Render::Data::FrameDescriptor& frame,
+        const NLS::Render::FrameDescriptor& frame,
         const char* colorResourceName,
         const char* depthResourceName)
     {
@@ -382,7 +384,7 @@ namespace NLS::Render::FrameGraph
     }
 
     ExternalSceneOutputAttachments ResolveExternalSceneOutputAttachments(
-        const NLS::Render::Data::FrameDescriptor& frame,
+        const NLS::Render::FrameDescriptor& frame,
         const char* colorViewName,
         const char* depthViewName)
     {
@@ -412,14 +414,14 @@ namespace NLS::Render::FrameGraph
     }
 
     bool ApplyExternalSceneOutputAttachments(
-        NLS::Render::Context::RenderScenePackage& package,
+        NLS::Render::RenderScenePackage& package,
         const ExternalSceneOutputAttachments& attachments,
-        std::initializer_list<NLS::Render::Context::RenderPassCommandKind> passKinds)
+        std::initializer_list<NLS::Render::RenderPassCommandKind> passKinds)
     {
         if (package.targetsSwapchain || (attachments.colorView == nullptr && attachments.depthStencilView == nullptr))
             return false;
 
-        auto matchesPassKind = [&passKinds](NLS::Render::Context::RenderPassCommandKind kind)
+        auto matchesPassKind = [&passKinds](NLS::Render::RenderPassCommandKind kind)
         {
             for (const auto expectedKind : passKinds)
             {
@@ -451,14 +453,14 @@ namespace NLS::Render::FrameGraph
     }
 
     bool ApplyExternalSceneOutputAttachments(
-        std::vector<NLS::Render::Context::RenderPassCommandInput>& passInputs,
+        std::vector<NLS::Render::RenderPassCommandInput>& passInputs,
         const ExternalSceneOutputAttachments& attachments,
-        std::initializer_list<NLS::Render::Context::RenderPassCommandKind> passKinds)
+        std::initializer_list<NLS::Render::RenderPassCommandKind> passKinds)
     {
         if (attachments.colorView == nullptr && attachments.depthStencilView == nullptr)
             return false;
 
-        auto matchesPassKind = [&passKinds](NLS::Render::Context::RenderPassCommandKind kind)
+        auto matchesPassKind = [&passKinds](NLS::Render::RenderPassCommandKind kind)
         {
             for (const auto expectedKind : passKinds)
             {
@@ -482,11 +484,11 @@ namespace NLS::Render::FrameGraph
     }
 
     bool ApplyExternalSceneOutputAttachments(
-        NLS::Render::Context::RenderScenePackage& package,
-        const NLS::Render::Data::FrameDescriptor& frame,
+        NLS::Render::RenderScenePackage& package,
+        const NLS::Render::FrameDescriptor& frame,
         const char* colorViewName,
         const char* depthViewName,
-        std::initializer_list<NLS::Render::Context::RenderPassCommandKind> passKinds)
+        std::initializer_list<NLS::Render::RenderPassCommandKind> passKinds)
     {
         return ApplyExternalSceneOutputAttachments(
             package,
@@ -495,8 +497,8 @@ namespace NLS::Render::FrameGraph
     }
 
     bool RegisterExternalSceneOutputExtractions(
-        NLS::Render::Context::RenderScenePackage& package,
-        const NLS::Render::Data::FrameDescriptor& frame)
+        NLS::Render::RenderScenePackage& package,
+        const NLS::Render::FrameDescriptor& frame)
     {
         auto* outputBuffer = ResolveExternalSceneOutputFramebuffer(frame);
         if (package.targetsSwapchain ||
@@ -509,7 +511,7 @@ namespace NLS::Render::FrameGraph
 
         bool registered = false;
         uint32_t externalOutputTextureCount = 0u;
-        const auto appendIfMissing = [&package, &registered](const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture)
+        const auto appendIfMissing = [&package, &registered](const std::shared_ptr<NLS::Render::RHITexture>& texture)
         {
             if (texture == nullptr)
                 return;
@@ -548,8 +550,8 @@ namespace NLS::Render::FrameGraph
     }
 
     bool RegisterPreferredReadbackTexture(
-        NLS::Render::Context::RenderScenePackage& package,
-        const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
+        NLS::Render::RenderScenePackage& package,
+        const std::shared_ptr<NLS::Render::RHITexture>& texture,
         const uint64_t generation)
     {
         if (texture == nullptr)
@@ -580,7 +582,7 @@ namespace NLS::Render::FrameGraph
     }
 
     ExternalSceneOutputSummary BuildExternalSceneOutputSummary(
-        const NLS::Render::Data::FrameDescriptor& frame)
+        const NLS::Render::FrameDescriptor& frame)
     {
         ExternalSceneOutputSummary summary;
         summary.targetsSwapchain = FrameTargetsSwapchain(frame);
@@ -594,7 +596,7 @@ namespace NLS::Render::FrameGraph
     }
 
     ExternalSceneOutputSummary BuildExternalSceneOutputSummary(
-        const NLS::Render::Context::RenderScenePackage& renderScenePackage)
+        const NLS::Render::RenderScenePackage& renderScenePackage)
     {
         ExternalSceneOutputSummary summary;
         summary.targetsSwapchain = renderScenePackage.targetsSwapchain;
@@ -609,7 +611,7 @@ namespace NLS::Render::FrameGraph
         return summary;
     }
 
-    uint32_t CountExternalSceneOutputTextures(const NLS::Render::Data::FrameDescriptor& frame)
+    uint32_t CountExternalSceneOutputTextures(const NLS::Render::FrameDescriptor& frame)
     {
         auto* outputBuffer = ResolveExternalSceneOutputFramebuffer(frame);
         if (outputBuffer == nullptr &&
@@ -628,35 +630,35 @@ namespace NLS::Render::FrameGraph
     }
 
     uint32_t CountExternalSceneOutputTextures(
-        const NLS::Render::Context::RenderScenePackage& renderScenePackage)
+        const NLS::Render::RenderScenePackage& renderScenePackage)
     {
         return static_cast<uint32_t>(CollectExternalSceneOutputTextures(renderScenePackage).size());
     }
 
     uint32_t CountExternalSceneOutputSampledTextures(
-        const NLS::Render::Context::RenderScenePackage& renderScenePackage)
+        const NLS::Render::RenderScenePackage& renderScenePackage)
     {
         return static_cast<uint32_t>(std::count_if(
             renderScenePackage.extractedTextures.begin(),
             renderScenePackage.extractedTextures.end(),
-            [&renderScenePackage](const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture)
+            [&renderScenePackage](const std::shared_ptr<NLS::Render::RHITexture>& texture)
             {
                 return texture != nullptr &&
                     texture != renderScenePackage.preferredReadbackTexture &&
-                    NLS::Render::RHI::HasTextureUsage(
+                    NLS::Render::HasTextureUsage(
                         texture->GetDesc().usage,
-                        NLS::Render::RHI::TextureUsageFlags::Sampled);
+                        NLS::Render::TextureUsageFlags::Sampled);
             }));
     }
 
-    bool HasExternalSceneOutput(const NLS::Render::Context::RenderScenePackage& renderScenePackage)
+    bool HasExternalSceneOutput(const NLS::Render::RenderScenePackage& renderScenePackage)
     {
         return BuildExternalSceneOutputSummary(renderScenePackage).hasExternalOutput;
     }
 
-    std::shared_ptr<NLS::Render::RHI::RHITexture> ResolveFrameReadbackTexture(
-        const NLS::Render::Context::RenderScenePackage* renderScenePackage,
-        const NLS::Render::RHI::RHIFrameContext* frameContext)
+    std::shared_ptr<NLS::Render::RHITexture> ResolveFrameReadbackTexture(
+        const NLS::Render::RenderScenePackage* renderScenePackage,
+        const NLS::Render::RHIFrameContext* frameContext)
     {
         if (renderScenePackage != nullptr)
         {
@@ -674,8 +676,8 @@ namespace NLS::Render::FrameGraph
     }
 
     uint64_t ResolveFrameReadbackTextureGeneration(
-        const NLS::Render::Context::RenderScenePackage* renderScenePackage,
-        const NLS::Render::RHI::RHIFrameContext* frameContext)
+        const NLS::Render::RenderScenePackage* renderScenePackage,
+        const NLS::Render::RHIFrameContext* frameContext)
     {
         if (renderScenePackage != nullptr &&
             renderScenePackage->preferredReadbackTexture != nullptr)
@@ -688,8 +690,8 @@ namespace NLS::Render::FrameGraph
             : 0u;
     }
 
-    std::shared_ptr<NLS::Render::RHI::RHITexture> ResolveActiveExplicitReadbackTexture(
-        const NLS::Render::RHI::RHIFrameContext* frameContext)
+    std::shared_ptr<NLS::Render::RHITexture> ResolveActiveExplicitReadbackTexture(
+        const NLS::Render::RHIFrameContext* frameContext)
     {
         if (frameContext == nullptr)
             return nullptr;
@@ -703,57 +705,57 @@ namespace NLS::Render::FrameGraph
         return frameContext->swapchainBackbufferView->GetTexture();
     }
 
-    std::optional<NLS::Render::Context::TextureVisibilityTransition> BuildSampledAttachmentEndTransition(
-        const std::shared_ptr<NLS::Render::RHI::RHITextureView>& view,
+    std::optional<NLS::Render::TextureVisibilityTransition> BuildSampledAttachmentEndTransition(
+        const std::shared_ptr<NLS::Render::RHITextureView>& view,
         const bool depthStencilAttachment)
     {
         const auto& texture = view != nullptr ? view->GetTexture() : nullptr;
         if (texture == nullptr ||
-            !NLS::Render::RHI::HasTextureUsage(
+            !NLS::Render::HasTextureUsage(
                 texture->GetDesc().usage,
-                NLS::Render::RHI::TextureUsageFlags::Sampled))
+                NLS::Render::TextureUsageFlags::Sampled))
         {
             return std::nullopt;
         }
 
-        NLS::Render::Context::TextureVisibilityTransition transition;
+        NLS::Render::TextureVisibilityTransition transition;
         transition.texture = texture;
         transition.subresourceRange = view->GetDesc().subresourceRange;
-        transition.before = NLS::Render::RHI::ResourceState::Unknown;
+        transition.before = NLS::Render::ResourceState::Unknown;
         if (depthStencilAttachment)
         {
             transition.after =
-                NLS::Render::RHI::ResourceState::DepthRead |
-                NLS::Render::RHI::ResourceState::ShaderRead;
-            transition.sourceStages = NLS::Render::RHI::PipelineStageMask::DepthStencil;
+                NLS::Render::ResourceState::DepthRead |
+                NLS::Render::ResourceState::ShaderRead;
+            transition.sourceStages = NLS::Render::PipelineStageMask::DepthStencil;
             transition.destinationStages =
-                NLS::Render::RHI::PipelineStageMask::DepthStencil |
-                NLS::Render::RHI::PipelineStageMask::FragmentShader;
+                NLS::Render::PipelineStageMask::DepthStencil |
+                NLS::Render::PipelineStageMask::FragmentShader;
             transition.sourceAccess =
-                NLS::Render::RHI::AccessMask::DepthStencilRead |
-                NLS::Render::RHI::AccessMask::DepthStencilWrite;
+                NLS::Render::AccessMask::DepthStencilRead |
+                NLS::Render::AccessMask::DepthStencilWrite;
             transition.destinationAccess =
-                NLS::Render::RHI::AccessMask::DepthStencilRead |
-                NLS::Render::RHI::AccessMask::ShaderRead;
+                NLS::Render::AccessMask::DepthStencilRead |
+                NLS::Render::AccessMask::ShaderRead;
         }
         else
         {
-            transition.after = NLS::Render::RHI::ResourceState::ShaderRead;
-            transition.sourceStages = NLS::Render::RHI::PipelineStageMask::RenderTarget;
+            transition.after = NLS::Render::ResourceState::ShaderRead;
+            transition.sourceStages = NLS::Render::PipelineStageMask::RenderTarget;
             transition.destinationStages =
-                NLS::Render::RHI::PipelineStageMask::FragmentShader |
-                NLS::Render::RHI::PipelineStageMask::ComputeShader;
+                NLS::Render::PipelineStageMask::FragmentShader |
+                NLS::Render::PipelineStageMask::ComputeShader;
             transition.sourceAccess =
-                NLS::Render::RHI::AccessMask::ColorAttachmentRead |
-                NLS::Render::RHI::AccessMask::ColorAttachmentWrite;
-            transition.destinationAccess = NLS::Render::RHI::AccessMask::ShaderRead;
+                NLS::Render::AccessMask::ColorAttachmentRead |
+                NLS::Render::AccessMask::ColorAttachmentWrite;
+            transition.destinationAccess = NLS::Render::AccessMask::ShaderRead;
         }
         return transition;
     }
 
     void TransitionExternalSceneOutputToShaderRead(
-        NLS::Render::Context::Driver& driver,
-        const NLS::Render::Data::FrameDescriptor& frame)
+        NLS::Render::Driver& driver,
+        const NLS::Render::FrameDescriptor& frame)
     {
         auto* outputBuffer = ResolveExternalSceneOutputFramebuffer(frame);
         if (outputBuffer == nullptr && frame.outputColorTexture == nullptr)
@@ -766,42 +768,42 @@ namespace NLS::Render::FrameGraph
         if (texture == nullptr)
             return;
 
-        auto executionContext = NLS::Render::Context::DriverRendererAccess::CreateFrameGraphExecutionContext(driver);
+        auto executionContext = NLS::Render::DriverRendererAccess::CreateFrameGraphExecutionContext(driver);
         if (!executionContext.CanTrackExplicitResourceState())
             return;
 
-        NLS::Render::RHI::RHISubresourceRange fullRange;
+        NLS::Render::RHISubresourceRange fullRange;
         fullRange.baseMipLevel = 0u;
         fullRange.mipLevelCount = texture->GetDesc().mipLevels;
         fullRange.baseArrayLayer = 0u;
         fullRange.arrayLayerCount = texture->GetDesc().arrayLayers;
 
-        NLS::Render::RHI::RHIBarrierDesc barrierDesc;
+        NLS::Render::RHIBarrierDesc barrierDesc;
         barrierDesc.textureBarriers.push_back({
             texture,
-            NLS::Render::RHI::ResourceState::Unknown,
-            NLS::Render::RHI::ResourceState::ShaderRead,
+            NLS::Render::ResourceState::Unknown,
+            NLS::Render::ResourceState::ShaderRead,
             fullRange,
-            NLS::Render::RHI::PipelineStageMask::AllCommands,
-            NLS::Render::RHI::PipelineStageMask::AllGraphics | NLS::Render::RHI::PipelineStageMask::ComputeShader,
-            NLS::Render::RHI::AccessMask::MemoryRead | NLS::Render::RHI::AccessMask::MemoryWrite,
-            NLS::Render::RHI::AccessMask::ShaderRead
+            NLS::Render::PipelineStageMask::AllCommands,
+            NLS::Render::PipelineStageMask::AllGraphics | NLS::Render::PipelineStageMask::ComputeShader,
+            NLS::Render::AccessMask::MemoryRead | NLS::Render::AccessMask::MemoryWrite,
+            NLS::Render::AccessMask::ShaderRead
         });
         executionContext.RecordResourceBarriers(barrierDesc);
     }
 
-    NLS::Render::Context::RenderPassCommandInput BuildExtractionVisibilityPassInput(
-        const NLS::Render::Context::RenderScenePackage& renderScenePackage)
+    NLS::Render::RenderPassCommandInput BuildExtractionVisibilityPassInput(
+        const NLS::Render::RenderScenePackage& renderScenePackage)
     {
-        NLS::Render::Context::RenderPassCommandInput passInput;
-        passInput.kind = NLS::Render::Context::RenderPassCommandKind::Helper;
+        NLS::Render::RenderPassCommandInput passInput;
+        passInput.kind = NLS::Render::RenderPassCommandKind::Helper;
         passInput.debugName = "PostPassExtractionVisibility";
-        passInput.queueType = NLS::Render::RHI::QueueType::Graphics;
-        passInput.queueDependencyPolicy = NLS::Render::Context::QueueDependencyPolicy::Previous;
+        passInput.queueType = NLS::Render::QueueType::Graphics;
+        passInput.queueDependencyPolicy = NLS::Render::QueueDependencyPolicy::Previous;
         passInput.requiresDependencyVisibility = !renderScenePackage.extractedTextures.empty();
         passInput.textureVisibilityTransitions.reserve(renderScenePackage.extractedTextures.size());
 
-        const auto appendAttachmentRanges = [&](const NLS::Render::Context::RenderPassCommandInput& commandInput)
+        const auto appendAttachmentRanges = [&](const NLS::Render::RenderPassCommandInput& commandInput)
         {
             for (const auto& colorView : commandInput.colorAttachmentViews)
             {
@@ -844,14 +846,14 @@ namespace NLS::Render::FrameGraph
             const auto alreadyCovered = std::any_of(
                 passInput.textureVisibilityTransitions.begin(),
                 passInput.textureVisibilityTransitions.end(),
-                [&texture](const NLS::Render::Context::TextureVisibilityTransition& transition)
+                [&texture](const NLS::Render::TextureVisibilityTransition& transition)
                 {
                     return transition.texture == texture;
                 });
             if (alreadyCovered)
                 continue;
 
-            NLS::Render::RHI::RHISubresourceRange fullRange;
+            NLS::Render::RHISubresourceRange fullRange;
             fullRange.baseMipLevel = 0u;
             fullRange.mipLevelCount = texture->GetDesc().mipLevels;
             fullRange.baseArrayLayer = 0u;

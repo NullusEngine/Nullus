@@ -15,17 +15,35 @@
 #include <Core/ResourceManagement/MaterialManager.h>
 #include <Core/ResourceManagement/ResourceLifetimeRegistry.h>
 #include <Engine/Assets/RuntimeAssetDatabase.h>
+#include <Engine/Assets/AssetLoadService.h>
 #include <SceneSystem/SceneManager.h>
 #include "Core/Filesystem/IniFile.h"
 #include "Rendering/Settings/DriverSettings.h"
 #include <optional>
 #include <filesystem>
+#include <vector>
 #include <Eventing/Event.h>
 #include <Scripting/ScriptRuntime.h>
 #include <Engine/Audio/AudioDevice.h>
 
 namespace NLS::Game
 {
+	// Values read from the serialized project settings
+	// (ProjectSettings/editor-settings.json), the single source of truth for
+	// project settings. Absent fields stay empty so callers can fall back to
+	// legacy INI keys for projects never opened in the Editor.
+	struct JsonProjectSettings
+	{
+		std::optional<bool> fullscreen;
+		std::optional<bool> vsync;
+		std::optional<bool> multiSampling;
+		std::optional<std::string> graphicsBackend;
+		std::optional<bool> enableLightGrid;
+		std::optional<bool> enableLOD;
+		std::optional<bool> enableHLOD;
+		std::optional<bool> enableHZBOcclusion;
+	};
+
 	/**
 	* The Context handle the engine features setup
 	*/
@@ -48,8 +66,8 @@ namespace NLS::Game
 		* @param projectPathOverride optional project path override from command line
 		*/
 		Context(
-			std::optional<Render::Settings::RenderDocSettings> renderDocOverride = std::nullopt,
-			std::optional<Render::Settings::EGraphicsBackend> backendOverride = std::nullopt,
+			std::optional<Render::RenderDocSettings> renderDocOverride = std::nullopt,
+			std::optional<Render::EGraphicsBackend> backendOverride = std::nullopt,
 			std::optional<std::string> projectPathOverride = std::nullopt);
 
 		/**
@@ -79,31 +97,34 @@ namespace NLS::Game
 
 		std::unique_ptr<NLS::Context::Device> device;
 		std::unique_ptr<Windowing::Window> window;
-		std::unique_ptr<Windowing::Inputs::InputManager> inputManager;
-		std::unique_ptr<NLS::Render::Context::Driver> driver;
+		std::unique_ptr<Windowing::InputManager> inputManager;
+		std::unique_ptr<NLS::Render::Driver> driver;
 
 			// Render snapshots retain resource leases until their submitted work retires.
-			NLS::Core::ResourceManagement::ResourceLifetimeRegistry resourceLifetimeRegistry;
+			NLS::Core::ResourceLifetimeRegistry resourceLifetimeRegistry;
 
 			// Context-owned scripting state.  It is declared before sceneManager so
 		// Scene/ScriptComponent destruction runs while the runtime is alive.
-            std::shared_ptr<NLS::Engine::Audio::AudioDevice> audioDevice = NLS::Engine::Audio::AudioDevice::AcquireHost();
+            std::shared_ptr<NLS::Engine::AudioDevice> audioDevice = NLS::Engine::AudioDevice::AcquireHost();
 			NLS::Scripting::ScriptRuntime scriptRuntime;
-		Engine::SceneSystem::SceneManager sceneManager;
+		Engine::SceneManager sceneManager;
 
-		NLS::Core::ResourceManagement::MeshManager meshManager;
-		NLS::Core::ResourceManagement::TextureManager textureManager;
-		NLS::Core::ResourceManagement::ShaderManager shaderManager;
-		NLS::Core::ResourceManagement::MaterialManager materialManager;
-		std::optional<NLS::Engine::Assets::RuntimeAssetDatabase> runtimeAssetDatabase;
+		NLS::Core::MeshManager meshManager;
+		NLS::Core::TextureManager textureManager;
+		NLS::Core::ShaderManager shaderManager;
+		NLS::Core::MaterialManager materialManager;
+		std::optional<NLS::Engine::RuntimeAssetDatabase> runtimeAssetDatabase;
+        std::shared_ptr<NLS::Engine::AssetLoadService> assetLoadService;
+		std::vector<NLS::Core::ResourceHandle<NLS::Render::Material>> runtimePrewarmedMaterials;
 			std::filesystem::path runtimeContentRoot;
 			bool packagedContent = false;
 
 		NLS::Filesystem::IniFile projectSettings;
+		JsonProjectSettings jsonProjectSettings;
 
 	private:
-		std::optional<Render::Settings::RenderDocSettings> m_renderDocOverride;
-		std::optional<Render::Settings::EGraphicsBackend> m_backendOverride;
+		std::optional<Render::RenderDocSettings> m_renderDocOverride;
+		std::optional<Render::EGraphicsBackend> m_backendOverride;
 		std::optional<std::string> m_projectPathOverride;
 		NLS::ListenerID m_sceneLoadListener = NLS::InvalidListenerID;
 		NLS::ListenerID m_sceneComponentAddedListener = NLS::InvalidListenerID;

@@ -1,0 +1,10 @@
+{
+  "schemaVersion":1,
+  "id":"org.nullus.sample.csharptools",
+  "name":"C# Asset Tools",
+  "version":"1.0.0",
+  "engineVersion":"^1.0.0",
+  "pluginApiVersion":1,
+  "modules":[{"name":"CSharpTools","type":"Developer","loadingPhase":"PostEngine","hosts":["Editor","NullusBuild"],"scriptBackend":"CSharp","script":"Binaries/Nullus.SamplePlugin.dll","entry":"Nullus.SamplePlugin.AssetToolsPlugin","safeUnload":true,"projectReinitialization":true}],
+  "dependencies":[],"content":[],"canPackage":true
+}

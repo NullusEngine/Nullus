@@ -34,7 +34,7 @@ struct CollectedRawFile
 
 struct DependencyCollectionResult
 {
-    NLS::Engine::Assets::RuntimeAssetManifest manifest;
+    NLS::Engine::RuntimeAssetManifest manifest;
     std::vector<CollectedArtifact> artifacts;
     std::vector<CollectedRawFile> rawFiles;
     // Per-package artifact path lists; the base package always exists.
@@ -56,6 +56,14 @@ public:
         BuildReport& report,
         const std::filesystem::path& additionalAssetsRoot = {});
 
+    /// @brief Transfers reachable cooked objects into content-addressed player files.
+    /// @param collection Selected roots, asset packs, catalog rows and their physical artifacts.
+    /// @param outputRoot Build cache for the rewritten files.
+    /// @param error Failure detail, including the object that could not be transferred.
+    /// @return True after replacing the collection with a complete path-based publication.
+    static bool SerializeForPlayer(
+        DependencyCollectionResult& collection, const std::filesystem::path& outputRoot, std::string& error);
+
     // Maps an artifact storage path ("Library/Artifacts/ab/<hash>") onto the
     // host file the project stores.
     static std::filesystem::path ResolveArtifactHostPath(
@@ -64,7 +72,7 @@ public:
 
     // Loads the AssetId a project-relative source path maps to via its .meta
     // sidecar. Returns nullopt when the meta file is missing or invalid.
-    static std::optional<NLS::Core::Assets::AssetId> LoadAssetIdForPath(
+    static std::optional<NLS::Core::AssetId> LoadAssetIdForPath(
         const std::filesystem::path& projectAssetsPath,
         const std::string& projectRelativePath,
         std::string* error);

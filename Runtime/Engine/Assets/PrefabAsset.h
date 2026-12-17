@@ -16,11 +16,11 @@
 #include <unordered_map>
 #include <vector>
 
-namespace NLS::Engine::Assets
+namespace NLS::Engine
 {
 struct PrefabResolvedAsset
 {
-    NLS::Core::Assets::AssetId assetId;
+    NLS::Core::AssetId assetId;
     std::string expectedType;
     std::string subAssetKey;
     std::string artifactPath;
@@ -28,28 +28,28 @@ struct PrefabResolvedAsset
 
 struct NLS_ENGINE_API PrefabArtifact
 {
-    NLS::Core::Assets::AssetId assetId;
-    Serialize::ObjectGraphDocument graph;
+    NLS::Core::AssetId assetId;
+    ObjectGraphDocument graph;
     bool generatedModelPrefab = false;
-    std::vector<NLS::Core::Assets::AssetId> baseChain;
+    std::vector<NLS::Core::AssetId> baseChain;
     std::vector<PrefabResolvedAsset> resolvedAssets;
-    std::unordered_map<Serialize::ObjectId, Serialize::ObjectId> sourceToRuntimeObject;
-    mutable std::shared_ptr<const Serialize::ObjectGraphDocument> runtimeResolvedGraph;
+    std::unordered_map<ObjectId, ObjectId> sourceToRuntimeObject;
+    mutable std::shared_ptr<const ObjectGraphDocument> runtimeResolvedGraph;
     mutable uint64_t runtimeResolvedGraphFingerprint = 0u;
-    mutable std::shared_ptr<const Serialize::ObjectGraphInstantiator::PrefabInstantiatePlan> instantiatePlan;
+    mutable std::shared_ptr<const ObjectGraphInstantiator::PrefabInstantiatePlan> instantiatePlan;
     mutable uint64_t instantiatePlanFingerprint = 0u;
-    mutable std::shared_ptr<const Serialize::SerializationDiagnosticList> validationDiagnostics;
+    mutable std::shared_ptr<const SerializationDiagnosticList> validationDiagnostics;
     mutable uint64_t validationFingerprint = 0u;
 
-    const Serialize::ObjectId* FindRuntimeObject(const Serialize::ObjectId& sourceObject) const;
-    Serialize::SerializationDiagnosticList Validate() const;
-    Serialize::SerializationDiagnosticList Validate(uint64_t fingerprint) const;
+    const ObjectId* FindRuntimeObject(const ObjectId& sourceObject) const;
+    SerializationDiagnosticList Validate() const;
+    SerializationDiagnosticList Validate(uint64_t fingerprint) const;
 };
 
 struct PrefabImportResult
 {
     PrefabArtifact artifact;
-    Serialize::SerializationDiagnosticList diagnostics;
+    SerializationDiagnosticList diagnostics;
 };
 
 struct PrefabImportOptions
@@ -60,41 +60,41 @@ struct PrefabImportOptions
     std::vector<PrefabResolvedAsset> trustedGraphValidationResolvedAssets;
 };
 
-NLS_ENGINE_API std::vector<Serialize::ObjectIdentifier> CollectPrefabAssetReferences(
-    const Serialize::ObjectGraphDocument& graph);
+NLS_ENGINE_API std::vector<ObjectIdentifier> CollectPrefabAssetReferences(
+    const ObjectGraphDocument& graph);
 
 NLS_ENGINE_API std::string ExtractPrefabAssetReferenceSubAssetKeyHint(
     const std::string& referencePath);
 
 NLS_ENGINE_API std::vector<PrefabResolvedAsset> BuildPrefabResolvedAssetsFromReferences(
-    const Serialize::ObjectGraphDocument& graph);
+    const ObjectGraphDocument& graph);
 
 NLS_ENGINE_API std::vector<PrefabResolvedAsset> BuildPrefabResolvedAssetsFromReferences(
-    const Serialize::ObjectGraphDocument& graph,
+    const ObjectGraphDocument& graph,
     const std::vector<PrefabResolvedAsset>& existingResolvedAssets);
 
 NLS_ENGINE_API void RefreshPrefabResolvedAssetsFromReferences(PrefabArtifact& artifact);
 
 NLS_ENGINE_API std::string PrefabResolvedAssetTypeForArtifactType(
-    NLS::Core::Assets::ArtifactType type);
+    NLS::Core::ArtifactType type);
 
 NLS_ENGINE_API std::vector<PrefabResolvedAsset> BuildPrefabValidationResolvedAssetsFromManifest(
-    const NLS::Core::Assets::ArtifactManifest& manifest);
+    const NLS::Core::ArtifactManifest& manifest);
 
 NLS_ENGINE_API uint64_t BuildPrefabRuntimeResolvedGraphFingerprint(const PrefabArtifact& artifact);
 
 NLS_ENGINE_API uint64_t BuildPrefabArtifactValidationFingerprint(const PrefabArtifact& artifact);
 
 NLS_ENGINE_API std::string FindPrefabValidationProofFingerprint(
-    const std::vector<NLS::Core::Assets::AssetDependencyRecord>& dependencies,
+    const std::vector<NLS::Core::AssetDependencyRecord>& dependencies,
     std::string_view prefabSubAssetKey);
 
 struct PrefabArtifactInstantiationResult
 {
     NLS::Engine::GameObject* root = nullptr;
-    std::unordered_map<Serialize::ObjectId, Serialize::ObjectId> sourceToInstance;
-    std::unordered_map<NLS::Engine::GameObject*, Serialize::ObjectId> sourceByInstanceObject;
-    Serialize::SerializationDiagnosticList diagnostics;
+    std::unordered_map<ObjectId, ObjectId> sourceToInstance;
+    std::unordered_map<NLS::Engine::GameObject*, ObjectId> sourceByInstanceObject;
+    SerializationDiagnosticList diagnostics;
 };
 
 enum class PrefabOverridePatchKind
@@ -114,76 +114,76 @@ enum class PrefabOverridePatchKind
 
 struct PrefabPropertyModification
 {
-    Serialize::ObjectId sourceObject;
-    Serialize::ObjectId instanceObject;
+    ObjectId sourceObject;
+    ObjectId instanceObject;
     std::string propertyPath;
-    Serialize::PatchOperation patch;
-    std::optional<Serialize::PropertyValue> baseValue;
-    std::optional<Serialize::PropertyValue> localValue;
+    PatchOperation patch;
+    std::optional<PropertyValue> baseValue;
+    std::optional<PropertyValue> localValue;
     std::string owningPrefabLayer;
     bool defaultOverride = false;
 };
 
 NLS_ENGINE_API PrefabImportResult ImportPrefabArtifact(
     const std::string& sourceText,
-    NLS::Core::Assets::AssetId assetId);
+    NLS::Core::AssetId assetId);
 
 NLS_ENGINE_API PrefabImportResult ImportPrefabArtifact(
     const std::string& sourceText,
-    NLS::Core::Assets::AssetId assetId,
+    NLS::Core::AssetId assetId,
     std::vector<PrefabResolvedAsset> resolvedAssets);
 
 NLS_ENGINE_API PrefabImportResult ImportPrefabArtifact(
     const std::string& sourceText,
-    NLS::Core::Assets::AssetId assetId,
+    NLS::Core::AssetId assetId,
     std::vector<PrefabResolvedAsset> resolvedAssets,
     PrefabImportOptions options);
 
 NLS_ENGINE_API PrefabArtifactInstantiationResult InstantiatePrefabArtifact(
     PrefabArtifact& artifact,
-    SceneSystem::Scene& scene);
+    Scene& scene);
 
 NLS_ENGINE_API PrefabArtifactInstantiationResult InstantiatePrefabArtifact(
     const PrefabArtifact& artifact,
-    SceneSystem::Scene& scene);
+    Scene& scene);
 
 NLS_ENGINE_API PrefabArtifactInstantiationResult InstantiatePrefabArtifact(
     PrefabArtifact& artifact,
-    SceneSystem::Scene& scene,
-    const Serialize::LoadPolicy& policy);
+    Scene& scene,
+    const LoadPolicy& policy);
 
 NLS_ENGINE_API PrefabArtifactInstantiationResult InstantiatePrefabArtifact(
     const PrefabArtifact& artifact,
-    SceneSystem::Scene& scene,
-    const Serialize::LoadPolicy& policy);
+    Scene& scene,
+    const LoadPolicy& policy);
 
-NLS_ENGINE_API Serialize::SerializationDiagnosticList ValidatePrefabBaseChains(
+NLS_ENGINE_API SerializationDiagnosticList ValidatePrefabBaseChains(
     const std::vector<PrefabArtifact>& artifacts);
 
-NLS_ENGINE_API std::vector<Serialize::PatchOperation> NormalizePrefabOverridePatches(
-    const std::vector<Serialize::PatchOperation>& patches);
+NLS_ENGINE_API std::vector<PatchOperation> NormalizePrefabOverridePatches(
+    const std::vector<PatchOperation>& patches);
 
 NLS_ENGINE_API PrefabOverridePatchKind ClassifyPrefabOverridePatch(
-    const Serialize::PatchOperation& patch,
+    const PatchOperation& patch,
     bool includeDefaultOverrides);
 
-NLS_ENGINE_API std::optional<Serialize::PropertyValue> ReadPrefabPropertyValue(
+NLS_ENGINE_API std::optional<PropertyValue> ReadPrefabPropertyValue(
     const PrefabArtifact& artifact,
-    const Serialize::ObjectId& object,
+    const ObjectId& object,
     const std::string& propertyPath);
 
 NLS_ENGINE_API PrefabPropertyModification BuildPrefabPropertyModification(
     const PrefabArtifact& artifact,
-    const Serialize::ObjectId& sourceObject,
-    const Serialize::ObjectId& instanceObject,
+    const ObjectId& sourceObject,
+    const ObjectId& instanceObject,
     std::string propertyPath,
-    Serialize::PatchOperation patch,
+    PatchOperation patch,
     std::string owningPrefabLayer,
     bool includeDefaultOverrides);
 
-NLS_ENGINE_API std::vector<NLS::Core::Assets::AssetId> ExtractNestedPrefabDependencies(
+NLS_ENGINE_API std::vector<NLS::Core::AssetId> ExtractNestedPrefabDependencies(
     const PrefabArtifact& artifact);
 
-NLS_ENGINE_API Serialize::SerializationDiagnosticList ValidateNestedPrefabDependencies(
+NLS_ENGINE_API SerializationDiagnosticList ValidateNestedPrefabDependencies(
     const std::vector<PrefabArtifact>& artifacts);
 }

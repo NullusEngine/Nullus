@@ -8,7 +8,7 @@
 #include "Serialization/SerializedObjectHandleRegistry.h"
 #include "Serialization/SerializedPropertyHandleRegistry.h"
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 struct EditorSerializationAbiHeader
 {
@@ -242,4 +242,4 @@ struct EditorSerializationApiTable
 // managed handle. The returned value is zero for null objects.
 [[nodiscard]] SerializedObjectHandle RegisterEditorSerializedObject(
     std::shared_ptr<SerializedObject> object);
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

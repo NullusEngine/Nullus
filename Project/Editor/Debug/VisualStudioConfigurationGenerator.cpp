@@ -1,4 +1,5 @@
 #include "VisualStudioConfigurationGenerator.h"
+#include "Core/Filesystem/FileSystem.h"
 #include "ProjectDebugWorkspace.h"
 #include <Platform/Process/Process.h>
 
@@ -8,7 +9,7 @@
 #include <system_error>
 #include <utility>
 
-namespace NLS::Editor::Debug
+namespace NLS::Editor
 {
 namespace
 {
@@ -56,7 +57,7 @@ VisualStudioConfigurationResult GenerateVisualStudioConfiguration(
     const std::filesystem::path& editorExecutable)
 {
     const auto editor = editorExecutable.empty()
-        ? NLS::Platform::Process::GetCurrentExecutablePath()
+        ? NLS::Platform::GetCurrentExecutablePath()
         : editorExecutable;
     const auto broker = editor.parent_path() /
 #ifdef _WIN32
@@ -89,11 +90,12 @@ VisualStudioConfigurationResult GenerateVisualStudioConfiguration(
     const auto metadataRoot = visualStudioRoot / ".vs";
     const auto propertiesRoot = visualStudioRoot / "Properties";
     std::error_code error;
-    std::filesystem::create_directories(metadataRoot, error);
-    std::filesystem::create_directories(propertiesRoot, error);
-    if (error)
+    (void)NLS::Core::GetFileSystem().CreatePath(metadataRoot.string(), nullptr);
+    std::string directoryDiagnostics;
+    if (!NLS::Core::GetFileSystem().CreatePath(propertiesRoot.string(), &directoryDiagnostics))
+
     {
-        result.errorMessage = "Unable to create the project Visual Studio metadata directory: " + error.message();
+        result.errorMessage = "Unable to create the project Visual Studio metadata directory: " + directoryDiagnostics;
         return result;
     }
 

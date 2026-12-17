@@ -1,4 +1,5 @@
 #include "Rendering/Tooling/MaterialVisualEvidence.h"
+#include "Core/Filesystem/FileSystem.h"
 
 #include <algorithm>
 #include <cmath>
@@ -24,7 +25,7 @@
 #undef stbiw__write_run_data
 #undef stbiw__linear_to_rgbe
 
-namespace NLS::Render::Tooling
+namespace NLS::Render
 {
     namespace
     {
@@ -91,13 +92,16 @@ namespace NLS::Render::Tooling
             const std::filesystem::path outputPath(path);
             const auto parent = outputPath.parent_path();
             if (!parent.empty())
-                std::filesystem::create_directories(parent, error);
-
-            if (!error)
-                return true;
-
-            if (errorMessage != nullptr)
-                *errorMessage = error.message();
+            {
+                std::string directoryDiagnostics;
+                if (!NLS::Core::GetFileSystem().CreatePath(parent.string(), &directoryDiagnostics))
+                {
+                    if (errorMessage != nullptr)
+                        *errorMessage = directoryDiagnostics;
+                    return false;
+                }
+            }
+            return true;
             return false;
         }
     }

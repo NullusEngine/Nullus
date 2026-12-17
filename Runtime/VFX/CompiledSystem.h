@@ -39,7 +39,8 @@ struct CompiledSystem
     Program systemUpdate;
     std::vector<EmitterPrograms> emitters;
     std::vector<PlatformShaderPrograms> platforms;
-    [[nodiscard]] NLS_VFX_API const PlatformShaderPrograms* FindPlatform(Render::RHI::NativeBackendType backend) const;
+    bool packaged = false;
+    [[nodiscard]] NLS_VFX_API const PlatformShaderPrograms* FindPlatform(Render::NativeBackendType backend) const;
 };
 
 template<class Visitor> void VisitCompiledPrograms(const CompiledSystem& system,Visitor&& visit)
@@ -59,8 +60,8 @@ inline bool CollectCompiledDataInterfaces(const CompiledSystem& system,std::vect
     VisitCompiledPrograms(system,[&](const Program& program)
     {
         if(!valid)return;
-        Typed::TypeRegistry types;
-        if (!Typed::ValidateBytecodeProgram(program, types, error))
+        TypeRegistry types;
+        if (!ValidateBytecodeProgram(program, types, error))
         {
             valid = false;
             return;
@@ -74,6 +75,5 @@ inline bool CollectCompiledDataInterfaces(const CompiledSystem& system,std::vect
 
 NLS_VFX_API std::string SerializeCompiledSystem(const CompiledSystem& system, bool includeShaderSources = true);
 NLS_VFX_API bool DeserializeCompiledSystem(std::string_view source, CompiledSystem& system, std::string& error);
-NLS_VFX_API bool ValidatePlatformPrograms(const CompiledSystem& system, Render::RHI::NativeBackendType backend, std::string& error);
-NLS_VFX_API bool LoadCompiledSystemArtifact(const std::filesystem::path& path, CompiledSystem& system, std::string& error);
+NLS_VFX_API bool ValidatePlatformPrograms(const CompiledSystem& system, Render::NativeBackendType backend, std::string& error);
 }

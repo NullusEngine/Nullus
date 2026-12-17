@@ -2,9 +2,9 @@
 #include "MaterialParameterSchema.h"
 #include "ShaderBindingLayout.h"
 
-namespace NLS::Render::RHI {class RHIPipelineLayout;}
+namespace NLS::Render {class RHIPipelineLayout;}
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 // Ownership carried by recorded draws. No authoring graph, source file access,
 // mutable parameter map or raw texture pointer enters GPU execution.
@@ -17,8 +17,8 @@ struct MaterialRuntimeResource
     uint64_t shaderGeneration = 0;
     std::shared_ptr<const MaterialParameterSchema> schema;
     ShaderBindingLayout layout;
-    std::shared_ptr<RHI::RHIBindingLayout> materialLayout;
-    std::shared_ptr<RHI::RHIBindingSet> materialBindings;
-    std::shared_ptr<RHI::RHIPipelineLayout> pipelineLayout;
+    std::shared_ptr<RHIBindingLayout> materialLayout;
+    std::shared_ptr<RHIBindingSet> materialBindings;
+    std::shared_ptr<RHIPipelineLayout> pipelineLayout;
 };
 }

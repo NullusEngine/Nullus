@@ -1,6 +1,6 @@
 # Developing, Installing, and Publishing Nullus Plugins
 
-Read the ABI, ownership, and unload contracts in `Runtime/Plugins/SDK/README.md` first. The full design, the verification that has actually been executed, and the known limits are recorded in `Docs/Plans/PluginSystemImplementation.md` and `Docs/Plans/PluginSystemValidation.md`.
+Read the ABI, ownership, and unload contracts in `Runtime/Plugins/SDK/README.md` first; this page builds on those contracts.
 
 ## Running the Native Samples
 
@@ -23,6 +23,18 @@ EditorTools is the source sample from the same build. Put it and RuntimeSample i
 ```
 
 The generated factory source must take part in the host build; the editor refuses to start when it is missing from the target or when the source has changed. The sample adds a status panel under Window and a logging command under Tools. Source plugins do not use global static construction for registration.
+
+## Inspector, Importer, and Build Processor Adapters
+
+`Examples/Plugins/AssetTools` is an SDK-only native library with numeric property snapping, a `.nullusloc` localization importer, and a build stamp. Build `NullusAssetToolsPackage`, install `build/plugin-examples/AssetTools/Debug`, and enable `org.nullus.sample.assettools`. The Inspector uses existing metadataKey property drawers and the existing preview/serialization boundary. Supported scalar types are float, double, int32, uint32, int64, and uint64.
+
+Importer metadata declares extensions, an existing assetType, and a positive version. Dependencies are requested before import; output files are published through the actual ArtifactWriter and ArtifactDB. Source content, settings, target, implementation, and dependency fingerprints control persistent cache reuse. Failure retains earlier immutable artifacts. Build processors add keepAssetPaths during pre-freeze and namespaced files under `BuildExtensions/<extension-id>/` during post-assemble.
+
+NullusBuild handles metadata by default. Pass `--load-plugin-code` to `bake` or `build` to execute enabled import/build modules that declare tool-host support. The LuaAssetTools and CSharpAssetTools samples use the same registry. The Editor activates its managed build before PostEngine/PostEditor C# plugins start. Default JsonSerializer caches holding plugin-defined types can prevent collectible ALC unloading; the sample uses BCL JsonNode types. Release such caches and verify reclamation through WeakReference.
+
+## Switching Projects
+
+The Plugin Manager accepts a target directory or `.nullus` file. Switching stops Play and uses the existing save prompt; canceling the prompt cancels the transition. Identical plugin identity, version, source, content, and compatible module capabilities allow the process host and factories to survive while Application, Context, project services, and private module instances are recreated. Old callbacks and handles become invalid. Conflicting native versions or unproven cleanup require Restart into project.
 
 ## Manifests and Backends
 

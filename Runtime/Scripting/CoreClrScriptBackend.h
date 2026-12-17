@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace NLS::Engine::SceneSystem { class Scene; }
+namespace NLS::Engine { class Scene; }
 
 namespace NLS::Scripting
 {
@@ -22,7 +22,7 @@ namespace NLS::Scripting
 // The C# native callbacks are process-wide function pointers.  The current
 // scene is refreshed at each script callback so static lookups such as
 // GameObject.Find remain scoped to the active runtime scene.
-NLS_SCRIPTING_API void SetNativeScriptScene(NLS::Engine::SceneSystem::Scene* scene);
+NLS_SCRIPTING_API void SetNativeScriptScene(NLS::Engine::Scene* scene);
 
 struct NLS_SCRIPTING_API ScriptAbiHeader
 {
@@ -197,6 +197,10 @@ struct NLS_SCRIPTING_API NativeApiTable
     ScriptAbiResult (*readInputAction)(uint64_t user, const char* id, uint32_t operation, uint64_t after, ScriptInputValue* output) = nullptr;
     ScriptAbiResult (*inputCommand)(uint64_t user, uint32_t operation, const char* id, uint64_t argument, uint64_t* output) = nullptr;
     ScriptAbiResult (*getInputBindingName)(uint64_t user, const char* id, const char** output, uint32_t* size) = nullptr;
+    int32_t (*ecsInvoke)(uint32_t operation, const char* request, uint32_t size, const char** output, uint32_t* outputSize) = nullptr;
+    uint8_t (*profileEnabled)() = nullptr;
+    uint8_t (*profileBegin)(const char* name) = nullptr;
+    void (*profileEnd)() = nullptr;
 
     NativeApiTable()
     {
@@ -271,7 +275,7 @@ class NLS_SCRIPTING_API CoreClrScriptBackend final : public IScriptBackend, publ
 {
 public:
     explicit CoreClrScriptBackend(ScriptBackendId id = {1});
-    std::unique_ptr<Core::Modules::IModule> CreatePluginModule(const std::filesystem::path& path,const std::string& entry);
+    std::unique_ptr<Core::IModule> CreatePluginModule(const std::filesystem::path& path,const std::string& entry);
 
     ScriptBackendId GetBackendId() const override { return m_id; }
     ScriptLanguage GetLanguage() const override { return ScriptLanguage::CSharp; }
@@ -280,7 +284,7 @@ public:
     void Shutdown() override;
     ScriptStatus CaptureFrame(const ScriptFrameContext& frame) override;
     ScriptStatus LoadScript(const ScriptAsset& asset) override;
-    ScriptStatus UnloadScript(const NLS::Core::Assets::AssetId& assetId) override;
+    ScriptStatus UnloadScript(const NLS::Core::AssetId& assetId) override;
     ScriptStatus CreateInstance(const ScriptAsset& asset, NativeObjectHandle owner, ScriptInstanceHandle& output) override;
     ScriptStatus DestroyInstance(ScriptInstanceHandle instance) override;
     ScriptStatus Invoke(ScriptInstanceHandle instance, ScriptCallback callback, const ScriptInvocationContext& context) override;
@@ -288,7 +292,7 @@ public:
         ScriptCallback callback,
         std::span<const ScriptInstanceHandle> instances,
         const ScriptInvocationContext& context) override;
-    ScriptStatus Reload(const NLS::Core::Assets::AssetId& assetId, const ScriptApiDatabase& api) override;
+    ScriptStatus Reload(const NLS::Core::AssetId& assetId, const ScriptApiDatabase& api) override;
     // Swap the project GameScripts assembly at a frame boundary.  Asset id 0
     // is reserved for this project-wide operation in the optional ABI entry.
     // Existing managed instances are recreated by the collectible ALC and
@@ -365,7 +369,7 @@ private:
     CoreClrHost m_host;
     ManagedApiTable m_managedApi;
     NativeApiTable m_nativeApi;
-    std::unordered_map<NLS::Core::Assets::AssetId, LoadedAsset> m_assets;
+    std::unordered_map<NLS::Core::AssetId, LoadedAsset> m_assets;
     std::unordered_map<ScriptInstanceHandle, Instance> m_instances;
     std::unordered_set<ScriptInstanceHandle> m_destroyed;
     std::vector<ScriptFrameContext> m_frames;

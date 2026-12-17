@@ -5,7 +5,7 @@
 #include <memory>
 #include <string_view>
 
-namespace NLS::Platform::Process
+namespace NLS::Platform
 {
 class NLS_PLATFORM_API InterprocessFileLock
 {

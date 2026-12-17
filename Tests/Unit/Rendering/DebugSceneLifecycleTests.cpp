@@ -1,0 +1,426 @@
+#include <gtest/gtest.h>
+
+#include "GameObject.h"
+#include "Components/CameraComponent.h"
+#include "Components/MeshRenderer.h"
+#include "Components/MeshFilter.h"
+#include "SceneSystem/Scene.h"
+#include "Rendering/BaseSceneRenderer.h"
+#include "Rendering/DebugSceneRenderer.h"
+#include "Rendering/Context/RenderScenePackage.h"
+#include "Rendering/GridRenderPass.h"
+#include "Rendering/RHI/Core/RHIBinding.h"
+#include "Rendering/EditorHelperLifecycle.h"
+#include "Rendering/OutlineRenderer.h"
+#include "Rendering/Resources/Material.h"
+#include "Rendering/Resources/Mesh.h"
+
+#include <fstream>
+#include <filesystem>
+#include <sstream>
+
+namespace
+{
+    class TestBindingSet final : public NLS::Render::RHIBindingSet
+    {
+    public:
+        explicit TestBindingSet(std::string debugName)
+        {
+            m_desc.debugName = std::move(debugName);
+        }
+
+        std::string_view GetDebugName() const override { return m_desc.debugName; }
+        const NLS::Render::RHIBindingSetDesc& GetDesc() const override { return m_desc; }
+
+    private:
+        NLS::Render::RHIBindingSetDesc m_desc{};
+    };
+
+    struct SceneSnapshotVisibilityHarness : NLS::Engine::BaseSceneRenderer
+    {
+        using NLS::Engine::BaseSceneRenderer::RefreshSceneBuildVisibility;
+    };
+
+}
+
+TEST(DebugSceneLifecycleTests, PersistentHelperCacheRejectsFrameSlotObjectBindings)
+{
+    using NLS::Editor::CanCacheEditorDrawCommands;
+    std::vector<NLS::Render::RecordedDrawCommandInput> commands(2u);
+    EXPECT_FALSE(CanCacheEditorDrawCommands({}));
+    EXPECT_TRUE(CanCacheEditorDrawCommands(commands));
+
+    commands.back().objectBindingSet = std::make_shared<TestBindingSet>("FrameSlotObjectBinding");
+    EXPECT_FALSE(CanCacheEditorDrawCommands(commands));
+    commands.back().objectBindingImmutable = true;
+    EXPECT_TRUE(CanCacheEditorDrawCommands(commands));
+
+    commands.front().usesObjectIndex = true;
+    EXPECT_FALSE(CanCacheEditorDrawCommands(commands));
+    commands.front().usesObjectIndex = false;
+    commands.front().objectBindingSet = std::make_shared<TestBindingSet>("AnotherFrameSlotBinding");
+    EXPECT_FALSE(CanCacheEditorDrawCommands(commands));
+}
+
+TEST(DebugSceneLifecycleTests, CountsActiveEditorHelpersForThreadedSnapshotPlanning)
+{
+    NLS::Editor::ThreadedEditorHelperState helperState;
+    helperState.gridEnabled = true;
+    helperState.sceneCameraCount = 2u;
+    helperState.sceneLightCount = 3u;
+    helperState.hasSelectedGameObject = true;
+    helperState.hasVisibleDebugDrawPrimitives = true;
+
+    EXPECT_EQ(NLS::Editor::CountThreadedEditorHelperPasses(helperState), 6u);
+}
+
+TEST(DebugSceneLifecycleTests, SkipsDisabledOrEmptyEditorHelpersForThreadedSnapshotPlanning)
+{
+    NLS::Editor::ThreadedEditorHelperState helperState;
+    helperState.gridEnabled = false;
+    helperState.sceneCameraCount = 0u;
+    helperState.sceneLightCount = 0u;
+    helperState.hasSelectedGameObject = false;
+    helperState.hasVisibleDebugDrawPrimitives = false;
+
+    EXPECT_EQ(NLS::Editor::CountThreadedEditorHelperPasses(helperState), 0u);
+}
+
+TEST(DebugSceneLifecycleTests, SkipsEditorHelpersWhosePassesAreDisabledForThreadedPlanning)
+{
+    NLS::Editor::ThreadedEditorHelperState helperState;
+    helperState.gridPassEnabled = false;
+    helperState.cameraPassEnabled = false;
+    helperState.lightPassEnabled = false;
+    helperState.gameObjectPassEnabled = false;
+    helperState.debugDrawPassEnabled = false;
+    helperState.gridEnabled = true;
+    helperState.sceneCameraCount = 2u;
+    helperState.sceneLightCount = 3u;
+    helperState.hasSelectedGameObject = true;
+    helperState.hasVisibleDebugDrawPrimitives = true;
+
+    EXPECT_EQ(NLS::Editor::CountThreadedEditorHelperPasses(helperState), 0u);
+}
+
+TEST(DebugSceneLifecycleTests, SceneVisibilityRefreshPreservesEditorHelperDrawCount)
+{
+    NLS::Render::RenderSceneBuildData snapshot;
+    snapshot.visibleHelperDrawCount = 3u;
+
+    NLS::Engine::BaseSceneRenderer::AllDrawables drawables;
+    NLS::Render::Drawable opaqueDrawable;
+    drawables.opaques.emplace_back(0.0f, opaqueDrawable);
+
+    SceneSnapshotVisibilityHarness::RefreshSceneBuildVisibility(snapshot, drawables);
+
+    EXPECT_EQ(snapshot.visibleOpaqueDrawCount, 1u);
+    EXPECT_EQ(snapshot.visibleHelperDrawCount, 3u);
+}
+
+TEST(DebugSceneLifecycleTests, CullingOverlayItemsAreBuiltFromSceneBuildDataOnlyWhenEnabled)
+{
+    NLS::Render::RenderSceneBuildData snapshot;
+    snapshot.largeSceneCullReasonSnapshot.entries.push_back({
+        0x90u,
+        7u,
+        3u,
+        5u,
+        0u,
+        10u,
+        11u,
+        false
+    });
+    snapshot.largeSceneCullReasonSnapshot.entries.push_back({
+        0x90u,
+        8u,
+        3u,
+        0u,
+        0u,
+        11u,
+        12u,
+        true
+    });
+
+    NLS::Editor::DebugSceneRenderer::CullingOverlayOptions options;
+    EXPECT_TRUE(NLS::Editor::BuildDebugSceneCullingOverlayItems(snapshot, options).empty());
+    EXPECT_FALSE(NLS::Editor::ShouldPublishDebugSceneCullReasonSnapshots(options));
+
+    options.enabled = true;
+    options.maxItems = 0u;
+    EXPECT_FALSE(NLS::Editor::ShouldPublishDebugSceneCullReasonSnapshots(options));
+
+    options.includeVisiblePrimitives = false;
+    options.maxItems = 4u;
+
+    const auto hiddenOnlyItems =
+        NLS::Editor::BuildDebugSceneCullingOverlayItems(snapshot, options);
+    ASSERT_EQ(hiddenOnlyItems.size(), 1u);
+    EXPECT_EQ(hiddenOnlyItems[0].sceneId, 0x90u);
+    EXPECT_EQ(hiddenOnlyItems[0].primitiveIndex, 7u);
+    EXPECT_EQ(hiddenOnlyItems[0].primitiveGeneration, 3u);
+    EXPECT_EQ(hiddenOnlyItems[0].reason, 5u);
+    EXPECT_FALSE(hiddenOnlyItems[0].visible);
+    EXPECT_TRUE(NLS::Editor::ShouldPublishDebugSceneCullReasonSnapshots(options));
+
+    options.includeVisiblePrimitives = true;
+    EXPECT_EQ(NLS::Editor::BuildDebugSceneCullingOverlayItems(snapshot, options).size(), 2u);
+}
+
+TEST(DebugSceneLifecycleTests, GridHelperRequiresPassDescriptorAndDebugDrawSettings)
+{
+    using NLS::Editor::GridRenderPass;
+
+    EXPECT_TRUE(GridRenderPass::ShouldIncludeInThreadedFrame(true, true, true, true));
+    EXPECT_FALSE(GridRenderPass::ShouldIncludeInThreadedFrame(false, true, true, true));
+    EXPECT_FALSE(GridRenderPass::ShouldIncludeInThreadedFrame(true, false, true, true));
+    EXPECT_FALSE(GridRenderPass::ShouldIncludeInThreadedFrame(true, true, false, true));
+    EXPECT_FALSE(GridRenderPass::ShouldIncludeInThreadedFrame(true, true, true, false));
+}
+
+TEST(DebugSceneLifecycleTests, SelectionHelpersRequireGameObjectPassAndSelectedGameObject)
+{
+    using NLS::Editor::OutlineRenderer;
+
+    NLS::Engine::GameObject actor("Selected", "Editor");
+
+    EXPECT_FALSE(OutlineRenderer::ShouldIncludeInThreadedFrame(false, &actor));
+    EXPECT_FALSE(OutlineRenderer::ShouldIncludeInThreadedFrame(true, nullptr));
+    EXPECT_TRUE(OutlineRenderer::ShouldIncludeInThreadedFrame(true, &actor));
+}
+
+TEST(DebugSceneLifecycleTests, EditorHelperDrawsDoNotReceiveLightGridPassBindings)
+{
+    auto placeholder = NLS::Engine::BaseSceneRenderer::GetPreparedPassBindingSetPlaceholder();
+    auto lightGridBindingSet = std::make_shared<TestBindingSet>("LightGridGraphicsBindingSet");
+
+    NLS::Render::RenderScenePackage package;
+    package.opaqueDrawCount = 1u;
+    package.decalDrawCount = 1u;
+    package.transparentDrawCount = 1u;
+    package.helperDrawCount = 1u;
+    package.recordedDrawCommands.resize(4u);
+    for (auto& drawCommand : package.recordedDrawCommands)
+        drawCommand.passBindingSet = placeholder;
+
+    NLS::Render::RenderPassCommandInput opaqueInput;
+    opaqueInput.kind = NLS::Render::RenderPassCommandKind::Opaque;
+    opaqueInput.recordedDrawCommands.resize(1u);
+    opaqueInput.recordedDrawCommands[0].passBindingSet = placeholder;
+
+    NLS::Render::RenderPassCommandInput decalInput;
+    decalInput.kind = NLS::Render::RenderPassCommandKind::Decal;
+    decalInput.recordedDrawCommands.resize(1u);
+    decalInput.recordedDrawCommands[0].passBindingSet = placeholder;
+
+    NLS::Render::RenderPassCommandInput transparentInput;
+    transparentInput.kind = NLS::Render::RenderPassCommandKind::Transparent;
+    transparentInput.recordedDrawCommands.resize(1u);
+    transparentInput.recordedDrawCommands[0].passBindingSet = placeholder;
+
+    NLS::Render::RenderPassCommandInput helperInput;
+    helperInput.kind = NLS::Render::RenderPassCommandKind::Helper;
+    helperInput.debugName = "EditorHelperPass";
+    helperInput.recordedDrawCommands.resize(1u);
+    helperInput.recordedDrawCommands[0].passBindingSet = placeholder;
+
+    package.passCommandInputs = {
+        std::move(opaqueInput),
+        std::move(decalInput),
+        std::move(transparentInput),
+        std::move(helperInput)
+    };
+
+    NLS::Engine::BaseSceneRenderer::ResolvePreparedScenePassBindingSetPlaceholders(
+        package,
+        lightGridBindingSet,
+        package.opaqueDrawCount + package.decalDrawCount + package.skyboxDrawCount + package.transparentDrawCount);
+
+    EXPECT_EQ(package.recordedDrawCommands[0].passBindingSet, lightGridBindingSet);
+    EXPECT_EQ(package.recordedDrawCommands[1].passBindingSet, lightGridBindingSet);
+    EXPECT_EQ(package.recordedDrawCommands[2].passBindingSet, lightGridBindingSet);
+    EXPECT_EQ(package.recordedDrawCommands[3].passBindingSet, nullptr);
+    EXPECT_EQ(package.passCommandInputs[0].recordedDrawCommands[0].passBindingSet, lightGridBindingSet);
+    EXPECT_EQ(package.passCommandInputs[1].recordedDrawCommands[0].passBindingSet, lightGridBindingSet);
+    EXPECT_EQ(package.passCommandInputs[2].recordedDrawCommands[0].passBindingSet, lightGridBindingSet);
+    EXPECT_EQ(package.passCommandInputs[3].recordedDrawCommands[0].passBindingSet, nullptr);
+}
+
+TEST(DebugSceneLifecycleTests, DeferredGBufferDrawsReceiveLightGridPassBindingPlaceholders)
+{
+    auto placeholder = NLS::Engine::BaseSceneRenderer::GetPreparedPassBindingSetPlaceholder();
+    auto lightGridBindingSet = std::make_shared<TestBindingSet>("LightGridGraphicsBindingSet");
+
+    NLS::Render::RenderScenePackage package;
+    package.opaqueDrawCount = 1u;
+    package.recordedDrawCommands.resize(2u);
+    package.recordedDrawCommands[0].passBindingSet = placeholder;
+    package.recordedDrawCommands[1].passBindingSet = placeholder;
+
+    NLS::Render::RenderPassCommandInput gbufferInput;
+    gbufferInput.kind = NLS::Render::RenderPassCommandKind::GBuffer;
+    gbufferInput.recordedDrawCommands.resize(1u);
+    gbufferInput.recordedDrawCommands[0].passBindingSet = placeholder;
+
+    NLS::Render::RenderPassCommandInput lightingInput;
+    lightingInput.kind = NLS::Render::RenderPassCommandKind::Lighting;
+    lightingInput.recordedDrawCommands.resize(1u);
+    lightingInput.recordedDrawCommands[0].passBindingSet = placeholder;
+
+    package.passCommandInputs = {
+        std::move(gbufferInput),
+        std::move(lightingInput)
+    };
+
+    NLS::Engine::BaseSceneRenderer::ResolvePreparedScenePassBindingSetPlaceholders(
+        package,
+        lightGridBindingSet,
+        package.opaqueDrawCount);
+
+    EXPECT_EQ(package.recordedDrawCommands[0].passBindingSet, lightGridBindingSet);
+    EXPECT_EQ(package.recordedDrawCommands[1].passBindingSet, nullptr);
+    EXPECT_EQ(package.passCommandInputs[0].recordedDrawCommands[0].passBindingSet, lightGridBindingSet);
+    EXPECT_EQ(package.passCommandInputs[1].recordedDrawCommands[0].passBindingSet, lightGridBindingSet);
+}
+
+TEST(DebugSceneLifecycleTests, SceneDestructionBroadcastsGameObjectDestroyedBeforeDeletingGameObjects)
+{
+    size_t destroyedCount = 0u;
+    const auto listener = NLS::Engine::GameObject::DestroyedEvent +=
+        [&destroyedCount](NLS::Engine::GameObject& actor)
+        {
+            if (actor.GetName() == "Selected")
+            {
+                ++destroyedCount;
+                EXPECT_NE(actor.GetTransform(), nullptr);
+            }
+        };
+
+    {
+        NLS::Engine::Scene scene;
+        scene.CreateGameObject("Selected");
+    }
+
+    NLS::Engine::GameObject::DestroyedEvent -= listener;
+    EXPECT_EQ(destroyedCount, 1u);
+}
+
+TEST(DebugSceneLifecycleTests, DestroyGameObjectRebuildsFastAccessAfterRemovedPointerLeavesSceneList)
+{
+    NLS::Engine::Scene scene;
+    auto& first = scene.CreateGameObject("First");
+    first.AddComponent<NLS::Engine::MeshRenderer>();
+    auto& second = scene.CreateGameObject("Second");
+    second.AddComponent<NLS::Engine::MeshRenderer>();
+
+    ASSERT_EQ(scene.GetFastAccessComponents().modelRenderers.size(), 2u);
+
+    ASSERT_TRUE(scene.DestroyGameObject(first));
+
+    const auto& fastAccess = scene.GetFastAccessComponents();
+    ASSERT_EQ(fastAccess.modelRenderers.size(), 1u);
+    ASSERT_NE(fastAccess.modelRenderers[0], nullptr);
+    EXPECT_EQ(fastAccess.modelRenderers[0]->gameobject(), &second);
+}
+
+TEST(DebugSceneLifecycleTests, FastAccessRebuildKeepsDuplicateComponentsOnSameGameObject)
+{
+    NLS::Engine::Scene scene;
+    auto& actor = scene.CreateGameObject("Renderer");
+    auto* first = actor.AddComponent<NLS::Engine::MeshRenderer>();
+    auto* second = actor.AddComponent<NLS::Engine::MeshRenderer>();
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+
+    const auto& fastAccess = scene.GetFastAccessComponents();
+    ASSERT_EQ(fastAccess.modelRenderers.size(), 2u);
+    EXPECT_EQ(fastAccess.modelRenderers[0], first);
+    EXPECT_EQ(fastAccess.modelRenderers[1], second);
+}
+
+TEST(DebugSceneLifecycleTests, DestroyGameObjectDestroysChildSubtreeOnceAndRebuildsFastAccess)
+{
+    NLS::Engine::Scene scene;
+    auto& parent = scene.CreateGameObject("Parent");
+    parent.AddComponent<NLS::Engine::MeshRenderer>();
+    auto& child = scene.CreateGameObject("Child");
+    child.AddComponent<NLS::Engine::CameraComponent>();
+    child.SetParent(parent);
+
+    ASSERT_EQ(scene.GetGameObjects().size(), 2u);
+    ASSERT_EQ(scene.GetFastAccessComponents().modelRenderers.size(), 1u);
+    ASSERT_EQ(scene.GetFastAccessComponents().cameras.size(), 1u);
+
+    size_t parentDestroyed = 0u;
+    size_t childDestroyed = 0u;
+    const auto listener = NLS::Engine::GameObject::DestroyedEvent +=
+        [&parentDestroyed, &childDestroyed](NLS::Engine::GameObject& actor)
+        {
+            if (actor.GetName() == "Parent")
+                ++parentDestroyed;
+            if (actor.GetName() == "Child")
+                ++childDestroyed;
+        };
+
+    ASSERT_TRUE(scene.DestroyGameObject(parent));
+
+    NLS::Engine::GameObject::DestroyedEvent -= listener;
+    EXPECT_EQ(parentDestroyed, 1u);
+    EXPECT_EQ(childDestroyed, 1u);
+    EXPECT_TRUE(scene.GetGameObjects().empty());
+    EXPECT_TRUE(scene.GetFastAccessComponents().modelRenderers.empty());
+    EXPECT_TRUE(scene.GetFastAccessComponents().cameras.empty());
+}
+
+TEST(DebugSceneLifecycleTests, CollectGarbagesDestroysMarkedChildSubtreeOnce)
+{
+    NLS::Engine::Scene scene;
+    auto& parent = scene.CreateGameObject("Parent");
+    auto& child = scene.CreateGameObject("Child");
+    child.SetParent(parent);
+
+    size_t parentDestroyed = 0u;
+    size_t childDestroyed = 0u;
+    const auto listener = NLS::Engine::GameObject::DestroyedEvent +=
+        [&parentDestroyed, &childDestroyed](NLS::Engine::GameObject& actor)
+        {
+            if (actor.GetName() == "Parent")
+                ++parentDestroyed;
+            if (actor.GetName() == "Child")
+                ++childDestroyed;
+        };
+
+    parent.MarkAsDestroy();
+    scene.CollectGarbages();
+
+    NLS::Engine::GameObject::DestroyedEvent -= listener;
+    EXPECT_EQ(parentDestroyed, 1u);
+    EXPECT_EQ(childDestroyed, 1u);
+    EXPECT_TRUE(scene.GetGameObjects().empty());
+}
+
+TEST(DebugSceneLifecycleTests, MeshRendererUpdateMaterialListExpandsMeshMaterialSlotsAboveLegacyByteRange)
+{
+    NLS::Engine::Scene scene;
+    auto& actor = scene.CreateGameObject("Renderer");
+    auto* meshFilter = actor.AddComponent<NLS::Engine::MeshFilter>();
+    auto* meshRenderer = actor.AddComponent<NLS::Engine::MeshRenderer>();
+    ASSERT_NE(meshFilter, nullptr);
+    ASSERT_NE(meshRenderer, nullptr);
+
+    constexpr uint32_t kHighMaterialSlot = 300u;
+    NLS::Render::Mesh mesh(
+        std::vector<NLS::Render::Vertex> {},
+        std::vector<uint32_t> {},
+        kHighMaterialSlot);
+
+    meshFilter->SetMesh(&mesh);
+    meshRenderer->UpdateMaterialList();
+    NLS::Render::Material fallbackMaterial;
+    meshRenderer->FillWithMaterial(fallbackMaterial);
+
+    const auto& resolvedMaterials = meshRenderer->GetMaterials();
+    EXPECT_EQ(
+        std::count(resolvedMaterials.begin(), resolvedMaterials.end(), &fallbackMaterial),
+        static_cast<std::ptrdiff_t>(kHighMaterialSlot + 1u));
+}

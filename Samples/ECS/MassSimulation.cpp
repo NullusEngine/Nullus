@@ -52,10 +52,10 @@ int main(int argc, char** argv)
         struct JobsLifetime
         {
             bool owned;
-            ~JobsLifetime() { if (owned) NLS::Base::Jobs::ShutdownJobSystem(); }
+            ~JobsLifetime() { if (owned) NLS::Base::ShutdownJobSystem(); }
         } jobs{!single};
-        NLS::Base::Jobs::JobSystemConfig jobConfig; jobConfig.workerCount = 4;
-        if (!single && !NLS::Base::Jobs::TryInitializeJobSystem(jobConfig)) throw std::runtime_error("JobSystem startup failed");
+        NLS::Base::JobSystemConfig jobConfig; jobConfig.workerCount = 4;
+        if (!single && !NLS::Base::TryInitializeJobSystem(jobConfig)) throw std::runtime_error("JobSystem startup failed");
         NLS::ECS::SystemTime time; time.deltaTime = 0.01;
         const auto started = std::chrono::steady_clock::now();
         for (int frame = 0; frame < 100; ++frame) { time.frameIndex = frame + 1; systems.RunPhase(NLS::ECS::SystemPhase::Update, time); }

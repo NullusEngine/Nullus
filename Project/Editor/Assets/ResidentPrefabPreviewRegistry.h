@@ -20,7 +20,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace NLS::Core::ResourceManagement
+namespace NLS::Core
 {
 class MaterialManager;
 class MeshManager;
@@ -32,7 +32,7 @@ namespace NLS::Engine
 class GameObject;
 }
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 /// Immutable handles to the runtime resources already owned by a scene.
 ///
@@ -42,12 +42,12 @@ namespace NLS::Editor::Assets
 /// exact scene resources until submission retirement.
 struct ResidentPrefabPreviewResources final
 {
-    using MeshHandle = NLS::Core::ResourceManagement::ResourceHandle<
-        NLS::Render::Resources::Mesh>;
-    using MaterialHandle = NLS::Core::ResourceManagement::ResourceHandle<
-        NLS::Render::Resources::Material>;
-    using TextureHandle = NLS::Core::ResourceManagement::ResourceHandle<
-        NLS::Render::Resources::Texture2D>;
+    using MeshHandle = NLS::Core::ResourceHandle<
+        NLS::Render::Mesh>;
+    using MaterialHandle = NLS::Core::ResourceHandle<
+        NLS::Render::Material>;
+    using TextureHandle = NLS::Core::ResourceHandle<
+        NLS::Render::Texture2D>;
 
     struct DrawItem final
     {
@@ -62,7 +62,7 @@ struct ResidentPrefabPreviewResources final
     // Scene restore can keep a ready mesh in MeshFilter without registering it
     // in MeshManager. Keep that shared owner alongside the indexed handle so
     // a resident thumbnail can reuse the exact loaded mesh without I/O.
-    std::unordered_map<size_t, std::shared_ptr<NLS::Render::Resources::Mesh>> transientMeshesByIndex;
+    std::unordered_map<size_t, std::shared_ptr<NLS::Render::Mesh>> transientMeshesByIndex;
     std::vector<MaterialHandle> materials;
     std::vector<TextureHandle> textures;
     // A scene instance can expose a ready mesh/material before its texture
@@ -104,9 +104,9 @@ struct ResidentPrefabPreviewResources final
     }
 
     [[nodiscard]] bool IsValidFor(
-        const NLS::Core::ResourceManagement::MeshManager& meshManager,
-        const NLS::Core::ResourceManagement::MaterialManager& materialManager,
-        const NLS::Core::ResourceManagement::TextureManager* textureManager) const;
+        const NLS::Core::MeshManager& meshManager,
+        const NLS::Core::MaterialManager& materialManager,
+        const NLS::Core::TextureManager* textureManager) const;
 };
 
 class ResidentPrefabPreviewRegistry final
@@ -236,7 +236,7 @@ public:
     // the render dependencies that are not already resident.
     bool RegisterImportedPrefabSnapshot(
         const std::filesystem::path& projectRoot,
-        const NLS::Core::Assets::AssetId& assetId,
+        const NLS::Core::AssetId& assetId,
         const std::string& sourceAssetPath,
         const std::string& prefabSubAssetKey,
         const std::string& artifactPath,
@@ -247,7 +247,7 @@ public:
     // snapshot above so hidden assets can finish their canonical PNG.
     bool RegisterImportedPrefabThumbnailContinuation(
         const std::filesystem::path& projectRoot,
-        const NLS::Core::Assets::AssetId& assetId,
+        const NLS::Core::AssetId& assetId,
         const std::string& sourceAssetPath,
         const std::string& prefabSubAssetKey,
         const std::string& artifactPath);
@@ -259,26 +259,26 @@ public:
             const std::filesystem::path& projectRoot) const;
     [[nodiscard]] bool HasImportedPrefabThumbnailContinuation(
         const std::filesystem::path& projectRoot,
-        const NLS::Core::Assets::AssetId& assetId,
+        const NLS::Core::AssetId& assetId,
         const std::string& sourceAssetPath) const;
     [[nodiscard]] uint64_t GetImportedPrefabThumbnailContinuationRevision(
         const std::filesystem::path& projectRoot,
-        const NLS::Core::Assets::AssetId& assetId,
+        const NLS::Core::AssetId& assetId,
         const std::string& sourceAssetPath) const;
     void CompleteImportedPrefabThumbnailContinuation(
         const std::filesystem::path& projectRoot,
-        const NLS::Core::Assets::AssetId& assetId);
+        const NLS::Core::AssetId& assetId);
 
     // Builds and registers a canonical snapshot from a PrefabArtifact, then
     // returns the scene lease that keeps it resident until scene unload.
     [[nodiscard]] std::optional<Lease> RegisterPrefabSnapshotForScene(
         const std::filesystem::path& projectRoot,
-        const NLS::Core::Assets::AssetId& assetId,
+        const NLS::Core::AssetId& assetId,
         const std::string& sourceAssetPath,
         const std::string& subAssetKey,
         const std::string& artifactPath,
         const std::string& runtimeCacheIdentity,
-        const NLS::Engine::Assets::PrefabArtifact& prefab,
+        const NLS::Engine::PrefabArtifact& prefab,
         const std::vector<ImportedPrefabRendererDependencyTemplate>* dependencyTemplates = nullptr);
 
     // Ensures a scene-owned snapshot exists before attaching resources from a
@@ -289,19 +289,19 @@ public:
     // the prepared prefab cache.
     [[nodiscard]] std::optional<Lease> EnsureLivePrefabSnapshotForScene(
         const std::filesystem::path& projectRoot,
-        const NLS::Core::Assets::AssetId& assetId,
+        const NLS::Core::AssetId& assetId,
         const std::string& sourceAssetPath,
         const std::string& subAssetKey,
         const std::string& artifactPath,
         const std::string& runtimeCacheIdentity,
-        const NLS::Engine::Assets::PrefabArtifact& prefab,
+        const NLS::Engine::PrefabArtifact& prefab,
         const std::unordered_map<
             const NLS::Engine::GameObject*,
-            NLS::Engine::Serialize::ObjectId>& sourceByInstanceObject,
-        NLS::Core::ResourceManagement::MeshManager& meshManager,
-        NLS::Core::ResourceManagement::MaterialManager& materialManager,
-        NLS::Core::ResourceManagement::TextureManager* textureManager,
-        NLS::Core::ResourceManagement::ResourceLifetimeRegistry& resourceLifetimeRegistry);
+            NLS::Engine::ObjectId>& sourceByInstanceObject,
+        NLS::Core::MeshManager& meshManager,
+        NLS::Core::MaterialManager& materialManager,
+        NLS::Core::TextureManager* textureManager,
+        NLS::Core::ResourceLifetimeRegistry& resourceLifetimeRegistry);
 
     [[nodiscard]] std::optional<Lease> Acquire(
         const std::string& runtimeCacheIdentity,
@@ -314,25 +314,25 @@ public:
     // resolving dependencies it publishes a progressively complete snapshot;
     // later probes rebuild it from the retained canonical source snapshot.
     bool AttachRegisteredResourcesForPrefab(
-        const NLS::Core::Assets::AssetId& assetId,
-        const NLS::Engine::Assets::PrefabArtifact& prefab,
-        NLS::Core::ResourceManagement::MeshManager& meshManager,
-        NLS::Core::ResourceManagement::MaterialManager& materialManager,
-        NLS::Core::ResourceManagement::TextureManager* textureManager,
-        NLS::Core::ResourceManagement::ResourceLifetimeRegistry& resourceLifetimeRegistry);
+        const NLS::Core::AssetId& assetId,
+        const NLS::Engine::PrefabArtifact& prefab,
+        NLS::Core::MeshManager& meshManager,
+        NLS::Core::MaterialManager& materialManager,
+        NLS::Core::TextureManager* textureManager,
+        NLS::Core::ResourceLifetimeRegistry& resourceLifetimeRegistry);
 
     // Publishes handles from the live instance immediately after prefab
     // instantiation. This is a no-I/O probe: it never starts an artifact load
     // and does not wait for unrelated scene renderer tasks.
     bool AttachRegisteredResourcesForLivePrefab(
-        const NLS::Core::Assets::AssetId& assetId,
+        const NLS::Core::AssetId& assetId,
         const std::unordered_map<
             const NLS::Engine::GameObject*,
-            NLS::Engine::Serialize::ObjectId>& sourceByInstanceObject,
-        NLS::Core::ResourceManagement::MeshManager& meshManager,
-        NLS::Core::ResourceManagement::MaterialManager& materialManager,
-        NLS::Core::ResourceManagement::TextureManager* textureManager,
-        NLS::Core::ResourceManagement::ResourceLifetimeRegistry& resourceLifetimeRegistry,
+            NLS::Engine::ObjectId>& sourceByInstanceObject,
+        NLS::Core::MeshManager& meshManager,
+        NLS::Core::MaterialManager& materialManager,
+        NLS::Core::TextureManager* textureManager,
+        NLS::Core::ResourceLifetimeRegistry& resourceLifetimeRegistry,
         bool* completeLiveCandidate = nullptr);
     [[nodiscard]] bool HasSnapshotForRuntimeCacheIdentity(
         const std::string& runtimeCacheIdentity) const;
@@ -405,14 +405,14 @@ private:
         const std::string& freshnessFingerprint);
     static std::string MakeImportedThumbnailContinuationKey(
         const std::filesystem::path& projectRoot,
-        const NLS::Core::Assets::AssetId& assetId);
+        const NLS::Core::AssetId& assetId);
     std::string ResolveKeyLocked(const std::string& identity, const std::string& freshnessFingerprint) const;
     [[nodiscard]] bool CanSkipPrefabResourceFallback(
-        const NLS::Core::Assets::AssetId& assetId,
+        const NLS::Core::AssetId& assetId,
         const std::string& lookupIdentity,
-        const NLS::Core::ResourceManagement::MeshManager& meshManager,
-        const NLS::Core::ResourceManagement::MaterialManager& materialManager,
-        const NLS::Core::ResourceManagement::TextureManager* textureManager) const;
+        const NLS::Core::MeshManager& meshManager,
+        const NLS::Core::MaterialManager& materialManager,
+        const NLS::Core::TextureManager* textureManager) const;
     void RemoveAliasesForKeyLocked(const std::string& key);
     void ReleaseLease(const std::string& key, bool sceneLease);
     std::shared_ptr<const std::vector<uint8_t>> TakePreparedMeshPayload(

@@ -5,7 +5,7 @@
 #include <vector>
 #include <VFX/Authoring/VfxAuthoring.h>
 
-namespace NLS::Editor::VFXTools
+namespace NLS::Editor
 {
 // Process-wide copy buffer shared by every Particle Editor document. The
 // payload is the editor-data JSON of the source system plus the selected ids,
@@ -16,8 +16,8 @@ class VfxClipboard final
 public:
     static VfxClipboard& Get();
 
-    void CopyModules(const VFX::Authoring::System& source,const std::vector<std::string>& moduleIds);
-    void CopyEmitters(const VFX::Authoring::System& source,const std::vector<std::string>& emitterIds);
+    void CopyModules(const NLS::VFX::System& source,const std::vector<std::string>& moduleIds);
+    void CopyEmitters(const NLS::VFX::System& source,const std::vector<std::string>& emitterIds);
     void Clear();
 
     [[nodiscard]] bool Empty() const { return m_systemJson.empty(); }
@@ -29,11 +29,11 @@ public:
 
     // Appends copies of the selected modules to the destination stack. Ids and
     // embedded dynamic-input graphs are regenerated. Returns the new ids.
-    bool PasteModules(VFX::Authoring::System& target,std::string_view emitterId,
+    bool PasteModules(NLS::VFX::System& target,std::string_view emitterId,
         std::string_view stackId,std::vector<std::string>& newIds,std::string& error);
     // Appends copies of the selected emitters with regenerated emitter, stack,
     // module and graph ids. Positions are offset so they stay visible.
-    bool PasteEmitters(VFX::Authoring::System& target,std::vector<std::string>& newIds,std::string& error);
+    bool PasteEmitters(NLS::VFX::System& target,std::vector<std::string>& newIds,std::string& error);
 
 private:
     std::string m_systemJson;

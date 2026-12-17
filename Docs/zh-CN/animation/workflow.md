@@ -47,7 +47,7 @@ GPU 测试提供 DX12
 `AnimationSample.scene` 可直接用于 Player；图的初始 Speed 为 1，
 Preview Parameters 可调整 Speed、IsGrounded、UpperBodyWeight 或发送 Jump Trigger。
 
-复现步骤、GPU/打包检查和交互验收要求见[动画验证](validation.md)。
+动画测试统一放在 `NullusUnitTests` 与 `NullusGpuTests`，用 `--gtest_filter="Animation*.*"` 聚焦。编译通过或后端打包不代表在所有设备与渲染路径上通过验证。
 
 首版使用四骨骼影响与浮点 TRS，串行求值。动态包围盒目前使用 CPU 参考变形计算，
 蒙皮几何与 palette 的 GPU 数据独立保留到提交完成。多角色预算、压缩、

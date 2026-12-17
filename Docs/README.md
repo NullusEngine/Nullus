@@ -18,15 +18,14 @@ This is the source of the Nullus handbook. The published GitHub Wiki is generate
 | [大场景与资源管理](zh-CN/large-scenes/visibility-occlusion.md) | 可见性、遮挡剔除、LOD/HLOD 与驻留 |
 | [游戏逻辑与脚本](zh-CN/scripting/overview.md) | C#、Lua、API 参考与调试 |
 | [用户界面](zh-CN/ui/overview.md) | UI 运行时、文档格式与 UI Designer |
-| [动画与角色](zh-CN/animation/workflow.md) | 导入、Workbench、Animator、GPU 蒙皮与验证 |
-| [物理与交互](zh-CN/physics/roadmap.md) | 2D/3D 刚体、凹多边形与 Chain、形状查询、复合 Shape 资源、离线烘焙、插值与能力边界 |
-| [音频、特效与媒体](zh-CN/audio-vfx/particles.md) | 粒子制作、CPU/GPU 播放与媒体状态 |
-| [AI 与联网](zh-CN/ai-networking/roadmap.md) | AI 与联网现状及规划 |
+| [动画与角色](zh-CN/animation/workflow.md) | 导入、Workbench、Animator 与 GPU 蒙皮 |
+| [物理与交互](zh-CN/physics/overview.md) | 2D/3D 刚体、关节与角色、单向平台、碰撞事件与查询、Composite/分块碰撞、Shape 资源与烘焙 |
+| [音频、特效与媒体](zh-CN/audio-vfx/particles.md) | 粒子制作与 CPU/GPU 播放 |
 | [平台、构建与发布](zh-CN/platform-build/packaging.md) | 平台矩阵、Build Profile、Cook 与 Player 打包 |
 | [扩展与引擎架构](zh-CN/architecture/modules.md) | 模块、反射、序列化、任务系统、编辑器扩展与插件 |
 | [调试、性能与质量](zh-CN/quality/debugging.md) | 调试、测试、性能分析与抓帧 |
 | [参考手册](zh-CN/reference/layout-cli.md) | 目录结构、命令行与构建选项 |
-| [示例与发展路线](zh-CN/roadmap/minimal-example.md) | 最小完整示例、功能状态矩阵与阶段依赖 |
+| [示例与功能状态](zh-CN/roadmap/minimal-example.md) | 最小完整示例与功能状态矩阵 |
 
 ## English
 
@@ -42,15 +41,14 @@ This is the source of the Nullus handbook. The published GitHub Wiki is generate
 | [Large Scenes and Resource Management](en/large-scenes/visibility-occlusion.md) | Visibility, occlusion, LOD/HLOD, residency |
 | [Gameplay and Scripting](en/scripting/overview.md) | C#, Lua, API reference, and debugging |
 | [User Interface](en/ui/overview.md) | UI runtime, document format, and UI Designer |
-| [Animation and Characters](en/animation/workflow.md) | Import, Workbench, Animator, GPU skinning, and validation |
-| [Physics and Interaction](en/physics/roadmap.md) | 2D/3D bodies, concave polygons and chains, shape queries, compound Shape assets, offline cooking, interpolation, and limits |
-| [Audio, Visual Effects, and Media](en/audio-vfx/particles.md) | Particle authoring, CPU/GPU playback, and media status |
-| [AI and Networking](en/ai-networking/roadmap.md) | AI and networking status and plans |
+| [Animation and Characters](en/animation/workflow.md) | Import, Workbench, Animator, and GPU skinning |
+| [Physics and Interaction](en/physics/overview.md) | 2D/3D bodies, joints and characters, one-way surfaces, collision events/queries, Composite/chunk collision, Shape assets and cooking |
+| [Audio, Visual Effects, and Media](en/audio-vfx/particles.md) | Particle authoring and CPU/GPU playback |
 | [Platforms, Builds, and Releases](en/platform-build/packaging.md) | Platform matrix, Build Profiles, cooking, and Player packaging |
 | [Extending the Engine](en/architecture/modules.md) | Modules, reflection, serialization, jobs, editor extensions, and plugins |
 | [Debugging, Performance, and Quality](en/quality/debugging.md) | Debugging, testing, profiling, and captures |
 | [Reference](en/reference/layout-cli.md) | Layout, command line, and build options |
-| [Examples and Roadmap](en/roadmap/minimal-example.md) | Minimal complete example, feature matrix, and dependencies |
+| [Examples and Feature Status](en/roadmap/minimal-example.md) | Minimal complete example and feature status matrix |
 
 ## Structure
 
@@ -60,11 +58,10 @@ This is the source of the Nullus handbook. The published GitHub Wiki is generate
 | `zh-CN/` | Chinese source pages |
 | `en/` | English source pages |
 | `Screenshots/` | Images shared by both languages |
-| `REVIEW_PATTERNS.md` | Internal checklist for reviewing larger engine changes |
 
 Every page under `zh-CN/` and `en/` must be declared in `nav.json`, and a page's first heading must match the manifest title. The checker enforces both.
 
-The public handbook consists of this index, `nav.json`, the declared bilingual pages, and shared screenshots. Local planning/design notes under `Plans/` and `Design/` are private working material: do not include them in public documentation commits or link to them from published pages.
+The public handbook consists of this index, `nav.json`, the declared bilingual pages, and shared screenshots. `Plans/`, `Reports/`, and `Design/` are local working material (plans, acceptance records, benchmarks, and design sheets). They are ignored by git, stay on the author's machine, and must not be included in public documentation commits or linked from published pages.
 
 ## Tooling
 
@@ -76,6 +73,10 @@ python Tools/Docs/nullus_docs.py export --out out --prune
 python Tools/Docs/nullus_docs.py diff           # show what a wiki sync would change
 python Tools/Docs/nullus_docs.py publish        # export into a wiki clone and push
 ```
+
+`--dotnet` identifies the SDK executable. The verifier launches it through
+`Tools/RunRepositoryDotnet.cmd` or `Tools/RunRepositoryDotnet.sh` so the SDK
+uses the repository's isolated CLI and temporary state.
 
 `Docs/` is the single source of truth. The wiki is generated, never edited by hand, and the exporter only deletes files it generated previously, tracked through `nullus-docs-manifest.json` in the wiki repository.
 

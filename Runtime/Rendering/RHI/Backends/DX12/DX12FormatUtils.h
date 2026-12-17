@@ -8,7 +8,7 @@
 #include <dxgiformat.h>
 #endif
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
 #if defined(_WIN32)
     NLS_RENDER_API DXGI_FORMAT ToDXGIFormat(

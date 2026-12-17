@@ -29,6 +29,30 @@
 
 超过预算时按优先级与使用时间淘汰，而不是直接失败。淘汰需要尊重帧回收钉子：被当前帧引用的资源不能被回收。
 
+### 缓存淘汰预算（缓存层）
+
+驻留预算决定"哪些资源该在内存里"；缓存淘汰预算决定"缓存里哪些可以离开"。两者是不同层，不要混用。
+
+缓存淘汰由 `ResourceCacheTrimBudget`（`Runtime/Rendering/ResourceManagement/ResourceCacheBudget.h`）描述，Editor 与独立 Runtime 共用同一入口 `TrimRegisteredResourceCaches`：
+
+| 字段 | 含义 |
+| --- | --- |
+| `maxCandidatesPerSlice` | 一次切片最多处理的候选数（默认 8） |
+| `maxBytesPerSlice` | 一次切片的字节上限（默认 64 MB） |
+| `frameInterval` | 两次切片的最小帧间隔（Runtime 默认 30） |
+
+切片是共享预算：多个管理器按顺序消耗同一份名额与字节；被跳过（仍被租约或 pin 持有）的候选同样计入消耗，避免每帧重复扫描同一集合。未注册的管理器不参与，也不会让调度器空转。
+
+独立 Runtime 可从工程文件调整（见 `Game::Core::Game` 构造）：
+
+| 键 | 默认 | 含义 |
+| --- | --- | --- |
+| `resource_cache_trim_candidates` | 8 | 每切片候选数 |
+| `resource_cache_trim_bytes_mb` | 64 | 每切片字节上限（MB） |
+| `resource_cache_trim_frame_interval` | 30 | 切片间隔（帧） |
+
+超过预算时按优先级与使用时间淘汰，而不是直接失败。淘汰需要尊重帧回收钉子：被当前帧引用的资源不能被回收。
+
 ## 帧回收钉子
 
 渲染是多线程的，资源在 CPU 侧不再被引用并不代表 GPU 已经用完。驻留系统保留帧回收钉子，与帧资源环和 GPU 围栏配合，确保回收发生在真正的安全点。

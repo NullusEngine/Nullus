@@ -11,42 +11,42 @@
 
 namespace
 {
-	NLS::Render::RHI::ShaderStageMask ToShaderStageMask(const NLS::Render::ShaderCompiler::ShaderStage stage)
+	NLS::Render::ShaderStageMask ToShaderStageMask(const NLS::Render::ShaderCompilationStage stage)
 	{
 		switch (stage)
 		{
-		case NLS::Render::ShaderCompiler::ShaderStage::Vertex: return NLS::Render::RHI::ShaderStageMask::Vertex;
-		case NLS::Render::ShaderCompiler::ShaderStage::Compute: return NLS::Render::RHI::ShaderStageMask::Compute;
-		case NLS::Render::ShaderCompiler::ShaderStage::Pixel:
+		case NLS::Render::ShaderCompilationStage::Vertex: return NLS::Render::ShaderStageMask::Vertex;
+		case NLS::Render::ShaderCompilationStage::Compute: return NLS::Render::ShaderStageMask::Compute;
+		case NLS::Render::ShaderCompilationStage::Pixel:
 		default:
-			return NLS::Render::RHI::ShaderStageMask::Fragment;
+			return NLS::Render::ShaderStageMask::Fragment;
 		}
 	}
 
-	NLS::Render::RHI::BindingType ToBindingType(const NLS::Render::Resources::ShaderResourceKind kind)
+	NLS::Render::BindingType ToBindingType(const NLS::Render::ShaderResourceKind kind)
 	{
 		switch (kind)
 		{
-		case NLS::Render::Resources::ShaderResourceKind::UniformBuffer: return NLS::Render::RHI::BindingType::UniformBuffer;
-		case NLS::Render::Resources::ShaderResourceKind::StructuredBuffer: return NLS::Render::RHI::BindingType::StructuredBuffer;
-		case NLS::Render::Resources::ShaderResourceKind::StorageBuffer: return NLS::Render::RHI::BindingType::StorageBuffer;
-        case NLS::Render::Resources::ShaderResourceKind::StorageTexture: return NLS::Render::RHI::BindingType::RWTexture;
-		case NLS::Render::Resources::ShaderResourceKind::SampledTexture: return NLS::Render::RHI::BindingType::Texture;
-		case NLS::Render::Resources::ShaderResourceKind::Sampler:
+		case NLS::Render::ShaderResourceKind::UniformBuffer: return NLS::Render::BindingType::UniformBuffer;
+		case NLS::Render::ShaderResourceKind::StructuredBuffer: return NLS::Render::BindingType::StructuredBuffer;
+		case NLS::Render::ShaderResourceKind::StorageBuffer: return NLS::Render::BindingType::StorageBuffer;
+        case NLS::Render::ShaderResourceKind::StorageTexture: return NLS::Render::BindingType::RWTexture;
+		case NLS::Render::ShaderResourceKind::SampledTexture: return NLS::Render::BindingType::Texture;
+		case NLS::Render::ShaderResourceKind::Sampler:
 		default:
-			return NLS::Render::RHI::BindingType::Sampler;
+			return NLS::Render::BindingType::Sampler;
 		}
 	}
 
 	void UpsertBindingLayoutEntry(
-		NLS::Render::RHI::RHIBindingLayoutDesc& layoutDesc,
+		NLS::Render::RHIBindingLayoutDesc& layoutDesc,
 		const std::string& name,
-		const NLS::Render::RHI::BindingType bindingType,
+		const NLS::Render::BindingType bindingType,
 		const uint32_t setIndex,
 		const uint32_t registerSpace,
 		const uint32_t bindingIndex,
 		const uint32_t count,
-		const NLS::Render::RHI::ShaderStageMask stageMask,
+		const NLS::Render::ShaderStageMask stageMask,
 		const uint32_t elementStride = 0u)
 	{
 		// Vulkan requires binding numbers to be unique within a descriptor set.
@@ -55,7 +55,7 @@ namespace
 		auto existingEntry = std::find_if(
 			layoutDesc.entries.begin(),
 			layoutDesc.entries.end(),
-			[setIndex, registerSpace, bindingIndex, bindingType](const NLS::Render::RHI::RHIBindingLayoutEntry& entry)
+			[setIndex, registerSpace, bindingIndex, bindingType](const NLS::Render::RHIBindingLayoutEntry& entry)
 			{
 				return entry.set == setIndex &&
 					entry.registerSpace == registerSpace &&
@@ -67,7 +67,7 @@ namespace
 		{
 			existingEntry->count = std::max(existingEntry->count, count);
 			existingEntry->elementStride = std::max(existingEntry->elementStride, elementStride);
-			existingEntry->stageMask = static_cast<NLS::Render::RHI::ShaderStageMask>(
+			existingEntry->stageMask = static_cast<NLS::Render::ShaderStageMask>(
 				static_cast<uint32_t>(existingEntry->stageMask) | static_cast<uint32_t>(stageMask));
 			return;
 		}
@@ -85,11 +85,11 @@ namespace
 	}
 
 	uint32_t ResolveResourceElementStride(
-		const NLS::Render::RHI::BindingType bindingType,
+		const NLS::Render::BindingType bindingType,
 		const uint32_t reflectedByteSize)
 	{
-		if (bindingType != NLS::Render::RHI::BindingType::StructuredBuffer &&
-			bindingType != NLS::Render::RHI::BindingType::StorageBuffer)
+		if (bindingType != NLS::Render::BindingType::StructuredBuffer &&
+			bindingType != NLS::Render::BindingType::StorageBuffer)
 		{
 			return 0u;
 		}
@@ -105,73 +105,73 @@ namespace
 	}
 
 	void AddValidationError(
-		NLS::Render::Resources::ShaderBindingValidationResult& result,
+		NLS::Render::ShaderBindingValidationResult& result,
 		std::string message)
 	{
 		result.diagnostics.push_back({
-			NLS::Render::Resources::ShaderBindingValidationSeverity::Error,
+			NLS::Render::ShaderBindingValidationSeverity::Error,
 			std::move(message)
 		});
 	}
 
-	NLS::Render::Resources::ShaderParameterGroupKind ToShaderParameterGroupKind(const uint32_t registerSpace)
+	NLS::Render::ShaderParameterGroupKind ToShaderParameterGroupKind(const uint32_t registerSpace)
 	{
 		switch (registerSpace)
 		{
-		case NLS::Render::RHI::BindingPointMap::kFrameBindingSpace:
-			return NLS::Render::Resources::ShaderParameterGroupKind::Frame;
-		case NLS::Render::RHI::BindingPointMap::kMaterialBindingSpace:
-			return NLS::Render::Resources::ShaderParameterGroupKind::Material;
-		case NLS::Render::RHI::BindingPointMap::kObjectBindingSpace:
-			return NLS::Render::Resources::ShaderParameterGroupKind::Object;
-		case NLS::Render::RHI::BindingPointMap::kPassBindingSpace:
+		case NLS::Render::BindingPointMap::kFrameBindingSpace:
+			return NLS::Render::ShaderParameterGroupKind::Frame;
+		case NLS::Render::BindingPointMap::kMaterialBindingSpace:
+			return NLS::Render::ShaderParameterGroupKind::Material;
+		case NLS::Render::BindingPointMap::kObjectBindingSpace:
+			return NLS::Render::ShaderParameterGroupKind::Object;
+		case NLS::Render::BindingPointMap::kPassBindingSpace:
 		default:
-			return NLS::Render::Resources::ShaderParameterGroupKind::Pass;
+			return NLS::Render::ShaderParameterGroupKind::Pass;
 		}
 	}
 
-	uint32_t GetShaderParameterGroupRegisterSpace(const NLS::Render::Resources::ShaderParameterGroupKind groupKind)
+	uint32_t GetShaderParameterGroupRegisterSpace(const NLS::Render::ShaderParameterGroupKind groupKind)
 	{
 		switch (groupKind)
 		{
-		case NLS::Render::Resources::ShaderParameterGroupKind::Frame:
-			return NLS::Render::RHI::BindingPointMap::kFrameBindingSpace;
-		case NLS::Render::Resources::ShaderParameterGroupKind::Material:
-			return NLS::Render::RHI::BindingPointMap::kMaterialBindingSpace;
-		case NLS::Render::Resources::ShaderParameterGroupKind::Object:
-			return NLS::Render::RHI::BindingPointMap::kObjectBindingSpace;
-		case NLS::Render::Resources::ShaderParameterGroupKind::Pass:
+		case NLS::Render::ShaderParameterGroupKind::Frame:
+			return NLS::Render::BindingPointMap::kFrameBindingSpace;
+		case NLS::Render::ShaderParameterGroupKind::Material:
+			return NLS::Render::BindingPointMap::kMaterialBindingSpace;
+		case NLS::Render::ShaderParameterGroupKind::Object:
+			return NLS::Render::BindingPointMap::kObjectBindingSpace;
+		case NLS::Render::ShaderParameterGroupKind::Pass:
 		default:
-			return NLS::Render::RHI::BindingPointMap::kPassBindingSpace;
+			return NLS::Render::BindingPointMap::kPassBindingSpace;
 		}
 	}
 
-	const char* GetShaderParameterGroupName(const NLS::Render::Resources::ShaderParameterGroupKind groupKind)
+	const char* GetShaderParameterGroupName(const NLS::Render::ShaderParameterGroupKind groupKind)
 	{
 		switch (groupKind)
 		{
-		case NLS::Render::Resources::ShaderParameterGroupKind::Frame: return "Frame";
-		case NLS::Render::Resources::ShaderParameterGroupKind::Material: return "Material";
-		case NLS::Render::Resources::ShaderParameterGroupKind::Object: return "Object";
-		case NLS::Render::Resources::ShaderParameterGroupKind::Pass:
+		case NLS::Render::ShaderParameterGroupKind::Frame: return "Frame";
+		case NLS::Render::ShaderParameterGroupKind::Material: return "Material";
+		case NLS::Render::ShaderParameterGroupKind::Object: return "Object";
+		case NLS::Render::ShaderParameterGroupKind::Pass:
 		default:
 			return "Pass";
 		}
 	}
 
-	NLS::Render::Resources::ShaderParameterBindingContract MakeShaderParameterBindingContract(
+	NLS::Render::ShaderParameterBindingContract MakeShaderParameterBindingContract(
 		const std::string& name,
-		const NLS::Render::RHI::BindingType bindingType,
+		const NLS::Render::BindingType bindingType,
 		const uint32_t registerSpace,
 		const uint32_t bindingIndex,
 		const uint32_t count,
-		const NLS::Render::RHI::ShaderStageMask stageMask,
+		const NLS::Render::ShaderStageMask stageMask,
 		const uint32_t elementStride = 0u)
 	{
 		return {
 			name,
 			bindingType,
-			NLS::Render::RHI::BindingPointMap::GetDescriptorSetIndex(registerSpace),
+			NLS::Render::BindingPointMap::GetDescriptorSetIndex(registerSpace),
 			registerSpace,
 			bindingIndex,
 			count,
@@ -182,16 +182,16 @@ namespace
 	}
 
 	bool IsRendererOwnedObjectIndexConstantBuffer(
-		const NLS::Render::Resources::ShaderConstantBufferDesc& constantBuffer)
+		const NLS::Render::ShaderConstantBufferDesc& constantBuffer)
 	{
 		return constantBuffer.name == "ObjectIndexConstants" &&
-			constantBuffer.bindingSpace == NLS::Render::RHI::BindingPointMap::kObjectBindingSpace &&
+			constantBuffer.bindingSpace == NLS::Render::BindingPointMap::kObjectBindingSpace &&
 			constantBuffer.bindingIndex == 1u &&
-			constantBuffer.byteSize == sizeof(NLS::Render::Data::ObjectDrawConstants);
+			constantBuffer.byteSize == sizeof(NLS::Render::ObjectDrawConstants);
 	}
 }
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	ShaderBindingValidationResult ValidateShaderBindingReflection(
 		const ShaderReflection& reflection)
@@ -200,13 +200,13 @@ namespace NLS::Render::Resources
 		struct SeenBinding
 		{
 			std::string name;
-			RHI::BindingType type = RHI::BindingType::UniformBuffer;
+			BindingType type = BindingType::UniformBuffer;
 		};
-		std::map<std::tuple<uint32_t, uint32_t, uint32_t, RHI::BindingType>, SeenBinding> seenBindings;
+		std::map<std::tuple<uint32_t, uint32_t, uint32_t, BindingType>, SeenBinding> seenBindings;
 
 		auto validateBinding = [&result, &seenBindings](
 			const std::string& name,
-			const RHI::BindingType bindingType,
+			const BindingType bindingType,
 			const uint32_t registerSpace,
 			const uint32_t bindingIndex,
 			const int32_t arraySize)
@@ -228,7 +228,7 @@ namespace NLS::Render::Resources
 					BindingCoordinate(registerSpace, bindingIndex) + ".");
 			}
 
-			const uint32_t setIndex = RHI::BindingPointMap::GetDescriptorSetIndex(registerSpace);
+			const uint32_t setIndex = BindingPointMap::GetDescriptorSetIndex(registerSpace);
 			const auto key = std::make_tuple(setIndex, registerSpace, bindingIndex, bindingType);
 			if (const auto found = seenBindings.find(key); found != seenBindings.end())
 			{
@@ -260,7 +260,7 @@ namespace NLS::Render::Resources
 
 			validateBinding(
 				constantBuffer.name,
-				RHI::BindingType::UniformBuffer,
+				BindingType::UniformBuffer,
 				constantBuffer.bindingSpace,
 				constantBuffer.bindingIndex,
 				1);
@@ -282,7 +282,7 @@ namespace NLS::Render::Resources
 		return result;
 	}
 
-	std::vector<RHI::RHIBindingLayoutDesc> BuildExplicitBindingLayoutDescsBySet(
+	std::vector<RHIBindingLayoutDesc> BuildExplicitBindingLayoutDescsBySet(
 		const ShaderReflection& reflection,
 		std::string_view debugNamePrefix)
 	{
@@ -297,7 +297,7 @@ namespace NLS::Render::Resources
 			if (IsRendererOwnedObjectIndexConstantBuffer(constantBuffer))
 				continue;
 
-			maxSetIndex = std::max(maxSetIndex, RHI::BindingPointMap::GetDescriptorSetIndex(constantBuffer.bindingSpace));
+			maxSetIndex = std::max(maxSetIndex, BindingPointMap::GetDescriptorSetIndex(constantBuffer.bindingSpace));
 			hasAnyBinding = true;
 		}
 
@@ -306,14 +306,14 @@ namespace NLS::Render::Resources
 			if (property.kind == ShaderResourceKind::Value)
 				continue;
 
-			maxSetIndex = std::max(maxSetIndex, RHI::BindingPointMap::GetDescriptorSetIndex(property.bindingSpace));
+			maxSetIndex = std::max(maxSetIndex, BindingPointMap::GetDescriptorSetIndex(property.bindingSpace));
 			hasAnyBinding = true;
 		}
 
 		if (!hasAnyBinding)
 			return {};
 
-		std::vector<RHI::RHIBindingLayoutDesc> layoutDescs(maxSetIndex + 1u);
+		std::vector<RHIBindingLayoutDesc> layoutDescs(maxSetIndex + 1u);
 		for (uint32_t setIndex = 0u; setIndex < layoutDescs.size(); ++setIndex)
 		{
 			layoutDescs[setIndex].debugName = debugNamePrefix.empty()
@@ -326,11 +326,11 @@ namespace NLS::Render::Resources
 			if (IsRendererOwnedObjectIndexConstantBuffer(constantBuffer))
 				continue;
 
-			const uint32_t setIndex = RHI::BindingPointMap::GetDescriptorSetIndex(constantBuffer.bindingSpace);
+			const uint32_t setIndex = BindingPointMap::GetDescriptorSetIndex(constantBuffer.bindingSpace);
 			UpsertBindingLayoutEntry(
 				layoutDescs[setIndex],
 				constantBuffer.name,
-				RHI::BindingType::UniformBuffer,
+				BindingType::UniformBuffer,
 				setIndex,
 				constantBuffer.bindingSpace,
 				constantBuffer.bindingIndex,
@@ -344,7 +344,7 @@ namespace NLS::Render::Resources
 			if (property.kind == ShaderResourceKind::Value)
 				continue;
 
-			const uint32_t setIndex = RHI::BindingPointMap::GetDescriptorSetIndex(property.bindingSpace);
+			const uint32_t setIndex = BindingPointMap::GetDescriptorSetIndex(property.bindingSpace);
 			const auto bindingType = ToBindingType(property.kind);
 			UpsertBindingLayoutEntry(
 				layoutDescs[setIndex],
@@ -377,7 +377,7 @@ namespace NLS::Render::Resources
 			ShaderParameterGroupKind::Pass })
 		{
 			const uint32_t registerSpace = GetShaderParameterGroupRegisterSpace(groupKind);
-			const uint32_t descriptorSet = RHI::BindingPointMap::GetDescriptorSetIndex(registerSpace);
+			const uint32_t descriptorSet = BindingPointMap::GetDescriptorSetIndex(registerSpace);
 			groups.push_back({
 				debugNamePrefix.empty()
 					? std::string(GetShaderParameterGroupName(groupKind)) + "ShaderParameters"
@@ -410,7 +410,7 @@ namespace NLS::Render::Resources
 			auto& group = findGroup(ToShaderParameterGroupKind(constantBuffer.bindingSpace));
 			group.parameters.push_back(MakeShaderParameterBindingContract(
 				constantBuffer.name,
-				RHI::BindingType::UniformBuffer,
+				BindingType::UniformBuffer,
 				constantBuffer.bindingSpace,
 				constantBuffer.bindingIndex,
 				1u,

@@ -1,6 +1,7 @@
 #include "Rendering/Assets/SceneImportPipeline.h"
 
 #include "Assets/AssetMeta.h"
+#include "Rendering/Assets/HlodProxySchema.h"
 #include "Rendering/Resources/Mesh.h"
 #include "Rendering/Resources/Parsers/EModelParserFlags.h"
 #include "Rendering/Resources/Parsers/IModelParser.h"
@@ -14,6 +15,8 @@
 #include <limits>
 #include <memory>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace
@@ -59,7 +62,26 @@ uint32_t ReadLittleEndianU32(const std::vector<uint8_t>& bytes, const size_t off
         (static_cast<uint32_t>(bytes[offset + 3u]) << 24u);
 }
 
-std::string StableSceneKey(const NLS::Render::Assets::ImportedScene& scene)
+template<typename Record>
+void ReadGltfIdentity(const ImportedSceneJson& source, Record& record)
+{
+    if (const auto extras = source.find("extras"); extras != source.end() && extras->is_object())
+    {
+        const auto id = extras->find("nullusId");
+        if (id != extras->end() && id->is_string())
+            record.sourceIdentity = id->template get<std::string>();
+    }
+    auto semantic = source;
+    semantic.erase("name");
+    semantic.erase("extras");
+    // A child's position in the file is not part of its parent's identity.
+    semantic.erase("children");
+    const auto canonical = semantic.dump();
+    record.fingerprint = NLS::Core::BuildArtifactStorageFileName(
+        reinterpret_cast<const uint8_t*>(canonical.data()), canonical.size());
+}
+
+std::string StableSceneKey(const NLS::Render::ImportedScene& scene)
 {
     if (!scene.sceneKey.empty())
         return scene.sceneKey;
@@ -139,12 +161,12 @@ std::vector<double> ReadNumberArray(
     return values.empty() ? std::move(fallback) : values;
 }
 
-NLS::Render::Assets::ImportedSceneTextureSampler ReadTextureSampler(
+NLS::Render::ImportedSceneTextureSampler ReadTextureSampler(
     const ImportedSceneJson& root,
     const ImportedSceneJson& material,
     const char* propertyName)
 {
-    NLS::Render::Assets::ImportedSceneTextureSampler sampler;
+    NLS::Render::ImportedSceneTextureSampler sampler;
     const auto* textureInfo = FindObject(material, propertyName);
     if (!textureInfo)
         return sampler;
@@ -193,16 +215,16 @@ double ReadTextureInfoScalar(
 }
 
 std::string BuildSubAssetKey(
-    const NLS::Render::Assets::ImportedSceneSubAssetType type,
+    const NLS::Render::ImportedSceneSubAssetType type,
     const std::string& sourceKey)
 {
-    return std::string(NLS::Render::Assets::ToSubAssetPrefix(type)) + ":" + sourceKey;
+    return std::string(NLS::Render::ToSubAssetPrefix(type)) + ":" + sourceKey;
 }
 
 void AddSubAssets(
-    std::vector<NLS::Render::Assets::GeneratedSceneSubAsset>& outRecords,
-    const NLS::Render::Assets::ImportedSceneSubAssetType type,
-    const std::vector<NLS::Render::Assets::ImportedSceneNamedRecord>& sourceRecords)
+    std::vector<NLS::Render::GeneratedSceneSubAsset>& outRecords,
+    const NLS::Render::ImportedSceneSubAssetType type,
+    const std::vector<NLS::Render::ImportedSceneNamedRecord>& sourceRecords)
 {
     for (const auto& sourceRecord : sourceRecords)
     {
@@ -220,8 +242,8 @@ void AddSubAssets(
 }
 
 void AddSubAsset(
-    std::vector<NLS::Render::Assets::GeneratedSceneSubAsset>& outRecords,
-    const NLS::Render::Assets::ImportedSceneSubAssetType type,
+    std::vector<NLS::Render::GeneratedSceneSubAsset>& outRecords,
+    const NLS::Render::ImportedSceneSubAssetType type,
     const std::string& sourceKey,
     std::string name)
 {
@@ -237,8 +259,8 @@ void AddSubAsset(
 }
 
 void AddMeshSubAssets(
-    std::vector<NLS::Render::Assets::GeneratedSceneSubAsset>& outRecords,
-    const std::vector<NLS::Render::Assets::ImportedSceneNamedRecord>& meshes)
+    std::vector<NLS::Render::GeneratedSceneSubAsset>& outRecords,
+    const std::vector<NLS::Render::ImportedSceneNamedRecord>& meshes)
 {
     for (const auto& mesh : meshes)
     {
@@ -248,7 +270,7 @@ void AddMeshSubAssets(
 
         if (mesh.primitives.size() <= 1u)
         {
-            AddSubAsset(outRecords, NLS::Render::Assets::ImportedSceneSubAssetType::Mesh, sourceKey, mesh.name);
+            AddSubAsset(outRecords, NLS::Render::ImportedSceneSubAssetType::Mesh, sourceKey, mesh.name);
             continue;
         }
 
@@ -256,19 +278,19 @@ void AddMeshSubAssets(
         {
             AddSubAsset(
                 outRecords,
-                NLS::Render::Assets::ImportedSceneSubAssetType::Mesh,
-                NLS::Render::Assets::BuildPrimitiveMeshSourceKey(sourceKey, index),
+                NLS::Render::ImportedSceneSubAssetType::Mesh,
+                NLS::Render::BuildPrimitiveMeshSourceKey(sourceKey, index),
                 mesh.name + " Primitive " + std::to_string(index));
         }
     }
 }
 
 void AddParserLimitDiagnostic(
-    NLS::Render::Assets::ImportedScene& scene,
-    const NLS::Render::Assets::SceneModelSourceFormat sourceFormat,
+    NLS::Render::ImportedScene& scene,
+    const NLS::Render::SceneModelSourceFormat sourceFormat,
     const bool hasDetailedParserData)
 {
-    if (sourceFormat == NLS::Render::Assets::SceneModelSourceFormat::Obj)
+    if (sourceFormat == NLS::Render::SceneModelSourceFormat::Obj)
     {
         scene.diagnostics.push_back({
             "obj-no-skeleton-animation-support",
@@ -277,7 +299,7 @@ void AddParserLimitDiagnostic(
         return;
     }
 
-    if (sourceFormat == NLS::Render::Assets::SceneModelSourceFormat::Fbx && !hasDetailedParserData)
+    if (sourceFormat == NLS::Render::SceneModelSourceFormat::Fbx && !hasDetailedParserData)
     {
         scene.diagnostics.push_back({
             "fbx-parser-limited-scene-data",
@@ -286,20 +308,20 @@ void AddParserLimitDiagnostic(
     }
 }
 
-NLS::Render::Assets::ImportedScene BuildFallbackParserScene(
-    const std::vector<NLS::Render::Resources::Parsers::ParsedMeshData>& meshes,
+NLS::Render::ImportedScene BuildFallbackParserScene(
+    const std::vector<NLS::Render::ParsedMeshData>& meshes,
     const std::vector<std::string>& materialNames,
-    const NLS::Render::Assets::SceneModelSourceFormat sourceFormat,
-    const NLS::Core::Assets::AssetId sourceAssetId,
+    const NLS::Render::SceneModelSourceFormat sourceFormat,
+    const NLS::Core::AssetId sourceAssetId,
     std::string sceneKey)
 {
-    NLS::Render::Assets::ImportedScene scene;
+    NLS::Render::ImportedScene scene;
     scene.sourceAssetId = sourceAssetId;
     scene.sceneKey = std::move(sceneKey);
 
     for (size_t index = 0u; index < meshes.size(); ++index)
     {
-        NLS::Render::Assets::ImportedSceneNamedRecord record;
+        NLS::Render::ImportedSceneNamedRecord record;
         if (!meshes[index].sourceKey.empty())
         {
             record.sourceKey = meshes[index].sourceKey;
@@ -313,7 +335,7 @@ NLS::Render::Assets::ImportedScene BuildFallbackParserScene(
         }
         record.name = "Mesh " + std::to_string(index);
         record.primitiveCount = 1u;
-        NLS::Render::Assets::ImportedScenePrimitive primitive;
+        NLS::Render::ImportedScenePrimitive primitive;
         const auto materialIndex = meshes[index].materialIndex;
         if (materialIndex < materialNames.size())
             primitive.materialKey = IndexedKey("parser/material", materialIndex);
@@ -333,7 +355,7 @@ NLS::Render::Assets::ImportedScene BuildFallbackParserScene(
 
     for (size_t index = 0u; index < materialNames.size(); ++index)
     {
-        NLS::Render::Assets::ImportedSceneNamedRecord record;
+        NLS::Render::ImportedSceneNamedRecord record;
         record.sourceKey = IndexedKey("parser/material", index);
         record.name = materialNames[index];
         scene.materials.push_back(std::move(record));
@@ -343,7 +365,7 @@ NLS::Render::Assets::ImportedScene BuildFallbackParserScene(
     return scene;
 }
 
-void ImportGltfBufferViews(const ImportedSceneJson& root, NLS::Render::Assets::ImportedScene& scene)
+void ImportGltfBufferViews(const ImportedSceneJson& root, NLS::Render::ImportedScene& scene)
 {
     const auto* bufferViews = FindArray(root, "bufferViews");
     if (!bufferViews)
@@ -355,7 +377,7 @@ void ImportGltfBufferViews(const ImportedSceneJson& root, NLS::Render::Assets::I
         if (!bufferView.is_object())
             continue;
 
-        NLS::Render::Assets::ImportedSceneBufferView record;
+        NLS::Render::ImportedSceneBufferView record;
         record.sourceKey = IndexedKey("bufferView", index);
         record.bufferKey = IndexedKey("buffer", static_cast<size_t>(bufferView.value("buffer", 0)));
         record.byteOffset = bufferView.value("byteOffset", 0u);
@@ -366,7 +388,7 @@ void ImportGltfBufferViews(const ImportedSceneJson& root, NLS::Render::Assets::I
     }
 }
 
-void ImportGltfAccessors(const ImportedSceneJson& root, NLS::Render::Assets::ImportedScene& scene)
+void ImportGltfAccessors(const ImportedSceneJson& root, NLS::Render::ImportedScene& scene)
 {
     const auto* accessors = FindArray(root, "accessors");
     if (!accessors)
@@ -378,7 +400,7 @@ void ImportGltfAccessors(const ImportedSceneJson& root, NLS::Render::Assets::Imp
         if (!accessor.is_object())
             continue;
 
-        NLS::Render::Assets::ImportedSceneAccessor record;
+        NLS::Render::ImportedSceneAccessor record;
         record.sourceKey = IndexedKey("accessor", index);
         const auto bufferViewIndex = accessor.value("bufferView", -1);
         if (bufferViewIndex >= 0)
@@ -393,7 +415,7 @@ void ImportGltfAccessors(const ImportedSceneJson& root, NLS::Render::Assets::Imp
 
 void PopulateGltfSceneFromJson(
     const ImportedSceneJson& root,
-    NLS::Render::Assets::ImportedScene& scene,
+    NLS::Render::ImportedScene& scene,
     const uint64_t embeddedBufferLength)
 {
     if (const auto* buffers = FindArray(root, "buffers"))
@@ -404,7 +426,7 @@ void PopulateGltfSceneFromJson(
             if (!buffer.is_object())
                 continue;
 
-            NLS::Render::Assets::ImportedSceneBuffer record;
+            NLS::Render::ImportedSceneBuffer record;
             record.sourceKey = IndexedKey("buffer", index);
             record.uri = buffer.value("uri", std::string {});
             record.byteLength = buffer.value("byteLength", 0u);
@@ -425,8 +447,9 @@ void PopulateGltfSceneFromJson(
             if (!image.is_object())
                 continue;
 
-            NLS::Render::Assets::ImportedSceneNamedRecord record;
+            NLS::Render::ImportedSceneNamedRecord record;
             record.sourceKey = IndexedKey("image", index);
+            ReadGltfIdentity(image, record);
             record.name = image.value("name", record.sourceKey);
             record.uri = image.value("uri", std::string {});
             record.mimeType = image.value("mimeType", std::string {});
@@ -446,8 +469,9 @@ void PopulateGltfSceneFromJson(
             if (!material.is_object())
                 continue;
 
-            NLS::Render::Assets::ImportedSceneNamedRecord record;
+            NLS::Render::ImportedSceneNamedRecord record;
             record.sourceKey = IndexedKey("material", index);
+            ReadGltfIdentity(material, record);
             record.name = material.value("name", record.sourceKey);
             record.doubleSided = material.value("doubleSided", false);
             record.alphaMode = material.value("alphaMode", std::string("OPAQUE"));
@@ -482,8 +506,9 @@ void PopulateGltfSceneFromJson(
             if (!mesh.is_object())
                 continue;
 
-            NLS::Render::Assets::ImportedSceneNamedRecord record;
+            NLS::Render::ImportedSceneNamedRecord record;
             record.sourceKey = IndexedKey("mesh", index);
+            ReadGltfIdentity(mesh, record);
             record.name = mesh.value("name", record.sourceKey);
             if (const auto* primitives = FindArray(mesh, "primitives"))
             {
@@ -493,7 +518,7 @@ void PopulateGltfSceneFromJson(
                     if (!primitive.is_object())
                         continue;
 
-                    NLS::Render::Assets::ImportedScenePrimitive primitiveRecord;
+                    NLS::Render::ImportedScenePrimitive primitiveRecord;
                     const auto indexAccessor = primitive.value("indices", -1);
                     if (indexAccessor >= 0)
                         primitiveRecord.indexAccessorKey = IndexedKey("accessor", static_cast<size_t>(indexAccessor));
@@ -534,8 +559,9 @@ void PopulateGltfSceneFromJson(
             if (!node.is_object())
                 continue;
 
-            NLS::Render::Assets::ImportedSceneNode record;
+            NLS::Render::ImportedSceneNode record;
             record.sourceKey = IndexedKey("node", index);
+            ReadGltfIdentity(node, record);
             record.name = node.value("name", record.sourceKey);
             const auto meshIndex = node.value("mesh", -1);
             if (meshIndex >= 0)
@@ -590,8 +616,9 @@ void PopulateGltfSceneFromJson(
             if (!skin.is_object())
                 continue;
 
-            NLS::Render::Assets::ImportedSceneNamedRecord record;
+            NLS::Render::ImportedSceneNamedRecord record;
             record.sourceKey = IndexedKey("skin", index);
+            ReadGltfIdentity(skin, record);
             record.name = skin.value("name", record.sourceKey);
             const auto skeleton = skin.value("skeleton", -1);
             if (skeleton >= 0)
@@ -617,8 +644,9 @@ void PopulateGltfSceneFromJson(
             if (!animation.is_object())
                 continue;
 
-            NLS::Render::Assets::ImportedSceneNamedRecord record;
+            NLS::Render::ImportedSceneNamedRecord record;
             record.sourceKey = IndexedKey("animation", index);
+            ReadGltfIdentity(animation, record);
             record.name = animation.value("name", record.sourceKey);
             if (const auto* channels = FindArray(animation, "channels"))
             {
@@ -654,7 +682,7 @@ void PopulateGltfSceneFromJson(
     }
 }
 
-void ApplySceneImportSettingsCore(NLS::Render::Assets::ImportedScene& scene)
+void ApplySceneImportSettingsCore(NLS::Render::ImportedScene& scene)
 {
     const auto& settings = scene.importSettings;
     if (!settings.importMaterials)
@@ -714,7 +742,7 @@ void ApplySceneImportSettingsCore(NLS::Render::Assets::ImportedScene& scene)
                 std::remove_if(
                     primitive.vertexStreams.begin(),
                     primitive.vertexStreams.end(),
-                    [&keepAttribute](const NLS::Render::Assets::ImportedSceneVertexStream& stream)
+                    [&keepAttribute](const NLS::Render::ImportedSceneVertexStream& stream)
                     {
                         return !keepAttribute(stream.semantic);
                     }),
@@ -725,7 +753,7 @@ void ApplySceneImportSettingsCore(NLS::Render::Assets::ImportedScene& scene)
 
 void ApplyGltfSceneImportSettings(
     const ImportedSceneJson& root,
-    NLS::Render::Assets::ImportedScene& scene)
+    NLS::Render::ImportedScene& scene)
 {
     ApplySceneImportSettingsCore(scene);
 
@@ -748,13 +776,13 @@ void ApplyGltfSceneImportSettings(
 }
 }
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
 SceneImporterRegistry SceneImporterRegistry::CreateDefault()
 {
     SceneImporterRegistry registry;
     const auto modelImporterVersion =
-        NLS::Core::Assets::GetCurrentImporterVersion(NLS::Core::Assets::AssetType::ModelScene);
+        NLS::Core::GetCurrentImporterVersion(NLS::Core::AssetType::ModelScene);
     registry.Register({"gltf-scene", modelImporterVersion, {".gltf", ".glb"}});
     registry.Register({"fbx-scene", modelImporterVersion, {".fbx"}});
     registry.Register({"obj-scene", modelImporterVersion, {".obj"}});
@@ -816,6 +844,24 @@ const std::vector<SceneImporterDescriptor>& SceneImporterRegistry::GetImporters(
     return m_importers;
 }
 
+std::vector<GeneratedSceneSubAsset> GenerateHlodProxySubAssets(
+    const std::vector<HlodProxyClusterPlan>& plans)
+{
+    std::vector<GeneratedSceneSubAsset> records;
+    records.reserve(plans.size());
+    for (const auto& plan : plans)
+    {
+        const auto key = BuildHlodProxySubAssetKey(plan.clusterKey);
+        records.push_back({
+            ImportedSceneSubAssetType::HlodProxy,
+            key,
+            plan.clusterKey,
+            "HLOD Proxy " + plan.clusterKey
+        });
+    }
+    return records;
+}
+
 const char* ToSubAssetPrefix(const ImportedSceneSubAssetType type)
 {
     switch (type)
@@ -830,6 +876,7 @@ const char* ToSubAssetPrefix(const ImportedSceneSubAssetType type)
     case ImportedSceneSubAssetType::MorphTarget: return "morph-target";
     case ImportedSceneSubAssetType::Model: return "model";
     case ImportedSceneSubAssetType::Prefab: return "prefab";
+    case ImportedSceneSubAssetType::HlodProxy: return "hlod-proxy";
     default: return "unknown";
     }
 }
@@ -865,7 +912,9 @@ std::optional<std::pair<std::string, size_t>> ParsePrimitiveMeshSourceKey(const 
     return std::make_pair(parentKey, primitiveIndex);
 }
 
-std::vector<GeneratedSceneSubAsset> GenerateSceneSubAssets(const ImportedScene& scene)
+std::vector<GeneratedSceneSubAsset> GenerateSceneSubAssets(
+    const ImportedScene& scene,
+    const std::vector<HlodProxyClusterPlan>& hlodProxyPlans)
 {
     size_t meshSubAssetCount = 0u;
     for (const auto& mesh : scene.meshes)
@@ -880,6 +929,7 @@ std::vector<GeneratedSceneSubAsset> GenerateSceneSubAssets(const ImportedScene& 
         scene.skins.size() +
         scene.animations.size() +
         scene.morphTargets.size() +
+        hlodProxyPlans.size() +
         1u);
 
     AddSubAssets(records, ImportedSceneSubAssetType::AnimationClip, scene.animations);
@@ -893,6 +943,10 @@ std::vector<GeneratedSceneSubAsset> GenerateSceneSubAssets(const ImportedScene& 
         for (const auto& mesh : scene.animationData->meshes)
             records.push_back({ImportedSceneSubAssetType::SkeletalMesh,"skinned-mesh:"+mesh.id,mesh.id,mesh.name});
 
+    // HLOD proxies are planned from the same hierarchy the prefab builder walks,
+    // so the generated prefab always finds the artifact the importer wrote.
+    const auto hlodRecords = GenerateHlodProxySubAssets(hlodProxyPlans);
+
     const auto sceneKey = StableSceneKey(scene);
     records.push_back({
         ImportedSceneSubAssetType::Prefab,
@@ -900,6 +954,7 @@ std::vector<GeneratedSceneSubAsset> GenerateSceneSubAssets(const ImportedScene& 
         sceneKey,
         sceneKey
     });
+    records.insert(records.end(), hlodRecords.begin(), hlodRecords.end());
 
     std::sort(
         records.begin(),
@@ -912,9 +967,18 @@ std::vector<GeneratedSceneSubAsset> GenerateSceneSubAssets(const ImportedScene& 
     return records;
 }
 
+std::vector<GeneratedSceneSubAsset> GenerateSceneSubAssets(const ImportedScene& scene)
+{
+    // Standalone entry point (tests, scripted importers): plan only when proxies
+    // are enabled so a disabled scene pays nothing for clustering.
+    if (scene.importSettings.generateHlodProxies)
+        return GenerateSceneSubAssets(scene, BuildImportedHlodProxyClusterPlans(scene));
+    return GenerateSceneSubAssets(scene, {});
+}
+
 ImportedScene ImportGltfSceneJson(
     const std::string& jsonText,
-    NLS::Core::Assets::AssetId sourceAssetId,
+    NLS::Core::AssetId sourceAssetId,
     std::string sceneKey)
 {
     return ImportGltfSceneJson(
@@ -926,7 +990,7 @@ ImportedScene ImportGltfSceneJson(
 
 ImportedScene ImportGltfSceneJson(
     const std::string& jsonText,
-    NLS::Core::Assets::AssetId sourceAssetId,
+    NLS::Core::AssetId sourceAssetId,
     std::string sceneKey,
     const SceneImportSettings& settings)
 {
@@ -950,7 +1014,7 @@ ImportedScene ImportGltfSceneJson(
 
 ImportedScene ImportGltfSceneBytes(
     const std::vector<uint8_t>& sourceBytes,
-    NLS::Core::Assets::AssetId sourceAssetId,
+    NLS::Core::AssetId sourceAssetId,
     std::string sceneKey)
 {
     return ImportGltfSceneBytes(
@@ -962,7 +1026,7 @@ ImportedScene ImportGltfSceneBytes(
 
 ImportedScene ImportGltfSceneBytes(
     const std::vector<uint8_t>& sourceBytes,
-    NLS::Core::Assets::AssetId sourceAssetId,
+    NLS::Core::AssetId sourceAssetId,
     std::string sceneKey,
     const SceneImportSettings& settings)
 {
@@ -1032,25 +1096,25 @@ void ApplySceneImportSettings(ImportedScene& scene)
 }
 
 ImportedScene ImportParserModelScene(
-    Resources::Parsers::IModelParser& parser,
+    IModelParser& parser,
     const std::filesystem::path& sourcePath,
     const SceneModelSourceFormat sourceFormat,
-    NLS::Core::Assets::AssetId sourceAssetId,
+    NLS::Core::AssetId sourceAssetId,
     std::string sceneKey)
 {
     ImportedScene scene;
     scene.sourceAssetId = sourceAssetId;
     scene.sceneKey = std::move(sceneKey);
 
-    std::vector<Resources::Mesh*> rawMeshes;
+    std::vector<Mesh*> rawMeshes;
     std::vector<std::string> materialNames;
     const auto loaded = parser.LoadModel(
         sourcePath.string(),
         rawMeshes,
         materialNames,
-        Resources::Parsers::EModelParserFlags::TRIANGULATE);
+        EModelParserFlags::TRIANGULATE);
 
-    std::vector<std::unique_ptr<Resources::Mesh>> ownedMeshes;
+    std::vector<std::unique_ptr<Mesh>> ownedMeshes;
     ownedMeshes.reserve(rawMeshes.size());
     for (auto* mesh : rawMeshes)
         ownedMeshes.emplace_back(mesh);
@@ -1085,11 +1149,11 @@ ImportedScene ImportParserModelScene(
         return scene;
     }
 
-    std::vector<Resources::Parsers::ParsedMeshData> parsedMeshes;
+    std::vector<ParsedMeshData> parsedMeshes;
     parsedMeshes.reserve(rawMeshes.size());
     for (const auto* mesh : rawMeshes)
     {
-        Resources::Parsers::ParsedMeshData parsedMesh;
+        ParsedMeshData parsedMesh;
         if (mesh)
             parsedMesh.materialIndex = mesh->GetMaterialIndex();
         parsedMeshes.push_back(std::move(parsedMesh));
@@ -1109,11 +1173,11 @@ ImportedScene ImportParserModelScene(
 }
 
 ImportedScene ImportParsedModelScene(
-    const std::vector<Resources::Parsers::ParsedMeshData>& meshes,
+    const std::vector<ParsedMeshData>& meshes,
     const std::vector<std::string>& materialNames,
     const std::filesystem::path&,
     const SceneModelSourceFormat sourceFormat,
-    NLS::Core::Assets::AssetId sourceAssetId,
+    NLS::Core::AssetId sourceAssetId,
     std::string sceneKey)
 {
     return BuildFallbackParserScene(

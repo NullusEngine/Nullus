@@ -5,8 +5,8 @@
 
 namespace NLS::VFX
 {
-using Program = Typed::BytecodeProgram;
-using Instruction = Typed::BytecodeInstruction;
+using Program = BytecodeProgram;
+using Instruction = BytecodeInstruction;
 
 // Runs an EmitterUpdate/EmitterSpawn program over a single emitter-state row.
 // The scheduler tick is CPU-owned for both simulation targets.
@@ -26,7 +26,7 @@ private:
     ParticleDataSet m_data;
     Program m_update, m_spawn;
     std::vector<int32_t> m_bindings, m_spawnBindings;
-    Typed::TypeRegistry m_types;
+    TypeRegistry m_types;
     std::vector<Attribute> m_attributes;
     std::set<std::string> m_writes;
 };

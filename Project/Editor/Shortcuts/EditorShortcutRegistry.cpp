@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace NLS::Editor::Shortcuts
+namespace NLS::Editor
 {
     bool EditorShortcutRegistry::RegisterCommand(ShortcutCommand p_command)
     {

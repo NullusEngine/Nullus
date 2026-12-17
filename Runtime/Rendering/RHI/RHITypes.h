@@ -13,7 +13,7 @@
 #include "RenderDef.h"
 #include "Rendering/Settings/EComparaisonAlgorithm.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 	enum class NLS_RENDER_API TextureDimension : uint8_t
 	{
@@ -317,8 +317,8 @@ namespace NLS::Render::RHI
 		float maxLod = UnboundedMaxLod;
 		float mipLodBias = 0.0f;
 		bool compareEnabled = false;
-		NLS::Render::Settings::EComparaisonAlgorithm compareFunc =
-			NLS::Render::Settings::EComparaisonAlgorithm::NEVER;
+		NLS::Render::EComparaisonAlgorithm compareFunc =
+			NLS::Render::EComparaisonAlgorithm::NEVER;
 		std::array<float, 4> borderColor = { 0.0f, 0.0f, 0.0f, 0.0f };
 	};
 
@@ -742,5 +742,18 @@ namespace NLS::Render::RHI
 		uint32_t imageCount = 3;
 		bool vsync = true;
 		bool allowTearing = false;
+
+		// Whether the swapchain owns the display mode, as opposed to the borderless form that only
+		// covers the monitor. The two are produced by different calls: a borderless window is
+		// arranged by the window layer alone, while exclusive fullscreen has to be handed to the
+		// swapchain, which resizes the display target and then calls SetFullscreenState.
+		//
+		// A backend that cannot own the display mode -- a WARP device, or a platform without the
+		// concept -- refuses SetExclusiveFullscreen and leaves this false rather than pretending.
+		bool exclusiveFullscreen = false;
+
+		// Refresh rate to ask the display for, in hertz. Zero means "the display's current rate".
+		// Only meaningful together with exclusiveFullscreen, the one mode that can change it.
+		uint32_t refreshRateHz = 0u;
 	};
 }

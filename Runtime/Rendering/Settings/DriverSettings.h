@@ -8,7 +8,13 @@
 #include "Rendering/Settings/EGraphicsBackend.h"
 #include "Rendering/Settings/RhiThreadMode.h"
 #include "RenderDef.h"
-namespace NLS::Render::Settings
+
+namespace NLS::Windowing
+{
+class Window;
+}
+
+namespace NLS::Render
 {
 	/**
 	* Settings that are sent to the driver at construction
@@ -39,11 +45,11 @@ namespace NLS::Render::Settings
 		// The render thread is always dedicated; this selects the logical RHI lane.
 		// Restart-scoped: changing it requires recreating the Driver.
 		RhiThreadModePreference rhiThreadMode = RhiThreadModePreference::BackendDefault;
-		// Non-owning platform window used by WSI backends (for example Vulkan/GLFW).
-		// The application owns the window and keeps it alive for the Driver lifetime.
-		void* platformWindow = nullptr;
+		// Non-owning generic window supplied by the host. Native surface handles are resolved
+		// inside the renderer at the RHI boundary.
+		NLS::Windowing::Window* window = nullptr;
 		RenderDocSettings renderDoc{};
 		EngineDiagnosticsSettings diagnostics{};
-		std::optional<NLS::Render::Data::PipelineState> defaultPipelineState = std::nullopt;
+		std::optional<NLS::Render::PipelineState> defaultPipelineState = std::nullopt;
 	};
 }

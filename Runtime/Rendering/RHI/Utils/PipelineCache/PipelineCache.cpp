@@ -4,7 +4,7 @@
 #include <string_view>
 #include <unordered_map>
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     namespace
     {

@@ -93,6 +93,13 @@
           }
         },
         {
+          "id": "frame-debugger",
+          "title": {
+            "zh-CN": "Frame Debugger",
+            "en": "Frame Debugger"
+          }
+        },
+        {
           "id": "settings",
           "title": {
             "zh-CN": "编辑器与项目设置",
@@ -104,6 +111,13 @@
           "title": {
             "zh-CN": "Sprite Editor",
             "en": "Sprite Editor"
+          }
+        },
+        {
+          "id": "sprite-sorting",
+          "title": {
+            "zh-CN": "Sprite 排序",
+            "en": "Sprite Sorting"
           }
         }
       ]
@@ -312,24 +326,10 @@
       },
       "pages": [
         {
-          "id": "roadmap",
-          "title": {
-            "zh-CN": "动画现状与规划",
-            "en": "Animation Status and Plans"
-          }
-        },
-        {
           "id": "workflow",
           "title": {
             "zh-CN": "动画制作工作流",
             "en": "Animation Authoring Workflow"
-          }
-        },
-        {
-          "id": "validation",
-          "title": {
-            "zh-CN": "动画验证",
-            "en": "Animation Validation"
           }
         }
       ]
@@ -342,10 +342,10 @@
       },
       "pages": [
         {
-          "id": "roadmap",
+          "id": "overview",
           "title": {
-            "zh-CN": "物理现状与规划",
-            "en": "Physics Status and Plans"
+            "zh-CN": "物理与交互概览",
+            "en": "Physics and Interaction Overview"
           }
         }
       ]
@@ -358,33 +358,10 @@
       },
       "pages": [
         {
-          "id": "roadmap",
-          "title": {
-            "zh-CN": "音频与特效现状及规划",
-            "en": "Audio and VFX Status and Plans"
-          }
-        },
-        {
           "id": "particles",
           "title": {
             "zh-CN": "粒子制作工作流",
             "en": "Particle Authoring Workflow"
-          }
-        }
-      ]
-    },
-    {
-      "id": "ai-networking",
-      "title": {
-        "zh-CN": "AI 与联网",
-        "en": "AI and Networking"
-      },
-      "pages": [
-        {
-          "id": "roadmap",
-          "title": {
-            "zh-CN": "AI 与联网现状及规划",
-            "en": "AI and Networking Status and Plans"
           }
         }
       ]
@@ -438,6 +415,13 @@
           "title": {
             "zh-CN": "反射与序列化",
             "en": "Reflection and Serialization"
+          }
+        },
+        {
+          "id": "reflection-metadata",
+          "title": {
+            "zh-CN": "反射元数据与标签",
+            "en": "Reflection Metadata and Tags"
           }
         },
         {
@@ -512,8 +496,8 @@
     {
       "id": "roadmap",
       "title": {
-        "zh-CN": "示例与发展路线",
-        "en": "Examples and Roadmap"
+        "zh-CN": "示例与功能状态",
+        "en": "Examples and Feature Status"
       },
       "pages": [
         {

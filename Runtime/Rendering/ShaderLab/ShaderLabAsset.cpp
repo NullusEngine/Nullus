@@ -6,7 +6,7 @@
 #include <optional>
 #include <utility>
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     class ShaderLabRuntimeSnapshot
     {

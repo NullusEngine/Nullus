@@ -2,18 +2,19 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <queue>
 
 #include <Windowing/Inputs/InputManager.h>
 #include <Windowing/Window.h>
 #include <Rendering/Entities/Camera.h>
 
+#include "Core/CameraMovement.h"
 #include "Core/SceneCameraFocus.h"
 #include "Core/SceneViewCameraInteractionStateMachine.h"
-#include "Panels/Hierarchy.h"
 #include "Panels/AView.h"
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 /**
  * A simple camera controller used to navigate into views
@@ -65,10 +66,10 @@ public:
      * @param p_camera
      */
     CameraController(
-        NLS::Editor::Panels::AView& p_view,
-        Render::Entities::Camera& p_camera);
-    CameraController(Render::Entities::Camera& camera,
-        Windowing::Inputs::InputManager& input, Windowing::Window& window);
+        NLS::Editor::AView& p_view,
+        Render::Camera& p_camera);
+    CameraController(Render::Camera& camera,
+        Windowing::InputManager& input, Windowing::Window& window);
     ~CameraController();
     void SetViewportInputBounds(const Maths::Vector2& minimum, const Maths::Vector2& maximum, bool available = true);
     void ClearViewportInputBounds();
@@ -78,6 +79,7 @@ public:
      * @parma p_deltaTime
      */
     void HandleInputs(float p_deltaTime);
+    void HandleInputs(float p_deltaTime, bool handleWheel);
     // Reconcile ownership after widgets draw, without moving or zooming twice.
     void RefreshPointerCaptureAfterUi();
 
@@ -138,11 +140,31 @@ public:
     void SetInputBlocked(bool p_inputBlocked);
     bool IsInputBlocked() const;
     void SetPlanarNavigation(bool enabled);
-    void SetNavigationOptions(bool easing, bool acceleration, float minSpeed, float maxSpeed)
+    void SetSceneNavigationMode(bool viewTool, bool rotationLocked);
+    void AnimateScenePose(Maths::Vector3 pivot, Maths::Quaternion rotation, float sceneViewSize, bool orthographic);
+    float GetSceneHalfHeight() const;
+    float GetSceneViewSize() const;
+    void SetScenePerspectiveLens(float perspectiveFov);
+    std::optional<float> TakeSceneCameraSpeedChange();
+    bool IsSceneOrthographicTarget() const;
+    float GetSceneOrthographicAmount() const;
+    std::optional<Maths::Vector2> TakeSceneMiddleClick();
+    bool IsScenePoseAnimating() const { return m_scenePose.has_value(); }
+    void SetNavigationOptions(bool easing, bool acceleration, float minSpeed, float maxSpeed,
+        float easingDuration, float accelerationSpeed, float speedModifier)
     {
-        m_cameraEasing = easing; m_cameraAcceleration = acceleration;
-        m_minCameraSpeed = std::clamp(minSpeed, 0.01f, 98.0f);
-        m_maxCameraSpeed = std::clamp(maxSpeed, m_minCameraSpeed + 0.01f, 99.0f);
+        m_cameraEasing = easing;
+        m_cameraAcceleration = acceleration;
+        const float previousMinimum = m_minCameraSpeed;
+        const float previousMaximum = m_maxCameraSpeed;
+        m_minCameraSpeed = std::clamp(minSpeed, 0.01f, 1.98f);
+        m_maxCameraSpeed = std::clamp(maxSpeed, m_minCameraSpeed + 0.01f, 2.0f);
+        if (m_hasSceneCameraSpeedSetting &&
+            (previousMinimum != m_minCameraSpeed || previousMaximum != m_maxCameraSpeed))
+            m_cameraMoveSpeed = std::lerp(m_minCameraSpeed, m_maxCameraSpeed, m_sceneCameraSpeedNormalized);
+        m_cameraEasingDuration = std::clamp(easingDuration, 0.1f, 2.0f);
+        m_cameraAccelerationSpeed = std::clamp(accelerationSpeed, 0.1f, 4.0f);
+        m_cameraSpeedModifier = std::clamp(speedModifier, 1.1f, 25.0f);
     }
 
     /**
@@ -162,6 +184,12 @@ private:
     void ApplyInteractionTransition(const SceneViewCameraInteractionTransition& p_transition);
     void ResetNavigationInteractionState();
     Engine::GameObject* GetTargetGameObject() const;
+
+public:
+    // Public read-only access to the locked camera target (used by the camera preview overlay).
+    [[nodiscard]] Engine::GameObject* GetLockedGameObject() const { return m_lockedGameObject; }
+
+private:
     void ResetLastMousePosition(const Maths::Vector2& p_mousePosition);
     void SuppressMouseDeltaAfterCursorCapture();
     bool ConsumeSuppressedMouseDelta(const Maths::Vector2& p_mousePosition);
@@ -170,16 +198,23 @@ private:
     void HandleCameraFPSMouse(const Maths::Vector2& p_mouseOffset, bool p_firstMouse);
 
     void HandleCameraZoom();
+    void UpdateSceneNavigation(bool canStart);
+    void ApplySceneCameraDrag(Maths::Vector2 delta);
+    void StepScenePose(float deltaTime);
+    void ApplyScenePoseSample(Maths::Vector3 pivot, Maths::Quaternion rotation, float sceneViewSize, float orthographicAmount);
+    float GetSceneViewAspect() const;
+    void FinishSceneLensForNavigation();
+    void ChangeSceneZoom(float halfHeight, const Maths::Vector2* pointer = nullptr);
     void HandleCameraFPSKeyboard(float p_deltaTime);
     void UpdateMouseState(bool p_sceneInputAllowed);
 
 private:
-    Windowing::Inputs::InputManager& m_inputManager;
+    Windowing::InputManager& m_inputManager;
     Windowing::Window& m_window;
-    NLS::Editor::Panels::AView* m_view = nullptr;
+    NLS::Editor::AView* m_view = nullptr;
     Maths::Vector2 m_viewportMin{}, m_viewportMax{};
     bool m_hasViewportBounds = false;
-    Render::Entities::Camera& m_camera;
+    Render::Camera& m_camera;
     SceneCameraFocusState* m_focusState = nullptr;
 
     std::queue<std::tuple<Maths::Vector3, Maths::Quaternion>> m_cameraDestinations;
@@ -205,15 +240,42 @@ private:
     bool m_inputActive = true;
     bool m_inputBlocked = false;
     bool m_planarNavigation = false;
+    bool m_sceneViewTool = false;
+    bool m_sceneRotationLocked = false;
+    std::optional<Windowing::EMouseButton> m_sceneNavigationButton;
+    std::optional<Maths::Vector2> m_sceneMiddleClick;
+    std::optional<uint64_t> m_sceneMiddleClickFrame;
+    Maths::Vector2 m_sceneNavigationPress{};
+    bool m_sceneNavigationDragged = false;
+    struct ScenePoseTransition
+    {
+        Maths::Vector3 startPivot, endPivot;
+        Maths::Quaternion startRotation, endRotation;
+        float startSize, endSize;
+        float startOrthographicAmount, endOrthographicAmount;
+        float elapsed = 0.0f;
+    };
+    std::optional<ScenePoseTransition> m_scenePose;
+    float m_scenePerspectiveFov = 60.0f;
+    float m_sceneOrthographicAmount = 0.0f;
     bool m_cameraEasing = true;
     bool m_cameraAcceleration = false;
+    float m_flySpeedTarget = 0.0f;
     float m_flyMovementDuration = 0.0f;
-    float m_minCameraSpeed = 1.0f;
-    float m_maxCameraSpeed = 50.0f;
+    SceneViewCameraMovementLerp m_sceneMovementEasing;
+    float m_cameraEasingDuration = 0.4f;
+    float m_cameraAccelerationSpeed = 0.8f;
+    float m_cameraSpeedModifier = 5.0f;
+    float m_sceneCameraSpeedNormalized = 0.5f;
+    float m_sceneCameraSpeedSetting = 1.0f;
+    bool m_hasSceneCameraSpeedSetting = false;
+    bool m_sceneCameraSpeedChangedByWheel = false;
+    float m_minCameraSpeed = 0.01f;
+    float m_maxCameraSpeed = 2.0f;
     bool m_forcedNoMouseCursorChange = false;
     SceneViewCameraCursorShapeLease m_cursorShapeLease;
     SceneViewCameraInteractionStateId m_interactionState = SceneViewCameraInteractionStateId::Neutral;
 
     Engine::GameObject* m_lockedGameObject = nullptr;
 };
-} // namespace NLS::Editor::Core
+} // namespace NLS::Editor

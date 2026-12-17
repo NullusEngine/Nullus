@@ -5,6 +5,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from xml.sax.saxutils import escape
@@ -14,9 +15,27 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dotnet", default="dotnet", help=".NET SDK executable (global.json applies)")
+    parser.add_argument("--dotnet", default="dotnet", help=".NET SDK executable; launches through the repository runner")
     parser.add_argument("--out", default="build/docs-acceptance/examples", help="generated validation projects")
     args = parser.parse_args()
+    sdk = Path(args.dotnet)
+    if not sdk.is_absolute() and not (ROOT / sdk).is_file():
+        resolved = shutil.which(args.dotnet)
+        if resolved:
+            sdk = Path(resolved)
+    elif not sdk.is_absolute():
+        sdk = ROOT / sdk
+    if not sdk.is_file():
+        parser.error(f".NET SDK executable was not found: {args.dotnet}")
+
+    if os.name == "nt":
+        dotnet_command = [
+            "powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", str(ROOT / "Tools" / "RunRepositoryDotnet.ps1"), str(sdk.resolve())
+        ]
+    else:
+        dotnet_command = [str(ROOT / "Tools" / "RunRepositoryDotnet.sh"), str(sdk.resolve())]
+
     output = (ROOT / args.out).resolve()
     output.mkdir(parents=True, exist_ok=True)
     count = 0
@@ -51,7 +70,7 @@ def main():
         project_path = project_dir / "DocsExamples.csproj"
         project_path.write_text(project, encoding="utf-8")
         environment = dict(os.environ, DOTNET_NOLOGO="1", DOTNET_CLI_TELEMETRY_OPTOUT="1")
-        result = subprocess.run([args.dotnet, "build", str(project_path), "--configuration", "Debug",
+        result = subprocess.run([*dotnet_command, "build", str(project_path), "--configuration", "Debug",
                                  "--verbosity", "minimal", "-m:1", "-p:BuildInParallel=false"],
                                 cwd=ROOT, env=environment)
         if result.returncode:

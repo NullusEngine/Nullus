@@ -3,7 +3,7 @@
 #include <cstdint>
 #include "RenderDef.h"
 #include "Reflection/Macros.h"
-namespace NLS::Render::Settings
+namespace NLS::Render
 {
 	/**
 	* Light types

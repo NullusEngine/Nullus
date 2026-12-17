@@ -19,6 +19,7 @@
 | 自定义 Inspector | `ComponentEditor` + `[CustomEditor]` + `[CanEditMultipleObjects]` |
 | 自定义工具窗口 | `EditorWindow` + `[EditorMenuItem]` |
 | 菜单项 | `[EditorMenuItem]`，顶层只能是 `Window` 或 `Tools` |
+| 静态预览提供者 | `StaticPreviewProvider` 子类 |
 
 菜单项最终出现在编辑器顶部菜单的对应位置，与内置面板并列。
 
@@ -74,7 +75,24 @@ serializedObject -> SerializedProperty -> ApplyModifiedProperties()
 
 - 不开放脚本 `CustomPropertyDrawer` 注册；
 - 不提供任意 ImGui 直通调用；
-- 扩展点限于 Inspector、工具窗口与菜单项。
+- 扩展点限于 Inspector、工具窗口、菜单项与静态预览提供者。
+
+## 静态预览提供者
+
+在编辑器脚本中继承 `StaticPreviewProvider`，在编辑器主线程为项目窗口生成预览。重写 `SupportedArtifactTypes` 并填写 `"mesh"`、`"material"` 等序列化工件类型名，可分别处理同一模型中的不同对象。类型匹配优先于 `SupportedExtensions` 扩展名匹配。例如，`public override string[] SupportedArtifactTypes => new[] { "mesh" };` 只接管网格，材质仍由其自身的提供者处理。提供者须无状态且可无参构造。返回的 RGBA 图片应在请求尺寸内。没有可用图片时，浏览器可以显示图标。
+
+```csharp
+public sealed class CustomPreviewProvider : StaticPreviewProvider
+{
+    public override string[] SupportedExtensions => new[] { ".custom" };
+
+    public override bool RenderStaticPreview(StaticPreviewRequest request, out StaticPreviewImage? image)
+    {
+        image = new StaticPreviewImage { Rgba = ..., Width = request.RequestedSize, Height = request.RequestedSize };
+        return true;
+    }
+}
+```
 
 ## 图标注册边界
 

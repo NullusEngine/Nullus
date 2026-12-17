@@ -6,8 +6,9 @@
 #include <string>
 #include <span>
 #include <Input/InputTypes.h>
+#include <Windowing/Inputs/TextInputService.h>
 
-namespace NLS::Windowing::Inputs { class InputManager; }
+namespace NLS::Windowing { class InputManager; }
 namespace NLS::Scripting
 {
 struct NLS_SCRIPTING_API GameInputFrame
@@ -23,16 +24,14 @@ struct NLS_SCRIPTING_API GameInputFrame
     Maths::Vector2 delta;
     Maths::Vector2 scroll;
     std::string text;
-    std::string composition;
-    uint64_t compositionSequence = 0;
-    bool composing = false;
+    std::span<const Windowing::TextInputOperation> textOperations;
     // Borrowed until the host's EndFrame; UI consumes the same ordered stream.
     std::span<const Input::InputEvent> orderedEvents;
     bool hasOrderedEvents = false;
     uint64_t sourceInputFrame = 0;
     Maths::Vector2 pointerOrigin;
     Maths::Vector2 pointerScale{1, 1};
-    static GameInputFrame Capture(const Windowing::Inputs::InputManager& input);
+    static GameInputFrame Capture(const Windowing::InputManager& input);
     Maths::Vector2 ScriptMousePosition() const { return { position.x, static_cast<float>(height) - position.y }; }
 };
 }

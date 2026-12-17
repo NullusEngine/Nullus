@@ -2,10 +2,10 @@
 
 #include <Rendering/Data/DrawableObjectDescriptor.h>
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 	/**
 	* Alias for renderer-owned per-draw object data.
 	*/
-	using EngineDrawableDescriptor = NLS::Render::Data::DrawableObjectDescriptor;
+	using EngineDrawableDescriptor = NLS::Render::DrawableObjectDescriptor;
 }

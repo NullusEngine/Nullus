@@ -9,7 +9,7 @@ namespace NLS::VFX
 {
 namespace
 {
-using namespace Render::RHI;
+using namespace NLS::Render;
 constexpr uint64_t kMaxAttributeBytes = 512u*1024u*1024u;
 
 void DispatchParticles(RHICommandBuffer& commands, uint32_t count)
@@ -54,10 +54,10 @@ RHIBindingSetEntry Bind(uint32_t binding, BindingType type, std::shared_ptr<RHIB
 }
 }
 
-bool GpuDataSet::Initialize(std::shared_ptr<Render::RHI::RHIDevice> device, const ParticleDataSet& initial, std::string& error,
+bool GpuDataSet::Initialize(std::shared_ptr<Render::RHIDevice> device, const ParticleDataSet& initial, std::string& error,
     const std::shared_ptr<GpuEventBuffer>& events)
 {
-    using namespace Render::RHI;
+    using namespace NLS::Render;
     if (!device || !device->IsBackendReady() || !device->GetCapabilities().supportsCompute || !initial.Capacity() || initial.Attributes().empty())
     { error = "GPU particle storage requires a compute device and a nonempty attribute schema"; return false; }
     uint64_t scalars = 0;
@@ -146,14 +146,14 @@ bool GpuDataSet::Initialize(std::shared_ptr<Render::RHI::RHIDevice> device, cons
     error.clear(); return true;
 }
 
-std::shared_ptr<Render::RHI::RHIComputePipeline> GpuDataSet::CreatePipeline(
-    const Render::RHI::RHIShaderModuleDesc& shader, std::string& error) const
+std::shared_ptr<Render::RHIComputePipeline> GpuDataSet::CreatePipeline(
+    const Render::RHIShaderModuleDesc& shader, std::string& error) const
 {
-    if (!m_device || shader.stage != Render::RHI::ShaderStage::Compute || shader.bytecode.empty())
+    if (!m_device || shader.stage != ShaderStage::Compute || shader.bytecode.empty())
     { error = "GPU particle pipeline requires compute shader bytecode"; return {}; }
     auto module = m_device->CreateShaderModule(shader);
     if (!module) { error = "GPU particle compute shader module creation failed"; return {}; }
-    Render::RHI::RHIComputePipelineDesc desc;
+    Render::RHIComputePipelineDesc desc;
     desc.pipelineLayout = m_pipelineLayout; desc.computeShader = std::move(module); desc.debugName = "VfxSimulation";
     auto pipeline = m_device->CreateComputePipeline(desc);
     if (!pipeline) error = "GPU particle compute pipeline creation failed";
@@ -161,9 +161,9 @@ std::shared_ptr<Render::RHI::RHIComputePipeline> GpuDataSet::CreatePipeline(
     return pipeline;
 }
 
-std::shared_ptr<GpuResizeResources> GpuDataSet::RecordReserve(Render::RHI::RHICommandBuffer& commands, uint32_t capacity, std::string& error)
+std::shared_ptr<GpuResizeResources> GpuDataSet::RecordReserve(Render::RHICommandBuffer& commands, uint32_t capacity, std::string& error)
 {
-    using namespace Render::RHI;
+    using namespace NLS::Render;
     if (!m_device || !commands.IsRecording() || commands.IsChildCommandBuffer() || capacity <= m_capacity || capacity > 10000000 ||
         uint64_t(capacity)*m_scalarCount*sizeof(float) > kMaxAttributeBytes)
     { error = "GPU growth requires a larger capacity within the data set limits and a recording primary command buffer"; return {}; }
@@ -206,10 +206,10 @@ std::shared_ptr<GpuResizeResources> GpuDataSet::RecordReserve(Render::RHI::RHICo
     error.clear(); return resources;
 }
 
-std::shared_ptr<Render::RHI::RHIComputePipeline> GpuDataSet::CreateCompactionPipeline(
-    const Render::RHI::RHIShaderModuleDesc& shader, std::string& error) const
+std::shared_ptr<Render::RHIComputePipeline> GpuDataSet::CreateCompactionPipeline(
+    const Render::RHIShaderModuleDesc& shader, std::string& error) const
 {
-    using namespace Render::RHI;
+    using namespace NLS::Render;
     if (!m_device || shader.stage != ShaderStage::Compute || shader.bytecode.empty() ||
         (shader.entryPoint != "Compact" && shader.entryPoint != "Finish" && shader.entryPoint != "Reset"))
     { error = "GPU compaction requires a Compact, Finish or Reset compute kernel"; return {}; }
@@ -223,11 +223,11 @@ std::shared_ptr<Render::RHI::RHIComputePipeline> GpuDataSet::CreateCompactionPip
     return pipeline;
 }
 
-std::shared_ptr<GpuDispatchResources> GpuDataSet::RecordCompaction(Render::RHI::RHICommandBuffer& commands,
-    std::shared_ptr<Render::RHI::RHIComputePipeline> compact,
-    std::shared_ptr<Render::RHI::RHIComputePipeline> finish, std::string& error, uint32_t verticesPerParticle)
+std::shared_ptr<GpuDispatchResources> GpuDataSet::RecordCompaction(Render::RHICommandBuffer& commands,
+    std::shared_ptr<Render::RHIComputePipeline> compact,
+    std::shared_ptr<Render::RHIComputePipeline> finish, std::string& error, uint32_t verticesPerParticle)
 {
-    using namespace Render::RHI;
+    using namespace NLS::Render;
     if (!m_device || !compact || !finish || !commands.IsRecording() || commands.IsChildCommandBuffer() ||
         compact->GetDesc().pipelineLayout != m_compactionPipelineLayout || finish->GetDesc().pipelineLayout != m_compactionPipelineLayout ||
         !compact->GetDesc().computeShader || !finish->GetDesc().computeShader ||
@@ -297,10 +297,10 @@ bool GpuDataSet::CommitCompaction(const std::shared_ptr<GpuDispatchResources>& r
     return true;
 }
 
-std::shared_ptr<const ParticleRenderData> GpuDataSet::RecordSnapshot(Render::RHI::RHICommandBuffer& commands, std::string& error,
+std::shared_ptr<const ParticleRenderData> GpuDataSet::RecordSnapshot(Render::RHICommandBuffer& commands, std::string& error,
     const std::optional<ParticleBounds>& orderingBounds, const uint64_t orderingBoundsFrame) const
 {
-    using namespace Render::RHI;
+    using namespace NLS::Render;
     if (!m_device || !m_attributes || !commands.IsRecording() || commands.IsChildCommandBuffer())
     { error = "GPU particle snapshots require initialized storage and a recording primary list"; return {}; }
     auto result = std::make_shared<ParticleRenderData>();
@@ -341,19 +341,19 @@ std::shared_ptr<const ParticleRenderData> GpuDataSet::RecordSnapshot(Render::RHI
     error.clear(); return result;
 }
 
-std::shared_ptr<GpuDispatchResources> GpuDataSet::Record(Render::RHI::RHICommandBuffer& commands,
-    std::shared_ptr<Render::RHI::RHIComputePipeline> pipeline, uint32_t count, float deltaTime, uint32_t seed,
+std::shared_ptr<GpuDispatchResources> GpuDataSet::Record(Render::RHICommandBuffer& commands,
+    std::shared_ptr<Render::RHIComputePipeline> pipeline, uint32_t count, float deltaTime, uint32_t seed,
     uint64_t tick, std::span<const Value> parameters, std::string& error)
 {
     if (count > m_count) { error = "GPU particle dispatch exceeds its count upper bound"; return {}; }
     return RecordSimulation(commands,std::move(pipeline),{count,deltaTime,seed,tick},parameters,error);
 }
 
-std::shared_ptr<GpuDispatchResources> GpuDataSet::RecordSimulation(Render::RHI::RHICommandBuffer& commands,
-    std::shared_ptr<Render::RHI::RHIComputePipeline> pipeline, const GpuSimulationDispatch& dispatch,
+std::shared_ptr<GpuDispatchResources> GpuDataSet::RecordSimulation(Render::RHICommandBuffer& commands,
+    std::shared_ptr<Render::RHIComputePipeline> pipeline, const GpuSimulationDispatch& dispatch,
     std::span<const Value> parameters, std::string& error)
 {
-    using namespace Render::RHI;
+    using namespace NLS::Render;
     if (!m_device || !pipeline || pipeline->GetDesc().pipelineLayout != m_pipelineLayout ||
         !commands.IsRecording() || commands.IsChildCommandBuffer() || dispatch.count > m_capacity ||
         !std::isfinite(dispatch.deltaTime) || dispatch.deltaTime < 0 || !std::isfinite(dispatch.initialAge) ||
@@ -413,10 +413,10 @@ std::shared_ptr<GpuDispatchResources> GpuDataSet::RecordSimulation(Render::RHI::
     error.clear(); return resources;
 }
 
-std::shared_ptr<GpuDispatchResources> GpuDataSet::RecordReset(Render::RHI::RHICommandBuffer& commands,
-    std::shared_ptr<Render::RHI::RHIComputePipeline> reset, std::string& error)
+std::shared_ptr<GpuDispatchResources> GpuDataSet::RecordReset(Render::RHICommandBuffer& commands,
+    std::shared_ptr<Render::RHIComputePipeline> reset, std::string& error)
 {
-    using namespace Render::RHI;
+    using namespace NLS::Render;
     if (!m_device || !reset || !commands.IsRecording() || commands.IsChildCommandBuffer() ||
         reset->GetDesc().pipelineLayout != m_compactionPipelineLayout || !reset->GetDesc().computeShader ||
         reset->GetDesc().computeShader->GetDesc().entryPoint != "Reset")

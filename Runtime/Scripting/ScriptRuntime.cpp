@@ -41,20 +41,24 @@ ScriptValueKind ValueKind(const ScriptValue& value)
         if constexpr (std::is_same_v<Value, NLS::Maths::Color>) return ScriptValueKind::Color;
         if constexpr (std::is_same_v<Value, NativeObjectHandle>) return ScriptValueKind::ObjectReference;
         if constexpr (std::is_same_v<Value, ScriptObjectReference>) return ScriptValueKind::ObjectReference;
+        if constexpr (std::is_same_v<Value, ScriptManagedReference>) return ScriptValueKind::ManagedReference;
         return ScriptValueKind::Struct;
     }, value);
 }
 
 bool IsNumeric(ScriptValueKind kind)
 {
-    return kind >= ScriptValueKind::Int8 && kind <= ScriptValueKind::Double;
+    return (kind >= ScriptValueKind::Int8 && kind <= ScriptValueKind::Double) ||
+        kind == ScriptValueKind::Character;
 }
 
 bool IsCompatibleFieldValue(const ScriptValue& value, const ScriptFieldDescriptor& oldField, const ScriptFieldDescriptor& newField)
 {
     const auto actual = ValueKind(value);
     if (actual == ScriptValueKind::Null)
-        return newField.type.kind == ScriptValueKind::ObjectReference || newField.type.kind == ScriptValueKind::Struct;
+        return newField.type.kind == ScriptValueKind::ObjectReference ||
+            newField.type.kind == ScriptValueKind::Struct ||
+            newField.type.kind == ScriptValueKind::ManagedReference;
     if (actual != newField.type.kind && !(IsNumeric(actual) && IsNumeric(newField.type.kind)))
         return false;
 
@@ -97,7 +101,7 @@ ScriptRuntime::ScriptRuntime()
     : m_scheduler(std::make_unique<ScriptScheduler>())
 {
     g_activeRuntime = this;
-    m_pluginModuleProvider.create = [this](const std::string& backend,const std::filesystem::path& path,const std::string& entry) -> std::unique_ptr<Core::Modules::IModule> {
+    m_pluginModuleProvider.create = [this](const std::string& backend,const std::filesystem::path& path,const std::string& entry) -> std::unique_ptr<Core::IModule> {
         if (!m_initialized) return {};
         if (backend == "Lua")
             if (auto* lua = dynamic_cast<LuaScriptBackend*>(GetBackend(ScriptLanguage::Lua))) return lua->CreatePluginModule(path);
@@ -111,9 +115,9 @@ ScriptRuntime::ScriptRuntime()
 ScriptRuntime::~ScriptRuntime()
 {
     Shutdown();
-    if (Core::ServiceLocator::Contains<Core::Modules::ScriptModuleProvider>() &&
-        &Core::ServiceLocator::Get<Core::Modules::ScriptModuleProvider>() == &m_pluginModuleProvider)
-        Core::ServiceLocator::Remove<Core::Modules::ScriptModuleProvider>();
+    if (Core::ServiceLocator::Contains<Core::ScriptModuleProvider>() &&
+        &Core::ServiceLocator::Get<Core::ScriptModuleProvider>() == &m_pluginModuleProvider)
+        Core::ServiceLocator::Remove<Core::ScriptModuleProvider>();
     if (g_activeRuntime == this)
         g_activeRuntime = nullptr;
 }

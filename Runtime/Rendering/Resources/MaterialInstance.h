@@ -3,7 +3,7 @@
 #include "Material.h"
 #include "MaterialParameterSchema.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 NLS_RENDER_API bool ApplyMaterialParameter(Material& material,std::string_view name,
     const MaterialParameterValue& value,std::string& error);

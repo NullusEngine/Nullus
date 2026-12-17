@@ -1,4 +1,6 @@
 #include "RemotePackageSources.h"
+#include "Core/Filesystem/FileSystemQuery.h"
+#include "Core/Filesystem/FileSystem.h"
 #include "Plugins/RuntimeDeployment.h"
 #include "Platform/Process/ProcessRunner.h"
 #include "Core/Assets/PluginAssetPath.h"
@@ -20,8 +22,8 @@ namespace NLS::Packages
 {
 namespace
 {
-using Platform::Process::ProcessRunOptions;
-using Platform::Process::ProcessRunResult;
+using Platform::ProcessRunOptions;
+using Platform::ProcessRunResult;
 std::string Utf8(const std::filesystem::path& path)
 { const auto value = path.generic_u8string(); return {reinterpret_cast<const char*>(value.data()),value.size()}; }
 std::string Lower(std::string value)
@@ -96,7 +98,7 @@ void Download(const RemotePackageOptions& options, const std::string& initial, c
             "--noproxy","*","--dump-header",Utf8(headers),"--output","-"};
         if (!options.caCertificate.empty()) { run.arguments.push_back("--cacert"); run.arguments.push_back(Utf8(options.caCertificate)); }
         run.arguments.push_back("--url"); run.arguments.push_back(current);
-        Check(Platform::Process::Run(run),"HTTPS package download");
+        Check(Platform::Run(run),"HTTPS package download");
         std::istringstream input(Read(headers,1024*1024)); std::string line, location; int status = 0;
         while (std::getline(input,line))
         {
@@ -136,12 +138,15 @@ void GitPackageSource::Fetch(const PackageRequest& request, const std::filesyste
         run.arguments = prefix; run.arguments.insert(run.arguments.end(),arguments.begin(),arguments.end());
         run.stdoutFile = output; run.maxOutputBytes = output.empty() ? 8*1024*1024 : limits.maxDownloadBytes;
         run.monitoredDirectory = repository; run.maxDirectoryBytes = limits.maxDownloadBytes;
-        auto result = Platform::Process::Run(run); Check(result,"Git package operation"); return result.output;
+        auto result = Platform::Run(run); Check(result,"Git package operation"); return result.output;
     };
     auto init = std::vector<std::string>{"init","--bare","--template=" + Utf8(work / "empty-template")};
     if (request.revision.size() == 64) init.push_back("--object-format=sha256");
     init.push_back(Utf8(repository)); execute(std::move(init));
-    execute({"-C",Utf8(repository),"fetch","--no-tags","--no-recurse-submodules","--depth=1","--no-write-fetch-head",request.location,request.revision});
+    // FETCH_HEAD stays inside this disposable bare repository and is never
+    // interpreted. Avoid the newer --no-write-fetch-head option so the same
+    // isolated object extraction works with supported distro Git versions.
+    execute({"-C",Utf8(repository),"fetch","--no-tags","--no-recurse-submodules","--depth=1",request.location,request.revision});
     const auto type = execute({"-C",Utf8(repository),"cat-file","-t",request.revision});
     if (type != "commit\n" && type != "commit\r\n") throw std::runtime_error("Git package revision must identify a commit object");
     uint64_t received = 0;
@@ -166,7 +171,17 @@ void GitPackageSource::Fetch(const PackageRequest& request, const std::filesyste
         if (input.gcount()>=static_cast<std::streamsize>(pointer.size()) && std::string_view(first.data(),pointer.size())==pointer)
             throw std::runtime_error("Git LFS packages are not supported; publish a complete ZIP instead");
     }
-    std::filesystem::remove_all(work);
+    // Absent was a silent no-op in the original; only a real failure threw. The query restores that distinction
+    // because the facade reports both through one bool.
+    {
+        std::string cleanupDiagnostics;
+        if (!NLS::Core::GetFileSystem().Delete(work.string(), /*recurse=*/true, &cleanupDiagnostics) &&
+            NLS::Core::FilesystemQuery::Exists(work).error != NLS::Core::kFileSystemErrorNotFound)
+        {
+            throw std::runtime_error("registry workspace could not be removed: " + work.string() +
+                " (" + cleanupDiagnostics + ")");
+        }
+    }
 }
 struct RegistryPackageSource::Impl
 {
@@ -181,8 +196,14 @@ std::vector<Plugins::PluginManifest> RegistryPackageSource::Candidates(const Pac
 {
     ParseUrl(request.location);
     const auto work = std::filesystem::temp_directory_path() / ("NullusRegistry-" + NLS::Guid::New().ToString());
-    std::filesystem::create_directories(work);
-    struct Guard { std::filesystem::path path; ~Guard() { std::error_code ignored; std::filesystem::remove_all(path,ignored); } } guard{work};
+    // Fail-fast preserved: the throwing create_directories aborted here, and the rewrite still does.
+    {
+        std::string directoryDiagnostics;
+        if (!NLS::Core::GetFileSystem().CreatePath(work.string(), &directoryDiagnostics))
+            throw std::runtime_error("registry workspace could not be created: " + work.string() +
+                " (" + directoryDiagnostics + ")");
+    }
+    struct Guard { std::filesystem::path path; ~Guard() { (void)NLS::Core::GetFileSystem().Delete(path.string(), /*recurse=*/true); } } guard{work};
     const auto index = request.location.ends_with(".json") ? request.location : request.location + (request.location.ends_with('/') ? "index.json" : "/index.json");
     Download(m_impl->options,request.location,index,work / "index.json",8*1024*1024,request.cancel);
     const auto json = nlohmann::json::parse(Read(work / "index.json",8*1024*1024));
@@ -219,8 +240,15 @@ void RegistryPackageSource::Fetch(const PackageRequest& request, const std::file
     if (actual.id != selected->id || actual.version != selected->version ||
         nlohmann::json::parse(actual.raw) != nlohmann::json::parse(selected->raw))
         throw std::runtime_error("registry archive manifest does not match resolved metadata");
-    std::filesystem::remove(archive);
-    std::error_code ignored; std::filesystem::remove(archive.parent_path() / "download.zip.headers",ignored);
+    // The archive was just written, so there is no absent case: a false here is a genuine failure.
+    {
+        std::string cleanupDiagnostics;
+        if (!NLS::Core::GetFileSystem().Delete(archive.string(), /*recurse=*/false, &cleanupDiagnostics))
+            throw std::runtime_error("registry archive could not be removed: " + archive.string() +
+                " (" + cleanupDiagnostics + ")");
+    }
+    (void)NLS::Core::GetFileSystem().Delete((archive.parent_path() / "download.zip.headers").string(),
+        /*recurse=*/false);
 }
 RemotePackageOptions DefaultRemotePackageOptions()
 {

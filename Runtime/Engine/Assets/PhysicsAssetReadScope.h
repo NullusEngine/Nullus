@@ -1,9 +1,9 @@
 #pragma once
 #include "EngineDef.h"
-namespace NLS::Engine::Assets
+namespace NLS::Engine
 {
-// One lazy ArtifactDB snapshot per scene synchronization, shared by nested reads.
-// Leaving the outermost scope makes subsequent imports visible on the next sync.
+// One immutable runtime manifest per scene synchronization, shared by nested reads.
+// A newly published manifest takes effect after the outermost batch ends.
 class NLS_ENGINE_API PhysicsAssetReadScope final
 {
 public:

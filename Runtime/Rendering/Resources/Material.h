@@ -3,11 +3,11 @@
 #include <algorithm>
 #include <any>
 #include <array>
-#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -23,6 +23,7 @@
 #include "Rendering/RHI/Core/RHIPipeline.h"
 #include "Rendering/Resources/MaterialLayout.h"
 #include "Rendering/Resources/MaterialParameterBlock.h"
+#include "Rendering/Resources/MaterialResourceSet.h"
 #include "Rendering/Resources/ResourceBinding.h"
 #include "Rendering/Settings/EComparaisonAlgorithm.h"
 #include "Rendering/Settings/ECullFace.h"
@@ -32,11 +33,10 @@
 #include "Resources/Material.generated.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::Assets { struct MaterialAsset; }
+namespace NLS::Render { struct MaterialAsset; }
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
-    class MaterialResourceSet;
     struct MaterialRuntimeResource;
     struct MaterialPipelineStateOverrides;
     enum class MaterialSurfaceMode : uint8_t;
@@ -52,7 +52,7 @@ namespace NLS::Render::Resources
     };
     class Texture2D;
 }
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     class RHIDevice;
     class RHIBindingLayout;
@@ -62,17 +62,17 @@ namespace NLS::Render::RHI
     class RHIGraphicsPipeline;
 }
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
 class Driver;
 }
 
-namespace NLS::Render::Core
+namespace NLS::Render
 {
 class ABaseRenderer;
 }
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 struct MaterialPipelineStateOverrides
 {
@@ -83,24 +83,24 @@ struct MaterialPipelineStateOverrides
     std::optional<bool> alphaToCoverage, independentBlend, wireframe;
     std::optional<uint32_t> stencilWriteMask, sampleCount;
     std::optional<uint32_t> stencilReadMask,stencilReference;
-    std::optional<Settings::EComparaisonAlgorithm> stencilCompare;
-    std::optional<Settings::EOperation> stencilPassOp;
-    std::optional<Settings::EComparaisonAlgorithm> depthCompare;
-    std::optional<Settings::ECullFace> cullFace;
-    std::optional<RHI::TextureFormat> depthFormat;
-    std::optional<std::vector<RHI::TextureFormat>> colorFormats;
-    std::optional<std::vector<RHI::TextureColorSpace>> colorSpaces;
-    std::optional<std::vector<RHI::RHIRenderTargetBlendStateDesc>> renderTargetBlendStates;
-    std::array<RHI::TextureFormat, kInlineColorFormatCapacity> inlineColorFormats {};
-    std::array<RHI::TextureColorSpace, kInlineColorSpaceCapacity> inlineColorSpaces {};
-    std::array<RHI::RHIRenderTargetBlendStateDesc, kInlineRenderTargetBlendStateCapacity> inlineRenderTargetBlendStates {};
+    std::optional<EComparaisonAlgorithm> stencilCompare;
+    std::optional<EOperation> stencilPassOp;
+    std::optional<EComparaisonAlgorithm> depthCompare;
+    std::optional<ECullFace> cullFace;
+    std::optional<TextureFormat> depthFormat;
+    std::optional<std::vector<TextureFormat>> colorFormats;
+    std::optional<std::vector<TextureColorSpace>> colorSpaces;
+    std::optional<std::vector<RHIRenderTargetBlendStateDesc>> renderTargetBlendStates;
+    std::array<TextureFormat, kInlineColorFormatCapacity> inlineColorFormats {};
+    std::array<TextureColorSpace, kInlineColorSpaceCapacity> inlineColorSpaces {};
+    std::array<RHIRenderTargetBlendStateDesc, kInlineRenderTargetBlendStateCapacity> inlineRenderTargetBlendStates {};
     size_t inlineColorFormatCount = 0u;
     size_t inlineColorSpaceCount = 0u;
     size_t inlineRenderTargetBlendStateCount = 0u;
     bool inlineColorFormatsSet = false;
     bool inlineColorSpacesSet = false;
     bool inlineRenderTargetBlendStatesSet = false;
-    void SetColorFormats(std::span<const RHI::TextureFormat> formats)
+    void SetColorFormats(std::span<const TextureFormat> formats)
     {
         inlineColorFormatCount = 0u;
         inlineColorFormatsSet = true;
@@ -113,13 +113,13 @@ struct MaterialPipelineStateOverrides
             return;
         }
 
-        colorFormats = std::vector<RHI::TextureFormat>(formats.begin(), formats.end());
+        colorFormats = std::vector<TextureFormat>(formats.begin(), formats.end());
         inlineColorFormatsSet = false;
     }
 
     bool HasColorFormatsOverride() const { return inlineColorFormatsSet || colorFormats.has_value(); }
 
-    void SetColorSpaces(std::span<const RHI::TextureColorSpace> spaces)
+    void SetColorSpaces(std::span<const TextureColorSpace> spaces)
     {
         inlineColorSpaceCount = 0u;
         inlineColorSpacesSet = true;
@@ -132,13 +132,13 @@ struct MaterialPipelineStateOverrides
             return;
         }
 
-        colorSpaces = std::vector<RHI::TextureColorSpace>(spaces.begin(), spaces.end());
+        colorSpaces = std::vector<TextureColorSpace>(spaces.begin(), spaces.end());
         inlineColorSpacesSet = false;
     }
 
     bool HasColorSpacesOverride() const { return inlineColorSpacesSet || colorSpaces.has_value(); }
 
-    void SetRenderTargetBlendStates(std::span<const RHI::RHIRenderTargetBlendStateDesc> states)
+    void SetRenderTargetBlendStates(std::span<const RHIRenderTargetBlendStateDesc> states)
     {
         inlineRenderTargetBlendStateCount = 0u;
         inlineRenderTargetBlendStatesSet = true;
@@ -151,7 +151,7 @@ struct MaterialPipelineStateOverrides
             return;
         }
 
-        renderTargetBlendStates = std::vector<RHI::RHIRenderTargetBlendStateDesc>(states.begin(), states.end());
+        renderTargetBlendStates = std::vector<RHIRenderTargetBlendStateDesc>(states.begin(), states.end());
         inlineRenderTargetBlendStatesSet = false;
     }
 
@@ -160,32 +160,32 @@ struct MaterialPipelineStateOverrides
         return inlineRenderTargetBlendStatesSet || renderTargetBlendStates.has_value();
     }
 
-    std::span<const RHI::RHIRenderTargetBlendStateDesc> GetRenderTargetBlendStates() const
+    std::span<const RHIRenderTargetBlendStateDesc> GetRenderTargetBlendStates() const
     {
         if (renderTargetBlendStates.has_value())
-            return std::span<const RHI::RHIRenderTargetBlendStateDesc>(*renderTargetBlendStates);
+            return std::span<const RHIRenderTargetBlendStateDesc>(*renderTargetBlendStates);
         if (inlineRenderTargetBlendStatesSet)
-            return std::span<const RHI::RHIRenderTargetBlendStateDesc>(
+            return std::span<const RHIRenderTargetBlendStateDesc>(
                 inlineRenderTargetBlendStates.data(),
                 inlineRenderTargetBlendStateCount);
         return {};
     }
 
-    std::span<const RHI::TextureFormat> GetColorFormats() const
+    std::span<const TextureFormat> GetColorFormats() const
     {
         if (colorFormats.has_value())
-            return std::span<const RHI::TextureFormat>(*colorFormats);
+            return std::span<const TextureFormat>(*colorFormats);
         if (inlineColorFormatsSet)
-            return std::span<const RHI::TextureFormat>(inlineColorFormats.data(), inlineColorFormatCount);
+            return std::span<const TextureFormat>(inlineColorFormats.data(), inlineColorFormatCount);
         return {};
     }
 
-    std::span<const RHI::TextureColorSpace> GetColorSpaces() const
+    std::span<const TextureColorSpace> GetColorSpaces() const
     {
         if (colorSpaces.has_value())
-            return std::span<const RHI::TextureColorSpace>(*colorSpaces);
+            return std::span<const TextureColorSpace>(*colorSpaces);
         if (inlineColorSpacesSet)
-            return std::span<const RHI::TextureColorSpace>(inlineColorSpaces.data(), inlineColorSpaceCount);
+            return std::span<const TextureColorSpace>(inlineColorSpaces.data(), inlineColorSpaceCount);
         return {};
     }
 
@@ -237,7 +237,7 @@ struct MaterialPipelineStateOverrides
 };
 
 NLS_RENDER_API MaterialPipelineStateOverrides BuildMaterialPipelineStateOverrides(
-    const NLS::Render::ShaderLab::ShaderLabPassState& state);
+    const NLS::Render::ShaderLabPassState& state);
 
 enum class MaterialBindingDiagnosticSeverity : uint8_t
 {
@@ -276,12 +276,21 @@ public:
     // The public Material identity stays stable when a published base changes.
     void CopyRuntimeFrom(const Material& source);
     std::unique_ptr<Material> CreateDynamicCopy() const;
-    void SetExternalBuffer(std::string name,std::shared_ptr<RHI::RHIBuffer> buffer);
+
+    /// @brief Captures material inputs for deferred scene rendering.
+    /// @return A render-owned copy shared by proxies until the source changes.
+    /// @note Only the render thread may update the copy's resolved resources.
+    [[nodiscard]] std::shared_ptr<Material> CaptureRenderSnapshot() const;
+    void SetExternalBuffer(std::string name,std::shared_ptr<RHIBuffer> buffer);
     bool IsDynamicInstance() const { return m_dynamicInstance; }
     std::shared_ptr<const MaterialRuntimeResource> CaptureRuntimeResource(
-        const std::shared_ptr<RHI::RHIDevice>& device,const Shader* effectiveShader = nullptr) const;
-    void SetAssetData(std::shared_ptr<const NLS::Render::Assets::MaterialAsset> asset) { m_assetData=std::move(asset); }
-    const std::shared_ptr<const NLS::Render::Assets::MaterialAsset>& GetAssetData() const { return m_assetData; }
+        const std::shared_ptr<RHIDevice>& device,const Shader* effectiveShader = nullptr) const;
+    void SetAssetData(std::shared_ptr<const NLS::Render::MaterialAsset> asset)
+    { m_assetData=std::move(asset); m_assetBaseline.reset(); }
+    const std::shared_ptr<const NLS::Render::MaterialAsset>& GetAssetData() const { return m_assetData; }
+    void SetAssetBaseline(std::shared_ptr<const NLS::Render::MaterialAsset> baseline)
+    { m_assetBaseline=std::move(baseline); }
+    const std::shared_ptr<const NLS::Render::MaterialAsset>& GetAssetBaseline() const { return m_assetBaseline; }
 
     /**
      * Defines the shader to attach to this material instance
@@ -298,7 +307,7 @@ public:
 
     void RebuildBindingLayout();
     void RebuildBindingSet() const;
-    void RebuildBindingSet(const Shader* effectiveShader, const std::shared_ptr<RHI::RHIDevice>& device = {}) const;
+    void RebuildBindingSet(const Shader* effectiveShader, const std::shared_ptr<RHIDevice>& device = {}) const;
 
     /**
      * Set a shader uniform value
@@ -388,7 +397,9 @@ public:
     void DisableKeyword(std::string_view keyword);
     bool IsKeywordEnabled(std::string_view keyword) const;
     std::vector<std::string> GetShaderLabKeywordNames() const;
-    const NLS::Render::ShaderLab::ShaderLabKeywordSet& GetShaderLabKeywords() const;
+    /// @brief Copies the enabled keywords for this material.
+    /// @return The keywords at the time of the call.
+    NLS::Render::ShaderLabKeywordSet GetShaderLabKeywords() const;
 
     /**
      * Returns true if the material is blendable
@@ -431,7 +442,7 @@ public:
     /**
      * Generate a state mask with the current material settings
      */
-    const Data::StateMask GenerateStateMask() const;
+    const StateMask GenerateStateMask() const;
 
     const MaterialParameterBlock& GetParameterBlock() const;
 
@@ -440,41 +451,63 @@ public:
      */
     const std::map<std::string, std::any>& GetUniformsData() const;
 
-    struct MaterialRuntimeState;  // Forward declaration for public methods
-
     // Formal RHI methods - exposed for renderer direct access
-    std::shared_ptr<RHI::RHIGraphicsPipeline> BuildRecordedGraphicsPipeline(
-        const std::shared_ptr<RHI::RHIDevice>& device,
-        const std::shared_ptr<RHI::PipelineCache>& pipelineCache,
-        Settings::EPrimitiveMode primitiveMode,
-        const Data::PipelineState& pipelineState,
+    std::shared_ptr<RHIGraphicsPipeline> BuildRecordedGraphicsPipeline(
+        const std::shared_ptr<RHIDevice>& device,
+        const std::shared_ptr<PipelineCache>& pipelineCache,
+        EPrimitiveMode primitiveMode,
+        const PipelineState& pipelineState,
         MaterialPipelineStateOverrides overrides = {},
         bool* hasPipelineLayout = nullptr,
         bool* hasVertexShader = nullptr,
         bool* hasFragmentShader = nullptr,
         const Shader* effectiveShader = nullptr) const;
-    MaterialRuntimeState& GetRuntimeState() const;
     void ResetRuntimeState() const;
     void EnsureShaderGenerationCacheCurrent() const;
     void InvalidateExplicitBindingSetCache() const;
-    std::shared_ptr<RHI::RHIBindingSet> GetRecordedBindingSet(const std::shared_ptr<RHI::RHIDevice>& device) const;
-    std::shared_ptr<RHI::RHIBindingSet> GetRecordedBindingSet(
-        const std::shared_ptr<RHI::RHIDevice>& device,
+    std::shared_ptr<RHIBindingSet> GetRecordedBindingSet(const std::shared_ptr<RHIDevice>& device) const;
+    std::shared_ptr<RHIBindingSet> GetRecordedBindingSet(
+        const std::shared_ptr<RHIDevice>& device,
         const Shader* effectiveShader) const;
-    const MaterialResourceSet& GetBindingSet() const;
-    const std::shared_ptr<RHI::RHIBindingLayout>& GetExplicitBindingLayout(const std::shared_ptr<RHI::RHIDevice>& device) const;
-    const std::shared_ptr<RHI::RHIBindingLayout>& GetExplicitBindingLayout(
-        const std::shared_ptr<RHI::RHIDevice>& device,
+    /// @brief Rebuilds the material resources and captures their bindings.
+    /// @return A copy independent of subsequent cache invalidations.
+    MaterialResourceSet GetBindingSet() const;
+    /// @brief Resolves the material binding layout.
+    /// @param device Device that owns the resource.
+    /// @return A retained handle, or null if resolution failed.
+    std::shared_ptr<RHIBindingLayout> GetExplicitBindingLayout(const std::shared_ptr<RHIDevice>& device) const;
+    /// @brief Resolves the material binding layout.
+    /// @param device Device that owns the resource.
+    /// @param effectiveShader Pass shader, or null to use the primary shader.
+    /// @return A retained handle, or null if resolution failed.
+    std::shared_ptr<RHIBindingLayout> GetExplicitBindingLayout(
+        const std::shared_ptr<RHIDevice>& device,
         const Shader* effectiveShader) const;
-    const std::shared_ptr<RHI::RHIBindingSet>& GetExplicitBindingSet(const std::shared_ptr<RHI::RHIDevice>& device) const;
-    const std::shared_ptr<RHI::RHIBindingSet>& GetExplicitBindingSet(
-        const std::shared_ptr<RHI::RHIDevice>& device,
+    /// @brief Resolves the material binding set.
+    /// @param device Device that owns the resource.
+    /// @return A retained handle, or null if resolution failed.
+    std::shared_ptr<RHIBindingSet> GetExplicitBindingSet(const std::shared_ptr<RHIDevice>& device) const;
+    /// @brief Resolves the material binding set.
+    /// @param device Device that owns the resource.
+    /// @param effectiveShader Pass shader, or null to use the primary shader.
+    /// @return A retained handle, or null if resolution failed.
+    std::shared_ptr<RHIBindingSet> GetExplicitBindingSet(
+        const std::shared_ptr<RHIDevice>& device,
         const Shader* effectiveShader) const;
-    const std::shared_ptr<RHI::RHIPipelineLayout>& GetExplicitPipelineLayout(const std::shared_ptr<RHI::RHIDevice>& device) const;
-    const std::shared_ptr<RHI::RHIPipelineLayout>& GetExplicitPipelineLayout(
-        const std::shared_ptr<RHI::RHIDevice>& device,
+    /// @brief Resolves the graphics pipeline layout.
+    /// @param device Device that owns the resource.
+    /// @return A retained handle, or null if resolution failed.
+    std::shared_ptr<RHIPipelineLayout> GetExplicitPipelineLayout(const std::shared_ptr<RHIDevice>& device) const;
+    /// @brief Resolves the graphics pipeline layout.
+    /// @param device Device that owns the resource.
+    /// @param effectiveShader Pass shader, or null to use the primary shader.
+    /// @return A retained handle, or null if resolution failed.
+    std::shared_ptr<RHIPipelineLayout> GetExplicitPipelineLayout(
+        const std::shared_ptr<RHIDevice>& device,
         const Shader* effectiveShader) const;
-    const std::vector<MaterialBindingDiagnostic>& GetLastExplicitBindingDiagnostics() const;
+    /// @brief Captures the latest explicit binding diagnostics.
+    /// @return Diagnostics independent of subsequent binding requests.
+    std::vector<MaterialBindingDiagnostic> GetLastExplicitBindingDiagnostics() const;
     bool HasExplicitBindingErrors() const;
     bool RequiresPassDescriptorSet() const;
     bool RequiresPassDescriptorSet(const Shader* effectiveShader) const;
@@ -505,11 +538,11 @@ public:
     void ClearTextureResourcePath(const std::string& name);
     std::string GetTextureResourcePath(const std::string& name) const;
     const std::map<std::string, std::string>& GetTextureResourcePaths() const;
-    void SetSamplerOverride(const std::string& name, const RHI::SamplerDesc& sampler);
+    void SetSamplerOverride(const std::string& name, const SamplerDesc& sampler);
     void ClearSamplerOverride(const std::string& name);
     void ClearSamplerOverrides();
-    const RHI::SamplerDesc* GetSamplerOverride(const std::string& name) const;
-    const std::map<std::string, RHI::SamplerDesc>& GetSamplerOverrides() const;
+    const SamplerDesc* GetSamplerOverride(const std::string& name) const;
+    const std::map<std::string, SamplerDesc>& GetSamplerOverrides() const;
     uint64_t GetInstanceId() const;
     uint64_t GetParameterRevision() const;
     uint64_t GetRenderStateRevision() const;
@@ -538,25 +571,18 @@ protected:
     std::unordered_map<std::string, Shader*> m_shaderLabPassShadersByLightMode;
     MaterialParameterBlock m_parameterBlock;
     std::map<std::string, std::string> m_textureResourcePaths;
-    std::map<std::string, RHI::SamplerDesc> m_samplerOverrides;
-    std::map<std::string,std::shared_ptr<RHI::RHIBuffer>> m_externalBuffers;
-    NLS::Render::ShaderLab::ShaderLabKeywordSet m_shaderLabKeywords;
+    std::map<std::string, SamplerDesc> m_samplerOverrides;
+    std::map<std::string,std::shared_ptr<RHIBuffer>> m_externalBuffers;
+    NLS::Render::ShaderLabKeywordSet m_shaderLabKeywords;
     MaterialLayout m_materialLayout;
     ResourceBindingLayout m_bindingLayout;
-    /**
-     * Lazily created, and created from more than one thread: the game thread
-     * builds material state while the render thread resolves prepared draws from
-     * the same material. A plain unique_ptr assignment lets the loser of that
-     * race destroy the state the winner is already using, which surfaced as a
-     * shared_ptr control-block access violation inside
-     * Material::GetExplicitPipelineLayout. Publish through an atomic pointer so
-     * every caller keeps observing the same state object.
-     */
-    mutable std::atomic<MaterialRuntimeState*> m_runtimeState { nullptr };
+    // Shader generation refresh can re-enter binding construction through FillUniform.
+    mutable std::recursive_mutex m_runtimeMutex;
 
     bool m_blendable = false;
     bool m_dynamicInstance = false;
-    std::shared_ptr<const NLS::Render::Assets::MaterialAsset> m_assetData;
+    std::shared_ptr<const NLS::Render::MaterialAsset> m_assetData;
+    std::shared_ptr<const NLS::Render::MaterialAsset> m_assetBaseline;
     std::map<std::string,std::shared_ptr<class TextureCube>> m_ownedCubeTextures;
     std::map<std::string,std::shared_ptr<class Texture2D>> m_ownedTextures2D;
     MaterialSurfaceMode m_surfaceMode;
@@ -571,13 +597,19 @@ protected:
     mutable uint64_t m_bindingRevision = 1u;
 
 private:
+    struct MaterialRuntimeState;
+    std::unique_ptr<MaterialRuntimeState> m_runtimeState;
+
+    /// @brief Copies shader and parameter inputs while both materials are locked.
+    /// @param source Material supplying the inputs.
+    void CopyInputsFrom(const Material& source);
     void TouchRenderStateRevision();
     void PruneStaleExplicitShaderGenerationEntries(
         uint64_t shaderInstanceId,
         uint64_t shaderGeneration) const;
 
-    friend class NLS::Render::Context::Driver;
-    friend class NLS::Render::Core::ABaseRenderer;
+    friend class NLS::Render::Driver;
+    friend class NLS::Render::ABaseRenderer;
 };
 
 enum class MaterialSurfaceMode : uint8_t
@@ -592,6 +624,6 @@ NLS_RENDER_API std::optional<MaterialSurfaceMode> ParseMaterialSurfaceMode(const
 NLS_RENDER_API bool MaterialIdentitySuggestsDecal(
     std::string_view displayName,
     std::string_view sourceSubAsset);
-} // namespace NLS::Render::Resources
+} // namespace NLS::Render
 
 #include "Rendering/Resources/Material.inl"

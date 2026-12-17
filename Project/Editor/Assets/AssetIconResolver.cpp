@@ -6,14 +6,13 @@
 
 #include "Assets/AssetMeta.h"
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
-    using Icons::IconId;
-
     constexpr IconId kDefaultIcon { "editor.icon.asset.default" };
     constexpr IconId kFolderIcon { "editor.icon.asset.folder" };
+    constexpr IconId kFolderEmptyIcon { "editor.icon.asset.folder-empty" };
     constexpr IconId kTextureIcon { "editor.icon.asset.texture" };
     constexpr IconId kMaterialIcon { "editor.icon.asset.material" };
     constexpr IconId kMeshIcon { "editor.icon.asset.mesh" };
@@ -33,6 +32,15 @@ namespace
     constexpr IconId kVfxEmitterIcon { "editor.icon.asset.vfx-emitter" };
     constexpr IconId kShaderGraphIcon { "editor.icon.asset.shader-graph" };
     constexpr IconId kShaderFunctionIcon { "editor.icon.asset.shader-function" };
+    constexpr IconId kAnimationClipIcon { "editor.icon.asset.animation-clip" };
+    constexpr IconId kAnimationGraphIcon { "editor.icon.asset.animation-graph" };
+    constexpr IconId kBlendSpaceIcon { "editor.icon.asset.blend-space" };
+    constexpr IconId kBoneMaskIcon { "editor.icon.asset.bone-mask" };
+    constexpr IconId kInputActionsIcon { "editor.icon.asset.input-actions" };
+    constexpr IconId kInputProfileIcon { "editor.icon.asset.input-profile" };
+    constexpr IconId kPhysicsMaterialIcon { "editor.icon.asset.physics-material" };
+    constexpr IconId kCollisionMeshIcon { "editor.icon.asset.collision-mesh" };
+    constexpr IconId kPhysicsShapeIcon { "editor.icon.asset.physics-shape" };
 
     std::string ToLower(std::string p_text)
     {
@@ -51,10 +59,10 @@ AssetIconResolver& AssetIconResolver::Default()
     return resolver;
 }
 
-Icons::IconId AssetIconResolver::ResolveAssetType(
-    const NLS::Core::Assets::AssetType p_type) const
+IconId AssetIconResolver::ResolveAssetType(
+    const NLS::Core::AssetType p_type) const
 {
-    using NLS::Core::Assets::AssetType;
+    using NLS::Core::AssetType;
     switch (p_type)
     {
     case AssetType::ModelScene:      return kMeshIcon;
@@ -70,12 +78,21 @@ Icons::IconId AssetIconResolver::ResolveAssetType(
     case AssetType::Prefab:          return kPrefabIcon;
     case AssetType::ECSPrefab:       return kPrefabIcon;
     case AssetType::Font:            return kFontIcon;
-    case AssetType::UIDocument:      return kUIDocumentIcon;
+    case AssetType::VisualTreeAsset:      return kUIDocumentIcon;
     case AssetType::UIStyleSheet:    return kUIStyleIcon;
     case AssetType::LocalizationTable: return kLocalizationIcon;
     case AssetType::VfxSystem:       return kVfxSystemIcon;
     case AssetType::VfxScript:       return kVfxScriptIcon;
     case AssetType::VfxEmitter:      return kVfxEmitterIcon;
+    case AssetType::AnimationClip:   return kAnimationClipIcon;
+    case AssetType::AnimationGraph:  return kAnimationGraphIcon;
+    case AssetType::BlendSpace:      return kBlendSpaceIcon;
+    case AssetType::BoneMask:        return kBoneMaskIcon;
+    case AssetType::InputActions:    return kInputActionsIcon;
+    case AssetType::InputProfile:    return kInputProfileIcon;
+    case AssetType::PhysicsMaterial: return kPhysicsMaterialIcon;
+    case AssetType::CollisionMesh:   return kCollisionMeshIcon;
+    case AssetType::PhysicsShape:    return kPhysicsShapeIcon;
 
     case AssetType::Unknown:
     case AssetType::Count:
@@ -84,7 +101,7 @@ Icons::IconId AssetIconResolver::ResolveAssetType(
     return kDefaultIcon;
 }
 
-Icons::IconId AssetIconResolver::ResolvePath(const std::string_view p_path) const
+IconId AssetIconResolver::ResolvePath(const std::string_view p_path) const
 {
     const std::filesystem::path path{ std::string(p_path) };
     const std::string extension = NormalizeExtension(path.extension().string());
@@ -97,10 +114,10 @@ Icons::IconId AssetIconResolver::ResolvePath(const std::string_view p_path) cons
     if (extension == ".lua")
         return kLuaIcon;
 
-    return ResolveAssetType(NLS::Core::Assets::InferAssetType(path));
+    return ResolveAssetType(NLS::Core::InferAssetType(path));
 }
 
-Icons::IconId AssetIconResolver::ResolveImporter(const std::string_view p_importerId) const
+IconId AssetIconResolver::ResolveImporter(const std::string_view p_importerId) const
 {
     if (p_importerId.empty())
         return kDefaultIcon;
@@ -109,9 +126,9 @@ Icons::IconId AssetIconResolver::ResolveImporter(const std::string_view p_import
     return found != m_importerIcons.end() ? IconId{ found->second } : kDefaultIcon;
 }
 
-Icons::IconId AssetIconResolver::ResolveBrowserType(const AssetBrowserItemType p_type) const
+IconId AssetIconResolver::ResolveBrowserType(const AssetBrowserItemType p_type) const
 {
-    using NLS::Core::Assets::AssetType;
+    using NLS::Core::AssetType;
     switch (p_type)
     {
     case AssetBrowserItemType::Folder:  return kFolderIcon;
@@ -123,6 +140,7 @@ Icons::IconId AssetIconResolver::ResolveBrowserType(const AssetBrowserItemType p
     case AssetBrowserItemType::Shader:  return ResolveAssetType(AssetType::Shader);
     case AssetBrowserItemType::Scene:   return ResolveAssetType(AssetType::Scene);
     case AssetBrowserItemType::Script:  return ResolveAssetType(AssetType::Script);
+    case AssetBrowserItemType::Audio:   return kAudioIcon;
     case AssetBrowserItemType::All:
     case AssetBrowserItemType::Other:
     case AssetBrowserItemType::Count:
@@ -131,11 +149,16 @@ Icons::IconId AssetIconResolver::ResolveBrowserType(const AssetBrowserItemType p
     return kDefaultIcon;
 }
 
-Icons::IconId AssetIconResolver::ResolveThumbnailFallback(
+IconId AssetIconResolver::ResolveFolderIcon(const bool empty) const
+{
+    return empty ? kFolderEmptyIcon : kFolderIcon;
+}
+
+IconId AssetIconResolver::ResolveThumbnailFallback(
     const AssetThumbnailKind p_kind,
     const std::string_view p_sourcePath) const
 {
-    using NLS::Core::Assets::AssetType;
+    using NLS::Core::AssetType;
     switch (p_kind)
     {
     case AssetThumbnailKind::Texture:        return ResolveAssetType(AssetType::Texture);
@@ -146,6 +169,7 @@ Icons::IconId AssetIconResolver::ResolveThumbnailFallback(
         if (!p_sourcePath.empty())
             return ResolvePath(p_sourcePath);
         break;
+    case AssetThumbnailKind::AudioWaveform: return kAudioIcon;
     case AssetThumbnailKind::GenericPreview:
     case AssetThumbnailKind::Count:
         break;
@@ -155,7 +179,7 @@ Icons::IconId AssetIconResolver::ResolveThumbnailFallback(
 
 void AssetIconResolver::RegisterExtension(
     const std::string_view p_extension,
-    const Icons::IconId p_icon)
+    const IconId p_icon)
 {
     if (p_extension.empty() || p_icon.value.empty())
         return;
@@ -164,7 +188,7 @@ void AssetIconResolver::RegisterExtension(
 
 void AssetIconResolver::RegisterImporter(
     const std::string_view p_importerId,
-    const Icons::IconId p_icon)
+    const IconId p_icon)
 {
     if (p_importerId.empty() || p_icon.value.empty())
         return;

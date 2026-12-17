@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <filesystem>
 
-namespace NLS::Core::ResourceManagement
+namespace NLS::Core
 {
 namespace
 {
@@ -53,11 +53,11 @@ size_t ResourceLifetimeRegistry::CountActiveLeases(const ResourceEntry& entry)
 }
 
 void RecordResourceLifetimeTelemetry(
-    const NLS::Core::Assets::ArtifactLoadTelemetryStage stage,
+    const NLS::Core::ArtifactLoadTelemetryStage stage,
     const std::string& path,
     const size_t byteCount)
 {
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
+    NLS::Core::RecordArtifactLoadTelemetry({
         stage,
         {},
         byteCount,
@@ -124,7 +124,7 @@ ResourceId ResourceLifetimeRegistry::Acquire(const ResourceLifetimeAcquireReques
     }
 
     RecordResourceLifetimeTelemetry(
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::LifetimeAcquire,
+        NLS::Core::ArtifactLoadTelemetryStage::LifetimeAcquire,
         resource->key.normalizedPath,
         resource->estimatedBytes);
 
@@ -159,7 +159,7 @@ void ResourceLifetimeRegistry::Release(
         }
         resource->lastUsed = ++m_useCounter;
         RecordResourceLifetimeTelemetry(
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::LifetimeRelease,
+            NLS::Core::ArtifactLoadTelemetryStage::LifetimeRelease,
             resource->key.normalizedPath,
             resource->estimatedBytes);
     }
@@ -205,6 +205,7 @@ void ResourceLifetimeRegistry::InvalidateResource(
     resource->evictionPending = false;
     resource->evicted = false;
     resource->lastUsed = ++m_useCounter;
+    ++m_invalidationCount;
 }
 
 void ResourceLifetimeRegistry::ReleaseOwner(const std::string& ownerToken)
@@ -238,7 +239,7 @@ void ResourceLifetimeRegistry::ReleaseOwnerLocked(const std::string& ownerToken)
             resource->ownerLeases.end());
         resource->lastUsed = m_useCounter;
         RecordResourceLifetimeTelemetry(
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::LifetimeRelease,
+            NLS::Core::ArtifactLoadTelemetryStage::LifetimeRelease,
             resource->key.normalizedPath,
             resource->estimatedBytes);
     }
@@ -357,6 +358,8 @@ bool ResourceLifetimeRegistry::CompleteEviction(
     resource->evicted = true;
     resource->ownerLeases.clear();
     resource->lastUsed = ++m_useCounter;
+    ++m_generationAdvanceCount;
+    ++m_evictionCount;
     return true;
 }
 
@@ -365,6 +368,9 @@ ResourceLifetimeDiagnosticSnapshot ResourceLifetimeRegistry::CreateDiagnosticSna
     std::lock_guard lock(m_mutex);
     ResourceLifetimeDiagnosticSnapshot snapshot;
     snapshot.ownerCount = m_owners.size();
+    snapshot.generationAdvanceCount = m_generationAdvanceCount;
+    snapshot.evictionCount = m_evictionCount;
+    snapshot.invalidationCount = m_invalidationCount;
 
     for (const auto& resource : m_resources)
     {

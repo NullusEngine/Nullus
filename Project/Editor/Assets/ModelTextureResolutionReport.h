@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 struct ModelTextureResolutionReport
 {

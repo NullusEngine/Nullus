@@ -6,7 +6,7 @@
 
 #include <vector>
 
-namespace NLS::Engine::Serialize
+namespace NLS::Engine
 {
 struct PropertyRecord;
 }
@@ -14,8 +14,6 @@ struct PropertyRecord;
 namespace NLS::Engine
 {
 class GameObject;
-namespace Components
-{
 CLASS(NLS_ENGINE_API Component) : public NLS::Object
 {
 public:
@@ -79,14 +77,14 @@ public:
     // generated field overrides).  The engine owns the graph format while
     // the component owns its payload, so the dependency stays one-way.
     virtual bool SerializeObjectGraphProperties(
-        std::vector<NLS::Engine::Serialize::PropertyRecord>& properties) const
+        std::vector<NLS::Engine::PropertyRecord>& properties) const
     {
         (void)properties;
         return false;
     }
 
     virtual bool DeserializeObjectGraphProperties(
-        const std::vector<NLS::Engine::Serialize::PropertyRecord>& properties)
+        const std::vector<NLS::Engine::PropertyRecord>& properties)
     {
         (void)properties;
         return false;
@@ -111,6 +109,7 @@ protected:
     // Propagate render-affecting component changes to the owning scene without
     // making the component depend on SceneSystem headers.
     void MarkRenderStateChanged();
+    void MarkHierarchyRenderStateChanged();
 
     GameObject* m_owner = nullptr;
     bool m_enabled = true;
@@ -120,8 +119,7 @@ protected:
     bool m_runtimeStarted = false;
     bool m_runtimeDestroyed = false;
 };
-} // namespace Components
 
 } // namespace NLS::Engine
 
-namespace NLS::Engine::SceneSystem { class Scene; }
+namespace NLS::Engine { class Scene; }

@@ -97,11 +97,33 @@ fi
 
 for config in Debug Release; do
     build_dir="${BUILD_ROOT}-${config,,}"
-    cmake -S "${ROOT_DIR}" -B "${build_dir}" -G Ninja \
-        -DCMAKE_BUILD_TYPE="${config}" \
-        -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-        -DNLS_RENDER_API=Vulkan \
-        -DNLS_BUILD_TESTS=ON
+    cache_file="${build_dir}/CMakeCache.txt"
+    expected_cc="$(command -v "${CC}")"
+    expected_cxx="$(command -v "${CXX}")"
+    need_configure=0
+    if [[ ! -f "${cache_file}" || "${NLS_FORCE_CMAKE_CONFIGURE:-}" == 1 ]]; then
+        need_configure=1
+    elif ! grep -Fqx -- "CMAKE_GENERATOR:INTERNAL=Ninja" "${cache_file}"; then
+        echo "The existing ${build_dir} cache uses another CMake generator." >&2
+        exit 1
+    elif ! grep -Fqx -- "CMAKE_BUILD_TYPE:STRING=${config}" "${cache_file}" \
+        || ! grep -Fqx -- "CMAKE_EXPORT_COMPILE_COMMANDS:BOOL=ON" "${cache_file}" \
+        || ! grep -Fqx -- "NLS_RENDER_API:STRING=Vulkan" "${cache_file}" \
+        || ! grep -Fqx -- "NLS_BUILD_TESTS:BOOL=ON" "${cache_file}" \
+        || ! grep -Fqx -- "CMAKE_C_COMPILER:FILEPATH=${expected_cc}" "${cache_file}" \
+        || ! grep -Fqx -- "CMAKE_CXX_COMPILER:FILEPATH=${expected_cxx}" "${cache_file}"; then
+        need_configure=1
+    fi
+    if [[ "${need_configure}" == 1 ]]; then
+        echo "[Build] Configuring CMake in ${build_dir}."
+        cmake -S "${ROOT_DIR}" -B "${build_dir}" -G Ninja \
+            -DCMAKE_BUILD_TYPE="${config}" \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DNLS_RENDER_API=Vulkan \
+            -DNLS_BUILD_TESTS=ON
+    else
+        echo "[Build] Reusing CMake cache in ${build_dir}."
+    fi
     cmake --build "${build_dir}" --target Editor NullusUnitTests -j "${NLS_BUILD_JOBS:-$(nproc)}"
     ctest --test-dir "${build_dir}" --output-on-failure
 done

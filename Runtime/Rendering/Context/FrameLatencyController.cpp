@@ -5,9 +5,10 @@
 
 #include <Debug/Logger.h>
 
+#include "Profiling/Profiler.h"
 #include "Rendering/Context/RenderingThreadSystem.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     FrameLatencyController::FrameLatencyController(const uint32_t maxFramesInFlight)
         : m_maxFramesInFlight((std::max)(1u, maxFramesInFlight))
@@ -36,7 +37,7 @@ namespace NLS::Render::Context
             {
                 m_failureDiagnostic = diagnostic.empty() ? "Frame latency fence failed" : diagnostic;
                 m_stopped = true;
-                m_condition.notify_all();
+                NotifyFenceProgress();
                 break;
             }
         }
@@ -91,13 +92,45 @@ namespace NLS::Render::Context
                         std::to_string(m_openFrames.size()) + " maxFramesInFlight=" +
                         std::to_string(m_maxFramesInFlight));
                 }
+                uint64_t progressGeneration;
+                {
+                    std::lock_guard progressLock(m_progress->mutex);
+                    progressGeneration = m_progress->generation;
+                }
                 lock.unlock();
                 (void)RenderingThreadSystem::PumpGameThreadTasks();
                 lock.lock();
                 (void)RefreshCompletedFramesLocked();
                 if (!m_stopped && !hasCapacity())
-                    m_condition.wait_until(lock,
-                        (std::min)(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(1)));
+                {
+                    const char* waitReason = "FrameAdmission::WaitUnarmedReservation";
+                    if (!m_openFrames.empty() && m_openFrames.front().fence.has_value())
+                    {
+                        const auto target = m_openFrames.front().fence->GetTargetSubmitSequence();
+                        const auto* source = RenderCommandDispatcher::GetSequenceSource();
+                        waitReason = source != nullptr && source->GetSubmitSequence() < target
+                            ? "FrameAdmission::WaitSubmitSequence" : "FrameAdmission::WaitRenderMarker";
+                    }
+                    lock.unlock();
+#if defined(NLS_ENABLE_TEST_HOOKS)
+                    if (m_beforeProgressWait) m_beforeProgressWait();
+                    const auto slice = m_progressWaitSlice;
+#else
+                    const auto slice = std::chrono::milliseconds(1);
+#endif
+                    {
+                        NLS_PROFILE_NAMED_SCOPE("FrameAdmission::WaitForFenceProgress");
+                        NLS_PROFILE_NAMED_SCOPE(waitReason);
+                        std::unique_lock progressLock(m_progress->mutex);
+                        // Preserve notifications arriving after the last fence
+                        // check and before wait registration. Timed pumping is a
+                        // fallback for game-thread tasks and standalone fences.
+                        m_progress->condition.wait_until(progressLock,
+                            (std::min)(deadline, std::chrono::steady_clock::now() + slice),
+                            [&] { return m_progress->generation != progressGeneration; });
+                    }
+                    lock.lock();
+                }
             }
             m_totalStallTimeNanoseconds += static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -116,6 +149,11 @@ namespace NLS::Render::Context
         return id;
     }
 
+    void FrameLatencyController::NotifyFenceProgress()
+    {
+        m_progress->Notify();
+    }
+
     bool FrameLatencyController::ArmFrameFence(const uint64_t frameId, RenderCommandFence fence)
     {
         if (!fence.IsValid())
@@ -126,7 +164,19 @@ namespace NLS::Render::Context
         if (frame == m_openFrames.end() || frame->fence.has_value())
             return false;
         frame->fence = std::move(fence);
-        m_condition.notify_all();
+
+        {
+            const std::weak_ptr<FenceProgressState> progress = m_progress;
+            frame->fence->NotifyOnRenderCompletion([progress]
+            {
+                if (const auto state = progress.lock())
+                {
+                    NLS_PROFILE_NAMED_SCOPE("FrameAdmission::RenderMarkerReady");
+                    state->Notify();
+                }
+            });
+        }
+        NotifyFenceProgress();
         return true;
     }
 
@@ -141,16 +191,17 @@ namespace NLS::Render::Context
             m_openFrames.erase(frame);
             ++m_retiredFrameCount;
         }
-        m_condition.notify_all();
+        NotifyFenceProgress();
         return true;
     }
 
     uint32_t FrameLatencyController::PollCompletedFrames()
     {
+        NLS_PROFILE_NAMED_SCOPE("FrameLatencyController::PollCompletedFrames");
         std::lock_guard lock(m_mutex);
         const uint32_t completed = RefreshCompletedFramesLocked();
         if (completed != 0u)
-            m_condition.notify_all();
+            NotifyFenceProgress();
         return completed;
     }
 
@@ -170,7 +221,7 @@ namespace NLS::Render::Context
             m_openFrames.pop_front();
             ++m_retiredFrameCount;
         }
-        m_condition.notify_all();
+        NotifyFenceProgress();
         return true;
     }
 
@@ -187,7 +238,7 @@ namespace NLS::Render::Context
             }
         }
         if (droppedCount != 0u)
-            m_condition.notify_all();
+            NotifyFenceProgress();
         return droppedCount;
     }
 #endif
@@ -198,7 +249,7 @@ namespace NLS::Render::Context
             std::lock_guard lock(m_mutex);
             m_stopped = true;
         }
-        m_condition.notify_all();
+        NotifyFenceProgress();
     }
 
     void FrameLatencyController::Reset()
@@ -210,7 +261,7 @@ namespace NLS::Render::Context
             m_stopped = false;
             m_failureDiagnostic.clear();
         }
-        m_condition.notify_all();
+        NotifyFenceProgress();
     }
 
     void FrameLatencyController::SetMaxFramesInFlight(const uint32_t maxFramesInFlight)
@@ -219,7 +270,7 @@ namespace NLS::Render::Context
             std::lock_guard lock(m_mutex);
             m_maxFramesInFlight = (std::max)(1u, maxFramesInFlight);
         }
-        m_condition.notify_all();
+        NotifyFenceProgress();
     }
 
     uint32_t FrameLatencyController::GetMaxFramesInFlight() const

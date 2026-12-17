@@ -7,7 +7,7 @@
 #include "Rendering/ForwardSceneRenderer.h"
 #include "EngineDef.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 	enum class NLS_ENGINE_API SceneRendererKind : uint8_t
 	{
@@ -21,7 +21,7 @@ namespace NLS::Engine::Rendering
 	}
 
 	inline std::unique_ptr<BaseSceneRenderer> CreateSceneRenderer(
-		NLS::Render::Context::Driver& driver,
+		NLS::Render::Driver& driver,
 		const SceneRendererKind kind = SceneRendererKind::Deferred,
 		const DeferredSceneRenderer::ConstructionOptions deferredOptions = {})
 	{

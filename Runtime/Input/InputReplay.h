@@ -12,7 +12,8 @@ enum class ReplayOperation : uint8_t
     Event, Definition, Profile, PushContext, PopContext, EnableContext,
     DisableContext, PairDevice, UnpairDevice, BlockDevice, SuspendUser,
     EnableUser, CancelUser, SuspendDomain, AdvanceTime, Update, FixedTick, EndFrame,
-    FinishEventPump
+    FinishEventPump, UpdateUser, DispatchDynamic, RemoveUser, PrimaryModifier,
+    FixedBuffer, UserEpoch, RebindingSuspension
 };
 
 struct InputReplayRecord
@@ -31,6 +32,7 @@ struct InputReplayRecord
     InputEvent event;
     std::shared_ptr<const CompiledInput> definition;
     InputProfile profile;
+    uint64_t sequence = 0; // Original action/lifecycle sequence when recording.
 };
 
 struct InputReplayBatch
@@ -47,4 +49,8 @@ struct InputReplayBatch
 // upper adapter; the input kernel has no serialization/asset dependency.
 NLS_INPUT_API bool ReplayInput(std::span<const InputReplayRecord> records,
     std::vector<InputReplayBatch>& result, std::vector<std::string>& diagnostics);
+// Streaming consumers can verify long recordings without retaining every
+// frame's action snapshots. The borrowed batch is valid only in the callback.
+NLS_INPUT_API bool VisitInputReplay(std::span<const InputReplayRecord> records,
+    const std::function<void(const InputReplayBatch&)>& visit, std::vector<std::string>& diagnostics);
 }

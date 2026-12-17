@@ -1,8 +1,12 @@
 #include "Panels/HierarchyUndo.h"
 #include "Undo/EditorUndoMutationContext.h"
 #include "Undo/ObjectUndoTarget.h"
+#include "Undo/SceneUndoScopeResolver.h"
 
+#include "Assets/AssetImporterFacade.h"
 #include "Assets/EditorAssetDragPayload.h"
+#include "Assets/EditorAssetPath.h"
+#include "Assets/EditorAssetPathUtils.h"
 #include "Core/EditorActions.h"
 #include "Core/SceneSelection.h"
 #include <Components/TransformComponent.h>
@@ -22,6 +26,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -32,30 +37,22 @@
 #include <utility>
 #include <vector>
 
-namespace NLS::Editor::Panels::HierarchyUndo
+namespace NLS::Editor
 {
 namespace
 {
-using Undo::IEditorUndoCommand;
-using Undo::UndoCommandInfo;
-using Undo::UndoCompletion;
-using Undo::UndoDirection;
-using Undo::UndoExecutionContext;
-using Undo::UndoStartResult;
-using Undo::UndoValidationResult;
-using Undo::ObjectUndoTarget;
 
 constexpr size_t kNoSiblingIndex = std::numeric_limits<size_t>::max();
 uint64_t g_hierarchyOrderRevision = 0;
 
-[[nodiscard]] Undo::UndoRequestResult Failed(std::string message)
+[[nodiscard]] UndoRequestResult Failed(std::string message)
 {
-    return {Undo::UndoRequestState::Failed, std::move(message), 0u};
+    return {UndoRequestState::Failed, std::move(message), 0u};
 }
 
-[[nodiscard]] Undo::UndoRequestResult NoChange(std::string message)
+[[nodiscard]] UndoRequestResult NoChange(std::string message)
 {
-    return {Undo::UndoRequestState::Completed, std::move(message), 0u};
+    return {UndoRequestState::Completed, std::move(message), 0u};
 }
 
 [[nodiscard]] Engine::GameObject* ResolveGameObject(const ObjectUndoTarget& target)
@@ -68,9 +65,9 @@ uint64_t g_hierarchyOrderRevision = 0;
     return target.has_value() ? ResolveGameObject(*target) : nullptr;
 }
 
-[[nodiscard]] Engine::SceneSystem::Scene* ResolveScene(const ObjectUndoTarget& target)
+[[nodiscard]] Engine::Scene* ResolveScene(const ObjectUndoTarget& target)
 {
-    return target.ResolveAs<Engine::SceneSystem::Scene>();
+    return target.ResolveAs<Engine::Scene>();
 }
 
 [[nodiscard]] std::optional<size_t> FindSiblingIndex(
@@ -89,7 +86,7 @@ uint64_t g_hierarchyOrderRevision = 0;
 
 [[nodiscard]] std::optional<std::vector<ObjectUndoTarget>> SnapshotChildren(
     const Engine::GameObject* parent,
-    const Undo::UndoScopeId& scope)
+    const UndoScopeId& scope)
 {
     std::vector<ObjectUndoTarget> snapshot;
     if (parent == nullptr)
@@ -180,10 +177,15 @@ void InsertChildIntoSnapshot(
     return true;
 }
 
+[[nodiscard]] std::optional<std::vector<ObjectUndoTarget>> CaptureSceneRoots(
+    const Engine::Scene& scene, const UndoScopeId& scope);
+[[nodiscard]] bool RestoreSceneRootOrder(
+    Engine::Scene& scene, const std::vector<ObjectUndoTarget>& expected);
+
 void MarkOwningSceneDirty(Engine::GameObject& gameObject)
 {
-    if (NLS::Core::ServiceLocator::Contains<Editor::Core::EditorActions>())
-        NLS::Core::ServiceLocator::Get<Editor::Core::EditorActions>().MarkOwningSceneDirty(gameObject);
+    if (NLS::Core::ServiceLocator::Contains<EditorActions>())
+        NLS::Core::ServiceLocator::Get<EditorActions>().MarkOwningSceneDirty(gameObject);
 }
 
 [[nodiscard]] UndoValidationResult ValidateHierarchyState(
@@ -222,11 +224,11 @@ void MarkOwningSceneDirty(Engine::GameObject& gameObject)
         return UndoValidationResult::Conflict("The target parent would create a hierarchy cycle.");
 
     const auto oldParentValidation = ValidateChildrenSnapshot(oldParentTarget, expectedOldParentChildren);
-    if (oldParentValidation.state != Undo::UndoValidationState::Ready)
+    if (oldParentValidation.state != UndoValidationState::Ready)
         return oldParentValidation;
 
     const auto newParentValidation = ValidateChildrenSnapshot(newParentTarget, expectedNewParentChildren);
-    if (newParentValidation.state != Undo::UndoValidationState::Ready)
+    if (newParentValidation.state != UndoValidationState::Ready)
         return newParentValidation;
 
     return UndoValidationResult::Ready();
@@ -261,19 +263,15 @@ void MarkOwningSceneDirty(Engine::GameObject& gameObject)
     return UndoStartResult::Completed();
 }
 
-using Inspector::EditorSelectionService;
-using Inspector::InspectorTargetHandle;
-using Inspector::InspectorTargetKind;
-using Inspector::InspectorTargetSet;
-using Engine::Components::Component;
-using Engine::SceneSystem::Scene;
-using Engine::Serialize::ObjectGraphDocument;
-using Engine::Serialize::ObjectGraphInstantiator;
-using Engine::Serialize::ObjectId;
-using Engine::Serialize::ObjectRecord;
-using Engine::Serialize::PrefabDocument;
-using Engine::Serialize::PropertyRecord;
-using Engine::Serialize::PropertyValue;
+using Engine::Component;
+using Engine::Scene;
+using Engine::ObjectGraphDocument;
+using Engine::ObjectGraphInstantiator;
+using Engine::ObjectId;
+using Engine::ObjectRecord;
+using Engine::PrefabDocument;
+using Engine::PropertyRecord;
+using Engine::PropertyValue;
 
 struct SubtreeLocation
 {
@@ -289,6 +287,15 @@ struct SubtreeSnapshot
     PrefabDocument prefab;
     std::unordered_map<ObjectId, ObjectUndoTarget> objectTargets;
     ObjectUndoTarget root;
+};
+
+// World transform captured for a clipboard root at copy time, so a
+// "paste as child (keep world transform)" can re-apply it after attach.
+struct ClipboardWorldTransform
+{
+    Maths::Vector3 position{};
+    Maths::Vector3 scale{1.0f, 1.0f, 1.0f};
+    Maths::Quaternion rotation{};
 };
 
 [[nodiscard]] const ObjectRecord* FindRecord(const ObjectGraphDocument& document, const ObjectId& id)
@@ -347,7 +354,7 @@ struct SubtreeSnapshot
     const ObjectGraphDocument& document,
     const ObjectId& objectId,
     Engine::GameObject& gameObject,
-    const Undo::UndoScopeId& scope,
+    const UndoScopeId& scope,
     std::unordered_map<ObjectId, ObjectUndoTarget>& objectTargets)
 {
     const auto* record = FindRecord(document, objectId);
@@ -413,13 +420,13 @@ struct SubtreeSnapshot
 
 [[nodiscard]] std::optional<SubtreeSnapshot> CaptureSubtree(
     Engine::GameObject& root,
-    const Undo::UndoScopeId& scope)
+    const UndoScopeId& scope)
 {
     if (root.GetScene() == nullptr)
         return std::nullopt;
 
     SubtreeSnapshot snapshot;
-    snapshot.prefab = Engine::Serialize::ObjectGraphSerializer::SerializeSceneSubtree(root);
+    snapshot.prefab = Engine::ObjectGraphSerializer::SerializeSceneSubtree(root);
     if (!NormalizeSnapshotRootParent(snapshot.prefab) ||
         !CaptureSubtreeObjectTargets(
             snapshot.prefab.graph,
@@ -452,7 +459,7 @@ struct SubtreeSnapshot
 
 [[nodiscard]] std::optional<SubtreeLocation> CaptureDeletionLocation(
     Engine::GameObject& root,
-    const Undo::UndoScopeId& scope)
+    const UndoScopeId& scope)
 {
     SubtreeLocation location;
     auto* scene = root.GetScene();
@@ -486,7 +493,7 @@ struct SubtreeSnapshot
 [[nodiscard]] std::optional<SubtreeLocation> CaptureCreationLocation(
     Scene& scene,
     Engine::GameObject* parent,
-    const Undo::UndoScopeId& scope)
+    const UndoScopeId& scope)
 {
     SubtreeLocation location;
     auto sceneTarget = ObjectUndoTarget::Capture(scene, scope);
@@ -510,7 +517,7 @@ struct SubtreeSnapshot
 [[nodiscard]] bool FinalizeCreationLocation(
     SubtreeLocation& location,
     const Engine::GameObject& root,
-    const Undo::UndoScopeId& scope)
+    const UndoScopeId& scope)
 {
     auto* parent = ResolveGameObject(location.parent);
     if (root.GetParent() != parent)
@@ -549,7 +556,7 @@ struct SubtreeSnapshot
     const std::vector<ObjectUndoTarget>& expectedParentChildren)
 {
     const auto locationValidation = ValidateLocation(location, expectedParentChildren);
-    if (locationValidation.state != Undo::UndoValidationState::Ready)
+    if (locationValidation.state != UndoValidationState::Ready)
         return locationValidation;
 
     for (const auto& [objectId, target] : snapshot.objectTargets)
@@ -569,7 +576,7 @@ struct SubtreeSnapshot
     const std::vector<ObjectUndoTarget>& expectedParentChildren)
 {
     const auto locationValidation = ValidateLocation(location, expectedParentChildren);
-    if (locationValidation.state != Undo::UndoValidationState::Ready)
+    if (locationValidation.state != UndoValidationState::Ready)
         return locationValidation;
 
     auto* root = ResolveGameObject(snapshot.root);
@@ -623,7 +630,7 @@ struct SubtreeSnapshot
 
 [[nodiscard]] bool MapRestoredSnapshotObjects(
     const SubtreeSnapshot& snapshot,
-    const Engine::Serialize::PrefabInstantiationResult& instantiation,
+    const Engine::PrefabInstantiationResult& instantiation,
     std::unordered_map<ObjectId, Object*>& liveObjects)
 {
     liveObjects.clear();
@@ -677,7 +684,7 @@ struct RestoreSubtreeResult
     if (scene == nullptr)
         return {nullptr, "The owning Scene no longer exists."};
 
-    auto& persistentManager = Engine::Serialize::PersistentManager::Instance();
+    auto& persistentManager = Engine::PersistentManager::Instance();
     std::vector<const ObjectUndoTarget*> reservations;
     reservations.reserve(snapshot.objectTargets.size());
     for (const auto& [objectId, target] : snapshot.objectTargets)
@@ -699,9 +706,9 @@ struct RestoreSubtreeResult
             persistentManager.ReleaseReservedObjectIdentifier(reserved->GetObjectIdentifier());
     };
 
-    Engine::Serialize::LoadPolicy policy;
-    policy.missingAssetPolicy = Engine::Serialize::MissingAssetPolicy::Preserve;
-    policy.invalidReferencePolicy = Engine::Serialize::InvalidReferencePolicy::Preserve;
+    Engine::LoadPolicy policy;
+    policy.missingAssetPolicy = Engine::MissingAssetPolicy::Preserve;
+    policy.invalidReferencePolicy = Engine::InvalidReferencePolicy::Preserve;
     policy.deferAssetReferenceResolution = true;
     policy.skipDeferredAssetReferenceCacheLookup = true;
     const auto instantiation = ObjectGraphInstantiator::InstantiatePrefabGraph(snapshot.prefab.graph, *scene, policy);
@@ -764,9 +771,9 @@ struct RestoreSubtreeResult
     Scene& scene,
     const SubtreeLocation& location)
 {
-    Engine::Serialize::LoadPolicy policy;
-    policy.missingAssetPolicy = Engine::Serialize::MissingAssetPolicy::Preserve;
-    policy.invalidReferencePolicy = Engine::Serialize::InvalidReferencePolicy::Preserve;
+    Engine::LoadPolicy policy;
+    policy.missingAssetPolicy = Engine::MissingAssetPolicy::Preserve;
+    policy.invalidReferencePolicy = Engine::InvalidReferencePolicy::Preserve;
     policy.deferAssetReferenceResolution = true;
     policy.skipDeferredAssetReferenceCacheLookup = true;
     const auto instantiation = ObjectGraphInstantiator::InstantiatePrefabGraph(prefab.graph, scene, policy);
@@ -794,7 +801,7 @@ struct UndoSelectionSnapshot
     std::optional<size_t> activeIndex;
 };
 
-[[nodiscard]] UndoSelectionSnapshot CaptureSelection(const Undo::UndoScopeId& scope)
+[[nodiscard]] UndoSelectionSnapshot CaptureSelection(const UndoScopeId& scope)
 {
     UndoSelectionSnapshot snapshot;
     const auto& selection = EditorSelectionService::Get().GetSelection();
@@ -847,7 +854,7 @@ struct UndoSelectionSnapshot
 
 [[nodiscard]] UndoSelectionSnapshot SelectionForGameObject(
     Engine::GameObject& gameObject,
-    const Undo::UndoScopeId& scope)
+    const UndoScopeId& scope)
 {
     UndoSelectionSnapshot selection;
     auto target = ObjectUndoTarget::Capture(gameObject, scope);
@@ -886,9 +893,9 @@ void RestoreSelection(const UndoSelectionSnapshot& snapshot)
     }
     selection.Normalize();
 
-    if (NLS::Core::ServiceLocator::Contains<Editor::Core::EditorActions>())
+    if (NLS::Core::ServiceLocator::Contains<EditorActions>())
     {
-        auto& actions = NLS::Core::ServiceLocator::Get<Editor::Core::EditorActions>();
+        auto& actions = NLS::Core::ServiceLocator::Get<EditorActions>();
         if (selection.IsSingleTarget() && primaryGameObject != nullptr)
         {
             actions.SelectGameObject(*primaryGameObject);
@@ -909,7 +916,7 @@ void RestoreSelection(const UndoSelectionSnapshot& snapshot)
     const Engine::GameObject* parent)
 {
     const auto& adjacent = parent != nullptr ? parent->GetChildren() : scene.GetGameObjects();
-    return Utils::String::GenerateUnique(source.GetName(), [&adjacent, parent](std::string candidate)
+    return NLS::Utils::String::GenerateUnique(source.GetName(), [&adjacent, parent](std::string candidate)
     {
         return std::none_of(adjacent.begin(), adjacent.end(), [&candidate, parent](const Engine::GameObject* gameObject)
         {
@@ -927,7 +934,17 @@ enum class SubtreeCommandKind : uint8_t
     AssetPath,
     Empty,
     Primitive,
-    Component
+    Component,
+    Clipboard
+};
+
+// Shared only so a delayed completion can tell whether its pending asset
+// creation is still the live one without touching a possibly destroyed
+// command object.
+struct PendingAssetCreationState
+{
+    uint64_t generation = 0u;
+    bool active = false;
 };
 
 class SubtreeUndoCommand final : public IEditorUndoCommand
@@ -941,12 +958,15 @@ public:
         std::optional<SubtreeSnapshot> snapshot = std::nullopt,
         std::optional<SubtreeSnapshot> duplicateSource = std::nullopt,
         std::optional<ObjectUndoTarget> duplicateSourceTarget = std::nullopt,
-        Assets::EditorAssetDragPayload payload = {},
+        EditorAssetDragPayload payload = {},
         std::string resourcePath = {},
         std::optional<Maths::Vector3> placementOverride = std::nullopt,
         std::optional<Engine::PrimitiveType> primitiveType = std::nullopt,
         std::string componentTypeName = {},
-        std::string initialName = {})
+        std::string initialName = {},
+        std::optional<PrefabDocument> clipboardDocument = std::nullopt,
+        std::optional<ClipboardWorldTransform> clipboardWorld = std::nullopt,
+        bool keepWorldTransform = false)
         : m_info(std::move(info))
         , m_kind(kind)
         , m_location(std::move(location))
@@ -960,18 +980,40 @@ public:
         , m_primitiveType(primitiveType)
         , m_componentTypeName(std::move(componentTypeName))
         , m_initialName(std::move(initialName))
+        , m_clipboardDocument(std::move(clipboardDocument))
+        , m_clipboardWorld(std::move(clipboardWorld))
+        , m_keepWorldTransform(keepWorldTransform)
     {
     }
 
+    SubtreeUndoCommand(UndoCommandInfo info,
+                       SubtreeLocation location,
+                       UndoSelectionSnapshot selectionBefore,
+                       Engine::GameObject& preview,
+                       std::optional<Maths::Vector3> placement)
+        : SubtreeUndoCommand(std::move(info), SubtreeCommandKind::AssetPayload,
+                             std::move(location), std::move(selectionBefore))
+    {
+        m_previewRoot = preview.GetHandle();
+        m_placementOverride = placement;
+    }
     [[nodiscard]] UndoCommandInfo GetInfo() const override
     {
         return m_info;
     }
 
+    [[nodiscard]] bool MayCompleteAsynchronously() const override
+    {
+        return !m_previewRoot && (m_kind == SubtreeCommandKind::AssetPayload || m_kind == SubtreeCommandKind::AssetPath);
+    }
+
     [[nodiscard]] UndoValidationResult Validate(
         const UndoDirection direction,
-        const UndoExecutionContext&) const override
+        const UndoExecutionContext& context) const override
     {
+        if (m_assetCreationPending && context.IsOperationCurrent())
+            return UndoValidationResult::Conflict("The dragged asset is still importing.");
+
         if (m_kind == SubtreeCommandKind::Delete)
         {
             if (!m_snapshot.has_value())
@@ -992,8 +1034,20 @@ public:
             return ValidateSubtreeAbsent(*m_snapshot, m_location, m_location.beforeParentChildren);
 
         const auto locationValidation = ValidateLocation(m_location, m_location.beforeParentChildren);
-        if (locationValidation.state != Undo::UndoValidationState::Ready)
+        if (locationValidation.state != UndoValidationState::Ready)
             return locationValidation;
+        if (m_previewRoot)
+        {
+            const auto* preview = Object::HandleToPointer<Engine::GameObject>(*m_previewRoot);
+            if (!preview || !preview->IsAlive() || preview->GetScene() != ResolveScene(m_location.scene))
+                return UndoValidationResult::Stale("The drag preview is no longer in the destination scene.");
+            if (!preview->IsEditorTransient() || preview->GetParent())
+                return UndoValidationResult::Conflict("The drag preview was already committed or reparented.");
+            const auto* parent = ResolveGameObject(m_location.parent);
+            if (parent && (parent == preview || parent->IsDescendantOf(preview) || parent->IsEditorTransient()))
+                return UndoValidationResult::Conflict("Cannot drop a preview into a transient hierarchy.");
+            return UndoValidationResult::Ready();
+        }
         if (m_kind == SubtreeCommandKind::Duplicate)
         {
             auto* source = ResolveGameObject(m_duplicateSourceTarget);
@@ -1002,7 +1056,12 @@ public:
             if (!m_duplicateSource.has_value())
                 return UndoValidationResult::Failed("The duplicated hierarchy subtree has no source snapshot.");
         }
-        else if (!NLS::Core::ServiceLocator::Contains<Editor::Core::EditorActions>())
+        else if (m_kind == SubtreeCommandKind::Clipboard)
+        {
+            if (!m_clipboardDocument.has_value())
+                return UndoValidationResult::Failed("The hierarchy clipboard is empty.");
+        }
+        else if (!NLS::Core::ServiceLocator::Contains<EditorActions>())
         {
             return UndoValidationResult::Failed("The EditorActions service is unavailable for hierarchy creation.");
         }
@@ -1020,8 +1079,8 @@ public:
 
     UndoStartResult Apply(
         const UndoDirection direction,
-        const UndoExecutionContext&,
-        UndoCompletion) override
+        const UndoExecutionContext& context,
+        UndoCompletion completion) override
     {
         NLS_EDITOR_UNDO_REQUIRE_MUTATION_CONTEXT("changing a hierarchy subtree");
         if (m_kind == SubtreeCommandKind::Delete)
@@ -1033,7 +1092,9 @@ public:
 
         if (direction == UndoDirection::Undo)
             return DeleteCreatedSubtree();
-        return m_snapshot.has_value() ? RestoreCreatedSubtree() : CreateInitialSubtree();
+        return m_snapshot.has_value()
+            ? RestoreCreatedSubtree()
+            : CreateInitialSubtree(context, std::move(completion));
     }
 
     bool TryMergeFrom(const IEditorUndoCommand&) override
@@ -1081,12 +1142,26 @@ private:
         return UndoStartResult::Completed();
     }
 
-    [[nodiscard]] UndoStartResult CreateInitialSubtree()
+    [[nodiscard]] UndoStartResult CreateInitialSubtree(
+        const UndoExecutionContext& context,
+        UndoCompletion completion)
     {
         auto* scene = ResolveScene(m_location.scene);
         if (scene == nullptr)
             return UndoStartResult::Failed("The owning Scene no longer exists.");
 
+        if (m_previewRoot)
+        {
+            auto* preview = Object::HandleToPointer<Engine::GameObject>(*m_previewRoot);
+            if (!preview || preview->GetScene() != scene || !preview->IsEditorTransient())
+                return UndoStartResult::Failed("The drag preview is no longer available.");
+            preview->SetEditorTransient(false);
+            if (auto* parent = ResolveGameObject(m_location.parent))
+                preview->SetParent(*parent);
+            if (m_placementOverride && preview->GetTransform())
+                preview->GetTransform()->SetWorldPosition(*m_placementOverride);
+            return FinalizeCreatedSubtree(*scene, *preview);
+        }
         Engine::GameObject* created = nullptr;
         if (m_kind == SubtreeCommandKind::Duplicate)
         {
@@ -1100,20 +1175,50 @@ private:
                 created->SetName(MakeDuplicateName(*source, *scene, parent));
             }
         }
+        else if (m_kind == SubtreeCommandKind::Clipboard)
+        {
+            if (!m_clipboardDocument.has_value())
+                return UndoStartResult::Failed("The hierarchy clipboard is empty.");
+            created = InstantiateSubtreeWithoutStableIds(*m_clipboardDocument, *scene, m_location);
+            if (created != nullptr && m_keepWorldTransform && m_clipboardWorld.has_value())
+            {
+                if (auto* transform = created->GetTransform())
+                {
+                    transform->SetWorldPosition(m_clipboardWorld->position);
+                    transform->SetWorldRotation(m_clipboardWorld->rotation);
+                    transform->SetWorldScale(m_clipboardWorld->scale);
+                }
+            }
+        }
         else
         {
-            if (!NLS::Core::ServiceLocator::Contains<Editor::Core::EditorActions>())
+            if (!NLS::Core::ServiceLocator::Contains<EditorActions>())
                 return UndoStartResult::Failed("The EditorActions service is unavailable for hierarchy creation.");
-            auto& actions = NLS::Core::ServiceLocator::Get<Editor::Core::EditorActions>();
+            auto& actions = NLS::Core::ServiceLocator::Get<EditorActions>();
             auto* parent = ResolveGameObject(m_location.parent);
             switch (m_kind)
             {
             case SubtreeCommandKind::AssetPayload:
-                created = actions.CreateGameObjectFromAssetBlocking(m_payload, true, parent, m_placementOverride);
-                break;
             case SubtreeCommandKind::AssetPath:
-                created = actions.CreateGameObjectFromAssetBlocking(m_resourcePath, true, parent, m_placementOverride);
-                break;
+                if (!completion)
+                {
+                    created = m_kind == SubtreeCommandKind::AssetPayload
+                        ? actions.CreateGameObjectFromAssetBlocking(m_payload, true, parent, m_placementOverride)
+                        : actions.CreateGameObjectFromAssetBlocking(m_resourcePath, true, parent, m_placementOverride);
+                    break;
+                }
+                {
+                    const auto attempt = TryCreateAssetImmediately(actions, *scene, parent);
+                    if (attempt.created != nullptr)
+                    {
+                        created = attempt.created;
+                        break;
+                    }
+                    if (!attempt.pendingImport)
+                        return UndoStartResult::Failed(
+                            attempt.message.empty() ? "The hierarchy subtree could not be created." : attempt.message);
+                    return SchedulePendingAssetCreation(actions, context, std::move(completion));
+                }
             case SubtreeCommandKind::Empty:
                 created = actions.CreateEmptyGameObject(true, parent, m_initialName);
                 break;
@@ -1148,34 +1253,301 @@ private:
             }
         }
 
-        if (created == nullptr || created->GetScene() != scene)
+        if (created == nullptr)
             return UndoStartResult::Failed("The hierarchy subtree could not be created.");
-        if (m_info.scopes.empty() || !FinalizeCreationLocation(m_location, *created, m_info.scopes.front()))
+        return FinalizeCreatedSubtree(*scene, *created);
+    }
+
+    [[nodiscard]] UndoStartResult FinalizeCreatedSubtree(Engine::Scene& scene, Engine::GameObject& created)
+    {
+        if (created.GetScene() != &scene)
+            return UndoStartResult::Failed("The hierarchy subtree could not be created.");
+        if (!m_info.scopes.empty() && m_location.siblingIndex != kNoSiblingIndex)
         {
-            const bool cleaned = DestroySubtreeImmediately(*scene, *created);
+            bool applied = false;
+            if (auto* parent = ResolveGameObject(m_location.parent))
+            {
+                applied = RestoreSiblingIndex(created, *parent, m_location.siblingIndex);
+            }
+            else if (!m_location.parent.has_value())
+            {
+                auto roots = CaptureSceneRoots(scene, m_info.scopes.front());
+                if (roots)
+                {
+                    if (auto createdTarget = ObjectUndoTarget::Capture(created, m_info.scopes.front()))
+                    {
+                        std::erase_if(
+                            *roots,
+                            [&createdTarget](const ObjectUndoTarget& candidate)
+                            {
+                                return candidate.HasSameObjectIdentifier(*createdTarget);
+                            });
+                        const auto insertAt = (std::min)(m_location.siblingIndex, roots->size());
+                        roots->insert(
+                            roots->begin() + static_cast<std::ptrdiff_t>(insertAt),
+                            std::move(*createdTarget));
+                        applied = RestoreSceneRootOrder(scene, *roots);
+                    }
+                }
+            }
+            if (!applied)
+            {
+                const bool cleaned = DestroySubtreeImmediately(scene, created);
+                return UndoStartResult::Failed(
+                    "The created hierarchy subtree could not be placed at its requested sibling index.",
+                    !cleaned);
+            }
+        }
+        if (m_info.scopes.empty() || !FinalizeCreationLocation(m_location, created, m_info.scopes.front()))
+        {
+            const bool cleaned = DestroySubtreeImmediately(scene, created);
             return UndoStartResult::Failed(
                 "The created hierarchy subtree could not be placed at its requested location.",
                 !cleaned);
         }
 
-        auto snapshot = m_info.scopes.empty()
-            ? std::optional<SubtreeSnapshot> {}
-            : CaptureSubtree(*created, m_info.scopes.front());
+        auto snapshot = m_info.scopes.empty() ? std::optional<SubtreeSnapshot>{} : CaptureSubtree(created, m_info.scopes.front());
         if (!snapshot.has_value())
         {
-            const bool cleaned = DestroySubtreeImmediately(*scene, *created);
+            const bool cleaned = DestroySubtreeImmediately(scene, created);
             return UndoStartResult::Failed(
                 "The created hierarchy subtree could not be captured for Undo.",
                 !cleaned);
         }
 
         m_snapshot = std::move(snapshot);
-        m_selectionAfter = m_info.scopes.empty()
-            ? UndoSelectionSnapshot {}
-            : SelectionForGameObject(*created, m_info.scopes.front());
-        MarkOwningSceneDirty(*created);
+        m_selectionAfter = m_info.scopes.empty() ? UndoSelectionSnapshot{} : SelectionForGameObject(created, m_info.scopes.front());
+        MarkOwningSceneDirty(created);
         RestoreSelection(m_selectionAfter);
         return UndoStartResult::Completed();
+    }
+
+    struct ImmediateAssetCreation
+    {
+        Engine::GameObject* created = nullptr;
+        bool pendingImport = false;
+        std::string message;
+    };
+
+    std::string AssetPathForCreation() const
+    {
+        return m_kind == SubtreeCommandKind::AssetPath
+            ? m_resourcePath
+            : GetEditorAssetDragPayloadPath(m_payload);
+    }
+
+    // Creation that never imports: succeeds only when the artifact is already
+    // current, otherwise reports that a background import is needed.
+    [[nodiscard]] ImmediateAssetCreation TryCreateAssetImmediately(
+        EditorActions& actions,
+        Engine::Scene& scene,
+        Engine::GameObject* parent)
+    {
+        ImmediateAssetCreation attempt;
+        auto& context = actions.GetContext();
+        const std::string assetPath = AssetPathForCreation();
+
+        if (m_kind == SubtreeCommandKind::AssetPath && IsBuiltInResourcePath(assetPath))
+        {
+            attempt.created = actions.CreateGameObjectFromAsset(assetPath, true, parent, m_placementOverride);
+            return attempt;
+        }
+        const auto sprite = m_kind == SubtreeCommandKind::AssetPath
+            ? ResolveSpriteDragPayload(assetPath, context.projectAssetsPath)
+            : ResolveSpriteDragPayload(m_payload);
+        if (sprite.has_value())
+        {
+            attempt.created = actions.CreateGameObjectFromAsset(*sprite, true, parent, m_placementOverride);
+            return attempt;
+        }
+
+        EditorAssetDragDropBridge bridge(context.projectAssetsPath);
+        auto result = m_kind == SubtreeCommandKind::AssetPath
+            ? bridge.DropModelAssetIntoHierarchy(
+                assetPath, scene, {}, &context.prefabInstanceRegistry, parent, &context.importProgressTracker)
+            : bridge.DropImportedAssetHandleIntoHierarchy(
+                m_payload, scene, {}, &context.prefabInstanceRegistry, parent, &context.importProgressTracker);
+        if (result.handled &&
+            result.dragDrop.status == DragDropOperationStatus::Committed &&
+            result.dragDrop.instance.has_value() &&
+            result.dragDrop.instance->instanceRoot != nullptr)
+        {
+            auto* created = result.dragDrop.instance->instanceRoot;
+            if (m_placementOverride.has_value() && created->GetTransform() != nullptr)
+                created->GetTransform()->SetWorldPosition(*m_placementOverride);
+            if (result.dragDrop.deferredAssetReferenceResolutionRequested)
+            {
+                PrefabInstanceAssetResolutionOptions options;
+                options.hideRootUntilRendererResourcesReady = true;
+                options.keepRootRenderingSuppressedOnFailure = true;
+                options.rendererDependencyTemplates = result.dragDrop.rendererDependencyTemplates;
+                actions.QueuePrefabInstanceAssetResolution(
+                    result.dragDrop.instance.has_value() ? &*result.dragDrop.instance : nullptr,
+                    result.dragDrop.sharedArtifact != nullptr
+                        ? result.dragDrop.sharedArtifact.get()
+                        : (result.dragDrop.artifact.has_value() ? &*result.dragDrop.artifact : nullptr),
+                    assetPath,
+                    {},
+                    options);
+            }
+            attempt.created = created;
+            return attempt;
+        }
+
+        attempt.pendingImport = result.pendingImport;
+        for (const auto& diagnostic : result.dragDrop.diagnostics)
+        {
+            if (attempt.message.empty())
+                attempt.message = diagnostic.message;
+            if (diagnostic.code == "dragdrop-asset-import-pending" ||
+                diagnostic.code == "dragdrop-asset-artifact-missing" ||
+                diagnostic.code == "dragdrop-renderer-dependency-missing")
+            {
+                attempt.pendingImport = true;
+            }
+        }
+        if (attempt.message.empty())
+            attempt.message = "The dragged asset has no committed prefab artifact yet.";
+        return attempt;
+    }
+
+    [[nodiscard]] UndoStartResult SchedulePendingAssetCreation(
+        EditorActions& actions,
+        const UndoExecutionContext& context,
+        UndoCompletion completion)
+    {
+        const std::string assetPath = AssetPathForCreation();
+        if (assetPath.empty())
+            return UndoStartResult::Failed("The dragged asset path is empty.");
+
+        auto assetsPath = std::filesystem::path(actions.GetContext().projectAssetsPath).lexically_normal();
+        while (!assetsPath.empty() && !assetsPath.has_filename())
+            assetsPath = assetsPath.parent_path();
+        const auto roots = MakeProjectEditorAssetRoots(assetsPath.parent_path());
+
+        const uint64_t generation = ++m_pendingAssetState->generation;
+        m_pendingAssetState->active = true;
+        m_assetCreationPending = true;
+        auto* actionsPtr = &actions;
+        auto finishOnMainThread = [this, state = m_pendingAssetState, context, generation, completion = std::move(completion)](
+            const bool imported, std::string importError) mutable
+        {
+            CompletePendingAssetCreation(state, context, generation, imported, std::move(importError), std::move(completion));
+        };
+        const bool scheduled = actions.TrackBackgroundTask(
+            [roots, assetPath, actionsPtr, finishOnMainThread]() mutable
+            {
+                bool imported = false;
+                std::string importError;
+                try
+                {
+                    AssetImporterFacade importer(roots);
+                    imported = importer.SaveAndReimport(
+                        assetPath, actionsPtr->GetContext().importProgressTracker);
+                    if (!imported)
+                    {
+                        for (const auto& diagnostic : importer.GetDiagnostics())
+                        {
+                            importError = diagnostic.message.empty() ? diagnostic.code : diagnostic.message;
+                            break;
+                        }
+                        if (importError.empty())
+                            importError = "The dragged asset could not be imported.";
+                    }
+                }
+                catch (const std::exception& exception)
+                {
+                    importError = exception.what();
+                }
+                catch (...)
+                {
+                    importError = "The dragged asset import failed with an unknown error.";
+                }
+                actionsPtr->DelayAction(
+                    [finishOnMainThread, imported, importError]() mutable
+                    {
+                        finishOnMainThread(imported, std::move(importError));
+                    },
+                    1);
+            });
+        if (!scheduled)
+        {
+            m_pendingAssetState->active = false;
+            m_assetCreationPending = false;
+            return UndoStartResult::Failed("The dragged asset import could not be scheduled.");
+        }
+        return UndoStartResult::Pending();
+    }
+
+    void CompletePendingAssetCreation(
+        const std::shared_ptr<PendingAssetCreationState>& state,
+        const UndoExecutionContext& context,
+        const uint64_t generation,
+        const bool imported,
+        std::string importError,
+        UndoCompletion completion)
+    {
+        const auto fail = [&completion](std::string message, const bool rollbackFailed = false)
+        {
+            if (completion)
+                completion(UndoCompletionResult::Failed(std::move(message), rollbackFailed));
+        };
+        if (!state->active || state->generation != generation || !context.IsOperationCurrent())
+        {
+            state->active = false;
+            fail("The dragged asset drop was superseded.");
+            return;
+        }
+        auto lease = context.TryAcquireOperationMutation();
+        if (!lease)
+        {
+            state->active = false;
+            fail("The dragged asset drop was superseded.");
+            return;
+        }
+        state->active = false;
+        m_assetCreationPending = false;
+        if (!imported)
+        {
+            lease.Release();
+            fail(importError.empty() ? "The dragged asset could not be imported." : std::move(importError));
+            return;
+        }
+        if (!NLS::Core::ServiceLocator::Contains<EditorActions>())
+        {
+            lease.Release();
+            fail("The EditorActions service is unavailable for hierarchy creation.");
+            return;
+        }
+        auto* scene = ResolveScene(m_location.scene);
+        if (scene == nullptr)
+        {
+            lease.Release();
+            fail("The owning Scene no longer exists.");
+            return;
+        }
+        auto* parent = ResolveGameObject(m_location.parent);
+        auto& actions = NLS::Core::ServiceLocator::Get<EditorActions>();
+        const auto attempt = TryCreateAssetImmediately(actions, *scene, parent);
+        if (attempt.created == nullptr)
+        {
+            lease.Release();
+            fail(attempt.pendingImport
+                ? "The dragged asset is still importing."
+                : (attempt.message.empty() ? "The hierarchy subtree could not be created." : attempt.message));
+            return;
+        }
+        const auto finalized = FinalizeCreatedSubtree(*scene, *attempt.created);
+        lease.Release();
+        if (finalized.state == UndoStartState::Completed)
+        {
+            if (completion)
+                completion(UndoCompletionResult::Succeeded());
+        }
+        else
+        {
+            fail(finalized.message, finalized.rollbackFailed);
+        }
     }
 
     UndoCommandInfo m_info;
@@ -1186,12 +1558,90 @@ private:
     std::optional<SubtreeSnapshot> m_snapshot;
     std::optional<SubtreeSnapshot> m_duplicateSource;
     std::optional<ObjectUndoTarget> m_duplicateSourceTarget;
-    Assets::EditorAssetDragPayload m_payload {};
+    std::optional<Object::Handle> m_previewRoot;
+    EditorAssetDragPayload m_payload {};
     std::string m_resourcePath;
     std::optional<Maths::Vector3> m_placementOverride;
     std::optional<Engine::PrimitiveType> m_primitiveType;
     std::string m_componentTypeName;
     std::string m_initialName;
+    std::optional<PrefabDocument> m_clipboardDocument;
+    std::optional<ClipboardWorldTransform> m_clipboardWorld;
+    bool m_keepWorldTransform = false;
+    bool m_assetCreationPending = false;
+    std::shared_ptr<PendingAssetCreationState> m_pendingAssetState =
+        std::make_shared<PendingAssetCreationState>();
+};
+
+// One undo step that sets a single GameObject property on a whole target set
+// (the Active/Tag/Layer columns act on the selection).
+template <typename TValue>
+class SetGameObjectsPropertyCommand final : public IEditorUndoCommand
+{
+public:
+    using Getter = std::function<TValue(Engine::GameObject&)>;
+    using Setter = std::function<void(Engine::GameObject&, const TValue&)>;
+
+    struct Entry
+    {
+        ObjectUndoTarget target;
+        TValue before;
+    };
+
+    SetGameObjectsPropertyCommand(
+        UndoCommandInfo info,
+        std::vector<Entry> entries,
+        TValue after,
+        Getter getter,
+        Setter setter)
+        : m_info(std::move(info))
+        , m_entries(std::move(entries))
+        , m_after(std::move(after))
+        , m_getter(std::move(getter))
+        , m_setter(std::move(setter))
+    {
+    }
+
+    [[nodiscard]] UndoCommandInfo GetInfo() const override { return m_info; }
+
+    [[nodiscard]] UndoValidationResult Validate(
+        const UndoDirection direction,
+        const UndoExecutionContext&) const override
+    {
+        for (const auto& entry : m_entries)
+        {
+            auto* object = entry.target.ResolveAs<Engine::GameObject>();
+            if (object == nullptr)
+                return UndoValidationResult::Stale("A GameObject edited in the hierarchy no longer exists.");
+            const auto& expected = direction == UndoDirection::Undo ? m_after : entry.before;
+            if (!(m_getter(*object) == expected))
+                return UndoValidationResult::Conflict("A GameObject changed outside the Undo timeline.");
+        }
+        return UndoValidationResult::Ready();
+    }
+
+    UndoStartResult Apply(const UndoDirection direction, const UndoExecutionContext&, UndoCompletion) override
+    {
+        NLS_EDITOR_UNDO_REQUIRE_MUTATION_CONTEXT("changing hierarchy object properties");
+        for (const auto& entry : m_entries)
+        {
+            auto* object = entry.target.ResolveAs<Engine::GameObject>();
+            if (object == nullptr)
+                return UndoStartResult::Failed("A GameObject edited in the hierarchy no longer exists.");
+            m_setter(*object, direction == UndoDirection::Undo ? entry.before : m_after);
+            MarkOwningSceneDirty(*object);
+        }
+        return UndoStartResult::Completed();
+    }
+
+    bool TryMergeFrom(const IEditorUndoCommand&) override { return false; }
+
+private:
+    UndoCommandInfo m_info;
+    std::vector<Entry> m_entries;
+    TValue m_after;
+    Getter m_getter;
+    Setter m_setter;
 };
 
 [[nodiscard]] ::NLS::Scripting::ScriptComponent* FindScriptComponent(
@@ -1275,7 +1725,7 @@ public:
             return UndoStartResult::Completed();
         }
 
-        auto& persistentManager = Engine::Serialize::PersistentManager::Instance();
+        auto& persistentManager = Engine::PersistentManager::Instance();
         const bool restoringStableComponent = m_component.has_value();
         if (restoringStableComponent &&
             !persistentManager.ReserveObjectIdentifier(m_component->GetObjectIdentifier()))
@@ -1500,6 +1950,23 @@ struct ForestTransform
     Maths::Vector3 position, scale;
     Maths::Quaternion rotation;
 };
+struct WorldTransform
+{
+    Maths::Vector3 position, scale;
+    Maths::Quaternion rotation;
+};
+WorldTransform ReadWorldTransform(const Engine::GameObject& object)
+{
+    const auto& transform = *object.GetTransform();
+    return {transform.GetWorldPosition(), transform.GetWorldScale(), transform.GetWorldRotation()};
+}
+void WriteWorldTransform(Engine::GameObject& object, const WorldTransform& value)
+{
+    auto& transform = *object.GetTransform();
+    transform.SetWorldPosition(value.position);
+    transform.SetWorldRotation(value.rotation);
+    transform.SetWorldScale(value.scale);
+}
 ForestTransform ReadForestTransform(const Engine::GameObject& object)
 {
     const auto& transform = *object.GetTransform();
@@ -1521,7 +1988,7 @@ struct ForestEntry
 };
 
 [[nodiscard]] std::optional<std::vector<ObjectUndoTarget>> CaptureSceneRoots(
-    const Scene& scene, const Undo::UndoScopeId& scope)
+    const Scene& scene, const UndoScopeId& scope)
 {
     std::vector<ObjectUndoTarget> roots;
     for (auto* object : scene.GetGameObjects())
@@ -1571,6 +2038,25 @@ struct ForestEntry
     return true;
 }
 
+[[nodiscard]] bool RestoreChildOrder(Engine::GameObject& parent, const std::vector<ObjectUndoTarget>& order)
+{
+    auto& children = parent.GetChildren();
+    if (children.size() != order.size())
+        return false;
+    std::unordered_set<Engine::GameObject*> remaining(children.begin(), children.end());
+    std::vector<Engine::GameObject*> sorted;
+    sorted.reserve(order.size());
+    for (const auto& target : order)
+    {
+        auto* child = ResolveGameObject(target);
+        if (!child || child->GetParent() != &parent || remaining.erase(child) == 0u)
+            return false;
+        sorted.push_back(child);
+    }
+    children = std::move(sorted);
+    return true;
+}
+
 // A forest is one command. Parent child lists are validated at the operation
 // boundary, rather than comparing each sibling's intermediate state with the
 // final state (which makes ordinary composite subtree commands conflict).
@@ -1579,10 +2065,12 @@ class ForestUndoCommand final : public IEditorUndoCommand
 public:
     ForestUndoCommand(UndoCommandInfo info, ForestOperation operation, ObjectUndoTarget scene,
         std::vector<ForestEntry> entries, std::optional<ObjectUndoTarget> parent,
-        std::vector<ForestParentState> parents, std::vector<ObjectUndoTarget> roots, UndoSelectionSnapshot selection)
+        std::vector<ForestParentState> parents, std::vector<ObjectUndoTarget> roots, UndoSelectionSnapshot selection,
+        std::optional<std::vector<ObjectUndoTarget>> dropOrder)
         : m_info(std::move(info)), m_operation(operation), m_scene(std::move(scene)),
           m_entries(std::move(entries)), m_parent(std::move(parent)),
-          m_beforeParents(std::move(parents)), m_beforeRoots(std::move(roots)), m_beforeSelection(std::move(selection)) {}
+          m_beforeParents(std::move(parents)), m_beforeRoots(std::move(roots)), m_beforeSelection(std::move(selection)),
+          m_dropOrder(std::move(dropOrder)) {}
     UndoCommandInfo GetInfo() const override { return m_info; }
     bool TryMergeFrom(const IEditorUndoCommand&) override { return false; }
     UndoValidationResult Validate(UndoDirection direction, const UndoExecutionContext&) const override
@@ -1596,7 +2084,7 @@ public:
         for (const auto& parent : parents)
         {
             const auto result = ValidateChildrenSnapshot(parent.parent, parent.children);
-            if (result.state != Undo::UndoValidationState::Ready) return result;
+            if (result.state != UndoValidationState::Ready) return result;
         }
         for (const auto& entry : m_entries)
         {
@@ -1623,7 +2111,7 @@ public:
     }
     UndoStartResult Apply(UndoDirection direction, const UndoExecutionContext&, UndoCompletion) override
     {
-        Inspector::EditorSelectionUpdate selectionUpdate;
+        EditorSelectionUpdate selectionUpdate;
         const bool initial = !m_initialized;
         std::vector<size_t> applied;
         UndoStartResult failure = UndoStartResult::Completed();
@@ -1631,17 +2119,25 @@ public:
         {
             const size_t index = direction == UndoDirection::Redo ? step : m_entries.size() - 1 - step;
             auto result = ApplyEntry(m_entries[index], direction, initial);
-            if (result.state != Undo::UndoStartState::Completed) { failure = result; break; }
+            if (result.state != UndoStartState::Completed) { failure = result; break; }
             applied.push_back(index);
         }
-        if (failure.state != Undo::UndoStartState::Completed)
+        if (initial && m_dropOrder && failure.state == UndoStartState::Completed)
+        {
+            auto* scene = ResolveScene(m_scene);
+            auto* parent = ResolveGameObject(m_parent);
+            const bool ordered = parent ? RestoreChildOrder(*parent, *m_dropOrder)
+                : !m_parent && scene && RestoreSceneRootOrder(*scene, *m_dropOrder);
+            if (!ordered)
+                failure = UndoStartResult::Failed("The destination order could not be applied.");
+        }
+        if (failure.state != UndoStartState::Completed)
         {
             bool rollbackFailed = failure.rollbackFailed;
             const auto reverse = direction == UndoDirection::Redo ? UndoDirection::Undo : UndoDirection::Redo;
             for (auto it = applied.rbegin(); it != applied.rend(); ++it)
-                rollbackFailed |= ApplyEntry(m_entries[*it], reverse, false).state != Undo::UndoStartState::Completed;
-            if (auto* scene = ResolveScene(m_scene)) rollbackFailed |= !RestoreSceneRootOrder(*scene, direction == UndoDirection::Redo ? m_beforeRoots : m_afterRoots);
-            else rollbackFailed = true;
+                rollbackFailed |= ApplyEntry(m_entries[*it], reverse, false).state != UndoStartState::Completed;
+            rollbackFailed |= !RestoreOrders(reverse);
             ++g_hierarchyOrderRevision;
             RestoreSelection(direction == UndoDirection::Redo ? m_beforeSelection : m_afterSelection);
             return UndoStartResult::Failed(failure.message, rollbackFailed);
@@ -1664,9 +2160,8 @@ public:
             {
                 bool rollbackFailed = false;
                 for (auto it = applied.rbegin(); it != applied.rend(); ++it)
-                    rollbackFailed |= ApplyEntry(m_entries[*it], UndoDirection::Undo, false).state != Undo::UndoStartState::Completed;
-                if (scene) rollbackFailed |= !RestoreSceneRootOrder(*scene, m_beforeRoots);
-                else rollbackFailed = true;
+                    rollbackFailed |= ApplyEntry(m_entries[*it], UndoDirection::Undo, false).state != UndoStartState::Completed;
+                rollbackFailed |= !RestoreOrders(UndoDirection::Undo);
                 ++g_hierarchyOrderRevision;
                 RestoreSelection(m_beforeSelection);
                 return UndoStartResult::Failed("The resulting hierarchy could not be captured for Undo.", rollbackFailed);
@@ -1680,18 +2175,16 @@ public:
         }
         else
         {
-            auto* scene = ResolveScene(m_scene);
-            if (!scene || !RestoreSceneRootOrder(*scene, direction == UndoDirection::Undo ? m_beforeRoots : m_afterRoots))
+            if (!RestoreOrders(direction))
             {
                 bool rollbackFailed = false;
                 const auto reverse = direction == UndoDirection::Redo ? UndoDirection::Undo : UndoDirection::Redo;
                 for (auto it = applied.rbegin(); it != applied.rend(); ++it)
-                    rollbackFailed |= ApplyEntry(m_entries[*it], reverse, false).state != Undo::UndoStartState::Completed;
-                if (scene) rollbackFailed |= !RestoreSceneRootOrder(*scene, direction == UndoDirection::Redo ? m_beforeRoots : m_afterRoots);
-                else rollbackFailed = true;
+                    rollbackFailed |= ApplyEntry(m_entries[*it], reverse, false).state != UndoStartState::Completed;
+                rollbackFailed |= !RestoreOrders(reverse);
                 ++g_hierarchyOrderRevision;
                 RestoreSelection(direction == UndoDirection::Redo ? m_beforeSelection : m_afterSelection);
-                return UndoStartResult::Failed("The Scene root order could not be restored.", rollbackFailed);
+                return UndoStartResult::Failed("The hierarchy order could not be restored.", rollbackFailed);
             }
             RestoreSelection(direction == UndoDirection::Undo ? m_beforeSelection : m_afterSelection);
         }
@@ -1699,6 +2192,22 @@ public:
         return UndoStartResult::Completed();
     }
 private:
+    [[nodiscard]] bool RestoreOrders(UndoDirection direction) const
+    {
+        auto* scene = ResolveScene(m_scene);
+        const bool undo = direction == UndoDirection::Undo;
+        bool restored = scene && RestoreSceneRootOrder(*scene, undo ? m_beforeRoots : m_afterRoots);
+        if (m_dropOrder)
+        {
+            for (const auto& state : undo ? m_beforeParents : m_afterParents)
+            {
+                auto* parent = ResolveGameObject(state.parent);
+                restored &= parent && RestoreChildOrder(*parent, state.children);
+            }
+        }
+        return restored;
+    }
+
     UndoStartResult ApplyEntry(ForestEntry& entry, UndoDirection direction, bool initial)
     {
         auto* scene = ResolveScene(m_scene);
@@ -1707,6 +2216,15 @@ private:
         {
             auto* object = ResolveGameObject(entry.source);
             if (!object || !object->GetTransform()) return UndoStartResult::Failed("The transform no longer exists.");
+            const auto& destination = direction == UndoDirection::Undo ? entry.oldParent : m_parent;
+            if (m_dropOrder && object->GetParent() == ResolveGameObject(destination))
+            {
+                // An order-only move keeps the parent and transform throughout the command.
+                if (initial)
+                    entry.after = entry.before;
+                MarkOwningSceneDirty(*object);
+                return UndoStartResult::Completed();
+            }
             if (initial)
             {
                 auto* oldParent = object->GetParent();
@@ -1717,7 +2235,7 @@ private:
                 const auto rotation = object->GetTransform()->GetWorldRotation();
                 const auto scale = object->GetTransform()->GetWorldScale();
                 auto result = ApplyHierarchyState(entry.source, m_parent, entry.newIndex);
-                if (result.state != Undo::UndoStartState::Completed) return result;
+                if (result.state != UndoStartState::Completed) return result;
                 object->GetTransform()->SetWorldPosition(position); object->GetTransform()->SetWorldRotation(rotation);
                 object->GetTransform()->SetWorldScale(scale);
                 entry.after = ReadForestTransform(*object);
@@ -1725,7 +2243,7 @@ private:
             }
             auto result = ApplyHierarchyState(entry.source, direction == UndoDirection::Undo ? entry.oldParent : m_parent,
                 direction == UndoDirection::Undo ? entry.oldIndex : entry.newIndex);
-            if (result.state == Undo::UndoStartState::Completed)
+            if (result.state == UndoStartState::Completed)
                 WriteForestTransform(*object, direction == UndoDirection::Undo ? entry.before : entry.after);
             return result;
         }
@@ -1803,12 +2321,366 @@ private:
     std::vector<ForestParentState> m_beforeParents, m_afterParents;
     std::vector<ObjectUndoTarget> m_beforeRoots, m_afterRoots;
     UndoSelectionSnapshot m_beforeSelection, m_afterSelection;
+    std::optional<std::vector<ObjectUndoTarget>> m_dropOrder;
+    bool m_initialized = false;
+};
+
+struct CrossSceneMoveEntry
+{
+    ObjectUndoTarget object;
+    std::optional<ObjectUndoTarget> sourceParent;
+    size_t sourceSiblingIndex = kNoSiblingIndex;
+    WorldTransform world;
+};
+
+[[nodiscard]] std::optional<std::vector<ForestParentState>> CaptureParentStates(
+    const std::vector<Engine::GameObject*>& objects, const UndoScopeId& scope)
+{
+    std::vector<ForestParentState> states;
+    std::unordered_set<Engine::GameObject*> captured;
+    for (auto* object : objects)
+    {
+        auto* parent = object ? object->GetParent() : nullptr;
+        if (!parent || !captured.insert(parent).second)
+            continue;
+        auto target = ObjectUndoTarget::Capture(*parent, scope);
+        auto children = SnapshotChildren(parent, scope);
+        if (!target || !children)
+            return std::nullopt;
+        states.push_back({std::move(*target), std::move(*children)});
+    }
+    return states;
+}
+
+[[nodiscard]] bool RefreshParentStates(
+    const std::vector<ForestParentState>& before,
+    const UndoScopeId& scope,
+    std::vector<ForestParentState>& after)
+{
+    after = before;
+    for (auto& state : after)
+    {
+        auto* parent = ResolveGameObject(state.parent);
+        auto children = parent ? SnapshotChildren(parent, scope) : std::nullopt;
+        if (!children)
+            return false;
+        state.children = std::move(*children);
+    }
+    return true;
+}
+
+[[nodiscard]] bool ValidateParentStates(const std::vector<ForestParentState>& states)
+{
+    for (const auto& state : states)
+    {
+        const auto validation = ValidateChildrenSnapshot(state.parent, state.children);
+        if (validation.state != UndoValidationState::Ready)
+            return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool RestoreParentStates(const std::vector<ForestParentState>& states)
+{
+    bool restored = true;
+    for (const auto& state : states)
+    {
+        auto* parent = ResolveGameObject(state.parent);
+        restored &= parent && RestoreChildOrder(*parent, state.children);
+    }
+    return restored;
+}
+
+void MarkSceneDirtyForUndo(Engine::Scene& scene)
+{
+    if (NLS::Core::ServiceLocator::Contains<Context>() &&
+        NLS::Core::ServiceLocator::Get<Context>().sceneManager.IsLoadedScene(scene))
+        NLS::Core::ServiceLocator::Get<Context>().sceneManager.MarkSceneDirty(scene);
+    else
+        scene.MarkRenderContentChanged();
+}
+
+class CrossSceneMoveUndoCommand final : public IEditorUndoCommand
+{
+public:
+    CrossSceneMoveUndoCommand(
+        UndoCommandInfo info,
+        ObjectUndoTarget sourceScene,
+        ObjectUndoTarget destinationScene,
+        UndoScopeId sourceScope,
+        UndoScopeId destinationScope,
+        std::vector<CrossSceneMoveEntry> entries,
+        std::optional<ObjectUndoTarget> destinationParent,
+        std::vector<ObjectUndoTarget> beforeSourceRoots,
+        std::vector<ObjectUndoTarget> beforeDestinationRoots,
+        std::vector<ForestParentState> beforeSourceParents,
+        std::optional<ForestParentState> beforeDestinationParent,
+        std::vector<ObjectUndoTarget> destinationOrderAfter,
+        UndoSelectionSnapshot beforeSelection)
+        : m_info(std::move(info)),
+          m_sourceScene(std::move(sourceScene)),
+          m_destinationScene(std::move(destinationScene)),
+          m_sourceScope(std::move(sourceScope)),
+          m_destinationScope(std::move(destinationScope)),
+          m_entries(std::move(entries)),
+          m_destinationParent(std::move(destinationParent)),
+          m_beforeSourceRoots(std::move(beforeSourceRoots)),
+          m_beforeDestinationRoots(std::move(beforeDestinationRoots)),
+          m_beforeSourceParents(std::move(beforeSourceParents)),
+          m_beforeDestinationParent(std::move(beforeDestinationParent)),
+          m_destinationOrderAfter(std::move(destinationOrderAfter)),
+          m_beforeSelection(std::move(beforeSelection))
+    {
+    }
+
+    UndoCommandInfo GetInfo() const override { return m_info; }
+    bool TryMergeFrom(const IEditorUndoCommand&) override { return false; }
+
+    UndoValidationResult Validate(const UndoDirection direction, const UndoExecutionContext&) const override
+    {
+        auto* source = ResolveScene(m_sourceScene);
+        auto* destination = ResolveScene(m_destinationScene);
+        if (!source || !destination)
+            return UndoValidationResult::Stale("A Scene involved in the hierarchy move no longer exists.");
+        const bool expectAfter = m_initialized && direction == UndoDirection::Undo;
+        if (!SceneRootsMatch(*source, expectAfter ? m_afterSourceRoots : m_beforeSourceRoots) ||
+            !SceneRootsMatch(*destination, expectAfter ? m_afterDestinationRoots : m_beforeDestinationRoots))
+            return UndoValidationResult::Conflict("A Scene root order changed outside the Undo timeline.");
+
+        const auto& sourceParents = expectAfter ? m_afterSourceParents : m_beforeSourceParents;
+        if (!ValidateParentStates(sourceParents))
+            return UndoValidationResult::Conflict("A source hierarchy child list changed outside the Undo timeline.");
+        if (m_destinationParent)
+        {
+            const auto& destinationParent = expectAfter ? m_afterDestinationParent : m_beforeDestinationParent;
+            if (!destinationParent || !ValidateParentStates({*destinationParent}))
+                return UndoValidationResult::Conflict("The destination hierarchy child list changed outside the Undo timeline.");
+        }
+
+        for (const auto& entry : m_entries)
+        {
+            auto* object = ResolveGameObject(entry.object);
+            if (!object)
+                return UndoValidationResult::Stale("A moved GameObject no longer exists.");
+            auto* expectedScene = expectAfter ? destination : source;
+            const auto& expectedParentTarget = expectAfter ? m_destinationParent : entry.sourceParent;
+            if (object->GetScene() != expectedScene || object->GetParent() != ResolveGameObject(expectedParentTarget))
+                return UndoValidationResult::Conflict("A moved GameObject changed hierarchy outside the Undo timeline.");
+        }
+        return UndoValidationResult::Ready();
+    }
+
+    UndoStartResult Apply(const UndoDirection direction, const UndoExecutionContext&, UndoCompletion) override
+    {
+        EditorSelectionUpdate selectionUpdate;
+        const auto result = direction == UndoDirection::Undo ? MoveBackward() : MoveForward(!m_initialized);
+        if (result.state != UndoStartState::Completed)
+            return result;
+        ++g_hierarchyOrderRevision;
+        return UndoStartResult::Completed();
+    }
+
+private:
+    [[nodiscard]] bool RestoreDestinationOrder() const
+    {
+        auto* destination = ResolveScene(m_destinationScene);
+        if (!destination)
+            return false;
+        if (m_destinationParent)
+        {
+            auto* parent = ResolveGameObject(m_destinationParent);
+            return parent && RestoreChildOrder(*parent, m_destinationOrderAfter);
+        }
+        return RestoreSceneRootOrder(*destination, m_destinationOrderAfter);
+    }
+
+    [[nodiscard]] bool RestoreBeforeOrders() const
+    {
+        auto* source = ResolveScene(m_sourceScene);
+        auto* destination = ResolveScene(m_destinationScene);
+        if (!source || !destination)
+            return false;
+        bool restored = RestoreSceneRootOrder(*source, m_beforeSourceRoots) &&
+            RestoreSceneRootOrder(*destination, m_beforeDestinationRoots);
+        restored &= RestoreParentStates(m_beforeSourceParents);
+        if (m_beforeDestinationParent)
+            restored &= RestoreParentStates({*m_beforeDestinationParent});
+        return restored;
+    }
+
+    [[nodiscard]] bool RestoreAfterOrders() const
+    {
+        auto* source = ResolveScene(m_sourceScene);
+        auto* destination = ResolveScene(m_destinationScene);
+        if (!source || !destination)
+            return false;
+        bool restored = RestoreSceneRootOrder(*source, m_afterSourceRoots) &&
+            RestoreSceneRootOrder(*destination, m_afterDestinationRoots);
+        restored &= RestoreParentStates(m_afterSourceParents);
+        if (m_afterDestinationParent)
+            restored &= RestoreParentStates({*m_afterDestinationParent});
+        return restored;
+    }
+
+    bool MoveForwardEntry(const CrossSceneMoveEntry& entry)
+    {
+        auto* source = ResolveScene(m_sourceScene);
+        auto* destination = ResolveScene(m_destinationScene);
+        auto* object = ResolveGameObject(entry.object);
+        if (!source || !destination || !object || object->GetScene() != source ||
+            !source->TransferGameObjectSubtreeTo(*destination, *object))
+            return false;
+        if (m_destinationParent)
+        {
+            auto* parent = ResolveGameObject(m_destinationParent);
+            if (!parent)
+                return false;
+            object->SetParent(*parent);
+        }
+        WriteWorldTransform(*object, entry.world);
+        return true;
+    }
+
+    bool MoveBackwardEntry(const CrossSceneMoveEntry& entry)
+    {
+        auto* source = ResolveScene(m_sourceScene);
+        auto* destination = ResolveScene(m_destinationScene);
+        auto* object = ResolveGameObject(entry.object);
+        if (!source || !destination || !object || object->GetScene() != destination ||
+            !destination->TransferGameObjectSubtreeTo(*source, *object))
+            return false;
+        if (entry.sourceParent)
+        {
+            auto* parent = ResolveGameObject(entry.sourceParent);
+            if (!parent)
+                return false;
+            object->SetParent(*parent);
+            if (!RestoreSiblingIndex(*object, *parent, entry.sourceSiblingIndex))
+                return false;
+        }
+        WriteWorldTransform(*object, entry.world);
+        return true;
+    }
+
+    UndoStartResult RollbackForward(const std::vector<size_t>& moved, std::string message)
+    {
+        bool rollbackFailed = false;
+        for (auto it = moved.rbegin(); it != moved.rend(); ++it)
+            rollbackFailed |= !MoveBackwardEntry(m_entries[*it]);
+        rollbackFailed |= !RestoreBeforeOrders();
+        if (auto* source = ResolveScene(m_sourceScene)) MarkSceneDirtyForUndo(*source);
+        if (auto* destination = ResolveScene(m_destinationScene)) MarkSceneDirtyForUndo(*destination);
+        RestoreSelection(m_beforeSelection);
+        ++g_hierarchyOrderRevision;
+        return UndoStartResult::Failed(std::move(message), rollbackFailed);
+    }
+
+    UndoStartResult MoveForward(const bool initial)
+    {
+        std::vector<size_t> moved;
+        moved.reserve(m_entries.size());
+        for (size_t index = 0u; index < m_entries.size(); ++index)
+        {
+            if (!MoveForwardEntry(m_entries[index]))
+                return RollbackForward(moved, "A GameObject could not move into the destination Scene.");
+            moved.push_back(index);
+        }
+        if (!RestoreDestinationOrder())
+            return RollbackForward(moved, "The destination hierarchy order could not be applied.");
+
+        auto* source = ResolveScene(m_sourceScene);
+        auto* destination = ResolveScene(m_destinationScene);
+        const auto sourceRoots = source ? CaptureSceneRoots(*source, m_sourceScope) : std::nullopt;
+        const auto destinationRoots = destination ? CaptureSceneRoots(*destination, m_destinationScope) : std::nullopt;
+        if (!sourceRoots || !destinationRoots)
+            return RollbackForward(moved, "The resulting Scene roots could not be captured for Undo.");
+        if (initial)
+        {
+            m_afterSourceRoots = *sourceRoots;
+            m_afterDestinationRoots = *destinationRoots;
+            if (!RefreshParentStates(m_beforeSourceParents, m_sourceScope, m_afterSourceParents))
+                return RollbackForward(moved, "The resulting source child order could not be captured.");
+            if (m_beforeDestinationParent)
+            {
+                std::vector<ForestParentState> before{*m_beforeDestinationParent};
+                std::vector<ForestParentState> after;
+                if (!RefreshParentStates(before, m_destinationScope, after))
+                    return RollbackForward(moved, "The resulting destination child order could not be captured.");
+                m_afterDestinationParent = std::move(after.front());
+            }
+            m_afterSelection = CaptureSelection(m_destinationScope);
+            m_initialized = true;
+        }
+        else if (!RestoreAfterOrders())
+        {
+            return RollbackForward(moved, "The saved destination order could not be restored for Redo.");
+        }
+
+        MarkSceneDirtyForUndo(*source);
+        MarkSceneDirtyForUndo(*destination);
+        RestoreSelection(m_afterSelection);
+        return UndoStartResult::Completed();
+    }
+
+    UndoStartResult MoveBackward()
+    {
+        if (!m_initialized)
+            return UndoStartResult::Failed("The cross-scene hierarchy move has not been applied.");
+        std::vector<size_t> moved;
+        moved.reserve(m_entries.size());
+        for (size_t reverse = m_entries.size(); reverse > 0u; --reverse)
+        {
+            const size_t index = reverse - 1u;
+            if (!MoveBackwardEntry(m_entries[index]))
+            {
+                bool rollbackFailed = false;
+                for (auto it = moved.rbegin(); it != moved.rend(); ++it)
+                    rollbackFailed |= !MoveForwardEntry(m_entries[*it]);
+                rollbackFailed |= !RestoreAfterOrders();
+                ++g_hierarchyOrderRevision;
+                return UndoStartResult::Failed("A GameObject could not return to its source Scene.", rollbackFailed);
+            }
+            moved.push_back(index);
+        }
+        if (!RestoreBeforeOrders())
+        {
+            bool rollbackFailed = false;
+            for (auto it = moved.rbegin(); it != moved.rend(); ++it)
+                rollbackFailed |= !MoveForwardEntry(m_entries[*it]);
+            rollbackFailed |= !RestoreAfterOrders();
+            ++g_hierarchyOrderRevision;
+            return UndoStartResult::Failed("The source hierarchy order could not be restored.", rollbackFailed);
+        }
+        if (auto* source = ResolveScene(m_sourceScene)) MarkSceneDirtyForUndo(*source);
+        if (auto* destination = ResolveScene(m_destinationScene)) MarkSceneDirtyForUndo(*destination);
+        RestoreSelection(m_beforeSelection);
+        return UndoStartResult::Completed();
+    }
+
+    UndoCommandInfo m_info;
+    ObjectUndoTarget m_sourceScene;
+    ObjectUndoTarget m_destinationScene;
+    UndoScopeId m_sourceScope;
+    UndoScopeId m_destinationScope;
+    std::vector<CrossSceneMoveEntry> m_entries;
+    std::optional<ObjectUndoTarget> m_destinationParent;
+    std::vector<ObjectUndoTarget> m_beforeSourceRoots;
+    std::vector<ObjectUndoTarget> m_afterSourceRoots;
+    std::vector<ObjectUndoTarget> m_beforeDestinationRoots;
+    std::vector<ObjectUndoTarget> m_afterDestinationRoots;
+    std::vector<ForestParentState> m_beforeSourceParents;
+    std::vector<ForestParentState> m_afterSourceParents;
+    std::optional<ForestParentState> m_beforeDestinationParent;
+    std::optional<ForestParentState> m_afterDestinationParent;
+    std::vector<ObjectUndoTarget> m_destinationOrderAfter;
+    UndoSelectionSnapshot m_beforeSelection;
+    UndoSelectionSnapshot m_afterSelection;
     bool m_initialized = false;
 };
 
 [[nodiscard]] UndoCommandInfo BuildInfo(
     std::string label,
-    Undo::UndoScopeId scope,
+    UndoScopeId scope,
     const ObjectUndoTarget& target,
     const std::string_view property = {})
 {
@@ -1824,15 +2696,127 @@ private:
 
 uint64_t GetHierarchyOrderRevision() { return g_hierarchyOrderRevision; }
 
-static Undo::ExecuteResult ExecuteForest(Undo::EditorUndoService& undoService,
+static ExecuteResult ExecuteCrossSceneMove(
+    EditorUndoService& undoService,
+    std::span<Engine::GameObject* const> objects,
+    const HierarchyDropLocation& location,
+    UndoScopeId sourceScope,
+    UndoScopeId destinationScope)
+{
+    if (!sourceScope.IsValid() || location.destinationScene == nullptr)
+        return Failed("The source or destination Scene has no stable Undo scope.");
+    auto roots = GetSceneSelectionRoots(objects);
+    if (roots.empty())
+        return NoChange("No GameObjects are selected.");
+    auto* sourceScene = roots.front()->GetScene();
+    auto* destinationScene = location.destinationScene;
+    if (!sourceScene || sourceScene == destinationScene)
+        return Failed("A cross-scene move requires two different loaded Scenes.");
+    if (!destinationScope.IsValid())
+        destinationScope = ResolveSceneUndoScope(*destinationScene);
+    if (!destinationScope.IsValid())
+        return Failed("The destination Scene has no stable Undo scope.");
+    if (location.parent && location.parent->GetScene() != destinationScene)
+        return Failed("The destination parent belongs to a different Scene.");
+    for (auto* root : roots)
+        if (!root || root->GetScene() != sourceScene || root->IsEditorTransient())
+            return Failed("All moved objects must belong to one editable source Scene.");
+    if (location.parent)
+    {
+        const auto scale = location.parent->GetTransform()->GetWorldScale();
+        if (std::abs(scale.x) < 1.e-6f || std::abs(scale.y) < 1.e-6f || std::abs(scale.z) < 1.e-6f)
+            return Failed("The destination parent has a non-invertible transform.");
+    }
+
+    auto sourceSceneTarget = ObjectUndoTarget::Capture(*sourceScene, sourceScope);
+    auto destinationSceneTarget = ObjectUndoTarget::Capture(*destinationScene, destinationScope);
+    auto sourceRoots = CaptureSceneRoots(*sourceScene, sourceScope);
+    auto destinationRoots = CaptureSceneRoots(*destinationScene, destinationScope);
+    auto sourceParents = CaptureParentStates(roots, sourceScope);
+    if (!sourceSceneTarget || !destinationSceneTarget || !sourceRoots || !destinationRoots || !sourceParents)
+        return Failed("Source or destination Scene hierarchy could not be captured for Undo.");
+
+    std::optional<ObjectUndoTarget> destinationParent;
+    std::optional<ForestParentState> destinationParentState;
+    if (location.parent)
+    {
+        destinationParent = ObjectUndoTarget::Capture(*location.parent, destinationScope);
+        auto children = SnapshotChildren(location.parent, destinationScope);
+        if (!destinationParent || !children)
+            return Failed("The destination parent order could not be captured for Undo.");
+        destinationParentState = ForestParentState{*destinationParent, std::move(*children)};
+    }
+    auto destinationOrder = location.parent ? SnapshotChildren(location.parent, destinationScope) : destinationRoots;
+    if (!destinationOrder)
+        return Failed("The destination insertion order could not be captured for Undo.");
+    auto insertion = destinationOrder->end();
+    if (location.sibling)
+    {
+        if (location.sibling->GetScene() != destinationScene || location.sibling->GetParent() != location.parent)
+            return Failed("The sibling insertion target does not belong to the destination group.");
+        insertion = std::find_if(destinationOrder->begin(), destinationOrder->end(), [&](const auto& target) {
+            return target.ResolveAs<Engine::GameObject>() == location.sibling;
+        });
+        if (insertion == destinationOrder->end())
+            return Failed("The sibling insertion target could not be captured.");
+        if (location.afterSibling)
+            ++insertion;
+    }
+    const auto insertionIndex = static_cast<size_t>(insertion - destinationOrder->begin());
+
+    std::vector<CrossSceneMoveEntry> entries;
+    std::vector<ObjectUndoTarget> movedTargets;
+    entries.reserve(roots.size());
+    movedTargets.reserve(roots.size());
+    UndoCommandInfo info;
+    info.label = "Move GameObjects Between Scenes";
+    info.sourceModule = "Hierarchy";
+    info.scopes = {sourceScope};
+    if (destinationScope != sourceScope)
+        info.scopes.push_back(destinationScope);
+    for (auto* root : roots)
+    {
+        auto target = ObjectUndoTarget::Capture(*root, sourceScope);
+        if (!target)
+            return Failed("A moved GameObject could not capture a stable Undo target.");
+        std::optional<ObjectUndoTarget> sourceParent;
+        size_t sourceSiblingIndex = kNoSiblingIndex;
+        if (auto* parent = root->GetParent())
+        {
+            sourceParent = ObjectUndoTarget::Capture(*parent, sourceScope);
+            sourceSiblingIndex = FindSiblingIndex(*root, parent).value_or(kNoSiblingIndex);
+            if (!sourceParent || sourceSiblingIndex == kNoSiblingIndex)
+                return Failed("The source sibling order could not capture stable Undo targets.");
+        }
+        info.affected.push_back(target->GetAffectedKey());
+        movedTargets.push_back(*target);
+        entries.push_back({std::move(*target), std::move(sourceParent), sourceSiblingIndex, ReadWorldTransform(*root)});
+    }
+    auto destinationOrderAfter = *destinationOrder;
+    auto stableInsertion = destinationOrderAfter.begin() + static_cast<std::ptrdiff_t>(insertionIndex);
+    destinationOrderAfter.insert(stableInsertion, movedTargets.begin(), movedTargets.end());
+    auto selectionBefore = CaptureSelection(sourceScope);
+    return undoService.Execute(std::make_unique<CrossSceneMoveUndoCommand>(
+        std::move(info), std::move(*sourceSceneTarget), std::move(*destinationSceneTarget),
+        std::move(sourceScope), std::move(destinationScope), std::move(entries),
+        std::move(destinationParent), std::move(*sourceRoots), std::move(*destinationRoots),
+        std::move(*sourceParents), std::move(destinationParentState), std::move(destinationOrderAfter),
+        std::move(selectionBefore)));
+}
+
+static ExecuteResult ExecuteForest(EditorUndoService& undoService,
     std::span<Engine::GameObject* const> objects, Engine::GameObject* newParent,
-    Undo::UndoScopeId scope, ForestOperation operation)
+    UndoScopeId scope, ForestOperation operation, const HierarchyDropLocation* drop = nullptr)
 {
     if (!scope.IsValid()) return Failed("The selection has no stable Undo scope.");
-    auto roots = Core::GetSceneSelectionRoots(objects);
+    auto roots = GetSceneSelectionRoots(objects);
     if (roots.empty()) return NoChange("No GameObjects are selected.");
     auto* scene = roots.front()->GetScene();
     if (!scene) return Failed("The selected GameObjects are not owned by a Scene.");
+    if (operation == ForestOperation::Reparent && drop && drop->destinationScene &&
+        drop->destinationScene != scene)
+        return ExecuteCrossSceneMove(undoService, objects, *drop, scope,
+            ResolveSceneUndoScope(*drop->destinationScene));
     if (newParent && newParent->GetScene() != scene) return Failed("The destination belongs to another Scene.");
     for (auto* root : roots)
     {
@@ -1848,8 +2832,11 @@ static Undo::ExecuteResult ExecuteForest(Undo::EditorUndoService& undoService,
             if (std::abs(scale.x) < 1.e-6f || std::abs(scale.y) < 1.e-6f || std::abs(scale.z) < 1.e-6f)
                 return Failed("The destination parent has a non-invertible transform.");
         }
-        std::erase_if(roots, [newParent](const auto* object) { return object->GetParent() == newParent; });
-        if (roots.empty()) return NoChange("The selected GameObjects already have that parent.");
+        if (!drop)
+        {
+            std::erase_if(roots, [newParent](const auto* object) { return object->GetParent() == newParent; });
+            if (roots.empty()) return NoChange("The selected GameObjects already have that parent.");
+        }
     }
     auto sceneTarget = ObjectUndoTarget::Capture(*scene, scope);
     auto sceneRoots = CaptureSceneRoots(*scene, scope);
@@ -1889,31 +2876,256 @@ static Undo::ExecuteResult ExecuteForest(Undo::EditorUndoService& undoService,
         entries.push_back(std::move(entry));
     }
     if (!captureParent(newParent)) return Failed("The destination hierarchy could not be captured.");
+
+    std::optional<std::vector<ObjectUndoTarget>> dropOrder;
+    if (drop)
+    {
+        const auto destination = newParent ? SnapshotChildren(newParent, scope) : sceneRoots;
+        if (!destination)
+            return Failed("The destination sibling order could not be captured.");
+        const std::unordered_set<const Engine::GameObject*> moved(roots.begin(), roots.end());
+        auto sorted = *destination;
+        std::erase_if(sorted, [&moved](const auto& target) { return moved.contains(ResolveGameObject(target)); });
+        auto insertion = sorted.end();
+        if (drop->sibling)
+        {
+            insertion = std::find_if(sorted.begin(), sorted.end(), [drop](const auto& target) {
+                return ResolveGameObject(target) == drop->sibling;
+            });
+            if (insertion == sorted.end())
+                return Failed("The insertion reference is moving or belongs to another hierarchy.");
+            if (drop->afterSibling)
+                ++insertion;
+        }
+        const auto index = static_cast<size_t>(insertion - sorted.begin());
+        sorted.reserve(sorted.size() + entries.size());
+        std::vector<ObjectUndoTarget> inserted;
+        inserted.reserve(entries.size());
+        for (const auto& entry : entries)
+            inserted.push_back(entry.source);
+        sorted.insert(sorted.begin() + static_cast<std::ptrdiff_t>(index), inserted.begin(), inserted.end());
+        if (sorted.size() == destination->size() && std::equal(sorted.begin(), sorted.end(), destination->begin(),
+            [](const auto& left, const auto& right) { return left.HasSameObjectIdentifier(right); }))
+            return NoChange("The selected GameObjects are already in that order.");
+        dropOrder = std::move(sorted);
+    }
     return undoService.Execute(std::make_unique<ForestUndoCommand>(std::move(info), operation, std::move(*sceneTarget),
-        std::move(entries), std::move(parentTarget), std::move(parents), std::move(*sceneRoots), CaptureSelection(scope)));
+        std::move(entries), std::move(parentTarget), std::move(parents), std::move(*sceneRoots), CaptureSelection(scope), std::move(dropOrder)));
 }
 
-Undo::ExecuteResult DeleteGameObjects(Undo::EditorUndoService& undoService,
-    std::span<Engine::GameObject* const> objects, Undo::UndoScopeId scope)
+ExecuteResult DeleteGameObjects(EditorUndoService& undoService,
+    std::span<Engine::GameObject* const> objects, UndoScopeId scope)
 {
     return ExecuteForest(undoService, objects, nullptr, std::move(scope), ForestOperation::Delete);
 }
-Undo::ExecuteResult DuplicateGameObjects(Undo::EditorUndoService& undoService,
-    std::span<Engine::GameObject* const> objects, Undo::UndoScopeId scope)
+ExecuteResult DuplicateGameObjects(EditorUndoService& undoService,
+    std::span<Engine::GameObject* const> objects, UndoScopeId scope)
 {
     return ExecuteForest(undoService, objects, nullptr, std::move(scope), ForestOperation::Duplicate);
 }
-Undo::ExecuteResult ReparentGameObjects(Undo::EditorUndoService& undoService,
-    std::span<Engine::GameObject* const> objects, Engine::GameObject* parent, Undo::UndoScopeId scope)
+
+namespace
+{
+struct HierarchyClipboardEntry
+{
+    PrefabDocument document;
+    std::string name;
+    ClipboardWorldTransform world;
+};
+
+struct HierarchyClipboardState
+{
+    std::vector<HierarchyClipboardEntry> entries;
+    std::vector<ObjectUndoTarget> cutTargets;
+    bool isCut = false;
+};
+
+HierarchyClipboardState& ClipboardState()
+{
+    static HierarchyClipboardState state;
+    return state;
+}
+
+bool CaptureClipboardEntries(
+    std::span<Engine::GameObject* const> objects,
+    bool cut,
+    const UndoScopeId& cutScope)
+{
+    std::vector<HierarchyClipboardEntry> entries;
+    entries.reserve(objects.size());
+    for (auto* object : objects)
+    {
+        if (object == nullptr || object->GetScene() == nullptr)
+            continue;
+        HierarchyClipboardEntry entry;
+        entry.document = Engine::ObjectGraphSerializer::SerializeSceneSubtree(*object);
+        if (!NormalizeSnapshotRootParent(entry.document))
+            return false;
+        entry.name = object->GetName();
+        if (const auto* transform = object->GetTransform())
+        {
+            entry.world.position = transform->GetWorldPosition();
+            entry.world.scale = transform->GetWorldScale();
+            entry.world.rotation = transform->GetWorldRotation();
+        }
+        entries.push_back(std::move(entry));
+    }
+    if (entries.empty())
+        return false;
+
+    auto& state = ClipboardState();
+    state.entries = std::move(entries);
+    state.isCut = cut;
+    state.cutTargets.clear();
+    if (cut)
+    {
+        for (auto* object : objects)
+        {
+            if (object == nullptr)
+                continue;
+            if (auto target = ObjectUndoTarget::Capture(*object, cutScope))
+                state.cutTargets.push_back(std::move(*target));
+        }
+    }
+    return true;
+}
+} // namespace
+
+bool CopyGameObjectsToHierarchyClipboard(std::span<Engine::GameObject* const> objects)
+{
+    return CaptureClipboardEntries(objects, false, {});
+}
+
+bool CutGameObjectsToHierarchyClipboard(
+    std::span<Engine::GameObject* const> objects, UndoScopeId scope)
+{
+    return CaptureClipboardEntries(objects, true, scope);
+}
+
+HierarchyClipboardInfo GetHierarchyClipboardInfo()
+{
+    const auto& state = ClipboardState();
+    return {state.entries.size(), state.isCut,
+        state.entries.empty() ? std::string {} : state.entries.front().name};
+}
+
+void ClearHierarchyCutMark()
+{
+    auto& state = ClipboardState();
+    state.isCut = false;
+    state.cutTargets.clear();
+}
+
+bool IsObjectInHierarchyCutBoard(const Engine::GameObject& object)
+{
+    const auto& state = ClipboardState();
+    if (!state.isCut)
+        return false;
+    return std::any_of(state.cutTargets.begin(), state.cutTargets.end(),
+        [&object](const ObjectUndoTarget& target)
+        {
+            return target.ResolveAs<Engine::GameObject>() == &object;
+        });
+}
+
+bool CanPasteGameObjectsFromClipboard()
+{
+    return !ClipboardState().entries.empty();
+}
+
+ExecuteResult PasteGameObjectsFromClipboard(
+    EditorUndoService& undoService,
+    Engine::Scene& scene,
+    Engine::GameObject* parent,
+    Engine::GameObject* afterSibling,
+    UndoScopeId scope,
+    bool keepWorldTransform)
+{
+    if (!scope.IsValid())
+        return Failed("The paste has no stable Undo scope.");
+    // Copy the entries out first: executing a command must not observe a
+    // clipboard another command rewrites.
+    const auto entries = ClipboardState().entries;
+    if (entries.empty())
+        return Failed("The hierarchy clipboard is empty.");
+    if (afterSibling != nullptr)
+    {
+        if (afterSibling->GetScene() != &scene)
+            return Failed("The paste sibling belongs to another Scene.");
+        if (parent == nullptr)
+            parent = afterSibling->GetParent();
+        else if (parent != afterSibling->GetParent())
+            return Failed("The paste sibling is not a child of the paste parent.");
+    }
+    if (parent != nullptr && parent->GetScene() != &scene)
+        return Failed("The paste parent belongs to another Scene.");
+
+    ExecuteResult last = Failed("The hierarchy clipboard is empty.");
+    for (const auto& entry : entries)
+    {
+        auto location = CaptureCreationLocation(scene, parent, scope);
+        if (!location.has_value())
+            return Failed("The paste hierarchy location could not be captured for Undo.");
+        if (parent != nullptr)
+        {
+            location->siblingIndex = location->beforeParentChildren.size();
+            if (afterSibling != nullptr)
+            {
+                const auto& siblings = parent->GetChildren();
+                for (size_t index = 0; index < siblings.size(); ++index)
+                {
+                    if (siblings[index] == afterSibling)
+                    {
+                        location->siblingIndex = index + 1u;
+                        break;
+                    }
+                }
+            }
+        }
+        auto selectionBefore = CaptureSelection(scope);
+        auto info = BuildInfo("Paste GameObject", scope, location->scene, "children");
+        info.estimatedBytes = sizeof(SubtreeLocation) + sizeof(PrefabDocument) +
+            entry.document.graph.objects.size() * 512u +
+            location->beforeParentChildren.size() * sizeof(ObjectUndoTarget);
+        last = undoService.Execute(std::make_unique<SubtreeUndoCommand>(
+            std::move(info),
+            SubtreeCommandKind::Clipboard,
+            std::move(*location),
+            std::move(selectionBefore),
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            EditorAssetDragPayload {},
+            std::string {},
+            std::nullopt,
+            std::nullopt,
+            std::string {},
+            std::string {},
+            entry.document,
+            entry.world,
+            keepWorldTransform));
+        if (!last.Succeeded())
+            return last;
+    }
+    return last;
+}
+ExecuteResult ReparentGameObjects(EditorUndoService& undoService,
+    std::span<Engine::GameObject* const> objects, Engine::GameObject* parent, UndoScopeId scope)
 {
     return ExecuteForest(undoService, objects, parent, std::move(scope), ForestOperation::Reparent);
 }
 
-Undo::ExecuteResult RenameGameObject(
-    Undo::EditorUndoService& undoService,
+ExecuteResult MoveGameObjectsInHierarchy(EditorUndoService& undoService,
+    std::span<Engine::GameObject* const> objects, HierarchyDropLocation location, UndoScopeId scope)
+{
+    return ExecuteForest(undoService, objects, location.parent, std::move(scope), ForestOperation::Reparent, &location);
+}
+
+ExecuteResult RenameGameObject(
+    EditorUndoService& undoService,
     Engine::GameObject& gameObject,
     std::string newName,
-    Undo::UndoScopeId scope)
+    UndoScopeId scope)
 {
     if (!scope.IsValid())
         return Failed("The GameObject has no stable Undo scope.");
@@ -1937,18 +3149,101 @@ Undo::ExecuteResult RenameGameObject(
         std::move(newName)));
 }
 
-Undo::ExecuteResult ReparentGameObject(
-    Undo::EditorUndoService& undoService,
+template <typename TValue>
+[[nodiscard]] ExecuteResult ExecuteSetGameObjectsProperty(
+    EditorUndoService& undoService,
+    std::span<Engine::GameObject* const> objects,
+    const TValue& after,
+    const UndoScopeId& scope,
+    const char* label,
+    const char* property,
+    typename SetGameObjectsPropertyCommand<TValue>::Getter getter,
+    typename SetGameObjectsPropertyCommand<TValue>::Setter setter)
+{
+    using Command = SetGameObjectsPropertyCommand<TValue>;
+    if (!scope.IsValid())
+        return Failed("The hierarchy property edit has no stable Undo scope.");
+    std::vector<typename Command::Entry> entries;
+    entries.reserve(objects.size());
+    for (auto* object : objects)
+    {
+        if (object == nullptr || object->GetScene() == nullptr)
+            continue;
+        auto target = ObjectUndoTarget::Capture(*object, scope);
+        if (!target.has_value())
+            return Failed("A hierarchy object could not capture a stable Undo target.");
+        entries.push_back({std::move(*target), getter(*object)});
+    }
+    if (entries.empty())
+        return Failed("No GameObject was edited in the hierarchy.");
+    auto info = BuildInfo(label, scope, entries.front().target, property);
+    info.estimatedBytes = entries.size() * (sizeof(ObjectUndoTarget) + sizeof(TValue));
+    return undoService.Execute(std::make_unique<Command>(
+        std::move(info), std::move(entries), after, std::move(getter), std::move(setter)));
+}
+
+
+ExecuteResult SetGameObjectsActive(
+    EditorUndoService& undoService,
+    std::span<Engine::GameObject* const> objects,
+    bool active,
+    UndoScopeId scope)
+{
+    return ExecuteSetGameObjectsProperty<bool>(
+        undoService, objects, active, scope, "Set Active", "active",
+        [](Engine::GameObject& object) { return object.IsActive(); },
+        [](Engine::GameObject& object, const bool& value) { object.SetActive(value); });
+}
+
+ExecuteResult SetGameObjectsTag(
+    EditorUndoService& undoService,
+    std::span<Engine::GameObject* const> objects,
+    std::string tag,
+    UndoScopeId scope)
+{
+    return ExecuteSetGameObjectsProperty<std::string>(
+        undoService, objects, std::move(tag), scope, "Set Tag", "tag",
+        [](Engine::GameObject& object) { return object.GetTag(); },
+        [](Engine::GameObject& object, const std::string& value) { object.SetTag(value); });
+}
+
+ExecuteResult SetGameObjectsLayer(
+    EditorUndoService& undoService,
+    std::span<Engine::GameObject* const> objects,
+    int layer,
+    UndoScopeId scope)
+{
+    return ExecuteSetGameObjectsProperty<int>(
+        undoService, objects, layer, scope, "Set Layer", "layer",
+        [](Engine::GameObject& object) { return object.GetLayer(); },
+        [](Engine::GameObject& object, const int& value) { object.SetLayer(value); });
+}
+
+ExecuteResult SetGameObjectsStatic(
+    EditorUndoService& undoService,
+    std::span<Engine::GameObject* const> objects,
+    bool isStatic,
+    UndoScopeId scope)
+{
+    return ExecuteSetGameObjectsProperty<int32_t>(
+        undoService, objects, isStatic ? Engine::StaticEditorFlags::All : 0, scope, "Set Static", "staticEditorFlags", [](Engine::GameObject& object)
+        { return object.GetStaticEditorFlags() & Engine::StaticEditorFlags::All; },
+        [](Engine::GameObject& object, const int32_t& value)
+        { object.SetStaticEditorFlags((object.GetStaticEditorFlags() & ~Engine::StaticEditorFlags::All) | value); });
+}
+
+ExecuteResult ReparentGameObject(
+    EditorUndoService& undoService,
     Engine::GameObject& gameObject,
     Engine::GameObject* newParent,
-    Undo::UndoScopeId scope)
+    UndoScopeId scope)
 {
     if (!scope.IsValid())
         return Failed("The GameObject has no stable Undo scope.");
     if (newParent == &gameObject)
-        return {Undo::UndoRequestState::Conflict, "A GameObject cannot be its own parent.", 0u};
+        return {UndoRequestState::Conflict, "A GameObject cannot be its own parent.", 0u};
     if (newParent != nullptr && newParent->IsDescendantOf(&gameObject))
-        return {Undo::UndoRequestState::Conflict, "A GameObject cannot be parented to one of its descendants.", 0u};
+        return {UndoRequestState::Conflict, "A GameObject cannot be parented to one of its descendants.", 0u};
 
     auto* oldParent = gameObject.GetParent();
     if (oldParent == newParent)
@@ -2008,11 +3303,11 @@ Undo::ExecuteResult ReparentGameObject(
         std::move(afterNewParentChildren)));
 }
 
-Undo::ExecuteResult AddScriptComponent(
-    Undo::EditorUndoService& undoService,
+ExecuteResult AddScriptComponent(
+    EditorUndoService& undoService,
     Engine::GameObject& gameObject,
     const ::NLS::Scripting::ScriptAsset& scriptAsset,
-    Undo::UndoScopeId scope)
+    UndoScopeId scope)
 {
     if (!scope.IsValid())
         return Failed("The GameObject has no stable Undo scope.");
@@ -2029,10 +3324,10 @@ Undo::ExecuteResult AddScriptComponent(
         std::move(info), std::move(*ownerTarget), scriptAsset));
 }
 
-Undo::ExecuteResult DeleteGameObject(
-    Undo::EditorUndoService& undoService,
+ExecuteResult DeleteGameObject(
+    EditorUndoService& undoService,
     Engine::GameObject& gameObject,
-    Undo::UndoScopeId scope)
+    UndoScopeId scope)
 {
     if (!scope.IsValid())
         return Failed("The GameObject has no stable Undo scope.");
@@ -2062,11 +3357,11 @@ Undo::ExecuteResult DeleteGameObject(
         std::move(snapshot)));
 }
 
-Undo::ExecuteResult DuplicateGameObject(
-    Undo::EditorUndoService& undoService,
+ExecuteResult DuplicateGameObject(
+    EditorUndoService& undoService,
     Engine::GameObject& gameObject,
     Engine::GameObject* forcedParent,
-    Undo::UndoScopeId scope)
+    UndoScopeId scope)
 {
     if (!scope.IsValid())
         return Failed("The GameObject has no stable Undo scope.");
@@ -2101,13 +3396,35 @@ Undo::ExecuteResult DuplicateGameObject(
         std::move(sourceTarget)));
 }
 
-Undo::ExecuteResult CreateGameObjectFromAsset(
-    Undo::EditorUndoService& undoService,
-    const Assets::EditorAssetDragPayload& payload,
-    Engine::SceneSystem::Scene& scene,
+ExecuteResult CommitPrefabDragPreview(
+    EditorUndoService& undoService,
+    Engine::GameObject& preview,
     Engine::GameObject* parent,
-    Undo::UndoScopeId scope,
-    std::optional<Maths::Vector3> placementOverride)
+    UndoScopeId scope,
+    std::optional<Maths::Vector3> placement)
+{
+    auto* scene = preview.GetScene();
+    if (!scope.IsValid() || !scene || !preview.IsAlive() || !preview.IsEditorTransient() || preview.GetParent())
+        return Failed("The prefab preview cannot be committed.");
+    if (parent && (!parent->IsAlive() || parent->GetScene() != scene || parent == &preview || parent->IsEditorTransient() || parent->IsDescendantOf(&preview)))
+        return Failed("Invalid destination for the prefab preview.");
+
+    auto location = CaptureCreationLocation(*scene, parent, scope);
+    if (!location)
+        return Failed("The prefab drop location could not be captured for Undo.");
+    auto info = BuildInfo("Create GameObject From Asset", scope, location->scene, "asset-drop");
+    info.estimatedBytes = sizeof(SubtreeLocation) + location->beforeParentChildren.size() * sizeof(ObjectUndoTarget);
+    return undoService.Execute(std::make_unique<SubtreeUndoCommand>(
+        std::move(info), std::move(*location), CaptureSelection(scope), preview, placement));
+}
+ExecuteResult CreateGameObjectFromAsset(
+    EditorUndoService& undoService,
+    const EditorAssetDragPayload& payload,
+    Engine::Scene& scene,
+    Engine::GameObject* parent,
+    UndoScopeId scope,
+    std::optional<Maths::Vector3> placementOverride,
+    std::optional<size_t> requestedSiblingIndex)
 {
     if (!scope.IsValid())
         return Failed("The asset drop has no stable Undo scope.");
@@ -2117,13 +3434,13 @@ Undo::ExecuteResult CreateGameObjectFromAsset(
     auto location = CaptureCreationLocation(scene, parent, scope);
     if (!location.has_value())
         return Failed("The asset drop hierarchy location could not be captured for Undo.");
-    if (parent != nullptr)
+    if (requestedSiblingIndex.has_value())
+        location->siblingIndex = *requestedSiblingIndex;
+    else if (parent != nullptr)
         location->siblingIndex = location->beforeParentChildren.size();
     auto selectionBefore = CaptureSelection(scope);
     auto info = BuildInfo("Create GameObject From Asset", std::move(scope), location->scene, "asset-drop");
-    info.estimatedBytes = sizeof(Assets::EditorAssetDragPayload) + sizeof(SubtreeLocation) +
-        location->beforeParentChildren.size() * sizeof(ObjectUndoTarget) +
-        (placementOverride.has_value() ? sizeof(Maths::Vector3) : 0u);
+    info.estimatedBytes = sizeof(EditorAssetDragPayload) + sizeof(SubtreeLocation) + location->beforeParentChildren.size() * sizeof(ObjectUndoTarget) + (placementOverride.has_value() ? sizeof(Maths::Vector3) : 0u);
     return undoService.Execute(std::make_unique<SubtreeUndoCommand>(
         std::move(info),
         SubtreeCommandKind::AssetPayload,
@@ -2133,17 +3450,18 @@ Undo::ExecuteResult CreateGameObjectFromAsset(
         std::nullopt,
         std::nullopt,
         payload,
-        std::string {},
+        std::string{},
         std::move(placementOverride)));
 }
 
-Undo::ExecuteResult CreateGameObjectFromAsset(
-    Undo::EditorUndoService& undoService,
+ExecuteResult CreateGameObjectFromAsset(
+    EditorUndoService& undoService,
     std::string resourcePath,
-    Engine::SceneSystem::Scene& scene,
+    Engine::Scene& scene,
     Engine::GameObject* parent,
-    Undo::UndoScopeId scope,
-    std::optional<Maths::Vector3> placementOverride)
+    UndoScopeId scope,
+    std::optional<Maths::Vector3> placementOverride,
+    std::optional<size_t> requestedSiblingIndex)
 {
     if (!scope.IsValid())
         return Failed("The asset drop has no stable Undo scope.");
@@ -2155,13 +3473,13 @@ Undo::ExecuteResult CreateGameObjectFromAsset(
     auto location = CaptureCreationLocation(scene, parent, scope);
     if (!location.has_value())
         return Failed("The asset drop hierarchy location could not be captured for Undo.");
-    if (parent != nullptr)
+    if (requestedSiblingIndex.has_value())
+        location->siblingIndex = *requestedSiblingIndex;
+    else if (parent != nullptr)
         location->siblingIndex = location->beforeParentChildren.size();
     auto selectionBefore = CaptureSelection(scope);
     auto info = BuildInfo("Create GameObject From Asset", std::move(scope), location->scene, "asset-drop");
-    info.estimatedBytes = sizeof(SubtreeLocation) + resourcePath.size() +
-        location->beforeParentChildren.size() * sizeof(ObjectUndoTarget) +
-        (placementOverride.has_value() ? sizeof(Maths::Vector3) : 0u);
+    info.estimatedBytes = sizeof(SubtreeLocation) + resourcePath.size() + location->beforeParentChildren.size() * sizeof(ObjectUndoTarget) + (placementOverride.has_value() ? sizeof(Maths::Vector3) : 0u);
     return undoService.Execute(std::make_unique<SubtreeUndoCommand>(
         std::move(info),
         SubtreeCommandKind::AssetPath,
@@ -2170,17 +3488,18 @@ Undo::ExecuteResult CreateGameObjectFromAsset(
         std::nullopt,
         std::nullopt,
         std::nullopt,
-        Assets::EditorAssetDragPayload {},
+        EditorAssetDragPayload{},
         std::move(resourcePath),
         std::move(placementOverride)));
 }
 
-Undo::ExecuteResult CreateEmptyGameObject(
-    Undo::EditorUndoService& undoService,
-    Engine::SceneSystem::Scene& scene,
+ExecuteResult CreateEmptyGameObject(
+    EditorUndoService& undoService,
+    Engine::Scene& scene,
     Engine::GameObject* parent,
-    Undo::UndoScopeId scope,
-    std::string name)
+    UndoScopeId scope,
+    std::string name,
+    std::optional<size_t> requestedSiblingIndex)
 {
     if (!scope.IsValid())
         return Failed("The GameObject creation has no stable Undo scope.");
@@ -2190,12 +3509,13 @@ Undo::ExecuteResult CreateEmptyGameObject(
     auto location = CaptureCreationLocation(scene, parent, scope);
     if (!location.has_value())
         return Failed("The GameObject creation location could not be captured for Undo.");
-    if (parent != nullptr)
+    if (requestedSiblingIndex.has_value())
+        location->siblingIndex = *requestedSiblingIndex;
+    else if (parent != nullptr)
         location->siblingIndex = location->beforeParentChildren.size();
     auto selectionBefore = CaptureSelection(scope);
     auto info = BuildInfo("Create Empty GameObject", std::move(scope), location->scene, "create");
-    info.estimatedBytes = sizeof(SubtreeLocation) + name.size() +
-        location->beforeParentChildren.size() * sizeof(ObjectUndoTarget);
+    info.estimatedBytes = sizeof(SubtreeLocation) + name.size() + location->beforeParentChildren.size() * sizeof(ObjectUndoTarget);
     return undoService.Execute(std::make_unique<SubtreeUndoCommand>(
         std::move(info),
         SubtreeCommandKind::Empty,
@@ -2204,20 +3524,20 @@ Undo::ExecuteResult CreateEmptyGameObject(
         std::nullopt,
         std::nullopt,
         std::nullopt,
-        Assets::EditorAssetDragPayload {},
-        std::string {},
+        EditorAssetDragPayload{},
+        std::string{},
         std::nullopt,
         std::nullopt,
-        std::string {},
+        std::string{},
         std::move(name)));
 }
 
-Undo::ExecuteResult CreatePrimitiveGameObject(
-    Undo::EditorUndoService& undoService,
-    Engine::SceneSystem::Scene& scene,
+ExecuteResult CreatePrimitiveGameObject(
+    EditorUndoService& undoService,
+    Engine::Scene& scene,
     Engine::GameObject* parent,
     const Engine::PrimitiveType primitiveType,
-    Undo::UndoScopeId scope)
+    UndoScopeId scope)
 {
     if (!scope.IsValid())
         return Failed("The primitive creation has no stable Undo scope.");
@@ -2245,18 +3565,18 @@ Undo::ExecuteResult CreatePrimitiveGameObject(
         std::nullopt,
         std::nullopt,
         std::nullopt,
-        Assets::EditorAssetDragPayload {},
+        EditorAssetDragPayload {},
         std::string {},
         std::nullopt,
         primitiveType));
 }
 
-Undo::ExecuteResult CreateGameObjectWithComponent(
-    Undo::EditorUndoService& undoService,
-    Engine::SceneSystem::Scene& scene,
+ExecuteResult CreateGameObjectWithComponent(
+    EditorUndoService& undoService,
+    Engine::Scene& scene,
     Engine::GameObject* parent,
     std::string componentTypeName,
-    Undo::UndoScopeId scope)
+    UndoScopeId scope)
 {
     if (!scope.IsValid())
         return Failed("The component GameObject creation has no stable Undo scope.");
@@ -2287,10 +3607,12 @@ Undo::ExecuteResult CreateGameObjectWithComponent(
         std::nullopt,
         std::nullopt,
         std::nullopt,
-        Assets::EditorAssetDragPayload {},
+        EditorAssetDragPayload {},
         std::string {},
         std::nullopt,
         std::nullopt,
         std::move(componentTypeName)));
 }
-} // namespace NLS::Editor::Panels::HierarchyUndo
+
+
+} // namespace NLS::Editor

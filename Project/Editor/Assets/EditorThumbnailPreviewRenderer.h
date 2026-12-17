@@ -13,30 +13,30 @@
 
 #include <Math/Vector3.h>
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
 class Driver;
 struct PostSubmitTextureReadbackState;
 }
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 class RHICompletionToken;
 }
 
-namespace NLS::Core::ResourceManagement
+namespace NLS::Core
 {
 class MaterialManager;
 class MeshManager;
 class ShaderManager;
 }
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 class Material;
 }
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 struct PreviewRenderableSnapshot;
 
@@ -152,8 +152,8 @@ struct EditorThumbnailPreviewReadbackState
     uint64_t objectDataOverflowDroppedObjectCount = 0u;
     std::shared_ptr<const PreviewRenderableSnapshot> previewSnapshot;
     bool residentPreviewPartial = false;
-    std::shared_ptr<NLS::Render::RHI::RHICompletionToken> completion;
-    std::shared_ptr<NLS::Render::Context::PostSubmitTextureReadbackState> postSubmitTextureReadbackState;
+    std::shared_ptr<NLS::Render::RHICompletionToken> completion;
+    std::shared_ptr<NLS::Render::PostSubmitTextureReadbackState> postSubmitTextureReadbackState;
     std::shared_ptr<void> renderInputsKeepAlive;
     AssetThumbnailGpuTexture gpuTexture;
     ThumbnailRequestPriority priority = ThumbnailRequestPriority::Background;
@@ -169,38 +169,57 @@ struct EditorThumbnailPreviewReadbackPollResult
 EditorThumbnailPreviewReadbackPollResult PollEditorThumbnailPreviewReadback(
     EditorThumbnailPreviewReadbackState& state,
     const std::string& requestKey,
-    const NLS::Render::Context::Driver* driver = nullptr,
+    const NLS::Render::Driver* driver = nullptr,
     uint64_t requestRevision = 0u);
 
 std::string BuildThumbnailPreviewReadbackRequestKey(const AssetThumbnailRequest& request);
 
-NLS::Engine::Serialize::LoadPolicy BuildEditorThumbnailPreviewLoadPolicy();
+NLS::Engine::LoadPolicy BuildEditorThumbnailPreviewLoadPolicy();
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
+/// @brief Camera orbit and clipping distances used by a static thumbnail.
 struct EditorThumbnailPreviewCameraDebugInfo
 {
     NLS::Maths::Vector3 cameraPosition;
     NLS::Maths::Vector3 lookDirection;
     float distance = 0.0f;
+    float nearPlane = 0.0f;
+    float farPlane = 0.0f;
 };
 
+/// @brief Evaluates the default 3D prefab camera.
+/// @param boundsMin Minimum world-space corner.
+/// @param boundsMax Maximum world-space corner.
+/// @return Placement and clip planes for the combined bounds.
 EditorThumbnailPreviewCameraDebugInfo BuildPrefabPreviewCameraDebugInfoForTesting(
     const NLS::Maths::Vector3& boundsMin,
-    const NLS::Maths::Vector3& boundsMax,
-    uint32_t width,
-    uint32_t height);
+    const NLS::Maths::Vector3& boundsMax);
+
+/// @brief Evaluates the default mesh orbit.
+/// @param boundsMin Minimum mesh-space corner.
+/// @param boundsMax Maximum mesh-space corner.
+/// @return Equivalent camera placement in the original mesh space.
 EditorThumbnailPreviewCameraDebugInfo BuildMeshPreviewCameraDebugInfoForTesting(
     const NLS::Maths::Vector3& boundsMin,
-    const NLS::Maths::Vector3& boundsMax,
-    uint32_t width,
-    uint32_t height);
+    const NLS::Maths::Vector3& boundsMax);
 
-NLS::Maths::Vector3 GetThumbnailPreviewKeyLightDirectionForTesting();
-float GetThumbnailPreviewKeyLightIntensityForTesting();
-size_t GetThumbnailPreviewKeyLightSampleCountForTesting();
-float GetThumbnailPreviewKeyLightAngularRadiusDegreesForTesting();
-float GetThumbnailPreviewKeyLightSampleIntensitySumForTesting();
-float GetThumbnailPreviewAmbientIntensityForTesting();
+/// @brief World-space directional rays and intensity of each default preview light.
+struct EditorThumbnailPreviewLightingDebugInfo
+{
+    NLS::Maths::Vector3 key;
+    NLS::Maths::Vector3 fill;
+    float keyIntensity;
+    float fillIntensity;
+    float ambient;
+    NLS::Maths::Vector3 keyColor;
+    NLS::Maths::Vector3 fillColor;
+};
+
+/// @brief Evaluates the light rig for the default preview camera.
+/// @param kind Material sphere, mesh or prefab preview.
+/// @return Directional and ambient settings after applying the camera orbit.
+EditorThumbnailPreviewLightingDebugInfo GetThumbnailPreviewLightingForTesting(AssetThumbnailKind kind);
+
 size_t GetThumbnailPreviewMeshPumpBudgetForTesting();
 size_t GetThumbnailPreviewPrefabMeshRequestStartBudgetForTesting();
 size_t GetThumbnailPreviewPrefabMeshPumpBudgetForTesting();
@@ -223,7 +242,7 @@ bool ThumbnailPreviewMeshPathUsesArtifactLoaderForTesting(const std::string& mes
 std::string ResolveThumbnailPreviewMeshLoadPathForTesting(
     const AssetThumbnailRequest& request,
     const std::string& meshPath,
-    NLS::Core::Assets::AssetId meshAssetId);
+    NLS::Core::AssetId meshAssetId);
 struct ThumbnailPreviewDefaultShaderSelectionForTesting
 {
     std::string resourcePath;
@@ -234,7 +253,7 @@ struct ThumbnailPreviewDefaultShaderSelectionForTesting
     bool usesLegacyBuiltInStandardHlsl = false;
 };
 ThumbnailPreviewDefaultShaderSelectionForTesting SelectThumbnailPreviewDefaultShaderForTesting(
-    NLS::Core::ResourceManagement::ShaderManager& shaderManager);
+    NLS::Core::ShaderManager& shaderManager);
 bool ThumbnailPreviewSnapshotIsCompleteForGpuPrefabPreviewForTesting(
     const PreviewRenderableSnapshot& snapshot);
 bool ThumbnailPrefabPreparationUsesResidentSnapshotForTesting(
@@ -294,9 +313,9 @@ uint64_t ResolvePrefabPreviewExpectedSceneDrawCountForTesting(
     bool residentPreviewPartial);
 bool ShouldPreservePrefabPreviewSceneAfterRenderAttemptForTesting(
     const std::string& diagnostic);
-bool BindReadyMaterialPreviewTexturesForTesting(NLS::Render::Resources::Material& material);
-std::unique_ptr<NLS::Render::Resources::Material> CreateStablePreviewMaterialForTesting(
-    NLS::Render::Resources::Material& source);
+bool BindReadyMaterialPreviewTexturesForTesting(NLS::Render::Material& material);
+std::unique_ptr<NLS::Render::Material> CreateStablePreviewMaterialForTesting(
+    NLS::Render::Material& source);
 struct ThumbnailPreviewRenderStatsForTesting
 {
     uint64_t expectedSceneDrawCount = 0u;
@@ -324,8 +343,8 @@ struct ThumbnailPreviewPrefabResourcePlanForTesting
 	ThumbnailPreviewPrefabResourcePlanForTesting BuildThumbnailPreviewPrefabResourcePlanWithManagersForTesting(
 	    const AssetThumbnailRequest& request,
 	    const PreviewRenderableSnapshot& snapshot,
-	    NLS::Core::ResourceManagement::MeshManager& meshManager,
-	    NLS::Core::ResourceManagement::MaterialManager& materialManager,
+	    NLS::Core::MeshManager& meshManager,
+	    NLS::Core::MaterialManager& materialManager,
 	    size_t maxUnreadyDependencyAttempts = SIZE_MAX);
 	#endif
 
@@ -368,6 +387,14 @@ public:
     {
         return false;
     }
+    /// @brief Checks the polling policy of the renderer responsible for a pending preview.
+    /// @param kind Asset kind used to dispatch the submission.
+    /// @return True if completion is delivered without another submission.
+    virtual bool SupportsAsynchronousReadbackPollingFor(AssetThumbnailKind kind) const
+    {
+        (void)kind;
+        return SupportsAsynchronousReadbackPolling();
+    }
     virtual bool OrphanReadback(const EditorThumbnailPreviewReadbackTicket& ticket)
     {
         (void)ticket;
@@ -378,7 +405,7 @@ public:
 class EditorThumbnailPreviewRenderer final : public IEditorThumbnailPreviewRenderer
 {
 public:
-    explicit EditorThumbnailPreviewRenderer(NLS::Render::Context::Driver& driver);
+    explicit EditorThumbnailPreviewRenderer(NLS::Render::Driver& driver);
     ~EditorThumbnailPreviewRenderer();
 
     EditorThumbnailPreviewRenderer(const EditorThumbnailPreviewRenderer&) = delete;

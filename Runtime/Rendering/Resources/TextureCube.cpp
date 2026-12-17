@@ -4,7 +4,7 @@
 
 #include "Rendering/Resources/TextureCube.h"
 
-using namespace NLS::Render::Resources;
+using namespace NLS::Render;
 
 namespace
 {
@@ -50,13 +50,13 @@ namespace
 }
 
 TextureCube::TextureCube()
-	: Texture(NLS::Render::RHI::TextureDimension::TextureCube)
+	: Texture(NLS::Render::TextureDimension::TextureCube)
 {
 }
 
 bool TextureCube::SetTextureResource(const std::vector<const NLS::Image*>& images)
 {
-	if (images.size() != NLS::Render::RHI::GetTextureLayerCount(NLS::Render::RHI::TextureDimension::TextureCube))
+	if (images.size() != NLS::Render::GetTextureLayerCount(NLS::Render::TextureDimension::TextureCube))
 		return false;
 
 	if (images[0] == nullptr || images[0]->GetData() == nullptr)
@@ -85,11 +85,11 @@ bool TextureCube::SetTextureResource(const std::vector<const NLS::Image*>& image
 		return RecreateRHITextureIfNeeded(
 		    width,
 		    height,
-		    NLS::Render::RHI::TextureFormat::RGBA8,
-		    NLS::Render::RHI::TextureFilter::Linear,
-		    NLS::Render::RHI::TextureFilter::Linear,
-		    NLS::Render::RHI::TextureWrap::ClampToEdge,
-		    NLS::Render::RHI::TextureWrap::ClampToEdge,
+		    NLS::Render::TextureFormat::RGBA8,
+		    NLS::Render::TextureFilter::Linear,
+		    NLS::Render::TextureFilter::Linear,
+		    NLS::Render::TextureWrap::ClampToEdge,
+		    NLS::Render::TextureWrap::ClampToEdge,
 		    false, // no mipmap support for cubemap in this path
 		    packedFaces.data(),
 		    packedFaces.size());

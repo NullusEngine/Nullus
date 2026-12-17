@@ -5,19 +5,19 @@
 #include "RenderDef.h"
 #include "Rendering/RHI/Core/RHIResource.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     NLS_RENDER_API bool ShouldRecreateRHITexture(
-        const RHI::RHITextureDesc& existingDesc,
+        const RHITextureDesc& existingDesc,
         uint32_t width,
         uint32_t height,
-        RHI::TextureFormat format,
+        TextureFormat format,
         const void* initialData);
 
     NLS_RENDER_API bool CanUpdateRHITextureInPlace(
-        const RHI::RHITextureDesc& existingDesc,
+        const RHITextureDesc& existingDesc,
         uint32_t width,
         uint32_t height,
-        RHI::TextureFormat format,
+        TextureFormat format,
         const void* initialData);
 }

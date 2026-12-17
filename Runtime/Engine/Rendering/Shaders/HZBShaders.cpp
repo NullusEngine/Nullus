@@ -3,10 +3,10 @@
 #include <stdexcept>
 #include <string>
 
-namespace NLS::Render::Engine::Shaders
+namespace NLS::Render
 {
-    const Resources::ShaderType& ResolveRequiredHZBShaderType(
-        const Resources::ShaderTypeRegistry& registry,
+    const ShaderType& ResolveRequiredHZBShaderType(
+        const ShaderTypeRegistry& registry,
         const std::string_view name)
     {
         const auto* shaderType = registry.FindByName(name);
@@ -15,13 +15,13 @@ namespace NLS::Render::Engine::Shaders
         return *shaderType;
     }
 
-    const Resources::ShaderType& HZBBuildCS::GetStaticShaderType()
+    const ShaderType& HZBBuildCS::GetStaticShaderType()
     {
-        return ResolveRequiredHZBShaderType(Resources::GetShaderTypeRegistry(), "HZBBuildCS");
+        return ResolveRequiredHZBShaderType(GetShaderTypeRegistry(), "HZBBuildCS");
     }
 
-    const Resources::ShaderType& HZBOcclusionCS::GetStaticShaderType()
+    const ShaderType& HZBOcclusionCS::GetStaticShaderType()
     {
-        return ResolveRequiredHZBShaderType(Resources::GetShaderTypeRegistry(), "HZBOcclusionCS");
+        return ResolveRequiredHZBShaderType(GetShaderTypeRegistry(), "HZBOcclusionCS");
     }
 }

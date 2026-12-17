@@ -4,7 +4,7 @@
 #include <stdexcept>
 #include <Json/json.hpp>
 
-namespace NLS::VFX::Detail
+namespace NLS::VFX
 {
 inline nlohmann::json EncodeValue(const Value& value,ValueType type)
 {

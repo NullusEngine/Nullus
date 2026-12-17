@@ -22,6 +22,7 @@ namespace CppAst
         private readonly CppContainerContext _systemRootContainerContext;
         private CppContainerContext _rootContainerContext;
         private readonly Dictionary<string, CppContainerContext> _containers;
+        private readonly Dictionary<(CXCursor Cursor, CppContainerContext Root), string> _containerKeys = new();
         private readonly Dictionary<string, CppType> _typedefs;
         private readonly Dictionary<string, CppType> _objCTemplateParameterTypes;
         private CppClass _currentClassBeingVisited;
@@ -48,6 +49,8 @@ namespace CppAst
         public bool AutoSquashTypedef { get; set; }
 
         public bool ParseSystemIncludes { get; set; }
+
+        public bool ParseSignaturesOnly { get; set; }
 
         public bool ParseTokenAttributeEnabled { get; set; }
 
@@ -116,22 +119,15 @@ namespace CppAst
             return null;
         }
         
-        private bool TryGetDeclarationContainer(CXCursor cursor, void* data, out string typeKey, out CppContainerContext containerContext)
+        private bool TryGetDeclarationContainer(CXCursor cursor, out string typeKey, out CppContainerContext containerContext)
         {
-            typeKey = GetCursorKey(cursor);
-            return _containers.TryGetValue(typeKey, out containerContext);
-        }
-
-        private CppContainerContext GetDeclarationContainer(CXCursor cursor, void* data)
-        {
-            if (TryGetDeclarationContainer(cursor, data, out string typeKey, out var containerContext))
+            var key = (cursor, _rootContainerContext);
+            if (!_containerKeys.TryGetValue(key, out typeKey))
             {
-                return containerContext;
+                typeKey = GetCursorKey(cursor);
+                _containerKeys.Add(key, typeKey);
             }
-
-            // We don't have a container for this cursor
-            // This can happen for example for a function in a class
-            throw new InvalidOperationException($"Unable to find a container for this cursor {cursor}");
+            return _containers.TryGetValue(typeKey, out containerContext);
         }
 
         private CppContainerContext GetOrCreateDeclarationContainer(CXCursor cursor, void* data)
@@ -141,7 +137,7 @@ namespace CppAst
                 cursor = cursor.SemanticParent;
             }
 
-            if (TryGetDeclarationContainer(cursor, data, out string typeKey, out var containerContext))
+            if (TryGetDeclarationContainer(cursor, out string typeKey, out var containerContext))
             {
                 return containerContext;
             }
@@ -392,8 +388,11 @@ namespace CppAst
             {
                 ParseAttributes(cursor, cppStruct, false);
                 cppStruct.IsDefinition = true;
-                cppStruct.SizeOf = (int)cursor.Type.SizeOf;
-                cppStruct.AlignOf = (int)cursor.Type.AlignOf;
+                if (!ParseSignaturesOnly)
+                {
+                    cppStruct.SizeOf = (int)cursor.Type.SizeOf;
+                    cppStruct.AlignOf = (int)cursor.Type.AlignOf;
+                }
                 context.IsChildrenVisited = true;
                 var saveCurrentClassBeingVisited = _currentClassBeingVisited;
                 _currentClassBeingVisited = cppStruct;
@@ -470,8 +469,11 @@ namespace CppAst
                     var enumItem = new CppEnumItem(CXUtil.GetCursorSpelling(cursor), cursor.EnumConstantDeclValue);
                     ParseAttributes(cursor, enumItem, true);
 
-                    VisitInitValue(cursor, data, out var enumItemExpression, out var enumValue);
-                    enumItem.ValueExpression = enumItemExpression;
+                    if (!ParseSignaturesOnly)
+                    {
+                        VisitInitValue(cursor, data, out var enumItemExpression, out _);
+                        enumItem.ValueExpression = enumItemExpression;
+                    }
 
                     cppEnum.Items.Add(enumItem);
                     element = enumItem;
@@ -504,7 +506,7 @@ namespace CppAst
                         // but not sure how to recover the offset without recalculating the entire offsets
                         var offset = 0;
                         var cppClassContainer = containerContext.Container as CppClass;
-                        if (cppClassContainer is object && cppClassContainer.Fields.Count > 0)
+                        if (!ParseSignaturesOnly && cppClassContainer is object && cppClassContainer.Fields.Count > 0)
                         {
                             var lastField = cppClassContainer.Fields[cppClassContainer.Fields.Count - 1];
                             offset = (int)lastField.Offset + lastField.Type.SizeOf;
@@ -670,7 +672,7 @@ namespace CppAst
                 }
             }
 
-            if (element is ICppDeclaration cppDeclaration)
+            if ((!ParseSignaturesOnly || ParseCommentAttributeEnabled) && element is ICppDeclaration cppDeclaration)
             {
                 cppDeclaration.Comment = GetComment(cursor);
 
@@ -1056,10 +1058,11 @@ namespace CppAst
 
         private static void AssignSourceSpan(CXCursor cursor, CppElement element)
         {
-            var start = cursor.Extent.Start;
-            var end = cursor.Extent.End;
             if (element.Span.Start.File is null)
-                element.Span = new CppSourceSpan(GetSourceLocation(start), GetSourceLocation(end));
+            {
+                var extent = cursor.Extent;
+                element.Span = new CppSourceSpan(GetSourceLocation(extent.Start), GetSourceLocation(extent.End));
+            }
         }
 
         public static CppSourceLocation GetSourceLocation(CXSourceLocation start)
@@ -1119,7 +1122,8 @@ namespace CppAst
                 cppField = previousField;
                 cppField.Name = fieldName;
                 cppField.Type = type;
-                cppField.Offset = cursor.OffsetOfField / 8;
+                if (!ParseSignaturesOnly)
+                    cppField.Offset = cursor.OffsetOfField / 8;
             }
             else
             {
@@ -1129,12 +1133,12 @@ namespace CppAst
                     StorageQualifier = GetStorageQualifier(cursor),
                     IsBitField = cursor.IsBitField,
                     BitFieldWidth = cursor.FieldDeclBitWidth,
-                    Offset = cursor.OffsetOfField / 8,
+                    Offset = ParseSignaturesOnly ? 0 : cursor.OffsetOfField / 8,
                 };
                 containerContext.DeclarationContainer.Fields.Add(cppField);
                 ParseAttributes(cursor, cppField, true);
 
-                if (cursor.Kind == CXCursorKind.CXCursor_VarDecl)
+                if (!ParseSignaturesOnly && cursor.Kind == CXCursorKind.CXCursor_VarDecl)
                 {
                     VisitInitValue(cursor, data, out var fieldExpr, out var fieldValue);
                     cppField.InitValue = fieldValue;
@@ -1153,7 +1157,7 @@ namespace CppAst
                 Visibility = GetVisibility(cursor.CXXAccessSpecifier),
                 StorageQualifier = GetStorageQualifier(cursor),
                 IsAnonymous = true,
-                Offset = cursor.OffsetOfField / 8,
+                Offset = ParseSignaturesOnly ? 0 : cursor.OffsetOfField / 8,
             };
             containerContext.DeclarationContainer.Fields.Add(cppField);
             ParseAttributes(cursor, cppField, true);
@@ -1620,10 +1624,12 @@ namespace CppAst
 
                         cppFunction.Parameters.Add(parameter);
 
-                        // Visit default parameter value
-                        VisitInitValue(argCursor, data, out var paramExpr, out var paramValue);
-                        parameter.InitValue = paramValue;
-                        parameter.InitExpression = paramExpr;
+                        if (!ParseSignaturesOnly)
+                        {
+                            VisitInitValue(argCursor, data, out var paramExpr, out var paramValue);
+                            parameter.InitValue = paramValue;
+                            parameter.InitExpression = paramExpr;
+                        }
 
                         i++;
                         break;
@@ -1717,8 +1723,10 @@ namespace CppAst
             List<CppAttribute> collectAttributes = new List<CppAttribute>();
             cursor.VisitChildren((argCursor, parentCursor, clientData) =>
             {
-                var sourceSpan = new CppSourceSpan(GetSourceLocation(argCursor.SourceRange.Start), GetSourceLocation(argCursor.SourceRange.End));
-                var meta = CXUtil.GetCursorSpelling(argCursor);
+                if (!argCursor.IsAttribute)
+                    return CXChildVisitResult.CXChildVisit_Continue;
+                var range = argCursor.SourceRange;
+                var sourceSpan = new CppSourceSpan(GetSourceLocation(range.Start), GetSourceLocation(range.End));
                 switch (argCursor.Kind)
                 {
                     case CXCursorKind.CXCursor_VisibilityAttr:
@@ -1735,7 +1743,7 @@ namespace CppAst
                             {
                                 Span = sourceSpan,
                                 Scope = "",
-                                Arguments = meta,
+                                Arguments = CXUtil.GetCursorSpelling(argCursor),
                                 IsVariadic = false,
                             };
 
@@ -1876,9 +1884,8 @@ namespace CppAst
 
         private void ParseAttributes(CXCursor cursor, ICppAttributeContainer attrContainer, bool needOnlineSeek = false)
         {
-            //Try to handle annotate in cursor first
-            //Low spend handle here, just open always
-            attrContainer.Attributes.AddRange(ParseSystemAndAnnotateAttributeInCursor(cursor));
+            if (cursor.HasAttrs)
+                attrContainer.Attributes.AddRange(ParseSystemAndAnnotateAttributeInCursor(cursor));
 
             //Low performance tokens handle here
             if (!ParseTokenAttributeEnabled) return;
@@ -2051,7 +2058,7 @@ namespace CppAst
             }
 
             // If the type has been already declared, return it immediately.
-            if (TryGetDeclarationContainer(cursor, data, out _, out var containerContext))
+            if (TryGetDeclarationContainer(cursor, out _, out var containerContext))
             {
                 return (CppType)containerContext.Container;
             }

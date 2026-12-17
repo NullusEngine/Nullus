@@ -6,9 +6,9 @@
 #include <limits>
 #include <unordered_set>
 
-namespace NLS::Engine::Serialize
+namespace NLS::Engine
 {
-inline PropertyValue WriteScenePhysicsSettings(const SceneSystem::ScenePhysicsSettings& settings)
+inline PropertyValue WriteScenePhysicsSettings(const ScenePhysicsSettings& settings)
 {
     return PropertyValue::Object({
         {"version", PropertyValue::Integer(1)},
@@ -22,7 +22,7 @@ inline PropertyValue WriteScenePhysicsSettings(const SceneSystem::ScenePhysicsSe
     });
 }
 
-inline bool ReadScenePhysicsSettings(const PropertyValue& value, SceneSystem::ScenePhysicsSettings& output, std::string& error)
+inline bool ReadScenePhysicsSettings(const PropertyValue& value, ScenePhysicsSettings& output, std::string& error)
 {
     using Kind = PropertyValue::Kind;
     if (value.GetKind() != Kind::Object) { error = "Scene physics settings must be an object."; return false; }
@@ -36,7 +36,7 @@ inline bool ReadScenePhysicsSettings(const PropertyValue& value, SceneSystem::Sc
     };
     if (const auto* version = find("version"); version && (version->GetKind() != Kind::Integer || version->GetInteger() != 1))
     { error = "Unsupported scene physics settings version (expected 1)."; return false; }
-    SceneSystem::ScenePhysicsSettings settings;
+    ScenePhysicsSettings settings;
     const auto vector = [&](const char* name, float* outputValues, size_t count)
     {
         const auto* field = find(name); if (!field) return true;

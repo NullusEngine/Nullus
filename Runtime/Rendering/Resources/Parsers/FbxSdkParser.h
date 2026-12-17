@@ -8,11 +8,11 @@
 #include "Rendering/Assets/SceneImportPipeline.h"
 #include "Rendering/Resources/Parsers/IModelParser.h"
 
-namespace NLS::Render::Resources::Parsers
+namespace NLS::Render
 {
 class NLS_RENDER_API FbxSdkParser :
 	public IModelParser,
-	public NLS::Render::Assets::IImportedSceneParserDataProvider
+	public NLS::Render::IImportedSceneParserDataProvider
 {
 public:
 	bool LoadModel(
@@ -32,11 +32,11 @@ public:
 
 	bool PopulateImportedSceneData(
 		const std::filesystem::path& p_sourcePath,
-		NLS::Render::Assets::SceneModelSourceFormat p_sourceFormat,
-		NLS::Render::Assets::ImportedScene& p_scene) override;
+		NLS::Render::SceneModelSourceFormat p_sourceFormat,
+		NLS::Render::ImportedScene& p_scene) override;
 
 private:
-	NLS::Render::Assets::ImportedScene m_lastImportedScene;
+	NLS::Render::ImportedScene m_lastImportedScene;
 	bool m_hasImportedSceneData = false;
 };
 }

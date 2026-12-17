@@ -91,6 +91,9 @@ namespace CppAst
         /// </summary>
         public bool ParseSystemIncludes { get; set; }
 
+        /// <summary>Omit record layout, comments and initializer expressions when only declaration signatures are needed.</summary>
+        public bool ParseSignaturesOnly { get; set; }
+
         /// <summary>
         /// Gets or sets a boolean indicating whether to parse meta attributes. Default is <c>false</c>
         /// </summary>
@@ -103,6 +106,9 @@ namespace CppAst
 
         /// <summary>Collect fingerprints of the actual source buffers consumed by libclang.</summary>
         public bool CollectSourceFiles { get; set; }
+
+        /// <summary>Optional observer for per-translation-unit parser stage timings.</summary>
+        public Action<string, TimeSpan> ParseStageObserver { get; set; }
 
         /// <summary>
         /// Sets <see cref="ParseMacros"/> to <c>true</c> and return this instance.

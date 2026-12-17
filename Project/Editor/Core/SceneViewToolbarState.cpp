@@ -4,7 +4,7 @@
 #include <cmath>
 #include <Math/Transform.h>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 std::span<const SceneViewDrawModeInfo> GetSceneViewDrawModes()
 {
@@ -42,10 +42,10 @@ SceneViewDrawMode DecodeSceneViewDrawMode(int value)
     return SceneViewDrawMode::Shaded;
 }
 
-void ApplySceneViewDrawMode(SceneViewDrawMode mode, Engine::Rendering::SceneRenderOptions& options)
+void ApplySceneViewDrawMode(SceneViewDrawMode mode, Engine::SceneRenderOptions& options)
 {
-    using G = Engine::Rendering::SceneGeometryDrawMode;
-    using D = Engine::Rendering::SceneDisplayDebugMode;
+    using G = Engine::SceneGeometryDrawMode;
+    using D = Engine::SceneDisplayDebugMode;
     options.geometryMode = G::Shaded;
     options.debugMode = D::None;
     switch (mode)
@@ -62,18 +62,22 @@ void ApplySceneViewDrawMode(SceneViewDrawMode mode, Engine::Rendering::SceneRend
     case SceneViewDrawMode::Mipmaps: options.debugMode = D::Mipmaps; break;
     case SceneViewDrawMode::ValidateAlbedo: options.debugMode = D::ValidateAlbedo; break;
     case SceneViewDrawMode::ValidateMetalSpecular: options.debugMode = D::ValidateMetalSpecular; break;
+    case SceneViewDrawMode::MeshDistanceField:
+    case SceneViewDrawMode::GlobalDistanceField:
+        options.postProcessing = false;
+        break;
     default: break;
     }
     if (options.debugMode != D::None) options.postProcessing = false;
 }
 
-SceneViewCameraSnapshot CaptureSceneViewCamera(const Render::Entities::Camera& camera,
+SceneViewCameraSnapshot CaptureSceneViewCamera(const Render::Camera& camera,
     const SceneCameraFocusState& focus)
 {
     return {camera.GetPosition(), camera.GetRotation(), camera.GetProjectionMode(), camera.GetSize(), focus};
 }
 
-void RestoreSceneViewCamera(Render::Entities::Camera& camera, SceneCameraFocusState& focus,
+void RestoreSceneViewCamera(Render::Camera& camera, SceneCameraFocusState& focus,
     const SceneViewCameraSnapshot& snapshot)
 {
     camera.SetPosition(snapshot.position);
@@ -84,21 +88,26 @@ void RestoreSceneViewCamera(Render::Entities::Camera& camera, SceneCameraFocusSt
     camera.CacheViewMatrix();
 }
 
-void EnterSceneView2D(Render::Entities::Camera& camera, SceneCameraFocusState& focus)
+void EnterSceneView2D(Render::Camera& camera, SceneCameraFocusState& focus)
+{
+    EnterSceneView2D(camera, focus, 1.0f);
+}
+
+void EnterSceneView2D(Render::Camera& camera, SceneCameraFocusState& focus, const float aspect)
 {
     const float distance = std::max(1.0f, focus.hasFocus ? focus.focusDistance : 15.0f);
     const auto center = focus.hasFocus ? focus.focusPoint :
         camera.GetPosition() + camera.GetRotation() * Maths::Vector3::Forward * distance;
-    if (camera.GetProjectionMode() == Render::Settings::EProjectionMode::PERSPECTIVE)
-        camera.SetSize(std::max(0.01f, distance * std::tan(Maths::DegreesToRadians(camera.GetFov()) * 0.5f)));
-    camera.SetProjectionMode(Render::Settings::EProjectionMode::ORTHOGRAPHIC);
+    const float sceneViewSize = GetSceneCameraSizeFromVerticalSize(camera.GetSize(), aspect, true, camera.GetFov());
+    camera.SetProjectionMode(Render::EProjectionMode::ORTHOGRAPHIC);
+    camera.SetSize(GetSceneCameraVerticalOrthoSize(sceneViewSize, aspect));
     camera.SetRotation(Maths::Quaternion::LookAt(-Maths::Vector3::Forward, Maths::Vector3::Up));
     camera.SetPosition(center + Maths::Vector3::Forward * distance);
-    focus = {center, distance, true};
+    focus = {center, distance, true, sceneViewSize, true};
     camera.CacheViewMatrix();
 }
 
-SceneViewPlacementRay BuildSceneViewPlacementRay(const Render::Entities::Camera& camera,
+SceneViewPlacementRay BuildSceneViewPlacementRay(const Render::Camera& camera,
     const Maths::Vector2& localPosition, const Maths::Vector2& viewportSize)
 {
     const float width = std::max(1.0f, viewportSize.x);
@@ -109,7 +118,7 @@ SceneViewPlacementRay BuildSceneViewPlacementRay(const Render::Entities::Camera&
     const auto forward = rotation * Maths::Vector3::Forward;
     const auto right = rotation * Maths::Vector3::Right;
     const auto up = rotation * Maths::Vector3::Up;
-    if (camera.GetProjectionMode() == Render::Settings::EProjectionMode::ORTHOGRAPHIC)
+    if (camera.GetProjectionMode() == Render::EProjectionMode::ORTHOGRAPHIC)
         return {camera.GetPosition() + right * (x * camera.GetSize() * width / height) +
             up * (y * camera.GetSize()), forward};
     const float tanHalfFov = std::tan(Maths::DegreesToRadians(camera.GetFov()) * 0.5f);

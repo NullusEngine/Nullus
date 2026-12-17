@@ -1,37 +1,46 @@
 #pragma once
 
-#include "Assets/ArtifactManifest.h"
-#include "Assets/ImportDiagnostics.h"
 #include "CoreDef.h"
+#include "Assets/AssetMatcher.h"
 
-#include <unordered_map>
-
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
-enum class AssetResolverState
-{
-    Missing,
-    Importing,
-    Failed,
-    NeedsImport,
-    UpToDate
-};
 
+/**
+ * @brief Judges whether cooked artifacts are still current.
+ *
+ * Each process chooses its import policy while sharing the same state calculation.
+ */
 class NLS_CORE_API AssetResolver
 {
 public:
-    void MarkImporting(AssetId asset);
-    void MarkNeedsImport(AssetId asset);
-    void CommitSuccessfulImport(ArtifactManifest manifest);
-    void CommitFailedImport(AssetId asset, ImportDiagnosticList diagnostics);
+    virtual ~AssetResolver() = default;
 
-    AssetResolverState GetState(AssetId asset) const;
-    const ArtifactManifest* GetCommittedManifest(AssetId asset) const;
-    const ImportDiagnosticList* GetDiagnostics(AssetId asset) const;
+    /**
+     * @brief Resolves an asset, importing first when the subclass allows it.
+     * @param guid Asset to resolve.
+     * @param context Calculation context.
+     * @return Classification after any import the subclass performs.
+     */
+    [[nodiscard]] virtual AssetState ResolveAsset(const AssetId& guid, const AssetStateContext& context) const = 0;
 
-private:
-    std::unordered_map<AssetId, AssetResolverState> m_states;
-    std::unordered_map<AssetId, ArtifactManifest> m_committedManifests;
-    std::unordered_map<AssetId, ImportDiagnosticList> m_diagnostics;
+    /**
+     * @brief Calculates asset state without importing anything.
+     * @param guid Asset to classify.
+     * @param context Calculation context.
+     * @return Classification with target hash.
+     */
+    [[nodiscard]] AssetState CalculateAssetState(const AssetId& guid, const AssetStateContext& context) const;
+};
+
+/// @brief Evaluates importer dependencies without recursively starting an import.
+class NLS_CORE_API ImporterAssetResolver final : public AssetResolver
+{
+public:
+    /// @brief Resolves a dependency using only the committed catalog and manifest state.
+    /// @param guid Source identity.
+    /// @param context Snapshot and expected inputs. Import callbacks are never invoked.
+    /// @return The matching state or the version that needs to be built.
+    [[nodiscard]] AssetState ResolveAsset(const AssetId& guid, const AssetStateContext& context) const override;
 };
 }

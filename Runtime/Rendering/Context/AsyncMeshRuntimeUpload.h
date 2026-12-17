@@ -11,42 +11,39 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 class Mesh;
 }
 
-namespace NLS::Render::Context
-{
-namespace Detail
+namespace NLS::Render
 {
 struct MeshRuntimeUploadResultStorage;
-}
 
 struct NLS_RENDER_API MeshRuntimeUploadRequest
 {
     struct LODResource
     {
-        std::vector<Geometry::Vertex> vertices;
+        std::vector<Vertex> vertices;
         std::vector<uint32_t> indices;
         uint32_t materialIndex = 0u;
-        Geometry::BoundingSphere boundingSphere;
+        BoundingSphere boundingSphere;
         float screenSize = 0.0f;
     };
 
-    std::vector<Geometry::Vertex> vertices;
+    std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
     uint32_t materialIndex = 0u;
-    Geometry::BoundingSphere boundingSphere;
+    BoundingSphere boundingSphere;
     std::string debugName;
     std::vector<LODResource> lodResources;
     uint32_t minLOD = 0u;
 
     size_t ByteSize() const
     {
-        size_t size = vertices.size() * sizeof(Geometry::Vertex) + indices.size() * sizeof(uint32_t);
+        size_t size = vertices.size() * sizeof(Vertex) + indices.size() * sizeof(uint32_t);
         for (const auto& lod : lodResources)
-            size += lod.vertices.size() * sizeof(Geometry::Vertex) + lod.indices.size() * sizeof(uint32_t);
+            size += lod.vertices.size() * sizeof(Vertex) + lod.indices.size() * sizeof(uint32_t);
         return size;
     }
 };
@@ -62,7 +59,7 @@ struct NLS_RENDER_API MeshRuntimeUploadResult
 
     bool ready = false;
     bool success = false;
-    std::unique_ptr<NLS::Render::Resources::Mesh> mesh;
+    std::unique_ptr<NLS::Render::Mesh> mesh;
     // Threaded RHI recording transfers the CPU-resolved payload instead of
     // constructing a Mesh there. The owning resource manager materializes the
     // GPU-backed Mesh after consuming this result on its normal thread.

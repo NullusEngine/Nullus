@@ -6,7 +6,7 @@ cbuffer FrameConstants : register(b0, space0)
 {
     float4x4 u_ViewProjection;
     float3 u_CameraWorldPos;
-    float u_Padding0;
+    float u_Time;
     float4x4 u_ViewProjectionNoTranslation;
 };
 
@@ -63,6 +63,10 @@ VSOutput VSMain(VSInput input, uint instanceId : SV_InstanceID)
 
 float4 PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace) : SV_Target0
 {
+    // Dithered LOD cross-fade: thin out the outgoing level on a stable pixel mask.
+    if (NLSLodCrossFadeClip(u_ObjectPadding0, input.PositionCS.xy, (uint)u_Time))
+        discard;
+
     const float2 texCoord = input.TexCoord;
     const float4 albedoSample = u_AlbedoMap.Sample(u_LinearWrapSampler, texCoord);
     const float opacity = u_OpacityMap.Sample(u_LinearWrapSampler, texCoord).r;

@@ -1,6 +1,6 @@
 #include "Rendering/Resources/MaterialParameterBlock.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	void MaterialParameterBlock::Clear()
 	{

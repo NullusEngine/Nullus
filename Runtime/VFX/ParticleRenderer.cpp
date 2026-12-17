@@ -8,12 +8,12 @@
 
 namespace NLS::VFX
 {
-bool ParticleRenderer::Initialize(std::shared_ptr<Render::RHI::RHIDevice> device, const std::vector<Attribute>& attributes,
-    const Render::RHI::RHIShaderModuleDesc& vertex, const Render::RHI::RHIShaderModuleDesc& fragment,
-    const Render::RHI::RHIRenderTargetLayoutDesc& targets, std::string& error, const GpuSortShaders* sorting,
+bool ParticleRenderer::Initialize(std::shared_ptr<Render::RHIDevice> device, const std::vector<Attribute>& attributes,
+    const Render::RHIShaderModuleDesc& vertex, const Render::RHIShaderModuleDesc& fragment,
+    const Render::RHIRenderTargetLayoutDesc& targets, std::string& error, const GpuSortShaders* sorting,
     const GpuVisibilityShaders* visibility, const GpuBoundsShaders* bounds, const SpriteSettings& settings, const MeshSettings* mesh, uint32_t debugMode)
 {
-    using namespace Render::RHI;
+    using namespace NLS::Render;
     if (!device || !device->IsBackendReady() || !device->GetCapabilities().SupportsFeature(RHIDeviceFeature::DrawIndirect) ||
         vertex.stage != ShaderStage::Vertex || fragment.stage != ShaderStage::Fragment || targets.colorFormats.size() != 1)
     { error = "Sprite renderer requires indirect draw support, vertex/fragment shaders and one color target"; return false; }
@@ -41,10 +41,10 @@ bool ParticleRenderer::Initialize(std::shared_ptr<Render::RHI::RHIDevice> device
     pipeline.rasterState.cullEnabled = false;
     if (mesh)
     {
-        pipeline.vertexBuffers = {{0,sizeof(Render::Geometry::Vertex),false}};
+        pipeline.vertexBuffers = {{0,sizeof(Render::Vertex),false}};
         pipeline.vertexAttributes = {
-            {0,0,offsetof(Render::Geometry::Vertex,position),12,RHIVertexSemantic::Position,0},
-            {1,0,offsetof(Render::Geometry::Vertex,texCoords),8,RHIVertexSemantic::TexCoord,0}};
+            {0,0,offsetof(Render::Vertex,position),12,RHIVertexSemantic::Position,0},
+            {1,0,offsetof(Render::Vertex,texCoords),8,RHIVertexSemantic::TexCoord,0}};
         pipeline.debugName = "VfxMeshes";
     }
     const bool writesDepth = settings.blend == SpriteBlendMode::Masked || settings.blend == SpriteBlendMode::Opaque;
@@ -121,8 +121,8 @@ bool ParticleRenderer::Initialize(std::shared_ptr<Render::RHI::RHIDevice> device
     error.clear(); return true;
 }
 
-std::shared_ptr<const SpriteDrawResources> ParticleRenderer::Record(Render::RHI::RHICommandBuffer& commands,
-    const GpuDataSet& data, const SpriteView& view, const Render::RHI::RHIRenderPassDesc& pass, std::string& error,
+std::shared_ptr<const SpriteDrawResources> ParticleRenderer::Record(Render::RHICommandBuffer& commands,
+    const GpuDataSet& data, const SpriteView& view, const Render::RHIRenderPassDesc& pass, std::string& error,
     const SpriteDrawContext& context) const
 {
     ParticleRenderData renderData;
@@ -132,11 +132,11 @@ std::shared_ptr<const SpriteDrawResources> ParticleRenderer::Record(Render::RHI:
     return Record(commands,renderData,view,pass,error,context);
 }
 
-std::shared_ptr<const SpriteDrawResources> ParticleRenderer::Record(Render::RHI::RHICommandBuffer& commands,
-    const ParticleRenderData& renderData, const SpriteView& view, const Render::RHI::RHIRenderPassDesc& pass, std::string& error,
+std::shared_ptr<const SpriteDrawResources> ParticleRenderer::Record(Render::RHICommandBuffer& commands,
+    const ParticleRenderData& renderData, const SpriteView& view, const Render::RHIRenderPassDesc& pass, std::string& error,
     const SpriteDrawContext& context) const
 {
-    using namespace Render::RHI;
+    using namespace NLS::Render;
     if (!m_device || !m_pipeline || !commands.IsRecording() || commands.IsChildCommandBuffer() ||
         pass.colorAttachments.size() != 1 || !pass.colorAttachments[0].view || !pass.renderArea.width || !pass.renderArea.height)
     { error = "Invalid Sprite draw, view, data schema or output pass"; return {}; }
@@ -154,7 +154,7 @@ std::shared_ptr<const SpriteDrawResources> ParticleRenderer::Record(Render::RHI:
     if (!resources) return {};
     try
     {
-        if (Render::Context::RecordComputeDispatchInputs(commands,resources->dispatches) != resources->dispatches.size())
+        if (Render::RecordComputeDispatchInputs(commands,resources->dispatches) != resources->dispatches.size())
         { error = "Sprite preparation dispatch recording failed"; return {}; }
     }
     catch (const std::exception& exception) { error = exception.what(); return {}; }
@@ -229,7 +229,7 @@ std::shared_ptr<const SpriteDrawResources> ParticleRenderer::Record(Render::RHI:
 std::shared_ptr<const SpriteDrawResources> ParticleRenderer::Prepare(const ParticleRenderData& data, const SpriteView& view, std::string& error,
     const SpriteDrawContext& context) const
 {
-    using namespace Render::RHI;
+    using namespace NLS::Render;
     const auto finite = [](const auto& values) { return std::all_of(values.begin(),values.end(),[](float value) { return std::isfinite(value); }); };
     const auto& material = m_meshRenderer && !context.meshMaterials.empty() ? context.meshMaterials.front() : context.material;
     std::shared_ptr<MeshDrawInfo> meshDrawInfo;
@@ -253,7 +253,7 @@ std::shared_ptr<const SpriteDrawResources> ParticleRenderer::Prepare(const Parti
             const uint32_t lod = geometry->ChooseLod(view.viewProjection,view.localToWorld,view.cameraUp,m_meshLodIndex);
             const auto& mesh = geometry->levels[lod].mesh;
             if (!mesh || !mesh->GetVertexBuffer() || !mesh->GetIndexBuffer() || !mesh->GetIndexCount() || mesh->GetIndexCount()%3 ||
-                !mesh->GetVertexCount() || mesh->GetVertexStride() != sizeof(Render::Geometry::Vertex))
+                !mesh->GetVertexCount() || mesh->GetVertexStride() != sizeof(Render::Vertex))
             { error = "Mesh renderer requires frozen indexed triangle geometry"; return {}; }
             const auto& vertices = mesh->GetVertexBuffer()->GetDesc(); const auto& indices = mesh->GetIndexBuffer()->GetDesc();
             const uint32_t indexStride = mesh->GetIndexType() == IndexType::UInt16 ? 2u : 4u;
@@ -278,7 +278,7 @@ std::shared_ptr<const SpriteDrawResources> ParticleRenderer::Prepare(const Parti
         std::array<Value,4> dynamicDefaults;
         Value sceneDebugOptions;
     };
-    static_assert(sizeof(Constants) == Render::Resources::kParticleSpriteViewBytes);
+    static_assert(sizeof(Constants) == Render::kParticleSpriteViewBytes);
     auto dynamicDefaults = material.dynamicDefaults;
     for (size_t i = 0; i < dynamicDefaults.size(); ++i)
     {
@@ -415,7 +415,7 @@ std::shared_ptr<const SpriteDrawResources> ParticleRenderer::Prepare(const Parti
 
 bool ParticleRenderer::PrepareMaterial(ParticleDrawResources::MaterialBinding& binding, const SpriteMaterial& material, std::string& error) const
 {
-    using namespace Render::RHI;
+    using namespace NLS::Render;
     if (!material.program)
     {
         if (m_settings.useMaterialShader) { error = "ParticleSprite material shader snapshot is missing"; return false; }

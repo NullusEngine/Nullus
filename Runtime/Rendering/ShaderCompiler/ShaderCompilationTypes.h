@@ -6,7 +6,7 @@
 
 #include "Rendering/RenderDef.h"
 
-namespace NLS::Render::ShaderCompiler
+namespace NLS::Render
 {
 	enum class NLS_RENDER_API ShaderSourceLanguage : uint8_t
 	{
@@ -14,7 +14,7 @@ namespace NLS::Render::ShaderCompiler
 		GLSL
 	};
 
-	enum class NLS_RENDER_API ShaderStage : uint8_t
+	enum class NLS_RENDER_API ShaderCompilationStage : uint8_t
 	{
 		Vertex,
 		Pixel,
@@ -58,7 +58,7 @@ namespace NLS::Render::ShaderCompiler
 	struct NLS_RENDER_API ShaderCompilationInput
 	{
 		std::string assetPath;
-		ShaderStage stage = ShaderStage::Vertex;
+		ShaderCompilationStage stage = ShaderCompilationStage::Vertex;
 		ShaderCompileOptions options;
 	};
 

@@ -5,12 +5,12 @@
 
 #include "Serialization/SerializedObject.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 class Material;
 }
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 // Canonical byte-stream backend for live Material assets. Property Apply
 // updates the in-memory material immediately; Save/Reload remain explicit
@@ -23,27 +23,27 @@ public:
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
     // Unit tests exercise the production stream backend with stack-owned
-    // Materials, without constructing the full Editor Core::Context.
-    using TargetResolverForTesting = std::function<NLS::Render::Resources::Material*(
+    // Materials, without constructing the full Editor Context.
+    using TargetResolverForTesting = std::function<NLS::Render::Material*(
         const SerializedTargetHandle&)>;
     static void SetTargetResolverForTesting(TargetResolverForTesting resolver);
 #endif
 
-    NLS::Engine::Serialize::TypeTreeResult BuildTypeTree(
+    NLS::Engine::TypeTreeResult BuildTypeTree(
         const SerializedTargetSet& targets,
         SerializedInspectorMode mode) const override;
-    NLS::Engine::Serialize::StreamResult SerializeTarget(
+    NLS::Engine::StreamResult SerializeTarget(
         const SerializedTargetHandle& target,
-        std::shared_ptr<const NLS::Engine::Serialize::SerializedTypeTree> schema,
-        NLS::Engine::Serialize::SerializedReferenceTable& references) const override;
+        std::shared_ptr<const NLS::Engine::SerializedTypeTree> schema,
+        NLS::Engine::SerializedReferenceTable& references) const override;
     ValidationResult ValidateAndNormalize(
         const SerializedTargetHandle& target,
         std::span<const SerializedPropertyPath> modifiedPaths,
-        NLS::Engine::Serialize::SerializedByteStream& stream) const override;
+        NLS::Engine::SerializedByteStream& stream) const override;
     ApplyResult DeserializeTarget(
         const SerializedTargetHandle& target,
-        const NLS::Engine::Serialize::SerializedByteStream& stream,
-        const Undo::UndoExecutionContext& context) const override;
+        const NLS::Engine::SerializedByteStream& stream,
+        const UndoExecutionContext& context) const override;
     SerializedVersionStamp GetVersion(const SerializedTargetHandle& target) const override;
 };
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

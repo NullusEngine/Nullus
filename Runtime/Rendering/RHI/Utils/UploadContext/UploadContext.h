@@ -9,7 +9,7 @@
 #include "RenderDef.h"
 #include "Rendering/RHI/Core/RHICommand.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     struct NLS_RENDER_API UploadAllocation
     {

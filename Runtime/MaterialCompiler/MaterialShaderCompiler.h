@@ -14,8 +14,8 @@ struct MaterialShaderCompileOptions
     std::string subAssetKey;
     std::string cacheDatabasePath;
     std::vector<std::string> includeDirectories;
-    std::vector<Render::ShaderCompiler::ShaderTargetPlatform> targets;
-    std::vector<Render::ShaderLab::ShaderLabKeywordSet> variants;
+    std::vector<Render::ShaderTargetPlatform> targets;
+    std::vector<Render::ShaderLabKeywordSet> variants;
     size_t variantBudget = 1024;
     bool generateGlsl = true;
     std::shared_ptr<const MaterialDependencySnapshot> dependencies;
@@ -25,8 +25,8 @@ struct MaterialShaderCompileOptions
 
 // Shared ShaderLab/graph backend. The frontends supply pass source and logical
 // schema; this layer compiles only requested variants and reflects each target.
-Render::Assets::ShaderArtifact CompileMaterialPass(const Render::ShaderLab::ShaderLabPassDesc& pass,
-    const MaterialShaderCompileOptions& options, const Render::Resources::MaterialParameterSchema& schema = {});
-Render::Resources::MaterialParameterSchema BuildMaterialParameterSchema(
-    const Render::ShaderLab::ShaderLabAssetDesc& shader, std::string_view sourceIdentity);
+Render::ShaderArtifact CompileMaterialPass(const Render::ShaderLabPassDesc& pass,
+    const MaterialShaderCompileOptions& options, const Render::MaterialParameterSchema& schema = {});
+Render::MaterialParameterSchema BuildMaterialParameterSchema(
+    const Render::ShaderLabAssetDesc& shader, std::string_view sourceIdentity);
 }

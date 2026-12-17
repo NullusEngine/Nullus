@@ -2,7 +2,7 @@
 
 #include "Rendering/RHI/RHITypes.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     enum class RenderSurfaceOrigin : uint8_t
     {

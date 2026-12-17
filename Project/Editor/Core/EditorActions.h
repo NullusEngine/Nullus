@@ -27,24 +27,29 @@
 #include "Undo/EditorUndoService.h"
 #include "Inspector/InspectorTypes.h"
 
-#define EDITOR_EXEC(action)                 NLS::Core::ServiceLocator::Get<NLS::Editor::Core::EditorActions>().action
-#define EDITOR_BIND(method, ...)            std::bind(&NLS::Editor::Core::EditorActions::method, &NLS::Core::ServiceLocator::Get<NLS::Editor::Core::EditorActions>(), ##__VA_ARGS__)
-#define EDITOR_EVENT(target)                NLS::Core::ServiceLocator::Get<NLS::Editor::Core::EditorActions>().target
-#define EDITOR_CONTEXT(instance)            NLS::Core::ServiceLocator::Get<NLS::Editor::Core::EditorActions>().GetContext().instance
-#define EDITOR_PANEL(type, id)              NLS::Core::ServiceLocator::Get<NLS::Editor::Core::EditorActions>().GetPanelsManager().GetPanelAs<type>(id)
+#define EDITOR_EXEC(action)                 NLS::Core::ServiceLocator::Get<NLS::Editor::EditorActions>().action
+#define EDITOR_BIND(method, ...)            std::bind(&NLS::Editor::EditorActions::method, &NLS::Core::ServiceLocator::Get<NLS::Editor::EditorActions>(), ##__VA_ARGS__)
+#define EDITOR_EVENT(target)                NLS::Core::ServiceLocator::Get<NLS::Editor::EditorActions>().target
+#define EDITOR_CONTEXT(instance)            NLS::Core::ServiceLocator::Get<NLS::Editor::EditorActions>().GetContext().instance
+#define EDITOR_PANEL(type, id)              NLS::Core::ServiceLocator::Get<NLS::Editor::EditorActions>().GetPanelsManager().GetPanelAs<type>(id)
 
-namespace NLS::Core::ResourceManagement
+namespace NLS::Core
 {
     class TextureManager;
 }
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     class Material;
 }
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
+    // Forward-declared because this header only names it -- in a parameter and a return type. It used to arrive
+    // through Context.h, which every translation unit that included this header pulled in; now that Context.h no
+    // longer includes the UI manager, that indirect arrival is gone and the declaration has to be stated.
+    class Context;
+
     enum class RendererResourceResolutionQueueTaskKind
     {
         Mesh,
@@ -71,7 +76,7 @@ namespace NLS::Editor::Core
         bool shareSceneLoadFrameBudget = false;
         bool shareMeshArtifactLoads = false;
         bool prioritizeMeshArtifactLoadsUntilSaturated = false;
-        std::shared_ptr<const std::vector<NLS::Editor::Assets::ImportedPrefabRendererDependencyTemplate>>
+        std::shared_ptr<const std::vector<NLS::Editor::ImportedPrefabRendererDependencyTemplate>>
             rendererDependencyTemplates;
         std::string progressTargetPlatform = kRendererResourceResolutionTargetPlatform;
         PrefabRendererResourceStreamingBudget streamingBudget =
@@ -105,6 +110,12 @@ namespace NLS::Editor::Core
     // Main-thread snapshot. Registry membership and terminal-state filtering
     // are evaluated once while holding the renderer-resolution registry lock.
     SceneLoadRendererResourceReadinessSnapshot GetSceneLoadRendererResourceReadinessSnapshot();
+    // Same registry, but also includes states that are not scene-load-budget owners
+    // (preview/interactive resolution). Used where the caller must wait for all
+    // renderer work spawned by the startup scene.
+    SceneLoadRendererResourceReadinessSnapshot GetAllRendererResourceResolutionReadinessSnapshot();
+    // Logs one line per registered resolution state. Diagnostic aid for startup readiness mismatches.
+    void DumpRendererResourceResolutionRegistry(const char* reason);
     size_t GetPendingSceneLoadRendererResourceResolutionTaskCount();
     size_t GetPendingSceneLoadRendererResourceResolutionTextureLoadCount();
     size_t GetVisibleSceneLoadRendererResourceResolutionObjectCount();
@@ -113,10 +124,10 @@ namespace NLS::Editor::Core
     void MarkSceneLoadRendererResourceResolutionDegradedOpen();
     void CancelSceneLoadRendererResourceResolution();
     bool BindCachedRendererResourceMaterialTexture(
-        NLS::Render::Resources::Material& material,
+        NLS::Render::Material& material,
         const std::string& uniformName,
         const std::string& texturePath,
-        NLS::Core::ResourceManagement::TextureManager& textureManager);
+        NLS::Core::TextureManager& textureManager);
 				/**
 			* A set of editor actions
 		*/
@@ -151,6 +162,9 @@ namespace NLS::Editor::Core
 		*/
 		void ResetLayout();
 		void ApplyLayoutPreset(const std::string& p_presetId);
+        void SaveCustomLayout();
+        void LoadCustomLayout(const std::string& name);
+        void DeleteCustomLayout(const std::string& name);
 
 		#pragma endregion
 
@@ -228,12 +242,12 @@ namespace NLS::Editor::Core
             Engine::GameObject* p_parent = nullptr,
             std::optional<Maths::Vector3> placementOverride = std::nullopt);
         Engine::GameObject* CreateGameObjectFromAsset(
-            const NLS::Editor::Assets::EditorAssetDragPayload& payload,
+            const NLS::Editor::EditorAssetDragPayload& payload,
             bool focusOnCreation = true,
             Engine::GameObject* p_parent = nullptr,
             std::optional<Maths::Vector3> placementOverride = std::nullopt);
         Engine::GameObject* CreateGameObjectFromAssetNonBlocking(
-            const NLS::Editor::Assets::EditorAssetDragPayload& payload,
+            const NLS::Editor::EditorAssetDragPayload& payload,
             bool focusOnCreation = true,
             Engine::GameObject* p_parent = nullptr,
             std::optional<Maths::Vector3> placementOverride = std::nullopt);
@@ -243,27 +257,27 @@ namespace NLS::Editor::Core
             Engine::GameObject* p_parent = nullptr,
             std::optional<Maths::Vector3> placementOverride = std::nullopt);
         Engine::GameObject* CreateGameObjectFromAssetBlocking(
-            const NLS::Editor::Assets::EditorAssetDragPayload& payload,
+            const NLS::Editor::EditorAssetDragPayload& payload,
             bool focusOnCreation = true,
             Engine::GameObject* p_parent = nullptr,
             std::optional<Maths::Vector3> placementOverride = std::nullopt);
         Engine::GameObject* CreateGameObjectFromImportedPrefabArtifact(
-            const NLS::Editor::Assets::EditorAssetDragPayload& payload,
-            NLS::Engine::Assets::PrefabArtifact& prefab,
+            const NLS::Editor::EditorAssetDragPayload& payload,
+            NLS::Engine::PrefabArtifact& prefab,
             bool focusOnCreation = true,
             Engine::GameObject* p_parent = nullptr,
             std::optional<Maths::Vector3> placementOverride = std::nullopt,
             PrefabInstancePreviewResourceHandoff previewResourceHandoff = {});
         Engine::GameObject* CreateGameObjectFromImportedPrefabArtifact(
-            const NLS::Editor::Assets::EditorAssetDragPayload& payload,
-            const NLS::Engine::Assets::PrefabArtifact& prefab,
+            const NLS::Editor::EditorAssetDragPayload& payload,
+            const NLS::Engine::PrefabArtifact& prefab,
             bool focusOnCreation = true,
             Engine::GameObject* p_parent = nullptr,
             std::optional<Maths::Vector3> placementOverride = std::nullopt,
             PrefabInstancePreviewResourceHandoff previewResourceHandoff = {});
         Engine::GameObject* CreateGameObjectFromImportedPrefabArtifact(
-            const NLS::Editor::Assets::EditorAssetDragPayload& payload,
-            std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact> prefab,
+            const NLS::Editor::EditorAssetDragPayload& payload,
+            std::shared_ptr<const NLS::Engine::PrefabArtifact> prefab,
             bool focusOnCreation = true,
             Engine::GameObject* p_parent = nullptr,
             std::optional<Maths::Vector3> placementOverride = std::nullopt,
@@ -402,6 +416,8 @@ namespace NLS::Editor::Core
 		* @param p_path
 		*/
 		bool SaveCurrentSceneTo(const std::string& p_path);
+        bool SaveSceneTo(Engine::Scene& scene, const std::string& path);
+        void SaveSceneAs(Engine::Scene& scene);
 
 		/**
 		* Load a scene from the disk
@@ -409,6 +425,13 @@ namespace NLS::Editor::Core
 		* @param p_absolute
 		*/
 		void LoadSceneFromDisk(const std::string& p_path, bool p_absolute = false);
+        bool LoadSceneAdditiveFromDisk(const std::string& p_path, bool p_absolute = false);
+        bool RestorePrefabInstancesForSceneFromDisk(
+            Engine::Scene& scene,
+            const NLS::Engine::ObjectGraphDocument& document,
+            const std::string& scenePath,
+            bool clearExistingRegistry = false,
+            bool prioritizeMeshArtifactLoadsUntilSaturated = false);
 
         bool RestorePrefabInstancesForCurrentSceneFromDisk(
             bool prioritizeMeshArtifactLoadsUntilSaturated = false);
@@ -424,6 +447,12 @@ namespace NLS::Editor::Core
 		void SaveSceneChanges();
 		bool SaveActivePrefabStage();
 		bool CloseActivePrefabStage(bool saveBeforeClose);
+		// Opens a prefab asset in Prefab Mode. `assetPath` is project-relative ("Assets/...");
+		// `subAssetKey` selects the prefab artifact inside the source file (an unknown key falls
+		// back to the manifest's primary prefab sub-asset).
+		bool OpenPrefabStageFromAsset(std::string assetPath, std::string subAssetKey, std::string& error);
+		// Reveals a project asset in the Asset Browser (select and ping).
+		bool PingAsset(std::string projectRelativePath);
 
 		/**
 		* Mark the live scene that owns the actor as changed for persistence and rendering.
@@ -482,10 +511,10 @@ namespace NLS::Editor::Core
 			void ScheduleImportedResourceTrim();
 			bool TrackBackgroundTask(
 				std::function<void()> task,
-				NLS::Base::Jobs::JobPriority priority = NLS::Base::Jobs::JobPriority::Normal);
+				NLS::Base::JobPriority priority = NLS::Base::JobPriority::Normal);
 			bool TrackOpportunisticBackgroundTask(
 				std::function<void()> task,
-				NLS::Base::Jobs::JobPriority priority = NLS::Base::Jobs::JobPriority::Normal);
+				NLS::Base::JobPriority priority = NLS::Base::JobPriority::Normal);
         struct SceneMutationToken
         {
             uint64_t mainSceneGeneration = 0u;
@@ -494,9 +523,13 @@ namespace NLS::Editor::Core
         SceneMutationToken CaptureSceneMutationToken() const;
         // All scene-facing editor modules obtain their stable Undo scope here.
         // Play sandbox activation is deliberately not a new Edit-scene scope.
-        [[nodiscard]] NLS::Editor::Undo::UndoScopeId GetUndoScopeForScene(
-            const Engine::SceneSystem::Scene& scene) const;
-        [[nodiscard]] NLS::Editor::Undo::UndoScopeId GetActivePrefabStageUndoScope() const;
+        [[nodiscard]] NLS::Editor::UndoScopeId GetUndoScopeForScene(
+            const Engine::Scene& scene) const;
+        // Raises SceneManager's dirty marker when the edit-scene Undo scope holds
+        // undoable work. Called once per frame; it only ever raises the marker,
+        // because a save or a scene load lowers it themselves.
+        void SynchronizeEditSceneDirtyMarker();
+        [[nodiscard]] NLS::Editor::UndoScopeId GetActivePrefabStageUndoScope() const;
         void NotifyPrefabStageOpened();
         ListenerID TrackGameObjectDestroyedListener(std::function<void(Engine::GameObject&)> callback);
         void ReleaseGameObjectDestroyedListener(ListenerID listener);
@@ -510,13 +543,13 @@ namespace NLS::Editor::Core
 		void CompletePendingAssetDrop(
 			std::string path,
 			bool focusOnCreation,
-			Engine::SceneSystem::Scene* scene,
+			Engine::Scene* scene,
             SceneMutationToken sceneToken,
             PendingAssetDropParentGuard parentGuard,
-			NLS::Editor::Assets::EditorAssetDragDropBridgeResult importResult);
+			NLS::Editor::EditorAssetDragDropBridgeResult importResult);
 		void QueuePrefabInstanceAssetResolution(
-			NLS::Editor::Assets::PrefabInstanceRecord* instance,
-			const NLS::Engine::Assets::PrefabArtifact* prefab,
+			NLS::Editor::PrefabInstanceRecord* instance,
+			const NLS::Engine::PrefabArtifact* prefab,
 			std::string label,
             PrefabInstancePreviewResourceHandoff previewResourceHandoff = {},
             PrefabInstanceAssetResolutionOptions options = {});
@@ -543,12 +576,12 @@ namespace NLS::Editor::Core
         NLS::Scripting::RuntimePlaySession m_runtimePlaySession;
         bool EnterPlaySession(uint64_t sessionId, std::string& error);
         bool ExitPlaySession(std::string& error);
-        std::optional<NLS::Editor::Assets::PrefabStageState> m_prefabStageBeforePlay;
-        std::string m_layoutBeforePlay;
-        std::string m_focusedWindowBeforePlay;
+        std::optional<NLS::Editor::PrefabStageState> m_prefabStageBeforePlay;
+        PanelsManager::Layout m_layoutBeforePlay;
+        std::string m_focusedPanelBeforePlay;
         std::vector<NLS::InstanceID> m_expandedBeforePlay;
         NLS::InstanceID m_selectionBeforePlay = NLS::InstanceID_None;
-        NLS::Editor::Inspector::InspectorTargetSet m_inspectorSelectionBeforePlay;
+        NLS::Editor::InspectorTargetSet m_inspectorSelectionBeforePlay;
         bool m_playActivationFrozen = false;
         bool m_playMementoValid = false;
 

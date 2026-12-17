@@ -1,11 +1,17 @@
+#include "Rendering/SortingGroupCapture.h"
 #include "Rendering/RenderScene.h"
+#include "Rendering/Assets/DistanceFieldArtifact.h"
+#include "Rendering/Assets/DistanceFieldSourceAccess.h"
 #include "Rendering/SceneRenderOptions.h"
+
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <any>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <optional>
@@ -30,6 +36,7 @@
 #include "Rendering/Geometry/BoundingSphereUtils.h"
 #include "Rendering/LargeSceneSettings.h"
 #include "Rendering/IndexedObjectDataShaderSupport.h"
+#include "Rendering/SceneObjectIndexAllocator.h"
 #include "Rendering/Data/DrawableInstanceCount.h"
 #include "Rendering/Data/ObjectDataLimits.h"
 #include "Rendering/Resources/Material.h"
@@ -48,11 +55,11 @@
 #include "SceneSystem/Scene.h"
 #include "Profiling/Profiler.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 	namespace
 	{
-        float MaterialWorldDisplacement(const NLS::Render::Resources::Material* material)
+        float MaterialWorldDisplacement(const NLS::Render::Material* material)
         {
             const auto* shader=material?material->GetShader():nullptr;
             const auto contract=shader?shader->GetMaterialInterface():nullptr;
@@ -67,17 +74,17 @@ namespace NLS::Engine::Rendering
 
 	struct RenderSceneDeclaredTextureLookupCache
 	{
-		std::unordered_map<std::string, NLS::Render::Resources::Texture2D*> declaredTexturesByNormalizedPath;
-		std::unordered_map<std::string, NLS::Render::Resources::Texture2D*> resourcesByNormalizedPath;
-		std::unordered_map<const NLS::Render::Resources::Material*, bool> declaredTexturesResolvedByMaterial;
+		std::unordered_map<std::string, NLS::Render::Texture2D*> declaredTexturesByNormalizedPath;
+		std::unordered_map<std::string, NLS::Render::Texture2D*> resourcesByNormalizedPath;
+		std::unordered_map<const NLS::Render::Material*, bool> declaredTexturesResolvedByMaterial;
 		bool resourceIndexBuilt = false;
 	};
 
 namespace
 {
-	uint32_t ResolveVisibleInstanceCount(const NLS::Render::Entities::Drawable& drawable)
+	uint32_t ResolveVisibleInstanceCount(const NLS::Render::Drawable& drawable)
 	{
-		return NLS::Render::Data::ResolveDrawableInstanceCount(drawable).count;
+		return NLS::Render::ResolveDrawableInstanceCount(drawable).count;
 	}
 
 	template <typename Compare>
@@ -101,7 +108,7 @@ namespace
 	}
 
 	bool PopulateTrustedStaticDrawRevision(
-		NLS::Engine::Rendering::EngineDrawableDescriptor& descriptor,
+		NLS::Engine::EngineDrawableDescriptor& descriptor,
 		const ScenePrimitiveHandle& handle,
 		const uint64_t transformRevision,
 		const RenderCachedDrawCommand& command)
@@ -127,7 +134,7 @@ namespace
 		descriptor.transformRevision = transformRevision;
 		descriptor.stableSceneIdentity = { handle.sceneId, handle.index, handle.generation };
 		descriptor.groupIdentity =
-			NLS::Engine::Rendering::EngineDrawableDescriptor::kInvalidStaticDrawGroupIdentity;
+			NLS::Engine::EngineDrawableDescriptor::kInvalidStaticDrawGroupIdentity;
 		descriptor.allowsSingleObjectDataReuse = true;
 		descriptor.hasTrustedStaticDrawRevision =
 			descriptor.meshInstanceId != 0u && descriptor.meshContentRevision != 0u &&
@@ -138,8 +145,8 @@ namespace
 	}
 
 	bool TrustedStaticDrawResourcesMatch(
-		const NLS::Engine::Rendering::EngineDrawableDescriptor& lhs,
-		const NLS::Engine::Rendering::EngineDrawableDescriptor& rhs)
+		const NLS::Engine::EngineDrawableDescriptor& lhs,
+		const NLS::Engine::EngineDrawableDescriptor& rhs)
 	{
 		return lhs.meshInstanceId == rhs.meshInstanceId &&
 			lhs.meshContentRevision == rhs.meshContentRevision &&
@@ -152,10 +159,10 @@ namespace
 	}
 
 	uint64_t BuildOpaqueDrawSortToken(
-		const NLS::Render::Resources::Mesh* mesh,
-		const NLS::Render::Resources::Material* material,
-		const NLS::Render::Data::StateMask stateMask,
-		const NLS::Render::Settings::EPrimitiveMode primitiveMode,
+		const NLS::Render::Mesh* mesh,
+		const NLS::Render::Material* material,
+		const NLS::Render::StateMask stateMask,
+		const NLS::Render::EPrimitiveMode primitiveMode,
 		const uint32_t vertexStart,
 		const uint32_t vertexCount)
 	{
@@ -177,7 +184,7 @@ namespace
 		return token;
 	}
 
-	uint64_t BuildOpaqueDrawSortToken(const NLS::Render::Entities::Drawable& drawable)
+	uint64_t BuildOpaqueDrawSortToken(const NLS::Render::Drawable& drawable)
 	{
 		return BuildOpaqueDrawSortToken(
 			drawable.mesh,
@@ -188,7 +195,7 @@ namespace
 			drawable.vertexCount);
 	}
 
-	uint64_t BuildMeshLODRevisionDigest(const NLS::Render::Resources::Mesh& mesh)
+	uint64_t BuildMeshLODRevisionDigest(const NLS::Render::Mesh& mesh)
 	{
 		constexpr uint64_t kFnvOffsetBasis = 14695981039346656037ull;
 		auto digest = HashOpaqueSortTokenComponent(kFnvOffsetBasis, mesh.GetLODCount());
@@ -207,8 +214,8 @@ namespace
 	}
 
 	bool OpaqueDrawStateMatches(
-		const NLS::Render::Entities::Drawable& lhs,
-		const NLS::Render::Entities::Drawable& rhs)
+		const NLS::Render::Drawable& lhs,
+		const NLS::Render::Drawable& rhs)
 	{
 		return lhs.material == rhs.material &&
 			lhs.mesh == rhs.mesh &&
@@ -219,7 +226,7 @@ namespace
 	}
 
 	bool DescriptorCanParticipateInDynamicInstancing(
-		const NLS::Engine::Rendering::EngineDrawableDescriptor& descriptor,
+		const NLS::Engine::EngineDrawableDescriptor& descriptor,
 		const uint32_t instanceCount)
 	{
 		if (descriptor.objectCount == 0u || descriptor.objectCount != instanceCount)
@@ -230,16 +237,16 @@ namespace
 	}
 
 	bool DescriptorPerObjectStateMatchesForDynamicInstancing(
-		const NLS::Engine::Rendering::EngineDrawableDescriptor& lhs,
-		const NLS::Engine::Rendering::EngineDrawableDescriptor& rhs)
+		const NLS::Engine::EngineDrawableDescriptor& lhs,
+		const NLS::Engine::EngineDrawableDescriptor& rhs)
 	{
 		return lhs.objectFlags == rhs.objectFlags &&
 			NLS::Maths::Matrix4::AreEquals(lhs.userMatrix, rhs.userMatrix);
 	}
 
 	bool CanMergeOpaqueDrawables(
-		const NLS::Render::Entities::Drawable& lhs,
-		const NLS::Render::Entities::Drawable& rhs)
+		const NLS::Render::Drawable& lhs,
+		const NLS::Render::Drawable& rhs)
 	{
         const auto* lhsOverlay = lhs.TryGetDescriptor<SceneWireOverlayDescriptor>();
         const auto* rhsOverlay = rhs.TryGetDescriptor<SceneWireOverlayDescriptor>();
@@ -262,9 +269,9 @@ namespace
 			return false;
 
 		const auto* lhsDescriptor =
-			lhs.TryGetDescriptor<NLS::Engine::Rendering::EngineDrawableDescriptor>();
+			lhs.TryGetDescriptor<NLS::Engine::EngineDrawableDescriptor>();
 		const auto* rhsDescriptor =
-			rhs.TryGetDescriptor<NLS::Engine::Rendering::EngineDrawableDescriptor>();
+			rhs.TryGetDescriptor<NLS::Engine::EngineDrawableDescriptor>();
 		return lhsDescriptor != nullptr &&
 			rhsDescriptor != nullptr &&
 			DescriptorCanParticipateInDynamicInstancing(*lhsDescriptor, lhsInstanceCount) &&
@@ -273,7 +280,7 @@ namespace
 	}
 
 	void ExpandDescriptorForObjectDataRange(
-		NLS::Engine::Rendering::EngineDrawableDescriptor& descriptor,
+		NLS::Engine::EngineDrawableDescriptor& descriptor,
 		const uint32_t objectCount)
 	{
 		if (objectCount <= 1u)
@@ -291,15 +298,7 @@ namespace
 
 	uint32_t ResolveMaxObjectsPerSubmittedDraw()
 	{
-		return NLS::Render::Data::GetMaxObjectDataCountPerDraw();
-	}
-
-	bool DrawableRequiresIndexedObjectDataRange(const NLS::Render::Entities::Drawable& drawable)
-	{
-		if (drawable.material == nullptr || drawable.material->GetShader() == nullptr)
-			return false;
-
-		return ShaderSupportsIndexedObjectData(*drawable.material->GetShader());
+		return NLS::Render::GetMaxObjectDataCountPerDraw();
 	}
 
 	std::string NormalizeResourcePathKey(const std::string& path)
@@ -309,7 +308,7 @@ namespace
 
 		try
 		{
-			auto normalized = NLS::Core::ResourceManagement::TextureManager::ResolveResourcePath(path);
+			auto normalized = NLS::Core::TextureManager::ResolveResourcePath(path);
 			std::replace(normalized.begin(), normalized.end(), '\\', '/');
 			return std::filesystem::path(normalized).lexically_normal().generic_string();
 		}
@@ -324,7 +323,7 @@ namespace
 	}
 
 		void BuildDeclaredTextureResourceIndex(
-		NLS::Core::ResourceManagement::TextureManager& textureManager,
+		NLS::Core::TextureManager& textureManager,
 		RenderSceneDeclaredTextureLookupCache& cache,
 		RenderSceneSyncStats& stats)
 	{
@@ -350,8 +349,8 @@ namespace
 		}
 	}
 
-	NLS::Render::Resources::Texture2D* FindCachedDeclaredTexture(
-		NLS::Core::ResourceManagement::TextureManager& textureManager,
+	NLS::Render::Texture2D* FindCachedDeclaredTexture(
+		NLS::Core::TextureManager& textureManager,
 		const std::string& texturePath,
 		RenderSceneDeclaredTextureLookupCache& cache,
 		RenderSceneSyncStats& stats)
@@ -393,7 +392,7 @@ namespace
 	}
 
 	bool TexturePathMatchesDeclaredPath(
-		const NLS::Render::Resources::Texture2D& texture,
+		const NLS::Render::Texture2D& texture,
 		const std::string& declaredPath)
 	{
 		return declaredPath.empty() ||
@@ -401,11 +400,11 @@ namespace
 			NormalizeResourcePathKey(texture.path) == NormalizeResourcePathKey(declaredPath);
 	}
 
-	bool HasResolvedDeclaredMaterialTextures(const NLS::Render::Resources::Material& material)
+	bool HasResolvedDeclaredMaterialTextures(const NLS::Render::Material& material)
 	{
-		NLS::Core::ResourceManagement::TextureManager* textureManager = nullptr;
-		if (NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>())
-			textureManager = &NLS_SERVICE(NLS::Core::ResourceManagement::TextureManager);
+		NLS::Core::TextureManager* textureManager = nullptr;
+		if (NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
+			textureManager = &NLS_SERVICE(NLS::Core::TextureManager);
 
 		for (const auto& [uniformName, texturePath] : material.GetTextureResourcePaths())
 		{
@@ -413,13 +412,13 @@ namespace
 				continue;
 
 			const auto* parameter = material.GetParameterBlock().TryGet(uniformName);
-            if(parameter && parameter->type()==typeid(NLS::Render::Resources::TextureCube*))
-            {const auto* cube=std::any_cast<NLS::Render::Resources::TextureCube*>(*parameter);
+            if(parameter && parameter->type()==typeid(NLS::Render::TextureCube*))
+            {const auto* cube=std::any_cast<NLS::Render::TextureCube*>(*parameter);
                 if(!cube || !cube->GetTextureHandle())return false;continue;}
-			if (parameter == nullptr || parameter->type() != typeid(NLS::Render::Resources::Texture2D*))
+			if (parameter == nullptr || parameter->type() != typeid(NLS::Render::Texture2D*))
 				return false;
 
-			const auto* boundTexture = std::any_cast<NLS::Render::Resources::Texture2D*>(*parameter);
+			const auto* boundTexture = std::any_cast<NLS::Render::Texture2D*>(*parameter);
 			if (boundTexture == nullptr || boundTexture->GetTextureHandle() == nullptr)
 				return false;
             if(texturePath=="white" || texturePath=="black" || texturePath=="bump")continue;
@@ -439,7 +438,7 @@ namespace
 	}
 
 	bool HasResolvedDeclaredMaterialTexturesCached(
-		const NLS::Render::Resources::Material& material,
+		const NLS::Render::Material& material,
 		RenderSceneDeclaredTextureLookupCache& cache)
 	{
 		const auto found = cache.declaredTexturesResolvedByMaterial.find(&material);
@@ -452,7 +451,7 @@ namespace
 	}
 
 	bool TryBindDeclaredMaterialTexturesFromCache(
-		NLS::Render::Resources::Material& material,
+		NLS::Render::Material& material,
 		RenderSceneDeclaredTextureLookupCache& cache,
 		RenderSceneSyncStats& stats)
 	{
@@ -464,20 +463,20 @@ namespace
 			if (texturePath.empty())
 				continue;
             const auto* existing=material.GetParameterBlock().TryGet(uniformName);
-            if((texturePath=="white" || texturePath=="black" || texturePath=="bump") && existing && existing->type()==typeid(NLS::Render::Resources::Texture2D*))
-            {const auto* texture=std::any_cast<NLS::Render::Resources::Texture2D*>(*existing);
+            if((texturePath=="white" || texturePath=="black" || texturePath=="bump") && existing && existing->type()==typeid(NLS::Render::Texture2D*))
+            {const auto* texture=std::any_cast<NLS::Render::Texture2D*>(*existing);
                 if(!texture || !texture->GetTextureHandle())
-                {std::string error;boundAny|=NLS::Render::Resources::ApplyMaterialParameter(material,uniformName,texturePath,error);}
+                {std::string error;boundAny|=NLS::Render::ApplyMaterialParameter(material,uniformName,texturePath,error);}
                 continue;}
-            if(existing && existing->type()==typeid(NLS::Render::Resources::TextureCube*))
+            if(existing && existing->type()==typeid(NLS::Render::TextureCube*))
             {
-                const auto* cube=std::any_cast<NLS::Render::Resources::TextureCube*>(*existing);
+                const auto* cube=std::any_cast<NLS::Render::TextureCube*>(*existing);
                 if(!cube || !cube->GetTextureHandle())
-                {std::string error;boundAny|=NLS::Render::Resources::ApplyMaterialCubeTexture(material,uniformName,texturePath,error);}
+                {std::string error;boundAny|=NLS::Render::ApplyMaterialCubeTexture(material,uniformName,texturePath,error);}
                 continue;
             }
-            if(!NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>())continue;
-            auto& textureManager=NLS_SERVICE(NLS::Core::ResourceManagement::TextureManager);
+            if(!NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())continue;
+            auto& textureManager=NLS_SERVICE(NLS::Core::TextureManager);
 
 				auto* texture = FindCachedDeclaredTexture(textureManager, texturePath, cache, stats);
 				if (texture == nullptr || texture->GetTextureHandle() == nullptr)
@@ -485,19 +484,30 @@ namespace
 
 			const auto* parameter = material.GetParameterBlock().TryGet(uniformName);
 			if (parameter != nullptr &&
-				parameter->type() == typeid(NLS::Render::Resources::Texture2D*) &&
-				std::any_cast<NLS::Render::Resources::Texture2D*>(*parameter) == texture)
+				parameter->type() == typeid(NLS::Render::Texture2D*) &&
+				std::any_cast<NLS::Render::Texture2D*>(*parameter) == texture)
 			{
 				continue;
 			}
 
-			material.Set<NLS::Render::Resources::Texture2D*>(uniformName, texture);
+			material.Set<NLS::Render::Texture2D*>(uniformName, texture);
 			boundAny = true;
 		}
 		return boundAny;
 	}
 
 	constexpr size_t kBitsPerWord = sizeof(uint64_t) * 8u;
+	// Dithered cross-fade length for intrinsic mesh LODs, in seconds.
+	constexpr float kIntrinsicLODFadeSeconds = 0.15f;
+	// Packed fade params understood by NLSLodCrossFadeClip in CommonTypes.hlsli:
+	// bits 0..7 hold coverage, bit 8 inverts the keep test.
+	constexpr uint32_t kLodFadeParamsInverted = 1u << 8u;
+
+	uint32_t MakeLodFadeParams(const uint32_t coverage, const bool inverted)
+	{
+		const auto clamped = (std::min)(coverage, 255u);
+		return clamped | (inverted ? kLodFadeParamsInverted : 0u);
+	}
 
 	size_t BitWordCount(const size_t bitCount)
 	{
@@ -591,27 +601,6 @@ namespace
 			residency.MarkNotResident(handle);
 	}
 
-	RepresentationResidencySnapshot BuildRepresentationResidencySnapshot(
-		const ScenePrimitiveSnapshot& snapshot,
-		const RepresentationResidencySnapshot* modeledResidency)
-	{
-		RepresentationResidencySnapshot residency;
-		for (const auto& record : snapshot.primitiveRecords)
-		{
-			if (!record.ownerAlive || !record.ownerActive)
-				continue;
-			if (modeledResidency != nullptr)
-				residency.MarkNotResident(record.handle);
-			else if (record.mesh != nullptr)
-				residency.MarkReady(record.handle);
-			else
-				residency.MarkNotResident(record.handle);
-		}
-		if (modeledResidency != nullptr)
-			OverlayRepresentationResidencySnapshot(residency, *modeledResidency);
-		return residency;
-	}
-
 	void MarkHLODProxyResidency(
 		RepresentationResidencySnapshot& residency,
 		const ScenePrimitiveSnapshot& snapshot,
@@ -634,7 +623,37 @@ namespace
 	}
 }
 
-	uint64_t AllocateRenderSceneId()
+void ResolveRepresentationResidency(
+    SceneRepresentationState& representation,
+    const ScenePrimitiveSnapshot& primitives,
+    const RepresentationResidencySnapshot* modeled,
+    std::optional<RepresentationResidencySnapshot>& storage)
+{
+    const bool hasProxies = representation.hlodClusters && !representation.hlodClusters->empty();
+    // The visibility pipeline reads readiness only. Missing entries already count as unavailable.
+    if (modeled && !hasProxies && modeled->readyPrimitiveResources.size() == modeled->readyPrimitiveResourceSet.size() && modeled->readyHLODProxyResources.size() == modeled->readyHLODProxyResourceSet.size() && modeled->fallbackPrimitiveResources.size() == modeled->fallbackPrimitiveResourceSet.size() && modeled->notResidentResources.size() == modeled->notResidentResourceSet.size())
+    {
+        representation.residency = modeled;
+        return;
+    }
+
+    auto& residency = storage.emplace();
+    if (modeled)
+        OverlayRepresentationResidencySnapshot(residency, *modeled);
+    else
+    {
+        for (const auto& record : primitives.primitiveRecords)
+        {
+            if (record.ownerAlive && record.ownerActive && record.mesh != nullptr)
+                residency.MarkReady(record.handle);
+        }
+    }
+    if (hasProxies)
+        MarkHLODProxyResidency(residency, primitives, *representation.hlodClusters);
+    representation.residency = &residency;
+}
+
+    uint64_t AllocateRenderSceneId()
 	{
 		static std::atomic_uint64_t nextSceneId { 1u };
 		return nextSceneId.fetch_add(1u, std::memory_order_relaxed);
@@ -647,19 +666,29 @@ namespace
 	}
 
 	bool AreSameBounds(
-		const NLS::Render::Geometry::BoundingSphere& lhs,
-		const NLS::Render::Geometry::BoundingSphere& rhs)
+		const NLS::Render::BoundingSphere& lhs,
+		const NLS::Render::BoundingSphere& rhs)
 	{
 		return lhs.position == rhs.position && lhs.radius == rhs.radius;
 	}
 
-	struct ImportedHierarchyHLODMetadata
+	struct ImportedHierarchyHLODGroup
 	{
 		std::string clusterKey;
 		std::vector<std::string> children;
 		std::string proxySubAssetKey;
+		// Optional activation threshold written by the producer. <= 0 means the
+		// runtime falls back to its default.
+		float activationScreenRelativeSize = 0.0f;
 	};
 
+	struct ImportedHierarchyHLODMetadata
+	{
+		std::vector<ImportedHierarchyHLODGroup> groups;
+	};
+
+	// Parses the prefab metadata into one or more proxy groups. The `clusters`
+	// array is preferred; the flat legacy fields are the single-group fallback.
 	std::optional<ImportedHierarchyHLODMetadata> ParseImportedHierarchyHLODMetadata(const std::string& metadataJson)
 	{
 		try
@@ -668,33 +697,64 @@ namespace
 			if (!metadata.is_object())
 				return std::nullopt;
 
-			const auto source = metadata.find(NLS::Engine::Assets::GeneratedModelPrefabHLODSchema::SourceField);
+			const auto source = metadata.find(NLS::Engine::GeneratedModelPrefabHLODSchema::SourceField);
 			if (source == metadata.end() ||
 				!source->is_string() ||
-				source->get<std::string>() != NLS::Engine::Assets::GeneratedModelPrefabHLODSchema::ImportedHierarchySource)
+				source->get<std::string>() != NLS::Engine::GeneratedModelPrefabHLODSchema::ImportedHierarchySource)
 			{
 				return std::nullopt;
 			}
+
+			auto parseGroup = [](const nlohmann::json& object)
+				-> std::optional<ImportedHierarchyHLODGroup>
+			{
+				if (!object.is_object())
+					return std::nullopt;
+
+				const auto clusterKey = object.find(NLS::Engine::GeneratedModelPrefabHLODSchema::ClusterKeyField);
+				const auto children = object.find(NLS::Engine::GeneratedModelPrefabHLODSchema::ChildrenField);
+				const auto proxy = object.find(NLS::Engine::GeneratedModelPrefabHLODSchema::ProxySubAssetKeyField);
+				if (clusterKey == object.end() || !clusterKey->is_string() ||
+					children == object.end() || !children->is_array() ||
+					proxy == object.end() || !proxy->is_string())
+				{
+					return std::nullopt;
+				}
+
+				ImportedHierarchyHLODGroup group;
+				group.clusterKey = clusterKey->get<std::string>();
+				group.proxySubAssetKey = proxy->get<std::string>();
+				for (const auto& child : *children)
+				{
+					if (child.is_string())
+						group.children.push_back(child.get<std::string>());
+				}
+				if (group.clusterKey.empty() || group.proxySubAssetKey.empty() || group.children.empty())
+					return std::nullopt;
+				if (const auto activation = object.find(NLS::Engine::GeneratedModelPrefabHLODSchema::ActivationScreenRelativeSizeField);
+					activation != object.end() && activation->is_number())
+				{
+					group.activationScreenRelativeSize = activation->get<float>();
+				}
+				return group;
+			};
 
 			ImportedHierarchyHLODMetadata parsed;
-			const auto clusterKey = metadata.find(NLS::Engine::Assets::GeneratedModelPrefabHLODSchema::ClusterKeyField);
-			const auto children = metadata.find(NLS::Engine::Assets::GeneratedModelPrefabHLODSchema::ChildrenField);
-			const auto proxy = metadata.find(NLS::Engine::Assets::GeneratedModelPrefabHLODSchema::ProxySubAssetKeyField);
-			if (clusterKey == metadata.end() || !clusterKey->is_string() ||
-				children == metadata.end() || !children->is_array() ||
-				proxy == metadata.end() || !proxy->is_string())
+			if (const auto clusters = metadata.find(NLS::Engine::GeneratedModelPrefabHLODSchema::ClustersField);
+				clusters != metadata.end() && clusters->is_array())
 			{
-				return std::nullopt;
+				for (const auto& entry : *clusters)
+				{
+					if (const auto group = parseGroup(entry); group.has_value())
+						parsed.groups.push_back(std::move(*group));
+				}
 			}
-
-			parsed.clusterKey = clusterKey->get<std::string>();
-			parsed.proxySubAssetKey = proxy->get<std::string>();
-			for (const auto& child : *children)
+			if (parsed.groups.empty())
 			{
-				if (child.is_string())
-					parsed.children.push_back(child.get<std::string>());
+				if (const auto group = parseGroup(metadata); group.has_value())
+					parsed.groups.push_back(std::move(*group));
 			}
-			if (parsed.clusterKey.empty() || parsed.proxySubAssetKey.empty() || parsed.children.empty())
+			if (parsed.groups.empty())
 				return std::nullopt;
 			return parsed;
 		}
@@ -705,8 +765,8 @@ namespace
 	}
 
 	bool AreSameBounds(
-		const NLS::Render::Geometry::Bounds& lhs,
-		const NLS::Render::Geometry::Bounds& rhs)
+		const NLS::Render::Bounds& lhs,
+		const NLS::Render::Bounds& rhs)
 	{
 		return lhs.center == rhs.center && lhs.size == rhs.size;
 	}
@@ -793,7 +853,7 @@ namespace
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
 bool HasResolvedDeclaredMaterialTexturesForTesting(
-	const NLS::Render::Resources::Material& material)
+	const NLS::Render::Material& material)
 {
 	return HasResolvedDeclaredMaterialTextures(material);
 }
@@ -863,11 +923,98 @@ struct RenderScene::RepresentationRegistry
 
 struct RenderScene::SpatialCandidateSnapshotCache
 {
-	std::vector<ScenePrimitiveHandle> candidatePrimitiveHandles;
-	ScenePrimitiveSnapshot primitiveSnapshot;
+    bool fullScene = false;
+    std::vector<ScenePrimitiveHandle> candidatePrimitiveHandles;
+    ScenePrimitiveSnapshot primitiveSnapshot;
 	std::vector<LODGroupRecord> lodGroups;
 	std::vector<HLODClusterRecord> hlodClusters;
 };
+
+struct RenderScene::PreparedVisibleQueueCache
+{
+	struct MeshStamp
+	{
+		NLS::Render::Mesh* mesh = nullptr;
+		uint64_t instanceId = 0u, revision = 0u;
+	};
+	struct MaterialStamp
+	{
+		NLS::Render::Material* material = nullptr;
+		std::array<uint64_t, 6u> revisions{};
+		bool Matches() const
+		{
+			if (!NLS::Render::Material::IsLive(material)) return false;
+			const auto* shader = material->GetShader();
+			return shader != nullptr && revisions == std::array<uint64_t, 6u>{
+				material->GetInstanceId(), material->GetParameterRevision(), material->GetRenderStateRevision(),
+				material->GetBindingRevision(), shader->GetInstanceId(), shader->GetGeneration() };
+		}
+	};
+	bool ready = false;
+	uint64_t meshMutationEpoch = 0u;
+	uint32_t maxObjectCount = 0u;
+	uint32_t maxObjectsPerDraw = 0u;
+	std::vector<uint64_t> meshBits;
+	std::vector<ScenePrimitiveHandle> visiblePrimitives;
+	// The cached queues already have their LOD meshes baked in. Reuse is only safe
+	// while the per-primitive LOD choice is unchanged; when the camera crosses a
+	// threshold the queues are rebuilt for that frame instead of drawing stale levels.
+	// Stored per visible primitive so the per-frame check stays O(visible), not O(scene).
+	std::vector<uint32_t> selectedLODByVisiblePrimitive;
+	// Opaque queue entries with their owning primitive and command slot, so a cross-fade
+	// can patch mesh + coverage on reuse instead of discarding the whole cache.
+	struct OpaqueLODBinding
+	{
+		size_t primitiveIndex = 0u;
+		size_t slotIndex = 0u;
+	};
+	std::vector<OpaqueLODBinding> opaqueBindings;
+	std::vector<NLS::InstanceID> selectionWireIds;
+	RenderSceneVisibleQueues queues;
+	std::vector<Maths::Vector3> opaqueWorldPositions;
+	std::vector<size_t> nonOpaquePrimitiveIndices;
+	std::vector<MeshStamp> meshes;
+	std::vector<MaterialStamp> materials;
+	DrawCallOptimizationStats drawStats;
+};
+
+namespace
+{
+bool MatchesVisibleLODSelection(
+    const std::vector<uint32_t>& cached,
+    const std::vector<ScenePrimitiveHandle>& visible,
+    const std::vector<uint32_t>& selectedLODByPrimitive)
+{
+    if (cached.size() != visible.size())
+        return false;
+    for (size_t index = 0u; index < visible.size(); ++index)
+    {
+        const auto primitiveIndex = static_cast<size_t>(visible[index].index);
+        const uint32_t expected = primitiveIndex < selectedLODByPrimitive.size()
+            ? selectedLODByPrimitive[primitiveIndex]
+            : 0u;
+        if (cached[index] != expected)
+            return false;
+    }
+    return true;
+}
+
+void StoreVisibleLODSelection(
+    std::vector<uint32_t>& out,
+    const std::vector<ScenePrimitiveHandle>& visible,
+    const std::vector<uint32_t>& selectedLODByPrimitive)
+{
+    out.resize(visible.size());
+    for (size_t index = 0u; index < visible.size(); ++index)
+    {
+        const auto primitiveIndex = static_cast<size_t>(visible[index].index);
+        out[index] = primitiveIndex < selectedLODByPrimitive.size()
+            ? selectedLODByPrimitive[primitiveIndex]
+            : 0u;
+    }
+}
+
+}
 
 RenderScene::RenderScene()
 	: m_sceneId(AllocateRenderSceneId()),
@@ -880,7 +1027,7 @@ RenderScene::RenderScene()
 RenderScene::~RenderScene() = default;
 
 SceneProxyUpdateBatch RenderScene::CollectProxyUpdates(
-	SceneSystem::Scene& scene,
+	Scene& scene,
 	const RenderSceneSyncOptions& options,
 	const uint64_t frameId)
 {
@@ -906,7 +1053,7 @@ SceneProxyUpdateBatch RenderScene::CollectProxyUpdates(
 
 SceneRenderStoreApplyStats RenderScene::ApplyProxyUpdates(const SceneProxyUpdateBatch& batch)
 {
-	if (!NLS::Render::Context::RenderingThreadSystem::IsInRenderingThread())
+	if (!NLS::Render::RenderingThreadSystem::IsInRenderingThread())
 		throw std::logic_error("RenderScene proxy updates require the render thread");
 	std::shared_ptr<SceneRenderStore> store = GetProxyStoreHandle();
 	if (store == nullptr || store->GetSceneId() != batch.sceneId)
@@ -989,6 +1136,8 @@ RenderScene::RenderScene(RenderScene&& other) noexcept
 	  m_representationRegistry(std::move(other.m_representationRegistry)),
 	  m_spatialCandidateSnapshotCache(std::move(other.m_spatialCandidateSnapshotCache)),
 	  m_spatialCandidateSnapshotCacheHitCount(other.m_spatialCandidateSnapshotCacheHitCount),
+	  m_preparedVisibleQueueCache(std::move(other.m_preparedVisibleQueueCache)),
+	  m_preparedVisibleQueueCacheHitCount(other.m_preparedVisibleQueueCacheHitCount),
 	  m_importedHierarchyHLODClusterHandles(std::move(other.m_importedHierarchyHLODClusterHandles)),
 	  m_trackedMaterialStates(std::move(other.m_trackedMaterialStates)),
 	  m_proxySourceRegistry(std::move(other.m_proxySourceRegistry)),
@@ -1004,6 +1153,7 @@ RenderScene& RenderScene::operator=(RenderScene&& other) noexcept
 	if (this == &other)
 		return *this;
 
+    ClearDistanceFieldObjectCache();
 	m_sceneId = other.m_sceneId;
 	m_primitives = std::move(other.m_primitives);
 	m_nextStableObjectIndex = other.m_nextStableObjectIndex;
@@ -1039,6 +1189,8 @@ RenderScene& RenderScene::operator=(RenderScene&& other) noexcept
 	m_representationRegistry = std::move(other.m_representationRegistry);
 	m_spatialCandidateSnapshotCache = std::move(other.m_spatialCandidateSnapshotCache);
 	m_spatialCandidateSnapshotCacheHitCount = other.m_spatialCandidateSnapshotCacheHitCount;
+	m_preparedVisibleQueueCache = std::move(other.m_preparedVisibleQueueCache);
+	m_preparedVisibleQueueCacheHitCount = other.m_preparedVisibleQueueCacheHitCount;
 	m_importedHierarchyHLODClusterHandles = std::move(other.m_importedHierarchyHLODClusterHandles);
 	m_proxySourceRegistry = std::move(other.m_proxySourceRegistry);
 	m_proxyStore = std::move(other.m_proxyStore);
@@ -1051,6 +1203,7 @@ RenderScene& RenderScene::operator=(RenderScene&& other) noexcept
 
 void RenderScene::ResetMovedFromState() noexcept
 {
+    ClearDistanceFieldObjectCache();
 	m_sceneId = AllocateRenderSceneId();
 	m_primitives.clear();
 	m_nextStableObjectIndex = 0u;
@@ -1085,6 +1238,8 @@ void RenderScene::ResetMovedFromState() noexcept
 	m_representationRegistry = std::make_unique<RepresentationRegistry>();
 	m_spatialCandidateSnapshotCache.reset();
 	m_spatialCandidateSnapshotCacheHitCount = 0u;
+	m_preparedVisibleQueueCache.reset();
+	m_preparedVisibleQueueCacheHitCount = 0u;
 	m_importedHierarchyHLODClusterHandles.clear();
 	{
 		std::lock_guard lock(m_proxyHandleMutex);
@@ -1170,12 +1325,13 @@ bool RenderScene::PrimitiveInputStamp::operator==(const PrimitiveInputStamp& oth
 bool RenderScene::IntrinsicLODGroupRecordMatches(
 	const LODGroupRecord& record,
 	const RenderPrimitive& primitive,
-	const NLS::Render::Resources::Mesh& mesh) const
+	const NLS::Render::Mesh& mesh,
+	const float hysteresis) const
 {
 	// This mirrors exactly what the intrinsic registration path writes, so a match means the
 	// record can be left untouched and the per-frame lookup rebuild can be skipped.
 	if (!record.selectsMeshLOD ||
-		record.hysteresis != 0.0f ||
+		record.hysteresis != hysteresis ||
 		record.forcedLOD.has_value() ||
 		record.maxLOD != (std::numeric_limits<uint32_t>::max)() ||
 		record.minLOD != mesh.GetMinLOD() ||
@@ -1190,9 +1346,10 @@ bool RenderScene::IntrinsicLODGroupRecordMatches(
 	for (uint32_t lodIndex = 0u; lodIndex < mesh.GetLODCount(); ++lodIndex)
 	{
 		const auto& level = record.levels[lodIndex];
+		// `resident` is deliberately not compared: it reflects live streaming state,
+		// not the authored record, so changing it must not force a re-registration.
 		if (level.screenRelativeThreshold != mesh.GetLODScreenSize(lodIndex) ||
-			level.fadeDurationSeconds != 0.0f ||
-			!level.resident ||
+			level.fadeDurationSeconds != kIntrinsicLODFadeSeconds ||
 			level.primitiveHandles.size() != 1u ||
 			!(level.primitiveHandles.front() == primitive.handle))
 		{
@@ -1203,7 +1360,7 @@ bool RenderScene::IntrinsicLODGroupRecordMatches(
 }
 
 RenderSceneSyncRequest RenderScene::BeginSynchronize(
-	SceneSystem::Scene& scene,
+	Scene& scene,
 	const RenderSceneSyncOptions& options)
 {
 	NLS_PROFILE_NAMED_SCOPE("RenderScene::BeginSynchronize");
@@ -1246,7 +1403,7 @@ RenderSceneSyncRequest RenderScene::BeginSynchronize(
     }
     request.physicsMutationObserved = resolved.physicsRevision3D != request.physicsRevision3D ||
         resolved.physicsRevision2D != request.physicsRevision2D;
-	request.meshMutationEpoch = NLS::Render::Resources::Mesh::GetGlobalMutationEpoch();
+	request.meshMutationEpoch = NLS::Render::Mesh::GetGlobalMutationEpoch();
 	request.trackedMaterialMutationObserved = HasTrackedMaterialMutation();
 	// One consistent snapshot: a torn read here would let this frame believe it
 	// had already accounted for changes the resolve half has not applied yet.
@@ -1299,7 +1456,7 @@ RenderSceneSyncStats RenderScene::CompleteSynchronize(
 	RenderSceneSyncRequest request,
 	const RenderSceneSyncOptions& options)
 {
-	if (!NLS::Render::Context::RenderingThreadSystem::IsInRenderingThread())
+	if (!NLS::Render::RenderingThreadSystem::IsInRenderingThread())
 		throw std::logic_error("RenderScene synchronization must resolve on the render thread");
 	NLS_PROFILE_NAMED_SCOPE("RenderScene::CompleteSynchronize");
 	const auto syncStart = std::chrono::steady_clock::now();
@@ -1390,9 +1547,10 @@ RenderSceneSyncStats RenderScene::CompleteSynchronize(
 			stats.removedPrimitiveCount != 0u ||
 			!m_lastDirtySyncHandles.empty() ||
 			!m_lastRemovedHandles.empty();
-		if (primitiveStateChanged)
-		{
-			RefreshTrackedMaterialStates();
+        if (primitiveStateChanged || observedStoreChange)
+            RefreshTrackedMaterialStates();
+        if (primitiveStateChanged)
+        {
 			{
 				NLS_PROFILE_NAMED_SCOPE("RenderScene::Synchronize::RefreshSpatialIndex");
 				RefreshSpatialIndex(options);
@@ -1435,7 +1593,8 @@ RenderSceneSyncStats RenderScene::CompleteSynchronize(
 						IntrinsicLODGroupRecordMatches(
 							m_representationRegistry->lodGroups[primitive.lodGroup->index],
 							primitive,
-							*primitive.mesh))
+							*primitive.mesh,
+							ResolveLargeSceneSettings(options).lodHysteresis))
 					{
 						continue;
 					}
@@ -1447,8 +1606,15 @@ RenderSceneSyncStats RenderScene::CompleteSynchronize(
 					group.worldSize = std::max(primitive.modelBoundingSphere.radius * 2.0f, 1.0f);
 					group.boundsSphereRadius = primitive.modelBoundingSphere.radius;
 					group.minLOD = primitive.mesh->GetMinLOD();
+					group.hysteresis = ResolveLargeSceneSettings(options).lodHysteresis;
 					for (uint32_t lod = 0u; lod < primitive.mesh->GetLODCount(); ++lod)
-						group.levels.push_back({primitive.mesh->GetLODScreenSize(lod), {primitive.handle}});
+					{
+						group.levels.push_back({
+							primitive.mesh->GetLODScreenSize(lod),
+							{primitive.handle},
+							kIntrinsicLODFadeSeconds,
+							true});
+					}
 					bool membershipChanged = false;
 					RegisterLODGroup(group, false, &membershipChanged);
 					representationLookupDirty = representationLookupDirty || membershipChanged;
@@ -1476,7 +1642,24 @@ RenderSceneSyncStats RenderScene::CompleteSynchronize(
 			stats.rebuiltOpaqueSortTokenCount != 0u ||
 			stats.boundsDirtyPrimitiveCount != 0u;
 	}
-	// Publish as one block: the capture half reads all of these together to decide
+    if (stats.detectedRenderContentChange || !m_lastDirtySyncHandles.empty() || !m_lastRemovedHandles.empty())
+    {
+        const bool full = m_distanceFieldObjectSnapshot == nullptr || sceneIdentityChanged ||
+            synchronizationOptionsChanged || request.meshMutationObserved || request.trackedMaterialMutationObserved ||
+            stats.addedPrimitiveCount != 0u || stats.removedPrimitiveCount != 0u ||
+            (m_lastDirtySyncHandles.empty() && m_lastRemovedHandles.empty());
+        if (full)
+        {
+            m_distanceFieldNeedsFullSnapshot = true;
+            m_distanceFieldDirtySlots.clear();
+        }
+        else if (!m_distanceFieldNeedsFullSnapshot)
+        {
+            for (const auto& handle : m_lastDirtySyncHandles) m_distanceFieldDirtySlots.insert(handle.index);
+            for (const auto& handle : m_lastRemovedHandles) m_distanceFieldDirtySlots.insert(handle.index);
+        }
+    }
+    // Publish as one block: the capture half reads all of these together to decide
 	// whether it may reuse this synchronization, so a partial update would let it
 	// skip collecting changes this resolve had not applied.
 	ResolvedSceneSynchronizationState resolvedAfter;
@@ -1492,6 +1675,8 @@ RenderSceneSyncStats RenderScene::CompleteSynchronize(
 	m_lastSyncStats = stats;
 	stats.syncTimeNs = ElapsedNanoseconds(syncStart);
 	m_lastSyncStats.syncTimeNs = stats.syncTimeNs;
+		if (stats.detectedRenderContentChange)
+			m_preparedVisibleQueueCache.reset();
 	RefreshSyncTelemetry(stats);
 
 	// Mark the capture resolved only now that the sweep is finished: the claim
@@ -1504,7 +1689,7 @@ RenderSceneSyncStats RenderScene::CompleteSynchronize(
 SceneRenderStoreApplyStats RenderScene::ApplyDroppedSynchronizeCapture(
 	const RenderSceneSyncRequest& request)
 {
-	if (!NLS::Render::Context::RenderingThreadSystem::IsInRenderingThread())
+	if (!NLS::Render::RenderingThreadSystem::IsInRenderingThread())
 		throw std::logic_error("Dropped scene updates require the render thread");
 	if (!request.IsValid())
 		return {};
@@ -1751,9 +1936,9 @@ bool RenderScene::SynchronizeProxyPrimitives(
 			primitive.occupied = true;
 			primitive.tombstoned = false;
 			primitive.stableObjectIndex = proxyHandle.index <
-				NLS::Render::Data::GetMaxObjectDataCount()
+				NLS::Render::GetMaxObjectDataCount()
 				? proxyHandle.index
-				: NLS::Render::Data::DrawableObjectDescriptor::kInvalidStableObjectIndex;
+				: NLS::Render::DrawableObjectDescriptor::kInvalidStableObjectIndex;
 			++m_livePrimitiveCount;
 			++stats.addedPrimitiveCount;
 		}
@@ -1775,6 +1960,7 @@ bool RenderScene::SynchronizeProxyPrimitives(
 		primitive.parentInstanceId = static_cast<NLS::InstanceID>(payload.parentInstanceId);
 		primitive.hlodScopeRootInstanceId = payload.hlodScopeRootInstanceId;
 		primitive.sourceObjectKey = payload.sourceObjectKey;
+        primitive.sortingGroups=payload.sortingGroups;
 		primitive.hlodScopeMetadata = payload.hlodScopeMetadata;
 		primitive.mesh = payload.resources.mesh;
 		primitive.meshRendererInstanceId = NLS::InstanceID_None;
@@ -1785,14 +1971,14 @@ bool RenderScene::SynchronizeProxyPrimitives(
 		primitive.worldPosition = transform.worldPosition;
 		primitive.userMatrix = payload.userMatrix;
 		primitive.customBoundingSphere = payload.customBoundingSphere;
-		primitive.frustumBehaviour = static_cast<Components::MeshRenderer::EFrustumBehaviour>(
+		primitive.frustumBehaviour = static_cast<MeshRenderer::EFrustumBehaviour>(
 			payload.frustumBehaviour);
 		primitive.transientRenderingSuppressed = payload.transientRenderingSuppressed;
 		primitive.visibilitySettings.layer = payload.layer;
 		primitive.ownerAlive = payload.ownerAlive;
 		primitive.ownerActive = payload.ownerActive;
 		primitive.modelBoundingSphere = primitive.frustumBehaviour ==
-			Components::MeshRenderer::EFrustumBehaviour::CULL_CUSTOM
+			MeshRenderer::EFrustumBehaviour::CULL_CUSTOM
 			? payload.customBoundingSphere
 			: payload.modelBoundingSphere;
 		primitive.modelBounds = payload.modelBounds;
@@ -1910,6 +2096,7 @@ bool RenderScene::SynchronizeProxyPrimitives(
 		if (boundsChanged)
 			++stats.boundsDirtyPrimitiveCount;
 		primitive.lastInputStamp = stamp;
+        primitive.materialSnapshot = payload.resources.materialSnapshot;
 	};
 
 	if (fullResync)
@@ -1975,14 +2162,14 @@ bool RenderScene::SynchronizeProxyPrimitives(
 
 bool RenderScene::HasTrackedMaterialMutation()
 {
-	const auto mutationEpoch = NLS::Render::Resources::Material::GetGlobalMutationEpoch();
+	const auto mutationEpoch = NLS::Render::Material::GetGlobalMutationEpoch();
 	if (mutationEpoch == m_lastObservedMaterialMutationEpoch)
 		return false;
 	const auto observedEpoch = m_lastObservedMaterialMutationEpoch;
-	std::array<NLS::Render::Resources::MaterialMutationRecord, 512u> mutations;
+	std::array<NLS::Render::MaterialMutationRecord, 512u> mutations;
 	size_t mutationCount = 0u;
 	const bool hasCompleteMutationJournal =
-		NLS::Render::Resources::Material::GetMutationsSince(
+		NLS::Render::Material::GetMutationsSince(
 			observedEpoch,
 			mutations.data(),
 			mutations.size(),
@@ -2017,9 +2204,9 @@ void RenderScene::RefreshTrackedMaterialStates()
 {
 	m_trackedMaterialStates.clear();
 	m_trackedMaterialInstanceIds.clear();
-	const auto trackMaterial = [this](NLS::Render::Resources::Material* material)
+	const auto trackMaterial = [this](NLS::Render::Material* material)
 	{
-		if (material == nullptr || !NLS::Render::Resources::Material::IsLive(material))
+		if (material == nullptr || !NLS::Render::Material::IsLive(material))
 			return;
 		m_trackedMaterialStates[material] = {
 			material->GetInstanceId(),
@@ -2035,7 +2222,9 @@ void RenderScene::RefreshTrackedMaterialStates()
 		if (!primitive.occupied || primitive.tombstoned)
 			continue;
 		trackMaterial(primitive.lastInputStamp.material);
-		if (primitive.lastInputStamp.requestedMaterialInstanceId != 0u)
+        if (primitive.lastInputStamp.materialInstanceId != 0u)
+            m_trackedMaterialInstanceIds.insert(primitive.lastInputStamp.materialInstanceId);
+        if (primitive.lastInputStamp.requestedMaterialInstanceId != 0u)
 		{
 			m_trackedMaterialInstanceIds.insert(
 				primitive.lastInputStamp.requestedMaterialInstanceId);
@@ -2047,9 +2236,18 @@ void RenderScene::RefreshTrackedMaterialStates()
 		}
 	}
 
-	// Publish an immutable copy so the capture half can test membership without
-	// reading the sets this function is rewriting.
-	auto keys = std::make_shared<TrackedMaterialKeys>();
+    if (const auto store = GetProxyStoreHandle())
+    {
+        const auto trackSkyBox = [this](const SceneProxyHandle&, const SceneProxyPayload& payload, const SceneProxyTransformState&)
+        {
+            if (payload.resources.materialInstanceId != 0u)
+                m_trackedMaterialInstanceIds.insert(payload.resources.materialInstanceId);
+        };
+        store->ForEachSkyBox(trackSkyBox);
+    }
+
+    // Publish immutable keys while the capture thread checks for mutations.
+    auto keys = std::make_shared<TrackedMaterialKeys>();
 	keys->materials.reserve(m_trackedMaterialStates.size());
 	for (const auto& [material, state] : m_trackedMaterialStates)
 	{
@@ -2061,7 +2259,7 @@ void RenderScene::RefreshTrackedMaterialStates()
 }
 
 RenderScene::SceneSynchronizationStamp RenderScene::BuildSceneSynchronizationStamp(
-	const SceneSystem::Scene* scene,
+	const Scene* scene,
 	const RenderSceneSyncOptions& options)
 {
 	SceneSynchronizationStamp stamp;
@@ -2088,15 +2286,41 @@ RenderSceneVisibleQueues RenderScene::GatherVisibleCommands(
 	m_lastCullReasonDebugSnapshot.reset();
 	m_lastVisiblePrimitiveHandles.clear();
 	m_lastRepresentationStreamingInterest.clear();
+	// Advance the per-view LOD fade timers once per gathered frame. Without this the
+	// cross-fade would stay at progress 0 and never complete.
+	// Note: advance first for the elapsed interval, then Select consumes the value.
+	if (m_representationRegistry != nullptr && options.enableLODTransitionClock)
+	{
+		SceneLODSystem::AdvanceTransitions(
+			m_representationRegistry->LODHistoryForView(options.lodHistoryViewKey),
+			options.lodTransitionDeltaSeconds);
+	}
 	const auto commandOffsetStart = std::chrono::steady_clock::now();
 	uint64_t commandOffsetTouchedPrimitiveCount = 0u;
 	const auto& meshBaseIndices = GetMeshBaseIndices(&commandOffsetTouchedPrimitiveCount);
 	const auto commandOffsetTimeNs = ElapsedNanoseconds(commandOffsetStart);
 	const auto visibilityStart = std::chrono::steady_clock::now();
+	const auto& settings = ResolveLargeSceneSettings(options);
+	(void)settings;
+	// Representation selection (LOD/HLOD) changes which mesh each visible primitive
+	// draws, not which primitives are visible. The prepared queue can therefore stay
+	// warm as long as we remember the per-primitive LOD choice and patch the mesh
+	// pointer on reuse; disabling it here cost ~0.43 ms/frame (7-8% FPS) on Sponza.
+	const bool allowPreparedQueueReuse = !options.enableCullReasonDebugSnapshot;
+	// Global bitsets are only needed to finalize queues without a sparse visible list.
+	// The spatial path is sparse, and building full-scene bitsets there costs O(scene)
+	// per frame, so the two concerns must not share one flag.
+	const bool buildVisibilityBitsets =
+		allowPreparedQueueReuse &&
+		!(settings.enableSpatialIndex && m_spatialIndex != nullptr);
+	if (!allowPreparedQueueReuse)
+	{
+		NLS_PROFILE_NAMED_SCOPE("PreparedQueue::AdvancedVisibility");
+	}
 	const auto visibility = [&]()
 	{
 		NLS_PROFILE_NAMED_SCOPE("RenderScene::GatherVisibleCommands::EvaluateVisibility");
-		return EvaluateVisibility(options, mode, meshBaseIndices, false);
+		return EvaluateVisibility(options, mode, meshBaseIndices, buildVisibilityBitsets);
 	}();
 	const auto visibilityTimeNs = ElapsedNanoseconds(visibilityStart);
 	m_lastLargeSceneTelemetry.culledByReason = visibility.culledByReason;
@@ -2141,9 +2365,136 @@ RenderSceneVisibleQueues RenderScene::GatherVisibleCommands(
 		m_lastLargeSceneTelemetry.serialVisibilityTimeNs = visibilityTimeNs;
 	m_lastLargeSceneTelemetry.rawVisibleDrawCount = 0u;
 	m_lastLargeSceneTelemetry.submittedDrawCount = 0u;
+	m_lastLargeSceneTelemetry.lodCrossFadeDrawCount = 0u;
 	m_lastLargeSceneTelemetry.dynamicInstanceGroupCount = 0u;
 	m_lastLargeSceneTelemetry.finalizationTouchedPrimitiveCount = 0u;
 	m_lastLargeSceneTelemetry.finalizationTouchedCommandCount = 0u;
+	const auto meshMutationEpoch = NLS::Render::Mesh::GetGlobalMutationEpoch();
+	const auto maxObjectCount = NLS::Render::GetMaxObjectDataCount();
+	const auto maxObjectsPerDraw = ResolveMaxObjectsPerSubmittedDraw();
+	bool reusedOpaque = false;
+	uint64_t preparedQueueReuseTimeNs = 0u;
+	if (allowPreparedQueueReuse && m_preparedVisibleQueueCache != nullptr)
+	{
+		const auto& cache = *m_preparedVisibleQueueCache;
+		// Compare the baked-in LOD choice only for the visible primitives: this is
+		// O(visible) and keeps reuse correct when LOD is enabled.
+		const bool lodSelectionUnchanged = MatchesVisibleLODSelection(
+			cache.selectedLODByVisiblePrimitive,
+			visibility.visiblePrimitiveHandles,
+			visibility.selectedLODByPrimitive);
+		const bool matches = cache.meshMutationEpoch == meshMutationEpoch && cache.maxObjectCount == maxObjectCount &&
+			cache.maxObjectsPerDraw == maxObjectsPerDraw && cache.meshBits == visibility.meshBits &&
+			cache.visiblePrimitives == visibility.visiblePrimitiveHandles &&
+			lodSelectionUnchanged &&
+			cache.selectionWireIds == options.selectionWireIds &&
+			std::all_of(cache.meshes.begin(), cache.meshes.end(), [](const auto& stamp)
+			{
+				return stamp.mesh->GetInstanceId() == stamp.instanceId &&
+					stamp.mesh->GetContentRevision() == stamp.revision && stamp.mesh->GetSkinningFrame() == nullptr;
+			}) && std::all_of(cache.materials.begin(), cache.materials.end(), [](const auto& stamp) { return stamp.Matches(); });
+		if (matches && cache.ready)
+		{
+			NLS_PROFILE_NAMED_SCOPE("RenderScene::GatherVisibleCommands::ReusePreparedQueues");
+			const auto reuseStart = std::chrono::steady_clock::now();
+			// CPU descriptors are copied into this frame. No GPU frame binding or
+			// frame-owned mutable object-data buffer is retained by this cache.
+			output.opaques = cache.queues.opaques;
+			for (size_t index = 0u; index < output.opaques.size(); ++index)
+				output.opaques[index].first = Maths::Vector3::Distance(
+					cache.opaqueWorldPositions[index], options.cameraPosition);
+			// Dithered LOD cross-fade on a cache hit: dissolve the cached drawable and
+			// append a fully opaque copy of the incoming level. Keeps the dissolve alive
+			// without dropping the whole prepared queue.
+			std::vector<std::pair<float, NLS::Render::Drawable>> crossFadeDraws;
+			if (!visibility.lodCrossFadeStateByPrimitive.empty())
+			{
+				for (size_t index = 0u; index < output.opaques.size() &&
+					index < cache.opaqueBindings.size(); ++index)
+				{
+					const auto& binding = cache.opaqueBindings[index];
+					const auto primitiveIndex = binding.primitiveIndex;
+					if (primitiveIndex >= visibility.lodCrossFadeStateByPrimitive.size() ||
+						primitiveIndex >= m_primitives.size())
+					{
+						continue;
+					}
+					const uint32_t crossFade = visibility.lodCrossFadeStateByPrimitive[primitiveIndex];
+					if (crossFade == 0u)
+						continue;
+					const auto& primitive = m_primitives[primitiveIndex];
+					if (binding.slotIndex >= primitive.cachedCommands.size())
+						continue;
+					const auto& slot = primitive.cachedCommands[binding.slotIndex];
+					if (!slot.valid || slot.command.mesh == nullptr ||
+						slot.command.material == nullptr ||
+						slot.command.material->IsBlendable() ||
+						slot.command.material->IsDecal())
+					{
+						continue;
+					}
+					auto* outgoingDescriptor =
+						output.opaques[index].second.TryGetDescriptor<EngineDrawableDescriptor>();
+					if (outgoingDescriptor == nullptr)
+						continue;
+					const uint32_t fromLOD = (crossFade >> 1u) & 0x7u;
+					const uint32_t toLOD = (crossFade >> 4u) & 0x7u;
+					const uint32_t coverage = (crossFade >> 8u) & 0xFFu;
+					if (coverage >= 255u || fromLOD == toLOD)
+						continue;
+					// Cached entry stays on the outgoing level; dissolve it.
+					outgoingDescriptor->lodFadeCoverage = MakeLodFadeParams(coverage, false);
+					auto* incomingMesh = slot.command.mesh->GetLODMesh(toLOD);
+					if (incomingMesh == nullptr)
+						continue;
+					auto incoming = output.opaques[index].second;
+					incoming.mesh = incomingMesh;
+					if (auto* incomingDescriptor = incoming.TryGetDescriptor<EngineDrawableDescriptor>())
+						incomingDescriptor->lodFadeCoverage = MakeLodFadeParams(coverage, true);
+					crossFadeDraws.emplace_back(output.opaques[index].first, std::move(incoming));
+					++m_lastLargeSceneTelemetry.lodCrossFadeDrawCount;
+					++m_lastDrawCallOptimizationStats.rawVisibleObjectCount;
+				}
+			}
+			for (auto& entry : crossFadeDraws)
+				output.opaques.emplace_back(entry.first, std::move(entry.second));
+			m_lastDrawCallOptimizationStats = cache.drawStats;
+			m_lastDrawCallOptimizationStats.rawVisibleObjectCount += crossFadeDraws.size();
+			m_lastDrawCallOptimizationStats.cachedCommandRebuildCount = m_lastSyncStats.rebuiltCachedCommandCount;
+			m_lastDrawCallOptimizationStats.opaqueSortTokenRebuildCount = m_lastSyncStats.rebuiltOpaqueSortTokenCount;
+			m_lastVisiblePrimitiveHandles = visibility.visiblePrimitiveHandles;
+			m_lastRepresentationStreamingInterest = visibility.representationStreamingInterest;
+			m_lastLargeSceneTelemetry.rawVisibleDrawCount =
+				m_lastDrawCallOptimizationStats.rawVisibleObjectCount;
+			m_lastLargeSceneTelemetry.submittedDrawCount = cache.drawStats.submittedSceneDrawCount;
+			preparedQueueReuseTimeNs = ElapsedNanoseconds(reuseStart);
+			m_lastLargeSceneTelemetry.visibleDrawableBuildTimeNs = preparedQueueReuseTimeNs;
+			m_lastLargeSceneTelemetry.opaqueQueueFinalizationTimeNs = 0u;
+			m_lastLargeSceneTelemetry.visibleObjectIndexAssignmentTimeNs = 0u;
+			m_lastLargeSceneTelemetry.queueFinalizationTimeNs =
+				commandOffsetTimeNs + m_lastLargeSceneTelemetry.visibleDrawableBuildTimeNs;
+			++m_preparedVisibleQueueCacheHitCount;
+			reusedOpaque = true;
+			if (cache.nonOpaquePrimitiveIndices.empty()) return output;
+		}
+		else if (!matches)
+		{
+			if (cache.meshMutationEpoch != meshMutationEpoch)
+			{
+				NLS_PROFILE_NAMED_SCOPE("PreparedQueue::MeshEpochChanged");
+			}
+			else if (cache.meshBits != visibility.meshBits || cache.visiblePrimitives != visibility.visiblePrimitiveHandles)
+			{
+				NLS_PROFILE_NAMED_SCOPE("PreparedQueue::VisibilityChanged");
+			}
+			else
+			{
+				NLS_PROFILE_NAMED_SCOPE("PreparedQueue::ResourcesChanged");
+			}
+			m_preparedVisibleQueueCache.reset();
+		}
+	}
+	else if (!allowPreparedQueueReuse) m_preparedVisibleQueueCache.reset();
 	const auto visibleMeshCount = static_cast<size_t>(visibility.visibleMeshCount);
 	output.opaques.reserve(visibleMeshCount);
 	output.transparents.reserve(visibleMeshCount);
@@ -2173,6 +2524,8 @@ RenderSceneVisibleQueues RenderScene::GatherVisibleCommands(
 			const auto& slot = primitive.cachedCommands[slotIndex];
 			if (!slot.valid || slot.command.mesh == nullptr || slot.command.material == nullptr)
 				continue;
+			if (reusedOpaque && !slot.command.material->IsDecal() && !slot.command.material->IsBlendable())
+				continue;
 
 			const auto meshBitIndex = meshBaseIndex + slotIndex;
 			if (visibility.meshBits.empty())
@@ -2189,6 +2542,9 @@ RenderSceneVisibleQueues RenderScene::GatherVisibleCommands(
 			const auto selectedLOD = primitiveIndex < visibility.selectedLODByPrimitive.size()
 				? visibility.selectedLODByPrimitive[primitiveIndex]
 				: 0u;
+			const auto crossFade = primitiveIndex < visibility.lodCrossFadeStateByPrimitive.size()
+				? visibility.lodCrossFadeStateByPrimitive[primitiveIndex]
+				: 0u;
 			command.mesh = command.mesh->GetLODMesh(selectedLOD);
 			command.opaqueSortToken = EngineDrawableDescriptor::kInvalidOpaqueSortToken;
 			if (selectedLOD < slot.opaqueSortTokensByLOD.size())
@@ -2201,6 +2557,31 @@ RenderSceneVisibleQueues RenderScene::GatherVisibleCommands(
 					command.opaqueSortToken = tokenEntry.token;
 				}
 			}
+			// Dithered LOD transition: draw both levels with complementary coverage so
+			// exactly one of them shades each pixel. Only opaque static draws qualify;
+			// transparent ordering would change.
+			if (crossFade != 0u && !reusedOpaque &&
+				!slot.command.material->IsBlendable() && !slot.command.material->IsDecal())
+			{
+				const uint32_t fromLOD = (crossFade >> 1u) & 0x7u;
+				const uint32_t toLOD = (crossFade >> 4u) & 0x7u;
+				const uint32_t coverage = (crossFade >> 8u) & 0xFFu;
+				auto outgoing = slot.command;
+				outgoing.mesh = slot.command.mesh->GetLODMesh(fromLOD);
+				// coverage 0 means "the outgoing level still owns every pixel", so it
+				// must draw fully opaque. Skipping at 0 would pop instead of dissolve.
+				outgoing.lodFadeCoverage = MakeLodFadeParams(coverage, false);
+				outgoing.opaqueSortToken = EngineDrawableDescriptor::kInvalidOpaqueSortToken;
+				if (outgoing.mesh != nullptr && fromLOD != toLOD)
+				{
+					AppendVisibleDrawable(output, primitive, outgoing, options);
+					++m_lastDrawCallOptimizationStats.rawVisibleObjectCount;
+					++m_lastLargeSceneTelemetry.rawVisibleDrawCount;
+					++m_lastLargeSceneTelemetry.lodCrossFadeDrawCount;
+				}
+				command.mesh = slot.command.mesh->GetLODMesh(toLOD);
+				command.lodFadeCoverage = MakeLodFadeParams(coverage, true);
+			}
 			AppendVisibleDrawable(output, primitive, command, options);
 			++m_lastDrawCallOptimizationStats.rawVisibleObjectCount;
 			++m_lastLargeSceneTelemetry.rawVisibleDrawCount;
@@ -2209,7 +2590,12 @@ RenderSceneVisibleQueues RenderScene::GatherVisibleCommands(
 
 	{
 		NLS_PROFILE_NAMED_SCOPE("RenderScene::GatherVisibleCommands::BuildVisibleDrawables");
-		if (visibility.usesSparseVisiblePrimitiveIndices)
+		if (reusedOpaque)
+		{
+			for (const auto primitiveIndex : m_preparedVisibleQueueCache->nonOpaquePrimitiveIndices)
+				finalizePrimitive(primitiveIndex);
+		}
+		else if (visibility.usesSparseVisiblePrimitiveIndices)
 		{
 			for (const auto primitiveIndex : visibility.visiblePrimitiveIndices)
 				finalizePrimitive(primitiveIndex);
@@ -2220,12 +2606,12 @@ RenderSceneVisibleQueues RenderScene::GatherVisibleCommands(
 			finalizePrimitive(primitiveIndex);
 		}
 	}
-	m_lastLargeSceneTelemetry.visibleDrawableBuildTimeNs = ElapsedNanoseconds(finalizationStart);
+	m_lastLargeSceneTelemetry.visibleDrawableBuildTimeNs = ElapsedNanoseconds(finalizationStart) + preparedQueueReuseTimeNs;
 
 	{
 		NLS_PROFILE_NAMED_SCOPE("RenderScene::GatherVisibleCommands::FinalizeOpaqueQueue");
 		const auto opaqueQueueFinalizationStart = std::chrono::steady_clock::now();
-		FinalizeOpaqueQueue(output.opaques);
+		if (!reusedOpaque) FinalizeOpaqueQueue(output.opaques);
 		m_lastLargeSceneTelemetry.opaqueQueueFinalizationTimeNs =
 			ElapsedNanoseconds(opaqueQueueFinalizationStart);
 	}
@@ -2267,7 +2653,106 @@ RenderSceneVisibleQueues RenderScene::GatherVisibleCommands(
 	m_lastLargeSceneTelemetry.submittedDrawCount = m_lastDrawCallOptimizationStats.submittedSceneDrawCount;
 	m_lastLargeSceneTelemetry.dynamicInstanceGroupCount = m_lastDrawCallOptimizationStats.dynamicInstanceGroupCount;
 	m_lastLargeSceneTelemetry.queueFinalizationTimeNs =
-		commandOffsetTimeNs + ElapsedNanoseconds(finalizationStart);
+		commandOffsetTimeNs + ElapsedNanoseconds(finalizationStart) + preparedQueueReuseTimeNs;
+	if (allowPreparedQueueReuse && !reusedOpaque && m_lastDrawCallOptimizationStats.dynamicInstanceGroupCount == 0u &&
+		m_lastDrawCallOptimizationStats.objectDataOverflowDroppedObjectCount == 0u)
+	{
+		const bool storeQueues = m_preparedVisibleQueueCache != nullptr;
+		auto cache = std::make_unique<PreparedVisibleQueueCache>();
+		if (storeQueues)
+		{
+			cache->opaqueWorldPositions.reserve(output.opaques.size());
+			for (const auto& entry : output.opaques)
+			{
+				const auto* descriptor = entry.second.TryGetDescriptor<EngineDrawableDescriptor>();
+				if (descriptor == nullptr || !descriptor->hasTrustedStaticDrawRevision ||
+					!descriptor->allowsSingleObjectDataReuse || !descriptor->stableSceneIdentity.IsValid() ||
+					descriptor->transformRevision == 0u || descriptor->objectCount != 1u ||
+					descriptor->groupIdentity != EngineDrawableDescriptor::kInvalidStaticDrawGroupIdentity ||
+					descriptor->stableSceneIdentity.sceneId != m_sceneId ||
+					descriptor->stableSortKey != descriptor->stableSceneIdentity.primitiveIndex ||
+					descriptor->stableSceneIdentity.primitiveIndex >= m_primitives.size() ||
+					entry.second.mesh->GetSkinningFrame() != nullptr)
+				{
+					NLS_PROFILE_NAMED_SCOPE("PreparedQueue::UntrustedObjectData");
+					cache.reset(); break;
+				}
+				cache->opaqueWorldPositions.push_back(
+					m_primitives[descriptor->stableSceneIdentity.primitiveIndex].worldPosition);
+				// Bind each cached opaque to its primitive + command slot so a later
+				// cross-fade can patch the mesh without rebuilding the queue.
+				const auto boundPrimitiveIndex =
+					static_cast<size_t>(descriptor->stableSceneIdentity.primitiveIndex);
+				size_t boundSlotIndex = 0u;
+				for (size_t slotIndex = 0u; slotIndex < m_primitives[boundPrimitiveIndex].cachedCommands.size(); ++slotIndex)
+				{
+					const auto& slot = m_primitives[boundPrimitiveIndex].cachedCommands[slotIndex];
+					if (slot.valid && slot.command.mesh == entry.second.mesh)
+					{
+						boundSlotIndex = slotIndex;
+						break;
+					}
+				}
+				cache->opaqueBindings.push_back({ boundPrimitiveIndex, boundSlotIndex });
+			}
+		}
+		if (cache != nullptr)
+		{
+			cache->meshMutationEpoch = meshMutationEpoch;
+			cache->maxObjectCount = maxObjectCount;
+			cache->maxObjectsPerDraw = maxObjectsPerDraw;
+			cache->meshBits = visibility.meshBits;
+			cache->visiblePrimitives = visibility.visiblePrimitiveHandles;
+			StoreVisibleLODSelection(
+				cache->selectedLODByVisiblePrimitive,
+				visibility.visiblePrimitiveHandles,
+				visibility.selectedLODByPrimitive);
+			cache->selectionWireIds = options.selectionWireIds;
+			if (storeQueues)
+			{
+				cache->ready = true;
+				cache->queues.opaques = output.opaques;
+				std::unordered_set<NLS::Render::Mesh*> meshes;
+				std::unordered_set<NLS::Render::Material*> materials;
+				for (const auto* queue : { &output.opaques, &output.decals, &output.transparents, &output.skyboxes })
+					for (const auto& entry : *queue)
+					{
+						if (meshes.insert(entry.second.mesh).second)
+							cache->meshes.push_back({ entry.second.mesh, entry.second.mesh->GetInstanceId(), entry.second.mesh->GetContentRevision() });
+						if (materials.insert(entry.second.material).second)
+						{
+							const auto* material = entry.second.material;
+							const auto* shader = material->GetShader();
+							cache->materials.push_back({ entry.second.material, { material->GetInstanceId(),
+								material->GetParameterRevision(), material->GetRenderStateRevision(), material->GetBindingRevision(),
+								shader != nullptr ? shader->GetInstanceId() : 0u, shader != nullptr ? shader->GetGeneration() : 0u } });
+						}
+					}
+				for (const auto& handle : visibility.visiblePrimitiveHandles)
+				{
+					const auto index = static_cast<size_t>(handle.index);
+					if (index >= m_primitives.size()) continue;
+					const auto& primitive = m_primitives[index];
+					if (!primitive.occupied || primitive.tombstoned) continue;
+					for (size_t slotIndex = 0u; slotIndex < primitive.cachedCommands.size(); ++slotIndex)
+					{
+						const auto& slot = primitive.cachedCommands[slotIndex];
+						if (slot.valid && slot.command.mesh != nullptr && slot.command.material != nullptr &&
+							(slot.command.material->IsDecal() || slot.command.material->IsBlendable()) &&
+							(visibility.meshBits.empty() ? IsMeshVisible(primitive, *slot.command.mesh, options) :
+							 IsBitSet(visibility.meshBits, meshBaseIndices[index] + slotIndex)))
+						{ cache->nonOpaquePrimitiveIndices.push_back(index); break; }
+					}
+				}
+			}
+			cache->drawStats = m_lastDrawCallOptimizationStats;
+			cache->drawStats.rawVisibleObjectCount = output.opaques.size();
+			cache->drawStats.submittedSceneDrawCount = output.opaques.size();
+			m_preparedVisibleQueueCache = std::move(cache);
+		}
+		else m_preparedVisibleQueueCache.reset();
+	}
+	else if (!reusedOpaque) m_preparedVisibleQueueCache.reset();
 	return output;
 }
 
@@ -2296,6 +2781,11 @@ uint64_t RenderScene::GetSpatialCandidateSnapshotCacheHitCountForTesting() const
 {
 	return m_spatialCandidateSnapshotCacheHitCount;
 }
+
+uint64_t RenderScene::GetPreparedVisibleQueueCacheHitCountForTesting() const
+{
+	return m_preparedVisibleQueueCacheHitCount;
+}
 #endif
 
 const DrawCallOptimizationStats& RenderScene::GetLastDrawCallOptimizationStats() const
@@ -2308,12 +2798,12 @@ const DrawCallOptimizationStats& RenderScene::GetLastDrawCallOptimizationStatsFo
 	return GetLastDrawCallOptimizationStats();
 }
 
-const NLS::Render::Data::LargeSceneTelemetry& RenderScene::GetLastLargeSceneTelemetry() const
+const NLS::Render::LargeSceneTelemetry& RenderScene::GetLastLargeSceneTelemetry() const
 {
 	return m_lastLargeSceneTelemetry;
 }
 
-const NLS::Render::Data::LargeSceneTelemetry& RenderScene::GetLastLargeSceneTelemetryForTesting() const
+const NLS::Render::LargeSceneTelemetry& RenderScene::GetLastLargeSceneTelemetryForTesting() const
 {
 	return GetLastLargeSceneTelemetry();
 }
@@ -2331,6 +2821,23 @@ const std::vector<ScenePrimitiveHandle>& RenderScene::GetLastVisiblePrimitiveHan
 const std::vector<ScenePrimitiveHandle>& RenderScene::GetLastRemovedPrimitiveHandles() const
 {
 	return m_lastRemovedHandles;
+}
+
+const std::vector<ScenePrimitiveHandle>& RenderScene::GetLastDirtyPrimitiveHandles() const
+{
+	return m_lastDirtySyncHandles;
+}
+
+bool RenderScene::HasStaticOcclusionGeometry() const
+{
+    for (const auto& primitive : m_primitives)
+    {
+        if (!primitive.occupied || primitive.tombstoned || !primitive.ownerActive || primitive.mesh == nullptr)
+            continue;
+        if (primitive.maximumWorldDisplacement > 0.0f || primitive.mesh->GetSkinningFrame() != nullptr)
+            return false;
+    }
+    return true;
 }
 
 std::vector<ScenePrimitiveHandle> RenderScene::GetLivePrimitiveHandles() const
@@ -2382,13 +2889,13 @@ void RenderScene::AppendPickablePrimitiveDrawSourcesForHandles(
 			if (!slot.valid || slot.command.mesh == nullptr || slot.command.material == nullptr)
 				continue;
 
-			outSources.push_back({
-				primitive.ownerInstanceId,
-				slot.command.mesh,
-				primitive.worldMatrix,
-					slot.command.stateMask,slot.command.material
-			});
-		}
+            outSources.push_back({primitive.ownerInstanceId,
+                                  slot.command.mesh,
+                                  primitive.worldMatrix,
+                                  slot.command.stateMask,
+                                  slot.command.material,
+                                  primitive.materialSnapshot});
+        }
 	}
 }
 
@@ -2522,51 +3029,63 @@ void RenderScene::RebuildImportedHierarchyHLODRecords()
 	{
 		const auto& metadata = scope.metadata;
 		const auto& primitivesBySourceKey = scope.primitivesBySourceKey;
-		HLODClusterRecord cluster;
-		cluster.clusterHandle = {};
-		cluster.activationScreenRelativeSize = 0.03f;
-		cluster.compatibilityFlags = HLODCompatibilityFlags::OpaqueOnly | HLODCompatibilityFlags::ProxySafe;
 
-		for (const auto& childKey : metadata.children)
+		// One metadata scope can carry several proxy groups (distinct materials or
+		// spatially split chunks). Each group becomes its own HLOD cluster so the
+		// runtime activates only the proxies whose children are actually visible.
+		for (const auto& group : metadata.groups)
 		{
-			const auto foundChildren = primitivesBySourceKey.find(childKey);
-			if (foundChildren == primitivesBySourceKey.end())
+			HLODClusterRecord cluster;
+			cluster.clusterHandle = {};
+			// Prefer the threshold the importer derived from the proxy's actual
+			// triangle reduction and pixel budget. Fall back to a conservative
+			// default so scenes authored before the field existed still activate.
+			cluster.activationScreenRelativeSize = group.activationScreenRelativeSize > 0.0f
+				? group.activationScreenRelativeSize
+				: 0.03f;
+			cluster.compatibilityFlags = HLODCompatibilityFlags::OpaqueOnly | HLODCompatibilityFlags::ProxySafe;
+
+			for (const auto& childKey : group.children)
+			{
+				const auto foundChildren = primitivesBySourceKey.find(childKey);
+				if (foundChildren == primitivesBySourceKey.end())
+					continue;
+				for (const auto handle : foundChildren->second)
+					cluster.childPrimitives.push_back(handle);
+			}
+
+			const auto foundProxy = primitivesBySourceKey.find(group.proxySubAssetKey);
+			if (foundProxy != primitivesBySourceKey.end() && !foundProxy->second.empty())
+				cluster.proxyPrimitive = foundProxy->second.front();
+
+			if (cluster.childPrimitives.empty() || !cluster.proxyPrimitive.has_value())
 				continue;
-			for (const auto handle : foundChildren->second)
-				cluster.childPrimitives.push_back(handle);
-		}
 
-		const auto foundProxy = primitivesBySourceKey.find(metadata.proxySubAssetKey);
-		if (foundProxy != primitivesBySourceKey.end() && !foundProxy->second.empty())
-			cluster.proxyPrimitive = foundProxy->second.front();
-
-		if (cluster.childPrimitives.empty() || !cluster.proxyPrimitive.has_value())
-			continue;
-
-		std::optional<NLS::Render::Geometry::Bounds> clusterWorldBounds;
-		for (const auto child : cluster.childPrimitives)
-		{
-			if (!IsPrimitiveHandleLive(child))
+			std::optional<NLS::Render::Bounds> clusterWorldBounds;
+			for (const auto child : cluster.childPrimitives)
+			{
+				if (!IsPrimitiveHandleLive(child))
+					continue;
+				const auto& primitive = m_primitives[child.index];
+				auto childWorldBounds =
+					NLS::Render::TransformBounds(primitive.modelBounds, primitive.worldMatrix);
+				const auto padding = primitive.maximumWorldDisplacement * 2.f;
+				childWorldBounds.size += Maths::Vector3(padding, padding, padding);
+				if (clusterWorldBounds.has_value())
+					clusterWorldBounds = NLS::Render::UnionBounds(*clusterWorldBounds, childWorldBounds);
+				else
+					clusterWorldBounds = childWorldBounds;
+			}
+			if (!clusterWorldBounds.has_value())
 				continue;
-			const auto& primitive = m_primitives[child.index];
-			auto childWorldBounds =
-				NLS::Render::Geometry::TransformBounds(primitive.modelBounds, primitive.worldMatrix);
-            const auto padding=primitive.maximumWorldDisplacement*2.f;
-            childWorldBounds.size+=Maths::Vector3(padding,padding,padding);
-			if (clusterWorldBounds.has_value())
-				clusterWorldBounds = NLS::Render::Geometry::UnionBounds(*clusterWorldBounds, childWorldBounds);
-			else
-				clusterWorldBounds = childWorldBounds;
-		}
-		if (!clusterWorldBounds.has_value())
-			continue;
-		cluster.worldReferencePoint = clusterWorldBounds->center;
-		cluster.worldSize = std::max(
-			std::max(clusterWorldBounds->size.x, clusterWorldBounds->size.y),
-			std::max(clusterWorldBounds->size.z, 1.0f));
+			cluster.worldReferencePoint = clusterWorldBounds->center;
+			cluster.worldSize = std::max(
+				std::max(clusterWorldBounds->size.x, clusterWorldBounds->size.y),
+				std::max(clusterWorldBounds->size.z, 1.0f));
 
-		const auto handle = RegisterHLODCluster(cluster, false);
-		m_importedHierarchyHLODClusterHandles.push_back(handle);
+			const auto handle = RegisterHLODCluster(cluster, false);
+			m_importedHierarchyHLODClusterHandles.push_back(handle);
+		}
 	}
 
 	m_representationRegistry->RebuildLookup();
@@ -2699,6 +3218,67 @@ SceneLODGroupHandle RenderScene::RegisterLODGroupForTesting(const LODGroupRecord
 SceneHLODClusterHandle RenderScene::RegisterHLODClusterForTesting(const HLODClusterRecord& cluster)
 {
 	return RegisterHLODCluster(cluster);
+}
+
+void RenderScene::ClearDistanceFieldObjectCache() const
+{
+    m_distanceFieldObjectSnapshot.reset();
+    m_distanceFieldObjectsBySlot.clear();
+    m_distanceFieldDirtySlots.clear();
+    m_distanceFieldNeedsFullSnapshot = true;
+    m_distanceFieldSourceRevision = 0u;
+    m_distanceFieldMeshSourceEpoch = 0u;
+}
+
+RenderScene::DistanceFieldObjectSnapshot RenderScene::GetDistanceFieldObjectSnapshot() const
+{
+    namespace df = NLS::Render;
+    const auto sourceRevision = df::GetDistanceFieldSourceRevision();
+    const auto meshSourceEpoch = NLS::Render::Mesh::GetGlobalSourceArtifactEpoch();
+    const bool full = m_distanceFieldNeedsFullSnapshot || m_distanceFieldObjectSnapshot == nullptr ||
+        sourceRevision != m_distanceFieldSourceRevision || meshSourceEpoch != m_distanceFieldMeshSourceEpoch;
+    if (!full && m_distanceFieldDirtySlots.empty())
+        return m_distanceFieldObjectSnapshot;
+    NLS_PROFILE_NAMED_SCOPE("DistanceFieldScene::RefreshObjectSnapshot");
+    m_distanceFieldObjectsBySlot.resize(m_primitives.size());
+    const auto refresh = [&](size_t index)
+    {
+        if (index >= m_primitives.size()) return;
+#if defined(NLS_ENABLE_TEST_HOOKS)
+        ++m_distanceFieldObjectInspectionCount;
+#endif
+        auto& destination = m_distanceFieldObjectsBySlot[index];
+        destination.reset();
+        const auto& primitive = m_primitives[index];
+        if (!primitive.occupied || primitive.tombstoned || !primitive.ownerAlive || !primitive.ownerActive ||
+            !primitive.mesh || !primitive.affectDistanceField || primitive.maximumWorldDisplacement > 0)
+            return;
+        auto path = primitive.mesh->GetSourceArtifactPath();
+        if (path.empty() || !df::ReadMeshDistanceFieldSource(path,
+            [](const df::MeshDistanceFieldSource* source) { return source != nullptr; })) return;
+        df::DistanceFieldObjectInput object;
+        object.sceneId = primitive.handle.sceneId;
+        object.index = primitive.handle.index;
+        object.generation = primitive.handle.generation;
+        object.meshArtifactPath = std::move(path);
+        object.localToWorld = primitive.worldMatrix * primitive.userMatrix;
+        object.mostlyStatic = primitive.distanceFieldMostlyStatic;
+        destination = std::move(object);
+    };
+    if (full)
+        for (size_t index = 0u; index < m_primitives.size(); ++index) refresh(index);
+    else
+        for (const auto index : m_distanceFieldDirtySlots) refresh(index);
+    std::vector<df::DistanceFieldObjectInput> objects;
+    objects.reserve(m_livePrimitiveCount);
+    for (const auto& object : m_distanceFieldObjectsBySlot)
+        if (object) objects.push_back(*object);
+    m_distanceFieldObjectSnapshot = std::make_shared<const std::vector<df::DistanceFieldObjectInput>>(std::move(objects));
+    m_distanceFieldDirtySlots.clear();
+    m_distanceFieldNeedsFullSnapshot = false;
+    m_distanceFieldSourceRevision = sourceRevision;
+    m_distanceFieldMeshSourceEpoch = meshSourceEpoch;
+    return m_distanceFieldObjectSnapshot;
 }
 
 ScenePrimitiveSnapshot RenderScene::CreatePrimitiveSnapshot(const uint64_t frameSerial) const
@@ -2882,7 +3462,7 @@ bool RenderScene::IsPrimitiveHandleLive(const ScenePrimitiveHandle handle) const
 }
 
 RenderScene::RenderPrimitive& RenderScene::AllocatePrimitiveSlot(
-	Components::MeshRenderer& meshRenderer,
+	MeshRenderer& meshRenderer,
 	RenderSceneSyncStats& stats)
 {
 	const auto allocateStableObjectIndex = [this]()
@@ -2893,9 +3473,9 @@ RenderScene::RenderPrimitive& RenderScene::AllocatePrimitiveSlot(
 			m_freeStableObjectIndices.pop_back();
 			return stableObjectIndex;
 		}
-		if (m_nextStableObjectIndex < NLS::Render::Data::GetMaxObjectDataCount())
+		if (m_nextStableObjectIndex < NLS::Render::GetMaxObjectDataCount())
 			return m_nextStableObjectIndex++;
-		return NLS::Render::Data::DrawableObjectDescriptor::kInvalidStableObjectIndex;
+		return NLS::Render::DrawableObjectDescriptor::kInvalidStableObjectIndex;
 	};
 	if (m_firstFreePrimitiveSlot.has_value())
 	{
@@ -2941,7 +3521,7 @@ RenderScene::RenderPrimitive& RenderScene::AllocatePrimitiveSlot(
 }
 
 RenderScene::RenderPrimitive& RenderScene::FindOrCreatePrimitive(
-	Components::MeshRenderer& meshRenderer,
+	MeshRenderer& meshRenderer,
 	RenderSceneSyncStats& stats)
 {
 	const auto found = m_primitiveIndexByMeshRenderer.find(&meshRenderer);
@@ -3030,15 +3610,18 @@ void RenderScene::TombstonePrimitive(const size_t primitiveIndex, RenderSceneSyn
 	primitive.parentInstanceId = NLS::InstanceID_None;
 	primitive.hlodScopeRootInstanceId = 0u;
 	primitive.sourceObjectKey.clear();
+    primitive.sortingGroups.reset();
 	primitive.hlodScopeMetadata.clear();
 	primitive.meshRenderer = nullptr;
 	primitive.meshRendererInstanceId = NLS::InstanceID_None;
 	primitive.owner = nullptr;
 	primitive.mesh = nullptr;
-	if (!primitive.cachedCommands.empty())
+    primitive.materialSnapshot.reset();
+    primitive.lastInputStamp = {};
+    if (!primitive.cachedCommands.empty())
 		MarkCommandOffsetTableDirty();
 	primitive.cachedCommands.clear();
-	if (primitive.stableObjectIndex != NLS::Render::Data::DrawableObjectDescriptor::kInvalidStableObjectIndex)
+	if (primitive.stableObjectIndex != NLS::Render::DrawableObjectDescriptor::kInvalidStableObjectIndex)
 		m_freeStableObjectIndices.push_back(primitive.stableObjectIndex);
 	primitive.occupied = false;
 	primitive.tombstoned = true;
@@ -3088,6 +3671,7 @@ void RenderScene::SynchronizePrimitive(
 	primitive.owner = meshRenderer->gameobject();
 	primitive.ownerAlive = primitive.owner != nullptr && primitive.owner->IsAlive();
 	primitive.ownerActive = primitive.owner != nullptr && primitive.owner->IsActive();
+        primitive.sortingGroups=primitive.owner?SortingGroupCaptureContext{}.Capture(*primitive.owner):nullptr;
 	if (auto* transform = primitive.owner != nullptr ? primitive.owner->GetTransform() : nullptr)
 	{
 		primitive.worldMatrix = transform->GetWorldMatrix();
@@ -3102,7 +3686,7 @@ void RenderScene::SynchronizePrimitive(
     primitive.affectDistanceField = meshRenderer->GetAffectDistanceField();
     primitive.distanceFieldMostlyStatic = meshRenderer->GetDistanceFieldMostlyStatic();
 	auto* meshFilter = primitive.owner != nullptr
-		? primitive.owner->GetComponent<Components::MeshFilter>()
+		? primitive.owner->GetComponent<MeshFilter>()
 		: nullptr;
 	primitive.meshFilter = meshFilter;
 	auto* resolvedMesh = meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr;
@@ -3134,7 +3718,7 @@ void RenderScene::SynchronizePrimitive(
 	}
 
 	primitive.modelBoundingSphere =
-		primitive.frustumBehaviour == Components::MeshRenderer::EFrustumBehaviour::CULL_CUSTOM
+		primitive.frustumBehaviour == MeshRenderer::EFrustumBehaviour::CULL_CUSTOM
 			? meshRenderer->GetCustomBoundingSphere()
 			: primitive.mesh->GetBoundingSphere();
 	primitive.modelBounds = primitive.mesh->GetBounds();
@@ -3199,7 +3783,7 @@ void RenderScene::SynchronizePrimitive(
 }
 
 RenderScene::PrimitiveInputStamp RenderScene::BuildPrimitiveInputStamp(
-	Components::MeshRenderer& meshRenderer,
+	MeshRenderer& meshRenderer,
 	const RenderPrimitive& primitive,
 	const RenderSceneSyncOptions& options,
 	RenderSceneDeclaredTextureLookupCache& declaredTextureCache) const
@@ -3216,7 +3800,7 @@ RenderScene::PrimitiveInputStamp RenderScene::BuildPrimitiveInputStamp(
 		stamp.transformRenderRevision = transform->GetRenderRevision();
 		stamp.worldMatrix = transform->GetWorldMatrix();
 	}
-	stamp.meshFilter = stamp.owner != nullptr ? stamp.owner->GetComponent<Components::MeshFilter>() : nullptr;
+	stamp.meshFilter = stamp.owner != nullptr ? stamp.owner->GetComponent<MeshFilter>() : nullptr;
 	stamp.meshFilterRenderRevision = stamp.meshFilter != nullptr ? stamp.meshFilter->GetRenderRevision() : 0u;
 	stamp.meshRendererRenderRevision = meshRenderer.GetRenderRevision();
 		stamp.mesh = stamp.meshFilter != nullptr ? stamp.meshFilter->ResolveMesh() : primitive.mesh;
@@ -3228,7 +3812,7 @@ RenderScene::PrimitiveInputStamp RenderScene::BuildPrimitiveInputStamp(
 		stamp.allowDefaultMaterialForUnresolvedExplicitMaterials =
 			options.allowDefaultMaterialForUnresolvedExplicitMaterials;
 
-	NLS::Render::Resources::Material* material = nullptr;
+	NLS::Render::Material* material = nullptr;
 	if (options.overrideMaterial != nullptr && options.overrideMaterial->IsValid())
 	{
 		material = options.overrideMaterial;
@@ -3297,7 +3881,7 @@ bool RenderScene::CanReuseSynchronizedPrimitive(
 }
 
 void RenderScene::RemoveMissingPrimitives(
-	const std::unordered_map<Components::MeshRenderer*, NLS::InstanceID>& liveMeshRenderers,
+	const std::unordered_map<MeshRenderer*, NLS::InstanceID>& liveMeshRenderers,
 	RenderSceneSyncStats& stats)
 {
 	++stats.syncFullSweepCount;
@@ -3319,9 +3903,9 @@ void RenderScene::RemoveMissingPrimitives(
 	}
 }
 
-NLS::Render::Resources::Material* RenderScene::ResolveMaterialForMesh(
+NLS::Render::Material* RenderScene::ResolveMaterialForMesh(
 	RenderPrimitive& primitive,
-	NLS::Render::Resources::Mesh& mesh,
+	NLS::Render::Mesh& mesh,
 	const RenderSceneSyncOptions& options,
 	RenderSceneSyncStats& stats,
 	RenderSceneDeclaredTextureLookupCache& declaredTextureCache) const
@@ -3360,8 +3944,8 @@ NLS::Render::Resources::Material* RenderScene::ResolveMaterialForMesh(
 
 RenderScene::CachedCommandInputStamp RenderScene::BuildCommandInputStamp(
 	const RenderPrimitive& primitive,
-	NLS::Render::Resources::Mesh& mesh,
-	NLS::Render::Resources::Material& material) const
+	NLS::Render::Mesh& mesh,
+	NLS::Render::Material& material) const
 {
 	auto stateMask = material.GenerateStateMask();
 	CachedCommandInputStamp stamp;
@@ -3379,7 +3963,7 @@ RenderScene::CachedCommandInputStamp RenderScene::BuildCommandInputStamp(
 		stamp.shaderGeneration = shader->GetGeneration();
 	}
 	stamp.stateMask = stateMask.mask;
-	stamp.primitiveMode = NLS::Render::Settings::EPrimitiveMode::TRIANGLES;
+	stamp.primitiveMode = NLS::Render::EPrimitiveMode::TRIANGLES;
 	return stamp;
 }
 
@@ -3431,7 +4015,7 @@ void RenderScene::RebuildCachedCommand(
 }
 
 uint64_t RenderScene::GetMeshLODRevisionDigestForSynchronization(
-	const NLS::Render::Resources::Mesh& mesh) const
+	const NLS::Render::Mesh& mesh) const
 {
 	const auto found = m_syncMeshLODRevisionDigestCache.find(&mesh);
 	if (found != m_syncMeshLODRevisionDigestCache.end())
@@ -3460,30 +4044,30 @@ bool RenderScene::IsPrimitiveVisible(
 		return false;
 	if (options.frustum == nullptr)
 		return true;
-	if (primitive.frustumBehaviour == Components::MeshRenderer::EFrustumBehaviour::DISABLED)
+	if (primitive.frustumBehaviour == MeshRenderer::EFrustumBehaviour::DISABLED)
 		return true;
 
         if(primitive.maximumWorldDisplacement<=0)return options.frustum->BoundsInFrustum(primitive.modelBounds,primitive.worldMatrix);
-        auto bounds=NLS::Render::Geometry::TransformBounds(primitive.modelBounds,primitive.worldMatrix);
+        auto bounds=NLS::Render::TransformBounds(primitive.modelBounds,primitive.worldMatrix);
         const auto padding=primitive.maximumWorldDisplacement*2.f;bounds.size+=Maths::Vector3(padding,padding,padding);
         return options.frustum->BoundsInFrustum(bounds,Maths::Matrix4::Identity);
 }
 
 bool RenderScene::IsMeshVisible(
 	const RenderPrimitive& primitive,
-	const NLS::Render::Resources::Mesh& mesh,
+	const NLS::Render::Mesh& mesh,
 	const RenderSceneVisibilityOptions& options) const
 {
 	if (!primitive.occupied || primitive.tombstoned)
 		return false;
 	if (options.frustum == nullptr ||
-		primitive.frustumBehaviour != Components::MeshRenderer::EFrustumBehaviour::CULL_MESHES)
+		primitive.frustumBehaviour != MeshRenderer::EFrustumBehaviour::CULL_MESHES)
 	{
 		return true;
 	}
 
         if(primitive.maximumWorldDisplacement<=0)return options.frustum->BoundsInFrustum(mesh.GetBounds(),primitive.worldMatrix);
-        auto bounds=NLS::Render::Geometry::TransformBounds(mesh.GetBounds(),primitive.worldMatrix);
+        auto bounds=NLS::Render::TransformBounds(mesh.GetBounds(),primitive.worldMatrix);
         const auto padding=primitive.maximumWorldDisplacement*2.f;bounds.size+=Maths::Vector3(padding,padding,padding);
         return options.frustum->BoundsInFrustum(bounds,Maths::Matrix4::Identity);
 }
@@ -3562,7 +4146,7 @@ void RenderScene::RefreshSpatialIndex(const RenderSceneSyncOptions& options)
 namespace
 {
 	void ApplySpatialIndexUpdateTelemetry(
-		NLS::Render::Data::LargeSceneTelemetry& target,
+		NLS::Render::LargeSceneTelemetry& target,
 		const SceneSpatialIndex& spatialIndex)
 	{
 		const auto updateTelemetry = spatialIndex.GetLastUpdateTelemetry();
@@ -3640,7 +4224,7 @@ RenderSceneVisibilitySnapshot RenderScene::EvaluateVisibility(
 	if (mode == RenderSceneVisibilityMode::Auto &&
 		settings.enableParallelVisibility &&
 		m_livePrimitiveCount >= settings.parallelVisibilityPrimitiveThreshold &&
-		NLS::Base::TaskGraph::IsGlobalTaskGraphStarted())
+		NLS::Base::IsGlobalTaskGraphStarted())
 	{
 		return EvaluateVisibilityParallel(options, meshBaseIndices);
 	}
@@ -3769,12 +4353,20 @@ RenderSceneVisibilitySnapshot RenderScene::EvaluateVisibilityThroughPipeline(
 		snapshot.meshBits.resize(BitWordCount(static_cast<size_t>(snapshot.meshCount)));
 	}
 
-	auto primitiveSnapshot = CreatePrimitiveSnapshot();
-	auto residency = BuildRepresentationResidencySnapshot(
-		primitiveSnapshot,
-		options.representationResidency);
+    if (!m_spatialCandidateSnapshotCache || !m_spatialCandidateSnapshotCache->fullScene)
+    {
+        auto cache = std::make_unique<SpatialCandidateSnapshotCache>();
+        cache->fullScene = true;
+        cache->primitiveSnapshot = CreatePrimitiveSnapshot();
+        m_spatialCandidateSnapshotCache = std::move(cache);
+    }
+    else
+    {
+        ++m_spatialCandidateSnapshotCacheHitCount;
+    }
+    const auto& primitiveSnapshot = m_spatialCandidateSnapshotCache->primitiveSnapshot;
 
-	const auto& settings = ResolveLargeSceneSettings(options);
+    const auto& settings = ResolveLargeSceneSettings(options);
 	SceneVisibilityPipelineOptions pipelineOptions;
 	pipelineOptions.frustum = options.frustum;
 	pipelineOptions.cameraPosition = options.cameraPosition;
@@ -3809,13 +4401,10 @@ RenderSceneVisibilitySnapshot RenderScene::EvaluateVisibilityThroughPipeline(
 		representation.hlodClustersByPrimitive = &m_representationRegistry->hlodClustersByPrimitive;
 		representation.lodSelectionHistory =
 			&m_representationRegistry->LODHistoryForView(options.lodHistoryViewKey);
-		MarkHLODProxyResidency(
-			residency,
-			primitiveSnapshot,
-			m_representationRegistry->hlodClusters);
-	}
-	representation.residency = &residency;
-	representation.occlusion = options.occlusion;
+    }
+    std::optional<RepresentationResidencySnapshot> residency;
+    ResolveRepresentationResidency(representation, primitiveSnapshot, options.representationResidency, residency);
+    representation.occlusion = options.occlusion;
 
 	const auto pipelineResult = SceneVisibilityPipeline::Evaluate(
 		pipelineOptions,
@@ -3841,12 +4430,18 @@ RenderSceneVisibilitySnapshot RenderScene::EvaluateVisibilityThroughPipeline(
 	snapshot.representationStreamingInterest = pipelineResult.representationStreamingInterest;
 	CopyCullReasonCounts(snapshot, pipelineResult);
 	snapshot.selectedLODByPrimitive.assign(m_primitives.size(), 0u);
+	snapshot.lodCrossFadeStateByPrimitive.assign(m_primitives.size(), 0u);
 	for (size_t denseIndex = 0u; denseIndex < primitiveSnapshot.primitiveRecords.size(); ++denseIndex)
 	{
 		const auto primitiveIndex = primitiveSnapshot.primitiveRecords[denseIndex].handle.index;
-		if (primitiveIndex < snapshot.selectedLODByPrimitive.size() && denseIndex < pipelineResult.selectedLOD.size() &&
+		if (primitiveIndex >= snapshot.selectedLODByPrimitive.size())
+			continue;
+		if (denseIndex < pipelineResult.selectedLOD.size() &&
 			pipelineResult.selectedLOD[denseIndex] != ~0u)
 			snapshot.selectedLODByPrimitive[primitiveIndex] = pipelineResult.selectedLOD[denseIndex];
+		if (options.enableLODTransitionClock && denseIndex < pipelineResult.lodCrossFadeState.size())
+			snapshot.lodCrossFadeStateByPrimitive[primitiveIndex] =
+				pipelineResult.lodCrossFadeState[denseIndex];
 	}
 
 	for (const auto handle : pipelineResult.visiblePrimitiveHandles)
@@ -4002,10 +4597,8 @@ RenderSceneVisibilitySnapshot RenderScene::EvaluateVisibilitySpatial(
 		NLS_PROFILE_NAMED_SCOPE("RenderScene::EvaluateVisibilitySpatial::QuerySpatialIndex");
 		return m_spatialIndex->Query(query);
 	}();
-	const bool canReuseCandidateSnapshot =
-		m_spatialCandidateSnapshotCache != nullptr &&
-		m_spatialCandidateSnapshotCache->candidatePrimitiveHandles == candidates.candidatePrimitiveHandles;
-	if (!canReuseCandidateSnapshot)
+    const bool canReuseCandidateSnapshot = m_spatialCandidateSnapshotCache != nullptr && !m_spatialCandidateSnapshotCache->fullScene && m_spatialCandidateSnapshotCache->candidatePrimitiveHandles == candidates.candidatePrimitiveHandles;
+    if (!canReuseCandidateSnapshot)
 	{
 		NLS_PROFILE_NAMED_SCOPE("RenderScene::EvaluateVisibilitySpatial::BuildCandidateSnapshot");
 		auto cache = std::make_unique<SpatialCandidateSnapshotCache>();
@@ -4057,18 +4650,9 @@ RenderSceneVisibilitySnapshot RenderScene::EvaluateVisibilitySpatial(
 		representation.lodSelectionHistory =
 			&m_representationRegistry->LODHistoryForView(options.lodHistoryViewKey);
 	}
-	auto residency = BuildRepresentationResidencySnapshot(
-		initialCandidateSnapshot,
-		options.representationResidency);
-	if (m_representationRegistry != nullptr)
-	{
-		MarkHLODProxyResidency(
-			residency,
-			initialCandidateSnapshot,
-			m_spatialCandidateSnapshotCache->hlodClusters);
-	}
-	representation.residency = &residency;
-	representation.occlusion = options.occlusion;
+    std::optional<RepresentationResidencySnapshot> residency;
+    ResolveRepresentationResidency(representation, initialCandidateSnapshot, options.representationResidency, residency);
+    representation.occlusion = options.occlusion;
 	pipelineOptions.lodBias = options.lodBias;
 	pipelineOptions.verticalFovRadians = options.verticalFovRadians;
 	pipelineOptions.lodHistoryViewKey = options.lodHistoryViewKey;
@@ -4117,12 +4701,17 @@ RenderSceneVisibilitySnapshot RenderScene::EvaluateVisibilitySpatial(
 	snapshot.representationStreamingInterest = pipelineResult.representationStreamingInterest;
 	CopyCullReasonCounts(snapshot, pipelineResult);
 	snapshot.selectedLODByPrimitive.assign(m_primitives.size(), 0u);
+	snapshot.lodCrossFadeStateByPrimitive.assign(m_primitives.size(), 0u);
 	for (size_t denseIndex = 0u; denseIndex < initialCandidateSnapshot.primitiveRecords.size(); ++denseIndex)
 	{
 		const auto primitiveIndex = initialCandidateSnapshot.primitiveRecords[denseIndex].handle.index;
-		if (primitiveIndex < snapshot.selectedLODByPrimitive.size() && denseIndex < pipelineResult.selectedLOD.size() &&
-			pipelineResult.selectedLOD[denseIndex] != ~0u)
+		if (primitiveIndex >= snapshot.selectedLODByPrimitive.size() || denseIndex >= pipelineResult.selectedLOD.size())
+			continue;
+		if (pipelineResult.selectedLOD[denseIndex] != ~0u)
 			snapshot.selectedLODByPrimitive[primitiveIndex] = pipelineResult.selectedLOD[denseIndex];
+		if (options.enableLODTransitionClock && denseIndex < pipelineResult.lodCrossFadeState.size())
+			snapshot.lodCrossFadeStateByPrimitive[primitiveIndex] =
+				pipelineResult.lodCrossFadeState[denseIndex];
 	}
 
 	for (const auto& handle : pipelineResult.visiblePrimitiveHandles)
@@ -4178,14 +4767,14 @@ RenderSceneVisibilitySnapshot RenderScene::EvaluateVisibilityParallel(
 	if (primitiveCount == 0u)
 		return snapshot;
 
-	if (!NLS::Base::TaskGraph::IsGlobalTaskGraphStarted())
+	if (!NLS::Base::IsGlobalTaskGraphStarted())
 		return EvaluateVisibilitySerialRange(options, meshBaseIndices, 0u, primitiveCount);
 
 	const auto& settings = ResolveLargeSceneSettings(options);
 	const auto primitivesPerTask = std::max<size_t>(1u, settings.parallelVisibilityPrimitivesPerTask);
 	const auto hardwareThreads = std::max<uint32_t>(
 		1u,
-		NLS::Base::TaskGraph::GetGlobalTaskGraph().GetWorkerCount());
+		NLS::Base::GetGlobalTaskGraph().GetWorkerCount());
 	const auto desiredTaskCount =
 		(primitiveCount + primitivesPerTask - 1u) /
 		primitivesPerTask;
@@ -4205,14 +4794,14 @@ RenderSceneVisibilitySnapshot RenderScene::EvaluateVisibilityParallel(
 	for (auto& completed : rangeCompleted)
 		completed.store(false, std::memory_order_relaxed);
 
-	auto& taskGraph = NLS::Base::TaskGraph::GetGlobalTaskGraph();
-	std::vector<NLS::Base::TaskGraph::TaskHandle> taskHandles;
+	auto& taskGraph = NLS::Base::GetGlobalTaskGraph();
+	std::vector<NLS::Base::TaskHandle> taskHandles;
 	taskHandles.reserve(taskCount);
 	for (size_t taskIndex = 0u; taskIndex < taskCount; ++taskIndex)
 	{
-		NLS::Base::TaskGraph::TaskDesc desc;
-		desc.targetThread = NLS::Base::TaskGraph::NamedThread::Any;
-		desc.priority = NLS::Base::TaskGraph::TaskPriority::High;
+		NLS::Base::TaskDesc desc;
+		desc.targetThread = NLS::Base::NamedThread::Any;
+		desc.priority = NLS::Base::TaskPriority::High;
 		desc.debugName = "RenderScene::EvaluateVisibilityParallel";
 		desc.function = [this,
 						 &options,
@@ -4248,7 +4837,7 @@ RenderSceneVisibilitySnapshot RenderScene::EvaluateVisibilityParallel(
 	for (const auto handle : taskHandles)
 	{
 		allTasksSucceeded = allTasksSucceeded &&
-			taskGraph.Wait(handle) == NLS::Base::TaskGraph::TaskStatus::Succeeded;
+			taskGraph.Wait(handle) == NLS::Base::TaskStatus::Succeeded;
 	}
 	const bool allRangesCompleted = std::all_of(
 		rangeCompleted.begin(),
@@ -4312,128 +4901,120 @@ void RenderScene::RefreshSyncTelemetry(const RenderSceneSyncStats& stats)
 }
 
 void RenderScene::AppendVisibleDrawable(
-	RenderSceneVisibleQueues& output,
-	const RenderPrimitive& primitive,
-	const RenderCachedDrawCommand& command,
-	const RenderSceneVisibilityOptions& options) const
+    RenderSceneVisibleQueues& output,
+    const RenderPrimitive& primitive,
+    const RenderCachedDrawCommand& command,
+    const RenderSceneVisibilityOptions& options) const
 {
-	if (primitive.ownerInstanceId == NLS::InstanceID_None)
-		return;
+    if (primitive.ownerInstanceId == NLS::InstanceID_None)
+        return;
 
-	NLS::Render::Entities::Drawable drawable;
-	drawable.mesh = command.mesh;
-	drawable.material = command.material;
-	drawable.stateMask = command.stateMask;
-	drawable.primitiveMode = command.primitiveMode;
-	EngineDrawableDescriptor descriptor{
-		primitive.worldMatrix,
-		primitive.userMatrix
-	};
-	descriptor.stableSortKey = primitive.handle.index;
-	descriptor.stableObjectIndex = primitive.stableObjectIndex;
-	descriptor.opaqueSortToken = command.opaqueSortToken;
-	const bool isDecal = command.material != nullptr && command.material->IsDecal();
-	const bool isTransparent = command.material != nullptr && command.material->IsBlendable();
-	if (!isDecal && !isTransparent)
-	{
-		PopulateTrustedStaticDrawRevision(
-			descriptor,
-			primitive.handle,
-			primitive.lastInputStamp.transformRenderRevision,
-			command);
-	}
-    if (std::binary_search(options.selectionWireIds.begin(), options.selectionWireIds.end(), primitive.ownerInstanceId))
+    const bool isDecal = command.material != nullptr && command.material->IsDecal();
+    const bool isTransparent = command.material != nullptr && command.material->IsBlendable();
+    const float distanceToActor = Maths::Vector3::Distance(primitive.worldPosition, options.cameraPosition);
+    auto& queue = isDecal ? output.decals : (isTransparent ? output.transparents : output.opaques);
+    auto& entry = queue.emplace_back();
+    entry.first = distanceToActor;
+    auto& drawable = entry.second;
+    drawable.mesh = command.mesh;
+    drawable.material = command.material;
+    drawable.stateMask = command.stateMask;
+    drawable.primitiveMode = command.primitiveMode;
+    EngineDrawableDescriptor descriptor{
+        primitive.worldMatrix,
+        primitive.userMatrix};
+    descriptor.materialSnapshot = primitive.materialSnapshot;
+    // Dithered LOD cross-fade params (0xFFFFFFFF means plain opaque).
+    if (command.lodFadeCoverage != NLS::Render::DrawableObjectDescriptor::kOpaqueLodCrossFade)
+        descriptor.lodFadeCoverage = command.lodFadeCoverage;
+    descriptor.stableSortKey = primitive.handle.index;
+    descriptor.stableObjectIndex = primitive.stableObjectIndex;
+    descriptor.opaqueSortToken = command.opaqueSortToken;
+    if (isTransparent)
+    {
+        descriptor.sortingGroups = primitive.sortingGroups;
+        descriptor.stableSortKey = uint64_t(primitive.ownerInstanceId);
+    }
+    if (!isDecal && !isTransparent)
+    {
+        if (command.opaqueSortToken != EngineDrawableDescriptor::kInvalidOpaqueSortToken)
+            ++m_lastDrawCallOptimizationStats.opaqueSortTokenHitCount;
+        PopulateTrustedStaticDrawRevision(
+            descriptor,
+            primitive.handle,
+            primitive.lastInputStamp.transformRenderRevision,
+            command);
+    }
+    if (!options.selectionWireIds.empty() && std::binary_search(options.selectionWireIds.begin(), options.selectionWireIds.end(), primitive.ownerInstanceId))
         drawable.AddDescriptor<SceneWireOverlayDescriptor>({true});
-	drawable.AddDescriptor<EngineDrawableDescriptor>(std::move(descriptor));
-
-	const float distanceToActor = Maths::Vector3::Distance(
-		primitive.worldPosition,
-		options.cameraPosition);
-
-	if (isDecal)
-		output.decals.emplace_back(distanceToActor, std::move(drawable));
-	else if (isTransparent)
-		output.transparents.emplace_back(distanceToActor, std::move(drawable));
-	else
-	{
-		if (command.opaqueSortToken != EngineDrawableDescriptor::kInvalidOpaqueSortToken)
-			++m_lastDrawCallOptimizationStats.opaqueSortTokenHitCount;
-		output.opaques.emplace_back(distanceToActor, std::move(drawable));
-	}
+    drawable.AddDescriptor<EngineDrawableDescriptor>(std::move(descriptor));
 }
 
 void RenderScene::FinalizeOpaqueQueue(RenderSceneVisibleQueues::SceneDrawables& opaques) const
 {
-	struct KeyedOpaqueDrawable
-	{
-		float distance = 0.0f;
-		NLS::Render::Entities::Drawable drawable;
-		uint64_t opaqueSortToken = EngineDrawableDescriptor::kInvalidOpaqueSortToken;
-		uint64_t stablePrimitiveIdentity = EngineDrawableDescriptor::kInvalidStableSortKey;
-	};
+    struct KeyedOpaqueDrawable
+    {
+        float distance = 0.0f;
+        NLS::Render::Drawable* drawable;
+        uint64_t materialId = 0u;
+        uint64_t opaqueSortToken = EngineDrawableDescriptor::kInvalidOpaqueSortToken;
+        uint64_t stablePrimitiveIdentity = EngineDrawableDescriptor::kInvalidStableSortKey;
+    };
 
-	std::vector<KeyedOpaqueDrawable> keyedDrawables;
-	keyedDrawables.reserve(opaques.size());
-	for (auto& entry : opaques)
-	{
-		const auto* descriptor = entry.second.TryGetDescriptor<EngineDrawableDescriptor>();
-		const auto opaqueSortToken = descriptor != nullptr &&
-			descriptor->opaqueSortToken != EngineDrawableDescriptor::kInvalidOpaqueSortToken
-				? descriptor->opaqueSortToken
-				: BuildOpaqueDrawSortToken(entry.second);
-		const auto stablePrimitiveIdentity = descriptor != nullptr
-			? descriptor->stableSortKey
-			: EngineDrawableDescriptor::kInvalidStableSortKey;
-		keyedDrawables.push_back({
-			entry.first,
-			std::move(entry.second),
-			opaqueSortToken,
-			stablePrimitiveIdentity
-		});
-	}
-	opaques.clear();
+    std::vector<KeyedOpaqueDrawable> keyedDrawables;
+    keyedDrawables.reserve(opaques.size());
+    bool groupByMaterial = true;
+    for (auto& entry : opaques)
+    {
+        const auto* descriptor = entry.second.TryGetDescriptor<EngineDrawableDescriptor>();
+        const auto opaqueSortToken = descriptor != nullptr && descriptor->opaqueSortToken != EngineDrawableDescriptor::kInvalidOpaqueSortToken ? descriptor->opaqueSortToken : BuildOpaqueDrawSortToken(entry.second);
+        const auto stablePrimitiveIdentity = descriptor != nullptr ? descriptor->stableSortKey : EngineDrawableDescriptor::kInvalidStableSortKey;
+        const auto* material = entry.second.material;
+        groupByMaterial = groupByMaterial && material && material->HasDepthTest() && material->HasDepthWriting() && !material->IsBlendable();
+        keyedDrawables.push_back({entry.first,
+                                  &entry.second,
+                                  material ? material->GetInstanceId() : 0u,
+                                  opaqueSortToken,
+                                  stablePrimitiveIdentity});
+    }
+    RenderSceneVisibleQueues::SceneDrawables sorted;
 
-	std::stable_sort(
-		keyedDrawables.begin(),
-		keyedDrawables.end(),
-		[](const auto& lhs, const auto& rhs)
-		{
-			if (lhs.opaqueSortToken != rhs.opaqueSortToken)
-				return lhs.opaqueSortToken < rhs.opaqueSortToken;
+    std::stable_sort(
+        keyedDrawables.begin(),
+        keyedDrawables.end(),
+        [groupByMaterial](const auto& lhs, const auto& rhs)
+        {
+            if (groupByMaterial && lhs.materialId != rhs.materialId)
+                return lhs.materialId < rhs.materialId;
+            if (lhs.opaqueSortToken != rhs.opaqueSortToken)
+                return lhs.opaqueSortToken < rhs.opaqueSortToken;
 
-			const bool lhsHasStableSortKey =
-				lhs.stablePrimitiveIdentity != EngineDrawableDescriptor::kInvalidStableSortKey;
-			const bool rhsHasStableSortKey =
-				rhs.stablePrimitiveIdentity != EngineDrawableDescriptor::kInvalidStableSortKey;
-			if (lhsHasStableSortKey != rhsHasStableSortKey)
-				return lhsHasStableSortKey;
-			if (lhsHasStableSortKey &&
-				lhs.stablePrimitiveIdentity != rhs.stablePrimitiveIdentity)
-			{
-				return lhs.stablePrimitiveIdentity < rhs.stablePrimitiveIdentity;
-			}
-			return lhs.distance < rhs.distance;
-		});
+            const bool lhsHasStableSortKey = lhs.stablePrimitiveIdentity != EngineDrawableDescriptor::kInvalidStableSortKey;
+            const bool rhsHasStableSortKey = rhs.stablePrimitiveIdentity != EngineDrawableDescriptor::kInvalidStableSortKey;
+            if (lhsHasStableSortKey != rhsHasStableSortKey)
+                return lhsHasStableSortKey;
+            if (lhsHasStableSortKey && lhs.stablePrimitiveIdentity != rhs.stablePrimitiveIdentity)
+            {
+                return lhs.stablePrimitiveIdentity < rhs.stablePrimitiveIdentity;
+            }
+            return lhs.distance < rhs.distance;
+        });
 
-	opaques.reserve(keyedDrawables.size());
+    sorted.reserve(keyedDrawables.size());
 
-	size_t index = 0u;
+    size_t index = 0u;
 	while (index < keyedDrawables.size())
 	{
 		auto runEnd = index + 1u;
-		while (runEnd < keyedDrawables.size() &&
-			CanMergeOpaqueDrawables(
-				keyedDrawables[index].drawable,
-				keyedDrawables[runEnd].drawable))
-		{
+        while (runEnd < keyedDrawables.size() && CanMergeOpaqueDrawables(*keyedDrawables[index].drawable, *keyedDrawables[runEnd].drawable))
+        {
 			++runEnd;
 		}
 
 		if (runEnd - index > 1u)
 		{
-			auto* descriptor =
-				keyedDrawables[index].drawable.TryGetDescriptor<EngineDrawableDescriptor>();
-			if (descriptor != nullptr)
+            auto* descriptor = keyedDrawables[index].drawable->TryGetDescriptor<EngineDrawableDescriptor>();
+            if (descriptor != nullptr)
 			{
 				descriptor->instanceModelMatrices.clear();
 				descriptor->instanceModelMatrices.reserve(runEnd - index);
@@ -4450,9 +5031,8 @@ void RenderScene::FinalizeOpaqueQueue(RenderSceneVisibleQueues::SceneDrawables& 
 
 				for (size_t runIndex = index; runIndex < runEnd; ++runIndex)
 				{
-					const auto* sourceDescriptor =
-						keyedDrawables[runIndex].drawable.TryGetDescriptor<EngineDrawableDescriptor>();
-					if (sourceDescriptor == nullptr)
+                    const auto* sourceDescriptor = keyedDrawables[runIndex].drawable->TryGetDescriptor<EngineDrawableDescriptor>();
+                    if (sourceDescriptor == nullptr)
 					{
 						hasTrustedGroupRevision = false;
 						continue;
@@ -4503,19 +5083,19 @@ void RenderScene::FinalizeOpaqueQueue(RenderSceneVisibleQueues::SceneDrawables& 
 				}
 
 				descriptor->objectCount = static_cast<uint32_t>(descriptor->instanceModelMatrices.size());
-				keyedDrawables[index].drawable.instanceCount =
-					static_cast<uint32_t>(std::max<size_t>(1u, runEnd - index));
-				opaques.emplace_back(nearestDistance, std::move(keyedDrawables[index].drawable));
-				index = runEnd;
+                keyedDrawables[index].drawable->instanceCount = static_cast<uint32_t>(std::max<size_t>(1u, runEnd - index));
+                sorted.emplace_back(nearestDistance, std::move(*keyedDrawables[index].drawable));
+                index = runEnd;
 				continue;
 			}
 		}
 
-		opaques.emplace_back(
-			keyedDrawables[index].distance,
-			std::move(keyedDrawables[index].drawable));
-		++index;
+        sorted.emplace_back(
+            keyedDrawables[index].distance,
+            std::move(*keyedDrawables[index].drawable));
+        ++index;
 	}
+    opaques.swap(sorted);
 }
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
@@ -4533,9 +5113,25 @@ void RenderScene::AssignVisibleObjectIndices(RenderSceneVisibleQueues& output) c
 		&output.skyboxes,
 		&output.transparents
 	};
-	const auto maxObjectDataCount = NLS::Render::Data::GetMaxObjectDataCount();
 	const auto maxObjectsPerSubmittedDraw = ResolveMaxObjectsPerSubmittedDraw();
-	const auto isTrustedSingleObject = [](const NLS::Render::Entities::Drawable& drawable,
+    const NLS::Render::Shader* lastShader = nullptr;
+    uint64_t lastGeneration = 0u;
+    bool indexed = false;
+    const auto requiresIndexedRange = [&](const NLS::Render::Drawable& drawable)
+    {
+        const auto* shader = drawable.material ? drawable.material->GetShader() : nullptr;
+        if (!shader)
+            return false;
+        const auto generation = shader->GetGeneration();
+        if (shader != lastShader || generation != lastGeneration)
+        {
+            lastShader = shader;
+            lastGeneration = generation;
+            indexed = ShaderSupportsIndexedObjectData(*shader);
+        }
+        return indexed;
+    };
+    const auto isTrustedSingleObject = [](const NLS::Render::Drawable& drawable,
 		const EngineDrawableDescriptor& descriptor)
 	{
 		return ResolveVisibleInstanceCount(drawable) == 1u &&
@@ -4546,14 +5142,15 @@ void RenderScene::AssignVisibleObjectIndices(RenderSceneVisibleQueues& output) c
 			descriptor.groupIdentity == EngineDrawableDescriptor::kInvalidStaticDrawGroupIdentity;
 	};
 
-	std::vector<uint32_t> reservedStableObjectIndices;
-	for (const auto* queue : queues)
+    const size_t drawCount = output.opaques.size() + output.decals.size() + output.skyboxes.size() + output.transparents.size();
+    SceneObjectIndexAllocator objectIndices(drawCount);
+    for (const auto* queue : queues)
 	{
 		for (const auto& entry : *queue)
 		{
 			const auto* descriptor = entry.second.TryGetDescriptor<EngineDrawableDescriptor>();
 			if (descriptor == nullptr ||
-				!DrawableRequiresIndexedObjectDataRange(entry.second) ||
+                !requiresIndexedRange(entry.second) ||
 				!isTrustedSingleObject(entry.second, *descriptor))
 			{
 				continue;
@@ -4563,84 +5160,28 @@ void RenderScene::AssignVisibleObjectIndices(RenderSceneVisibleQueues& output) c
 				EngineDrawableDescriptor::kInvalidStableObjectIndex
 				? descriptor->stableObjectIndex
 				: descriptor->stableSceneIdentity.primitiveIndex;
-			if (stableObjectIndex < maxObjectDataCount)
-				reservedStableObjectIndices.push_back(stableObjectIndex);
-		}
-	}
-	std::sort(reservedStableObjectIndices.begin(), reservedStableObjectIndices.end());
-	reservedStableObjectIndices.erase(
-		std::unique(reservedStableObjectIndices.begin(), reservedStableObjectIndices.end()),
-		reservedStableObjectIndices.end());
+            objectIndices.Reserve(stableObjectIndex);
+        }
+    }
 
-	const auto tryResolveStableObjectIndex =
-		[&reservedStableObjectIndices, &isTrustedSingleObject](
-			const NLS::Render::Entities::Drawable& drawable,
-			const EngineDrawableDescriptor& descriptor,
-			std::unordered_set<uint32_t>& claimedStableObjectIndices,
-			uint32_t& outObjectIndex)
-		{
-			if (!isTrustedSingleObject(drawable, descriptor))
-				return false;
+    const auto tryResolveStableObjectIndex =
+        [&objectIndices, &isTrustedSingleObject](
+            const NLS::Render::Drawable& drawable,
+            const EngineDrawableDescriptor& descriptor,
+            uint32_t& outObjectIndex)
+    {
+        if (!isTrustedSingleObject(drawable, descriptor))
+            return false;
 
-			const auto stableObjectIndex = descriptor.stableObjectIndex !=
-				EngineDrawableDescriptor::kInvalidStableObjectIndex
-				? descriptor.stableObjectIndex
-				: descriptor.stableSceneIdentity.primitiveIndex;
-			if (!std::binary_search(
-				reservedStableObjectIndices.begin(),
-				reservedStableObjectIndices.end(),
-				stableObjectIndex))
-			{
-				return false;
-			}
-			if (!claimedStableObjectIndices.insert(stableObjectIndex).second)
-				return false;
+        const auto stableObjectIndex = descriptor.stableObjectIndex != EngineDrawableDescriptor::kInvalidStableObjectIndex ? descriptor.stableObjectIndex : descriptor.stableSceneIdentity.primitiveIndex;
+        // The reservation pass already includes every trusted in-range index.
+        if (!objectIndices.TryClaim(stableObjectIndex))
+            return false;
 
-			outObjectIndex = stableObjectIndex;
-			return true;
-		};
+        outObjectIndex = stableObjectIndex;
+        return true;
+    };
 
-	const auto tryAllocateDynamicRange =
-		[&reservedStableObjectIndices, maxObjectDataCount](
-			uint32_t& nextObjectIndex,
-			const uint32_t objectCount,
-			uint32_t& outObjectIndex)
-		{
-			if (objectCount == 0u)
-				return false;
-
-			while (true)
-			{
-				uint32_t lastObjectIndex = 0u;
-				if (!NLS::Render::Data::TryResolveObjectDataRangeEnd(
-					nextObjectIndex,
-					objectCount,
-					lastObjectIndex))
-				{
-					return false;
-				}
-
-				const auto conflictingStableIndex = std::lower_bound(
-					reservedStableObjectIndices.begin(),
-					reservedStableObjectIndices.end(),
-					nextObjectIndex);
-				if (conflictingStableIndex == reservedStableObjectIndices.end() ||
-					*conflictingStableIndex > lastObjectIndex)
-				{
-					outObjectIndex = nextObjectIndex;
-					nextObjectIndex = lastObjectIndex + 1u;
-					return true;
-				}
-
-				if (*conflictingStableIndex == (std::numeric_limits<uint32_t>::max)())
-					return false;
-				nextObjectIndex = *conflictingStableIndex + 1u;
-				if (nextObjectIndex >= maxObjectDataCount)
-					return false;
-			}
-		};
-
-	uint32_t nextObjectIndex = 0u;
 	// The planning pass decides every stable/dynamic object-data range and the
 	// replay applies it. Running the same lookup and allocation search twice --
 	// once to prove that in-place assignment cannot fail after partially mutating
@@ -4648,26 +5189,24 @@ void RenderScene::AssignVisibleObjectIndices(RenderSceneVisibleQueues& output) c
 	struct PlannedObjectIndexAssignment
 	{
 		RenderSceneVisibleQueues::SceneDrawables::value_type* entry = nullptr;
-		uint32_t objectIndex = 0u;
+        EngineDrawableDescriptor* descriptor = nullptr;
+        uint32_t objectIndex = 0u;
 		uint32_t objectCount = 0u;
 		uint32_t instanceCount = 0u;
 		bool usesStableObjectIndex = false;
 		bool preservesMaterialInstanceCount = false;
 	};
 	std::vector<PlannedObjectIndexAssignment> plannedObjectIndexAssignments;
-	const auto tryAssignInPlace = [&]()
-	{
-		plannedObjectIndexAssignments.clear();
-		uint32_t simulatedNextObjectIndex = 0u;
-		std::unordered_set<uint32_t> simulatedStableObjectIndices;
-		simulatedStableObjectIndices.reserve(reservedStableObjectIndices.size());
-		for (auto* queue : queues)
+    const auto tryAssignInPlace = [&]()
+    {
+        plannedObjectIndexAssignments.reserve(drawCount);
+        for (auto* queue : queues)
 		{
 			for (auto& entry : *queue)
 			{
-				const auto* descriptor = entry.second.TryGetDescriptor<EngineDrawableDescriptor>();
-				if (descriptor == nullptr ||
-					!DrawableRequiresIndexedObjectDataRange(entry.second))
+                auto* descriptor = entry.second.TryGetDescriptor<EngineDrawableDescriptor>();
+                if (descriptor == nullptr ||
+                    !requiresIndexedRange(entry.second))
 				{
 					continue;
 				}
@@ -4681,35 +5220,30 @@ void RenderScene::AssignVisibleObjectIndices(RenderSceneVisibleQueues& output) c
 				const bool usesStableObjectIndex = tryResolveStableObjectIndex(
 					entry.second,
 					*descriptor,
-					simulatedStableObjectIndices,
 					objectIndex);
-				if (!usesStableObjectIndex &&
-					!tryAllocateDynamicRange(simulatedNextObjectIndex, objectCount, objectIndex))
-				{
+                if (!usesStableObjectIndex && !objectIndices.TryAllocate(objectCount, objectIndex))
+                {
 					return false;
 				}
 
 				// The queues are not resized while planning, so this element pointer stays
 				// valid for the replay below.
-				plannedObjectIndexAssignments.push_back({
-					&entry,
-					objectIndex,
-					objectCount,
-					instanceCount,
-					usesStableObjectIndex,
-					entry.second.instanceCount == 0u && objectCount == instanceCount
-				});
-			}
+                plannedObjectIndexAssignments.push_back({&entry,
+                                                         descriptor,
+                                                         objectIndex,
+                                                         objectCount,
+                                                         instanceCount,
+                                                         usesStableObjectIndex,
+                                                         entry.second.instanceCount == 0u && objectCount == instanceCount});
+            }
 		}
 
 		for (auto& plan : plannedObjectIndexAssignments)
 		{
 			auto& entry = *plan.entry;
-			auto* descriptor = entry.second.TryGetDescriptor<EngineDrawableDescriptor>();
-			if (descriptor == nullptr)
-				continue;
+            auto* descriptor = plan.descriptor;
 
-			descriptor->objectIndex = plan.objectIndex;
+            descriptor->objectIndex = plan.objectIndex;
 			descriptor->objectCount = plan.objectCount;
 			descriptor->allowsSingleObjectDataReuse = plan.usesStableObjectIndex;
 			if (descriptor->instanceModelMatrices.empty())
@@ -4719,27 +5253,24 @@ void RenderScene::AssignVisibleObjectIndices(RenderSceneVisibleQueues& output) c
 		}
 
 		return true;
-	};
-	if (tryAssignInPlace())
+    };
+    if (tryAssignInPlace())
 		return;
 
-	nextObjectIndex = 0u;
-	std::unordered_set<uint32_t> claimedStableObjectIndices;
-	claimedStableObjectIndices.reserve(reservedStableObjectIndices.size());
-	const auto assignQueue =
+    objectIndices.ResetAssignments();
+    const auto assignQueue =
 		[this,
-		 &maxObjectsPerSubmittedDraw,
-		 &nextObjectIndex,
-		 &claimedStableObjectIndices,
-		 &tryResolveStableObjectIndex,
-		 &tryAllocateDynamicRange](RenderSceneVisibleQueues::SceneDrawables& queue)
-		{
+         &requiresIndexedRange,
+         &maxObjectsPerSubmittedDraw,
+         &objectIndices,
+         &tryResolveStableObjectIndex](RenderSceneVisibleQueues::SceneDrawables& queue)
+    {
 			RenderSceneVisibleQueues::SceneDrawables assigned;
 			size_t estimatedSubmittedDraws = queue.size();
 			for (const auto& entry : queue)
 			{
 				if (!entry.second.HasDescriptor<EngineDrawableDescriptor>() ||
-					!DrawableRequiresIndexedObjectDataRange(entry.second))
+                    !requiresIndexedRange(entry.second))
 				{
 					continue;
 				}
@@ -4761,7 +5292,7 @@ void RenderScene::AssignVisibleObjectIndices(RenderSceneVisibleQueues& output) c
 					continue;
 				}
 
-				if (!DrawableRequiresIndexedObjectDataRange(entry.second))
+                if (!requiresIndexedRange(entry.second))
 				{
 					assigned.push_back(std::move(entry));
 					continue;
@@ -4780,7 +5311,7 @@ void RenderScene::AssignVisibleObjectIndices(RenderSceneVisibleQueues& output) c
 						const uint32_t objectIndex,
 						const size_t sourceMatrixOffset)
 					{
-						NLS::Render::Entities::Drawable chunkDrawable;
+						NLS::Render::Drawable chunkDrawable;
 						chunkDrawable.mesh = entry.second.mesh;
 						chunkDrawable.material = entry.second.material;
 						chunkDrawable.stateMask = entry.second.stateMask;
@@ -4826,12 +5357,9 @@ void RenderScene::AssignVisibleObjectIndices(RenderSceneVisibleQueues& output) c
 				const bool usesStableObjectIndex = tryResolveStableObjectIndex(
 					entry.second,
 					descriptor,
-					claimedStableObjectIndices,
 					objectIndex);
-				if (usesStableObjectIndex ||
-					(objectCount <= maxObjectsPerSubmittedDraw &&
-						tryAllocateDynamicRange(nextObjectIndex, objectCount, objectIndex)))
-				{
+            if (usesStableObjectIndex || (objectCount <= maxObjectsPerSubmittedDraw && objectIndices.TryAllocate(objectCount, objectIndex)))
+            {
 					EngineDrawableDescriptor updatedDescriptor = descriptor;
 					updatedDescriptor.objectIndex = objectIndex;
 					updatedDescriptor.objectCount = objectCount;
@@ -4858,9 +5386,8 @@ void RenderScene::AssignVisibleObjectIndices(RenderSceneVisibleQueues& output) c
 						remainingObjectCount,
 						maxObjectsPerSubmittedDraw);
 					uint32_t chunkObjectIndex = 0u;
-					while (chunkObjectCount > 0u &&
-						!tryAllocateDynamicRange(nextObjectIndex, chunkObjectCount, chunkObjectIndex))
-					{
+                while (chunkObjectCount > 0u && !objectIndices.TryAllocate(chunkObjectCount, chunkObjectIndex))
+                {
 						--chunkObjectCount;
 					}
 					if (chunkObjectCount == 0u)

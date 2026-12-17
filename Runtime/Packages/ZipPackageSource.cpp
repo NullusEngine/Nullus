@@ -1,4 +1,5 @@
 #include "PackageManager.h"
+#include "Core/Filesystem/FileSystem.h"
 #include "Core/Assets/PluginAssetPath.h"
 #include "unzip.h"
 #include "ioapi.h"
@@ -32,7 +33,12 @@ void ZipPackageSource::Fetch(const PackageRequest& request, const std::filesyste
     if (!archive) throw std::runtime_error("cannot open package ZIP");
     struct ArchiveGuard { unzFile file; ~ArchiveGuard() { unzClose(file); } } guard{archive};
     uint64_t expanded = 0; uint32_t files = 0; std::set<std::string> aliases;
-    std::filesystem::create_directories(destination);
+    {
+        std::string directoryDiagnostics;
+        if (!NLS::Core::GetFileSystem().CreatePath(destination.string(), &directoryDiagnostics))
+            throw std::runtime_error("ZIP extraction destination could not be created: " +
+                destination.string() + " (" + directoryDiagnostics + ")");
+    }
     int status = unzGoToFirstFile(archive);
     while (status == UNZ_OK)
     {
@@ -49,12 +55,18 @@ void ZipPackageSource::Fetch(const PackageRequest& request, const std::filesyste
         const auto unixType = (info.external_fa >> 16) & 0170000;
         if (unixType && unixType != 0100000 && unixType != 0040000) throw std::runtime_error("ZIP links and device entries are forbidden");
         const bool directory = raw.back() == '/' || raw.back() == '\\' || unixType == 0040000;
-        const auto normalized = Core::Assets::NormalizePluginAssetPath(raw);
+        const auto normalized = Core::NormalizePluginAssetPath(raw);
         for (const auto& part : std::filesystem::u8path(normalized))
-            if (Core::Assets::PluginAssetCollisionKey(part.generic_string()) == ".git") throw std::runtime_error("ZIP Git metadata is forbidden");
-        if (!aliases.insert(Core::Assets::PluginAssetCollisionKey(normalized)).second) throw std::runtime_error("duplicate/case-conflicting ZIP entry");
+            if (Core::PluginAssetCollisionKey(part.generic_string()) == ".git") throw std::runtime_error("ZIP Git metadata is forbidden");
+        if (!aliases.insert(Core::PluginAssetCollisionKey(normalized)).second) throw std::runtime_error("duplicate/case-conflicting ZIP entry");
         const auto output = destination / std::filesystem::u8path(normalized);
-        if (directory) std::filesystem::create_directories(output);
+        if (directory)
+        {
+            std::string directoryDiagnostics;
+            if (!NLS::Core::GetFileSystem().CreatePath(output.string(), &directoryDiagnostics))
+                throw std::runtime_error("ZIP entry directory could not be created: " + output.string() +
+                    " (" + directoryDiagnostics + ")");
+        }
         else
         {
             if (info.uncompressed_size > limits.maxExpandedBytes - expanded) throw std::runtime_error("ZIP expanded size limit exceeded");

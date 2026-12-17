@@ -4,14 +4,16 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "RenderDef.h"
 #include "Rendering/Context/RenderCommandFence.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
 	/**
 	 * Frame-count based latency gate for the game thread.
@@ -45,9 +47,14 @@ namespace NLS::Render::Context
 		bool ArmFrameFence(uint64_t frameId, RenderCommandFence fence);
 		bool CancelFrame(uint64_t frameId);
 		uint32_t PollCompletedFrames();
+			// Called after render/RHI progress becomes visible. Wakes admission to
+			// recheck its command fences; notification alone never retires a frame.
+			void NotifyFenceProgress();
 		[[nodiscard]] std::string GetFailureDiagnostic() const;
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
+			void SetProgressWaitSliceForTesting(std::chrono::nanoseconds slice) { m_progressWaitSlice = slice; }
+			void SetBeforeProgressWaitForTesting(std::function<void()> callback) { m_beforeProgressWait = std::move(callback); }
 		/** Manual retirement for fixtures that do not publish a render command. */
 		bool CompleteOldestFrame();
 
@@ -83,7 +90,24 @@ namespace NLS::Render::Context
 		};
 		uint32_t RefreshCompletedFramesLocked();
 		mutable std::mutex m_mutex;
-		std::condition_variable m_condition;
+			// Progress notification must not take the budget mutex: fence polling
+			// holds that mutex while reading the executor's sequence state.
+			struct FenceProgressState
+			{
+				std::mutex mutex;
+				std::condition_variable condition;
+				uint64_t generation = 0u;
+				void Notify()
+				{
+					{ std::lock_guard lock(mutex); ++generation; }
+					condition.notify_all();
+				}
+			};
+			std::shared_ptr<FenceProgressState> m_progress = std::make_shared<FenceProgressState>();
+#if defined(NLS_ENABLE_TEST_HOOKS)
+			std::chrono::nanoseconds m_progressWaitSlice = std::chrono::milliseconds(1);
+			std::function<void()> m_beforeProgressWait;
+#endif
 		std::deque<Frame> m_openFrames;
 		uint64_t m_nextFrameId = 1u;
 		uint32_t m_maxFramesInFlight = 1u;

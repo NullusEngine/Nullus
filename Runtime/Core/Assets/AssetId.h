@@ -3,7 +3,7 @@
 #include "CoreDef.h"
 #include "Guid.h"
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 class NLS_CORE_API AssetId
 {
@@ -49,9 +49,9 @@ private:
 namespace std
 {
 template<>
-struct hash<NLS::Core::Assets::AssetId>
+struct hash<NLS::Core::AssetId>
 {
-    size_t operator()(const NLS::Core::Assets::AssetId& id) const noexcept
+    size_t operator()(const NLS::Core::AssetId& id) const noexcept
     {
         return std::hash<NLS::Guid>{}(id.GetGuid());
     }

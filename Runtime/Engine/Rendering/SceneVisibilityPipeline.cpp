@@ -20,7 +20,7 @@
 #include "Jobs/JobSystem.h"
 #include "Rendering/SceneSpatialIndex.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 namespace
 {
@@ -57,8 +57,9 @@ namespace
 
 	struct SnapshotLookup
 	{
-		std::unordered_map<ScenePrimitiveHandle, size_t, HandleHash> denseIndexByHandle;
-		uint64_t meshCount = 0u;
+        std::vector<size_t> denseIndexBySlot;
+        std::unordered_map<ScenePrimitiveHandle, size_t, HandleHash> overflow;
+        uint64_t meshCount = 0u;
 		uint32_t maxHandleIndex = 0u;
 		bool hasAnyHandle = false;
 	};
@@ -134,14 +135,14 @@ namespace
 		}
 	}
 
-	NLS::Render::Geometry::Bounds ExtractWorldBounds(const ScenePrimitiveSnapshotRecord& record)
+	NLS::Render::Bounds ExtractWorldBounds(const ScenePrimitiveSnapshotRecord& record)
 	{
-            auto bounds=NLS::Render::Geometry::TransformBounds(record.modelBounds, record.worldMatrix);
+            auto bounds=NLS::Render::TransformBounds(record.modelBounds, record.worldMatrix);
             const auto padding=record.maximumWorldDisplacement*2.f;
             bounds.size+=Maths::Vector3(padding,padding,padding);return bounds;
 	}
 
-	float DistanceToBounds(const Maths::Vector3& point, const NLS::Render::Geometry::Bounds& bounds)
+	float DistanceToBounds(const Maths::Vector3& point, const NLS::Render::Bounds& bounds)
 	{
 		const auto halfSize = bounds.size * 0.5f;
 		const auto dx = std::max(std::abs(point.x - bounds.center.x) - halfSize.x, 0.0f);
@@ -150,9 +151,9 @@ namespace
 		return Maths::Vector3(dx, dy, dz).Length();
 	}
 
-	float FarthestDistanceToBounds(const Maths::Vector3& point, const NLS::Render::Geometry::Bounds& bounds)
+	float FarthestDistanceToBounds(const Maths::Vector3& point, const NLS::Render::Bounds& bounds)
 	{
-		const auto corners = NLS::Render::Geometry::BuildBoundsCorners(bounds);
+		const auto corners = NLS::Render::BuildBoundsCorners(bounds);
 		float distance = 0.0f;
 		for (const auto& corner : corners)
 			distance = std::max(distance, Maths::Vector3::Distance(point, corner));
@@ -192,7 +193,7 @@ namespace
 	{
 		if (options.frustum == nullptr)
 			return true;
-		if (record.frustumBehaviour == Components::MeshRenderer::EFrustumBehaviour::DISABLED)
+		if (record.frustumBehaviour == MeshRenderer::EFrustumBehaviour::DISABLED)
 			return true;
 
             return record.maximumWorldDisplacement>0
@@ -249,12 +250,17 @@ namespace
 	SnapshotLookup BuildLookup(const ScenePrimitiveSnapshot& primitives)
 	{
 		SnapshotLookup lookup;
-		lookup.denseIndexByHandle.reserve(primitives.primitiveRecords.size());
-		for (size_t denseIndex = 0u; denseIndex < primitives.primitiveRecords.size(); ++denseIndex)
+        const auto count = primitives.primitiveRecords.size();
+        lookup.denseIndexBySlot.assign(count, count);
+        for (size_t denseIndex = 0u; denseIndex < primitives.primitiveRecords.size(); ++denseIndex)
 		{
 			const auto& record = primitives.primitiveRecords[denseIndex];
-			lookup.denseIndexByHandle[record.handle] = denseIndex;
-			lookup.meshCount = std::max<uint64_t>(lookup.meshCount, record.commandOffsetEnd);
+            const auto slot = record.handle.index;
+            if (slot < count && (lookup.denseIndexBySlot[slot] == count || primitives.primitiveRecords[lookup.denseIndexBySlot[slot]].handle == record.handle))
+                lookup.denseIndexBySlot[slot] = denseIndex;
+            else
+                lookup.overflow[record.handle] = denseIndex;
+            lookup.meshCount = std::max<uint64_t>(lookup.meshCount, record.commandOffsetEnd);
 			lookup.maxHandleIndex = std::max<uint32_t>(lookup.maxHandleIndex, record.handle.index);
 			lookup.hasAnyHandle = true;
 		}
@@ -302,20 +308,38 @@ namespace
 			handles.push_back(handle);
 	}
 
+	// Dithered LOD transitions pack the incoming level and the 0..255 coverage
+	// into one word so the render side can drive the shader mask without extra
+	// per-primitive allocations.
+	uint32_t PackLODCrossFadeState(
+		const uint32_t fromLOD,
+		const uint32_t toLOD,
+		const float progress)
+	{
+		const uint32_t coverage = static_cast<uint32_t>(
+			std::clamp(progress, 0.0f, 1.0f) * 255.0f + 0.5f);
+		return 1u |
+			((fromLOD & 0x7u) << 1u) |
+			((toLOD & 0x7u) << 4u) |
+			((coverage & 0xFFu) << 8u);
+	}
+
 	std::optional<size_t> FindDenseIndex(
 		const SnapshotLookup& lookup,
 		const ScenePrimitiveSnapshot& primitives,
 		const ScenePrimitiveHandle handle)
 	{
-		const auto found = lookup.denseIndexByHandle.find(handle);
-		if (found == lookup.denseIndexByHandle.end())
-			return std::nullopt;
-		if (found->second >= primitives.primitiveRecords.size())
-			return std::nullopt;
-		if (primitives.primitiveRecords[found->second].handle != handle)
-			return std::nullopt;
-		return found->second;
-	}
+        if (handle.index < lookup.denseIndexBySlot.size())
+        {
+            const auto denseIndex = lookup.denseIndexBySlot[handle.index];
+            if (denseIndex < primitives.primitiveRecords.size() && primitives.primitiveRecords[denseIndex].handle == handle)
+                return denseIndex;
+        }
+        const auto found = lookup.overflow.find(handle);
+        if (found == lookup.overflow.end())
+            return std::nullopt;
+        return found->second;
+    }
 
 	bool IsHandleVisible(
 		const SceneVisibilityPipelineResult& result,
@@ -337,8 +361,8 @@ namespace
 		const CullReason reason)
 	{
 		const auto denseIndex = FindDenseIndex(lookup, primitives, handle);
-		if (!denseIndex.has_value() || !IsHandleVisible(result, lookup, primitives, handle))
-			return;
+        if (!denseIndex.has_value() || !IsBitSet(result.primitiveBits, handle.index))
+            return;
 
 		const auto& record = primitives.primitiveRecords[*denseIndex];
 		ClearBit(result.primitiveBits, record.handle.index);
@@ -362,8 +386,8 @@ namespace
 		const bool forceRepresentationProxy = false)
 	{
 		const auto denseIndex = FindDenseIndex(lookup, primitives, handle);
-		if (!denseIndex.has_value() || IsHandleVisible(result, lookup, primitives, handle))
-			return;
+        if (!denseIndex.has_value() || IsBitSet(result.primitiveBits, handle.index))
+            return;
 
 		const auto& record = primitives.primitiveRecords[*denseIndex];
 		const auto reason = forceRepresentationProxy
@@ -408,20 +432,35 @@ namespace
 			return;
 
 		result.selectedLOD.assign(primitives.primitiveRecords.size(), ~0u);
+		result.lodCrossFadeState.assign(primitives.primitiveRecords.size(), 0u);
 		SceneLODViewInput input;
 		input.cameraPosition = options.cameraPosition;
 		input.lodBias = options.lodBias;
 		input.verticalFovRadians = options.verticalFovRadians;
 
-		for (const auto& group : *representation.lodGroups)
+		// Bind the streaming residency snapshot so a level whose mesh has not been
+		// uploaded yet falls back to a resident one instead of drawing nothing.
+		LODResidencyProbe residencyProbe;
+		if (representation.residency != nullptr)
 		{
-			bool hasVisibleMember = false;
-			for (const auto& level : group.levels)
+			residencyProbe.context = representation.residency;
+			residencyProbe.isResident = [](const void* context, const ScenePrimitiveHandle& handle)
 			{
-				for (const auto& handle : level.primitiveHandles)
-					hasVisibleMember |= IsHandleVisible(result, lookup, primitives, handle);
-			}
-			if (!hasVisibleMember)
+				const auto& snapshot = *static_cast<const RepresentationResidencySnapshot*>(context);
+				return snapshot.IsReady(handle) || snapshot.HasFallback(handle);
+			};
+		}
+
+        LODSelectionResult selection;
+        for (const auto& group : *representation.lodGroups)
+		{
+            const auto visible = [&](const ScenePrimitiveHandle& handle)
+            {
+                return IsHandleVisible(result, lookup, primitives, handle);
+            };
+            const bool hasVisibleMember = std::any_of(group.levels.begin(), group.levels.end(), [&](const auto& level)
+                                                      { return std::any_of(level.primitiveHandles.begin(), level.primitiveHandles.end(), visible); });
+            if (!hasVisibleMember)
 				continue;
 
 			LODSelectionHistory* history = nullptr;
@@ -430,26 +469,45 @@ namespace
 			{
 				history = &(*representation.lodSelectionHistory)[group.groupHandle.index];
 			}
-			const auto selection = SceneLODSystem::Select(input, group, history);
+            SceneLODSystem::SelectLevel(input, group, history, residencyProbe, selection);
+            const auto transitionTo = [&](const uint32_t denseIndex)
+			{
+				if (selection.isCrossFading && denseIndex < result.lodCrossFadeState.size())
+				{
+					result.lodCrossFadeState[denseIndex] = PackLODCrossFadeState(
+						selection.transitionFromLOD,
+						selection.transitionToLOD,
+						selection.transitionProgress);
+				}
+			};
 			if (group.selectsMeshLOD)
 			{
-				for (const auto handle : selection.activePrimitiveHandles)
-				{
+                for (const auto& handle : group.levels[selection.selectedLOD].primitiveHandles)
+                {
 					const auto denseIndex = FindDenseIndex(lookup, primitives, handle);
 					if (denseIndex.has_value())
+					{
 						result.selectedLOD[*denseIndex] = selection.selectedLOD;
+						transitionTo(*denseIndex);
+					}
 				}
 				continue;
 			}
+			// Resolve each handle once. The previous loop performed a hash lookup per
+			// level per handle every frame, which duplicated work for multi-level groups.
+			const bool hasSelection = selection.selectedLOD < group.levels.size();
 			for (size_t levelIndex = 0u; levelIndex < group.levels.size(); ++levelIndex)
 			{
 				const auto& level = group.levels[levelIndex];
+				const bool levelSelected = hasSelection && levelIndex == selection.selectedLOD;
 				for (const auto& handle : level.primitiveHandles)
 				{
 					const auto denseIndex = FindDenseIndex(lookup, primitives, handle);
-					if (denseIndex.has_value())
-						result.selectedLOD[*denseIndex] = selection.selectedLOD;
-					if (levelIndex == selection.selectedLOD)
+					if (!denseIndex.has_value())
+						continue;
+					result.selectedLOD[*denseIndex] = selection.selectedLOD;
+					transitionTo(*denseIndex);
+					if (levelSelected)
 						AddVisibleHandle(result, lookup, primitives, options, handle);
 					else
 						RemoveVisibleHandle(result, lookup, primitives, handle, CullReason::LODInactive);
@@ -493,10 +551,9 @@ namespace
 
 		for (const auto& cluster : *representation.hlodClusters)
 		{
-			bool hasVisibleChild = false;
-			for (const auto& child : cluster.childPrimitives)
-				hasVisibleChild |= IsHandleVisible(result, lookup, primitives, child);
-			if (!hasVisibleChild)
+            const bool hasVisibleChild = std::any_of(cluster.childPrimitives.begin(), cluster.childPrimitives.end(), [&](const auto& child)
+                                                     { return IsHandleVisible(result, lookup, primitives, child); });
+            if (!hasVisibleChild)
 				continue;
 
 			const auto selection = SceneHLODSystem::SelectCluster(input, cluster, *representation.residency);
@@ -686,14 +743,14 @@ namespace
 				NLS_LOG_WARNING(std::string("[Visibility] parallel scan fell back to serial: ") + reason);
 			}
 		};
-		if (primitives.primitiveRecords.empty() || !NLS::Base::Jobs::IsJobSystemInitialized())
+		if (primitives.primitiveRecords.empty() || !NLS::Base::IsJobSystemInitialized())
 		{
 			reportSerialFallback("job system not initialized or no primitives");
 			return EvaluateFullScanSerial(options, primitives, lookup);
 		}
 
 		const auto primitivesPerTask = std::max<size_t>(1u, options.parallelVisibilityPrimitivesPerTask);
-		const auto hardwareThreads = std::max<uint32_t>(1u, NLS::Base::Jobs::GetJobWorkerCount() + 1u);
+		const auto hardwareThreads = std::max<uint32_t>(1u, NLS::Base::GetJobWorkerCount() + 1u);
 		const auto desiredTaskCount =
 			(primitives.primitiveRecords.size() + primitivesPerTask - 1u) /
 			primitivesPerTask;
@@ -715,7 +772,7 @@ namespace
 		for (auto& completed : rangeCompleted)
 			completed.store(false, std::memory_order_relaxed);
 
-		struct VisibilityRangeJob final : public NLS::Base::Jobs::IJobParallelFor
+		struct VisibilityRangeJob final : public NLS::Base::IJobParallelFor
 		{
 			const SceneVisibilityPipelineOptions* options = nullptr;
 			const ScenePrimitiveSnapshot* primitives = nullptr;
@@ -749,10 +806,10 @@ namespace
 		job.rangeBaseSize = rangeBaseSize;
 		job.largerRangeCount = largerRangeCount;
 
-		NLS::Base::Jobs::JobParallelForScheduleOptions scheduleOptions;
+		NLS::Base::JobParallelForScheduleOptions scheduleOptions;
 		scheduleOptions.batchSize = 1u;
 		scheduleOptions.debugName = "SceneVisibilityPipeline::Evaluate";
-		auto handle = NLS::Base::Jobs::ScheduleParallelFor(
+		auto handle = NLS::Base::ScheduleParallelFor(
 			job,
 			static_cast<uint32_t>(taskCount),
 			scheduleOptions);
@@ -762,7 +819,7 @@ namespace
 			return EvaluateFullScanSerial(options, primitives, lookup);
 		}
 
-		NLS::Base::Jobs::Complete(handle);
+		NLS::Base::Complete(handle);
 		for (const auto& completed : rangeCompleted)
 		{
 			if (!completed.load(std::memory_order_acquire))
@@ -920,16 +977,13 @@ namespace
 
 		for (const auto& handle : candidates.candidatePrimitiveHandles)
 		{
-			const auto found = lookup.denseIndexByHandle.find(handle);
-			if (found == lookup.denseIndexByHandle.end())
-				continue;
+            const auto resolved = FindDenseIndex(lookup, primitives, handle);
+            if (!resolved)
+                continue;
+            const auto denseIndex = *resolved;
+            const auto& record = primitives.primitiveRecords[denseIndex];
 
-			const auto denseIndex = found->second;
-			const auto& record = primitives.primitiveRecords[denseIndex];
-			if (record.handle != handle)
-				continue;
-
-			++result.visibilityTestedPrimitiveCount;
+            ++result.visibilityTestedPrimitiveCount;
 			const auto reason = RevalidateCandidate(record, options);
 			result.cullReasons[denseIndex] = reason;
 			if (reason != CullReason::Visible)

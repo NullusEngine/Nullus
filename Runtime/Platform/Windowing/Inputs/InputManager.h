@@ -8,7 +8,7 @@
 #include "Windowing/Inputs/EMouseButtonState.h"
 #include "PlatformInputBackend.h"
 
-namespace NLS::Windowing::Inputs
+namespace NLS::Windowing
 {
 class NLS_PLATFORM_API InputManager
 {
@@ -34,7 +34,25 @@ public:
     Maths::Vector2 GetWheelMovement() const { return GetMouseWheel(); }
     Maths::Vector2 PollInfiniteCursorWrap();
     bool HasFocusedWindow() const;
+
+    /**
+    * Whether the mouse cursor is currently inside the window's client area.
+    *
+    * Win32 stops delivering WM_MOUSEMOVE once the pointer leaves, so a caller that derives hover
+    * from pointer movement alone keeps treating its last position as live and never clears hover
+    * while the pointer is over another window. This is the fact that ends that: the backend arms
+    * TrackMouseEvent on entry and clears it on WM_MOUSELEAVE, the pair The reference uses
+    * (PlatformDependent/Win/Input/Input.cpp:336-343, :348-351).
+    */
+    [[nodiscard]] bool IsPointerInsideWindow() const;
     bool SetPointerCapture(bool capture, const void* owner) { return m_backend->SetPointerCapture(capture, owner); }
+    bool SetPointerCapture(
+        bool capture,
+        const void* owner,
+        PlatformInputBackend::CursorWrapPolicy wrap)
+    {
+        return m_backend->SetPointerCapture(capture, owner, wrap);
+    }
     Input::GamepadState GetGamepadState(size_t slot = 0) const;
     const std::string& GetTextInput() const;
     const std::unordered_map<EKey, EKeyState>& GetKeyEvents() const;

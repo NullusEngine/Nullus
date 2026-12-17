@@ -1,4 +1,5 @@
 #include "Rendering/Assets/ShaderArtifact.h"
+#include "Assets/ArtifactReader.h"
 #include "Assets/ContentSource.h"
 
 #include <algorithm>
@@ -15,10 +16,10 @@
 #include <spirv_glsl.hpp>
 
 #include "Assets/ArtifactManifest.h"
-#include "Assets/NativeArtifactContainer.h"
+#include "Assets/SerializedFile.h"
 #include "Rendering/ShaderCompiler/ShaderCompiler.h"
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
 namespace
 {
@@ -92,323 +93,323 @@ std::string UnescapeValue(const std::string& value)
     return unescaped;
 }
 
-const char* ToString(const ShaderCompiler::ShaderStage stage)
+const char* ToString(const ShaderCompilationStage stage)
 {
     switch (stage)
     {
-    case ShaderCompiler::ShaderStage::Vertex: return "Vertex";
-    case ShaderCompiler::ShaderStage::Pixel: return "Pixel";
-    case ShaderCompiler::ShaderStage::Compute: return "Compute";
+    case ShaderCompilationStage::Vertex: return "Vertex";
+    case ShaderCompilationStage::Pixel: return "Pixel";
+    case ShaderCompilationStage::Compute: return "Compute";
     default: return "Vertex";
     }
 }
 
-std::optional<ShaderCompiler::ShaderStage> ParseStage(const std::string& value)
+std::optional<ShaderCompilationStage> ParseStage(const std::string& value)
 {
     const auto lowered = ToLower(value);
     if (lowered == "vertex" || lowered == "vs")
-        return ShaderCompiler::ShaderStage::Vertex;
+        return ShaderCompilationStage::Vertex;
     if (lowered == "pixel" || lowered == "fragment" || lowered == "ps")
-        return ShaderCompiler::ShaderStage::Pixel;
+        return ShaderCompilationStage::Pixel;
     if (lowered == "compute" || lowered == "cs")
-        return ShaderCompiler::ShaderStage::Compute;
+        return ShaderCompilationStage::Compute;
     return std::nullopt;
 }
 
-const char* ToString(const ShaderCompiler::ShaderTargetPlatform target)
+const char* ToString(const ShaderTargetPlatform target)
 {
     switch (target)
     {
-    case ShaderCompiler::ShaderTargetPlatform::DXIL: return "DXIL";
-    case ShaderCompiler::ShaderTargetPlatform::SPIRV: return "SPIRV";
-    case ShaderCompiler::ShaderTargetPlatform::GLSL: return "GLSL";
-    case ShaderCompiler::ShaderTargetPlatform::Unknown:
+    case ShaderTargetPlatform::DXIL: return "DXIL";
+    case ShaderTargetPlatform::SPIRV: return "SPIRV";
+    case ShaderTargetPlatform::GLSL: return "GLSL";
+    case ShaderTargetPlatform::Unknown:
     default: return "Unknown";
     }
 }
 
-std::optional<ShaderCompiler::ShaderTargetPlatform> ParseTarget(const std::string& value)
+std::optional<ShaderTargetPlatform> ParseTarget(const std::string& value)
 {
     const auto lowered = ToLower(value);
     if (lowered == "dxil")
-        return ShaderCompiler::ShaderTargetPlatform::DXIL;
+        return ShaderTargetPlatform::DXIL;
     if (lowered == "spirv" || lowered == "spir-v")
-        return ShaderCompiler::ShaderTargetPlatform::SPIRV;
+        return ShaderTargetPlatform::SPIRV;
     if (lowered == "glsl")
-        return ShaderCompiler::ShaderTargetPlatform::GLSL;
+        return ShaderTargetPlatform::GLSL;
     if (lowered == "unknown")
-        return ShaderCompiler::ShaderTargetPlatform::Unknown;
+        return ShaderTargetPlatform::Unknown;
     return std::nullopt;
 }
 
-uint32_t ToStageMaskValue(const ShaderCompiler::ShaderStage stage)
+uint32_t ToStageMaskValue(const ShaderCompilationStage stage)
 {
     switch (stage)
     {
-    case ShaderCompiler::ShaderStage::Vertex:
-        return static_cast<uint32_t>(RHI::ShaderStageMask::Vertex);
-    case ShaderCompiler::ShaderStage::Compute:
-        return static_cast<uint32_t>(RHI::ShaderStageMask::Compute);
-    case ShaderCompiler::ShaderStage::Pixel:
+    case ShaderCompilationStage::Vertex:
+        return static_cast<uint32_t>(ShaderStageMask::Vertex);
+    case ShaderCompilationStage::Compute:
+        return static_cast<uint32_t>(ShaderStageMask::Compute);
+    case ShaderCompilationStage::Pixel:
     default:
-        return static_cast<uint32_t>(RHI::ShaderStageMask::Fragment);
+        return static_cast<uint32_t>(ShaderStageMask::Fragment);
     }
 }
 
-std::optional<ShaderLab::ShaderLabCullMode> ParseShaderLabCullMode(const std::string& value)
+std::optional<ShaderLabCullMode> ParseShaderLabCullMode(const std::string& value)
 {
     const auto lowered = ToLower(value);
     if (lowered == "off")
-        return ShaderLab::ShaderLabCullMode::Off;
+        return ShaderLabCullMode::Off;
     if (lowered == "front")
-        return ShaderLab::ShaderLabCullMode::Front;
+        return ShaderLabCullMode::Front;
     if (lowered == "back")
-        return ShaderLab::ShaderLabCullMode::Back;
+        return ShaderLabCullMode::Back;
     return std::nullopt;
 }
 
-const char* ToString(const Settings::EComparaisonAlgorithm compare)
+const char* ToString(const EComparaisonAlgorithm compare)
 {
     switch (compare)
     {
-    case Settings::EComparaisonAlgorithm::NEVER: return "Never";
-    case Settings::EComparaisonAlgorithm::LESS: return "Less";
-    case Settings::EComparaisonAlgorithm::EQUAL: return "Equal";
-    case Settings::EComparaisonAlgorithm::LESS_EQUAL: return "LessEqual";
-    case Settings::EComparaisonAlgorithm::GREATER: return "Greater";
-    case Settings::EComparaisonAlgorithm::NOTEQUAL: return "NotEqual";
-    case Settings::EComparaisonAlgorithm::GREATER_EQUAL: return "GreaterEqual";
-    case Settings::EComparaisonAlgorithm::ALWAYS: return "Always";
+    case EComparaisonAlgorithm::NEVER: return "Never";
+    case EComparaisonAlgorithm::LESS: return "Less";
+    case EComparaisonAlgorithm::EQUAL: return "Equal";
+    case EComparaisonAlgorithm::LESS_EQUAL: return "LessEqual";
+    case EComparaisonAlgorithm::GREATER: return "Greater";
+    case EComparaisonAlgorithm::NOTEQUAL: return "NotEqual";
+    case EComparaisonAlgorithm::GREATER_EQUAL: return "GreaterEqual";
+    case EComparaisonAlgorithm::ALWAYS: return "Always";
     default: return "Less";
     }
 }
 
-std::optional<Settings::EComparaisonAlgorithm> ParseCompareOp(const std::string& value)
+std::optional<EComparaisonAlgorithm> ParseCompareOp(const std::string& value)
 {
     const auto lowered = ToLower(value);
     if (lowered == "never")
-        return Settings::EComparaisonAlgorithm::NEVER;
+        return EComparaisonAlgorithm::NEVER;
     if (lowered == "less")
-        return Settings::EComparaisonAlgorithm::LESS;
+        return EComparaisonAlgorithm::LESS;
     if (lowered == "equal")
-        return Settings::EComparaisonAlgorithm::EQUAL;
+        return EComparaisonAlgorithm::EQUAL;
     if (lowered == "lessequal" || lowered == "less-equal")
-        return Settings::EComparaisonAlgorithm::LESS_EQUAL;
+        return EComparaisonAlgorithm::LESS_EQUAL;
     if (lowered == "greater")
-        return Settings::EComparaisonAlgorithm::GREATER;
+        return EComparaisonAlgorithm::GREATER;
     if (lowered == "notequal" || lowered == "not-equal")
-        return Settings::EComparaisonAlgorithm::NOTEQUAL;
+        return EComparaisonAlgorithm::NOTEQUAL;
     if (lowered == "greaterequal" || lowered == "greater-equal")
-        return Settings::EComparaisonAlgorithm::GREATER_EQUAL;
+        return EComparaisonAlgorithm::GREATER_EQUAL;
     if (lowered == "always")
-        return Settings::EComparaisonAlgorithm::ALWAYS;
+        return EComparaisonAlgorithm::ALWAYS;
     return std::nullopt;
 }
 
-const char* ToString(const RHI::RHIBlendFactor factor)
+const char* ToString(const RHIBlendFactor factor)
 {
     switch (factor)
     {
-    case RHI::RHIBlendFactor::Zero: return "Zero";
-    case RHI::RHIBlendFactor::One: return "One";
-    case RHI::RHIBlendFactor::SrcColor: return "SrcColor";
-    case RHI::RHIBlendFactor::InvSrcColor: return "InvSrcColor";
-    case RHI::RHIBlendFactor::SrcAlpha: return "SrcAlpha";
-    case RHI::RHIBlendFactor::InvSrcAlpha: return "InvSrcAlpha";
-    case RHI::RHIBlendFactor::DstAlpha: return "DstAlpha";
-    case RHI::RHIBlendFactor::InvDstAlpha: return "InvDstAlpha";
-    case RHI::RHIBlendFactor::DstColor: return "DstColor";
-    case RHI::RHIBlendFactor::InvDstColor: return "InvDstColor";
+    case RHIBlendFactor::Zero: return "Zero";
+    case RHIBlendFactor::One: return "One";
+    case RHIBlendFactor::SrcColor: return "SrcColor";
+    case RHIBlendFactor::InvSrcColor: return "InvSrcColor";
+    case RHIBlendFactor::SrcAlpha: return "SrcAlpha";
+    case RHIBlendFactor::InvSrcAlpha: return "InvSrcAlpha";
+    case RHIBlendFactor::DstAlpha: return "DstAlpha";
+    case RHIBlendFactor::InvDstAlpha: return "InvDstAlpha";
+    case RHIBlendFactor::DstColor: return "DstColor";
+    case RHIBlendFactor::InvDstColor: return "InvDstColor";
     default: return "One";
     }
 }
 
-std::optional<RHI::RHIBlendFactor> ParseBlendFactor(const std::string& value)
+std::optional<RHIBlendFactor> ParseBlendFactor(const std::string& value)
 {
     const auto lowered = ToLower(value);
     if (lowered == "zero")
-        return RHI::RHIBlendFactor::Zero;
+        return RHIBlendFactor::Zero;
     if (lowered == "one")
-        return RHI::RHIBlendFactor::One;
+        return RHIBlendFactor::One;
     if (lowered == "srccolor" || lowered == "src-color")
-        return RHI::RHIBlendFactor::SrcColor;
+        return RHIBlendFactor::SrcColor;
     if (lowered == "invsrccolor" || lowered == "inv-src-color")
-        return RHI::RHIBlendFactor::InvSrcColor;
+        return RHIBlendFactor::InvSrcColor;
     if (lowered == "srcalpha" || lowered == "src-alpha")
-        return RHI::RHIBlendFactor::SrcAlpha;
+        return RHIBlendFactor::SrcAlpha;
     if (lowered == "invsrcalpha" || lowered == "inv-src-alpha")
-        return RHI::RHIBlendFactor::InvSrcAlpha;
+        return RHIBlendFactor::InvSrcAlpha;
     if (lowered == "dstalpha" || lowered == "dst-alpha")
-        return RHI::RHIBlendFactor::DstAlpha;
+        return RHIBlendFactor::DstAlpha;
     if (lowered == "invdstalpha" || lowered == "inv-dst-alpha")
-        return RHI::RHIBlendFactor::InvDstAlpha;
+        return RHIBlendFactor::InvDstAlpha;
     if (lowered == "dstcolor" || lowered == "dst-color")
-        return RHI::RHIBlendFactor::DstColor;
+        return RHIBlendFactor::DstColor;
     if (lowered == "invdstcolor" || lowered == "inv-dst-color")
-        return RHI::RHIBlendFactor::InvDstColor;
+        return RHIBlendFactor::InvDstColor;
     return std::nullopt;
 }
 
-const char* ToString(const RHI::RHIBlendOp op)
+const char* ToString(const RHIBlendOp op)
 {
     switch (op)
     {
-    case RHI::RHIBlendOp::Add: return "Add";
-    case RHI::RHIBlendOp::Subtract: return "Subtract";
-    case RHI::RHIBlendOp::ReverseSubtract: return "ReverseSubtract";
-    case RHI::RHIBlendOp::Min: return "Min";
-    case RHI::RHIBlendOp::Max: return "Max";
+    case RHIBlendOp::Add: return "Add";
+    case RHIBlendOp::Subtract: return "Subtract";
+    case RHIBlendOp::ReverseSubtract: return "ReverseSubtract";
+    case RHIBlendOp::Min: return "Min";
+    case RHIBlendOp::Max: return "Max";
     default: return "Add";
     }
 }
 
-std::optional<RHI::RHIBlendOp> ParseBlendOp(const std::string& value)
+std::optional<RHIBlendOp> ParseBlendOp(const std::string& value)
 {
     const auto lowered = ToLower(value);
     if (lowered == "add")
-        return RHI::RHIBlendOp::Add;
+        return RHIBlendOp::Add;
     if (lowered == "subtract")
-        return RHI::RHIBlendOp::Subtract;
+        return RHIBlendOp::Subtract;
     if (lowered == "reversesubtract" || lowered == "reverse-subtract")
-        return RHI::RHIBlendOp::ReverseSubtract;
+        return RHIBlendOp::ReverseSubtract;
     if (lowered == "min")
-        return RHI::RHIBlendOp::Min;
+        return RHIBlendOp::Min;
     if (lowered == "max")
-        return RHI::RHIBlendOp::Max;
+        return RHIBlendOp::Max;
     return std::nullopt;
 }
 
-const char* ToString(const RHI::RHIColorWriteMask mask)
+const char* ToString(const RHIColorWriteMask mask)
 {
     switch (mask)
     {
-    case RHI::RHIColorWriteMask::None: return "None";
-    case RHI::RHIColorWriteMask::Red: return "Red";
-    case RHI::RHIColorWriteMask::Green: return "Green";
-    case RHI::RHIColorWriteMask::Blue: return "Blue";
-    case RHI::RHIColorWriteMask::Alpha: return "Alpha";
-    case RHI::RHIColorWriteMask::All: return "All";
+    case RHIColorWriteMask::None: return "None";
+    case RHIColorWriteMask::Red: return "Red";
+    case RHIColorWriteMask::Green: return "Green";
+    case RHIColorWriteMask::Blue: return "Blue";
+    case RHIColorWriteMask::Alpha: return "Alpha";
+    case RHIColorWriteMask::All: return "All";
     default: return "All";
     }
 }
 
-std::optional<RHI::RHIColorWriteMask> ParseColorWriteMask(const std::string& value)
+std::optional<RHIColorWriteMask> ParseColorWriteMask(const std::string& value)
 {
     const auto lowered = ToLower(value);
     if (lowered == "none")
-        return RHI::RHIColorWriteMask::None;
+        return RHIColorWriteMask::None;
     if (lowered == "red")
-        return RHI::RHIColorWriteMask::Red;
+        return RHIColorWriteMask::Red;
     if (lowered == "green")
-        return RHI::RHIColorWriteMask::Green;
+        return RHIColorWriteMask::Green;
     if (lowered == "blue")
-        return RHI::RHIColorWriteMask::Blue;
+        return RHIColorWriteMask::Blue;
     if (lowered == "alpha")
-        return RHI::RHIColorWriteMask::Alpha;
+        return RHIColorWriteMask::Alpha;
     if (lowered == "all")
-        return RHI::RHIColorWriteMask::All;
+        return RHIColorWriteMask::All;
     return std::nullopt;
 }
 
-const char* ToString(const ShaderCompiler::ShaderCompilationStatus status)
+const char* ToString(const ShaderCompilationStatus status)
 {
     switch (status)
     {
-    case ShaderCompiler::ShaderCompilationStatus::Succeeded: return "Succeeded";
-    case ShaderCompiler::ShaderCompilationStatus::Failed: return "Failed";
-    case ShaderCompiler::ShaderCompilationStatus::NotCompiled:
+    case ShaderCompilationStatus::Succeeded: return "Succeeded";
+    case ShaderCompilationStatus::Failed: return "Failed";
+    case ShaderCompilationStatus::NotCompiled:
     default: return "NotCompiled";
     }
 }
 
-std::optional<ShaderCompiler::ShaderCompilationStatus> ParseStatus(const std::string& value)
+std::optional<ShaderCompilationStatus> ParseStatus(const std::string& value)
 {
     const auto lowered = ToLower(value);
     if (lowered == "succeeded" || lowered == "success")
-        return ShaderCompiler::ShaderCompilationStatus::Succeeded;
+        return ShaderCompilationStatus::Succeeded;
     if (lowered == "failed" || lowered == "failure")
-        return ShaderCompiler::ShaderCompilationStatus::Failed;
+        return ShaderCompilationStatus::Failed;
     if (lowered == "notcompiled" || lowered == "not-compiled")
-        return ShaderCompiler::ShaderCompilationStatus::NotCompiled;
+        return ShaderCompilationStatus::NotCompiled;
     return std::nullopt;
 }
 
-const char* ToString(const Resources::ShaderResourceKind kind)
+const char* ToString(const ShaderResourceKind kind)
 {
     switch (kind)
     {
-    case Resources::ShaderResourceKind::Value: return "Value";
-    case Resources::ShaderResourceKind::SampledTexture: return "SampledTexture";
-    case Resources::ShaderResourceKind::Sampler: return "Sampler";
-    case Resources::ShaderResourceKind::UniformBuffer: return "UniformBuffer";
-    case Resources::ShaderResourceKind::StructuredBuffer: return "StructuredBuffer";
-    case Resources::ShaderResourceKind::StorageBuffer: return "StorageBuffer";
-    case Resources::ShaderResourceKind::StorageTexture: return "StorageTexture";
+    case ShaderResourceKind::Value: return "Value";
+    case ShaderResourceKind::SampledTexture: return "SampledTexture";
+    case ShaderResourceKind::Sampler: return "Sampler";
+    case ShaderResourceKind::UniformBuffer: return "UniformBuffer";
+    case ShaderResourceKind::StructuredBuffer: return "StructuredBuffer";
+    case ShaderResourceKind::StorageBuffer: return "StorageBuffer";
+    case ShaderResourceKind::StorageTexture: return "StorageTexture";
     default: return "Value";
     }
 }
 
-std::optional<Resources::ShaderResourceKind> ParseResourceKind(const std::string& value)
+std::optional<ShaderResourceKind> ParseResourceKind(const std::string& value)
 {
     const auto lowered = ToLower(value);
     if (lowered == "value")
-        return Resources::ShaderResourceKind::Value;
+        return ShaderResourceKind::Value;
     if (lowered == "sampledtexture" || lowered == "sampled-texture")
-        return Resources::ShaderResourceKind::SampledTexture;
+        return ShaderResourceKind::SampledTexture;
     if (lowered == "sampler")
-        return Resources::ShaderResourceKind::Sampler;
+        return ShaderResourceKind::Sampler;
     if (lowered == "uniformbuffer" || lowered == "uniform-buffer")
-        return Resources::ShaderResourceKind::UniformBuffer;
+        return ShaderResourceKind::UniformBuffer;
     if (lowered == "structuredbuffer" || lowered == "structured-buffer")
-        return Resources::ShaderResourceKind::StructuredBuffer;
+        return ShaderResourceKind::StructuredBuffer;
     if (lowered == "storagebuffer" || lowered == "storage-buffer")
-        return Resources::ShaderResourceKind::StorageBuffer;
+        return ShaderResourceKind::StorageBuffer;
     if (lowered == "storagetexture" || lowered == "storage-texture")
-        return Resources::ShaderResourceKind::StorageTexture;
+        return ShaderResourceKind::StorageTexture;
     return std::nullopt;
 }
 
-const char* ToString(const Resources::UniformType type)
+const char* ToString(const UniformType type)
 {
     switch (type)
     {
-    case Resources::UniformType::UNIFORM_BOOL: return "bool";
-    case Resources::UniformType::UNIFORM_INT: return "int";
-    case Resources::UniformType::UNIFORM_FLOAT: return "float";
-    case Resources::UniformType::UNIFORM_FLOAT_VEC2: return "vec2";
-    case Resources::UniformType::UNIFORM_FLOAT_VEC3: return "vec3";
-    case Resources::UniformType::UNIFORM_FLOAT_VEC4: return "vec4";
-    case Resources::UniformType::UNIFORM_FLOAT_MAT4: return "mat4";
-    case Resources::UniformType::UNIFORM_DOUBLE_MAT4: return "dmat4";
-    case Resources::UniformType::UNIFORM_SAMPLER_2D: return "sampler2D";
-    case Resources::UniformType::UNIFORM_SAMPLER_CUBE: return "samplerCube";
+    case UniformType::UNIFORM_BOOL: return "bool";
+    case UniformType::UNIFORM_INT: return "int";
+    case UniformType::UNIFORM_FLOAT: return "float";
+    case UniformType::UNIFORM_FLOAT_VEC2: return "vec2";
+    case UniformType::UNIFORM_FLOAT_VEC3: return "vec3";
+    case UniformType::UNIFORM_FLOAT_VEC4: return "vec4";
+    case UniformType::UNIFORM_FLOAT_MAT4: return "mat4";
+    case UniformType::UNIFORM_DOUBLE_MAT4: return "dmat4";
+    case UniformType::UNIFORM_SAMPLER_2D: return "sampler2D";
+    case UniformType::UNIFORM_SAMPLER_CUBE: return "samplerCube";
     default: return "float";
     }
 }
 
-std::optional<Resources::UniformType> ParseUniformType(const std::string& value)
+std::optional<UniformType> ParseUniformType(const std::string& value)
 {
     const auto lowered = ToLower(value);
     if (lowered == "bool")
-        return Resources::UniformType::UNIFORM_BOOL;
+        return UniformType::UNIFORM_BOOL;
     if (lowered == "int")
-        return Resources::UniformType::UNIFORM_INT;
+        return UniformType::UNIFORM_INT;
     if (lowered == "float")
-        return Resources::UniformType::UNIFORM_FLOAT;
+        return UniformType::UNIFORM_FLOAT;
     if (lowered == "vec2" || lowered == "float2")
-        return Resources::UniformType::UNIFORM_FLOAT_VEC2;
+        return UniformType::UNIFORM_FLOAT_VEC2;
     if (lowered == "vec3" || lowered == "float3")
-        return Resources::UniformType::UNIFORM_FLOAT_VEC3;
+        return UniformType::UNIFORM_FLOAT_VEC3;
     if (lowered == "vec4" || lowered == "float4")
-        return Resources::UniformType::UNIFORM_FLOAT_VEC4;
+        return UniformType::UNIFORM_FLOAT_VEC4;
     if (lowered == "mat4" || lowered == "float4x4")
-        return Resources::UniformType::UNIFORM_FLOAT_MAT4;
+        return UniformType::UNIFORM_FLOAT_MAT4;
     if (lowered == "dmat4" || lowered == "double4x4")
-        return Resources::UniformType::UNIFORM_DOUBLE_MAT4;
+        return UniformType::UNIFORM_DOUBLE_MAT4;
     if (lowered == "sampler2d" || lowered == "texture2d")
-        return Resources::UniformType::UNIFORM_SAMPLER_2D;
+        return UniformType::UNIFORM_SAMPLER_2D;
     if (lowered == "samplercube" || lowered == "texturecube")
-        return Resources::UniformType::UNIFORM_SAMPLER_CUBE;
+        return UniformType::UNIFORM_SAMPLER_CUBE;
     return std::nullopt;
 }
 
@@ -505,18 +506,18 @@ uint32_t GetOpenGLUniformBufferBindingPoint(uint32_t bindingSpace, uint32_t bind
     return 8u + bindingSpace * 4u + bindingIndex;
 }
 
-std::filesystem::path GetGlslArtifactPath(const std::string& spirvArtifactPath, ShaderCompiler::ShaderStage stage)
+std::filesystem::path GetGlslArtifactPath(const std::string& spirvArtifactPath, ShaderCompilationStage stage)
 {
     auto path = std::filesystem::path(spirvArtifactPath);
     switch (stage)
     {
-    case ShaderCompiler::ShaderStage::Vertex:
+    case ShaderCompilationStage::Vertex:
         path.replace_extension(".vert.glsl");
         break;
-    case ShaderCompiler::ShaderStage::Compute:
+    case ShaderCompilationStage::Compute:
         path.replace_extension(".comp.glsl");
         break;
-    case ShaderCompiler::ShaderStage::Pixel:
+    case ShaderCompilationStage::Pixel:
     default:
         path.replace_extension(".frag.glsl");
         break;
@@ -524,7 +525,7 @@ std::filesystem::path GetGlslArtifactPath(const std::string& spirvArtifactPath, 
     return path;
 }
 
-std::string CrossCompileSpirvToGlsl(const ShaderCompiler::ShaderCompilationOutput& spirvOutput)
+std::string CrossCompileSpirvToGlsl(const ShaderCompilationOutput& spirvOutput)
 {
     const auto spirv = ToSpirvWords(spirvOutput.bytecode);
     if (spirv.empty())
@@ -622,7 +623,7 @@ void AppendLine(std::string& text, const char* key, const std::string& value)
     text += '\n';
 }
 
-void SerializeReflection(std::string& text, const Resources::ShaderReflection& reflection)
+void SerializeReflection(std::string& text, const ShaderReflection& reflection)
 {
     for (const auto& buffer : reflection.constantBuffers)
     {
@@ -666,10 +667,10 @@ void SerializeReflection(std::string& text, const Resources::ShaderReflection& r
     }
 }
 
-void SerializeShaderLabPassState(std::string& text, const ShaderLab::ShaderLabPassState& state)
+void SerializeShaderLabPassState(std::string& text, const ShaderLabPassState& state)
 {
     text += "SHADERLAB_PASS_STATE_BEGIN\n";
-    AppendLine(text, "CULL", ShaderLab::ToString(state.cullMode));
+    AppendLine(text, "CULL", ToString(state.cullMode));
     AppendLine(text, "DEPTH_WRITE", state.depthWrite ? "true" : "false");
     AppendLine(text, "DEPTH_COMPARE", ToString(state.depthCompare));
     AppendLine(text, "BLEND_ENABLED", state.blend.enabled ? "true" : "false");
@@ -761,7 +762,7 @@ bool ApplyStageField(ShaderArtifactStage& stage, const std::string& key, const s
     return true;
 }
 
-bool ApplyConstantBufferField(Resources::ShaderConstantBufferDesc& buffer, const std::string& key, const std::string& value)
+bool ApplyConstantBufferField(ShaderConstantBufferDesc& buffer, const std::string& key, const std::string& value)
 {
     if (key == "NAME")
         buffer.name = value;
@@ -771,15 +772,15 @@ bool ApplyConstantBufferField(Resources::ShaderConstantBufferDesc& buffer, const
         if (!parsed.has_value())
             return false;
         buffer.stage = *parsed;
-        if (buffer.stageMask == RHI::ShaderStageMask::Vertex)
-            buffer.stageMask = static_cast<RHI::ShaderStageMask>(ToStageMaskValue(buffer.stage));
+        if (buffer.stageMask == ShaderStageMask::Vertex)
+            buffer.stageMask = static_cast<ShaderStageMask>(ToStageMaskValue(buffer.stage));
     }
     else if (key == "STAGE_MASK")
     {
         const auto parsed = ParseNumber<uint32_t>(value);
         if (!parsed.has_value())
             return false;
-        buffer.stageMask = static_cast<RHI::ShaderStageMask>(*parsed);
+        buffer.stageMask = static_cast<ShaderStageMask>(*parsed);
     }
     else if (key == "SPACE")
     {
@@ -805,7 +806,7 @@ bool ApplyConstantBufferField(Resources::ShaderConstantBufferDesc& buffer, const
     return true;
 }
 
-bool ApplyConstantBufferMemberField(Resources::ShaderCBufferMemberDesc& member, const std::string& key, const std::string& value)
+bool ApplyConstantBufferMemberField(ShaderCBufferMemberDesc& member, const std::string& key, const std::string& value)
 {
     if (key == "NAME")
         member.name = value;
@@ -840,7 +841,7 @@ bool ApplyConstantBufferMemberField(Resources::ShaderCBufferMemberDesc& member, 
     return true;
 }
 
-bool ApplyPropertyField(Resources::ShaderPropertyDesc& property, const std::string& key, const std::string& value)
+bool ApplyPropertyField(ShaderPropertyDesc& property, const std::string& key, const std::string& value)
 {
     if (key == "NAME")
         property.name = value;
@@ -864,15 +865,15 @@ bool ApplyPropertyField(Resources::ShaderPropertyDesc& property, const std::stri
         if (!parsed.has_value())
             return false;
         property.stage = *parsed;
-        if (property.stageMask == RHI::ShaderStageMask::Vertex)
-            property.stageMask = static_cast<RHI::ShaderStageMask>(ToStageMaskValue(property.stage));
+        if (property.stageMask == ShaderStageMask::Vertex)
+            property.stageMask = static_cast<ShaderStageMask>(ToStageMaskValue(property.stage));
     }
     else if (key == "STAGE_MASK")
     {
         const auto parsed = ParseNumber<uint32_t>(value);
         if (!parsed.has_value())
             return false;
-        property.stageMask = static_cast<RHI::ShaderStageMask>(*parsed);
+        property.stageMask = static_cast<ShaderStageMask>(*parsed);
     }
     else if (key == "SPACE")
     {
@@ -921,14 +922,14 @@ bool ApplyPropertyField(Resources::ShaderPropertyDesc& property, const std::stri
     else if (key == "TEXTURE_DIMENSION")
     {
         const auto parsed = ParseNumber<uint32_t>(value);
-        if (!parsed || *parsed > static_cast<uint32_t>(RHI::TextureDimension::TextureCubeArray))
+        if (!parsed || *parsed > static_cast<uint32_t>(TextureDimension::TextureCubeArray))
             return false;
-        property.textureDimension = static_cast<RHI::TextureDimension>(*parsed);
+        property.textureDimension = static_cast<TextureDimension>(*parsed);
     }
     return true;
 }
 
-bool ApplyShaderLabPassStateField(ShaderLab::ShaderLabPassState& state, const std::string& key, const std::string& value)
+bool ApplyShaderLabPassStateField(ShaderLabPassState& state, const std::string& key, const std::string& value)
 {
     if (key == "CULL")
     {
@@ -967,7 +968,7 @@ bool ApplyShaderLabPassStateField(ShaderLab::ShaderLabPassState& state, const st
     return true;
 }
 
-bool ApplyBlendTargetField(RHI::RHIRenderTargetBlendStateDesc& target, const std::string& key, const std::string& value)
+bool ApplyBlendTargetField(RHIRenderTargetBlendStateDesc& target, const std::string& key, const std::string& value)
 {
     if (key == "BLEND_ENABLE")
     {
@@ -1026,14 +1027,14 @@ bool ApplyBlendTargetField(RHI::RHIRenderTargetBlendStateDesc& target, const std
 }
 }
 
-std::vector<uint8_t> SerializeShaderArtifact(const ShaderArtifact& artifact)
+std::vector<uint8_t> SerializeShaderArtifactPayload(const ShaderArtifact& artifact)
 {
     std::string text;
     text += "NULLUS_IMPORTED_SHADER_ARTIFACT=2\n";
     AppendLine(text, "SOURCE", artifact.sourcePath);
     AppendLine(text, "SUB_ASSET", artifact.subAssetKey);
     AppendLine(text, "TARGET_PLATFORM", artifact.targetPlatform);
-    AppendLine(text,"MATERIAL_INTERFACE",Resources::SerializeMaterialShaderInterface(artifact.materialInterface));
+    AppendLine(text,"MATERIAL_INTERFACE",SerializeMaterialShaderInterface(artifact.materialInterface));
     if (!artifact.dependencySnapshotId.empty()) AppendLine(text,"DEPENDENCY_SNAPSHOT",artifact.dependencySnapshotId);
     if (!artifact.shaderLabLightMode.empty())
         AppendLine(text, "SHADERLAB_LIGHT_MODE", artifact.shaderLabLightMode);
@@ -1041,7 +1042,7 @@ std::vector<uint8_t> SerializeShaderArtifact(const ShaderArtifact& artifact)
         SerializeShaderLabPassState(text, *artifact.shaderLabPassState);
     SerializeReflection(text, artifact.reflection);
     if (!artifact.parameterSchema.parameters.empty())
-        AppendLine(text, "MATERIAL_PARAMETER_SCHEMA", Resources::SerializeMaterialParameterSchema(artifact.parameterSchema));
+        AppendLine(text, "MATERIAL_PARAMETER_SCHEMA", SerializeMaterialParameterSchema(artifact.parameterSchema));
     for (const auto& variant : artifact.variantReflections)
     {
         text += "VARIANT_LAYOUT_BEGIN\n";
@@ -1073,14 +1074,21 @@ std::vector<uint8_t> SerializeShaderArtifact(const ShaderArtifact& artifact)
         text += "STAGE_END\n";
     }
 
-    std::vector<uint8_t> payload(text.begin(), text.end());
-    NLS::Core::Assets::NativeArtifactMetadata metadata;
-    metadata.artifactType = NLS::Core::Assets::ArtifactType::Shader;
+    return std::vector<uint8_t>(text.begin(), text.end());
+}
+
+std::vector<uint8_t> SerializeShaderArtifact(const ShaderArtifact& artifact)
+{
+    auto payload = SerializeShaderArtifactPayload(artifact);
+    if (payload.empty())
+        return {};
+    NLS::Core::SerializedFileMetadata metadata;
+    metadata.artifactType = NLS::Core::ArtifactType::Shader;
     metadata.schemaName = "shader";
     metadata.schemaVersion = 1u;
     metadata.subAssetKey = artifact.subAssetKey;
     metadata.targetPlatform = artifact.targetPlatform;
-    return NLS::Core::Assets::WriteNativeArtifactContainer(std::move(metadata), payload);
+    return NLS::Core::WriteSerializedFile(std::move(metadata), payload);
 }
 
 std::optional<ShaderArtifact> DeserializeShaderArtifact(std::string_view text)
@@ -1094,13 +1102,13 @@ std::optional<ShaderArtifact> DeserializeShaderArtifact(std::string_view text)
     bool inShaderLabPassState = false;
     bool inBlendTarget = false;
     bool inVariantLayout = false;
-    Resources::ShaderVariantReflection currentVariant;
+    ShaderVariantReflection currentVariant;
     ShaderArtifactStage currentStage;
-    Resources::ShaderConstantBufferDesc currentConstantBuffer;
-    Resources::ShaderCBufferMemberDesc currentConstantBufferMember;
-    Resources::ShaderPropertyDesc currentProperty;
-    ShaderLab::ShaderLabPassState currentShaderLabPassState;
-    RHI::RHIRenderTargetBlendStateDesc currentBlendTarget;
+    ShaderConstantBufferDesc currentConstantBuffer;
+    ShaderCBufferMemberDesc currentConstantBufferMember;
+    ShaderPropertyDesc currentProperty;
+    ShaderLabPassState currentShaderLabPassState;
+    RHIRenderTargetBlendStateDesc currentBlendTarget;
 
     std::stringstream stream {std::string(text)};
     std::string line;
@@ -1123,7 +1131,7 @@ std::optional<ShaderArtifact> DeserializeShaderArtifact(std::string_view text)
         if (line == "VARIANT_LAYOUT_END")
         {
             if (!inVariantLayout || inConstantBuffer || inProperty ||
-                currentVariant.targetPlatform == ShaderCompiler::ShaderTargetPlatform::Unknown)
+                currentVariant.targetPlatform == ShaderTargetPlatform::Unknown)
                 return std::nullopt;
             if (std::any_of(artifact.variantReflections.begin(), artifact.variantReflections.end(),
                 [&currentVariant](const auto& existing) { return existing.targetPlatform == currentVariant.targetPlatform &&
@@ -1331,12 +1339,12 @@ std::optional<ShaderArtifact> DeserializeShaderArtifact(std::string_view text)
         else if (key == "DEPENDENCY_SNAPSHOT")
             artifact.dependencySnapshotId = value;
         else if(key=="MATERIAL_INTERFACE")
-        {auto interface=Resources::DeserializeMaterialShaderInterface(value);if(!interface)return std::nullopt;artifact.materialInterface=std::move(*interface);}
+        {auto interface=DeserializeMaterialShaderInterface(value);if(!interface)return std::nullopt;artifact.materialInterface=std::move(*interface);}
         else if (key == "SHADERLAB_LIGHT_MODE")
             artifact.shaderLabLightMode = value;
         else if (key == "MATERIAL_PARAMETER_SCHEMA")
         {
-            auto schema = Resources::DeserializeMaterialParameterSchema(value);
+            auto schema = DeserializeMaterialParameterSchema(value);
             if (!schema) return std::nullopt;
             artifact.parameterSchema = std::move(*schema);
         }
@@ -1359,62 +1367,65 @@ std::optional<ShaderArtifact> DeserializeShaderArtifact(std::string_view text)
 
 std::optional<ShaderArtifact> DeserializeShaderArtifact(const std::vector<uint8_t>& bytes)
 {
-    const auto container = NLS::Core::Assets::ReadNativeArtifactContainer(
+    const auto container = NLS::Core::ReadSerializedFile(
         bytes,
-        NLS::Core::Assets::ArtifactType::Shader,
+        NLS::Core::ArtifactType::Shader,
         1u);
     if (!container.has_value())
         return std::nullopt;
 
-    return DeserializeShaderArtifact(std::string_view(
-        reinterpret_cast<const char*>(container->payload.data()),
-        container->payload.size()));
+    return DecodeShaderArtifact(*container);
 }
 
-std::optional<ShaderArtifact> LoadShaderArtifact(const std::filesystem::path& path)
+std::optional<ShaderArtifact> DecodeShaderArtifact(const Core::SerializedFile& artifact)
 {
-    const auto portableArtifactPath =
-        NLS::Core::Assets::TryMakePortableContentArtifactPath(path.generic_string());
-    if (!portableArtifactPath.empty() &&
-        !NLS::Core::Assets::IsRuntimeArtifactPathAuthorized(portableArtifactPath))
-    {
-        return std::nullopt;
-    }
-
-    if (NLS::Core::Assets::HasContentMounts() &&
-        NLS::Core::Assets::ContentSourceTable::Get().ResolveContentPath(path).has_value())
-    {
-        std::vector<uint8_t> bytes;
-        if (!NLS::Core::Assets::ContentSourceTable::Get().ReadAll(path, bytes, nullptr))
-            return std::nullopt;
-        return DeserializeShaderArtifact(bytes);
-    }
-
-    std::ifstream input(path, std::ios::binary);
-    if (!input)
+    if (artifact.metadata.artifactType != Core::ArtifactType::Shader || artifact.metadata.schemaVersion != 1u ||
+        artifact.payload.empty())
         return std::nullopt;
 
-    const std::vector<uint8_t> bytes{
-        std::istreambuf_iterator<char>(input),
-        std::istreambuf_iterator<char>()};
-    return DeserializeShaderArtifact(bytes);
+    return DeserializeShaderArtifact(std::string_view(
+        reinterpret_cast<const char*>(artifact.payload.data()), artifact.payload.size()));
+}
+
+std::optional<ShaderArtifact> LoadShaderArtifact(
+    const std::filesystem::path& path,
+    const bool requireRuntimeAuthorization)
+{
+    std::string error;
+    const auto container = NLS::Core::ReadArtifactFileChunked(
+        path,
+        {
+            NLS::Core::ArtifactType::Shader,
+            "shader",
+            NLS::Core::SerializedFilePayloadValidation::VerifyHash,
+            UINT64_MAX,
+#if defined(NLS_ENABLE_TEST_HOOKS)
+            requireRuntimeAuthorization
+#else
+            true
+#endif
+        },
+        &error);
+    if (!container.has_value())
+        return std::nullopt;
+    return DecodeShaderArtifact(*container);
 }
 
 void AppendGlslShaderArtifactStages(ShaderArtifact& artifact)
 {
-    std::vector<Resources::ShaderVariantReflection> glslLayouts;
+    std::vector<ShaderVariantReflection> glslLayouts;
     for (const auto& variant : artifact.variantReflections)
-        if (variant.targetPlatform == ShaderCompiler::ShaderTargetPlatform::SPIRV &&
+        if (variant.targetPlatform == ShaderTargetPlatform::SPIRV &&
             std::none_of(artifact.variantReflections.begin(), artifact.variantReflections.end(),
-                [&variant](const auto& existing) { return existing.targetPlatform == ShaderCompiler::ShaderTargetPlatform::GLSL &&
+                [&variant](const auto& existing) { return existing.targetPlatform == ShaderTargetPlatform::GLSL &&
                     existing.keywordHash == variant.keywordHash; }))
-            glslLayouts.push_back({ShaderCompiler::ShaderTargetPlatform::GLSL, variant.keywordHash, variant.reflection});
+            glslLayouts.push_back({ShaderTargetPlatform::GLSL, variant.keywordHash, variant.reflection});
     artifact.variantReflections.insert(artifact.variantReflections.end(), glslLayouts.begin(), glslLayouts.end());
     std::vector<ShaderArtifactStage> glslStages;
     for (const auto& stage : artifact.stages)
     {
-        if (stage.targetPlatform != ShaderCompiler::ShaderTargetPlatform::SPIRV ||
-            stage.output.status != ShaderCompiler::ShaderCompilationStatus::Succeeded ||
+        if (stage.targetPlatform != ShaderTargetPlatform::SPIRV ||
+            stage.output.status != ShaderCompilationStatus::Succeeded ||
             stage.output.artifactPath.empty())
         {
             continue;
@@ -1435,17 +1446,17 @@ void AppendGlslShaderArtifactStages(ShaderArtifact& artifact)
             if (!glslText.empty())
             {
                 std::string diagnostics;
-                ShaderCompiler::WriteShaderArtifactTextAtomic(glslPath.string(), glslText, &diagnostics);
+                WriteShaderArtifactTextAtomic(glslPath.string(), glslText, &diagnostics);
             }
         }
         if (glslText.empty())
             continue;
 
         auto glslStage = stage;
-        glslStage.targetPlatform = ShaderCompiler::ShaderTargetPlatform::GLSL;
+        glslStage.targetPlatform = ShaderTargetPlatform::GLSL;
         glslStage.entryPoint = "main";
         glslStage.targetProfile = "glsl_430";
-        glslStage.output.status = ShaderCompiler::ShaderCompilationStatus::Succeeded;
+        glslStage.output.status = ShaderCompilationStatus::Succeeded;
         glslStage.output.bytecode.assign(glslText.begin(), glslText.end());
         glslStage.output.diagnostics = "Generated from SPIR-V.";
         glslStage.output.artifactPath = glslPath.string();
@@ -1475,15 +1486,15 @@ bool HasUsableShaderArtifactStage(const ShaderArtifact& artifact)
         artifact.stages.end(),
         [](const ShaderArtifactStage& stage)
         {
-            return stage.output.status == ShaderCompiler::ShaderCompilationStatus::Succeeded &&
-                stage.targetPlatform != ShaderCompiler::ShaderTargetPlatform::Unknown &&
+            return stage.output.status == ShaderCompilationStatus::Succeeded &&
+                stage.targetPlatform != ShaderTargetPlatform::Unknown &&
                 !stage.output.bytecode.empty();
         });
 }
 
 bool HasUsableShaderArtifactStage(
     const ShaderArtifact& artifact,
-    ShaderCompiler::ShaderTargetPlatform targetPlatform)
+    ShaderTargetPlatform targetPlatform)
 {
     return std::any_of(
         artifact.stages.begin(),
@@ -1491,7 +1502,7 @@ bool HasUsableShaderArtifactStage(
         [targetPlatform](const ShaderArtifactStage& stage)
         {
             return stage.targetPlatform == targetPlatform &&
-                stage.output.status == ShaderCompiler::ShaderCompilationStatus::Succeeded &&
+                stage.output.status == ShaderCompilationStatus::Succeeded &&
                 !stage.output.bytecode.empty();
         });
 }

@@ -6,7 +6,7 @@
 #include "Rendering/FrameGraph/ExternalResourceBridge.h"
 #include "Rendering/FrameGraph/SceneRenderGraphBuilderLightGrid.h"
 
-namespace NLS::Render::FrameGraph
+namespace NLS::Render
 {
     using ForwardScenePassDescriptor = ThreadedRenderSceneGraphPassDescriptor<>;
 
@@ -39,7 +39,7 @@ namespace NLS::Render::FrameGraph
 
     NLS_RENDER_API void ReserveForwardSceneGraph(
         ::FrameGraph& frameGraph,
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor);
+        const NLS::Render::FrameDescriptor& frameDescriptor);
 
     NLS_RENDER_API std::array<ForwardScenePassDescriptor, 4> GetForwardScenePassDescriptors();
 
@@ -56,16 +56,16 @@ namespace NLS::Render::FrameGraph
         const ForwardSceneGraphExecutionCallbacks& callbacks);
 
     NLS_RENDER_API CompiledThreadedRenderSceneExecution CompileAndApplyPreparedForwardLightGridSceneExecution(
-        NLS::Render::Context::RenderScenePackage& package,
+        NLS::Render::RenderScenePackage& package,
         const LightGridCompileContext& lightGridContext);
 
     NLS_RENDER_API void FinalizePreparedForwardScenePackage(
-        NLS::Render::Context::RenderScenePackage& package,
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor);
+        NLS::Render::RenderScenePackage& package,
+        const NLS::Render::FrameDescriptor& frameDescriptor);
 
     NLS_RENDER_API ForwardScenePassExecutionKind GetForwardScenePassExecutionKind(
-        NLS::Render::Context::RenderPassCommandKind kind);
+        NLS::Render::RenderPassCommandKind kind);
 
     NLS_RENDER_API ForwardScenePassPipelineKind GetForwardScenePassPipelineKind(
-        NLS::Render::Context::RenderPassCommandKind kind);
+        NLS::Render::RenderPassCommandKind kind);
 }

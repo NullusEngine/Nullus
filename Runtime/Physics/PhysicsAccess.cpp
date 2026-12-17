@@ -3,7 +3,7 @@
 
 namespace NLS::Physics
 {
-PhysicsMutationBatch::PhysicsMutationBatch(std::shared_ptr<void> owner, Detail::WorldAccessMutex& access)
+PhysicsMutationBatch::PhysicsMutationBatch(std::shared_ptr<void> owner, WorldAccessMutex& access)
     : m_owner(std::move(owner)), m_lock(access.Batch()) {}
 PhysicsMutationBatch::~PhysicsMutationBatch() = default;
 }

@@ -1,7 +1,7 @@
 #include "Rendering/RHI/Backends/DX12/DX12RenderPassUtils.h"
 #include "Rendering/RHI/Core/RHIResource.h"
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
     namespace
     {

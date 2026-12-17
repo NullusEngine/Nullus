@@ -84,7 +84,7 @@ std::string Skeleton::Signature() const
         for(float component:matrix.data)
         {std::array<char,128> text{};const auto converted=std::to_chars(text.data(),text.data()+text.size(),component==0?0.f:component,std::chars_format::fixed,4);value.append(text.data(),converted.ptr);value+='\0';}
     }
-    return Core::Assets::ToHexString(Core::Assets::ComputeSha256(reinterpret_cast<const uint8_t*>(value.data()),value.size()));
+    return Core::ToHexString(Core::ComputeSha256(reinterpret_cast<const uint8_t*>(value.data()),value.size()));
 }
 bool Channel::Validate(std::string& error) const
 {

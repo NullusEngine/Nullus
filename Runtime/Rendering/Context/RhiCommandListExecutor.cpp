@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <map>
@@ -21,13 +22,13 @@
 #include "TaskGraph/TaskGraphSystem.h"
 #include "Rendering/RHI/Core/RHIDevice.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     namespace
     {
-        using NLS::Base::TaskGraph::NamedThread;
-        using NLS::Base::TaskGraph::TaskGraph;
-        using NLS::Base::TaskGraph::TaskPriority;
+        using NLS::Base::NamedThread;
+        using NLS::Base::TaskGraph;
+        using NLS::Base::TaskPriority;
 
         constexpr auto kDefaultCpuWaitTimeout = std::chrono::seconds(10);
 
@@ -94,7 +95,7 @@ namespace NLS::Render::Context
         struct RetiredBatch final
         {
             RhiTranslatedBatch translated;
-            std::shared_ptr<RHI::RHIFence> retirementFence;
+            std::shared_ptr<RHIFence> retirementFence;
             std::function<void(const RhiTranslatedBatch&)> retire;
         };
 
@@ -102,12 +103,12 @@ namespace NLS::Render::Context
         {
             uint64_t sequence = 0u;
             std::string debugName;
-            std::function<RHI::RHIQueueOperationResult()> action;
+            std::function<RHIQueueOperationResult()> action;
             bool presents = false;
             // Shared with the handle returned by EnqueueOnSubmitLane so a caller
             // that waited later observes exactly the lane's result.
-            std::shared_ptr<RHI::RHIQueueOperationResult> result =
-                std::make_shared<RHI::RHIQueueOperationResult>();
+            std::shared_ptr<RHIQueueOperationResult> result =
+                std::make_shared<RHIQueueOperationResult>();
             RhiSubmitEvent completion;
         };
 
@@ -115,7 +116,7 @@ namespace NLS::Render::Context
         {
             RhiGpuFence completion;
             std::vector<std::shared_ptr<void>> owners;
-            std::vector<std::shared_ptr<RHI::RHIFence>> fences;
+            std::vector<std::shared_ptr<RHIFence>> fences;
             bool submitted = false;
         };
 
@@ -131,6 +132,7 @@ namespace NLS::Render::Context
         // constructed before the first is destroyed, so ownership is explicit
         // rather than implied.
         const void* owner = nullptr;
+        std::function<void()> nativeSubmissionProgress;
         bool initialized = false;
         // Startup operations use the same inline FIFO until threads are bound.
         bool acceptingNative = true;
@@ -237,6 +239,7 @@ namespace NLS::Render::Context
             batch.request.submit = {};
             batch.request.present = {};
             batch.request.retireCommandBuffer = {};
+            batch.request.onSubmitProgress = {};
             batch.completion.Signal(success, diagnostic, [&notification]
             {
                 if (!notification)
@@ -272,16 +275,16 @@ namespace NLS::Render::Context
         return *instance;
     }
 
-    RhiExecutorTargets RhiCommandListExecutor::CreateDeviceTargets(const std::shared_ptr<RHI::RHIDevice>& device)
+    RhiExecutorTargets RhiCommandListExecutor::CreateDeviceTargets(const std::shared_ptr<RHIDevice>& device)
     {
         RhiExecutorTargets targets;
         if (device == nullptr)
             return targets;
         targets.signalGpuFences = [device](const uint64_t sequence,
-            std::vector<std::shared_ptr<RHI::RHIFence>>& fences)
+            std::vector<std::shared_ptr<RHIFence>>& fences)
         {
-            std::vector<std::shared_ptr<RHI::RHIQueue>> queues;
-            for (const auto type : {RHI::QueueType::Copy, RHI::QueueType::Compute, RHI::QueueType::Graphics})
+            std::vector<std::shared_ptr<RHIQueue>> queues;
+            for (const auto type : {QueueType::Copy, QueueType::Compute, QueueType::Graphics})
             {
                 auto queue = device->GetQueue(type);
                 if (queue == nullptr || std::find(queues.begin(), queues.end(), queue) != queues.end())
@@ -290,27 +293,27 @@ namespace NLS::Render::Context
                 auto fence = device->CreateFence("ResourceRetirement" + std::to_string(sequence) +
                     "Queue" + std::to_string(static_cast<uint32_t>(type)));
                 if (fence == nullptr)
-                    return RHI::RHIQueueOperationResult{
-                        RHI::RHIQueueOperationStatusCode::BackendFailure,
+                    return RHIQueueOperationResult{
+                        RHIQueueOperationStatusCode::BackendFailure,
                         "GPU resource retirement could not create a queue fence", true};
                 fence->Reset();
                 fences.push_back(fence);
-                RHI::RHISubmitDesc desc;
+                RHISubmitDesc desc;
                 desc.signalFence = std::move(fence);
                 auto result = RhiCommandListExecutor::Get().SubmitNative(queue, desc);
                 if (!result.Succeeded() || !result.frameFenceSignalQueued)
                 {
                     if (result.Succeeded())
                     {
-                        result.code = RHI::RHIQueueOperationStatusCode::BackendFailure;
+                        result.code = RHIQueueOperationStatusCode::BackendFailure;
                         result.message = "GPU resource retirement fence was not queued";
                     }
                     result.mayHaveQueuedGpuWork = true;
                     return result;
                 }
             }
-            return RHI::RHIQueueOperationResult{
-                RHI::RHIQueueOperationStatusCode::Success, {}, true, !fences.empty()};
+            return RHIQueueOperationResult{
+                RHIQueueOperationStatusCode::Success, {}, true, !fences.empty()};
         };
         return targets;
     }
@@ -336,6 +339,7 @@ namespace NLS::Render::Context
                 "driver still owns it; the previous driver's submissions will be refused.");
         }
         impl.owner = owner;
+        impl.nativeSubmissionProgress = {};
         impl.mode = mode;
         impl.cpuWaitTimeout = cpuWaitTimeout;
         impl.targets = std::move(targets);
@@ -385,6 +389,7 @@ namespace NLS::Render::Context
             // may keep a trivially copyable target alive. The member must not retain
             // device owners after shutdown.
             impl.targets = {};
+            impl.nativeSubmissionProgress = {};
             if (releasedTargets.signalGpuFences &&
                 (impl.failed || impl.gpuCompletedSequence < impl.dispatchSequence))
                 impl.quarantinedTargets.push_back(std::move(releasedTargets));
@@ -428,7 +433,7 @@ namespace NLS::Render::Context
         for (auto& [sequence, operation] : abandonedNative)
         {
             (void)sequence;
-            operation->result->code = RHI::RHIQueueOperationStatusCode::BackendFailure;
+            operation->result->code = RHIQueueOperationStatusCode::BackendFailure;
             operation->result->message = diagnostic;
             operation->action = {};
             operation->completion.Signal(false, diagnostic);
@@ -446,6 +451,17 @@ namespace NLS::Render::Context
         const Impl& impl = State();
         std::lock_guard lock(impl.mutex);
         return impl.initialized;
+    }
+
+    bool RhiCommandListExecutor::SetNativeSubmissionProgressNotifier(
+        const void* owner, std::function<void()> notifier)
+    {
+        auto& impl = State();
+        std::lock_guard lock(impl.mutex);
+        if (impl.owner != owner)
+            return false;
+        impl.nativeSubmissionProgress = std::move(notifier);
+        return true;
     }
 
     const void* RhiCommandListExecutor::GetOwner() const
@@ -478,7 +494,7 @@ namespace NLS::Render::Context
         batch.requestsPresent = commandList->RequestsPresent();
         if (targets.acquireCommandBuffer)
             batch.acquireCommandBuffer = [acquire = std::move(targets.acquireCommandBuffer)](
-                size_t, const RHI::QueueType queue, const uint64_t sequence)
+                size_t, const QueueType queue, const uint64_t sequence)
             { return acquire(queue, sequence); };
         if (targets.submit)
             batch.submit = [submit = std::move(targets.submit)](const auto& translated)
@@ -582,44 +598,44 @@ namespace NLS::Render::Context
         return true;
     }
 
-    RHI::RHIQueueOperationResult RhiCommandListExecutor::SubmitNative(
-        const std::shared_ptr<RHI::RHIQueue>& queue, const RHI::RHISubmitDesc& desc)
+    RHIQueueOperationResult RhiCommandListExecutor::SubmitNative(
+        const std::shared_ptr<RHIQueue>& queue, const RHISubmitDesc& desc)
     {
         if (!SubmitLaneReenteredFlag() || !RenderingThreadSystem::IsInRhiThread() || queue == nullptr)
-            return {RHI::RHIQueueOperationStatusCode::InvalidArgument,
+            return {RHIQueueOperationStatusCode::InvalidArgument,
                 "Native queue submission requires an executor submit callback and a queue"};
         if (HasFailed())
-            return {RHI::RHIQueueOperationStatusCode::BackendFailure, GetFailureDiagnostic()};
+            return {RHIQueueOperationStatusCode::BackendFailure, GetFailureDiagnostic()};
         try
         {
             return queue->SubmitChecked(desc);
         }
         catch (...)
         {
-            RHI::RHIQueueOperationResult result;
-            result.code = RHI::RHIQueueOperationStatusCode::BackendFailure;
+            RHIQueueOperationResult result;
+            result.code = RHIQueueOperationStatusCode::BackendFailure;
             result.message = CurrentExceptionDiagnostic("Native queue submit");
             result.mayHaveQueuedGpuWork = true;
             return result;
         }
     }
 
-    RHI::RHIQueueOperationResult RhiCommandListExecutor::PresentNative(
-        const std::shared_ptr<RHI::RHIQueue>& queue, const RHI::RHIPresentDesc& desc)
+    RHIQueueOperationResult RhiCommandListExecutor::PresentNative(
+        const std::shared_ptr<RHIQueue>& queue, const RHIPresentDesc& desc)
     {
         if (!SubmitLaneReenteredFlag() || !RenderingThreadSystem::IsInRhiThread() || queue == nullptr)
-            return {RHI::RHIQueueOperationStatusCode::InvalidArgument,
+            return {RHIQueueOperationStatusCode::InvalidArgument,
                 "Native present requires an executor submit callback and a queue"};
         if (HasFailed())
-            return {RHI::RHIQueueOperationStatusCode::BackendFailure, GetFailureDiagnostic()};
+            return {RHIQueueOperationStatusCode::BackendFailure, GetFailureDiagnostic()};
         try
         {
             return queue->PresentChecked(desc);
         }
         catch (...)
         {
-            RHI::RHIQueueOperationResult result;
-            result.code = RHI::RHIQueueOperationStatusCode::BackendFailure;
+            RHIQueueOperationResult result;
+            result.code = RHIQueueOperationStatusCode::BackendFailure;
             result.message = CurrentExceptionDiagnostic("Native queue present");
             result.mayHaveQueuedGpuWork = true;
             return result;
@@ -628,13 +644,13 @@ namespace NLS::Render::Context
 
     RhiSubmitLaneOperation RhiCommandListExecutor::EnqueueOnSubmitLane(
         std::string debugName,
-        std::function<RHI::RHIQueueOperationResult()> action,
+        std::function<RHIQueueOperationResult()> action,
         const bool presents)
     {
         RhiSubmitLaneOperation handle;
         if (!action)
         {
-            handle.result->code = RHI::RHIQueueOperationStatusCode::InvalidArgument;
+            handle.result->code = RHIQueueOperationStatusCode::InvalidArgument;
             handle.result->message = "RHI submit lane received an empty action";
             handle.completion.Signal(false, handle.result->message);
             return handle;
@@ -645,7 +661,7 @@ namespace NLS::Render::Context
         {
             // Re-entering from inside a submit callback would violate the backend
             // queue contract, so it is rejected rather than serialized by luck.
-            handle.result->code = RHI::RHIQueueOperationStatusCode::BackendFailure;
+            handle.result->code = RHIQueueOperationStatusCode::BackendFailure;
             handle.result->message =
                 "RHI submit lane re-entered from inside a queue operation";
             handle.completion.Signal(false, handle.result->message);
@@ -664,7 +680,7 @@ namespace NLS::Render::Context
             // same failure to every caller instead of silently resuming.
             if (impl.failed || !impl.acceptingNative)
             {
-                handle.result->code = RHI::RHIQueueOperationStatusCode::BackendFailure;
+                handle.result->code = RHIQueueOperationStatusCode::BackendFailure;
                 handle.result->message = impl.failed
                     ? "RHI submit lane is failed: " + impl.failureDiagnostic
                     : "RHI executor is shut down";
@@ -686,7 +702,7 @@ namespace NLS::Render::Context
         return handle;
     }
 
-    RHI::RHIQueueOperationResult RhiCommandListExecutor::WaitForSubmitLaneOperation(
+    RHIQueueOperationResult RhiCommandListExecutor::WaitForSubmitLaneOperation(
         const RhiSubmitLaneOperation& operation,
         std::string debugName)
     {
@@ -728,33 +744,33 @@ namespace NLS::Render::Context
         return *operation.result;
     }
 
-    RHI::RHIQueueOperationResult RhiCommandListExecutor::RunOnSubmitLane(
+    RHIQueueOperationResult RhiCommandListExecutor::RunOnSubmitLane(
         std::string debugName,
-        const std::function<RHI::RHIQueueOperationResult()>& action,
+        const std::function<RHIQueueOperationResult()>& action,
         const bool presents)
     {
         const RhiSubmitLaneOperation operation = EnqueueOnSubmitLane(debugName, action, presents);
         return WaitForSubmitLaneOperation(operation, std::move(debugName));
     }
 
-    RHI::RHIQueueOperationResult RhiCommandListExecutor::RunBackendOperation(
+    RHIQueueOperationResult RhiCommandListExecutor::RunBackendOperation(
         std::string debugName,
-        const std::function<RHI::RHIQueueOperationResult()>& action,
+        const std::function<RHIQueueOperationResult()>& action,
         const bool presents)
     {
         if (!SubmitLaneReenteredFlag())
             return RunOnSubmitLane(std::move(debugName), action, presents);
 
-        RHI::RHIQueueOperationResult result;
+        RHIQueueOperationResult result;
         if (!action)
         {
-            result.code = RHI::RHIQueueOperationStatusCode::InvalidArgument;
+            result.code = RHIQueueOperationStatusCode::InvalidArgument;
             result.message = "RHI backend operation received an empty action";
             return result;
         }
         if (HasFailed())
         {
-            result.code = RHI::RHIQueueOperationStatusCode::BackendFailure;
+            result.code = RHIQueueOperationStatusCode::BackendFailure;
             result.message = GetFailureDiagnostic();
             return result;
         }
@@ -765,7 +781,7 @@ namespace NLS::Render::Context
         }
         catch (...)
         {
-            result.code = RHI::RHIQueueOperationStatusCode::BackendFailure;
+            result.code = RHIQueueOperationStatusCode::BackendFailure;
             result.message = CurrentExceptionDiagnostic(debugName);
             result.mayHaveQueuedGpuWork = true;
         }
@@ -836,7 +852,7 @@ namespace NLS::Render::Context
                         [](const auto& fence) { return fence == nullptr; }) ||
                     !result.frameFenceSignalQueued))
                 {
-                    result.code = RHI::RHIQueueOperationStatusCode::BackendFailure;
+                    result.code = RHIQueueOperationStatusCode::BackendFailure;
                     result.message = "RHI resource retirement did not queue every GPU fence";
                 }
                 if (!result.Succeeded() && result.message.empty())
@@ -965,6 +981,19 @@ namespace NLS::Render::Context
     void RhiCommandListExecutor::ResetForTesting()
     {
         Impl& impl = State();
+        bool needsShutdown = false;
+        {
+            std::lock_guard lock(impl.mutex);
+            needsShutdown = impl.initialized || impl.taskGraph != nullptr || impl.owner != nullptr;
+        }
+        if (needsShutdown)
+            Shutdown(RhiFlushFlags::ReleaseResources);
+
+        // RHI tests can follow a graphics suite that left queued dispatcher
+        // closures or a fatal render error behind. Clear that process-wide
+        // state only after the executor has stopped owning its lane.
+        RenderCommandDispatcher::ResetForTesting();
+
         std::deque<Impl::RetiredBatch> retired;
         {
             std::lock_guard lock(impl.mutex);
@@ -999,6 +1028,7 @@ namespace NLS::Render::Context
             impl.failureDiagnostic.clear();
             impl.initialized = false;
             impl.acceptingNative = true;
+            impl.nativeSubmissionProgress = {};
         }
         for (const auto& batch : retired)
         {
@@ -1185,14 +1215,14 @@ namespace NLS::Render::Context
             }
             catch (...)
             {
-                native->result->code = RHI::RHIQueueOperationStatusCode::BackendFailure;
+                native->result->code = RHIQueueOperationStatusCode::BackendFailure;
                 native->result->message = CurrentExceptionDiagnostic(
                     native->debugName.empty() ? "RHI native submit" : native->debugName);
                 native->result->mayHaveQueuedGpuWork = true;
             }
             if (native->result->Succeeded() && HasFailed())
             {
-                native->result->code = RHI::RHIQueueOperationStatusCode::BackendFailure;
+                native->result->code = RHIQueueOperationStatusCode::BackendFailure;
                 native->result->message = GetFailureDiagnostic();
                 native->result->mayHaveQueuedGpuWork = true;
                 native->result->frameFenceSignalQueued = false;
@@ -1206,6 +1236,7 @@ namespace NLS::Render::Context
                 native->result->RequiresSwapchainRecreation();
             const std::string diagnostic = native->result->message.empty()
                 ? std::string("RHI native queue operation failed") : native->result->message;
+            std::function<void()> progress;
             {
                 std::lock_guard lock(impl.mutex);
                 if (!success)
@@ -1215,11 +1246,18 @@ namespace NLS::Render::Context
                 if (success && native->presents)
                     impl.presentSequence = (std::max)(impl.presentSequence, native->sequence);
                 impl.nextSubmitSequence = (std::max)(impl.nextSubmitSequence, native->sequence + 1u);
+                progress = impl.nativeSubmissionProgress;
             }
             if (!success)
                 FailPipeline(diagnostic);
             native->action = {};
             native->completion.Signal(success, success ? std::string{} : diagnostic);
+            if (progress)
+            {
+                NLS_PROFILE_NAMED_SCOPE("RHIProgress::NotifyNativeCompletion");
+                try { progress(); }
+                catch (...) { NLS_LOG_ERROR(CurrentExceptionDiagnostic("RHI native progress notification")); }
+            }
             impl.stateChanged.notify_all();
             if (success)
                 ScheduleSubmitWork();
@@ -1237,7 +1275,7 @@ namespace NLS::Render::Context
 
             if (batch->request.submit)
             {
-                const RHI::RHIQueueOperationResult result = batch->request.submit(batch->translated);
+                const RHIQueueOperationResult result = batch->request.submit(batch->translated);
                 mayHaveQueuedGpuWork = result.mayHaveQueuedGpuWork ||
                     (result.Succeeded() && !batch->translated.empty());
                 retirementFenceQueued = result.frameFenceSignalQueued;
@@ -1259,9 +1297,29 @@ namespace NLS::Render::Context
                 }
             }
 
+            if (success && batch->request.publishSubmitProgressBeforePresent &&
+                batch->request.requestsPresent && batch->request.present)
+            {
+                NLS_PROFILE_NAMED_SCOPE("RHIProgress::PublishBeforePresent");
+                {
+                    std::lock_guard lock(impl.mutex);
+                    success = !impl.failed;
+                    if (success)
+                        impl.submitSequence = (std::max)(impl.submitSequence, batch->sequence);
+                    else
+                        diagnostic = impl.failureDiagnostic;
+                }
+                impl.stateChanged.notify_all();
+                if (success && batch->request.onSubmitProgress)
+                {
+                    try { batch->request.onSubmitProgress(); }
+                    catch (...) { NLS_LOG_ERROR(CurrentExceptionDiagnostic("RHI submit progress notification")); }
+                }
+            }
+
             if (success && batch->request.requestsPresent && batch->request.present)
             {
-                const RHI::RHIQueueOperationResult result = batch->request.present(batch->translated);
+                const RHIQueueOperationResult result = batch->request.present(batch->translated);
                 retirementFenceQueued = retirementFenceQueued || result.frameFenceSignalQueued;
                 mayHaveQueuedGpuWork = mayHaveQueuedGpuWork || result.mayHaveQueuedGpuWork;
                 // A swapchain that went out of date is a recoverable present outcome:
@@ -1453,7 +1511,7 @@ namespace NLS::Render::Context
         for (auto& [sequence, operation] : cancelledNative)
         {
             (void)sequence;
-            operation->result->code = RHI::RHIQueueOperationStatusCode::BackendFailure;
+            operation->result->code = RHIQueueOperationStatusCode::BackendFailure;
             operation->result->message = diagnostic;
             operation->result->mayHaveQueuedGpuWork = false;
             operation->action = {};
@@ -1575,6 +1633,7 @@ namespace NLS::Render::Context
 
     size_t RhiCommandListExecutor::ReleaseRetiredBatches()
     {
+        NLS_PROFILE_NAMED_SCOPE("RhiCommandListExecutor::ReleaseRetiredBatches");
         Impl& impl = State();
 
         std::vector<Impl::RetiredBatch> completed;
@@ -1646,6 +1705,27 @@ namespace NLS::Render::Context
     // RhiCommandList
     ///////////////////////////////////////////////////////////////////////////
 
+    RhiCommandList::RhiCommandList() = default;
+    RhiCommandList::~RhiCommandList() = default;
+
+    void RhiCommandList::AppendOwnedCommand(std::string_view debugName, RecordedCommand command)
+    {
+        auto* name = static_cast<char*>(m_commandArena.allocate(debugName.size() + 1u, alignof(char)));
+        if (!debugName.empty()) std::memcpy(name, debugName.data(), debugName.size());
+        name[debugName.size()] = '\0';
+        command.debugName = { name, debugName.size() };
+        m_commands.push_back(std::move(command));
+    }
+
+    void RhiCommandList::NotifyCommandRecorded(std::string_view debugName)
+    {
+#if defined(NLS_ENABLE_TEST_HOOKS)
+        if (s_recordObserverForTesting != nullptr) s_recordObserverForTesting(*this, debugName);
+#else
+        (void)debugName;
+#endif
+    }
+
     void RhiCommandList::SetDebugName(std::string debugName)
     {
         if (m_state != State::Recording)
@@ -1653,28 +1733,28 @@ namespace NLS::Render::Context
         m_debugName = std::move(debugName);
     }
 
-    void RhiCommandList::SetQueueType(const RHI::QueueType queueType)
+    void RhiCommandList::SetQueueType(const QueueType queueType)
     {
         if (m_state != State::Recording)
             return;
         m_queueType = queueType;
     }
 
-    void RhiCommandList::SetSignalFence(std::shared_ptr<RHI::RHIFence> fence)
+    void RhiCommandList::SetSignalFence(std::shared_ptr<RHIFence> fence)
     {
         if (m_state != State::Recording)
             return;
         m_signalFence = std::move(fence);
     }
 
-    void RhiCommandList::AddWaitSemaphore(std::shared_ptr<RHI::RHISemaphore> semaphore)
+    void RhiCommandList::AddWaitSemaphore(std::shared_ptr<RHISemaphore> semaphore)
     {
         if (m_state != State::Recording || semaphore == nullptr)
             return;
         m_waitSemaphores.push_back(std::move(semaphore));
     }
 
-    void RhiCommandList::AddSignalSemaphore(std::shared_ptr<RHI::RHISemaphore> semaphore)
+    void RhiCommandList::AddSignalSemaphore(std::shared_ptr<RHISemaphore> semaphore)
     {
         if (m_state != State::Recording || semaphore == nullptr)
             return;
@@ -1711,15 +1791,10 @@ namespace NLS::Render::Context
         if (m_state != State::Recording || !body)
             return false;
 
-        m_commands.push_back(RecordedCommand { std::move(debugName), std::move(body) });
-#if defined(NLS_ENABLE_TEST_HOOKS)
-    if (s_recordObserverForTesting != nullptr)
-        s_recordObserverForTesting(*this, m_commands.back().debugName);
-#endif
-        return true;
+        return RecordOwned(debugName, std::move(body));
     }
 
-    bool RhiCommandList::RecordBarrier(RHI::RHIBarrierDesc barrier, std::string debugName)
+    bool RhiCommandList::RecordBarrier(RHIBarrierDesc barrier, std::string debugName)
     {
         if (!IsRecording())
             return false;
@@ -1727,7 +1802,7 @@ namespace NLS::Render::Context
             m_resourceStateTransitions.push_back(barrier);
         return Record(
             debugName.empty() ? std::string("Barrier") : std::move(debugName),
-            [barrier = std::move(barrier)](RHI::RHICommandBuffer& commandBuffer)
+            [barrier = std::move(barrier)](RHICommandBuffer& commandBuffer)
             {
                 const auto result = commandBuffer.BarrierChecked(barrier);
                 if (!result.Succeeded())
@@ -1765,7 +1840,7 @@ namespace NLS::Render::Context
     }
 
     bool RhiCommandList::Translate(
-        RHI::RHICommandBuffer& commandBuffer,
+        RHICommandBuffer& commandBuffer,
         std::string* diagnostic) const
     {
         // A zone per replayed command would dominate the frame it measures: a
@@ -1775,41 +1850,42 @@ namespace NLS::Render::Context
         // RhiCommandListExecutor::Translate reports the same stage without the
         // per-command cost; deep per-command attribution is opt-in.
         const bool profileEveryCommand =
-            Settings::GetThreadDiagnosticsSettings().profileEveryRhiCommand;
-        for (const RecordedCommand& command : m_commands)
+            GetThreadDiagnosticsSettings().profileEveryRhiCommand;
+        const auto translateCommand = [&](std::string_view debugName, auto&& execute)
         {
-            if (!command.body)
-                continue;
-
             try
             {
                 if (profileEveryCommand)
                 {
                     NLS_PROFILE_NAMED_SCOPE(
-                        command.debugName.empty() ? "RhiCommandList::Command" : command.debugName.c_str());
-                    command.body(commandBuffer);
+                        debugName.empty() ? "RhiCommandList::Command" : debugName.data());
+                    execute();
                 }
                 else
                 {
-                    command.body(commandBuffer);
+                    execute();
                 }
             }
             catch (...)
             {
                 const auto reason = CurrentExceptionDiagnostic(
                     "RhiCommandList::Translate " +
-                    (command.debugName.empty() ? std::string("<unnamed>") : command.debugName));
+                    (debugName.empty() ? std::string("<unnamed>") : std::string(debugName)));
                 if (diagnostic != nullptr)
                     *diagnostic = reason;
                 NLS_LOG_ERROR(reason);
                 return false;
             }
-        }
+            return true;
+        };
+        for (const auto& command : m_commands)
+            if (!translateCommand(command.debugName, [&] { command.execute(command.payload, commandBuffer); }))
+                return false;
         return true;
     }
 
     bool RhiCommandList::TranslateNative(
-        RHI::RHICommandBuffer& commandBuffer,
+        RHICommandBuffer& commandBuffer,
         std::string* diagnostic) const
     {
         std::string reason;
@@ -1858,7 +1934,7 @@ namespace NLS::Render::Context
         return succeeded;
     }
 
-    void RhiCommandList::CommitResourceStates(RHI::RHICommandBuffer& commandBuffer) const
+    void RhiCommandList::CommitResourceStates(RHICommandBuffer& commandBuffer) const
     {
         for (const auto& barrier : m_resourceStateTransitions)
             commandBuffer.CommitResourceStates(barrier);

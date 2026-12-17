@@ -6,6 +6,8 @@
 #include <string_view>
 #include <vector>
 
+#include <Base/Guid.h>
+#include <Base/Time/Hash128.h>
 #include <Math/Color.h>
 #include <Math/Bounds.h>
 #include <Math/BoundsInt.h>
@@ -21,8 +23,9 @@
 
 #include "Serialization/SerializedObject.h"
 #include "Serialize/SerializedSpecialTypes.h"
+#include "Serialize/SerializedEditorTypes.h"
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 // the established editor baseline's public enum values are part of the managed API contract.
 // Keep these values stable even when Nullus adds a richer native type id.
@@ -52,7 +55,14 @@ enum class SerializedPropertyType : int32_t
     Vector2Int = 20,
     Vector3Int = 21,
     RectInt = 22,
-    BoundsInt = 23
+    BoundsInt = 23,
+    ManagedReference = 24,
+    Hash128 = 25,
+    RenderingLayerMask = 26,
+    EntityId = 27,
+    GUID = 28,
+    LoadableObjectId = 29,
+    LoadableSceneId = 30
 };
 
 static_assert(static_cast<int32_t>(SerializedPropertyType::Generic) == -1);
@@ -61,6 +71,8 @@ static_assert(static_cast<int32_t>(SerializedPropertyType::Boolean) == 1);
 static_assert(static_cast<int32_t>(SerializedPropertyType::Float) == 2);
 static_assert(static_cast<int32_t>(SerializedPropertyType::String) == 3);
 static_assert(static_cast<int32_t>(SerializedPropertyType::BoundsInt) == 23);
+static_assert(static_cast<int32_t>(SerializedPropertyType::ManagedReference) == 24);
+static_assert(static_cast<int32_t>(SerializedPropertyType::LoadableSceneId) == 30);
 
 enum class SerializedNumericType : uint8_t
 {
@@ -129,6 +141,13 @@ public:
     [[nodiscard]] meta::Variant GetValue() const;
     [[nodiscard]] bool SetValue(const meta::Variant& value) const;
     [[nodiscard]] bool SetValueComponents(const meta::Variant& value,uint64_t components) const;
+    /**
+     * @brief Stage a bitwise edit of a signed 32-bit field on every target.
+     * @param mask Bits to update while preserving each target's other bits.
+     * @param enabled Whether to set or clear those bits.
+     * @return True when a change was staged for the selection.
+     */
+    [[nodiscard]] bool SetIntBits(int32_t mask, bool enabled) const;
     [[nodiscard]] std::vector<meta::Variant> GetTargetValues() const;
 
     // engine-style scalar spellings retained in the native API. The Get*/Set*
@@ -156,9 +175,9 @@ public:
     [[nodiscard]] Maths::RectInt GetRectIntValue() const;
     [[nodiscard]] Maths::Bounds GetBoundsValue() const;
     [[nodiscard]] Maths::BoundsInt GetBoundsIntValue() const;
-    [[nodiscard]] Engine::Serialize::AnimationCurve GetAnimationCurveValue() const;
-    [[nodiscard]] Engine::Serialize::Gradient GetGradientValue() const;
-    [[nodiscard]] Engine::Serialize::ExposedReference GetExposedReferenceValue() const;
+    [[nodiscard]] Engine::AnimationCurve GetAnimationCurveValue() const;
+    [[nodiscard]] Engine::Gradient GetGradientValue() const;
+    [[nodiscard]] Engine::ExposedReference GetExposedReferenceValue() const;
     [[nodiscard]] int GetEnumValueIndex() const;
     [[nodiscard]] std::vector<std::string> GetEnumDisplayNames() const;
 
@@ -179,9 +198,27 @@ public:
     bool SetRectIntValue(const Maths::RectInt& value) const;
     bool SetBoundsValue(const Maths::Bounds& value) const;
     bool SetBoundsIntValue(const Maths::BoundsInt& value) const;
-    bool SetAnimationCurveValue(const Engine::Serialize::AnimationCurve& value) const;
-    bool SetGradientValue(const Engine::Serialize::Gradient& value) const;
-    bool SetExposedReferenceValue(const Engine::Serialize::ExposedReference& value) const;
+    bool SetAnimationCurveValue(const Engine::AnimationCurve& value) const;
+    bool SetGradientValue(const Engine::Gradient& value) const;
+    bool SetExposedReferenceValue(const Engine::ExposedReference& value) const;
+    [[nodiscard]] NLS::Hash128 GetHash128Value() const { return GetValue().GetValue<NLS::Hash128>(); }
+    [[nodiscard]] NLS::Guid GetGUIDValue() const { return GetValue().GetValue<NLS::Guid>(); }
+    [[nodiscard]] Engine::RenderingLayerMask GetRenderingLayerMaskValue() const
+    { return GetValue().GetValue<Engine::RenderingLayerMask>(); }
+    [[nodiscard]] Engine::EntityId GetEntityIdValue() const { return GetValue().GetValue<Engine::EntityId>(); }
+    [[nodiscard]] Engine::LoadableObjectId GetLoadableObjectIdValue() const
+    { return GetValue().GetValue<Engine::LoadableObjectId>(); }
+    [[nodiscard]] Engine::LoadableSceneId GetLoadableSceneIdValue() const
+    { return GetValue().GetValue<Engine::LoadableSceneId>(); }
+    bool SetHash128Value(const NLS::Hash128& value) const { return SetValue(meta::Variant(value)); }
+    bool SetGUIDValue(const NLS::Guid& value) const { return SetValue(meta::Variant(value)); }
+    bool SetRenderingLayerMaskValue(const Engine::RenderingLayerMask& value) const
+    { return SetValue(meta::Variant(value)); }
+    bool SetEntityIdValue(const Engine::EntityId& value) const { return SetValue(meta::Variant(value)); }
+    bool SetLoadableObjectIdValue(const Engine::LoadableObjectId& value) const
+    { return SetValue(meta::Variant(value)); }
+    bool SetLoadableSceneIdValue(const Engine::LoadableSceneId& value) const
+    { return SetValue(meta::Variant(value)); }
     bool SetEnumValueIndex(int value) const;
 
     [[nodiscard]] SerializedProperty FindPropertyRelative(std::string_view relativePath) const;
@@ -214,8 +251,8 @@ public:
     bool DeleteCommand() const;
     bool DuplicateCommand() const;
 
-    [[nodiscard]] const Inspector::EditorPropertyMetadata& GetMetadata() const;
-    [[nodiscard]] Inspector::PropertyValueState GetValueState() const;
+    [[nodiscard]] const EditorPropertyMetadata& GetMetadata() const;
+    [[nodiscard]] PropertyValueState GetValueState() const;
     [[nodiscard]] size_t GetTargetCount() const;
     [[nodiscard]] bool IsReadOnly() const { return !IsEditable(); }
 
@@ -230,7 +267,7 @@ private:
         uint64_t schemaGeneration,
         uint64_t structureGeneration,
         size_t iteratorIndex = 0u,
-        Engine::Serialize::SerializedNodeId streamNodeId = 0u)
+        Engine::SerializedNodeId streamNodeId = 0u)
         : m_owner(std::move(owner))
         , m_path(std::move(path))
         , m_schemaGeneration(schemaGeneration)
@@ -245,10 +282,10 @@ private:
     mutable std::string m_exactTypeNameCache;
     uint64_t m_schemaGeneration = 0u;
     uint64_t m_structureGeneration = 0u;
-    mutable Engine::Serialize::SerializedNodeId m_streamNodeId = 0u;
+    mutable Engine::SerializedNodeId m_streamNodeId = 0u;
     mutable size_t m_cachedByteOffset = 0u;
     mutable uint64_t m_observedLayoutRevision = 0u;
     mutable uint64_t m_observedStreamStructureRevision = 0u;
     mutable size_t m_iteratorIndex = 0u;
 };
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

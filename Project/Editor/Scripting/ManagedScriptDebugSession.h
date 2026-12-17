@@ -18,7 +18,7 @@ namespace NLS::Scripting
 class CoreClrScriptBackend;
 }
 
-namespace NLS::Editor::Scripting
+namespace NLS::Editor
 {
 enum class ManagedDebugPreparationState : uint8_t
 {
@@ -87,7 +87,7 @@ private:
 
     NLS::Scripting::ScriptRuntime* m_runtime = nullptr;
     std::filesystem::path m_projectRoot;
-    Core::EditorTaskHandle m_buildTask;
+    EditorTaskHandle m_buildTask;
     ManagedScriptBuildService m_buildService;
     std::future<ManagedScriptBuildResult> m_buildFuture;
     ManagedScriptBuildResult m_lastBuild;

@@ -12,7 +12,7 @@
 #include "Rendering/Resources/ShaderReflection.h"
 #include "Rendering/ShaderCompiler/ShaderAsset.h"
 
-namespace NLS::Render::ShaderCompiler
+namespace NLS::Render
 {
 	struct NLS_RENDER_API ShaderReflectionInput
 	{
@@ -99,8 +99,8 @@ namespace NLS::Render::ShaderCompiler
 		virtual ~IShaderCompilerBackend() = default;
 
 		virtual ShaderCompilationOutput Compile(const ShaderCompilationInput& input) = 0;
-		virtual Resources::ShaderReflection Reflect(const ShaderCompilationInput& input) = 0;
-		virtual Resources::ShaderReflection Reflect(const ShaderCompilationInput& input, const ShaderCompilationOutput& compiledOutput) = 0;
+		virtual ShaderReflection Reflect(const ShaderCompilationInput& input) = 0;
+		virtual ShaderReflection Reflect(const ShaderCompilationInput& input, const ShaderCompilationOutput& compiledOutput) = 0;
 		virtual const char* GetBackendName() const = 0;
 	};
 
@@ -118,9 +118,9 @@ namespace NLS::Render::ShaderCompiler
 		ShaderCompilationOutput Compile(const ShaderCompilationInput& input) const;
 		std::vector<ShaderCompilationOutput> CompileBatch(const std::vector<ShaderCompilationInput>& inputs) const;
 		ShaderCompilationOutput Compile(ShaderAsset& asset, const ShaderVariantKey& variantKey, const ShaderCompileOptions& options) const;
-		Resources::ShaderReflection Reflect(const ShaderCompilationInput& input) const;
-		Resources::ShaderReflection Reflect(const ShaderCompilationInput& input, const ShaderCompilationOutput& compiledOutput) const;
-		std::vector<Resources::ShaderReflection> ReflectBatch(const std::vector<ShaderReflectionInput>& inputs) const;
+		ShaderReflection Reflect(const ShaderCompilationInput& input) const;
+		ShaderReflection Reflect(const ShaderCompilationInput& input, const ShaderCompilationOutput& compiledOutput) const;
+		std::vector<ShaderReflection> ReflectBatch(const std::vector<ShaderReflectionInput>& inputs) const;
 
 	private:
 		ShaderCompilationInput PrepareCompileInput(const ShaderCompilationInput& input) const;

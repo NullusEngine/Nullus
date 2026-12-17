@@ -1,64 +1,52 @@
 #include "Serialize/Serializer.h"
+#include "Assets/Asset.h"
+#include "Serialize/AssetDefinitionSerializer.h"
 #include "Debug/Logger.h"
 #include "Debug/Assertion.h"
-#include <iomanip>
-#include <fstream>
 
 namespace NLS
 {
 
-void Serializer::SerializeObject(const meta::Variant& obj, json& output)
+void Serializer::SerializeObject(const meta::Variant& obj, json& output, Core::TransferPurpose purpose)
 {
+    if (obj.IsValid())
+    {
+        const auto* asset = static_cast<const Core::Asset*>(
+            obj.GetType().CastToReflectedBase(obj, Core::Asset::StaticMetaTypeKey()));
+        if (asset)
+        {
+            Core::AssetDefinitionSerializer::SerializeValue(obj, output, purpose);
+            return;
+        }
+    }
+
     const IJsonHandler* handler = GetHandler(obj.GetType(), obj.GetType().IsPointer());
     if (handler == nullptr)
     {
         return;
     }
-    handler->SerializeImpl(obj, output);
-}
-
-
-std::string Serializer::SerializeToString(const meta::Variant& obj)
-{
-    json output;
-    SerializeObject(obj, output);
-    return output.dump(4);
-}
-
-
-void Serializer::SerializeToFile(const meta::Variant& obj, const std::string& p_path)
-{
-    std::ofstream o(p_path);
-    json output;
-    SerializeObject(obj, output);
-    o << std::setw(4) << output << std::endl;
+    handler->SerializeImpl(obj, output, purpose);
 }
 
 void Serializer::DeserializeObject(meta::Variant& obj, const json& input)
 {
+    if (obj.IsValid())
+    {
+        const auto* asset = static_cast<const Core::Asset*>(
+            obj.GetType().CastToReflectedBase(obj, Core::Asset::StaticMetaTypeKey()));
+        if (asset)
+        {
+            Core::AssetDefinitionSerializer::DeserializeValue(obj, input);
+            return;
+        }
+    }
+
     const IJsonHandler* handler = GetHandler(obj.GetType(), obj.GetType().IsPointer());
     if (handler == nullptr)
     {
         return;
     }
     handler->DeserializeImpl(obj, input);
-}
-
-
-
-void Serializer::DeserializeFromString(meta::Variant& obj, const std::string& str)
-{
-    json input = json::parse(str);
-    DeserializeObject(obj, input);
-}
-
-
-void Serializer::DeserializeFromFile(meta::Variant& obj, const std::string& p_path)
-{
-    std::ifstream file(p_path);
-    json input;
-    file >> input;
-    DeserializeObject(obj, input);
 }
 
 const NLS::IJsonHandler* Serializer::GetHandler(const meta::Type& type, bool isPointer)
@@ -84,6 +72,5 @@ const NLS::IJsonHandler* Serializer::GetHandler(const meta::Type& type, bool isP
 
     return ret;
 }
-
 
 } // namespace NLS

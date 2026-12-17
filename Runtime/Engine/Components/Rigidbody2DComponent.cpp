@@ -1,15 +1,16 @@
 #include "Rigidbody2DComponent.h"
 #include "Physics2DTransform.h"
 #include "RigidbodyComponent.h"
+#include "CharacterControllerComponent.h"
+#include "CharacterController2DComponent.h"
 #include "GameObject.h"
 #include "SceneSystem/Scene.h"
 #include <Physics/PhysicsCommandBuffer.h>
 #include <algorithm>
 #include <cmath>
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
-using namespace Physics2DDetail;
 Rigidbody2DComponent::~Rigidbody2DComponent() { Release(); }
 void Rigidbody2DComponent::OnDestroy() { ResetSimulation(); }
 void Rigidbody2DComponent::OnDisable() { ResetSimulation(); }
@@ -21,9 +22,9 @@ void Rigidbody2DComponent::CacheLocalPose()
 }
 void Rigidbody2DComponent::Release()
 { ReleaseWithContext(nullptr); }
-void Rigidbody2DComponent::ReleaseToScene(SceneSystem::Scene& scene)
+void Rigidbody2DComponent::ReleaseToScene(Scene& scene)
 { ReleaseWithContext(&scene); }
-void Rigidbody2DComponent::ReleaseWithContext(SceneSystem::Scene* context)
+void Rigidbody2DComponent::ReleaseWithContext(Scene* context)
 {
     if (auto world = m_world.lock(); world && m_body.IsValid())
     {
@@ -39,10 +40,12 @@ void Rigidbody2DComponent::Synchronize()
     if (!IsActiveAndEnabled() || !scene) { Release(); return; }
     if (scene->IsPhysicsMutationDeferred() || (scene->IsPlaying() && !scene->IsPhysicsSynchronizing())) return;
     if (owner->GetComponent<Rigidbody2DComponent>() != this ||
-        (owner->GetComponent<RigidbodyComponent>() && owner->GetComponent<RigidbodyComponent>()->IsActiveAndEnabled()))
-    { Release(); m_error = "Only one enabled Rigidbody may control an object's Transform, across both dimensions."; return; }
-    Frame frame;
-    if (!Capture(*owner->GetTransform(), frame, m_error)) { Release(); return; }
+        (owner->GetComponent<RigidbodyComponent>() && owner->GetComponent<RigidbodyComponent>()->IsActiveAndEnabled()) ||
+        (owner->GetComponent<CharacterControllerComponent>() && owner->GetComponent<CharacterControllerComponent>()->IsActiveAndEnabled()) ||
+        (owner->GetComponent<CharacterController2DComponent>() && owner->GetComponent<CharacterController2DComponent>()->IsActiveAndEnabled()))
+    { Release(); m_error = "Only one enabled Rigidbody or Character Controller may control an object's Transform across both dimensions."; return; }
+    PhysicsFrame2D frame;
+    if (!PhysicsCapture2D(*owner->GetTransform(), frame, m_error)) { Release(); return; }
     if (scene->IsPlaying() && motionType == EMotionType::DYNAMIC)
         for (auto* object = owner; object; object = object->GetParent())
         {
@@ -52,8 +55,8 @@ void Rigidbody2DComponent::Synchronize()
         }
     const auto& world = scene->GetPhysicsWorld2D(); if (!world) { Release(); return; }
     const bool simulated = scene->IsPlaying();
-    const bool authored = m_hasPose && (!Same(owner->GetTransform()->GetLocalPosition(), m_lastLocalPosition) ||
-        !Same(owner->GetTransform()->GetLocalRotation(), m_lastLocalRotation));
+    const bool authored = m_hasPose && (!PhysicsSame2D(owner->GetTransform()->GetLocalPosition(), m_lastLocalPosition) ||
+        !PhysicsSame2D(owner->GetTransform()->GetLocalRotation(), m_lastLocalRotation));
     Physics::BodyState2D old;
     const bool live = m_world.lock() == world && world->GetState(m_body, old);
     if (!live || m_dirty || simulated != m_simulated)
@@ -81,10 +84,10 @@ void Rigidbody2DComponent::Synchronize()
     }
     if (!simulated || motionType != EMotionType::DYNAMIC || authored)
     {
-        if (!Same(old.position, frame.position) || !SameAngle(old.rotation, frame.angle))
+        if (!PhysicsSame2D(old.position, frame.position) || !PhysicsSameAngle2D(old.rotation, frame.angle))
         { world->SetTransform(m_body, frame.position, frame.angle); ResetInterpolation(); scene->NotifyPhysicsChanged(); }
     }
-    else if (!Same(old.position,frame.position) || !SameAngle(old.rotation,frame.angle))
+    else if (!PhysicsSame2D(old.position,frame.position) || !PhysicsSameAngle2D(old.rotation,frame.angle))
     {
         auto* transform=owner->GetTransform(); const float z=transform->GetWorldPosition().z;
         transform->SetWorldPosition({old.position.x,old.position.y,z});
@@ -125,8 +128,8 @@ bool Rigidbody2DComponent::TryGetPresentationPose(double alpha, Physics::Physics
 {
     if (!m_simulated || motionType==EMotionType::STATIC || !IsActiveAndEnabled() || !gameobject()) return false;
     auto* transform=gameobject()->GetTransform();
-    if (!m_hasPose || !Same(transform->GetLocalPosition(),m_lastLocalPosition) || !Same(transform->GetLocalRotation(),m_lastLocalRotation)) return false;
-    Frame frame; std::string error; if (!Capture(*transform,frame,error)) return false;
+    if (!m_hasPose || !PhysicsSame2D(transform->GetLocalPosition(),m_lastLocalPosition) || !PhysicsSame2D(transform->GetLocalRotation(),m_lastLocalRotation)) return false;
+    PhysicsFrame2D frame; std::string error; if (!PhysicsCapture2D(*transform,frame,error)) return false;
     auto world=m_world.lock(); Physics::BodyState2D state; if (!world || !world->GetState(m_body,state)) return false;
     const float z=transform->GetWorldPosition().z;
     authoring={{frame.position.x,frame.position.y,z},{0,0,std::sin(frame.angle*0.5f),std::cos(frame.angle*0.5f)}};
@@ -186,13 +189,13 @@ float Rigidbody2DComponent::GetAngularVelocity() const
     if (auto world = m_world.lock()) { Physics::BodyState2D state; if (m_simulated && world->GetState(m_body, state)) return state.angularVelocity; }
     return angularVelocity;
 }
-void Rigidbody2DComponent::SetVelocity(Maths::Vector2 value) { if (Finite(value)) { velocity = value; Queue({CommandKind::Velocity, value}); } }
+void Rigidbody2DComponent::SetVelocity(Maths::Vector2 value) { if (PhysicsFinite2D(value)) { velocity = value; Queue({CommandKind::Velocity, value}); } }
 void Rigidbody2DComponent::SetAngularVelocity(float value) { if (std::isfinite(value)) { angularVelocity = value; Queue({CommandKind::AngularVelocity, {}, value}); } }
 void Rigidbody2DComponent::ApplyForce(Maths::Vector2 value, Physics::ForceMode2D mode)
-{ if (Finite(value) && mode <= Physics::ForceMode2D::VelocityChange) Queue({CommandKind::Force, value, 0, mode}); }
+{ if (PhysicsFinite2D(value) && mode <= Physics::ForceMode2D::VelocityChange) Queue({CommandKind::Force, value, 0, mode}); }
 void Rigidbody2DComponent::AddForce(Maths::Vector2 value) { ApplyForce(value, Physics::ForceMode2D::Force); }
 void Rigidbody2DComponent::AddImpulse(Maths::Vector2 value) { ApplyForce(value, Physics::ForceMode2D::Impulse); }
 void Rigidbody2DComponent::AddTorque(float value) { if (std::isfinite(value)) Queue({CommandKind::Torque, {}, value}); }
 void Rigidbody2DComponent::Teleport(Maths::Vector2 position, float rotationRadians, bool keepVelocity)
-{ if (Finite(position) && std::isfinite(rotationRadians)) Queue({CommandKind::Teleport, position, rotationRadians, Physics::ForceMode2D::Force, keepVelocity}); }
+{ if (PhysicsFinite2D(position) && std::isfinite(rotationRadians)) Queue({CommandKind::Teleport, position, rotationRadians, Physics::ForceMode2D::Force, keepVelocity}); }
 }

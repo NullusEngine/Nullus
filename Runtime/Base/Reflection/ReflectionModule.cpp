@@ -1,4 +1,4 @@
-/* ----------------------------------------------------------------------------
+﻿/* ----------------------------------------------------------------------------
 ** Copyright (c) 2016 Austin Brunkhorst, All Rights Reserved.
 **
 ** ReflectionModule.cpp
@@ -7,6 +7,7 @@
 #include "Precompiled.h"
 
 #include "ReflectionModule.h"
+#include "Containers/Vector.h"
 
 #include <algorithm>
 #include <mutex>
@@ -16,9 +17,9 @@ namespace NLS::meta
 {
     namespace
     {
-        std::vector<ReflectionModuleDescriptor> &GetReflectionModules()
+        NLS::Vector<ReflectionModuleDescriptor, Base::AllocationCategory::Engine> &GetReflectionModules()
         {
-            static std::vector<ReflectionModuleDescriptor> modules;
+            static NLS::Vector<ReflectionModuleDescriptor, Base::AllocationCategory::Engine> modules;
             return modules;
         }
 
@@ -26,6 +27,12 @@ namespace NLS::meta
         {
             static std::recursive_mutex mutex;
             return mutex;
+        }
+
+        NLS::Vector<ReflectionKindDeclarationFunction, Base::AllocationCategory::Engine> &GetKindDeclarations()
+        {
+            static NLS::Vector<ReflectionKindDeclarationFunction, Base::AllocationCategory::Engine> declarations;
+            return declarations;
         }
     }
 
@@ -45,6 +52,14 @@ namespace NLS::meta
         if (!function)
             return;
 
+        // A shared library can be loaded after the process reflection table
+        // has already frozen. Do not run registration code from its CRT
+        // initializer. The host must create a new reflection session before
+        // the late module can participate in schema registration.
+        if (const auto* db = ReflectionDatabase::TryGet();
+            db != nullptr && db->IsFrozen())
+            return;
+
             std::scoped_lock lock(GetReflectionModuleMutex());
             auto &modules = GetReflectionModules();
             const auto found = std::find_if(
@@ -62,7 +77,8 @@ namespace NLS::meta
             if (found == modules.end())
             {
                 modules.push_back({ moduleKey, moduleName, function, registrationKey });
-                if (auto *db = ReflectionDatabase::TryGet())
+                if (auto *db = ReflectionDatabase::TryGet();
+                    db != nullptr && !db->IsFrozen())
                 {
                     function(*db, ReflectionRegistrationPhase::Declare);
                     function(*db, ReflectionRegistrationPhase::Define);
@@ -84,6 +100,24 @@ namespace NLS::meta
         {
             module.function(db, ReflectionRegistrationPhase::Define);
         }
+
+        // Kinds are declared after Define so every TypeID exists, and before
+        // ClassifyTypes consumes them.
+        for (const auto &declaration : GetKindDeclarations())
+            declaration(db);
+    }
+
+    void ReflectionModuleRegistry::AddKindDeclarations(ReflectionKindDeclarationFunction function)
+    {
+        if (!function)
+            return;
+        if (const auto *db = ReflectionDatabase::TryGet(); db != nullptr && db->IsFrozen())
+            return;
+
+        std::scoped_lock lock(GetReflectionModuleMutex());
+        auto &declarations = GetKindDeclarations();
+        if (std::find(declarations.begin(), declarations.end(), function) == declarations.end())
+            declarations.push_back(function);
     }
 
     void ReflectionModuleRegistry::Unload(TypeKey moduleKey)

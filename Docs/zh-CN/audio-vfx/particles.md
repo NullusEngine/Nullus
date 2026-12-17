@@ -25,7 +25,7 @@ NullusVfxCompile compile MySystem.vfx MySystem.compiled.json --backend all
 
 ## 场景播放与查询
 
-Particle System 组件提供 Activate、Stop、Restart、暂停和类型化参数控制。场景运行时播放系统中的发射器，并把拥有场景的查询世界绑定给需要碰撞查询的粒子逻辑；[静态碰撞体](../physics/roadmap.md)提供场景几何。
+Particle System 组件提供 Activate、Stop、Restart、暂停和类型化参数控制。场景运行时播放系统中的发射器，并把拥有场景的查询世界绑定给需要碰撞查询的粒子逻辑；[静态碰撞体](../physics/overview.md)提供场景几何。
 
 Sprite 与 Mesh 路径具备可见性、实例化、包围盒和透明排序基础。GPU 包围盒通过异步读回更新，在首份结果到达前使用保守回退；不要把延迟到达的调试统计当作当前画面结果。不同 Mesh slot 的透明绘制不能保证全部粒子形成单一全局顺序。
 
@@ -33,4 +33,4 @@ Sprite 与 Mesh 路径具备可见性、实例化、包围盒和透明排序基�
 
 分别检查模块顺序、User 参数、曲线、Undo/Redo、错误恢复、多发射器预览、保存重开、场景组件播放和 Cook 后的独立 Player。GPU 编译、专项设备测试、实际 Editor 操作和成品画面各自记录结果。
 
-完整 Niagara 功能兼容、完整数据接口、更多渲染器和资产升级工具尚未完成。音频、视频与后处理状态见[音频与特效现状及规划](roadmap.md)。
+完整 Niagara 功能兼容、完整数据接口、更多渲染器和资产升级工具尚未完成。音频、视频与后处理能力的现状见[功能状态矩阵](../roadmap/index.md)。

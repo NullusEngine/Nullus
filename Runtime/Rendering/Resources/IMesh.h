@@ -10,11 +10,11 @@
 #include "Rendering/RHI/Core/RHIMesh.h"
 #include "Rendering/RHI/RHITypes.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	struct MeshBufferView
 	{
-		std::shared_ptr<RHI::RHIBuffer> explicitBuffer;
+		std::shared_ptr<RHIBuffer> explicitBuffer;
 		size_t stride = 0;
 		size_t offset = 0;
 	};
@@ -30,6 +30,6 @@ namespace NLS::Render::Resources
 		virtual uint32_t GetIndexCount() const = 0;
 		virtual MeshBufferView GetVertexBufferView() const = 0;
 		virtual std::optional<MeshBufferView> GetIndexBufferView() const = 0;
-		virtual std::shared_ptr<NLS::Render::RHI::RHIMesh> GetRHIMesh() const = 0;
+		virtual std::shared_ptr<NLS::Render::RHIMesh> GetRHIMesh() const = 0;
 	};
 }

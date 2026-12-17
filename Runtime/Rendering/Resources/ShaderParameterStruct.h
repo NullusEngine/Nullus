@@ -14,19 +14,19 @@
 #include "Rendering/ShaderCompiler/ShaderCompilationTypes.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     class Shader;
 
     struct ShaderParameterMember
     {
         std::string name;
-        RHI::BindingType type = RHI::BindingType::UniformBuffer;
+        BindingType type = BindingType::UniformBuffer;
         uint32_t binding = 0u;
         uint32_t count = 1u;
         uint32_t byteSize = 0u;
         uint32_t elementStride = 0u;
-        RHI::ShaderStageMask stageMask = RHI::ShaderStageMask::Compute;
+        ShaderStageMask stageMask = ShaderStageMask::Compute;
         bool required = true;
     };
 
@@ -34,15 +34,15 @@ namespace NLS::Render::Resources
     {
         std::string debugName;
         ShaderParameterGroupKind groupKind = ShaderParameterGroupKind::Pass;
-        uint32_t descriptorSet = RHI::BindingPointMap::kPassDescriptorSet;
-        uint32_t registerSpace = RHI::BindingPointMap::kPassBindingSpace;
+        uint32_t descriptorSet = BindingPointMap::kPassDescriptorSet;
+        uint32_t registerSpace = BindingPointMap::kPassBindingSpace;
         std::vector<ShaderParameterMember> members;
     };
 
     struct GlobalShader
     {
         std::string debugName;
-        ShaderCompiler::ShaderStage stage = ShaderCompiler::ShaderStage::Compute;
+        ShaderCompilationStage stage = ShaderCompilationStage::Compute;
         Shader* shader = nullptr;
         ShaderParameterStruct parameters;
     };
@@ -50,23 +50,23 @@ namespace NLS::Render::Resources
     struct ShaderParameterBindingValue
     {
         std::string name;
-        RHI::BindingType type = RHI::BindingType::UniformBuffer;
-        std::shared_ptr<RHI::RHIBuffer> buffer;
+        BindingType type = BindingType::UniformBuffer;
+        std::shared_ptr<RHIBuffer> buffer;
         uint64_t bufferOffset = 0u;
         uint64_t bufferRange = 0u;
         uint32_t elementStride = 0u;
-        std::shared_ptr<RHI::RHITextureView> textureView;
-        std::shared_ptr<RHI::RHISampler> sampler;
+        std::shared_ptr<RHITextureView> textureView;
+        std::shared_ptr<RHISampler> sampler;
 
         static ShaderParameterBindingValue UniformBuffer(
             std::string name,
-            std::shared_ptr<RHI::RHIBuffer> buffer,
+            std::shared_ptr<RHIBuffer> buffer,
             const uint64_t range,
             const uint64_t offset = 0u)
         {
             return {
                 std::move(name),
-                RHI::BindingType::UniformBuffer,
+                BindingType::UniformBuffer,
                 std::move(buffer),
                 offset,
                 range,
@@ -78,14 +78,14 @@ namespace NLS::Render::Resources
 
         static ShaderParameterBindingValue StructuredBuffer(
             std::string name,
-            std::shared_ptr<RHI::RHIBuffer> buffer,
+            std::shared_ptr<RHIBuffer> buffer,
             const uint64_t range,
             const uint64_t offset = 0u,
             const uint32_t elementStride = sizeof(uint32_t))
         {
             return {
                 std::move(name),
-                RHI::BindingType::StructuredBuffer,
+                BindingType::StructuredBuffer,
                 std::move(buffer),
                 offset,
                 range,
@@ -97,14 +97,14 @@ namespace NLS::Render::Resources
 
         static ShaderParameterBindingValue StorageBuffer(
             std::string name,
-            std::shared_ptr<RHI::RHIBuffer> buffer,
+            std::shared_ptr<RHIBuffer> buffer,
             const uint64_t range,
             const uint64_t offset = 0u,
             const uint32_t elementStride = sizeof(uint32_t))
         {
             return {
                 std::move(name),
-                RHI::BindingType::StorageBuffer,
+                BindingType::StorageBuffer,
                 std::move(buffer),
                 offset,
                 range,
@@ -116,11 +116,11 @@ namespace NLS::Render::Resources
 
         static ShaderParameterBindingValue Texture(
             std::string name,
-            std::shared_ptr<RHI::RHITextureView> textureView)
+            std::shared_ptr<RHITextureView> textureView)
         {
             return {
                 std::move(name),
-                RHI::BindingType::Texture,
+                BindingType::Texture,
                 nullptr,
                 0u,
                 0u,
@@ -132,11 +132,11 @@ namespace NLS::Render::Resources
 
         static ShaderParameterBindingValue RWTexture(
             std::string name,
-            std::shared_ptr<RHI::RHITextureView> textureView)
+            std::shared_ptr<RHITextureView> textureView)
         {
             return {
                 std::move(name),
-                RHI::BindingType::RWTexture,
+                BindingType::RWTexture,
                 nullptr,
                 0u,
                 0u,
@@ -162,20 +162,20 @@ namespace NLS::Render::Resources
             switch (groupKind)
             {
             case ShaderParameterGroupKind::Frame:
-                m_struct.registerSpace = RHI::BindingPointMap::kFrameBindingSpace;
+                m_struct.registerSpace = BindingPointMap::kFrameBindingSpace;
                 break;
             case ShaderParameterGroupKind::Material:
-                m_struct.registerSpace = RHI::BindingPointMap::kMaterialBindingSpace;
+                m_struct.registerSpace = BindingPointMap::kMaterialBindingSpace;
                 break;
             case ShaderParameterGroupKind::Object:
-                m_struct.registerSpace = RHI::BindingPointMap::kObjectBindingSpace;
+                m_struct.registerSpace = BindingPointMap::kObjectBindingSpace;
                 break;
             case ShaderParameterGroupKind::Pass:
             default:
-                m_struct.registerSpace = RHI::BindingPointMap::kPassBindingSpace;
+                m_struct.registerSpace = BindingPointMap::kPassBindingSpace;
                 break;
             }
-            m_struct.descriptorSet = RHI::BindingPointMap::GetDescriptorSetIndex(m_struct.registerSpace);
+            m_struct.descriptorSet = BindingPointMap::GetDescriptorSetIndex(m_struct.registerSpace);
             return *this;
         }
 
@@ -183,51 +183,51 @@ namespace NLS::Render::Resources
             std::string name,
             const uint32_t binding,
             const uint32_t byteSize,
-            const RHI::ShaderStageMask stageMask)
+            const ShaderStageMask stageMask)
         {
-            return AddMember(std::move(name), RHI::BindingType::UniformBuffer, binding, byteSize, stageMask);
+            return AddMember(std::move(name), BindingType::UniformBuffer, binding, byteSize, stageMask);
         }
 
         ShaderParameterStructBuilder& AddStructuredBuffer(
             std::string name,
             const uint32_t binding,
-            const RHI::ShaderStageMask stageMask,
+            const ShaderStageMask stageMask,
             const uint32_t elementStride = sizeof(uint32_t))
         {
-            return AddMember(std::move(name), RHI::BindingType::StructuredBuffer, binding, 0u, stageMask, elementStride);
+            return AddMember(std::move(name), BindingType::StructuredBuffer, binding, 0u, stageMask, elementStride);
         }
 
         ShaderParameterStructBuilder& AddStorageBuffer(
             std::string name,
             const uint32_t binding,
-            const RHI::ShaderStageMask stageMask,
+            const ShaderStageMask stageMask,
             const uint32_t elementStride = sizeof(uint32_t))
         {
-            return AddMember(std::move(name), RHI::BindingType::StorageBuffer, binding, 0u, stageMask, elementStride);
+            return AddMember(std::move(name), BindingType::StorageBuffer, binding, 0u, stageMask, elementStride);
         }
 
         ShaderParameterStructBuilder& AddTexture(
             std::string name,
             const uint32_t binding,
-            const RHI::ShaderStageMask stageMask)
+            const ShaderStageMask stageMask)
         {
-            return AddMember(std::move(name), RHI::BindingType::Texture, binding, 0u, stageMask);
+            return AddMember(std::move(name), BindingType::Texture, binding, 0u, stageMask);
         }
 
         ShaderParameterStructBuilder& AddRWTexture(
             std::string name,
             const uint32_t binding,
-            const RHI::ShaderStageMask stageMask)
+            const ShaderStageMask stageMask)
         {
-            return AddMember(std::move(name), RHI::BindingType::RWTexture, binding, 0u, stageMask);
+            return AddMember(std::move(name), BindingType::RWTexture, binding, 0u, stageMask);
         }
 
         ShaderParameterStructBuilder& AddSampler(
             std::string name,
             const uint32_t binding,
-            const RHI::ShaderStageMask stageMask)
+            const ShaderStageMask stageMask)
         {
-            return AddMember(std::move(name), RHI::BindingType::Sampler, binding, 0u, stageMask);
+            return AddMember(std::move(name), BindingType::Sampler, binding, 0u, stageMask);
         }
 
         [[nodiscard]] ShaderParameterStruct Build() const
@@ -238,10 +238,10 @@ namespace NLS::Render::Resources
     private:
         ShaderParameterStructBuilder& AddMember(
             std::string name,
-            const RHI::BindingType type,
+            const BindingType type,
             const uint32_t binding,
             const uint32_t byteSize,
-            const RHI::ShaderStageMask stageMask,
+            const ShaderStageMask stageMask,
             const uint32_t elementStride = 0u)
         {
             m_struct.members.push_back({
@@ -260,21 +260,21 @@ namespace NLS::Render::Resources
         ShaderParameterStruct m_struct;
     };
 
-    inline RHI::RHIBindingLayoutDesc BuildBindingLayoutDescFromShaderParameters(
+    inline RHIBindingLayoutDesc BuildBindingLayoutDescFromShaderParameters(
         const ShaderParameterStruct& parameters,
         std::string_view debugName = {})
     {
         auto isRendererOwnedObjectIndexConstant = [&parameters](const ShaderParameterMember& member)
         {
             return parameters.groupKind == ShaderParameterGroupKind::Object &&
-                parameters.registerSpace == RHI::BindingPointMap::kObjectBindingSpace &&
+                parameters.registerSpace == BindingPointMap::kObjectBindingSpace &&
                 member.name == "ObjectIndexConstants" &&
-                member.type == RHI::BindingType::UniformBuffer &&
+                member.type == BindingType::UniformBuffer &&
                 member.binding == 1u &&
-                member.byteSize == sizeof(NLS::Render::Data::ObjectDrawConstants);
+                member.byteSize == sizeof(NLS::Render::ObjectDrawConstants);
         };
 
-        RHI::RHIBindingLayoutDesc desc;
+        RHIBindingLayoutDesc desc;
         desc.debugName = debugName.empty()
             ? parameters.debugName + "BindingLayout"
             : std::string(debugName);
@@ -298,7 +298,7 @@ namespace NLS::Render::Resources
         return desc;
     }
 
-    inline std::vector<RHI::RHIBindingLayoutDesc> BuildBindingLayoutDescsFromShaderParameters(
+    inline std::vector<RHIBindingLayoutDesc> BuildBindingLayoutDescsFromShaderParameters(
         const std::vector<ShaderParameterStruct>& parameterStructs,
         std::string_view debugNamePrefix = {})
     {
@@ -313,7 +313,7 @@ namespace NLS::Render::Resources
         if (!hasAnyParameters)
             return {};
 
-        std::vector<RHI::RHIBindingLayoutDesc> layoutDescs(maxSetIndex + 1u);
+        std::vector<RHIBindingLayoutDesc> layoutDescs(maxSetIndex + 1u);
         for (uint32_t setIndex = 0u; setIndex < layoutDescs.size(); ++setIndex)
         {
             layoutDescs[setIndex].debugName = debugNamePrefix.empty()
@@ -329,11 +329,11 @@ namespace NLS::Render::Resources
             for (const auto& member : parameters.members)
             {
                 if (parameters.groupKind == ShaderParameterGroupKind::Object &&
-                    parameters.registerSpace == RHI::BindingPointMap::kObjectBindingSpace &&
+                    parameters.registerSpace == BindingPointMap::kObjectBindingSpace &&
                     member.name == "ObjectIndexConstants" &&
-                    member.type == RHI::BindingType::UniformBuffer &&
+                    member.type == BindingType::UniformBuffer &&
                     member.binding == 1u &&
-                    member.byteSize == sizeof(NLS::Render::Data::ObjectDrawConstants))
+                    member.byteSize == sizeof(NLS::Render::ObjectDrawConstants))
                 {
                     continue;
                 }
@@ -354,13 +354,13 @@ namespace NLS::Render::Resources
         return layoutDescs;
     }
 
-    inline RHI::RHIBindingSetDesc BuildBindingSetDescFromShaderParameters(
+    inline RHIBindingSetDesc BuildBindingSetDescFromShaderParameters(
         const ShaderParameterStruct& parameters,
-        std::shared_ptr<RHI::RHIBindingLayout> layout,
+        std::shared_ptr<RHIBindingLayout> layout,
         const std::vector<ShaderParameterBindingValue>& values,
         std::string_view debugName)
     {
-        RHI::RHIBindingSetDesc desc;
+        RHIBindingSetDesc desc;
         desc.layout = std::move(layout);
         desc.debugName = std::string(debugName);
         desc.entries.reserve(parameters.members.size());

@@ -1,5 +1,10 @@
 #include "ArchiveWriter.h"
 
+#include "Core/Filesystem/FileSystem.h"
+#include "Core/Filesystem/FileSystemQuery.h"
+
+#include "Filesystem/FileSystemQuery.h"
+
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -140,11 +145,19 @@ bool ZipArchiveWriter::AddDirectory(
     std::string* error,
     const std::function<bool(const std::string&)>& executable)
 {
+    // `directoryError` is kept: the iterator below takes it and breaks on failure.
     std::error_code directoryError;
-    if (!std::filesystem::is_directory(sourceDirectory, directoryError))
+    // "missing" was previously said for every failure; a directory present but unreadable is a
+    // different problem and the message now says which.
+    const NLS::Core::StatusResult directoryStatus =
+        NLS::Core::FilesystemQuery::IsDirectory(sourceDirectory);
+    if (!directoryStatus.Ok() || !directoryStatus.value)
     {
         if (error != nullptr)
-            *error = "zip: directory missing '" + sourceDirectory.string() + "'";
+            *error = directoryStatus.error == NLS::Core::kFileSystemErrorNotFound
+                ? "zip: directory missing '" + sourceDirectory.string() + "'"
+                : "zip: directory unreadable '" + sourceDirectory.string() + "' (" +
+                    NLS::Core::FilesystemQuery::DescribeError(directoryStatus.error) + ")";
         return false;
     }
     std::vector<std::filesystem::path> files;
@@ -189,12 +202,26 @@ bool ZipArchiveWriter::Write(std::string* error)
             *error = "zip: more than 65535 entries requires ZIP64, which is not supported";
         return false;
     }
-    std::error_code directoryError;
+    // Create the parent through the facade so a failure is reported here rather than surfacing later
+    // as an opaque ofstream failure.
     if (!m_destination.parent_path().empty())
-        std::filesystem::create_directories(m_destination.parent_path(), directoryError);
+    {
+        std::string directoryDiagnostics;
+        if (!NLS::Core::GetFileSystem().CreatePath(m_destination.parent_path().string(),
+                &directoryDiagnostics))
+        {
+            if (error != nullptr)
+                *error = "zip: cannot create directory '" + m_destination.parent_path().string() +
+                    "' (" + directoryDiagnostics + ")";
+            return false;
+        }
+    }
 
     const auto temporary = m_destination.string() + ".tmp";
-    std::filesystem::remove(temporary, directoryError);
+    // A leftover temporary from an interrupted run is removed, and a failure here is deliberately
+    // not fatal: the ofstream below truncates anyway, so a refusal to delete it would only add noise.
+    std::error_code removeError;
+    (void)NLS::Core::GetFileSystem().Delete(temporary, /*recurse=*/false);
     std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
     if (!output)
     {
@@ -303,16 +330,60 @@ bool ZipArchiveWriter::Write(std::string* error)
     }
     output.close();
 
-    std::error_code renameError;
-    std::filesystem::remove(m_destination, renameError);
-    std::filesystem::rename(temporary, m_destination, renameError);
-    if (renameError)
+    // ORDER IS LOAD-BEARING, and the previous code had it backwards: it removed the destination
+    // BEFORE renaming the temporary into place, so a crash between the two left NO archive -- the old
+    // one gone and the new one not yet moved in.
+    //
+    // Three renames, because std::filesystem::rename does not overwrite an existing file on Windows:
+    //   1. temporary -> destination.new      (safe: this code owns .new, no reader uses it)
+    //   2. destination -> destination.old    (best-effort: nothing to displace on a first commit)
+    //   3. destination.new -> destination    (on failure, .old is restored)
+    // then .old is removed only once the new archive is confirmed in place.
+    //
+    // Every interruption point leaves a readable archive at .new, .old or the destination.
+    const std::string incoming = m_destination.string() + ".new";
+    const std::string displaced = m_destination.string() + ".old";
+
+    // The result was discarded even before the rename below was converted; the error_code existed only to buy the
+    // non-throwing overload.
+    (void)NLS::Core::GetFileSystem().Delete(incoming, /*recurse=*/false);
+    // AtomicMove: the first step of the commit sequence. A copy fallback would leave the archive in two places,
+    // which is the state the .new/.old scheme exists to avoid.
+    std::string incomingMoveDiagnostics;
+    if (!NLS::Core::GetFileSystem().AtomicMove(temporary, incoming, &incomingMoveDiagnostics))
     {
-        std::filesystem::remove(temporary, renameError);
+        (void)NLS::Core::GetFileSystem().Delete(temporary, /*recurse=*/false);
         if (error != nullptr)
             *error = "zip: cannot commit '" + m_destination.string() + "'";
         return false;
     }
+
+    // displaceError is still needed by the existence probe below, so it stays declared even though this
+    // removal's own result is dropped (the .old file is overwritten deliberately).
+    std::error_code displaceError;
+    (void)NLS::Core::GetFileSystem().Delete(displaced, /*recurse=*/false);
+    // The result was NOT inspected in the original either: a failure here surfaces at the next step, which then
+    // restores .old. Keeping the result dropped preserves that.
+    if (std::filesystem::exists(m_destination, displaceError))
+        (void)NLS::Core::GetFileSystem().AtomicMove(m_destination.string(), displaced, nullptr);
+
+    std::error_code finalError;
+    std::string finalMoveDiagnostics;
+    if (!NLS::Core::GetFileSystem().AtomicMove(incoming, m_destination.string(), &finalMoveDiagnostics))
+    {
+        // The previous archive is still at .old, so restore it and drop the incoming file.
+        // Restored best-effort; the caller is told the commit failed either way, and the .old file remains on disk
+        // as the recoverable copy. The original did not inspect this result either.
+        (void)NLS::Core::GetFileSystem().AtomicMove(displaced, m_destination.string(), nullptr);
+        (void)NLS::Core::GetFileSystem().Delete(incoming, /*recurse=*/false);
+        if (error != nullptr)
+            *error = "zip: cannot commit '" + m_destination.string() + "'";
+        return false;
+    }
+
+    // Only after the new archive is confirmed in place is the displaced one discarded.
+    std::error_code cleanupError;
+    (void)NLS::Core::GetFileSystem().Delete(displaced, /*recurse=*/false);
     return true;
 }
 } // namespace NLS::Build

@@ -8,6 +8,7 @@
 
 #include "BaseDef.h"
 #include "TypeKey.h"
+#include "TypeKind.h"
 #include "MetaManager.h"
 
 #include "Constructor.h"
@@ -36,6 +37,13 @@ namespace NLS::meta
         bool isFloatingPoint : 1;
         bool isPointer : 1;
         bool isClass : 1;
+        bool isObject : 1 = false;
+
+        // sizeof of the registered C++ type, filled at registration. Consumers
+        // use it to pick a scalar width instead of parsing the type name.
+        // An array handle shares this TypeData and reports the element size;
+        // a pointer type reports the pointer size.
+        std::uint32_t size = 0u;
 
         MetaManager meta;
 
@@ -43,6 +51,35 @@ namespace NLS::meta
         unsigned generation = 0;
         std::string name;
         TypeKey ownerModuleKey = InvalidTypeKey;
+        TypeKey reflectedBaseKey = InvalidTypeKey;
+        const void* (*castToReflectedBase)(const void*, bool isObjectPointer) = nullptr;
+        // Native numeric types install their own checked JSON conversion when
+        // registered, so consumers do not need a per-type dispatch table.
+        Variant (*readNumericJson)(const Json&) = nullptr;
+        Json (*writeNumericJson)(const Variant&) = nullptr;
+        Json (*writeStringJson)(const Variant&) = nullptr;
+        Variant (*readStringJson)(const Json&) = nullptr;
+
+        // Shared classification, filled once after every module has finished
+        // Define. Consumers project it onto their own richer enum instead of
+        // re-deriving the answer from the type name each time.
+        TypeKind kind = TypeKind::Unknown;
+
+        // Filled once in ClassifyTypes, after every module has defined its
+        // types, so consumers never rebuild these lists. allBases is
+        // breadth-first and already includes the ReflectionBase fallback edge.
+        std::vector<Type> allBases;
+        bool allBasesBuilt = false;
+        std::vector<Field> allFields;
+        std::vector<Function> allStaticMethods;
+        bool allFieldsBuilt = false;
+        bool allStaticMethodsBuilt = false;
+
+        // "Array<...>" spelling of this type's name, built once when the
+        // classification runs. An array is not a separate entry in the table --
+        // it is this same TypeData viewed through a handle that sets the array
+        // flag -- so GetName() cannot compose it per call without allocating.
+        std::string arrayName;
 
         // enum type
         Enum enumeration;
@@ -83,7 +120,9 @@ namespace NLS::meta
         TypeData(void);
         TypeData(const std::string &name);
         TypeData(TypeKey key, const std::string &name, TypeKey ownerModuleKey);
+        TypeData(TypeData &&) noexcept = default;
         TypeData &operator=(const TypeData &) = delete;
+        TypeData &operator=(TypeData &&) noexcept = default;
 
         void ResetForUnload(void);
 

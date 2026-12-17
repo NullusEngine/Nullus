@@ -1,103 +1,132 @@
 #include "Panels/ProjectSettings.h"
+#include "Panels/EditorPanelPrimitives.h"
 
 #include <Reflection/Field.h>
 #include <Reflection/RuntimeMetaProperties.h>
 #include <Reflection/Variant.h>
 #include <ServiceLocator.h>
-#include <imgui.h>
+#include <UI/Controls/Button.h>
+#include <UI/Controls/Label.h>
+#include <UI/Controls/ScrollView.h>
+#include <UI/Controls/TextField.h>
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <map>
 
 #include "../Core/Context.h"
 #include "Core/Editor.h"
 #include "Core/EditorInteractionBlocker.h"
+#include "Core/EditorStyle.h"
 #include "Inspector/InspectorUndo.h"
 #include "Inspector/InspectorTypes.h"
-#include "Inspector/InspectorView.h"
+#include "Core/PanelsManager.h"
 #include "Inspector/ProjectSettingsTargetAdapter.h"
+#include "Settings/EditorPrefs.h"
 #include "Settings/EditorSettings.h"
 #include "Settings/EditorSettingsPersistence.h"
 #include "Undo/EditorUndoService.h"
 
 namespace
 {
-constexpr float kSettingsWidth = 760.0f;
+constexpr float kSettingsWidth = 860.0f;
 constexpr float kSettingsHeight = 560.0f;
-constexpr float kCategoryWidth = 210.0f;
-
-void CopyToBuffer(const std::string& p_value, char (&p_buffer)[128])
-{
-    std::fill(std::begin(p_buffer), std::end(p_buffer), '\0');
-    const auto copyLength = (std::min)(p_value.size(), sizeof(p_buffer) - 1);
-    if (copyLength > 0)
-        std::memcpy(p_buffer, p_value.data(), copyLength);
-}
+constexpr float kDefaultSplitterWidth = 150.0f;
+constexpr float kMinSplitterWidth = 120.0f;
+constexpr float kMaxSplitterWidth = 320.0f;
+constexpr float kToolbarHeight = 29.0f;
+constexpr float kHeaderHeight = 24.0f;
+constexpr float kFooterHeight = 28.0f;
+// These are persisted in EditorPrefs under the same keys.
+constexpr const char* kSplitterKey = "SettingsWindow_m_SplitterPos";
+constexpr const char* kCurrentProviderKey = "SettingsWindow_Preferences_current_provider";
+constexpr const char* kSearchKey = "SettingsWindow_SearchText";
 
 bool RequiresRestart(const NLS::meta::Field& p_field)
 {
-    return p_field.GetMeta().GetProperty<NLS::meta::RequiresRestart>() != nullptr;
+    return p_field.GetMeta().HasTag("RequiresRestart");
 }
 
-NLS::Editor::Undo::EditorUndoService* TryGetUndoService()
+NLS::Editor::EditorUndoService* TryGetUndoService()
 {
-    return NLS::Core::ServiceLocator::Contains<NLS::Editor::Undo::EditorUndoService>()
-        ? &NLS::Core::ServiceLocator::Get<NLS::Editor::Undo::EditorUndoService>()
+    return NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>()
+        ? &NLS::Core::ServiceLocator::Get<NLS::Editor::EditorUndoService>()
         : nullptr;
 }
 
-NLS::Editor::Undo::UndoScopeId MakeProjectSettingsUndoScope(const std::string& p_settingId)
+NLS::Editor::UndoScopeId MakeProjectSettingsUndoScope(const std::string& p_settingId)
 {
-    return NLS::Editor::Inspector::MakeInspectorUndoScope(
-        NLS::Editor::Inspector::InspectorTargetHandle::FromAsset(
-            NLS::Editor::Inspector::InspectorTargetKind::ProjectSettings,
+    return NLS::Editor::MakeInspectorUndoScope(
+        NLS::Editor::InspectorTargetHandle::FromAsset(
+            NLS::Editor::InspectorTargetKind::ProjectSettings,
             p_settingId));
 }
 
-bool AffectsProjectSettings(const NLS::Editor::Undo::UndoHistoryEvent& p_event)
+bool AffectsProjectSettings(const NLS::Editor::UndoHistoryEvent& p_event)
 {
     return std::any_of(
         p_event.scopes.begin(),
         p_event.scopes.end(),
-        [](const NLS::Editor::Undo::UndoScopeId& scope)
+        [](const NLS::Editor::UndoScopeId& scope)
         {
-            return scope.kind == NLS::Editor::Undo::UndoScopeKind::ProjectSettings;
+            return scope.kind == NLS::Editor::UndoScopeKind::ProjectSettings;
         });
+}
+
+std::string CategoryGroup(const std::string& categoryPath)
+{
+    const auto slash = categoryPath.find('/');
+    return slash == std::string::npos ? categoryPath : categoryPath.substr(0, slash);
+}
+
+void PlaceElement(NLS::UI::UIElement& element, float x, float y, float w, float h)
+{
+    auto layout = element.GetLayout();
+    layout.mode = NLS::UI::UILayoutMode::Absolute;
+    layout.offsetMin = {x, y};
+    layout.size = {(std::max)(0.0f, w), (std::max)(0.0f, h)};
+    layout.clipChildren = true;
+    element.SetLayout(layout);
 }
 }
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
-ProjectSettings::ProjectSettings(
-    const std::string& p_title,
-    bool p_opened,
-    const UI::PanelWindowSettings& p_windowSettings)
-    : UI::PanelWindow(p_title, false, p_windowSettings),
-      m_opened(p_opened)
+ProjectSettings::ProjectSettings(const std::string& title, bool opened, PanelsManager& panels)
+    : UI::Panel({.name = title, .identity = "project-settings", .dock = UI::EPanelDock::Floating,
+          .opened = false, .persistLayout = false}), m_panels(panels), m_inspector("Settings Properties", true)
 {
-    NLS::Editor::Inspector::ProjectSettingsTargetAdapter::BindRegistry(m_registry);
-    m_inspectorView = &CreateWidget<NLS::Editor::Inspector::InspectorView>();
-    m_inspectorView->SetLocked(true);
-    m_inspectorView->SetToolbarVisible(false);
-    m_propertyChangedListener = m_inspectorView->PropertyChangedEvent += [this](const NLS::Editor::Inspector::PropertyNode& property)
+    ProjectSettingsTargetAdapter::BindRegistry(m_registry);
+    m_inspector.SetPropertyCommitted([this](const NLS::Editor::PropertyNode& property)
     {
-        if (property.target.kind != NLS::Editor::Inspector::InspectorTargetKind::ProjectSettings)
+        if (property.target.kind != NLS::Editor::InspectorTargetKind::ProjectSettings)
             return;
 
         const auto* setting = m_registry.Find(property.target.resourcePath);
         if (setting == nullptr)
             return;
 
+        MarkContentDirty();
         m_dirtySettings.insert(setting->id);
         const auto field = setting->type.GetField(property.fieldName);
         if (field.IsValid() && RequiresRestart(field))
             m_restartRequiredFields.insert(setting->id + "." + property.fieldName);
         ApplyLiveSettings();
-    };
+        if (setting->id == "editor.general" && property.fieldName == "darkTheme")
+        {
+            SetEditorThemeKind(EditorSettings::GetGeneralSettingsObject().darkTheme
+                ? EditorThemeKind::Dark : EditorThemeKind::Light);
+            SaveEditorTheme();
+        }
+        // Apply-on-change: persist immediately so a crash or kill cannot lose edits, instead of
+        // waiting for window close.
+        SaveIfDirty();
+    });
+    SetOpened(opened);
     if (auto* undo = TryGetUndoService())
     {
-        m_undoHistoryListener = undo->SubscribeHistoryChanged([this](const Undo::UndoHistoryEvent& event)
+        m_undoHistoryListener = undo->SubscribeHistoryChanged([this](const UndoHistoryEvent& event)
         {
             HandleUndoHistoryEvent(event);
         });
@@ -111,54 +140,35 @@ ProjectSettings::~ProjectSettings()
         if (auto* undo = TryGetUndoService())
             undo->UnsubscribeHistoryChanged(m_undoHistoryListener);
     }
-    if (m_inspectorView != nullptr)
-        m_inspectorView->PropertyChangedEvent -= m_propertyChangedListener;
-    NLS::Editor::Inspector::ProjectSettingsTargetAdapter::UnbindRegistry(m_registry);
+    SaveIfDirty();
+    if (IsOpened()) SetSettingsWindowBlocksSceneInput(false);
+    NLS::Editor::ProjectSettingsTargetAdapter::UnbindRegistry(m_registry);
 }
 
-void ProjectSettings::Open()
+void ProjectSettings::OnOpenChanged(bool opened)
 {
+    SetSettingsWindowBlocksSceneInput(opened);
+    if (!opened) { SaveIfDirty(); return; }
     EnsureInitialized();
-    if (!m_opened)
-    {
-        m_opened = true;
-        Core::SetSettingsWindowBlocksSceneInput(true);
-    }
-}
-
-void ProjectSettings::Close()
-{
-    if (m_opened)
-    {
-        SaveIfDirty();
-        m_opened = false;
-        Core::SetSettingsWindowBlocksSceneInput(false);
-    }
-}
-
-void ProjectSettings::DrawModal()
-{
-    DrawSettingsModal();
-}
-
-bool ProjectSettings::IsModalOpen() const
-{
-    return m_opened;
+    const auto surface = m_panels.GetSurfaceSize();
+    const float width = (std::min)(kSettingsWidth, surface.x);
+    const float height = (std::min)(kSettingsHeight, surface.y);
+    SetRect({(surface.x - width) * 0.5f, (surface.y - height) * 0.5f, width, height});
 }
 
 std::string ProjectSettings::ChooseSelectionAfterSearch(
-    const Settings::EditorSettingsRegistry& p_registry,
+    const EditorSettingsRegistry& p_registry,
     const std::string& p_currentSelection,
     const std::string& p_searchText)
 {
-    const auto visible = p_registry.Search(p_searchText);
+    const auto visible = p_registry.SearchByScope(p_searchText, EditorSettingPersistenceScope::User);
     if (visible.empty())
         return {};
 
     const auto currentIt = std::find_if(
         visible.begin(),
         visible.end(),
-        [&p_currentSelection](const Settings::EditorSettingObject* p_object)
+        [&p_currentSelection](const EditorSettingObject* p_object)
         {
             return p_object != nullptr && p_object->id == p_currentSelection;
         });
@@ -168,9 +178,17 @@ std::string ProjectSettings::ChooseSelectionAfterSearch(
     return visible.front()->id;
 }
 
-void ProjectSettings::_Draw_Impl()
+void ProjectSettings::LoadWindowState()
 {
-    DrawSettingsModal();
+    auto& prefs = EditorPrefs::Instance();
+    const double splitter = prefs.GetFloat(kSplitterKey, kDefaultSplitterWidth);
+    if (splitter > 0.0)
+        m_splitterWidth = (std::clamp)(static_cast<float>(splitter), kMinSplitterWidth, kMaxSplitterWidth);
+    if (m_searchText.empty())
+        m_searchText = prefs.GetString(kSearchKey, "");
+    if (m_selectedSettingId.empty())
+        m_selectedSettingId = prefs.GetString(kCurrentProviderKey, "");
+    m_windowStateLoaded = true;
 }
 
 void ProjectSettings::EnsureInitialized()
@@ -178,146 +196,228 @@ void ProjectSettings::EnsureInitialized()
     if (m_initialized)
         return;
 
-    Settings::EditorSettings::RegisterSettingObjects(m_registry);
+    EditorSettings::RegisterSettingObjects(m_registry);
+    if (!m_windowStateLoaded)
+        LoadWindowState();
     // Context loaded these shared objects before the editor panels were created.
     // Loading again here would discard edits made through the Scene toolbar.
-    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::Context>())
-        Settings::EditorSettingsPersistence::Load(GetSettingsPath(), m_registry);
-    m_selectedSettingId = ChooseSelectionAfterSearch(m_registry, m_selectedSettingId, m_searchText);
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::Context>())
+        EditorSettingsPersistence::Load(GetSettingsPath(), m_registry);
+    // The theme file is authoritative; reflect it into the General page.
+    EditorSettings::GetGeneralSettingsObject().darkTheme = GetEditorThemeKind() == EditorThemeKind::Dark;
     m_initialized = true;
 }
 
-void ProjectSettings::DrawSettingsModal()
+void ProjectSettings::PrepareContent()
 {
-    Core::SetSettingsWindowBlocksSceneInput(m_opened);
-    if (!m_opened)
-        return;
-
     EnsureInitialized();
-    ImGui::SetNextWindowSize(ImVec2(kSettingsWidth, kSettingsHeight), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(680.0f, 460.0f), ImVec2(1100.0f, 820.0f));
-    if (!ImGui::Begin("Settings", &m_opened, ImGuiWindowFlags_NoDocking))
+    if (m_boundRegistryRevision != m_registry.GetRevision())
     {
-        ImGui::End();
-        Core::SetSettingsWindowBlocksSceneInput(m_opened);
-        if (!m_opened)
-            SaveIfDirty();
-        return;
-    }
-
-    DrawSearchRow();
-    ImGui::Separator();
-
-    const auto visibleObjects = m_registry.Search(m_searchText);
-    m_selectedSettingId = ChooseSelectionAfterSearch(m_registry, m_selectedSettingId, m_searchText);
-
-    const float contentHeight = ImGui::GetContentRegionAvail().y;
-    ImGui::BeginChild("##SettingsCategories", ImVec2(kCategoryWidth, contentHeight), true);
-    DrawCategoryList(visibleObjects);
-    ImGui::EndChild();
-
-    ImGui::SameLine();
-    ImGui::BeginChild("##SettingsDetails", ImVec2(0.0f, contentHeight), true);
-    DrawSelectedSettings();
-    ImGui::EndChild();
-
-    ImGui::End();
-
-    if (!m_opened)
-        SaveIfDirty();
-    Core::SetSettingsWindowBlocksSceneInput(m_opened);
-}
-
-void ProjectSettings::DrawSearchRow()
-{
-    char searchBuffer[128];
-    CopyToBuffer(m_searchText, searchBuffer);
-
-    ImGui::SetNextItemWidth((std::min)(360.0f, ImGui::GetContentRegionAvail().x));
-    if (ImGui::InputTextWithHint("##SettingsSearch", "Search", searchBuffer, sizeof(searchBuffer)))
-        m_searchText = searchBuffer;
-}
-
-void ProjectSettings::DrawCategoryList(const std::vector<const Settings::EditorSettingObject*>& p_visibleObjects)
-{
-    if (p_visibleObjects.empty())
-    {
-        ImGui::TextUnformatted("No results");
-        return;
-    }
-
-    std::string lastCategory;
-    for (const auto* object : p_visibleObjects)
-    {
-        if (object == nullptr)
-            continue;
-
-        if (lastCategory != object->categoryPath)
+        m_selectedSettingId = ChooseSelectionAfterSearch(m_registry, m_selectedSettingId, m_searchText);
+        InspectorTargetSet targets;
+        if (const auto* setting = m_registry.Find(m_selectedSettingId))
         {
-            if (!lastCategory.empty())
-                ImGui::Spacing();
-            lastCategory = object->categoryPath;
-            ImGui::TextColored(ImVec4(0.72f, 0.72f, 0.72f, 1.0f), "%s", lastCategory.c_str());
+            targets.targets.push_back(InspectorTargetHandle::FromAsset(
+                InspectorTargetKind::ProjectSettings, setting->id, {}, setting->type.GetName()));
         }
-
-        const bool selected = m_selectedSettingId == object->id;
-        if (ImGui::Selectable((object->displayName + "##" + object->id).c_str(), selected))
-            m_selectedSettingId = object->id;
+        m_inspector.SetEmbeddedTargets(std::move(targets), m_searchText);
+        m_boundRegistryRevision = m_registry.GetRevision();
+        MarkContentDirty();
     }
+    ObserveContent(m_closeRequested, m_splitterWidth, m_inspector.SynchronizeContent());
 }
 
-void ProjectSettings::DrawSelectedSettings()
+std::unique_ptr<UI::UIElement> ProjectSettings::BuildContent(float width, float height)
 {
-    auto* selected = m_registry.Find(m_selectedSettingId);
-    if (selected == nullptr)
+    if (std::exchange(m_closeRequested, false)) { Close(); return {}; }
+    if (m_boundRegistryRevision != m_registry.GetRevision())
+        (void)SynchronizeContent();
+    auto root = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "settings");
+    PlaceElement(*root, 0, 0, width, height);
+    ApplyPanelSurface(*root);
+
+    // Toolbar: search (300 wide), page reset, close.
+    auto search = std::make_unique<UI::TextField>("settings-search");
+    UI::TextFieldOptions options;
+    options.placeholder = "Search settings";
+    options.commitMode = UI::ETextFieldCommitMode::Continuous;
+    search->Synchronize(m_searchText, options);
+    ApplyPanelSearchField(*search);
+    search->AddEventListener(UI::UIEventType::ValueChanged, [this](UI::UIEvent& event) {
+        m_searchText = static_cast<const UI::TextField&>(*event.target).GetEditBuffer();
+        m_boundRegistryRevision = 0u;
+        EditorPrefs::Instance().SetString(kSearchKey, m_searchText);
+    });
+    const float searchWidth = (std::min)(300.0f, (std::max)(80.0f, width - 260.0f));
+    PlaceElement(*search, 4, 4, searchWidth, 25);
+    root->AddChild(std::move(search));
+
+    const bool hasSelection = m_registry.Find(m_selectedSettingId) != nullptr;
+    auto reset = std::make_unique<UI::Button>("settings-reset");
+    reset->SetText("Reset to Defaults");
+    const bool canReset = hasSelection && m_dirtySettings.contains(m_selectedSettingId);
+    reset->SetEnabled(canReset);
+    ApplyPanelControl(*reset);
+    if (canReset)
+        reset->AddEventListener(UI::UIEventType::Click, [this](UI::UIEvent&) { ResetSelectedSettings(); });
+    PlaceElement(*reset, 4 + searchWidth + 4, 4, 120, 25);
+    root->AddChild(std::move(reset));
+
+    auto close = std::make_unique<UI::Button>("settings-close");
+    close->SetText("Close");
+    ApplyPanelControl(*close);
+    close->AddEventListener(UI::UIEventType::Click, [this](UI::UIEvent&) { m_closeRequested = true; });
+    PlaceElement(*close, width - 60, 4, 56, 25);
+    root->AddChild(std::move(close));
+
+    const float categoryWidth = (std::clamp)(m_splitterWidth, kMinSplitterWidth,
+        (std::min)(kMaxSplitterWidth, (std::max)(kMinSplitterWidth, width * 0.45f)));
+    const float bodyTop = kToolbarHeight;
+    const float bodyHeight = (std::max)(1.0f, height - bodyTop - 4);
+
+    // Left: category tree (grouped by first path segment).
+    auto categories = std::make_unique<UI::ScrollView>("settings-categories");
+    UI::ScrollViewOptions scroll;
+    scroll.region.size = {categoryWidth, bodyHeight};
+    scroll.region.offset = {4, bodyTop};
+    scroll.region.border = false;
+    categories->Synchronize(scroll);
+    float y = 4;
+    std::string currentGroup;
+    for (const auto* object : m_registry.SearchByScope(m_searchText, EditorSettingPersistenceScope::User))
     {
-        ImGui::TextUnformatted("No settings selected");
-        return;
+        const std::string group = CategoryGroup(object->categoryPath);
+        if (group != currentGroup)
+        {
+            currentGroup = group;
+            auto header = std::make_unique<UI::Label>("settings-group/" + group);
+            header->SetText(group);
+            header->AddClass("editor-panel-header");
+            PlaceElement(*header, 6, y, categoryWidth - 12, 20);
+            categories->AddChild(std::move(header));
+            y += 24;
+        }
+        auto button = std::make_unique<UI::Button>(object->id);
+        std::string text = object->displayName;
+        if (m_dirtySettings.contains(object->id))
+            text += " *";
+        button->SetText(std::move(text));
+        button->SetSelected(object->id == m_selectedSettingId);
+        ApplyPanelControl(*button, object->id == m_selectedSettingId);
+        const std::string id = object->id;
+        button->AddEventListener(UI::UIEventType::Click, [this, id](UI::UIEvent&) {
+            m_selectedSettingId = id;
+            m_boundRegistryRevision = 0u;
+            EditorPrefs::Instance().SetString(kCurrentProviderKey, id);
+        });
+        PlaceElement(*button, 14, y, categoryWidth - 20, 25);
+        categories->AddChild(std::move(button));
+        y += 29;
     }
+    categories->SetContentExtent({categoryWidth, y});
+    root->AddChild(std::move(categories));
 
-    ImGui::TextUnformatted(selected->displayName.c_str());
-    ImGui::Separator();
+    // Splitter between tree and detail (drag to resize, persisted).
+    auto& splitter = AddPanelSplitter(*root, "settings-splitter", categoryWidth + 2, bodyTop, 4, bodyHeight);
+    splitter.AddEventListener(UI::UIEventType::PointerDown, [this](UI::UIEvent& event) {
+        m_draggingSplitter = true;
+        event.requestPointerCapture = true;
+    });
+    splitter.AddEventListener(UI::UIEventType::PointerMove, [this](UI::UIEvent& event) {
+        if (m_draggingSplitter)
+            m_splitterWidth = (std::clamp)(event.position.x - 4.0f, kMinSplitterWidth, kMaxSplitterWidth);
+    });
+    const auto finishSplit = [this](UI::UIEvent&) {
+        if (!std::exchange(m_draggingSplitter, false))
+            return;
+        MarkContentDirty();
+        EditorPrefs::Instance().SetFloat(kSplitterKey, m_splitterWidth);
+    };
+    splitter.AddEventListener(UI::UIEventType::PointerUp, finishSplit);
+    splitter.AddEventListener(UI::UIEventType::PointerCancel, finishSplit);
 
-    NLS::Editor::Inspector::InspectorTargetSet targets;
-    targets.targets.push_back(NLS::Editor::Inspector::InspectorTargetHandle::FromAsset(
-        NLS::Editor::Inspector::InspectorTargetKind::ProjectSettings,
-        selected->id,
-        {},
-        selected->type.GetName()));
-    m_inspectorView->SetSearchText(m_searchText);
-    m_inspectorView->SetTargets(std::move(targets));
+    const float detailX = categoryWidth + 10;
+    const float detailWidth = (std::max)(1.0f, width - detailX - 4);
+    const float footerHeight = m_restartRequiredFields.empty() && m_saveError.empty() ? 0.0f : kFooterHeight;
 
-    DrawWidgets();
+    if (const auto* selected = m_registry.Find(m_selectedSettingId))
+    {
+        // Header: page title.
+        auto header = std::make_unique<UI::Label>("settings-header");
+        header->SetText(selected->displayName);
+        header->AddClass("editor-panel-header");
+        PlaceElement(*header, detailX, bodyTop + 2, detailWidth, kHeaderHeight);
+        root->AddChild(std::move(header));
+
+        const float detailY = bodyTop + kHeaderHeight + 2;
+        const float detailHeight = (std::max)(1.0f, height - detailY - footerHeight - 4);
+        auto detail = m_inspector.BuildContent(detailWidth, detailHeight);
+        PlaceElement(*detail, detailX, detailY, detailWidth, detailHeight);
+        root->AddChild(std::move(detail));
+    }
+    else
+    {
+        AddPanelEmptyState(*root, "settings-empty",
+            m_searchText.empty() ? "No settings pages are registered." : "No settings match \"" + m_searchText + "\".",
+            detailX, bodyTop + 8, detailWidth);
+    }
 
     if (!m_restartRequiredFields.empty())
     {
-        ImGui::Spacing();
-        ImGui::Separator();
-        ImGui::TextColored(
-            ImVec4(1.0f, 0.68f, 0.26f, 1.0f),
-            "Some changes require restart to take effect.");
+        auto restart = std::make_unique<UI::Label>("settings-restart");
+        restart->SetText("Some changes require restart to take effect.");
+        restart->AddClass("editor-error-state");
+        PlaceElement(*restart, detailX, height - kFooterHeight - 2, detailWidth, 20);
+        root->AddChild(std::move(restart));
     }
+    if (!m_saveError.empty())
+    {
+        auto error = std::make_unique<UI::Label>("settings-save-error");
+        error->SetText(m_saveError);
+        error->AddClass("editor-error-state");
+        PlaceElement(*error, detailX, height - (m_restartRequiredFields.empty() ? kFooterHeight : 2 * kFooterHeight) - 2, detailWidth, 20);
+        root->AddChild(std::move(error));
+    }
+    return root;
+}
+
+void ProjectSettings::ResetSelectedSettings()
+{
+    if (m_selectedSettingId.empty())
+        return;
+    if (!EditorSettingsPersistence::ResetToDefaults(m_registry, m_selectedSettingId))
+        return;
+    m_dirtySettings.erase(m_selectedSettingId);
+    std::erase_if(m_restartRequiredFields, [this](const std::string& field) {
+        return field.starts_with(m_selectedSettingId + ".");
+    });
+    ApplyLiveSettings();
+    m_inspector.Refresh();
+    // Persist directly (dirty tracking was just cleared for this page).
+    if (!EditorSettingsPersistence::Save(GetSettingsPath(), m_registry))
+        m_saveError = "Could not save settings to " + GetSettingsPath().string();
+    else
+        m_saveError.clear();
 }
 
 void ProjectSettings::ApplyLiveSettings()
 {
-    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::Context>())
-        NLS::Core::ServiceLocator::Get<NLS::Editor::Core::Context>().ApplyEditorSettings();
-    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::Editor>())
-        NLS::Core::ServiceLocator::Get<NLS::Editor::Core::Editor>().SyncConsoleSettings();
+    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Context>())
+        NLS::Core::ServiceLocator::Get<NLS::Editor::Context>().ApplyEditorSettings();
+    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Editor>())
+        NLS::Core::ServiceLocator::Get<NLS::Editor::Editor>().SyncConsoleSettings();
 }
 
-void ProjectSettings::HandleUndoHistoryEvent(const Undo::UndoHistoryEvent& p_event)
+void ProjectSettings::HandleUndoHistoryEvent(const UndoHistoryEvent& p_event)
 {
-    if (p_event.kind != Undo::UndoHistoryEventKind::CommandApplied || !AffectsProjectSettings(p_event))
+    if (p_event.kind != UndoHistoryEventKind::CommandApplied || !AffectsProjectSettings(p_event))
         return;
 
     // Inspector property commands already restored the reflected values. Apply
     // the derived runtime state after an initial edit, Undo, or Redo.
     ApplyLiveSettings();
     SynchronizeDirtySettingsFromUndo();
-    if (m_inspectorView != nullptr)
-        m_inspectorView->Refresh();
+    MarkContentDirty();
 }
 
 void ProjectSettings::SynchronizeDirtySettingsFromUndo()
@@ -326,8 +426,9 @@ void ProjectSettings::SynchronizeDirtySettingsFromUndo()
     if (undo == nullptr)
         return;
 
-    for (const auto& setting : m_registry.GetObjects())
+    for (const auto* settingPtr : m_registry.GetObjectsByScope(EditorSettingPersistenceScope::User))
     {
+        const auto& setting = *settingPtr;
         const auto scope = MakeProjectSettingsUndoScope(setting.id);
         if (undo->GetScopeState(scope).IsDirty())
             m_dirtySettings.insert(setting.id);
@@ -345,12 +446,13 @@ bool ProjectSettings::HasUnsavedSettings() const
     if (undo == nullptr)
         return false;
 
+    const auto userObjects = m_registry.GetObjectsByScope(EditorSettingPersistenceScope::User);
     return std::any_of(
-        m_registry.GetObjects().begin(),
-        m_registry.GetObjects().end(),
-        [undo](const Settings::EditorSettingObject& setting)
+        userObjects.begin(),
+        userObjects.end(),
+        [undo](const EditorSettingObject* setting)
         {
-            return undo->GetScopeState(MakeProjectSettingsUndoScope(setting.id)).IsDirty();
+            return setting != nullptr && undo->GetScopeState(MakeProjectSettingsUndoScope(setting->id)).IsDirty();
         });
 }
 
@@ -359,8 +461,12 @@ void ProjectSettings::SaveIfDirty()
     if (!HasUnsavedSettings())
         return;
 
-    if (!Settings::EditorSettingsPersistence::Save(GetSettingsPath(), m_registry))
+    if (!EditorSettingsPersistence::Save(GetSettingsPath(), m_registry))
+    {
+        m_saveError = "Could not save settings to " + GetSettingsPath().string();
         return;
+    }
+    m_saveError.clear();
 
     m_dirtySettings.clear();
     if (auto* undo = TryGetUndoService())
@@ -372,14 +478,9 @@ void ProjectSettings::SaveIfDirty()
     }
 }
 
+
 std::filesystem::path ProjectSettings::GetSettingsPath() const
 {
-    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::Context>())
-    {
-        const auto& context = NLS::Core::ServiceLocator::Get<NLS::Editor::Core::Context>();
-        return std::filesystem::path(context.projectPath) / "UserSettings" / "editor-settings.json";
-    }
-
-    return std::filesystem::path("UserSettings") / "editor-settings.json";
+    return EditorSettingsPersistence::UserSettingsPath();
 }
 }

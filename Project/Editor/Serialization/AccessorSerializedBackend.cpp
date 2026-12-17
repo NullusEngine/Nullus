@@ -9,20 +9,23 @@
 #include <Components/TransformComponent.h>
 #include <GameObject.h>
 #include <Serialize/NativeSerializedStream.h>
+#include <Serialize/SerializedEditorTypes.h>
 #include <Scripting/ScriptComponent.h>
 #include <Scripting/ScriptTypes.h>
 
+#include "Icons/ComponentIcons.h"
+#include "Inspector/ScriptSerializedAdapter.h"
 #include "Serialization/NativeReflectionSerializedBackend.h"
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 namespace
 {
-using Engine::Serialize::NativeSerializedStreamCodec;
-using Engine::Serialize::SerializedByteStream;
-using Engine::Serialize::SerializedReferenceTable;
-using Engine::Serialize::SerializedTypeTree;
-using Engine::Serialize::SerializedTypeTreeNode;
+using Engine::NativeSerializedStreamCodec;
+using Engine::SerializedByteStream;
+using Engine::SerializedReferenceTable;
+using Engine::SerializedTypeTree;
+using Engine::SerializedTypeTreeNode;
 
 struct Descriptor
 {
@@ -35,8 +38,13 @@ struct Descriptor
     std::vector<std::string> aliases;
     meta::Type type;
     bool readOnly = false;
+    bool character = false;
+    // A field that must stay serialized but not be drawn as a row of its own. The Transform
+    // scale chain is one: its toggle lives beside the Scale label, not in the body.
+    bool hidden = false;
     std::function<meta::Variant(Object&)> read;
     std::function<bool(Object&, const meta::Variant&)> write;
+    std::shared_ptr<const SerializedTypeTree> fieldTree;
 };
 
 Object* Resolve(const SerializedTargetHandle& target)
@@ -71,44 +79,44 @@ std::string RootName(const std::string_view path)
 }
 
 Descriptor Canvas(std::string name, const meta::Type& type,
-    std::function<meta::Variant(Engine::Components::UICanvasComponent&)> read,
-    std::function<bool(Engine::Components::UICanvasComponent&, const meta::Variant&)> write)
+    std::function<meta::Variant(Engine::UICanvasComponent&)> read,
+    std::function<bool(Engine::UICanvasComponent&, const meta::Variant&)> write)
 {
     Descriptor descriptor;
-    descriptor.fieldId = StableFieldId(NLS_TYPEOF(Engine::Components::UICanvasComponent).GetName(), name);
+    descriptor.fieldId = StableFieldId(NLS_TYPEOF(Engine::UICanvasComponent).GetName(), name);
     descriptor.name = std::move(name);
     descriptor.path = descriptor.name;
     descriptor.type = type;
     descriptor.read = [read = std::move(read)](Object& object)
     {
-        auto* canvas = dynamic_cast<Engine::Components::UICanvasComponent*>(&object);
+        auto* canvas = dynamic_cast<Engine::UICanvasComponent*>(&object);
         return canvas == nullptr ? meta::Variant {} : read(*canvas);
     };
     descriptor.write = [write = std::move(write)](Object& object, const meta::Variant& value)
     {
-        auto* canvas = dynamic_cast<Engine::Components::UICanvasComponent*>(&object);
+        auto* canvas = dynamic_cast<Engine::UICanvasComponent*>(&object);
         return canvas != nullptr && write(*canvas, value);
     };
     return descriptor;
 }
 
 Descriptor Transform(std::string name, const meta::Type& type,
-    std::function<meta::Variant(Engine::Components::TransformComponent&)> read,
-    std::function<bool(Engine::Components::TransformComponent&, const meta::Variant&)> write)
+    std::function<meta::Variant(Engine::TransformComponent&)> read,
+    std::function<bool(Engine::TransformComponent&, const meta::Variant&)> write)
 {
     Descriptor descriptor;
-    descriptor.fieldId = StableFieldId(NLS_TYPEOF(Engine::Components::TransformComponent).GetName(), name);
+    descriptor.fieldId = StableFieldId(NLS_TYPEOF(Engine::TransformComponent).GetName(), name);
     descriptor.name = std::move(name);
     descriptor.path = descriptor.name;
     descriptor.type = type;
     descriptor.read = [read = std::move(read)](Object& object)
     {
-        auto* transform = dynamic_cast<Engine::Components::TransformComponent*>(&object);
+        auto* transform = dynamic_cast<Engine::TransformComponent*>(&object);
         return transform == nullptr ? meta::Variant {} : read(*transform);
     };
     descriptor.write = [write = std::move(write)](Object& object, const meta::Variant& value)
     {
-        auto* transform = dynamic_cast<Engine::Components::TransformComponent*>(&object);
+        auto* transform = dynamic_cast<Engine::TransformComponent*>(&object);
         return transform != nullptr && write(*transform, value);
     };
     return descriptor;
@@ -140,18 +148,38 @@ std::vector<Descriptor> GameObjectDescriptors()
 {
     using GameObjectType = Engine::GameObject;
     return {
-        GameObjectField("active", NLS_TYPEOF(bool),
-            [](GameObjectType& value) { return meta::Variant(value.IsSelfActive()); },
-            [](GameObjectType& value, const meta::Variant& next) { if (!IsVariant<bool>(next)) return false; value.SetActive(next.GetValue<bool>()); return true; }),
-        GameObjectField("name", NLS_TYPEOF(std::string),
-            [](GameObjectType& value) { return meta::Variant(value.GetName()); },
-            [](GameObjectType& value, const meta::Variant& next) { if (!IsVariant<std::string>(next)) return false; value.SetName(next.GetValue<std::string>()); return true; }),
-        GameObjectField("tag", NLS_TYPEOF(std::string),
-            [](GameObjectType& value) { return meta::Variant(value.GetTag()); },
-            [](GameObjectType& value, const meta::Variant& next) { if (!IsVariant<std::string>(next)) return false; value.SetTag(next.GetValue<std::string>()); return true; }),
-        GameObjectField("layer", NLS_TYPEOF(int32_t),
-            [](GameObjectType& value) { return meta::Variant(static_cast<int32_t>(value.GetLayer())); },
-            [](GameObjectType& value, const meta::Variant& next) { if (!IsVariant<int32_t>(next)) return false; value.SetLayer(next.GetValue<int32_t>()); return true; })};
+        GameObjectField("active", NLS_TYPEOF(bool), [](GameObjectType& value)
+                        { return meta::Variant(value.IsSelfActive()); },
+                        [](GameObjectType& value, const meta::Variant& next)
+                        { if (!IsVariant<bool>(next)) return false; value.SetActive(next.GetValue<bool>()); return true; }),
+        GameObjectField("name", NLS_TYPEOF(std::string), [](GameObjectType& value)
+                        { return meta::Variant(value.GetName()); },
+                        [](GameObjectType& value, const meta::Variant& next)
+                        { if (!IsVariant<std::string>(next)) return false; value.SetName(next.GetValue<std::string>()); return true; }),
+        GameObjectField("iconId", NLS_TYPEOF(std::string), [](GameObjectType& value)
+                        { return meta::Variant(value.GetIconId()); },
+                        [](GameObjectType& value, const meta::Variant& next)
+                        {
+                if (!IsVariant<std::string>(next))
+                    return false;
+                SetGameObjectIcon(value, next.GetValue<std::string>());
+                return true; }),
+        GameObjectField("staticEditorFlags", NLS_TYPEOF(int32_t), [](GameObjectType& value)
+                        { return meta::Variant(value.GetStaticEditorFlags()); },
+                        [](GameObjectType& value, const meta::Variant& next)
+                        {
+                            if (!IsVariant<int32_t>(next))
+                                return false;
+                            value.SetStaticEditorFlags(next.GetValue<int32_t>());
+                            return true; }),
+        GameObjectField("tag", NLS_TYPEOF(std::string), [](GameObjectType& value)
+                        { return meta::Variant(value.GetTag()); },
+                        [](GameObjectType& value, const meta::Variant& next)
+                        { if (!IsVariant<std::string>(next)) return false; value.SetTag(next.GetValue<std::string>()); return true; }),
+        GameObjectField("layer", NLS_TYPEOF(int32_t), [](GameObjectType& value)
+                        { return meta::Variant(static_cast<int32_t>(value.GetLayer())); },
+                        [](GameObjectType& value, const meta::Variant& next)
+                        { if (!IsVariant<int32_t>(next)) return false; value.SetLayer(next.GetValue<int32_t>()); return true; })};
 }
 
 std::vector<Descriptor> ComponentHeaderDescriptors()
@@ -163,13 +191,13 @@ std::vector<Descriptor> ComponentHeaderDescriptors()
     descriptor.type = NLS_TYPEOF(bool);
     descriptor.read = [](Object& object)
     {
-        auto* component = dynamic_cast<Engine::Components::Component*>(&object);
+        auto* component = dynamic_cast<Engine::Component*>(&object);
         return component == nullptr ? meta::Variant {} : meta::Variant(component->IsSelfEnabled());
     };
     descriptor.write = [](Object& object, const meta::Variant& value)
     {
-        auto* component = dynamic_cast<Engine::Components::Component*>(&object);
-        if (component == nullptr || dynamic_cast<Engine::Components::TransformComponent*>(component) != nullptr ||
+        auto* component = dynamic_cast<Engine::Component*>(&object);
+        if (component == nullptr || dynamic_cast<Engine::TransformComponent*>(component) != nullptr ||
             !IsVariant<bool>(value))
         {
             return false;
@@ -182,7 +210,18 @@ std::vector<Descriptor> ComponentHeaderDescriptors()
 
 std::vector<Descriptor> TransformDescriptors()
 {
-    using TransformType = Engine::Components::TransformComponent;
+    using TransformType = Engine::TransformComponent;
+    auto constrain = Transform("constrainProportionsScale", NLS_TYPEOF(bool),
+        [](TransformType& value) { return meta::Variant(value.GetConstrainProportionsScale()); },
+        [](TransformType& value, const meta::Variant& next)
+        {
+            if (!IsVariant<bool>(next)) return false;
+            value.SetConstrainProportionsScale(next.GetValue<bool>());
+            return true;
+        });
+    // Serialized so the flag survives a Prefab round trip, but never drawn as its own row: the
+    // Scale row's chain toggle is its editor.
+    constrain.hidden = true;
     return {
         Transform("localPosition", NLS_TYPEOF(Maths::Vector3),
             [](TransformType& value) { return meta::Variant(value.GetLocalPosition()); },
@@ -207,16 +246,16 @@ std::vector<Descriptor> TransformDescriptors()
                 if (!IsVariant<Maths::Vector3>(next)) return false;
                 value.SetLocalScale(next.GetValue<Maths::Vector3>());
                 return true;
-            })};
+            }),
+        std::move(constrain)};
 }
-
 std::vector<Descriptor> CanvasDescriptors()
 {
-    using CanvasType = Engine::Components::UICanvasComponent;
+    using CanvasType = Engine::UICanvasComponent;
     return {
-        Canvas("document", NLS_TYPEOF(Engine::UI::UIDocumentReference),
+        Canvas("document", NLS_TYPEOF(NLS::UI::UIDocumentReference),
             [](CanvasType& value) { return meta::Variant(value.GetDocumentReference()); },
-            [](CanvasType& value, const meta::Variant& next) { if (!IsVariant<Engine::UI::UIDocumentReference>(next)) return false; value.SetDocumentReference(next.GetValue<Engine::UI::UIDocumentReference>()); return true; }),
+            [](CanvasType& value, const meta::Variant& next) { if (!IsVariant<NLS::UI::UIDocumentReference>(next)) return false; value.SetDocumentReference(next.GetValue<NLS::UI::UIDocumentReference>()); return true; }),
         Canvas("renderModeValue", NLS_TYPEOF(CanvasType::RenderMode),
             [](CanvasType& value) { return meta::Variant(value.GetRenderMode()); },
             [](CanvasType& value, const meta::Variant& next) { if (!IsVariant<CanvasType::RenderMode>(next)) return false; value.SetRenderMode(next.GetValue<CanvasType::RenderMode>()); return true; }),
@@ -271,6 +310,7 @@ meta::Type ScriptValueType(const NLS::Scripting::ScriptType& type)
     case ScriptValueKind::UInt8: return NLS_TYPEOF(uint8_t);
     case ScriptValueKind::Int16: return NLS_TYPEOF(int16_t);
     case ScriptValueKind::UInt16: return NLS_TYPEOF(uint16_t);
+    case ScriptValueKind::Character: return NLS_TYPEOF(uint16_t);
     case ScriptValueKind::Int32: return NLS_TYPEOF(int32_t);
     case ScriptValueKind::UInt32: return NLS_TYPEOF(uint32_t);
     case ScriptValueKind::Int64:
@@ -284,7 +324,8 @@ meta::Type ScriptValueType(const NLS::Scripting::ScriptType& type)
     case ScriptValueKind::Vector4: return NLS_TYPEOF(Maths::Vector4);
     case ScriptValueKind::Quaternion: return NLS_TYPEOF(Maths::Quaternion);
     case ScriptValueKind::Color: return NLS_TYPEOF(Maths::Color);
-    case ScriptValueKind::ObjectReference: return NLS_TYPEOF(Engine::Serialize::PPtr<Engine::GameObject>);
+    case ScriptValueKind::ObjectReference: return NLS_TYPEOF(Engine::ObjectRef<Engine::GameObject>);
+    case ScriptValueKind::ManagedReference: return NLS_TYPEOF(Engine::ManagedReference);
     case ScriptValueKind::Struct:
     case ScriptValueKind::Null:
     default: return {};
@@ -301,6 +342,7 @@ std::optional<meta::Variant> ToVariant(const NLS::Scripting::ScriptValue& value,
     case ScriptValueKind::UInt8: if (const auto* v = std::get_if<uint8_t>(&value)) return meta::Variant(*v); break;
     case ScriptValueKind::Int16: if (const auto* v = std::get_if<int16_t>(&value)) return meta::Variant(*v); break;
     case ScriptValueKind::UInt16: if (const auto* v = std::get_if<uint16_t>(&value)) return meta::Variant(*v); break;
+    case ScriptValueKind::Character: if (const auto* v = std::get_if<uint16_t>(&value)) return meta::Variant(*v); break;
     case ScriptValueKind::Int32: if (const auto* v = std::get_if<int32_t>(&value)) return meta::Variant(*v); break;
     case ScriptValueKind::UInt32: if (const auto* v = std::get_if<uint32_t>(&value)) return meta::Variant(*v); break;
     case ScriptValueKind::Int64: if (const auto* v = std::get_if<int64_t>(&value)) return meta::Variant(*v); break;
@@ -316,13 +358,17 @@ std::optional<meta::Variant> ToVariant(const NLS::Scripting::ScriptValue& value,
     case ScriptValueKind::Color: if (const auto* v = std::get_if<Maths::Color>(&value)) return meta::Variant(*v); break;
     case ScriptValueKind::ObjectReference:
         if (const auto* v = std::get_if<NLS::Scripting::NativeObjectHandle>(&value))
-            return meta::Variant(Engine::Serialize::PPtr<Engine::GameObject>(v->GetInstanceId()));
+            return meta::Variant(Engine::ObjectRef<Engine::GameObject>(v->GetInstanceId()));
         // Asset references are durable script payload, but this accessor
         // backend can only expose a resolved editor Object. Keep an unresolved
         // asset reference as null rather than converting it to a string and
         // corrupting the ObjectReference stream type.
         if (std::holds_alternative<NLS::Scripting::ScriptObjectReference>(value))
-            return meta::Variant(Engine::Serialize::PPtr<Engine::GameObject> {});
+            return meta::Variant(Engine::ObjectRef<Engine::GameObject> {});
+        break;
+    case ScriptValueKind::ManagedReference:
+        if (const auto* v = std::get_if<NLS::Scripting::ScriptManagedReference>(&value))
+            return meta::Variant(Engine::ManagedReference{v->typeName, v->json});
         break;
     default: break;
     }
@@ -340,6 +386,7 @@ std::optional<NLS::Scripting::ScriptValue> ToScriptValue(const meta::Variant& va
     case ScriptValueKind::UInt8: return value.GetValue<uint8_t>();
     case ScriptValueKind::Int16: return value.GetValue<int16_t>();
     case ScriptValueKind::UInt16: return value.GetValue<uint16_t>();
+    case ScriptValueKind::Character: return value.GetValue<uint16_t>();
     case ScriptValueKind::Int32: return value.GetValue<int32_t>();
     case ScriptValueKind::UInt32: return value.GetValue<uint32_t>();
     case ScriptValueKind::Int64: return value.GetValue<int64_t>();
@@ -355,7 +402,12 @@ std::optional<NLS::Scripting::ScriptValue> ToScriptValue(const meta::Variant& va
     case ScriptValueKind::Color: return value.GetValue<Maths::Color>();
     case ScriptValueKind::ObjectReference:
         return NLS::Scripting::NativeObjectHandle::FromInstanceId(
-            value.GetValue<Engine::Serialize::PPtr<Engine::GameObject>>().GetInstanceID());
+            value.GetValue<Engine::ObjectRef<Engine::GameObject>>().GetInstanceID());
+    case ScriptValueKind::ManagedReference:
+    {
+        const auto& reference = value.GetValue<Engine::ManagedReference>();
+        return NLS::Scripting::ScriptManagedReference{reference.typeName, reference.json};
+    }
     default: return std::nullopt;
     }
 }
@@ -376,6 +428,7 @@ std::optional<NLS::Scripting::ScriptValue> ReadScriptValue(
     case ScriptValueKind::UInt8: return uint8_t {};
     case ScriptValueKind::Int16: return int16_t {};
     case ScriptValueKind::UInt16: return uint16_t {};
+    case ScriptValueKind::Character: return uint16_t {};
     case ScriptValueKind::Int32: return int32_t {};
     case ScriptValueKind::UInt32: return uint32_t {};
     case ScriptValueKind::Int64: return int64_t {};
@@ -389,6 +442,7 @@ std::optional<NLS::Scripting::ScriptValue> ReadScriptValue(
     case ScriptValueKind::Vector4: return Maths::Vector4 {};
     case ScriptValueKind::Quaternion: return Maths::Quaternion {};
     case ScriptValueKind::Color: return Maths::Color {};
+    case ScriptValueKind::ManagedReference: return NLS::Scripting::ScriptManagedReference {};
     default: return std::nullopt;
     }
 }
@@ -431,6 +485,7 @@ std::vector<Descriptor> ScriptDescriptors(const NLS::Scripting::ScriptComponent&
         descriptor.aliases = field.aliases;
         descriptor.type = type;
         descriptor.readOnly = field.metadata.readOnly;
+        descriptor.character = field.type.kind == NLS::Scripting::ScriptValueKind::Character;
         descriptor.read = [field](Object& object)
         {
             auto* scriptComponent = dynamic_cast<NLS::Scripting::ScriptComponent*>(&object);
@@ -507,10 +562,10 @@ std::vector<Descriptor> DescriptorsFor(Object& object, const bool componentHeade
 {
     if (componentHeaderOnly)
     {
-        if (auto* component = dynamic_cast<Engine::Components::Component*>(&object))
+        if (auto* component = dynamic_cast<Engine::Component*>(&object))
         {
             auto descriptors = ComponentHeaderDescriptors();
-            if (dynamic_cast<Engine::Components::TransformComponent*>(component) != nullptr)
+            if (dynamic_cast<Engine::TransformComponent*>(component) != nullptr)
                 descriptors.front().readOnly = true;
             return descriptors;
         }
@@ -518,9 +573,9 @@ std::vector<Descriptor> DescriptorsFor(Object& object, const bool componentHeade
     }
     if (dynamic_cast<Engine::GameObject*>(&object) != nullptr)
         return GameObjectDescriptors();
-    if (dynamic_cast<Engine::Components::TransformComponent*>(&object) != nullptr)
+    if (dynamic_cast<Engine::TransformComponent*>(&object) != nullptr)
         return TransformDescriptors();
-    if (dynamic_cast<Engine::Components::UICanvasComponent*>(&object) != nullptr)
+    if (dynamic_cast<Engine::UICanvasComponent*>(&object) != nullptr)
         return CanvasDescriptors();
     if (auto* script = dynamic_cast<NLS::Scripting::ScriptComponent*>(&object))
         return ScriptDescriptors(*script);
@@ -539,11 +594,11 @@ bool AppendTree(
     SerializedTypeTree& destination,
     const SerializedTypeTree& source,
     const Descriptor& descriptor,
-    const Engine::Serialize::SerializedNodeId parentId)
+    const Engine::SerializedNodeId parentId)
 {
     const auto* root = source.FindNode(source.GetRoot());
     if (root == nullptr) return false;
-    std::unordered_map<Engine::Serialize::SerializedNodeId, Engine::Serialize::SerializedNodeId> remap;
+    std::unordered_map<Engine::SerializedNodeId, Engine::SerializedNodeId> remap;
     for (const auto& sourceNode : source.GetNodes())
     {
         SerializedTypeTreeNode node = sourceNode;
@@ -554,7 +609,16 @@ bool AppendTree(
             node.fieldId = descriptor.fieldId;
             node.aliases = descriptor.aliases;
             if (descriptor.readOnly)
-                node.flags = node.flags | Engine::Serialize::SerializedNodeFlags::ReadOnly;
+                node.flags = node.flags | Engine::SerializedNodeFlags::ReadOnly;
+            if (descriptor.hidden)
+                node.flags = node.flags | Engine::SerializedNodeFlags::HideInInspector;
+            if (descriptor.character)
+            {
+                node.kind = Engine::SerializedNodeKind::Character;
+                node.numericKind = Engine::SerializedNumericKind::Character;
+                node.fixedByteSize = static_cast<int32_t>(sizeof(uint16_t));
+                node.typeName = "char";
+            }
         }
         else
         {
@@ -568,18 +632,18 @@ bool AppendTree(
     return true;
 }
 
-std::shared_ptr<SerializedTypeTree> BuildTree(const std::vector<Descriptor>& descriptors)
+std::shared_ptr<SerializedTypeTree> BuildTree(std::vector<Descriptor>& descriptors)
 {
     auto tree = std::make_shared<SerializedTypeTree>();
     SerializedTypeTreeNode root;
     root.serializedName = "";
     root.typeName = "AccessorSerializedObject";
-    root.kind = Engine::Serialize::SerializedNodeKind::Generic;
+    root.kind = Engine::SerializedNodeKind::Generic;
     tree->AddNode(std::move(root));
-    std::unordered_map<std::string, Engine::Serialize::SerializedNodeId> containers;
-    for (const auto& descriptor : descriptors)
+    std::unordered_map<std::string, Engine::SerializedNodeId> containers;
+    for (auto& descriptor : descriptors)
     {
-        const auto fieldTree = NativeSerializedStreamCodec::BuildTypeTree(descriptor.type, {"value", false});
+        descriptor.fieldTree = NativeSerializedStreamCodec::BuildTypeTree(descriptor.type, {"value", false});
         auto parentId = tree->GetRoot();
         const auto separator = descriptor.path.rfind('.');
         if (separator != std::string::npos)
@@ -596,12 +660,13 @@ std::shared_ptr<SerializedTypeTree> BuildTree(const std::vector<Descriptor>& des
                 container.parent = tree->GetRoot();
                 container.serializedName = containerName;
                 container.typeName = containerName;
-                container.kind = Engine::Serialize::SerializedNodeKind::Generic;
+                container.kind = Engine::SerializedNodeKind::Generic;
                 parentId = tree->AddNode(std::move(container));
                 containers.emplace(containerName, parentId);
             }
         }
-        if (fieldTree == nullptr || !AppendTree(*tree, *fieldTree, descriptor, parentId)) return nullptr;
+        if (!descriptor.fieldTree || !AppendTree(*tree, *descriptor.fieldTree, descriptor, parentId))
+            return nullptr;
     }
     tree->RebuildIndexes();
     return tree;
@@ -621,6 +686,18 @@ std::optional<meta::Variant> Decode(const SerializedByteStream& stream, const De
 }
 } // namespace
 
+struct AccessorSerializedBackend::FieldLayout
+{
+    meta::Type owner;
+    std::vector<Descriptor> fields;
+    std::shared_ptr<SerializedTypeTree> schema;
+
+    [[nodiscard]] bool Matches(const Object& object) const
+    {
+        return owner.IsValid() && owner == object.GetType() && std::all_of(fields.begin(), fields.end(), [](const auto& field)
+                                                                           { return field.type.IsValid(); });
+    }
+};
 std::shared_ptr<AccessorSerializedBackend> AccessorSerializedBackend::Create()
 {
     return std::shared_ptr<AccessorSerializedBackend>(new AccessorSerializedBackend(false));
@@ -644,18 +721,18 @@ bool AccessorSerializedBackend::Supports(const SerializedTargetSet& targets)
             return dynamic_cast<const Engine::GameObject*>(Resolve(target)) != nullptr;
         });
     }
-    if (dynamic_cast<const Engine::Components::UICanvasComponent*>(first) != nullptr)
+    if (dynamic_cast<const Engine::UICanvasComponent*>(first) != nullptr)
     {
         return std::all_of(targets.targets.begin(), targets.targets.end(), [](const auto& target)
         {
-            return dynamic_cast<const Engine::Components::UICanvasComponent*>(Resolve(target)) != nullptr;
+            return dynamic_cast<const Engine::UICanvasComponent*>(Resolve(target)) != nullptr;
         });
     }
-    if (dynamic_cast<const Engine::Components::TransformComponent*>(first) != nullptr)
+    if (dynamic_cast<const Engine::TransformComponent*>(first) != nullptr)
     {
         return std::all_of(targets.targets.begin(), targets.targets.end(), [](const auto& target)
         {
-            return dynamic_cast<const Engine::Components::TransformComponent*>(Resolve(target)) != nullptr;
+            return dynamic_cast<const Engine::TransformComponent*>(Resolve(target)) != nullptr;
         });
     }
 
@@ -675,38 +752,60 @@ bool AccessorSerializedBackend::SupportsComponentHeader(const SerializedTargetSe
     if (targets.Empty())
         return false;
 
-    const auto* first = dynamic_cast<const Engine::Components::Component*>(Resolve(targets.targets.front()));
+    const auto* first = dynamic_cast<const Engine::Component*>(Resolve(targets.targets.front()));
     if (first == nullptr)
         return false;
     const auto firstType = first->GetType();
     return std::all_of(targets.targets.begin(), targets.targets.end(), [&firstType](const auto& target)
     {
-        const auto* component = dynamic_cast<const Engine::Components::Component*>(Resolve(target));
+        const auto* component = dynamic_cast<const Engine::Component*>(Resolve(target));
         return component != nullptr && SameType(component->GetType(), firstType);
     });
 }
 
-Engine::Serialize::TypeTreeResult AccessorSerializedBackend::BuildTypeTree(
+Engine::TypeTreeResult AccessorSerializedBackend::BuildTypeTree(
     const SerializedTargetSet& targets, const SerializedInspectorMode) const
 {
     if (!(m_componentHeaderOnly ? SupportsComponentHeader(targets) : Supports(targets)))
         return {nullptr, "No accessor serializer is registered for this target set."};
     auto* object = Resolve(targets.targets.front());
-    auto tree = object == nullptr ? nullptr : BuildTree(DescriptorsFor(*object, m_componentHeaderOnly));
-    return tree == nullptr ? Engine::Serialize::TypeTreeResult {nullptr, "Failed to build accessor TypeTree."}
-                           : Engine::Serialize::TypeTreeResult {std::move(tree), {}};
+    if (!object)
+        return {nullptr, "Accessor serialized target is no longer valid."};
+
+    // Script descriptors capture the current script fields, which can change without a native type change.
+    const bool fixedLayout = m_componentHeaderOnly || !dynamic_cast<const NLS::Scripting::ScriptComponent*>(object);
+    if (fixedLayout)
+    {
+        if (const auto cached = m_layout.load(); cached && cached->Matches(*object))
+            return {cached->schema, {}};
+    }
+
+    auto layout = std::make_shared<FieldLayout>();
+    layout->owner = object->GetType();
+    layout->fields = DescriptorsFor(*object, m_componentHeaderOnly);
+    layout->schema = BuildTree(layout->fields);
+    if (!layout->schema)
+        return {nullptr, "Failed to build accessor TypeTree."};
+    if (fixedLayout)
+        m_layout.store(layout);
+    return {layout->schema, {}};
 }
 
-Engine::Serialize::StreamResult AccessorSerializedBackend::SerializeTarget(const SerializedTargetHandle& target,
+Engine::StreamResult AccessorSerializedBackend::SerializeTarget(const SerializedTargetHandle& target,
     std::shared_ptr<const SerializedTypeTree> schema, SerializedReferenceTable& references) const
 {
     auto* object = Resolve(target);
     if (object == nullptr || schema == nullptr) return {nullptr, "Accessor serialized target is no longer valid."};
     std::vector<uint8_t> bytes;
     std::string error;
-    for (const auto& descriptor : DescriptorsFor(*object, m_componentHeaderOnly))
+    const auto layout = m_layout.load();
+    const bool useLayout = layout && layout->schema == schema && layout->Matches(*object);
+    std::vector<Descriptor> currentFields;
+    if (!useLayout)
+        currentFields = DescriptorsFor(*object, m_componentHeaderOnly);
+    for (const auto& descriptor : useLayout ? layout->fields : currentFields)
     {
-        const auto fieldTree = NativeSerializedStreamCodec::BuildTypeTree(descriptor.type, {"value", false});
+        const auto fieldTree = descriptor.fieldTree ? descriptor.fieldTree : NativeSerializedStreamCodec::BuildTypeTree(descriptor.type, {"value", false});
         const auto value = descriptor.read ? descriptor.read(*object) : meta::Variant {};
         std::vector<uint8_t> fieldBytes;
         if (fieldTree == nullptr || !value.IsValid() || !NativeSerializedStreamCodec::EncodeVariant(
@@ -739,7 +838,7 @@ ValidationResult AccessorSerializedBackend::ValidateAndNormalize(const Serialize
 }
 
 ApplyResult AccessorSerializedBackend::DeserializeTarget(const SerializedTargetHandle& target,
-    const SerializedByteStream& stream, const Undo::UndoExecutionContext&) const
+    const SerializedByteStream& stream, const UndoExecutionContext&) const
 {
     auto* object = Resolve(target);
     if (object == nullptr || stream.GetSchema() == nullptr)
@@ -763,12 +862,20 @@ ApplyResult AccessorSerializedBackend::DeserializeTarget(const SerializedTargetH
         const auto& change = changes[index];
         if (!change.descriptor->write || !change.descriptor->write(*object, change.after))
         {
+            // Restore only the fields this call already wrote, and record
+            // whether every restore actually succeeded: a silently ignored
+            // restore failure would leave the component partially changed while
+            // the caller believes it was rolled back.
+            bool restoredCleanly = true;
             for (size_t rollback = index; rollback > 0u; --rollback)
             {
                 const auto& previous = changes[rollback - 1u];
-                static_cast<void>(previous.descriptor->write(*object, previous.before));
+                if (!previous.descriptor->write || !previous.descriptor->write(*object, previous.before))
+                    restoredCleanly = false;
             }
-            return ApplyResult::Failure("Accessor property rejected decoded value: " + change.descriptor->name);
+            return ApplyResult::Failure(
+                "Accessor property rejected decoded value: " + change.descriptor->name,
+                !restoredCleanly);
         }
     }
     return ApplyResult::Success();
@@ -776,35 +883,53 @@ ApplyResult AccessorSerializedBackend::DeserializeTarget(const SerializedTargetH
 
 SerializedVersionStamp AccessorSerializedBackend::GetVersion(const SerializedTargetHandle& target) const
 {
-    const auto* object = Resolve(target);
-    if (object == nullptr) return {};
-    uint64_t schemaHash = static_cast<uint64_t>(std::hash<std::string> {}(object->GetType().GetName()));
+    auto* object = Resolve(target);
+    if (!object)
+        return {};
     const auto combine = [](const uint64_t seed, const uint64_t value)
     {
         return seed ^ (value + 0x9e3779b97f4a7c15ULL + (seed << 6u) + (seed >> 2u));
     };
+    const auto type = object->GetType();
+    const auto schema = combine(type.GetID(), type.GetGeneration());
+    auto data = combine(static_cast<uint64_t>(object->GetInstanceID()), object->GetGeneration());
+    if (m_componentHeaderOnly)
+    {
+        const auto* component = dynamic_cast<const Engine::Component*>(object);
+        return {combine(data, component && component->IsSelfEnabled()), schema, schema};
+    }
+    if (const auto* owner = dynamic_cast<const Engine::GameObject*>(object))
+        return {combine(data, owner->GetPropertyRevision()), schema, owner->GetComponentRevision()};
+
     if (const auto* script = dynamic_cast<const NLS::Scripting::ScriptComponent*>(object))
     {
-        const auto& asset = script->GetScriptAsset();
-        schemaHash = combine(schemaHash, asset.scriptType);
-        schemaHash = combine(schemaHash, asset.contentHash);
-        schemaHash = combine(schemaHash, std::hash<std::string> {}(asset.sourcePath));
-        schemaHash = combine(schemaHash, static_cast<uint64_t>(asset.language));
+        const auto structure = ScriptSerializedAdapter::GetComponentStructureVersion(*script);
+        const auto scriptSchema = combine(structure, script->GetScriptAsset().contentHash);
         if (const auto* descriptor = script->GetScriptTypeDescriptor())
         {
-            schemaHash = combine(schemaHash, descriptor->id);
-            schemaHash = combine(schemaHash, std::hash<std::string> {}(descriptor->name));
             for (const auto& field : descriptor->fields)
             {
-                schemaHash = combine(schemaHash, field.id);
-                schemaHash = combine(schemaHash, std::hash<std::string> {}(field.name));
-                schemaHash = combine(schemaHash, field.type.id);
-                schemaHash = combine(schemaHash, static_cast<uint64_t>(field.type.kind));
-                schemaHash = combine(schemaHash, field.serialized ? 1u : 0u);
+                if (!IsSerializableScriptField(field))
+                    continue;
+                const auto value = ReadScriptValue(*script, field);
+                const auto reflected = value ? ToVariant(*value, field.type) : std::nullopt;
+                data = combine(data, reflected ? NativeReflectionSerializedBackend::GetValueRevision(*reflected) : 0u);
             }
         }
+        return {data, scriptSchema, structure};
     }
-    const auto instance = static_cast<uint64_t>(object->GetInstanceID());
-    return {instance ^ (schemaHash << 1u), schemaHash, schemaHash};
+
+    if (const auto* transform = dynamic_cast<const Engine::TransformComponent*>(object))
+        data = combine(data, transform->GetRenderRevision());
+
+    // The raw transform and canvas accessors also permit updates outside the component setters.
+    const auto layout = m_layout.load();
+    const bool useLayout = layout && layout->Matches(*object);
+    std::vector<Descriptor> fields;
+    if (!useLayout)
+        fields = DescriptorsFor(*object, m_componentHeaderOnly);
+    for (const auto& field : useLayout ? layout->fields : fields)
+        data = combine(data, NativeReflectionSerializedBackend::GetValueRevision(field.read(*object)));
+    return {data, schema, schema};
 }
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

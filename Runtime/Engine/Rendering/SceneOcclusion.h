@@ -13,12 +13,12 @@
 #include "Rendering/RenderScene.h"
 #include "Rendering/RHI/RHITypes.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 	class RHIDevice;
 }
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 	enum class SceneOcclusionFallbackReason : uint8_t
 	{
@@ -53,7 +53,26 @@ namespace NLS::Engine::Rendering
 		uint64_t depthFormatKey = 0u;
 		uint32_t viewportWidth = 0u;
 		uint32_t viewportHeight = 0u;
+			bool requestObservation = true;
+			bool reuseStaticHistory = false;
+			uint64_t depthSceneRevision = 0u;
 	};
+
+		class NLS_ENGINE_API SceneOcclusionQueryState
+		{
+		public:
+			// Returns true when all classifications for the old view must be dropped.
+			bool BeginFrame(SceneOcclusionFrameInput& frame, bool depthChanged,
+				bool staticGeometry, bool observationPending);
+			void CompleteObservation(const SceneOcclusionFrameInput& frame, bool anyOccluded);
+		private:
+			SceneOcclusionFrameInput m_view;
+			uint64_t m_depthRevision = 1u;
+			uint32_t m_stableFrames = 0u;
+			bool m_initialized = false;
+			bool m_completed = false;
+			bool m_anyOccluded = false;
+		};
 
 	struct SceneOcclusionPrimitiveInput
 	{
@@ -75,7 +94,7 @@ namespace NLS::Engine::Rendering
 	struct SceneOcclusionPrimitivePacketSource
 	{
 		SceneOcclusionPrimitiveInput primitive;
-		NLS::Render::Geometry::Bounds modelBounds;
+		NLS::Render::Bounds modelBounds;
         float maximumWorldDisplacement = 0;
 		Maths::Matrix4 worldMatrix = Maths::Matrix4::Identity;
 	};
@@ -91,7 +110,7 @@ namespace NLS::Engine::Rendering
 	};
 
 	static_assert(
-		sizeof(SceneOcclusionPrimitivePacket) == NLS::Render::Data::kSceneOcclusionPrimitivePacketStride,
+		sizeof(SceneOcclusionPrimitivePacket) == NLS::Render::kSceneOcclusionPrimitivePacketStride,
 		"SceneOcclusionPrimitivePacket layout must match HZBOcclusion.hlsl OcclusionPrimitiveInput.");
 
 	struct SceneOcclusionPrimitivePacketBuildResult
@@ -121,6 +140,7 @@ namespace NLS::Engine::Rendering
 		uint64_t transformGeneration = 0u;
 		uint64_t representationId = 0u;
 		uint64_t depthWriteEligibilityGeneration = 0u;
+			uint64_t depthSceneRevision = 0u;
 
 		[[nodiscard]] bool operator==(const SceneOcclusionHistoryKey& other) const = default;
 	};
@@ -183,8 +203,8 @@ namespace NLS::Engine::Rendering
 
 	struct SceneOcclusionCapabilityRequest
 	{
-		NLS::Render::RHI::TextureFormat opaqueDepthFormat = NLS::Render::RHI::TextureFormat::Depth32F;
-		NLS::Render::RHI::TextureFormat hzbFormat = NLS::Render::RHI::TextureFormat::R32F;
+		NLS::Render::TextureFormat opaqueDepthFormat = NLS::Render::TextureFormat::Depth32F;
+		NLS::Render::TextureFormat hzbFormat = NLS::Render::TextureFormat::R32F;
 		bool requireAsyncReadback = true;
 	};
 
@@ -244,10 +264,10 @@ namespace NLS::Engine::Rendering
 			const SceneOcclusionFrameInput& frame,
 			const SceneOcclusionPrimitiveInput& primitive);
 		[[nodiscard]] static SceneOcclusionCapabilitySupport ResolveCapabilities(
-			const NLS::Render::RHI::RHIDeviceCapabilities& capabilities,
+			const NLS::Render::RHIDeviceCapabilities& capabilities,
 			const SceneOcclusionCapabilityRequest& request);
 		[[nodiscard]] static SceneOcclusionCapabilitySupport ResolveCapabilities(
-			const NLS::Render::RHI::RHIDevice& device,
+			const NLS::Render::RHIDevice& device,
 			const SceneOcclusionCapabilityRequest& request);
 		[[nodiscard]] static SceneOcclusionResult Evaluate(
 			const SceneOcclusionFrameInput& frame,

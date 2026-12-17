@@ -10,11 +10,13 @@
 
 #include <Debug/Logger.h>
 
+#include "Profiling/Profiler.h"
 #include "Rendering/Context/RenderCommandFence.h"
 #include "Rendering/Context/RenderingThreadSystem.h"
 #include "TaskGraph/TaskGraph.h"
+#include "TaskGraph/TaskEvent.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     namespace
     {
@@ -25,7 +27,7 @@ namespace NLS::Render::Context
             RenderCommandPipe mainPipe { "Main Render Pipe" };
             RenderCommandPipe asyncPipe { "Async Render Pipe" };
             std::atomic<IRenderCommandSequenceSource*> sequenceSource { nullptr };
-            std::atomic<NLS::Base::TaskGraph::TaskGraph*> taskGraph { nullptr };
+            std::atomic<NLS::Base::TaskGraph*> taskGraph { nullptr };
             // Async bodies that have not finished yet. FlushToDrain waits on this
             // so a caller cannot observe a drained pipe while pool work is live.
             std::atomic<uint32_t> pendingAsyncCount { 0u };
@@ -85,6 +87,7 @@ namespace NLS::Render::Context
         RenderCommandStatus status = RenderCommandStatus::Pending;
         std::string diagnostic;
         uint64_t sequence = 0u;
+        std::vector<std::function<void()>> completionNotifiers;
     };
 
     const char* ToString(const RenderCommandSyncDepth depth)
@@ -127,14 +130,37 @@ namespace NLS::Render::Context
         if (m_state == nullptr)
             return;
 
+        std::vector<std::function<void()>> notifiers;
         {
             std::lock_guard lock(m_state->mutex);
             if (m_state->status != RenderCommandStatus::Pending)
                 return;
             m_state->diagnostic = std::move(diagnostic);
             m_state->status = status;
+            notifiers.swap(m_state->completionNotifiers);
         }
         m_state->condition.notify_all();
+        for (auto& notify : notifiers)
+        {
+            try { notify(); }
+            catch (...) { NLS_LOG_ERROR("Render command completion notification failed"); }
+        }
+    }
+
+    void RenderCommandEvent::NotifyOnCompletion(std::function<void()> notifier) const
+    {
+        if (!notifier) return;
+        if (m_state != nullptr)
+        {
+            std::lock_guard lock(m_state->mutex);
+            if (m_state->status == RenderCommandStatus::Pending)
+            {
+                m_state->completionNotifiers.push_back(std::move(notifier));
+                return;
+            }
+        }
+        try { notifier(); }
+        catch (...) { NLS_LOG_ERROR("Render command completion notification failed"); }
     }
 
     void RenderCommandEvent::Wait() const
@@ -221,6 +247,21 @@ namespace NLS::Render::Context
     {
     }
 
+    void RenderCommandPipe::BindWakeEvent(NLS::Base::TaskEvent& event)
+    {
+        std::lock_guard lock(m_mutex);
+        m_wakeEvent = &event;
+        if (!m_commands.empty())
+            event.Trigger();
+    }
+
+    void RenderCommandPipe::UnbindWakeEvent(NLS::Base::TaskEvent& event)
+    {
+        std::lock_guard lock(m_mutex);
+        if (m_wakeEvent == &event)
+            m_wakeEvent = nullptr;
+    }
+
     void RenderCommandPipe::Enqueue(
         std::function<void()> command,
         RenderCommandEvent completion)
@@ -240,7 +281,10 @@ namespace NLS::Render::Context
             completion.Cancel(GetRenderFatalError());
             return;
         }
-        m_commands.push_back(Command { std::move(command), std::move(completion) });
+        m_commands.push_back(Command{std::move(command), std::move(completion)});
+        // Keep the wake under the queue lock so unbinding is a lifetime barrier.
+        if (m_commands.size() == 1u && m_wakeEvent)
+            m_wakeEvent->Trigger();
     }
 
     size_t RenderCommandPipe::Drain(const size_t maxCommands)
@@ -268,8 +312,10 @@ namespace NLS::Render::Context
         size_t executedCount = 0u;
         while (maxCommands == 0u || executedCount < maxCommands)
         {
+            NLS_PROFILE_NAMED_SCOPE("RenderCommandPipe::CommandLifetime");
             Command command;
             {
+                NLS_PROFILE_NAMED_SCOPE("RenderCommandPipe::Dequeue");
                 std::lock_guard lock(m_mutex);
                 if (m_commands.empty())
                     break;
@@ -288,6 +334,7 @@ namespace NLS::Render::Context
             // Run outside the pipe lock: a command may enqueue follow-up work.
             try
             {
+                NLS_PROFILE_NAMED_SCOPE("RenderCommandPipe::ExecuteCommandBody");
                 command.body();
             }
             catch (const std::exception& error)
@@ -303,14 +350,17 @@ namespace NLS::Render::Context
                 ReportRenderFatalError(diagnostic);
             }
 
-            if (HasRenderFatalError())
-                command.completion.Fail(GetRenderFatalError());
-            else
-                command.completion.Signal();
-            ++executedCount;
             {
-                std::lock_guard lock(m_mutex);
-                ++m_executedCount;
+                NLS_PROFILE_NAMED_SCOPE("RenderCommandPipe::CompleteCommand");
+                if (HasRenderFatalError())
+                    command.completion.Fail(GetRenderFatalError());
+                else
+                    command.completion.Signal();
+                ++executedCount;
+                {
+                    std::lock_guard lock(m_mutex);
+                    ++m_executedCount;
+                }
             }
         }
         return executedCount;
@@ -372,12 +422,12 @@ namespace NLS::Render::Context
         return Dispatcher().sequenceSource.load(std::memory_order_acquire);
     }
 
-    void RenderCommandDispatcher::SetTaskGraph(NLS::Base::TaskGraph::TaskGraph* taskGraph)
+    void RenderCommandDispatcher::SetTaskGraph(NLS::Base::TaskGraph* taskGraph)
     {
         Dispatcher().taskGraph.store(taskGraph, std::memory_order_release);
     }
 
-    NLS::Base::TaskGraph::TaskGraph* RenderCommandDispatcher::GetTaskGraph()
+    NLS::Base::TaskGraph* RenderCommandDispatcher::GetTaskGraph()
     {
         return Dispatcher().taskGraph.load(std::memory_order_acquire);
     }
@@ -456,15 +506,15 @@ namespace NLS::Render::Context
                     GetRenderFatalError());
             });
 
-        NLS::Base::TaskGraph::TaskGraph* const graph =
+        NLS::Base::TaskGraph* const graph =
             dispatcher.taskGraph.load(std::memory_order_acquire);
         if (graph != nullptr && graph->IsStarted())
         {
             const auto handle = graph->Submit(
                 [body] { (*body)(); },
-                NLS::Base::TaskGraph::NamedThread::Any,
+                NLS::Base::NamedThread::Any,
                 // Low priority so async preparation never starves frame work.
-                NLS::Base::TaskGraph::TaskPriority::Low,
+                NLS::Base::TaskPriority::Low,
                 "RenderCommandDispatcher::Async");
             if (handle.IsValid())
                 return completion;
@@ -537,6 +587,7 @@ namespace NLS::Render::Context
 
     size_t RenderCommandDispatcher::Dispatch(const size_t maxCommands)
     {
+        NLS_PROFILE_NAMED_SCOPE("RenderCommandDispatcher::Dispatch");
         if (RenderingThreadSystem::HasActiveRenderThread() && !RenderingThreadSystem::IsInRenderingThread())
             return 0u;
 #if defined(NLS_ENABLE_TEST_HOOKS)

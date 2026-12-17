@@ -1,0 +1,30 @@
+﻿# tracy: the client is built from upstream sources; the GUI profiler stays an
+# opt-in ExternalProject. Nullus adds no patches.
+get_property(NLS_TP_DIR_VALUE GLOBAL PROPERTY NLS_TP_CURRENT_LIB_DIR)
+if(NLS_TP_DIR_VALUE)
+    set(NLS_TP_LIB_DIR "${NLS_TP_DIR_VALUE}")
+endif()
+if(NOT NLS_TP_LIB_DIR)
+    set(NLS_TP_LIB_DIR "${CMAKE_CURRENT_LIST_DIR}/../Tracy")
+endif()
+
+if(NLS_ENABLE_TRACY AND EXISTS "${NLS_TP_LIB_DIR}/CMakeLists.txt")
+    set(TRACY_ENABLE ON CACHE BOOL "Enable Tracy profiling" FORCE)
+    set(TRACY_NO_SYSTEM_TRACING ON CACHE BOOL "Disable Tracy OS tracing for Nullus integration builds" FORCE)
+    add_subdirectory("${NLS_TP_LIB_DIR}" "${CMAKE_BINARY_DIR}/third-party/tracy" EXCLUDE_FROM_ALL)
+    if(TARGET TracyClient)
+        set_target_properties(TracyClient PROPERTIES FOLDER ThirdParty/Tracy)
+        if(WIN32)
+            # Tracy's dbghelp lock must be owned by the engine so crash handling
+            # keeps a single symbolisation serialiser.
+            target_compile_definitions(TracyClient PRIVATE TRACY_DBGHELP_LOCK=NlsDbgHelp)
+            target_sources(TracyClient PRIVATE "${CMAKE_SOURCE_DIR}/ThirdParty/NullusDbgHelpLock.cpp")
+        endif()
+    endif()
+elseif(NOT TARGET TracyClient)
+    add_library(TracyClient INTERFACE)
+    if(NLS_ENABLE_TRACY)
+        target_compile_definitions(TracyClient INTERFACE NLS_TRACY_UNAVAILABLE=1)
+        message(WARNING "NLS_ENABLE_TRACY is ON but the Tracy sources are not available; Tracy destination will report unavailable.")
+    endif()
+endif()

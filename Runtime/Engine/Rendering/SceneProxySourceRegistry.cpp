@@ -6,6 +6,9 @@
 #include "Components/SkyBoxComponent.h"
 #include "Components/SpriteRendererComponent.h"
 #include "Rendering/SpriteSceneRenderer.h"
+#include "Rendering/SortingGroupCapture.h"
+#include "Assets/SpriteProjectSettings.h"
+#include "ECS/RenderWorld.h"
 #include "Core/ResourceManagement/MaterialManager.h"
 #include "Core/ResourceManagement/MeshManager.h"
 #include "Core/ResourceManagement/ResourceLifetimeRegistry.h"
@@ -18,8 +21,11 @@
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
+#include <map>
+#include <set>
+#include <tuple>
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
     namespace
     {
@@ -52,6 +58,16 @@ namespace NLS::Engine::Rendering
             }
         };
 
+        void CaptureMaterialRevisions(auto& stamp, const NLS::Render::Material* material)
+        {
+            if (!material)
+                return;
+            stamp.materialInstanceId = material->GetInstanceId();
+            stamp.materialParameterRevision = material->GetParameterRevision();
+            stamp.materialRenderStateRevision = material->GetRenderStateRevision();
+            stamp.materialBindingRevision = material->GetBindingRevision();
+        }
+
         struct PrimitiveStamp
         {
             uint64_t ownerInstanceId = 0u;
@@ -64,12 +80,14 @@ namespace NLS::Engine::Rendering
             uint64_t requestedMaterialInstanceId = 0u;
             uint64_t materialParameterRevision = 0u;
             uint64_t materialRenderStateRevision = 0u;
-            NLS::Render::Resources::Mesh* mesh = nullptr;
-            NLS::Render::Resources::Material* material = nullptr;
+            uint64_t materialBindingRevision = 0u;
+            NLS::Render::Mesh* mesh = nullptr;
+            NLS::Render::Material* material = nullptr;
             bool hasExplicitMaterialPath = false;
             bool materialResolved = false;
             std::string requestedMaterialPath;
             std::string sourceObjectKey;
+            Render::SpriteSortingScopesPtr sortingGroups;
             uint64_t hlodScopeRootInstanceId = 0u;
             std::string hlodScopeMetadata;
             uint32_t layer = 0u;
@@ -80,6 +98,8 @@ namespace NLS::Engine::Rendering
 
             [[nodiscard]] bool PayloadEquals(const PrimitiveStamp& other) const noexcept
             {
+                if (materialBindingRevision != other.materialBindingRevision)
+                    return false;
                 return ownerInstanceId == other.ownerInstanceId &&
                     parentInstanceId == other.parentInstanceId &&
                     meshFilterRevision == other.meshFilterRevision &&
@@ -94,6 +114,7 @@ namespace NLS::Engine::Rendering
                     materialResolved == other.materialResolved &&
                     requestedMaterialPath == other.requestedMaterialPath &&
                     sourceObjectKey == other.sourceObjectKey &&
+                    Render::SpriteSortingScopesEqual(sortingGroups,other.sortingGroups) &&
                     hlodScopeRootInstanceId == other.hlodScopeRootInstanceId &&
                     hlodScopeMetadata == other.hlodScopeMetadata &&
                     layer == other.layer &&
@@ -108,7 +129,7 @@ namespace NLS::Engine::Rendering
         {
             uint64_t ownerInstanceId = 0u;
             uint64_t parentInstanceId = 0u;
-            NLS::Render::Settings::ELightType type = NLS::Render::Settings::ELightType::POINT;
+            NLS::Render::ELightType type = NLS::Render::ELightType::POINT;
             Maths::Vector3 color {};
             float intensity = 0.0f;
             float range = 0.0f;
@@ -134,15 +155,19 @@ namespace NLS::Engine::Rendering
         {
             uint64_t ownerInstanceId = 0u;
             const void* mesh = nullptr;
-            const void* material = nullptr;
+            uint64_t materialInstanceId = 0u;
+            uint64_t materialParameterRevision = 0u;
+            uint64_t materialRenderStateRevision = 0u;
+            uint64_t materialBindingRevision = 0u;
             bool ownerAlive = false;
             bool ownerActive = false;
 
             [[nodiscard]] bool PayloadEquals(const SkyBoxStamp& other) const noexcept
             {
-                return ownerInstanceId == other.ownerInstanceId &&
-                    mesh == other.mesh && material == other.material &&
-                    ownerAlive == other.ownerAlive && ownerActive == other.ownerActive;
+                const bool sameOwner = ownerInstanceId == other.ownerInstanceId && ownerAlive == other.ownerAlive && ownerActive == other.ownerActive;
+                const bool sameResources = mesh == other.mesh && materialInstanceId == other.materialInstanceId;
+                const bool sameState = materialParameterRevision == other.materialParameterRevision && materialRenderStateRevision == other.materialRenderStateRevision;
+                return sameOwner && sameResources && sameState && materialBindingRevision == other.materialBindingRevision;
             }
         };
 
@@ -202,15 +227,15 @@ namespace NLS::Engine::Rendering
             const std::string& path)
         {
             if (path.empty() ||
-                !NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::MeshManager>() ||
-                !NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::ResourceLifetimeRegistry>())
+                !NLS::Core::ServiceLocator::Contains<NLS::Core::MeshManager>() ||
+                !NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceLifetimeRegistry>())
             {
                 return {};
             }
 
             auto handle = std::make_shared<SceneProxyResourceBinding::MeshHandle>(
-                NLS_SERVICE(NLS::Core::ResourceManagement::MeshManager).AcquireRegisteredMeshHandle(
-                    NLS_SERVICE(NLS::Core::ResourceManagement::ResourceLifetimeRegistry),
+                NLS_SERVICE(NLS::Core::MeshManager).AcquireRegisteredMeshHandle(
+                    NLS_SERVICE(NLS::Core::ResourceLifetimeRegistry),
                     ownerToken,
                     path));
             return handle->IsValid() ? handle : nullptr;
@@ -221,15 +246,15 @@ namespace NLS::Engine::Rendering
             const std::string& path)
         {
             if (path.empty() ||
-                !NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::MaterialManager>() ||
-                !NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::ResourceLifetimeRegistry>())
+                !NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>() ||
+                !NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceLifetimeRegistry>())
             {
                 return {};
             }
 
             auto handle = std::make_shared<SceneProxyResourceBinding::MaterialHandle>(
-                NLS_SERVICE(NLS::Core::ResourceManagement::MaterialManager).AcquireRegisteredMaterialHandle(
-                    NLS_SERVICE(NLS::Core::ResourceManagement::ResourceLifetimeRegistry),
+                NLS_SERVICE(NLS::Core::MaterialManager).AcquireRegisteredMaterialHandle(
+                    NLS_SERVICE(NLS::Core::ResourceLifetimeRegistry),
                     ownerToken,
                     path));
             return handle->IsValid() ? handle : nullptr;
@@ -237,8 +262,8 @@ namespace NLS::Engine::Rendering
 
         SceneProxyResourceBinding BuildMeshResourceBinding(
             const std::string& ownerToken,
-            NLS::Render::Resources::Mesh* mesh,
-            NLS::Render::Resources::Material* material,
+            NLS::Render::Mesh* mesh,
+            NLS::Render::Material* material,
             const std::string& meshPath)
         {
             SceneProxyResourceBinding binding;
@@ -249,9 +274,7 @@ namespace NLS::Engine::Rendering
             binding.materialPath = material != nullptr ? material->path : std::string {};
             binding.materialHandle = AcquireMaterialHandle(ownerToken, binding.materialPath);
             binding.meshContentRevision = mesh != nullptr ? mesh->GetContentRevision() : 0u;
-            binding.materialInstanceId = material != nullptr ? material->GetInstanceId() : 0u;
-            binding.materialParameterRevision = material != nullptr ? material->GetParameterRevision() : 0u;
-            binding.materialRenderStateRevision = material != nullptr ? material->GetRenderStateRevision() : 0u;
+            CaptureMaterialRevisions(binding, material);
             binding.valid = mesh != nullptr && material != nullptr &&
                 material->IsValid();
             return binding;
@@ -259,8 +282,8 @@ namespace NLS::Engine::Rendering
 
         SceneProxyResourceBinding BuildSkyBoxResourceBinding(
             const std::string& ownerToken,
-            NLS::Render::Resources::Mesh* mesh,
-            NLS::Render::Resources::Material* material)
+            NLS::Render::Mesh* mesh,
+            NLS::Render::Material* material)
         {
             SceneProxyResourceBinding binding;
             binding.mesh = mesh;
@@ -268,9 +291,7 @@ namespace NLS::Engine::Rendering
             binding.materialPath = material != nullptr ? material->path : std::string {};
             binding.materialHandle = AcquireMaterialHandle(ownerToken, binding.materialPath);
             binding.meshContentRevision = mesh != nullptr ? mesh->GetContentRevision() : 0u;
-            binding.materialInstanceId = material != nullptr ? material->GetInstanceId() : 0u;
-            binding.materialParameterRevision = material != nullptr ? material->GetParameterRevision() : 0u;
-            binding.materialRenderStateRevision = material != nullptr ? material->GetRenderStateRevision() : 0u;
+            CaptureMaterialRevisions(binding, material);
             binding.valid = mesh != nullptr && material != nullptr && material->IsValid();
             return binding;
         }
@@ -301,14 +322,15 @@ namespace NLS::Engine::Rendering
         void PopulatePrimitivePayload(
             SceneProxyPayload& payload,
             const PrimitiveStamp& stamp,
-            const Components::MeshRenderer& meshRenderer,
-            const Components::MeshFilter* meshFilter,
+            const MeshRenderer& meshRenderer,
+            const MeshFilter* meshFilter,
             const std::string& ownerToken)
         {
             payload.kind = SceneProxyKind::Primitive;
             payload.ownerInstanceId = stamp.ownerInstanceId;
             payload.parentInstanceId = stamp.parentInstanceId;
             payload.sourceObjectKey = stamp.sourceObjectKey;
+            payload.sortingGroups=stamp.sortingGroups;
             payload.hlodScopeRootInstanceId = stamp.hlodScopeRootInstanceId;
             payload.hlodScopeMetadata = stamp.hlodScopeMetadata;
             payload.resources = BuildMeshResourceBinding(
@@ -323,11 +345,11 @@ namespace NLS::Engine::Rendering
             payload.resources.requestedMaterialInstanceId = stamp.requestedMaterialInstanceId;
             payload.modelBoundingSphere = stamp.mesh != nullptr
                 ? stamp.mesh->GetBoundingSphere()
-                : NLS::Render::Geometry::BoundingSphere {};
+                : NLS::Render::BoundingSphere {};
             payload.customBoundingSphere = meshRenderer.GetCustomBoundingSphere();
             payload.modelBounds = stamp.mesh != nullptr
                 ? stamp.mesh->GetBounds()
-                : NLS::Render::Geometry::Bounds {};
+                : NLS::Render::Bounds {};
             payload.userMatrix = meshRenderer.GetUserMatrix();
             payload.affectDistanceField = meshRenderer.GetAffectDistanceField();
             payload.distanceFieldMostlyStatic = meshRenderer.GetDistanceFieldMostlyStatic();
@@ -351,10 +373,11 @@ namespace NLS::Engine::Rendering
             uint64_t physicsRevision3D = 0u, physicsRevision2D = 0u;
             uint64_t meshMutationEpoch = 0u;
             uint64_t materialMutationEpoch = 0u;
-            const NLS::Render::Resources::Material* defaultMaterial = nullptr;
-            const NLS::Render::Resources::Material* overrideMaterial = nullptr;
+            const NLS::Render::Material* defaultMaterial = nullptr;
+            const NLS::Render::Material* overrideMaterial = nullptr;
             const LargeSceneSettings* largeSceneSettings = nullptr;
             bool requireExplicitMaterialTextures = false;
+            std::shared_ptr<const Core::SpriteSortingLayers> sortingLayers;
             bool allowDefaultMaterialForUnresolvedExplicitMaterials = false;
 
             [[nodiscard]] bool operator==(const CollectionStamp& other) const noexcept = default;
@@ -387,6 +410,13 @@ namespace NLS::Engine::Rendering
         std::unordered_map<const void*, LightEntry> lights;
         std::unordered_map<const void*, SkyBoxEntry> skyboxes;
         std::unordered_map<const void*, std::shared_ptr<const SpriteRenderProxy>> sprites;
+        struct NativeEntry
+        {
+            SceneProxyHandle handle;
+            SceneProxyPayload payload;
+            SceneProxyTransformState transform;
+        };
+        std::map<std::tuple<uint64_t,uint32_t,uint32_t>, NativeEntry> nativePrimitives;
         CollectionStamp lastCollectionStamp;
         uint64_t collectionScanCount = 0u;
         bool hasLastCollectionStamp = false;
@@ -408,6 +438,7 @@ namespace NLS::Engine::Rendering
                 lights.clear();
                 skyboxes.clear();
                 sprites.clear();
+                nativePrimitives.clear();
                 nextProxyIndex = 0u;
                 sceneId = newSceneId;
                 hasLastCollectionStamp = false;
@@ -428,6 +459,7 @@ namespace NLS::Engine::Rendering
         m_impl->lights.clear();
         m_impl->skyboxes.clear();
         m_impl->sprites.clear();
+        m_impl->nativePrimitives.clear();
         m_impl->nextProxyIndex = 0u;
         m_impl->sceneId = 0u;
         m_impl->lastCollectionStamp = {};
@@ -435,7 +467,7 @@ namespace NLS::Engine::Rendering
         m_impl->hasLastCollectionStamp = false;
     }
 
-    std::vector<std::shared_ptr<const SpriteRenderProxy>> SceneProxySourceRegistry::CaptureSprites(SceneSystem::Scene& scene)
+    std::vector<std::shared_ptr<const SpriteRenderProxy>> SceneProxySourceRegistry::CaptureSprites(Scene& scene)
     {
         NLS_PROFILE_NAMED_SCOPE("Sprite2D::CaptureSceneProxies");
         m_impl->ResetForScene(scene.GetInstanceID());
@@ -453,16 +485,20 @@ namespace NLS::Engine::Rendering
             if(!previous||previous->sprite!=captured->sprite||previous->program!=captured->program||previous->texture!=captured->texture||
                 previous->ownerId!=captured->ownerId||previous->color!=captured->color||previous->flipX!=captured->flipX||previous->flipY!=captured->flipY||
                 previous->layerOrder!=captured->layerOrder||previous->orderInLayer!=captured->orderInLayer||previous->visibilityLayer!=captured->visibilityLayer||
+                previous->sortFromPivot!=captured->sortFromPivot||!Render::SpriteSortingScopesEqual(previous->sortingGroups,captured->sortingGroups)||
+                previous->sliced!=captured->sliced||previous->tiled!=captured->tiled||previous->size!=captured->size||
                 previous->sampler.minFilter!=captured->sampler.minFilter||previous->sampler.magFilter!=captured->sampler.magFilter||
                 !ValueEquals(previous->world,captured->world))previous=std::move(captured);
             result.push_back(previous);
         }
         std::erase_if(m_impl->sprites,[&](const auto& entry){return !live.contains(entry.first);});
+        for (const auto& frame : CaptureSceneRenderSnapshots(scene))
+            result.insert(result.end(), frame->sprites.begin(), frame->sprites.end());
         return result;
     }
 
     SceneProxyUpdateBatch SceneProxySourceRegistry::Collect(
-        SceneSystem::Scene& scene,
+        Scene& scene,
         const SceneProxyExtractionOptions& options,
         const uint64_t frameId)
     {
@@ -482,8 +518,9 @@ namespace NLS::Engine::Rendering
             if (const auto world = scene.PeekPhysicsWorld()) collectionStamp.physicsRevision3D = world->GetRevision();
             if (const auto world = scene.PeekPhysicsWorld2D()) collectionStamp.physicsRevision2D = world->GetRevision();
         }
-        collectionStamp.meshMutationEpoch = NLS::Render::Resources::Mesh::GetGlobalMutationEpoch();
-        collectionStamp.materialMutationEpoch = NLS::Render::Resources::Material::GetGlobalMutationEpoch();
+        collectionStamp.meshMutationEpoch = NLS::Render::Mesh::GetGlobalMutationEpoch();
+        collectionStamp.materialMutationEpoch = NLS::Render::Material::GetGlobalMutationEpoch();
+        collectionStamp.sortingLayers=CaptureSpriteSortingLayers();
         collectionStamp.defaultMaterial = options.defaultMaterial;
         collectionStamp.overrideMaterial = options.overrideMaterial;
         collectionStamp.largeSceneSettings = options.largeSceneSettings;
@@ -498,6 +535,7 @@ namespace NLS::Engine::Rendering
         ++m_impl->collectionScanCount;
 
         const auto& fastAccess = scene.GetFastAccessComponents();
+        SortingGroupCaptureContext sortingGroups(collectionStamp.sortingLayers);
         std::unordered_set<const void*> livePrimitives;
         std::unordered_set<const void*> liveLights;
         std::unordered_set<const void*> liveSkyBoxes;
@@ -529,7 +567,7 @@ namespace NLS::Engine::Rendering
                 continue;
             }
 
-            auto* meshFilter = owner->GetComponent<Components::MeshFilter>();
+            auto* meshFilter = owner->GetComponent<MeshFilter>();
             auto* mesh = meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr;
             const auto materialPaths = meshRenderer->GetMaterialPaths();
             const size_t materialIndex = mesh != nullptr ? mesh->GetMaterialIndex() : 0u;
@@ -562,9 +600,7 @@ namespace NLS::Engine::Rendering
             stamp.meshFilterRevision = meshFilter != nullptr ? meshFilter->GetRenderRevision() : 0u;
             stamp.meshRendererRevision = meshRenderer->GetRenderRevision();
             stamp.meshContentRevision = mesh != nullptr ? mesh->GetContentRevision() : 0u;
-            stamp.materialInstanceId = material != nullptr ? material->GetInstanceId() : 0u;
-            stamp.materialParameterRevision = material != nullptr ? material->GetParameterRevision() : 0u;
-            stamp.materialRenderStateRevision = material != nullptr ? material->GetRenderStateRevision() : 0u;
+            CaptureMaterialRevisions(stamp, material);
             stamp.mesh = mesh;
             stamp.material = material;
             stamp.hasExplicitMaterialPath = hasExplicitMaterialPath;
@@ -572,6 +608,7 @@ namespace NLS::Engine::Rendering
             stamp.requestedMaterialPath = requestedMaterialPath;
             stamp.requestedMaterialInstanceId = requestedMaterialInstanceId;
             stamp.sourceObjectKey = owner->GetSourceObjectKey();
+            stamp.sortingGroups=sortingGroups.Capture(*owner);
             const auto hlodScope = ResolveHLODScope(*owner);
             stamp.hlodScopeRootInstanceId = hlodScope.rootInstanceId;
             stamp.hlodScopeMetadata = hlodScope.metadata;
@@ -732,7 +769,7 @@ namespace NLS::Engine::Rendering
             SkyBoxStamp stamp;
             stamp.ownerInstanceId = static_cast<uint64_t>(owner->GetInstanceID());
             stamp.mesh = skybox->GetMesh();
-            stamp.material = skybox->GetMaterial();
+            CaptureMaterialRevisions(stamp, skybox->GetMaterial());
             stamp.ownerAlive = owner->IsAlive();
             stamp.ownerActive = owner->IsActive();
 
@@ -813,6 +850,58 @@ namespace NLS::Engine::Rendering
             }
         }
 
+        std::set<std::tuple<uint64_t,uint32_t,uint32_t>> liveNative;
+        for (const auto& frame : CaptureSceneRenderSnapshots(scene)) for (const auto& record : frame->meshes)
+        {
+            const auto key = std::make_tuple(record.entity.world, record.entity.index, record.entity.generation);
+            liveNative.insert(key);
+            auto payload = record.payload;
+            if (options.overrideMaterial || (!payload.resources.hasExplicitMaterialPath && options.defaultMaterial))
+            {
+                auto* material = options.overrideMaterial ? options.overrideMaterial : options.defaultMaterial;
+                auto resources = BuildMeshResourceBinding("ECSOverride:" + std::to_string(payload.ownerInstanceId),
+                    payload.resources.mesh, material, payload.resources.meshPath);
+                resources.meshHandle = payload.resources.meshHandle;
+                resources.transientMeshOwner = payload.resources.transientMeshOwner;
+                payload.resources = std::move(resources);
+            }
+            CaptureMaterialRevisions(payload.resources, payload.resources.material);
+            auto found = m_impl->nativePrimitives.find(key);
+            if (found == m_impl->nativePrimitives.end())
+            {
+                const auto handle = m_impl->AllocateHandle();
+                batch.commands.push_back({SceneProxyCommandKind::Add, handle, payload, record.transform});
+                m_impl->nativePrimitives.emplace(key, Impl::NativeEntry{handle,std::move(payload),record.transform});
+                continue;
+            }
+            auto& previous = found->second;
+            const bool samePayload = previous.payload.resources == payload.resources && previous.payload.layer == payload.layer &&
+                Render::SpriteSortingScopesEqual(previous.payload.sortingGroups,payload.sortingGroups) &&
+                previous.payload.frustumBehaviour == payload.frustumBehaviour && previous.payload.customBoundingSphere.position == payload.customBoundingSphere.position &&
+                previous.payload.customBoundingSphere.radius == payload.customBoundingSphere.radius &&
+                previous.payload.affectDistanceField == payload.affectDistanceField && previous.payload.distanceFieldMostlyStatic == payload.distanceFieldMostlyStatic &&
+                ValueEquals(previous.payload.userMatrix,payload.userMatrix);
+            if (!samePayload)
+                batch.commands.push_back({SceneProxyCommandKind::UpdatePayload,previous.handle,payload,record.transform});
+            else if (!ValueEquals(previous.transform.worldMatrix,record.transform.worldMatrix))
+                batch.commands.push_back({SceneProxyCommandKind::UpdateTransform,previous.handle,{},record.transform});
+            previous.payload = std::move(payload); previous.transform = record.transform;
+        }
+        for (auto entry = m_impl->nativePrimitives.begin(); entry != m_impl->nativePrimitives.end();)
+        {
+            if (liveNative.contains(entry->first)) { ++entry; continue; }
+            batch.commands.push_back({SceneProxyCommandKind::Remove,entry->second.handle});
+            entry = m_impl->nativePrimitives.erase(entry);
+        }
+        // Keep source identities in the change stamps. Only the published commands cross threads.
+        for (auto& command : batch.commands)
+        {
+            auto& resources = command.payload.resources;
+            if (resources.material == nullptr)
+                continue;
+            resources.materialSnapshot = resources.material->CaptureRenderSnapshot();
+            resources.material = resources.materialSnapshot.get();
+        }
         m_impl->lastCollectionStamp = collectionStamp;
         m_impl->hasLastCollectionStamp = true;
         return batch;
@@ -820,7 +909,7 @@ namespace NLS::Engine::Rendering
 
     size_t SceneProxySourceRegistry::GetTrackedPrimitiveProxyCount() const
     {
-        return m_impl->primitives.size();
+        return m_impl->primitives.size() + m_impl->nativePrimitives.size();
     }
 
     size_t SceneProxySourceRegistry::GetTrackedLightProxyCount() const

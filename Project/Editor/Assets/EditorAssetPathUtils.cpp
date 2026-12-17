@@ -2,7 +2,7 @@
 
 #include <filesystem>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 bool IsBuiltInResourcePath(const std::string& resourcePath)
 {

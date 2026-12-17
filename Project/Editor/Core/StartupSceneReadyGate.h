@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <string>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
     inline constexpr auto kStartupSceneRendererResourceStallTimeout = std::chrono::seconds(45);
 

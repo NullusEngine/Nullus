@@ -9,7 +9,7 @@
 #include <d3d12.h>
 #endif
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
     struct NLS_RENDER_API DX12PipelineCacheBlobPaths
     {

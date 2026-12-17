@@ -6,9 +6,9 @@
 #include "Components/AnimatorComponent.generated.h"
 #include <memory>
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
-CLASS(NLS_ENGINE_API AnimatorComponent,Scriptable,ComponentMenu("Animation/Animator"),DisallowMultipleComponent):public Component
+CLASS(NLS_ENGINE_API AnimatorComponent,Scriptable,ComponentMenu("Animation/Animator"),Tag("DisallowMultipleComponent")):public Component
 {
 public:
     GENERATED_BODY()
@@ -18,9 +18,9 @@ public:
     void OnStart()override;
     void OnDestroy()override;
     FUNCTION()
-    Serialize::PPtr<Assets::AnimationAsset> GetAnimationReference()const;
+    ObjectRef<AnimationAsset> GetAnimationReference()const;
     FUNCTION()
-    void SetAnimationReference(Serialize::PPtr<Assets::AnimationAsset> reference);
+    void SetAnimationReference(ObjectRef<AnimationAsset> reference);
     FUNCTION(Scriptable)
     void Play();
     FUNCTION(Scriptable)
@@ -58,7 +58,7 @@ public:
     NLS::Event<const Animation::NotifyEvent&> NotifyEvent;
 private:
     PROPERTY(DisplayName("Animation"),Getter(GetAnimationReference),Setter(SetAnimationReference))
-    Serialize::PPtr<Assets::AnimationAsset> animation;
+    ObjectRef<AnimationAsset> animation;
     PROPERTY(DisplayName("Play On Awake"))
     bool playOnAwake=true;
     PROPERTY(DisplayName("Playback Speed"),Getter(GetPlaybackSpeed),Setter(SetPlaybackSpeed))
@@ -66,7 +66,7 @@ private:
     PROPERTY(DisplayName("Looping"),Getter(GetLooping),Setter(SetLooping))
     bool looping=true;
     std::unique_ptr<Animation::AnimationInstance> m_instance;
-    std::shared_ptr<Assets::AnimationAsset> m_asset;
+    Core::ResourceHandle<AnimationAsset> m_asset;
     std::string m_error,m_failedHash,m_loadedHash;
     uint64_t m_dispatched=0;
     uint64_t m_appliedGeneration=0;

@@ -1,19 +1,69 @@
 using CppAst;
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.RegularExpressions;
 
 internal static partial class MetaParserTool
 {
+    private sealed record ParseStageSample(string Header, string Stage, double Milliseconds);
+    private static readonly ConcurrentBag<ParseStageSample> s_parseStageSamples = [];
+    private static readonly bool s_profileParseStages = string.Equals(
+        Environment.GetEnvironmentVariable("NLS_META_PARSER_PROFILE_STAGES"), "1", StringComparison.Ordinal);
+
+    private static bool ParseStageProfilingEnabled => s_profileParseStages;
+
+    private static void RecordParseStage(string header, string stage, TimeSpan elapsed)
+    {
+        if (s_profileParseStages)
+            s_parseStageSamples.Add(new ParseStageSample(Path.GetFullPath(header), stage, elapsed.TotalMilliseconds));
+    }
+
+    private static void WriteParseStageProfile()
+    {
+        if (!s_profileParseStages || s_parseStageSamples.IsEmpty)
+            return;
+
+        var samples = s_parseStageSamples.ToArray();
+        foreach (var stage in samples.GroupBy(sample => sample.Stage)
+                     .Select(group => new { group.Key, Count = group.Count(), Total = group.Sum(sample => sample.Milliseconds) })
+                     .OrderByDescending(group => group.Total))
+        {
+            Console.WriteLine(FormattableString.Invariant(
+                $"[MetaParser.Profile] Stage={stage.Key}, Samples={stage.Count}, Total={stage.Total:F1}ms, Average={stage.Total / stage.Count:F1}ms"));
+        }
+
+        foreach (var header in samples.GroupBy(sample => sample.Header)
+                     .Select(group => new
+                     {
+                         group.Key,
+                         Total = group.Where(sample => sample.Stage is "CppParserTotal"
+                                 or "MetaParser.VisibleTypeLookups" or "MetaParser.ReflectionExtraction")
+                             .Sum(sample => sample.Milliseconds)
+                     })
+                     .OrderByDescending(group => group.Total).Take(10))
+        {
+            Console.WriteLine(FormattableString.Invariant(
+                $"[MetaParser.Profile] SlowHeader={header.Key}, Total={header.Total:F1}ms"));
+        }
+    }
+
     // Matches ConfigurePlatformDefaults. A fixed-width typedef can
     // surface as the compiler's underlying spelling, and `long` is only 64-bit
     // on LP64 targets such as Linux and macOS.
     private static readonly bool s_targetLongIs64Bit = !OperatingSystem.IsWindows();
 
-    private static IEnumerable<ReflectTypeInfo> ParseHeaderWithCppAst(
+    private static List<ReflectTypeInfo> ParseHeaderWithCppAst(
         string rootDir, string headerPath, PrecompileParams config, List<CppSourceFile>? sourceFiles)
     {
         var options = CreateOptions(config);
+        if (s_profileParseStages)
+            options.ParseStageObserver = (stage, elapsed) => RecordParseStage(headerPath, stage, elapsed);
         options.AutoSquashTypedef = false;
         options.CollectSourceFiles = sourceFiles is not null;
+        // The generated translation unit also includes the engine metadata.
+        // Parse it after the source so the metadata lookup sees the same types.
+        options.PostHeaderText = "#if __has_include(\"Reflection/RuntimeMetaProperties.h\")\n" +
+            "#include \"Reflection/RuntimeMetaProperties.h\"\n#endif\n";
         var compilation = CppParser.ParseFile(headerPath, options);
         if (compilation.HasErrors)
         {
@@ -24,7 +74,13 @@ internal static partial class MetaParserTool
 
         var normalizedHeader = Path.GetFullPath(headerPath);
         var headerText = File.ReadAllText(normalizedHeader);
-        var visibleTypes = BuildVisibleTypeLookup(compilation);
+        var lookupStart = s_profileParseStages ? Stopwatch.GetTimestamp() : 0L;
+        var (visibleTypes, metaPropertyTypes) = BuildVisibleTypeLookups(compilation);
+        if (s_profileParseStages)
+            RecordParseStage(headerPath, "MetaParser.VisibleTypeLookups", Stopwatch.GetElapsedTime(lookupStart));
+
+        var extractionStart = s_profileParseStages ? Stopwatch.GetTimestamp() : 0L;
+        var result = new List<ReflectTypeInfo>();
         foreach (var cls in EnumerateAllClasses(compilation))
         {
             var isSameHeader = IsElementFromHeader(cls, normalizedHeader) || HasAttributeFromHeader(cls, normalizedHeader, "Reflection");
@@ -44,8 +100,8 @@ internal static partial class MetaParserTool
             try
             {
                 bases = ExtractBases(cls);
-                fields = ExtractFields(cls, visibleTypes);
-                methods = ExtractMethods(cls, visibleTypes);
+                fields = ExtractFields(cls, visibleTypes, metaPropertyTypes);
+                methods = ExtractMethods(cls, visibleTypes, metaPropertyTypes);
             }
             catch (Exception ex)
             {
@@ -53,8 +109,8 @@ internal static partial class MetaParserTool
                     throw;
                 Console.Error.WriteLine($"[MetaParser] Warning: partial reflection fallback for {fullTypeName}: {ex.Message}");
                 bases = TryExtract(() => ExtractBases(cls));
-                fields = TryExtract(() => ExtractFields(cls, visibleTypes));
-                methods = TryExtract(() => ExtractMethods(cls, visibleTypes));
+                fields = TryExtract(() => ExtractFields(cls, visibleTypes, metaPropertyTypes));
+                methods = TryExtract(() => ExtractMethods(cls, visibleTypes, metaPropertyTypes));
             }
 
             var isScriptableType = HasScriptableMetadata(GetReflectionAttributes(cls, "Reflection"), "Reflection")
@@ -63,7 +119,7 @@ internal static partial class MetaParserTool
                     $@"\b(?:CLASS|STRUCT)\s*\([^)]*\b{Regex.Escape(cls.Name)}\b[^)]*\bScriptable\b[^)]*\)",
                     RegexOptions.CultureInvariant);
 
-            yield return new ReflectTypeInfo(
+            result.Add(new ReflectTypeInfo(
                 cls.Name,
                 ExtractNamespace(fullTypeName, cls.Name),
                 fullTypeName,
@@ -72,11 +128,12 @@ internal static partial class MetaParserTool
                 bases,
                 fields,
                 methods,
-                ExtractTypeMetas(cls),
+                ExtractMetas(GetReflectionAttributes(cls, "Reflection"), "Reflection", cls, metaPropertyTypes),
                 FindGeneratedBodyLineForType(normalizedHeader, cls.Name, cls.Span.Start.Offset, cls.Span.End.Offset),
                 false,
                 null,
-                isScriptableType);
+                isScriptableType,
+                DerivesFromEngineObject(cls, new HashSet<CppClass>(), new Dictionary<string, CppType>(StringComparer.Ordinal))));
         }
 
         foreach (var cppEnum in EnumerateAllEnums(compilation))
@@ -91,7 +148,7 @@ internal static partial class MetaParserTool
             if (string.IsNullOrWhiteSpace(fullTypeName))
                 continue;
 
-            yield return new ReflectTypeInfo(
+            result.Add(new ReflectTypeInfo(
                 cppEnum.Name,
                 ExtractNamespace(fullTypeName, cppEnum.Name),
                 fullTypeName,
@@ -100,17 +157,26 @@ internal static partial class MetaParserTool
                 [],
                 [],
                 [],
-                [],
+                ExtractMetas(GetReflectionAttributes(cppEnum, "Reflection"), "Reflection",
+                    ExtractNamespace(fullTypeName, cppEnum.Name), metaPropertyTypes),
                 null,
                 true,
-                cppEnum.Items.Select(static item => new ReflectEnumValueInfo(item.Name)).ToList());
+                cppEnum.Items.Select(static item => new ReflectEnumValueInfo(item.Name)).ToList()));
         }
+
+        if (s_profileParseStages)
+            RecordParseStage(headerPath, "MetaParser.ReflectionExtraction", Stopwatch.GetElapsedTime(extractionStart));
+        return result;
     }
 
     private static CppParserOptions CreateOptions(PrecompileParams config)
     {
         var options = new CppParserOptions
         {
+            // Reflection metadata comes from AST annotations; ordinary comments
+            // are not consumed by MetaParser.
+            ParseComments = false,
+            ParseSignaturesOnly = true,
             ParseTokenAttributes = false,
             ParseSystemIncludes = false
         };
@@ -213,17 +279,146 @@ internal static partial class MetaParserTool
                 yield return cppEnum;
     }
 
-    private static IReadOnlyDictionary<string, List<string>> BuildVisibleTypeLookup(CppCompilation compilation)
+    private static (
+        IReadOnlyDictionary<string, List<string>> VisibleTypes,
+        IReadOnlyDictionary<string, List<string>> MetaPropertyTypes)
+        BuildVisibleTypeLookups(CppCompilation compilation)
     {
-        var result = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var visibleTypes = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var metaPropertyTypes = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var visited = new HashSet<CppClass>(ReferenceEqualityComparer.Instance);
 
         foreach (var cls in EnumerateAllClasses(compilation))
-            AddVisibleType(result, cls.Name, cls.FullName);
+        {
+            AddVisibleType(visibleTypes, cls.Name, cls.FullName);
+            if (!cls.IsDefinition || !HasReflectionMarker(cls))
+                continue;
+
+            visited.Clear();
+            if (DerivesFromMetaProperty(cls, visited))
+                AddVisibleType(metaPropertyTypes, cls.Name, cls.FullName);
+        }
 
         foreach (var cppEnum in EnumerateAllEnums(compilation))
-            AddVisibleType(result, cppEnum.Name, cppEnum.FullName);
+            AddVisibleType(visibleTypes, cppEnum.Name, cppEnum.FullName);
 
+        return (visibleTypes, metaPropertyTypes);
+    }
+
+    private static bool DerivesFromMetaProperty(CppClass cls, HashSet<CppClass> visited)
+    {
+        if (!visited.Add(cls))
+            return false;
+
+        foreach (var baseType in cls.BaseTypes)
+        {
+            if (baseType.Visibility is CppVisibility.Public or CppVisibility.Default &&
+                baseType.Type.GetCanonicalType() is CppClass baseClass &&
+                (baseClass.FullName == "NLS::meta::MetaProperty" || DerivesFromMetaProperty(baseClass, visited)))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Inspect the actual C++ base chain, including non-reflected template
+    // intermediates, so derived Object types receive their generated bridge.
+    private static CppType ResolveTemplateType(CppType type, IReadOnlyDictionary<string, CppType> bindings)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        type = type.GetCanonicalType();
+        while (true)
+        {
+            var name = type switch
+            {
+                CppTemplateParameterType parameter => parameter.Name,
+                CppUnexposedType unexposed => unexposed.Name,
+                _ => string.Empty
+            };
+            if (string.IsNullOrEmpty(name) || !seen.Add(name) || !bindings.TryGetValue(name, out var replacement))
+                return type;
+            type = replacement.GetCanonicalType();
+        }
+    }
+
+    private static Dictionary<string, CppType> BindTemplateArguments(
+        CppClass specialization, IReadOnlyDictionary<string, CppType> bindings)
+    {
+        var result = new Dictionary<string, CppType>(bindings, StringComparer.Ordinal);
+        foreach (var argument in specialization.TemplateSpecializedArguments)
+        {
+            if (argument.ArgKind != CppTemplateArgumentKind.AsType ||
+                argument.SourceParam is not CppTemplateParameterType parameter)
+                continue;
+            result[parameter.Name] = ResolveTemplateType(argument.ArgAsType, bindings);
+        }
         return result;
+    }
+
+    // An unreflected C++ intermediary does not own metadata, but the nearest
+    // reflected base on each public path still contributes inherited fields.
+    private static void CollectNearestReflectedBases(CppClass cls, HashSet<CppClass> visited,
+        IReadOnlyDictionary<string, CppType> bindings, List<ReflectBaseInfo> result)
+    {
+        if (!visited.Add(cls))
+            return;
+        try
+        {
+            foreach (var baseType in cls.BaseTypes)
+            {
+                if (baseType.Visibility is not (CppVisibility.Public or CppVisibility.Default) ||
+                    ResolveTemplateType(baseType.Type, bindings) is not CppClass baseClass)
+                    continue;
+                if (baseClass.FullName is "NLS::Object" or "NLS::NamedObject" || HasReflectionMarker(baseClass))
+                {
+                    result.Add(new ReflectBaseInfo(NormalizeTypeName(baseClass.FullName), baseClass.SourceFile));
+                    continue;
+                }
+                var baseBindings = baseClass.SpecializedTemplate is null
+                    ? bindings : BindTemplateArguments(baseClass, bindings);
+                CollectNearestReflectedBases(baseClass, visited, baseBindings, result);
+                if (baseClass.SpecializedTemplate is { } template)
+                    CollectNearestReflectedBases(template, visited, baseBindings, result);
+            }
+        }
+        finally
+        {
+            visited.Remove(cls);
+        }
+    }
+
+    private static bool DerivesFromEngineObject(
+        CppClass cls, HashSet<CppClass> visited, IReadOnlyDictionary<string, CppType> bindings)
+    {
+        if (!visited.Add(cls))
+            return false;
+
+        try
+        {
+            foreach (var baseType in cls.BaseTypes)
+            {
+                if (baseType.Visibility is not (CppVisibility.Public or CppVisibility.Default) ||
+                    ResolveTemplateType(baseType.Type, bindings) is not CppClass baseClass)
+                    continue;
+
+                var baseBindings = baseClass.SpecializedTemplate is null
+                    ? bindings : BindTemplateArguments(baseClass, bindings);
+                if (baseClass.FullName is "NLS::Object" or "NLS::NamedObject" ||
+                    DerivesFromEngineObject(baseClass, visited, baseBindings))
+                    return true;
+
+                if (baseClass.SpecializedTemplate is not { } template)
+                    continue;
+                if (DerivesFromEngineObject(template, visited, baseBindings))
+                    return true;
+            }
+            return false;
+        }
+        finally
+        {
+            visited.Remove(cls);
+        }
     }
 
     private static void AddVisibleType(Dictionary<string, List<string>> result, string name, string fullName)

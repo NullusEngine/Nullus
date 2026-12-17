@@ -6,7 +6,7 @@
 #include "Rendering/RHI/Core/RHIPipeline.h"
 #include "Rendering/RHI/Core/RHIResource.h"
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
 	NLS_RENDER_API std::string BuildDX12BufferDebugLabel(const RHIBufferDesc& desc);
 	NLS_RENDER_API std::string BuildDX12TextureDebugLabel(const RHITextureDesc& desc);

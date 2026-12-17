@@ -4,7 +4,7 @@
 #include <thread>
 #include <stdexcept>
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     namespace
     {
@@ -65,11 +65,11 @@ namespace NLS::Render::Context
     {
         Grow(frameContextCount);
         for (size_t slotIndex = m_frameContextCount; slotIndex < frameContextCount; ++slotIndex)
-            m_slots[slotIndex].frameContext = std::make_shared<RHI::RHIFrameContext>();
+            m_slots[slotIndex].frameContext = std::make_shared<RHIFrameContext>();
         m_frameContextCount = (std::max)(m_frameContextCount, frameContextCount);
     }
 
-    RHI::RHIFrameContext& FrameResourceRing::GetFrameContext(const size_t slotIndex)
+    RHIFrameContext& FrameResourceRing::GetFrameContext(const size_t slotIndex)
     {
         auto* slot = PeekSlot(slotIndex);
         if (slot == nullptr || slot->frameContext == nullptr)
@@ -77,7 +77,7 @@ namespace NLS::Render::Context
         return *slot->frameContext;
     }
 
-    const RHI::RHIFrameContext& FrameResourceRing::GetFrameContext(const size_t slotIndex) const
+    const RHIFrameContext& FrameResourceRing::GetFrameContext(const size_t slotIndex) const
     {
         const auto* slot = PeekSlot(slotIndex);
         if (slot == nullptr || slot->frameContext == nullptr)
@@ -172,7 +172,7 @@ namespace NLS::Render::Context
 
     void FrameResourceRing::RetireSlot(
         const size_t slotIndex,
-        std::shared_ptr<RHI::RHIFence> gpuFence)
+        std::shared_ptr<RHIFence> gpuFence)
     {
         if (slotIndex >= m_slots.size())
             return;

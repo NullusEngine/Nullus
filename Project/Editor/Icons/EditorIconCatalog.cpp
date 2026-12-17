@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <utility>
 
-namespace NLS::Editor::Icons
+namespace NLS::Editor
 {
 
 bool IconRegistry::IsValidId(const std::string_view p_id)

@@ -1,5 +1,7 @@
 #include "RuntimeWorld.h"
 #include "ECSAssets.h"
+#include "RenderWorld.h"
+#include "PhysicsWorldBridge.h"
 #include <Engine/GameObject.h>
 #include <Engine/SceneSystem/Scene.h>
 #include <Engine/Components/TransformComponent.h>
@@ -7,18 +9,18 @@
 #include <Engine/Components/Rigidbody2DComponent.h>
 #include <cmath>
 
-namespace NLS::Engine::ECSIntegration
+namespace NLS::Engine
 {
 namespace
 {
-uint64_t SceneKey(const SceneSystem::Scene* scene)
+uint64_t SceneKey(const Scene* scene)
 { return scene ? static_cast<uint32_t>(scene->GetInstanceID()) : 0; }
 void RequireEntityAuthority(const GameObject& object)
 {
-    if (const auto* body = object.GetComponent<Components::RigidbodyComponent>(); body && !body->IsKinematic())
+    if (const auto* body = object.GetComponent<RigidbodyComponent>(); body && !body->IsKinematic())
         throw std::invalid_argument("Dynamic Rigidbody owns its pose; select GameObject transform authority for the ECS link");
-    if (const auto* body = object.GetComponent<Components::Rigidbody2DComponent>();
-        body && body->GetMotionType() == Components::Rigidbody2DComponent::EMotionType::DYNAMIC)
+    if (const auto* body = object.GetComponent<Rigidbody2DComponent>();
+        body && body->GetMotionType() == Rigidbody2DComponent::EMotionType::DYNAMIC)
         throw std::invalid_argument("Dynamic Rigidbody2D owns its pose; select GameObject transform authority for the ECS link");
 }
 void ValidatePose(const WorldPose& pose)
@@ -63,25 +65,44 @@ WorldPose RuntimeWorld::Capture(const GameObject& object)
     const auto& scale = transform->GetWorldScale();
     return {{position.x, position.y, position.z}, {rotation.x, rotation.y, rotation.z, rotation.w}, {scale.x, scale.y, scale.z}};
 }
-void RuntimeWorld::AttachScene(SceneSystem::Scene& scene)
+void RuntimeWorld::AttachScene(Scene& scene)
 {
     CheckThread(); const auto key = SceneKey(&scene);
-    if (key == m_activeScene) return;
+    if (key == m_activeScene)
+    {
+        if (m_physics) m_physics->AttachScene(scene);
+        return;
+    }
     if (m_activeScene) { m_streaming.UnloadAll(); m_world.UnloadScene(m_activeScene); }
-    m_activeScene = key; Prune();
+    m_activeScene = key;
+    if (m_rendering) m_rendering->AttachScene(scene);
+    if (m_physics) m_physics->AttachScene(scene);
+    Prune();
 }
-void RuntimeWorld::ConfigureAssets(std::shared_ptr<const Assets::RuntimeAssetDatabase> database, std::filesystem::path contentRoot)
-{ ConfigureAssets(std::make_shared<ECSAssetLoader>(std::move(database), std::move(contentRoot))); }
+void RuntimeWorld::EnableRendering(std::shared_ptr<IRenderResourceResolver> resources)
+{
+    CheckThread();
+    m_rendering = std::make_unique<RenderWorld>(m_world, resources ? std::move(resources) : CreateRenderResourceResolver());
+    if (auto* scene = dynamic_cast<Scene*>(Object::IDToPointerNoThreadCheck(InstanceID(m_activeScene))))
+        m_rendering->AttachScene(*scene);
+}
+void RuntimeWorld::EnablePhysics()
+{
+    CheckThread();
+    if (!m_physics) m_physics = std::make_unique<PhysicsWorldBridge>(m_world);
+    if (auto* scene = dynamic_cast<Scene*>(Object::IDToPointerNoThreadCheck(InstanceID(m_activeScene))))
+        m_physics->AttachScene(*scene);
+}
 void RuntimeWorld::ConfigureAssets(std::shared_ptr<const ECSAssetLoader> loader)
 { CheckThread(); (void)m_world.GetChangeToken(); m_assets = std::move(loader); }
-ECS::SceneLoadHandle RuntimeWorld::RequestSceneAsset(uint64_t chunk, const Assets::RuntimeAssetRef& asset, ECS::ArchiveLoadOptions options)
+ECS::SceneLoadHandle RuntimeWorld::RequestSceneAsset(uint64_t chunk, const RuntimeAssetRef& asset, ECS::ArchiveLoadOptions options)
 {
     CheckThread();
     if (!m_assets) throw std::logic_error("Configure the runtime asset database before loading ECS asset scenes");
     if (!options.resolveResource) options.resolveResource = m_assets->MakeLoadOptions().resolveResource;
     return m_streaming.RequestLoadSource(chunk, m_assets->CreateSource(asset), std::move(options));
 }
-ECS::ArchiveInstance RuntimeWorld::InstantiatePrefabAsset(const Assets::RuntimeAssetRef& asset,
+ECS::ArchiveInstance RuntimeWorld::InstantiatePrefabAsset(const RuntimeAssetRef& asset,
     std::span<const ECS::PrefabOverride> overrides, uint64_t sceneOwner, ECS::ArchiveLimits limits)
 {
     CheckThread(); (void)m_world.GetChangeToken();
@@ -185,6 +206,7 @@ void RuntimeWorld::SyncToGameObjects()
 void RuntimeWorld::RunPhase(ECS::SystemPhase phase, const ECS::SystemTime& time)
 {
     CheckThread(); Prune();
+    if (phase == ECS::SystemPhase::PostPhysics && m_physics) m_physics->AfterStep();
     if (phase == ECS::SystemPhase::Initialization || phase == ECS::SystemPhase::PreFixedUpdate || phase == ECS::SystemPhase::Update)
         m_streaming.Pump();
     if (phase == ECS::SystemPhase::Initialization || phase == ECS::SystemPhase::PreFixedUpdate ||
@@ -194,11 +216,16 @@ void RuntimeWorld::RunPhase(ECS::SystemPhase phase, const ECS::SystemTime& time)
     Prune();
     if (phase == ECS::SystemPhase::Initialization || phase == ECS::SystemPhase::FixedSimulation ||
         phase == ECS::SystemPhase::LateUpdate || phase == ECS::SystemPhase::Presentation) SyncToGameObjects();
+    if (phase == ECS::SystemPhase::FixedSimulation && m_physics) m_physics->BeforeStep();
+    if (m_physics) m_physics->Prune();
+    if (phase == ECS::SystemPhase::Presentation && m_rendering) m_rendering->Capture();
 }
 void RuntimeWorld::Stop()
 {
     CheckThread(); if (m_world.IsClosed()) return;
     m_world.Systems().Stop();
+    if (m_rendering) m_rendering->Stop();
+    if (m_physics) m_physics->Stop();
     m_streaming.UnloadAll();
     for (const auto& [entity, link] : m_links)
         if (link.options.destroyObjectWithEntity && m_world.IsAlive(entity)) m_world.DestroyEntity(entity);

@@ -8,36 +8,36 @@ inline constexpr uint32_t kVfxShaderLayoutVersion = 12;
 
 struct GpuBoundsShaders
 {
-    Render::RHI::RHIShaderModuleDesc reduce, finish;
+    Render::RHIShaderModuleDesc reduce, finish;
 };
 struct GpuVisibilityShaders
 {
-    Render::RHI::RHIShaderModuleDesc cull, scan, scatter;
+    Render::RHIShaderModuleDesc cull, scan, scatter;
 };
 struct GpuEmitterShaders
 {
-    Render::RHI::RHIShaderModuleDesc beginSpawn, spawn, update, advanceSpawn, compact, finish, reset;
-    Render::RHI::RHIShaderModuleDesc resetEvents, receiveEvents;
+    Render::RHIShaderModuleDesc beginSpawn, spawn, update, advanceSpawn, compact, finish, reset;
+    Render::RHIShaderModuleDesc resetEvents, receiveEvents;
     GpuBoundsShaders bounds;
-    std::vector<Render::RHI::RHIShaderModuleDesc> stages;
+    std::vector<Render::RHIShaderModuleDesc> stages;
 };
 
 struct GpuSortShaders
 {
-    Render::RHI::RHIShaderModuleDesc initialize, step;
+    Render::RHIShaderModuleDesc initialize, step;
 };
 
 struct EmitterShaderPrograms
 {
     GpuEmitterShaders simulation;
-    Render::RHI::RHIShaderModuleDesc spriteVertex, spriteFragment;
+    Render::RHIShaderModuleDesc spriteVertex, spriteFragment;
     GpuSortShaders sort;
     GpuVisibilityShaders visibility;
 };
 
 struct PlatformShaderPrograms
 {
-    Render::RHI::NativeBackendType backend = Render::RHI::NativeBackendType::None;
+    Render::NativeBackendType backend = Render::NativeBackendType::None;
     std::vector<EmitterShaderPrograms> emitters;
 };
 }

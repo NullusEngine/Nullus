@@ -33,12 +33,33 @@ BUILD_DIR="${MY_DIR}/build/macos"
 cd "${MY_DIR}"
 
 if command -v ninja >/dev/null 2>&1; then
-    GENERATOR="Ninja Multi-Config"
+    BUILD_GENERATOR="Ninja Multi-Config"
 else
-    GENERATOR="Xcode"
+    BUILD_GENERATOR="Xcode"
 fi
 
-cmake -S . -B "${BUILD_DIR}" -G "${GENERATOR}" ${NLS_CMAKE_OPTIONS:-}
+CMAKE_CACHE="${BUILD_DIR}/CMakeCache.txt"
+NLS_CMAKE_OPTIONS_STAMP="${BUILD_DIR}/.nls-cmake-options"
+NEED_CMAKE_CONFIGURE=0
+if [ ! -f "${CMAKE_CACHE}" ]; then
+    NEED_CMAKE_CONFIGURE=1
+elif ! grep -Fqx -- "CMAKE_GENERATOR:INTERNAL=${BUILD_GENERATOR}" "${CMAKE_CACHE}"; then
+    echo "The existing ${BUILD_DIR} cache uses another generator. Choose a separate build directory to switch generators." >&2
+    exit 1
+elif [ ! -f "${NLS_CMAKE_OPTIONS_STAMP}" ] || ! cmp -s "${NLS_CMAKE_OPTIONS_STAMP}" <(printf '%s' "${NLS_CMAKE_OPTIONS:-}"); then
+    NEED_CMAKE_CONFIGURE=1
+fi
+if [ "${NLS_FORCE_CMAKE_CONFIGURE:-}" = "1" ]; then
+    NEED_CMAKE_CONFIGURE=1
+fi
+
+if [ "${NEED_CMAKE_CONFIGURE}" = "1" ]; then
+    echo "[Build] Configuring CMake in ${BUILD_DIR}."
+    cmake -S . -B "${BUILD_DIR}" -G "${BUILD_GENERATOR}" ${NLS_CMAKE_OPTIONS:-}
+    printf '%s' "${NLS_CMAKE_OPTIONS:-}" > "${NLS_CMAKE_OPTIONS_STAMP}"
+else
+    echo "[Build] Reusing CMake cache in ${BUILD_DIR}."
+fi
 BUILD_JOBS="${NLS_BUILD_JOBS:-1}"
 if [ -n "${NLS_BUILD_TARGETS}" ]; then
     cmake --build "${BUILD_DIR}" --config "${CONFIG}" --target ${NLS_BUILD_TARGETS} --parallel "${BUILD_JOBS}" --verbose

@@ -1,23 +1,31 @@
-﻿#pragma once
+#pragma once
 #include "Core/Context.h"
-#include "Plugins/EditorExtensionAdapter.h"
 #include "Core/EditorActions.h"
 #include "UI/EditorUiOverlayPresenter.h"
+#include "UI/EditorCanvasInput.h"
+#include "UI/EditorDragAndDrop.h"
+#include "UI/EditorWindowRoot.h"
 #include "Core/AssetFileWatcher.h"
 #include "Core/PanelsManager.h"
+#include "Core/PresentedFrameRate.h"
 #include "Assets/EditorStartupAssetPreimport.h"
 #include "Shortcuts/EditorShortcutService.h"
-#include "Shortcuts/EditorGraphInput.h"
 #include "Undo/EditorUndoService.h"
 #include "ECS/SceneBakingService.h"
+#include <Profiling/PerformanceStageStats.h>
 #include <Rendering/Data/FrameInfo.h>
-#include <UI/Modules/Canvas.h>
 #include <chrono>
 #include <filesystem>
+#include <map>
 namespace NLS
 {
-namespace Editor::Core
+namespace Editor
 {
+class EditorAutomationModule;
+class EditorExtensionAdapter;
+class EditorFloatingWindows;
+class NativeDockAreaHost;
+class EditorPopupWindows;
 /**
  * Handle the editor logic
  */
@@ -25,10 +33,22 @@ class Editor
 {
 public:
     /**
-     * Constructor of the editor
-     * @param p_context
+     * @brief Constructs the editor and its panels.
+     * @param p_context Editor context owning the engine and project state.
+     * @param p_progressiveStartupResources Resolves startup prefab renderer resources from the
+     * startup frame pump instead of prewarming them synchronously during the restore.
      */
-    Editor(Context& p_context);
+    Editor(Context& p_context, bool p_progressiveStartupResources = true);
+
+    /**
+     * @brief Loads and restores the startup scene.
+     * @note Called from the constructor so the scene is ready before the editor window shows.
+     */
+    void LoadStartupScene();
+
+    /// @brief Advances delayed startup work when no rendering submission is needed.
+    /// @return False when a frame must record or retire a pending texture upload.
+    bool TryPumpStartupDelayedActions();
 
     /**
      * Destructor of the editor
@@ -40,6 +60,10 @@ public:
      * Handle panels creation and canvas binding
      */
     void SetupUI();
+
+    // Creates the native-window host for torn-out panels and installs the dock callbacks that route
+    // a released tab into its own window.
+    void SetupFloatingWindows();
 
     /**
      * Prepare the frame (Inputs update, screen clearing)
@@ -59,7 +83,7 @@ public:
      * Handle editor global shortcuts
      */
     void HandleGlobalShortcuts();
-    Shortcuts::EditorInputRoute GetInputRoute();
+    EditorInputRoute GetInputRoute();
     void RegisterShortcutContexts();
     void RegisterEditorCommands();
     void RegisterPanelCommands();
@@ -70,10 +94,11 @@ public:
     void AdoptStartupAssetWatchers(
         AssetFileWatcher engineAssetsWatcher,
         AssetFileWatcher projectAssetsWatcher);
-    NLS::Editor::Assets::StartupWatcherPreimportResult RunStartupWatcherPreimport(
-        const NLS::Editor::Assets::StartupAssetPreimportProgressSink& progressSink = {});
-    NLS::Editor::Assets::StartupWatcherPreimportResult CompleteStartupWatcherPreimportGate(
-        const NLS::Editor::Assets::StartupAssetPreimportProgressSink& progressSink = {});
+    NLS::Editor::StartupWatcherPreimportResult RunStartupWatcherPreimport(
+        const NLS::Editor::StartupAssetPreimportProgressSink& progressSink = {});
+    NLS::Editor::StartupWatcherPreimportResult CompleteStartupWatcherPreimportGate(
+        const NLS::Editor::StartupAssetPreimportProgressSink& progressSink = {});
+    void OpenStartupWatcherPreimportGateDeferred();
     void RememberLastOpenedScene(const std::string& p_scenePath);
     void RefreshProfilerRecordingState();
     bool IsProfilerRecordingEnabled();
@@ -81,6 +106,9 @@ public:
     void UpdateValidationSceneCameraMotion();
     void UpdateValidationTimelineTraceExport();
     void UpdateThumbnailTelemetrySummaryExport();
+    // Drives the --editor-validation-dock-drag-replay run: presses a tab, moves into a pane, holds so
+    // the drag preview is observable, then releases outside the workspace to detach the tab.
+    void AdvanceValidationDockDragReplay();
     [[nodiscard]] bool IsCameraPerformanceWarmupReady() const;
     void BeginCameraPerformanceMeasurement();
     uint32_t GetValidationCameraForwardCompletedFrames() const;
@@ -88,8 +116,8 @@ public:
     bool WasCameraPerformanceViewThreadedFramePublished() const;
     std::pair<uint16_t, uint16_t> GetSceneViewSafeSize() const;
     std::pair<uint16_t, uint16_t> GetCameraPerformanceViewSafeSize() const;
-    [[nodiscard]] Render::Data::FrameInfo GetSceneViewCumulativeFrameInfo() const;
-    [[nodiscard]] Render::Data::FrameInfo GetCameraPerformanceViewCumulativeFrameInfo() const;
+    [[nodiscard]] Render::FrameInfo GetSceneViewCumulativeFrameInfo() const;
+    [[nodiscard]] Render::FrameInfo GetCameraPerformanceViewCumulativeFrameInfo() const;
 
     /**
      * Update the current editor mode
@@ -123,7 +151,7 @@ public:
     void UpdateViews(float p_deltaTime);
 
     /**
-     * Render the editor UI using ImGui
+     * Publish the retained editor canvas to the swapchain overlay
      * @param p_deltaTime
      */
     void RenderEditorUI(float p_deltaTime);
@@ -132,7 +160,7 @@ public:
     float GetCurrentDeltaTime() const;
     void OpenConsole();
     void SyncConsoleSettings();
-    ECSAuthoring::SceneBakingService& GetSceneBakingService() { return m_bakingService; }
+    SceneBakingService& GetSceneBakingService() { return m_bakingService; }
 
     /**
      * Actually render the scene (Buffer swapping)
@@ -141,6 +169,8 @@ public:
     void PostUpdate();
 
 private:
+    void ApplyUiCursor(UI::UICursor cursor);
+    void ApplyEditorDragCursor();
     bool m_closePrepared=false;
 	uint64_t m_elapsedFrames = 0;
 	uint64_t m_sceneSourcePathChangedListener = 0;
@@ -148,16 +178,37 @@ private:
 	uint64_t m_editorModeChangedListener = 0;
         uint64_t m_consolePlayListener = 0;
         uint64_t m_consoleBuildListener = 0;
-    uint32_t m_frameRateSampleCount = 0;
+    uint64_t m_windowFilesDroppedListener = 0;
+        uint64_t m_profilerPlayListener = 0;
+        // Long-lived asset-pipeline stage capture feeding the Profiler panel's
+        // FileIO counters (installed in SetupUI, removed at shutdown).
+        std::unique_ptr<NLS::Base::PerformanceStageStats> m_profilerStageStats;
+        std::unique_ptr<NLS::Base::PerformanceStageStatsCapture> m_profilerStageCapture;
+        std::map<std::string, double> m_lastStageTotalsUs;
+    PresentedFrameRate m_presentedFrameRate;
     float m_currentDeltaTime = 0.0f;
     float m_currentFrameRate = 0.0f;
-    float m_frameRateAccumulatedTime = 0.0f;
     uint64_t m_thumbnailTelemetryFrameSerial = 0u;
     std::filesystem::path m_validationTracePath;
     bool m_validationTraceExportStarted = false;
     bool m_validationTraceExportFinished = false;
+    uint32_t m_validationProfilerFrameSerial = 0u;
+    bool m_validationScreenshotDone = false;
+    // Interactive Profiler screenshot request awaiting a completed view
+    // render target; retried once per frame (see BeginProfilerFrame).
+    bool m_screenshotCapturePending = false;
+    uint32_t m_screenshotCaptureAttempts = 0u;
+    std::filesystem::path m_pendingInteractiveScreenshotPath;
+    int m_dockDragReplayStep = 0;
+    uint32_t m_dockDragReplayHold = 0u;
+    bool m_dockDragReplayDone = false;
+    std::string m_dockDragReplayPanel;
     bool m_validationCameraMotionPendingForFrame = false;
     uint32_t m_validationCameraForwardCompletedFrames = 0u;
+    // Oscillation benchmark state: accumulated offset and current sweep direction.
+    bool m_validationCameraOscillationStarted = false;
+    float m_validationCameraOscillationOffset = 0.0f;
+    float m_validationCameraOscillationDirection = 1.0f;
     bool m_cameraPerformanceMeasurementStarted = false;
     std::chrono::steady_clock::time_point m_lastThumbnailTelemetrySummaryWriteTime {};
     bool m_thumbnailTelemetrySummaryWriteAttemptLogged = false;
@@ -168,21 +219,36 @@ private:
     double m_scriptUnscaledTime = 0.0;
     uint64_t m_scriptFrameIndex = 0;
     uint64_t m_scriptFixedFrameIndex = 0;
-    UI::Canvas			m_canvas;
+    std::chrono::steady_clock::time_point m_nextLayoutAutosave =
+        std::chrono::steady_clock::now() + std::chrono::minutes(1);
+    EditorWindowRoot m_editorViewHost;
     Context& m_context;
     // Panels may cancel document edits during destruction.
-    Undo::EditorUndoService m_undoService;
-    ECSAuthoring::SceneBakingService m_bakingService;
+    EditorUndoService m_undoService;
+    SceneBakingService m_bakingService;
     PanelsManager	m_panelsManager;
 	EditorActions	m_editorActions;
-	Shortcuts::EditorShortcutService m_shortcutService;
-    std::unique_ptr<Shortcuts::EditorGraphInput> m_graphInput;
-    std::unique_ptr<NLS::Editor::PluginSupport::EditorExtensionAdapter> m_pluginExtensions;
+	EditorShortcutService m_shortcutService;
+    std::unique_ptr<NLS::Editor::EditorExtensionAdapter> m_pluginExtensions;
     bool m_inputUpdatePending = false;
 	// Presents the retained game UI of the edited scene inside the Game View.
-	UiOverlay::EditorUiOverlayPresenter m_uiOverlayPresenter;
-	bool m_uiOverlaySupplementInstalled = false;
+	EditorUiOverlayPresenter m_uiOverlayPresenter;
+	// Torn-out panels hosted in their own native windows, each with its own swapchain.
+	std::unique_ptr<NLS::Editor::EditorFloatingWindows> m_floatingWindows;
+	// One native child window + swapchain per workspace DockArea (Windows only).
+	std::unique_ptr<NLS::Editor::NativeDockAreaHost> m_nativeDockAreas;
+	// Owned top-level popup windows that can cover the DockArea child HWNDs.
+	std::unique_ptr<NLS::Editor::EditorPopupWindows> m_popupWindows;
+	EditorCanvasInput m_canvasInput;
+	// One active asset payload shared by the asset browser, the dock and the scene view.
+	EditorDragAndDrop m_editorDragAndDrop;
+	// Last pointer position in main-window host coordinates, fed by both the main window and the
+	// floating windows so a drag that starts in either uses the right origin.
+	Maths::Vector2 m_globalPointerPosition{};
 	bool m_historyFrozenForPlayMode = false;
+    std::unique_ptr<NLS::Editor::EditorAutomationModule> m_aiAutomation;
+    bool m_progressiveStartupResources = true;
+    bool m_startupSceneLoaded = false;
 };
-} // namespace Editor::Core
+} // namespace Editor
 } // namespace NLS

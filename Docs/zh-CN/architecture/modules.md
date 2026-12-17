@@ -36,7 +36,32 @@ Nullus 按“运行时库 + 项目程序 + 工具”三层组织。运行时库�
 
 依赖方向是单向的：`Base` 不依赖 `Engine`，`Engine` 不依赖 `Editor`。`Project/*` 可以依赖 `Runtime/*`，反之不成立。
 
+## 命名空间
+
+C++ 命名空间最多两层，模块名以 CMake target 为准：
+
+```cpp
+namespace NLS::Render          // 对：两层，模块名与 NLS_Render 一致
+namespace NLS                   // 对：一层，全模块共享的少数类型
+{
+    namespace Render::RHI       // 错：出现了第三个层级
+```
+
+| 规则 | 说明 |
+| --- | --- |
+| 最多两层 | 声明只能是 `NLS::<模块名>` 或更浅。`NLS` 单独一层可用。 |
+| 模块名取 target | `NLS_Render` → `Render`、`NLS_Math` → `Math`，不用目录名或旧拼写。 |
+| 实现细节用匿名命名空间 | 只在该 `.cpp` 使用的类型与函数放匿名命名空间，不用 `::Detail` 段。 |
+| 测试命名空间唯一 | 所有测试辅助类型放 `NLS::Tests`，同名用前缀区分。 |
+| 生成代码豁免 | `NLS::meta`、`NLS::meta_generated`、`NLS::meta_traits` 及 `Gen/` 下的文件不受限。 |
+| C# 不在规则内 | `Nullus.*` 程序集命名空间不受此规则约束。 |
+
+判据是“调用者需要知道多少实现细节才能写出类型名”。两层只暴露模块，目录结构已经在头文件路径里说明；更深的层级会让移动文件变成重命名类型，并使表层的公开接口随目录调整而变动。
+
+存量代码仍在迁移中。`Tools/Verify/namespaces.py --baseline` 在 CI 中只拦截**新增**的深层声明，`--list` 可列出全部待迁移项。
+
 ## 项目程序
+
 
 | 程序 | 职责 |
 | --- | --- |
@@ -63,7 +88,7 @@ Editor 与 Game 共享引擎代码，因此编辑器视口与运行时画面来�
 | 工具 | 作用 |
 | --- | --- |
 | `Tools/MetaParser` | 扫描 C++ 声明，生成反射注册代码与脚本 API 清单 |
-| `Tools/DXC` | 着色器编译器 |
+| `ThirdParty/.cache/dxc` | 着色器编译器（由 `ThirdParty/dependencies.json` 获取，不再入库） |
 | `Tools/ReflectionTest` | 反射链路的轻量冒烟工具 |
 | `Tools/Performance` | 资产预热与性能辅助脚本 |
 | `Tools/RenderDoc` | RenderDoc 启动、自检与分析脚本 |
@@ -84,6 +109,12 @@ MetaParser 在构建期产出代码到：
 - `Project/<Target>/Gen/`
 
 这些目录下的文件是构建产物，不应手工编辑。修改源声明后重新构建即可。
+
+CMake 在构建目录的 `Tools/MetaParser/RuntimeCatalog.json` 中记录 Runtime 各模块的解析参数。
+MetaParser 先解析本目标的头文件，再按字段、基类和 Editor 扩展需要加载 Runtime 声明。
+每个依赖使用所属模块的宏和包含路径。单独构建一个目标可能跳过无关模块。
+要检查所有已配置且未排除的目标，可构建 `NullusReflectionBatch`。例如，先构建 UI 再构建 Editor 时，
+即使 Editor 有额外的包含目录，也能复用 UI 的反射模型。依赖内容或模块参数变化后可能需要重新解析。
 
 ## 目录与产物的对应关系
 

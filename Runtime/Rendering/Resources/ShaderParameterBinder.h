@@ -5,7 +5,7 @@
 #include "Rendering/Resources/ShaderParameterStruct.h"
 #include "Rendering/Resources/ShaderType.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     struct NLS_RENDER_API ShaderParameterBindResult
     {
@@ -17,7 +17,7 @@ namespace NLS::Render::Resources
     {
     public:
         static ShaderParameterBindResult SetShaderParameters(
-            RHI::RHICommandBuffer& commandBuffer,
+            RHICommandBuffer& commandBuffer,
             const ShaderType& shaderType,
             const std::vector<ShaderParameterStruct>& parameters);
     };

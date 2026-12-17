@@ -5,20 +5,20 @@
 #include "Rendering/Assets/MaterialAsset.h"
 #include "Undo/EditorUndoService.h"
 
-namespace NLS::Editor::Materials
+namespace NLS::Editor
 {
 namespace Detail
 {
-struct DocumentState
+struct MaterialDocumentState
 {
-    Render::Assets::MaterialAsset asset;
+    Render::MaterialAsset asset;
     std::filesystem::path path;
     std::string source;
     std::string savedSource;
     std::string savedFileHash;
     std::string appliedSource;
     std::string appliedSnapshot;
-    Undo::UndoScopeId scope;
+    UndoScopeId scope;
     uint64_t revision = 1;
 };
 struct EditState;
@@ -27,22 +27,22 @@ struct EditState;
 class MaterialDocument final
 {
 public:
-    explicit MaterialDocument(Undo::EditorUndoService* undo = nullptr);
+    explicit MaterialDocument(EditorUndoService* undo = nullptr);
     ~MaterialDocument();
     MaterialDocument(const MaterialDocument&) = delete;
     MaterialDocument& operator=(const MaterialDocument&) = delete;
-    void New(Render::Assets::MaterialAsset asset);
+    void New(const Render::MaterialAsset& asset);
     bool Load(const std::filesystem::path& path);
     bool Save(const std::filesystem::path& path = {});
-    bool Apply(Render::Assets::MaterialAsset candidate, std::string label);
+    bool Apply(const Render::MaterialAsset& candidate, std::string label);
     bool BeginEdit(std::string label);
-    bool PreviewEdit(Render::Assets::MaterialAsset candidate);
+    bool PreviewEdit(const Render::MaterialAsset& candidate);
     bool EndEdit(bool commit = true);
     bool DiscardWorking();
-    bool SetWorkingFromExternal(Render::Assets::MaterialAsset asset);
-    void SetUndoScope(Undo::UndoScopeId scope);
+    bool SetWorkingFromExternal(const Render::MaterialAsset& asset);
+    void SetUndoScope(UndoScopeId scope);
     void MarkApplied(std::string snapshotId, std::string source);
-    const Render::Assets::MaterialAsset& Asset() const { return m_state->asset; }
+    const Render::MaterialAsset& Asset() const { return m_state->asset; }
     const std::filesystem::path& Path() const { return m_state->path; }
     const std::string& Error() const { return m_error; }
     const std::string& Source() const { return m_state->source; }
@@ -54,14 +54,14 @@ public:
     bool IsEditing() const { return m_edit != nullptr; }
     std::weak_ptr<const void> Lifetime() const { return m_state; }
     uint64_t Revision() const { return m_state->revision; }
-    const Undo::UndoScopeId& Scope() const { return m_state->scope; }
+    const UndoScopeId& Scope() const { return m_state->scope; }
 
 private:
-    void Replace(Render::Assets::MaterialAsset asset,std::filesystem::path path);
-    Undo::EditorUndoService* m_undo = nullptr;
-    std::shared_ptr<Detail::DocumentState> m_state;
+    void Replace(const Render::MaterialAsset& asset,std::filesystem::path path, bool ensureIdentity = false);
+    EditorUndoService* m_undo = nullptr;
+    std::shared_ptr<Detail::MaterialDocumentState> m_state;
     std::shared_ptr<Detail::EditState> m_edit;
-    std::optional<Undo::UndoEditSession> m_session;
+    std::optional<UndoEditSession> m_session;
     std::string m_error;
 };
 }

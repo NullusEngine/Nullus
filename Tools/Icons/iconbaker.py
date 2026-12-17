@@ -3,9 +3,10 @@
 
 The repository intentionally keeps this tool dependency-free (Python standard
 library only) so CI and every workstation produce byte-identical output. The
-built-in rasterizer supports the flat SVG subset used by editor icons:
-rect(+rx), circle, ellipse(+rotate), polygon, and path M/L/C/Z with multiple
-subpaths. Strokes, text and gradients are rejected with a diagnostic; use fills.
+built-in rasterizer supports the flat SVG subset used by Editor and Launcher
+icons: rect(+rx), circle, ellipse(+rotate), polygon, and path M/L/H/V/C/A/Z
+with multiple subpaths. Round joins and round or butt stroke caps are supported;
+dashed strokes, text and gradients are rejected with a diagnostic.
 
 Usage:
   python Tools/Icons/iconbaker.py            # build assets + generated code
@@ -33,6 +34,8 @@ MANIFEST = ICON_ROOT / "icons.manifest.json"
 SOURCE_ROOT = ICON_ROOT / "Source"
 ASSET_OUT = ROOT / "App" / "Assets" / "Editor" / "Icons"
 GENERATED_OUT = ROOT / "Project" / "Editor" / "Icons" / "Generated"
+LAUNCHER_GENERATED_OUT = ROOT / "Project" / "Launcher" / "Gen"
+ICON_CACHE = ROOT / "build" / "nullus-iconbaker-cache.json"
 
 ATTR_RE = re.compile(r'([\w:-]+)="([^"]*)"')
 ELEM_RE = re.compile(r'<(rect|circle|ellipse|polygon|path)\b([^>]*?)/?>', re.S)
@@ -88,13 +91,69 @@ def ellipse_loop(cx, cy, rx, ry, rotate_deg=0.0, steps=256):
     return points
 
 
-def path_loops(d: str, steps=64):
-    tokens = re.findall(r"[MCLZHVmclzhv]|" + NUM, d)
-    loops = []
+def append_arc_points(start, rx, ry, rotation, large_arc, sweep, end, steps):
+    rx, ry = abs(rx), abs(ry)
+    if rx == 0.0 or ry == 0.0 or start == end:
+        return [end]
+
+    phi = math.radians(rotation % 360.0)
+    cos_phi, sin_phi = math.cos(phi), math.sin(phi)
+    half_dx = (start[0] - end[0]) / 2.0
+    half_dy = (start[1] - end[1]) / 2.0
+    x_prime = cos_phi * half_dx + sin_phi * half_dy
+    y_prime = -sin_phi * half_dx + cos_phi * half_dy
+
+    radius_scale = x_prime * x_prime / (rx * rx) + y_prime * y_prime / (ry * ry)
+    if radius_scale > 1.0:
+        scale = math.sqrt(radius_scale)
+        rx *= scale
+        ry *= scale
+
+    numerator = max(0.0, rx * rx * ry * ry - rx * rx * y_prime * y_prime - ry * ry * x_prime * x_prime)
+    denominator = rx * rx * y_prime * y_prime + ry * ry * x_prime * x_prime
+    factor = 0.0 if denominator == 0.0 else math.sqrt(numerator / denominator)
+    if large_arc == sweep:
+        factor = -factor
+    cx_prime = factor * rx * y_prime / ry
+    cy_prime = factor * -ry * x_prime / rx
+    center_x = cos_phi * cx_prime - sin_phi * cy_prime + (start[0] + end[0]) / 2.0
+    center_y = sin_phi * cx_prime + cos_phi * cy_prime + (start[1] + end[1]) / 2.0
+
+    def vector_angle(ux, uy, vx, vy):
+        return math.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+
+    ux = (x_prime - cx_prime) / rx
+    uy = (y_prime - cy_prime) / ry
+    vx = (-x_prime - cx_prime) / rx
+    vy = (-y_prime - cy_prime) / ry
+    theta_start = math.atan2(uy, ux)
+    delta = vector_angle(ux, uy, vx, vy)
+    if not sweep and delta > 0.0:
+        delta -= 2.0 * math.pi
+    elif sweep and delta < 0.0:
+        delta += 2.0 * math.pi
+
+    sample_count = max(4, math.ceil(abs(delta) / (2.0 * math.pi) * steps))
+    points = []
+    for index in range(1, sample_count + 1):
+        theta = theta_start + delta * index / sample_count
+        cos_theta, sin_theta = math.cos(theta), math.sin(theta)
+        points.append((
+            center_x + cos_phi * rx * cos_theta - sin_phi * ry * sin_theta,
+            center_y + sin_phi * rx * cos_theta + cos_phi * ry * sin_theta,
+        ))
+    points[-1] = end
+    return points
+
+
+def path_subpaths(d: str, steps=64):
+    tokens = re.findall(r"[AaCcHhLlMmVvZz]|" + NUM, d)
+    subpaths = []
     current = (0.0, 0.0)
     start = (0.0, 0.0)
     loop = []
     index = 0
+    command = None
 
     def number():
         nonlocal index
@@ -103,18 +162,21 @@ def path_loops(d: str, steps=64):
         return value
 
     while index < len(tokens):
-        command = tokens[index]
-        index += 1
+        if tokens[index].isalpha():
+            command = tokens[index]
+            index += 1
+        if command is None:
+            raise BakeError("path data is missing a command")
+
         if command in ("M", "m"):
             x, y = number(), number()
             if command == "m":
                 x, y = current[0] + x, current[1] + y
             if loop:
-                loops.append(loop)
-                loop = []
-            current = (x, y)
-            start = current
-            loop.append(current)
+                subpaths.append((loop, False))
+            current = start = (x, y)
+            loop = [current]
+            command = "l" if command == "m" else "L"
         elif command in ("L", "l"):
             x, y = number(), number()
             if command == "l":
@@ -124,13 +186,13 @@ def path_loops(d: str, steps=64):
         elif command in ("H", "h"):
             x = number()
             if command == "h":
-                x = current[0] + x
+                x += current[0]
             current = (x, current[1])
             loop.append(current)
         elif command in ("V", "v"):
             y = number()
             if command == "v":
-                y = current[1] + y
+                y += current[1]
             current = (current[0], y)
             loop.append(current)
         elif command in ("C", "c"):
@@ -147,16 +209,31 @@ def path_loops(d: str, steps=64):
                     u ** 3 * current[1] + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t ** 3 * y3,
                 ))
             current = (x3, y3)
+        elif command in ("A", "a"):
+            rx, ry, rotation = number(), number(), number()
+            large_arc, sweep = int(number()), int(number())
+            x, y = number(), number()
+            if command == "a":
+                x, y = current[0] + x, current[1] + y
+            end = (x, y)
+            loop.extend(append_arc_points(current, rx, ry, rotation, large_arc, sweep, end, steps))
+            current = end
         elif command in ("Z", "z"):
             if loop:
-                loops.append(loop)
+                subpaths.append((loop, True))
                 loop = []
             current = start
+            command = None
         else:
             raise BakeError(f"unsupported path command {command!r}")
+
     if loop:
-        loops.append(loop)
-    return loops
+        subpaths.append((loop, False))
+    return subpaths
+
+
+def path_loops(d: str, steps=64):
+    return [points for points, _closed in path_subpaths(d, steps)]
 
 
 def element_loops(tag, attrs):
@@ -186,7 +263,7 @@ def element_loops(tag, attrs):
 
 
 def fill_loops(canvas, loops, color):
-    red, green, blue = color
+    red, green, blue, source_alpha = color
     height = len(canvas[0])
     width = len(canvas)
     edges = []
@@ -213,13 +290,121 @@ def fill_loops(canvas, loops, color):
             x_start = max(0, int(math.ceil(intersections[i] - 0.5)))
             x_end = min(width, int(math.ceil(intersections[i + 1] - 0.5)))
             for x in range(x_start, x_end):
-                canvas[x][y] = (red, green, blue)
+                if source_alpha == 255:
+                    canvas[x][y] = (red, green, blue, 255)
+                    continue
+                if source_alpha == 0:
+                    continue
+                dest_red, dest_green, dest_blue, dest_alpha = canvas[x][y]
+                out_alpha_scaled = source_alpha * 255 + dest_alpha * (255 - source_alpha)
+                out_alpha = (out_alpha_scaled + 127) // 255
+                if out_alpha == 0:
+                    canvas[x][y] = (0, 0, 0, 0)
+                    continue
+                dest_scale = dest_alpha * (255 - source_alpha)
+                canvas[x][y] = (
+                    (red * source_alpha * 255 + dest_red * dest_scale + out_alpha_scaled // 2) // out_alpha_scaled,
+                    (green * source_alpha * 255 + dest_green * dest_scale + out_alpha_scaled // 2) // out_alpha_scaled,
+                    (blue * source_alpha * 255 + dest_blue * dest_scale + out_alpha_scaled // 2) // out_alpha_scaled,
+                    out_alpha,
+                )
+
+
+def blend_pixel(canvas, x, y, color):
+    red, green, blue, source_alpha = color
+    if source_alpha == 255:
+        canvas[x][y] = (red, green, blue, 255)
+        return
+    if source_alpha == 0:
+        return
+    dest_red, dest_green, dest_blue, dest_alpha = canvas[x][y]
+    out_alpha_scaled = source_alpha * 255 + dest_alpha * (255 - source_alpha)
+    out_alpha = (out_alpha_scaled + 127) // 255
+    if out_alpha == 0:
+        canvas[x][y] = (0, 0, 0, 0)
+        return
+    dest_scale = dest_alpha * (255 - source_alpha)
+    canvas[x][y] = (
+        (red * source_alpha * 255 + dest_red * dest_scale + out_alpha_scaled // 2) // out_alpha_scaled,
+        (green * source_alpha * 255 + dest_green * dest_scale + out_alpha_scaled // 2) // out_alpha_scaled,
+        (blue * source_alpha * 255 + dest_blue * dest_scale + out_alpha_scaled // 2) // out_alpha_scaled,
+        out_alpha,
+    )
+
+
+def stroke_subpaths(canvas, subpaths, color, width, linecap, linejoin):
+    if width <= 0.0:
+        raise BakeError("stroke-width must be positive")
+    if linecap not in {"round", "butt"} or linejoin != "round":
+        raise BakeError("the built-in rasterizer supports round joins and round/butt caps")
+
+    radius = width * SS / 2.0
+    canvas_width = len(canvas)
+    canvas_height = len(canvas[0])
+
+    def draw_disc(cx, cy):
+        x0 = max(0, int(math.floor(cx - radius)))
+        x1 = min(canvas_width - 1, int(math.ceil(cx + radius)))
+        y0 = max(0, int(math.floor(cy - radius)))
+        y1 = min(canvas_height - 1, int(math.ceil(cy + radius)))
+        radius_squared = radius * radius
+        for y in range(y0, y1 + 1):
+            for x in range(x0, x1 + 1):
+                dx = x + 0.5 - cx
+                dy = y + 0.5 - cy
+                if dx * dx + dy * dy <= radius_squared:
+                    blend_pixel(canvas, x, y, color)
+
+    for points, closed in subpaths:
+        scaled = [(x * SS, y * SS) for x, y in points]
+        if len(scaled) < 2:
+            if scaled and linecap == "round":
+                draw_disc(*scaled[0])
+            continue
+
+        segments = list(zip(scaled, scaled[1:]))
+        if closed:
+            segments.append((scaled[-1], scaled[0]))
+
+        for (ax, ay), (bx, by) in segments:
+            dx = bx - ax
+            dy = by - ay
+            length_squared = dx * dx + dy * dy
+            if length_squared == 0.0:
+                continue
+            x0 = max(0, int(math.floor(min(ax, bx) - radius)))
+            x1 = min(canvas_width - 1, int(math.ceil(max(ax, bx) + radius)))
+            y0 = max(0, int(math.floor(min(ay, by) - radius)))
+            y1 = min(canvas_height - 1, int(math.ceil(max(ay, by) + radius)))
+            for y in range(y0, y1 + 1):
+                py = y + 0.5
+                for x in range(x0, x1 + 1):
+                    px = x + 0.5
+                    projection = ((px - ax) * dx + (py - ay) * dy) / length_squared
+                    if linecap == "butt" and not closed and (projection < 0.0 or projection > 1.0):
+                        continue
+                    projection = min(1.0, max(0.0, projection))
+                    distance_x = px - (ax + projection * dx)
+                    distance_y = py - (ay + projection * dy)
+                    if distance_x * distance_x + distance_y * distance_y <= radius * radius:
+                        blend_pixel(canvas, x, y, color)
+
+        # Round joins are circles at vertices. End caps are handled by the segment
+        # capsules above, so only interior vertices need an additional disc.
+        join_points = scaled if closed else scaled[1:-1]
+        for point in join_points:
+            draw_disc(*point)
 
 
 def rasterize(svg: str, width: int, height: int):
     svg = re.sub(r"<!--.*?-->", "", svg, flags=re.S)
-    if "<text" in svg or "stroke=" in svg or "<linearGradient" in svg:
-        raise BakeError("SVG uses text/stroke/gradient; the built-in rasterizer only supports filled shapes")
+    if "<text" in svg or "<linearGradient" in svg:
+        raise BakeError("SVG uses text/gradient; the built-in rasterizer only supports flat shapes")
+    if "stroke-dasharray=" in svg or "stroke-dashoffset=" in svg:
+        raise BakeError("the built-in rasterizer does not support dashed strokes")
+
+    svg_element = re.search(r"<svg\b([^>]*)>", svg)
+    root_attrs = dict(ATTR_RE.findall(svg_element.group(1))) if svg_element else {}
 
     view_box = re.search(r'viewBox="([^"]+)"', svg)
     if view_box:
@@ -231,17 +416,44 @@ def rasterize(svg: str, width: int, height: int):
     else:
         scale_x = scale_y = 1.0
 
-    canvas = [[(0, 0, 0) for _ in range(height * SS)] for _ in range(width * SS)]
+    canvas = [[(0, 0, 0, 0) for _ in range(height * SS)] for _ in range(width * SS)]
     for tag, attr_text in ELEM_RE.findall(svg):
         attrs = dict(ATTR_RE.findall(attr_text))
-        fill = attrs.get("fill")
-        if fill is None or fill == "none":
-            continue
-        loops = [
-            [(x * scale_x, y * scale_y) for x, y in loop]
-            for loop in element_loops(tag, attrs)
-        ]
-        fill_loops(canvas, loops, parse_color(fill))
+        fill = attrs.get("fill", root_attrs.get("fill"))
+        if fill is not None and fill != "none":
+            try:
+                fill_opacity = float(attrs.get("fill-opacity", root_attrs.get("fill-opacity", "1")))
+            except ValueError as error:
+                raise BakeError("invalid fill-opacity") from error
+            if not math.isfinite(fill_opacity) or fill_opacity < 0.0 or fill_opacity > 1.0:
+                raise BakeError("fill-opacity must be between 0 and 1")
+            alpha = round(fill_opacity * 255)
+            loops = [
+                [(x * scale_x, y * scale_y) for x, y in loop]
+                for loop in element_loops(tag, attrs)
+            ]
+            fill_loops(canvas, loops, (*parse_color(fill), alpha))
+
+        stroke = attrs.get("stroke", root_attrs.get("stroke"))
+        if stroke is not None and stroke != "none":
+            stroke_width = float(attrs.get("stroke-width", root_attrs.get("stroke-width", "1")))
+            stroke_width *= (scale_x + scale_y) / 2.0
+            try:
+                stroke_opacity = float(attrs.get("stroke-opacity", root_attrs.get("stroke-opacity", "1")))
+            except ValueError as error:
+                raise BakeError("invalid stroke-opacity") from error
+            if not math.isfinite(stroke_opacity) or stroke_opacity < 0.0 or stroke_opacity > 1.0:
+                raise BakeError("stroke-opacity must be between 0 and 1")
+            linecap = attrs.get("stroke-linecap", root_attrs.get("stroke-linecap", "butt"))
+            linejoin = attrs.get("stroke-linejoin", root_attrs.get("stroke-linejoin", "miter"))
+            subpaths = [
+                ([(x * scale_x, y * scale_y) for x, y in points], closed)
+                for points, closed in (path_subpaths(attrs["d"]) if tag == "path"
+                                       else [(loop, True) for loop in element_loops(tag, attrs)])
+            ]
+            stroke_subpaths(canvas, subpaths,
+                (*parse_color(stroke), round(stroke_opacity * 255)),
+                stroke_width, linecap, linejoin)
 
     pixels = bytearray()
     for y in range(height):
@@ -251,19 +463,19 @@ def rasterize(svg: str, width: int, height: int):
                 sy = y * SS + dy
                 for dx in range(SS):
                     sx = x * SS + dx
-                    r, g, b = canvas[sx][sy]
-                    if r or g or b:
-                        red += r
-                        green += g
-                        blue += b
-                        alpha += 255
+                    r, g, b, a = canvas[sx][sy]
+                    if a:
+                        red += r * a
+                        green += g * a
+                        blue += b * a
+                        alpha += a
             count = SS * SS
             if alpha == 0:
                 pixels += b"\x00\x00\x00\x00"
             else:
-                pixels.append(red * 255 // alpha)
-                pixels.append(green * 255 // alpha)
-                pixels.append(blue * 255 // alpha)
+                pixels.append(red // alpha)
+                pixels.append(green // alpha)
+                pixels.append(blue // alpha)
                 pixels.append(alpha // count)
     return bytes(pixels)
 
@@ -281,6 +493,60 @@ def encode_png(rgba: bytes, width: int, height: int) -> bytes:
         scanlines += rgba[y * stride:(y + 1) * stride]
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) +
             chunk(b"IDAT", zlib.compress(bytes(scanlines), 9)) + chunk(b"IEND", b""))
+
+
+def decode_png(data: bytes) -> tuple[int, int, bytes]:
+    signature = b"\x89PNG\r\n\x1a\n"
+    if not data.startswith(signature):
+        raise BakeError("generated icon is not a PNG")
+
+    width = height = 0
+    compressed = bytearray()
+    offset = len(signature)
+    while offset + 12 <= len(data):
+        length = struct.unpack_from(">I", data, offset)[0]
+        kind = data[offset + 4:offset + 8]
+        payload_start = offset + 8
+        payload_end = payload_start + length
+        if payload_end + 4 > len(data):
+            raise BakeError("truncated PNG chunk")
+        payload = data[payload_start:payload_end]
+        if kind == b"IHDR":
+            width, height, bit_depth, color_type, compression, filtering, interlace = struct.unpack(">IIBBBBB", payload)
+            if (bit_depth, color_type, compression, filtering, interlace) != (8, 6, 0, 0, 0):
+                raise BakeError("unsupported generated PNG format")
+        elif kind == b"IDAT":
+            compressed.extend(payload)
+        elif kind == b"IEND":
+            break
+        offset = payload_end + 4
+
+    if width <= 0 or height <= 0:
+        raise BakeError("PNG is missing a valid header")
+    scanlines = zlib.decompress(bytes(compressed))
+    stride = width * 4
+    if len(scanlines) != height * (stride + 1):
+        raise BakeError("PNG has an invalid scanline length")
+
+    rgba = bytearray()
+    for y in range(height):
+        row_start = y * (stride + 1)
+        if scanlines[row_start] != 0:
+            raise BakeError("unsupported generated PNG filter")
+        rgba.extend(scanlines[row_start + 1:row_start + 1 + stride])
+    return width, height, bytes(rgba)
+
+
+def write_bytes_if_changed(path: Path, data: bytes) -> bool:
+    if path.is_file() and path.read_bytes() == data:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return True
+
+
+def write_text_if_changed(path: Path, text: str) -> bool:
+    return write_bytes_if_changed(path, text.encode("utf-8"))
 
 
 def blit_frame(page, page_size, x, y, size, rgba):
@@ -319,15 +585,20 @@ def build_atlas(manifest, output_root: Path):
 
     items = []
     for icon in manifest["icons"]:
+        if icon.get("module", "editor") != "editor":
+            continue
         if icon["kind"] not in {"monochrome", "color"}:
             continue
         # Scene billboards are sampled by the renderer as standalone textures.
         if "scene" in icon.get("targets", ["ui"]):
             continue
-        source = (SOURCE_ROOT / icon["source"]).resolve()
-        svg = source.read_text(encoding="utf-8")
         for size in icon["sizes"]:
-            items.append((int(size), icon["id"], rasterize(svg, int(size), int(size))))
+            size = int(size)
+            png_path = output_root / f"{icon_file_stem(icon['id'])}@{size}.png"
+            width, height, rgba = decode_png(png_path.read_bytes())
+            if width != size or height != size:
+                raise BakeError(f"invalid generated icon dimensions in {png_path}")
+            items.append((size, icon["id"], rgba))
 
     items.sort(key=lambda item: (-item[0], item[1]))
 
@@ -367,14 +638,55 @@ def build_atlas(manifest, output_root: Path):
     page_names = []
     for index, data in enumerate(pages):
         name = f"editor-icons-atlas-{index}.png"
-        (output_root / name).write_bytes(encode_png(data, page_size, page_size))
+        write_bytes_if_changed(output_root / name, encode_png(data, page_size, page_size))
         page_names.append(name)
 
     return {"pages": page_names, "frames": frames, "pageSize": page_size}
 
 
 def icon_file_stem(icon_id: str) -> str:
-    return icon_id[len("editor.icon."):].replace(".", "-")
+    if icon_id.startswith("editor.icon."):
+        return icon_id[len("editor.icon."):].replace(".", "-")
+    if icon_id.startswith("launcher.icon."):
+        return "launcher-" + icon_id[len("launcher.icon."):].replace(".", "-")
+    raise BakeError(f"unsupported icon id {icon_id!r}")
+
+
+def atlas_page_count(manifest) -> int:
+    config = manifest.get("atlas", {})
+    if not config.get("enabled", False):
+        return 0
+
+    page_size = int(config.get("pageSize", 512))
+    padding = int(config.get("padding", 1))
+    items = []
+    for icon in manifest["icons"]:
+        if icon.get("module", "editor") != "editor":
+            continue
+        if icon["kind"] not in {"monochrome", "color"}:
+            continue
+        if "scene" in icon.get("targets", ["ui"]):
+            continue
+        for size in icon["sizes"]:
+            items.append((int(size), icon["id"]))
+
+    items.sort(key=lambda item: (-item[0], item[1]))
+    if not items:
+        return 0
+
+    page_index = 0
+    x = y = row_height = 0
+    for size, _icon_id in items:
+        if x + size + padding > page_size:
+            x = 0
+            y += row_height + padding
+            row_height = 0
+        if y + size + padding > page_size:
+            page_index += 1
+            x = y = row_height = 0
+        x += size + padding
+        row_height = max(row_height, size)
+    return page_index + 1
 
 
 def cpp_identifier(icon_id: str) -> str:
@@ -396,8 +708,10 @@ def load_manifest():
     names = set()
     for icon in manifest["icons"]:
         icon_id = icon["id"]
-        if not icon_id.startswith("editor.icon."):
-            raise BakeError(f"invalid icon id {icon_id!r}")
+        module = icon.get("module", "editor")
+        prefix = {"editor": "editor.icon.", "launcher": "launcher.icon."}.get(module)
+        if prefix is None or not icon_id.startswith(prefix):
+            raise BakeError(f"invalid id {icon_id!r} for module {module!r}")
         if icon_id in ids:
             raise BakeError(f"duplicate icon id {icon_id}")
         ids.add(icon_id)
@@ -418,23 +732,64 @@ def load_manifest():
     return manifest
 
 
-def build_pngs(manifest, output_root: Path):
+def build_pngs(manifest, output_root: Path, cache_path: Path | None = None):
+    previous = {}
+    if cache_path is not None and cache_path.is_file():
+        try:
+            cache_document = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cache_document.get("version") == 1 and isinstance(cache_document.get("icons"), dict):
+                previous = cache_document["icons"]
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    updated = {}
     for icon in manifest["icons"]:
         if icon["kind"] not in {"monochrome", "color"}:
             continue
         source = (SOURCE_ROOT / icon["source"]).resolve()
         if not source.is_file():
             raise BakeError(f"missing SVG source {source}")
-        svg = source.read_text(encoding="utf-8")
+        source_bytes = source.read_bytes()
+        svg = source_bytes.decode("utf-8")
+        signature_data = json.dumps(icon, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        signature = hashlib.sha256(signature_data + b"\0" + source_bytes).hexdigest()
+        output_names = [f"{icon_file_stem(icon['id'])}@{size}.png" for size in icon["sizes"]]
+
+        cached = previous.get(icon["id"], {})
+        cached_outputs = cached.get("outputs", {}) if isinstance(cached, dict) else {}
+        outputs_match = (
+            isinstance(cached, dict)
+            and isinstance(cached_outputs, dict)
+            and cached.get("signature") == signature
+            and all(
+                (output_root / name).is_file()
+                and hashlib.sha256((output_root / name).read_bytes()).hexdigest() == cached_outputs.get(name)
+                for name in output_names
+            )
+        )
+        if outputs_match:
+            updated[icon["id"]] = cached
+            continue
+
+        output_hashes = {}
         for size in icon["sizes"]:
-            rgba = rasterize(svg, int(size), int(size))
-            path = output_root / f"{icon_file_stem(icon['id'])}@{size}.png"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(encode_png(rgba, int(size), int(size)))
+            size = int(size)
+            rgba = rasterize(svg, size, size)
+            name = f"{icon_file_stem(icon['id'])}@{size}.png"
+            encoded = encode_png(rgba, size, size)
+            write_bytes_if_changed(output_root / name, encoded)
+            output_hashes[name] = hashlib.sha256(encoded).hexdigest()
+        updated[icon["id"]] = {"signature": signature, "outputs": output_hashes}
+
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_text = json.dumps({"version": 1, "icons": updated}, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        write_text_if_changed(cache_path, cache_text)
 
 
 def build_generated(manifest, output_root: Path, atlas):
     output_root.mkdir(parents=True, exist_ok=True)
+    editor_icons = [icon for icon in manifest["icons"] if icon.get("module", "editor") == "editor"]
 
     lines = [
         "// Generated by Tools/Icons/iconbaker.py. Do not edit.",
@@ -442,13 +797,13 @@ def build_generated(manifest, output_root: Path, atlas):
         "",
         '#include "Icons/EditorIconCatalog.h"',
         "",
-        "namespace NLS::Editor::Icons::EditorIcons",
+        "namespace NLS::Editor",
         "{",
     ]
-    for icon in manifest["icons"]:
+    for icon in editor_icons:
         lines.append(f'    inline constexpr IconId {cpp_identifier(icon["id"])} {{ {cpp_string(icon["id"])} }};')
     lines += ["}", ""]
-    (output_root / "IconIds.generated.h").write_text("\n".join(lines), encoding="utf-8")
+    write_text_if_changed(output_root / "IconIds.generated.h", "\n".join(lines))
 
     catalog = [
         "// Generated by Tools/Icons/iconbaker.py. Do not edit.",
@@ -456,7 +811,7 @@ def build_generated(manifest, output_root: Path, atlas):
         "",
         '#include "Icons/EditorIconCatalog.h"',
         "",
-        "namespace NLS::Editor::Icons",
+        "namespace NLS::Editor",
         "{",
         "const std::vector<IconDefinition>& GeneratedIconDefinitions()",
         "{",
@@ -469,7 +824,7 @@ def build_generated(manifest, output_root: Path, atlas):
         "generated": "IconKind::Generated",
         "raster": "IconKind::Raster",
     }
-    for icon in manifest["icons"]:
+    for icon in editor_icons:
         aliases = ", ".join(cpp_string(alias) for alias in icon.get("aliases", []))
         tags = ", ".join(cpp_string(tag) for tag in icon.get("tags", []))
         tiers = ", ".join(str(size) for size in icon.get("sizes", []))
@@ -497,7 +852,7 @@ def build_generated(manifest, output_root: Path, atlas):
         "}",
         "",
     ]
-    (output_root / "IconCatalog.generated.cpp").write_text("\n".join(catalog), encoding="utf-8")
+    write_text_if_changed(output_root / "IconCatalog.generated.cpp", "\n".join(catalog))
 
     resources = [
         "// Generated by Tools/Icons/iconbaker.py. Do not edit.",
@@ -505,13 +860,13 @@ def build_generated(manifest, output_root: Path, atlas):
         "",
         '#include "Core/EditorResourceCatalog.h"',
         "",
-        "namespace NLS::Editor::Core",
+        "namespace NLS::Editor",
         "{",
         "std::vector<EditorResourceRecord> GeneratedIconRecords()",
         "{",
         "    return {",
     ]
-    for icon in manifest["icons"]:
+    for icon in editor_icons:
         if icon["kind"] in {"glyph", "generated"}:
             continue
         stem = icon_file_stem(icon["id"])
@@ -537,7 +892,7 @@ def build_generated(manifest, output_root: Path, atlas):
             "        },",
         ]
     resources += ["    };", "}", "}", ""]
-    (output_root / "IconResources.generated.cpp").write_text("\n".join(resources), encoding="utf-8")
+    write_text_if_changed(output_root / "IconResources.generated.cpp", "\n".join(resources))
 
     atlas_header = [
         "// Generated by Tools/Icons/iconbaker.py. Do not edit.",
@@ -545,19 +900,19 @@ def build_generated(manifest, output_root: Path, atlas):
         "",
         '#include "Icons/IconService.h"',
         "",
-        "namespace NLS::Editor::Icons",
+        "namespace NLS::Editor",
         "{",
         "const std::vector<IconAtlasEntry>& GeneratedIconAtlasEntries();",
         "}",
         "",
     ]
-    (output_root / "IconAtlas.generated.h").write_text("\n".join(atlas_header), encoding="utf-8")
+    write_text_if_changed(output_root / "IconAtlas.generated.h", "\n".join(atlas_header))
 
     atlas_cpp = [
         "// Generated by Tools/Icons/iconbaker.py. Do not edit.",
         '#include "Icons/Generated/IconAtlas.generated.h"',
         "",
-        "namespace NLS::Editor::Icons",
+        "namespace NLS::Editor",
         "{",
         "const std::vector<IconAtlasEntry>& GeneratedIconAtlasEntries()",
         "{",
@@ -573,35 +928,61 @@ def build_generated(manifest, output_root: Path, atlas):
             "        },",
         ]
     atlas_cpp += ["    };", "    return entries;", "}", "}", ""]
-    (output_root / "IconAtlas.generated.cpp").write_text("\n".join(atlas_cpp), encoding="utf-8")
+    write_text_if_changed(output_root / "IconAtlas.generated.cpp", "\n".join(atlas_cpp))
+
+
+def launcher_cpp_identifier(icon_id: str) -> str:
+    suffix = icon_id[len("launcher.icon."):]
+    return "kLauncherIcon" + "".join(part[:1].upper() + part[1:] for part in re.split(r"[.\-]", suffix))
+
+
+def build_launcher_generated(manifest, output_root: Path):
+    output_root.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "// Generated by Tools/Icons/iconbaker.py. Do not edit.",
+        "#pragma once",
+        "",
+        "#include <string_view>",
+        "",
+        "namespace NLS",
+        "{",
+    ]
+    for icon in manifest["icons"]:
+        if icon.get("module", "editor") != "launcher":
+            continue
+        size = max(int(value) for value in icon["sizes"])
+        file_name = f"{icon_file_stem(icon['id'])}@{size}.png"
+        lines.append(f"// {icon['id']}")
+        lines.append(f"inline constexpr std::string_view {launcher_cpp_identifier(icon['id'])} = {cpp_string(file_name)};")
+    lines.extend(["}", ""])
+    write_text_if_changed(output_root / "LauncherIconIds.generated.h", "\n".join(lines))
 
 
 def write_handwritten_header(output_root: Path):
     output_root.mkdir(parents=True, exist_ok=True)
     header = output_root / "IconCatalogGenerated.h"
-    header.write_text(
+    write_text_if_changed(header,
         "// Hand-written declarations for IconBaker-generated tables.\n"
         "#pragma once\n\n"
         "#include <vector>\n\n"
         '#include "Core/EditorResourceCatalog.h"\n'
         '#include "Icons/EditorIconCatalog.h"\n\n'
-        "namespace NLS::Editor::Icons\n"
+        "namespace NLS::Editor\n"
         "{\n"
         "    const std::vector<IconDefinition>& GeneratedIconDefinitions();\n"
-        "}\n\n"
-        "namespace NLS::Editor::Core\n"
-        "{\n"
         "    std::vector<EditorResourceRecord> GeneratedIconRecords();\n"
-        "}\n",
-        encoding="utf-8")
+        "}\n")
 
 
-def run(output_root: Path, generated_root: Path):
+def run(output_root: Path, generated_root: Path, launcher_generated_root: Path,
+        cache_path: Path | None = None):
     manifest = load_manifest()
-    build_pngs(manifest, output_root)
+    build_pngs(manifest, output_root, cache_path)
     atlas = build_atlas(manifest, output_root)
     write_handwritten_header(generated_root)
     build_generated(manifest, generated_root, atlas)
+    build_launcher_generated(manifest, launcher_generated_root)
+    return manifest, atlas
 
 
 def files_equal(left: Path, right: Path) -> bool:
@@ -615,10 +996,14 @@ def check() -> int:
         temp_root = Path(temp)
         assets = temp_root / "assets"
         generated = temp_root / "generated"
-        run(assets, generated)
+        launcher_generated = temp_root / "launcher-generated"
+        run(assets, generated, launcher_generated)
 
         differences = []
-        for source_dir, target_dir in ((assets, ASSET_OUT), (generated, GENERATED_OUT)):
+        for source_dir, target_dir in (
+            (assets, ASSET_OUT),
+            (generated, GENERATED_OUT),
+        ):
             if not source_dir.is_dir():
                 continue
             for path in source_dir.iterdir():
@@ -638,16 +1023,26 @@ def check() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--atlas-page-count", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
         if args.check:
             return check()
+        if args.atlas_page_count:
+            print(atlas_page_count(load_manifest()))
+            return 0
 
-        if ASSET_OUT.exists():
-            for path in ASSET_OUT.glob("*@*.png"):
+        manifest, atlas = run(ASSET_OUT, GENERATED_OUT, LAUNCHER_GENERATED_OUT, ICON_CACHE)
+        expected_pngs = set(atlas.get("pages", []))
+        for icon in manifest["icons"]:
+            if icon["kind"] not in {"monochrome", "color"}:
+                continue
+            stem = icon_file_stem(icon["id"])
+            expected_pngs.update(f"{stem}@{size}.png" for size in icon["sizes"])
+        for path in ASSET_OUT.glob("*.png"):
+            if path.name not in expected_pngs:
                 path.unlink()
-        run(ASSET_OUT, GENERATED_OUT)
-        print(f"iconbaker: wrote {len(list(ASSET_OUT.glob('*.png')))} PNGs and generated C++")
+        print(f"iconbaker: synchronized {len(list(ASSET_OUT.glob('*.png')))} PNGs and generated C++")
         return 0
     except BakeError as error:
         print(f"iconbaker: error: {error}", file=sys.stderr)

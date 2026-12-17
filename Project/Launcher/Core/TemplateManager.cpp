@@ -1,5 +1,7 @@
 #include "TemplateManager.h"
 
+#include "Filesystem/FileSystemQuery.h"
+
 #include <algorithm>
 #include <fstream>
 
@@ -12,7 +14,7 @@ namespace NLS
 
 bool ProjectTemplate::HasContent() const
 {
-    return std::filesystem::exists(GetContentPath());
+    return NLS::Core::FilesystemQuery::Exists(GetContentPath()).value;
 }
 
 std::filesystem::path ProjectTemplate::GetContentPath() const
@@ -24,7 +26,10 @@ void TemplateManager::LoadTemplates(const std::filesystem::path& templateRoot)
 {
     m_templates.clear();
 
-    if (!std::filesystem::exists(templateRoot) || !std::filesystem::is_directory(templateRoot))
+    // Two independent tests with different meanings -- "nothing there" versus "there, but not a
+    // directory" -- and a caller diagnosing a malformed template wants to know which.
+    if (!NLS::Core::FilesystemQuery::Exists(templateRoot).value ||
+        !NLS::Core::FilesystemQuery::IsDirectory(templateRoot).value)
     {
         NLS_LOG_WARNING("TemplateManager: Template root does not exist: " + templateRoot.string());
         return;
@@ -54,7 +59,7 @@ void TemplateManager::LoadTemplates(const std::filesystem::path& templateRoot)
 
         // Read template.json
         auto jsonPath = templateDir / "template.json";
-        if (!std::filesystem::exists(jsonPath))
+        if (!NLS::Core::FilesystemQuery::Exists(jsonPath).value)
             continue;
 
         std::ifstream ifs(jsonPath);
@@ -103,7 +108,7 @@ void TemplateManager::LoadTemplates(const std::filesystem::path& templateRoot)
         if (!preview.empty())
         {
             auto previewPath = templateDir / preview;
-            if (std::filesystem::exists(previewPath))
+            if (NLS::Core::FilesystemQuery::Exists(previewPath).value)
                 tmpl.previewImagePath = previewPath.string();
         }
 

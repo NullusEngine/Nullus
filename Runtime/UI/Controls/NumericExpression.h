@@ -9,7 +9,7 @@
 #include <string_view>
 #include <type_traits>
 
-namespace NLS::UI::Controls
+namespace NLS::UI
 {
 struct ExpressionValue
 {
@@ -70,4 +70,4 @@ bool EvaluateExpressionAs(std::string_view text, T& output, std::string& error)
     }
     return true;
 }
-} // namespace NLS::UI::Controls
+} // namespace NLS::UI

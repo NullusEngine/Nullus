@@ -1,0 +1,24 @@
+<?visual-tree-asset version="1"?>
+<NXML xmlns:ui="nullus:ui">
+  <style src="../Launcher.nss" />
+  <ui:Button name="project-card" class="project-card">
+    <ui:VisualElement name="project-card-heading" class="project-card-heading">
+      <ui:VisualElement name="project-card-icon-tile" class="project-card-icon-tile">
+        <ui:Image name="project-card-icon" class="project-card-icon" />
+      </ui:VisualElement>
+      <ui:VisualElement name="project-card-details" class="project-card-details">
+        <ui:Label name="project-card-name" class="project-card-name" binding-path="project.name" />
+        <ui:Label name="project-card-path" class="project-card-path" binding-path="project.path" />
+      </ui:VisualElement>
+    </ui:VisualElement>
+    <ui:VisualElement name="project-card-footer" class="project-card-footer">
+      <ui:Label name="project-card-metadata" class="project-card-metadata" binding-path="project.metadata" />
+      <ui:Button name="project-card-star" class="project-row-favorite">
+        <ui:Image name="project-card-star-icon" class="hub-button-icon" />
+      </ui:Button>
+      <ui:Button name="project-card-more" class="project-row-more">
+        <ui:Image name="project-card-more-icon" class="hub-button-icon" />
+      </ui:Button>
+    </ui:VisualElement>
+  </ui:Button>
+</NXML>

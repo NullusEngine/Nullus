@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Assets/ArtifactManifest.h"
+#include "Assets/SerializedFile.h"
 #include "Assets/AssetDiagnostics.h"
 #include "CoreDef.h"
 
@@ -9,8 +10,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "Containers/Vector.h"
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 class IArtifactWriteCancellation
 {
@@ -58,8 +60,11 @@ struct ArtifactPayload
     std::string loaderId;
     std::string displayName;
     std::filesystem::path relativePath;
-    std::vector<uint8_t> payload;
-    std::vector<AssetDependencyRecord> dependencies;
+    NLS::Vector<uint8_t, NLS::Base::AllocationCategory::Engine> payload;
+    NLS::Vector<AssetDependencyRecord, NLS::Base::AllocationCategory::Engine> dependencies;
+    std::string codecId;
+    std::vector<SerializedType> objectTypes;
+    std::vector<SerializedObjectInfo> objects;
 };
 
 struct ArtifactWriteRequest
@@ -69,8 +74,9 @@ struct ArtifactWriteRequest
     uint32_t importerVersion = 1u;
     std::string targetPlatform;
     std::string primarySubAssetKey;
-    std::vector<ArtifactPayload> artifacts;
-    std::vector<AssetDependencyRecord> dependencies;
+    NLS::Vector<ArtifactPayload, NLS::Base::AllocationCategory::Engine> artifacts;
+    NLS::Vector<AssetDependencyRecord, NLS::Base::AllocationCategory::Engine> dependencies;
+    NLS::Vector<ImportedObjectIdentity, NLS::Base::AllocationCategory::Engine> objectIdentities;
 };
 
 struct ArtifactWriteResult
@@ -83,6 +89,10 @@ struct ArtifactWriteResult
 NLS_CORE_API std::filesystem::path BuildContentAddressedArtifactRelativePath(
     const ArtifactWriteRequest& request,
     const ArtifactPayload& artifact);
+
+#if defined(NLS_ENABLE_TEST_HOOKS)
+NLS_CORE_API void SetArtifactCacheDirectoryForTesting(std::filesystem::path directory);
+#endif
 
 class NLS_CORE_API ArtifactWriter
 {

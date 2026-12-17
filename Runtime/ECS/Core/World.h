@@ -1,5 +1,8 @@
 #pragma once
 #include "Storage.h"
+#include "Containers/Map.h"
+#include "Containers/OrderedMap.h"
+#include "Containers/Vector.h"
 #include "ECS/Query/QueryTypes.h"
 #include <atomic>
 #include <map>
@@ -145,13 +148,13 @@ private:
     void CheckStructural() const;
     void CheckAccess(ComponentId type, bool write, bool resource = false) const;
     uint64_t NextVersion();
-    Detail::EntitySlot& Require(Entity entity);
-    const Detail::EntitySlot& Require(Entity entity) const;
-    Detail::Archetype& GetArchetype(std::vector<ComponentId> signature);
-    Detail::Chunk& Destination(Detail::Archetype& archetype, const Detail::Chunk* source,
+    EntitySlot& Require(Entity entity);
+    const EntitySlot& Require(Entity entity) const;
+    Archetype& GetArchetype(std::vector<ComponentId> signature);
+    Chunk& Destination(Archetype& archetype, const Chunk* source,
         ComponentId replacementType = 0, const void* replacement = nullptr);
-    void RemoveRow(Detail::Location location, uint64_t version) noexcept;
-    void Migrate(Entity entity, Detail::Archetype& target, const ComponentTypeInfo* added,
+    void RemoveRow(Location location, uint64_t version) noexcept;
+    void Migrate(Entity entity, Archetype& target, const ComponentTypeInfo* added,
         void* value, ComponentId replacement = 0);
     void AddMoved(Entity entity, const ComponentTypeInfo& type, void* value);
     void SetMoved(Entity entity, const ComponentTypeInfo& type, void* value);
@@ -165,20 +168,20 @@ private:
     bool m_closed = false;
     bool m_closing = false;
     std::shared_ptr<const void> m_lifetime = std::make_shared<int>(0);
-    std::vector<Detail::EntitySlot> m_slots;
-    std::vector<uint64_t> m_scenes;
+    NLS::Vector<EntitySlot, NLS::Base::AllocationCategory::Engine> m_slots;
+    NLS::Vector<uint64_t, NLS::Base::AllocationCategory::Engine> m_scenes;
     uint32_t m_free = ~0u;
     size_t m_entityCount = 0;
-    std::map<std::vector<ComponentId>, std::unique_ptr<Detail::Archetype>> m_archetypes;
-    std::vector<Detail::Archetype*> m_archetypeOrder;
-    std::unordered_map<ComponentId, std::unique_ptr<ComponentValue>> m_resources;
+    NLS::OrderedMap<std::vector<ComponentId>, std::unique_ptr<Archetype>, NLS::Base::AllocationCategory::Engine> m_archetypes;
+    NLS::Vector<Archetype*, NLS::Base::AllocationCategory::Engine> m_archetypeOrder;
+    NLS::Map<ComponentId, std::unique_ptr<ComponentValue>, NLS::Base::AllocationCategory::Engine> m_resources;
     std::unique_ptr<SystemScheduler> m_systems;
     std::atomic<uint64_t> m_version{1};
     std::atomic<bool> m_cancelRequested{false};
     mutable std::mutex m_accessMutex;
     size_t m_activeLeases = 0;
     struct AccessCount { size_t readers = 0; bool writer = false; };
-    std::map<std::pair<ComponentId, bool>, AccessCount> m_accessCounts;
+    NLS::OrderedMap<std::pair<ComponentId, bool>, AccessCount, NLS::Base::AllocationCategory::Engine> m_accessCounts;
     uint64_t m_chunkAllocations = 0, m_structuralChanges = 0;
     std::atomic<uint64_t> m_queryExecutions{0}, m_jobs{0};
     std::atomic<double> m_queryMilliseconds{0}, m_jobWaitMilliseconds{0};

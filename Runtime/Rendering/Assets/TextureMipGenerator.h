@@ -4,13 +4,14 @@
 #include "Rendering/Assets/TextureArtifact.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <cstdint>
 #include <optional>
 #include <vector>
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
 enum class TextureMipIntent : uint8_t
 {
@@ -25,19 +26,17 @@ struct NLS_RENDER_API TextureMipGeneratorSettings
 {
     TextureMipIntent intent = TextureMipIntent::Color;
     TextureArtifactColorSpace colorSpace = TextureArtifactColorSpace::Linear;
-    NLS::Render::RHI::TextureFormat format = NLS::Render::RHI::TextureFormat::RGBA8;
+    NLS::Render::TextureFormat format = NLS::Render::TextureFormat::RGBA8;
     bool mipmapEnabled = true;
 };
 
-namespace Detail
-{
     inline uint32_t NextTextureMipDimension(const uint32_t value)
     {
         return value > 1u ? value / 2u : 1u;
     }
 
     inline TextureArtifactMip MakeTextureMip(
-        const NLS::Render::RHI::TextureFormat format,
+        const NLS::Render::TextureFormat format,
         const uint32_t level,
         const uint32_t width,
         const uint32_t height,
@@ -47,8 +46,8 @@ namespace Detail
             level,
             width,
             height,
-            NLS::Render::RHI::CalculateTextureRowPitch(format, width),
-            NLS::Render::RHI::CalculateTextureSlicePitch(format, width, height, 1u),
+            NLS::Render::CalculateTextureRowPitch(format, width),
+            NLS::Render::CalculateTextureSlicePitch(format, width, height, 1u),
             std::move(pixels)
         };
     }
@@ -199,13 +198,31 @@ namespace Detail
         return static_cast<uint8_t>(std::lround(std::clamp(srgb, 0.0f, 1.0f) * 255.0f));
     }
 
+    /**
+     * @brief Downsamples sRGB color in linear light and averages the alpha channel separately.
+     * @param sourcePixels Packed RGBA8 texels.
+     * @param sourceWidth Width of the source level.
+     * @param sourceHeight Height of the source level.
+     * @param nextWidth Width of the next level.
+     * @param nextHeight Height of the next level.
+     * @param bottomRowFirst Accumulate each pair of rows from the bottom without changing image orientation.
+     * @return RGBA8 texels of the next level in the original row order.
+     */
     inline std::vector<uint8_t> GenerateSrgbColorFilteredTextureMip(
         const std::vector<uint8_t>& sourcePixels,
         const uint32_t sourceWidth,
         const uint32_t sourceHeight,
         const uint32_t nextWidth,
-        const uint32_t nextHeight)
+        const uint32_t nextHeight,
+        const bool bottomRowFirst = false)
     {
+        static const auto linear = []
+        {
+            std::array<float, 256> values{};
+            for (size_t i = 0; i < values.size(); ++i)
+                values[i] = SrgbToLinear(static_cast<uint8_t>(i));
+            return values;
+        }();
         std::vector<uint8_t> nextPixels(static_cast<size_t>(nextWidth) * nextHeight * 4u, 0u);
         for (uint32_t y = 0u; y < nextHeight; ++y)
         {
@@ -216,13 +233,14 @@ namespace Detail
                 uint32_t samples = 0u;
                 for (uint32_t offsetY = 0u; offsetY < 2u; ++offsetY)
                 {
-                    const uint32_t sourceY = (std::min)(y * 2u + offsetY, sourceHeight - 1u);
+                    const auto row = bottomRowFirst ? 1u - offsetY : offsetY;
+                    const uint32_t sourceY = (std::min)(y * 2u + row, sourceHeight - 1u);
                     for (uint32_t offsetX = 0u; offsetX < 2u; ++offsetX)
                     {
                         const uint32_t sourceX = (std::min)(x * 2u + offsetX, sourceWidth - 1u);
                         const size_t sourceIndex = (static_cast<size_t>(sourceY) * sourceWidth + sourceX) * 4u;
                         for (uint32_t channel = 0u; channel < 3u; ++channel)
-                            colorSums[channel] += SrgbToLinear(sourcePixels[sourceIndex + channel]);
+                            colorSums[channel] += linear[sourcePixels[sourceIndex + channel]];
                         alphaSum += sourcePixels[sourceIndex + 3u];
                         ++samples;
                     }
@@ -338,7 +356,7 @@ namespace Detail
     }
 
     inline std::optional<std::vector<uint8_t>> GenerateNextTextureMip(
-        const NLS::Render::RHI::TextureFormat format,
+        const NLS::Render::TextureFormat format,
         const TextureMipIntent intent,
         const TextureArtifactColorSpace colorSpace,
         const std::vector<uint8_t>& currentPixels,
@@ -347,10 +365,10 @@ namespace Detail
         const uint32_t nextWidth,
         const uint32_t nextHeight)
     {
-        if (format == NLS::Render::RHI::TextureFormat::RGBA16F)
+        if (format == NLS::Render::TextureFormat::RGBA16F)
             return GenerateHalfFloatFilteredTextureMip(currentPixels, currentWidth, currentHeight, nextWidth, nextHeight);
 
-        if (format != NLS::Render::RHI::TextureFormat::RGBA8)
+        if (format != NLS::Render::TextureFormat::RGBA8)
             return std::nullopt;
 
         if (intent == TextureMipIntent::Normal)
@@ -359,7 +377,6 @@ namespace Detail
             return GenerateSrgbColorFilteredTextureMip(currentPixels, currentWidth, currentHeight, nextWidth, nextHeight);
         return GenerateBoxFilteredTextureMip(currentPixels, currentWidth, currentHeight, nextWidth, nextHeight);
     }
-}
 
 inline std::optional<TextureArtifactData> GenerateTextureMipChain(
     const uint32_t width,
@@ -370,17 +387,17 @@ inline std::optional<TextureArtifactData> GenerateTextureMipChain(
     if (width == 0u || height == 0u)
         return std::nullopt;
 
-    const auto* descriptor = NLS::Render::RHI::GetTextureFormatDescriptor(settings.format);
+    const auto* descriptor = NLS::Render::GetTextureFormatDescriptor(settings.format);
     if (descriptor == nullptr ||
         descriptor->isCompressed ||
-        (settings.format != NLS::Render::RHI::TextureFormat::RGBA8 &&
-            settings.format != NLS::Render::RHI::TextureFormat::RGBA16F))
+        (settings.format != NLS::Render::TextureFormat::RGBA8 &&
+            settings.format != NLS::Render::TextureFormat::RGBA16F))
     {
         return std::nullopt;
     }
 
     const size_t expectedBytes = static_cast<size_t>(
-        NLS::Render::RHI::CalculateTextureSlicePitch(settings.format, width, height, 1u));
+        NLS::Render::CalculateTextureSlicePitch(settings.format, width, height, 1u));
     if (basePixels.size() != expectedBytes)
         return std::nullopt;
 
@@ -388,7 +405,7 @@ inline std::optional<TextureArtifactData> GenerateTextureMipChain(
     artifact.width = width;
     artifact.height = height;
     artifact.depth = 1u;
-    artifact.dimension = NLS::Render::RHI::TextureDimension::Texture2D;
+    artifact.dimension = NLS::Render::TextureDimension::Texture2D;
     artifact.arrayLayers = 1u;
     artifact.format = settings.format;
     artifact.colorSpace = settings.colorSpace;
@@ -401,7 +418,7 @@ inline std::optional<TextureArtifactData> GenerateTextureMipChain(
 
     while (true)
     {
-        artifact.mips.push_back(Detail::MakeTextureMip(settings.format, mipLevel, currentWidth, currentHeight, currentPixels));
+        artifact.mips.push_back(MakeTextureMip(settings.format, mipLevel, currentWidth, currentHeight, currentPixels));
         const uint64_t dataSize = currentPixels.size();
         artifact.subresources.push_back({
             mipLevel,
@@ -410,8 +427,8 @@ inline std::optional<TextureArtifactData> GenerateTextureMipChain(
             currentHeight,
             1u,
             TextureArtifactCubeFace::None,
-            NLS::Render::RHI::CalculateTextureRowPitch(settings.format, currentWidth),
-            NLS::Render::RHI::CalculateTextureSlicePitch(
+            NLS::Render::CalculateTextureRowPitch(settings.format, currentWidth),
+            NLS::Render::CalculateTextureSlicePitch(
                 settings.format,
                 currentWidth,
                 currentHeight,
@@ -427,9 +444,9 @@ inline std::optional<TextureArtifactData> GenerateTextureMipChain(
             break;
         }
 
-        const uint32_t nextWidth = Detail::NextTextureMipDimension(currentWidth);
-        const uint32_t nextHeight = Detail::NextTextureMipDimension(currentHeight);
-        auto nextPixels = Detail::GenerateNextTextureMip(
+        const uint32_t nextWidth = NextTextureMipDimension(currentWidth);
+        const uint32_t nextHeight = NextTextureMipDimension(currentHeight);
+        auto nextPixels = GenerateNextTextureMip(
             settings.format,
             settings.intent,
             settings.colorSpace,

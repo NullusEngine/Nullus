@@ -236,6 +236,7 @@ public static unsafe class ManagedExports
                 NativeApiTable compatible=default;
                 Buffer.MemoryCopy(nativeApi,&compatible,sizeof(NativeApiTable),Math.Min((long)nativeApi->Header.Size,sizeof(NativeApiTable)));
                 NativeBinding.Configure(compatible);
+                ManagedProfile.Install(compatible);
             }
             lock (Gate)
                 _initialized = true;
@@ -256,6 +257,7 @@ public static unsafe class ManagedExports
             LifecycleInvoker.Reset();
             NativeObject.ResetSession();
             NativeBinding.ResetSession();
+            ManagedProfile.Install(default);
             LoadedAssets.Clear();
             ManagedScriptRegistry.Reset();
             ReleaseBehaviourManifest();
@@ -574,8 +576,12 @@ public static unsafe class ManagedExports
             {
                 if (!Instances.TryGetValue(token, out var instance))
                     return Error(2, "Managed instance token is invalid.");
+                var typeName = "global::" + instance.Behaviour.GetType().FullName;
+                var descriptor = instance.Registration.GetFields(typeName).FirstOrDefault(candidate => candidate.Id == field);
                 if (!instance.Registration.TryGetField(instance.Behaviour, field, out var value)
-                    || !ScriptAbiCodec.TryEncode(value, output, AbiBuffers))
+                    || !(descriptor?.ValueKind == "ManagedReference"
+                        ? ScriptAbiCodec.TryEncodeManagedReference(value, output, AbiBuffers)
+                        : ScriptAbiCodec.TryEncode(value, output, AbiBuffers)))
                     return Error(8, "Generated managed field accessor could not read the requested field.");
             }
             return Ok();
@@ -597,7 +603,13 @@ public static unsafe class ManagedExports
             {
                 if (!Instances.TryGetValue(token, out var instance))
                     return Error(2, "Managed instance token is invalid.");
-                if (!ScriptAbiCodec.TryDecode(*value, out var managedValue)
+                var typeName = "global::" + instance.Behaviour.GetType().FullName;
+                var descriptor = instance.Registration.GetFields(typeName).FirstOrDefault(candidate => candidate.Id == field);
+                object? managedValue = null;
+                var decoded = descriptor?.ValueKind == "ManagedReference"
+                    ? descriptor.FieldType is not null && ScriptAbiCodec.TryDecodeManagedReference(*value, descriptor.FieldType, out managedValue)
+                    : ScriptAbiCodec.TryDecode(*value, out managedValue);
+                if (!decoded
                     || !instance.Registration.TrySetField(instance.Behaviour, field, managedValue))
                     return Error(8, "Generated managed field accessor could not write the requested field.");
             }

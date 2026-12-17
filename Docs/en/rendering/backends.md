@@ -10,6 +10,8 @@ This page covers the backend support matrix, how capability is queried, and the 
 | Vulkan 1.1 | Linux / WSL | Supported runtime line; the WSLg baseline is `llvmpipe` |
 | Metal | macOS | Native implementation and build target; unsupported on non-Apple platforms |
 
+On Windows, DX12 tries hardware adapters in DXGI high-performance order and selects the first one that supports Shader Model 6.0. If Windows cannot provide that order, Nullus uses normal DXGI enumeration. On a hybrid laptop the selected GPU can render through a display connected to the integrated GPU. Check the startup log for `CreateDX12RhiDevice: selected adapter` to verify the GPU in use. A value of `displayOutputs=0` is normal in this configuration.
+
 ## Gated backends
 
 | Backend | Status |

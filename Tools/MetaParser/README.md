@@ -60,8 +60,8 @@ Windows 的 `Tools/BuildCleanEnvironment.ps1` 会规范化 Path/PATH，并保留
 共享的外部桩头采用完整文件原子发布，避免目标之间读取到尚未写完的桩头。
 
 每次成功运行都会输出实际模式、任务数、唯一头文件数，以及扫描、解析、
-类型校验和生成阶段的耗时。`UniqueHeaders` 同时包含本模块和 Runtime 类型目录
-所需的头文件。
+类型校验和生成阶段的耗时。`UniqueHeaders` 统计各轮实际提交给解析器的不同头文件数，
+包括本目标的输入、补充的 Runtime 依赖和缓存命中项。
 `CacheHits` 包含所有缓存命中，`SharedCacheHits` 是其中从共享索引读取的数量，
 `CacheMisses` 表示实际进行的原生解析次数，`TotalParseJobs` 显示全局预算。
 `CacheReads`、`CacheDecodes`、`CacheValidations` 记录实际缓存读取、解码和公共校验
@@ -95,6 +95,21 @@ CMake 选项 `NLS_META_PARSER_CACHE`、`NLS_META_PARSER_CACHE_DIR`、
 优先于 JSON。`NLS_META_PARSER_CACHE=off` 关闭结果缓存，仍遵守总并发预算。
 停止构建后可删除缓存目录，下一次运行会重建。
 生成结果未变化时保留原文件时间戳，避免触发后续 C++ 重编译。
+
+### Runtime 类型目录
+
+CMake 将各 Runtime 模块的预编译配置汇总到构建目录的 `Tools/MetaParser/RuntimeCatalog.json`，
+并在目标配置的 `RuntimeCatalog` 字段中引用它。清单是配置对象数组，随 CMake 配置自动更新。
+MetaParser 先用当前目标的配置解析自身声明，再根据 Clang 记录的基类声明位置、字段类型和
+Editor 扩展注册补充 Runtime 头文件。每个依赖按最近的 `SourceDir` 匹配所属模块，使用该模块的
+宏、包含路径和编译选项。没有匹配模块时使用当前目标的参数。
+
+头文件文本只用于缩小候选范围，最终类型仍由 Clang 确认。未提供清单、缺少完整依赖记录、
+需要判断未限定名称的歧义，或候选文件无法解析所需字段或扩展类型时，解析器会检查完整目录。
+使用默认缓存时，构建单个模块可能不会检查无关模块的头文件。验证全部模块可运行下方批量生成目标。
+
+缓存目录、缓存开关和总并发预算由调用目标控制。关闭缓存后仍使用相同的模块归属规则。
+手动将配置移到其他源码树时，应重新生成对应的清单或移除 `RuntimeCatalog` 字段。
 
 ## 批量生成
 

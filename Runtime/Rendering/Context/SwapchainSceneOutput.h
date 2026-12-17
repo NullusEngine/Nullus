@@ -6,26 +6,26 @@
 #include "Rendering/Context/RenderScenePackage.h"
 #include "Rendering/RHI/Core/RHISwapchain.h"
 
-namespace NLS::Render::Resources { class Shader; }
+namespace NLS::Render { class Shader; }
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     class Driver;
 
     class SwapchainSceneOutput final
     {
     public:
-        void Prepare(Driver& driver, RHI::RHIFrameContext& frame, RenderScenePackage& package,
-            RHI::TextureFormat outputFormat);
+        void Prepare(Driver& driver, RHIFrameContext& frame, RenderScenePackage& package,
+            TextureFormat outputFormat);
 
     private:
-        void EnsurePipeline(const std::shared_ptr<RHI::RHIDevice>& device, RHI::TextureFormat format);
+        void EnsurePipeline(const std::shared_ptr<RHIDevice>& device, TextureFormat format);
 
         uint64_t m_deviceIdentity = 0u;
-        RHI::TextureFormat m_outputFormat = RHI::TextureFormat::RGBA8;
-        std::shared_ptr<RHI::RHIBindingLayout> m_bindingLayout;
-        std::shared_ptr<RHI::RHISampler> m_sampler;
-        std::shared_ptr<RHI::RHIGraphicsPipeline> m_pipeline;
-        std::shared_ptr<Resources::Shader> m_ownedShader;
+        TextureFormat m_outputFormat = TextureFormat::RGBA8;
+        std::shared_ptr<RHIBindingLayout> m_bindingLayout;
+        std::shared_ptr<RHISampler> m_sampler;
+        std::shared_ptr<RHIGraphicsPipeline> m_pipeline;
+        std::shared_ptr<Shader> m_ownedShader;
     };
 }

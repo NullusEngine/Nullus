@@ -56,7 +56,8 @@ public sealed class ScriptApiGenerator : IIncrementalGenerator
         bool IsConcrete,
         bool HasNativeObjectHandleConstructor,
         uint CallbackMask,
-        ImmutableArray<SerializedFieldInfo> Fields);
+        ImmutableArray<SerializedFieldInfo> Fields,
+        string IconId);
 
     private sealed record SerializedFieldInfo(
         string Name,
@@ -77,10 +78,20 @@ public sealed class ScriptApiGenerator : IIncrementalGenerator
         float? Min,
         float? Max,
         bool Multiline,
+        bool Delayed,
         bool ReadOnly,
         bool HideInInspector,
         bool Flags,
+        bool NonReorderable,
+        bool EnumButtons,
+        bool EnumIncludeObsolete,
+        ImmutableArray<string> EnumObsoleteNames,
         bool ColorUsage,
+        bool ColorShowAlpha,
+        bool ColorHdr,
+        bool GradientUsage,
+        bool GradientHdr,
+        int GradientColorSpace,
         string ReferenceTypeConstraint);
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
@@ -415,6 +426,7 @@ public sealed class ScriptApiGenerator : IIncrementalGenerator
         var diagnostics = ImmutableArray.CreateBuilder<string>();
         var fields = ImmutableArray.CreateBuilder<SerializedFieldInfo>();
         var callbackMask = 0u;
+        var iconId = string.Empty;
         var isPublic = symbol.DeclaredAccessibility == Accessibility.Public;
         var isConcrete = !symbol.IsAbstract;
         var hasNativeObjectHandleConstructor = symbol.InstanceConstructors.Any(constructor =>
@@ -440,6 +452,13 @@ public sealed class ScriptApiGenerator : IIncrementalGenerator
         {
             if (current.Name == "Behaviour" && current.ContainingNamespace.ToDisplayString() == "Nullus")
                 break;
+            if (string.IsNullOrEmpty(iconId))
+            {
+                var icon = current.GetAttributes().FirstOrDefault(static attribute =>
+                    attribute.AttributeClass?.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)
+                        == "global::Nullus.IconAttribute");
+                iconId = icon?.ConstructorArguments.FirstOrDefault().Value as string ?? string.Empty;
+            }
             foreach (var method in current.GetMembers().OfType<IMethodSymbol>())
             {
                 if (!IsLifecycleName(method.Name))
@@ -482,7 +501,8 @@ public sealed class ScriptApiGenerator : IIncrementalGenerator
                 diagnostics.Add($"Serialized field '{field.Name}' must not be readonly.");
                 continue;
             }
-            if (!IsPortableField(field.Type))
+            var isManagedReference = HasAttribute(field, "global::Nullus.SerializeReferenceAttribute");
+            if (!IsPortableField(field.Type, isManagedReference))
                 diagnostics.Add($"Serialized field '{field.Name}' uses unsupported type '{field.Type.ToDisplayString()}'.");
             var directlyAccessible = field.DeclaredAccessibility is Accessibility.Public or Accessibility.Internal;
             var aliases = field.GetAttributes()
@@ -497,7 +517,7 @@ public sealed class ScriptApiGenerator : IIncrementalGenerator
             fields.Add(new SerializedFieldInfo(
                 field.Name,
                 field.Type.ToDisplayString(),
-                PortableValueKind(field.Type),
+                PortableValueKind(field.Type, isManagedReference),
                 aliases,
                 directlyAccessible,
                 !field.IsReadOnly,
@@ -513,7 +533,8 @@ public sealed class ScriptApiGenerator : IIncrementalGenerator
             isConcrete,
              false,
             callbackMask,
-            fields.ToImmutable());
+            fields.ToImmutable(),
+            iconId);
     }
 
     private static string CanonicalScriptAssetPath(string sourcePath)
@@ -544,6 +565,9 @@ public sealed class ScriptApiGenerator : IIncrementalGenerator
     {
         const string prefix = "global::Nullus.";
         var range = FindAttribute(field, prefix + "RangeAttribute");
+        var colorUsage = FindAttribute(field, prefix + "ColorUsageAttribute");
+        var enumButtons = FindAttribute(field, prefix + "EnumButtonsAttribute");
+        var gradientUsage = FindAttribute(field, prefix + "GradientUsageAttribute");
         var spaceBefore = ReadFloatAttribute(field, prefix + "SpaceAttribute");
         var rangeMin = ReadFloatArgument(range, 0);
         var rangeMax = ReadFloatArgument(range, 1);
@@ -567,11 +591,40 @@ public sealed class ScriptApiGenerator : IIncrementalGenerator
             minimum,
             maximum,
             HasAttribute(field, prefix + "MultilineAttribute"),
+            HasAttribute(field, prefix + "DelayedAttribute"),
             HasAttribute(field, prefix + "ReadOnlyAttribute"),
             HasAttribute(field, prefix + "HideInInspectorAttribute"),
-            HasAttribute(field, prefix + "FlagsAttribute"),
-            HasAttribute(field, prefix + "ColorUsageAttribute"),
+            HasAttribute(field, prefix + "FlagsAttribute") || IsFlagsEnum(field.Type),
+            HasAttribute(field, prefix + "NonReorderableAttribute"),
+            enumButtons is not null,
+            ReadBooleanArgument(enumButtons, 0, false),
+            GetObsoleteEnumMemberNames(field.Type),
+            colorUsage is not null,
+            ReadBooleanArgument(colorUsage, 0, true),
+            ReadBooleanArgument(colorUsage, 1, false),
+            gradientUsage is not null,
+            ReadBooleanArgument(gradientUsage, 0, false),
+            ReadInt32Argument(gradientUsage, 1, 0),
             ReadStringAttribute(field, prefix + "ReferenceTypeConstraintAttribute").Trim());
+    }
+
+    private static bool IsFlagsEnum(ITypeSymbol type)
+        => type.TypeKind == TypeKind.Enum && type.GetAttributes().Any(attribute =>
+            attribute.AttributeClass?.ToDisplayString() == "System.FlagsAttribute");
+
+    private static ImmutableArray<string> GetObsoleteEnumMemberNames(ITypeSymbol type)
+    {
+        if (type is not INamedTypeSymbol { TypeKind: TypeKind.Enum } enumType)
+            return ImmutableArray<string>.Empty;
+
+        return enumType.GetMembers()
+            .OfType<IFieldSymbol>()
+            .Where(static member => member.HasConstantValue && !member.IsImplicitlyDeclared)
+            .Where(static member => member.GetAttributes().Any(attribute =>
+                attribute.AttributeClass?.ToDisplayString() == "System.ObsoleteAttribute"))
+            .Select(static member => member.Name)
+            .OrderBy(static name => name, StringComparer.Ordinal)
+            .ToImmutableArray();
     }
 
     private static AttributeData? FindAttribute(IFieldSymbol field, string fullyQualifiedMetadataName)
@@ -606,6 +659,20 @@ public sealed class ScriptApiGenerator : IIncrementalGenerator
         };
     }
 
+    private static bool ReadBooleanArgument(AttributeData? attribute, int index, bool defaultValue)
+    {
+        if (attribute is null || index < 0 || index >= attribute.ConstructorArguments.Length)
+            return defaultValue;
+        return attribute.ConstructorArguments[index].Value is bool value ? value : defaultValue;
+    }
+
+    private static int ReadInt32Argument(AttributeData? attribute, int index, int defaultValue)
+    {
+        if (attribute is null || index < 0 || index >= attribute.ConstructorArguments.Length)
+            return defaultValue;
+        return attribute.ConstructorArguments[index].Value is int value ? value : defaultValue;
+    }
+
     private static bool IsBehaviour(INamedTypeSymbol symbol)
     {
         for (var current = symbol.BaseType; current is not null; current = current.BaseType)
@@ -633,10 +700,13 @@ public sealed class ScriptApiGenerator : IIncrementalGenerator
             _ => 0u
         };
 
-    private static bool IsPortableField(ITypeSymbol type)
+    private static bool IsPortableField(ITypeSymbol type, bool isManagedReference)
     {
+        if (isManagedReference)
+            return IsManagedReferenceField(type);
         if (type.TypeKind == TypeKind.Enum || type.SpecialType is SpecialType.System_Boolean or SpecialType.System_Byte
             or SpecialType.System_SByte or SpecialType.System_Int16 or SpecialType.System_UInt16
+            or SpecialType.System_Char
             or SpecialType.System_Int32 or SpecialType.System_UInt32 or SpecialType.System_Int64
             or SpecialType.System_UInt64 or SpecialType.System_Single or SpecialType.System_Double
             or SpecialType.System_String)
@@ -650,13 +720,27 @@ public sealed class ScriptApiGenerator : IIncrementalGenerator
         return false;
     }
 
-    private static string PortableValueKind(ITypeSymbol type)
+    private static bool IsManagedReferenceField(ITypeSymbol type)
     {
+        if (type is not INamedTypeSymbol named || !named.IsReferenceType ||
+            named.TypeKind is not (TypeKind.Class or TypeKind.Interface) ||
+            named.SpecialType == SpecialType.System_String || IsNativeObject(named))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    private static string PortableValueKind(ITypeSymbol type, bool isManagedReference)
+    {
+        if (isManagedReference)
+            return "ManagedReference";
         if (type.TypeKind == TypeKind.Enum)
             return "Enum";
         return type.SpecialType switch
         {
             SpecialType.System_Boolean => "Bool",
+            SpecialType.System_Char => "Character",
             SpecialType.System_SByte => "Int8",
             SpecialType.System_Byte => "UInt8",
             SpecialType.System_Int16 => "Int16",
@@ -701,10 +785,20 @@ public sealed class ScriptApiGenerator : IIncrementalGenerator
             min = metadata.Min,
             max = metadata.Max,
             multiline = metadata.Multiline,
+            delayed = metadata.Delayed,
             readOnly = metadata.ReadOnly,
             hideInInspector = metadata.HideInInspector,
             flags = metadata.Flags,
+            nonReorderable = metadata.NonReorderable,
+            enumButtons = metadata.EnumButtons,
+            enumIncludeObsolete = metadata.EnumIncludeObsolete,
+            enumObsoleteNames = metadata.EnumObsoleteNames,
             colorUsage = metadata.ColorUsage,
+            colorShowAlpha = metadata.ColorShowAlpha,
+            colorHdr = metadata.ColorHdr,
+            gradientUsage = metadata.GradientUsage,
+            gradientHdr = metadata.GradientHdr,
+            gradientColorSpace = metadata.GradientColorSpace,
             referenceTypeConstraint = metadata.ReferenceTypeConstraint
         });
 
@@ -727,10 +821,23 @@ public sealed class ScriptApiGenerator : IIncrementalGenerator
             .Append(FormatNullableFloatLiteral(metadata.Min)).Append(", ")
             .Append(FormatNullableFloatLiteral(metadata.Max)).Append(", ")
             .Append(metadata.Multiline ? "true" : "false").Append(", ")
+            .Append(metadata.Delayed ? "true" : "false").Append(", ")
             .Append(metadata.ReadOnly ? "true" : "false").Append(", ")
             .Append(metadata.HideInInspector ? "true" : "false").Append(", ")
             .Append(metadata.Flags ? "true" : "false").Append(", ")
+            .Append(metadata.NonReorderable ? "true" : "false").Append(", ")
+            .Append(metadata.EnumButtons ? "true" : "false").Append(", ")
+            .Append(metadata.EnumIncludeObsolete ? "true" : "false").Append(", ")
+            .Append("new string[] { ")
+            .Append(string.Join(", ", metadata.EnumObsoleteNames.Select(name =>
+                SymbolDisplay.FormatLiteral(name, quote: true))))
+            .Append(" }, ")
             .Append(metadata.ColorUsage ? "true" : "false").Append(", ")
+            .Append(metadata.ColorShowAlpha ? "true" : "false").Append(", ")
+            .Append(metadata.ColorHdr ? "true" : "false").Append(", ")
+            .Append(metadata.GradientUsage ? "true" : "false").Append(", ")
+            .Append(metadata.GradientHdr ? "true" : "false").Append(", ")
+            .Append(metadata.GradientColorSpace.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append(", ")
             .Append(SymbolDisplay.FormatLiteral(metadata.ReferenceTypeConstraint, quote: true))
             .Append(")");
     }
@@ -827,6 +934,7 @@ public sealed class ScriptApiGenerator : IIncrementalGenerator
                 .Append(",\"isComponent\":")
                     .Append(behaviour.IsPublic && behaviour.IsConcrete && behaviour.Diagnostics.IsEmpty ? "true" : "false")
                     .Append(",\"callbackMask\":").Append(behaviour.CallbackMask.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    .Append(",\"iconId\":").Append(JsonSerializer.Serialize(behaviour.IconId))
                     .Append(",\"serializedFields\":[");
                 var firstField = true;
                 foreach (var field in behaviour.Fields.OrderBy(static value => value.Name, StringComparer.Ordinal))
@@ -902,7 +1010,9 @@ public sealed class ScriptApiGenerator : IIncrementalGenerator
                     builder.Append(SymbolDisplay.FormatLiteral(alias, quote: true)).Append(", ");
                 builder.Append(" }, ");
                 AppendManagedInspectorMetadataLiteral(builder, field.Metadata);
-                builder.Append("), ");
+                builder.Append(", ")
+                    .Append(SymbolDisplay.FormatLiteral(field.ValueKind, quote: true))
+                    .Append(", typeof(").Append(field.TypeName).Append(")), ");
             }
             builder.AppendLine(" },");
         }

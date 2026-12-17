@@ -1,10 +1,12 @@
 #include "Assets/AssetImporterFacade.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
-#include "Assets/AssetDatabaseFacade.h"
+#include "Assets/AssetDatabase.h"
 #include "Assets/AssetPath.h"
 #include "Assets/EditorAssetPath.h"
 #include "Guid.h"
 #include "Rendering/LargeSceneSettings.h"
+#include "Rendering/Assets/TextureBuildSettings.h"
 
 #include <algorithm>
 #include <mutex>
@@ -12,7 +14,7 @@
 #include <sstream>
 #include <system_error>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
@@ -56,70 +58,14 @@ std::optional<ExternalObjectRemap> DeserializeRemap(
     return ExternalObjectRemap {
         sourceObjectKey,
         sourceObjectType,
-        NLS::Core::Assets::AssetId(*parsedGuid),
+        NLS::Core::AssetId(*parsedGuid),
         targetSubAssetKey
     };
 }
 
-std::string SerializePlatformOverride(const TexturePlatformOverride& platform)
-{
-    std::string serialized =
-        std::to_string(platform.maxTextureSize) + "|" +
-        platform.format + "|" +
-        platform.compressionQuality;
-    if (!platform.resizePolicy.empty() || platform.mipmapEnabled.has_value())
-    {
-        serialized += "|" + platform.resizePolicy + "|";
-        if (platform.mipmapEnabled.has_value())
-            serialized += BoolToImporterSettingString(*platform.mipmapEnabled);
-    }
-    return serialized;
 }
 
-std::optional<TexturePlatformOverride> DeserializePlatformOverride(
-    const std::string& platformName,
-    const std::string& value)
-{
-    std::stringstream stream(value);
-    std::string maxSizeText;
-    std::string format;
-    std::string compressionQuality;
-    std::string resizePolicy;
-    std::string mipmapEnabled;
-    if (!std::getline(stream, maxSizeText, '|') ||
-        !std::getline(stream, format, '|') ||
-        !std::getline(stream, compressionQuality, '|'))
-    {
-        return std::nullopt;
-    }
-
-    if (stream.good())
-    {
-        std::getline(stream, resizePolicy, '|');
-        std::getline(stream, mipmapEnabled);
-    }
-
-    TexturePlatformOverride platform;
-    platform.platform = platformName;
-    platform.format = std::move(format);
-    platform.compressionQuality = std::move(compressionQuality);
-    platform.resizePolicy = std::move(resizePolicy);
-    try
-    {
-        platform.maxTextureSize = static_cast<uint32_t>(std::stoul(maxSizeText));
-    }
-    catch (...)
-    {
-        return std::nullopt;
-    }
-
-    if (!mipmapEnabled.empty())
-        platform.mipmapEnabled = mipmapEnabled == "true" || mipmapEnabled == "1";
-    return platform;
-}
-}
-
-void AssetPostprocessContext::DeclareDependency(NLS::Core::Assets::AssetDependencyRecord dependency)
+void AssetPostprocessContext::DeclareDependency(NLS::Core::AssetDependencyRecord dependency)
 {
     dependencies.push_back(std::move(dependency));
 }
@@ -198,13 +144,13 @@ AssetImporterFacade::AssetImporterFacade(std::vector<EditorAssetRoot> roots)
         if (root.path.empty())
             continue;
 
-        root.path = NLS::Core::Assets::NormalizeAssetPath(root.path);
+        root.path = NLS::Core::NormalizeAssetPath(root.path);
         if (root.path.empty() || root.path == root.path.root_path())
             continue;
 
         root.mountPath = std::filesystem::path(NormalizeEditorAssetPath(root.mountPath));
         if (!root.libraryPath.empty())
-            root.libraryPath = NLS::Core::Assets::NormalizeAssetPath(root.libraryPath);
+            root.libraryPath = NLS::Core::NormalizeAssetPath(root.libraryPath);
         m_roots.push_back(std::move(root));
     }
 }
@@ -214,23 +160,21 @@ bool AssetImporterFacade::Refresh()
     if (m_roots.empty())
         return false;
 
-    std::vector<NLS::Core::Assets::SourceAssetRoot> scanRoots;
-    scanRoots.reserve(m_roots.size());
-    for (const auto& root : m_roots)
-        scanRoots.push_back({root.path, root.readOnly, root.identityNamespace});
-
-    const auto ok = m_sourceDatabase.ScanRoots(scanRoots);
+    auto refreshed = AssetDatabase::RefreshSources(m_roots);
+    if (!refreshed.ok)
+    {
+        m_diagnostics = std::move(refreshed.diagnostics);
+        return false;
+    }
+    m_sourceDatabase = std::move(refreshed);
     RebuildPathIndex();
-    m_diagnostics.insert(
-        m_diagnostics.end(),
-        m_sourceDatabase.GetDiagnostics().begin(),
-        m_sourceDatabase.GetDiagnostics().end());
-    return ok && std::none_of(
+    m_diagnostics.insert(m_diagnostics.end(), m_sourceDatabase.diagnostics.begin(), m_sourceDatabase.diagnostics.end());
+    return std::none_of(
         m_diagnostics.begin(),
         m_diagnostics.end(),
-        [](const NLS::Core::Assets::AssetDiagnostic& diagnostic)
+        [](const NLS::Core::AssetDiagnostic& diagnostic)
         {
-            return diagnostic.severity == NLS::Core::Assets::AssetDiagnosticSeverity::Error;
+            return diagnostic.severity == NLS::Core::AssetDiagnosticSeverity::Error;
         });
 }
 
@@ -244,7 +188,7 @@ std::optional<ImporterRecord> AssetImporterFacade::GetAtPath(const std::string& 
             return std::nullopt;
 
         std::error_code error;
-        if (!std::filesystem::is_regular_file(resolvedPath, error) || error)
+        if (!NLS::Core::FilesystemQuery::IsRegularFile(resolvedPath).value)
             return std::nullopt;
 
         const auto meta = LoadMetaForPath(assetPath);
@@ -268,7 +212,7 @@ std::optional<ImporterRecord> AssetImporterFacade::GetAtPath(const std::string& 
         return importer;
     }
 
-    const auto meta = NLS::Core::Assets::AssetMeta::Load(record->metaPath);
+    const auto meta = NLS::Core::AssetMeta::Load(record->metaPath);
     if (!meta.has_value() && !record->readOnly)
         return std::nullopt;
 
@@ -378,7 +322,7 @@ bool AssetImporterFacade::SaveAndReimport(
 }
 
 EditorImportBudgetSnapshot AssetImporterFacade::MakeEditorImportBudget(
-    const NLS::Engine::Rendering::LargeSceneSettings& settings)
+    const NLS::Engine::LargeSceneSettings& settings)
 {
     EditorImportBudgetSnapshot budget;
     budget.cpuBudgetUs = settings.streamingCpuBudgetUs;
@@ -439,7 +383,7 @@ bool AssetImporterFacade::SaveAndReimport(
     const auto normalized = NormalizeEditorAssetPath(assetPath);
     const ScopedReimportInProgress reimportGuard(normalized);
     const auto resolvedAssetPath = ResolveAssetPath(normalized);
-    if (resolvedAssetPath.empty() || !std::filesystem::is_regular_file(resolvedAssetPath))
+    if (resolvedAssetPath.empty() || !NLS::Core::FilesystemQuery::IsRegularFile(resolvedAssetPath).value)
         return false;
 
     if (std::find(m_queuedReimports.begin(), m_queuedReimports.end(), normalized) == m_queuedReimports.end())
@@ -481,14 +425,17 @@ bool AssetImporterFacade::SaveAndReimport(
         return false;
     }
 
-    AssetDatabaseFacade database(m_roots);
-    database.SetResidentPrefabPreviewRegistry(m_residentPrefabPreviewRegistry);
-    const auto imported = progressTracker
-        ? database.ReimportAsset(normalized, *progressTracker, job)
-        : database.ReimportAsset(normalized);
+    const auto databaseRoots = m_roots;
+    NLS::Editor::AssetDatabase::SetResidentPrefabPreviewRegistry(m_residentPrefabPreviewRegistry, databaseRoots);
+
+    // Import parameters come from the importer object; the database owns the artifact
+    // transaction. The database resolves the importer instance itself when it builds the
+    // import request, so nothing is duplicated here.
+    const auto imported = progressTracker ? NLS::Editor::AssetDatabase::ReimportAsset(normalized, *progressTracker, job, databaseRoots) : NLS::Editor::AssetDatabase::ReimportAsset(normalized, databaseRoots);
+    // Surface cook warnings (e.g. omitted texture slots) on success too.
+    m_diagnostics = NLS::Editor::AssetDatabase::GetDiagnostics(databaseRoots);
     if (!imported)
     {
-        m_diagnostics = database.GetDiagnostics();
         removeQueuedReimport();
         SaveMetaForPath(assetPath, *meta);
         return false;
@@ -703,7 +650,18 @@ bool AssetImporterFacade::SetTextureImporterSettings(
     for (const auto& platform : settings.platformOverrides)
     {
         if (!platform.platform.empty())
-            meta->settings["TEXTURE_PLATFORM." + platform.platform] = SerializePlatformOverride(platform);
+        {
+            const NLS::Render::TexturePlatformOverrideSettings serializedSettings{
+                platform.platform,
+                platform.maxTextureSize,
+                platform.format,
+                platform.compressionQuality,
+                platform.resizePolicy,
+                platform.mipmapEnabled
+            };
+            meta->settings["TEXTURE_PLATFORM." + platform.platform] =
+                NLS::Render::SerializeTexturePlatformOverride(serializedSettings);
+        }
     }
 
     meta->settings[kDirtySetting] = "true";
@@ -717,44 +675,30 @@ std::optional<TextureImporterSettings> AssetImporterFacade::GetTextureImporterSe
     if (!meta.has_value())
         return std::nullopt;
 
+    const auto snapshot = NLS::Render::ReadTextureImportSettingsSnapshot(meta->settings);
     TextureImporterSettings settings;
-    settings.textureType = StringFromImporterSettings(meta->settings, "TEXTURE_TYPE", settings.textureType);
-    settings.srgbTexture = BoolFromImporterSettings(meta->settings, "TEXTURE_SRGB", settings.srgbTexture);
-    settings.alphaIsTransparency = BoolFromImporterSettings(
-        meta->settings,
-        "TEXTURE_ALPHA_IS_TRANSPARENCY",
-        settings.alphaIsTransparency);
-    settings.mipmapEnabled = BoolFromImporterSettings(meta->settings, "TEXTURE_MIPMAP_ENABLED", settings.mipmapEnabled);
+    settings.textureType = snapshot.textureType;
+    settings.srgbTexture = snapshot.srgbTexture;
+    settings.alphaIsTransparency = snapshot.alphaIsTransparency;
+    settings.mipmapEnabled = snapshot.mipmapEnabled;
     settings.wrapMode = StringFromImporterSettings(meta->settings, "TEXTURE_WRAP_MODE", settings.wrapMode);
     settings.filterMode = StringFromImporterSettings(meta->settings, "TEXTURE_FILTER_MODE", settings.filterMode);
-    settings.maxTextureSize = UIntFromImporterSettings(meta->settings, "TEXTURE_MAX_SIZE", settings.maxTextureSize);
-    settings.resizePolicy = StringFromImporterSettings(meta->settings, "TEXTURE_RESIZE_POLICY", settings.resizePolicy);
-    settings.compressionIntent = StringFromImporterSettings(
-        meta->settings,
-        "TEXTURE_COMPRESSION_INTENT",
-        settings.compressionIntent);
-    settings.explicitFormat = StringFromImporterSettings(
-        meta->settings,
-        "TEXTURE_EXPLICIT_FORMAT",
-        settings.explicitFormat);
-
-    for (const auto& [key, value] : meta->settings)
+    settings.maxTextureSize = snapshot.maxTextureSize;
+    settings.resizePolicy = snapshot.resizePolicy;
+    settings.compressionIntent = snapshot.compressionIntent;
+    settings.explicitFormat = snapshot.explicitFormat;
+    settings.platformOverrides.reserve(snapshot.platformOverrides.size());
+    for (const auto& platform : snapshot.platformOverrides)
     {
-        constexpr const char* prefix = "TEXTURE_PLATFORM.";
-        if (key.rfind(prefix, 0u) != 0u)
-            continue;
-        auto platform = DeserializePlatformOverride(key.substr(std::string(prefix).size()), value);
-        if (platform.has_value())
-            settings.platformOverrides.push_back(*platform);
-    }
-
-    std::sort(
-        settings.platformOverrides.begin(),
-        settings.platformOverrides.end(),
-        [](const auto& lhs, const auto& rhs)
-        {
-            return lhs.platform < rhs.platform;
+        settings.platformOverrides.push_back({
+            platform.platform,
+            platform.maxTextureSize,
+            platform.format,
+            platform.compressionQuality,
+            platform.resizePolicy,
+            platform.mipmapEnabled
         });
+    }
     return settings;
 }
 
@@ -763,7 +707,7 @@ size_t AssetImporterFacade::GetQueuedReimportCount() const
     return m_queuedReimports.size();
 }
 
-const NLS::Core::Assets::AssetDiagnostics& AssetImporterFacade::GetDiagnostics() const
+const NLS::Core::AssetDiagnostics& AssetImporterFacade::GetDiagnostics() const
 {
     return m_diagnostics;
 }
@@ -819,10 +763,10 @@ std::filesystem::path AssetImporterFacade::ResolveAssetPath(const std::string& a
 
 std::string AssetImporterFacade::ToEditorAssetPath(const std::filesystem::path& absolutePath) const
 {
-    return NLS::Editor::Assets::ToEditorAssetPath(m_roots, absolutePath);
+    return NLS::Editor::ToEditorAssetPath(m_roots, absolutePath);
 }
 
-const NLS::Core::Assets::SourceAssetRecord* AssetImporterFacade::FindRecordByEditorAssetPath(
+const NLS::Core::SourceAssetRecord* AssetImporterFacade::FindRecordByEditorAssetPath(
     const std::string& assetPath) const
 {
     const auto found = m_idByEditorPath.find(NormalizeEditorAssetPath(assetPath));
@@ -831,35 +775,35 @@ const NLS::Core::Assets::SourceAssetRecord* AssetImporterFacade::FindRecordByEdi
     return m_sourceDatabase.FindById(found->second);
 }
 
-bool AssetImporterFacade::IsWritableAssetRecord(const NLS::Core::Assets::SourceAssetRecord& record) const
+bool AssetImporterFacade::IsWritableAssetRecord(const NLS::Core::SourceAssetRecord& record) const
 {
     return !record.readOnly && IsEditorAssetPathWritable(m_roots, record.absolutePath);
 }
 
-std::optional<NLS::Core::Assets::AssetMeta> AssetImporterFacade::LoadMetaForPath(
+std::optional<NLS::Core::AssetMeta> AssetImporterFacade::LoadMetaForPath(
     const std::string& assetPath) const
 {
     const auto* record = FindRecordByEditorAssetPath(assetPath);
     if (record)
-        return NLS::Core::Assets::AssetMeta::Load(record->metaPath);
+        return NLS::Core::AssetMeta::Load(record->metaPath);
 
     const auto resolvedPath = ResolveAssetPath(assetPath);
     if (resolvedPath.empty())
         return std::nullopt;
 
     std::error_code error;
-    if (!std::filesystem::is_regular_file(resolvedPath, error) || error)
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(resolvedPath).value)
         return std::nullopt;
 
-    const auto metaPath = NLS::Core::Assets::GetAssetMetaPath(resolvedPath);
-    auto meta = NLS::Core::Assets::AssetMeta::Load(metaPath);
+    const auto metaPath = NLS::Core::GetAssetMetaPath(resolvedPath);
+    auto meta = NLS::Core::AssetMeta::Load(metaPath);
     if (meta.has_value())
         return meta;
 
     if (!IsEditorAssetPathWritable(m_roots, resolvedPath))
         return std::nullopt;
 
-    meta = NLS::Core::Assets::AssetMeta::CreateForAsset(resolvedPath);
+    meta = NLS::Core::AssetMeta::CreateForAsset(resolvedPath);
     if (!meta->Save(metaPath))
         return std::nullopt;
     return meta;
@@ -867,7 +811,7 @@ std::optional<NLS::Core::Assets::AssetMeta> AssetImporterFacade::LoadMetaForPath
 
 bool AssetImporterFacade::SaveMetaForPath(
     const std::string& assetPath,
-    NLS::Core::Assets::AssetMeta meta)
+    NLS::Core::AssetMeta meta)
 {
     const auto* record = FindRecordByEditorAssetPath(assetPath);
     if (record)
@@ -882,18 +826,19 @@ bool AssetImporterFacade::SaveMetaForPath(
         return false;
 
     std::error_code error;
-    if (!std::filesystem::is_regular_file(resolvedPath, error) || error)
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(resolvedPath).value)
         return false;
 
-    return meta.Save(NLS::Core::Assets::GetAssetMetaPath(resolvedPath));
+    return meta.Save(NLS::Core::GetAssetMetaPath(resolvedPath));
 }
 
 void AssetImporterFacade::RebuildPathIndex()
 {
     m_idByEditorPath.clear();
     m_diagnostics.clear();
-    for (const auto& record : m_sourceDatabase.GetRecords())
+    for (const auto& sourceEntry : m_sourceDatabase.records)
     {
+        const auto& record = sourceEntry.record;
         const auto editorAssetPath = ToEditorAssetPath(record.absolutePath);
         if (editorAssetPath.empty())
             continue;
@@ -901,7 +846,7 @@ void AssetImporterFacade::RebuildPathIndex()
         if (m_idByEditorPath.find(editorAssetPath) != m_idByEditorPath.end())
         {
             m_diagnostics.push_back({
-                NLS::Core::Assets::AssetDiagnosticSeverity::Error,
+                NLS::Core::AssetDiagnosticSeverity::Error,
                 "assetimporter-editor-path-alias",
                 {},
                 record.absolutePath,

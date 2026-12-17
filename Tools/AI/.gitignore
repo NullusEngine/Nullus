@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.state/
+.state-editor*/
+.native-build/
+native/bin/
+coverage/
+*.tsbuildinfo

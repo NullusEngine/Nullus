@@ -221,7 +221,7 @@ void SystemScheduler::Update(size_t index, SystemPhase phase, const SystemTime& 
 void SystemScheduler::RunPhase(SystemPhase phase, const SystemTime& time)
 {
     CheckEditable(); const auto phaseIndex = PhaseIndex(phase);
-    const bool jobsEnabled = Base::Jobs::IsJobSystemInitialized() && !m_world.GetConfig().singleThreaded;
+    const bool jobsEnabled = Base::IsJobSystemInitialized() && !m_world.GetConfig().singleThreaded;
     if (!m_running) Start();
     Build(); m_commands.Reset();
     FlagScope execution(m_phaseRunning);
@@ -249,7 +249,7 @@ void SystemScheduler::RunPhase(SystemPhase phase, const SystemTime& time)
                         if (!blocked) ready.push_back(index);
                     }
                 if (ready.empty()) throw std::logic_error("ECS dependency graph has no runnable frontier");
-                Detail::JobBatch jobs;
+                JobBatch jobs;
                 std::exception_ptr error;
                 try
                 {
@@ -295,7 +295,7 @@ std::vector<SystemStatistics> SystemScheduler::GetStatistics() const
     }
     return result;
 }
-std::vector<SystemDependency> SystemScheduler::GetDependencies() { CheckEditable(); Build(); return m_dependencies; }
+std::vector<SystemDependency> SystemScheduler::GetDependencies() { CheckEditable(); Build(); return {m_dependencies.begin(), m_dependencies.end()}; }
 std::vector<std::string> SystemScheduler::GetExecutionOrder(SystemPhase phase)
 {
     CheckEditable(); Build(); std::vector<std::string> result;

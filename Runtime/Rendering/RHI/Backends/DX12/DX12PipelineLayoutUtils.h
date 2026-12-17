@@ -11,7 +11,7 @@
 #undef CreateSemaphore
 #endif
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
     enum class NLS_RENDER_API DX12DescriptorHeapKind : uint8_t
     {
@@ -52,7 +52,7 @@ namespace NLS::Render::RHI::DX12
 
     struct NLS_RENDER_API DX12PushConstantRootParameterDesc
     {
-        NLS::Render::RHI::ShaderStageMask stageMask = NLS::Render::RHI::ShaderStageMask::AllGraphics;
+        NLS::Render::ShaderStageMask stageMask = NLS::Render::ShaderStageMask::AllGraphics;
         uint32_t offset = 0u;
         uint32_t size = 0u;
         uint32_t rootParameterIndex = 0u;

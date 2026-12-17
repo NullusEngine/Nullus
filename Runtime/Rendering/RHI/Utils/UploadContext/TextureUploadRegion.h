@@ -7,7 +7,7 @@
 #include "Rendering/RHI/Core/RHIResource.h"
 #include "Rendering/RHI/Core/RHISubresourceRangeUtils.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     struct TextureUploadRegionLayout
     {

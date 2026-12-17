@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 	namespace BindingPointMap
 	{

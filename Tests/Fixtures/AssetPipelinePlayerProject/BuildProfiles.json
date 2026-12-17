@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "defaultProfile": "windows-x64-shipping",
+  "profiles": [
+    {
+      "id": "windows-x64-shipping",
+      "displayName": "Windows x64 Shipping",
+      "productName": "Asset Pipeline Acceptance",
+      "companyName": "Nullus",
+      "version": "0.1.0",
+      "mode": "Shipping",
+      "target": {
+        "platform": "windows",
+        "architecture": "x64",
+        "graphicsBackend": "dx12",
+        "minimumOSVersion": "10.0.19045",
+        "artifactPlatform": "win64",
+        "shaderTarget": "dxil",
+        "textureFormatPolicy": "target-native",
+        "scriptBackends": ["csharp", "lua"]
+      },
+      "startScene": "Scenes/Main.scene",
+      "rawAssetExtensions": [],
+      "executableName": "AssetPipelineAcceptance",
+      "outputFormat": "directory",
+      "includeDebugSymbols": false,
+      "validateLaunchOnBuild": true
+    }
+  ]
+}

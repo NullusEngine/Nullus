@@ -1,17 +1,16 @@
 #pragma once
 #include "Inspector/InspectorRegistry.h"
 
-namespace NLS::Editor::Properties
+namespace NLS::Editor
 {
-using PropertyDrawerContext = Inspector::InspectorPropertyDrawerContext;
-using PropertyDrawerRegistration = Inspector::PropertyDrawerRegistration;
-using DrawerScope = Inspector::InspectorDrawerScope;
+using PropertyDrawerContext = InspectorPropertyDrawerContext;
+using DrawerScope = InspectorDrawerScope;
 
 class IPropertyDrawer
 {
 public:
     virtual ~IPropertyDrawer() = default;
-    virtual UI::Controls::ControlResult Draw(PropertyDrawerContext& context) = 0;
+    virtual UI::ControlResult Draw(PropertyDrawerContext& context) = 0;
 };
 
 class DrawerRegistrationToken
@@ -56,7 +55,7 @@ private:
 class PropertyDrawerRegistry
 {
 public:
-    explicit PropertyDrawerRegistry(Inspector::InspectorRegistry& registry = Inspector::InspectorRegistry::Get())
+    explicit PropertyDrawerRegistry(InspectorRegistry& registry = InspectorRegistry::Get())
         : m_registry(registry)
     {
     }
@@ -64,7 +63,7 @@ public:
     [[nodiscard]] DrawerRegistrationToken Register(PropertyDrawerRegistration registration);
     [[nodiscard]] DrawerRegistrationToken Register(PropertyDrawerRegistration registration,
                                                    std::shared_ptr<IPropertyDrawer> drawer);
-    std::optional<PropertyDrawerRegistration> Resolve(const Inspector::PropertyNode& property) const
+    std::optional<PropertyDrawerRegistration> Resolve(const PropertyNode& property) const
     {
         return m_registry.ResolvePropertyDrawer(property);
     }
@@ -74,7 +73,7 @@ public:
     }
 
 private:
-    Inspector::InspectorRegistry& m_registry;
+    InspectorRegistry& m_registry;
 };
 void EnsureBuiltinPropertyDrawers();
-} // namespace NLS::Editor::Properties
+} // namespace NLS::Editor

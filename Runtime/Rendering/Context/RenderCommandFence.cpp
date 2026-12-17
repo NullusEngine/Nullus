@@ -6,7 +6,7 @@
 
 #include "Rendering/Context/RenderingThreadSystem.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     namespace
     {

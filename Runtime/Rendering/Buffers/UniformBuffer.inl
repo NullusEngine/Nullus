@@ -2,7 +2,7 @@
 
 #include "Rendering/Buffers/UniformBuffer.h"
 
-namespace NLS::Render::Buffers
+namespace NLS::Render
 {
 	template<typename T>
 	inline void UniformBuffer::SetSubData(const T& p_data, size_t p_offsetInOut)

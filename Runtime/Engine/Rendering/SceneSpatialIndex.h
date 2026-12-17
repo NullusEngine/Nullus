@@ -11,7 +11,7 @@
 #include "EngineDef.h"
 #include "Rendering/RenderScene.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 	enum class SceneSpatialIndexPrimitiveClass : uint8_t
 	{
@@ -59,7 +59,7 @@ namespace NLS::Engine::Rendering
 		uint64_t primitiveRecordsTouched = 0u;
 		uint64_t dynamicCandidateCount = 0u;
 		uint64_t dynamicRecordsTouched = 0u;
-		NLS::Render::Data::LargeSceneTelemetry telemetry;
+		NLS::Render::LargeSceneTelemetry telemetry;
 		SceneSpatialIndexFallbackReason fallbackReason = SceneSpatialIndexFallbackReason::None;
 	};
 
@@ -86,7 +86,7 @@ namespace NLS::Engine::Rendering
 		[[nodiscard]] VisibilityCandidateSet FullScanForComparison(const SceneSpatialIndexQuery& query) const;
 
 		[[nodiscard]] bool IsInitialized() const;
-		[[nodiscard]] NLS::Render::Data::LargeSceneTelemetry GetLastUpdateTelemetry() const;
+		[[nodiscard]] NLS::Render::LargeSceneTelemetry GetLastUpdateTelemetry() const;
 		[[nodiscard]] size_t GetStaticPrimitiveCount() const;
 		[[nodiscard]] size_t GetDynamicPrimitiveCount() const;
 

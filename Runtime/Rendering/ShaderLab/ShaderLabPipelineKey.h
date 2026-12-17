@@ -6,7 +6,7 @@
 #include "Rendering/RHI/Core/RHIEnums.h"
 #include "Rendering/ShaderLab/ShaderLabVariant.h"
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     struct NLS_RENDER_API ShaderLabProgramId
     {
@@ -25,8 +25,8 @@ namespace NLS::Render::ShaderLab
         uint64_t renderStateHash = 0;
         uint64_t vertexLayoutHash = 0;
         uint64_t renderTargetLayoutHash = 0;
-        NLS::Render::RHI::PrimitiveTopology topology =
-            NLS::Render::RHI::PrimitiveTopology::TriangleList;
+        NLS::Render::PrimitiveTopology topology =
+            NLS::Render::PrimitiveTopology::TriangleList;
         uint8_t sampleCount = 1;
 
         [[nodiscard]] uint64_t Hash() const;

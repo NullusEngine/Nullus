@@ -6,6 +6,9 @@
 
 namespace NLS::Input
 {
+class InputRecorder;
+class InputReplayAccess;
+struct InputReplayRecord;
 class NLS_INPUT_API InputSubscription final
 {
 public:
@@ -86,6 +89,7 @@ public:
     bool IsEnabled() const;
     void SetFixedBufferEnabled(bool enabled);
     uint64_t GetEpoch() const;
+    uint64_t GetLastActionSequence() const;
 
     // Edges are assigned to the next unexecuted tick. The returned storage lives
     // until the next call. Reusing a completed tick is rejected, never replayed.
@@ -95,6 +99,11 @@ public:
     size_t GetPendingFixedEventCount() const;
 private:
     friend class RebindingSession;
+    friend class InputRecorder;
+    friend class InputReplayAccess;
+    void BeginRecordingEpoch(InputRecorder& recorder);
+    void Trace(InputReplayRecord record);
+    InputRecorder* m_recorder = nullptr;
     void SuspendForRebinding(bool acquire, uint64_t suppressThrough = 0);
     struct Impl;
     std::unique_ptr<Impl> m_impl;

@@ -12,7 +12,7 @@
 #include "Rendering/ShaderCompiler/ShaderCompilationTypes.h"
 #include "Rendering/ShaderLab/ShaderLabTypes.h"
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     struct ShaderLabPassRuntime;
 
@@ -38,10 +38,10 @@ namespace NLS::Render::ShaderLab
         NLS::Guid shaderGuid = NLS::Guid::Empty();
         uint32_t subShaderIndex = 0;
         uint32_t passIndex = 0;
-        NLS::Render::ShaderCompiler::ShaderStage stage =
-            NLS::Render::ShaderCompiler::ShaderStage::Vertex;
+        NLS::Render::ShaderCompilationStage stage =
+            NLS::Render::ShaderCompilationStage::Vertex;
         uint64_t keywordHash = 0;
-        NLS::Render::RHI::NativeBackendType backend = NLS::Render::RHI::NativeBackendType::None;
+        NLS::Render::NativeBackendType backend = NLS::Render::NativeBackendType::None;
         ShaderLabShaderModel shaderModel = ShaderLabShaderModel::SM6_6;
 
         [[nodiscard]] uint64_t Hash() const;
@@ -52,15 +52,15 @@ namespace NLS::Render::ShaderLab
         NLS::Guid shaderGuid = NLS::Guid::Empty();
         uint32_t subShaderIndex = 0;
         uint32_t passIndex = 0;
-        NLS::Render::ShaderCompiler::ShaderStage stage =
-            NLS::Render::ShaderCompiler::ShaderStage::Vertex;
+        NLS::Render::ShaderCompilationStage stage =
+            NLS::Render::ShaderCompilationStage::Vertex;
         std::string entryPoint;
         uint64_t hlslSourceHash = 0;
         uint64_t includeDependencyHash = 0;
         uint64_t keywordHash = 0;
-        NLS::Render::RHI::NativeBackendType backend = NLS::Render::RHI::NativeBackendType::None;
-        NLS::Render::ShaderCompiler::ShaderTargetPlatform target =
-            NLS::Render::ShaderCompiler::ShaderTargetPlatform::Unknown;
+        NLS::Render::NativeBackendType backend = NLS::Render::NativeBackendType::None;
+        NLS::Render::ShaderTargetPlatform target =
+            NLS::Render::ShaderTargetPlatform::Unknown;
         ShaderLabShaderModel shaderModel = ShaderLabShaderModel::SM6_6;
         std::string compilerFingerprint;
         uint64_t compileArgumentsHash = 0;
@@ -73,11 +73,11 @@ namespace NLS::Render::ShaderLab
         NLS::Guid shaderGuid = NLS::Guid::Empty();
         uint32_t subShaderIndex = 0;
         uint32_t passIndex = 0;
-        NLS::Render::ShaderCompiler::ShaderCompilationInput compileInput;
+        NLS::Render::ShaderCompilationInput compileInput;
         uint64_t hlslSourceHash = 0;
         uint64_t includeDependencyHash = 0;
         uint64_t keywordHash = 0;
-        NLS::Render::RHI::NativeBackendType backend = NLS::Render::RHI::NativeBackendType::None;
+        NLS::Render::NativeBackendType backend = NLS::Render::NativeBackendType::None;
         ShaderLabShaderModel shaderModel = ShaderLabShaderModel::SM6_6;
         std::string compilerFingerprint;
         // Optional supplemental hash for compile flags not represented in ShaderCompilationInput.
@@ -88,11 +88,11 @@ namespace NLS::Render::ShaderLab
     {
         NLS::Guid shaderGuid = NLS::Guid::Empty();
         std::shared_ptr<const ShaderLabPassRuntime> pass;
-        NLS::Render::ShaderCompiler::ShaderStage stage =
-            NLS::Render::ShaderCompiler::ShaderStage::Vertex;
-        NLS::Render::RHI::NativeBackendType backend = NLS::Render::RHI::NativeBackendType::None;
-        NLS::Render::ShaderCompiler::ShaderTargetPlatform target =
-            NLS::Render::ShaderCompiler::ShaderTargetPlatform::Unknown;
+        NLS::Render::ShaderCompilationStage stage =
+            NLS::Render::ShaderCompilationStage::Vertex;
+        NLS::Render::NativeBackendType backend = NLS::Render::NativeBackendType::None;
+        NLS::Render::ShaderTargetPlatform target =
+            NLS::Render::ShaderTargetPlatform::Unknown;
         ShaderLabShaderModel shaderModel = ShaderLabShaderModel::SM6_6;
         std::string compileSourcePath;
         std::vector<std::string> includeDirectories;
@@ -106,17 +106,17 @@ namespace NLS::Render::ShaderLab
     struct NLS_RENDER_API ShaderLabCompileRequest
     {
         ShaderLabVariantKey variantKey;
-        NLS::Render::ShaderCompiler::ShaderCompilationInput compileInput;
+        NLS::Render::ShaderCompilationInput compileInput;
         std::string sourceText;
         ShaderLabArtifactKey artifactKey;
     };
 
-    NLS_RENDER_API std::vector<NLS::Render::ShaderCompiler::ShaderMacroDefinition>
+    NLS_RENDER_API std::vector<NLS::Render::ShaderMacroDefinition>
         BuildShaderLabKeywordMacros(const ShaderLabKeywordSet& keywords);
-    NLS_RENDER_API NLS::Render::ShaderCompiler::ShaderCompilationInput BuildShaderLabCompileInput(
+    NLS_RENDER_API NLS::Render::ShaderCompilationInput BuildShaderLabCompileInput(
         const ShaderLabPassRuntime& pass,
-        NLS::Render::ShaderCompiler::ShaderStage stage,
-        NLS::Render::ShaderCompiler::ShaderTargetPlatform target,
+        NLS::Render::ShaderCompilationStage stage,
+        NLS::Render::ShaderTargetPlatform target,
         ShaderLabShaderModel shaderModel,
         std::string assetPath,
         std::vector<std::string> includeDirectories,

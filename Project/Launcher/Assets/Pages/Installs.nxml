@@ -1,0 +1,38 @@
+<?visual-tree-asset version="1"?>
+<NXML xmlns:ui="nullus:ui">
+  <style src="../Launcher.nss" />
+  <ui:VisualElement name="installs-page" class="launcher-root installs-page">
+    <ui:VisualElement name="installs-page-header" class="page-header">
+      <ui:VisualElement class="page-heading">
+        <ui:Label name="installs-page-title" class="page-title" />
+        <ui:Label name="installs-page-subtitle" class="page-subtitle" />
+      </ui:VisualElement>
+      <ui:Button name="installs-add-version" class="hub-button primary hub-button-with-leading-icon installs-add-button">
+        <ui:VisualElement class="hub-button-leading-content hub-button-leading-add">
+          <ui:Image name="installs-add-icon" class="hub-button-icon hub-leading-icon" />
+          <ui:Label name="installs-add-label" class="hub-button-label hub-leading-label" />
+        </ui:VisualElement>
+      </ui:Button>
+    </ui:VisualElement>
+    <ui:VisualElement name="installs-empty-state" class="installs-empty-state">
+      <ui:Image name="installs-empty-icon" class="installs-empty-icon" />
+      <ui:Label name="installs-empty-title" class="empty-state-title" />
+      <ui:Label name="installs-empty-description" class="empty-state-description" />
+      <ui:Button name="installs-empty-add" class="hub-button primary installs-empty-add">
+        <ui:Label name="installs-empty-add-label" class="hub-button-label" />
+      </ui:Button>
+    </ui:VisualElement>
+    <ui:VisualElement name="installs-list-content" class="installs-list-content">
+      <ui:VisualElement name="installs-list-header" class="installs-list-header">
+        <ui:VisualElement class="install-col-icon-spacer" />
+        <ui:Label name="installs-col-version" class="install-col-version" />
+        <ui:Label name="installs-col-status" class="install-col-status" />
+        <ui:Label name="installs-col-default" class="install-col-default" />
+        <ui:Label name="installs-col-actions" class="install-col-actions" />
+      </ui:VisualElement>
+      <ui:ScrollView name="installs-list" class="installs-list">
+        <ui:VisualElement name="installs-items" class="installs-items" />
+      </ui:ScrollView>
+    </ui:VisualElement>
+  </ui:VisualElement>
+</NXML>

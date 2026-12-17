@@ -26,6 +26,7 @@ namespace NLS::meta
         float ToFloat(void) const override;
         double ToDouble(void) const override;
         std::string ToString(void) const override;
+        bool AssignFrom(const VariantBase& value) override;
 
         bool IsArray(void) const override;
         ArrayWrapper GetArray(void) const override;

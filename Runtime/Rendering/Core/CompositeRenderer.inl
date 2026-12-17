@@ -3,7 +3,7 @@
 #include "Rendering/Core/CompositeRenderer.h"
 #include <Debug/Assertion.h>
 #include <stdexcept>
-namespace NLS::Render::Core
+namespace NLS::Render
 {
 	template<typename T, typename ...Args>
 	inline T& CompositeRenderer::AddPass(const std::string& p_name, uint32_t p_order, Args&& ...p_args)

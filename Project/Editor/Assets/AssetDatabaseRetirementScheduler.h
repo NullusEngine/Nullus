@@ -4,7 +4,7 @@
 #include <future>
 #include <mutex>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 using AssetDatabaseRetirementSchedule = std::function<bool(
     std::function<void()> run,

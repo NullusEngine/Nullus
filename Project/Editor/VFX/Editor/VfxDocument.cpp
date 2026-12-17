@@ -2,14 +2,14 @@
 
 #include <Guid.h>
 
-namespace NLS::Editor::VFXTools
+namespace NLS::Editor
 {
 namespace NextDetail
 {
 struct EditState
 {
-    std::weak_ptr<DocumentState> target;
-    Undo::UndoCommandInfo info;
+    std::weak_ptr<VfxDocumentState> target;
+    UndoCommandInfo info;
     std::string before;
     std::string desired;
     std::string applied;
@@ -18,11 +18,10 @@ struct EditState
 
 namespace
 {
-using namespace Undo;
-using NextDetail::DocumentState;
+using NextDetail::VfxDocumentState;
 using NextDetail::EditState;
 
-UndoValidationResult ValidateState(const std::weak_ptr<DocumentState>& target, const UndoScopeId& scope,
+UndoValidationResult ValidateState(const std::weak_ptr<VfxDocumentState>& target, const UndoScopeId& scope,
     const std::string& expected)
 {
     const auto state = target.lock();
@@ -31,12 +30,10 @@ UndoValidationResult ValidateState(const std::weak_ptr<DocumentState>& target, c
     return UndoValidationResult::Ready();
 }
 
-UndoStartResult Restore(DocumentState& state, const std::string& source)
+UndoStartResult Restore(VfxDocumentState& state, const std::string& source)
 {
-    NLS::VFX::Authoring::System candidate;
     std::string error;
-    if (!NLS::VFX::Authoring::Deserialize(source,candidate,error)) return UndoStartResult::Failed(error);
-    state.asset = std::move(candidate);
+    if (!NLS::VFX::Deserialize(source,state.asset,error)) return UndoStartResult::Failed(error);
     state.source = source;
     ++state.revision;
     return UndoStartResult::Completed();
@@ -45,7 +42,7 @@ UndoStartResult Restore(DocumentState& state, const std::string& source)
 class DocumentCommand final : public IEditorUndoCommand
 {
 public:
-    DocumentCommand(std::weak_ptr<DocumentState> target, UndoCommandInfo info, std::string before, std::string after)
+    DocumentCommand(std::weak_ptr<VfxDocumentState> target, UndoCommandInfo info, std::string before, std::string after)
         : m_target(std::move(target)),m_info(std::move(info)),m_before(std::move(before)),m_after(std::move(after))
     { m_info.estimatedBytes = m_before.size()+m_after.size(); }
 
@@ -67,7 +64,7 @@ public:
     bool TryMergeFrom(const IEditorUndoCommand&) override { return false; }
 
 private:
-    std::weak_ptr<DocumentState> m_target;
+    std::weak_ptr<VfxDocumentState> m_target;
     UndoCommandInfo m_info;
     std::string m_before;
     std::string m_after;
@@ -105,7 +102,7 @@ private:
     std::shared_ptr<EditState> m_edit;
 };
 
-UndoCommandInfo Info(const DocumentState& state, std::string label)
+UndoCommandInfo Info(const VfxDocumentState& state, std::string label)
 {
     UndoCommandInfo info;
     info.label = std::move(label);
@@ -116,7 +113,7 @@ UndoCommandInfo Info(const DocumentState& state, std::string label)
 }
 }
 
-VfxDocument::VfxDocument(Undo::EditorUndoService* undo) : m_undo(undo)
+VfxDocument::VfxDocument(EditorUndoService* undo) : m_undo(undo)
 {
     New();
 }
@@ -125,14 +122,15 @@ VfxDocument::~VfxDocument()
     (void)EndEdit(false);
 }
 
-void VfxDocument::Replace(NLS::VFX::Authoring::System asset, std::filesystem::path path)
+void VfxDocument::Replace(const NLS::VFX::System& asset, std::filesystem::path path)
 {
+    auto next = std::make_shared<VfxDocumentState>();
+    next->asset.CopyAuthoringStateFrom(asset);
     (void)EndEdit(false);
     if (m_undo && m_state) m_undo->InvalidateScope(m_state->scope,UndoInvalidationReason::Reloaded);
-    m_state = std::make_shared<DocumentState>();
-    m_state->asset = std::move(asset);
+    m_state = std::move(next);
     m_state->path = std::move(path);
-    m_state->source = NLS::VFX::Authoring::Serialize(m_state->asset);
+    m_state->source = NLS::VFX::Serialize(m_state->asset);
     m_state->savedSource = m_state->path.empty() ? std::string{} : m_state->source;
     static std::atomic<uint64_t> generation{1};
     m_state->scope = {UndoScopeKind::Asset,"vfx:"+m_state->asset.id,generation.fetch_add(1)};
@@ -140,13 +138,13 @@ void VfxDocument::Replace(NLS::VFX::Authoring::System asset, std::filesystem::pa
     m_error.clear();
 }
 
-void VfxDocument::New(std::string name) { Replace(NLS::VFX::Authoring::CreateSystem(std::move(name)),{}); }
+void VfxDocument::New(std::string name) { Replace(*NLS::VFX::CreateSystem(std::move(name)),{}); }
 
 bool VfxDocument::Load(const std::filesystem::path& path)
 {
-    NLS::VFX::Authoring::System asset;
-    if (!NLS::VFX::Authoring::Load(path,asset,m_error)) return false;
-    Replace(std::move(asset),path);
+    NLS::VFX::System asset;
+    if (!NLS::VFX::Load(path,asset,m_error)) return false;
+    Replace(asset,path);
     return true;
 }
 
@@ -155,20 +153,20 @@ bool VfxDocument::Save(const std::filesystem::path& path)
     if (!EndEdit()) return false;
     const auto destination = path.empty() ? m_state->path : path;
     if (destination.empty()) { m_error = "Select a destination for the VFX asset"; return false; }
-    if (!NLS::VFX::Authoring::Save(destination,m_state->asset,m_error)) return false;
+    if (!NLS::VFX::Save(destination,m_state->asset,m_error)) return false;
     m_state->path = destination;
     m_state->savedSource = m_state->source;
     if (m_undo) m_undo->MarkSaved(m_state->scope,m_state->source);
     return true;
 }
 
-bool VfxDocument::Apply(NLS::VFX::Authoring::System candidate, std::string label)
+bool VfxDocument::Apply(const NLS::VFX::System& candidate, std::string label)
 {
-    if (IsEditing()) return PreviewEdit(std::move(candidate));
-    const auto source = NLS::VFX::Authoring::Serialize(candidate);
+    if (IsEditing()) return PreviewEdit(candidate);
+    const auto source = NLS::VFX::Serialize(candidate);
     if (source == m_state->source) return true;
-    NLS::VFX::Authoring::System validated;
-    if (!NLS::VFX::Authoring::Deserialize(source,validated,m_error)) return false;
+    NLS::VFX::System validated;
+    if (!NLS::VFX::Deserialize(source,validated,m_error)) return false;
     if (!m_undo) return Restore(*m_state,source).state == UndoStartState::Completed;
     const auto result = m_undo->Execute(std::make_unique<DocumentCommand>(m_state,Info(*m_state,std::move(label)),m_state->source,source));
     m_error = result.message;
@@ -195,12 +193,12 @@ bool VfxDocument::BeginEdit(std::string label)
     return true;
 }
 
-bool VfxDocument::PreviewEdit(NLS::VFX::Authoring::System candidate)
+bool VfxDocument::PreviewEdit(const NLS::VFX::System& candidate)
 {
     if (!m_edit) return false;
-    const auto source = NLS::VFX::Authoring::Serialize(candidate);
-    NLS::VFX::Authoring::System validated;
-    if (!NLS::VFX::Authoring::Deserialize(source,validated,m_error)) return false;
+    const auto source = NLS::VFX::Serialize(candidate);
+    NLS::VFX::System validated;
+    if (!NLS::VFX::Deserialize(source,validated,m_error)) return false;
     m_edit->desired = source;
     if (m_undo)
     {

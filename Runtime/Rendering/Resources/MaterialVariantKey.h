@@ -7,7 +7,7 @@
 #include "Rendering/Resources/Material.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     struct NLS_RENDER_API MaterialVariantIdentity
     {
@@ -24,6 +24,6 @@ namespace NLS::Render::Resources
     NLS_RENDER_API MaterialPassVariantKey BuildMaterialPassVariantKey(
         const Material& material,
         std::string_view passName,
-        const Data::PipelineState& pipelineState,
+        const PipelineState& pipelineState,
         const MaterialPipelineStateOverrides& overrides);
 }

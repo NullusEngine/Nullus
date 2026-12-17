@@ -1,94 +1,80 @@
-﻿#pragma once
+#pragma once
 
-#include <UI/Panels/PanelMenuBar.h>
-#include <UI/Panels/PanelWindow.h>
-#include <UI/Widgets/Menu/MenuItem.h>
-#include <UI/Widgets/Menu/MenuList.h>
-#include <UI/Widgets/Texts/Text.h>
+#include <UI/Controls/GenericMenu.h>
+#include <UI/Panels/Panel.h>
 
+#include <cstddef>
 #include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
-#include "Panels/ProjectSettings.h"
-#include "Panels/ShortcutSettingsPanel.h"
-
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
-	class MenuBar : public UI::PanelMenuBar
-	{
-		using PanelMap = std::unordered_map<std::string, std::pair<std::reference_wrapper<UI::PanelWindow>, std::reference_wrapper<UI::Widgets::MenuItem>>>;
+class EditorWindowRoot;
 
-	public:
-		/**
-		* Constructor
-		*/
-		MenuBar();
-		
-        void DrawMenuEntries();
-        void DrawDialogs();
+class MenuBar final : public UI::Panel
+{
+public:
+    // A menu row: a label, an optional right-aligned shortcut, a checked state, an enabled state,
+    // or a separator between groups. A row without an action is disabled even when the caller
+    // did not say so.
+    struct Entry
+    {
+        std::string id;
+        std::string label;
+        std::function<void()> execute;
+        bool selected = false;
+        std::string shortcut;
+        bool separator = false;
+        bool enabled = true;
+        // Nested items open as a submenu. A submenu entry's own execute is ignored; its children
+        // carry the actions.
+        std::vector<Entry> submenu;
+    };
 
-		/**
-		* Register a panel to the menu bar window menu
-		*/
-		void RegisterPanel(const std::string& p_name, UI::PanelWindow& p_panel);
-        void RegisterProjectSettingsPanel(ProjectSettings& p_panel);
-        void OpenProjectSettings();
+    explicit MenuBar(EditorWindowRoot* windowRoot = nullptr);
+    void Show(std::vector<Entry> entries, Maths::Vector2 anchor, Maths::Vector2 surface);
+    /**
+     * @brief Hosts a panel's menu above the dock windows.
+     * @param menu Open menu in main-window logical coordinates.
+     */
+    void ShowContextMenu(std::shared_ptr<UI::GenericMenu> menu);
+    /**
+     * @brief Identifies a panel popup sharing the top bar's menu window.
+     * @return True while a panel menu is open.
+     */
+    [[nodiscard]] bool IsContextMenu() const { return IsOpened() && m_contextMenu != nullptr; }
+    using PopupPresenter = std::function<void(MenuBar&, Maths::Rect, std::function<void()>)>;
+    void SetPopupPresenter(PopupPresenter presenter) { m_popupPresenter = std::move(presenter); }
+    void DrainActions();
+    /**
+     * @brief Provides the visible menu outlines for native popup clipping.
+     * @return Main-window logical rectangles ordered from root to deepest submenu.
+     */
+    [[nodiscard]] const std::vector<Maths::Rect>& GetPopupRects() const { return m_popupRects; }
+    std::unique_ptr<UI::UIElement> BuildContent(float width, float height) override;
 
-        /**
-        * Adds a command entry to a top-level menu. Only the existing top-level
-        * menus and a lazily created "Tools" menu are accepted so scripted
-        * editors cannot displace built-in editor chrome. Returns false when the
-        * path is empty or the top-level menu is not allowed.
-        * @param p_menuPath e.g. "Window/Asset Audit" or "Tools/Reimport"
-        * @param p_execute
-        */
-        bool RegisterCommand(const std::string& p_menuPath, std::function<void()> p_execute);
-        void UnregisterCommand(const std::string& menuPath);
+protected:
+    /**
+     * @brief Cancels a hosted menu when its window is dismissed.
+     * @param opened Whether the popup is visible.
+     */
+    void OnOpenChanged(bool opened) override;
+    void OnFocusChanged(bool focused) override;
 
-	private:
-		void CreateFileMenu();
-        void CreateEditMenu();
-		void CreateBuildMenu();
-		void CreateWindowMenu();
-		void createGameObjectsMenu();
-		void CreateResourcesMenu();
-		void CreateLayoutMenu();
-		void CreateToolsMenu();
-		void CreateDebuggingMenu();
-		void CreateHelpMenu();
+private:
+    UI::GenericMenu& ActiveMenu() { return m_contextMenu ? *m_contextMenu : m_menu; }
+    void OpenMenu();
+    void UpdatePopupBounds(bool opening);
 
-		void UpdateToggleableItems();
-		void UpdateShortcutLabels();
-		void OpenEveryWindows(bool p_state);
-		void RefreshTracyProfilerStatus();
-		void OpenTracyProfiler();
-		void OpenTracyCaptureFolder();
-		void RefreshDebuggingMenuStatus();
-
-	private:
-		PanelMap m_panels;
-        // Top-level menus created for scripted editor commands. Entries are
-        // owned by the widget tree; this map only caches the lookup.
-        std::unordered_map<std::string, UI::Widgets::MenuList*> m_commandMenus;
-        std::unordered_map<std::string, UI::Widgets::MenuItem*> m_scriptCommandItems;
-        ShortcutSettingsPanel m_shortcutSettingsPanel;
-        ProjectSettings* m_projectSettingsPanel = nullptr;
-		UI::Widgets::MenuList* m_editMenu = nullptr;
-		UI::Widgets::MenuList* m_windowMenu = nullptr;
-		UI::Widgets::MenuItem* m_newSceneItem = nullptr;
-		UI::Widgets::MenuItem* m_saveSceneItem = nullptr;
-		UI::Widgets::MenuItem* m_saveSceneAsItem = nullptr;
-		UI::Widgets::MenuItem* m_undoItem = nullptr;
-		UI::Widgets::MenuItem* m_redoItem = nullptr;
-		UI::Widgets::MenuItem* m_renderDocCaptureItem = nullptr;
-		UI::Widgets::MenuItem* m_renderDocOpenLatestItem = nullptr;
-		UI::Widgets::MenuList* m_toolsMenu = nullptr;
-		UI::Widgets::MenuItem* m_tracyOpenProfilerItem = nullptr;
-		UI::Widgets::MenuItem* m_tracyOpenCaptureFolderItem = nullptr;
-		UI::Widgets::Text* m_tracyToolStatusText = nullptr;
-		UI::Widgets::Text* m_tracyClientStatusText = nullptr;
-		UI::Widgets::MenuList* m_debuggingMenu = nullptr;
-		UI::Widgets::MenuItem* m_renderDocEnabledItem = nullptr;
-		UI::Widgets::MenuItem* m_renderDocAutoOpenItem = nullptr;
-		UI::Widgets::Text* m_renderDocStatusText = nullptr;
-	};
+    EditorWindowRoot* m_windowRoot = nullptr;
+    std::vector<Maths::Rect> m_popupRects;
+    UI::GenericMenu m_menu;
+    std::shared_ptr<UI::GenericMenu> m_contextMenu;
+    std::function<void()> m_pendingAction;
+    bool m_closeAfterInput = false;
+    PopupPresenter m_popupPresenter;
+};
 }

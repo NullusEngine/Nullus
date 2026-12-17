@@ -30,6 +30,15 @@ If the Console reports an owning-scene or Undo-scope error, save the scene and r
 
 Model import also generates read-only Prefab sub-assets. They can be instantiated but cannot overwrite the source Prefab directly.
 
+## Drag Placement Behavior
+
+Dragging a Prefab from the Asset Browser into the scene or Hierarchy places it as follows:
+
+- **Scene View**: the object follows the pointer as a preview while dragging. On release, the drop point tries collider surfaces first, then the grid plane, and falls back to a field-of-view-scaled distance. In Center pivot mode the object rests on the surface by its geometry; holding Alt adds the Prefab root's local offset; 2D mode keeps the Prefab's Z depth.
+- **Hierarchy**: dropping on the middle of a row creates a child; dropping in the top/bottom edge band (4px) inserts between siblings; dropping on a scene header or empty space creates a root object. While searching, only the row middle accepts drops. Hovering a collapsed row for about 0.7 seconds auto-expands it, and cancelling or leaving the panel restores the pre-drag expansion state.
+- **Ctrl + drag onto an object row**: opens the replace menu (Replace, Replace and Keep Overrides, Reconnect Prefab, Add as Child, Cancel). The items depend on whether the target is an instance root or a plain object; dropping on a non-root instance part is rejected.
+- **Multi-selection and cancel**: multi-selected assets drop one by one in order; pressing Esc cancels the current drag without creating anything.
+
 ## Prefab Stage
 
 Opening a Prefab enters the Prefab Stage: an isolated editing context containing only that hierarchy, in which the scene and the stage each own their own object graph.

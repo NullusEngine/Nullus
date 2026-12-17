@@ -446,12 +446,12 @@ Maths::Matrix4 Maths::Quaternion::ToMatrix4(const Quaternion& p_target)
 
 bool Maths::Quaternion::operator==(const Quaternion& p_otherQuat) const
 {
-    return x == p_otherQuat.x && y == p_otherQuat.x && z == p_otherQuat.z && w == p_otherQuat.w;
+    return x == p_otherQuat.x && y == p_otherQuat.y && z == p_otherQuat.z && w == p_otherQuat.w;
 }
 
 bool Maths::Quaternion::operator!=(const Quaternion& p_otherQuat) const
 {
-    return x != p_otherQuat.x || y != p_otherQuat.x || z != p_otherQuat.z || w != p_otherQuat.w;
+    return x != p_otherQuat.x || y != p_otherQuat.y || z != p_otherQuat.z || w != p_otherQuat.w;
 }
 
 Maths::Quaternion Maths::Quaternion::operator+(const Quaternion& p_otherQuat) const

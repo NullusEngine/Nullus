@@ -13,7 +13,7 @@
 #include "Rendering/Settings/EPixelDataFormat.h"
 #include "Rendering/Settings/EPixelDataType.h"
 #include "RenderDef.h"
-namespace NLS::Render::Data
+namespace NLS::Render
 {
 	/**
 	* Represents the current state of the driver and allow for efficient context switches
@@ -39,18 +39,18 @@ namespace NLS::Render::Data
 				uint8_t stencilFuncMask : 8;
 
 				// B3
-				Settings::EComparaisonAlgorithm stencilFuncOp : 3;
-				Settings::EOperation stencilOpFail : 3;
-				Settings::ECullFace cullFace : 2;
+				EComparaisonAlgorithm stencilFuncOp : 3;
+				EOperation stencilOpFail : 3;
+				ECullFace cullFace : 2;
 
 				// B4
-				Settings::EOperation depthOpFail : 3;
-				Settings::EOperation bothOpFail : 3;
-				Settings::ERasterizationMode rasterizationMode : 2;
+				EOperation depthOpFail : 3;
+				EOperation bothOpFail : 3;
+				ERasterizationMode rasterizationMode : 2;
 
 				// B5
 				uint8_t lineWidthPow2 : 3;
-				Settings::EComparaisonAlgorithm depthFunc : 3;
+				EComparaisonAlgorithm depthFunc : 3;
 				bool depthWriting : 1;
 				bool blending : 1;
 

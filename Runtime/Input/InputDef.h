@@ -8,7 +8,13 @@
 #else
 #define NLS_INPUT_API DLLIMPORT
 #endif
+
 #else
 #define NLS_INPUT_API
 #endif
 #endif
+
+namespace NLS::Input
+{
+NLS_INPUT_API void InitializeReflection();
+}

@@ -5,7 +5,8 @@
 namespace NLS::Dialogs
 {
 OpenFileDialog::OpenFileDialog(std::string const& title, std::string const& default_path, std::vector<std::string> const& filters, bool allow_multiselecte)
-    : op(std::make_unique<pfd::open_file>(title, default_path, filters, allow_multiselecte))
+    : op(std::make_unique<pfd::open_file>(title, default_path, filters,
+        allow_multiselecte ? pfd::opt::multiselect : pfd::opt::none))
 {
 }
 

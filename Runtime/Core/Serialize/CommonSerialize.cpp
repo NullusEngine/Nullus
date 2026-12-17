@@ -3,13 +3,14 @@
 
 namespace NLS
 {
-void CommonValueHandler::SerializeImpl(const meta::Variant& obj, json& j) const
+void CommonValueHandler::SerializeImpl(const meta::Variant& obj, json& j, Core::TransferPurpose purpose) const
 {
     const auto type = obj.GetType();
     if (!type.IsValid())
         return;
 
-    auto serialized = type.SerializeJson(obj, true);
+    const auto filter = purpose == Core::TransferPurpose::GameRelease ? &Core::IncludeInGameRelease : nullptr;
+    auto serialized = type.SerializeJson(obj, true, filter);
     j = json::parse(serialized.dump());
 }
 

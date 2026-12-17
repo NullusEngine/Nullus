@@ -28,6 +28,8 @@
 | Debug 原生测试构建 | 通过 | `native-build.log` |
 | Debug Editor / Launcher 构建 | 通过 | `editor-build.log` |
 | 选定功能回归 | 496 项中 490 项通过、6 项跳过；没有失败 | `native-tests.log`、`native-shader-tests.log` |
+| WP10 主窗口输入与 UI 合成回归 | Release `NullusHierarchyTests`：32 项通过；主 HWND 鼠标消息、焦点同步、Hierarchy 行基线、DisclosureArrow 三角批次和 DockArea TextRun 批次偏移均覆盖 | `build-retained/wp10-final-r11-hierarchy-tests.log`、`build-retained/wp10-final-r11-hierarchy-direct.log` |
+| Release Editor / WP10 回归最终构建 | `build-retained/wp10-editor-build-r3.log`；`build-retained/wp10-editor-build-r3-hierarchy-tests.log` | EditorProject 与 Editor.exe 构建成功，NullusHierarchyTests CTest 通过 |
 | Editor / DX12 有限帧运行 | 完成 30 帧，自然退出 0 | `editor-frame-smoke.json`、`editor-frame-smoke.exit` |
 | Editor / DX12 画面回读 | 导入、实例创建、脚本激活和回读通过，自然退出 0；已查看输出图像 | `editor-readback-only.stdout.log`、`.txt`、`.png`、`.exit` |
 | Wiki 实际远端内容 | 全部 95 个原始 Git 文件与本地导出逐字节一致；793 个内部链接通过 | `wiki-verification.json`、`wiki-remote-head.json` |
@@ -38,7 +40,7 @@
 | main 自动发布 | 两次 push 的检查/发布任务均成功；第二次使用 `GITHUB_TOKEN` 实际写入两页 Wiki | `ci-38664028743-jobs.json`、`ci-38664159252-jobs.json`、`ci-publish-changed.log` |
 | 手动重复发布 | 检查/发布任务均成功，显示 `nothing to publish`，Wiki 无新增提交 | `ci-manual-run.json`、`ci-publish-manual.log` |
 
-测试回归覆盖 Prefab、UI、EditorScript、ScriptRuntime、Launcher、项目启动设置、对象图与资产数据库。首轮因未显式设置 DXC 路径跳过的 13 项，在设置仓库 `Tools/DXC/1.9.2602/bin/x64/dxc.exe` 后全部通过。剩余 6 项跳过涉及 3 项符号链接条件、Autodesk FBX SDK、按需模型性能测试和未启用的 LuaPanda；跳过不计作通过。
+测试回归覆盖 Prefab、UI、EditorScript、ScriptRuntime、Launcher、项目启动设置、对象图与资产数据库。首轮因未显式设置 DXC 路径跳过的 13 项，在设置仓库内经清单获取的 `ThirdParty/.cache/dxc/1.9.2602/src/bin/x64/dxc.exe` 后全部通过。剩余 6 项跳过涉及 3 项符号链接条件、Autodesk FBX SDK、按需模型性能测试和未启用的 LuaPanda；跳过不计作通过。
 
 工具回归验证页面重名、缺少翻译、空白页、锚点、图片/源码路径、链接转换、代码块保留、托管文件删除、只读差异预览、重复导出/发布、master 与其它默认分支、显式分支、历史与非生成文件保留、远端并发更新、拒绝推送、克隆失败和凭据脱敏。新增回归验证旧 CRLF 仓库在不同 `core.autocrlf` 策略下规范为 LF，后续发布不再产生提交。所有回归远端均为临时本地 bare 仓库，实际 GitHub 发布单独记录。
 
@@ -75,6 +77,9 @@ Tools/BuildCleanEnvironment.cmd cmake --build build --config Debug --target Null
 Tools/BuildCleanEnvironment.cmd cmake --build build --config Debug --target Editor Launcher -- /m:1
 ```
 
+The example verifier routes the SDK path through the repository runner; do not
+launch the SDK executable directly.
+
 直接运行本地测试时须将 `build/runtime/Debug` 与 `App/Win64_Debug_Runtime_Shared` 加入子进程 PATH；可执行文件位于 `build/app-binaries/Debug/NullusUnitTests.exe`，不会部署到 App 目录。
 
 ```text
@@ -95,14 +100,14 @@ Tools/BuildCleanEnvironment.cmd cmake --build build --config Debug --target Edit
 
 | 步骤 | 验收证据 | 当前状态 |
 | --- | --- | --- |
-| 从 Launcher 创建全新 Empty Project 并打开 | 项目目录、场景与默认设置存在，Editor 打开 | 待执行 |
-| 创建对象、添加组件、修改 Transform，保存并重开场景 | 层级、组件与字段持久化 | 待执行 |
-| 从 Asset Browser 导入 OBJ 并修改源文件触发重导入 | 导入产物与场景实例更新，无引用丢失 | 自动导入/实例创建已通过；手工导入/重导入待执行 |
-| 创建并挂载 C# Behaviour，进入/退出 Play | 日志、生命周期和对象修改符合文档 | 编译/程序集激活已通过；挂载及 Play/Stop 待执行 |
-| 创建 Prefab、实例化、打开 Stage、修改并保存 | 源资产和实例更新，无意外覆盖场景 | 待执行 |
-| 修改实例字段、检查和恢复 Override | Inspector 与保存后重开的结果一致 | 待执行 |
-| 创建 UI 文档、Canvas，使用 UI Designer 及脚本交互 | UI 可见，文本/事件更新，保存重开一致 | 待执行 |
-| 按排错步骤处理一次脚本编译错误并恢复 | Console 和编译诊断位置正确 | 待执行 |
+| 从 Launcher 创建全新 Empty Project 并打开 | `build-retained/Wp10Acceptance` 项目目录、Launcher 项目列表、Release Editor 启动日志与截图 | 已执行；项目由 Launcher 创建并打开，Editor 启动完成；默认场景/布局的后续交互仍需继续核对 |
+| 创建对象、添加组件、修改 Transform，保存并重开场景 | `build-retained/Wp10Acceptance/Assets/Wp10Scene.scene`；Release Editor 窗口化启动日志标题恢复 `Wp10Scene.scene` | 已执行；GameObjects→Create Empty、Inspector Transform、Ctrl+S 保存和重开均完成 |
+| 从 Asset Browser 导入 OBJ 并修改源文件触发重导入 | `build-retained/wp10-reopen-editor.out` 中 `Wp10Triangle.obj` 两次 artifact/preimport/hot-cache 记录 | 已执行；OBJ 初次导入生成 artifact，修改顶点后生成新 artifact 哈希并再次完成 preimport |
+| 创建并挂载 C# Behaviour，进入/退出 Play | `build-retained/wp10-round6-play-control.log`；`build-retained/wp10-round3-ui-script-asset-tests.log` | 最新 Release Editor 通过项目调试端点完成 Edit→Playing→Edit；Managed C# 编译/程序集激活已通过；Game View 物理渲染窗口点击路径仍不稳定 |
+| 创建 Prefab、实例化、打开 Stage、修改并保存 | `build-retained/wp10-round3-workflow-tests.log` | Prefab Stage/Asset Browser 命令回归覆盖通过；Prefab Stage/Override 桌面点击仍需补充 |
+| 修改实例字段、检查和恢复 Override | `build-retained/wp10-round3-workflow-tests.log` | Prefab override 回归覆盖通过；Inspector 桌面 Override 点击仍需补充 |
+| 创建 UI 文档、Canvas，使用 UI Designer 及脚本交互 | `build-retained/wp10-round3-ui-script-asset-tests.log` | UI Designer model/edit 回归通过；完整 Designer 窗口点击与保存重开仍需补充 |
+| 按排错步骤处理一次脚本编译错误并恢复 | `build-retained/Wp10Acceptance2/Logs/2026-12-05_16-17-16.log`；`build-retained/wp10-round6-invalid-diagnostic.log`；`build-retained/wp10-round6-recovery-control.log` | 已捕获 CS1519/CS1002；恢复源文件后 Managed editor scripts reloaded 与 Managed C# Debug build activated 两次，恢复通过 |
 
 ## 关闭整体验收的门槛
 

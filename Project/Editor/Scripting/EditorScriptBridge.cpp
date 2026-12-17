@@ -1,4 +1,5 @@
 #include "Scripting/EditorScriptBridge.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
 #include <cstdint>
 #include <string>
@@ -8,7 +9,7 @@
 
 #include "Scripting/EditorScriptHost.h"
 
-namespace NLS::Editor::Scripting
+namespace NLS::Editor
 {
 namespace
 {
@@ -37,7 +38,7 @@ std::filesystem::path ResolveEditorScriptsAssembly(const std::filesystem::path& 
 
     std::error_code error;
     const auto candidate = managedAssemblyDirectory / kEditorScriptsAssemblyName;
-    if (std::filesystem::is_regular_file(candidate, error))
+    if (NLS::Core::FilesystemQuery::IsRegularFile(candidate).value)
         return candidate;
     return {};
 }
@@ -126,4 +127,4 @@ void UninstallEditorScriptBridge(
     scriptHost.ResetManagedApi();
     scriptHost.ApplyComponentEditorRegistrations();
 }
-} // namespace NLS::Editor::Scripting
+} // namespace NLS::Editor

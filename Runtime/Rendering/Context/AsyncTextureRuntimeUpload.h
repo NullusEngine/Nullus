@@ -10,12 +10,12 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 class RHITexture;
 }
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
 struct NLS_RENDER_API TextureRuntimeUploadMip
 {
@@ -29,7 +29,7 @@ struct NLS_RENDER_API TextureRuntimeUploadMip
 
 struct NLS_RENDER_API TextureRuntimeUploadRequest
 {
-    RHI::RHITextureDesc desc;
+    RHITextureDesc desc;
     std::vector<TextureRuntimeUploadMip> mips;
     std::string debugName;
 
@@ -46,7 +46,7 @@ struct NLS_RENDER_API TextureRuntimeUploadResult
 {
     bool ready = false;
     bool success = false;
-    std::shared_ptr<RHI::RHITexture> texture;
+    std::shared_ptr<RHITexture> texture;
     std::string diagnostic;
 };
 }

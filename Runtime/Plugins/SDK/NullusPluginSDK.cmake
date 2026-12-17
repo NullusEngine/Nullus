@@ -34,7 +34,12 @@ function(nullus_add_binary_plugin target)
     endif()
     add_library(${target} MODULE ${ARGN})
     target_link_libraries(${target} PRIVATE NullusPluginSDK)
-    set_target_properties(${target} PROPERTIES PREFIX "" C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden)
+    set_target_properties(${target} PROPERTIES PREFIX "" DEBUG_POSTFIX "" C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden)
+    if(APPLE)
+        set_target_properties(${target} PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "@loader_path")
+    elseif(UNIX)
+        set_target_properties(${target} PROPERTIES BUILD_WITH_INSTALL_RPATH ON BUILD_RPATH_USE_ORIGIN ON INSTALL_RPATH "$ORIGIN")
+    endif()
     # Deferred so later target_link_libraries calls cannot accidentally bypass
     # the SDK boundary by bringing a static engine copy into the DLL.
     cmake_language(EVAL CODE "cmake_language(DEFER CALL nullus_validate_binary_plugin ${target})")

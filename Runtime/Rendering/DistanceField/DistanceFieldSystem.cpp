@@ -1,8 +1,12 @@
 #include "Rendering/DistanceField/DistanceFieldSystem.h"
+#include "Core/Filesystem/FileSystemQuery.h"
+#include "Profiling/Profiler.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <future>
@@ -15,12 +19,10 @@
 #include "Rendering/ShaderCompiler/ShaderCompiler.h"
 #include "Core/ResourceManagement/ShaderManager.h"
 
-namespace NLS::Render::DistanceField
+namespace NLS::Render
 {
     namespace
     {
-        using namespace RHI;
-        using namespace Context;
         constexpr uint32_t MeshXY=64,PageXY=64;
         constexpr uint64_t MeshBudget=128ull*1024*1024,PageBudget=128ull*1024*1024,UploadBudget=8ull*1024*1024;
         std::mutex systemsMutex;
@@ -37,6 +39,7 @@ namespace NLS::Render::DistanceField
             Maths::Vector4 worldMinStatic,worldMax;
         };
         static_assert(sizeof(GpuObject)==128);
+        static_assert(sizeof(DistanceFieldDirtyPage)==32);
         struct Constants
         {
             uint32_t objects=0,dirty=0,capacity=0,meshXY=MeshXY;
@@ -49,13 +52,21 @@ namespace NLS::Render::DistanceField
             uint32_t mostlyStaticOnly=0,traceStepsMax=64;
             Maths::Vector4 sceneMin{},sceneMax{};
         };
+        static_assert(sizeof(Constants)==240);
         struct FrameOwner
         {
+            struct CachedBinding
+            {
+                Constants constants;
+                std::shared_ptr<RHIBuffer> pageTable;
+                std::shared_ptr<RHIBindingSet> binding;
+            };
             DistanceFieldFrameInput input;
             std::deque<std::vector<uint8_t>> uploadBytes;
             std::vector<std::shared_ptr<RHIBuffer>> buffers;
             std::vector<std::shared_ptr<RHITexture>> textures;
             std::vector<std::shared_ptr<RHIBindingSet>> bindings;
+            std::vector<CachedBinding> cachedBindings;
         };
         struct TimingReadback
         {
@@ -86,6 +97,112 @@ namespace NLS::Render::DistanceField
             if(bytes && size) { upload.data=bytes; upload.dataSize=size; }
             return device->CreateBuffer(desc,upload);
         }
+        struct WorkingBufferPool
+        {
+            std::vector<std::shared_ptr<RHIBuffer>> buffers;
+            uint64_t retainedBytes=0;
+
+            std::shared_ptr<RHIBuffer> Get(const std::shared_ptr<RHIDevice>& device,const void* data,
+                size_t size,BufferUsageFlags usage,MemoryUsage memory,const char* name)
+            {
+                constexpr size_t maxBuffers=64;
+                constexpr uint64_t maxBytes=32u*1024u*1024u;
+                uint64_t capacity=16;
+                while(capacity<size && capacity<maxBytes) capacity*=2;
+                capacity=(std::max)(capacity,static_cast<uint64_t>(size));
+                for(auto it=buffers.begin();it!=buffers.end();++it)
+                {
+                    const auto& desc=(*it)->GetDesc();
+                    if(it->use_count()!=1 || desc.usage!=usage || desc.memoryUsage!=memory ||
+                        desc.debugName!=name || desc.size<capacity || desc.size>capacity*2) continue;
+                    if(data && size)
+                    {
+                        RHIBufferUploadDesc upload;
+                        upload.data=data; upload.dataSize=size; upload.debugName=name;
+                        if(!(*it)->UpdateData(upload).Succeeded())
+                        {
+                            retainedBytes-=desc.size;
+                            buffers.erase(it);
+                            break;
+                        }
+                    }
+                    return *it;
+                }
+                RHIBufferDesc desc;
+                desc.size=capacity; desc.usage=usage; desc.memoryUsage=memory; desc.debugName=name;
+                RHIBufferUploadDesc upload;
+                if(data && size) { upload.data=data; upload.dataSize=size; }
+                auto created=device->CreateBuffer(desc,upload);
+                if(!created || capacity>maxBytes) return created;
+                for(auto it=buffers.begin();it!=buffers.end() &&
+                    (buffers.size()>=maxBuffers || retainedBytes+capacity>maxBytes);)
+                {
+                    if(it->use_count()==1)
+                    {
+                        retainedBytes-=(*it)->GetDesc().size;
+                        it=buffers.erase(it);
+                    }
+                    else ++it;
+                }
+                if(buffers.size()<maxBuffers && retainedBytes+capacity<=maxBytes)
+                {
+                    retainedBytes+=capacity;
+                    buffers.push_back(created);
+                }
+                // Captured frames, bindings and commands hold strong buffer
+                // owners. Busy entries are never returned or overwritten.
+                return created;
+            }
+        };
+        struct ImmutableBufferCache
+        {
+            std::vector<uint8_t> bytes;
+            size_t allocationSize=0;
+            BufferUsageFlags usage=BufferUsageFlags::None;
+            std::shared_ptr<RHIBuffer> buffer;
+
+            std::shared_ptr<RHIBuffer> Get(const std::shared_ptr<RHIDevice>& device,const void* data,
+                size_t size,BufferUsageFlags requestedUsage,const char* name)
+            {
+                const size_t requestedAllocation=(std::max)(size,size_t(16));
+                const size_t payloadSize=data?size:0;
+                if(buffer && allocationSize==requestedAllocation && usage==requestedUsage &&
+                    bytes.size()==payloadSize && (!payloadSize || std::memcmp(bytes.data(),data,payloadSize)==0))
+                    return buffer;
+                if(buffer && buffer.use_count()==1 && data && size &&
+                    allocationSize==requestedAllocation && usage==requestedUsage)
+                {
+                    const auto* first=static_cast<const uint8_t*>(data);
+                    std::vector<uint8_t> key(first,first+size);
+                    RHIBufferUploadDesc upload;
+                    upload.data=data; upload.dataSize=size; upload.debugName=name;
+                    // Held snapshots take the allocation path below instead.
+                    if(buffer->UpdateData(upload).Succeeded())
+                    {
+                        bytes=std::move(key);
+                        return buffer;
+                    }
+                    // A failed backend write may have changed part of the
+                    // allocation. Do not advertise its previous byte key.
+                    buffer.reset(); bytes.clear(); allocationSize=0;
+                }
+                auto created=Buffer(device,data,size,requestedUsage,MemoryUsage::CPUToGPU,name);
+                if(created)
+                {
+                    std::vector<uint8_t> key;
+                    if(payloadSize)
+                    {
+                        const auto* first=static_cast<const uint8_t*>(data);
+                        key.assign(first,first+payloadSize);
+                    }
+                    // Publish only after allocation and key capture succeed. Old
+                    // frames keep their own buffer; no in-flight data is rewritten.
+                    bytes=std::move(key); allocationSize=requestedAllocation;
+                    usage=requestedUsage; buffer=created;
+                }
+                return created;
+            }
+        };
         TextureVisibilityTransition TextureTransition(const std::shared_ptr<RHITexture>& texture,ResourceState after)
         {
             TextureVisibilityTransition result; result.texture=texture;
@@ -148,6 +265,10 @@ namespace NLS::Render::DistanceField
             std::shared_ptr<RHITexture> debugOutput;
             std::shared_ptr<RHITextureView> debugView;
             uint64_t residency=0;
+            // Cache bare immutable buffers only. FrameOwner keeps viewLifetime
+            // alive, so retaining it here would prevent this view from retiring.
+            ImmutableBufferCache objects,indirection,samplingConstants;
+            WorkingBufferPool workingBuffers;
         };
         std::unordered_map<uint64_t,View> views;
         std::shared_ptr<CounterReadback> readback;
@@ -231,16 +352,16 @@ namespace NLS::Render::DistanceField
         std::shared_ptr<RHIComputePipeline> Pipeline(const std::string& entry)
         {
             if(const auto it=pipelines.find(entry);it!=pipelines.end()) return it->second;
-            auto path=std::filesystem::path(NLS::Core::ResourceManagement::ShaderManager::EngineAssetsRoot())/"Shaders/HLSL/DistanceField.hlsl";
+            auto path=std::filesystem::path(NLS::Core::ShaderManager::EngineAssetsRoot())/"Shaders/HLSL/DistanceField.hlsl";
 #if defined(NLS_DEVELOPMENT_ENGINE_ASSETS_ROOT)
-            if(!std::filesystem::exists(path)) path=std::filesystem::path(NLS_DEVELOPMENT_ENGINE_ASSETS_ROOT)/"Shaders/HLSL/DistanceField.hlsl";
+            if(!NLS::Core::FilesystemQuery::Exists(path).value) path=std::filesystem::path(NLS_DEVELOPMENT_ENGINE_ASSETS_ROOT)/"Shaders/HLSL/DistanceField.hlsl";
 #endif
-            ShaderCompiler::ShaderCompilationInput input; input.assetPath=path.string();
-            input.stage=ShaderCompiler::ShaderStage::Compute;
-            input.options.targetPlatform=ShaderCompiler::ShaderTargetPlatform::DXIL;
+            ShaderCompilationInput input; input.assetPath=path.string();
+            input.stage=ShaderCompilationStage::Compute;
+            input.options.targetPlatform=ShaderTargetPlatform::DXIL;
             input.options.targetProfile="cs_6_0"; input.options.entryPoint=entry;
-            ShaderCompiler::ShaderCompiler compiler; const auto compiled=compiler.Compile(input);
-            if(compiled.status!=ShaderCompiler::ShaderCompilationStatus::Succeeded)
+            ShaderCompiler compiler; const auto compiled=compiler.Compile(input);
+            if(compiled.status!=ShaderCompilationStatus::Succeeded)
             { stats.diagnostic=compiled.diagnostics; return {}; }
             RHIShaderModuleDesc shader; shader.stage=ShaderStage::Compute; shader.targetBackend=NativeBackendType::DX12;
             shader.entryPoint=entry; shader.bytecode=compiled.bytecode;
@@ -384,9 +505,15 @@ namespace NLS::Render::DistanceField
             const std::array<std::shared_ptr<RHIBuffer>,6>& rw,const std::shared_ptr<RHIBuffer>& objects,
             const std::shared_ptr<RHIBuffer>& indirection,const std::shared_ptr<RHIBuffer>& dirty,
             const std::shared_ptr<RHIBuffer>& positions,const std::shared_ptr<RHIBuffer>& results,
-            const std::shared_ptr<RHITextureView>& debug)
+            const std::shared_ptr<RHITextureView>& debug,WorkingBufferPool& pool)
         {
-            auto uniform=Buffer(device,&constants,sizeof(constants),BufferUsageFlags::Uniform,MemoryUsage::CPUToGPU,"DistanceField.Constants");
+            // All resources except the selected page table are fixed during one
+            // BuildFrame. Most kernels also use the same cache-filter constants.
+            for(const auto& cached:owner->cachedBindings)
+                    if(cached.pageTable==rw[0] && std::memcmp(&cached.constants,&constants,sizeof(constants))==0)
+                        return cached.binding;
+            auto uniform=pool.Get(device,&constants,sizeof(constants),BufferUsageFlags::Uniform,
+                MemoryUsage::CPUToGPU,"DistanceField.Constants");
             if(!uniform) return {};
             owner->buffers.push_back(uniform);
             RHIBindingSetDesc desc; desc.layout=bindingLayout;
@@ -406,6 +533,7 @@ namespace NLS::Render::DistanceField
             texture(BindingType::RWTexture,6,pageView); texture(BindingType::RWTexture,7,debug);
             buffer(BindingType::StorageBuffer,8,results,16);
             auto binding=device->CreateBindingSet(desc); if(binding) owner->bindings.push_back(binding);
+            if(binding) owner->cachedBindings.push_back({constants,rw[0],binding});
             return binding;
         }
 
@@ -464,11 +592,13 @@ namespace NLS::Render::DistanceField
 
     DistanceFieldFrameResources DistanceFieldSystem::BuildFrame(DistanceFieldFrameInput input)
     {
+        NLS_PROFILE_NAMED_SCOPE("DistanceFieldSystem::BuildFrame");
         auto& impl=*m_impl; std::lock_guard lock(impl.mutex);
         struct Publish { Impl& impl; ~Publish() { std::atomic_store(&impl.published, std::make_shared<const DistanceFieldStats>(impl.stats)); } } publish{impl};
         const auto begin=std::chrono::steady_clock::now();
         DistanceFieldFrameResources result;
         ++impl.serial; impl.stats.uploadedBytes=0; impl.stats.dirtyPages=0; impl.stats.diagnostic.clear();
+        impl.stats.maintenanceActive=true;
         impl.PollAssets(); impl.EvictUnused();
         impl.PollTimings();
         if(!impl.Initialize()) { result.stats=impl.stats; return result; }
@@ -505,7 +635,9 @@ namespace NLS::Render::DistanceField
         std::vector<UploadTextureRequest> textureUploads;
         auto& remaining=impl.remainingUploadBudget;
         std::unordered_map<std::string,Impl::Asset*> resolvedAssets;
-        for(auto object:frame.objects)
+        const std::span<const DistanceFieldObjectInput> frameObjects=frame.objectSnapshot ?
+            std::span<const DistanceFieldObjectInput>(*frame.objectSnapshot) : std::span<const DistanceFieldObjectInput>(frame.objects);
+        for(auto object:frameObjects)
         {
             if(!object.enabled) continue;
             const float dx=object.localToWorld.data[3]-frame.cameraPosition.x,dy=object.localToWorld.data[7]-frame.cameraPosition.y,dz=object.localToWorld.data[11]-frame.cameraPosition.z;
@@ -560,7 +692,7 @@ namespace NLS::Render::DistanceField
                 sceneMax.array[axis]=(std::max)(sceneMax.array[axis],object.boundsMax.array[axis]+padding);
             }
         }
-        Constants constants; constants.objects=static_cast<uint32_t>(objects.size()); constants.dirty=static_cast<uint32_t>(dirtyPages.size());
+        Constants constants{}; constants.objects=static_cast<uint32_t>(objects.size()); constants.dirty=static_cast<uint32_t>(dirtyPages.size());
         constants.capacity=impl.pageCapacity; constants.probes=static_cast<uint32_t>(frame.probePositions.size());
         constants.width=frame.width; constants.height=frame.height; constants.visualization=static_cast<uint32_t>(frame.debug.visualization);
         constants.channel=static_cast<uint32_t>(frame.debug.channel); constants.slice=frame.debug.slicePosition;
@@ -575,17 +707,28 @@ namespace NLS::Render::DistanceField
         std::copy_n(frame.inverseViewProjection.data,16,constants.inverseViewProjection);
         constants.camera={frame.cameraPosition.x,frame.cameraPosition.y,frame.cameraPosition.z,1};
         const auto immutable=[&](const void* bytes,size_t count,const char* name)
-        { auto b=Buffer(impl.device,bytes,count,BufferUsageFlags::ShaderRead,MemoryUsage::CPUToGPU,name); owner->buffers.push_back(b); return b; };
+        { auto b=view.workingBuffers.Get(impl.device,bytes,count,BufferUsageFlags::ShaderRead,MemoryUsage::CPUToGPU,name); owner->buffers.push_back(b); return b; };
         const auto writable=[&](size_t count,const char* name,BufferUsageFlags extra=BufferUsageFlags::None)
-        { auto b=Buffer(impl.device,nullptr,count,BufferUsageFlags::Storage|BufferUsageFlags::ShaderRead|extra,MemoryUsage::GPUOnly,name); owner->buffers.push_back(b); return b; };
-        const auto objectBuffer=immutable(objects.empty()?nullptr:objects.data(),(std::max)(objects.size()*sizeof(GpuObject),sizeof(GpuObject)),"DistanceField.Objects");
-        const auto indirectBuffer=immutable(indirection.data(),indirection.size()*4,"DistanceField.MeshIndirection");
-        const auto dirtyBuffer=immutable(dirtyPages.empty()?nullptr:dirtyPages.data(),(std::max)(dirtyPages.size()*sizeof(DistanceFieldDirtyPage),sizeof(DistanceFieldDirtyPage)),"DistanceField.DirtyPages");
-        const auto positions=immutable(frame.probePositions.data(),frame.probePositions.size()*16,"DistanceField.ProbePositions");
-        const auto probes=writable((std::max)(frame.probePositions.size(),size_t(1))*16,"DistanceField.ProbeResults",BufferUsageFlags::CopySrc);
-        const auto candidates=writable((std::max)(dirtyPages.size(),size_t(1))*66*4,"DistanceField.Candidates");
-        const auto work=writable((std::max)(dirtyPages.size(),size_t(1))*4,"DistanceField.ComposeWork");
-        const auto args=writable(16,"DistanceField.DispatchArguments",BufferUsageFlags::Indirect);
+        { auto b=view.workingBuffers.Get(impl.device,nullptr,count,BufferUsageFlags::Storage|BufferUsageFlags::ShaderRead|extra,MemoryUsage::GPUOnly,name); owner->buffers.push_back(b); return b; };
+        const auto objectBuffer=view.objects.Get(impl.device,objects.empty()?nullptr:objects.data(),
+            (std::max)(objects.size()*sizeof(GpuObject),sizeof(GpuObject)),BufferUsageFlags::ShaderRead,"DistanceField.Objects");
+        const auto indirectBuffer=view.indirection.Get(impl.device,indirection.data(),indirection.size()*4,
+            BufferUsageFlags::ShaderRead,"DistanceField.MeshIndirection");
+        owner->buffers.push_back(objectBuffer); owner->buffers.push_back(indirectBuffer);
+        std::shared_ptr<RHIBuffer> dirtyBuffer,positions,probes,candidates,work,args;
+        const bool needsPass=releasingView || !textureUploads.empty() || !dirtyPages.empty() || constants.probes ||
+            (frame.debug.visualization!=DistanceFieldVisualization::Off && frame.width && frame.height);
+        if(needsPass)
+        {
+            // Every compute kernel shares the complete binding layout. Allocate
+            // all scratch slots when a pass exists, and none for sampling alone.
+            dirtyBuffer=immutable(dirtyPages.empty()?nullptr:dirtyPages.data(),(std::max)(dirtyPages.size()*sizeof(DistanceFieldDirtyPage),sizeof(DistanceFieldDirtyPage)),"DistanceField.DirtyPages");
+            positions=immutable(frame.probePositions.data(),frame.probePositions.size()*16,"DistanceField.ProbePositions");
+            probes=writable((std::max)(frame.probePositions.size(),size_t(1))*16,"DistanceField.ProbeResults",BufferUsageFlags::CopySrc);
+            candidates=writable((std::max)(dirtyPages.size(),size_t(1))*66*4,"DistanceField.Candidates");
+            work=writable((std::max)(dirtyPages.size(),size_t(1))*4,"DistanceField.ComposeWork");
+            args=writable(16,"DistanceField.DispatchArguments",BufferUsageFlags::Indirect);
+        }
         std::array<std::shared_ptr<RHIBuffer>,6> rw{view.table,impl.freePages,impl.poolCounters,candidates,work,args};
         if(std::any_of(owner->buffers.begin(),owner->buffers.end(),[](const auto& b){return !b;}))
         { impl.stats.diagnostic="Distance field frame buffer allocation failed"; result.stats=impl.stats; return result; }
@@ -593,7 +736,8 @@ namespace NLS::Render::DistanceField
         {
             auto pipeline=impl.Pipeline(entry); if(!pipeline) return nullptr;
             Constants local=constants; local.cache=cache;
-            auto bindings=impl.Bind(local,owner,rw,objectBuffer,indirectBuffer,dirtyBuffer,positions,probes,view.debugView);
+            auto bindings=impl.Bind(local,owner,rw,objectBuffer,indirectBuffer,dirtyBuffer,positions,probes,view.debugView,
+                view.workingBuffers);
             if(!bindings) { impl.stats.diagnostic="Distance field binding allocation failed"; return nullptr; }
             RenderPassCommandInput p; p.kind=RenderPassCommandKind::Compute; p.queueType=QueueType::Graphics;
             p.queueDependencyPolicy=QueueDependencyPolicy::Previous; p.debugName=std::string("DistanceField.")+entry;
@@ -702,7 +846,8 @@ namespace NLS::Render::DistanceField
         impl.stats.updateCpuMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
         auto sampling=std::make_shared<DistanceFieldGpuResources>();
         sampling->objects=objectBuffer; sampling->meshIndirection=indirectBuffer; sampling->pageTable=view.table;
-        sampling->samplingConstants=Buffer(impl.device,&constants,sizeof(constants),BufferUsageFlags::Uniform,MemoryUsage::CPUToGPU,"DistanceField.SamplingConstants");
+        sampling->samplingConstants=view.samplingConstants.Get(impl.device,&constants,sizeof(constants),
+            BufferUsageFlags::Uniform,"DistanceField.SamplingConstants");
         sampling->meshAtlas=impl.meshView; sampling->globalAtlas=impl.pageView; sampling->sampler=impl.sampler;
         sampling->objectCount=constants.objects; sampling->revision=impl.residencyRevision;
         sampling->lifetime=owner; result.gpuResources=std::move(sampling);

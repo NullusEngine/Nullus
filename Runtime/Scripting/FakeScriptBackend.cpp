@@ -49,7 +49,7 @@ ScriptStatus FakeScriptBackend::LoadScript(const ScriptAsset& asset)
     return ScriptStatus::Ok();
 }
 
-ScriptStatus FakeScriptBackend::UnloadScript(const NLS::Core::Assets::AssetId& assetId)
+ScriptStatus FakeScriptBackend::UnloadScript(const NLS::Core::AssetId& assetId)
 {
     m_scripts.erase(assetId);
     return ScriptStatus::Ok();
@@ -155,7 +155,7 @@ void FakeScriptBackend::ReleaseEventSubscription(const ScriptEventSubscriptionHa
     m_eventSubscriptions.erase(subscription);
 }
 
-ScriptStatus FakeScriptBackend::Reload(const NLS::Core::Assets::AssetId& assetId, const ScriptApiDatabase& api)
+ScriptStatus FakeScriptBackend::Reload(const NLS::Core::AssetId& assetId, const ScriptApiDatabase& api)
 {
     if (!m_initialized)
         return ScriptStatus::Error(ScriptStatusCode::BackendClosed, "Fake backend is not initialized.");

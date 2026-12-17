@@ -4,7 +4,7 @@
 #include <string_view>
 #include <vector>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 struct SpriteSortingLayer { std::string id, name; };
 struct NLS_CORE_API SpriteSortingLayers

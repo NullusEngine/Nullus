@@ -7,8 +7,7 @@ using System.Text;
 namespace Nullus.Editor;
 
 // the established editor baseline-compatible values. Keep the numeric values in sync with the
-// native Editor/Serialization core; extensions use the exact type/numeric
-// metadata instead of adding entries to this enum.
+// native Editor/Serialization core.
 public enum SerializedPropertyType
 {
     Generic = -1,
@@ -35,7 +34,14 @@ public enum SerializedPropertyType
     Vector2Int = 20,
     Vector3Int = 21,
     RectInt = 22,
-    BoundsInt = 23
+    BoundsInt = 23,
+    ManagedReference = 24,
+    Hash128 = 25,
+    RenderingLayerMask = 26,
+    EntityId = 27,
+    GUID = 28,
+    LoadableObjectId = 29,
+    LoadableSceneId = 30
 }
 
 public enum SerializedNumericType
@@ -1658,6 +1664,42 @@ public sealed class SerializedProperty : IDisposable, IEnumerable
         set => SetResult(_owner.Api.SetPropertyUnsignedLong?.Invoke(_nativeHandle, _propertyPath, value));
     }
 
+    public string Hash128Value
+    {
+        get => StringValue;
+        set => StringValue = value;
+    }
+
+    public string GuidValue
+    {
+        get => StringValue;
+        set => StringValue = value;
+    }
+
+    public string EntityIdValue
+    {
+        get => StringValue;
+        set => StringValue = value;
+    }
+
+    public uint RenderingLayerMaskValue
+    {
+        get => checked((uint)UnsignedLongValue);
+        set => UnsignedLongValue = value;
+    }
+
+    public string LoadableObjectIdValue
+    {
+        get => StringValue;
+        set => StringValue = value;
+    }
+
+    public string LoadableSceneIdValue
+    {
+        get => StringValue;
+        set => StringValue = value;
+    }
+
     public double DoubleValue
     {
         get
@@ -2057,6 +2099,12 @@ public sealed class SerializedProperty : IDisposable, IEnumerable
         set => UnsignedLongValue = value;
     }
     public ulong ulongValue { get => UnsignedLongValue; set => UnsignedLongValue = value; }
+    public string hash128Value { get => Hash128Value; set => Hash128Value = value; }
+    public string guidValue { get => GuidValue; set => GuidValue = value; }
+    public string entityIdValue { get => EntityIdValue; set => EntityIdValue = value; }
+    public uint renderingLayerMaskValue { get => RenderingLayerMaskValue; set => RenderingLayerMaskValue = value; }
+    public string loadableObjectIdValue { get => LoadableObjectIdValue; set => LoadableObjectIdValue = value; }
+    public string loadableSceneIdValue { get => LoadableSceneIdValue; set => LoadableSceneIdValue = value; }
     public long longValue { get => LongValue; set => LongValue = value; }
     public float floatValue
     {

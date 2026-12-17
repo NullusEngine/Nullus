@@ -11,7 +11,7 @@
 #include "Rendering/Resources/UniformType.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 using MaterialParameterId = uint64_t;
 using MaterialParameterValue = std::variant<std::monostate, bool, int32_t, float, std::array<float, 4>, std::string, std::array<float,16>>;

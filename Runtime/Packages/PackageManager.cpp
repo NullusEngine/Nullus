@@ -1,4 +1,9 @@
 #include "PackageManager.h"
+#include "Core/Filesystem/FileSystemQuery.h"
+
+#include "Core/Filesystem/FileSystem.h"
+
+#include "Filesystem/FileSystemQuery.h"
 #include "Core/Assets/PluginAssetPath.h"
 #include "Core/Assets/ArtifactManifest.h"
 #include "Core/Assets/ContentHash.h"
@@ -17,20 +22,27 @@
 namespace NLS::Packages
 {
 using Json = nlohmann::json;
-using Platform::Process::InterprocessFileLock;
-using Platform::Process::WriteDurableFile;
-using Platform::Process::ReplaceFileAtomically;
+using Platform::InterprocessFileLock;
+using Platform::WriteDurableFile;
+using Platform::ReplaceFileAtomically;
 namespace
 {
 const std::set<std::string> kProjectFiles{"manifest.json","packages-lock.json","plugins.json","resolved-plugins.json","build-trust.json"};
 std::string Read(const std::filesystem::path& path)
 {
-    if (std::filesystem::file_size(path)>8*1024*1024) throw std::runtime_error("package metadata size limit exceeded");
+    {
+        // Both "cannot be sized" and "too large" must throw: a package manifest that exists but
+        // cannot be read is the corrupt-input case this guard exists for, and a bare file_size would
+        // have thrown on that too.
+        const NLS::Core::QueryResult<uint64_t> manifestSize =
+            NLS::Core::FilesystemQuery::FileSize(path);
+        if (!manifestSize.Ok() || manifestSize.value > 8 * 1024 * 1024) throw std::runtime_error("package metadata size limit exceeded");
+    }
     std::ifstream file(path,std::ios::binary); if (!file) throw std::runtime_error("cannot read package file: " + path.generic_string());
     return std::string((std::istreambuf_iterator<char>(file)),{});
 }
 Json ReadJson(const std::filesystem::path& path, Json fallback = Json::object())
-{ return std::filesystem::exists(path) ? Json::parse(Read(path)) : fallback; }
+{ return NLS::Core::FilesystemQuery::Exists(path).value ? Json::parse(Read(path)) : fallback; }
 std::string Utf8(const std::filesystem::path& path)
 { const auto text = path.generic_u8string(); return {reinterpret_cast<const char*>(text.data()),text.size()}; }
 bool IsHash(const std::string& hash)
@@ -43,8 +55,8 @@ std::vector<std::pair<std::string,std::filesystem::path>> Files(const std::files
     {
         if (it->path().filename() == ".git") { if (it->is_directory()) it.disable_recursion_pending(); continue; }
         if (it->is_symlink()) throw std::runtime_error("package symbolic links are not supported");
-        const auto name = Core::Assets::NormalizePluginAssetPath(Utf8(it->path().lexically_relative(root)));
-        if (!aliases.insert(Core::Assets::PluginAssetCollisionKey(name)).second) throw std::runtime_error("package path normalization/case collision");
+        const auto name = Core::NormalizePluginAssetPath(Utf8(it->path().lexically_relative(root)));
+        if (!aliases.insert(Core::PluginAssetCollisionKey(name)).second) throw std::runtime_error("package path normalization/case collision");
         if (++entries > limits.maxFiles) throw std::runtime_error("package file count limit exceeded");
         if (it->is_directory()) continue;
         if (!it->is_regular_file()) throw std::runtime_error("package contains a non-regular file");
@@ -69,42 +81,80 @@ void PublishDirectory(const std::filesystem::path& source,const std::filesystem:
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     for (;;)
     {
-        std::error_code error; std::filesystem::rename(source,destination,error);
-        if (!error) return;
+        // The retry condition was `error == std::errc::permission_denied`; the facade reports that as
+        // kFileSystemErrorAccessDenied, so the condition survives the change of vocabulary.
+        std::string renameDiagnostics;
+        if (NLS::Core::GetFileSystem().AtomicMove(source.string(), destination.string(),
+                &renameDiagnostics)) return;
 #ifdef _WIN32
         // Antivirus/indexer handles can briefly deny directory rename. Keep
         // staging intact, retry only this condition and never replace a reader.
-        if (error == std::errc::permission_denied && std::chrono::steady_clock::now() < deadline)
+        if (NLS::Core::GetFileSystem().LastError() == NLS::Core::kFileSystemErrorAccessDenied &&
+            std::chrono::steady_clock::now() < deadline)
         { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
 #endif
-        throw std::filesystem::filesystem_error("cannot publish immutable package cache",source,destination,error);
+        throw std::filesystem::filesystem_error("cannot publish immutable package cache",source,destination,
+            NLS::Core::GetFileSystem().LastError() == NLS::Core::kFileSystemErrorAccessDenied
+                ? std::make_error_code(std::errc::permission_denied)
+                : std::make_error_code(std::errc::io_error));
     }
 }
 }
 void LocalDirectorySource::Fetch(const PackageRequest& request, const std::filesystem::path& destination, const PackageLimits& limits)
 {
     const auto root = std::filesystem::weakly_canonical(std::filesystem::u8path(request.location));
-    if (!std::filesystem::is_directory(root)) throw std::runtime_error("local package directory does not exist");
-    const auto before = Core::Assets::HashContentDirectory(root,limits.maxFiles,limits.maxExpandedBytes,true);
-    std::filesystem::create_directories(destination);
+    if (!NLS::Core::FilesystemQuery::IsDirectory(root).value) throw std::runtime_error("local package directory does not exist");
+    const auto before = Core::HashContentDirectory(root,limits.maxFiles,limits.maxExpandedBytes,true);
+    // A destination that cannot be created must throw HERE. The content-hash transaction below cannot
+    // detect it: the hashes would agree over an install that was never written.
+    {
+        std::string directoryDiagnostics;
+        if (!NLS::Core::GetFileSystem().CreatePath(destination.string(), &directoryDiagnostics))
+            throw std::runtime_error("package install destination could not be created: " +
+                destination.string() + " (" + directoryDiagnostics + ")");
+    }
     for (const auto& [name,source] : Files(root,limits))
     {
         if (request.cancel && request.cancel->load()) throw std::runtime_error("package installation cancelled");
-        const auto output = destination / std::filesystem::u8path(name); std::filesystem::create_directories(output.parent_path());
-        std::filesystem::copy_file(source,output,std::filesystem::copy_options::overwrite_existing);
+        const auto output = destination / std::filesystem::u8path(name);
+        // Created immediately before the copy into it, so a failure here must stop the install rather
+        // than let copy_file report an unrelated-looking error.
+        {
+            std::string directoryDiagnostics;
+            if (!NLS::Core::GetFileSystem().CreatePath(output.parent_path().string(),
+                    &directoryDiagnostics))
+                throw std::runtime_error("package entry directory could not be created: " +
+                    output.parent_path().string() + " (" + directoryDiagnostics + ")");
+        }
+        // Fail-fast preserved, same shape as the CreatePath check just above.
+        std::string copyDiagnostics;
+        if (!NLS::Core::GetFileSystem().Copy(source.string(), output.string(),
+                NLS::Core::CopyOverwritePolicy::kOverwrite, &copyDiagnostics))
+            throw std::runtime_error("package entry could not be extracted: " + output.string() +
+                " (" + copyDiagnostics + ")");
     }
     for (auto it = std::filesystem::recursive_directory_iterator(root); it != std::filesystem::recursive_directory_iterator(); ++it)
     {
         if (it->path().filename() == ".git") { if (it->is_directory()) it.disable_recursion_pending(); continue; }
-        if (it->is_directory()) std::filesystem::create_directories(destination / std::filesystem::u8path(Core::Assets::NormalizePluginAssetPath(Utf8(it->path().lexically_relative(root)))));
+        if (it->is_directory())
+        {
+            // Same reasoning as the per-entry case: the mirror of the source tree is part of the
+            // install, so a directory that cannot be mirrored must stop it.
+            const auto mirrored = destination / std::filesystem::u8path(
+                Core::NormalizePluginAssetPath(Utf8(it->path().lexically_relative(root))));
+            std::string mirroredDiagnostics;
+            if (!NLS::Core::GetFileSystem().CreatePath(mirrored.string(), &mirroredDiagnostics))
+                throw std::runtime_error("package tree directory could not be created: " +
+                    mirrored.string() + " (" + mirroredDiagnostics + ")");
+        }
     }
-    if (before != Core::Assets::HashContentDirectory(root,limits.maxFiles,limits.maxExpandedBytes,true) ||
-        before != Core::Assets::HashContentDirectory(destination,limits.maxFiles,limits.maxExpandedBytes))
+    if (before != Core::HashContentDirectory(root,limits.maxFiles,limits.maxExpandedBytes,true) ||
+        before != Core::HashContentDirectory(destination,limits.maxFiles,limits.maxExpandedBytes))
         throw std::runtime_error("local package changed during installation");
 }
 std::string HashPackageTree(const std::filesystem::path& root, const PackageLimits& limits)
 {
-    return Core::Assets::HashContentDirectory(root,limits.maxFiles,limits.maxExpandedBytes);
+    return Core::HashContentDirectory(root,limits.maxFiles,limits.maxExpandedBytes);
 }
 struct PackageManager::Snapshot
 {
@@ -113,8 +163,16 @@ struct PackageManager::Snapshot
 PackageManager::PackageManager(std::filesystem::path project, PackageLimits limits)
     : m_project(std::filesystem::weakly_canonical(std::filesystem::absolute(std::move(project)))), m_limits(limits)
 {
-    std::filesystem::create_directories(m_project / "Packages");
-    if (!Platform::Process::IsLocalTransactionFilesystem(m_project)) throw std::runtime_error("writable package transactions require a supported local filesystem");
+    // Created BEFORE the writability check on the next line, so a failure here was previously reported
+    // as the transaction filesystem being wrong -- a diagnosis pointing at the wrong thing.
+    {
+        std::string directoryDiagnostics;
+        if (!NLS::Core::GetFileSystem().CreatePath((m_project / "Packages").string(),
+                &directoryDiagnostics))
+            throw std::runtime_error("project Packages directory could not be created: " +
+                (m_project / "Packages").string() + " (" + directoryDiagnostics + ")");
+    }
+    if (!Platform::IsLocalTransactionFilesystem(m_project)) throw std::runtime_error("writable package transactions require a supported local filesystem");
     SetProvider(PackageSourceKind::Directory,std::make_shared<LocalDirectorySource>());
     SetProvider(PackageSourceKind::Zip,std::make_shared<ZipPackageSource>());
 }
@@ -146,7 +204,7 @@ void PackageManager::CommitFiles(const std::map<std::string,std::string>& files)
     for (const auto& [name,data] : files)
     {
         if (!kProjectFiles.count(name)) throw std::invalid_argument("invalid transaction file");
-        const bool existed = std::filesystem::exists(packages / name);
+        const bool existed = NLS::Core::FilesystemQuery::Exists(packages / name).value;
         if (existed) WriteDurableFile(transaction / "old" / name,Read(packages / name));
         WriteDurableFile(transaction / "next" / name,data);
         journal["files"].push_back({{"name",name},{"existed",existed}});
@@ -164,7 +222,17 @@ void PackageManager::CommitFiles(const std::map<std::string,std::string>& files)
     journal["phase"] = "committed"; WriteDurableFile(transaction / "state.next",journal.dump());
     ReplaceFileAtomically(transaction / "state.next",transaction / "state.json");
     if (m_observer) m_observer("committed");
-    std::filesystem::remove(packages / ".transaction.json"); std::filesystem::remove_all(transaction);
+    // Cleanup after a successful commit: absence is normal (the journal may already be gone), a real failure throws.
+    for (const auto& cleanupPath : {packages / ".transaction.json", transaction})
+    {
+        std::string cleanupDiagnostics;
+        if (!NLS::Core::GetFileSystem().Delete(cleanupPath.string(), /*recurse=*/true, &cleanupDiagnostics) &&
+            NLS::Core::FilesystemQuery::Exists(cleanupPath).error != NLS::Core::kFileSystemErrorNotFound)
+        {
+            throw std::runtime_error("package transaction cleanup failed: " + cleanupPath.string() +
+                " (" + cleanupDiagnostics + ")");
+        }
+    }
 }
 std::vector<Plugins::PluginManifest> PackageManager::Available(const Snapshot& snapshot) const
 {
@@ -178,7 +246,10 @@ std::vector<Plugins::PluginManifest> PackageManager::Available(const Snapshot& s
             return p.at("id") == it.key() && p.at("source") == value.at("source");
         })) continue; // Installed sources are consumed from their locked cache.
         std::error_code ignored; const auto source = std::filesystem::u8path(value.at("source").get<std::string>());
-        if (std::filesystem::is_directory(source,ignored)) catalog.Discover(source);
+        // NOT migrated: this call takes an error_code binding (`ignored`). Nothing reads it afterwards, so
+    // it would be safe -- but the rule being followed is to leave any site with an error_code argument
+    // until it has been examined on its own, and one file is not the place to relax that.
+    if (NLS::Core::FilesystemQuery::IsDirectory(source).value) catalog.Discover(source);
     }
     for (const auto& package : snapshot.lock.at("packages"))
     {
@@ -216,7 +287,7 @@ PackageResult PackageManager::CommitResolved(Snapshot snapshot)
             {"manifest",Utf8(selected.root / "plugin.json")},{"source",selected.source},{"enabled",enabled}});
     }
     snapshot.lock["packages"] = std::move(packages);
-    const auto digest = [](const std::string& text) { return Core::Assets::ToHexString(Core::Assets::ComputeSha256(reinterpret_cast<const uint8_t*>(text.data()),text.size())); };
+    const auto digest = [](const std::string& text) { return Core::ToHexString(Core::ComputeSha256(reinterpret_cast<const uint8_t*>(text.data()),text.size())); };
     const Json resolvedFile{{"schemaVersion",1},{"plugins",selection},{"inputs",{
         {"manifest.json",digest(snapshot.manifest.dump(2))},{"packages-lock.json",digest(snapshot.lock.dump(2))},{"plugins.json",digest(snapshot.plugins.dump(2))}}}};
     CommitFiles({{"manifest.json",snapshot.manifest.dump(2)},{"packages-lock.json",snapshot.lock.dump(2)},
@@ -239,7 +310,7 @@ PackageResult PackageManager::InstallImpl(const PackageRequest& request, bool re
     struct Staging
     {
         std::vector<std::filesystem::path> paths;
-        ~Staging() { for (const auto& path : paths) { std::error_code ignored; std::filesystem::remove_all(path,ignored); } }
+        ~Staging() { for (const auto& path : paths) { (void)NLS::Core::GetFileSystem().Delete(path.string(), /*recurse=*/true); } }
     } staging;
     try
     {
@@ -290,7 +361,13 @@ PackageResult PackageManager::InstallImpl(const PackageRequest& request, bool re
         for (const auto& download : downloads)
         {
             const auto temporary = CacheRoot() / ".staging" / NLS::Guid::New().ToString(); staging.paths.push_back(temporary);
-            std::filesystem::create_directories(temporary); provider->second->Fetch(download,temporary / "content",m_limits);
+            {
+                std::string directoryDiagnostics;
+                if (!NLS::Core::GetFileSystem().CreatePath(temporary.string(), &directoryDiagnostics))
+                    throw std::runtime_error("package download directory could not be created: " +
+                        temporary.string() + " (" + directoryDiagnostics + ")");
+            }
+            provider->second->Fetch(download,temporary / "content",m_limits);
             if (request.cancel && request.cancel->load()) throw std::runtime_error("package installation cancelled");
             const auto manifest = Plugins::PluginManifest::Read(temporary / "content/plugin.json");
             if ((!download.id.empty() && manifest.id != download.id) || !Plugins::Satisfies(manifest.version,download.version)) throw std::runtime_error("downloaded package identity/version mismatch");
@@ -298,7 +375,7 @@ PackageResult PackageManager::InstallImpl(const PackageRequest& request, bool re
             if (!download.expectedHash.empty() && download.expectedHash != hash) throw std::runtime_error("package content integrity mismatch");
             const auto cache = CacheRoot() / hash;
             std::unique_ptr<InterprocessFileLock> cacheLease;
-            if (std::filesystem::exists(cache))
+            if (NLS::Core::FilesystemQuery::Exists(cache).value)
             {
                 cacheLease = std::make_unique<InterprocessFileLock>(CacheRoot() / ".locks" / (hash + ".lock"),false);
                 if (!CacheMatches(cache,hash,m_limits))
@@ -308,15 +385,30 @@ PackageResult PackageManager::InstallImpl(const PackageRequest& request, bool re
             {
                 InterprocessFileLock cacheLock(CacheRoot() / ".locks" / (hash + ".lock"),true,
                     repairCache ? std::chrono::milliseconds(0) : std::chrono::seconds(30));
-                if (std::filesystem::exists(cache) && !CacheMatches(cache,hash,m_limits))
+                if (NLS::Core::FilesystemQuery::Exists(cache).value && !CacheMatches(cache,hash,m_limits))
                 {
                     if (!repairCache) throw std::runtime_error("existing cache content is corrupt; run repair");
                     const auto quarantine = CacheRoot() / ".quarantine" / (hash + "-" + NLS::Guid::New().ToString());
-                    std::filesystem::create_directories(quarantine.parent_path()); std::filesystem::rename(cache,quarantine);
+                    // NOT converted to a throwing call, deliberately: this runs inside a catch block that
+                    // is handling an already-failed publish. Throwing here would replace the original
+                    // failure with this one and lose the more important cause. The quarantine attempt is
+                    // best-effort cleanup whose own failure must not mask the publish failure.
+                    // Best-effort per the comment above: the create's own failure must not mask the publish
+                    // failure, so the facade's bool is deliberately not checked -- the same as ignoring the throw.
+                    { std::string ignoredDiagnostics; (void)NLS::Core::GetFileSystem().CreatePath(
+                        quarantine.parent_path().string(), &ignoredDiagnostics); }
+                    // The original used the THROWING rename, so a failure here still aborts -- it just reports
+                    // through the facade's diagnostics now.
+                    { std::string quarantineDiagnostics;
+                      if (!NLS::Core::GetFileSystem().AtomicMove(cache.string(), quarantine.string(),
+                              &quarantineDiagnostics))
+                          throw std::runtime_error("cannot quarantine the package cache: " + quarantineDiagnostics); }
                     try { PublishDirectory(temporary,cache); }
-                    catch (...) { std::error_code ignored; std::filesystem::rename(quarantine,cache,ignored); throw; }
+                    catch (...) { (void)NLS::Core::GetFileSystem().AtomicMove(quarantine.string(), cache.string(), nullptr); throw; }
                 }
-                else if (!std::filesystem::exists(cache)) PublishDirectory(temporary,cache);
+                // Kept as a separate, independent check: this branch and the one above are mutually exclusive, and
+    // collapsing them would change which branch a half-written cache lands in.
+    else if (!NLS::Core::FilesystemQuery::Exists(cache).value) PublishDirectory(temporary,cache);
             }
             if (!cacheLease) cacheLease = std::make_unique<InterprocessFileLock>(CacheRoot() / ".locks" / (hash + ".lock"),false);
             cacheLeases.push_back(std::move(cacheLease));

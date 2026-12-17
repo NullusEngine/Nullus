@@ -9,7 +9,7 @@
 #include <utility>
 #include <ServiceLocator.h>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 struct EditorTaskProgressState
 {

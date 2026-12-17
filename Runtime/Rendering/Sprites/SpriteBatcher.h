@@ -4,22 +4,49 @@
 #include <cmath>
 #include <cstdint>
 #include <span>
+#include <memory>
 #include <vector>
 
-namespace NLS::Render::Sprites
+namespace NLS::Render
 {
-struct SpriteSortKey
+struct SpriteSortNode
 {
     int32_t layer = 0, order = 0;
     float depth = 0;
     uint64_t stableId = 0;
 };
-inline bool SpriteSortLess(const SpriteSortKey& a, const SpriteSortKey& b)
+struct SpriteSortKey : SpriteSortNode
+{
+    // Hierarchical members are immutable values; no scene pointer crosses the
+    // rendering boundary. Ungrouped keys keep the original four-field order.
+    std::shared_ptr<const std::vector<SpriteSortNode>> members;
+    SpriteSortKey()=default;
+    SpriteSortKey(int32_t layer,int32_t order,float depth,uint64_t id)
+        :SpriteSortNode{layer,order,depth,id} {}
+};
+inline bool SpriteSortNodeLess(const SpriteSortNode& a, const SpriteSortNode& b)
 {
     if (a.layer != b.layer) return a.layer < b.layer;
     if (a.order != b.order) return a.order < b.order;
     if (a.depth != b.depth) return a.depth > b.depth;
     return a.stableId < b.stableId;
+}
+inline bool SpriteSortLess(const SpriteSortKey& a,const SpriteSortKey& b)
+{
+    if(SpriteSortNodeLess(a,b))return true;
+    if(SpriteSortNodeLess(b,a))return false;
+    const auto sizeA=a.members?a.members->size():0,sizeB=b.members?b.members->size():0;
+    for(size_t i=0;i<(std::min)(sizeA,sizeB);++i)
+    {
+        if(SpriteSortNodeLess((*a.members)[i],(*b.members)[i]))return true;
+        if(SpriteSortNodeLess((*b.members)[i],(*a.members)[i]))return false;
+    }
+    return sizeA<sizeB;
+}
+inline bool SpriteSortKeyValid(const SpriteSortKey& key)
+{
+    if(!std::isfinite(key.depth))return false;
+    return !key.members||std::all_of(key.members->begin(),key.members->end(),[](const auto& value){return std::isfinite(value.depth);});
 }
 struct SpriteBatchKey
 {
@@ -55,7 +82,7 @@ inline SpriteBatchResult BuildSpriteBatches(std::span<const SpriteBatchItem> sou
     result.submitted = uint32_t(source.size());
     for (const auto& item : source)
     {
-        if (!item.visible || !std::isfinite(item.sorting.depth)) { ++result.culled; continue; }
+        if (!item.visible || !SpriteSortKeyValid(item.sorting)) { ++result.culled; continue; }
         result.sorted.push_back(item);
     }
     std::stable_sort(result.sorted.begin(), result.sorted.end(), [](const auto& a, const auto& b)
@@ -63,7 +90,7 @@ inline SpriteBatchResult BuildSpriteBatches(std::span<const SpriteBatchItem> sou
         return SpriteSortLess(a.sorting, b.sorting);
     });
     std::vector<SpriteSortKey> barriers;
-    for (const auto& key : externalDraws) if (std::isfinite(key.depth)) barriers.push_back(key);
+    for (const auto& key : externalDraws) if (SpriteSortKeyValid(key)) barriers.push_back(key);
     std::stable_sort(barriers.begin(), barriers.end(), SpriteSortLess);
     size_t barrier = 0;
     for (uint32_t index = 0; index < result.sorted.size(); ++index)

@@ -15,12 +15,12 @@
 #include "Rendering/Context/RenderCommandPipe.h"
 #include "TaskGraph/TaskGraphSystem.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     namespace
     {
-        using NLS::Base::TaskGraph::NamedThread;
-        using NLS::Base::TaskGraph::TaskGraph;
+        using NLS::Base::NamedThread;
+        using NLS::Base::TaskGraph;
 
         ///////////////////////////////////////////////////////////////////////
         // Thread identity
@@ -186,7 +186,7 @@ namespace NLS::Render::Context
         {
             return taskGraph != nullptr
                 ? *taskGraph
-                : NLS::Base::TaskGraph::GetGlobalTaskGraph();
+                : NLS::Base::GetGlobalTaskGraph();
         }
 
         template <typename Body>
@@ -252,7 +252,7 @@ namespace NLS::Render::Context
         void RenderThreadMain()
         {
             g_inRenderThread = true;
-            NLS_PROFILE_REGISTER_THREAD(renderThreadName);
+            NLS_PROFILE_REGISTER_THREAD_ROLE(renderThreadName, Render);
             Graph().RegisterCurrentThread(NamedThread::Render);
 
             while (!ShouldStop())
@@ -279,7 +279,7 @@ namespace NLS::Render::Context
         void RhiThreadMain()
         {
             g_inDedicatedRhiThread = true;
-            NLS_PROFILE_REGISTER_THREAD(rhiThreadName);
+            NLS_PROFILE_REGISTER_THREAD_ROLE(rhiThreadName, Render);
             Graph().RegisterCurrentThread(NamedThread::Rhi);
 
             while (!ShouldStop())
@@ -654,6 +654,11 @@ namespace NLS::Render::Context
     {
         return RegistryState().activeRenderThreadCount.load(std::memory_order_acquire);
     }
+
+    void RenderingThreadSystem::ResetRenderingThreadOwnerCountForTesting()
+    {
+        RegistryState().renderingThreadOwnerCount.store(0u, std::memory_order_release);
+    }
 #endif
 
     bool RenderingThreadSystem::HasActiveRenderThread()
@@ -672,7 +677,7 @@ namespace NLS::Render::Context
         return g_rhiLaneDepth > 0u || g_inDedicatedRhiThread;
     }
 
-    NLS::Base::TaskGraph::NamedThread RenderingThreadSystem::GetCurrentNamedThread()
+    NLS::Base::NamedThread RenderingThreadSystem::GetCurrentNamedThread()
     {
         if (IsInRenderingThread())
             return NamedThread::Render;

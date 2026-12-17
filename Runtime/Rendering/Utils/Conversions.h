@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace NLS::Render::Utils::Conversions
+namespace NLS::Render
 {
     constexpr uint32_t _log2(float n)
     {

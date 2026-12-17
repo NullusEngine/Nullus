@@ -1,0 +1,8 @@
+executable_name=AssetPipelineAcceptance
+start_scene=Scenes/Main.scene
+x_resolution=1280
+y_resolution=720
+fullscreen=false
+vsync=false
+graphics_backend=DX12
+dev_build=false

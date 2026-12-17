@@ -3,7 +3,7 @@
 
 #include "Rendering/DeferredSceneRenderer.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 	using SceneRenderer = DeferredSceneRenderer;
 }

@@ -16,10 +16,10 @@
 #include "Rendering/Core/RenderClearValues.h"
 #include "Rendering/Data/FrameDescriptor.h"
 
-namespace NLS::Render::FrameGraph
+namespace NLS::Render
 {
 	inline constexpr uint64_t kThreadedPlanUsePassDrawCount = (std::numeric_limits<uint64_t>::max)();
-	inline constexpr const char* kUIOverlayFrameGraphPassName = Context::kUIOverlayRenderPassDebugName;
+	inline constexpr const char* kUIOverlayFrameGraphPassName = kUIOverlayRenderPassDebugName;
 
 	struct RenderPassExecutionMetadata
 	{
@@ -27,7 +27,7 @@ namespace NLS::Render::FrameGraph
 		bool clearColor = false;
 		bool clearDepth = false;
 		bool clearStencil = false;
-		Maths::Vector4 clearValue = Core::DefaultOpaqueClearColor();
+		Maths::Vector4 clearValue = DefaultOpaqueClearColor();
 	};
 
 	enum class ThreadedRenderScenePassRole : uint8_t
@@ -49,11 +49,11 @@ namespace NLS::Render::FrameGraph
 
 	struct ThreadedRenderScenePassMetadata
 	{
-		Context::RenderPassCommandKind commandKind = Context::RenderPassCommandKind::Opaque;
+		RenderPassCommandKind commandKind = RenderPassCommandKind::Opaque;
 		ThreadedRenderScenePassRole role = ThreadedRenderScenePassRole::Auxiliary;
 		ThreadedRenderScenePassExecutionMode executionMode = ThreadedRenderScenePassExecutionMode::Output;
-		RHI::QueueType queueType = RHI::QueueType::Graphics;
-		Context::QueueDependencyPolicy queueDependencyPolicy = Context::QueueDependencyPolicy::Previous;
+		QueueType queueType = QueueType::Graphics;
+		QueueDependencyPolicy queueDependencyPolicy = QueueDependencyPolicy::Previous;
 		const char* graphPassName = "";
 		uint64_t visibleDrawCountContribution = kThreadedPlanUsePassDrawCount;
 		bool propagatesColorOutput = true;
@@ -82,7 +82,7 @@ namespace NLS::Render::FrameGraph
 		bool clearColor = false;
 		bool clearDepth = false;
 		bool clearStencil = false;
-		Maths::Vector4 clearValue = Core::DefaultOpaqueClearColor();
+		Maths::Vector4 clearValue = DefaultOpaqueClearColor();
 	};
 
 	struct RecordedRenderPassExecutionDesc
@@ -92,7 +92,7 @@ namespace NLS::Render::FrameGraph
 		bool clearColor = false;
 		bool clearDepth = false;
 		bool clearStencil = false;
-		Maths::Vector4 clearValue = Core::DefaultOpaqueClearColor();
+		Maths::Vector4 clearValue = DefaultOpaqueClearColor();
 	};
 
 	inline void SetThreadedRenderScenePassGraphPassName(
@@ -106,11 +106,11 @@ namespace NLS::Render::FrameGraph
 	inline ThreadedRenderScenePassMetadata MakeUIOverlayFrameGraphPassMetadata()
 	{
 		ThreadedRenderScenePassMetadata metadata;
-		metadata.commandKind = Context::RenderPassCommandKind::UIOverlay;
+		metadata.commandKind = RenderPassCommandKind::UIOverlay;
 		metadata.role = ThreadedRenderScenePassRole::UIOverlay;
 		metadata.executionMode = ThreadedRenderScenePassExecutionMode::Recorded;
-		metadata.queueType = RHI::QueueType::Graphics;
-		metadata.queueDependencyPolicy = Context::QueueDependencyPolicy::Previous;
+		metadata.queueType = QueueType::Graphics;
+		metadata.queueDependencyPolicy = QueueDependencyPolicy::Previous;
 		metadata.graphPassName = kUIOverlayFrameGraphPassName;
 		metadata.visibleDrawCountContribution = kThreadedPlanUsePassDrawCount;
 		metadata.propagatesColorOutput = false;
@@ -124,20 +124,53 @@ namespace NLS::Render::FrameGraph
 		ThreadedRenderScenePassMetadata metadata;
 	};
 
+	/**
+	 * One pass in a compiled execution plan.
+	 *
+	 * Holds `metadata` rather than copying its fields: the plan and the compiled
+	 * graph pass must never disagree about a pass's role, queue or name, and a
+	 * duplicated copy would let them drift. It also keeps the metadata's
+	 * `ownedGraphPassName` alive, so `metadata.graphPassName` cannot dangle even
+	 * when the metadata range that produced this plan was a temporary.
+	 */
 	struct ThreadedRenderScenePassPlan
 	{
-		Context::RenderPassCommandInput commandInput;
-		ThreadedRenderScenePassRole role = ThreadedRenderScenePassRole::Auxiliary;
-		RHI::QueueType queueType = RHI::QueueType::Graphics;
-		Context::QueueDependencyPolicy queueDependencyPolicy = Context::QueueDependencyPolicy::Previous;
+		RenderPassCommandInput commandInput;
+		ThreadedRenderScenePassMetadata metadata;
 		std::optional<size_t> dependencySourcePassIndex;
 		bool requiresDependencyVisibility = false;
-		std::string_view graphPassName;
+		// Draw contribution resolved against the real pass input: a metadata
+		// sentinel means "use the pass's draw count", so this cannot be read
+		// straight off `metadata`.
 		uint64_t visibleDrawCountContribution = 0u;
+
+		[[nodiscard]] ThreadedRenderScenePassRole Role() const { return metadata.role; }
+		[[nodiscard]] NLS::Render::QueueType QueueType() const { return metadata.queueType; }
+		[[nodiscard]] NLS::Render::QueueDependencyPolicy QueueDependencyPolicy() const
+		{
+			return metadata.queueDependencyPolicy;
+		}
+
+		/**
+		 * Pass name that stays valid for the plan's lifetime.
+		 *
+		 * `metadata.graphPassName` is a raw pointer into `ownedGraphPassName`. A
+		 * copied metadata shares that owner but keeps the *original* pointer, so
+		 * reading the pointer directly would dangle as soon as the metadata
+		 * range that produced this plan goes away — which is the common case,
+		 * since callers build the range as a temporary. Resolve through the
+		 * shared owner instead so the name lives exactly as long as the plan.
+		 */
+		[[nodiscard]] std::string_view GraphPassName() const
+		{
+			if (metadata.ownedGraphPassName != nullptr)
+				return *metadata.ownedGraphPassName;
+			return metadata.graphPassName != nullptr ? metadata.graphPassName : std::string_view{};
+		}
 	};
 
-	using ThreadedRenderSceneDependencyKind = Context::ThreadedDependencyKind;
-	using ThreadedRenderSceneDependencyResourceKind = Context::ThreadedDependencyResourceKind;
+	using ThreadedRenderSceneDependencyKind = ThreadedDependencyKind;
+	using ThreadedRenderSceneDependencyResourceKind = ThreadedDependencyResourceKind;
 
 	struct ThreadedRenderSceneDependencyEdge
 	{
@@ -145,10 +178,10 @@ namespace NLS::Render::FrameGraph
 		size_t targetPassIndex = 0u;
 		ThreadedRenderSceneDependencyKind kind = ThreadedRenderSceneDependencyKind::ResourceVisibility;
 		ThreadedRenderSceneDependencyResourceKind resourceKind = ThreadedRenderSceneDependencyResourceKind::None;
-		std::optional<Context::BufferResourceAccess> sourceBufferAccess;
-		std::optional<Context::BufferResourceAccess> targetBufferAccess;
-		std::optional<Context::TextureResourceAccess> sourceTextureAccess;
-		std::optional<Context::TextureResourceAccess> targetTextureAccess;
+		std::optional<BufferResourceAccess> sourceBufferAccess;
+		std::optional<BufferResourceAccess> targetBufferAccess;
+		std::optional<TextureResourceAccess> sourceTextureAccess;
+		std::optional<TextureResourceAccess> targetTextureAccess;
 	};
 
 	struct ThreadedRenderSceneExecutionPlan
@@ -177,14 +210,14 @@ namespace NLS::Render::FrameGraph
 
 	struct PreparedComputeDispatchSource
 	{
-		std::vector<Context::RecordedComputeDispatchInput> dispatchInputs;
+		std::vector<RecordedComputeDispatchInput> dispatchInputs;
 		std::vector<ThreadedRenderScenePassMetadata> metadata;
 	};
 
 	struct PreparedComputeCompilationInput
 	{
 		PreparedComputeDispatchSource source;
-		std::function<void(Context::RenderScenePackage&)> applyToPackage;
+		std::function<void(RenderScenePackage&)> applyToPackage;
 	};
 
 	enum class FrameGraphCompileDiagnosticSeverity : uint8_t
@@ -217,7 +250,7 @@ namespace NLS::Render::FrameGraph
 		FrameGraphCompileDiagnosticSeverity severity = FrameGraphCompileDiagnosticSeverity::Error;
 		FrameGraphCompileDiagnosticCode code = FrameGraphCompileDiagnosticCode::EmptyGraphPassName;
 		size_t passIndex = 0u;
-		Context::RenderPassCommandKind passKind = Context::RenderPassCommandKind::Opaque;
+		RenderPassCommandKind passKind = RenderPassCommandKind::Opaque;
 		std::string message;
 	};
 
@@ -266,7 +299,7 @@ namespace NLS::Render::FrameGraph
 	struct RDGPassContract
 	{
 		std::string name;
-		RHI::QueueType queueType = RHI::QueueType::Graphics;
+		QueueType queueType = QueueType::Graphics;
 		bool hasSideEffect = false;
 		std::vector<std::string> declaredResourceNames;
 		std::vector<std::string> usedResourceNames;

@@ -1,5 +1,7 @@
 #include "VisualStudioExtensionInstaller.h"
 
+#include "Core/Filesystem/FileSystemQuery.h"
+
 #include <algorithm>
 #include <cctype>
 #include <system_error>
@@ -11,7 +13,7 @@
 #include <windows.h>
 #endif
 
-namespace NLS::Editor::Debug
+namespace NLS::Editor
 {
 namespace
 {
@@ -74,8 +76,8 @@ std::vector<VisualStudioInstance> DiscoverVisualStudioInstances()
             instance.installationPath = std::filesystem::path(std::wstring(value, valueSize / sizeof(wchar_t) - 1u));
             instance.version = Narrow(std::wstring(name, nameSize));
             instance.edition = instance.installationPath.filename().string();
-            instance.compatible = std::filesystem::is_regular_file(
-                instance.installationPath / "Common7" / "IDE" / "VSIXInstaller.exe");
+            instance.compatible = NLS::Core::FilesystemQuery::IsRegularFile(
+                instance.installationPath / "Common7" / "IDE" / "VSIXInstaller.exe").value;
             instances.push_back(std::move(instance));
         }
         RegCloseKey(key);
@@ -108,7 +110,7 @@ bool InstallVisualStudioExtension(
         errorMessage = "The selected Visual Studio instance is not compatible with the Nullus VSIX.";
         return false;
     }
-    if (!std::filesystem::is_regular_file(vsixPath))
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(vsixPath).value)
     {
         errorMessage = "The bundled Nullus VSIX does not exist: " + vsixPath.string();
         return false;
@@ -135,3 +137,5 @@ bool InstallVisualStudioExtension(
 #endif
 }
 }
+
+

@@ -2,6 +2,8 @@
 
 #include <memory>
 #include <array>
+#include <deque>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -27,17 +29,19 @@ struct ID3D12RootSignature;
 #undef CreateSemaphore
 #endif
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
-	class NativeDX12CommandBuffer final : public NLS::Render::RHI::RHICommandBuffer
+	class NativeDX12CommandBuffer final : public NLS::Render::RHICommandBuffer
 	{
 	public:
 #if defined(_WIN32)
-		NativeDX12CommandBuffer(
-			ID3D12Device* device,
-			ID3D12CommandQueue* queue,
-			D3D12_COMMAND_LIST_TYPE commandListType,
-			const std::string& debugName);
+        struct ResolvedGpuQueueState;
+        NativeDX12CommandBuffer(
+            ID3D12Device* device,
+            ID3D12CommandQueue* queue,
+            D3D12_COMMAND_LIST_TYPE commandListType,
+            std::shared_ptr<NativeDX12CommandBuffer::ResolvedGpuQueueState> queueState,
+            const std::string& debugName);
 #else
 		NativeDX12CommandBuffer(
 			ID3D12Device* device,
@@ -51,67 +55,71 @@ namespace NLS::Render::Backend
 		void Begin() override;
 		void End() override;
 		void Reset() override;
+		void ResetAndReleaseReferences() override;
 		bool IsRecording() const override;
-		NLS::Render::RHI::NativeHandle GetNativeCommandBuffer() const override;
+		NLS::Render::NativeHandle GetNativeCommandBuffer() const override;
 		void BeginGpuProfileScope(std::string_view name, std::string_view sourceFunction) override;
 		void EndGpuProfileScope() override;
-		void BeginRenderPass(const NLS::Render::RHI::RHIRenderPassDesc& desc) override;
+		void BeginRenderPass(const NLS::Render::RHIRenderPassDesc& desc) override;
 		void EndRenderPass() override;
-		void SetViewport(const NLS::Render::RHI::RHIViewport& viewport) override;
-		void SetScissor(const NLS::Render::RHI::RHIRect2D& rect) override;
-		void BindGraphicsPipeline(const std::shared_ptr<NLS::Render::RHI::RHIGraphicsPipeline>& pipeline) override;
-		void BindComputePipeline(const std::shared_ptr<NLS::Render::RHI::RHIComputePipeline>& pipeline) override;
-		void BindBindingSet(uint32_t setIndex, const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& bindingSet) override;
-		void PushConstants(NLS::Render::RHI::ShaderStageMask stageMask, uint32_t offset, uint32_t size, const void* data) override;
-		void BindVertexBuffer(uint32_t slot, const NLS::Render::RHI::RHIVertexBufferView& view) override;
-		void BindIndexBuffer(const NLS::Render::RHI::RHIIndexBufferView& view) override;
+		void SetViewport(const NLS::Render::RHIViewport& viewport) override;
+		void SetScissor(const NLS::Render::RHIRect2D& rect) override;
+		void BindGraphicsPipeline(const std::shared_ptr<NLS::Render::RHIGraphicsPipeline>& pipeline) override;
+		void BindComputePipeline(const std::shared_ptr<NLS::Render::RHIComputePipeline>& pipeline) override;
+		void BindBindingSet(uint32_t setIndex, const std::shared_ptr<NLS::Render::RHIBindingSet>& bindingSet) override;
+		void PushConstants(NLS::Render::ShaderStageMask stageMask, uint32_t offset, uint32_t size, const void* data) override;
+		void BindVertexBuffer(uint32_t slot, const NLS::Render::RHIVertexBufferView& view) override;
+		void BindIndexBuffer(const NLS::Render::RHIIndexBufferView& view) override;
 		void Draw(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance) override;
 		void DrawIndexed(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance) override;
-		NLS::Render::RHI::RHICommandRecordingResult DrawChecked(
+		NLS::Render::RHICommandRecordingResult DrawChecked(
 			uint32_t vertexCount,
 			uint32_t instanceCount,
 			uint32_t firstVertex,
 			uint32_t firstInstance) override;
-		NLS::Render::RHI::RHICommandRecordingResult DrawIndexedChecked(
+		NLS::Render::RHICommandRecordingResult DrawIndexedChecked(
 			uint32_t indexCount,
 			uint32_t instanceCount,
 			uint32_t firstIndex,
 			int32_t vertexOffset,
 			uint32_t firstInstance) override;
 		void Dispatch(uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ) override;
-        NLS::Render::RHI::RHICommandRecordingResult WriteTimestamp(const std::shared_ptr<NLS::Render::RHI::RHITimestampQuery>& query, uint32_t index) override;
-			NLS::Render::RHI::RHICommandRecordingResult DrawIndirect(const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& arguments, uint64_t offset = 0) override;
-			NLS::Render::RHI::RHICommandRecordingResult DrawIndexedIndirect(const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& arguments, uint64_t offset = 0) override;
-			NLS::Render::RHI::RHICommandRecordingResult DispatchIndirect(const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& arguments, uint64_t offset = 0) override;
+        NLS::Render::RHICommandRecordingResult WriteTimestamp(const std::shared_ptr<NLS::Render::RHITimestampQuery>& query, uint32_t index) override;
+			NLS::Render::RHICommandRecordingResult DrawIndirect(const std::shared_ptr<NLS::Render::RHIBuffer>& arguments, uint64_t offset = 0) override;
+			NLS::Render::RHICommandRecordingResult DrawIndexedIndirect(const std::shared_ptr<NLS::Render::RHIBuffer>& arguments, uint64_t offset = 0) override;
+			NLS::Render::RHICommandRecordingResult DispatchIndirect(const std::shared_ptr<NLS::Render::RHIBuffer>& arguments, uint64_t offset = 0) override;
 		void CopyBuffer(
-			const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& source,
-			const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& destination,
-			const NLS::Render::RHI::RHIBufferCopyRegion& region) override;
-		void CopyBufferToTexture(const NLS::Render::RHI::RHIBufferToTextureCopyDesc& desc) override;
-		void CopyTexture(const NLS::Render::RHI::RHITextureCopyDesc& desc) override;
-		NLS::Render::RHI::RHIBarrierDesc FilterBarrierDesc(const NLS::Render::RHI::RHIBarrierDesc& barrier) const override;
-			NLS::Render::RHI::RHIBarrierDesc BuildQueueReleaseBarriers(const NLS::Render::RHI::RHIBarrierDesc& barrier) const override;
-		void CommitResourceStates(const NLS::Render::RHI::RHIBarrierDesc& barrier) override;
+			const std::shared_ptr<NLS::Render::RHIBuffer>& source,
+			const std::shared_ptr<NLS::Render::RHIBuffer>& destination,
+			const NLS::Render::RHIBufferCopyRegion& region) override;
+		void CopyBufferToTexture(const NLS::Render::RHIBufferToTextureCopyDesc& desc) override;
+		void CopyTexture(const NLS::Render::RHITextureCopyDesc& desc) override;
+		NLS::Render::RHIBarrierDesc FilterBarrierDesc(const NLS::Render::RHIBarrierDesc& barrier) const override;
+			NLS::Render::RHIBarrierDesc BuildQueueReleaseBarriers(const NLS::Render::RHIBarrierDesc& barrier) const override;
+		void CommitResourceStates(const NLS::Render::RHIBarrierDesc& barrier) override;
 		bool IsClosedForSubmission() const override;
-		NLS::Render::RHI::RHICommandRecordingResult BarrierChecked(const NLS::Render::RHI::RHIBarrierDesc& barrier) override;
-		void Barrier(const NLS::Render::RHI::RHIBarrierDesc& barrier) override;
+		NLS::Render::RHICommandRecordingResult BarrierChecked(const NLS::Render::RHIBarrierDesc& barrier) override;
+		void Barrier(const NLS::Render::RHIBarrierDesc& barrier) override;
 		bool IsChildCommandBuffer() const override;
 		bool CanExecuteChildCommandBuffers() const override;
-		NLS::Render::RHI::RHICommandRecordingResult ExecuteChildCommandBuffer(
-			const std::shared_ptr<NLS::Render::RHI::RHICommandBuffer>& childCommandBuffer) override;
+		NLS::Render::RHICommandRecordingResult ExecuteChildCommandBuffer(
+			const std::shared_ptr<NLS::Render::RHICommandBuffer>& childCommandBuffer) override;
 
 #if defined(_WIN32)
 		ID3D12GraphicsCommandList* GetCommandList() const;
-		static DXGI_FORMAT ToDXGIFormat(NLS::Render::RHI::TextureFormat format);
+		static DXGI_FORMAT ToDXGIFormat(NLS::Render::TextureFormat format);
 		static uint32_t GetBytesPerPixel(DXGI_FORMAT format);
-		static D3D12_RESOURCE_STATES ToD3D12ResourceState(NLS::Render::RHI::ResourceState state);
+		static D3D12_RESOURCE_STATES ToD3D12ResourceState(NLS::Render::ResourceState state);
 #endif
 
 	private:
 		void EndPendingGpuProfileScopes();
 		void ClearBoundPipelineState();
-			NLS::Render::RHI::RHICommandRecordingResult RecordIndirect(const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& arguments, uint64_t offset, uint32_t kind);
+			NLS::Render::RHICommandRecordingResult RecordIndirect(const std::shared_ptr<NLS::Render::RHIBuffer>& arguments, uint64_t offset, uint32_t kind);
 #if defined(_WIN32)
+		struct ResolvedGpuBatch;
+		bool EnsureResolvedGpuState(ResolvedGpuQueueState& state);
+		void PumpResolvedGpuSpans(ResolvedGpuQueueState& state);
 		bool IsBoundGraphicsPipelineNativeValid() const;
 		bool IsBoundComputePipelineNativeValid() const;
 		bool FlushBoundDescriptorTables();
@@ -142,22 +150,23 @@ namespace NLS::Render::Backend
 		bool m_descriptorHeapsSet = false;
 		bool m_descriptorTablesDirty = false;
 		std::string m_descriptorTableBindingError;
-		struct PlannedRootDescriptorTable
-		{
-			UINT rootParameterIndex = 0u;
-			D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle{};
-			NLS::Render::RHI::DX12::DX12DescriptorHeapKind heapKind =
-				NLS::Render::RHI::DX12::DX12DescriptorHeapKind::Resource;
-		};
-		std::vector<PlannedRootDescriptorTable> m_plannedRootDescriptorTables;
-		struct ActiveRenderPassTransition
+        struct PlannedRootDescriptorTable
+        {
+            // The command buffer retains each source until its GPU work retires.
+            const NLS::Render::RHIBindingSet* source = nullptr;
+            ID3D12DescriptorHeap* heap = nullptr;
+            D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle{};
+            bool applied = false;
+        };
+        std::vector<PlannedRootDescriptorTable> m_plannedRootDescriptorTables;
+        struct ActiveRenderPassTransition
 		{
 			ID3D12Resource* resource = nullptr;
 			D3D12_RESOURCE_STATES stateAfterBegin = D3D12_RESOURCE_STATE_COMMON;
 			D3D12_RESOURCE_STATES stateAfterEnd = D3D12_RESOURCE_STATE_COMMON;
-			NLS::Render::RHI::RHITexture* texture = nullptr;
-			NLS::Render::RHI::ResourceState textureStateAfterEnd = NLS::Render::RHI::ResourceState::Unknown;
-			NLS::Render::RHI::RHISubresourceRange subresourceRange{};
+			NLS::Render::RHITexture* texture = nullptr;
+			NLS::Render::ResourceState textureStateAfterEnd = NLS::Render::ResourceState::Unknown;
+			NLS::Render::RHISubresourceRange subresourceRange{};
 			bool coversWholeTexture = true;
 		};
 		enum class DebugEventScopeKind : uint8_t
@@ -171,59 +180,105 @@ namespace NLS::Render::Backend
 			std::string label;
 		};
 		std::vector<ActiveRenderPassTransition> m_activeRenderPassTransitions;
-		std::unordered_set<const NLS::Render::RHI::RHITexture*> m_partialTextureStateDirty;
+		std::unordered_set<const NLS::Render::RHITexture*> m_partialTextureStateDirty;
 		std::vector<DebugEventScope> m_debugEventScopeStack;
 #endif
-		std::shared_ptr<NLS::Render::RHI::RHIGraphicsPipeline> m_boundPipeline;
-		std::shared_ptr<NLS::Render::RHI::RHIComputePipeline> m_boundComputePipeline;
-		std::vector<NLS::Render::RHI::DX12::DX12DescriptorTableDesc> m_boundDescriptorTables;
-		std::vector<NLS::Render::RHI::DX12::DX12PushConstantRootParameterDesc> m_boundPushConstantRootParameters;
-		std::vector<bool> m_initializedRootDescriptorTables;
-		std::vector<std::pair<uint32_t, std::shared_ptr<NLS::Render::RHI::RHIBindingSet>>> m_boundBindingSets;
-		std::vector<std::shared_ptr<NLS::Render::RHI::RHITextureView>> m_recordedTextureViewKeepAlive;
-		std::vector<std::shared_ptr<NLS::Render::RHI::RHIBindingSet>> m_recordedBindingSetKeepAlive;
-		std::vector<std::shared_ptr<NLS::Render::RHI::RHIGraphicsPipeline>> m_recordedPipelineKeepAlive;
-		std::vector<std::shared_ptr<NLS::Render::RHI::RHIComputePipeline>> m_recordedComputePipelineKeepAlive;
-		std::vector<std::shared_ptr<NLS::Render::RHI::RHIBuffer>> m_recordedBufferKeepAlive;
-        std::vector<std::shared_ptr<NLS::Render::RHI::RHITexture>> m_recordedTextureKeepAlive;
-        std::vector<std::shared_ptr<NLS::Render::RHI::RHITimestampQuery>> m_recordedQueryKeepAlive;
-		std::vector<NLS::Base::Profiling::ProfilerGpuScopeEvent> m_gpuProfileScopeStack;
+		std::shared_ptr<NLS::Render::RHIGraphicsPipeline> m_boundPipeline;
+		std::shared_ptr<NLS::Render::RHIComputePipeline> m_boundComputePipeline;
+		std::vector<NLS::Render::DX12DescriptorTableDesc> m_boundDescriptorTables;
+		std::vector<NLS::Render::DX12PushConstantRootParameterDesc> m_boundPushConstantRootParameters;
+		std::vector<std::shared_ptr<NLS::Render::RHITextureView>> m_recordedTextureViewKeepAlive;
+		std::vector<std::shared_ptr<NLS::Render::RHIBindingSet>> m_recordedBindingSetKeepAlive;
+		std::vector<std::shared_ptr<NLS::Render::RHIGraphicsPipeline>> m_recordedPipelineKeepAlive;
+		std::vector<std::shared_ptr<NLS::Render::RHIComputePipeline>> m_recordedComputePipelineKeepAlive;
+		std::vector<std::shared_ptr<NLS::Render::RHIBuffer>> m_recordedBufferKeepAlive;
+        std::vector<std::shared_ptr<NLS::Render::RHITexture>> m_recordedTextureKeepAlive;
+        std::vector<std::shared_ptr<NLS::Render::RHITimestampQuery>> m_recordedQueryKeepAlive;
+		struct GpuProfileScopeRecord
+		{
+			NLS::Base::ProfilerGpuScopeEvent event;
+			uint32_t beginQueryIndex = UINT32_MAX;
+			uint32_t endQueryIndex = UINT32_MAX;
+		};
+		struct PendingResolvedGpuSpan
+		{
+			std::string name;
+			std::string threadName;
+			uint32_t depth = 0u;
+			uint32_t beginQueryIndex = 0u;
+			uint32_t endQueryIndex = 0u;
+		};
+		std::vector<GpuProfileScopeRecord> m_gpuProfileScopeStack;
+		std::vector<PendingResolvedGpuSpan> m_pendingResolvedGpuSpans;
+		std::string m_currentPassDebugName;
+		struct ResolvedGpuBatch
+		{
+			std::vector<PendingResolvedGpuSpan> spans;
+			bool resolveRecorded = false;
+			bool signalIssued = false;
+			uint64_t fenceValue = 0u;
+		};
+#if defined(_WIN32)
+    public:
+        /// @brief Timestamp resources shared by the command pools of one native device queue.
+        struct ResolvedGpuQueueState
+		{
+			Microsoft::WRL::ComPtr<ID3D12QueryHeap> timestampHeap;
+			// ResolveQueryData destination: READBACK heap in COPY_DEST state,
+			// CPU-mapped for the whole session (read after the fence completes).
+			Microsoft::WRL::ComPtr<ID3D12Resource> readbackBuffer;
+			Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+			void* readbackMapped = nullptr;
+			uint32_t nextTimestampQueryIndex = 0u;
+			uint64_t timestampFrequency = 0u;
+			uint64_t fenceCounter = 0u;
+			bool failed = false;
+			std::unordered_set<uint32_t> inFlightTimestampQueries;
+			std::deque<ResolvedGpuBatch> batches;
+			std::mutex mutex;
+		};
+
+    private:
+        std::shared_ptr<ResolvedGpuQueueState> m_resolvedQueueState;
+#endif
 #if defined(_WIN32)
 		bool m_bindingComputePipeline = false;
 #endif
 	};
 
-	class NativeDX12CommandPool final : public NLS::Render::RHI::RHICommandPool
+	class NativeDX12CommandPool final : public NLS::Render::RHICommandPool
 	{
 	public:
 #if defined(_WIN32)
-		NativeDX12CommandPool(
-			ID3D12Device* device,
-			ID3D12CommandQueue* queue,
-			NLS::Render::RHI::QueueType queueType,
-			D3D12_COMMAND_LIST_TYPE commandListType,
-			const std::string& debugName);
+        NativeDX12CommandPool(
+            ID3D12Device* device,
+            ID3D12CommandQueue* queue,
+            NLS::Render::QueueType queueType,
+            D3D12_COMMAND_LIST_TYPE commandListType,
+            std::shared_ptr<NativeDX12CommandBuffer::ResolvedGpuQueueState> queueState,
+            const std::string& debugName);
 #else
 		NativeDX12CommandPool(
 			ID3D12Device* device,
 			ID3D12CommandQueue* queue,
-			NLS::Render::RHI::QueueType queueType,
+			NLS::Render::QueueType queueType,
 			int commandListType,
 			const std::string& debugName);
 #endif
 
 		std::string_view GetDebugName() const override;
-		NLS::Render::RHI::QueueType GetQueueType() const override;
-		std::shared_ptr<NLS::Render::RHI::RHICommandBuffer> CreateCommandBuffer(std::string debugName) override;
-		std::shared_ptr<NLS::Render::RHI::RHICommandBuffer> CreateChildCommandBuffer(std::string debugName) override;
+		NLS::Render::QueueType GetQueueType() const override;
+		std::shared_ptr<NLS::Render::RHICommandBuffer> CreateCommandBuffer(std::string debugName) override;
+		std::shared_ptr<NLS::Render::RHICommandBuffer> CreateChildCommandBuffer(std::string debugName) override;
 		void Reset() override;
 
 	private:
 		ID3D12Device* m_device = nullptr;
 		ID3D12CommandQueue* m_queue = nullptr;
-		NLS::Render::RHI::QueueType m_queueType = NLS::Render::RHI::QueueType::Graphics;
+		NLS::Render::QueueType m_queueType = NLS::Render::QueueType::Graphics;
 #if defined(_WIN32)
 		D3D12_COMMAND_LIST_TYPE m_commandListType = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        std::shared_ptr<NativeDX12CommandBuffer::ResolvedGpuQueueState> m_resolvedQueueState;
 #else
 		int m_commandListType = 0;
 #endif

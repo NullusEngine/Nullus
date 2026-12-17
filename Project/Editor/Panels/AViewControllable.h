@@ -3,9 +3,9 @@
 #include "Panels/AView.h"
 #include "Core/CameraController.h"
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
-	class AViewControllable : public Editor::Panels::AView
+	class AViewControllable : public AView
 	{
 	public:
 		/**
@@ -14,11 +14,7 @@ namespace NLS::Editor::Panels
 		* @param p_opened
 		* @param p_windowSettings
 		*/
-		AViewControllable(
-			const std::string& p_title,
-			bool p_opened,
-			const UI::PanelWindowSettings& p_windowSettings
-		);
+		explicit AViewControllable(UI::PanelSpec spec);
 
 		/**
 		* Update the controllable view (Handle inputs)
@@ -39,12 +35,12 @@ namespace NLS::Editor::Panels
 		/**
 		* Returns the camera controller of the controllable view
 		*/
-		Editor::Core::CameraController& GetCameraController();
+		CameraController& GetCameraController();
 
 		/**
 		* Returns the camera used by the camera controller
 		*/
-		virtual NLS::Render::Entities::Camera* GetCamera();
+		virtual NLS::Render::Camera* GetCamera();
 
 		/**
 		* Reset the grid color to its initial value
@@ -66,7 +62,7 @@ namespace NLS::Editor::Panels
 
         Maths::Transform camTrans;
 		Maths::Vector3 m_gridColor;
-		NLS::Render::Entities::Camera m_camera;
-		Editor::Core::CameraController m_cameraController;
+		NLS::Render::Camera m_camera;
+		CameraController m_cameraController;
 	};
 }

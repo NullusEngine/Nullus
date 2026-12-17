@@ -5,8 +5,9 @@
 #include "IBuildPlatform.h"
 #include "PackageInspection.h"
 #include "CookTypes.h"
+#include "PluginCodeHost.h"
 
-#include "Assets/ArtifactDatabase.h"
+#include "Assets/ImportedAssetDB.h"
 #include "Assets/NpakArchive.h"
 
 #include <algorithm>
@@ -27,6 +28,7 @@ void PrintUsage()
         << "Usage:\n"
         << "  NullusBuild build --project <MyGame.nullus> [--profile <id>] [--output <dir>]\n"
         << "                    [--player <player-template-dir>] [--no-sign] [--validate-launch]\n"
+        << "                    [--load-plugin-code] (explicitly execute enabled tool plugins)\n"
         << "  NullusBuild validate --package <product-dir-or.zip>\n"
         << "  NullusBuild inspect  --package <product-dir-or.zip> [--no-verify]\n"
         << "  NullusBuild bake     --project <MyGame.nullus> [--profile <id>] [--force-bake] [--filter <asset-substring>]\n"
@@ -51,6 +53,7 @@ struct ParsedArguments
     bool noBake = false;
     bool forceBake = false;
     bool validateLaunch = false;
+    bool loadPluginCode = false;
     bool help = false;
     bool valid = true;
     std::string error;
@@ -131,6 +134,7 @@ ParsedArguments ParseArguments(const int argc, char** argv)
         {
             arguments.validateLaunch = true;
         }
+        else if (argument == "--load-plugin-code") arguments.loadPluginCode=true;
         else if (argument == "--help" || argument == "-h")
         {
             arguments.help = true;
@@ -233,7 +237,7 @@ int RunBake(const ParsedArguments& arguments)
             std::cout << "[" << completed << "/" << total << "] " << assetPath << "\n";
     };
 
-    const auto summary = NLS::Cook::AssetCooker::CookProject(options);
+    const auto summary = NLS::Cook::AssetCompiler::CookProject(options);
     std::cout << summary.FormatSummary();
     return summary.Succeeded() ? 0 : 1;
 }
@@ -305,7 +309,7 @@ int RunPack(const ParsedArguments& arguments)
         return 1;
     }
 
-    NLS::Core::Assets::NpakWriter writer;
+    NLS::Core::NpakWriter writer;
     size_t added = 0u;
     for (const auto& file : NLS::Build::EnumerateFiles(inputDirectory, true))
     {
@@ -360,7 +364,7 @@ int RunAssets(const ParsedArguments& arguments)
         return 2;
     }
     const std::filesystem::path projectRoot = std::filesystem::path(arguments.project).parent_path();
-    NLS::Core::Assets::ArtifactDatabase database;
+    NLS::Core::ImportedAssetDB database;
     if (!database.Load(projectRoot / "Library" / "ArtifactDB"))
     {
         std::cerr << "cannot load ArtifactDB: " << database.GetLastError() << "\n";
@@ -372,9 +376,10 @@ int RunAssets(const ParsedArguments& arguments)
     for (const auto& record : database.GetRecords())
     {
         ++byPlatform[record.targetPlatform];
-        byStatus[record.status == NLS::Core::Assets::ArtifactRecordStatus::UpToDate ? "up-to-date" :
-            record.status == NLS::Core::Assets::ArtifactRecordStatus::Stale ? "stale" :
-            record.status == NLS::Core::Assets::ArtifactRecordStatus::Failed ? "failed" : "other"];
+        ++byStatus[record.status == NLS::Core::ArtifactRecordStatus::UpToDate ? "up-to-date" :
+                   record.status == NLS::Core::ArtifactRecordStatus::Stale    ? "stale" :
+                   record.status == NLS::Core::ArtifactRecordStatus::Failed   ? "failed" :
+                                                                                "other"];
     }
     std::cout << "ArtifactDB: " << (projectRoot / "Library" / "ArtifactDB").string()
               << " (" << database.GetRecords().size() << " records)\n";
@@ -419,6 +424,14 @@ int main(const int argc, char** argv)
 
     try
     {
+        std::unique_ptr<PluginCodeHost> plugins;
+        if (arguments.loadPluginCode)
+        {
+            if (arguments.project.empty() || (arguments.command!="build" && arguments.command!="bake"))
+                throw std::runtime_error("--load-plugin-code requires build/bake and --project");
+            const auto project=std::filesystem::absolute(std::filesystem::u8path(arguments.project));
+            plugins=std::make_unique<PluginCodeHost>(project.extension()==".nullus" ? project.parent_path() : project);
+        }
         if (arguments.command == "build")
             return RunBuild(arguments);
         if (arguments.command == "validate")

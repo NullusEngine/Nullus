@@ -2,6 +2,7 @@
 
 #include "Assets/ImportProgressTracker.h"
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <functional>
@@ -9,7 +10,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 class ResidentPrefabPreviewRegistry;
 
@@ -22,6 +23,9 @@ struct StartupAssetPreimportOptions
     std::chrono::milliseconds maxPreparedPrefabCachePreflightDuration {100};
     std::vector<std::string> priorityPreparedPrefabAssetPaths;
     std::shared_ptr<ResidentPrefabPreviewRegistry> residentPrefabPreviewRegistry;
+    // External cancellation (e.g. editor shutdown while a background import
+    // is running): active jobs are cancelled at their next stage boundary.
+    const std::atomic_bool* cancelFlag = nullptr;
 };
 
 struct StartupAssetPreimportCacheValidationProfile
@@ -44,12 +48,13 @@ struct StartupAssetPreimportResult
     bool usedCache = false;
     size_t plannedAssetCount = 0u;
     size_t importedAssetCount = 0u;
+    size_t importedShaderDependencyCount = 0u;
     size_t preparedPrefabCachePreflightAttemptCount = 0u;
     size_t preparedPrefabCachePreflightCount = 0u;
     size_t prewarmedMaterialArtifactCount = 0u;
     StartupAssetPreimportCacheValidationProfile cacheValidationProfile;
     bool hadRunningJobsAfterCompletion = false;
-    NLS::Core::Assets::AssetDiagnostics diagnostics;
+    NLS::Core::AssetDiagnostics diagnostics;
 };
 
 using StartupAssetPreimportProgressSink = std::function<void(const ImportProgressEvent&)>;

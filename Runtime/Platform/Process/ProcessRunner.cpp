@@ -15,7 +15,7 @@
 #include <unistd.h>
 #endif
 
-namespace NLS::Platform::Process
+namespace NLS::Platform
 {
 namespace
 {

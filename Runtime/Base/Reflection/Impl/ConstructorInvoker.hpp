@@ -12,6 +12,8 @@
 #include "../ArgumentConfig.h"
 #include "../Argument.h"
 
+#include <memory>
+
 namespace NLS::meta
 {
         ////////////////////////////////////////////////////////////////THIS_ARG_COUNT///////
@@ -198,7 +200,10 @@ namespace NLS::meta
             template<typename _>
             Variant invoke(const ArgumentList &arguments) const
             {
-                return new ClassType( );
+                auto object = std::make_unique<ClassType>();
+                Variant value(object.get());
+                object.release();
+                return value;
             }
 
             template<typename _, typename A1>
@@ -354,7 +359,10 @@ namespace NLS::meta
             template<typename _>
             Variant invoke(const ArgumentList &arguments) const
             {
-                return ObjectVariant( new ClassType( ) );
+                auto object = std::make_unique<ClassType>();
+                Variant value = ObjectVariant(object.get());
+                object.release();
+                return value;
             }
 
             template<typename _, typename A1>

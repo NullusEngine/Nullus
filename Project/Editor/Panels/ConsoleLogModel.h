@@ -10,8 +10,16 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
+struct ConsoleStatusSnapshot
+{
+    bool hasMessage = false;
+    NLS::Debug::ELogLevel level = NLS::Debug::ELogLevel::LOG_DEFAULT;
+    std::string message;
+    uint64_t sequence = 0;
+};
+
 enum class ConsoleEntrySource : uint8_t { General, CSharp, Lua, Build };
 
 struct ConsoleLogEntry

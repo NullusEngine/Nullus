@@ -5,6 +5,7 @@
 #include <Rendering/Debug/DebugDrawGeometry.h>
 #include <Rendering/Debug/DebugDrawService.h>
 #include <Rendering/Buffers/Framebuffer.h>
+#include <Rendering/Buffers/UniformBuffer.h>
 #include <Rendering/EngineDrawableDescriptor.h>
 #include <Rendering/FrameGraph/ExternalResourceBridge.h>
 #include <Rendering/FrameGraph/FrameGraphExecutionPlan.h>
@@ -28,6 +29,7 @@
 #include "Rendering/DebugSceneRenderer.h"
 #include "Rendering/SceneGizmoIcons.h"
 #include "Rendering/EditorHelperLifecycle.h"
+#include "Rendering/EditorIconCommandCache.h"
 #include "Rendering/EditorDefaultResources.h"
 #include "Rendering/EditorPipelineStatePresets.h"
 #include "Rendering/GridRenderPass.h"
@@ -44,8 +46,9 @@
 
 #include "Core/EditorActions.h"
 using namespace NLS;
+using namespace NLS::Editor;
 using namespace Maths;
-using namespace NLS::Render::Resources;
+using namespace NLS::Render;
 
 const Maths::Vector3 kDebugBoundsColor		= { 1.0f, 0.0f, 0.0f };
 const Maths::Vector3 kLightVolumeColor		= { 1.0f, 1.0f, 0.0f };
@@ -60,46 +63,46 @@ constexpr float kSelectedOutlineWidth = 5.0f;
 
 namespace
 {
-const Editor::Settings::EditorDebugDrawSettingsObject& GetViewDebugDrawSettings(const Render::Core::CompositeRenderer& renderer)
+const EditorDebugDrawSettingsObject& GetViewDebugDrawSettings(const Render::CompositeRenderer& renderer)
 {
-    using Descriptor = Editor::Rendering::DebugSceneRenderer::DebugSceneDescriptor;
+    using Descriptor = DebugSceneRenderer::DebugSceneDescriptor;
     if (renderer.HasDescriptor<Descriptor>())
         if (const auto& settings = renderer.GetDescriptor<Descriptor>().debugDrawSettings; settings.has_value())
             return *settings;
-    return Editor::Settings::EditorSettings::GetDebugDrawSettingsObject();
+    return EditorSettings::GetDebugDrawSettingsObject();
 }
 }
 
-const Editor::Settings::EditorDebugDrawSettingsObject& Editor::Rendering::GetSceneViewDebugDrawSettings(
-    const Render::Core::CompositeRenderer& renderer)
+const NLS::Editor::EditorDebugDrawSettingsObject& NLS::Editor::GetSceneViewDebugDrawSettings(
+    const Render::CompositeRenderer& renderer)
 {
     return GetViewDebugDrawSettings(renderer);
 }
 
-bool Editor::Rendering::IsSceneObjectHidden(const Render::Core::CompositeRenderer& renderer, NLS::InstanceID id)
+bool NLS::Editor::IsSceneObjectHidden(const Render::CompositeRenderer& renderer, NLS::InstanceID id)
 {
-    using Descriptor = Engine::Rendering::BaseSceneRenderer::SceneDescriptor;
+    using Descriptor = Engine::BaseSceneRenderer::SceneDescriptor;
     return renderer.HasDescriptor<Descriptor>() && renderer.GetDescriptor<Descriptor>().viewOptions.IsObjectHidden(id);
 }
 
-uint32_t Editor::Rendering::SubmitPrefabDragProxyDebugPrimitives(
-    NLS::Render::Debug::DebugDrawService& debugDrawService,
-    const Editor::Rendering::DebugSceneRenderer::PrefabDragProxyDescriptor& descriptor)
+uint32_t NLS::Editor::SubmitPrefabDragProxyDebugPrimitives(
+    NLS::Render::DebugDrawService& debugDrawService,
+    const DebugSceneRenderer::PrefabDragProxyDescriptor& descriptor)
 {
     debugDrawService.SetEnabled(true);
-    debugDrawService.SetCategoryEnabled(NLS::Render::Debug::DebugDrawCategory::General, true);
+    debugDrawService.SetCategoryEnabled(NLS::Render::DebugDrawCategory::General, true);
 
     const float size = std::max(0.1f, descriptor.size);
     const float halfSize = size * 0.5f;
     uint32_t submitted = 0u;
 
-    NLS::Render::Debug::DebugDrawSubmitOptions boxOptions;
-    boxOptions.category = NLS::Render::Debug::DebugDrawCategory::General;
+    NLS::Render::DebugDrawSubmitOptions boxOptions;
+    boxOptions.category = NLS::Render::DebugDrawCategory::General;
     boxOptions.style.color = { 0.1f, 0.85f, 1.0f };
     boxOptions.style.lineWidth = 2.0f;
-    boxOptions.style.depthMode = NLS::Render::Debug::DebugDrawDepthMode::AlwaysOnTop;
+    boxOptions.style.depthMode = NLS::Render::DebugDrawDepthMode::AlwaysOnTop;
 
-    if (NLS::Render::Debug::SubmitBox(
+    if (NLS::Render::SubmitBox(
             debugDrawService,
             descriptor.position,
             Maths::Quaternion::Identity,
@@ -109,7 +112,7 @@ uint32_t Editor::Rendering::SubmitPrefabDragProxyDebugPrimitives(
         ++submitted;
     }
 
-    NLS::Render::Debug::DebugDrawSubmitOptions axisOptions = boxOptions;
+    NLS::Render::DebugDrawSubmitOptions axisOptions = boxOptions;
     axisOptions.style.lineWidth = 1.5f;
     const auto& center = descriptor.position;
     if (debugDrawService.SubmitLine(
@@ -139,44 +142,44 @@ uint32_t Editor::Rendering::SubmitPrefabDragProxyDebugPrimitives(
 
 namespace
 {
-    NLS::Engine::Rendering::DeferredSceneRenderer::ConstructionOptions MakeEditorDeferredRendererConstructionOptions()
+    NLS::Engine::DeferredSceneRenderer::ConstructionOptions MakeEditorDeferredRendererConstructionOptions()
     {
-        NLS::Engine::Rendering::DeferredSceneRenderer::ConstructionOptions options;
+        NLS::Engine::DeferredSceneRenderer::ConstructionOptions options;
         return options;
     }
 
-    bool ShouldLogEditorHelperDiagnostics(const NLS::Render::Context::Driver& driver)
+    bool ShouldLogEditorHelperDiagnostics(const NLS::Render::Driver& driver)
     {
-        return NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(driver).logRenderDrawPath;
+        return NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(driver).logRenderDrawPath;
     }
 
-    bool IsDeferredThreadedFramePublishSkipped(const NLS::Render::Core::CompositeRenderer& renderer)
+    bool IsDeferredThreadedFramePublishSkipped(const NLS::Render::CompositeRenderer& renderer)
     {
         const auto* deferredRenderer =
-            dynamic_cast<const NLS::Engine::Rendering::DeferredSceneRenderer*>(&renderer);
+            dynamic_cast<const NLS::Engine::DeferredSceneRenderer*>(&renderer);
         return deferredRenderer != nullptr &&
             deferredRenderer->IsThreadedFramePublishSkippedForCurrentFrame();
     }
 
-    std::shared_ptr<NLS::Render::RHI::RHITextureView> ResolveDeferredSelectionOutlineDepthView(
-        const NLS::Render::Core::CompositeRenderer& renderer)
+    std::shared_ptr<NLS::Render::RHITextureView> ResolveDeferredSelectionOutlineDepthView(
+        const NLS::Render::CompositeRenderer& renderer)
     {
         const auto* deferredRenderer =
-            dynamic_cast<const NLS::Engine::Rendering::DeferredSceneRenderer*>(&renderer);
+            dynamic_cast<const NLS::Engine::DeferredSceneRenderer*>(&renderer);
         return deferredRenderer != nullptr
             ? deferredRenderer->GetDeferredPreparedSceneDepthViewForEditorHelpers()
             : nullptr;
     }
 
-	std::vector<NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata> BuildDebugDeferredThreadedPassMetadata(
+	std::vector<NLS::Render::ThreadedRenderScenePassMetadata> BuildDebugDeferredThreadedPassMetadata(
 		const uint64_t helperVisibleCount,
         const bool includeGridPass,
         const bool includeCameraPass,
         const bool includeLightPass,
-        const std::vector<NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata>& selectionOutlineMetadata,
+        const std::vector<NLS::Render::ThreadedRenderScenePassMetadata>& selectionOutlineMetadata,
         const bool includePickingPass)
 	{
-		std::vector<NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata> metadata;
+		std::vector<NLS::Render::ThreadedRenderScenePassMetadata> metadata;
 		metadata.reserve(
             (includeGridPass ? 1u : 0u) +
             (includeCameraPass ? 1u : 0u) +
@@ -187,13 +190,13 @@ namespace
 
         if (includeGridPass)
         {
-            NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata gridMetadata;
-            gridMetadata.commandKind = NLS::Render::Context::RenderPassCommandKind::Helper;
-            gridMetadata.role = NLS::Render::FrameGraph::ThreadedRenderScenePassRole::Helper;
-            gridMetadata.queueType = NLS::Render::RHI::QueueType::Graphics;
-            gridMetadata.queueDependencyPolicy = NLS::Render::Context::QueueDependencyPolicy::Previous;
+            NLS::Render::ThreadedRenderScenePassMetadata gridMetadata;
+            gridMetadata.commandKind = NLS::Render::RenderPassCommandKind::Helper;
+            gridMetadata.role = NLS::Render::ThreadedRenderScenePassRole::Helper;
+            gridMetadata.queueType = NLS::Render::QueueType::Graphics;
+            gridMetadata.queueDependencyPolicy = NLS::Render::QueueDependencyPolicy::Previous;
             gridMetadata.visibleDrawCountContribution = 1u;
-            NLS::Render::FrameGraph::SetThreadedRenderScenePassGraphPassName(
+            NLS::Render::SetThreadedRenderScenePassGraphPassName(
                 gridMetadata,
                 "EditorGridPass");
             metadata.push_back(std::move(gridMetadata));
@@ -201,13 +204,13 @@ namespace
 
         if (includeCameraPass)
         {
-            NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata cameraMetadata;
-            cameraMetadata.commandKind = NLS::Render::Context::RenderPassCommandKind::Helper;
-            cameraMetadata.role = NLS::Render::FrameGraph::ThreadedRenderScenePassRole::Helper;
-            cameraMetadata.queueType = NLS::Render::RHI::QueueType::Graphics;
-            cameraMetadata.queueDependencyPolicy = NLS::Render::Context::QueueDependencyPolicy::Previous;
+            NLS::Render::ThreadedRenderScenePassMetadata cameraMetadata;
+            cameraMetadata.commandKind = NLS::Render::RenderPassCommandKind::Helper;
+            cameraMetadata.role = NLS::Render::ThreadedRenderScenePassRole::Helper;
+            cameraMetadata.queueType = NLS::Render::QueueType::Graphics;
+            cameraMetadata.queueDependencyPolicy = NLS::Render::QueueDependencyPolicy::Previous;
             cameraMetadata.visibleDrawCountContribution = 1u;
-            NLS::Render::FrameGraph::SetThreadedRenderScenePassGraphPassName(
+            NLS::Render::SetThreadedRenderScenePassGraphPassName(
                 cameraMetadata,
                 "EditorDebugCamerasPass");
             metadata.push_back(std::move(cameraMetadata));
@@ -215,13 +218,13 @@ namespace
 
         if (includeLightPass)
         {
-            NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata lightMetadata;
-            lightMetadata.commandKind = NLS::Render::Context::RenderPassCommandKind::Helper;
-            lightMetadata.role = NLS::Render::FrameGraph::ThreadedRenderScenePassRole::Helper;
-            lightMetadata.queueType = NLS::Render::RHI::QueueType::Graphics;
-            lightMetadata.queueDependencyPolicy = NLS::Render::Context::QueueDependencyPolicy::Previous;
+            NLS::Render::ThreadedRenderScenePassMetadata lightMetadata;
+            lightMetadata.commandKind = NLS::Render::RenderPassCommandKind::Helper;
+            lightMetadata.role = NLS::Render::ThreadedRenderScenePassRole::Helper;
+            lightMetadata.queueType = NLS::Render::QueueType::Graphics;
+            lightMetadata.queueDependencyPolicy = NLS::Render::QueueDependencyPolicy::Previous;
             lightMetadata.visibleDrawCountContribution = 1u;
-            NLS::Render::FrameGraph::SetThreadedRenderScenePassGraphPassName(
+            NLS::Render::SetThreadedRenderScenePassGraphPassName(
                 lightMetadata,
                 "EditorDebugLightsPass");
             metadata.push_back(std::move(lightMetadata));
@@ -232,29 +235,29 @@ namespace
             selectionOutlineMetadata.begin(),
             selectionOutlineMetadata.end());
 
-		NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata helperMetadata;
-		helperMetadata.commandKind = NLS::Render::Context::RenderPassCommandKind::Helper;
-		helperMetadata.role = NLS::Render::FrameGraph::ThreadedRenderScenePassRole::Helper;
-		helperMetadata.queueType = NLS::Render::RHI::QueueType::Graphics;
-		helperMetadata.queueDependencyPolicy = NLS::Render::Context::QueueDependencyPolicy::Previous;
+		NLS::Render::ThreadedRenderScenePassMetadata helperMetadata;
+		helperMetadata.commandKind = NLS::Render::RenderPassCommandKind::Helper;
+		helperMetadata.role = NLS::Render::ThreadedRenderScenePassRole::Helper;
+		helperMetadata.queueType = NLS::Render::QueueType::Graphics;
+		helperMetadata.queueDependencyPolicy = NLS::Render::QueueDependencyPolicy::Previous;
 		helperMetadata.visibleDrawCountContribution = helperVisibleCount;
-		NLS::Render::FrameGraph::SetThreadedRenderScenePassGraphPassName(
+		NLS::Render::SetThreadedRenderScenePassGraphPassName(
 			helperMetadata,
 			"EditorHelperPass");
 		metadata.push_back(std::move(helperMetadata));
 
         if (includePickingPass)
         {
-            NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata pickingMetadata;
-            pickingMetadata.commandKind = NLS::Render::Context::RenderPassCommandKind::Helper;
-            pickingMetadata.role = NLS::Render::FrameGraph::ThreadedRenderScenePassRole::Auxiliary;
-            pickingMetadata.executionMode = NLS::Render::FrameGraph::ThreadedRenderScenePassExecutionMode::Recorded;
-            pickingMetadata.queueType = NLS::Render::RHI::QueueType::Graphics;
-            pickingMetadata.queueDependencyPolicy = NLS::Render::Context::QueueDependencyPolicy::Previous;
+            NLS::Render::ThreadedRenderScenePassMetadata pickingMetadata;
+            pickingMetadata.commandKind = NLS::Render::RenderPassCommandKind::Helper;
+            pickingMetadata.role = NLS::Render::ThreadedRenderScenePassRole::Auxiliary;
+            pickingMetadata.executionMode = NLS::Render::ThreadedRenderScenePassExecutionMode::Recorded;
+            pickingMetadata.queueType = NLS::Render::QueueType::Graphics;
+            pickingMetadata.queueDependencyPolicy = NLS::Render::QueueDependencyPolicy::Previous;
             pickingMetadata.visibleDrawCountContribution = 0u;
             pickingMetadata.propagatesColorOutput = false;
             pickingMetadata.propagatesDepthOutput = false;
-            NLS::Render::FrameGraph::SetThreadedRenderScenePassGraphPassName(
+            NLS::Render::SetThreadedRenderScenePassGraphPassName(
                 pickingMetadata,
                 "EditorPickingPass");
             metadata.push_back(std::move(pickingMetadata));
@@ -263,14 +266,14 @@ namespace
 		return metadata;
 	}
 
-	std::vector<NLS::Render::Context::RenderPassCommandInput> BuildDebugDeferredAppendedPassInputs(
-        std::optional<NLS::Render::Context::RenderPassCommandInput> gridPassInput,
-        std::optional<NLS::Render::Context::RenderPassCommandInput> cameraPassInput,
-        std::optional<NLS::Render::Context::RenderPassCommandInput> lightPassInput,
-        std::vector<NLS::Render::Context::RenderPassCommandInput> selectionOutlinePassInputs,
-        std::optional<NLS::Render::Context::RenderPassCommandInput> pickingPassInput)
+	std::vector<NLS::Render::RenderPassCommandInput> BuildDebugDeferredAppendedPassInputs(
+        std::optional<NLS::Render::RenderPassCommandInput> gridPassInput,
+        std::optional<NLS::Render::RenderPassCommandInput> cameraPassInput,
+        std::optional<NLS::Render::RenderPassCommandInput> lightPassInput,
+        std::vector<NLS::Render::RenderPassCommandInput> selectionOutlinePassInputs,
+        std::optional<NLS::Render::RenderPassCommandInput> pickingPassInput)
 	{
-		std::vector<NLS::Render::Context::RenderPassCommandInput> passInputs;
+		std::vector<NLS::Render::RenderPassCommandInput> passInputs;
 		passInputs.reserve(
             (gridPassInput.has_value() ? 1u : 0u) +
             (cameraPassInput.has_value() ? 1u : 0u) +
@@ -305,32 +308,32 @@ namespace
 
 	bool ShouldDisableEditorGridPass()
 	{
-		return NLS::Render::Settings::GetThreadDiagnosticsSettings().editorDisableGridPass;
+		return NLS::Render::GetThreadDiagnosticsSettings().editorDisableGridPass;
 	}
 
 	bool ShouldDisableDebugCamerasPass()
 	{
-		return NLS::Render::Settings::GetThreadDiagnosticsSettings().editorDisableDebugCamerasPass;
+		return NLS::Render::GetThreadDiagnosticsSettings().editorDisableDebugCamerasPass;
 	}
 
 	bool ShouldDisableDebugLightsPass()
 	{
-		return NLS::Render::Settings::GetThreadDiagnosticsSettings().editorDisableDebugLightsPass;
+		return NLS::Render::GetThreadDiagnosticsSettings().editorDisableDebugLightsPass;
 	}
 
 	bool ShouldDisableDebugGameObjectPass()
 	{
-		return NLS::Render::Settings::GetThreadDiagnosticsSettings().editorDisableDebugGameObjectPass;
+		return NLS::Render::GetThreadDiagnosticsSettings().editorDisableDebugGameObjectPass;
 	}
 
 	bool ShouldDisableDebugDrawPass()
 	{
-		return NLS::Render::Settings::GetThreadDiagnosticsSettings().editorDisableDebugDrawPass;
+		return NLS::Render::GetThreadDiagnosticsSettings().editorDisableDebugDrawPass;
 	}
 
 	bool ShouldDisablePickingPass()
 	{
-		return NLS::Render::Settings::GetThreadDiagnosticsSettings().editorDisablePickingPass;
+		return NLS::Render::GetThreadDiagnosticsSettings().editorDisablePickingPass;
 	}
 
     constexpr const char* kLegacyEditorSelectionPassName = "EditorSelectionPass";
@@ -343,10 +346,25 @@ Maths::Matrix4 CalculateCameraModelMatrix(Engine::GameObject& p_actor)
 	return translation * rotation;
 }
 
-std::optional<std::string> GetLightTypeTextureName(Render::Settings::ELightType type)
+void CaptureEditorIcon(
+    DebugModelRenderer& renderer,
+    const Render::PipelineState& pso,
+    Render::Mesh& mesh,
+    Render::Material& material,
+    const Maths::Matrix4& model,
+    std::vector<Render::RecordedDrawCommandInput>& commands,
+    bool immutable)
 {
-	using namespace Render::Settings;
-	using namespace Editor::Icons::EditorIcons;
+    const auto count = commands.size();
+    renderer.CaptureMeshDrawCommandsWithSingleMaterial(pso, mesh, material, model, commands, immutable);
+    // Allocation pressure must preserve the draw even when an immutable snapshot
+    // cannot be made. Store() rejects the ordinary frame-slot binding.
+    if (immutable && commands.size() == count)
+        renderer.CaptureMeshDrawCommandsWithSingleMaterial(pso, mesh, material, model, commands);
+}
+
+std::optional<std::string> GetLightTypeTextureName(Render::ELightType type)
+{
 
 	switch (type)
 	{
@@ -360,11 +378,11 @@ std::optional<std::string> GetLightTypeTextureName(Render::Settings::ELightType 
 	return std::nullopt;
 }
 
-class DebugCamerasRenderPass : public Render::Core::ARenderPass
+class DebugCamerasRenderPass : public Render::ARenderPass
 {
 public:
-	DebugCamerasRenderPass(Render::Core::CompositeRenderer& p_renderer)
-        : Render::Core::ARenderPass(p_renderer)
+	DebugCamerasRenderPass(Render::CompositeRenderer& p_renderer)
+        : Render::ARenderPass(p_renderer)
         , m_debugModelRenderer(p_renderer)
 	{
 		m_cameraMaterial.SetShader(EDITOR_CONTEXT(editorResources)->GetShader("DebugLitColor"));
@@ -373,12 +391,12 @@ public:
 
     bool ManagesOwnRenderPass() const override { return true; }
 
-    const std::optional<NLS::Render::Context::RenderPassCommandInput>& GetPreparedThreadedPassInput() const
+    const std::optional<NLS::Render::RenderPassCommandInput>& GetPreparedThreadedPassInput() const
     {
         return m_preparedThreadedPassInput;
     }
 
-    std::optional<NLS::Render::Context::RenderPassCommandInput> ConsumePreparedThreadedPassInput()
+    std::optional<NLS::Render::RenderPassCommandInput> ConsumePreparedThreadedPassInput()
     {
         auto passInput = std::move(m_preparedThreadedPassInput);
         m_preparedThreadedPassInput.reset();
@@ -386,19 +404,19 @@ public:
     }
 
 protected:
-    void OnBeginFrame(const NLS::Render::Data::FrameDescriptor&) override
+    void OnBeginFrame(const NLS::Render::FrameDescriptor&) override
     {
         m_preparedThreadedPassInput.reset();
     }
 
-	virtual void Draw(Render::Data::PipelineState p_pso) override
+	virtual void Draw(Render::PipelineState p_pso) override
 	{
         const auto& debugSettings = GetViewDebugDrawSettings(m_renderer);
         if (!debugSettings.debugDrawEnabled || !debugSettings.debugDrawCameraIcons)
             return;
 
-        p_pso = Editor::Rendering::CreateEditorCameraIconPipelineState(p_pso);
-		auto& sceneDescriptor = m_renderer.GetDescriptor<Engine::Rendering::BaseSceneRenderer::SceneDescriptor>();
+        p_pso = CreateEditorCameraIconPipelineState(p_pso);
+		auto& sceneDescriptor = m_renderer.GetDescriptor<Engine::BaseSceneRenderer::SceneDescriptor>();
         if (sceneDescriptor.scene.GetFastAccessComponents().cameras.empty())
             return;
         const auto& frame = m_renderer.GetFrameDescriptor();
@@ -406,7 +424,7 @@ protected:
         const auto depthView = m_cameraDepthFramebuffer.GetOrCreateExplicitDepthStencilView("EditorCameraIconDepthView");
         if (depthView == nullptr)
             return;
-        if (NLS::Render::Context::DriverRendererAccess::IsThreadedRenderingEnabled(m_renderer.GetDriver()))
+        if (NLS::Render::DriverRendererAccess::IsThreadedRenderingEnabled(m_renderer.GetDriver()))
         {
             m_preparedThreadedPassInput = BuildThreadedPassInput(sceneDescriptor.scene, p_pso, depthView);
             return;
@@ -421,16 +439,21 @@ protected:
 		{
             auto actor = camera->gameobject();
 
-			if (actor->IsActive() && !Editor::Rendering::IsSceneObjectHidden(m_renderer, actor->GetInstanceID()))
+			if (actor->IsActive() && !IsSceneObjectHidden(m_renderer, actor->GetInstanceID()))
 			{
 				auto& mesh = *EDITOR_CONTEXT(editorResources)->GetMesh("Camera");
 				auto modelMatrix = CalculateCameraModelMatrix(*actor);
             const auto& iconSettings = GetViewDebugDrawSettings(m_renderer);
             const auto& frame = m_renderer.GetFrameDescriptor();
-            const auto icon = Editor::Rendering::ComputeSceneIconPresentation(*frame.camera,
-                actor->GetTransform()->GetWorldPosition(), frame.renderHeight,
-                EDITOR_CONTEXT(editorResources)->GetMesh("Camera")->GetBounds().size.y,
-                iconSettings.lightBillboardScale, iconSettings.icons3D, iconSettings.fadeGizmos, 2.0f);
+            const auto icon = ComputeSceneIconPresentation(*frame.camera,
+                                                           actor->GetTransform()->GetWorldPosition(),
+                                                           frame.renderHeight,
+                                                           EDITOR_CONTEXT(editorResources)->GetMesh("Camera")->GetBounds().size.y,
+                                                           iconSettings.lightBillboardScale,
+                                                           iconSettings.icons3D,
+                                                           iconSettings.fadeGizmos,
+                                                           2.0f,
+                                                           iconSettings.gizmoFadeSize);
             if (icon.opacity <= 0.0f) continue;
             modelMatrix = modelMatrix * Maths::Matrix4::Scaling(Maths::Vector3(icon.scale, icon.scale, icon.scale));
 
@@ -441,10 +464,10 @@ protected:
 	}
 
 private:
-    std::optional<NLS::Render::Context::RenderPassCommandInput> BuildThreadedPassInput(
-        Engine::SceneSystem::Scene& scene,
-        Render::Data::PipelineState pso,
-        const std::shared_ptr<NLS::Render::RHI::RHITextureView>& depthView)
+    std::optional<NLS::Render::RenderPassCommandInput> BuildThreadedPassInput(
+        Engine::Scene& scene,
+        Render::PipelineState pso,
+        const std::shared_ptr<NLS::Render::RHITextureView>& depthView)
     {
         auto* cameraMesh = EDITOR_CONTEXT(editorResources)->GetMesh("Camera");
         if (cameraMesh == nullptr)
@@ -455,14 +478,14 @@ private:
         }
 
         const auto& frameDescriptor = m_renderer.GetFrameDescriptor();
-        NLS::Render::Context::RenderPassCommandInput passInput;
-        passInput.kind = NLS::Render::Context::RenderPassCommandKind::Helper;
+        NLS::Render::RenderPassCommandInput passInput;
+        passInput.kind = NLS::Render::RenderPassCommandKind::Helper;
         passInput.debugName = "EditorDebugCamerasPass";
-        passInput.queueType = NLS::Render::RHI::QueueType::Graphics;
-        passInput.queueDependencyPolicy = NLS::Render::Context::QueueDependencyPolicy::Previous;
+        passInput.queueType = NLS::Render::QueueType::Graphics;
+        passInput.queueDependencyPolicy = NLS::Render::QueueDependencyPolicy::Previous;
         passInput.requiresFrameData = true;
         passInput.requiresObjectData = true;
-        passInput.targetsSwapchain = NLS::Render::FrameGraph::FrameTargetsSwapchain(frameDescriptor);
+        passInput.targetsSwapchain = NLS::Render::FrameTargetsSwapchain(frameDescriptor);
         passInput.renderWidth = frameDescriptor.renderWidth;
         passInput.renderHeight = frameDescriptor.renderHeight;
         passInput.usesColorAttachment = true;
@@ -470,37 +493,54 @@ private:
         passInput.clearDepth = true;
         passInput.writesDepthStencilAttachment = true;
         passInput.depthStencilAttachmentView = depthView;
-        NLS::Render::Context::TextureResourceAccess depthAccess;
+        NLS::Render::TextureResourceAccess depthAccess;
         depthAccess.texture = depthView->GetTexture();
         depthAccess.subresourceRange = depthView->GetDesc().subresourceRange;
-        depthAccess.mode = NLS::Render::Context::ResourceAccessMode::Write;
-        depthAccess.state = NLS::Render::RHI::ResourceState::DepthWrite;
-        depthAccess.stages = NLS::Render::RHI::PipelineStageMask::DepthStencil;
-        depthAccess.access = NLS::Render::RHI::AccessMask::DepthStencilRead |
-            NLS::Render::RHI::AccessMask::DepthStencilWrite;
+        depthAccess.mode = NLS::Render::ResourceAccessMode::Write;
+        depthAccess.state = NLS::Render::ResourceState::DepthWrite;
+        depthAccess.stages = NLS::Render::PipelineStageMask::DepthStencil;
+        depthAccess.access = NLS::Render::AccessMask::DepthStencilRead |
+            NLS::Render::AccessMask::DepthStencilWrite;
         passInput.textureResourceAccesses.push_back(std::move(depthAccess));
 
-        for (auto camera : scene.GetFastAccessComponents().cameras)
+        const auto& iconSettings = GetViewDebugDrawSettings(m_renderer);
+        const auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_renderer.GetDriver());
+        const auto makeCacheKey = [&]() -> std::optional<EditorIconCommandCacheKey>
         {
-            auto* actor = camera != nullptr ? camera->gameobject() : nullptr;
-            if (actor == nullptr || !actor->IsActive() || Editor::Rendering::IsSceneObjectHidden(m_renderer, actor->GetInstanceID()))
-                continue;
+            return BuildEditorIconCommandCacheKey(scene, *cameraMesh, m_cameraMaterial,
+                pso, frameDescriptor, device ? device->GetCacheIdentity() : 0u,
+                scene.GetFastAccessComponents().cameras.size(), iconSettings.lightBillboardScale,
+                iconSettings.icons3D, iconSettings.fadeGizmos,
+                m_renderer.GetDescriptor<Engine::BaseSceneRenderer::SceneDescriptor>().viewOptions.hiddenObjectIds);
+        };
+        const auto cacheKey = makeCacheKey();
+        if (!m_commandCache.Replay(cacheKey, m_renderer.GetFrameObjectBindingProvider(), passInput.recordedDrawCommands))
+        {
+            std::optional<NLS::Render::ScopedUniformBufferSnapshotBatch> snapshots;
+            if (cacheKey) snapshots.emplace();
+            for (auto camera : scene.GetFastAccessComponents().cameras)
+            {
+                auto* actor = camera != nullptr ? camera->gameobject() : nullptr;
+                if (actor == nullptr || !actor->IsActive() || IsSceneObjectHidden(m_renderer, actor->GetInstanceID()))
+                    continue;
 
-            auto modelMatrix = CalculateCameraModelMatrix(*actor);
-            const auto& iconSettings = GetViewDebugDrawSettings(m_renderer);
-            const auto& frame = m_renderer.GetFrameDescriptor();
-            const auto icon = Editor::Rendering::ComputeSceneIconPresentation(*frame.camera,
-                actor->GetTransform()->GetWorldPosition(), frame.renderHeight,
-                EDITOR_CONTEXT(editorResources)->GetMesh("Camera")->GetBounds().size.y,
-                iconSettings.lightBillboardScale, iconSettings.icons3D, iconSettings.fadeGizmos, 2.0f);
-            if (icon.opacity <= 0.0f) continue;
-            modelMatrix = modelMatrix * Maths::Matrix4::Scaling(Maths::Vector3(icon.scale, icon.scale, icon.scale));
-            m_debugModelRenderer.CaptureMeshDrawCommandsWithSingleMaterial(
-                pso,
-                *cameraMesh,
-                m_cameraMaterial,
-                modelMatrix,
-                passInput.recordedDrawCommands);
+                auto modelMatrix = CalculateCameraModelMatrix(*actor);
+                const auto& frame = m_renderer.GetFrameDescriptor();
+                const auto icon = ComputeSceneIconPresentation(*frame.camera,
+                                                               actor->GetTransform()->GetWorldPosition(),
+                                                               frame.renderHeight,
+                                                               cameraMesh->GetBounds().size.y,
+                                                               iconSettings.lightBillboardScale,
+                                                               iconSettings.icons3D,
+                                                               iconSettings.fadeGizmos,
+                                                               2.0f,
+                                                               iconSettings.gizmoFadeSize);
+                if (icon.opacity <= 0.0f) continue;
+                modelMatrix = modelMatrix * Maths::Matrix4::Scaling(Maths::Vector3(icon.scale, icon.scale, icon.scale));
+                CaptureEditorIcon(m_debugModelRenderer, pso, *cameraMesh, m_cameraMaterial,
+                    modelMatrix, passInput.recordedDrawCommands, cacheKey.has_value());
+            }
+            m_commandCache.Store(makeCacheKey(), passInput.recordedDrawCommands);
         }
 
         passInput.drawCount = static_cast<uint64_t>(passInput.recordedDrawCommands.size());
@@ -527,17 +567,18 @@ private:
         return passInput;
     }
 
-    Editor::Rendering::DebugModelRenderer m_debugModelRenderer;
-    NLS::Render::Resources::Material m_cameraMaterial;
-    NLS::Render::Buffers::Framebuffer m_cameraDepthFramebuffer;
-    std::optional<NLS::Render::Context::RenderPassCommandInput> m_preparedThreadedPassInput;
+    DebugModelRenderer m_debugModelRenderer;
+    NLS::Render::Material m_cameraMaterial;
+    NLS::Render::Framebuffer m_cameraDepthFramebuffer;
+    std::optional<NLS::Render::RenderPassCommandInput> m_preparedThreadedPassInput;
+    EditorIconCommandCache m_commandCache;
 };
 
-class DebugLightsRenderPass : public Render::Core::ARenderPass
+class DebugLightsRenderPass : public Render::ARenderPass
 {
 public:
-	DebugLightsRenderPass(Render::Core::CompositeRenderer& p_renderer)
-        : Render::Core::ARenderPass(p_renderer)
+	DebugLightsRenderPass(Render::CompositeRenderer& p_renderer)
+        : Render::ARenderPass(p_renderer)
         , m_debugModelRenderer(p_renderer)
 	{
 		m_lightMaterial.SetShader(EDITOR_CONTEXT(editorResources)->GetShader("Billboard"));
@@ -547,12 +588,12 @@ public:
 		m_lightMaterial.SetBlendable(true);
 	}
 
-    const std::optional<NLS::Render::Context::RenderPassCommandInput>& GetPreparedThreadedPassInput() const
+    const std::optional<NLS::Render::RenderPassCommandInput>& GetPreparedThreadedPassInput() const
     {
         return m_preparedThreadedPassInput;
     }
 
-    std::optional<NLS::Render::Context::RenderPassCommandInput> ConsumePreparedThreadedPassInput()
+    std::optional<NLS::Render::RenderPassCommandInput> ConsumePreparedThreadedPassInput()
     {
         auto passInput = std::move(m_preparedThreadedPassInput);
         m_preparedThreadedPassInput.reset();
@@ -560,22 +601,22 @@ public:
     }
 
 protected:
-    void OnBeginFrame(const NLS::Render::Data::FrameDescriptor&) override
+    void OnBeginFrame(const NLS::Render::FrameDescriptor&) override
     {
         m_preparedThreadedPassInput.reset();
     }
 
-	virtual void Draw(Render::Data::PipelineState p_pso) override
+	virtual void Draw(Render::PipelineState p_pso) override
 	{
         const auto& debugSettings = GetViewDebugDrawSettings(m_renderer);
         if (!debugSettings.debugDrawEnabled || !debugSettings.debugDrawLightIcons)
             return;
 
-		auto& sceneDescriptor = m_renderer.GetDescriptor<Engine::Rendering::BaseSceneRenderer::SceneDescriptor>();
-		p_pso = Editor::Rendering::CreateEditorTransparentOverlayPipelineState(p_pso);
+		auto& sceneDescriptor = m_renderer.GetDescriptor<Engine::BaseSceneRenderer::SceneDescriptor>();
+		p_pso = CreateEditorTransparentOverlayPipelineState(p_pso);
 
 		m_lightMaterial.Set<float>("u_Scale", debugSettings.lightBillboardScale * 0.1f);
-        if (NLS::Render::Context::DriverRendererAccess::IsThreadedRenderingEnabled(m_renderer.GetDriver()))
+        if (NLS::Render::DriverRendererAccess::IsThreadedRenderingEnabled(m_renderer.GetDriver()))
         {
             m_preparedThreadedPassInput = BuildThreadedPassInput(sceneDescriptor.scene, p_pso);
             return;
@@ -585,7 +626,7 @@ protected:
 		{
 			auto actor = light->gameobject();
 
-			if (actor->IsActive() && !Editor::Rendering::IsSceneObjectHidden(m_renderer, actor->GetInstanceID()))
+			if (actor->IsActive() && !IsSceneObjectHidden(m_renderer, actor->GetInstanceID()))
 			{
 				auto& mesh = *EDITOR_CONTEXT(editorResources)->GetMesh("Vertical_Plane");
                 auto modelMatrix = Maths::Matrix4::Translation(actor->GetTransform()->GetWorldPosition());
@@ -599,15 +640,20 @@ protected:
 
 				const auto& iconSettings = GetViewDebugDrawSettings(m_renderer);
                 const auto& frame = m_renderer.GetFrameDescriptor();
-                const auto icon = Editor::Rendering::ComputeSceneIconPresentation(*frame.camera,
-                    actor->GetTransform()->GetWorldPosition(), frame.renderHeight,
-                    EDITOR_CONTEXT(editorResources)->GetMesh("Vertical_Plane")->GetBounds().size.y,
-                    iconSettings.lightBillboardScale, iconSettings.icons3D, iconSettings.fadeGizmos);
+                const auto icon = ComputeSceneIconPresentation(*frame.camera,
+                                                               actor->GetTransform()->GetWorldPosition(),
+                                                               frame.renderHeight,
+                                                               EDITOR_CONTEXT(editorResources)->GetMesh("Vertical_Plane")->GetBounds().size.y,
+                                                               iconSettings.lightBillboardScale,
+                                                               iconSettings.icons3D,
+                                                               iconSettings.fadeGizmos,
+                                                               0.1f,
+                                                               iconSettings.gizmoFadeSize);
                 if (icon.opacity <= 0.0f) continue;
-                m_lightMaterial.Set<float>("u_Scale", Editor::Rendering::ComputeLightBillboardShaderScale(
+                m_lightMaterial.Set<float>("u_Scale", ComputeLightBillboardShaderScale(
                     *frame.camera, actor->GetTransform()->GetWorldPosition(), icon, iconSettings.icons3D));
                 const auto& lightColor = light->GetColor();
-				m_lightMaterial.Set<Render::Resources::Texture2D*>("u_DiffuseMap", lightTexture);
+				m_lightMaterial.Set<Render::Texture2D*>("u_DiffuseMap", lightTexture);
 				m_lightMaterial.Set<Maths::Vector4>("u_Diffuse", Maths::Vector4(lightColor.x, lightColor.y, lightColor.z, 0.75f * icon.opacity));
 
 				m_debugModelRenderer.DrawMeshWithSingleMaterial(p_pso, mesh, m_lightMaterial, modelMatrix);
@@ -616,32 +662,9 @@ protected:
 	}
 
 private:
-    struct ThreadedCommandCacheKey
-    {
-        const Engine::SceneSystem::Scene* scene = nullptr;
-        const NLS::Render::Resources::Mesh* mesh = nullptr;
-        const NLS::Render::Resources::Shader* shader = nullptr;
-        uint64_t shaderGeneration = 0u;
-        uint64_t renderContentRevision = 0u;
-        uint64_t fastAccessRevision = 0u;
-        uint64_t deviceIdentity = 0u;
-        uint64_t pipelineBits = 0u;
-        float billboardScale = 0.0f;
-        bool icons3D = true;
-        bool fadeGizmos = false;
-        std::vector<int32_t> hiddenIds;
-        Maths::Vector3 eye{};
-        Maths::Quaternion rotation{};
-        bool orthographic = false;
-        float projectionScale = 0.0f;
-        uint16_t viewportHeight = 0;
-
-        bool operator==(const ThreadedCommandCacheKey&) const = default;
-    };
-
-    std::optional<NLS::Render::Context::RenderPassCommandInput> BuildThreadedPassInput(
-        Engine::SceneSystem::Scene& scene,
-        Render::Data::PipelineState pso)
+    std::optional<NLS::Render::RenderPassCommandInput> BuildThreadedPassInput(
+        Engine::Scene& scene,
+        Render::PipelineState pso)
     {
         auto* lightMesh = EDITOR_CONTEXT(editorResources)->GetMesh("Vertical_Plane");
         if (lightMesh == nullptr)
@@ -652,71 +675,50 @@ private:
         }
 
         const auto& frameDescriptor = m_renderer.GetFrameDescriptor();
-        NLS::Render::Context::RenderPassCommandInput passInput;
-        passInput.kind = NLS::Render::Context::RenderPassCommandKind::Helper;
+        NLS::Render::RenderPassCommandInput passInput;
+        passInput.kind = NLS::Render::RenderPassCommandKind::Helper;
         passInput.debugName = "EditorDebugLightsPass";
-        passInput.queueType = NLS::Render::RHI::QueueType::Graphics;
-        passInput.queueDependencyPolicy = NLS::Render::Context::QueueDependencyPolicy::Previous;
+        passInput.queueType = NLS::Render::QueueType::Graphics;
+        passInput.queueDependencyPolicy = NLS::Render::QueueDependencyPolicy::Previous;
         passInput.requiresFrameData = true;
         passInput.requiresObjectData = true;
-        passInput.targetsSwapchain = NLS::Render::FrameGraph::FrameTargetsSwapchain(frameDescriptor);
+        passInput.targetsSwapchain = NLS::Render::FrameTargetsSwapchain(frameDescriptor);
         passInput.renderWidth = frameDescriptor.renderWidth;
         passInput.renderHeight = frameDescriptor.renderHeight;
         passInput.usesColorAttachment = true;
         passInput.usesDepthStencilAttachment = true;
 
-        const auto explicitDevice =
-            NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_renderer.GetDriver());
-        const auto* lightShader = m_lightMaterial.GetShader();
-        const ThreadedCommandCacheKey cacheKey {
-            &scene,
-            lightMesh,
-            lightShader,
-            lightShader != nullptr ? lightShader->GetGeneration() : 0u,
-            scene.GetRenderContentRevision(),
-            scene.GetFastAccessComponentsRevision(),
-            explicitDevice != nullptr ? explicitDevice->GetCacheIdentity() : 0u,
-            pso.bits.to_ullong(),
-            GetViewDebugDrawSettings(m_renderer).lightBillboardScale,
-            GetViewDebugDrawSettings(m_renderer).icons3D,
-            GetViewDebugDrawSettings(m_renderer).fadeGizmos,
-            m_renderer.GetDescriptor<Engine::Rendering::BaseSceneRenderer::SceneDescriptor>().viewOptions.hiddenObjectIds,
-            frameDescriptor.camera->GetPosition(),
-            frameDescriptor.camera->GetRotation(),
-            frameDescriptor.camera->GetProjectionMode() == Render::Settings::EProjectionMode::ORTHOGRAPHIC,
-            frameDescriptor.camera->GetProjectionMode() == Render::Settings::EProjectionMode::ORTHOGRAPHIC ? frameDescriptor.camera->GetSize() : frameDescriptor.camera->GetFov(),
-            frameDescriptor.renderHeight
+        const auto& iconSettings = GetViewDebugDrawSettings(m_renderer);
+        const auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_renderer.GetDriver());
+        const auto makeCacheKey = [&]() -> std::optional<EditorIconCommandCacheKey>
+        {
+            // Built-in icon textures can be reloaded without a scene mutation.
+            // Stamp every light-icon resource, including types absent last frame.
+            if (!iconSettings.icons3D || iconSettings.fadeGizmos ||
+                scene.GetFastAccessComponents().lights.size() > kMaxCachedEditorIconCommands)
+                return std::nullopt;
+            std::array<Render::Texture2D*, 5u> iconTextures{};
+            const std::array types { Render::ELightType::POINT, Render::ELightType::SPOT,
+                Render::ELightType::DIRECTIONAL, Render::ELightType::AMBIENT_BOX,
+                Render::ELightType::AMBIENT_SPHERE };
+            for (size_t i = 0u; i < types.size(); ++i)
+                iconTextures[i] = EDITOR_CONTEXT(editorResources)->GetTexture(*GetLightTypeTextureName(types[i]));
+            return BuildEditorIconCommandCacheKey(scene, *lightMesh, m_lightMaterial,
+                pso, frameDescriptor, device ? device->GetCacheIdentity() : 0u,
+                scene.GetFastAccessComponents().lights.size(), iconSettings.lightBillboardScale,
+                iconSettings.icons3D, iconSettings.fadeGizmos,
+                m_renderer.GetDescriptor<Engine::BaseSceneRenderer::SceneDescriptor>().viewOptions.hiddenObjectIds,
+                iconTextures);
         };
-        bool canReuseCachedCommands =
-            m_threadedCommandCacheKey.has_value() &&
-            *m_threadedCommandCacheKey == cacheKey &&
-            Editor::Rendering::CanCacheEditorDrawCommands(m_cachedThreadedDrawCommands);
-        if (canReuseCachedCommands)
+        const auto cacheKey = makeCacheKey();
+        if (!m_commandCache.Replay(cacheKey, m_renderer.GetFrameObjectBindingProvider(), passInput.recordedDrawCommands))
         {
-            std::shared_ptr<NLS::Render::RHI::RHIBindingSet> currentFrameBindingSet;
-            auto* bindingProvider = m_renderer.GetFrameObjectBindingProvider();
-            canReuseCachedCommands =
-                bindingProvider != nullptr &&
-                bindingProvider->CaptureFrameBindingSet(currentFrameBindingSet);
-            if (canReuseCachedCommands)
-            {
-                passInput.recordedDrawCommands = m_cachedThreadedDrawCommands;
-                for (auto& drawCommand : passInput.recordedDrawCommands)
-                    drawCommand.frameBindingSet = currentFrameBindingSet;
-            }
-            else
-            {
-                m_threadedCommandCacheKey.reset();
-                m_cachedThreadedDrawCommands.clear();
-            }
-        }
-
-        if (!canReuseCachedCommands)
-        {
+            std::optional<NLS::Render::ScopedUniformBufferSnapshotBatch> snapshots;
+            if (cacheKey) snapshots.emplace();
             for (auto light : scene.GetFastAccessComponents().lights)
             {
                 auto* actor = light != nullptr ? light->gameobject() : nullptr;
-                if (actor == nullptr || !actor->IsActive() || Editor::Rendering::IsSceneObjectHidden(m_renderer, actor->GetInstanceID()))
+                if (actor == nullptr || !actor->IsActive() || IsSceneObjectHidden(m_renderer, actor->GetInstanceID()))
                     continue;
 
                 auto lightTypeTextureName = GetLightTypeTextureName(light->GetData()->type);
@@ -726,38 +728,28 @@ private:
                     nullptr;
                 const auto& iconSettings = GetViewDebugDrawSettings(m_renderer);
                 const auto& frame = m_renderer.GetFrameDescriptor();
-                const auto icon = Editor::Rendering::ComputeSceneIconPresentation(*frame.camera,
-                    actor->GetTransform()->GetWorldPosition(), frame.renderHeight,
-                    EDITOR_CONTEXT(editorResources)->GetMesh("Vertical_Plane")->GetBounds().size.y,
-                    iconSettings.lightBillboardScale, iconSettings.icons3D, iconSettings.fadeGizmos);
+                const auto icon = ComputeSceneIconPresentation(*frame.camera,
+                                                               actor->GetTransform()->GetWorldPosition(),
+                                                               frame.renderHeight,
+                                                               EDITOR_CONTEXT(editorResources)->GetMesh("Vertical_Plane")->GetBounds().size.y,
+                                                               iconSettings.lightBillboardScale,
+                                                               iconSettings.icons3D,
+                                                               iconSettings.fadeGizmos,
+                                                               0.1f,
+                                                               iconSettings.gizmoFadeSize);
                 if (icon.opacity <= 0.0f) continue;
-                m_lightMaterial.Set<float>("u_Scale", Editor::Rendering::ComputeLightBillboardShaderScale(
+                m_lightMaterial.Set<float>("u_Scale", ComputeLightBillboardShaderScale(
                     *frame.camera, actor->GetTransform()->GetWorldPosition(), icon, iconSettings.icons3D));
                 const auto& lightColor = light->GetColor();
-                m_lightMaterial.Set<Render::Resources::Texture2D*>("u_DiffuseMap", lightTexture);
+                m_lightMaterial.Set<Render::Texture2D*>("u_DiffuseMap", lightTexture);
                 m_lightMaterial.Set<Maths::Vector4>("u_Diffuse", Maths::Vector4(lightColor.x, lightColor.y, lightColor.z, 0.75f * icon.opacity));
 
                 auto modelMatrix = Maths::Matrix4::Translation(actor->GetTransform()->GetWorldPosition());
-                m_debugModelRenderer.CaptureMeshDrawCommandsWithSingleMaterial(
-                    pso,
-                    *lightMesh,
-                    m_lightMaterial,
-                    modelMatrix,
-                    passInput.recordedDrawCommands);
+                CaptureEditorIcon(m_debugModelRenderer, pso, *lightMesh, m_lightMaterial,
+                    modelMatrix, passInput.recordedDrawCommands, cacheKey.has_value());
             }
 
-            if (Editor::Rendering::CanCacheEditorDrawCommands(passInput.recordedDrawCommands))
-            {
-                m_cachedThreadedDrawCommands = passInput.recordedDrawCommands;
-                for (auto& drawCommand : m_cachedThreadedDrawCommands)
-                    drawCommand.frameBindingSet.reset();
-                m_threadedCommandCacheKey = cacheKey;
-            }
-            else
-            {
-                m_threadedCommandCacheKey.reset();
-                m_cachedThreadedDrawCommands.clear();
-            }
+            m_commandCache.Store(makeCacheKey(), passInput.recordedDrawCommands);
         }
 
         passInput.drawCount = static_cast<uint64_t>(passInput.recordedDrawCommands.size());
@@ -784,33 +776,32 @@ private:
         return passInput;
     }
 
-    Editor::Rendering::DebugModelRenderer m_debugModelRenderer;
-    NLS::Render::Resources::Material m_lightMaterial;
-    std::optional<NLS::Render::Context::RenderPassCommandInput> m_preparedThreadedPassInput;
-    std::optional<ThreadedCommandCacheKey> m_threadedCommandCacheKey;
-    std::vector<NLS::Render::Context::RecordedDrawCommandInput> m_cachedThreadedDrawCommands;
+    DebugModelRenderer m_debugModelRenderer;
+    NLS::Render::Material m_lightMaterial;
+    std::optional<NLS::Render::RenderPassCommandInput> m_preparedThreadedPassInput;
+    EditorIconCommandCache m_commandCache;
 };
 
-class DebugGameObjectRenderPass : public Render::Core::ARenderPass
+class DebugGameObjectRenderPass : public Render::ARenderPass
 {
 public:
-	DebugGameObjectRenderPass(Render::Core::CompositeRenderer& p_renderer)
-        : Render::Core::ARenderPass(p_renderer)
+	DebugGameObjectRenderPass(Render::CompositeRenderer& p_renderer)
+        : Render::ARenderPass(p_renderer)
         , m_debugModelRenderer(p_renderer)
 	{
 	}
 
-    const std::vector<NLS::Render::Context::RenderPassCommandInput>& GetPreparedThreadedPassInputs() const
+    const std::vector<NLS::Render::RenderPassCommandInput>& GetPreparedThreadedPassInputs() const
     {
         return m_preparedThreadedPassInputs;
     }
 
-    const std::vector<NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata>& GetPreparedThreadedPassMetadata() const
+    const std::vector<NLS::Render::ThreadedRenderScenePassMetadata>& GetPreparedThreadedPassMetadata() const
     {
         return m_preparedThreadedPassMetadata;
     }
 
-    std::vector<NLS::Render::Context::RenderPassCommandInput> ConsumePreparedThreadedPassInputs()
+    std::vector<NLS::Render::RenderPassCommandInput> ConsumePreparedThreadedPassInputs()
     {
         auto passInputs = std::move(m_preparedThreadedPassInputs);
         m_preparedThreadedPassInputs.clear();
@@ -833,22 +824,22 @@ public:
     bool ManagesOwnRenderPass() const override { return true; }
 
 protected:
-    void OnBeginFrame(const NLS::Render::Data::FrameDescriptor&) override
+    void OnBeginFrame(const NLS::Render::FrameDescriptor&) override
     {
         m_preparedThreadedPassInputs.clear();
         m_preparedThreadedPassMetadata.clear();
     }
 
-    virtual void Draw(Render::Data::PipelineState p_pso) override
+    virtual void Draw(Render::PipelineState p_pso) override
     {
-        if (!m_renderer.HasDescriptor<Editor::Rendering::DebugSceneRenderer::DebugSceneDescriptor>())
+        if (!m_renderer.HasDescriptor<DebugSceneRenderer::DebugSceneDescriptor>())
             return;
 
-        auto& debugSceneDescriptor = m_renderer.GetDescriptor<Editor::Rendering::DebugSceneRenderer::DebugSceneDescriptor>();
+        auto& debugSceneDescriptor = m_renderer.GetDescriptor<DebugSceneRenderer::DebugSceneDescriptor>();
         auto selectedGameObjects = debugSceneDescriptor.selectedGameObjects;
         if (selectedGameObjects.empty() && debugSceneDescriptor.selectedGameObject)
             selectedGameObjects.push_back(debugSceneDescriptor.selectedGameObject);
-        std::erase_if(selectedGameObjects, [this](const auto* object) { return !object || Editor::Rendering::IsSceneObjectHidden(m_renderer, object->GetInstanceID()); });
+        std::erase_if(selectedGameObjects, [this](const auto* object) { return !object || IsSceneObjectHidden(m_renderer, object->GetInstanceID()); });
         auto* selectedGameObject = selectedGameObjects.empty() ? nullptr : selectedGameObjects.front();
         const auto* prefabDragProxy = debugSceneDescriptor.prefabDragProxy.has_value()
             ? &*debugSceneDescriptor.prefabDragProxy
@@ -858,7 +849,7 @@ protected:
         {
             if (prefabDragProxy != nullptr)
             {
-                Editor::Rendering::SubmitPrefabDragProxyDebugPrimitives(
+                SubmitPrefabDragProxyDebugPrimitives(
                     GetDebugDrawService(),
                     *prefabDragProxy);
             }
@@ -866,7 +857,7 @@ protected:
         }
 
         const bool usesThreadedRendering =
-            NLS::Render::Context::DriverRendererAccess::IsThreadedRenderingEnabled(m_renderer.GetDriver());
+            NLS::Render::DriverRendererAccess::IsThreadedRenderingEnabled(m_renderer.GetDriver());
         if (usesThreadedRendering && IsDeferredThreadedFramePublishSkipped(m_renderer))
         {
             if (ShouldLogEditorHelperDiagnostics(m_renderer.GetDriver()))
@@ -877,14 +868,14 @@ protected:
             return;
         }
 
-		if (Editor::Rendering::OutlineRenderer::ShouldIncludeInThreadedFrame(true, selectedGameObject))
+		if (OutlineRenderer::ShouldIncludeInThreadedFrame(true, selectedGameObject))
 		{
             const auto& debugSettings = GetViewDebugDrawSettings(m_renderer);
             const auto& debugDrawItems = PrepareDebugGameObjectDebugDrawItems(selectedGameObjects, debugSettings);
             ApplyDebugDrawSettings(debugSettings);
             if (prefabDragProxy != nullptr)
             {
-                Editor::Rendering::SubmitPrefabDragProxyDebugPrimitives(
+                SubmitPrefabDragProxyDebugPrimitives(
                     GetDebugDrawService(),
                     *prefabDragProxy);
             }
@@ -927,7 +918,7 @@ protected:
 		}
 
     static bool ShouldSubmitDebugGameObjectElements(
-        const Editor::Settings::EditorDebugDrawSettingsObject& debugSettings)
+        const EditorDebugDrawSettingsObject& debugSettings)
     {
         return debugSettings.debugDrawEnabled &&
             (debugSettings.debugDrawBounds ||
@@ -936,8 +927,8 @@ protected:
     }
 
 	void DrawGameObjectDebugElements(
-        const Editor::Rendering::DebugGameObjectDebugDrawItems& debugDrawItems,
-        const Editor::Settings::EditorDebugDrawSettingsObject& debugSettings)
+        const DebugGameObjectDebugDrawItems& debugDrawItems,
+        const EditorDebugDrawSettingsObject& debugSettings)
 	{
         /* Render selected mesh bounds */
         if (debugSettings.debugDrawBounds)
@@ -958,7 +949,7 @@ protected:
         }
 
 // 			/* Render the actor collider */
-// 			if (p_actor.GetComponent<Engine::Components::CPhysicalObject>())
+// 			if (p_actor.GetComponent<Engine::CPhysicalObject>())
 // 			{
 // 				DrawGameObjectCollider(p_actor);
 // 			}
@@ -989,11 +980,11 @@ protected:
 		const Maths::Vector3& h
 	)
 	{
-		Render::Debug::DebugDrawSubmitOptions options;
-		options.category = Render::Debug::DebugDrawCategory::Camera;
+		Render::DebugDrawSubmitOptions options;
+		options.category = Render::DebugDrawCategory::Camera;
 		options.style.color = kFrustumColor;
 		options.style.lineWidth = 1.0f;
-		options.style.depthMode = Render::Debug::DebugDrawDepthMode::AlwaysOnTop;
+		options.style.depthMode = Render::DebugDrawDepthMode::AlwaysOnTop;
 
 		const std::array<Vector3, 8u> corners = {
 			pos + forward * nearPlane + a,
@@ -1006,10 +997,10 @@ protected:
 			pos + forward * farPlane + h
 		};
 
-		Render::Debug::SubmitFrustum(GetDebugDrawService(), corners, options);
+		Render::SubmitFrustum(GetDebugDrawService(), corners, options);
 	}
 
-	void DrawCameraPerspectiveFrustum(std::pair<uint16_t, uint16_t>& p_size, Engine::Components::CameraComponent& p_camera)
+	void DrawCameraPerspectiveFrustum(std::pair<uint16_t, uint16_t>& p_size, Engine::CameraComponent& p_camera)
 	{
 		const auto& owner = *p_camera.gameobject();
 		auto& camera = *p_camera.GetCamera();
@@ -1045,7 +1036,7 @@ protected:
 		DrawFrustumLines(cameraPos, cameraForward, nearPlane, farPlane, a, b, c, d, e, f, g, h);
 	}
 
-	void DrawCameraOrthographicFrustum(std::pair<uint16_t, uint16_t>& p_size, Engine::Components::CameraComponent& p_camera)
+	void DrawCameraOrthographicFrustum(std::pair<uint16_t, uint16_t>& p_size, Engine::CameraComponent& p_camera)
 	{
 		auto& owner = *p_camera.gameobject();
 		auto& camera = *p_camera.GetCamera();
@@ -1072,7 +1063,7 @@ protected:
 		DrawFrustumLines(cameraPos, cameraForward, nearPlane, farPlane, a, b, c, d, a, b, c, d);
 	}
 
-	void DrawCameraFrustum(Engine::Components::CameraComponent& p_camera)
+	void DrawCameraFrustum(Engine::CameraComponent& p_camera)
 	{
 		const auto& frameDescriptor = m_renderer.GetFrameDescriptor();
 		std::pair<uint16_t, uint16_t> viewSize = {
@@ -1082,11 +1073,11 @@ protected:
 
 		switch (p_camera.GetProjectionMode())
 		{
-		case Render::Settings::EProjectionMode::ORTHOGRAPHIC:
+		case Render::EProjectionMode::ORTHOGRAPHIC:
 			DrawCameraOrthographicFrustum(viewSize, p_camera);
 			break;
 
-		case Render::Settings::EProjectionMode::PERSPECTIVE:
+		case Render::EProjectionMode::PERSPECTIVE:
 			DrawCameraPerspectiveFrustum(viewSize, p_camera);
 			break;
 		}
@@ -1094,14 +1085,14 @@ protected:
 
 	void DrawGameObjectCollider(Engine::GameObject& p_actor)
 	{
-// 		using namespace Engine::Components;
+// 		using namespace NLS::Engine;
 // 		using namespace OvPhysics::Entities;
 // 
 // 		auto pso = m_renderer.CreatePipelineState();
 // 		pso.depthTest = false;
 // 
 // 		/* Draw the box collider if any */
-// 		if (auto boxColliderComponent = p_actor.GetComponent<Engine::Components::CPhysicalBox>(); boxColliderComponent)
+// 		if (auto boxColliderComponent = p_actor.GetComponent<Engine::CPhysicalBox>(); boxColliderComponent)
 // 		{
 // 			SubmitBox(
 // 				pso,
@@ -1114,7 +1105,7 @@ protected:
 // 		}
 // 
 // 		/* Draw the sphere collider if any */
-// 		if (auto sphereColliderComponent = p_actor.GetComponent<Engine::Components::CPhysicalSphere>(); sphereColliderComponent)
+// 		if (auto sphereColliderComponent = p_actor.GetComponent<Engine::CPhysicalSphere>(); sphereColliderComponent)
 // 		{
 // 			Vector3 actorScale = p_actor.transform.GetWorldScale();
 // 			float radius = sphereColliderComponent->GetRadius() * std::max(std::max(std::max(actorScale.x, actorScale.y), actorScale.z), 0.0f);
@@ -1130,7 +1121,7 @@ protected:
 // 		}
 // 
 // 		/* Draw the capsule collider if any */
-// 		if (auto capsuleColliderComponent = p_actor.GetComponent<Engine::Components::CPhysicalCapsule>(); capsuleColliderComponent)
+// 		if (auto capsuleColliderComponent = p_actor.GetComponent<Engine::CPhysicalCapsule>(); capsuleColliderComponent)
 // 		{
 // 			Vector3 actorScale = p_actor.transform.GetWorldScale();
 // 			float radius = abs(capsuleColliderComponent->GetRadius() * std::max(std::max(actorScale.x, actorScale.z), 0.f));
@@ -1148,24 +1139,24 @@ protected:
 // 		}
 	}
 
-	void DrawLightVolume(Engine::Components::LightComponent& p_light)
+	void DrawLightVolume(Engine::LightComponent& p_light)
 	{
-		Render::Debug::DebugDrawSubmitOptions options;
-		options.category = Render::Debug::DebugDrawCategory::Lighting;
+		Render::DebugDrawSubmitOptions options;
+		options.category = Render::DebugDrawCategory::Lighting;
 		options.style.color = kLightVolumeColor;
 		options.style.lineWidth = 1.0f;
-		options.style.depthMode = Render::Debug::DebugDrawDepthMode::AlwaysOnTop;
+		options.style.depthMode = Render::DebugDrawDepthMode::AlwaysOnTop;
 
-		Render::Debug::SubmitLightVolume(GetDebugDrawService(), *p_light.GetData(), options);
+		Render::SubmitLightVolume(GetDebugDrawService(), *p_light.GetData(), options);
 	}
 
-	void DrawMeshBounds(const Editor::Rendering::DebugGameObjectDebugDrawItems::SelectionMeshItem& item)
+	void DrawMeshBounds(const DebugGameObjectDebugDrawItems::SelectionMeshItem& item)
 	{
         if (item.meshRenderer == nullptr || item.mesh == nullptr)
             return;
 
         const auto& bounds = item.mesh->GetBounds();
-        const auto center = Render::Geometry::TransformPoint(item.worldMatrix, bounds.center);
+        const auto center = Render::TransformPoint(item.worldMatrix, bounds.center);
         const auto halfExtents = Maths::Vector3{
             std::abs(bounds.size.x * item.worldScale.x),
             std::abs(bounds.size.y * item.worldScale.y),
@@ -1178,14 +1169,14 @@ protected:
 			halfExtents,
 			kDebugBoundsColor,
 			1.0f,
-			Render::Debug::DebugDrawCategory::Bounds
+			Render::DebugDrawCategory::Bounds
 		);
 	}
 
 private:
-    const Editor::Rendering::DebugGameObjectDebugDrawItems& PrepareDebugGameObjectDebugDrawItems(
+    const DebugGameObjectDebugDrawItems& PrepareDebugGameObjectDebugDrawItems(
         std::span<Engine::GameObject* const> selectedGameObjects,
-        const Editor::Settings::EditorDebugDrawSettingsObject& debugSettings)
+        const EditorDebugDrawSettingsObject& debugSettings)
     {
         NLS_PROFILE_NAMED_SCOPE("DebugGameObject::CollectSelectedItems");
         CollectSelectedDebugGameObjectsDebugDrawItems(
@@ -1199,39 +1190,39 @@ private:
                     ? m_renderer.GetFrameDescriptor().camera->GetGeometryFrustum()
                     : nullptr,
                 true,
-                m_renderer.GetDescriptor<Engine::Rendering::BaseSceneRenderer::SceneDescriptor>().viewOptions.hiddenObjectIds
+                m_renderer.GetDescriptor<Engine::BaseSceneRenderer::SceneDescriptor>().viewOptions.hiddenObjectIds
             });
         return m_debugDrawScratchItems;
     }
 
-	void ApplyDebugDrawSettings(const Editor::Settings::EditorDebugDrawSettingsObject& debugSettings)
+	void ApplyDebugDrawSettings(const EditorDebugDrawSettingsObject& debugSettings)
 	{
 		auto& debugDrawService = GetDebugDrawService();
 		debugDrawService.SetEnabled(debugSettings.debugDrawEnabled);
-		debugDrawService.SetCategoryEnabled(Render::Debug::DebugDrawCategory::Grid, debugSettings.debugDrawGrid);
-		debugDrawService.SetCategoryEnabled(Render::Debug::DebugDrawCategory::Bounds, debugSettings.debugDrawBounds);
-		debugDrawService.SetCategoryEnabled(Render::Debug::DebugDrawCategory::Camera, debugSettings.debugDrawCamera);
-		debugDrawService.SetCategoryEnabled(Render::Debug::DebugDrawCategory::Lighting, debugSettings.debugDrawLighting);
+		debugDrawService.SetCategoryEnabled(Render::DebugDrawCategory::Grid, debugSettings.debugDrawGrid);
+		debugDrawService.SetCategoryEnabled(Render::DebugDrawCategory::Bounds, debugSettings.debugDrawBounds);
+		debugDrawService.SetCategoryEnabled(Render::DebugDrawCategory::Camera, debugSettings.debugDrawCamera);
+		debugDrawService.SetCategoryEnabled(Render::DebugDrawCategory::Lighting, debugSettings.debugDrawLighting);
 	}
 
-    Render::Debug::DebugDrawService& GetDebugDrawService()
+    Render::DebugDrawService& GetDebugDrawService()
     {
         auto* debugDrawService = m_renderer.GetDebugDrawService();
         NLS_ASSERT(debugDrawService != nullptr, "Cannot find DebugDrawService attached to this renderer");
         return *debugDrawService;
     }
 
-    Editor::Rendering::OutlineRenderer& GetOutlineRenderer()
+    OutlineRenderer& GetOutlineRenderer()
     {
         if (m_outlineRenderer == nullptr)
-            m_outlineRenderer = std::make_unique<Editor::Rendering::OutlineRenderer>(m_renderer, m_debugModelRenderer);
+            m_outlineRenderer = std::make_unique<OutlineRenderer>(m_renderer, m_debugModelRenderer);
         return *m_outlineRenderer;
     }
 
-    Editor::Rendering::SelectionOutlineMaskRenderer& GetSelectionOutlineMaskRenderer()
+    SelectionOutlineMaskRenderer& GetSelectionOutlineMaskRenderer()
     {
         if (m_selectionOutlineMaskRenderer == nullptr)
-            m_selectionOutlineMaskRenderer = std::make_unique<Editor::Rendering::SelectionOutlineMaskRenderer>(m_renderer);
+            m_selectionOutlineMaskRenderer = std::make_unique<SelectionOutlineMaskRenderer>(m_renderer);
         return *m_selectionOutlineMaskRenderer;
     }
 
@@ -1240,9 +1231,9 @@ private:
         const Maths::Vector3& end,
         const Maths::Vector3& color,
         const float lineWidth = 1.0f,
-		const Render::Debug::DebugDrawCategory category = Render::Debug::DebugDrawCategory::General)
+		const Render::DebugDrawCategory category = Render::DebugDrawCategory::General)
     {
-		Render::Debug::DebugDrawSubmitOptions options;
+		Render::DebugDrawSubmitOptions options;
 		options.category = category;
 		options.style.color = color;
 		options.style.lineWidth = lineWidth;
@@ -1255,13 +1246,13 @@ private:
         const Maths::Vector3& size,
         const Maths::Vector3& color,
         const float lineWidth = 1.0f,
-		const Render::Debug::DebugDrawCategory category = Render::Debug::DebugDrawCategory::General)
+		const Render::DebugDrawCategory category = Render::DebugDrawCategory::General)
     {
-		Render::Debug::DebugDrawSubmitOptions options;
+		Render::DebugDrawSubmitOptions options;
 		options.category = category;
 		options.style.color = color;
 		options.style.lineWidth = lineWidth;
-        Render::Debug::SubmitBox(GetDebugDrawService(), position, rotation, size, options);
+        Render::SubmitBox(GetDebugDrawService(), position, rotation, size, options);
     }
 
     void SubmitSphere(
@@ -1270,13 +1261,13 @@ private:
         const float radius,
         const Maths::Vector3& color,
         const float lineWidth = 1.0f,
-		const Render::Debug::DebugDrawCategory category = Render::Debug::DebugDrawCategory::General)
+		const Render::DebugDrawCategory category = Render::DebugDrawCategory::General)
     {
-		Render::Debug::DebugDrawSubmitOptions options;
+		Render::DebugDrawSubmitOptions options;
 		options.category = category;
 		options.style.color = color;
 		options.style.lineWidth = lineWidth;
-        Render::Debug::SubmitSphere(GetDebugDrawService(), position, rotation, radius, options);
+        Render::SubmitSphere(GetDebugDrawService(), position, rotation, radius, options);
     }
 
     void SubmitCapsule(
@@ -1286,20 +1277,20 @@ private:
         const float height,
         const Maths::Vector3& color,
         const float lineWidth = 1.0f,
-		const Render::Debug::DebugDrawCategory category = Render::Debug::DebugDrawCategory::General)
+		const Render::DebugDrawCategory category = Render::DebugDrawCategory::General)
     {
-		Render::Debug::DebugDrawSubmitOptions options;
+		Render::DebugDrawSubmitOptions options;
 		options.category = category;
 		options.style.color = color;
 		options.style.lineWidth = lineWidth;
-        Render::Debug::SubmitCapsule(GetDebugDrawService(), position, rotation, radius, height, options);
+        Render::SubmitCapsule(GetDebugDrawService(), position, rotation, radius, height, options);
     }
 
-    Editor::Rendering::SelectionOutlinePreparedOutput BuildThreadedPassInput(
+    SelectionOutlinePreparedOutput BuildThreadedPassInput(
         Engine::GameObject& selectedGameObject,
-        const Editor::Rendering::DebugSceneRenderer::DebugSceneDescriptor& debugSceneDescriptor,
-        NLS::Render::Data::PipelineState p_pso,
-        const Editor::Rendering::DebugGameObjectDebugDrawItems& debugDrawItems)
+        const DebugSceneRenderer::DebugSceneDescriptor& debugSceneDescriptor,
+        NLS::Render::PipelineState p_pso,
+        const DebugGameObjectDebugDrawItems& debugDrawItems)
     {
         NLS_PROFILE_NAMED_SCOPE("DebugGameObject::BuildThreadedPassInput");
 
@@ -1326,13 +1317,13 @@ private:
         {
             releaseSelectionOwnedPreparedFrameReservation();
 
-            Editor::Rendering::SelectionOutlinePreparedOutput missingDepthOutput;
+            SelectionOutlinePreparedOutput missingDepthOutput;
             missingDepthOutput.selectedItemCount =
                 static_cast<uint64_t>(debugDrawItems.selectionMeshItems.size() + debugDrawItems.cameras.size());
             if (missingDepthOutput.selectedItemCount > 0u)
             {
                 missingDepthOutput.fallbackDecision = {
-                    Editor::Rendering::SelectionOutlineFallbackReason::MissingSceneDepth,
+                    SelectionOutlineFallbackReason::MissingSceneDepth,
                     missingDepthOutput.selectedItemCount
                 };
             }
@@ -1358,17 +1349,17 @@ private:
         {
             NLS_LOG_INFO(
                 "[DebugSceneRenderer] Selection outline screen-space fallback reason=" +
-                    std::string(Editor::Rendering::SelectionOutlineFallbackReasonToString(maskOutput.fallbackDecision->reason)) +
+                    std::string(SelectionOutlineFallbackReasonToString(maskOutput.fallbackDecision->reason)) +
                 " selectedItems=" +
                 std::to_string(maskOutput.fallbackDecision->selectedItemCount));
         }
-        if (Editor::Rendering::ResolveSelectionOutlineFallbackAction(maskOutput.fallbackDecision->reason) !=
-            Editor::Rendering::SelectionOutlineFallbackAction::LegacyShell)
+        if (ResolveSelectionOutlineFallbackAction(maskOutput.fallbackDecision->reason) !=
+            SelectionOutlineFallbackAction::LegacyShell)
         {
             releaseSelectionOwnedPreparedFrameReservation();
             return maskOutput;
         }
-        if (!Editor::Rendering::SelectionOutlineLegacyShellFallbackIsAttachmentCompatible(
+        if (!SelectionOutlineLegacyShellFallbackIsAttachmentCompatible(
                 m_renderer.GetFrameDescriptor(),
                 selectionOutlineDepthView))
         {
@@ -1381,15 +1372,15 @@ private:
             return maskOutput;
         }
 
-        NLS::Render::Context::RenderPassCommandInput passInput;
+        NLS::Render::RenderPassCommandInput passInput;
         const auto& frameDescriptor = m_renderer.GetFrameDescriptor();
-        passInput.kind = NLS::Render::Context::RenderPassCommandKind::Helper;
+        passInput.kind = NLS::Render::RenderPassCommandKind::Helper;
         passInput.debugName = kLegacyEditorSelectionPassName;
-        passInput.queueType = NLS::Render::RHI::QueueType::Graphics;
-        passInput.queueDependencyPolicy = NLS::Render::Context::QueueDependencyPolicy::Previous;
+        passInput.queueType = NLS::Render::QueueType::Graphics;
+        passInput.queueDependencyPolicy = NLS::Render::QueueDependencyPolicy::Previous;
         passInput.requiresFrameData = true;
         passInput.requiresObjectData = true;
-        passInput.targetsSwapchain = NLS::Render::FrameGraph::FrameTargetsSwapchain(frameDescriptor);
+        passInput.targetsSwapchain = NLS::Render::FrameTargetsSwapchain(frameDescriptor);
         passInput.renderWidth = frameDescriptor.renderWidth;
         passInput.renderHeight = frameDescriptor.renderHeight;
         passInput.usesColorAttachment = true;
@@ -1412,21 +1403,21 @@ private:
         maskOutput.passInputs.push_back(std::move(passInput));
         maskOutput.metadata.clear();
         maskOutput.metadata.push_back(
-            Editor::Rendering::BuildSelectionOutlineLegacyShellMetadata(maskOutput.passInputs.back()));
+            BuildSelectionOutlineLegacyShellMetadata(maskOutput.passInputs.back()));
         return maskOutput;
     }
 
 private:
-    Editor::Rendering::DebugModelRenderer m_debugModelRenderer;
-    std::unique_ptr<Editor::Rendering::OutlineRenderer> m_outlineRenderer;
-    std::unique_ptr<Editor::Rendering::SelectionOutlineMaskRenderer> m_selectionOutlineMaskRenderer;
-    Editor::Rendering::DebugGameObjectDebugDrawItems m_debugDrawScratchItems;
-    std::vector<NLS::Render::Context::RenderPassCommandInput> m_preparedThreadedPassInputs;
-    std::vector<NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata> m_preparedThreadedPassMetadata;
+    DebugModelRenderer m_debugModelRenderer;
+    std::unique_ptr<OutlineRenderer> m_outlineRenderer;
+    std::unique_ptr<SelectionOutlineMaskRenderer> m_selectionOutlineMaskRenderer;
+    DebugGameObjectDebugDrawItems m_debugDrawScratchItems;
+    std::vector<NLS::Render::RenderPassCommandInput> m_preparedThreadedPassInputs;
+    std::vector<NLS::Render::ThreadedRenderScenePassMetadata> m_preparedThreadedPassMetadata;
 };
 
-Editor::Rendering::DebugSceneRenderer::DebugSceneRenderer(NLS::Render::Context::Driver& p_driver) :
-		Engine::Rendering::DeferredSceneRenderer(p_driver, MakeEditorDeferredRendererConstructionOptions())
+DebugSceneRenderer::DebugSceneRenderer(NLS::Render::Driver& p_driver) :
+		Engine::DeferredSceneRenderer(p_driver, MakeEditorDeferredRendererConstructionOptions())
 {
     const auto passBegin = std::chrono::steady_clock::now();
     auto logPassStep = [last = passBegin](const char* stepName) mutable
@@ -1438,50 +1429,50 @@ Editor::Rendering::DebugSceneRenderer::DebugSceneRenderer(NLS::Render::Context::
         last = now;
     };
 
-    SetDebugDrawService(std::make_unique<NLS::Render::Debug::DebugDrawService>());
+    SetDebugDrawService(std::make_unique<NLS::Render::DebugDrawService>());
 
-    auto& gridPass = AddPass<GridRenderPass>("Grid", NLS::Render::Settings::ERenderPassOrder::Transparent + 1);
+    auto& gridPass = AddPass<GridRenderPass>("Grid", NLS::Render::ERenderPassOrder::Transparent + 1);
     gridPass.SetEnabled(!ShouldDisableEditorGridPass());
     logPassStep("Grid");
 
-    auto& debugCamerasPass = AddPass<DebugCamerasRenderPass>("Debug Cameras", NLS::Render::Settings::ERenderPassOrder::Transparent + 1);
+    auto& debugCamerasPass = AddPass<DebugCamerasRenderPass>("Debug Cameras", NLS::Render::ERenderPassOrder::Transparent + 1);
     debugCamerasPass.SetEnabled(!ShouldDisableDebugCamerasPass());
     logPassStep("DebugCameras");
 
-    auto& debugLightsPass = AddPass<DebugLightsRenderPass>("Debug Lights", NLS::Render::Settings::ERenderPassOrder::Transparent + 2);
+    auto& debugLightsPass = AddPass<DebugLightsRenderPass>("Debug Lights", NLS::Render::ERenderPassOrder::Transparent + 2);
     debugLightsPass.SetEnabled(!ShouldDisableDebugLightsPass());
     logPassStep("DebugLights");
 
-    auto& debugGameObjectPass = AddPass<DebugGameObjectRenderPass>("Debug GameObject", NLS::Render::Settings::ERenderPassOrder::Transparent + 3);
+    auto& debugGameObjectPass = AddPass<DebugGameObjectRenderPass>("Debug GameObject", NLS::Render::ERenderPassOrder::Transparent + 3);
     debugGameObjectPass.SetEnabled(!ShouldDisableDebugGameObjectPass());
     logPassStep("DebugGameObject");
-    auto& debugDrawPass = AddPass<NLS::Render::Debug::DebugDrawPass>("Debug Draw", NLS::Render::Settings::ERenderPassOrder::Transparent + 4);
+    auto& debugDrawPass = AddPass<NLS::Render::DebugDrawPass>("Debug Draw", NLS::Render::ERenderPassOrder::Transparent + 4);
     debugDrawPass.SetEnabled(!ShouldDisableDebugDrawPass());
     logPassStep("DebugDraw");
-    auto& pickingPass = AddPass<PickingRenderPass>("Picking", NLS::Render::Settings::ERenderPassOrder::PostProcessing + 1);
+    auto& pickingPass = AddPass<PickingRenderPass>("Picking", NLS::Render::ERenderPassOrder::PostProcessing + 1);
     pickingPass.SetEnabled(!ShouldDisablePickingPass());
     logPassStep("Picking");
 }
 
-void Editor::Rendering::DebugSceneRenderer::OnThreadedFramePublished(const uint64_t publishedFrameId)
+void DebugSceneRenderer::OnThreadedFramePublished(const uint64_t publishedFrameId)
 {
-    Engine::Rendering::DeferredSceneRenderer::OnThreadedFramePublished(publishedFrameId);
+    Engine::DeferredSceneRenderer::OnThreadedFramePublished(publishedFrameId);
     GetPass<DebugGameObjectRenderPass>("Debug GameObject").CommitPendingSelectionOutlineMaskCache(publishedFrameId);
 }
 
-void Editor::Rendering::DebugSceneRenderer::OnThreadedFramePublishFailed()
+void DebugSceneRenderer::OnThreadedFramePublishFailed()
 {
     GetPass<DebugGameObjectRenderPass>("Debug GameObject").DiscardPendingSelectionOutlineMaskCache();
     GetPass<PickingRenderPass>("Picking").DiscardUnpublishedPickingFrame();
-    Engine::Rendering::DeferredSceneRenderer::OnThreadedFramePublishFailed();
+    Engine::DeferredSceneRenderer::OnThreadedFramePublishFailed();
 }
 
-uint64_t Editor::Rendering::DebugSceneRenderer::CountEditorHelperDraws() const
+uint64_t DebugSceneRenderer::CountEditorHelperDraws() const
 {
-    if (!HasDescriptor<Engine::Rendering::BaseSceneRenderer::SceneDescriptor>())
+    if (!HasDescriptor<Engine::BaseSceneRenderer::SceneDescriptor>())
         return 0u;
 
-    const auto& scene = GetDescriptor<Engine::Rendering::BaseSceneRenderer::SceneDescriptor>().scene;
+    const auto& scene = GetDescriptor<Engine::BaseSceneRenderer::SceneDescriptor>().scene;
     const bool gridPassEnabled = !ShouldDisableEditorGridPass();
     const bool cameraPassEnabled = !ShouldDisableDebugCamerasPass();
     const bool lightPassEnabled = !ShouldDisableDebugLightsPass();
@@ -1527,18 +1518,18 @@ uint64_t Editor::Rendering::DebugSceneRenderer::CountEditorHelperDraws() const
     return CountThreadedEditorHelperPasses(helperState);
 }
 
-std::vector<Editor::Rendering::DebugSceneRenderer::CullingOverlayItem>
-Editor::Rendering::DebugSceneRenderer::BuildCullingOverlayItems(
-    const NLS::Render::Context::RenderSceneBuildData& snapshot) const
+std::vector<DebugSceneRenderer::CullingOverlayItem>
+DebugSceneRenderer::BuildCullingOverlayItems(
+    const NLS::Render::RenderSceneBuildData& snapshot) const
 {
-    return Editor::Rendering::BuildDebugSceneCullingOverlayItems(
+    return BuildDebugSceneCullingOverlayItems(
         snapshot,
         m_cullingOverlayOptions);
 }
 
-std::vector<Editor::Rendering::DebugSceneRenderer::CullingOverlayItem>
-Editor::Rendering::BuildDebugSceneCullingOverlayItems(
-    const NLS::Render::Context::RenderSceneBuildData& snapshot,
+std::vector<DebugSceneRenderer::CullingOverlayItem>
+NLS::Editor::BuildDebugSceneCullingOverlayItems(
+    const NLS::Render::RenderSceneBuildData& snapshot,
     const DebugSceneRenderer::CullingOverlayOptions& options)
 {
     std::vector<DebugSceneRenderer::CullingOverlayItem> items;
@@ -1567,29 +1558,29 @@ Editor::Rendering::BuildDebugSceneCullingOverlayItems(
     return items;
 }
 
-void Editor::Rendering::DebugSceneRenderer::SetCullingOverlayOptions(
+void DebugSceneRenderer::SetCullingOverlayOptions(
     const CullingOverlayOptions& options)
 {
     m_cullingOverlayOptions = options;
 }
 
-const Editor::Rendering::DebugSceneRenderer::CullingOverlayOptions&
-Editor::Rendering::DebugSceneRenderer::GetCullingOverlayOptions() const
+const DebugSceneRenderer::CullingOverlayOptions&
+DebugSceneRenderer::GetCullingOverlayOptions() const
 {
     return m_cullingOverlayOptions;
 }
 
-bool Editor::Rendering::DebugSceneRenderer::ShouldPublishCullReasonDebugSnapshots() const
+bool DebugSceneRenderer::ShouldPublishCullReasonDebugSnapshots() const
 {
-    return Editor::Rendering::ShouldPublishDebugSceneCullReasonSnapshots(m_cullingOverlayOptions);
+    return ShouldPublishDebugSceneCullReasonSnapshots(m_cullingOverlayOptions);
 }
 
-uint64_t Editor::Rendering::DebugSceneRenderer::GetCullReasonDebugSnapshotMaxEntries() const
+uint64_t DebugSceneRenderer::GetCullReasonDebugSnapshotMaxEntries() const
 {
     return m_cullingOverlayOptions.enabled ? m_cullingOverlayOptions.maxItems : 0u;
 }
 
-std::vector<NLS::InstanceID> Editor::Rendering::DebugSceneRenderer::GetEditorInspectionRoots() const
+std::vector<NLS::InstanceID> DebugSceneRenderer::GetEditorInspectionRoots() const
 {
     // Reads the renderer's descriptor map, which the game thread owns: it is
     // rebuilt every frame by the panel's AddDescriptor and by
@@ -1597,7 +1588,7 @@ std::vector<NLS::InstanceID> Editor::Rendering::DebugSceneRenderer::GetEditorIns
     // thread races those rehashes, so the scene parse freezes the result during its
     // game-thread capture half instead.
     NLS_ASSERT(
-        !NLS::Render::Context::RenderingThreadSystem::IsInRenderingThread(),
+        !NLS::Render::RenderingThreadSystem::IsInRenderingThread(),
         "GetEditorInspectionRoots reads the game-thread descriptor map and must run on the game thread");
 
     std::vector<NLS::InstanceID> roots;
@@ -1619,14 +1610,14 @@ std::vector<NLS::InstanceID> Editor::Rendering::DebugSceneRenderer::GetEditorIns
     return roots;
 }
 
-bool Editor::Rendering::ShouldPublishDebugSceneCullReasonSnapshots(
+bool NLS::Editor::ShouldPublishDebugSceneCullReasonSnapshots(
     const DebugSceneRenderer::CullingOverlayOptions& options)
 {
     return options.enabled && options.maxItems > 0u;
 }
 
-NLS::Render::Context::RenderSceneBuildCommand Editor::Rendering::DebugSceneRenderer::BuildRenderSceneCommand(
-    const NLS::Render::Context::RenderFramePacket& packet)
+NLS::Render::RenderSceneBuildCommand DebugSceneRenderer::BuildRenderSceneCommand(
+    const NLS::Render::RenderFramePacket& packet)
 {
     const auto helperPassCount = CountEditorHelperDraws();
     const auto& gridPassInput = GetPass<GridRenderPass>("Grid").GetPreparedThreadedPassInput();
@@ -1679,7 +1670,7 @@ NLS::Render::Context::RenderSceneBuildCommand Editor::Rendering::DebugSceneRende
         GetPass<DebugGameObjectRenderPass>("Debug GameObject").ConsumePreparedThreadedPassInputs();
     auto consumedPickingPassInput = GetPass<PickingRenderPass>("Picking").ConsumePreparedThreadedPassInput();
 
-    std::shared_ptr<NLS::Render::RHI::RHITexture> preferredReadbackTexture;
+    std::shared_ptr<NLS::Render::RHITexture> preferredReadbackTexture;
     uint64_t preferredReadbackTextureGeneration = 0u;
     uint64_t additionalRenderTargetUseCount = 0u;
     if (consumedPickingPassInput.has_value())

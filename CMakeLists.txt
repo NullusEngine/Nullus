@@ -31,6 +31,14 @@ endif()
 include(CTest)
 enable_testing()
 
+# The pinned Vulkan SDK is a manifest dependency: when SetupDependencies has
+# installed it, glue publishes Vulkan::Vulkan from the prepared root and the
+# cache variables below point at that copy. A host-installed SDK (VULKAN_SDK /
+# VK_SDK_PATH / C:/VulkanSDK) remains the fallback.
+#
+# LunarG's installer creates C:/VulkanSDK/<version> per SDK and a "latest"
+# alias; only the alias was probed before, so a normal per-version install was
+# invisible to the build.
 set(NLS_VULKAN_SDK_HINTS "")
 if(DEFINED ENV{VULKAN_SDK} AND NOT "$ENV{VULKAN_SDK}" STREQUAL "")
     list(APPEND NLS_VULKAN_SDK_HINTS "$ENV{VULKAN_SDK}")
@@ -38,16 +46,25 @@ endif()
 if(DEFINED ENV{VK_SDK_PATH} AND NOT "$ENV{VK_SDK_PATH}" STREQUAL "")
     list(APPEND NLS_VULKAN_SDK_HINTS "$ENV{VK_SDK_PATH}")
 endif()
-if(WIN32 AND EXISTS "C:/VulkanSDK/latest")
-    list(APPEND NLS_VULKAN_SDK_HINTS "C:/VulkanSDK/latest")
+if(WIN32)
+    if(EXISTS "C:/VulkanSDK/latest")
+        list(APPEND NLS_VULKAN_SDK_HINTS "C:/VulkanSDK/latest")
+    endif()
+    # Newest per-version install wins when the alias is absent.
+    file(GLOB _nls_vulkan_versioned "C:/VulkanSDK/*")
+    foreach(_candidate IN LISTS _nls_vulkan_versioned)
+        if(IS_DIRECTORY "${_candidate}" AND EXISTS "${_candidate}/Include/vulkan/vulkan.h")
+            list(APPEND NLS_VULKAN_SDK_HINTS "${_candidate}")
+        endif()
+    endforeach()
+    # file(GLOB) order is not guaranteed; sort so the highest version is probed first.
+    list(SORT NLS_VULKAN_SDK_HINTS COMPARE NATURAL ORDER DESCENDING)
 endif()
 list(REMOVE_DUPLICATES NLS_VULKAN_SDK_HINTS)
 foreach(_nls_vulkan_sdk IN LISTS NLS_VULKAN_SDK_HINTS)
-    if(EXISTS "${_nls_vulkan_sdk}")
+    if(EXISTS "${_nls_vulkan_sdk}/Include/vulkan/vulkan.h")
         set(Vulkan_ROOT "${_nls_vulkan_sdk}" CACHE PATH "Path to the Vulkan SDK root" FORCE)
-        if(EXISTS "${_nls_vulkan_sdk}/Include/vulkan/vulkan.h")
-            set(Vulkan_INCLUDE_DIR "${_nls_vulkan_sdk}/Include" CACHE PATH "Vulkan include directory" FORCE)
-        endif()
+        set(Vulkan_INCLUDE_DIR "${_nls_vulkan_sdk}/Include" CACHE PATH "Vulkan include directory" FORCE)
         if(EXISTS "${_nls_vulkan_sdk}/Lib/vulkan-1.lib")
             set(Vulkan_LIBRARY "${_nls_vulkan_sdk}/Lib/vulkan-1.lib" CACHE FILEPATH "Vulkan loader library" FORCE)
         endif()
@@ -70,13 +87,17 @@ endif()
 # 设置c++版本要求
 # ##############################################################################
 option(NLS_ENABLE_MSVC_MULTIPROCESSOR_COMPILATION "Enable MSVC /MP target-internal parallel compilation" ON)
-set(NLS_MSVC_MP_JOBS "" CACHE STRING "Optional MSVC /MP process count; empty uses compiler default")
+set(NLS_MSVC_MP_JOBS "8" CACHE STRING "MSVC /MP process count; empty uses compiler default")
 
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 if(MSVC)
-    set(_nls_msvc_compile_options /FS /bigobj /source-charset:utf-8 /execution-charset:utf-8)
-    if(NLS_ENABLE_MSVC_MULTIPROCESSOR_COMPILATION)
+    set(_nls_msvc_compile_options /bigobj /source-charset:utf-8 /execution-charset:utf-8)
+    if(CMAKE_GENERATOR MATCHES "^Ninja")
+        # Ninja runs one cl invocation per source. They share the target PDB.
+        list(APPEND _nls_msvc_compile_options /FS)
+    elseif(NLS_ENABLE_MSVC_MULTIPROCESSOR_COMPILATION)
+        list(APPEND _nls_msvc_compile_options /FS)
         if(NLS_MSVC_MP_JOBS)
             if(NOT NLS_MSVC_MP_JOBS MATCHES "^[1-9][0-9]*$")
                 message(FATAL_ERROR "NLS_MSVC_MP_JOBS must be empty or a positive integer.")
@@ -188,6 +209,9 @@ option(NLS_BUILD_PERFORMANCE_TESTS "Build Nullus performance and stress tests" O
 option(NLS_ENABLE_CSHARP_SCRIPTING "Enable the optional CoreCLR scripting backend" ON)
 option(NLS_ENABLE_LUA_SCRIPTING "Enable the optional Lua scripting backend" ON)
 option(NLS_ENABLE_GAME_UI "Enable retained-mode game UI runtime and input injection" ON)
+# The retained UI runtime and its Yoga layout dependency. It is a separate target
+# so the layout engine is compiled only where it is used, not so that two UI
+# implementations can coexist: the retained tree is the only UI path.
 # LuaPanda is an Editor Debug dependency. Keep it opt-in so a fresh Release or
 # Player configure cannot accidentally ship the debugger and LuaSocket.
 option(NLS_ENABLE_LUAPANDA_DEBUGGING "Compile the optional LuaPanda debugger integration for Debug builds" OFF)
@@ -213,7 +237,7 @@ message(STATUS "Nullus test hooks: ${NLS_ENABLE_TEST_HOOKS} (mode: ${_nls_enable
 option(NLS_BUILD_TRACY_PROFILER "Build Tracy GUI profiler tool" ${NLS_ENABLE_TRACY})
 option(NLS_ENABLE_PCH "Enable precompiled headers for supported C++ targets" ON)
 option(NLS_ENABLE_EDITOR_ASSET_PCH "Cache measured asset headers in the private EditorProject PCH" OFF)
-option(NLS_ENABLE_PARALLEL_REFLECTION_GENERATION "Schedule reflection generation separately from runtime compilation" OFF)
+option(NLS_ENABLE_PARALLEL_REFLECTION_GENERATION "Schedule reflection generation separately from runtime compilation" ${WIN32})
 option(NLS_ENABLE_CXX_MODULES "Enable experimental C++20 modules pilot targets" OFF)
 
 if(NLS_ENABLE_PARALLEL_REFLECTION_GENERATION)
@@ -253,35 +277,46 @@ endif()
 set(NLS_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(NLS_ThirdParty_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty")
 
+# Third-party headers are published by Tools/CMake/NullusThirdParty.cmake into
+# a generated facade root, so consumer #includes ("Json/json.hpp",
+# <stb/stb_image.h>) stay valid while the libraries themselves live in the
+# download cache. All include roots below point at that facade.
+include("${NLS_ROOT_DIR}/Tools/CMake/NullusThirdParty.cmake")
+set(NLS_ThirdParty_INCLUDE_DIR "${NLS_THIRD_PARTY_INCLUDE_ROOT}")
+
 include("${NLS_ROOT_DIR}/Tools/CMake/NullusDotnet.cmake")
 nls_resolve_dotnet()
 
-function(nls_add_windows_app_icon target_name)
+function(nls_add_application_icon target_name)
     if(NOT WIN32)
         return()
     endif()
 
-    set(NLS_APP_ICON_ICO "${CMAKE_BINARY_DIR}/brand/NullusAppIcon.ico")
+    set(_nls_app_icon_source "${NLS_ROOT_DIR}/App/Assets/Engine/Brand/NullusLogoMark.svg")
+    if(ARGC GREATER 1)
+        set(_nls_app_icon_source "${ARGV1}")
+    endif()
+    set(NLS_APP_ICON_ICO "${CMAKE_BINARY_DIR}/brand/${target_name}AppIcon.ico")
     if(NOT TARGET NullusBrandIconBaker)
         add_executable(NullusBrandIconBaker EXCLUDE_FROM_ALL
             "${NLS_ROOT_DIR}/Tools/Brand/bake_app_icon.cpp"
             "${NLS_ROOT_DIR}/Runtime/Base/Detail/SvgRasterizer.cpp")
         target_compile_features(NullusBrandIconBaker PRIVATE cxx_std_20)
         target_include_directories(NullusBrandIconBaker PRIVATE
-            "${NLS_ROOT_DIR}/Runtime/Base" "${NLS_ThirdParty_DIR}")
+            "${NLS_ROOT_DIR}/Runtime/Base" "${NLS_ThirdParty_INCLUDE_DIR}")
         set_target_properties(NullusBrandIconBaker PROPERTIES
             FOLDER "Tools/Brand" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/brand")
-        add_custom_command(OUTPUT "${NLS_APP_ICON_ICO}"
-            COMMAND $<TARGET_FILE:NullusBrandIconBaker>
-                "${NLS_ROOT_DIR}/App/Assets/Engine/Brand/NullusLogoMark.svg"
-                "${NLS_APP_ICON_ICO}"
-            DEPENDS NullusBrandIconBaker
-                "${NLS_ROOT_DIR}/App/Assets/Engine/Brand/NullusLogoMark.svg"
-            VERBATIM
-            COMMENT "Generating Windows application icon from the Nullus SVG logo")
-        add_custom_target(NullusBrandAssets DEPENDS "${NLS_APP_ICON_ICO}")
-        set_target_properties(NullusBrandAssets PROPERTIES FOLDER "Tools/Brand")
     endif()
+    add_custom_command(OUTPUT "${NLS_APP_ICON_ICO}"
+        COMMAND $<TARGET_FILE:NullusBrandIconBaker>
+            "${_nls_app_icon_source}"
+            "${NLS_APP_ICON_ICO}"
+        DEPENDS NullusBrandIconBaker "${_nls_app_icon_source}"
+        VERBATIM
+        COMMENT "Generating ${target_name} application icon from the Nullus SVG logo")
+    set(_nls_brand_assets_target "${target_name}BrandAssets")
+    add_custom_target(${_nls_brand_assets_target} DEPENDS "${NLS_APP_ICON_ICO}")
+    set_target_properties(${_nls_brand_assets_target} PROPERTIES FOLDER "Tools/Brand")
     set(_nls_app_icon_rc "${CMAKE_CURRENT_BINARY_DIR}/${target_name}NullusAppIcon.rc")
     configure_file(
         "${NLS_ROOT_DIR}/App/Resources/NullusAppIcon.rc.in"
@@ -290,7 +325,7 @@ function(nls_add_windows_app_icon target_name)
     target_sources(${target_name} PRIVATE "${_nls_app_icon_rc}")
     set_source_files_properties("${_nls_app_icon_rc}" PROPERTIES
         OBJECT_DEPENDS "${NLS_APP_ICON_ICO}")
-    add_dependencies(${target_name} NullusBrandAssets)
+    add_dependencies(${target_name} ${_nls_brand_assets_target})
 endfunction()
 
 # App Path
@@ -421,6 +456,11 @@ function(nls_generate_shared_runtime_manifests)
                 continue()
             endif()
             string(APPEND _nls_expected_runtime_files "$<TARGET_FILE_NAME:${_nls_runtime_target}>\n")
+            if(WIN32 AND CMAKE_GENERATOR MATCHES "^Ninja")
+                # A DLL-only change can leave its import library untouched and skip POST_BUILD deployment.
+                set_property(TARGET ${_nls_runtime_consumer} APPEND PROPERTY
+                    LINK_DEPENDS "$<TARGET_FILE:${_nls_runtime_target}>")
+            endif()
             get_target_property(_nls_runtime_companions ${_nls_runtime_target} NLS_RUNTIME_COMPANION_FILES)
             if(_nls_runtime_companions)
                 foreach(_nls_runtime_companion IN LISTS _nls_runtime_companions)
@@ -577,9 +617,20 @@ function(nls_target_precompile_headers TARGET_NAME PCH_HEADER)
     endif()
 
     set(_nls_private_pch_headers "$<$<COMPILE_LANGUAGE:CXX>:${PCH_HEADER}>")
+    if(MSVC)
+        # The reflection headers pull in the full JSON implementation. Only
+        # larger targets amortize its extra PCH creation and memory cost.
+        get_target_property(_nls_pch_sources ${TARGET_NAME} SOURCES)
+        list(FILTER _nls_pch_sources INCLUDE REGEX "[.](cpp|cc|cxx)$")
+        list(LENGTH _nls_pch_sources _nls_pch_source_count)
+        if(_nls_pch_source_count GREATER_EQUAL 48)
+            list(APPEND _nls_private_pch_headers
+                "$<$<COMPILE_LANGUAGE:CXX>:${NLS_ThirdParty_INCLUDE_DIR}/Json/json.hpp>")
+        endif()
+    endif()
     if(NLS_ENABLE_EDITOR_ASSET_PCH AND TARGET_NAME STREQUAL "EditorProject")
         list(APPEND _nls_private_pch_headers
-            "$<$<COMPILE_LANGUAGE:CXX>:${NLS_ROOT_DIR}/Project/Editor/Assets/AssetDatabaseFacade.h>")
+            "$<$<COMPILE_LANGUAGE:CXX>:${NLS_ROOT_DIR}/Project/Editor/Assets/AssetDatabase.h>")
     endif()
     target_precompile_headers(${TARGET_NAME} PRIVATE ${_nls_private_pch_headers})
 endfunction()
@@ -660,40 +711,58 @@ endif()
 
 add_subdirectory("ThirdParty")
 
+# The engine publishes immutable snapshots through the free std::atomic_load/
+# std::atomic_store shared_ptr overloads. That is deliberate: the free
+# functions keep these headers buildable on libc++ toolchains that do not yet
+# expose the C++20 atomic<shared_ptr> specialization. MSVC's STL marks that
+# supported use as deprecated (STL4029), so silence only that advisory for the
+# first-party targets configured below. ThirdParty is configured above and
+# stays untouched by this definition.
+if(MSVC)
+    add_compile_definitions(_SILENCE_CXX20_OLD_SHARED_PTR_ATOMIC_SUPPORT_DEPRECATION_WARNING)
+endif()
+
 # Vulkan is an explicit runtime choice on both Linux and Windows. Fail during
 # configure when a required WSI or shader tool is absent instead of producing a
 # binary that can only fail later while compiling shaders or creating a window.
 if(NLS_RENDER_API STREQUAL "Vulkan")
-    if(NOT TARGET glfw)
-        message(FATAL_ERROR
-            "Vulkan requires the bundled GLFW target for Vulkan WSI. "
-            "Ensure ThirdParty/glfw is present and configure again.")
-    endif()
+    # No GLFW target is required on any platform: the surface comes from vkCreateWin32SurfaceKHR on
+    # Windows and vkCreateXlibSurfaceKHR on Linux, both fed by the engine's own window backends, and
+    # macOS has no Vulkan driver without MoltenVK (which this repository does not bundle) so it does
+    # not request an instance extension at all. The bundled GLFW target is no longer created, so
+    # requiring it here would fail every Vulkan configure.
 
+    # DXC is a host toolchain described in the unified manifest, so its location
+    # is resolved the same way as any other dependency: an explicit DXC_PATH
+    # wins, otherwise the cached toolchain is used.
     if(DEFINED ENV{DXC_PATH} AND NOT "$ENV{DXC_PATH}" STREQUAL "")
         set(_nls_dxc_env_path "$ENV{DXC_PATH}")
     endif()
-    if(WIN32)
-        set(_nls_dxc_names dxc.exe dxc)
-        set(_nls_dxc_paths
-            "${CMAKE_CURRENT_SOURCE_DIR}/Tools/DXC/1.9.2602/bin/x64"
-            "${CMAKE_CURRENT_SOURCE_DIR}/Tools/DXC/bin/x64")
-    else()
-        set(_nls_dxc_names dxc)
-        set(_nls_dxc_paths
-            "${CMAKE_CURRENT_SOURCE_DIR}/Tools/DXC/1.7.2308/bin"
-            "${CMAKE_CURRENT_SOURCE_DIR}/Tools/DXC/bin")
+    set(_nls_dxc_candidates "")
+    if(_nls_dxc_env_path)
+        list(APPEND _nls_dxc_candidates "${_nls_dxc_env_path}")
     endif()
-    find_program(NLS_VULKAN_DXC_EXECUTABLE
-        NAMES ${_nls_dxc_names}
-        HINTS "${_nls_dxc_env_path}"
-        PATHS ${_nls_dxc_paths})
+    # A toolchain entry resolves through the manifest when it is provisioned.
+    if(COMMAND nls_third_party_dir)
+        nls_third_party_dir(dxc _nls_dxc_dir)
+        if(_nls_dxc_dir)
+            if(WIN32)
+                list(APPEND _nls_dxc_candidates
+                    "${_nls_dxc_dir}/bin/x64/dxc.exe"
+                    "${_nls_dxc_dir}/bin/arm64/dxc.exe")
+            else()
+                list(APPEND _nls_dxc_candidates "${_nls_dxc_dir}/bin/dxc")
+            endif()
+        endif()
+    endif()
+    # A preinstalled SDK on the host remains a legitimate fallback.
+    find_program(NLS_VULKAN_DXC_EXECUTABLE NAMES dxc.exe dxc
+        HINTS ${_nls_dxc_candidates})
     if(NOT NLS_VULKAN_DXC_EXECUTABLE)
         message(FATAL_ERROR
             "Vulkan requires a native dxc executable for SPIR-V shader compilation. "
-            "Set DXC_PATH or install DirectXShaderCompiler; the bundled path is "
-            "Tools/DXC/1.9.2602/bin/x64/dxc.exe on Windows or "
-            "Tools/DXC/1.7.2308/bin/dxc on Linux.")
+            "Set DXC_PATH, or let the unified third-party entry provision the "
+            "pinned toolchain (ThirdParty/dependencies.json -> dxc).")
     endif()
     set(DXC_PATH "${NLS_VULKAN_DXC_EXECUTABLE}" CACHE FILEPATH
         "Native DXC executable used by the Vulkan shader compiler" FORCE)
@@ -722,6 +791,7 @@ endif()
 include("${NLS_ROOT_DIR}/Tools/CMake/NullusPlugins.cmake")
 add_subdirectory("Tools/Plugins")
 nls_prepare_source_plugins()
+add_subdirectory("Tools/NullusBuild")
 add_subdirectory("Project")
 if(NLS_BUILD_TESTS OR NLS_BUILD_PERFORMANCE_TESTS)
     add_subdirectory("Tests")

@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <utility>
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     namespace
     {
@@ -24,7 +24,7 @@ namespace NLS::Render::ShaderLab
 
             if (found != bindings.end())
             {
-                found->stageMask = static_cast<NLS::Render::RHI::ShaderStageMask>(
+                found->stageMask = static_cast<NLS::Render::ShaderStageMask>(
                     static_cast<uint32_t>(found->stageMask) |
                     static_cast<uint32_t>(binding.stageMask));
                 found->arraySize = std::max(found->arraySize, binding.arraySize);
@@ -51,7 +51,7 @@ namespace NLS::Render::ShaderLab
             if (found != bindings.end())
             {
                 found->byteSize = std::max(found->byteSize, binding.byteSize);
-                found->stageMask = static_cast<NLS::Render::RHI::ShaderStageMask>(
+                found->stageMask = static_cast<NLS::Render::ShaderStageMask>(
                     static_cast<uint32_t>(found->stageMask) |
                     static_cast<uint32_t>(binding.stageMask));
                 return;
@@ -62,7 +62,7 @@ namespace NLS::Render::ShaderLab
     }
 
     ShaderLabMaterialBindingLayout BuildShaderLabMaterialBindingLayout(
-        const NLS::Render::Resources::ShaderReflection& reflection,
+        const NLS::Render::ShaderReflection& reflection,
         const uint32_t materialBindingSpace,
         const std::string_view materialConstantBufferName)
     {
@@ -112,7 +112,7 @@ namespace NLS::Render::ShaderLab
             if (property.bindingSpace != materialBindingSpace)
                 continue;
 
-            if (property.kind == NLS::Render::Resources::ShaderResourceKind::SampledTexture)
+            if (property.kind == NLS::Render::ShaderResourceKind::SampledTexture)
             {
                 MergeResourceBinding(layout.textures, ShaderLabTextureBinding{
                     property.name,
@@ -122,7 +122,7 @@ namespace NLS::Render::ShaderLab
                     property.stageMask
                 });
             }
-            else if (property.kind == NLS::Render::Resources::ShaderResourceKind::Sampler)
+            else if (property.kind == NLS::Render::ShaderResourceKind::Sampler)
             {
                 MergeResourceBinding(layout.samplers, ShaderLabSamplerBinding{
                     property.name,

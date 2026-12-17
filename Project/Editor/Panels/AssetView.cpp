@@ -1,6 +1,5 @@
 #include <Utils/PathParser.h>
 
-#include <UI/Plugins/DDTarget.h>
 #include <Rendering/Debug/DebugDrawPass.h>
 #include <Rendering/Debug/DebugDrawService.h>
 #include <Components/TransformComponent.h>
@@ -14,15 +13,16 @@
 #include "Rendering/EditorDefaultResources.h"
 #include "Rendering/GridRenderPass.h"
 using namespace NLS;
+using namespace NLS::Editor;
 
-Editor::Panels::AssetView::~AssetView()
+AssetView::~AssetView()
 {
     if (m_renderer) m_renderer->DrainPublishedFramesBeforeTeardown();
 }
 
-void Editor::Panels::AssetView::ApplyViewSettings()
+void AssetView::ApplyViewSettings()
 {
-	const auto& viewSettings = Settings::EditorSettings::GetViewSettingsObject();
+	const auto& viewSettings = EditorSettings::GetViewSettingsObject();
 	m_cameraController.SetSpeed(viewSettings.assetViewCameraSpeed);
 	m_gridColor = Maths::Vector3(
 		viewSettings.assetViewGrid.r,
@@ -34,33 +34,12 @@ void Editor::Panels::AssetView::ApplyViewSettings()
 		viewSettings.assetViewBackground.b));
 }
 
-Editor::Panels::AssetView::AssetView
-(
-	const std::string& p_title,
-	bool p_opened,
-	const UI::PanelWindowSettings& p_windowSettings
-) : AViewControllable(p_title, p_opened, p_windowSettings)
+AssetView::AssetView(const std::string& title, bool opened)
+    : AViewControllable({.name = title, .identity = "asset-view", .dock = UI::EPanelDock::Center, .opened = opened})
 {
-	m_image->AddPlugin<UI::DDTarget<std::pair<std::string, UI::Widgets::Group*>>>("File").DataReceivedEvent += [this](auto p_data)
-	{
-		std::string path = p_data.first;
-
-		switch (Utils::PathParser::GetFileType(path))
-		{
-		case Utils::PathParser::EFileType::TEXTURE:
-            if (auto resource = NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::TextureManager>().GetResource(path); resource)
-				SetTexture(*resource);
-			break;
-
-		case Utils::PathParser::EFileType::MATERIAL:
-            if (auto resource = NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::MaterialManager>().GetResource(path); resource)
-				SetMaterial(*resource);
-			break;
-		}
-	};
 }
 
-void Editor::Panels::AssetView::EnsureRenderer()
+void AssetView::EnsureRenderer()
 {
     if (m_renderer != nullptr)
         return;
@@ -68,75 +47,75 @@ void Editor::Panels::AssetView::EnsureRenderer()
         return;
 
     NLS_LOG_INFO("[Startup] Creating Asset View renderer");
-    m_renderer = Engine::Rendering::CreateSceneRenderer(*EDITOR_CONTEXT(driver));
+    m_renderer = Engine::CreateSceneRenderer(*EDITOR_CONTEXT(driver));
     SetRequiresRetiredFrameConsumption(true);
-    m_renderer->SetDebugDrawService(std::make_unique<Render::Debug::DebugDrawService>());
+    m_renderer->SetDebugDrawService(std::make_unique<Render::DebugDrawService>());
 
-    m_renderer->AddPass<Editor::Rendering::GridRenderPass>("Grid", Render::Settings::ERenderPassOrder::First);
-    m_renderer->AddPass<Render::Debug::DebugDrawPass>("Debug Draw", Render::Settings::ERenderPassOrder::Transparent + 2);
+    m_renderer->AddPass<GridRenderPass>("Grid", Render::ERenderPassOrder::First);
+    m_renderer->AddPass<Render::DebugDrawPass>("Debug Draw", Render::ERenderPassOrder::Transparent + 2);
 
     m_camera.SetFar(5000.0f);
 
     auto& directionalLightGO = m_scene.CreateGameObject("Directional Light");
     directionalLightGO.GetTransform()->SetLocalPosition({0.0f, 10.0f, 0.0f});
     directionalLightGO.GetTransform()->SetLocalRotation(Maths::Quaternion::LookAt({-0.35f, -1.0f, 0.25f}, Maths::Vector3::Up));
-    auto directionalLight = directionalLightGO.AddComponent<Engine::Components::LightComponent>();
-    directionalLight->SetLightType(Render::Settings::ELightType::DIRECTIONAL);
+    auto directionalLight = directionalLightGO.AddComponent<Engine::LightComponent>();
+    directionalLight->SetLightType(Render::ELightType::DIRECTIONAL);
     directionalLight->SetIntensity(0.75f);
 
     auto& ambientLightGo = m_scene.CreateGameObject("Ambient Light");
-    auto ambientLight = ambientLightGo.AddComponent<Engine::Components::LightComponent>();
-    ambientLight->SetLightType(Render::Settings::ELightType::AMBIENT_SPHERE);
+    auto ambientLight = ambientLightGo.AddComponent<Engine::LightComponent>();
+    ambientLight->SetLightType(Render::ELightType::AMBIENT_SPHERE);
     ambientLight->SetRange(10000.0f);
     ambientLight->SetIntensity(0.1f);
 
     m_assetActor = &m_scene.CreateGameObject("Asset");
-    m_meshFilter = m_assetActor->AddComponent<Engine::Components::MeshFilter>();
-    m_modelRenderer = m_assetActor->AddComponent<Engine::Components::MeshRenderer>();
+    m_meshFilter = m_assetActor->AddComponent<Engine::MeshFilter>();
+    m_modelRenderer = m_assetActor->AddComponent<Engine::MeshRenderer>();
 
     m_cameraController.LockTargetGameObject(*m_assetActor);
 
     m_defaultMaterial.SetShader(EDITOR_CONTEXT(shaderManager)[":Shaders/Standard.hlsl"]);
     m_defaultMaterial.Set("u_Diffuse", Maths::Vector4(1.f, 1.f, 1.f, 1.f));
     m_defaultMaterial.Set("u_Shininess", 100.0f);
-    m_defaultMaterial.Set<Render::Resources::Texture2D*>("u_DiffuseMap", Editor::Rendering::GetEditorDefaultWhiteTexture());
+    m_defaultMaterial.Set<Render::Texture2D*>("u_DiffuseMap", GetEditorDefaultWhiteTexture());
 
     m_textureMaterial.SetShader(EDITOR_CONTEXT(shaderManager)[":Shaders/Unlit.hlsl"]);
     m_textureMaterial.Set("u_Diffuse", Maths::Vector4(1.f, 1.f, 1.f, 1.f));
     m_textureMaterial.SetBackfaceCulling(false);
     m_textureMaterial.SetBlendable(true);
-    m_textureMaterial.Set<Render::Resources::Texture2D*>("u_DiffuseMap", Editor::Rendering::GetEditorDefaultWhiteTexture());
+    m_textureMaterial.Set<Render::Texture2D*>("u_DiffuseMap", GetEditorDefaultWhiteTexture());
 }
 
-NLS::Engine::SceneSystem::Scene* Editor::Panels::AssetView::GetScene()
+NLS::Engine::Scene* AssetView::GetScene()
 {
 	return &m_scene;
 }
 
-void Editor::Panels::AssetView::SetResource(ViewableResource p_resource)
+void AssetView::SetResource(ViewableResource p_resource)
 {
-	if (auto pval = std::get_if<Render::Resources::Mesh*>(&p_resource); pval && *pval)
+	if (auto pval = std::get_if<Render::Mesh*>(&p_resource); pval && *pval)
 	{
 		SetMesh(**pval);
 	}
-	else if (auto pval = std::get_if<Render::Resources::Texture2D*>(&p_resource); pval && *pval)
+	else if (auto pval = std::get_if<Render::Texture2D*>(&p_resource); pval && *pval)
 	{
 		SetTexture(**pval);
 	}
-    else if (auto pval = std::get_if<Render::Resources::Material*>(&p_resource); pval && *pval)
+    else if (auto pval = std::get_if<Render::Material*>(&p_resource); pval && *pval)
 	{
 		SetMaterial(**pval);
 	}
 }
 
-void Editor::Panels::AssetView::ClearResource()
+void AssetView::ClearResource()
 {
-	m_resource = static_cast<Render::Resources::Texture2D*>(nullptr);
+	m_resource = static_cast<Render::Texture2D*>(nullptr);
     if (m_meshFilter != nullptr)
 	    m_meshFilter->SetMesh(nullptr);
 }
 
-void Editor::Panels::AssetView::SetTexture(Render::Resources::Texture2D& p_texture)
+void AssetView::SetTexture(Render::Texture2D& p_texture)
 {
     EnsureRenderer();
     if (m_renderer == nullptr)
@@ -145,13 +124,13 @@ void Editor::Panels::AssetView::SetTexture(Render::Resources::Texture2D& p_textu
 	m_assetActor->GetTransform()->SetLocalRotation(Maths::Quaternion::Identity);
 	m_assetActor->GetTransform()->SetLocalScale(Maths::Vector3::One * 3.0f);
 	m_meshFilter->SetMesh(EDITOR_CONTEXT(editorResources)->GetMesh("Plane"));
-	m_textureMaterial.Set<Render::Resources::Texture2D*>("u_DiffuseMap", &p_texture);
+	m_textureMaterial.Set<Render::Texture2D*>("u_DiffuseMap", &p_texture);
 	m_modelRenderer->FillWithMaterial(m_textureMaterial);
 
 	m_cameraController.MoveToTarget(*m_assetActor);
 }
 
-void Editor::Panels::AssetView::SetMesh(Render::Resources::Mesh& p_mesh)
+void AssetView::SetMesh(Render::Mesh& p_mesh)
 {
     EnsureRenderer();
     if (m_renderer == nullptr)
@@ -165,7 +144,7 @@ void Editor::Panels::AssetView::SetMesh(Render::Resources::Mesh& p_mesh)
 	m_cameraController.MoveToTarget(*m_assetActor);
 }
 
-void Editor::Panels::AssetView::SetMaterial(Render::Resources::Material& p_material)
+void AssetView::SetMaterial(Render::Material& p_material)
 {
     EnsureRenderer();
     if (m_renderer == nullptr)
@@ -179,14 +158,14 @@ void Editor::Panels::AssetView::SetMaterial(Render::Resources::Material& p_mater
 	m_cameraController.MoveToTarget(*m_assetActor);
 }
 
-void Editor::Panels::AssetView::SetOwnedMaterial(std::shared_ptr<Render::Resources::Material> material)
+void AssetView::SetOwnedMaterial(std::shared_ptr<Render::Material> material)
 {
     if (!material) {ClearResource();return;}
     SetMaterial(*material);
     m_ownedMaterial=std::move(material);
 }
 
-const Editor::Panels::AssetView::ViewableResource& Editor::Panels::AssetView::GetResource() const
+const AssetView::ViewableResource& AssetView::GetResource() const
 {
 	return m_resource;
 }

@@ -6,11 +6,13 @@
 #include <utility>
 
 #include <Object/Object.h>
-#include <Serialize/PPtr.h>
+#include <Serialize/ObjectRef.h>
+
+#include "Inspector/EditorObjectResolver.h"
 
 #include "Undo/EditorUndoService.h"
 
-namespace NLS::Editor::Undo
+namespace NLS::Editor
 {
 // A durable address for an editor-owned Object. Commands retain this value
 // object only; the current Object pointer is resolved through PersistentManager
@@ -27,8 +29,8 @@ public:
         if (!scope.IsValid() || object.GetInstanceID() == NLS::InstanceID_None)
             return std::nullopt;
 
-        auto& persistentManager = Engine::Serialize::PersistentManager::Instance();
-        Engine::Serialize::ObjectIdentifier identifier;
+        auto& persistentManager = Engine::PersistentManager::Instance();
+        Engine::ObjectIdentifier identifier;
         if (!persistentManager.InstanceIDToObjectIdentifier(object.GetInstanceID(), identifier))
             identifier = persistentManager.GetOrCreateLocalObjectIdentifier(object);
 
@@ -48,7 +50,7 @@ public:
         return m_scope;
     }
 
-    [[nodiscard]] const Engine::Serialize::ObjectIdentifier& GetObjectIdentifier() const noexcept
+    [[nodiscard]] const Engine::ObjectIdentifier& GetObjectIdentifier() const noexcept
     {
         return m_identifier;
     }
@@ -67,11 +69,14 @@ public:
         if (!IsValid())
             return nullptr;
 
-        NLS::InstanceID instanceId = NLS::InstanceID_None;
-        if (!Engine::Serialize::PersistentManager::Instance().TryGetInstanceID(m_identifier, instanceId))
-            return nullptr;
-
-        return NLS::Object::IDToPointer(instanceId);
+        // Undo keeps its strict semantics: resolve only through the persistent
+        // identifier and never fall back to a cached InstanceID. A stale cache
+        // could otherwise redirect the command to a reused slot.
+        InspectorTargetHandle handle;
+        handle.kind = InspectorTargetKind::NativeObject;
+        handle.objectIdentifier = m_identifier;
+        return EditorObjectResolver::Resolve(
+            handle, ObjectResolutionMode::IdentifierOnly);
     }
 
     template <typename T>
@@ -106,13 +111,13 @@ public:
 private:
     ObjectUndoTarget(
         UndoScopeId scope,
-        Engine::Serialize::ObjectIdentifier identifier)
+        Engine::ObjectIdentifier identifier)
         : m_scope(std::move(scope))
         , m_identifier(std::move(identifier))
     {
     }
 
     UndoScopeId m_scope;
-    Engine::Serialize::ObjectIdentifier m_identifier;
+    Engine::ObjectIdentifier m_identifier;
 };
-} // namespace NLS::Editor::Undo
+} // namespace NLS::Editor

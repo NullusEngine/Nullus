@@ -5,7 +5,7 @@
 #include <memory>
 #include <vector>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 class AssetFileWatcher
 {
@@ -30,4 +30,4 @@ private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 };
-} // namespace NLS::Editor::Core
+} // namespace NLS::Editor

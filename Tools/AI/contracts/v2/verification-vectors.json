@@ -1,0 +1,832 @@
+{
+  "description": "Normative v2 cross-language verifier vectors. Public RFC 8032 TEST key; no production secret.",
+  "canonicalization": "RFC 8785 (I-JSON, no lone surrogates), UTF-8; prefix Nullus-AI/<domain>/v2 + LF",
+  "trust": {
+    "schemaVersion": 2,
+    "issuerId": "00000000-0000-4000-8000-000000000001",
+    "publicKey": "MCowBQYDK2VwAyEA11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+  },
+  "challenge": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+  "canonicalParameters": "{\"label\":\"网球\",\"nested\":{\"a\":1,\"b\":2},\"value\":1}",
+  "permitSigningUtf8": "Nullus-AI/permit/v2\n{\"connectionNonce\":\"abababababababababababababababababababababababababababababababab\",\"expiresAt\":\"2030-01-01T00:00:09.000Z\",\"grantId\":\"00000000-0000-4000-8000-000000000004\",\"hostEpoch\":\"00000000-0000-4000-8000-000000000003\",\"idempotencyKey\":\"vector-1\",\"issuedAt\":\"2029-12-31T23:59:59.000Z\",\"issuerId\":\"00000000-0000-4000-8000-000000000001\",\"keyId\":\"00000000-0000-4000-8000-000000000010\",\"operationId\":\"00000000-0000-4000-8000-000000000009\",\"parametersHash\":\"sha256:e760dbcd147b2f4877a7bbe11ffd7447c957b14e7a3e90b11ba7819b6d8d1d81\",\"permitId\":\"00000000-0000-4000-8000-000000000002\",\"policyRevision\":1,\"principalId\":\"00000000-0000-4000-8000-000000000005\",\"resource\":{\"kind\":\"TestResource\",\"resourceId\":\"resource-A\"},\"revocationSequence\":1,\"schemaVersion\":2,\"scope\":{\"editorInstanceId\":\"00000000-0000-4000-8000-000000000008\",\"permissionClass\":\"ReversibleEdit\",\"projectId\":\"project-A\",\"resources\":[{\"kind\":\"TestResource\",\"resourceId\":\"resource-A\"}],\"sessionGeneration\":3,\"toolIds\":[\"test_write\"],\"workspaceId\":\"00000000-0000-4000-8000-000000000007\"},\"taskId\":\"00000000-0000-4000-8000-000000000006\",\"toolId\":\"test_write\"}",
+  "rfc8032EmptyMessageSignatureHex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+  "cases": [
+    {
+      "name": "valid",
+      "target": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "toolId": "test_write",
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "projectId": "project-A",
+        "workspaceId": "00000000-0000-4000-8000-000000000007",
+        "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+        "sessionGeneration": 3,
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1"
+      },
+      "parameters": {
+        "value": 1,
+        "label": "网球",
+        "nested": {
+          "b": 2,
+          "a": 1
+        }
+      },
+      "permit": {
+        "schemaVersion": 2,
+        "permitId": "00000000-0000-4000-8000-000000000002",
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "scope": {
+          "projectId": "project-A",
+          "workspaceId": "00000000-0000-4000-8000-000000000007",
+          "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+          "sessionGeneration": 3,
+          "toolIds": [
+            "test_write"
+          ],
+          "resources": [
+            {
+              "kind": "TestResource",
+              "resourceId": "resource-A"
+            }
+          ],
+          "permissionClass": "ReversibleEdit"
+        },
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "toolId": "test_write",
+        "parametersHash": "sha256:e760dbcd147b2f4877a7bbe11ffd7447c957b14e7a3e90b11ba7819b6d8d1d81",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:09.000Z",
+        "policyRevision": 1,
+        "revocationSequence": 1,
+        "keyId": "00000000-0000-4000-8000-000000000010",
+        "signature": "869pUURk-E5xUvruc4ZQVM4OQ-uUC3iMjYSMEcC3LgCKMGo_u6QJNIbLU5FC984zey4Ttz03IGuLBWwBe5GFAw"
+      },
+      "snapshot": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "challenge": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "sequence": 1,
+        "policyRevision": 1,
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:02.000Z",
+        "revokedPrincipals": [],
+        "revokedGrants": [],
+        "activeKey": {
+          "keyId": "00000000-0000-4000-8000-000000000010",
+          "publicKey": "MCowBQYDK2VwAyEA11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        },
+        "signature": "YvkHVOU7IunyM3VT4pxuoNjhL94HchnlQCJ85JfVSosNyv2iIpTaIR5uFkjdB6hUzo4qO6PSf8j-HdEvhVN2Dg"
+      },
+      "now": 1893456000000,
+      "expectedError": null
+    },
+    {
+      "name": "wrong_signature",
+      "target": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "toolId": "test_write",
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "projectId": "project-A",
+        "workspaceId": "00000000-0000-4000-8000-000000000007",
+        "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+        "sessionGeneration": 3,
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1"
+      },
+      "parameters": {
+        "value": 1,
+        "label": "网球",
+        "nested": {
+          "b": 2,
+          "a": 1
+        }
+      },
+      "permit": {
+        "schemaVersion": 2,
+        "permitId": "00000000-0000-4000-8000-000000000002",
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "scope": {
+          "projectId": "project-A",
+          "workspaceId": "00000000-0000-4000-8000-000000000007",
+          "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+          "sessionGeneration": 3,
+          "toolIds": [
+            "test_write"
+          ],
+          "resources": [
+            {
+              "kind": "TestResource",
+              "resourceId": "resource-A"
+            }
+          ],
+          "permissionClass": "ReversibleEdit"
+        },
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "toolId": "test_write",
+        "parametersHash": "sha256:e760dbcd147b2f4877a7bbe11ffd7447c957b14e7a3e90b11ba7819b6d8d1d81",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:09.000Z",
+        "policyRevision": 1,
+        "revocationSequence": 1,
+        "keyId": "00000000-0000-4000-8000-000000000010",
+        "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      },
+      "snapshot": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "challenge": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "sequence": 1,
+        "policyRevision": 1,
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:02.000Z",
+        "revokedPrincipals": [],
+        "revokedGrants": [],
+        "activeKey": {
+          "keyId": "00000000-0000-4000-8000-000000000010",
+          "publicKey": "MCowBQYDK2VwAyEA11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        },
+        "signature": "YvkHVOU7IunyM3VT4pxuoNjhL94HchnlQCJ85JfVSosNyv2iIpTaIR5uFkjdB6hUzo4qO6PSf8j-HdEvhVN2Dg"
+      },
+      "now": 1893456000000,
+      "expectedError": "PermitInvalid"
+    },
+    {
+      "name": "parameters_tampered",
+      "target": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "toolId": "test_write",
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "projectId": "project-A",
+        "workspaceId": "00000000-0000-4000-8000-000000000007",
+        "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+        "sessionGeneration": 3,
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1"
+      },
+      "parameters": {
+        "value": 2
+      },
+      "permit": {
+        "schemaVersion": 2,
+        "permitId": "00000000-0000-4000-8000-000000000002",
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "scope": {
+          "projectId": "project-A",
+          "workspaceId": "00000000-0000-4000-8000-000000000007",
+          "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+          "sessionGeneration": 3,
+          "toolIds": [
+            "test_write"
+          ],
+          "resources": [
+            {
+              "kind": "TestResource",
+              "resourceId": "resource-A"
+            }
+          ],
+          "permissionClass": "ReversibleEdit"
+        },
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "toolId": "test_write",
+        "parametersHash": "sha256:e760dbcd147b2f4877a7bbe11ffd7447c957b14e7a3e90b11ba7819b6d8d1d81",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:09.000Z",
+        "policyRevision": 1,
+        "revocationSequence": 1,
+        "keyId": "00000000-0000-4000-8000-000000000010",
+        "signature": "869pUURk-E5xUvruc4ZQVM4OQ-uUC3iMjYSMEcC3LgCKMGo_u6QJNIbLU5FC984zey4Ttz03IGuLBWwBe5GFAw"
+      },
+      "snapshot": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "challenge": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "sequence": 1,
+        "policyRevision": 1,
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:02.000Z",
+        "revokedPrincipals": [],
+        "revokedGrants": [],
+        "activeKey": {
+          "keyId": "00000000-0000-4000-8000-000000000010",
+          "publicKey": "MCowBQYDK2VwAyEA11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        },
+        "signature": "YvkHVOU7IunyM3VT4pxuoNjhL94HchnlQCJ85JfVSosNyv2iIpTaIR5uFkjdB6hUzo4qO6PSf8j-HdEvhVN2Dg"
+      },
+      "now": 1893456000000,
+      "expectedError": "PermitInvalid"
+    },
+    {
+      "name": "wrong_project",
+      "target": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "toolId": "test_write",
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "projectId": "project-B",
+        "workspaceId": "00000000-0000-4000-8000-000000000007",
+        "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+        "sessionGeneration": 3,
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1"
+      },
+      "parameters": {
+        "value": 1,
+        "label": "网球",
+        "nested": {
+          "b": 2,
+          "a": 1
+        }
+      },
+      "permit": {
+        "schemaVersion": 2,
+        "permitId": "00000000-0000-4000-8000-000000000002",
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "scope": {
+          "projectId": "project-A",
+          "workspaceId": "00000000-0000-4000-8000-000000000007",
+          "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+          "sessionGeneration": 3,
+          "toolIds": [
+            "test_write"
+          ],
+          "resources": [
+            {
+              "kind": "TestResource",
+              "resourceId": "resource-A"
+            }
+          ],
+          "permissionClass": "ReversibleEdit"
+        },
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "toolId": "test_write",
+        "parametersHash": "sha256:e760dbcd147b2f4877a7bbe11ffd7447c957b14e7a3e90b11ba7819b6d8d1d81",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:09.000Z",
+        "policyRevision": 1,
+        "revocationSequence": 1,
+        "keyId": "00000000-0000-4000-8000-000000000010",
+        "signature": "869pUURk-E5xUvruc4ZQVM4OQ-uUC3iMjYSMEcC3LgCKMGo_u6QJNIbLU5FC984zey4Ttz03IGuLBWwBe5GFAw"
+      },
+      "snapshot": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "challenge": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "sequence": 1,
+        "policyRevision": 1,
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:02.000Z",
+        "revokedPrincipals": [],
+        "revokedGrants": [],
+        "activeKey": {
+          "keyId": "00000000-0000-4000-8000-000000000010",
+          "publicKey": "MCowBQYDK2VwAyEA11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        },
+        "signature": "YvkHVOU7IunyM3VT4pxuoNjhL94HchnlQCJ85JfVSosNyv2iIpTaIR5uFkjdB6hUzo4qO6PSf8j-HdEvhVN2Dg"
+      },
+      "now": 1893456000000,
+      "expectedError": "ScopeMismatch"
+    },
+    {
+      "name": "wrong_editor",
+      "target": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "toolId": "test_write",
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "projectId": "project-A",
+        "workspaceId": "00000000-0000-4000-8000-000000000007",
+        "editorInstanceId": "00000000-0000-4000-8000-000000000088",
+        "sessionGeneration": 3,
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1"
+      },
+      "parameters": {
+        "value": 1,
+        "label": "网球",
+        "nested": {
+          "b": 2,
+          "a": 1
+        }
+      },
+      "permit": {
+        "schemaVersion": 2,
+        "permitId": "00000000-0000-4000-8000-000000000002",
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "scope": {
+          "projectId": "project-A",
+          "workspaceId": "00000000-0000-4000-8000-000000000007",
+          "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+          "sessionGeneration": 3,
+          "toolIds": [
+            "test_write"
+          ],
+          "resources": [
+            {
+              "kind": "TestResource",
+              "resourceId": "resource-A"
+            }
+          ],
+          "permissionClass": "ReversibleEdit"
+        },
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "toolId": "test_write",
+        "parametersHash": "sha256:e760dbcd147b2f4877a7bbe11ffd7447c957b14e7a3e90b11ba7819b6d8d1d81",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:09.000Z",
+        "policyRevision": 1,
+        "revocationSequence": 1,
+        "keyId": "00000000-0000-4000-8000-000000000010",
+        "signature": "869pUURk-E5xUvruc4ZQVM4OQ-uUC3iMjYSMEcC3LgCKMGo_u6QJNIbLU5FC984zey4Ttz03IGuLBWwBe5GFAw"
+      },
+      "snapshot": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "challenge": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "sequence": 1,
+        "policyRevision": 1,
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:02.000Z",
+        "revokedPrincipals": [],
+        "revokedGrants": [],
+        "activeKey": {
+          "keyId": "00000000-0000-4000-8000-000000000010",
+          "publicKey": "MCowBQYDK2VwAyEA11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        },
+        "signature": "YvkHVOU7IunyM3VT4pxuoNjhL94HchnlQCJ85JfVSosNyv2iIpTaIR5uFkjdB6hUzo4qO6PSf8j-HdEvhVN2Dg"
+      },
+      "now": 1893456000000,
+      "expectedError": "ScopeMismatch"
+    },
+    {
+      "name": "generation_changed",
+      "target": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "toolId": "test_write",
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "projectId": "project-A",
+        "workspaceId": "00000000-0000-4000-8000-000000000007",
+        "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+        "sessionGeneration": 4,
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1"
+      },
+      "parameters": {
+        "value": 1,
+        "label": "网球",
+        "nested": {
+          "b": 2,
+          "a": 1
+        }
+      },
+      "permit": {
+        "schemaVersion": 2,
+        "permitId": "00000000-0000-4000-8000-000000000002",
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "scope": {
+          "projectId": "project-A",
+          "workspaceId": "00000000-0000-4000-8000-000000000007",
+          "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+          "sessionGeneration": 3,
+          "toolIds": [
+            "test_write"
+          ],
+          "resources": [
+            {
+              "kind": "TestResource",
+              "resourceId": "resource-A"
+            }
+          ],
+          "permissionClass": "ReversibleEdit"
+        },
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "toolId": "test_write",
+        "parametersHash": "sha256:e760dbcd147b2f4877a7bbe11ffd7447c957b14e7a3e90b11ba7819b6d8d1d81",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:09.000Z",
+        "policyRevision": 1,
+        "revocationSequence": 1,
+        "keyId": "00000000-0000-4000-8000-000000000010",
+        "signature": "869pUURk-E5xUvruc4ZQVM4OQ-uUC3iMjYSMEcC3LgCKMGo_u6QJNIbLU5FC984zey4Ttz03IGuLBWwBe5GFAw"
+      },
+      "snapshot": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "challenge": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "sequence": 1,
+        "policyRevision": 1,
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:02.000Z",
+        "revokedPrincipals": [],
+        "revokedGrants": [],
+        "activeKey": {
+          "keyId": "00000000-0000-4000-8000-000000000010",
+          "publicKey": "MCowBQYDK2VwAyEA11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        },
+        "signature": "YvkHVOU7IunyM3VT4pxuoNjhL94HchnlQCJ85JfVSosNyv2iIpTaIR5uFkjdB6hUzo4qO6PSf8j-HdEvhVN2Dg"
+      },
+      "now": 1893456000000,
+      "expectedError": "ScopeMismatch"
+    },
+    {
+      "name": "expired",
+      "target": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "toolId": "test_write",
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "projectId": "project-A",
+        "workspaceId": "00000000-0000-4000-8000-000000000007",
+        "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+        "sessionGeneration": 3,
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1"
+      },
+      "parameters": {
+        "value": 1,
+        "label": "网球",
+        "nested": {
+          "b": 2,
+          "a": 1
+        }
+      },
+      "permit": {
+        "schemaVersion": 2,
+        "permitId": "00000000-0000-4000-8000-000000000002",
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "scope": {
+          "projectId": "project-A",
+          "workspaceId": "00000000-0000-4000-8000-000000000007",
+          "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+          "sessionGeneration": 3,
+          "toolIds": [
+            "test_write"
+          ],
+          "resources": [
+            {
+              "kind": "TestResource",
+              "resourceId": "resource-A"
+            }
+          ],
+          "permissionClass": "ReversibleEdit"
+        },
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "toolId": "test_write",
+        "parametersHash": "sha256:e760dbcd147b2f4877a7bbe11ffd7447c957b14e7a3e90b11ba7819b6d8d1d81",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:09.000Z",
+        "policyRevision": 1,
+        "revocationSequence": 1,
+        "keyId": "00000000-0000-4000-8000-000000000010",
+        "signature": "869pUURk-E5xUvruc4ZQVM4OQ-uUC3iMjYSMEcC3LgCKMGo_u6QJNIbLU5FC984zey4Ttz03IGuLBWwBe5GFAw"
+      },
+      "snapshot": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "challenge": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "sequence": 1,
+        "policyRevision": 1,
+        "issuedAt": "2030-01-01T00:00:10.000Z",
+        "expiresAt": "2030-01-01T00:00:12.000Z",
+        "revokedPrincipals": [],
+        "revokedGrants": [],
+        "activeKey": {
+          "keyId": "00000000-0000-4000-8000-000000000010",
+          "publicKey": "MCowBQYDK2VwAyEA11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        },
+        "signature": "ChvcplRWeUP1VfOwhFjFLK6qcft17egz9HTZ48Ty90bmLG3z8AoavNdFryfc7DB5kBC3qdDofwsHDU9BZL2ZAA"
+      },
+      "now": 1893456010000,
+      "expectedError": "PermitExpired"
+    },
+    {
+      "name": "revoked",
+      "target": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "toolId": "test_write",
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "projectId": "project-A",
+        "workspaceId": "00000000-0000-4000-8000-000000000007",
+        "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+        "sessionGeneration": 3,
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1"
+      },
+      "parameters": {
+        "value": 1,
+        "label": "网球",
+        "nested": {
+          "b": 2,
+          "a": 1
+        }
+      },
+      "permit": {
+        "schemaVersion": 2,
+        "permitId": "00000000-0000-4000-8000-000000000002",
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "scope": {
+          "projectId": "project-A",
+          "workspaceId": "00000000-0000-4000-8000-000000000007",
+          "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+          "sessionGeneration": 3,
+          "toolIds": [
+            "test_write"
+          ],
+          "resources": [
+            {
+              "kind": "TestResource",
+              "resourceId": "resource-A"
+            }
+          ],
+          "permissionClass": "ReversibleEdit"
+        },
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "toolId": "test_write",
+        "parametersHash": "sha256:e760dbcd147b2f4877a7bbe11ffd7447c957b14e7a3e90b11ba7819b6d8d1d81",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:09.000Z",
+        "policyRevision": 1,
+        "revocationSequence": 1,
+        "keyId": "00000000-0000-4000-8000-000000000010",
+        "signature": "869pUURk-E5xUvruc4ZQVM4OQ-uUC3iMjYSMEcC3LgCKMGo_u6QJNIbLU5FC984zey4Ttz03IGuLBWwBe5GFAw"
+      },
+      "snapshot": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "challenge": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "sequence": 2,
+        "policyRevision": 1,
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:02.000Z",
+        "revokedPrincipals": [],
+        "revokedGrants": [
+          "00000000-0000-4000-8000-000000000004"
+        ],
+        "activeKey": {
+          "keyId": "00000000-0000-4000-8000-000000000010",
+          "publicKey": "MCowBQYDK2VwAyEA11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        },
+        "signature": "ci6kNouQPImL0czQkX8r2pLFCTkSpxCLGGHsZL-_ePUjInzSC1slLNITc3gLMSQnRPAL8RVKP8UUT5bm9jkjBg"
+      },
+      "now": 1893456000000,
+      "expectedError": "PermissionDenied"
+    },
+    {
+      "name": "replay",
+      "target": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "toolId": "test_write",
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "projectId": "project-A",
+        "workspaceId": "00000000-0000-4000-8000-000000000007",
+        "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+        "sessionGeneration": 3,
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1"
+      },
+      "parameters": {
+        "value": 1,
+        "label": "网球",
+        "nested": {
+          "b": 2,
+          "a": 1
+        }
+      },
+      "permit": {
+        "schemaVersion": 2,
+        "permitId": "00000000-0000-4000-8000-000000000002",
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "grantId": "00000000-0000-4000-8000-000000000004",
+        "principalId": "00000000-0000-4000-8000-000000000005",
+        "taskId": "00000000-0000-4000-8000-000000000006",
+        "scope": {
+          "projectId": "project-A",
+          "workspaceId": "00000000-0000-4000-8000-000000000007",
+          "editorInstanceId": "00000000-0000-4000-8000-000000000008",
+          "sessionGeneration": 3,
+          "toolIds": [
+            "test_write"
+          ],
+          "resources": [
+            {
+              "kind": "TestResource",
+              "resourceId": "resource-A"
+            }
+          ],
+          "permissionClass": "ReversibleEdit"
+        },
+        "resource": {
+          "kind": "TestResource",
+          "resourceId": "resource-A"
+        },
+        "toolId": "test_write",
+        "parametersHash": "sha256:e760dbcd147b2f4877a7bbe11ffd7447c957b14e7a3e90b11ba7819b6d8d1d81",
+        "operationId": "00000000-0000-4000-8000-000000000009",
+        "idempotencyKey": "vector-1",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:09.000Z",
+        "policyRevision": 1,
+        "revocationSequence": 1,
+        "keyId": "00000000-0000-4000-8000-000000000010",
+        "signature": "869pUURk-E5xUvruc4ZQVM4OQ-uUC3iMjYSMEcC3LgCKMGo_u6QJNIbLU5FC984zey4Ttz03IGuLBWwBe5GFAw"
+      },
+      "snapshot": {
+        "schemaVersion": 2,
+        "issuerId": "00000000-0000-4000-8000-000000000001",
+        "hostEpoch": "00000000-0000-4000-8000-000000000003",
+        "connectionNonce": "abababababababababababababababababababababababababababababababab",
+        "challenge": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "sequence": 1,
+        "policyRevision": 1,
+        "issuedAt": "2029-12-31T23:59:59.000Z",
+        "expiresAt": "2030-01-01T00:00:02.000Z",
+        "revokedPrincipals": [],
+        "revokedGrants": [],
+        "activeKey": {
+          "keyId": "00000000-0000-4000-8000-000000000010",
+          "publicKey": "MCowBQYDK2VwAyEA11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        },
+        "signature": "YvkHVOU7IunyM3VT4pxuoNjhL94HchnlQCJ85JfVSosNyv2iIpTaIR5uFkjdB6hUzo4qO6PSf8j-HdEvhVN2Dg"
+      },
+      "now": 1893456000000,
+      "expectedError": "ReplayDetected",
+      "replay": true
+    }
+  ]
+}

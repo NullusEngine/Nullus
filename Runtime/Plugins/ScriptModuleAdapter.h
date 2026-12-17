@@ -4,15 +4,15 @@ namespace NLS::Plugins
 {
 // The scripting subsystem owns the implementation and VM. Plugin metadata can
 // be resolved before Context construction; backend access happens at Startup.
-class ScriptModuleAdapter final : public Core::Modules::IModule
+class ScriptModuleAdapter final : public Core::IModule
 {
 public:
     ScriptModuleAdapter(std::string backend,std::filesystem::path path,std::string entry)
         : m_backend(std::move(backend)),m_path(std::move(path)),m_entry(std::move(entry)) {}
-    bool Startup(Core::Modules::ModuleContext& context) override
+    bool Startup(Core::ModuleContext& context) override
     {
-        if (!Core::ServiceLocator::Contains<Core::Modules::ScriptModuleProvider>()) throw std::runtime_error("script plugin services are unavailable in this host");
-        m_module = Core::ServiceLocator::Get<Core::Modules::ScriptModuleProvider>().create(m_backend,m_path,m_entry);
+        if (!Core::ServiceLocator::Contains<Core::ScriptModuleProvider>()) throw std::runtime_error("script plugin services are unavailable in this host");
+        m_module = Core::ServiceLocator::Get<Core::ScriptModuleProvider>().create(m_backend,m_path,m_entry);
         if (!m_module) throw std::runtime_error("script plugin backend is unavailable: " + m_backend);
         return m_module->Startup(context);
     }
@@ -24,6 +24,6 @@ public:
 private:
     std::string m_backend,m_entry;
     std::filesystem::path m_path;
-    std::unique_ptr<Core::Modules::IModule> m_module;
+    std::unique_ptr<Core::IModule> m_module;
 };
 }

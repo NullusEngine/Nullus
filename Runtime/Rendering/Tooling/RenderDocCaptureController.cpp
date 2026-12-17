@@ -1,4 +1,5 @@
 #include "Rendering/Tooling/RenderDocCaptureController.h"
+#include "Core/Filesystem/FileSystem.h"
 
 #include <algorithm>
 #include <chrono>
@@ -12,26 +13,27 @@
 #include <Debug/Logger.h>
 
 #include "Platform/Utils/SystemCalls.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
 #if defined(_WIN32)
 #include <Windows.h>
 #include <shellapi.h>
-#include "../../../ThirdParty/RenderDoc/renderdoc_app.h"
+#include <RenderDoc/renderdoc_app.h>
 #endif
 
-namespace NLS::Render::Tooling
+namespace NLS::Render
 {
-	::NLS::Render::RHI::NativeRenderDeviceHandle ResolveRenderDocCaptureDeviceHandle(
-		const ::NLS::Render::RHI::NativeRenderDeviceInfo& nativeInfo)
+	::NLS::Render::NativeRenderDeviceHandle ResolveRenderDocCaptureDeviceHandle(
+		const ::NLS::Render::NativeRenderDeviceInfo& nativeInfo)
 	{
 		switch (nativeInfo.backend)
 		{
-		case ::NLS::Render::RHI::NativeBackendType::DX12:
+		case ::NLS::Render::NativeBackendType::DX12:
 			// RenderDoc expects the API root handle for DX12.
 			return nativeInfo.device != nullptr
 				? nativeInfo.GetDeviceHandle()
 				: nativeInfo.GetGraphicsQueueHandle();
-		case ::NLS::Render::RHI::NativeBackendType::Vulkan:
+		case ::NLS::Render::NativeBackendType::Vulkan:
 #if defined(_WIN32)
 			// RenderDoc expects Vulkan's dispatch-table pointer derived from VkInstance.
 			if (nativeInfo.instance != nullptr)
@@ -40,16 +42,16 @@ namespace NLS::Render::Tooling
 			return nativeInfo.device != nullptr
 				? nativeInfo.GetDeviceHandle()
 				: nativeInfo.GetGraphicsQueueHandle();
-		case ::NLS::Render::RHI::NativeBackendType::DX11:
-		case ::NLS::Render::RHI::NativeBackendType::OpenGL:
-		case ::NLS::Render::RHI::NativeBackendType::Metal:
-		case ::NLS::Render::RHI::NativeBackendType::None:
+		case ::NLS::Render::NativeBackendType::DX11:
+		case ::NLS::Render::NativeBackendType::OpenGL:
+		case ::NLS::Render::NativeBackendType::Metal:
+		case ::NLS::Render::NativeBackendType::None:
 		default:
 			return nativeInfo.GetDeviceHandle();
 		}
 	}
 
-	void* ResolveRenderDocCaptureDevice(const ::NLS::Render::RHI::NativeRenderDeviceInfo& nativeInfo)
+	void* ResolveRenderDocCaptureDevice(const ::NLS::Render::NativeRenderDeviceInfo& nativeInfo)
 	{
 		return ResolveRenderDocCaptureDeviceHandle(nativeInfo).handle;
 	}
@@ -201,7 +203,7 @@ namespace
 	}
 
 	std::string BuildCaptureStem(
-		const Settings::RenderDocSettings& settings,
+		const RenderDocSettings& settings,
 		const std::string& resolvedBackendName,
 		const std::string& label)
 	{
@@ -218,7 +220,7 @@ namespace
 
 	struct RenderDocCaptureController::Impl
 	{
-		explicit Impl(Settings::RenderDocSettings inSettings)
+		explicit Impl(RenderDocSettings inSettings)
 			: settings(std::move(inSettings))
 		{
 			if (settings.captureDirectory.empty())
@@ -233,7 +235,7 @@ namespace
 #endif
 		}
 
-		Settings::RenderDocSettings settings;
+		RenderDocSettings settings;
 		std::string resolvedBackendName;
 		std::string latestCapturePath;
 		std::string pendingCaptureLabel;
@@ -313,11 +315,11 @@ namespace
 			if (!installRoot.empty())
 			{
 				const auto candidateDll = installRoot / "renderdoc.dll";
-				if (std::filesystem::exists(candidateDll))
+				if (NLS::Core::FilesystemQuery::Exists(candidateDll).value)
 					renderDocDllPath = candidateDll;
 
 				const auto candidateReplayUi = installRoot / "qrenderdoc.exe";
-				if (std::filesystem::exists(candidateReplayUi))
+				if (NLS::Core::FilesystemQuery::Exists(candidateReplayUi).value)
 					qrenderdocPath = candidateReplayUi;
 			}
 
@@ -390,7 +392,7 @@ namespace
 			if (!installRoot.empty())
 			{
 				const auto candidateReplayUi = installRoot / "qrenderdoc.exe";
-				if (std::filesystem::exists(candidateReplayUi))
+				if (NLS::Core::FilesystemQuery::Exists(candidateReplayUi).value)
 					qrenderdocPath = candidateReplayUi;
 			}
 
@@ -428,9 +430,9 @@ namespace
 			if (const auto environmentPath = _wgetenv(L"RENDERDOC_PATH"); environmentPath != nullptr && environmentPath[0] != L'\0')
 			{
 				const std::filesystem::path configuredPath = ExpandEnvironmentStringsUtf16(environmentPath);
-				if (std::filesystem::is_regular_file(configuredPath))
+				if (NLS::Core::FilesystemQuery::IsRegularFile(configuredPath).value)
 					return configuredPath.parent_path();
-				if (std::filesystem::is_directory(configuredPath))
+				if (NLS::Core::FilesystemQuery::IsDirectory(configuredPath).value)
 					return configuredPath;
 			}
 
@@ -438,7 +440,7 @@ namespace
 			if (programFiles != nullptr && programFiles[0] != L'\0')
 			{
 				const std::filesystem::path candidate = std::filesystem::path(ExpandEnvironmentStringsUtf16(programFiles)) / "RenderDoc";
-				if (std::filesystem::exists(candidate))
+				if (NLS::Core::FilesystemQuery::Exists(candidate).value)
 					return candidate;
 			}
 
@@ -446,7 +448,7 @@ namespace
 			if (programFilesX86 != nullptr && programFilesX86[0] != L'\0')
 			{
 				const std::filesystem::path candidate = std::filesystem::path(ExpandEnvironmentStringsUtf16(programFilesX86)) / "RenderDoc";
-				if (std::filesystem::exists(candidate))
+				if (NLS::Core::FilesystemQuery::Exists(candidate).value)
 					return candidate;
 			}
 
@@ -462,8 +464,9 @@ namespace
 			if (settings.captureDirectory.empty())
 				return;
 
-			std::error_code errorCode;
-			std::filesystem::create_directories(settings.captureDirectory, errorCode);
+			// Result discarded: the capture directory is best-effort, and RenderDoc reports its own failure if the
+			// directory turns out not to be usable.
+			(void)NLS::Core::GetFileSystem().CreatePath(settings.captureDirectory, nullptr);
 		}
 
 		std::vector<std::filesystem::path> EnumerateCaptureFiles() const
@@ -472,7 +475,7 @@ namespace
 
 			auto appendRoot = [&captures](const std::filesystem::path& root)
 			{
-				if (root.empty() || !std::filesystem::exists(root))
+				if (root.empty() || !NLS::Core::FilesystemQuery::Exists(root).value)
 					return;
 
 				std::error_code errorCode;
@@ -549,9 +552,8 @@ namespace
 					const auto destination = configuredDirectory / newestCapture.filename();
 					if (destination != newestCapture)
 					{
-						std::error_code copyError;
-						std::filesystem::copy_file(newestCapture, destination, std::filesystem::copy_options::overwrite_existing, copyError);
-						if (!copyError)
+						if (NLS::Core::GetFileSystem().Copy(newestCapture.string(), destination.string(),
+								NLS::Core::CopyOverwritePolicy::kOverwrite, nullptr))
 							resolvedCapture = destination;
 					}
 				}
@@ -688,7 +690,7 @@ namespace
 #endif
 	};
 
-	RenderDocCaptureController::RenderDocCaptureController(Settings::RenderDocSettings settings)
+	RenderDocCaptureController::RenderDocCaptureController(RenderDocSettings settings)
 		: m_impl(std::make_unique<Impl>(std::move(settings)))
 	{
 		NLS_LOG_INFO(
@@ -996,7 +998,7 @@ namespace
 		m_impl->resolvedBackendName = SanitizePathComponent(backendName);
 	}
 
-	void RenderDocCaptureController::SetCaptureTarget(const ::NLS::Render::RHI::NativeRenderDeviceInfo& nativeInfo)
+	void RenderDocCaptureController::SetCaptureTarget(const ::NLS::Render::NativeRenderDeviceInfo& nativeInfo)
 	{
 		std::lock_guard lock(m_impl->stateMutex);
 #if defined(_WIN32)

@@ -5,7 +5,7 @@
 #include "Rendering/RenderDef.h"
 #include "Rendering/ShaderCompiler/ShaderCompilationTypes.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     struct NLS_RENDER_API ShaderPermutationId
     {
@@ -24,7 +24,7 @@ namespace NLS::Render::Resources
 
     struct NLS_RENDER_API ShaderPermutationParameters
     {
-        ShaderCompiler::ShaderTargetPlatform targetPlatform = ShaderCompiler::ShaderTargetPlatform::Unknown;
+        ShaderTargetPlatform targetPlatform = ShaderTargetPlatform::Unknown;
         ShaderPermutationId permutationId;
     };
 }

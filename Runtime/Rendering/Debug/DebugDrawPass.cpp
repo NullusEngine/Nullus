@@ -14,13 +14,13 @@
 #include "Rendering/Resources/Mesh.h"
 #include "Rendering/Utils/Conversions.h"
 
-namespace NLS::Render::Debug
+namespace NLS::Render
 {
 namespace
 {
-    std::vector<Geometry::Vertex> CreatePlaceholderVertices(const size_t count)
+    std::vector<Vertex> CreatePlaceholderVertices(const size_t count)
     {
-        std::vector<Geometry::Vertex> vertices;
+        std::vector<Vertex> vertices;
         vertices.reserve(count);
 
         for (size_t index = 0u; index < count; ++index)
@@ -37,7 +37,7 @@ namespace
         return vertices;
     }
 
-    Geometry::Vertex CreateLineVertex(const Maths::Vector3& position)
+    Vertex CreateLineVertex(const Maths::Vector3& position)
     {
         return {
             position.x, position.y, position.z,
@@ -55,7 +55,7 @@ namespace
             left.lineWidth == right.lineWidth;
     }
 
-    Geometry::BoundingSphere ComputeLineBatchBoundingSphere(const std::vector<Geometry::Vertex>& vertices)
+    BoundingSphere ComputeLineBatchBoundingSphere(const std::vector<Vertex>& vertices)
     {
         if (vertices.empty())
             return {};
@@ -82,8 +82,8 @@ namespace
     }
 
     bool HaveSameLineVertexPositions(
-        const std::vector<Geometry::Vertex>& left,
-        const std::vector<Geometry::Vertex>& right)
+        const std::vector<Vertex>& left,
+        const std::vector<Vertex>& right)
     {
         if (left.size() != right.size())
             return false;
@@ -99,7 +99,7 @@ namespace
         return true;
     }
 
-    void ConfigurePrimitiveMaterial(Resources::Material& material, Resources::Shader& shader)
+    void ConfigurePrimitiveMaterial(Material& material, Shader& shader)
     {
         material.SetShader(&shader);
         material.SetBlendable(false);
@@ -109,28 +109,28 @@ namespace
     }
 }
 
-DebugDrawPass::DebugDrawPass(Core::CompositeRenderer& renderer)
+DebugDrawPass::DebugDrawPass(CompositeRenderer& renderer)
     : ARenderPass(renderer)
 {
-    m_pointMesh = new Resources::Mesh(CreatePlaceholderVertices(1u), { 0 }, 0);
-    m_lineMesh = new Resources::Mesh(CreatePlaceholderVertices(2u), { 0, 1 }, 0);
-    m_triangleMesh = new Resources::Mesh(CreatePlaceholderVertices(3u), { 0, 1, 2 }, 0);
+    m_pointMesh = new Mesh(CreatePlaceholderVertices(1u), { 0 }, 0);
+    m_lineMesh = new Mesh(CreatePlaceholderVertices(2u), { 0, 1 }, 0);
+    m_triangleMesh = new Mesh(CreatePlaceholderVertices(3u), { 0, 1, 2 }, 0);
 
-    if (::NLS::Core::ServiceLocator::Contains<::NLS::Core::ResourceManagement::ShaderManager>())
+    if (::NLS::Core::ServiceLocator::Contains<::NLS::Core::ShaderManager>())
     {
-        m_primitiveShader = ::NLS::Core::ServiceLocator::Get<::NLS::Core::ResourceManagement::ShaderManager>()[":Shaders/DebugPrimitive.hlsl"];
+        m_primitiveShader = ::NLS::Core::ServiceLocator::Get<::NLS::Core::ShaderManager>()[":Shaders/DebugPrimitive.hlsl"];
     }
     else
     {
-        m_primitiveShader = Resources::Loaders::ShaderLoader::CreateBuiltInHlsl(
+        m_primitiveShader = NLS::Render::ShaderLoader::CreateBuiltInHlsl(
             "App/Assets/Engine/Shaders/DebugPrimitive.hlsl",
-            ::NLS::Core::ResourceManagement::ShaderManager::ProjectAssetsRoot());
+            ::NLS::Core::ShaderManager::ProjectAssetsRoot());
         m_ownsPrimitiveShader = m_primitiveShader != nullptr;
     }
 
     if (m_primitiveShader != nullptr)
     {
-        m_primitiveMaterial = std::make_unique<Resources::Material>();
+        m_primitiveMaterial = std::make_unique<Material>();
         ConfigurePrimitiveMaterial(*m_primitiveMaterial, *m_primitiveShader);
     }
 }
@@ -142,7 +142,7 @@ DebugDrawPass::~DebugDrawPass()
     delete m_triangleMesh;
 
     if (m_ownsPrimitiveShader)
-        Resources::Loaders::ShaderLoader::Destroy(m_primitiveShader);
+        NLS::Render::ShaderLoader::Destroy(m_primitiveShader);
 }
 
 void DebugDrawPass::Draw(PipelineState pso)
@@ -234,7 +234,7 @@ void DebugDrawPass::RenderCollectedCommands(PipelineState pso)
         return;
 
     auto* debugDrawService = m_renderer.GetDebugDrawService();
-    Resources::Mesh* lineMesh = nullptr;
+    Mesh* lineMesh = nullptr;
     if (!m_lineBatchVertices.empty())
     {
         const auto contentRevision = debugDrawService->GetContentRevision();
@@ -300,7 +300,7 @@ void DebugDrawPass::RenderPrimitiveNow(const DebugDrawPrimitive& primitive, Pipe
     }
 }
 
-Resources::Material* DebugDrawPass::ResolveLineMaterial(
+Material* DebugDrawPass::ResolveLineMaterial(
     const size_t lineCommandIndex,
     const DebugDrawStyle& style)
 {
@@ -313,7 +313,7 @@ Resources::Material* DebugDrawPass::ResolveLineMaterial(
     auto& cached = m_cachedLineMaterials[lineCommandIndex];
     if (cached.material == nullptr)
     {
-        cached.material = std::make_unique<Resources::Material>();
+        cached.material = std::make_unique<Material>();
         ConfigurePrimitiveMaterial(*cached.material, *m_primitiveShader);
         cached.material->Set("u_Point0", Maths::Vector3::Zero);
         cached.material->Set("u_Point1", Maths::Vector3::Zero);
@@ -333,35 +333,35 @@ Resources::Material* DebugDrawPass::ResolveLineMaterial(
 
 void DebugDrawPass::RenderLineCommand(
     const LineDrawCommand& command,
-    Resources::Mesh& mesh,
-    Resources::Material& material,
+    Mesh& mesh,
+    Material& material,
     PipelineState pso)
 {
 
     auto effectivePso = pso;
     effectivePso.depthWriting = false;
-    effectivePso.rasterizationMode = Settings::ERasterizationMode::LINE;
+    effectivePso.rasterizationMode = ERasterizationMode::LINE;
 
     effectivePso.depthTest = command.style.depthMode == DebugDrawDepthMode::DepthTest;
-    effectivePso.lineWidthPow2 = Utils::Conversions::FloatToPow2(command.style.lineWidth);
+    effectivePso.lineWidthPow2 = FloatToPow2(command.style.lineWidth);
 
-    Entities::Drawable drawable;
+    Drawable drawable;
     drawable.material = &material;
     drawable.mesh = &mesh;
     drawable.stateMask = material.GenerateStateMask();
-    drawable.primitiveMode = Settings::EPrimitiveMode::LINES;
+    drawable.primitiveMode = EPrimitiveMode::LINES;
     drawable.vertexStart = command.vertexStart;
     drawable.vertexCount = command.vertexCount;
 
     m_renderer.DrawEntity(effectivePso, drawable);
 }
 
-Resources::Mesh* DebugDrawPass::UploadLineVertices(const Geometry::BoundingSphere& boundingSphere)
+Mesh* DebugDrawPass::UploadLineVertices(const BoundingSphere& boundingSphere)
 {
     ++m_lineMeshUploadCount;
     const auto slotCount = std::max(
         kMinLineMeshSlotCount,
-        Render::Context::DriverRendererAccess::GetFrameContextSlotCount(m_renderer.GetDriver()) + 1u);
+        Render::DriverRendererAccess::GetFrameContextSlotCount(m_renderer.GetDriver()) + 1u);
     if (m_lineMeshSlots.size() < slotCount)
         m_lineMeshSlots.resize(slotCount);
 
@@ -371,11 +371,11 @@ Resources::Mesh* DebugDrawPass::UploadLineVertices(const Geometry::BoundingSpher
     const auto vertexCount = static_cast<uint32_t>(m_lineBatchVertices.size());
     if (slot.mesh == nullptr || slot.capacity < vertexCount)
     {
-        slot.mesh = std::make_unique<Resources::Mesh>(
+        slot.mesh = std::make_unique<Mesh>(
             m_lineBatchVertices,
             std::vector<uint32_t>{},
             0u,
-            Resources::MeshBufferUploadMode::CpuToGpu,
+            MeshBufferUploadMode::CpuToGpu,
             boundingSphere);
         slot.capacity = vertexCount;
         return slot.mesh.get();
@@ -389,14 +389,14 @@ Resources::Mesh* DebugDrawPass::UploadLineVertices(const Geometry::BoundingSpher
             reloadVertices,
             std::vector<uint32_t>{},
             0u,
-            Resources::MeshBufferUploadMode::CpuToGpu,
+            MeshBufferUploadMode::CpuToGpu,
             boundingSphere);
     }
     return slot.mesh.get();
 }
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
-const Resources::Mesh* DebugDrawPassTestAccess::GetLineMeshSlotMesh(const DebugDrawPass& pass, const size_t slotIndex)
+const Mesh* DebugDrawPassTestAccess::GetLineMeshSlotMesh(const DebugDrawPass& pass, const size_t slotIndex)
 {
     if (slotIndex >= pass.m_lineMeshSlots.size())
         return nullptr;
@@ -444,25 +444,25 @@ uint64_t DebugDrawPassTestAccess::GetCachedLineMaterialParameterRevision(
 void DebugDrawPass::RenderPoint(const DebugDrawPrimitive& primitive, PipelineState pso)
 {
     if (m_pointMesh != nullptr)
-        RenderWithMesh(primitive, *m_pointMesh, Settings::EPrimitiveMode::POINTS, pso);
+        RenderWithMesh(primitive, *m_pointMesh, EPrimitiveMode::POINTS, pso);
 }
 
 void DebugDrawPass::RenderLine(const DebugDrawPrimitive& primitive, PipelineState pso)
 {
     if (m_lineMesh != nullptr)
-        RenderWithMesh(primitive, *m_lineMesh, Settings::EPrimitiveMode::LINES, pso);
+        RenderWithMesh(primitive, *m_lineMesh, EPrimitiveMode::LINES, pso);
 }
 
 void DebugDrawPass::RenderTriangle(const DebugDrawPrimitive& primitive, PipelineState pso)
 {
     if (m_triangleMesh != nullptr)
-        RenderWithMesh(primitive, *m_triangleMesh, Settings::EPrimitiveMode::TRIANGLES, pso);
+        RenderWithMesh(primitive, *m_triangleMesh, EPrimitiveMode::TRIANGLES, pso);
 }
 
 void DebugDrawPass::RenderWithMesh(
     const DebugDrawPrimitive& primitive,
-    Resources::Mesh& mesh,
-    const Settings::EPrimitiveMode primitiveMode,
+    Mesh& mesh,
+    const EPrimitiveMode primitiveMode,
     PipelineState pso)
 {
     if (!m_primitiveMaterial)
@@ -481,24 +481,24 @@ void DebugDrawPass::RenderWithMesh(
     switch (primitive.type)
     {
     case DebugDrawPrimitiveType::Point:
-        effectivePso.rasterizationMode = Settings::ERasterizationMode::POINT;
+        effectivePso.rasterizationMode = ERasterizationMode::POINT;
         break;
 
     case DebugDrawPrimitiveType::Line:
-        effectivePso.rasterizationMode = Settings::ERasterizationMode::LINE;
-        effectivePso.lineWidthPow2 = Utils::Conversions::FloatToPow2(primitive.options.style.lineWidth);
+        effectivePso.rasterizationMode = ERasterizationMode::LINE;
+        effectivePso.lineWidthPow2 = FloatToPow2(primitive.options.style.lineWidth);
         break;
 
     case DebugDrawPrimitiveType::Triangle:
         effectivePso.rasterizationMode =
             primitive.options.style.fillMode == DebugDrawFillMode::Wireframe
-                ? Settings::ERasterizationMode::LINE
-                : Settings::ERasterizationMode::FILL;
-        effectivePso.lineWidthPow2 = Utils::Conversions::FloatToPow2(primitive.options.style.lineWidth);
+                ? ERasterizationMode::LINE
+                : ERasterizationMode::FILL;
+        effectivePso.lineWidthPow2 = FloatToPow2(primitive.options.style.lineWidth);
         break;
     }
 
-    Entities::Drawable drawable;
+    Drawable drawable;
     drawable.material = m_primitiveMaterial.get();
     drawable.mesh = &mesh;
     drawable.stateMask = m_primitiveMaterial->GenerateStateMask();

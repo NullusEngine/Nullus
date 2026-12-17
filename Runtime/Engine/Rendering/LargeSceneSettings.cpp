@@ -1,6 +1,6 @@
 #include "Rendering/LargeSceneSettings.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 	LargeSceneSettings LargeSceneSettings::Defaults()
 	{
@@ -21,6 +21,10 @@ namespace NLS::Engine::Rendering
 			return "enableHLOD";
 		case LargeSceneSettingId::EnableHZBOcclusion:
 			return "enableHZBOcclusion";
+		case LargeSceneSettingId::LodBias:
+			return "lodBias";
+		case LargeSceneSettingId::LodHysteresis:
+			return "lodHysteresis";
 		case LargeSceneSettingId::MaxVisibilityJobs:
 			return "maxVisibilityJobs";
 		case LargeSceneSettingId::ParallelVisibilityPrimitiveThreshold:

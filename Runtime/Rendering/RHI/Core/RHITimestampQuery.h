@@ -2,7 +2,7 @@
 
 #include "Rendering/RHI/Core/RHIResource.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     // Two graphics-queue timestamps. Writing index 1 resolves both values into
     // Results(); callers read that buffer only after submitting the frame.

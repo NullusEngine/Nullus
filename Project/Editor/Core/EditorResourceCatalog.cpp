@@ -6,7 +6,7 @@
 
 #include "Icons/Generated/IconCatalogGenerated.h"
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 namespace
 {
@@ -35,12 +35,12 @@ EditorResourceCatalog::EditorResourceCatalog(std::filesystem::path executablePat
 
 std::filesystem::path EditorResourceCatalog::ResolveExecutablePath()
 {
-    return NLS::Platform::Process::GetCurrentExecutablePath();
+    return NLS::Platform::GetCurrentExecutablePath();
 }
 
 EditorResourceRoots EditorResourceCatalog::ResolveRootsFromExecutable(const std::filesystem::path& executablePath)
 {
-    return NLS::Platform::Process::ResolveInstallResourceRoots(executablePath);
+    return NLS::Platform::ResolveInstallResourceRoots(executablePath);
 }
 
 EditorResourceCatalog EditorResourceCatalog::CreateDefault(std::filesystem::path executablePath)
@@ -61,9 +61,9 @@ const std::vector<EditorResourceRecord>& EditorResourceCatalog::DefaultRecords()
                 "Engine/Brand/NullusLogoMark.svg", "engine/brand/logo-mark.svg"),
 
             MakeRecord("editor.font.ui.default", EditorResourceType::Font, EditorResourceScope::Editor,
-                "Editor/Fonts/Ruda-Bold.ttf", "editor/fonts/ruda-bold.ttf"),
+                "Editor/Fonts/inter/inter-regular.ttf", "editor/fonts/inter/inter-regular.ttf"),
             MakeRecord("editor.layout.default", EditorResourceType::Layout, EditorResourceScope::Editor,
-                "Editor/Settings/layout.ini", "editor/settings/layout.ini"),
+                "Editor/Settings/layout.docklayout", "editor/settings/layout.docklayout"),
 
             MakeRecord("editor.model.helper.cylinder", EditorResourceType::HelperModel, EditorResourceScope::Editor,
                 "Editor/Models/Cylinder.fbx", "editor/models/cylinder.fbx"),

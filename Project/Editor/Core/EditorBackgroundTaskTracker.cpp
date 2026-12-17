@@ -10,7 +10,7 @@
 #include <Jobs/BackgroundJobQueue.h>
 #include <Jobs/JobSystem.h>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
     namespace
     {
@@ -46,14 +46,14 @@ namespace NLS::Editor::Core
 
     bool EditorBackgroundTaskTracker::Track(
         std::function<void()> task,
-        const NLS::Base::Jobs::JobPriority priority)
+        const NLS::Base::JobPriority priority)
     {
         return Track(std::move(task), true, priority);
     }
 
     bool EditorBackgroundTaskTracker::TrackOpportunistic(
         std::function<void()> task,
-        const NLS::Base::Jobs::JobPriority priority)
+        const NLS::Base::JobPriority priority)
     {
         return Track(std::move(task), false, priority);
     }
@@ -61,19 +61,19 @@ namespace NLS::Editor::Core
     bool EditorBackgroundTaskTracker::Track(
         std::function<void()> task,
         const bool warnWhenCapacityReached,
-        const NLS::Base::Jobs::JobPriority priority)
+        const NLS::Base::JobPriority priority)
     {
         if (!task)
             return false;
 
-        if (!NLS::Base::Jobs::IsJobSystemInitialized())
+        if (!NLS::Base::IsJobSystemInitialized())
         {
             NLS_LOG_WARNING("Editor background task was rejected because the shared JobSystem is not initialized");
             return false;
         }
 
         auto* payload = new TaskPayload{std::move(task)};
-        NLS::Base::Jobs::BackgroundJobDesc desc;
+        NLS::Base::BackgroundJobDesc desc;
         desc.userData = payload;
         desc.cancelFunction = DeleteTaskPayloadIfUnclaimed;
         desc.cancelUserData = payload;
@@ -123,7 +123,7 @@ namespace NLS::Editor::Core
             return false;
         }
 
-        const auto handle = NLS::Base::Jobs::ScheduleBackgroundJob(desc);
+        const auto handle = NLS::Base::ScheduleBackgroundJob(desc);
         if (handle.id == 0u)
         {
             DeleteTaskPayloadIfUnclaimed(payload);
@@ -137,7 +137,7 @@ namespace NLS::Editor::Core
 
     void EditorBackgroundTaskTracker::StopAndComplete()
     {
-        std::vector<NLS::Base::Jobs::JobHandle> trackedTasks;
+        std::vector<NLS::Base::JobHandle> trackedTasks;
         {
             std::lock_guard lock(m_mutex);
             if (!m_acceptingTasks && m_trackedTasks.empty())
@@ -148,7 +148,7 @@ namespace NLS::Editor::Core
         }
 
         for (auto& handle : trackedTasks)
-            NLS::Base::Jobs::Complete(handle);
+            NLS::Base::Complete(handle);
     }
 
     void EditorBackgroundTaskTracker::PruneCompletedLocked()
@@ -157,9 +157,9 @@ namespace NLS::Editor::Core
             std::remove_if(
                 m_trackedTasks.begin(),
                 m_trackedTasks.end(),
-                [](const NLS::Base::Jobs::JobHandle& handle)
+                [](const NLS::Base::JobHandle& handle)
                 {
-                    return NLS::Base::Jobs::IsCompleted(handle);
+                    return NLS::Base::IsCompleted(handle);
                 }),
             m_trackedTasks.end());
     }

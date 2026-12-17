@@ -1,6 +1,6 @@
 #include "Assets/ImportDiagnostics.h"
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 void ImportDiagnosticList::Add(ImportDiagnostic diagnostic)
 {

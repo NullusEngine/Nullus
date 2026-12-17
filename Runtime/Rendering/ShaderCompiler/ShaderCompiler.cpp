@@ -1,16 +1,26 @@
-#include "Rendering/ShaderCompiler/ShaderCompiler.h"
+﻿#include "Rendering/ShaderCompiler/ShaderCompiler.h"
+
+#include "Core/Filesystem/FileSystemQuery.h"
+
+#include "Core/Filesystem/FileSystem.h"
+#include <Platform/SystemInfo.h>
 
 #include "Rendering/ShaderCompiler/ShaderCacheDatabase.h"
+#include "Rendering/ShaderCompiler/ShaderIncludeDirective.h"
+#include "Containers/Map.h"
 #include "Profiling/Profiler.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <regex>
@@ -33,31 +43,31 @@
 #include <unistd.h>
 #endif
 
-namespace NLS::Render::ShaderCompiler
+namespace NLS::Render
 {
 	namespace
 	{
 		constexpr const char* kDxcArgumentSchemaVersion =
-			"dxc-args-v4-vulkan-object-push-constants-dx-layout";
+				"dxc-args-v5-vulkan-auto-binding-shifts";
 
-		using ShaderReflection = Resources::ShaderReflection;
-		using ShaderPropertyDesc = Resources::ShaderPropertyDesc;
-		using ShaderConstantBufferDesc = Resources::ShaderConstantBufferDesc;
+		using ShaderReflection = ShaderReflection;
+		using ShaderPropertyDesc = ShaderPropertyDesc;
+		using ShaderConstantBufferDesc = ShaderConstantBufferDesc;
 
-		RHI::ShaderStageMask ToShaderStageMask(const ShaderStage stage)
+		ShaderStageMask ToShaderStageMask(const ShaderCompilationStage stage)
 		{
 			switch (stage)
 			{
-			case ShaderStage::Vertex: return RHI::ShaderStageMask::Vertex;
-			case ShaderStage::Compute: return RHI::ShaderStageMask::Compute;
-			case ShaderStage::Pixel:
+			case ShaderCompilationStage::Vertex: return ShaderStageMask::Vertex;
+			case ShaderCompilationStage::Compute: return ShaderStageMask::Compute;
+			case ShaderCompilationStage::Pixel:
 			default:
-				return RHI::ShaderStageMask::Fragment;
+				return ShaderStageMask::Fragment;
 			}
 		}
-		using ShaderCBufferMemberDesc = Resources::ShaderCBufferMemberDesc;
-		using ShaderResourceKind = Resources::ShaderResourceKind;
-		using UniformType = Resources::UniformType;
+		using ShaderCBufferMemberDesc = ShaderCBufferMemberDesc;
+		using ShaderResourceKind = ShaderResourceKind;
+		using UniformType = UniformType;
 
 		std::string QuoteCommandArgument(const std::string& value)
 		{
@@ -78,6 +88,33 @@ namespace NLS::Render::ShaderCompiler
 			}
 			quoted += "\"";
 			return quoted;
+		}
+
+		std::filesystem::path ShaderFileSystemPath(const std::filesystem::path& path)
+		{
+#if defined(_WIN32)
+			const auto& original = path.native();
+			if (original.rfind(L"\\\\?\\", 0u) == 0u || original.rfind(L"\\\\.\\", 0u) == 0u)
+				return path;
+			if (path.is_absolute() && original.size() < 240u)
+				return path;
+
+			std::error_code error;
+			auto absolute = std::filesystem::absolute(path, error);
+			if (error)
+				return path;
+			absolute = absolute.lexically_normal();
+			absolute.make_preferred();
+			const auto& native = absolute.native();
+			// A lock can contain owner.txt, so leave room for its child path as well.
+			if (native.size() < 240u)
+				return path;
+			if (native.rfind(L"\\\\", 0u) == 0u)
+				return std::filesystem::path(L"\\\\?\\UNC\\" + native.substr(2u));
+			return std::filesystem::path(L"\\\\?\\" + native);
+#else
+			return path;
+#endif
 		}
 
 		std::string Trim(std::string value)
@@ -109,7 +146,7 @@ namespace NLS::Render::ShaderCompiler
 
 		std::string ReadTextFile(const std::filesystem::path& path)
 		{
-			std::ifstream stream(path, std::ios::binary);
+			std::ifstream stream(ShaderFileSystemPath(path), std::ios::binary);
 			if (!stream)
 				return {};
 
@@ -141,7 +178,7 @@ namespace NLS::Render::ShaderCompiler
 
 		std::vector<uint8_t> ReadBinaryFile(const std::filesystem::path& path)
 		{
-			std::ifstream stream(path, std::ios::binary);
+			std::ifstream stream(ShaderFileSystemPath(path), std::ios::binary);
 			if (!stream)
 				return {};
 
@@ -188,24 +225,37 @@ namespace NLS::Render::ShaderCompiler
 			const std::filesystem::path& finalPath,
 			std::string* diagnostics)
 		{
-			std::error_code error;
-			std::filesystem::create_directories(finalPath.parent_path(), error);
-			error.clear();
+			// The old code created the parent, then called error.clear() -- discarding the only signal
+			// that the directory could not be made, so the rename below would report the failure and
+			// point at the wrong operation. Reported here instead, with the directory named.
+			{
+				std::string directoryDiagnostics;
+				if (!NLS::Core::GetFileSystem().CreatePath(finalPath.parent_path().string(),
+						&directoryDiagnostics))
+				{
+					if (diagnostics != nullptr)
+						*diagnostics = "Shader artifact directory could not be created: " +
+							finalPath.parent_path().string() + " (" + directoryDiagnostics + ")";
+					return false;
+				}
+			}
 
-			std::filesystem::rename(temporaryPath, finalPath, error);
-			if (!error)
+			const auto nativeFinalPath = ShaderFileSystemPath(finalPath);
+			// Two atomic attempts; the message keeps naming the two paths and now carries the facade's reason.
+			std::string renameDiagnostics;
+			if (NLS::Core::GetFileSystem().AtomicMove(temporaryPath.string(),
+					nativeFinalPath.string(), &renameDiagnostics))
 				return true;
 
-			std::filesystem::remove(finalPath, error);
-			error.clear();
-			std::filesystem::rename(temporaryPath, finalPath, error);
-			if (!error)
+			(void)NLS::Core::GetFileSystem().Delete(nativeFinalPath.string(), /*recurse=*/false);
+			if (NLS::Core::GetFileSystem().AtomicMove(temporaryPath.string(),
+					nativeFinalPath.string(), &renameDiagnostics))
 				return true;
 
 			if (diagnostics != nullptr)
 			{
 				*diagnostics += "Failed to commit shader artifact from temporary path '" +
-					temporaryPath.string() + "' to '" + finalPath.string() + "': " + error.message() + "\n";
+					temporaryPath.string() + "' to '" + finalPath.string() + "': " + renameDiagnostics + "\n";
 			}
 			return false;
 		}
@@ -304,7 +354,8 @@ namespace NLS::Render::ShaderCompiler
 					if (IsShaderArtifactLockStale(m_lockPath, m_options))
 					{
 						const std::string staleOwner = ReadShaderArtifactLockOwner(m_lockPath);
-						std::filesystem::remove_all(m_lockPath, error);
+						// A stale lock is being cleared; the acquisition below reports the outcome.
+					(void)NLS::Core::GetFileSystem().Delete(m_lockPath.string(), /*recurse=*/true);
 						if (diagnostics != nullptr)
 						{
 							*diagnostics += "Removed stale shader artifact lock: " + m_lockPath.string();
@@ -340,7 +391,7 @@ namespace NLS::Render::ShaderCompiler
 					return;
 
 				std::error_code error;
-				std::filesystem::remove_all(m_lockPath, error);
+				(void)NLS::Core::GetFileSystem().Delete(m_lockPath.string(), /*recurse=*/true);;
 			}
 
 			bool IsAcquired() const
@@ -361,11 +412,24 @@ namespace NLS::Render::ShaderCompiler
 			std::string* diagnostics)
 		{
 			const std::filesystem::path finalPath(plan.finalPath);
-			const std::filesystem::path temporaryPath(plan.temporaryPath);
-			const std::filesystem::path lockPath(plan.lockPath);
+			const auto temporaryPath = ShaderFileSystemPath(plan.temporaryPath);
+			const auto lockPath = ShaderFileSystemPath(plan.lockPath);
+
+			// As above: the directory failure is reported before the lock is taken, so a lock failure
+			// is never mistaken for a missing directory and vice versa.
+			{
+				std::string directoryDiagnostics;
+				if (!NLS::Core::GetFileSystem().CreatePath(finalPath.parent_path().string(),
+						&directoryDiagnostics))
+				{
+					if (diagnostics != nullptr)
+						*diagnostics = "Shader artifact directory could not be created: " +
+							finalPath.parent_path().string() + " (" + directoryDiagnostics + ")";
+					return {};
+				}
+			}
 
 			std::error_code error;
-			std::filesystem::create_directories(finalPath.parent_path(), error);
 
 			ShaderArtifactLock lock(lockPath, lockOptions, diagnostics);
 			if (!lock.IsAcquired())
@@ -375,18 +439,19 @@ namespace NLS::Render::ShaderCompiler
 				return false;
 			}
 
-			std::filesystem::remove(temporaryPath, error);
+			// Pre-write cleanup; its result was never read -- the write below reports any problem.
+			(void)NLS::Core::GetFileSystem().Delete(temporaryPath.string(), /*recurse=*/false);
 			if (!WriteBinaryFile(temporaryPath, content))
 			{
 				if (diagnostics != nullptr)
 					*diagnostics += "Failed to write temporary shader artifact: " + temporaryPath.string() + "\n";
-				std::filesystem::remove(temporaryPath, error);
+				(void)NLS::Core::GetFileSystem().Delete(temporaryPath.string(), /*recurse=*/false);
 				return false;
 			}
 
 			const bool committed = TryCommitStagedShaderArtifact(temporaryPath, finalPath, diagnostics);
 			if (!committed)
-				std::filesystem::remove(temporaryPath, error);
+				(void)NLS::Core::GetFileSystem().Delete(temporaryPath.string(), /*recurse=*/false);
 			return committed;
 		}
 
@@ -422,24 +487,24 @@ namespace NLS::Render::ShaderCompiler
 			return identity;
 		}
 
-		std::string StageToProfilePrefix(ShaderStage stage)
+		std::string StageToProfilePrefix(ShaderCompilationStage stage)
 		{
 			switch (stage)
 			{
-			case ShaderStage::Vertex: return "vs";
-			case ShaderStage::Pixel: return "ps";
-			case ShaderStage::Compute: return "cs";
+			case ShaderCompilationStage::Vertex: return "vs";
+			case ShaderCompilationStage::Pixel: return "ps";
+			case ShaderCompilationStage::Compute: return "cs";
 			default: return "unknown";
 			}
 		}
 
-		std::string StageToString(ShaderStage stage)
+		std::string StageToString(ShaderCompilationStage stage)
 		{
 			switch (stage)
 			{
-			case ShaderStage::Vertex: return "vertex";
-			case ShaderStage::Pixel: return "pixel";
-			case ShaderStage::Compute: return "compute";
+			case ShaderCompilationStage::Vertex: return "vertex";
+			case ShaderCompilationStage::Pixel: return "pixel";
+			case ShaderCompilationStage::Compute: return "compute";
 			default: return "unknown";
 			}
 		}
@@ -471,7 +536,7 @@ namespace NLS::Render::ShaderCompiler
 		std::mutex& GetShaderCacheDatabaseMutex(const std::string& path)
 		{
 			static std::mutex registryMutex;
-			static std::unordered_map<std::string, std::unique_ptr<std::mutex>> mutexByPath;
+			static NLS::Map<std::string, std::unique_ptr<std::mutex>, Base::AllocationCategory::Rendering> mutexByPath;
 
 			std::lock_guard registryLock(registryMutex);
 			auto& mutex = mutexByPath[path];
@@ -482,7 +547,7 @@ namespace NLS::Render::ShaderCompiler
 
 		bool IsUsableDxcExecutable(const std::filesystem::path& path, const bool probeNativeExecutable = true)
 		{
-			if (!std::filesystem::exists(path) || std::filesystem::is_directory(path))
+			if (!NLS::Core::FilesystemQuery::Exists(path).value || NLS::Core::FilesystemQuery::IsDirectory(path).value)
 				return false;
 
 #if defined(_WIN32)
@@ -530,6 +595,57 @@ namespace NLS::Render::ShaderCompiler
 		{
 			const auto findBundledDxc = [](const std::filesystem::path& root) -> std::optional<std::filesystem::path>
 			{
+				// The unified third-party entry fetches DXC into ThirdParty/.cache and
+				// leaves the source tree without it, so the cache layout has to be
+				// searched before falling back to the platform SDK. Falling back first
+				// is what silently selected the Windows SDK's older dxc and broke DXIL
+				// validation, because an old compiler cannot validate a newer
+				// container signature.
+				const auto findInCacheRoot = [](const std::filesystem::path& cacheRoot)
+					-> std::optional<std::filesystem::path>
+				{
+					if (!NLS::Core::FilesystemQuery::Exists(cacheRoot).value)
+						return std::nullopt;
+					std::vector<std::filesystem::path> versionDirectories;
+					for (const auto& entry : std::filesystem::directory_iterator(cacheRoot))
+					{
+						if (entry.is_directory())
+							versionDirectories.push_back(entry.path());
+					}
+					// Newest version wins, so a cache holding two fetched revisions
+					// cannot pin the older one.
+					std::sort(versionDirectories.begin(), versionDirectories.end(), std::greater<>());
+					for (const auto& versionDirectory : versionDirectories)
+					{
+#if defined(_WIN32)
+						const std::filesystem::path candidates[] =
+						{
+							versionDirectory / "src/bin/x64/dxc.exe",
+							versionDirectory / "src/bin/arm64/dxc.exe",
+							versionDirectory / "bin/x64/dxc.exe",
+							versionDirectory / "bin/arm64/dxc.exe"
+						};
+#else
+						const std::filesystem::path candidates[] =
+						{
+							versionDirectory / "src/bin/dxc",
+							versionDirectory / "src/bin/x64/dxc",
+							versionDirectory / "bin/dxc",
+							versionDirectory / "bin/x64/dxc"
+						};
+#endif
+						for (const auto& candidate : candidates)
+						{
+							if (IsUsableDxcExecutable(candidate))
+								return candidate;
+						}
+					}
+					return std::nullopt;
+				};
+
+				if (const auto cached = findInCacheRoot(root / "ThirdParty/.cache/dxc"))
+					return cached;
+
 				const std::filesystem::path directCandidates[] =
 				{
 #if defined(_WIN32)
@@ -551,7 +667,7 @@ namespace NLS::Render::ShaderCompiler
 				}
 
 				const auto versionedToolsRoot = root / "Tools/DXC";
-				if (!std::filesystem::exists(versionedToolsRoot))
+				if (!NLS::Core::FilesystemQuery::Exists(versionedToolsRoot).value)
 					return std::nullopt;
 
 				std::vector<std::filesystem::path> versionDirectories;
@@ -716,7 +832,7 @@ namespace NLS::Render::ShaderCompiler
 
 				for (const auto& candidate : candidates)
 				{
-					if (std::filesystem::exists(candidate))
+					if (NLS::Core::FilesystemQuery::Exists(candidate).value)
 						return candidate;
 				}
 			}
@@ -727,53 +843,77 @@ namespace NLS::Render::ShaderCompiler
 
 		std::filesystem::path GetShaderCacheDirectory()
 		{
-#if defined(_WIN32)
-			if (const char* localAppData = std::getenv("LOCALAPPDATA"); localAppData != nullptr && *localAppData != '\0')
+			// The renderer launches dxc as a child process. A directory that the
+			// engine facade can create is not necessarily writable by that child
+			// (sandboxed test hosts are one example), so probe with the same native
+			// file API before selecting it.
+			const auto canWrite = [](const std::filesystem::path& directory)
 			{
-				const auto path = std::filesystem::path(localAppData) / "Nullus" / "ShaderCache";
-				std::filesystem::create_directories(path);
-				return path;
-			}
-#endif
-			const auto path = std::filesystem::temp_directory_path() / "NullusShaderCache";
-			std::filesystem::create_directories(path);
-			return path;
-		}
-
-		bool TryGetShaderArtifactDirectory(
-			const ShaderCompileOptions& options,
-			std::filesystem::path& directory,
-			std::string& diagnostics)
-		{
-			if (!options.artifactDirectory.empty())
-			{
-				directory = std::filesystem::path(options.artifactDirectory);
 				std::error_code error;
 				std::filesystem::create_directories(directory, error);
-				if (error)
-				{
-					diagnostics += "Failed to create shader artifact directory: " + directory.string() +
-						" (" + error.message() + ")";
+				if (error || !std::filesystem::is_directory(directory, error) || error)
 					return false;
-				}
-
-				const bool isDirectory = std::filesystem::is_directory(directory, error);
-				if (error || !isDirectory)
-				{
-					diagnostics += "Shader artifact path is not a directory: " + directory.string();
-					if (error)
-						diagnostics += " (" + error.message() + ")";
+				const auto probe = directory / (".write-probe-" + std::to_string(
+					std::chrono::steady_clock::now().time_since_epoch().count()) + ".tmp");
+				std::ofstream output(probe, std::ios::binary | std::ios::trunc);
+				if (!output)
 					return false;
-				}
+				output << '1';
+				output.close();
+				std::filesystem::remove(probe, error);
+				return !error;
+			};
 
-				return true;
-			}
+			std::vector<std::filesystem::path> candidates;
+			if (const char* overridePath = std::getenv("NLS_SHADER_CACHE_DIRECTORY");
+				overridePath != nullptr && *overridePath != '\0')
+				candidates.emplace_back(overridePath);
+			if (const std::string persistent = NLS::Platform::GetPersistentDataPath(); !persistent.empty())
+				candidates.emplace_back(std::filesystem::path(persistent) / "Nullus" / "ShaderCache");
 
-			directory = GetShaderCacheDirectory();
-			return true;
+			// Keep a project-local fallback for hosts where child processes cannot
+			// access the user's persistent directory. Normal installations still
+			// use the persistent path above.
+			candidates.push_back(std::filesystem::current_path() / "build" / "tmp" / "NullusShaderCache");
+			candidates.push_back(std::filesystem::temp_directory_path() / "NullusShaderCache");
+			for (const auto& candidate : candidates)
+				if (canWrite(candidate))
+					return candidate;
+
+			// Preserve the old final fallback and let the compile path report the
+			// detailed write failure if every candidate is unavailable.
+			return candidates.back();
 		}
 
-		bool ResolveSourceDependencies(
+        bool TryGetShaderArtifactDirectory(
+            const ShaderCompileOptions& options,
+            std::filesystem::path& directory,
+            std::string& diagnostics)
+        {
+            if (options.artifactDirectory.empty())
+            {
+                directory = GetShaderCacheDirectory();
+                return true;
+            }
+
+            directory = std::filesystem::path(options.artifactDirectory);
+            std::string reason;
+            const bool created = NLS::Core::GetFileSystem().CreatePath(directory.string(), &reason);
+            // Parallel stages may finish creating the same cache between filesystem checks.
+            std::error_code error;
+            if (std::filesystem::is_directory(directory, error))
+                return true;
+
+            diagnostics += created ? "Shader artifact path is not a directory: " : "Failed to create shader artifact directory: ";
+            diagnostics += directory.string();
+            if (!reason.empty())
+                diagnostics += " (" + reason + ")";
+            else if (error)
+                diagnostics += " (" + error.message() + ")";
+            return false;
+        }
+
+			bool ResolveSourceDependencies(
 			const std::filesystem::path& filePath,
 			const std::vector<std::string>& includeDirectories,
 			std::set<std::filesystem::path>& visited,
@@ -798,20 +938,19 @@ namespace NLS::Render::ShaderCompiler
 			hashInput += source;
 			hashInput += '\n';
 
-			static const std::regex includeRegex(R"(^\s*#\s*include\s*[<"]([^>"]+)[>"])");
 			std::istringstream stream(source);
 			std::string line;
 			while (std::getline(stream, line))
 			{
-				std::smatch match;
-				if (!std::regex_search(line, match, includeRegex))
+					const auto include = ParseShaderIncludeDirective(line);
+					if (!include || include->empty())
 					continue;
 
-				const std::string includeName = match[1].str();
+					const std::string includeName(*include);
 				std::optional<std::filesystem::path> resolvedInclude;
 
 				const auto localCandidate = absolutePath.parent_path() / includeName;
-				if (std::filesystem::exists(localCandidate))
+				if (NLS::Core::FilesystemQuery::Exists(localCandidate).value)
 					resolvedInclude = localCandidate;
 
 				if (!resolvedInclude.has_value())
@@ -819,7 +958,7 @@ namespace NLS::Render::ShaderCompiler
 					for (const auto& includeDirectory : includeDirectories)
 					{
 						const auto candidate = std::filesystem::path(includeDirectory) / includeName;
-						if (std::filesystem::exists(candidate))
+						if (NLS::Core::FilesystemQuery::Exists(candidate).value)
 						{
 							resolvedInclude = candidate;
 							break;
@@ -841,18 +980,41 @@ namespace NLS::Render::ShaderCompiler
 
 		UniformType ParseUniformType(const std::string& typeToken)
 		{
-			std::string token = typeToken;
-			token = Trim(token);
-			token = std::regex_replace(token, std::regex(R"(\b(column_major|row_major|const|static)\b)"), "");
-			token = Trim(token);
+			static constexpr std::array<std::string_view, 4> qualifiers = {
+				"column_major", "row_major", "const", "static"
+			};
+			static constexpr std::array<std::pair<std::string_view, UniformType>, 8> types = {{
+				{ "bool", UniformType::UNIFORM_BOOL },
+				{ "int", UniformType::UNIFORM_INT },
+				{ "uint", UniformType::UNIFORM_INT },
+				{ "float", UniformType::UNIFORM_FLOAT },
+				{ "float2", UniformType::UNIFORM_FLOAT_VEC2 },
+				{ "float3", UniformType::UNIFORM_FLOAT_VEC3 },
+				{ "float4", UniformType::UNIFORM_FLOAT_VEC4 },
+				{ "float4x4", UniformType::UNIFORM_FLOAT_MAT4 }
+			}};
 
-			if (token == "bool") return UniformType::UNIFORM_BOOL;
-			if (token == "int" || token == "uint") return UniformType::UNIFORM_INT;
-			if (token == "float") return UniformType::UNIFORM_FLOAT;
-			if (token == "float2") return UniformType::UNIFORM_FLOAT_VEC2;
-			if (token == "float3") return UniformType::UNIFORM_FLOAT_VEC3;
-			if (token == "float4") return UniformType::UNIFORM_FLOAT_VEC4;
-			if (token == "float4x4") return UniformType::UNIFORM_FLOAT_MAT4;
+			std::string_view remaining = typeToken;
+			std::string_view type;
+			while (!remaining.empty())
+			{
+				const auto begin = remaining.find_first_not_of(" \t\r\n");
+				if (begin == std::string_view::npos)
+					break;
+				remaining.remove_prefix(begin);
+				const auto end = remaining.find_first_of(" \t\r\n");
+				const auto word = remaining.substr(0, end);
+				remaining = end == std::string_view::npos ? std::string_view{} : remaining.substr(end);
+				if (std::find(qualifiers.begin(), qualifiers.end(), word) != qualifiers.end())
+					continue;
+				if (!type.empty())
+					return UniformType::UNIFORM_FLOAT;
+				type = word;
+			}
+
+			for (const auto& [name, uniformType] : types)
+				if (type == name)
+					return uniformType;
 			return UniformType::UNIFORM_FLOAT;
 		}
 
@@ -954,7 +1116,7 @@ namespace NLS::Render::ShaderCompiler
 			return ShaderResourceKind::Value;
 		}
 
-		ShaderReflection ParseReflectionDump(const std::string& dumpText, ShaderStage stage)
+		ShaderReflection ParseReflectionDump(const std::string& dumpText, ShaderCompilationStage stage)
 		{
 			ShaderReflection reflection;
 			std::unordered_map<std::string, size_t> constantBufferIndexByName;
@@ -973,7 +1135,6 @@ namespace NLS::Render::ShaderCompiler
 
 			static const std::regex memberRegex(R"(^(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\[(\d+)\])?;\s*;\s*Offset:\s*(\d+))");
 			static const std::regex bufferSizeRegex(R"(^\}\s*([A-Za-z_][A-Za-z0-9_]*)\s*;\s*;\s*Offset:\s*\d+\s+Size:\s*(\d+))");
-			static const std::regex bindingLineRegex(R"(^(.+?)\s{2,}(\S+)\s{2,}(\S+)\s{2,}(\S+)\s{2,}(\S+)\s{2,}(\S+)\s{2,}(\S+)\s*$)");
 			static const std::regex resourceBindInfoRegex(R"(^Resource bind info for\s+([A-Za-z_][A-Za-z0-9_]*))");
 			static const std::regex resourceBindInfoSizeRegex(R"(;\s*Offset:\s*\d+\s+Size:\s*(\d+))");
 
@@ -986,7 +1147,8 @@ namespace NLS::Render::ShaderCompiler
 					continue;
 
 				std::smatch resourceInfoMatch;
-				if (std::regex_search(line, resourceInfoMatch, resourceBindInfoRegex))
+					if (line.rfind("Resource bind info for", 0u) == 0u &&
+						std::regex_search(line, resourceInfoMatch, resourceBindInfoRegex))
 				{
 					currentResourceBindInfoName = resourceInfoMatch[1].str();
 					section = Section::None;
@@ -1071,20 +1233,23 @@ namespace NLS::Render::ShaderCompiler
 					if (line.rfind("---", 0) == 0 || line.rfind("Name", 0) == 0)
 						continue;
 
-					std::smatch match;
-					if (!std::regex_match(line, match, bindingLineRegex))
+						// DXC includes the shader IR after this table. Tokenizing a line is
+						// linear even when that IR contains a very long non-binding line.
+						std::istringstream columns(line);
+						std::string resourceName, typeToken, formatToken, dimToken, idToken, bindToken, countToken, extra;
+						if (!(columns >> resourceName >> typeToken >> formatToken >> dimToken >> idToken >> bindToken >> countToken) ||
+							(columns >> extra))
 						continue;
-
-					const std::string resourceName = Trim(match[1].str());
-					const std::string typeToken = match[2].str();
-					const std::string formatToken = match[3].str();
-					const std::string dimToken = match[4].str();
-					const std::string bindToken = match[6].str();
-					const std::string countToken = match[7].str();
 
 					const auto binding = ParseHlslBinding(bindToken);
 					if (!binding.has_value())
 						continue;
+						uint32_t arraySize = 0u;
+						const auto [countEnd, countError] = std::from_chars(
+							countToken.data(), countToken.data() + countToken.size(), arraySize);
+						if (countError != std::errc{} || countEnd != countToken.data() + countToken.size() ||
+							arraySize > static_cast<uint32_t>((std::numeric_limits<int32_t>::max)()))
+							continue;
 
 					if (typeToken == "cbuffer")
 					{
@@ -1102,14 +1267,14 @@ namespace NLS::Render::ShaderCompiler
 					property.name = resourceName;
 					property.kind = ParseDxcResourceKind(typeToken, formatToken, dimToken);
 					property.type = ParseResourceUniformType(typeToken, dimToken);
-                    if (dimToken == "3d") property.textureDimension = RHI::TextureDimension::Texture3D;
-                    else if (dimToken == "cube") property.textureDimension = RHI::TextureDimension::TextureCube;
-                    else if (dimToken == "2darray") property.textureDimension = RHI::TextureDimension::Texture2DArray;
+                    if (dimToken == "3d") property.textureDimension = TextureDimension::Texture3D;
+                    else if (dimToken == "cube") property.textureDimension = TextureDimension::TextureCube;
+                    else if (dimToken == "2darray") property.textureDimension = TextureDimension::Texture2DArray;
 					property.stage = stage;
 					property.stageMask = ToShaderStageMask(stage);
 					property.bindingIndex = binding->index;
 					property.bindingSpace = binding->space;
-					property.arraySize = static_cast<int32_t>(std::stoul(countToken));
+						property.arraySize = static_cast<int32_t>(arraySize);
 					if (const auto info = resourceBindInfoByName.find(resourceName); info != resourceBindInfoByName.end())
 						property.byteSize = info->second.byteSize;
 					reflection.properties.push_back(property);
@@ -1202,7 +1367,7 @@ namespace NLS::Render::ShaderCompiler
 				}
 
 				const std::filesystem::path sourcePath = std::filesystem::weakly_canonical(std::filesystem::path(input.assetPath));
-				if (!std::filesystem::exists(sourcePath))
+				if (!NLS::Core::FilesystemQuery::Exists(sourcePath).value)
 				{
 					output.status = ShaderCompilationStatus::Failed;
 					output.diagnostics = "Shader source file does not exist: " + sourcePath.string();
@@ -1233,9 +1398,29 @@ namespace NLS::Render::ShaderCompiler
 				const auto artifactExtension = input.options.targetPlatform == ShaderTargetPlatform::SPIRV ? ".spv" : ".dxil";
 				const auto artifactPath = cacheDirectory / (baseName + artifactExtension);
 				const auto stagingPlan = BuildShaderArtifactStagingPlan(artifactPath.string(), "dxc");
+					const auto stagingPath = ShaderFileSystemPath(stagingPlan.temporaryPath);
+					const auto lockPath = ShaderFileSystemPath(stagingPlan.lockPath);
 				output.artifactPath = artifactPath.string();
+				{
+					// dxc writes its -Fo output directly, so the directory has to exist before
+					// the compiler is launched. TryCommitStagedShaderArtifact creates it later,
+					// which is too late: a fresh project or a new cache key would fail with
+					// "系统找不到指定的路径" and no diagnostic pointing at the real cause.
+					// The create is a create, so "already exists" is a success on both sides; only a real failure is
+					// reported, and the sentence now carries the facade's reason instead of the OS text.
+					std::string directoryDiagnostics;
+					if (!NLS::Core::GetFileSystem().CreatePath(stagingPath.parent_path().string(),
+							&directoryDiagnostics))
+					{
+						output.status = ShaderCompilationStatus::Failed;
+						output.diagnostics = "Shader artifact directory could not be created: " +
+							std::filesystem::path(stagingPlan.temporaryPath).parent_path().string() +
+							" (" + directoryDiagnostics + ")";
+						return output;
+					}
+				}
 
-				if (std::filesystem::exists(artifactPath))
+					if (NLS::Core::FilesystemQuery::Exists(ShaderFileSystemPath(artifactPath)).value)
 				{
 					output.bytecode = ReadBinaryFile(artifactPath);
 					output.status = output.bytecode.empty() ? ShaderCompilationStatus::Failed : ShaderCompilationStatus::Succeeded;
@@ -1249,7 +1434,7 @@ namespace NLS::Render::ShaderCompiler
 					"-nologo",
 					"-E", input.options.entryPoint,
 					"-T", input.options.targetProfile,
-					"-Fo", stagingPlan.temporaryPath
+						"-Fo", stagingPath.string()
 				};
 
 				if (input.options.enableDebugInfo)
@@ -1261,6 +1446,9 @@ namespace NLS::Render::ShaderCompiler
 					arguments.push_back("-spirv");
 					arguments.push_back("-fspv-reflect");
 					arguments.push_back("-fspv-target-env=vulkan1.1");
+						// Apply the same register shifts to implicit bindings such as
+						// DXC's $Globals buffer, so reflection can recover HLSL slots.
+						arguments.push_back("-fvk-auto-shift-bindings");
 					arguments.push_back("-D");
 					arguments.push_back("NLS_SPIRV=1");
 					// DXC otherwise places b0/t0/s0/u0 at the same Vulkan
@@ -1307,9 +1495,9 @@ namespace NLS::Render::ShaderCompiler
 				if (!process.diagnostics.empty())
 					output.diagnostics += "\n" + process.diagnostics;
 
-				if (process.status == ShaderProcessStatus::Succeeded && std::filesystem::exists(stagingPlan.temporaryPath))
+					if (process.status == ShaderProcessStatus::Succeeded && NLS::Core::FilesystemQuery::Exists(stagingPath).value)
 				{
-					ShaderArtifactLock lock(stagingPlan.lockPath);
+						ShaderArtifactLock lock(lockPath);
 					if (!lock.IsAcquired())
 					{
 						output.status = ShaderCompilationStatus::Failed;
@@ -1317,7 +1505,7 @@ namespace NLS::Render::ShaderCompiler
 						return output;
 					}
 
-					if (!TryCommitStagedShaderArtifact(stagingPlan.temporaryPath, artifactPath, &output.diagnostics))
+						if (!TryCommitStagedShaderArtifact(stagingPath, artifactPath, &output.diagnostics))
 					{
 						output.status = ShaderCompilationStatus::Failed;
 						output.diagnostics += "\n[artifact-commit-failed] " + artifactPath.string();
@@ -1325,7 +1513,7 @@ namespace NLS::Render::ShaderCompiler
 					}
 				}
 
-				if (process.status != ShaderProcessStatus::Succeeded || !std::filesystem::exists(artifactPath))
+					if (process.status != ShaderProcessStatus::Succeeded || !NLS::Core::FilesystemQuery::Exists(ShaderFileSystemPath(artifactPath)).value)
 				{
 					output.status = ShaderCompilationStatus::Failed;
 					if (process.status != ShaderProcessStatus::Succeeded)
@@ -1333,10 +1521,10 @@ namespace NLS::Render::ShaderCompiler
 						output.diagnostics += "\n[process-status] " + ShaderProcessStatusToString(process.status);
 						output.diagnostics += "\n[dxc-exit-code] " + std::to_string(process.exitCode);
 					}
-					if (!std::filesystem::exists(artifactPath))
+						if (!NLS::Core::FilesystemQuery::Exists(ShaderFileSystemPath(artifactPath)).value)
 					{
 						output.diagnostics += "\n[missing-artifact] " + artifactPath.string();
-						if (std::filesystem::exists(stagingPlan.temporaryPath))
+							if (NLS::Core::FilesystemQuery::Exists(stagingPath).value)
 							output.diagnostics += "\n[staged-artifact] " + stagingPlan.temporaryPath;
 					}
 					output.diagnostics += "\n[dxc-command] " + process.commandLine;
@@ -1364,7 +1552,7 @@ namespace NLS::Render::ShaderCompiler
 
 				const auto reflectionCachePath = std::filesystem::path(compileOutput.artifactPath).replace_extension(
 					std::filesystem::path(compileOutput.artifactPath).extension().string() + ".reflect.txt");
-				if (std::filesystem::exists(reflectionCachePath))
+					if (NLS::Core::FilesystemQuery::Exists(ShaderFileSystemPath(reflectionCachePath)).value)
 				{
 					const auto cachedDump = ReadTextFile(reflectionCachePath);
 					if (!cachedDump.empty())
@@ -1378,7 +1566,7 @@ namespace NLS::Render::ShaderCompiler
 				const std::vector<std::string> arguments =
 				{
 					"-dumpbin",
-					compileOutput.artifactPath
+						ShaderFileSystemPath(compileOutput.artifactPath).string()
 				};
 				const auto process = ExecuteShaderCompilerProcess(dxcPath->string(), arguments);
 				if (process.status != ShaderProcessStatus::Succeeded)
@@ -1484,7 +1672,16 @@ namespace NLS::Render::ShaderCompiler
 				<< std::this_thread::get_id();
 			const auto uniqueSuffix = ToHex(HashStringFNV1a(uniqueInput.str()));
 
-			plan.temporaryPath = (parentPath / (filename + "." + purposeSuffix + "." + uniqueSuffix + ".tmp")).string();
+			// The staging name only has to be unique per writer, not memorable: dxc opens it
+			// through the legacy Win32 APIs, so every character here counts against MAX_PATH
+			// (260) on top of a 64-character content-addressed directory. A 64-bit FNV-1a
+			// hash is truncated to 8 hex digits -- collision odds are negligible next to the
+			// timestamp and thread id already mixed in, and it keeps 8 more characters of
+			// headroom for deep project roots.
+			std::string shortSuffix = uniqueSuffix;
+			if (shortSuffix.size() > 8u)
+				shortSuffix.resize(8u);
+			plan.temporaryPath = (parentPath / (filename + "." + purposeSuffix + "." + shortSuffix + ".tmp")).string();
 			plan.lockPath = (parentPath / (filename + "." + purposeSuffix + ".lock")).string();
 			return plan;
 		}
@@ -1986,7 +2183,7 @@ namespace NLS::Render::ShaderCompiler
 
 		std::lock_guard databaseLock(GetShaderCacheDatabaseMutex(*m_cacheDatabasePath));
 		ShaderCacheDatabase database;
-		if (std::filesystem::exists(*m_cacheDatabasePath) && !database.Load(*m_cacheDatabasePath))
+		if (NLS::Core::FilesystemQuery::Exists(*m_cacheDatabasePath).value && !database.Load(*m_cacheDatabasePath))
 			database.Clear();
 
 		const auto recordCount = (std::min)(inputs.size(), outputs.size());

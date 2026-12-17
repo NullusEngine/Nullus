@@ -10,15 +10,15 @@
 #include <unordered_map>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 class AssetThumbnailPool final : public std::enable_shared_from_this<AssetThumbnailPool>
 {
 public:
     using ResolveTextureId = std::function<void*(
-        const std::shared_ptr<NLS::Render::RHI::RHITextureView>&)>;
+        const std::shared_ptr<NLS::Render::RHITextureView>&)>;
     using RetireTextureView = std::function<void(
-        const std::shared_ptr<NLS::Render::RHI::RHITextureView>&,
+        const std::shared_ptr<NLS::Render::RHITextureView>&,
         bool immediate)>;
 
     explicit AssetThumbnailPool(size_t maxResidentTextures = 256u);
@@ -48,6 +48,11 @@ public:
         uint64_t frameNumber);
 
     void Prune(uint64_t frameNumber);
+    /// @brief Sets the resident texture capacity (per-window cache sizing).
+    /// @param maxResidentTextures New capacity, at least 1.
+    void SetMaxResidentTextures(size_t maxResidentTextures);
+    /// @return Current resident texture capacity.
+    [[nodiscard]] size_t GetMaxResidentTextures() const { return m_maxResidentTextures; }
     void Remove(const std::string& cacheKey, bool immediate = false);
     void Clear(bool immediate = false);
 

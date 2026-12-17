@@ -11,7 +11,7 @@
 #include "Inspector/InspectorTypes.h"
 #include "Serialization/SerializedObject.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 class InspectorView;
 
@@ -62,7 +62,7 @@ struct ComponentEditorMessage
 struct ComponentEditorContextCallbacks
 {
     std::function<bool(
-        const Serialization::SerializedProperty&,
+        const SerializedProperty&,
         const ComponentEditorPropertyOptions&)> drawProperty;
     std::function<bool(const ComponentEditorAction&)> drawButton;
     std::function<void(const ComponentEditorMessage&)> drawHelpBox;
@@ -74,14 +74,14 @@ class ComponentEditorContext final
 {
 public:
     ComponentEditorContext(
-        Serialization::SerializedObject& serializedObject,
+        SerializedObject& serializedObject,
         InspectorTargetSet targets,
         std::string_view searchText,
         ComponentEditorContextCallbacks callbacks = {});
     ~ComponentEditorContext();
 
-    [[nodiscard]] Serialization::SerializedObject& GetSerializedObject() { return m_serializedObject; }
-    [[nodiscard]] const Serialization::SerializedObject& GetSerializedObject() const { return m_serializedObject; }
+    [[nodiscard]] SerializedObject& GetSerializedObject() { return m_serializedObject; }
+    [[nodiscard]] const SerializedObject& GetSerializedObject() const { return m_serializedObject; }
     [[nodiscard]] const InspectorTargetSet& GetTargets() const { return m_targets; }
     // the external editor's target is the first object even when targets[] contains several
     // objects; custom editors that need a single-object operation should check
@@ -95,7 +95,7 @@ public:
 
     bool DrawDefaultInspector();
     bool PropertyField(
-        const Serialization::SerializedProperty& property,
+        const SerializedProperty& property,
         ComponentEditorPropertyOptions options = {});
     bool PropertyField(
         std::string_view propertyPath,
@@ -118,9 +118,9 @@ public:
         std::string_view searchText);
 
 private:
-    [[nodiscard]] bool MatchesSearch(const Serialization::SerializedProperty& property) const;
+    [[nodiscard]] bool MatchesSearch(const SerializedProperty& property) const;
 
-    Serialization::SerializedObject& m_serializedObject;
+    SerializedObject& m_serializedObject;
     InspectorTargetSet m_targets;
     std::string m_searchText;
     ComponentEditorContextCallbacks m_callbacks;
@@ -140,9 +140,23 @@ public:
     virtual void OnDisable() {}
     virtual void OnInspectorGUI() = 0;
 
-    void UpdateSerializedObject(const PropertyNode& componentNode);
-    [[nodiscard]] Serialization::SerializedObject& GetSerializedObject() { return m_serializedObject; }
-    [[nodiscard]] const Serialization::SerializedObject& GetSerializedObject() const { return m_serializedObject; }
+    /**
+     * @brief Allows the panel to retain controls while serialized inputs stay unchanged.
+     * @return False for editors with per-frame callbacks or additional live state.
+     */
+    [[nodiscard]] virtual bool CanRetainControls() const { return false; }
+
+    // Runs one inspector pass with the host's context bound for the duration of OnInspectorGUI.
+    // A retained host has to be able to provide the context without reaching into the editor's
+    // private Begin/End pair, and the binding has to end even when a derived editor throws.
+    void Draw(ComponentEditorContext& context);
+    // Releases an editor that a host has retired (selection change, registration reload, shutdown).
+    void Disable();
+
+    void UpdateSerializedObject(const PropertyNode& componentNode,
+        SerializedInspectorMode mode = SerializedInspectorMode::Normal);
+    [[nodiscard]] SerializedObject& GetSerializedObject() { return m_serializedObject; }
+    [[nodiscard]] const SerializedObject& GetSerializedObject() const { return m_serializedObject; }
 
 private:
     enum class BoundBackendKind : uint8_t
@@ -156,8 +170,8 @@ private:
     void EndInspectorGUI() { m_context = nullptr; }
 
 protected:
-    [[nodiscard]] Serialization::SerializedObject& serializedObject() { return m_serializedObject; }
-    [[nodiscard]] const Serialization::SerializedObject& serializedObject() const { return m_serializedObject; }
+    [[nodiscard]] SerializedObject& serializedObject() { return m_serializedObject; }
+    [[nodiscard]] const SerializedObject& serializedObject() const { return m_serializedObject; }
     [[nodiscard]] const InspectorTargetSet& targets() const;
     [[nodiscard]] const InspectorTargetHandle* target() const;
     // The Inspector search text for the frame that is currently drawing this
@@ -166,7 +180,7 @@ protected:
 
     bool DrawDefaultInspector();
     bool PropertyField(
-        const Serialization::SerializedProperty& property,
+        const SerializedProperty& property,
         ComponentEditorPropertyOptions options = {});
     bool PropertyField(
         std::string_view propertyPath,
@@ -182,7 +196,7 @@ protected:
     [[nodiscard]] bool DiscardModifiedProperties();
 
 private:
-    Serialization::SerializedObject m_serializedObject;
+    SerializedObject m_serializedObject;
     ComponentEditorContext* m_context = nullptr;
     // Snapshot of the binding produced by the last UpdateSerializedObject()
     // call.  The Inspector rebinds component editors every frame, so comparing
@@ -190,6 +204,8 @@ private:
     // is committed or discarded.
     InspectorTargetSet m_boundTargets;
     BoundBackendKind m_boundBackend = BoundBackendKind::None;
+    SerializedInspectorMode m_boundMode = SerializedInspectorMode::Normal;
+    bool m_enabled = false;
     friend class InspectorView;
 };
 
@@ -197,6 +213,10 @@ class DefaultComponentEditor final : public ComponentEditor
 {
 public:
     void OnInspectorGUI() override;
+    /** @brief Reports whether serialized properties determine the default controls.
+     * @return True for the default property layout.
+     */
+    [[nodiscard]] bool CanRetainControls() const override { return true; }
 };
 
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

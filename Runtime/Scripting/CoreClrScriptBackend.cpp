@@ -1,4 +1,7 @@
 #include "CoreClrScriptBackend.h"
+
+#include "Filesystem/FileSystemQuery.h"
+#include <ECS/Interop/ScriptWorld.h>
 #include "PlayScriptBindings.h"
 
 #include "Base/Object/Object.h"
@@ -16,6 +19,7 @@
 #include "Windowing/Inputs/EMouseButton.h"
 #include "Platform/Process/Process.h"
 #include <Debug/Logger.h>
+#include <Profiling/Profiler.h>
 
 #include <Json/json.hpp>
 
@@ -43,7 +47,7 @@ namespace
 {
 constexpr int32_t kHostFxrDelegateLoadAssemblyAndGetFunctionPointer = 5;
 std::string g_hostFxrError;
-NLS::Engine::SceneSystem::Scene* g_nativeScriptScene = nullptr;
+NLS::Engine::Scene* g_nativeScriptScene = nullptr;
 CoreClrScriptBackend* g_activeCoreClrBackend = nullptr;
 
 // CoreCLR itself is process-wide even though each ScriptRuntime owns its
@@ -92,12 +96,57 @@ static_assert(sizeof(ScriptAbiResult) == 16, "Script ABI result must remain a fi
 static_assert(sizeof(ScriptAbiValue) == 80, "Script ABI value must remain a fixed 80-byte layout.");
 static_assert(offsetof(ScriptAbiValue, utf8Data) == 48, "Script ABI value string pointer offset changed.");
 static_assert(offsetof(ScriptAbiValue, bytes) == 64, "Script ABI value byte pointer offset changed.");
-static_assert(sizeof(NativeApiTable) == 352, "Native scripting API table layout changed.");
+static_assert(offsetof(NativeApiTable, profileEnabled) == 360);
+static_assert(sizeof(NativeApiTable) == 384, "Native scripting API table layout changed.");
+static_assert(offsetof(NativeApiTable, ecsInvoke) == 352, "ECS API must append after the existing input API.");
 static_assert(offsetof(NativeApiTable, readInputAction) == 328, "Input API must append to the existing v2 table.");
 static_assert(sizeof(ScriptInputValue) == 56, "Input value ABI layout changed.");
 static_assert(offsetof(NativeApiTable, isAlive) == 24, "Native scripting API table pointer layout changed.");
 static_assert(offsetof(NativeApiTable, logDetailed) == 312, "Appended logging API must preserve the v2 layout.");
 static_assert(offsetof(ScriptAbiDiagnostic, sourcePath) == 16, "Managed diagnostic source pointer layout changed.");
+
+thread_local std::vector<Base::ProfilerScopeEvent> g_managedScopes;
+
+uint8_t ManagedProfileEnabled() noexcept
+{
+    return Base::Profiler::IsDeepProfileEnabled() && Base::Profiler::IsEnabled();
+}
+
+uint8_t BeginManagedScope(const char* name) noexcept
+{
+    if (!name || !ManagedProfileEnabled())
+        return 0;
+    try
+    {
+        g_managedScopes.emplace_back();
+        g_managedScopes.back() = Base::Profiler::BeginScope(name, "Managed");
+        if (g_managedScopes.back().active)
+            return 1;
+        g_managedScopes.pop_back();
+    }
+    catch (...)
+    {
+        if (!g_managedScopes.empty() && !g_managedScopes.back().active)
+            g_managedScopes.pop_back();
+    }
+    return 0;
+}
+
+void EndManagedScope() noexcept
+{
+    if (g_managedScopes.empty())
+        return;
+    auto event = std::move(g_managedScopes.back());
+    g_managedScopes.pop_back();
+    try
+    {
+        Base::Profiler::EndScope(event);
+    }
+    catch (...)
+    {
+        // Exceptions cannot unwind across the CoreCLR ABI.
+    }
+}
 
 NLS::Debug::ELogLevel NativeLogLevel(ScriptErrorSeverity severity)
 {
@@ -128,7 +177,7 @@ uint8_t NativeLogStackMode(ScriptErrorSeverity severity)
     return static_cast<uint8_t>(NLS::Debug::Logger::GetStackTraceMode(NativeLogLevel(severity)));
 }
 
-uint64_t AssetKey(const NLS::Core::Assets::AssetId& assetId)
+uint64_t AssetKey(const NLS::Core::AssetId& assetId)
 {
     uint64_t value = 14695981039346656037ull;
     for (const auto byte : assetId.GetGuid().GetBytes())
@@ -168,6 +217,7 @@ ScriptValueKind ParseManagedValueKind(std::string_view kind)
     if (kind == "UInt8") return ScriptValueKind::UInt8;
     if (kind == "Int16") return ScriptValueKind::Int16;
     if (kind == "UInt16") return ScriptValueKind::UInt16;
+    if (kind == "Character") return ScriptValueKind::Character;
     if (kind == "Int32") return ScriptValueKind::Int32;
     if (kind == "UInt32") return ScriptValueKind::UInt32;
     if (kind == "Int64") return ScriptValueKind::Int64;
@@ -182,6 +232,7 @@ ScriptValueKind ParseManagedValueKind(std::string_view kind)
     if (kind == "Quaternion") return ScriptValueKind::Quaternion;
     if (kind == "Color") return ScriptValueKind::Color;
     if (kind == "ObjectReference") return ScriptValueKind::ObjectReference;
+    if (kind == "ManagedReference") return ScriptValueKind::ManagedReference;
     return ScriptValueKind::Struct;
 }
 
@@ -199,6 +250,7 @@ ScriptType MakeManagedFieldType(std::string_view typeName, std::string_view kind
     case ScriptValueKind::UInt8: type.size = sizeof(uint8_t); type.alignment = alignof(uint8_t); break;
     case ScriptValueKind::Int16: type.size = sizeof(int16_t); type.alignment = alignof(int16_t); break;
     case ScriptValueKind::UInt16: type.size = sizeof(uint16_t); type.alignment = alignof(uint16_t); break;
+    case ScriptValueKind::Character: type.size = sizeof(uint16_t); type.alignment = alignof(uint16_t); break;
     case ScriptValueKind::Int32: type.size = sizeof(int32_t); type.alignment = alignof(int32_t); break;
     case ScriptValueKind::UInt32: type.size = sizeof(uint32_t); type.alignment = alignof(uint32_t); break;
     case ScriptValueKind::Int64: type.size = sizeof(int64_t); type.alignment = alignof(int64_t); break;
@@ -214,6 +266,7 @@ ScriptType MakeManagedFieldType(std::string_view typeName, std::string_view kind
     case ScriptValueKind::Enum:
     case ScriptValueKind::ObjectReference:
     case ScriptValueKind::Struct:
+    case ScriptValueKind::ManagedReference:
     case ScriptValueKind::Null:
     default:
         break;
@@ -261,6 +314,47 @@ bool ParseManagedFieldMetadata(
         target = value->get<bool>();
         return true;
     };
+    const auto readGradientColorSpace = [&](const char* key, int32_t& target)
+    {
+        const auto value = metadata->find(key);
+        if (value == metadata->end() || value->is_null())
+            return true;
+        if (!value->is_number_integer())
+        {
+            error = std::string("Managed Behaviour manifest metadata '") + key + "' must be a ColorSpace value.";
+            return false;
+        }
+        const auto parsed = value->get<int64_t>();
+        if (parsed < -1 || parsed > 1)
+        {
+            error = std::string("Managed Behaviour manifest metadata '") + key + "' is not a supported ColorSpace value.";
+            return false;
+        }
+        target = static_cast<int32_t>(parsed);
+        return true;
+    };
+    const auto readStringArray = [&](const char* key, std::vector<std::string>& target)
+    {
+        const auto value = metadata->find(key);
+        if (value == metadata->end() || value->is_null())
+            return true;
+        if (!value->is_array())
+        {
+            error = std::string("Managed Behaviour manifest metadata '") + key + "' must be an array of strings.";
+            return false;
+        }
+        target.clear();
+        for (const auto& item : *value)
+        {
+            if (!item.is_string())
+            {
+                error = std::string("Managed Behaviour manifest metadata '") + key + "' must contain only strings.";
+                return false;
+            }
+            target.push_back(item.get<std::string>());
+        }
+        return true;
+    };
     const auto readFloat = [&](const char* key, std::optional<float>& target)
     {
         const auto value = metadata->find(key);
@@ -297,10 +391,20 @@ bool ParseManagedFieldMetadata(
         !readFloat("min", output.min) ||
         !readFloat("max", output.max) ||
         !readBoolean("multiline", output.multiline) ||
+        !readBoolean("delayed", output.delayed) ||
         !readBoolean("readOnly", output.readOnly) ||
         !readBoolean("hideInInspector", output.hideInInspector) ||
         !readBoolean("flags", output.flags) ||
-        !readBoolean("colorUsage", output.colorUsage))
+        !readBoolean("nonReorderable", output.nonReorderable) ||
+        !readBoolean("enumButtons", output.enumButtons) ||
+        !readBoolean("enumIncludeObsolete", output.enumIncludeObsolete) ||
+        !readStringArray("enumObsoleteNames", output.enumObsoleteNames) ||
+        !readBoolean("colorUsage", output.colorUsage) ||
+        !readBoolean("colorShowAlpha", output.colorShowAlpha) ||
+        !readBoolean("colorHdr", output.colorHdr) ||
+        !readBoolean("gradientUsage", output.gradientUsage) ||
+        !readBoolean("gradientHdr", output.gradientHdr) ||
+        !readGradientColorSpace("gradientColorSpace", output.gradientColorSpace))
     {
         return false;
     }
@@ -353,6 +457,7 @@ ScriptAbiValue ToAbiValue(
         if constexpr (std::is_same_v<Value, NLS::Maths::Quaternion>) return ScriptValueKind::Quaternion;
         if constexpr (std::is_same_v<Value, NLS::Maths::Color>) return ScriptValueKind::Color;
         if constexpr (std::is_same_v<Value, NativeObjectHandle>) return ScriptValueKind::ObjectReference;
+        if constexpr (std::is_same_v<Value, ScriptManagedReference>) return ScriptValueKind::ManagedReference;
         return ScriptValueKind::Struct;
     }, value));
 
@@ -373,6 +478,15 @@ ScriptAbiValue ToAbiValue(
         {
             result.typeId = item.typeId;
             result.signedValue = item.value;
+        }
+        else if constexpr (std::is_same_v<Value, ScriptManagedReference>)
+        {
+            stringStorage = item.typeName;
+            result.utf8Data = stringStorage.data();
+            result.utf8Size = static_cast<uint32_t>(stringStorage.size());
+            byteStorage.assign(item.json.begin(), item.json.end());
+            result.bytes = byteStorage.data();
+            result.byteSize = static_cast<uint32_t>(byteStorage.size());
         }
         else if constexpr (std::is_same_v<Value, NativeObjectHandle>) result.objectValue = item.value;
         else if constexpr (std::is_same_v<Value, ScriptObjectReference>)
@@ -432,6 +546,14 @@ bool FromAbiValue(const ScriptAbiValue& input, ScriptValue& output)
         if (!input.bytes) return false;
         output = ScriptStructValue{input.typeId, std::vector<uint8_t>(input.bytes, input.bytes + input.byteSize)};
         return true;
+    case ScriptValueKind::ManagedReference:
+        if ((input.utf8Size != 0u && input.utf8Data == nullptr) ||
+            (input.byteSize != 0u && input.bytes == nullptr))
+            return false;
+        output = ScriptManagedReference{
+            input.utf8Size == 0u ? std::string{} : std::string(input.utf8Data, input.utf8Size),
+            input.byteSize == 0u ? std::string{} : std::string(reinterpret_cast<const char*>(input.bytes), input.byteSize)};
+        return true;
     default:
         return false;
     }
@@ -456,7 +578,7 @@ uint8_t NativeIsAlive(uint64_t handle)
         return 0;
     if (auto* gameObject = dynamic_cast<NLS::Engine::GameObject*>(object))
         return gameObject->IsAlive() ? 1 : 0;
-    if (auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object))
+    if (auto* component = dynamic_cast<NLS::Engine::Component*>(object))
         return component->gameobject() != nullptr ? 1 : 0;
     return 1;
 }
@@ -468,12 +590,13 @@ ScriptAbiResult NativeGetObject(uint64_t owner, uint64_t memberId, uint64_t* out
     *output = 0;
     auto* object = NLS::Object::IDToPointerNoThreadCheck(static_cast<NLS::InstanceID>(owner & 0xFFFFFFFFu));
     auto* gameObject = dynamic_cast<NLS::Engine::GameObject*>(object);
-    auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object);
+    auto* component = dynamic_cast<NLS::Engine::Component*>(object);
     if (!gameObject && component)
         gameObject = component->gameobject();
     if (!gameObject || !gameObject->IsAlive())
         return NativeError(ScriptStatusCode::InvalidHandle, "Native object handle is no longer alive.");
-    if (memberId == MakeStableScriptId("NLS::Engine::Components::Component::GetGameObject()"))
+    if (memberId == MakeStableScriptId("NLS::Engine::Component::GetGameObject()") ||
+        memberId == MakeStableScriptId("NLS::Engine::Components::Component::GetGameObject()"))
     {
         *output = NativeObjectHandle::FromInstanceId(gameObject->GetInstanceID()).value;
         return NativeOk();
@@ -486,7 +609,7 @@ ScriptAbiResult NativeGetObject(uint64_t owner, uint64_t memberId, uint64_t* out
         *output = NativeObjectHandle::FromInstanceId(transform->GetInstanceID()).value;
         return NativeOk();
     }
-    if (auto* transform = dynamic_cast<NLS::Engine::Components::TransformComponent*>(component);
+    if (auto* transform = dynamic_cast<NLS::Engine::TransformComponent*>(component);
         transform && memberId == MakeStableScriptId("NLS::Engine::Components::TransformComponent::GetParent()"))
     {
         auto* parent = gameObject->GetParent();
@@ -504,7 +627,7 @@ ScriptAbiResult NativeGetVector3(uint64_t owner, uint64_t memberId, float* x, fl
         return NativeError(ScriptStatusCode::InvalidArgument, "Native Vector3 output is null.");
     auto* object = NLS::Object::IDToPointerNoThreadCheck(static_cast<NLS::InstanceID>(owner & 0xFFFFFFFFu));
     NLS::Maths::Vector3 value{};
-    if (auto* transform = dynamic_cast<NLS::Engine::Components::TransformComponent*>(object))
+    if (auto* transform = dynamic_cast<NLS::Engine::TransformComponent*>(object))
     {
         if (memberId == MakeStableScriptId("NLS::Engine::Components::TransformComponent::GetLocalPosition()")) value = transform->GetLocalPosition();
         else if (memberId == MakeStableScriptId("NLS::Engine::Components::TransformComponent::GetLocalScale()")) value = transform->GetLocalScale();
@@ -512,16 +635,16 @@ ScriptAbiResult NativeGetVector3(uint64_t owner, uint64_t memberId, float* x, fl
         else if (memberId == MakeStableScriptId("NLS::Engine::Components::TransformComponent::GetWorldScale()")) value = transform->GetWorldScale();
         else return NativeError(ScriptStatusCode::Unsupported, "The requested Native Vector3 member is not registered.");
     }
-    else if (auto* camera = dynamic_cast<NLS::Engine::Components::CameraComponent*>(object))
+    else if (auto* camera = dynamic_cast<NLS::Engine::CameraComponent*>(object))
     {
-        if (memberId != MakeStableScriptId("NLS::Engine::Components::CameraComponent::GetClearColor()"))
+        if (memberId != MakeStableScriptId("NLS::Engine::CameraComponent::GetClearColor()"))
             return NativeError(ScriptStatusCode::Unsupported, "The requested Native Vector3 member is not registered.");
         value = camera->GetClearColor();
     }
-    else if (auto* light = dynamic_cast<NLS::Engine::Components::LightComponent*>(object))
+    else if (auto* light = dynamic_cast<NLS::Engine::LightComponent*>(object))
     {
-        if (memberId == MakeStableScriptId("NLS::Engine::Components::LightComponent::GetColor()")) value = light->GetColor();
-        else if (memberId == MakeStableScriptId("NLS::Engine::Components::LightComponent::GetSize()")) value = light->GetSize();
+        if (memberId == MakeStableScriptId("NLS::Engine::LightComponent::GetColor()")) value = light->GetColor();
+        else if (memberId == MakeStableScriptId("NLS::Engine::LightComponent::GetSize()")) value = light->GetSize();
         else return NativeError(ScriptStatusCode::Unsupported, "The requested Native Vector3 member is not registered.");
     }
     else
@@ -536,26 +659,26 @@ ScriptAbiResult NativeSetVector3(uint64_t owner, uint64_t memberId, float x, flo
 {
     const NLS::Maths::Vector3 value{x, y, z};
     auto* object = NLS::Object::IDToPointerNoThreadCheck(static_cast<NLS::InstanceID>(owner & 0xFFFFFFFFu));
-    if (auto* transform = dynamic_cast<NLS::Engine::Components::TransformComponent*>(object))
+    if (auto* transform = dynamic_cast<NLS::Engine::TransformComponent*>(object))
     {
         if (memberId == MakeStableScriptId("NLS::Engine::Components::TransformComponent::SetLocalScale(NLS::Maths::Vector3)")) transform->SetLocalScale(value);
         else if (memberId == MakeStableScriptId("NLS::Engine::Components::TransformComponent::SetWorldPosition(NLS::Maths::Vector3)")) transform->SetWorldPosition(value);
         else if (memberId == MakeStableScriptId("NLS::Engine::Components::TransformComponent::SetLocalPosition(NLS::Maths::Vector3)")) transform->SetLocalPosition(value);
         else return NativeError(ScriptStatusCode::Unsupported, "The requested Native Vector3 member is not registered.");
     }
-    else if (auto* camera = dynamic_cast<NLS::Engine::Components::CameraComponent*>(object))
+    else if (auto* camera = dynamic_cast<NLS::Engine::CameraComponent*>(object))
     {
-        if (memberId != MakeStableScriptId("NLS::Engine::Components::CameraComponent::SetClearColor(NLS::Maths::Vector3&)") &&
-            memberId != MakeStableScriptId("NLS::Engine::Components::CameraComponent::SetClearColor(NLS::Maths::Vector3)"))
+        if (memberId != MakeStableScriptId("NLS::Engine::CameraComponent::SetClearColor(NLS::Maths::Vector3&)") &&
+            memberId != MakeStableScriptId("NLS::Engine::CameraComponent::SetClearColor(NLS::Maths::Vector3)"))
             return NativeError(ScriptStatusCode::Unsupported, "The requested Native Vector3 member is not registered.");
         camera->SetClearColor(value);
     }
-    else if (auto* light = dynamic_cast<NLS::Engine::Components::LightComponent*>(object))
+    else if (auto* light = dynamic_cast<NLS::Engine::LightComponent*>(object))
     {
-        if (memberId == MakeStableScriptId("NLS::Engine::Components::LightComponent::SetColor(NLS::Maths::Vector3&)") ||
-            memberId == MakeStableScriptId("NLS::Engine::Components::LightComponent::SetColor(NLS::Maths::Vector3)")) light->SetColor(value);
-        else if (memberId == MakeStableScriptId("NLS::Engine::Components::LightComponent::SetSize(NLS::Maths::Vector3&)") ||
-            memberId == MakeStableScriptId("NLS::Engine::Components::LightComponent::SetSize(NLS::Maths::Vector3)")) light->SetSize(value);
+        if (memberId == MakeStableScriptId("NLS::Engine::LightComponent::SetColor(NLS::Maths::Vector3&)") ||
+            memberId == MakeStableScriptId("NLS::Engine::LightComponent::SetColor(NLS::Maths::Vector3)")) light->SetColor(value);
+        else if (memberId == MakeStableScriptId("NLS::Engine::LightComponent::SetSize(NLS::Maths::Vector3&)") ||
+            memberId == MakeStableScriptId("NLS::Engine::LightComponent::SetSize(NLS::Maths::Vector3)")) light->SetSize(value);
         else return NativeError(ScriptStatusCode::Unsupported, "The requested Native Vector3 member is not registered.");
     }
     else
@@ -569,9 +692,9 @@ ScriptAbiResult NativeSetBool(uint64_t owner, uint64_t memberId, uint8_t value)
     auto* gameObject = dynamic_cast<NLS::Engine::GameObject*>(object);
     if (memberId != MakeStableScriptId("NLS::Engine::GameObject::SetActive(bool)"))
     {
-        if (memberId == MakeStableScriptId("NLS::Engine::Components::Component::SetEnabled(bool)"))
+        if (memberId == MakeStableScriptId("NLS::Engine::Component::SetEnabled(bool)"))
         {
-            auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object);
+            auto* component = dynamic_cast<NLS::Engine::Component*>(object);
             if (!component)
                 return NativeError(ScriptStatusCode::InvalidHandle, "Native Component handle is no longer alive.");
             component->SetEnabled(value != 0);
@@ -595,7 +718,7 @@ ScriptAbiResult NativeGetQuaternion(
 {
     if (!x || !y || !z || !w)
         return NativeError(ScriptStatusCode::InvalidArgument, "Native Quaternion output is null.");
-    auto* transform = NLS::Object::IDToPointer<NLS::Engine::Components::TransformComponent>(
+    auto* transform = NLS::Object::IDToPointer<NLS::Engine::TransformComponent>(
         static_cast<NLS::InstanceID>(owner & 0xFFFFFFFFu));
     if (!transform)
         return NativeError(ScriptStatusCode::InvalidHandle, "Native Transform handle is no longer alive.");
@@ -618,7 +741,7 @@ ScriptAbiResult NativeSetQuaternion(
     float z,
     float w)
 {
-    auto* transform = NLS::Object::IDToPointer<NLS::Engine::Components::TransformComponent>(
+    auto* transform = NLS::Object::IDToPointer<NLS::Engine::TransformComponent>(
         static_cast<NLS::InstanceID>(owner & 0xFFFFFFFFu));
     if (!transform)
         return NativeError(ScriptStatusCode::InvalidHandle, "Native Transform handle is no longer alive.");
@@ -681,7 +804,7 @@ NLS::Engine::GameObject* NativeOwnerGameObject(uint64_t owner)
     auto* object = NLS::Object::IDToPointerNoThreadCheck(static_cast<NLS::InstanceID>(owner & 0xFFFFFFFFu));
     if (auto* gameObject = dynamic_cast<NLS::Engine::GameObject*>(object))
         return gameObject;
-    if (auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object))
+    if (auto* component = dynamic_cast<NLS::Engine::Component*>(object))
         return component->gameobject();
     return nullptr;
 }
@@ -726,16 +849,16 @@ ScriptAbiResult NativeGetBool(uint64_t owner, uint64_t memberId, uint8_t* output
         *output = gameObject->GetActive() ? 1 : 0;
     else if (memberId == MakeStableScriptId("NLS::Engine::GameObject::IsActive()"))
         *output = gameObject->IsActive() ? 1 : 0;
-    else if (memberId == MakeStableScriptId("NLS::Engine::Components::Component::IsActiveAndEnabled()"))
+    else if (memberId == MakeStableScriptId("NLS::Engine::Component::IsActiveAndEnabled()"))
     {
-        auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object);
+        auto* component = dynamic_cast<NLS::Engine::Component*>(object);
         if (!component)
             return NativeError(ScriptStatusCode::InvalidHandle, "Native Component handle is no longer alive.");
         *output = component->IsActiveAndEnabled() ? 1 : 0;
     }
-    else if (memberId == MakeStableScriptId("NLS::Engine::Components::Component::IsSelfEnabled()"))
+    else if (memberId == MakeStableScriptId("NLS::Engine::Component::IsSelfEnabled()"))
     {
-        auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object);
+        auto* component = dynamic_cast<NLS::Engine::Component*>(object);
         if (!component)
             return NativeError(ScriptStatusCode::InvalidHandle, "Native Component handle is no longer alive.");
         *output = component->IsSelfEnabled() ? 1 : 0;
@@ -753,23 +876,23 @@ ScriptAbiResult NativeGetComponent(uint64_t owner, uint64_t typeId, uint64_t* ou
     if (!gameObject)
         return NativeError(ScriptStatusCode::InvalidHandle, "Native GameObject handle is no longer alive.");
     const auto transformId = MakeStableScriptId("Nullus.Transform");
-    NLS::Engine::Components::Component* playComponent=nullptr;
+    NLS::Engine::Component* playComponent=nullptr;
     if(ResolvePlayComponent(*gameObject,typeId,false,playComponent))
     { *output=playComponent?NativeObjectHandle::FromInstanceId(playComponent->GetInstanceID()).value:0;return NativeOk(); }
-    const auto nativeTransformId = MakeStableScriptId("NLS::Engine::Components::TransformComponent");
+    const auto nativeTransformId = MakeStableScriptId("NLS::Engine::TransformComponent");
     const auto cameraId = MakeStableScriptId("Nullus.Camera");
-    const auto nativeCameraId = MakeStableScriptId("NLS::Engine::Components::CameraComponent");
+    const auto nativeCameraId = MakeStableScriptId("NLS::Engine::CameraComponent");
     const auto lightId = MakeStableScriptId("Nullus.Light");
-    const auto nativeLightId = MakeStableScriptId("NLS::Engine::Components::LightComponent");
+    const auto nativeLightId = MakeStableScriptId("NLS::Engine::LightComponent");
     if (typeId == cameraId || typeId == nativeCameraId)
     {
-        auto* component = gameObject->GetComponent<NLS::Engine::Components::CameraComponent>();
+        auto* component = gameObject->GetComponent<NLS::Engine::CameraComponent>();
         *output = component ? NativeObjectHandle::FromInstanceId(component->GetInstanceID()).value : 0;
         return NativeOk();
     }
     if (typeId == lightId || typeId == nativeLightId)
     {
-        auto* component = gameObject->GetComponent<NLS::Engine::Components::LightComponent>();
+        auto* component = gameObject->GetComponent<NLS::Engine::LightComponent>();
         *output = component ? NativeObjectHandle::FromInstanceId(component->GetInstanceID()).value : 0;
         return NativeOk();
     }
@@ -802,16 +925,16 @@ ScriptAbiResult NativeGetInt32(uint64_t owner, uint64_t memberId, int32_t* outpu
         *output = gameObject->GetLayer();
         return NativeOk();
     }
-    if (auto* camera = dynamic_cast<NLS::Engine::Components::CameraComponent*>(object))
+    if (auto* camera = dynamic_cast<NLS::Engine::CameraComponent*>(object))
     {
-        if (memberId != MakeStableScriptId("NLS::Engine::Components::CameraComponent::GetProjectionMode()"))
+        if (memberId != MakeStableScriptId("NLS::Engine::CameraComponent::GetProjectionMode()"))
             return NativeError(ScriptStatusCode::Unsupported, "The requested Native integer member is not registered.");
         *output = static_cast<int32_t>(camera->GetProjectionMode());
         return NativeOk();
     }
-    if (auto* light = dynamic_cast<NLS::Engine::Components::LightComponent*>(object))
+    if (auto* light = dynamic_cast<NLS::Engine::LightComponent*>(object))
     {
-        if (memberId != MakeStableScriptId("NLS::Engine::Components::LightComponent::GetLightType()"))
+        if (memberId != MakeStableScriptId("NLS::Engine::LightComponent::GetLightType()"))
             return NativeError(ScriptStatusCode::Unsupported, "The requested Native integer member is not registered.");
         *output = static_cast<int32_t>(light->GetLightType());
         return NativeOk();
@@ -829,18 +952,18 @@ ScriptAbiResult NativeSetInt32(uint64_t owner, uint64_t memberId, int32_t value)
         gameObject->SetLayer(value);
         return NativeOk();
     }
-    if (auto* camera = dynamic_cast<NLS::Engine::Components::CameraComponent*>(object))
+    if (auto* camera = dynamic_cast<NLS::Engine::CameraComponent*>(object))
     {
-        if (memberId != MakeStableScriptId("NLS::Engine::Components::CameraComponent::SetProjectionMode(NLS::Render::Settings::EProjectionMode)"))
+        if (memberId != MakeStableScriptId("NLS::Engine::CameraComponent::SetProjectionMode(NLS::Render::EProjectionMode)"))
             return NativeError(ScriptStatusCode::Unsupported, "The requested Native integer member is not registered.");
-        camera->SetProjectionMode(static_cast<NLS::Render::Settings::EProjectionMode>(value == 0 ? 0 : 1));
+        camera->SetProjectionMode(static_cast<NLS::Render::EProjectionMode>(value == 0 ? 0 : 1));
         return NativeOk();
     }
-    if (auto* light = dynamic_cast<NLS::Engine::Components::LightComponent*>(object))
+    if (auto* light = dynamic_cast<NLS::Engine::LightComponent*>(object))
     {
-        if (memberId != MakeStableScriptId("NLS::Engine::Components::LightComponent::SetLightType(NLS::Render::Settings::ELightType)"))
+        if (memberId != MakeStableScriptId("NLS::Engine::LightComponent::SetLightType(NLS::Render::ELightType)"))
             return NativeError(ScriptStatusCode::Unsupported, "The requested Native integer member is not registered.");
-        light->SetLightType(static_cast<NLS::Render::Settings::ELightType>(std::clamp(value, 0, 4)));
+        light->SetLightType(static_cast<NLS::Render::ELightType>(std::clamp(value, 0, 4)));
         return NativeOk();
     }
     return NativeError(ScriptStatusCode::InvalidHandle, "Native integer owner is no longer alive.");
@@ -851,21 +974,21 @@ ScriptAbiResult NativeGetFloat(uint64_t owner, uint64_t memberId, float* output)
     if (!output)
         return NativeError(ScriptStatusCode::InvalidArgument, "Native float output is null.");
     auto* object = NLS::Object::IDToPointerNoThreadCheck(static_cast<NLS::InstanceID>(owner & 0xFFFFFFFFu));
-    if (auto* camera = dynamic_cast<NLS::Engine::Components::CameraComponent*>(object))
+    if (auto* camera = dynamic_cast<NLS::Engine::CameraComponent*>(object))
     {
-        if (memberId == MakeStableScriptId("NLS::Engine::Components::CameraComponent::GetFov()")) *output = camera->GetFov();
-        else if (memberId == MakeStableScriptId("NLS::Engine::Components::CameraComponent::GetSize()")) *output = camera->GetSize();
-        else if (memberId == MakeStableScriptId("NLS::Engine::Components::CameraComponent::GetNear()")) *output = camera->GetNear();
-        else if (memberId == MakeStableScriptId("NLS::Engine::Components::CameraComponent::GetFar()")) *output = camera->GetFar();
+        if (memberId == MakeStableScriptId("NLS::Engine::CameraComponent::GetFov()")) *output = camera->GetFov();
+        else if (memberId == MakeStableScriptId("NLS::Engine::CameraComponent::GetSize()")) *output = camera->GetSize();
+        else if (memberId == MakeStableScriptId("NLS::Engine::CameraComponent::GetNear()")) *output = camera->GetNear();
+        else if (memberId == MakeStableScriptId("NLS::Engine::CameraComponent::GetFar()")) *output = camera->GetFar();
         else return NativeError(ScriptStatusCode::Unsupported, "The requested Native float member is not registered.");
         return NativeOk();
     }
-    if (auto* light = dynamic_cast<NLS::Engine::Components::LightComponent*>(object))
+    if (auto* light = dynamic_cast<NLS::Engine::LightComponent*>(object))
     {
-        if (memberId == MakeStableScriptId("NLS::Engine::Components::LightComponent::GetIntensity()")) *output = light->GetIntensity();
-        else if (memberId == MakeStableScriptId("NLS::Engine::Components::LightComponent::GetRange()")) *output = light->GetRange();
-        else if (memberId == MakeStableScriptId("NLS::Engine::Components::LightComponent::GetCutoff()")) *output = light->GetCutoff();
-        else if (memberId == MakeStableScriptId("NLS::Engine::Components::LightComponent::GetOuterCutoff()")) *output = light->GetOuterCutoff();
+        if (memberId == MakeStableScriptId("NLS::Engine::LightComponent::GetIntensity()")) *output = light->GetIntensity();
+        else if (memberId == MakeStableScriptId("NLS::Engine::LightComponent::GetRange()")) *output = light->GetRange();
+        else if (memberId == MakeStableScriptId("NLS::Engine::LightComponent::GetCutoff()")) *output = light->GetCutoff();
+        else if (memberId == MakeStableScriptId("NLS::Engine::LightComponent::GetOuterCutoff()")) *output = light->GetOuterCutoff();
         else return NativeError(ScriptStatusCode::Unsupported, "The requested Native float member is not registered.");
         return NativeOk();
     }
@@ -875,21 +998,21 @@ ScriptAbiResult NativeGetFloat(uint64_t owner, uint64_t memberId, float* output)
 ScriptAbiResult NativeSetFloat(uint64_t owner, uint64_t memberId, float value)
 {
     auto* object = NLS::Object::IDToPointerNoThreadCheck(static_cast<NLS::InstanceID>(owner & 0xFFFFFFFFu));
-    if (auto* camera = dynamic_cast<NLS::Engine::Components::CameraComponent*>(object))
+    if (auto* camera = dynamic_cast<NLS::Engine::CameraComponent*>(object))
     {
-        if (memberId == MakeStableScriptId("NLS::Engine::Components::CameraComponent::SetFov(float)")) camera->SetFov(value);
-        else if (memberId == MakeStableScriptId("NLS::Engine::Components::CameraComponent::SetSize(float)")) camera->SetSize(value);
-        else if (memberId == MakeStableScriptId("NLS::Engine::Components::CameraComponent::SetNear(float)")) camera->SetNear(value);
-        else if (memberId == MakeStableScriptId("NLS::Engine::Components::CameraComponent::SetFar(float)")) camera->SetFar(value);
+        if (memberId == MakeStableScriptId("NLS::Engine::CameraComponent::SetFov(float)")) camera->SetFov(value);
+        else if (memberId == MakeStableScriptId("NLS::Engine::CameraComponent::SetSize(float)")) camera->SetSize(value);
+        else if (memberId == MakeStableScriptId("NLS::Engine::CameraComponent::SetNear(float)")) camera->SetNear(value);
+        else if (memberId == MakeStableScriptId("NLS::Engine::CameraComponent::SetFar(float)")) camera->SetFar(value);
         else return NativeError(ScriptStatusCode::Unsupported, "The requested Native float member is not registered.");
         return NativeOk();
     }
-    if (auto* light = dynamic_cast<NLS::Engine::Components::LightComponent*>(object))
+    if (auto* light = dynamic_cast<NLS::Engine::LightComponent*>(object))
     {
-        if (memberId == MakeStableScriptId("NLS::Engine::Components::LightComponent::SetIntensity(float)")) light->SetIntensity(value);
-        else if (memberId == MakeStableScriptId("NLS::Engine::Components::LightComponent::SetRange(float)")) light->SetRange(value);
-        else if (memberId == MakeStableScriptId("NLS::Engine::Components::LightComponent::SetCutoff(float)")) light->SetCutoff(value);
-        else if (memberId == MakeStableScriptId("NLS::Engine::Components::LightComponent::SetOuterCutoff(float)")) light->SetOuterCutoff(value);
+        if (memberId == MakeStableScriptId("NLS::Engine::LightComponent::SetIntensity(float)")) light->SetIntensity(value);
+        else if (memberId == MakeStableScriptId("NLS::Engine::LightComponent::SetRange(float)")) light->SetRange(value);
+        else if (memberId == MakeStableScriptId("NLS::Engine::LightComponent::SetCutoff(float)")) light->SetCutoff(value);
+        else if (memberId == MakeStableScriptId("NLS::Engine::LightComponent::SetOuterCutoff(float)")) light->SetOuterCutoff(value);
         else return NativeError(ScriptStatusCode::Unsupported, "The requested Native float member is not registered.");
         return NativeOk();
     }
@@ -899,17 +1022,17 @@ ScriptAbiResult NativeSetFloat(uint64_t owner, uint64_t memberId, float value)
 ScriptAbiResult NativeSetObject(uint64_t owner, uint64_t memberId, uint64_t value)
 {
     auto* object = NLS::Object::IDToPointerNoThreadCheck(static_cast<NLS::InstanceID>(owner & 0xFFFFFFFFu));
-    auto* transform = dynamic_cast<NLS::Engine::Components::TransformComponent*>(object);
+    auto* transform = dynamic_cast<NLS::Engine::TransformComponent*>(object);
     if (!transform)
         return NativeError(ScriptStatusCode::InvalidHandle, "Native Transform handle is no longer alive.");
-    if (memberId != MakeStableScriptId("NLS::Engine::Components::TransformComponent::SetParent(NLS::Engine::Components::TransformComponent*)"))
+    if (memberId != MakeStableScriptId("NLS::Engine::Components::TransformComponent::SetParent(NLS::Engine::TransformComponent*)"))
         return NativeError(ScriptStatusCode::Unsupported, "The requested Native object setter is not registered.");
     if (value == 0)
     {
         transform->RemoveParent();
         return NativeOk();
     }
-    auto* parent = NLS::Object::IDToPointer<NLS::Engine::Components::TransformComponent>(
+    auto* parent = NLS::Object::IDToPointer<NLS::Engine::TransformComponent>(
         static_cast<NLS::InstanceID>(value & 0xFFFFFFFFu));
     if (!parent)
         return NativeError(ScriptStatusCode::InvalidHandle, "Native parent Transform handle is no longer alive.");
@@ -1044,13 +1167,13 @@ ScriptAbiResult NativeDestroy(uint64_t owner, float delay)
 {
     auto* object=NLS::Object::IDToPointerNoThreadCheck(static_cast<NLS::InstanceID>(owner&0xffffffffu));
     if(!object)return NativeError(ScriptStatusCode::InvalidHandle,"Native object handle is no longer alive.");
-    if(dynamic_cast<NLS::Engine::Components::TransformComponent*>(object))return NativeError(ScriptStatusCode::Unsupported,"Transform cannot be destroyed.");
+    if(dynamic_cast<NLS::Engine::TransformComponent*>(object))return NativeError(ScriptStatusCode::Unsupported,"Transform cannot be destroyed.");
     return ScriptEngineApi::QueueDestroy({owner},delay)?NativeOk():NativeError(ScriptStatusCode::InvalidArgument,"The Play session does not accept destruction requests.");
 }
 
 NLS::Engine::GameObject* CloneGameObjectTree(
     NLS::Engine::GameObject& source,
-    NLS::Engine::SceneSystem::Scene& scene,
+    NLS::Engine::Scene& scene,
     NLS::Engine::GameObject* parent)
 {
     auto& clone = scene.CreateGameObject(source.GetName(), source.GetTag());
@@ -1133,7 +1256,7 @@ ScriptAbiResult NativeAddComponent(uint64_t owner, uint64_t typeId, uint64_t* ou
     if (!gameObject)
         return NativeError(ScriptStatusCode::InvalidHandle, "Native GameObject handle is no longer alive.");
     if (typeId == MakeStableScriptId("Nullus.Transform") ||
-        typeId == MakeStableScriptId("NLS::Engine::Components::TransformComponent"))
+        typeId == MakeStableScriptId("NLS::Engine::TransformComponent"))
     {
         *output = gameObject->GetTransform()
             ? NativeObjectHandle::FromInstanceId(gameObject->GetTransform()->GetInstanceID()).value
@@ -1141,25 +1264,25 @@ ScriptAbiResult NativeAddComponent(uint64_t owner, uint64_t typeId, uint64_t* ou
         return NativeOk();
     }
     if (typeId == MakeStableScriptId("Nullus.Camera") ||
-        typeId == MakeStableScriptId("NLS::Engine::Components::CameraComponent"))
+        typeId == MakeStableScriptId("NLS::Engine::CameraComponent"))
     {
-        auto* component = gameObject->GetComponent<NLS::Engine::Components::CameraComponent>();
+        auto* component = gameObject->GetComponent<NLS::Engine::CameraComponent>();
         if (!component)
-            component = gameObject->AddComponent<NLS::Engine::Components::CameraComponent>();
+            component = gameObject->AddComponent<NLS::Engine::CameraComponent>();
         *output = component ? NativeObjectHandle::FromInstanceId(component->GetInstanceID()).value : 0;
         return component ? NativeOk() : NativeError(ScriptStatusCode::RuntimeError, "Native Camera creation failed.");
     }
     if (typeId == MakeStableScriptId("Nullus.Light") ||
-        typeId == MakeStableScriptId("NLS::Engine::Components::LightComponent"))
+        typeId == MakeStableScriptId("NLS::Engine::LightComponent"))
     {
-        auto* component = gameObject->GetComponent<NLS::Engine::Components::LightComponent>();
+        auto* component = gameObject->GetComponent<NLS::Engine::LightComponent>();
         if (!component)
-            component = gameObject->AddComponent<NLS::Engine::Components::LightComponent>();
+            component = gameObject->AddComponent<NLS::Engine::LightComponent>();
         *output = component ? NativeObjectHandle::FromInstanceId(component->GetInstanceID()).value : 0;
         return component ? NativeOk() : NativeError(ScriptStatusCode::RuntimeError, "Native Light creation failed.");
     }
     const ManagedBehaviourManifestEntry* manifestEntry = nullptr;
-    NLS::Engine::Components::Component* playComponent=nullptr;
+    NLS::Engine::Component* playComponent=nullptr;
     if(ResolvePlayComponent(*gameObject,typeId,true,playComponent))
     { *output=playComponent?NativeObjectHandle::FromInstanceId(playComponent->GetInstanceID()).value:0;return NativeOk(); }
     if (g_activeCoreClrBackend)
@@ -1186,7 +1309,7 @@ ScriptAbiResult NativeAddComponent(uint64_t owner, uint64_t typeId, uint64_t* ou
             asset.sourcePath = manifestEntry->assetPath;
             asset.scriptType = manifestEntry->scriptTypeId;
             asset.isComponent = true;
-            asset.assetId = NLS::Core::Assets::AssetId(
+            asset.assetId = NLS::Core::AssetId(
                 NLS::Guid::NewDeterministic("Nullus.RuntimeScript:" + asset.sourcePath));
             std::ifstream source(asset.sourcePath, std::ios::binary);
             if (source)
@@ -1206,7 +1329,7 @@ ScriptAbiResult NativeAddComponent(uint64_t owner, uint64_t typeId, uint64_t* ou
 
 }
 
-void SetNativeScriptScene(NLS::Engine::SceneSystem::Scene* scene)
+void SetNativeScriptScene(NLS::Engine::Scene* scene)
 {
     g_nativeScriptScene = scene;
     ScriptEngineApi::SetScene(scene);
@@ -1246,10 +1369,12 @@ std::filesystem::path CoreClrHost::LocateHostFxr(const std::filesystem::path& do
     constexpr auto fileName = "host/fxr";
     constexpr auto libraryName = "libhostfxr.so";
 #endif
-    if (!root.empty() && std::filesystem::exists(root / libraryName))
+    // The emptiness test stays first: it prevents a bare filename being joined onto an empty root,
+    // which would resolve against the working directory.
+    if (!root.empty() && NLS::Core::FilesystemQuery::Exists(root / libraryName).value)
         return root / libraryName;
     const auto fxrRoot = root / fileName;
-    if (!std::filesystem::exists(fxrRoot))
+    if (!NLS::Core::FilesystemQuery::Exists(fxrRoot).value)
         return {};
     std::vector<std::filesystem::path> versions;
     for (const auto& version : std::filesystem::directory_iterator(fxrRoot))
@@ -1258,7 +1383,7 @@ std::filesystem::path CoreClrHost::LocateHostFxr(const std::filesystem::path& do
     for (const auto& version : versions)
     {
         const auto candidate = version / libraryName;
-        if (std::filesystem::exists(candidate))
+        if (NLS::Core::FilesystemQuery::Exists(candidate).value)
             return candidate;
     }
     return {};
@@ -1266,7 +1391,8 @@ std::filesystem::path CoreClrHost::LocateHostFxr(const std::filesystem::path& do
 
 ScriptStatus CoreClrHost::Load(const std::filesystem::path& runtimeConfig, const std::filesystem::path& assembly)
 {
-    if (runtimeConfig.empty() || assembly.empty() || !std::filesystem::exists(runtimeConfig) || !std::filesystem::exists(assembly))
+    // Order preserved: the two emptiness tests come before the existence tests for the reason above.
+    if (runtimeConfig.empty() || assembly.empty() || !NLS::Core::FilesystemQuery::Exists(runtimeConfig).value || !NLS::Core::FilesystemQuery::Exists(assembly).value)
         return ScriptStatus::Error(ScriptStatusCode::AssetNotLoaded, "CoreCLR runtimeconfig or managed assembly was not found.");
     if (m_loaded)
         return ScriptStatus::Error(ScriptStatusCode::AlreadyInitialized, "CoreCLR host is already loaded.");
@@ -1340,7 +1466,7 @@ ScriptStatus CoreClrHost::Load(const std::filesystem::path& runtimeConfig, const
         const wchar_t* dotnetRoot;
     };
     const auto dotnetRoot = m_dotnetRoot.empty() ? std::wstring{} : m_dotnetRoot.wstring();
-    const auto hostPath = NLS::Platform::Process::GetCurrentExecutablePath().wstring();
+    const auto hostPath = NLS::Platform::GetCurrentExecutablePath().wstring();
     const HostFxrInitializeParameters parameters{
         sizeof(HostFxrInitializeParameters),
         hostPath.empty() ? nullptr : hostPath.c_str(),
@@ -1355,7 +1481,7 @@ ScriptStatus CoreClrHost::Load(const std::filesystem::path& runtimeConfig, const
         const char* dotnetRoot;
     };
     const auto dotnetRoot = m_dotnetRoot.empty() ? std::string{} : m_dotnetRoot.string();
-    const auto hostPath = NLS::Platform::Process::GetCurrentExecutablePath().string();
+    const auto hostPath = NLS::Platform::GetCurrentExecutablePath().string();
     const HostFxrInitializeParameters parameters{
         sizeof(HostFxrInitializeParameters),
         hostPath.c_str(),
@@ -1421,7 +1547,7 @@ ScriptStatus CoreClrHost::GetUnmanagedFunctionPointer(
         return ScriptStatus::Error(ScriptStatusCode::BackendClosed, "CoreCLR host is not loaded.");
     if (assembly.empty() || typeName.empty() || methodName.empty())
         return ScriptStatus::Error(ScriptStatusCode::InvalidArgument, "Managed function resolution requires an assembly, type, and method.");
-    if (!std::filesystem::exists(assembly))
+    if (!NLS::Core::FilesystemQuery::Exists(assembly).value)
         return ScriptStatus::Error(ScriptStatusCode::AssetNotLoaded, "Managed assembly was not found while resolving an ABI entry point.");
 
 #if defined(_WIN32)
@@ -1575,6 +1701,13 @@ void CoreClrScriptBackend::InstallDefaultNativeApi()
         m_nativeApi.readInputAction = &NativeReadInputAction;
         m_nativeApi.inputCommand = &NativeInputCommand;
         m_nativeApi.getInputBindingName = &NativeInputBindingName;
+        m_nativeApi.ecsInvoke = &NLS::ECS::NlsEcsInvoke;
+        if (!m_nativeApi.profileEnabled && !m_nativeApi.profileBegin && !m_nativeApi.profileEnd)
+        {
+            m_nativeApi.profileEnabled = &ManagedProfileEnabled;
+            m_nativeApi.profileBegin = &BeginManagedScope;
+            m_nativeApi.profileEnd = &EndManagedScope;
+        }
     if (!m_nativeApi.getMouseScrollDelta)
         m_nativeApi.getMouseScrollDelta = &NativeGetMouseScrollDelta;
     if (!m_nativeApi.getTimeScale)
@@ -1695,7 +1828,7 @@ ScriptStatus CoreClrScriptBackend::LoadScript(const ScriptAsset& asset)
     return status;
 }
 
-ScriptStatus CoreClrScriptBackend::UnloadScript(const NLS::Core::Assets::AssetId& assetId)
+ScriptStatus CoreClrScriptBackend::UnloadScript(const NLS::Core::AssetId& assetId)
 {
     m_assets.erase(assetId);
     return ScriptStatus::Ok();
@@ -1789,7 +1922,7 @@ ScriptStatus CoreClrScriptBackend::InvokeBatch(
     return FromAbiResult(result, ScriptLanguage::CSharp, instances.front());
 }
 
-ScriptStatus CoreClrScriptBackend::Reload(const NLS::Core::Assets::AssetId& assetId, const ScriptApiDatabase& api)
+ScriptStatus CoreClrScriptBackend::Reload(const NLS::Core::AssetId& assetId, const ScriptApiDatabase& api)
 {
     if (!m_initialized || (!m_managedApi.reloadAssembly && !m_managedApi.reload))
         return ScriptStatus::Error(ScriptStatusCode::Unsupported, "Managed backend does not provide hot reload.");
@@ -1828,7 +1961,7 @@ ScriptStatus CoreClrScriptBackend::ReloadProjectAssembly(
 {
     if (!m_initialized || !m_managedApi.reloadAssembly)
         return ScriptStatus::Error(ScriptStatusCode::Unsupported, "Managed backend does not provide project assembly reload.");
-    if (assembly.empty() || !std::filesystem::exists(assembly))
+    if (assembly.empty() || !NLS::Core::FilesystemQuery::Exists(assembly).value)
         return ScriptStatus::Error(ScriptStatusCode::AssetNotLoaded, "Managed replacement assembly was not found.");
     if (api.GetSchemaHash() != m_api.GetSchemaHash())
         return ScriptStatus::Error(ScriptStatusCode::SchemaMismatch, "Managed project reload schema hash mismatch.");
@@ -1967,6 +2100,13 @@ ScriptStatus CoreClrScriptBackend::RefreshBehaviourManifest()
         ScriptTypeDescriptor descriptor;
         descriptor.id = entry.scriptTypeId;
         descriptor.name = entry.typeName;
+        if (const auto icon = item.find("iconId"); icon != item.end())
+        {
+            if (!icon->is_string())
+                return ScriptStatus::Error(ScriptStatusCode::SchemaMismatch,
+                    "Managed Behaviour manifest iconId must be a string.");
+            descriptor.iconId = icon->get<std::string>();
+        }
         descriptor.fields.reserve(entry.fields.size());
         for (const auto& field : entry.fields)
         {
@@ -2086,7 +2226,7 @@ ScriptStatus CoreClrScriptBackend::BindManagedApi(std::string_view typeName, std
     auto abiType = std::string(typeName);
     const auto portableAssembly = m_assembly.parent_path() / "Nullus.Managed.dll";
     if (typeName == "Nullus.GameScripts.GameScriptsExports, GameScripts"
-        && methodName == "GetApiTable" && std::filesystem::is_regular_file(portableAssembly))
+        && methodName == "GetApiTable" && NLS::Core::FilesystemQuery::IsRegularFile(portableAssembly).value)
     {
         // hostfxr resolves an assembly-qualified type through its dependency
         // manifest. GameScripts.<hash>.dll still declares GameScripts.dll,

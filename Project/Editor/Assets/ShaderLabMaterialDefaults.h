@@ -2,7 +2,7 @@
 
 #include <string>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 inline constexpr const char* kDefaultShaderLabMaterialShaderPath =
     "Assets/Engine/Shaders/ShaderLab/StandardPBR.shader";

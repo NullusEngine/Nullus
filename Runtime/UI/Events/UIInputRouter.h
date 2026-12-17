@@ -1,0 +1,89 @@
+#pragma once
+
+#include "UI/Core/UIElement.h"
+#include "UI/Events/InputEventQueue.h"
+#include "UI/UIDef.h"
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace NLS::UI
+{
+    class NLS_UI_API UIInputRouter final
+    {
+    public:
+        void SetRoot(UIElement* root);
+        [[nodiscard]] UIElement* GetRoot() const { return m_root; }
+        [[nodiscard]] UIElement* GetHoveredElement() const { return m_hovered.element; }
+        [[nodiscard]] UIElement* GetFocusedElement() const { return m_focused.element; }
+        [[nodiscard]] bool HasPointerCapture() const { return !m_pointerCapture.empty(); }
+        [[nodiscard]] bool HasPointerCapture(uint32_t pointerId) const { return m_pointerCapture.contains(pointerId); }
+        [[nodiscard]] bool HasPointerDown() const { return !m_pointerDownTargets.empty(); }
+        [[nodiscard]] bool HasPointerDown(uint32_t pointerId) const { return m_pointerDownTargets.contains(pointerId); }
+
+        UIElement* HitTest(NLS::Maths::Vector2 position) const;
+        bool DispatchPointer(
+            UIEventType type,
+            NLS::Maths::Vector2 position,
+            uint32_t pointerId = 0u,
+            NLS::Maths::Vector2 delta = {},
+            uint64_t timestamp = 0u,
+            uint32_t modifiers = 0u,
+            UIInputDevice device = UIInputDevice::Unknown,
+            uint32_t viewportId = 0u);
+        bool Dispatch(const UIInputEvent& event);
+        bool DispatchScroll(NLS::Maths::Vector2 position, float wheel, uint64_t timestamp = 0u);
+        bool DispatchKey(UIEventType type, uint32_t keyCode, uint32_t modifiers = 0u, uint64_t timestamp = 0u);
+        // The host installs this to map the hovered element's style cursor to a
+        // platform cursor. The router only decides the value; it never touches a window.
+        using CursorChangedCallback = std::function<void(UICursor)>;
+        void SetCursorChangedCallback(CursorChangedCallback callback);
+        [[nodiscard]] UICursor GetHoveredCursor() const { return m_hoveredCursor; }
+        bool DispatchTextInput(std::string text, uint64_t timestamp = 0u);
+        bool Navigate(UIFocusDirection direction, uint64_t timestamp = 0u);
+
+        void CapturePointer(uint32_t pointerId, UIElement& element);
+        void ReleasePointer(uint32_t pointerId);
+        void Focus(UIElement* element);
+        void ClearFocus() { Focus(nullptr); }
+        void CancelInput(bool clearFocus = true);
+        void Clear();
+
+    private:
+        bool DispatchPointerEvent(const UIInputEvent& input);
+        bool DispatchToTarget(UIEvent& event, UIElement* target);
+        std::vector<UIElement*> BuildPath(UIElement* target) const;
+        void CollectFocusable(UIElement& element, std::vector<UIElement*>& output) const;
+        void UpdateHoveredCursor();
+
+        /// @brief Keeps a lookup key while reconciliation may destroy the current instance.
+        struct InputTarget
+        {
+            UIElement* element = nullptr;
+            uint64_t identity = 0u;
+            UIElementType type{};
+            std::string name;
+
+            /// @brief Captures the target while it is still attached.
+            /// @param target Live element or null to clear the binding.
+            void Bind(UIElement* target);
+
+            /// @brief Resolves the target using only elements owned by the new tree.
+            /// @param root Current root or null when the tree was removed.
+            void Rebind(UIElement* root);
+        };
+
+        UIElement* m_root = nullptr;
+        InputTarget m_hovered;
+        InputTarget m_focused;
+        std::unordered_map<uint32_t, InputTarget> m_pointerCapture;
+        std::unordered_map<uint32_t, InputTarget> m_pointerDownTargets;
+        bool m_dropdownOpen = false;
+        int32_t m_dropdownHoveredRow = -1;
+        UICursor m_hoveredCursor = UICursor::Default;
+        CursorChangedCallback m_cursorChangedCallback;
+    };
+}

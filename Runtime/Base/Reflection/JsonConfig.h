@@ -132,6 +132,14 @@ namespace NLS
             return m_value.is_string() ? m_value.get<std::string>() : std::string {};
         }
 
+        // Element count of an array or object, zero for anything else. Consumer
+        // code used to reach for array_items() and call size() on it, which
+        // yields the raw nlohmann container rather than a Json view.
+        std::size_t size() const
+        {
+            return (m_value.is_array() || m_value.is_object()) ? m_value.size() : 0u;
+        }
+
         const array& array_items() const
         {
             static const array empty;

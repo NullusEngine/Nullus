@@ -10,7 +10,7 @@
 #include <map>
 #include <unordered_map>
 
-namespace NLS::Render::Resources::Parsers
+namespace NLS::Render
 {
 using namespace Animation;
 namespace
@@ -84,7 +84,7 @@ std::shared_ptr<Model> BuildAssimpAnimation(const aiScene& scene,const std::vect
                 SkeletalMesh geometry;geometry.id="parser/mesh/"+std::to_string(meshIndex)+"/node/"+std::to_string(nodeIndex);geometry.name=mesh->mName.C_Str();geometry.skin=binding.id;geometry.material=mesh->mMaterialIndex;geometry.indices=source->indices;
                 bool truncated=false;for(size_t i=0;i<source->vertices.size();++i)
                 {
-                    const auto& input=source->vertices[i];Vertex output;
+                    const auto& input=source->vertices[i];Animation::Vertex output;
                     for(size_t k=0;k<3;++k){output.position[k]=input.position[k]*float(coordinateScale);output.normals[k]=input.normals[k];output.tangent[k]=input.tangent[k];output.bitangent[k]=input.bitangent[k];}
                     std::copy_n(input.texCoords,2,output.texCoords);bool clipped=false;
                     if(!PackInfluences(weights[i],mesh->mNumBones,output.influence,clipped,error))throw std::runtime_error(error);

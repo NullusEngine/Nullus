@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <limits>
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 HLODCompatibilityFlags operator|(const HLODCompatibilityFlags lhs, const HLODCompatibilityFlags rhs)
 {

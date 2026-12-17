@@ -15,9 +15,9 @@ using std::vector;
 
 using namespace NLS::Maths;
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
-CLASS(NLS_ENGINE_API TransformComponent, Scriptable, DisallowMultipleComponent) : public Component
+CLASS(NLS_ENGINE_API TransformComponent, Scriptable, Tag("DisallowMultipleComponent"), Icon("editor.icon.toolbar.move")) : public Component
 {
 public:
     GENERATED_BODY()
@@ -123,6 +123,15 @@ public:
     const Maths::Vector3& GetLocalScale() const;
 
     /**
+     * Whether the inspector keeps this transform's three scale axes proportional. The flag is
+     * editor state that belongs to the transform, so it persists with the object; the engine
+     * itself never enforces it, because a script that writes localScale directly is asking for
+     * the exact value it wrote.
+     */
+    bool GetConstrainProportionsScale() const { return constrainProportionsScale; }
+    void SetConstrainProportionsScale(bool value) { constrainProportionsScale = value; }
+
+    /**
      * Return the position in world space
      */
     const Maths::Vector3& GetWorldPosition() const;
@@ -196,6 +205,11 @@ private:
     mutable Maths::Quaternion localRotation;
     PROPERTY(DisplayName("Local Scale"), Getter(GetLocalScale), Setter(SetLocalScale))
     mutable Maths::Vector3 localScale{1.0f, 1.0f, 1.0f};
+    // Editor state, but stored on the object so it survives a domain reload and a Prefab
+    // round trip. Hidden from the Inspector: the row that edits it is the scale chain toggle.
+    PROPERTY(DisplayName("Constrain Proportions Scale"), Getter(GetConstrainProportionsScale),
+        Setter(SetConstrainProportionsScale), Tag("HideInInspector"))
+    bool constrainProportionsScale = false;
     uint64_t m_renderRevision = 1u;
 };
-} // namespace NLS::Engine::Components
+} // namespace NLS::Engine

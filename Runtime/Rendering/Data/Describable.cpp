@@ -1,6 +1,7 @@
 #include "Rendering/Data/Describable.h"
 
-void NLS::Render::Data::Describable::ClearDescriptors()
+void NLS::Render::Describable::ClearDescriptors()
 {
-	m_descriptors.clear();
+    m_primary.reset();
+    m_additional.reset();
 }

@@ -14,6 +14,7 @@ struct ResourceDependency
 {
     std::string guid;
     std::string hashOrVersion;
+    std::string subAssetKey; // Empty retains the original GUID-only lookup.
     bool operator==(const ResourceDependency&) const = default;
 };
 
@@ -25,6 +26,7 @@ public:
         std::vector<ResourceDependency>& dependencies) : m_entities(entities), m_dependencies(dependencies) {}
     std::string EntityId(Entity entity) const;
     std::string Resource(std::string guid, std::string hashOrVersion = {}) const;
+    std::string Resource(std::string guid, std::string hashOrVersion, std::string subAssetKey) const;
 private:
     const std::unordered_map<Entity, std::string, EntityHash>& m_entities;
     std::vector<ResourceDependency>& m_dependencies;
@@ -36,9 +38,31 @@ public:
         std::span<const ResourceDependency> dependencies) : m_entities(entities), m_dependencies(dependencies) {}
     Entity Resolve(std::string_view localId) const;
     std::string Resource(std::string_view guid) const;
+    std::string Resource(std::string_view guid, std::string_view subAssetKey) const;
 private:
     const std::unordered_map<std::string, Entity>& m_entities;
     std::span<const ResourceDependency> m_dependencies;
+};
+
+// Runtime value copies reuse the field codec with checked value identifiers.
+// The override applies only to the exact context supplied here. Archive/nested
+// contexts keep their own mappings, and the existing context ABI is unchanged.
+class NLS_ECS_API ComponentReferenceScope final
+{
+public:
+    using EncodeEntity = std::function<std::string(Entity)>;
+    using DecodeEntity = std::function<Entity(std::string_view)>;
+    using ResolveResource = std::function<bool(std::string_view, std::string_view)>;
+    ComponentReferenceScope(const EntityWriteContext& context, EncodeEntity encode);
+    ComponentReferenceScope(const EntityReadContext& context, DecodeEntity decode, ResolveResource resource = {});
+    ~ComponentReferenceScope();
+    ComponentReferenceScope(const ComponentReferenceScope&) = delete;
+    ComponentReferenceScope& operator=(const ComponentReferenceScope&) = delete;
+private:
+    friend class EntityWriteContext;
+    friend class EntityReadContext;
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
 };
 
 struct ComponentCodec

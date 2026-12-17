@@ -18,6 +18,9 @@ namespace NLS::meta
     };
 
     using ReflectionRegisterFunction = void(*)(ReflectionDatabase &db, ReflectionRegistrationPhase phase);
+    // Modules that own value types this database cannot name declare their
+    // TypeKind here, after registration has created every TypeID.
+    using ReflectionKindDeclarationFunction = void(*)(ReflectionDatabase &db);
 
     struct ReflectionModuleDescriptor
     {
@@ -34,6 +37,7 @@ namespace NLS::meta
         static void Add(TypeKey moduleKey, const char* moduleName, ReflectionRegisterFunction function);
         static void Add(TypeKey moduleKey, const char* moduleName, ReflectionRegisterFunction function,
             TypeKey registrationKey);
+        static void AddKindDeclarations(ReflectionKindDeclarationFunction function);
         static void RegisterAll(ReflectionDatabase &db);
         static void Unload(TypeKey moduleKey);
         static bool TryUnload(TypeKey moduleKey);

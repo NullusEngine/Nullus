@@ -6,7 +6,7 @@
 #include "Math/Matrix4.h"
 #include "Rendering/DistanceField/DistanceFieldTypes.h"
 
-namespace NLS::Render::DistanceField
+namespace NLS::Render
 {
     struct DistanceFieldObjectInput
     {
@@ -68,7 +68,13 @@ namespace NLS::Render::DistanceField
             Maths::Vector3 camera,bool forceRebuild = false);
         void Invalidate() { m_revision=0; }
         [[nodiscard]] uint64_t Revision() const { return m_revision; }
+#if defined(NLS_ENABLE_TEST_HOOKS)
+        uint64_t GetLastPageInspectionCountForTesting() const { return m_lastPageInspectionCount; }
+#endif
     private:
         uint64_t m_revision = 0;
+#if defined(NLS_ENABLE_TEST_HOOKS)
+        uint64_t m_lastPageInspectionCount = 0u;
+#endif
     };
 }

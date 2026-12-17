@@ -6,8 +6,11 @@
 #include <condition_variable>
 #include <functional>
 #include <memory>
+#include <memory_resource>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -17,7 +20,7 @@
 #include "Rendering/RHI/Core/RHISwapchain.h"
 #include "Rendering/RHI/Core/RHISync.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     /**
      * Stage of one deferred RHI command list as it travels the pipeline.
@@ -158,12 +161,12 @@ namespace NLS::Render::Context
     struct NLS_RENDER_API RhiTranslatedBatch
     {
         uint64_t sequence = 0u;
-        RHI::QueueType queueType = RHI::QueueType::Graphics;
+        QueueType queueType = QueueType::Graphics;
         std::string debugName;
-        std::shared_ptr<RHI::RHICommandBuffer> commandBuffer;
-        std::shared_ptr<RHI::RHIFence> signalFence;
-        std::vector<std::shared_ptr<RHI::RHISemaphore>> waitSemaphores;
-        std::vector<std::shared_ptr<RHI::RHISemaphore>> signalSemaphores;
+        std::shared_ptr<RHICommandBuffer> commandBuffer;
+        std::shared_ptr<RHIFence> signalFence;
+        std::vector<std::shared_ptr<RHISemaphore>> waitSemaphores;
+        std::vector<std::shared_ptr<RHISemaphore>> signalSemaphores;
         bool present = false;
         bool offscreenOnly = false;
         uint64_t commandCount = 0u;
@@ -184,13 +187,37 @@ namespace NLS::Render::Context
         : public std::enable_shared_from_this<RhiCommandList>
     {
     public:
-        using RecordFunction = std::function<void(RHI::RHICommandBuffer&)>;
+        using RecordFunction = std::function<void(RHICommandBuffer&)>;
+
+        RhiCommandList();
+        ~RhiCommandList();
+        RhiCommandList(const RhiCommandList&) = delete;
+        RhiCommandList& operator=(const RhiCommandList&) = delete;
+
+        // Each payload is placed in list-owned blocks. Its captured resources
+        // remain alive until the immutable list is released by its GPU owner.
+        template <typename Body>
+        bool RecordOwned(std::string_view debugName, Body&& body)
+        {
+            if (!IsRecording()) return false;
+            using Payload = std::decay_t<Body>;
+            void* storage = m_commandArena.allocate(sizeof(Payload), alignof(Payload));
+            auto* payload = std::construct_at(static_cast<Payload*>(storage), std::forward<Body>(body));
+            RecordedCommand command;
+            command.payload = payload;
+            command.execute = [](void* data, RHICommandBuffer& buffer)
+            { (*static_cast<Payload*>(data))(buffer); };
+            command.destroy = [](void* data) noexcept { std::destroy_at(static_cast<Payload*>(data)); };
+            AppendOwnedCommand(debugName, std::move(command));
+            NotifyCommandRecorded(debugName);
+            return true;
+        }
 
         void SetDebugName(std::string debugName);
-        void SetQueueType(RHI::QueueType queueType);
-        void SetSignalFence(std::shared_ptr<RHI::RHIFence> fence);
-        void AddWaitSemaphore(std::shared_ptr<RHI::RHISemaphore> semaphore);
-        void AddSignalSemaphore(std::shared_ptr<RHI::RHISemaphore> semaphore);
+        void SetQueueType(QueueType queueType);
+        void SetSignalFence(std::shared_ptr<RHIFence> fence);
+        void AddWaitSemaphore(std::shared_ptr<RHISemaphore> semaphore);
+        void AddSignalSemaphore(std::shared_ptr<RHISemaphore> semaphore);
         void RequestPresent(bool present);
         void MarkOffscreenOnly(bool offscreenOnly);
 
@@ -211,29 +238,30 @@ namespace NLS::Render::Context
 #endif
 
         /** Convenience: records a resource-transition command. */
-        bool RecordBarrier(RHI::RHIBarrierDesc barrier, std::string debugName = {});
+        bool RecordBarrier(RHIBarrierDesc barrier, std::string debugName = {});
 
         void Close();
 
         [[nodiscard]] bool IsRecording() const noexcept { return m_state == State::Recording; }
         [[nodiscard]] bool IsClosed() const noexcept { return m_state == State::Closed; }
         [[nodiscard]] bool IsSubmitted() const noexcept { return m_state == State::Submitted; }
-        [[nodiscard]] size_t GetCommandCount() const noexcept { return m_commands.size(); }
+        [[nodiscard]] size_t GetCommandCount() const noexcept
+        { return m_commands.size(); }
         [[nodiscard]] const std::string& GetDebugName() const noexcept { return m_debugName; }
-        [[nodiscard]] RHI::QueueType GetQueueType() const noexcept { return m_queueType; }
+        [[nodiscard]] QueueType GetQueueType() const noexcept { return m_queueType; }
         [[nodiscard]] uint64_t GetSequence() const noexcept { return m_sequence; }
         [[nodiscard]] bool RequestsPresent() const noexcept { return m_present; }
         [[nodiscard]] bool IsOffscreenOnly() const noexcept { return m_offscreenOnly; }
-        [[nodiscard]] const std::shared_ptr<RHI::RHIFence>& GetSignalFence() const noexcept
+        [[nodiscard]] const std::shared_ptr<RHIFence>& GetSignalFence() const noexcept
         {
             return m_signalFence;
         }
-        [[nodiscard]] const std::vector<std::shared_ptr<RHI::RHISemaphore>>& GetWaitSemaphores()
+        [[nodiscard]] const std::vector<std::shared_ptr<RHISemaphore>>& GetWaitSemaphores()
             const noexcept
         {
             return m_waitSemaphores;
         }
-        [[nodiscard]] const std::vector<std::shared_ptr<RHI::RHISemaphore>>& GetSignalSemaphores()
+        [[nodiscard]] const std::vector<std::shared_ptr<RHISemaphore>>& GetSignalSemaphores()
             const noexcept
         {
             return m_signalSemaphores;
@@ -258,12 +286,12 @@ namespace NLS::Render::Context
 
         // Executor-facing: replays the recorded bodies into a real command buffer.
         [[nodiscard]] bool Translate(
-            RHI::RHICommandBuffer& commandBuffer,
+            RHICommandBuffer& commandBuffer,
             std::string* diagnostic = nullptr) const;
         [[nodiscard]] bool TranslateNative(
-            RHI::RHICommandBuffer& commandBuffer,
+            RHICommandBuffer& commandBuffer,
             std::string* diagnostic = nullptr) const;
-        void CommitResourceStates(RHI::RHICommandBuffer& commandBuffer) const;
+        void CommitResourceStates(RHICommandBuffer& commandBuffer) const;
 
     private:
         enum class State : uint8_t
@@ -275,20 +303,45 @@ namespace NLS::Render::Context
 
         struct RecordedCommand final
         {
-            std::string debugName;
-            RecordFunction body;
+            std::string_view debugName;
+            void* payload = nullptr;
+            void (*execute)(void*, RHICommandBuffer&) = nullptr;
+            void (*destroy)(void*) noexcept = nullptr;
+            RecordedCommand() = default;
+            RecordedCommand(const RecordedCommand&) = delete;
+            RecordedCommand& operator=(const RecordedCommand&) = delete;
+            RecordedCommand(RecordedCommand&& other) noexcept
+                : debugName(other.debugName), payload(std::exchange(other.payload, nullptr)),
+                  execute(other.execute), destroy(other.destroy) {}
+            RecordedCommand& operator=(RecordedCommand&& other) noexcept
+            {
+                if (this != &other)
+                {
+                    if (payload != nullptr) destroy(payload);
+                    debugName = other.debugName;
+                    payload = std::exchange(other.payload, nullptr);
+                    execute = other.execute; destroy = other.destroy;
+                }
+                return *this;
+            }
+            ~RecordedCommand() { if (payload != nullptr) destroy(payload); }
         };
+        void AppendOwnedCommand(std::string_view debugName, RecordedCommand command);
+        void NotifyCommandRecorded(std::string_view debugName);
 
         // The executor owns sequence assignment and the submit transition.
         friend class RhiCommandListExecutor;
 
         std::string m_debugName;
-        RHI::QueueType m_queueType = RHI::QueueType::Graphics;
+        QueueType m_queueType = QueueType::Graphics;
+        // Declared before the commands so every captured object is destroyed
+        // before its arena storage is freed, including a discarded/failed list.
+        std::pmr::monotonic_buffer_resource m_commandArena;
         std::vector<RecordedCommand> m_commands;
-        std::vector<RHI::RHIBarrierDesc> m_resourceStateTransitions;
-        std::shared_ptr<RHI::RHIFence> m_signalFence;
-        std::vector<std::shared_ptr<RHI::RHISemaphore>> m_waitSemaphores;
-        std::vector<std::shared_ptr<RHI::RHISemaphore>> m_signalSemaphores;
+        std::vector<RHIBarrierDesc> m_resourceStateTransitions;
+        std::shared_ptr<RHIFence> m_signalFence;
+        std::vector<std::shared_ptr<RHISemaphore>> m_waitSemaphores;
+        std::vector<std::shared_ptr<RHISemaphore>> m_signalSemaphores;
         bool m_present = false;
         bool m_offscreenOnly = false;
         uint64_t m_sequence = 0u;

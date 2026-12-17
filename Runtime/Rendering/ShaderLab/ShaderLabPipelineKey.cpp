@@ -1,6 +1,6 @@
 #include "Rendering/ShaderLab/ShaderLabPipelineKey.h"
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     uint64_t ShaderLabGraphicsPipelineKey::Hash() const
     {

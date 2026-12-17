@@ -5,7 +5,7 @@
 
 #include "Rendering/RHI/Core/RHIResource.h"
 
-namespace NLS::Render::Buffers
+namespace NLS::Render
 {
 /**
  * Backend-neutral index-buffer wrapper over the formal RHI surface.
@@ -21,7 +21,7 @@ public:
     IndexBuffer(
         unsigned int* p_data,
         size_t p_elements,
-        RHI::MemoryUsage memoryUsage = RHI::MemoryUsage::GPUOnly);
+        MemoryUsage memoryUsage = MemoryUsage::GPUOnly);
 
     /**
      * Create the index buffer from a vector.
@@ -29,17 +29,17 @@ public:
      */
     explicit IndexBuffer(
         std::vector<uint32_t>& p_data,
-        RHI::MemoryUsage memoryUsage = RHI::MemoryUsage::GPUOnly);
+        MemoryUsage memoryUsage = MemoryUsage::GPUOnly);
 
     /**
      * Destructor
      */
     ~IndexBuffer();
 
-    const std::shared_ptr<RHI::RHIBuffer>& GetBufferHandle() const { return m_explicitBuffer; }
-    const std::shared_ptr<RHI::RHIBuffer>& GetExplicitRHIBufferHandle() const { return GetBufferHandle(); }
+    const std::shared_ptr<RHIBuffer>& GetBufferHandle() const { return m_explicitBuffer; }
+    const std::shared_ptr<RHIBuffer>& GetExplicitRHIBufferHandle() const { return GetBufferHandle(); }
 
 private:
-    std::shared_ptr<RHI::RHIBuffer> m_explicitBuffer;
+    std::shared_ptr<RHIBuffer> m_explicitBuffer;
 };
-} // namespace NLS::Render::Buffers
+} // namespace NLS::Render

@@ -157,38 +157,26 @@ internal static partial class MetaParserTool
     private static string BuildEditorExtensionRegistrationFunctionName(string sanitizedTargetName)
         => $"RegisterEditorExtensions_{sanitizedTargetName}";
 
-    private static List<GeneratedEditorExtensionDescriptorTemplateModel> BuildEditorExtensionDescriptors(
-        PrecompileParams config,
-        ReflectionTypeCatalog reflectionTypeCatalog)
+    private static IEnumerable<(string Header, EditorExtensionInvocation Invocation)> ReadEditorExtensions(PrecompileParams config)
     {
-        var declarations = new List<GeneratedEditorExtensionDescriptorTemplateModel>();
-        var usedFactoryNames = new HashSet<string>(StringComparer.Ordinal);
-
         foreach (var headerPath in config.Headers
                      .Where(static path => !string.IsNullOrWhiteSpace(path))
                      .Select(Path.GetFullPath)
-                     .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal))
+                     .Distinct(PathComparer))
         {
             if (!File.Exists(headerPath))
                 continue;
 
-            var text = StripCommentsAndDisabledPreprocessorBlocks(File.ReadAllText(headerPath));
+            var source = File.ReadAllText(headerPath);
+            if (!source.Contains("NLS_EDITOR_CUSTOM_EDITOR", StringComparison.Ordinal))
+                continue;
+            var text = StripCommentsAndDisabledPreprocessorBlocks(source);
             foreach (var invocation in EnumerateEditorExtensionInvocations(text, "NLS_EDITOR_CUSTOM_EDITOR"))
             {
                 if (invocation.Arguments.Count != 2)
                     throw new InvalidOperationException(
                         $"NLS_EDITOR_CUSTOM_EDITOR in '{headerPath}' requires target and editor type arguments.");
-                declarations.Add(CreateEditorExtensionDescriptor(
-                    config.RootDir,
-                    headerPath,
-                    reflectionTypeCatalog,
-                    invocation.Arguments[0],
-                    invocation.Arguments[1],
-                    false,
-                    false,
-                    false,
-                    0,
-                    usedFactoryNames));
+                yield return (headerPath, invocation);
             }
 
             foreach (var invocation in EnumerateEditorExtensionInvocations(text, "NLS_EDITOR_CUSTOM_EDITOR_WITH_OPTIONS"))
@@ -196,18 +184,32 @@ internal static partial class MetaParserTool
                 if (invocation.Arguments.Count != 6)
                     throw new InvalidOperationException(
                         $"NLS_EDITOR_CUSTOM_EDITOR_WITH_OPTIONS in '{headerPath}' requires six arguments.");
-                declarations.Add(CreateEditorExtensionDescriptor(
-                    config.RootDir,
-                    headerPath,
-                    reflectionTypeCatalog,
-                    invocation.Arguments[0],
-                    invocation.Arguments[1],
-                    ParseEditorExtensionBoolean(invocation.Arguments[2], headerPath),
-                    ParseEditorExtensionBoolean(invocation.Arguments[3], headerPath),
-                    ParseEditorExtensionBoolean(invocation.Arguments[4], headerPath),
-                    ParseEditorExtensionPriority(invocation.Arguments[5], headerPath),
-                    usedFactoryNames));
+                yield return (headerPath, invocation);
             }
+        }
+    }
+
+    private static List<GeneratedEditorExtensionDescriptorTemplateModel> BuildEditorExtensionDescriptors(
+        PrecompileParams config,
+        ReflectionTypeCatalog reflectionTypeCatalog)
+    {
+        var declarations = new List<GeneratedEditorExtensionDescriptorTemplateModel>();
+        var usedFactoryNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (headerPath, invocation) in ReadEditorExtensions(config))
+        {
+            var args = invocation.Arguments;
+            var hasOptions = args.Count == 6;
+            declarations.Add(CreateEditorExtensionDescriptor(
+                config.RootDir,
+                headerPath,
+                reflectionTypeCatalog,
+                args[0],
+                args[1],
+                hasOptions && ParseEditorExtensionBoolean(args[2], headerPath),
+                hasOptions && ParseEditorExtensionBoolean(args[3], headerPath),
+                hasOptions && ParseEditorExtensionBoolean(args[4], headerPath),
+                hasOptions ? ParseEditorExtensionPriority(args[5], headerPath) : 0,
+                usedFactoryNames));
         }
 
         var registrationKeys = new HashSet<string>(StringComparer.Ordinal);
@@ -423,7 +425,12 @@ internal static partial class MetaParserTool
                     method.PointerExpression,
                     method.IsStatic,
                     method.IsPrivate,
-                    BuildPrivateMethodAccessorName(method.Name, index)))
+                    BuildPrivateMethodAccessorName(method.Name, index),
+                    (method.MethodMetas ?? [])
+                        .Select(static meta => new GeneratedTypeMetaTemplateModel(
+                            meta.PropertyTypeName,
+                            meta.InitializerArguments))
+                        .ToList()))
                 .ToList();
 
             var typeMetaModels = (type.TypeMetas ?? [])
@@ -444,7 +451,7 @@ internal static partial class MetaParserTool
                 type.IsEnum,
                 (type.EnumValues ?? []).Select(static value => value.Name).ToList(),
                 BuildReflectedBaseTypeNames(type, reflectionTypeCatalog),
-                BuildPPtrFieldTypeRegistrations(type.Fields),
+                BuildObjectRefFieldTypeRegistrations(type.Fields),
                 typeMetaModels,
                 fieldModels,
                 methodModels));
@@ -550,7 +557,7 @@ internal static partial class MetaParserTool
             return false;
 
         var visited = new HashSet<string>(StringComparer.Ordinal);
-        return InheritsFromEngineObject(type.QualifiedName, reflectionTypeCatalog.ReflectedDirectBaseTypeNames, visited);
+        return type.IsEngineObject || InheritsFromEngineObject(type.QualifiedName, reflectionTypeCatalog.ReflectedDirectBaseTypeNames, visited);
     }
 
     private static bool InheritsFromEngineObject(
@@ -584,34 +591,34 @@ internal static partial class MetaParserTool
         var normalizedTypeName = NormalizePropertyTypeName(fieldTypeName);
         if (TryGetArrayElementType(normalizedTypeName, out var arrayElementTypeName))
         {
-            if (TryGetPPtrElementType(arrayElementTypeName, out var arrayPPtrElementTypeName))
-                return $"db.ResolveRegisteredPPtrArrayFieldType(moduleKey, \"{arrayPPtrElementTypeName}\", reportMissingType)";
+            if (TryGetObjectRefElementType(arrayElementTypeName, out var arrayObjectRefElementTypeName))
+                return $"db.ResolveRegisteredObjectRefArrayFieldType(moduleKey, \"{arrayObjectRefElementTypeName}\", reportMissingType)";
 
             return $"db.ResolveRegisteredArrayFieldType(moduleKey, \"{arrayElementTypeName}\", reportMissingType)";
         }
 
-        if (TryGetPPtrElementType(normalizedTypeName, out var pptrElementTypeName))
-            return $"db.ResolveRegisteredPPtrFieldType(moduleKey, \"{pptrElementTypeName}\", reportMissingType)";
+        if (TryGetObjectRefElementType(normalizedTypeName, out var objectRefElementTypeName))
+            return $"db.ResolveRegisteredObjectRefFieldType(moduleKey, \"{objectRefElementTypeName}\", reportMissingType)";
 
         return $"db.ResolveRegisteredType(moduleKey, \"{normalizedTypeName}\", reportMissingType)";
     }
 
-    private static List<string> BuildPPtrFieldTypeRegistrations(IEnumerable<ReflectFieldInfo> fields)
+    private static List<string> BuildObjectRefFieldTypeRegistrations(IEnumerable<ReflectFieldInfo> fields)
     {
         return fields
-            .Select(static field => ResolvePPtrRegistrationType(field.TypeName))
-            .Where(static pptrTypeName => !string.IsNullOrEmpty(pptrTypeName))
+            .Select(static field => ResolveObjectRefRegistrationType(field.TypeName))
+            .Where(static objectRefTypeName => !string.IsNullOrEmpty(objectRefTypeName))
             .Distinct(StringComparer.Ordinal)
             .ToList();
     }
 
-    private static string ResolvePPtrRegistrationType(string fieldTypeName)
+    private static string ResolveObjectRefRegistrationType(string fieldTypeName)
     {
         var normalizedTypeName = NormalizePropertyTypeName(fieldTypeName);
         if (TryGetArrayElementType(normalizedTypeName, out var arrayElementTypeName))
             normalizedTypeName = arrayElementTypeName;
 
-        return TryGetPPtrElementType(normalizedTypeName, out _)
+        return TryGetObjectRefElementType(normalizedTypeName, out _)
             ? normalizedTypeName
             : string.Empty;
     }

@@ -3,9 +3,9 @@
 #include "Inspector/InspectorTypes.h"
 #include <map>
 
-namespace NLS::Editor::Undo { class EditorUndoService; }
+namespace NLS::Editor { class EditorUndoService; }
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 // Inspector controls and asset workbenches share one draft and Undo timeline.
 // No live resource or Inspector selection pointer is retained by edit commands.
@@ -18,7 +18,7 @@ struct ImporterEditingState
 };
 
 ImporterEditingState ReadImporterEditingState(const InspectorTargetHandle& target);
-bool EditImporterSettings(Undo::EditorUndoService& undo, const InspectorTargetHandle& target,
+bool EditImporterSettings(EditorUndoService& undo, const InspectorTargetHandle& target,
     const std::map<std::string,std::string>& expected,
     std::map<std::string,std::string> replacement, std::string label,
     std::string mergeKey, std::string& error);

@@ -1,0 +1,86 @@
+{
+    "documentId": "ec76d8f1-297c-415b-9db0-82b0c5b541c1",
+    "format": "Nullus.ObjectGraph.Prefab",
+    "objects": [
+        {
+            "debugName": "NLS::Engine::TransformComponent",
+            "fileID": 3479878317067900468,
+            "id": "0c495aff-ad42-447f-9c34-c0b390ec3749",
+            "properties": {
+                "constrainProportionsScale": false,
+                "enabled": true,
+                "localPosition": {
+                    "x": 0.0,
+                    "y": 0.0,
+                    "z": 0.0
+                },
+                "localRotation": {
+                    "w": 1.0,
+                    "x": 0.0,
+                    "y": 0.0,
+                    "z": 0.0
+                },
+                "localScale": {
+                    "x": 1.0,
+                    "y": 1.0,
+                    "z": 1.0
+                }
+            },
+            "state": "Alive",
+            "type": "NLS::Engine::TransformComponent"
+        },
+        {
+            "debugName": "Lamp",
+            "debugPath": "/Lamp",
+            "fileID": 901375963291918772,
+            "id": "31cbedb2-f20b-4d89-8522-11f642eecceb",
+            "properties": {
+                "active": true,
+                "children": [],
+                "components": [
+                    {
+                        "$owned": "0c495aff-ad42-447f-9c34-c0b390ec3749"
+                    },
+                    {
+                        "$owned": "b0e761a7-e2f2-4e90-9d3f-1e3153ed91b6"
+                    }
+                ],
+                "iconId": "",
+                "layer": 0,
+                "name": "Lamp",
+                "parent": null,
+                "staticEditorFlags": 0,
+                "tag": "Prop"
+            },
+            "state": "Alive",
+            "type": "NLS::Engine::GameObject"
+        },
+        {
+            "debugName": "NLS::Engine::LightComponent",
+            "fileID": 776880321456803538,
+            "id": "b0e761a7-e2f2-4e90-9d3f-1e3153ed91b6",
+            "properties": {
+                "color": {
+                    "x": 1.0,
+                    "y": 1.0,
+                    "z": 1.0
+                },
+                "cutoff": 12.0,
+                "enabled": true,
+                "intensity": 2.0,
+                "lightType": "POINT",
+                "outerCutoff": 15.0,
+                "range": 10.0,
+                "size": {
+                    "x": 1.0,
+                    "y": 1.0,
+                    "z": 1.0
+                }
+            },
+            "state": "Alive",
+            "type": "NLS::Engine::LightComponent"
+        }
+    ],
+    "root": "31cbedb2-f20b-4d89-8522-11f642eecceb",
+    "version": 2
+}

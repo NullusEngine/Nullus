@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
 #if defined(_WIN32)
     D3D12_FILTER ToD3D12Filter(
@@ -54,18 +54,18 @@ namespace NLS::Render::RHI::DX12
         }
     }
 
-    D3D12_COMPARISON_FUNC ToD3D12ComparisonFunc(NLS::Render::Settings::EComparaisonAlgorithm algorithm)
+    D3D12_COMPARISON_FUNC ToD3D12ComparisonFunc(NLS::Render::EComparaisonAlgorithm algorithm)
     {
         switch (algorithm)
         {
-        case NLS::Render::Settings::EComparaisonAlgorithm::NEVER: return D3D12_COMPARISON_FUNC_NEVER;
-        case NLS::Render::Settings::EComparaisonAlgorithm::LESS: return D3D12_COMPARISON_FUNC_LESS;
-        case NLS::Render::Settings::EComparaisonAlgorithm::EQUAL: return D3D12_COMPARISON_FUNC_EQUAL;
-        case NLS::Render::Settings::EComparaisonAlgorithm::LESS_EQUAL: return D3D12_COMPARISON_FUNC_LESS_EQUAL;
-        case NLS::Render::Settings::EComparaisonAlgorithm::GREATER: return D3D12_COMPARISON_FUNC_GREATER;
-        case NLS::Render::Settings::EComparaisonAlgorithm::NOTEQUAL: return D3D12_COMPARISON_FUNC_NOT_EQUAL;
-        case NLS::Render::Settings::EComparaisonAlgorithm::GREATER_EQUAL: return D3D12_COMPARISON_FUNC_GREATER_EQUAL;
-        case NLS::Render::Settings::EComparaisonAlgorithm::ALWAYS:
+        case NLS::Render::EComparaisonAlgorithm::NEVER: return D3D12_COMPARISON_FUNC_NEVER;
+        case NLS::Render::EComparaisonAlgorithm::LESS: return D3D12_COMPARISON_FUNC_LESS;
+        case NLS::Render::EComparaisonAlgorithm::EQUAL: return D3D12_COMPARISON_FUNC_EQUAL;
+        case NLS::Render::EComparaisonAlgorithm::LESS_EQUAL: return D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        case NLS::Render::EComparaisonAlgorithm::GREATER: return D3D12_COMPARISON_FUNC_GREATER;
+        case NLS::Render::EComparaisonAlgorithm::NOTEQUAL: return D3D12_COMPARISON_FUNC_NOT_EQUAL;
+        case NLS::Render::EComparaisonAlgorithm::GREATER_EQUAL: return D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        case NLS::Render::EComparaisonAlgorithm::ALWAYS:
         default:
             return D3D12_COMPARISON_FUNC_ALWAYS;
         }

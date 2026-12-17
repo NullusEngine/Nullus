@@ -3,7 +3,7 @@
 #include "Rendering/RHI/Core/RHICommand.h"
 #include <optional>
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     class ResourceStateTracker;
     class DescriptorAllocator;
@@ -89,6 +89,18 @@ namespace NLS::Render::RHI
             const std::shared_ptr<RHIFence>& signalFence) = 0;
         virtual std::shared_ptr<RHITextureView> GetBackbufferView(uint32_t index) { return nullptr; } // Returns view for swapchain backbuffer
         virtual bool Resize(uint32_t width, uint32_t height) = 0;
+
+        // Take exclusive ownership of the display mode, or give it back.
+        //
+        // A borderless fullscreen window is arranged by the window layer alone and never reaches
+        // here. This is the other thing: the swapchain resizes the display target to the requested
+        // mode and then asks the driver for exclusive ownership, which is why the refresh rate
+        // travels with the call rather than through Resize.
+        //
+        // Returns false when the request could not be honoured, so a caller can degrade to the
+        // borderless form instead of reporting a mode change that did not happen. The default
+        // refuses: a backend with no notion of owning the display must not look like it has one.
+        virtual bool SetExclusiveFullscreen(bool enabled, uint32_t /*refreshRateHz*/) { return !enabled; }
         virtual NativeHandle GetNativeSwapchainHandle() { return {}; } // For backend-specific access
     };
 
@@ -136,6 +148,8 @@ namespace NLS::Render::RHI
         std::vector<std::shared_ptr<RHICommandBuffer>> childCommandBuffers;
         size_t uploadBytesReserved = 0;
         std::shared_ptr<RHITextureView> swapchainBackbufferView; // View for swapchain backbuffer, used when outputBuffer is nullptr
+        // UI overlay colour target used when the snapshot needs a post-UI effect pass.
+        std::shared_ptr<RHITextureView> uiOverlayOffscreenView;
         std::shared_ptr<RHITexture> swapchainDepthStencilTexture;
         std::shared_ptr<RHITextureView> swapchainDepthStencilView;
         std::shared_ptr<RHITexture> sceneColorTexture;
@@ -145,5 +159,15 @@ namespace NLS::Render::RHI
         std::shared_ptr<RHIBindingSet> sceneOutputBindingSet;
         std::shared_ptr<RHITexture> explicitReadbackTexture;
         uint64_t explicitReadbackTextureGeneration = 0u;
+        // Auxiliary direct lists use the same frame-slot GPU retirement gate as
+        // the main and parallel lists. Slot 0 is extraction, 1 + work-unit index
+        // is its optional graphics queue release.
+        struct AuxiliaryCommandResources
+        {
+            std::shared_ptr<RHICommandPool> pool;
+            std::shared_ptr<RHICommandBuffer> buffer;
+        };
+        static constexpr size_t MaxRetainedCommandResourceSlots = 32u;
+        std::vector<AuxiliaryCommandResources> auxiliaryCommandResources;
     };
 }

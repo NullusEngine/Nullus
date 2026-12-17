@@ -62,6 +62,7 @@ internal static partial class MetaParserTool
             VerifyCachedSourceFiles(target.Parsed.Sources);
         GenerateTarget(target);
         inputs.Profile.Write();
+        WriteParseStageProfile();
         return 0;
     }
 
@@ -96,7 +97,9 @@ internal static partial class MetaParserTool
         var selectedHeaders = headers
             .Where(header => File.Exists(header) && ShouldParseHeader(header, MetaParserGeneratorRegistry.All))
             .ToList();
-        var parseHeaders = selectedHeaders.Concat(runtimeHeaders.Keys).Distinct(PathComparer).ToList();
+        var parseHeaders = string.IsNullOrWhiteSpace(config.RuntimeCatalog)
+            ? selectedHeaders.Concat(runtimeHeaders.Keys).Distinct(PathComparer).ToList()
+            : selectedHeaders;
         foreach (var header in selectedHeaders)
         {
             var headerText = File.ReadAllText(header);
@@ -112,14 +115,32 @@ internal static partial class MetaParserTool
     {
         var timer = Stopwatch.StartNew();
         var parsed = ParseHeaders(target.RootDir, target.ParseHeaders, target.Config, target.Execution, inputs);
-        var parsedHeaders = parsed.Types;
         var parseMilliseconds = timer.Elapsed.TotalMilliseconds;
-        var orderedTypes = MergeReflectTypes(target.SelectedHeaders.SelectMany(header => parsedHeaders[header]))
+        var orderedTypes = MergeReflectTypes(target.SelectedHeaders.SelectMany(header => parsed.Types[header]))
             .OrderBy(static type => type.HeaderPath, StringComparer.Ordinal)
             .ThenBy(static type => type.QualifiedName, StringComparer.Ordinal)
             .ToList();
 
-        var reflectionTypeCatalog = BuildReflectionTypeCatalog(target.RootDir, orderedTypes, target.RuntimeHeaders, parsedHeaders);
+        var reflectionTypeCatalog = BuildReflectionTypeCatalog(target.RootDir, orderedTypes, target.RuntimeHeaders, parsed.Types);
+        if (target.RuntimeHeaders.Keys.Any(header => !parsed.Types.ContainsKey(header)))
+        {
+            var extensions = ReadEditorExtensions(target.Config)
+                .SelectMany(entry => entry.Invocation.Arguments.Take(2))
+                .Select(name => QualifyRootNamespaceType(NormalizeTypeName(name).TrimStart(':')))
+                .Distinct(StringComparer.Ordinal).ToArray();
+            var pending = target.RuntimeHeaders.Keys.Where(header => !parsed.Types.ContainsKey(header)).ToHashSet(PathComparer);
+            while (pending.Count > 0)
+            {
+                var headers = RequiredCatalogHeaders(target, parsed, pending, orderedTypes, extensions, reflectionTypeCatalog);
+                if (headers.Count == 0)
+                    break;
+                pending.ExceptWith(headers);
+                var start = Stopwatch.GetTimestamp();
+                parsed = parsed.Append(ParseHeaders(target.RootDir, headers, target.Config, target.Execution, inputs));
+                parseMilliseconds += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                reflectionTypeCatalog = BuildReflectionTypeCatalog(target.RootDir, orderedTypes, target.RuntimeHeaders, parsed.Types);
+            }
+        }
         ValidateReflectTypes(orderedTypes, reflectionTypeCatalog);
         var catalogMilliseconds = timer.Elapsed.TotalMilliseconds - parseMilliseconds;
         return new ParsedTarget(target, parsed, orderedTypes, reflectionTypeCatalog, parseMilliseconds, catalogMilliseconds);
@@ -137,7 +158,7 @@ internal static partial class MetaParserTool
 
         var generationMilliseconds = timer.Elapsed.TotalMilliseconds;
         Console.WriteLine(FormattableString.Invariant(
-            $"[MetaParser] Mode={target.Plan.Execution.Mode}, Jobs={target.Plan.Execution.ResolveJobs(target.Plan.ParseHeaders.Count)}, UniqueHeaders={target.Plan.ParseHeaders.Count}, Scan={target.Plan.ScanMilliseconds:F0}ms, Parse={target.ParseMilliseconds:F0}ms, Catalog={target.CatalogMilliseconds:F0}ms, Generate={generationMilliseconds:F0}ms, Total={target.Plan.Timer.Elapsed.TotalMilliseconds:F0}ms"));
+            $"[MetaParser] Mode={target.Plan.Execution.Mode}, Jobs={target.Plan.Execution.ResolveJobs(target.Plan.ParseHeaders.Count)}, UniqueHeaders={target.Parsed.Types.Count}, Scan={target.Plan.ScanMilliseconds:F0}ms, Parse={target.ParseMilliseconds:F0}ms, Catalog={target.CatalogMilliseconds:F0}ms, Generate={generationMilliseconds:F0}ms, Total={target.Plan.Timer.Elapsed.TotalMilliseconds:F0}ms"));
         var parsed = target.Parsed;
         Console.WriteLine($"[MetaParser] CacheHits={parsed.Cache.Hits}, CacheMisses={parsed.Cache.Misses}, SharedCacheHits={parsed.Cache.SharedHits}, TotalParseJobs={parsed.Cache.TotalJobs}");
         Console.WriteLine($"[MetaParser] Target={config.TargetName}, Types={target.Types.Count}, Output={outputDir}");

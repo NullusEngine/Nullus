@@ -1,15 +1,18 @@
 #include "Rendering/Context/RenderScenePackageBuilder.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <iterator>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
 
-#include "Rendering/UI/UiDrawDataSnapshot.h"
+#include "UI/Rendering/UiDrawDataSnapshot.h"
+#include "Rendering/UI/RHIUiOverlayRenderer.h"
+#include "UI/Rendering/UIRenderCommandList.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     namespace
     {
@@ -26,6 +29,7 @@ namespace NLS::Render::Context
             case RenderPassCommandKind::Lighting: return "ThreadedLightingPass";
             case RenderPassCommandKind::Compute: return "ThreadedComputePass";
             case RenderPassCommandKind::UIOverlay: return kUIOverlayRenderPassDebugName;
+            case RenderPassCommandKind::UIEffect: return kUIEffectRenderPassDebugName;
             default: return "ThreadedUnknownPass";
             }
         }
@@ -102,9 +106,9 @@ namespace NLS::Render::Context
         {
             TextureResourceAccess access;
             access.mode = ResourceAccessMode::Write;
-            access.state = RHI::ResourceState::RenderTarget;
-            access.stages = RHI::PipelineStageMask::RenderTarget;
-            access.access = RHI::AccessMask::ColorAttachmentWrite;
+            access.state = ResourceState::RenderTarget;
+            access.stages = PipelineStageMask::RenderTarget;
+            access.access = AccessMask::ColorAttachmentWrite;
             access.subresourceRange = {};
             access.subresourceRange.mipLevelCount = 1u;
             access.subresourceRange.arrayLayerCount = 1u;
@@ -117,12 +121,12 @@ namespace NLS::Render::Context
             transition.subresourceRange = {};
             transition.subresourceRange.mipLevelCount = 1u;
             transition.subresourceRange.arrayLayerCount = 1u;
-            transition.before = RHI::ResourceState::RenderTarget;
-            transition.after = RHI::ResourceState::Present;
-            transition.sourceStages = RHI::PipelineStageMask::RenderTarget;
-            transition.destinationStages = RHI::PipelineStageMask::Present;
-            transition.sourceAccess = RHI::AccessMask::ColorAttachmentWrite;
-            transition.destinationAccess = RHI::AccessMask::Present;
+            transition.before = ResourceState::RenderTarget;
+            transition.after = ResourceState::Present;
+            transition.sourceStages = PipelineStageMask::RenderTarget;
+            transition.destinationStages = PipelineStageMask::Present;
+            transition.sourceAccess = AccessMask::ColorAttachmentWrite;
+            transition.destinationAccess = AccessMask::Present;
             return transition;
         }
 
@@ -134,9 +138,9 @@ namespace NLS::Render::Context
                 [](const TextureResourceAccess& access)
                 {
                     return access.mode == ResourceAccessMode::Write &&
-                        access.state == RHI::ResourceState::RenderTarget &&
-                        access.stages == RHI::PipelineStageMask::RenderTarget &&
-                        access.access == RHI::AccessMask::ColorAttachmentWrite;
+                        access.state == ResourceState::RenderTarget &&
+                        access.stages == PipelineStageMask::RenderTarget &&
+                        access.access == AccessMask::ColorAttachmentWrite;
                 });
 
             return accessIt != sourcePass.textureResourceAccesses.end()
@@ -145,7 +149,7 @@ namespace NLS::Render::Context
         }
     }
 
-    uint64_t CountVisibleUiDrawCommands(const UI::UiDrawDataSnapshot& snapshot)
+    uint64_t CountVisibleUiDrawCommands(const NLS::UI::UiDrawDataSnapshot& snapshot)
     {
         uint64_t drawCount = 0u;
         for (const auto& drawList : snapshot.drawLists)
@@ -153,7 +157,7 @@ namespace NLS::Render::Context
             for (const auto& command : drawList.commands)
             {
                 if (command.elementCount != 0u &&
-                    command.callbackKind != UI::UiDrawCallbackKind::Unsupported &&
+                    command.callbackKind != NLS::UI::UiDrawCallbackKind::Unsupported &&
                     !command.hasUnsupportedTextureId)
                 {
                     ++drawCount;
@@ -168,6 +172,7 @@ namespace NLS::Render::Context
         RenderScenePackage package;
         package.frameId = snapshot.frameId;
         package.targetsSwapchain = snapshot.targetsSwapchain;
+        package.targetSwapchain = snapshot.targetSwapchain;
         package.clearColorValue = snapshot.clearColor;
         package.clearColorBuffer = snapshot.clearColorBuffer;
         package.clearDepthBuffer = snapshot.clearDepthBuffer;
@@ -283,9 +288,22 @@ namespace NLS::Render::Context
         return BuildRenderScenePackageImpl(packet, scene, buildMode, std::move(scene.recordedDrawCommands));
     }
 
+    bool UiSnapshotRequiresOffscreenEffects(const NLS::UI::UiDrawDataSnapshot& snapshot)
+    {
+        const auto* stream = static_cast<const RHIUiCommandStreamSnapshot*>(snapshot.commandStream.get());
+        if (stream == nullptr)
+            return false;
+        for (const auto& command : stream->commands.GetCommands())
+        {
+            if (command.effect.type != NLS::UI::UIRenderEffectType::None)
+                return true;
+        }
+        return false;
+    }
+
     bool AttachUiOverlaySnapshotToRenderScenePackage(
         RenderScenePackage& package,
-        std::shared_ptr<const UI::UiDrawDataSnapshot> snapshot)
+        std::shared_ptr<const NLS::UI::UiDrawDataSnapshot> snapshot)
     {
         if (snapshot == nullptr || !snapshot->hasVisibleDraws)
             return false;
@@ -296,13 +314,14 @@ namespace NLS::Render::Context
         if (package.hasUIOverlayPass)
             return false;
 
+        const bool requiresEffects = UiSnapshotRequiresOffscreenEffects(*snapshot);
         const auto uiDrawCount = CountVisibleUiDrawCommands(*snapshot);
         if (uiDrawCount == 0u)
             return false;
 
         RenderPassCommandInput input;
         input.kind = RenderPassCommandKind::UIOverlay;
-        input.queueType = RHI::QueueType::Graphics;
+        input.queueType = QueueType::Graphics;
         input.queueDependencyPolicy = QueueDependencyPolicy::Previous;
         input.requiresDependencyVisibility = !package.passCommandInputs.empty();
         input.debugName = kUIOverlayRenderPassDebugName;
@@ -316,10 +335,11 @@ namespace NLS::Render::Context
         input.renderHeight = package.renderHeight;
         input.clearColor = false;
         input.clearDepth = false;
-        input.clearStencil = false;
+        // UI stencil masks need the depth-stencil attachment, but only the stencil plane is cleared or written.
+        input.clearStencil = true;
         input.usesColorAttachment = true;
-        input.usesDepthStencilAttachment = false;
-        input.writesDepthStencilAttachment = false;
+        input.usesDepthStencilAttachment = true;
+        input.writesDepthStencilAttachment = true;
         auto targetAccess=MakeSwapchainOverlayRenderTargetAccess();
         if (package.targetsSwapchain)
             input.exportedTextureVisibilityTransitions.push_back(MakeSwapchainOverlayPresentTransition());
@@ -392,6 +412,44 @@ namespace NLS::Render::Context
         package.parallelCommandWorkUnitCount = static_cast<uint64_t>(package.parallelCommandWorkUnits.size());
         package.containsParallelCommandWorkUnits = !package.parallelCommandWorkUnits.empty();
         package.parallelDrawCommandBatches = BuildParallelDrawCommandBatchMetadata(package.parallelCommandWorkUnits);
+
+        if (requiresEffects)
+        {
+            RenderPassCommandInput effectInput;
+            effectInput.kind = RenderPassCommandKind::UIEffect;
+            effectInput.queueType = QueueType::Graphics;
+            effectInput.queueDependencyPolicy = QueueDependencyPolicy::Previous;
+            effectInput.requiresDependencyVisibility = true;
+            effectInput.debugName = kUIEffectRenderPassDebugName;
+            effectInput.drawCount = 0u;
+            effectInput.requiresFrameData = false;
+            effectInput.requiresObjectData = false;
+            effectInput.requiresLightingData = false;
+            effectInput.targetsSwapchain = package.targetsSwapchain;
+            effectInput.renderWidth = package.renderWidth;
+            effectInput.renderHeight = package.renderHeight;
+            effectInput.clearColor = false;
+            effectInput.clearDepth = false;
+            effectInput.clearStencil = false;
+            effectInput.usesColorAttachment = true;
+            effectInput.usesDepthStencilAttachment = false;
+            effectInput.writesDepthStencilAttachment = false;
+            const auto effectTargetPassIndex = static_cast<uint64_t>(package.passCommandInputs.size());
+            auto effectWorkUnits = BuildRecordedDrawCommandWorkUnitsForPass(
+                effectInput,
+                effectTargetPassIndex,
+                static_cast<uint64_t>(package.parallelCommandWorkUnits.size()));
+            package.passCommandInputs.push_back(effectInput);
+            package.parallelCommandWorkUnits.insert(
+                package.parallelCommandWorkUnits.end(),
+                std::make_move_iterator(effectWorkUnits.begin()),
+                std::make_move_iterator(effectWorkUnits.end()));
+            package.parallelCommandWorkUnitCount =
+                static_cast<uint64_t>(package.parallelCommandWorkUnits.size());
+            package.containsParallelCommandWorkUnits = true;
+            package.passPlanCount = static_cast<uint64_t>(package.passCommandInputs.size());
+            package.containsCommandInputs = true;
+        }
         return true;
     }
 }

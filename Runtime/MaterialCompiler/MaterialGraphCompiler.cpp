@@ -34,9 +34,9 @@ std::string Convert(const Expression& expression,Type type,bool colorOutput=fals
         return MaterialGraphTypeName(type)+"("+expression.code+")";
     throw std::runtime_error("Incompatible connection from "+MaterialGraphTypeName(expression.type)+" to "+MaterialGraphTypeName(type));
 }
-Render::Resources::UniformType Uniform(Type type)
+NLS::Render::UniformType Uniform(Type type)
 {
-    using U=Render::Resources::UniformType;
+    using U=NLS::Render::UniformType;
     switch(type)
     {case Type::Float2:return U::UNIFORM_FLOAT_VEC2;case Type::Float3:return U::UNIFORM_FLOAT_VEC3;
     case Type::Float4:return U::UNIFORM_FLOAT_VEC4;case Type::Int:return U::UNIFORM_INT;
@@ -293,7 +293,7 @@ MaterialGraphSource GenerateMaterialGraphShader(const MaterialGraphAsset& graph,
         uint32_t textureRegister=0;
         for(const auto& parameter:graph.parameters)
         {
-            Render::Resources::MaterialParameterDesc desc;
+            NLS::Render::MaterialParameterDesc desc;
             desc.id=parameter.id;desc.name=MaterialGraphBindingName(parameter.id,parameter.isStatic);desc.displayName=parameter.name;
             desc.type=Uniform(parameter.type);desc.defaultValue=parameter.value;desc.group=parameter.group;desc.color=parameter.color;
             desc.isStatic=parameter.isStatic;desc.range=parameter.range;result.schema.parameters.push_back(desc);
@@ -324,10 +324,10 @@ MaterialGraphSource GenerateMaterialGraphShader(const MaterialGraphAsset& graph,
             ";s.roughness="+roughness+";s.ao="+ao+";s.normalTS="+normal+";s.emissive="+emissive+";s.opacity="+opacity+";s.cutoff="+cutoff+";s.mainTextureLod=sceneMainLod;return s;}\n"+
             "float3 EvaluateGraphVertex(GraphContext ctx){\n"+vertex.code+"return "+wpo+";}\n";
         result.shader.shaderName=graph.name;
-        Render::ShaderLab::ShaderLabSubShaderDesc sub;
+        Render::ShaderLabSubShaderDesc sub;
         auto pass=[&](std::string role,std::string program)
         {
-            Render::ShaderLab::ShaderLabPassDesc descriptor;
+            Render::ShaderLabPassDesc descriptor;
             descriptor.name=role;descriptor.tags.values["LightMode"]=role;
             descriptor.tags.values["MaterialDomain"]=graph.domain==MaterialGraphDomain::ParticleSprite?"ParticleSprite":"Surface";
             descriptor.tags.values["ShadingModel"]=graph.shading==MaterialGraphShading::PBR?"PBR":"Unlit";
@@ -335,15 +335,15 @@ MaterialGraphSource GenerateMaterialGraphShader(const MaterialGraphAsset& graph,
             descriptor.tags.values["MaterialRenderPath"]=graph.shading==MaterialGraphShading::Unlit ||
                 (graph.outputs.contains("Emissive") && graph.outputs.at("Emissive").node)?"ForwardOpaque":"Deferred";
             descriptor.tags.values["BlendMode"]=std::to_string(static_cast<int>(graph.blend));
-            descriptor.state.cullMode=graph.doubleSided?Render::ShaderLab::ShaderLabCullMode::Off:Render::ShaderLab::ShaderLabCullMode::Back;
+            descriptor.state.cullMode=graph.doubleSided?Render::ShaderLabCullMode::Off:Render::ShaderLabCullMode::Back;
             descriptor.state.depthWrite=graph.blend<=MaterialGraphBlend::Masked;
-            descriptor.state.depthCompare=Render::Settings::EComparaisonAlgorithm::LESS_EQUAL;
+            descriptor.state.depthCompare=Render::EComparaisonAlgorithm::LESS_EQUAL;
             descriptor.state.blend.enabled=graph.blend>=MaterialGraphBlend::Alpha;
             if(descriptor.state.blend.enabled)
             {
-                Render::RHI::RHIRenderTargetBlendStateDesc blend;blend.blendEnable=true;
-                if(graph.blend==MaterialGraphBlend::Premultiplied)blend.srcColor=Render::RHI::RHIBlendFactor::One;
-                if(graph.blend==MaterialGraphBlend::Additive)blend.dstColor=Render::RHI::RHIBlendFactor::One;
+                NLS::Render::RHIRenderTargetBlendStateDesc blend;blend.blendEnable=true;
+                if(graph.blend==MaterialGraphBlend::Premultiplied)blend.srcColor=NLS::Render::RHIBlendFactor::One;
+                if(graph.blend==MaterialGraphBlend::Additive)blend.dstColor=NLS::Render::RHIBlendFactor::One;
                 descriptor.state.blend.renderTargets={blend};
             }
             for(const auto& parameter:graph.parameters)if(parameter.isStatic)

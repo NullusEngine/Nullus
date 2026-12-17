@@ -3,7 +3,7 @@
 #include <Debug/Logger.h>
 #include <algorithm>
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
 PlayerInputComponent::~PlayerInputComponent() { Detach(); }
 void PlayerInputComponent::OnAwake()
@@ -42,10 +42,10 @@ bool PlayerInputComponent::RefreshDefinition()
 {
     auto user = m_user.lock();
     if (!user || m_domainLifetime.expired()) return false;
-    Serialize::ObjectIdentifier identifier;
-    if (!Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(m_actions.GetInstanceID(), identifier))
+    ObjectIdentifier identifier;
+    if (!PersistentManager::Instance().InstanceIDToObjectIdentifier(m_actions.GetInstanceID(), identifier))
     { m_error = "Assign an Input Actions asset"; return false; }
-    auto asset = Assets::LoadInputActionsAsset(identifier, m_error);
+    auto asset = LoadInputActionsAsset(identifier, m_error);
     if (!asset) return m_asset && user->GetDefinition(); // invalid reload retains the last valid mapping
     m_asset = std::move(asset);
     const auto definition = m_asset->GetDefinition();
@@ -87,7 +87,7 @@ void PlayerInputComponent::OnUpdate(float)
     if (!RefreshDefinition()) user->SetEnabled(false);
     else if (wasFailed && IsActiveAndEnabled()) user->SetEnabled(true);
 }
-void PlayerInputComponent::SetActions(Serialize::PPtr<Assets::InputActionsAsset> actions)
+void PlayerInputComponent::SetActions(ObjectRef<InputActionsAsset> actions)
 {
     m_actions = actions;
     m_asset.reset();

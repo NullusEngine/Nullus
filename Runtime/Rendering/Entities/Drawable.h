@@ -6,20 +6,20 @@
 #include "Rendering/Resources/Material.h"
 #include "Rendering/Data/Describable.h"
 
-namespace NLS::Render::Entities
+namespace NLS::Render
 {
 	/**
 	* Drawable entity
 	*/
-	struct NLS_RENDER_API Drawable : public Data::Describable
+	struct NLS_RENDER_API Drawable : public Describable
 	{
-        using Mesh = Resources::Mesh;
-        using Material = Resources::Material;
+        using Mesh = Mesh;
+        using Material = Material;
 
 		Mesh* mesh = nullptr;
 		Material* material = nullptr;
-		Data::StateMask stateMask;
-		Settings::EPrimitiveMode primitiveMode = Settings::EPrimitiveMode::TRIANGLES;
+		StateMask stateMask;
+		EPrimitiveMode primitiveMode = EPrimitiveMode::TRIANGLES;
 		uint32_t instanceCount = 0u;
 		uint32_t vertexStart = 0u;
 		uint32_t vertexCount = 0u;

@@ -3,33 +3,13 @@
 #include <algorithm>
 #include <map>
 #include <set>
-#include <Assets/ArtifactDatabase.h>
+#include <Assets/ImportedAssetDB.h>
 #include <Assets/AssetMeta.h>
-#include <Assets/NativeArtifactContainer.h>
+#include <Assets/SerializedFile.h>
 #include <fstream>
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
-bool StabilizeAnimationIdentities(ImportedScene& scene,const NLS::Core::Assets::ArtifactManifest* previous,std::string& error)
-{
-    if(!scene.animationData)return true;std::map<std::string,std::vector<std::string>> old;
-    if(previous)for(const auto& asset:previous->subAssets)if(asset.artifactType==NLS::Core::Assets::ArtifactType::AnimationClip)
-        old[asset.displayName].push_back(asset.subAssetKey);
-    scene.animations.clear();std::set<std::string> identities,reserved;
-    for(const auto& [name,keys]:old)for(const auto& key:keys){const auto separator=key.find(':');reserved.insert(separator==std::string::npos?key:key.substr(separator+1));}
-    for(auto& clip:scene.animationData->clips)
-    {
-        auto found=old.find(clip.name);
-        if(found!=old.end()&&found->second.size()>1){error="Animation Take name is ambiguous during reimport: "+clip.name;return false;}
-        if(found!=old.end()&&!found->second.empty())
-        {const auto& key=found->second.front();const auto separator=key.find(':');clip.id=separator==std::string::npos?key:key.substr(separator+1);}
-        else if(reserved.contains(clip.id)||identities.contains(clip.id))
-            clip.id="animation/"+NLS::Guid::NewDeterministic(scene.sourceAssetId.ToString()+":"+clip.name).ToString();
-        if(!identities.insert(clip.id).second){error="Animation Clip identity collision during reimport: "+clip.name;return false;}
-        scene.animations.push_back({clip.id,clip.name});
-    }
-    return true;
-}
 Animation::ImportSettings AnimationSettingsForScene(const ImportedScene& scene)
 {
     Animation::ImportSettings settings;settings.sourceId=scene.sourceAssetId.ToString();
@@ -59,18 +39,18 @@ bool AttachAnimationSceneData(const std::filesystem::path& source,ImportedScene&
         {auto parent=project.parent_path();if(parent==project){project.clear();break;}project=parent;}
         project=project.parent_path();
         const auto& reference=scene.importSettings.animationTargetSkeleton;const auto delimiter=reference.find('#');const auto identity=reference.substr(0,delimiter);const auto key=delimiter==std::string::npos?std::string{}:reference.substr(delimiter+1);
-        auto guid=NLS::Guid::TryParse(identity);if(!guid){auto meta=NLS::Core::Assets::AssetMeta::Load(NLS::Core::Assets::GetAssetMetaPath(project/identity));if(meta)guid=meta->id.GetGuid();}
-        NLS::Core::Assets::ArtifactDatabase database;
+        auto guid=NLS::Guid::TryParse(identity);if(!guid){auto meta=NLS::Core::AssetMeta::Load(NLS::Core::GetAssetMetaPath(project/identity));if(meta)guid=meta->id.GetGuid();}
+        NLS::Core::ImportedAssetDB database;
         if(project.empty()||!guid||!database.Load(project/"Library"/"ArtifactDB")){error="Animation target skeleton cannot be resolved from the project ArtifactDB";return false;}
-        const auto* record=database.Find(NLS::Core::Assets::AssetId(*guid),key,"editor");
-        if(!record)for(const auto* candidate:database.FindBySource(NLS::Core::Assets::AssetId(*guid)))if(candidate->artifactType==NLS::Core::Assets::ArtifactType::Skeleton&&(key.empty()||key==candidate->subAssetKey)){record=candidate;break;}
+        const auto* record=database.Find(NLS::Core::AssetId(*guid),key,"editor");
+        if(!record)for(const auto* candidate:database.FindBySource(NLS::Core::AssetId(*guid)))if(candidate->artifactType==NLS::Core::ArtifactType::Skeleton&&(key.empty()||key==candidate->subAssetKey)){record=candidate;break;}
         if(!record){error="Animation target reference does not identify an imported skeleton";return false;}
         auto path=std::filesystem::path(record->artifactPath);if(path.is_relative())path=project/path;
         std::ifstream file(path,std::ios::binary);std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(file),std::istreambuf_iterator<char>()};
-        auto container=NLS::Core::Assets::ReadNativeArtifactContainer(bytes,NLS::Core::Assets::ArtifactType::Skeleton,1);
+        auto container=NLS::Core::ReadSerializedFile(bytes,NLS::Core::ArtifactType::Skeleton,1);
         if(!container){error="Animation target skeleton artifact is invalid";return false;}
         auto target=Animation::DeserializeModel(container->payload,error);if(!target||!AnimationCompiler::BindAnimationSkeleton(model,target->skeleton,error))return false;
-        scene.dependencies.push_back({NLS::Core::Assets::AssetDependencyKind::ImportedArtifact,guid->ToString(),record->subAssetKey});
+        scene.dependencies.push_back({NLS::Core::AssetDependencyKind::ImportedArtifact,guid->ToString(),record->subAssetKey});
     }
     if(!model.Validate(error))return false;
     auto add=[](std::vector<ImportedSceneNamedRecord>& records,const std::string& id,const std::string& name)
@@ -83,7 +63,7 @@ bool AttachAnimationSceneData(const std::filesystem::path& source,ImportedScene&
     }
     for(const auto& clip:model.clips)add(scene.animations,clip.id,clip.name);
     for(const auto& warning:model.warnings)scene.diagnostics.push_back({"animation-import-quality",warning});
-    scene.dependencies.push_back({NLS::Core::Assets::AssetDependencyKind::ImporterVersion,"animation-reader",model.reader});
+    scene.dependencies.push_back({NLS::Core::AssetDependencyKind::ImporterVersion,"animation-reader",model.reader});
     return true;
 }
 std::vector<uint8_t> SerializeAnimationSubAsset(const ImportedScene& scene,const GeneratedSceneSubAsset& asset)

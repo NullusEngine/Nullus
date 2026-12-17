@@ -9,9 +9,9 @@
 #include "Components/Rigidbody2DComponent.generated.h"
 #include <memory>
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
-CLASS(NLS_ENGINE_API Rigidbody2DComponent, Scriptable, ComponentMenu("Physics 2D/Rigidbody"), DisallowMultipleComponent) : public Component
+CLASS(NLS_ENGINE_API Rigidbody2DComponent, Scriptable, ComponentMenu("Physics 2D/Rigidbody"), Tag("DisallowMultipleComponent")) : public Component
 {
 public:
     GENERATED_BODY()
@@ -23,7 +23,7 @@ public:
     void ReadSimulationPose();
     void ApplyPendingCommands();
     void Release();
-    void ReleaseToScene(SceneSystem::Scene& scene);
+    void ReleaseToScene(Scene& scene);
     void ResetSimulation();
     void ResetInterpolation();
     void RefreshInterpolation();
@@ -60,7 +60,7 @@ public:
     void ApplyForce(Maths::Vector2 value, Physics::ForceMode2D mode);
 
 private:
-    void ReleaseWithContext(SceneSystem::Scene* scene);
+    void ReleaseWithContext(Scene* scene);
     enum class CommandKind { Force, Torque, Velocity, AngularVelocity, Teleport };
     struct Command
     {

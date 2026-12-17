@@ -36,9 +36,9 @@ inline uint64_t HashBytes(std::string_view bytes)
     return hash;
 }
 
-inline uint64_t HashScriptAsset(const Authoring::ScriptAsset& asset)
+inline uint64_t HashScriptAsset(const ScriptAsset& asset)
 {
-    return HashBytes(Authoring::SerializeScript(asset,false));
+    return HashBytes(SerializeScript(asset,false));
 }
 
 inline uint64_t HashSystemAsset(const SystemAsset& asset)
@@ -46,9 +46,9 @@ inline uint64_t HashSystemAsset(const SystemAsset& asset)
     return HashBytes(SerializeSystem(asset,false));
 }
 
-inline uint64_t HashDependencies(std::span<const Authoring::SourceDependency> dependencies)
+inline uint64_t HashDependencies(std::span<const SourceDependency> dependencies)
 {
-    std::vector<const Authoring::SourceDependency*> sorted;
+    std::vector<const SourceDependency*> sorted;
     sorted.reserve(dependencies.size());
     for (const auto& dependency : dependencies) sorted.push_back(&dependency);
     std::sort(sorted.begin(),sorted.end(),[](const auto* a,const auto* b) { return a->asset < b->asset; });
@@ -167,7 +167,7 @@ public:
         const auto payload = SerializeCompiledSystem(*program);
         const auto text = "NullusVfxDDC3\n" + key.ToString() + "\n" + std::to_string(HashBytes(payload)) + "\n" + payload;
         std::string diagnostics;
-        (void)Render::ShaderCompiler::WriteShaderArtifactTextAtomic(PathFor(key).string(),text,&diagnostics);
+        (void)Render::WriteShaderArtifactTextAtomic(PathFor(key).string(),text,&diagnostics);
     }
 
     void Clear()

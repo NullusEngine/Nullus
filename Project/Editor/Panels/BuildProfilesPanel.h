@@ -1,34 +1,31 @@
 #pragma once
 
-#include <UI/Panels/PanelWindow.h>
+#include <UI/Panels/Panel.h>
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
 #include "Build/BuildProfileIO.h"
 #include "Build/BuildReport.h"
-#include "Properties/PropertyPanel.h"
 #include "Properties/SourcePropertyDocument.h"
 #include <unordered_map>
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
 // Dedicated build configuration panel. Profiles are edited as project data
 // (BuildProfiles.json) and saved atomically; the existing Build menu entries
 // run the same packaging pipeline through NullusBuild.
-class BuildProfilesPanel final : public UI::PanelWindow
+class BuildProfilesPanel final : public UI::Panel
 {
 public:
-    BuildProfilesPanel(
-        const std::string& p_title,
-        bool p_opened,
-        const UI::PanelWindowSettings& p_windowSettings);
-
-    void Open();
-    void Close();
-    bool IsOpen() const { return m_opened; }
+    BuildProfilesPanel(const std::string& title, bool opened);
+    bool IsOpen() const { return IsOpened(); }
+    /// @brief Tracks profile edits restored through the shared undo service.
+    void PrepareContent() override;
+    std::unique_ptr<UI::UIElement> BuildContent(float width, float height) override;
 
     // Reloads BuildProfiles.json from disk. Called when the panel opens and
     // after a build finishes.
@@ -40,14 +37,12 @@ public:
         std::vector<NLS::Build::BuildDiagnostic>& diagnostics);
 
 protected:
-    void _Draw_Impl() override;
+    void OnOpenChanged(bool opened) override;
 
 private:
-    void DrawProfileList();
-    void DrawProfileDetails();
-    void DrawActions();
-    void DrawLastReport();
     void LoadLastReport();
+    void AddProfile();
+    void EditProfile(const std::string& id, const std::function<void(Build::BuildProfile&)>& edit);
     bool SaveProfiles();
 
     std::filesystem::path GetProfilesPath() const;
@@ -61,11 +56,7 @@ private:
     std::string m_statusMessage;
     NLS::Build::BuildReport m_lastReport;
     bool m_hasLastReport = false;
-    bool m_opened = false;
     bool m_dirty = false;
-    bool m_showAssetRules = false;
-    Properties::PropertyPanel m_properties;
-    std::string m_activePropertyProfile;
-    std::unordered_map<std::string,std::unique_ptr<Properties::SourcePropertyDocument>> m_profileDocuments;
+    std::unordered_map<std::string,std::unique_ptr<SourcePropertyDocument>> m_profileDocuments;
 };
-} // namespace NLS::Editor::Panels
+} // namespace NLS::Editor

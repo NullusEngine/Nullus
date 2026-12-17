@@ -5,7 +5,7 @@
 
 #include "Inspector/InspectorRegistry.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 namespace
 {
@@ -36,7 +36,7 @@ void ScriptedComponentEditor::EnsureManagedInstance()
     if (m_handle != 0u || m_disabled)
         return;
 
-    auto& host = Scripting::EditorScriptHost::Get();
+    auto& host = EditorScriptHost::Get();
     const auto* api = host.GetManagedApi();
     if (api == nullptr || api->createEditor == nullptr)
         return;
@@ -73,7 +73,7 @@ void ScriptedComponentEditor::ReleaseManagedInstance()
     if (m_handle == 0u)
         return;
 
-    auto& host = Scripting::EditorScriptHost::Get();
+    auto& host = EditorScriptHost::Get();
     const auto* api = host.GetManagedApi();
     if (api != nullptr)
     {
@@ -130,7 +130,7 @@ void ScriptedComponentEditor::OnInspectorGUI()
     }
 
     EnsureManagedInstance();
-    const auto* api = Scripting::EditorScriptHost::Get().GetManagedApi();
+    const auto* api = EditorScriptHost::Get().GetManagedApi();
     if (api == nullptr || api->onInspectorGUI == nullptr || m_handle == 0u)
     {
         DrawUnavailableMessage({});
@@ -169,7 +169,7 @@ void ScriptedComponentEditor::OnInspectorGUI()
     }
 
     m_disabled = true;
-    Scripting::EditorScriptHost::Get().LogError(
+    EditorScriptHost::Get().LogError(
         "Scripted editor '" + m_editorTypeName + "' was disabled after repeated failures: " + m_lastError);
     DrawUnavailableMessage(m_lastError);
     DrawDefaultInspector();
@@ -197,7 +197,7 @@ void ScriptedComponentEditor::ReportScriptError(std::string_view message)
 {
     m_lastError = std::string(message);
     if (m_errorCount == 0)
-        Scripting::EditorScriptHost::Get().LogError("Scripted editor '" + m_editorTypeName + "': " + m_lastError);
+        EditorScriptHost::Get().LogError("Scripted editor '" + m_editorTypeName + "': " + m_lastError);
     ++m_errorCount;
 }
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

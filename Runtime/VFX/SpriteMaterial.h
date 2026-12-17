@@ -7,13 +7,13 @@
 
 namespace NLS::VFX
 {
-inline constexpr uint32_t kParticleMaterialAbiVersion = Render::Resources::kParticleSpriteMaterialAbi;
+inline constexpr uint32_t kParticleMaterialAbiVersion = Render::kParticleSpriteMaterialAbi;
 struct SpriteMaterialProgram
 {
     uint32_t abiVersion = kParticleMaterialAbiVersion;
     std::string identity;
-    std::vector<Render::RHI::RHIShaderModuleDesc> fragments;
-    Render::RHI::RHIBindingLayoutDesc layout;
+    std::vector<Render::RHIShaderModuleDesc> fragments;
+    Render::RHIBindingLayoutDesc layout;
 };
 struct SpriteMaterialConstant
 {
@@ -24,13 +24,13 @@ struct SpriteMaterialConstant
 struct SpriteMaterialTexture
 {
     uint32_t binding = 0;
-    std::shared_ptr<Render::RHI::RHITexture> texture;
+    std::shared_ptr<Render::RHITexture> texture;
     bool operator==(const SpriteMaterialTexture&) const = default;
 };
 struct SpriteMaterialSampler
 {
     uint32_t binding = 0;
-    Render::RHI::SamplerDesc sampler;
+    Render::SamplerDesc sampler;
     bool operator==(const SpriteMaterialSampler& other) const
     {
         const auto& b = other.sampler;
@@ -47,8 +47,8 @@ struct SpriteMaterial
     Value tint{1,1,1,1};
     Value uvTransform{1,1,0,0};
     float emissive = 1;
-    std::shared_ptr<Render::RHI::RHITexture> texture;
-    Render::RHI::SamplerDesc sampler;
+    std::shared_ptr<Render::RHITexture> texture;
+    Render::SamplerDesc sampler;
     std::array<Value,4> dynamicDefaults{{Value{1,1,1,1},Value{1,1,1,1},Value{1,1,1,1},Value{1,1,1,1}}};
     bool hasDynamicDefaults = false;
     std::shared_ptr<const SpriteMaterialProgram> program;
@@ -71,8 +71,8 @@ struct SpriteDrawContext
     std::vector<std::shared_ptr<const MeshRenderGeometry>> meshes;
     // Optional per-slot material overrides; missing entries use material.
     std::vector<SpriteMaterial> meshMaterials;
-    std::shared_ptr<Render::RHI::RHITextureView> sceneDepth;
-    Render::RHI::ResourceState sceneDepthState = Render::RHI::ResourceState::ShaderRead;
+    std::shared_ptr<Render::RHITextureView> sceneDepth;
+    Render::ResourceState sceneDepthState = Render::ResourceState::ShaderRead;
     // Clip z=(A*z+B), clip w=(C*z+D). Sprite PS reconstructs view-space depth.
     Value depthProjection{1,0,0,1};
 };

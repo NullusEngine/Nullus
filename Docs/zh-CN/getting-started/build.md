@@ -6,7 +6,7 @@
 
 | 依赖 | 要求 | 说明 |
 | --- | --- | --- |
-| Git | 任意近期版本 | 需要拉取子模块 |
+| Git | 任意近期版本 | 用于获取仓库与版本信息；不再需要拉取子模块 |
 | CMake | 3.22 及以上 | 工程及 Box2D 3.2.0 声明的最低版本 |
 | C++ 编译器 | 支持 C++20 | Windows 用 MSVC（VS 2022），Linux 用 GCC/Clang，macOS 用 Xcode 工具链 |
 | Python | 3.8 及以上 | 供 `SetupDependencies` 脚本使用 |
@@ -18,8 +18,9 @@
 ```bash
 git clone https://github.com/NullusEngine/Nullus.git
 cd Nullus
-git submodule update --init --recursive
 ```
+
+仓库不再携带任何第三方库源码，也没有 git 子模块。全部依赖由 `ThirdParty/dependencies.json` 描述，CMake 在首次配置时按 `(url, sha256)` 下载到 `ThirdParty/.cache/`，之后不再联网。缓存缺失且需要离线构建时，用 `-DNLS_THIRD_PARTY_AUTO_DOWNLOAD=OFF` 让配置明确失败，而不是静默降级。
 
 ## 准备依赖
 
@@ -37,22 +38,40 @@ Linux / macOS：
 
 依赖脚本会把第三方内容准备到仓库内的工作目录，不需要提升系统权限。`.NET SDK` 采用同样的仓库内策略。
 
+如需启用 Autodesk FBX 导入，先通过 `SetupDependencies` 准备 FBX SDK，再使用 `-DNLS_ENABLE_AUTODESK_FBX_SDK=ON` 配置工程。加上 `-DNLS_REQUIRE_BUNDLED_FBX_SDK=ON` 可在 SDK 缺失时让配置明确失败。仓库内目录和许可要求见 [FBX SDK 准备说明](../../../ThirdParty/FBX/README.md)。
+
 ## 构建
 
 ### Windows
 
-```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Debug --target Editor Launcher
-```
-
-仓库同时提供封装脚本，它会创建 `build/windows` 目录、按 CPU 数决定 MSBuild 并行度，并在需要时恢复 MetaParser 项目：
+在仓库根目录的普通 PowerShell 中运行以下命令即可构建编辑器和启动器。
 
 ```powershell
-build_windows.bat Debug x64
+$env:NLS_BUILD_TARGETS = "Editor Launcher"
+.\build_windows.bat Debug x64
 ```
 
-可用环境变量：`NLS_BUILD_JOBS` 覆盖 MSBuild 并行度，`NLS_MSVC_MP_JOBS` 限制目标内 `/MP` 编译进程数，`NLS_BUILD_TARGETS` 只构建指定目标。
+脚本在子进程中加载 MSVC 环境，默认使用 Ninja Multi-Config。安装 VS 2022 的“使用 C++ 的桌面开发”和“用于 Windows 的 C++ CMake 工具”，或在已配置 `cl`、`cmake` 和 `ninja` 的对应架构 VS 开发者终端中运行。首次构建自动配置，后续构建复用缓存。省略参数时使用 Debug 和 x64。用 `Remove-Item Env:NLS_BUILD_TARGETS` 清除上例的目标限制，恢复构建全部默认目标。
+
+x64 的 Debug 和 Release 共用 `Build-ninja`，切换配置时只需执行 `.\build_windows.bat Release`。ARM64 需要对应的 MSVC 工具，使用独立目录 `Build-ninja-arm64`。默认最多同时执行 24 个任务，设置 `$env:NLS_BUILD_JOBS = "8"` 可减少内存占用。其他参数见[构建选项](../reference/build-options.md)。
+
+如需直接调用 CMake，可在 VS 2022 x64 开发者终端中使用同一个预设。
+
+```powershell
+cmake --preset windows-ninja
+cmake --build --preset windows-ninja --config Release --target Editor
+```
+
+Windows x64 的 Ninja 预设会预编译编辑器常用的资产头文件。已有构建目录可在 VS 开发者终端中运行一次 `cmake --preset windows-ninja` 应用此设置。首次切换会重编使用该预编译头的文件。之后修改普通源文件时可减少重复解析，但修改 `AssetDatabase.h` 或其依赖会扩大重编范围。频繁修改这些头文件或内存紧张时，可用 `cmake --preset windows-ninja -DNLS_ENABLE_EDITOR_ASSET_PCH=OFF` 关闭此项，保留基础预编译头。
+
+#### Visual Studio 解决方案
+
+需要 `build/Nullus.sln` 时，显式选择 VS 2022 x64 预设。此预设启用并行反射生成和 MSVC `/MP8`，命令行同时调度最多 3 个项目。VS 和 Ninja 的构建目录各自独立，但会共享反射文件和应用输出，请依次构建。
+
+```powershell
+cmake --preset windows-parallel
+cmake --build --preset windows-parallel --config Release --target Editor
+```
 
 ### Linux
 
@@ -63,6 +82,8 @@ build_windows.bat Debug x64
 
 脚本会创建 `build/linux`，在未显式设置 `CC`/`CXX` 时优先使用 `gcc`/`g++`，并导出 `compile_commands.json`。
 
+重复运行相同配置时会复用现有 CMake 缓存；切换 Debug/Release 或 `NLS_CMAKE_OPTIONS` 后会重新配置。更换生成器需要使用单独的构建目录。CMake 文件变更仍由生成器自动检测。
+
 ### macOS
 
 ```bash
@@ -70,6 +91,8 @@ build_windows.bat Debug x64
 ```
 
 macOS 构建默认选择 Metal 后端。Metal 在非 Apple 平台上不受支持，不能通过空设备回退路径启用。
+
+重复运行时会复用现有 CMake 缓存；更改 `NLS_CMAKE_OPTIONS` 后会重新配置。CMake 文件变更仍由生成器自动检测。
 
 ### WSL + Vulkan
 
@@ -80,6 +103,8 @@ macOS 构建默认选择 Metal 后端。Metal 在非 Apple 平台上不受支持
 
 脚本使用 `build/wsl-vulkan` 目录，`--install-deps` 安装 Vulkan/GLFW/Ninja 依赖，`--run-editor` 在两种配置构建完成后启动 Debug 编辑器冒烟。
 
+Debug 和 Release 使用各自的构建目录，后续运行会复用匹配的缓存；CMake 文件变更仍由生成器自动检测。需要强制重新配置时设置 `NLS_FORCE_CMAKE_CONFIGURE=1`。
+
 ## 构建目标
 
 | 目标 | 作用 |
@@ -88,6 +113,7 @@ macOS 构建默认选择 Metal 后端。Metal 在非 Apple 平台上不受支持
 | `Game` | 游戏运行时 |
 | `Launcher` | 项目启动器 |
 | `NullusBuild` | 无界面打包命令行与共享构建流水线 |
+| `NullusRegressionTests` | 启用 `NLS_BUILD_TESTS=ON` 后构建全部常规 CTest 程序。以 `Build-tests` 为构建目录时运行 `ctest --test-dir Build-tests -C Debug -j 4 -LE performance --output-on-failure --no-tests=error`。 |
 | `NullusUnitTests` | 行为测试（需要 `NLS_BUILD_TESTS=ON`） |
 | `NullusGpuTests` | 集中的 GPU 测试（需要 `NLS_BUILD_TESTS=ON`） |
 | `NullusBuildTests` / `NullusPropertyControlsTests` | 打包与 UI 依赖边界测试 |
@@ -153,7 +179,6 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
 
 ```bat
 set NLS_BUILD_JOBS=8
-set NLS_MSVC_MP_JOBS=4
 build_windows.bat Debug x64
 ```
 

@@ -6,7 +6,7 @@
 
 #include "EditorShortcutCommand.h"
 
-namespace NLS::Editor::Shortcuts
+namespace NLS::Editor
 {
     class EditorShortcutRegistry
     {

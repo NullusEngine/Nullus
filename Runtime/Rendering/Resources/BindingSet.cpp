@@ -1,5 +1,5 @@
 #include "Rendering/Resources/BindingSet.h"
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	void BindingSet::Clear()
 	{
@@ -26,7 +26,7 @@ namespace NLS::Render::Resources
 		}
 	}
 
-	void BindingSet::SetSampler(const std::string& name, const RHI::SamplerDesc& sampler)
+	void BindingSet::SetSampler(const std::string& name, const SamplerDesc& sampler)
 	{
 		for (auto& entry : m_entries)
 		{
@@ -39,7 +39,7 @@ namespace NLS::Render::Resources
 		}
 	}
 
-	void BindingSet::SetTexture(const std::string& name, const std::shared_ptr<RHI::RHITexture>& texture)
+	void BindingSet::SetTexture(const std::string& name, const std::shared_ptr<RHITexture>& texture)
 	{
 		for (auto& entry : m_entries)
 		{
@@ -52,7 +52,7 @@ namespace NLS::Render::Resources
 		}
 	}
 
-	void BindingSet::SetBuffer(const std::string& name, const std::shared_ptr<RHI::RHIBuffer>& buffer)
+	void BindingSet::SetBuffer(const std::string& name, const std::shared_ptr<RHIBuffer>& buffer)
 	{
 		for (auto& entry : m_entries)
 		{
@@ -65,7 +65,7 @@ namespace NLS::Render::Resources
 		}
 	}
 
-	const RHI::SamplerDesc* BindingSet::GetSampler(const std::string& name) const
+	const SamplerDesc* BindingSet::GetSampler(const std::string& name) const
 	{
 		for (const auto& entry : m_entries)
 		{

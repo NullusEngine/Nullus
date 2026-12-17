@@ -6,7 +6,7 @@
 #include <optional>
 #include <string>
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
 NLS_RENDER_API TextureBuildResolveResult ResolveTextureBuildSettingsWithDiagnostics(
     const TextureImportSettingsSnapshot& settings,

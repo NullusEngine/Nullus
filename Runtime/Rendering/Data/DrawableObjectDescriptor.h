@@ -2,11 +2,13 @@
 
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <vector>
 
 #include <Math/Matrix4.h>
+#include <Rendering/Sprites/SpriteSorting.h>
 
-namespace NLS::Render::Data
+namespace NLS::Render
 {
     inline constexpr uint32_t kDrawableObjectFlagReceiveShadows = 1u << 0u;
     inline constexpr uint32_t kDrawableObjectFlagCastShadows = 1u << 1u;
@@ -39,9 +41,15 @@ namespace NLS::Render::Data
         std::vector<uint32_t> instanceObjectIndices;
         uint32_t objectFlags = kDrawableObjectFlagReceiveShadows |
             kDrawableObjectFlagCastShadows;
+        // Dithered LOD coverage. kOpaqueLodCrossFade disables dithering; otherwise
+        // bits 0..7 hold coverage 0..255 and bit 8 inverts the keep test. Two draws
+        // sharing the same coverage but opposite inversion tile the surface exactly.
+        static constexpr uint32_t kOpaqueLodCrossFade = 0xFFFF'FFFFu;
+        uint32_t lodFadeCoverage = kOpaqueLodCrossFade;
         // Stable scene identity used to keep static opaque instance ordering independent of camera distance.
         static constexpr uint64_t kInvalidStableSortKey = (std::numeric_limits<uint64_t>::max)();
         uint64_t stableSortKey = kInvalidStableSortKey;
+        SpriteSortingScopesPtr sortingGroups;
         static constexpr uint32_t kInvalidStableObjectIndex = (std::numeric_limits<uint32_t>::max)();
         uint32_t stableObjectIndex = kInvalidStableObjectIndex;
         static constexpr uint64_t kInvalidOpaqueSortToken = (std::numeric_limits<uint64_t>::max)();
@@ -64,6 +72,8 @@ namespace NLS::Render::Data
         bool allowsSingleObjectDataReuse = false;
         // Cached helper draws need constants that survive frame-slot reuse.
         bool requiresImmutableObjectBinding = false;
+        // Drawables may outlive the scene synchronization that supplied their material pointer.
+        std::shared_ptr<class Material> materialSnapshot;
 
         [[nodiscard]] bool HasCompleteTrustedSingleObjectDataRevision() const
         {

@@ -18,7 +18,7 @@ struct IDXGIFactory6;
 #undef CreateSemaphore
 #endif
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
 	struct NLS_RENDER_API DX12DeviceResources
 	{
@@ -29,7 +29,7 @@ namespace NLS::Render::Backend
 		Microsoft::WRL::ComPtr<IDXGIFactory6> factory;
 		Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
 #endif
-		NLS::Render::RHI::RHIDeviceCapabilities capabilities{};
+		NLS::Render::RHIDeviceCapabilities capabilities{};
 		std::string vendor;
 		std::string hardware;
 		std::string creationDiagnostics;

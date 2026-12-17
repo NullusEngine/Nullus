@@ -6,13 +6,14 @@
 #include <vector>
 
 #include "Scripting/EditorScriptAbi.h"
+#include "Assets/ArtifactManifest.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 struct InspectorTargetSet;
 }
 
-namespace NLS::Editor::Scripting
+namespace NLS::Editor
 {
 // A descriptor pushed by the managed editor-script registry.  targetTypeName is
 // the reflected native type name emitted by the script generator, so it always
@@ -33,6 +34,14 @@ struct EditorScriptMenuItem
     std::string commandId;
 };
 
+/// @brief Scripted previews can target object types within a file or the file extension.
+struct EditorScriptStaticPreviewProvider
+{
+    std::string providerTypeName;
+    std::vector<std::string> extensions;
+    std::vector<NLS::Core::ArtifactType> artifactTypes;
+};
+
 // Implemented by the native owner of one scripted editor or window instance.
 // Both adapters share the same handle space, so a single managed registry keyed
 // by EditorScriptHandle is enough.
@@ -41,7 +50,7 @@ class IEditorScriptTarget
 public:
     virtual ~IEditorScriptTarget() = default;
     [[nodiscard]] virtual bool IsInspectorTarget() const = 0;
-    [[nodiscard]] virtual const Inspector::InspectorTargetSet* GetScriptTargets() const { return nullptr; }
+    [[nodiscard]] virtual const InspectorTargetSet* GetScriptTargets() const { return nullptr; }
     [[nodiscard]] virtual std::string_view GetScriptSearchText() const { return {}; }
     [[nodiscard]] virtual bool ScriptPropertyField(
         std::string_view propertyPath,
@@ -74,6 +83,19 @@ public:
     [[nodiscard]] bool RegisterComponentEditor(const EditorScriptDescriptor& descriptor, std::string& error);
     [[nodiscard]] bool RegisterMenuItem(const EditorScriptMenuItem& item, std::string& error);
     void ApplyMenuCommandRegistrations();
+    [[nodiscard]] bool RegisterStaticPreviewProvider(
+        const EditorScriptStaticPreviewProvider& provider,
+        std::string& error);
+    /// @brief Resolves the type-specific renderer before the source file fallback.
+    /// @param sourcePath Source asset path or extension.
+    /// @param artifactType Type of the main object or requested sub-asset.
+    /// @return The registered provider, or null when no provider matches.
+    [[nodiscard]] const EditorScriptStaticPreviewProvider* FindStaticPreviewProvider(
+        std::string_view sourcePath, NLS::Core::ArtifactType artifactType = NLS::Core::ArtifactType::Unknown) const;
+    [[nodiscard]] const std::vector<EditorScriptStaticPreviewProvider>& GetStaticPreviewProviders() const
+    {
+        return m_staticPreviewProviders;
+    }
     [[nodiscard]] const std::vector<EditorScriptDescriptor>& GetDescriptors() const { return m_descriptors; }
     [[nodiscard]] const std::vector<EditorScriptMenuItem>& GetMenuItems() const { return m_menuItems; }
     // Bumped whenever the loaded editor scripts change.  It is part of every
@@ -123,6 +145,7 @@ private:
 
     std::vector<EditorScriptDescriptor> m_descriptors;
     std::vector<EditorScriptMenuItem> m_menuItems;
+    std::vector<EditorScriptStaticPreviewProvider> m_staticPreviewProviders;
     std::vector<std::string> m_registeredMenuCommands;
     std::vector<HandleSlot> m_slots;
     std::vector<uint32_t> m_freeSlots;
@@ -135,4 +158,4 @@ private:
 // more than once: entries already added for a menu path are skipped, and a call
 // before the top bar exists is a no-op.
 void InstallScriptMenuEntries();
-} // namespace NLS::Editor::Scripting
+} // namespace NLS::Editor

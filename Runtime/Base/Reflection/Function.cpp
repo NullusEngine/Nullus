@@ -29,6 +29,11 @@ namespace NLS::meta
             return m_parentType;
         }
 
+        Type Function::GetReturnType(void) const
+        {
+            return m_getReturnType ? m_getReturnType() : Type::Invalid();
+        }
+
         bool Function::IsValid(void) const
         {
             return m_invoker != nullptr && (!m_parentType || m_parentType.IsValid( ));

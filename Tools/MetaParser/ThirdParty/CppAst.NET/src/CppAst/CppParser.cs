@@ -4,6 +4,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -87,6 +88,8 @@ namespace CppAst
             if (cppFiles == null) throw new ArgumentNullException(nameof(cppFiles));
 
             options = options ?? new CppParserOptions();
+            var profileObserver = options.ParseStageObserver;
+            var parserStart = profileObserver == null ? 0L : Stopwatch.GetTimestamp();
 
             var arguments = new List<string>();
 
@@ -137,11 +140,12 @@ namespace CppAst
             translationFlags |= CXTranslationUnit_Flags.CXTranslationUnit_IncludeAttributedTypes;               // Include attributed types in CXType
             translationFlags |= CXTranslationUnit_Flags.CXTranslationUnit_VisitImplicitAttributes;              // Implicit attributes should be visited
 
+            // The detailed preprocessing record is expensive and only needed
+            // when callers ask CppAst to model macros.
             if (options.ParseMacros)
             {
                 translationFlags |= CXTranslationUnit_Flags.CXTranslationUnit_DetailedPreprocessingRecord;
             }
-            translationFlags |= CXTranslationUnit_Flags.CXTranslationUnit_DetailedPreprocessingRecord;
 
             var argumentsArray = arguments.ToArray();
 
@@ -151,6 +155,7 @@ namespace CppAst
                 {
                     AutoSquashTypedef = options.AutoSquashTypedef,
                     ParseSystemIncludes = options.ParseSystemIncludes,
+                    ParseSignaturesOnly = options.ParseSignaturesOnly,
                     ParseTokenAttributeEnabled = options.ParseTokenAttributes,
                     ParseCommentAttributeEnabled = options.ParseCommentAttribute,
                 };
@@ -190,6 +195,8 @@ namespace CppAst
                 compilation.InputText = rootFileContent;
 
                 CXTranslationUnit translationUnit;
+                var clangParseStart = profileObserver == null ? 0L : Stopwatch.GetTimestamp();
+                var clangParseElapsed = TimeSpan.Zero;
                 using (CXUnsavedFile unsavedFile = CXUnsavedFile.Create(rootFileName, rootFileContent))
                 {
                     ReadOnlySpan<CXUnsavedFile> unsavedFiles = stackalloc CXUnsavedFile[] { unsavedFile };
@@ -199,11 +206,15 @@ namespace CppAst
                         , argumentsArray
                         , unsavedFiles
                         , translationFlags);
+                    if (profileObserver != null)
+                        clangParseElapsed = Stopwatch.GetElapsedTime(clangParseStart);
                 }
 
                 using var translationUnitLifetime = translationUnit;
+                profileObserver?.Invoke("LibClangParse", clangParseElapsed);
                 bool skipProcessing = false;
 
+                var diagnosticsStart = profileObserver == null ? 0L : Stopwatch.GetTimestamp();
                 if (translationUnit.NumDiagnostics != 0)
                 {
                     for (uint i = 0; i < translationUnit.NumDiagnostics; ++i)
@@ -234,6 +245,8 @@ namespace CppAst
                         }
                     }
                 }
+                profileObserver?.Invoke("Diagnostics", profileObserver == null
+                    ? TimeSpan.Zero : Stopwatch.GetElapsedTime(diagnosticsStart));
 
                 if (skipProcessing)
                 {
@@ -241,11 +254,15 @@ namespace CppAst
                 }
                 else
                 {
+                    var modelBuildStart = profileObserver == null ? 0L : Stopwatch.GetTimestamp();
                     translationUnit.Cursor.VisitChildren(builder.VisitTranslationUnit, clientData: default);
+                    profileObserver?.Invoke("CppAstModelBuild", profileObserver == null
+                        ? TimeSpan.Zero : Stopwatch.GetElapsedTime(modelBuildStart));
                 }
 
                 if (options.CollectSourceFiles && !skipProcessing)
                 {
+                    var sourceCollectionStart = profileObserver == null ? 0L : Stopwatch.GetTimestamp();
                     var seen = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
                     Exception collectionError = null;
                     CXInclusionVisitor visitor = (handle, stack, length, data) =>
@@ -276,8 +293,12 @@ namespace CppAst
                     GC.KeepAlive(visitor);
                     if (collectionError != null)
                         throw new InvalidOperationException("Failed to collect translation-unit source inputs.", collectionError);
+                    profileObserver?.Invoke("SourceCollection", profileObserver == null
+                        ? TimeSpan.Zero : Stopwatch.GetElapsedTime(sourceCollectionStart));
                 }
 
+                profileObserver?.Invoke("CppParserTotal", profileObserver == null
+                    ? TimeSpan.Zero : Stopwatch.GetElapsedTime(parserStart));
                 return compilation;
             }
         }

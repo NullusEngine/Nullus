@@ -1,4 +1,10 @@
+#include "Engine/Assets/GpuAssetLoaders.h"
+#include "Core/Filesystem/FileSystem.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 #include <filesystem>
+
+#include <UI/Text/UIFontAtlas.h>
+#include <Core/Modules/ModuleServices.h>
 #include <Jobs/JobSystem.h>
 #include <TaskGraph/TaskGraphSystem.h>
 #include <Rendering/Context/RenderingThreadSystem.h>
@@ -6,8 +12,6 @@
 
 #include <fstream>
 #include <optional>
-#include <regex>
-#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -20,22 +24,29 @@
 #include <thread>
 
 #include <Core/ServiceLocator.h>
-#include <Engine/UI/UIDocumentResourceResolver.h>
-#include <Engine/UI/UIDocumentSourceResolver.h>
-#include "Assets/ArtifactDatabase.h"
+#include <UI/Documents/UIDocumentResourceResolver.h>
+#include <Engine/UI/UIDocumentRuntimeResolver.h>
+#include <UI/Documents/UIDocumentSourceResolver.h>
+#include "Assets/ImportedAssetDB.h"
+#include "Assets/ArtifactDatabasePatch.h"
 #include "Rendering/Assets/DistanceFieldArtifact.h"
 #include "Assets/AssetBrowserPresentation.h"
 #include "Assets/BuiltInScriptRegistry.h"
 #include "Assets/ScriptAssetUtility.h"
 #include <Debug/Logger.h>
+#include <chrono>
 #include "Windowing/Settings/DeviceSettings.h"
+#include "Assets/AssetDatabase.h"
 #include "Assets/EditorAssetDatabase.h"
+#include "Assets/EditorAssetPath.h"
+#include "Assets/EditorAssetDragDropBridge.h"
 #include "Core/Context.h"
 #include "Core/EditorFrameLatency.h"
+#include "Core/EditorLogDirectory.h"
+#include "Core/EditorSplashScreen.h"
 #include "Core/EditorProgressTargets.h"
-#include "Debug/FileHandler.h"
-#include "Icons/EditorIconCatalog.h"
 #include "Platform/Process/Process.h"
+#include "Platform/Utils/PlatformFileSystem.h"
 #include "Profiling/Profiler.h"
 #include "Rendering/BaseSceneRenderer.h"
 #include "Rendering/SceneRenderStoreRegistry.h"
@@ -45,6 +56,7 @@
 #include "Settings/EditorSettings.h"
 #include <Settings/ProjectLaunchOptions.h>
 #include "Settings/EditorSettingsPersistence.h"
+#include "Settings/TagLayerSettings.h"
 #include "Utils/PathParser.h"
 #include <Scripting/ScriptComponent.h>
 #include <Scripting/CoreClrScriptBackend.h>
@@ -66,13 +78,13 @@
     #pragma comment(lib, "Comctl32.lib")
 #endif
 
-using namespace NLS::Core::ResourceManagement;
-namespace NLS
+using namespace NLS::Core;
+namespace NLS::Editor
 {
 namespace
 {
     void BindScriptComponentToRuntime(
-        NLS::Engine::Components::Component* component,
+        NLS::Engine::Component* component,
         NLS::Scripting::ScriptRuntime& runtime,
         const std::filesystem::path& projectAssetsFolder)
     {
@@ -84,7 +96,7 @@ namespace
             if (serializedAsset.assetId.IsValid() && serializedAsset.sourceText.empty())
             {
                 bool resolved = false;
-                for (auto& imported : NLS::Editor::Assets::FindProjectScriptAssets(projectAssetsFolder))
+                for (auto& imported : NLS::Editor::FindProjectScriptAssets(projectAssetsFolder))
                 {
                     if (imported.assetId == serializedAsset.assetId)
                     {
@@ -95,7 +107,7 @@ namespace
                 }
                 if (!resolved)
                 {
-                    if (const auto* builtIn = NLS::Editor::Assets::BuiltInScriptRegistry::FindByAssetId(serializedAsset.assetId))
+                    if (const auto* builtIn = NLS::Editor::BuiltInScriptRegistry::FindByAssetId(serializedAsset.assetId))
                         script->ResolveScriptAsset(builtIn->asset);
                 }
             }
@@ -104,7 +116,7 @@ namespace
     }
 
     void BindScriptComponentsToRuntime(
-        NLS::Engine::SceneSystem::Scene* scene,
+        NLS::Engine::Scene* scene,
         NLS::Scripting::ScriptRuntime& runtime,
         const std::filesystem::path& projectAssetsFolder)
     {
@@ -232,43 +244,16 @@ namespace
     }
 #endif
 
-    bool ShouldShowNativeTaskProgress(const NLS::Editor::Assets::ImportProgressEvent& event)
+    bool ShouldShowNativeTaskProgress(const NLS::Editor::ImportProgressEvent& event)
     {
-        return event.targetPlatform != NLS::Editor::Core::kRendererResourceResolutionTargetPlatform &&
-            event.targetPlatform != NLS::Editor::Core::kSceneLoadRendererResourceResolutionTargetPlatform;
+        return event.targetPlatform != NLS::Editor::kRendererResourceResolutionTargetPlatform &&
+            event.targetPlatform != NLS::Editor::kSceneLoadRendererResourceResolutionTargetPlatform;
     }
 
-    std::vector<NLS::Engine::Assets::RuntimeAssetRef> BuildEditorRuntimeDependencies(
-        const NLS::Core::Assets::ArtifactManifest& manifest)
-    {
-        std::vector<NLS::Engine::Assets::RuntimeAssetRef> dependencies;
-        for (const auto& dependency : manifest.dependencies)
-        {
-            if (dependency.kind != NLS::Core::Assets::AssetDependencyKind::ImportedArtifact &&
-                dependency.kind != NLS::Core::Assets::AssetDependencyKind::PrefabBase &&
-                dependency.kind != NLS::Core::Assets::AssetDependencyKind::NestedPrefab)
-            {
-                continue;
-            }
-
-            const auto parsedGuid = NLS::Guid::TryParse(dependency.value);
-            if (!parsedGuid.has_value() || dependency.hashOrVersion.empty())
-                continue;
-
-            NLS::Engine::Assets::RuntimeAssetRef reference {
-                NLS::Core::Assets::AssetId(*parsedGuid),
-                dependency.hashOrVersion
-            };
-            if (std::find(dependencies.begin(), dependencies.end(), reference) == dependencies.end())
-                dependencies.push_back(std::move(reference));
-        }
-        return dependencies;
-    }
-
-    std::optional<NLS::Engine::Assets::RuntimeAssetDatabase> LoadEditorRuntimeAssetDatabase(
+    std::optional<EditorRuntimeManifestSnapshot> LoadEditorRuntimeManifestSnapshot(
         const std::filesystem::path& projectRoot,
         const bool cacheRuntimeDependencies,
-        Editor::Core::EditorRuntimeAssetDatabaseLoadStats* stats = nullptr)
+        EditorRuntimeAssetDatabaseLoadStats* stats = nullptr)
     {
 #if defined(NLS_ENABLE_TEST_HOOKS)
         if (stats != nullptr)
@@ -277,244 +262,256 @@ namespace
         (void)cacheRuntimeDependencies;
         (void)stats;
 #endif
-        NLS::Core::Assets::ArtifactDatabase artifactDatabase;
-        if (!artifactDatabase.Load(projectRoot / "Library" / "ArtifactDB"))
-            return std::nullopt;
+        const auto snapshotBegin = std::chrono::steady_clock::now();
+        NLS::Core::ImportedAssetDB artifactDatabase;
+        const auto databasePath = NLS::Core::ArtifactDatabasePathForProject(projectRoot);
+        {
+            std::lock_guard databaseLock(NLS::Core::ArtifactDatabasePathMutex(databasePath));
+            if (!artifactDatabase.Load(databasePath))
+                return std::nullopt;
+        }
 
-        NLS::Engine::Assets::RuntimeAssetManifest manifest;
+        const auto databaseLoadedAt = std::chrono::steady_clock::now();
+
+        NLS::Engine::RuntimeAssetManifest manifest;
         manifest.schemaVersion = 1u;
         manifest.targetPlatform = kEditorRuntimeAssetTargetPlatform;
         struct SourceRuntimeAssets
         {
-            std::optional<NLS::Core::Assets::ArtifactManifest> manifest;
-            std::vector<NLS::Engine::Assets::RuntimeAssetRef> dependencies;
+            std::optional<NLS::Core::ArtifactManifest> manifest;
+            std::vector<NLS::Engine::RuntimeAssetRef> dependencies;
         };
-        std::unordered_map<NLS::Core::Assets::AssetId, SourceRuntimeAssets> sourceAssets;
+        std::unordered_map<NLS::Core::AssetId, SourceRuntimeAssets> sourceAssets;
+        std::unordered_map<NLS::Core::AssetId, std::string> sourcePlatforms;
+        std::vector<NLS::Core::AssetId> sourceOrder;
+        std::vector<const NLS::Core::ArtifactDatabaseRecord*> acceptedRecords;
 
-        artifactDatabase.VisitRecords([&](const NLS::Core::Assets::ArtifactDatabaseRecord& record)
+        artifactDatabase.VisitRecords([&](const NLS::Core::ArtifactDatabaseRecord& record)
         {
-            if (record.status != NLS::Core::Assets::ArtifactRecordStatus::UpToDate ||
-                !NLS::Engine::Assets::IsRuntimeAssetPlatformCompatible(record.artifactType,record.targetPlatform,kEditorRuntimeAssetTargetPlatform) ||
+            if (record.status != NLS::Core::ArtifactRecordStatus::UpToDate ||
+                !NLS::Engine::IsRuntimeAssetPlatformCompatible(record.artifactType,record.targetPlatform,kEditorRuntimeAssetTargetPlatform) ||
                 record.artifactPath.empty())
             {
                 return;
             }
 
-            const auto [sourceIt, inserted] = sourceAssets.try_emplace(record.sourceAssetId);
-            if (inserted)
+            if (sourceAssets.try_emplace(record.sourceAssetId).second)
             {
-                sourceIt->second.manifest = artifactDatabase.BuildManifestForSource(
-                    record.sourceAssetId,
-                    record.targetPlatform);
+                sourceOrder.push_back(record.sourceAssetId);
+                sourcePlatforms.emplace(record.sourceAssetId, record.targetPlatform);
+            }
+            acceptedRecords.push_back(&record);
+        });
+
+        // Per-source manifest and dependency builds are independent reads of the
+        // loaded database; run them in parallel chunks, then assemble entries
+        // serially below so record order (and therefore entry order) is unchanged.
+        struct SourceBuildCounts
+        {
+            size_t manifestBuilds = 0u;
+            size_t dependencyBuilds = 0u;
+        };
+        std::vector<SourceBuildCounts> buildCounts;
+        {
+            constexpr size_t kParallelBuildThreshold = 32u;
+            if (sourceOrder.size() < kParallelBuildThreshold)
+            {
+                SourceBuildCounts counts;
+                for (size_t index = 0u; index < sourceOrder.size(); ++index)
+                {
+                    const auto sourceId = sourceOrder[index];
+                    auto& slot = sourceAssets[sourceId];
+                    slot.manifest = artifactDatabase.BuildManifestForSource(
+                        sourceId,
+                        sourcePlatforms[sourceId]);
+                    ++counts.manifestBuilds;
+                }
+                buildCounts.push_back(counts);
+            }
+            else
+            {
+                const size_t workerCount = std::min<size_t>(
+                    8u,
+                    std::max<size_t>(1u, std::thread::hardware_concurrency() / 2u));
+                const size_t chunkSize = (sourceOrder.size() + workerCount - 1u) / workerCount;
+                buildCounts.resize(workerCount);
+                std::vector<std::future<void>> pending;
+                pending.reserve(workerCount);
+                for (size_t begin = 0u; begin < sourceOrder.size(); begin += chunkSize)
+                {
+                    const size_t end = std::min(begin + chunkSize, sourceOrder.size());
+                    const size_t slotIndex = pending.size();
+                    pending.push_back(std::async(std::launch::async, [&, begin, end, slotIndex]
+                    {
+                        SourceBuildCounts counts;
+                        for (size_t index = begin; index < end; ++index)
+                        {
+                            const auto sourceId = sourceOrder[index];
+                            auto& slot = sourceAssets[sourceId];
+                            slot.manifest = artifactDatabase.BuildManifestForSource(
+                                sourceId,
+                                sourcePlatforms[sourceId]);
+                            ++counts.manifestBuilds;
+                        }
+                        buildCounts[slotIndex] = counts;
+                    }));
+                }
+                for (auto& task : pending)
+                    task.get();
+            }
+        }
+#if defined(NLS_ENABLE_TEST_HOOKS)
+        if (stats != nullptr)
+        {
+            for (const auto& counts : buildCounts)
+            {
+                stats->sourceManifestBuildCount += counts.manifestBuilds;
+                stats->runtimeDependencyBuildCount += counts.dependencyBuilds;
+            }
+        }
+#endif
+
+        // Dependency resolution is shared with the runtime manifest builder so
+        // editor snapshots and player builds resolve references identically.
+        NLS::Engine::RuntimeManifestBuilder dependencyBuilder;
+        for (const auto& sourceId : sourceOrder)
+        {
+            const auto& slot = sourceAssets[sourceId];
+            if (slot.manifest.has_value())
+                dependencyBuilder.AddArtifactManifest(*slot.manifest);
+        }
+        if (cacheRuntimeDependencies)
+        {
+            for (const auto& sourceId : sourceOrder)
+            {
+                auto& slot = sourceAssets[sourceId];
+                if (!slot.manifest.has_value())
+                    continue;
+                slot.dependencies = dependencyBuilder.ResolveDependencies(
+                    *slot.manifest, kEditorRuntimeAssetTargetPlatform);
 #if defined(NLS_ENABLE_TEST_HOOKS)
                 if (stats != nullptr)
-                    ++stats->sourceManifestBuildCount;
+                    ++stats->runtimeDependencyBuildCount;
 #endif
-                if (cacheRuntimeDependencies && sourceIt->second.manifest.has_value())
-                {
-                    sourceIt->second.dependencies = BuildEditorRuntimeDependencies(*sourceIt->second.manifest);
-#if defined(NLS_ENABLE_TEST_HOOKS)
-                    if (stats != nullptr)
-                        ++stats->runtimeDependencyBuildCount;
-#endif
-                }
             }
-            if (!sourceIt->second.manifest.has_value())
-                return;
+        }
+
+        for (const auto* record : acceptedRecords)
+        {
+            auto& sourceState = sourceAssets[record->sourceAssetId];
+            if (!sourceState.manifest.has_value())
+                continue;
             const auto& dependencies = cacheRuntimeDependencies
-                ? sourceIt->second.dependencies
-                : BuildEditorRuntimeDependencies(*sourceIt->second.manifest);
+                ? sourceState.dependencies
+                : dependencyBuilder.ResolveDependencies(
+                      *sourceState.manifest, kEditorRuntimeAssetTargetPlatform);
 #if defined(NLS_ENABLE_TEST_HOOKS)
             if (!cacheRuntimeDependencies && stats != nullptr)
                 ++stats->runtimeDependencyBuildCount;
 #endif
 
-            const auto entryAssetId = record.artifactSourceAssetId.IsValid()
-                ? record.artifactSourceAssetId
-                : record.sourceAssetId;
+            const auto entryAssetId = record->artifactSourceAssetId.IsValid()
+                ? record->artifactSourceAssetId
+                : record->sourceAssetId;
 
             manifest.entries.push_back({
                 entryAssetId,
-                record.subAssetKey,
-                record.artifactType,
-                record.loaderId,
-                record.artifactPath,
-                record.contentHash,
-                dependencies
+                record->subAssetKey,
+                record->artifactType,
+                record->loaderId,
+                record->artifactPath,
+                record->contentHash,
+                dependencies,
+                record->codecId,
+                record->subAssetKey == record->primarySubAssetKey,
+                record->sourcePath
             });
 
-            if (record.primarySubAssetKey == record.subAssetKey)
+            if (record->primarySubAssetKey == record->subAssetKey)
             {
-                NLS::Engine::Assets::RuntimeAssetRef root {record.sourceAssetId, record.subAssetKey};
+                NLS::Engine::RuntimeAssetRef root {record->sourceAssetId, record->subAssetKey};
                 if (std::find(manifest.roots.begin(), manifest.roots.end(), root) == manifest.roots.end())
                     manifest.roots.push_back(std::move(root));
             }
-        });
+        }
 
-        if (manifest.entries.empty())
-            return std::nullopt;
-
-        auto database = NLS::Engine::Assets::RuntimeAssetDatabase(std::move(manifest));
-        // Runtime manifests retain portable paths. Editor IO is rooted at the
-        // project, which need not be the process working directory.
-        for (const auto& [id, source] : sourceAssets)
+        EditorRuntimeManifestSnapshot result;
+        result.manifest = std::move(manifest);
+        for (auto& [id, source] : sourceAssets)
             if (source.manifest)
-                NLS::Render::DistanceField::RegisterDistanceFieldManifest(
-                    *source.manifest, projectRoot / "Library" / "Artifacts");
+                result.distanceFieldManifests.push_back(std::move(*source.manifest));
+        NLS_LOG_INFO("[Startup] RuntimeManifestSnapshot databaseLoadMs=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(databaseLoadedAt - snapshotBegin).count()) + " snapshotBuildMs=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - databaseLoadedAt).count()));
+        return result;
+    }
+
+    std::future<std::optional<EditorRuntimeManifestSnapshot>> StartRuntimeManifestRead(
+        const std::filesystem::path& root)
+    {
+        return std::async(std::launch::async, [root]
+                          {
+            NLS_PROFILE_REGISTER_THREAD("Editor Runtime Manifest");
+            return LoadEditorRuntimeManifestSnapshot(root, true); });
+    }
+
+    NLS::Engine::RuntimeAssetDatabase CreateEditorRuntimeAssetDatabase(
+        EditorRuntimeManifestSnapshot snapshot, const std::filesystem::path& projectRoot)
+    {
+        auto database = NLS::Engine::RuntimeAssetDatabase(std::move(snapshot.manifest));
+        // Register only after the snapshot has been accepted on the editor thread.
+        for (const auto& manifest : snapshot.distanceFieldManifests)
+            NLS::Render::RegisterDistanceFieldManifest(manifest, projectRoot / "Library" / "Artifacts");
         return database;
+    }
+
+    std::optional<NLS::Engine::RuntimeAssetDatabase> LoadEditorRuntimeAssetDatabase(
+        const std::filesystem::path& projectRoot,
+        const bool cacheRuntimeDependencies,
+        EditorRuntimeAssetDatabaseLoadStats* stats = nullptr)
+    {
+        auto snapshot = LoadEditorRuntimeManifestSnapshot(projectRoot, cacheRuntimeDependencies, stats);
+        if (!snapshot)
+            return std::nullopt;
+        return CreateEditorRuntimeAssetDatabase(std::move(*snapshot), projectRoot);
     }
 
 	bool ResolveEditorLightGridEnabled(const std::filesystem::path& projectPath)
 	{
-		NLS::Editor::Settings::EditorSettingsRegistry registry;
-		NLS::Editor::Settings::EditorSettings::RegisterSettingObjects(registry);
-		NLS::Editor::Settings::EditorSettingsPersistence::Load(
-			projectPath / "UserSettings" / "editor-settings.json",
+		NLS::Editor::EditorSettingsRegistry registry;
+		NLS::Editor::EditorSettings::RegisterSettingObjects(registry);
+		NLS::Editor::EditorSettingsPersistence::Load(
+			NLS::Editor::EditorSettingsPersistence::UserSettingsPath(),
 			registry);
-		return NLS::Editor::Settings::EditorSettings::GetRenderingSettingsObject().enableLightGrid;
+		return NLS::Editor::EditorSettings::GetRenderingSettingsObject().enableLightGrid;
 	}
 
-	bool IsEditorLayoutFileHealthy(const std::string& content)
+	Render::EGraphicsBackend ResolveGraphicsBackend(NLS::Filesystem::IniFile&)
 	{
-		return content.find("[Docking][Data]") != std::string::npos &&
-			content.find("[Window][Scene View##Scene View]") != std::string::npos &&
-			content.find("[Window][Game View##Game View]") != std::string::npos &&
-			content.find("[Window][Hierarchy##Hierarchy]") != std::string::npos &&
-			content.find("[Window][Inspector##Inspector]") != std::string::npos;
-	}
-
-	Render::Settings::EGraphicsBackend ResolveGraphicsBackend(NLS::Filesystem::IniFile& projectSettings)
-	{
-		if (projectSettings.IsKeyExisting("graphics_backend"))
+		const auto& backend = NLS::Editor::EditorSettings::GetGraphicsSettingsObject().graphicsBackend;
+		if (!backend.empty())
 		{
-			return Render::Settings::ParseGraphicsBackendOrDefault(
-				projectSettings.Get<std::string>("graphics_backend"),
-				Render::Settings::GetPhase1RequiredRuntimeBackend());
+			return Render::ParseGraphicsBackendOrDefault(
+				backend, Render::GetPhase1RequiredRuntimeBackend());
 		}
 
-		return Render::Settings::GetPhase1RequiredRuntimeBackend();
+		return Render::GetPhase1RequiredRuntimeBackend();
 	}
 
-	Render::Settings::EGraphicsBackend ResolveEditorGraphicsBackend(NLS::Filesystem::IniFile& projectSettings,
-        std::optional<Render::Settings::EGraphicsBackend> backendOverride = std::nullopt)
+	Render::EGraphicsBackend ResolveEditorGraphicsBackend(NLS::Filesystem::IniFile& projectSettings,
+        std::optional<Render::EGraphicsBackend> backendOverride = std::nullopt)
 	{
 		if (backendOverride.has_value())
 		{
-			NLS_LOG_INFO("Using command-line backend override: " + std::string(Render::Settings::ToString(backendOverride.value())));
+			NLS_LOG_INFO("Using command-line backend override: " + std::string(Render::ToString(backendOverride.value())));
 			return backendOverride.value();
 		}
 		return ResolveGraphicsBackend(projectSettings);
 	}
 
-    void MigrateLegacyEditorLayoutFile(const std::filesystem::path& layoutPath)
-    {
-        if (!std::filesystem::exists(layoutPath))
-            return;
-
-        std::ifstream input(layoutPath, std::ios::binary);
-        if (!input)
-            return;
-
-        const std::string content((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-        const std::regex legacyPanelWindowPattern(R"(\[Window\]\[([^\[#].*?)##\d+\])");
-        const std::string normalizedContent = std::regex_replace(content, legacyPanelWindowPattern, "[Window][$1##$1]");
-
-        std::istringstream stream(normalizedContent);
-        std::ostringstream deduplicated;
-        std::string line;
-        std::string currentHeader;
-        std::ostringstream currentSection;
-        std::unordered_set<std::string> seenWindowSections;
-
-        auto flushSection = [&]()
-        {
-            if (currentHeader.empty())
-                return;
-
-            const bool isWindowSection = currentHeader.rfind("[Window][", 0) == 0;
-            if (!isWindowSection || seenWindowSections.insert(currentHeader).second)
-                deduplicated << currentSection.str();
-
-            currentHeader.clear();
-            currentSection.str({});
-            currentSection.clear();
-        };
-
-        while (std::getline(stream, line))
-        {
-            if (!line.empty() && line.back() == '\r')
-                line.pop_back();
-
-            if (!line.empty() && line.front() == '[')
-            {
-                flushSection();
-                currentHeader = line;
-            }
-
-            currentSection << line << "\n";
-        }
-        flushSection();
-
-        const std::string migratedContent = deduplicated.str();
-        if (migratedContent == content)
-            return;
-
-        std::ofstream output(layoutPath, std::ios::binary | std::ios::trunc);
-        if (!output)
-            return;
-
-        output.write(migratedContent.data(), static_cast<std::streamsize>(migratedContent.size()));
-        NLS_LOG_INFO("Migrated legacy editor layout IDs in " + layoutPath.string());
-    }
-
-	void EnsureEditorLayoutFileReady(const std::filesystem::path& layoutPath, const std::filesystem::path& defaultLayoutPath)
-	{
-		std::error_code error;
-		std::filesystem::create_directories(layoutPath.parent_path(), error);
-
-		bool restoredDefaultLayout = false;
-		if (!std::filesystem::exists(layoutPath))
-		{
-			if (std::filesystem::exists(defaultLayoutPath))
-			{
-				std::filesystem::copy_file(defaultLayoutPath, layoutPath, std::filesystem::copy_options::overwrite_existing, error);
-				restoredDefaultLayout = !error;
-			}
-		}
-
-		if (!std::filesystem::exists(layoutPath))
-			return;
-
-		MigrateLegacyEditorLayoutFile(layoutPath);
-
-		std::ifstream input(layoutPath, std::ios::binary);
-		if (!input)
-			return;
-
-		const std::string content((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-		if (IsEditorLayoutFileHealthy(content))
-			return;
-
-		if (!std::filesystem::exists(defaultLayoutPath))
-			return;
-
-		std::filesystem::copy_file(defaultLayoutPath, layoutPath, std::filesystem::copy_options::overwrite_existing, error);
-		if (error)
-			return;
-
-		MigrateLegacyEditorLayoutFile(layoutPath);
-		NLS_LOG_WARNING(
-			(restoredDefaultLayout
-				? "Initialized missing editor layout from default template: "
-				: "Reset invalid editor layout to default template: ") +
-			layoutPath.string());
-	}
-
 }
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
-std::optional<NLS::Engine::Assets::RuntimeAssetDatabase>
-Editor::Core::LoadEditorRuntimeAssetDatabaseForTesting(
+std::optional<NLS::Engine::RuntimeAssetDatabase>
+LoadEditorRuntimeAssetDatabaseForTesting(
     const std::filesystem::path& projectRoot,
     const bool cacheRuntimeDependencies,
     EditorRuntimeAssetDatabaseLoadStats* stats)
@@ -523,7 +520,7 @@ Editor::Core::LoadEditorRuntimeAssetDatabaseForTesting(
 }
 #endif
 
-class Editor::Core::NativeProgressDialog final
+class NativeProgressDialog final
 {
 public:
     NativeProgressDialog()
@@ -900,9 +897,9 @@ private:
 #ifdef _WIN32
 namespace
 {
-    NLS::Editor::Core::NativeProgressDialog* GetDialogFromWindow(HWND windowHandle)
+    NLS::Editor::NativeProgressDialog* GetDialogFromWindow(HWND windowHandle)
     {
-        return reinterpret_cast<NLS::Editor::Core::NativeProgressDialog*>(
+        return reinterpret_cast<NLS::Editor::NativeProgressDialog*>(
             GetWindowLongPtrW(windowHandle, GWLP_USERDATA));
     }
 
@@ -938,17 +935,17 @@ namespace
 }
 #endif
 
-Editor::Core::Context::Context(const std::string& p_projectPath, const std::string& p_projectName,
-    std::optional<Render::Settings::EGraphicsBackend> p_backendOverride,
-    std::optional<Render::Settings::RenderDocSettings> p_renderDocOverride,
-    std::optional<Render::Settings::EngineDiagnosticsSettings> p_diagnosticsOverride,
+Context::Context(const std::string& p_projectPath, const std::string& p_projectName,
+    std::optional<Render::EGraphicsBackend> p_backendOverride,
+    std::optional<Render::RenderDocSettings> p_renderDocOverride,
+    std::optional<Render::EngineDiagnosticsSettings> p_diagnosticsOverride,
     const bool p_dx12DebugLayer)
     : projectPath(p_projectPath),
     projectName(p_projectName),
     projectFilePath(p_projectPath + Utils::PathParser::Separator() + p_projectName + ".nullus"), 
-    engineAssetsPath(EnsureTrailingPathSeparator(NLS::Platform::Process::ResolveInstallResourceRoots().engineAssetsRoot)),
+    engineAssetsPath(EnsureTrailingPathSeparator(NLS::Platform::ResolveInstallResourceRoots().engineAssetsRoot)),
     projectAssetsPath(p_projectPath + Utils::PathParser::Separator() + "Assets" + Utils::PathParser::Separator()), 
-    editorAssetsPath(EnsureTrailingPathSeparator(NLS::Platform::Process::ResolveInstallResourceRoots().editorAssetsRoot)),
+    editorAssetsPath(EnsureTrailingPathSeparator(NLS::Platform::ResolveInstallResourceRoots().editorAssetsRoot)),
     sceneManager(projectAssetsPath), projectSettings(projectFilePath),
     m_backendOverride(p_backendOverride),
     m_renderDocOverride(std::move(p_renderDocOverride)),
@@ -956,20 +953,20 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
     m_nativeProgressDialog(std::make_unique<NativeProgressDialog>())
 {
     residentPrefabPreviewRegistry =
-        NLS::Editor::Assets::ResidentPrefabPreviewRegistry::Create();
-    NLS::Editor::Assets::BuiltInScriptRegistry::Refresh(
-        NLS::Platform::Process::ResolveInstallResourceRoots().installRoot);
+        NLS::Editor::ResidentPrefabPreviewRegistry::Create();
+    NLS::Editor::BuiltInScriptRegistry::Refresh(
+        NLS::Platform::ResolveInstallResourceRoots().installRoot);
 
     // Acquire the project instance lock before asset watching, scene loading,
     // or the debug endpoint registration.  Broker F5 can therefore distinguish
     // an Editor that is still starting from a project with no Editor at all.
     {
-        const auto projectRoot = NLS::Editor::Debug::ResolveProjectRoot(std::filesystem::path(projectPath));
+        const auto projectRoot = NLS::Editor::ResolveProjectRoot(std::filesystem::path(projectPath));
         const auto lockRoot = projectRoot.empty() ? std::filesystem::path(projectPath) : projectRoot;
-        editorDebugEndpoint = std::make_unique<NLS::Editor::Debugging::EditorDebugEndpoint>(
+        editorDebugEndpoint = std::make_unique<NLS::Editor::EditorDebugEndpoint>(
             lockRoot,
-            NLS::Editor::Debug::ComputeProjectId(lockRoot),
-            NLS::Platform::Process::GetCurrentExecutablePath());
+            NLS::Editor::ComputeProjectId(lockRoot),
+            NLS::Platform::GetCurrentExecutablePath());
         if (!editorDebugEndpoint->HasInstanceLock())
         {
             throw std::runtime_error(
@@ -977,21 +974,24 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
                 editorDebugEndpoint->GetInstanceLockError());
         }
     }
+    const auto mounts = NLS::Editor::MakeProjectEditorAssetRoots(std::filesystem::path(projectPath));
+    NLS::Editor::AssetDatabase::SetResidentPrefabPreviewRegistry(residentPrefabPreviewRegistry, mounts);
+    const bool assetDatabaseReady = NLS::Editor::AssetDatabase::Initialize(mounts);
     PresentStartupProgressFrame("Reading project settings", 0.02f);
 
-    std::error_code projectAssetFolderError;
-    std::filesystem::create_directories(projectAssetsPath, projectAssetFolderError);
-    if (projectAssetFolderError)
+    std::string directoryDiagnostics;
+    if (!NLS::Core::GetFileSystem().CreatePath(projectAssetsPath, &directoryDiagnostics))
     {
         throw std::runtime_error(
             "Failed to create project Assets folder before startup asset watching: " +
-            projectAssetFolderError.message());
+            directoryDiagnostics);
     }
 
     PresentStartupProgressFrame("Watching project assets", 0.04f);
     const auto engineWatcherStarted = m_startupEngineAssetsWatcher.Start(engineAssetsPath);
     const auto projectWatcherStarted = m_startupProjectAssetsWatcher.Start(projectAssetsPath);
-    const auto watcherStartupReport = NLS::Editor::Assets::BuildAssetWatcherStartupReport(
+    NLS_LOG_INFO("[Editor] Context: watchers started");
+    const auto watcherStartupReport = NLS::Editor::BuildAssetWatcherStartupReport(
         engineAssetsPath,
         engineWatcherStarted,
         projectAssetsPath,
@@ -1012,10 +1012,10 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
     // UI document references are authored as "Assets/..." project paths. The
     // canvas resolves them through this hook so assigning a document in the
     // Inspector loads a live instance instead of opening the path verbatim.
-    Engine::UI::SetUIDocumentSourcePathResolver(
-        [assetsPath = std::string(projectAssetsPath)](const Engine::UI::UIDocumentReference& reference)
+    NLS::UI::SetUIDocumentSourcePathResolver(
+        [assetsPath = std::string(projectAssetsPath)](const NLS::UI::UIDocumentReference& reference)
         {
-            return Engine::UI::ResolveProjectUIDocumentPath(
+            return NLS::UI::ResolveProjectUIDocumentPath(
                 assetsPath,
                 reference.GetResourcePath());
         });
@@ -1031,46 +1031,37 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
 		projectSettings.Add<std::string>("last_opened_scene", "");
 		projectSettings.Rewrite();
 	}
-	if (!projectSettings.IsKeyExisting("vscode_path"))
-	{
-		// Keep the executable path project-local and explicit. An empty value
-		// deliberately selects the platform's default file opener.
-		projectSettings.Add<std::string>("vscode_path", "");
-		projectSettings.Rewrite();
-	}
-	if (!projectSettings.IsKeyExisting("csharp_debugging"))
-	{
-		projectSettings.Add<bool>("csharp_debugging", false);
-		projectSettings.Rewrite();
-	}
-	if (!projectSettings.IsKeyExisting("lua_panda_debugging"))
-	{
-		projectSettings.Add<bool>("lua_panda_debugging", false);
-		projectSettings.Rewrite();
-	}
-	if (!projectSettings.IsKeyExisting("lua_panda_port"))
-	{
-		projectSettings.Add<int>("lua_panda_port", 8818);
-		projectSettings.Rewrite();
-	}
-	if (!projectSettings.IsKeyExisting("stop_on_entry"))
-	{
-		projectSettings.Add<bool>("stop_on_entry", false);
-		projectSettings.Rewrite();
-	}
 
-    Editor::Settings::EditorSettingsRegistry editorSettingsRegistry;
-    Editor::Settings::EditorSettings::RegisterSettingObjects(editorSettingsRegistry);
-    const auto editorSettingsPath =
-        std::filesystem::path(p_projectPath) / "UserSettings" / "editor-settings.json";
-    Editor::Settings::EditorSettingsPersistence::Load(editorSettingsPath, editorSettingsRegistry);
+    EditorSettingsRegistry editorSettingsRegistry;
+    EditorSettings::RegisterSettingObjects(editorSettingsRegistry);
+    const auto editorSettingsPath = EditorSettingsPersistence::UserSettingsPath();
+    EditorSettingsPersistence::Load(editorSettingsPath, editorSettingsRegistry);
+    {
+        // Project-scope settings live only in ProjectSettings/ as serialized
+        // settings objects. Legacy project-file keys are migrated once and
+        // then stripped from the project file.
+        const auto projectSettingsPath = EditorSettingsPersistence::ResolveProjectSettingsPath(p_projectPath);
+        std::error_code projectSettingsEc;
+        if (std::filesystem::exists(projectSettingsPath, projectSettingsEc))
+        {
+            EditorSettingsPersistence::Load(projectSettingsPath, editorSettingsRegistry);
+        }
+        else
+        {
+            EditorSettings::SyncProjectSettingsFromIni(projectSettings);
+            (void)EditorSettingsPersistence::SaveProjectSettings(projectSettingsPath, editorSettingsRegistry);
+        }
+        if (EditorSettings::RemoveProjectSettingsKeysFromIni(projectSettings))
+            projectSettings.Rewrite();
+        (void)TagLayerSettings::LoadFromProject(p_projectPath);
+    }
     // Launch options are owned by the launcher startup panel and stored in the
     // project file, because they are consumed before the driver exists.
     std::string launchOptionsError;
-    auto launchOptions = Engine::Settings::ReadProjectLaunchOptions(projectFilePath, &launchOptionsError);
+    auto launchOptions = Engine::ReadProjectLaunchOptions(projectFilePath, &launchOptionsError);
     if (!launchOptionsError.empty())
         throw std::runtime_error("Editor: " + launchOptionsError);
-    if (const auto legacy = Editor::Settings::EditorSettingsPersistence::ReadLegacyLaunchOptionValues(editorSettingsPath);
+    if (const auto legacy = EditorSettingsPersistence::ReadLegacyLaunchOptionValues(editorSettingsPath);
         legacy.verticalSynchronization.has_value() ||
         legacy.renderDocStartupCaptureFrames.has_value())
     {
@@ -1090,13 +1081,13 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
         if (needsWrite)
         {
             std::string migrationError;
-            if (Engine::Settings::WriteProjectLaunchOptions(projectFilePath, launchOptions, &migrationError))
+            if (Engine::WriteProjectLaunchOptions(projectFilePath, launchOptions, &migrationError))
                 NLS_LOG_INFO("Migrated editor launch options into the project file.");
             else
                 NLS_LOG_WARNING("Failed to migrate editor launch options into the project file: " + migrationError);
         }
     }
-    auto renderDocSettings = Editor::Settings::EditorSettings::BuildRenderDocSettings();
+    auto renderDocSettings = EditorSettings::BuildRenderDocSettings();
     if (launchOptions.renderDocStartupCaptureFrames > 0)
     {
         renderDocSettings.startupCaptureAfterFrames = static_cast<uint32_t>(launchOptions.renderDocStartupCaptureFrames);
@@ -1104,49 +1095,65 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
     }
     if (m_renderDocOverride.has_value())
         renderDocSettings = m_renderDocOverride.value();
-    m_diagnosticsSettings = Editor::Settings::EditorSettings::BuildDiagnosticsSettings();
+    m_diagnosticsSettings = EditorSettings::BuildDiagnosticsSettings();
     ApplyDiagnosticsOverride(m_diagnosticsSettings);
-    const auto logDirectory = std::filesystem::path(p_projectPath) / "Logs";
-    std::error_code logDirectoryError;
-    std::filesystem::create_directories(logDirectory, logDirectoryError);
-    if (logDirectoryError)
-        throw std::runtime_error("Failed to create editor log directory: " + logDirectory.string());
-    NLS::Debug::FileHandler::SetLogFilePath(logDirectory.string());
-    m_startupAssetPreimportCacheAnalysisTask =
-        NLS::Editor::Assets::StartStartupAssetPreimportCacheAnalysis(std::filesystem::path(projectPath));
+    std::string logDirectoryDiagnostics;
+    if (!InitializeProjectLogDirectory(p_projectPath, &logDirectoryDiagnostics))
+        throw std::runtime_error(logDirectoryDiagnostics);
+    // Cache analysis must wait until the editor's reflection and importer registries are initialized.
+    // Starting it here races GetCurrentImporterVersion on the startup worker.
+    m_startupAssetPreimportCacheAnalysisTask = {};
+
+    const auto startupDatabasePath = NLS::Core::ArtifactDatabasePathForProject(projectPath);
+    m_artifactCommitRevision = NLS::Core::ObserveArtifactDatabaseCommits(startupDatabasePath);
+    const auto startupStamp = NLS::Core::ArtifactDatabaseDataFileStamp(startupDatabasePath);
+    const auto manifestReadBegin = std::chrono::steady_clock::now();
+    if (assetDatabaseReady && !startupStamp.empty())
+    {
+        m_inFlightRuntimeAssetRevision = {m_artifactCommitRevision->load(std::memory_order_acquire), m_manualRuntimeAssetRefreshRevision};
+        try
+        {
+            m_runtimeAssetRefreshTask = StartRuntimeManifestRead(projectPath);
+        }
+        catch (const std::system_error& error)
+        {
+            NLS_LOG_WARNING("Could not schedule startup manifest read: " + std::string(error.what()));
+        }
+    }
+
     /* Settings */
-    NLS::Windowing::Settings::DeviceSettings deviceSettings;
+    NLS::Windowing::DeviceSettings deviceSettings;
     deviceSettings.contextMajorVersion = 4;
     deviceSettings.contextMinorVersion = 3;
     windowSettings.title = "Nullus Editor";
     windowSettings.width = 1600;
     windowSettings.height = 900;
-    windowSettings.maximized = true;
+    windowSettings.maximized = std::getenv("NLS_EDITOR_WINDOWED") == nullptr;
     windowSettings.visible = false;
     windowSettings.focused = false;
     const auto graphicsBackend = ResolveEditorGraphicsBackend(projectSettings, m_backendOverride);
     if (const auto restriction =
-        Render::Settings::GetPhase1BackendSelectionRestrictionMessage(graphicsBackend, "Editor runtime");
+        Render::GetPhase1BackendSelectionRestrictionMessage(graphicsBackend, "Editor runtime");
         restriction.has_value())
     {
         throw std::runtime_error(*restriction);
     }
-    windowSettings.clientAPI = Windowing::Settings::WindowClientAPI::NoAPI;
+    windowSettings.clientAPI = Windowing::WindowClientAPI::NoAPI;
 
     /* Graphics context creation */
-    NLS::Render::Settings::DriverSettings driverSettings;
+    NLS::Render::DriverSettings driverSettings;
     driverSettings.graphicsBackend = graphicsBackend;
-    if (graphicsBackend == Render::Settings::EGraphicsBackend::DX12)
+    if (graphicsBackend == Render::EGraphicsBackend::DX12)
     {
         driverSettings.debugMode = p_dx12DebugLayer ||
-            Render::Settings::IsEnvironmentFlagEnabled("NLS_DX12_GPU_VALIDATION");
+            Render::IsEnvironmentFlagEnabled("NLS_DX12_GPU_VALIDATION");
         NLS_LOG_INFO(std::string("[Startup] DX12 debug layer=") +
             (driverSettings.debugMode ? "enabled" : "disabled"));
     }
     driverSettings.rhiThreadMode = launchOptions.rhiThreadMode;
-    driverSettings.enableLightGrid = Editor::Settings::EditorSettings::GetRenderingSettingsObject().enableLightGrid;
+    driverSettings.enableLightGrid = EditorSettings::GetRenderingSettingsObject().enableLightGrid;
     driverSettings.cpuFrameLatencyLimit = driverSettings.framesInFlight + 1u;
-    driverSettings.framesInFlight = Editor::Core::ResolveEditorFrameResourceCount(driverSettings.framesInFlight);
+    driverSettings.framesInFlight = ResolveEditorFrameResourceCount(driverSettings.framesInFlight);
     driverSettings.diagnostics = m_diagnosticsSettings;
 
     if (renderDocSettings.enabled || renderDocSettings.startupCaptureAfterFrames > 0)
@@ -1159,22 +1166,33 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
             ", captureAfterFrames=" + std::to_string(renderDocSettings.startupCaptureAfterFrames) + ")");
     }
 
-	Render::Tooling::ApplyRenderDocEnvironmentOverrides(
+	Render::ApplyRenderDocEnvironmentOverrides(
 		driverSettings.renderDoc,
-		Render::Tooling::ResolveRenderDocDefaultCaptureDirectory(p_projectPath, "Editor"),
+		Render::ResolveRenderDocDefaultCaptureDirectory(p_projectPath, "Editor"),
 		"Editor");
-    Render::Tooling::PreloadRenderDocIfAvailable(driverSettings.renderDoc);
+    Render::PreloadRenderDocIfAvailable(driverSettings.renderDoc);
 
     /* Window creation */
     PresentStartupProgressFrame("Creating editor window", 0.10f);
     device = std::make_unique<NLS::Context::Device>(deviceSettings);
     window = std::make_unique<NLS::Windowing::Window>(*device, windowSettings);
     window->SetIcon(engineAssetsPath + "Brand" + Utils::PathParser::Separator() + "NullusLogoMark.svg");
-    inputManager = std::make_unique<NLS::Windowing::Inputs::InputManager>(*window);
-	driverSettings.platformWindow = window->GetGlfwWindow();
+    uiClipboard = std::make_unique<NLS::UI::UIFunctionalClipboard>(
+        [this] { return window != nullptr ? window->GetClipboardText() : std::string(); },
+        [this](std::string_view text) { if (window != nullptr) window->SetClipboardText(text); });
+    NLS::UI::UIClipboardSystem::Set(uiClipboard.get());
+
+    imeCandidateWindow = std::make_unique<NLS::Platform::ImeCandidateWindow>();
+    imeCandidateWindow->SetWindow(window->GetNativeWindowHandle());
+    uiImeBridge = std::make_unique<NLS::UI::UIFunctionalImeBridge>(
+        [this](const NLS::Maths::Rect& rect) { imeCandidateWindow->SetCandidateRect(rect); },
+        [this] { imeCandidateWindow->Hide(); });
+    NLS::UI::UIImeBridgeSystem::Set(uiImeBridge.get());
+    inputManager = std::make_unique<NLS::Windowing::InputManager>(*window);
+	driverSettings.window = window.get();
 
     PresentStartupProgressFrame("Initializing graphics device", 0.18f);
-    driver = std::make_unique<NLS::Render::Context::Driver>(driverSettings);
+    driver = std::make_unique<NLS::Render::Driver>(driverSettings);
 
     const auto runtimeReadiness = driver->EvaluateEditorMainRuntimeReadiness(graphicsBackend);
     if (runtimeReadiness.primaryWarning.has_value())
@@ -1182,16 +1200,16 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
     if (runtimeReadiness.detailWarning.has_value())
         NLS_LOG_WARNING(runtimeReadiness.detailWarning.value());
 
-    const auto explicitDevice = Render::Context::DriverRendererAccess::GetExplicitDevice(*driver);
+    const auto explicitDevice = Render::DriverRendererAccess::GetExplicitDevice(*driver);
     if (explicitDevice != nullptr)
     {
         const auto capabilities = explicitDevice->GetCapabilities();
         m_sceneRenderingAvailable = capabilities.GetFeature(
-            Render::RHI::RHIDeviceFeature::CurrentSceneRenderer).supported;
+            Render::RHIDeviceFeature::CurrentSceneRenderer).supported;
     }
 
     const bool metalNativeViewportRuntime =
-        graphicsBackend == Render::Settings::EGraphicsBackend::METAL &&
+        graphicsBackend == Render::EGraphicsBackend::METAL &&
         !m_sceneRenderingAvailable;
     if (runtimeReadiness.primaryWarning.has_value() && !metalNativeViewportRuntime)
     {
@@ -1204,11 +1222,11 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
             "native Metal viewport path while the generic deferred scene renderer remains unavailable.");
     }
 
-    if (driver == nullptr || driver->GetActiveGraphicsBackend() == Render::Settings::EGraphicsBackend::NONE)
+    if (driver == nullptr || driver->GetActiveGraphicsBackend() == Render::EGraphicsBackend::NONE)
     {
         const std::string message =
             "Editor startup failed: could not create a usable RHI device for backend " +
-            std::string(Render::Settings::ToString(graphicsBackend)) + ".";
+            std::string(Render::ToString(graphicsBackend)) + ".";
         NLS_LOG_ERROR(message);
         throw std::runtime_error(message);
     }
@@ -1216,8 +1234,7 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
     PresentStartupProgressFrame("Creating editor swapchain", 0.24f);
     const auto initialFramebufferSize = window->GetFramebufferSize();
     if (!driver->CreatePlatformSwapchain(
-        window->GetGlfwWindow(),
-        window->GetNativeWindowHandle(),
+        *window,
         static_cast<uint32_t>(initialFramebufferSize.x),
         static_cast<uint32_t>(initialFramebufferSize.y),
         launchOptions.verticalSynchronization))
@@ -1227,7 +1244,7 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
         throw std::runtime_error(message);
     }
     NLS_LOG_INFO(std::string("Editor swapchain vsync: ") + (launchOptions.verticalSynchronization ? "enabled" : "disabled") + " (project launch options)");
-    NLS::Core::ServiceLocator::Provide<NLS::Render::Context::Driver>(*driver);
+    NLS::Core::ServiceLocator::Provide<NLS::Render::Driver>(*driver);
     NLS::Core::ServiceLocator::Provide<NLS::Windowing::Window>(*window);
 
     if (const auto pickingReadbackWarning = driver->GetEditorPickingReadbackWarning();
@@ -1236,38 +1253,43 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
         NLS_LOG_WARNING(pickingReadbackWarning.value());
     }
 
-    uiManager = std::make_unique<NLS::UI::UIManager>(
-        window->GetGlfwWindow(),
-        driverSettings.graphicsBackend,
-        UI::EStyle::ALTERNATIVE_DARK);
-
-    // Register the icon-font subset before the first font atlas build. Runtime/UI
-    // consumes the codepoints; it does not include editor headers.
+    NLS::UI::SetSharedUIFontAtlasFontPath(std::filesystem::path(editorAssetsPath) / "Fonts" / "inter" / "inter-regular.ttf");
+    // CJK text falls back to an OS face, the same chain the standalone Game uses.
+    NLS::UI::SetUIFallbackFontFinder([]
     {
-        std::vector<ImWchar> iconCodepoints;
-        for (const char32_t codepoint : NLS::Editor::Icons::DefaultGlyphCodepoints())
-            iconCodepoints.push_back(static_cast<ImWchar>(codepoint));
-        uiManager->SetFontIconCodepoints(std::move(iconCodepoints));
-    }
-
-    uiManager->EnableSystemFontFallback();
-    uiManager->LoadFont("Ruda_Big", editorAssetsPath + "/Fonts/Ruda-Bold.ttf", 16);
-    uiManager->LoadFont("Ruda_Small", editorAssetsPath + "/Fonts/Ruda-Bold.ttf", 12);
-    uiManager->LoadFont("Ruda_Medium", editorAssetsPath + "/Fonts/Ruda-Bold.ttf", 14);
-    uiManager->UseFont("Ruda_Medium");
-    const auto layoutPath = std::filesystem::path(p_projectPath) / "UserSettings" / "layout.ini";
-    EnsureEditorLayoutFileReady(layoutPath, std::filesystem::path(editorAssetsPath) / "Settings" / "layout.ini");
-
-    // Set up swapchain resize callback to notify UI before resize.
-    driver->SetSwapchainWillResizeCallback([uiManager = uiManager.get()]() {
-        if (uiManager != nullptr)
-            uiManager->NotifySwapchainWillResize();
+        std::vector<std::filesystem::path> faces;
+        if (const auto cjk = NLS::Platform::FindSystemCjkFont(); cjk.has_value())
+            faces.push_back(*cjk);
+        return faces;
     });
-
-    uiManager->SetEditorLayoutSaveFilename(layoutPath.string());
-    uiManager->SetEditorLayoutAutosaveFrequency(60.0f);
-    uiManager->EnableEditorLayoutSave(true);
-    uiManager->EnableDocking(true);
+    (void)NLS::UI::EnsureSharedUIFallbackFont();
+    // One 90pt SDF glyph serves every editor text size, so opening a window at a
+    // new size no longer rasterizes and uploads a fresh glyph cohort.
+    NLS::UI::GetSharedUIFontAtlas().SetSdfSamplingPixelSize(90u);
+    NLS::UI::GetSharedUIFontAtlas().SetSdfEnabled(true);
+    // Phase 6 decision: prewarm only the chrome charset the first frames paint.
+    // With 90pt SDF these glyphs serve every editor size, so this is one
+    // generation step instead of a per-window upload burst. Logged with the
+    // Phase 0 counters so the decision stays measurable.
+    {
+        const auto prewarmStarted = std::chrono::steady_clock::now();
+        const auto prewarmed = NLS::UI::PrewarmSharedUIFontAtlas(
+            " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            "[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
+            90u);
+        const auto prewarmMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - prewarmStarted).count();
+        const auto& atlas = NLS::UI::GetSharedUIFontAtlas();
+        NLS_LOG_INFO("[Startup] Font atlas prewarm: glyphs=" + std::to_string(prewarmed) +
+            " pages=" + std::to_string(atlas.GetPages().size()) +
+            " contentGeneration=" + std::to_string(atlas.GetContentGeneration()) +
+            " sdf=" + std::to_string(atlas.IsSdfEnabled() ? 1 : 0) +
+            " samplingSize=" + std::to_string(atlas.GetSdfSamplingPixelSize()) +
+            " ms=" + std::to_string(prewarmMs));
+    }
+    driver->SetSwapchainWillResizeCallback([renderDriver = driver.get()] {
+        Render::DriverUIAccess::NotifyUiOverlaySwapchainWillResize(*renderDriver);
+    });
 
     PresentStartupProgressFrame("Registering resource services", 0.30f);
 
@@ -1276,14 +1298,31 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
     NLS::Core::ServiceLocator::Provide<ShaderManager>(shaderManager);
     NLS::Core::ServiceLocator::Provide<MaterialManager>(materialManager);
     NLS::Core::ServiceLocator::Provide<ResourceLifetimeRegistry>(resourceLifetimeRegistry);
-    RefreshRuntimeAssetDatabaseFromArtifactDB();
+    NLS::UI::SetUIDocumentResourceResolver(NLS::Engine::CreateRuntimeUIDocumentResourceResolver());
+    const auto manifestWaitBegin = std::chrono::steady_clock::now();
+    if (m_runtimeAssetRefreshTask.valid())
+    {
+        m_runtimeAssetRefreshTask.wait();
+        // The file stamp also catches publication by an external process.
+        if (startupStamp == NLS::Core::ArtifactDatabaseDataFileStamp(startupDatabasePath))
+            PumpRuntimeAssetDatabaseRefresh();
+        else
+            m_runtimeAssetRefreshTask = {};
+    }
+    const auto manifestWaitEnd = std::chrono::steady_clock::now();
+    const bool usedStartupSnapshot = runtimeAssetDatabase != nullptr;
+    if (usedStartupSnapshot)
+        WarmSessionPrefabArtifactDatabase(std::filesystem::path(projectPath));
+    else
+        RefreshRuntimeAssetDatabaseFromArtifactDB();
+    NLS_LOG_INFO("[Startup] Runtime manifest preparation windowMs=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(manifestWaitBegin - manifestReadBegin).count()) + " joinAndPublishMs=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(manifestWaitEnd - manifestWaitBegin).count()) + " reused=" + (usedStartupSnapshot ? "true" : "false"));
     if (m_sceneRenderingAvailable)
-        NLS::Engine::Rendering::BaseSceneRenderer::PreloadSceneFallbackShader(shaderManager, false);
+        NLS::Engine::BaseSceneRenderer::PreloadSceneFallbackShader(shaderManager, false);
 
     PresentStartupProgressFrame("Preparing editor resources", 0.34f);
 
     /* Editor resources */
-    editorResources = std::make_unique<Editor::Core::EditorResources>(editorAssetsPath, projectAssetsPath);
+    editorResources = std::make_unique<EditorResources>(editorAssetsPath, projectAssetsPath);
     PresentStartupProgressFrame("Loading editor helper shaders and models", 0.38f);
     if (m_sceneRenderingAvailable)
         editorResources->PreloadStartupResources();
@@ -1293,28 +1332,24 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
     PresentStartupProgressFrame("Registering runtime services", 0.50f);
 
     /* Service Locator providing */
-    NLS::Core::ServiceLocator::Provide<NLS::UI::UIManager>(*uiManager);
     NLS::Core::ServiceLocator::Provide(taskProgress);
 
 
-    NLS::Core::ServiceLocator::Provide<NLS::Windowing::Inputs::InputManager>(*inputManager);
-    NLS::Core::ServiceLocator::Provide<NLS::Engine::SceneSystem::SceneManager>(sceneManager);
+    NLS::Core::ServiceLocator::Provide<NLS::Windowing::InputManager>(*inputManager);
+    NLS::Core::ServiceLocator::Provide<NLS::Engine::SceneManager>(sceneManager);
 
     importTaskProgress = std::make_unique<EditorImportTaskProgress>(taskProgress, importProgressTracker);
-    importProgressTracker.Subscribe([this](const NLS::Editor::Assets::ImportProgressEvent& event)
+    importProgressTracker.Subscribe([this](const NLS::Editor::ImportProgressEvent& event)
     {
         if (!ShouldShowNativeTaskProgress(event))
             return;
 
-        NLS::Editor::Assets::EditorAssetDatabase database;
-        const auto status = database.GetImportProgressStatus(event.terminalStatus == Assets::ImportJobTerminalStatus::None
-            ? std::optional<NLS::Editor::Assets::ImportProgressEvent>(event)
-            : std::nullopt);
-        if (event.terminalStatus == Assets::ImportJobTerminalStatus::None)
+        const auto status = NLS::Editor::AssetDatabase::GetImportProgressStatus(event.terminalStatus == ImportJobTerminalStatus::None ? std::optional<NLS::Editor::ImportProgressEvent>(event) : std::nullopt);
+        if (event.terminalStatus == ImportJobTerminalStatus::None)
         {
             auto task = importTaskProgress->FindTask(event.jobId);
             const auto current = importProgressTracker.GetCurrentEvent(event.jobId);
-            if (!task || !current || current->terminalStatus != Assets::ImportJobTerminalStatus::None)
+            if (!task || !current || current->terminalStatus != ImportJobTerminalStatus::None)
                 return;
             std::function<void()> cancelHandler;
             if (status.cancellable && !event.cancellationRequested)
@@ -1336,7 +1371,7 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
             if (const auto activeEvent = importProgressTracker.GetActiveEvent();
                 activeEvent && ShouldShowNativeTaskProgress(*activeEvent))
             {
-                const auto activeStatus = database.GetImportProgressStatus(activeEvent);
+                const auto activeStatus = NLS::Editor::AssetDatabase::GetImportProgressStatus(activeEvent);
                 std::function<void()> cancelHandler;
                 if (activeStatus.cancellable && !activeEvent->cancellationRequested)
                 {
@@ -1353,8 +1388,8 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
                         activeStatus.normalizedProgress,
                         std::move(cancelHandler), std::move(task));
             }
-            const auto terminal = event.terminalStatus == Assets::ImportJobTerminalStatus::Succeeded
-                ? EditorTaskState::Succeeded : event.terminalStatus == Assets::ImportJobTerminalStatus::Cancelled
+            const auto terminal = event.terminalStatus == ImportJobTerminalStatus::Succeeded
+                ? EditorTaskState::Succeeded : event.terminalStatus == ImportJobTerminalStatus::Cancelled
                 ? EditorTaskState::Cancelled : EditorTaskState::Failed;
             CompleteTaskProgress(event.jobId.value, event.message, terminal);
         }
@@ -1365,16 +1400,16 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
     // Compile against this Editor's contract before loading any managed code.
     // CoreCLR keeps its first Nullus.Managed assembly for the process lifetime.
     scriptingOptions.enableCSharp = false;
-    const auto deployedScriptApi = NLS::Platform::Process::ResolveInstallResourceRoots().installRoot / "Scripts" / "Api";
-    if (std::filesystem::is_regular_file(deployedScriptApi / "ScriptApi.bin"))
+    const auto deployedScriptApi = NLS::Platform::ResolveInstallResourceRoots().installRoot / "Scripts" / "Api";
+    if (NLS::Core::FilesystemQuery::IsRegularFile(deployedScriptApi / "ScriptApi.bin").value)
         scriptingOptions.scriptApiDirectory = deployedScriptApi;
     // Debugger protocols are context-scoped and driven by the project
     // settings.  Keep the defaults off for existing projects, while allowing
     // an explicitly enabled Play session to start both debugger backends
     // before the first script lifecycle callback.
-    scriptingOptions.enableLuaPanda = projectSettings.GetOrDefault<bool>("lua_panda_debugging", false);
+    scriptingOptions.enableLuaPanda = EditorSettings::GetDebuggingSettingsObject().luaPandaDebugging;
     scriptingOptions.luaPandaHost = "127.0.0.1";
-    const auto configuredLuaPort = projectSettings.GetOrDefault<int>("lua_panda_port", 8818);
+    const auto configuredLuaPort = EditorSettings::GetDebuggingSettingsObject().luaPandaPort;
     scriptingOptions.luaPandaPort = configuredLuaPort > 0 && configuredLuaPort <= 65535
         ? static_cast<uint16_t>(configuredLuaPort)
         : 8818;
@@ -1402,7 +1437,7 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
                 "C# debugger attach will not work. The Editor did not modify the environment.");
         }
         NLS::Scripting::ScriptDebugSettings debugSettings;
-        debugSettings.enableCSharpDebugging = projectSettings.GetOrDefault<bool>("csharp_debugging", false);
+        debugSettings.enableCSharpDebugging = EditorSettings::GetDebuggingSettingsObject().csharpDebugging;
         // The setup helper may have disabled LuaPanda when this Editor was
         // built without the optional debugger (Release/Player).  Reflect the
         // effective capability instead of replaying the persisted request and
@@ -1410,15 +1445,15 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
         debugSettings.enableLuaPanda = scriptingSetup.luaPandaEnabled;
         debugSettings.luaPandaHost = scriptingOptions.luaPandaHost;
         debugSettings.luaPandaPort = scriptingOptions.luaPandaPort;
-        debugSettings.stopOnEntry = projectSettings.GetOrDefault<bool>("stop_on_entry", false);
+        debugSettings.stopOnEntry = EditorSettings::GetDebuggingSettingsObject().stopOnEntry;
         scriptDebugService = std::make_unique<NLS::Scripting::ScriptDebugService>(scriptRuntime, debugSettings);
         scriptDebugService->SetDiagnosticOpener([this](const NLS::Scripting::ScriptError& error)
         {
-            const auto configuredPath = projectSettings.GetOrDefault<std::string>("vscode_path", "");
+            const auto configuredPath = EditorSettings::GetDebuggingSettingsObject().vscodePath;
             const std::filesystem::path vscodePath = configuredPath.empty()
                 ? std::filesystem::path{}
                 : std::filesystem::path(configuredPath);
-            const auto result = NLS::Editor::Debug::ExternalCodeEditor::Open(
+            const auto result = NLS::Editor::ExternalCodeEditor::Open(
                 error.sourcePath,
                 error.line,
                 error.column,
@@ -1427,7 +1462,7 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
                 NLS_LOG_WARNING("Unable to open script diagnostic: " + result.errorMessage);
             return result.success;
         });
-        managedScriptDebugSession = std::make_unique<NLS::Editor::Scripting::ManagedScriptDebugSession>(
+        managedScriptDebugSession = std::make_unique<NLS::Editor::ManagedScriptDebugSession>(
             scriptRuntime,
             std::filesystem::path(projectPath),
             scriptingSetup.scriptApiDirectory / "ScriptApi.json");
@@ -1441,13 +1476,13 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
         const bool autoBuildCSharp = false;
 #endif
         managedScriptDebugSession->SetEnabled(autoBuildCSharp || debugSettings.enableCSharpDebugging);
-        if ((autoBuildCSharp || debugSettings.enableCSharpDebugging) &&
-            !managedScriptDebugSession->StartBuild())
-            NLS_LOG_WARNING("C# debug session could not start its repository-local .NET 8 build.");
+        // The build starts in the startup scene restore step and is awaited there before the
+        // scene becomes usable (the startup import is forced synchronous, including scripts). It
+        // is not started here because the graphics/scene context does not exist yet.
         NLS_LOG_INFO(
             "Editor scripting runtime initialized (Lua=" +
             std::string(scriptingSetup.luaRegistered ? "on" : "off") +
-            ", C#=" + std::string(autoBuildCSharp ? "building" : "off") +
+            ", C#=" + std::string(autoBuildCSharp ? "deferred" : "off") +
             ", schema=" + scriptRuntime.GetApi().GetSchemaHashHex() + ").");
 
         // The managed editor assembly hosts SerializedObject/SerializedProperty.
@@ -1459,10 +1494,10 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
                 scriptRuntime.GetBackend(NLS::Scripting::ScriptLanguage::CSharp)))
         {
             const auto managedEditorAssembly =
-                NLS::Editor::Serialization::ResolveManagedEditorAssembly(scriptingSetup.managedAssembly);
+                NLS::Editor::ResolveManagedEditorAssembly(scriptingSetup.managedAssembly);
             if (!managedEditorAssembly.empty())
             {
-                const auto bridge = NLS::Editor::Serialization::InstallManagedSerializationBridge(
+                const auto bridge = NLS::Editor::InstallManagedSerializationBridge(
                     csharpBackend->GetHost(),
                     managedEditorAssembly);
                 if (bridge.installed)
@@ -1482,7 +1517,7 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
                 // CustomEditor/EditorWindow registered there can drive the
                 // Inspector and create tool windows.  A project without an
                 // Editor directory simply keeps the native-only surface.
-                const auto editorScriptsAssembly = NLS::Editor::Scripting::ResolveEditorScriptsAssembly(
+                const auto editorScriptsAssembly = NLS::Editor::ResolveEditorScriptsAssembly(
                     managedEditorAssembly.parent_path());
                 if (!editorScriptsAssembly.empty())
                 {
@@ -1490,7 +1525,7 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
                     // a failure here degrades to the native-only surface.
                     try
                     {
-                        const auto scriptBridge = NLS::Editor::Scripting::InstallEditorScriptBridge(
+                        const auto scriptBridge = NLS::Editor::InstallEditorScriptBridge(
                             csharpBackend->GetHost(),
                             managedEditorAssembly,
                             editorScriptsAssembly);
@@ -1520,19 +1555,19 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
         }
     }
 
-    const auto editorExecutable = NLS::Platform::Process::GetCurrentExecutablePath();
+    const auto editorExecutable = NLS::Platform::GetCurrentExecutablePath();
     const auto brokerExecutable = editorExecutable.parent_path() /
 #ifdef _WIN32
         "NullusDebugBroker.exe";
 #else
         "NullusDebugBroker";
 #endif
-    const auto debugWorkspace = NLS::Editor::Debug::GenerateProjectDebugWorkspace(
+    const auto debugWorkspace = NLS::Editor::GenerateProjectDebugWorkspace(
         std::filesystem::path(projectPath),
         editorExecutable,
         brokerExecutable,
         scriptingOptions.luaPandaPort,
-        projectSettings.GetOrDefault<bool>("stop_on_entry", false));
+        EditorSettings::GetDebuggingSettingsObject().stopOnEntry);
     if (!debugWorkspace.success)
     {
         NLS_LOG_WARNING("Project debug workspace could not be generated: " + debugWorkspace.errorMessage);
@@ -1541,7 +1576,7 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
     {
         if (!editorDebugEndpoint)
         {
-            editorDebugEndpoint = std::make_unique<NLS::Editor::Debugging::EditorDebugEndpoint>(
+            editorDebugEndpoint = std::make_unique<NLS::Editor::EditorDebugEndpoint>(
                 debugWorkspace.manifest.projectRoot,
                 debugWorkspace.manifest.projectId,
                 editorExecutable);
@@ -1569,9 +1604,9 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
                         {
                             switch (managedScriptDebugSession->GetPreparation().state)
                             {
-                            case NLS::Editor::Scripting::ManagedDebugPreparationState::Building: return std::string("Building");
-                            case NLS::Editor::Scripting::ManagedDebugPreparationState::LoadingRuntime: return std::string("LoadingRuntime");
-                            case NLS::Editor::Scripting::ManagedDebugPreparationState::Failed: return std::string("Failed");
+                            case NLS::Editor::ManagedDebugPreparationState::Building: return std::string("Building");
+                            case NLS::Editor::ManagedDebugPreparationState::LoadingRuntime: return std::string("LoadingRuntime");
+                            case NLS::Editor::ManagedDebugPreparationState::Failed: return std::string("Failed");
                             default: break;
                             }
                         }
@@ -1672,7 +1707,7 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
                     if (managedScriptDebugSession)
                     {
                         const auto& preparation = managedScriptDebugSession->GetPreparation();
-                        response["managedReady"] = preparation.state == NLS::Editor::Scripting::ManagedDebugPreparationState::Ready;
+                        response["managedReady"] = preparation.state == NLS::Editor::ManagedDebugPreparationState::Ready;
                         response["assembly"] = preparation.assembly.string();
                         response["symbols"] = preparation.symbols.string();
                         response["message"] = preparation.status.message;
@@ -1710,30 +1745,41 @@ Editor::Core::Context::Context(const std::string& p_projectPath, const std::stri
             editorDebugEndpoint.reset();
         }
     }
-    m_sceneLoadListener = sceneManager.SceneLoadEvent.AddListener([this]
+    const auto bindSceneScripts = [this](NLS::Engine::Scene* scene)
     {
-        if (auto* scene = sceneManager.GetCurrentScene())
-        {
-            BindScriptComponentsToRuntime(scene, scriptRuntime, std::filesystem::path(projectAssetsPath));
-            m_sceneComponentAddedListener = scene->ComponentAddedEvent.AddListener([this](auto* component)
-            {
-                BindScriptComponentToRuntime(component, scriptRuntime, std::filesystem::path(projectAssetsPath));
-            });
-        }
-    });
-    if (auto* scene = sceneManager.GetCurrentScene())
-    {
+        if (!scene)
+            return;
         BindScriptComponentsToRuntime(scene, scriptRuntime, std::filesystem::path(projectAssetsPath));
-        m_sceneComponentAddedListener = scene->ComponentAddedEvent.AddListener([this](auto* component)
+        if (m_sceneComponentAddedListeners.contains(scene))
+            return;
+        m_sceneComponentAddedListeners.emplace(scene, scene->ComponentAddedEvent.AddListener([this](auto* component)
         {
             BindScriptComponentToRuntime(component, scriptRuntime, std::filesystem::path(projectAssetsPath));
-        });
-    }
+        }));
+    };
+    m_sceneLoadListener = sceneManager.SceneLoadEvent.AddListener([this, bindSceneScripts]
+    {
+        bindSceneScripts(sceneManager.GetCurrentScene());
+    });
+    m_sceneAddedListener = sceneManager.SceneAddedEvent.AddListener([bindSceneScripts](NLS::Engine::Scene& scene)
+    {
+        bindSceneScripts(&scene);
+    });
+    m_sceneRemovingListener = sceneManager.SceneRemovingEvent.AddListener([this](NLS::Engine::Scene& scene)
+    {
+        const auto found = m_sceneComponentAddedListeners.find(&scene);
+        if (found == m_sceneComponentAddedListeners.end())
+            return;
+        scene.ComponentAddedEvent.RemoveListener(found->second);
+        m_sceneComponentAddedListeners.erase(found);
+    });
+    for (const auto& scene : sceneManager.GetLoadedScenes())
+        bindSceneScripts(scene.scene);
 
     ApplyProjectSettings();
 }
 
-void Editor::Core::Context::SetDebugControlCallbacks(
+void Context::SetDebugControlCallbacks(
     std::function<void()> enterPlay,
     std::function<void()> pausePlay,
     std::function<void()> resumePlay,
@@ -1749,26 +1795,40 @@ void Editor::Core::Context::SetDebugControlCallbacks(
     debugStateProvider = std::move(stateProvider);
 }
 
-Editor::Core::Context::~Context()
+Context::~Context()
 {
+    NLS::Editor::AssetDatabase::Shutdown();
+    // Application construction can fail after PostEngine. Close remains
+    // idempotent and must precede destruction of scripting/resources/devices.
+    NLS::Core::CloseHostModules();
     if (m_sceneLoadListener != NLS::InvalidListenerID)
     {
         sceneManager.SceneLoadEvent.RemoveListener(m_sceneLoadListener);
         m_sceneLoadListener = NLS::InvalidListenerID;
     }
-    if (auto* scene = sceneManager.GetCurrentScene();
-        scene && m_sceneComponentAddedListener != NLS::InvalidListenerID)
+    if (m_sceneAddedListener != NLS::InvalidListenerID)
     {
-        scene->ComponentAddedEvent.RemoveListener(m_sceneComponentAddedListener);
-        m_sceneComponentAddedListener = NLS::InvalidListenerID;
+        sceneManager.SceneAddedEvent.RemoveListener(m_sceneAddedListener);
+        m_sceneAddedListener = NLS::InvalidListenerID;
     }
+    if (m_sceneRemovingListener != NLS::InvalidListenerID)
+    {
+        sceneManager.SceneRemovingEvent.RemoveListener(m_sceneRemovingListener);
+        m_sceneRemovingListener = NLS::InvalidListenerID;
+    }
+    for (const auto& [scene, listener] : m_sceneComponentAddedListeners)
+        if (scene && listener != NLS::InvalidListenerID)
+            scene->ComponentAddedEvent.RemoveListener(listener);
+    m_sceneComponentAddedListeners.clear();
     if (driver != nullptr)
         driver->SetSwapchainWillResizeCallback(nullptr);
     DrainJobSystem();
+    if (m_runtimeAssetRefreshTask.valid())
+        m_runtimeAssetRefreshTask.wait();
     ShutdownThreadedRendering();
     // A second live application/driver may still use the process-wide graph.
-    if (!NLS::Render::Context::RenderingThreadSystem::HasRenderingThreadOwners())
-        NLS::Base::TaskGraph::ShutdownGlobalTaskGraph();
+    if (!NLS::Render::RenderingThreadSystem::HasRenderingThreadOwners())
+        NLS::Base::ShutdownGlobalTaskGraph();
     m_jobSystemLifetime.Shutdown();
 
     // Resident preview packages contain ResourceHandles whose destructors
@@ -1783,100 +1843,208 @@ Editor::Core::Context::~Context()
 
     // Drop UI texture registrations while the driver and texture manager are
     // still alive; the resolver caches RHI texture views.
-    NLS::Engine::UI::ClearUIDocumentResourceResolver();
+    NLS::UI::ClearUIDocumentResourceResolver();
 
     meshManager.UnloadResources();
     textureManager.UnloadResources();
     shaderManager.UnloadResources();
     materialManager.UnloadResources();
 
-    NLS::Core::ServiceLocator::Remove<NLS::Engine::Assets::RuntimeAssetDatabase>();
+    NLS::Core::ServiceLocator::Remove<NLS::Engine::AssetLoadService>();
+    NLS::Core::ServiceLocator::Remove<NLS::Engine::RuntimeAssetDatabase>();
+    if (runtimeAssetDatabase)
+        runtimeAssetDatabase->Deactivate();
     NLS::Core::ServiceLocator::Remove<MaterialManager>();
     NLS::Core::ServiceLocator::Remove<ShaderManager>();
     NLS::Core::ServiceLocator::Remove<TextureManager>();
     NLS::Core::ServiceLocator::Remove<MeshManager>();
     NLS::Core::ServiceLocator::Remove<ResourceLifetimeRegistry>();
+    // The process plugin host survives a project switch. Project services must
+    // disappear before PreEngine runs again, rather than expose dead pointers
+    // until the next Context happens to overwrite them.
+    const auto removeOwnedService=[]<typename T>(T* service) {
+        if (service && NLS::Core::ServiceLocator::Contains<T>() &&
+            &NLS::Core::ServiceLocator::Get<T>()==service)
+            NLS::Core::ServiceLocator::Remove<T>();
+    };
+    removeOwnedService(this);
+    removeOwnedService(driver.get());
+    removeOwnedService(window.get());
+    removeOwnedService(inputManager.get());
+    removeOwnedService(&sceneManager);
+    removeOwnedService(&taskProgress);
 }
 
-void Editor::Core::Context::ShutdownThreadedRendering()
+void Context::ShutdownThreadedRendering()
 {
     if (driver != nullptr)
     {
         driver->SetSwapchainWillResizeCallback(nullptr);
-        NLS::Engine::Rendering::SceneRenderStoreRegistry::ReleaseAll();
+        NLS::Engine::SceneRenderStoreRegistry::ReleaseAll();
         driver->ShutdownThreadedRendering();
     }
 }
 
-void Editor::Core::Context::DrainJobSystem()
+void Context::DrainJobSystem()
 {
     if (m_jobSystemLifetime.ownsJobSystem)
-        NLS::Base::Jobs::DrainAcceptedJobs([]
+        NLS::Base::DrainAcceptedJobs([]
         {
-            (void)NLS::Render::Context::RenderingThreadSystem::PumpGameThreadTasks(64u);
+            (void)NLS::Render::RenderingThreadSystem::PumpGameThreadTasks(64u);
         });
 }
 
-void Editor::Core::Context::ResetProjectSettings()
+void Context::ResetProjectSettings()
 {
     projectSettings.RemoveAll();
-    projectSettings.Add<float>("gravity", -9.81f);
-    projectSettings.Add<int>("x_resolution", 1280);
-    projectSettings.Add<int>("y_resolution", 720);
-    projectSettings.Add<bool>("fullscreen", false);
+    // The display mode, by name (PlayerSettings d3d11FullscreenMode). Kept beside the boolean
+    // rather than replacing it so an existing project file keeps loading: the boolean still
+    // means what it always did (borderless), and this key is the form Game
+    // reads first. See Project/Game/Core/Context.cpp ResolveDisplayMode.
+    projectSettings.Add<std::string>("fullscreen_mode", "Windowed");
     projectSettings.Add<std::string>("executable_name", "Game");
     projectSettings.Add<std::string>("start_scene", "");
     projectSettings.Add<std::string>("last_opened_scene", "");
-    projectSettings.Add<bool>("vsync", true);
-    projectSettings.Add<bool>("multi_sampling", true);
-    projectSettings.Add<int>("samples", 4);
-    projectSettings.Add<std::string>("graphics_backend", Render::Settings::ToString(Render::Settings::GetPhase1RequiredRuntimeBackend()));
     projectSettings.Add<int>("opengl_major", 4);
     projectSettings.Add<int>("opengl_minor", 3);
-    projectSettings.Add<bool>("dev_build", true);
-    projectSettings.Add<std::string>("vscode_path", "");
-    projectSettings.Add<bool>("csharp_debugging", false);
-    projectSettings.Add<bool>("lua_panda_debugging", false);
-    projectSettings.Add<int>("lua_panda_port", 8818);
-    projectSettings.Add<bool>("stop_on_entry", false);
 }
 
-bool Editor::Core::Context::IsProjectSettingsIntegrityVerified()
+bool Context::IsProjectSettingsIntegrityVerified()
 {
-    return projectSettings.IsKeyExisting("gravity") && projectSettings.IsKeyExisting("x_resolution") && projectSettings.IsKeyExisting("y_resolution") && projectSettings.IsKeyExisting("fullscreen") && projectSettings.IsKeyExisting("executable_name") && projectSettings.IsKeyExisting("start_scene") && projectSettings.IsKeyExisting("vsync") && projectSettings.IsKeyExisting("multi_sampling") && projectSettings.IsKeyExisting("samples") && projectSettings.IsKeyExisting("graphics_backend") && projectSettings.IsKeyExisting("opengl_major") && projectSettings.IsKeyExisting("opengl_minor") && projectSettings.IsKeyExisting("dev_build");
+    return projectSettings.IsKeyExisting("executable_name") && projectSettings.IsKeyExisting("start_scene") && projectSettings.IsKeyExisting("opengl_major") && projectSettings.IsKeyExisting("opengl_minor");
 }
 
-void Editor::Core::Context::ApplyProjectSettings()
+void Context::ApplyProjectSettings()
 {
 }
 
-bool Editor::Core::Context::RefreshRuntimeAssetDatabaseFromArtifactDB()
+bool Context::RefreshRuntimeAssetDatabaseFromArtifactDB()
 {
-    runtimeAssetDatabase = LoadEditorRuntimeAssetDatabase(
-        std::filesystem::path(projectPath),
-        true);
-    if (!runtimeAssetDatabase.has_value())
-    {
-        if (NLS::Core::ServiceLocator::Contains<NLS::Engine::Assets::RuntimeAssetDatabase>())
-            NLS::Core::ServiceLocator::Remove<NLS::Engine::Assets::RuntimeAssetDatabase>();
+    const auto revision = std::pair{
+        m_artifactCommitRevision ? m_artifactCommitRevision->load(std::memory_order_acquire) : 0u,
+        m_manualRuntimeAssetRefreshRevision};
+    auto snapshot = LoadEditorRuntimeManifestSnapshot(std::filesystem::path(projectPath), true);
+    // Keep the last valid snapshot when a concurrent import has not published one yet.
+    if (!snapshot)
         return false;
-    }
-
-    NLS::Core::ServiceLocator::Provide<NLS::Engine::Assets::RuntimeAssetDatabase>(*runtimeAssetDatabase);
-    NLS_LOG_INFO(
-        "Editor runtime asset database refreshed from ArtifactDB: entries=" +
-        std::to_string(runtimeAssetDatabase->GetManifest().entries.size()));
+    PublishRuntimeAssetDatabase(CreateEditorRuntimeAssetDatabase(std::move(*snapshot), projectPath));
+    WarmSessionPrefabArtifactDatabase(std::filesystem::path(projectPath));
+    m_seenRuntimeAssetRevision = revision;
+    m_appliedRuntimeAssetRevision = revision;
     return true;
 }
 
-NLS::Editor::Assets::StartupAssetPreimportCacheAnalysisTask&
-Editor::Core::Context::GetStartupAssetPreimportCacheAnalysisTask()
+void Context::PublishRuntimeAssetDatabase(NLS::Engine::RuntimeAssetDatabase database)
+{
+    m_pendingRuntimeAssetDatabase = std::make_shared<NLS::Engine::RuntimeAssetDatabase>(std::move(database));
+    if (assetLoadService)
+        assetLoadService->SetManifestSnapshot(m_pendingRuntimeAssetDatabase);
+    else
+    {
+        assetLoadService = std::make_shared<NLS::Engine::AssetLoadService>(
+            m_pendingRuntimeAssetDatabase, projectPath, &resourceLifetimeRegistry);
+        NLS::Engine::BindPublishedGpuAssets(assetLoadService, meshManager, materialManager, textureManager, shaderManager,
+            NLS::Engine::PublishedArtifactMissPolicy::AllowSourceFallback);
+        NLS::Core::ServiceLocator::Provide(*assetLoadService);
+    }
+    AdoptPendingRuntimeAssetDatabase();
+}
+
+void Context::AdoptPendingRuntimeAssetDatabase()
+{
+    if (!m_pendingRuntimeAssetDatabase || !assetLoadService ||
+        assetLoadService->CurrentManifestSnapshot().get() != m_pendingRuntimeAssetDatabase.get())
+        return;
+    // Keep the previous locator target alive until the new pointer is installed.
+    auto previous = std::move(runtimeAssetDatabase);
+    runtimeAssetDatabase = std::move(m_pendingRuntimeAssetDatabase);
+    runtimeAssetDatabase->Activate();
+    NLS::Editor::AssetDatabase::SetResidentPrefabPreviewRegistry(
+        residentPrefabPreviewRegistry, NLS::Editor::MakeProjectEditorAssetRoots(std::filesystem::path(projectPath)));
+    NLS::Core::ServiceLocator::Provide<NLS::Engine::RuntimeAssetDatabase>(*runtimeAssetDatabase);
+    (void)previous;
+    NLS_LOG_INFO(
+        "Editor runtime asset database refreshed from ArtifactDB: entries=" +
+        std::to_string(runtimeAssetDatabase->GetManifest().entries.size()));
+}
+
+void Context::RequestRuntimeAssetDatabaseRefresh()
+{
+    ++m_manualRuntimeAssetRefreshRevision;
+}
+
+void Context::PumpRuntimeAssetDatabaseRefresh()
+{
+    AdoptPendingRuntimeAssetDatabase();
+    if (!m_artifactCommitRevision)
+        return;
+    const auto revision = [this]
+    {
+        return std::pair{m_artifactCommitRevision->load(std::memory_order_acquire),
+            m_manualRuntimeAssetRefreshRevision};
+    };
+    auto current = revision();
+    const auto now = std::chrono::steady_clock::now();
+    if (current != m_seenRuntimeAssetRevision)
+    {
+        m_seenRuntimeAssetRevision = current;
+        m_runtimeAssetRefreshDue = now + std::chrono::milliseconds(200);
+    }
+    if (m_runtimeAssetRefreshTask.valid() &&
+        m_runtimeAssetRefreshTask.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+    {
+        try
+        {
+            auto snapshot = m_runtimeAssetRefreshTask.get();
+            current = revision();
+            if (snapshot && m_inFlightRuntimeAssetRevision == current)
+            {
+                auto database = CreateEditorRuntimeAssetDatabase(std::move(*snapshot), projectPath);
+                const auto databasePath = NLS::Core::ArtifactDatabasePathForProject(projectPath);
+                std::unique_lock databaseLock(
+                    NLS::Core::ArtifactDatabasePathMutex(databasePath), std::try_to_lock);
+                current = revision();
+                if (databaseLock.owns_lock() && m_inFlightRuntimeAssetRevision == current)
+                {
+                    PublishRuntimeAssetDatabase(std::move(database));
+                    m_appliedRuntimeAssetRevision = current;
+                }
+                else if (!databaseLock.owns_lock())
+                    m_runtimeAssetRefreshDue = now + std::chrono::milliseconds(200);
+            }
+            else if (!snapshot)
+                m_runtimeAssetRefreshDue = now + std::chrono::seconds(1);
+        }
+        catch (const std::exception& exception)
+        {
+            NLS_LOG_WARNING("Runtime asset database refresh failed: " + std::string(exception.what()));
+            m_runtimeAssetRefreshDue = now + std::chrono::seconds(1);
+        }
+    }
+    if (m_runtimeAssetRefreshTask.valid() || current == m_appliedRuntimeAssetRevision ||
+        now < m_runtimeAssetRefreshDue)
+        return;
+    m_inFlightRuntimeAssetRevision = current;
+    const auto root = std::filesystem::path(projectPath);
+    try
+    {
+        m_runtimeAssetRefreshTask = StartRuntimeManifestRead(root);
+    }
+    catch (const std::exception& exception)
+    {
+        NLS_LOG_WARNING("Could not schedule runtime asset database refresh: " + std::string(exception.what()));
+        m_runtimeAssetRefreshDue = now + std::chrono::seconds(1);
+    }
+}
+
+NLS::Editor::StartupAssetPreimportCacheAnalysisTask&
+Context::GetStartupAssetPreimportCacheAnalysisTask()
 {
     return m_startupAssetPreimportCacheAnalysisTask;
 }
 
-std::pair<NLS::Editor::Core::AssetFileWatcher, NLS::Editor::Core::AssetFileWatcher>
-Editor::Core::Context::TakeStartupAssetWatchers()
+std::pair<NLS::Editor::AssetFileWatcher, NLS::Editor::AssetFileWatcher>
+Context::TakeStartupAssetWatchers()
 {
     return {
         std::move(m_startupEngineAssetsWatcher),
@@ -1884,27 +2052,55 @@ Editor::Core::Context::TakeStartupAssetWatchers()
     };
 }
 
-void Editor::Core::Context::PresentStartupProgressFrame(
+void Context::SetWaitForStartupAssets(std::function<void()> waiter)
+{
+    waitForStartupAssets = std::move(waiter);
+}
+
+void Context::WaitForStartupAssets()
+{
+    if (waitForStartupAssets)
+        waitForStartupAssets();
+}
+
+void Context::PresentStartupProgressFrame(
     const std::string& label,
-    const float normalizedProgress)
+    const float normalizedProgress,
+    const std::string& detail)
 {
     std::lock_guard lock(m_progressDialogMutex);
+    m_lastStartupProgress = std::max(m_lastStartupProgress, std::clamp(normalizedProgress, 0.0f, 1.0f));
+    if (auto* splash = EditorSplashScreen::Instance();
+        splash != nullptr && splash->SuppressesNativeProgressDialog())
+    {
+        // The splash (still starting, or already visible) is the startup
+        // progress surface; showing the native dialog alongside it duplicates
+        // the same label and progress. Updates while starting are buffered
+        // by the splash and painted once its window appears. The native
+        // dialog is only the fallback for a disabled or failed splash.
+        splash->Update(label, m_lastStartupProgress, detail);
+        return;
+    }
+    if (m_startupShellReady)
+        return;
     if (m_nativeProgressDialog == nullptr)
         m_nativeProgressDialog = std::make_unique<NativeProgressDialog>();
 
-    m_lastStartupProgress = std::max(m_lastStartupProgress, std::clamp(normalizedProgress, 0.0f, 1.0f));
     m_nativeProgressDialog->Update(label, m_lastStartupProgress);
 }
 
-void Editor::Core::Context::CompleteStartupProgress()
+void Context::CompleteStartupProgress()
 {
     std::unique_ptr<NativeProgressDialog> dialog;
     {
         std::lock_guard lock(m_progressDialogMutex);
+        m_startupShellReady = true;
         if (m_nativeProgressDialog != nullptr)
         {
             m_lastStartupProgress = 1.0f;
-            m_nativeProgressDialog->Update("Opening editor", 1.0f);
+            const auto* splash = EditorSplashScreen::Instance();
+            if (splash == nullptr || !splash->SuppressesNativeProgressDialog())
+                m_nativeProgressDialog->Update("Opening editor", 1.0f);
             dialog = std::move(m_nativeProgressDialog);
         }
     }
@@ -1916,18 +2112,32 @@ void Editor::Core::Context::CompleteStartupProgress()
 
     if (window != nullptr)
     {
-        window->Show();
+        if (windowSettings.maximized)
+            window->Maximize();
+        else
+            window->Show();
         window->Focus();
+    }
+
+    if (auto* splash = EditorSplashScreen::Instance();
+        splash != nullptr && splash->SuppressesNativeProgressDialog())
+    {
+        if (splash->IsVisible())
+            splash->Update("Opening editor", 1.0f);
+        // Also hides a still-starting splash so it cannot pop up after the
+        // editor window; Hide() joins the thread, which honours the hide
+        // request as soon as its window exists.
+        splash->Hide();
     }
 }
 
-bool Editor::Core::Context::IsNativeStartupProgressAvailable() const
+bool Context::IsNativeStartupProgressAvailable() const
 {
     std::lock_guard lock(m_progressDialogMutex);
     return m_nativeProgressDialog != nullptr && m_nativeProgressDialog->IsAvailable();
 }
 
-void Editor::Core::Context::PresentTaskProgress(
+void Context::PresentTaskProgress(
     const uint64_t taskKey,
     const std::string& label,
     const float normalizedProgress,
@@ -1964,7 +2174,7 @@ void Editor::Core::Context::PresentTaskProgress(
         false);
 }
 
-void Editor::Core::Context::CompleteTaskProgress(
+void Context::CompleteTaskProgress(
     const uint64_t taskKey,
     const std::string& label,
     const EditorTaskState terminal)
@@ -1999,7 +2209,7 @@ void Editor::Core::Context::CompleteTaskProgress(
     }
 }
 
-void Editor::Core::Context::CompleteTaskProgress(const std::string& label)
+void Context::CompleteTaskProgress(const std::string& label)
 {
     uint64_t key = 0;
     {
@@ -2011,21 +2221,21 @@ void Editor::Core::Context::CompleteTaskProgress(const std::string& label)
     CompleteTaskProgress(key, label);
 }
 
-void Editor::Core::Context::ClearSceneResidentPrefabPreviewLeases()
+void Context::ClearSceneResidentPrefabPreviewLeases()
 {
     sceneResidentPrefabPreviewLeases.clear();
 }
 
-const Render::Settings::EngineDiagnosticsSettings& Editor::Core::Context::GetDiagnosticsSettings() const
+const Render::EngineDiagnosticsSettings& Context::GetDiagnosticsSettings() const
 {
     return m_diagnosticsSettings;
 }
 
-NLS::Editor::Assets::AssetThumbnailFeatureConfig
-Editor::Core::Context::GetAssetThumbnailFeatureConfig() const
+NLS::Editor::AssetThumbnailFeatureConfig
+Context::GetAssetThumbnailFeatureConfig() const
 {
     const auto& settings = m_diagnosticsSettings;
-    NLS::Editor::Assets::AssetThumbnailFeatureConfig config;
+    NLS::Editor::AssetThumbnailFeatureConfig config;
     config.residentPrefabPreview = settings.editorThumbnailResidentPrefabPreview;
     config.previewProxyPool = settings.editorThumbnailPreviewProxyPool;
     config.atlas = settings.editorThumbnailAtlas;

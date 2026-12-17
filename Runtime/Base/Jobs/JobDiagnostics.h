@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Base::Jobs
+namespace NLS::Base
 {
     enum class JobLifecycleState : uint8_t
     {
@@ -66,8 +66,6 @@ namespace NLS::Base::Jobs
     NLS_BASE_API JobDiagnosticSnapshot CopyJobDiagnosticSnapshot();
     NLS_BASE_API void ResetJobDiagnosticsForTesting();
 
-    namespace Internal
-    {
         NLS_BASE_API void SetJobDiagnosticsRuntimeState(bool initialized, uint32_t workerCount, bool enabled);
         NLS_BASE_API bool AreJobDiagnosticsEnabled();
         NLS_BASE_API void RecordJobDiagnostic(
@@ -82,5 +80,4 @@ namespace NLS::Base::Jobs
             uint64_t jobId,
             const char* message,
             const char* threadName = nullptr);
-    }
 }

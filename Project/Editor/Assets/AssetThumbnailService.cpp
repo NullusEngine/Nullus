@@ -1,29 +1,45 @@
 #include "Assets/AssetThumbnailService.h"
+#include "Assets/TexturePreviewBlit.h"
+#include "Assets/ThumbnailJob.h"
+#include "Scripting/EditorScriptHost.h"
+#include "Core/Filesystem/FileSystem.h"
 
 #include "Assets/AssetBrowserPresentation.h"
+#include "Assets/AssetDatabase.h"
 #include "Assets/AssetIconResolver.h"
 #include "Assets/AssetThumbnailPreviewCamera.h"
 #include "Assets/AssetMeta.h"
-#include "Assets/ArtifactDatabaseManifestUtils.h"
+#include "Assets/LocalIdentifier.h"
+#include "Assets/AudioWaveform.h"
+#include "Icons/IconPainter.h"
+#include "Assets/ArtifactDatabasePatch.h"
 #include "Assets/ArtifactLoadTelemetry.h"
 #include "Assets/EditorThumbnailPreviewRenderer.h"
 #include "Assets/EditorAssetDragDropBridge.h"
 #include "Assets/EditorAssetPath.h"
-#include "Assets/NativeArtifactContainer.h"
+#include "Assets/SerializedFile.h"
 #include "Assets/PreviewRenderableSnapshot.h"
 #include "Assets/ResidentPrefabPreviewRegistry.h"
 #include "Core/EditorActions.h"
 #include "Core/ResourceManagement/MeshManager.h"
+#include "Core/ResourceManagement/TextureManager.h"
+#include "Core/ServiceLocator.h"
 #include "Guid.h"
 #include "Image.h"
-#include "Jobs/BackgroundJobQueue.h"
 #include "Jobs/JobSystem.h"
 #include "Profiling/PerformanceStageStats.h"
 #include "Profiling/Profiler.h"
 #include "Serialize/ObjectGraphReader.h"
+#include "Rendering/Assets/HlodProxySchema.h"
 #include "Rendering/Assets/MeshArtifact.h"
 #include "Rendering/Assets/TextureArtifact.h"
+#include "Rendering/Assets/TextureFileIcon.h"
+#include "Rendering/Assets/TextureBuildSettings.h"
+#include "Rendering/Assets/TextureMipGenerator.h"
+#include "Assets/SpriteArtifact.h"
+#include "Engine/Audio/AudioDevice.h"
 #include "Rendering/RHI/RHITypes.h"
+#include "Rendering/RHI/Core/RHIResource.h"
 
 #define STBIWDEF static
 #define STB_IMAGE_WRITE_STATIC
@@ -43,7 +59,9 @@
 #undef stbiw__linear_to_rgbe
 
 #include <algorithm>
+#include <span>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cstddef>
@@ -71,18 +89,38 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include "Core/Filesystem/FileSystemQuery.h"
 #endif
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
+struct PendingTexturePreview
+{
+    std::shared_ptr<TexturePreviewBlitter> blitter;
+    std::vector<uint8_t> uploadPixels;
+    std::vector<WaveformVertex> waveformLines;
+    AssetThumbnailImageSize sourceSize;
+    std::unique_ptr<TexturePreviewReadback> readback;
+    AssetThumbnailCacheEvaluation evaluation;
+    AssetThumbnailRequest metadata;
+    AssetThumbnailImageSize size;
+    bool alphaIsTransparency = false;
+};
+
 namespace
 {
-using NLS::Base::Profiling::PerformanceStageThread;
+using NLS::Base::PerformanceStageThread;
 using AssetThumbnailCancelToken = std::weak_ptr<AssetThumbnailGenerationCancelToken>;
+struct ThumbnailGenerationContext
+{
+    AssetThumbnailCancelToken cancelToken;
+    PendingTexturePreview* texturePreview = nullptr;
+};
+
 using AssetThumbnailGenerator = AssetThumbnailServiceResult (*)(
     const AssetThumbnailRequest&,
     const AssetThumbnailCacheEvaluation&,
-    const AssetThumbnailCancelToken&);
+    const ThumbnailGenerationContext&);
 
 uint64_t MakeAssetThumbnailRequestSessionId()
 {
@@ -179,7 +217,7 @@ void RecordThumbnailGpuPreviewQueueDecisionTelemetry(
     const AssetThumbnailRequest* request = nullptr,
     const size_t count = 0u)
 {
-    if (!NLS::Core::Assets::IsArtifactLoadTelemetryEnabled())
+    if (!NLS::Core::IsArtifactLoadTelemetryEnabled())
         return;
 
     std::string path(decision);
@@ -197,8 +235,8 @@ void RecordThumbnailGpuPreviewQueueDecisionTelemetry(
                 ? "1"
                 : "0");
     }
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailServiceGpuPreviewQueueDecision,
+    NLS::Core::RecordArtifactLoadTelemetry({
+        NLS::Core::ArtifactLoadTelemetryStage::ThumbnailServiceGpuPreviewQueueDecision,
         std::chrono::microseconds(0),
         count,
         std::move(path)
@@ -211,7 +249,7 @@ void RecordThumbnailJobQueueTelemetry(
     const std::string_view queue,
     const std::chrono::microseconds elapsed)
 {
-    if (!NLS::Core::Assets::IsArtifactLoadTelemetryEnabled())
+    if (!NLS::Core::IsArtifactLoadTelemetryEnabled())
         return;
 
     std::string path("thumbnail-job-");
@@ -220,8 +258,8 @@ void RecordThumbnailJobQueueTelemetry(
     path += queue;
     path += "|";
     path += BuildThumbnailRequestTelemetryPath(request);
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailServiceGpuPreviewQueueDecision,
+    NLS::Core::RecordArtifactLoadTelemetry({
+        NLS::Core::ArtifactLoadTelemetryStage::ThumbnailServiceGpuPreviewQueueDecision,
         elapsed,
         0u,
         std::move(path)
@@ -250,7 +288,7 @@ void RecordThumbnailJobResultTelemetry(
     const std::chrono::microseconds elapsed,
     const AssetThumbnailServiceResult& result)
 {
-    if (!NLS::Core::Assets::IsArtifactLoadTelemetryEnabled())
+    if (!NLS::Core::IsArtifactLoadTelemetryEnabled())
         return;
 
     std::string path("thumbnail-job-completed");
@@ -262,8 +300,8 @@ void RecordThumbnailJobResultTelemetry(
     path += result.diagnostic;
     path += "|";
     path += BuildThumbnailRequestTelemetryPath(request);
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailServiceGpuPreviewQueueDecision,
+    NLS::Core::RecordArtifactLoadTelemetry({
+        NLS::Core::ArtifactLoadTelemetryStage::ThumbnailServiceGpuPreviewQueueDecision,
         elapsed,
         0u,
         std::move(path)
@@ -271,14 +309,14 @@ void RecordThumbnailJobResultTelemetry(
 }
 
 void RecordThumbnailRequestBuildTelemetry(
-    const NLS::Core::Assets::ArtifactLoadTelemetryStage stage,
+    const NLS::Core::ArtifactLoadTelemetryStage stage,
     const std::chrono::steady_clock::time_point begin,
     const std::string& path)
 {
-    if (!NLS::Core::Assets::IsArtifactLoadTelemetryEnabled())
+    if (!NLS::Core::IsArtifactLoadTelemetryEnabled())
         return;
 
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
+    NLS::Core::RecordArtifactLoadTelemetry({
         stage,
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - begin),
@@ -291,12 +329,12 @@ class ScopedThumbnailRequestBuildTelemetry
 {
 public:
     ScopedThumbnailRequestBuildTelemetry(
-        const NLS::Core::Assets::ArtifactLoadTelemetryStage stage,
+        const NLS::Core::ArtifactLoadTelemetryStage stage,
         const AssetBrowserItem& item,
         const size_t byteCount = 0u) :
         m_stage(stage),
         m_byteCount(byteCount),
-        m_enabled(NLS::Core::Assets::IsArtifactLoadTelemetryEnabled())
+        m_enabled(NLS::Core::IsArtifactLoadTelemetryEnabled())
     {
         if (!m_enabled)
             return;
@@ -310,7 +348,7 @@ public:
         if (!m_enabled)
             return;
 
-        NLS::Core::Assets::RecordArtifactLoadTelemetry({
+        NLS::Core::RecordArtifactLoadTelemetry({
             m_stage,
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - m_begin),
@@ -320,107 +358,12 @@ public:
     }
 
 private:
-    NLS::Core::Assets::ArtifactLoadTelemetryStage m_stage;
+    NLS::Core::ArtifactLoadTelemetryStage m_stage;
     size_t m_byteCount = 0u;
     bool m_enabled = false;
     std::chrono::steady_clock::time_point m_begin {};
     std::string m_path;
 };
-
-enum class ThumbnailJobQueue
-{
-    Background,
-    Foreground
-};
-
-template <typename Function>
-auto ScheduleThumbnailJobFuture(
-    const char* debugName,
-    Function&& function,
-    const NLS::Base::Jobs::JobPriority priority = NLS::Base::Jobs::JobPriority::Normal,
-    const ThumbnailJobQueue queue = ThumbnailJobQueue::Background)
-{
-    using Result = std::invoke_result_t<std::decay_t<Function>&>;
-
-    struct JobState
-    {
-        std::promise<Result> promise;
-        std::decay_t<Function> function;
-    };
-
-    auto state = std::make_unique<JobState>(JobState {
-        std::promise<Result> {},
-        std::forward<Function>(function),
-    });
-    auto future = state->promise.get_future();
-    auto* statePtr = state.release();
-
-    const auto runFunction = [](void* userData)
-    {
-        std::unique_ptr<JobState> ownedState(static_cast<JobState*>(userData));
-        try
-        {
-            if constexpr (std::is_void_v<Result>)
-            {
-                ownedState->function();
-                ownedState->promise.set_value();
-            }
-            else
-            {
-                ownedState->promise.set_value(ownedState->function());
-            }
-        }
-        catch (...)
-        {
-            ownedState->promise.set_exception(std::current_exception());
-        }
-    };
-    const auto cancelFunction = [](void* userData)
-    {
-        std::unique_ptr<JobState> ownedState(static_cast<JobState*>(userData));
-        try
-        {
-            throw std::runtime_error("thumbnail background job cancelled before execution");
-        }
-        catch (...)
-        {
-            ownedState->promise.set_exception(std::current_exception());
-        }
-    };
-
-    NLS::Base::Jobs::JobHandle handle;
-    if (queue == ThumbnailJobQueue::Foreground)
-    {
-        NLS::Base::Jobs::JobScheduleDesc desc {};
-        desc.userData = statePtr;
-        desc.debugName = debugName;
-        desc.priority = priority;
-        desc.function = runFunction;
-        desc.cancelUserData = statePtr;
-        desc.cancelFunction = cancelFunction;
-        handle = NLS::Base::Jobs::ScheduleJob(desc);
-    }
-    else
-    {
-        NLS::Base::Jobs::BackgroundJobDesc desc {};
-        desc.userData = statePtr;
-        desc.debugName = debugName;
-        desc.priority = priority;
-        desc.function = runFunction;
-        desc.cancelUserData = statePtr;
-        desc.cancelFunction = cancelFunction;
-        handle = NLS::Base::Jobs::ScheduleBackgroundJob(desc);
-    }
-    if (handle.id == 0u)
-    {
-        std::unique_ptr<JobState> ownedState(statePtr);
-        throw std::runtime_error(NLS::Base::Jobs::IsJobSystemInitialized()
-            ? "thumbnail job scheduling rejected"
-            : "thumbnail job scheduling requires initialized JobSystem");
-    }
-
-    return future;
-}
 
 class ScopedThumbnailGenerationStageThread final
 {
@@ -448,22 +391,26 @@ PerformanceStageThread CurrentThumbnailGenerationStageThread()
     return g_thumbnailGenerationStageThread;
 }
 
+NLS::Render::TextureImportSettingsSnapshot SourcePreviewSettings(
+    const std::filesystem::path& projectRoot,
+    const std::string& sourceAssetPath);
+
 AssetThumbnailServiceResult GenerateTextureThumbnail(
     const AssetThumbnailRequest& request,
     const AssetThumbnailCacheEvaluation& evaluation,
-    const AssetThumbnailCancelToken& cancelToken);
+    const ThumbnailGenerationContext& context);
 AssetThumbnailServiceResult GenerateMaterialThumbnail(
     const AssetThumbnailRequest& request,
     const AssetThumbnailCacheEvaluation& evaluation,
-    const AssetThumbnailCancelToken& cancelToken);
-AssetThumbnailServiceResult GenerateModelThumbnail(
-    const AssetThumbnailRequest& request,
-    const AssetThumbnailCacheEvaluation& evaluation,
-    const AssetThumbnailCancelToken& cancelToken);
+    const ThumbnailGenerationContext& context);
 AssetThumbnailServiceResult GeneratePrefabThumbnail(
     const AssetThumbnailRequest& request,
     const AssetThumbnailCacheEvaluation& evaluation,
-    const AssetThumbnailCancelToken& cancelToken);
+    const ThumbnailGenerationContext& context);
+AssetThumbnailServiceResult GenerateAudioWaveformThumbnail(
+    const AssetThumbnailRequest& request,
+    const AssetThumbnailCacheEvaluation& evaluation,
+    const ThumbnailGenerationContext& context);
 bool ShouldRetryLegacyImportedPrefabBudgetFailure(const AssetThumbnailRequest& request);
 
 struct AssetThumbnailKindPolicy
@@ -473,26 +420,21 @@ struct AssetThumbnailKindPolicy
     const char* unsupportedDiagnostic = "thumbnail-generation-unsupported";
 };
 
-constexpr std::array<AssetThumbnailKindPolicy, kAssetThumbnailKindCount> kAssetThumbnailKindPolicies {{
-    { AssetThumbnailKind::Icon, nullptr, "thumbnail-generation-unsupported" },
-    { AssetThumbnailKind::Texture, GenerateTextureThumbnail, "thumbnail-generation-unsupported" },
-    { AssetThumbnailKind::MaterialSphere, GenerateMaterialThumbnail, "thumbnail-material-preview-generation-failed" },
-    { AssetThumbnailKind::ModelPreview, GenerateModelThumbnail, "thumbnail-model-preview-generation-failed" },
-    { AssetThumbnailKind::PrefabPreview, GeneratePrefabThumbnail, "thumbnail-prefab-preview-generation-failed" },
-    { AssetThumbnailKind::GenericPreview, nullptr, "thumbnail-generation-unsupported" }
-}};
+constexpr std::array<AssetThumbnailKindPolicy, kAssetThumbnailKindCount> kAssetThumbnailKindPolicies{{{AssetThumbnailKind::Icon, nullptr, "thumbnail-generation-unsupported"},
+                                                                                                      {AssetThumbnailKind::Texture, GenerateTextureThumbnail, "thumbnail-generation-unsupported"},
+                                                                                                      {AssetThumbnailKind::MaterialSphere, GenerateMaterialThumbnail, "thumbnail-material-preview-generation-failed"},
+                                                                                                      {AssetThumbnailKind::ModelPreview, nullptr, "thumbnail-model-preview-generation-failed"},
+                                                                                                      {AssetThumbnailKind::PrefabPreview, GeneratePrefabThumbnail, "thumbnail-prefab-preview-generation-failed"},
+                                                                                                      {AssetThumbnailKind::GenericPreview, nullptr, "thumbnail-generation-unsupported"},
+                                                                                                      {AssetThumbnailKind::AudioWaveform, GenerateAudioWaveformThumbnail, "thumbnail-audio-waveform-generation-failed"}}};
 
 constexpr size_t kMaxMeshPreviewLoadedVertices = 240000u;
 constexpr size_t kMaxMeshPreviewLoadedIndices = 720000u;
-constexpr size_t kMaxMeshPreviewRenderedTriangles = 12000u;
 constexpr float kMeshThumbnailFormalLODScreenSize =
     2.0f / (4.0f * 0.26794919243f); // 30-degree FOV, object framed at four radii.
 constexpr size_t kMaxObsoleteThumbnailGenerationInFlightRequests = 2u;
 constexpr size_t kMaxCurrentThumbnailGenerationInFlightRequests = 2u;
-// Texture thumbnails are CPU-only and cheap to prepare, but they share the
-// service with heavy prefab preparation. Keep their visible lane bounded
-// independently so a pair of long-lived prefab jobs cannot leave visible PNG
-// thumbnails pending indefinitely.
+// Visible decodes must progress even when both ordinary slots hold prefabs.
 constexpr size_t kMaxVisibleTextureThumbnailGenerationInFlightRequests = 4u;
 constexpr size_t kMaxThumbnailGenerationTotalInFlightSlots =
     kMaxObsoleteThumbnailGenerationInFlightRequests +
@@ -507,10 +449,10 @@ constexpr size_t kMaxPriorityThumbnailDequeueBurst = 4u;
 constexpr auto kThumbnailOffscreenGrace = std::chrono::milliseconds(750);
 constexpr size_t kMaxQueuedThumbnailRequests = 512u;
 constexpr uint64_t kMaxSourceThumbnailImageBytes = 128ull * 1024ull * 1024ull;
-constexpr uint64_t kMaxSourceThumbnailPixels = 4096ull * 4096ull;
-constexpr uint32_t kMaxTextureThumbnailGenerationSize = 96u;
+constexpr uint64_t kMaxSourceThumbnailPixels = ThumbnailGenerationBudget::MaxSourceUploadBytes / 4u;
+constexpr uint32_t kMaxTextureThumbnailGenerationSize = 128u;
 constexpr uint64_t kMaxStructurePreviewArtifactPayloadBytes = 1024ull * 1024ull;
-constexpr uint64_t kMaxThumbnailPreviewNativeArtifactFileBytes = 128ull * 1024ull * 1024ull;
+constexpr uint64_t kMaxThumbnailPreviewSerializedFileFileBytes = 128ull * 1024ull * 1024ull;
 constexpr size_t kMaxDeferredHeavyGpuPreviewScanPerCall = 8u;
 constexpr size_t kMaxDeferredLightGpuPreviewScanPerCall = 96u;
 constexpr size_t kMaxResolvedHeavyGpuPreviewManifestLookupsPerCall = 8u;
@@ -530,13 +472,7 @@ constexpr auto kGpuPreviewResourcePendingTimeout = std::chrono::seconds(120);
 // request must reach Ready, Failed, or Fallback before the 30-second
 // completeness budget. Resource continuations use their longer deadline above.
 constexpr auto kVisibleThumbnailRequestTimeout = std::chrono::seconds(20);
-#if defined(NLS_ENABLE_TEST_HOOKS)
-// Keep the test deadline above the time needed by Debug queue-pressure tests
-// to populate the bounded request set; the production deadline remains strict.
-constexpr auto kGpuPreviewReadbackPendingTimeout = std::chrono::seconds(5);
-#else
 constexpr auto kGpuPreviewReadbackPendingTimeout = std::chrono::seconds(20);
-#endif
 constexpr const char* kSourcePreviewBudgetExceededDiagnostic =
     "thumbnail-source-preview-budget-exceeded";
 constexpr const char* kMaterialPreviewBudgetExceededDiagnostic =
@@ -609,16 +545,25 @@ AssetThumbnailKind ThumbnailKindForItem(const AssetBrowserItem& item)
         return AssetThumbnailKind::ModelPreview;
     case AssetBrowserItemType::Prefab:
         return AssetThumbnailKind::PrefabPreview;
+    case AssetBrowserItemType::Audio:
+        return AssetThumbnailKind::AudioWaveform;
     default:
         return AssetThumbnailKind::Icon;
     }
 }
 
 constexpr const char* kLegacyThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v8";
-constexpr const char* kUpperObliqueCpuThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v9";
-constexpr const char* kUpperObliqueGpuThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v13";
-constexpr const char* kUpperObliqueGpuPrefabThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v35";
-constexpr const char* kPbrMaterialThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v12";
+constexpr const char* kTextureThumbnailRendererVersion = "texture-static-preview:v14";
+constexpr const char* kTextureBlitRendererVersion = "texture-static-preview:v15-dx12";
+constexpr const char* kAudioBlitRendererVersion = "audio-waveform:v2-dx12";
+
+bool UsesPreviewBlit(const AssetThumbnailRequest& request)
+{
+    return (request.kind == AssetThumbnailKind::Texture && request.previewRendererVersion == kTextureBlitRendererVersion) || (request.kind == AssetThumbnailKind::AudioWaveform && request.previewRendererVersion == kAudioBlitRendererVersion);
+}
+constexpr const char* kMeshGpuThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v20";
+constexpr const char* kPrefabThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v38";
+constexpr const char* kPbrMaterialThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v18";
 
 std::string FallbackIconForKind(const AssetThumbnailKind kind)
 {
@@ -691,44 +636,16 @@ bool SupportsGpuThumbnailPreview(const AssetThumbnailKind kind)
         kind == AssetThumbnailKind::PrefabPreview;
 }
 
-bool IsCpuMeshModelPreviewRequest(const AssetThumbnailRequest& request)
-{
-    if (request.kind != AssetThumbnailKind::ModelPreview ||
-        request.subAssetKey.rfind("mesh:", 0u) != 0u)
-    {
-        return false;
-    }
-
-    if (request.generatedSubAsset)
-        return true;
-
-    return false;
-}
-
-bool SupportsGpuThumbnailPreview(const AssetThumbnailRequest& request)
-{
-    return SupportsGpuThumbnailPreview(request.kind) &&
-        !IsCpuMeshModelPreviewRequest(request);
-}
-
 bool IsHeavyGpuThumbnailPreview(const AssetThumbnailKind kind)
 {
     return kind == AssetThumbnailKind::PrefabPreview;
 }
 
-bool IsUnresolvedSourceModelPreviewRequest(const AssetThumbnailRequest& request)
-{
-    return request.kind == AssetThumbnailKind::ModelPreview &&
-        request.artifactPath.empty();
-}
-
 std::filesystem::path ResolveThumbnailSourcePath(const AssetThumbnailRequest& request);
 
-bool ShouldDeferBackgroundCpuThumbnailToPreviewRenderer(const AssetThumbnailKind kind)
+bool RequiresPreviewRenderer(const AssetThumbnailRequest& request)
 {
-    return kind == AssetThumbnailKind::MaterialSphere ||
-        kind == AssetThumbnailKind::ModelPreview ||
-        kind == AssetThumbnailKind::PrefabPreview;
+    return request.kind == AssetThumbnailKind::GenericPreview || SupportsGpuThumbnailPreview(request.kind);
 }
 
 bool IsVisibleTextureThumbnailRequest(const AssetThumbnailRequest& request)
@@ -748,17 +665,8 @@ bool IsDirectSourceTextureThumbnailRequest(const AssetThumbnailRequest& request)
         return false;
     }
 
-    const auto sourcePath = ResolveThumbnailSourcePath(request);
-    std::error_code error;
-    const auto sourceSize = std::filesystem::file_size(sourcePath, error);
-    // This is still a bounded worker path: IsDirectReadableTextureThumbnailSource
-    // already limits the source to the thumbnail byte/pixel budgets. Large
-    // source images must remain direct (no artifact read), but visible requests
-    // need the high-priority worker lane so a background asset-preparation queue
-    // cannot leave the last visible textures pending until the deadline.
-    return !sourcePath.empty() &&
-        !error &&
-        sourceSize <= kMaxSourceThumbnailImageBytes;
+    // The worker rechecks file size and dimensions immediately before decoding.
+    return !request.sourceAssetPath.empty();
 }
 
 bool CanRequestThumbnailGeneration(const AssetThumbnailKind kind)
@@ -877,20 +785,20 @@ bool IsTruncatedThumbnailPreviewResourcesDiagnostic(const std::string& diagnosti
 }
 
 bool MeshPreviewHeaderExceedsCpuLoadBudget(
-    const NLS::Render::Assets::MeshArtifactHeaderPreview& header)
+    const NLS::Render::MeshArtifactHeaderPreview& header)
 {
     return header.vertexCount > kMaxMeshPreviewLoadedVertices ||
         header.indexCount > kMaxMeshPreviewLoadedIndices;
 }
 
-std::optional<NLS::Render::Assets::MeshArtifactData> LoadMeshArtifactForThumbnailPreview(
+std::optional<NLS::Render::MeshArtifactData> LoadMeshArtifactForThumbnailPreview(
     const std::filesystem::path& path,
-    const NLS::Render::Assets::MeshArtifactHeaderPreview& header)
+    const NLS::Render::MeshArtifactHeaderPreview& header)
 {
     if (!header.isLODBundle && MeshPreviewHeaderExceedsCpuLoadBudget(header))
         return std::nullopt;
 
-    auto mesh = NLS::Render::Assets::LoadMeshArtifactLOD(
+    auto mesh = NLS::Render::LoadMeshArtifactLOD(
         path,
         kMeshThumbnailFormalLODScreenSize);
     if (!mesh.has_value() ||
@@ -1165,7 +1073,7 @@ bool IsDirectReadableTextureThumbnailSource(const std::filesystem::path& path)
         return false;
 
     std::error_code error;
-    if (!std::filesystem::is_regular_file(path, error) || error)
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(path).value)
         return false;
 
     error.clear();
@@ -1251,7 +1159,29 @@ struct DownsampledThumbnail
     std::vector<uint8_t> pixels;
     uint32_t width = 0u;
     uint32_t height = 0u;
+    // Texture previews are stored as RGBA32 only when the texture treats alpha as
+    // transparency; opaque previews are stored as RGB24.
+    bool alphaIsTransparency = true;
 };
+
+// Static previews render over an opaque (82,82,82) background; composite transparent
+// pixels onto that gray so stored images match.
+void CompositeThumbnailOnPreviewGray(DownsampledThumbnail& thumbnail)
+{
+    for (size_t index = 0; index + 3u < thumbnail.pixels.size(); index += 4u)
+    {
+        const float alpha = static_cast<float>(thumbnail.pixels[index + 3u]) / 255.0f;
+        if (alpha >= 1.0f)
+            continue;
+        for (uint32_t channel = 0; channel < 3u; ++channel)
+        {
+            const float blended = static_cast<float>(thumbnail.pixels[index + channel]) * alpha +
+                82.0f * (1.0f - alpha);
+            thumbnail.pixels[index + channel] = static_cast<uint8_t>(std::lround(blended));
+        }
+        thumbnail.pixels[index + 3u] = 255u;
+    }
+}
 
 struct ThumbnailTextureSampleData
 {
@@ -1268,6 +1198,68 @@ struct MaterialTextureReference
     std::string textureKey;
 };
 
+DownsampledThumbnail ResizeRgba8Bilinear(
+    const uint8_t* sourcePixels,
+    const uint32_t sourceWidth,
+    const uint32_t sourceHeight,
+    const uint32_t sourceRowPitch,
+    const uint32_t targetWidth,
+    const uint32_t targetHeight)
+{
+    DownsampledThumbnail thumbnail;
+    if (sourcePixels == nullptr || sourceWidth == 0u || sourceHeight == 0u ||
+        sourceRowPitch < sourceWidth * 4u || targetWidth == 0u || targetHeight == 0u)
+        return thumbnail;
+
+    thumbnail.width = targetWidth;
+    thumbnail.height = targetHeight;
+    thumbnail.pixels.resize(static_cast<size_t>(targetWidth) * targetHeight * 4u);
+    const auto sample = [&](float fx, float fy, uint8_t* out) {
+        const float maxX = static_cast<float>(sourceWidth - 1u);
+        const float maxY = static_cast<float>(sourceHeight - 1u);
+        fx = (std::clamp)(fx, 0.0f, maxX);
+        fy = (std::clamp)(fy, 0.0f, maxY);
+        const uint32_t x0 = static_cast<uint32_t>(fx);
+        const uint32_t y0 = static_cast<uint32_t>(fy);
+        const uint32_t x1 = (std::min)(x0 + 1u, sourceWidth - 1u);
+        const uint32_t y1 = (std::min)(y0 + 1u, sourceHeight - 1u);
+        const float tx = fx - static_cast<float>(x0);
+        const float ty = fy - static_cast<float>(y0);
+        const auto* row0 = sourcePixels + static_cast<size_t>(y0) * sourceRowPitch;
+        const auto* row1 = sourcePixels + static_cast<size_t>(y1) * sourceRowPitch;
+        for (uint32_t c = 0; c < 4u; ++c)
+        {
+            const float top = row0[x0 * 4u + c] * (1.0f - tx) + row0[x1 * 4u + c] * tx;
+            const float bottom = row1[x0 * 4u + c] * (1.0f - tx) + row1[x1 * 4u + c] * tx;
+            out[c] = static_cast<uint8_t>(std::lround(top * (1.0f - ty) + bottom * ty));
+        }
+    };
+    if (targetWidth == sourceWidth && targetHeight == sourceHeight)
+    {
+        for (uint32_t y = 0u; y < sourceHeight; ++y)
+        {
+            std::copy_n(
+                sourcePixels + static_cast<size_t>(y) * sourceRowPitch,
+                static_cast<size_t>(sourceWidth) * 4u,
+                thumbnail.pixels.data() + static_cast<size_t>(y) * targetWidth * 4u);
+        }
+        return thumbnail;
+    }
+    for (uint32_t y = 0u; y < targetHeight; ++y)
+    {
+        const float fy = (static_cast<float>(y) + 0.5f) *
+            static_cast<float>(sourceHeight) / static_cast<float>(targetHeight) - 0.5f;
+        for (uint32_t x = 0u; x < targetWidth; ++x)
+        {
+            const float fx = (static_cast<float>(x) + 0.5f) *
+                static_cast<float>(sourceWidth) / static_cast<float>(targetWidth) - 0.5f;
+            sample(fx, fy, thumbnail.pixels.data() +
+                (static_cast<size_t>(y) * targetWidth + x) * 4u);
+        }
+    }
+    return thumbnail;
+}
+
 DownsampledThumbnail DownsampleRgba8ToThumbnail(
     const uint8_t* sourcePixels,
     const uint32_t sourceWidth,
@@ -1275,43 +1267,38 @@ DownsampledThumbnail DownsampleRgba8ToThumbnail(
     const uint32_t sourceRowPitch,
     const uint32_t requestedSize)
 {
-    DownsampledThumbnail thumbnail;
     const auto clampedSize = std::max(1u, requestedSize);
     if (sourcePixels == nullptr || sourceWidth == 0u || sourceHeight == 0u || sourceRowPitch < sourceWidth * 4u)
-        return thumbnail;
+        return {};
+
+    // Static-preview generation (large targets) uses the texture sizing rule; small explicit
+    // requests keep the legacy fit-to-size rule.
+    if (clampedSize >= 64u)
+    {
+        const auto size = ComputeStaticPreviewTextureSize(
+            sourceWidth, sourceHeight, clampedSize, clampedSize);
+        return ResizeRgba8Bilinear(
+            sourcePixels, sourceWidth, sourceHeight, sourceRowPitch, size.width, size.height);
+    }
 
     const auto largestDimension = (std::max)(sourceWidth, sourceHeight);
     const auto targetLargestDimension = (std::min)(largestDimension, clampedSize);
-    thumbnail.width = (std::max)(1u, static_cast<uint32_t>(
+    const uint32_t targetWidth = (std::max)(1u, static_cast<uint32_t>(
         (static_cast<uint64_t>(sourceWidth) * targetLargestDimension + largestDimension - 1u) /
         largestDimension));
-    thumbnail.height = (std::max)(1u, static_cast<uint32_t>(
+    const uint32_t targetHeight = (std::max)(1u, static_cast<uint32_t>(
         (static_cast<uint64_t>(sourceHeight) * targetLargestDimension + largestDimension - 1u) /
         largestDimension));
-
-    thumbnail.pixels.resize(static_cast<size_t>(thumbnail.width) * thumbnail.height * 4u);
-    for (uint32_t y = 0u; y < thumbnail.height; ++y)
-    {
-        const auto sourceY = (std::min)(
-            static_cast<uint32_t>((static_cast<uint64_t>(y) * sourceHeight) / thumbnail.height),
-            sourceHeight - 1u);
-        for (uint32_t x = 0u; x < thumbnail.width; ++x)
-        {
-            const auto sourceX = (std::min)(
-                static_cast<uint32_t>((static_cast<uint64_t>(x) * sourceWidth) / thumbnail.width),
-                sourceWidth - 1u);
-            const auto* source = sourcePixels + static_cast<size_t>(sourceY) * sourceRowPitch + sourceX * 4u;
-            auto* target = thumbnail.pixels.data() +
-                (static_cast<size_t>(y) * thumbnail.width + x) * 4u;
-            std::copy_n(source, 4u, target);
-        }
-    }
-    return thumbnail;
+    return ResizeRgba8Bilinear(
+        sourcePixels, sourceWidth, sourceHeight, sourceRowPitch, targetWidth, targetHeight);
 }
 
 DownsampledThumbnail DownsampleImageToThumbnail(
     const NLS::Image& image,
-    const uint32_t requestedSize)
+    const uint32_t requestedSize,
+    const NLS::Render::TextureImportSettingsSnapshot* settings = nullptr,
+    PendingTexturePreview* pending = nullptr,
+    std::string* diagnostic = nullptr)
 {
     DownsampledThumbnail thumbnail;
     const auto sourceWidth = image.GetWidth();
@@ -1319,16 +1306,48 @@ DownsampledThumbnail DownsampleImageToThumbnail(
     if (sourceWidth <= 0 || sourceHeight <= 0)
         return thumbnail;
 
-    const auto sourcePixels = ConvertToRgba8(image);
+    auto sourcePixels = ConvertToRgba8(image);
     if (sourcePixels.empty())
         return {};
 
-    return DownsampleRgba8ToThumbnail(
-        sourcePixels.data(),
-        static_cast<uint32_t>(sourceWidth),
-        static_cast<uint32_t>(sourceHeight),
-        static_cast<uint32_t>(sourceWidth) * 4u,
-        requestedSize);
+    auto width = static_cast<uint32_t>(sourceWidth);
+    auto height = static_cast<uint32_t>(sourceHeight);
+    if (settings && settings->alphaIsTransparency && (image.GetChannels() == 2 || image.GetChannels() == 4))
+        NLS::Render::ExtendTransparentPreviewColors(sourcePixels, width, height);
+
+    if (settings && settings->mipmapEnabled && settings->srgbTexture && settings->textureType == "default")
+    {
+        const auto extent = (std::max)(width, height);
+        const auto target = (std::max)(1u, requestedSize);
+        const auto ratio = extent / target;
+        const bool exactMip = ratio > 1u && std::has_single_bit(ratio) && extent % target == 0u;
+        if (exactMip && width % ratio == 0u && height % ratio == 0u)
+        {
+            // Match bottom-origin sampling. Reversing the accumulation order can change a rounded color by one.
+            while ((std::max)(width, height) > target)
+            {
+                const auto nextWidth = NLS::Render::NextTextureMipDimension(width);
+                const auto nextHeight = NLS::Render::NextTextureMipDimension(height);
+                sourcePixels = NLS::Render::GenerateSrgbColorFilteredTextureMip(sourcePixels, width, height, nextWidth, nextHeight, true);
+                width = nextWidth;
+                height = nextHeight;
+            }
+        }
+    }
+
+    if (pending && diagnostic && (width > requestedSize || height > requestedSize))
+    {
+        if (!pending->blitter)
+        {
+            *diagnostic = "thumbnail-blit-device-unavailable";
+            return {};
+        }
+        pending->size = ComputeStaticPreviewTextureSize(width, height, requestedSize, requestedSize);
+        pending->sourceSize = {width, height};
+        pending->uploadPixels = std::move(sourcePixels);
+        return {};
+    }
+    return DownsampleRgba8ToThumbnail(sourcePixels.data(), width, height, width * 4u, requestedSize);
 }
 
 uint32_t GetTextureThumbnailGenerationSize(const AssetThumbnailRequest& request)
@@ -1336,7 +1355,7 @@ uint32_t GetTextureThumbnailGenerationSize(const AssetThumbnailRequest& request)
     return (std::min)(std::max(1u, request.requestedSize), kMaxTextureThumbnailGenerationSize);
 }
 
-bool IsRgba8TextureArtifactMipUsable(const NLS::Render::Assets::TextureArtifactMip& mip)
+bool IsRgba8TextureArtifactMipUsable(const NLS::Render::TextureArtifactMip& mip)
 {
     return mip.width > 0u &&
         mip.height > 0u &&
@@ -1345,55 +1364,12 @@ bool IsRgba8TextureArtifactMipUsable(const NLS::Render::Assets::TextureArtifactM
         mip.PixelSize() >= static_cast<size_t>(mip.rowPitch) * mip.height;
 }
 
-std::vector<uint8_t> CopyTextureArtifactMipPixels(const NLS::Render::Assets::TextureArtifactMip& mip)
+std::vector<uint8_t> CopyTextureArtifactMipPixels(const NLS::Render::TextureArtifactMip& mip)
 {
     const auto* pixels = mip.PixelData();
     if (pixels == nullptr)
         return {};
     return {pixels, pixels + mip.PixelSize()};
-}
-
-const NLS::Render::Assets::TextureArtifactMip* SelectTextureThumbnailMip(
-    const NLS::Render::Assets::TextureArtifactData& texture,
-    const uint32_t targetSize)
-{
-    const NLS::Render::Assets::TextureArtifactMip* best = nullptr;
-    uint64_t bestPixels = 0u;
-    const auto minUsableDimension = std::max(1u, targetSize);
-
-    for (const auto& mip : texture.mips)
-    {
-        if (!IsRgba8TextureArtifactMipUsable(mip))
-            continue;
-
-        const auto pixels = static_cast<uint64_t>(mip.width) * static_cast<uint64_t>(mip.height);
-        const auto coversTarget = mip.width >= minUsableDimension || mip.height >= minUsableDimension;
-        if (!best)
-        {
-            best = &mip;
-            bestPixels = pixels;
-            continue;
-        }
-
-        const auto bestCoversTarget = best->width >= minUsableDimension || best->height >= minUsableDimension;
-        if (coversTarget != bestCoversTarget)
-        {
-            if (coversTarget)
-            {
-                best = &mip;
-                bestPixels = pixels;
-            }
-            continue;
-        }
-
-        if ((coversTarget && pixels < bestPixels) || (!coversTarget && pixels > bestPixels))
-        {
-            best = &mip;
-            bestPixels = pixels;
-        }
-    }
-
-    return best;
 }
 
 bool ThumbnailPathHasReparsePoint(const std::filesystem::path& path)
@@ -1431,8 +1407,8 @@ std::optional<std::filesystem::path> TryResolveProjectRelativeThumbnailSourcePat
         return std::nullopt;
     }
 
-    const auto assetRoot = NLS::Core::Assets::NormalizeAssetPath(request.projectRoot / "Assets");
-    const auto candidate = NLS::Core::Assets::NormalizeAssetPath(request.projectRoot / normalizedAssetPath);
+    const auto assetRoot = NLS::Core::NormalizeAssetPath(request.projectRoot / "Assets");
+    const auto candidate = NLS::Core::NormalizeAssetPath(request.projectRoot / normalizedAssetPath);
     if (assetRoot.empty() ||
         candidate.empty() ||
         !IsPathInsideEditorAssetRoot(candidate, assetRoot))
@@ -1443,9 +1419,9 @@ std::optional<std::filesystem::path> TryResolveProjectRelativeThumbnailSourcePat
     auto ancestor = candidate.parent_path();
     while (!ancestor.empty() && IsPathInsideEditorAssetRoot(ancestor, assetRoot))
     {
-        std::error_code error;
-        const bool exists = std::filesystem::exists(ancestor, error);
-        if (error || !exists)
+        // The old test treated "could not ask" and "not there" identically; `.value` is false in both, so the
+        // refusal is preserved exactly.
+        if (!NLS::Core::FilesystemQuery::Exists(ancestor).value)
             return std::nullopt;
         if (ThumbnailPathHasReparsePoint(ancestor))
             return std::nullopt;
@@ -1464,7 +1440,9 @@ std::optional<std::filesystem::path> TryResolveProjectRelativeThumbnailSourcePat
     if (statusError)
     {
         std::error_code existsError;
-        if (std::filesystem::exists(candidate, existsError) || existsError)
+        if (const auto candidateExists = NLS::Core::FilesystemQuery::Exists(candidate);
+        candidateExists.value ||
+            (!candidateExists.Ok() && candidateExists.error != NLS::Core::kFileSystemErrorNotFound))
             return std::nullopt;
     }
 
@@ -1510,7 +1488,7 @@ std::filesystem::path ResolveThumbnailArtifactPath(const AssetThumbnailRequest& 
         return {};
 
     const auto rawPath = std::filesystem::path(request.artifactPath).lexically_normal();
-    const auto sourceArtifactRoot = NLS::Core::Assets::NormalizeAssetPath(
+    const auto sourceArtifactRoot = NLS::Core::NormalizeAssetPath(
         request.projectRoot / "Library" / "Artifacts");
     if (sourceArtifactRoot.empty())
         return {};
@@ -1518,7 +1496,7 @@ std::filesystem::path ResolveThumbnailArtifactPath(const AssetThumbnailRequest& 
     auto resolveCandidate = [&sourceArtifactRoot](const std::filesystem::path& candidate)
         -> std::filesystem::path
     {
-        const auto normalized = NLS::Core::Assets::NormalizeAssetPath(candidate);
+        const auto normalized = NLS::Core::NormalizeAssetPath(candidate);
         if (!normalized.empty() &&
             IsPhysicalRegularFileInsideEditorAssetRoot(normalized, sourceArtifactRoot))
         {
@@ -1546,7 +1524,7 @@ bool IsMissingThumbnailArtifactPath(const AssetThumbnailRequest& request)
     if (request.artifactPath.empty() || !request.assetId.IsValid())
         return false;
 
-    const auto sourceArtifactRoot = NLS::Core::Assets::NormalizeAssetPath(
+    const auto sourceArtifactRoot = NLS::Core::NormalizeAssetPath(
         request.projectRoot / "Library" / "Artifacts");
     if (sourceArtifactRoot.empty())
         return false;
@@ -1565,16 +1543,16 @@ bool IsMissingThumbnailArtifactPath(const AssetThumbnailRequest& request)
 
     for (const auto& candidate : candidates)
     {
-        const auto normalized = NLS::Core::Assets::NormalizeAssetPath(candidate);
+        const auto normalized = NLS::Core::NormalizeAssetPath(candidate);
         if (normalized.empty() || !IsPathInsideEditorAssetRoot(normalized, sourceArtifactRoot))
             continue;
 
-        std::error_code error;
-        const bool exists = std::filesystem::exists(normalized, error);
-        if (!error && !exists)
-            return true;
-        if (!error && exists)
-            return false;
+        // The old pair said: an ANSWERED "absent" means vacant (true), an ANSWERED "present" means not vacant
+        // (false), and an UNANSWERABLE query falls through to the next candidate. NotFound is an answer, not a
+        // failure, so it belongs with the answered cases rather than with the failure one.
+        const NLS::Core::StatusResult exists = NLS::Core::FilesystemQuery::Exists(normalized);
+        if (exists.Ok() || exists.error == NLS::Core::kFileSystemErrorNotFound)
+            return !exists.value;
     }
 
     return false;
@@ -1619,7 +1597,7 @@ std::string FileStampCached(
 std::string ArtifactRecordStamp(const std::string& artifactPath)
 {
     const auto portable =
-        NLS::Core::Assets::TryMakePortableContentArtifactPath(artifactPath);
+        NLS::Core::TryMakePortableContentArtifactPath(artifactPath);
     return portable.empty()
         ? NormalizeEditorAssetPath(artifactPath)
         : NormalizeEditorAssetPath(portable);
@@ -1633,7 +1611,7 @@ void AddSourceFreshnessInputs(
     auto telemetryBegin = std::chrono::steady_clock::now();
     const auto sourcePath = ResolveThumbnailSourcePathCached(request, context);
     RecordThumbnailRequestBuildTelemetry(
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestSourceFreshnessResolve,
+        NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestSourceFreshnessResolve,
         telemetryBegin,
         telemetryPath);
     if (sourcePath.empty())
@@ -1646,17 +1624,17 @@ void AddSourceFreshnessInputs(
     telemetryBegin = std::chrono::steady_clock::now();
     request.freshnessInputs.push_back({"source-file", FileStampCached(sourcePath, context)});
     RecordThumbnailRequestBuildTelemetry(
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestSourceFreshnessFileStamp,
+        NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestSourceFreshnessFileStamp,
         telemetryBegin,
         telemetryPath);
 
     telemetryBegin = std::chrono::steady_clock::now();
     request.freshnessInputs.push_back({
         "source-meta",
-        FileStampCached(NLS::Core::Assets::GetAssetMetaPath(sourcePath), context)
+        FileStampCached(NLS::Core::GetAssetMetaPath(sourcePath), context)
     });
     RecordThumbnailRequestBuildTelemetry(
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestSourceFreshnessMetaStamp,
+        NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestSourceFreshnessMetaStamp,
         telemetryBegin,
         telemetryPath);
 }
@@ -1696,25 +1674,23 @@ bool IsFileFreshnessInputStillCurrent(
         const auto sourcePath = ResolveThumbnailSourcePath(request);
         if (sourcePath.empty())
             return input.stamp == "missing";
-        return input.stamp == FileStamp(NLS::Core::Assets::GetAssetMetaPath(sourcePath));
+        return input.stamp == FileStamp(NLS::Core::GetAssetMetaPath(sourcePath));
     }
     if (input.name == "artifact-file")
         return input.stamp == FileStamp(ResolveThumbnailArtifactPath(request));
     if (input.name == "artifact-record")
     {
-        std::optional<NLS::Core::Assets::ArtifactManifest> manifest;
-        if (request.assetDatabaseSnapshot != nullptr)
+        const auto* manifest = request.assetDatabaseSnapshot
+            ? AssetDatabase::FindPublishedManifest(*request.assetDatabaseSnapshot, request.sourceAssetPath, request.assetId)
+            : nullptr;
+        std::optional<NLS::Core::ArtifactManifest> diskManifest;
+        if (!manifest)
         {
-            manifest = request.assetDatabaseSnapshot->GetArtifactManifestForAssetPath(
-                request.sourceAssetPath);
+            diskManifest = NLS::Core::ReadProjectArtifactManifest(request.projectRoot, request.assetId);
+            if (diskManifest)
+                manifest = &*diskManifest;
         }
-        if (!manifest.has_value())
-        {
-            manifest = LoadArtifactManifestFromProjectArtifactDB(
-                request.projectRoot,
-                request.assetId);
-        }
-        if (!manifest.has_value())
+        if (!manifest)
         {
             // Import commits can briefly make the shared database unavailable.
             // The request still names a contained, content-addressed artifact;
@@ -1730,7 +1706,7 @@ bool IsFileFreshnessInputStillCurrent(
             input.stamp == ArtifactRecordStamp(artifact->artifactPath);
     }
     if (input.name == "artifact-db")
-        return input.stamp == FileStamp(GetProjectArtifactDatabasePath(request.projectRoot) / "data.mdb");
+        return input.stamp == FileStamp(NLS::Core::ArtifactDatabasePathForProject(request.projectRoot) / "data.mdb");
     return true;
 }
 
@@ -1766,8 +1742,7 @@ void AttachRetainedThumbnailImage(
         // The index reader validates the path, but the file can be removed by
         // cache pruning between that read and this result being consumed.
         // Never publish a retained path that is no longer drawable.
-        std::error_code error;
-        if (!std::filesystem::is_regular_file(entry->imagePath, error) || error)
+        if (!HasAssetThumbnailPackEntry(entry->metadataPath, entry->cacheKey))
             return false;
 
         result.retainedImage = ThumbnailRetainedImage {
@@ -2073,11 +2048,10 @@ bool PromoteFreshCanonicalThumbnailIfAvailable(
         // Remove a stale timeout marker so the recovery survives the next
         // lookup or editor restart. This also revalidates the PNG/hash before
         // replacing the marker and atomically recommits the presentation.
-        if (!WriteAssetThumbnailCacheMetadata(
-                request,
-                *evaluation.entry,
-                AssetThumbnailCacheStatus::Fresh,
-                {}))
+        std::vector<uint8_t> blob;
+        if (!ReadAssetThumbnailPackEntryBlob(
+                evaluation.entry->metadataPath, evaluation.entry->cacheKey, blob) ||
+            !WriteFreshAssetThumbnailPackEntry(request, *evaluation.entry, blob))
         {
             return false;
         }
@@ -2093,13 +2067,33 @@ std::vector<uint8_t> EncodeThumbnailPng(const DownsampledThumbnail& thumbnail)
     if (thumbnail.pixels.empty() || thumbnail.width == 0u || thumbnail.height == 0u)
         return {};
 
+    // stb copies the first comp bytes of every stride row; it does not
+    // de-interleave. Pack RGB tightly before asking for a 3-channel PNG.
+    std::vector<uint8_t> packedRgb;
+    const uint8_t* encodePixels = thumbnail.pixels.data();
+    int encodeStride = static_cast<int>(thumbnail.width * 4u);
+    const int encodeChannels = thumbnail.alphaIsTransparency ? 4 : 3;
+    if (encodeChannels == 3)
+    {
+        packedRgb.resize(static_cast<size_t>(thumbnail.width) * thumbnail.height * 3u);
+        for (size_t pixel = 0u; pixel + 3u < thumbnail.pixels.size(); pixel += 4u)
+        {
+            const size_t target = pixel / 4u * 3u;
+            packedRgb[target + 0u] = thumbnail.pixels[pixel + 0u];
+            packedRgb[target + 1u] = thumbnail.pixels[pixel + 1u];
+            packedRgb[target + 2u] = thumbnail.pixels[pixel + 2u];
+        }
+        encodePixels = packedRgb.data();
+        encodeStride = static_cast<int>(thumbnail.width * 3u);
+    }
+
     int encodedLength = 0;
     unsigned char* encoded = nls_asset_thumbnail_service_stbi_write_png_to_mem(
-        const_cast<uint8_t*>(thumbnail.pixels.data()),
-        static_cast<int>(thumbnail.width * 4u),
+        const_cast<uint8_t*>(encodePixels),
+        encodeStride,
         static_cast<int>(thumbnail.width),
         static_cast<int>(thumbnail.height),
-        4,
+        encodeChannels,
         &encodedLength);
     if (encoded == nullptr || encodedLength <= 0)
         return {};
@@ -2164,13 +2158,24 @@ AssetThumbnailServiceResult WriteThumbnailPngResult(
         return result;
     }
 
+    DownsampledThumbnail compositedThumbnail;
+    const DownsampledThumbnail* thumbnailToEncode = &thumbnail;
+    if (request.kind == AssetThumbnailKind::MaterialSphere ||
+        request.kind == AssetThumbnailKind::ModelPreview ||
+        request.kind == AssetThumbnailKind::PrefabPreview)
+    {
+        compositedThumbnail = thumbnail;
+        CompositeThumbnailOnPreviewGray(compositedThumbnail);
+        compositedThumbnail.alphaIsTransparency = false;
+        thumbnailToEncode = &compositedThumbnail;
+    }
     std::vector<uint8_t> encoded;
     {
-        NLS::Base::Profiling::PerformanceStageScope encodeScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Thumbnail,
+        NLS::Base::PerformanceStageScope encodeScope(
+            NLS::Base::PerformanceStageDomain::Thumbnail,
             "EncodePreview",
             CurrentThumbnailGenerationStageThread());
-        encoded = EncodeThumbnailPng(thumbnail);
+        encoded = EncodeThumbnailPng(*thumbnailToEncode);
         encodeScope.AddCounter("encodedByteCount", encoded.size());
     }
     if (encoded.empty())
@@ -2189,40 +2194,31 @@ AssetThumbnailServiceResult WriteThumbnailPngResult(
         return *abandoned;
 
     {
-        NLS::Base::Profiling::PerformanceStageScope storeScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Thumbnail,
+        NLS::Base::PerformanceStageScope storeScope(
+            NLS::Base::PerformanceStageDomain::Thumbnail,
             "StorePreviewCache",
             CurrentThumbnailGenerationStageThread());
         storeScope.AddCounter("cacheWriteCount");
         storeScope.AddCounter("storedByteCount", encoded.size());
-        if (!WriteAssetThumbnailCacheFile(request, evaluation.entry->imagePath, encoded))
+        if (!WriteFreshAssetThumbnailPackEntry(cacheMetadataRequest, *evaluation.entry, encoded))
         {
-            result.diagnostic = "thumbnail-cache-image-write-failed";
-            if (const auto abandoned = buildAbandonedResult(false); abandoned.has_value())
-                return *abandoned;
-            WriteAssetThumbnailCacheMetadata(cacheMetadataRequest, *evaluation.entry, AssetThumbnailCacheStatus::Failed, result.diagnostic);
+            result.diagnostic = "thumbnail-cache-metadata-write-failed";
+            (void)DiscardUnreferencedAssetThumbnailCacheCandidate(
+                cacheMetadataRequest,
+                *evaluation.entry);
             return result;
         }
     }
 
     if (const auto abandoned = buildAbandonedResult(true); abandoned.has_value())
     {
-        // The image has already been atomically replaced, but the freshness
-        // or revision gate rejected publication. Remove only an unreferenced
+        // The pack entry has already been committed, but the freshness or
+        // revision gate rejected publication. Remove only an unreferenced
         // candidate; current/previous canonical images remain untouched.
         (void)DiscardUnreferencedAssetThumbnailCacheCandidate(
             cacheMetadataRequest,
             *evaluation.entry);
         return *abandoned;
-    }
-
-    if (!WriteAssetThumbnailCacheMetadata(cacheMetadataRequest, *evaluation.entry, AssetThumbnailCacheStatus::Fresh, {}))
-    {
-        result.diagnostic = "thumbnail-cache-metadata-write-failed";
-        (void)DiscardUnreferencedAssetThumbnailCacheCandidate(
-            cacheMetadataRequest,
-            *evaluation.entry);
-        return result;
     }
 
     result.status = AssetThumbnailServiceStatus::Fresh;
@@ -2301,7 +2297,7 @@ uint64_t FileSizeOrMax(const std::filesystem::path& path)
     return error ? std::numeric_limits<uint64_t>::max() : static_cast<uint64_t>(size);
 }
 
-bool HasNativeArtifactMagic(const std::filesystem::path& path)
+bool HasSerializedFileMagic(const std::filesystem::path& path)
 {
     std::array<uint8_t, 4u> bytes {};
     std::ifstream input(path, std::ios::binary);
@@ -2320,12 +2316,12 @@ bool HasNativeArtifactMagic(const std::filesystem::path& path)
         bytes[3] == 'A';
 }
 
-std::optional<NLS::Core::Assets::NativeArtifactPayloadPrefix> ReadStrictStructurePreviewPrefix(
+std::optional<NLS::Core::SerializedFilePayloadPrefix> ReadStrictStructurePreviewPrefix(
     const std::filesystem::path& path,
-    const NLS::Core::Assets::ArtifactType artifactType,
+    const NLS::Core::ArtifactType artifactType,
     const uint32_t schemaVersion)
 {
-    const auto prefix = NLS::Core::Assets::ReadNativeArtifactPayloadPrefixFromFile(
+    const auto prefix = NLS::Core::ReadSerializedFilePayloadPrefixFromFile(
         path,
         artifactType,
         schemaVersion,
@@ -2346,7 +2342,7 @@ std::optional<NLS::Core::Assets::NativeArtifactPayloadPrefix> ReadStrictStructur
 
 std::optional<std::string> ReadNativeOrPlainTextArtifact(
     const std::filesystem::path& path,
-    const NLS::Core::Assets::ArtifactType artifactType,
+    const NLS::Core::ArtifactType artifactType,
     const uint32_t schemaVersion)
 {
     if (FileSizeOrMax(path) > kMaxStructurePreviewArtifactPayloadBytes)
@@ -2356,9 +2352,9 @@ std::optional<std::string> ReadNativeOrPlainTextArtifact(
     if (bytes.empty())
         return std::nullopt;
 
-    if (NLS::Core::Assets::IsNativeArtifactContainer(bytes))
+    if (NLS::Core::IsSerializedFile(bytes))
     {
-        const auto container = NLS::Core::Assets::ReadNativeArtifactContainer(
+        const auto container = NLS::Core::ReadSerializedFile(
             bytes,
             artifactType,
             schemaVersion);
@@ -2374,30 +2370,30 @@ std::optional<std::string> ReadNativeOrPlainTextArtifact(
 
 bool StructurePreviewArtifactExceedsBudget(
     const std::filesystem::path& path,
-    const NLS::Core::Assets::ArtifactType artifactType,
+    const NLS::Core::ArtifactType artifactType,
     const uint32_t schemaVersion)
 {
     const auto prefix = ReadStrictStructurePreviewPrefix(path, artifactType, schemaVersion);
     if (prefix.has_value())
         return prefix->payloadSize > kMaxStructurePreviewArtifactPayloadBytes;
 
-    return HasNativeArtifactMagic(path) ||
+    return HasSerializedFileMagic(path) ||
         FileSizeOrMax(path) > kMaxStructurePreviewArtifactPayloadBytes;
 }
 
-bool NativeArtifactFileExceedsThumbnailPreviewBudget(const std::filesystem::path& path)
+bool SerializedFileFileExceedsThumbnailPreviewBudget(const std::filesystem::path& path)
 {
     std::error_code error;
     const auto size = std::filesystem::file_size(path, error);
-    return !error && size > kMaxThumbnailPreviewNativeArtifactFileBytes;
+    return !error && size > kMaxThumbnailPreviewSerializedFileFileBytes;
 }
 
 bool MeshArtifactFileExceedsThumbnailPreviewBudget(
     const std::filesystem::path& path,
-    const NLS::Render::Assets::MeshArtifactHeaderPreview& header)
+    const NLS::Render::MeshArtifactHeaderPreview& header)
 {
     (void)header;
-    return NativeArtifactFileExceedsThumbnailPreviewBudget(path);
+    return SerializedFileFileExceedsThumbnailPreviewBudget(path);
 }
 
 std::optional<std::filesystem::path> ResolveArtifactPathForPreview(
@@ -2426,14 +2422,14 @@ std::optional<std::filesystem::path> ResolveSourceMaterialPathForPreview(
     if (rawPath.extension() != ".mat")
         return std::nullopt;
 
-    const auto assetsRoot = NLS::Core::Assets::NormalizeAssetPath(request.projectRoot / "Assets");
+    const auto assetsRoot = NLS::Core::NormalizeAssetPath(request.projectRoot / "Assets");
     if (assetsRoot.empty())
         return std::nullopt;
 
     const auto candidate = rawPath.is_absolute()
         ? rawPath
         : request.projectRoot / rawPath;
-    const auto normalized = NLS::Core::Assets::NormalizeAssetPath(candidate);
+    const auto normalized = NLS::Core::NormalizeAssetPath(candidate);
     if (normalized.empty() ||
         !IsPhysicalRegularFileInsideEditorAssetRoot(normalized, assetsRoot))
     {
@@ -2525,10 +2521,15 @@ GpuPreviewClearFrameDisposition EvaluateGpuPreviewClearFrameDisposition(
     const uint32_t height,
     const uint64_t submittedSceneDrawCount = 0u)
 {
-    const bool keepSubmittedDarkPrefabFrame =
-        request.kind == AssetThumbnailKind::PrefabPreview &&
-        submittedSceneDrawCount > 0u;
-    if (!IsGpuPreviewClearFrame(rgbaPixels, width, height, keepSubmittedDarkPrefabFrame))
+    // A script can intentionally return a solid black or transparent image.
+    if (request.kind == AssetThumbnailKind::GenericPreview)
+        return GpuPreviewClearFrameDisposition::KeepPreview;
+
+    // Geometry was actually submitted: a genuinely black subject (black
+    // material, dark prefab) is a valid preview, not an empty frame. A
+    // fully transparent readback still fails below.
+    const bool keepSubmittedDarkFrame = submittedSceneDrawCount > 0u;
+    if (!IsGpuPreviewClearFrame(rgbaPixels, width, height, keepSubmittedDarkFrame))
         return GpuPreviewClearFrameDisposition::KeepPreview;
 
     if (IsGpuPreviewFullyTransparentFrame(rgbaPixels, width, height))
@@ -2552,7 +2553,7 @@ bool PreviewArtifactPathResolvesForRequest(
         ResolveSourceMaterialPathForPreview(request, artifactPath).has_value();
 }
 
-std::optional<NLS::Core::Assets::ArtifactManifest> LoadThumbnailArtifactManifest(
+std::optional<NLS::Core::ArtifactManifest> LoadThumbnailArtifactManifest(
     const AssetThumbnailRequest& request)
 {
     if (!request.assetId.IsValid())
@@ -2562,11 +2563,11 @@ std::optional<NLS::Core::Assets::ArtifactManifest> LoadThumbnailArtifactManifest
     // this asset yet. Besides removing a mutex/cache lookup on the resident
     // fast path, this keeps a missing database distinguishable from a real
     // manifest lookup in thumbnail telemetry.
-    const auto databasePath = GetProjectArtifactDatabasePath(request.projectRoot);
-    if (GetArtifactDatabaseDataFileStamp(databasePath).empty())
+    const auto databasePath = NLS::Core::ArtifactDatabasePathForProject(request.projectRoot);
+    if (NLS::Core::ArtifactDatabaseDataFileStamp(databasePath).empty())
         return std::nullopt;
 
-    const auto manifest = LoadArtifactManifestFromProjectArtifactDB(request.projectRoot, request.assetId);
+    const auto manifest = NLS::Core::ReadProjectArtifactManifest(request.projectRoot, request.assetId);
 #if defined(NLS_ENABLE_TEST_HOOKS)
     ++g_thumbnailManifestLookupCountForTesting;
     if (CurrentThumbnailGenerationStageThread() == PerformanceStageThread::Main)
@@ -2602,7 +2603,7 @@ std::optional<std::string> ValidateGpuPreviewRequestArtifactPaths(
     const AssetThumbnailRequest& request,
     const bool manifestLookupCompleted)
 {
-    if (!SupportsGpuThumbnailPreview(request))
+    if (!SupportsGpuThumbnailPreview(request.kind))
         return std::nullopt;
 
     if (!request.artifactPath.empty())
@@ -2630,7 +2631,7 @@ std::optional<std::string> ValidateGpuPreviewRequestArtifactPaths(
     if (!manifest.has_value())
         return std::nullopt;
 
-    auto validateArtifactPath = [&request](const NLS::Core::Assets::ImportedArtifact& artifact)
+    auto validateArtifactPath = [&request](const NLS::Core::ImportedArtifact& artifact)
         -> std::optional<std::string>
     {
         if (artifact.artifactPath.empty() ||
@@ -2649,11 +2650,11 @@ std::optional<std::string> ValidateGpuPreviewRequestArtifactPaths(
 
         const bool matchesRequest =
             (request.kind == AssetThumbnailKind::MaterialSphere &&
-                artifact->artifactType == NLS::Core::Assets::ArtifactType::Material) ||
+                artifact->artifactType == NLS::Core::ArtifactType::Material) ||
             (request.kind == AssetThumbnailKind::PrefabPreview &&
-                artifact->artifactType == NLS::Core::Assets::ArtifactType::Prefab) ||
+                artifact->artifactType == NLS::Core::ArtifactType::Prefab) ||
             (request.kind == AssetThumbnailKind::ModelPreview &&
-                artifact->artifactType == NLS::Core::Assets::ArtifactType::Mesh);
+                artifact->artifactType == NLS::Core::ArtifactType::Mesh);
         if (!matchesRequest)
             return std::nullopt;
         return validateArtifactPath(*artifact);
@@ -2663,11 +2664,11 @@ std::optional<std::string> ValidateGpuPreviewRequestArtifactPaths(
     {
         const bool relevant =
             (request.kind == AssetThumbnailKind::MaterialSphere &&
-                artifact.artifactType == NLS::Core::Assets::ArtifactType::Material) ||
+                artifact.artifactType == NLS::Core::ArtifactType::Material) ||
             (request.kind == AssetThumbnailKind::PrefabPreview &&
-                artifact.artifactType == NLS::Core::Assets::ArtifactType::Prefab) ||
+                artifact.artifactType == NLS::Core::ArtifactType::Prefab) ||
             (request.kind == AssetThumbnailKind::ModelPreview &&
-                artifact.artifactType == NLS::Core::Assets::ArtifactType::Mesh);
+                artifact.artifactType == NLS::Core::ArtifactType::Mesh);
         if (!relevant || artifact.artifactPath.empty())
             continue;
         if (auto diagnostic = validateArtifactPath(artifact);
@@ -3028,7 +3029,7 @@ AssetThumbnailServiceResult GenerateCanonicalCpuPrefabFallback(
         }
     }
 
-    auto result = GeneratePrefabThumbnail(request, evaluation, cancelToken);
+    auto result = GeneratePrefabThumbnail(request, evaluation, {cancelToken});
     if (result.status == AssetThumbnailServiceStatus::Fresh)
     {
         result.diagnostic = "thumbnail-gpu-preview-empty-frame-cpu-fallback";
@@ -3061,7 +3062,7 @@ AssetThumbnailServiceResult GenerateCanonicalCpuPrefabFallback(
     return result;
 }
 
-const std::optional<NLS::Core::Assets::ArtifactManifest>* LoadThumbnailArtifactManifestCached(
+const std::optional<NLS::Core::ArtifactManifest>* LoadThumbnailArtifactManifestCached(
     const AssetThumbnailRequest& request,
     AssetThumbnailRequestBuildContext* context)
 {
@@ -3071,16 +3072,26 @@ const std::optional<NLS::Core::Assets::ArtifactManifest>* LoadThumbnailArtifactM
     const auto key = request.assetId.ToString();
     auto [iterator, inserted] = context->artifactManifestsByAssetId.emplace(
         key,
-        std::optional<NLS::Core::Assets::ArtifactManifest> {});
+        std::optional<NLS::Core::ArtifactManifest> {});
     if (inserted)
         iterator->second = LoadThumbnailArtifactManifest(request);
     return &iterator->second;
 }
 
-const NLS::Core::Assets::ImportedArtifact* FindThumbnailArtifactForItem(
-    const NLS::Core::Assets::ArtifactManifest& manifest,
+bool IsSpriteThumbnail(NLS::Core::ArtifactType type, std::string_view subAssetKey)
+{
+    return type == NLS::Core::ArtifactType::Sprite || subAssetKey.starts_with("sprite:");
+}
+
+const NLS::Core::ImportedArtifact* FindThumbnailArtifactForItem(
+    const NLS::Core::ArtifactManifest& manifest,
     const AssetBrowserItem& item)
 {
+    if (IsSpriteThumbnail(item.artifactType, item.subAssetKey))
+    {
+        const auto* sprite = manifest.FindSubAsset(item.subAssetKey);
+        return sprite && sprite->artifactType == NLS::Core::ArtifactType::Sprite ? sprite : nullptr;
+    }
     if (!item.subAssetKey.empty())
     {
         if (const auto* subAsset = manifest.FindSubAsset(item.subAssetKey))
@@ -3089,27 +3100,27 @@ const NLS::Core::Assets::ImportedArtifact* FindThumbnailArtifactForItem(
 
     const auto wantedType = item.type == AssetBrowserItemType::Prefab ||
             (item.type == AssetBrowserItemType::Model && item.kind == AssetBrowserItemKind::SourceAsset)
-        ? NLS::Core::Assets::ArtifactType::Prefab
+        ? NLS::Core::ArtifactType::Prefab
         : item.type == AssetBrowserItemType::Material
-            ? NLS::Core::Assets::ArtifactType::Material
+            ? NLS::Core::ArtifactType::Material
             : item.type == AssetBrowserItemType::Texture
-                ? NLS::Core::Assets::ArtifactType::Texture
+                ? NLS::Core::ArtifactType::Texture
                 : item.type == AssetBrowserItemType::Mesh || item.type == AssetBrowserItemType::Model
-                    ? NLS::Core::Assets::ArtifactType::Mesh
-                    : NLS::Core::Assets::ArtifactType::Unknown;
+                    ? NLS::Core::ArtifactType::Mesh
+                    : NLS::Core::ArtifactType::Unknown;
 
     if (const auto* primary = manifest.FindPrimaryArtifact())
     {
-        if ((wantedType != NLS::Core::Assets::ArtifactType::Unknown && primary->artifactType == wantedType) ||
-            (wantedType == NLS::Core::Assets::ArtifactType::Unknown &&
+        if ((wantedType != NLS::Core::ArtifactType::Unknown && primary->artifactType == wantedType) ||
+            (wantedType == NLS::Core::ArtifactType::Unknown &&
                 (primary->artifactType == item.artifactType ||
-                    item.artifactType == NLS::Core::Assets::ArtifactType::Unknown)))
+                    item.artifactType == NLS::Core::ArtifactType::Unknown)))
         {
             return primary;
         }
     }
 
-    if (wantedType == NLS::Core::Assets::ArtifactType::Unknown)
+    if (wantedType == NLS::Core::ArtifactType::Unknown)
         return nullptr;
 
     for (const auto& artifact : manifest.subAssets)
@@ -3127,18 +3138,17 @@ bool HasExtension(const std::filesystem::path& path, const char* extension)
 
 bool IsNativeMeshArtifactPath(const std::filesystem::path& path)
 {
-    return NLS::Render::Assets::IsMeshArtifactFile(path);
+    return NLS::Render::IsMeshArtifactFile(path);
 }
 
 bool IsNativeTextureArtifactPath(const std::filesystem::path& path)
 {
-    return NLS::Render::Assets::ReadTextureArtifactHeaderPreview(path, 64u * 1024u).has_value();
+    return NLS::Render::ReadTextureArtifactHeaderPreview(path, 64u * 1024u).has_value();
 }
 
-bool IsRgba8TextureArtifactMipUsable(const NLS::Render::Assets::TextureArtifactData& artifact)
+bool IsRgba8TextureArtifactMipUsable(const NLS::Render::TextureArtifactData& artifact)
 {
-    return artifact.format == NLS::Render::RHI::TextureFormat::RGBA8 &&
-        SelectTextureThumbnailMip(artifact, kMaxTextureThumbnailGenerationSize) != nullptr;
+    return artifact.format == NLS::Render::TextureFormat::RGBA8 && !artifact.mips.empty() && IsRgba8TextureArtifactMipUsable(artifact.mips.front());
 }
 
 std::string TextureSourceKeyFromSubAssetKey(const std::string& subAssetKey)
@@ -3150,10 +3160,10 @@ std::string TextureSourceKeyFromSubAssetKey(const std::string& subAssetKey)
 }
 
 std::optional<std::string> TextureDependencySourcePath(
-    const NLS::Core::Assets::AssetDependencyRecord& dependency,
+    const NLS::Core::AssetDependencyRecord& dependency,
     const std::string& textureSourceKey)
 {
-    if (dependency.kind != NLS::Core::Assets::AssetDependencyKind::PostprocessorVersion ||
+    if (dependency.kind != NLS::Core::AssetDependencyKind::PostprocessorVersion ||
         textureSourceKey.empty())
     {
         return std::nullopt;
@@ -3218,7 +3228,7 @@ std::optional<std::filesystem::path> ResolveTextureSourceDependencyPath(const As
         const auto assetRoots = MakeProjectEditorAssetRoots(request.projectRoot);
         for (const auto& candidate : candidates)
         {
-            const auto normalized = NLS::Core::Assets::NormalizeAssetPath(candidate);
+            const auto normalized = NLS::Core::NormalizeAssetPath(candidate);
             if (normalized.empty() || !IsTextureThumbnailSourceExtension(normalized))
                 continue;
 
@@ -3264,14 +3274,11 @@ std::vector<std::filesystem::path> ResolveMeshArtifactPaths(
         return paths;
     }
 
-    const bool requestTargetsSingleMesh =
-        !request.subAssetKey.empty() &&
-        request.subAssetKey.rfind("mesh:", 0u) == 0u;
-    if (requestTargetsSingleMesh)
+    if (IsSingleMeshThumbnailRequest(request))
     {
         for (const auto& artifact : manifest->subAssets)
         {
-            if (artifact.artifactType != NLS::Core::Assets::ArtifactType::Mesh ||
+            if (artifact.artifactType != NLS::Core::ArtifactType::Mesh ||
                 artifact.subAssetKey != request.subAssetKey)
             {
                 continue;
@@ -3292,7 +3299,7 @@ std::vector<std::filesystem::path> ResolveMeshArtifactPaths(
 
     for (const auto& artifact : manifest->subAssets)
     {
-        if (artifact.artifactType != NLS::Core::Assets::ArtifactType::Mesh)
+        if (artifact.artifactType != NLS::Core::ArtifactType::Mesh)
             continue;
 
         if (auto resolved = ResolveArtifactPathForPreview(request, artifact.artifactPath);
@@ -3304,15 +3311,6 @@ std::vector<std::filesystem::path> ResolveMeshArtifactPaths(
     if (paths.empty() && directPathIsMesh)
         paths.push_back(*directMeshPath);
     return paths;
-}
-
-std::optional<std::filesystem::path> ResolveFirstMeshArtifactPath(
-    const AssetThumbnailRequest& request)
-{
-    const auto paths = ResolveMeshArtifactPaths(request);
-    if (paths.empty())
-        return std::nullopt;
-    return paths.front();
 }
 
 std::optional<std::filesystem::path> ResolvePreviewArtifactOrSourcePath(
@@ -3349,36 +3347,38 @@ std::optional<std::filesystem::path> ResolvePreviewArtifactOrSourcePath(
     return sourcePath;
 }
 
-NLS::Core::Assets::ArtifactType ExpectedArtifactTypeForThumbnailRequest(
+NLS::Core::ArtifactType ExpectedArtifactTypeForThumbnailRequest(
     const AssetThumbnailRequest& request)
 {
-    using NLS::Core::Assets::ArtifactType;
+    using NLS::Core::ArtifactType;
     switch (request.kind)
     {
-    case AssetThumbnailKind::Texture:
-        return ArtifactType::Texture;
-    case AssetThumbnailKind::MaterialSphere:
-        return ArtifactType::Material;
-    case AssetThumbnailKind::ModelPreview:
-        return ArtifactType::Mesh;
-    case AssetThumbnailKind::PrefabPreview:
-        return ArtifactType::Prefab;
-    default:
-        return ArtifactType::Unknown;
+        case AssetThumbnailKind::AudioWaveform:
+            return ArtifactType::Audio;
+        case AssetThumbnailKind::Texture:
+            return IsSpriteThumbnail(request.artifactType, request.subAssetKey) ? ArtifactType::Sprite : ArtifactType::Texture;
+        case AssetThumbnailKind::MaterialSphere:
+            return ArtifactType::Material;
+        case AssetThumbnailKind::ModelPreview:
+            return ArtifactType::Mesh;
+        case AssetThumbnailKind::PrefabPreview:
+            return ArtifactType::Prefab;
+        default:
+            return ArtifactType::Unknown;
     }
 }
 
 bool ThumbnailArtifactMatchesRequest(
-    const NLS::Core::Assets::ImportedArtifact& artifact,
+    const NLS::Core::ImportedArtifact& artifact,
     const AssetThumbnailRequest& request)
 {
     const auto expectedType = ExpectedArtifactTypeForThumbnailRequest(request);
-    return expectedType != NLS::Core::Assets::ArtifactType::Unknown &&
+    return expectedType != NLS::Core::ArtifactType::Unknown &&
         artifact.artifactType == expectedType;
 }
 
-const NLS::Core::Assets::ImportedArtifact* FindDeferredThumbnailArtifact(
-    const NLS::Core::Assets::ArtifactManifest& manifest,
+const NLS::Core::ImportedArtifact* FindDeferredThumbnailArtifact(
+    const NLS::Core::ArtifactManifest& manifest,
     const AssetThumbnailRequest& request)
 {
     if (!request.subAssetKey.empty())
@@ -3450,106 +3450,64 @@ AssetThumbnailRequest ResolveDeferredThumbnailPreviewRequest(const AssetThumbnai
         };
     };
 
-    // Deferred requests created before the Asset Browser manifest snapshot was
-    // attached may still carry a resident identity but no artifact path. The
-    // resident path does not require the Prefab payload, but the resolved path
-    // is part of the canonical freshness contract and is needed if the lease
-    // turns out to be stale. Prefer the immutable enumeration snapshot, then
-    // fall back to the lightweight manifest cache. Neither path reads a Prefab
-    // artifact; the latter is only metadata resolution.
-    if (request.kind == AssetThumbnailKind::PrefabPreview &&
-        request.artifactPath.empty() &&
-        request.residentPrefabPreviewSource.has_value() &&
-        request.residentPrefabPreviewSource->HasIdentity())
-    {
-        auto resolved = request;
-        std::optional<NLS::Core::Assets::ArtifactManifest> localManifest;
-        const NLS::Core::Assets::ArtifactManifest* manifest = nullptr;
-
-        if (resolved.assetDatabaseSnapshot != nullptr)
-        {
-            localManifest = resolved.assetDatabaseSnapshot->GetArtifactManifestForAssetPath(
-                resolved.sourceAssetPath);
-            if (localManifest.has_value())
-                manifest = &*localManifest;
-        }
-
-        if (manifest == nullptr)
-        {
-            localManifest = LoadThumbnailArtifactManifest(resolved);
-            if (localManifest.has_value())
-                manifest = &*localManifest;
-        }
-
-        if (manifest != nullptr)
-        {
-            if (const auto* artifact = FindDeferredThumbnailArtifact(*manifest, resolved);
-                artifact != nullptr && !artifact->artifactPath.empty())
-            {
-                if (resolved.subAssetKey.empty())
-                    resolved.subAssetKey = artifact->subAssetKey;
-                resolved.artifactPath = artifact->artifactPath;
-            }
-        }
-
-        if (!resolved.artifactPath.empty())
-        {
-            RebindResidentSource(resolved);
-            return resolved;
-        }
-
-        // Keep the original resident request intact when metadata is not
-        // available. Acquire will reject an incomplete/stale identity and the
-        // normal deferred path can report the missing artifact cleanly.
-        return request;
-    }
-
-    if (!request.artifactPath.empty())
-    {
-        auto resolved = request;
-        RebindResidentSource(resolved);
-        return resolved;
-    }
-
-    const auto manifest = LoadThumbnailArtifactManifest(request);
-    if (!manifest.has_value())
-        return request;
-
-    const auto* artifact = FindDeferredThumbnailArtifact(*manifest, request);
-    if (artifact == nullptr || artifact->artifactPath.empty())
-        return request;
-
     auto resolved = request;
-    if (resolved.subAssetKey.empty())
-        resolved.subAssetKey = artifact->subAssetKey;
-    resolved.artifactPath = artifact->artifactPath;
+    if (resolved.artifactPath.empty())
+    {
+        const auto& snapshot = resolved.assetDatabaseSnapshot;
+        const auto* manifest = snapshot ? AssetDatabase::FindPublishedManifest(*snapshot, resolved.sourceAssetPath, resolved.assetId) : nullptr;
+        std::optional<NLS::Core::ArtifactManifest> diskManifest;
+        if (manifest)
+        {
+            // An unpublished reimport must not revive an older entry from disk.
+            const auto entry = snapshot->importedAssets->find(manifest->sourceAssetId);
+            if (entry == snapshot->importedAssets->end() || entry->second.status != NLS::Core::ArtifactRecordStatus::UpToDate)
+                return request;
+        }
+        else
+        {
+            diskManifest = LoadThumbnailArtifactManifest(resolved);
+            if (!diskManifest)
+                return request;
+            manifest = &*diskManifest;
+        }
+
+        // A path can be rebound to another GUID during a refresh.
+        if (resolved.assetId.IsValid() && manifest->sourceAssetId != resolved.assetId)
+            return request;
+        const auto* artifact = FindDeferredThumbnailArtifact(*manifest, resolved);
+        if (!artifact || artifact->artifactPath.empty())
+            return request;
+        if (resolved.subAssetKey.empty())
+            resolved.subAssetKey = artifact->subAssetKey;
+        resolved.artifactPath = artifact->artifactPath;
+    }
     RebindResidentSource(resolved);
     return resolved;
 }
 
-std::string PrefabResolvedAssetExpectedType(const NLS::Core::Assets::ArtifactType artifactType)
+std::string PrefabResolvedAssetExpectedType(const NLS::Core::ArtifactType artifactType)
 {
     switch (artifactType)
     {
-    case NLS::Core::Assets::ArtifactType::Mesh:
+    case NLS::Core::ArtifactType::Mesh:
         return "Mesh";
-    case NLS::Core::Assets::ArtifactType::Material:
+    case NLS::Core::ArtifactType::Material:
         return "Material";
-    case NLS::Core::Assets::ArtifactType::Texture:
+    case NLS::Core::ArtifactType::Texture:
         return "Texture";
-    case NLS::Core::Assets::ArtifactType::Shader:
+    case NLS::Core::ArtifactType::Shader:
         return "Shader";
-    case NLS::Core::Assets::ArtifactType::Prefab:
+    case NLS::Core::ArtifactType::Prefab:
         return "Prefab";
     default:
         return {};
     }
 }
 
-std::vector<NLS::Engine::Assets::PrefabResolvedAsset> BuildThumbnailPrefabResolvedAssetsFromManifest(
+std::vector<NLS::Engine::PrefabResolvedAsset> BuildThumbnailPrefabResolvedAssetsFromManifest(
     const AssetThumbnailRequest& request)
 {
-    std::vector<NLS::Engine::Assets::PrefabResolvedAsset> resolvedAssets;
+    std::vector<NLS::Engine::PrefabResolvedAsset> resolvedAssets;
     const auto manifest = LoadThumbnailArtifactManifest(request);
     if (!manifest.has_value())
         return resolvedAssets;
@@ -3571,11 +3529,11 @@ std::vector<NLS::Engine::Assets::PrefabResolvedAsset> BuildThumbnailPrefabResolv
     return resolvedAssets;
 }
 
-std::optional<NLS::Engine::Assets::PrefabArtifact> ImportPrefabArtifactForThumbnailPreview(
+std::optional<NLS::Engine::PrefabArtifact> ImportPrefabArtifactForThumbnailPreview(
     const AssetThumbnailRequest& request,
     const std::string& payload)
 {
-    auto imported = NLS::Engine::Assets::ImportPrefabArtifact(
+    auto imported = NLS::Engine::ImportPrefabArtifact(
         payload,
         request.assetId,
         BuildThumbnailPrefabResolvedAssetsFromManifest(request));
@@ -3631,7 +3589,7 @@ std::optional<std::filesystem::path> ResolvePrefabPreviewDrawItemMeshPath(
 
     if (drawItem.meshPath.rfind("builtin:Primitive/", 0) == 0)
     {
-        const auto resolved = NLS::Core::ResourceManagement::MeshManager::ResolveArtifactResourcePath(drawItem.meshPath);
+        const auto resolved = NLS::Core::MeshManager::ResolveArtifactResourcePath(drawItem.meshPath);
         if (!resolved.empty())
             return std::filesystem::path(resolved);
         return std::nullopt;
@@ -3652,7 +3610,7 @@ std::optional<std::filesystem::path> ResolvePrefabPreviewDrawItemMeshPath(
         if (meshManifest.has_value())
         {
             if (const auto* meshArtifact = meshManifest->FindSubAsset(drawItem.meshPath);
-                meshArtifact != nullptr && meshArtifact->artifactType == NLS::Core::Assets::ArtifactType::Mesh)
+                meshArtifact != nullptr && meshArtifact->artifactType == NLS::Core::ArtifactType::Mesh)
             {
                 meshRequest.artifactPath = meshArtifact->artifactPath;
                 if (auto resolved = ResolveArtifactPathForPreview(meshRequest, meshArtifact->artifactPath);
@@ -4057,7 +4015,7 @@ std::optional<std::filesystem::path> ResolveMaterialSourceTextureDependency(
     const auto assetRoots = MakeProjectEditorAssetRoots(request.projectRoot);
     for (const auto& candidate : candidates)
     {
-        const auto normalized = NLS::Core::Assets::NormalizeAssetPath(candidate);
+        const auto normalized = NLS::Core::NormalizeAssetPath(candidate);
         if (normalized.empty() || !IsTextureThumbnailSourceExtension(normalized))
             continue;
 
@@ -4104,12 +4062,12 @@ std::optional<std::filesystem::path> ResolveTexturePathFromMaterialPayload(
         }
     }
 
-    const auto projectRoot = NLS::Core::Assets::NormalizeAssetPath(request.projectRoot);
-    const auto artifactRoot = NLS::Core::Assets::NormalizeAssetPath(projectRoot / "Library" / "Artifacts");
+    const auto projectRoot = NLS::Core::NormalizeAssetPath(request.projectRoot);
+    const auto artifactRoot = NLS::Core::NormalizeAssetPath(projectRoot / "Library" / "Artifacts");
     const auto assetRoots = MakeProjectEditorAssetRoots(projectRoot);
     for (const auto& candidate : candidates)
     {
-        const auto normalized = NLS::Core::Assets::NormalizeAssetPath(candidate);
+        const auto normalized = NLS::Core::NormalizeAssetPath(candidate);
         if (normalized.empty())
             continue;
 
@@ -4156,7 +4114,8 @@ std::optional<std::filesystem::path> ResolveTextureSamplePathFromMaterialPayload
     if (!IsNativeTextureArtifactPath(*texturePath))
         return texturePath;
 
-    const auto artifact = NLS::Render::Assets::LoadTextureArtifact(*texturePath);
+    const auto artifact = NLS::Render::LoadTextureArtifactForSize(
+        *texturePath, kMaxTextureThumbnailGenerationSize, NLS::Render::TextureMipSelection::Fit);
     if (artifact.has_value() &&
         IsRgba8TextureArtifactMipUsable(*artifact))
     {
@@ -4179,7 +4138,8 @@ DownsampledThumbnail RenderTexturePathThumbnail(
 {
     if (IsNativeTextureArtifactPath(texturePath))
     {
-        const auto artifact = NLS::Render::Assets::LoadTextureArtifact(texturePath);
+        const auto artifact = NLS::Render::LoadTextureArtifactForSize(
+            texturePath, (std::max)(1u, requestedSize), NLS::Render::TextureMipSelection::Cover);
         if (!artifact.has_value() ||
             !IsRgba8TextureArtifactMipUsable(*artifact))
         {
@@ -4206,34 +4166,6 @@ DownsampledThumbnail RenderTexturePathThumbnail(
     return DownsampleImageToThumbnail(sourceImage, requestedSize);
 }
 
-const NLS::Render::Assets::TextureArtifactMip* SelectTexturePreviewMip(
-    const NLS::Render::Assets::TextureArtifactData& artifact,
-    const uint32_t requestedSize)
-{
-    if (artifact.mips.empty())
-        return nullptr;
-
-    const auto targetSize = std::max(1u, requestedSize);
-    const NLS::Render::Assets::TextureArtifactMip* bestMip = nullptr;
-    uint32_t bestScore = std::numeric_limits<uint32_t>::max();
-    for (const auto& mip : artifact.mips)
-    {
-        if (!IsRgba8TextureArtifactMipUsable(mip))
-            continue;
-
-        const auto mipLargestDimension = (std::max)(mip.width, mip.height);
-        const auto score = mipLargestDimension > targetSize
-            ? mipLargestDimension - targetSize
-            : (targetSize - mipLargestDimension) * 2u;
-        if (bestMip == nullptr || score < bestScore)
-        {
-            bestMip = &mip;
-            bestScore = score;
-        }
-    }
-    return bestMip;
-}
-
 std::optional<ThumbnailTextureSampleData> LoadTextureSampleData(
     const std::filesystem::path& texturePath,
     const uint32_t requestedSize)
@@ -4241,16 +4173,15 @@ std::optional<ThumbnailTextureSampleData> LoadTextureSampleData(
     ThumbnailTextureSampleData data;
     if (IsNativeTextureArtifactPath(texturePath))
     {
-        const auto artifact = NLS::Render::Assets::LoadTextureArtifact(texturePath);
+        const auto artifact = NLS::Render::LoadTextureArtifactForSize(
+            texturePath, (std::max)(1u, requestedSize), NLS::Render::TextureMipSelection::Cover);
         if (!artifact.has_value() ||
             !IsRgba8TextureArtifactMipUsable(*artifact))
         {
             return std::nullopt;
         }
 
-        const auto* mip = SelectTexturePreviewMip(*artifact, requestedSize);
-        if (mip == nullptr)
-            return std::nullopt;
+        const auto* mip = &artifact->mips.front();
 
         data.pixels = CopyTextureArtifactMipPixels(*mip);
         data.width = mip->width;
@@ -4400,7 +4331,7 @@ std::vector<MaterialPreviewArtifact> ResolveMaterialArtifactPaths(
 
     for (const auto& artifact : manifest->subAssets)
     {
-        if (artifact.artifactType != NLS::Core::Assets::ArtifactType::Material)
+        if (artifact.artifactType != NLS::Core::ArtifactType::Material)
             continue;
 
         if (auto resolved = ResolveArtifactPathForPreview(request, artifact.artifactPath);
@@ -4421,7 +4352,7 @@ std::vector<MaterialPreviewStyle> LoadMaterialPreviewStyles(const AssetThumbnail
         const auto& materialPath = materialArtifact.path;
         if (StructurePreviewArtifactExceedsBudget(
                 materialPath,
-                NLS::Core::Assets::ArtifactType::Material,
+                NLS::Core::ArtifactType::Material,
                 1u))
         {
             const auto materialIndex = MaterialPreviewIndexForSubAssetKey(materialArtifact.subAssetKey)
@@ -4434,7 +4365,7 @@ std::vector<MaterialPreviewStyle> LoadMaterialPreviewStyles(const AssetThumbnail
 
         const auto payload = ReadNativeOrPlainTextArtifact(
             materialPath,
-            NLS::Core::Assets::ArtifactType::Material,
+            NLS::Core::ArtifactType::Material,
             1u);
         const auto materialIndex = MaterialPreviewIndexForSubAssetKey(materialArtifact.subAssetKey)
             .value_or(sequentialIndex);
@@ -4541,9 +4472,9 @@ std::array<float, 3u> Cross3(
 }
 
 std::array<float, 3u> TriangleFallbackNormal(
-    const NLS::Render::Geometry::Vertex& a,
-    const NLS::Render::Geometry::Vertex& b,
-    const NLS::Render::Geometry::Vertex& c)
+    const NLS::Render::Vertex& a,
+    const NLS::Render::Vertex& b,
+    const NLS::Render::Vertex& c)
 {
     const std::array<float, 3u> ab {
         b.position[0] - a.position[0],
@@ -4561,45 +4492,23 @@ std::array<float, 3u> TriangleFallbackNormal(
     return Normalize3(normal);
 }
 
-std::array<float, 3u> RotateThumbnailPreviewVector(std::array<float, 3u> value)
+struct MeshPreviewRotation
 {
-    const auto yaw = ThumbnailPreviewCamera::MeshYawDegrees * ThumbnailPreviewCamera::DegreesToRadians;
-    const auto pitch = ThumbnailPreviewCamera::MeshLookPitchDegrees *
-        ThumbnailPreviewCamera::DegreesToRadians;
+    float cy;
+    float sy;
+    float cp;
+    float sp;
 
-    const auto cy = std::cos(yaw);
-    const auto sy = std::sin(yaw);
-    std::array<float, 3u> rotated {
-        value[0] * cy + value[2] * sy,
-        value[1],
-        -value[0] * sy + value[2] * cy
-    };
+    std::array<float, 3u> Apply(const std::array<float, 3u>& value) const
+    {
+        const auto x = value[0] * cy + value[2] * sy;
+        const auto z = -value[0] * sy + value[2] * cy;
+        return {x, value[1] * cp - z * sp, value[1] * sp + z * cp};
+    }
+};
 
-    const auto cp = std::cos(pitch);
-    const auto sp = std::sin(pitch);
-    return {
-        rotated[0],
-        rotated[1] * cp - rotated[2] * sp,
-        rotated[1] * sp + rotated[2] * cp
-    };
-}
-
-std::array<float, 3u> TransformThumbnailPreviewPoint(
-    const NLS::Render::Geometry::Vertex& vertex,
-    const std::array<float, 3u>& center,
-    const float cameraDistance)
-{
-    auto rotated = RotateThumbnailPreviewVector({
-        vertex.position[0] - center[0],
-        vertex.position[1] - center[1],
-        vertex.position[2] - center[2]
-    });
-    rotated[2] += cameraDistance;
-    return rotated;
-}
-
-NLS::Render::Geometry::Vertex TransformPrefabPreviewVertex(
-    NLS::Render::Geometry::Vertex vertex,
+NLS::Render::Vertex TransformPrefabPreviewVertex(
+    NLS::Render::Vertex vertex,
     const PreviewDrawItem& drawItem)
 {
     const auto rotation = NLS::Maths::Quaternion::Normalize(drawItem.localRotation);
@@ -4626,8 +4535,8 @@ NLS::Render::Geometry::Vertex TransformPrefabPreviewVertex(
     return vertex;
 }
 
-NLS::Render::Assets::MeshArtifactData TransformPrefabPreviewMeshInstance(
-    NLS::Render::Assets::MeshArtifactData mesh,
+NLS::Render::MeshArtifactData TransformPrefabPreviewMeshInstance(
+    NLS::Render::MeshArtifactData mesh,
     const PreviewDrawItem& drawItem)
 {
     for (auto& vertex : mesh.vertices)
@@ -4682,11 +4591,12 @@ std::array<float, 4u> ShadeEnginePreviewMaterial(
 }
 
 DownsampledThumbnail RenderMeshSetThumbnail(
-    const std::vector<NLS::Render::Assets::MeshArtifactData>& meshes,
+    const std::span<const NLS::Render::MeshArtifactData> meshes,
     const std::vector<MaterialPreviewStyle>& materials,
-    const uint32_t requestedSize)
+    const AssetThumbnailRequest& request,
+    const AssetThumbnailCancelToken& cancelToken)
 {
-    auto canvas = MakeCanvas(requestedSize);
+    auto canvas = MakeCanvas(request.requestedSize);
     if (meshes.empty())
         return CanvasToThumbnail(std::move(canvas));
 
@@ -4724,16 +4634,21 @@ DownsampledThumbnail RenderMeshSetThumbnail(
     const auto extentX = maxBounds[0] - minBounds[0];
     const auto extentY = maxBounds[1] - minBounds[1];
     const auto extentZ = maxBounds[2] - minBounds[2];
-    const auto halfSize = std::max(0.0001f, 0.5f * std::sqrt(extentX * extentX + extentY * extentY + extentZ * extentZ));
-    const auto cameraDistance = halfSize * 4.0f;
+    const bool prefab = request.kind == AssetThumbnailKind::PrefabPreview;
+    const float radius = 0.5f * std::sqrt(extentX * extentX + extentY * extentY + extentZ * extentZ);
+    const float cameraDistance = prefab ? (std::max)(PrefabMinimumRadius, radius) * PrefabDistanceInRadii : radius * MeshDistanceInRadii;
+    const auto yaw = (prefab ? PrefabYawDegrees : MeshYawDegrees) * DegreesToRadians;
+    const auto pitch = (prefab ? PrefabPitchDegrees : MeshPitchDegrees) * DegreesToRadians;
+    const MeshPreviewRotation rotation{std::cos(yaw), std::sin(yaw), std::cos(pitch), std::sin(pitch)};
     const auto focalLength = (static_cast<float>(canvas.height) * 0.5f) /
-        std::tan((ThumbnailPreviewCamera::FieldOfViewDegrees * 0.5f) *
-            ThumbnailPreviewCamera::DegreesToRadians);
+        std::tan((FieldOfViewDegrees * 0.5f) *
+            DegreesToRadians);
     const auto project = [&](
-        const NLS::Render::Geometry::Vertex& vertex,
-        const std::array<float, 3u>& fallbackNormal) -> MeshPreviewTriangle::Vertex
+                             const NLS::Render::Vertex& vertex,
+                             const std::array<float, 3u>& fallbackNormal) -> MeshPreviewTriangle::Vertex
     {
-        const auto view = TransformThumbnailPreviewPoint(vertex, center, cameraDistance);
+        auto view = rotation.Apply({vertex.position[0] - center[0], vertex.position[1] - center[1], vertex.position[2] - center[2]});
+        view[2] += cameraDistance;
         const auto depth = std::max(0.0001f, view[2]);
         const std::array<float, 3u> sourceNormal {
             vertex.normals[0],
@@ -4742,7 +4657,7 @@ DownsampledThumbnail RenderMeshSetThumbnail(
         };
         const bool usesFallbackNormal = IsNearlyZero3(sourceNormal);
         const auto normal = usesFallbackNormal ? fallbackNormal : sourceNormal;
-        auto previewNormal = RotateThumbnailPreviewVector(normal);
+        auto previewNormal = rotation.Apply(normal);
         if (usesFallbackNormal && previewNormal[2] < 0.0f)
         {
             previewNormal[0] = -previewNormal[0];
@@ -4760,42 +4675,11 @@ DownsampledThumbnail RenderMeshSetThumbnail(
         };
     };
 
-    size_t totalTriangleCount = 0u;
-    for (const auto& mesh : meshes)
-        totalTriangleCount += mesh.indices.size() / 3u;
-    const auto triangleStride = totalTriangleCount > kMaxMeshPreviewRenderedTriangles
-        ? (totalTriangleCount + kMaxMeshPreviewRenderedTriangles - 1u) / kMaxMeshPreviewRenderedTriangles
-        : 1u;
-
     std::vector<float> depthBuffer(
         static_cast<size_t>(canvas.width) * canvas.height,
         std::numeric_limits<float>::max());
-    std::vector<MeshPreviewTriangle> triangles;
-    triangles.reserve(std::min(totalTriangleCount, kMaxMeshPreviewRenderedTriangles));
-    size_t globalTriangleIndex = 0u;
-    for (const auto& mesh : meshes)
-    {
-        for (size_t index = 0u; index + 2u < mesh.indices.size(); index += 3u)
-        {
-            if ((globalTriangleIndex++ % triangleStride) != 0u)
-                continue;
-
-            const auto i0 = mesh.indices[index + 0u];
-            const auto i1 = mesh.indices[index + 1u];
-            const auto i2 = mesh.indices[index + 2u];
-            if (i0 >= mesh.vertices.size() || i1 >= mesh.vertices.size() || i2 >= mesh.vertices.size())
-                continue;
-
-            const auto& v0 = mesh.vertices[i0];
-            const auto& v1 = mesh.vertices[i1];
-            const auto& v2 = mesh.vertices[i2];
-            const auto fallbackNormal = TriangleFallbackNormal(v0, v1, v2);
-            triangles.push_back({{project(v0, fallbackNormal), project(v1, fallbackNormal), project(v2, fallbackNormal)}, mesh.materialIndex});
-        }
-    }
-
     bool wroteVisiblePixel = false;
-    for (const auto& triangle : triangles)
+    const auto rasterize = [&](const MeshPreviewTriangle& triangle)
     {
         const auto& a = triangle.vertices[0];
         const auto& b = triangle.vertices[1];
@@ -4805,7 +4689,7 @@ DownsampledThumbnail RenderMeshSetThumbnail(
         const int minY = std::max(0, static_cast<int>(std::floor(std::min({a.screen[1], b.screen[1], c.screen[1]}))));
         const int maxY = std::min(static_cast<int>(canvas.height) - 1, static_cast<int>(std::ceil(std::max({a.screen[1], b.screen[1], c.screen[1]}))));
         if (minX > maxX || minY > maxY)
-            continue;
+            return;
 
         const auto edge = [](const MeshPreviewTriangle::Vertex& left, const MeshPreviewTriangle::Vertex& right, const float x, const float y)
         {
@@ -4820,11 +4704,9 @@ DownsampledThumbnail RenderMeshSetThumbnail(
         };
         const auto area = edge(a, b, c.screen[0], c.screen[1]);
         if (std::abs(area) < 0.0001f)
-            continue;
+            return;
 
-        const auto material = triangle.materialIndex < materials.size()
-            ? materials[triangle.materialIndex]
-            : MaterialPreviewStyle {};
+        const auto& material = triangle.materialIndex < materials.size() ? materials[triangle.materialIndex] : MaterialPreviewStyle{};
         const auto w0Tolerance = edgeCoverageTolerance(b, c);
         const auto w1Tolerance = edgeCoverageTolerance(c, a);
         const auto w2Tolerance = edgeCoverageTolerance(a, b);
@@ -4902,9 +4784,27 @@ DownsampledThumbnail RenderMeshSetThumbnail(
                 wroteVisiblePixel = wroteVisiblePixel || alpha != 0u;
             }
         }
+    };
+    for (const auto& mesh : meshes)
+    {
+        for (size_t index = 0u; index + 2u < mesh.indices.size(); index += 3u)
+        {
+            if (index % (3u * 128u) == 0u && IsThumbnailGenerationCancelled(cancelToken))
+                return {};
+            const auto i0 = mesh.indices[index];
+            const auto i1 = mesh.indices[index + 1u];
+            const auto i2 = mesh.indices[index + 2u];
+            if (i0 >= mesh.vertices.size() || i1 >= mesh.vertices.size() || i2 >= mesh.vertices.size())
+                continue;
+            const auto& v0 = mesh.vertices[i0];
+            const auto& v1 = mesh.vertices[i1];
+            const auto& v2 = mesh.vertices[i2];
+            const auto fallbackNormal = TriangleFallbackNormal(v0, v1, v2);
+            rasterize({{project(v0, fallbackNormal), project(v1, fallbackNormal), project(v2, fallbackNormal)}, mesh.materialIndex});
+        }
     }
 
-    if (triangles.empty() || !wroteVisiblePixel)
+    if (!wroteVisiblePixel)
     {
         for (const auto& mesh : meshes)
         {
@@ -4925,26 +4825,12 @@ DownsampledThumbnail RenderMeshSetThumbnail(
     return CanvasToThumbnail(std::move(canvas));
 }
 
-DownsampledThumbnail RenderMeshThumbnail(
-    const NLS::Render::Assets::MeshArtifactData& mesh,
-    const uint32_t requestedSize)
-{
-    return RenderMeshSetThumbnail({mesh}, {}, requestedSize);
-}
-
-DownsampledThumbnail RenderMeshSetThumbnail(
-    const std::vector<NLS::Render::Assets::MeshArtifactData>& meshes,
-    const uint32_t requestedSize)
-{
-    return RenderMeshSetThumbnail(meshes, {}, requestedSize);
-}
-
 DownsampledThumbnail RenderPrefabStructureThumbnail(
     const std::string& prefabPayload,
     const uint32_t requestedSize)
 {
     auto canvas = MakeCanvas(requestedSize);
-    const auto document = NLS::Engine::Serialize::ObjectGraphReader::Read(prefabPayload);
+    const auto document = NLS::Engine::ObjectGraphReader::Read(prefabPayload);
     if (!document.has_value() || document->objects.empty())
         return CanvasToThumbnail(std::move(canvas));
 
@@ -4989,8 +4875,9 @@ DownsampledThumbnail RenderMaterialPreviewThumbnail(
 AssetThumbnailServiceResult GenerateMaterialThumbnail(
     const AssetThumbnailRequest& request,
     const AssetThumbnailCacheEvaluation& evaluation,
-    const AssetThumbnailCancelToken& cancelToken)
+    const ThumbnailGenerationContext& context)
 {
+    const auto& cancelToken = context.cancelToken;
     const auto previewRequest = ResolveDeferredThumbnailPreviewRequest(request);
     const auto metadataRequest = BuildResolvedThumbnailCacheRequest(request, previewRequest);
     auto result = BuildResultFromEvaluation(request, evaluation, AssetThumbnailServiceStatus::Failed);
@@ -5016,7 +4903,7 @@ AssetThumbnailServiceResult GenerateMaterialThumbnail(
 
     if (StructurePreviewArtifactExceedsBudget(
             *previewPath,
-            NLS::Core::Assets::ArtifactType::Material,
+            NLS::Core::ArtifactType::Material,
             1u))
     {
         result.status = AssetThumbnailServiceStatus::Fallback;
@@ -5032,7 +4919,7 @@ AssetThumbnailServiceResult GenerateMaterialThumbnail(
 
     const auto payload = ReadNativeOrPlainTextArtifact(
         *previewPath,
-        NLS::Core::Assets::ArtifactType::Material,
+        NLS::Core::ArtifactType::Material,
         1u);
     if (IsThumbnailGenerationCancelled(cancelToken))
         return BuildCancelledThumbnailRequestResult(request, evaluation);
@@ -5055,86 +4942,6 @@ AssetThumbnailServiceResult GenerateMaterialThumbnail(
         "thumbnail-material-preview-generation-failed",
         cancelToken,
         &metadataRequest);
-}
-
-AssetThumbnailServiceResult GenerateMeshBackedThumbnail(
-    const AssetThumbnailRequest& request,
-    const AssetThumbnailCacheEvaluation& evaluation,
-    const std::string& missingDiagnostic,
-    const AssetThumbnailCancelToken& cancelToken,
-    const AssetThumbnailRequest* metadataRequest = nullptr)
-{
-    const AssetThumbnailRequest& cacheMetadataRequest =
-        metadataRequest != nullptr ? *metadataRequest : request;
-    auto result = BuildResultFromEvaluation(request, evaluation, AssetThumbnailServiceStatus::Failed);
-    if (!IsThumbnailRequestStillFresh(request, &evaluation))
-        return BuildStaleThumbnailRequestResult(request, evaluation);
-    if (IsThumbnailGenerationCancelled(cancelToken))
-        return BuildCancelledThumbnailRequestResult(request, evaluation);
-
-    const auto meshPath = ResolveFirstMeshArtifactPath(request);
-    if (!meshPath.has_value())
-    {
-        result.diagnostic = missingDiagnostic;
-        WriteThumbnailMetadataForEvaluation(
-            request,
-            evaluation,
-            AssetThumbnailCacheStatus::Failed,
-            result.diagnostic,
-            &cacheMetadataRequest);
-        return result;
-    }
-
-    const auto meshHeader = NLS::Render::Assets::ReadMeshArtifactHeaderPreview(
-        *meshPath,
-        kMaxStructurePreviewArtifactPayloadBytes);
-    if (!meshHeader.has_value() ||
-        MeshArtifactFileExceedsThumbnailPreviewBudget(*meshPath, *meshHeader))
-    {
-        result.diagnostic = "thumbnail-model-mesh-artifact-read-failed";
-        WriteThumbnailMetadataForEvaluation(
-            request,
-            evaluation,
-            AssetThumbnailCacheStatus::Failed,
-            result.diagnostic,
-            &cacheMetadataRequest);
-        return result;
-    }
-    if (!meshHeader->isLODBundle && MeshPreviewHeaderExceedsCpuLoadBudget(*meshHeader))
-    {
-        result.status = AssetThumbnailServiceStatus::Fallback;
-        result.diagnostic = "thumbnail-model-preview-budget-exceeded";
-        WriteThumbnailMetadataForEvaluation(
-            request,
-            evaluation,
-            AssetThumbnailCacheStatus::Failed,
-            result.diagnostic,
-            &cacheMetadataRequest);
-        return result;
-    }
-
-    const auto mesh = LoadMeshArtifactForThumbnailPreview(*meshPath, *meshHeader);
-    if (IsThumbnailGenerationCancelled(cancelToken))
-        return BuildCancelledThumbnailRequestResult(request, evaluation);
-    if (!mesh.has_value())
-    {
-        result.diagnostic = "thumbnail-model-mesh-artifact-read-failed";
-        WriteThumbnailMetadataForEvaluation(
-            request,
-            evaluation,
-            AssetThumbnailCacheStatus::Failed,
-            result.diagnostic,
-            &cacheMetadataRequest);
-        return result;
-    }
-
-    return WriteThumbnailPngResult(
-        request,
-        evaluation,
-        RenderMeshThumbnail(*mesh, request.requestedSize),
-        "thumbnail-model-preview-generation-failed",
-        cancelToken,
-        &cacheMetadataRequest);
 }
 
 AssetThumbnailServiceResult GenerateMeshSetThumbnail(
@@ -5167,7 +4974,7 @@ AssetThumbnailServiceResult GenerateMeshSetThumbnail(
     struct MeshPreviewArtifactCandidate
     {
         std::filesystem::path path;
-        NLS::Render::Assets::MeshArtifactHeaderPreview header;
+        NLS::Render::MeshArtifactHeaderPreview header;
         size_t score = 0u;
     };
 
@@ -5175,7 +4982,7 @@ AssetThumbnailServiceResult GenerateMeshSetThumbnail(
     candidates.reserve(meshPaths.size());
     for (const auto& meshPath : meshPaths)
     {
-        const auto meshHeader = NLS::Render::Assets::ReadMeshArtifactHeaderPreview(
+        const auto meshHeader = NLS::Render::ReadMeshArtifactHeaderPreview(
             meshPath,
             kMaxStructurePreviewArtifactPayloadBytes);
         if (!meshHeader.has_value() ||
@@ -5205,7 +5012,7 @@ AssetThumbnailServiceResult GenerateMeshSetThumbnail(
             return left.score > right.score;
         });
 
-    std::vector<NLS::Render::Assets::MeshArtifactData> meshes;
+    std::vector<NLS::Render::MeshArtifactData> meshes;
     meshes.reserve(candidates.size());
     size_t loadedVertices = 0u;
     size_t loadedIndices = 0u;
@@ -5244,8 +5051,7 @@ AssetThumbnailServiceResult GenerateMeshSetThumbnail(
         meshes.push_back(*mesh);
     }
 
-    if (skippedBudgetedMesh &&
-        !ShouldRetryLegacyImportedPrefabBudgetFailure(request))
+    if (skippedBudgetedMesh)
     {
         result.status = AssetThumbnailServiceStatus::Fallback;
         result.diagnostic = "thumbnail-model-preview-budget-exceeded";
@@ -5275,10 +5081,9 @@ AssetThumbnailServiceResult GenerateMeshSetThumbnail(
         evaluation,
         RenderMeshSetThumbnail(
             meshes,
-            request.kind == AssetThumbnailKind::PrefabPreview
-                ? LoadMaterialPreviewStyles(request)
-                : std::vector<MaterialPreviewStyle> {},
-            request.requestedSize),
+            request.kind == AssetThumbnailKind::PrefabPreview ? LoadMaterialPreviewStyles(request) : std::vector<MaterialPreviewStyle>{},
+            request,
+            cancelToken),
         "thumbnail-model-preview-generation-failed",
         cancelToken,
         &cacheMetadataRequest);
@@ -5296,7 +5101,7 @@ std::optional<AssetThumbnailServiceResult> TryGeneratePrefabSnapshotThumbnail(
 
     const auto metadataRequest = BuildResolvedThumbnailCacheRequest(request, previewRequest);
     auto result = BuildResultFromEvaluation(request, evaluation, AssetThumbnailServiceStatus::Failed);
-    std::vector<NLS::Render::Assets::MeshArtifactData> meshes;
+    std::vector<NLS::Render::MeshArtifactData> meshes;
     meshes.reserve(snapshot.drawItems.size());
     size_t loadedVertices = 0u;
     size_t loadedIndices = 0u;
@@ -5312,7 +5117,7 @@ std::optional<AssetThumbnailServiceResult> TryGeneratePrefabSnapshotThumbnail(
             continue;
         }
 
-        const auto meshHeader = NLS::Render::Assets::ReadMeshArtifactHeaderPreview(
+        const auto meshHeader = NLS::Render::ReadMeshArtifactHeaderPreview(
             *meshPath,
             kMaxStructurePreviewArtifactPayloadBytes);
         if (!meshHeader.has_value() ||
@@ -5373,8 +5178,7 @@ std::optional<AssetThumbnailServiceResult> TryGeneratePrefabSnapshotThumbnail(
         return result;
     }
 
-    if (skippedBudgetedMesh &&
-        !ShouldRetryLegacyImportedPrefabBudgetFailure(request))
+    if (skippedBudgetedMesh)
     {
         result.status = AssetThumbnailServiceStatus::Fallback;
         result.diagnostic = "thumbnail-model-preview-budget-exceeded";
@@ -5398,34 +5202,9 @@ std::optional<AssetThumbnailServiceResult> TryGeneratePrefabSnapshotThumbnail(
         RenderMeshSetThumbnail(
             meshes,
             LoadMaterialPreviewStyles(previewRequest),
-            request.requestedSize),
-        "thumbnail-prefab-preview-generation-failed",
-        cancelToken,
-        &metadataRequest);
-}
-
-AssetThumbnailServiceResult GenerateModelThumbnail(
-    const AssetThumbnailRequest& request,
-    const AssetThumbnailCacheEvaluation& evaluation,
-    const AssetThumbnailCancelToken& cancelToken)
-{
-    const auto previewRequest = ResolveDeferredThumbnailPreviewRequest(request);
-    const auto metadataRequest = BuildResolvedThumbnailCacheRequest(request, previewRequest);
-    const auto meshPaths = ResolveMeshArtifactPaths(previewRequest);
-    if (meshPaths.empty())
-    {
-        return GenerateMeshBackedThumbnail(
             request,
-            evaluation,
-            "thumbnail-model-mesh-artifact-missing",
-            cancelToken,
-            &metadataRequest);
-    }
-    return GenerateMeshSetThumbnail(
-        request,
-        evaluation,
-        meshPaths,
-        "thumbnail-model-mesh-artifact-missing",
+            cancelToken),
+        "thumbnail-prefab-preview-generation-failed",
         cancelToken,
         &metadataRequest);
 }
@@ -5433,8 +5212,9 @@ AssetThumbnailServiceResult GenerateModelThumbnail(
 AssetThumbnailServiceResult GeneratePrefabThumbnail(
     const AssetThumbnailRequest& request,
     const AssetThumbnailCacheEvaluation& evaluation,
-    const AssetThumbnailCancelToken& cancelToken)
+    const ThumbnailGenerationContext& context)
 {
+    const auto& cancelToken = context.cancelToken;
     const auto previewRequest = ResolveDeferredThumbnailPreviewRequest(request);
     const auto metadataRequest = BuildResolvedThumbnailCacheRequest(request, previewRequest);
     auto result = BuildResultFromEvaluation(request, evaluation, AssetThumbnailServiceStatus::Failed);
@@ -5576,7 +5356,7 @@ AssetThumbnailServiceResult GeneratePrefabThumbnail(
 
     if (StructurePreviewArtifactExceedsBudget(
             *previewPath,
-            NLS::Core::Assets::ArtifactType::Prefab,
+            NLS::Core::ArtifactType::Prefab,
             1u))
     {
         if (ShouldRetryLegacyImportedPrefabBudgetFailure(previewRequest))
@@ -5607,7 +5387,7 @@ AssetThumbnailServiceResult GeneratePrefabThumbnail(
 
     const auto payload = ReadNativeOrPlainTextArtifact(
         *previewPath,
-        NLS::Core::Assets::ArtifactType::Prefab,
+        NLS::Core::ArtifactType::Prefab,
         1u);
     if (IsThumbnailGenerationCancelled(cancelToken))
         return BuildCancelledThumbnailRequestResult(request, evaluation);
@@ -5660,11 +5440,278 @@ AssetThumbnailServiceResult GeneratePrefabThumbnail(
         &metadataRequest);
 }
 
+std::vector<WaveformVertex> BuildWaveformLines(
+    const NLS::Core::AudioWaveform& waveform, uint32_t logicalSize, uint32_t extent, float scale)
+{
+    constexpr auto lastPair = NLS::Core::AudioWaveform::IntervalCount - 2u;
+    const float margin = 0.05f * logicalSize * scale;
+    const float region = 1.9f * logicalSize * scale;
+    const float band = region / waveform.channels;
+    const float width = std::ceil(region) * scale;
+    const float interval = 1.0f / (width - 1.0f);
+    const float pixel = 1.0f / scale;
+    const float halfPixel = pixel * 0.5f;
+    const float xOrigin = std::floor(margin) + 0.005f;
+    const float clipScale = 2.0f / extent;
+    std::vector<WaveformVertex> lines;
+    lines.reserve(static_cast<size_t>(std::ceil(width)) * 6u * waveform.channels);
+    for (uint32_t channel = 0; channel < waveform.channels; ++channel)
+    {
+        const float top = margin + band * channel;
+        const float bottom = top + band;
+        const float middle = top + band * 0.5f;
+        const auto sample = [&](float t)
+        {
+            const auto bucket = static_cast<uint32_t>((std::clamp)(t * lastPair, 0.0f, float(lastPair)));
+            const auto* peaks = &waveform.peaks[bucket * waveform.channels + channel];
+            const auto project = [&](float v)
+            {
+                return middle - band * 0.5f * (std::clamp)(0.95f * v, -1.0f, 1.0f);
+            };
+            return std::pair{
+                project((std::max)(peaks[0].maximum, peaks[waveform.channels].maximum)),
+                project((std::min)(peaks[0].minimum, peaks[waveform.channels].minimum))};
+        };
+
+        auto previous = sample(0.0001f);
+        for (uint32_t column = 0; float(column) < width; ++column)
+        {
+            const auto current = sample(column * interval);
+            const float x = xOrigin + column * pixel;
+            if (x >= extent + 2.0f)
+                break;
+            const float upperOuter = (std::min)(previous.first, current.first) - halfPixel;
+            const float upperInner = (std::max)(previous.first, current.first) + halfPixel;
+            const float lowerInner = (std::min)(previous.second, current.second) - halfPixel;
+            const float lowerOuter = (std::max)(previous.second, current.second) + halfPixel;
+            // Overlapping edge ramps on low-amplitude samples still need an ordered opaque centre.
+            const auto first = (std::min)(upperInner, lowerInner);
+            const auto second = (std::max)(upperInner, lowerInner);
+            const auto add = [&](float y, float opacity)
+            {
+                lines.push_back({(x - 1.0f) * clipScale - 1.0f, ((std::clamp)(y, top, bottom) - 1.0f) * clipScale - 1.0f, opacity});
+            };
+            add(upperOuter, 0.0f);
+            add(first, 1.0f);
+            add(first, 1.0f);
+            add(second, 1.0f);
+            add(second, 1.0f);
+            add(lowerOuter, 0.0f);
+            previous = current;
+        }
+    }
+    return lines;
+}
+
+DownsampledThumbnail RasterizeWaveform(std::span<const WaveformVertex> lines, uint32_t extent, uint32_t size)
+{
+    constexpr uint8_t gray = 82;
+    constexpr std::array<float, 3> color{255, 140, 0};
+    std::vector<uint8_t> pixels(size_t(extent) * extent * 4u, gray);
+    for (size_t i = 3; i < pixels.size(); i += 4)
+        pixels[i] = 255;
+    for (size_t i = 0; i < lines.size(); i += 2u)
+    {
+        const auto& a = lines[i];
+        const auto& b = lines[i + 1];
+        const auto x = int(std::floor((a.x + 1.0f) * extent * 0.5f));
+        if (x < 0 || x >= int(extent) || a.y == b.y)
+            continue;
+        const float start = (a.y + 1.0f) * extent * 0.5f;
+        const float end = (b.y + 1.0f) * extent * 0.5f;
+        const int from = (std::max)(0, int(std::lround((std::min)(start, end))));
+        const int to = (std::min)(int(extent), int(std::lround((std::max)(start, end))));
+        for (int y = from; y < to; ++y)
+        {
+            const auto opacity = (std::clamp)(a.opacity + (b.opacity - a.opacity) * (float(y) + 0.5f - start) / (end - start), 0.0f, 1.0f);
+            auto* dst = pixels.data() + 4u * (size_t(y) * extent + x);
+            for (size_t c = 0; c < 3u; ++c)
+                dst[c] = static_cast<uint8_t>(std::lround(dst[c] + opacity * (color[c] - dst[c])));
+        }
+    }
+    auto result = ResizeRgba8Bilinear(pixels.data(), extent, extent, extent * 4u, size, size);
+    result.alphaIsTransparency = false;
+    return result;
+}
+
+AssetThumbnailServiceResult GenerateAudioWaveformThumbnail(
+    const AssetThumbnailRequest& request,
+    const AssetThumbnailCacheEvaluation& evaluation,
+    const ThumbnailGenerationContext& context)
+{
+    const auto& cancelToken = context.cancelToken;
+    const auto previewRequest = ResolveDeferredThumbnailPreviewRequest(request);
+    const auto metadataRequest = BuildResolvedThumbnailCacheRequest(request, previewRequest);
+    const auto generationSize = GetTextureThumbnailGenerationSize(request);
+    auto result = BuildResultFromEvaluation(request, evaluation, AssetThumbnailServiceStatus::Failed);
+    if (!IsThumbnailRequestStillFresh(request, &evaluation))
+        return BuildStaleThumbnailRequestResult(request, evaluation);
+    if (IsThumbnailGenerationCancelled(cancelToken))
+        return BuildCancelledThumbnailRequestResult(request, evaluation);
+    if (!evaluation.entry.has_value())
+    {
+        result.diagnostic = evaluation.diagnostic.empty()
+            ? "thumbnail-cache-path-invalid"
+            : evaluation.diagnostic;
+        return result;
+    }
+
+    const auto fail = [&](const char* diagnostic) {
+        result.diagnostic = diagnostic;
+        result.status = AssetThumbnailServiceStatus::Fallback;
+        WriteThumbnailMetadataForEvaluation(
+            request, evaluation, AssetThumbnailCacheStatus::Failed, diagnostic, &metadataRequest);
+        return result;
+    };
+
+    using namespace NLS::Core;
+    std::optional<AudioWaveform> envelope;
+    const auto token = cancelToken.lock();
+    if (!token)
+        return BuildCancelledThumbnailRequestResult(request, evaluation);
+    if (!previewRequest.artifactPath.empty())
+    {
+        const auto path = ResolveThumbnailArtifactPath(previewRequest);
+        if (path.empty())
+            return fail("thumbnail-audio-invalid-artifact-path");
+        SerializedFileFileStream stream(path);
+        const auto prefix = stream.ReadPrefix(ArtifactType::Audio, ArtifactSchemaVersion(ArtifactType::Audio), 0u, 1024u * 1024u);
+        if (!prefix || prefix->metadata.sourceAssetId != previewRequest.assetId || (!previewRequest.subAssetKey.empty() && prefix->metadata.subAssetKey != previewRequest.subAssetKey))
+            return fail("thumbnail-audio-invalid-artifact");
+        if (prefix->metadata.objects.size() > 1u)
+        {
+            envelope = ReadAudioWaveform(stream, *prefix, &token->cancelled);
+            if (IsThumbnailGenerationCancelled(cancelToken))
+                return BuildCancelledThumbnailRequestResult(request, evaluation);
+            if (!envelope)
+                return fail("thumbnail-audio-invalid-waveform");
+        }
+    }
+    if (!envelope)
+    {
+        const auto sourcePath = ResolveThumbnailSourcePath(previewRequest);
+        if (sourcePath.empty() || !FilesystemQuery::IsRegularFile(sourcePath).value)
+            return fail("thumbnail-audio-source-missing");
+        const auto size = FileSizeOrMax(sourcePath);
+        if (!size || size > kMaxSourceThumbnailImageBytes)
+            return fail("thumbnail-audio-source-too-large");
+        std::vector<uint8_t> bytes;
+        if (!ReadFilePrefix(sourcePath, bytes, static_cast<size_t>(size)) || bytes.size() != size)
+            return fail("thumbnail-audio-source-unreadable");
+        if (IsThumbnailGenerationCancelled(cancelToken))
+            return BuildCancelledThumbnailRequestResult(request, evaluation);
+        std::string error;
+        const auto pcm = NLS::Engine::DecodeAudio(bytes, error);
+        if (!pcm)
+            return fail("thumbnail-audio-decode-failed");
+        envelope = BuildAudioWaveform(pcm->samples, pcm->channels, &token->cancelled);
+        if (IsThumbnailGenerationCancelled(cancelToken))
+            return BuildCancelledThumbnailRequestResult(request, evaluation);
+        if (!envelope)
+            return fail("thumbnail-audio-invalid-waveform");
+    }
+
+    const auto scale = request.previewPixelsPerPoint;
+    if (!std::isfinite(scale) || scale < 1.0f || scale > 4.0f)
+        return fail("thumbnail-audio-invalid-scale");
+    const auto extent = static_cast<uint32_t>(generationSize * scale);
+    auto lines = BuildWaveformLines(*envelope, generationSize, extent, scale);
+    if (auto* pending = context.texturePreview)
+    {
+        if (!pending->blitter)
+            return fail("thumbnail-blit-device-unavailable");
+        pending->waveformLines = std::move(lines);
+        pending->sourceSize = {extent, extent};
+        pending->size = {generationSize, generationSize};
+        pending->evaluation = evaluation;
+        pending->metadata = metadataRequest;
+        pending->alphaIsTransparency = false;
+        return BuildResultFromEvaluation(request, evaluation, AssetThumbnailServiceStatus::Pending);
+    }
+    const auto waveform = RasterizeWaveform(lines, extent, generationSize);
+    return WriteThumbnailPngResult(
+        request,
+        evaluation,
+        waveform,
+        "thumbnail-audio-waveform-write-failed",
+        cancelToken,
+        &metadataRequest);
+}
+
+DownsampledThumbnail ReadSpritePreviewSource(const AssetThumbnailRequest& request, const bool extendEdges)
+{
+    using namespace NLS::Core;
+    const auto path = ResolveThumbnailArtifactPath(request);
+    if (path.empty())
+        return {};
+    const auto fileSize = FileSizeOrMax(path);
+    std::vector<uint8_t> bytes;
+    if (!fileSize || fileSize > kMaxThumbnailPreviewSerializedFileFileBytes || !ReadFilePrefix(path, bytes, static_cast<size_t>(fileSize)) || bytes.size() != fileSize)
+        return {};
+
+    std::span<const uint8_t> payload(bytes);
+    if (IsSerializedFile(bytes))
+    {
+        const auto view = ReadSerializedFileView(
+            bytes, ArtifactType::Sprite, ArtifactSchemaVersion(ArtifactType::Sprite), SerializedFilePayloadValidation::VerifyHash);
+        if (!view || view->metadata.sourceAssetId != request.assetId || view->metadata.subAssetKey != request.subAssetKey)
+            return {};
+        payload = {view->payloadData, view->payloadSize};
+    }
+
+    std::string diagnostic;
+    const auto sprite = DeserializeSpriteArtifact(payload, diagnostic);
+    if (!sprite || sprite->SubAssetKey() != request.subAssetKey || sprite->textureAssetId != request.assetId)
+        return {};
+    const auto source = ResolveThumbnailSourcePath(request);
+    if (!IsDirectReadableTextureThumbnailSource(source))
+        return {};
+    NLS::Image image(source.string(), false);
+    if (!image.GetData() || image.GetWidth() != static_cast<int>(sprite->sourceWidth) || image.GetHeight() != static_cast<int>(sprite->sourceHeight))
+        return {};
+    auto pixels = ConvertToRgba8(image);
+    if (pixels.empty())
+        return {};
+    if (extendEdges)
+        NLS::Render::ExtendTransparentPreviewColors(pixels, sprite->sourceWidth, sprite->sourceHeight);
+
+    const auto content = sprite->ContentRect();
+    if (!sprite->hasTightMesh && !sprite->trim && sprite->width == sprite->sourceWidth && sprite->height == sprite->sourceHeight)
+        return {std::move(pixels), sprite->width, sprite->height};
+
+    DownsampledThumbnail crop;
+    crop.width = sprite->width;
+    crop.height = sprite->height;
+    crop.pixels.resize(size_t(crop.width) * crop.height * 4u);
+    // Keep the original frame and pivot even when the imported geometry occupies only a subset.
+    const auto copyRect = [&](const SpritePixelRect& rect)
+    {
+        const auto [x, y, width, height] = rect;
+        for (uint32_t row = 0; row < height; ++row)
+        {
+            const auto src = size_t(sprite->y + y + row) * sprite->sourceWidth + sprite->x + x;
+            const auto dst = size_t(y + row) * crop.width + x;
+            std::copy_n(pixels.data() + src * 4u, width * 4u, crop.pixels.data() + dst * 4u);
+        }
+    };
+    if (sprite->hasTightMesh)
+    {
+        for (const auto& patch : sprite->meshPatches)
+            copyRect(patch);
+    }
+    else
+    {
+        copyRect(content);
+    }
+    return crop;
+}
+
 AssetThumbnailServiceResult GenerateTextureThumbnail(
     const AssetThumbnailRequest& request,
     const AssetThumbnailCacheEvaluation& evaluation,
-    const AssetThumbnailCancelToken& cancelToken)
+    const ThumbnailGenerationContext& context)
 {
+    const auto& cancelToken = context.cancelToken;
     const auto previewRequest = ResolveDeferredThumbnailPreviewRequest(request);
     const auto metadataRequest = BuildResolvedThumbnailCacheRequest(request, previewRequest);
     const auto generationSize = GetTextureThumbnailGenerationSize(request);
@@ -5682,13 +5729,8 @@ AssetThumbnailServiceResult GenerateTextureThumbnail(
         return result;
     }
 
-    // A readable source image has the canonical pixels needed for a thumbnail.
-    // Prefer it even when the browser item is marked as a GeneratedSubAsset:
-    // importers may expose a generated record for an image that is still
-    // directly readable at sourceAssetPath. This avoids an unnecessary
-    // artifact read and keeps the source image usable when that artifact is
-    // delayed or unavailable. Embedded textures whose source is not an image
-    // naturally fall through to the artifact/dependency path below.
+    const auto settings = SourcePreviewSettings(previewRequest.projectRoot, previewRequest.sourceAssetPath);
+    const bool alphaIsTransparency = settings.alphaIsTransparency;
     const auto generateFromSource = [&](const std::filesystem::path& candidate)
         -> std::optional<AssetThumbnailServiceResult>
     {
@@ -5696,7 +5738,7 @@ AssetThumbnailServiceResult GenerateTextureThumbnail(
             return std::nullopt;
 
         std::error_code sourceError;
-        if (!std::filesystem::is_regular_file(candidate, sourceError) || sourceError)
+        if (!NLS::Core::FilesystemQuery::IsRegularFile(candidate).value)
             return std::nullopt;
 
         sourceError.clear();
@@ -5722,7 +5764,23 @@ AssetThumbnailServiceResult GenerateTextureThumbnail(
             return std::nullopt;
         }
 
-        const auto thumbnail = DownsampleImageToThumbnail(sourceImage, generationSize);
+        auto* pending = context.texturePreview;
+        std::string diagnostic;
+        auto thumbnail = DownsampleImageToThumbnail(
+            sourceImage, generationSize, &settings, pending, &diagnostic);
+        if (pending && !pending->uploadPixels.empty())
+        {
+            pending->evaluation = evaluation;
+            pending->metadata = metadataRequest;
+            pending->alphaIsTransparency = alphaIsTransparency;
+            return BuildResultFromEvaluation(request, evaluation, AssetThumbnailServiceStatus::Pending);
+        }
+        if (!diagnostic.empty())
+        {
+            result.diagnostic = std::move(diagnostic);
+            return result;
+        }
+        thumbnail.alphaIsTransparency = alphaIsTransparency;
         if (thumbnail.pixels.empty() || thumbnail.width == 0u || thumbnail.height == 0u)
             return std::nullopt;
 
@@ -5734,6 +5792,42 @@ AssetThumbnailServiceResult GenerateTextureThumbnail(
             cancelToken,
             &metadataRequest);
     };
+
+    if (IsSpriteThumbnail(previewRequest.artifactType, previewRequest.subAssetKey))
+    {
+        auto sprite = ReadSpritePreviewSource(previewRequest, alphaIsTransparency);
+        if (IsThumbnailGenerationCancelled(cancelToken))
+            return BuildCancelledThumbnailRequestResult(request, evaluation);
+        if (sprite.pixels.empty())
+        {
+            result.diagnostic = "thumbnail-sprite-source-invalid";
+            return result;
+        }
+
+        const auto size = ComputeStaticPreviewSpriteSize(sprite.width, sprite.height, generationSize);
+        if (size.width != sprite.width || size.height != sprite.height)
+        {
+            if (auto* pending = context.texturePreview)
+            {
+                if (!pending->blitter)
+                {
+                    result.diagnostic = "thumbnail-blit-device-unavailable";
+                    return result;
+                }
+                pending->uploadPixels = std::move(sprite.pixels);
+                pending->sourceSize = {sprite.width, sprite.height};
+                pending->size = size;
+                pending->evaluation = evaluation;
+                pending->metadata = metadataRequest;
+                pending->alphaIsTransparency = true;
+                return BuildResultFromEvaluation(request, evaluation, AssetThumbnailServiceStatus::Pending);
+            }
+            sprite = ResizeRgba8Bilinear(
+                sprite.pixels.data(), sprite.width, sprite.height, sprite.width * 4u, size.width, size.height);
+        }
+        return WriteThumbnailPngResult(
+            request, evaluation, sprite, "thumbnail-sprite-downsample-failed", cancelToken, &metadataRequest);
+    }
 
     const auto sourcePath = ResolveThumbnailSourcePath(previewRequest);
     if (auto sourceResult = generateFromSource(sourcePath); sourceResult.has_value())
@@ -5755,11 +5849,11 @@ AssetThumbnailServiceResult GenerateTextureThumbnail(
             return result;
         }
 
-        const auto textureHeader = NLS::Render::Assets::ReadTextureArtifactHeaderPreview(
+        const auto textureHeader = NLS::Render::ReadTextureArtifactHeaderPreview(
             artifactPath,
             kMaxStructurePreviewArtifactPayloadBytes);
         if (!textureHeader.has_value() ||
-            NativeArtifactFileExceedsThumbnailPreviewBudget(artifactPath))
+            SerializedFileFileExceedsThumbnailPreviewBudget(artifactPath))
         {
             result.diagnostic = "thumbnail-texture-artifact-unsupported";
             result.status = AssetThumbnailServiceStatus::Fallback;
@@ -5784,7 +5878,11 @@ AssetThumbnailServiceResult GenerateTextureThumbnail(
             return result;
         }
 
-        const auto textureArtifact = NLS::Render::Assets::LoadTextureArtifact(artifactPath);
+        const auto token = cancelToken.lock();
+        if (!token)
+            return BuildCancelledThumbnailRequestResult(request, evaluation);
+        const auto textureArtifact = NLS::Render::LoadTextureArtifactForSize(
+            artifactPath, generationSize, NLS::Render::TextureMipSelection::Cover, &token->cancelled);
         if (IsThumbnailGenerationCancelled(cancelToken))
             return BuildCancelledThumbnailRequestResult(request, evaluation);
         if (!textureArtifact.has_value() ||
@@ -5816,8 +5914,90 @@ AssetThumbnailServiceResult GenerateTextureThumbnail(
             return result;
         }
 
-        std::filesystem::create_directories(evaluation.entry->imagePath.parent_path(), error);
-        if (error)
+        // Cubemap and texture-array artifacts preview from their level-0 layers: cubemaps
+        // project six faces onto a sphere, arrays stack up to six slices with the 1/12-offset
+        // layout.
+        if (textureArtifact->format == NLS::Render::TextureFormat::RGBA8 &&
+            (textureArtifact->dimension == NLS::Render::TextureDimension::TextureCube ||
+                textureArtifact->dimension == NLS::Render::TextureDimension::Texture2DArray ||
+                textureArtifact->dimension == NLS::Render::TextureDimension::TextureCubeArray ||
+                textureArtifact->dimension == NLS::Render::TextureDimension::Texture3D))
+        {
+            std::vector<AssetThumbnailLayerImage> level0Layers;
+            const auto& subresources = textureArtifact->subresources;
+            const auto& mips = textureArtifact->mips;
+            if (!subresources.empty() && subresources.size() == mips.size())
+            {
+                level0Layers.assign(textureArtifact->arrayLayers, AssetThumbnailLayerImage{});
+                for (size_t index = 0; index < mips.size(); ++index)
+                {
+                    const auto& subresource = subresources[index];
+                    if (subresource.level != 0u || subresource.arrayLayer >= level0Layers.size() ||
+                        mips[index].PixelData() == nullptr)
+                    {
+                        continue;
+                    }
+                    level0Layers[subresource.arrayLayer] = AssetThumbnailLayerImage{
+                        mips[index].PixelData(),
+                        mips[index].width,
+                        mips[index].height,
+                        mips[index].rowPitch,
+                    };
+                }
+            }
+
+            if (textureArtifact->dimension == NLS::Render::TextureDimension::Texture3D &&
+                !level0Layers.empty())
+            {
+                auto sliceImage = ComposeTexture3DSlicePreview(level0Layers, generationSize);
+                if (!sliceImage.pixels.empty())
+                {
+                    DownsampledThumbnail sliceThumbnail;
+                    sliceThumbnail.pixels = std::move(sliceImage.pixels);
+                    sliceThumbnail.width = sliceImage.width;
+                    sliceThumbnail.height = sliceImage.height;
+                    CompositeThumbnailOnPreviewGray(sliceThumbnail);
+                    sliceThumbnail.alphaIsTransparency = false;
+                    return WriteThumbnailPngResult(
+                        request,
+                        evaluation,
+                        sliceThumbnail,
+                        "thumbnail-texture3d-slice-downsample-failed",
+                        cancelToken,
+                        &metadataRequest);
+                }
+            }
+            AssetThumbnailComposedImage composed;
+            if (textureArtifact->dimension == NLS::Render::TextureDimension::TextureCube &&
+                level0Layers.size() == 6u)
+            {
+                composed = RenderCubemapSpherePreview(level0Layers, generationSize);
+            }
+            else if (!level0Layers.empty())
+            {
+                composed = ComposeLayeredTexturePreview(level0Layers, generationSize);
+            }
+            if (!composed.pixels.empty())
+            {
+                DownsampledThumbnail composite;
+                composite.pixels = std::move(composed.pixels);
+                composite.width = composed.width;
+                composite.height = composed.height;
+                composite.alphaIsTransparency = false;
+                CompositeThumbnailOnPreviewGray(composite);
+                return WriteThumbnailPngResult(
+                    request,
+                    evaluation,
+                    composite,
+                    "thumbnail-layered-texture-downsample-failed",
+                    cancelToken,
+                    &metadataRequest);
+            }
+        }
+
+        // The branch reports a FIXED diagnostic string, so no OS text is lost. Create semantics agree on both sides
+        // (an existing directory is a success either way).
+        if (!NLS::Core::GetFileSystem().CreatePath(evaluation.entry->imagePath.parent_path().string(), nullptr))
         {
             result.diagnostic = "thumbnail-cache-directory-create-failed";
             WriteThumbnailMetadataForEvaluation(
@@ -5829,28 +6009,18 @@ AssetThumbnailServiceResult GenerateTextureThumbnail(
             return result;
         }
 
-        const auto* mip = SelectTextureThumbnailMip(*textureArtifact, generationSize);
-        if (mip == nullptr)
-        {
-            result.diagnostic = "thumbnail-texture-artifact-unsupported";
-            result.status = AssetThumbnailServiceStatus::Fallback;
-            WriteThumbnailMetadataForEvaluation(
-                request,
-                evaluation,
-                AssetThumbnailCacheStatus::Failed,
-                result.diagnostic,
-                &metadataRequest);
-            return result;
-        }
+        const auto* mip = &textureArtifact->mips.front();
+        auto thumbnail = DownsampleRgba8ToThumbnail(
+            mip->PixelData(),
+            mip->width,
+            mip->height,
+            mip->rowPitch,
+            generationSize);
+        thumbnail.alphaIsTransparency = alphaIsTransparency;
         return WriteThumbnailPngResult(
             request,
             evaluation,
-            DownsampleRgba8ToThumbnail(
-                mip->PixelData(),
-                mip->width,
-                mip->height,
-                mip->rowPitch,
-                generationSize),
+            thumbnail,
             "thumbnail-texture-artifact-downsample-failed",
             cancelToken,
             &metadataRequest);
@@ -5881,7 +6051,7 @@ AssetThumbnailServiceResult GenerateTextureThumbnail(
         return result;
     }
 
-    if (!std::filesystem::is_regular_file(sourcePath, error) || error)
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(sourcePath).value)
     {
         result.diagnostic = "thumbnail-source-missing";
         WriteThumbnailMetadataForEvaluation(
@@ -5941,7 +6111,8 @@ AssetThumbnailServiceResult GenerateTextureThumbnail(
         return result;
     }
 
-    const auto thumbnail = DownsampleImageToThumbnail(sourceImage, generationSize);
+    auto thumbnail = DownsampleImageToThumbnail(sourceImage, generationSize, &settings);
+    thumbnail.alphaIsTransparency = alphaIsTransparency;
     if (thumbnail.pixels.empty() || thumbnail.width == 0u || thumbnail.height == 0u)
     {
         result.diagnostic = "thumbnail-source-downsample-failed";
@@ -5976,8 +6147,9 @@ AssetThumbnailServiceResult GenerateUnsupportedPreviewThumbnail(
 
 AssetThumbnailServiceResult GenerateThumbnailForRequest(
     const AssetThumbnailRequest& request,
-    const AssetThumbnailCancelToken& cancelToken)
+    const ThumbnailGenerationContext& context)
 {
+    const auto& cancelToken = context.cancelToken;
     const auto evaluation = EvaluateAssetThumbnailCache(request);
     if (evaluation.status == AssetThumbnailCacheStatus::Fresh)
         return BuildResultFromEvaluation(request, evaluation, AssetThumbnailServiceStatus::Fresh);
@@ -5985,13 +6157,21 @@ AssetThumbnailServiceResult GenerateThumbnailForRequest(
     if (IsThumbnailGenerationCancelled(cancelToken))
         return BuildCancelledThumbnailRequestResult(request, evaluation);
 
+    if (request.temporaryMaterialOverride != nullptr &&
+        request.kind == AssetThumbnailKind::MaterialSphere)
+    {
+        auto result = BuildResultFromEvaluation(
+            request, evaluation, AssetThumbnailServiceStatus::Pending);
+        result.diagnostic = "thumbnail-temporary-material-preview-gpu-required";
+        return result;
+    }
     if (const auto generator = GeneratorForKind(request.kind);
         generator != nullptr)
     {
-        return generator(request, evaluation, cancelToken);
+        return generator(request, evaluation, context);
     }
 
-    if (SupportsGpuThumbnailPreview(request))
+    if (SupportsGpuThumbnailPreview(request.kind))
     {
         auto result = BuildResultFromEvaluation(request, evaluation, AssetThumbnailServiceStatus::Pending);
         result.diagnostic = UnsupportedDiagnosticForKind(request.kind);
@@ -6040,11 +6220,12 @@ AssetThumbnailServiceResult BuildExceptionThumbnailResult(
 
 AssetThumbnailServiceResult TryGenerateThumbnailForRequest(
     const AssetThumbnailRequest& request,
-    const AssetThumbnailCancelToken& cancelToken)
+    const AssetThumbnailCancelToken& cancelToken,
+    PendingTexturePreview* texturePreview = nullptr)
 {
     try
     {
-        return GenerateThumbnailForRequest(request, cancelToken);
+        return GenerateThumbnailForRequest(request, {cancelToken, texturePreview});
     }
     catch (const std::bad_alloc&)
     {
@@ -6058,7 +6239,7 @@ AssetThumbnailServiceResult TryGenerateThumbnailForRequest(
 
 std::string ItemFreshnessIdentity(
     const AssetBrowserItem& item,
-    const NLS::Core::Assets::AssetId assetId,
+    const NLS::Core::AssetId assetId,
     const AssetThumbnailRequest& request)
 {
     auto appendPart = [](std::string& result, const char* label, const std::string& value)
@@ -6079,13 +6260,15 @@ std::string ItemFreshnessIdentity(
 
     std::string result;
     appendPart(result, "source", item.sourceAssetPath);
-    appendPart(result, "subAsset", canonicalPrefabPreview ? request.subAssetKey : item.subAssetKey);
+    // A source row can acquire its primary import alias during the same refresh.
+    const bool sourceImage = request.kind == AssetThumbnailKind::Texture && request.directSourceTexture && item.kind == AssetBrowserItemKind::SourceAsset;
+    appendPart(result, "subAsset", canonicalPrefabPreview || sourceImage ? request.subAssetKey : item.subAssetKey);
     appendPart(result, "assetId", assetId.ToString());
     if (canonicalPrefabPreview)
     {
         appendPart(result, "itemKind", "prefab-artifact");
         appendPart(result, "type", std::to_string(static_cast<int>(AssetBrowserItemType::Prefab)));
-        appendPart(result, "artifactType", std::to_string(static_cast<int>(NLS::Core::Assets::ArtifactType::Prefab)));
+        appendPart(result, "artifactType", std::to_string(static_cast<int>(NLS::Core::ArtifactType::Prefab)));
         // The same artifact can enter the request from the asset database as a
         // project-relative path or from the scene hot cache as an absolute
         // path. Freshness must describe the physical canonical artifact, not
@@ -6102,12 +6285,29 @@ std::string ItemFreshnessIdentity(
     {
         appendPart(result, "kind", std::to_string(static_cast<int>(item.kind)));
         appendPart(result, "type", std::to_string(static_cast<int>(item.type)));
-        appendPart(result, "artifactType", std::to_string(static_cast<int>(item.artifactType)));
+        const auto artifactType = sourceImage ? NLS::Core::ArtifactType::Texture : item.artifactType;
+        appendPart(result, "artifactType", std::to_string(static_cast<int>(artifactType)));
     }
     return result;
 }
 
-std::optional<NLS::Core::Assets::AssetId> LoadSourceAssetIdFromMeta(
+NLS::Render::TextureImportSettingsSnapshot SourcePreviewSettings(
+    const std::filesystem::path& projectRoot,
+    const std::string& sourceAssetPath)
+{
+    const auto sourcePath = std::filesystem::path(sourceAssetPath).is_absolute()
+        ? std::filesystem::path(sourceAssetPath)
+        : std::filesystem::path(projectRoot) / sourceAssetPath;
+    const auto meta = NLS::Core::AssetMeta::Load(
+        NLS::Core::GetAssetMetaPath(sourcePath));
+    NLS::Render::TextureImportSettingsSnapshot settings;
+    settings.mipmapEnabled = false;
+    if (!meta.has_value())
+        return settings;
+    return NLS::Render::ReadTextureImportSettingsSnapshot(meta->settings, std::move(settings));
+}
+
+std::optional<NLS::Core::AssetId> LoadSourceAssetIdFromMeta(
     const std::filesystem::path& projectRoot,
     const std::string& sourceAssetPath)
 {
@@ -6117,8 +6317,8 @@ std::optional<NLS::Core::Assets::AssetId> LoadSourceAssetIdFromMeta(
     if (sourcePath.empty())
         return std::nullopt;
 
-    const auto meta = NLS::Core::Assets::AssetMeta::Load(
-        NLS::Core::Assets::GetAssetMetaPath(sourcePath));
+    const auto meta = NLS::Core::AssetMeta::Load(
+        NLS::Core::GetAssetMetaPath(sourcePath));
     if (!meta.has_value() || !meta->id.IsValid())
         return std::nullopt;
 
@@ -6174,7 +6374,7 @@ ThumbnailFormalLODSelectionForTesting LoadThumbnailFormalLODForTesting(
     const std::filesystem::path& path)
 {
     ThumbnailFormalLODSelectionForTesting result;
-    const auto header = NLS::Render::Assets::ReadMeshArtifactHeaderPreview(
+    const auto header = NLS::Render::ReadMeshArtifactHeaderPreview(
         path,
         kMaxStructurePreviewArtifactPayloadBytes);
     if (!header.has_value())
@@ -6189,6 +6389,14 @@ ThumbnailFormalLODSelectionForTesting LoadThumbnailFormalLODForTesting(
     return result;
 }
 #endif
+
+bool IsSingleMeshThumbnailRequest(const AssetThumbnailRequest& request)
+{
+    return !request.subAssetKey.empty() &&
+        (request.artifactType == NLS::Core::ArtifactType::Mesh ||
+         request.subAssetKey.starts_with("mesh:") ||
+         request.subAssetKey.starts_with(NLS::Render::kHlodProxySubAssetKeyPrefix));
+}
 
 std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItem(
     const std::filesystem::path& projectRoot,
@@ -6209,7 +6417,7 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItem(
 
 std::string BuildPrefabThumbnailDependencyStamp(
     const std::filesystem::path& projectRoot,
-    const NLS::Core::Assets::AssetId& assetId,
+    const NLS::Core::AssetId& assetId,
     const std::string& sourceAssetPath,
     const std::string& subAssetKey,
     const std::string& artifactPath)
@@ -6245,7 +6453,7 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
     NLS_PROFILE_NAMED_SCOPE("AssetThumbnailService::BuildRequestForItem");
     {
         ScopedThumbnailRequestBuildTelemetry validateTelemetry {
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestValidate,
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestValidate,
             item
         };
         if (projectRoot.empty() ||
@@ -6260,7 +6468,7 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
     if (!assetId.IsValid())
     {
         ScopedThumbnailRequestBuildTelemetry metaTelemetry {
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestMetaId,
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestMetaId,
             item
         };
         const auto metaAssetId = LoadSourceAssetIdFromMeta(projectRoot, item.sourceAssetPath);
@@ -6281,7 +6489,18 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
     request.sourceAssetPath = item.sourceAssetPath;
     request.subAssetKey = item.subAssetKey;
     request.artifactPath = item.artifactPath;
+    request.packArtifactPath = item.artifactPath;
+    if (context != nullptr && context->assetDatabaseSnapshot != nullptr)
+    {
+        if (const auto mainRecord = AssetDatabase::LoadMainAssetAtPath(
+                *context->assetDatabaseSnapshot, item.sourceAssetPath);
+            mainRecord.has_value() && !mainRecord->artifactPath.empty())
+        {
+            request.packArtifactPath = mainRecord->artifactPath;
+        }
+    }
     request.generatedSubAsset = item.kind == AssetBrowserItemKind::GeneratedSubAsset;
+    request.artifactType = item.artifactType;
     if (context != nullptr)
         request.assetDatabaseSnapshot = context->assetDatabaseSnapshot;
 
@@ -6298,7 +6517,8 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
     // source is known to be readable and within the existing decode budget so
     // embedded or oversized textures keep their artifact fallback.
     std::string texturePresentationSubAssetKey = originalTexturePresentationSubAssetKey;
-    if (item.type == AssetBrowserItemType::Texture)
+    const bool isSpriteItem = IsSpriteThumbnail(item.artifactType, item.subAssetKey);
+    if (item.type == AssetBrowserItemType::Texture && !isSpriteItem)
     {
         const auto sourcePath = ResolveThumbnailSourcePathCached(request, context);
         if (IsDirectReadableTextureThumbnailSource(sourcePath))
@@ -6318,9 +6538,8 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
                 context != nullptr &&
                 context->assetDatabaseSnapshot != nullptr)
             {
-                const auto manifest = context->assetDatabaseSnapshot->GetArtifactManifestForAssetPath(
-                    request.sourceAssetPath);
-                if (manifest.has_value() && !manifest->primarySubAssetKey.empty())
+                const auto* manifest = AssetDatabase::FindPublishedManifest(*context->assetDatabaseSnapshot, request.sourceAssetPath, request.assetId);
+                if (manifest != nullptr && !manifest->primarySubAssetKey.empty())
                 {
                     texturePresentationSubAssetKey = manifest->primarySubAssetKey;
                 }
@@ -6339,9 +6558,8 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
         (item.type == AssetBrowserItemType::Model ||
             item.type == AssetBrowserItemType::Prefab))
     {
-        const auto manifest = context->assetDatabaseSnapshot->GetArtifactManifestForAssetPath(
-            request.sourceAssetPath);
-        if (manifest.has_value())
+        const auto* manifest = AssetDatabase::FindPublishedManifest(*context->assetDatabaseSnapshot, request.sourceAssetPath, request.assetId);
+        if (manifest != nullptr)
         {
             if (const auto* artifact = FindThumbnailArtifactForItem(*manifest, item);
                 artifact != nullptr)
@@ -6356,11 +6574,11 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
     if ((request.subAssetKey.empty() || request.artifactPath.empty()) &&
         (context == nullptr || !context->deferManifestLookups))
     {
-        std::optional<NLS::Core::Assets::ArtifactManifest> localManifest;
-        const NLS::Core::Assets::ArtifactManifest* manifest = nullptr;
+        std::optional<NLS::Core::ArtifactManifest> localManifest;
+        const NLS::Core::ArtifactManifest* manifest = nullptr;
         {
             ScopedThumbnailRequestBuildTelemetry manifestTelemetry {
-                NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestManifestLookup,
+                NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestManifestLookup,
                 item
             };
             const auto* cachedManifest = LoadThumbnailArtifactManifestCached(request, context);
@@ -6410,34 +6628,61 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
         request.artifactPath = request.artifactPath.empty() ? item.artifactPath : request.artifactPath;
     }
     request.kind = ThumbnailKindForItem(item);
+    const auto* provider = EditorScriptHost::Get().FindStaticPreviewProvider(item.sourceAssetPath, item.artifactType);
+    if (provider != nullptr)
+        request.kind = AssetThumbnailKind::GenericPreview;
     request.requestedSize = request.kind == AssetThumbnailKind::Texture
         ? (std::min)(std::max(1u, requestedSize), kMaxTextureThumbnailGenerationSize)
         : std::max(1u, requestedSize);
-    request.previewRendererVersion = request.kind == AssetThumbnailKind::PrefabPreview
-        ? kUpperObliqueGpuPrefabThumbnailRendererVersion
-        : request.kind == AssetThumbnailKind::MaterialSphere
-        ? kPbrMaterialThumbnailRendererVersion
-        : SupportsGpuThumbnailPreview(request)
-            ? kUpperObliqueGpuThumbnailRendererVersion
-            : request.kind == AssetThumbnailKind::ModelPreview
-                ? kUpperObliqueCpuThumbnailRendererVersion
-                : kLegacyThumbnailRendererVersion;
+    if (request.kind == AssetThumbnailKind::AudioWaveform || request.kind == AssetThumbnailKind::ModelPreview)
+    {
+        const auto scale = CurrentIconMetrics().framebufferScale;
+        request.previewPixelsPerPoint = std::isfinite(scale) ? (std::clamp)(scale, 1.0f, 4.0f) : 1.0f;
+    }
+    switch (request.kind)
+    {
+        case AssetThumbnailKind::ModelPreview:
+            request.previewRendererVersion = kMeshGpuThumbnailRendererVersion;
+            break;
+        case AssetThumbnailKind::PrefabPreview:
+            request.previewRendererVersion = kPrefabThumbnailRendererVersion;
+            break;
+        case AssetThumbnailKind::MaterialSphere:
+            request.previewRendererVersion = kPbrMaterialThumbnailRendererVersion;
+            break;
+        default:
+            request.previewRendererVersion = kLegacyThumbnailRendererVersion;
+            break;
+    }
     if (request.kind == AssetThumbnailKind::Texture)
     {
-        request.settingsFingerprint = "asset-browser-thumbnail:v15-lowres-image-thumbnails";
+        request.previewRendererVersion = request.requestedSize >= 64u && TexturePreviewBlitter::ActiveDevice() ? kTextureBlitRendererVersion : kTextureThumbnailRendererVersion;
+        request.settingsFingerprint = isSpriteItem ? "asset-browser-sprite:v1" : "asset-browser-thumbnail:v17-rgb24-packed-encoding";
+    }
+    else if (request.kind == AssetThumbnailKind::AudioWaveform)
+    {
+        request.previewRendererVersion = TexturePreviewBlitter::ActiveDevice() ? kAudioBlitRendererVersion : "audio-waveform:v2-cpu";
+        request.settingsFingerprint = "audio-envelope:2048:" + std::to_string(request.previewPixelsPerPoint);
+    }
+    else if (request.kind == AssetThumbnailKind::ModelPreview)
+    {
+        request.settingsFingerprint = "mesh-static-preview:" + std::to_string(request.previewPixelsPerPoint);
     }
     else if (request.kind == AssetThumbnailKind::PrefabPreview)
     {
-        request.settingsFingerprint = "asset-browser-thumbnail:v37-prefab-complete-material-fallback";
+        request.settingsFingerprint = "asset-browser-thumbnail:v38-prefab-complete-material-fallback";
     }
     else
     {
-        request.settingsFingerprint = "asset-browser-thumbnail:v20-gpu-black-frame-fallback";
+        request.settingsFingerprint = "asset-browser-thumbnail:v21-gpu-black-frame-fallback";
     }
+
+    if (provider != nullptr)
+        request.previewRendererVersion = "script-static-preview:v1:" + provider->providerTypeName;
 
     {
         ScopedThumbnailRequestBuildTelemetry identityTelemetry {
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestItemIdentity,
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestItemIdentity,
             item
         };
         request.freshnessInputs.push_back({
@@ -6447,21 +6692,21 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
     }
     {
         ScopedThumbnailRequestBuildTelemetry sourceFreshnessTelemetry {
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestSourceFreshness,
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestSourceFreshness,
             item
         };
         AddSourceFreshnessInputs(request, context);
     }
     {
         ScopedThumbnailRequestBuildTelemetry artifactFreshnessTelemetry {
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestArtifactFreshness,
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestArtifactFreshness,
             item
         };
         AddArtifactFreshnessInputs(request, item, context);
     }
     {
         ScopedThumbnailRequestBuildTelemetry dependencyStampTelemetry {
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestDependencyStamp,
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeBuildRequestDependencyStamp,
             item,
             request.freshnessInputs.size()
         };
@@ -6538,6 +6783,19 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
 }
 }
 
+bool StoreSuppliedAssetThumbnail(const AssetThumbnailRequest& request, const AssetThumbnailComposedImage& image)
+{
+    const uint64_t pixels = static_cast<uint64_t>(image.width) * image.height;
+    if (pixels == 0u || pixels > image.pixels.size() / 4u || pixels * 4u != image.pixels.size() || image.width > (std::numeric_limits<uint32_t>::max)() / 4u)
+        return false;
+
+    const auto evaluation = EvaluateAssetThumbnailCache(request);
+    const auto thumbnail = DownsampleRgba8ToThumbnail(image.pixels.data(), image.width, image.height, image.width * 4u, request.requestedSize);
+    const auto active = std::make_shared<AssetThumbnailGenerationCancelToken>();
+    const auto result = WriteThumbnailPngResult(request, evaluation, thumbnail, "invalid-import-preview", active);
+    return result.status == AssetThumbnailServiceStatus::Fresh;
+}
+
 bool PromoteAssetThumbnailResultFromPresentationIndex(
     const AssetThumbnailRequest& request,
     AssetThumbnailServiceResult& result)
@@ -6579,6 +6837,7 @@ void AssetThumbnailService::Shutdown()
     }
     m_generationCancelToken.reset();
     WaitForInFlightRequests();
+    m_textureBlitter.reset();
 
     // These results can retain GPU textures, render inputs, preview snapshots,
     // and proxy-pool leases. Release them before the registry/renderer and the
@@ -6611,12 +6870,196 @@ AssetThumbnailServiceResult AssetThumbnailService::GetAssetPreview(
     return GetThumbnail(request);
 }
 
+bool CanUseSearchTextureObject(const AssetBrowserItem& item, const std::optional<uint64_t> sourceBytes)
+{
+    constexpr uint64_t limit = 16ull * 1024ull * 1024ull;
+    return item.kind == AssetBrowserItemKind::SourceAsset && item.artifactType == Core::ArtifactType::Texture && item.type == AssetBrowserItemType::Texture && !IsSpriteThumbnail(item.artifactType, item.subAssetKey) && sourceBytes && *sourceBytes <= limit;
+}
+
+std::string AssetFileIconSource::CacheKey() const
+{
+    return std::filesystem::path(artifactPath).lexically_normal().generic_string() + "#file-icon-" + assetId.ToString();
+}
+
+std::string AssetFileIconSubscriptions::Watch(const AssetFileIconSource& source, const std::shared_ptr<uint64_t>& revision)
+{
+    if (!revision || !source.assetId.IsValid() || source.artifactPath.empty())
+        return {};
+    auto key = source.CacheKey();
+    WatchImage(key, revision);
+    m_entries.at(key).source = source;
+    return key;
+}
+
+void AssetFileIconSubscriptions::WatchImage(const std::string& key, const std::shared_ptr<uint64_t>& revision)
+{
+    if (!revision || key.empty())
+        return;
+    auto& viewports = m_entries[key].viewports;
+    const auto sameViewport = [&](const auto& weak)
+    {
+        return weak.lock() == revision;
+    };
+    if (std::none_of(viewports.begin(), viewports.end(), sameViewport))
+        viewports.push_back(revision);
+}
+
+bool AssetFileIconSubscriptions::IsWatched(const std::string& key) const
+{
+    const auto it = m_entries.find(key);
+    return it != m_entries.end() && std::any_of(it->second.viewports.begin(), it->second.viewports.end(), [](const auto& viewport)
+                                                { return !viewport.expired(); });
+}
+
+const AssetFileIconSource* AssetFileIconSubscriptions::Find(const std::string& key) const
+{
+    const auto it = m_entries.find(key);
+    if (it == m_entries.end() || !it->second.source.assetId.IsValid())
+        return nullptr;
+    return IsWatched(key) ? &it->second.source : nullptr;
+}
+
+void AssetFileIconSubscriptions::Notify(const std::string& key) const
+{
+    const auto it = m_entries.find(key);
+    if (it == m_entries.end())
+        return;
+    for (const auto& weak : it->second.viewports)
+        if (auto revision = weak.lock())
+            ++*revision;
+}
+
+std::vector<std::string> AssetFileIconSubscriptions::Prune()
+{
+    std::vector<std::string> released;
+    for (auto it = m_entries.begin(); it != m_entries.end();)
+    {
+        std::erase_if(it->second.viewports, [](const auto& weak)
+                      { return weak.expired(); });
+        if (it->second.viewports.empty())
+        {
+            released.push_back(it->first);
+            it = m_entries.erase(it);
+        }
+        else
+            ++it;
+    }
+    return released;
+}
+
+std::vector<std::string> AssetFileIconSubscriptions::Clear()
+{
+    std::vector<std::string> released;
+    released.reserve(m_entries.size());
+    for (const auto& [key, _] : m_entries)
+    {
+        Notify(key);
+        released.push_back(key);
+    }
+    m_entries.clear();
+    return released;
+}
+
+std::optional<AssetFileIconSource> ResolveAssetFileIconSource(
+    const AssetBrowserItem& item, const AssetDatabasePublishedState& snapshot)
+{
+    using namespace NLS::Core;
+    if (item.type != AssetBrowserItemType::Texture || item.kind != AssetBrowserItemKind::SourceAsset || IsSpriteThumbnail(item.artifactType, item.subAssetKey) || !snapshot.importedAssets)
+        return std::nullopt;
+    const auto* manifest = AssetDatabase::FindPublishedManifest(snapshot, item.sourceAssetPath, item.assetId);
+    if (!manifest || !manifest->sourceAssetId.IsValid() || (item.assetId.IsValid() && item.assetId != manifest->sourceAssetId))
+        return std::nullopt;
+    const auto found = snapshot.importedAssets->find(manifest->sourceAssetId);
+    if (found == snapshot.importedAssets->end() || found->second.status != ArtifactRecordStatus::UpToDate)
+        return std::nullopt;
+    const auto* primary = manifest->FindPrimaryArtifact();
+    if (!primary || primary->artifactType != ArtifactType::Texture || primary->artifactPath.empty() || (!item.subAssetKey.empty() && item.subAssetKey != primary->subAssetKey))
+        return std::nullopt;
+    return AssetFileIconSource{manifest->sourceAssetId, primary->artifactPath, primary->subAssetKey};
+}
+
+std::optional<AssetFileIconSource> ResolveAssetFileIconSource(
+    const Core::AssetReference& reference, const AssetDatabasePublishedState& snapshot)
+{
+    if (reference.Empty())
+        return std::nullopt;
+    AssetBrowserItem item;
+    item.type = AssetBrowserItemType::Texture;
+    item.artifactType = Core::ArtifactType::Texture;
+    item.sourceAssetPath = reference.path;
+    item.subAssetKey = reference.subAssetKey;
+    if (!reference.guid.empty())
+    {
+        const auto guid = Guid::TryParse(reference.guid);
+        if (!guid || !guid->IsValid())
+            return std::nullopt;
+        item.assetId = Core::AssetId(*guid);
+    }
+    const auto source = ResolveAssetFileIconSource(item, snapshot);
+    if (source && reference.localId && reference.localId != Core::MakeLocalIdentifierInFile(source->assetId.GetGuid(), source->subAssetKey))
+        return std::nullopt;
+    return source;
+}
+
+std::optional<AssetThumbnailComposedImage> ReadAssetFileIcon(
+    const std::filesystem::path& projectRoot, const AssetFileIconSource& source)
+{
+    AssetThumbnailRequest request;
+    request.projectRoot = projectRoot;
+    request.assetId = source.assetId;
+    request.artifactPath = source.artifactPath;
+    const auto path = ResolveThumbnailArtifactPath(request);
+    if (path.empty())
+        return std::nullopt;
+    const auto icon = NLS::Render::LoadTextureFileIcon(path, source.assetId, source.subAssetKey);
+    if (!icon)
+        return std::nullopt;
+    AssetThumbnailComposedImage result;
+    result.width = result.height = NLS::Render::TextureFileIcon::Size;
+    result.pixels.assign(icon->pixels.begin(), icon->pixels.end());
+    return result;
+}
+
 AssetThumbnailServiceResult AssetThumbnailService::GetMiniThumbnail(
     const AssetThumbnailRequest& request) const
 {
+    using namespace NLS::Core;
     AssetThumbnailServiceResult result;
-    result.status = AssetThumbnailServiceStatus::Fallback;
     result.fallbackIcon = FallbackIconForKind(request.kind);
+    if (m_shutdown || request.kind != AssetThumbnailKind::Texture || IsSpriteThumbnail(request.artifactType, request.subAssetKey) || !ServiceLocator::Contains<TextureManager>())
+        return result;
+
+    const auto& artifact = request.artifactPath.empty() ? request.packArtifactPath : request.artifactPath;
+    if (artifact.empty() && (request.generatedSubAsset || request.sourceAssetPath.empty()))
+        return result;
+
+    auto& manager = ServiceLocator::Get<TextureManager>();
+    const auto& path = artifact.empty() ? request.sourceAssetPath : artifact;
+    auto pinned = manager.TryPinResource(path);
+    if (pinned && !*pinned && !request.projectRoot.empty() && std::filesystem::path(path).is_relative())
+        pinned = manager.TryPinResource((request.projectRoot / path).lexically_normal().generic_string());
+    if (!pinned || !*pinned)
+        return result;
+
+    const auto& handle = (*pinned)->GetTextureHandle();
+    if (!handle || handle->GetDesc().dimension != NLS::Render::TextureDimension::Texture2D)
+        return result;
+    const auto& desc = handle->GetDesc();
+    if (desc.arrayLayers != 1u || !desc.extent.width || !desc.extent.height)
+        return result;
+    const auto view = (*pinned)->GetOrCreateExplicitTextureView("AssetMiniThumbnail");
+    if (!view)
+        return result;
+
+    result.status = AssetThumbnailServiceStatus::Fresh;
+    result.presentationState = ThumbnailPresentationState::Ready;
+    result.previewQuality = ThumbnailPreviewQuality::ResidentArtifact;
+    result.gpuTexture = {handle, view, pinned->Share(), desc.extent.width, desc.extent.height};
+    result.sourceAssetPath = request.sourceAssetPath;
+    result.subAssetKey = request.subAssetKey;
+    result.artifactPath = artifact;
+    result.requestKind = static_cast<uint8_t>(request.kind);
+    result.fallbackIcon.clear();
     return result;
 }
 
@@ -6790,8 +7233,14 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
         request.residentPrefabPreviewSource->HasIdentity() &&
         request.residentPreviewRevision != 0u &&
         !request.residentPreviewPartial;
+    std::optional<AssetThumbnailCacheEvaluation> residentCache;
+    if (residentPreviewComplete && !m_thumbnailStatesByCacheKey.contains(requestedCacheKey))
+        residentCache = EvaluateAssetThumbnailCache(request, AssetThumbnailCacheIntegrityMode::Fast);
+    const bool needsResidentWork = residentPreviewComplete &&
+        (!residentCache || residentCache->status != AssetThumbnailCacheStatus::Fresh);
     const auto presentationKey = BuildAssetThumbnailPresentationKey(request);
-    if (request.residentPrefabPreviewSource.has_value() &&
+    if ((needsResidentWork || request.residentPreviewPartial) &&
+        request.residentPrefabPreviewSource.has_value() &&
         request.residentPrefabPreviewSource->HasIdentity() &&
         request.residentPreviewRevision != 0u &&
         !presentationKey.empty())
@@ -6809,7 +7258,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
         // would make every maintenance frame rescan it forever.
         m_residentPreviewRequestsByPresentationKey.erase(presentationKey);
     }
-    if (residentPreviewComplete)
+    if (needsResidentWork)
     {
         // Publish the latest owner before promotion. Queue/pending/resolved
         // tables can be rebuilt during a scene transition; in that case this
@@ -6827,7 +7276,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
             diagnostic == kLargePrefabPreviewAwaitingResidentDiagnostic;
     };
     bool residentTimeoutNeedsRecovery = false;
-    if (residentPreviewComplete)
+    if (needsResidentWork)
     {
         // A timeout result can already have been consumed by the UI, leaving
         // only the negative cache marker behind. Remember that marker before
@@ -6872,7 +7321,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
     // recover from its durable timeout marker as well. This check is restricted
     // to a complete resident request, so ordinary failed GPU previews remain
     // terminal and are not retried on every UI lookup.
-    if (residentPreviewComplete && !residentTimeoutNeedsRecovery)
+    if (needsResidentWork && !residentTimeoutNeedsRecovery)
     {
         const auto state = m_thumbnailStatesByCacheKey.find(requestedCacheKey);
         // The timeout result can be consumed and its in-memory state pruned
@@ -6883,12 +7332,11 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
             state->second == ThumbnailState::Failed ||
             state->second == ThumbnailState::Cancelled)
         {
-            const auto evaluation = EvaluateAssetThumbnailCache(
-                request,
-                AssetThumbnailCacheIntegrityMode::Fast);
+            if (!residentCache)
+                residentCache = EvaluateAssetThumbnailCache(request, AssetThumbnailCacheIntegrityMode::Fast);
             residentTimeoutNeedsRecovery =
-                evaluation.status == AssetThumbnailCacheStatus::Failed &&
-                isResidentRecoveryDiagnostic(evaluation.diagnostic);
+                residentCache->status == AssetThumbnailCacheStatus::Failed &&
+                isResidentRecoveryDiagnostic(residentCache->diagnostic);
         }
     }
 
@@ -6897,7 +7345,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
     // complete, repair that owner directly so a maintenance-only frame still
     // reaches canonical rendering even if an earlier lane transition dropped
     // the pending-table entry.
-    if (residentPreviewComplete)
+    if (needsResidentWork)
     {
         const auto state = m_thumbnailStatesByCacheKey.find(requestedCacheKey);
         const bool recoverableResidentFailure = residentTimeoutNeedsRecovery &&
@@ -6991,10 +7439,10 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
     // validation by the number of items in the folder. Request-local terminal
     // and resource-timeout checks remain below for non-browser callers.
     NLS_PROFILE_NAMED_SCOPE("AssetThumbnailService::GetThumbnail");
-    NLS::Base::Profiling::PerformanceStageScope lookupScope(
-        NLS::Base::Profiling::PerformanceStageDomain::Thumbnail,
+    NLS::Base::PerformanceStageScope lookupScope(
+        NLS::Base::PerformanceStageDomain::Thumbnail,
         "ThumbnailCacheLookup",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageThread::Main);
 
     AssetThumbnailServiceResult result;
     result.fallbackIcon = FallbackIconForKind(request.kind);
@@ -7006,11 +7454,11 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
         if (const auto stableIterator = m_stableThumbnailResultsByCacheKey.find(requestedCacheKey);
             stableIterator != m_stableThumbnailResultsByCacheKey.end())
         {
-            std::error_code imageError;
             const bool imageStillExists =
-                !stableIterator->second.imagePath.empty() &&
-                std::filesystem::is_regular_file(stableIterator->second.imagePath, imageError) &&
-                !imageError;
+                stableIterator->second.cacheEntry.has_value() &&
+                HasAssetThumbnailPackEntry(
+                    stableIterator->second.cacheEntry->metadataPath,
+                    stableIterator->second.cacheEntry->cacheKey);
             bool stableResultUsable = imageStillExists && IsThumbnailRequestStillFresh(request);
             if (stableIterator->second.residentPreviewPartial)
             {
@@ -7030,7 +7478,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
             if (stableResultUsable)
             {
                 RecordThumbnailRequestBuildTelemetry(
-                    NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailServiceRequestStableLookup,
+                    NLS::Core::ArtifactLoadTelemetryStage::ThumbnailServiceRequestStableLookup,
                     stableLookupBegin,
                     requestTelemetryPath);
                 lookupScope.AddCounter("stableThumbnailResultHitCount");
@@ -7047,7 +7495,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
             m_stableThumbnailResultsByCacheKey.erase(stableIterator);
         }
         RecordThumbnailRequestBuildTelemetry(
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailServiceRequestStableLookup,
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailServiceRequestStableLookup,
             stableLookupBegin,
             requestTelemetryPath);
 
@@ -7170,11 +7618,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
     }
 
     auto pendingStateIterator = m_thumbnailStatesByCacheKey.find(requestedCacheKey);
-    if (pendingStateIterator != m_thumbnailStatesByCacheKey.end() &&
-        pendingStateIterator->second == ThumbnailState::WaitingForResources &&
-        SupportsGpuThumbnailPreview(request) &&
-        m_gpuPreviewResourcePendingRequestsByCacheKey.find(requestedCacheKey) ==
-            m_gpuPreviewResourcePendingRequestsByCacheKey.end())
+    if (pendingStateIterator != m_thumbnailStatesByCacheKey.end() && pendingStateIterator->second == ThumbnailState::WaitingForResources && SupportsGpuThumbnailPreview(request.kind) && m_gpuPreviewResourcePendingRequestsByCacheKey.find(requestedCacheKey) == m_gpuPreviewResourcePendingRequestsByCacheKey.end())
     {
         // Repair only this queried continuation. The old lookup path called the
         // global restore pass for every tile, which hid this ownership race at
@@ -7311,7 +7755,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
             {
                 lookupScope.AddCounter("coalescingPressure");
             }
-            else if (hasActiveGpuReadbackState)
+            else if (hasActiveGpuReadbackState && !adoptedInFlightRequest)
             {
                 if (EnsureQueuedRequestCapacityFor(requestedCacheKey, request))
                 {
@@ -7328,7 +7772,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
             result.cacheEntry = ResolveAssetThumbnailCacheEntryPathForRead(request);
             result.status = AssetThumbnailServiceStatus::Pending;
             RecordThumbnailRequestBuildTelemetry(
-                NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailServiceRequestQueue,
+                NLS::Core::ArtifactLoadTelemetryStage::ThumbnailServiceRequestQueue,
                 queueBegin,
                 requestTelemetryPath);
             return FinalizeLookupResult(result);
@@ -7340,7 +7784,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
             result.status = AssetThumbnailServiceStatus::Pending;
             result.diagnostic = "thumbnail-gpu-preview-empty-frame";
             RecordThumbnailRequestBuildTelemetry(
-                NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailServiceRequestQueue,
+                NLS::Core::ArtifactLoadTelemetryStage::ThumbnailServiceRequestQueue,
                 queueBegin,
                 requestTelemetryPath);
             return FinalizeLookupResult(result);
@@ -7348,9 +7792,9 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
     }
 
     auto cacheEvaluateBegin = std::chrono::steady_clock::now();
-    const auto evaluation = EvaluateAssetThumbnailCache(request, AssetThumbnailCacheIntegrityMode::Fast);
+    const auto evaluation = residentCache ? std::move(*residentCache) : EvaluateAssetThumbnailCache(request, AssetThumbnailCacheIntegrityMode::Fast);
     RecordThumbnailRequestBuildTelemetry(
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailServiceRequestCacheEvaluate,
+        NLS::Core::ArtifactLoadTelemetryStage::ThumbnailServiceRequestCacheEvaluate,
         cacheEvaluateBegin,
         requestTelemetryPath);
     result.cacheEntry = evaluation.entry;
@@ -7408,7 +7852,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
             ? "thumbnail-cache-entry-unavailable"
             : evaluation.diagnostic;
         RecordThumbnailRequestBuildTelemetry(
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailServiceRequestQueue,
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailServiceRequestQueue,
             cacheEvaluateBegin,
             requestTelemetryPath);
         return FinalizeLookupResult(result);
@@ -7432,7 +7876,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
         return FinalizeLookupResult(result);
     }
 
-    if (!CanRequestThumbnailGeneration(request.kind))
+    if (!CanRequestThumbnailGeneration(request.kind) && !(request.kind == AssetThumbnailKind::GenericPreview && EditorScriptHost::Get().FindStaticPreviewProvider(request.sourceAssetPath, request.artifactType) != nullptr))
     {
         if (evaluation.entry.has_value())
         m_thumbnailStatesByCacheKey[evaluation.entry->cacheKey] = ThumbnailState::Failed;
@@ -7455,7 +7899,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
                 m_thumbnailStatesByCacheKey[evaluation.entry->cacheKey] = ThumbnailState::Preparing;
             result.status = AssetThumbnailServiceStatus::Pending;
             RecordThumbnailRequestBuildTelemetry(
-                NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailServiceRequestQueue,
+                NLS::Core::ArtifactLoadTelemetryStage::ThumbnailServiceRequestQueue,
                 queueBegin,
                 requestTelemetryPath);
             return FinalizeLookupResult(result);
@@ -7471,7 +7915,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
                 result.status = AssetThumbnailServiceStatus::Fallback;
                 result.diagnostic = "thumbnail-generation-queue-full";
                 RecordThumbnailRequestBuildTelemetry(
-                    NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailServiceRequestQueue,
+                    NLS::Core::ArtifactLoadTelemetryStage::ThumbnailServiceRequestQueue,
                     queueBegin,
                     requestTelemetryPath);
                 return FinalizeLookupResult(result);
@@ -7494,7 +7938,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
                     result.status = AssetThumbnailServiceStatus::Fallback;
                     result.diagnostic = "thumbnail-generation-queue-full";
                     RecordThumbnailRequestBuildTelemetry(
-                        NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailServiceRequestQueue,
+                        NLS::Core::ArtifactLoadTelemetryStage::ThumbnailServiceRequestQueue,
                         queueBegin,
                         requestTelemetryPath);
                     return FinalizeLookupResult(result);
@@ -7506,7 +7950,7 @@ AssetThumbnailServiceResult AssetThumbnailService::GetThumbnail(
         if (!hasActiveGpuReadbackState)
             m_thumbnailStatesByCacheKey[evaluation.entry->cacheKey] = ThumbnailState::Queued;
         RecordThumbnailRequestBuildTelemetry(
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailServiceRequestQueue,
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailServiceRequestQueue,
             queueBegin,
             requestTelemetryPath);
     }
@@ -7522,10 +7966,10 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
     RestoreGpuPreviewResourceContinuationRequests();
     ExpireStalledGpuPreviewResourceContinuations();
     PumpDeferredPersistenceTickets();
-    NLS::Base::Profiling::PerformanceStageScope totalScope(
-        NLS::Base::Profiling::PerformanceStageDomain::Thumbnail,
+    NLS::Base::PerformanceStageScope totalScope(
+        NLS::Base::PerformanceStageDomain::Thumbnail,
         "TotalThumbnail",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageThread::Main);
     totalScope.AddCounter("queueBacklog", m_queuedRequestsByCacheKey.size());
     totalScope.AddCounter("inFlightRequestCount", m_inFlightThumbnails.size());
     totalScope.AddCounter("cacheWriteBudgetRemaining", m_generationBudget.cacheWriteCountBudget);
@@ -7563,6 +8007,17 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
             continue;
 
         const auto request = requestIterator->second;
+        if (UsesPreviewBlit(request))
+        {
+            EnqueueQueuedCacheKey(*cacheKey, request);
+            RestoreDeferredCacheKeys(deferredCacheKeys);
+            if (!StartNextThumbnailGeneration())
+                return std::nullopt;
+            AssetThumbnailServiceResult pending;
+            InitializeThumbnailResultIdentity(request, pending);
+            pending.status = AssetThumbnailServiceStatus::Pending;
+            return pending;
+        }
         const auto estimatedCpuPreparationBytes = EstimateThumbnailCpuPreparationBytes(request);
         const auto estimatedGpuUploadBytes = EstimateThumbnailGpuUploadBytes(request);
         if (!HasThumbnailBudget(m_generationBudget.cpuPreparationByteBudget, estimatedCpuPreparationBytes) ||
@@ -7574,46 +8029,13 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
             m_thumbnailStatesByCacheKey[*cacheKey] = ThumbnailState::Queued;
             return std::nullopt;
         }
-        if (ShouldDeferBackgroundCpuThumbnailToPreviewRenderer(request.kind) &&
-            (m_resolvedPreviewRequestsByCacheKey.find(*cacheKey) != m_resolvedPreviewRequestsByCacheKey.end() ||
-                m_gpuDeferredHeavyPreviewCacheKeys.find(*cacheKey) != m_gpuDeferredHeavyPreviewCacheKeys.end() ||
-                SupportsGpuThumbnailPreview(request)))
+        if (RequiresPreviewRenderer(request))
         {
             deferredCacheKeys.push_back(*cacheKey);
             continue;
         }
 
         m_thumbnailStatesByCacheKey[*cacheKey] = ThumbnailState::Preparing;
-        if (SupportsGpuThumbnailPreview(request) &&
-            !CanGenerateThumbnail(request.kind))
-        {
-            m_queuedThumbnailLaneByCacheKey.erase(requestIterator->first);
-            m_queuedRequestsByCacheKey.erase(requestIterator);
-            const auto evaluation = EvaluateAssetThumbnailCache(request);
-            const auto previewRequest = ResolveDeferredThumbnailPreviewRequest(request);
-            if (const auto invalidPathDiagnostic = ValidateGpuPreviewRequestArtifactPaths(previewRequest, true);
-                invalidPathDiagnostic.has_value())
-            {
-                auto result = BuildResultFromEvaluation(request, evaluation, AssetThumbnailServiceStatus::Failed);
-                result.diagnostic = *invalidPathDiagnostic;
-                const auto metadataRequest = BuildResolvedThumbnailCacheRequest(request, previewRequest);
-                WriteThumbnailMetadataForEvaluation(
-                    request,
-                    evaluation,
-                    AssetThumbnailCacheStatus::Failed,
-                    result.diagnostic,
-                    &metadataRequest);
-                m_thumbnailStatesByCacheKey[*cacheKey] = ThumbnailState::Failed;
-                RestoreDeferredCacheKeys(deferredCacheKeys);
-                return result;
-            }
-            auto result = BuildResultFromEvaluation(request, evaluation, AssetThumbnailServiceStatus::Fallback);
-            result.diagnostic = "thumbnail-gpu-preview-renderer-unavailable";
-            m_thumbnailStatesByCacheKey[*cacheKey] = ThumbnailState::Failed;
-            RestoreDeferredCacheKeys(deferredCacheKeys);
-            return result;
-        }
-
         m_queuedThumbnailLaneByCacheKey.erase(requestIterator->first);
         m_queuedRequestsByCacheKey.erase(requestIterator);
 
@@ -7683,6 +8105,27 @@ void AssetThumbnailService::ClearGpuPreviewReadbackPending(const std::string& ca
         m_gpuPreviewReadbackPendingRequestsByCacheKey.erase(pending);
     }
     m_gpuPreviewReadbackPendingDeferralsByCacheKey.erase(cacheKey);
+}
+
+bool AssetThumbnailService::HasGpuPreviewReadbackTimedOut(const std::string& cacheKey) const
+{
+    const auto pending = m_gpuPreviewReadbackPendingDeferralsByCacheKey.find(cacheKey);
+    if (pending == m_gpuPreviewReadbackPendingDeferralsByCacheKey.end())
+        return false;
+    const auto started = pending->second.firstPendingAt;
+    return started.time_since_epoch().count() != 0 && std::chrono::steady_clock::now() - started >= kGpuPreviewReadbackPendingTimeout;
+}
+
+bool AssetThumbnailService::ShouldDeferGpuPreviewReadback(
+    const std::string& cacheKey,
+    const IEditorThumbnailPreviewRenderer& previewRenderer) const
+{
+    if (m_completedGpuPreviewResultsByCacheKey.contains(cacheKey) || HasGpuPreviewReadbackTimedOut(cacheKey))
+        return false;
+    const auto pending = m_gpuPreviewReadbackPendingRequestsByCacheKey.find(cacheKey);
+    if (pending == m_gpuPreviewReadbackPendingRequestsByCacheKey.end())
+        return false;
+    return previewRenderer.SupportsAsynchronousReadbackPollingFor(pending->second.kind);
 }
 
 void AssetThumbnailService::PollCompletedGpuPreviewReadbacks(
@@ -7785,10 +8228,10 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
     // slow slot cannot hold up another ready thumbnail.
     PollCompletedGpuPreviewReadbacks(previewRenderer);
 
-    NLS::Base::Profiling::PerformanceStageScope totalScope(
-        NLS::Base::Profiling::PerformanceStageDomain::Thumbnail,
+    NLS::Base::PerformanceStageScope totalScope(
+        NLS::Base::PerformanceStageDomain::Thumbnail,
         "TotalThumbnail",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageThread::Main);
     totalScope.AddCounter("queueBacklog", m_queuedRequestsByCacheKey.size());
     totalScope.AddCounter("inFlightRequestCount", m_inFlightThumbnails.size());
     totalScope.AddCounter("previewRenderBudgetRemaining", m_generationBudget.previewRenderCountBudget);
@@ -7934,7 +8377,7 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
         m_generationCancelToken->generation = m_generationSerial;
         const auto cancelToken = m_generationCancelToken;
         const auto performanceCaptureToken =
-            NLS::Base::Profiling::PerformanceStageStatsCapture::GetActiveToken();
+            NLS::Base::PerformanceStageStatsCapture::GetActiveToken();
         const auto scheduledAt = std::chrono::steady_clock::now();
         try
         {
@@ -7946,7 +8389,7 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
                     "AssetThumbnailService.CpuPrefabFallback",
                     [request, previewRequest, preparedSnapshot, cancelToken, performanceCaptureToken, scheduledAt]
                     {
-                        NLS::Base::Profiling::PerformanceStageStatsCaptureScope capture(
+                        NLS::Base::PerformanceStageStatsCaptureScope capture(
                             performanceCaptureToken);
                         ScopedThumbnailGenerationStageThread backgroundStageThread(
                             PerformanceStageThread::Background);
@@ -7970,7 +8413,7 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
                             result);
                         return result;
                     },
-                    NLS::Base::Jobs::JobPriority::High,
+                    NLS::Base::JobPriority::High,
                     ThumbnailJobQueue::Background),
                 request,
                 false,
@@ -7988,7 +8431,7 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
     {
         const auto cacheKey = PopNextGpuPreviewCacheKey(
             includeHeavyGpuPreviews,
-            previewRenderer.SupportsAsynchronousReadbackPolling());
+            previewRenderer);
         if (!cacheKey.has_value())
             break;
 
@@ -8050,10 +8493,7 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
         // Legacy Render()-only implementations poll their previous readback
         // from SubmitPreview/Render. New renderers expose an independent poll
         // lane; never call their submit path while the fence is still pending.
-        if (pollingPendingReadback &&
-            previewRenderer.SupportsAsynchronousReadbackPolling() &&
-            m_completedGpuPreviewResultsByCacheKey.find(*cacheKey) ==
-                m_completedGpuPreviewResultsByCacheKey.end())
+        if (pollingPendingReadback && ShouldDeferGpuPreviewReadback(*cacheKey, previewRenderer))
         {
             m_gpuPreviewReadbackPendingCacheKeys.insert(*cacheKey);
             m_queuedRequestsByCacheKey[*cacheKey] = request;
@@ -8164,14 +8604,15 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
             PruneInvalidatedPresentationBarrier(request.presentationKey);
             continue;
         }
-        if (!pollingPendingReadback &&
-            !SupportsGpuThumbnailPreview(request))
+        if (request.kind == AssetThumbnailKind::GenericPreview && !previewRenderer.Supports(request))
         {
-            deferredCacheKeys.push_back(*cacheKey);
-            ++deferredGpuPreviewCount;
-            if (deferredGpuPreviewCount >= maxDeferredGpuPreviewScanPerCall)
-                break;
-            continue;
+            m_queuedThumbnailLaneByCacheKey.erase(*cacheKey);
+            m_queuedRequestsByCacheKey.erase(requestIterator);
+            m_thumbnailStatesByCacheKey[*cacheKey] = ThumbnailState::Failed;
+            m_offscreenSinceByCacheKey.erase(*cacheKey);
+            ClearVisibleThumbnailRequestStart(request);
+            RestoreDeferredCacheKeys(deferredCacheKeys);
+            return GenerateUnsupportedPreviewThumbnail(request, EvaluateAssetThumbnailCache(request), m_generationCancelToken);
         }
         const bool resourceContinuation = thumbnailState == ThumbnailState::WaitingForResources;
         if (!pollingPendingReadback &&
@@ -8214,22 +8655,60 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
         }
         else if (needsDeferredPreviewRequestResolution(request))
         {
-            auto resolutionFutureIterator = m_previewRequestResolutionFuturesByCacheKey.find(*cacheKey);
-            if (resolutionFutureIterator == m_previewRequestResolutionFuturesByCacheKey.end())
+            const auto failResolution = [&](const char* diagnostic)
             {
-                try
+                m_previewRequestResolutionFuturesByCacheKey.erase(*cacheKey);
+                m_queuedRequestsByCacheKey.erase(*cacheKey);
+                m_queuedThumbnailLaneByCacheKey.erase(*cacheKey);
+                m_gpuDeferredHeavyPreviewCacheKeys.erase(*cacheKey);
+                m_offscreenSinceByCacheKey.erase(*cacheKey);
+                m_thumbnailStatesByCacheKey[*cacheKey] = ThumbnailState::Failed;
+                ClearVisibleThumbnailRequestStart(request);
+                ClearGpuPreviewResourcePending(*cacheKey);
+                ReleaseImportedPrefabThumbnailContinuationOwner(request);
+                RestoreDeferredCacheKeys(deferredCacheKeys);
+
+                // A rejected worker is transient. Do not persist a failure for this asset.
+                AssetThumbnailServiceResult result;
+                result.status = AssetThumbnailServiceStatus::Failed;
+                result.cacheEntry = ResolveAssetThumbnailCacheEntryPathForRead(request);
+                result.fallbackIcon = FallbackIconForKind(request.kind);
+                result.diagnostic = diagnostic;
+                InitializeThumbnailResultIdentity(request, result);
+                return result;
+            };
+
+            auto resolution = m_previewRequestResolutionFuturesByCacheKey.find(*cacheKey);
+            if (resolution == m_previewRequestResolutionFuturesByCacheKey.end())
+            {
+                if (!NLS::Base::IsJobSystemInitialized())
                 {
-                    resolutionFutureIterator = m_previewRequestResolutionFuturesByCacheKey.emplace(
-                        *cacheKey,
-                        ScheduleThumbnailJobFuture(
-                            "AssetThumbnailService.ResolvePreviewRequest",
-                            [request]
-                            {
-                                ScopedThumbnailGenerationStageThread backgroundStageThread(
-                                    PerformanceStageThread::Background);
-                                return ResolveDeferredThumbnailPreviewRequest(request);
-                            })).first;
-                    scheduledPreviewRequestResolutionCacheKeys.insert(*cacheKey);
+                    // A direct renderer can consume source-only requests without opening an artifact database.
+                    const auto database = NLS::Core::ArtifactDatabasePathForProject(request.projectRoot);
+                    if (request.assetDatabaseSnapshot || !NLS::Core::ArtifactDatabaseDataFileStamp(database).empty())
+                        return failResolution("thumbnail-preview-request-resolution-worker-start-failed");
+                }
+                else
+                {
+                    const auto scheduleResolution = [&](const std::string& key, const AssetThumbnailRequest& candidate)
+                    {
+                        const auto resolve = [candidate]
+                        {
+                            ScopedThumbnailGenerationStageThread backgroundStageThread(PerformanceStageThread::Background);
+                            return ResolveDeferredThumbnailPreviewRequest(candidate);
+                        };
+                        auto future = ScheduleThumbnailJobFuture("AssetThumbnailService.ResolvePreviewRequest", resolve);
+                        m_previewRequestResolutionFuturesByCacheKey.emplace(key, std::move(future));
+                        scheduledPreviewRequestResolutionCacheKeys.insert(key);
+                    };
+                    try
+                    {
+                        scheduleResolution(*cacheKey, request);
+                    }
+                    catch (...)
+                    {
+                        return failResolution("thumbnail-preview-request-resolution-worker-start-failed");
+                    }
 
                     if (unresolvedHeavyPreview)
                     {
@@ -8238,34 +8717,17 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
                         {
                             if (previewRequestResolutionCandidateCount >= maxDeferredGpuPreviewScanPerCall)
                                 break;
-                            if (queuedCacheKey == *cacheKey ||
-                                !needsDeferredPreviewRequestResolution(queuedRequest) ||
-                                !SupportsGpuThumbnailPreview(queuedRequest) ||
-                                (!includeHeavyGpuPreviews && IsHeavyGpuThumbnailPreview(queuedRequest.kind)) ||
-                                m_resolvedPreviewRequestsByCacheKey.find(queuedCacheKey) !=
-                                    m_resolvedPreviewRequestsByCacheKey.end() ||
-                                m_previewRequestResolutionFuturesByCacheKey.find(queuedCacheKey) !=
-                                    m_previewRequestResolutionFuturesByCacheKey.end())
-                            {
+                            if (!needsDeferredPreviewRequestResolution(queuedRequest) || !SupportsGpuThumbnailPreview(queuedRequest.kind))
                                 continue;
-                            }
+                            if (m_resolvedPreviewRequestsByCacheKey.contains(queuedCacheKey) || m_previewRequestResolutionFuturesByCacheKey.contains(queuedCacheKey))
+                                continue;
+
                             ++previewRequestResolutionCandidateCount;
                             if (!previewRenderer.Supports(queuedRequest))
                                 continue;
-
                             try
                             {
-                                m_previewRequestResolutionFuturesByCacheKey.emplace(
-                                    queuedCacheKey,
-                                    ScheduleThumbnailJobFuture(
-                                        "AssetThumbnailService.ResolvePreviewRequest",
-                                        [queuedRequest]
-                                        {
-                                            ScopedThumbnailGenerationStageThread backgroundStageThread(
-                                                PerformanceStageThread::Background);
-                                            return ResolveDeferredThumbnailPreviewRequest(queuedRequest);
-                                        }));
-                                scheduledPreviewRequestResolutionCacheKeys.insert(queuedCacheKey);
+                                scheduleResolution(queuedCacheKey, queuedRequest);
                             }
                             catch (...)
                             {
@@ -8273,61 +8735,31 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
                             }
                         }
                     }
+                    resolution = m_previewRequestResolutionFuturesByCacheKey.find(*cacheKey);
+                }
+            }
+            if (resolution != m_previewRequestResolutionFuturesByCacheKey.end())
+            {
+                if (scheduledPreviewRequestResolutionCacheKeys.contains(*cacheKey) || resolution->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                {
+                    pendingPreviewRequestResolution = request;
+                    deferredCacheKeys.push_back(*cacheKey);
+                    ++deferredGpuPreviewCount;
+                    if (deferredGpuPreviewCount >= maxDeferredGpuPreviewScanPerCall)
+                        break;
+                    continue;
+                }
+
+                try
+                {
+                    previewRequest = resolution->second.get();
                 }
                 catch (...)
                 {
-                    try
-                    {
-                        std::promise<AssetThumbnailRequest> fallbackPromise;
-                        {
-                            ScopedThumbnailGenerationStageThread backgroundStageThread(
-                                PerformanceStageThread::Background);
-                            fallbackPromise.set_value(ResolveDeferredThumbnailPreviewRequest(request));
-                        }
-                        resolutionFutureIterator = m_previewRequestResolutionFuturesByCacheKey.emplace(
-                            *cacheKey,
-                            fallbackPromise.get_future()).first;
-                        scheduledPreviewRequestResolutionCacheKeys.insert(*cacheKey);
-                    }
-                    catch (...)
-                    {
-                        m_thumbnailStatesByCacheKey[*cacheKey] = ThumbnailState::Failed;
-                        RestoreDeferredCacheKeys(deferredCacheKeys);
-                        return BuildExceptionThumbnailResult(
-                            request,
-                            "thumbnail-preview-request-resolution-worker-start-failed");
-                    }
+                    return failResolution("thumbnail-preview-request-resolution-failed");
                 }
+                m_previewRequestResolutionFuturesByCacheKey.erase(resolution);
             }
-
-            const auto resolutionWaitBudget = scheduledPreviewRequestResolutionCacheKeys.find(*cacheKey) !=
-                scheduledPreviewRequestResolutionCacheKeys.end()
-                ? std::chrono::milliseconds(5)
-                : std::chrono::milliseconds(0);
-            if (resolutionFutureIterator->second.wait_for(resolutionWaitBudget) != std::future_status::ready)
-            {
-                pendingPreviewRequestResolution = request;
-                deferredCacheKeys.push_back(*cacheKey);
-                ++deferredGpuPreviewCount;
-                if (deferredGpuPreviewCount >= maxDeferredGpuPreviewScanPerCall)
-                    break;
-                continue;
-            }
-
-            try
-            {
-                previewRequest = resolutionFutureIterator->second.get();
-            }
-            catch (...)
-            {
-                m_previewRequestResolutionFuturesByCacheKey.erase(resolutionFutureIterator);
-                m_thumbnailStatesByCacheKey[*cacheKey] = ThumbnailState::Failed;
-                RestoreDeferredCacheKeys(deferredCacheKeys);
-                return BuildExceptionThumbnailResult(
-                    request,
-                    "thumbnail-preview-request-resolution-failed");
-            }
-            m_previewRequestResolutionFuturesByCacheKey.erase(resolutionFutureIterator);
             m_resolvedPreviewRequestsByCacheKey[*cacheKey] = previewRequest;
             previewRequestManifestLookupCompleted = true;
             if (previewRequest.artifactPath.empty() &&
@@ -8586,8 +9018,8 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
 
             const auto pumpTelemetryBegin = std::chrono::steady_clock::now();
             const auto pump = previewRenderer.PumpResources(previewRequest);
-            NLS::Core::Assets::RecordArtifactLoadTelemetry({
-                NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPrepareResources,
+            NLS::Core::RecordArtifactLoadTelemetry({
+                NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPrepareResources,
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - pumpTelemetryBegin),
                 0u,
@@ -8686,13 +9118,7 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
 
         if (pollingPendingReadback)
         {
-            const auto deferral = m_gpuPreviewReadbackPendingDeferralsByCacheKey.find(*cacheKey);
-            if (deferral != m_gpuPreviewReadbackPendingDeferralsByCacheKey.end() &&
-                m_completedGpuPreviewResultsByCacheKey.find(*cacheKey) ==
-                    m_completedGpuPreviewResultsByCacheKey.end() &&
-                deferral->second.firstPendingAt.time_since_epoch().count() != 0 &&
-                std::chrono::steady_clock::now() - deferral->second.firstPendingAt >=
-                    kGpuPreviewReadbackPendingTimeout)
+            if (!m_completedGpuPreviewResultsByCacheKey.contains(*cacheKey) && HasGpuPreviewReadbackTimedOut(*cacheKey))
             {
                 auto readbackRequest = request;
                 if (const auto pendingReadback =
@@ -8737,14 +9163,13 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
             }
         }
 
-        if (!pollingPendingReadback &&
-            !pumpingPendingResources &&
-            request.kind == AssetThumbnailKind::PrefabPreview)
+        const bool needsGeometry = request.kind == AssetThumbnailKind::PrefabPreview || request.kind == AssetThumbnailKind::ModelPreview;
+        if (!pollingPendingReadback && !pumpingPendingResources && needsGeometry)
         {
             const auto pumpTelemetryBegin = std::chrono::steady_clock::now();
             const auto pump = previewRenderer.PumpResources(previewRequest);
-            NLS::Core::Assets::RecordArtifactLoadTelemetry({
-                NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPrepareResources,
+            NLS::Core::RecordArtifactLoadTelemetry({
+                NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPrepareResources,
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - pumpTelemetryBegin),
                 0u,
@@ -8764,7 +9189,7 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
             }
         }
 
-        NLS::Editor::Assets::EditorThumbnailPreviewResult preview;
+        NLS::Editor::EditorThumbnailPreviewResult preview;
         bool consumedCompletedReadback = false;
         bool consumedReadyResidentMarker = false;
         const auto restoreReadyResidentMarker = [&]()
@@ -8787,10 +9212,10 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
         }
         if (!consumedCompletedReadback)
         {
-            NLS::Base::Profiling::PerformanceStageScope previewScope(
-                NLS::Base::Profiling::PerformanceStageDomain::Thumbnail,
+            NLS::Base::PerformanceStageScope previewScope(
+                NLS::Base::PerformanceStageDomain::Thumbnail,
                 "PreparePreviewAsset",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
+            NLS::Base::PerformanceStageThread::Main);
             const auto previewTelemetryBegin = std::chrono::steady_clock::now();
             // The marker is consumed only when a render submission actually
             // starts. PumpResources may still report a provisional assembly
@@ -8823,8 +9248,8 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
                 !(pollingPendingReadback &&
                     IsPendingThumbnailPreviewReadbackDiagnostic(preview.diagnostic)))
             {
-                NLS::Core::Assets::RecordArtifactLoadTelemetry({
-                    NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewRender,
+                NLS::Core::RecordArtifactLoadTelemetry({
+                    NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewRender,
                     std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - previewTelemetryBegin),
                     preview.rgbaPixels.size(),
@@ -9083,8 +9508,8 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
             preview.submittedSceneDrawCount);
         const auto recordGpuPreviewTerminalDiagnostic = [&](const std::string& diagnostic)
         {
-            NLS::Core::Assets::RecordArtifactLoadTelemetry({
-                NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewRender,
+            NLS::Core::RecordArtifactLoadTelemetry({
+                NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewRender,
                 std::chrono::microseconds(0),
                 preview.rgbaPixels.size(),
                 BuildThumbnailGpuPreviewRenderTelemetryPath(
@@ -9212,7 +9637,7 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
         // inputs. Release them now, but keep the imported-continuation scheduler
         // owner until the canonical PNG is durably committed; otherwise the
         // next large asset can overlap this asset's bounded resource trim.
-        previewRenderer.ReleaseCompletedPreviewResources(request);
+        previewRenderer.ReleaseCompletedPreviewResources(previewRequest);
         if (preview.completedPendingReadback)
         {
             RecordThumbnailGpuPreviewQueueDecisionTelemetry(
@@ -9230,7 +9655,7 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
         const auto width = preview.width;
         const auto height = preview.height;
         const auto performanceCaptureToken =
-            NLS::Base::Profiling::PerformanceStageStatsCapture::GetActiveToken();
+            NLS::Base::PerformanceStageStatsCapture::GetActiveToken();
         const bool persistenceSlotsExhausted =
             CountActiveThumbnailPersistenceRequests() >=
                 kMaxActiveThumbnailPersistenceRequests;
@@ -9321,7 +9746,7 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
                         "AssetThumbnailService.GpuPreviewCacheWrite",
                         [request, metadataRequest, evaluation, pixels, width, height, cancelToken, performanceCaptureToken]() mutable
                         {
-                            NLS::Base::Profiling::PerformanceStageStatsCaptureScope capture(performanceCaptureToken);
+                            NLS::Base::PerformanceStageStatsCaptureScope capture(performanceCaptureToken);
                             ScopedThumbnailGenerationStageThread backgroundStageThread(
                                 PerformanceStageThread::Background);
                             return WriteRgbaThumbnailResult(
@@ -9393,19 +9818,13 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
     RestoreDeferredCacheKeys(deferredCacheKeys);
     if (pendingPreviewRequestResolution.has_value())
     {
-        // Keep the original cache identity while the deferred artifact
-        // lookup is running.  A bare Pending result cannot be associated with
-        // the later cache-write completion, which leaves the UI on its
-        // fallback result even though the PNG was generated successfully.
         const auto& pendingRequest = *pendingPreviewRequestResolution;
-        const auto pendingEvaluation = EvaluateAssetThumbnailCache(
-            pendingRequest,
-            AssetThumbnailCacheIntegrityMode::Fast);
-        AssetThumbnailServiceResult pending = BuildResultFromEvaluation(
-            pendingRequest,
-            pendingEvaluation,
-            AssetThumbnailServiceStatus::Pending);
+        AssetThumbnailServiceResult pending;
+        pending.status = AssetThumbnailServiceStatus::Pending;
+        pending.cacheEntry = ResolveAssetThumbnailCacheEntryPathForRead(pendingRequest);
+        pending.fallbackIcon = FallbackIconForKind(pendingRequest.kind);
         pending.diagnostic = "thumbnail-preview-request-resolution-pending";
+        InitializeThumbnailResultIdentity(pendingRequest, pending);
         return pending;
     }
     return std::nullopt;
@@ -9490,22 +9909,6 @@ void AssetThumbnailService::PumpDeferredPersistenceTickets()
 
 bool AssetThumbnailService::StartNextThumbnailGeneration()
 {
-    return StartNextThumbnailGeneration(nullptr);
-}
-
-bool AssetThumbnailService::StartNextThumbnailGeneration(EditorThumbnailPreviewRenderer& previewRenderer)
-{
-    EditorThumbnailPreviewRendererAdapter adapter(previewRenderer);
-    return StartNextThumbnailGeneration(adapter);
-}
-
-bool AssetThumbnailService::StartNextThumbnailGeneration(IEditorThumbnailPreviewRenderer& previewRenderer)
-{
-    return StartNextThumbnailGeneration(&previewRenderer);
-}
-
-bool AssetThumbnailService::StartNextThumbnailGeneration(IEditorThumbnailPreviewRenderer* previewRenderer)
-{
     CancelExpiredOffscreenRequests();
     ExpireStalledVisibleThumbnailRequests();
     PumpDeferredPersistenceTickets();
@@ -9552,8 +9955,9 @@ bool AssetThumbnailService::StartNextThumbnailGeneration(IEditorThumbnailPreview
                 request.future.valid() &&
                 !request.persistenceOnly;
         }));
-    const auto nonPersistenceInFlightCount =
-        currentGenerationInFlightCount + obsoleteGenerationInFlightCount;
+    const auto nonPersistenceInFlightCount = static_cast<size_t>(std::count_if(
+        m_inFlightThumbnails.begin(), m_inFlightThumbnails.end(), [](const InFlightThumbnailRequest& request)
+        { return request.future.valid() && !request.persistenceOnly; }));
     const auto maxCurrentGenerationInFlightCount =
         m_hasExplicitGenerationBudget && m_generationBudget.cacheWriteCountBudget != SIZE_MAX
             ? (std::min)(kMaxCurrentThumbnailGenerationInFlightRequests, m_generationBudget.cacheWriteCountBudget)
@@ -9577,7 +9981,7 @@ bool AssetThumbnailService::StartNextThumbnailGeneration(IEditorThumbnailPreview
                                      maxVisibleTextureGenerationInFlightCount](
                                         const std::string_view reason)
     {
-        if (!NLS::Core::Assets::IsArtifactLoadTelemetryEnabled())
+        if (!NLS::Core::IsArtifactLoadTelemetryEnabled())
             return;
         std::string diagnostic = "start-next-blocked=" + std::string(reason);
         diagnostic += "|currentPrep=" + std::to_string(currentGenerationInFlightCount);
@@ -9663,8 +10067,9 @@ bool AssetThumbnailService::StartNextThumbnailGeneration(IEditorThumbnailPreview
                 m_queuedRequestsByCacheKey.size());
             continue;
         }
+        const bool prepareForBlit = UsesPreviewBlit(request);
         const auto estimatedCpuPreparationBytes = EstimateThumbnailCpuPreparationBytes(request);
-        const auto estimatedGpuUploadBytes = EstimateThumbnailGpuUploadBytes(request);
+        const auto estimatedGpuUploadBytes = prepareForBlit ? 0u : EstimateThumbnailGpuUploadBytes(request);
         if (!HasThumbnailBudget(m_generationBudget.cpuPreparationByteBudget, estimatedCpuPreparationBytes) ||
             !HasThumbnailBudget(m_generationBudget.gpuUploadByteBudget, estimatedGpuUploadBytes))
         {
@@ -9674,8 +10079,7 @@ bool AssetThumbnailService::StartNextThumbnailGeneration(IEditorThumbnailPreview
             m_thumbnailStatesByCacheKey[*cacheKey] = ThumbnailState::Queued;
             return false;
         }
-        if (ShouldDeferBackgroundCpuThumbnailToPreviewRenderer(request.kind) &&
-            SupportsGpuThumbnailPreview(request))
+        if (RequiresPreviewRenderer(request))
         {
             deferredCacheKeys.push_back(*cacheKey);
             ++deferredGpuPreviewCount;
@@ -9684,40 +10088,14 @@ bool AssetThumbnailService::StartNextThumbnailGeneration(IEditorThumbnailPreview
             continue;
         }
 
-        if (previewRenderer != nullptr &&
-            (IsHeavyGpuThumbnailPreview(request.kind) ||
-                IsUnresolvedSourceModelPreviewRequest(request)) &&
-            request.artifactPath.empty())
-        {
-            deferredCacheKeys.push_back(*cacheKey);
-            ++deferredGpuPreviewCount;
-            if (deferredGpuPreviewCount >= kMaxDeferredHeavyGpuPreviewScanPerCall)
-                break;
-            continue;
-        }
-
-        if (SupportsGpuThumbnailPreview(request) &&
-            previewRenderer != nullptr &&
-            (!CanGenerateThumbnail(request.kind) ||
-                ShouldDeferBackgroundCpuThumbnailToPreviewRenderer(request.kind)) &&
-            previewRenderer->Supports(request))
-        {
-            deferredCacheKeys.push_back(*cacheKey);
-            ++deferredGpuPreviewCount;
-            if (deferredGpuPreviewCount >= kMaxDeferredHeavyGpuPreviewScanPerCall)
-                break;
-            continue;
-        }
         m_thumbnailStatesByCacheKey[*cacheKey] = ThumbnailState::Preparing;
         MarkVisibleThumbnailRequestWorkStarted(request);
         m_queuedThumbnailLaneByCacheKey.erase(requestIterator->first);
         m_queuedRequestsByCacheKey.erase(requestIterator);
-        if (!m_generationCancelToken)
-            m_generationCancelToken = std::make_shared<AssetThumbnailGenerationCancelToken>();
-        m_generationCancelToken->generation = m_generationSerial;
-        const auto cancelToken = m_generationCancelToken;
+        const auto cancelToken = std::make_shared<AssetThumbnailGenerationCancelToken>();
+        cancelToken->generation = m_generationSerial;
         const auto performanceCaptureToken =
-            NLS::Base::Profiling::PerformanceStageStatsCapture::GetActiveToken();
+            NLS::Base::PerformanceStageStatsCapture::GetActiveToken();
 
         try
         {
@@ -9729,6 +10107,16 @@ bool AssetThumbnailService::StartNextThumbnailGeneration(IEditorThumbnailPreview
                 m_generationBudget.gpuUploadByteBudget,
                 estimatedGpuUploadBytes,
                 m_hasExplicitGenerationBudget);
+            std::shared_ptr<PendingTexturePreview> texturePreview;
+            if (prepareForBlit)
+            {
+                const auto device = TexturePreviewBlitter::ActiveDevice();
+                if (device && (!m_textureBlitter || !m_textureBlitter->UsesDevice(device)))
+                    m_textureBlitter = std::make_shared<TexturePreviewBlitter>(device);
+                texturePreview = std::make_shared<PendingTexturePreview>();
+                if (device)
+                    texturePreview->blitter = m_textureBlitter;
+            }
             const bool directSourceTextureRequest =
                 IsDirectSourceTextureThumbnailRequest(request);
             const auto thumbnailJobQueue = directSourceTextureRequest
@@ -9740,43 +10128,40 @@ bool AssetThumbnailService::StartNextThumbnailGeneration(IEditorThumbnailPreview
                 request,
                 directSourceTextureRequest ? "foreground" : "background",
                 std::chrono::microseconds(0));
-            m_inFlightThumbnails.push_back({
-                *cacheKey,
-                m_generationSerial,
-                cancelToken,
-                ScheduleThumbnailJobFuture(
-                    "AssetThumbnailService.GenerateThumbnail",
-                    [request, cancelToken, performanceCaptureToken, scheduledAt, thumbnailJobQueue]
-                    {
-                        NLS::Base::Profiling::PerformanceStageStatsCaptureScope capture(performanceCaptureToken);
-                        ScopedThumbnailGenerationStageThread backgroundStageThread(
-                            PerformanceStageThread::Background);
-                        const auto startedAt = std::chrono::steady_clock::now();
-                        const auto queueName = thumbnailJobQueue == ThumbnailJobQueue::Foreground
-                            ? "foreground"
-                            : "background";
-                        RecordThumbnailJobQueueTelemetry(
-                            "started",
-                            request,
-                            queueName,
-                            std::chrono::duration_cast<std::chrono::microseconds>(
-                                startedAt - scheduledAt));
-                        auto result = TryGenerateThumbnailForRequest(request, cancelToken);
-                        RecordThumbnailJobResultTelemetry(
-                            request,
-                            queueName,
-                            std::chrono::duration_cast<std::chrono::microseconds>(
-                                std::chrono::steady_clock::now() - startedAt),
-                            result);
-                        return result;
+            auto preparation = ScheduleThumbnailJobFuture(
+                "AssetThumbnailService.GenerateThumbnail",
+                [request, cancelToken, performanceCaptureToken, scheduledAt, thumbnailJobQueue, texturePreview]
+                {
+                    NLS::Base::PerformanceStageStatsCaptureScope capture(performanceCaptureToken);
+                    ScopedThumbnailGenerationStageThread backgroundStageThread(
+                        PerformanceStageThread::Background);
+                    const auto startedAt = std::chrono::steady_clock::now();
+                    const auto queueName = thumbnailJobQueue == ThumbnailJobQueue::Foreground ? "foreground" : "background";
+                    RecordThumbnailJobQueueTelemetry(
+                        "started",
+                        request,
+                        queueName,
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            startedAt - scheduledAt));
+                    auto result = TryGenerateThumbnailForRequest(request, cancelToken, texturePreview.get());
+                    RecordThumbnailJobResultTelemetry(
+                        request,
+                        queueName,
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - startedAt),
+                        result);
+                    return result;
                 },
-                    IsVisibleTextureThumbnailRequest(request)
-                        ? NLS::Base::Jobs::JobPriority::High
-                        : NLS::Base::Jobs::JobPriority::Normal,
-                    thumbnailJobQueue),
-	                request,
-	                directSourceTextureRequest
-            });
+                IsVisibleTextureThumbnailRequest(request) ? NLS::Base::JobPriority::High : NLS::Base::JobPriority::Normal,
+                thumbnailJobQueue);
+            m_inFlightThumbnails.push_back({*cacheKey,
+                                            m_generationSerial,
+                                            cancelToken,
+                                            std::move(preparation),
+                                            request,
+                                            directSourceTextureRequest,
+                                            false,
+                                            std::move(texturePreview)});
         }
         catch (...)
         {
@@ -9794,6 +10179,109 @@ bool AssetThumbnailService::StartNextThumbnailGeneration(IEditorThumbnailPreview
     RestoreDeferredCacheKeys(deferredCacheKeys);
     recordStartBlocked("no-eligible-request");
     return false;
+}
+
+bool AssetThumbnailService::AdvanceTexturePreview(
+    InFlightThumbnailRequest& work,
+    AssetThumbnailServiceResult& result)
+{
+    // A ready future publishes the pixels or ticket. Only the worker may touch
+    // those fields until the next future is ready.
+    const auto& pending = work.texturePreview;
+    if (!pending || work.generation != m_generationSerial || IsThumbnailGenerationCancelled(work.cancelToken) || IsPresentationInvalidated(work.request) || IsPresentationRevisionSuperseded(work.request))
+    {
+        result = work.future.get();
+        return false;
+    }
+
+    const auto uploadBytes = pending->uploadPixels.size() + pending->waveformLines.size() * sizeof(WaveformVertex);
+    if (uploadBytes && !work.textureSubmitted)
+    {
+        if (m_hasExplicitGenerationBudget && !m_generationBudget.TryReserveTextureBlit(uploadBytes))
+            return true;
+
+        auto upload = ScheduleThumbnailJobFuture(
+            "AssetThumbnailService.UploadTexturePreview",
+            [request = work.request, token = work.cancelToken, pending]
+            {
+                ScopedThumbnailGenerationStageThread background(PerformanceStageThread::Background);
+                if (IsThumbnailGenerationCancelled(token))
+                    return BuildCancelledThumbnailRequestResult(request, pending->evaluation);
+                auto submitted = BuildResultFromEvaluation(request, pending->evaluation, AssetThumbnailServiceStatus::Pending);
+                pending->readback = pending->blitter->Submit(
+                    std::move(pending->uploadPixels),
+                    pending->sourceSize.width,
+                    pending->sourceSize.height,
+                    pending->size.width,
+                    pending->size.height,
+                    request.projectRoot / "Library" / "ShaderCache",
+                    submitted.diagnostic,
+                    pending->waveformLines);
+                if (!pending->readback)
+                    submitted.status = AssetThumbnailServiceStatus::Failed;
+                return submitted;
+            },
+            IsVisibleTextureThumbnailRequest(work.request) ? NLS::Base::JobPriority::High : NLS::Base::JobPriority::Normal,
+            work.requeueOnPending ? ThumbnailJobQueue::Foreground : ThumbnailJobQueue::Background);
+        work.future = std::move(upload);
+        work.textureSubmitted = true;
+        m_thumbnailStatesByCacheKey[work.cacheKey] = ThumbnailState::Rendering;
+        return true;
+    }
+
+    if (!pending->readback)
+    {
+        result = work.future.get();
+        return false;
+    }
+
+    std::string diagnostic;
+    if (!pending->readback->Poll(diagnostic) || (IsPendingThumbnailPreviewReadbackDiagnostic(diagnostic) && pending->readback->RetryReadback()))
+    {
+        m_thumbnailStatesByCacheKey[work.cacheKey] = ThumbnailState::WaitingForGpu;
+        return true;
+    }
+    if (!diagnostic.empty())
+    {
+        result = work.future.get();
+        result.status = AssetThumbnailServiceStatus::Failed;
+        result.diagnostic = std::move(diagnostic);
+        return false;
+    }
+
+    if (!m_generationBudget.cacheWriteCountBudget || CountActiveThumbnailPersistenceRequests() >= kMaxActiveThumbnailPersistenceRequests)
+    {
+        m_thumbnailStatesByCacheKey[work.cacheKey] = ThumbnailState::Readback;
+        return true;
+    }
+
+    auto encode = ScheduleThumbnailJobFuture(
+        "AssetThumbnailService.EncodeTextureReadback",
+        [request = work.request, token = work.cancelToken, pending]
+        {
+            ScopedThumbnailGenerationStageThread background(PerformanceStageThread::Background);
+            if (IsThumbnailGenerationCancelled(token))
+                return BuildCancelledThumbnailRequestResult(request, pending->evaluation);
+            DownsampledThumbnail image;
+            image.pixels = pending->readback->TakePixels();
+            image.width = pending->size.width;
+            image.height = pending->size.height;
+            image.alphaIsTransparency = pending->alphaIsTransparency;
+            const auto pitch = image.width * 4u;
+            for (uint32_t y = 0; y < image.height / 2; ++y)
+            {
+                auto* first = image.pixels.data() + y * pitch;
+                std::swap_ranges(first, first + pitch, image.pixels.data() + (image.height - y - 1u) * pitch);
+            }
+            return WriteThumbnailPngResult(
+                request, pending->evaluation, image, "thumbnail-blit-encode-failed", token, &pending->metadata);
+        });
+    ConsumeThumbnailCountBudget(m_generationBudget.cacheWriteCountBudget, m_hasExplicitGenerationBudget);
+    work.future = std::move(encode);
+    work.persistenceOnly = true;
+    work.texturePreview.reset();
+    m_thumbnailStatesByCacheKey[work.cacheKey] = ThumbnailState::Encoding;
+    return true;
 }
 
 std::optional<AssetThumbnailServiceResult> AssetThumbnailService::ConsumeCompletedThumbnail(
@@ -9828,7 +10316,11 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::ConsumeComplet
         AssetThumbnailServiceResult result;
         try
         {
-            result = iterator->future.get();
+            if (AdvanceTexturePreview(*iterator, result))
+            {
+                ++iterator;
+                continue;
+            }
         }
         catch (const std::bad_alloc&)
         {
@@ -9965,7 +10457,7 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::ConsumeComplet
                 "cache-write-complete=fresh",
                 &iterator->request,
                 m_inFlightThumbnails.size());
-            if (currentGeneration)
+            if (currentGeneration && !iterator->textureSubmitted)
             {
                 ConsumeThumbnailCacheWriteBudgetForFreshResult(
                     m_generationBudget,
@@ -10279,11 +10771,7 @@ size_t AssetThumbnailService::CountCurrentThumbnailPreparationRequests() const
         m_inFlightThumbnails.end(),
         [this](const InFlightThumbnailRequest& request)
         {
-            return request.generation == m_generationSerial &&
-                request.future.valid() &&
-                (!request.cancelToken ||
-                    !request.cancelToken->cancelled.load(std::memory_order_relaxed)) &&
-                !request.persistenceOnly;
+            return request.generation == m_generationSerial && request.future.valid() && (!request.cancelToken || !request.cancelToken->cancelled.load(std::memory_order_relaxed)) && !request.textureSubmitted && !request.persistenceOnly;
         }));
 }
 
@@ -10294,12 +10782,7 @@ size_t AssetThumbnailService::CountCurrentVisibleTextureThumbnailPreparationRequ
         m_inFlightThumbnails.end(),
         [this](const InFlightThumbnailRequest& request)
         {
-            return request.generation == m_generationSerial &&
-                request.future.valid() &&
-                (!request.cancelToken ||
-                    !request.cancelToken->cancelled.load(std::memory_order_relaxed)) &&
-                !request.persistenceOnly &&
-                IsVisibleTextureThumbnailRequest(request.request);
+            return request.generation == m_generationSerial && request.future.valid() && (!request.cancelToken || !request.cancelToken->cancelled.load(std::memory_order_relaxed)) && !request.textureSubmitted && !request.persistenceOnly && IsVisibleTextureThumbnailRequest(request.request);
         }));
 }
 
@@ -10401,6 +10884,16 @@ ThumbnailState AssetThumbnailService::GetThumbnailState(const AssetThumbnailRequ
     return ThumbnailState::Missing;
 }
 
+bool ThumbnailGenerationBudget::TryReserveTextureBlit(const size_t bytes)
+{
+    if (!bytes || !previewRenderCountBudget || !readbackCountBudget || !HasThumbnailBudget(gpuUploadByteBudget, bytes))
+        return false;
+    ConsumeThumbnailCountBudget(previewRenderCountBudget, true);
+    ConsumeThumbnailCountBudget(readbackCountBudget, true);
+    ConsumeThumbnailByteBudget(gpuUploadByteBudget, bytes, true);
+    return true;
+}
+
 void AssetThumbnailService::SetThumbnailGenerationBudget(ThumbnailGenerationBudget budget)
 {
     m_generationBudget = budget;
@@ -10442,7 +10935,7 @@ void AssetThumbnailService::ExpireStalledGpuPreviewResourceContinuations()
     const auto synchronizeStableResourceDeadline =
         [this, &trackedCacheKeys](const std::string& cacheKey, const AssetThumbnailRequest& request)
     {
-        if (!SupportsGpuThumbnailPreview(request))
+        if (!SupportsGpuThumbnailPreview(request.kind))
             return;
         const auto presentationKey = BuildAssetThumbnailPresentationKey(request);
         const bool cacheTracked =
@@ -10492,10 +10985,7 @@ void AssetThumbnailService::ExpireStalledGpuPreviewResourceContinuations()
         (void)requestStart;
         const auto stateIterator = m_thumbnailStatesByCacheKey.find(cacheKey);
         const auto queuedRequestIterator = m_queuedRequestsByCacheKey.find(cacheKey);
-        const bool hasVisibleQueuedGpuPreview =
-            queuedRequestIterator != m_queuedRequestsByCacheKey.end() &&
-            queuedRequestIterator->second.priority == ThumbnailRequestPriority::Visible &&
-            SupportsGpuThumbnailPreview(queuedRequestIterator->second);
+        const bool hasVisibleQueuedGpuPreview = queuedRequestIterator != m_queuedRequestsByCacheKey.end() && queuedRequestIterator->second.priority == ThumbnailRequestPriority::Visible && SupportsGpuThumbnailPreview(queuedRequestIterator->second.kind);
         const bool hasResourceContinuation =
             m_gpuPreviewResourcePendingRequestsByCacheKey.find(cacheKey) !=
                 m_gpuPreviewResourcePendingRequestsByCacheKey.end() ||
@@ -10551,15 +11041,14 @@ void AssetThumbnailService::ExpireStalledGpuPreviewResourceContinuations()
             ++iterator;
     }
 
-    if (NLS::Core::Assets::IsArtifactLoadTelemetryEnabled() &&
+    if (NLS::Core::IsArtifactLoadTelemetryEnabled() &&
         !m_gpuPreviewResourceRequestStartedAtByCacheKey.empty())
     {
         size_t visibleQueuedGpuPreviewCount = 0u;
         size_t waitingForResourceCount = 0u;
         for (const auto& [cacheKey, request] : m_queuedRequestsByCacheKey)
         {
-            if (request.priority == ThumbnailRequestPriority::Visible &&
-                SupportsGpuThumbnailPreview(request))
+            if (request.priority == ThumbnailRequestPriority::Visible && SupportsGpuThumbnailPreview(request.kind))
             {
                 ++visibleQueuedGpuPreviewCount;
             }
@@ -10677,10 +11166,7 @@ void AssetThumbnailService::ExpireStalledGpuPreviewResourceContinuations()
         }
         const auto stateIterator = m_thumbnailStatesByCacheKey.find(cacheKey);
         const auto queuedRequestIterator = m_queuedRequestsByCacheKey.find(cacheKey);
-        const bool hasVisibleQueuedGpuPreview =
-            queuedRequestIterator != m_queuedRequestsByCacheKey.end() &&
-            queuedRequestIterator->second.priority == ThumbnailRequestPriority::Visible &&
-            SupportsGpuThumbnailPreview(queuedRequestIterator->second);
+        const bool hasVisibleQueuedGpuPreview = queuedRequestIterator != m_queuedRequestsByCacheKey.end() && queuedRequestIterator->second.priority == ThumbnailRequestPriority::Visible && SupportsGpuThumbnailPreview(queuedRequestIterator->second.kind);
         const bool hasResourceContinuationState =
             (stateIterator != m_thumbnailStatesByCacheKey.end() &&
                 IsGpuPreviewResourceContinuationState(cacheKey, stateIterator->second)) ||
@@ -10935,7 +11421,7 @@ void AssetThumbnailService::ExpireStalledVisibleThumbnailRequests()
         const bool residentSceneLoadActive =
             deadline.request.residentPrefabPreviewSource.has_value() &&
             deadline.request.residentPrefabPreviewSource->HasIdentity() &&
-            NLS::Editor::Core::HasActiveSceneLoadRendererResourceResolution();
+            NLS::Editor::HasActiveSceneLoadRendererResourceResolution();
         if (residentSceneLoadActive)
         {
             // Scene restoration owns the same Mesh/Material work that the
@@ -11208,6 +11694,14 @@ void AssetThumbnailService::ExpireStalledVisibleThumbnailRequests()
 }
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
+void AssetThumbnailService::SetGpuPreviewReadbackPendingAgeForTesting(
+    const AssetThumbnailRequest& request,
+    const std::chrono::steady_clock::duration age)
+{
+    auto& pending = m_gpuPreviewReadbackPendingDeferralsByCacheKey.at(BuildAssetThumbnailCacheKey(request));
+    pending.firstPendingAt = std::chrono::steady_clock::now() - age;
+}
+
 void AssetThumbnailService::SetGpuPreviewResourcePendingAgeForTesting(
     const AssetThumbnailRequest& request,
     const std::chrono::steady_clock::duration age)
@@ -11417,11 +11911,7 @@ void AssetThumbnailService::RestoreGpuPreviewResourceContinuationRequests()
     for (const auto& [cacheKey, request] : m_queuedRequestsByCacheKey)
     {
         const auto state = m_thumbnailStatesByCacheKey.find(cacheKey);
-        if (state == m_thumbnailStatesByCacheKey.end() ||
-            state->second != ThumbnailState::WaitingForResources ||
-            m_gpuPreviewResourcePendingRequestsByCacheKey.find(cacheKey) !=
-                m_gpuPreviewResourcePendingRequestsByCacheKey.end() ||
-            !SupportsGpuThumbnailPreview(request))
+        if (state == m_thumbnailStatesByCacheKey.end() || state->second != ThumbnailState::WaitingForResources || m_gpuPreviewResourcePendingRequestsByCacheKey.find(cacheKey) != m_gpuPreviewResourcePendingRequestsByCacheKey.end() || !SupportsGpuThumbnailPreview(request.kind))
         {
             continue;
         }
@@ -11436,12 +11926,7 @@ void AssetThumbnailService::RestoreGpuPreviewResourceContinuationRequests()
     for (const auto& [cacheKey, request] : m_resolvedPreviewRequestsByCacheKey)
     {
         const auto state = m_thumbnailStatesByCacheKey.find(cacheKey);
-        if (state == m_thumbnailStatesByCacheKey.end() ||
-            state->second != ThumbnailState::WaitingForResources ||
-            m_queuedRequestsByCacheKey.find(cacheKey) != m_queuedRequestsByCacheKey.end() ||
-            m_gpuPreviewResourcePendingRequestsByCacheKey.find(cacheKey) !=
-                m_gpuPreviewResourcePendingRequestsByCacheKey.end() ||
-            !SupportsGpuThumbnailPreview(request))
+        if (state == m_thumbnailStatesByCacheKey.end() || state->second != ThumbnailState::WaitingForResources || m_queuedRequestsByCacheKey.find(cacheKey) != m_queuedRequestsByCacheKey.end() || m_gpuPreviewResourcePendingRequestsByCacheKey.find(cacheKey) != m_gpuPreviewResourcePendingRequestsByCacheKey.end() || !SupportsGpuThumbnailPreview(request.kind))
         {
             continue;
         }
@@ -11664,9 +12149,7 @@ void AssetThumbnailService::PromoteCompletedResidentPreviewOwners()
 
     for (const auto& [cacheKey, owner] : candidates)
     {
-        if (!owner.residentPrefabPreviewSource.has_value() ||
-            !owner.residentPrefabPreviewSource->HasIdentity() ||
-            !SupportsGpuThumbnailPreview(owner))
+        if (!owner.residentPrefabPreviewSource.has_value() || !owner.residentPrefabPreviewSource->HasIdentity() || !SupportsGpuThumbnailPreview(owner.kind))
         {
             RecordThumbnailGpuPreviewQueueDecisionTelemetry(
                 "resident-promotion-skip=not-resident-gpu-owner",
@@ -11845,11 +12328,11 @@ void AssetThumbnailService::PromoteCompletedResidentPreviewOwners()
             }
             if (stable->second.gpuTexture.IsValid())
                 return true;
-            if (stable->second.imagePath.empty())
+            if (!stable->second.cacheEntry.has_value())
                 return false;
-            std::error_code imageError;
-            return std::filesystem::is_regular_file(stable->second.imagePath, imageError) &&
-                !imageError;
+            return HasAssetThumbnailPackEntry(
+                stable->second.cacheEntry->metadataPath,
+                stable->second.cacheEntry->cacheKey);
         }();
         const bool stateIsActiveCanonical = thumbnailState != m_thumbnailStatesByCacheKey.end() &&
             isActiveReadbackOrPersistenceState(thumbnailState->second) &&
@@ -12091,7 +12574,7 @@ void AssetThumbnailService::TrackGpuPreviewResourceRequestStart(
     const std::string& cacheKey,
     const AssetThumbnailRequest& request)
 {
-    if (cacheKey.empty() || !SupportsGpuThumbnailPreview(request))
+    if (cacheKey.empty() || !SupportsGpuThumbnailPreview(request.kind))
         return;
 
     MarkVisibleThumbnailRequestWorkStarted(request);
@@ -12118,7 +12601,7 @@ bool AssetThumbnailService::SuspendResidentGpuPreviewResourceDeadlineForSceneLoa
     }
 
     const bool sceneLoadActive =
-        NLS::Editor::Core::HasActiveSceneLoadRendererResourceResolution();
+        NLS::Editor::HasActiveSceneLoadRendererResourceResolution();
     const auto presentationIterator = m_gpuPreviewResourcePresentationKeyByCacheKey.find(cacheKey);
     const std::string presentationKey = presentationIterator !=
         m_gpuPreviewResourcePresentationKeyByCacheKey.end()
@@ -12265,11 +12748,7 @@ bool AssetThumbnailService::IsGpuPreviewResourceContinuationState(
     if (state == ThumbnailState::Queued)
     {
         const auto queuedRequest = m_queuedRequestsByCacheKey.find(cacheKey);
-        return queuedRequest != m_queuedRequestsByCacheKey.end() &&
-            queuedRequest->second.priority == ThumbnailRequestPriority::Visible &&
-            SupportsGpuThumbnailPreview(queuedRequest->second) &&
-            m_gpuPreviewResourceRequestStartedAtByCacheKey.find(cacheKey) !=
-                m_gpuPreviewResourceRequestStartedAtByCacheKey.end();
+        return queuedRequest != m_queuedRequestsByCacheKey.end() && queuedRequest->second.priority == ThumbnailRequestPriority::Visible && SupportsGpuThumbnailPreview(queuedRequest->second.kind) && m_gpuPreviewResourceRequestStartedAtByCacheKey.find(cacheKey) != m_gpuPreviewResourceRequestStartedAtByCacheKey.end();
     }
 
     if (!HasGpuPreviewResourceContinuation(cacheKey))
@@ -12443,7 +12922,7 @@ bool AssetThumbnailService::HasQueuedGpuPreviewResourceContinuation() const
 
     for (const auto& [cacheKey, request] : m_queuedRequestsByCacheKey)
     {
-        if (!SupportsGpuThumbnailPreview(request))
+        if (!SupportsGpuThumbnailPreview(request.kind))
             continue;
         const auto stateIterator = m_thumbnailStatesByCacheKey.find(cacheKey);
         if (stateIterator != m_thumbnailStatesByCacheKey.end() &&
@@ -12459,7 +12938,7 @@ bool AssetThumbnailService::HasQueuedGpuPreviewResourceContinuation() const
     // the pending ownership and lane before the next generation pump.
     for (const auto& [cacheKey, request] : m_resolvedPreviewRequestsByCacheKey)
     {
-        if (!SupportsGpuThumbnailPreview(request))
+        if (!SupportsGpuThumbnailPreview(request.kind))
             continue;
         const auto stateIterator = m_thumbnailStatesByCacheKey.find(cacheKey);
         if (stateIterator != m_thumbnailStatesByCacheKey.end() &&
@@ -12584,7 +13063,7 @@ bool AssetThumbnailService::HasQueuedNonGpuThumbnailWork() const
 {
     for (const auto& [cacheKey, request] : m_queuedRequestsByCacheKey)
     {
-        if (!SupportsGpuThumbnailPreview(request))
+        if (!RequiresPreviewRenderer(request))
             return true;
     }
     return false;
@@ -12609,8 +13088,7 @@ std::optional<std::string> AssetThumbnailService::PopNextNonGpuThumbnailCacheKey
         for (auto iterator = queue.begin(); iterator != queue.end(); ++iterator)
         {
             const auto requestIterator = m_queuedRequestsByCacheKey.find(*iterator);
-            if (requestIterator == m_queuedRequestsByCacheKey.end() ||
-                SupportsGpuThumbnailPreview(requestIterator->second))
+            if (requestIterator == m_queuedRequestsByCacheKey.end() || RequiresPreviewRenderer(requestIterator->second))
             {
                 continue;
             }
@@ -13151,8 +13629,18 @@ void AssetThumbnailService::CancelExpiredOffscreenRequests()
 
 std::optional<std::string> AssetThumbnailService::PopNextGpuPreviewCacheKey(
     const bool includeHeavyGpuPreviews,
-    const bool supportsAsynchronousReadbackPolling)
+    const IEditorThumbnailPreviewRenderer& previewRenderer)
 {
+    // The single-slot renderer must hand off its completed ticket before another
+    // request can use its framebuffer. Legacy renderers poll by resubmitting.
+    if (!m_featureConfig.readbackRing)
+    {
+        for (const auto& key : m_gpuPreviewReadbackPendingCacheKeys)
+        {
+            if (ShouldDeferGpuPreviewReadback(key, previewRenderer))
+                return std::nullopt;
+        }
+    }
     PromoteCompletedResidentPreviewOwners();
     auto noteDequeuedCacheKey = [this](const bool countTowardsPriorityBurst)
     {
@@ -13270,7 +13758,7 @@ std::optional<std::string> AssetThumbnailService::PopNextGpuPreviewCacheKey(
                     m_queuedRequestsByCacheKey.size());
                 continue;
             }
-            if (!SupportsGpuThumbnailPreview(request))
+            if (!RequiresPreviewRenderer(request))
             {
                 RecordThumbnailGpuPreviewQueueDecisionTelemetry(
                     "skip-not-gpu-preview",
@@ -13355,21 +13843,11 @@ std::optional<std::string> AssetThumbnailService::PopNextGpuPreviewCacheKey(
         if (stateIterator != m_thumbnailStatesByCacheKey.end() &&
             stateIterator->second == ThumbnailState::WaitingForGpu)
         {
-            if (supportsAsynchronousReadbackPolling &&
-                m_completedGpuPreviewResultsByCacheKey.find(cacheKey) ==
-                    m_completedGpuPreviewResultsByCacheKey.end())
+            if (ShouldDeferGpuPreviewReadback(cacheKey, previewRenderer))
             {
-                // Independent pollers already checked this fence at the start
-                // of the pump. Keep the key in its ownership set, but do not
-                // let an incomplete readback consume the submit lane or block
-                // other visible GPU/resource work.
-                const auto pendingRequest =
-                    m_gpuPreviewReadbackPendingRequestsByCacheKey.find(cacheKey);
                 RecordThumbnailGpuPreviewQueueDecisionTelemetry(
                     "skip-readback-fence-pending",
-                    pendingRequest != m_gpuPreviewReadbackPendingRequestsByCacheKey.end()
-                        ? &pendingRequest->second
-                        : nullptr,
+                    &m_gpuPreviewReadbackPendingRequestsByCacheKey.at(cacheKey),
                     m_gpuPreviewReadbackPendingCacheKeys.size());
                 ++iterator;
                 continue;
@@ -13584,10 +14062,10 @@ void AssetThumbnailService::ClearPendingQueuedRequestsWithDiagnostics(
         return;
     }
 
-    NLS::Base::Profiling::PerformanceStageScope totalScope(
-        NLS::Base::Profiling::PerformanceStageDomain::Thumbnail,
+    NLS::Base::PerformanceStageScope totalScope(
+        NLS::Base::PerformanceStageDomain::Thumbnail,
         "TotalThumbnail",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageThread::Main);
     totalScope.AddCounter("queueBacklog", queuedRequestCount);
     totalScope.AddCounter("cancelledThumbnailRequestCount", queuedRequestCount);
     const auto cancellationBegin = std::chrono::steady_clock::now();
@@ -13635,9 +14113,7 @@ void AssetThumbnailService::ClearPendingQueuedRequests(
                 owner = resolved->second;
             }
 
-            if (owner.has_value() &&
-                owner->priority == ThumbnailRequestPriority::Visible &&
-                SupportsGpuThumbnailPreview(*owner))
+            if (owner.has_value() && owner->priority == ThumbnailRequestPriority::Visible && SupportsGpuThumbnailPreview(owner->kind))
             {
                 preservedResourceDeadlines.emplace(cacheKey, requestStart);
                 const auto presentationKey = BuildAssetThumbnailPresentationKey(*owner);
@@ -14007,8 +14483,7 @@ bool AssetThumbnailService::AdoptMatchingInFlightRequest(const std::string& cach
             return true;
     }
     const auto resourcePending = m_gpuPreviewResourcePendingRequestsByCacheKey.find(cacheKey);
-    if (resourcePending != m_gpuPreviewResourcePendingRequestsByCacheKey.end() &&
-        SupportsGpuThumbnailPreview(resourcePending->second))
+    if (resourcePending != m_gpuPreviewResourcePendingRequestsByCacheKey.end() && SupportsGpuThumbnailPreview(resourcePending->second.kind))
     {
         const auto stateIterator = m_thumbnailStatesByCacheKey.find(cacheKey);
         if (stateIterator != m_thumbnailStatesByCacheKey.end() &&
@@ -14018,6 +14493,279 @@ bool AssetThumbnailService::AdoptMatchingInFlightRequest(const std::string& cach
         }
     }
     return false;
+}
+
+AssetThumbnailImageSize ComputeStaticPreviewTextureSize(
+    const uint32_t sourceWidth,
+    const uint32_t sourceHeight,
+    const uint32_t targetWidth,
+    const uint32_t targetHeight)
+{
+    AssetThumbnailImageSize size{sourceWidth, sourceHeight};
+    if (sourceWidth == 0u || sourceHeight == 0u || targetWidth == 0u || targetHeight == 0u)
+        return size;
+    if (sourceWidth > targetWidth || sourceHeight > targetHeight)
+    {
+        const float scale = (std::min)(
+            static_cast<float>(targetWidth) / static_cast<float>(sourceWidth),
+            static_cast<float>(targetHeight) / static_cast<float>(sourceHeight));
+        // Mathf.RoundToInt resolves halfway cases toward the even integer, independent of the floating-point environment.
+        const auto roundDimension = [scale](uint32_t dimension, uint32_t limit)
+        {
+            const float value = static_cast<float>(dimension) * scale;
+            if (value >= static_cast<float>(limit))
+                return limit;
+            const auto lower = static_cast<uint32_t>(value);
+            const auto fraction = value - static_cast<float>(lower);
+            return lower + static_cast<uint32_t>(fraction > 0.5f || (fraction == 0.5f && (lower & 1u) != 0u));
+        };
+        size.width = roundDimension(sourceWidth, targetWidth);
+        size.height = roundDimension(sourceHeight, targetHeight);
+    }
+    size.width = (std::min)(targetWidth, (std::max)(2u, size.width));
+    size.height = (std::min)(targetHeight, (std::max)(2u, size.height));
+    return size;
+}
+
+AssetThumbnailImageSize ComputeStaticPreviewSpriteSize(
+    const uint32_t sourceWidth,
+    const uint32_t sourceHeight,
+    const uint32_t targetSize)
+{
+    auto size = ComputeStaticPreviewTextureSize(sourceWidth, sourceHeight, targetSize, targetSize);
+    const float minWidth = (std::min)(64.0f, static_cast<float>(targetSize));
+    const float minHeight = minWidth;
+    if (static_cast<float>(size.width) < minWidth && static_cast<float>(size.height) < minHeight &&
+        size.width > 0u && size.height > 0u)
+    {
+        const float ratio = std::ceil((std::min)(
+            minWidth / static_cast<float>(size.width),
+            minHeight / static_cast<float>(size.height)));
+        size.width = static_cast<uint32_t>(static_cast<float>(size.width) * ratio);
+        size.height = static_cast<uint32_t>(static_cast<float>(size.height) * ratio);
+    }
+    return size;
+}
+
+
+AssetThumbnailComposedImage ComposeLayeredTexturePreview(
+    const std::vector<AssetThumbnailLayerImage>& layers,
+    const uint32_t targetSize)
+{
+    AssetThumbnailComposedImage composed;
+    const size_t count = (std::min)(layers.size(), size_t{6});
+    if (count == 0u || targetSize == 0u)
+        return composed;
+
+    composed.width = targetSize;
+    composed.height = targetSize;
+    composed.pixels.assign(static_cast<size_t>(targetSize) * targetSize * 4u, 0u);
+    const uint32_t sliceDistance = targetSize / 12u;
+    const int32_t subSize = static_cast<int32_t>(targetSize) -
+        static_cast<int32_t>(sliceDistance) * static_cast<int32_t>(count - 1u);
+    if (subSize <= 0)
+        return composed;
+
+    for (size_t index = count; index-- > 0u;)
+    {
+        const auto& layer = layers[index];
+        if (layer.pixels == nullptr || layer.width == 0u || layer.height == 0u ||
+            layer.rowPitch < layer.width * 4u)
+        {
+            continue;
+        }
+        const float scale = (std::min)(
+            static_cast<float>(subSize) / static_cast<float>(layer.width),
+            static_cast<float>(subSize) / static_cast<float>(layer.height));
+        const uint32_t drawWidth = (std::max)(1u,
+            static_cast<uint32_t>(std::lround(static_cast<float>(layer.width) * scale)));
+        const uint32_t drawHeight = (std::max)(1u,
+            static_cast<uint32_t>(std::lround(static_cast<float>(layer.height) * scale)));
+        const auto resized = ResizeRgba8Bilinear(
+            layer.pixels, layer.width, layer.height, layer.rowPitch, drawWidth, drawHeight);
+        if (resized.pixels.empty())
+            continue;
+
+        const int32_t rectX = static_cast<int32_t>(sliceDistance * index) +
+            (subSize - static_cast<int32_t>(drawWidth)) / 2;
+        const int32_t rectY = static_cast<int32_t>(targetSize) - subSize -
+            static_cast<int32_t>(sliceDistance * index) +
+            (subSize - static_cast<int32_t>(drawHeight)) / 2;
+        for (uint32_t y = 0; y < drawHeight; ++y)
+        {
+            const int32_t canvasY = rectY + static_cast<int32_t>(y);
+            if (canvasY < 0 || canvasY >= static_cast<int32_t>(targetSize))
+                continue;
+            for (uint32_t x = 0; x < drawWidth; ++x)
+            {
+                const int32_t canvasX = rectX + static_cast<int32_t>(x);
+                if (canvasX < 0 || canvasX >= static_cast<int32_t>(targetSize))
+                    continue;
+                const uint8_t* source = resized.pixels.data() +
+                    (static_cast<size_t>(y) * drawWidth + x) * 4u;
+                uint8_t* target = composed.pixels.data() +
+                    (static_cast<size_t>(canvasY) * targetSize +
+                        static_cast<size_t>(canvasX)) * 4u;
+                const float sourceAlpha = static_cast<float>(source[3]) / 255.0f;
+                const float targetAlpha = static_cast<float>(target[3]) / 255.0f;
+                const float outAlpha = sourceAlpha + targetAlpha * (1.0f - sourceAlpha);
+                if (outAlpha <= 0.0f)
+                    continue;
+                for (uint32_t channel = 0; channel < 3u; ++channel)
+                {
+                    const float blended =
+                        (static_cast<float>(source[channel]) * sourceAlpha +
+                            static_cast<float>(target[channel]) * targetAlpha * (1.0f - sourceAlpha)) /
+                        outAlpha;
+                    target[channel] = static_cast<uint8_t>(std::lround(blended));
+                }
+                target[3] = static_cast<uint8_t>(std::lround(outAlpha * 255.0f));
+            }
+        }
+    }
+    return composed;
+}
+
+AssetThumbnailComposedImage ComposeTexture3DSlicePreview(
+    const std::vector<AssetThumbnailLayerImage>& slices,
+    const uint32_t targetSize)
+{
+    AssetThumbnailComposedImage composed;
+    if (slices.empty() || targetSize == 0u)
+        return composed;
+
+    const auto& slice = slices[slices.size() / 2u];
+    if (slice.pixels == nullptr || slice.width == 0u || slice.height == 0u ||
+        slice.rowPitch < slice.width * 4u)
+        return composed;
+
+    const auto sliceSize = ComputeStaticPreviewTextureSize(
+        slice.width, slice.height, targetSize, targetSize);
+    auto resized = ResizeRgba8Bilinear(
+        slice.pixels,
+        slice.width,
+        slice.height,
+        slice.rowPitch,
+        sliceSize.width,
+        sliceSize.height);
+    composed.pixels = std::move(resized.pixels);
+    composed.width = resized.width;
+    composed.height = resized.height;
+    return composed;
+}
+
+AssetThumbnailComposedImage RenderCubemapSpherePreview(
+    const std::vector<AssetThumbnailLayerImage>& facesByLayer,
+    const uint32_t targetSize)
+{
+    AssetThumbnailComposedImage composed;
+    if (facesByLayer.size() < 6u || targetSize == 0u)
+        return composed;
+    for (size_t face = 0; face < 6u; ++face)
+    {
+        const auto& layer = facesByLayer[face];
+        if (layer.pixels == nullptr || layer.width == 0u || layer.height == 0u ||
+            layer.rowPitch < layer.width * 4u)
+        {
+            return composed;
+        }
+    }
+
+    composed.width = targetSize;
+    composed.height = targetSize;
+    composed.pixels.assign(static_cast<size_t>(targetSize) * targetSize * 4u, 0u);
+
+    const float cameraDistance = 5.3f;
+    const float sphereRadius = 1.0f;
+    const float tanHalfFov = std::tan(15.0f * 0.5f * 3.141592653589793f / 180.0f);
+    const auto sampleFace = [](const AssetThumbnailLayerImage& face, float u, float v, uint8_t* out) {
+        const float fx = (std::clamp)(u * 0.5f + 0.5f, 0.0f, 1.0f) *
+            static_cast<float>(face.width - 1u);
+        const float fy = (std::clamp)(v * 0.5f + 0.5f, 0.0f, 1.0f) *
+            static_cast<float>(face.height - 1u);
+        const uint32_t x0 = static_cast<uint32_t>(fx);
+        const uint32_t y0 = static_cast<uint32_t>(fy);
+        const uint32_t x1 = (std::min)(x0 + 1u, face.width - 1u);
+        const uint32_t y1 = (std::min)(y0 + 1u, face.height - 1u);
+        const float tx = fx - static_cast<float>(x0);
+        const float ty = fy - static_cast<float>(y0);
+        for (uint32_t channel = 0; channel < 4u; ++channel)
+        {
+            const auto texel = [&face, channel](uint32_t x, uint32_t y) {
+                return static_cast<float>(face.pixels[
+                    static_cast<size_t>(y) * face.rowPitch + x * 4u + channel]);
+            };
+            const float top = texel(x0, y0) * (1.0f - tx) + texel(x1, y0) * tx;
+            const float bottom = texel(x0, y1) * (1.0f - tx) + texel(x1, y1) * tx;
+            out[channel] = static_cast<uint8_t>(std::lround(top * (1.0f - ty) + bottom * ty));
+        }
+    };
+
+    for (uint32_t y = 0; y < targetSize; ++y)
+    {
+        const float ndcY = 1.0f - 2.0f * (static_cast<float>(y) + 0.5f) /
+            static_cast<float>(targetSize);
+        for (uint32_t x = 0; x < targetSize; ++x)
+        {
+            const float ndcX = 2.0f * (static_cast<float>(x) + 0.5f) /
+                static_cast<float>(targetSize) - 1.0f;
+            float dirX = ndcX * tanHalfFov;
+            float dirY = ndcY * tanHalfFov;
+            float dirZ = 1.0f;
+            const float dirLength = std::sqrt(dirX * dirX + dirY * dirY + dirZ * dirZ);
+            dirX /= dirLength;
+            dirY /= dirLength;
+            dirZ /= dirLength;
+
+            const float originZ = -cameraDistance;
+            const float b = originZ * dirZ;
+            const float discriminant = b * b - (cameraDistance * cameraDistance - sphereRadius * sphereRadius);
+            if (discriminant < 0.0f)
+                continue;
+            const float t = -b - std::sqrt(discriminant);
+            if (t <= 0.0f)
+                continue;
+            float sampleX = dirX * t;
+            float sampleY = dirY * t;
+            float sampleZ = originZ + dirZ * t;
+            const float sampleLength = std::sqrt(sampleX * sampleX + sampleY * sampleY + sampleZ * sampleZ);
+            sampleX /= sampleLength;
+            sampleY /= sampleLength;
+            sampleZ /= sampleLength;
+
+            const float absX = std::abs(sampleX);
+            const float absY = std::abs(sampleY);
+            const float absZ = std::abs(sampleZ);
+            size_t faceIndex = 0;
+            float u = 0.0f;
+            float v = 0.0f;
+            if (absX >= absY && absX >= absZ)
+            {
+                faceIndex = sampleX >= 0.0f ? 0u : 1u;
+                const float sign = sampleX >= 0.0f ? -1.0f : 1.0f;
+                u = sign * sampleZ / absX;
+                v = -sampleY / absX;
+            }
+            else if (absY >= absZ)
+            {
+                faceIndex = sampleY >= 0.0f ? 2u : 3u;
+                const float sign = sampleY >= 0.0f ? 1.0f : -1.0f;
+                u = sampleX / absY;
+                v = sign * sampleZ / absY;
+            }
+            else
+            {
+                faceIndex = sampleZ >= 0.0f ? 4u : 5u;
+                const float sign = sampleZ >= 0.0f ? 1.0f : -1.0f;
+                u = sign * sampleX / absZ;
+                v = -sampleY / absZ;
+            }
+            sampleFace(facesByLayer[faceIndex], u, v,
+                composed.pixels.data() +
+                    (static_cast<size_t>(y) * targetSize + x) * 4u);
+        }
+    }
+    return composed;
 }
 
 }

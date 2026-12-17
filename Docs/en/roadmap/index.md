@@ -22,7 +22,7 @@ Status describes **capability**, not validation scope. An "implemented" capabili
 | Model import | Implemented | glTF / FBX / OBJ producing meshes, materials, textures, and Prefabs | [Models, Meshes, and Textures](../assets/models-textures.md) |
 | Texture mips and compression | Partial | RGBA8/16F and BC1/3/5/7; BC6H, ASTC, and ETC2 are extension points only | Same page |
 | Static mesh LOD | Implemented | Built at import, selected at runtime | [LOD and HLOD](../large-scenes/lod-hlod.md) |
-| HLOD | Partial | Proxy mechanism exists; compatibility range is limited | Same page |
+| HLOD | Implemented | Offline `hlod-proxy:` clustering and simplification exist; runtime suppression and inspectability consume them | Same page |
 | Visibility pipeline | Implemented | Spatial index, comparison modes, sparse handle output | [Visibility and Occlusion](../large-scenes/visibility-occlusion.md) |
 | HZB occlusion | Partial | Conservatively enabled on DX12 by capability; other backends unvalidated | Same page |
 | Resource residency | Partial | Budgets and deduplication exist; streaming world loading does not | [Residency and Budgets](../large-scenes/streaming.md) |
@@ -46,12 +46,12 @@ Status describes **capability**, not validation scope. An "implemented" capabili
 | RenderDoc integration | Implemented | In-app capture, runner, capture analysis | Same page |
 | Test system | Implemented | Behavior tests, performance tests, reflection smoke | [Debugging and Testing](../quality/debugging.md) |
 | Skeletal animation | Partial | Animator, GPU skinning, states, BlendSpace, Workbench, and cooking; advanced character features and full acceptance remain incomplete | [Animation Authoring Workflow](../animation/workflow.md) |
-| Physics | Partial | PhysX static colliders and native scene queries; no dynamic rigid bodies or character controller | [Physics Status and Plans](../physics/roadmap.md) |
-| Audio | Planned | `Audio` artifact type exists; no playback implementation | [Audio and VFX Status and Plans](../audio-vfx/roadmap.md) |
+| Physics | Partial | PhysX static colliders and native scene queries; no dynamic rigid bodies or character controller | [Physics and Interaction Overview](../physics/overview.md) |
+| Audio | Planned | `Audio` artifact type exists; no playback implementation | — |
 | Particles | Partial | CPU/GPU emitters, module stacks, whole-system preview, Sprite/Mesh, and cooking; full features and platform acceptance remain incomplete | [Particle Authoring Workflow](../audio-vfx/particles.md) |
-| Post-processing | Planned | No general post-processing stack | [Audio and VFX Status and Plans](../audio-vfx/roadmap.md) |
+| Post-processing | Planned | No general post-processing stack | — |
 | Video and timeline | Planned | No implementation | Same page |
-| Gameplay AI foundation | Partial | Native state machine and pushdown automaton, not exposed to scripts | [AI and Networking Status and Plans](../ai-networking/roadmap.md) |
+| Gameplay AI foundation | Partial | Native state machine and pushdown automaton, not exposed to scripts | — |
 | Navigation and behavior trees | Planned | No implementation | Same page |
 | Networking | Planned | No transport, sessions, or replication | Same page |
 | Packaging and distribution | Partial | Build Profiles, dependencies, cooking, `.npak`, and desktop Players; installers and automatic updates remain incomplete | [Player Packaging and Distribution](../platform-build/packaging.md) |

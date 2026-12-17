@@ -1,6 +1,6 @@
 #pragma once
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
     inline int& EditorModalSceneInputBlockCount()
     {
@@ -33,6 +33,15 @@ namespace NLS::Editor::Core
             return;
         blocked = p_blocked;
         SetEditorModalSceneInputBlocked("Settings", p_blocked);
+    }
+
+    inline void SetProjectSettingsWindowBlocksSceneInput(const bool p_blocked)
+    {
+        static bool blocked = false;
+        if (blocked == p_blocked)
+            return;
+        blocked = p_blocked;
+        SetEditorModalSceneInputBlocked("ProjectSettings", p_blocked);
     }
 
     inline bool DoesEditorModalBlockSceneInput()

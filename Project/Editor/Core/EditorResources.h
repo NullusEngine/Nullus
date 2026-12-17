@@ -12,14 +12,14 @@
 
 #include "Core/EditorResourceCatalog.h"
 
-namespace NLS::Editor::Icons
+namespace NLS::Editor
 {
 	class IconPainter;
 	class IconRegistry;
 	class IconService;
 }
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 	/**
 	* Handle the creation and storage of editor specific resources
@@ -44,31 +44,31 @@ namespace NLS::Editor::Core
 		* Returns the texture identified by the given string or nullptr on fail
 		* @param p_id
 		*/
-        NLS::Render::Resources::Texture2D* GetTexture(const std::string& p_id);
+        NLS::Render::Texture2D* GetTexture(const std::string& p_id);
 
         // Icon system. The service owns icon textures; GetTexture above delegates
         // editor.icon.* lookups to it for legacy callers.
-        Icons::IconRegistry& GetIconRegistry();
-        Icons::IconService& GetIconService();
-        Icons::IconPainter& GetIconPainter();
+        IconRegistry& GetIconRegistry();
+        IconService& GetIconService();
+        IconPainter& GetIconPainter();
 
 		/**
 		* Returns the helper mesh identified by the given string or nullptr on fail
 		* @param p_id
 		*/
-        NLS::Render::Resources::Mesh* GetMesh(const std::string& p_id);
+        NLS::Render::Mesh* GetMesh(const std::string& p_id);
 
 		/**
 		* Returns the shader identified by the given string or nullptr on fail
 		* @param p_id
 		*/
-        NLS::Render::Resources::Shader* GetShader(const std::string& p_id);
+        NLS::Render::Shader* GetShader(const std::string& p_id);
 
 		/**
 		* Returns an already-loaded shader without trying to load it.
 		* @param p_id
 		*/
-        NLS::Render::Resources::Shader* GetLoadedShader(const std::string& p_id) const;
+        NLS::Render::Shader* GetLoadedShader(const std::string& p_id) const;
 
         /**
          * Loads editor-owned shaders and helper meshes that are needed by the
@@ -77,20 +77,20 @@ namespace NLS::Editor::Core
         void PreloadStartupResources();
 
 	private:
-        NLS::Render::Resources::Mesh* LoadMesh(const std::string& p_id);
-        NLS::Render::Resources::Shader* LoadShader(const std::string& p_id);
+        NLS::Render::Mesh* LoadMesh(const std::string& p_id);
+        NLS::Render::Shader* LoadShader(const std::string& p_id);
         std::optional<std::filesystem::path> ResolveDevelopmentPath(const std::string& p_id) const;
 
 	private:
         EditorResourceCatalog m_catalog;
         std::string m_projectAssetsPath;
-        std::unordered_map<std::string, NLS::Render::Resources::Texture2D*> m_textures;
-        std::unordered_map<std::string, NLS::Render::Resources::Mesh*> m_meshes;
-        std::unordered_map<std::string, NLS::Render::Resources::Shader*> m_shaders;
+        std::unordered_map<std::string, NLS::Render::Texture2D*> m_textures;
+        std::unordered_map<std::string, NLS::Render::Mesh*> m_meshes;
+        std::unordered_map<std::string, NLS::Render::Shader*> m_shaders;
         std::unordered_map<std::string, std::string> m_meshPaths;
         std::unordered_map<std::string, std::string> m_shaderPaths;
-        std::unique_ptr<Icons::IconRegistry> m_iconRegistry;
-        std::unique_ptr<Icons::IconService> m_iconService;
-        std::unique_ptr<Icons::IconPainter> m_iconPainter;
+        std::unique_ptr<IconRegistry> m_iconRegistry;
+        std::unique_ptr<IconService> m_iconService;
+        std::unique_ptr<IconPainter> m_iconPainter;
 	};
 }

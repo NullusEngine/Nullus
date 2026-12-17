@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 // Notifications have no operation identity. Compare their contents after the
 // active import publishes its final metadata and Undo completion. Genuine

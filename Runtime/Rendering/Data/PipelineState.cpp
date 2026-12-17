@@ -6,7 +6,7 @@
 
 #include "Rendering/Data/PipelineState.h"
 
-NLS::Render::Data::PipelineState::PipelineState() :
+NLS::Render::PipelineState::PipelineState() :
     colorWriting{true, true, true, true},
     blending(false),
     depthWriting(true),
@@ -18,16 +18,16 @@ NLS::Render::Data::PipelineState::PipelineState() :
     scissorTest(false),
     stencilTest(false),
     multisample(true),
-    rasterizationMode(Settings::ERasterizationMode::FILL),
-    stencilFuncOp(Settings::EComparaisonAlgorithm::ALWAYS),
+    rasterizationMode(ERasterizationMode::FILL),
+    stencilFuncOp(EComparaisonAlgorithm::ALWAYS),
     stencilFuncRef(0x00),
     stencilFuncMask(0xFF),
     stencilWriteMask(0xFF),
-    stencilOpFail(Settings::EOperation::KEEP),
-    depthOpFail(Settings::EOperation::KEEP),
-    bothOpFail(Settings::EOperation::KEEP),
-    depthFunc(Settings::EComparaisonAlgorithm::LESS),
-    cullFace(Settings::ECullFace::BACK),
+    stencilOpFail(EOperation::KEEP),
+    depthOpFail(EOperation::KEEP),
+    bothOpFail(EOperation::KEEP),
+    depthFunc(EComparaisonAlgorithm::LESS),
+    cullFace(ECullFace::BACK),
     lineWidthPow2(0x00)
 {
 }

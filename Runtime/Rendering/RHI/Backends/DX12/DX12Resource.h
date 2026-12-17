@@ -23,12 +23,12 @@ struct ID3D12Resource;
 #undef CreateSemaphore
 #endif
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 	class UploadBackend;
 }
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
 #if defined(_WIN32)
 		NLS_RENDER_API bool BeginDX12InitialBufferUploadBatch(
@@ -58,31 +58,31 @@ namespace NLS::Render::Backend
 	struct DX12InitialUploadCommandObjects;
 #endif
 
-	class NativeDX12Buffer final : public NLS::Render::RHI::RHIBuffer
+	class NativeDX12Buffer final : public NLS::Render::RHIBuffer
 	{
 	public:
 		NativeDX12Buffer(
 			ID3D12Device* device,
 			ID3D12CommandQueue* graphicsQueue,
 			DX12InitialUploadCommandObjects* initialUploadCommandObjects,
-			const NLS::Render::RHI::RHIBufferDesc& desc,
-			const NLS::Render::RHI::RHIBufferUploadDesc& uploadDesc);
+			const NLS::Render::RHIBufferDesc& desc,
+			const NLS::Render::RHIBufferUploadDesc& uploadDesc);
 		~NativeDX12Buffer() override;
 
 		std::string_view GetDebugName() const override;
-		const NLS::Render::RHI::RHIBufferDesc& GetDesc() const override;
-		NLS::Render::RHI::ResourceState GetState() const override;
-		void SetState(NLS::Render::RHI::ResourceState state);
+		const NLS::Render::RHIBufferDesc& GetDesc() const override;
+		NLS::Render::ResourceState GetState() const override;
+		void SetState(NLS::Render::ResourceState state);
 		uint64_t GetGPUAddress() const override;
-		NLS::Render::RHI::RHIUpdateResult UpdateData(
-			const NLS::Render::RHI::RHIBufferUploadDesc& uploadDesc) override;
-		NLS::Render::RHI::NativeHandle GetNativeBufferHandle() override;
+		NLS::Render::RHIUpdateResult UpdateData(
+			const NLS::Render::RHIBufferUploadDesc& uploadDesc) override;
+		NLS::Render::NativeHandle GetNativeBufferHandle() override;
 
 	private:
 		ID3D12Device* m_device = nullptr;
 		ID3D12CommandQueue* m_graphicsQueue = nullptr;
-		NLS::Render::RHI::RHIBufferDesc m_desc{};
-		NLS::Render::RHI::ResourceState m_state = NLS::Render::RHI::ResourceState::Unknown;
+		NLS::Render::RHIBufferDesc m_desc{};
+		NLS::Render::ResourceState m_state = NLS::Render::ResourceState::Unknown;
 		bool m_valid = false;
 #if defined(_WIN32)
 			Microsoft::WRL::ComPtr<ID3D12Resource> m_resource;
@@ -91,54 +91,54 @@ namespace NLS::Render::Backend
 #endif
 	};
 
-	class NativeDX12Texture final : public NLS::Render::RHI::RHITexture
+	class NativeDX12Texture final : public NLS::Render::RHITexture
 	{
 	public:
 		NativeDX12Texture(
 			ID3D12Device* device,
-			const NLS::Render::RHI::RHITextureDesc& desc,
-			const NLS::Render::RHI::RHITextureUploadDesc& uploadDesc);
+			const NLS::Render::RHITextureDesc& desc,
+			const NLS::Render::RHITextureUploadDesc& uploadDesc);
 		~NativeDX12Texture() override;
 
 		std::string_view GetDebugName() const override;
-		const NLS::Render::RHI::RHITextureDesc& GetDesc() const override;
-		NLS::Render::RHI::ResourceState GetState() const override;
-		void SetState(NLS::Render::RHI::ResourceState state);
+		const NLS::Render::RHITextureDesc& GetDesc() const override;
+		NLS::Render::ResourceState GetState() const override;
+		void SetState(NLS::Render::ResourceState state);
 		bool HasPartialStateDirty() const;
 		void MarkPartialStateDirty();
-		NLS::Render::RHI::NativeHandle GetNativeImageHandle() override;
+		NLS::Render::NativeHandle GetNativeImageHandle() override;
 #if defined(_WIN32)
 		ID3D12Resource* GetResource() const;
-		static DXGI_FORMAT ToDxgiFormat(NLS::Render::RHI::TextureFormat format);
+		static DXGI_FORMAT ToDxgiFormat(NLS::Render::TextureFormat format);
 #endif
 
 	private:
 		ID3D12Device* m_device = nullptr;
-		NLS::Render::RHI::RHITextureDesc m_desc{};
-		NLS::Render::RHI::ResourceState m_state = NLS::Render::RHI::ResourceState::Unknown;
+		NLS::Render::RHITextureDesc m_desc{};
+		NLS::Render::ResourceState m_state = NLS::Render::ResourceState::Unknown;
 		bool m_partialStateDirty = false;
 #if defined(_WIN32)
 		Microsoft::WRL::ComPtr<ID3D12Resource> m_resource;
 #endif
 	};
 
-	class NativeDX12TextureView final : public NLS::Render::RHI::RHITextureView
+	class NativeDX12TextureView final : public NLS::Render::RHITextureView
 	{
 	public:
 		NativeDX12TextureView(
 			ID3D12Device* device,
-			const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
-			const NLS::Render::RHI::RHITextureViewDesc& desc);
+			const std::shared_ptr<NLS::Render::RHITexture>& texture,
+			const NLS::Render::RHITextureViewDesc& desc);
 		~NativeDX12TextureView() override;
 
 		std::string_view GetDebugName() const override;
-		const NLS::Render::RHI::RHITextureViewDesc& GetDesc() const override;
-		const std::shared_ptr<NLS::Render::RHI::RHITexture>& GetTexture() const override;
-		NLS::Render::RHI::NativeHandle GetNativeRenderTargetView() override;
-		NLS::Render::RHI::NativeHandle GetNativeDepthStencilView() override;
-		NLS::Render::RHI::NativeHandle GetNativeDepthStencilView(
-			NLS::Render::RHI::RHIDepthStencilViewAccess access) override;
-		NLS::Render::RHI::NativeHandle GetNativeShaderResourceView() override;
+		const NLS::Render::RHITextureViewDesc& GetDesc() const override;
+		const std::shared_ptr<NLS::Render::RHITexture>& GetTexture() const override;
+		NLS::Render::NativeHandle GetNativeRenderTargetView() override;
+		NLS::Render::NativeHandle GetNativeDepthStencilView() override;
+		NLS::Render::NativeHandle GetNativeDepthStencilView(
+			NLS::Render::RHIDepthStencilViewAccess access) override;
+		NLS::Render::NativeHandle GetNativeShaderResourceView() override;
 #if defined(_WIN32)
 		D3D12_GPU_DESCRIPTOR_HANDLE GetGPUDescriptorHandle() const;
 		ID3D12Resource* GetResource() const;
@@ -146,8 +146,8 @@ namespace NLS::Render::Backend
 
 	private:
 		ID3D12Device* m_device = nullptr;
-		std::shared_ptr<NLS::Render::RHI::RHITexture> m_texture;
-		NLS::Render::RHI::RHITextureViewDesc m_desc{};
+		std::shared_ptr<NLS::Render::RHITexture> m_texture;
+		NLS::Render::RHITextureViewDesc m_desc{};
 #if defined(_WIN32)
 		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_srvHeap;
 		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_rtvHeap;
@@ -162,31 +162,31 @@ namespace NLS::Render::Backend
 #endif
 	};
 
-	class NativeDX12Sampler final : public NLS::Render::RHI::RHISampler
+	class NativeDX12Sampler final : public NLS::Render::RHISampler
 	{
 	public:
-		NativeDX12Sampler(ID3D12Device* device, const NLS::Render::RHI::SamplerDesc& desc, const std::string& debugName);
+		NativeDX12Sampler(ID3D12Device* device, const NLS::Render::SamplerDesc& desc, const std::string& debugName);
 
 		std::string_view GetDebugName() const override;
-		const NLS::Render::RHI::SamplerDesc& GetDesc() const override;
-		NLS::Render::RHI::NativeHandle GetNativeSamplerHandle() override;
+		const NLS::Render::SamplerDesc& GetDesc() const override;
+		NLS::Render::NativeHandle GetNativeSamplerHandle() override;
 
 	private:
-		NLS::Render::RHI::SamplerDesc m_desc{};
+		NLS::Render::SamplerDesc m_desc{};
 		std::string m_debugName;
 	};
 
-	NLS_RENDER_API std::shared_ptr<NLS::Render::RHI::RHITexture> CreateNativeDX12Texture(
+	NLS_RENDER_API std::shared_ptr<NLS::Render::RHITexture> CreateNativeDX12Texture(
 		ID3D12Device* device,
 		ID3D12CommandQueue* graphicsQueue,
 		DX12InitialUploadCommandObjects* initialUploadCommandObjects,
-		const NLS::Render::RHI::RHITextureDesc& desc,
-		const NLS::Render::RHI::RHITextureUploadDesc& uploadDesc);
-	NLS_RENDER_API NLS::Render::RHI::RHIUpdateResult UpdateNativeDX12Texture(
+		const NLS::Render::RHITextureDesc& desc,
+		const NLS::Render::RHITextureUploadDesc& uploadDesc);
+	NLS_RENDER_API NLS::Render::RHIUpdateResult UpdateNativeDX12Texture(
 		ID3D12Device* device,
 		ID3D12CommandQueue* graphicsQueue,
 		DX12InitialUploadCommandObjects* initialUploadCommandObjects,
-		const NLS::Render::RHI::RHITextureUpdateDesc& desc);
-	NLS_RENDER_API std::shared_ptr<NLS::Render::RHI::UploadBackend> CreateDX12UploadBackend(
+		const NLS::Render::RHITextureUpdateDesc& desc);
+	NLS_RENDER_API std::shared_ptr<NLS::Render::UploadBackend> CreateDX12UploadBackend(
 		ID3D12Device* device);
 }

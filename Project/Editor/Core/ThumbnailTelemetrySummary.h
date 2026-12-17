@@ -7,12 +7,12 @@
 
 #include "Assets/ArtifactLoadTelemetry.h"
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
 struct AssetBrowserThumbnailDrawOutcomeTelemetrySnapshot;
 }
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 struct ResidentPrefabPreviewTelemetrySnapshot
 {
@@ -49,8 +49,8 @@ struct ResidentPrefabPreviewTelemetrySnapshot
 
 // Formats immutable telemetry inputs without reading editor-global state.
 std::string BuildThumbnailTelemetrySummaryReport(
-    const std::vector<NLS::Core::Assets::ArtifactLoadTelemetryRecord>& records,
-    const NLS::Editor::Panels::AssetBrowserThumbnailDrawOutcomeTelemetrySnapshot& drawOutcomes,
+    const std::vector<NLS::Core::ArtifactLoadTelemetryRecord>& records,
+    const NLS::Editor::AssetBrowserThumbnailDrawOutcomeTelemetrySnapshot& drawOutcomes,
     bool telemetryEnabled,
     std::string_view runConfiguration = {},
     const ResidentPrefabPreviewTelemetrySnapshot& resident = {});

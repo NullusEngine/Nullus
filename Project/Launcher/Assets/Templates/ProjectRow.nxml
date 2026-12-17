@@ -1,0 +1,32 @@
+<?visual-tree-asset version="1"?>
+<NXML xmlns:ui="nullus:ui">
+  <style src="../Launcher.nss" />
+  <ui:VisualElement name="project-row" class="project-row">
+    <ui:VisualElement name="project-row-name-cell" class="project-row-name-cell">
+      <ui:VisualElement name="project-row-icon-tile" class="project-row-icon-tile">
+        <ui:Image name="project-row-icon" class="project-row-icon" />
+      </ui:VisualElement>
+      <ui:VisualElement class="project-row-details">
+        <ui:Label name="project-row-name" class="project-row-name" binding-path="project.name" />
+        <ui:Label name="project-row-status" class="project-row-status" binding-path="project.status" />
+      </ui:VisualElement>
+    </ui:VisualElement>
+    <ui:VisualElement name="project-row-editor-cell" class="project-row-editor-cell">
+      <ui:Button name="project-row-star" class="project-row-favorite">
+        <ui:Image name="project-row-star-icon" class="hub-button-icon" />
+      </ui:Button>
+      <ui:Label name="project-row-editor" class="project-row-editor" binding-path="project.editor" />
+    </ui:VisualElement>
+    <ui:VisualElement name="project-row-modified-cell" class="project-row-modified-cell">
+      <ui:Label name="project-row-modified" class="project-row-modified" binding-path="project.modified" />
+    </ui:VisualElement>
+    <ui:VisualElement name="project-row-path-actions" class="project-row-path-actions">
+      <ui:VisualElement name="project-row-path-cell" class="project-row-path-cell">
+        <ui:Label name="project-row-path" class="project-row-path" binding-path="project.path" />
+      </ui:VisualElement>
+      <ui:Button name="project-row-more" class="project-row-more">
+        <ui:Image name="project-row-more-icon" class="hub-button-icon" />
+      </ui:Button>
+    </ui:VisualElement>
+  </ui:VisualElement>
+</NXML>

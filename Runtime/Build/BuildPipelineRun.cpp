@@ -1,4 +1,7 @@
 #include "BuildPipeline.h"
+#include "Core/Filesystem/FileSystem.h"
+
+#include "Filesystem/FileSystemQuery.h"
 
 #include "BuildDependencyCollector.h"
 #include "BuildFileUtils.h"
@@ -9,6 +12,7 @@
 #include "ManagedScriptBuildService.h"
 #include "PackageInspection.h"
 #include "PluginBuildInputs.h"
+#include "PluginBuildProcessorAdapter.h"
 #include "Core/Assets/ContentHash.h"
 #include "Core/Assets/ArtifactManifest.h"
 #include "Version.h"
@@ -89,15 +93,12 @@ std::string DescribeArtifactPlatformTags(
     return result;
 }
 
-// Engine shaders are addressed through the virtual Assets/Engine tree but
-// physically live beside the executable. Mirror them into a small synthetic
-// project before the project bake so the shared ShaderLab cooker can publish
-// artifacts with stable identities and correct virtual source paths.
-std::filesystem::path PrepareEngineShaderCookRoot(const NLS::Cook::CookOptions& options)
+std::filesystem::path ResolveBuildEngineAssets(const PlayerTemplateInfo& player)
 {
-    const auto resourceRoots = NLS::Platform::Process::ResolveInstallResourceRoots();
-    std::vector<std::filesystem::path> engineRoots;
-    engineRoots.push_back(resourceRoots.engineAssetsRoot);
+    const auto resourceRoots = NLS::Platform::ResolveInstallResourceRoots();
+    std::vector<std::filesystem::path> engineRoots {
+        player.directory / "Assets" / "Engine",
+        resourceRoots.engineAssetsRoot};
     for (auto probe = resourceRoots.installRoot; !probe.empty(); probe = probe.parent_path())
     {
         engineRoots.push_back(probe / "App" / "Assets" / "Engine");
@@ -106,24 +107,29 @@ std::filesystem::path PrepareEngineShaderCookRoot(const NLS::Cook::CookOptions& 
             break;
     }
 
-    std::filesystem::path engineRoot;
     std::error_code error;
     for (const auto& candidate : engineRoots)
     {
-        if (std::filesystem::is_directory(candidate / "Shaders", error))
-        {
-            engineRoot = candidate;
-            break;
-        }
+        if (NLS::Core::FilesystemQuery::IsDirectory(candidate / "Shaders").value)
+            return candidate;
     }
+    return {};
+}
+
+// Mirror ShaderLab sources under their virtual Assets/Engine names for the shared cooker.
+std::filesystem::path PrepareEngineShaderCookRoot(const NLS::Cook::CookOptions& options)
+{
+    const auto& engineRoot = options.engineAssetsRoot;
     if (engineRoot.empty())
         return {};
 
+    std::error_code error;
     const auto shaderRoot = engineRoot / "Shaders";
     const auto cookRoot = options.projectRoot / "Library" / "EngineCook";
     const auto syntheticAssets = cookRoot / "Assets";
-    std::filesystem::remove_all(cookRoot, error);
-    std::filesystem::create_directories(syntheticAssets, error);
+    // Both results are overwritten before anything reads them (the iterator below resets `error`).
+    (void)NLS::Core::GetFileSystem().Delete(cookRoot.string(), /*recurse=*/true);
+    (void)NLS::Core::GetFileSystem().CreatePath(syntheticAssets.string(), nullptr);
 
     size_t shaderCount = 0u;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(shaderRoot, error))
@@ -137,12 +143,12 @@ std::filesystem::path PrepareEngineShaderCookRoot(const NLS::Cook::CookOptions& 
         if (error || relative.empty() || relative.generic_string().rfind("..", 0u) == 0u)
             continue;
         const auto destination = syntheticAssets / "Engine" / relative;
-        std::filesystem::create_directories(destination.parent_path(), error);
-        if (!std::filesystem::copy_file(
-                entry.path(),
-                destination,
-                std::filesystem::copy_options::overwrite_existing,
-                error))
+        // Overwritten by the copy below before anything reads it.
+        (void)NLS::Core::GetFileSystem().CreatePath(destination.parent_path().string(), nullptr);
+        if (!NLS::Core::GetFileSystem().Copy(
+                entry.path().string(),
+                destination.string(),
+                NLS::Core::CopyOverwritePolicy::kOverwrite))
         {
             continue;
         }
@@ -152,8 +158,8 @@ std::filesystem::path PrepareEngineShaderCookRoot(const NLS::Cook::CookOptions& 
         meta << "GUID=" << NLS::Cook::MakeEngineAssetGuid(virtualPath).ToString() << "\n"
              << "ASSET_TYPE=shader\n"
              << "IMPORTER_ID=shader\n"
-             << "IMPORTER_VERSION=" << NLS::Core::Assets::GetCurrentImporterVersion(
-                    NLS::Core::Assets::AssetType::Shader) << "\n";
+             << "IMPORTER_VERSION=" << NLS::Core::GetCurrentImporterVersion(
+                    NLS::Core::AssetType::Shader) << "\n";
         if (meta)
             ++shaderCount;
     }
@@ -190,7 +196,7 @@ std::filesystem::path BundledDotnetRoot(const BuildTarget& target)
     }
     const char* architecture = target.architecture == Architecture::Arm64 ? "arm64" : "x64";
 
-    const auto roots = NLS::Platform::Process::ResolveInstallResourceRoots();
+    const auto roots = NLS::Platform::ResolveInstallResourceRoots();
     std::vector<std::filesystem::path> installRoots;
     installRoots.push_back(roots.installRoot);
     for (auto probe = roots.installRoot; !probe.empty(); probe = probe.parent_path())
@@ -202,9 +208,9 @@ std::filesystem::path BundledDotnetRoot(const BuildTarget& target)
     for (const auto& installRoot : installRoots)
     {
         const auto candidate = installRoot / "Tools" / "Dotnet" / os / architecture;
-        std::error_code error;
-        if (std::filesystem::is_regular_file(candidate / "dotnet.exe", error) ||
-            std::filesystem::is_regular_file(candidate / "dotnet", error))
+        // `||` order is the preference order: dotnet.exe is probed before the bare name.
+        if (NLS::Core::FilesystemQuery::IsRegularFile(candidate / "dotnet.exe").value ||
+            NLS::Core::FilesystemQuery::IsRegularFile(candidate / "dotnet").value)
         {
             return candidate;
         }
@@ -224,13 +230,15 @@ bool StageBundledDotnetRuntime(
     const auto dotnetHost = destination / expectedHost;
     const auto dotnetFramework = destination / "shared";
     const auto dotnetHostFxr = destination / "host";
-    if (std::filesystem::is_regular_file(dotnetHost, fileError) &&
-        std::filesystem::is_directory(dotnetFramework, fileError) &&
-        std::filesystem::is_directory(dotnetHostFxr, fileError))
+    // All three must hold before the host layout is accepted; the && order is unchanged so
+    // short-circuiting behaves as before.
+    if (NLS::Core::FilesystemQuery::IsRegularFile(dotnetHost).value &&
+        NLS::Core::FilesystemQuery::IsDirectory(dotnetFramework).value &&
+        NLS::Core::FilesystemQuery::IsDirectory(dotnetHostFxr).value)
     {
         return true;
     }
-    std::filesystem::remove_all(destination, fileError);
+    (void)NLS::Core::GetFileSystem().Delete(destination.string(), /*recurse=*/true);
 
     const auto source = BundledDotnetRoot(context.profile.target);
     if (source.empty())
@@ -242,8 +250,9 @@ bool StageBundledDotnetRuntime(
     }
 
     std::error_code errorCode;
-    std::filesystem::create_directories(destination, errorCode);
-    if (errorCode)
+std::string directoryDiagnostics;
+    if (!NLS::Core::GetFileSystem().CreatePath(destination.string(), &directoryDiagnostics))
+
     {
         if (error != nullptr)
             *error = "cannot create the player .NET runtime directory: " + errorCode.message();
@@ -254,10 +263,10 @@ bool StageBundledDotnetRuntime(
     {
         const auto from = source / relative;
         const auto to = destination / relative;
-        if (!std::filesystem::exists(from, errorCode))
+        // An absent source is already "done"; `errorCode` stays, the copy below takes it.
+        if (!NLS::Core::FilesystemQuery::Exists(from).value)
             return true;
-        std::filesystem::create_directories(to.parent_path(), errorCode);
-        if (errorCode)
+        if (!NLS::Core::GetFileSystem().CreatePath(to.parent_path().string(), nullptr))
             return false;
         std::filesystem::copy(
             from,
@@ -269,21 +278,21 @@ bool StageBundledDotnetRuntime(
         return !errorCode;
     };
 
-    const bool hostCopied = std::filesystem::is_regular_file(source / "dotnet.exe", errorCode)
+    // A mid-expression use inside a ternary, so .value is the right form: there is no diagnostic to
+    // enrich and the false branch is the intended fallback.
+    const bool hostCopied = NLS::Core::FilesystemQuery::IsRegularFile(source / "dotnet.exe").value
         ? copyEntry("dotnet.exe")
         : copyEntry("dotnet");
     if (!hostCopied)
     {
-        std::error_code cleanupError;
-        std::filesystem::remove_all(destination, cleanupError);
+        (void)NLS::Core::GetFileSystem().Delete(destination.string(), /*recurse=*/true);
         if (error != nullptr)
             *error = "cannot copy the bundled .NET host: " + errorCode.message();
         return false;
     }
     if (!copyEntry("host") || !copyEntry("shared/Microsoft.NETCore.App"))
     {
-        std::error_code cleanupError;
-        std::filesystem::remove_all(destination, cleanupError);
+        (void)NLS::Core::GetFileSystem().Delete(destination.string(), /*recurse=*/true);
         if (error != nullptr)
             *error = "cannot copy the bundled .NET runtime: " + errorCode.message();
         return false;
@@ -291,7 +300,9 @@ bool StageBundledDotnetRuntime(
 
     std::error_code permissionError;
     std::filesystem::permissions(
-        destination / (std::filesystem::is_regular_file(source / "dotnet.exe", errorCode)
+        // The probe repeats deliberately rather than being cached: the copy between the two calls may
+        // have changed which host file exists, so reusing the earlier answer would change behaviour.
+        destination / (NLS::Core::FilesystemQuery::IsRegularFile(source / "dotnet.exe").value
             ? "dotnet.exe"
             : "dotnet"),
         std::filesystem::perms::owner_exec |
@@ -316,8 +327,9 @@ bool StageProjectManagedScripts(
 {
     const auto scripts = context.stagingRoot / "Scripts";
     std::error_code errorCode;
-    std::filesystem::create_directories(scripts, errorCode);
-    if (errorCode)
+std::string directoryDiagnostics2;
+    if (!NLS::Core::GetFileSystem().CreatePath(scripts.string(), &directoryDiagnostics2))
+
     {
         if (error != nullptr)
             *error = "cannot create the player Scripts directory: " + errorCode.message();
@@ -326,7 +338,7 @@ bool StageProjectManagedScripts(
 
     const auto copy = [&](const std::filesystem::path& source, const std::filesystem::path& destination)
     {
-        if (source.empty() || !std::filesystem::is_regular_file(source, errorCode))
+        if (source.empty() || !NLS::Core::FilesystemQuery::IsRegularFile(source).value)
             return true;
         std::filesystem::copy_file(
             source,
@@ -412,6 +424,7 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
         }
     }
 
+    std::optional<PlayerTemplateInfo> player;
     if (platform != nullptr)
     {
         PhaseScope phase(report, "validate-inputs", context);
@@ -430,19 +443,40 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
             outcome.error = "cancelled";
             platform = nullptr;
         }
+        else
+        {
+            player = platform->ResolvePlayerTemplate(context, report, &outcome.error);
+            if (player)
+            {
+                report.playerTemplatePath = player->directory.string();
+                context.engineAssetsPath = ResolveBuildEngineAssets(*player);
+            }
+            else
+            {
+                report.AddDiagnostic(DiagnosticSeverity::Error, "build-player-template",
+                    "The prebuilt player could not be resolved.", outcome.error);
+                platform = nullptr;
+            }
+        }
     }
 
-    std::optional<PlayerTemplateInfo> player;
     std::optional<ManagedScriptBuildResult> projectManaged;
     DependencyCollectionResult collection;
     std::vector<std::string> contentPackages;
     std::filesystem::path symbolsDirectory;
     std::unique_ptr<PluginBuildInputs> pluginInputs;
+    PluginBuildProcessorAdapter processors;
     if (platform != nullptr)
     {
         try { pluginInputs = std::make_unique<PluginBuildInputs>(context.projectRoot,
             context.profile.target.platform == PlatformFamily::Windows ? "Windows" : context.profile.target.platform == PlatformFamily::MacOS ? "macOS" : "Linux"); }
         catch (const std::exception& error) { report.AddDiagnostic(DiagnosticSeverity::Error,"build-plugin-inputs",error.what()); outcome.error = error.what(); platform = nullptr; }
+    }
+
+    if (platform!=nullptr && pluginInputs)
+    {
+        try { processors.Run("pre-freeze",context,*pluginInputs,report); context.pluginProcessorFingerprint=processors.Fingerprint(); }
+        catch (const std::exception& error) { outcome.error=error.what(); report.AddDiagnostic(DiagnosticSeverity::Error,"build-plugin-processor",outcome.error); platform=nullptr; }
     }
 
     if (platform != nullptr && request.bakeAssets)
@@ -454,6 +488,7 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
         NLS::Cook::CookOptions cookOptions;
         cookOptions.projectRoot = context.projectRoot;
         cookOptions.assetsRoot = context.projectAssetsPath;
+        cookOptions.engineAssetsRoot = context.engineAssetsPath;
         cookOptions.artifactDatabasePath = context.artifactDatabasePath;
         cookOptions.artifactRoot = context.libraryPath / "Artifacts";
         cookOptions.stagingRoot = context.libraryPath / "ArtifactStaging" / "Cook";
@@ -482,7 +517,7 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
             auto engineOptions = cookOptions;
             engineOptions.projectRoot = engineCookRoot;
             engineOptions.assetsRoot = engineCookRoot / "Assets";
-            const auto engineSummary = NLS::Cook::AssetCooker::CookProject(engineOptions);
+            const auto engineSummary = NLS::Cook::AssetCompiler::CookProject(engineOptions);
             AppendCookDiagnostics(engineSummary, report);
             report.cachedStages.push_back(
                 "cook:engine-shaders,cooked=" + std::to_string(engineSummary.cooked) +
@@ -497,10 +532,10 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
         if (pluginInputs && !pluginInputs->CookRoot().empty())
         {
             auto pluginOptions = cookOptions; pluginOptions.projectRoot = pluginInputs->CookRoot(); pluginOptions.assetsRoot = pluginOptions.projectRoot / "Assets";
-            const auto pluginSummary = NLS::Cook::AssetCooker::CookProject(pluginOptions); AppendCookDiagnostics(pluginSummary,report);
+            const auto pluginSummary = NLS::Cook::AssetCompiler::CookProject(pluginOptions); AppendCookDiagnostics(pluginSummary,report);
             if (!pluginSummary.Succeeded()) { outcome.error = "plugin content cooking failed"; platform = nullptr; }
         }
-        const auto cookSummary = NLS::Cook::AssetCooker::CookProject(cookOptions);
+        const auto cookSummary = NLS::Cook::AssetCompiler::CookProject(cookOptions);
         AppendCookDiagnostics(cookSummary, report);
         report.cachedStages.push_back(
             "cook:cooked=" + std::to_string(cookSummary.cooked) +
@@ -520,10 +555,10 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
         if (pluginInputs)
         {
             const auto frozen = report.inputHash + pluginInputs->Fingerprint();
-            report.inputHash = Core::Assets::ToHexString(Core::Assets::ComputeSha256(reinterpret_cast<const uint8_t*>(frozen.data()),frozen.size()));
+            report.inputHash = Core::ToHexString(Core::ComputeSha256(reinterpret_cast<const uint8_t*>(frozen.data()),frozen.size()));
         }
-        const auto assetsListingBefore = Detail::HashDirectoryListing(context.projectAssetsPath, true);
-        const auto databaseListingBefore = Detail::HashDirectoryListing(context.artifactDatabasePath, true, "lock.mdb");
+        const auto assetsListingBefore = HashDirectoryListing(context.projectAssetsPath, true);
+        const auto databaseListingBefore = HashDirectoryListing(context.artifactDatabasePath, true, "lock.mdb");
 
         {
             PhaseScope phase(report, "collect-dependencies", context);
@@ -543,15 +578,10 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
             else
             {
                 if (pluginInputs) collection.rawFiles.insert(collection.rawFiles.end(),pluginInputs->RawFiles().begin(),pluginInputs->RawFiles().end());
-                for (const auto& artifact : collection.artifacts)
+                if (pluginInputs && !pluginInputs->ValidateArtifacts(collection,context.artifactDatabasePath,context.profile.target.artifactPlatform,&outcome.error))
                 {
-                    BuildIncludedAsset included;
-                    included.reference = artifact.reference;
-                    included.artifactPath = artifact.artifactPath;
-                    included.package = artifact.package;
-                    included.reason = artifact.reason;
-                    included.size = artifact.size;
-                    report.includedAssets.push_back(std::move(included));
+                    report.AddDiagnostic(DiagnosticSeverity::Error, "build-plugin-artifact", outcome.error);
+                    platform = nullptr;
                 }
                 for (const auto& raw : collection.rawFiles)
                 {
@@ -570,8 +600,8 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
         // package would mix asset versions.
         if (platform != nullptr)
         {
-            const auto assetsListingAfter = Detail::HashDirectoryListing(context.projectAssetsPath, true);
-            const auto databaseListingAfter = Detail::HashDirectoryListing(context.artifactDatabasePath, true, "lock.mdb");
+            const auto assetsListingAfter = HashDirectoryListing(context.projectAssetsPath, true);
+            const auto databaseListingAfter = HashDirectoryListing(context.artifactDatabasePath, true, "lock.mdb");
             if (assetsListingAfter != assetsListingBefore || databaseListingAfter != databaseListingBefore || (pluginInputs && !pluginInputs->IsCurrent()))
             {
                 report.AddDiagnostic(
@@ -587,16 +617,27 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
 
     if (platform != nullptr)
     {
-        // 3. Bake: phase 1 consumes artifacts already cooked for the target
-        // platform. Re-labelling editor artifacts is explicitly rejected here.
         PhaseScope phase(report, "bake-content", context);
         report.cachedStages.push_back("bake:platform-tags=" + DescribeArtifactPlatformTags(collection));
-        report.AddDiagnostic(
-            DiagnosticSeverity::Info,
-            "build-bake-platform-validated",
-            "All collected artifacts were cooked for target platform '" +
-                context.profile.target.artifactPlatform + "'.",
-            context.profile.target.shaderTarget);
+        if (!BuildDependencyCollector::SerializeForPlayer(collection, context.libraryPath / "PlayerData", outcome.error))
+        {
+            report.AddDiagnostic(DiagnosticSeverity::Error, "build-player-serialization", outcome.error, context.profile.id);
+            platform = nullptr;
+        }
+        else
+        {
+            for (const auto& artifact : collection.artifacts)
+            {
+                BuildIncludedAsset included;
+                included.reference = artifact.reference;
+                included.artifactPath = artifact.artifactPath;
+                included.package = artifact.package;
+                included.reason = artifact.reason;
+                included.size = artifact.size;
+                report.includedAssets.push_back(std::move(included));
+            }
+            report.AddDiagnostic(DiagnosticSeverity::Info, "build-bake-platform-validated", "Serialized " + std::to_string(collection.manifest.entries.size()) + " objects for " + collection.manifest.targetPlatform + ".", context.profile.target.shaderTarget);
+        }
     }
 
     if (platform != nullptr)
@@ -643,88 +684,75 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
     {
         // 5. Prepare the program and script payloads.
         PhaseScope phase(report, "prepare-programs", context);
-        std::string playerError;
-        player = platform->ResolvePlayerTemplate(context, report, &playerError);
-        if (!player.has_value())
+        if (!player->engineVersion.empty() && player->engineVersion != context.product.engineVersion)
+        {
+            report.AddDiagnostic(
+                DiagnosticSeverity::Warning,
+                "build-player-version",
+                "The player template was built for engine '" + player->engineVersion +
+                    "' while the tool is '" + context.product.engineVersion + "'.",
+                player->directory.string());
+        }
+        if (!player->targetId.empty() && player->targetId != report.targetId &&
+            context.profile.customNativeModules.empty())
         {
             report.AddDiagnostic(
                 DiagnosticSeverity::Error,
-                "build-player-template",
-                "The prebuilt player could not be resolved.",
-                playerError);
-            outcome.error = playerError;
+                "build-player-target-mismatch",
+                "The prebuilt player targets '" + player->targetId +
+                    "' but the profile targets '" + report.targetId + "'.",
+                player->directory.string());
+            outcome.error = "player template target mismatch";
             platform = nullptr;
         }
-        else
-        {
-            report.playerTemplatePath = player->directory.string();
-            if (!player->engineVersion.empty() && player->engineVersion != context.product.engineVersion)
-            {
-                report.AddDiagnostic(
-                    DiagnosticSeverity::Warning,
-                    "build-player-version",
-                    "The player template was built for engine '" + player->engineVersion +
-                        "' while the tool is '" + context.product.engineVersion + "'.",
-                    player->directory.string());
-            }
-            if (!player->targetId.empty() && player->targetId != report.targetId &&
-                context.profile.customNativeModules.empty())
-            {
-                report.AddDiagnostic(
-                    DiagnosticSeverity::Error,
-                    "build-player-target-mismatch",
-                    "The prebuilt player targets '" + player->targetId +
-                        "' but the profile targets '" + report.targetId + "'.",
-                    player->directory.string());
-                outcome.error = "player template target mismatch";
-                platform = nullptr;
-            }
 
-            // A selected C# host needs its runtime for project scripts and for
-            // managed assemblies inherited from the prebuilt player template.
-            const bool requestsCSharp = std::find(
-                context.profile.target.scriptBackends.begin(),
-                context.profile.target.scriptBackends.end(),
-                ScriptBackend::CSharp) != context.profile.target.scriptBackends.end();
-            if (requestsCSharp && platform != nullptr)
+        // A selected C# host needs its runtime for project scripts and for
+        // managed assemblies inherited from the prebuilt player template.
+        const bool requestsCSharp = std::find(
+            context.profile.target.scriptBackends.begin(),
+            context.profile.target.scriptBackends.end(),
+            ScriptBackend::CSharp) != context.profile.target.scriptBackends.end();
+        if (requestsCSharp && platform != nullptr)
+        {
+            const bool projectHasCSharp = HasFileWithExtension(context.projectAssetsPath, ".cs");
+            // The flag already asserts managed assemblies exist; the query refines that to "and the
+            // DLL is actually on disk", so a failed query is correctly equivalent to false.
+            const bool playerHasManaged = player->hasManagedAssemblies &&
+                NLS::Core::FilesystemQuery::IsRegularFile(
+                    player->directory / "Scripts" / "GameScripts.dll").value;
+            const bool projectManagedAvailable =
+                projectManaged.has_value() && projectManaged->succeeded;
+            if (projectHasCSharp && !playerHasManaged && !projectManagedAvailable)
             {
-                const bool projectHasCSharp = HasFileWithExtension(context.projectAssetsPath, ".cs");
-                const bool playerHasManaged = player->hasManagedAssemblies &&
-                    std::filesystem::is_regular_file(player->directory / "Scripts" / "GameScripts.dll");
-                const bool projectManagedAvailable =
-                    projectManaged.has_value() && projectManaged->succeeded;
-                if (projectHasCSharp && !playerHasManaged && !projectManagedAvailable)
+                report.AddDiagnostic(
+                    context.profile.mode == BuildMode::Shipping
+                        ? DiagnosticSeverity::Error
+                        : DiagnosticSeverity::Warning,
+                    "build-script-host-unavailable",
+                    "The project contains C# scripts but the player template ships no managed payload "
+                    "(GameScripts.dll). Build the managed script target or drop C# from the profile.",
+                    player->directory.string());
+                if (context.profile.mode == BuildMode::Shipping)
+                {
+                    outcome.error = "C# script host is unavailable for a shipping build";
+                    platform = nullptr;
+                }
+            }
+            else if (projectHasCSharp || playerHasManaged)
+            {
+                const auto dotnetRoot = player->directory / "Runtime" / "dotnet";
+                if (!NLS::Core::FilesystemQuery::IsDirectory(dotnetRoot).value &&
+                    context.profile.mode == BuildMode::Shipping &&
+                    BundledDotnetRoot(context.profile.target).empty())
                 {
                     report.AddDiagnostic(
-                        context.profile.mode == BuildMode::Shipping
-                            ? DiagnosticSeverity::Error
-                            : DiagnosticSeverity::Warning,
-                        "build-script-host-unavailable",
-                        "The project contains C# scripts but the player template ships no managed payload "
-                        "(GameScripts.dll). Build the managed script target or drop C# from the profile.",
-                        player->directory.string());
-                    if (context.profile.mode == BuildMode::Shipping)
-                    {
-                        outcome.error = "C# script host is unavailable for a shipping build";
-                        platform = nullptr;
-                    }
-                }
-                else if (projectHasCSharp || playerHasManaged)
-                {
-                    const auto dotnetRoot = player->directory / "Runtime" / "dotnet";
-                    if (!std::filesystem::is_directory(dotnetRoot) &&
-                        context.profile.mode == BuildMode::Shipping &&
-                        BundledDotnetRoot(context.profile.target).empty())
-                    {
-                        report.AddDiagnostic(
-                            DiagnosticSeverity::Error,
-                            "build-dotnet-runtime-missing",
-                            "The player template has no self-contained .NET runtime, so a shipping build "
-                            "cannot run C# scripts without an installed SDK.",
-                            dotnetRoot.string());
-                        outcome.error = ".NET runtime missing from the player template";
-                        platform = nullptr;
-                    }
+                        DiagnosticSeverity::Error,
+                        "build-dotnet-runtime-missing",
+                        "The player template has no self-contained .NET runtime, so a shipping build "
+                        "cannot run C# scripts without an installed SDK.",
+                        dotnetRoot.string());
+                    outcome.error = ".NET runtime missing from the player template";
+                    platform = nullptr;
                 }
             }
         }
@@ -793,11 +821,17 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
             }
         }
 
+        if (platform!=nullptr && pluginInputs)
+        {
+            try { processors.Run("post-assemble",context,*pluginInputs,report); }
+            catch (const std::exception& error) { outcome.error=error.what(); report.AddDiagnostic(DiagnosticSeverity::Error,"build-plugin-processor",outcome.error); platform=nullptr; }
+        }
+
         if (platform != nullptr)
         {
             PhaseScope phase(report, "package-content", context);
             std::string stageError;
-            if (!Detail::StageContent(context, collection, report, contentPackages, &stageError))
+            if (!StageContent(context, collection, report, contentPackages, &stageError))
             {
                 report.AddDiagnostic(
                     DiagnosticSeverity::Error,
@@ -809,7 +843,7 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
             }
             else
             {
-                Detail::WriteLicenseInventory(context, report);
+                WriteLicenseInventory(context, report);
             }
         }
 
@@ -817,7 +851,7 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
         {
             PhaseScope phase(report, "finalize-player", context);
             std::string finalizeError;
-            if (pluginInputs && !pluginInputs->IsCurrent())
+            if (!processors.IsCurrent() || (pluginInputs && !pluginInputs->IsCurrent()))
             {
                 report.AddDiagnostic(DiagnosticSeverity::Error,"build-plugin-inputs-changed","Plugin inputs changed after content freeze; retry the build.");
                 outcome.error = "plugin inputs changed"; platform = nullptr;
@@ -832,7 +866,7 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
                 outcome.error = finalizeError;
                 platform = nullptr;
             }
-            else if (!Detail::WritePlayerDescriptorFile(
+            else if (!WritePlayerDescriptorFile(
                          context,
                          *player,
                          contentPackages,
@@ -855,7 +889,7 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
         // 6. Verify staged packages before signing or archiving.
         PhaseScope phase(report, "verify-content", context);
         std::string verifyError;
-        if (!Detail::VerifyStagedContent(context, report, contentPackages, &verifyError))
+        if (!VerifyStagedContent(context, report, contentPackages, &verifyError))
         {
             report.AddDiagnostic(
                 DiagnosticSeverity::Error,
@@ -905,7 +939,7 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
 
             PhaseScope symbolsPhase(report, "stage-symbols", context);
             std::string symbolsError;
-            if (!Detail::StageSymbols(
+            if (!StageSymbols(
                     context,
                     player.has_value() ? player->symbolFiles : std::vector<std::filesystem::path> {},
                     report,
@@ -947,7 +981,7 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
         PhaseScope phase(report, "verify-archive", context);
         const auto packageName = std::filesystem::path(report.packageDirectory).filename().string();
         const auto archivePath = context.outputRoot / (packageName + ".zip");
-        if (std::filesystem::is_regular_file(archivePath))
+        if (NLS::Core::FilesystemQuery::IsRegularFile(archivePath).value)
         {
             PackageInspection inspection;
             if (!ValidateArchive(archivePath, inspection))
@@ -978,12 +1012,17 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
         const std::filesystem::path packageDirectory(report.packageDirectory);
         const auto executableName = context.product.executableName + ".exe";
         const auto executablePath = packageDirectory / executableName;
-        if (std::filesystem::is_regular_file(executablePath))
+        if (NLS::Core::FilesystemQuery::IsRegularFile(executablePath).value)
         {
             BuildOutputFile executable;
             executable.path = executableName;
             executable.kind = "executable";
-            executable.size = std::filesystem::file_size(executablePath);
+            // No preceding check here: if the executable is absent the build has already failed, but
+            // a throw would replace a clear "no executable" with a stack unwind. The size is 0 and
+            // the caller's existing missing-output handling reports the real problem.
+            const NLS::Core::QueryResult<uint64_t> executableSize =
+                NLS::Core::FilesystemQuery::FileSize(executablePath);
+            executable.size = executableSize.ValueOr(0u);
             executable.sha256 = ComputeFileSha256(executablePath);
             report.outputs.push_back(std::move(executable));
         }
@@ -991,34 +1030,42 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
         for (const auto& package : contentPackages)
         {
             const auto path = packageDirectory / "Data" / "User" / "Packages" / package;
-            if (!std::filesystem::is_regular_file(path))
+            // One query for both the check and the size: two calls leave a window in which the file
+            // can disappear, and a thrown filesystem_error here aborts the whole report assembly.
+            const NLS::Core::QueryResult<uint64_t> packageSize =
+                NLS::Core::FilesystemQuery::FileSize(path);
+            if (!packageSize.Ok())
                 continue;
             BuildOutputFile file;
             file.path = "Data/User/Packages/" + package;
             file.kind = "content-package";
-            file.size = std::filesystem::file_size(path);
+            file.size = packageSize.value;
             file.sha256 = ComputeFileSha256(path);
             report.outputs.push_back(std::move(file));
         }
 
         const auto manifestPath = packageDirectory / "Data" / "User" / "RuntimeAssetManifest.json";
-        if (std::filesystem::is_regular_file(manifestPath))
+        const NLS::Core::QueryResult<uint64_t> manifestSize =
+            NLS::Core::FilesystemQuery::FileSize(manifestPath);
+        if (manifestSize.Ok())
         {
             BuildOutputFile file;
             file.path = "Data/User/RuntimeAssetManifest.json";
             file.kind = "runtime-manifest";
-            file.size = std::filesystem::file_size(manifestPath);
+            file.size = manifestSize.value;
             file.sha256 = ComputeFileSha256(manifestPath);
             report.outputs.push_back(std::move(file));
         }
 
-        const auto descriptorPath = packageDirectory / NLS::Engine::Assets::PlayerDescriptor::FileName();
-        if (std::filesystem::is_regular_file(descriptorPath))
+        const auto descriptorPath = packageDirectory / NLS::Engine::PlayerDescriptor::FileName();
+        const NLS::Core::QueryResult<uint64_t> descriptorSize =
+            NLS::Core::FilesystemQuery::FileSize(descriptorPath);
+        if (descriptorSize.Ok())
         {
             BuildOutputFile file;
-            file.path = NLS::Engine::Assets::PlayerDescriptor::FileName();
+            file.path = NLS::Engine::PlayerDescriptor::FileName();
             file.kind = "player-descriptor";
-            file.size = std::filesystem::file_size(descriptorPath);
+            file.size = descriptorSize.value;
             file.sha256 = ComputeFileSha256(descriptorPath);
             report.outputs.push_back(std::move(file));
         }
@@ -1027,12 +1074,14 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
         {
             const auto packageName = packageDirectory.filename().string();
             const auto archivePath = context.outputRoot / (packageName + ".zip");
-            if (std::filesystem::is_regular_file(archivePath))
+            const NLS::Core::QueryResult<uint64_t> archiveSize =
+                NLS::Core::FilesystemQuery::FileSize(archivePath);
+            if (archiveSize.Ok())
             {
                 BuildOutputFile output;
                 output.path = archivePath.filename().string();
                 output.kind = "archive";
-                output.size = std::filesystem::file_size(archivePath);
+                output.size = archiveSize.value;
                 output.sha256 = ComputeFileSha256(archivePath);
                 report.outputs.push_back(std::move(output));
             }
@@ -1045,7 +1094,9 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
             const auto relative = std::filesystem::relative(file, symbolsDirectory, relativeError);
             output.path = "symbols/" + (relativeError ? file.filename().string() : relative.generic_string());
             output.kind = "symbols";
-            output.size = std::filesystem::file_size(file);
+            // The file was enumerated moments ago, but a throw here would abort the whole report; a
+            // missing symbol file is recorded as size 0 and the existing output list still names it.
+            output.size = NLS::Core::FilesystemQuery::FileSize(file).ValueOr(0u);
             output.sha256 = ComputeFileSha256(file);
             report.outputs.push_back(std::move(output));
         }
@@ -1078,7 +1129,10 @@ BuildOutcome BuildPipeline::Run(const BuildRequest& request, BuildReport& report
             BuildOutputFile reportOutput;
             reportOutput.path = "BuildReport.json";
             reportOutput.kind = "build-report";
-            reportOutput.size = std::filesystem::file_size(packageDirectory / "BuildReport.json");
+            // Same treatment: the report file is written by the step above, so its absence means something
+        // earlier went wrong and must not become an exception here.
+        reportOutput.size =
+            NLS::Core::FilesystemQuery::FileSize(packageDirectory / "BuildReport.json").ValueOr(0u);
             reportOutput.sha256 = ComputeFileSha256(packageDirectory / "BuildReport.json");
             report.outputs.push_back(std::move(reportOutput));
         }

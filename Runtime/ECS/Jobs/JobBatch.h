@@ -4,7 +4,7 @@
 #include <functional>
 #include <memory>
 
-namespace NLS::ECS::Detail
+namespace NLS::ECS
 {
 // A scoped adapter to Base::Jobs. Owns no queue or threads. Every accepted
 // callback is joined before its borrowed World/chunk data can leave scope.

@@ -114,7 +114,6 @@ Editor [options] [project_path]
 | --- | --- |
 | `--editor-validation-focus-view <scene\|game>` | Focus a view during startup validation |
 | `--editor-validation-exclusive-view <scene\|game>` | Close the other view during startup validation |
-| `--editor-validation-open-frame-info` | Open Frame Info |
 | `--editor-validation-open-profiler` | Open Profiler |
 | `--editor-validation-trace-frames <N>` | Export a Timeline Profiler trace for N frames |
 | `--editor-validation-select-gameobject <name>` | Select a named GameObject |
@@ -170,7 +169,7 @@ See [Game Runtime and Asset Manifests](../platform-build/runtime.md#game-command
 | Variable | Effect |
 | --- | --- |
 | `NLS_BUILD_JOBS` | Overrides build parallelism |
-| `NLS_MSVC_MP_JOBS` | Limits target-internal MSVC `/MP` processes |
+| `NLS_FORCE_CMAKE_CONFIGURE` | Set to `1` to force configuration before building |
 | `NLS_BUILD_TARGETS` | Restricts the build to named targets |
 | `NLS_CMAKE_OPTIONS` | Passes extra CMake configuration arguments |
 | `NLS_RENDERDOC_ENABLE` / `NLS_RENDERDOC_CAPTURE` / `NLS_RENDERDOC_CAPTURE_AFTER_FRAMES` | RenderDoc startup capture |

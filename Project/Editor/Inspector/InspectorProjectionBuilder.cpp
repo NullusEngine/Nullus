@@ -13,7 +13,7 @@
 
 #include <Scripting/ScriptComponent.h>
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 namespace
 {
@@ -38,67 +38,22 @@ bool MatchesSearch(const PropertyNode& node, const std::string_view searchText)
         LowerAscii(node.metadata.tooltip).find(needle) != std::string::npos;
 }
 
-InspectorPropertyKind GetPropertyKind(const Serialization::SerializedProperty& property)
-{
-    if (property.IsArray())
-        return InspectorPropertyKind::Array;
-
-    switch (property.GetPropertyType())
-    {
-    case Serialization::SerializedPropertyType::Boolean: return InspectorPropertyKind::Boolean;
-    case Serialization::SerializedPropertyType::Float:
-        return property.GetNumericType() == Serialization::SerializedNumericType::Double
-            ? InspectorPropertyKind::Double
-            : InspectorPropertyKind::Float;
-    case Serialization::SerializedPropertyType::String: return InspectorPropertyKind::String;
-    case Serialization::SerializedPropertyType::Color: return InspectorPropertyKind::Color;
-    case Serialization::SerializedPropertyType::ObjectReference:
-    case Serialization::SerializedPropertyType::ExposedReference: return InspectorPropertyKind::ObjectReference;
-    case Serialization::SerializedPropertyType::LayerMask: return InspectorPropertyKind::LayerMask;
-    case Serialization::SerializedPropertyType::Enum: return InspectorPropertyKind::Enum;
-    case Serialization::SerializedPropertyType::Vector2: return InspectorPropertyKind::Vector2;
-    case Serialization::SerializedPropertyType::Vector3: return InspectorPropertyKind::Vector3;
-    case Serialization::SerializedPropertyType::Vector4: return InspectorPropertyKind::Vector4;
-    case Serialization::SerializedPropertyType::Quaternion: return InspectorPropertyKind::Quaternion;
-    case Serialization::SerializedPropertyType::Rect: return InspectorPropertyKind::Rect;
-    case Serialization::SerializedPropertyType::Vector2Int: return InspectorPropertyKind::Vector2Int;
-    case Serialization::SerializedPropertyType::Vector3Int: return InspectorPropertyKind::Vector3Int;
-    case Serialization::SerializedPropertyType::RectInt: return InspectorPropertyKind::RectInt;
-    case Serialization::SerializedPropertyType::BoundsInt: return InspectorPropertyKind::BoundsInt;
-    case Serialization::SerializedPropertyType::AnimationCurve: return InspectorPropertyKind::AnimationCurve;
-    case Serialization::SerializedPropertyType::Gradient: return InspectorPropertyKind::Gradient;
-    case Serialization::SerializedPropertyType::Bounds: return InspectorPropertyKind::Bounds;
-    case Serialization::SerializedPropertyType::Integer:
-    case Serialization::SerializedPropertyType::Character:
-        switch (property.GetNumericType())
-        {
-        case Serialization::SerializedNumericType::Int8: return InspectorPropertyKind::SignedInteger8;
-        case Serialization::SerializedNumericType::UInt8: return InspectorPropertyKind::UnsignedInteger8;
-        case Serialization::SerializedNumericType::Int16: return InspectorPropertyKind::SignedInteger16;
-        case Serialization::SerializedNumericType::UInt16: return InspectorPropertyKind::UnsignedInteger16;
-        case Serialization::SerializedNumericType::Int32: return InspectorPropertyKind::SignedInteger32;
-        case Serialization::SerializedNumericType::UInt32: return InspectorPropertyKind::UnsignedInteger32;
-        case Serialization::SerializedNumericType::Int64: return InspectorPropertyKind::SignedInteger64;
-        case Serialization::SerializedNumericType::UInt64: return InspectorPropertyKind::UnsignedInteger64;
-        default: return InspectorPropertyKind::Unsupported;
-        }
-    case Serialization::SerializedPropertyType::Generic:
-    case Serialization::SerializedPropertyType::FixedBufferSize:
-    default: return property.HasChildren() ? InspectorPropertyKind::Struct : InspectorPropertyKind::Unsupported;
-    }
-}
 
 PropertyNode BuildNode(
-    const Serialization::SerializedProperty& property,
+    const SerializedProperty& property,
     const InspectorTargetSet& targets,
-    Serialization::SerializedObject& owner)
+    SerializedObject& owner)
 {
     PropertyNode node;
     node.path = PropertyPath(std::string(property.GetPropertyPath()));
     node.fieldName = std::string(property.GetName());
     node.displayName = std::string(property.GetDisplayName());
-    node.kind = GetPropertyKind(property);
+    if (node.displayName == node.fieldName)
+        node.displayName = FormatInspectorDisplayName(node.fieldName);
+    node.kind = InspectorProjectionBuilder::GetPropertyKind(property);
     node.metadata = property.GetMetadata();
+    if (!property.GetTooltip().empty())
+        node.metadata.tooltip = std::string(property.GetTooltip());
     node.readOnly = property.IsReadOnly();
     node.valueState = property.GetValueState();
     node.prefabOverride = property.IsPrefabOverride()
@@ -117,6 +72,23 @@ PropertyNode BuildNode(
     const auto* schemaNode = schema ? schema->FindPath(node.path.ToString()) : nullptr;
     if(schemaNode && schemaNode->typeId!=meta::InvalidTypeID) node.valueType=meta::Type(schemaNode->typeId,property.IsArray());
     if(!node.valueType.IsValid()) if(const auto value=property.GetValue();value.IsValid()) node.valueType=value.GetType();
+    if (schemaNode != nullptr)
+    {
+        // Presentation metadata travels with the schema node so asset-backed
+        // backends (importer drafts, project settings, materials) can describe
+        // labels, tooltips, categories and advanced grouping without the
+        // Inspector re-deriving them from field names or UI paths.
+        if (!schemaNode->displayName.empty())
+            node.displayName = schemaNode->displayName;
+        if (!schemaNode->tooltip.empty())
+            node.metadata.tooltip = schemaNode->tooltip;
+        if (!schemaNode->ownerTypeName.empty())
+            node.ownerTypeName = schemaNode->ownerTypeName;
+        node.metadata.header = schemaNode->category;
+        node.metadata.advanced = schemaNode->advanced;
+        if (schemaNode->fieldId != 0u)
+            node.fieldId = schemaNode->fieldId;
+    }
     const auto* parent = schemaNode ? schema->FindNode(schemaNode->parent) : nullptr;
     if (parent)
         node.ownerTypeName = parent->typeName;
@@ -133,11 +105,20 @@ PropertyNode BuildNode(
                         declaringType,field.GetName(),BuildEditorPropertyMetadata(field));
                     node.readOnly |= node.metadata.readOnly;
                     if (!node.metadata.displayName.empty()) node.displayName = node.metadata.displayName;
+                    if (const auto* primary = targets.Primary();
+                        primary != nullptr && primary->kind == InspectorTargetKind::ProjectSettings)
+                    {
+                        auto defaults = declaringType.GetDynamicConstructor().Invoke();
+                        if (void* raw = defaults.GetRawPointer())
+                            defaults = meta::Variant(raw, declaringType, meta::raw_object);
+                        if (defaults.IsValid())
+                            node.defaultValue = field.GetValue(defaults);
+                    }
                     break;
                 }
     }
 
-    // Asset references such as Engine::UI::UIDocumentReference persist a value
+    // Asset references such as NLS::UI::UIDocumentReference persist a value
     // type (an AssetId plus a resource path), so their byte stream node is a
     // structured field. Classify them by the declared value type so the shared
     // object reference drawer owns the picker, drop target, Clear and Ping.
@@ -166,14 +147,80 @@ PropertyNode BuildNode(
     if (node.kind == InspectorPropertyKind::Unsupported && node.diagnostic.empty())
         node.diagnostic = "No safe inspector drawer is registered for '" +
             std::string(property.GetExactTypeName()) + "'.";
+    if (node.defaultValue.IsValid())
+    {
+        const auto current = property.GetValue();
+        node.modifiedFromDefault = !current.IsValid() || current.ToString() != node.defaultValue.ToString();
+    }
     return node;
 }
 } // namespace
+InspectorPropertyKind InspectorProjectionBuilder::GetPropertyKind(const SerializedProperty& property)
+{
+    if (property.IsArray())
+        return InspectorPropertyKind::Array;
+
+    switch (property.GetPropertyType())
+    {
+    case SerializedPropertyType::Boolean: return InspectorPropertyKind::Boolean;
+    case SerializedPropertyType::Float:
+        return property.GetNumericType() == SerializedNumericType::Double
+            ? InspectorPropertyKind::Double
+            : InspectorPropertyKind::Float;
+    case SerializedPropertyType::String: return InspectorPropertyKind::String;
+    case SerializedPropertyType::Color: return InspectorPropertyKind::Color;
+    case SerializedPropertyType::ObjectReference:
+    case SerializedPropertyType::ExposedReference: return InspectorPropertyKind::ObjectReference;
+    case SerializedPropertyType::LayerMask: return InspectorPropertyKind::LayerMask;
+    case SerializedPropertyType::RenderingLayerMask: return InspectorPropertyKind::RenderingLayerMask;
+    case SerializedPropertyType::Hash128: return InspectorPropertyKind::Hash128;
+    case SerializedPropertyType::GUID: return InspectorPropertyKind::Guid;
+    case SerializedPropertyType::EntityId: return InspectorPropertyKind::EntityId;
+    case SerializedPropertyType::LoadableObjectId: return InspectorPropertyKind::LoadableObjectId;
+    case SerializedPropertyType::LoadableSceneId: return InspectorPropertyKind::LoadableSceneId;
+    case SerializedPropertyType::ManagedReference: return InspectorPropertyKind::ManagedReference;
+    case SerializedPropertyType::Enum: return InspectorPropertyKind::Enum;
+    case SerializedPropertyType::Vector2: return InspectorPropertyKind::Vector2;
+    case SerializedPropertyType::Vector3: return InspectorPropertyKind::Vector3;
+    case SerializedPropertyType::Vector4: return InspectorPropertyKind::Vector4;
+    case SerializedPropertyType::Quaternion: return InspectorPropertyKind::Quaternion;
+    case SerializedPropertyType::Rect: return InspectorPropertyKind::Rect;
+    case SerializedPropertyType::Vector2Int: return InspectorPropertyKind::Vector2Int;
+    case SerializedPropertyType::Vector3Int: return InspectorPropertyKind::Vector3Int;
+    case SerializedPropertyType::RectInt: return InspectorPropertyKind::RectInt;
+    case SerializedPropertyType::BoundsInt: return InspectorPropertyKind::BoundsInt;
+    case SerializedPropertyType::AnimationCurve: return InspectorPropertyKind::AnimationCurve;
+    case SerializedPropertyType::Gradient: return InspectorPropertyKind::Gradient;
+    case SerializedPropertyType::Bounds: return InspectorPropertyKind::Bounds;
+    case SerializedPropertyType::ArraySize: return InspectorPropertyKind::SignedInteger32;
+    case SerializedPropertyType::Character:
+        return property.GetNumericType() == SerializedNumericType::Char
+            ? InspectorPropertyKind::Character
+            : InspectorPropertyKind::Unsupported;
+    case SerializedPropertyType::Integer:
+        switch (property.GetNumericType())
+        {
+        case SerializedNumericType::Int8: return InspectorPropertyKind::SignedInteger8;
+        case SerializedNumericType::UInt8: return InspectorPropertyKind::UnsignedInteger8;
+        case SerializedNumericType::Int16: return InspectorPropertyKind::SignedInteger16;
+        case SerializedNumericType::UInt16: return InspectorPropertyKind::UnsignedInteger16;
+        case SerializedNumericType::Int32: return InspectorPropertyKind::SignedInteger32;
+        case SerializedNumericType::UInt32: return InspectorPropertyKind::UnsignedInteger32;
+        case SerializedNumericType::Int64: return InspectorPropertyKind::SignedInteger64;
+        case SerializedNumericType::UInt64: return InspectorPropertyKind::UnsignedInteger64;
+        default: return InspectorPropertyKind::Unsupported;
+        }
+    case SerializedPropertyType::Generic:
+    case SerializedPropertyType::FixedBufferSize:
+    default: return property.HasChildren() ? InspectorPropertyKind::Struct : InspectorPropertyKind::Unsupported;
+    }
+}
 
 std::vector<PropertyNode> InspectorProjectionBuilder::BuildPropertyProjection(
-    Serialization::SerializedObject& serializedObject,
+    SerializedObject& serializedObject,
     const InspectorTargetSet& targets,
-    const std::string_view searchText)
+    const std::string_view searchText,
+    const std::unordered_set<std::string>* collapsedPaths)
 {
     std::vector<PropertyNode> result;
     auto iterator = serializedObject.GetIterator();
@@ -200,17 +247,25 @@ std::vector<PropertyNode> InspectorProjectionBuilder::BuildPropertyProjection(
     };
 
     std::vector<Ancestor> ancestors;
-    const auto rootDepth = iterator.GetDepth();
-    bool enterChildren=true;
+    const auto* stream = serializedObject.GetPrimaryByteStream();
+    const auto schema = stream ? stream->GetSchema() : nullptr;
+    const auto rootPath = schema ? schema->GetPath(schema->GetRoot()) : std::string{};
+    bool enterChildren = true;
     while (iterator.NextVisible(enterChildren))
     {
-        const auto depth = iterator.GetDepth();
-        if (depth < rootDepth)
+        // Top-level fields of unnamed roots also have depth zero.
+        if (iterator.GetPropertyPath() == rootPath)
+        {
+            enterChildren = true;
             continue;
-
+        }
+        const auto depth = iterator.GetDepth();
         auto node = BuildNode(iterator, targets, serializedObject);
         const auto drawer=InspectorRegistry::Get().ResolvePropertyDrawer(node);
-        enterChildren=(!searchText.empty() && node.kind==InspectorPropertyKind::Array) || (node.kind==InspectorPropertyKind::Struct && (!drawer || drawer->scope==InspectorDrawerScope::Builtin));
+        const bool expandArray = node.kind == InspectorPropertyKind::Array &&
+            (!searchText.empty() || collapsedPaths == nullptr || !collapsedPaths->contains(node.path.ToString()));
+        enterChildren = expandArray ||
+            (node.kind == InspectorPropertyKind::Struct && (!drawer || drawer->scope == InspectorDrawerScope::Builtin));
         if (node.metadata.hideInInspector) {enterChildren=false;continue;}
 
         while (!ancestors.empty() && ancestors.back().depth >= depth)
@@ -255,4 +310,4 @@ std::vector<PropertyNode> InspectorProjectionBuilder::BuildPropertyProjection(
     }
     return result;
 }
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

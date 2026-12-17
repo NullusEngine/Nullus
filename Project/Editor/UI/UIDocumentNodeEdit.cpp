@@ -10,91 +10,10 @@
 
 #include "UI/UIDocumentDesignerModel.h"
 
-namespace NLS::Editor::UIDocumentTools
+namespace NLS::Editor
 {
     namespace
     {
-        using Json = UIDocumentDesignerModel::Json;
-
-        const Json* FindSection(const Json& node, const char* name)
-        {
-            const auto section = node.find(name);
-            return section == node.end() || !section->is_object() ? nullptr : &*section;
-        }
-
-        float ReadFloat(const Json* section, const char* key, const float fallback)
-        {
-            if (section == nullptr)
-                return fallback;
-            const auto value = section->find(key);
-            return value == section->end() || !value->is_number()
-                ? fallback
-                : value->get<float>();
-        }
-
-        uint32_t ReadUInt(const Json* section, const char* key, const uint32_t fallback)
-        {
-            if (section == nullptr)
-                return fallback;
-            const auto value = section->find(key);
-            return value == section->end() || !value->is_number()
-                ? fallback
-                : static_cast<uint32_t>(std::max<int64_t>(0, value->get<int64_t>()));
-        }
-
-        bool ReadBool(const Json* section, const char* key, const bool fallback)
-        {
-            if (section == nullptr)
-                return fallback;
-            const auto value = section->find(key);
-            return value == section->end() || !value->is_boolean()
-                ? fallback
-                : value->get<bool>();
-        }
-
-        std::string ReadString(const Json* section, const char* key, const std::string& fallback)
-        {
-            if (section == nullptr)
-                return fallback;
-            const auto value = section->find(key);
-            return value == section->end() || !value->is_string()
-                ? fallback
-                : value->get<std::string>();
-        }
-
-        Maths::Vector2 ReadVector2(
-            const Json* section,
-            const char* key,
-            const Maths::Vector2& fallback)
-        {
-            if (section == nullptr)
-                return fallback;
-            const auto value = section->find(key);
-            if (value == section->end() || !value->is_array() || value->size() < 2u)
-                return fallback;
-            return {
-                (*value)[0].is_number() ? (*value)[0].get<float>() : fallback.x,
-                (*value)[1].is_number() ? (*value)[1].get<float>() : fallback.y
-            };
-        }
-
-        Maths::Color ReadColor(const Json* section, const char* key, const Maths::Color& fallback)
-        {
-            if (section == nullptr)
-                return fallback;
-            const auto value = section->find(key);
-            if (value == section->end() || !value->is_array() || value->size() < 3u)
-                return fallback;
-            return {
-                (*value)[0].is_number() ? (*value)[0].get<float>() : fallback.r,
-                (*value)[1].is_number() ? (*value)[1].get<float>() : fallback.g,
-                (*value)[2].is_number() ? (*value)[2].get<float>() : fallback.b,
-                value->size() > 3u && (*value)[3].is_number()
-                    ? (*value)[3].get<float>()
-                    : fallback.a
-            };
-        }
-
         void ApplyVector2(
             UIDocumentDesignerModel& model,
             const char* path,
@@ -103,7 +22,7 @@ namespace NLS::Editor::UIDocumentTools
         {
             model.SetNodePropertyOnSelection(
                 path,
-                Json::array({ value.x, value.y }),
+                value,
                 recordUndo);
         }
 
@@ -115,7 +34,7 @@ namespace NLS::Editor::UIDocumentTools
         {
             model.SetNodePropertyOnSelection(
                 path,
-                Json::array({ value.r, value.g, value.b, value.a }),
+                value,
                 recordUndo);
         }
     }
@@ -124,7 +43,7 @@ namespace NLS::Editor::UIDocumentTools
         meta::ReflectionDatabase& db,
         const meta::ReflectionRegistrationPhase phase)
     {
-        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentTools::UIDocumentLayoutModeEdit)
+        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentLayoutModeEdit)
             metaExternalType.SetEnum<UIDocumentLayoutModeEdit>(metaExternalTypeName, {
                 { "Absolute", UIDocumentLayoutModeEdit::Absolute },
                 { "Stack", UIDocumentLayoutModeEdit::Stack },
@@ -135,14 +54,14 @@ namespace NLS::Editor::UIDocumentTools
             });
         NLS_META_EXTERNAL_END();
 
-        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentTools::UIDocumentDirectionEdit)
+        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentDirectionEdit)
             metaExternalType.SetEnum<UIDocumentDirectionEdit>(metaExternalTypeName, {
                 { "Vertical", UIDocumentDirectionEdit::Vertical },
                 { "Horizontal", UIDocumentDirectionEdit::Horizontal }
             });
         NLS_META_EXTERNAL_END();
 
-        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentTools::UIDocumentAlignEdit)
+        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentAlignEdit)
             metaExternalType.SetEnum<UIDocumentAlignEdit>(metaExternalTypeName, {
                 { "Start", UIDocumentAlignEdit::Start },
                 { "Center", UIDocumentAlignEdit::Center },
@@ -151,12 +70,12 @@ namespace NLS::Editor::UIDocumentTools
             });
         NLS_META_EXTERNAL_END();
 
-        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentTools::UIDocumentElementEdit)
+        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentElementEdit)
             NLS_META_EXTERNAL_FIELD(std::string, name);
             NLS_META_EXTERNAL_FIELD(std::string, className);
         NLS_META_EXTERNAL_END();
 
-        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentTools::UIDocumentRectEdit)
+        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentRectEdit)
             NLS_META_EXTERNAL_FIELD(NLS::Maths::Vector2, anchorMin);
             NLS_META_EXTERNAL_FIELD(NLS::Maths::Vector2, anchorMax);
             NLS_META_EXTERNAL_FIELD(NLS::Maths::Vector2, pivot);
@@ -168,7 +87,7 @@ namespace NLS::Editor::UIDocumentTools
             NLS_META_EXTERNAL_FIELD(float, aspectRatio);
         NLS_META_EXTERNAL_END();
 
-        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentTools::UIDocumentLayoutEdit)
+        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentLayoutEdit)
             NLS_META_EXTERNAL_FIELD(UIDocumentLayoutModeEdit, mode);
             NLS_META_EXTERNAL_FIELD(UIDocumentDirectionEdit, direction);
             NLS_META_EXTERNAL_FIELD(UIDocumentAlignEdit, align);
@@ -180,7 +99,7 @@ namespace NLS::Editor::UIDocumentTools
             NLS_META_EXTERNAL_FIELD(bool, clipChildren);
         NLS_META_EXTERNAL_END();
 
-        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentTools::UIDocumentStyleEdit)
+        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentStyleEdit)
             NLS_META_EXTERNAL_FIELD(NLS::Maths::Color, backgroundColor);
             NLS_META_EXTERNAL_FIELD(NLS::Maths::Color, color);
             NLS_META_EXTERNAL_FIELD(float, opacity);
@@ -189,18 +108,18 @@ namespace NLS::Editor::UIDocumentTools
             NLS_META_EXTERNAL_FIELD(bool, interactive);
         NLS_META_EXTERNAL_END();
 
-        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentTools::UIDocumentContentEdit)
+        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentContentEdit)
             NLS_META_EXTERNAL_FIELD(std::string, text);
             NLS_META_EXTERNAL_FIELD(bool, password);
-            NLS_META_EXTERNAL_FIELD(NLS::Engine::UI::UITextureReference, texture);
-            NLS_META_EXTERNAL_FIELD(NLS::Engine::UI::UIFontReference, font);
-            NLS_META_EXTERNAL_FIELD(NLS::Editor::UIDocumentTools::UIDocumentNineSliceEdit, nineSlice);
+            NLS_META_EXTERNAL_FIELD(NLS::UI::UITextureReference, texture);
+            NLS_META_EXTERNAL_FIELD(NLS::UI::UIFontReference, font);
+            NLS_META_EXTERNAL_FIELD(NLS::Editor::UIDocumentNineSliceEdit, nineSlice);
             NLS_META_EXTERNAL_FIELD(uint64_t, fontAssetId);
             NLS_META_EXTERNAL_FIELD(uint32_t, fontPixelSize);
             NLS_META_EXTERNAL_FIELD(bool, requiresRenderTarget);
         NLS_META_EXTERNAL_END();
 
-        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentTools::UIDocumentNineSliceEdit)
+        NLS_META_EXTERNAL_BEGIN(NLS::Editor::UIDocumentNineSliceEdit)
             NLS_META_EXTERNAL_FIELD(float, left);
             NLS_META_EXTERNAL_FIELD(float, top);
             NLS_META_EXTERNAL_FIELD(float, right);
@@ -216,13 +135,13 @@ namespace NLS::Editor::UIDocumentTools
         static std::once_flag once;
         std::call_once(once, []()
         {
-            Inspector::RegisterEditorStructMetadata(
+            RegisterEditorStructMetadata(
                 NLS_TYPEOF(UIDocumentElementEdit),
                 {
                     { "name", "Name" },
                     { "className", "Class" }
                 });
-            Inspector::RegisterEditorStructMetadata(
+            RegisterEditorStructMetadata(
                 NLS_TYPEOF(UIDocumentRectEdit),
                 {
                     { "anchorMin", "Anchor Min" },
@@ -235,7 +154,7 @@ namespace NLS::Editor::UIDocumentTools
                     { "maxSize", "Max Size" },
                     { "aspectRatio", "Aspect" }
                 });
-            Inspector::RegisterEditorStructMetadata(
+            RegisterEditorStructMetadata(
                 NLS_TYPEOF(UIDocumentLayoutEdit),
                 {
                     { "mode", "Mode" },
@@ -248,7 +167,7 @@ namespace NLS::Editor::UIDocumentTools
                     { "margin", "Margin" },
                     { "clipChildren", "Clip Children" }
                 });
-            Inspector::RegisterEditorStructMetadata(
+            RegisterEditorStructMetadata(
                 NLS_TYPEOF(UIDocumentStyleEdit),
                 {
                     { "backgroundColor", "Background" },
@@ -258,7 +177,7 @@ namespace NLS::Editor::UIDocumentTools
                     { "enabled", "Enabled" },
                     { "interactive", "Interactive" }
                 });
-            Inspector::RegisterEditorStructMetadata(
+            RegisterEditorStructMetadata(
                 NLS_TYPEOF(UIDocumentNineSliceEdit),
                 {
                     { "left", "Left" },
@@ -266,7 +185,7 @@ namespace NLS::Editor::UIDocumentTools
                     { "right", "Right" },
                     { "bottom", "Bottom" }
                 });
-            Inspector::RegisterEditorStructMetadata(
+            RegisterEditorStructMetadata(
                 NLS_TYPEOF(UIDocumentContentEdit),
                 {
                     { "text", "Text", "", true },
@@ -287,7 +206,7 @@ namespace NLS::Editor::UIDocumentTools
             type == "TextField" || type == "Dropdown";
     }
 
-    const char* ToJson(const UIDocumentLayoutModeEdit value)
+    const char* ToNxmlKeyword(const UIDocumentLayoutModeEdit value)
     {
         switch (value)
         {
@@ -301,12 +220,12 @@ namespace NLS::Editor::UIDocumentTools
         return "Absolute";
     }
 
-    const char* ToJson(const UIDocumentDirectionEdit value)
+    const char* ToNxmlKeyword(const UIDocumentDirectionEdit value)
     {
         return value == UIDocumentDirectionEdit::Horizontal ? "Horizontal" : "Vertical";
     }
 
-    const char* ToJson(const UIDocumentAlignEdit value)
+    const char* ToNxmlKeyword(const UIDocumentAlignEdit value)
     {
         switch (value)
         {
@@ -318,7 +237,7 @@ namespace NLS::Editor::UIDocumentTools
         return "Start";
     }
 
-    UIDocumentLayoutModeEdit LayoutModeFromJson(const std::string_view value)
+    UIDocumentLayoutModeEdit LayoutModeFromNxmlKeyword(const std::string_view value)
     {
         if (value == "Stack") return UIDocumentLayoutModeEdit::Stack;
         if (value == "Flex") return UIDocumentLayoutModeEdit::Flex;
@@ -328,14 +247,14 @@ namespace NLS::Editor::UIDocumentTools
         return UIDocumentLayoutModeEdit::Absolute;
     }
 
-    UIDocumentDirectionEdit DirectionFromJson(const std::string_view value)
+    UIDocumentDirectionEdit DirectionFromNxmlKeyword(const std::string_view value)
     {
         return value == "Horizontal"
             ? UIDocumentDirectionEdit::Horizontal
             : UIDocumentDirectionEdit::Vertical;
     }
 
-    UIDocumentAlignEdit AlignFromJson(const std::string_view value)
+    UIDocumentAlignEdit AlignFromNxmlKeyword(const std::string_view value)
     {
         if (value == "Center") return UIDocumentAlignEdit::Center;
         if (value == "End") return UIDocumentAlignEdit::End;
@@ -343,100 +262,75 @@ namespace NLS::Editor::UIDocumentTools
         return UIDocumentAlignEdit::Start;
     }
 
-    UIDocumentElementEdit ReadElementEdit(const nlohmann::json& node)
+    UIDocumentElementEdit ReadElementEdit(const UI::VisualElementAsset& node)
     {
         UIDocumentElementEdit value;
-        value.name = node.value("name", std::string {});
-        value.className = node.value("className", std::string {});
+        value.name = node.name;
+        for (const auto& className : node.classes)
+        {
+            if (!value.className.empty())
+                value.className += ' ';
+            value.className += className;
+        }
         return value;
     }
 
-    UIDocumentRectEdit ReadRectEdit(const nlohmann::json& node)
+    UIDocumentRectEdit ReadRectEdit(const UI::VisualElementAsset& node)
     {
-        const auto* layout = FindSection(node, "layout");
-        UIDocumentRectEdit value;
-        value.anchorMin = ReadVector2(layout, "anchorMin", value.anchorMin);
-        value.anchorMax = ReadVector2(layout, "anchorMax", value.anchorMax);
-        value.pivot = ReadVector2(layout, "pivot", value.pivot);
-        value.offsetMin = ReadVector2(layout, "offsetMin", value.offsetMin);
-        value.offsetMax = ReadVector2(layout, "offsetMax", value.offsetMax);
-        value.size = ReadVector2(layout, "size", value.size);
-        value.minSize = ReadVector2(layout, "minSize", value.minSize);
-        value.maxSize = ReadVector2(layout, "maxSize", value.maxSize);
-        value.aspectRatio = ReadFloat(layout, "aspectRatio", value.aspectRatio);
-        return value;
+        const auto& layout = node.layout;
+        return {layout.anchorMin, layout.anchorMax, layout.pivot, layout.offsetMin, layout.offsetMax,
+            layout.size, layout.minSize, layout.maxSize, layout.aspectRatio};
     }
 
-    UIDocumentLayoutEdit ReadLayoutEdit(const nlohmann::json& node)
+    UIDocumentLayoutEdit ReadLayoutEdit(const UI::VisualElementAsset& node)
     {
-        const auto* layout = FindSection(node, "layout");
+        const auto& layout = node.layout;
         UIDocumentLayoutEdit value;
-        value.mode = LayoutModeFromJson(
-            ReadString(layout, "mode", ToJson(value.mode)));
-        value.direction = DirectionFromJson(
-            ReadString(layout, "direction", ToJson(value.direction)));
-        value.align = AlignFromJson(
-            ReadString(layout, "align", ToJson(value.align)));
-        value.spacing = ReadFloat(layout, "spacing", value.spacing);
-        value.flexGrow = ReadFloat(layout, "flexGrow", value.flexGrow);
-        value.gridColumns = std::max(1u, ReadUInt(layout, "gridColumns", value.gridColumns));
-        value.padding = ReadVector2(layout, "padding", value.padding);
-        value.margin = ReadVector2(layout, "margin", value.margin);
-        value.clipChildren = ReadBool(layout, "clipChildren", value.clipChildren);
+        switch (layout.mode)
+        {
+        case UI::UILayoutMode::Absolute: value.mode = UIDocumentLayoutModeEdit::Absolute; break;
+        case UI::UILayoutMode::Stack: value.mode = UIDocumentLayoutModeEdit::Stack; break;
+        case UI::UILayoutMode::Flex: value.mode = UIDocumentLayoutModeEdit::Flex; break;
+        case UI::UILayoutMode::Grid: value.mode = UIDocumentLayoutModeEdit::Grid; break;
+        case UI::UILayoutMode::Overlay: value.mode = UIDocumentLayoutModeEdit::Overlay; break;
+        case UI::UILayoutMode::Scroll: value.mode = UIDocumentLayoutModeEdit::Scroll; break;
+        }
+        value.direction = layout.direction == UI::UIStackDirection::Horizontal
+            ? UIDocumentDirectionEdit::Horizontal : UIDocumentDirectionEdit::Vertical;
+        switch (layout.align)
+        {
+        case UI::UIAlign::Start: value.align = UIDocumentAlignEdit::Start; break;
+        case UI::UIAlign::Center: value.align = UIDocumentAlignEdit::Center; break;
+        case UI::UIAlign::End: value.align = UIDocumentAlignEdit::End; break;
+        case UI::UIAlign::Stretch: value.align = UIDocumentAlignEdit::Stretch; break;
+        }
+        value.spacing = layout.spacing;
+        value.flexGrow = layout.flexGrow;
+        value.gridColumns = layout.gridColumns;
+        value.padding = layout.padding;
+        value.margin = layout.margin;
+        value.clipChildren = layout.clipChildren;
         return value;
     }
 
-    UIDocumentStyleEdit ReadStyleEdit(const nlohmann::json& node)
+    UIDocumentStyleEdit ReadStyleEdit(const UI::VisualElementAsset& node)
     {
-        const auto* style = FindSection(node, "style");
-        UIDocumentStyleEdit value;
-        value.backgroundColor = ReadColor(style, "backgroundColor", value.backgroundColor);
-        value.color = ReadColor(style, "color", value.color);
-        value.opacity = ReadFloat(style, "opacity", value.opacity);
-        value.visible = ReadBool(style, "visible", value.visible);
-        value.enabled = ReadBool(style, "enabled", value.enabled);
-        value.interactive = ReadBool(style, "interactive", value.interactive);
-        return value;
+        const auto& style = node.style;
+        return {style.backgroundColor, style.color, style.opacity, style.visible,
+            style.enabled, style.interactive};
     }
 
-    UIDocumentContentEdit ReadContentEdit(const nlohmann::json& node)
+    UIDocumentContentEdit ReadContentEdit(const UI::VisualElementAsset& node)
     {
         UIDocumentContentEdit value;
-        value.text = node.value("text", std::string {});
-        value.password = node.value("password", false);
-
-        if (const auto* texture = FindSection(node, "texture"))
-        {
-            value.texture.SetAssetIdString(ReadString(texture, "assetId", {}));
-            value.texture.SetSubAssetKey(ReadString(texture, "subAssetKey", {}));
-            value.texture.SetResourcePath(ReadString(texture, "path", {}));
-        }
-        if (const auto* font = FindSection(node, "font"))
-        {
-            value.font.SetAssetIdString(ReadString(font, "assetId", {}));
-            value.font.SetSubAssetKey(ReadString(font, "subAssetKey", {}));
-            value.font.SetResourcePath(ReadString(font, "path", {}));
-        }
-        if (const auto* nineSlice = FindSection(node, "nineSlice"))
-        {
-            value.nineSlice.left = std::max(0.0f, ReadFloat(nineSlice, "left", 0.0f));
-            value.nineSlice.top = std::max(0.0f, ReadFloat(nineSlice, "top", 0.0f));
-            value.nineSlice.right = std::max(0.0f, ReadFloat(nineSlice, "right", 0.0f));
-            value.nineSlice.bottom = std::max(0.0f, ReadFloat(nineSlice, "bottom", 0.0f));
-        }
-
-        if (const auto fontAssetId = node.find("fontAssetId");
-            fontAssetId != node.end() && fontAssetId->is_number())
-        {
-            value.fontAssetId = fontAssetId->get<uint64_t>();
-        }
-        if (const auto pixelSize = node.find("fontPixelSize");
-            pixelSize != node.end() && pixelSize->is_number())
-        {
-            value.fontPixelSize = static_cast<uint32_t>(
-                std::max<int64_t>(1, pixelSize->get<int64_t>()));
-        }
-        value.requiresRenderTarget = node.value("requiresRenderTarget", false);
+        value.text = node.text;
+        value.password = node.passwordMode;
+        value.texture = node.texture;
+        value.font = node.font;
+        value.nineSlice = {node.nineSlice.left, node.nineSlice.top, node.nineSlice.right, node.nineSlice.bottom};
+        value.fontAssetId = node.fontAssetId;
+        value.fontPixelSize = node.fontPixelSize;
+        value.requiresRenderTarget = node.requiresRenderTarget;
         return value;
     }
 
@@ -488,7 +382,7 @@ namespace NLS::Editor::UIDocumentTools
         {
             model.SetNodePropertyOnSelection(
                 "layout.mode",
-                std::string(ToJson(value.mode)),
+                std::string(ToNxmlKeyword(value.mode)),
                 recordUndo,
                 "Edit UI Layout Mode");
         }
@@ -496,7 +390,7 @@ namespace NLS::Editor::UIDocumentTools
         {
             model.SetNodePropertyOnSelection(
                 "layout.direction",
-                std::string(ToJson(value.direction)),
+                std::string(ToNxmlKeyword(value.direction)),
                 recordUndo,
                 "Edit UI Layout Direction");
         }
@@ -504,7 +398,7 @@ namespace NLS::Editor::UIDocumentTools
         {
             model.SetNodePropertyOnSelection(
                 "layout.align",
-                std::string(ToJson(value.align)),
+                std::string(ToNxmlKeyword(value.align)),
                 recordUndo,
                 "Edit UI Layout Align");
         }

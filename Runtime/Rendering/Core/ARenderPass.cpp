@@ -3,9 +3,9 @@
 
 #include <Debug/Assertion.h>
 
-namespace NLS::Render::Core
+namespace NLS::Render
 {
-ARenderPass::ARenderPass(Core::CompositeRenderer& p_renderer)
+ARenderPass::ARenderPass(CompositeRenderer& p_renderer)
     : m_renderer(p_renderer)
 {
 }
@@ -26,7 +26,7 @@ bool ARenderPass::ManagesOwnRenderPass() const
     return false;
 }
 
-void ARenderPass::OnBeginFrame(const Data::FrameDescriptor& p_frameDescriptor)
+void ARenderPass::OnBeginFrame(const FrameDescriptor& p_frameDescriptor)
 {
 }
 

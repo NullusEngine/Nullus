@@ -28,7 +28,7 @@ struct PluginDependency
 };
 struct PluginModule
 {
-    Core::Modules::ModuleDescriptor descriptor;
+    Core::ModuleDescriptor descriptor;
     std::string name, binary, sourceTarget, scriptBackend, script, entry;
     std::vector<std::string> runtimeDependencies;
     std::string sourceBuildHash;

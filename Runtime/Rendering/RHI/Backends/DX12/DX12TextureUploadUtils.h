@@ -8,7 +8,7 @@
 #include "RenderDef.h"
 #include "Rendering/RHI/Core/RHIResource.h"
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
     struct NLS_RENDER_API DX12TextureUploadSubresource
     {

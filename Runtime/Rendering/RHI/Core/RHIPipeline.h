@@ -4,7 +4,7 @@
 #include "Rendering/Settings/EComparaisonAlgorithm.h"
 #include "Rendering/Settings/EOperation.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     struct NLS_RENDER_API RHIPushConstantRange
     {
@@ -69,7 +69,7 @@ namespace NLS::Render::RHI
     struct NLS_RENDER_API RHIRasterStateDesc
     {
         bool cullEnabled = true;
-        NLS::Render::Settings::ECullFace cullFace = NLS::Render::Settings::ECullFace::BACK;
+        NLS::Render::ECullFace cullFace = NLS::Render::ECullFace::BACK;
         bool wireframe = false;
         bool multisampleEnable = false;
     };
@@ -159,15 +159,15 @@ namespace NLS::Render::RHI
     {
         bool depthTest = true;
         bool depthWrite = true;
-        NLS::Render::Settings::EComparaisonAlgorithm depthCompare = NLS::Render::Settings::EComparaisonAlgorithm::LESS;
+        NLS::Render::EComparaisonAlgorithm depthCompare = NLS::Render::EComparaisonAlgorithm::LESS;
         bool stencilTest = false;
         uint32_t stencilReadMask = 0xFFu;
         uint32_t stencilWriteMask = 0xFFu;
         uint32_t stencilReference = 0u;
-        NLS::Render::Settings::EComparaisonAlgorithm stencilCompare = NLS::Render::Settings::EComparaisonAlgorithm::ALWAYS;
-        NLS::Render::Settings::EOperation stencilFailOp = NLS::Render::Settings::EOperation::KEEP;
-        NLS::Render::Settings::EOperation stencilDepthFailOp = NLS::Render::Settings::EOperation::KEEP;
-        NLS::Render::Settings::EOperation stencilPassOp = NLS::Render::Settings::EOperation::KEEP;
+        NLS::Render::EComparaisonAlgorithm stencilCompare = NLS::Render::EComparaisonAlgorithm::ALWAYS;
+        NLS::Render::EOperation stencilFailOp = NLS::Render::EOperation::KEEP;
+        NLS::Render::EOperation stencilDepthFailOp = NLS::Render::EOperation::KEEP;
+        NLS::Render::EOperation stencilPassOp = NLS::Render::EOperation::KEEP;
     };
 
     struct NLS_RENDER_API RHIRenderTargetLayoutDesc
@@ -191,7 +191,7 @@ namespace NLS::Render::RHI
         std::shared_ptr<class RHIPipelineLayout> pipelineLayout;
         std::shared_ptr<class RHIShaderModule> vertexShader;
         std::shared_ptr<class RHIShaderModule> fragmentShader;
-        std::shared_ptr<const NLS::Render::Resources::ShaderReflection> reflection;
+        std::shared_ptr<const NLS::Render::ShaderReflection> reflection;
         std::vector<RHIVertexBufferLayoutDesc> vertexBuffers;
         std::vector<RHIVertexAttributeDesc> vertexAttributes;
         RHIRasterStateDesc rasterState{};

@@ -1,4 +1,7 @@
 #include "Assets/NpakArchive.h"
+#include "Core/Filesystem/FileSystem.h"
+
+#include "Filesystem/FileSystemQuery.h"
 
 #include "Assets/ArtifactManifest.h"
 
@@ -9,7 +12,7 @@
 #include <limits>
 #include <system_error>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 namespace
 {
@@ -316,10 +319,16 @@ bool NpakArchive::Load(const std::filesystem::path& path, std::string* diagnosti
         return false;
     };
 
-    std::error_code sizeError;
-    const auto fileSize = std::filesystem::file_size(path, sizeError);
-    if (sizeError || fileSize < kHeaderSize)
-        return fail("npak: cannot open package '" + path.string() + "'");
+    // A stat failure and a file shorter than the header are different problems: an unreadable
+    // package is permissions, a truncated one means the archive was written badly.
+    const NLS::Core::QueryResult<uint64_t> fileSizeResult =
+        NLS::Core::FilesystemQuery::FileSize(path);
+    if (!fileSizeResult.Ok())
+        return fail("npak: cannot read package '" + path.string() + "' (" +
+            NLS::Core::FilesystemQuery::DescribeError(fileSizeResult.error) + ")");
+    if (fileSizeResult.value < kHeaderSize)
+        return fail("npak: package is truncated (" + std::to_string(fileSizeResult.value) +
+            " bytes, smaller than the header) '" + path.string() + "'");
 
     m_stream.open(path, std::ios::binary);
     if (!m_stream)
@@ -333,7 +342,7 @@ bool NpakArchive::Load(const std::filesystem::path& path, std::string* diagnosti
     HeaderFields fields;
     if (!DecodeHeader(header.data(), header.size(), fields, diagnostics))
         return false;
-    if (fields.totalSize != fileSize)
+    if (fields.totalSize != fileSizeResult.value)
         return fail("npak: total size mismatch (truncated or extended package)");
 
     std::vector<uint8_t> indexBytes(
@@ -774,11 +783,16 @@ bool NpakWriter::AddFileFromDisk(
             *diagnostics = "npak: invalid archive path '" + archivePath + "'";
         return false;
     }
-    std::error_code error;
-    if (!std::filesystem::is_regular_file(source, error))
+    // Fourth instance of this defect: "missing" was said for every failure. The reason decides.
+    const NLS::Core::StatusResult sourceStatus =
+        NLS::Core::FilesystemQuery::IsRegularFile(source);
+    if (!sourceStatus.Ok() || !sourceStatus.value)
     {
         if (diagnostics != nullptr)
-            *diagnostics = "npak: source file missing '" + source.string() + "'";
+            *diagnostics = sourceStatus.error == NLS::Core::kFileSystemErrorNotFound
+                ? "npak: source file missing '" + source.string() + "'"
+                : "npak: source file unreadable '" + source.string() + "' (" +
+                    NLS::Core::FilesystemQuery::DescribeError(sourceStatus.error) + ")";
         return false;
     }
     for (const auto& entry : m_entries)
@@ -920,11 +934,13 @@ bool NpakWriter::Write(
     }
 
     const auto destinationParent = destination.parent_path();
-    std::error_code directoryError;
+    // `directoryError` existed only for the create above and this removal; both are converted, so it is gone.
+    // The guard is now redundant with CreatePath's own empty-path refusal, but kept so the intent stays visible:
+    // a destination with no parent needs no directory created.
     if (!destinationParent.empty())
-        std::filesystem::create_directories(destinationParent, directoryError);
+        (void)NLS::Core::GetFileSystem().CreatePath(destinationParent.string(), nullptr);
     const auto temporaryPath = destination.string() + ".tmp";
-    std::filesystem::remove(temporaryPath, directoryError);
+    (void)NLS::Core::GetFileSystem().Delete(temporaryPath, /*recurse=*/false);
 
     std::ofstream output(temporaryPath, std::ios::binary | std::ios::trunc);
     if (!output)
@@ -1105,14 +1121,16 @@ bool NpakWriter::Write(
         return fail("npak: failed while finalising the header");
     output.close();
 
-    std::error_code renameError;
-    std::filesystem::remove(destination, renameError);
-    std::filesystem::rename(temporaryPath, destination, renameError);
-    if (renameError)
+    (void)NLS::Core::GetFileSystem().Delete(destination.string(), /*recurse=*/false);
+    // AtomicMove: a copy fallback would leave the archive at both paths, which the single-file commit forbids.
+    std::string renameDiagnostics;
+    if (!NLS::Core::GetFileSystem().AtomicMove(temporaryPath, destination.string(),
+            &renameDiagnostics))
     {
-        std::filesystem::remove(temporaryPath, renameError);
+        // Cleanup of the temp file before reporting the commit failure; the result was never read.
+        (void)NLS::Core::GetFileSystem().Delete(temporaryPath, /*recurse=*/false);
         return fail("npak: cannot commit '" + destination.string() + "'");
     }
     return true;
 }
-} // namespace NLS::Core::Assets
+} // namespace NLS::Core

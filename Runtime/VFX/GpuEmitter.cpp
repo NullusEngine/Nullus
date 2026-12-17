@@ -1,4 +1,5 @@
-#include "GpuEmitter.h"
+﻿#include "GpuEmitter.h"
+#include "Containers/Vector.h"
 #include <cstdio>
 #include "VfxParameterValidation.h"
 
@@ -13,7 +14,7 @@ namespace NLS::VFX
 struct GpuEmitter::BoundsReadback
 {
     ParticleBounds bounds{};
-    Render::RHI::RHIReadbackResult readback;
+    Render::RHIReadbackResult readback;
     uint64_t frameId = 0;
     uint64_t revision = 0;
 };
@@ -26,9 +27,9 @@ std::mutex& AbandonedBoundsMutex()
     return mutex;
 }
 
-std::vector<std::shared_ptr<void>>& AbandonedBoundsStorage()
+NLS::Vector<std::shared_ptr<void>, NLS::Base::AllocationCategory::Rendering>& AbandonedBoundsStorage()
 {
-    static std::vector<std::shared_ptr<void>> readbacks;
+    static NLS::Vector<std::shared_ptr<void>, NLS::Base::AllocationCategory::Rendering> readbacks;
     return readbacks;
 }
 
@@ -66,7 +67,7 @@ void GpuEmitter::RetireAbandonedBoundsReadbacks()
     });
 }
 
-bool GpuEmitter::Initialize(std::shared_ptr<Render::RHI::RHIDevice> device, const EmitterAsset& asset,
+bool GpuEmitter::Initialize(std::shared_ptr<Render::RHIDevice> device, const EmitterAsset& asset,
     const EmitterPrograms& programs, const GpuEmitterShaders& shaders, std::string& error,std::span<const ParameterDefinition> parameters,
     const std::shared_ptr<GpuEventBuffer>& events)
 {
@@ -75,12 +76,12 @@ bool GpuEmitter::Initialize(std::shared_ptr<Render::RHI::RHIDevice> device, cons
     { error = "GPU emitter requires GPU programs, no pending recording and no CPU PhysX collision"; return false; }
     EmissionScheduler emission;
     if (!emission.Initialize(asset,error)) return false;
-    Detail::ParameterTypes types;
-    if (!Detail::AddParameterTypes(types, parameters, error) || !Detail::AddParameterTypes(types, programs.spawn, error) || !Detail::AddParameterTypes(types, programs.update, error) || !Detail::AddParameterTypes(types, programs.emitterUpdate, error) || !Detail::AddParameterTypes(types, programs.emitterSpawn, error))
+    ParameterTypes types;
+    if (!AddParameterTypes(types, parameters, error) || !AddParameterTypes(types, programs.spawn, error) || !AddParameterTypes(types, programs.update, error) || !AddParameterTypes(types, programs.emitterUpdate, error) || !AddParameterTypes(types, programs.emitterSpawn, error))
         return false;
     for (size_t i = 0; i < programs.stages.size(); ++i)
-        if (!Detail::AddParameterTypes(types,programs.stages[i].program,error) ||
-            (i < asset.simulationStages.size() && !Detail::AddStageControlTypes(types,asset.simulationStages[i].bindings,error))) return false;
+        if (!AddParameterTypes(types,programs.stages[i].program,error) ||
+            (i < asset.simulationStages.size() && !AddStageControlTypes(types,asset.simulationStages[i].bindings,error))) return false;
     uint64_t scalars = 0;
     for (const auto& attribute : asset.attributes) scalars += ComponentCount(attribute.type);
     if (uint64_t(asset.capacity)*scalars*sizeof(float) > 512u*1024u*1024u)
@@ -104,9 +105,9 @@ bool GpuEmitter::Initialize(std::shared_ptr<Render::RHI::RHIDevice> device, cons
         if (!data.EnsureScratch(error)) return false;
     }
     catch (const std::invalid_argument& exception) { error = exception.what(); return false; }
-    const auto create = [&](const Render::RHI::RHIShaderModuleDesc& shader, const char* entry, bool compaction)
+    const auto create = [&](const Render::RHIShaderModuleDesc& shader, const char* entry, bool compaction)
     {
-        if (shader.entryPoint != entry) { error = std::string("GPU emitter kernel mismatch: ")+entry; return std::shared_ptr<Render::RHI::RHIComputePipeline>{}; }
+        if (shader.entryPoint != entry) { error = std::string("GPU emitter kernel mismatch: ")+entry; return std::shared_ptr<Render::RHIComputePipeline>{}; }
         return compaction ? data.CreateCompactionPipeline(shader,error) : data.CreatePipeline(shader,error);
     };
     auto begin = create(shaders.beginSpawn,"BeginSpawn",false); if (!begin) return false;
@@ -190,7 +191,7 @@ bool GpuEmitter::CaptureStages(const std::unordered_map<std::string,Value>& para
     execution = std::move(candidate); error.clear(); return true;
 }
 
-std::shared_ptr<const GpuFramePacket> GpuEmitter::RecordFrame(Render::RHI::RHICommandBuffer& commands,
+std::shared_ptr<const GpuFramePacket> GpuEmitter::RecordFrame(Render::RHICommandBuffer& commands,
     uint64_t frameId, double deltaTime, std::string& error)
 {
     if (!std::isfinite(deltaTime) || deltaTime < 0 || deltaTime > 1)
@@ -200,7 +201,7 @@ std::shared_ptr<const GpuFramePacket> GpuEmitter::RecordFrame(Render::RHI::RHICo
     return RecordSteps(commands,frameId,std::span(steps.data(),deltaTime > 0 ? count : 0),error);
 }
 
-std::shared_ptr<const GpuFramePacket> GpuEmitter::RecordSteps(Render::RHI::RHICommandBuffer& commands,
+std::shared_ptr<const GpuFramePacket> GpuEmitter::RecordSteps(Render::RHICommandBuffer& commands,
     uint64_t frameId,std::span<const double> steps,std::string& error,
     const std::shared_ptr<const GpuFramePacket>& previous,bool finalize)
 {
@@ -372,7 +373,7 @@ std::shared_ptr<const GpuFramePacket> GpuEmitter::RecordSteps(Render::RHI::RHICo
     renderData.values = data.AttributeBuffer(); renderData.counters = data.CounterBuffer();
     packet->m_bounds = m_bounds->Prepare(renderData,error);
     if (!packet->m_bounds) return {};
-    if (Render::Context::RecordComputeDispatchInputs(commands,packet->m_bounds->dispatches) != packet->m_bounds->dispatches.size())
+    if (Render::RecordComputeDispatchInputs(commands,packet->m_bounds->dispatches) != packet->m_bounds->dispatches.size())
     { error = "GPU frame bounds recording failed"; return {}; }
     data.m_bounds = packet->m_bounds->bounds;
     m_pending = packet;
@@ -425,7 +426,7 @@ void GpuEmitter::QueueEvents(std::span<const GpuEventSpawn> events)
 
 bool GpuEmitter::SetParameter(std::string name, Value value)
 {
-    if (!Detail::ValidParameter(m_parameterTypes,name,value)) return false;
+    if (!ValidParameter(m_parameterTypes,name,value)) return false;
     const bool controlsStage = std::any_of(m_stages.begin(),m_stages.end(),[&](const auto& stage) { return stage.bindings.enabled == name || stage.bindings.iterations == name; });
     if (controlsStage)
     {
@@ -438,7 +439,7 @@ bool GpuEmitter::SetParameter(std::string name, Value value)
 bool GpuEmitter::SetParameters(const std::unordered_map<std::string,Value>& parameters)
 {
     for (const auto& [name,value] : parameters)
-        if (!Detail::ValidParameter(m_parameterTypes,name,value)) return false;
+        if (!ValidParameter(m_parameterTypes,name,value)) return false;
     std::vector<SimulationStageExecution> execution; std::string error;
     if (!CaptureStages(parameters,execution,error)) return false;
     m_parameters = parameters; return true;
@@ -446,7 +447,7 @@ bool GpuEmitter::SetParameters(const std::unordered_map<std::string,Value>& para
 
 bool GpuEmitter::BeginOrderingBoundsReadback(const GpuFramePacket& packet, std::string& error)
 {
-    using namespace Render::RHI;
+    using namespace NLS::Render;
     RetireAbandonedBoundsReadbacks();
     if (!packet.m_bounds || !packet.m_bounds->device || !packet.m_bounds->bounds)
     { error = "GPU frame does not expose completed bounds storage"; return false; }
@@ -499,11 +500,11 @@ bool GpuEmitter::PollOrderingBoundsReadback(std::string& error)
         return true;
     }
     auto readback = m_pendingBoundsReadback;
-    Render::RHI::RHICompletionStatus status;
+    Render::RHICompletionStatus status;
     if (readback->readback.completion)
         status = readback->readback.completion->Poll();
     else
-        status = {Render::RHI::RHICompletionStatusCode::Success,{}};
+        status = {Render::RHICompletionStatusCode::Success,{}};
     if (!status.IsComplete())
     {
         error.clear();

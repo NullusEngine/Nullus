@@ -1,6 +1,6 @@
 #include "Rendering/RHI/Backends/DX12/DX12FormatUtils.h"
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
 #if defined(_WIN32)
     namespace

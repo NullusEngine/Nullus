@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Editor::Debug
+namespace NLS::Editor
 {
 struct EngineWorkspaceProject
 {

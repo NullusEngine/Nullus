@@ -1,12 +1,14 @@
 #include "Settings/EditorSettings.h"
 
 #include "Gen/MetaGenerated.h"
+#include "Filesystem/IniFile.h"
 
 #include <Reflection/ReflectionDatabase.h>
 
 #include <algorithm>
+#include <map>
 
-namespace NLS::Editor::Settings
+namespace NLS::Editor
 {
 namespace
 {
@@ -28,69 +30,64 @@ uint64_t ToUInt64(const int value)
 
 EditorDebugDrawSettingsObject& EditorSettings::GetDebugDrawSettingsObject()
 {
-    static EditorDebugDrawSettingsObject object;
-    return object;
+    return EditorDebugDrawSettingsObject::Instance();
 }
 
 EditorSceneToolSettingsObject& EditorSettings::GetSceneToolSettingsObject()
 {
-    static EditorSceneToolSettingsObject object;
-    return object;
+    return EditorSceneToolSettingsObject::Instance();
 }
 
 EditorSceneViewSettingsObject& EditorSettings::GetSceneViewSettingsObject()
 {
-    static EditorSceneViewSettingsObject object;
-    return object;
+    return EditorSceneViewSettingsObject::Instance();
 }
 
 EditorGameViewSettingsObject& EditorSettings::GetGameViewSettingsObject()
 {
-    static EditorGameViewSettingsObject object;
-    return object;
+    return EditorGameViewSettingsObject::Instance();
 }
 
 EditorConsoleSettingsObject& EditorSettings::GetConsoleSettingsObject()
 {
-    static EditorConsoleSettingsObject object;
-    return object;
+    return EditorConsoleSettingsObject::Instance();
 }
 
 EditorRenderingSettingsObject& EditorSettings::GetRenderingSettingsObject()
 {
-    static EditorRenderingSettingsObject object;
-    return object;
+    return EditorRenderingSettingsObject::Instance();
 }
 
 EditorViewSettingsObject& EditorSettings::GetViewSettingsObject()
 {
-    static EditorViewSettingsObject object;
-    return object;
+    return EditorViewSettingsObject::Instance();
 }
 
 EditorUIDesignerSettingsObject& EditorSettings::GetUIDesignerSettingsObject()
 {
-    static EditorUIDesignerSettingsObject object;
-    return object;
+    return EditorUIDesignerSettingsObject::Instance();
 }
 
 EditorRuntimeSettingsObject& EditorSettings::GetRuntimeSettingsObject()
 {
-    static EditorRuntimeSettingsObject object;
-    return object;
+    return EditorRuntimeSettingsObject::Instance();
 }
 
 EditorLargeSceneSettingsObject& EditorSettings::GetLargeSceneSettingsObject()
 {
-    static EditorLargeSceneSettingsObject object;
-    return object;
+    return EditorLargeSceneSettingsObject::Instance();
 }
 
-Render::Settings::RenderDocSettings EditorSettings::BuildRenderDocSettings()
+EditorGeneralSettingsObject& EditorSettings::GetGeneralSettingsObject()
+{
+    return EditorGeneralSettingsObject::Instance();
+}
+
+Render::RenderDocSettings EditorSettings::BuildRenderDocSettings()
 {
     const auto& runtime = GetRuntimeSettingsObject();
 
-    Render::Settings::RenderDocSettings settings;
+    Render::RenderDocSettings settings;
     settings.enabled = runtime.renderDocEnabled;
     settings.autoOpenReplayUI = runtime.renderDocAutoOpenReplayUI;
     // The startup capture frame count is a launch option: it is read from the
@@ -98,20 +95,22 @@ Render::Settings::RenderDocSettings EditorSettings::BuildRenderDocSettings()
     return settings;
 }
 
-Render::Settings::EngineDiagnosticsSettings EditorSettings::BuildDiagnosticsSettings()
+Render::EngineDiagnosticsSettings EditorSettings::BuildDiagnosticsSettings()
 {
     return {};
 }
 
-Engine::Rendering::LargeSceneSettings EditorSettings::BuildLargeSceneSettings()
+Engine::LargeSceneSettings EditorSettings::BuildLargeSceneSettings()
 {
     const auto& editor = GetLargeSceneSettingsObject();
 
-    auto settings = Engine::Rendering::LargeSceneSettings::Defaults();
+    auto settings = Engine::LargeSceneSettings::Defaults();
     settings.enableSpatialIndex = editor.enableSpatialIndex;
     settings.enableParallelVisibility = editor.enableParallelVisibility;
     settings.enableLOD = editor.enableLOD;
     settings.enableHLOD = editor.enableHLOD;
+    settings.lodBias = (std::max)(0.01f, editor.lodBias);
+    settings.lodHysteresis = (std::max)(0.0f, editor.lodHysteresis);
     settings.enableHZBOcclusion = editor.enableHZBOcclusion;
     settings.maxVisibilityJobs = ToUInt32(editor.maxVisibilityJobs);
     settings.parallelVisibilityPrimitiveThreshold = ToSize(editor.parallelVisibilityPrimitiveThreshold);
@@ -127,77 +126,121 @@ Engine::Rendering::LargeSceneSettings EditorSettings::BuildLargeSceneSettings()
     return settings;
 }
 
+EditorPlayerSettingsObject& EditorSettings::GetPlayerSettingsObject()
+{
+    return EditorPlayerSettingsObject::Instance();
+}
+
+EditorGraphicsSettingsObject& EditorSettings::GetGraphicsSettingsObject()
+{
+    return EditorGraphicsSettingsObject::Instance();
+}
+
+EditorDebuggingSettingsObject& EditorSettings::GetDebuggingSettingsObject()
+{
+    return EditorDebuggingSettingsObject::Instance();
+}
+
+void EditorSettings::SyncProjectSettingsFromIni(Filesystem::IniFile& ini)
+{
+    auto& player = GetPlayerSettingsObject();
+    auto& graphics = GetGraphicsSettingsObject();
+    auto& debugging = GetDebuggingSettingsObject();
+    const auto has = [&](const char* key) { return ini.IsKeyExisting(key); };
+    if (has("gravity")) player.gravity = ini.GetOrDefault<float>("gravity", player.gravity);
+    if (has("x_resolution")) player.xResolution = ini.GetOrDefault<int>("x_resolution", player.xResolution);
+    if (has("y_resolution")) player.yResolution = ini.GetOrDefault<int>("y_resolution", player.yResolution);
+    if (has("fullscreen")) player.fullscreen = ini.GetOrDefault<bool>("fullscreen", player.fullscreen);
+    if (has("vsync")) player.vsync = ini.GetOrDefault<bool>("vsync", player.vsync);
+    if (has("dev_build")) player.devBuild = ini.GetOrDefault<bool>("dev_build", player.devBuild);
+    if (has("graphics_backend")) graphics.graphicsBackend = ini.GetOrDefault<std::string>("graphics_backend", graphics.graphicsBackend);
+    if (has("enable_threaded_rendering")) graphics.threadedRendering = ini.GetOrDefault<bool>("enable_threaded_rendering", graphics.threadedRendering);
+    if (has("multi_sampling")) graphics.multiSampling = ini.GetOrDefault<bool>("multi_sampling", graphics.multiSampling);
+    if (has("enable_light_grid")) graphics.enableLightGrid = ini.GetOrDefault<bool>("enable_light_grid", graphics.enableLightGrid);
+    if (has("enable_lod")) graphics.enableLOD = ini.GetOrDefault<bool>("enable_lod", graphics.enableLOD);
+    if (has("enable_hlod")) graphics.enableHLOD = ini.GetOrDefault<bool>("enable_hlod", graphics.enableHLOD);
+    if (has("enable_hzb_occlusion")) graphics.enableHZBOcclusion = ini.GetOrDefault<bool>("enable_hzb_occlusion", graphics.enableHZBOcclusion);
+    if (has("samples")) graphics.samples = ini.GetOrDefault<int>("samples", graphics.samples);
+    if (has("csharp_debugging")) debugging.csharpDebugging = ini.GetOrDefault<bool>("csharp_debugging", debugging.csharpDebugging);
+    if (has("lua_panda_debugging")) debugging.luaPandaDebugging = ini.GetOrDefault<bool>("lua_panda_debugging", debugging.luaPandaDebugging);
+    if (has("lua_panda_port")) debugging.luaPandaPort = ini.GetOrDefault<int>("lua_panda_port", debugging.luaPandaPort);
+    if (has("stop_on_entry")) debugging.stopOnEntry = ini.GetOrDefault<bool>("stop_on_entry", debugging.stopOnEntry);
+    if (has("vscode_path")) debugging.vscodePath = ini.GetOrDefault<std::string>("vscode_path", debugging.vscodePath);
+}
+
+bool EditorSettings::RemoveProjectSettingsKeysFromIni(Filesystem::IniFile& ini)
+{
+    static constexpr const char* keys[]{
+        "gravity", "x_resolution", "y_resolution", "fullscreen", "vsync", "dev_build",
+        "graphics_backend", "enable_threaded_rendering", "multi_sampling", "samples",
+        "csharp_debugging", "lua_panda_debugging", "lua_panda_port", "stop_on_entry", "vscode_path",
+        "enable_light_grid", "enable_lod", "enable_hlod", "enable_hzb_occlusion"};
+    bool changed = false;
+    for (const char* key : keys)
+        changed = ini.Remove(key) || changed;
+    return changed;
+}
+
+namespace
+{
+
+std::vector<std::string> SplitPipe(const std::string& value)
+{
+    std::vector<std::string> parts;
+    size_t begin = 0;
+    while (begin <= value.size())
+    {
+        const auto end = value.find('|', begin);
+        parts.push_back(value.substr(begin, end == std::string::npos ? std::string::npos : end - begin));
+        if (end == std::string::npos)
+            break;
+        begin = end + 1;
+    }
+    return parts;
+}
+}
+
 void EditorSettings::RegisterSettingObjects(EditorSettingsRegistry& p_registry)
 {
     NLS_META_GENERATED_LINK_FUNCTION();
     meta::ReflectionDatabase::Instance();
-    p_registry.Register({ "editor.game-view", "Game View", "Editor/Game View", EditorSettingPersistenceScope::User,
-        [] { return meta::Variant(GetGameViewSettingsObject(), meta::variant_policy::NoCopy {}); }, NLS_TYPEOF(EditorGameViewSettingsObject) });
-    p_registry.Register({ "editor.console", "Console", "Editor/Console", EditorSettingPersistenceScope::User,
-        [] { return meta::Variant(GetConsoleSettingsObject(), meta::variant_policy::NoCopy {}); }, NLS_TYPEOF(EditorConsoleSettingsObject) });
-    p_registry.Register({
-        "editor.runtime",
-        "Runtime",
-        "Editor/Runtime",
-        EditorSettingPersistenceScope::User,
-        [] { return meta::Variant(GetRuntimeSettingsObject(), meta::variant_policy::NoCopy {}); },
-        NLS_TYPEOF(EditorRuntimeSettingsObject)
-    });
-    p_registry.Register({
-        "editor.debug-draw",
-        "Debug Draw",
-        "Editor/Debugging",
-        EditorSettingPersistenceScope::User,
-        [] { return meta::Variant(GetDebugDrawSettingsObject(), meta::variant_policy::NoCopy {}); },
-        NLS_TYPEOF(EditorDebugDrawSettingsObject)
-    });
-    p_registry.Register({
-        "editor.scene-tools",
-        "Scene Tools",
-        "Editor/Scene View",
-        EditorSettingPersistenceScope::User,
-        [] { return meta::Variant(GetSceneToolSettingsObject(), meta::variant_policy::NoCopy {}); },
-        NLS_TYPEOF(EditorSceneToolSettingsObject)
-    });
-    p_registry.Register({
-        "editor.scene-view",
-        "Scene View",
-        "Editor/Scene View",
-        EditorSettingPersistenceScope::User,
-        [] { return meta::Variant(GetSceneViewSettingsObject(), meta::variant_policy::NoCopy {}); },
-        NLS_TYPEOF(EditorSceneViewSettingsObject)
-    });
-    p_registry.Register({
-        "editor.rendering",
-        "Rendering",
-        "Editor/Rendering",
-        EditorSettingPersistenceScope::User,
-        [] { return meta::Variant(GetRenderingSettingsObject(), meta::variant_policy::NoCopy {}); },
-        NLS_TYPEOF(EditorRenderingSettingsObject)
-    });
-    p_registry.Register({
-        "editor.view",
-        "Views",
-        "Editor/Views",
-        EditorSettingPersistenceScope::User,
-        [] { return meta::Variant(GetViewSettingsObject(), meta::variant_policy::NoCopy {}); },
-        NLS_TYPEOF(EditorViewSettingsObject)
-    });
-    p_registry.Register({
-        "editor.ui-designer",
-        "UI Designer",
-        "Editor/UI Designer",
-        EditorSettingPersistenceScope::User,
-        [] { return meta::Variant(GetUIDesignerSettingsObject(), meta::variant_policy::NoCopy {}); },
-        NLS_TYPEOF(EditorUIDesignerSettingsObject)
-    });
-    p_registry.Register({
-        "editor.large-scene",
-        "Large Scene",
-        "Editor/Rendering",
-        EditorSettingPersistenceScope::User,
-        [] { return meta::Variant(GetLargeSceneSettingsObject(), meta::variant_policy::NoCopy {}); },
-        NLS_TYPEOF(EditorLargeSceneSettingsObject)
-    });
+    for (const auto& type : meta::Type::GetTypes())
+    {
+        if (!type.IsValid())
+            continue;
+        const auto* tag = type.GetMeta().GetProperty<meta::Tag>();
+        if (tag == nullptr || !tag->HasTag("SettingsProvider"))
+            continue;
+        const auto parts = SplitPipe(std::string(tag->GetTag("SettingsProvider")));
+        if (parts.size() != 4)
+            continue;
+        EditorSettingObject object;
+        object.id = parts[0];
+        object.categoryPath = parts[1];
+        object.displayName = parts[2];
+        object.scope = parts[3] == "Project" ? EditorSettingPersistenceScope::Project
+                                             : EditorSettingPersistenceScope::User;
+        object.type = type;
+        const auto singleton = type.GetStaticMethod("SingletonVariant");
+        if (!singleton.IsValid())
+            continue;
+        // Declaration-driven discovery: the struct itself provides its shared
+        // instance through a reflected static function; no central table.
+        object.makeVariant = [singleton] {
+            auto result = singleton.Invoke<>();
+            // A Variant return value is boxed by the function invoker.
+            if (result.GetType() == NLS_TYPEOF(meta::Variant))
+                return result.GetValue<meta::Variant>();
+            return result;
+        };
+        object.makeDefaultVariant = [type] {
+            auto result = type.GetDynamicConstructor().Invoke();
+            // Dynamic constructors hand back a raw T*; rewrap at the struct type.
+            if (void* raw = result.GetRawPointer())
+                return meta::Variant(raw, type, meta::raw_object);
+            return result;
+        };
+        p_registry.Register(std::move(object));
+    }
 }
 }

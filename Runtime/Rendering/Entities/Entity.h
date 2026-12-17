@@ -5,7 +5,7 @@
 
 #include <Math/Transform.h>
 #include "RenderDef.h"
-namespace NLS::Render::Entities
+namespace NLS::Render
 {
 	/**
 	* Represents an entity with a transformation in space

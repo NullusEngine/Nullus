@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+
 #include "Components/Component.h"
 #include "Components/MeshFilter.h"
 #include "Components/MeshRenderer.h"
@@ -29,15 +30,16 @@
 #include "Reflection/TypeCreator.h"
 #include "SceneSystem/Scene.h"
 #include "Serialize/ObjectGraphDocument.h"
-#include "Serialize/ObjectGraphPPtr.h"
+#include "Serialize/ObjectGraphObjectRef.h"
 #include "Serialize/ObjectGraphWriter.h"
 #include "Serialize/ObjectReferenceResolver.h"
 #include "Serialize/PrefabDocument.h"
 #include "Serialize/ScenePhysicsSettingsSerialization.h"
+#include "Serialize/SceneCollisionSettingsSerialization.h"
 #include "Vector2.h"
 #include "Vector4.h"
 
-namespace NLS::Engine::Serialize
+namespace NLS::Engine
 {
     enum class UnknownTypePolicy
     {
@@ -77,7 +79,7 @@ namespace NLS::Engine::Serialize
 
     struct SceneInstantiationResult
     {
-        std::unique_ptr<SceneSystem::Scene> scene;
+        std::unique_ptr<Scene> scene;
         SerializationDiagnosticList diagnostics;
     };
 
@@ -145,7 +147,7 @@ namespace NLS::Engine::Serialize
                 if (IsInstantiableRecordState(object.state))
                 {
                     const auto type = NLS::meta::Type::GetFromName(object.typeName);
-                    if (type.IsValid() && type.DerivesFrom(NLS_TYPEOF(Components::Component)))
+                    if (type.IsValid() && type.DerivesFrom(NLS_TYPEOF(Component)))
                         ++plan.componentRecordCount;
                 }
 
@@ -214,7 +216,7 @@ namespace NLS::Engine::Serialize
             return result;
         }
 
-        static std::unique_ptr<SceneSystem::Scene> InstantiateScene(const ObjectGraphDocument& document)
+        static std::unique_ptr<Scene> InstantiateScene(const ObjectGraphDocument& document)
         {
             return InstantiateSceneStrict(document);
         }
@@ -246,19 +248,19 @@ namespace NLS::Engine::Serialize
             return result;
         }
 
-        static std::unique_ptr<SceneSystem::Scene> InstantiateSceneStrict(const ObjectGraphDocument& document)
+        static std::unique_ptr<Scene> InstantiateSceneStrict(const ObjectGraphDocument& document)
         {
             return InstantiateSceneStrict(document, {});
         }
 
-        static std::unique_ptr<SceneSystem::Scene> InstantiateSceneStrict(
+        static std::unique_ptr<Scene> InstantiateSceneStrict(
             const ObjectGraphDocument& document,
             const InstantiationProgressCallback& progressCallback)
         {
             return InstantiateSceneStrict(document, progressCallback, {});
         }
 
-        static std::unique_ptr<SceneSystem::Scene> InstantiateSceneStrict(
+        static std::unique_ptr<Scene> InstantiateSceneStrict(
             const ObjectGraphDocument& document,
             const InstantiationProgressCallback& progressCallback,
             const LoadPolicy& policy)
@@ -272,16 +274,35 @@ namespace NLS::Engine::Serialize
         }
 
     private:
-        static std::unique_ptr<SceneSystem::Scene> InstantiateValidatedScene(
+        static std::unique_ptr<Scene> InstantiateValidatedScene(
             const ObjectGraphDocument& document,
             const InstantiationProgressCallback& progressCallback,
             const LoadPolicy& policy)
         {
             const auto* sceneRecord = FindRecord(document, document.root);
-            if (!sceneRecord || !RecordTypeMatches<NLS::Engine::SceneSystem::Scene>(*sceneRecord))
+            if (!sceneRecord || !RecordTypeMatches<NLS::Engine::Scene>(*sceneRecord))
                 return nullptr;
 
-            auto scene = std::make_unique<SceneSystem::Scene>();
+            // Every forward reference resolved while building the scene reserves
+            // an InstanceID. If this attempt fails part way, those reservations
+            // have no owner and would stay consumed forever, so the sweep below
+            // drops whatever the attempt did not bind. It is scoped to this
+            // attempt rather than to the whole load so a failure here cannot
+            // disturb identities an earlier successful load created.
+            const std::size_t reservationMark = PersistentManager::Instance().ReservationMark();
+            struct ReservationRollback
+            {
+                std::size_t mark = 0u;
+                bool committed = false;
+                ~ReservationRollback()
+                {
+                    if (!committed)
+                        PersistentManager::Instance().ReleaseReservationsSince(mark);
+                }
+            } rollback{reservationMark};
+
+            auto scene = std::make_unique<Scene>();
+
             if (!PersistentManager::Instance().BindObjectGraphId(*scene, *scene, document.root))
                 return nullptr;
             PersistentManager::Instance().BindObjectGraphDocumentId(*scene, document.documentId);
@@ -296,9 +317,14 @@ namespace NLS::Engine::Serialize
             }
             if (const auto* physics = FindProperty(*sceneRecord, "physics"))
             {
-                SceneSystem::ScenePhysicsSettings settings;
+                ScenePhysicsSettings settings;
                 std::string error;
                 if (!ReadScenePhysicsSettings(physics->value, settings, error) || !scene->SetPhysicsSettings(settings, error)) return nullptr;
+            }
+            if(const auto* collision=FindProperty(*sceneRecord,"collisionFiltering"))
+            {
+                SceneCollisionSettings settings; std::string error;
+                if(!ReadSceneCollisionSettings(collision->value,settings,error) || !SetSceneCollisionSettings(*scene,settings,error)) return nullptr;
             }
             InstanceContext context;
             context.document = &document;
@@ -306,7 +332,10 @@ namespace NLS::Engine::Serialize
 
             const auto* gameObjects = FindProperty(*sceneRecord, "gameObjects");
             if (!gameObjects || gameObjects->value.GetKind() != PropertyValue::Kind::Array)
+            {
+                rollback.committed = true;
                 return scene;
+            }
 
             const auto& gameObjectReferences = gameObjects->value.GetArray();
             const auto gameObjectCount = std::max<size_t>(gameObjectReferences.size(), 1u);
@@ -330,6 +359,7 @@ namespace NLS::Engine::Serialize
                 if (!gameObject)
                     continue;
 
+
                 context.gameObjects.emplace(record->id, gameObject);
                 sceneGameObjects.push_back(gameObject);
                 ++createdGameObjectCount;
@@ -341,6 +371,7 @@ namespace NLS::Engine::Serialize
                         "Creating GameObject: " + gameObject->GetName());
                 }
             }
+
 
             const auto objectCount = std::max<size_t>(document.objects.size(), 1u);
             size_t appliedObjectCount = 0;
@@ -366,6 +397,7 @@ namespace NLS::Engine::Serialize
                 }
                 ApplyGameObjectState(*gameObject, object);
                 InstantiateComponents(document, object, *gameObject, context, policy);
+
             }
 
             size_t resolvedObjectCount = 0;
@@ -388,17 +420,23 @@ namespace NLS::Engine::Serialize
                 }
             }
 
+
             BindLocalObjectReferences(context);
+
             scene->AddGameObjects(sceneGameObjects);
+
             auto& identities = PersistentManager::Instance();
             for (const auto& [id, object] : context.gameObjects)
                 if (!identities.BindObjectGraphId(*scene, *object, id)) return nullptr;
             for (const auto& [id, component] : context.components)
                 if (!identities.BindObjectGraphId(*scene, *component, id)) return nullptr;
+            for (const auto& object : document.objects)
+                identities.BindObjectGraphLocalIdentifier(*scene, object.id, object.localIdentifierInFile);
 
             if (progressCallback)
                 ReportProgress(progressCallback, 0.92f, "Rebuilding scene runtime caches");
             scene->RebuildRuntimeCachesAfterLoad();
+            rollback.committed = true;
             return scene;
         }
 
@@ -410,14 +448,14 @@ namespace NLS::Engine::Serialize
             return graph;
         }
 
-        static PrefabInstantiationResult InstantiatePrefab(const PrefabDocument& prefab, SceneSystem::Scene& scene)
+        static PrefabInstantiationResult InstantiatePrefab(const PrefabDocument& prefab, Scene& scene)
         {
             return InstantiatePrefab(prefab, scene, {});
         }
 
         static PrefabInstantiationResult InstantiatePrefab(
             const PrefabDocument& prefab,
-            SceneSystem::Scene& scene,
+            Scene& scene,
             const LoadPolicy& policy)
         {
             if (!prefab.graph.overrides.empty())
@@ -432,7 +470,7 @@ namespace NLS::Engine::Serialize
 
         static PrefabInstantiationResult InstantiatePrefabGraph(
             const ObjectGraphDocument& graph,
-            SceneSystem::Scene& scene,
+            Scene& scene,
             const LoadPolicy& policy)
         {
             return InstantiatePrefabGraph(graph, scene, policy, nullptr);
@@ -440,11 +478,12 @@ namespace NLS::Engine::Serialize
 
         static PrefabInstantiationResult InstantiatePrefabGraph(
             const ObjectGraphDocument& graph,
-            SceneSystem::Scene& scene,
+            Scene& scene,
             const LoadPolicy& policy,
             const PrefabInstantiatePlan* instantiatePlan)
         {
-            namespace Profiling = NLS::Base::Profiling;
+            namespace Profiling = Base;
+
 
             PrefabInstantiationResult result;
             const auto* compiledPlan = GetCompatiblePrefabInstantiatePlan(graph, instantiatePlan);
@@ -535,6 +574,7 @@ namespace NLS::Engine::Serialize
                 allocateScope.AddCounter("reservedObjectCount", instantiableObjectCount);
             }
 
+
             {
                 Profiling::PerformanceStageScope restoreGameObjectsScope(
                     Profiling::PerformanceStageDomain::Prefab,
@@ -594,6 +634,7 @@ namespace NLS::Engine::Serialize
                     gameObjectStatePropertyLookupCount);
             }
 
+
             {
                 Profiling::PerformanceStageScope createComponentsScope(
                     Profiling::PerformanceStageDomain::Prefab,
@@ -652,6 +693,7 @@ namespace NLS::Engine::Serialize
                     "linearRecordLookupCount",
                     context.linearRecordLookupCount - linearLookupStart);
             }
+
 
             {
                 Profiling::PerformanceStageScope deserializeScope(
@@ -728,6 +770,7 @@ namespace NLS::Engine::Serialize
                     context.linearRecordLookupCount - linearLookupStart);
             }
 
+
             {
                 Profiling::PerformanceStageScope bindScope(
                     Profiling::PerformanceStageDomain::Prefab,
@@ -746,6 +789,7 @@ namespace NLS::Engine::Serialize
                 bindScope.AddCounter("meshResourceLookupCount", context.meshResourceLookupCount);
                 bindScope.AddCounter("materialResourceLookupCount", context.materialResourceLookupCount);
             }
+
 
             {
                 Profiling::PerformanceStageScope fixupScope(
@@ -779,6 +823,7 @@ namespace NLS::Engine::Serialize
                 fixupScope.AddCounter("parentFixupCount", parentFixupCount);
             }
 
+
             result.root = FindGameObject(context, graph.root);
             if (result.root)
             {
@@ -789,11 +834,13 @@ namespace NLS::Engine::Serialize
                 registerScope.AddCounter("rendererCount", context.meshRendererCount);
                 registerScope.AddCounter("objectCount", context.gameObjects.size());
                 registerScope.AddCounter("componentCount", context.componentBindings.size());
+
                 scene.AddGameObject(
                     result.root,
                     policy.deferActivation
-                        ? SceneSystem::Scene::AddGameObjectActivation::Deferred
-                        : SceneSystem::Scene::AddGameObjectActivation::Immediate);
+                        ? Scene::AddGameObjectActivation::Deferred
+                        : Scene::AddGameObjectActivation::Immediate);
+
             }
 
             {
@@ -886,15 +933,15 @@ namespace NLS::Engine::Serialize
             const PrefabInstantiatePlan* instantiatePlan = nullptr;
             std::unordered_map<ObjectId, const ObjectRecord*> objectRecordsById;
             std::unordered_map<ObjectId, GameObject*> gameObjects;
-            std::unordered_map<ObjectId, Components::Component*> components;
+            std::unordered_map<ObjectId, Component*> components;
             std::unordered_map<ObjectId, std::pair<size_t, size_t>> componentBindingSpansByGameObject;
-            std::vector<std::pair<Components::Component*, const ObjectRecord*>> componentBindings;
+            std::vector<std::pair<Component*, const ObjectRecord*>> componentBindings;
             std::vector<size_t> assetReferenceBindingIndices;
             size_t meshRendererCount = 0u;
-            std::unordered_map<std::string, Core::ResourceManagement::MeshManager::Mesh*> meshResourcesByNormalizedPath;
-            std::unordered_map<std::string, Core::ResourceManagement::MaterialManager::Material*> materialResourcesByNormalizedPath;
-            std::unordered_map<std::string, Core::ResourceManagement::MeshManager::Mesh*> meshResourcesByResolvedReferencePath;
-            std::unordered_map<std::string, Core::ResourceManagement::MaterialManager::Material*> materialResourcesByResolvedReferencePath;
+            std::unordered_map<std::string, Core::MeshManager::Mesh*> meshResourcesByNormalizedPath;
+            std::unordered_map<std::string, Core::MaterialManager::Material*> materialResourcesByNormalizedPath;
+            std::unordered_map<std::string, Core::MeshManager::Mesh*> meshResourcesByResolvedReferencePath;
+            std::unordered_map<std::string, Core::MaterialManager::Material*> materialResourcesByResolvedReferencePath;
             size_t indexedRecordLookupCount = 0u;
             size_t linearRecordLookupCount = 0u;
             size_t meshReferenceCacheHitCount = 0u;
@@ -1159,7 +1206,7 @@ namespace NLS::Engine::Serialize
                     continue;
 
                 const auto type = NLS::meta::Type::GetFromName(object.typeName);
-                if (type.IsValid() && type.DerivesFrom(NLS_TYPEOF(Components::Component)))
+                if (type.IsValid() && type.DerivesFrom(NLS_TYPEOF(Component)))
                     ++count;
             }
             return count;
@@ -1380,16 +1427,14 @@ namespace NLS::Engine::Serialize
                 name == "layer";
         }
 
-        static bool IsNoGraphProperty(const std::string&)
+        static bool IsComponentGraphProperty(const std::string& name)
         {
-            return false;
+            return name == "enabled";
         }
 
         static bool IsBatchedTransformProperty(const std::string& name)
         {
-            return name == "localPosition" ||
-                name == "localRotation" ||
-                name == "localScale";
+            return IsComponentGraphProperty(name) || name == "localPosition" || name == "localRotation" || name == "localScale";
         }
 
         template<typename ComponentType>
@@ -1419,9 +1464,9 @@ namespace NLS::Engine::Serialize
 
         static bool IsDeferredAssetProperty(const ObjectRecord& record, const std::string& name)
         {
-            if (RecordTypeMatchesComponent<Components::MeshFilter>(record))
+            if (RecordTypeMatchesComponent<MeshFilter>(record))
                 return name == "mesh";
-            if (RecordTypeMatchesComponent<Components::MeshRenderer>(record))
+            if (RecordTypeMatchesComponent<MeshRenderer>(record))
                 return name == "materials";
             return false;
         }
@@ -1696,7 +1741,7 @@ namespace NLS::Engine::Serialize
                     continue;
 
                 context.components.emplace(componentRecord->id, component);
-                if (component->GetType() == NLS_TYPEOF(Components::MeshRenderer))
+                if (component->GetType() == NLS_TYPEOF(MeshRenderer))
                     ++context.meshRendererCount;
                 if (HasExternalAssetReferenceBindingProperty(*componentRecord))
                     context.assetReferenceBindingIndices.push_back(context.componentBindings.size());
@@ -1727,7 +1772,7 @@ namespace NLS::Engine::Serialize
                     continue;
 
                 context.components.emplace(componentPlan.sourceObject, component);
-                if (component->GetType() == NLS_TYPEOF(Components::MeshRenderer))
+                if (component->GetType() == NLS_TYPEOF(MeshRenderer))
                     ++context.meshRendererCount;
                 if (componentPlan.hasExternalAssetReferenceBindingProperty)
                     context.assetReferenceBindingIndices.push_back(context.componentBindings.size());
@@ -1816,9 +1861,9 @@ namespace NLS::Engine::Serialize
             return restoredComponentCount;
         }
 
-        static Components::Component* EnsureComponent(GameObject& gameObject, const ObjectRecord& record, size_t index)
+        static Component* EnsureComponent(GameObject& gameObject, const ObjectRecord& record, size_t index)
         {
-            if (RecordTypeMatchesComponent<Components::TransformComponent>(record))
+            if (RecordTypeMatchesComponent<TransformComponent>(record))
             {
                 auto* transform = gameObject.GetTransform();
                 if (transform)
@@ -1827,7 +1872,7 @@ namespace NLS::Engine::Serialize
             }
 
             const auto type = NLS::meta::Type::GetFromName(record.typeName);
-            if (!type.IsValid() || !type.DerivesFrom(NLS_TYPEOF(Components::Component)))
+            if (!type.IsValid() || !type.DerivesFrom(NLS_TYPEOF(Component)))
                 return nullptr;
 
             if (index < gameObject.GetComponents().size())
@@ -1841,7 +1886,7 @@ namespace NLS::Engine::Serialize
         }
 
         static void ApplyComponentState(
-            Components::Component& component,
+            Component& component,
             const ObjectRecord& record,
             const LoadPolicy& policy = {})
         {
@@ -1853,14 +1898,14 @@ namespace NLS::Engine::Serialize
             if (component.DeserializeObjectGraphProperties(record.properties))
                 return;
 
-            if (RecordTypeMatchesComponent<Components::TransformComponent>(record) &&
+            if (RecordTypeMatchesComponent<TransformComponent>(record) &&
                 TryApplyBatchedTransformState(component, record))
             {
                 ApplyReflectedFields(component, record, IsBatchedTransformProperty, &policy, nullptr);
                 return;
             }
 
-            ApplyReflectedFields(component, record, IsNoGraphProperty, &policy, nullptr);
+            ApplyReflectedFields(component, record, IsComponentGraphProperty, &policy, nullptr);
         }
 
     public:
@@ -1869,7 +1914,7 @@ namespace NLS::Engine::Serialize
         // Keeping the replay entry point here prevents editor code from
         // reimplementing the graph conversion rules.
         static bool ApplyComponentSnapshot(
-            Components::Component& component,
+            Component& component,
             const ObjectRecord& record,
             const LoadPolicy& policy = {})
         {
@@ -1887,7 +1932,7 @@ namespace NLS::Engine::Serialize
     private:
 
         static bool TryApplyBatchedTransformState(
-            Components::Component& component,
+            Component& component,
             const ObjectRecord& record)
         {
             const auto* positionProperty = FindProperty(record, "localPosition");
@@ -1902,7 +1947,7 @@ namespace NLS::Engine::Serialize
             if (!position.has_value() || !rotation.has_value() || !scale.has_value())
                 return false;
 
-            static_cast<Components::TransformComponent&>(component).SetLocalTransform(
+            static_cast<TransformComponent&>(component).SetLocalTransform(
                 *position,
                 *rotation,
                 *scale);
@@ -1962,14 +2007,14 @@ namespace NLS::Engine::Serialize
             const ObjectRecord& record,
             const PropertyRecord& property)
         {
-            if (RecordTypeMatchesComponent<Components::MeshRenderer>(record) &&
+            if (RecordTypeMatchesComponent<MeshRenderer>(record) &&
                 property.name == "materials" &&
                 property.value.GetKind() == PropertyValue::Kind::Array)
             {
                 const auto& values = property.value.GetArray();
                 const auto materialCount = std::min(
                     values.size(),
-                    static_cast<size_t>(Components::MeshRenderer::kMaxMaterialCount));
+                    static_cast<size_t>(MeshRenderer::kMaxMaterialCount));
                 size_t count = 0u;
                 for (size_t index = 0u; index < materialCount; ++index)
                     count += CountExternalAssetReferenceElements(values[index]);
@@ -1984,7 +2029,7 @@ namespace NLS::Engine::Serialize
             switch (value.GetKind())
             {
             case PropertyValue::Kind::ObjectReference:
-                return value.GetObjectReference().guid.IsValid() ? 1u : 0u;
+                return value.GetObjectReference().IsAsset() ? 1u : 0u;
             case PropertyValue::Kind::Array:
             {
                 size_t count = 0u;
@@ -2017,12 +2062,27 @@ namespace NLS::Engine::Serialize
                 return;
 
             ReflectionApplyTelemetry telemetry;
-            const auto collectTelemetry = NLS::Base::Profiling::PerformanceStageScope::GetActiveStats() != nullptr;
+            const auto collectTelemetry = NLS::Base::PerformanceStageScope::GetActiveStats() != nullptr;
 
             for (const auto& property : record.properties)
             {
                 if (isGraphProperty && isGraphProperty(property.name))
                     continue;
+
+                if (isGraphProperty == IsGameObjectDirectOrGraphProperty)
+                {
+                    auto& gameObject = static_cast<GameObject&>(object);
+                    if (property.name == "iconId" && property.value.GetKind() == PropertyValue::Kind::String)
+                    {
+                        gameObject.SetIconId(property.value.GetString());
+                        continue;
+                    }
+                    if (property.name == "staticEditorFlags" && property.value.GetKind() == PropertyValue::Kind::Integer && std::in_range<int32_t>(property.value.GetInteger()))
+                    {
+                        gameObject.SetStaticEditorFlags(static_cast<int32_t>(property.value.GetInteger()));
+                        continue;
+                    }
+                }
 
                 const auto fieldLookupStart = collectTelemetry ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
                 const auto field = type.GetField(property.name);
@@ -2032,15 +2092,22 @@ namespace NLS::Engine::Serialize
                 ++telemetry.fieldLookupCount;
                 if (!field.IsValid() || field.IsReadOnly())
                 {
+                    if (property.name == "isStatic" && property.value.GetKind() == PropertyValue::Kind::Bool)
+                    {
+                        if (auto* gameObject = dynamic_cast<GameObject*>(&object);
+                            gameObject && !FindProperty(record, "staticEditorFlags"))
+                            gameObject->SetIsStatic(property.value.GetBool());
+                        continue;
+                    }
                     // Object graphs written before UIDocumentReference stored
                     // the Canvas document as a plain string field. Read that
                     // legacy shape once; new writes only emit document.
                     if (property.name == "documentPath" &&
                         property.value.GetKind() == PropertyValue::Kind::String)
                     {
-                        if (auto* canvas = dynamic_cast<Components::UICanvasComponent*>(&object))
+                        if (auto* canvas = dynamic_cast<UICanvasComponent*>(&object))
                         {
-                            canvas->SetDocumentReference(UI::UIDocumentReference({}, property.value.GetString()));
+                            canvas->SetDocumentReference(NLS::UI::UIDocumentReference({}, property.value.GetString()));
                             continue;
                         }
                     }
@@ -2052,10 +2119,10 @@ namespace NLS::Engine::Serialize
                     // Animation, audio, input and Sprite components retain stable IDs and
                     // resolve them when used. The mesh/material hint pass
                     // does not handle these references.
-                    field.GetType() != NLS_TYPEOF(PPtr<Assets::AnimationAsset>) &&
-                    field.GetType() != NLS_TYPEOF(PPtr<Assets::AudioClip>) &&
-                    field.GetType() != NLS_TYPEOF(PPtr<Assets::InputActionsAsset>) &&
-                    field.GetType() != NLS_TYPEOF(PPtr<Assets::SpriteAsset>) &&
+                    field.GetType() != NLS_TYPEOF(ObjectRef<AnimationAsset>) &&
+                    field.GetType() != NLS_TYPEOF(ObjectRef<AudioClip>) &&
+                    field.GetType() != NLS_TYPEOF(ObjectRef<InputActionsAsset>) &&
+                    field.GetType() != NLS_TYPEOF(ObjectRef<SpriteAsset>) &&
                     (ContainsAssetReference(property.value) || IsDeferredAssetProperty(record, property.name)))
                 {
                     continue;
@@ -2135,7 +2202,7 @@ namespace NLS::Engine::Serialize
 
         static void RecordReflectionApplyTelemetry(const ReflectionApplyTelemetry& telemetry)
         {
-            auto* stats = NLS::Base::Profiling::PerformanceStageScope::GetActiveStats();
+            auto* stats = NLS::Base::PerformanceStageScope::GetActiveStats();
             if (stats == nullptr)
                 return;
 
@@ -2343,7 +2410,7 @@ namespace NLS::Engine::Serialize
         }
 
         static void RecordReflectionSubstage(
-            NLS::Base::Profiling::PerformanceStageStats& stats,
+            NLS::Base::PerformanceStageStats& stats,
             const char* stageName,
             std::chrono::microseconds duration,
             uint64_t propertyCount)
@@ -2351,10 +2418,10 @@ namespace NLS::Engine::Serialize
             if (propertyCount == 0u)
                 return;
 
-            NLS::Base::Profiling::PerformanceStageSample sample;
-            sample.domain = NLS::Base::Profiling::PerformanceStageDomain::Prefab;
+            NLS::Base::PerformanceStageSample sample;
+            sample.domain = NLS::Base::PerformanceStageDomain::Prefab;
             sample.stageName = stageName;
-            sample.thread = NLS::Base::Profiling::PerformanceStageThread::Main;
+            sample.thread = NLS::Base::PerformanceStageThread::Main;
             sample.duration = duration;
             sample.counters.emplace("propertyCount", propertyCount);
             stats.Record(sample);
@@ -2373,24 +2440,24 @@ namespace NLS::Engine::Serialize
             const PropertyValue& value)
         {
             const auto fieldType = field.GetType();
-            if (fieldType.IsArray() && Internal::IsPPtrTypeName(fieldType.GetArrayType()))
+            if (fieldType.IsArray() && NLS::Engine::Internal::IsObjectRefTypeName(fieldType.GetArrayType()))
             {
-                switch (Internal::ApplyPPtrArrayOrThrow(instance, field, value))
+                switch (NLS::Engine::Internal::ApplyObjectRefArrayOrThrow(instance, field, value))
                 {
-                case Internal::PPtrApplyResult::Applied:
+                case NLS::Engine::Internal::ObjectRefApplyResult::Applied:
                     return EngineObjectReferenceApplyResult::Applied;
-                case Internal::PPtrApplyResult::ShapeMismatch:
+                case NLS::Engine::Internal::ObjectRefApplyResult::ShapeMismatch:
                     return EngineObjectReferenceApplyResult::ShapeMismatch;
                 }
             }
 
-            if (Internal::IsPPtrTypeName(fieldType))
+            if (NLS::Engine::Internal::IsObjectRefTypeName(fieldType))
             {
-                switch (Internal::ApplyPPtrValueOrThrow(instance, field, value))
+                switch (NLS::Engine::Internal::ApplyObjectRefValueOrThrow(instance, field, value))
                 {
-                case Internal::PPtrApplyResult::Applied:
+                case NLS::Engine::Internal::ObjectRefApplyResult::Applied:
                     return EngineObjectReferenceApplyResult::Applied;
-                case Internal::PPtrApplyResult::ShapeMismatch:
+                case NLS::Engine::Internal::ObjectRefApplyResult::ShapeMismatch:
                     return EngineObjectReferenceApplyResult::ShapeMismatch;
                 }
             }
@@ -2409,30 +2476,30 @@ namespace NLS::Engine::Serialize
             const InstanceContext& context,
             bool array)
         {
-            auto resolve = [&context](const PropertyValue& item) -> PPtr<T>
+            auto resolve = [&context](const PropertyValue& item) -> ObjectRef<T>
             {
                 if (item.GetKind() != PropertyValue::Kind::ObjectReference)
                     return {};
                 const auto& reference = item.GetObjectReference();
-                if (reference.guid.IsValid())
-                    return PPtr<T>(PersistentManager::Instance().ObjectIdentifierToInstanceID(reference));
+                if (reference.IsAsset())
+                    return ObjectRef<T>(PersistentManager::Instance().ObjectIdentifierToInstanceID(reference));
                 const auto id = context.document->ResolveObjectReference(reference);
                 if (!id)
                     return {};
                 if constexpr (std::is_same_v<T, GameObject>)
                 {
                     const auto found = context.gameObjects.find(*id);
-                    return found == context.gameObjects.end() ? PPtr<T>{} : PPtr<T>(found->second);
+                    return found == context.gameObjects.end() ? ObjectRef<T>{} : ObjectRef<T>(found->second);
                 }
                 else
                 {
                     const auto found = context.components.find(*id);
-                    return found == context.components.end() ? PPtr<T>{} : PPtr<T>(found->second);
+                    return found == context.components.end() ? ObjectRef<T>{} : ObjectRef<T>(dynamic_cast<T*>(found->second));
                 }
             };
             if (array && value.GetKind() == PropertyValue::Kind::Array)
             {
-                NLS::Array<PPtr<T>> references;
+                NLS::Array<ObjectRef<T>> references;
                 for (const auto& item : value.GetArray())
                     references.push_back(resolve(item));
                 field.SetValue(instance, NLS::meta::Variant(references));
@@ -2449,16 +2516,23 @@ namespace NLS::Engine::Serialize
                 const auto type = component->GetType();
                 for (const auto& property : record->properties)
                 {
-                    const auto field = type.GetField(property.name);
+                    const auto kind = property.value.GetKind();
+                    if (kind != PropertyValue::Kind::ObjectReference && kind != PropertyValue::Kind::Array)
+                        continue;
+                    const auto& field = type.GetField(property.name);
                     if (!field.IsValid() || field.IsReadOnly())
                         continue;
                     const auto fieldType = field.GetType();
                     const bool array = fieldType.IsArray();
                     const auto target = array ? fieldType.GetArrayType() : fieldType;
-                    if (target == NLS_TYPEOF(PPtr<GameObject>))
+                    if (target == NLS_TYPEOF(ObjectRef<GameObject>))
                         BindLocalObjectReferenceField<GameObject>(instance, field, property.value, context, array);
-                    else if (target == NLS_TYPEOF(PPtr<Components::Component>))
-                        BindLocalObjectReferenceField<Components::Component>(instance, field, property.value, context, array);
+                    else if (target == NLS_TYPEOF(ObjectRef<Component>))
+                        BindLocalObjectReferenceField<Component>(instance, field, property.value, context, array);
+                    else if (target == NLS_TYPEOF(ObjectRef<RigidbodyComponent>))
+                        BindLocalObjectReferenceField<RigidbodyComponent>(instance, field, property.value, context, array);
+                    else if (target == NLS_TYPEOF(ObjectRef<Rigidbody2DComponent>))
+                        BindLocalObjectReferenceField<Rigidbody2DComponent>(instance, field, property.value, context, array);
                 }
             }
         }
@@ -2469,49 +2543,46 @@ namespace NLS::Engine::Serialize
             const PropertyRecord& property,
             InstanceContext& context)
         {
-            if (RecordTypeMatchesComponent<Components::MeshFilter>(record) && property.name == "mesh")
+            if (RecordTypeMatchesComponent<MeshFilter>(record) && property.name == "mesh")
             {
-                if (object.GetType() != NLS_TYPEOF(Components::MeshFilter) ||
-                    property.value.GetKind() != PropertyValue::Kind::ObjectReference ||
-                    !property.value.GetObjectReference().guid.IsValid())
+                if (object.GetType() != NLS_TYPEOF(MeshFilter) || property.value.GetKind() != PropertyValue::Kind::ObjectReference || !property.value.GetObjectReference().IsAsset())
                 {
                     return;
                 }
-                auto* meshFilter = static_cast<Components::MeshFilter*>(&object);
+                auto* meshFilter = static_cast<MeshFilter*>(&object);
 
                 const auto path = ResolveAssetReferencePath(property.value.GetObjectReference());
                 if (path.empty() ||
-                    !Core::ServiceLocator::Contains<Core::ResourceManagement::MeshManager>())
+                    !Core::ServiceLocator::Contains<Core::MeshManager>())
                 {
                     return;
                 }
 
-                auto& meshManager = NLS_SERVICE(Core::ResourceManagement::MeshManager);
+                auto& meshManager = NLS_SERVICE(Core::MeshManager);
                 if (auto* mesh = FindCachedMeshResource(meshManager, path, context))
                     meshFilter->SetResolvedMeshFromReference(mesh);
                 return;
             }
 
-            if (RecordTypeMatchesComponent<Components::MeshRenderer>(record) && property.name == "materials")
+            if (RecordTypeMatchesComponent<MeshRenderer>(record) && property.name == "materials")
             {
-                if (object.GetType() != NLS_TYPEOF(Components::MeshRenderer) ||
+                if (object.GetType() != NLS_TYPEOF(MeshRenderer) ||
                     property.value.GetKind() != PropertyValue::Kind::Array ||
-                    !Core::ServiceLocator::Contains<Core::ResourceManagement::MaterialManager>())
+                    !Core::ServiceLocator::Contains<Core::MaterialManager>())
                 {
                     return;
                 }
-                auto* meshRenderer = static_cast<Components::MeshRenderer*>(&object);
+                auto* meshRenderer = static_cast<MeshRenderer*>(&object);
 
-                auto& materialManager = NLS_SERVICE(Core::ResourceManagement::MaterialManager);
+                auto& materialManager = NLS_SERVICE(Core::MaterialManager);
                 const auto& values = property.value.GetArray();
                 const auto materialCount = std::min(
                     values.size(),
-                    static_cast<size_t>(Components::MeshRenderer::kMaxMaterialCount));
+                    static_cast<size_t>(MeshRenderer::kMaxMaterialCount));
                 for (size_t index = 0; index < materialCount; ++index)
                 {
                     const auto& value = values[index];
-                    if (value.GetKind() != PropertyValue::Kind::ObjectReference ||
-                        !value.GetObjectReference().guid.IsValid())
+                    if (value.GetKind() != PropertyValue::Kind::ObjectReference || !value.GetObjectReference().IsAsset())
                     {
                         continue;
                     }
@@ -2762,7 +2833,7 @@ namespace NLS::Engine::Serialize
             case PropertyValue::Kind::ObjectReference:
             {
                 const auto& reference = value.GetObjectReference();
-                return reference.guid.IsValid() ? nlohmann::json(reference.filePath) : nlohmann::json(nullptr);
+                return reference.IsAsset() ? nlohmann::json(reference.filePath) : nlohmann::json(nullptr);
             }
             case PropertyValue::Kind::Array:
             {
@@ -2788,7 +2859,7 @@ namespace NLS::Engine::Serialize
             switch (value.GetKind())
             {
             case PropertyValue::Kind::ObjectReference:
-                return value.GetObjectReference().guid.IsValid();
+                return value.GetObjectReference().IsAsset();
             case PropertyValue::Kind::Array:
                 return std::any_of(
                     value.GetArray().begin(),
@@ -2811,47 +2882,45 @@ namespace NLS::Engine::Serialize
         }
 
         static void ApplyDeferredAssetReferenceHints(
-            Components::Component& component,
+            Component& component,
             const ObjectRecord& record,
             InstanceContext& context,
             const LoadPolicy& policy)
         {
             if (policy.skipDeferredAssetReferenceCacheLookup)
             {
-                if (RecordTypeMatchesComponent<Components::MeshFilter>(record) &&
-                    component.GetType() == NLS_TYPEOF(Components::MeshFilter))
+                if (RecordTypeMatchesComponent<MeshFilter>(record) &&
+                    component.GetType() == NLS_TYPEOF(MeshFilter))
                 {
-                    auto* meshFilter = static_cast<Components::MeshFilter*>(&component);
+                    auto* meshFilter = static_cast<MeshFilter*>(&component);
                     const auto* mesh = FindProperty(record, "mesh");
-                    if (mesh && mesh->value.GetKind() == PropertyValue::Kind::ObjectReference &&
-                        mesh->value.GetObjectReference().guid.IsValid())
+                    if (mesh && mesh->value.GetKind() == PropertyValue::Kind::ObjectReference && mesh->value.GetObjectReference().IsAsset())
                     {
                         meshFilter->SetDeferredMeshObjectIdentifierHint(mesh->value.GetObjectReference());
                     }
                     return;
                 }
 
-                if (RecordTypeMatchesComponent<Components::MeshRenderer>(record) &&
-                    component.GetType() == NLS_TYPEOF(Components::MeshRenderer))
+                if (RecordTypeMatchesComponent<MeshRenderer>(record) &&
+                    component.GetType() == NLS_TYPEOF(MeshRenderer))
                 {
-                    auto* meshRenderer = static_cast<Components::MeshRenderer*>(&component);
+                    auto* meshRenderer = static_cast<MeshRenderer*>(&component);
                     const auto* materials = FindProperty(record, "materials");
                     if (!materials || materials->value.GetKind() != PropertyValue::Kind::Array)
                         return;
 
-                    NLS::Array<NLS::Engine::Serialize::ObjectIdentifier> references;
+                    NLS::Array<NLS::Engine::ObjectIdentifier> references;
                     NLS::Array<std::string> paths;
                     const auto& values = materials->value.GetArray();
                     const auto materialCount = std::min(
                         values.size(),
-                        static_cast<size_t>(Components::MeshRenderer::kMaxMaterialCount));
+                        static_cast<size_t>(MeshRenderer::kMaxMaterialCount));
                     references.reserve(materialCount);
                     paths.reserve(materialCount);
                     for (size_t index = 0u; index < materialCount; ++index)
                     {
                         const auto& value = values[index];
-                        if (value.GetKind() == PropertyValue::Kind::ObjectReference &&
-                            value.GetObjectReference().guid.IsValid())
+                        if (value.GetKind() == PropertyValue::Kind::ObjectReference && value.GetObjectReference().IsAsset())
                         {
                             references.push_back(value.GetObjectReference());
                             paths.push_back(ResolveAssetReferencePath(value.GetObjectReference()));
@@ -2870,34 +2939,33 @@ namespace NLS::Engine::Serialize
                 return;
             }
 
-            NLS::Base::Profiling::PerformanceStageScope hintScope(
-                NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+            NLS::Base::PerformanceStageScope hintScope(
+                NLS::Base::PerformanceStageDomain::Prefab,
                 "ApplyDeferredAssetReferenceHints",
-                NLS::Base::Profiling::PerformanceStageThread::Main);
-            if (RecordTypeMatchesComponent<Components::MeshFilter>(record) &&
-                component.GetType() == NLS_TYPEOF(Components::MeshFilter))
+                NLS::Base::PerformanceStageThread::Main);
+            if (RecordTypeMatchesComponent<MeshFilter>(record) &&
+                component.GetType() == NLS_TYPEOF(MeshFilter))
             {
-                NLS::Base::Profiling::PerformanceStageScope meshHintScope(
-                    NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+                NLS::Base::PerformanceStageScope meshHintScope(
+                    NLS::Base::PerformanceStageDomain::Prefab,
                     "ApplyDeferredMeshReferenceHint",
-                    NLS::Base::Profiling::PerformanceStageThread::Main);
-                auto* meshFilter = static_cast<Components::MeshFilter*>(&component);
+                    NLS::Base::PerformanceStageThread::Main);
+                auto* meshFilter = static_cast<MeshFilter*>(&component);
                 const auto* mesh = FindProperty(record, "mesh");
-                if (mesh && mesh->value.GetKind() == PropertyValue::Kind::ObjectReference &&
-                    mesh->value.GetObjectReference().guid.IsValid())
+                if (mesh && mesh->value.GetKind() == PropertyValue::Kind::ObjectReference && mesh->value.GetObjectReference().IsAsset())
                 {
                     const auto& reference = mesh->value.GetObjectReference();
                     const auto path = ResolveAssetReferencePath(reference);
                     meshFilter->SetDeferredMeshObjectIdentifierHint(reference);
                     if (policy.skipDeferredAssetReferenceCacheLookup)
                         return;
-                    if (Core::ServiceLocator::Contains<Core::ResourceManagement::MeshManager>())
+                    if (Core::ServiceLocator::Contains<Core::MeshManager>())
                     {
-                        auto& meshManager = NLS_SERVICE(Core::ResourceManagement::MeshManager);
-                        NLS::Base::Profiling::PerformanceStageScope meshLookupScope(
-                            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+                        auto& meshManager = NLS_SERVICE(Core::MeshManager);
+                        NLS::Base::PerformanceStageScope meshLookupScope(
+                            NLS::Base::PerformanceStageDomain::Prefab,
                             "FindCachedMeshResource",
-                            NLS::Base::Profiling::PerformanceStageThread::Main);
+                            NLS::Base::PerformanceStageThread::Main);
                         if (auto* cached = FindCachedMeshResource(meshManager, path, context))
                         {
                             meshFilter->SetResolvedMeshFromReference(cached);
@@ -2908,30 +2976,30 @@ namespace NLS::Engine::Serialize
                 return;
             }
 
-            if (RecordTypeMatchesComponent<Components::MeshRenderer>(record) &&
-                component.GetType() == NLS_TYPEOF(Components::MeshRenderer))
+            if (RecordTypeMatchesComponent<MeshRenderer>(record) &&
+                component.GetType() == NLS_TYPEOF(MeshRenderer))
             {
-                NLS::Base::Profiling::PerformanceStageScope materialHintScope(
-                    NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+                NLS::Base::PerformanceStageScope materialHintScope(
+                    NLS::Base::PerformanceStageDomain::Prefab,
                     "ApplyDeferredMaterialReferenceHints",
-                    NLS::Base::Profiling::PerformanceStageThread::Main);
-                auto* meshRenderer = static_cast<Components::MeshRenderer*>(&component);
+                    NLS::Base::PerformanceStageThread::Main);
+                auto* meshRenderer = static_cast<MeshRenderer*>(&component);
                 const auto* materials = FindProperty(record, "materials");
                 if (!materials || materials->value.GetKind() != PropertyValue::Kind::Array)
                     return;
 
-                NLS::Array<NLS::Engine::Serialize::ObjectIdentifier> references;
+                NLS::Array<NLS::Engine::ObjectIdentifier> references;
                 NLS::Array<std::string> paths;
                 const auto& values = materials->value.GetArray();
                 const auto materialCount = std::min(
                     values.size(),
-                    static_cast<size_t>(Components::MeshRenderer::kMaxMaterialCount));
+                    static_cast<size_t>(MeshRenderer::kMaxMaterialCount));
                 references.reserve(materialCount);
                 paths.reserve(materialCount);
                 for (size_t index = 0u; index < materialCount; ++index)
                 {
                     const auto& value = values[index];
-                    if (value.GetKind() == PropertyValue::Kind::ObjectReference && value.GetObjectReference().guid.IsValid())
+                    if (value.GetKind() == PropertyValue::Kind::ObjectReference && value.GetObjectReference().IsAsset())
                     {
                         references.push_back(value.GetObjectReference());
                         paths.push_back(ResolveAssetReferencePath(value.GetObjectReference()));
@@ -2946,19 +3014,19 @@ namespace NLS::Engine::Serialize
                 meshRenderer->SetMaterialPathHints(paths);
                 if (policy.skipDeferredAssetReferenceCacheLookup)
                     return;
-                if (Core::ServiceLocator::Contains<Core::ResourceManagement::MaterialManager>())
+                if (Core::ServiceLocator::Contains<Core::MaterialManager>())
                 {
                     for (size_t index = 0; index < paths.size(); ++index)
                     {
                         if (paths[index].empty())
                             continue;
 
-                        NLS::Base::Profiling::PerformanceStageScope materialLookupScope(
-                            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+                        NLS::Base::PerformanceStageScope materialLookupScope(
+                            NLS::Base::PerformanceStageDomain::Prefab,
                             "FindCachedMaterialResource",
-                            NLS::Base::Profiling::PerformanceStageThread::Main);
+                            NLS::Base::PerformanceStageThread::Main);
                         if (auto* cached = FindCachedMaterialResource(
-                                NLS_SERVICE(Core::ResourceManagement::MaterialManager),
+                                NLS_SERVICE(Core::MaterialManager),
                                 paths[index],
                                 context))
                         {
@@ -2969,8 +3037,8 @@ namespace NLS::Engine::Serialize
             }
         }
 
-        static Core::ResourceManagement::MeshManager::Mesh* FindCachedMeshResource(
-            Core::ResourceManagement::MeshManager& meshManager,
+        static Core::MeshManager::Mesh* FindCachedMeshResource(
+            Core::MeshManager& meshManager,
             const std::string& path,
             InstanceContext& context)
         {
@@ -2989,8 +3057,8 @@ namespace NLS::Engine::Serialize
             ++context.meshResourceLookupCount;
             const auto candidates = BuildEquivalentResourcePathCandidates(
                 path,
-                Core::ResourceManagement::MeshManager::ResolveResourcePath(path),
-                Core::ResourceManagement::MeshManager::ProjectAssetsRoot());
+                Core::MeshManager::ResolveResourcePath(path),
+                Core::MeshManager::ProjectAssetsRoot());
             auto* resource = FindCachedResourceByEquivalentPath(
                 meshManager,
                 candidates,
@@ -3001,8 +3069,8 @@ namespace NLS::Engine::Serialize
             return resource;
         }
 
-        static Core::ResourceManagement::MaterialManager::Material* FindCachedMaterialResource(
-            Core::ResourceManagement::MaterialManager& materialManager,
+        static Core::MaterialManager::Material* FindCachedMaterialResource(
+            Core::MaterialManager& materialManager,
             const std::string& path,
             InstanceContext& context)
         {
@@ -3021,8 +3089,8 @@ namespace NLS::Engine::Serialize
             ++context.materialResourceLookupCount;
             const auto candidates = BuildEquivalentResourcePathCandidates(
                 path,
-                Core::ResourceManagement::MaterialManager::ResolveResourcePath(path),
-                Core::ResourceManagement::MeshManager::ProjectAssetsRoot());
+                Core::MaterialManager::ResolveResourcePath(path),
+                Core::MeshManager::ProjectAssetsRoot());
             auto* resource = FindCachedResourceByEquivalentPath(
                 materialManager,
                 candidates,
@@ -3176,12 +3244,19 @@ namespace NLS::Engine::Serialize
         static void AnalyzeScenePhysicsSettings(const ObjectGraphDocument& document, SerializationDiagnosticList& diagnostics)
         {
             const auto* root = FindRecord(document, document.root);
-            if (!root || !RecordTypeMatches<SceneSystem::Scene>(*root)) return;
-            size_t count = 0;
+            if (!root || !RecordTypeMatches<Scene>(*root)) return;
+            size_t count = 0,collisionCount=0;
             for (const auto& property : root->properties)
             {
+                if(property.name=="collisionFiltering")
+                {
+                    SceneCollisionSettings settings; std::string error;
+                    if(++collisionCount>1 || !ReadSceneCollisionSettings(property.value,settings,error))
+                        diagnostics.Add({SerializationDiagnosticCode::InvalidPropertyType,SerializationDiagnosticSeverity::Error,collisionCount>1?"Duplicate scene collision settings.":error});
+                    continue;
+                }
                 if (property.name != "physics") continue;
-                SceneSystem::ScenePhysicsSettings settings;
+                ScenePhysicsSettings settings;
                 std::string error;
                 if (++count > 1 || !ReadScenePhysicsSettings(property.value, settings, error))
                     diagnostics.Add({SerializationDiagnosticCode::InvalidPropertyType, SerializationDiagnosticSeverity::Error,
@@ -3215,9 +3290,9 @@ namespace NLS::Engine::Serialize
 
         static bool IsGeneratedEngineTypeName(std::string_view typeName)
         {
-            return typeName == Components::TransformComponent::StaticMetaTypeName() ||
+            return typeName == TransformComponent::StaticMetaTypeName() ||
                 typeName == GameObject::StaticMetaTypeName() ||
-                typeName == SceneSystem::Scene::StaticMetaTypeName();
+                typeName == Scene::StaticMetaTypeName();
         }
 
         static void AnalyzeReflectedObjectReferenceShapes(
@@ -3225,54 +3300,59 @@ namespace NLS::Engine::Serialize
             const LoadPolicy& policy,
             SerializationDiagnosticList& diagnostics)
         {
+            using Validator = bool (*)(const PropertyValue&);
+            struct ReferenceFields
+            {
+                meta::Type type;
+                std::unordered_map<std::string_view, Validator> validators;
+            };
+            // The string views borrow names from this document only.
+            std::unordered_map<std::string_view, ReferenceFields> types;
             for (const auto& object : document.objects)
             {
                 if (!IsInstantiableRecordState(object.state))
                     continue;
-
-                const auto type = NLS::meta::Type::GetFromName(object.typeName);
-                if (!type.IsValid())
+                auto [owner, added] = types.try_emplace(object.typeName);
+                auto& fields = owner->second;
+                if (added)
+                    fields.type = meta::Type::GetFromName(object.typeName);
+                if (!fields.type.IsValid())
                     continue;
 
                 for (const auto& property : object.properties)
                 {
-                    const auto field = type.GetField(property.name);
-                    if (!field.IsValid())
+                    if (policy.deferAssetReferenceResolution && IsDeferredAssetProperty(object, property.name))
                         continue;
-
-                    if (policy.deferAssetReferenceResolution &&
-                        IsDeferredAssetProperty(object, property.name))
+                    auto [item, unresolved] = fields.validators.try_emplace(property.name, nullptr);
+                    if (unresolved)
                     {
-                        continue;
+                        const auto& field = fields.type.GetField(property.name);
+                        if (!field.IsValid())
+                            continue;
+                        const auto fieldType = field.GetType();
+                        const bool array = fieldType.IsArray();
+                        if (Internal::IsObjectRefTypeName(array ? fieldType.GetArrayType() : fieldType))
+                            item->second = array ? IsObjectRefArrayPropertyValue : IsObjectRefPropertyValue;
                     }
-
-                    const auto fieldType = field.GetType();
-                    if (fieldType.IsArray() && Internal::IsPPtrTypeName(fieldType.GetArrayType()))
-                    {
-                        if (!IsPPtrArrayPropertyValue(property.value))
-                            AddInvalidObjectReferenceDiagnostic(policy, diagnostics, object, property);
-                        continue;
-                    }
-
-                    if (Internal::IsPPtrTypeName(fieldType) && !IsPPtrPropertyValue(property.value))
+                    if (item->second && !item->second(property.value))
                         AddInvalidObjectReferenceDiagnostic(policy, diagnostics, object, property);
                 }
             }
         }
 
-        static bool IsPPtrPropertyValue(const PropertyValue& value)
+        static bool IsObjectRefPropertyValue(const PropertyValue& value)
         {
             return value.GetKind() == PropertyValue::Kind::ObjectReference;
         }
 
-        static bool IsPPtrArrayPropertyValue(const PropertyValue& value)
+        static bool IsObjectRefArrayPropertyValue(const PropertyValue& value)
         {
             if (value.GetKind() != PropertyValue::Kind::Array)
                 return false;
 
             for (const auto& item : value.GetArray())
             {
-                if (!IsPPtrPropertyValue(item))
+                if (!IsObjectRefPropertyValue(item))
                     return false;
             }
             return true;
@@ -3323,15 +3403,14 @@ namespace NLS::Engine::Serialize
             {
                 const auto& reference = value.GetObjectReference();
                 if (reference.IsAsset() &&
-                    Core::ServiceLocator::Contains<Assets::RuntimeAssetDatabase>() &&
+                    Core::ServiceLocator::Contains<RuntimeAssetDatabase>() &&
                     ResolveRuntimeAssetReferenceEntry(reference) == nullptr)
                 {
                     AddMissingAssetDiagnostic(policy, diagnostics);
                     break;
                 }
 
-                if (!reference.guid.IsValid() &&
-                    (reference.fileType != FileType::NonAssetType || !reference.filePath.empty()))
+                if (!reference.IsValid() && (reference.fileType != FileType::NonAssetType || !reference.filePath.empty()))
                 {
                     AddMissingAssetDiagnostic(policy, diagnostics);
                 }

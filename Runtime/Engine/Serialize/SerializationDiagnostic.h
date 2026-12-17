@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Engine::Serialize
+namespace NLS::Engine
 {
     enum class SerializationDiagnosticCode
     {
@@ -16,6 +16,7 @@ namespace NLS::Engine::Serialize
         InvalidPropertyType,
         MissingAsset,
         DanglingReference,
+        HistoricalReference,
         InvalidPrefabOverride,
         OwnershipCycle,
         OrphanedOwnedObject

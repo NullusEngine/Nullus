@@ -1,0 +1,50 @@
+<?visual-tree-asset version="1"?>
+<NXML xmlns:ui="nullus:ui">
+  <style src="Launcher.nss" />
+  <ui:VisualElement name="launcher-root" class="launcher-root">
+    <ui:VisualElement name="hub-work-area" class="hub-work-area">
+      <ui:VisualElement name="hub-sidebar" class="hub-sidebar">
+        <ui:VisualElement name="hub-sidebar-brand" class="hub-sidebar-brand">
+          <ui:Image name="hub-sidebar-logo" class="hub-sidebar-logo" />
+          <ui:VisualElement name="hub-sidebar-brand-copy" class="hub-sidebar-brand-copy">
+            <ui:Label name="hub-sidebar-title" class="hub-sidebar-title" />
+            <ui:Label name="hub-sidebar-version" class="hub-sidebar-version" />
+          </ui:VisualElement>
+        </ui:VisualElement>
+        <ui:Shape name="hub-sidebar-divider" class="hub-sidebar-divider" />
+        <ui:VisualElement name="hub-navigation" class="hub-navigation">
+          <ui:Button name="hub-nav-projects" class="hub-nav-item">
+            <ui:Shape name="hub-nav-projects-accent" class="hub-nav-accent" />
+            <ui:Image name="hub-nav-projects-icon" class="hub-nav-icon" />
+            <ui:Label name="hub-nav-projects-label" class="hub-nav-label" />
+          </ui:Button>
+          <ui:Button name="hub-nav-installs" class="hub-nav-item">
+            <ui:Shape name="hub-nav-installs-accent" class="hub-nav-accent" />
+            <ui:Image name="hub-nav-installs-icon" class="hub-nav-icon" />
+            <ui:Label name="hub-nav-installs-label" class="hub-nav-label" />
+          </ui:Button>
+          <ui:Button name="hub-nav-templates" class="hub-nav-item">
+            <ui:Shape name="hub-nav-templates-accent" class="hub-nav-accent" />
+            <ui:Image name="hub-nav-templates-icon" class="hub-nav-icon" />
+            <ui:Label name="hub-nav-templates-label" class="hub-nav-label" />
+          </ui:Button>
+          <ui:Button name="hub-nav-settings" class="hub-nav-item">
+            <ui:Shape name="hub-nav-settings-accent" class="hub-nav-accent" />
+            <ui:Image name="hub-nav-settings-icon" class="hub-nav-icon" />
+            <ui:Label name="hub-nav-settings-label" class="hub-nav-label" />
+          </ui:Button>
+        </ui:VisualElement>
+      </ui:VisualElement>
+      <ui:VisualElement name="hub-main-column" class="hub-main-column">
+        <ui:VisualElement name="hub-page-host" class="hub-page-host" />
+        <ui:VisualElement name="hub-statusbar" class="hub-statusbar">
+          <ui:VisualElement name="hub-status-group" class="hub-status-group">
+            <ui:Image name="hub-status-icon" class="hub-status-icon" />
+            <ui:Label name="hub-status-text" class="hub-status-text" />
+          </ui:VisualElement>
+          <ui:Label name="hub-status-version" class="hub-status-version" />
+        </ui:VisualElement>
+      </ui:VisualElement>
+    </ui:VisualElement>
+  </ui:VisualElement>
+</NXML>

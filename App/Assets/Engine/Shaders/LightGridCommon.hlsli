@@ -11,7 +11,6 @@ static const uint NLS_LIGHT_TYPE_AMBIENT_SPHERE = 4u;
 static const uint NLS_LIGHT_WORD_STRIDE = 16u;
 static const uint NLS_DEFERRED_SCENE_LIGHT_CAPACITY = 32u;
 static const uint NLS_NUM_CULLED_LIGHTS_GRID_STRIDE = 2u;
-static const uint NLS_LIGHT_LINK_STRIDE = 2u;
 static const float NLS_LIGHTING_SAFE_NORMAL_EPSILON = 1.0e-8f;
 static const float NLS_LIGHTING_SAFE_NORMAL_MAX_LENGTH_SQ = 1.0e+20f;
 static const float NLS_LIGHTING_SAFE_NORMAL_MAX_COMPONENT = 1.0e+30f;
@@ -103,7 +102,6 @@ float NLSGetNearPlane() { return u_LightGridCameraWorldPositionNearPlane.w; }
 float NLSGetFarPlane() { return u_LightGridRenderSizeFarPlane.w; }
 float3 NLSGetCameraWorldPosition() { return u_LightGridCameraWorldPositionNearPlane.xyz; }
 float3 NLSGetLightGridZParams() { return u_LightGridZParams.xyz; }
-bool NLSUsesLinkedListCulling() { return u_LightGridZParams.w > 0.5f; }
 uint3 NLSGetCulledGridSize() { return uint3(NLSGetGridSizeX(), NLSGetGridSizeY(), NLSGetGridSizeZ()); }
 
 float NLSComputeCellNearViewDepthFromZSlice(uint zSlice)
@@ -118,49 +116,38 @@ float NLSComputeCellNearViewDepthFromZSlice(uint zSlice)
     return sliceDepth;
 }
 
-float NLSConvertViewDepthToDeviceZ(float viewDepth)
+static const uint NLS_LIGHT_GRID_ALL_LIGHTS = 0x80000000u;
+
+void NLSComputeCellViewCorner(float2 ndc, float nearDepth, float farDepth,
+    out float3 nearCorner, out float3 farCorner)
 {
-    const float nearPlane = max(NLSGetNearPlane(), 1e-4f);
-    const float farPlane = max(NLSGetFarPlane(), nearPlane + 1.0f);
-    return saturate((viewDepth - nearPlane) / (farPlane - nearPlane));
+    // Intersect the unprojected ray with view-depth planes. This supports
+    // perspective and orthographic projections without assuming linear device Z.
+    const float4 a = mul(u_LightGridClipToView, float4(ndc, 0.0f, 1.0f));
+    const float4 b = mul(u_LightGridClipToView, float4(ndc, 1.0f, 1.0f));
+    const float3 start = a.xyz / a.w;
+    const float3 end = b.xyz / b.w;
+    const float forwardSign = start.z < 0.0f ? -1.0f : 1.0f;
+    const float inverseSpan = 1.0f / (end.z - start.z);
+    nearCorner = lerp(start, end, (forwardSign * nearDepth - start.z) * inverseSpan);
+    farCorner = lerp(start, end, (forwardSign * farDepth - start.z) * inverseSpan);
 }
 
 void NLSComputeCellViewAABB(uint3 gridCoordinate, out float3 viewTileMin, out float3 viewTileMax)
 {
     const float2 invRenderSize = float2(u_LightGridRenderSizeFarPlane.z, u_LightGridPixelParams.y);
-    const float pixelSize = max(1.0f, u_LightGridPixelParams.x);
-    const float2 tileSize = float2(2.0f, -2.0f) * pixelSize * invRenderSize;
-    const float2 unitPlaneMin = float2(-1.0f, 1.0f);
-
-    const float2 tileMin = (float2)gridCoordinate.xy * tileSize + unitPlaneMin;
-    const float2 tileMax = ((float2)gridCoordinate.xy + 1.0f) * tileSize + unitPlaneMin;
-    const float minTileZ = NLSComputeCellNearViewDepthFromZSlice(gridCoordinate.z);
-    const float maxTileZ = NLSComputeCellNearViewDepthFromZSlice(gridCoordinate.z + 1u);
-    const float minDeviceZ = NLSConvertViewDepthToDeviceZ(minTileZ);
-    const float maxDeviceZ = NLSConvertViewDepthToDeviceZ(maxTileZ);
-
-    const float4 minCorner0 = mul(float4(tileMin.x, tileMin.y, minDeviceZ, 1.0f), u_LightGridClipToView);
-    const float4 minCorner1 = mul(float4(tileMax.x, tileMin.y, minDeviceZ, 1.0f), u_LightGridClipToView);
-    const float4 minCorner2 = mul(float4(tileMin.x, tileMax.y, minDeviceZ, 1.0f), u_LightGridClipToView);
-    const float4 minCorner3 = mul(float4(tileMax.x, tileMax.y, minDeviceZ, 1.0f), u_LightGridClipToView);
-    const float4 maxCorner0 = mul(float4(tileMin.x, tileMin.y, maxDeviceZ, 1.0f), u_LightGridClipToView);
-    const float4 maxCorner1 = mul(float4(tileMax.x, tileMin.y, maxDeviceZ, 1.0f), u_LightGridClipToView);
-    const float4 maxCorner2 = mul(float4(tileMin.x, tileMax.y, maxDeviceZ, 1.0f), u_LightGridClipToView);
-    const float4 maxCorner3 = mul(float4(tileMax.x, tileMax.y, maxDeviceZ, 1.0f), u_LightGridClipToView);
-
-    const float2 viewMin0 = minCorner0.xy / max(abs(minCorner0.w), 1e-5f);
-    const float2 viewMin1 = minCorner1.xy / max(abs(minCorner1.w), 1e-5f);
-    const float2 viewMin2 = minCorner2.xy / max(abs(minCorner2.w), 1e-5f);
-    const float2 viewMin3 = minCorner3.xy / max(abs(minCorner3.w), 1e-5f);
-    const float2 viewMax0 = maxCorner0.xy / max(abs(maxCorner0.w), 1e-5f);
-    const float2 viewMax1 = maxCorner1.xy / max(abs(maxCorner1.w), 1e-5f);
-    const float2 viewMax2 = maxCorner2.xy / max(abs(maxCorner2.w), 1e-5f);
-    const float2 viewMax3 = maxCorner3.xy / max(abs(maxCorner3.w), 1e-5f);
-
-    viewTileMin.xy = min(min(min(viewMin0, viewMin1), min(viewMin2, viewMin3)), min(min(viewMax0, viewMax1), min(viewMax2, viewMax3)));
-    viewTileMax.xy = max(max(max(viewMin0, viewMin1), max(viewMin2, viewMin3)), max(max(viewMax0, viewMax1), max(viewMax2, viewMax3)));
-    viewTileMin.z = minTileZ;
-    viewTileMax.z = maxTileZ;
+    const float2 tileSize = float2(2.0f, -2.0f) * max(1.0f, u_LightGridPixelParams.x) * invRenderSize;
+    const float2 tileMin = (float2)gridCoordinate.xy * tileSize + float2(-1.0f, 1.0f);
+    const float2 tileMax = ((float2)gridCoordinate.xy + 1.0f) * tileSize + float2(-1.0f, 1.0f);
+    const float nearDepth = NLSComputeCellNearViewDepthFromZSlice(gridCoordinate.z);
+    const float farDepth = NLSComputeCellNearViewDepthFromZSlice(gridCoordinate.z + 1u);
+    float3 a0, a1, b0, b1, c0, c1, d0, d1;
+    NLSComputeCellViewCorner(float2(tileMin.x, tileMin.y), nearDepth, farDepth, a0, a1);
+    NLSComputeCellViewCorner(float2(tileMax.x, tileMin.y), nearDepth, farDepth, b0, b1);
+    NLSComputeCellViewCorner(float2(tileMin.x, tileMax.y), nearDepth, farDepth, c0, c1);
+    NLSComputeCellViewCorner(float2(tileMax.x, tileMax.y), nearDepth, farDepth, d0, d1);
+    viewTileMin = min(min(min(a0, b0), min(c0, d0)), min(min(a1, b1), min(c1, d1))) - 0.001f.xxx;
+    viewTileMax = max(max(max(a0, b0), max(c0, d0)), max(max(a1, b1), max(c1, d1))) + 0.001f.xxx;
 }
 
 float NLSComputeSquaredDistanceFromBoxToPoint(float3 boxCenter, float3 boxExtent, float3 queryPoint)
@@ -225,7 +212,7 @@ float NLSViewDepthToSlice(float depth)
         return 0.0f;
 
     const float3 zParams = NLSGetLightGridZParams();
-    return max(0.0f, log2(depth * zParams.x + zParams.y) * zParams.z);
+    return max(0.0f, log2(max(1.0f, depth * zParams.x + zParams.y)) * zParams.z);
 }
 
 NLSLightGridLight NLSLoadLight(StructuredBuffer<uint> forwardLocalLightBuffer, uint lightIndex)
@@ -275,11 +262,6 @@ NLSLightGridLight NLSLoadDeferredSceneLight(uint lightIndex)
     return light;
 }
 
-bool NLSIsGlobalLight(NLSLightGridLight light)
-{
-    return light.type == NLS_LIGHT_TYPE_DIRECTIONAL || light.type == NLS_LIGHT_TYPE_AMBIENT_BOX;
-}
-
 bool NLSIsAmbientLight(NLSLightGridLight light)
 {
     return light.type == NLS_LIGHT_TYPE_AMBIENT_BOX || light.type == NLS_LIGHT_TYPE_AMBIENT_SPHERE;
@@ -290,75 +272,54 @@ bool NLSIsGlobalDeferredLight(NLSLightGridLight light)
     return light.type == NLS_LIGHT_TYPE_DIRECTIONAL || NLSIsAmbientLight(light);
 }
 
-bool NLSComputeLightClusterRange(
-    NLSLightGridLight light,
-    out uint3 minRange,
-    out uint3 maxRange)
-{
-    minRange = uint3(0u, 0u, 0u);
-    maxRange = uint3(0u, 0u, 0u);
-
-    if (NLSIsGlobalLight(light))
-    {
-        maxRange = uint3(NLSGetGridSizeX() - 1u, NLSGetGridSizeY() - 1u, NLSGetGridSizeZ() - 1u);
-        return true;
-    }
-
-    const float radius = light.range;
-    if (!isfinite(radius) || radius <= 0.0f)
-    {
-        maxRange = uint3(NLSGetGridSizeX() - 1u, NLSGetGridSizeY() - 1u, NLSGetGridSizeZ() - 1u);
-        return true;
-    }
-
-    const float4 viewPosition4 = mul(u_LightGridView, float4(light.positionWS, 1.0f));
-    const float3 viewPosition = viewPosition4.xyz;
-    const float depth = -viewPosition.z;
-    if (depth + radius < NLSGetNearPlane() || depth - radius > NLSGetFarPlane())
-        return false;
-
-    const float4 clip = mul(u_LightGridProjection, float4(viewPosition, 1.0f));
-    if (abs(clip.w) <= 1e-5f)
-    {
-        maxRange = uint3(NLSGetGridSizeX() - 1u, NLSGetGridSizeY() - 1u, NLSGetGridSizeZ() - 1u);
-        return true;
-    }
-
-    const float centerNdcX = clip.x / clip.w;
-    const float centerNdcY = clip.y / clip.w;
-    const float projX = u_LightGridProjection[0][0];
-    const float projY = u_LightGridProjection[1][1];
-    const float safeDepth = max(depth, NLSGetNearPlane());
-    const float radiusNdcX = abs(projX) * radius / safeDepth;
-    const float radiusNdcY = abs(projY) * radius / safeDepth;
-
-    const float minNdcX = clamp(centerNdcX - radiusNdcX, -1.0f, 1.0f);
-    const float maxNdcX = clamp(centerNdcX + radiusNdcX, -1.0f, 1.0f);
-    const float minNdcY = clamp(centerNdcY - radiusNdcY, -1.0f, 1.0f);
-    const float maxNdcY = clamp(centerNdcY + radiusNdcY, -1.0f, 1.0f);
-
-    minRange.x = min(NLSGetGridSizeX() - 1u, (uint)(NLSClamp01(minNdcX * 0.5f + 0.5f) * (float)NLSGetGridSizeX()));
-    maxRange.x = min(NLSGetGridSizeX() - 1u, (uint)(NLSClamp01(maxNdcX * 0.5f + 0.5f) * (float)NLSGetGridSizeX()));
-    minRange.y = min(NLSGetGridSizeY() - 1u, (uint)(NLSClamp01(minNdcY * 0.5f + 0.5f) * (float)NLSGetGridSizeY()));
-    maxRange.y = min(NLSGetGridSizeY() - 1u, (uint)(NLSClamp01(maxNdcY * 0.5f + 0.5f) * (float)NLSGetGridSizeY()));
-
-    const float minDepth = max(NLSGetNearPlane(), depth - radius);
-    const float maxDepth = min(NLSGetFarPlane(), depth + radius);
-    minRange.z = min(NLSGetGridSizeZ() - 1u, (uint)NLSViewDepthToSlice(minDepth));
-    maxRange.z = min(NLSGetGridSizeZ() - 1u, (uint)ceil(NLSViewDepthToSlice(maxDepth)));
-    return true;
-}
-
 uint NLSComputeClusterIndexFromWorldPosition(float3 worldPosition)
 {
+    if (all(NLSGetCulledGridSize() == uint3(1u, 1u, 1u)))
+        return 0u;
     const float4 viewPosition4 = mul(u_LightGridView, float4(worldPosition, 1.0f));
     const float depth = -viewPosition4.z;
     const float4 clip = mul(u_LightGridProjection, float4(viewPosition4.xyz, 1.0f));
     const float2 ndc = clip.xy / max(abs(clip.w), 1e-5f);
-    const uint x = min(NLSGetGridSizeX() - 1u, (uint)(NLSClamp01(ndc.x * 0.5f + 0.5f) * (float)NLSGetGridSizeX()));
-    const uint y = min(NLSGetGridSizeY() - 1u, (uint)(NLSClamp01(ndc.y * 0.5f + 0.5f) * (float)NLSGetGridSizeY()));
+    const float2 pixel = saturate(float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f)) * u_LightGridRenderSizeFarPlane.xy;
+    const float pixelSize = max(1.0f, u_LightGridPixelParams.x);
+    const uint x = min(NLSGetGridSizeX() - 1u, (uint)(pixel.x / pixelSize));
+    const uint y = min(NLSGetGridSizeY() - 1u, (uint)(pixel.y / pixelSize));
     const uint z = min(NLSGetGridSizeZ() - 1u, (uint)NLSViewDepthToSlice(depth));
     return NLSGetClusterIndex(x, y, z);
+}
+
+uint2 NLSLoadClusterLightRange(StructuredBuffer<uint> grid,
+    StructuredBuffer<uint> indices, float3 worldPosition, uint lightCount)
+{
+    // An explicit full-list mode never dereferences the placeholder grid.
+    [branch]
+    if (u_LightGridPixelParams.w < -0.5f)
+        return uint2(0u, NLS_LIGHT_GRID_ALL_LIGHTS);
+    const uint cells = NLSGetGridSizeX() * NLSGetGridSizeY() * NLSGetGridSizeZ();
+    const uint cluster = NLSComputeClusterIndexFromWorldPosition(worldPosition);
+    if (cells == 0u || cluster >= cells)
+        return uint2(0u, NLS_LIGHT_GRID_ALL_LIGHTS);
+    const uint base = cluster * NLS_NUM_CULLED_LIGHTS_GRID_STRIDE;
+    const uint2 range = uint2(grid[base], grid[base + 1u]);
+    if ((range.y & NLS_LIGHT_GRID_ALL_LIGHTS) != 0u)
+        return range;
+    const uint words = cells * NLSGetMaxLightsPerCluster();
+    if (range.y > lightCount || range.x > words || range.y > words - range.x)
+        return uint2(0u, NLS_LIGHT_GRID_ALL_LIGHTS);
+    return range;
+}
+
+uint NLSGetClusterLightCount(uint2 range, uint lightCount)
+{
+    return (range.y & NLS_LIGHT_GRID_ALL_LIGHTS) != 0u ? lightCount : min(range.y, lightCount);
+}
+
+uint NLSGetClusterLightIndex(StructuredBuffer<uint> indices, uint2 range, uint index)
+{
+    [branch]
+    if ((range.y & NLS_LIGHT_GRID_ALL_LIGHTS) != 0u)
+        return index;
+    return indices[range.x + index];
 }
 
 float NLSComputePointAttenuation(NLSLightGridLight light, float distanceToLight)
@@ -532,10 +493,9 @@ float3 NLSAccumulateClusteredLightingPhong(
     float3 specularColor,
     float shininess)
 {
-    const uint clusterIndex = NLSComputeClusterIndexFromWorldPosition(worldPosition);
-    const uint recordBase = clusterIndex * NLS_NUM_CULLED_LIGHTS_GRID_STRIDE;
-    const uint offset = numCulledLightsGrid[recordBase + 0u];
-    const uint count = numCulledLightsGrid[recordBase + 1u];
+    const uint availableLights = NLSGetSceneLightCount();
+    const uint2 lightRange = NLSLoadClusterLightRange(numCulledLightsGrid, culledLightDataGrid, worldPosition, availableLights);
+    const uint count = NLSGetClusterLightCount(lightRange, availableLights);
     const float3 safeNormalWS = NLSSafeLightingNormalize(normalWS, float3(0.0f, 0.0f, 1.0f));
     const float3 viewDir = NLSSafeLightingNormalize(NLSGetCameraWorldPosition() - worldPosition, safeNormalWS);
     float3 lighting = baseColor * NLSGetAmbientFloor();
@@ -543,7 +503,7 @@ float3 NLSAccumulateClusteredLightingPhong(
     [loop]
     for (uint i = 0u; i < count; ++i)
     {
-        const NLSLightGridLight light = NLSLoadLight(forwardLocalLightBuffer, culledLightDataGrid[offset + i]);
+        const NLSLightGridLight light = NLSLoadLight(forwardLocalLightBuffer, NLSGetClusterLightIndex(culledLightDataGrid, lightRange, i));
         if (light.type == NLS_LIGHT_TYPE_AMBIENT_BOX || light.type == NLS_LIGHT_TYPE_AMBIENT_SPHERE)
         {
             lighting += baseColor * light.color * max(light.intensity, 0.0f);
@@ -595,10 +555,9 @@ float3 NLSAccumulateClusteredLightingPBR(
     float roughness,
     float ao)
 {
-    const uint clusterIndex = NLSComputeClusterIndexFromWorldPosition(worldPosition);
-    const uint recordBase = clusterIndex * NLS_NUM_CULLED_LIGHTS_GRID_STRIDE;
-    const uint offset = numCulledLightsGrid[recordBase + 0u];
-    const uint count = numCulledLightsGrid[recordBase + 1u];
+    const uint availableLights = NLSGetSceneLightCount();
+    const uint2 lightRange = NLSLoadClusterLightRange(numCulledLightsGrid, culledLightDataGrid, worldPosition, availableLights);
+    const uint count = NLSGetClusterLightCount(lightRange, availableLights);
     const float3 safeGeometryNormalWS = NLSSafeLightingNormalize(
         geometryNormalWS,
         float3(0.0f, 0.0f, 1.0f));
@@ -617,7 +576,7 @@ float3 NLSAccumulateClusteredLightingPBR(
     [loop]
     for (uint i = 0u; i < count; ++i)
     {
-        const NLSLightGridLight light = NLSLoadLight(forwardLocalLightBuffer, culledLightDataGrid[offset + i]);
+        const NLSLightGridLight light = NLSLoadLight(forwardLocalLightBuffer, NLSGetClusterLightIndex(culledLightDataGrid, lightRange, i));
         // Keep light directions and BRDF evaluation branch-local for AMD Vulkan loop code generation.
         float3 contribution = 0.0f.xxx;
         if (light.type == NLS_LIGHT_TYPE_DIRECTIONAL)
@@ -699,8 +658,10 @@ float3 NLSAccumulateSceneAmbientLightingPBR(
     return lighting;
 }
 
-float3 NLSAccumulateSceneLightingPBR(
+float3 NLSAccumulateDeferredLightingPBR(
     StructuredBuffer<uint> forwardLocalLightBuffer,
+    StructuredBuffer<uint> numCulledLightsGrid,
+    StructuredBuffer<uint> culledLightDataGrid,
     float3 worldPosition,
     float3 geometryNormalWS,
     float3 shadingNormalWS,
@@ -721,12 +682,16 @@ float3 NLSAccumulateSceneLightingPBR(
     const float filteredRoughness = NLSFilterPerceptualRoughness(safeShadingNormalWS, roughness);
     const float safeAo = NLSSafePbrAo(ao);
     const float safeDirectVisibility = isfinite(directVisibility) ? saturate(directVisibility) : 1.0f;
+    const uint availableLights = NLSGetSceneLightCount();
+    const uint2 lightRange = NLSLoadClusterLightRange(numCulledLightsGrid, culledLightDataGrid, worldPosition, availableLights);
+    const uint count = NLSGetClusterLightCount(lightRange, availableLights);
     float3 lighting = safeAlbedo * (NLSGetVisibleAmbientFloor() * safeAo);
     float3 directLighting = 0.0f.xxx;
 
     [loop]
-    for (uint lightIndex = 0u; lightIndex < NLSGetSceneLightCount(); ++lightIndex)
+    for (uint i = 0u; i < count; ++i)
     {
+        const uint lightIndex = NLSGetClusterLightIndex(culledLightDataGrid, lightRange, i);
         const NLSLightGridLight light = NLSLoadLight(forwardLocalLightBuffer, lightIndex);
         if (NLSIsAmbientLight(light))
         {

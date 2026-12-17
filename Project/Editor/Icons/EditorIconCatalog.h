@@ -7,7 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace NLS::Editor::Icons
+namespace NLS::Editor
 {
     /**
     * How an icon is produced at draw time.
@@ -113,6 +113,6 @@ namespace NLS::Editor::Icons
     // Encodes a codepoint as UTF-8 into a 5-byte buffer (always null terminated).
     void EncodeIconGlyphUtf8(char32_t p_codepoint, char (&p_out)[5]);
 
-    // Codepoints from the default icon set, for UIManager::SetFontIconCodepoints.
+    // Codepoints used by the default icon set.
     std::vector<char32_t> DefaultGlyphCodepoints();
 }

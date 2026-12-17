@@ -1,0 +1,3729 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:nullus:ai:control:2",
+  "title": "Nullus AI Control and Authorization v2",
+  "$defs": {
+    "Id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "TaskId": {
+      "$ref": "#/$defs/Id"
+    },
+    "SessionId": {
+      "$ref": "#/$defs/Id"
+    },
+    "ProjectId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$",
+      "description": "Opaque existing engine project identity, including ComputeProjectId content hashes. Not a replacement UUID or a filesystem path."
+    },
+    "BuildId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$",
+      "description": "Opaque verified build identity. Does not imply that P3 InstallationAssembler exists."
+    },
+    "Timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$",
+      "maxLength": 24
+    },
+    "Hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "IdempotencyKey": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
+    "ProtocolVersion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "major",
+        "minor"
+      ],
+      "properties": {
+        "major": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "minor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        }
+      }
+    },
+    "ComponentHandshake": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "component",
+        "componentVersion",
+        "protocol",
+        "schemaVersions"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "component": {
+          "enum": [
+            "control-host",
+            "mcp-adapter",
+            "agent-host",
+            "editor-bridge",
+            "test-client",
+            "control-console",
+            "enrollment-client"
+          ]
+        },
+        "componentVersion": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+          "maxLength": 32
+        },
+        "protocol": {
+          "$ref": "#/$defs/ProtocolVersion"
+        },
+        "schemaVersions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          }
+        }
+      }
+    },
+    "ProjectIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "projectId",
+        "locationHash"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "locationHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "originProjectId": {
+          "$ref": "#/$defs/ProjectId"
+        }
+      }
+    },
+    "WorkspaceIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "workspaceId",
+        "repositoryId",
+        "sourceSnapshotHash"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "repositoryId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sourceSnapshotHash": {
+          "$ref": "#/$defs/Hash"
+        }
+      }
+    },
+    "EditorIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "instanceId",
+        "projectId",
+        "workspaceId",
+        "buildId",
+        "sessionGeneration",
+        "capabilityVersion",
+        "processId",
+        "processStartedAt",
+        "imageHash",
+        "launchNonce"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "workspaceId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "buildId": {
+          "$ref": "#/$defs/BuildId"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "capabilityVersion": {
+          "$ref": "#/$defs/ProtocolVersion"
+        },
+        "processId": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "processStartedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "imageHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "launchNonce": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "Principal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "principalId",
+        "publicKey",
+        "clientName",
+        "assurance",
+        "status",
+        "securityBoundaryId",
+        "createdAt",
+        "expiresAt",
+        "revision"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "principalId": {
+          "$ref": "#/$defs/Id"
+        },
+        "publicKey": {
+          "$ref": "#/$defs/PublicKey"
+        },
+        "clientName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "assurance": {
+          "const": "LocalKeyPossession"
+        },
+        "status": {
+          "enum": [
+            "Active",
+            "Disabled",
+            "Revoked",
+            "Expired"
+          ]
+        },
+        "securityBoundaryId": {
+          "type": "null"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "PermissionScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "projectId",
+        "workspaceId",
+        "editorInstanceId",
+        "sessionGeneration",
+        "toolIds",
+        "resources",
+        "permissionClass"
+      ],
+      "properties": {
+        "projectId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "workspaceId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "editorInstanceId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessionGeneration": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "toolIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,95}$"
+          },
+          "maxItems": 64,
+          "uniqueItems": true
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ResourceScope"
+          },
+          "maxItems": 64,
+          "uniqueItems": true
+        },
+        "permissionClass": {
+          "$ref": "#/$defs/PermissionClass"
+        }
+      }
+    },
+    "CapabilityGrant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "grantId",
+        "issuerId",
+        "principalId",
+        "taskId",
+        "scope",
+        "effectiveAt",
+        "issuedAt",
+        "expiresAt",
+        "policyRevision",
+        "revocationReference",
+        "approvalId",
+        "signature"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "grantId": {
+          "$ref": "#/$defs/Id"
+        },
+        "issuerId": {
+          "$ref": "#/$defs/Id"
+        },
+        "principalId": {
+          "$ref": "#/$defs/Id"
+        },
+        "taskId": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "scope": {
+          "$ref": "#/$defs/PermissionScope"
+        },
+        "effectiveAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "issuedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "policyRevision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "revocationReference": {
+          "$ref": "#/$defs/Id"
+        },
+        "approvalId": {
+          "$ref": "#/$defs/Id"
+        },
+        "signature": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{86}$"
+        }
+      }
+    },
+    "InvocationPermit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "permitId",
+        "issuerId",
+        "hostEpoch",
+        "grantId",
+        "principalId",
+        "taskId",
+        "scope",
+        "resource",
+        "toolId",
+        "parametersHash",
+        "operationId",
+        "idempotencyKey",
+        "connectionNonce",
+        "issuedAt",
+        "expiresAt",
+        "policyRevision",
+        "revocationSequence",
+        "keyId",
+        "signature"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "permitId": {
+          "$ref": "#/$defs/Id"
+        },
+        "issuerId": {
+          "$ref": "#/$defs/Id"
+        },
+        "hostEpoch": {
+          "$ref": "#/$defs/Id"
+        },
+        "grantId": {
+          "$ref": "#/$defs/Id"
+        },
+        "principalId": {
+          "$ref": "#/$defs/Id"
+        },
+        "taskId": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "scope": {
+          "$ref": "#/$defs/PermissionScope"
+        },
+        "resource": {
+          "$ref": "#/$defs/ResourceScope"
+        },
+        "toolId": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,95}$"
+        },
+        "parametersHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "operationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        },
+        "connectionNonce": {
+          "$ref": "#/$defs/Nonce"
+        },
+        "issuedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "policyRevision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "revocationSequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "keyId": {
+          "$ref": "#/$defs/Id"
+        },
+        "signature": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{86}$"
+        }
+      }
+    },
+    "ErrorCode": {
+      "enum": [
+        "InvalidSchema",
+        "RequestTooLarge",
+        "DeadlineExceeded",
+        "AuthenticationRequired",
+        "AuthenticationFailed",
+        "PermissionDenied",
+        "OperationNotFound",
+        "IdempotencyConflict",
+        "StateConflict",
+        "ProtocolIncompatible",
+        "ComponentIncompatible",
+        "StorageIncompatible",
+        "HostUnavailable",
+        "HostBusy",
+        "InternalError",
+        "EnrollmentPending",
+        "PrincipalUnavailable",
+        "ApprovalConflict",
+        "GrantUnavailable",
+        "ScopeMismatch",
+        "PermitInvalid",
+        "PermitExpired",
+        "ReplayDetected",
+        "RateLimited",
+        "PortInUse",
+        "HostIdentityMismatch",
+        "StatePermissionsUnsafe",
+        "TrustUnavailable",
+        "EditorUnavailable",
+        "EditorUnresponsive",
+        "EditorBindingInvalid",
+        "QueueFull",
+        "Cancelled",
+        "PeerUnverified",
+        "SceneUnavailable",
+        "SceneChanged",
+        "ObjectUnavailable",
+        "RevisionConflict",
+        "QueryLimitExceeded",
+        "QueryBudgetExceeded"
+      ]
+    },
+    "ControlError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "message",
+        "retryable",
+        "correlationId"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "correlationId": {
+          "$ref": "#/$defs/Id"
+        }
+      }
+    },
+    "JsonValue": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "string",
+          "maxLength": 16384
+        },
+        {
+          "type": "array",
+          "maxItems": 1024,
+          "items": {
+            "$ref": "#/$defs/JsonValue"
+          }
+        },
+        {
+          "type": "object",
+          "maxProperties": 256,
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          }
+        }
+      ]
+    },
+    "RequestContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requestId",
+        "sessionId",
+        "taskId",
+        "deadline",
+        "idempotencyKey"
+      ],
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "taskId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "deadline": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "idempotencyKey": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/IdempotencyKey"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "IpcRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "method",
+        "context",
+        "params"
+      ],
+      "properties": {
+        "protocol": {
+          "$ref": "#/$defs/ProtocolVersion"
+        },
+        "method": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,95}$"
+        },
+        "context": {
+          "$ref": "#/$defs/RequestContext"
+        },
+        "params": {
+          "type": "object",
+          "maxProperties": 16,
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          }
+        },
+        "proof": {
+          "type": "string",
+          "pattern": "^([A-Za-z0-9_-]{43}|[A-Za-z0-9_-]{86})$"
+        }
+      }
+    },
+    "HandshakeParameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "publicKey",
+        "clientName",
+        "expiresAt",
+        "proof"
+      ],
+      "properties": {
+        "role": {
+          "enum": [
+            "client",
+            "enrollment",
+            "console",
+            "bootstrap",
+            "editor"
+          ]
+        },
+        "publicKey": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/PublicKey"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "clientName": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expiresAt": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "proof": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43,86}$"
+        }
+      }
+    },
+    "EmptyParameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "OperationQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "grantId",
+        "invocationId",
+        "idempotencyKey"
+      ],
+      "properties": {
+        "operationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "grantId": {
+          "$ref": "#/$defs/Id"
+        },
+        "invocationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        }
+      }
+    },
+    "HealthToolInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "deadline": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      }
+    },
+    "OperationToolInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "grantId",
+        "invocationId",
+        "idempotencyKey"
+      ],
+      "properties": {
+        "operationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "grantId": {
+          "$ref": "#/$defs/Id"
+        },
+        "invocationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        },
+        "deadline": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      }
+    },
+    "OperationState": {
+      "enum": [
+        "Queued",
+        "Running",
+        "CancelRequested",
+        "Succeeded",
+        "Failed",
+        "Cancelled",
+        "Interrupted",
+        "NeedsReconciliation"
+      ]
+    },
+    "RecordSubmission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "taskId",
+        "sessionId",
+        "idempotencyKey",
+        "kind",
+        "parameters",
+        "deadline"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "taskId": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        },
+        "kind": {
+          "const": "recordOnly"
+        },
+        "parameters": {
+          "$ref": "#/$defs/JsonValue"
+        },
+        "deadline": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      }
+    },
+    "Operation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "operationId",
+        "ownerPrincipalId",
+        "taskId",
+        "sessionId",
+        "idempotencyKey",
+        "kind",
+        "parametersHash",
+        "parameters",
+        "deadline",
+        "state",
+        "revision",
+        "createdAt",
+        "updatedAt",
+        "result",
+        "error"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "operationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "ownerPrincipalId": {
+          "$ref": "#/$defs/Id"
+        },
+        "taskId": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        },
+        "kind": {
+          "const": "recordOnly"
+        },
+        "parametersHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "parameters": {
+          "$ref": "#/$defs/JsonValue"
+        },
+        "deadline": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "state": {
+          "$ref": "#/$defs/OperationState"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "result": {
+          "$ref": "#/$defs/JsonValue"
+        },
+        "error": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ControlError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "Cancellation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operationId",
+        "expectedRevision"
+      ],
+      "properties": {
+        "operationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "OperationReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "operationId",
+        "requestHash",
+        "state",
+        "revision",
+        "recordedAt"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "operationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "state": {
+          "$ref": "#/$defs/OperationState"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "recordedAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      }
+    },
+    "HostHealth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "status",
+        "hostVersion",
+        "protocol",
+        "editorConnected",
+        "executionEnabled",
+        "authorizationMode",
+        "capabilities"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "status": {
+          "const": "Ready"
+        },
+        "hostVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "protocol": {
+          "$ref": "#/$defs/ProtocolVersion"
+        },
+        "editorConnected": {
+          "type": "boolean"
+        },
+        "executionEnabled": {
+          "const": false
+        },
+        "authorizationMode": {
+          "const": "principal-capability"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "control_health",
+              "principal_get_self",
+              "authorization_request",
+              "authorization_get_request",
+              "authorization_get_grant",
+              "authorization_prepare_invocation",
+              "operations_get",
+              "editor_get_instances",
+              "editor_bind_instance",
+              "editor_get_status",
+              "editor_get_capabilities",
+              "editor_get_readiness",
+              "editor_get_scene",
+              "editor_get_scene_hierarchy",
+              "editor_get_selection",
+              "editor_get_object"
+            ]
+          },
+          "maxItems": 16,
+          "uniqueItems": true
+        }
+      }
+    },
+    "HandshakeResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "access",
+        "principal",
+        "approval"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "access": {
+          "enum": [
+            "registered",
+            "enrollment",
+            "console",
+            "bootstrap-health",
+            "editor"
+          ]
+        },
+        "principal": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Principal"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "approval": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ApprovalRecord"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "IpcResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "requestId",
+            "ok",
+            "result"
+          ],
+          "properties": {
+            "requestId": {
+              "$ref": "#/$defs/Id"
+            },
+            "ok": {
+              "const": true
+            },
+            "result": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/HostHealth"
+                },
+                {
+                  "$ref": "#/$defs/Operation"
+                },
+                {
+                  "$ref": "#/$defs/HostChallenge"
+                },
+                {
+                  "$ref": "#/$defs/AuthenticationResult"
+                },
+                {
+                  "$ref": "#/$defs/ApprovalRecord"
+                },
+                {
+                  "$ref": "#/$defs/GrantRecord"
+                },
+                {
+                  "$ref": "#/$defs/InvocationPermit"
+                },
+                {
+                  "$ref": "#/$defs/RevocationSnapshot"
+                },
+                {
+                  "$ref": "#/$defs/KeyInfo"
+                },
+                {
+                  "$ref": "#/$defs/IdentityReply"
+                },
+                {
+                  "$ref": "#/$defs/ApprovalList"
+                },
+                {
+                  "$ref": "#/$defs/EditorReply"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "requestId",
+            "ok",
+            "error"
+          ],
+          "properties": {
+            "requestId": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/Id"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ok": {
+              "const": false
+            },
+            "error": {
+              "$ref": "#/$defs/ControlError"
+            }
+          }
+        }
+      ]
+    },
+    "Signature": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{86}$"
+    },
+    "PublicKey": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{59}$",
+      "description": "Ed25519 SPKI DER, unpadded base64url (44 bytes)."
+    },
+    "PrivateKey": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{64}$",
+      "description": "Ed25519 PKCS8 DER, unpadded base64url (48 bytes). Local credential only."
+    },
+    "Nonce": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "ResourceScope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "resourceId"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "Operation",
+            "Asset",
+            "Scene",
+            "TestResource",
+            "EditorProject",
+            "EditorInstance"
+          ]
+        },
+        "resourceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 192
+        }
+      }
+    },
+    "PermissionClass": {
+      "enum": [
+        "ReadOnly",
+        "ReversibleEdit",
+        "DestructiveEdit",
+        "Execution",
+        "PaidGeneration"
+      ]
+    },
+    "GrantRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "taskId",
+        "scope",
+        "effectiveAt",
+        "expiresAt",
+        "requestNonce"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "taskId": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "scope": {
+          "$ref": "#/$defs/PermissionScope"
+        },
+        "effectiveAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "requestNonce": {
+          "$ref": "#/$defs/Id"
+        }
+      }
+    },
+    "EnrollmentSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "clientName",
+        "publicKey",
+        "expiresAt"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "clientName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "publicKey": {
+          "$ref": "#/$defs/PublicKey"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      }
+    },
+    "ApprovalRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "approvalId",
+        "principalId",
+        "kind",
+        "requestHash",
+        "request",
+        "state",
+        "createdAt",
+        "expiresAt",
+        "revision",
+        "resultId"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "approvalId": {
+          "$ref": "#/$defs/Id"
+        },
+        "principalId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "enum": [
+            "Enrollment",
+            "Capability"
+          ]
+        },
+        "requestHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "request": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/EnrollmentSpec"
+            },
+            {
+              "$ref": "#/$defs/GrantRequest"
+            }
+          ]
+        },
+        "state": {
+          "enum": [
+            "Pending",
+            "Approved",
+            "Rejected",
+            "Expired"
+          ]
+        },
+        "createdAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "resultId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "GrantRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "grant",
+        "status",
+        "revision"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "grant": {
+          "$ref": "#/$defs/CapabilityGrant"
+        },
+        "status": {
+          "enum": [
+            "Active",
+            "Revoked",
+            "Expired"
+          ]
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "InvocationRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "grantId",
+        "toolId",
+        "resource",
+        "projectId",
+        "workspaceId",
+        "editorInstanceId",
+        "sessionGeneration",
+        "parameters",
+        "operationId",
+        "idempotencyKey"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "grantId": {
+          "$ref": "#/$defs/Id"
+        },
+        "toolId": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,95}$"
+        },
+        "resource": {
+          "$ref": "#/$defs/ResourceScope"
+        },
+        "projectId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "workspaceId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "editorInstanceId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessionGeneration": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "parameters": {
+          "$ref": "#/$defs/JsonValue"
+        },
+        "operationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        }
+      }
+    },
+    "VerificationTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "issuerId",
+        "hostEpoch",
+        "principalId",
+        "taskId",
+        "grantId",
+        "toolId",
+        "resource",
+        "projectId",
+        "workspaceId",
+        "editorInstanceId",
+        "sessionGeneration",
+        "connectionNonce",
+        "operationId",
+        "idempotencyKey"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "issuerId": {
+          "$ref": "#/$defs/Id"
+        },
+        "hostEpoch": {
+          "$ref": "#/$defs/Id"
+        },
+        "principalId": {
+          "$ref": "#/$defs/Id"
+        },
+        "taskId": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "grantId": {
+          "$ref": "#/$defs/Id"
+        },
+        "toolId": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,95}$"
+        },
+        "resource": {
+          "$ref": "#/$defs/ResourceScope"
+        },
+        "projectId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "workspaceId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "editorInstanceId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sessionGeneration": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "connectionNonce": {
+          "$ref": "#/$defs/Nonce"
+        },
+        "operationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        }
+      }
+    },
+    "RevocationSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "issuerId",
+        "hostEpoch",
+        "connectionNonce",
+        "challenge",
+        "sequence",
+        "policyRevision",
+        "issuedAt",
+        "expiresAt",
+        "revokedPrincipals",
+        "revokedGrants",
+        "activeKey",
+        "signature"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "issuerId": {
+          "$ref": "#/$defs/Id"
+        },
+        "hostEpoch": {
+          "$ref": "#/$defs/Id"
+        },
+        "connectionNonce": {
+          "$ref": "#/$defs/Nonce"
+        },
+        "challenge": {
+          "$ref": "#/$defs/Nonce"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "policyRevision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "issuedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "revokedPrincipals": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "maxItems": 256,
+          "uniqueItems": true
+        },
+        "revokedGrants": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Id"
+          },
+          "maxItems": 256,
+          "uniqueItems": true
+        },
+        "activeKey": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "keyId",
+            "publicKey"
+          ],
+          "properties": {
+            "keyId": {
+              "$ref": "#/$defs/Id"
+            },
+            "publicKey": {
+              "$ref": "#/$defs/PublicKey"
+            }
+          }
+        },
+        "signature": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{86}$"
+        }
+      }
+    },
+    "HostTrust": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "issuerId",
+        "publicKey"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "issuerId": {
+          "$ref": "#/$defs/Id"
+        },
+        "publicKey": {
+          "$ref": "#/$defs/PublicKey"
+        }
+      }
+    },
+    "ClientCredential": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "publicKey",
+        "privateKey"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "publicKey": {
+          "$ref": "#/$defs/PublicKey"
+        },
+        "privateKey": {
+          "$ref": "#/$defs/PrivateKey"
+        }
+      }
+    },
+    "HostChallenge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "component",
+        "issuerId",
+        "hostEpoch",
+        "connectionNonce",
+        "clientNonce",
+        "sessionId",
+        "expiresAt"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "component": {
+          "$ref": "#/$defs/ComponentHandshake"
+        },
+        "issuerId": {
+          "$ref": "#/$defs/Id"
+        },
+        "hostEpoch": {
+          "$ref": "#/$defs/Id"
+        },
+        "connectionNonce": {
+          "$ref": "#/$defs/Nonce"
+        },
+        "clientNonce": {
+          "$ref": "#/$defs/Nonce"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      }
+    },
+    "HelloParameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "component",
+        "clientNonce"
+      ],
+      "properties": {
+        "component": {
+          "$ref": "#/$defs/ComponentHandshake"
+        },
+        "clientNonce": {
+          "$ref": "#/$defs/Nonce"
+        }
+      }
+    },
+    "AuthenticationParameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "publicKey",
+        "clientName",
+        "expiresAt",
+        "proof"
+      ],
+      "properties": {
+        "role": {
+          "enum": [
+            "client",
+            "enrollment",
+            "console",
+            "bootstrap",
+            "editor"
+          ]
+        },
+        "publicKey": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/PublicKey"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "clientName": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 80
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expiresAt": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "proof": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43,86}$"
+        }
+      }
+    },
+    "AuthenticationResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "access",
+        "principal",
+        "approval"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "access": {
+          "enum": [
+            "registered",
+            "enrollment",
+            "console",
+            "bootstrap-health",
+            "editor"
+          ]
+        },
+        "principal": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Principal"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "approval": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ApprovalRecord"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "IdQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        }
+      }
+    },
+    "ApprovalDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "approvalId",
+        "requestHash",
+        "expectedRevision",
+        "decision"
+      ],
+      "properties": {
+        "approvalId": {
+          "$ref": "#/$defs/Id"
+        },
+        "requestHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "decision": {
+          "enum": [
+            "Approve",
+            "Reject"
+          ]
+        }
+      }
+    },
+    "RevisionMutation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "expectedRevision",
+        "action"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "action": {
+          "enum": [
+            "Revoke",
+            "Disable"
+          ]
+        }
+      }
+    },
+    "SnapshotQuery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "challenge"
+      ],
+      "properties": {
+        "challenge": {
+          "$ref": "#/$defs/Nonce"
+        }
+      }
+    },
+    "KeyInfo": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "keyId",
+        "publicKey",
+        "sequence"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "keyId": {
+          "$ref": "#/$defs/Id"
+        },
+        "publicKey": {
+          "$ref": "#/$defs/PublicKey"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "IdentityReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "principal",
+        "activeConnections"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "principal": {
+          "$ref": "#/$defs/Principal"
+        },
+        "activeConnections": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 32
+        }
+      }
+    },
+    "ApprovalList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "items"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ApprovalRecord"
+          },
+          "maxItems": 64,
+          "uniqueItems": true
+        }
+      }
+    },
+    "SignedResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "body",
+        "hostEpoch",
+        "signature"
+      ],
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/IpcResponse"
+        },
+        "hostEpoch": {
+          "$ref": "#/$defs/Id"
+        },
+        "signature": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{86}$"
+        }
+      }
+    },
+    "EditorState": {
+      "enum": [
+        "Starting",
+        "Connected",
+        "Loading",
+        "Ready",
+        "Degraded",
+        "Stopping",
+        "Exited",
+        "Crashed",
+        "Unresponsive",
+        "Disconnected"
+      ]
+    },
+    "EditorIdentityV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "instanceId",
+        "sessionGeneration",
+        "projectId",
+        "workspaceId",
+        "buildId",
+        "buildVerification",
+        "processId",
+        "processStartedAt",
+        "imageHash",
+        "capabilityVersion",
+        "bridgeProtocolVersion",
+        "launchNonce"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "workspaceId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "buildId": {
+          "type": "null"
+        },
+        "buildVerification": {
+          "const": "Unverified"
+        },
+        "processId": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "processStartedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "processStartToken": {
+          "type": "string",
+          "maxLength": 96,
+          "pattern": "^(linux:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9]{1,20}|darwin:[0-9]{1,20})$"
+        },
+        "imageHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "capabilityVersion": {
+          "$ref": "#/$defs/ProtocolVersion"
+        },
+        "bridgeProtocolVersion": {
+          "$ref": "#/$defs/ProtocolVersion"
+        },
+        "launchNonce": {
+          "$ref": "#/$defs/Nonce"
+        }
+      }
+    },
+    "EditorReadiness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "projectLoaded",
+        "servicesReady",
+        "sceneLoaded",
+        "rendererAvailable",
+        "resourcesReady",
+        "windowShown",
+        "pendingResources",
+        "reasons"
+      ],
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/EditorState"
+        },
+        "projectLoaded": {
+          "type": "boolean"
+        },
+        "servicesReady": {
+          "type": "boolean"
+        },
+        "sceneLoaded": {
+          "type": "boolean"
+        },
+        "rendererAvailable": {
+          "type": "boolean"
+        },
+        "resourcesReady": {
+          "type": "boolean"
+        },
+        "windowShown": {
+          "type": "boolean"
+        },
+        "pendingResources": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "maxItems": 16
+        }
+      }
+    },
+    "EditorManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "version",
+        "tools"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "version": {
+          "const": 2
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "toolId",
+              "permissionClass",
+              "requires"
+            ],
+            "properties": {
+              "toolId": {
+                "enum": [
+                  "editor_get_status",
+                  "editor_get_capabilities",
+                  "editor_get_readiness",
+                  "editor_get_scene",
+                  "editor_get_scene_hierarchy",
+                  "editor_get_selection",
+                  "editor_get_object"
+                ]
+              },
+              "permissionClass": {
+                "const": "ReadOnly"
+              },
+              "requires": {
+                "const": "MainThread"
+              }
+            }
+          },
+          "maxItems": 7,
+          "minItems": 3
+        }
+      }
+    },
+    "EditorRegistration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "identity",
+        "manifest"
+      ],
+      "properties": {
+        "identity": {
+          "$ref": "#/$defs/EditorIdentityV2"
+        },
+        "manifest": {
+          "$ref": "#/$defs/EditorManifest"
+        }
+      }
+    },
+    "EditorPairSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "publicKey",
+        "projectId",
+        "workspaceId",
+        "imageHash",
+        "expiresAt"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "publicKey": {
+          "$ref": "#/$defs/PublicKey"
+        },
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "workspaceId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "imageHash": {
+          "$ref": "#/$defs/Hash"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      }
+    },
+    "EditorPairMutation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "spec",
+        "requestHash"
+      ],
+      "properties": {
+        "spec": {
+          "$ref": "#/$defs/EditorPairSpec"
+        },
+        "requestHash": {
+          "$ref": "#/$defs/Hash"
+        }
+      }
+    },
+    "EditorPoll": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instanceId",
+        "sessionGeneration",
+        "heartbeat",
+        "readiness"
+      ],
+      "properties": {
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "heartbeat": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "readiness": {
+          "$ref": "#/$defs/EditorReadiness"
+        }
+      }
+    },
+    "EditorSelector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instanceId",
+        "sessionGeneration"
+      ],
+      "properties": {
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "EditorRecheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instanceId",
+        "sessionGeneration",
+        "deliveryId",
+        "challenge"
+      ],
+      "properties": {
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "deliveryId": {
+          "$ref": "#/$defs/Id"
+        },
+        "challenge": {
+          "$ref": "#/$defs/Nonce"
+        }
+      }
+    },
+    "EditorCompletion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instanceId",
+        "sessionGeneration",
+        "deliveryId",
+        "outcome"
+      ],
+      "properties": {
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "deliveryId": {
+          "$ref": "#/$defs/Id"
+        },
+        "outcome": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "ok",
+            "result",
+            "error"
+          ],
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            },
+            "result": {
+              "$ref": "#/$defs/JsonValue"
+            },
+            "error": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/ControlError"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "EditorDiscoveryInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grantId",
+        "invocationId",
+        "idempotencyKey",
+        "projectId"
+      ],
+      "properties": {
+        "grantId": {
+          "$ref": "#/$defs/Id"
+        },
+        "invocationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        },
+        "projectId": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "deadline": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      }
+    },
+    "EditorBindInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grantId",
+        "invocationId",
+        "idempotencyKey",
+        "instanceId",
+        "sessionGeneration"
+      ],
+      "properties": {
+        "grantId": {
+          "$ref": "#/$defs/Id"
+        },
+        "invocationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        },
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "deadline": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      }
+    },
+    "EditorQueryInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grantId",
+        "invocationId",
+        "idempotencyKey",
+        "instanceId",
+        "sessionGeneration",
+        "bindingId"
+      ],
+      "properties": {
+        "grantId": {
+          "$ref": "#/$defs/Id"
+        },
+        "invocationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        },
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "bindingId": {
+          "$ref": "#/$defs/Id"
+        },
+        "deadline": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      }
+    },
+    "EditorReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "data"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "kind": {
+          "const": "EditorReply"
+        },
+        "data": {
+          "$ref": "#/$defs/JsonValue"
+        }
+      }
+    },
+    "EditorHostObservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "identity",
+        "state",
+        "ipcConnected",
+        "mainThreadResponsive",
+        "heartbeat",
+        "observedAt",
+        "source",
+        "transportHeartbeat",
+        "transportObservedAt"
+      ],
+      "properties": {
+        "identity": {
+          "$ref": "#/$defs/EditorIdentityV2"
+        },
+        "state": {
+          "$ref": "#/$defs/EditorState"
+        },
+        "ipcConnected": {
+          "type": "boolean"
+        },
+        "mainThreadResponsive": {
+          "type": "boolean"
+        },
+        "heartbeat": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "observedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "source": {
+          "const": "HostObservation"
+        },
+        "transportHeartbeat": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "transportObservedAt": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "EditorDiscoveryData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "instances"
+      ],
+      "properties": {
+        "source": {
+          "const": "HostObservation"
+        },
+        "instances": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EditorHostObservation"
+          },
+          "maxItems": 16
+        }
+      }
+    },
+    "EditorBindingData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bindingId",
+        "instanceId",
+        "sessionGeneration"
+      ],
+      "properties": {
+        "bindingId": {
+          "$ref": "#/$defs/Id"
+        },
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "EditorStatusData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "instanceId",
+        "sessionGeneration",
+        "heartbeat",
+        "observedAt",
+        "readiness"
+      ],
+      "properties": {
+        "source": {
+          "const": "EditorMainThread"
+        },
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "heartbeat": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "observedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "readiness": {
+          "$ref": "#/$defs/EditorReadiness"
+        }
+      }
+    },
+    "EditorCapabilitiesData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "instanceId",
+        "sessionGeneration",
+        "heartbeat",
+        "observedAt",
+        "manifest"
+      ],
+      "properties": {
+        "source": {
+          "const": "EditorMainThread"
+        },
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "heartbeat": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "observedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "manifest": {
+          "$ref": "#/$defs/EditorManifest"
+        }
+      }
+    },
+    "EditorDiscoveryReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "data"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "kind": {
+          "const": "EditorReply"
+        },
+        "data": {
+          "$ref": "#/$defs/EditorDiscoveryData"
+        }
+      }
+    },
+    "EditorBindingReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "data"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "kind": {
+          "const": "EditorReply"
+        },
+        "data": {
+          "$ref": "#/$defs/EditorBindingData"
+        }
+      }
+    },
+    "EditorStatusReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "data"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "kind": {
+          "const": "EditorReply"
+        },
+        "data": {
+          "$ref": "#/$defs/EditorStatusData"
+        }
+      }
+    },
+    "EditorCapabilitiesReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "data"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "kind": {
+          "const": "EditorReply"
+        },
+        "data": {
+          "$ref": "#/$defs/EditorCapabilitiesData"
+        }
+      }
+    },
+    "SceneObjectId": {
+      "type": "string",
+      "pattern": "^object:-?[0-9]{1,10}:[0-9]{1,10}$",
+      "maxLength": 40
+    },
+    "SceneComponentId": {
+      "type": "string",
+      "pattern": "^component:-?[0-9]{1,10}:[0-9]{1,10}$",
+      "maxLength": 44
+    },
+    "SceneHierarchyParameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sceneId",
+        "expectedRevision",
+        "offset",
+        "limit"
+      ],
+      "properties": {
+        "sceneId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedRevision": {
+          "$ref": "#/$defs/Hash"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2048
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        }
+      }
+    },
+    "SceneSelectionParameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sceneId",
+        "expectedRevision",
+        "offset",
+        "limit",
+        "expectedSelectionRevision"
+      ],
+      "properties": {
+        "sceneId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedRevision": {
+          "$ref": "#/$defs/Hash"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2048
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "expectedSelectionRevision": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Hash"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "offset": {
+                "minimum": 1,
+                "type": "integer"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "expectedSelectionRevision": {
+                "$ref": "#/$defs/Hash"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "SceneObjectParameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sceneId",
+        "expectedRevision",
+        "objectId",
+        "expectedObjectRevision"
+      ],
+      "properties": {
+        "sceneId": {
+          "$ref": "#/$defs/Id"
+        },
+        "expectedRevision": {
+          "$ref": "#/$defs/Hash"
+        },
+        "objectId": {
+          "$ref": "#/$defs/SceneObjectId"
+        },
+        "expectedObjectRevision": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Hash"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "SceneHierarchyToolInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grantId",
+        "invocationId",
+        "idempotencyKey",
+        "instanceId",
+        "sessionGeneration",
+        "bindingId",
+        "parameters"
+      ],
+      "properties": {
+        "grantId": {
+          "$ref": "#/$defs/Id"
+        },
+        "invocationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        },
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "bindingId": {
+          "$ref": "#/$defs/Id"
+        },
+        "deadline": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "parameters": {
+          "$ref": "#/$defs/SceneHierarchyParameters"
+        }
+      }
+    },
+    "SceneSelectionToolInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grantId",
+        "invocationId",
+        "idempotencyKey",
+        "instanceId",
+        "sessionGeneration",
+        "bindingId",
+        "parameters"
+      ],
+      "properties": {
+        "grantId": {
+          "$ref": "#/$defs/Id"
+        },
+        "invocationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        },
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "bindingId": {
+          "$ref": "#/$defs/Id"
+        },
+        "deadline": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "parameters": {
+          "$ref": "#/$defs/SceneSelectionParameters"
+        }
+      }
+    },
+    "SceneObjectToolInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "grantId",
+        "invocationId",
+        "idempotencyKey",
+        "instanceId",
+        "sessionGeneration",
+        "bindingId",
+        "parameters"
+      ],
+      "properties": {
+        "grantId": {
+          "$ref": "#/$defs/Id"
+        },
+        "invocationId": {
+          "$ref": "#/$defs/Id"
+        },
+        "idempotencyKey": {
+          "$ref": "#/$defs/IdempotencyKey"
+        },
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "bindingId": {
+          "$ref": "#/$defs/Id"
+        },
+        "deadline": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "parameters": {
+          "$ref": "#/$defs/SceneObjectParameters"
+        }
+      }
+    },
+    "SceneHierarchyNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "objectId",
+        "parentId",
+        "name",
+        "nameTruncated",
+        "active"
+      ],
+      "properties": {
+        "objectId": {
+          "$ref": "#/$defs/SceneObjectId"
+        },
+        "parentId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/SceneObjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "nameTruncated": {
+          "type": "boolean"
+        },
+        "active": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SceneReadProperty": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "type",
+            "value"
+          ],
+          "properties": {
+            "path": {
+              "enum": [
+                "name",
+                "tag"
+              ]
+            },
+            "type": {
+              "const": "String"
+            },
+            "value": {
+              "type": "string",
+              "maxLength": 256
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "type",
+            "value"
+          ],
+          "properties": {
+            "path": {
+              "enum": [
+                "active",
+                "enabled"
+              ]
+            },
+            "type": {
+              "const": "Boolean"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "type",
+            "value"
+          ],
+          "properties": {
+            "path": {
+              "const": "layer"
+            },
+            "type": {
+              "const": "Integer"
+            },
+            "value": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 31
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "type",
+            "value"
+          ],
+          "properties": {
+            "path": {
+              "enum": [
+                "localPosition",
+                "localScale"
+              ]
+            },
+            "type": {
+              "const": "Vector3"
+            },
+            "value": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 3,
+              "items": {
+                "type": "number"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "type",
+            "value"
+          ],
+          "properties": {
+            "path": {
+              "const": "localRotation"
+            },
+            "type": {
+              "const": "Quaternion"
+            },
+            "value": {
+              "type": "array",
+              "minItems": 4,
+              "maxItems": 4,
+              "items": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "SceneReadComponent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "componentId",
+        "typeName",
+        "typeNameTruncated",
+        "properties"
+      ],
+      "properties": {
+        "componentId": {
+          "$ref": "#/$defs/SceneComponentId"
+        },
+        "typeName": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "typeNameTruncated": {
+          "type": "boolean"
+        },
+        "properties": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "$ref": "#/$defs/SceneReadProperty"
+          }
+        }
+      }
+    },
+    "SceneReadObject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "objectId",
+        "properties",
+        "components",
+        "textTruncated",
+        "coverage"
+      ],
+      "properties": {
+        "objectId": {
+          "$ref": "#/$defs/SceneObjectId"
+        },
+        "properties": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {
+            "$ref": "#/$defs/SceneReadProperty"
+          }
+        },
+        "components": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/SceneReadComponent"
+          }
+        },
+        "textTruncated": {
+          "type": "boolean"
+        },
+        "coverage": {
+          "const": "NativeAllowlist"
+        }
+      }
+    },
+    "SceneOverviewRead": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contentTrust",
+        "propertyPolicyVersion",
+        "sceneId",
+        "revision",
+        "objectCount"
+      ],
+      "properties": {
+        "contentTrust": {
+          "const": "UntrustedProjectData"
+        },
+        "propertyPolicyVersion": {
+          "const": 1
+        },
+        "sceneId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revision": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Hash"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "objectCount": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2048
+        }
+      }
+    },
+    "SceneHierarchyRead": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contentTrust",
+        "propertyPolicyVersion",
+        "sceneId",
+        "revision",
+        "items",
+        "total",
+        "nextOffset"
+      ],
+      "properties": {
+        "contentTrust": {
+          "const": "UntrustedProjectData"
+        },
+        "propertyPolicyVersion": {
+          "const": 1
+        },
+        "sceneId": {
+          "$ref": "#/$defs/Id"
+        },
+        "revision": {
+          "$ref": "#/$defs/Hash"
+        },
+        "items": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/SceneHierarchyNode"
+          }
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2048
+        },
+        "nextOffset": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2048
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "SceneSelectionRead": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contentTrust",
+        "propertyPolicyVersion",
+        "sceneId",
+        "revision",
+        "items",
+        "total",
+        "nextOffset",
+        "selectionRevision",
+        "activeObjectId"
+      ],
+      "properties": {
+        "contentTrust": {
+          "const": "UntrustedProjectData"
+        },
+        "propertyPolicyVersion": {
+          "const": 1
+        },
+        "sceneId": {
+          "$ref": "#/$defs/Id"
+        },
+        "revision": {
+          "$ref": "#/$defs/Hash"
+        },
+        "items": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/SceneObjectId"
+          }
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2048
+        },
+        "nextOffset": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2048
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "selectionRevision": {
+          "$ref": "#/$defs/Hash"
+        },
+        "activeObjectId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/SceneObjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "SceneObjectRead": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "contentTrust",
+        "propertyPolicyVersion",
+        "sceneId",
+        "revision",
+        "objectRevision",
+        "object"
+      ],
+      "properties": {
+        "contentTrust": {
+          "const": "UntrustedProjectData"
+        },
+        "propertyPolicyVersion": {
+          "const": 1
+        },
+        "sceneId": {
+          "$ref": "#/$defs/Id"
+        },
+        "revision": {
+          "$ref": "#/$defs/Hash"
+        },
+        "objectRevision": {
+          "$ref": "#/$defs/Hash"
+        },
+        "object": {
+          "$ref": "#/$defs/SceneReadObject"
+        }
+      }
+    },
+    "SceneOverviewData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "instanceId",
+        "sessionGeneration",
+        "heartbeat",
+        "observedAt",
+        "resourcesReady",
+        "pendingResources",
+        "read"
+      ],
+      "properties": {
+        "source": {
+          "const": "EditorMainThread"
+        },
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "heartbeat": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "observedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "resourcesReady": {
+          "type": "boolean"
+        },
+        "pendingResources": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "read": {
+          "$ref": "#/$defs/SceneOverviewRead"
+        }
+      }
+    },
+    "SceneOverviewReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "data"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "kind": {
+          "const": "EditorReply"
+        },
+        "data": {
+          "$ref": "#/$defs/SceneOverviewData"
+        }
+      }
+    },
+    "SceneHierarchyData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "instanceId",
+        "sessionGeneration",
+        "heartbeat",
+        "observedAt",
+        "resourcesReady",
+        "pendingResources",
+        "read"
+      ],
+      "properties": {
+        "source": {
+          "const": "EditorMainThread"
+        },
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "heartbeat": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "observedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "resourcesReady": {
+          "type": "boolean"
+        },
+        "pendingResources": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "read": {
+          "$ref": "#/$defs/SceneHierarchyRead"
+        }
+      }
+    },
+    "SceneHierarchyReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "data"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "kind": {
+          "const": "EditorReply"
+        },
+        "data": {
+          "$ref": "#/$defs/SceneHierarchyData"
+        }
+      }
+    },
+    "SceneSelectionData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "instanceId",
+        "sessionGeneration",
+        "heartbeat",
+        "observedAt",
+        "resourcesReady",
+        "pendingResources",
+        "read"
+      ],
+      "properties": {
+        "source": {
+          "const": "EditorMainThread"
+        },
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "heartbeat": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "observedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "resourcesReady": {
+          "type": "boolean"
+        },
+        "pendingResources": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "read": {
+          "$ref": "#/$defs/SceneSelectionRead"
+        }
+      }
+    },
+    "SceneSelectionReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "data"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "kind": {
+          "const": "EditorReply"
+        },
+        "data": {
+          "$ref": "#/$defs/SceneSelectionData"
+        }
+      }
+    },
+    "SceneObjectData": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "instanceId",
+        "sessionGeneration",
+        "heartbeat",
+        "observedAt",
+        "resourcesReady",
+        "pendingResources",
+        "read"
+      ],
+      "properties": {
+        "source": {
+          "const": "EditorMainThread"
+        },
+        "instanceId": {
+          "$ref": "#/$defs/Id"
+        },
+        "sessionGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "heartbeat": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "observedAt": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "resourcesReady": {
+          "type": "boolean"
+        },
+        "pendingResources": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "read": {
+          "$ref": "#/$defs/SceneObjectRead"
+        }
+      }
+    },
+    "SceneObjectReply": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "data"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "kind": {
+          "const": "EditorReply"
+        },
+        "data": {
+          "$ref": "#/$defs/SceneObjectData"
+        }
+      }
+    }
+  }
+}

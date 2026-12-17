@@ -10,7 +10,7 @@
 #undef CreateSemaphore
 #endif
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
 #if defined(_WIN32)
     struct NLS_RENDER_API DX12TextureViewDescriptorSet

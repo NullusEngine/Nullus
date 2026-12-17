@@ -6,7 +6,7 @@
 #include "Rendering/RHI/Core/RHISubresourceRangeUtils.h"
 #include "Rendering/RHI/Core/RHIResource.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     namespace
     {

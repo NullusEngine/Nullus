@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
-#include <vector>
+#include "Containers/Vector.h"
 #include "Components/Component.h"
 #include "EngineDef.h"
 #include "Reflection/Array.h"
@@ -11,22 +11,22 @@
 #include "Math/Matrix4.h"
 #include "Rendering/Geometry/BoundingSphere.h"
 #include "Rendering/Resources/Material.h"
-#include "Serialize/PPtr.h"
+#include "Serialize/ObjectRef.h"
 #include "Components/MeshRenderer.generated.h"
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
 	/**
 	* A MeshRenderer makes a MeshFilter renderable and owns material/culling state.
 	*/
-	CLASS(NLS_ENGINE_API MeshRenderer, ComponentMenu("Rendering/Mesh Renderer"), DisallowMultipleComponent, RequireComponent("NLS::Engine::Components::MeshFilter")) : public Component
+	CLASS(NLS_ENGINE_API MeshRenderer, ComponentMenu("Rendering/Mesh Renderer"), Tag("DisallowMultipleComponent"), RequireComponent("NLS::Engine::MeshFilter"), Icon("editor.icon.asset.mesh")) : public Component
 	{
     public:
 
 
 		GENERATED_BODY()
         static constexpr uint32_t kMaxMaterialCount = 65536u;
-        using Material = Render::Resources::Material;
+        using Material = Render::Material;
         using MaterialList = std::vector<Material*>;
 
 		/**
@@ -68,14 +68,14 @@ namespace NLS::Engine::Components
 		* Returns the custom bounding sphere
 		*/
         FUNCTION()
-        const Render::Geometry::BoundingSphere& GetCustomBoundingSphere() const;
+        const Render::BoundingSphere& GetCustomBoundingSphere() const;
 
 		/**
 		* Sets the custom bounding sphere
 		* @param p_boundingSphere
 		*/
         FUNCTION()
-        void SetCustomBoundingSphere(const Render::Geometry::BoundingSphere& p_boundingSphere);
+        void SetCustomBoundingSphere(const Render::BoundingSphere& p_boundingSphere);
 
         /**
          * Fill the renderer material slots with the given material.
@@ -97,11 +97,11 @@ namespace NLS::Engine::Components
         const Maths::Matrix4& GetUserMatrix() const;
 
         FUNCTION()
-        NLS::Array<NLS::Engine::Serialize::PPtr<Material>> GetMaterialReferences() const;
+        NLS::Array<NLS::Engine::ObjectRef<Material>> GetMaterialReferences() const;
 
         FUNCTION()
-        void SetMaterialReferences(const NLS::Array<NLS::Engine::Serialize::PPtr<Material>>& p_references);
-        void SetMaterialObjectIdentifiers(const NLS::Array<NLS::Engine::Serialize::ObjectIdentifier>& p_identifiers);
+        void SetMaterialReferences(const NLS::Array<NLS::Engine::ObjectRef<Material>>& p_references);
+        void SetMaterialObjectIdentifiers(const NLS::Array<NLS::Engine::ObjectIdentifier>& p_identifiers);
 
         NLS::Array<std::string> GetMaterialPaths() const;
         void SetMaterialPaths(const NLS::Array<std::string>& p_paths);
@@ -138,11 +138,11 @@ namespace NLS::Engine::Components
         Material* ResolveMaterialSlot(size_t p_index);
 
         PROPERTY(DisplayName("Materials"), Getter(GetMaterialReferences), Setter(SetMaterialReferences))
-        NLS::Array<NLS::Engine::Serialize::PPtr<Material>> materials;
+        NLS::Array<NLS::Engine::ObjectRef<Material>> materials;
         MaterialList m_materials;
-        std::vector<std::string> m_materialPaths;
-        std::vector<std::string> m_failedMaterialPaths;
-        std::vector<std::string> m_materialNames;
+        NLS::Vector<std::string, NLS::Base::AllocationCategory::Rendering> m_materialPaths;
+        NLS::Vector<std::string, NLS::Base::AllocationCategory::Rendering> m_failedMaterialPaths;
+        NLS::Vector<std::string, NLS::Base::AllocationCategory::Rendering> m_materialNames;
 
         // Steady-state memo for ResolveMaterialSlot.  Rediscovering a slot costs a global
         // persistence lock, runtime asset database lookups and filesystem path normalization,
@@ -155,11 +155,11 @@ namespace NLS::Engine::Components
             uint64_t renderRevision = 0u;
             uint64_t liveRegistryGeneration = 0u;
         };
-        std::vector<MaterialSlotResolution> m_materialSlotResolutions;
+        NLS::Vector<MaterialSlotResolution, NLS::Base::AllocationCategory::Rendering> m_materialSlotResolutions;
         PROPERTY(DisplayName("User Matrix"), Getter(GetUserMatrixValues), Setter(SetUserMatrixValues))
         Maths::Matrix4 userMatrixValues;
         PROPERTY(DisplayName("Custom Bounding Sphere"), Getter(GetCustomBoundingSphere), Setter(SetCustomBoundingSphere))
-        Render::Geometry::BoundingSphere customBoundingSphere = {{}, 1.0f};
+        Render::BoundingSphere customBoundingSphere = {{}, 1.0f};
 				PROPERTY(DisplayName("Frustum Behaviour"), Getter(GetFrustumBehaviour), Setter(SetFrustumBehaviour))
 				EFrustumBehaviour frustumBehaviour = EFrustumBehaviour::CULL_MODEL;
         bool m_transientRenderingSuppressed = false;

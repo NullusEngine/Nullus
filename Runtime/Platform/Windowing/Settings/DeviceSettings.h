@@ -2,7 +2,7 @@
 
 #include <string>
 
-namespace NLS::Windowing::Settings
+namespace NLS::Windowing
 {
 	/**
 	* Contains device settings

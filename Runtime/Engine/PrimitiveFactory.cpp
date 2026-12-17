@@ -83,15 +83,15 @@ std::optional<PrimitiveType> TryGetPrimitiveTypeFromMeshResourcePath(const std::
 bool ConfigurePrimitiveGameObject(
     GameObject& gameObject,
     const PrimitiveType type,
-    Render::Resources::Material* material)
+    Render::Material* material)
 {
-    auto* meshFilter = gameObject.GetComponent<Components::MeshFilter>();
+    auto* meshFilter = gameObject.GetComponent<MeshFilter>();
     if (meshFilter == nullptr)
-        meshFilter = gameObject.AddComponent<Components::MeshFilter>();
+        meshFilter = gameObject.AddComponent<MeshFilter>();
 
-    auto* meshRenderer = gameObject.GetComponent<Components::MeshRenderer>();
+    auto* meshRenderer = gameObject.GetComponent<MeshRenderer>();
     if (meshRenderer == nullptr)
-        meshRenderer = gameObject.AddComponent<Components::MeshRenderer>();
+        meshRenderer = gameObject.AddComponent<MeshRenderer>();
 
     if (meshFilter != nullptr)
         meshFilter->SetMeshPath(GetPrimitiveMeshResourcePath(type));

@@ -208,8 +208,8 @@ internal static partial class MetaParserTool
             or "float" or "double" or "std::string"
             or "NLS::Maths::Vector2" or "NLS::Maths::Vector3" or "NLS::Maths::Vector4"
             or "NLS::Maths::Quaternion" or "NLS::Maths::Color"
-            or "NLS::Render::Settings::EProjectionMode"
-            or "NLS::Render::Settings::ELightType";
+            or "NLS::Render::EProjectionMode"
+            or "NLS::Render::ELightType";
         if (normalized.EndsWith('*'))
         {
             var objectName = normalized[..^1].Trim();
@@ -344,7 +344,7 @@ internal static partial class MetaParserTool
             "NLS::Maths::Vector4" => (16u, 16u, 4u),
             "NLS::Maths::Quaternion" => (17u, 16u, 4u),
             "NLS::Maths::Color" => (18u, 16u, 4u),
-            "NLS::Render::Settings::EProjectionMode" or "NLS::Render::Settings::ELightType" => (13u, 1u, 1u),
+            "NLS::Render::EProjectionMode" or "NLS::Render::ELightType" => (13u, 1u, 1u),
             _ => (20u, 0u, 1u)
         };
         return new ScriptApiManifestScriptType(

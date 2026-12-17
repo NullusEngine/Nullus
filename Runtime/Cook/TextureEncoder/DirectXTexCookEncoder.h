@@ -9,5 +9,5 @@ namespace NLS::Cook
 constexpr uint32_t kDirectXTexCookEncoderVersion = 1u;
 
 const char* GetDirectXTexCookEncoderToolVersion();
-std::shared_ptr<NLS::Render::Assets::ITextureEncoder> CreateDirectXTexCookEncoder();
+std::shared_ptr<NLS::Render::ITextureEncoder> CreateDirectXTexCookEncoder();
 }

@@ -7,7 +7,9 @@ namespace NLS
 enum class LauncherNavigationItem
 {
     Projects,
-    Installs
+    Installs,
+    Templates,
+    Settings
 };
 
 struct LauncherNavigationEntry
@@ -15,11 +17,13 @@ struct LauncherNavigationEntry
     LauncherNavigationItem item;
 };
 
-inline constexpr std::array<LauncherNavigationEntry, 2> GetLauncherNavigationEntries()
+inline constexpr std::array<LauncherNavigationEntry, 4> GetLauncherNavigationEntries()
 {
     return {{
         {LauncherNavigationItem::Projects},
         {LauncherNavigationItem::Installs},
+        {LauncherNavigationItem::Templates},
+        {LauncherNavigationItem::Settings},
     }};
 }
 } // namespace NLS

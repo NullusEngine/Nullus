@@ -9,7 +9,7 @@
 
 #include <Platform/Process/Process.h>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
     enum class EditorResourceBackendMode
     {
@@ -48,7 +48,7 @@ namespace NLS::Editor::Core
         std::filesystem::path packagedPath;
     };
 
-    using EditorResourceRoots = NLS::Platform::Process::InstallResourceRoots;
+    using EditorResourceRoots = NLS::Platform::InstallResourceRoots;
 
     class EditorResourceCatalog
     {

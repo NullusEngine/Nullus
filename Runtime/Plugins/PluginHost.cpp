@@ -9,13 +9,13 @@
 
 namespace NLS::Plugins
 {
-using namespace Core::Modules;
+using namespace Core;
 namespace
 {
 std::atomic<uint64_t> nextAuthority{1};
 std::atomic<PluginHost*> processHost{nullptr};
 NlsPluginHeader Header(uint32_t size) { return {size, NLS_PLUGIN_ABI_MAJOR, NLS_PLUGIN_ABI_MINOR, 0}; }
-bool Valid(const NlsPluginHeader& h, uint32_t minimum) { return h.struct_size >= minimum && h.abi_major == NLS_PLUGIN_ABI_MAJOR; }
+bool Valid(const NlsPluginHeader& h, uint32_t minimum) { return h.struct_size >= minimum && h.abi_major == NLS_PLUGIN_ABI_MAJOR && h.abi_minor<=NLS_PLUGIN_ABI_MINOR; }
 std::string CopyString(NlsPluginString s)
 {
     if (s.length > 1024 * 1024 || (s.length && !s.data)) throw std::invalid_argument("invalid ABI string");
@@ -31,12 +31,15 @@ struct PluginHost::State
         std::map<uint64_t, RegistrationToken> tokens;
         std::atomic_bool active{true};
         LoadingPhase phase = LoadingPhase::PreEngine;
+        uint32_t abiMinor=NLS_PLUGIN_ABI_MINOR;
     };
     PluginHost* host = nullptr;
     std::thread::id thread = std::this_thread::get_id();
     std::map<uint64_t, std::unique_ptr<Owner>> owners;
     std::mutex ownerMutex;
     uint64_t nextOwner = 1, nextToken = 1;
+    uint64_t nextCall = 1;
+    std::map<uint64_t,std::pair<uint64_t,ExtensionCall*>> calls;
     std::mutex logMutex;
     std::function<void(const std::string&)> log;
     std::function<bool(const std::string&, std::vector<uint8_t>&)> readResource;
@@ -55,10 +58,17 @@ struct PluginHost::State
             if (!owner || !owner->active || !owner->scope) return NLS_PLUGIN_UNAVAILABLE;
             // A failed registration leaves context ownership with the caller.
             auto lifetime = std::make_shared<std::pair<void*, NlsPluginDestroy>>(d->context, nullptr);
-            auto callback = [lifetime, invoke = d->invoke](ExtensionCall& call) {
-                NlsPluginCall native{Header(sizeof(NlsPluginCall)), call.event, 0, call.deltaSeconds, call.value};
-                if (invoke(lifetime->first, &native) != NLS_PLUGIN_OK) throw std::runtime_error("plugin callback failed");
-                call.value = native.value;
+            auto callback = [&s,ownerId,lifetime, invoke = d->invoke](ExtensionCall& call) {
+                if (std::this_thread::get_id()!=s.thread) throw std::runtime_error("native extension callback requires the host thread");
+                const bool request=!call.input.empty(); const auto key=request ? s.nextCall++ : 0;
+                if (request) s.calls.emplace(key,std::pair{ownerId,&call});
+                NlsPluginCall native{Header(sizeof(NlsPluginCall)), call.event, 0, call.deltaSeconds, request ? key : call.value};
+                native.header.abi_minor=s.Find(ownerId)->abiMinor;
+                NlsPluginResult result=NLS_PLUGIN_FAILED;
+                try { result=invoke(lifetime->first,&native); }
+                catch (...) { if (request) s.calls.erase(key); throw; }
+                if (request) s.calls.erase(key); else call.value=native.value;
+                if (result!=NLS_PLUGIN_OK) throw std::runtime_error("plugin callback failed");
             };
             auto registration = s.host->Extensions().Register(owner->scope,
                 {CopyString(d->id), CopyString(d->kind), d->priority}, std::move(callback));
@@ -122,12 +132,38 @@ struct PluginHost::State
         }
         catch (...) { return NLS_PLUGIN_FAILED; }
     }
+    static NlsPluginResult NLS_PLUGIN_CALL ReadCallInput(void* context,uint64_t ownerId,uint64_t key,void* buffer,uint64_t capacity,uint64_t* required)
+    {
+        try
+        {
+            auto& state=*static_cast<State*>(context);
+            if (std::this_thread::get_id()!=state.thread || !required) return NLS_PLUGIN_INVALID;
+            const auto found=state.calls.find(key); auto* owner=state.Find(ownerId);
+            if (found==state.calls.end() || found->second.first!=ownerId || !owner || !owner->active) return NLS_PLUGIN_UNAVAILABLE;
+            const auto input=found->second.second->input; *required=input.size();
+            if (capacity<input.size() || (!buffer && !input.empty())) return NLS_PLUGIN_BUFFER_TOO_SMALL;
+            if (!input.empty()) std::memcpy(buffer,input.data(),input.size()); return NLS_PLUGIN_OK;
+        }
+        catch (...) { return NLS_PLUGIN_FAILED; }
+    }
+    static NlsPluginResult NLS_PLUGIN_CALL WriteCallOutput(void* context,uint64_t ownerId,uint64_t key,NlsPluginString output)
+    {
+        try
+        {
+            auto& state=*static_cast<State*>(context);
+            if (std::this_thread::get_id()!=state.thread) return NLS_PLUGIN_INVALID;
+            const auto found=state.calls.find(key); auto* owner=state.Find(ownerId);
+            if (found==state.calls.end() || found->second.first!=ownerId || !owner || !owner->active) return NLS_PLUGIN_UNAVAILABLE;
+            found->second.second->output=CopyString(output); return NLS_PLUGIN_OK;
+        }
+        catch (...) { return NLS_PLUGIN_FAILED; }
+    }
 
     class NativeModule final : public IModule
     {
     public:
-        NativeModule(std::shared_ptr<State> state, std::shared_ptr<Platform::NativeLibrary> library, NlsPluginApi api)
-            : m_state(std::move(state)), m_library(std::move(library)), m_api(api) {}
+        NativeModule(std::shared_ptr<State> state, std::shared_ptr<Platform::NativeLibrary> library, NlsPluginApi api,std::shared_ptr<const void> codeLease)
+            : m_state(std::move(state)), m_library(std::move(library)), m_codeLease(std::move(codeLease)), m_api(api) {}
         ~NativeModule() override
         {
             if (m_instance) m_api.destroy(m_instance);
@@ -137,9 +173,12 @@ struct PluginHost::State
         {
             m_owner = m_state->nextOwner++;
             auto owner = std::make_unique<Owner>(); owner->id = context.scope->Id(); owner->scope = context.scope; owner->phase = context.phase;
+            owner->abiMinor=m_api.header.abi_minor;
             { std::lock_guard lock(m_state->ownerMutex); m_state->owners.emplace(m_owner, std::move(owner)); }
-            m_hostApi = {Header(sizeof(NlsPluginHostApi)), 0, m_state.get(), m_owner, m_state->host->AuthorityId(),
-                Register, Unregister, RequestUnload, Log, Alloc, Free, ReadResource};
+            m_hostApi = {Header(sizeof(NlsPluginHostApi)), NLS_PLUGIN_HOST_CAP_REQUESTS, m_state.get(), m_owner, m_state->host->AuthorityId(),
+                Register, Unregister, RequestUnload, Log, Alloc, Free, ReadResource, ReadCallInput, WriteCallOutput};
+            m_hostApi.header.abi_minor=m_api.header.abi_minor;
+            if (!m_api.header.abi_minor) { m_hostApi.header.struct_size=offsetof(NlsPluginHostApi,read_call_input); m_hostApi.capabilities=0; }
             auto state = m_state; const auto ownerId = m_owner;
             context.scope->TrackRevocation([state, ownerId] { if (auto* owner = state->Find(ownerId)) { owner->active = false; owner->tokens.clear(); } });
             context.scope->TrackCleanup([state, ownerId] { if (auto* owner = state->Find(ownerId)) owner->scope.reset(); });
@@ -154,6 +193,7 @@ struct PluginHost::State
     private:
         std::shared_ptr<State> m_state;
         std::shared_ptr<Platform::NativeLibrary> m_library;
+        std::shared_ptr<const void> m_codeLease;
         NlsPluginApi m_api{};
         NlsPluginHostApi m_hostApi{};
         void* m_instance = nullptr;
@@ -184,15 +224,22 @@ void PluginHost::SetLog(std::function<void(const std::string&)> callback)
 { std::lock_guard lock(m_state->logMutex); m_state->log = std::move(callback); }
 void PluginHost::SetResourceReader(std::function<bool(const std::string&, std::vector<uint8_t>&)> reader)
 { m_state->readResource = std::move(reader); }
-bool PluginHost::RegisterBinary(ModuleDescriptor descriptor, const std::filesystem::path& path)
+bool PluginHost::RegisterBinary(ModuleDescriptor descriptor, const std::filesystem::path& path,
+    const std::vector<std::filesystem::path>& dependencies,const std::filesystem::path& pluginRoot,std::shared_ptr<const void> codeLease)
 {
     try
     {
-        auto library = std::make_shared<Platform::NativeLibrary>(path);
+        auto library = std::make_shared<Platform::NativeLibrary>(path,dependencies,pluginRoot,codeLease);
         auto query = reinterpret_cast<NlsPluginQueryApi>(library->Symbol("NullusPlugin_QueryApi"));
         if (!query) throw std::runtime_error("missing NullusPlugin_QueryApi export");
         NlsPluginApi api{}; api.header = Header(sizeof(api));
-        if (query(NLS_PLUGIN_ABI_MAJOR, NLS_PLUGIN_ABI_MINOR, &api) != NLS_PLUGIN_OK || !Valid(api.header, sizeof(api)))
+        auto result=query(NLS_PLUGIN_ABI_MAJOR,NLS_PLUGIN_ABI_MINOR,&api);
+        if (result!=NLS_PLUGIN_OK)
+        {
+            api={}; api.header=Header(sizeof(api));
+            result=query(NLS_PLUGIN_ABI_MAJOR,0,&api);
+        }
+        if (result!=NLS_PLUGIN_OK || !Valid(api.header, sizeof(api)))
             throw std::runtime_error("plugin ABI negotiation failed");
         if (api.os != NLS_PLUGIN_OS || api.architecture != NLS_PLUGIN_ARCH || api.pointer_bits != sizeof(void*) * 8 ||
             api.little_endian != static_cast<uint32_t>(std::endian::native == std::endian::little))
@@ -200,8 +247,10 @@ bool PluginHost::RegisterBinary(ModuleDescriptor descriptor, const std::filesyst
         if (!api.create || !api.startup || !api.request_stop || !api.abort_startup || !api.shutdown || !api.destroy || !api.is_stopped)
             throw std::runtime_error("incomplete plugin lifecycle table");
         descriptor.supportsUnload = descriptor.supportsUnload && (api.capabilities & NLS_PLUGIN_CAP_SAFE_UNLOAD);
-        return m_modules.Register(std::move(descriptor), [state = m_state, library, api] {
-            return std::make_unique<State::NativeModule>(state, library, api);
+        descriptor.supportsProjectReinitialization = descriptor.supportsProjectReinitialization &&
+            (api.capabilities & (NLS_PLUGIN_CAP_PROJECT_REINITIALIZE | NLS_PLUGIN_CAP_SAFE_UNLOAD));
+        return m_modules.Register(std::move(descriptor), [state = m_state, library, api, codeLease=std::move(codeLease)] {
+            return std::make_unique<State::NativeModule>(state, library, api, codeLease);
         });
     }
     catch (const std::exception& e) { m_error = e.what(); return false; }

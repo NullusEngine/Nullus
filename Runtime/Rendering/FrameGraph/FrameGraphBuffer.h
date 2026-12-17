@@ -8,7 +8,7 @@
 #include "Rendering/RHI/Core/RHIResource.h"
 #include "Rendering/RHI/RHITypes.h"
 
-namespace NLS::Render::FrameGraph
+namespace NLS::Render
 {
 	struct NLS_RENDER_API FrameGraphBuffer
 	{
@@ -18,16 +18,21 @@ namespace NLS::Render::FrameGraph
 		struct Desc
 		{
 			size_t size = 0;
-			NLS::Render::RHI::BufferType type = NLS::Render::RHI::BufferType::ShaderStorage;
-			NLS::Render::RHI::BufferUsage usage = NLS::Render::RHI::BufferUsage::DynamicDraw;
+			NLS::Render::BufferType type = NLS::Render::BufferType::ShaderStorage;
+			NLS::Render::BufferUsage usage = NLS::Render::BufferUsage::DynamicDraw;
 			std::string debugName;
-				NLS::Render::RHI::BufferUsageFlags additionalUsage = NLS::Render::RHI::BufferUsageFlags::None;
+				NLS::Render::BufferUsageFlags additionalUsage = NLS::Render::BufferUsageFlags::None;
 		};
 
 		bool ownsResource = false;
-		std::shared_ptr<NLS::Render::RHI::RHIBuffer> explicitBuffer;
+		// True when this transient buffer came from (and returns to) the pool.
+		bool pooledTransient = false;
+		std::shared_ptr<NLS::Render::RHIBuffer> explicitBuffer;
 
-		static FrameGraphBuffer WrapExternal(std::shared_ptr<NLS::Render::RHI::RHIBuffer> externalBuffer)
+		FrameGraphBuffer() = default;
+		~FrameGraphBuffer() = default;
+
+		static FrameGraphBuffer WrapExternal(std::shared_ptr<NLS::Render::RHIBuffer> externalBuffer)
 		{
 			FrameGraphBuffer buffer;
 			buffer.ownsResource = false;

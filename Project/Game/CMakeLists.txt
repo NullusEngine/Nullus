@@ -35,6 +35,10 @@ target_link_libraries(
     NLS_Engine
     NLS_Scripting
     NLS_Plugins
+    # The shared UI core is the same library the editor drives. Linking it here is what makes the
+    # runtime host able to build its own frame from the same tree, layout and controls instead of
+    # keeping a separate path.
+    NLS_UI
 )
 
 target_compile_definitions(GameProject PUBLIC
@@ -44,7 +48,7 @@ target_compile_definitions(GameProject PUBLIC
 nls_target_precompile_headers(GameProject "${NLS_ROOT_DIR}/Project/NullusProjectPch.h")
 
 add_executable(Game ${GAME_ENTRY_SOURCE})
-nls_add_windows_app_icon(Game)
+nls_add_application_icon(Game)
 nls_copy_editor_resources_to_target(Game)
 nls_copy_script_api_to_target(Game)
 

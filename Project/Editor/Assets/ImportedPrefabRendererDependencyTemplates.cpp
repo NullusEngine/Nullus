@@ -9,22 +9,22 @@
 #include <filesystem>
 #include <unordered_map>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
-std::unordered_map<NLS::Engine::Serialize::ObjectId, const NLS::Engine::Serialize::ObjectRecord*>
-BuildPrefabObjectRecordIndex(const NLS::Engine::Serialize::ObjectGraphDocument& graph)
+std::unordered_map<NLS::Engine::ObjectId, const NLS::Engine::ObjectRecord*>
+BuildPrefabObjectRecordIndex(const NLS::Engine::ObjectGraphDocument& graph)
 {
-    std::unordered_map<NLS::Engine::Serialize::ObjectId, const NLS::Engine::Serialize::ObjectRecord*> recordsById;
+    std::unordered_map<NLS::Engine::ObjectId, const NLS::Engine::ObjectRecord*> recordsById;
     recordsById.reserve(graph.objects.size());
     for (const auto& object : graph.objects)
         recordsById.emplace(object.id, &object);
     return recordsById;
 }
 
-const NLS::Engine::Serialize::PropertyRecord* FindPrefabProperty(
-    const NLS::Engine::Serialize::ObjectRecord& record,
+const NLS::Engine::PropertyRecord* FindPrefabProperty(
+    const NLS::Engine::ObjectRecord& record,
     const std::string& name)
 {
     for (const auto& property : record.properties)
@@ -35,31 +35,31 @@ const NLS::Engine::Serialize::PropertyRecord* FindPrefabProperty(
     return nullptr;
 }
 
-std::vector<NLS::Engine::Serialize::ObjectId> ReadOwnedPrefabArray(
-    const NLS::Engine::Serialize::ObjectRecord& record,
+std::vector<NLS::Engine::ObjectId> ReadOwnedPrefabArray(
+    const NLS::Engine::ObjectRecord& record,
     const std::string& propertyName)
 {
-    std::vector<NLS::Engine::Serialize::ObjectId> ids;
+    std::vector<NLS::Engine::ObjectId> ids;
     const auto* property = FindPrefabProperty(record, propertyName);
-    if (!property || property->value.GetKind() != NLS::Engine::Serialize::PropertyValue::Kind::Array)
+    if (!property || property->value.GetKind() != NLS::Engine::PropertyValue::Kind::Array)
         return ids;
 
     for (const auto& value : property->value.GetArray())
     {
-        if (value.GetKind() == NLS::Engine::Serialize::PropertyValue::Kind::OwnedReference)
+        if (value.GetKind() == NLS::Engine::PropertyValue::Kind::OwnedReference)
             ids.push_back(value.GetObjectId());
     }
     return ids;
 }
 
 template<typename ComponentType>
-bool PrefabComponentRecordMatches(const NLS::Engine::Serialize::ObjectRecord& record)
+bool PrefabComponentRecordMatches(const NLS::Engine::ObjectRecord& record)
 {
     static const std::string typeName = NLS_TYPEOF(ComponentType).GetName();
     return record.typeName == typeName;
 }
 
-bool PrefabRecordIsGameObject(const NLS::Engine::Serialize::ObjectRecord& record)
+bool PrefabRecordIsGameObject(const NLS::Engine::ObjectRecord& record)
 {
     static const std::string typeName = NLS_TYPEOF(NLS::Engine::GameObject).GetName();
     return record.typeName == typeName;
@@ -69,17 +69,17 @@ struct PrefabResolvedAssetIndex
 {
     struct ReferenceHintMatch
     {
-        const NLS::Engine::Assets::PrefabResolvedAsset* resolved = nullptr;
+        const NLS::Engine::PrefabResolvedAsset* resolved = nullptr;
         bool ambiguous = false;
     };
 
-    std::unordered_map<std::string, const NLS::Engine::Assets::PrefabResolvedAsset*> byLogicalKey;
-    std::unordered_map<NLS::Core::Assets::AssetId, std::vector<const NLS::Engine::Assets::PrefabResolvedAsset*>> byAssetId;
+    std::unordered_map<std::string, const NLS::Engine::PrefabResolvedAsset*> byLogicalKey;
+    std::unordered_map<NLS::Core::AssetId, std::vector<const NLS::Engine::PrefabResolvedAsset*>> byAssetId;
     std::unordered_map<std::string, ReferenceHintMatch> byReferenceHint;
 };
 
 std::string MakeResolvedAssetLogicalKey(
-    const NLS::Core::Assets::AssetId assetId,
+    const NLS::Core::AssetId assetId,
     const std::string_view expectedType,
     const std::string_view subAssetKey)
 {
@@ -107,7 +107,7 @@ std::string NormalizePrefabReferencePath(const std::string& path);
 
 void AddResolvedAssetReferenceHint(
     PrefabResolvedAssetIndex& index,
-    const NLS::Engine::Assets::PrefabResolvedAsset& resolved,
+    const NLS::Engine::PrefabResolvedAsset& resolved,
     const std::string_view referenceHint)
 {
     if (referenceHint.empty())
@@ -124,7 +124,7 @@ void AddResolvedAssetReferenceHint(
 }
 
 PrefabResolvedAssetIndex BuildPrefabResolvedAssetIndex(
-    const NLS::Engine::Assets::PrefabArtifact& prefab)
+    const NLS::Engine::PrefabArtifact& prefab)
 {
     PrefabResolvedAssetIndex index;
     index.byLogicalKey.reserve(prefab.resolvedAssets.size());
@@ -151,7 +151,7 @@ std::string NormalizePrefabReferencePath(const std::string& path)
 }
 
 bool PrefabResolvedAssetMatchesReferenceHint(
-    const NLS::Engine::Assets::PrefabResolvedAsset& resolved,
+    const NLS::Engine::PrefabResolvedAsset& resolved,
     const std::string& referencePath,
     const std::string& normalizedReferencePath,
     const std::string_view expectedType)
@@ -169,7 +169,7 @@ bool PrefabResolvedAssetMatchesReferenceHint(
         return true;
 
     const auto referenceSubAssetKeyHint =
-        NLS::Engine::Assets::ExtractPrefabAssetReferenceSubAssetKeyHint(referencePath);
+        NLS::Engine::ExtractPrefabAssetReferenceSubAssetKeyHint(referencePath);
     if (!referenceSubAssetKeyHint.empty() && resolved.subAssetKey == referenceSubAssetKeyHint)
         return true;
 
@@ -184,10 +184,10 @@ bool IsBuiltinPrimitiveMeshReferencePath(const std::string& path)
 
 std::optional<std::string> ResolvePrefabAssetPath(
     const PrefabResolvedAssetIndex& resolvedAssets,
-    const NLS::Engine::Serialize::PropertyValue& value,
+    const NLS::Engine::PropertyValue& value,
     const std::string_view expectedType)
 {
-    if (value.GetKind() == NLS::Engine::Serialize::PropertyValue::Kind::String)
+    if (value.GetKind() == NLS::Engine::PropertyValue::Kind::String)
     {
         const auto referencePath = NormalizePrefabReferencePath(value.GetString());
         if (referencePath.empty())
@@ -206,14 +206,14 @@ std::optional<std::string> ResolvePrefabAssetPath(
         return referencePath;
     }
 
-    if (value.GetKind() != NLS::Engine::Serialize::PropertyValue::Kind::ObjectReference ||
+    if (value.GetKind() != NLS::Engine::PropertyValue::Kind::ObjectReference ||
         !value.GetObjectReference().guid.IsValid())
     {
         return std::nullopt;
     }
 
     const auto& reference = value.GetObjectReference();
-    const auto assetId = NLS::Core::Assets::AssetId(reference.guid);
+    const auto assetId = NLS::Core::AssetId(reference.guid);
     const auto referencePath = NormalizePrefabReferencePath(reference.filePath);
     if (expectedType == "Mesh" && IsBuiltinPrimitiveMeshReferencePath(referencePath))
         return referencePath;
@@ -238,7 +238,7 @@ std::optional<std::string> ResolvePrefabAssetPath(
         }
 
         const auto subAssetKeyHint =
-            NLS::Engine::Assets::ExtractPrefabAssetReferenceSubAssetKeyHint(reference.filePath);
+            NLS::Engine::ExtractPrefabAssetReferenceSubAssetKeyHint(reference.filePath);
         if (!subAssetKeyHint.empty())
         {
             const auto found = resolvedAssets.byLogicalKey.find(
@@ -248,7 +248,7 @@ std::optional<std::string> ResolvePrefabAssetPath(
         }
     }
 
-    const NLS::Engine::Assets::PrefabResolvedAsset* candidate = nullptr;
+    const NLS::Engine::PrefabResolvedAsset* candidate = nullptr;
 
     if (const auto foundByAssetId = resolvedAssets.byAssetId.find(assetId);
         foundByAssetId != resolvedAssets.byAssetId.end())
@@ -275,19 +275,19 @@ std::optional<std::string> ResolvePrefabAssetPath(
 }
 
 std::vector<ImportedPrefabRendererDependencyTemplate> BuildImportedPrefabRendererDependencyTemplates(
-    const NLS::Engine::Assets::PrefabArtifact& prefab)
+    const NLS::Engine::PrefabArtifact& prefab)
 {
-    NLS::Base::Profiling::PerformanceStageScope scope(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+    NLS::Base::PerformanceStageScope scope(
+        NLS::Base::PerformanceStageDomain::Prefab,
         "BuildImportedPrefabRendererDependencyTemplates",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageThread::Main);
     std::vector<ImportedPrefabRendererDependencyTemplate> templates;
     const auto objectRecordsById = BuildPrefabObjectRecordIndex(prefab.graph);
     const auto resolvedAssetIndex = BuildPrefabResolvedAssetIndex(prefab);
 
     for (const auto& sourceObject : prefab.graph.objects)
     {
-        if (sourceObject.state != NLS::Engine::Serialize::ObjectRecordState::Alive ||
+        if (sourceObject.state != NLS::Engine::ObjectRecordState::Alive ||
             !PrefabRecordIsGameObject(sourceObject))
         {
             continue;
@@ -303,7 +303,7 @@ std::vector<ImportedPrefabRendererDependencyTemplate> BuildImportedPrefabRendere
                 continue;
 
             const auto* componentRecord = foundComponentRecord->second;
-            if (PrefabComponentRecordMatches<NLS::Engine::Components::MeshFilter>(*componentRecord))
+            if (PrefabComponentRecordMatches<NLS::Engine::MeshFilter>(*componentRecord))
             {
                 if (const auto* model = FindPrefabProperty(*componentRecord, "mesh"))
                 {
@@ -314,10 +314,10 @@ std::vector<ImportedPrefabRendererDependencyTemplate> BuildImportedPrefabRendere
                     }
                 }
             }
-            else if (PrefabComponentRecordMatches<NLS::Engine::Components::MeshRenderer>(*componentRecord))
+            else if (PrefabComponentRecordMatches<NLS::Engine::MeshRenderer>(*componentRecord))
             {
                 if (const auto* materials = FindPrefabProperty(*componentRecord, "materials");
-                    materials && materials->value.GetKind() == NLS::Engine::Serialize::PropertyValue::Kind::Array)
+                    materials && materials->value.GetKind() == NLS::Engine::PropertyValue::Kind::Array)
                 {
                     item.materialPaths.clear();
                     for (const auto& value : materials->value.GetArray())

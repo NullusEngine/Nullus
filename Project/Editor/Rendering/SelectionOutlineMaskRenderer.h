@@ -19,14 +19,14 @@
 
 #include "Rendering/DebugGameObjectSelectionCollector.h"
 
-namespace NLS::Render::Core { class CompositeRenderer; }
-namespace NLS::Render::Resources
+namespace NLS::Render { class CompositeRenderer; }
+namespace NLS::Render
 {
     class Mesh;
     class Texture2D;
 }
 
-namespace NLS::Editor::Rendering
+namespace NLS::Editor
 {
     enum class SelectionOutlineFallbackReason : uint8_t
     {
@@ -85,7 +85,7 @@ namespace NLS::Editor::Rendering
     }
 
     inline bool SelectionOutlineTextureViewMatchesRenderExtent(
-        const std::shared_ptr<NLS::Render::RHI::RHITextureView>& view,
+        const std::shared_ptr<NLS::Render::RHITextureView>& view,
         const uint32_t renderWidth,
         const uint32_t renderHeight)
     {
@@ -99,8 +99,8 @@ namespace NLS::Editor::Rendering
     }
 
     inline bool SelectionOutlineFrameAttachmentsMatchRenderExtent(
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor,
-        const std::shared_ptr<NLS::Render::RHI::RHITextureView>& sceneDepthViewOverride = nullptr)
+        const NLS::Render::FrameDescriptor& frameDescriptor,
+        const std::shared_ptr<NLS::Render::RHITextureView>& sceneDepthViewOverride = nullptr)
     {
         const auto depthView = sceneDepthViewOverride != nullptr
             ? sceneDepthViewOverride
@@ -116,8 +116,8 @@ namespace NLS::Editor::Rendering
     }
 
     inline bool SelectionOutlineLegacyShellFallbackIsAttachmentCompatible(
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor,
-        const std::shared_ptr<NLS::Render::RHI::RHITextureView>& sceneDepthViewOverride = nullptr)
+        const NLS::Render::FrameDescriptor& frameDescriptor,
+        const std::shared_ptr<NLS::Render::RHITextureView>& sceneDepthViewOverride = nullptr)
     {
         if (!SelectionOutlineFrameAttachmentsMatchRenderExtent(frameDescriptor, sceneDepthViewOverride))
             return false;
@@ -161,26 +161,26 @@ namespace NLS::Editor::Rendering
         return kind == SelectionOutlineMaskPassKind::Composite;
     }
 
-    inline NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata BuildSelectionOutlineLegacyShellMetadata(
-        const NLS::Render::Context::RenderPassCommandInput& passInput)
+    inline NLS::Render::ThreadedRenderScenePassMetadata BuildSelectionOutlineLegacyShellMetadata(
+        const NLS::Render::RenderPassCommandInput& passInput)
     {
-        NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata entry;
-        entry.commandKind = NLS::Render::Context::RenderPassCommandKind::Helper;
-        entry.role = NLS::Render::FrameGraph::ThreadedRenderScenePassRole::Helper;
-        entry.queueType = NLS::Render::RHI::QueueType::Graphics;
-        entry.queueDependencyPolicy = NLS::Render::Context::QueueDependencyPolicy::Previous;
+        NLS::Render::ThreadedRenderScenePassMetadata entry;
+        entry.commandKind = NLS::Render::RenderPassCommandKind::Helper;
+        entry.role = NLS::Render::ThreadedRenderScenePassRole::Helper;
+        entry.queueType = NLS::Render::QueueType::Graphics;
+        entry.queueDependencyPolicy = NLS::Render::QueueDependencyPolicy::Previous;
         entry.visibleDrawCountContribution = passInput.drawCount;
         entry.propagatesColorOutput = true;
         entry.propagatesDepthOutput = true;
-        NLS::Render::FrameGraph::SetThreadedRenderScenePassGraphPassName(entry, passInput.debugName);
+        NLS::Render::SetThreadedRenderScenePassGraphPassName(entry, passInput.debugName);
         return entry;
     }
 
     struct SelectionOutlinePreparedOutput
     {
-        std::vector<NLS::Render::Context::RenderPassCommandInput> passInputs;
+        std::vector<NLS::Render::RenderPassCommandInput> passInputs;
         std::vector<SelectionOutlineMaskPassKind> passKinds;
-        std::vector<NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata> metadata;
+        std::vector<NLS::Render::ThreadedRenderScenePassMetadata> metadata;
         std::optional<SelectionOutlineFallbackDecision> fallbackDecision;
         uint64_t selectedItemCount = 0u;
 
@@ -209,11 +209,11 @@ namespace NLS::Editor::Rendering
 
     struct SelectionMaskCaptureGroup
     {
-        NLS::Render::Resources::Mesh* mesh = nullptr;
+        NLS::Render::Mesh* mesh = nullptr;
         float selectionGroupId = 1.0f;
         float selectionClassification = kSelectionOutlineParentClassification;
         std::vector<Maths::Matrix4> instanceModelMatrices;
-        NLS::Render::Resources::Material* sourceMaterial=nullptr;
+        NLS::Render::Material* sourceMaterial=nullptr;
     };
 
     // Selection outline is intentionally independent from editor hit-proxy picking:
@@ -221,7 +221,7 @@ namespace NLS::Editor::Rendering
     class SelectionOutlineMaskRenderer
     {
     public:
-        explicit SelectionOutlineMaskRenderer(NLS::Render::Core::CompositeRenderer& renderer);
+        explicit SelectionOutlineMaskRenderer(NLS::Render::CompositeRenderer& renderer);
 
         static constexpr std::array<const char*, 2> kPassNames = {
             "SelectionOutlineMask::CaptureMask",
@@ -230,16 +230,16 @@ namespace NLS::Editor::Rendering
         static_assert(kPassNames.size() == SelectionOutlineMaskPassKindCount,
             "Selection outline pass-name metadata must match SelectionOutlineMaskPassKind.");
 
-        static std::vector<NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata> BuildMetadata(
-            const std::vector<NLS::Render::Context::RenderPassCommandInput>& passInputs,
+        static std::vector<NLS::Render::ThreadedRenderScenePassMetadata> BuildMetadata(
+            const std::vector<NLS::Render::RenderPassCommandInput>& passInputs,
             const std::vector<SelectionOutlineMaskPassKind>& passKinds);
 
         SelectionOutlinePreparedOutput BuildPreparedOutput(
             const DebugGameObjectDebugDrawItems& debugDrawItems,
             const Maths::Vector4& parentColor,
             const Maths::Vector4& childColor,
-            NLS::Render::Data::PipelineState basePipelineState,
-            std::shared_ptr<NLS::Render::RHI::RHITextureView> sceneDepthViewOverride = nullptr);
+            NLS::Render::PipelineState basePipelineState,
+            std::shared_ptr<NLS::Render::RHITextureView> sceneDepthViewOverride = nullptr);
 
         SelectionOutlineFallbackReason GetLastFallbackReason() const { return m_lastFallbackReason; }
         void CommitPendingCachedMask(uint64_t publishedFrameId);
@@ -254,20 +254,20 @@ namespace NLS::Editor::Rendering
             uint32_t sceneDepthExtentHeight = 0u;
             uint32_t outputColorExtentWidth = 0u;
             uint32_t outputColorExtentHeight = 0u;
-            NLS::Render::RHI::TextureFormat maskFormat = NLS::Render::RHI::TextureFormat::RGBA8;
+            NLS::Render::TextureFormat maskFormat = NLS::Render::TextureFormat::RGBA8;
             uint32_t sampleCount = 1u;
             uint32_t depthSampleCount = 1u;
-            std::shared_ptr<NLS::Render::RHI::RHITexture> sceneDepthTexture;
-            std::shared_ptr<NLS::Render::RHI::RHITexture> outputColorTexture;
-            NLS::Render::RHI::RHITextureViewDesc sceneDepthViewDesc;
-            NLS::Render::RHI::RHITextureViewDesc outputColorViewDesc;
+            std::shared_ptr<NLS::Render::RHITexture> sceneDepthTexture;
+            std::shared_ptr<NLS::Render::RHITexture> outputColorTexture;
+            NLS::Render::RHITextureViewDesc sceneDepthViewDesc;
+            NLS::Render::RHITextureViewDesc outputColorViewDesc;
 
             bool Matches(const ResourceIdentity& other) const;
         };
 
         struct PreparedResources
         {
-            std::shared_ptr<NLS::Render::RHI::RHITextureView> maskView;
+            std::shared_ptr<NLS::Render::RHITextureView> maskView;
         };
 
         struct MaskReuseSignature
@@ -278,7 +278,7 @@ namespace NLS::Editor::Rendering
             uint64_t instanceCount = 0u;
             uint64_t selectedTreeHash = 0u;
             uint64_t meshContentRevisionHash = 0u;
-            NLS::Render::Entities::Camera* camera = nullptr;
+            NLS::Render::Camera* camera = nullptr;
             Maths::Matrix4 viewMatrix = Maths::Matrix4::Identity;
             Maths::Matrix4 projectionMatrix = Maths::Matrix4::Identity;
 
@@ -306,29 +306,29 @@ namespace NLS::Editor::Rendering
         };
 
         bool PrepareResources(
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+            const NLS::Render::FrameDescriptor& frameDescriptor,
             PreparedResources& outResources);
         void InvalidateSelectionOutlineTextureBindings();
         bool BindScreenSpaceMaterialTextures(
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+            const NLS::Render::FrameDescriptor& frameDescriptor,
             const PreparedResources& resources);
         void ResetResources();
         std::optional<ResourceIdentity> BuildResourceIdentity(
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor) const;
+            const NLS::Render::FrameDescriptor& frameDescriptor) const;
         std::optional<SelectionSourceSignature> BuildSelectionSourceSignature(
             const DebugGameObjectDebugDrawItems& debugDrawItems,
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
-            NLS::Render::Resources::Mesh* cameraMesh) const;
+            const NLS::Render::FrameDescriptor& frameDescriptor,
+            NLS::Render::Mesh* cameraMesh) const;
         PreparedSelectionCaptureGroups BuildPreparedSelectionCaptureGroups(
             const DebugGameObjectDebugDrawItems& debugDrawItems,
-            NLS::Render::Resources::Mesh* cameraMesh) const;
+            NLS::Render::Mesh* cameraMesh) const;
         const PreparedSelectionCaptureGroups& ResolveSelectionCaptureGroups(
             const DebugGameObjectDebugDrawItems& debugDrawItems,
             const std::optional<SelectionSourceSignature>& sourceSignature,
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
-            NLS::Render::Resources::Mesh* cameraMesh);
+            const NLS::Render::FrameDescriptor& frameDescriptor,
+            NLS::Render::Mesh* cameraMesh);
         std::optional<MaskReuseSignature> BuildMaskReuseSignature(
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+            const NLS::Render::FrameDescriptor& frameDescriptor,
             const std::vector<SelectionMaskCaptureGroup>& groups,
             uint64_t selectedItemCount) const;
         bool CanReuseCachedMask(const std::optional<MaskReuseSignature>& signature) const;
@@ -337,36 +337,36 @@ namespace NLS::Editor::Rendering
         void InvalidateCachedMask();
         uint64_t GetLatestRetiredThreadedFrameId() const;
         uint64_t GetLatestFailedRetiredThreadedFrameId() const;
-        NLS::Render::Context::RenderPassCommandInput BuildPassInput(
+        NLS::Render::RenderPassCommandInput BuildPassInput(
             SelectionOutlineMaskPassKind kind,
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+            const NLS::Render::FrameDescriptor& frameDescriptor,
             const PreparedResources& resources,
-            std::vector<NLS::Render::Context::RecordedDrawCommandInput>&& maskDrawCommands) const;
+            std::vector<NLS::Render::RecordedDrawCommandInput>&& maskDrawCommands) const;
         void CaptureMaskDrawCommands(
             const std::vector<SelectionMaskCaptureGroup>& groups,
             uint64_t selectedItemCount,
-            NLS::Render::Data::PipelineState pso,
-            std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands);
+            NLS::Render::PipelineState pso,
+            std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands);
         void CaptureMaskDrawCommandsForGroups(
             const std::vector<SelectionMaskCaptureGroup>& groups,
-            NLS::Render::Resources::Material& material,
+            NLS::Render::Material& material,
             int passMode,
-            NLS::Render::Data::PipelineState pso,
-            std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands);
+            NLS::Render::PipelineState pso,
+            std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands);
         void EnsureFullscreenResources();
         void RecordFullscreenCommand(
-            NLS::Render::Resources::Material& material,
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
-            std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands) const;
+            NLS::Render::Material& material,
+            const NLS::Render::FrameDescriptor& frameDescriptor,
+            std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands) const;
         void SetFallbackReason(SelectionOutlineFallbackReason reason);
 
-        NLS::Render::Core::CompositeRenderer& m_renderer;
-        NLS::Render::Resources::Material m_maskVisibleMaterial;
-        NLS::Render::Resources::Material m_maskOccludedMaterial;
-        NLS::Render::Resources::Material m_compositeMaterial;
-        std::unique_ptr<NLS::Render::Resources::Mesh> m_fullscreenQuad;
-        NLS::Render::Buffers::MultiFramebuffer m_intermediateFramebuffer;
-        std::unique_ptr<NLS::Render::Resources::Texture2D> m_maskTexture;
+        NLS::Render::CompositeRenderer& m_renderer;
+        NLS::Render::Material m_maskVisibleMaterial;
+        NLS::Render::Material m_maskOccludedMaterial;
+        NLS::Render::Material m_compositeMaterial;
+        std::unique_ptr<NLS::Render::Mesh> m_fullscreenQuad;
+        NLS::Render::MultiFramebuffer m_intermediateFramebuffer;
+        std::unique_ptr<NLS::Render::Texture2D> m_maskTexture;
         std::optional<ResourceIdentity> m_resourceIdentity;
         std::optional<MaskReuseSignature> m_cachedMaskSignature;
         std::optional<MaskReuseSignature> m_pendingCachedMaskSignature;

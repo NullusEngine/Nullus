@@ -4,7 +4,7 @@
 
 ## 启用与导入
 
-项目默认关闭生成。可在 Scene View 的 **Draw Mode > Distance Field Settings** 菜单中启用 **Generate Mesh Distance Fields**，然后点击 **Build Missing / Outdated** 为当前场景使用的模型补建过期或缺失的数据，或在项目 `.nullus` 文件中设置：
+项目默认关闭距离场生成。要为继承项目设置的模型启用生成，在项目的 `.nullus` 文件中设置以下选项。
 
 ```ini
 generate_mesh_distance_fields=true
@@ -18,7 +18,9 @@ generate_mesh_distance_fields=true
 | `DISTANCE_FIELD_RESOLUTION_SCALE` | `1` | 分辨率倍率，范围 `0.125` 到 `4` |
 | `DISTANCE_FIELD_TWO_SIDED` | `false` | 为开放薄片生成无负值内部的表面距离 |
 
-距离场设置可单独 Apply，随后在后台构建；普通模型导入设置仍走正常导入。**Build Missing / Outdated** 直接复用已发布的 LOD0，不重新解析模型或导入材质、贴图、渲染 LOD 和 Prefab。旧资产缺少构建描述时只迁移一次所需元数据。构建基于最后发布的几何，尚未应用的普通导入设置不会被标记为已导入。仅开启项目开关或切换显示模式不会为旧资产补建距离场；没有数据时视图会显示提示。
+对已导入的模型，在 Scene View 工具栏打开 **Options**（…），选择 **Build Fields**。该命令为当前场景中启用了距离场生成的模型补建数据。切换显示模式不会触发构建。可在 **Background Tasks** 中查看进度或取消任务。
+
+**Build Fields** 读取已发布的 LOD0 几何，无需重新导入材质、贴图、渲染 LOD 或 Prefab。旧资产缺少构建描述时只迁移一次所需元数据。尚未应用的普通导入设置不会被标记为已导入。
 
 Editor 与命令行 Cook 共用 CPU 构建服务，输入为应用导入缩放后的 LOD0，距离场不跟随渲染 LOD 切换。Opaque 与 Masked 三角形完整参与，Transparent 排除。开放或非流形网格会产生质量诊断；构建失败保留已发布的有效产物，过期或取消的任务无法覆盖新版本。
 
@@ -44,19 +46,20 @@ MeshRenderer 的 **Affect Distance Field** 控制实例是否参与。**Mostly S
 
 ## 调试与采样
 
-Scene View 的 **Draw Mode** 菜单提供 Mesh/Global 模式，**Distance Field Settings** 提供 Surface、Trace Steps、Signed Slice、Normals、Clipmaps、Pages、Residency 显示。Trace Steps 只给命中的射线着色，未命中区域保持深色；色相按对数步数从蓝连续过渡到红，亮度保留 Surface 的法线明暗，便于看清形状。视图左下角显示色标，**Red at steps** 可调整红色对应的步数（默认 64，范围 8-512）。Signed Slice 的高度为世界坐标 Y。Mesh Residency 以绿、黄、红标识实际采样的三个 mip；Global Residency 在水平切片中标识有效细级、粗级回退及无效页面。菜单显示对象、Brick、页面、上传、分配失败、CPU 准备时间和最近完成的 GPU 更新时间；**Rebuild Global Pages** 强制失效页面并重试失败加载，不负责生成模型场。
+在 Windows DX12 下，打开 Scene View 的 **Draw Modes** 下拉菜单，在 **Distance Fields** 分组中选择预览。
 
-**Build Coarse Preview** 只生成最低 mip；**Force Rebuild Model Fields** 强制重新计算模型场。构建进度与取消位于 Background Tasks，菜单显示后端、BVH/最近点/符号查询耗时和构建、缓存、已有效的 mip 数。增量发布会合并短批次，保留无关的网格、材质、贴图与 Prefab 条目。
+- **Mesh Distance Field** 显示各个模型的距离场表面。
+- **Global Distance Field** 显示合成后的全局距离场表面。
 
-Mesh DF 可视化先将射线裁剪到场景体积范围，再用保守距离下界跳过不可能提供最近距离的模型。距离场加载、上传和页面更新结束后，静止视图复用已绘制图像；相机、场景、调试设置或距离场资源 revision 变化会重新绘制。面板的 **View image** 显示当前为 `cached` 或 `updating`，GPU 时间表示最近一次实际更新的耗时。
+预览用带明暗的表面替换场景材质，未命中区域呈深色。若提示没有距离场数据，请检查生成设置和实例的 **Affect Distance Field**，再执行 **Build Fields**。
+
+选择 **Shaded** 恢复材质显示。距离场模式只在当前会话的 Scene View 中生效。相机、场景、调试设置和距离场资源均无变化时，视图可复用已绘制的图像。
 
 公共 GPU 资源由 `DistanceFieldGpuResources` 提供。`DistanceFieldSampling.hlsli` 暴露世界单位距离、梯度、体素尺度和有效性，调用者必须检查有效性后使用结果。
 
 ## 验证
 
 相同 112 个 Sponza 距离场对象、1280×720、RTX 5070 Laptop GPU、DX12 debug layer 下，20 个稳定帧的模型场可视化平均 GPU 时间从 33.3 ms 降至 2.56 ms。该数据只计距离场 GPU pass，不代表完整 Editor 帧时间；静止图像复用另行减少重复绘制。优化前后的表面轮廓覆盖重合度为 99.94%。
-
-2026-11-04 的本地 Sponza 测量（Ryzen 9 8945HX、Release、Embree 4、430 份唯一几何、1290 个 mip）中，全质量强制重算耗时 136.2 秒，首份粗场发布耗时 0.42 秒；相同设置再次构建耗时 0.71 秒，模型读取、BVH 构建、距离查询和产物发布均为零。该数据用于说明当前测试资产的行为，首次粗场发布不代表整个场景已完成构建。
 
 在现有构建目录中构建 `NullusUnitTests`，用 `--gtest_filter="DistanceField*.*"` 运行距离场用例。
 覆盖构建精度、稀疏数据、体纹理上传、反射、场景更新及实际 DX12 合成，以及 Editor/Cook 一致性、项目设置缓存失效、失败发布保留及移走松散 Artifact 后的 `.npak` 独立读取。

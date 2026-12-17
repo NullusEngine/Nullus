@@ -1,12 +1,13 @@
 #pragma once
+#include <Reflection/Macros.h>
 #include <Math/Vector2.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
-enum class GameViewSizeMode : uint8_t { FreeAspect, AspectRatio, FixedResolution };
+ENUM(GameViewSizeMode) { FreeAspect, AspectRatio, FixedResolution };
 struct GameViewPresentation
 {
     uint32_t width = 0, height = 0;

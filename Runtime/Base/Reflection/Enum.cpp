@@ -70,6 +70,17 @@ namespace NLS::meta
             return m_base ? m_base->GetKey( value ) : std::string( );
         }
 
+        std::string Enum::GetKey(const Variant &value) const
+        {
+            return GetKey( Argument( value ) );
+        }
+
+        bool Enum::TryGetKey(const Variant &value, std::string &key) const
+        {
+            key = GetKey( value );
+            return !key.empty( );
+        }
+
     Variant Enum::GetValue(const std::string &key) const
     {
         return m_base ? m_base->GetValue( key ) : Variant( );

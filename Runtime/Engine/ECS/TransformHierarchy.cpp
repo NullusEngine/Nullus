@@ -1,6 +1,7 @@
 #include "TransformHierarchy.h"
 #include <ECS/Serialization/ComponentCodec.h>
 #include <ECS/Jobs/JobBatch.h>
+#include <Base/Jobs/JobSystem.h>
 #include <Math/Matrix4.h>
 #include <Math/Quaternion.h>
 #include <Math/Vector3.h>
@@ -10,7 +11,7 @@
 #include <mutex>
 #include <unordered_set>
 
-namespace NLS::Engine::ECSIntegration
+namespace NLS::Engine
 {
 namespace
 {
@@ -73,12 +74,27 @@ struct TransformHierarchySystem::Impl
     std::unordered_map<ECS::Entity, size_t, ECS::EntityHash> indices;
     std::vector<size_t> order, levelEnds;
     TransformHierarchyStatistics statistics;
+    uint64_t worldId = 0;
 };
 TransformHierarchySystem::TransformHierarchySystem() : m_impl(std::make_unique<Impl>()) {}
 TransformHierarchySystem::~TransformHierarchySystem() = default;
-void TransformHierarchySystem::OnCreate(ECS::World& world) { m_impl->source = std::make_unique<SourceQuery>(world); }
+void TransformHierarchySystem::OnCreate(ECS::World& world)
+{ m_impl->source = std::make_unique<SourceQuery>(world); m_impl->worldId = world.GetId(); }
 void TransformHierarchySystem::OnStop(ECS::World&) noexcept { m_impl->cache.clear(); }
 TransformHierarchyStatistics TransformHierarchySystem::GetStatistics() const { return m_impl->statistics; }
+void TransformHierarchySystem::Synchronize(ECS::World& world)
+{
+    (void)world.GetChangeToken();
+    if (!m_impl->source) OnCreate(world);
+    if (m_impl->worldId != world.GetId()) throw std::logic_error("Transform synchronizer belongs to another ECS World");
+    ECS::EntityCommandBuffer commands(world);
+    const ECS::SystemTime time;
+    ECS::SystemContext context{world, time, ECS::SystemPhase::FixedSimulation, commands.GetWriter(),
+        Base::IsJobSystemInitialized() && !world.GetConfig().singleThreaded, {}};
+    OnUpdate(context);
+    const auto result = commands.Playback();
+    if (!result.Succeeded()) throw std::runtime_error("ECS transform synchronization: " + result.errors.front().message);
+}
 void TransformHierarchySystem::OnUpdate(ECS::SystemContext& context)
 {
     auto& state = *m_impl; auto& world = context.world;
@@ -147,7 +163,7 @@ void TransformHierarchySystem::OnUpdate(ECS::SystemContext& context)
         if (context.jobsEnabled && dirty.size() >= world.GetConfig().minimumParallelEntities)
         {
             const auto grain = std::max(size_t(1), std::min(world.GetConfig().chunksPerJob, size_t(64))) * 16;
-            ECS::Detail::JobBatch jobs;
+            ECS::JobBatch jobs;
             jobs.AddParallelFor(dirty.size(), grain, [&](size_t index) { compute(dirty[index]); }, "ECS transform hierarchy level");
             jobs.Wait(); state.statistics.jobs += jobs.GetJobCount();
         }

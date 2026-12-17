@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace NLS::Render::Data
+namespace NLS::Render
 {
 	constexpr size_t kSceneOcclusionPrimitivePacketScreenMinXOffset = 0u;
 	constexpr size_t kSceneOcclusionPrimitivePacketScreenMinYOffset = kSceneOcclusionPrimitivePacketScreenMinXOffset + sizeof(float);

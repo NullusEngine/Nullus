@@ -45,7 +45,7 @@ internal static unsafe class Program
 
     private static int Main()
     {
-        Require(sizeof(NativeApiTable) == 352, "Unexpected native ABI table size.");
+        Require(sizeof(NativeApiTable) == 360, "Unexpected native ABI table size.");
         Require(sizeof(ScriptInputValue) == 56, "Unexpected input ABI value size.");
         Require(Marshal.OffsetOf<NativeApiTable>(nameof(NativeApiTable.LogDetailed)).ToInt32() == 312,
             "The appended logging fields changed the existing ABI layout.");

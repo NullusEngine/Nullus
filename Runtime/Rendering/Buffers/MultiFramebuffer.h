@@ -11,25 +11,25 @@
 #include "Rendering/RHI/Core/RHIResource.h"
 #include "Rendering/RHI/RHITypes.h"
 
-namespace NLS::Render::Buffers
+namespace NLS::Render
 {
     class NLS_RENDER_API MultiFramebuffer
     {
     public:
         struct AttachmentDesc
         {
-            NLS::Render::RHI::TextureFormat format = NLS::Render::RHI::TextureFormat::RGBA8;
-            NLS::Render::RHI::TextureUsageFlags usage =
-                NLS::Render::RHI::TextureUsageFlags::ColorAttachment |
-                NLS::Render::RHI::TextureUsageFlags::Sampled;
+            NLS::Render::TextureFormat format = NLS::Render::TextureFormat::RGBA8;
+            NLS::Render::TextureUsageFlags usage =
+                NLS::Render::TextureUsageFlags::ColorAttachment |
+                NLS::Render::TextureUsageFlags::Sampled;
         };
 
         struct DepthAttachmentDesc
         {
-            NLS::Render::RHI::TextureFormat format = NLS::Render::RHI::TextureFormat::Depth24Stencil8;
-            NLS::Render::RHI::TextureUsageFlags usage =
-                NLS::Render::RHI::TextureUsageFlags::DepthStencilAttachment |
-                NLS::Render::RHI::TextureUsageFlags::Sampled;
+            NLS::Render::TextureFormat format = NLS::Render::TextureFormat::Depth24Stencil8;
+            NLS::Render::TextureUsageFlags usage =
+                NLS::Render::TextureUsageFlags::DepthStencilAttachment |
+                NLS::Render::TextureUsageFlags::Sampled;
         };
 
         MultiFramebuffer() = default;
@@ -63,18 +63,18 @@ namespace NLS::Render::Buffers
         void Resize(uint16_t width, uint16_t height);
         bool IsInitialized() const;
 
-        std::vector<std::shared_ptr<NLS::Render::RHI::RHITexture>> GetExplicitColorTextureHandles() const;
-        std::shared_ptr<NLS::Render::RHI::RHITextureView> GetOrCreateExplicitColorView(size_t index, const std::string& debugName = {}) const;
-        std::shared_ptr<NLS::Render::RHI::RHITexture> GetExplicitDepthTextureHandle() const;
-        std::shared_ptr<NLS::Render::RHI::RHITextureView> GetOrCreateExplicitDepthView(const std::string& debugName = {}) const;
+        std::vector<std::shared_ptr<NLS::Render::RHITexture>> GetExplicitColorTextureHandles() const;
+        std::shared_ptr<NLS::Render::RHITextureView> GetOrCreateExplicitColorView(size_t index, const std::string& debugName = {}) const;
+        std::shared_ptr<NLS::Render::RHITexture> GetExplicitDepthTextureHandle() const;
+        std::shared_ptr<NLS::Render::RHITextureView> GetOrCreateExplicitDepthView(const std::string& debugName = {}) const;
 
     private:
         struct RetiredResourceSet
         {
-            std::vector<std::shared_ptr<NLS::Render::RHI::RHITexture>> colorTextures;
-            std::vector<std::shared_ptr<NLS::Render::RHI::RHITextureView>> colorTextureViews;
-            std::shared_ptr<NLS::Render::RHI::RHITexture> depthTexture;
-            std::shared_ptr<NLS::Render::RHI::RHITextureView> depthTextureView;
+            std::vector<std::shared_ptr<NLS::Render::RHITexture>> colorTextures;
+            std::vector<std::shared_ptr<NLS::Render::RHITextureView>> colorTextureViews;
+            std::shared_ptr<NLS::Render::RHITexture> depthTexture;
+            std::shared_ptr<NLS::Render::RHITextureView> depthTextureView;
 
             bool HasResources() const;
             void Reset();
@@ -102,10 +102,10 @@ namespace NLS::Render::Buffers
         bool m_withDepth = true;
         std::vector<AttachmentDesc> m_attachmentDescs;
         DepthAttachmentDesc m_depthAttachmentDesc;
-        std::vector<std::shared_ptr<NLS::Render::RHI::RHITexture>> m_explicitColorTextures;
-        mutable std::vector<std::shared_ptr<NLS::Render::RHI::RHITextureView>> m_explicitColorTextureViews;
-        std::shared_ptr<NLS::Render::RHI::RHITexture> m_explicitDepthTexture;
-        mutable std::shared_ptr<NLS::Render::RHI::RHITextureView> m_explicitDepthTextureView;
+        std::vector<std::shared_ptr<NLS::Render::RHITexture>> m_explicitColorTextures;
+        mutable std::vector<std::shared_ptr<NLS::Render::RHITextureView>> m_explicitColorTextureViews;
+        std::shared_ptr<NLS::Render::RHITexture> m_explicitDepthTexture;
+        mutable std::shared_ptr<NLS::Render::RHITextureView> m_explicitDepthTextureView;
         std::deque<RetiredResourceSet> m_retiredResourceSets;
     };
 }

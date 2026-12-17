@@ -16,7 +16,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     namespace
     {
@@ -400,11 +400,11 @@ namespace NLS::Render::ShaderLab
                 return false;
             }
 
-            NLS::Render::Settings::EComparaisonAlgorithm ParseCompare(
+            NLS::Render::EComparaisonAlgorithm ParseCompare(
                 const std::string& text,
                 const ShaderLabSourceLocation& location)
             {
-                using NLS::Render::Settings::EComparaisonAlgorithm;
+                using NLS::Render::EComparaisonAlgorithm;
                 if (text == "Never") return EComparaisonAlgorithm::NEVER;
                 if (text == "Less") return EComparaisonAlgorithm::LESS;
                 if (text == "Equal") return EComparaisonAlgorithm::EQUAL;
@@ -417,11 +417,11 @@ namespace NLS::Render::ShaderLab
                 return EComparaisonAlgorithm::LESS;
             }
 
-            NLS::Render::RHI::RHIBlendFactor ParseBlendFactor(
+            NLS::Render::RHIBlendFactor ParseBlendFactor(
                 const std::string& text,
                 const ShaderLabSourceLocation& location)
             {
-                using NLS::Render::RHI::RHIBlendFactor;
+                using NLS::Render::RHIBlendFactor;
                 if (text == "Zero") return RHIBlendFactor::Zero;
                 if (text == "One") return RHIBlendFactor::One;
                 if (text == "SrcColor") return RHIBlendFactor::SrcColor;
@@ -436,7 +436,7 @@ namespace NLS::Render::ShaderLab
                 return RHIBlendFactor::One;
             }
 
-            void ParseBlend(NLS::Render::RHI::RHIBlendStateDesc& blend)
+            void ParseBlend(NLS::Render::RHIBlendStateDesc& blend)
             {
                 if (MatchIdentifier("Off"))
                 {

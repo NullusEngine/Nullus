@@ -10,8 +10,6 @@
 
 namespace NLS::Build
 {
-namespace Detail
-{
 // Writes the base and per-pack .npak archives into the staging tree, copies
 // raw assets, writes the runtime manifest, Game.ini, and Player.info.
 // Returns false with *error set on failure.
@@ -48,5 +46,4 @@ bool StageSymbols(
 
 // Writes the third-party license inventory delivered with the product.
 void WriteLicenseInventory(const BuildContext& context, BuildReport& report);
-} // namespace Detail
 } // namespace NLS::Build

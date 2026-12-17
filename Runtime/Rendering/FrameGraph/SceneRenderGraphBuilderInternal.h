@@ -6,17 +6,17 @@
 #include "Profiling/Profiler.h"
 #include "Rendering/FrameGraph/SceneRenderGraphBuilderLightGrid.h"
 
-namespace NLS::Render::FrameGraph::Detail
+namespace NLS::Render
 {
     inline bool IsPreparedPassBindingPlaceholder(
-        const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& bindingSet)
+        const std::shared_ptr<NLS::Render::RHIBindingSet>& bindingSet)
     {
         return bindingSet != nullptr && bindingSet->GetDebugName() == "PreparedPassBindingPlaceholder";
     }
 
     inline void ResolvePreparedPassBindingPlaceholders(
-        std::vector<NLS::Render::Context::RecordedDrawCommandInput>& drawCommands,
-        const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& resolvedBindingSet)
+        std::vector<NLS::Render::RecordedDrawCommandInput>& drawCommands,
+        const std::shared_ptr<NLS::Render::RHIBindingSet>& resolvedBindingSet)
     {
         for (auto& drawCommand : drawCommands)
         {
@@ -32,7 +32,7 @@ namespace NLS::Render::FrameGraph::Detail
     }
 
     inline void ResolvePreparedLightGridPassBindings(
-        NLS::Render::Context::RenderScenePackage& package,
+        NLS::Render::RenderScenePackage& package,
         const LightGridCompileContext& context)
     {
         ResolvePreparedPassBindingPlaceholders(package.recordedDrawCommands, context.graphicsPassBindingSet);

@@ -26,6 +26,8 @@ For Windows CI jobs, pass `--arch x64` or `--arch ARM64` when the job's target a
 
 The setup command downloads packages into `ThirdParty/FBX/packages/` and installs SDK files into `ThirdParty/FBX/sdk/<platform>`. Both directories are ignored local outputs.
 
+Configure with `-DNLS_ENABLE_AUTODESK_FBX_SDK=ON` to enable the integration. Add `-DNLS_REQUIRE_BUNDLED_FBX_SDK=ON` when a missing or incomplete SDK must fail configuration.
+
 ## Official Sources
 
 Source page:

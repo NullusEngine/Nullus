@@ -1,5 +1,7 @@
 #include "BuildPipeline.h"
 
+#include "Filesystem/FileSystemQuery.h"
+
 #include "BuildFileUtils.h"
 #include "BuildPipelineInternal.h"
 #include "BuildProfileIO.h"
@@ -39,11 +41,18 @@ bool BuildPipeline::PrepareContext(
         return false;
     }
 
-    std::error_code projectError;
-    if (!std::filesystem::is_regular_file(request.projectFile, projectError))
+    // "not found" was previously said for every failure, including a permission error on a
+    // project file that is right there. The reason now decides the message.
+    std::string projectDiagnostics;
+    const NLS::Core::StatusResult projectIsFile =
+        NLS::Core::FilesystemQuery::IsRegularFile(request.projectFile, &projectDiagnostics);
+    if (!projectIsFile.Ok() || !projectIsFile.value)
     {
         if (error != nullptr)
-            *error = "project file not found: " + request.projectFile.string();
+            *error = projectIsFile.error == NLS::Core::kFileSystemErrorNotFound
+                ? "project file not found: " + request.projectFile.string()
+                : "project file unreadable: " + request.projectFile.string() + " (" +
+                    NLS::Core::FilesystemQuery::DescribeError(projectIsFile.error) + ")";
         report.AddDiagnostic(
             DiagnosticSeverity::Error,
             "build-project-missing",
@@ -68,25 +77,25 @@ bool BuildPipeline::PrepareContext(
     context.cancel = request.cancel;
     context.progress = request.progress;
 
-    const auto settingsText = Detail::ReadTextFileOrEmpty(context.projectFile);
+    const auto settingsText = ReadTextFileOrEmpty(context.projectFile);
 
     // Profiles come from the project document when present; otherwise the
     // pipeline synthesises the implicit host default so fresh projects build.
     BuildProfilesDocument document;
     std::vector<BuildDiagnostic> profileDiagnostics;
-    if (std::filesystem::is_regular_file(context.buildProfilesPath, projectError))
+    if (NLS::Core::FilesystemQuery::IsRegularFile(context.buildProfilesPath).value)
     {
         LoadBuildProfiles(context.buildProfilesPath, document, profileDiagnostics);
     }
     else
     {
         BuildProfile implicitProfile = MakeDefaultBuildProfile(
-            Detail::ReadIniValue(settingsText, "executable_name", ProjectNameFromFile(context.projectFile)),
+            ReadIniValue(settingsText, "executable_name", ProjectNameFromFile(context.projectFile)),
             ProjectNameFromFile(context.projectFile),
-            Detail::ReadIniValue(settingsText, "start_scene", std::string {}),
-            Detail::DetectHostPlatform(),
-            Detail::DetectHostArchitecture(),
-            Detail::DetectHostBackend());
+            ReadIniValue(settingsText, "start_scene", std::string {}),
+            DetectHostPlatform(),
+            DetectHostArchitecture(),
+            DetectHostBackend());
         document.profiles.push_back(std::move(implicitProfile));
         document.defaultProfileId = document.profiles.front().id;
         report.AddDiagnostic(
@@ -118,9 +127,9 @@ bool BuildPipeline::PrepareContext(
     if (context.profile.target.artifactPlatform.empty())
         context.profile.target.artifactPlatform = DefaultArtifactPlatform(context.profile.target.platform);
     if (context.profile.target.shaderTarget.empty())
-        context.profile.target.shaderTarget = Detail::DefaultShaderTarget(context.profile.target.platform);
+        context.profile.target.shaderTarget = DefaultShaderTarget(context.profile.target.platform);
     if (context.profile.target.minimumOSVersion.empty())
-        context.profile.target.minimumOSVersion = Detail::DefaultMinimumOSVersion(context.profile.target.platform);
+        context.profile.target.minimumOSVersion = DefaultMinimumOSVersion(context.profile.target.platform);
 
     std::vector<BuildDiagnostic> validationDiagnostics;
     ValidateBuildProfile(context.profile, validationDiagnostics);
@@ -134,7 +143,7 @@ bool BuildPipeline::PrepareContext(
     context.product.version = context.profile.version.empty() ? "0.1.0" : context.profile.version;
     context.product.buildNumber = context.profile.buildNumber;
     context.product.executableName = context.profile.executableName.empty()
-        ? Detail::ReadIniValue(settingsText, "executable_name", context.product.productName)
+        ? ReadIniValue(settingsText, "executable_name", context.product.productName)
         : context.profile.executableName;
     context.product.engineVersion = NLS::Core::kEngineVersionString;
     context.product.playerId = context.product.productName + "-" + context.product.version + "-" +
@@ -186,20 +195,21 @@ bool BuildPipeline::PrepareContext(
 
 std::string ComputeBuildInputHash(const BuildContext& context)
 {
-    NLS::Core::Assets::Sha256Hasher hasher;
+    NLS::Core::Sha256Hasher hasher;
     const auto addText = [&hasher](const std::string& text)
     {
         hasher.Update(reinterpret_cast<const uint8_t*>(text.data()), text.size());
     };
 
     addText(SerializeBuildProfile(context.profile));
+    addText(context.pluginProcessorFingerprint);
     addText(ReadTextFileOrEmpty(context.projectFile));
-    addText(Detail::HashDirectoryListing(context.projectAssetsPath, true));
+    addText(HashDirectoryListing(context.projectAssetsPath, true));
     // LMDB readers update lock.mdb without changing any database content.
-    addText(Detail::HashDirectoryListing(context.artifactDatabasePath, true, "lock.mdb"));
+    addText(HashDirectoryListing(context.artifactDatabasePath, true, "lock.mdb"));
     if (!context.playerTemplatePath.empty())
-        addText(Detail::HashDirectoryListing(context.playerTemplatePath, false));
-    return NLS::Core::Assets::ToHexString(hasher.Finalize());
+        addText(HashDirectoryListing(context.playerTemplatePath, false));
+    return NLS::Core::ToHexString(hasher.Finalize());
 }
 
 bool BuildPipeline::IsCancelled(const BuildContext& context)

@@ -9,18 +9,18 @@
 #include <thread>
 
 namespace NLS::Engine { class GameObject; }
-namespace NLS::Engine::SceneSystem { class Scene; }
-namespace NLS::Engine::ECSIntegration
+namespace NLS::Engine { class Scene; }
+namespace NLS::Engine
 {
 struct BakingSource
 {
     // Supply the persistent ObjectGraph identity, never an InstanceID-derived ID.
-    Serialize::ObjectId id;
+    ObjectId id;
     InstanceID object = InstanceID_None;
 };
 // Capture live authoring objects with their real serialized ObjectGraph IDs.
 // Newly authored objects receive GUIDs which the Scene serializer persists.
-NLS_ENGINE_API std::vector<BakingSource> CaptureSceneBakingSources(const SceneSystem::Scene& scene);
+NLS_ENGINE_API std::vector<BakingSource> CaptureSceneBakingSources(const Scene& scene);
 enum class BakingMode : uint8_t { Full, Incremental };
 struct BakingOptions
 {
@@ -30,12 +30,14 @@ struct BakingOptions
     std::filesystem::path outputPath;
     ECS::ArchiveLimits limits;
     bool allowFullFallback = true;
+    std::function<std::optional<std::string>(const NLS::Guid&, std::string_view)> resourceReferenceRevision;
 };
 class NLS_ENGINE_API BakingCaptureContext final
 {
 public:
     std::string PrimaryId(const GameObject& object) const;
     std::string DependsOnResource(const NLS::Guid& guid) const;
+    std::string DependsOnResource(const NLS::Guid& guid, std::string_view subAssetKey) const;
 private:
     friend class BakingPipeline;
     BakingCaptureContext(const std::unordered_map<InstanceID, std::string>& ids, const BakingOptions& options,
@@ -110,7 +112,7 @@ public:
     explicit BakingPreview(std::shared_ptr<ECS::ComponentRegistry> registry);
     ECS::World& GetWorld() { return m_world; }
     bool Apply(const BakingResult& result, const ECS::ArchiveLoadOptions& options = {});
-    ECS::Entity FindAuthoring(const Serialize::ObjectId& id) const;
+    ECS::Entity FindAuthoring(const ObjectId& id) const;
 private:
     ECS::World m_world;
     ECS::ArchiveInstance m_instance;

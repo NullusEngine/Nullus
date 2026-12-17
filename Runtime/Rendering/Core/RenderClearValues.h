@@ -2,7 +2,7 @@
 
 #include <Math/Vector4.h>
 
-namespace NLS::Render::Core
+namespace NLS::Render
 {
     inline NLS::Maths::Vector4 DefaultOpaqueClearColor()
     {

@@ -1,4 +1,5 @@
 #include "Undo/EditorUndoService.h"
+#include "Core/Filesystem/FileSystem.h"
 #include "Undo/EditorUndoMutationContext.h"
 
 #include "Guid.h"
@@ -13,7 +14,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace NLS::Editor::Undo
+namespace NLS::Editor
 {
 namespace
 {
@@ -715,7 +716,7 @@ EditorUndoService::~EditorUndoService()
     if (!m_blobSessionLease.empty())
     {
         std::error_code error;
-        std::filesystem::remove(m_blobSessionLease, error);
+        (void)NLS::Core::GetFileSystem().Delete(m_blobSessionLease.string(), /*recurse=*/false);;
     }
 
     if (m_lifetime)
@@ -2255,4 +2256,4 @@ UndoCommandInfo EditorUndoService::NormalizeInfo(UndoCommandInfo info)
         info.label = "Edit";
     return info;
 }
-} // namespace NLS::Editor::Undo
+} // namespace NLS::Editor

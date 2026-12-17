@@ -11,6 +11,8 @@
 #include "../ArrayVariantContainer.h"
 #include "../Type.h"
 
+#include <typeinfo>
+
 namespace NLS::meta
 {
     template <typename T>
@@ -40,7 +42,7 @@ namespace NLS::meta
             T &data,
             DISABLE_VARIANT
         )
-            : m_isConst( std::is_pointer<T>::value && std::is_const<T>::value )
+            : m_isConst( std::is_const_v<std::remove_reference_t<T>> )
             , m_base( new VariantContainer< CleanedType<T> >( data ) )
         {
         
@@ -54,7 +56,7 @@ namespace NLS::meta
             variant_policy::NoCopy,
             DISABLE_VARIANT
         )
-            : m_isConst( std::is_pointer<T>::value && std::is_const<T>::value )
+            : m_isConst( std::is_const_v<std::remove_reference_t<T>> )
             , m_base( new VariantContainer< CleanedType<T>& >( data ) )
         {
 
@@ -182,7 +184,10 @@ namespace NLS::meta
         template<typename T>
         Variant &Variant::operator=(T &&rhs)
         {
-            Variant( static_cast<T&&>( rhs ) ).Swap( *this );
+            // Swap carries the const flag, so the temporary's flag replaces
+            // this variant's without an extra assignment.
+            Variant temp( static_cast<T&&>( rhs ) );
+            temp.Swap( *this );
 
             return *this;
         }
@@ -199,6 +204,27 @@ namespace NLS::meta
                 {
                     if (auto* objectWrapper = dynamic_cast<ObjectWrapper*>(m_base))
                         return objectWrapper->GetObjectPointerAs<T>();
+                }
+            }
+            else if constexpr (std::is_class<T>::value && std::is_base_of<NLS::Object, T>::value)
+            {
+                // Both wrapped objects and borrowed value containers expose
+                // the real Object subobject, including multiple inheritance.
+                auto* object = m_base ? m_base->GetObjectPointer() : nullptr;
+                if (auto* instance = dynamic_cast<T*>(object))
+                    return *instance;
+                throw std::bad_cast();
+            }
+
+            else if constexpr (requires { typename T::ReflectionBase; })
+            {
+                using Base = typename T::ReflectionBase;
+                if constexpr (std::is_polymorphic_v<Base>)
+                {
+                    const auto* base = static_cast<const Base*>(
+                        GetType().CastToReflectedBase(*this, GetStaticTypeKey<Base>()));
+                    if (const auto* instance = dynamic_cast<const T*>(base))
+                        return *const_cast<T*>(instance);
                 }
             }
 

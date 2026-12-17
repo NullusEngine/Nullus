@@ -2,15 +2,13 @@
 
 namespace
 {
-    const NLS::Render::Resources::ShaderType& FindRequiredShaderType(std::string_view name)
+    const NLS::Render::ShaderType& FindRequiredShaderType(std::string_view name)
     {
-        return *NLS::Render::Resources::GetShaderTypeRegistry().FindByName(name);
+        return *NLS::Render::GetShaderTypeRegistry().FindByName(name);
     }
 }
 
-namespace NLS::Render::Engine::Shaders
+namespace NLS::Render
 {
-    const Resources::ShaderType& LightGridResetCS::GetStaticShaderType() { return FindRequiredShaderType("LightGridResetCS"); }
-    const Resources::ShaderType& LightGridInjectionCS::GetStaticShaderType() { return FindRequiredShaderType("LightGridInjectionCS"); }
-    const Resources::ShaderType& LightGridCompactCS::GetStaticShaderType() { return FindRequiredShaderType("LightGridCompactCS"); }
+    const ShaderType& LightGridBuildCS::GetStaticShaderType() { return FindRequiredShaderType("LightGridBuildCS"); }
 }

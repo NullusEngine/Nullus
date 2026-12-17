@@ -10,17 +10,17 @@
 #include <unordered_set>
 #include <utility>
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     class Mesh;
 }
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
     struct MeshArtifactData;
 }
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
     inline bool CanStartSceneLoadSharedMeshArtifactLoad(
         const size_t inflightLoads,
@@ -46,8 +46,8 @@ namespace NLS::Editor::Core
         std::chrono::steady_clock::time_point firstRetryTime {};
         std::chrono::steady_clock::time_point nextRetryTime {};
         std::shared_ptr<std::atomic_bool> cancelled = std::make_shared<std::atomic_bool>(false);
-        std::shared_ptr<const NLS::Render::Assets::MeshArtifactData> data;
-        std::shared_ptr<NLS::Render::Resources::Mesh> transientMesh;
+        std::shared_ptr<const NLS::Render::MeshArtifactData> data;
+        std::shared_ptr<NLS::Render::Mesh> transientMesh;
     };
 
     struct RendererResourcePrewarmRequest

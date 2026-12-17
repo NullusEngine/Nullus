@@ -3,7 +3,7 @@
 #include <ECS/Systems/SystemScheduler.h>
 #include <array>
 
-namespace NLS::Engine::ECSIntegration
+namespace NLS::Engine
 {
 struct LocalTransform
 {
@@ -38,6 +38,9 @@ public:
     void OnUpdate(ECS::SystemContext&) override;
     void OnStop(ECS::World&) noexcept override;
     TransformHierarchyStatistics GetStatistics() const;
+    // Explicit owner-thread flush after joined systems, sharing the same cache,
+    // validation, deferred structural writes and existing JobSystem as OnUpdate.
+    void Synchronize(ECS::World& world);
 private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;

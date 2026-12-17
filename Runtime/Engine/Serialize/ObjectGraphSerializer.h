@@ -13,12 +13,13 @@
 #include "Rendering/Resources/Material.h"
 #include "SceneSystem/Scene.h"
 #include "Serialize/ObjectGraphDocument.h"
-#include "Serialize/ObjectGraphPPtr.h"
-#include "Serialize/PPtr.h"
+#include "Serialize/ObjectGraphObjectRef.h"
+#include "Serialize/ObjectRef.h"
 #include "Serialize/PrefabDocument.h"
 #include "Serialize/ScenePhysicsSettingsSerialization.h"
+#include "Serialize/SceneCollisionSettingsSerialization.h"
 
-namespace NLS::Engine::Serialize
+namespace NLS::Engine
 {
     class ObjectGraphSerializer
     {
@@ -30,7 +31,7 @@ namespace NLS::Engine::Serialize
             OwnedHierarchy
         };
 
-        static ObjectGraphDocument SerializeScene(const SceneSystem::Scene& scene)
+        static ObjectGraphDocument SerializeScene(const Scene& scene)
         {
             if (scene.IsSerializationReadOnly())
                 throw std::runtime_error("Scene contains unresolved plugin types; saving is blocked. Restore the plugin and reload the original document.");
@@ -46,8 +47,8 @@ namespace NLS::Engine::Serialize
 
             ObjectRecord sceneRecord;
             sceneRecord.id = sceneId;
-            sceneRecord.localIdentifierInFile = MakeLocalIdentifierInFile(sceneId);
-            sceneRecord.typeName = NLS_TYPEOF(SceneSystem::Scene).GetName();
+            sceneRecord.localIdentifierInFile = context.GetLocalIdentifier(sceneId);
+            sceneRecord.typeName = NLS_TYPEOF(Scene).GetName();
             sceneRecord.debugName = "Scene";
 
             for (auto* gameObject : scene.GetGameObjects())
@@ -73,6 +74,7 @@ namespace NLS::Engine::Serialize
 
             sceneRecord.properties.push_back({"gameObjects", PropertyValue::Array(std::move(gameObjects))});
             sceneRecord.properties.push_back({"physics", WriteScenePhysicsSettings(scene.GetPhysicsSettings())});
+            sceneRecord.properties.push_back({"collisionFiltering",WriteSceneCollisionSettings(GetSceneCollisionSettings(scene))});
             document.objects.push_back(std::move(sceneRecord));
             return document;
         }
@@ -93,7 +95,7 @@ namespace NLS::Engine::Serialize
             record.localIdentifierInFile = MakeLocalIdentifierInFile(objectId);
             record.typeName = type.IsValid() ? type.GetName() : object.GetObjectTypeName();
             record.debugName = record.typeName;
-            if (const auto* component = dynamic_cast<const Components::Component*>(&object);
+            if (const auto* component = dynamic_cast<const Component*>(&object);
                 component == nullptr || !component->SerializeObjectGraphProperties(record.properties))
             {
                 if (type.IsValid())
@@ -105,7 +107,7 @@ namespace NLS::Engine::Serialize
             // their own payload (such as ScriptComponent).  Older v1 graphs do
             // not carry it and therefore retain Component's default `true` on
             // load.
-            if (const auto* component = dynamic_cast<const Components::Component*>(&object))
+            if (const auto* component = dynamic_cast<const Component*>(&object))
                 record.properties.push_back({"enabled", PropertyValue::Bool(component->IsSelfEnabled())});
             return record;
         }
@@ -130,7 +132,7 @@ namespace NLS::Engine::Serialize
         class SerializationContext
         {
         public:
-            explicit SerializationContext(const SceneSystem::Scene* scene = nullptr) : m_scene(scene)
+            explicit SerializationContext(const Scene* scene = nullptr) : m_scene(scene)
             {
                 if (m_scene) PersistentManager::Instance().PruneObjectGraphIds(*m_scene);
             }
@@ -148,8 +150,18 @@ namespace NLS::Engine::Serialize
             std::optional<ObjectId> FindId(const void* object)const
             {const auto found=m_ids.find(object);return found==m_ids.end()?std::nullopt:std::optional<ObjectId>(found->second);}
 
+            int64_t GetLocalIdentifier(const ObjectId& id) const
+            {
+                if (m_scene)
+                {
+                    if (const auto stored = PersistentManager::Instance().FindObjectGraphLocalIdentifier(*m_scene, id))
+                        return *stored;
+                }
+                return MakeLocalIdentifierInFile(id);
+            }
+
         private:
-            const SceneSystem::Scene* m_scene;
+            const Scene* m_scene;
             std::unordered_map<const void*, ObjectId> m_ids;
         };
 
@@ -158,7 +170,7 @@ namespace NLS::Engine::Serialize
             return "GameObject:" + std::to_string(index) + ":" + gameObject.GetName() + ":" + gameObject.GetTag();
         }
 
-        static std::string MakeComponentLabel(const ObjectId& ownerId, const Components::Component& component, size_t index)
+        static std::string MakeComponentLabel(const ObjectId& ownerId, const Component& component, size_t index)
         {
             const auto type = component.GetType();
             return "Component:" + ownerId.GetGuid().ToString() + ":" + std::to_string(index) + ":" +
@@ -173,6 +185,7 @@ namespace NLS::Engine::Serialize
             GameObjectOwnershipMode ownershipMode)
         {
             auto record = SerializeObjectRecord(gameObject, objectId);
+            record.localIdentifierInFile = context.GetLocalIdentifier(objectId);
             record.debugName = gameObject.GetName();
             record.debugPath = "/" + gameObject.GetName();
 
@@ -181,7 +194,7 @@ namespace NLS::Engine::Serialize
                 record.properties.push_back({
                     "parent",
                     PropertyValue::ObjectReference(
-                        ObjectIdentifier::LocalObject(MakeLocalIdentifierInFile(context.GetId(parent, ""))))
+                        ObjectIdentifier::LocalObject(context.GetLocalIdentifier(context.GetId(parent, ""))))
                 });
             }
             else
@@ -255,13 +268,14 @@ namespace NLS::Engine::Serialize
             for(size_t i=0;i<components.size();++i)if(components[i])context.GetId(components[i].get(),MakeComponentLabel(owner,*components[i],i));
         }
 
-        static void WriteComponent(const Components::Component& component, ObjectId componentId, ObjectGraphDocument& document,const SerializationContext& context)
+        static void WriteComponent(const Component& component, ObjectId componentId, ObjectGraphDocument& document,const SerializationContext& context)
         {
             auto record = SerializeObjectRecord(component, componentId,[&context](InstanceID instance)->std::optional<ObjectIdentifier>
             {
                 const auto id=context.FindId(NLS::Object::IDToPointer(instance));
-                return id?std::optional<ObjectIdentifier>(ObjectIdentifier::LocalObject(MakeLocalIdentifierInFile(*id))):std::nullopt;
+                return id?std::optional<ObjectIdentifier>(ObjectIdentifier::LocalObject(context.GetLocalIdentifier(*id))):std::nullopt;
             });
+            record.localIdentifierInFile = context.GetLocalIdentifier(componentId);
             const auto type = component.GetType();
             record.debugName = type.IsValid() ? type.GetName() : component.GetObjectTypeName();
             document.objects.push_back(std::move(record));
@@ -282,14 +296,18 @@ namespace NLS::Engine::Serialize
         static PropertyValue ConvertVariantValue(const NLS::meta::Variant& value,const SceneReferenceMapper& mapper)
         {
             const auto valueType = value.GetType();
-            if(mapper&&(valueType==NLS_TYPEOF(PPtr<GameObject>)||valueType==NLS_TYPEOF(PPtr<Components::Component>)))
+            if(mapper)
             {
-                const auto instance=valueType==NLS_TYPEOF(PPtr<GameObject>)?value.GetValue<PPtr<GameObject>>().GetInstanceID():value.GetValue<PPtr<Components::Component>>().GetInstanceID();
-                if(const auto reference=mapper(instance))return PropertyValue::ObjectReference(*reference);
+                std::optional<InstanceID> instance;
+                if(valueType==NLS_TYPEOF(ObjectRef<GameObject>)) instance=value.GetValue<ObjectRef<GameObject>>().GetInstanceID();
+                else if(valueType==NLS_TYPEOF(ObjectRef<Component>)) instance=value.GetValue<ObjectRef<Component>>().GetInstanceID();
+                else if(valueType==NLS_TYPEOF(ObjectRef<RigidbodyComponent>)) instance=value.GetValue<ObjectRef<RigidbodyComponent>>().GetInstanceID();
+                else if(valueType==NLS_TYPEOF(ObjectRef<Rigidbody2DComponent>)) instance=value.GetValue<ObjectRef<Rigidbody2DComponent>>().GetInstanceID();
+                if(instance) if(const auto reference=mapper(*instance)) return PropertyValue::ObjectReference(*reference);
             }
             if (valueType.IsArray())
             {
-                if (Internal::IsPPtrTypeName(valueType.GetArrayType()))
+                if (NLS::Engine::Internal::IsObjectRefTypeName(valueType.GetArrayType()))
                 {
                     PropertyValue::ArrayValue values;
                     const auto array = value.GetArray();
@@ -306,8 +324,8 @@ namespace NLS::Engine::Serialize
                     values.push_back(ConvertVariantValue(array.GetValue(index),mapper));
                 return PropertyValue::Array(std::move(values));
             }
-            if (Internal::IsPPtrTypeName(valueType))
-                return Internal::SerializePPtrValueOrThrow(value);
+            if (NLS::Engine::Internal::IsObjectRefTypeName(valueType))
+                return NLS::Engine::Internal::SerializeObjectRefValueOrThrow(value);
 
             return ConvertJsonValue(value.SerializeJson().native());
         }

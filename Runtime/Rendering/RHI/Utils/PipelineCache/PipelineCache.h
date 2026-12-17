@@ -8,7 +8,7 @@
 #include "RenderDef.h"
 #include "Rendering/RHI/Core/RHIPipeline.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     enum class NLS_RENDER_API PipelineCacheRequestMode : uint8_t
     {

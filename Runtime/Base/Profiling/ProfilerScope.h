@@ -4,7 +4,7 @@
 
 #include <string_view>
 
-namespace NLS::Base::Profiling
+namespace NLS::Base
 {
 class NLS_BASE_API ProfilerScope
 {

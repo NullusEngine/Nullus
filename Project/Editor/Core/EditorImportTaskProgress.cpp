@@ -4,24 +4,24 @@
 #include <mutex>
 #include <cmath>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 struct EditorImportTaskProgress::State
 {
-    State(EditorTaskProgressService& service, Assets::ImportProgressTracker& tracker)
+    State(EditorTaskProgressService& service, ImportProgressTracker& tracker)
         : tasks(service), imports(tracker) {}
     EditorTaskProgressService& tasks;
-    Assets::ImportProgressTracker& imports;
+    ImportProgressTracker& imports;
     std::mutex mutex;
     std::map<uint64_t, EditorTaskHandle> active;
     bool closed = false;
 };
 
 EditorImportTaskProgress::EditorImportTaskProgress(
-    EditorTaskProgressService& tasks, Assets::ImportProgressTracker& imports)
+    EditorTaskProgressService& tasks, ImportProgressTracker& imports)
     : m_state(std::make_shared<State>(tasks, imports))
 {
-    imports.Subscribe([weak = std::weak_ptr<State>(m_state)](const Assets::ImportProgressEvent& event)
+    imports.Subscribe([weak = std::weak_ptr<State>(m_state)](const ImportProgressEvent& event)
     {
         const auto state = weak.lock();
         if (!state) return;
@@ -30,13 +30,13 @@ EditorImportTaskProgress::EditorImportTaskProgress(
         auto found = state->active.find(event.jobId.value);
         if (found == state->active.end())
         {
-            if (event.terminalStatus != Assets::ImportJobTerminalStatus::None) return;
+            if (event.terminalStatus != ImportJobTerminalStatus::None) return;
             // Subscribers run outside the import mutex. A delayed progress
             // callback can arrive after FinishJob; never resurrect that job.
             const auto current = state->imports.GetCurrentEvent(event.jobId);
-            if (!current || current->terminalStatus != Assets::ImportJobTerminalStatus::None) return;
+            if (!current || current->terminalStatus != ImportJobTerminalStatus::None) return;
             EditorTaskProgressService::CancelHandler cancel;
-            if (Assets::IsImportCancellable(event))
+            if (IsImportCancellable(event))
                 cancel = [weak, job = event.jobId]
                 {
                     if (const auto state = weak.lock())
@@ -47,15 +47,15 @@ EditorImportTaskProgress::EditorImportTaskProgress(
         }
         std::string detail = event.sourcePath + " [" + event.targetPlatform + "] - " + event.message;
         detail += " (batch " + std::to_string(static_cast<int>(std::round(event.normalizedProgress * 100.0))) + "%)";
-        if (event.terminalStatus == Assets::ImportJobTerminalStatus::None)
+        if (event.terminalStatus == ImportJobTerminalStatus::None)
         {
             found->second.Update(std::move(detail), static_cast<float>(event.localProgress));
             if (event.cancellationRequested) state->tasks.RequestCancel(found->second.Id());
         }
         else
         {
-            const auto terminal = event.terminalStatus == Assets::ImportJobTerminalStatus::Succeeded
-                ? EditorTaskState::Succeeded : event.terminalStatus == Assets::ImportJobTerminalStatus::Cancelled
+            const auto terminal = event.terminalStatus == ImportJobTerminalStatus::Succeeded
+                ? EditorTaskState::Succeeded : event.terminalStatus == ImportJobTerminalStatus::Cancelled
                 ? EditorTaskState::Cancelled : EditorTaskState::Failed;
             found->second.Finish(terminal, std::move(detail));
             state->active.erase(found);
@@ -71,7 +71,7 @@ EditorImportTaskProgress::~EditorImportTaskProgress()
         task.Finish(EditorTaskState::Failed, "Import tracking ended before completion");
 }
 
-EditorTaskHandle EditorImportTaskProgress::FindTask(Assets::ImportJobId job) const
+EditorTaskHandle EditorImportTaskProgress::FindTask(ImportJobId job) const
 {
     std::lock_guard lock(m_state->mutex);
     const auto found = m_state->active.find(job.value);

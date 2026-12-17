@@ -1,5 +1,7 @@
 #include "RigidbodyComponent.h"
 #include "Rigidbody2DComponent.h"
+#include "CharacterControllerComponent.h"
+#include "CharacterController2DComponent.h"
 #include "Physics3DTransform.h"
 #include "GameObject.h"
 #include "SceneSystem/Scene.h"
@@ -8,9 +10,8 @@
 #include <cmath>
 #include <limits>
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
-using namespace Physics3DDetail;
 RigidbodyComponent::~RigidbodyComponent() { Release(); }
 void RigidbodyComponent::OnStart() { Synchronize(); }
 void RigidbodyComponent::OnDisable() { ResetSimulation(); }
@@ -24,9 +25,9 @@ void RigidbodyComponent::CacheLocalPose()
 }
 void RigidbodyComponent::Release()
 { ReleaseWithContext(nullptr); }
-void RigidbodyComponent::ReleaseToScene(SceneSystem::Scene& scene)
+void RigidbodyComponent::ReleaseToScene(Scene& scene)
 { ReleaseWithContext(&scene); }
-void RigidbodyComponent::ReleaseWithContext(SceneSystem::Scene* context)
+void RigidbodyComponent::ReleaseWithContext(Scene* context)
 {
     if (auto world=m_world.lock(); world && m_body.IsValid())
     {
@@ -42,10 +43,12 @@ void RigidbodyComponent::Synchronize()
     if (!IsActiveAndEnabled() || !scene) { Release(); return; }
     if (scene->IsPhysicsMutationDeferred() || (scene->IsPlaying() && !scene->IsPhysicsSynchronizing())) return;
     if (owner->GetComponent<RigidbodyComponent>()!=this ||
-        (owner->GetComponent<Rigidbody2DComponent>() && owner->GetComponent<Rigidbody2DComponent>()->IsActiveAndEnabled()))
-    { Release(); m_error="Only one enabled Rigidbody may control an object's Transform, across both dimensions."; return; }
-    Frame frame;
-    if (!Capture(*owner->GetTransform(),frame,m_error)) { Release(); return; }
+        (owner->GetComponent<Rigidbody2DComponent>() && owner->GetComponent<Rigidbody2DComponent>()->IsActiveAndEnabled()) ||
+        (owner->GetComponent<CharacterControllerComponent>() && owner->GetComponent<CharacterControllerComponent>()->IsActiveAndEnabled()) ||
+        (owner->GetComponent<CharacterController2DComponent>() && owner->GetComponent<CharacterController2DComponent>()->IsActiveAndEnabled()))
+    { Release(); m_error="Only one enabled Rigidbody or Character Controller may control an object's Transform across both dimensions."; return; }
+    PhysicsFrame3D frame;
+    if (!PhysicsCapture3D(*owner->GetTransform(),frame,m_error)) { Release(); return; }
     if (scene->IsPlaying() && !kinematic)
     {
         for (auto* object=owner; object; object=object->GetParent())
@@ -58,8 +61,8 @@ void RigidbodyComponent::Synchronize()
     }
     const auto& world=scene->GetPhysicsWorld(); if (!world) { Release(); return; }
     const bool simulated=scene->IsPlaying();
-    const bool authored=m_hasPose && (!Same(owner->GetTransform()->GetLocalPosition(),m_lastLocalPosition) ||
-        !Same(owner->GetTransform()->GetLocalRotation(),m_lastLocalRotation));
+    const bool authored=m_hasPose && (!PhysicsSame3D(owner->GetTransform()->GetLocalPosition(),m_lastLocalPosition) ||
+        !PhysicsSame3D(owner->GetTransform()->GetLocalRotation(),m_lastLocalRotation));
     Physics::BodyState old;
     const bool live=m_world.lock()==world && world->GetState(m_body,old);
     if (!live || m_dirty || simulated!=m_simulated)
@@ -90,13 +93,13 @@ void RigidbodyComponent::Synchronize()
         }
     }
     if (!simulated || kinematic || authored)
-        if (!Same(old.position,frame.position) || !Same(old.rotation,frame.rotation))
+        if (!PhysicsSame3D(old.position,frame.position) || !PhysicsSame3D(old.rotation,frame.rotation))
         {
             if (simulated && kinematic) world->SetKinematicTarget(m_body,frame.position,frame.rotation);
             else { world->SetTransform(m_body,frame.position,frame.rotation); ResetInterpolation(); }
             scene->NotifyPhysicsChanged();
         }
-    if (simulated && !kinematic && !authored && (!Same(old.position,frame.position) || !Same(old.rotation,frame.rotation)))
+    if (simulated && !kinematic && !authored && (!PhysicsSame3D(old.position,frame.position) || !PhysicsSame3D(old.rotation,frame.rotation)))
     {
         auto* transform=owner->GetTransform(); transform->SetWorldPosition(old.position); transform->SetWorldRotation(old.rotation);
     }
@@ -132,8 +135,8 @@ bool RigidbodyComponent::TryGetPresentationPose(double alpha, Physics::PhysicsPo
 {
     if (!m_simulated || !IsActiveAndEnabled() || !gameobject()) return false;
     auto* transform=gameobject()->GetTransform();
-    if (!m_hasPose || !Same(transform->GetLocalPosition(),m_lastLocalPosition) || !Same(transform->GetLocalRotation(),m_lastLocalRotation)) return false;
-    Frame frame; std::string error; if (!Capture(*transform,frame,error)) return false;
+    if (!m_hasPose || !PhysicsSame3D(transform->GetLocalPosition(),m_lastLocalPosition) || !PhysicsSame3D(transform->GetLocalRotation(),m_lastLocalRotation)) return false;
+    PhysicsFrame3D frame; std::string error; if (!PhysicsCapture3D(*transform,frame,error)) return false;
     auto world=m_world.lock(); Physics::BodyState state;
     if (!world || !world->GetState(m_body,state)) return false;
     authoring={frame.position,frame.rotation};
@@ -186,9 +189,9 @@ void RigidbodyComponent::SetConstraints(uint32_t value)
 void RigidbodyComponent::SetAutoMassProperties(bool value)
 { if (autoMassProperties!=value) { autoMassProperties=value; m_dirty=true; } }
 void RigidbodyComponent::SetCenterOfMass(Maths::Vector3 value)
-{ if (Finite(value) && centerOfMass!=value) { centerOfMass=value; m_dirty=true; } }
+{ if (PhysicsFinite3D(value) && centerOfMass!=value) { centerOfMass=value; m_dirty=true; } }
 void RigidbodyComponent::SetInertiaTensor(Maths::Vector3 value)
-{ if (Finite(value) && value.x>0 && value.y>0 && value.z>0 && std::isfinite(1.0f/value.x) && std::isfinite(1.0f/value.y) &&
+{ if (PhysicsFinite3D(value) && value.x>0 && value.y>0 && value.z>0 && std::isfinite(1.0f/value.x) && std::isfinite(1.0f/value.y) &&
     std::isfinite(1.0f/value.z) && inertiaTensor!=value) { inertiaTensor=value; m_dirty=true; } }
 void RigidbodyComponent::SetMassFrameRotation(Maths::Quaternion value)
 {
@@ -222,19 +225,19 @@ Maths::Vector3 RigidbodyComponent::GetAngularVelocity() const
     return angularVelocity;
 }
 void RigidbodyComponent::SetVelocity(Maths::Vector3 value)
-{ if (Finite(value)) { velocity=value; Queue({CommandKind::Velocity,value}); } }
+{ if (PhysicsFinite3D(value)) { velocity=value; Queue({CommandKind::Velocity,value}); } }
 void RigidbodyComponent::SetAngularVelocity(Maths::Vector3 value)
-{ if (Finite(value)) { angularVelocity=value; Queue({CommandKind::AngularVelocity,value}); } }
+{ if (PhysicsFinite3D(value)) { angularVelocity=value; Queue({CommandKind::AngularVelocity,value}); } }
 void RigidbodyComponent::ApplyForce(Maths::Vector3 value, Physics::ForceMode mode)
-{ if (Finite(value) && mode<=Physics::ForceMode::VelocityChange) Queue({CommandKind::Force,value,{},mode}); }
+{ if (PhysicsFinite3D(value) && mode<=Physics::ForceMode::VelocityChange) Queue({CommandKind::Force,value,{},mode}); }
 void RigidbodyComponent::AddForce(Maths::Vector3 value) { ApplyForce(value,Physics::ForceMode::Force); }
 void RigidbodyComponent::AddImpulse(Maths::Vector3 value) { ApplyForce(value,Physics::ForceMode::Impulse); }
 void RigidbodyComponent::AddTorque(Maths::Vector3 value) { ApplyTorque(value,Physics::ForceMode::Force); }
 void RigidbodyComponent::ApplyTorque(Maths::Vector3 value, Physics::ForceMode mode)
-{ if (Finite(value) && mode<=Physics::ForceMode::VelocityChange) Queue({CommandKind::Torque,value,{},mode}); }
+{ if (PhysicsFinite3D(value) && mode<=Physics::ForceMode::VelocityChange) Queue({CommandKind::Torque,value,{},mode}); }
 void RigidbodyComponent::AddForceAtPosition(Maths::Vector3 value, Maths::Vector3 position, Physics::ForceMode mode)
 {
-    if (!Finite(value) || !Finite(position) || mode>Physics::ForceMode::VelocityChange) return;
+    if (!PhysicsFinite3D(value) || !PhysicsFinite3D(position) || mode>Physics::ForceMode::VelocityChange) return;
     Command command{CommandKind::ForceAtPosition,value,{},mode}; command.position=position; Queue(command);
 }
 void RigidbodyComponent::AddForceWithMode(Maths::Vector3 value, uint32_t mode)
@@ -246,6 +249,6 @@ void RigidbodyComponent::AddForceAtPositionWithMode(Maths::Vector3 value, Maths:
 void RigidbodyComponent::Teleport(Maths::Vector3 position, Maths::Quaternion rotation, bool keepVelocity)
 {
     const double length=double(rotation.x)*rotation.x+double(rotation.y)*rotation.y+double(rotation.z)*rotation.z+double(rotation.w)*rotation.w;
-    if (Finite(position) && std::isfinite(length) && length>1e-12) Queue({CommandKind::Teleport,position,rotation,Physics::ForceMode::Force,keepVelocity});
+    if (PhysicsFinite3D(position) && std::isfinite(length) && length>1e-12) Queue({CommandKind::Teleport,position,rotation,Physics::ForceMode::Force,keepVelocity});
 }
 }

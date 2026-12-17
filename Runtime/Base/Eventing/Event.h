@@ -67,6 +67,19 @@ namespace NLS
 		*/
 		void Invoke(ArgTypes... p_args);
 
+        // Snapshot callbacks so removal during dispatch is safe. Revalidate the
+        // external object identity before each listener; new listeners wait.
+        template<class Predicate>
+        void InvokeGuarded(Predicate&& valid,ArgTypes... args)
+        {
+            const auto callbacks=m_callbacks;
+            for(const auto& [id,callback]:callbacks)
+            {
+                if(!valid()) break;
+                if(m_callbacks.contains(id)) callback(args...);
+            }
+        }
+
 	private:
 		std::unordered_map<ListenerID, Callback>	m_callbacks;
 		ListenerID									m_availableListenerID = InvalidListenerID + 1u;

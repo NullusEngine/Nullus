@@ -4,10 +4,10 @@
 #include <Rendering/Data/PipelineState.h>
 #include <Rendering/Context/RenderScenePackage.h>
 
-namespace NLS::Render::Core { class CompositeRenderer; }
-namespace NLS::Render::Resources { class Material; class Mesh; }
+namespace NLS::Render { class CompositeRenderer; }
+namespace NLS::Render { class Material; class Mesh; }
 
-namespace NLS::Editor::Rendering
+namespace NLS::Editor
 {
 /**
  * Utility for drawing editor helper meshes with a single material.
@@ -15,22 +15,22 @@ namespace NLS::Editor::Rendering
 class DebugModelRenderer
 {
 public:
-    explicit DebugModelRenderer(NLS::Render::Core::CompositeRenderer& renderer);
+    explicit DebugModelRenderer(NLS::Render::CompositeRenderer& renderer);
 
     void DrawMeshWithSingleMaterial(
-        NLS::Render::Data::PipelineState pso,
-        NLS::Render::Resources::Mesh& mesh,
-        NLS::Render::Resources::Material& material,
+        NLS::Render::PipelineState pso,
+        NLS::Render::Mesh& mesh,
+        NLS::Render::Material& material,
         const Maths::Matrix4& modelMatrix);
     void CaptureMeshDrawCommandsWithSingleMaterial(
-        NLS::Render::Data::PipelineState pso,
-        NLS::Render::Resources::Mesh& mesh,
-        NLS::Render::Resources::Material& material,
+        NLS::Render::PipelineState pso,
+        NLS::Render::Mesh& mesh,
+        NLS::Render::Material& material,
         const Maths::Matrix4& modelMatrix,
-        std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands,
+        std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands,
         bool requiresImmutableObjectBinding = false);
 
 private:
-    NLS::Render::Core::CompositeRenderer& m_renderer;
+    NLS::Render::CompositeRenderer& m_renderer;
 };
 }

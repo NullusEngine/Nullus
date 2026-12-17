@@ -36,6 +36,8 @@ Json ToJson(const ScriptValue& value)
                 return {{"kind", "enum"}, {"type", item.typeId}, {"value", item.value}};
             else if constexpr (std::is_same_v<Value, ScriptStructValue>)
                 return {{"kind", "struct"}, {"type", item.typeId}, {"bytes", item.bytes}};
+            else if constexpr (std::is_same_v<Value, ScriptManagedReference>)
+                return {{"kind", "managedReference"}, {"typeName", item.typeName}, {"json", item.json}};
             else if constexpr (std::is_same_v<Value, NLS::Maths::Vector2>)
                 return {{"kind", "vector2"}, {"x", item.x}, {"y", item.y}};
             else if constexpr (std::is_same_v<Value, NLS::Maths::Vector3>)
@@ -80,6 +82,13 @@ bool FromJson(const Json& json, ScriptValue& output)
     if (kind == "struct")
     {
         output = ScriptStructValue{json.value("type", 0ull), json.value("bytes", std::vector<uint8_t>{})};
+        return true;
+    }
+    if (kind == "managedReference")
+    {
+        output = ScriptManagedReference{
+            json.value("typeName", std::string{}),
+            json.value("json", std::string{})};
         return true;
     }
     if (kind == "vector2")
@@ -144,6 +153,19 @@ bool ConvertValue(const ScriptValue& input, const ScriptType& target, ScriptValu
     {
         output = input;
         return true;
+    }
+    if (target.kind == ScriptValueKind::ManagedReference)
+    {
+        if (const auto* reference = std::get_if<ScriptManagedReference>(&input))
+        {
+            output = *reference;
+            return true;
+        }
+        if (std::holds_alternative<std::monostate>(input))
+        {
+            output = ScriptManagedReference{};
+            return true;
+        }
     }
     if (target.kind == ScriptValueKind::Enum)
     {
@@ -237,6 +259,7 @@ bool ConvertValue(const ScriptValue& input, const ScriptType& target, ScriptValu
     };
     switch (target.kind)
     {
+    case ScriptValueKind::Character: return integer(uint16_t{});
     case ScriptValueKind::Int8: return integer(int8_t{});
     case ScriptValueKind::UInt8: return integer(uint8_t{});
     case ScriptValueKind::Int16: return integer(int16_t{});

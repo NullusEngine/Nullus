@@ -8,7 +8,11 @@
 
 ## 1. 创建项目
 
-启动 Launcher，选择新建项目，给出项目名、磁盘路径与模板。创建向导会：
+Launcher 左侧导航统一提供 Projects、Installs 与 Settings。先在 Installs 用 Add Version 登记本机已有的 Editor，并按需要设为默认版本；Projects 可以在 Recent、All Projects、Starred 间切换、搜索项目，也可以切换列表和网格视图。
+
+在 Projects 选择 New Project 后，从真实模板列表中选择 Empty Project 或 2D Core，填写项目名和保存位置。Location 是项目的父目录，界面会显示最终项目路径；选择有效的 Editor Version 后才能创建。若目标目录冲突或路径无效，先按页面提示修正。
+
+创建向导会：
 
 1. 建立项目目录，并创建 `Assets/`、`ProjectSettings/` 与 `UserSettings/`；
 2. 把所选模板 `content/` 下的内容复制进项目。内置的 Empty Project 模板位于 `App/Assets/Templates/EmptyProject`，随附 `Assets/Scripts/ExampleBehaviour.cs` 与 `ExampleBehaviour.lua`；
@@ -20,7 +24,7 @@
 
 ## 2. 打开编辑器
 
-在 Launcher 中打开刚创建的项目，确认标题栏与项目路径指向刚创建的目录。首次打开时需要等待资产初始化与脚本构建；不要把仍在导入的资产当成丢失资源。
+在 Launcher 中打开刚创建的项目，确认标题栏与项目路径指向刚创建的目录。首次打开时需要等待资产初始化与脚本构建；不要把仍在导入的资产当成丢失资源。如果配置的 FBX 读取器不可用，编辑器仍会打开并记录导入错误；解决导入问题前，该 FBX 资产仍不可用。
 
 ## 3. 搭一个场景
 

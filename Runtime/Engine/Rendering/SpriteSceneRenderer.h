@@ -4,22 +4,23 @@
 #include <Rendering/Context/RenderScenePackage.h>
 #include <Rendering/FrameGraph/ExternalResourceBridge.h>
 #include <Rendering/Sprites/SpriteBatcher.h>
+#include <Rendering/Sprites/SpriteSorting.h>
 #include <Core/ResourceManagement/ResourceHandle.h>
 #include <Math/Matrix4.h>
 #include <Math/Vector4.h>
 #include <Math/Vector2.h>
 #include <Assets/SpriteArtifact.h>
 
-namespace NLS::Engine::Components { class SpriteRendererComponent; }
-namespace NLS::Render::Resources { class Texture2D; class Material; }
+namespace NLS::Engine { class SpriteRendererComponent; }
+namespace NLS::Render { class Texture2D; class Material; }
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 struct SpriteShaderSnapshot
 {
     uint64_t identity = 0;
-    std::vector<Render::RHI::RHIShaderModuleDesc> shaders;
-    Render::RHI::RHIBindingLayoutDesc materialLayout;
+    std::vector<Render::RHIShaderModuleDesc> shaders;
+    Render::RHIBindingLayoutDesc materialLayout;
     struct Constant { uint32_t binding = 0; std::vector<uint8_t> bytes; };
     std::vector<Constant> constants;
 };
@@ -27,12 +28,12 @@ struct SpriteShaderSnapshot
 // owners cross to the render thread; no Component/GameObject pointer escapes.
 struct SpriteRenderProxy
 {
-    std::shared_ptr<const Core::Assets::SpriteArtifact> sprite;
+    std::shared_ptr<const Core::SpriteArtifact> sprite;
     std::shared_ptr<const SpriteShaderSnapshot> program;
-    std::shared_ptr<Core::ResourceManagement::ResourceHandle<Render::Resources::Texture2D>> textureOwner;
-    std::shared_ptr<Core::ResourceManagement::ResourceHandle<Render::Resources::Material>> materialOwner;
-    std::shared_ptr<Render::RHI::RHITextureView> texture;
-    Render::RHI::SamplerDesc sampler;
+    std::shared_ptr<Core::ResourceHandle<Render::Texture2D>> textureOwner;
+    std::shared_ptr<Core::ResourceHandle<Render::Material>> materialOwner;
+    std::shared_ptr<Render::RHITextureView> texture;
+    Render::SamplerDesc sampler;
     Maths::Matrix4 world = Maths::Matrix4::Identity;
     Maths::Vector4 color {1,1,1,1};
     std::string sortingLayer = "Default";
@@ -44,14 +45,37 @@ struct SpriteRenderProxy
     bool sliced = false;
     bool tiled = false;
     Maths::Vector2 size{1,1};
+    bool sortFromPivot=false;
+    Render::SpriteSortingScopesPtr sortingGroups;
 };
 
+// Owner-thread native data capture, also used by ECS. No legacy component or
+// presentation GameObject is needed to enter the existing Sprite pass.
+struct SpriteRenderInput
+{
+    std::shared_ptr<const Core::SpriteArtifact> sprite;
+    Render::Material* material = nullptr;
+    Maths::Matrix4 world = Maths::Matrix4::Identity;
+    Maths::Vector4 color{1,1,1,1};
+    Maths::Vector2 size{1,1};
+    std::string sortingLayer = "Default";
+    int32_t orderInLayer = 0;
+    uint32_t visibilityLayer = 0;
+    uint64_t ownerId = 0;
+    uint8_t drawMode = 0;
+    bool flipX = false, flipY = false;
+    bool sortFromPivot=false;
+    Render::SpriteSortingScopesPtr sortingGroups;
+};
 NLS_ENGINE_API std::shared_ptr<const SpriteRenderProxy> CaptureSpriteRenderProxy(
-    Components::SpriteRendererComponent& component, std::string& error);
+    const SpriteRenderInput& input, std::string& error);
+
+NLS_ENGINE_API std::shared_ptr<const SpriteRenderProxy> CaptureSpriteRenderProxy(
+    SpriteRendererComponent& component, std::string& error);
 // One game-thread extraction shares resource resolution and a single sorting
 // table revision. Results retain input order; unavailable components yield null.
 NLS_ENGINE_API std::vector<std::shared_ptr<const SpriteRenderProxy>> CaptureSpriteRenderProxies(
-    const std::vector<Components::SpriteRendererComponent*>& components);
+    const std::vector<SpriteRendererComponent*>& components);
 
 class NLS_ENGINE_API SpriteSceneRenderer final
 {
@@ -64,9 +88,9 @@ public:
     };
     SpriteSceneRenderer();
     ~SpriteSceneRenderer();
-    bool AppendPass(std::shared_ptr<Render::RHI::RHIDevice> device,
-        Render::Context::RenderScenePackage& package,
-        const Render::FrameGraph::FrozenFrameDescriptor& view,
+    bool AppendPass(std::shared_ptr<Render::RHIDevice> device,
+        Render::RenderScenePackage& package,
+        const Render::FrozenFrameDescriptor& view,
         const std::vector<std::shared_ptr<const SpriteRenderProxy>>& sprites,
         std::string& error, bool cpuExpanded = false);
     Statistics GetStatistics() const;

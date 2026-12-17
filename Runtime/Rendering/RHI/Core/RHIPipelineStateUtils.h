@@ -4,9 +4,9 @@
 #include "Rendering/Data/PipelineState.h"
 #include "Rendering/RHI/Core/RHIPipeline.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     NLS_RENDER_API void ApplyPipelineStateToGraphicsPipelineDesc(
-        const NLS::Render::Data::PipelineState& pipelineState,
+        const NLS::Render::PipelineState& pipelineState,
         RHIGraphicsPipelineDesc& desc);
 }

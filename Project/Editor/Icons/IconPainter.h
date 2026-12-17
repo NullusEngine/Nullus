@@ -1,18 +1,31 @@
+// DISCARDED: this file is being replaced, not patched.
+//
+// It is written in terms of ImGui widgets, which are being removed in favour of NLS::UI::Core.
+// Converting it in place would leave a panel that is half of each system, which is the intermediate
+// state this migration exists to avoid. The replacement is built on Core element trees from the start.
+
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <string>
 
-#include "ImGui/imgui.h"
+
+// IconButtonSpec names the core drawing data ResolveForCore returns. The core header
+// depends only on core headers, so this does not pull the editor back into the core.
+#include "UI/Controls/PanelTreeBuilders.h"
+// MakeIconElement returns a core element, so the header needs its definition.
+#include "UI/Core/UIElement.h"
 
 #include "Icons/EditorIconCatalog.h"
 #include "Icons/EditorTheme.h"
 #include "Icons/IconService.h"
 
-namespace NLS::Editor::Icons
+namespace NLS::Editor
 {
     struct IconMetrics
     {
-        float uiScale = 1.0f;          // Layout scale (UIManager::GetScale).
+        float uiScale = 1.0f;          // Layout scale in logical points.
         float framebufferScale = 1.0f; // Physical pixels per UI unit (ImGui IO).
     };
 
@@ -42,51 +55,26 @@ namespace NLS::Editor::Icons
         explicit IconPainter(IconService& p_service);
 
         // Refreshes metrics and retires stale GPU resources once per frame.
-        void BeginFrame();
-
-        bool Button(
-            const char* p_widgetId,
+        // The icon as a core element, or null when it could not be resolved.
+        //
+        // This is the core-native counterpart of the Draw overloads above: a host that draws
+        // through the core appends the returned element and never touches an ImDrawList. The
+        // element is an Image of the icon's atlas cell, so it composes with layout like any
+        // other element rather than being painted at a position the caller computed.
+        //
+        // `identity` names the element, because a caller placing many icons in one tree needs to
+        // tell them apart when a click comes back.
+        [[nodiscard]] std::unique_ptr<::NLS::UI::UIElement> MakeIconElement(
+            const std::string& identity,
             IconId p_icon,
-            IconToken p_token,
-            const IconButtonOptions& p_options = {});
+            const ::NLS::Maths::Vector2& size,
+            IconState p_state);
 
-        bool Toggle(
-            const char* p_widgetId,
-            IconId p_icon,
-            IconToken p_token,
-            bool p_value,
-            const IconButtonOptions& p_options = {});
-
-        bool TextButton(
-            const char* p_widgetId,
-            IconId p_icon,
-            const char* p_label,
-            IconToken p_token,
-            const IconButtonOptions& p_options = {});
-
-        bool MenuItem(
-            const char* p_widgetId,
-            IconId p_icon,
-            const char* p_label,
-            const char* p_shortcut,
-            bool p_selected,
-            bool p_enabled);
-
-        bool Draw(
-            ImDrawList& p_drawList,
-            const ImVec2& p_topLeft,
-            const ImVec2& p_size,
-            IconId p_icon,
-            IconState p_state,
-            const IconMetrics& p_metrics);
-
-        void Draw(
-            ImDrawList& p_drawList,
-            const ImVec2& p_topLeft,
-            IconId p_icon,
-            IconToken p_token,
-            IconState p_state,
-            const IconMetrics& p_metrics);
+        [[nodiscard]] NLS::UI::IconButtonSpec ResolveForCore(
+            const IconId p_icon,
+            const IconToken p_token,
+            const IconState p_state,
+            const bool p_danger = false);
 
         IconService& GetService() { return m_service; }
         const IconMetrics& GetMetrics() const { return m_metrics; }

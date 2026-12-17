@@ -15,11 +15,9 @@
 
 ![License Source Available](https://img.shields.io/badge/License-Source%20Available-blue.svg)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C)
-![CMake >=3.18](https://img.shields.io/badge/CMake-%E2%89%A53.18-064F8C)
+![CMake >=3.22](https://img.shields.io/badge/CMake-%E2%89%A53.22-064F8C)
 ![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4)
-![Build Windows](https://github.com/NullusEngine/Nullus/workflows/Build%20Windows/badge.svg)
-![Build Linux](https://github.com/NullusEngine/Nullus/workflows/Build%20Linux/badge.svg)
-![Build macOS](https://github.com/NullusEngine/Nullus/workflows/Build%20MacOS/badge.svg)
+![Build](https://github.com/NullusEngine/Nullus/workflows/Build/badge.svg)
 
 ![Nullus Editor: Sponza scene, hierarchy, inspector, transform gizmo, and Asset Browser](Docs/Screenshots/editor.png)
 
@@ -101,7 +99,7 @@ Nullus 是一个持续演进的 C++ 3D 引擎。它将原生运行时、项目�
 ### 环境要求
 
 - Git
-- CMake 3.18 及以上
+- CMake 3.22 及以上
 - 支持 C++20 的编译器
 - Python 3.8 及以上（依赖准备脚本）
 - .NET SDK 8.0.408：CMake 会在缺失时下载安装到仓库内，不修改系统 `PATH`
@@ -111,16 +109,17 @@ Nullus 是一个持续演进的 C++ 3D 引擎。它将原生运行时、项目�
 ```bash
 git clone https://github.com/NullusEngine/Nullus.git
 cd Nullus
-git submodule update --init --recursive
 ```
 
 在 Windows：
 
 ```powershell
 .\SetupDependencies.bat
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Debug --target Editor
+$env:NLS_BUILD_TARGETS = "Editor"
+.\build_windows.bat Debug
 ```
+
+命令行默认使用 Ninja Multi-Config 和 MSVC。脚本自动加载 VS 工具环境，Debug 和 Release 共用 `Build-ninja`。需要 Visual Studio 解决方案时见[构建说明](Docs/zh-CN/getting-started/build.md)。
 
 在 Linux：
 

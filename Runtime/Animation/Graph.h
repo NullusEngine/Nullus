@@ -1,100 +1,157 @@
 #pragma once
 #include "Animation.h"
+#include "Assets/Asset.h"
 #include <functional>
 #include <map>
+#include <memory>
 #include <variant>
+#include <Reflection/Macros.h>
+#include <Reflection/RuntimeMetaProperties.h>
+#include "Graph.generated.h"
 
 namespace NLS::Animation
 {
-enum class ParameterType : uint8_t {Float, Bool, Vector, Trigger};
-struct Parameter
+ENUM(ParameterType) : uint8_t {Float, Bool, Vector, Trigger};
+STRUCT(Parameter)
 {
-    uint64_t id = 0;
-    std::string name;
-    ParameterType type = ParameterType::Float;
+    GENERATED_BODY()
+    PROPERTY() uint64_t id = 0;
+    PROPERTY() std::string name;
+    PROPERTY() ParameterType type = ParameterType::Float;
     Value initial{};
 };
-enum class Compare : uint8_t {True, False, Less, LessEqual, Greater, GreaterEqual, Equal, NotEqual, All, Any, Not};
-struct Condition
+ENUM(Compare) : uint8_t {True, False, Less, LessEqual, Greater, GreaterEqual, Equal, NotEqual, All, Any, Not};
+STRUCT(Condition)
 {
-    std::string parameter;
-    Compare operation = Compare::True;
-    float value = 0;
-    std::vector<Condition> children;
+    GENERATED_BODY()
+    PROPERTY() std::string parameter;
+    PROPERTY() Compare operation = Compare::True;
+    PROPERTY() float value = 0;
+    PROPERTY() std::vector<Condition> children;
     int32_t parameterIndex = -1; // Compiled, never serialized by the authoring frontend.
 };
-enum class NodeKind : uint8_t
+ENUM(NodeKind) : uint8_t
 {
     ReferencePose, SequencePlayer, SequenceEvaluator, BlendSpacePlayer,
     Blend, MultiBlend, LayeredBlend, Additive, StateMachine, SaveCachedPose, UseCachedPose, OutputPose
 };
-struct Node
+STRUCT(Node)
 {
-    uint64_t id = 0;
-    NodeKind kind = NodeKind::ReferencePose;
-    std::string name, clip, blendSpace, mask, parameter, xParameter, yParameter;
-    std::vector<uint64_t> inputs;
-    std::vector<float> weights;
-    float weight = .5f;
-    double sampleTime = 0;
-    uint64_t machine = 0;
-    bool loop = true;
+    GENERATED_BODY()
+    PROPERTY() uint64_t id = 0;
+    PROPERTY() NodeKind kind = NodeKind::ReferencePose;
+    PROPERTY() std::string name;
+    PROPERTY(::NLS::meta::AssetReference()) std::string clip;
+    PROPERTY(::NLS::meta::AssetReference()) std::string blendSpace;
+    PROPERTY(::NLS::meta::AssetReference()) std::string mask;
+    PROPERTY() std::string parameter;
+    PROPERTY() std::string xParameter;
+    PROPERTY() std::string yParameter;
+    PROPERTY() std::vector<uint64_t> inputs;
+    PROPERTY() std::vector<float> weights;
+    PROPERTY() float weight = .5f;
+    PROPERTY() double sampleTime = 0;
+    PROPERTY() uint64_t machine = 0;
+    PROPERTY() bool loop = true;
     std::array<float,2> position{};
 };
-struct State {uint64_t id=0; std::string name; uint64_t pose=0;};
-enum class BlendCurve : uint8_t {Linear, SmoothStep};
-struct Transition
+STRUCT(State)
 {
-    uint64_t id=0, from=0, to=0; // from == 0 means Any State.
-    Condition condition;
-    double duration=.2, exitTime=-1;
-    int32_t priority=0;
-    bool interruptible=true;
-    BlendCurve curve=BlendCurve::Linear;
+    GENERATED_BODY()
+    PROPERTY() uint64_t id = 0;
+    PROPERTY() std::string name;
+    PROPERTY() uint64_t pose = 0;
 };
-struct StateMachine
+ENUM(BlendCurve) : uint8_t {Linear, SmoothStep};
+STRUCT(Transition)
 {
-    uint64_t id=0, initial=0;
-    std::string name;
-    std::vector<State> states;
-    std::vector<Transition> transitions;
+    GENERATED_BODY()
+    PROPERTY() uint64_t id=0;
+    PROPERTY() uint64_t from=0;
+    PROPERTY() uint64_t to=0; // from == 0 means Any State.
+    PROPERTY() Condition condition;
+    PROPERTY() double duration = .2;
+    PROPERTY() double exitTime = -1;
+    PROPERTY() int32_t priority = 0;
+    PROPERTY() bool interruptible = true;
+    PROPERTY() BlendCurve curve=BlendCurve::Linear;
 };
-struct GraphAsset
+STRUCT(StateMachine)
 {
-    uint32_t version=1;
-    std::string id, name="Animation Graph", skeleton;
-    uint64_t output=0;
-    std::vector<Parameter> parameters;
-    std::vector<Node> nodes;
-    std::vector<StateMachine> machines;
+    GENERATED_BODY()
+    PROPERTY() uint64_t id=0;
+    PROPERTY() uint64_t initial=0;
+    PROPERTY() std::string name;
+    PROPERTY() std::vector<State> states;
+    PROPERTY() std::vector<Transition> transitions;
 };
-struct BlendSample {std::string clip; float x=0,y=0;};
-struct BlendSpaceAsset
+STRUCT(GraphAsset) : Core::BuiltinAsset<Core::AssetType::AnimationGraph>
 {
-    uint32_t version=1;
-    std::string id,name="Blend Space",skeleton;
-    uint32_t dimensions=1;
-    std::vector<BlendSample> samples;
+    GENERATED_BODY()
+
+    GraphAsset() { name = "Animation Graph"; }
+    NLS_ANIMATION_API void Transfer(Core::ObjectArchive& archive) override;
+
+    PROPERTY() uint32_t version = 1;
+    PROPERTY() std::string id;
+    PROPERTY(::NLS::meta::AssetReference()) std::string skeleton;
+    PROPERTY() uint64_t output=0;
+    PROPERTY() std::vector<Parameter> parameters;
+    PROPERTY() std::vector<Node> nodes;
+    PROPERTY() std::vector<StateMachine> machines;
 };
-struct BoneMaskAsset
+STRUCT(BlendSample)
 {
-    uint32_t version=1;
-    std::string id,name="Bone Mask",skeleton;
-    float defaultWeight=0;
+    GENERATED_BODY()
+    PROPERTY(::NLS::meta::AssetReference()) std::string clip;
+    PROPERTY() float x = 0;
+    PROPERTY() float y = 0;
+};
+
+STRUCT(BlendSpaceAsset) : Core::BuiltinAsset<Core::AssetType::BlendSpace>
+{
+    GENERATED_BODY()
+
+    BlendSpaceAsset() { name = "Blend Space"; }
+    PROPERTY() uint32_t version = 1;
+    PROPERTY() std::string id;
+    PROPERTY() std::string skeleton;
+    PROPERTY() uint32_t dimensions = 1;
+    PROPERTY() std::vector<BlendSample> samples;
+};
+STRUCT(BoneMaskAsset) : Core::BuiltinAsset<Core::AssetType::BoneMask>
+{
+    GENERATED_BODY()
+
+    BoneMaskAsset() { name = "Bone Mask"; }
+    NLS_ANIMATION_API void Transfer(Core::ObjectArchive& archive) override;
+
+    PROPERTY() uint32_t version = 1;
+    PROPERTY() std::string id;
+    PROPERTY(::NLS::meta::AssetReference()) std::string skeleton;
+    PROPERTY() float defaultWeight = 0;
     std::map<std::string,float> weights;
 };
-struct ClipAsset
+STRUCT(ClipAsset) : Core::BuiltinAsset<Core::AssetType::AnimationClip>
 {
-    uint32_t version=1;
-    std::string id,name="Animation Clip",source,skeleton;
-    double start=0,end=-1;
-    bool loop=true;
+    GENERATED_BODY()
+
+    ClipAsset() { name = "Animation Clip"; }
+    NLS_ANIMATION_API void Transfer(Core::ObjectArchive& archive) override;
+
+    PROPERTY() uint32_t version = 1;
+    PROPERTY() std::string id;
+    PROPERTY(::NLS::meta::AssetReference()) std::string source;
+    PROPERTY() std::string skeleton;
+    PROPERTY() double start = 0;
+    PROPERTY() double end = -1;
+    PROPERTY() bool loop = true;
     std::vector<Curve> curves;
-    std::vector<Notify> notifies;
+    PROPERTY() std::vector<Notify> notifies;
 };
 struct BlendSpace
 {
-    BlendSpaceAsset source;
+    std::shared_ptr<const BlendSpaceAsset> source;
     std::vector<std::shared_ptr<const Clip>> clips;
     std::vector<std::array<uint32_t,3>> triangles;
 };

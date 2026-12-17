@@ -14,9 +14,13 @@ const ComponentTypeInfo& ComponentRegistry::Insert(std::unique_ptr<ComponentType
             old.alignment != info->alignment || old.kind != info->kind || old.version != info->version ||
             old.reflectionTypeName != info->reflectionTypeName || old.editorDescription != info->editorDescription)
             throw std::invalid_argument("Conflicting ECS component registration: " + info->name);
+        if (old.nativeType == std::type_index(typeid(void)) &&
+            (old.construct != info->construct || old.move != info->move || old.destroy != info->destroy || old.copy != info->copy))
+            throw std::invalid_argument("Conflicting ECS named component storage: " + info->name);
         return old;
     }
-    if (m_nativeTypes.contains(info->nativeType))
+    const bool nativeLookup = info->nativeType != std::type_index(typeid(void));
+    if (nativeLookup && m_nativeTypes.contains(info->nativeType))
         throw std::invalid_argument("ECS C++ type already registered under another stable ID");
     if (m_names.contains(info->name))
         throw std::invalid_argument("ECS stable component name already registered under another ID");
@@ -24,8 +28,8 @@ const ComponentTypeInfo& ComponentRegistry::Insert(std::unique_ptr<ComponentType
     const auto nativeType = info->nativeType;
     const auto name = info->name;
     auto [iterator, inserted] = m_types.emplace(id, std::move(info));
-    try { m_nativeTypes.emplace(nativeType, id); m_names.emplace(name, id); }
-    catch (...) { m_nativeTypes.erase(nativeType); m_types.erase(iterator); throw; }
+    try { if (nativeLookup) m_nativeTypes.emplace(nativeType, id); m_names.emplace(name, id); }
+    catch (...) { if (nativeLookup) m_nativeTypes.erase(nativeType); m_types.erase(iterator); throw; }
     return *iterator->second;
 }
 const ComponentTypeInfo& ComponentRegistry::Get(std::type_index type) const

@@ -23,16 +23,17 @@ constexpr float kMinimumOutlineWorldThickness = 0.01f;
 constexpr float kMinimumOutlineRadius = 0.001f;
 
 using namespace NLS;
+using namespace NLS::Editor;
 
 namespace
 {
 bool IsEditorCameraIconModel(
-    Engine::Components::MeshRenderer& modelRenderer,
-    NLS::Render::Resources::Mesh* editorCameraMesh,
-    NLS::Render::Resources::Mesh* resolvedMesh = nullptr)
+    Engine::MeshRenderer& modelRenderer,
+    NLS::Render::Mesh* editorCameraMesh,
+    NLS::Render::Mesh* resolvedMesh = nullptr)
 {
     auto* owner = modelRenderer.gameobject();
-    auto* meshFilter = owner != nullptr ? owner->GetComponent<Engine::Components::MeshFilter>() : nullptr;
+    auto* meshFilter = owner != nullptr ? owner->GetComponent<Engine::MeshFilter>() : nullptr;
     auto* mesh = resolvedMesh != nullptr
         ? resolvedMesh
         : (meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr);
@@ -43,7 +44,7 @@ bool IsEditorCameraIconModel(
 Maths::Matrix4 BuildOutlineShellMatrix(
     const Maths::Matrix4& worldMatrix,
     const Maths::Vector3& worldScale,
-    NLS::Render::Resources::Mesh& mesh,
+    NLS::Render::Mesh& mesh,
     const float thickness)
 {
     const auto& bounds = mesh.GetBoundingSphere();
@@ -62,20 +63,20 @@ Maths::Matrix4 BuildOutlineShellMatrix(
 }
 }
 
-Editor::Rendering::OutlineRenderer::OutlineRenderer(
-    NLS::Render::Core::CompositeRenderer& renderer,
+OutlineRenderer::OutlineRenderer(
+    NLS::Render::CompositeRenderer& renderer,
     DebugModelRenderer& debugModelRenderer)
     : m_renderer(renderer)
     , m_debugModelRenderer(debugModelRenderer)
 {
     m_stencilFillMaterial.SetShader(EDITOR_CONTEXT(shaderManager)[":Shaders/Unlit.hlsl"]);
-    m_stencilFillMaterial.Set<NLS::Render::Resources::Texture2D*>("u_DiffuseMap", Editor::Rendering::GetEditorDefaultWhiteTexture());
+    m_stencilFillMaterial.Set<NLS::Render::Texture2D*>("u_DiffuseMap", GetEditorDefaultWhiteTexture());
 
     m_outlineMaterial.SetShader(EDITOR_CONTEXT(shaderManager)[":Shaders/Unlit.hlsl"]);
-    m_outlineMaterial.Set<NLS::Render::Resources::Texture2D*>("u_DiffuseMap", Editor::Rendering::GetEditorDefaultWhiteTexture());
+    m_outlineMaterial.Set<NLS::Render::Texture2D*>("u_DiffuseMap", GetEditorDefaultWhiteTexture());
 }
 
-void Editor::Rendering::OutlineRenderer::DrawOutline(
+void OutlineRenderer::DrawOutline(
     Engine::GameObject& actor,
     const Maths::Vector4& color,
     const float thickness)
@@ -84,8 +85,8 @@ void Editor::Rendering::OutlineRenderer::DrawOutline(
         DrawPreparedOutline(color, thickness);
 }
 
-void Editor::Rendering::OutlineRenderer::DrawOutline(
-    const Editor::Rendering::DebugGameObjectDebugDrawItems& debugDrawItems,
+void OutlineRenderer::DrawOutline(
+    const DebugGameObjectDebugDrawItems& debugDrawItems,
     const Maths::Vector4& color,
     const float thickness)
 {
@@ -93,13 +94,13 @@ void Editor::Rendering::OutlineRenderer::DrawOutline(
         DrawPreparedOutline(color, thickness);
 }
 
-bool Editor::Rendering::OutlineRenderer::PrepareOutlineDrawItems(
-    const Editor::Rendering::DebugGameObjectDebugDrawItems& debugDrawItems)
+bool OutlineRenderer::PrepareOutlineDrawItems(
+    const DebugGameObjectDebugDrawItems& debugDrawItems)
 {
     return PrepareOutlineScratchItems(debugDrawItems);
 }
 
-void Editor::Rendering::OutlineRenderer::DrawPreparedOutline(
+void OutlineRenderer::DrawPreparedOutline(
     const Maths::Vector4& color,
     const float thickness)
 {
@@ -107,11 +108,11 @@ void Editor::Rendering::OutlineRenderer::DrawPreparedOutline(
     DrawOutlinePass(m_outlineScratchItems, color, thickness);
 }
 
-void Editor::Rendering::OutlineRenderer::CaptureOutlineDrawCommands(
+void OutlineRenderer::CaptureOutlineDrawCommands(
     Engine::GameObject& actor,
     const Maths::Vector4& color,
     const float thickness,
-    std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands)
+    std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands)
 {
     NLS_PROFILE_NAMED_SCOPE("DebugGameObject::CaptureOutlineDrawCommands");
 
@@ -123,11 +124,11 @@ void Editor::Rendering::OutlineRenderer::CaptureOutlineDrawCommands(
     }
 }
 
-void Editor::Rendering::OutlineRenderer::CaptureOutlineDrawCommands(
-    const Editor::Rendering::DebugGameObjectDebugDrawItems& debugDrawItems,
+void OutlineRenderer::CaptureOutlineDrawCommands(
+    const DebugGameObjectDebugDrawItems& debugDrawItems,
     const Maths::Vector4& color,
     const float thickness,
-    std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands)
+    std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands)
 {
     NLS_PROFILE_NAMED_SCOPE("DebugGameObject::CaptureOutlineDrawCommands");
 
@@ -139,7 +140,7 @@ void Editor::Rendering::OutlineRenderer::CaptureOutlineDrawCommands(
     }
 }
 
-bool Editor::Rendering::OutlineRenderer::PrepareOutlineScratchItems(Engine::GameObject& actor)
+bool OutlineRenderer::PrepareOutlineScratchItems(Engine::GameObject& actor)
 {
     m_outlineScratchItems.clear();
     m_outlineScratchItems.reserve(16u);
@@ -148,8 +149,8 @@ bool Editor::Rendering::OutlineRenderer::PrepareOutlineScratchItems(Engine::Game
     return !m_outlineScratchItems.empty();
 }
 
-bool Editor::Rendering::OutlineRenderer::PrepareOutlineScratchItems(
-    const Editor::Rendering::DebugGameObjectDebugDrawItems& debugDrawItems)
+bool OutlineRenderer::PrepareOutlineScratchItems(
+    const DebugGameObjectDebugDrawItems& debugDrawItems)
 {
     m_outlineScratchItems.clear();
     auto* cameraMesh = EDITOR_CONTEXT(editorResources)->GetMesh("Camera");
@@ -159,7 +160,7 @@ bool Editor::Rendering::OutlineRenderer::PrepareOutlineScratchItems(
         const bool isCameraIconModel =
             item.meshRenderer != nullptr &&
             item.meshRenderer->gameobject() != nullptr &&
-            item.meshRenderer->gameobject()->GetComponent<Engine::Components::CameraComponent>() != nullptr &&
+            item.meshRenderer->gameobject()->GetComponent<Engine::CameraComponent>() != nullptr &&
             IsEditorCameraIconModel(*item.meshRenderer, cameraMesh, item.mesh);
         if (item.mesh != nullptr && !isCameraIconModel)
             m_outlineScratchItems.push_back({ item.mesh, item.worldMatrix, item.worldScale });
@@ -184,20 +185,20 @@ bool Editor::Rendering::OutlineRenderer::PrepareOutlineScratchItems(
     return !m_outlineScratchItems.empty();
 }
 
-void Editor::Rendering::OutlineRenderer::CollectOutlineDrawItems(
+void OutlineRenderer::CollectOutlineDrawItems(
     Engine::GameObject& actor,
     std::vector<OutlineDrawItem>& outItems,
-    NLS::Render::Resources::Mesh* cameraMesh) const
+    NLS::Render::Mesh* cameraMesh) const
 {
     if (!actor.IsActive())
         return;
 
-    auto* cameraComponent = actor.GetComponent<Engine::Components::CameraComponent>();
+    auto* cameraComponent = actor.GetComponent<Engine::CameraComponent>();
     const bool hasCameraComponent = cameraComponent != nullptr;
 
-    if (auto modelRenderer = actor.GetComponent<Engine::Components::MeshRenderer>(); modelRenderer)
+    if (auto modelRenderer = actor.GetComponent<Engine::MeshRenderer>(); modelRenderer)
     {
-        auto* meshFilter = actor.GetComponent<Engine::Components::MeshFilter>();
+        auto* meshFilter = actor.GetComponent<Engine::MeshFilter>();
         auto* mesh = meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr;
         if (mesh != nullptr && !(hasCameraComponent && IsEditorCameraIconModel(*modelRenderer, cameraMesh, mesh)))
         {
@@ -219,13 +220,13 @@ void Editor::Rendering::OutlineRenderer::CollectOutlineDrawItems(
         CollectOutlineDrawItems(*child, outItems, cameraMesh);
 }
 
-void Editor::Rendering::OutlineRenderer::CaptureStencilPass(
+void OutlineRenderer::CaptureStencilPass(
     const std::vector<OutlineDrawItem>& outlineItems,
-    std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands)
+    std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands)
 {
     NLS_PROFILE_NAMED_SCOPE("DebugGameObject::CaptureOutlineStencil");
 
-    auto pso = Editor::Rendering::CreateEditorOutlineStencilPipelineState(
+    auto pso = CreateEditorOutlineStencilPipelineState(
         m_renderer,
         kStencilMask,
         kStencilReference);
@@ -234,15 +235,15 @@ void Editor::Rendering::OutlineRenderer::CaptureStencilPass(
         CaptureMeshToStencil(pso, item.worldMatrix, *item.mesh, outDrawCommands);
 }
 
-void Editor::Rendering::OutlineRenderer::CaptureOutlinePass(
+void OutlineRenderer::CaptureOutlinePass(
     const std::vector<OutlineDrawItem>& outlineItems,
     const Maths::Vector4& color,
     const float thickness,
-    std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands)
+    std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands)
 {
     NLS_PROFILE_NAMED_SCOPE("DebugGameObject::CaptureOutlineShell");
 
-    auto pso = Editor::Rendering::CreateEditorOutlineShellPipelineState(
+    auto pso = CreateEditorOutlineShellPipelineState(
         m_renderer,
         kStencilReference,
         kStencilMask);
@@ -259,9 +260,9 @@ void Editor::Rendering::OutlineRenderer::CaptureOutlinePass(
     }
 }
 
-void Editor::Rendering::OutlineRenderer::DrawStencilPass(const std::vector<OutlineDrawItem>& outlineItems)
+void OutlineRenderer::DrawStencilPass(const std::vector<OutlineDrawItem>& outlineItems)
 {
-    auto pso = Editor::Rendering::CreateEditorOutlineStencilPipelineState(
+    auto pso = CreateEditorOutlineStencilPipelineState(
         m_renderer,
         kStencilMask,
         kStencilReference);
@@ -270,12 +271,12 @@ void Editor::Rendering::OutlineRenderer::DrawStencilPass(const std::vector<Outli
         DrawMeshToStencil(pso, item.worldMatrix, *item.mesh);
 }
 
-void Editor::Rendering::OutlineRenderer::DrawOutlinePass(
+void OutlineRenderer::DrawOutlinePass(
     const std::vector<OutlineDrawItem>& outlineItems,
     const Maths::Vector4& color,
     const float thickness)
 {
-    auto pso = Editor::Rendering::CreateEditorOutlineShellPipelineState(
+    auto pso = CreateEditorOutlineShellPipelineState(
         m_renderer,
         kStencilReference,
         kStencilMask);
@@ -292,7 +293,7 @@ void Editor::Rendering::OutlineRenderer::DrawOutlinePass(
     }
 }
 
-void Editor::Rendering::OutlineRenderer::ApplyOutlineMaterialColor(const Maths::Vector4& color)
+void OutlineRenderer::ApplyOutlineMaterialColor(const Maths::Vector4& color)
 {
     if (m_lastAppliedOutlineColor.has_value() && *m_lastAppliedOutlineColor == color)
     {
@@ -333,11 +334,11 @@ void Editor::Rendering::OutlineRenderer::ApplyOutlineMaterialColor(const Maths::
     }
 }
 
-void Editor::Rendering::OutlineRenderer::CaptureMeshToStencil(
-    NLS::Render::Data::PipelineState pso,
+void OutlineRenderer::CaptureMeshToStencil(
+    NLS::Render::PipelineState pso,
     const Maths::Matrix4& worldMatrix,
-    NLS::Render::Resources::Mesh& mesh,
-    std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands)
+    NLS::Render::Mesh& mesh,
+    std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands)
 {
     m_debugModelRenderer.CaptureMeshDrawCommandsWithSingleMaterial(
         pso,
@@ -347,19 +348,19 @@ void Editor::Rendering::OutlineRenderer::CaptureMeshToStencil(
         outDrawCommands);
 }
 
-void Editor::Rendering::OutlineRenderer::DrawMeshToStencil(
-    NLS::Render::Data::PipelineState pso,
+void OutlineRenderer::DrawMeshToStencil(
+    NLS::Render::PipelineState pso,
     const Maths::Matrix4& worldMatrix,
-    NLS::Render::Resources::Mesh& mesh)
+    NLS::Render::Mesh& mesh)
 {
     m_debugModelRenderer.DrawMeshWithSingleMaterial(pso, mesh, m_stencilFillMaterial, worldMatrix);
 }
 
-void Editor::Rendering::OutlineRenderer::CaptureMeshOutline(
-    NLS::Render::Data::PipelineState pso,
+void OutlineRenderer::CaptureMeshOutline(
+    NLS::Render::PipelineState pso,
     const Maths::Matrix4& worldMatrix,
-    NLS::Render::Resources::Mesh& mesh,
-    std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands)
+    NLS::Render::Mesh& mesh,
+    std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands)
 {
     m_debugModelRenderer.CaptureMeshDrawCommandsWithSingleMaterial(
         pso,
@@ -369,10 +370,10 @@ void Editor::Rendering::OutlineRenderer::CaptureMeshOutline(
         outDrawCommands);
 }
 
-void Editor::Rendering::OutlineRenderer::DrawMeshOutline(
-    NLS::Render::Data::PipelineState pso,
+void OutlineRenderer::DrawMeshOutline(
+    NLS::Render::PipelineState pso,
     const Maths::Matrix4& worldMatrix,
-    NLS::Render::Resources::Mesh& mesh)
+    NLS::Render::Mesh& mesh)
 {
     m_debugModelRenderer.DrawMeshWithSingleMaterial(pso, mesh, m_outlineMaterial, worldMatrix);
 }

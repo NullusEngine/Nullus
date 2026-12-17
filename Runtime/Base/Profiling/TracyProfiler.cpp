@@ -61,7 +61,7 @@ const char* GetQueueContextName(const D3D12_COMMAND_LIST_TYPE type)
 }
 #endif
 
-namespace NLS::Base::Profiling
+namespace NLS::Base
 {
 struct TracyProfiler::Impl
 {

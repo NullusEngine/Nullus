@@ -1,8 +1,10 @@
 #include "Core/ResourceManagement/MeshManager.h"
+#include "Core/Filesystem/FileSystem.h"
 
 #include <Debug/Logger.h>
 #include <Jobs/BackgroundJobQueue.h>
 #include <Jobs/JobSystem.h>
+#include <Profiling/AllocationTracker.h>
 #include <Profiling/PerformanceStageStats.h>
 
 #include <algorithm>
@@ -30,6 +32,7 @@
 #include "Rendering/RHI/Core/RHIDevice.h"
 #include "Rendering/Resources/Parsers/AssimpParser.h"
 #include "Rendering/Resources/Parsers/FbxSdkParser.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
 #ifndef NLS_HAS_ASSIMP_FBX_IMPORTER
 #define NLS_HAS_ASSIMP_FBX_IMPORTER 0
@@ -41,7 +44,7 @@
 
 namespace
 {
-using EModelParserFlags = NLS::Render::Resources::Parsers::EModelParserFlags;
+using EModelParserFlags = NLS::Render::EModelParserFlags;
 
 std::string ToLower(std::string value)
 {
@@ -87,7 +90,7 @@ bool IsSourceModelExtension(const std::filesystem::path& path)
 
 bool IsMeshArtifactPath(const std::filesystem::path& path)
 {
-    return NLS::Render::Assets::IsMeshArtifactFile(path);
+    return NLS::Render::IsMeshArtifactFile(path);
 }
 
 std::string NormalizeResolvedArtifactPath(std::string path)
@@ -102,12 +105,12 @@ std::string NormalizeResolvedArtifactPath(std::string path)
 bool IsAuthorizedContentArtifactPath(const std::string& path)
 {
     const auto portableArtifactPath =
-        NLS::Core::Assets::TryMakePortableContentArtifactPath(path);
+        NLS::Core::TryMakePortableContentArtifactPath(path);
     return portableArtifactPath.empty() ||
-        NLS::Core::Assets::IsRuntimeArtifactPathAuthorized(portableArtifactPath);
+        NLS::Core::IsRuntimeArtifactPathAuthorized(portableArtifactPath);
 }
 
-bool MeshBuffersAreUploaded(const NLS::Render::Resources::Mesh& mesh)
+bool MeshBuffersAreUploaded(const NLS::Render::Mesh& mesh)
 {
     for (uint32_t lod = 0u; lod < mesh.GetLODCount(); ++lod)
     {
@@ -126,61 +129,30 @@ bool MeshBuffersAreUploaded(const NLS::Render::Resources::Mesh& mesh)
     return true;
 }
 
-NLS::Render::Resources::Mesh* CreateRuntimeMesh(
-    const NLS::Render::Assets::MeshArtifactBundle& bundle,
-    const uint32_t maxLODCount = UINT32_MAX)
-{
-    if (bundle.lodResources.empty())
-        return nullptr;
-    const auto& lod0 = bundle.lodResources.front().mesh;
-    auto root = std::make_unique<NLS::Render::Resources::Mesh>(lod0.vertices, lod0.indices, lod0.materialIndex,
-        NLS::Render::Resources::MeshBufferUploadMode::GpuOnly, lod0.boundingSphere);
-    const uint32_t uploadLODCount = static_cast<uint32_t>((std::min)(
-        bundle.lodResources.size(),
-        static_cast<size_t>(maxLODCount)));
-    if (uploadLODCount <= 1u)
-        return root.release();
-
-    std::vector<std::unique_ptr<NLS::Render::Resources::Mesh>> lods;
-    std::vector<float> screenSizes;
-    screenSizes.reserve(uploadLODCount);
-    screenSizes.push_back(bundle.lodResources.front().screenSize);
-    for (uint32_t index = 1u; index < uploadLODCount; ++index)
-    {
-        const auto& level = bundle.lodResources[index];
-        lods.push_back(std::make_unique<NLS::Render::Resources::Mesh>(level.mesh.vertices, level.mesh.indices,
-            level.mesh.materialIndex, NLS::Render::Resources::MeshBufferUploadMode::GpuOnly,
-            level.mesh.boundingSphere));
-        screenSizes.push_back(level.screenSize);
-    }
-    root->SetLODResources(std::move(lods), std::move(screenSizes), bundle.minLOD);
-    return root.release();
-}
-
-NLS::Render::Resources::Mesh* CreateRuntimeMesh(
-    const NLS::Render::Context::MeshRuntimeUploadRequest& request)
+NLS::Render::Mesh* CreateRuntimeMesh(
+    const NLS::Render::MeshRuntimeUploadRequest& request)
 {
     if (request.vertices.empty())
         return nullptr;
 
-    auto root = std::make_unique<NLS::Render::Resources::Mesh>(
+    auto root = std::make_unique<NLS::Render::Mesh>(
         request.vertices,
         request.indices,
         request.materialIndex,
-        NLS::Render::Resources::MeshBufferUploadMode::GpuOnly,
+        NLS::Render::MeshBufferUploadMode::GpuOnly,
         request.boundingSphere);
     if (!request.lodResources.empty())
     {
-        std::vector<std::unique_ptr<NLS::Render::Resources::Mesh>> lods;
+        std::vector<std::unique_ptr<NLS::Render::Mesh>> lods;
         std::vector<float> screenSizes {1.0f};
         lods.reserve(request.lodResources.size());
         for (const auto& lod : request.lodResources)
         {
-            lods.push_back(std::make_unique<NLS::Render::Resources::Mesh>(
+            lods.push_back(std::make_unique<NLS::Render::Mesh>(
                 lod.vertices,
                 lod.indices,
                 lod.materialIndex,
-                NLS::Render::Resources::MeshBufferUploadMode::GpuOnly,
+                NLS::Render::MeshBufferUploadMode::GpuOnly,
                 lod.boundingSphere));
             screenSizes.push_back(lod.screenSize);
         }
@@ -247,18 +219,20 @@ EModelParserFlags GetModelMetadata(const std::string& path)
 
 bool WriteMeshArtifact(
     const std::filesystem::path& artifactPath,
-    const NLS::Render::Resources::Parsers::ParsedMeshData& mesh)
+    const NLS::Render::ParsedMeshData& mesh)
 {
-    std::error_code error;
-    std::filesystem::create_directories(artifactPath.parent_path(), error);
-    if (error)
+    // `create_directories("")` is a silent success while `CreatePath("")` refuses, so an artifact path with no
+    // parent must skip the create rather than fail on it -- that is the empty-guard's whole job.
+    std::string directoryDiagnostics;
+    if (!artifactPath.parent_path().empty() &&
+        !NLS::Core::GetFileSystem().CreatePath(artifactPath.parent_path().string(), &directoryDiagnostics))
         return false;
 
-    NLS::Render::Assets::MeshArtifactData artifact;
+    NLS::Render::MeshArtifactData artifact;
     artifact.vertices = mesh.vertices;
     artifact.indices = mesh.indices;
     artifact.materialIndex = mesh.materialIndex;
-    const auto bytes = NLS::Render::Assets::SerializeMeshArtifact(artifact);
+    const auto bytes = NLS::Render::SerializeMeshArtifact(artifact);
     if (bytes.empty())
         return false;
 
@@ -275,7 +249,7 @@ bool GenerateBuiltinMeshArtifact(
     const std::filesystem::path& artifactPath,
     const EModelParserFlags parserFlags)
 {
-    std::vector<NLS::Render::Resources::Parsers::ParsedMeshData> meshes;
+    std::vector<NLS::Render::ParsedMeshData> meshes;
     std::vector<std::string> materials;
     const auto extension = ToLower(std::filesystem::path(sourcePath).extension().string());
     bool loaded = false;
@@ -283,21 +257,21 @@ bool GenerateBuiltinMeshArtifact(
     {
 #if NLS_HAS_ASSIMP_FBX_IMPORTER
         {
-            NLS::Render::Resources::Parsers::AssimpParser parser;
+            NLS::Render::AssimpParser parser;
             loaded = parser.LoadModelData(sourcePath, meshes, materials, parserFlags, nullptr, true);
         }
 #endif
 #if NLS_HAS_AUTODESK_FBX_SDK
         if (!loaded)
         {
-            NLS::Render::Resources::Parsers::FbxSdkParser parser;
+            NLS::Render::FbxSdkParser parser;
             loaded = parser.LoadModelData(sourcePath, meshes, materials, parserFlags, nullptr, true);
         }
 #endif
     }
     else
     {
-        NLS::Render::Resources::Parsers::AssimpParser parser;
+        NLS::Render::AssimpParser parser;
         loaded = parser.LoadModelData(sourcePath, meshes, materials, parserFlags, nullptr, true);
     }
     if (!loaded || meshes.size() != 1u)
@@ -319,11 +293,11 @@ std::string ResolveBuiltinMeshArtifactPath(const std::string& path)
     if (!IsSourceModelExtension(relativePath))
         return {};
 
-    const auto hashedFileName = NLS::Core::Assets::BuildArtifactStorageFileName(
+    const auto hashedFileName = NLS::Core::BuildArtifactStorageFileName(
         "BuiltinMeshArtifact:" + relativePath.generic_string());
     relativePath = relativePath.parent_path() / hashedFileName;
     std::error_code error;
-    const auto projectAssetsPath = NLS::Core::ResourceManagement::MeshManager::ProjectAssetsRoot();
+    const auto projectAssetsPath = NLS::Core::MeshManager::ProjectAssetsRoot();
     std::filesystem::path projectCachePath;
     if (!projectAssetsPath.empty())
     {
@@ -331,20 +305,20 @@ std::string ResolveBuiltinMeshArtifactPath(const std::string& path)
         projectCachePath =
             (projectAssetsRoot.parent_path() /
              "Library" / "BuiltinArtifacts" / relativePath).lexically_normal();
-        if (std::filesystem::is_regular_file(projectCachePath, error))
+        if (NLS::Core::FilesystemQuery::IsRegularFile(projectCachePath).value)
             return projectCachePath.string();
     }
 
     const auto bundledArtifactPath = std::filesystem::path("Library") / "BuiltinArtifacts" / relativePath;
-    const auto realPath = NLS::Core::ResourceManagement::MeshManager::ResolveResourcePath(
+    const auto realPath = NLS::Core::MeshManager::ResolveResourcePath(
         ":" + bundledArtifactPath.generic_string());
-    if (std::filesystem::is_regular_file(realPath, error))
+    if (NLS::Core::FilesystemQuery::IsRegularFile(realPath).value)
         return realPath;
 
     if (!projectCachePath.empty())
     {
-        const auto sourcePath = NLS::Core::ResourceManagement::MeshManager::ResolveResourcePath(sourcePathAlias);
-        if (std::filesystem::is_regular_file(sourcePath, error) &&
+        const auto sourcePath = NLS::Core::MeshManager::ResolveResourcePath(sourcePathAlias);
+        if (NLS::Core::FilesystemQuery::IsRegularFile(sourcePath).value &&
             GenerateBuiltinMeshArtifact(sourcePath, projectCachePath, GetModelMetadata(sourcePath)))
         {
             return projectCachePath.string();
@@ -355,7 +329,7 @@ std::string ResolveBuiltinMeshArtifactPath(const std::string& path)
 }
 }
 
-namespace NLS::Core::ResourceManagement
+namespace NLS::Core
 {
 namespace
 {
@@ -371,8 +345,8 @@ struct AsyncMeshArtifactRequest
     bool previewPriority = false;
     bool retryCancelledCompletion = false;
     std::shared_ptr<const std::vector<uint8_t>> preparedPayload;
-    NLS::Base::Jobs::JobHandle jobHandle;
-    std::future<std::optional<NLS::Render::Assets::MeshArtifactBundle>> future;
+    NLS::Base::JobHandle jobHandle;
+    std::future<std::optional<NLS::Render::MeshArtifactBundle>> future;
     uint64_t runtimeUploadRequestId = 0u;
 };
 
@@ -541,13 +515,13 @@ struct MeshArtifactJobPayload
     std::string realPath;
     std::shared_ptr<const std::vector<uint8_t>> preparedPayload;
     std::shared_ptr<std::atomic_bool> cancellationFlag;
-    std::promise<std::optional<NLS::Render::Assets::MeshArtifactBundle>> promise;
+    std::promise<std::optional<NLS::Render::MeshArtifactBundle>> promise;
 };
 
 struct MeshArtifactLoadSubmission
 {
-    NLS::Base::Jobs::JobHandle handle;
-    std::future<std::optional<NLS::Render::Assets::MeshArtifactBundle>> future;
+    NLS::Base::JobHandle handle;
+    std::future<std::optional<NLS::Render::MeshArtifactBundle>> future;
 };
 
 void RunMeshArtifactJob(void* userData)
@@ -559,24 +533,9 @@ void RunMeshArtifactJob(void* userData)
         if (payload->cancellationFlag && payload->cancellationFlag->load(std::memory_order_acquire))
             payload->promise.set_value(std::nullopt);
         else if (payload->preparedPayload != nullptr)
-        {
-            auto artifact = NLS::Render::Assets::DeserializeMeshArtifactBundle(
-                *payload->preparedPayload);
-            if (!artifact.has_value())
-            {
-                if (auto mesh = NLS::Render::Assets::DeserializeMeshArtifact(
-                        *payload->preparedPayload);
-                    mesh.has_value())
-                {
-                    NLS::Render::Assets::MeshArtifactBundle bundle;
-                    bundle.lodResources.push_back({std::move(*mesh), 1.0f});
-                    artifact = std::move(bundle);
-                }
-            }
-            payload->promise.set_value(std::move(artifact));
-        }
+            payload->promise.set_value(NLS::Render::DeserializeMeshArtifactBundle(*payload->preparedPayload));
         else
-            payload->promise.set_value(NLS::Render::Assets::LoadMeshArtifactBundle(payload->realPath));
+            payload->promise.set_value(NLS::Render::LoadMeshArtifactBundle(payload->realPath));
     }
     catch (...)
     {
@@ -613,7 +572,7 @@ MeshArtifactLoadSubmission StartMeshArtifactLoad(
     payload->cancellationFlag = request.cancelled;
     auto future = payload->promise.get_future();
 
-    NLS::Base::Jobs::BackgroundJobDesc desc;
+    NLS::Base::BackgroundJobDesc desc;
     desc.function = RunMeshArtifactJob;
     desc.userData = payload.get();
     desc.cancelFunction = CancelMeshArtifactJob;
@@ -624,11 +583,11 @@ MeshArtifactLoadSubmission StartMeshArtifactLoad(
     // only gives an already-admitted preview load the scheduler priority it
     // was promised by RequestAsyncArtifactForPreview.
     desc.priority = request.previewPriority
-        ? NLS::Base::Jobs::JobPriority::High
-        : NLS::Base::Jobs::JobPriority::Normal;
+        ? NLS::Base::JobPriority::High
+        : NLS::Base::JobPriority::Normal;
     desc.debugName = "MeshManager::AsyncArtifactLoad";
 
-    const auto handle = NLS::Base::Jobs::ScheduleBackgroundJob(desc);
+    const auto handle = NLS::Base::ScheduleBackgroundJob(desc);
     if (handle.id == 0u)
     {
         request.preparedPayload = std::move(payload->preparedPayload);
@@ -637,6 +596,19 @@ MeshArtifactLoadSubmission StartMeshArtifactLoad(
 
     (void)payload.release();
     return {handle, std::move(future)};
+}
+
+// Requests hold a slot from the moment they start until a pump retires them, not just
+// while their work is unfinished. Counting only the unfinished ones let a burst start
+// every request in turn -- each finished quickly and freed its slot immediately -- so a
+// large prefab drag produced one live future per mesh and the "bounded" cap never
+// applied. Counting all live futures is what the cap was always meant to bound.
+size_t CountLiveMeshRequests()
+{
+    return static_cast<size_t>(std::count_if(
+        g_asyncMeshRequests.begin(),
+        g_asyncMeshRequests.end(),
+        [](const auto& entry) { return entry.second.future.valid(); }));
 }
 
 size_t CountActiveMeshRequests()
@@ -649,7 +621,7 @@ size_t CountActiveMeshRequests()
             if (!entry.second.future.valid())
                 return false;
             if (entry.second.jobHandle.id != 0u &&
-                NLS::Base::Jobs::IsCompleted(entry.second.jobHandle))
+                NLS::Base::IsCompleted(entry.second.jobHandle))
             {
                 return false;
             }
@@ -667,7 +639,7 @@ size_t CountActiveMeshRequestsForOwner(const MeshManager& manager)
             if (entry.second.owner != &manager || !entry.second.future.valid())
                 return false;
             if (entry.second.jobHandle.id != 0u &&
-                NLS::Base::Jobs::IsCompleted(entry.second.jobHandle))
+                NLS::Base::IsCompleted(entry.second.jobHandle))
             {
                 return false;
             }
@@ -677,10 +649,10 @@ size_t CountActiveMeshRequestsForOwner(const MeshManager& manager)
 
 bool HasMeshArtifactStartCapacity(const bool previewPriority)
 {
-    const auto activeCount = CountActiveMeshRequests();
+    const auto liveCount = CountLiveMeshRequests();
     const auto limit = kMaxPendingAsyncMeshArtifactRequests +
         (previewPriority ? kMaxPreviewReservedAsyncMeshArtifactRequests : 0u);
-    return activeCount < limit;
+    return liveCount < limit;
 }
 
 size_t CountQueuedMeshRequestsForOwner(const MeshManager& manager)
@@ -742,7 +714,7 @@ void PromoteQueuedMeshArtifactLoads(
                 auto load = StartMeshArtifactLoad(found->second);
                 if (!load.future.valid())
                 {
-                    if (NLS::Base::Jobs::IsJobSystemInitialized())
+                    if (NLS::Base::IsJobSystemInitialized())
                     {
                         g_failedAsyncMeshArtifacts[found->first] =
                             { found->second.owner, found->second.realPath, found->second.writeTime };
@@ -791,7 +763,7 @@ void PumpAsyncMeshArtifactLoads(
         }
     }
 
-    if (auto* driver = NLS::Render::Context::TryGetLocatedDriver(); driver != nullptr)
+    if (auto* driver = NLS::Render::TryGetLocatedDriver(); driver != nullptr)
     {
         for (const auto& [key, uploadRequestId] : runtimeUploads)
         {
@@ -811,7 +783,7 @@ void PumpAsyncMeshArtifactLoads(
             // in the driver forever and the thumbnail continuation never sees
             // the registered mesh.  The completion count still bounds the
             // main-thread materialization work.
-            auto upload = NLS::Render::Context::DriverResourceAccess::ConsumeMeshRuntimeUploadResult(
+            auto upload = NLS::Render::DriverResourceAccess::ConsumeMeshRuntimeUploadResult(
                 *driver,
                 uploadRequestId);
             if (!upload.ready)
@@ -940,7 +912,7 @@ void PumpAsyncMeshArtifactLoads(
             g_asyncMeshRequests.erase(found);
         }
 
-        std::optional<NLS::Render::Assets::MeshArtifactBundle> artifact;
+        std::optional<NLS::Render::MeshArtifactBundle> artifact;
         try
         {
             artifact = request.future.get();
@@ -995,11 +967,11 @@ void PumpAsyncMeshArtifactLoads(
                 continue;
             }
 
-            if (auto* driver = NLS::Render::Context::TryGetLocatedDriver();
+            if (auto* driver = NLS::Render::TryGetLocatedDriver();
                 driver != nullptr &&
-                NLS::Render::Context::DriverRendererAccess::HasExplicitRHI(*driver))
+                NLS::Render::DriverRendererAccess::HasExplicitRHI(*driver))
             {
-                NLS::Render::Context::MeshRuntimeUploadRequest uploadRequest;
+                NLS::Render::MeshRuntimeUploadRequest uploadRequest;
                 auto& lod0 = artifact->lodResources.front().mesh;
                 uploadRequest.vertices = std::move(lod0.vertices);
                 uploadRequest.indices = std::move(lod0.indices);
@@ -1016,7 +988,7 @@ void PumpAsyncMeshArtifactLoads(
                 }
                 uploadRequest.debugName = request.path;
                 const uint64_t uploadRequestId =
-                    NLS::Render::Context::DriverResourceAccess::RequestMeshRuntimeUpload(
+                    NLS::Render::DriverResourceAccess::RequestMeshRuntimeUpload(
                         *driver,
                         std::move(uploadRequest));
                 if (uploadRequestId != 0u)
@@ -1036,7 +1008,7 @@ void PumpAsyncMeshArtifactLoads(
             MeshManager::Mesh* mesh = nullptr;
             try
             {
-                mesh = CreateRuntimeMesh(*artifact);
+                mesh = NLS::Render::Mesh::CreateFromArtifact(*artifact).release();
                 manager.RegisterResource(request.path, mesh);
                 mesh = nullptr;
                 std::lock_guard lock(g_asyncMeshMutex);
@@ -1125,15 +1097,15 @@ void ClearAsyncMeshArtifactStateForOwner(const MeshManager& manager)
     {
         if (request.runtimeUploadRequestId != 0u)
         {
-            if (auto* driver = NLS::Render::Context::TryGetLocatedDriver(); driver != nullptr)
+            if (auto* driver = NLS::Render::TryGetLocatedDriver(); driver != nullptr)
             {
-                NLS::Render::Context::DriverResourceAccess::CancelMeshRuntimeUpload(
+                NLS::Render::DriverResourceAccess::CancelMeshRuntimeUpload(
                     *driver,
                     request.runtimeUploadRequestId);
             }
         }
         if (request.jobHandle.id != 0u)
-            NLS::Base::Jobs::Complete(request.jobHandle);
+            NLS::Base::Complete(request.jobHandle);
     }
 }
 }
@@ -1162,12 +1134,12 @@ const std::string& MeshManager::ProjectAssetsRoot()
 MeshManager::Mesh* MeshManager::FindRegisteredMeshByResolvedArtifactPath(
     const std::string& realPath) const
 {
-    const auto registeredPath = FindRegisteredMeshPathByResolvedArtifactPath(realPath);
-    if (!registeredPath.has_value())
+    const auto normalizedPath = NormalizeResolvedArtifactPath(realPath);
+    if (normalizedPath.empty())
         return nullptr;
 
     std::lock_guard lock(m_meshPathIndexMutex);
-    const auto found = m_meshPathIndex.find(NormalizeResolvedArtifactPath(realPath));
+    const auto found = m_meshPathIndex.find(normalizedPath);
     return found != m_meshPathIndex.end() ? found->second.resource : nullptr;
 }
 
@@ -1219,16 +1191,64 @@ void MeshManager::RemoveMeshPathIndexEntry(const std::string& path, Mesh* resour
     }
 }
 
+namespace
+{
+size_t EstimateMeshObjectBytes(const Render::Mesh* mesh)
+{
+    size_t bytes = 0u;
+    if (mesh == nullptr)
+        return bytes;
+    const uint32_t lodCount = mesh->GetLODCount();
+    for (uint32_t lodIndex = 0u; lodIndex < lodCount; ++lodIndex)
+    {
+        const Render::Mesh* lod = mesh->GetLODMesh(lodIndex);
+        if (lod == nullptr)
+            continue;
+        bytes += static_cast<size_t>(lod->GetVertexCount()) * sizeof(Render::Vertex);
+        bytes += static_cast<size_t>(lod->GetIndexCount()) * sizeof(uint32_t);
+    }
+    return bytes;
+}
+
+void RegisterTrackedMeshObject(const std::string& path, Render::Mesh* resource)
+{
+    if (resource == nullptr)
+        return;
+    std::vector<void*> references;
+    const uint32_t lodCount = resource->GetLODCount();
+    for (uint32_t lodIndex = 0u; lodIndex < lodCount; ++lodIndex)
+    {
+        const Render::Mesh* lod = resource->GetLODMesh(lodIndex);
+        if (lod != nullptr && lod->GetRHIMesh() != nullptr)
+            references.push_back(const_cast<void*>(static_cast<const void*>(lod->GetRHIMesh().get())));
+    }
+    NLS::Base::AllocationTracker::RegisterTrackedObject(
+        resource,
+        "Mesh",
+        path,
+        EstimateMeshObjectBytes(resource),
+        NLS::Base::AllocationCategory::Rendering,
+        std::span<void*>(references.data(), references.size()));
+}
+}
+
 void MeshManager::OnResourceRegistered(const std::string& path, Mesh* resource)
 {
-    std::lock_guard lock(m_meshPathIndexMutex);
-    IndexMeshPath(path, resource);
+    {
+        std::lock_guard lock(m_meshPathIndexMutex);
+        IndexMeshPath(path, resource);
+    }
+    RegisterTrackedMeshObject(path, resource);
 }
 
 void MeshManager::OnResourceUnregistered(const std::string& path, Mesh* resource)
 {
-    std::lock_guard lock(m_meshPathIndexMutex);
-    RemoveMeshPathIndexEntry(path, resource);
+    {
+        std::lock_guard lock(m_meshPathIndexMutex);
+        RemoveMeshPathIndexEntry(path, resource);
+    }
+    if (resource != nullptr)
+        NLS::Base::AllocationTracker::UnregisterTrackedObject(resource);
 }
 
 void MeshManager::OnResourceMoved(
@@ -1236,9 +1256,12 @@ void MeshManager::OnResourceMoved(
     const std::string& newPath,
     Mesh* resource)
 {
-    std::lock_guard lock(m_meshPathIndexMutex);
-    RemoveMeshPathIndexEntry(previousPath, resource);
-    IndexMeshPath(newPath, resource);
+    {
+        std::lock_guard lock(m_meshPathIndexMutex);
+        RemoveMeshPathIndexEntry(previousPath, resource);
+        IndexMeshPath(newPath, resource);
+    }
+    RegisterTrackedMeshObject(newPath, resource);
 }
 
 void MeshManager::OnAllResourcesUnregistered()
@@ -1250,6 +1273,10 @@ void MeshManager::OnAllResourcesUnregistered()
 MeshManager::~MeshManager()
 {
     ClearAsyncMeshArtifactStateForOwner(*this);
+    // Release every version while the derived destroy hook is still valid;
+    // pinned versions outlive this call through their owners.
+    UnloadResources();
+    CloseOwnerLifetime();
 }
 
 MeshManager::Mesh* MeshManager::CreateResource(const std::string& path)
@@ -1261,28 +1288,33 @@ MeshManager::Mesh* MeshManager::CreateResource(const std::string& path)
     if (!IsMeshArtifactPath(realPath))
         return nullptr;
 
-    std::optional<NLS::Render::Assets::MeshArtifactBundle> meshArtifact;
+    std::optional<NLS::Render::MeshArtifactBundle> meshArtifact;
     {
-        NLS::Base::Profiling::PerformanceStageScope scope(
-            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+        NLS::Base::PerformanceStageScope scope(
+            NLS::Base::PerformanceStageDomain::Prefab,
             "PrewarmMeshArtifactLoad",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
-        meshArtifact = NLS::Render::Assets::LoadMeshArtifactBundle(realPath);
+            NLS::Base::PerformanceStageThread::Main);
+        meshArtifact = NLS::Render::LoadMeshArtifactBundle(realPath);
     }
     if (!meshArtifact.has_value())
         return nullptr;
 
-    NLS::Base::Profiling::PerformanceStageScope scope(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+    NLS::Base::PerformanceStageScope scope(
+        NLS::Base::PerformanceStageDomain::Prefab,
         "PrewarmMeshRuntimeCreate",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
-    return CreateRuntimeMesh(*meshArtifact);
+        NLS::Base::PerformanceStageThread::Main);
+    return NLS::Render::Mesh::CreateFromArtifact(*meshArtifact).release();
 }
 
 MeshManager::Mesh* MeshManager::PrewarmArtifact(const std::string& path)
 {
+    // Prewarm is called again after the pipelined startup prewarm has already registered the
+    // meshes. Resolve the live manager record first so a synchronous prewarm pass becomes a cache
+    // hit instead of re-running the published-artifact loader for every already-loaded mesh.
     if (auto* cached = GetResource(path, false))
         return cached;
+    if (auto published = LoadPublishedArtifact(path))
+        return *published;
 
     const auto realPath = ResolveArtifactResourcePath(path);
     if (!IsAuthorizedContentArtifactPath(path) || !IsAuthorizedContentArtifactPath(realPath))
@@ -1295,7 +1327,7 @@ MeshManager::Mesh* MeshManager::PrewarmArtifact(const std::string& path)
         return nullptr;
 
     std::error_code error;
-    if (!std::filesystem::is_regular_file(realPath, error))
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(realPath).value)
         return nullptr;
 
     const auto* resourceType = GetResourceTypeName();
@@ -1325,8 +1357,8 @@ void MeshManager::PrewarmArtifactsPipelined(
     if (paths.empty())
         return;
 
-    if (!NLS::Base::Jobs::IsJobSystemInitialized() ||
-        NLS::Base::Jobs::GetBackgroundJobWorkerCount() == 0u)
+    if (!NLS::Base::IsJobSystemInitialized() ||
+        NLS::Base::GetBackgroundJobWorkerCount() == 0u)
     {
         for (const auto& path : paths)
             PrewarmArtifact(path);
@@ -1335,41 +1367,24 @@ void MeshManager::PrewarmArtifactsPipelined(
     if (lodLimitedPaths != nullptr)
         lodLimitedPaths->clear();
 
-    NLS::Base::Profiling::PerformanceStageScope scope(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+    NLS::Base::PerformanceStageScope scope(
+        NLS::Base::PerformanceStageDomain::Prefab,
         "PrewarmMeshPipelined",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageThread::Main);
     const auto begin = std::chrono::steady_clock::now();
     struct Candidate
     {
         std::string path;
         std::string realPath;
     };
-    std::vector<Candidate> candidates;
-    candidates.reserve(paths.size());
     std::unordered_set<std::string> seen;
-    for (const auto& path : paths)
-    {
-        if (GetResource(path, false) != nullptr)
-            continue;
-        auto realPath = ResolveArtifactResourcePath(path);
-        if (!IsAuthorizedContentArtifactPath(path) ||
-            !IsAuthorizedContentArtifactPath(realPath) ||
-            !IsMeshArtifactPath(realPath) ||
-            FindCachedMeshByEquivalentArtifactPath(*this, realPath) != nullptr)
-            continue;
-        std::error_code error;
-        if (!std::filesystem::is_regular_file(realPath, error) ||
-            !seen.insert(realPath).second)
-            continue;
-        candidates.push_back({path, std::move(realPath)});
-    }
+    seen.reserve(paths.size());
 
     struct Pending
     {
         Candidate candidate;
-        NLS::Base::Jobs::JobHandle handle;
-        std::future<std::optional<NLS::Render::Assets::MeshArtifactBundle>> future;
+        NLS::Base::JobHandle handle;
+        std::future<std::optional<NLS::Render::MeshArtifactBundle>> future;
     };
     // The DX12 initial-upload path accepts one batch of up to 256 buffers.
     // Sponza meshes expose several buffers each, so keep enough meshes in
@@ -1383,14 +1398,26 @@ void MeshManager::PrewarmArtifactsPipelined(
     size_t batched = 0u;
     size_t batchFailures = 0u;
     size_t uploadBatches = 0u;
-    std::shared_ptr<NLS::Render::RHI::RHIDevice> device;
-    if (auto* driver = NLS::Render::Context::TryGetLocatedDriver())
-        device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(*driver);
+    std::shared_ptr<NLS::Render::RHIDevice> device;
+    if (auto* driver = NLS::Render::TryGetLocatedDriver())
+        device = NLS::Render::DriverRendererAccess::GetExplicitDevice(*driver);
     auto fillWindow = [&]()
     {
-        while (pending.size() < kMaxInFlight && nextCandidate < candidates.size())
+        while (pending.size() < kMaxInFlight && nextCandidate < paths.size())
         {
-            auto candidate = std::move(candidates[nextCandidate++]);
+            const auto& path = paths[nextCandidate++];
+            if (GetResource(path, false) != nullptr || !IsAuthorizedContentArtifactPath(path))
+                continue;
+
+            auto realPath = ResolveArtifactResourcePath(path);
+            // The worker validates both native containers and raw LOD bundles during the load.
+            // Probing here would parse the metadata or decode the entire bundle on the caller.
+            if (!IsAuthorizedContentArtifactPath(realPath) || !seen.insert(realPath).second)
+                continue;
+            if (FindCachedMeshByEquivalentArtifactPath(*this, realPath) != nullptr || !NLS::Core::FilesystemQuery::IsRegularFile(realPath).value)
+                continue;
+
+            Candidate candidate{path, std::move(realPath)};
             AsyncMeshArtifactRequest request;
             request.realPath = candidate.realPath;
             MeshArtifactLoadSubmission submission;
@@ -1419,12 +1446,15 @@ void MeshManager::PrewarmArtifactsPipelined(
     struct Ready
     {
         Candidate candidate;
-        NLS::Render::Assets::MeshArtifactBundle artifact;
+        NLS::Render::MeshArtifactBundle artifact;
     };
     constexpr size_t kMaxBuffersPerBatch = 256u;
     constexpr size_t kMaxUploadBytesPerBatch = 32u * 1024u * 1024u;
     std::vector<Ready> ready;
+    ready.reserve(kMaxInFlight);
     std::vector<uint64_t> bufferSizes;
+    bufferSizes.reserve(kMaxBuffersPerBatch);
+    std::vector<uint64_t> nextBufferSizes;
     size_t uploadBytes = 0u;
     // Batched batches are submitted without waiting on their fence. Remember
     // which meshes are only guaranteed after the final drain so a deferred
@@ -1434,10 +1464,10 @@ void MeshManager::PrewarmArtifactsPipelined(
     {
         if (ready.empty())
             return;
-        NLS::Base::Profiling::PerformanceStageScope createScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+        NLS::Base::PerformanceStageScope createScope(
+            NLS::Base::PerformanceStageDomain::Prefab,
             "PrewarmMeshRuntimeCreate",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
+            NLS::Base::PerformanceStageThread::Main);
         const bool batching = device != nullptr && !bufferSizes.empty() &&
             device->BeginInitialBufferUploadBatch(bufferSizes);
         if (batching)
@@ -1449,7 +1479,7 @@ void MeshManager::PrewarmArtifactsPipelined(
             std::unique_ptr<Mesh> mesh;
             try
             {
-                mesh.reset(CreateRuntimeMesh(item.artifact, maxLODCount));
+                mesh = NLS::Render::Mesh::CreateFromArtifact(item.artifact, maxLODCount);
             }
             catch (const std::exception& exception)
             {
@@ -1510,7 +1540,7 @@ void MeshManager::PrewarmArtifactsPipelined(
     {
         auto current = std::move(pending.front());
         pending.pop_front();
-        std::optional<NLS::Render::Assets::MeshArtifactBundle> artifact;
+        std::optional<NLS::Render::MeshArtifactBundle> artifact;
         try
         {
             artifact = current.future.get();
@@ -1520,7 +1550,7 @@ void MeshManager::PrewarmArtifactsPipelined(
             NLS_LOG_ERROR("Pipelined mesh artifact load failed: " +
                 current.candidate.realPath + " error=" + exception.what());
         }
-        NLS::Base::Jobs::Complete(current.handle);
+        NLS::Base::Complete(current.handle);
         fillWindow();
 
         if (!artifact.has_value() || artifact->lodResources.empty())
@@ -1539,14 +1569,14 @@ void MeshManager::PrewarmArtifactsPipelined(
         if (lodLimitedPaths != nullptr && uploadLODCount < artifact->lodResources.size())
             lodLimitedPaths->push_back(current.candidate.path);
 
-        std::vector<uint64_t> nextBufferSizes;
+        nextBufferSizes.clear();
         nextBufferSizes.reserve(uploadLODCount * 2u);
         size_t nextUploadBytes = 0u;
         for (size_t lodIndex = 0u; lodIndex < uploadLODCount; ++lodIndex)
         {
             const auto& lod = artifact->lodResources[lodIndex];
             if (!lod.mesh.vertices.empty())
-                nextBufferSizes.push_back(lod.mesh.vertices.size() * sizeof(NLS::Render::Geometry::Vertex));
+                nextBufferSizes.push_back(lod.mesh.vertices.size() * sizeof(NLS::Render::Vertex));
             if (!lod.mesh.indices.empty())
                 nextBufferSizes.push_back(lod.mesh.indices.size() * sizeof(uint32_t));
         }
@@ -1626,9 +1656,9 @@ size_t MeshManager::CompleteDeferredLODs(
     if (startIndex >= paths.size() || maxMeshesPerCall == 0u)
         return paths.size();
 
-    std::shared_ptr<NLS::Render::RHI::RHIDevice> device;
-    if (auto* driver = NLS::Render::Context::TryGetLocatedDriver())
-        device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(*driver);
+    std::shared_ptr<NLS::Render::RHIDevice> device;
+    if (auto* driver = NLS::Render::TryGetLocatedDriver())
+        device = NLS::Render::DriverRendererAccess::GetExplicitDevice(*driver);
 
     const size_t endIndex = (std::min)(paths.size(), startIndex + maxMeshesPerCall);
     size_t completed = 0u;
@@ -1640,7 +1670,7 @@ size_t MeshManager::CompleteDeferredLODs(
         if (root == nullptr || root->GetLODCount() > 1u)
             continue;
 
-        auto bundle = NLS::Render::Assets::LoadMeshArtifactBundle(realPath);
+        auto bundle = NLS::Render::LoadMeshArtifactBundle(realPath);
         if (!bundle.has_value() || bundle->lodResources.size() <= 1u)
             continue;
 
@@ -1650,7 +1680,7 @@ size_t MeshManager::CompleteDeferredLODs(
         {
             const auto& lod = bundle->lodResources[lodIndex].mesh;
             if (!lod.vertices.empty())
-                bufferSizes.push_back(lod.vertices.size() * sizeof(NLS::Render::Geometry::Vertex));
+                bufferSizes.push_back(lod.vertices.size() * sizeof(NLS::Render::Vertex));
             if (!lod.indices.empty())
                 bufferSizes.push_back(lod.indices.size() * sizeof(uint32_t));
         }
@@ -1669,7 +1699,7 @@ size_t MeshManager::CompleteDeferredLODs(
                 level.mesh.vertices,
                 level.mesh.indices,
                 level.mesh.materialIndex,
-                NLS::Render::Resources::MeshBufferUploadMode::GpuOnly,
+                NLS::Render::MeshBufferUploadMode::GpuOnly,
                 level.mesh.boundingSphere));
             screenSizes.push_back(level.screenSize);
         }
@@ -1756,7 +1786,7 @@ MeshManager::Mesh* MeshManager::RequestAsyncArtifactInternal(
         return nullptr;
 
     std::error_code error;
-    if (!hasPreparedPayload && !std::filesystem::is_regular_file(realPath, error))
+    if (!hasPreparedPayload && !NLS::Core::FilesystemQuery::IsRegularFile(realPath).value)
         return nullptr;
 
     const auto writeTime = TryGetLastWriteTime(realPath);
@@ -1824,7 +1854,7 @@ MeshManager::Mesh* MeshManager::RequestAsyncArtifactInternal(
                     request.jobHandle = load.handle;
                     request.future = std::move(load.future);
                 }
-                else if (NLS::Base::Jobs::IsJobSystemInitialized())
+                else if (NLS::Base::IsJobSystemInitialized())
                 {
                     g_failedAsyncMeshArtifacts[{ this, path }] = { this, realPath, writeTime };
                     return nullptr;
@@ -1862,9 +1892,9 @@ void MeshManager::CancelAsyncArtifact(const std::string& path)
             {
                 if (found->second.runtimeUploadRequestId != 0u)
                 {
-                    if (auto* driver = NLS::Render::Context::TryGetLocatedDriver(); driver != nullptr)
+                    if (auto* driver = NLS::Render::TryGetLocatedDriver(); driver != nullptr)
                     {
-                        NLS::Render::Context::DriverResourceAccess::CancelMeshRuntimeUpload(
+                        NLS::Render::DriverResourceAccess::CancelMeshRuntimeUpload(
                             *driver,
                             found->second.runtimeUploadRequestId);
                     }
@@ -2071,15 +2101,15 @@ void MeshManager::ClearAsyncArtifactRequestStateForTesting()
     {
         if (request.runtimeUploadRequestId != 0u)
         {
-            if (auto* driver = NLS::Render::Context::TryGetLocatedDriver(); driver != nullptr)
+            if (auto* driver = NLS::Render::TryGetLocatedDriver(); driver != nullptr)
             {
-                NLS::Render::Context::DriverResourceAccess::CancelMeshRuntimeUpload(
+                NLS::Render::DriverResourceAccess::CancelMeshRuntimeUpload(
                     *driver,
                     request.runtimeUploadRequestId);
             }
         }
         if (request.jobHandle.id != 0u)
-            NLS::Base::Jobs::Complete(request.jobHandle);
+            NLS::Base::Complete(request.jobHandle);
     }
 }
 
@@ -2169,7 +2199,7 @@ void MeshManager::ReloadResource(Mesh* resource, const std::string& path)
     if (!IsMeshArtifactPath(realPath))
         return;
 
-    auto meshArtifact = NLS::Render::Assets::LoadMeshArtifactBundle(realPath);
+    auto meshArtifact = NLS::Render::LoadMeshArtifactBundle(realPath);
     if (!meshArtifact.has_value())
         return;
 
@@ -2178,7 +2208,7 @@ void MeshManager::ReloadResource(Mesh* resource, const std::string& path)
         lod0.vertices,
         lod0.indices,
         lod0.materialIndex,
-        NLS::Render::Resources::MeshBufferUploadMode::GpuOnly,
+        NLS::Render::MeshBufferUploadMode::GpuOnly,
         lod0.boundingSphere);
     std::vector<std::unique_ptr<MeshManager::Mesh>> lods;
     std::vector<float> screenSizes;
@@ -2187,7 +2217,7 @@ void MeshManager::ReloadResource(Mesh* resource, const std::string& path)
         const auto& level = meshArtifact->lodResources[index];
         lods.push_back(std::make_unique<MeshManager::Mesh>(
             level.mesh.vertices, level.mesh.indices, level.mesh.materialIndex,
-            NLS::Render::Resources::MeshBufferUploadMode::GpuOnly, level.mesh.boundingSphere));
+            NLS::Render::MeshBufferUploadMode::GpuOnly, level.mesh.boundingSphere));
         screenSizes.push_back(level.screenSize);
     }
     screenSizes.insert(screenSizes.begin(), meshArtifact->lodResources.front().screenSize);

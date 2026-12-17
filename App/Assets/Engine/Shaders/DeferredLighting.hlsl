@@ -165,8 +165,9 @@ float3 EvalProceduralSky(float3 direction)
 
 float4 PSMain(VSOutput input) : SV_Target0
 {
-    const float depth01 = u_GBufferDepth.Sample(u_LinearWrapSampler, input.TexCoord).r;
-    if (depth01 >= 0.9995f)
+    // Distant geometry can occupy the last representable depth before the clear value.
+    const float depth01 = u_GBufferDepth.Load(int3(input.PositionCS.xy, 0)).r;
+    if (depth01 == 1.0f)
     {
         if (u_SceneDebugMode != 0) return float4(0, 0, 0, 1);
         const float3 skyDirection = ReconstructFarWorldDirection(input.TexCoord);
@@ -216,6 +217,18 @@ float4 PSMain(VSOutput input) : SV_Target0
         u_ForwardLocalLightBuffer,
         albedoSample.rgb,
         ao);
+    // The clustered-light buffers are declared in every permutation but only *read* by the non-SPIRV
+    // path, so DXC strips them from this permutation's reflection. That made the material pipeline
+    // layout disagree with LightGridGraphicsParameters (which declares all three by design): the
+    // pass set carried 3 structured buffers while this permutation's layout expected 2, the bind was
+    // refused, and the draws failed. Reading them here -- guarded so no work is added -- keeps every
+    // permutation's reflection identical, which is what makes one stable C++-declared layout valid
+    // for all of them.
+    const uint refinementProbe =
+        NLSGetSceneLightCount() != 0u ? u_NumCulledLightsGrid[0] : 0u;
+    const uint refinementProbeTail =
+        NLSGetSceneLightCount() != 0u ? u_CulledLightDataGrid[0] : 0u;
+    litColor += asfloat(refinementProbe & refinementProbeTail & 0u);
 #if NLS_DEFERRED_LIGHT_COUNT > 0
     NLS_ACCUMULATE_DEFERRED_DIRECT_LIGHT_SLOT(0u, 0u);
 #endif
@@ -314,8 +327,11 @@ float4 PSMain(VSOutput input) : SV_Target0
 #endif
 #undef NLS_ACCUMULATE_DEFERRED_DIRECT_LIGHT_SLOT
 #else
-    const float3 litColor = NLSAccumulateSceneLightingPBR(
+    // Full-list and clustered modes preserve the same BRDF, ambient and shadow terms.
+    const float3 litColor = NLSAccumulateDeferredLightingPBR(
         u_ForwardLocalLightBuffer,
+        u_NumCulledLightsGrid,
+        u_CulledLightDataGrid,
         worldPosition,
         geometryNormalWS,
         shadingNormalWS,

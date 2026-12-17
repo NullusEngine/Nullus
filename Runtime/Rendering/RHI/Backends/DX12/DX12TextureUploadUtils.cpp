@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
     DX12TextureUploadFormatSemantics GetDX12TextureUploadFormatSemantics(TextureFormat format)
     {

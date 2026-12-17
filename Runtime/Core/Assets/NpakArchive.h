@@ -1,6 +1,8 @@
 #pragma once
 
 #include "CoreDef.h"
+#include "Containers/Map.h"
+#include "Containers/Vector.h"
 
 #include <array>
 #include <cstdint>
@@ -15,7 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 // Versioned, deterministic content container for shipped games.
 //
@@ -98,7 +100,7 @@ public:
 
     bool Exists(std::string_view path) const;
     const NpakEntry* Find(std::string_view path) const;
-    const std::vector<NpakEntry>& GetEntries() const { return m_entries; }
+    const NLS::Vector<NpakEntry, NLS::Base::AllocationCategory::Engine>& GetEntries() const { return m_entries; }
     const NpakArchiveInfo& GetInfo() const { return m_info; }
     const std::filesystem::path& GetPath() const { return m_path; }
 
@@ -145,16 +147,16 @@ private:
 
     std::filesystem::path m_path;
     NpakArchiveInfo m_info;
-    std::vector<NpakEntry> m_entries;
-    std::unordered_map<std::string, size_t> m_entryIndex;
-    std::vector<BlockRecord> m_blocks;
+    NLS::Vector<NpakEntry, NLS::Base::AllocationCategory::Engine> m_entries;
+    NLS::Map<std::string, size_t, NLS::Base::AllocationCategory::Engine> m_entryIndex;
+    NLS::Vector<BlockRecord, NLS::Base::AllocationCategory::Engine> m_blocks;
 
     mutable std::mutex m_ioMutex;
     mutable std::ifstream m_stream;
 
     mutable std::mutex m_cacheMutex;
-    mutable std::unordered_map<uint64_t, std::shared_ptr<const std::vector<uint8_t>>> m_cache;
-    mutable std::unordered_map<uint64_t, uint64_t> m_cacheStamp;
+    mutable NLS::Map<uint64_t, std::shared_ptr<const std::vector<uint8_t>>, NLS::Base::AllocationCategory::Engine> m_cache;
+    mutable NLS::Map<uint64_t, uint64_t, NLS::Base::AllocationCategory::Engine> m_cacheStamp;
     mutable uint64_t m_cacheClock = 0u;
     mutable NpakCacheStats m_cacheStats;
     mutable uint64_t m_cacheBudgetBytes = 8u * 1024u * 1024u;
@@ -196,7 +198,7 @@ private:
         bool fromDisk = false;
     };
 
-    std::vector<SourceEntry> m_entries;
+    NLS::Vector<SourceEntry, NLS::Base::AllocationCategory::Engine> m_entries;
 };
 
 // Shared helpers.
@@ -204,4 +206,4 @@ NLS_CORE_API bool IsValidNpakPath(const std::string& path);
 NLS_CORE_API uint32_t NpakChecksum(const uint8_t* bytes, size_t byteCount);
 NLS_CORE_API uint32_t NpakChecksum(std::span<const uint8_t> bytes);
 NLS_CORE_API const char* NpakCodecName(uint32_t codecId);
-} // namespace NLS::Core::Assets
+} // namespace NLS::Core

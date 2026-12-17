@@ -4,7 +4,7 @@
 #include <cmath>
 #include <limits>
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 namespace
 {
@@ -65,17 +65,36 @@ namespace
 		return clamped;
 	}
 
+	bool LevelIsResident(
+		const LODLevelRecord& level,
+		const LODResidencyProbe& residency)
+	{
+		// `resident` is the pre-computed flag. The probe, when supplied, refines it
+		// with live streaming state for each handle belonging to this level.
+		if (!level.resident)
+			return false;
+		if (!residency.IsValid())
+			return true;
+		for (const auto& handle : level.primitiveHandles)
+		{
+			if (residency.IsResident(handle))
+				return true;
+		}
+		return false;
+	}
+
 	uint32_t ApplyResidencyFallback(
 		const uint32_t selectedLOD,
 		const std::vector<LODLevelRecord>& levels,
+		const LODResidencyProbe& residency,
 		bool& usedFallback)
 	{
-		if (levels[selectedLOD].resident)
+		if (LevelIsResident(levels[selectedLOD], residency))
 			return selectedLOD;
 
 		for (size_t index = selectedLOD + 1u; index < levels.size(); ++index)
 		{
-			if (levels[index].resident)
+			if (LevelIsResident(levels[index], residency))
 			{
 				usedFallback = true;
 				return static_cast<uint32_t>(index);
@@ -83,7 +102,7 @@ namespace
 		}
 		for (size_t index = selectedLOD; index-- > 0u;)
 		{
-			if (levels[index].resident)
+			if (LevelIsResident(levels[index], residency))
 			{
 				usedFallback = true;
 				return static_cast<uint32_t>(index);
@@ -96,13 +115,28 @@ namespace
 LODSelectionResult SceneLODSystem::Select(
 	const SceneLODViewInput& input,
 	const LODGroupRecord& group,
-	LODSelectionHistory* history)
+	LODSelectionHistory* history,
+	const LODResidencyProbe& residency)
 {
 	LODSelectionResult result;
-	result.screenRelativeSize = ComputeScreenRelativeSize(input, group);
+    SelectLevel(input, group, history, residency, result);
+    if (!group.levels.empty())
+        result.activePrimitiveHandles = group.levels[result.selectedLOD].primitiveHandles;
+    return result;
+}
+
+void SceneLODSystem::SelectLevel(const SceneLODViewInput& input,
+                                 const LODGroupRecord& group,
+                                 LODSelectionHistory* history,
+                                 const LODResidencyProbe& residency,
+                                 LODSelectionResult& result)
+{
+    static const LODSelectionResult defaults;
+    result = defaults;
+    result.screenRelativeSize = ComputeScreenRelativeSize(input, group);
 
 	if (group.levels.empty())
-		return result;
+        return;
 
 	if (group.forcedLOD.has_value())
 	{
@@ -133,14 +167,59 @@ LODSelectionResult SceneLODSystem::Select(
 	result.selectedLOD = ApplyResidencyFallback(
 		result.selectedLOD,
 		group.levels,
+		residency,
 		result.usedResidencyFallback);
 
-	result.activePrimitiveHandles = group.levels[result.selectedLOD].primitiveHandles;
+	// Cross-fade bookkeeping. A level change that survived constraints starts a
+	// dithered transition; the fade duration comes from the incoming level.
+	const bool canTransition =
+		history != nullptr &&
+		group.levels.size() > 1u &&
+		group.levels[result.selectedLOD].fadeDurationSeconds > 0.0f;
 	if (history != nullptr)
 	{
+		if (history->hasSelection && history->selectedLOD != result.selectedLOD)
+		{
+			history->previousLOD = history->selectedLOD;
+			history->transitionAgeSeconds = 0.0f;
+			history->isTransitioning = canTransition;
+		}
+		if (history->isTransitioning)
+		{
+			const float duration = group.levels[result.selectedLOD].fadeDurationSeconds;
+			if (duration <= 0.0f || history->transitionAgeSeconds >= duration)
+			{
+				history->isTransitioning = false;
+			}
+			else
+			{
+				result.isCrossFading = true;
+				result.transitionFromLOD = std::min<uint32_t>(
+					history->previousLOD,
+					static_cast<uint32_t>(group.levels.size() - 1u));
+				result.transitionToLOD = result.selectedLOD;
+				result.transitionProgress = std::clamp(
+					history->transitionAgeSeconds / duration,
+					0.0f,
+					1.0f);
+			}
+		}
 		history->hasSelection = true;
 		history->selectedLOD = result.selectedLOD;
 	}
-	return result;
+}
+
+void SceneLODSystem::AdvanceTransitions(
+	std::vector<LODSelectionHistory>& histories,
+	const float deltaSeconds)
+{
+	if (!(deltaSeconds > 0.0f))
+		return;
+	for (auto& history : histories)
+	{
+		if (!history.isTransitioning)
+			continue;
+		history.transitionAgeSeconds += deltaSeconds;
+	}
 }
 }

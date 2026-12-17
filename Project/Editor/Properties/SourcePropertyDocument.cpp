@@ -1,19 +1,20 @@
 #include "Properties/SourcePropertyDocument.h"
-#include <fstream>
-#include "Assets/AssetMeta.h"
-#include "Assets/NativeArtifactContainer.h"
+#include "Core/Filesystem/FileSystemQuery.h"
+#include "Assets/SerializedFile.h"
 #include "Rendering/ShaderCompiler/ShaderCompiler.h"
 
+#include <atomic>
+#include <fstream>
 #include <Guid.h>
 
-namespace NLS::Editor::Properties
+namespace NLS::Editor
 {
 namespace Detail
 {
 struct EditState
 {
-    std::weak_ptr<DocumentState> target;
-    Undo::UndoCommandInfo info;
+    std::weak_ptr<SourcePropertyState> target;
+    UndoCommandInfo info;
     std::string before;
     std::string desired;
     std::string applied;
@@ -22,18 +23,11 @@ struct EditState
 
 namespace
 {
-using namespace Undo;
-using Detail::DocumentState;
-using Detail::EditState;
-std::string Serialize(const std::string& source)
+using Detail::SourcePropertyState;
+std::string HashSource(std::string_view source)
 {
-    return source;
-}
-bool Deserialize(const std::string& source, std::string& result, std::string& error)
-{
-    result = source;
-    error.clear();
-    return true;
+    return NLS::Core::ComputeSerializedFilePayloadHash(
+        reinterpret_cast<const uint8_t*>(source.data()), source.size());
 }
 std::string HashFile(const std::filesystem::path& path)
 {
@@ -41,10 +35,10 @@ std::string HashFile(const std::filesystem::path& path)
     if (!input)
         return {};
     const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-    return NLS::Core::Assets::ComputeNativeArtifactPayloadHash(bytes);
+    return NLS::Core::ComputeSerializedFilePayloadHash(bytes);
 }
 
-UndoValidationResult ValidateState(const std::weak_ptr<DocumentState>& target, const UndoScopeId& scope,
+UndoValidationResult ValidateState(const std::weak_ptr<SourcePropertyState>& target, const UndoScopeId& scope,
                                    const std::string& expected)
 {
     const auto state = target.lock();
@@ -55,13 +49,8 @@ UndoValidationResult ValidateState(const std::weak_ptr<DocumentState>& target, c
     return UndoValidationResult::Ready();
 }
 
-UndoStartResult Restore(DocumentState& state, const std::string& source)
+UndoStartResult Restore(SourcePropertyState& state, const std::string& source)
 {
-    std::string candidate;
-    std::string error;
-    if (!Deserialize(source, candidate, error))
-        return UndoStartResult::Failed(error);
-    state.asset = std::move(candidate);
     state.source = source;
     ++state.revision;
     return UndoStartResult::Completed();
@@ -70,7 +59,7 @@ UndoStartResult Restore(DocumentState& state, const std::string& source)
 class DocumentCommand final : public IEditorUndoCommand
 {
 public:
-    DocumentCommand(std::weak_ptr<DocumentState> target, UndoCommandInfo info, std::string before, std::string after)
+    DocumentCommand(std::weak_ptr<SourcePropertyState> target, UndoCommandInfo info, std::string before, std::string after)
         : m_target(std::move(target)), m_info(std::move(info)), m_before(std::move(before)), m_after(std::move(after))
     {
         m_info.estimatedBytes = m_before.size() + m_after.size();
@@ -101,7 +90,7 @@ public:
     }
 
 private:
-    std::weak_ptr<DocumentState> m_target;
+    std::weak_ptr<SourcePropertyState> m_target;
     UndoCommandInfo m_info;
     std::string m_before;
     std::string m_after;
@@ -110,7 +99,7 @@ private:
 class DocumentEdit final : public IEditorUndoEdit
 {
 public:
-    explicit DocumentEdit(std::shared_ptr<EditState> edit)
+    explicit DocumentEdit(std::shared_ptr<Detail::EditState> edit)
         : m_edit(std::move(edit))
     {
     }
@@ -150,10 +139,10 @@ public:
     }
 
 private:
-    std::shared_ptr<EditState> m_edit;
+    std::shared_ptr<Detail::EditState> m_edit;
 };
 
-UndoCommandInfo Info(const DocumentState& state, std::string label)
+UndoCommandInfo Info(const SourcePropertyState& state, std::string label)
 {
     UndoCommandInfo info;
     info.label = std::move(label);
@@ -164,7 +153,7 @@ UndoCommandInfo Info(const DocumentState& state, std::string label)
 }
 } // namespace
 
-SourcePropertyDocument::SourcePropertyDocument(Undo::EditorUndoService* undo)
+SourcePropertyDocument::SourcePropertyDocument(EditorUndoService* undo)
     : m_undo(undo)
 {
     New({});
@@ -172,6 +161,8 @@ SourcePropertyDocument::SourcePropertyDocument(Undo::EditorUndoService* undo)
 SourcePropertyDocument::~SourcePropertyDocument()
 {
     (void)EndEdit(false);
+    if (m_undo && m_state)
+        m_undo->InvalidateScope(m_state->scope, UndoInvalidationReason::ScopeClosed);
 }
 
 void SourcePropertyDocument::Replace(std::string asset, std::filesystem::path path)
@@ -179,11 +170,10 @@ void SourcePropertyDocument::Replace(std::string asset, std::filesystem::path pa
     (void)EndEdit(false);
     if (m_undo && m_state)
         m_undo->InvalidateScope(m_state->scope, UndoInvalidationReason::Reloaded);
-    m_state = std::make_shared<DocumentState>();
-    m_state->asset = std::move(asset);
+    m_state = std::make_shared<SourcePropertyState>();
     m_state->id = NLS::Guid::New().ToString();
     m_state->path = std::move(path);
-    m_state->source = Serialize(m_state->asset);
+    m_state->source = std::move(asset);
     m_state->savedSource = m_state->path.empty() ? std::string{} : m_state->source;
     static std::atomic<uint64_t> generation{1};
     m_state->scope = {UndoScopeKind::Asset, "material-source:" + m_state->id, generation.fetch_add(1)};
@@ -197,18 +187,22 @@ void SourcePropertyDocument::New(std::string source)
     Replace(std::move(source), {});
 }
 
-bool SourcePropertyDocument::Load(const std::filesystem::path& path)
+bool SourcePropertyDocument::Load(const std::filesystem::path& path,
+    const std::function<bool(std::string_view, std::string&)>& validate)
 {
     std::string asset;
     std::ifstream input(path, std::ios::binary);
     if (!input)
     {
-        m_error = "Cannot open material source: " + path.string();
+        m_error = "Cannot open asset source: " + path.string();
         return false;
     }
     asset.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    if (validate && !validate(asset, m_error))
+        return false;
+    auto diskHash = HashSource(asset);
     Replace(std::move(asset), path);
-    m_state->savedFileHash = HashFile(path);
+    m_state->savedFileHash = std::move(diskHash);
     return true;
 }
 
@@ -219,19 +213,21 @@ bool SourcePropertyDocument::Save(const std::filesystem::path& path)
     const auto destination = path.empty() ? m_state->path : path;
     if (destination.empty())
     {
-        m_error = "Select a destination for the material source";
+        m_error = "Select a destination for the asset source";
         return false;
     }
-    if (std::filesystem::exists(destination) && (destination != m_state->path || HashFile(destination) != m_state->savedFileHash))
+    const auto exists = NLS::Core::FilesystemQuery::Exists(destination).value;
+    if ((destination == m_state->path && (!exists || HashFile(destination) != m_state->savedFileHash)) ||
+        (destination != m_state->path && exists))
     {
-        m_error = "Material source changed outside the editor";
+        m_error = "Asset source changed outside the editor";
         return false;
     }
-    if (!NLS::Render::ShaderCompiler::WriteShaderArtifactTextAtomic(destination.generic_string(), m_state->source, &m_error))
+    if (!NLS::Render::WriteShaderArtifactTextAtomic(destination.generic_string(), m_state->source, &m_error))
         return false;
     m_state->path = destination;
     m_state->savedSource = m_state->source;
-    m_state->savedFileHash = HashFile(destination);
+    m_state->savedFileHash = HashSource(m_state->source);
     if (m_undo)
         m_undo->MarkSaved(m_state->scope, m_state->source);
     return true;
@@ -241,16 +237,13 @@ bool SourcePropertyDocument::Apply(std::string candidate, std::string label)
 {
     if (IsEditing())
         return PreviewEdit(std::move(candidate));
-    const auto source = Serialize(candidate);
-    if (source == m_state->source)
+    m_error.clear();
+    if (candidate == m_state->source)
         return true;
-    std::string validated;
-    if (!Deserialize(source, validated, m_error))
-        return false;
     if (!m_undo)
-        return Restore(*m_state, source).state == UndoStartState::Completed;
+        return Restore(*m_state, candidate).state == UndoStartState::Completed;
     const auto result = m_undo->Execute(
-        std::make_unique<DocumentCommand>(m_state, Info(*m_state, std::move(label)), m_state->source, source));
+        std::make_unique<DocumentCommand>(m_state, Info(*m_state, std::move(label)), m_state->source, std::move(candidate)));
     m_error = result.message;
     return result.Succeeded();
 }
@@ -259,7 +252,7 @@ bool SourcePropertyDocument::BeginEdit(std::string label)
 {
     if (IsEditing())
         return true;
-    auto edit = std::make_shared<EditState>();
+    auto edit = std::make_shared<Detail::EditState>();
     edit->target = m_state;
     edit->info = Info(*m_state, std::move(label));
     edit->before = edit->applied = edit->desired = m_state->source;
@@ -284,19 +277,16 @@ bool SourcePropertyDocument::PreviewEdit(std::string candidate)
 {
     if (!m_edit)
         return false;
-    const auto source = Serialize(candidate);
-    std::string validated;
-    if (!Deserialize(source, validated, m_error))
-        return false;
-    m_edit->desired = source;
+    m_edit->desired = std::move(candidate);
+    m_error.clear();
     if (m_undo)
     {
         const auto result = m_undo->PreviewEditSession(*m_session);
         m_error = result.message;
         return result.Succeeded();
     }
-    const auto result = Restore(*m_state, source);
-    m_edit->applied = source;
+    const auto result = Restore(*m_state, m_edit->desired);
+    m_edit->applied = m_edit->desired;
     return result.state == UndoStartState::Completed;
 }
 
@@ -319,9 +309,9 @@ bool SourcePropertyDocument::EndEdit(bool commit)
     m_session.reset();
     return succeeded;
 }
-} // namespace NLS::Editor::Properties
+} // namespace NLS::Editor
 
-namespace NLS::Editor::Properties
+namespace NLS::Editor
 {
 void SourcePropertyDocument::MarkSaved()
 {
@@ -329,4 +319,4 @@ void SourcePropertyDocument::MarkSaved()
     if (m_undo)
         m_undo->MarkSaved(m_state->scope, m_state->source);
 }
-} // namespace NLS::Editor::Properties
+} // namespace NLS::Editor

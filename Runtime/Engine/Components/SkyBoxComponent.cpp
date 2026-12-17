@@ -19,17 +19,17 @@ namespace
     }
 }
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
 SkyBoxComponent::SkyBoxComponent()
 {
     AppendSkyboxTrace("loading sky cube mesh");
-    mMesh = NLS_SERVICE(NLS::Core::ResourceManagement::MeshManager)[":Models/SkyCube.obj"];
+    mMesh = NLS_SERVICE(NLS::Core::MeshManager)[":Models/SkyCube.obj"];
 
     AppendSkyboxTrace("loading skybox shader");
-    auto shader = NLS_SERVICE(NLS::Core::ResourceManagement::ShaderManager)[":Shaders/Skybox.hlsl"];
+    auto shader = NLS_SERVICE(NLS::Core::ShaderManager)[":Shaders/Skybox.hlsl"];
     AppendSkyboxTrace("constructing material");
-    mMaterial = new Render::Resources::Material(shader);
+    mMaterial = new Render::Material(shader);
     mMaterial->SetDepthWriting(false);
     mMaterial->SetBackfaceCulling(false);
     mMaterial->SetFrontfaceCulling(false);
@@ -45,7 +45,7 @@ SkyBoxComponent::SkyBoxComponent()
     AppendSkyboxTrace("initialization complete");
 }
 
-void SkyBoxComponent::SetCubeMap(Render::Resources::TextureCube* cubmap)
+void SkyBoxComponent::SetCubeMap(Render::TextureCube* cubmap)
 {
     mCubeMap = cubmap;
     if (cubmap != nullptr)

@@ -1,4 +1,5 @@
 #include "Debug/TracyProfilerLauncher.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -12,7 +13,7 @@
 #include <unistd.h>
 #endif
 
-namespace NLS::Editor::Debug
+namespace NLS::Editor
 {
 namespace
 {
@@ -61,7 +62,7 @@ void AppendToolsRootCandidates(
     AppendUniqueCandidate(p_candidates, p_toolsRoot / kProfilerExecutableName);
 
     std::error_code error;
-    if (!std::filesystem::is_directory(p_toolsRoot, error) || error)
+    if (!NLS::Core::FilesystemQuery::IsDirectory(p_toolsRoot).value)
         return;
 
     std::vector<std::pair<std::string, std::filesystem::path>> versionedCandidates;
@@ -74,7 +75,7 @@ void AppendToolsRootCandidates(
                 continue;
 
             const auto executable = entry.path() / kProfilerExecutableName;
-            if (!std::filesystem::is_regular_file(executable, entryError) || entryError)
+            if (!NLS::Core::FilesystemQuery::IsRegularFile(executable).value)
                 continue;
 
             versionedCandidates.emplace_back(entry.path().filename().string(), executable);
@@ -114,10 +115,11 @@ std::filesystem::path FindRepositoryRoot(
     std::filesystem::path directory = NormalizePath(p_startDirectory);
     for (std::size_t depth = 0; !directory.empty() && depth <= p_maxDepth; ++depth)
     {
-        std::error_code error;
-        const bool hasVendoredTracySource = std::filesystem::is_directory(directory / "ThirdParty" / "Tracy", error);
-        error.clear();
-        const bool hasTracyTools = std::filesystem::is_directory(directory / "Tools" / "Tracy", error);
+        // Both halves are typed queries now; the error_code existed only to give the first one a non-throwing
+        // form, and nothing in this loop reads it.
+        const bool hasVendoredTracySource =
+            NLS::Core::FilesystemQuery::IsDirectory(directory / "ThirdParty" / "Tracy").value;
+        const bool hasTracyTools = NLS::Core::FilesystemQuery::IsDirectory(directory / "Tools" / "Tracy").value;
         if (hasVendoredTracySource || hasTracyTools)
             return directory;
 
@@ -160,6 +162,22 @@ std::vector<std::filesystem::path> BuildTracyProfilerCandidates(const TracyProfi
         : ResolveAbsolutePath(p_options.startDirectory);
 
     std::filesystem::path directory = startDirectory;
+    std::filesystem::path temporaryRoot;
+    {
+        std::error_code temporaryError;
+        temporaryRoot = ResolveAbsolutePath(std::filesystem::temp_directory_path(temporaryError));
+        if (temporaryError || temporaryRoot.empty())
+            temporaryRoot.clear();
+    }
+    const auto isWithinTemporaryRoot = [&temporaryRoot](const std::filesystem::path& candidate)
+    {
+        if (temporaryRoot.empty())
+            return false;
+        const auto relative = candidate.lexically_relative(temporaryRoot);
+        return relative.empty() ||
+            (!relative.is_absolute() && relative.generic_string().find("..") != 0);
+    };
+    const bool restrictToTemporaryRoot = isWithinTemporaryRoot(directory);
     for (std::size_t depth = 0; !directory.empty() && depth <= p_options.ancestorDepth; ++depth)
     {
         AppendUniqueCandidate(candidates, directory / kProfilerExecutableName);
@@ -170,7 +188,8 @@ std::vector<std::filesystem::path> BuildTracyProfilerCandidates(const TracyProfi
         AppendToolsRootCandidates(candidates, directory / "Tracy");
 
         const auto parent = directory.parent_path();
-        if (parent.empty() || parent == directory)
+        if (parent.empty() || parent == directory ||
+            (restrictToTemporaryRoot && !isWithinTemporaryRoot(parent)))
             break;
 
         directory = parent;
@@ -185,7 +204,7 @@ TracyProfilerResolution ResolveTracyProfiler(const TracyProfilerSearchOptions& p
     for (const auto& candidate : BuildTracyProfilerCandidates(p_options))
     {
         std::error_code error;
-        if (!std::filesystem::is_regular_file(candidate, error) || error)
+        if (!NLS::Core::FilesystemQuery::IsRegularFile(candidate).value)
             continue;
 
         resolution.executablePath = candidate;
@@ -217,12 +236,12 @@ std::filesystem::path ResolveTracyCaptureDirectory(const TracyProfilerResolution
     // Build\Tracy next to the repository root.
     std::error_code error;
     const auto lowerCaseDirectory = p_resolution.repositoryRoot / "build" / "Tracy";
-    if (std::filesystem::is_directory(lowerCaseDirectory, error) && !error)
+    if (NLS::Core::FilesystemQuery::IsDirectory(lowerCaseDirectory).value)
         return lowerCaseDirectory;
 
     error.clear();
     const auto upperCaseDirectory = p_resolution.repositoryRoot / "Build" / "Tracy";
-    if (std::filesystem::is_directory(upperCaseDirectory, error) && !error)
+    if (NLS::Core::FilesystemQuery::IsDirectory(upperCaseDirectory).value)
         return upperCaseDirectory;
 
     return upperCaseDirectory;
@@ -239,7 +258,7 @@ bool LaunchTracyProfiler(const std::filesystem::path& p_executablePath, std::str
     }
 
     std::error_code error;
-    if (!std::filesystem::is_regular_file(p_executablePath, error) || error)
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(p_executablePath).value)
     {
         p_outError = "Tracy profiler executable not found: " + p_executablePath.string();
         return false;

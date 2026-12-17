@@ -1,5 +1,8 @@
 #include "AnimationCompiler.h"
+#include <Animation/AnimationAssetJson.h>
 #include <Assets/ArtifactManifest.h>
+#include <Animation/AssemblyAnimation.h>
+#include <Serialize/AssetDefinitionSerializer.h>
 #include <Guid.h>
 #include <Json/json.hpp>
 #include <algorithm>
@@ -8,34 +11,41 @@
 #include <set>
 #include <unordered_map>
 
-namespace NLS::Animation
-{
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Channel,interpolation,times,values,inTangents,outTangents)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Curve,name,channel)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Notify,id,name,payload,start,end,threshold)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Parameter,id,name,type,initial)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Condition,parameter,operation,value,children)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Node,id,kind,name,clip,blendSpace,mask,parameter,xParameter,yParameter,inputs,weights,weight,sampleTime,machine,loop,position)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(State,id,name,pose)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Transition,id,from,to,condition,duration,exitTime,priority,interruptible,curve)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(StateMachine,id,initial,name,states,transitions)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(GraphAsset,version,id,name,skeleton,output,parameters,nodes,machines)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(BlendSample,clip,x,y)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(BlendSpaceAsset,version,id,name,skeleton,dimensions,samples)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(BoneMaskAsset,version,id,name,skeleton,defaultWeight,weights)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ClipAsset,version,id,name,source,skeleton,start,end,loop,curves,notifies)
-}
 namespace NLS::AnimationCompiler
 {
 using namespace Animation;
 namespace
 {
 using Json=nlohmann::json;
-std::string Hash(std::span<const uint8_t> bytes){return Core::Assets::ToHexString(Core::Assets::ComputeSha256(bytes.data(),bytes.size()));}
-template<class T>bool Read(std::string_view source,T& asset,std::string& error)
+std::string Hash(std::span<const uint8_t> bytes){return Core::ToHexString(Core::ComputeSha256(bytes.data(),bytes.size()));}
+template<class T>
+std::string Write(const T& asset)
 {
-    try{auto j=Json::parse(source);auto value=j.get<T>();if(value.version!=1)throw std::runtime_error("Unsupported animation source version");asset=std::move(value);return true;}
-    catch(const std::exception& e){error=e.what();return false;}
+    AssemblyAnimation::Initialize();
+    Json payload;
+    Core::AssetDefinitionSerializer::SerializeValue(meta::Variant(asset, meta::variant_policy::NoCopy {}), payload);
+    return payload.dump(2);
+}
+template<class T>
+bool Read(std::string_view source, T& asset, std::string& error)
+{
+    try
+    {
+        AssemblyAnimation::Initialize();
+        const auto payload = Json::parse(source);
+        const auto version = payload.find("version");
+        if (version != payload.end() && *version != AnimationFormatVersion)
+            throw std::runtime_error("Unsupported animation source version");
+        meta::Variant target(asset, meta::variant_policy::NoCopy {});
+        Core::AssetDefinitionSerializer::DeserializeValue(target, payload);
+        error.clear();
+        return true;
+    }
+    catch (const std::exception& exception)
+    {
+        error = exception.what();
+        return false;
+    }
 }
 bool Compatible(std::string_view id,const Skeleton& skeleton){return id.empty()||id==skeleton.id||id==skeleton.Signature();}
 float Orient(const BlendSample& a,const BlendSample& b,const BlendSample& c){return (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);}
@@ -46,25 +56,61 @@ bool InCircle(const BlendSample& a,const BlendSample& b,const BlendSample& c,con
     return determinant*Orient(a,b,c)>1e-10;
 }
 }
-std::string Serialize(const GraphAsset& a){return Json(a).dump(2);}
-std::string Serialize(const BlendSpaceAsset& a){return Json(a).dump(2);}
-std::string Serialize(const BoneMaskAsset& a){return Json(a).dump(2);}
-std::string Serialize(const ClipAsset& a){return Json(a).dump(2);}
+std::string Serialize(const GraphAsset& asset) { return Write(asset); }
+std::string Serialize(const BlendSpaceAsset& asset) { return Write(asset); }
+std::string Serialize(const BoneMaskAsset& asset) { return Write(asset); }
+std::string Serialize(const ClipAsset& asset) { return Write(asset); }
 bool Deserialize(std::string_view s,GraphAsset& a,std::string& e){return Read(s,a,e);}
-bool Deserialize(std::string_view s,BlendSpaceAsset& a,std::string& e){return Read(s,a,e);}
+bool Deserialize(std::string_view source, BlendSpaceAsset& asset, std::string& error)
+{
+    AssemblyAnimation::Initialize();
+    BlendSpaceAsset next;
+    meta::Variant target(next, meta::variant_policy::NoCopy {});
+    try
+    {
+        const auto value = Json::parse(source);
+        if (value.value("format", std::string {}) == "Nullus.AssetDefinition")
+        {
+            const Core::AssetDefinitionReadOptions options {Core::MakeAssetTypeId("blend-space"), {}, "blend-space", 1u};
+            std::vector<Core::AssetDefinitionDiagnostic> diagnostics;
+            if (!Core::AssetDefinitionSerializer::Deserialize(target, source, options, diagnostics))
+            {
+                error = diagnostics.front().message;
+                return false;
+            }
+        }
+        else
+            Core::AssetDefinitionSerializer::DeserializeValue(target, value);
+        if (next.version != AnimationFormatVersion)
+            throw std::runtime_error("Unsupported animation source version");
+        meta::Variant destination(asset, meta::variant_policy::NoCopy {});
+        Core::AssetDefinitionSerializer::CopyFields(destination, target);
+        error.clear();
+        return true;
+    }
+    catch (const std::exception& exception)
+    {
+        error = exception.what();
+        return false;
+    }
+}
 bool Deserialize(std::string_view s,BoneMaskAsset& a,std::string& e){return Read(s,a,e);}
 bool Deserialize(std::string_view s,ClipAsset& a,std::string& e){return Read(s,a,e);}
-GraphAsset CreateGraph(std::string name)
+std::unique_ptr<GraphAsset> CreateGraph(std::string name)
 {
-    GraphAsset graph;graph.id=NLS::Guid::New().ToString();graph.name=std::move(name);
-    Node pose;pose.id=1;pose.kind=NodeKind::ReferencePose;pose.name="Reference Pose";graph.nodes.push_back(pose);
-    Node output;output.id=2;output.kind=NodeKind::OutputPose;output.name="Output Pose";output.inputs={1};output.position={300,0};graph.nodes.push_back(output);graph.output=2;return graph;
+    auto graph=std::make_unique<GraphAsset>();graph->id=NLS::Guid::New().ToString();graph->name=std::move(name);
+    Node pose;pose.id=1;pose.kind=NodeKind::ReferencePose;pose.name="Reference Pose";graph->nodes.push_back(pose);
+    Node output;output.id=2;output.kind=NodeKind::OutputPose;output.name="Output Pose";output.inputs={1};output.position={300,0};graph->nodes.push_back(output);graph->output=2;return graph;
 }
 std::shared_ptr<BlendSpace> CompileBlendSpace(const BlendSpaceAsset& asset,const Resources& resources,std::string& error)
 {
     if(!resources.skeleton||!Compatible(asset.skeleton,*resources.skeleton)||(asset.dimensions!=1&&asset.dimensions!=2)||asset.samples.empty()||asset.samples.size()>4096)
     {error="BlendSpace requires a compatible skeleton, 1D/2D axes and 1..4096 samples";return {};}
-    auto blend=std::make_shared<BlendSpace>();blend->source=asset;
+    AssemblyAnimation::Initialize();
+    auto snapshot=std::make_shared<BlendSpaceAsset>();
+    meta::Variant destination(*snapshot, meta::variant_policy::NoCopy {});
+    Core::AssetDefinitionSerializer::CopyFields(destination, meta::Variant(asset, meta::variant_policy::NoCopy {}));
+    auto blend=std::make_shared<BlendSpace>();blend->source=std::move(snapshot);
     for(size_t i=0;i<asset.samples.size();++i)
     {
         const auto& s=asset.samples[i];auto clip=resources.clips.find(s.clip);
@@ -190,14 +236,14 @@ CompileResult Compile(const GraphAsset& graph,const Resources& resources)
             else if(!c->second->Validate(*resources.skeleton,error))fail(source.id,error);else n.clip=c->second;
         }
         if(kind==NodeKind::BlendSpacePlayer)
-        {auto b=resources.blendSpaces.find(source.blendSpace);if(b==resources.blendSpaces.end())fail(source.id,"BlendSpace is missing: "+source.blendSpace);else {n.blendSpace=CompileBlendSpace(b->second,resources,error);if(!n.blendSpace)fail(source.id,error);}}
+        {auto b=resources.blendSpaces.find(source.blendSpace);if(b==resources.blendSpaces.end()||!b->second)fail(source.id,"BlendSpace is missing: "+source.blendSpace);else {n.blendSpace=CompileBlendSpace(*b->second,resources,error);if(!n.blendSpace)fail(source.id,error);}}
         if(kind==NodeKind::LayeredBlend)
         {
             auto b=resources.masks.find(source.mask);
-            if(b==resources.masks.end()||!Compatible(b->second.skeleton,*resources.skeleton))fail(source.id,"Bone mask is missing or incompatible");
+            if(b==resources.masks.end()||!b->second||!Compatible(b->second->skeleton,*resources.skeleton))fail(source.id,"Bone mask is missing or incompatible");
             else
             {
-                const auto& mask=b->second;
+                const auto& mask=*b->second;
                 if(!std::isfinite(mask.defaultWeight)||mask.defaultWeight<0||mask.defaultWeight>1)fail(source.id,"Bone mask default weight must be finite and between zero and one");
                 n.mask.resize(resources.skeleton->bones.size(),mask.defaultWeight);
                 for(const auto& [bone,w]:mask.weights)if(resources.skeleton->Find(bone)==NoBone||!std::isfinite(w)||w<0||w>1)fail(source.id,"Invalid bone mask weight: "+bone);
@@ -237,7 +283,7 @@ std::vector<uint8_t> SerializeProgram(const AnimationProgram& program)
     for(const auto& node:program.nodes)
     {
         if(node.clip)addClip(node.source.clip,node.clip);
-        if(node.blendSpace){blendSpaces[node.source.blendSpace]=node.blendSpace->source;for(size_t i=0;i<node.blendSpace->clips.size();++i)addClip(node.blendSpace->source.samples[i].clip,node.blendSpace->clips[i]);}
+        if(node.blendSpace){if(!node.blendSpace->source)return {};blendSpaces[node.source.blendSpace]=*node.blendSpace->source;for(size_t i=0;i<node.blendSpace->clips.size();++i)addClip(node.blendSpace->source->samples[i].clip,node.blendSpace->clips[i]);}
     }
     Json nodes=Json::array();
     for(const auto& node:program.nodes)
@@ -257,7 +303,8 @@ std::shared_ptr<const AnimationProgram> DeserializeProgram(std::span<const uint8
         const auto& data=j.at("model").get_binary();auto model=DeserializeModel(std::span<const uint8_t>(data.data(),data.size()),error);if(!model)return {};
         Resources resources;resources.skeleton=std::make_shared<Skeleton>(model->skeleton);
         for(auto it=j.at("clipKeys").begin();it!=j.at("clipKeys").end();++it)resources.clips[it.key()]=std::make_shared<Clip>(model->clips.at(it.value().get<size_t>()));
-        for(auto it=j.at("blendSpaces").begin();it!=j.at("blendSpaces").end();++it)resources.blendSpaces[it.key()]=it.value().get<BlendSpaceAsset>();
+        for(auto it=j.at("blendSpaces").begin();it!=j.at("blendSpaces").end();++it)
+        {auto value=std::make_shared<BlendSpaceAsset>();from_json(it.value(),*value);resources.blendSpaces[it.key()]=std::move(value);}
         auto program=std::make_shared<AnimationProgram>();program->id=j.at("id").get<std::string>();program->skeleton=resources.skeleton;
         program->parameters=j.at("parameters").get<std::vector<Parameter>>();program->machines=j.at("machines").get<std::vector<StateMachine>>();program->output=j.at("output").get<uint32_t>();
         std::map<std::string,int32_t> parameters;for(size_t i=0;i<program->parameters.size();++i)
@@ -273,9 +320,9 @@ std::shared_ptr<const AnimationProgram> DeserializeProgram(std::span<const uint8
             {auto found=resources.clips.find(node.source.clip);if(found==resources.clips.end())throw std::runtime_error("Compiled clip dependency is missing");node.clip=found->second;}
             if(!node.source.blendSpace.empty())
             {
-                const auto found=resources.blendSpaces.find(node.source.blendSpace);if(found==resources.blendSpaces.end())throw std::runtime_error("Compiled BlendSpace dependency is missing");
+                const auto found=resources.blendSpaces.find(node.source.blendSpace);if(found==resources.blendSpaces.end()||!found->second)throw std::runtime_error("Compiled BlendSpace dependency is missing");
                 auto blend=std::make_shared<BlendSpace>();blend->source=found->second;blend->triangles=n.at("triangles").get<std::vector<std::array<uint32_t,3>>>();
-                for(const auto& sample:blend->source.samples){auto clip=resources.clips.find(sample.clip);if(clip==resources.clips.end())throw std::runtime_error("Compiled BlendSpace clip is missing");blend->clips.push_back(clip->second);}
+                for(const auto& sample:blend->source->samples){auto clip=resources.clips.find(sample.clip);if(clip==resources.clips.end())throw std::runtime_error("Compiled BlendSpace clip is missing");blend->clips.push_back(clip->second);}
                 for(auto triangle:blend->triangles)for(auto index:triangle)if(index>=blend->clips.size())throw std::runtime_error("Compiled BlendSpace index is invalid");node.blendSpace=std::move(blend);
             }
             const auto kind=node.source.kind;const bool unary=kind==NodeKind::SaveCachedPose||kind==NodeKind::UseCachedPose||kind==NodeKind::OutputPose;

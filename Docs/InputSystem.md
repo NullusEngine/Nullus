@@ -1,6 +1,7 @@
 # Input System 使用说明
 
-实施文件、阶段结果和平台缺口见 [实施记录](Plans/InputSystem-Implementation.md)。本文的 C# 使用入口支持 Inspector Action 引用、生成类型化接口和按名称查找；业务脚本不需要复制 GUID。
+实施文件、阶段结果和平台缺口记录在本地实施资料中（不随仓库发布）。本文的 C# 使用入口支持 Inspector Action 引用、生成类型化接口和按名称查找；业务脚本不需要复制 GUID。
+2026-11-06 的能力补齐、实际构建/测试和未覆盖的实机验证、独立平台验证、三平台 CI 配置及最终收尾状态同样保存在本地验收资料中。
 
 ## 接入游戏
 
@@ -190,7 +191,7 @@ FinishEventPump 和 EndFrame；只保存最终按住状态不足以复现 Hold/T
 
 ## Release 性能与堆分配检查
 
-`Tests/InputPerformance` 提供可独立构建的 `NullusInputBenchmark` 和现有核心
+`Tests/Performance/Input` 提供可独立构建的 `NullusInputBenchmark` 和现有核心
 行为测试的 Release 目标。构建与复现命令见该目录的 README。主工程开启
 `NLS_BUILD_PERFORMANCE_TESTS` 时也包含基准；分配检查仅在优化配置中运行。
 
@@ -204,12 +205,81 @@ FinishEventPump 和 EndFrame；只保存最终按住状态不足以复现 Hold/T
 变化后刷新句柄。变更队列在安全边界执行后复用已有容量；回调分发仅为实际
 匹配的订阅保持临时所有权，仍支持回调内退订、注册和 Context 修改。
 
-## 全量回归状态
+## 2026-11-06 能力扩展
 
-2026-10-30 的 Windows Debug 全量执行及修复记录见
-`Docs/Reports/InputSystem-FullRegression-2026-10-30.md`。
+2026-11-06 起补齐实体键鼠、未映射控制器、Runtime UI 手柄导航、原生 IME 和持久化录制。
+以下接口描述当前实现；历史全量结果仍以其报告日期为准。
+
+## 实体设备与原始控制器
+
+默认键鼠是稳定的聚合设备。可以在 Input Editor 的 Debugger 页启用实体采集，
+或由宿主调用 `GetPlatformBackend().EnablePhysicalDevices(true)`；独立 Player
+还可配置 `input_physical_devices=true`。Windows 使用 Raw Input，Linux 使用 evdev，
+macOS 使用 IOKit HID。窗口仍共用一个采集器，ImGui 保留自己的平台事件转发。
+Linux 设备权限不足或 macOS Input Monitoring 不可用时，状态查询提供诊断并使用窗口输入。
+启用原始实体输入时，相对鼠标意图来自设备数据，不应用桌面的指针加速度。
+
+`GetDevices()` 返回聚合设备和实体设备。使用 `DeviceId` 配对；它带 generation，
+断开后旧句柄失效。`hardwareGuid` 提供 OS 设备路径/序列信息，应用可以用它关联设备偏好；
+不要跨会话保存 DeviceId。要让玩家只接收一个键盘/鼠标，先取消聚合设备配对，
+再配对选定的实体。保持聚合配对则接收所有同类实体的合并状态。
+合并状态不额外排入一份事件；两个键盘同时按住同键时，最后一个释放才使聚合状态释放。
+实体鼠标的 Delta 独立保存，聚合鼠标将其相加；OS 指针位置仍属于窗口坐标。
+
+未映射 joystick 同样进入 Action、Processor 和重绑定流程，按其原始序号读取按钮/轴。
+只有标准映射手柄的扳机被转换成 0..1，原始轴保持其原值。当前固定容量为
+512 个按钮、64 个轴；设备报告数量可从 GamepadState/DeviceDescriptor 查询。
+设备映射、布局或数量改变会更新 generation 并取消旧设备动作。
+
+## Runtime UI 手柄导航
+
+Play Session 使用 `GamepadUIInput`，每个映射手柄有独立的 InputUser，
+共享只读默认定义。方向键/左摇杆导航、肩键前后切换、South 提交和 East 取消，
+均通过普通 Action/Binding/Repeat 求值。被 UI 接管的手柄只屏蔽与其配对的 Gameplay 用户。
+禁用、失焦、暂停和 Stop 取消当前输入；恢复遵守中立策略。
+
+`RuntimePlaySession::GetUIInput()` 可访问 UI 输入，其 `GetUser(device)` 返回该手柄的
+用户，支持通用 Profile/重绑定；也可用 `SetDefinition` 提供自定义动作映射。
+这些状态不进入共享资源或其他玩家的用户。
+
+## 文本、组合态与候选位置
+
+字符提交、preedit 和 surrounding-text edit 由 TextInputService 独立提供。
+Windows 保留 IMM32 组合态观察与唯一字符入口；Cocoa、XIM 和 Wayland text-input-v3
+经 GLFW 适配报告组合文字与光标。候选矩形可按窗口、owner 和 widget token 设置，
+切换输入目标会取消旧组合态，避免提交到其他输入框。
+`GetTextInputCapabilities(window)` 区分字符、组合态和候选定位；XIM/Wayland 的结果取决于
+当前输入法/合成器实际提供的协议。普通 ImGui 控件继续接收原平台后端事件。
+事件泵封口后的文本/编辑事件保留到下一帧，组合变化会唤醒输入帧。
+`GetOperations()` 保留同帧各批字符提交与 UTF-8 字节删除的先后次序，Runtime UI
+按宿主 Sequence 与物理控制交错处理；不能先处理全部方向键或合并全部提交，
+否则会改变插入位置、焦点目标和删除结果。
+Runtime UI 在适配边界使用既有 UI 键码，文本框光标与退格/删除按完整 UTF-8 字符处理。
+
+## 录制文件与回放
+
+Input Editor 的 Recording 页可选择 Editor、Gameplay 或 Runtime UI，开始/停止录制，
+保存/加载 `.inputreplay` 并回放动作快照。开始在下一次安全输入更新建立新输入 epoch；
+已经按住的控制需要释放后再激活。域销毁会自动结束录制，仍可保存已完成的记录。
+
+`InputRecorder` 捕获拓扑、物理事件、定义/Profile、Context、配对、路由屏蔽、
+重绑定挂起、计时更新、固定步和帧边界。达到上限会明确标记失败；录制失败不丢弃实时输入。
+默认上限 1,000,000 条记录，文件上限 128 MiB，格式带版本并包含定义和合法覆盖。
+为兼容仓库 JSON 数值表示，64 位身份和序号保存为精确十进制字符串。
+sessionDevice 只存在于日志；普通 `.inputactions`/`.inputprofile` 不持久化运行时设备句柄。
+
+`Core::Inputs::SaveInputReplay/LoadInputReplay` 提供原子保存与事务读取，
+`VisitInputReplay` 支持逐批消费，避免保留所有帧的快照。
+回放在隔离的生产求值器中运行，展示 Dynamic/Fixed 结果，不执行编辑器命令或游戏行为。
+它是输入诊断日志，不作为需要 Cook 的游戏资产。
+
+新增公开结构字段需要重建 Input、Platform 及相关消费者，不应混用旧 DLL。
+
+## 历史全量回归状态
+
+2026-10-30 的 Windows Debug 全量执行及修复记录保存在本地验收资料中（不随仓库发布）。
 输入五个专项目标 199/199 成功；全部 56 组 CTest 原始 49 通过、7 失败，
 其中 3 个目标已修复并正式复验通过，4 个仍开放。
-聚合库存和并行新增共 5,102 项均有执行记录，但全局 JobSystem 状态污染导致的
-聚合卡住尚未关闭；隔离补跑不代表完整验收通过。
+聚合库存和并行新增共 5,102 项均有执行记录，但当次存在全局 JobSystem 状态污染导致的
+聚合卡住；隔离补跑不代表完整验收通过。本轮没有重判其他对话负责的后续修复状态。
 可见编辑器、真实输入设备及 macOS/Linux 验收仍单独记录。

@@ -3,9 +3,9 @@
 #include "Assets/PhysicsMaterial.h"
 #include <algorithm>
 
-namespace NLS::Engine::Components::Physics3DDetail
+namespace NLS::Engine
 {
-bool BuildShapeResource(const Assets::PhysicsShapeData& data,const Frame& frame,const Frame& root,
+bool BuildShapeResource(const PhysicsShapeData& data,const PhysicsFrame3D& frame,const PhysicsFrame3D& root,
     Maths::Vector3 center,const Physics::ShapeSettings& defaults,bool moving,ShapeBuild& output,std::string& error)
 {
     ShapeBuild result; result.shapes.reserve(data.parts.size()); const auto inverse=Maths::Quaternion::Inverse(root.rotation);
@@ -19,7 +19,7 @@ bool BuildShapeResource(const Assets::PhysicsShapeData& data,const Frame& frame,
         auto z=transform(part.rotation*Maths::Vector3{0,0,1})*part.scale.z;
         const Maths::Vector3 scale{x.Length(),y.Length(),z.Length()};
         const auto position=frame.position+transform(center+part.position);
-        if(!Finite(scale) || !Finite(position) || scale.x<1e-6f || scale.y<1e-6f || scale.z<1e-6f)
+        if(!PhysicsFinite3D(scale) || !PhysicsFinite3D(position) || scale.x<1e-6f || scale.y<1e-6f || scale.z<1e-6f)
             return fail("nonfinite or degenerate transformed geometry.");
         x/=scale.x; y/=scale.y; z/=scale.z;
         if(std::abs(dot(x,y))>1e-4f || std::abs(dot(x,z))>1e-4f || std::abs(dot(y,z))>1e-4f)
@@ -48,7 +48,7 @@ bool BuildShapeResource(const Assets::PhysicsShapeData& data,const Frame& frame,
         case Physics::CollisionGeometryType3D::CookedMesh:
         {
             if(reflected) return fail("mesh reflection must be baked into the collision asset's bakeScale.");
-            auto mesh=Assets::LoadCollisionMeshAsset(part.collisionMesh,error); if(!mesh) return fail(error);
+            auto mesh=LoadCollisionMeshAsset(part.collisionMesh,error); if(!mesh) return fail(error);
             geometry.cookedMesh=mesh->Capture(); geometry.meshScale=scale;
             if(!geometry.cookedMesh) return fail("collision mesh is unresolved.");
             if(geometry.cookedMesh->GetKind()!=Physics::CollisionMeshKind::Convex && (moving || settings.trigger))
@@ -59,7 +59,7 @@ bool BuildShapeResource(const Assets::PhysicsShapeData& data,const Frame& frame,
         }
         if(part.material.IsAsset())
         {
-            auto material=Assets::LoadPhysicsMaterial(part.material,error); if(!material) return fail(error);
+            auto material=LoadPhysicsMaterial(part.material,error); if(!material) return fail(error);
             const auto snapshot=material->Capture(); if(!snapshot) return fail("material is unresolved.");
             settings.staticFriction=snapshot->staticFriction; settings.dynamicFriction=snapshot->dynamicFriction;
             settings.restitution=snapshot->restitution; settings.frictionCombine=snapshot->frictionCombine;

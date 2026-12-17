@@ -4,7 +4,7 @@
 
 #include "Rendering/RHI/Core/RHIResource.h"
 
-namespace NLS::Render::Buffers
+namespace NLS::Render
 {
 /**
  * Backend-neutral shader-storage buffer wrapper over the formal RHI surface.
@@ -22,8 +22,8 @@ public:
      */
     ~ShaderStorageBuffer();
 
-    const std::shared_ptr<RHI::RHIBuffer>& GetBufferHandle() const { return m_explicitBuffer; }
-    const std::shared_ptr<RHI::RHIBuffer>& GetExplicitRHIBufferHandle() const { return GetBufferHandle(); }
+    const std::shared_ptr<RHIBuffer>& GetBufferHandle() const { return m_explicitBuffer; }
+    const std::shared_ptr<RHIBuffer>& GetExplicitRHIBufferHandle() const { return GetBufferHandle(); }
 
     /**
      * Send the block data
@@ -32,9 +32,9 @@ public:
     void SendBlocks(T* p_data, size_t p_size);
 
 private:
-    std::shared_ptr<RHI::RHIBuffer> m_explicitBuffer;
+    std::shared_ptr<RHIBuffer> m_explicitBuffer;
     size_t m_currentSize = 0;
 };
-} // namespace NLS::Render::Buffers
+} // namespace NLS::Render
 
 #include "Rendering/Buffers/ShaderStorageBuffer.inl"

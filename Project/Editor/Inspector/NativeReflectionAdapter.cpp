@@ -1,4 +1,5 @@
 #include "Inspector/NativeReflectionAdapter.h"
+#include "Inspector/EditorObjectResolver.h"
 
 #include <algorithm>
 #include <cctype>
@@ -15,7 +16,7 @@
 #include "Inspector/PrefabInspectorSupport.h"
 #include "Inspector/ScriptSerializedAdapter.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 namespace
 {
@@ -31,13 +32,16 @@ uint64_t HashString(const std::string& value)
 
 bool HaveMatchingType(const meta::Type& left, const meta::Type& right)
 {
+    // A module reload gives the same type a new id, so the stable key is the
+    // fallback identity. The array flag still has to match, or "int" would
+    // compare equal to "Array<int>".
     return left.IsValid() && right.IsValid() &&
-        (left == right || left.GetName() == right.GetName());
+        (left == right || (left.GetKey() == right.GetKey() && left.IsArray() == right.IsArray()));
 }
 
-std::vector<Engine::Components::Component*> GetComponentsInOrder(Engine::GameObject& gameObject)
+std::vector<Engine::Component*> GetComponentsInOrder(Engine::GameObject& gameObject)
 {
-    std::vector<Engine::Components::Component*> components;
+    std::vector<Engine::Component*> components;
     components.reserve(gameObject.GetComponents().size());
     for (const auto& component : gameObject.GetComponents())
     {
@@ -48,7 +52,7 @@ std::vector<Engine::Components::Component*> GetComponentsInOrder(Engine::GameObj
 }
 
 size_t GetComponentTypeOccurrence(
-    const std::vector<Engine::Components::Component*>& components,
+    const std::vector<Engine::Component*>& components,
     const size_t index)
 {
     if (index >= components.size() || components[index] == nullptr)
@@ -64,7 +68,7 @@ size_t GetComponentTypeOccurrence(
     return occurrence;
 }
 
-Engine::Components::Component* FindComponentByTypeOccurrence(
+Engine::Component* FindComponentByTypeOccurrence(
     Engine::GameObject& gameObject,
     const meta::Type& type,
     const size_t occurrence)
@@ -79,6 +83,24 @@ Engine::Components::Component* FindComponentByTypeOccurrence(
         ++matchedOccurrence;
     }
     return nullptr;
+}
+
+std::string FormatComponentDisplayName(const std::string_view typeName)
+{
+    constexpr std::string_view suffix = "Component";
+    const auto separator = typeName.rfind("::");
+    const auto leafStart = separator == std::string_view::npos ? 0u : separator + 2u;
+    const auto leaf = typeName.substr(leafStart);
+    if (leaf.size() <= suffix.size() || !leaf.ends_with(suffix))
+        return FormatInspectorDisplayName(typeName);
+
+    auto trimmedLength = typeName.size() - suffix.size();
+    while (trimmedLength > leafStart &&
+        std::isspace(static_cast<unsigned char>(typeName[trimmedLength - 1u])) != 0)
+    {
+        --trimmedLength;
+    }
+    return FormatInspectorDisplayName(typeName.substr(0u, trimmedLength));
 }
 } // namespace
 
@@ -171,6 +193,27 @@ InspectorPresentation NativeReflectionAdapter::BuildPresentation(
         gameObjectNode.structuralVersion = presentation.structureVersion;
         SetPropertyNodeTargets(gameObjectNode, targets.targets);
 
+        const auto addHeaderProperty = [&](const std::string_view name, const std::string_view label,
+                                           const InspectorPropertyKind kind, const meta::Type& valueType)
+        {
+            PropertyNode property;
+            property.path = PropertyPath("GameObject").Field(name);
+            property.fieldName = std::string(name);
+            property.displayName = std::string(label);
+            property.kind = kind;
+            property.valueType = valueType;
+            property.ownerTypeName = NLS_TYPEOF(Engine::GameObject).GetName();
+            property.target = primary;
+            SetPropertyNodeTargets(property, targets.targets);
+            presentation.auxiliary.push_back(std::move(property));
+        };
+        addHeaderProperty("active", "Active", InspectorPropertyKind::Boolean, NLS_TYPEOF(bool));
+        addHeaderProperty("name", "Name", InspectorPropertyKind::String, NLS_TYPEOF(std::string));
+        addHeaderProperty("iconId", "Icon", InspectorPropertyKind::String, NLS_TYPEOF(std::string));
+        addHeaderProperty("tag", "Tag", InspectorPropertyKind::String, NLS_TYPEOF(std::string));
+        addHeaderProperty("layer", "Layer", InspectorPropertyKind::SignedInteger32, NLS_TYPEOF(int32_t));
+        addHeaderProperty("staticEditorFlags", "Static", InspectorPropertyKind::SignedInteger32, NLS_TYPEOF(int32_t));
+
         std::vector<Engine::GameObject*> selectedObjects;
         selectedObjects.reserve(targets.targets.size());
         for (const auto& handle : targets.targets)
@@ -193,7 +236,7 @@ InspectorPresentation NativeReflectionAdapter::BuildPresentation(
                 .Field("Components")
                 .Field(primaryComponent->GetType().GetName())
                 .Index(componentOccurrence);
-            const bool isTransform = primaryComponent->GetType() == NLS_TYPEOF(Engine::Components::TransformComponent);
+            const bool isTransform = primaryComponent->GetType() == NLS_TYPEOF(Engine::TransformComponent);
             std::vector<InspectorTargetHandle> componentTargets;
             componentTargets.reserve(selectedObjects.size());
             for (auto* selected : selectedObjects)
@@ -218,7 +261,7 @@ InspectorPresentation NativeReflectionAdapter::BuildPresentation(
             PropertyNode componentNode;
             componentNode.path = componentPath;
             componentNode.fieldName = primaryComponent->GetType().GetName();
-            componentNode.displayName = FormatInspectorDisplayName(componentNode.fieldName);
+            componentNode.displayName = FormatComponentDisplayName(componentNode.fieldName);
             componentNode.kind = InspectorPropertyKind::Struct;
             componentNode.valueType = primaryComponent->GetType();
             componentNode.target = componentTargets.front();
@@ -229,6 +272,31 @@ InspectorPresentation NativeReflectionAdapter::BuildPresentation(
             if (const auto* scriptComponent = dynamic_cast<const NLS::Scripting::ScriptComponent*>(primaryComponent))
                 componentNode.displayName = ScriptSerializedAdapter::GetComponentDisplayName(*scriptComponent);
             gameObjectNode.children.push_back(std::move(componentNode));
+        }
+
+        // Removed Component overrides have no live object; the Inspector renders them as a
+        // non-expandable titlebar with a Revert action instead of a property body.
+        const auto removedComponents = GetRemovedPrefabComponents(targets);
+        size_t removedOccurrence = 0u;
+        for (const auto& removed : removedComponents)
+        {
+            PropertyNode removedNode;
+            removedNode.path = gameObjectNode.path
+                .Field("Components")
+                .Field(removed.typeName)
+                .Field("removed")
+                .Index(removedOccurrence++);
+            removedNode.fieldName = removed.typeName;
+            removedNode.displayName = removed.displayName;
+            removedNode.kind = InspectorPropertyKind::Struct;
+            removedNode.valueType = meta::Type::GetFromName(removed.typeName);
+            removedNode.target = primary;
+            removedNode.isComponent = true;
+            removedNode.isRemovedComponent = true;
+            removedNode.prefabSourceObjectId = removed.sourceObjectId;
+            removedNode.structuralVersion = presentation.structureVersion;
+            SetPropertyNodeTargets(removedNode, {primary});
+            gameObjectNode.children.push_back(std::move(removedNode));
         }
 
         presentation.roots.push_back(std::move(gameObjectNode));
@@ -242,6 +310,12 @@ InspectorPresentation NativeReflectionAdapter::BuildPresentation(
     root.valueType = object->GetType();
     root.target = primary;
     root.structuralVersion = presentation.structureVersion;
+    if (const auto* component = dynamic_cast<const Engine::Component*>(object))
+    {
+        root.isComponent = true;
+        root.isTransform = dynamic_cast<const Engine::TransformComponent*>(component) != nullptr;
+        root.displayName = FormatComponentDisplayName(object->GetType().GetName());
+    }
     SetPropertyNodeTargets(root, targets.targets);
     if (const auto* scriptComponent = dynamic_cast<const NLS::Scripting::ScriptComponent*>(object))
         root.displayName = ScriptSerializedAdapter::GetComponentDisplayName(*scriptComponent);
@@ -254,24 +328,9 @@ Object* NativeReflectionAdapter::ResolveObject(const InspectorTargetHandle& hand
     if (!handle.IsObjectTarget())
         return nullptr;
 
-    if (handle.objectIdentifier.IsValid())
-    {
-        InstanceID resolvedInstanceId = InstanceID_None;
-        if (!Engine::Serialize::PersistentManager::Instance().TryGetInstanceID(
-                handle.objectIdentifier,
-                resolvedInstanceId))
-        {
-            return nullptr;
-        }
-        return Object::IDToPointer(resolvedInstanceId);
-    }
-
-    // Runtime-only selections may not have a persistent identifier yet. They
-    // remain resolvable for the current editor session; history upgrades normal
-    // selections through FromObject before retaining them.
-    if (handle.instanceId == InstanceID_None)
-        return nullptr;
-    return Object::IDToPointer(handle.instanceId);
+    // Single shared resolver: persistent identifier first, draw-frame cache as
+    // the fallback for transient selections that have no identifier yet.
+    return EditorObjectResolver::Resolve(handle, ObjectResolutionMode::IdentifierThenCache);
 }
 
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

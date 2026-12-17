@@ -6,9 +6,9 @@
 #include "Project/Editor/Properties/CurveValue.generated.h"
 #endif
 
-namespace NLS::UI::Controls { struct CurveData; }
+namespace NLS::UI { struct CurveData; }
 
-namespace NLS::Editor::Properties
+namespace NLS::Editor
 {
 // Editor adapter for multi-channel domain curves. Assets retain their original
 // curve format; this value only crosses the shared property editing boundary.
@@ -31,6 +31,6 @@ STRUCT(CurveValue)
     PROPERTY()
     uint32_t channels = 1;
 };
-UI::Controls::CurveData ToControlCurve(const CurveValue& value);
-CurveValue FromControlCurve(const UI::Controls::CurveData& data);
-} // namespace NLS::Editor::Properties
+UI::CurveData ToControlCurve(const CurveValue& value);
+CurveValue FromControlCurve(const UI::CurveData& data);
+} // namespace NLS::Editor

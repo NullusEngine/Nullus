@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <string>
 
-namespace NLS::Engine::SceneSystem
+namespace NLS::Engine
 {
 // Authoring data only. Fixed-step scheduling belongs to RuntimePlaySession.
 struct ScenePhysicsSettings

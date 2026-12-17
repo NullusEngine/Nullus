@@ -12,9 +12,9 @@
 #include <Object/Object.h>
 #include <Reflection/Type.h>
 #include <Reflection/Variant.h>
-#include <Serialize/PPtr.h>
+#include <Serialize/ObjectRef.h>
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 enum class InspectorTargetKind : uint8_t
 {
@@ -37,7 +37,7 @@ struct InspectorTargetHandle
     InspectorTargetKind kind = InspectorTargetKind::None;
     // Commands retain ObjectIdentifier, not a runtime slot. instanceId remains
     // a draw-frame cache for legacy callers that have not yet captured one.
-    Engine::Serialize::ObjectIdentifier objectIdentifier;
+    Engine::ObjectIdentifier objectIdentifier;
     InstanceID instanceId = InstanceID_None;
     std::string assetId;
     std::string resourcePath;
@@ -159,13 +159,20 @@ enum class InspectorPropertyKind : uint8_t
     BoundsInt,
     BoundingSphere,
     LayerMask,
+    RenderingLayerMask,
+    Hash128,
+    Guid,
+    EntityId,
+    LoadableObjectId,
+    LoadableSceneId,
+    ManagedReference,
     Struct,
     Array,
     ObjectReference,
-    ScriptValue,
     AnimationCurve,
     Gradient,
-    Matrix
+    Matrix,
+    Character
 };
 
 enum class PropertyValueState : uint8_t
@@ -195,10 +202,20 @@ struct EditorPropertyMetadata
     std::optional<float> max;
     std::optional<float> step;
     bool multiline = false;
+    bool delayed = false;
     bool readOnly = false;
     bool hideInInspector = false;
     bool flags = false;
+    bool nonReorderable = false;
+    bool enumButtons = false;
+    bool enumIncludeObsolete = false;
+    std::vector<std::string> enumObsoleteNames;
     bool colorUsage = false;
+    bool colorShowAlpha = true;
+    bool colorHdr = false;
+    bool gradientUsage = false;
+    bool gradientHdr = false;
+    int32_t gradientColorSpace = 0;
     std::string referenceTypeConstraint;
     // Optional explicit PropertyDrawer key. This is the engine-style escape
     // hatch for a field whose storage type needs a domain-specific editor.
@@ -207,6 +224,9 @@ struct EditorPropertyMetadata
     std::optional<std::string> numericMinimum, numericMaximum;
     std::string visibleIf, enabledIf;
     std::string codeLanguage;
+    // Fields marked Advanced are folded into a collapsed section by the
+    // Inspector so the common importer surface stays short.
+    bool advanced = false;
     bool operator==(const EditorPropertyMetadata&) const = default;
 };
 
@@ -242,10 +262,24 @@ struct PropertyNode
     bool readOnly = false;
     bool isComponent = false;
     bool isTransform = false;
+    // A source component removed from a prefab instance. The row has no live object; it renders a
+    // non-expandable titlebar with a Revert action and carries the source object's guid.
+    bool isRemovedComponent = false;
+    std::string prefabSourceObjectId;
     bool isFixedBuffer = false;
     size_t fixedBufferSize = 0u;
     bool expandedByDefault = true;
     uint64_t structuralVersion = 0u;
+
+    // The field's value on a default-constructed instance of its declaring
+    // type. Resolved once while the projection is built, because producing it
+    // constructs an instance and the projection is rebuilt only when the
+    // structure changes. Invalid means the type could not be default
+    // constructed, and "Restore default" stays hidden for that row.
+    meta::Variant defaultValue;
+    // True when the current value differs from defaultValue (only resolved
+    // for ProjectSettings targets, where rows offer a visible field reset).
+    bool modifiedFromDefault = false;
 
     std::vector<PropertyNode> children;
     std::string ownerTypeName;
@@ -326,4 +360,4 @@ public:
 [[nodiscard]] bool IsIntegerPropertyKind(InspectorPropertyKind kind);
 [[nodiscard]] bool IsFloatingPointPropertyKind(InspectorPropertyKind kind);
 [[nodiscard]] bool IsNumericPropertyKind(InspectorPropertyKind kind);
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

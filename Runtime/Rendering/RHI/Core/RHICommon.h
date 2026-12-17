@@ -11,12 +11,12 @@
 #include "RenderDef.h"
 #include "Rendering/RHI/RHITypes.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     struct ShaderReflection;
 }
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     inline constexpr uint32_t kRHIMaxBindingSets = 4u;
     inline constexpr uint32_t kRHIMaxPushConstantBytes = 128u;

@@ -7,7 +7,7 @@
 #include <mutex>
 #include <unordered_map>
 
-namespace NLS::Engine::Audio
+namespace NLS::Engine
 {
 namespace { AudioDevice* activeDevice=nullptr; }
 std::shared_ptr<const AudioPcm> DecodeAudio(std::span<const uint8_t> bytes, std::string& error)

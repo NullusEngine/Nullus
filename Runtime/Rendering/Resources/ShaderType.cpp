@@ -11,13 +11,13 @@ namespace
 {
     constexpr uint32_t kForwardLightDataByteSize = 352u;
 
-    using NLS::Render::Resources::ShaderParameterGroupKind;
-    using NLS::Render::Resources::ShaderRootParameterMetadata;
-    using NLS::Render::Resources::ShaderParameterStruct;
-    using NLS::Render::Resources::ShaderParameterStructBuilder;
-    using NLS::Render::Resources::ShaderType;
-    using NLS::Render::Resources::ShaderTypeKind;
-    using NLS::Render::Resources::ShaderTypeRegistry;
+    using NLS::Render::ShaderParameterGroupKind;
+    using NLS::Render::ShaderRootParameterMetadata;
+    using NLS::Render::ShaderParameterStruct;
+    using NLS::Render::ShaderParameterStructBuilder;
+    using NLS::Render::ShaderType;
+    using NLS::Render::ShaderTypeKind;
+    using NLS::Render::ShaderTypeRegistry;
 
     std::string NormalizeShaderPath(std::string path)
     {
@@ -44,7 +44,7 @@ namespace
     {
         return ShaderParameterStructBuilder(std::move(debugName))
             .SetGroup(ShaderParameterGroupKind::Frame)
-            .AddUniformBuffer("FrameConstants", 0u, 144u, NLS::Render::RHI::ShaderStageMask::AllGraphics)
+            .AddUniformBuffer("FrameConstants", 0u, 144u, NLS::Render::ShaderStageMask::AllGraphics)
             .Build();
     }
 
@@ -52,17 +52,17 @@ namespace
     {
         return ShaderParameterStructBuilder(std::move(debugName))
             .SetGroup(ShaderParameterGroupKind::Object)
-            .AddStructuredBuffer("ObjectData", 0u, NLS::Render::RHI::ShaderStageMask::Vertex, 64u)
+            .AddStructuredBuffer("ObjectData", 0u, NLS::Render::ShaderStageMask::Vertex, 64u)
             .AddStructuredBuffer(
                 "InstanceObjectIndices",
                 1u,
-                NLS::Render::RHI::ShaderStageMask::Vertex,
+                NLS::Render::ShaderStageMask::Vertex,
                 static_cast<uint32_t>(sizeof(uint32_t)))
             .AddUniformBuffer(
                 "ObjectIndexConstants",
                 1u,
-                sizeof(NLS::Render::Data::ObjectDrawConstants),
-                NLS::Render::RHI::ShaderStageMask::Vertex | NLS::Render::RHI::ShaderStageMask::Fragment)
+                sizeof(NLS::Render::ObjectDrawConstants),
+                NLS::Render::ShaderStageMask::Vertex | NLS::Render::ShaderStageMask::Fragment)
             .Build();
     }
 
@@ -77,10 +77,10 @@ namespace
     {
         return ShaderParameterStructBuilder(std::move(debugName))
             .SetGroup(ShaderParameterGroupKind::Pass)
-            .AddUniformBuffer("ForwardLightData", 0u, kForwardLightDataByteSize, NLS::Render::RHI::ShaderStageMask::Fragment)
-            .AddStructuredBuffer("u_ForwardLocalLightBuffer", 0u, NLS::Render::RHI::ShaderStageMask::Fragment)
-            .AddStructuredBuffer("u_NumCulledLightsGrid", 1u, NLS::Render::RHI::ShaderStageMask::Fragment)
-            .AddStructuredBuffer("u_CulledLightDataGrid", 2u, NLS::Render::RHI::ShaderStageMask::Fragment)
+            .AddUniformBuffer("ForwardLightData", 0u, kForwardLightDataByteSize, NLS::Render::ShaderStageMask::Fragment)
+            .AddStructuredBuffer("u_ForwardLocalLightBuffer", 0u, NLS::Render::ShaderStageMask::Fragment)
+            .AddStructuredBuffer("u_NumCulledLightsGrid", 1u, NLS::Render::ShaderStageMask::Fragment)
+            .AddStructuredBuffer("u_CulledLightDataGrid", 2u, NLS::Render::ShaderStageMask::Fragment)
             .Build();
     }
 
@@ -98,13 +98,13 @@ namespace
             BuildFrameParameters("StandardFrameParameters"),
             ShaderParameterStructBuilder("StandardMaterialParameters")
                 .SetGroup(ShaderParameterGroupKind::Material)
-                .AddUniformBuffer("MaterialConstants", 0u, 64u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_DiffuseMap", 0u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_SpecularMap", 1u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_NormalMap", 2u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_HeightMap", 3u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_MaskMap", 4u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddSampler("u_LinearWrapSampler", 0u, NLS::Render::RHI::ShaderStageMask::Fragment)
+                .AddUniformBuffer("MaterialConstants", 0u, 64u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_DiffuseMap", 0u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_SpecularMap", 1u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_NormalMap", 2u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_HeightMap", 3u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_MaskMap", 4u, NLS::Render::ShaderStageMask::Fragment)
+                .AddSampler("u_LinearWrapSampler", 0u, NLS::Render::ShaderStageMask::Fragment)
                 .Build(),
             BuildObjectParameters("StandardObjectParameters"),
             BuildLightGridGraphicsPassParameters("StandardPassParameters")
@@ -117,9 +117,9 @@ namespace
             BuildFrameParameters("LambertFrameParameters"),
             ShaderParameterStructBuilder("LambertMaterialParameters")
                 .SetGroup(ShaderParameterGroupKind::Material)
-                .AddUniformBuffer("MaterialConstants", 0u, 32u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_DiffuseMap", 0u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddSampler("u_LinearWrapSampler", 0u, NLS::Render::RHI::ShaderStageMask::Fragment)
+                .AddUniformBuffer("MaterialConstants", 0u, 32u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_DiffuseMap", 0u, NLS::Render::ShaderStageMask::Fragment)
+                .AddSampler("u_LinearWrapSampler", 0u, NLS::Render::ShaderStageMask::Fragment)
                 .Build(),
             BuildObjectParameters("LambertObjectParameters"),
             BuildLightGridGraphicsPassParameters("LambertPassParameters")
@@ -132,16 +132,16 @@ namespace
             BuildFrameParameters("StandardPBRFrameParameters"),
             ShaderParameterStructBuilder("StandardPBRMaterialParameters")
                 .SetGroup(ShaderParameterGroupKind::Material)
-                .AddUniformBuffer("MaterialConstants", 0u, 64u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_AlbedoMap", 0u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_MetallicMap", 1u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_RoughnessMap", 2u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_AmbientOcclusionMap", 3u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_NormalMap", 4u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_OpacityMap", 5u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_EmissiveMap", 6u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_SpecularMap", 7u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddSampler("u_LinearWrapSampler", 0u, NLS::Render::RHI::ShaderStageMask::Fragment)
+                .AddUniformBuffer("MaterialConstants", 0u, 64u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_AlbedoMap", 0u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_MetallicMap", 1u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_RoughnessMap", 2u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_AmbientOcclusionMap", 3u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_NormalMap", 4u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_OpacityMap", 5u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_EmissiveMap", 6u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_SpecularMap", 7u, NLS::Render::ShaderStageMask::Fragment)
+                .AddSampler("u_LinearWrapSampler", 0u, NLS::Render::ShaderStageMask::Fragment)
                 .Build(),
             BuildObjectParameters("StandardPBRObjectParameters"),
             BuildLightGridGraphicsPassParameters("StandardPBRPassParameters")
@@ -158,13 +158,13 @@ namespace
             BuildFrameParameters("DeferredLightingFrameParameters"),
             ShaderParameterStructBuilder("DeferredLightingMaterialParameters")
                 .SetGroup(ShaderParameterGroupKind::Material)
-                .AddUniformBuffer("MaterialConstants", 0u, 96u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_GBufferAlbedo", 0u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_GBufferNormal", 1u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_GBufferMaterial", 2u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_GBufferDepth", 3u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_SkyboxCube", 4u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddSampler("u_LinearWrapSampler", 0u, NLS::Render::RHI::ShaderStageMask::Fragment)
+                .AddUniformBuffer("MaterialConstants", 0u, 96u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_GBufferAlbedo", 0u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_GBufferNormal", 1u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_GBufferMaterial", 2u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_GBufferDepth", 3u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_SkyboxCube", 4u, NLS::Render::ShaderStageMask::Fragment)
+                .AddSampler("u_LinearWrapSampler", 0u, NLS::Render::ShaderStageMask::Fragment)
                 .Build(),
             // The fullscreen draw still receives the renderer's ordinary object
             // binding set.  It is a 64-byte UBO (not the indexed mesh ObjectData
@@ -176,7 +176,7 @@ namespace
                     "ObjectConstants",
                     0u,
                     sizeof(NLS::Maths::Matrix4),
-                    NLS::Render::RHI::ShaderStageMask::AllGraphics)
+                    NLS::Render::ShaderStageMask::AllGraphics)
                 .Build(),
             BuildLightGridGraphicsPassParameters("DeferredLightingPassParameters")
         });
@@ -188,62 +188,30 @@ namespace
             BuildFrameParameters("DeferredGBufferFrameParameters"),
             ShaderParameterStructBuilder("DeferredGBufferMaterialParameters")
                 .SetGroup(ShaderParameterGroupKind::Material)
-                .AddUniformBuffer("MaterialConstants", 0u, 64u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_AlbedoMap", 0u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_MetallicMap", 1u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_RoughnessMap", 2u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_AmbientOcclusionMap", 3u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_NormalMap", 4u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_OpacityMap", 5u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_EmissiveMap", 6u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddTexture("u_SpecularMap", 7u, NLS::Render::RHI::ShaderStageMask::Fragment)
-                .AddSampler("u_LinearWrapSampler", 0u, NLS::Render::RHI::ShaderStageMask::Fragment)
+                .AddUniformBuffer("MaterialConstants", 0u, 64u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_AlbedoMap", 0u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_MetallicMap", 1u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_RoughnessMap", 2u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_AmbientOcclusionMap", 3u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_NormalMap", 4u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_OpacityMap", 5u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_EmissiveMap", 6u, NLS::Render::ShaderStageMask::Fragment)
+                .AddTexture("u_SpecularMap", 7u, NLS::Render::ShaderStageMask::Fragment)
+                .AddSampler("u_LinearWrapSampler", 0u, NLS::Render::ShaderStageMask::Fragment)
                 .Build(),
             BuildObjectParameters("DeferredGBufferObjectParameters")
         });
     }
 
-    ShaderRootParameterMetadata BuildLightGridResetParameters()
+    ShaderRootParameterMetadata BuildLightGridBuildParameters()
     {
-        return MakeRootMetadata("LightGridResetCSRootParameters", {
-            ShaderParameterStructBuilder("LightGridResetParameters")
+        return MakeRootMetadata("LightGridBuildCSRootParameters", {
+            ShaderParameterStructBuilder("LightGridBuildParameters")
                 .SetGroup(ShaderParameterGroupKind::Pass)
-                .AddUniformBuffer("Forward", 0u, 64u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .AddStorageBuffer("u_LightGridStartOffsetGrid", 1u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .AddStorageBuffer("u_LightGridCulledLightLinks", 2u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .AddStorageBuffer("u_LightGridLinkCounter", 3u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .AddStorageBuffer("u_LightGridCompactCounter", 4u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .AddStorageBuffer("u_NumCulledLightsGrid", 5u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .AddStorageBuffer("u_CulledLightDataGrid", 6u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .Build()
-        });
-    }
-
-    ShaderRootParameterMetadata BuildLightGridInjectionParameters()
-    {
-        return MakeRootMetadata("LightGridInjectionCSRootParameters", {
-            ShaderParameterStructBuilder("LightGridInjectionParameters")
-                .SetGroup(ShaderParameterGroupKind::Pass)
-                .AddUniformBuffer("Forward", 0u, 64u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .AddStructuredBuffer("u_ForwardLocalLightBuffer", 0u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .AddStorageBuffer("u_LightGridStartOffsetGrid", 1u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .AddStorageBuffer("u_LightGridCulledLightLinks", 2u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .AddStorageBuffer("u_LightGridLinkCounter", 3u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .Build()
-        });
-    }
-
-    ShaderRootParameterMetadata BuildLightGridCompactParameters()
-    {
-        return MakeRootMetadata("LightGridCompactCSRootParameters", {
-            ShaderParameterStructBuilder("LightGridCompactParameters")
-                .SetGroup(ShaderParameterGroupKind::Pass)
-                .AddUniformBuffer("Forward", 0u, 64u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .AddStructuredBuffer("u_LightGridStartOffsetGrid", 1u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .AddStructuredBuffer("u_LightGridCulledLightLinks", 2u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .AddStorageBuffer("u_LightGridCompactCounter", 3u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .AddStorageBuffer("u_NumCulledLightsGrid", 4u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .AddStorageBuffer("u_CulledLightDataGrid", 5u, NLS::Render::RHI::ShaderStageMask::Compute)
+                .AddUniformBuffer("Forward", 0u, 2400u, NLS::Render::ShaderStageMask::Compute)
+                .AddStructuredBuffer("u_ForwardLocalLightBuffer", 0u, NLS::Render::ShaderStageMask::Compute)
+                .AddStorageBuffer("u_NumCulledLightsGrid", 1u, NLS::Render::ShaderStageMask::Compute)
+                .AddStorageBuffer("u_CulledLightDataGrid", 2u, NLS::Render::ShaderStageMask::Compute)
                 .Build()
         });
     }
@@ -253,8 +221,8 @@ namespace
         return MakeRootMetadata("HZBBuildCSRootParameters", {
             ShaderParameterStructBuilder("HZBBuildParameters")
                 .SetGroup(ShaderParameterGroupKind::Pass)
-                .AddTexture("u_HZBPreviousMip", 0u, NLS::Render::RHI::ShaderStageMask::Compute)
-                .AddRWTexture("u_HZBOutputMip", 1u, NLS::Render::RHI::ShaderStageMask::Compute)
+                .AddTexture("u_HZBPreviousMip", 0u, NLS::Render::ShaderStageMask::Compute)
+                .AddRWTexture("u_HZBOutputMip", 1u, NLS::Render::ShaderStageMask::Compute)
                 .Build()
         });
     }
@@ -264,14 +232,14 @@ namespace
         return MakeRootMetadata("HZBOcclusionCSRootParameters", {
 			ShaderParameterStructBuilder("HZBOcclusionParameters")
 				.SetGroup(ShaderParameterGroupKind::Pass)
-				.AddTexture("u_HZB", 0u, NLS::Render::RHI::ShaderStageMask::Compute)
-				.AddUniformBuffer("HZBOcclusionConstants", 1u, 16u, NLS::Render::RHI::ShaderStageMask::Compute)
+				.AddTexture("u_HZB", 0u, NLS::Render::ShaderStageMask::Compute)
+				.AddUniformBuffer("HZBOcclusionConstants", 1u, 16u, NLS::Render::ShaderStageMask::Compute)
 				.AddStructuredBuffer(
 					"u_OcclusionPrimitiveInputs",
 					2u,
-                    NLS::Render::RHI::ShaderStageMask::Compute,
-                    static_cast<uint32_t>(NLS::Render::Data::kSceneOcclusionPrimitivePacketStride))
-                .AddStorageBuffer("u_OcclusionPrimitiveResults", 3u, NLS::Render::RHI::ShaderStageMask::Compute)
+                    NLS::Render::ShaderStageMask::Compute,
+                    static_cast<uint32_t>(NLS::Render::kSceneOcclusionPrimitivePacketStride))
+                .AddStorageBuffer("u_OcclusionPrimitiveResults", 3u, NLS::Render::ShaderStageMask::Compute)
                 .Build()
         });
     }
@@ -283,7 +251,7 @@ namespace
             "StandardVS",
             "App/Assets/Engine/Shaders/Standard.hlsl",
             "VSMain",
-            NLS::Render::ShaderCompiler::ShaderStage::Vertex,
+            NLS::Render::ShaderCompilationStage::Vertex,
             ShaderTypeKind::Material,
             BuildStandardParameters("StandardVSRootParameters")
         });
@@ -291,7 +259,7 @@ namespace
             "StandardPS",
             "App/Assets/Engine/Shaders/Standard.hlsl",
             "PSMain",
-            NLS::Render::ShaderCompiler::ShaderStage::Pixel,
+            NLS::Render::ShaderCompilationStage::Pixel,
             ShaderTypeKind::Material,
             BuildStandardParameters("StandardPSRootParameters")
         });
@@ -299,7 +267,7 @@ namespace
             "LambertVS",
             "App/Assets/Engine/Shaders/Lambert.hlsl",
             "VSMain",
-            NLS::Render::ShaderCompiler::ShaderStage::Vertex,
+            NLS::Render::ShaderCompilationStage::Vertex,
             ShaderTypeKind::Material,
             BuildLambertParameters("LambertVSRootParameters")
         });
@@ -307,7 +275,7 @@ namespace
             "LambertPS",
             "App/Assets/Engine/Shaders/Lambert.hlsl",
             "PSMain",
-            NLS::Render::ShaderCompiler::ShaderStage::Pixel,
+            NLS::Render::ShaderCompilationStage::Pixel,
             ShaderTypeKind::Material,
             BuildLambertParameters("LambertPSRootParameters")
         });
@@ -315,7 +283,7 @@ namespace
             "StandardPBRVS",
             "App/Assets/Engine/Shaders/StandardPBR.hlsl",
             "VSMain",
-            NLS::Render::ShaderCompiler::ShaderStage::Vertex,
+            NLS::Render::ShaderCompilationStage::Vertex,
             ShaderTypeKind::Material,
             BuildStandardPBRParameters("StandardPBRVSRootParameters")
         });
@@ -323,7 +291,7 @@ namespace
             "StandardPBRPS",
             "App/Assets/Engine/Shaders/StandardPBR.hlsl",
             "PSMain",
-            NLS::Render::ShaderCompiler::ShaderStage::Pixel,
+            NLS::Render::ShaderCompilationStage::Pixel,
             ShaderTypeKind::Material,
             BuildStandardPBRParameters("StandardPBRPSRootParameters")
         });
@@ -331,7 +299,7 @@ namespace
             "DeferredGBufferVS",
             "App/Assets/Engine/Shaders/DeferredGBuffer.hlsl",
             "VSMain",
-            NLS::Render::ShaderCompiler::ShaderStage::Vertex,
+            NLS::Render::ShaderCompilationStage::Vertex,
             ShaderTypeKind::Material,
             BuildDeferredGBufferParameters("DeferredGBufferVSRootParameters")
         });
@@ -339,7 +307,7 @@ namespace
             "DeferredGBufferPS",
             "App/Assets/Engine/Shaders/DeferredGBuffer.hlsl",
             "PSMain",
-            NLS::Render::ShaderCompiler::ShaderStage::Pixel,
+            NLS::Render::ShaderCompilationStage::Pixel,
             ShaderTypeKind::Material,
             BuildDeferredGBufferParameters("DeferredGBufferPSRootParameters")
         });
@@ -347,39 +315,23 @@ namespace
             "DeferredLightingPS",
             "App/Assets/Engine/Shaders/DeferredLighting.hlsl",
             "PSMain",
-            NLS::Render::ShaderCompiler::ShaderStage::Pixel,
+            NLS::Render::ShaderCompilationStage::Pixel,
             ShaderTypeKind::Global,
             BuildDeferredLightingParameters("DeferredLightingPSRootParameters")
         });
         registry.Register({
-            "LightGridResetCS",
-            "App/Assets/Engine/Shaders/LightGridReset.hlsl",
+            "LightGridBuildCS",
+            "App/Assets/Engine/Shaders/LightGridBuild.hlsl",
             "CSMain",
-            NLS::Render::ShaderCompiler::ShaderStage::Compute,
+            NLS::Render::ShaderCompilationStage::Compute,
             ShaderTypeKind::Global,
-            BuildLightGridResetParameters()
-        });
-        registry.Register({
-            "LightGridInjectionCS",
-            "App/Assets/Engine/Shaders/LightGridInjection.hlsl",
-            "CSMain",
-            NLS::Render::ShaderCompiler::ShaderStage::Compute,
-            ShaderTypeKind::Global,
-            BuildLightGridInjectionParameters()
-        });
-        registry.Register({
-            "LightGridCompactCS",
-            "App/Assets/Engine/Shaders/LightGridCompact.hlsl",
-            "CSMain",
-            NLS::Render::ShaderCompiler::ShaderStage::Compute,
-            ShaderTypeKind::Global,
-            BuildLightGridCompactParameters()
+            BuildLightGridBuildParameters()
         });
         registry.Register({
             "HZBBuildCS",
             "App/Assets/Engine/Shaders/HZBBuild.hlsl",
             "CSMain",
-            NLS::Render::ShaderCompiler::ShaderStage::Compute,
+            NLS::Render::ShaderCompilationStage::Compute,
             ShaderTypeKind::Global,
             BuildHZBBuildParameters()
         });
@@ -387,7 +339,7 @@ namespace
             "HZBOcclusionCS",
             "App/Assets/Engine/Shaders/HZBOcclusion.hlsl",
             "CSMain",
-            NLS::Render::ShaderCompiler::ShaderStage::Compute,
+            NLS::Render::ShaderCompilationStage::Compute,
             ShaderTypeKind::Global,
             BuildHZBOcclusionParameters()
         });
@@ -395,13 +347,13 @@ namespace
     }
 }
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     ShaderType::ShaderType(
         std::string name,
         std::string sourcePath,
         std::string entryPoint,
-        ShaderCompiler::ShaderStage stage,
+        ShaderCompilationStage stage,
         ShaderTypeKind kind,
         ShaderRootParameterMetadata rootParameterMetadata,
         ShouldCompilePredicate shouldCompile)
@@ -430,7 +382,7 @@ namespace NLS::Render::Resources
         return m_entryPoint;
     }
 
-    ShaderCompiler::ShaderStage ShaderType::GetStage() const
+    ShaderCompilationStage ShaderType::GetStage() const
     {
         return m_stage;
     }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Assets/AssetId.h"
+#include "Assets/ArtifactManifest.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -11,9 +12,14 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Render
 {
-class AssetDatabaseFacade;
+class Material;
+}
+
+namespace NLS::Editor
+{
+struct AssetDatabasePublishedState;
 class ResidentPrefabPreviewRegistry;
 struct PreviewRenderableSnapshot;
 
@@ -25,6 +31,7 @@ enum class AssetThumbnailKind
     ModelPreview,
     PrefabPreview,
     GenericPreview,
+    AudioWaveform,
     Count
 };
 
@@ -82,12 +89,14 @@ struct AssetThumbnailRequest
     // Library/AssetThumbnails location. Custom roots must still remain
     // physically contained by projectRoot.
     std::filesystem::path cacheRoot;
-    NLS::Core::Assets::AssetId assetId;
+    NLS::Core::AssetId assetId;
     std::string sourceAssetPath;
     std::string subAssetKey;
     std::string artifactPath;
     AssetThumbnailKind kind = AssetThumbnailKind::GenericPreview;
     uint32_t requestedSize = 96u;
+    // Snapshot the UI scale before a background job takes ownership.
+    float previewPixelsPerPoint = 1.0f;
     std::string previewRendererVersion;
     std::string settingsFingerprint;
     std::string dependencyStamp;
@@ -120,12 +129,16 @@ struct AssetThumbnailRequest
     // bounded, directly readable texture. This is scheduling metadata only;
     // it is excluded from both visual cache identities.
     bool directSourceTexture = false;
+    // Artifact identity used only to locate the pack file beside the
+    // artifact; excluded from both cache identities. Preserved when a
+    // direct-source texture request clears artifactPath.
+    std::string packArtifactPath;
     ThumbnailRequestPriority priority = ThumbnailRequestPriority::Background;
     bool generatedSubAsset = false;
     std::vector<AssetThumbnailFreshnessInput> freshnessInputs;
     // The Asset Browser owns this immutable snapshot; it prevents background preview
     // preparation from reopening ArtifactDB for an asset that was just enumerated.
-    std::shared_ptr<const AssetDatabaseFacade> assetDatabaseSnapshot;
+    std::shared_ptr<const AssetDatabasePublishedState> assetDatabaseSnapshot;
     std::optional<ResidentPrefabPreviewSource> residentPrefabPreviewSource;
     // A successful import published this Prefab for thumbnail generation in
     // the current process. The matching resident snapshot remains the only
@@ -141,12 +154,18 @@ struct AssetThumbnailRequest
     // per draw-item progress step.
     uint64_t residentPreviewRevision = 0u;
     bool residentPreviewPartial = false;
+    // Live unsaved-edit material for a temporary preview. Scheduling and
+    // presentation state only: excluded from both cache identities, and a
+    // frame rendered from it is never written to the durable cache.
+    std::shared_ptr<NLS::Render::Material> temporaryMaterialOverride;
+    /// @brief Imported object type used to select a preview provider without loading the object.
+    NLS::Core::ArtifactType artifactType = NLS::Core::ArtifactType::Unknown;
 };
 
 struct ImportedPrefabThumbnailContinuation
 {
     std::filesystem::path projectRoot;
-    NLS::Core::Assets::AssetId assetId;
+    NLS::Core::AssetId assetId;
     std::string sourceAssetPath;
     std::string prefabSubAssetKey;
     std::string artifactPath;
@@ -288,6 +307,35 @@ bool WriteAssetThumbnailCacheMetadata(
     const AssetThumbnailCacheEntry& entry,
     AssetThumbnailCacheStatus status,
     const std::string& diagnostic);
+
+/// @brief Stores a fresh thumbnail PNG blob in the asset pack in one
+/// transaction (metadata commit plus presentation rotation).
+/// @param metadataRequest Request identity for the entry.
+/// @param entry Canonical cache entry; its metadata path is the pack.
+/// @param pngBlob Encoded PNG bytes to store.
+/// @return True when the pack entry was committed.
+bool WriteFreshAssetThumbnailPackEntry(
+    const AssetThumbnailRequest& metadataRequest,
+    const AssetThumbnailCacheEntry& entry,
+    const std::vector<uint8_t>& pngBlob);
+
+/// @brief Reads the PNG blob for a cache key from a pack file.
+/// @param packPath Pack file path.
+/// @param cacheKey Cache key of the entry.
+/// @param blobOut Receives the PNG bytes.
+/// @return True when a fresh entry with a blob was found.
+bool ReadAssetThumbnailPackEntryBlob(
+    const std::filesystem::path& packPath,
+    const std::string& cacheKey,
+    std::vector<uint8_t>& blobOut);
+
+/// @brief Checks whether a pack holds a fresh entry for a cache key.
+/// @param packPath Pack file path.
+/// @param cacheKey Cache key of the entry.
+/// @return True when a fresh entry with an image exists.
+bool HasAssetThumbnailPackEntry(
+    const std::filesystem::path& packPath,
+    const std::string& cacheKey);
 
 // Removes only the independent negative-cache marker. The current/previous
 // presentation generations and their canonical PNGs are left untouched.

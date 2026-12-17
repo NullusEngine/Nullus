@@ -7,17 +7,17 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
-#include "Assets/NativeArtifactContainer.h"
+#include "Assets/SerializedFile.h"
 #include "Rendering/Assets/ArtifactFileReader.h"
 #include "Rendering/Assets/SceneImportPipeline.h"
 #include "Json/json.hpp"
 
-namespace NLS::Render::DistanceField
+namespace NLS::Render
 {
     namespace
     {
         using Bytes = std::vector<uint8_t>;
-        constexpr auto Type = NLS::Core::Assets::ArtifactType::MeshDistanceField;
+        constexpr auto Type = NLS::Core::ArtifactType::MeshDistanceField;
         void Word(Bytes& b,uint32_t w) { for(int i=0;i<4;++i) b.push_back(uint8_t(w>>(8*i))); }
         void Float(Bytes& b,float f) { Word(b,std::bit_cast<uint32_t>(f)); }
         void Text(Bytes& b,const std::string& text) { Word(b,static_cast<uint32_t>(text.size())); b.insert(b.end(),text.begin(),text.end()); }
@@ -60,12 +60,12 @@ namespace NLS::Render::DistanceField
         };
         Bytes Wrap(Bytes payload)
         {
-            NLS::Core::Assets::NativeArtifactMetadata metadata;
+            NLS::Core::SerializedFileMetadata metadata;
             metadata.artifactType=Type; metadata.schemaName="mesh-distance-field"; metadata.schemaVersion=1;
-            return NLS::Core::Assets::WriteNativeArtifactContainer(std::move(metadata),payload);
+            return NLS::Core::WriteSerializedFile(std::move(metadata),payload);
         }
         std::mutex sourceMutex;
-        std::unordered_map<std::string,MeshDistanceFieldSource> sources;
+        std::unordered_map<std::string,std::shared_ptr<const MeshDistanceFieldSource>> sources;
         std::unordered_map<std::string,std::vector<std::string>> sourceOwners;
         struct GroupDescription
         {
@@ -75,6 +75,19 @@ namespace NLS::Render::DistanceField
         std::unordered_map<std::string,GroupDescription> sourceGroups;
         std::atomic_uint64_t sourceRevision{1};
         std::string Normalize(const std::filesystem::path& path) { return path.lexically_normal().generic_string(); }
+        std::shared_ptr<const MeshDistanceFieldSource> FindSourceLocked(const std::string& path, bool tryExactPath=true)
+        {
+            auto found=tryExactPath ? sources.find(path) : sources.end();
+            if(found==sources.end()) found=sources.find(Normalize(path));
+            // Player manifests retain portable paths while MeshManager can use
+            // paths resolved against the installation root.
+            if(found==sources.end())
+            {
+                const auto portable=NLS::Core::TryMakePortableContentArtifactPath(path);
+                if(!portable.empty()) found=sources.find(portable);
+            }
+            return found==sources.end() ? nullptr : found->second;
+        }
         std::string Path(const std::filesystem::path& root,const std::string& path)
         {
             const auto value=std::filesystem::path(path);
@@ -91,7 +104,7 @@ namespace NLS::Render::DistanceField
     std::string DistanceFieldSubAssetKey(const std::string& key,uint32_t mip)
     { return "distancefield:"+key+(mip<MipCount?":mip"+std::to_string(mip):""); }
 
-    std::vector<uint8_t> SerializeDistanceFieldArtifact(const MeshDistanceFieldArtifact& asset)
+    std::vector<uint8_t> SerializeDistanceFieldArtifactPayload(const MeshDistanceFieldArtifact& asset)
     {
         if(!ValidateDistanceFieldMip(asset.mips[2])) return {};
         Bytes b; Word(b,0x3146444e); Word(b,asset.twoSided);
@@ -103,18 +116,28 @@ namespace NLS::Render::DistanceField
             for(auto n:asset.mips[i].grid) Word(b,n);
             Float(b,asset.mips[i].maxDistance); Text(b,asset.mipPaths[i]);
         }
-        Mip(b,asset.mips[2]); return Wrap(std::move(b));
+        Mip(b,asset.mips[2]); return b;
     }
-    std::vector<uint8_t> SerializeDistanceFieldMip(const DistanceFieldMip& mip)
+    std::vector<uint8_t> SerializeDistanceFieldMipPayload(const DistanceFieldMip& mip)
     {
         if(!ValidateDistanceFieldMip(mip)) return {};
-        Bytes b; Word(b,0x314d444e); Mip(b,mip); return Wrap(std::move(b));
+        Bytes b; Word(b,0x314d444e); Mip(b,mip); return b;
     }
-    std::optional<MeshDistanceFieldArtifact> DeserializeDistanceFieldArtifact(const Bytes& bytes)
+        std::vector<uint8_t> SerializeDistanceFieldArtifact(const MeshDistanceFieldArtifact& asset)
     {
-        auto view=NLS::Core::Assets::ReadNativeArtifactContainerView(bytes,Type,1);
-        if(!view) return {};
-        Reader r{view->payloadData,view->payloadSize};
+        auto payload=SerializeDistanceFieldArtifactPayload(asset);
+        if(payload.empty()) return {};
+        return Wrap(std::move(payload));
+    }
+        std::vector<uint8_t> SerializeDistanceFieldMip(const DistanceFieldMip& mip)
+    {
+        auto payload=SerializeDistanceFieldMipPayload(mip);
+        if(payload.empty()) return {};
+        return Wrap(std::move(payload));
+    }
+    std::optional<MeshDistanceFieldArtifact> DeserializeDistanceFieldArtifactPayload(const std::span<const uint8_t> bytes)
+    {
+        Reader r{bytes.data(),bytes.size()};
         if(r.Word()!=0x3146444e) return {};
         MeshDistanceFieldArtifact a; a.twoSided=r.Word()!=0;
         for(int i=0;i<3;++i) a.boundsMin.array[i]=r.Float();
@@ -131,9 +154,15 @@ namespace NLS::Render::DistanceField
         if(!r.ok || r.offset!=r.size || a.buildIdentity.empty()) return {};
         return a;
     }
-    std::optional<DistanceFieldMip> DeserializeDistanceFieldMip(const Bytes& bytes)
+    std::optional<MeshDistanceFieldArtifact> DeserializeDistanceFieldArtifact(const std::span<const uint8_t> bytes)
     {
-        auto view=NLS::Core::Assets::ReadNativeArtifactContainerView(bytes,Type,1);
+        auto view=NLS::Core::ReadSerializedFileView(bytes,Type,1,NLS::Core::SerializedFilePayloadValidation::VerifyHash);
+        if(!view) return {};
+        return DeserializeDistanceFieldArtifactPayload({view->payloadData,view->payloadSize});
+    }
+    std::optional<DistanceFieldMip> DeserializeDistanceFieldMip(const std::span<const uint8_t> bytes)
+    {
+        auto view=NLS::Core::ReadSerializedFileView(bytes,Type,1,NLS::Core::SerializedFilePayloadValidation::VerifyHash);
         if(!view) return {};
         Reader r{view->payloadData,view->payloadSize};
         if(r.Word()!=0x314d444e) return {};
@@ -141,20 +170,20 @@ namespace NLS::Render::DistanceField
     }
     std::shared_ptr<MeshDistanceFieldArtifact> LoadDistanceFieldArtifact(const std::filesystem::path& path)
     {
-        const auto portable=NLS::Core::Assets::TryMakePortableContentArtifactPath(path.generic_string());
-        if(!portable.empty() && !NLS::Core::Assets::IsRuntimeArtifactPathAuthorized(portable)) return {};
-        Bytes bytes; if(!Assets::Detail::ReadArtifactFileBytes(path,bytes,nullptr)) return {};
+        const auto portable=NLS::Core::TryMakePortableContentArtifactPath(path.generic_string());
+        if(!portable.empty() && !NLS::Core::IsRuntimeArtifactPathAuthorized(portable)) return {};
+        Bytes bytes; if(!ReadArtifactFileBytes(path,bytes,nullptr)) return {};
         auto asset=DeserializeDistanceFieldArtifact(bytes);
         return asset?std::make_shared<MeshDistanceFieldArtifact>(std::move(*asset)):nullptr;
     }
     std::optional<DistanceFieldMip> LoadDistanceFieldMip(const std::filesystem::path& path)
     {
-        const auto portable=NLS::Core::Assets::TryMakePortableContentArtifactPath(path.generic_string());
-        if(!portable.empty() && !NLS::Core::Assets::IsRuntimeArtifactPathAuthorized(portable)) return {};
-        Bytes bytes; if(!Assets::Detail::ReadArtifactFileBytes(path,bytes,nullptr)) return {};
+        const auto portable=NLS::Core::TryMakePortableContentArtifactPath(path.generic_string());
+        if(!portable.empty() && !NLS::Core::IsRuntimeArtifactPathAuthorized(portable)) return {};
+        Bytes bytes; if(!ReadArtifactFileBytes(path,bytes,nullptr)) return {};
         return DeserializeDistanceFieldMip(bytes);
     }
-    void RegisterDistanceFieldManifest(const NLS::Core::Assets::ArtifactManifest& manifest,const std::filesystem::path& root)
+    void RegisterDistanceFieldManifest(const NLS::Core::ArtifactManifest& manifest,const std::filesystem::path& root)
     {
         std::lock_guard lock(sourceMutex);
         bool changed=false;
@@ -169,8 +198,8 @@ namespace NLS::Render::DistanceField
             {
                 cached={};cached.hash=description->contentHash;
                 std::vector<uint8_t> bytes;
-                if(Assets::Detail::ReadArtifactFileBytes(Path(root,description->artifactPath),bytes,nullptr))
-                    if(const auto data=NLS::Core::Assets::ReadNativeArtifactContainerView(bytes,NLS::Core::Assets::ArtifactType::MeshDistanceFieldSource,1))
+                if(ReadArtifactFileBytes(Path(root,description->artifactPath),bytes,nullptr))
+                    if(const auto data=NLS::Core::ReadSerializedFileView(bytes,NLS::Core::ArtifactType::MeshDistanceFieldSource,1))
                     {
                         const auto json=nlohmann::json::parse(data->payloadData,data->payloadData+data->payloadSize,nullptr,false);
                         if(json.is_object() && json.contains("groups") && json["groups"].is_array())
@@ -184,8 +213,8 @@ namespace NLS::Render::DistanceField
                                 {
                                     if(!name.is_string()){members.clear();break;}
                                     const auto meshKey=name.get<std::string>();const auto* mesh=manifest.FindSubAsset(meshKey);
-                                    const auto primitive=meshKey.starts_with("mesh:")?Assets::ParsePrimitiveMeshSourceKey(meshKey.substr(5)):std::nullopt;
-                                    if(!mesh || mesh->artifactType!=NLS::Core::Assets::ArtifactType::Mesh || !primitive || "mesh:"+primitive->first!=key)
+                                    const auto primitive=meshKey.starts_with("mesh:")?ParsePrimitiveMeshSourceKey(meshKey.substr(5)):std::nullopt;
+                                    if(!mesh || mesh->artifactType!=NLS::Core::ArtifactType::Mesh || !primitive || "mesh:"+primitive->first!=key)
                                     {members.clear();break;}
                                     members.push_back(meshKey);
                                 }
@@ -200,16 +229,16 @@ namespace NLS::Render::DistanceField
             }
         }
         for(const auto& mesh:manifest.subAssets)
-            if(mesh.artifactType==NLS::Core::Assets::ArtifactType::Mesh && mesh.subAssetKey.starts_with("mesh:") &&
+            if(mesh.artifactType==NLS::Core::ArtifactType::Mesh && mesh.subAssetKey.starts_with("mesh:") &&
                 manifest.FindSubAsset(DistanceFieldSubAssetKey(mesh.subAssetKey)))
-                if(auto primitive=Assets::ParsePrimitiveMeshSourceKey(mesh.subAssetKey.substr(5)))
+                if(auto primitive=ParsePrimitiveMeshSourceKey(mesh.subAssetKey.substr(5)))
                     if(!describedGroups.contains(primitive->first))groupMembers[primitive->first].push_back(Path(root,mesh.artifactPath));
         for(const auto& mesh:manifest.subAssets)
         {
-            if(mesh.artifactType!=NLS::Core::Assets::ArtifactType::Mesh) continue;
+            if(mesh.artifactType!=NLS::Core::ArtifactType::Mesh) continue;
             const auto key=Path(root,mesh.artifactPath);
             const auto* main=manifest.FindSubAsset(DistanceFieldSubAssetKey(mesh.subAssetKey));
-            const auto primitive=mesh.subAssetKey.starts_with("mesh:")?Assets::ParsePrimitiveMeshSourceKey(mesh.subAssetKey.substr(5)):std::nullopt;
+            const auto primitive=mesh.subAssetKey.starts_with("mesh:")?ParsePrimitiveMeshSourceKey(mesh.subAssetKey.substr(5)):std::nullopt;
             const auto members=primitive?groupMembers.find(primitive->first):groupMembers.end();
             const bool hasGroup=primitive && members!=groupMembers.end() &&
                 std::find(members->second.begin(),members->second.end(),key)!=members->second.end() &&
@@ -221,7 +250,7 @@ namespace NLS::Render::DistanceField
             for(uint32_t mip=0;mip<2;++mip)
                 if(const auto* entry=manifest.FindSubAsset(DistanceFieldSubAssetKey(mesh.subAssetKey,mip))) source.mipPaths[mip]=Path(root,entry->artifactPath);
             if(mesh.subAssetKey.starts_with("mesh:"))
-                if(auto primitive=Assets::ParsePrimitiveMeshSourceKey(mesh.subAssetKey.substr(5)))
+                if(auto primitive=ParsePrimitiveMeshSourceKey(mesh.subAssetKey.substr(5)))
                 {
                     const auto groupKey=DistanceFieldSubAssetKey("mesh:"+primitive->first);
                     if(const auto* group=manifest.FindSubAsset(groupKey);group && hasGroup)
@@ -233,12 +262,14 @@ namespace NLS::Render::DistanceField
                         MeshDistanceFieldSource joint;
                         joint.mainPath=source.groupMainPath; joint.mipPaths=source.groupMipPaths; joint.contentHash=group->contentHash;
                         const auto existing=sources.find(joint.mainPath);
-                        if(existing==sources.end() || existing->second!=joint) { sources[joint.mainPath]=joint; changed=true; }
+                        if(existing==sources.end() || *existing->second!=joint)
+                        { sources[joint.mainPath]=std::make_shared<const MeshDistanceFieldSource>(joint); changed=true; }
                         currentKeys.push_back(joint.mainPath);
                     }
                 }
             const auto found=sources.find(key);
-            if(found==sources.end() || found->second!=source) { sources[key]=std::move(source); changed=true; }
+            if(found==sources.end() || *found->second!=source)
+            { sources[key]=std::make_shared<const MeshDistanceFieldSource>(std::move(source)); changed=true; }
         }
         if(const auto old=sourceOwners.find(owner);old!=sourceOwners.end())
             for(const auto& key:old->second)
@@ -248,15 +279,14 @@ namespace NLS::Render::DistanceField
     }
     std::optional<MeshDistanceFieldSource> FindMeshDistanceFieldSource(const std::string& path)
     {
-        std::lock_guard lock(sourceMutex); auto found=sources.find(Normalize(path));
-        // Player manifests retain portable content paths; MeshManager may have
-        // resolved the same mesh against the install root before registering it.
-        if(found==sources.end())
-        {
-            const auto portable=NLS::Core::Assets::TryMakePortableContentArtifactPath(path);
-            if(!portable.empty()) found=sources.find(portable);
-        }
-        return found==sources.end()?std::nullopt:std::optional(found->second);
+        std::lock_guard lock(sourceMutex);
+        const auto source=FindSourceLocked(path,false);
+        return source ? std::optional(*source) : std::nullopt;
+    }
+    std::shared_ptr<const MeshDistanceFieldSource> FindMeshDistanceFieldSourceSnapshot(const std::string& path)
+    {
+        std::lock_guard lock(sourceMutex);
+        return FindSourceLocked(path);
     }
     uint64_t GetDistanceFieldSourceRevision() { return sourceRevision.load(); }
     bool HasDistanceFieldSources() { std::lock_guard lock(sourceMutex); return !sources.empty(); }

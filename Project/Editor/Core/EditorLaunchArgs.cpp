@@ -1,4 +1,5 @@
 #include "Core/EditorLaunchArgs.h"
+#include "Core/EditorValidationFlags.h"
 
 #include <algorithm>
 #include <cctype>
@@ -9,7 +10,7 @@
 
 #include "Rendering/Settings/GraphicsBackendUtils.h"
 
-namespace NLS::Editor::Launch
+namespace NLS::Editor
 {
     bool TryParseBooleanFlagValue(const std::string& value, bool& result)
     {
@@ -35,16 +36,23 @@ namespace NLS::Editor::Launch
         std::printf("  --no-renderdoc               Disable RenderDoc debugging\n");
         std::printf("  --capture-after-frames <N>   Automatically capture frame after N presents\n");
         std::printf("  --editor-prewarm-assets      Import project assets and exit without opening the editor\n");
+        std::printf("  --editor-collect-artifacts-gc  Delete unreferenced artifact files older than 24h and exit\n");
+        std::printf("  --editor-collect-artifacts-gc-dry-run  Report GC candidates without deleting\n");
         std::printf("  --editor-dx12-debug-layer    Enable DX12 validation in Debug builds (slower startup)\n");
         std::printf("  --editor-startup-resource-pipeline <async|legacy|pipelined>  Windows defaults to pipelined; other platforms to async\n");
         std::printf("  --editor-validation-focus-view <scene|game>  Focus a view during startup validation\n");
         std::printf("  --editor-validation-exclusive-view <scene|game>  Close the other view during startup validation\n");
-        std::printf("  --editor-validation-open-frame-info  Open Frame Info during startup validation\n");
         std::printf("  --editor-validation-open-profiler  Open Profiler during startup validation\n");
+        std::printf("  --editor-validation-open-ecs-baking  Open ECS Baking during startup validation\n");
+        std::printf("  --editor-validation-open-icon-browser  Open Icon Browser during startup validation\n");
         std::printf("  --editor-validation-trace-frames <N>  Export TimelineProfiler trace for N validation frames\n");
         std::printf("  --editor-validation-select-gameobject <name>  Select a GameObject during startup validation\n");
+std::printf("  --editor-validation-select-asset <path>  Select an asset during startup validation\n");
         std::printf("  --editor-validation-camera-forward-frames <N>  Move Scene View camera forward for N fixed-step frames\n");
         std::printf("  --editor-camera-performance-output <path>  Write low-overhead Scene View camera benchmark JSON\n");
+        std::printf("  --editor-camera-performance-normal-views  Keep normal view layout during the benchmark\n");
+        std::printf("  --editor-camera-performance-stationary  Keep the Scene View camera fixed during the benchmark\n");
+        std::printf("  --editor-camera-performance-oscillate  Oscillate the Scene View camera so LOD cross-fades stay active\n");
         std::printf("  --editor-camera-performance-warmup-frames <N>  Set benchmark warm-up frames (default 30)\n");
         std::printf("  --editor-camera-performance-frames <N>  Set benchmark measured frames (default 300)\n");
         std::printf("  --editor-camera-performance-settle-frames <N>  Capture N static frames after camera motion (default 0)\n");
@@ -53,6 +61,7 @@ namespace NLS::Editor::Launch
 	        std::printf("  --editor-validation-disable-hzb-occlusion  Disable HZB occlusion for A/B validation\n");
         std::printf("  --editor-validation-occlusion-stack <N>  Create N overlapping cubes for occlusion validation\n");
         std::printf("  --editor-validation-scene-readback-output <path>  Write Scene View render target PNG during validation\n");
+        std::printf("  --editor-validation-screenshot-output <path>  Write one Profiler swapchain screenshot PNG during validation\n");
         std::printf("  --editor-validation-scene-readback-summary <path>  Write Scene View readback summary during validation\n");
         std::printf("  --editor-validation-prefab-drag-proxy-summary <path>  Write Scene View prefab drag proxy summary during validation\n");
         std::printf("  --editor-thumbnail-telemetry-summary <path>  Write thumbnail telemetry summary on editor shutdown\n");
@@ -64,6 +73,8 @@ namespace NLS::Editor::Launch
         std::printf("  --editor-thumbnail-lanes <0|1>  Enable explicit thumbnail lanes\n");
         std::printf("  --editor-thumbnail-cache-root <path>  Override thumbnail cache root\n");
         std::printf("  --editor-validation-scene-camera <pos;rot>  Force Scene View camera, e.g. 1,2,3;10,20,30\n");
+        std::printf("  --editor-validation-gizmo-drag-replay  Replay a Scene View axis drag transaction through InputSystem\n");
+        std::printf("  --editor-validation-dock-drag-replay  Drag a workspace tab into a native window and back to the left edge through the editor host\n");
         std::printf("  --editor-log-render-draw-path  Log renderer draw/package diagnostics\n");
         std::printf("  --editor-log-scene-camera-input  Log Scene View input and camera movement diagnostics\n");
         std::printf("  --help, -h                  Show this help message\n");
@@ -74,7 +85,7 @@ namespace NLS::Editor::Launch
         std::printf(
             "  %s -b %s MyProject.nullus                # Open with the platform backend\n",
             executableName,
-            Render::Settings::ToString(Render::Settings::GetPhase1RequiredRuntimeBackend()));
+            Render::ToString(Render::GetPhase1RequiredRuntimeBackend()));
         std::printf("  %s --renderdoc MyProject.nullus            # Enable RenderDoc and open project\n", executableName);
         std::printf("  %s --capture-after-frames 60 MyProject.nullus  # Auto-capture after 60 frames\n", executableName);
     }
@@ -83,26 +94,28 @@ namespace NLS::Editor::Launch
     {
         ParsedEditorLaunchArgs parsed;
         bool editorCameraPerformanceOutputSpecified = false;
+        bool editorCameraPerformanceNormalViews = false;
+        bool editorCameraPerformanceStationary = false;
         for (int i = 1; i < argc; ++i)
         {
             const std::string arg = argv[i];
             if ((arg == "--backend" || arg == "-b") && i + 1 < argc)
             {
                 const std::string backendName = argv[++i];
-                parsed.backendOverride = Render::Settings::TryParseGraphicsBackend(backendName);
+                parsed.backendOverride = Render::TryParseGraphicsBackend(backendName);
                 if (!parsed.backendOverride.has_value())
                 {
                     std::fprintf(stderr, "[main] Unknown graphics backend: %s\n", backendName.c_str());
                     std::fprintf(
                         stderr,
                         "[main] Supported backend during phase 1: %s\n",
-                        Render::Settings::ToString(Render::Settings::GetPhase1RequiredRuntimeBackend()));
+                        Render::ToString(Render::GetPhase1RequiredRuntimeBackend()));
                     parsed.hasError = true;
                     return parsed;
                 }
 
                 if (const auto restriction =
-                    Render::Settings::GetPhase1BackendSelectionRestrictionMessage(parsed.backendOverride.value(), "Editor CLI");
+                    Render::GetPhase1BackendSelectionRestrictionMessage(parsed.backendOverride.value(), "Editor CLI");
                     restriction.has_value())
                 {
                     std::fprintf(stderr, "[main] %s\n", restriction->c_str());
@@ -139,6 +152,15 @@ namespace NLS::Editor::Launch
             else if (arg == "--editor-prewarm-assets")
             {
                 parsed.prewarmAssetsOnly = true;
+            }
+            else if (arg == "--editor-collect-artifacts-gc")
+            {
+                parsed.collectArtifactsGcOnly = true;
+            }
+            else if (arg == "--editor-collect-artifacts-gc-dry-run")
+            {
+                parsed.collectArtifactsGcOnly = true;
+                parsed.artifactsGcDryRun = true;
             }
             else if (arg == "--editor-dx12-debug-layer")
             {
@@ -178,14 +200,19 @@ namespace NLS::Editor::Launch
                 parsed.diagnosticsSettings.editorValidationExclusiveView = argv[++i];
                 parsed.hasDiagnosticsOverride = true;
             }
-            else if (arg == "--editor-validation-open-frame-info")
-            {
-                parsed.diagnosticsSettings.editorValidationOpenFrameInfo = true;
-                parsed.hasDiagnosticsOverride = true;
-            }
             else if (arg == "--editor-validation-open-profiler")
             {
                 parsed.diagnosticsSettings.editorValidationOpenProfiler = true;
+                parsed.hasDiagnosticsOverride = true;
+            }
+            else if (arg == "--editor-validation-open-icon-browser")
+            {
+                parsed.diagnosticsSettings.editorValidationOpenIconBrowser = true;
+                parsed.hasDiagnosticsOverride = true;
+            }
+            else if (arg == "--editor-validation-open-ecs-baking")
+            {
+                parsed.diagnosticsSettings.editorValidationOpenECSBaking = true;
                 parsed.hasDiagnosticsOverride = true;
             }
             else if (arg == "--editor-validation-trace-frames" && i + 1 < argc)
@@ -209,6 +236,20 @@ namespace NLS::Editor::Launch
                 parsed.diagnosticsSettings.editorValidationSelectGameObject = argv[++i];
                 parsed.hasDiagnosticsOverride = true;
             }
+            else if (arg == "--editor-validation-gizmo-drag-replay")
+            {
+                parsed.diagnosticsSettings.editorValidationGizmoDragReplay = true;
+                parsed.hasDiagnosticsOverride = true;
+            }
+            else if (arg == "--editor-validation-dock-drag-replay")
+            {
+                ValidationDockDragReplay() = true;
+            }
+            else if (arg == "--editor-validation-select-asset" && i + 1 < argc)
+            {
+                parsed.diagnosticsSettings.editorValidationSelectAsset = argv[++i];
+                parsed.hasDiagnosticsOverride = true;
+            }
 	        else if (arg == "--editor-validation-camera-forward-frames" && i + 1 < argc)
 	        {
 	            try
@@ -227,6 +268,21 @@ namespace NLS::Editor::Launch
 	                return parsed;
 	            }
 	        }
+            else if (arg == "--editor-camera-performance-normal-views")
+            {
+                editorCameraPerformanceNormalViews = true;
+            }
+            else if (arg == "--editor-camera-performance-stationary")
+            {
+                editorCameraPerformanceStationary = true;
+            }
+            else if (arg == "--editor-camera-performance-oscillate")
+            {
+                // Keeps the camera moving back and forth across LOD thresholds so
+                // dithered cross-fades stay active for the whole measured window.
+                parsed.diagnosticsSettings.editorValidationCameraOscillate = true;
+                parsed.hasDiagnosticsOverride = true;
+            }
             else if (arg == "--editor-camera-performance-output" && i + 1 < argc)
             {
                 parsed.diagnosticsSettings.editorCameraPerformanceOutput = argv[++i];
@@ -315,6 +371,11 @@ namespace NLS::Editor::Launch
             else if (arg == "--editor-validation-scene-readback-output" && i + 1 < argc)
             {
                 parsed.diagnosticsSettings.editorValidationSceneReadbackOutput = argv[++i];
+                parsed.hasDiagnosticsOverride = true;
+            }
+            else if (arg == "--editor-validation-screenshot-output" && i + 1 < argc)
+            {
+                parsed.diagnosticsSettings.editorValidationScreenshotOutput = argv[++i];
                 parsed.hasDiagnosticsOverride = true;
             }
             else if (arg == "--editor-validation-scene-readback-summary" && i + 1 < argc)
@@ -426,7 +487,7 @@ namespace NLS::Editor::Launch
 
             if (parsed.diagnosticsSettings.editorValidationFocusView.empty())
                 parsed.diagnosticsSettings.editorValidationFocusView = "scene";
-            if (parsed.diagnosticsSettings.editorValidationExclusiveView.empty())
+            if (parsed.diagnosticsSettings.editorValidationExclusiveView.empty() && !editorCameraPerformanceNormalViews)
             {
                 parsed.diagnosticsSettings.editorValidationExclusiveView =
                     parsed.diagnosticsSettings.editorValidationFocusView;
@@ -446,7 +507,17 @@ namespace NLS::Editor::Launch
                     [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
                 return value;
             }();
-            if (normalizedFocus == "scene" || normalizedFocus == "sceneview" ||
+            if (parsed.diagnosticsSettings.editorValidationCameraOscillate)
+            {
+                // The oscillating mode owns the camera; a fixed number of forward
+                // frames would leave it still during the measurement window.
+                parsed.diagnosticsSettings.editorValidationCameraForwardFrames = 0u;
+            }
+            else if (editorCameraPerformanceStationary)
+            {
+                parsed.diagnosticsSettings.editorValidationCameraForwardFrames = 0u;
+            }
+            else if (normalizedFocus == "scene" || normalizedFocus == "sceneview" ||
                 normalizedFocus == "scene-view")
             {
                 parsed.diagnosticsSettings.editorValidationCameraForwardFrames =

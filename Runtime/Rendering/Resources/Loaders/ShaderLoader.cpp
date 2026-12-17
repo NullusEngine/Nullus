@@ -10,7 +10,7 @@
 
 #include <Debug/Logger.h>
 
-#include "Assets/NativeArtifactContainer.h"
+#include "Assets/SerializedFile.h"
 #include "Rendering/Context/DriverAccess.h"
 #include "Rendering/Assets/ShaderArtifact.h"
 #include "Rendering/Resources/Loaders/ShaderLoader.h"
@@ -23,21 +23,22 @@
 #include "Rendering/ShaderCompiler/ShaderAsset.h"
 #include "Rendering/ShaderCompiler/ShaderCompiler.h"
 #include "Rendering/ShaderLab/ShaderLabParser.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
 namespace
 {
-	using ShaderAsset = NLS::Render::ShaderCompiler::ShaderAsset;
-	using ShaderCompileOptions = NLS::Render::ShaderCompiler::ShaderCompileOptions;
-	using ShaderCompilationOutput = NLS::Render::ShaderCompiler::ShaderCompilationOutput;
-	using ShaderCompilationStatus = NLS::Render::ShaderCompiler::ShaderCompilationStatus;
-	using ShaderCompilationInput = NLS::Render::ShaderCompiler::ShaderCompilationInput;
-	using ShaderReflectionInput = NLS::Render::ShaderCompiler::ShaderReflectionInput;
-	using ShaderSourceLanguage = NLS::Render::ShaderCompiler::ShaderSourceLanguage;
-	using ShaderStage = NLS::Render::ShaderCompiler::ShaderStage;
-	using ShaderTargetPlatform = NLS::Render::ShaderCompiler::ShaderTargetPlatform;
-	using ShaderReflection = NLS::Render::Resources::ShaderReflection;
-	using ShaderPropertyDesc = NLS::Render::Resources::ShaderPropertyDesc;
-	using ShaderConstantBufferDesc = NLS::Render::Resources::ShaderConstantBufferDesc;
+	using ShaderAsset = NLS::Render::ShaderAsset;
+	using ShaderCompileOptions = NLS::Render::ShaderCompileOptions;
+	using ShaderCompilationOutput = NLS::Render::ShaderCompilationOutput;
+	using ShaderCompilationStatus = NLS::Render::ShaderCompilationStatus;
+	using ShaderCompilationInput = NLS::Render::ShaderCompilationInput;
+	using ShaderReflectionInput = NLS::Render::ShaderReflectionInput;
+	using ShaderSourceLanguage = NLS::Render::ShaderSourceLanguage;
+	using ShaderCompilationStage = NLS::Render::ShaderCompilationStage;
+	using ShaderTargetPlatform = NLS::Render::ShaderTargetPlatform;
+	using ShaderReflection = NLS::Render::ShaderReflection;
+	using ShaderPropertyDesc = NLS::Render::ShaderPropertyDesc;
+	using ShaderConstantBufferDesc = NLS::Render::ShaderConstantBufferDesc;
 
 	constexpr const char* kAppDirectoryName = "App";
 	constexpr const char* kAssetsDirectoryName = "Assets";
@@ -56,7 +57,7 @@ namespace
 		std::string vertexEntry = "VSMain";
 		std::string pixelEntry = "PSMain";
 		std::string computeEntry = "CSMain";
-		std::optional<NLS::Render::ShaderLab::ShaderLabPassState> shaderLabPassState;
+		std::optional<NLS::Render::ShaderLabPassState> shaderLabPassState;
 		std::vector<std::string> includeDirectories;
 	};
 
@@ -225,9 +226,9 @@ namespace
 
 	bool IsNativeShaderArtifactFile(const std::string& path)
 	{
-		return NLS::Core::Assets::ReadNativeArtifactPayloadPrefixFromFile(
+		return NLS::Core::ReadSerializedFilePayloadPrefixFromFile(
 			path,
-			NLS::Core::Assets::ArtifactType::Shader,
+			NLS::Core::ArtifactType::Shader,
 			1u,
 			0u,
 			16u * 1024u).has_value();
@@ -311,7 +312,7 @@ namespace
 
 	void NormalizeCompilationResult(ShaderCompilationOutput& output)
 	{
-		if (output.artifactPath.empty() || !std::filesystem::exists(output.artifactPath))
+		if (output.artifactPath.empty() || !NLS::Core::FilesystemQuery::Exists(output.artifactPath).value)
 			return;
 
 		if (output.bytecode.empty())
@@ -330,13 +331,13 @@ namespace
 	{
 		return !output.bytecode.empty() &&
 			!output.artifactPath.empty() &&
-			std::filesystem::exists(output.artifactPath);
+			NLS::Core::FilesystemQuery::Exists(output.artifactPath).value;
 	}
 
-	std::optional<NLS::Render::Settings::EGraphicsBackend> ResolveActiveGraphicsBackend()
+	std::optional<NLS::Render::EGraphicsBackend> ResolveActiveGraphicsBackend()
 	{
-		if (const auto backend = NLS::Render::Context::TryGetLocatedActiveGraphicsBackend();
-			backend.has_value() && backend.value() != NLS::Render::Settings::EGraphicsBackend::NONE)
+		if (const auto backend = NLS::Render::TryGetLocatedActiveGraphicsBackend();
+			backend.has_value() && backend.value() != NLS::Render::EGraphicsBackend::NONE)
 		{
 			return backend.value();
 		}
@@ -344,17 +345,17 @@ namespace
 		return std::nullopt;
 	}
 
-	std::vector<NLS::Render::Resources::ShaderParameterStruct> BuildRegisteredShaderParameterStructs(const std::string& shaderPath)
+	std::vector<NLS::Render::ShaderParameterStruct> BuildRegisteredShaderParameterStructs(const std::string& shaderPath)
 	{
-		const auto shaderTypes = NLS::Render::Resources::GetShaderTypeRegistry().FindBySourcePath(shaderPath);
+		const auto shaderTypes = NLS::Render::GetShaderTypeRegistry().FindBySourcePath(shaderPath);
 		const auto materialStageType = std::find_if(
 			shaderTypes.begin(),
 			shaderTypes.end(),
-			[](const NLS::Render::Resources::ShaderType* shaderType)
+			[](const NLS::Render::ShaderType* shaderType)
 			{
 				return shaderType != nullptr &&
-					shaderType->GetKind() == NLS::Render::Resources::ShaderTypeKind::Material &&
-					shaderType->GetStage() == NLS::Render::ShaderCompiler::ShaderStage::Pixel;
+					shaderType->GetKind() == NLS::Render::ShaderTypeKind::Material &&
+					shaderType->GetStage() == NLS::Render::ShaderCompilationStage::Pixel;
 			});
 		if (materialStageType != shaderTypes.end())
 			return (*materialStageType)->GetRootParameterStructs();
@@ -365,11 +366,11 @@ namespace
 		return {};
 	}
 
-	NLS::Render::Assets::ShaderArtifactStage MakeSpirvArtifactStage(
+	NLS::Render::ShaderArtifactStage MakeSpirvArtifactStage(
 		const ShaderCompilationInput& input,
 		ShaderCompilationOutput output)
 	{
-		NLS::Render::Assets::ShaderArtifactStage stage;
+		NLS::Render::ShaderArtifactStage stage;
 		stage.stage = input.stage;
 		stage.targetPlatform = ShaderTargetPlatform::SPIRV;
 		stage.entryPoint = input.options.entryPoint;
@@ -378,7 +379,7 @@ namespace
 		return stage;
 	}
 
-	NLS::Render::Assets::ShaderArtifact BuildGlslRuntimeFallbackArtifact(
+	NLS::Render::ShaderArtifact BuildGlslRuntimeFallbackArtifact(
 		const std::string& sourcePath,
 		const ShaderCompilationInput& vertexSpirvInput,
 		const ShaderCompilationOutput& vertexSpirvResult,
@@ -387,7 +388,7 @@ namespace
 		const ShaderCompilationInput& computeSpirvInput,
 		const ShaderCompilationOutput& computeSpirvResult)
 	{
-		NLS::Render::Assets::ShaderArtifact artifact;
+		NLS::Render::ShaderArtifact artifact;
 		artifact.sourcePath = sourcePath;
 		artifact.subAssetKey = "runtime:" + std::filesystem::path(sourcePath).stem().generic_string();
 		artifact.targetPlatform = "runtime";
@@ -399,18 +400,18 @@ namespace
 		if (HasUsableCompilationResult(computeSpirvResult))
 			artifact.stages.push_back(MakeSpirvArtifactStage(computeSpirvInput, computeSpirvResult));
 
-		NLS::Render::Assets::AppendGlslShaderArtifactStages(artifact);
+		NLS::Render::AppendGlslShaderArtifactStages(artifact);
 		return artifact;
 	}
 
 	bool HasGlslArtifactStage(
-		const NLS::Render::Assets::ShaderArtifact& artifact,
-		ShaderStage stage)
+		const NLS::Render::ShaderArtifact& artifact,
+		ShaderCompilationStage stage)
 	{
 		return std::any_of(
 			artifact.stages.begin(),
 			artifact.stages.end(),
-			[stage](const NLS::Render::Assets::ShaderArtifactStage& candidate)
+			[stage](const NLS::Render::ShaderArtifactStage& candidate)
 			{
 				return candidate.stage == stage &&
 					candidate.targetPlatform == ShaderTargetPlatform::GLSL &&
@@ -420,13 +421,10 @@ namespace
 	}
 }
 
-namespace NLS::Render::Resources::Loaders
+namespace NLS::Render
 {
-std::string ShaderLoader::__FILE_TRACE;
-
 Shader* ShaderLoader::Create(const std::string& p_filePath)
 {
-	__FILE_TRACE = p_filePath;
 	if (IsNativeShaderArtifactFile(p_filePath))
 		return CreateImportedShaderArtifact(p_filePath);
 	const auto extension = ToLowerAscii(std::filesystem::path(p_filePath).extension().generic_string());
@@ -441,7 +439,6 @@ Shader* ShaderLoader::Create(const std::string& p_filePath)
 
 Shader* ShaderLoader::Create(const std::string& p_filePath, const std::string& p_projectAssetsPath)
 {
-	__FILE_TRACE = p_filePath;
 	if (IsNativeShaderArtifactFile(p_filePath))
 		return CreateImportedShaderArtifact(p_filePath);
 	const auto extension = ToLowerAscii(std::filesystem::path(p_filePath).extension().generic_string());
@@ -461,7 +458,6 @@ bool ShaderLoader::IsBuiltInHlslSourcePath(const std::string& p_filePath, const 
 
 Shader* ShaderLoader::CreateBuiltInHlsl(const std::string& p_filePath)
 {
-	__FILE_TRACE = p_filePath;
 	if (!IsBuiltInHlslSourcePath(p_filePath))
 	{
 		NLS_LOG_ERROR("[SHADER] \"" + p_filePath + "\": built-in HLSL loading only accepts engine/editor shader library paths; project shader sources must be imported artifacts.");
@@ -472,7 +468,6 @@ Shader* ShaderLoader::CreateBuiltInHlsl(const std::string& p_filePath)
 
 Shader* ShaderLoader::CreateBuiltInHlsl(const std::string& p_filePath, const std::string& p_projectAssetsPath)
 {
-	__FILE_TRACE = p_filePath;
 	const auto resolvedProjectAssetsPath = ResolveProjectAssetsPath(p_projectAssetsPath);
 	if (!IsBuiltInHlslSourcePath(p_filePath, resolvedProjectAssetsPath))
 	{
@@ -488,7 +483,7 @@ bool ShaderLoader::EnsureBuiltInHlslVariant(
 	const std::string& projectAssetsPath,
 	const ShaderTargetPlatform targetPlatform,
 	const uint64_t keywordHash,
-	const std::vector<NLS::Render::ShaderCompiler::ShaderMacroDefinition>& macros)
+	const std::vector<NLS::Render::ShaderMacroDefinition>& macros)
 {
 	if (keywordHash == 0u ||
 		(targetPlatform != ShaderTargetPlatform::DXIL && targetPlatform != ShaderTargetPlatform::SPIRV) ||
@@ -497,7 +492,7 @@ bool ShaderLoader::EnsureBuiltInHlslVariant(
 		return false;
 	}
 
-	const auto hasArtifact = [&](const ShaderStage stage)
+	const auto hasArtifact = [&](const ShaderCompilationStage stage)
 	{
 		const auto artifacts = shader.GetCompiledArtifacts();
 		return std::any_of(artifacts.begin(), artifacts.end(), [&](const ShaderCompiledArtifact& artifact)
@@ -509,8 +504,8 @@ bool ShaderLoader::EnsureBuiltInHlslVariant(
 		});
 	};
 
-	const bool needsVertex = !hasArtifact(ShaderStage::Vertex);
-	const bool needsPixel = !hasArtifact(ShaderStage::Pixel);
+	const bool needsVertex = !hasArtifact(ShaderCompilationStage::Vertex);
+	const bool needsPixel = !hasArtifact(ShaderCompilationStage::Pixel);
 	if (!needsVertex && !needsPixel)
 		return true;
 
@@ -535,13 +530,13 @@ bool ShaderLoader::EnsureBuiltInHlslVariant(
 
 	std::vector<ShaderCompilationInput> inputs;
 	if (needsVertex && HasEntryPointToken(prepared.sourceText, prepared.vertexEntry))
-		inputs.push_back({prepared.compileFilePath, ShaderStage::Vertex, vertexOptions});
+		inputs.push_back({prepared.compileFilePath, ShaderCompilationStage::Vertex, vertexOptions});
 	if (needsPixel && HasEntryPointToken(prepared.sourceText, prepared.pixelEntry))
-		inputs.push_back({prepared.compileFilePath, ShaderStage::Pixel, pixelOptions});
+		inputs.push_back({prepared.compileFilePath, ShaderCompilationStage::Pixel, pixelOptions});
 	if (inputs.empty())
 		return false;
 
-	NLS::Render::ShaderCompiler::ShaderCompiler compiler;
+	NLS::Render::ShaderCompiler compiler;
 	compiler.SetCacheDatabasePath(GetCacheDatabasePath(filePath, projectAssetsPath));
 	auto outputs = compiler.CompileBatch(inputs);
 	if (outputs.size() != inputs.size())
@@ -574,10 +569,10 @@ bool ShaderLoader::EnsureBuiltInHlslVariant(
     if(targetPlatform==ShaderTargetPlatform::SPIRV)
     {
         for(size_t i=0;i<inputs.size();++i)
-        {ShaderReflection reflected;std::string error;if(!NLS::Render::Resources::ReflectSpirvShader(outputs[i].bytecode,inputs[i].stage,reflected,error)){NLS_LOG_ERROR(error);return false;}NLS::Render::Resources::MergeShaderReflection(variantReflection,reflected);}
+        {ShaderReflection reflected;std::string error;if(!NLS::Render::ReflectSpirvShader(outputs[i].bytecode,inputs[i].stage,reflected,error)){NLS_LOG_ERROR(error);return false;}NLS::Render::MergeShaderReflection(variantReflection,reflected);}
     }
     else for(const auto& reflected:compiler.ReflectBatch(reflectionInputs))
-        NLS::Render::Resources::MergeShaderReflection(variantReflection,reflected);
+        NLS::Render::MergeShaderReflection(variantReflection,reflected);
 	std::erase_if(snapshot.variantReflections,[&](const auto& v){return v.targetPlatform==targetPlatform&&v.keywordHash==keywordHash;});
 	snapshot.variantReflections.push_back({targetPlatform,keywordHash,std::move(variantReflection)});
 	for (size_t index = 0u; index < outputs.size(); ++index)
@@ -625,65 +620,57 @@ void ShaderLoader::CopyRuntimeData(Shader& p_destination, const Shader& p_source
 
 void ShaderLoader::Recompile(Shader& p_shader, const std::string& p_filePath)
 {
-	__FILE_TRACE = p_filePath;
-
 	if (Shader* refreshed = Create(p_filePath, ResolveProjectAssetsPath({})); refreshed != nullptr)
 	{
 		CopyRuntimeData(p_shader, *refreshed);
 		delete refreshed;
-		NLS_LOG_INFO("[COMPILE] \"" + __FILE_TRACE + "\": shader refreshed.");
+        NLS_LOG_INFO("[COMPILE] \"" + p_filePath + "\": shader refreshed.");
 	}
 	else
 	{
-		NLS_LOG_ERROR("[COMPILE] \"" + __FILE_TRACE + "\": Failed to refresh shader.");
+        NLS_LOG_ERROR("[COMPILE] \"" + p_filePath + "\": Failed to refresh shader.");
 	}
 }
 
 void ShaderLoader::Recompile(Shader& p_shader, const std::string& p_filePath, const std::string& p_projectAssetsPath)
 {
-	__FILE_TRACE = p_filePath;
-
 	if (Shader* refreshed = Create(p_filePath, ResolveProjectAssetsPath(p_projectAssetsPath)); refreshed != nullptr)
 	{
 		CopyRuntimeData(p_shader, *refreshed);
 		delete refreshed;
-		NLS_LOG_INFO("[COMPILE] \"" + __FILE_TRACE + "\": shader refreshed.");
+        NLS_LOG_INFO("[COMPILE] \"" + p_filePath + "\": shader refreshed.");
 	}
 	else
 	{
-		NLS_LOG_ERROR("[COMPILE] \"" + __FILE_TRACE + "\": Failed to refresh shader.");
+        NLS_LOG_ERROR("[COMPILE] \"" + p_filePath + "\": Failed to refresh shader.");
 	}
 }
 
 void ShaderLoader::RecompileBuiltInHlsl(Shader& p_shader, const std::string& p_filePath)
 {
-	__FILE_TRACE = p_filePath;
-
 	if (Shader* refreshed = CreateBuiltInHlsl(p_filePath, ResolveProjectAssetsPath({})); refreshed != nullptr)
 	{
 		CopyRuntimeData(p_shader, *refreshed);
 		delete refreshed;
-		NLS_LOG_INFO("[COMPILE] \"" + __FILE_TRACE + "\": built-in shader refreshed.");
+        NLS_LOG_INFO("[COMPILE] \"" + p_filePath + "\": built-in shader refreshed.");
 	}
 	else
 	{
-		NLS_LOG_ERROR("[COMPILE] \"" + __FILE_TRACE + "\": Failed to refresh built-in shader.");
+        NLS_LOG_ERROR("[COMPILE] \"" + p_filePath + "\": Failed to refresh built-in shader.");
 	}
 }
 
 void ShaderLoader::RecompileBuiltInHlsl(Shader& p_shader, const std::string& p_filePath, const std::string& p_projectAssetsPath)
 {
-	__FILE_TRACE = p_filePath;
-
 	if (Shader* refreshed = CreateBuiltInHlsl(p_filePath, ResolveProjectAssetsPath(p_projectAssetsPath)); refreshed != nullptr)
 	{
 		CopyRuntimeData(p_shader, *refreshed);
 		delete refreshed;
-		NLS_LOG_INFO("[COMPILE] \"" + __FILE_TRACE + "\": built-in shader refreshed.");
+        NLS_LOG_INFO("[COMPILE] \"" + p_filePath + "\": built-in shader refreshed.");
 	}
 	else
 	{
-		NLS_LOG_ERROR("[COMPILE] \"" + __FILE_TRACE + "\": Failed to refresh built-in shader.");
+        NLS_LOG_ERROR("[COMPILE] \"" + p_filePath + "\": Failed to refresh built-in shader.");
 	}
 }
 
@@ -730,7 +717,7 @@ bool ShaderLoader::Destroy(Shader*& p_shader)
 {
 	if (p_shader)
 	{
-		NLS::Render::Resources::Material::ClearShaderReferencesFromLiveMaterials(p_shader);
+		NLS::Render::Material::ClearShaderReferencesFromLiveMaterials(p_shader);
 		delete p_shader;
 		p_shader = nullptr;
 		return true;
@@ -741,16 +728,27 @@ bool ShaderLoader::Destroy(Shader*& p_shader)
 
 Shader* ShaderLoader::CreateImportedShaderArtifact(const std::string& p_filePath)
 {
-	const auto artifact = NLS::Render::Assets::LoadShaderArtifact(p_filePath);
+	const auto artifact = NLS::Render::LoadShaderArtifact(p_filePath,
+#if defined(NLS_ENABLE_TEST_HOOKS)
+        false
+#else
+        true
+#endif
+    );
 	if (!artifact.has_value())
 	{
 		NLS_LOG_ERROR("[SHADER ARTIFACT] \"" + p_filePath + "\": imported shader artifact could not be read.");
 		return nullptr;
 	}
 
+	return CreateFromArtifact(*artifact, p_filePath);
+}
+
+Shader* ShaderLoader::CreateFromArtifact(const ShaderArtifact& artifact, const std::string& path)
+{
 	std::vector<ShaderCompiledArtifact> compiledArtifacts;
-	compiledArtifacts.reserve(artifact->stages.size());
-	for (const auto& stage : artifact->stages)
+	compiledArtifacts.reserve(artifact.stages.size());
+	for (const auto& stage : artifact.stages)
 	{
 		if (stage.output.status != ShaderCompilationStatus::Succeeded || stage.output.bytecode.empty())
 			continue;
@@ -765,19 +763,19 @@ Shader* ShaderLoader::CreateImportedShaderArtifact(const std::string& p_filePath
 		});
 	}
 
-	auto* shader = new Shader(p_filePath, ShaderSourceLanguage::HLSL);
+	auto* shader = new Shader(path, ShaderSourceLanguage::HLSL);
 	shader->SetRuntimeData(
-		artifact->reflection,
-		BuildRegisteredShaderParameterStructs(artifact->sourcePath),
+		artifact.reflection,
+		BuildRegisteredShaderParameterStructs(artifact.sourcePath),
 		std::move(compiledArtifacts),
-		artifact->sourcePath,
-		artifact->subAssetKey,
-		artifact->shaderLabLightMode.empty()
-			? InferBuiltInHlslLightMode(artifact->sourcePath)
-			: artifact->shaderLabLightMode,
-			artifact->shaderLabPassState,
-            artifact->variantReflections,
-            artifact->parameterSchema,artifact->materialInterface,artifact->dependencySnapshotId);
+		artifact.sourcePath,
+		artifact.subAssetKey,
+		artifact.shaderLabLightMode.empty()
+			? InferBuiltInHlslLightMode(artifact.sourcePath)
+			: artifact.shaderLabLightMode,
+		artifact.shaderLabPassState,
+		artifact.variantReflections,
+		artifact.parameterSchema,artifact.materialInterface,artifact.dependencySnapshotId);
 	return shader;
 }
 
@@ -785,7 +783,7 @@ Shader* ShaderLoader::CreateHLSLShaderAsset(
 	const std::string& p_filePath,
 	const std::string& p_projectAssetsPath)
 {
-	NLS::Render::ShaderCompiler::ShaderCompiler compiler;
+	NLS::Render::ShaderCompiler compiler;
 	compiler.SetCacheDatabasePath(GetCacheDatabasePath(p_filePath, p_projectAssetsPath));
 	const auto prepared = PrepareShaderSource(p_filePath, p_projectAssetsPath);
 	const auto& sourceText = prepared.sourceText;
@@ -800,12 +798,12 @@ Shader* ShaderLoader::CreateHLSLShaderAsset(
         const bool compileDxil = true;
         const bool compileSpirv =
             !activeBackend.has_value() ||
-            activeBackend.value() == NLS::Render::Settings::EGraphicsBackend::METAL ||
-            activeBackend.value() == NLS::Render::Settings::EGraphicsBackend::VULKAN ||
-            activeBackend.value() == NLS::Render::Settings::EGraphicsBackend::OPENGL;
+            activeBackend.value() == NLS::Render::EGraphicsBackend::METAL ||
+            activeBackend.value() == NLS::Render::EGraphicsBackend::VULKAN ||
+            activeBackend.value() == NLS::Render::EGraphicsBackend::OPENGL;
         const bool compileGlsl =
             activeBackend.has_value() &&
-            activeBackend.value() == NLS::Render::Settings::EGraphicsBackend::OPENGL;
+            activeBackend.value() == NLS::Render::EGraphicsBackend::OPENGL;
 	ShaderCompileOptions vertexDxilOptions;
 	vertexDxilOptions.sourceLanguage = ShaderSourceLanguage::HLSL;
 	vertexDxilOptions.targetPlatform = ShaderTargetPlatform::DXIL;
@@ -833,12 +831,12 @@ Shader* ShaderLoader::CreateHLSLShaderAsset(
 	ShaderCompileOptions computeSpirvOptions = computeDxilOptions;
 	computeSpirvOptions.targetPlatform = ShaderTargetPlatform::SPIRV;
 
-	const ShaderCompilationInput vertexDxilInput{ prepared.compileFilePath, ShaderStage::Vertex, vertexDxilOptions };
-	const ShaderCompilationInput pixelDxilInput{ prepared.compileFilePath, ShaderStage::Pixel, pixelDxilOptions };
-	const ShaderCompilationInput computeDxilInput{ prepared.compileFilePath, ShaderStage::Compute, computeDxilOptions };
-	const ShaderCompilationInput vertexSpirvInput{ prepared.compileFilePath, ShaderStage::Vertex, vertexSpirvOptions };
-	const ShaderCompilationInput pixelSpirvInput{ prepared.compileFilePath, ShaderStage::Pixel, pixelSpirvOptions };
-	const ShaderCompilationInput computeSpirvInput{ prepared.compileFilePath, ShaderStage::Compute, computeSpirvOptions };
+	const ShaderCompilationInput vertexDxilInput{ prepared.compileFilePath, ShaderCompilationStage::Vertex, vertexDxilOptions };
+	const ShaderCompilationInput pixelDxilInput{ prepared.compileFilePath, ShaderCompilationStage::Pixel, pixelDxilOptions };
+	const ShaderCompilationInput computeDxilInput{ prepared.compileFilePath, ShaderCompilationStage::Compute, computeDxilOptions };
+	const ShaderCompilationInput vertexSpirvInput{ prepared.compileFilePath, ShaderCompilationStage::Vertex, vertexSpirvOptions };
+	const ShaderCompilationInput pixelSpirvInput{ prepared.compileFilePath, ShaderCompilationStage::Pixel, pixelSpirvOptions };
+	const ShaderCompilationInput computeSpirvInput{ prepared.compileFilePath, ShaderCompilationStage::Compute, computeSpirvOptions };
 
     ShaderCompilationOutput vertexDxilResult;
     ShaderCompilationOutput pixelDxilResult;
@@ -895,11 +893,11 @@ Shader* ShaderLoader::CreateHLSLShaderAsset(
         for(const auto& input:spirvReflectionInputs)
         {
             ShaderReflection reflected;std::string error;
-            if(NLS::Render::Resources::ReflectSpirvShader(input.compiledOutput.bytecode,input.input.stage,reflected,error))spirvReflections.push_back(std::move(reflected));
+            if(NLS::Render::ReflectSpirvShader(input.compiledOutput.bytecode,input.input.stage,reflected,error))spirvReflections.push_back(std::move(reflected));
             else NLS_LOG_ERROR("[SPIR-V REFLECTION] "+error);
         }
 	std::string reflectionDiagnostic;
-	if (!NLS::Render::Resources::TryMergePreferredShaderReflectionOrFallback(
+	if (!NLS::Render::TryMergePreferredShaderReflectionOrFallback(
 		dxilReflections,
 		spirvReflections,
 		reflection,
@@ -921,22 +919,22 @@ Shader* ShaderLoader::CreateHLSLShaderAsset(
 			pixelSpirvResult,
 			computeSpirvInput,
 			computeSpirvResult)
-		: NLS::Render::Assets::ShaderArtifact {};
+		: NLS::Render::ShaderArtifact {};
 
 	std::vector<ShaderCompiledArtifact> compiledArtifacts;
 	compiledArtifacts.reserve(9u);
 	if (HasUsableCompilationResult(vertexDxilResult))
-		compiledArtifacts.push_back({ ShaderStage::Vertex, ShaderTargetPlatform::DXIL, vertexDxilOptions.entryPoint, vertexDxilOptions.targetProfile, vertexDxilResult, 0u });
+		compiledArtifacts.push_back({ ShaderCompilationStage::Vertex, ShaderTargetPlatform::DXIL, vertexDxilOptions.entryPoint, vertexDxilOptions.targetProfile, vertexDxilResult, 0u });
 	if (HasUsableCompilationResult(pixelDxilResult))
-		compiledArtifacts.push_back({ ShaderStage::Pixel, ShaderTargetPlatform::DXIL, pixelDxilOptions.entryPoint, pixelDxilOptions.targetProfile, pixelDxilResult, 0u });
+		compiledArtifacts.push_back({ ShaderCompilationStage::Pixel, ShaderTargetPlatform::DXIL, pixelDxilOptions.entryPoint, pixelDxilOptions.targetProfile, pixelDxilResult, 0u });
 	if (HasUsableCompilationResult(computeDxilResult))
-		compiledArtifacts.push_back({ ShaderStage::Compute, ShaderTargetPlatform::DXIL, computeDxilOptions.entryPoint, computeDxilOptions.targetProfile, computeDxilResult, 0u });
+		compiledArtifacts.push_back({ ShaderCompilationStage::Compute, ShaderTargetPlatform::DXIL, computeDxilOptions.entryPoint, computeDxilOptions.targetProfile, computeDxilResult, 0u });
 	if (HasUsableCompilationResult(vertexSpirvResult))
-		compiledArtifacts.push_back({ ShaderStage::Vertex, ShaderTargetPlatform::SPIRV, vertexSpirvOptions.entryPoint, vertexSpirvOptions.targetProfile, vertexSpirvResult, 0u });
+		compiledArtifacts.push_back({ ShaderCompilationStage::Vertex, ShaderTargetPlatform::SPIRV, vertexSpirvOptions.entryPoint, vertexSpirvOptions.targetProfile, vertexSpirvResult, 0u });
 	if (HasUsableCompilationResult(pixelSpirvResult))
-		compiledArtifacts.push_back({ ShaderStage::Pixel, ShaderTargetPlatform::SPIRV, pixelSpirvOptions.entryPoint, pixelSpirvOptions.targetProfile, pixelSpirvResult, 0u });
+		compiledArtifacts.push_back({ ShaderCompilationStage::Pixel, ShaderTargetPlatform::SPIRV, pixelSpirvOptions.entryPoint, pixelSpirvOptions.targetProfile, pixelSpirvResult, 0u });
 	if (HasUsableCompilationResult(computeSpirvResult))
-		compiledArtifacts.push_back({ ShaderStage::Compute, ShaderTargetPlatform::SPIRV, computeSpirvOptions.entryPoint, computeSpirvOptions.targetProfile, computeSpirvResult, 0u });
+		compiledArtifacts.push_back({ ShaderCompilationStage::Compute, ShaderTargetPlatform::SPIRV, computeSpirvOptions.entryPoint, computeSpirvOptions.targetProfile, computeSpirvResult, 0u });
 	for (const auto& stage : glslFallbackArtifact.stages)
 	{
 		if (stage.targetPlatform != ShaderTargetPlatform::GLSL ||
@@ -966,23 +964,23 @@ Shader* ShaderLoader::CreateHLSLShaderAsset(
 		prepared.shaderLabPassState);
 
 	if (compileDxil && hasVertexEntryPoint && !HasUsableCompilationResult(vertexDxilResult))
-		NLS_LOG_ERROR("[HLSL][DXIL][VS] \"" + __FILE_TRACE + "\" status=" + std::to_string(static_cast<int>(vertexDxilResult.status)) + " artifact=\"" + vertexDxilResult.artifactPath + "\":\n" + vertexDxilResult.diagnostics);
+        NLS_LOG_ERROR("[HLSL][DXIL][VS] \"" + p_filePath + "\" status=" + std::to_string(static_cast<int>(vertexDxilResult.status)) + " artifact=\"" + vertexDxilResult.artifactPath + "\":\n" + vertexDxilResult.diagnostics);
 	if (compileDxil && hasPixelEntryPoint && !HasUsableCompilationResult(pixelDxilResult))
-		NLS_LOG_ERROR("[HLSL][DXIL][PS] \"" + __FILE_TRACE + "\" status=" + std::to_string(static_cast<int>(pixelDxilResult.status)) + " artifact=\"" + pixelDxilResult.artifactPath + "\":\n" + pixelDxilResult.diagnostics);
+        NLS_LOG_ERROR("[HLSL][DXIL][PS] \"" + p_filePath + "\" status=" + std::to_string(static_cast<int>(pixelDxilResult.status)) + " artifact=\"" + pixelDxilResult.artifactPath + "\":\n" + pixelDxilResult.diagnostics);
 	if (compileDxil && hasComputeEntryPoint && !HasUsableCompilationResult(computeDxilResult))
-		NLS_LOG_ERROR("[HLSL][DXIL][CS] \"" + __FILE_TRACE + "\" status=" + std::to_string(static_cast<int>(computeDxilResult.status)) + " artifact=\"" + computeDxilResult.artifactPath + "\":\n" + computeDxilResult.diagnostics);
+        NLS_LOG_ERROR("[HLSL][DXIL][CS] \"" + p_filePath + "\" status=" + std::to_string(static_cast<int>(computeDxilResult.status)) + " artifact=\"" + computeDxilResult.artifactPath + "\":\n" + computeDxilResult.diagnostics);
 	if (compileSpirv && hasVertexEntryPoint && !HasUsableCompilationResult(vertexSpirvResult))
-		NLS_LOG_ERROR("[HLSL][SPIR-V][VS] \"" + __FILE_TRACE + "\" status=" + std::to_string(static_cast<int>(vertexSpirvResult.status)) + " artifact=\"" + vertexSpirvResult.artifactPath + "\":\n" + vertexSpirvResult.diagnostics);
+        NLS_LOG_ERROR("[HLSL][SPIR-V][VS] \"" + p_filePath + "\" status=" + std::to_string(static_cast<int>(vertexSpirvResult.status)) + " artifact=\"" + vertexSpirvResult.artifactPath + "\":\n" + vertexSpirvResult.diagnostics);
 	if (compileSpirv && hasPixelEntryPoint && !HasUsableCompilationResult(pixelSpirvResult))
-		NLS_LOG_ERROR("[HLSL][SPIR-V][PS] \"" + __FILE_TRACE + "\" status=" + std::to_string(static_cast<int>(pixelSpirvResult.status)) + " artifact=\"" + pixelSpirvResult.artifactPath + "\":\n" + pixelSpirvResult.diagnostics);
+        NLS_LOG_ERROR("[HLSL][SPIR-V][PS] \"" + p_filePath + "\" status=" + std::to_string(static_cast<int>(pixelSpirvResult.status)) + " artifact=\"" + pixelSpirvResult.artifactPath + "\":\n" + pixelSpirvResult.diagnostics);
 	if (compileSpirv && hasComputeEntryPoint && !HasUsableCompilationResult(computeSpirvResult))
-		NLS_LOG_ERROR("[HLSL][SPIR-V][CS] \"" + __FILE_TRACE + "\" status=" + std::to_string(static_cast<int>(computeSpirvResult.status)) + " artifact=\"" + computeSpirvResult.artifactPath + "\":\n" + computeSpirvResult.diagnostics);
+        NLS_LOG_ERROR("[HLSL][SPIR-V][CS] \"" + p_filePath + "\" status=" + std::to_string(static_cast<int>(computeSpirvResult.status)) + " artifact=\"" + computeSpirvResult.artifactPath + "\":\n" + computeSpirvResult.diagnostics);
 	if (compileGlsl &&
-        ((HasUsableCompilationResult(vertexSpirvResult) && !HasGlslArtifactStage(glslFallbackArtifact, ShaderStage::Vertex)) ||
-		 (HasUsableCompilationResult(pixelSpirvResult) && !HasGlslArtifactStage(glslFallbackArtifact, ShaderStage::Pixel)) ||
-		 (HasUsableCompilationResult(computeSpirvResult) && !HasGlslArtifactStage(glslFallbackArtifact, ShaderStage::Compute))))
+        ((HasUsableCompilationResult(vertexSpirvResult) && !HasGlslArtifactStage(glslFallbackArtifact, ShaderCompilationStage::Vertex)) ||
+		 (HasUsableCompilationResult(pixelSpirvResult) && !HasGlslArtifactStage(glslFallbackArtifact, ShaderCompilationStage::Pixel)) ||
+		 (HasUsableCompilationResult(computeSpirvResult) && !HasGlslArtifactStage(glslFallbackArtifact, ShaderCompilationStage::Compute))))
 	{
-		NLS_LOG_ERROR("[HLSL][OpenGL] \"" + __FILE_TRACE + "\": Failed to generate GLSL artifacts from SPIR-V.");
+        NLS_LOG_ERROR("[HLSL][OpenGL] \"" + p_filePath + "\": Failed to generate GLSL artifacts from SPIR-V.");
 	}
 
 	return shader;

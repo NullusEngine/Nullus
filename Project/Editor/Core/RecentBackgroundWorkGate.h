@@ -6,7 +6,7 @@
 #include <string>
 #include <unordered_map>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
     class RecentBackgroundWorkGate
     {

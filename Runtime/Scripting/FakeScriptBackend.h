@@ -29,7 +29,7 @@ public:
     void Shutdown() override;
     ScriptStatus CaptureFrame(const ScriptFrameContext& frame) override;
     ScriptStatus LoadScript(const ScriptAsset& asset) override;
-    ScriptStatus UnloadScript(const NLS::Core::Assets::AssetId& assetId) override;
+    ScriptStatus UnloadScript(const NLS::Core::AssetId& assetId) override;
     ScriptStatus CreateInstance(const ScriptAsset& asset, NativeObjectHandle owner, ScriptInstanceHandle& output) override;
     ScriptStatus DestroyInstance(ScriptInstanceHandle instance) override;
     ScriptStatus Invoke(ScriptInstanceHandle instance, ScriptCallback callback, const ScriptInvocationContext& context) override;
@@ -52,7 +52,7 @@ public:
         ScriptCallableHandle callable,
         ScriptEventSubscriptionHandle& output) override;
     void ReleaseEventSubscription(ScriptEventSubscriptionHandle subscription) override;
-    ScriptStatus Reload(const NLS::Core::Assets::AssetId& assetId, const ScriptApiDatabase& api) override;
+    ScriptStatus Reload(const NLS::Core::AssetId& assetId, const ScriptApiDatabase& api) override;
     bool GetField(ScriptInstanceHandle instance, ScriptFieldId field, ScriptValue& output) override;
     bool SetField(ScriptInstanceHandle instance, ScriptFieldId field, const ScriptValue& value) override;
 
@@ -88,7 +88,7 @@ private:
     ScriptBackendId m_id;
     ScriptLanguage m_language;
     ScriptApiDatabase m_api;
-    std::unordered_map<NLS::Core::Assets::AssetId, ScriptAsset> m_scripts;
+    std::unordered_map<NLS::Core::AssetId, ScriptAsset> m_scripts;
     std::unordered_map<ScriptInstanceHandle, Instance> m_instances;
     std::unordered_set<ScriptInstanceHandle> m_destroyed;
     std::unordered_map<ScriptCallableHandle, Callable> m_callables;

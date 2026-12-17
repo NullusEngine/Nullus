@@ -9,16 +9,16 @@
 #include "Eventing/Event.h"
 #include "Reflection/Macros.h"
 #include "Rendering/Resources/Mesh.h"
-#include "Serialize/PPtr.h"
+#include "Serialize/ObjectRef.h"
 #include "Components/MeshFilter.generated.h"
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
-    CLASS(NLS_ENGINE_API MeshFilter, ComponentMenu("Mesh/Mesh Filter"), DisallowMultipleComponent) : public Component
+    CLASS(NLS_ENGINE_API MeshFilter, ComponentMenu("Mesh/Mesh Filter"), Tag("DisallowMultipleComponent"), Icon("editor.icon.asset.mesh")) : public Component
     {
     public:
         GENERATED_BODY()
-        using Mesh = NLS::Render::Resources::Mesh;
+        using Mesh = NLS::Render::Mesh;
 
         MeshFilter();
         MeshFilter(const MeshFilter& other);
@@ -35,12 +35,12 @@ namespace NLS::Engine::Components
         void SetMeshPath(const std::string& p_path);
 
         FUNCTION()
-        NLS::Engine::Serialize::PPtr<Mesh> GetMeshReference() const;
+        NLS::Engine::ObjectRef<Mesh> GetMeshReference() const;
         FUNCTION()
-        void SetMeshReference(NLS::Engine::Serialize::PPtr<Mesh> p_reference);
-        void SetMeshObjectIdentifier(const NLS::Engine::Serialize::ObjectIdentifier& p_identifier);
+        void SetMeshReference(NLS::Engine::ObjectRef<Mesh> p_reference);
+        void SetMeshObjectIdentifier(const NLS::Engine::ObjectIdentifier& p_identifier);
         // Records an external asset reference during deferred object graph load without forcing renderer refresh.
-        void SetDeferredMeshObjectIdentifierHint(const NLS::Engine::Serialize::ObjectIdentifier& p_identifier);
+        void SetDeferredMeshObjectIdentifierHint(const NLS::Engine::ObjectIdentifier& p_identifier);
 
         std::string GetModelPath() const;
         void SetModelPath(const std::string& p_path);
@@ -49,11 +49,11 @@ namespace NLS::Engine::Components
     private:
         void NotifyMeshChanged();
         void SetMeshObjectIdentifierInternal(
-            const NLS::Engine::Serialize::ObjectIdentifier& p_identifier,
+            const NLS::Engine::ObjectIdentifier& p_identifier,
             bool notify);
 
         PROPERTY(DisplayName("Mesh"), Getter(GetMeshReference), Setter(SetMeshReference))
-        NLS::Engine::Serialize::PPtr<Mesh> mesh;
+        NLS::Engine::ObjectRef<Mesh> mesh;
         std::shared_ptr<Mesh> m_transientMesh;
         std::string m_meshPath;
         std::string m_failedMeshPath;

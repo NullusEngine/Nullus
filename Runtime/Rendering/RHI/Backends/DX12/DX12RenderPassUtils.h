@@ -6,7 +6,7 @@
 #include "RenderDef.h"
 #include "Rendering/RHI/Core/RHICommand.h"
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
     struct NLS_RENDER_API DX12ColorClearRequest
     {

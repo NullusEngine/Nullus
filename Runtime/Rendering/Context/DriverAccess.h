@@ -13,10 +13,12 @@
 #include <string_view>
 #include <vector>
 
+#include "Rendering/Context/FrameDebugCapture.h"
 #include "Rendering/Context/FrameSubmissionTelemetry.h"
+#include "Rendering/FrameGraph/TransientResourcePool.h"
 #include "Rendering/RHI/Core/RHIEnums.h"
 #include "Rendering/RHI/Utils/DescriptorAllocator/DescriptorAllocator.h"
-#include "Rendering/UI/UiDrawDataSnapshot.h"
+#include "UI/Rendering/UiDrawDataSnapshot.h"
 #include "RenderDef.h"
 
 namespace NLS::Maths
@@ -24,18 +26,20 @@ namespace NLS::Maths
     class Vector4;
 }
 
-namespace NLS::Render::Data
+namespace NLS::Render
 {
+struct RHIUiCommandStreamSnapshot;
     enum class FramePublishState : uint8_t;
     struct PipelineState;
 }
 
-namespace NLS::Render::FrameGraph
+namespace NLS::Render
 {
     struct FrameGraphExecutionContext;
+    struct TransientResourcePoolStats;
 }
 
-namespace NLS::Render::Settings
+namespace NLS::Render
 {
     enum class EGraphicsBackend : uint8_t;
     enum class EComparaisonAlgorithm : uint8_t;
@@ -46,14 +50,14 @@ namespace NLS::Render::Settings
     struct EngineDiagnosticsSettings;
 }
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     class IMesh;
     class Material;
     struct MaterialPipelineStateOverrides;
 }
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     enum class BufferType : uint8_t;
     enum class BufferUsage : uint8_t;
@@ -65,6 +69,7 @@ namespace NLS::Render::RHI
     class RHIDevice;
     class PipelineCache;
     class RHITexture;
+    class RHIFence;
     class RHITextureView;
     class RHISwapchain;
     enum class TextureDimension : uint8_t;
@@ -78,7 +83,7 @@ namespace NLS::Render::RHI
     struct RHITextureViewDesc;
 }
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     class Driver;
     class DriverImpl;
@@ -88,7 +93,7 @@ namespace NLS::Render::Context
 
     NLS_RENDER_API Driver* TryGetLocatedDriver();
     NLS_RENDER_API Driver& RequireLocatedDriver(std::string_view ownerName = {});
-    NLS_RENDER_API std::optional<Settings::EGraphicsBackend> TryGetLocatedActiveGraphicsBackend();
+    NLS_RENDER_API std::optional<EGraphicsBackend> TryGetLocatedActiveGraphicsBackend();
     NLS_RENDER_API void MarkLocatedDriverUnsafeGpuWorkQuarantined(const std::string& reason);
     NLS_RENDER_API void MarkLocatedDriverDeviceLost(const std::string& reason);
 
@@ -117,7 +122,11 @@ namespace NLS::Render::Context
         static bool HasExplicitRHI(const Driver& driver);
         static bool IsThreadedRenderingEnabled(const Driver& driver);
         static bool IsLightGridEnabled(const Driver& driver);
-        static std::shared_ptr<RHI::RHIDevice> GetExplicitDevice(const Driver& driver);
+        static std::shared_ptr<RHIDevice> GetExplicitDevice(const Driver& driver);
+        /// @brief Captures the active window's swapchain before building a threaded scene.
+        /// @param driver Graphics driver owning the frame.
+        /// @return Captured presentation target or null for a headless driver.
+        static std::shared_ptr<RHISwapchain> CaptureSwapchain(const Driver& driver);
         static void PrepareSwapchainSceneOutput(Driver& driver, RenderScenePackage& package);
         static bool TryEnqueueRenderFrame(
             Driver& driver,
@@ -157,11 +166,41 @@ namespace NLS::Render::Context
             uint32_t y,
             uint32_t width,
             uint32_t height);
-        static Data::PipelineState CreatePipelineState(const Driver& driver);
+        static PipelineState CreatePipelineState(const Driver& driver);
         static bool SupportsEditorPickingReadback(const Driver& driver);
-        static FrameGraph::FrameGraphExecutionContext CreateFrameGraphExecutionContext(const Driver& driver);
+        static FrameGraphExecutionContext CreateFrameGraphExecutionContext(const Driver& driver);
         static std::optional<size_t> GetActiveFrameContextSlotIndex(const Driver& driver);
         static size_t GetFrameContextSlotCount(const Driver& driver);
+
+        /**
+         * Fence that proves the active frame slot's GPU work finished.
+         *
+         * Pooled transients must be handed back with this fence so they cannot be
+         * reissued while the GPU still reads them. Returns null when no frame
+         * context is active; callers must then create/destroy directly instead of
+         * pooling, because there is no proof point.
+         */
+        static std::shared_ptr<RHIFence> GetActiveFrameRetirementFence(const Driver& driver);
+
+        /**
+         * Acquires a pooled transient texture for the active frame.
+         *
+         * Returns null when the pool is unavailable, so callers keep their
+         * direct-create fallback. The caller owns the returned texture and must
+         * hand it back through ReleaseTransientTexture.
+         */
+        static std::shared_ptr<RHITexture> AcquireTransientTexture(
+            const Driver& driver,
+            const RHITextureDesc& desc);
+
+        /**
+         * Returns a transient texture to the pool, bound to the active frame's
+         * retirement fence. Falls back to dropping the pointer (immediate
+         * release) when no fence exists.
+         */
+        static void ReleaseTransientTexture(
+            const Driver& driver,
+            const std::shared_ptr<RHITexture>& texture);
         static size_t GetFrameResourceSlotCount(const Driver& driver);
         static std::optional<size_t> ReserveReusableFrameContextSlotIndex(Driver& driver);
         static std::optional<size_t> ReserveReusableFrameContextSlotIndexForPreparedPublication(
@@ -175,39 +214,39 @@ namespace NLS::Render::Context
             bool targetsSwapchain = false);
         static bool ReleaseReservedFrameContextSlotIndex(Driver& driver, size_t slotIndex);
         static std::optional<size_t> GetReservedFrameContextSlotIndex(const Driver& driver);
-        static std::shared_ptr<RHI::RHICommandBuffer> GetActiveExplicitCommandBuffer(const Driver& driver);
-        static std::shared_ptr<RHI::RHITextureView> GetSwapchainBackbufferView(const Driver& driver);
-        static std::shared_ptr<RHI::RHITextureView> GetSwapchainDepthStencilView(const Driver& driver);
-        static std::shared_ptr<RHI::RHITexture> ResolveReadbackTexture(const Driver& driver);
+        static std::shared_ptr<RHICommandBuffer> GetActiveExplicitCommandBuffer(const Driver& driver);
+        static std::shared_ptr<RHITextureView> GetSwapchainBackbufferView(const Driver& driver);
+        static std::shared_ptr<RHITextureView> GetSwapchainDepthStencilView(const Driver& driver);
+        static std::shared_ptr<RHITexture> ResolveReadbackTexture(const Driver& driver);
         static bool HasCompletedReadbackTexture(
             const Driver& driver,
-            const std::shared_ptr<RHI::RHITexture>& texture);
+            const std::shared_ptr<RHITexture>& texture);
         static bool HasCompletedReadbackTexture(
             const Driver& driver,
-            const std::shared_ptr<RHI::RHITexture>& texture,
+            const std::shared_ptr<RHITexture>& texture,
             uint64_t generation);
         static uint64_t BeginReadbackTextureSubmission(
             const Driver& driver,
-            const std::shared_ptr<RHI::RHITexture>& texture);
+            const std::shared_ptr<RHITexture>& texture);
         static bool SetActiveReadbackTexture(
             const Driver& driver,
-            const std::shared_ptr<RHI::RHITexture>& texture,
+            const std::shared_ptr<RHITexture>& texture,
             uint64_t generation = 0u);
         static void InvalidateCompletedReadbackTexture(
             const Driver& driver,
-            const std::shared_ptr<RHI::RHITexture>& texture);
-        static std::shared_ptr<RHI::PipelineCache> GetPipelineCache(const Driver& driver);
-        static std::shared_ptr<RHI::DescriptorAllocator> GetActiveDescriptorAllocator(const Driver& driver);
+            const std::shared_ptr<RHITexture>& texture);
+        static std::shared_ptr<PipelineCache> GetPipelineCache(const Driver& driver);
+        static std::shared_ptr<DescriptorAllocator> GetActiveDescriptorAllocator(const Driver& driver);
 
-        static std::shared_ptr<RHI::RHIBindingLayout> CreateExplicitBindingLayout(
+        static std::shared_ptr<RHIBindingLayout> CreateExplicitBindingLayout(
             const Driver& driver,
-            const RHI::RHIBindingLayoutDesc& desc);
+            const RHIBindingLayoutDesc& desc);
 
-        static std::shared_ptr<RHI::RHIBindingSet> CreateExplicitBindingSet(
+        static std::shared_ptr<RHIBindingSet> CreateExplicitBindingSet(
             const Driver& driver,
-            const RHI::RHIBindingSetDesc& desc,
-            RHI::DescriptorAllocationLifetime allocationLifetime =
-                RHI::DescriptorAllocationLifetime::TransientFrame);
+            const RHIBindingSetDesc& desc,
+            DescriptorAllocationLifetime allocationLifetime =
+                DescriptorAllocationLifetime::TransientFrame);
 
         static void ReadPixels(
             const Driver& driver,
@@ -215,60 +254,60 @@ namespace NLS::Render::Context
             uint32_t y,
             uint32_t width,
             uint32_t height,
-            Settings::EPixelDataFormat format,
-            Settings::EPixelDataType type,
+            EPixelDataFormat format,
+            EPixelDataType type,
             void* data);
         static void ReadPixels(
             const Driver& driver,
-            const std::shared_ptr<RHI::RHITexture>& texture,
+            const std::shared_ptr<RHITexture>& texture,
             uint32_t x,
             uint32_t y,
             uint32_t width,
             uint32_t height,
-            Settings::EPixelDataFormat format,
-            Settings::EPixelDataType type,
+            EPixelDataFormat format,
+            EPixelDataType type,
             void* data);
-        static RHI::RHIReadbackResult ReadPixelsChecked(
+        static RHIReadbackResult ReadPixelsChecked(
             const Driver& driver,
             uint32_t x,
             uint32_t y,
             uint32_t width,
             uint32_t height,
-            Settings::EPixelDataFormat format,
-            Settings::EPixelDataType type,
+            EPixelDataFormat format,
+            EPixelDataType type,
             void* data);
-        static RHI::RHIReadbackResult ReadPixelsChecked(
+        static RHIReadbackResult ReadPixelsChecked(
             const Driver& driver,
-            const std::shared_ptr<RHI::RHITexture>& texture,
+            const std::shared_ptr<RHITexture>& texture,
             uint32_t x,
             uint32_t y,
             uint32_t width,
             uint32_t height,
-            Settings::EPixelDataFormat format,
-            Settings::EPixelDataType type,
+            EPixelDataFormat format,
+            EPixelDataType type,
             void* data);
-        static RHI::RHIReadbackResult BeginReadPixels(
+        static RHIReadbackResult BeginReadPixels(
             const Driver& driver,
             uint32_t x,
             uint32_t y,
             uint32_t width,
             uint32_t height,
-            Settings::EPixelDataFormat format,
-            Settings::EPixelDataType type,
+            EPixelDataFormat format,
+            EPixelDataType type,
             void* data);
-        static RHI::RHIReadbackResult BeginReadPixels(
+        static RHIReadbackResult BeginReadPixels(
             const Driver& driver,
-            const std::shared_ptr<RHI::RHITexture>& texture,
+            const std::shared_ptr<RHITexture>& texture,
             uint32_t x,
             uint32_t y,
             uint32_t width,
             uint32_t height,
-            Settings::EPixelDataFormat format,
-            Settings::EPixelDataType type,
+            EPixelDataFormat format,
+            EPixelDataType type,
             void* data);
-        static RHI::RHIReadbackResult PollReadbackCompletion(
+        static RHIReadbackResult PollReadbackCompletion(
             const Driver& driver,
-            const RHI::RHIReadbackResult& readback);
+            const RHIReadbackResult& readback);
 
         static void Clear(
             Driver& driver,
@@ -276,8 +315,8 @@ namespace NLS::Render::Context
             bool depthBuffer,
             bool stencilBuffer,
             const Maths::Vector4& color);
-        static const Settings::EngineDiagnosticsSettings& GetDiagnosticsSettings(const Driver& driver);
-        static void SetDiagnosticsSettings(Driver& driver, const Settings::EngineDiagnosticsSettings& settings);
+        static const EngineDiagnosticsSettings& GetDiagnosticsSettings(const Driver& driver);
+        static void SetDiagnosticsSettings(Driver& driver, const EngineDiagnosticsSettings& settings);
     };
 
     struct NLS_RENDER_API DriverUIAccess final
@@ -290,11 +329,11 @@ namespace NLS::Render::Context
             // Preserve the original aggregate-initializer order for
             // standalone uploads; atlas fields are optional extensions.
             std::string debugName;
-            RHI::TextureColorSpace colorSpace = RHI::TextureColorSpace::Linear;
+            TextureColorSpace colorSpace = TextureColorSpace::Linear;
             // The historical request name is retained for source compatibility.
             // Non-RGBA8 reduced artifacts use their native format and pitches;
             // atlas uploads remain RGBA8-only.
-            RHI::TextureFormat format = RHI::TextureFormat::RGBA8;
+            TextureFormat format = TextureFormat::RGBA8;
             uint32_t rowPitch = 0u;
             uint32_t slicePitch = 0u;
             // Non-empty page keys route the upload into an existing atlas page
@@ -303,14 +342,18 @@ namespace NLS::Render::Context
             uint32_t atlasPageSize = 0u;
             uint32_t atlasX = 0u;
             uint32_t atlasY = 0u;
+            std::shared_ptr<class RHITexture> targetTexture;
+            std::shared_ptr<class RHITextureView> targetTextureView;
+            uint32_t targetX = 0u;
+            uint32_t targetY = 0u;
         };
 
         struct Rgba8TextureUploadResult
         {
             bool ready = false;
             bool success = false;
-            std::shared_ptr<RHI::RHITexture> texture;
-            std::shared_ptr<RHI::RHITextureView> textureView;
+            std::shared_ptr<RHITexture> texture;
+            std::shared_ptr<RHITextureView> textureView;
             uint32_t width = 0u;
             uint32_t height = 0u;
             std::string diagnostic;
@@ -318,17 +361,18 @@ namespace NLS::Render::Context
 
         struct UICompositionSyncBoundary
         {
-            RHI::NativeHandle sceneToUiWaitSemaphore;
-            RHI::NativeHandle uiToPresentSignalSemaphore;
+            NativeHandle sceneToUiWaitSemaphore;
+            NativeHandle uiToPresentSignalSemaphore;
             uint64_t uiToPresentSignalValue = 0u;
         };
 
-        static RHI::NativeRenderDeviceInfo GetNativeDeviceInfo(const Driver& driver);
+        static NativeRenderDeviceInfo GetNativeDeviceInfo(const Driver& driver);
         static void MarkUnsafeGpuWorkQuarantined(Driver& driver, const std::string& reason);
         static void MarkDeviceLost(Driver& driver, const std::string& reason);
         static void ReleaseUITextureHandles(Driver& driver);
         static void PresentSwapchain(Driver& driver);
-        static void SetPolygonMode(Driver& driver, Settings::ERasterizationMode mode);
+        static uint64_t GetSuccessfulPresentationCount(const Driver& driver);
+        static void SetPolygonMode(Driver& driver, ERasterizationMode mode);
         static bool IsRenderDocAvailable(const Driver& driver);
         static bool ShouldForceRenderDocCaptureFrameRender(const Driver& driver);
         static bool QueueRenderDocCapture(Driver& driver, const std::string& label = {});
@@ -341,9 +385,16 @@ namespace NLS::Render::Context
         static void SetRenderDocAutoOpenEnabled(Driver& driver, bool enabled);
         static void SetRenderDocEnabled(Driver& driver, bool enabled);
         static bool IsRenderDocEnabled(const Driver& driver);
+        static void PublishUiRenderCommands(
+            Driver& driver,
+            std::shared_ptr<const RHIUiCommandStreamSnapshot> commands);
+
+        static std::shared_ptr<const RHIUiCommandStreamSnapshot> ConsumePendingUiRenderCommands(
+            Driver& driver);
+
         static void PublishUiDrawDataSnapshot(
             Driver& driver,
-            std::shared_ptr<const UI::UiDrawDataSnapshot> snapshot);
+            std::shared_ptr<const NLS::UI::UiDrawDataSnapshot> snapshot);
         static bool PublishUiOnlyFrame(
             Driver& driver,
             uint32_t renderWidth,
@@ -352,31 +403,55 @@ namespace NLS::Render::Context
             uint64_t* publishedFrameId = nullptr,
             // False leaves pending UI data untouched when no slot is immediately reusable.
             bool waitForRetirement = true);
-        static std::shared_ptr<const UI::UiDrawDataSnapshot> ConsumePendingUiDrawDataSnapshot(
+        /**
+         * @brief Takes the pending overlay only if it belongs to the destination window.
+         * @param driver Owner of the pending snapshot.
+         * @param consumedGeneration Optional token for restoring an unconsumed snapshot.
+         * @param observedPresentationInvalidationGeneration Optional presentation revision.
+         * @param destination Optional target package that receives the sampled texture identities.
+         * @return The captured overlay, or null if no matching snapshot is pending.
+         */
+        static std::shared_ptr<const NLS::UI::UiDrawDataSnapshot> ConsumePendingUiDrawDataSnapshot(
             Driver& driver,
             uint64_t* consumedGeneration = nullptr,
-            uint64_t* observedPresentationInvalidationGeneration = nullptr);
+            uint64_t* observedPresentationInvalidationGeneration = nullptr,
+            RenderScenePackage* destination = nullptr);
         static bool RestoreConsumedUiDrawDataSnapshotIfUnchanged(
             Driver& driver,
-            std::shared_ptr<const UI::UiDrawDataSnapshot> snapshot,
+            std::shared_ptr<const NLS::UI::UiDrawDataSnapshot> snapshot,
             uint64_t consumedGeneration);
-        static UI::UiTextureId RegisterUiTextureView(
+        static NLS::UI::UiTextureId RegisterUiTextureView(
             Driver& driver,
-            const std::shared_ptr<RHI::RHITextureView>& textureView,
-            UI::UiTextureSynchronizationScope synchronizationScope);
+            const std::shared_ptr<RHITextureView>& textureView,
+            NLS::UI::UiTextureSynchronizationScope synchronizationScope);
+        /**
+         * @brief Replays the selected event prefix against isolated render targets.
+         * @param driver Driver that owns the captured resources.
+         * @param stream Commands ordered by the submitted event sequence.
+         * @param targetEventIndex Inclusive event limit.
+         * @param error Diagnostic when replay cannot produce an attachment.
+         * @param attachment Color slot, -1 for depth or -2 for stencil.
+         * @return Completed target for display or readback, or null on failure.
+         */
+        static std::shared_ptr<RHITexture> ReplayFrameDebugToEvent(
+            Driver& driver,
+            const std::vector<FrameReplayCommand>& stream,
+            size_t targetEventIndex,
+            std::string& error,
+            int32_t attachment = 0);
         static void ReleaseUiTextureView(
             Driver& driver,
-            const std::shared_ptr<RHI::RHITextureView>& textureView);
+            const std::shared_ptr<RHITextureView>& textureView);
         // Invalid or unregistered views are ignored because they cannot affect UI presentation.
         static void NotifyUiTextureContentChanged(
             Driver& driver,
-            const std::shared_ptr<RHI::RHITextureView>& textureView);
+            const std::shared_ptr<RHITextureView>& textureView);
         static void NotifyUiTextureContentChanged(
             Driver& driver,
             const std::vector<uint64_t>& textureIdentities);
         static void RecordUiOverlayPresentationSucceeded(
             Driver& driver,
-            const std::shared_ptr<const UI::UiDrawDataSnapshot>& snapshot,
+            const std::shared_ptr<const NLS::UI::UiDrawDataSnapshot>& snapshot,
             uint64_t observedPresentationInvalidationGeneration);
         static uint64_t RequestUiRgba8TextureUpload(
             Driver& driver,
@@ -392,11 +467,11 @@ namespace NLS::Render::Context
         static void NotifyUiOverlaySwapchainWillResize(Driver& driver);
 
         // UI synchronization - get the semaphore UI should wait on before rendering
-        static RHI::NativeHandle GetRenderFinishedSemaphore(Driver& driver);
+        static NativeHandle GetRenderFinishedSemaphore(Driver& driver);
         static UICompositionSyncBoundary BuildUICompositionSyncBoundary(Driver& driver);
-        static void SetUICompositionSignal(Driver& driver, RHI::NativeHandle semaphore, uint64_t value);
+        static void SetUICompositionSignal(Driver& driver, NativeHandle semaphore, uint64_t value);
         // UI synchronization - set the semaphore UI signals after rendering (Present waits on this)
-        static void SetUISignalSemaphore(Driver& driver, RHI::NativeHandle semaphore, uint64_t value);
+        static void SetUISignalSemaphore(Driver& driver, NativeHandle semaphore, uint64_t value);
     };
 
     struct NLS_RENDER_API DriverResourceAccess final
@@ -456,26 +531,36 @@ namespace NLS::Render::Context
             uint64_t requestId);
         static TextureRuntimeUploadDiagnostics GetTextureRuntimeUploadDiagnostics(
             const Driver& driver);
+
+        struct TransientPoolDiagnostics
+        {
+            TransientResourcePoolStats stats{};
+            bool quarantined = false;
+            std::string quarantineDiagnostic;
+        };
+
+        /** Pool telemetry for editor panels; empty stats when no pool exists. */
+        static TransientPoolDiagnostics GetTransientPoolDiagnostics(const Driver& driver);
     };
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
     struct NLS_RENDER_API DriverTestAccess final
     {
-        static void SetExplicitDevice(Driver& driver, std::shared_ptr<RHI::RHIDevice> explicitDevice);
+        static void SetExplicitDevice(Driver& driver, std::shared_ptr<RHIDevice> explicitDevice);
         static void RebuildExplicitFrameContexts(Driver& driver, size_t frameContextCount);
-        static void SetExplicitSwapchain(Driver& driver, std::shared_ptr<RHI::RHISwapchain> explicitSwapchain);
-        static RHI::RHIFrameContext& EnsureFrameContext(Driver& driver, size_t index);
+        static void SetExplicitSwapchain(Driver& driver, std::shared_ptr<RHISwapchain> explicitSwapchain);
+        static RHIFrameContext& EnsureFrameContext(Driver& driver, size_t index);
         static void SetFrameContextDescriptorAllocator(
             Driver& driver,
             size_t index,
-            std::shared_ptr<RHI::DescriptorAllocator> descriptorAllocator);
-        static const RHI::RHIFrameContext* PeekFrameContext(const Driver& driver, size_t index);
+            std::shared_ptr<DescriptorAllocator> descriptorAllocator);
+        static const RHIFrameContext* PeekFrameContext(const Driver& driver, size_t index);
         static void SetCompletedReadbackTexture(
             Driver& driver,
-            std::shared_ptr<RHI::RHITexture> texture);
+            std::shared_ptr<RHITexture> texture);
         static void SetCompletedReadbackTexture(
             Driver& driver,
-            std::shared_ptr<RHI::RHITexture> texture,
+            std::shared_ptr<RHITexture> texture,
             uint64_t generation);
         static size_t GetRetainedThreadedSubmitResourceCount(const Driver& driver);
 #if defined(NLS_ENABLE_TEST_HOOKS)

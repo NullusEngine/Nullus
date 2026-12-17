@@ -3,7 +3,7 @@
 #include "BaseDef.h"
 #include "TaskGraph/TaskGraph.h"
 
-namespace NLS::Base::TaskGraph
+namespace NLS::Base
 {
     NLS_BASE_API bool InitializeGlobalTaskGraph(const TaskGraphConfig& config = {});
     // Lazily starts on first creation; after explicit shutdown, use Initialize

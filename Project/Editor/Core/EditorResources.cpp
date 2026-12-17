@@ -1,6 +1,6 @@
-#include <UI/GUIDrawer.h>
-
 #include <algorithm>
+#include "Core/Filesystem/FileSystem.h"
+#include "UI/Rendering/UIDrawSnapshot.h"
 #include <cctype>
 #include <chrono>
 #include <filesystem>
@@ -20,7 +20,9 @@
 #include <Rendering/Resources/Texture2D.h>
 #include <Rendering/Settings/ETextureFilteringMode.h>
 #include <Utils/PathParser.h>
-#include <UI/UIManager.h>
+#include <Rendering/Context/Driver.h>
+#include <Rendering/Context/DriverAccess.h>
+#include <UI/Rendering/UiDrawDataSnapshot.h>
 
 #include "Assets/AssetIconResolver.h"
 #include "Core/EditorResources.h"
@@ -29,8 +31,10 @@
 #include "Icons/IconPainter.h"
 #include "Icons/IconService.h"
 #include "Resources/RawTextures.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
 using namespace NLS;
+using namespace NLS::Editor;
 
 #ifndef NLS_HAS_ASSIMP_FBX_IMPORTER
 #define NLS_HAS_ASSIMP_FBX_IMPORTER 0
@@ -89,15 +93,15 @@ namespace
     bool LoadEditorHelperMeshData(
         Parser& parser,
         const std::filesystem::path& sourcePath,
-        std::vector<NLS::Render::Resources::Parsers::ParsedMeshData>& meshes,
+        std::vector<NLS::Render::ParsedMeshData>& meshes,
         std::vector<std::string>& materials)
     {
         return parser.LoadModelData(
             sourcePath.string(),
             meshes,
             materials,
-            NLS::Render::Resources::Parsers::EModelParserFlags::TRIANGULATE |
-                NLS::Render::Resources::Parsers::EModelParserFlags::GLOBAL_SCALE,
+            NLS::Render::EModelParserFlags::TRIANGULATE |
+                NLS::Render::EModelParserFlags::GLOBAL_SCALE,
             nullptr,
             true);
     }
@@ -106,19 +110,19 @@ namespace
         const std::filesystem::path& sourcePath,
         const std::filesystem::path& artifactPath)
     {
-        std::vector<NLS::Render::Resources::Parsers::ParsedMeshData> meshes;
+        std::vector<NLS::Render::ParsedMeshData> meshes;
         std::vector<std::string> materials;
         bool loaded = false;
 #if NLS_HAS_ASSIMP_FBX_IMPORTER
         {
-            NLS::Render::Resources::Parsers::AssimpParser parser;
+            NLS::Render::AssimpParser parser;
             loaded = LoadEditorHelperMeshData(parser, sourcePath, meshes, materials);
         }
 #endif
 #if NLS_HAS_AUTODESK_FBX_SDK
         if (!loaded)
         {
-            NLS::Render::Resources::Parsers::FbxSdkParser parser;
+            NLS::Render::FbxSdkParser parser;
             loaded = LoadEditorHelperMeshData(parser, sourcePath, meshes, materials);
         }
 #endif
@@ -131,15 +135,16 @@ namespace
         }
 
         std::error_code error;
-        std::filesystem::create_directories(artifactPath.parent_path(), error);
-        if (error)
+std::string directoryDiagnostics;
+    if (!artifactPath.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(artifactPath.parent_path().string(), &directoryDiagnostics))
+
             return false;
 
-        NLS::Render::Assets::MeshArtifactData artifact;
+        NLS::Render::MeshArtifactData artifact;
         artifact.vertices = meshes.front().vertices;
         artifact.indices = meshes.front().indices;
         artifact.materialIndex = meshes.front().materialIndex;
-        const auto bytes = NLS::Render::Assets::SerializeMeshArtifact(artifact);
+        const auto bytes = NLS::Render::SerializeMeshArtifact(artifact);
         if (bytes.empty())
             return false;
 
@@ -166,7 +171,7 @@ namespace
             "Models" /
             NLS::Guid::NewDeterministic("EditorHelperMeshArtifact:" + meshId).ToString();
         std::error_code error;
-        if (std::filesystem::is_regular_file(resourcePath, error))
+        if (NLS::Core::FilesystemQuery::IsRegularFile(resourcePath).value)
             return resourcePath;
 
         if (GenerateEditorHelperMeshArtifact(sourcePath, resourcePath))
@@ -177,11 +182,11 @@ namespace
 
 }
 
-Editor::Core::EditorResources::EditorResources(
+EditorResources::EditorResources(
     const std::string& p_editorAssetsPath,
     const std::string& p_projectAssetsPath)
 {
-    using namespace NLS::Render::Resources::Loaders;
+    using namespace NLS::Render;
     const auto constructorStart = Clock::now();
     m_projectAssetsPath = p_projectAssetsPath;
 
@@ -189,30 +194,29 @@ Editor::Core::EditorResources::EditorResources(
     const auto editorAssetsPath = StripTrailingEmptyFilename(std::filesystem::path(p_editorAssetsPath));
     m_catalog.SetDevelopmentAssetsRoot(editorAssetsPath.parent_path());
 
-    const auto firstFilterEditor = NLS::Render::Settings::ETextureFilteringMode::LINEAR;
-    const auto secondFilterEditor = NLS::Render::Settings::ETextureFilteringMode::LINEAR;
-    const auto firstFilterBillboard = NLS::Render::Settings::ETextureFilteringMode::NEAREST;
-    const auto secondFilterBillboard = NLS::Render::Settings::ETextureFilteringMode::NEAREST;
+    const auto firstFilterEditor = NLS::Render::ETextureFilteringMode::LINEAR;
+    const auto secondFilterEditor = NLS::Render::ETextureFilteringMode::LINEAR;
+    const auto firstFilterBillboard = NLS::Render::ETextureFilteringMode::NEAREST;
+    const auto secondFilterBillboard = NLS::Render::ETextureFilteringMode::NEAREST;
 
     // Icon textures are owned by IconService: lazy loading, per-file dedup,
     // DPI tier selection and deferred GPU retirement. editor.icon.* lookups in
     // GetTexture below delegate here for legacy callers (Asset Browser, etc.).
-    m_iconRegistry = std::make_unique<Icons::IconRegistry>(Icons::IconRegistry::CreateDefault());
+    m_iconRegistry = std::make_unique<IconRegistry>(IconRegistry::CreateDefault());
 
-    Icons::IconServiceBindings iconBindings;
+    IconServiceBindings iconBindings;
     iconBindings.resolvePath = [this](const std::string_view id)
     {
         return m_catalog.ResolvePath(id, EditorResourceBackendMode::Development);
     };
     iconBindings.fileExists = [](const std::string& path)
     {
-        std::error_code error;
-        return std::filesystem::is_regular_file(path, error);
+        return NLS::Core::FilesystemQuery::IsRegularFile(path).value;
     };
     iconBindings.loadTexture = [firstFilterEditor, secondFilterEditor](const std::string& path)
-        -> std::optional<Icons::IconTexture>
+        -> std::optional<IconTexture>
     {
-        auto* texture = TextureLoader::CreateFromImageFile(
+        auto* texture = NLS::Render::TextureLoader::CreateFromImageFile(
             path, firstFilterEditor, secondFilterEditor, false);
         if (texture == nullptr)
             return std::nullopt;
@@ -220,38 +224,41 @@ Editor::Core::EditorResources::EditorResources(
         auto view = texture->GetOrCreateExplicitTextureView("IconService:" + path);
         if (view == nullptr)
         {
-            TextureLoader::Destroy(texture);
+            NLS::Render::TextureLoader::Destroy(texture);
             return std::nullopt;
         }
 
-        return Icons::IconTexture{ texture, std::move(view) };
+        return IconTexture{ texture, std::move(view) };
     };
-    iconBindings.destroyTexture = [](NLS::Render::Resources::Texture2D* texture)
+    iconBindings.destroyTexture = [](NLS::Render::Texture2D* texture)
     {
-        TextureLoader::Destroy(texture);
+        NLS::Render::TextureLoader::Destroy(texture);
     };
-    iconBindings.registerTextureView = [](const std::shared_ptr<NLS::Render::RHI::RHITextureView>& view)
+    iconBindings.registerTextureView = [](const std::shared_ptr<NLS::Render::RHITextureView>& view)
     {
-        if (!NLS::Core::ServiceLocator::Contains<NLS::UI::UIManager>())
-            return NLS::Render::UI::UiTextureId {};
-        return NLS::Core::ServiceLocator::Get<NLS::UI::UIManager>().RegisterStaticTextureView(view);
+        if (!NLS::Core::ServiceLocator::Contains<NLS::Render::Driver>())
+            return NLS::UI::UiTextureId{};
+        return NLS::Render::DriverUIAccess::RegisterUiTextureView(
+            NLS::Core::ServiceLocator::Get<NLS::Render::Driver>(), view,
+            NLS::UI::UiTextureSynchronizationScope::PreviousFrameOrStatic);
     };
-    iconBindings.releaseTextureView = [](const std::shared_ptr<NLS::Render::RHI::RHITextureView>& view)
+    iconBindings.releaseTextureView = [](const std::shared_ptr<NLS::Render::RHITextureView>& view)
     {
-        if (NLS::Core::ServiceLocator::Contains<NLS::UI::UIManager>())
-            NLS::Core::ServiceLocator::Get<NLS::UI::UIManager>().ReleaseStaticTextureView(view);
+        if (NLS::Core::ServiceLocator::Contains<NLS::Render::Driver>())
+            NLS::Render::DriverUIAccess::ReleaseUiTextureView(NLS::Core::ServiceLocator::Get<NLS::Render::Driver>(), view);
     };
+
     iconBindings.logWarning = [](const std::string_view message)
     {
         NLS_LOG_WARNING(std::string(message));
     };
     iconBindings.findAtlasFrame = [](const std::string_view id, const std::uint32_t pixels)
-        -> const Icons::IconAtlasFrame*
+        -> const IconAtlasFrame*
     {
         static const auto frames = []
         {
-            std::unordered_map<std::string, Icons::IconAtlasFrame> map;
-            for (const auto& entry : Icons::GeneratedIconAtlasEntries())
+            std::unordered_map<std::string, IconAtlasFrame> map;
+            for (const auto& entry : GeneratedIconAtlasEntries())
             {
                 map.emplace(
                     std::string(entry.iconId) + '\x1f' + std::to_string(entry.pixels),
@@ -269,8 +276,8 @@ Editor::Core::EditorResources::EditorResources(
         return m_catalog.ResolvePath(pageId, EditorResourceBackendMode::Development);
     };
 
-    m_iconService = std::make_unique<Icons::IconService>(*m_iconRegistry, std::move(iconBindings));
-    m_iconPainter = std::make_unique<Icons::IconPainter>(*m_iconService);
+    m_iconService = std::make_unique<IconService>(*m_iconRegistry, std::move(iconBindings));
+    m_iconPainter = std::make_unique<IconPainter>(*m_iconService);
 
     // Scene billboards stay standalone textures owned by EditorResources; the
     // renderer samples them through GetTexture and never goes through IconPainter.
@@ -286,7 +293,7 @@ Editor::Core::EditorResources::EditorResources(
             continue;
         }
 
-        auto* texture = TextureLoader::CreateFromImageFile(
+        auto* texture = NLS::Render::TextureLoader::CreateFromImageFile(
             sourcePath->string(), firstFilterBillboard, secondFilterBillboard, false);
         if (texture == nullptr)
         {
@@ -312,8 +319,11 @@ Editor::Core::EditorResources::EditorResources(
 
     {
         std::vector<uint64_t> raw = EMPTY_TEXTURE;
-        m_textures["Empty_Texture"] = TextureLoader::CreateFromMemory(reinterpret_cast<uint8_t*>(raw.data()), 64, 64, firstFilterEditor, secondFilterEditor, false);
-        UI::GUIDrawer::ProvideEmptyTexture(*m_textures["Empty_Texture"]);
+        // The placeholder texture is kept for panels that need a neutral image
+        // when no resource is assigned. It used to be published through the
+        // legacy GUIDrawer static; that path is gone, so the texture now lives
+        // only here where it is created.
+        m_textures["Empty_Texture"] = NLS::Render::TextureLoader::CreateFromMemory(reinterpret_cast<uint8_t*>(raw.data()), 64, 64, firstFilterEditor, secondFilterEditor, false);
     }
 
     NLS_LOG_INFO(
@@ -321,26 +331,26 @@ Editor::Core::EditorResources::EditorResources(
         std::to_string(MillisecondsSince(constructorStart)) + " ms");
 }
 
-Editor::Core::EditorResources::~EditorResources()
+EditorResources::~EditorResources()
 {
-    std::unordered_set<NLS::Render::Resources::Texture2D*> destroyedTextures;
+    std::unordered_set<NLS::Render::Texture2D*> destroyedTextures;
     for (auto [id, texture] : m_textures)
     {
         if (destroyedTextures.insert(texture).second)
-            NLS::Render::Resources::Loaders::TextureLoader::Destroy(texture);
+            NLS::Render::TextureLoader::Destroy(texture);
     }
 
     for (auto [id, shader] : m_shaders)
-        NLS::Render::Resources::Loaders::ShaderLoader::Destroy(shader);
+        NLS::Render::ShaderLoader::Destroy(shader);
 }
 
-const char* Editor::Core::EditorResources::GetFileIconId(const std::string& p_filename)
+const char* EditorResources::GetFileIconId(const std::string& p_filename)
 {
-    return NLS::Editor::Assets::AssetIconResolver::IconIdCString(
-        NLS::Editor::Assets::AssetIconResolver::Default().ResolvePath(p_filename));
+    return NLS::Editor::AssetIconResolver::IconIdCString(
+        NLS::Editor::AssetIconResolver::Default().ResolvePath(p_filename));
 }
 
-NLS::Render::Resources::Texture2D* Editor::Core::EditorResources::GetTexture(const std::string& p_id)
+NLS::Render::Texture2D* EditorResources::GetTexture(const std::string& p_id)
 {
     if (const auto found = m_textures.find(p_id); found != m_textures.end())
         return found->second;
@@ -348,22 +358,22 @@ NLS::Render::Resources::Texture2D* Editor::Core::EditorResources::GetTexture(con
     return nullptr;
 }
 
-NLS::Editor::Icons::IconRegistry& Editor::Core::EditorResources::GetIconRegistry()
+NLS::Editor::IconRegistry& EditorResources::GetIconRegistry()
 {
     return *m_iconRegistry;
 }
 
-NLS::Editor::Icons::IconService& Editor::Core::EditorResources::GetIconService()
+NLS::Editor::IconService& EditorResources::GetIconService()
 {
     return *m_iconService;
 }
 
-NLS::Editor::Icons::IconPainter& Editor::Core::EditorResources::GetIconPainter()
+NLS::Editor::IconPainter& EditorResources::GetIconPainter()
 {
     return *m_iconPainter;
 }
 
-NLS::Render::Resources::Mesh* Editor::Core::EditorResources::GetMesh(const std::string& p_id)
+NLS::Render::Mesh* EditorResources::GetMesh(const std::string& p_id)
 {
     if (const auto found = m_meshes.find(p_id); found != m_meshes.end())
         return found->second;
@@ -371,7 +381,7 @@ NLS::Render::Resources::Mesh* Editor::Core::EditorResources::GetMesh(const std::
     return LoadMesh(p_id);
 }
 
-NLS::Render::Resources::Shader* Editor::Core::EditorResources::GetShader(const std::string& p_id)
+NLS::Render::Shader* EditorResources::GetShader(const std::string& p_id)
 {
     if (const auto found = m_shaders.find(p_id); found != m_shaders.end())
         return found->second;
@@ -379,18 +389,18 @@ NLS::Render::Resources::Shader* Editor::Core::EditorResources::GetShader(const s
     return LoadShader(p_id);
 }
 
-NLS::Render::Resources::Shader* Editor::Core::EditorResources::GetLoadedShader(const std::string& p_id) const
+NLS::Render::Shader* EditorResources::GetLoadedShader(const std::string& p_id) const
 {
     const auto found = m_shaders.find(p_id);
     return found != m_shaders.end() ? found->second : nullptr;
 }
 
-std::optional<std::filesystem::path> Editor::Core::EditorResources::ResolveDevelopmentPath(const std::string& p_id) const
+std::optional<std::filesystem::path> EditorResources::ResolveDevelopmentPath(const std::string& p_id) const
 {
     return m_catalog.ResolvePath(p_id, EditorResourceBackendMode::Development);
 }
 
-void Editor::Core::EditorResources::PreloadStartupResources()
+void EditorResources::PreloadStartupResources()
 {
     GetShader("Grid");
     GetShader("Billboard");
@@ -406,7 +416,7 @@ void Editor::Core::EditorResources::PreloadStartupResources()
     GetMesh("Camera");
 }
 
-NLS::Render::Resources::Mesh* Editor::Core::EditorResources::LoadMesh(const std::string& p_id)
+NLS::Render::Mesh* EditorResources::LoadMesh(const std::string& p_id)
 {
     const auto found = m_meshPaths.find(p_id);
     if (found == m_meshPaths.end())
@@ -420,7 +430,7 @@ NLS::Render::Resources::Mesh* Editor::Core::EditorResources::LoadMesh(const std:
     }
 
     const auto loadStart = Clock::now();
-    auto& meshManager = NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::MeshManager>();
+    auto& meshManager = NLS::Core::ServiceLocator::Get<NLS::Core::MeshManager>();
     const auto resourcePath = EnsureEditorHelperMeshArtifact(m_projectAssetsPath, p_id, sourcePath->string());
     auto* mesh = resourcePath.has_value()
         ? meshManager.GetResource(resourcePath->string(), true)
@@ -434,7 +444,7 @@ NLS::Render::Resources::Mesh* Editor::Core::EditorResources::LoadMesh(const std:
     return mesh;
 }
 
-NLS::Render::Resources::Shader* Editor::Core::EditorResources::LoadShader(const std::string& p_id)
+NLS::Render::Shader* EditorResources::LoadShader(const std::string& p_id)
 {
     const auto found = m_shaderPaths.find(p_id);
     if (found == m_shaderPaths.end())
@@ -448,7 +458,7 @@ NLS::Render::Resources::Shader* Editor::Core::EditorResources::LoadShader(const 
     }
 
     const auto loadStart = Clock::now();
-    auto* shader = NLS::Render::Resources::Loaders::ShaderLoader::CreateBuiltInHlsl(shaderPath->string(), m_projectAssetsPath);
+    auto* shader = NLS::Render::ShaderLoader::CreateBuiltInHlsl(shaderPath->string(), m_projectAssetsPath);
     if (shader != nullptr)
     {
         m_shaders[p_id] = shader;

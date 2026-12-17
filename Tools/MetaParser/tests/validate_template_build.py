@@ -10,6 +10,8 @@ import time
 
 from validate_parallel import write_text
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -27,11 +29,22 @@ def main():
     source = source.replace(args.templates.resolve().as_posix(), templates.as_posix())
     source = source.replace(str(args.templates.resolve()), str(templates))
     write_text(project, source)
-    environment = dict(os.environ, DOTNET_ROOT=str(args.dotnet.resolve().parent), DOTNET_MULTILEVEL_LOOKUP="0",
-                       DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1", DOTNET_NOLOGO="1")
+    environment = dict(
+        os.environ,
+        NLS_DOTNET_STATE_ROOT=str(REPO_ROOT / "build" / "dotnet-state"),
+    )
+    if os.name == "nt":
+        dotnet_command = [
+            "powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", str(REPO_ROOT / "Tools" / "RunRepositoryDotnet.ps1"), str(args.dotnet.resolve())
+        ]
+    else:
+        dotnet_command = [
+            str(REPO_ROOT / "Tools" / "RunRepositoryDotnet.sh"), str(args.dotnet.resolve())
+        ]
 
     def build(name):
-        result = subprocess.run([str(args.dotnet.resolve()), "build", str(project), "--configuration", "Release",
+        result = subprocess.run([*dotnet_command, "build", str(project), "--configuration", "Release",
                                  "--nologo", "/m:1", "/nr:false"], env=environment, capture_output=True,
                                 text=True, encoding="utf-8", errors="replace", timeout=180)
         write_text(root / f"{name}.log", result.stdout + result.stderr)

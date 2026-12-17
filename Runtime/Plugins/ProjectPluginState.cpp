@@ -1,4 +1,7 @@
 #include "ProjectPluginState.h"
+#include "Core/Filesystem/FileSystem.h"
+
+#include "Core/Filesystem/FileSystemQuery.h"
 #include "Core/Assets/ArtifactManifest.h"
 #include "Platform/Process/InterprocessFileLock.h"
 #include "Guid.h"
@@ -20,9 +23,9 @@ std::string Read(const std::filesystem::path& path)
 bool IsProjectPluginStateFile(const std::string& name) { return files.count(name) != 0; }
 void RecoverProjectPluginStateLocked(const std::filesystem::path& project)
 {
-    using Platform::Process::WriteDurableFile; using Platform::Process::ReplaceFileAtomically;
+    using Platform::WriteDurableFile; using Platform::ReplaceFileAtomically;
     const auto packages = project / "Packages", pointer = packages / ".transaction.json";
-    if (!std::filesystem::exists(pointer)) return;
+    if (!NLS::Core::FilesystemQuery::Exists(pointer).value) return;
     const auto id = nlohmann::json::parse(Read(pointer)).at("id").get<std::string>();
     if (!Guid::TryParse(id)) throw std::runtime_error("invalid package recovery transaction id");
     const auto transaction = packages / ".transactions" / id;
@@ -34,23 +37,45 @@ void RecoverProjectPluginStateLocked(const std::filesystem::path& project)
     {
         const auto name = item.at("name").get<std::string>();
         if (!IsProjectPluginStateFile(name)) throw std::runtime_error("invalid recovery file name");
-        if (!committed && !item.at("existed").get<bool>()) { std::filesystem::remove(packages / name); continue; }
+        if (!committed && !item.at("existed").get<bool>())
+        {
+            // `existed` was just proven false, so this file IS there: a false from the delete is a real failure, not
+            // the ordinary "nothing to remove" case.
+            std::string cleanupDiagnostics;
+            if (!NLS::Core::GetFileSystem().Delete((packages / name).string(), /*recurse=*/false,
+                    &cleanupDiagnostics))
+                throw std::runtime_error("recovered plugin file could not be removed: " + name +
+                    " (" + cleanupDiagnostics + ")");
+            continue;
+        }
         const auto data = Read(transaction / (committed ? "next" : "old") / name);
         const auto temporary = packages / (".recover-" + id + "-" + name);
         WriteDurableFile(temporary,data); ReplaceFileAtomically(temporary,packages / name);
     }
-    std::filesystem::remove(pointer); std::filesystem::remove_all(transaction);
+    // Both are cleanup: absence is normal, a real failure is not. See the same shape in RemotePackageSources.
+    for (const auto& cleanupPath : {pointer, transaction})
+    {
+        std::string cleanupDiagnostics;
+        if (!NLS::Core::GetFileSystem().Delete(cleanupPath.string(), /*recurse=*/true, &cleanupDiagnostics) &&
+            NLS::Core::FilesystemQuery::Exists(cleanupPath).error != NLS::Core::kFileSystemErrorNotFound)
+        {
+            throw std::runtime_error("plugin state cleanup failed: " + cleanupPath.string() +
+                " (" + cleanupDiagnostics + ")");
+        }
+    }
 }
 std::string ProjectPluginStateFingerprintLocked(const std::filesystem::path& project)
 {
-    Core::Assets::Sha256Hasher hash;
+    Core::Sha256Hasher hash;
     for (const auto& name : files)
     {
         const auto path = project / "Packages" / name;
-        const auto data = std::filesystem::is_regular_file(path) ? Read(path) : "<missing>";
+        const auto data = NLS::Core::FilesystemQuery::IsRegularFile(path).value ? Read(path) : "<missing>";
         const auto input = name + ":" + std::to_string(data.size()) + ":" + data;
         if (!hash.Update(reinterpret_cast<const uint8_t*>(input.data()),input.size())) throw std::runtime_error("project plugin fingerprint failed");
     }
-    return Core::Assets::ToHexString(hash.Finalize());
+    return Core::ToHexString(hash.Finalize());
 }
 }
+
+

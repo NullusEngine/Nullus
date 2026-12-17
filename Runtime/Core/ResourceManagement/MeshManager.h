@@ -12,12 +12,12 @@
 #include <unordered_set>
 #include <vector>
 
-namespace NLS::Core::ResourceManagement
+namespace NLS::Core
 {
-    class NLS_RESOURCE_MANAGEMENT_API MeshManager : public AResourceManager<Render::Resources::Mesh>
+    class NLS_RESOURCE_MANAGEMENT_API MeshManager : public AResourceManager<Render::Mesh>
     {
     public:
-        using Mesh = Render::Resources::Mesh;
+        using Mesh = Render::Mesh;
 
         ~MeshManager();
 
@@ -61,7 +61,12 @@ namespace NLS::Core::ResourceManagement
         void CancelAsyncArtifact(const std::string& path);
         bool IsAsyncArtifactLoadPending(const std::string& path) const;
         bool IsAsyncArtifactLoadFailed(const std::string& path) const;
-        bool IsAsyncArtifactLoadPendingExactPath(const std::string& path) const;
+        /**
+         * @brief Check for an outstanding mesh request without resolving path aliases.
+         * @param path Exact path used to request the artifact.
+         * @return True while this manager has an outstanding request for the path.
+         */
+        virtual bool IsAsyncArtifactLoadPendingExactPath(const std::string& path) const;
         bool IsAsyncArtifactLoadFailedExactPath(const std::string& path) const;
         void PumpAsyncLoads(size_t maxCompletions = 1u);
         void PumpAsyncLoadsForPaths(

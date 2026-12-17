@@ -20,7 +20,7 @@ NLS_SCRIPTING_API const ScriptAsset* FindRegisteredScriptAsset(ScriptTypeId scri
 
 class NLS_SCRIPTING_API ScriptRuntime final
 {
-    Core::Modules::ScriptModuleProvider m_pluginModuleProvider;
+    Core::ScriptModuleProvider m_pluginModuleProvider;
 public:
     using ErrorSink = std::function<void(const ScriptError&)>;
 
@@ -115,7 +115,7 @@ private:
     void ReleaseHooksForInstance(ScriptInstanceHandle instance);
 
     std::unordered_map<uint16_t, std::unique_ptr<IScriptBackend>> m_backends;
-    std::unordered_map<NLS::Core::Assets::AssetId, ScriptAsset> m_loadedAssets;
+    std::unordered_map<NLS::Core::AssetId, ScriptAsset> m_loadedAssets;
     std::unordered_map<ScriptInstanceHandle, ScriptAsset> m_instanceAssets;
     // Handles are scoped to this ScriptRuntime.  Keep destroyed handles long
     // enough to make repeated destruction idempotent while rejecting stale

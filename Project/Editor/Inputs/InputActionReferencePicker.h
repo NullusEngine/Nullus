@@ -2,7 +2,7 @@
 #include <Input/InputAction.h>
 #include <filesystem>
 
-namespace NLS::Editor::Inputs
+namespace NLS::Editor
 {
 struct InputActionChoice
 {
@@ -14,4 +14,4 @@ struct InputActionChoice
 std::vector<InputActionChoice> BuildInputActionChoices(const std::filesystem::path& assetsRoot,
     std::vector<std::string>& diagnostics);
 }
-namespace NLS::Editor::Properties { void RegisterInputActionReferenceDrawer(); }
+namespace NLS::Editor { void RegisterInputActionReferenceDrawer(); }

@@ -6,15 +6,15 @@
 #include <Math/Matrix4.h>
 #include <Math/Vector2.h>
 #include <Math/Vector3.h>
-#include "Core/SceneViewImGuizmo.h"
+#include "Core/SceneViewGizmo.h"
 #include "Inspector/InspectorTypes.h"
 
-namespace NLS::Engine { class GameObject; namespace SceneSystem { class Scene; } }
+namespace NLS::Engine { class GameObject; class Scene; }
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
-[[nodiscard]] Inspector::InspectorTargetSet FilterSceneSelection(const Inspector::InspectorTargetSet& selection,
-    const Engine::SceneSystem::Scene& scene);
+[[nodiscard]] InspectorTargetSet FilterSceneSelection(const InspectorTargetSet& selection,
+    const Engine::Scene& scene);
 struct SceneSelectionBounds { Maths::Vector3 min, max; };
 struct SceneSelectionRect
 {

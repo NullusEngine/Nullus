@@ -7,7 +7,7 @@
 #include "Rendering/RenderDef.h"
 #include "Rendering/ShaderLab/ShaderLabSourceLocation.h"
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     struct NLS_RENDER_API ShaderLabDiagnostic
     {

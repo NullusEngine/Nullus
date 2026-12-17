@@ -38,6 +38,7 @@ namespace NLS::meta
         static const Function &Invalid(void);
 
         Type GetParentType(void) const;
+        Type GetReturnType(void) const;
 
         bool IsValid(void) const;
 
@@ -48,6 +49,7 @@ namespace NLS::meta
 
     private:
         Type m_parentType;
+        Type (*m_getReturnType)() = nullptr;
 
         std::shared_ptr<FunctionInvokerBase> m_invoker;
     };

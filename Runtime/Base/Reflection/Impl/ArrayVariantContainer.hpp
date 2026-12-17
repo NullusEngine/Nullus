@@ -63,6 +63,24 @@ namespace NLS::meta
         }
 
         template<typename T, typename ContainerType, typename StorageType>
+        bool ArrayVariantContainer<T, ContainerType, StorageType>::AssignFrom(const VariantBase& value)
+        {
+            if (GetType() != value.GetType())
+                return false;
+
+            using ValueType = std::remove_cv_t<std::remove_reference_t<StorageType>>;
+            if constexpr (std::is_assignable_v<decltype((m_array)), const ValueType&>)
+            {
+                const auto* source = static_cast<const ValueType*>(value.GetPtr());
+                if (source == nullptr)
+                    return false;
+                m_array = *source;
+                return true;
+            }
+            return false;
+        }
+
+        template<typename T, typename ContainerType, typename StorageType>
         bool ArrayVariantContainer<T, ContainerType, StorageType>::IsArray(void) const
         {
             return true;

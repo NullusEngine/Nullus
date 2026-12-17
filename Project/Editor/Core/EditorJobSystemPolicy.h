@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <optional>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
     struct EditorJobWorkerBudget
     {

@@ -1,10 +1,10 @@
 // Included beside the native Lua object adapter; both languages call the same checked dispatcher.
 const char* LuaPlayType(NLS::Object* object)
 {
-    if(dynamic_cast<NLS::Engine::Components::RigidbodyComponent*>(object))return "Rigidbody";
-    if(dynamic_cast<NLS::Engine::Components::PhysicsColliderComponent*>(object))return "Collider";
-    if(dynamic_cast<NLS::Engine::Components::AudioSourceComponent*>(object))return "AudioSource";
-    if(dynamic_cast<NLS::Engine::Components::CameraComponent*>(object))return "Camera";
+    if(dynamic_cast<NLS::Engine::RigidbodyComponent*>(object))return "Rigidbody";
+    if(dynamic_cast<NLS::Engine::PhysicsColliderComponent*>(object))return "Collider";
+    if(dynamic_cast<NLS::Engine::AudioSourceComponent*>(object))return "AudioSource";
+    if(dynamic_cast<NLS::Engine::CameraComponent*>(object))return "Camera";
     return nullptr;
 }
 bool LuaPlayPropertyKnown(const char* type,const char* key,bool write)

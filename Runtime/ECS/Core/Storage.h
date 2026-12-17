@@ -1,16 +1,17 @@
 #pragma once
 #include "ComponentRegistry.h"
+#include "Containers/Vector.h"
 #include "Entity.h"
 #include <span>
 
-namespace NLS::ECS::Detail
+namespace NLS::ECS
 {
 struct Column
 {
     const ComponentTypeInfo* type = nullptr;
     size_t offset = 0;
     uint64_t changeVersion = 0;
-    std::vector<uint8_t> enabled;
+    NLS::Vector<uint8_t, NLS::Base::AllocationCategory::Engine> enabled;
     std::unique_ptr<ComponentValue> shared;
 };
 
@@ -22,7 +23,7 @@ struct Chunk
     Chunk& operator=(const Chunk&) = delete;
     size_t count = 0, capacity = 0, bytes = 0, alignment = alignof(Entity);
     void* memory = nullptr;
-    std::vector<Column> columns;
+    NLS::Vector<Column, NLS::Base::AllocationCategory::Engine> columns;
     Entity* Entities() { return static_cast<Entity*>(memory); }
     const Entity* Entities() const { return static_cast<const Entity*>(memory); }
     Column* Find(ComponentId id);
@@ -34,9 +35,9 @@ struct Chunk
 struct Archetype
 {
     size_t id = 0;
-    std::vector<ComponentId> signature;
-    std::vector<const ComponentTypeInfo*> types;
-    std::vector<std::unique_ptr<Chunk>> chunks;
+    NLS::Vector<ComponentId, NLS::Base::AllocationCategory::Engine> signature;
+    NLS::Vector<const ComponentTypeInfo*, NLS::Base::AllocationCategory::Engine> types;
+    NLS::Vector<std::unique_ptr<Chunk>, NLS::Base::AllocationCategory::Engine> chunks;
     Chunk* allocationHint = nullptr;
     size_t entityCount = 0;
     [[nodiscard]] bool Has(ComponentId id) const;

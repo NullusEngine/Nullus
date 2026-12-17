@@ -39,7 +39,7 @@ Material, animation, and particle graphs are specialized authoring tools rather 
 - **Game developers** build scenes in the editor, import assets, and write C# or Lua. See [Editor Workspace](../editor/workspace.md) and [Scripting Overview](../scripting/overview.md).
 - **Technical artists** author ShaderLab, tune materials, and manage texture and mesh build pipelines. See [Materials and ShaderLab](../rendering/materials.md) and [Models, Meshes, and Textures](../assets/models-textures.md).
 - **Engine developers** extend runtime modules, rendering backends, or the editor. See [Module Structure](../architecture/modules.md).
-- **Teams migrating from another engine** should read [Core Concepts and Terminology](concepts.md) first; it maps Unity and Unreal concepts onto Nullus.
+- **Teams new to the engine** should read [Core Concepts and Terminology](concepts.md) first; it defines the types a scene is built from.
 
 ## Versioning and compatibility
 
@@ -55,4 +55,4 @@ Nullus Engine uses a custom source-available license. You may read and modify th
 
 1. [Environment and Build](../getting-started/build.md) turns the source into a running editor.
 2. [Your First Project](../getting-started/first-project.md) creates a project, builds a scene, and attaches a first script.
-3. [Core Concepts and Terminology](concepts.md) maps what you already know from Unity or Unreal onto Nullus.
+3. [Core Concepts and Terminology](concepts.md) defines the object model and terminology.

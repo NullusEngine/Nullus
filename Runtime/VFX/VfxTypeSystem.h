@@ -2,7 +2,7 @@
 
 // Typed foundation for the Niagara-equivalent compiler.
 //
-// The existing runtime still consumes the compact Value/ValueType path. This
+// The existing runtime still consumes the compact TypedValue/ValueType path. This
 // header is the migration boundary: layouts, parameter maps, structs and data
 // interface contracts are represented independently so graph translation,
 // CPU bytecode and GPU shader code can share one typed description.
@@ -17,7 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace NLS::VFX::Typed
+namespace NLS::VFX
 {
 using TypeId = uint32_t;
 inline constexpr TypeId kInvalidType = 0;
@@ -66,12 +66,12 @@ struct TypeDesc
     }
 };
 
-struct Value
+struct TypedValue
 {
     TypeId type = kInvalidType;
     // Scalar and vector payloads. Struct payloads live in fields.
     std::array<float, 4> scalar{};
-    std::vector<Value> fields;
+    std::vector<TypedValue> fields;
 };
 
 struct FieldSpec
@@ -140,10 +140,10 @@ public:
         return id;
     }
 
-    [[nodiscard]] bool ValidateValue(const Value& value, std::string& error) const
+    [[nodiscard]] bool ValidateValue(const TypedValue& value, std::string& error) const
     {
         const auto* type = Get(value.type);
-        if (!type) { error = "Value has an unknown type"; return false; }
+        if (!type) { error = "TypedValue has an unknown type"; return false; }
         if (type->kind == TypeKind::Struct)
         {
             if (value.fields.size() != type->fields.size())
@@ -186,7 +186,7 @@ struct ParameterMapEntry
     std::string name;
     TypeId type = kInvalidType;
     uint32_t offset = 0;
-    Value defaultValue;
+    TypedValue defaultValue;
 };
 
 struct ParameterMapLayout
@@ -279,4 +279,4 @@ struct DataInterfaceRegistry
         return found == interfaces.end() ? nullptr : &*found;
     }
 };
-} // namespace NLS::VFX::Typed
+} // namespace NLS::VFX

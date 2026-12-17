@@ -5,10 +5,10 @@
 
 #include "Rendering/Context/RenderScenePackage.h"
 
-namespace NLS::Editor::Rendering
+namespace NLS::Editor
 {
     inline bool CanCacheEditorDrawCommands(
-        const std::vector<NLS::Render::Context::RecordedDrawCommandInput>& commands)
+        const std::vector<NLS::Render::RecordedDrawCommandInput>& commands)
     {
         return !commands.empty() && std::all_of(commands.begin(), commands.end(), [](const auto& command)
         {
@@ -81,7 +81,7 @@ namespace NLS::Editor::Rendering
     }
 
     inline bool WritesThreadedEditorSceneOutput(
-        const NLS::Render::Context::RenderPassCommandInput& input)
+        const NLS::Render::RenderPassCommandInput& input)
     {
         return input.usesColorAttachment && input.colorAttachmentViews.empty();
     }

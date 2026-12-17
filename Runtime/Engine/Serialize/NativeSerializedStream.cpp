@@ -19,21 +19,27 @@
 #include <Math/Vector3.h>
 #include <Math/Vector3Int.h>
 #include <Math/Vector4.h>
+#include <Base/Time/Hash128.h>
 #include <Reflection/Argument.h>
 #include <Reflection/ArrayWrapper.h>
 #include <Reflection/Constructor.h>
 #include <Reflection/Enum.h>
 #include <Reflection/Field.h>
+#include <Reflection/RuntimeMetaProperties.h>
 #include <Reflection/VariantPolicy.h>
 
 #include "Components/Component.h"
 #include "GameObject.h"
+#include "LayerMask.h"
 #include "Object/Object.h"
-#include "ObjectGraphPPtr.h"
+#include "ObjectGraphObjectRef.h"
 #include "SerializedSpecialTypes.h"
+#include "SerializedEditorTypes.h"
 
-namespace NLS::Engine::Serialize
+namespace NLS::Engine
 {
+using Core::BinaryBufferReader;
+using Core::BinaryBufferWriter;
 namespace
 {
 constexpr uint64_t kFnvOffset = 1469598103934665603ULL;
@@ -63,42 +69,16 @@ uint64_t StableFieldId(const meta::Type& owner, const std::string_view field)
     return hash == 0u ? 1u : hash;
 }
 
-std::string Lower(std::string value)
-{
-    std::transform(value.begin(), value.end(), value.begin(), [](const unsigned char character)
-    {
-        return static_cast<char>(std::tolower(character));
-    });
-    return value;
-}
 
-bool IsStringType(const meta::Type& type)
-{
-    const auto name = Lower(type.GetName());
-    return name == "string" || name == "std::string" || name == "basic_string<char>" ||
-        name.find("basic_string<char") != std::string::npos;
-}
 
 bool IsObjectReferenceType(const meta::Type& type)
 {
     const auto name = type.GetName();
-    return type.IsPointer() || name.rfind("NLS::Engine::Serialize::PPtr<", 0u) == 0u;
+    return type.IsPointer() || name.rfind("NLS::Engine::ObjectRef<", 0u) == 0u;
 }
 
 SerializedNumericKind NumericKindFor(const meta::Type& type)
 {
-    const auto name = Lower(type.GetName());
-    if (name == "int8_t" || name == "signed char" || name == "sbyte") return SerializedNumericKind::Int8;
-    if (name == "uint8_t" || name == "unsigned char" || name == "byte") return SerializedNumericKind::UInt8;
-    if (name == "int16_t" || name == "short") return SerializedNumericKind::Int16;
-    if (name == "uint16_t" || name == "unsigned short") return SerializedNumericKind::UInt16;
-    if (name == "int32_t" || name == "int") return SerializedNumericKind::Int32;
-    if (name == "uint32_t" || name == "unsigned int") return SerializedNumericKind::UInt32;
-    if (name == "int64_t" || name == "long" || name == "long long") return SerializedNumericKind::Int64;
-    if (name == "uint64_t" || name == "unsigned long" || name == "unsigned long long") return SerializedNumericKind::UInt64;
-    if (name == "char" || name == "wchar_t" || name == "char16_t" || name == "char32_t") return SerializedNumericKind::Character;
-    if (name == "float") return SerializedNumericKind::Float32;
-    if (name == "double") return SerializedNumericKind::Float64;
     if (type.IsEnum())
     {
         const auto underlying = type.GetEnum().GetUnderlyingType();
@@ -106,7 +86,45 @@ SerializedNumericKind NumericKindFor(const meta::Type& type)
             ? NumericKindFor(underlying)
             : SerializedNumericKind::Int32;
     }
-    return SerializedNumericKind::Unknown;
+
+    // Width comes from the registered sizeof and sign from the reflected flag,
+    // so aliases, decorated spellings and platform typedefs all resolve to the
+    // same answer without parsing the type name.
+    if (!type.IsPrimitive() || type.IsArray())
+        return SerializedNumericKind::Unknown;
+    if (type.GetKind() == meta::TypeKind::Bool)
+        return SerializedNumericKind::Unknown;
+
+    if (type.IsFloatingPoint())
+    {
+        switch (type.GetSize())
+        {
+        case 4u: return SerializedNumericKind::Float32;
+        case 8u: return SerializedNumericKind::Float64;
+        default: return SerializedNumericKind::Unknown;
+        }
+    }
+
+    if (!type.IsSigned())
+    {
+        switch (type.GetSize())
+        {
+        case 1u: return SerializedNumericKind::UInt8;
+        case 2u: return SerializedNumericKind::UInt16;
+        case 4u: return SerializedNumericKind::UInt32;
+        case 8u: return SerializedNumericKind::UInt64;
+        default: return SerializedNumericKind::Unknown;
+        }
+    }
+
+    switch (type.GetSize())
+    {
+    case 1u: return SerializedNumericKind::Int8;
+    case 2u: return SerializedNumericKind::Int16;
+    case 4u: return SerializedNumericKind::Int32;
+    case 8u: return SerializedNumericKind::Int64;
+    default: return SerializedNumericKind::Unknown;
+    }
 }
 
 size_t NumericByteSize(const SerializedNumericKind kind)
@@ -137,33 +155,77 @@ size_t NumericByteSize(const SerializedNumericKind kind)
 SerializedNodeKind NodeKindFor(const meta::Type& type)
 {
     if (type.IsArray()) return SerializedNodeKind::Generic;
-    if (IsStringType(type)) return SerializedNodeKind::String;
     if (IsObjectReferenceType(type)) return SerializedNodeKind::ObjectReference;
     if (type.IsEnum()) return SerializedNodeKind::Enum;
 
-    const auto name = Lower(type.GetName());
-    if (name.find("animationcurve") != std::string::npos)
-        return SerializedNodeKind::AnimationCurve;
-    if (name.find("gradient") != std::string::npos)
-        return SerializedNodeKind::Gradient;
-    if (name.find("exposedreference") != std::string::npos)
-        return SerializedNodeKind::ExposedReference;
-    if (name.find("vector2int") != std::string::npos || name.find("int2") != std::string::npos)
-        return SerializedNodeKind::Vector2Int;
-    if (name.find("vector3int") != std::string::npos || name.find("int3") != std::string::npos)
-        return SerializedNodeKind::Vector3Int;
-    if (name.find("vector2") != std::string::npos) return SerializedNodeKind::Vector2;
-    if (name.find("vector3") != std::string::npos) return SerializedNodeKind::Vector3;
-    if (name.find("vector4") != std::string::npos) return SerializedNodeKind::Vector4;
-    if (name.find("quaternion") != std::string::npos) return SerializedNodeKind::Quaternion;
-    if (name.find("color") != std::string::npos) return SerializedNodeKind::Color;
-    if (name.find("rectint") != std::string::npos) return SerializedNodeKind::RectInt;
-    if (name.find("rect") != std::string::npos) return SerializedNodeKind::Rect;
-    if (name.find("boundsint") != std::string::npos) return SerializedNodeKind::BoundsInt;
-    if (name.find("bounds") != std::string::npos) return SerializedNodeKind::Bounds;
+    // These value types have dedicated serialized-property semantics. Classify by exact
+    // reflected type before TypeKind's string/struct fallbacks.
+    if (type == NLS_TYPEOF(NLS::Hash128)) return SerializedNodeKind::Hash128;
+    if (type == NLS_TYPEOF(NLS::Guid)) return SerializedNodeKind::Guid;
+    if (type == NLS_TYPEOF(Engine::ManagedReference)) return SerializedNodeKind::ManagedReference;
+    if (type == NLS_TYPEOF(Engine::LayerMask)) return SerializedNodeKind::LayerMask;
+    if (type == NLS_TYPEOF(Engine::RenderingLayerMask)) return SerializedNodeKind::RenderingLayerMask;
+    if (type == NLS_TYPEOF(Engine::EntityId)) return SerializedNodeKind::EntityId;
+    if (type == NLS_TYPEOF(Engine::LoadableObjectId)) return SerializedNodeKind::LoadableObjectId;
+    if (type == NLS_TYPEOF(Engine::LoadableSceneId)) return SerializedNodeKind::LoadableSceneId;
+
+    // The shared classification decides first, so the serializer and the
+    // Inspector cannot disagree about the same type. Structural cases above
+    // stay local because ArraySize and FixedBufferSize are stream encodings,
+    // not type kinds.
+    switch (type.GetKind())
+    {
+    case meta::TypeKind::Bool: return SerializedNodeKind::Boolean;
+    case meta::TypeKind::SignedInteger:
+    case meta::TypeKind::UnsignedInteger: return SerializedNodeKind::Integer;
+    case meta::TypeKind::Float: return SerializedNodeKind::Float;
+    case meta::TypeKind::String: return SerializedNodeKind::String;
+
+    case meta::TypeKind::Enum: return SerializedNodeKind::Enum;
+    case meta::TypeKind::ObjectReference: return SerializedNodeKind::ObjectReference;
+    case meta::TypeKind::Vector2: return SerializedNodeKind::Vector2;
+    case meta::TypeKind::Vector3: return SerializedNodeKind::Vector3;
+    case meta::TypeKind::Vector4: return SerializedNodeKind::Vector4;
+    case meta::TypeKind::Vector2Int: return SerializedNodeKind::Vector2Int;
+    case meta::TypeKind::Vector3Int: return SerializedNodeKind::Vector3Int;
+    case meta::TypeKind::Quaternion: return SerializedNodeKind::Quaternion;
+    case meta::TypeKind::Color: return SerializedNodeKind::Color;
+    case meta::TypeKind::Rect: return SerializedNodeKind::Rect;
+    case meta::TypeKind::RectInt: return SerializedNodeKind::RectInt;
+    case meta::TypeKind::Bounds: return SerializedNodeKind::Bounds;
+    case meta::TypeKind::BoundsInt: return SerializedNodeKind::BoundsInt;
+    case meta::TypeKind::AnimationCurve: return SerializedNodeKind::AnimationCurve;
+    case meta::TypeKind::Gradient: return SerializedNodeKind::Gradient;
+    case meta::TypeKind::ExposedReference: return SerializedNodeKind::ExposedReference;
+    default: break;
+    }
+
+    // Exact type identity next. This still has to run: the shared classification
+    // only covers types the reflection table can name, so a value type that is
+    // not reflected falls through to here.
+    // Matching by name substring below made any user
+    // type whose name merely contains "color", "rect" or "int2" encode as that
+    // builtin node kind, which silently changed how its value round-trips.
+    // The engine's own value types are all reflected, so the exact checks cover
+    // every builtin the pipeline actually produces.
+    if (type == NLS_TYPEOF(Engine::AnimationCurve)) return SerializedNodeKind::AnimationCurve;
+    if (type == NLS_TYPEOF(Engine::Gradient)) return SerializedNodeKind::Gradient;
+    if (type == NLS_TYPEOF(Maths::Vector2Int)) return SerializedNodeKind::Vector2Int;
+    if (type == NLS_TYPEOF(Maths::Vector3Int)) return SerializedNodeKind::Vector3Int;
+    if (type == NLS_TYPEOF(Maths::Vector2)) return SerializedNodeKind::Vector2;
+    if (type == NLS_TYPEOF(Maths::Vector3)) return SerializedNodeKind::Vector3;
+    if (type == NLS_TYPEOF(Maths::Vector4)) return SerializedNodeKind::Vector4;
+    if (type == NLS_TYPEOF(Maths::Quaternion)) return SerializedNodeKind::Quaternion;
+    if (type == NLS_TYPEOF(Maths::Color)) return SerializedNodeKind::Color;
+    if (type == NLS_TYPEOF(Maths::RectInt)) return SerializedNodeKind::RectInt;
+    if (type == NLS_TYPEOF(Maths::Rect)) return SerializedNodeKind::Rect;
+    if (type == NLS_TYPEOF(Maths::BoundsInt)) return SerializedNodeKind::BoundsInt;
+    if (type == NLS_TYPEOF(Maths::Bounds)) return SerializedNodeKind::Bounds;
+    if (type == NLS_TYPEOF(Render::Bounds)) return SerializedNodeKind::Bounds;
     if (type == NLS_TYPEOF(bool)) return SerializedNodeKind::Boolean;
     if (type.IsFloatingPoint()) return SerializedNodeKind::Float;
     if (type.IsPrimitive()) return SerializedNodeKind::Integer;
+
     return SerializedNodeKind::Generic;
 }
 
@@ -185,12 +247,35 @@ void SetNodeLayout(SerializedTypeTreeNode& node, const meta::Type& type)
     case SerializedNodeKind::Enum:
         node.fixedByteSize = static_cast<int32_t>(NumericByteSize(node.numericKind));
         break;
+    case SerializedNodeKind::Character:
+        node.numericKind = SerializedNumericKind::Character;
+        node.fixedByteSize = static_cast<int32_t>(sizeof(uint16_t));
+        break;
     case SerializedNodeKind::Float:
         node.fixedByteSize = static_cast<int32_t>(NumericByteSize(node.numericKind));
         break;
     case SerializedNodeKind::ObjectReference:
         node.fixedByteSize = 4;
         node.flags = node.flags | SerializedNodeFlags::HasObjectReference;
+        break;
+    case SerializedNodeKind::LayerMask:
+    case SerializedNodeKind::RenderingLayerMask:
+        node.numericKind = SerializedNumericKind::UInt32;
+        node.fixedByteSize = 4;
+        break;
+    case SerializedNodeKind::EntityId:
+        node.numericKind = SerializedNumericKind::UInt64;
+        node.fixedByteSize = 8;
+        break;
+    case SerializedNodeKind::Hash128:
+    case SerializedNodeKind::Guid:
+        node.fixedByteSize = 16;
+        break;
+    case SerializedNodeKind::LoadableSceneId:
+        node.fixedByteSize = 20;
+        break;
+    case SerializedNodeKind::LoadableObjectId:
+        node.fixedByteSize = 32;
         break;
     case SerializedNodeKind::Vector2:
         node.fixedByteSize = 8;
@@ -234,12 +319,31 @@ SerializedNodeId AddTypeNode(
     SerializedTypeTree& tree,
     const meta::Type& type,
     const std::string& name,
-    const SerializedNodeId parent)
+    const SerializedNodeId parent,
+    const meta::Type& declaringType,
+    const meta::Field* declaringField = nullptr)
 {
     SerializedTypeTreeNode node;
     node.parent = parent;
     node.serializedName = name;
-    node.fieldId = StableFieldId(type, name);
+    // Hashed from the declaring type, not the value type. Two components that
+    // both declare `float radius` would otherwise hash to the same id, because
+    // the value type alone does not identify a field.
+    node.fieldId = StableFieldId(declaringType, name);
+
+    // A field that was renamed keeps loading from documents written under its
+    // old name. The alias is registered as an extra path in RebuildNodePath, so
+    // FindPath resolves either spelling to this node. Without this the aliases
+    // list was always empty for natively reflected components, and a rename
+    // silently dropped the stored value.
+    if (declaringField != nullptr)
+    {
+        if (const auto* formerly = declaringField->GetMeta().GetProperty<meta::FormerlySerializedAs>();
+            formerly != nullptr && !formerly->name.empty())
+        {
+            node.aliases.push_back(formerly->name);
+        }
+    }
     SetNodeLayout(node, type);
     if (!type.IsArray() && node.kind == SerializedNodeKind::Generic && type.IsClass() &&
         !IsObjectReferenceType(type) && !type.IsEnum() && type.GetFields().empty())
@@ -257,16 +361,17 @@ SerializedNodeId AddTypeNode(
 
     if (type.IsArray())
     {
-        AddTypeNode(tree, type.GetArrayType(), "data", id);
+        AddTypeNode(tree, type.GetArrayType(), "data", id, type);
     }
     else if ((node.kind == SerializedNodeKind::Generic ||
+              node.kind == SerializedNodeKind::ManagedReference ||
               node.kind == SerializedNodeKind::AnimationCurve ||
               node.kind == SerializedNodeKind::Gradient ||
               node.kind == SerializedNodeKind::ExposedReference) &&
              type.IsClass() && !IsObjectReferenceType(type) && !type.IsEnum())
     {
         for (const auto& field : type.GetFields())
-            AddTypeNode(tree, field.GetType(), field.GetName(), id);
+            AddTypeNode(tree, field.GetType(), field.GetName(), id, type, &field);
     }
     return id;
 }
@@ -615,6 +720,9 @@ bool WriteScalar(
 {
     switch (node.kind)
     {
+    case SerializedNodeKind::Character:
+        writer.WriteU16(value.GetValue<uint16_t>());
+        return true;
     case SerializedNodeKind::Boolean:
         writer.WriteBool(value.ToBool());
         return true;
@@ -657,6 +765,44 @@ bool WriteScalar(
     case SerializedNodeKind::String:
         writer.WriteAlignedString(value.ToString());
         return true;
+    case SerializedNodeKind::Hash128:
+    {
+        const auto& hash = value.GetValue<NLS::Hash128>();
+        writer.WriteBytes(hash.Data(), 16u);
+        return true;
+    }
+    case SerializedNodeKind::Guid:
+    {
+        const auto& guid = value.GetValue<NLS::Guid>();
+        writer.WriteBytes(guid.GetBytes().data(), guid.GetBytes().size());
+        return true;
+    }
+    case SerializedNodeKind::LayerMask:
+        writer.WriteU32(value.GetValue<Engine::LayerMask>().GetMask());
+        return true;
+    case SerializedNodeKind::RenderingLayerMask:
+        writer.WriteU32(value.GetValue<Engine::RenderingLayerMask>().value);
+        return true;
+    case SerializedNodeKind::EntityId:
+        writer.WriteU64(value.GetValue<Engine::EntityId>().rawData);
+        return true;
+    case SerializedNodeKind::LoadableObjectId:
+    {
+        const auto& id = value.GetValue<Engine::LoadableObjectId>();
+        writer.WriteBytes(id.guid.GetBytes().data(), id.guid.GetBytes().size());
+        writer.WriteI64(id.localIdentifierInFile);
+        writer.WriteI32(id.fileIdentifierType);
+        writer.WriteU8(id.contentFileSourceType);
+        writer.WriteBytes(id.reserved.data(), id.reserved.size());
+        return true;
+    }
+    case SerializedNodeKind::LoadableSceneId:
+    {
+        const auto& id = value.GetValue<Engine::LoadableSceneId>();
+        writer.WriteBytes(id.sceneGuid.GetBytes().data(), id.sceneGuid.GetBytes().size());
+        writer.WriteI32(id.flags);
+        return true;
+    }
     case SerializedNodeKind::Vector2:
     {
         const auto vector = value.GetValue<Maths::Vector2>();
@@ -743,18 +889,18 @@ bool WriteScalar(
             }
             slot = references.Intern(std::move(entry));
         }
-        // Scene PPtrs need the local-identifier fallback below before generic asset codecs.
-        else if (const auto* handler = Internal::FindPPtrObjectGraphHandler(value.GetType());
+        // Scene ObjectRefs need the local-identifier fallback below before generic asset codecs.
+        else if (const auto* handler = NLS::Engine::Internal::FindObjectRefObjectGraphHandler(value.GetType());
             handler != nullptr && handler->serializeValue != nullptr &&
-            value.GetType() != NLS_TYPEOF(PPtr<GameObject>) &&
-            value.GetType() != NLS_TYPEOF(PPtr<Components::Component>))
+            value.GetType() != NLS_TYPEOF(ObjectRef<GameObject>) &&
+            value.GetType() != NLS_TYPEOF(ObjectRef<Component>))
         {
             try
             {
                 const auto serialized = handler->serializeValue(value);
                 if (serialized.GetKind() != PropertyValue::Kind::ObjectReference)
                 {
-                    if (error != nullptr) *error = "PPtr codec returned an incompatible reference value.";
+                    if (error != nullptr) *error = "ObjectRef codec returned an incompatible reference value.";
                     return false;
                 }
                 entry.identifier = serialized.GetObjectReference();
@@ -768,9 +914,9 @@ bool WriteScalar(
                 return false;
             }
         }
-        else if (value.GetType() == NLS_TYPEOF(PPtr<GameObject>))
+        else if (value.GetType() == NLS_TYPEOF(ObjectRef<GameObject>))
         {
-            const auto& reference = value.GetValue<PPtr<GameObject>>();
+            const auto& reference = value.GetValue<ObjectRef<GameObject>>();
             entry.isNull = reference.IsNull();
             if (!entry.isNull)
             {
@@ -781,15 +927,15 @@ bool WriteScalar(
                 }
                 if (!entry.identifier.IsValid())
                 {
-                    if (error != nullptr) *error = "Non-null GameObject PPtr has no stable identifier.";
+                    if (error != nullptr) *error = "Non-null GameObject ObjectRef has no stable identifier.";
                     return false;
                 }
             }
             slot = references.Intern(std::move(entry));
         }
-        else if (value.GetType() == NLS_TYPEOF(PPtr<Components::Component>))
+        else if (value.GetType() == NLS_TYPEOF(ObjectRef<Component>))
         {
-            const auto& reference = value.GetValue<PPtr<Components::Component>>();
+            const auto& reference = value.GetValue<ObjectRef<Component>>();
             entry.isNull = reference.IsNull();
             if (!entry.isNull)
             {
@@ -800,7 +946,7 @@ bool WriteScalar(
                 }
                 if (!entry.identifier.IsValid())
                 {
-                    if (error != nullptr) *error = "Non-null Component PPtr has no stable identifier.";
+                    if (error != nullptr) *error = "Non-null Component ObjectRef has no stable identifier.";
                     return false;
                 }
             }
@@ -859,6 +1005,7 @@ bool WriteVariantNode(
     }
 
     const bool structured = node.kind == SerializedNodeKind::Generic ||
+        node.kind == SerializedNodeKind::ManagedReference ||
         node.kind == SerializedNodeKind::AnimationCurve ||
         node.kind == SerializedNodeKind::Gradient ||
         node.kind == SerializedNodeKind::ExposedReference;
@@ -926,6 +1073,12 @@ std::optional<meta::Variant> ReadScalar(
 {
     switch (node.kind)
     {
+    case SerializedNodeKind::Character:
+    {
+        uint16_t value = 0u;
+        if (reader.ReadU16(value)) return meta::Variant(value);
+        break;
+    }
     case SerializedNodeKind::Boolean:
     {
         bool value = false;
@@ -965,6 +1118,69 @@ std::optional<meta::Variant> ReadScalar(
     {
         std::string value;
         if (reader.ReadAlignedString(value)) return meta::Variant(std::move(value));
+        break;
+    }
+    case SerializedNodeKind::Hash128:
+    {
+        std::array<uint8_t, 16> bytes{};
+        if (reader.ReadBytes(bytes.data(), bytes.size()))
+            return meta::Variant(NLS::Hash128(bytes.data(), bytes.size()));
+        break;
+    }
+    case SerializedNodeKind::Guid:
+    {
+        NLS::Guid::Bytes bytes{};
+        if (reader.ReadBytes(bytes.data(), bytes.size()))
+            return meta::Variant(NLS::Guid(bytes));
+        break;
+    }
+    case SerializedNodeKind::LayerMask:
+    {
+        uint32_t mask = 0u;
+        if (reader.ReadU32(mask))
+            return meta::Variant(Engine::LayerMask(mask));
+        break;
+    }
+    case SerializedNodeKind::RenderingLayerMask:
+    {
+        uint32_t mask = 0u;
+        if (reader.ReadU32(mask))
+            return meta::Variant(Engine::RenderingLayerMask(mask));
+        break;
+    }
+    case SerializedNodeKind::EntityId:
+    {
+        uint64_t rawData = 0u;
+        if (reader.ReadU64(rawData))
+            return meta::Variant(Engine::EntityId(rawData));
+        break;
+    }
+    case SerializedNodeKind::LoadableObjectId:
+    {
+        NLS::Guid::Bytes bytes{};
+        Engine::LoadableObjectId id;
+        std::array<uint8_t, 3> reserved{};
+        if (reader.ReadBytes(bytes.data(), bytes.size()) &&
+            reader.ReadI64(id.localIdentifierInFile) &&
+            reader.ReadI32(id.fileIdentifierType) &&
+            reader.ReadU8(id.contentFileSourceType) &&
+            reader.ReadBytes(reserved.data(), reserved.size()))
+        {
+            id.guid = NLS::Guid(bytes);
+            id.reserved = reserved;
+            return meta::Variant(id);
+        }
+        break;
+    }
+    case SerializedNodeKind::LoadableSceneId:
+    {
+        NLS::Guid::Bytes bytes{};
+        Engine::LoadableSceneId id;
+        if (reader.ReadBytes(bytes.data(), bytes.size()) && reader.ReadI32(id.flags))
+        {
+            id.sceneGuid = NLS::Guid(bytes);
+            return meta::Variant(id);
+        }
         break;
     }
     case SerializedNodeKind::Vector2:
@@ -1047,51 +1263,51 @@ std::optional<meta::Variant> ReadScalar(
                 {
                     if (type == NLS_TYPEOF(GameObject*))
                         return meta::Variant(static_cast<GameObject*>(nullptr), meta::variant_policy::WrapObject {});
-                    if (type == NLS_TYPEOF(Components::Component*))
-                        return meta::Variant(static_cast<Components::Component*>(nullptr), meta::variant_policy::WrapObject {});
-#define NLS_SERIALIZED_NULL_RESOURCE_POINTER(targetType, label, artifactType, subAssetPrefix) \
+                    if (type == NLS_TYPEOF(Component*))
+                        return meta::Variant(static_cast<Component*>(nullptr), meta::variant_policy::WrapObject {});
+#define NLS_SERIALIZED_NULL_RESOURCE_OBJECT_REF(targetType, label, artifactType, subAssetPrefix) \
                     if (type == NLS_TYPEOF(targetType*)) \
                         return meta::Variant(static_cast<targetType*>(nullptr), meta::variant_policy::WrapObject {}); \
-                    if (type == NLS_TYPEOF(PPtr<targetType>)) \
-                        return meta::Variant(PPtr<targetType> {});
-                    NLS_ENGINE_SERIALIZE_PPTR_RESOURCE_TARGETS(NLS_SERIALIZED_NULL_RESOURCE_POINTER)
-#undef NLS_SERIALIZED_NULL_RESOURCE_POINTER
-                    if (type == NLS_TYPEOF(PPtr<GameObject>))
-                        return meta::Variant(PPtr<GameObject> {});
-                    if (type == NLS_TYPEOF(PPtr<Components::Component>))
-                        return meta::Variant(PPtr<Components::Component> {});
+                    if (type == NLS_TYPEOF(ObjectRef<targetType>)) \
+                        return meta::Variant(ObjectRef<targetType> {});
+                    NLS_ENGINE_SERIALIZE_OBJECT_REF_RESOURCE_TARGETS(NLS_SERIALIZED_NULL_RESOURCE_OBJECT_REF)
+#undef NLS_SERIALIZED_NULL_RESOURCE_OBJECT_REF
+                    if (type == NLS_TYPEOF(ObjectRef<GameObject>))
+                        return meta::Variant(ObjectRef<GameObject> {});
+                    if (type == NLS_TYPEOF(ObjectRef<Component>))
+                        return meta::Variant(ObjectRef<Component> {});
                     return meta::Variant();
                 }
-                if (const auto* handler = Internal::FindPPtrObjectGraphHandler(type);
+                if (const auto* handler = NLS::Engine::Internal::FindObjectRefObjectGraphHandler(type);
                     handler != nullptr && handler->deserializeValue != nullptr)
                 {
                     if (const auto decoded = handler->deserializeValue(entry->identifier); decoded.has_value())
                         return decoded;
-                    if (error != nullptr) *error = "PPtr reference could not be resolved for type '" + type.GetName() + "'.";
+                    if (error != nullptr) *error = "ObjectRef reference could not be resolved for type '" + type.GetName() + "'.";
                     return std::nullopt;
                 }
                 const auto instanceId = PersistentManager::Instance().ObjectIdentifierToInstanceID(entry->identifier);
-                if (type == NLS_TYPEOF(PPtr<GameObject>))
-                    return meta::Variant(PPtr<GameObject>(instanceId));
-                if (type == NLS_TYPEOF(PPtr<Components::Component>))
-                    return meta::Variant(PPtr<Components::Component>(instanceId));
+                if (type == NLS_TYPEOF(ObjectRef<GameObject>))
+                    return meta::Variant(ObjectRef<GameObject>(instanceId));
+                if (type == NLS_TYPEOF(ObjectRef<Component>))
+                    return meta::Variant(ObjectRef<Component>(instanceId));
                 if (!type.IsPointer())
                 {
                     if (error != nullptr) *error = "Unsupported object reference type '" + type.GetName() + "'.";
                     return std::nullopt;
                 }
                 auto* object = instanceId == InstanceID_None ? nullptr : Object::IDToPointer(instanceId);
-#define NLS_SERIALIZED_TYPED_RESOURCE_POINTER(targetType, label, artifactType, subAssetPrefix) \
+#define NLS_SERIALIZED_TYPED_RESOURCE_OBJECT_REF(targetType, label, artifactType, subAssetPrefix) \
                 if (type == NLS_TYPEOF(targetType*)) \
                     return meta::Variant(dynamic_cast<targetType*>(object), meta::variant_policy::WrapObject {}); \
-                if (type == NLS_TYPEOF(PPtr<targetType>)) \
-                    return meta::Variant(PPtr<targetType>(instanceId));
-                NLS_ENGINE_SERIALIZE_PPTR_RESOURCE_TARGETS(NLS_SERIALIZED_TYPED_RESOURCE_POINTER)
-#undef NLS_SERIALIZED_TYPED_RESOURCE_POINTER
+                if (type == NLS_TYPEOF(ObjectRef<targetType>)) \
+                    return meta::Variant(ObjectRef<targetType>(instanceId));
+                NLS_ENGINE_SERIALIZE_OBJECT_REF_RESOURCE_TARGETS(NLS_SERIALIZED_TYPED_RESOURCE_OBJECT_REF)
+#undef NLS_SERIALIZED_TYPED_RESOURCE_OBJECT_REF
                 if (type == NLS_TYPEOF(GameObject*))
                     return meta::Variant(dynamic_cast<GameObject*>(object), meta::variant_policy::WrapObject {});
-                if (type == NLS_TYPEOF(Components::Component*))
-                    return meta::Variant(dynamic_cast<Components::Component*>(object), meta::variant_policy::WrapObject {});
+                if (type == NLS_TYPEOF(Component*))
+                    return meta::Variant(dynamic_cast<Component*>(object), meta::variant_policy::WrapObject {});
                 return meta::Variant(object, meta::variant_policy::WrapObject {});
             }
         }
@@ -1149,6 +1365,7 @@ std::optional<meta::Variant> ReadVariantNode(
     }
 
     const bool structured = node.kind == SerializedNodeKind::Generic ||
+        node.kind == SerializedNodeKind::ManagedReference ||
         node.kind == SerializedNodeKind::AnimationCurve ||
         node.kind == SerializedNodeKind::Gradient ||
         node.kind == SerializedNodeKind::ExposedReference;
@@ -1505,7 +1722,7 @@ std::shared_ptr<SerializedTypeTree> NativeSerializedStreamCodec::BuildTypeTree(
     const SerializedTypeTreeBuildOptions& options)
 {
     auto tree = std::make_shared<SerializedTypeTree>();
-    AddTypeNode(*tree, type, options.rootName.empty() ? "root" : options.rootName, 0u);
+    AddTypeNode(*tree, type, options.rootName.empty() ? "root" : options.rootName, 0u, type);
     tree->RebuildIndexes();
     return tree;
 }
@@ -1718,4 +1935,4 @@ std::optional<SerializedByteCursor> NativeSerializedStreamCodec::ResolveCursor(
         ? std::optional<SerializedByteCursor>(SerializedByteCursor(stream, element->id, elementOffset, *elementSize, std::string(path)))
         : std::nullopt;
 }
-} // namespace NLS::Engine::Serialize
+} // namespace NLS::Engine

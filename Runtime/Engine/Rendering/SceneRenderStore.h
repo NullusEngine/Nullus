@@ -15,7 +15,7 @@
 #include <Rendering/Context/RhiCommandList.h>
 #include "EngineDef.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
     struct SceneRenderStoreApplyStats
     {
@@ -76,7 +76,7 @@ namespace NLS::Engine::Rendering
                     const SceneProxyPayload&,
                     const SceneProxyTransformState&)>& visitor) const;
             void ForEachLight(
-                const std::function<void(const NLS::Render::Entities::Light&)>& visitor,
+                const std::function<void(const NLS::Render::Light&)>& visitor,
                 std::span<const int32_t> hiddenObjectIds = {}) const;
             void ForEachSkyBox(
                 const std::function<void(
@@ -127,7 +127,7 @@ namespace NLS::Engine::Rendering
                 const SceneProxyTransformState&)>& visitor) const;
 
         void ForEachLight(
-            const std::function<void(const NLS::Render::Entities::Light&)>& visitor,
+            const std::function<void(const NLS::Render::Light&)>& visitor,
                 std::span<const int32_t> hiddenObjectIds = {}) const;
         void ForEachSkyBox(
             const std::function<void(
@@ -155,7 +155,7 @@ namespace NLS::Engine::Rendering
                 const SceneProxyPayload&,
                 const SceneProxyTransformState&)>& visitor) const;
         void ForEachLightInternal(
-            const std::function<void(const NLS::Render::Entities::Light&)>& visitor,
+            const std::function<void(const NLS::Render::Light&)>& visitor,
                 std::span<const int32_t> hiddenObjectIds = {}) const;
         void ForEachSkyBoxInternal(
             const std::function<void(
@@ -169,7 +169,7 @@ namespace NLS::Engine::Rendering
             SceneProxyPayload payload;
             SceneProxyTransformState transform;
             std::unique_ptr<NLS::Maths::Transform> lightTransform;
-            std::unique_ptr<NLS::Render::Entities::Light> light;
+            std::unique_ptr<NLS::Render::Light> light;
             bool occupied = false;
         };
 
@@ -189,7 +189,7 @@ namespace NLS::Engine::Rendering
         struct RetiredResources final
         {
             SceneProxyResourceBinding resources;
-            std::optional<NLS::Render::Context::RhiGpuFence> gpuFence;
+            std::optional<NLS::Render::RhiGpuFence> gpuFence;
         };
 
         uint64_t m_sceneId = 0u;

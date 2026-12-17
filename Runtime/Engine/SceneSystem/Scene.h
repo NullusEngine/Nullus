@@ -2,6 +2,7 @@
 
 
 #include <memory>
+#include <unordered_map>
 #include <unordered_set>
 #include <Eventing/Event.h>
 
@@ -33,7 +34,7 @@ namespace NLS::Physics
     class PhysicsCommandBuffer;
 }
 
-namespace NLS::Engine::SceneSystem
+namespace NLS::Engine
 {
 	/**
 	* The scene is a set of GameObjects
@@ -45,7 +46,7 @@ namespace NLS::Engine::SceneSystem
 		// Engine publishes a type-agnostic component notification. Higher-level
 		// Contexts can bind optional systems such as scripting without creating a
 		// reverse dependency from Engine to those systems.
-		NLS::Event<Components::Component*> ComponentAddedEvent;
+		NLS::Event<Component*> ComponentAddedEvent;
         enum class AddGameObjectActivation
         {
             Immediate,
@@ -58,19 +59,19 @@ namespace NLS::Engine::SceneSystem
 		*/
 		struct FastAccessComponents
 		{
-			std::vector<Components::MeshRenderer*>		modelRenderers;
-            std::vector<Components::AnimatorComponent*> animators;
-            std::vector<Components::SkinnedMeshRenderer*> skinnedMeshes;
-            std::vector<Components::SpriteRendererComponent*> sprites;
-			std::vector<Components::CameraComponent*>			cameras;
-			std::vector<Components::LightComponent*>			lights;
-			std::vector<Components::SkyBoxComponent*>			skyboxs;
-			std::vector<Components::UICanvasComponent*>			uiCanvases;
-                std::vector<Components::ParticleSystemComponent*> particleSystems;
-			std::vector<Components::PhysicsColliderComponent*>	physicsColliders;
-                std::vector<Components::RigidbodyComponent*> rigidbodies;
-                std::vector<Components::Rigidbody2DComponent*> rigidbodies2D;
-                std::vector<Components::PhysicsCollider2DComponent*> physicsColliders2D;
+			std::vector<MeshRenderer*>		modelRenderers;
+            std::vector<AnimatorComponent*> animators;
+            std::vector<SkinnedMeshRenderer*> skinnedMeshes;
+            std::vector<SpriteRendererComponent*> sprites;
+			std::vector<CameraComponent*>			cameras;
+			std::vector<LightComponent*>			lights;
+			std::vector<SkyBoxComponent*>			skyboxs;
+			std::vector<UICanvasComponent*>			uiCanvases;
+                std::vector<ParticleSystemComponent*> particleSystems;
+			std::vector<PhysicsColliderComponent*>	physicsColliders;
+                std::vector<RigidbodyComponent*> rigidbodies;
+                std::vector<Rigidbody2DComponent*> rigidbodies2D;
+                std::vector<PhysicsCollider2DComponent*> physicsColliders2D;
 		};
 
 		/**
@@ -149,13 +150,29 @@ namespace NLS::Engine::SceneSystem
             bool AddGameObjects(
                 const std::vector<GameObject*>& gameObjects,
                 AddGameObjectActivation activation = AddGameObjectActivation::Immediate);
+            bool TransferGameObjectSubtreeTo(Scene& destination, GameObject& root);
             size_t ActivateGameObjectForPlay(GameObject* gameObject);
+
+		/**
+		* Destroys the given GameObject and its subtree synchronously. The
+		* objects are gone when the call returns.
+		*
+		* Prefer MarkAsDestroy() + CollectGarbages(): that defers the delete to a
+		* frame boundary, so listeners of MarkedDestroyEvent / DestroyedEvent
+		* never observe an object mid-teardown. Reach for this only when the
+		* caller needs the object gone before it continues (detached thumbnail
+		* scenes, ECS entity teardown, Undo restore checks).
+		*/
+		bool DestroyGameObjectImmediately(GameObject& p_target);
 
 		/**
 		* Destroy and GameObject and return true on success
 		* @param p_target (The GameObject to remove from the scene)
+		* @deprecated Synonym for DestroyGameObjectImmediately. Kept so existing
+		* callers keep compiling; new code should pick a path deliberately.
 		*/
-		bool DestroyGameObject(GameObject& p_target);
+		[[deprecated("Use DestroyGameObjectImmediately or MarkAsDestroy() + CollectGarbages()")]]
+		bool DestroyGameObject(GameObject& p_target) { return DestroyGameObjectImmediately(p_target); }
 
 		/**
 		* Collect garbages by removing Destroyed-marked GameObjects
@@ -189,19 +206,19 @@ namespace NLS::Engine::SceneSystem
 		/**
 		* Parse the scene to find the main camera
 		*/
-		Components::CameraComponent* FindMainCamera() const;
+		CameraComponent* FindMainCamera() const;
 
 		/**
 		* Callback method called everytime a component is added on an GameObject of the scene
 		* @param p_component
 		*/
-        void OnComponentAdded(Components::Component* p_compononent);
+        void OnComponentAdded(Component* p_compononent);
 
 		/**
 		* Callback method called everytime a component is removed on an GameObject of the scene
 		* @param p_component
 		*/
-        void OnComponentRemoved(Components::Component* p_compononent);
+        void OnComponentRemoved(Component* p_compononent);
 
 		/**
 		* Return a reference on the GameObject map
@@ -217,8 +234,16 @@ namespace NLS::Engine::SceneSystem
 		uint64_t GetFastAccessComponentsRevision() const;
 		uint64_t GetRenderContentRevision() const;
 		void MarkRenderContentChanged();
+        /**
+         * @brief Tracks hierarchy membership, parenting, row labels and object flags.
+         * @return Scene-local revision that stays stable during transform-only edits.
+         */
+        [[nodiscard]] uint64_t GetHierarchyRevision() const
+        {
+            return m_hierarchyRevision;
+        }
 
-		/**
+        /**
 		* Returns the PhysX query world owned by this scene, creating it on first
 		* use. Colliders publish into it through the update synchronization point,
 		* so a read view observes a consistent set of bodies.
@@ -239,6 +264,8 @@ namespace NLS::Engine::SceneSystem
             void QueuePhysicsRemoval(const std::shared_ptr<Physics::PhysicsWorld>& world, Physics::ShapeHandle shape);
             void QueuePhysicsRemoval(const std::shared_ptr<Physics::PhysicsWorld2D>& world, Physics::BodyHandle2D body);
             void QueuePhysicsRemoval(const std::shared_ptr<Physics::PhysicsWorld2D>& world, Physics::ShapeHandle2D shape);
+            void QueuePhysicsRemoval(const std::shared_ptr<Physics::PhysicsWorld>& world, Physics::JointHandle joint);
+            void QueuePhysicsRemoval(const std::shared_ptr<Physics::PhysicsWorld2D>& world, Physics::JointHandle2D joint);
             size_t GetPendingPhysicsCommandCount() const;
             bool IsPhysicsSynchronizing() const { return m_synchronizingPhysics; }
             bool IsPhysicsMutationDeferred() const { return m_physicsMutationDeferralDepth!=0; }
@@ -269,6 +296,9 @@ namespace NLS::Engine::SceneSystem
 
 	private:
 		class ScopedFastAccessRebuildDeferral;
+        // GameObject::SetName reports a rename so the name index can be marked
+        // dirty. Keeping it private avoids exposing a scene-mutation hook.
+        friend class Engine::GameObject;
         std::string m_recoveryDocument;
 
         void CollectGameObjectSubtree(GameObject& p_GameObject, std::vector<GameObject*>& p_outGameObjects, std::unordered_set<GameObject*>& p_visitedGameObjects);
@@ -299,11 +329,27 @@ namespace NLS::Engine::SceneSystem
             std::vector<std::unique_ptr<Physics::PhysicsCommandBuffer>> m_physicsStructuralCommands;
 		std::vector<GameObject*> m_gameobject;
 
+		// Name lookup used to scan m_gameobject linearly. The index is rebuilt
+		// lazily: every rename and every structural change marks it dirty instead
+		// of paying an update on the change. Names are behind SetName, which
+		// routes here through the Scene friendship, so the index cannot silently
+		// miss an edit.
+		void MarkNameIndexDirty() const { m_nameIndexDirty = true; }
+        /** @brief Invalidates hierarchy projections independently from render submissions. */
+        void MarkHierarchyChanged()
+        {
+            ++m_hierarchyRevision;
+        }
+        void RebuildNameIndexIfDirty() const;
+		mutable std::unordered_map<std::string, std::vector<GameObject*>> m_nameIndex;
+		mutable bool m_nameIndexDirty = true;
+
 		FastAccessComponents m_fastAccessComponents;
 		bool m_fastAccessComponentsValid = false;
 		bool m_fastAccessRebuildPending = false;
 		uint32_t m_fastAccessRebuildDeferralDepth = 0u;
 		uint64_t m_fastAccessComponentsRevision = 0u;
 		uint64_t m_renderContentRevision = 0u;
-	};
+        uint64_t m_hierarchyRevision = 1u;
+    };
 }

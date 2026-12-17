@@ -1,4 +1,4 @@
-#include "Jobs/JobQueue.h"
+﻿#include "Jobs/JobQueue.h"
 
 #include <algorithm>
 #include <atomic>
@@ -12,13 +12,17 @@
 #include "Jobs/JobSafety.h"
 #include "Profiling/Profiler.h"
 
-namespace NLS::Base::Jobs
+namespace NLS::Base
 {
     namespace
     {
         constexpr size_t kRetiredHandleHistoryLimit = 4096u;
+        // Public foreground IDs use the low 63 bits; BackgroundJobQueue uses
+        // this same high bit for public background handles. These tokens never
+        // leave the foreground map/ready queues as JobHandles.
+        constexpr uint64_t kOwnerTrackedReadyKeyBit = 1ull << 63u;
         constexpr uint32_t kMaxHighPriorityDispatchStreak = 8u;
-        thread_local const JobQueue* g_foregroundWorkerQueue = nullptr;
+        thread_local JobQueue* g_foregroundWorkerQueue = nullptr;
         thread_local uint32_t g_foregroundWorkerIndex = 0u;
         thread_local uint32_t g_highPriorityDispatchStreak = 0u;
         thread_local uint32_t g_nonLowPriorityDispatchStreak = 0u;
@@ -46,7 +50,7 @@ namespace NLS::Base::Jobs
         void NotifyCrossQueueDependencyIfNeeded(const bool needed)
         {
             if (needed)
-                Internal::NotifyBackgroundDependencyChanged();
+                NotifyBackgroundDependencyChanged();
         }
 
         void RunUserCallback(
@@ -63,7 +67,7 @@ namespace NLS::Base::Jobs
             }
             catch (...)
             {
-                Internal::RecordJobViolation(
+                RecordJobViolation(
                     JobViolationKind::CallbackException,
                     jobId,
                     message);
@@ -75,12 +79,12 @@ namespace NLS::Base::Jobs
         public:
             explicit JobWorkerExecutionScope(const JobHandle handle)
             {
-                Internal::EnterJobWorkerExecution(handle);
+                EnterJobWorkerExecution(handle);
             }
 
             ~JobWorkerExecutionScope()
             {
-                Internal::ExitJobWorkerExecution();
+                ExitJobWorkerExecution();
             }
 
             JobWorkerExecutionScope(const JobWorkerExecutionScope&) = delete;
@@ -199,15 +203,20 @@ namespace NLS::Base::Jobs
 
         {
             std::lock_guard lock(m_mutex);
+            const bool singleWorker = m_workerQueues.size() == 1u;
             {
-                std::lock_guard readyLock(m_injectionQueue.mutex);
+                std::unique_lock readyLock(m_injectionQueue.mutex, std::defer_lock);
+                if (!singleWorker)
+                    readyLock.lock();
                 for (auto& queue : m_injectionQueue.priorities)
                     queue.clear();
                 m_injectionQueue.size.store(0u, std::memory_order_relaxed);
             }
             for (auto& workerQueue : m_workerQueues)
             {
-                std::lock_guard readyLock(workerQueue->mutex);
+                std::unique_lock readyLock(workerQueue->mutex, std::defer_lock);
+                if (!singleWorker)
+                    readyLock.lock();
                 for (auto& queue : workerQueue->priorities)
                     queue.clear();
                 workerQueue->size.store(0u, std::memory_order_relaxed);
@@ -218,8 +227,8 @@ namespace NLS::Base::Jobs
             m_pendingJobCount = 0u;
             m_externalDependencyGroupCount = 0u;
             m_groups.clear();
-            while (m_dispatchCacheSize != 0u)
-                m_dispatchCache[--m_dispatchCacheSize] = GroupMap::node_type{};
+            m_dispatchCache.fill(nullptr);
+            m_dispatchCacheSize = 0u;
             m_retiredGenerations.clear();
             m_retiredStatuses.clear();
             m_retiredOrder.clear();
@@ -236,7 +245,7 @@ namespace NLS::Base::Jobs
     {
         if (desc.function == nullptr || desc.dependency.id != 0u || desc.dependency.generation != 0u)
         {
-            Internal::RecordJobViolation(desc.function == nullptr ? JobViolationKind::NullCallback : JobViolationKind::InvalidHandle,
+            RecordJobViolation(desc.function == nullptr ? JobViolationKind::NullCallback : JobViolationKind::InvalidHandle,
                 desc.dependency.id, "Owner-tracked dispatch requires a callback with no JobHandle dependency.");
             return false;
         }
@@ -245,73 +254,83 @@ namespace NLS::Base::Jobs
             std::lock_guard lock(m_mutex);
             if (!m_acceptingWork || m_shutdownRequested || !CanAcceptJobsLocked(1u))
             {
-                Internal::RecordJobViolation(m_acceptingWork && !m_shutdownRequested ?
+                RecordJobViolation(m_acceptingWork && !m_shutdownRequested ?
                     JobViolationKind::QueueCapacityExceeded : JobViolationKind::ShutdownSchedulingRejected,
                     0u, "Owner-tracked dispatch was rejected by scheduler state or callback capacity.");
                 return false;
             }
-            auto cached = TakeReusableDispatchLocked();
-            GroupPtr group;
-            if (!cached.empty())
-            {
-                group = cached.mapped();
-                // Anonymous dispatches have no per-job arrays or dependencies.
-                // Descriptor fields are overwritten below; only these lifecycle
-                // flags changed while the previous callback was being claimed.
-                group->debugName.clear();
-                group->state = GroupState::WaitingForDependencies;
-                group->cleanupConsumed = false;
-                group->cancellationRequested = false;
-                group->queuedDiagnosticRecorded = false;
-                group->runningDiagnosticRecorded = false;
-            }
-            else
-            {
-                group = std::make_shared<JobGroup>();
-#if defined(NLS_ENABLE_TEST_HOOKS)
-                ++m_dispatchAllocations;
-#endif
-            }
-            group->id = m_nextGroupId++;
-            group->generation = m_queueGeneration;
-            group->ownerTracked = true;
-            group->priority = desc.priority;
-            group->safetyPolicy = desc.safetyPolicy;
-            // TaskGraph already profiles and retains its node name. Copy a name
-            // only when the optional Jobs diagnostic history needs it.
-            if (Internal::AreJobDiagnosticsEnabled() && desc.debugName != nullptr)
-                group->debugName = desc.debugName;
-            group->completeFunction = desc.function;
-            group->completeUserData = desc.userData;
-            group->cancelFunction = desc.cancelFunction;
-            group->cancelUserData = desc.cancelUserData;
-            if (!cached.empty())
-            {
-                cached.key() = group->id;
-                (void)m_groups.insert(std::move(cached));
-            }
-            else
-                m_groups.emplace(group->id, group);
-            ++m_pendingJobCount;
+            auto group = TakeReusableDispatchLocked();
+            const bool reused = group != nullptr;
+            bool counted = false;
             try
             {
-                std::vector<std::pair<JobFunction, void*>> cleanup;
-                std::vector<GroupPtr> retired;
-                bool notify = false;
-                EnqueueReadyGroupLocked(group, cleanup, retired, notify);
+                if (reused)
+                {
+                    // Anonymous dispatches have no per-job arrays or dependencies.
+                    // Descriptor fields are overwritten below; only these lifecycle
+                    // flags changed while the previous callback was being claimed.
+                    group->debugName.clear();
+                    group->completedByThread.clear();
+                    group->pendingDependencyFlows.clear();
+                    group->state = GroupState::WaitingForDependencies;
+                    group->cleanupConsumed = false;
+                    group->cancellationRequested = false;
+                    group->queuedDiagnosticRecorded = false;
+                    group->runningDiagnosticRecorded = false;
+                }
+                else
+                {
+                    group = std::make_shared<JobGroup>();
+#if defined(NLS_ENABLE_TEST_HOOKS)
+                    ++m_dispatchAllocations;
+#endif
+                }
+                group->id = m_nextGroupId++;
+                if (!reused)
+                    group->readyKey = kOwnerTrackedReadyKeyBit | group->id;
+                group->generation = m_queueGeneration;
+                group->ownerTracked = true;
+                group->priority = desc.priority;
+                group->safetyPolicy = desc.safetyPolicy;
+                // TaskGraph already profiles and retains its node name. Copy a name
+                // only when the optional Jobs diagnostic history needs it.
+                const bool diagnosticsEnabled = AreJobDiagnosticsEnabled();
+                if (diagnosticsEnabled && desc.debugName != nullptr)
+                    group->debugName = desc.debugName;
+                group->completeFunction = desc.function;
+                group->completeUserData = desc.userData;
+                group->cancelFunction = desc.cancelFunction;
+                group->cancelUserData = desc.cancelUserData;
+                if (!reused)
+                    m_groups.emplace(group->readyKey, group);
+                ++m_pendingJobCount;
+                counted = true;
+                // Anonymous records always have one validated callback and no
+                // dependencies, so they cannot take the dependency-only path.
+                group->state = GroupState::Queued;
+                group->queuedDiagnosticRecorded = true;
+                if (diagnosticsEnabled)
+                {
+                    RecordJobDiagnostic(
+                        group->id, group->generation, JobLifecycleState::Queued,
+                        group->debugName.c_str(), nullptr, 0u);
+                }
+                PushReadyGroupLocked(group);
                 if (tailContinuation && IsWorkerThread() &&
-                    Internal::IsExecutingJobWorkerThread() && Internal::GetCurrentJobWorkerHandle().id == 0u)
+                    IsExecutingJobWorkerThread() && GetCurrentJobWorkerHandle().id == 0u)
                 {
                     notifyWorker = m_workerQueues[g_foregroundWorkerIndex]->size.load(std::memory_order_acquire) > 1u;
                 }
             }
             catch (...)
             {
-                // Queue insertion provides its strong guarantee. No callback
-                // can claim the group while this lock is held, so rollback
-                // returns ownership to the caller even on allocation failure.
-                m_groups.erase(group->id);
-                --m_pendingJobCount;
+                // Reused records already reside in the map, so even descriptor
+                // allocation failures must remove the uncached record. Ready
+                // insertion has its strong guarantee and m_mutex blocks claims.
+                if (group != nullptr)
+                    m_groups.erase(group->readyKey);
+                if (counted)
+                    --m_pendingJobCount;
                 throw;
             }
         }
@@ -351,7 +370,7 @@ namespace NLS::Base::Jobs
     {
         if (jobs.empty() && completeFunction == nullptr)
         {
-            Internal::RecordJobViolation(
+            RecordJobViolation(
                 JobViolationKind::NullCallback,
                 0u,
                 "Job scheduling received no callbacks.");
@@ -366,7 +385,7 @@ namespace NLS::Base::Jobs
                     return job.function == nullptr;
                 }))
         {
-            Internal::RecordJobViolation(
+            RecordJobViolation(
                 JobViolationKind::NullCallback,
                 0u,
                 "Job scheduling received a null callback.");
@@ -374,24 +393,24 @@ namespace NLS::Base::Jobs
         }
 
         const bool hasDependency = dependency.id != 0u || dependency.generation != 0u;
-        const bool dependencyKnown = !hasDependency || Internal::IsKnownJobHandle(dependency);
+        const bool dependencyKnown = !hasDependency || IsKnownJobHandle(dependency);
         if (!dependencyKnown)
         {
-            Internal::RecordJobViolation(
+            RecordJobViolation(
                 JobViolationKind::InvalidHandle,
                 dependency.id,
                 "Job scheduling received an unknown dependency handle.");
             return {};
         }
 
-        const bool externalDependency = Internal::IsBackgroundJobHandle(dependency);
+        const bool externalDependency = IsBackgroundJobHandle(dependency);
         bool retainedExternalDependency = false;
         const auto externalDependencyStatus = externalDependency
-            ? Internal::RetainJobCompletionStatus(dependency, retainedExternalDependency)
+            ? RetainJobCompletionStatus(dependency, retainedExternalDependency)
             : JobCompletionStatus::Unknown;
         if (externalDependency && externalDependencyStatus == JobCompletionStatus::Unknown)
         {
-            Internal::RecordJobViolation(
+            RecordJobViolation(
                 JobViolationKind::InvalidHandle,
                 dependency.id,
                 "Job scheduling received an external dependency that could not be retained.");
@@ -408,8 +427,8 @@ namespace NLS::Base::Jobs
             if (!m_acceptingWork || m_shutdownRequested || !CanAcceptJobsLocked(jobs.size()))
             {
                 if (retainedExternalDependency)
-                    Internal::ReleaseJobCompletionStatus(dependency);
-                Internal::RecordJobViolation(
+                    ReleaseJobCompletionStatus(dependency);
+                RecordJobViolation(
                     m_acceptingWork && !m_shutdownRequested ? JobViolationKind::QueueCapacityExceeded : JobViolationKind::ShutdownSchedulingRejected,
                     0u,
                     "Job scheduling was rejected: the scheduler is stopping or its accepted callback capacity is exhausted.");
@@ -430,7 +449,7 @@ namespace NLS::Base::Jobs
             group->jobSafetyPolicies.reserve(jobs.size());
             for (const auto& job : jobs)
                 group->jobSafetyPolicies.push_back(job.safetyPolicy);
-            group->jobs = std::move(jobs);
+            group->jobs.assign(jobs.begin(), jobs.end());
             OwnJobDebugNames(group);
             group->completeFunction = completeFunction;
             group->completeUserData = completeUserData;
@@ -441,14 +460,14 @@ namespace NLS::Base::Jobs
             group->runCancelOnFailureAfterStart = runCancelOnFailureAfterStart;
 
             handle = {group->id, group->generation};
-            group->hasExternalDependency = Internal::IsBackgroundJobHandle(group->dependency) ||
+            group->hasExternalDependency = IsBackgroundJobHandle(group->dependency) ||
                 std::any_of(group->dependencies.begin(), group->dependencies.end(),
-                    [](const JobHandle handle) { return Internal::IsBackgroundJobHandle(handle); });
+                    [](const JobHandle handle) { return IsBackgroundJobHandle(handle); });
             if (group->hasExternalDependency)
                 ++m_externalDependencyGroupCount;
             m_groups.emplace(group->id, group);
             m_pendingJobCount += std::max(size_t{1u}, group->jobs.size());
-            Internal::RecordJobDiagnostic(
+            RecordJobDiagnostic(
                 group->id,
                 group->generation,
                 JobLifecycleState::Created,
@@ -474,7 +493,7 @@ namespace NLS::Base::Jobs
             else
             {
                 group->state = GroupState::WaitingForDependencies;
-                Internal::RecordJobDiagnostic(
+                RecordJobDiagnostic(
                     group->id,
                     group->generation,
                     JobLifecycleState::WaitingForDependencies,
@@ -524,7 +543,7 @@ namespace NLS::Base::Jobs
                     return job.function == nullptr;
                 }))
         {
-            Internal::RecordJobViolation(
+            RecordJobViolation(
                 JobViolationKind::NullCallback,
                 0u,
                 "Multi-dependency job scheduling received a null callback.");
@@ -533,9 +552,9 @@ namespace NLS::Base::Jobs
 
         for (const JobHandle dependency : dependencies)
         {
-            if (!Internal::IsKnownJobHandle(dependency))
+            if (!IsKnownJobHandle(dependency))
             {
-                Internal::RecordJobViolation(
+                RecordJobViolation(
                     JobViolationKind::InvalidHandle,
                     dependency.id,
                     "Multi-dependency job scheduling received an unknown dependency handle.");
@@ -547,18 +566,18 @@ namespace NLS::Base::Jobs
         std::vector<JobHandle> retainedExternalDependencies;
         for (const JobHandle dependency : dependencies)
         {
-            if (!Internal::IsBackgroundJobHandle(dependency))
+            if (!IsBackgroundJobHandle(dependency))
                 continue;
 
             bool retained = false;
-            const auto status = Internal::RetainJobCompletionStatus(dependency, retained);
+            const auto status = RetainJobCompletionStatus(dependency, retained);
             if (retained)
                 retainedExternalDependencies.push_back(dependency);
             if (status == JobCompletionStatus::Unknown)
             {
                 for (const JobHandle retainedDependency : retainedExternalDependencies)
-                    Internal::ReleaseJobCompletionStatus(retainedDependency);
-                Internal::RecordJobViolation(
+                    ReleaseJobCompletionStatus(retainedDependency);
+                RecordJobViolation(
                     JobViolationKind::InvalidHandle,
                     dependency.id,
                     "Multi-dependency job scheduling received an external dependency that could not be retained.");
@@ -580,8 +599,8 @@ namespace NLS::Base::Jobs
             if (!m_acceptingWork || m_shutdownRequested || !CanAcceptJobsLocked(jobs.size()))
             {
                 for (const JobHandle dependency : retainedExternalDependencies)
-                    Internal::ReleaseJobCompletionStatus(dependency);
-                Internal::RecordJobViolation(
+                    ReleaseJobCompletionStatus(dependency);
+                RecordJobViolation(
                     m_acceptingWork && !m_shutdownRequested ? JobViolationKind::QueueCapacityExceeded : JobViolationKind::ShutdownSchedulingRejected,
                     0u,
                     "Multi-dependency scheduling was rejected: the scheduler is stopping or its accepted callback capacity is exhausted.");
@@ -595,11 +614,11 @@ namespace NLS::Base::Jobs
             group->safetyPolicy = safetyPolicy;
             group->debugName = debugName != nullptr ? debugName : "";
             group->dependency = dependencies.empty() ? JobHandle{} : dependencies.front();
-            group->dependencies = std::move(dependencies);
+            group->dependencies.assign(dependencies.begin(), dependencies.end());
             group->jobSafetyPolicies.reserve(jobs.size());
             for (const auto& job : jobs)
                 group->jobSafetyPolicies.push_back(job.safetyPolicy);
-            group->jobs = std::move(jobs);
+            group->jobs.assign(jobs.begin(), jobs.end());
             OwnJobDebugNames(group);
             group->completeFunction = completeFunction;
             group->completeUserData = completeUserData;
@@ -610,14 +629,14 @@ namespace NLS::Base::Jobs
             group->runCancelOnFailureAfterStart = runCancelOnFailureAfterStart;
 
             handle = {group->id, group->generation};
-            group->hasExternalDependency = Internal::IsBackgroundJobHandle(group->dependency) ||
+            group->hasExternalDependency = IsBackgroundJobHandle(group->dependency) ||
                 std::any_of(group->dependencies.begin(), group->dependencies.end(),
-                    [](const JobHandle handle) { return Internal::IsBackgroundJobHandle(handle); });
+                    [](const JobHandle handle) { return IsBackgroundJobHandle(handle); });
             if (group->hasExternalDependency)
                 ++m_externalDependencyGroupCount;
             m_groups.emplace(group->id, group);
             m_pendingJobCount += std::max(size_t{1u}, group->jobs.size());
-            Internal::RecordJobDiagnostic(
+            RecordJobDiagnostic(
                 group->id,
                 group->generation,
                 JobLifecycleState::Created,
@@ -645,7 +664,7 @@ namespace NLS::Base::Jobs
             else
             {
                 group->state = GroupState::WaitingForDependencies;
-                Internal::RecordJobDiagnostic(
+                RecordJobDiagnostic(
                     group->id,
                     group->generation,
                     JobLifecycleState::WaitingForDependencies,
@@ -709,7 +728,7 @@ namespace NLS::Base::Jobs
                     return job.function == nullptr;
                 }))
         {
-            Internal::RecordJobViolation(
+            RecordJobViolation(
                 JobViolationKind::NullCallback,
                 0u,
                 "Pending job scheduling received a null callback.");
@@ -718,7 +737,7 @@ namespace NLS::Base::Jobs
 
         if (jobs.empty() && completeFunction == nullptr)
         {
-            Internal::RecordJobViolation(
+            RecordJobViolation(
                 JobViolationKind::NullCallback,
                 0u,
                 "Pending job scheduling received no callbacks.");
@@ -726,24 +745,24 @@ namespace NLS::Base::Jobs
         }
 
         const bool hasDependency = dependency.id != 0u || dependency.generation != 0u;
-        const bool dependencyKnown = !hasDependency || Internal::IsKnownJobHandle(dependency);
+        const bool dependencyKnown = !hasDependency || IsKnownJobHandle(dependency);
         if (!dependencyKnown)
         {
-            Internal::RecordJobViolation(
+            RecordJobViolation(
                 JobViolationKind::InvalidHandle,
                 dependency.id,
                 "Pending job scheduling received an unknown dependency handle.");
             return {};
         }
 
-        const bool externalDependency = Internal::IsBackgroundJobHandle(dependency);
+        const bool externalDependency = IsBackgroundJobHandle(dependency);
         bool retainedExternalDependency = false;
         const auto externalDependencyStatus = externalDependency
-            ? Internal::RetainJobCompletionStatus(dependency, retainedExternalDependency)
+            ? RetainJobCompletionStatus(dependency, retainedExternalDependency)
             : JobCompletionStatus::Unknown;
         if (externalDependency && externalDependencyStatus == JobCompletionStatus::Unknown)
         {
-            Internal::RecordJobViolation(
+            RecordJobViolation(
                 JobViolationKind::InvalidHandle,
                 dependency.id,
                 "Pending job scheduling received an external dependency that could not be retained.");
@@ -754,8 +773,8 @@ namespace NLS::Base::Jobs
         if (!m_acceptingWork || m_shutdownRequested || !CanAcceptJobsLocked(jobs.size()))
         {
             if (retainedExternalDependency)
-                Internal::ReleaseJobCompletionStatus(dependency);
-            Internal::RecordJobViolation(
+                ReleaseJobCompletionStatus(dependency);
+            RecordJobViolation(
                 m_acceptingWork && !m_shutdownRequested ? JobViolationKind::QueueCapacityExceeded : JobViolationKind::ShutdownSchedulingRejected,
                 0u,
                 "Pending job scheduling was rejected: the scheduler is stopping or its accepted callback capacity is exhausted.");
@@ -772,7 +791,7 @@ namespace NLS::Base::Jobs
         group->jobSafetyPolicies.reserve(jobs.size());
         for (const auto& job : jobs)
             group->jobSafetyPolicies.push_back(job.safetyPolicy);
-        group->jobs = std::move(jobs);
+        group->jobs.assign(jobs.begin(), jobs.end());
         OwnJobDebugNames(group);
         group->completeFunction = completeFunction;
         group->completeUserData = completeUserData;
@@ -784,14 +803,14 @@ namespace NLS::Base::Jobs
         group->state = GroupState::PendingKick;
 
         const JobHandle handle{group->id, group->generation};
-        group->hasExternalDependency = Internal::IsBackgroundJobHandle(group->dependency) ||
+        group->hasExternalDependency = IsBackgroundJobHandle(group->dependency) ||
             std::any_of(group->dependencies.begin(), group->dependencies.end(),
-                [](const JobHandle handle) { return Internal::IsBackgroundJobHandle(handle); });
+                [](const JobHandle handle) { return IsBackgroundJobHandle(handle); });
         if (group->hasExternalDependency)
             ++m_externalDependencyGroupCount;
         m_groups.emplace(group->id, group);
         m_pendingJobCount += std::max(size_t{1u}, group->jobs.size());
-        Internal::RecordJobDiagnostic(
+        RecordJobDiagnostic(
             group->id,
             group->generation,
             JobLifecycleState::Created,
@@ -812,9 +831,9 @@ namespace NLS::Base::Jobs
             dependency = group->dependency;
         }
 
-        const bool externalDependency = Internal::IsBackgroundJobHandle(dependency);
+        const bool externalDependency = IsBackgroundJobHandle(dependency);
         const auto externalDependencyStatus = externalDependency
-            ? Internal::GetJobCompletionStatus(dependency)
+            ? GetJobCompletionStatus(dependency)
             : JobCompletionStatus::Unknown;
 
         std::vector<std::pair<JobFunction, void*>> cleanupActions;
@@ -863,7 +882,7 @@ namespace NLS::Base::Jobs
                 for (const auto& [id, group] : m_groups)
                 {
                     if (group != nullptr && group->state == GroupState::PendingKick)
-                        pendingHandles.push_back({id, group->generation});
+                        pendingHandles.push_back({group->id, group->generation});
                 }
             }
 
@@ -923,7 +942,7 @@ namespace NLS::Base::Jobs
         else
         {
             group->state = GroupState::WaitingForDependencies;
-            Internal::RecordJobDiagnostic(
+            RecordJobDiagnostic(
                 group->id,
                 group->generation,
                 JobLifecycleState::WaitingForDependencies,
@@ -1002,24 +1021,24 @@ namespace NLS::Base::Jobs
     {
         while (!IsCompleted(handle))
         {
-            if (Internal::DoesJobDependencyChainContainCurrentWorker(handle))
+            if (DoesJobDependencyChainContainCurrentWorker(handle))
             {
-                Internal::RecordJobViolation(
+                RecordJobViolation(
                     JobViolationKind::SyncWaitDisallowed,
                     handle.id,
                     "A job callback cannot synchronously wait for a dependency chain that includes the currently executing job.");
                 return;
             }
 
-            const bool currentWorkerIsBackground = Internal::IsExecutingBackgroundJobWorkerThread();
+            const bool currentWorkerIsBackground = IsExecutingBackgroundJobWorkerThread();
             if (currentWorkerIsBackground)
             {
                 for (const JobHandle backgroundDependency : CollectWaitEligibleExternalHandles(handle))
                 {
-                    if (Internal::IsBackgroundJobHandle(backgroundDependency) &&
-                        !Internal::IsBackgroundJobCompleted(backgroundDependency))
+                    if (IsBackgroundJobHandle(backgroundDependency) &&
+                        !IsBackgroundJobCompleted(backgroundDependency))
                     {
-                        Internal::RecordJobViolation(
+                        RecordJobViolation(
                             JobViolationKind::SyncWaitDisallowed,
                             handle.id,
                             "A background job callback cannot synchronously wait for a foreground dependency chain that contains a pending background job.");
@@ -1030,15 +1049,15 @@ namespace NLS::Base::Jobs
 
             for (const JobHandle dependency : CollectGroupDependencies(handle))
             {
-                if (Internal::IsCurrentJobWorkerHandle(dependency))
+                if (IsCurrentJobWorkerHandle(dependency))
                 {
-                    Internal::RecordJobViolation(
+                    RecordJobViolation(
                         JobViolationKind::SyncWaitDisallowed,
                         handle.id,
                         "A job callback cannot synchronously wait for a job that depends on the currently executing job.");
                     return;
                 }
-                NLS::Base::Jobs::CompleteNoClear(dependency);
+                NLS::Base::CompleteNoClear(dependency);
             }
 
             WakeExternalDependencyReadyGroupsForWait(handle);
@@ -1100,7 +1119,7 @@ namespace NLS::Base::Jobs
             return {};
 
         if (!group->dependencies.empty())
-            return group->dependencies;
+            return std::vector<JobHandle>(group->dependencies.begin(), group->dependencies.end());
 
         if (group->dependency.id != 0u || group->dependency.generation != 0u)
             return {group->dependency};
@@ -1121,7 +1140,7 @@ namespace NLS::Base::Jobs
         }
 
         if (!group->dependencies.empty())
-            return group->dependencies;
+            return std::vector<JobHandle>(group->dependencies.begin(), group->dependencies.end());
 
         if (group->dependency.id != 0u || group->dependency.generation != 0u)
             return {group->dependency};
@@ -1178,7 +1197,7 @@ namespace NLS::Base::Jobs
             return nullptr;
 
         const auto& group = found->second;
-        if (group == nullptr || group->generation != handle.generation)
+        if (group == nullptr || group->ownerTracked || group->generation != handle.generation)
             return nullptr;
 
         return group;
@@ -1292,7 +1311,8 @@ namespace NLS::Base::Jobs
             m_groups.end(),
             [this](const auto& entry)
             {
-                return entry.second != nullptr && !IsGroupFinishedLocked(entry.second);
+                return entry.second != nullptr && !entry.second->dispatchCached &&
+                    !IsGroupFinishedLocked(entry.second);
             });
     }
 
@@ -1398,7 +1418,7 @@ namespace NLS::Base::Jobs
 
         auto registerDependency = [this, &group](const JobHandle dependency)
         {
-            if (Internal::IsBackgroundJobHandle(dependency))
+            if (IsBackgroundJobHandle(dependency))
                 return;
 
             if (auto dependencyGroup = FindGroupLocked(dependency))
@@ -1444,7 +1464,9 @@ namespace NLS::Base::Jobs
 
         if (group->ownerTracked)
         {
-            if (m_groups.erase(group->id) != 0u)
+            // Cancelled queued records are never cached: their old ready token
+            // can still be waiting for a consumer to discard it.
+            if (m_groups.erase(group->readyKey) != 0u)
                 --m_pendingJobCount;
             return false;
         }
@@ -1453,7 +1475,7 @@ namespace NLS::Base::Jobs
         m_retiredGenerations[group->id] = group->generation;
         m_retiredStatuses[group->id] = status;
         const bool notifyCrossQueueDependency =
-            Internal::RecordJobTerminalStatus({group->id, group->generation}, status);
+            RecordJobTerminalStatus({group->id, group->generation}, status);
         NotifyExternalDependencyChangedLocked();
         m_retiredOrder.push_back(group->id);
         if (m_groups.erase(group->id) != 0u)
@@ -1495,7 +1517,9 @@ namespace NLS::Base::Jobs
             {
                 if (group == nullptr)
                     continue;
-                if (FindGroupLocked({group->id, group->generation}) == nullptr)
+                const uint64_t key = group->ownerTracked ? group->readyKey : group->id;
+                const auto found = m_groups.find(key);
+                if (found == m_groups.end() || found->second != group)
                     continue;
                 group->completeCallbackRunning = false;
                 notifyCrossQueueDependency |= RetireGroupLocked(group);
@@ -1521,8 +1545,8 @@ namespace NLS::Base::Jobs
 
         auto releaseDependency = [](const JobHandle dependency)
         {
-            if (Internal::IsBackgroundJobHandle(dependency))
-                Internal::ReleaseJobCompletionStatus(dependency);
+            if (IsBackgroundJobHandle(dependency))
+                ReleaseJobCompletionStatus(dependency);
         };
 
         if (group->dependencies.empty())
@@ -1555,7 +1579,7 @@ namespace NLS::Base::Jobs
 
         group->state = GroupState::Cancelled;
         group->cancellationRequested = true;
-        Internal::RecordJobDiagnostic(
+        RecordJobDiagnostic(
             group->id,
             group->generation,
             JobLifecycleState::Cancelled,
@@ -1601,7 +1625,7 @@ namespace NLS::Base::Jobs
         if (!group->queuedDiagnosticRecorded)
         {
             group->queuedDiagnosticRecorded = true;
-            Internal::RecordJobDiagnostic(
+            RecordJobDiagnostic(
                 group->id,
                 group->generation,
                 JobLifecycleState::Queued,
@@ -1624,7 +1648,7 @@ namespace NLS::Base::Jobs
 
         std::vector<GroupPtr> readyDependents;
             group->state = GroupState::Completed;
-            Internal::RecordJobDiagnostic(
+            RecordJobDiagnostic(
                 group->id,
                 group->generation,
                 JobLifecycleState::Completed,
@@ -1712,7 +1736,7 @@ namespace NLS::Base::Jobs
         resolvedDependencies.reserve(dependenciesToCheck.size());
         for (const JobHandle dependency : dependenciesToCheck)
         {
-            const auto status = Internal::GetJobCompletionStatus(dependency);
+            const auto status = GetJobCompletionStatus(dependency);
             if (status == JobCompletionStatus::Succeeded ||
                 status == JobCompletionStatus::Cancelled ||
                 status == JobCompletionStatus::Failed)
@@ -1783,7 +1807,7 @@ namespace NLS::Base::Jobs
                 }
 
                 group->state = GroupState::Cancelled;
-                Internal::RecordJobDiagnostic(
+                RecordJobDiagnostic(
                     group->id,
                     group->generation,
                     JobLifecycleState::Cancelled,
@@ -1894,7 +1918,7 @@ namespace NLS::Base::Jobs
         }
 
         group->state = GroupState::Cancelled;
-        Internal::RecordJobDiagnostic(
+        RecordJobDiagnostic(
             group->id,
             group->generation,
             JobLifecycleState::Cancelled,
@@ -1957,7 +1981,14 @@ namespace NLS::Base::Jobs
     {
         std::lock_guard lock(m_mutex);
         return std::none_of(m_groups.begin(), m_groups.end(),
-            [boundary](const auto& entry) { return entry.first <= boundary; });
+            [boundary](const auto& entry)
+            {
+                const auto& group = entry.second;
+                // Only explicitly cached anonymous records have retired while
+                // remaining in this map. Public and cancellation cleanup records
+                // keep blocking the boundary until their normal retirement.
+                return group != nullptr && !group->dispatchCached && group->id <= boundary;
+            });
     }
 
     bool JobQueue::RequestCancel(const JobHandle handle)
@@ -2002,28 +2033,50 @@ namespace NLS::Base::Jobs
         return g_foregroundWorkerQueue == this;
     }
 
+    JobQueue* JobQueue::GetCurrentSingleWorkerQueue() noexcept
+    {
+        auto* const queue = g_foregroundWorkerQueue;
+        // Ready lanes are fixed before workers start and remain until join.
+        return queue != nullptr && queue->m_workerQueues.size() == 1u ? queue : nullptr;
+    }
+
     bool JobQueue::CanAcceptJobsLocked(const size_t jobCount) const
     {
         const size_t requested = std::max(size_t{1u}, jobCount);
-        return requested <= m_maxPendingJobCount &&
+        return m_nextGroupId < kOwnerTrackedReadyKeyBit && requested <= m_maxPendingJobCount &&
             m_pendingJobCount <= m_maxPendingJobCount - requested;
     }
 
     void JobQueue::PushReadyGroupLocked(const GroupPtr& group)
     {
+        const bool singleWorker = m_workerQueues.size() == 1u;
         auto& readyQueue = IsWorkerThread()
             ? *m_workerQueues[g_foregroundWorkerIndex]
             : m_injectionQueue;
-        std::lock_guard lock(readyQueue.mutex);
+        std::unique_lock lock(readyQueue.mutex, std::defer_lock);
+        if (!singleWorker)
+            lock.lock();
         const auto rawPriority = static_cast<size_t>(group->priority);
         const auto priority = rawPriority < 3u ? rawPriority : 0u;
-        readyQueue.priorities[priority].push_back(group->id);
-        readyQueue.size.fetch_add(1u, std::memory_order_release);
-        m_readyPriorityCounts[priority].fetch_add(1u, std::memory_order_release);
-        m_readyCount.fetch_add(1u, std::memory_order_release);
+        readyQueue.priorities[priority].push_back(group->ownerTracked ? group->readyKey : group->id);
+        if (singleWorker)
+        {
+            // All single-worker consumers also hold m_mutex, including external
+            // helpers. Keep atomic publication for the lock-free wake predicates.
+            readyQueue.size.store(readyQueue.size.load(std::memory_order_relaxed) + 1u, std::memory_order_release);
+            m_readyPriorityCounts[priority].store(
+                m_readyPriorityCounts[priority].load(std::memory_order_relaxed) + 1u, std::memory_order_release);
+            m_readyCount.store(m_readyCount.load(std::memory_order_relaxed) + 1u, std::memory_order_release);
+        }
+        else
+        {
+            readyQueue.size.fetch_add(1u, std::memory_order_release);
+            m_readyPriorityCounts[priority].fetch_add(1u, std::memory_order_release);
+            m_readyCount.fetch_add(1u, std::memory_order_release);
+        }
     }
 
-    uint64_t JobQueue::TakeReadyGroup()
+    uint64_t JobQueue::TakeReadyGroup(const bool singleWorker)
     {
         const bool worker = IsWorkerThread();
         if (g_priorityQueueGeneration != m_queueGeneration)
@@ -2032,11 +2085,13 @@ namespace NLS::Base::Jobs
             g_highPriorityDispatchStreak = 0u;
             g_nonLowPriorityDispatchStreak = 0u;
         }
-        auto pop = [this](ReadyQueue& readyQueue, const size_t priority, const bool local) -> uint64_t
+        auto pop = [this, singleWorker](ReadyQueue& readyQueue, const size_t priority, const bool local) -> uint64_t
         {
             if (readyQueue.size.load(std::memory_order_acquire) == 0u)
                 return 0u;
-            std::lock_guard lock(readyQueue.mutex);
+            std::unique_lock lock(readyQueue.mutex, std::defer_lock);
+            if (!singleWorker)
+                lock.lock();
             auto& queue = readyQueue.priorities[priority];
             if (queue.empty())
                 return 0u;
@@ -2045,9 +2100,19 @@ namespace NLS::Base::Jobs
                 queue.pop_back();
             else
                 queue.pop_front();
-            readyQueue.size.fetch_sub(1u, std::memory_order_acq_rel);
-            m_readyPriorityCounts[priority].fetch_sub(1u, std::memory_order_acq_rel);
-            m_readyCount.fetch_sub(1u, std::memory_order_acq_rel);
+            if (singleWorker)
+            {
+                readyQueue.size.store(readyQueue.size.load(std::memory_order_relaxed) - 1u, std::memory_order_release);
+                m_readyPriorityCounts[priority].store(
+                    m_readyPriorityCounts[priority].load(std::memory_order_relaxed) - 1u, std::memory_order_release);
+                m_readyCount.store(m_readyCount.load(std::memory_order_relaxed) - 1u, std::memory_order_release);
+            }
+            else
+            {
+                readyQueue.size.fetch_sub(1u, std::memory_order_acq_rel);
+                m_readyPriorityCounts[priority].fetch_sub(1u, std::memory_order_acq_rel);
+                m_readyCount.fetch_sub(1u, std::memory_order_acq_rel);
+            }
             return id;
         };
         std::array<size_t, 3u> priorities{1u, 0u, 2u};
@@ -2103,11 +2168,21 @@ namespace NLS::Base::Jobs
 
     std::optional<JobQueue::JobExecution> JobQueue::PopReadyJob()
     {
-        // Queue locks never nest into the metadata lock. Submission takes the
-        // opposite order, so release the ready lock before claiming the group.
-        while (const uint64_t id = TakeReadyGroup())
+        const bool singleWorker = m_workerQueues.size() == 1u;
+        while (true)
         {
-            std::lock_guard lock(m_mutex);
+            std::unique_lock lock(m_mutex, std::defer_lock);
+            // The one-worker pool can still have concurrent external helpers.
+            // Serialize all of them with submission and claim under m_mutex.
+            if (singleWorker)
+                lock.lock();
+            const uint64_t id = TakeReadyGroup(singleWorker);
+            if (id == 0u)
+                return std::nullopt;
+            // Multi-worker queue locks are released before metadata is locked;
+            // submission takes metadata before its ready lane, never the reverse.
+            if (!singleWorker)
+                lock.lock();
             const auto found = m_groups.find(id);
             if (found == m_groups.end() || found->second->state != GroupState::Queued)
                 continue;
@@ -2117,7 +2192,6 @@ namespace NLS::Base::Jobs
                 continue;
 
             JobExecution execution;
-            execution.group = group;
             if (group->nextJobIndex < group->jobs.size())
             {
                 execution.jobIndex = group->nextJobIndex;
@@ -2147,10 +2221,10 @@ namespace NLS::Base::Jobs
             execution.recordRunningDiagnostic = !group->runningDiagnosticRecorded;
             group->runningDiagnosticRecorded = true;
             ++group->runningJobCount;
+            execution.group = std::move(group);
 
             return execution;
         }
-        return std::nullopt;
     }
 
     std::optional<JobQueue::JobExecution> JobQueue::PopReadyJobForWaitLocked(
@@ -2158,6 +2232,7 @@ namespace NLS::Base::Jobs
         const std::vector<JobHandle>& waitEligibleHandles,
         const bool allowNoSyncWaitOpportunisticWork)
     {
+        const bool singleWorker = m_workerQueues.size() == 1u;
         auto isWaitEligible = [waitedHandle, &waitEligibleHandles](const GroupPtr& group)
         {
             if (group == nullptr)
@@ -2175,7 +2250,7 @@ namespace NLS::Base::Jobs
                 });
         };
 
-        auto extractCandidate = [this, &isWaitEligible, allowNoSyncWaitOpportunisticWork](ReadyQueue& readyQueue, const size_t priority) -> GroupPtr
+        auto extractCandidate = [this, &isWaitEligible, allowNoSyncWaitOpportunisticWork, singleWorker](ReadyQueue& readyQueue, const size_t priority) -> GroupPtr
         {
             auto& queue = readyQueue.priorities[priority];
             for (auto iter = queue.begin(); iter != queue.end(); ++iter)
@@ -2197,9 +2272,19 @@ namespace NLS::Base::Jobs
                     continue;
 
                 queue.erase(iter);
-                readyQueue.size.fetch_sub(1u, std::memory_order_acq_rel);
-                m_readyPriorityCounts[priority].fetch_sub(1u, std::memory_order_acq_rel);
-                m_readyCount.fetch_sub(1u, std::memory_order_acq_rel);
+                if (singleWorker)
+                {
+                    readyQueue.size.store(readyQueue.size.load(std::memory_order_relaxed) - 1u, std::memory_order_release);
+                    m_readyPriorityCounts[priority].store(
+                        m_readyPriorityCounts[priority].load(std::memory_order_relaxed) - 1u, std::memory_order_release);
+                    m_readyCount.store(m_readyCount.load(std::memory_order_relaxed) - 1u, std::memory_order_release);
+                }
+                else
+                {
+                    readyQueue.size.fetch_sub(1u, std::memory_order_acq_rel);
+                    m_readyPriorityCounts[priority].fetch_sub(1u, std::memory_order_acq_rel);
+                    m_readyCount.fetch_sub(1u, std::memory_order_acq_rel);
+                }
                 group->state = GroupState::Running;
                 return group;
             }
@@ -2211,14 +2296,18 @@ namespace NLS::Base::Jobs
         for (const size_t priority : {size_t{1u}, size_t{0u}, size_t{2u}})
         {
             {
-                std::lock_guard readyLock(m_injectionQueue.mutex);
+                std::unique_lock readyLock(m_injectionQueue.mutex, std::defer_lock);
+                if (!singleWorker)
+                    readyLock.lock();
                 group = extractCandidate(m_injectionQueue, priority);
             }
             if (group != nullptr)
                 break;
             for (auto& workerQueue : m_workerQueues)
             {
-                std::lock_guard readyLock(workerQueue->mutex);
+                std::unique_lock readyLock(workerQueue->mutex, std::defer_lock);
+                if (!singleWorker)
+                    readyLock.lock();
                 group = extractCandidate(*workerQueue, priority);
                 if (group != nullptr)
                     break;
@@ -2236,7 +2325,6 @@ namespace NLS::Base::Jobs
             return std::nullopt;
 
         JobExecution execution;
-        execution.group = group;
         if (group->nextJobIndex < group->jobs.size())
         {
             execution.jobIndex = group->nextJobIndex;
@@ -2266,6 +2354,7 @@ namespace NLS::Base::Jobs
         execution.recordRunningDiagnostic = !group->runningDiagnosticRecorded;
         group->runningDiagnosticRecorded = true;
         ++group->runningJobCount;
+        execution.group = std::move(group);
 
         return execution;
     }
@@ -2372,7 +2461,7 @@ namespace NLS::Base::Jobs
                 std::vector<JobHandle>* externalHandles = nullptr;
             };
             VisitContext context{this, &foregroundHandles, &externalHandles};
-            Internal::VisitForegroundDependenciesForBackgroundJob(
+            VisitForegroundDependenciesForBackgroundJob(
                 externalHandle,
                 [](const JobHandle dependencyHandle, void* userData)
                 {
@@ -2423,42 +2512,50 @@ namespace NLS::Base::Jobs
         return externalHandles;
     }
 
-    JobQueue::GroupMap::node_type JobQueue::TakeReusableDispatchLocked()
+    JobQueue::GroupPtr JobQueue::TakeReusableDispatchLocked()
     {
         for (size_t index = m_dispatchCacheSize; index != 0u;)
         {
             --index;
             // A callback may have returned while its JobExecution (or another
             // observer) still owns the group. Never reset fields it can read.
-            if (m_dispatchCache[index].mapped().use_count() != 1u)
+            const auto* cached = m_dispatchCache[index];
+            if (cached->use_count() != 1u)
                 continue;
-            auto cached = std::move(m_dispatchCache[index]);
+            auto group = *cached;
+            group->dispatchCached = false;
             --m_dispatchCacheSize;
             if (index != m_dispatchCacheSize)
-                m_dispatchCache[index] = std::move(m_dispatchCache[m_dispatchCacheSize]);
+                m_dispatchCache[index] = m_dispatchCache[m_dispatchCacheSize];
+            m_dispatchCache[m_dispatchCacheSize] = nullptr;
 #if defined(NLS_ENABLE_TEST_HOOKS)
             ++m_dispatchReuses;
 #endif
-            return cached;
+            return group;
         }
         return {};
     }
 
     void JobQueue::RecycleCompletedDispatchLocked(const GroupPtr& group)
     {
-        auto cached = m_groups.extract(group->id);
-        if (cached.empty())
+        const auto found = m_groups.find(group->readyKey);
+        if (found == m_groups.end() || found->second != group)
             return;
         --m_pendingJobCount;
         // Do not retain arbitrarily large optional diagnostic names. Ordinary
         // JobHandle groups and cancelled queued callbacks use normal retirement.
         if (m_dispatchCacheSize < m_dispatchCache.size() && group->debugName.capacity() <= 256u)
-            m_dispatchCache[m_dispatchCacheSize++] = std::move(cached);
+        {
+            group->dispatchCached = true;
+            m_dispatchCache[m_dispatchCacheSize++] = &found->second;
+        }
+        else
+            m_groups.erase(found);
     }
 
     void JobQueue::ExecuteOwnerTrackedJob(const JobExecution& execution)
     {
-        Internal::RecordJobDiagnostic(execution.group->id, execution.group->generation,
+        RecordJobDiagnostic(execution.group->id, execution.group->generation,
             JobLifecycleState::Running, execution.group->debugName.c_str(), nullptr, 0u);
         bool failed = false;
         {
@@ -2475,22 +2572,29 @@ namespace NLS::Base::Jobs
             catch (...)
             {
                 failed = true;
-                Internal::RecordJobViolation(JobViolationKind::CallbackException,
+                RecordJobViolation(JobViolationKind::CallbackException,
                     execution.group->id, "Owner-tracked dispatch callback threw an exception.");
             }
         }
+        bool notifyCompletion = false;
         {
             std::lock_guard lock(m_mutex);
             execution.group->state = failed ? GroupState::Failed : GroupState::Completed;
+            if (!failed)
+                execution.group->completedByThread = Base::Profiler::CurrentThreadName();
             execution.group->runningJobCount = 0u;
-            Internal::RecordJobDiagnostic(execution.group->id, execution.group->generation,
+            RecordJobDiagnostic(execution.group->id, execution.group->generation,
                 failed ? JobLifecycleState::Failed : JobLifecycleState::Completed,
                 execution.group->debugName.c_str(), nullptr, 0u);
             // The owner holds completion state; no second terminal-handle cache
             // or dependency cascade is needed for this accepted callback.
             RecycleCompletedDispatchLocked(execution.group);
+            // Anonymous retirement cannot complete a public JobHandle. Shutdown
+            // waits only after stopping admission under this same mutex.
+            notifyCompletion = m_workerQueues.size() != 1u || !m_acceptingWork;
         }
-        m_completionAvailable.notify_all();
+        if (notifyCompletion)
+            m_completionAvailable.notify_all();
     }
 
     void JobQueue::ExecuteJob(const JobExecution& execution)
@@ -2505,12 +2609,52 @@ namespace NLS::Base::Jobs
 
         bool failed = false;
         const JobHandle groupHandle{execution.group->id, execution.group->generation};
-        if (Internal::AreJobDiagnosticsEnabled() && execution.recordRunningDiagnostic)
+        {
+            // Cross-thread dependency handoff: when this job's group waited on
+            // dependencies that finished on other threads, emit flow events so
+            // the profiler can draw producer -> consumer connectors.
+            const std::string currentThread = Base::Profiler::CurrentThreadName();
+            NLS::Vector<std::pair<std::string, std::string>, AllocationCategory::Jobs> dependencyFlows;
+            {
+                std::lock_guard lock(m_mutex);
+                // Flows captured at each dependency's completion (the producing
+                // group may already be retired from m_groups by now).
+                dependencyFlows = std::move(execution.group->pendingDependencyFlows);
+                execution.group->pendingDependencyFlows.clear();
+                const auto collect = [this, &dependencyFlows, &currentThread](const JobHandle& dependency) {
+                    if (dependency.id == 0u)
+                        return;
+                    const auto found = m_groups.find(dependency.id);
+                    if (found == m_groups.end() || found->second->generation != dependency.generation)
+                        return;
+                    const auto& producer = found->second;
+                    if (!producer->completedByThread.empty() && producer->completedByThread != currentThread)
+                    {
+                        const std::pair<std::string, std::string> flow{
+                            producer->debugName.empty() ? "JobSystem::Job" : producer->debugName,
+                            producer->completedByThread};
+                        // The completion-time capture may already carry this
+                        // exact handoff; emit each dependency edge only once.
+                        if (std::find(dependencyFlows.begin(), dependencyFlows.end(), flow) == dependencyFlows.end())
+                            dependencyFlows.push_back(flow);
+                    }
+                };
+                collect(execution.group->dependency);
+                for (const auto& dependency : execution.group->dependencies)
+                    collect(dependency);
+            }
+            for (const auto& [flowName, fromThread] : dependencyFlows)
+            {
+                if (!fromThread.empty() && fromThread != currentThread)
+                    Base::Profiler::SubmitFlowEvent(flowName, fromThread, currentThread);
+            }
+        }
+        if (AreJobDiagnosticsEnabled() && execution.recordRunningDiagnostic)
         {
             std::ostringstream workerNameStream;
             workerNameStream << "Job Thread " << std::this_thread::get_id();
             const std::string workerName = workerNameStream.str();
-            Internal::RecordJobDiagnostic(
+            RecordJobDiagnostic(
                 execution.group->id,
                 execution.group->generation,
                 JobLifecycleState::Running,
@@ -2564,12 +2708,12 @@ namespace NLS::Base::Jobs
 
             if (failed)
             {
-                Internal::RecordJobViolation(
+                RecordJobViolation(
                     JobViolationKind::CallbackException,
                     group->id,
                     "Foreground job callback threw an exception.");
                 group->state = GroupState::Failed;
-                Internal::RecordJobDiagnostic(
+                RecordJobDiagnostic(
                     group->id,
                     group->generation,
                     JobLifecycleState::Failed,
@@ -2587,6 +2731,25 @@ namespace NLS::Base::Jobs
                 group->completedJobCount >= group->jobs.size() &&
                 hasNoRunningJobs &&
                 !needsCancellationPath;
+            if (shouldComplete)
+            {
+                group->completedByThread = Base::Profiler::CurrentThreadName();
+                // Capture the handoff into each registered dependent now:
+                // this group may be retired from m_groups before the
+                // dependent's first job executes.
+                if (!group->completedByThread.empty())
+                {
+                    const std::string flowName =
+                        group->debugName.empty() ? "JobSystem::Job" : group->debugName;
+                    for (const uint64_t dependentId : group->dependents)
+                    {
+                        const auto dependentFound = m_groups.find(dependentId);
+                        if (dependentFound != m_groups.end() && dependentFound->second != group)
+                            dependentFound->second->pendingDependencyFlows.emplace_back(
+                                flowName, group->completedByThread);
+                    }
+                }
+            }
             needsCancelCleanup = needsCancellationPath && hasNoRunningJobs;
             if (shouldComplete && group->completeFunction != nullptr)
             {
@@ -2627,7 +2790,7 @@ namespace NLS::Base::Jobs
             }
             catch (...)
             {
-                Internal::RecordJobViolation(
+                RecordJobViolation(
                     JobViolationKind::CallbackException,
                     group->id,
                     "Foreground job completion callback threw an exception.");
@@ -2638,7 +2801,7 @@ namespace NLS::Base::Jobs
                 {
                     std::lock_guard lock(m_mutex);
                     group->state = GroupState::Failed;
-                    Internal::RecordJobDiagnostic(
+                    RecordJobDiagnostic(
                         group->id,
                         group->generation,
                         JobLifecycleState::Failed,
@@ -2694,7 +2857,7 @@ namespace NLS::Base::Jobs
             std::lock_guard lock(m_mutex);
             group->state = GroupState::Completed;
             AppendGroupTerminalCleanup(group, cleanupActions);
-            Internal::RecordJobDiagnostic(
+            RecordJobDiagnostic(
                 group->id,
                 group->generation,
                 JobLifecycleState::Completed,
@@ -2827,7 +2990,7 @@ namespace NLS::Base::Jobs
                         continue;
                     }
                     dependent->state = GroupState::Completed;
-                    Internal::RecordJobDiagnostic(dependent->id, dependent->generation,
+                    RecordJobDiagnostic(dependent->id, dependent->generation,
                         JobLifecycleState::Completed, dependent->debugName.c_str(), nullptr,
                         dependent->dependencies.empty() ? (dependent->dependency.id == 0u ? 0u : 1u) : dependent->dependencies.size());
                 }
@@ -2854,13 +3017,25 @@ namespace NLS::Base::Jobs
     void JobQueue::WorkerLoop(const uint32_t workerIndex)
     {
         const std::string threadName = "Job Worker " + std::to_string(workerIndex);
-        NLS_PROFILE_REGISTER_THREAD(threadName.c_str());
+        NLS_PROFILE_REGISTER_THREAD_ROLE(threadName.c_str(), Job);
         g_foregroundWorkerQueue = this;
         g_foregroundWorkerIndex = workerIndex;
-        Internal::WorkerWakeSignal::Waiter waiter;
+        WorkerWakeSignal::Waiter waiter;
+        const bool singleWorker = m_workerQueues.size() == 1u;
 
         while (true)
         {
+            // Ready single-worker continuations do not need the idle predicate's
+            // metadata lock before PopReadyJob takes the same lock to claim them.
+            // Claiming still checks priority and cancellation in the usual path.
+            if (singleWorker && m_readyCount.load(std::memory_order_acquire) != 0u)
+            {
+                if (auto ready = PopReadyJob())
+                {
+                    ExecuteJob(*ready);
+                    continue;
+                }
+            }
             std::optional<JobExecution> execution;
             {
                 std::unique_lock lock(m_mutex);
@@ -2947,7 +3122,7 @@ namespace NLS::Base::Jobs
             }
 
             group->state = GroupState::Cancelled;
-            Internal::RecordJobDiagnostic(
+            RecordJobDiagnostic(
                 group->id,
                 group->generation,
                 JobLifecycleState::Cancelled,

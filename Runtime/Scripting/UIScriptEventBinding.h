@@ -2,7 +2,7 @@
 
 #include "IScriptBackend.h"
 
-#include "Engine/UI/UIElement.h"
+#include "UI/Core/UIElement.h"
 
 namespace NLS::Scripting
 {
@@ -21,8 +21,8 @@ namespace NLS::Scripting
         UIScriptEventBinding& operator=(const UIScriptEventBinding&) = delete;
 
         bool Bind(
-            NLS::Engine::UI::UIElement& element,
-            NLS::Engine::UI::UIEventType eventType,
+            NLS::UI::UIElement& element,
+            NLS::UI::UIEventType eventType,
             ScriptRuntime& runtime,
             ScriptInstanceHandle instance,
             ScriptMemberId member);
@@ -32,12 +32,12 @@ namespace NLS::Scripting
         [[nodiscard]] ScriptCallableHandle GetCallable() const { return m_callable; }
 
     private:
-        void OnEvent(NLS::Engine::UI::UIEvent& event);
+        void OnEvent(NLS::UI::UIEvent& event);
 
-        NLS::Engine::UI::UIElement* m_element = nullptr;
+        NLS::UI::UIElement* m_element = nullptr;
         ScriptRuntime* m_runtime = nullptr;
         ScriptInstanceHandle m_instance;
         ScriptCallableHandle m_callable;
-        NLS::Engine::UI::UIEventListenerHandle m_listener;
+        NLS::UI::UIEventListenerHandle m_listener;
     };
 }

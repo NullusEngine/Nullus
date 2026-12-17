@@ -21,9 +21,9 @@ struct IDXGISwapChain3;
 #undef CreateSemaphore
 #endif
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
-	class NativeDX12BackbufferTexture final : public NLS::Render::RHI::RHITexture
+	class NativeDX12BackbufferTexture final : public NLS::Render::RHITexture
 	{
 	public:
 #if defined(_WIN32)
@@ -35,19 +35,19 @@ namespace NLS::Render::Backend
 #endif
 
 		std::string_view GetDebugName() const override;
-		const NLS::Render::RHI::RHITextureDesc& GetDesc() const override;
-		NLS::Render::RHI::ResourceState GetState() const override;
+		const NLS::Render::RHITextureDesc& GetDesc() const override;
+		NLS::Render::ResourceState GetState() const override;
 		bool RequiresExternalClearValueMessageFilter() const override;
-		NLS::Render::RHI::NativeHandle GetNativeImageHandle() override;
+		NLS::Render::NativeHandle GetNativeImageHandle() override;
 
 	private:
-		NLS::Render::RHI::RHITextureDesc m_desc{};
+		NLS::Render::RHITextureDesc m_desc{};
 #if defined(_WIN32)
 		Microsoft::WRL::ComPtr<ID3D12Resource> m_backbuffer;
 #endif
 	};
 
-	class NativeDX12BackbufferView final : public NLS::Render::RHI::RHITextureView
+	class NativeDX12BackbufferView final : public NLS::Render::RHITextureView
 	{
 	public:
 #if defined(_WIN32)
@@ -60,15 +60,15 @@ namespace NLS::Render::Backend
 #endif
 
 		std::string_view GetDebugName() const override;
-		const NLS::Render::RHI::RHITextureViewDesc& GetDesc() const override;
-		const std::shared_ptr<NLS::Render::RHI::RHITexture>& GetTexture() const override;
-		NLS::Render::RHI::NativeHandle GetNativeRenderTargetView() override;
-		NLS::Render::RHI::NativeHandle GetNativeDepthStencilView() override;
-		NLS::Render::RHI::NativeHandle GetNativeShaderResourceView() override;
+		const NLS::Render::RHITextureViewDesc& GetDesc() const override;
+		const std::shared_ptr<NLS::Render::RHITexture>& GetTexture() const override;
+		NLS::Render::NativeHandle GetNativeRenderTargetView() override;
+		NLS::Render::NativeHandle GetNativeDepthStencilView() override;
+		NLS::Render::NativeHandle GetNativeShaderResourceView() override;
 
 	private:
-		NLS::Render::RHI::RHITextureViewDesc m_desc{};
-		std::shared_ptr<NLS::Render::RHI::RHITexture> m_texture;
+		NLS::Render::RHITextureViewDesc m_desc{};
+		std::shared_ptr<NLS::Render::RHITexture> m_texture;
 #if defined(_WIN32)
 		Microsoft::WRL::ComPtr<ID3D12Resource> m_backbuffer;
 		D3D12_CPU_DESCRIPTOR_HANDLE m_rtvHandle = {};
@@ -76,25 +76,26 @@ namespace NLS::Render::Backend
 #endif
 	};
 
-	class NativeDX12Swapchain final : public NLS::Render::RHI::RHISwapchain
+	class NativeDX12Swapchain final : public NLS::Render::RHISwapchain
 	{
 	public:
 #if defined(_WIN32)
 		NativeDX12Swapchain(
 			Microsoft::WRL::ComPtr<IDXGISwapChain3> swapchain,
 			ID3D12Device* device,
-			const NLS::Render::RHI::SwapchainDesc& desc);
+			const NLS::Render::SwapchainDesc& desc);
 #endif
 
 		std::string_view GetDebugName() const override;
-		const NLS::Render::RHI::SwapchainDesc& GetDesc() const override;
+		const NLS::Render::SwapchainDesc& GetDesc() const override;
 		uint32_t GetImageCount() const override;
-		std::optional<NLS::Render::RHI::RHIAcquiredImage> AcquireNextImage(
-			const std::shared_ptr<NLS::Render::RHI::RHISemaphore>& signalSemaphore,
-			const std::shared_ptr<NLS::Render::RHI::RHIFence>& fence) override;
-		std::shared_ptr<NLS::Render::RHI::RHITextureView> GetBackbufferView(uint32_t index) override;
+		std::optional<NLS::Render::RHIAcquiredImage> AcquireNextImage(
+			const std::shared_ptr<NLS::Render::RHISemaphore>& signalSemaphore,
+			const std::shared_ptr<NLS::Render::RHIFence>& fence) override;
+		std::shared_ptr<NLS::Render::RHITextureView> GetBackbufferView(uint32_t index) override;
 		bool Resize(uint32_t width, uint32_t height) override;
-		NLS::Render::RHI::NativeHandle GetNativeSwapchainHandle() override;
+		bool SetExclusiveFullscreen(bool enabled, uint32_t refreshRateHz) override;
+		NLS::Render::NativeHandle GetNativeSwapchainHandle() override;
 
 	private:
 		void ReleaseBackbufferViews();
@@ -104,20 +105,21 @@ namespace NLS::Render::Backend
 		Microsoft::WRL::ComPtr<IDXGISwapChain3> m_swapchain;
 		ID3D12Device* m_device = nullptr;
 		Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_rtvHeap;
+		uint32_t m_swapchainFlags = 0u;
 #else
 		IDXGISwapChain3* m_swapchain = nullptr;
 		ID3D12Device* m_device = nullptr;
 #endif
-		NLS::Render::RHI::SwapchainDesc m_desc{};
+		NLS::Render::SwapchainDesc m_desc{};
 		uint32_t m_imageCount = 3;
-		std::vector<std::shared_ptr<NLS::Render::RHI::RHITextureView>> m_backbufferViews;
+		std::vector<std::shared_ptr<NLS::Render::RHITextureView>> m_backbufferViews;
 	};
 
 #if defined(_WIN32)
-	std::shared_ptr<NLS::Render::RHI::RHISwapchain> CreateNativeDX12Swapchain(
+	std::shared_ptr<NLS::Render::RHISwapchain> CreateNativeDX12Swapchain(
 		IDXGIFactory6* factory,
 		ID3D12Device* device,
 		ID3D12CommandQueue* graphicsQueue,
-		const NLS::Render::RHI::SwapchainDesc& desc);
+		const NLS::Render::SwapchainDesc& desc);
 #endif
 }

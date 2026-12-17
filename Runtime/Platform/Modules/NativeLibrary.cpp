@@ -3,11 +3,17 @@
 #include <fstream>
 #include <array>
 #include <algorithm>
+#include <cstdlib>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#if defined(__linux__)
+#include <link.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #endif
 
 namespace NLS::Platform
@@ -103,8 +109,12 @@ void NativeLibrary::ValidateTarget(const std::filesystem::path& path,const std::
             (u32(header.data()+12) == 6 || u32(header.data()+12) == 8);
     if (!compatible) throw std::runtime_error("plugin binary OS/architecture/format mismatch: " + path.generic_string());
 }
-NativeLibrary::NativeLibrary(const std::filesystem::path& path)
+NativeLibrary::NativeLibrary(const std::filesystem::path& path,
+    const std::vector<std::filesystem::path>& dependencies,const std::filesystem::path& pluginRoot,
+    std::shared_ptr<const void> contentLease) : m_contentLease(std::move(contentLease))
 {
+    try
+    {
     if (!path.is_absolute() || !std::filesystem::is_regular_file(path))
         throw std::runtime_error("plugin library must be an existing absolute file: " + path.generic_string());
     m_path = std::filesystem::canonical(path);
@@ -114,14 +124,61 @@ NativeLibrary::NativeLibrary(const std::filesystem::path& path)
     const std::string architecture = "x64";
 #endif
 #ifdef _WIN32
-    ValidateTarget(m_path,"Windows",architecture);
-    for (const auto& dependency : WindowsImports(m_path))
-        if (dependency.rfind("nls_",0)==0) throw std::runtime_error("Binary Plugin imports engine implementation: " + dependency);
+    const std::string platform="Windows";
 #elif defined(__APPLE__)
-    ValidateTarget(m_path,"macOS",architecture);
+    const std::string platform="macOS";
 #else
-    ValidateTarget(m_path,"Linux",architecture);
+    const std::string platform="Linux";
 #endif
+    const auto closure=AuditDependencies(m_path,platform,architecture,dependencies,pluginRoot);
+#ifndef _WIN32
+    // A changed environment cannot undo the dynamic linker's startup state.
+    // Require a controlled launch instead of temporarily mutating process-wide
+    // variables while other engine threads may also load native libraries.
+    for (const char* name : {"LD_LIBRARY_PATH","LD_PRELOAD","LD_AUDIT","DYLD_LIBRARY_PATH","DYLD_INSERT_LIBRARIES",
+        "DYLD_FRAMEWORK_PATH","DYLD_FALLBACK_LIBRARY_PATH","DYLD_FALLBACK_FRAMEWORK_PATH","DYLD_VERSIONED_LIBRARY_PATH","DYLD_VERSIONED_FRAMEWORK_PATH"})
+        if (const auto* value=std::getenv(name); value && *value) throw std::runtime_error(std::string("native plugins require a controlled loader environment: ")+name);
+#endif
+    m_dependencies.reserve(closure.size()); // Allocate before any dependency code can execute.
+    for (const auto& dependency : closure)
+    {
+#ifdef _WIN32
+        const auto module=GetModuleHandleW(dependency.filename().c_str());
+        if (module)
+        {
+            wchar_t loaded[32768]{};
+            if (!GetModuleFileNameW(module,loaded,32768) || std::filesystem::weakly_canonical(loaded)!=dependency)
+                throw std::runtime_error("native dependency name is already mapped from another location: "+dependency.generic_string());
+        }
+        auto* handle=reinterpret_cast<void*>(LoadLibraryExW(dependency.c_str(),nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32));
+#else
+        bool conflicting=false;
+#if defined(__linux__)
+        struct Check { const std::filesystem::path* expected; bool* conflicting; } check{&dependency,&conflicting};
+        dl_iterate_phdr([](dl_phdr_info* info,size_t,void* context) {
+            auto& check=*static_cast<Check*>(context);
+            if (info->dlpi_name && *info->dlpi_name)
+            {
+                const std::filesystem::path loaded(info->dlpi_name);
+                if (loaded.filename()==check.expected->filename() && std::filesystem::weakly_canonical(loaded)!=*check.expected)
+                    *check.conflicting=true;
+            }
+            return 0;
+        },&check);
+#elif defined(__APPLE__)
+        for (uint32_t i=0;i<_dyld_image_count();++i)
+        {
+            const std::filesystem::path loaded(_dyld_get_image_name(i));
+            if (loaded.filename()==dependency.filename() && std::filesystem::weakly_canonical(loaded)!=dependency) conflicting=true;
+        }
+#endif
+        if (conflicting) throw std::runtime_error("native dependency name is already mapped from another location: "+dependency.generic_string());
+        auto* handle=dlopen(dependency.c_str(),RTLD_NOW | RTLD_LOCAL);
+#endif
+        if (!handle) throw std::runtime_error("cannot preload declared native dependency: "+dependency.generic_string());
+        m_dependencies.push_back(handle);
+    }
 #ifdef _WIN32
     m_handle = LoadLibraryExW(m_path.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -130,15 +187,41 @@ NativeLibrary::NativeLibrary(const std::filesystem::path& path)
     m_handle = dlopen(m_path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!m_handle) throw std::runtime_error("dlopen failed: " + std::string(dlerror()));
 #endif
+    }
+    catch (...) { RetainMapping(); throw; }
+}
+void NativeLibrary::RetainMapping()
+{
+    if (!m_handle && m_dependencies.empty()) return;
+    struct RetainedMapping
+    {
+        void* handle;
+        std::vector<void*> dependencies;
+        std::shared_ptr<const void> contentLease;
+    };
+    // No destructor runs at engine shutdown: both code and its immutable cache
+    // contents must remain alive until OS process teardown, including a partial
+    // load or a rejected ABI whose entry point may already have executed code.
+    [[maybe_unused]] auto* retained = new RetainedMapping{m_handle,std::move(m_dependencies),std::move(m_contentLease)};
+    m_handle=nullptr;
 }
 NativeLibrary::~NativeLibrary()
 {
-    if (!m_handle || !m_canUnload) return;
+    if (!m_canUnload) { RetainMapping(); return; }
+    if (!m_handle) return;
 #ifdef _WIN32
     FreeLibrary(static_cast<HMODULE>(m_handle));
 #else
     dlclose(m_handle);
 #endif
+    for (auto it=m_dependencies.rbegin();it!=m_dependencies.rend();++it)
+    {
+#ifdef _WIN32
+        FreeLibrary(static_cast<HMODULE>(*it));
+#else
+        dlclose(*it);
+#endif
+    }
 }
 void* NativeLibrary::Symbol(const char* name) const
 {

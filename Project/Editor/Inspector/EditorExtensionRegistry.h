@@ -8,7 +8,7 @@
 #include "Inspector/InspectorRegistry.h"
 #include "Reflection/TypeKey.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 // MetaParser emits these descriptors from NLS_EDITOR_CUSTOM_EDITOR metadata.
 // They are intentionally plain module data: no global constructors, raw
@@ -40,4 +40,4 @@ struct EditorExtensionDescriptor
 void RegisterEditorExtensionDescriptors(
     InspectorRegistry& registry,
     std::span<const EditorExtensionDescriptor> descriptors);
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

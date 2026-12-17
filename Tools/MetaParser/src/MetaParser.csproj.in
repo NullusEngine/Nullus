@@ -39,7 +39,7 @@
   <Target Name="NlsPrecompileTemplates" BeforeTargets="CoreCompile" DependsOnTargets="ResolveProjectReferences"
           Inputs="@(NlsTemplateInput);@(NlsTemplateCompiler);@NLS_META_PARSER_TEMPLATE_COMPILER@;@NLS_META_PARSER_TEMPLATE_COMPILER_SOURCE@"
           Outputs="@(NlsGeneratedTemplate)">
-    <Exec Command="&quot;@NLS_DOTNET_EXECUTABLE@&quot; &quot;@(NlsTemplateCompiler)&quot; &quot;@NLS_META_PARSER_TEMPLATES_DIR@&quot; &quot;$(NlsGeneratedTemplatesDir)&quot;" />
+    <Exec Command="&quot;@NLS_DOTNET_RUNNER@&quot; &quot;@NLS_DOTNET_EXECUTABLE@&quot; &quot;@(NlsTemplateCompiler)&quot; &quot;@NLS_META_PARSER_TEMPLATES_DIR@&quot; &quot;$(NlsGeneratedTemplatesDir)&quot;" />
   </Target>
 
   <ItemGroup>

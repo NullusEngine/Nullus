@@ -3,7 +3,7 @@
 #include "Rendering/RHI/Core/RHIEnums.h"
 #include "Rendering/RHI/Core/RHISync.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     enum class RHIUpdateStatusCode : uint8_t
     {

@@ -5,11 +5,11 @@
 #include "Components/Component.h"
 #include <Physics/PhysicsWorld2D.h>
 #include <Reflection/Array.h>
-#include <string>
+#include "Containers/Vector.h"
 #include "Components/PhysicsCollider2DComponent.generated.h"
 #include <memory>
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
 CLASS(NLS_ENGINE_API PhysicsCollider2DComponent, Scriptable, ComponentMenu("Physics 2D/Collider")) : public Component
 {
@@ -21,10 +21,10 @@ public:
     void OnDisable() override;
     void Synchronize();
     void Release();
-    void ReleaseToScene(SceneSystem::Scene& scene);
+    void ReleaseToScene(Scene& scene);
     Physics::BodyHandle2D GetBodyHandle() const { return m_body; }
     Physics::ShapeHandle2D GetShapeHandle() const { return m_shape; }
-    const std::vector<Physics::ShapeHandle2D>& GetShapeHandles() const { return m_shapes; }
+    const NLS::Vector<Physics::ShapeHandle2D, NLS::Base::AllocationCategory::Physics>& GetShapeHandles() const { return m_shapes; }
     bool IsQueryReady() const;
     const std::string& LastError() const { return m_error; }
     FUNCTION() EColliderShape GetShape() const { return shape; }
@@ -53,14 +53,18 @@ public:
     FUNCTION(Scriptable) void SetFriction(float value);
     FUNCTION(Scriptable) float GetRestitution() const { return restitution; }
     FUNCTION(Scriptable) void SetRestitution(float value);
-    FUNCTION() Serialize::PPtr<Assets::PhysicsMaterial> GetPhysicsMaterial() const { return physicsMaterial; }
-    FUNCTION() void SetPhysicsMaterial(Serialize::PPtr<Assets::PhysicsMaterial> value);
+    FUNCTION() ObjectRef<PhysicsMaterial> GetPhysicsMaterial() const { return physicsMaterial; }
+    FUNCTION() void SetPhysicsMaterial(ObjectRef<PhysicsMaterial> value);
     FUNCTION() NLS::Array<Maths::Vector2> GetVertices() const { return vertices; }
     FUNCTION() void SetVertices(const NLS::Array<Maths::Vector2>& value);
     FUNCTION(Scriptable) bool IsLoop() const { return loop; }
     FUNCTION(Scriptable) void SetLoop(bool value);
+    FUNCTION(Scriptable) bool IsOneWay() const { return oneWay; }
+    FUNCTION(Scriptable) void SetOneWay(bool value) { oneWay=value; }
+    Physics::OneWaySurface2D GetOneWaySurface() const;
+    bool SetOneWaySurface(const Physics::OneWaySurface2D& settings,std::string& error);
 private:
-    void ReleaseWithContext(SceneSystem::Scene* scene);
+    void ReleaseWithContext(Scene* scene);
     PROPERTY(Getter(GetShape), Setter(SetShape)) EColliderShape shape = EColliderShape::BOX;
     PROPERTY(DisplayName("Size (meters)"), Getter(GetSize), Setter(SetSize)) Maths::Vector2 size{1, 1};
     PROPERTY(Getter(GetRadius), Setter(SetRadius)) float radius = 0.5f;
@@ -73,14 +77,18 @@ private:
     PROPERTY(Getter(GetDensity), Setter(SetDensity)) float density = 1;
     PROPERTY(Getter(GetFriction), Setter(SetFriction)) float friction = 0.5f;
     PROPERTY(Getter(GetRestitution), Setter(SetRestitution)) float restitution = 0;
-    PROPERTY(Getter(GetPhysicsMaterial), Setter(SetPhysicsMaterial)) Serialize::PPtr<Assets::PhysicsMaterial> physicsMaterial;
+    PROPERTY(Getter(GetPhysicsMaterial), Setter(SetPhysicsMaterial)) ObjectRef<PhysicsMaterial> physicsMaterial;
     PROPERTY(Getter(GetVertices), Setter(SetVertices)) NLS::Array<Maths::Vector2> vertices{{-0.5f,-0.5f},{0.5f,-0.5f},{0.5f,0.5f},{-0.5f,0.5f}};
     PROPERTY(Getter(IsLoop), Setter(SetLoop)) bool loop = false;
-    std::shared_ptr<Assets::PhysicsMaterial> m_materialOwner;
-    std::shared_ptr<const Assets::PhysicsMaterialData> m_materialData;
+    PROPERTY(Getter(IsOneWay), Setter(SetOneWay)) bool oneWay = false;
+    PROPERTY() Maths::Vector2 oneWayNormal{0,1};
+    PROPERTY() float oneWayMargin = 0.05f;
+    PROPERTY() float oneWayMinimumNormalDot = 0.1f;
+    std::shared_ptr<PhysicsMaterial> m_materialOwner;
+    std::shared_ptr<const PhysicsMaterialData> m_materialData;
     Physics::BodyHandle2D m_body;
     Physics::ShapeHandle2D m_shape;
-    std::vector<Physics::ShapeHandle2D> m_shapes;
+    NLS::Vector<Physics::ShapeHandle2D, NLS::Base::AllocationCategory::Physics> m_shapes;
     std::weak_ptr<Physics::PhysicsWorld2D> m_world;
     bool m_ownsBody = false, m_dirty = true;
     Maths::Vector2 m_syncedCenter, m_syncedSize;

@@ -4,7 +4,7 @@
 #include <mutex>
 #include <utility>
 #include <ServiceLocator.h>
-#include <UI/UIManager.h>
+#include <Rendering/Context/DriverAccess.h>
 #include <VFX/ParticleRenderer.h>
 #include <VFX/SystemRenderProxy.h>
 #include <VFXCompiler/VfxShaderCompiler.h>
@@ -15,19 +15,19 @@
 #include <Jobs/JobSystem.h>
 #include "Core/EditorTaskProgressService.h"
 
-namespace NLS::Editor::VFXTools
+namespace NLS::Editor
 {
 namespace
 {
-namespace rhi = Render::RHI;
-namespace context = Render::Context;
+namespace rhi = NLS::Render;
+namespace context = NLS::Render;
 context::RenderCommandEvent CompilePreviewAsync(std::function<void()> compile)
 {
     const auto* graph = context::RenderCommandDispatcher::GetTaskGraph();
     if (graph && graph->IsStarted())
         return context::RenderCommandDispatcher::EnqueueAsync(std::move(compile));
 
-    if (Base::Jobs::IsJobSystemInitialized())
+    if (NLS::Base::IsJobSystemInitialized())
     {
         // A single render lane still has a background IO/compiler lane. Never
         // join shader compilation into a frame: it can take seconds on a miss.
@@ -38,7 +38,7 @@ context::RenderCommandEvent CompilePreviewAsync(std::function<void()> compile)
         };
         auto work = std::make_unique<Work>(); work->compile = std::move(compile);
         const auto completion = work->completion;
-        Base::Jobs::BackgroundJobDesc desc;
+        Base::BackgroundJobDesc desc;
         desc.userData = work.get(); desc.cancelUserData = work.get();
         desc.debugName = "VfxPreview::CompileShaders";
         desc.function = [](void* data)
@@ -53,7 +53,7 @@ context::RenderCommandEvent CompilePreviewAsync(std::function<void()> compile)
             std::unique_ptr<Work> work(static_cast<Work*>(data));
             work->completion.Cancel("Particle preview compilation was cancelled");
         };
-        if (Base::Jobs::ScheduleBackgroundJob(desc).id != 0) (void)work.release();
+        if (NLS::Base::ScheduleBackgroundJob(desc).id != 0) (void)work.release();
         else completion.Cancel("Particle preview compiler is shutting down");
         return completion;
     }
@@ -66,8 +66,8 @@ context::RenderCommandEvent CompilePreviewAsync(std::function<void()> compile)
 }
 void Retire(const std::shared_ptr<rhi::RHITextureView>& view)
 {
-    if (view && NLS::Core::ServiceLocator::Contains<UI::UIManager>())
-        NLS::Core::ServiceLocator::Get<UI::UIManager>().RetireTextureViewHandle(view);
+    if (auto* driver = Render::TryGetLocatedDriver(); driver && view)
+        Render::DriverUIAccess::ReleaseUiTextureView(*driver, view);
 }
 std::shared_ptr<const NLS::VFX::SystemFrame> Rebind(const NLS::VFX::SystemFrame& source, const std::shared_ptr<const NLS::VFX::CompiledSystem>& program)
 {
@@ -120,7 +120,7 @@ struct VfxSystemPreview::State
     std::shared_ptr<NLS::VFX::CompiledSystem> program;
     std::unique_ptr<NLS::VFX::SystemRenderProxy> proxy;
     std::vector<std::unique_ptr<NLS::VFX::ParticleRenderer>> renderers;
-    Rendering::EditorGridRenderer gridRenderer;
+    EditorGridRenderer gridRenderer;
     context::RenderCommandEvent compilation, render;
     bool hasRender = false;
     std::vector<std::shared_ptr<const NLS::VFX::SystemFrame>> pending;
@@ -154,11 +154,11 @@ void VfxSystemPreview::Update(std::shared_ptr<rhi::RHIDevice> device, std::share
         if (m_state) m_state->cancelled = true;
         auto state = std::make_shared<State>(); state->device = device; state->source = system; state->program = std::make_shared<NLS::VFX::CompiledSystem>(*system);
         m_state = state;
-        auto task = Core::TryBeginEditorTask("Compile VFX shaders", "Compiling particle preview shaders", std::nullopt,
+        auto task = TryBeginEditorTask("Compile VFX shaders", "Compiling particle preview shaders", std::nullopt,
             [weak = std::weak_ptr<State>(state)] { if (const auto state = weak.lock()) state->cancelled = true; });
         state->compilation = CompilePreviewAsync([state,cacheRoot,task]
         {
-            if (state->cancelled) {task.Finish(Core::EditorTaskState::Cancelled, "Preview closed");return;}
+            if (state->cancelled) {task.Finish(EditorTaskState::Cancelled, "Preview closed");return;}
             const auto backend = state->device->GetAdapter()->GetBackendType(); std::vector<NLS::VFX::Diagnostic> diagnostics;
             try
             {
@@ -170,10 +170,10 @@ void VfxSystemPreview::Update(std::shared_ptr<rhi::RHIDevice> device, std::share
             catch (const std::exception& exception)
             {
                 std::lock_guard lock(state->mutex); state->error = exception.what();
-                task.Finish(state->cancelled ? Core::EditorTaskState::Cancelled : Core::EditorTaskState::Failed, state->error);
+                task.Finish(state->cancelled ? EditorTaskState::Cancelled : EditorTaskState::Failed, state->error);
                 return;
             }
-            task.Finish(state->cancelled ? Core::EditorTaskState::Cancelled : Core::EditorTaskState::Succeeded,
+            task.Finish(state->cancelled ? EditorTaskState::Cancelled : EditorTaskState::Succeeded,
                 state->cancelled ? "Preview closed" : "VFX shaders ready");
         });
     }
@@ -248,7 +248,7 @@ void VfxSystemPreview::Update(std::shared_ptr<rhi::RHIDevice> device, std::share
                 Maths::Matrix4 matrix; std::copy(input.camera.viewProjection.begin(),input.camera.viewProjection.end(),std::begin(matrix.data));
                 resources->grid = state->gridRenderer.Prepare(state->device,input.gridShaders,targets,matrix,input.gridEye,input.gridColor,error);
                 if (!resources->grid) throw std::runtime_error(error);
-                Rendering::EditorGridRenderer::Record(commands,*resources->grid,pass);
+                EditorGridRenderer::Record(commands,*resources->grid,pass);
             }
             std::vector<size_t> order; for (size_t i = 0; i < prepared->emitters.size(); ++i)
                 if (input.isolatedEmitter.empty() || state->program->asset.emitters[i].id == input.isolatedEmitter) order.push_back(i);
@@ -283,7 +283,7 @@ void VfxSystemPreview::Update(std::shared_ptr<rhi::RHIDevice> device, std::share
                 resources->axes = state->gridRenderer.PrepareAxes(state->device,input.axesShaders,targets,matrix,input.gridEye,error);
                 if (!resources->axes) throw std::runtime_error(error);
                 pass.depthStencilAttachment->readOnlyDepthStencil = true;
-                for (const auto& draw : *resources->axes) Rendering::EditorGridRenderer::Record(commands,draw,pass);
+                for (const auto& draw : *resources->axes) EditorGridRenderer::Record(commands,draw,pass);
             }
             rhi::RHIBarrierDesc barrier;
             barrier.textureBarriers = {{color,color->GetState(),rhi::ResourceState::ShaderRead,{},rhi::PipelineStageMask::RenderTarget,rhi::PipelineStageMask::FragmentShader,rhi::AccessMask::ColorAttachmentWrite,rhi::AccessMask::ShaderRead}};

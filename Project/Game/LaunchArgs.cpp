@@ -5,7 +5,7 @@
 
 #include "Rendering/Settings/GraphicsBackendUtils.h"
 
-namespace NLS::Game::Launch
+namespace NLS::Game
 {
 	void PrintUsage(const char* executableName)
 	{
@@ -40,7 +40,7 @@ namespace NLS::Game::Launch
 			if ((arg == "--backend" || arg == "-b") && i + 1 < argc)
 			{
 				const std::string backendName = argv[++i];
-				parsed.backendOverride = Render::Settings::TryParseGraphicsBackend(backendName);
+				parsed.backendOverride = Render::TryParseGraphicsBackend(backendName);
 				if (!parsed.backendOverride.has_value())
 				{
 					std::fprintf(stderr, "[Game main] Unknown graphics backend: %s\n", backendName.c_str());
@@ -50,7 +50,7 @@ namespace NLS::Game::Launch
 				}
 
 				if (const auto restriction =
-					Render::Settings::GetPhase1BackendSelectionRestrictionMessage(parsed.backendOverride.value(), "Game CLI");
+					Render::GetPhase1BackendSelectionRestrictionMessage(parsed.backendOverride.value(), "Game CLI");
 					restriction.has_value())
 				{
 					std::fprintf(stderr, "[Game main] %s\n", restriction->c_str());

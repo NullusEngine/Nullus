@@ -24,46 +24,46 @@ namespace NLS::Cook
 namespace
 {
 #if NLS_HAS_DIRECTXTEX
-DXGI_FORMAT ToDirectXTexSourceFormat(const NLS::Render::RHI::TextureFormat format)
+DXGI_FORMAT ToDirectXTexSourceFormat(const NLS::Render::TextureFormat format)
 {
     switch (format)
     {
-    case NLS::Render::RHI::TextureFormat::RGBA8:
+    case NLS::Render::TextureFormat::RGBA8:
         return DXGI_FORMAT_R8G8B8A8_UNORM;
     default:
         return DXGI_FORMAT_UNKNOWN;
     }
 }
 
-DXGI_FORMAT ToDirectXTexOutputFormat(const NLS::Render::RHI::TextureFormat format)
+DXGI_FORMAT ToDirectXTexOutputFormat(const NLS::Render::TextureFormat format)
 {
     switch (format)
     {
-    case NLS::Render::RHI::TextureFormat::BC1:
+    case NLS::Render::TextureFormat::BC1:
         return DXGI_FORMAT_BC1_UNORM;
-    case NLS::Render::RHI::TextureFormat::BC3:
+    case NLS::Render::TextureFormat::BC3:
         return DXGI_FORMAT_BC3_UNORM;
-    case NLS::Render::RHI::TextureFormat::BC5:
+    case NLS::Render::TextureFormat::BC5:
         return DXGI_FORMAT_BC5_UNORM;
-    case NLS::Render::RHI::TextureFormat::BC7:
+    case NLS::Render::TextureFormat::BC7:
         return DXGI_FORMAT_BC7_UNORM;
     default:
         return DXGI_FORMAT_UNKNOWN;
     }
 }
 
-NLS::Render::Assets::TextureArtifactColorSpace ToArtifactColorSpace(
-    const NLS::Render::RHI::TextureColorSpace colorSpace)
+NLS::Render::TextureArtifactColorSpace ToArtifactColorSpace(
+    const NLS::Render::TextureColorSpace colorSpace)
 {
-    return colorSpace == NLS::Render::RHI::TextureColorSpace::SRGB
-        ? NLS::Render::Assets::TextureArtifactColorSpace::Srgb
-        : NLS::Render::Assets::TextureArtifactColorSpace::Linear;
+    return colorSpace == NLS::Render::TextureColorSpace::SRGB
+        ? NLS::Render::TextureArtifactColorSpace::Srgb
+        : NLS::Render::TextureArtifactColorSpace::Linear;
 }
 
-DirectX::TEX_COMPRESS_FLAGS BuildCompressFlags(const NLS::Render::Assets::TextureEncodeRequest& request)
+DirectX::TEX_COMPRESS_FLAGS BuildCompressFlags(const NLS::Render::TextureEncodeRequest& request)
 {
-    using NLS::Render::RHI::TextureColorSpace;
-    using NLS::Render::RHI::TextureFormat;
+    using NLS::Render::TextureColorSpace;
+    using NLS::Render::TextureFormat;
 
     uint32_t flags = DirectX::TEX_COMPRESS_PARALLEL;
     const auto& buildSettings = *request.buildSettings;
@@ -83,23 +83,23 @@ DirectX::TEX_COMPRESS_FLAGS BuildCompressFlags(const NLS::Render::Assets::Textur
     return static_cast<DirectX::TEX_COMPRESS_FLAGS>(flags);
 }
 
-bool IsSingleLayer2DTexture(const NLS::Render::Assets::TextureArtifactData& artifact)
+bool IsSingleLayer2DTexture(const NLS::Render::TextureArtifactData& artifact)
 {
     return artifact.depth == 1u &&
         artifact.arrayLayers == 1u &&
-        artifact.dimension == NLS::Render::RHI::TextureDimension::Texture2D &&
+        artifact.dimension == NLS::Render::TextureDimension::Texture2D &&
         !artifact.mips.empty();
 }
 
 void AppendDiagnostic(
-    NLS::Render::Assets::TextureEncodeResult& result,
+    NLS::Render::TextureEncodeResult& result,
     std::string message)
 {
     result.diagnostics.push_back({ "encoding", std::move(message) });
 }
 
 std::vector<DirectX::Image> BuildSourceImageViews(
-    const NLS::Render::Assets::TextureArtifactData& sourceMips,
+    const NLS::Render::TextureArtifactData& sourceMips,
     const DXGI_FORMAT sourceFormat)
 {
     std::vector<DirectX::Image> images;
@@ -120,7 +120,7 @@ std::vector<DirectX::Image> BuildSourceImageViews(
 }
 
 DirectX::TexMetadata BuildSourceMetadata(
-    const NLS::Render::Assets::TextureArtifactData& sourceMips,
+    const NLS::Render::TextureArtifactData& sourceMips,
     const DXGI_FORMAT sourceFormat)
 {
     DirectX::TexMetadata metadata{};
@@ -136,8 +136,8 @@ DirectX::TexMetadata BuildSourceMetadata(
 
 bool CopyCompressedMips(
     const DirectX::ScratchImage& compressedImage,
-    const NLS::Render::Assets::TextureEncodeRequest& request,
-    NLS::Render::Assets::TextureEncodeResult& result)
+    const NLS::Render::TextureEncodeRequest& request,
+    NLS::Render::TextureEncodeResult& result)
 {
     const auto& metadata = compressedImage.GetMetadata();
     const auto& sourceMips = *request.sourceMips;
@@ -153,12 +153,12 @@ bool CopyCompressedMips(
     result.artifact.width = sourceMips.width;
     result.artifact.height = sourceMips.height;
     result.artifact.depth = 1u;
-    result.artifact.dimension = NLS::Render::RHI::TextureDimension::Texture2D;
+    result.artifact.dimension = NLS::Render::TextureDimension::Texture2D;
     result.artifact.arrayLayers = 1u;
     result.artifact.format = buildSettings.resolvedFormat;
     result.artifact.colorSpace = ToArtifactColorSpace(buildSettings.colorSpace);
     result.artifact.targetPlatform = buildSettings.targetPlatform;
-    result.artifact.buildIdentity = NLS::Render::Assets::BuildTextureBuildIdentity(buildSettings);
+    result.artifact.buildIdentity = NLS::Render::BuildTextureBuildIdentity(buildSettings);
     result.artifact.encoderId = std::string("directxtex-bc");
     result.artifact.encoderVersion = buildSettings.encoderVersion;
     result.artifact.mips.reserve(sourceMips.mips.size());
@@ -175,10 +175,10 @@ bool CopyCompressedMips(
             return false;
         }
 
-        const uint32_t expectedRowPitch = NLS::Render::RHI::CalculateTextureRowPitch(
+        const uint32_t expectedRowPitch = NLS::Render::CalculateTextureRowPitch(
             result.artifact.format,
             sourceMip.width);
-        const uint32_t expectedSlicePitch = NLS::Render::RHI::CalculateTextureSlicePitch(
+        const uint32_t expectedSlicePitch = NLS::Render::CalculateTextureSlicePitch(
             result.artifact.format,
             sourceMip.width,
             sourceMip.height,
@@ -216,7 +216,7 @@ bool CopyCompressedMips(
             sourceMip.width,
             sourceMip.height,
             1u,
-            NLS::Render::Assets::TextureArtifactCubeFace::None,
+            NLS::Render::TextureArtifactCubeFace::None,
             expectedRowPitch,
             expectedSlicePitch,
             dataOffset,
@@ -229,23 +229,23 @@ bool CopyCompressedMips(
 }
 #endif
 
-class DirectXTexCookEncoder final : public NLS::Render::Assets::ITextureEncoder
+class DirectXTexCookEncoder final : public NLS::Render::ITextureEncoder
 {
 public:
     std::string_view GetId() const override { return "directxtex-bc"; }
     uint32_t GetVersion() const override { return kDirectXTexCookEncoderVersion; }
 
-    bool SupportsFormat(const NLS::Render::RHI::TextureFormat format) const override
+    bool SupportsFormat(const NLS::Render::TextureFormat format) const override
     {
-        return format == NLS::Render::RHI::TextureFormat::BC1 ||
-            format == NLS::Render::RHI::TextureFormat::BC3 ||
-            format == NLS::Render::RHI::TextureFormat::BC5 ||
-            format == NLS::Render::RHI::TextureFormat::BC7;
+        return format == NLS::Render::TextureFormat::BC1 ||
+            format == NLS::Render::TextureFormat::BC3 ||
+            format == NLS::Render::TextureFormat::BC5 ||
+            format == NLS::Render::TextureFormat::BC7;
     }
 
-    NLS::Render::Assets::TextureEncodeResult Encode(const NLS::Render::Assets::TextureEncodeRequest& request) const override
+    NLS::Render::TextureEncodeResult Encode(const NLS::Render::TextureEncodeRequest& request) const override
     {
-        NLS::Render::Assets::TextureEncodeResult result;
+        NLS::Render::TextureEncodeResult result;
         if (request.buildSettings == nullptr || request.sourceMips == nullptr)
         {
             result.diagnostics.push_back({
@@ -319,7 +319,7 @@ const char* GetDirectXTexCookEncoderToolVersion()
     return "directxtex:" NLS_DIRECTXTEX_VERSION;
 }
 
-std::shared_ptr<NLS::Render::Assets::ITextureEncoder> CreateDirectXTexCookEncoder()
+std::shared_ptr<NLS::Render::ITextureEncoder> CreateDirectXTexCookEncoder()
 {
     return std::make_shared<DirectXTexCookEncoder>();
 }

@@ -2,14 +2,14 @@
 
 #include <Guid.h>
 
-namespace NLS::Editor::VFXTools
+namespace NLS::Editor
 {
 namespace LibraryDetail
 {
 struct EditState
 {
-    std::weak_ptr<DocumentState> target;
-    Undo::UndoCommandInfo info;
+    std::weak_ptr<VfxLibraryDocumentState> target;
+    UndoCommandInfo info;
     std::string before;
     std::string desired;
     std::string applied;
@@ -18,11 +18,10 @@ struct EditState
 
 namespace
 {
-using namespace Undo;
-using LibraryDetail::DocumentState;
+using LibraryDetail::VfxLibraryDocumentState;
 using LibraryDetail::EditState;
 
-UndoValidationResult ValidateState(const std::weak_ptr<DocumentState>& target, const UndoScopeId& scope,
+UndoValidationResult ValidateState(const std::weak_ptr<VfxLibraryDocumentState>& target, const UndoScopeId& scope,
     const std::string& expected)
 {
     const auto state = target.lock();
@@ -31,12 +30,10 @@ UndoValidationResult ValidateState(const std::weak_ptr<DocumentState>& target, c
     return UndoValidationResult::Ready();
 }
 
-UndoStartResult Restore(DocumentState& state, const std::string& source)
+UndoStartResult Restore(VfxLibraryDocumentState& state, const std::string& source)
 {
-    LibraryAsset candidate;
     std::string error;
-    if (!DeserializeLibraryAsset(source,candidate,error)) return UndoStartResult::Failed(error);
-    state.asset = std::move(candidate);
+    if (!DeserializeLibraryAsset(source,state.asset,error)) return UndoStartResult::Failed(error);
     state.source = source;
     ++state.revision;
     return UndoStartResult::Completed();
@@ -45,7 +42,7 @@ UndoStartResult Restore(DocumentState& state, const std::string& source)
 class DocumentCommand final : public IEditorUndoCommand
 {
 public:
-    DocumentCommand(std::weak_ptr<DocumentState> target, UndoCommandInfo info, std::string before, std::string after)
+    DocumentCommand(std::weak_ptr<VfxLibraryDocumentState> target, UndoCommandInfo info, std::string before, std::string after)
         : m_target(std::move(target)),m_info(std::move(info)),m_before(std::move(before)),m_after(std::move(after))
     { m_info.estimatedBytes = m_before.size()+m_after.size(); }
 
@@ -67,7 +64,7 @@ public:
     bool TryMergeFrom(const IEditorUndoCommand&) override { return false; }
 
 private:
-    std::weak_ptr<DocumentState> m_target;
+    std::weak_ptr<VfxLibraryDocumentState> m_target;
     UndoCommandInfo m_info;
     std::string m_before;
     std::string m_after;
@@ -105,7 +102,7 @@ private:
     std::shared_ptr<EditState> m_edit;
 };
 
-UndoCommandInfo Info(const DocumentState& state, std::string label)
+UndoCommandInfo Info(const VfxLibraryDocumentState& state, std::string label)
 {
     UndoCommandInfo info;
     info.label = std::move(label);
@@ -116,21 +113,22 @@ UndoCommandInfo Info(const DocumentState& state, std::string label)
 }
 }
 
-VfxLibraryDocument::VfxLibraryDocument(Undo::EditorUndoService* undo) : m_undo(undo)
+VfxLibraryDocument::VfxLibraryDocument(EditorUndoService* undo) : m_undo(undo)
 {
-    New(NLS::VFX::Authoring::AssetKind::Module);
+    New(NLS::VFX::AssetKind::Module);
 }
 VfxLibraryDocument::~VfxLibraryDocument()
 {
     (void)EndEdit(false);
 }
 
-void VfxLibraryDocument::Replace(LibraryAsset asset, std::filesystem::path path)
+void VfxLibraryDocument::Replace(const LibraryAsset& asset, std::filesystem::path path)
 {
+    auto next = std::make_shared<VfxLibraryDocumentState>();
+    next->asset.CopyAuthoringStateFrom(asset);
     (void)EndEdit(false);
     if (m_undo && m_state) m_undo->InvalidateScope(m_state->scope,UndoInvalidationReason::Reloaded);
-    m_state = std::make_shared<DocumentState>();
-    m_state->asset = std::move(asset);
+    m_state = std::move(next);
     m_state->path = std::move(path);
     m_state->source = SerializeLibraryAsset(m_state->asset);
     m_state->savedSource = m_state->path.empty() ? std::string{} : m_state->source;
@@ -140,13 +138,13 @@ void VfxLibraryDocument::Replace(LibraryAsset asset, std::filesystem::path path)
     m_error.clear();
 }
 
-void VfxLibraryDocument::New(NLS::VFX::Authoring::AssetKind kind,std::string name) { Replace(CreateLibraryAsset(kind,std::move(name)),{}); }
+void VfxLibraryDocument::New(NLS::VFX::AssetKind kind,std::string name) { Replace(*CreateLibraryAsset(kind,std::move(name)),{}); }
 
 bool VfxLibraryDocument::Load(const std::filesystem::path& path,bool readOnly)
 {
     LibraryAsset asset;
     if (!LoadLibraryAsset(path,asset,m_error)) return false;
-    Replace(std::move(asset),path);
+    Replace(asset,path);
     m_state->readOnly = readOnly;
     return true;
 }
@@ -166,10 +164,10 @@ bool VfxLibraryDocument::Save(const std::filesystem::path& path)
     return true;
 }
 
-bool VfxLibraryDocument::Apply(LibraryAsset candidate, std::string label)
+bool VfxLibraryDocument::Apply(const LibraryAsset& candidate, std::string label)
 {
     if (m_state->readOnly) { m_error = "Engine content is read-only; use Duplicate to Project to create an editable copy."; return false; }
-    if (IsEditing()) return PreviewEdit(std::move(candidate));
+    if (IsEditing()) return PreviewEdit(candidate);
     const auto source = SerializeLibraryAsset(candidate);
     if (source == m_state->source) return true;
     LibraryAsset validated;
@@ -201,7 +199,7 @@ bool VfxLibraryDocument::BeginEdit(std::string label)
     return true;
 }
 
-bool VfxLibraryDocument::PreviewEdit(LibraryAsset candidate)
+bool VfxLibraryDocument::PreviewEdit(const LibraryAsset& candidate)
 {
     if (!m_edit) return false;
     const auto source = SerializeLibraryAsset(candidate);

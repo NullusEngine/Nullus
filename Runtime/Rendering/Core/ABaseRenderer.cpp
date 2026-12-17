@@ -33,45 +33,45 @@
 #include "Rendering/Settings/EngineDiagnosticsSettings.h"
 #include <Debug/Assertion.h>
 
-namespace NLS::Render::Core
+namespace NLS::Render
 {
 std::atomic_bool ABaseRenderer::s_isDrawing{ false };
 
 
-const Entities::Camera kDefaultCamera;
+const Camera kDefaultCamera;
 
 namespace
 {
-    thread_local std::shared_ptr<RHI::RHIBindingSet> g_activePreparedPassBindingSet;
+    thread_local std::shared_ptr<RHIBindingSet> g_activePreparedPassBindingSet;
 
     Maths::Vector4 ToOpaqueClearColor(const Maths::Vector3& color)
     {
         return { color.x, color.y, color.z, 1.0f };
     }
 
-    Maths::Vector4 ResolveFrameClearColor(const Data::FrameDescriptor& frameDescriptor)
+    Maths::Vector4 ResolveFrameClearColor(const FrameDescriptor& frameDescriptor)
     {
         if (frameDescriptor.clearColorOverride.has_value())
             return *frameDescriptor.clearColorOverride;
         if (frameDescriptor.camera == nullptr)
-            return Core::DefaultOpaqueClearColor();
+            return DefaultOpaqueClearColor();
         return ToOpaqueClearColor(frameDescriptor.camera->GetClearColor());
     }
 
     struct AttachmentPipelineState
     {
-        std::optional<RHI::TextureFormat> colorFormat;
-        std::optional<RHI::TextureColorSpace> colorSpace;
-        std::optional<RHI::TextureFormat> depthFormat;
+        std::optional<TextureFormat> colorFormat;
+        std::optional<TextureColorSpace> colorSpace;
+        std::optional<TextureFormat> depthFormat;
         std::optional<uint32_t> colorSampleCount;
         std::optional<uint32_t> depthSampleCount;
         bool hasDepthAttachment = false;
     };
 
-    AttachmentPipelineState ResolveAttachmentPipelineState(const Data::FrameDescriptor& frameDescriptor)
+    AttachmentPipelineState ResolveAttachmentPipelineState(const FrameDescriptor& frameDescriptor)
     {
         AttachmentPipelineState state;
-        auto* outputFramebuffer = NLS::Render::FrameGraph::ResolveExternalSceneOutputFramebuffer(frameDescriptor);
+        auto* outputFramebuffer = NLS::Render::ResolveExternalSceneOutputFramebuffer(frameDescriptor);
         const auto colorView = frameDescriptor.outputColorView;
         const auto colorTexture =
             colorView != nullptr
@@ -114,16 +114,16 @@ namespace
         state.hasDepthAttachment =
             depthTexture != nullptr ||
             outputFramebuffer != nullptr ||
-            NLS::Render::FrameGraph::FrameTargetsSwapchain(frameDescriptor);
+            NLS::Render::FrameTargetsSwapchain(frameDescriptor);
         return state;
     }
 
-    std::optional<Resources::MaterialPipelineStateOverrides> BuildMaterialPipelineStateOverrides(
-        const Data::PipelineState& pipelineState,
-        const Resources::Material& material,
-        const Data::FrameDescriptor& frameDescriptor)
+    std::optional<MaterialPipelineStateOverrides> BuildMaterialPipelineStateOverrides(
+        const PipelineState& pipelineState,
+        const Material& material,
+        const FrameDescriptor& frameDescriptor)
     {
-        Resources::MaterialPipelineStateOverrides overrides;
+        MaterialPipelineStateOverrides overrides;
 
         if (pipelineState.depthWriting != material.HasDepthWriting())
             overrides.depthWrite = pipelineState.depthWriting;
@@ -145,12 +145,12 @@ namespace
 
         if (attachmentState.colorFormat.has_value())
         {
-            const std::array<RHI::TextureFormat, 1u> colorFormats { *attachmentState.colorFormat };
+            const std::array<TextureFormat, 1u> colorFormats { *attachmentState.colorFormat };
             overrides.SetColorFormats(colorFormats);
         }
         if (attachmentState.colorSpace.has_value())
         {
-            const std::array<RHI::TextureColorSpace, 1u> colorSpaces { *attachmentState.colorSpace };
+            const std::array<TextureColorSpace, 1u> colorSpaces { *attachmentState.colorSpace };
             overrides.SetColorSpaces(colorSpaces);
         }
 
@@ -170,8 +170,8 @@ namespace
 
         const bool materialCullingEnabled = material.HasBackfaceCulling() || material.HasFrontfaceCulling();
         const auto materialCullFace = material.HasBackfaceCulling() && material.HasFrontfaceCulling()
-            ? Settings::ECullFace::FRONT_AND_BACK
-            : material.HasFrontfaceCulling() ? Settings::ECullFace::FRONT : Settings::ECullFace::BACK;
+            ? ECullFace::FRONT_AND_BACK
+            : material.HasFrontfaceCulling() ? ECullFace::FRONT : ECullFace::BACK;
 
         if (pipelineState.culling != materialCullingEnabled)
             overrides.culling = pipelineState.culling;
@@ -183,8 +183,8 @@ namespace
     }
 
     bool ApplyAttachmentPipelineStateOverrides(
-        const Data::FrameDescriptor& frameDescriptor,
-        Resources::MaterialPipelineStateOverrides& overrides)
+        const FrameDescriptor& frameDescriptor,
+        MaterialPipelineStateOverrides& overrides)
     {
         const auto attachmentState = ResolveAttachmentPipelineState(frameDescriptor);
         if (attachmentState.colorSampleCount.has_value() &&
@@ -196,13 +196,13 @@ namespace
 
         if (!overrides.HasColorFormatsOverride() && attachmentState.colorFormat.has_value())
         {
-            const std::array<RHI::TextureFormat, 1u> colorFormats { *attachmentState.colorFormat };
+            const std::array<TextureFormat, 1u> colorFormats { *attachmentState.colorFormat };
             overrides.SetColorFormats(colorFormats);
         }
 
         if (!overrides.HasColorSpacesOverride() && attachmentState.colorSpace.has_value())
         {
-            const std::array<RHI::TextureColorSpace, 1u> colorSpaces { *attachmentState.colorSpace };
+            const std::array<TextureColorSpace, 1u> colorSpaces { *attachmentState.colorSpace };
             overrides.SetColorSpaces(colorSpaces);
         }
 
@@ -229,7 +229,7 @@ namespace
         seed ^= std::hash<TValue>{}(value) + 0x9e3779b97f4a7c15ull + (seed << 6) + (seed >> 2);
     }
 
-    size_t HashPipelineState(const Data::PipelineState& pipelineState)
+    size_t HashPipelineState(const PipelineState& pipelineState)
     {
         return std::hash<unsigned long long>{}(pipelineState.bits.to_ullong());
     }
@@ -245,9 +245,9 @@ namespace
         return hash;
     }
 
-    RHI::NativeBackendType ResolveDeviceBackendType(const std::shared_ptr<RHI::RHIDevice>& device)
+    NativeBackendType ResolveDeviceBackendType(const std::shared_ptr<RHIDevice>& device)
     {
-        return device != nullptr ? device->GetNativeDeviceInfo().backend : RHI::NativeBackendType::None;
+        return device != nullptr ? device->GetNativeDeviceInfo().backend : NativeBackendType::None;
     }
 
     constexpr size_t kMaxPreparedRecordedDrawStaticBaseCacheEntries = 1024u;
@@ -258,7 +258,7 @@ namespace
 
     std::string BuildExplicitUniformBindingLayoutCacheKey(
         const ABaseRenderer::ExplicitUniformBufferBindingDesc& desc,
-        const std::shared_ptr<RHI::RHIDevice>& device)
+        const std::shared_ptr<RHIDevice>& device)
     {
         return std::to_string(device != nullptr ? device->GetCacheIdentity() : 0u) + "|" +
             std::to_string(static_cast<uint32_t>(ResolveDeviceBackendType(device))) + "|" +
@@ -270,9 +270,9 @@ namespace
             desc.layoutDebugName;
     }
 
-    bool ShouldLogRecordedDrawPreparation(const Context::Driver& driver)
+    bool ShouldLogRecordedDrawPreparation(const Driver& driver)
     {
-        return Context::DriverRendererAccess::GetDiagnosticsSettings(driver).logRenderDrawPath;
+        return DriverRendererAccess::GetDiagnosticsSettings(driver).logRenderDrawPath;
     }
 
     const char* BoolFlag(const bool value)
@@ -281,8 +281,8 @@ namespace
     }
 
     void AppendTextureVisibilityTransitionBarrier(
-        NLS::Render::RHI::RHIBarrierDesc& barriers,
-        const NLS::Render::Context::TextureVisibilityTransition& transition)
+        NLS::Render::RHIBarrierDesc& barriers,
+        const NLS::Render::TextureVisibilityTransition& transition)
     {
         barriers.textureBarriers.push_back({
             transition.texture,
@@ -297,20 +297,20 @@ namespace
     }
 
     void LogRecordedDrawPreparationState(
-        const Context::Driver& driver,
+        const Driver& driver,
         const char* overloadName,
         const char* reason,
-        const Entities::Drawable& drawable,
-        const std::shared_ptr<RHI::RHIDevice>& device = nullptr,
-        const std::shared_ptr<RHI::PipelineCache>& pipelineCache = nullptr,
-        const std::shared_ptr<RHI::RHIGraphicsPipeline>& pipeline = nullptr,
-        const std::shared_ptr<RHI::RHIBindingSet>& bindingSet = nullptr,
-        const std::shared_ptr<RHI::RHIMesh>& rhiMesh = nullptr,
+        const Drawable& drawable,
+        const std::shared_ptr<RHIDevice>& device = nullptr,
+        const std::shared_ptr<PipelineCache>& pipelineCache = nullptr,
+        const std::shared_ptr<RHIGraphicsPipeline>& pipeline = nullptr,
+        const std::shared_ptr<RHIBindingSet>& bindingSet = nullptr,
+        const std::shared_ptr<RHIMesh>& rhiMesh = nullptr,
         const bool hasPipelineLayout = false,
         const bool hasVertexShader = false,
         const bool hasFragmentShader = false)
     {
-        if (!ShouldLogRecordedDrawPreparation(driver))
+        if (!ShouldLogRecordedDrawPreparation(driver) && reason == nullptr)
             return;
 
         const auto* material = drawable.material;
@@ -354,16 +354,16 @@ namespace
 
 }
 
-ABaseRenderer::ABaseRenderer(Context::Driver& p_driver) :
+ABaseRenderer::ABaseRenderer(Driver& p_driver) :
     m_driver(p_driver),
     m_isDrawing(false),
-    m_emptyTexture(Resources::Loaders::TextureLoader::CreatePixel(255, 255, 255, 255))
+    m_emptyTexture(NLS::Render::TextureLoader::CreatePixel(255, 255, 255, 255))
 {
 }
 
 ABaseRenderer::~ABaseRenderer()
 {
-    Resources::Loaders::TextureLoader::Destroy(m_emptyTexture);
+    NLS::Render::TextureLoader::Destroy(m_emptyTexture);
 }
 
 const ABaseRenderer::PreparedFrameScope*& ABaseRenderer::CurrentPreparedFrameScope()
@@ -374,7 +374,7 @@ const ABaseRenderer::PreparedFrameScope*& ABaseRenderer::CurrentPreparedFrameSco
 
 ABaseRenderer::PreparedFrameScope::PreparedFrameScope(
     const ABaseRenderer& renderer,
-    const Data::FrameDescriptor& frame,
+    const FrameDescriptor& frame,
     PipelineState pipelineState)
     : m_renderer(&renderer)
     , m_frame(frame)
@@ -401,7 +401,7 @@ const ABaseRenderer::PreparedFrameScope* ABaseRenderer::FindPreparedFrameScope()
     return nullptr;
 }
 
-const Data::FrameDescriptor& ABaseRenderer::GetDrawFrameDescriptor() const
+const FrameDescriptor& ABaseRenderer::GetDrawFrameDescriptor() const
 {
     if (const auto* scope = FindPreparedFrameScope(); scope != nullptr)
         return scope->m_frame;
@@ -414,12 +414,12 @@ void ABaseRenderer::DrainPublishedFramesBeforeTeardown()
 
     // A drain driven from inside the render thread would be draining the work it
     // is itself running, so it is deliberately refused rather than attempted.
-    if (Context::RenderingThreadSystem::IsInRenderingThread())
+    if (RenderingThreadSystem::IsInRenderingThread())
         return;
 
     // Unconditional: a paused or already stopped worker set can still hold
     // published frames, and the drain is a no-op when there is no lifecycle.
-    if (!Context::DriverRendererAccess::TryDrainThreadedRendering(m_driver, false))
+    if (!DriverRendererAccess::TryDrainThreadedRendering(m_driver, false))
     {
         NLS_LOG_ERROR(
             "Renderer destroyed while threaded frames were still in flight, and the "
@@ -429,7 +429,7 @@ void ABaseRenderer::DrainPublishedFramesBeforeTeardown()
 }
 
 void ABaseRenderer::BeginFrameInternal(
-    const Data::FrameDescriptor& p_frameDescriptor,
+    const FrameDescriptor& p_frameDescriptor,
     bool globalFrameAlreadyAcquired)
 {
     NLS_PROFILE_SCOPE();
@@ -456,7 +456,7 @@ void ABaseRenderer::BeginFrameInternal(
         m_activeRecordedPassDepthStencilView.reset();
         m_pendingRenderFramePacket.reset();
         m_pendingRenderSceneCommand = {};
-        m_lastThreadedFramePublished = false;
+        m_lastThreadedFrameId = 0u;
         m_frameActive = false;
         m_globalFrameReleaseDeferred = globalFrameAlreadyAcquired;
     }
@@ -467,15 +467,15 @@ void ABaseRenderer::BeginFrameInternal(
         InvalidateExplicitDeviceDependentCachesIfNeeded();
         TrimPreparedRecordedDrawStaticBaseCache(true);
     }
-    const bool rendererFrameStarted = Context::RenderThreadCoordinator::BeginRendererFrame(
+    const bool rendererFrameStarted = RenderThreadCoordinator::BeginRendererFrame(
         m_driver,
         !globalFrameAlreadyAcquired,
-        FrameGraph::FrameTargetsSwapchain(p_frameDescriptor));
+        FrameTargetsSwapchain(p_frameDescriptor));
     if (!rendererFrameStarted)
     {
         return;
     }
-    m_basePipelineState = Context::DriverRendererAccess::CreatePipelineState(m_driver);
+    m_basePipelineState = DriverRendererAccess::CreatePipelineState(m_driver);
 
     p_frameDescriptor.camera->CacheMatrices(p_frameDescriptor.renderWidth, p_frameDescriptor.renderHeight);
 
@@ -483,20 +483,20 @@ void ABaseRenderer::BeginFrameInternal(
     m_frameActive = true;
 }
 
-void ABaseRenderer::BeginFrame(const Data::FrameDescriptor& p_frameDescriptor)
+void ABaseRenderer::BeginFrame(const FrameDescriptor& p_frameDescriptor)
 {
     BeginFrameInternal(p_frameDescriptor, false);
 }
 
-void ABaseRenderer::BeginFrameForBackgroundPreview(const Data::FrameDescriptor& p_frameDescriptor)
+void ABaseRenderer::BeginFrameForBackgroundPreview(const FrameDescriptor& p_frameDescriptor)
 {
     BeginFrameInternal(p_frameDescriptor, true);
 }
 
 void ABaseRenderer::AbortFrameForBackgroundPreview()
 {
-    if (m_frameActive && Context::RenderThreadCoordinator::IsThreadedRenderingEnabled(m_driver))
-        Context::RenderThreadCoordinator::EndRendererFrame(m_driver);
+    if (m_frameActive && RenderThreadCoordinator::IsThreadedRenderingEnabled(m_driver))
+        RenderThreadCoordinator::EndRendererFrame(m_driver);
     m_threadedRecordedDrawCommands.clear();
     m_activeRecordedPassColorViews.clear();
     m_activeRecordedPassDepthStencilView.reset();
@@ -526,7 +526,7 @@ void ABaseRenderer::EndFrame()
     NLS_ASSERT(s_isDrawing, "Cannot call EndFrame() before calling BeginFrame()");
 
     const bool threadedFramePublished = TryPublishThreadedFrame();
-    Context::RenderThreadCoordinator::EndRendererFrame(m_driver);
+    RenderThreadCoordinator::EndRendererFrame(m_driver);
 
     if (!threadedFramePublished)
     {
@@ -558,18 +558,18 @@ void ABaseRenderer::EndGlobalFrameForBackgroundPreview()
     s_isDrawing.store(false);
 }
 
-const Data::FrameDescriptor& ABaseRenderer::GetFrameDescriptor() const
+const FrameDescriptor& ABaseRenderer::GetFrameDescriptor() const
 {
     NLS_ASSERT(IsDrawing(), "Cannot call GetFrameDescriptor() outside of a frame");
     return GetDrawFrameDescriptor();
 }
 
-Context::Driver& ABaseRenderer::GetDriver()
+Driver& ABaseRenderer::GetDriver()
 {
     return m_driver;
 }
 
-const Context::Driver& ABaseRenderer::GetDriver() const
+const Driver& ABaseRenderer::GetDriver() const
 {
     return m_driver;
 }
@@ -607,7 +607,7 @@ bool ABaseRenderer::TryPublishThreadedFrame()
             return false;
 
         uint64_t publishedFrameId = 0u;
-        const bool published = Context::DriverRendererAccess::TryEnqueueRenderFrame(
+        const bool published = DriverRendererAccess::TryEnqueueRenderFrame(
             m_driver,
             snapshot.value(),
             std::move(renderSceneBuilder),
@@ -622,58 +622,60 @@ bool ABaseRenderer::TryPublishThreadedFrame()
     return false;
 }
 
-void ABaseRenderer::OnThreadedFramePublished(uint64_t)
+void ABaseRenderer::OnThreadedFramePublished(const uint64_t publishedFrameId)
 {
-    m_lastThreadedFramePublished = true;
+    m_lastThreadedFrameId = publishedFrameId;
     m_nextFramePostSubmitTextureReadbacks.clear();
 }
 
 void ABaseRenderer::OnThreadedFramePublishFailed()
 {
-    m_lastThreadedFramePublished = false;
+    m_lastThreadedFrameId = 0u;
     m_nextFramePostSubmitTextureReadbacks.clear();
 }
 
-Context::RenderSceneBuildCommand ABaseRenderer::BuildRenderSceneCommand(
-    const Context::RenderFramePacket& packet)
+RenderSceneBuildCommand ABaseRenderer::BuildRenderSceneCommand(
+    const RenderFramePacket& packet)
 {
     if (m_pendingRenderSceneCommand)
         return m_pendingRenderSceneCommand;
 
     return [packet, commands = std::move(m_threadedRecordedDrawCommands)](const size_t) mutable
     {
-        Context::RenderSceneBuildData scene;
+        RenderSceneBuildData scene;
         scene.visibleHelperDrawCount = static_cast<uint64_t>(commands.size());
         scene.recordedDrawCommands = std::move(commands);
-        return Context::BuildRenderScenePackage(packet, std::move(scene));
+        return BuildRenderScenePackage(packet, std::move(scene));
     };
 }
 
-void ABaseRenderer::SetPendingRenderFramePacket(Context::RenderFramePacket packet)
+void ABaseRenderer::SetPendingRenderFramePacket(RenderFramePacket packet)
 {
     m_pendingRenderFramePacket = std::move(packet);
 }
 
 void ABaseRenderer::SetPendingRenderSceneCommand(
-    Context::RenderSceneBuildCommand renderSceneBuilder)
+    RenderSceneBuildCommand renderSceneBuilder)
 {
     m_pendingRenderSceneCommand = std::move(renderSceneBuilder);
 }
 
-std::optional<NLS::Render::Context::RenderFramePacket> ABaseRenderer::BuildRenderFramePacket(
-    const Data::FrameDescriptor& frameDescriptor) const
+std::optional<NLS::Render::RenderFramePacket> ABaseRenderer::BuildRenderFramePacket(
+    const FrameDescriptor& frameDescriptor) const
 {
     if (!frameDescriptor.IsValid())
         return std::nullopt;
 
-    NLS::Render::Context::RenderFramePacket snapshot;
-    snapshot.view = std::make_shared<const FrameGraph::FrozenFrameDescriptor>(
-        FrameGraph::FreezeFrameDescriptor(frameDescriptor));
+    NLS::Render::RenderFramePacket snapshot;
+    snapshot.view = std::make_shared<const FrozenFrameDescriptor>(
+        FreezeFrameDescriptor(frameDescriptor));
     snapshot.renderWidth = frameDescriptor.renderWidth;
     snapshot.renderHeight = frameDescriptor.renderHeight;
     const auto externalOutputSummary =
-        NLS::Render::FrameGraph::BuildExternalSceneOutputSummary(frameDescriptor);
+        NLS::Render::BuildExternalSceneOutputSummary(frameDescriptor);
     snapshot.targetsSwapchain = externalOutputSummary.targetsSwapchain;
+    if (snapshot.targetsSwapchain)
+        snapshot.targetSwapchain = DriverRendererAccess::CaptureSwapchain(m_driver);
     snapshot.hasExternalOutput = externalOutputSummary.hasExternalOutput;
     snapshot.externalOutputIdentity = externalOutputSummary.identity;
     snapshot.externalOutputIdentities = externalOutputSummary.identities;
@@ -681,7 +683,7 @@ std::optional<NLS::Render::Context::RenderFramePacket> ABaseRenderer::BuildRende
     if (externalOutputSummary.hasExternalOutput)
     {
         const auto externalOutputSnapshot =
-            NLS::Render::FrameGraph::CaptureExternalSceneOutputSnapshot(frameDescriptor);
+            NLS::Render::CaptureExternalSceneOutputSnapshot(frameDescriptor);
         snapshot.externalOutputColorView = externalOutputSnapshot.outputColorView;
         snapshot.externalOutputDepthView = externalOutputSnapshot.outputDepthStencilView;
     }
@@ -697,34 +699,39 @@ std::optional<NLS::Render::Context::RenderFramePacket> ABaseRenderer::BuildRende
 }
 
 void ABaseRenderer::SetNextFramePostSubmitTextureReadback(
-    Context::PostSubmitTextureReadbackRequest request)
+    PostSubmitTextureReadbackRequest request)
 {
     m_nextFramePostSubmitTextureReadbacks.push_back(std::move(request));
 }
 
 bool ABaseRenderer::WasLastThreadedFramePublished() const
 {
-    return m_lastThreadedFramePublished;
+    return m_lastThreadedFrameId != 0u;
 }
 
-NLS::Render::FrameGraph::FrameGraphExecutionContext ABaseRenderer::CreateFrameGraphExecutionContext() const
+uint64_t ABaseRenderer::GetLastThreadedFrameId() const
 {
-    return Context::DriverRendererAccess::CreateFrameGraphExecutionContext(m_driver);
+    return m_lastThreadedFrameId;
 }
 
-void ABaseRenderer::SetActivePreparedPassBindingSet(const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& bindingSet)
+NLS::Render::FrameGraphExecutionContext ABaseRenderer::CreateFrameGraphExecutionContext() const
+{
+    return DriverRendererAccess::CreateFrameGraphExecutionContext(m_driver);
+}
+
+void ABaseRenderer::SetActivePreparedPassBindingSet(const std::shared_ptr<NLS::Render::RHIBindingSet>& bindingSet)
 {
     g_activePreparedPassBindingSet = bindingSet;
 }
 
 bool ABaseRenderer::BeginSingleTargetRenderPass(
-    Buffers::Framebuffer* p_framebuffer,
+    Framebuffer* p_framebuffer,
     uint16_t p_width,
     uint16_t p_height,
     bool p_clearColor,
     bool p_clearDepth,
     bool p_clearStencil,
-    const std::shared_ptr<RHI::RHITextureView>& p_depthStencilViewOverride,
+    const std::shared_ptr<RHITextureView>& p_depthStencilViewOverride,
     bool p_writesDepthStencilAttachment,
     const Maths::Vector4& p_clearValue)
 {
@@ -736,16 +743,16 @@ bool ABaseRenderer::BeginSingleTargetRenderPass(
 
     NLS_ASSERT(!m_recordedRenderPassActive, "Cannot begin a recorded render pass while another one is active.");
 
-    NLS::Render::RHI::RHIRenderPassDesc renderPassDesc;
+    NLS::Render::RHIRenderPassDesc renderPassDesc;
     renderPassDesc.renderArea = { 0, 0, p_width, p_height };
     renderPassDesc.debugName = p_framebuffer != nullptr ? "FramebufferRenderPass" : "BackbufferRenderPass";
     const bool useResourceStateTracker =
-        Context::DriverRendererAccess::CreateFrameGraphExecutionContext(m_driver).CanTrackExplicitResourceState();
+        DriverRendererAccess::CreateFrameGraphExecutionContext(m_driver).CanTrackExplicitResourceState();
     renderPassDesc.attachmentsRequireExternalStateTransitions = useResourceStateTracker;
 
-    NLS::Render::RHI::RHIRenderPassColorAttachmentDesc colorAttachment;
-    colorAttachment.loadOp = p_clearColor ? NLS::Render::RHI::LoadOp::Clear : NLS::Render::RHI::LoadOp::Load;
-    colorAttachment.storeOp = NLS::Render::RHI::StoreOp::Store;
+    NLS::Render::RHIRenderPassColorAttachmentDesc colorAttachment;
+    colorAttachment.loadOp = p_clearColor ? NLS::Render::LoadOp::Clear : NLS::Render::LoadOp::Load;
+    colorAttachment.storeOp = NLS::Render::StoreOp::Store;
     colorAttachment.clearValue = { p_clearValue.x, p_clearValue.y, p_clearValue.z, p_clearValue.w };
     if (p_framebuffer != nullptr)
     {
@@ -754,7 +761,7 @@ bool ABaseRenderer::BeginSingleTargetRenderPass(
     }
     else
     {
-        auto swapchainView = Context::DriverRendererAccess::GetSwapchainBackbufferView(m_driver);
+        auto swapchainView = DriverRendererAccess::GetSwapchainBackbufferView(m_driver);
         if (swapchainView == nullptr)
             return false;
 
@@ -772,7 +779,7 @@ bool ABaseRenderer::BeginSingleTargetRenderPass(
     }
     else if (!hasDepthStencilViewOverride && p_framebuffer == nullptr)
     {
-        depthStencilView = Context::DriverRendererAccess::GetSwapchainDepthStencilView(m_driver);
+        depthStencilView = DriverRendererAccess::GetSwapchainDepthStencilView(m_driver);
     }
 
     if (depthStencilView != nullptr)
@@ -780,13 +787,13 @@ bool ABaseRenderer::BeginSingleTargetRenderPass(
         const bool writesDepthStencil = p_writesDepthStencilAttachment || p_clearDepth || p_clearStencil;
         const bool preserveFramebufferStencil =
             !hasDepthStencilViewOverride && p_framebuffer != nullptr;
-        NLS::Render::RHI::RHIRenderPassDepthStencilAttachmentDesc depthAttachment;
-        depthAttachment.depthLoadOp = p_clearDepth ? NLS::Render::RHI::LoadOp::Clear : NLS::Render::RHI::LoadOp::Load;
-        depthAttachment.depthStoreOp = NLS::Render::RHI::StoreOp::Store;
+        NLS::Render::RHIRenderPassDepthStencilAttachmentDesc depthAttachment;
+        depthAttachment.depthLoadOp = p_clearDepth ? NLS::Render::LoadOp::Clear : NLS::Render::LoadOp::Load;
+        depthAttachment.depthStoreOp = NLS::Render::StoreOp::Store;
         depthAttachment.stencilLoadOp = p_clearStencil
-            ? NLS::Render::RHI::LoadOp::Clear
-            : (preserveFramebufferStencil ? NLS::Render::RHI::LoadOp::Load : NLS::Render::RHI::LoadOp::DontCare);
-        depthAttachment.stencilStoreOp = NLS::Render::RHI::StoreOp::Store;
+            ? NLS::Render::LoadOp::Clear
+            : (preserveFramebufferStencil ? NLS::Render::LoadOp::Load : NLS::Render::LoadOp::DontCare);
+        depthAttachment.stencilStoreOp = NLS::Render::StoreOp::Store;
         depthAttachment.clearValue.depth = 1.0f;
         depthAttachment.clearValue.stencil = 0u;
         depthAttachment.view = std::move(depthStencilView);
@@ -796,7 +803,7 @@ bool ABaseRenderer::BeginSingleTargetRenderPass(
 
     if (useResourceStateTracker)
     {
-        NLS::Render::RHI::RHIBarrierDesc attachmentBarriers;
+        NLS::Render::RHIBarrierDesc attachmentBarriers;
         attachmentBarriers.textureBarriers.reserve(
             renderPassDesc.colorAttachments.size() +
             (renderPassDesc.depthStencilAttachment.has_value() ? 1u : 0u));
@@ -807,13 +814,13 @@ bool ABaseRenderer::BeginSingleTargetRenderPass(
 
             attachmentBarriers.textureBarriers.push_back({
                 colorAttachment.view->GetTexture(),
-                NLS::Render::RHI::ResourceState::Unknown,
-                NLS::Render::RHI::ResourceState::RenderTarget,
+                NLS::Render::ResourceState::Unknown,
+                NLS::Render::ResourceState::RenderTarget,
                 colorAttachment.view->GetDesc().subresourceRange,
-                NLS::Render::RHI::PipelineStageMask::AllCommands,
-                NLS::Render::RHI::PipelineStageMask::RenderTarget,
-                NLS::Render::RHI::AccessMask::MemoryRead | NLS::Render::RHI::AccessMask::MemoryWrite,
-                NLS::Render::RHI::AccessMask::ColorAttachmentRead | NLS::Render::RHI::AccessMask::ColorAttachmentWrite
+                NLS::Render::PipelineStageMask::AllCommands,
+                NLS::Render::PipelineStageMask::RenderTarget,
+                NLS::Render::AccessMask::MemoryRead | NLS::Render::AccessMask::MemoryWrite,
+                NLS::Render::AccessMask::ColorAttachmentRead | NLS::Render::AccessMask::ColorAttachmentWrite
             });
         }
         if (renderPassDesc.depthStencilAttachment.has_value() &&
@@ -823,18 +830,18 @@ bool ABaseRenderer::BeginSingleTargetRenderPass(
             const bool writesDepthStencil = !renderPassDesc.depthStencilAttachment->readOnlyDepthStencil;
             attachmentBarriers.textureBarriers.push_back({
                 renderPassDesc.depthStencilAttachment->view->GetTexture(),
-                NLS::Render::RHI::ResourceState::Unknown,
+                NLS::Render::ResourceState::Unknown,
                 writesDepthStencil
-                    ? NLS::Render::RHI::ResourceState::DepthWrite
-                    : NLS::Render::RHI::ResourceState::DepthRead,
+                    ? NLS::Render::ResourceState::DepthWrite
+                    : NLS::Render::ResourceState::DepthRead,
                 renderPassDesc.depthStencilAttachment->view->GetDesc().subresourceRange,
-                NLS::Render::RHI::PipelineStageMask::AllCommands,
-                NLS::Render::RHI::PipelineStageMask::DepthStencil,
-                NLS::Render::RHI::AccessMask::MemoryRead | NLS::Render::RHI::AccessMask::MemoryWrite,
+                NLS::Render::PipelineStageMask::AllCommands,
+                NLS::Render::PipelineStageMask::DepthStencil,
+                NLS::Render::AccessMask::MemoryRead | NLS::Render::AccessMask::MemoryWrite,
                 writesDepthStencil
-                    ? (NLS::Render::RHI::AccessMask::DepthStencilRead |
-                        NLS::Render::RHI::AccessMask::DepthStencilWrite)
-                    : NLS::Render::RHI::AccessMask::DepthStencilRead
+                    ? (NLS::Render::AccessMask::DepthStencilRead |
+                        NLS::Render::AccessMask::DepthStencilWrite)
+                    : NLS::Render::AccessMask::DepthStencilRead
             });
         }
         if (!attachmentBarriers.textureBarriers.empty())
@@ -853,7 +860,7 @@ bool ABaseRenderer::BeginSingleTargetRenderPass(
 }
 
 bool ABaseRenderer::BeginRecordedRenderPass(
-    Buffers::MultiFramebuffer* p_framebuffer,
+    MultiFramebuffer* p_framebuffer,
     uint16_t p_width,
     uint16_t p_height,
     bool p_clearColor,
@@ -873,7 +880,7 @@ bool ABaseRenderer::BeginRecordedRenderPass(
 }
 
 bool ABaseRenderer::BeginRecordedRenderPass(
-    Buffers::MultiFramebuffer* p_framebuffer,
+    MultiFramebuffer* p_framebuffer,
     uint16_t p_width,
     uint16_t p_height,
     bool p_clearColor,
@@ -890,19 +897,19 @@ bool ABaseRenderer::BeginRecordedRenderPass(
 
     NLS_ASSERT(!m_recordedRenderPassActive, "Cannot begin a recorded render pass while another one is active.");
 
-    NLS::Render::RHI::RHIRenderPassDesc renderPassDesc;
+    NLS::Render::RHIRenderPassDesc renderPassDesc;
     renderPassDesc.renderArea = { 0, 0, p_width, p_height };
     renderPassDesc.debugName = "MultiFramebufferRenderPass";
     const bool useResourceStateTracker =
-        Context::DriverRendererAccess::CreateFrameGraphExecutionContext(m_driver).CanTrackExplicitResourceState();
+        DriverRendererAccess::CreateFrameGraphExecutionContext(m_driver).CanTrackExplicitResourceState();
     renderPassDesc.attachmentsRequireExternalStateTransitions = useResourceStateTracker;
 
     const auto& colorTextures = p_framebuffer->GetExplicitColorTextureHandles();
     for (size_t i = 0; i < colorTextures.size(); ++i)
     {
-        NLS::Render::RHI::RHIRenderPassColorAttachmentDesc colorAttachment;
-        colorAttachment.loadOp = p_clearColor ? NLS::Render::RHI::LoadOp::Clear : NLS::Render::RHI::LoadOp::Load;
-        colorAttachment.storeOp = NLS::Render::RHI::StoreOp::Store;
+        NLS::Render::RHIRenderPassColorAttachmentDesc colorAttachment;
+        colorAttachment.loadOp = p_clearColor ? NLS::Render::LoadOp::Clear : NLS::Render::LoadOp::Load;
+        colorAttachment.storeOp = NLS::Render::StoreOp::Store;
         colorAttachment.clearValue = { p_clearValue.x, p_clearValue.y, p_clearValue.z, p_clearValue.w };
         colorAttachment.view = p_framebuffer->GetOrCreateExplicitColorView(i, "MultiFramebufferColorView" + std::to_string(i));
         renderPassDesc.colorAttachments.push_back(std::move(colorAttachment));
@@ -911,11 +918,11 @@ bool ABaseRenderer::BeginRecordedRenderPass(
     if (p_clearDepth || p_framebuffer->GetExplicitDepthTextureHandle() != nullptr)
     {
         const bool writesDepthStencil = p_writesDepthStencilAttachment || p_clearDepth || p_clearStencil;
-        NLS::Render::RHI::RHIRenderPassDepthStencilAttachmentDesc depthAttachment;
-        depthAttachment.depthLoadOp = p_clearDepth ? NLS::Render::RHI::LoadOp::Clear : NLS::Render::RHI::LoadOp::Load;
-        depthAttachment.depthStoreOp = NLS::Render::RHI::StoreOp::Store;
-        depthAttachment.stencilLoadOp = p_clearStencil ? NLS::Render::RHI::LoadOp::Clear : NLS::Render::RHI::LoadOp::Load;
-        depthAttachment.stencilStoreOp = NLS::Render::RHI::StoreOp::Store;
+        NLS::Render::RHIRenderPassDepthStencilAttachmentDesc depthAttachment;
+        depthAttachment.depthLoadOp = p_clearDepth ? NLS::Render::LoadOp::Clear : NLS::Render::LoadOp::Load;
+        depthAttachment.depthStoreOp = NLS::Render::StoreOp::Store;
+        depthAttachment.stencilLoadOp = p_clearStencil ? NLS::Render::LoadOp::Clear : NLS::Render::LoadOp::Load;
+        depthAttachment.stencilStoreOp = NLS::Render::StoreOp::Store;
         depthAttachment.clearValue.depth = 1.0f;
         depthAttachment.clearValue.stencil = 0u;
         depthAttachment.view = p_framebuffer->GetOrCreateExplicitDepthView("MultiFramebufferDepthView");
@@ -925,7 +932,7 @@ bool ABaseRenderer::BeginRecordedRenderPass(
 
     if (useResourceStateTracker)
     {
-        NLS::Render::RHI::RHIBarrierDesc attachmentBarriers;
+        NLS::Render::RHIBarrierDesc attachmentBarriers;
         attachmentBarriers.textureBarriers.reserve(
             renderPassDesc.colorAttachments.size() +
             (renderPassDesc.depthStencilAttachment.has_value() ? 1u : 0u));
@@ -936,13 +943,13 @@ bool ABaseRenderer::BeginRecordedRenderPass(
 
             attachmentBarriers.textureBarriers.push_back({
                 colorAttachment.view->GetTexture(),
-                NLS::Render::RHI::ResourceState::Unknown,
-                NLS::Render::RHI::ResourceState::RenderTarget,
+                NLS::Render::ResourceState::Unknown,
+                NLS::Render::ResourceState::RenderTarget,
                 colorAttachment.view->GetDesc().subresourceRange,
-                NLS::Render::RHI::PipelineStageMask::AllCommands,
-                NLS::Render::RHI::PipelineStageMask::RenderTarget,
-                NLS::Render::RHI::AccessMask::MemoryRead | NLS::Render::RHI::AccessMask::MemoryWrite,
-                NLS::Render::RHI::AccessMask::ColorAttachmentRead | NLS::Render::RHI::AccessMask::ColorAttachmentWrite
+                NLS::Render::PipelineStageMask::AllCommands,
+                NLS::Render::PipelineStageMask::RenderTarget,
+                NLS::Render::AccessMask::MemoryRead | NLS::Render::AccessMask::MemoryWrite,
+                NLS::Render::AccessMask::ColorAttachmentRead | NLS::Render::AccessMask::ColorAttachmentWrite
             });
         }
         if (renderPassDesc.depthStencilAttachment.has_value() &&
@@ -952,18 +959,18 @@ bool ABaseRenderer::BeginRecordedRenderPass(
             const bool writesDepthStencil = !renderPassDesc.depthStencilAttachment->readOnlyDepthStencil;
             attachmentBarriers.textureBarriers.push_back({
                 renderPassDesc.depthStencilAttachment->view->GetTexture(),
-                NLS::Render::RHI::ResourceState::Unknown,
+                NLS::Render::ResourceState::Unknown,
                 writesDepthStencil
-                    ? NLS::Render::RHI::ResourceState::DepthWrite
-                    : NLS::Render::RHI::ResourceState::DepthRead,
+                    ? NLS::Render::ResourceState::DepthWrite
+                    : NLS::Render::ResourceState::DepthRead,
                 renderPassDesc.depthStencilAttachment->view->GetDesc().subresourceRange,
-                NLS::Render::RHI::PipelineStageMask::AllCommands,
-                NLS::Render::RHI::PipelineStageMask::DepthStencil,
-                NLS::Render::RHI::AccessMask::MemoryRead | NLS::Render::RHI::AccessMask::MemoryWrite,
+                NLS::Render::PipelineStageMask::AllCommands,
+                NLS::Render::PipelineStageMask::DepthStencil,
+                NLS::Render::AccessMask::MemoryRead | NLS::Render::AccessMask::MemoryWrite,
                 writesDepthStencil
-                    ? (NLS::Render::RHI::AccessMask::DepthStencilRead |
-                        NLS::Render::RHI::AccessMask::DepthStencilWrite)
-                    : NLS::Render::RHI::AccessMask::DepthStencilRead
+                    ? (NLS::Render::AccessMask::DepthStencilRead |
+                        NLS::Render::AccessMask::DepthStencilWrite)
+                    : NLS::Render::AccessMask::DepthStencilRead
             });
         }
         if (!attachmentBarriers.textureBarriers.empty())
@@ -992,7 +999,7 @@ bool ABaseRenderer::BeginOutputRenderPass(
     NLS_PROFILE_SCOPE();
 
     return BeginRecordedRenderPass(
-        NLS::Render::FrameGraph::ResolveExternalSceneOutputFramebuffer(m_frameDescriptor),
+        NLS::Render::ResolveExternalSceneOutputFramebuffer(m_frameDescriptor),
         p_width,
         p_height,
         p_clearColor,
@@ -1007,14 +1014,14 @@ bool ABaseRenderer::BeginOutputRenderPass(
     bool p_clearColor,
     bool p_clearDepth,
     bool p_clearStencil,
-    const std::shared_ptr<RHI::RHITextureView>& p_depthStencilView,
+    const std::shared_ptr<RHITextureView>& p_depthStencilView,
     bool p_writesDepthStencilAttachment,
     const Maths::Vector4& p_clearValue)
 {
     NLS_PROFILE_SCOPE();
 
     return BeginSingleTargetRenderPass(
-        NLS::Render::FrameGraph::ResolveExternalSceneOutputFramebuffer(m_frameDescriptor),
+        NLS::Render::ResolveExternalSceneOutputFramebuffer(m_frameDescriptor),
         p_width,
         p_height,
         p_clearColor,
@@ -1026,7 +1033,7 @@ bool ABaseRenderer::BeginOutputRenderPass(
 }
 
 bool ABaseRenderer::BeginRecordedRenderPass(
-    Buffers::Framebuffer* p_framebuffer,
+    Framebuffer* p_framebuffer,
     uint16_t p_width,
     uint16_t p_height,
     bool p_clearColor,
@@ -1067,17 +1074,17 @@ void ABaseRenderer::EndRecordedRenderPass()
         auto executionContext = CreateFrameGraphExecutionContext();
         if (executionContext.CanTrackExplicitResourceState())
         {
-            NLS::Render::RHI::RHIBarrierDesc attachmentBarriers;
+            NLS::Render::RHIBarrierDesc attachmentBarriers;
             for (const auto& colorView : colorViews)
             {
                 const auto transition =
-                    NLS::Render::FrameGraph::BuildSampledAttachmentEndTransition(colorView, false);
+                    NLS::Render::BuildSampledAttachmentEndTransition(colorView, false);
                 if (transition.has_value())
                     AppendTextureVisibilityTransitionBarrier(attachmentBarriers, *transition);
             }
 
             const auto depthTransition =
-                NLS::Render::FrameGraph::BuildSampledAttachmentEndTransition(depthStencilView, true);
+                NLS::Render::BuildSampledAttachmentEndTransition(depthStencilView, true);
             if (depthTransition.has_value())
                 AppendTextureVisibilityTransitionBarrier(attachmentBarriers, *depthTransition);
 
@@ -1099,31 +1106,31 @@ void ABaseRenderer::EndOutputRenderPass(const bool p_startedRecordedPass)
         EndRecordedRenderPass();
 }
 
-std::shared_ptr<NLS::Render::RHI::RHICommandBuffer> ABaseRenderer::GetActiveExplicitCommandBuffer() const
+std::shared_ptr<NLS::Render::RHICommandBuffer> ABaseRenderer::GetActiveExplicitCommandBuffer() const
 {
     // Prepared builders produce commands without borrowing another frame's RHI buffer.
     if (FindPreparedFrameScope() != nullptr)
         return nullptr;
-    return Context::DriverRendererAccess::GetActiveExplicitCommandBuffer(m_driver);
+    return DriverRendererAccess::GetActiveExplicitCommandBuffer(m_driver);
 }
 
-std::shared_ptr<NLS::Render::RHI::RHIDevice> ABaseRenderer::GetExplicitDevice() const
+std::shared_ptr<NLS::Render::RHIDevice> ABaseRenderer::GetExplicitDevice() const
 {
-    return Context::DriverRendererAccess::GetExplicitDevice(m_driver);
+    return DriverRendererAccess::GetExplicitDevice(m_driver);
 }
 
 bool ABaseRenderer::SupportsEditorPickingReadback() const
 {
-    return Context::DriverRendererAccess::SupportsEditorPickingReadback(m_driver);
+    return DriverRendererAccess::SupportsEditorPickingReadback(m_driver);
 }
 
 bool ABaseRenderer::HasActiveReadbackSource() const
 {
-    return Context::DriverRendererAccess::ResolveReadbackTexture(m_driver) != nullptr;
+    return DriverRendererAccess::ResolveReadbackTexture(m_driver) != nullptr;
 }
 
-std::shared_ptr<NLS::Render::RHI::RHIBindingSet> ABaseRenderer::CreateExplicitUniformBufferBindingSet(
-    const NLS::Render::Buffers::UniformBuffer& buffer,
+std::shared_ptr<NLS::Render::RHIBindingSet> ABaseRenderer::CreateExplicitUniformBufferBindingSet(
+    const NLS::Render::UniformBuffer& buffer,
     const ExplicitUniformBufferBindingDesc& desc) const
 {
     const auto snapshot = buffer.CreateExplicitSnapshot(desc.snapshotDebugName);
@@ -1133,10 +1140,10 @@ std::shared_ptr<NLS::Render::RHI::RHIBindingSet> ABaseRenderer::CreateExplicitUn
 }
 
 
-std::shared_ptr<NLS::Render::RHI::RHIBindingSet> ABaseRenderer::CreateExplicitUniformBufferBindingSetForSnapshot(
-    const NLS::Render::Buffers::UniformBuffer& buffer,
+std::shared_ptr<NLS::Render::RHIBindingSet> ABaseRenderer::CreateExplicitUniformBufferBindingSetForSnapshot(
+    const NLS::Render::UniformBuffer& buffer,
     const ExplicitUniformBufferBindingDesc& desc,
-    const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& snapshotBuffer,
+    const std::shared_ptr<NLS::Render::RHIBuffer>& snapshotBuffer,
     const uint64_t snapshotOffset) const
 {
     const auto bufferHandle = snapshotBuffer != nullptr
@@ -1149,7 +1156,7 @@ std::shared_ptr<NLS::Render::RHI::RHIBindingSet> ABaseRenderer::CreateExplicitUn
         bufferHandle, snapshotBuffer != nullptr ? snapshotOffset : 0u, desc.range, desc);
 }
 
-std::shared_ptr<NLS::Render::RHI::RHIBindingLayout> ABaseRenderer::ResolveExplicitUniformBufferBindingLayout(
+std::shared_ptr<NLS::Render::RHIBindingLayout> ABaseRenderer::ResolveExplicitUniformBufferBindingLayout(
     const ExplicitUniformBufferBindingDesc& desc) const
 {
     std::lock_guard cacheLock(m_preparedResourceCacheMutex);
@@ -1164,11 +1171,11 @@ std::shared_ptr<NLS::Render::RHI::RHIBindingLayout> ABaseRenderer::ResolveExplic
             return layout;
     }
 
-    NLS::Render::RHI::RHIBindingLayoutDesc layoutDesc;
+    NLS::Render::RHIBindingLayoutDesc layoutDesc;
     layoutDesc.debugName = desc.layoutDebugName;
     layoutDesc.entries.push_back({
         desc.entryName,
-        NLS::Render::RHI::BindingType::UniformBuffer,
+        NLS::Render::BindingType::UniformBuffer,
         desc.set,
         desc.binding,
         1u,
@@ -1176,14 +1183,14 @@ std::shared_ptr<NLS::Render::RHI::RHIBindingLayout> ABaseRenderer::ResolveExplic
         desc.registerSpace,
         0u
     });
-    auto layout = Context::DriverRendererAccess::CreateExplicitBindingLayout(m_driver, layoutDesc);
+    auto layout = DriverRendererAccess::CreateExplicitBindingLayout(m_driver, layoutDesc);
     if (layout != nullptr)
         m_explicitUniformBindingLayouts[cacheKey] = layout;
     return layout;
 }
 
-std::shared_ptr<NLS::Render::RHI::RHIBindingSet> ABaseRenderer::CreateExplicitUniformBufferBindingSetAtOffset(
-    const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& buffer,
+std::shared_ptr<NLS::Render::RHIBindingSet> ABaseRenderer::CreateExplicitUniformBufferBindingSetAtOffset(
+    const std::shared_ptr<NLS::Render::RHIBuffer>& buffer,
     const uint64_t bufferOffset,
     const uint64_t bufferRange,
     const ExplicitUniformBufferBindingDesc& desc) const
@@ -1195,9 +1202,9 @@ std::shared_ptr<NLS::Render::RHI::RHIBindingSet> ABaseRenderer::CreateExplicitUn
         bufferRange,
         desc);
 }
-std::shared_ptr<NLS::Render::RHI::RHIBindingSet> ABaseRenderer::CreateExplicitUniformBufferBindingSetWithLayout(
-    const std::shared_ptr<NLS::Render::RHI::RHIBindingLayout>& layout,
-    const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& buffer,
+std::shared_ptr<NLS::Render::RHIBindingSet> ABaseRenderer::CreateExplicitUniformBufferBindingSetWithLayout(
+    const std::shared_ptr<NLS::Render::RHIBindingLayout>& layout,
+    const std::shared_ptr<NLS::Render::RHIBuffer>& buffer,
     const uint64_t bufferOffset,
     const uint64_t bufferRange,
     const ExplicitUniformBufferBindingDesc& desc) const
@@ -1205,12 +1212,12 @@ std::shared_ptr<NLS::Render::RHI::RHIBindingSet> ABaseRenderer::CreateExplicitUn
     if (layout == nullptr || buffer == nullptr)
         return nullptr;
 
-    NLS::Render::RHI::RHIBindingSetDesc bindingSetDesc;
+    NLS::Render::RHIBindingSetDesc bindingSetDesc;
     bindingSetDesc.layout = layout;
     bindingSetDesc.debugName = desc.setDebugName;
     bindingSetDesc.entries.push_back({
         desc.binding,
-        NLS::Render::RHI::BindingType::UniformBuffer,
+        NLS::Render::BindingType::UniformBuffer,
         buffer,
         bufferOffset,
         bufferRange != 0u ? bufferRange : buffer->GetDesc().size,
@@ -1219,9 +1226,9 @@ std::shared_ptr<NLS::Render::RHI::RHIBindingSet> ABaseRenderer::CreateExplicitUn
         nullptr
     });
     // Captured bindings can outlive the frame that created them, including a paused render lane.
-    auto bindingSet = Context::DriverRendererAccess::CreateExplicitBindingSet(m_driver,
+    auto bindingSet = DriverRendererAccess::CreateExplicitBindingSet(m_driver,
         bindingSetDesc,
-        NLS::Render::RHI::DescriptorAllocationLifetime::Persistent);
+        NLS::Render::DescriptorAllocationLifetime::Persistent);
     if (bindingSet != nullptr)
         ++m_explicitUniformBindingSetCreationCount;
     return bindingSet;
@@ -1242,7 +1249,7 @@ uint64_t ABaseRenderer::GetExplicitUniformSnapshotBufferCreationCount() const
     return m_explicitUniformSnapshotBufferCreationCount.load(std::memory_order_relaxed);
 }
 
-void ABaseRenderer::CaptureRecordedPassAttachmentViews(const NLS::Render::RHI::RHIRenderPassDesc& renderPassDesc)
+void ABaseRenderer::CaptureRecordedPassAttachmentViews(const NLS::Render::RHIRenderPassDesc& renderPassDesc)
 {
     m_activeRecordedPassColorViews.clear();
     m_activeRecordedPassColorViews.reserve(renderPassDesc.colorAttachments.size());
@@ -1262,8 +1269,8 @@ void ABaseRenderer::ReadPixels(
     uint32_t p_y,
     uint32_t p_width,
     uint32_t p_height,
-    Settings::EPixelDataFormat p_format,
-    Settings::EPixelDataType p_type,
+    EPixelDataFormat p_format,
+    EPixelDataType p_type,
     void* p_data
 ) const
 {
@@ -1279,17 +1286,17 @@ void ABaseRenderer::ReadPixels(
         NLS_LOG_WARNING("[ABaseRenderer] ReadPixels failed: " + result.message);
 }
 
-NLS::Render::RHI::RHIReadbackResult ABaseRenderer::ReadPixelsChecked(
+NLS::Render::RHIReadbackResult ABaseRenderer::ReadPixelsChecked(
     uint32_t p_x,
     uint32_t p_y,
     uint32_t p_width,
     uint32_t p_height,
-    Settings::EPixelDataFormat p_format,
-    Settings::EPixelDataType p_type,
+    EPixelDataFormat p_format,
+    EPixelDataType p_type,
     void* p_data
 ) const
 {
-    return Context::DriverRendererAccess::ReadPixelsChecked(
+    return DriverRendererAccess::ReadPixelsChecked(
         m_driver,
         p_x,
         p_y,
@@ -1300,17 +1307,17 @@ NLS::Render::RHI::RHIReadbackResult ABaseRenderer::ReadPixelsChecked(
         p_data);
 }
 
-NLS::Render::RHI::RHIReadbackResult ABaseRenderer::BeginReadPixels(
+NLS::Render::RHIReadbackResult ABaseRenderer::BeginReadPixels(
     uint32_t p_x,
     uint32_t p_y,
     uint32_t p_width,
     uint32_t p_height,
-    Settings::EPixelDataFormat p_format,
-    Settings::EPixelDataType p_type,
+    EPixelDataFormat p_format,
+    EPixelDataType p_type,
     void* p_data
 ) const
 {
-    return Context::DriverRendererAccess::BeginReadPixels(
+    return DriverRendererAccess::BeginReadPixels(
         m_driver,
         p_x,
         p_y,
@@ -1328,12 +1335,12 @@ void ABaseRenderer::Clear(
     const Maths::Vector4& p_color
 )
 {
-    Context::DriverRendererAccess::Clear(m_driver, p_colorBuffer, p_depthBuffer, p_stencilBuffer, p_color);
+    DriverRendererAccess::Clear(m_driver, p_colorBuffer, p_depthBuffer, p_stencilBuffer, p_color);
 }
 
 bool ABaseRenderer::PrepareRecordedDraw(
     PipelineState p_pso,
-    const Entities::Drawable& p_drawable,
+    const Drawable& p_drawable,
     PreparedRecordedDraw& outDraw) const
 {
     return PrepareRecordedDraw(p_pso, p_drawable, "Forward", outDraw);
@@ -1341,12 +1348,12 @@ bool ABaseRenderer::PrepareRecordedDraw(
 
 bool ABaseRenderer::PrepareRecordedDraw(
     PipelineState p_pso,
-    const Entities::Drawable& p_drawable,
+    const Drawable& p_drawable,
     std::string_view lightMode,
     PreparedRecordedDraw& outDraw) const
 {
     auto material = p_drawable.material;
-    std::shared_ptr<Resources::Material> skinningMaterial;
+    std::shared_ptr<Material> skinningMaterial;
     if(material && p_drawable.mesh && p_drawable.mesh->GetSkinningFrame())
     {skinningMaterial=p_drawable.mesh->GetSkinningFrame()->ResolveMaterial(*material);material=skinningMaterial.get();}
     if (material == nullptr)
@@ -1382,7 +1389,7 @@ bool ABaseRenderer::PrepareRecordedDraw(
         p_drawable,
         *material,
         *pipelineOverrides,
-        Settings::EComparaisonAlgorithm::LESS,
+        EComparaisonAlgorithm::LESS,
         p_pso,
         lightMode);
     if (staticBase == nullptr)
@@ -1504,13 +1511,13 @@ ABaseRenderer::PreparedRecordedDrawStaticBaseStableKey ABaseRenderer::BuildPrepa
 
 ABaseRenderer::PreparedRecordedDrawStaticBaseRevisionKey
 ABaseRenderer::BuildPreparedRecordedDrawStaticBaseRevisionKey(
-    const Data::DrawableObjectDescriptor& descriptor,
-    const std::shared_ptr<RHI::RHIDevice>& device,
-    const Resources::MaterialPipelineStateOverrides& pipelineOverrides,
-    const Settings::EComparaisonAlgorithm depthCompareOverride,
-    const Data::PipelineState& pipelineState,
-    const std::shared_ptr<RHI::RHIBindingSet>& activePassBindingSet,
-    const Settings::EPrimitiveMode primitiveMode,
+    const DrawableObjectDescriptor& descriptor,
+    const std::shared_ptr<RHIDevice>& device,
+    const MaterialPipelineStateOverrides& pipelineOverrides,
+    const EComparaisonAlgorithm depthCompareOverride,
+    const PipelineState& pipelineState,
+    const std::shared_ptr<RHIBindingSet>& activePassBindingSet,
+    const EPrimitiveMode primitiveMode,
     const std::string_view lightMode) const
 {
     PreparedRecordedDrawStaticBaseRevisionKey key;
@@ -1533,10 +1540,10 @@ ABaseRenderer::BuildPreparedRecordedDrawStaticBaseRevisionKey(
 
 ABaseRenderer::PreparedRecordedDrawStaticBaseRevisionStamp
 ABaseRenderer::BuildPreparedRecordedDrawStaticBaseRevisionStamp(
-    const Data::DrawableObjectDescriptor& descriptor,
-    const Resources::Mesh& mesh,
-    const Resources::Material& material,
-    const Resources::Shader& shader)
+    const DrawableObjectDescriptor& descriptor,
+    const Mesh& mesh,
+    const Material& material,
+    const Shader& shader)
 {
     PreparedRecordedDrawStaticBaseRevisionStamp stamp;
     stamp.cachedCommandBuildSerial = descriptor.cachedCommandBuildSerial;
@@ -1563,8 +1570,8 @@ ABaseRenderer::BuildPreparedRecordedDrawStaticBaseRevisionStamp(
 
 bool ABaseRenderer::MatchesPreparedRecordedDrawStaticBaseRevisionExactState(
     const PreparedRecordedDrawStaticBaseRevisionExactState& exactState,
-    const Data::PipelineState& pipelineState,
-    const Resources::MaterialPipelineStateOverrides& pipelineOverrides,
+    const PipelineState& pipelineState,
+    const MaterialPipelineStateOverrides& pipelineOverrides,
     const std::string_view lightMode)
 {
     return exactState.pipelineState.bits == pipelineState.bits &&
@@ -1574,10 +1581,10 @@ bool ABaseRenderer::MatchesPreparedRecordedDrawStaticBaseRevisionExactState(
 
 bool ABaseRenderer::MatchesPreparedRecordedDrawStaticBaseRevisionStamp(
     const PreparedRecordedDrawStaticBaseRevisionStamp& stamp,
-    const Data::DrawableObjectDescriptor& descriptor,
-    const Resources::Mesh& mesh,
-    const Resources::Material& material,
-    const Resources::Shader& shader)
+    const DrawableObjectDescriptor& descriptor,
+    const Mesh& mesh,
+    const Material& material,
+    const Shader& shader)
 {
     return stamp.cachedCommandBuildSerial == descriptor.cachedCommandBuildSerial &&
         stamp.meshInstanceId == descriptor.meshInstanceId &&
@@ -1601,7 +1608,7 @@ bool ABaseRenderer::MatchesPreparedRecordedDrawStaticBaseRevisionStamp(
 }
 
 bool ABaseRenderer::HasCompleteTrustedPreparedRecordedDrawStaticBaseRevision(
-    const Data::DrawableObjectDescriptor& descriptor)
+    const DrawableObjectDescriptor& descriptor)
 {
     return descriptor.hasTrustedStaticDrawRevision &&
         descriptor.stableSceneIdentity.IsValid() &&
@@ -1618,14 +1625,14 @@ bool ABaseRenderer::HasCompleteTrustedPreparedRecordedDrawStaticBaseRevision(
 }
 
 ABaseRenderer::PreparedRecordedDrawStaticBaseCacheKey ABaseRenderer::BuildPreparedRecordedDrawStaticBaseCacheKey(
-    const Entities::Drawable& drawable,
-    const Resources::Material& material,
-    const std::shared_ptr<RHI::RHIDevice>& device,
-    const Resources::MaterialPipelineStateOverrides& pipelineOverrides,
-    const Settings::EComparaisonAlgorithm depthCompareOverride,
-    const Data::PipelineState& pipelineState,
-    const std::shared_ptr<RHI::RHIBindingSet>& passBindingSet,
-    const Resources::Shader* effectiveShader)
+    const Drawable& drawable,
+    const Material& material,
+    const std::shared_ptr<RHIDevice>& device,
+    const MaterialPipelineStateOverrides& pipelineOverrides,
+    const EComparaisonAlgorithm depthCompareOverride,
+    const PipelineState& pipelineState,
+    const std::shared_ptr<RHIBindingSet>& passBindingSet,
+    const Shader* effectiveShader)
 {
     PreparedRecordedDrawStaticBaseCacheKey key;
     key.deviceIdentity = device != nullptr ? device->GetCacheIdentity() : 0u;
@@ -1649,8 +1656,8 @@ ABaseRenderer::PreparedRecordedDrawStaticBaseCacheKey ABaseRenderer::BuildPrepar
 
 void ABaseRenderer::PopulatePreparedRecordedDrawFromStaticBase(
     PreparedRecordedDraw& outDraw,
-    std::shared_ptr<RHI::RHICommandBuffer> commandBuffer,
-    const Entities::Drawable& drawable,
+    std::shared_ptr<RHICommandBuffer> commandBuffer,
+    const Drawable& drawable,
     const PreparedRecordedDrawStaticBase& staticBase)
 {
     outDraw.commandBuffer = std::move(commandBuffer);
@@ -1732,12 +1739,12 @@ void ABaseRenderer::RefreshPreparedRecordedDrawStaticBaseRevisionIndex(
     const PreparedRecordedDrawStaticBaseRevisionKey& revisionKey,
     const PreparedRecordedDrawStaticBaseRevisionStamp& revisionStamp,
     const PreparedRecordedDrawStaticBaseCacheKey& fullKey,
-    const Data::PipelineState& pipelineState,
-    const Resources::MaterialPipelineStateOverrides& pipelineOverrides,
+    const PipelineState& pipelineState,
+    const MaterialPipelineStateOverrides& pipelineOverrides,
     const std::string_view lightMode,
-    const Resources::Material& material,
-    const Resources::Mesh& mesh,
-    const Resources::Shader& shader) const
+    const Material& material,
+    const Mesh& mesh,
+    const Shader& shader) const
 {
     const auto cacheEntry = m_preparedRecordedDrawStaticBaseCache.find(fullKey);
     if (cacheEntry == m_preparedRecordedDrawStaticBaseCache.end())
@@ -1990,11 +1997,11 @@ void ABaseRenderer::InvalidateExplicitDeviceDependentCachesIfNeeded() const
 
 std::shared_ptr<const ABaseRenderer::PreparedRecordedDrawStaticBase> ABaseRenderer::ResolvePreparedRecordedDrawStaticBase(
     const char* preparationPath,
-    const Entities::Drawable& drawable,
-    Resources::Material& material,
-    const Resources::MaterialPipelineStateOverrides& pipelineOverrides,
-    const Settings::EComparaisonAlgorithm depthCompareOverride,
-    const Data::PipelineState& pipelineState,
+    const Drawable& drawable,
+    Material& material,
+    const MaterialPipelineStateOverrides& pipelineOverrides,
+    const EComparaisonAlgorithm depthCompareOverride,
+    const PipelineState& pipelineState,
     const std::string_view lightMode) const
 {
     std::lock_guard cacheLock(m_preparedResourceCacheMutex);
@@ -2014,7 +2021,7 @@ std::shared_ptr<const ABaseRenderer::PreparedRecordedDrawStaticBase> ABaseRender
     const auto passBindingSet = material.RequiresPassDescriptorSet(effectiveShader)
         ? g_activePreparedPassBindingSet
         : nullptr;
-    const auto* drawableDescriptor = drawable.TryGetDescriptor<Data::DrawableObjectDescriptor>();
+    const auto* drawableDescriptor = drawable.TryGetDescriptor<DrawableObjectDescriptor>();
     const bool hasTrustedRevision = drawableDescriptor != nullptr &&
         HasCompleteTrustedPreparedRecordedDrawStaticBaseRevision(*drawableDescriptor);
     std::optional<PreparedRecordedDrawStaticBaseRevisionKey> revisionKey;
@@ -2140,7 +2147,7 @@ std::shared_ptr<const ABaseRenderer::PreparedRecordedDrawStaticBase> ABaseRender
     }
 
     auto rhiMesh = mesh->GetRHIMesh();
-    auto pipelineCache = Context::DriverRendererAccess::GetPipelineCache(m_driver);
+    auto pipelineCache = DriverRendererAccess::GetPipelineCache(m_driver);
     bool hasPipelineLayout = false;
     bool hasVertexShader = false;
     bool hasFragmentShader = false;
@@ -2197,9 +2204,9 @@ std::shared_ptr<const ABaseRenderer::PreparedRecordedDrawStaticBase> ABaseRender
 }
 
 bool ABaseRenderer::PrepareRecordedDraw(
-    const Entities::Drawable& p_drawable,
-    Resources::MaterialPipelineStateOverrides pipelineOverrides,
-    Settings::EComparaisonAlgorithm depthCompareOverride,
+    const Drawable& p_drawable,
+    MaterialPipelineStateOverrides pipelineOverrides,
+    EComparaisonAlgorithm depthCompareOverride,
     PreparedRecordedDraw& outDraw) const
 {
     return PrepareRecordedDraw(
@@ -2211,9 +2218,9 @@ bool ABaseRenderer::PrepareRecordedDraw(
 }
 
 bool ABaseRenderer::PrepareRecordedDraw(
-    const Entities::Drawable& p_drawable,
-    Resources::MaterialPipelineStateOverrides pipelineOverrides,
-    Settings::EComparaisonAlgorithm depthCompareOverride,
+    const Drawable& p_drawable,
+    MaterialPipelineStateOverrides pipelineOverrides,
+    EComparaisonAlgorithm depthCompareOverride,
     std::string_view lightMode,
     PreparedRecordedDraw& outDraw) const
 {
@@ -2234,10 +2241,10 @@ bool ABaseRenderer::PrepareRecordedDraw(
 }
 
 bool ABaseRenderer::PrepareRecordedDraw(
-    const Entities::Drawable& p_drawable,
-    Resources::Material& effectiveMaterial,
-    Resources::MaterialPipelineStateOverrides pipelineOverrides,
-    Settings::EComparaisonAlgorithm depthCompareOverride,
+    const Drawable& p_drawable,
+    Material& effectiveMaterial,
+    MaterialPipelineStateOverrides pipelineOverrides,
+    EComparaisonAlgorithm depthCompareOverride,
     std::string_view lightMode,
     PreparedRecordedDraw& outDraw) const
 {
@@ -2273,8 +2280,8 @@ bool ABaseRenderer::PrepareRecordedDraw(
     if (!pipelineOverrides.hasDepthAttachment.has_value())
     {
         pipelineOverrides.hasDepthAttachment =
-            NLS::Render::FrameGraph::ResolveExternalSceneOutputFramebuffer(frameDescriptor) != nullptr ||
-            NLS::Render::FrameGraph::FrameTargetsSwapchain(frameDescriptor);
+            NLS::Render::ResolveExternalSceneOutputFramebuffer(frameDescriptor) != nullptr ||
+            NLS::Render::FrameTargetsSwapchain(frameDescriptor);
     }
     const auto staticBase = ResolvePreparedRecordedDrawStaticBase(
         "overrides",
@@ -2304,11 +2311,11 @@ void ABaseRenderer::BindPreparedMaterialBindingSet(const PreparedRecordedDraw& p
         if (preparedDraw.passBindingSet != nullptr)
         {
             preparedDraw.commandBuffer->BindBindingSet(
-                NLS::Render::RHI::BindingPointMap::kPassDescriptorSet,
+                NLS::Render::BindingPointMap::kPassDescriptorSet,
                 preparedDraw.passBindingSet);
         }
         preparedDraw.commandBuffer->BindBindingSet(
-            NLS::Render::RHI::BindingPointMap::kMaterialDescriptorSet,
+            NLS::Render::BindingPointMap::kMaterialDescriptorSet,
             preparedDraw.materialBindingSet);
     }
 }
@@ -2319,9 +2326,9 @@ void ABaseRenderer::SubmitPreparedDraw(const PreparedRecordedDraw& preparedDraw)
         return;
 
     preparedDraw.commandBuffer->PushConstants(
-        Resources::kIndexedObjectDataPushConstantStageMask,
+        kIndexedObjectDataPushConstantStageMask,
         0u,
-        Resources::kIndexedObjectDataPushConstantSize,
+        kIndexedObjectDataPushConstantSize,
         &preparedDraw.objectConstants);
 
     const auto vertexBuffer = preparedDraw.mesh->GetVertexBuffer();
@@ -2363,7 +2370,7 @@ bool ABaseRenderer::QueueThreadedRecordedDraw(PreparedRecordedDraw preparedDraw)
 
 bool ABaseRenderer::QueueThreadedRecordedDraw(
     PreparedRecordedDraw preparedDraw,
-    std::vector<Context::RecordedDrawCommandInput>& outCommands)
+    std::vector<RecordedDrawCommandInput>& outCommands)
 {
     if (preparedDraw.pipeline == nullptr ||
         preparedDraw.materialBindingSet == nullptr ||
@@ -2374,7 +2381,7 @@ bool ABaseRenderer::QueueThreadedRecordedDraw(
         return false;
     }
 
-    Context::RecordedDrawCommandInput drawCommand;
+    auto& drawCommand = outCommands.emplace_back();
     drawCommand.pipeline = std::move(preparedDraw.pipeline);
     drawCommand.frameBindingSet = std::move(preparedDraw.frameBindingSet);
     drawCommand.objectBindingSet = std::move(preparedDraw.objectBindingSet);
@@ -2388,7 +2395,6 @@ bool ABaseRenderer::QueueThreadedRecordedDraw(
     drawCommand.objectConstants = preparedDraw.objectConstants;
     drawCommand.usesObjectIndex = preparedDraw.usesObjectIndex;
     drawCommand.objectBindingImmutable = preparedDraw.objectBindingImmutable;
-    outCommands.push_back(std::move(drawCommand));
     return true;
 }
 
@@ -2507,7 +2513,7 @@ RendererStats* ABaseRenderer::GetMutableRendererStats() const
 
 void ABaseRenderer::DrawEntity(
     PipelineState p_pso,
-    const Entities::Drawable& p_drawable,
+    const Drawable& p_drawable,
     std::string_view lightMode
 )
 {
@@ -2521,9 +2527,9 @@ void ABaseRenderer::DrawEntity(
 }
 
 void ABaseRenderer::DrawEntity(
-    const Entities::Drawable& p_drawable,
-    Resources::MaterialPipelineStateOverrides pipelineOverrides,
-    Settings::EComparaisonAlgorithm depthCompareOverride,
+    const Drawable& p_drawable,
+    MaterialPipelineStateOverrides pipelineOverrides,
+    EComparaisonAlgorithm depthCompareOverride,
     std::string_view lightMode)
 {
     auto material = p_drawable.material;

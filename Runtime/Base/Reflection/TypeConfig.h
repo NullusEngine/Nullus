@@ -58,6 +58,10 @@ namespace NLS::meta
     }
 
     template<> struct StaticTypeName<void> { static constexpr const char* Value = "void"; };
+    template<> struct StaticTypeName<signed char> { static constexpr const char* Value = "signed char"; };
+    template<> struct StaticTypeName<unsigned char> { static constexpr const char* Value = "unsigned char"; };
+    template<> struct StaticTypeName<short> { static constexpr const char* Value = "short"; };
+    template<> struct StaticTypeName<unsigned short> { static constexpr const char* Value = "unsigned short"; };
     template<> struct StaticTypeName<int> { static constexpr const char* Value = "int"; };
     template<> struct StaticTypeName<unsigned int> { static constexpr const char* Value = "unsigned int"; };
     template<> struct StaticTypeName<int64_t> { static constexpr const char* Value = "int64_t"; };
@@ -70,10 +74,11 @@ namespace NLS::meta
     template<typename T>
     const char* GetStaticTypeName()
     {
+        if (const auto* name = StaticMetaTypeName(static_cast<T*>(nullptr)))
+            return name;
         if constexpr (HasStaticMetaTypeName<T>::value)
             return T::StaticMetaTypeName();
-        else
-            return StaticMetaTypeName(static_cast<T*>(nullptr));
+        return nullptr;
     }
 
     template<typename T, typename = void>
@@ -85,11 +90,12 @@ namespace NLS::meta
     template<typename T>
     TypeKey GetStaticTypeKey()
     {
-        if constexpr (HasStaticMetaTypeKey<T>::value)
-            return T::StaticMetaTypeKey();
-
+        // An external registration can name a type whose static helper
+        // was inherited from its reflected parent.
         if (const auto key = StaticMetaTypeKey(static_cast<T*>(nullptr)); key != InvalidTypeKey)
             return key;
+        if constexpr (HasStaticMetaTypeKey<T>::value)
+            return T::StaticMetaTypeKey();
 
         if (const auto* typeName = GetStaticTypeName<T>())
             return MakeTypeKey(typeName);

@@ -15,9 +15,9 @@ struct ID3D12Device;
 #undef CreateSemaphore
 #endif
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
-	class NativeDX12Fence final : public NLS::Render::RHI::RHIFence
+	class NativeDX12Fence final : public NLS::Render::RHIFence
 	{
 	public:
 		NativeDX12Fence(ID3D12Device* device, const std::string& debugName);
@@ -26,7 +26,7 @@ namespace NLS::Render::Backend
 		bool IsSignaled() const override;
 		void Reset() override;
 		bool Wait(uint64_t timeoutNanoseconds) override;
-		NLS::Render::RHI::NativeHandle GetNativeFenceHandle() override;
+		NLS::Render::NativeHandle GetNativeFenceHandle() override;
 
 #if defined(_WIN32)
 		ID3D12Fence* GetFence() const;
@@ -42,7 +42,7 @@ namespace NLS::Render::Backend
 #endif
 	};
 
-	class NativeDX12Semaphore final : public NLS::Render::RHI::RHISemaphore
+	class NativeDX12Semaphore final : public NLS::Render::RHISemaphore
 	{
 	public:
 		NativeDX12Semaphore(ID3D12Device* device, const std::string& debugName);
@@ -50,7 +50,7 @@ namespace NLS::Render::Backend
 		std::string_view GetDebugName() const override;
 		bool IsSignaled() const override;
 		void Reset() override;
-		NLS::Render::RHI::NativeHandle GetNativeSemaphoreHandle() override;
+		NLS::Render::NativeHandle GetNativeSemaphoreHandle() override;
 
 #if defined(_WIN32)
 		ID3D12Fence* GetFence() const;

@@ -9,7 +9,7 @@ namespace NLS::VFX
 {
 struct SystemRenderProxy::DeviceState
 {
-    std::shared_ptr<Render::RHI::RHIDevice> device;
+    std::shared_ptr<Render::RHIDevice> device;
     std::vector<std::unique_ptr<GpuEmitter>> emitters;
     // The shared event buffer lets GPU emitters publish and consume particle
     // events without a CPU round trip.
@@ -22,10 +22,10 @@ struct SystemRenderProxy::DeviceState
 SystemRenderProxy::SystemRenderProxy(std::shared_ptr<const CompiledSystem> system) : m_system(std::move(system)) {}
 SystemRenderProxy::~SystemRenderProxy() = default;
 
-std::shared_ptr<const SystemRenderFrame> SystemRenderProxy::Prepare(std::shared_ptr<Render::RHI::RHIDevice> device,
+std::shared_ptr<const SystemRenderFrame> SystemRenderProxy::Prepare(std::shared_ptr<Render::RHIDevice> device,
     const std::shared_ptr<const SystemFrame>& frame, std::string& error)
 {
-    using namespace Render::RHI;
+    using namespace NLS::Render;
     if (!device || !frame || !m_system || frame->system != m_system || frame->cpu.size() != m_system->emitters.size() || frame->cpuBounds.size() != frame->cpu.size())
     { error = "Particle render publication does not match its proxy"; return {}; }
     const auto identity = device->GetCacheIdentity();
@@ -140,9 +140,9 @@ std::shared_ptr<const SystemRenderFrame> SystemRenderProxy::Prepare(std::shared_
     {
         resources->commands->End();
         RHISubmitDesc submit; submit.commandBuffers = {resources->commands};
-        const auto accepted = Render::Context::RhiCommandListExecutor::Get().RunBackendOperation("VfxGpuSimulationSubmit",[&] { return device->GetQueue(QueueType::Graphics)->SubmitChecked(submit); });
+        const auto accepted = Render::RhiCommandListExecutor::Get().RunBackendOperation("VfxGpuSimulationSubmit",[&] { return device->GetQueue(QueueType::Graphics)->SubmitChecked(submit); });
         if (accepted.Succeeded() || accepted.mayHaveQueuedGpuWork)
-            Render::Context::RhiCommandListExecutor::Get().DeferRelease({resources});
+            Render::RhiCommandListExecutor::Get().DeferRelease({resources});
         if (!accepted.Succeeded()) { error = accepted.message; return {}; }
         for (size_t index = 0; index < state->emitters.size(); ++index)
             if (auto& emitter = state->emitters[index])

@@ -24,9 +24,6 @@ NLS_PHYSICS_API bool BuildPolygon2D(std::span<const Maths::Vector2> vertices,con
 NLS_PHYSICS_API bool BuildChain2D(std::span<const Maths::Vector2> vertices,const ChainGeometrySettings2D& chain,
     const ShapeSettings2D& settings,std::vector<PhysicsShapeDescription2D>& output,std::string& error);
 
-namespace Detail
-{
 bool ValidGeometryPoint2D(Maths::Vector2 point);
 bool ValidGeometryEdge2D(Maths::Vector2 first,Maths::Vector2 second);
-}
 }

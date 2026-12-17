@@ -1,4 +1,5 @@
 #include "Geometry2D.h"
+#include "Geometry2DInternal.h"
 #include <box2d/box2d.h>
 #include <algorithm>
 #include <cmath>
@@ -6,13 +7,10 @@
 
 namespace NLS::Physics
 {
-namespace Detail
-{
 bool ValidGeometryPoint2D(Maths::Vector2 p)
 { return std::isfinite(p.x) && std::isfinite(p.y) && std::abs(p.x)<=MaxGeometryCoordinate2D && std::abs(p.y)<=MaxGeometryCoordinate2D; }
 bool ValidGeometryEdge2D(Maths::Vector2 a,Maths::Vector2 b)
 { return ValidGeometryPoint2D(a) && ValidGeometryPoint2D(b) && std::hypot(double(a.x)-b.x,double(a.y)-b.y)>=MinEdgeLength2D; }
-}
 namespace
 {
 using Point=Maths::Vector2;
@@ -31,8 +29,8 @@ bool Validate(std::span<const Point> points,bool closed,std::string& error)
 {
     for(size_t i=0;i<points.size();++i)
     {
-        if(!Detail::ValidGeometryPoint2D(points[i])) { error="2D contour has a nonfinite or out-of-range vertex."; return false; }
-        for(size_t j=0;j<i;++j) if(!Detail::ValidGeometryEdge2D(points[i],points[j]))
+        if(!ValidGeometryPoint2D(points[i])) { error="2D contour has a nonfinite or out-of-range vertex."; return false; }
+        for(size_t j=0;j<i;++j) if(!ValidGeometryEdge2D(points[i],points[j]))
         { error="2D contour vertices must be at least 0.01 meters apart."; return false; }
     }
     const auto edges=closed?points.size():points.size()-1;
@@ -88,6 +86,13 @@ bool Merge(std::vector<Point>& a,const std::vector<Point>& b)
     return false;
 }
 }
+bool ValidContour2D(std::span<const Point> points,std::string& error) { return Validate(points,true,error); }
+bool ConvexPiece2D(const std::vector<Point>& points) { return Convex(points); }
+void MergeConvexPieces2D(std::vector<std::vector<Point>>& parts)
+{
+    for(size_t i=0;i<parts.size();++i)
+        for(size_t j=i+1;j<parts.size();) { if(Merge(parts[i],parts[j])) { parts.erase(parts.begin()+j); j=i+1; } else ++j; }
+}
 bool BuildPolygon2D(std::span<const Point> vertices,const ShapeSettings2D& settings,
     std::vector<PhysicsShapeDescription2D>& output,std::string& error)
 {
@@ -123,8 +128,7 @@ bool BuildPolygon2D(std::span<const Point> vertices,const ShapeSettings2D& setti
         std::vector<Point> last{points[indices[0]],points[indices[1]],points[indices[2]]};
         if(!Convex(last)) { error="2D polygon contains a sliver below Box2D hull tolerance."; return false; }
         parts.push_back(std::move(last));
-        for(size_t i=0;i<parts.size();++i)
-            for(size_t j=i+1;j<parts.size();) { if(Merge(parts[i],parts[j])) { parts.erase(parts.begin()+j); j=i+1; } else ++j; }
+        MergeConvexPieces2D(parts);
     }
     std::vector<PhysicsShapeDescription2D> result; result.reserve(parts.size());
     for(auto& part:parts)
@@ -143,7 +147,7 @@ bool BuildChain2D(std::span<const Point> vertices,const ChainGeometrySettings2D&
     if(settings.trigger) { error="2D chains cannot be triggers."; return false; }
     const auto firstGhost=chain.loop?vertices.back():chain.hasPreviousGhost?chain.previousGhost:vertices[0]*2-vertices[1];
     const auto lastGhost=chain.loop?vertices.front():chain.hasNextGhost?chain.nextGhost:vertices.back()*2-vertices[vertices.size()-2];
-    if(!Detail::ValidGeometryEdge2D(firstGhost,vertices.front()) || !Detail::ValidGeometryEdge2D(vertices.back(),lastGhost))
+    if(!ValidGeometryEdge2D(firstGhost,vertices.front()) || !ValidGeometryEdge2D(vertices.back(),lastGhost))
     { error="2D chain has invalid or too-close ghost vertices."; return false; }
     const auto count=chain.loop?vertices.size():vertices.size()-1;
     std::vector<PhysicsShapeDescription2D> result; result.reserve(count);

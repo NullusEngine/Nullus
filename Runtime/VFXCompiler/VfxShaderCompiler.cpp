@@ -1,20 +1,21 @@
 #include "VfxShaderCompiler.h"
+#include "Core/Filesystem/FileSystem.h"
 #include <VFX/VfxCompileCache.h>
 
 #include <algorithm>
 #include <array>
 #include <stdexcept>
-#include <Core/Assets/NativeArtifactContainer.h>
+#include <Core/Assets/SerializedFile.h>
 #include <Core/Assets/ArtifactManifest.h>
 #include <Rendering/ShaderCompiler/ShaderCompiler.h>
 
 namespace NLS::VFX
 {
-bool CompilePlatformPrograms(CompiledSystem& system, std::span<const Render::RHI::NativeBackendType> backends,
+bool CompilePlatformPrograms(CompiledSystem& system, std::span<const Render::NativeBackendType> backends,
     const std::filesystem::path& cacheRoot, std::vector<Diagnostic>& diagnostics, const std::atomic_bool* cancelled,PlatformCompileCacheStats* cacheStats)
 {
-    namespace rhi = Render::RHI;
-    namespace shader = Render::ShaderCompiler;
+    namespace rhi = NLS::Render;
+    namespace shader = NLS::Render;
     diagnostics.clear();
     if (cacheStats) *cacheStats = {};
     if (backends.empty() || system.asset.emitters.size() != system.emitters.size())
@@ -48,20 +49,20 @@ bool CompilePlatformPrograms(CompiledSystem& system, std::span<const Render::RHI
         // Profiles/optimization/target-format changes are explicit key inputs.
         packageKey.dependencyHash = HashBytes("VfxPlatformPackage2:cs_6_0:vs_6_0:ps_6_0:DXIL-SPIRV");
         CompileCache packages(cacheRoot.empty() ? std::filesystem::path{} : cacheRoot/"ShaderMaps");
-        const auto compile = [&](const std::string& source, const char* entry, shader::ShaderStage stage, rhi::NativeBackendType backend)
+        const auto compile = [&](const std::string& source, const char* entry, shader::ShaderCompilationStage stage, rhi::NativeBackendType backend)
         {
             checkCancelled();
             if (source.empty()) throw std::runtime_error("Particle shader source is missing; recompile the source asset before cooking");
             const std::vector<uint8_t> bytes(source.begin(),source.end());
-            const auto directory = cacheRoot/Core::Assets::BuildArtifactStorageFileName(bytes.data(),bytes.size());
-            std::filesystem::create_directories(directory);
+            const auto directory = cacheRoot/Core::BuildArtifactStorageFileName(bytes.data(),bytes.size());
+            NLS::Core::GetFileSystem().CreatePath(directory.generic_string());
             const auto path = directory/(std::string(entry)+".hlsl");
             std::string error;
             if (!shader::WriteShaderArtifactTextAtomic(path.string(),source,&error)) throw std::runtime_error(error);
             shader::ShaderCompilationInput input;
             input.assetPath = path.string(); input.stage = stage;
             input.options.targetPlatform = backend == rhi::NativeBackendType::DX12 ? shader::ShaderTargetPlatform::DXIL : shader::ShaderTargetPlatform::SPIRV;
-            input.options.entryPoint = entry; input.options.targetProfile = stage == shader::ShaderStage::Vertex ? "vs_6_0" : stage == shader::ShaderStage::Pixel ? "ps_6_0" : "cs_6_0";
+            input.options.entryPoint = entry; input.options.targetProfile = stage == shader::ShaderCompilationStage::Vertex ? "vs_6_0" : stage == shader::ShaderCompilationStage::Pixel ? "ps_6_0" : "cs_6_0";
             input.options.artifactDirectory = (directory/"Artifacts").string();
             if (cacheStats) ++cacheStats->shaderCompilations;
             const auto result = compiler.Compile(input);
@@ -69,7 +70,7 @@ bool CompilePlatformPrograms(CompiledSystem& system, std::span<const Render::RHI
             if (result.status != shader::ShaderCompilationStatus::Succeeded) throw std::runtime_error(result.diagnostics);
             rhi::RHIShaderModuleDesc module;
             module.bytecode = result.bytecode; module.targetBackend = backend; module.entryPoint = entry;
-            module.stage = stage == shader::ShaderStage::Vertex ? rhi::ShaderStage::Vertex : stage == shader::ShaderStage::Pixel ? rhi::ShaderStage::Fragment : rhi::ShaderStage::Compute;
+            module.stage = stage == shader::ShaderCompilationStage::Vertex ? rhi::ShaderStage::Vertex : stage == shader::ShaderCompilationStage::Pixel ? rhi::ShaderStage::Fragment : rhi::ShaderStage::Compute;
             return module;
         };
         for (const auto backend : backends)
@@ -96,34 +97,34 @@ bool CompilePlatformPrograms(CompiledSystem& system, std::span<const Render::RHI
                 if (emitter.target == SimulationTarget::GPU)
                 {
                     auto& simulation = shaders.simulation;
-                    simulation.beginSpawn = compile(program.spawnHlsl,"BeginSpawn",shader::ShaderStage::Compute,backend);
-                    simulation.spawn = compile(program.spawnHlsl,"SpawnParticles",shader::ShaderStage::Compute,backend);
-                    simulation.resetEvents = compile(program.spawnHlsl,"ResetEvents",shader::ShaderStage::Compute,backend);
-                    simulation.receiveEvents = compile(program.spawnHlsl,"ReceiveEvents",shader::ShaderStage::Compute,backend);
-                    simulation.update = compile(program.updateHlsl,"UpdateParticles",shader::ShaderStage::Compute,backend);
-                    simulation.advanceSpawn = compile(program.updateHlsl,"AdvanceSpawn",shader::ShaderStage::Compute,backend);
-                    simulation.compact = compile(program.compactionHlsl,"Compact",shader::ShaderStage::Compute,backend);
-                    simulation.finish = compile(program.compactionHlsl,"Finish",shader::ShaderStage::Compute,backend);
-                    simulation.reset = compile(program.compactionHlsl,"Reset",shader::ShaderStage::Compute,backend);
+                    simulation.beginSpawn = compile(program.spawnHlsl,"BeginSpawn",shader::ShaderCompilationStage::Compute,backend);
+                    simulation.spawn = compile(program.spawnHlsl,"SpawnParticles",shader::ShaderCompilationStage::Compute,backend);
+                    simulation.resetEvents = compile(program.spawnHlsl,"ResetEvents",shader::ShaderCompilationStage::Compute,backend);
+                    simulation.receiveEvents = compile(program.spawnHlsl,"ReceiveEvents",shader::ShaderCompilationStage::Compute,backend);
+                    simulation.update = compile(program.updateHlsl,"UpdateParticles",shader::ShaderCompilationStage::Compute,backend);
+                    simulation.advanceSpawn = compile(program.updateHlsl,"AdvanceSpawn",shader::ShaderCompilationStage::Compute,backend);
+                    simulation.compact = compile(program.compactionHlsl,"Compact",shader::ShaderCompilationStage::Compute,backend);
+                    simulation.finish = compile(program.compactionHlsl,"Finish",shader::ShaderCompilationStage::Compute,backend);
+                    simulation.reset = compile(program.compactionHlsl,"Reset",shader::ShaderCompilationStage::Compute,backend);
                     if (program.stages.size() != emitter.simulationStages.size()) throw std::runtime_error("Simulation Stage program count mismatch");
-                    for (const auto& stage : program.stages) simulation.stages.push_back(compile(stage.hlsl,"Main",shader::ShaderStage::Compute,backend));
+                    for (const auto& stage : program.stages) simulation.stages.push_back(compile(stage.hlsl,"Main",shader::ShaderCompilationStage::Compute,backend));
                 }
                 std::string source,error;
                 const auto* mesh = emitter.renderer == RendererType::Mesh ? &emitter.mesh : nullptr;
                 const bool ribbon = emitter.renderer == RendererType::Ribbon;
                 if (!BuildSpriteShader(emitter.attributes,source,error,emitter.sprite,mesh)) throw std::runtime_error(emitter.name+": "+error);
-                shaders.spriteVertex = compile(source,mesh ? "MeshVS" : "SpriteVS",shader::ShaderStage::Vertex,backend);
-                shaders.spriteFragment = compile(source,"SpritePS",shader::ShaderStage::Pixel,backend);
+                shaders.spriteVertex = compile(source,mesh ? "MeshVS" : "SpriteVS",shader::ShaderCompilationStage::Vertex,backend);
+                shaders.spriteFragment = compile(source,"SpritePS",shader::ShaderCompilationStage::Pixel,backend);
                 if (!BuildGpuSortShader(emitter.attributes,source,error)) throw std::runtime_error(emitter.name+": "+error);
-                shaders.sort.initialize = compile(source,"SortInitialize",shader::ShaderStage::Compute,backend);
-                shaders.sort.step = compile(source,"SortStep",shader::ShaderStage::Compute,backend);
+                shaders.sort.initialize = compile(source,"SortInitialize",shader::ShaderCompilationStage::Compute,backend);
+                shaders.sort.step = compile(source,"SortStep",shader::ShaderCompilationStage::Compute,backend);
                 if (!BuildGpuBoundsShader(emitter.attributes,source,error,mesh)) throw std::runtime_error(emitter.name+": "+error);
-                shaders.simulation.bounds.reduce = compile(source,"BoundsReduce",shader::ShaderStage::Compute,backend);
-                shaders.simulation.bounds.finish = compile(source,"BoundsFinish",shader::ShaderStage::Compute,backend);
+                shaders.simulation.bounds.reduce = compile(source,"BoundsReduce",shader::ShaderCompilationStage::Compute,backend);
+                shaders.simulation.bounds.finish = compile(source,"BoundsFinish",shader::ShaderCompilationStage::Compute,backend);
                 if (!BuildGpuVisibilityShader(emitter.attributes,source,error,mesh)) throw std::runtime_error(emitter.name+": "+error);
-                shaders.visibility.cull = compile(source,"CullSprites",shader::ShaderStage::Compute,backend);
-                shaders.visibility.scan = compile(source,"ScanVisibility",shader::ShaderStage::Compute,backend);
-                shaders.visibility.scatter = compile(source,"ScatterVisibility",shader::ShaderStage::Compute,backend);
+                shaders.visibility.cull = compile(source,"CullSprites",shader::ShaderCompilationStage::Compute,backend);
+                shaders.visibility.scan = compile(source,"ScanVisibility",shader::ShaderCompilationStage::Compute,backend);
+                shaders.visibility.scatter = compile(source,"ScatterVisibility",shader::ShaderCompilationStage::Compute,backend);
                 platform.emitters.push_back(std::move(shaders));
             }
             auto cachedSystem = std::make_shared<CompiledSystem>(cacheSource);

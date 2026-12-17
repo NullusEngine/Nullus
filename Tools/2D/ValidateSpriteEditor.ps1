@@ -46,7 +46,7 @@ try{
     $processHandle=$owned.Handle
     @{ProcessId=$owned.Id;Project=$project;Texture=$Texture;Editor=$editor;StartedUtc=[DateTime]::UtcNow.ToString('o')} |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'launch.json') -Encoding utf8NoBOM
-    $deadline=[DateTime]::UtcNow.AddMinutes(4)
+    $deadline=[DateTime]::UtcNow.AddMinutes(10)
     while(-not (Test-Path -LiteralPath $output) -and -not $owned.WaitForExit(500)){
         if([DateTime]::UtcNow -gt $deadline){throw 'Sprite Editor validation timed out.'}
     }

@@ -4,7 +4,7 @@
 #include "Rendering/Settings/EComparaisonAlgorithm.h"
 #include "Rendering/Settings/ECullFace.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     enum class NLS_RENDER_API QueueType : uint8_t
     {

@@ -1,9 +1,13 @@
 #include "Assets/AssetThumbnailCache.h"
+#include "Assets/AssetThumbnailPack.h"
+#include "Containers/Map.h"
+#include "Core/Filesystem/FileSystem.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
 #include "Assets/ArtifactManifest.h"
 #include "Assets/ArtifactLoadTelemetry.h"
-#include "Assets/ArtifactDatabaseManifestUtils.h"
-#include "Assets/AssetDatabaseFacade.h"
+#include "Assets/ArtifactDatabasePatch.h"
+#include "Assets/AssetDatabase.h"
 #include "Assets/AssetMeta.h"
 #include "Assets/EditorAssetPath.h"
 #include "Image.h"
@@ -18,11 +22,11 @@
 #include <functional>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
 #include <system_error>
-#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -38,7 +42,7 @@
 #include <unistd.h>
 #endif
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 bool CommitAssetThumbnailPresentationLocked(
     const AssetThumbnailRequest& request,
@@ -90,18 +94,19 @@ bool AreCacheEntryPathsContainedCachedForRead(
     const std::filesystem::path& cacheRoot,
     const AssetThumbnailCacheEntry& entry,
     const std::string& telemetryPath);
-std::optional<nlohmann::json> LoadMetadata(const std::filesystem::path& path);
 bool HasValidPngCacheHeader(
     const std::filesystem::path& imagePath,
     uint32_t requestedSize);
 bool CachedImageMetadataHasIdentity(const nlohmann::json& metadata);
-
-struct MetadataCacheEntry
-{
-    std::filesystem::file_time_type lastWriteTime {};
-    uintmax_t byteSize = 0u;
-    nlohmann::json metadata;
-};
+bool WriteAssetThumbnailCacheFileForEntry(
+    const std::filesystem::path& projectRoot,
+    const std::filesystem::path& cacheRoot,
+    const AssetThumbnailCacheEntry& entry,
+    const std::filesystem::path& path,
+    const std::vector<uint8_t>& bytes,
+    bool acquireWriteLock,
+    bool acquireMaintenanceLock);
+void InvalidatePackCacheEntry(const std::filesystem::path& path);
 
 struct FilesystemContainmentStamp
 {
@@ -142,12 +147,6 @@ std::mutex& MetadataCacheMutex()
     return mutex;
 }
 
-std::unordered_map<std::string, MetadataCacheEntry>& MetadataCache()
-{
-    static std::unordered_map<std::string, MetadataCacheEntry> cache;
-    return cache;
-}
-
 std::mutex& CacheEntryContainmentCacheMutex()
 {
     static std::mutex mutex;
@@ -163,9 +162,9 @@ std::shared_mutex& CacheMaintenanceMutex()
     return mutex;
 }
 
-std::unordered_map<std::string, CacheEntryContainmentCacheEntry>& CacheEntryContainmentCache()
+NLS::Map<std::string, CacheEntryContainmentCacheEntry, NLS::Base::AllocationCategory::Engine>& CacheEntryContainmentCache()
 {
-    static std::unordered_map<std::string, CacheEntryContainmentCacheEntry> cache;
+    static NLS::Map<std::string, CacheEntryContainmentCacheEntry, NLS::Base::AllocationCategory::Engine> cache;
     return cache;
 }
 
@@ -175,9 +174,9 @@ std::mutex& CacheRootContainmentCacheMutex()
     return mutex;
 }
 
-std::unordered_map<std::string, CacheRootContainmentCacheEntry>& CacheRootContainmentCache()
+NLS::Map<std::string, CacheRootContainmentCacheEntry, NLS::Base::AllocationCategory::Engine>& CacheRootContainmentCache()
 {
-    static std::unordered_map<std::string, CacheRootContainmentCacheEntry> cache;
+    static NLS::Map<std::string, CacheRootContainmentCacheEntry, NLS::Base::AllocationCategory::Engine> cache;
     return cache;
 }
 
@@ -229,7 +228,11 @@ FilesystemContainmentStamp BuildFilesystemContainmentStamp(const std::filesystem
     if (error)
     {
         std::error_code existsError;
-        if (!std::filesystem::exists(path, existsError) && !existsError)
+        // "Definitely absent", not "absent or unanswerable": a query that FAILED must not be reported as
+        // not_found, which is the difference the old `&& !existsError` drew.
+        const auto existsStatus = NLS::Core::FilesystemQuery::Exists(path);
+        if (!existsStatus.value &&
+            (existsStatus.Ok() || existsStatus.error == NLS::Core::kFileSystemErrorNotFound))
             stamp.type = std::filesystem::file_type::not_found;
         return stamp;
     }
@@ -304,12 +307,6 @@ std::string CacheRootContainmentCacheKey(
     return MetadataCacheKey(projectRoot) + "|" + MetadataCacheKey(cacheRoot);
 }
 
-void InvalidateMetadataCacheEntry(const std::filesystem::path& path)
-{
-    std::lock_guard<std::mutex> lock(MetadataCacheMutex());
-    MetadataCache().erase(MetadataCacheKey(path));
-}
-
 std::array<std::mutex, kCacheWriteMutexStripeCount>& CacheWriteMutexStripes()
 {
     static std::array<std::mutex, kCacheWriteMutexStripeCount> mutexes;
@@ -327,12 +324,12 @@ std::string ThumbnailTelemetryPathForRequest(const AssetThumbnailRequest& reques
 }
 
 void RecordThumbnailCacheEvaluationTelemetry(
-    const NLS::Core::Assets::ArtifactLoadTelemetryStage stage,
+    const NLS::Core::ArtifactLoadTelemetryStage stage,
     const std::chrono::steady_clock::time_point begin,
     const AssetThumbnailRequest& request,
     const size_t byteCount = 0u)
 {
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
+    NLS::Core::RecordArtifactLoadTelemetry({
         stage,
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - begin),
@@ -342,12 +339,12 @@ void RecordThumbnailCacheEvaluationTelemetry(
 }
 
 void RecordThumbnailCacheTelemetry(
-    const NLS::Core::Assets::ArtifactLoadTelemetryStage stage,
+    const NLS::Core::ArtifactLoadTelemetryStage stage,
     const std::chrono::steady_clock::time_point begin,
     const std::string& path,
     const size_t byteCount = 0u)
 {
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
+    NLS::Core::RecordArtifactLoadTelemetry({
         stage,
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - begin),
@@ -356,13 +353,28 @@ void RecordThumbnailCacheTelemetry(
     });
 }
 
+
+#ifdef _WIN32
+std::wstring ToLongWindowsPath(const std::filesystem::path& path)
+{
+    std::wstring text = path.wstring();
+    if (text.size() > 240u && text.rfind(L"\\\\?\\", 0u) != 0u)
+    {
+        text.insert(0, L"\\\\?\\");
+        std::replace(text.begin(), text.end(), L'/', L'\\');
+    }
+    return text;
+}
+#endif
+
 bool WriteNewFileExclusive(
     const std::filesystem::path& path,
     const std::vector<uint8_t>& bytes)
 {
 #ifdef _WIN32
+    const auto longPath = ToLongWindowsPath(path);
     HANDLE file = CreateFileW(
-        path.c_str(),
+        longPath.c_str(),
         GENERIC_WRITE,
         0u,
         nullptr,
@@ -391,6 +403,8 @@ bool WriteNewFileExclusive(
 
     if (!CloseHandle(file))
         success = false;
+    if (!success)
+        DeleteFileW(longPath.c_str());
     return success;
 #else
     int flags = O_WRONLY | O_CREAT | O_EXCL;
@@ -424,6 +438,8 @@ bool WriteNewFileExclusive(
 
     if (close(file) != 0)
         success = false;
+    if (!success)
+        unlink(path.c_str());
     return success;
 #endif
 }
@@ -434,8 +450,8 @@ bool ReplaceFileWithTemp(
 {
 #ifdef _WIN32
     return MoveFileExW(
-        tempPath.c_str(),
-        targetPath.c_str(),
+        ToLongWindowsPath(tempPath).c_str(),
+        ToLongWindowsPath(targetPath).c_str(),
         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
     std::error_code error;
@@ -447,12 +463,6 @@ bool ReplaceFileWithTemp(
 std::filesystem::path NormalizePath(const std::filesystem::path& path)
 {
     return path.lexically_normal();
-}
-
-std::filesystem::path FailureMetadataPath(const AssetThumbnailCacheEntry& entry)
-{
-    return NormalizePath(
-        std::filesystem::path(entry.metadataPath.generic_string() + ".failure"));
 }
 
 void HashBytes(uint64_t& hash, const std::string& value)
@@ -500,7 +510,8 @@ constexpr std::array<AssetThumbnailKindDescriptor, kAssetThumbnailKindCount> kAs
     { AssetThumbnailKind::MaterialSphere, "material-sphere" },
     { AssetThumbnailKind::ModelPreview, "model-preview" },
     { AssetThumbnailKind::PrefabPreview, "prefab-preview" },
-    { AssetThumbnailKind::GenericPreview, "generic-preview" }
+    { AssetThumbnailKind::GenericPreview, "generic-preview" },
+    { AssetThumbnailKind::AudioWaveform, "audio-waveform" }
 }};
 
 constexpr std::array<AssetThumbnailCacheStatusDescriptor, kAssetThumbnailCacheStatusCount> kAssetThumbnailCacheStatusDescriptors {{
@@ -650,195 +661,6 @@ std::vector<std::string> BuildAssetThumbnailPresentationKeyParts(
         request.hdrMode,
         request.previewRendererVersion,
         request.settingsFingerprint
-    };
-}
-
-std::filesystem::path PresentationIndexPath(
-    const AssetThumbnailRequest& request,
-    const std::string& presentationKey)
-{
-    const auto root = CacheRoot(request) / "presentation";
-    const auto directory = root / presentationKey.substr(0u, 2u);
-    return NormalizePath(directory / (presentationKey + ".json"));
-}
-
-bool IsCanonicalPresentationEntryValid(
-    const AssetThumbnailPresentationIndexEntry& entry,
-    const std::filesystem::path& cacheRoot,
-    const std::string& presentationKey)
-{
-    if (!IsPathInside(entry.imagePath, cacheRoot) ||
-        !IsPathInside(entry.metadataPath, cacheRoot) ||
-        !IsPhysicallyInside(entry.imagePath, cacheRoot) ||
-        !IsPhysicallyInside(entry.metadataPath, cacheRoot))
-    {
-        return false;
-    }
-
-    std::error_code error;
-    if (!std::filesystem::is_regular_file(entry.imagePath, error) || error)
-        return false;
-    error.clear();
-    if (!std::filesystem::is_regular_file(entry.metadataPath, error) || error)
-        return false;
-
-    const auto metadata = LoadMetadata(entry.metadataPath);
-    if (!metadata.has_value())
-        return false;
-
-    try
-    {
-        if (metadata->value("cacheKey", std::string {}) != entry.cacheKey ||
-            metadata->value("presentationKey", std::string {}) != presentationKey ||
-            metadata->value("status", std::string {}) !=
-                AssetThumbnailCacheStatusStorageToken(AssetThumbnailCacheStatus::Fresh) ||
-            metadata->value("requestRevision", uint64_t {}) != entry.requestRevision ||
-            metadata->value("requestSessionId", uint64_t {}) != entry.requestSessionId ||
-            !CachedImageMetadataHasIdentity(*metadata))
-        {
-            return false;
-        }
-
-        const auto requestedSize = metadata->value("requestedSize", uint32_t {});
-        if (requestedSize == 0u || !HasValidPngCacheHeader(entry.imagePath, requestedSize))
-            return false;
-
-        const auto expectedImageSize = metadata->value("imageSize", uintmax_t {});
-        const auto actualImageSize = std::filesystem::file_size(entry.imagePath, error);
-        return !error && actualImageSize == expectedImageSize;
-    }
-    catch (...)
-    {
-        return false;
-    }
-}
-
-std::optional<AssetThumbnailPresentationIndexEntry> ParsePresentationIndexEntry(
-    const nlohmann::json& value,
-    const std::filesystem::path& projectRoot,
-    const std::filesystem::path& cacheRoot,
-    const std::string& presentationKey)
-{
-    if (!value.is_object())
-        return std::nullopt;
-
-    AssetThumbnailPresentationIndexEntry entry;
-    entry.cacheKey = value.value("cacheKey", std::string {});
-    entry.imagePath = NormalizePath(std::filesystem::path(value.value("imagePath", std::string {})));
-    entry.metadataPath = NormalizePath(std::filesystem::path(value.value("metadataPath", std::string {})));
-    entry.requestRevision = value.value("requestRevision", uint64_t {});
-    entry.requestSessionId = value.value("requestSessionId", uint64_t {});
-    if (entry.cacheKey.empty() || entry.imagePath.empty() || entry.metadataPath.empty())
-        return std::nullopt;
-    if (!IsCanonicalPresentationEntryValid(entry, cacheRoot, presentationKey))
-        return std::nullopt;
-    if (const auto metadata = LoadMetadata(entry.metadataPath); metadata.has_value())
-    {
-        bool freshnessCanBeValidated = true;
-        if (const auto inputs = metadata->find("freshnessInputs");
-            inputs != metadata->end() && inputs->is_array())
-        {
-            for (const auto& input : *inputs)
-            {
-                if (!input.is_object())
-                    continue;
-                const auto name = input.value("name", std::string {});
-                const bool verifiable =
-                    name == "artifact-file" ||
-                    name == "artifact-record" ||
-                    name == "artifact-db" ||
-                    name == "artifact-manifest" ||
-                    name == "source-meta" ||
-                    name == "source-file";
-                if (verifiable)
-                {
-                    entry.hasVerifiableFreshnessInputs = true;
-                }
-                else
-                {
-                    freshnessCanBeValidated = false;
-                }
-            }
-        }
-        AssetThumbnailRequest freshnessRequest;
-        freshnessRequest.projectRoot = projectRoot;
-        entry.verifiableFreshnessCurrent = MetadataFreshnessInputsAreCurrent(
-            freshnessRequest,
-            *metadata,
-            &entry.freshnessDiagnostic);
-        entry.freshnessCurrent = freshnessCanBeValidated &&
-            entry.verifiableFreshnessCurrent;
-    }
-    return entry;
-}
-
-std::optional<AssetThumbnailPresentationIndex> ReadPresentationIndexAtPath(
-    const std::filesystem::path& projectRoot,
-    const std::filesystem::path& cacheRoot,
-    const std::filesystem::path& path,
-    const std::string& presentationKey,
-    bool* hadInvalidEntries = nullptr)
-{
-    if (hadInvalidEntries != nullptr)
-        *hadInvalidEntries = false;
-    if (!IsCacheCandidateContained(projectRoot, cacheRoot, path) ||
-        !std::filesystem::is_regular_file(path))
-    {
-        return std::nullopt;
-    }
-
-    std::ifstream file(path);
-    if (!file)
-        return std::nullopt;
-
-    nlohmann::json value;
-    try
-    {
-        file >> value;
-    }
-    catch (...)
-    {
-        return std::nullopt;
-    }
-    if (!value.is_object() || value.value("presentationKey", std::string {}) != presentationKey)
-        return std::nullopt;
-
-    AssetThumbnailPresentationIndex result;
-    result.presentationKey = presentationKey;
-    result.committedRevision = value.value("committedRevision", uint64_t {});
-    result.committedSessionId = value.value("committedSessionId", uint64_t {});
-    if (value.contains("current"))
-    {
-        result.current = ParsePresentationIndexEntry(
-            value.at("current"),
-            projectRoot,
-            cacheRoot,
-            presentationKey);
-        if (!result.current.has_value() && hadInvalidEntries != nullptr)
-            *hadInvalidEntries = true;
-    }
-    if (value.contains("previous"))
-    {
-        result.previous = ParsePresentationIndexEntry(
-            value.at("previous"),
-            projectRoot,
-            cacheRoot,
-            presentationKey);
-        if (!result.previous.has_value() && hadInvalidEntries != nullptr)
-            *hadInvalidEntries = true;
-    }
-    return result;
-}
-
-nlohmann::json SerializePresentationIndexEntry(
-    const AssetThumbnailPresentationIndexEntry& entry)
-{
-    return {
-        {"cacheKey", entry.cacheKey},
-        {"imagePath", entry.imagePath.generic_string()},
-        {"metadataPath", entry.metadataPath.generic_string()},
-        {"requestRevision", entry.requestRevision},
-        {"requestSessionId", entry.requestSessionId}
     };
 }
 
@@ -1040,20 +862,22 @@ bool AreCacheEntryPathsContained(
     if (!IsCacheRootPhysicallyInsideProject(projectRoot, normalizedCacheRoot, cache))
         return false;
 
-    return IsCacheCandidateContained(entry.imagePath.parent_path(), normalizedCacheRoot, cache) &&
-        IsCacheCandidateContained(entry.imagePath, normalizedCacheRoot, cache) &&
-        IsCacheCandidateContained(entry.metadataPath.parent_path(), normalizedCacheRoot, cache) &&
-        IsCacheCandidateContained(entry.metadataPath, normalizedCacheRoot, cache);
+    const auto normalizedProjectRoot = NormalizePath(projectRoot);
+    return IsCacheCandidateContained(entry.imagePath.parent_path(), normalizedProjectRoot, cache) &&
+        IsCacheCandidateContained(entry.imagePath, normalizedProjectRoot, cache) &&
+        IsCacheCandidateContained(entry.metadataPath.parent_path(), normalizedProjectRoot, cache) &&
+        IsCacheCandidateContained(entry.metadataPath, normalizedProjectRoot, cache);
 }
 
 bool AreCacheEntryPathsLexicallyContained(
+    const std::filesystem::path& projectRoot,
     const std::filesystem::path& cacheRoot,
     const AssetThumbnailCacheEntry& entry)
 {
-    return IsPathInside(entry.imagePath.parent_path(), cacheRoot) &&
-        IsPathInside(entry.imagePath, cacheRoot) &&
-        IsPathInside(entry.metadataPath.parent_path(), cacheRoot) &&
-        IsPathInside(entry.metadataPath, cacheRoot);
+    return IsPathInside(entry.imagePath.parent_path(), projectRoot) &&
+        IsPathInside(entry.imagePath, projectRoot) &&
+        IsPathInside(entry.metadataPath.parent_path(), projectRoot) &&
+        IsPathInside(entry.metadataPath, projectRoot);
 }
 
 bool IsCacheRootPhysicallyInsideProjectCachedForRead(
@@ -1100,8 +924,14 @@ std::optional<bool> TryValidateCacheEntryContainmentFromCacheableStamps(
         return std::nullopt;
     }
 
-    if (!AreCacheEntryPathsLexicallyContained(cacheRoot, entry))
+    if (!AreCacheEntryPathsLexicallyContained(projectRoot, cacheRoot, entry))
         return false;
+
+    // The stamp shortcut only proves cache-root containment; packs beside
+    // artifacts live outside the cache root and need the full check.
+    if (!IsPathInside(entry.metadataPath, cacheRoot) ||
+        !IsPathInside(entry.metadataPath.parent_path(), cacheRoot))
+        return std::nullopt;
 
     return IsCacheRootPhysicallyInsideProjectCachedForRead(projectRoot, cacheRoot, cacheEntry);
 }
@@ -1128,7 +958,7 @@ bool AreCacheEntryPathsContainedCachedForRead(
     const auto normalizedCacheRoot = NormalizePath(cacheRoot);
     const auto cacheKey = CacheEntryContainmentCacheKey(projectRoot, normalizedCacheRoot, entry);
     RecordThumbnailCacheTelemetry(
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateResolveEntryContainmentKey,
+        NLS::Core::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateResolveEntryContainmentKey,
         telemetryBegin,
         telemetryPath);
     std::optional<CacheEntryContainmentCacheEntry> cachedEntry;
@@ -1146,13 +976,13 @@ bool AreCacheEntryPathsContainedCachedForRead(
             currentCacheEntry.has_value() && *cachedEntry == *currentCacheEntry)
         {
             RecordThumbnailCacheTelemetry(
-                NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateResolveEntryContainmentStamp,
+                NLS::Core::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateResolveEntryContainmentStamp,
                 telemetryBegin,
                 telemetryPath);
             return cachedEntry->contained;
         }
         RecordThumbnailCacheTelemetry(
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateResolveEntryContainmentStamp,
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateResolveEntryContainmentStamp,
             telemetryBegin,
             telemetryPath);
     }
@@ -1160,7 +990,7 @@ bool AreCacheEntryPathsContainedCachedForRead(
     telemetryBegin = std::chrono::steady_clock::now();
     auto refreshedCacheEntry = BuildCacheEntryContainmentCacheEntry(projectRoot, normalizedCacheRoot, entry, false);
     RecordThumbnailCacheTelemetry(
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateResolveEntryContainmentStamp,
+        NLS::Core::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateResolveEntryContainmentStamp,
         telemetryBegin,
         telemetryPath);
 
@@ -1172,7 +1002,7 @@ bool AreCacheEntryPathsContainedCachedForRead(
         ? *fastContained
         : AreCacheEntryPathsContained(projectRoot, normalizedCacheRoot, entry);
     RecordThumbnailCacheTelemetry(
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateResolveEntryContainmentValidate,
+        NLS::Core::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateResolveEntryContainmentValidate,
         telemetryBegin,
         telemetryPath);
     if (refreshedCacheEntry.has_value())
@@ -1184,58 +1014,236 @@ bool AreCacheEntryPathsContainedCachedForRead(
     return contained;
 }
 
-std::optional<nlohmann::json> LoadMetadata(const std::filesystem::path& path)
+struct LoadedThumbnailPack
 {
-#if defined(NLS_ENABLE_TEST_HOOKS)
-    g_metadataFileLoadCountForTesting.fetch_add(1u, std::memory_order_relaxed);
-#endif
-    std::ifstream input(path, std::ios::binary);
-    if (!input)
-        return std::nullopt;
+    std::vector<AssetThumbnailPackEntry> entries;
+    std::vector<AssetThumbnailPackPresentation> presentations;
+};
 
-    auto root = nlohmann::json::parse(input, nullptr, false);
-    if (!root.is_object())
-        return std::nullopt;
-    return root;
+struct PackCacheEntry
+{
+    std::filesystem::file_time_type lastWriteTime {};
+    uintmax_t byteSize = 0u;
+    std::shared_ptr<const LoadedThumbnailPack> snapshot;
+};
+
+// Protected by MetadataCacheMutex. A slow disk read must not repopulate an
+// invalidated cache entry, even if the new pack has the same size and timestamp.
+uint64_t g_packCacheRevision = 0;
+
+NLS::Map<std::string, PackCacheEntry, NLS::Base::AllocationCategory::Engine>& PackCache()
+{
+    static NLS::Map<std::string, PackCacheEntry, NLS::Base::AllocationCategory::Engine> cache;
+    return cache;
 }
 
-std::optional<nlohmann::json> LoadMetadataCached(
-    const std::filesystem::path& path,
-    const std::filesystem::file_time_type lastWriteTime,
-    const uintmax_t byteSize,
-    const bool cacheable)
+void InvalidatePackCacheEntry(const std::filesystem::path& path)
 {
-    if (!cacheable)
-        return LoadMetadata(path);
+    std::lock_guard<std::mutex> lock(MetadataCacheMutex());
+    ++g_packCacheRevision;
+    PackCache().erase(MetadataCacheKey(path));
+}
 
-    const auto key = NormalizePath(path).generic_string();
+std::filesystem::path PackPathForRequest(const AssetThumbnailRequest& request)
+{
+    const std::string& artifactPath = !request.packArtifactPath.empty()
+        ? request.packArtifactPath
+        : request.artifactPath;
+    if (!artifactPath.empty())
+    {
+        const auto artifact = std::filesystem::path(artifactPath);
+        auto pack = artifact.is_absolute()
+            ? NormalizePath(artifact)
+            : NormalizePath(NormalizePath(request.projectRoot) / artifact);
+        pack += ".info";
+        return NormalizePath(pack);
+    }
+
+    std::string assetIdentity = request.assetId.IsValid()
+        ? request.assetId.ToString()
+        : NormalizeEditorAssetPath(request.sourceAssetPath);
+    if (assetIdentity.empty())
+        assetIdentity = "thumbnail-pack";
+    const auto assetHash = HashParts({assetIdentity});
+    const auto directory = CacheRoot(request) / "packs" / assetHash.substr(0u, 2u);
+    return NormalizePath(directory / (assetHash + ".info"));
+}
+
+std::shared_ptr<const LoadedThumbnailPack> LoadPackCached(const std::filesystem::path& path)
+{
+    std::error_code sizeError;
+    const auto byteSize = std::filesystem::file_size(path, sizeError);
+    std::error_code timeError;
+    const auto lastWriteTime = std::filesystem::last_write_time(path, timeError);
+    if (sizeError || timeError)
+        return {};
+
+    const auto key = MetadataCacheKey(path);
+    uint64_t revision;
     {
         std::lock_guard<std::mutex> lock(MetadataCacheMutex());
-        const auto found = MetadataCache().find(key);
-        if (found != MetadataCache().end() &&
+        const auto found = PackCache().find(key);
+        if (found != PackCache().end() &&
             found->second.lastWriteTime == lastWriteTime &&
             found->second.byteSize == byteSize)
         {
-            return found->second.metadata;
+            return found->second.snapshot;
         }
+        revision = g_packCacheRevision;
     }
 
-    auto metadata = LoadMetadata(path);
-    if (!metadata.has_value())
-        return std::nullopt;
-
+#if defined(NLS_ENABLE_TEST_HOOKS)
+    g_metadataFileLoadCountForTesting.fetch_add(1u, std::memory_order_relaxed);
+#endif
+    auto loaded = std::make_shared<LoadedThumbnailPack>();
+    if (!ReadAssetThumbnailPack(path, loaded->entries, loaded->presentations, false))
+        return {};
     {
         std::lock_guard<std::mutex> lock(MetadataCacheMutex());
-        auto& cache = MetadataCache();
+        if (revision != g_packCacheRevision)
+            return loaded;
+        auto& cache = PackCache();
         if (cache.size() >= 1024u)
             cache.clear();
-        cache[key] = MetadataCacheEntry {
-            lastWriteTime,
-            byteSize,
-            *metadata
-        };
+        cache[key] = PackCacheEntry{lastWriteTime, byteSize, loaded};
+    }
+    return loaded;
+}
+
+nlohmann::json PackEntryToMetadataJson(const AssetThumbnailPackEntry& entry)
+{
+    nlohmann::json metadata;
+    metadata["cacheKey"] = entry.cacheKey;
+    metadata["status"] = entry.statusToken;
+    metadata["assetId"] = entry.assetId;
+    metadata["sourceAssetPath"] = entry.sourceAssetPath;
+    metadata["subAssetKey"] = entry.subAssetKey;
+    metadata["artifactPath"] = entry.artifactPath;
+    metadata["thumbnailKind"] =
+        KindToString(static_cast<AssetThumbnailKind>(entry.thumbnailKind));
+    metadata["requestedSize"] = entry.requestedSize;
+    metadata["previewRendererVersion"] = entry.previewRendererVersion;
+    metadata["settingsFingerprint"] = entry.settingsFingerprint;
+    metadata["dependencyStamp"] = entry.dependencyStamp;
+    metadata["colorSpaceMode"] = entry.colorSpaceMode;
+    metadata["hdrMode"] = entry.hdrMode;
+    metadata["presentationKey"] = entry.presentationKey;
+    metadata["requestRevision"] = entry.requestRevision;
+    metadata["requestSessionId"] = entry.requestSessionId;
+    metadata["diagnostic"] = entry.diagnostic;
+    metadata["freshnessInputs"] = nlohmann::json::array();
+    for (const auto& [name, stamp] : entry.freshnessInputs)
+        metadata["freshnessInputs"].push_back({{"name", name}, {"stamp", stamp}});
+    if (entry.statusToken == AssetThumbnailCacheStatusStorageToken(AssetThumbnailCacheStatus::Fresh))
+    {
+        metadata["imageSize"] = entry.imageSize;
+        metadata["imageHash"] = entry.imageHash;
     }
     return metadata;
+}
+
+AssetThumbnailPackEntry PackEntryFromMetadataJson(
+    const nlohmann::json& metadata,
+    std::vector<uint8_t> blob,
+    const std::string& imagePath)
+{
+    AssetThumbnailPackEntry entry;
+    entry.cacheKey = metadata.value("cacheKey", std::string {});
+    entry.presentationKey = metadata.value("presentationKey", std::string {});
+    entry.statusToken = metadata.value("status", std::string {});
+    entry.assetId = metadata.value("assetId", std::string {});
+    entry.sourceAssetPath = metadata.value("sourceAssetPath", std::string {});
+    entry.subAssetKey = metadata.value("subAssetKey", std::string {});
+    entry.artifactPath = metadata.value("artifactPath", std::string {});
+    entry.imagePath = imagePath;
+    entry.thumbnailKind = static_cast<uint32_t>(AssetThumbnailKind::GenericPreview);
+    const auto kindToken = metadata.value("thumbnailKind", std::string {});
+    for (const auto& descriptor : kAssetThumbnailKindDescriptors)
+    {
+        if (kindToken == descriptor.label)
+        {
+            entry.thumbnailKind = static_cast<uint32_t>(descriptor.kind);
+            break;
+        }
+    }
+    entry.requestedSize = metadata.value("requestedSize", 0u);
+    entry.previewRendererVersion = metadata.value("previewRendererVersion", std::string {});
+    entry.settingsFingerprint = metadata.value("settingsFingerprint", std::string {});
+    entry.dependencyStamp = metadata.value("dependencyStamp", std::string {});
+    entry.colorSpaceMode = metadata.value("colorSpaceMode", std::string {});
+    entry.hdrMode = metadata.value("hdrMode", std::string {});
+    entry.requestRevision = metadata.value("requestRevision", uint64_t {});
+    entry.requestSessionId = metadata.value("requestSessionId", uint64_t {});
+    entry.diagnostic = metadata.value("diagnostic", std::string {});
+    entry.imageSize = metadata.value("imageSize", uint64_t {});
+    entry.imageHash = metadata.value("imageHash", std::string {});
+    if (const auto inputs = metadata.find("freshnessInputs");
+        inputs != metadata.end() && inputs->is_array())
+    {
+        for (const auto& input : *inputs)
+        {
+            if (input.is_object())
+            {
+                entry.freshnessInputs.emplace_back(
+                    input.value("name", std::string {}),
+                    input.value("stamp", std::string {}));
+            }
+        }
+    }
+    entry.blob = std::move(blob);
+    return entry;
+}
+
+struct ThumbnailPackMatch
+{
+    const AssetThumbnailPackEntry* canonical = nullptr;
+    const AssetThumbnailPackEntry* failure = nullptr;
+    bool hasImage = false;
+};
+
+ThumbnailPackMatch FindThumbnailPackEntries(const LoadedThumbnailPack& pack, const std::string& cacheKey)
+{
+    ThumbnailPackMatch match;
+    const auto failed = AssetThumbnailCacheStatusStorageToken(AssetThumbnailCacheStatus::Failed);
+    const auto fresh = AssetThumbnailCacheStatusStorageToken(AssetThumbnailCacheStatus::Fresh);
+    for (const auto& entry : pack.entries)
+    {
+        if (entry.cacheKey != cacheKey)
+            continue;
+        if (entry.statusToken == failed)
+        {
+            if (!match.failure)
+                match.failure = &entry;
+            continue;
+        }
+        if (!match.canonical)
+            match.canonical = &entry;
+        match.hasImage |= entry.statusToken == fresh && entry.imageSize > 0u;
+    }
+    return match;
+}
+
+bool IsPackPathContained(
+    const std::filesystem::path& projectRoot,
+    const std::filesystem::path& packPath)
+{
+    const auto root = NormalizePath(projectRoot);
+    return IsPathInside(packPath, root) && IsPhysicallyInside(packPath, root);
+}
+
+bool StoreThumbnailPack(
+    const std::filesystem::path& projectRoot,
+    const std::filesystem::path& cacheRoot,
+    const std::filesystem::path& packPath,
+    const std::vector<AssetThumbnailPackEntry>& entries,
+    const std::vector<AssetThumbnailPackPresentation>& presentations)
+{
+    if (!IsPackPathContained(projectRoot, packPath))
+        return false;
+    if (!WriteAssetThumbnailPack(packPath, entries, presentations))
+        return false;
+    InvalidatePackCacheEntry(packPath);
+    return true;
 }
 
 uint64_t FileSizeOrZero(const std::filesystem::path& path)
@@ -1247,77 +1255,13 @@ uint64_t FileSizeOrZero(const std::filesystem::path& path)
 
 struct DiskCachePruneEntry
 {
-    std::filesystem::path metadataPath;
+    std::filesystem::path packPath;
+    std::string cacheKey;
     std::filesystem::path imagePath;
-    std::filesystem::path failurePath;
     uint64_t byteSize = 0u;
     std::filesystem::file_time_type lastWriteTime {};
     bool protectedByPresentation = false;
 };
-
-std::filesystem::path ResolvePruneImagePath(
-    const std::filesystem::path& metadataPath,
-    const nlohmann::json& metadata)
-{
-    const auto cacheKey = metadata.value("cacheKey", std::string {});
-    if (!cacheKey.empty())
-        return NormalizePath(metadataPath.parent_path() / (cacheKey + ".png"));
-
-    auto imagePath = metadataPath;
-    imagePath.replace_extension(".png");
-    return NormalizePath(imagePath);
-}
-
-std::optional<DiskCachePruneEntry> BuildPruneEntry(
-    const std::filesystem::path& projectRoot,
-    const std::filesystem::path& metadataPath)
-{
-    if (!IsCacheCandidateContained(projectRoot, metadataPath))
-        return std::nullopt;
-
-    const auto metadata = LoadMetadata(metadataPath);
-    if (!metadata.has_value())
-        return std::nullopt;
-
-    const auto imagePath = ResolvePruneImagePath(metadataPath, *metadata);
-    if (!IsCacheCandidateContained(projectRoot, imagePath))
-        return std::nullopt;
-
-    std::error_code error;
-    DiskCachePruneEntry entry;
-    entry.metadataPath = NormalizePath(metadataPath);
-    entry.imagePath = imagePath;
-    entry.failurePath = entry.metadataPath.extension() == ".failure"
-        ? entry.metadataPath
-        : NormalizePath(std::filesystem::path(entry.metadataPath.generic_string() + ".failure"));
-    if (!IsCacheCandidateContained(projectRoot, entry.failurePath))
-        return std::nullopt;
-    entry.byteSize = FileSizeOrZero(entry.metadataPath) +
-        FileSizeOrZero(entry.imagePath) +
-        (entry.failurePath == entry.metadataPath ? 0u : FileSizeOrZero(entry.failurePath));
-    entry.lastWriteTime = std::filesystem::last_write_time(entry.metadataPath, error);
-    if (error)
-        entry.lastWriteTime = std::filesystem::file_time_type::min();
-    return entry;
-}
-
-void RemovePruneEntryFiles(
-    const std::filesystem::path& projectRoot,
-    const DiskCachePruneEntry& entry)
-{
-    std::error_code error;
-    if (IsCacheCandidateContained(projectRoot, entry.imagePath))
-        std::filesystem::remove(entry.imagePath, error);
-    error.clear();
-    if (IsCacheCandidateContained(projectRoot, entry.metadataPath))
-        std::filesystem::remove(entry.metadataPath, error);
-    error.clear();
-    if (entry.failurePath != entry.metadataPath &&
-        IsCacheCandidateContained(projectRoot, entry.failurePath))
-    {
-        std::filesystem::remove(entry.failurePath, error);
-    }
-}
 
 bool ReadFilePrefix(const std::filesystem::path& path, std::vector<uint8_t>& bytes, const size_t size)
 {
@@ -1406,32 +1350,17 @@ std::optional<std::string> HashFileForStorage(const std::filesystem::path& path)
     return stream.str();
 }
 
-bool CachedImageMatchesMetadata(
-    const std::filesystem::path& imagePath,
-    const nlohmann::json& metadata,
-    const AssetThumbnailCacheIntegrityMode integrityMode)
+std::string HashBytesForStorage(const std::vector<uint8_t>& bytes)
 {
-    if (!metadata.contains("imageSize") || !metadata.contains("imageHash"))
-        return false;
-
-    std::error_code error;
-    const auto actualSize = std::filesystem::file_size(imagePath, error);
-    if (error)
-        return false;
-
-    const auto expectedSize = metadata.value("imageSize", std::uintmax_t {});
-    if (actualSize != expectedSize)
-        return false;
-
-    if (integrityMode == AssetThumbnailCacheIntegrityMode::Fast)
-        return true;
-
-    const auto expectedHash = metadata.value("imageHash", std::string {});
-    if (expectedHash.empty())
-        return false;
-
-    const auto actualHash = HashFileForStorage(imagePath);
-    return actualHash.has_value() && *actualHash == expectedHash;
+    uint64_t hash = kFnvOffset;
+    for (const auto byte : bytes)
+    {
+        hash ^= byte;
+        hash *= kFnvPrime;
+    }
+    std::ostringstream stream;
+    stream << std::hex << std::setw(16) << std::setfill('0') << hash;
+    return stream.str();
 }
 
 bool CachedImageMetadataHasIdentity(const nlohmann::json& metadata)
@@ -1462,7 +1391,7 @@ std::string FileStampForFreshness(const std::filesystem::path& path)
 std::string ArtifactRecordStamp(const std::string& artifactPath)
 {
     const auto portable =
-        NLS::Core::Assets::TryMakePortableContentArtifactPath(artifactPath);
+        NLS::Core::TryMakePortableContentArtifactPath(artifactPath);
     return portable.empty()
         ? NormalizeEditorAssetPath(artifactPath)
         : NormalizeEditorAssetPath(portable);
@@ -1482,7 +1411,7 @@ std::optional<std::filesystem::path> ResolveMetadataArtifactPath(
     const auto portablePath = storedPath.is_absolute()
         ? NormalizePath(storedPath.lexically_relative(normalizedProjectRoot))
         : storedPath;
-    if (!NLS::Core::Assets::IsContentStorageArtifactPath(portablePath.generic_string()))
+    if (!NLS::Core::IsContentStorageArtifactPath(portablePath.generic_string()))
         return std::nullopt;
     auto candidate = storedPath;
     if (candidate.is_relative())
@@ -1517,19 +1446,17 @@ std::optional<std::string> CurrentMetadataFreshnessStamp(
     if (name == "artifact-record")
     {
         const auto sourceAssetPath = metadata.value("sourceAssetPath", request.sourceAssetPath);
-        std::optional<NLS::Core::Assets::ArtifactManifest> manifest;
-        if (request.assetDatabaseSnapshot != nullptr && !sourceAssetPath.empty())
+        const auto* manifest = request.assetDatabaseSnapshot && !sourceAssetPath.empty()
+            ? AssetDatabase::FindPublishedManifest(*request.assetDatabaseSnapshot, sourceAssetPath, request.assetId)
+            : nullptr;
+        std::optional<NLS::Core::ArtifactManifest> diskManifest;
+        if (!manifest)
         {
-            manifest = request.assetDatabaseSnapshot->GetArtifactManifestForAssetPath(
-                sourceAssetPath);
+            diskManifest = NLS::Core::ReadProjectArtifactManifest(request.projectRoot, request.assetId);
+            if (diskManifest)
+                manifest = &*diskManifest;
         }
-        if (!manifest.has_value())
-        {
-            manifest = LoadArtifactManifestFromProjectArtifactDB(
-                request.projectRoot,
-                request.assetId);
-        }
-        if (!manifest.has_value())
+        if (!manifest)
         {
             // Do not hide a verified content-addressed thumbnail merely because
             // the shared database is between commits or temporarily unreadable.
@@ -1577,7 +1504,7 @@ std::optional<std::string> CurrentMetadataFreshnessStamp(
         const auto projectRoot = NormalizePath(request.projectRoot);
         if (!IsPathInside(sourcePath, projectRoot) || !IsPhysicallyInside(sourcePath, projectRoot))
             return std::nullopt;
-        const auto metaPath = NLS::Core::Assets::GetAssetMetaPath(sourcePath);
+        const auto metaPath = NLS::Core::GetAssetMetaPath(sourcePath);
         if (!IsPathInside(metaPath, projectRoot) || !IsPhysicallyInside(metaPath, projectRoot))
             return std::nullopt;
         return FileStampForFreshness(metaPath);
@@ -1628,6 +1555,223 @@ bool MetadataFreshnessInputsAreCurrent(
     return true;
 }
 
+bool HasValidPngHeaderBytes(const uint8_t* data, const size_t size, const uint32_t requestedSize)
+{
+    if (data == nullptr || size < 33u)
+        return false;
+    constexpr std::array<uint8_t, 8u> kPngSignature {
+        0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au
+    };
+    if (!std::equal(kPngSignature.begin(), kPngSignature.end(), data))
+        return false;
+    if (ReadBigEndianUInt32(data + 8u) != 13u)
+        return false;
+    if (data[12] != 'I' || data[13] != 'H' || data[14] != 'D' || data[15] != 'R')
+        return false;
+    const auto width = ReadBigEndianUInt32(data + 16u);
+    const auto height = ReadBigEndianUInt32(data + 20u);
+    if (width == 0u || height == 0u)
+        return false;
+    if (requestedSize > 0u && (width > requestedSize || height > requestedSize))
+        return false;
+    return true;
+}
+
+std::optional<AssetThumbnailPresentationIndexEntry> BuildPackPresentationEntry(
+    const AssetThumbnailRequest& request,
+    const std::filesystem::path& packPath,
+    const AssetThumbnailPackEntry& packEntry,
+    const std::string& presentationKey)
+{
+    if (packEntry.cacheKey.empty() || packEntry.imagePath.empty() ||
+        packEntry.presentationKey != presentationKey ||
+        packEntry.statusToken !=
+            AssetThumbnailCacheStatusStorageToken(AssetThumbnailCacheStatus::Fresh) ||
+        packEntry.requestedSize == 0u)
+        return std::nullopt;
+
+    const auto metadata = PackEntryToMetadataJson(packEntry);
+    if (!CachedImageMetadataHasIdentity(metadata))
+        return std::nullopt;
+
+    const auto imagePath = NormalizePath(std::filesystem::path(packEntry.imagePath));
+    if (!IsPackPathContained(request.projectRoot, imagePath))
+        return std::nullopt;
+
+    std::vector<uint8_t> image;
+    const bool found = ReadAssetThumbnailPackEntryBlob(packPath, packEntry.cacheKey, image);
+    if (!found || image.size() != packEntry.imageSize || !HasValidPngHeaderBytes(image.data(), image.size(), packEntry.requestedSize))
+        return std::nullopt;
+
+    AssetThumbnailPresentationIndexEntry result;
+    result.cacheKey = packEntry.cacheKey;
+    result.imagePath = imagePath;
+    result.metadataPath = packPath;
+    result.requestRevision = packEntry.requestRevision;
+    result.requestSessionId = packEntry.requestSessionId;
+
+    bool freshnessCanBeValidated = true;
+    if (const auto inputs = metadata.find("freshnessInputs");
+        inputs != metadata.end() && inputs->is_array())
+    {
+        for (const auto& input : *inputs)
+        {
+            if (!input.is_object())
+                continue;
+            const auto name = input.value("name", std::string {});
+            const bool verifiable =
+                name == "artifact-file" ||
+                name == "artifact-record" ||
+                name == "artifact-db" ||
+                name == "artifact-manifest" ||
+                name == "source-meta" ||
+                name == "source-file";
+            if (verifiable)
+            {
+                result.hasVerifiableFreshnessInputs = true;
+            }
+            else
+            {
+                freshnessCanBeValidated = false;
+            }
+        }
+    }
+    AssetThumbnailRequest freshnessRequest;
+    freshnessRequest.projectRoot = request.projectRoot;
+    result.verifiableFreshnessCurrent = MetadataFreshnessInputsAreCurrent(
+        freshnessRequest,
+        metadata,
+        &result.freshnessDiagnostic);
+    result.freshnessCurrent = freshnessCanBeValidated &&
+        result.verifiableFreshnessCurrent;
+    return result;
+}
+
+struct PresentationReadResult
+{
+    std::optional<AssetThumbnailPresentationIndex> index;
+    bool fromPack = false;
+    bool hadInvalidEntries = false;
+};
+
+PresentationReadResult ReadPresentationIndexForRequest(const AssetThumbnailRequest& request)
+{
+    PresentationReadResult result;
+    const auto presentationKey = BuildAssetThumbnailPresentationKey(request);
+    const auto packPath = PackPathForRequest(request);
+    if (const auto loaded = LoadPackCached(packPath))
+    {
+        for (const auto& record : loaded->presentations)
+        {
+            if (record.presentationKey != presentationKey)
+                continue;
+            result.fromPack = true;
+            AssetThumbnailPresentationIndex index;
+            index.presentationKey = presentationKey;
+            index.committedRevision = record.committedRevision;
+            index.committedSessionId = record.committedSessionId;
+            const auto buildGen = [&](const std::string& cacheKey)
+                -> std::optional<AssetThumbnailPresentationIndexEntry>
+            {
+                if (cacheKey.empty())
+                    return std::nullopt;
+                for (const auto& packEntry : loaded->entries)
+                {
+                    if (packEntry.cacheKey == cacheKey)
+                    {
+                        return BuildPackPresentationEntry(
+                            request, packPath, packEntry, presentationKey);
+                    }
+                }
+                return std::nullopt;
+            };
+            if (!record.currentCacheKey.empty())
+            {
+                index.current = buildGen(record.currentCacheKey);
+                if (!index.current.has_value())
+                    result.hadInvalidEntries = true;
+            }
+            if (!record.previousCacheKey.empty())
+            {
+                index.previous = buildGen(record.previousCacheKey);
+                if (!index.previous.has_value())
+                    result.hadInvalidEntries = true;
+            }
+            result.index = std::move(index);
+            return result;
+        }
+    }
+
+    return result;
+}
+
+struct PresentationRotationResult
+{
+    std::optional<std::string> droppedCacheKey;
+};
+
+PresentationRotationResult ApplyPackPresentationRotation(
+    std::vector<AssetThumbnailPackPresentation>& presentations,
+    const std::string& presentationKey,
+    const std::string& cacheKey,
+    const uint64_t revision,
+    const uint64_t sessionId)
+{
+    PresentationRotationResult result;
+    for (auto& record : presentations)
+    {
+        if (record.presentationKey != presentationKey)
+            continue;
+        const std::string oldPrevious = record.previousCacheKey;
+        if (record.currentCacheKey != cacheKey)
+        {
+            if (!record.currentCacheKey.empty())
+                record.previousCacheKey = record.currentCacheKey;
+            record.currentCacheKey = cacheKey;
+        }
+        record.committedRevision = revision;
+        record.committedSessionId = sessionId;
+        if (!oldPrevious.empty() &&
+            oldPrevious != record.currentCacheKey &&
+            oldPrevious != record.previousCacheKey)
+        {
+            result.droppedCacheKey = oldPrevious;
+        }
+        return result;
+    }
+    presentations.push_back(AssetThumbnailPackPresentation {
+        presentationKey, cacheKey, "", revision, sessionId});
+    return result;
+}
+
+std::string RemovePackEntriesForCacheKey(
+    std::vector<AssetThumbnailPackEntry>& entries,
+    const std::string& cacheKey)
+{
+    std::string removedImagePath;
+    std::erase_if(entries, [&](const AssetThumbnailPackEntry& entry) {
+        if (entry.cacheKey != cacheKey)
+            return false;
+        if (removedImagePath.empty())
+            removedImagePath = entry.imagePath;
+        return true;
+    });
+    return removedImagePath;
+}
+
+void RemoveThumbnailEntryFiles(
+    const std::filesystem::path& projectRoot,
+    const std::filesystem::path& cacheRoot,
+    const std::filesystem::path& imagePath)
+{
+    (void)cacheRoot;
+    if (imagePath.empty() || !IsPackPathContained(projectRoot, imagePath))
+        return;
+    std::error_code error;
+    (void)NLS::Core::GetFileSystem().Delete(imagePath.string(), /*recurse=*/false);
+    InvalidatePackCacheEntry(imagePath);
+}
+
 bool WriteAssetThumbnailCacheFileForEntry(
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& cacheRoot,
@@ -1638,11 +1782,8 @@ bool WriteAssetThumbnailCacheFileForEntry(
     const bool acquireMaintenanceLock = true)
 {
     const auto normalizedPath = NormalizePath(path);
-    const auto failureMetadataPath = FailureMetadataPath(entry);
-    const bool isFailureMetadataPath = normalizedPath == failureMetadataPath;
     if (normalizedPath != entry.imagePath &&
-        normalizedPath != entry.metadataPath &&
-        normalizedPath != failureMetadataPath)
+        normalizedPath != entry.metadataPath)
     {
         return false;
     }
@@ -1659,73 +1800,54 @@ bool WriteAssetThumbnailCacheFileForEntry(
         writeLock.lock();
 
     std::error_code error;
-    std::filesystem::create_directories(normalizedPath.parent_path(), error);
-    if (error)
+    // Fail-fast preserved: the error_code branch became a direct branch on the facade's result. The empty guard
+    // matters because `create_directories("")` is a silent success while `CreatePath("")` refuses.
+    std::string directoryDiagnostics;
+    if (!normalizedPath.parent_path().empty() &&
+        !NLS::Core::GetFileSystem().CreatePath(normalizedPath.parent_path().string(),
+            &directoryDiagnostics))
         return false;
 
     if (!AreCacheEntryPathsContained(projectRoot, cacheRoot, entry) ||
-        !IsCacheCandidateContained(projectRoot, cacheRoot, normalizedPath.parent_path()))
+        !IsPackPathContained(projectRoot, normalizedPath.parent_path()))
     {
         return false;
     }
-    if (!isFailureMetadataPath)
+    if (!IsPackPathContained(projectRoot, normalizedPath))
     {
-        if (!IsCacheCandidateContained(projectRoot, cacheRoot, normalizedPath))
-            return false;
-    }
-    else
-    {
-        std::error_code existingError;
-        const bool existing = std::filesystem::exists(normalizedPath, existingError);
-        if (existingError ||
-            (existing && !IsCacheCandidateContained(projectRoot, cacheRoot, normalizedPath)))
-        {
-            return false;
-        }
+        return false;
     }
 
-    static std::atomic<uint64_t> tempCounter {0u};
-    const auto suffix =
-        std::to_string(
-            static_cast<unsigned long long>(
-                std::chrono::steady_clock::now().time_since_epoch().count())) +
-        "." +
-        std::to_string(std::hash<std::thread::id> {}(std::this_thread::get_id())) +
-        "." +
-        std::to_string(tempCounter.fetch_add(1u, std::memory_order_relaxed));
-    const auto tempPath = NormalizePath(
-        normalizedPath.parent_path() /
-        ("." + normalizedPath.filename().generic_string() + "." + entry.cacheKey + "." + suffix + ".tmp"));
-    if (!IsCacheCandidateContained(projectRoot, cacheRoot, tempPath))
+    const auto tempPath = MakeThumbnailTemporaryPath(normalizedPath);
+    if (!IsPackPathContained(projectRoot, tempPath))
         return false;
 
     if (!WriteNewFileExclusive(tempPath, bytes))
-    {
-        std::filesystem::remove(tempPath, error);
         return false;
-    }
 
-    if (!IsCacheCandidateContained(projectRoot, cacheRoot, tempPath))
+    if (!IsPackPathContained(projectRoot, tempPath))
     {
-        std::filesystem::remove(tempPath, error);
+        (void)NLS::Core::GetFileSystem().Delete(tempPath.string(), /*recurse=*/false);
         return false;
     }
 
     if (!ReplaceFileWithTemp(tempPath, normalizedPath))
     {
-        std::filesystem::remove(tempPath, error);
+        (void)NLS::Core::GetFileSystem().Delete(tempPath.string(), /*recurse=*/false);
         return false;
     }
 
-    error.clear();
-    const bool wroteRegularFile = std::filesystem::is_regular_file(normalizedPath, error);
-    if (error || !wroteRegularFile || !IsCacheCandidateContained(projectRoot, cacheRoot, normalizedPath))
+    // `error || !wroteRegularFile` collapses into one question: "the path is not a usable regular file, or the
+    // query could not answer". `.value` is false in both.
+    const NLS::Core::StatusResult wroteRegularFile =
+        NLS::Core::FilesystemQuery::IsRegularFile(normalizedPath);
+    if (!wroteRegularFile.value || !IsPackPathContained(projectRoot, normalizedPath))
     {
-        std::filesystem::remove(normalizedPath, error);
+        (void)NLS::Core::GetFileSystem().Delete(normalizedPath.string(), /*recurse=*/false);
         return false;
     }
-    if (normalizedPath == entry.metadataPath || normalizedPath == failureMetadataPath)
-        InvalidateMetadataCacheEntry(normalizedPath);
+    if (normalizedPath == entry.metadataPath)
+        InvalidatePackCacheEntry(normalizedPath);
     return true;
 }
 
@@ -1733,61 +1855,66 @@ bool RemoveFailureMetadataForEntry(
     const AssetThumbnailRequest& request,
     const AssetThumbnailCacheEntry& entry)
 {
-    const auto path = FailureMetadataPath(entry);
-    if (!IsPathInside(path, CacheRoot(request)))
-        return false;
-
     auto& writeMutex = CacheWriteMutexForKey(entry.cacheKey);
     std::lock_guard<std::mutex> writeLock(writeMutex);
-    std::error_code error;
-    std::filesystem::remove(path, error);
-    if (error)
-        return false;
-    InvalidateMetadataCacheEntry(path);
-    return true;
+
+    std::vector<AssetThumbnailPackEntry> packEntries;
+    std::vector<AssetThumbnailPackPresentation> packPresentations;
+    if (!ReadAssetThumbnailPack(entry.metadataPath, packEntries, packPresentations, true))
+        return true;
+    const auto failedToken =
+        AssetThumbnailCacheStatusStorageToken(AssetThumbnailCacheStatus::Failed);
+    const size_t before = packEntries.size();
+    std::erase_if(packEntries, [&](const AssetThumbnailPackEntry& packEntry) {
+        return packEntry.cacheKey == entry.cacheKey &&
+            packEntry.statusToken == failedToken;
+    });
+    if (packEntries.size() == before)
+        return true;
+    return StoreThumbnailPack(
+        request.projectRoot,
+        CacheRoot(request),
+        entry.metadataPath,
+        packEntries,
+        packPresentations);
 }
 
 bool WriteAssetThumbnailCacheMetadataForEntry(
     const AssetThumbnailRequest& metadataRequest,
     const AssetThumbnailCacheEntry& entry,
     const AssetThumbnailCacheStatus status,
-    const std::string& diagnostic)
+    const std::string& diagnostic,
+    const std::vector<uint8_t>* freshBlob = nullptr)
 {
     // Metadata is the second half of the canonical commit. Serialize the
-    // complete metadata -> presentation-index transaction so an older retry
-    // cannot overwrite metadata after a newer revision has committed.
+    // complete pack transaction so an older retry cannot overwrite metadata
+    // after a newer revision has committed.
     std::unique_lock<std::shared_mutex> maintenanceLock(CacheMaintenanceMutex());
     if (!AreCacheEntryPathsContained(
             metadataRequest.projectRoot,
             CacheRoot(metadataRequest),
             entry))
+    {
         return false;
+    }
 
+    const auto presentationKey = BuildAssetThumbnailPresentationKey(metadataRequest);
     if (status == AssetThumbnailCacheStatus::Fresh)
     {
-        const auto presentationKey = BuildAssetThumbnailPresentationKey(metadataRequest);
-        const auto presentationPath = PresentationIndexPath(metadataRequest, presentationKey);
-        if (!IsCacheCandidateContained(
-                metadataRequest.projectRoot,
-                CacheRoot(metadataRequest),
-                presentationPath))
+        if (!IsPackPathContained(metadataRequest.projectRoot, entry.metadataPath))
         {
             return false;
         }
-        if (const auto existing = ReadPresentationIndexAtPath(
-                metadataRequest.projectRoot,
-                CacheRoot(metadataRequest),
-                presentationPath,
-                presentationKey);
-            existing.has_value())
+        if (const auto existing = ReadPresentationIndexForRequest(metadataRequest);
+            existing.index.has_value())
         {
             const bool sameRequestSession =
-                existing->committedSessionId == metadataRequest.requestSessionId;
+                existing.index->committedSessionId == metadataRequest.requestSessionId;
             if (sameRequestSession &&
-                (existing->committedRevision > metadataRequest.requestRevision ||
-                (existing->committedRevision == metadataRequest.requestRevision &&
-                    existing->current.has_value() &&
-                    existing->current->cacheKey != entry.cacheKey)))
+                (existing.index->committedRevision > metadataRequest.requestRevision ||
+                (existing.index->committedRevision == metadataRequest.requestRevision &&
+                    existing.index->current.has_value() &&
+                    existing.index->current->cacheKey != entry.cacheKey)))
             {
                 return false;
             }
@@ -1817,57 +1944,101 @@ bool WriteAssetThumbnailCacheMetadataForEntry(
         {"dependencyStamp", metadataRequest.dependencyStamp},
         {"colorSpaceMode", metadataRequest.colorSpaceMode},
         {"hdrMode", metadataRequest.hdrMode},
-        {"presentationKey", BuildAssetThumbnailPresentationKey(metadataRequest)},
+        {"presentationKey", presentationKey},
         {"requestRevision", metadataRequest.requestRevision},
         {"requestSessionId", metadataRequest.requestSessionId},
         {"freshnessInputs", freshness},
         {"diagnostic", diagnostic}
     };
 
+    std::vector<uint8_t> blob;
+    bool blobFromStagingFile = false;
     if (status == AssetThumbnailCacheStatus::Fresh)
     {
-        if (!HasValidPngCacheHeader(entry.imagePath, metadataRequest.requestedSize))
+        if (freshBlob != nullptr)
+        {
+            blob = *freshBlob;
+        }
+        else
+        {
+            std::ifstream imageInput(entry.imagePath, std::ios::binary);
+            if (!imageInput)
+            {
+                return false;
+            }
+            blob.assign(
+                std::istreambuf_iterator<char>(imageInput),
+                std::istreambuf_iterator<char>());
+            blobFromStagingFile = true;
+        }
+        if (blob.empty() ||
+            !HasValidPngHeaderBytes(blob.data(), blob.size(), metadataRequest.requestedSize))
+        {
             return false;
+        }
 
-        std::error_code error;
-        const auto imageSize = std::filesystem::file_size(entry.imagePath, error);
-        const auto imageHash = error ? std::optional<std::string> {} : HashFileForStorage(entry.imagePath);
-        if (error || !imageHash.has_value())
-            return false;
-
-        metadata["imageSize"] = imageSize;
-        metadata["imageHash"] = *imageHash;
+        metadata["imageSize"] = static_cast<uint64_t>(blob.size());
+        metadata["imageHash"] = HashBytesForStorage(blob);
     }
 
-    const auto text = metadata.dump(2);
-    const auto metadataPath = status == AssetThumbnailCacheStatus::Failed
-        ? FailureMetadataPath(entry)
-        : entry.metadataPath;
-    const bool wroteMetadata = WriteAssetThumbnailCacheFileForEntry(
-        metadataRequest.projectRoot,
-        CacheRoot(metadataRequest),
-        entry,
-        metadataPath,
-        std::vector<uint8_t>(text.begin(), text.end()),
-        true,
-        false);
-    if (!wroteMetadata)
-        return wroteMetadata;
-
-    if (status == AssetThumbnailCacheStatus::Failed)
-        return true;
-
-    if (status != AssetThumbnailCacheStatus::Fresh)
-        return true;
-
-    if (!RemoveFailureMetadataForEntry(metadataRequest, entry))
+    LoadedThumbnailPack pack;
+    if (!ReadAssetThumbnailPackForUpdate(entry.metadataPath, pack.entries, pack.presentations))
         return false;
 
-    return CommitAssetThumbnailPresentationLocked(
-        metadataRequest,
-        entry,
-        metadataRequest.requestRevision);
+    const bool isFailure = status == AssetThumbnailCacheStatus::Failed;
+    const auto failedToken =
+        AssetThumbnailCacheStatusStorageToken(AssetThumbnailCacheStatus::Failed);
+    std::erase_if(pack.entries, [&](const AssetThumbnailPackEntry& packEntry) {
+        if (packEntry.cacheKey != entry.cacheKey)
+            return false;
+        return isFailure ? packEntry.statusToken == failedToken : true;
+    });
+    pack.entries.push_back(PackEntryFromMetadataJson(
+        metadata,
+        isFailure ? std::vector<uint8_t> {} : blob,
+        entry.imagePath.generic_string()));
+
+    std::optional<std::string> droppedCacheKey;
+    std::string droppedImagePath;
+    if (status == AssetThumbnailCacheStatus::Fresh)
+    {
+        const auto rotation = ApplyPackPresentationRotation(
+            pack.presentations,
+            presentationKey,
+            entry.cacheKey,
+            metadataRequest.requestRevision,
+            metadataRequest.requestSessionId);
+        droppedCacheKey = rotation.droppedCacheKey;
+        if (droppedCacheKey.has_value())
+            droppedImagePath = RemovePackEntriesForCacheKey(pack.entries, *droppedCacheKey);
+    }
+
+    if (!StoreThumbnailPack(
+            metadataRequest.projectRoot,
+            CacheRoot(metadataRequest),
+            entry.metadataPath,
+            pack.entries,
+            pack.presentations))
+    {
+        return false;
+    }
+
+    if (blobFromStagingFile)
+    {
+        std::error_code removeError;
+        std::filesystem::remove(entry.imagePath, removeError);
+    }
+
+    if (droppedCacheKey.has_value() && !droppedImagePath.empty())
+    {
+        RemoveThumbnailEntryFiles(
+            metadataRequest.projectRoot,
+            CacheRoot(metadataRequest),
+            std::filesystem::path(droppedImagePath));
+    }
+    return true;
 }
+
 }
 
 bool ClearAssetThumbnailCacheFailureMetadata(
@@ -1911,7 +2082,8 @@ void ResetAssetThumbnailCacheMetadataFileLoadCountForTesting()
 {
     g_metadataFileLoadCountForTesting.store(0u, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(MetadataCacheMutex());
-    MetadataCache().clear();
+    ++g_packCacheRevision;
+    PackCache().clear();
 }
 
 size_t GetAssetThumbnailCacheMetadataFileLoadCountForTesting()
@@ -1922,7 +2094,7 @@ size_t GetAssetThumbnailCacheMetadataFileLoadCountForTesting()
 size_t GetAssetThumbnailCacheMetadataCacheEntryCountForTesting()
 {
     std::lock_guard<std::mutex> lock(MetadataCacheMutex());
-    return MetadataCache().size();
+    return PackCache().size();
 }
 
 void ResetAssetThumbnailCacheEvaluationCountForTesting()
@@ -1970,59 +2142,44 @@ std::optional<AssetThumbnailPresentationIndex> ReadAssetThumbnailPresentationInd
         return std::nullopt;
 
     const auto presentationKey = BuildAssetThumbnailPresentationKey(request);
-    const auto path = PresentationIndexPath(request, presentationKey);
-    bool hadInvalidEntries = false;
-    auto result = ReadPresentationIndexAtPath(
-        request.projectRoot,
-        CacheRoot(request),
-        path,
-        presentationKey,
-        &hadInvalidEntries);
-    if (!result.has_value() || !hadInvalidEntries)
-        return result;
+    auto read = ReadPresentationIndexForRequest(request);
+    if (!read.index.has_value() || !read.hadInvalidEntries)
+        return read.index;
 
     // A cache cleaner or an interrupted old build may leave the raw index
     // pointing at a missing generation. Repair the index on read so future
     // processes cannot repeatedly rediscover a dangling current/previous.
     std::unique_lock<std::shared_mutex> maintenanceLock(CacheMaintenanceMutex());
-    bool repairStillRequired = false;
-    result = ReadPresentationIndexAtPath(
-        request.projectRoot,
-        CacheRoot(request),
-        path,
-        presentationKey,
-        &repairStillRequired);
-    if (!result.has_value() || !repairStillRequired)
-        return result;
+    read = ReadPresentationIndexForRequest(request);
+    if (!read.index.has_value() || !read.hadInvalidEntries)
+        return read.index;
 
-    nlohmann::json value {
-        {"version", 1u},
-        {"presentationKey", result->presentationKey},
-        {"committedRevision", result->committedRevision},
-        {"committedSessionId", result->committedSessionId},
-        {"assetId", request.assetId.ToString()},
-        {"sourceAssetPath", NormalizeEditorAssetPath(request.sourceAssetPath)},
-        {"subAssetKey", request.subAssetKey}
-    };
-    if (result->current.has_value())
-        value["current"] = SerializePresentationIndexEntry(*result->current);
-    if (result->previous.has_value())
-        value["previous"] = SerializePresentationIndexEntry(*result->previous);
+    if (read.fromPack)
+    {
+        LoadedThumbnailPack pack;
+        if (ReadAssetThumbnailPack(
+                PackPathForRequest(request), pack.entries, pack.presentations, true))
+        {
+            for (auto& record : pack.presentations)
+            {
+                if (record.presentationKey != presentationKey)
+                    continue;
+                record.currentCacheKey =
+                    read.index->current.has_value() ? read.index->current->cacheKey : "";
+                record.previousCacheKey =
+                    read.index->previous.has_value() ? read.index->previous->cacheKey : "";
+            }
+            (void)StoreThumbnailPack(
+                request.projectRoot,
+                CacheRoot(request),
+                PackPathForRequest(request),
+                pack.entries,
+                pack.presentations);
+        }
+        return read.index;
+    }
 
-    AssetThumbnailCacheEntry indexFileEntry;
-    indexFileEntry.cacheKey = presentationKey;
-    indexFileEntry.imagePath = path;
-    indexFileEntry.metadataPath = path;
-    const auto text = value.dump(2);
-    (void)WriteAssetThumbnailCacheFileForEntry(
-        request.projectRoot,
-        CacheRoot(request),
-        indexFileEntry,
-        path,
-        std::vector<uint8_t>(text.begin(), text.end()),
-        true,
-        false);
-    return result;
+    return read.index;
 }
 
 bool CommitAssetThumbnailPresentationLocked(
@@ -2037,14 +2194,14 @@ bool CommitAssetThumbnailPresentationLocked(
     }
 
     const auto presentationKey = BuildAssetThumbnailPresentationKey(request);
-    const auto path = PresentationIndexPath(request, presentationKey);
-    if (!IsCacheCandidateContained(request.projectRoot, CacheRoot(request), path) ||
+    const auto packPath = PackPathForRequest(request);
+    if (!IsPackPathContained(request.projectRoot, packPath) ||
         !AreCacheEntryPathsContained(request.projectRoot, CacheRoot(request), canonicalEntry))
     {
         return false;
     }
 
-    // Keep the revision check and the index replacement under the same
+    // Keep the revision check and the pack replacement under the same
     // per-presentation lock. Without this, two background writers can both
     // observe the same committed revision and the older result can win the
     // final replace despite the CAS check below.
@@ -2055,126 +2212,69 @@ bool CommitAssetThumbnailPresentationLocked(
     if (&candidateWriteMutex != &presentationWriteMutex)
         candidateWriteLock.lock();
 
-    // The image and metadata are written before this function is called. Keep
-    // the candidate lock through the validation and index replacement so an
-    // obsolete worker cannot delete either file between those operations.
-    AssetThumbnailPresentationIndexEntry candidatePresentationEntry;
-    candidatePresentationEntry.cacheKey = canonicalEntry.cacheKey;
-    candidatePresentationEntry.imagePath = canonicalEntry.imagePath;
-    candidatePresentationEntry.metadataPath = canonicalEntry.metadataPath;
-    candidatePresentationEntry.requestRevision = requestRevision;
-    candidatePresentationEntry.requestSessionId = request.requestSessionId;
-    if (!IsCanonicalPresentationEntryValid(
-            candidatePresentationEntry,
-            CacheRoot(request),
-            presentationKey))
-    {
-        return false;
-    }
+    LoadedThumbnailPack pack;
+    (void)ReadAssetThumbnailPack(packPath, pack.entries, pack.presentations, true);
 
-    AssetThumbnailPresentationIndex index;
-    std::optional<AssetThumbnailPresentationIndex> existingIndex;
-    if (const auto existing = ReadPresentationIndexAtPath(
-            request.projectRoot,
-            CacheRoot(request),
-            path,
-            presentationKey);
-        existing.has_value())
+    const auto freshToken =
+        AssetThumbnailCacheStatusStorageToken(AssetThumbnailCacheStatus::Fresh);
+    size_t candidateIndex = pack.entries.size();
+    for (size_t index = 0u; index < pack.entries.size(); ++index)
     {
-        index = *existing;
-        existingIndex = *existing;
+        const auto& packEntry = pack.entries[index];
+        if (packEntry.cacheKey == canonicalEntry.cacheKey &&
+            packEntry.statusToken == freshToken &&
+            packEntry.presentationKey == presentationKey)
+        {
+            candidateIndex = index;
+            break;
+        }
+    }
+    const bool candidateValid = candidateIndex < pack.entries.size() &&
+        BuildPackPresentationEntry(
+            request, packPath, pack.entries[candidateIndex], presentationKey).has_value();
+    if (!candidateValid)
+        return false;
+
+    if (const auto existing = ReadPresentationIndexForRequest(request);
+        existing.index.has_value())
+    {
         const bool sameRequestSession =
-            index.committedSessionId == request.requestSessionId;
+            existing.index->committedSessionId == request.requestSessionId;
         if (sameRequestSession &&
-            (index.committedRevision > requestRevision ||
-            (index.committedRevision == requestRevision &&
-                index.current.has_value() &&
-                index.current->cacheKey != canonicalEntry.cacheKey)))
+            (existing.index->committedRevision > requestRevision ||
+            (existing.index->committedRevision == requestRevision &&
+                existing.index->current.has_value() &&
+                existing.index->current->cacheKey != canonicalEntry.cacheKey)))
         {
             return false;
         }
     }
-    index.presentationKey = presentationKey;
-    index.committedRevision = requestRevision;
-    index.committedSessionId = request.requestSessionId;
 
-    AssetThumbnailPresentationIndexEntry current;
-    current.cacheKey = canonicalEntry.cacheKey;
-    current.imagePath = canonicalEntry.imagePath;
-    current.metadataPath = canonicalEntry.metadataPath;
-    current.requestRevision = requestRevision;
-    current.requestSessionId = request.requestSessionId;
-    if (!index.current.has_value() || index.current->cacheKey != current.cacheKey)
+    const auto rotation = ApplyPackPresentationRotation(
+        pack.presentations,
+        presentationKey,
+        canonicalEntry.cacheKey,
+        requestRevision,
+        request.requestSessionId);
+    std::string droppedImagePath;
+    if (rotation.droppedCacheKey.has_value())
+        droppedImagePath = RemovePackEntriesForCacheKey(pack.entries, *rotation.droppedCacheKey);
+
+    if (!StoreThumbnailPack(
+            request.projectRoot,
+            CacheRoot(request),
+            packPath,
+            pack.entries,
+            pack.presentations))
+        return false;
+
+    if (rotation.droppedCacheKey.has_value() && !droppedImagePath.empty())
     {
-        if (index.current.has_value() && index.current->cacheKey != current.cacheKey)
-            index.previous = index.current;
-        index.current = current;
+        RemoveThumbnailEntryFiles(
+            request.projectRoot,
+            CacheRoot(request),
+            std::filesystem::path(droppedImagePath));
     }
-    else
-    {
-        index.current->requestRevision = requestRevision;
-        index.current->requestSessionId = request.requestSessionId;
-        index.current->imagePath = current.imagePath;
-        index.current->metadataPath = current.metadataPath;
-    }
-
-    nlohmann::json value {
-        {"version", 1u},
-        {"presentationKey", index.presentationKey},
-        {"committedRevision", index.committedRevision},
-        {"committedSessionId", index.committedSessionId},
-        {"assetId", request.assetId.ToString()},
-        {"sourceAssetPath", NormalizeEditorAssetPath(request.sourceAssetPath)},
-        {"subAssetKey", request.subAssetKey}
-    };
-    if (index.current.has_value())
-        value["current"] = SerializePresentationIndexEntry(*index.current);
-    if (index.previous.has_value())
-        value["previous"] = SerializePresentationIndexEntry(*index.previous);
-
-    const auto text = value.dump(2);
-    AssetThumbnailCacheEntry indexFileEntry;
-    indexFileEntry.cacheKey = presentationKey;
-    indexFileEntry.imagePath = path;
-    indexFileEntry.metadataPath = path;
-    const bool committed = WriteAssetThumbnailCacheFileForEntry(
-        request.projectRoot,
-        CacheRoot(request),
-        indexFileEntry,
-        path,
-        std::vector<uint8_t>(text.begin(), text.end()),
-        false,
-        false);
-    if (!committed || !existingIndex.has_value() || !existingIndex->previous.has_value())
-        return committed;
-
-    // The index is deliberately only two generations deep. Once the new
-    // index is durable, remove the dropped older generation, but never remove
-    // a path still referenced by current or previous (different visual
-    // contracts can legitimately share a canonical entry).
-    const auto& obsolete = *existingIndex->previous;
-    const auto stillReferenced = [&index, &obsolete](
-        const std::optional<AssetThumbnailPresentationIndexEntry>& entry)
-    {
-        return entry.has_value() &&
-            (entry->cacheKey == obsolete.cacheKey ||
-                NormalizePath(entry->imagePath) == NormalizePath(obsolete.imagePath) ||
-                NormalizePath(entry->metadataPath) == NormalizePath(obsolete.metadataPath));
-    };
-    if (stillReferenced(index.current) || stillReferenced(index.previous))
-        return true;
-
-    const auto removeContained = [&](const std::filesystem::path& candidate)
-    {
-        if (!IsCacheCandidateContained(request.projectRoot, CacheRoot(request), candidate))
-            return;
-        std::error_code error;
-        (void)std::filesystem::remove(candidate, error);
-        InvalidateMetadataCacheEntry(candidate);
-    };
-    removeContained(obsolete.imagePath);
-    removeContained(obsolete.metadataPath);
-    removeContained(std::filesystem::path(obsolete.metadataPath.generic_string() + ".failure"));
     return true;
 }
 
@@ -2206,13 +2306,13 @@ bool DiscardUnreferencedAssetThumbnailCacheCandidate(
     }
 
     const auto presentationKey = BuildAssetThumbnailPresentationKey(request);
-    const auto indexPath = PresentationIndexPath(request, presentationKey);
-    if (!IsCacheCandidateContained(request.projectRoot, CacheRoot(request), indexPath))
+    const auto packPath = PackPathForRequest(request);
+    if (!IsPackPathContained(request.projectRoot, packPath))
         return false;
 
     // Serialize the reference check with presentation commits, then serialize
     // removal with writers for this cache key. The existing commit path uses
-    // the same order (presentation stripe before the index replacement), so a
+    // the same order (presentation stripe before the pack replacement), so a
     // candidate cannot be deleted after another writer makes it current or
     // previous.
     auto& presentationWriteMutex = CacheWriteMutexForKey(presentationKey);
@@ -2222,36 +2322,51 @@ bool DiscardUnreferencedAssetThumbnailCacheCandidate(
     if (&candidateWriteMutex != &presentationWriteMutex)
         candidateWriteLock.lock();
 
-    const auto index = ReadPresentationIndexAtPath(
-        request.projectRoot,
-        CacheRoot(request),
-        indexPath,
-        presentationKey);
+    const auto read = ReadPresentationIndexForRequest(request);
     const auto referencesCandidate = [&candidate](
         const std::optional<AssetThumbnailPresentationIndexEntry>& entry)
     {
         return entry.has_value() &&
             (entry->cacheKey == candidate.cacheKey ||
-                NormalizePath(entry->imagePath) == NormalizePath(candidate.imagePath) ||
-                NormalizePath(entry->metadataPath) == NormalizePath(candidate.metadataPath));
+                NormalizePath(entry->imagePath) == NormalizePath(candidate.imagePath));
     };
-    if (index.has_value() &&
-        (referencesCandidate(index->current) || referencesCandidate(index->previous)))
+    if (read.index.has_value() &&
+        (referencesCandidate(read.index->current) || referencesCandidate(read.index->previous)))
     {
         return false;
     }
 
-    const auto removeContained = [&](const std::filesystem::path& path)
+    LoadedThumbnailPack pack;
+    if (ReadAssetThumbnailPack(packPath, pack.entries, pack.presentations, true))
     {
-        if (path.empty() || !IsCacheCandidateContained(request.projectRoot, CacheRoot(request), path))
-            return;
-        std::error_code error;
-        (void)std::filesystem::remove(path, error);
-        InvalidateMetadataCacheEntry(path);
-    };
-    removeContained(candidate.imagePath);
-    removeContained(candidate.metadataPath);
-    removeContained(std::filesystem::path(candidate.metadataPath.generic_string() + ".failure"));
+        const size_t before = pack.entries.size();
+        (void)RemovePackEntriesForCacheKey(pack.entries, candidate.cacheKey);
+        std::erase_if(pack.presentations, [&](const AssetThumbnailPackPresentation& record) {
+            return record.presentationKey == presentationKey &&
+                (record.currentCacheKey == candidate.cacheKey ||
+                    record.previousCacheKey == candidate.cacheKey);
+        });
+        if (pack.entries.size() != before)
+        {
+            if (pack.entries.empty() && pack.presentations.empty())
+            {
+                std::error_code error;
+                (void)NLS::Core::GetFileSystem().Delete(packPath.string(), /*recurse=*/false);
+                InvalidatePackCacheEntry(packPath);
+            }
+            else
+            {
+                (void)StoreThumbnailPack(
+                    request.projectRoot,
+                    CacheRoot(request),
+                    packPath,
+                    pack.entries,
+                    pack.presentations);
+            }
+        }
+    }
+
+    RemoveThumbnailEntryFiles(request.projectRoot, CacheRoot(request), candidate.imagePath);
     // A missing candidate is already in the desired state. Returning true
     // means the reference check completed and the candidate was safe to drop.
     return true;
@@ -2264,11 +2379,12 @@ bool RemoveAssetThumbnailPresentation(const AssetThumbnailRequest& request)
         return false;
 
     const auto presentationKey = BuildAssetThumbnailPresentationKey(request);
-    const auto indexPath = PresentationIndexPath(request, presentationKey);
+    const auto packPath = PackPathForRequest(request);
     auto& writeMutex = CacheWriteMutexForKey(presentationKey);
     std::lock_guard<std::mutex> writeLock(writeMutex);
 
     std::vector<std::filesystem::path> paths;
+    std::vector<std::string> generationCacheKeys;
     const auto addPath = [&](const std::filesystem::path& path)
     {
         if (!path.empty() && IsCacheCandidateContained(
@@ -2279,43 +2395,71 @@ bool RemoveAssetThumbnailPresentation(const AssetThumbnailRequest& request)
             paths.push_back(NormalizePath(path));
         }
     };
-    const auto addEntry = [&](const AssetThumbnailPresentationIndexEntry& entry)
+    const auto addEntryFiles = [&](const std::filesystem::path& imagePath)
     {
-        addPath(entry.imagePath);
-        addPath(entry.metadataPath);
-        addPath(std::filesystem::path(entry.metadataPath.generic_string() + ".failure"));
+        addPath(imagePath);
+    };
+    const auto addGeneration = [&](const AssetThumbnailPresentationIndexEntry& entry)
+    {
+        generationCacheKeys.push_back(entry.cacheKey);
+        addEntryFiles(entry.imagePath);
     };
 
-    if (const auto index = ReadPresentationIndexAtPath(
-            request.projectRoot,
-            CacheRoot(request),
-            indexPath,
-            presentationKey);
-        index.has_value())
+    if (const auto read = ReadPresentationIndexForRequest(request);
+        read.index.has_value())
     {
-        if (index->current.has_value())
-            addEntry(*index->current);
-        if (index->previous.has_value())
-            addEntry(*index->previous);
+        if (read.index->current.has_value())
+            addGeneration(*read.index->current);
+        if (read.index->previous.has_value())
+            addGeneration(*read.index->previous);
     }
     if (const auto currentEntry = ResolveAssetThumbnailCacheEntry(request);
         currentEntry.has_value())
     {
-        addPath(currentEntry->imagePath);
-        addPath(currentEntry->metadataPath);
-        addPath(FailureMetadataPath(*currentEntry));
+        generationCacheKeys.push_back(currentEntry->cacheKey);
+        addEntryFiles(currentEntry->imagePath);
     }
-    addPath(indexPath);
+
+    bool removed = false;
+    LoadedThumbnailPack pack;
+    if (ReadAssetThumbnailPack(packPath, pack.entries, pack.presentations, true))
+    {
+        const size_t before = pack.entries.size();
+        const size_t beforePresentations = pack.presentations.size();
+        for (const auto& cacheKey : generationCacheKeys)
+            (void)RemovePackEntriesForCacheKey(pack.entries, cacheKey);
+        std::erase_if(pack.presentations, [&](const AssetThumbnailPackPresentation& record) {
+            return record.presentationKey == presentationKey;
+        });
+        if (pack.entries.size() != before ||
+            pack.presentations.size() != beforePresentations)
+        {
+            if (pack.entries.empty() && pack.presentations.empty())
+            {
+                if (NLS::Core::GetFileSystem().Delete(packPath.string(), /*recurse=*/false))
+                    removed = true;
+                InvalidatePackCacheEntry(packPath);
+            }
+            else if (StoreThumbnailPack(
+                    request.projectRoot,
+                    CacheRoot(request),
+                    packPath,
+                    pack.entries,
+                    pack.presentations))
+            {
+                removed = true;
+            }
+        }
+    }
 
     std::sort(paths.begin(), paths.end());
     paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
-    bool removed = false;
     for (const auto& path : paths)
     {
         std::error_code error;
-        if (std::filesystem::remove(path, error) && !error)
+        if (NLS::Core::GetFileSystem().Delete(path.string(), /*recurse=*/false))
             removed = true;
-        InvalidateMetadataCacheEntry(path);
+        InvalidatePackCacheEntry(path);
     }
     return removed;
 }
@@ -2351,6 +2495,12 @@ size_t RemoveAssetThumbnailCachesForSourcePath(
         return normalizedCandidate.rfind(prefix, 0u) == 0u;
     };
 
+    std::error_code error;
+    if (!NLS::Core::FilesystemQuery::Exists(cacheRoot).value &&
+        !NLS::Core::FilesystemQuery::Exists(
+            NormalizePath(projectRoot) / "Library" / "Artifacts").value)
+        return 0u;
+
     std::unordered_set<std::string> pathsToRemove;
     const auto addPath = [&](const std::filesystem::path& path)
     {
@@ -2358,75 +2508,76 @@ size_t RemoveAssetThumbnailCachesForSourcePath(
             return;
         pathsToRemove.insert(NormalizePath(path).generic_string());
     };
-    const auto resolveStoredPath = [&](const std::string& storedPath)
-    {
-        const auto path = std::filesystem::path(storedPath);
-        return path.is_absolute() ? NormalizePath(path) : NormalizePath(cacheRoot / path);
-    };
-    const auto addIndexEntry = [&](const nlohmann::json& value)
-    {
-        if (!value.is_object())
-            return;
-        addPath(resolveStoredPath(value.value("imagePath", std::string {})));
-        const auto metadataPath = resolveStoredPath(value.value("metadataPath", std::string {}));
-        addPath(metadataPath);
-        addPath(std::filesystem::path(metadataPath.generic_string() + ".failure"));
-    };
 
-    std::error_code error;
-    if (!std::filesystem::exists(cacheRoot, error) || error)
-        return 0u;
-    for (std::filesystem::recursive_directory_iterator iterator(cacheRoot, error), end;
+    struct PackRemoval
+    {
+        std::filesystem::path path;
+        std::unordered_set<std::string> cacheKeys;
+    };
+    std::vector<PackRemoval> packRemovals;
+    std::error_code packError;
+    const std::vector<std::filesystem::path> packScanRoots {
+        cacheRoot / "packs",
+        NormalizePath(projectRoot) / "Library" / "Artifacts"
+    };
+    for (const auto& scanRoot : packScanRoots)
+    for (std::filesystem::recursive_directory_iterator iterator(scanRoot, packError), end;
          iterator != end;
-         iterator.increment(error))
+         iterator.increment(packError))
     {
-        if (error)
+        if (packError)
         {
-            error.clear();
+            packError.clear();
             continue;
         }
-        const auto path = NormalizePath(iterator->path());
-        if (path.extension() != ".json" || !iterator->is_regular_file(error) || error)
+        const auto packPath = NormalizePath(iterator->path());
+        if (packPath.extension() != ".info" ||
+            !iterator->is_regular_file(packError) || packError)
         {
-            error.clear();
+            packError.clear();
             continue;
         }
-
-        const auto metadata = LoadMetadata(path);
-        if (!metadata.has_value())
+        const auto loaded = LoadPackCached(packPath);
+        if (!loaded)
             continue;
-        const bool isPresentationIndex = IsPathInside(path, cacheRoot / "presentation");
-        if (isPresentationIndex)
+        PackRemoval removal;
+        removal.path = packPath;
+        for (const auto& packEntry : loaded->entries)
         {
-            if (!matchesSource(metadata->value("sourceAssetPath", std::string {})))
+            if (!matchesSource(packEntry.sourceAssetPath))
                 continue;
-            addPath(path);
-            if (metadata->contains("current"))
-                addIndexEntry(metadata->at("current"));
-            if (metadata->contains("previous"))
-                addIndexEntry(metadata->at("previous"));
-            continue;
+            removal.cacheKeys.insert(packEntry.cacheKey);
+            addPath(std::filesystem::path(packEntry.imagePath));
         }
+        if (!removal.cacheKeys.empty())
+            packRemovals.push_back(std::move(removal));
+    }
 
-        if (!matchesSource(metadata->value("sourceAssetPath", std::string {})))
+    size_t packRemovedCount = 0u;
+    for (const auto& removal : packRemovals)
+    {
+        LoadedThumbnailPack pack;
+        if (!ReadAssetThumbnailPack(removal.path, pack.entries, pack.presentations, true))
             continue;
-        addPath(path);
-        const auto cacheKey = metadata->value("cacheKey", std::string {});
-        if (!cacheKey.empty())
-            addPath(path.parent_path() / (cacheKey + ".png"));
+        const size_t before = pack.entries.size();
+        for (const auto& cacheKey : removal.cacheKeys)
+            (void)RemovePackEntriesForCacheKey(pack.entries, cacheKey);
+        std::erase_if(pack.presentations, [&](const AssetThumbnailPackPresentation& record) {
+            return removal.cacheKeys.find(record.currentCacheKey) != removal.cacheKeys.end() ||
+                removal.cacheKeys.find(record.previousCacheKey) != removal.cacheKeys.end();
+        });
+        if (pack.entries.size() == before)
+            continue;
+        if (pack.entries.empty() && pack.presentations.empty())
+        {
+            if (NLS::Core::GetFileSystem().Delete(removal.path.string(), /*recurse=*/false))
+                ++packRemovedCount;
+            InvalidatePackCacheEntry(removal.path);
+        }
         else
         {
-            auto imagePath = path;
-            imagePath.replace_extension(".png");
-            addPath(imagePath);
-        }
-        addPath(std::filesystem::path(path.generic_string() + ".failure"));
-        const auto presentationKey = metadata->value("presentationKey", std::string {});
-        if (!presentationKey.empty())
-        {
-            addPath(cacheRoot / "presentation" /
-                presentationKey.substr(0u, (std::min)(size_t {2u}, presentationKey.size())) /
-                (presentationKey + ".json"));
+            (void)StoreThumbnailPack(
+                projectRoot, cacheRoot, removal.path, pack.entries, pack.presentations);
         }
     }
 
@@ -2435,11 +2586,11 @@ size_t RemoveAssetThumbnailCachesForSourcePath(
     {
         const auto path = std::filesystem::path(stringPath);
         std::error_code removeError;
-        if (std::filesystem::remove(path, removeError) && !removeError)
+        if (NLS::Core::GetFileSystem().Delete(path.string(), /*recurse=*/false))
             ++removedCount;
-        InvalidateMetadataCacheEntry(path);
+        InvalidatePackCacheEntry(path);
     }
-    return removedCount;
+    return removedCount + packRemovedCount;
 }
 
 std::optional<AssetThumbnailCacheEntry> BuildAssetThumbnailCacheEntryUnchecked(
@@ -2451,11 +2602,11 @@ std::optional<AssetThumbnailCacheEntry> BuildAssetThumbnailCacheEntryUnchecked(
     auto commonParts = BuildAssetThumbnailCommonKeyParts(request);
     const auto stableKey = BuildAssetThumbnailStablePathKey(commonParts);
     const auto root = CacheRoot(request);
-    const auto directory = root / stableKey.substr(0u, 2u);
     AssetThumbnailCacheEntry entry;
     entry.cacheKey = BuildAssetThumbnailCacheKey(std::move(commonParts), request.freshnessInputs);
-    entry.imagePath = NormalizePath(directory / (entry.cacheKey + ".png"));
-    entry.metadataPath = NormalizePath(directory / (entry.cacheKey + ".json"));
+    entry.metadataPath = PackPathForRequest(request);
+    entry.imagePath = std::filesystem::path(
+        entry.metadataPath.generic_string() + "#" + entry.cacheKey);
     return entry;
 }
 
@@ -2466,13 +2617,13 @@ std::optional<AssetThumbnailCacheEntry> ResolveAssetThumbnailCacheEntryPathForRe
     auto telemetryBegin = std::chrono::steady_clock::now();
     auto entry = BuildAssetThumbnailCacheEntryUnchecked(request);
     RecordThumbnailCacheTelemetry(
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateResolveEntryBuild,
+        NLS::Core::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateResolveEntryBuild,
         telemetryBegin,
         telemetryPath);
     if (!entry.has_value())
         return std::nullopt;
 
-    if (!AreCacheEntryPathsLexicallyContained(CacheRoot(request), *entry))
+    if (!AreCacheEntryPathsLexicallyContained(request.projectRoot, CacheRoot(request), *entry))
         return std::nullopt;
     return entry;
 }
@@ -2557,49 +2708,6 @@ std::optional<AssetThumbnailCacheStatus> AssetThumbnailCacheStatusFromStorageTok
     return std::nullopt;
 }
 
-std::optional<nlohmann::json> LoadCurrentFailureMetadata(
-    const AssetThumbnailRequest& request,
-    const AssetThumbnailCacheEntry& entry)
-{
-    const auto path = FailureMetadataPath(entry);
-    if (!IsPathInside(path, CacheRoot(request)))
-        return std::nullopt;
-
-    std::error_code error;
-    if (!std::filesystem::is_regular_file(path, error) || error)
-        return std::nullopt;
-    if (!AreCacheEntryPathsContainedCachedForRead(
-            request.projectRoot,
-            CacheRoot(request),
-            entry,
-            ThumbnailTelemetryPathForRequest(request)))
-    {
-        return std::nullopt;
-    }
-
-    std::error_code sizeError;
-    const auto byteSize = std::filesystem::file_size(path, sizeError);
-    std::error_code timeError;
-    const auto lastWriteTime = std::filesystem::last_write_time(path, timeError);
-    const bool cacheable = !sizeError && !timeError;
-    const auto telemetryBegin = std::chrono::steady_clock::now();
-    const auto metadata = LoadMetadataCached(path, lastWriteTime, byteSize, cacheable);
-    RecordThumbnailCacheEvaluationTelemetry(
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateMetadataLoad,
-        telemetryBegin,
-        request,
-        metadata.has_value() && !sizeError ? static_cast<size_t>(byteSize) : 0u);
-    if (!metadata.has_value() ||
-        metadata->value("cacheKey", std::string {}) != entry.cacheKey ||
-        AssetThumbnailCacheStatusFromStorageToken(
-            metadata->value("status", std::string {})).value_or(AssetThumbnailCacheStatus::Missing) !=
-            AssetThumbnailCacheStatus::Failed)
-    {
-        return std::nullopt;
-    }
-    return metadata;
-}
-
 AssetThumbnailCacheEvaluation EvaluateAssetThumbnailCache(
     const AssetThumbnailRequest& request,
     const AssetThumbnailCacheIntegrityMode integrityMode)
@@ -2611,7 +2719,7 @@ AssetThumbnailCacheEvaluation EvaluateAssetThumbnailCache(
     auto telemetryBegin = std::chrono::steady_clock::now();
     result.entry = ResolveAssetThumbnailCacheEntryPathForRead(request);
     RecordThumbnailCacheEvaluationTelemetry(
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateResolveEntry,
+        NLS::Core::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateResolveEntry,
         telemetryBegin,
         request);
     if (!result.entry.has_value())
@@ -2620,74 +2728,13 @@ AssetThumbnailCacheEvaluation EvaluateAssetThumbnailCache(
         return result;
     }
 
-    // Failure metadata is intentionally separate from the canonical metadata
-    // and image. A failed refresh must not hide a previously displayable image.
-    const auto failureMetadata = LoadCurrentFailureMetadata(request, *result.entry);
-    if (failureMetadata.has_value())
-    {
-        const bool freshnessCurrent = MetadataFreshnessInputsAreCurrent(request, *failureMetadata);
-        result.freshnessCurrent = freshnessCurrent;
-        if (!freshnessCurrent)
-        {
-            result.status = AssetThumbnailCacheStatus::Stale;
-            result.diagnostic = "thumbnail-cache-freshness-stale";
-            return result;
-        }
-        result.status = AssetThumbnailCacheStatus::Failed;
-        result.diagnostic = failureMetadata->value("diagnostic", std::string {});
-        return result;
-    }
-
-    std::optional<bool> fastImageExists;
-    bool fastImageStatHadError = false;
-    if (integrityMode == AssetThumbnailCacheIntegrityMode::Fast)
-    {
-        std::error_code imageError;
-        telemetryBegin = std::chrono::steady_clock::now();
-        fastImageExists = std::filesystem::is_regular_file(result.entry->imagePath, imageError);
-        fastImageStatHadError = static_cast<bool>(imageError);
-        RecordThumbnailCacheEvaluationTelemetry(
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateImageStat,
-            telemetryBegin,
-            request);
-        if (!fastImageStatHadError && *fastImageExists)
-        {
-            if (!AreCacheEntryPathsContainedCachedForRead(
-                    request.projectRoot,
-                    CacheRoot(request),
-                    *result.entry,
-                    ThumbnailTelemetryPathForRequest(request)))
-            {
-                result.entry.reset();
-                result.diagnostic = "thumbnail-cache-path-invalid";
-                return result;
-            }
-            result.status = AssetThumbnailCacheStatus::Fresh;
-            return result;
-        }
-    }
-
-    std::error_code error;
     telemetryBegin = std::chrono::steady_clock::now();
-    const bool metadataExists = std::filesystem::is_regular_file(result.entry->metadataPath, error);
-    uintmax_t metadataByteCount = 0u;
-    std::filesystem::file_time_type metadataLastWriteTime {};
-    bool metadataCacheable = false;
-    if (!error && metadataExists)
-    {
-        std::error_code sizeError;
-        metadataByteCount = std::filesystem::file_size(result.entry->metadataPath, sizeError);
-        if (sizeError)
-            metadataByteCount = 0u;
-        std::error_code timeError;
-        metadataLastWriteTime = std::filesystem::last_write_time(result.entry->metadataPath, timeError);
-        metadataCacheable = !sizeError && !timeError;
-    }
+    const auto pack = LoadPackCached(result.entry->metadataPath);
     RecordThumbnailCacheEvaluationTelemetry(
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateMetadataStat,
+        NLS::Core::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateMetadataStat,
         telemetryBegin,
         request);
-    if (error || !metadataExists)
+    if (!pack)
         return result;
 
     if (!AreCacheEntryPathsContainedCachedForRead(
@@ -2702,42 +2749,38 @@ AssetThumbnailCacheEvaluation EvaluateAssetThumbnailCache(
     }
 
     telemetryBegin = std::chrono::steady_clock::now();
-    const auto metadata = LoadMetadataCached(
-        result.entry->metadataPath,
-        metadataLastWriteTime,
-        metadataByteCount,
-        metadataCacheable);
+    const auto match = FindThumbnailPackEntries(*pack, result.entry->cacheKey);
     RecordThumbnailCacheEvaluationTelemetry(
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateMetadataLoad,
+        NLS::Core::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateImageStat,
+        telemetryBegin,
+        request);
+
+    // A failed refresh takes precedence over its still-displayable canonical image.
+    if (!match.failure && integrityMode == AssetThumbnailCacheIntegrityMode::Fast && match.hasImage)
+    {
+        result.status = AssetThumbnailCacheStatus::Fresh;
+        return result;
+    }
+    const auto* selected = match.failure ? match.failure : match.canonical;
+    if (!selected)
+        return result;
+    telemetryBegin = std::chrono::steady_clock::now();
+    const auto metadata = PackEntryToMetadataJson(*selected);
+    RecordThumbnailCacheEvaluationTelemetry(
+        NLS::Core::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateMetadataLoad,
         telemetryBegin,
         request,
-        metadata.has_value() ? static_cast<size_t>(metadataByteCount) : 0u);
-    if (!metadata.has_value())
-    {
-        result.status = AssetThumbnailCacheStatus::Stale;
-        result.diagnostic = "thumbnail-cache-metadata-invalid";
-        return result;
-    }
+        static_cast<size_t>(FileSizeOrZero(result.entry->metadataPath)));
 
-    const auto storedKey = metadata->value("cacheKey", std::string {});
-    if (storedKey != result.entry->cacheKey)
-    {
-        result.status = AssetThumbnailCacheStatus::Stale;
-        return result;
-    }
-
-    result.status = AssetThumbnailCacheStatusFromStorageToken(metadata->value("status", std::string {}))
-        .value_or(AssetThumbnailCacheStatus::Missing);
-    result.diagnostic = metadata->value("diagnostic", std::string {});
-    if ((result.status == AssetThumbnailCacheStatus::Fresh ||
-            result.status == AssetThumbnailCacheStatus::Failed))
+    result.status = AssetThumbnailCacheStatusFromStorageToken(selected->statusToken).value_or(AssetThumbnailCacheStatus::Missing);
+    result.diagnostic = selected->diagnostic;
+    if (result.status == AssetThumbnailCacheStatus::Fresh || result.status == AssetThumbnailCacheStatus::Failed)
     {
         telemetryBegin = std::chrono::steady_clock::now();
-        const bool freshnessCurrent =
-            MetadataFreshnessInputsAreCurrent(request, *metadata);
+        const bool freshnessCurrent = MetadataFreshnessInputsAreCurrent(request, metadata);
         result.freshnessCurrent = freshnessCurrent;
         RecordThumbnailCacheEvaluationTelemetry(
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateFreshness,
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateFreshness,
             telemetryBegin,
             request,
             request.freshnessInputs.size());
@@ -2752,25 +2795,7 @@ AssetThumbnailCacheEvaluation EvaluateAssetThumbnailCache(
     if (result.status == AssetThumbnailCacheStatus::Failed)
         return result;
 
-    bool imageExists = false;
-    bool imageStatHadError = false;
-    if (fastImageExists.has_value())
-    {
-        imageExists = *fastImageExists;
-        imageStatHadError = fastImageStatHadError;
-    }
-    else
-    {
-        error.clear();
-        telemetryBegin = std::chrono::steady_clock::now();
-        imageExists = std::filesystem::is_regular_file(result.entry->imagePath, error);
-        imageStatHadError = static_cast<bool>(error);
-        RecordThumbnailCacheEvaluationTelemetry(
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateImageStat,
-            telemetryBegin,
-            request);
-    }
-    if (imageStatHadError || !imageExists)
+    if (!match.hasImage)
     {
         result.status = AssetThumbnailCacheStatus::Missing;
         result.diagnostic.clear();
@@ -2780,13 +2805,12 @@ AssetThumbnailCacheEvaluation EvaluateAssetThumbnailCache(
     if (result.status == AssetThumbnailCacheStatus::Fresh)
     {
         telemetryBegin = std::chrono::steady_clock::now();
-        const bool imageValid =
-            integrityMode == AssetThumbnailCacheIntegrityMode::Fast
-                ? CachedImageMetadataHasIdentity(*metadata)
-                : (HasValidPngCacheHeader(result.entry->imagePath, request.requestedSize) &&
-                    CachedImageMatchesMetadata(result.entry->imagePath, *metadata, integrityMode));
+        std::vector<uint8_t> blob;
+        const bool read = ReadAssetThumbnailPackEntryBlob(result.entry->metadataPath, result.entry->cacheKey, blob);
+        const bool hashMatches = read && blob.size() == selected->imageSize && HashBytesForStorage(blob) == selected->imageHash;
+        const bool imageValid = hashMatches && HasValidPngHeaderBytes(blob.data(), blob.size(), request.requestedSize);
         RecordThumbnailCacheEvaluationTelemetry(
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateImageValidate,
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailCacheEvaluateImageValidate,
             telemetryBegin,
             request);
         if (!imageValid)
@@ -2827,8 +2851,35 @@ bool WriteAssetThumbnailCacheMetadata(
             CacheRoot(metadataRequest),
             entry))
         return false;
-    return WriteAssetThumbnailCacheMetadataForEntry(metadataRequest, entry, status, diagnostic);
+    return WriteAssetThumbnailCacheMetadataForEntry(metadataRequest, entry, status, diagnostic, nullptr);
 }
+
+bool WriteFreshAssetThumbnailPackEntry(
+    const AssetThumbnailRequest& metadataRequest,
+    const AssetThumbnailCacheEntry& entry,
+    const std::vector<uint8_t>& pngBlob)
+{
+    return WriteAssetThumbnailCacheMetadataForEntry(
+        metadataRequest, entry, AssetThumbnailCacheStatus::Fresh, {}, &pngBlob);
+}
+
+bool HasAssetThumbnailPackEntry(
+    const std::filesystem::path& packPath,
+    const std::string& cacheKey)
+{
+    const auto loaded = LoadPackCached(packPath);
+    return loaded && FindThumbnailPackEntries(*loaded, cacheKey).hasImage;
+}
+
+bool ReadAssetThumbnailPackEntryBlob(
+    const std::filesystem::path& packPath,
+    const std::string& cacheKey,
+    std::vector<uint8_t>& blobOut)
+{
+    const auto fresh = AssetThumbnailCacheStatusStorageToken(AssetThumbnailCacheStatus::Fresh);
+    return ReadAssetThumbnailPackImage(packPath, cacheKey, fresh, blobOut);
+}
+
 
 bool WriteAssetThumbnailCacheFile(
     const AssetThumbnailRequest& request,
@@ -2837,7 +2888,9 @@ bool WriteAssetThumbnailCacheFile(
 {
     const auto entry = ResolveAssetThumbnailCacheEntry(request);
     if (!entry.has_value())
+    {
         return false;
+    }
     return WriteAssetThumbnailCacheFileForEntry(
         request.projectRoot,
         CacheRoot(request),
@@ -2860,37 +2913,18 @@ AssetThumbnailDiskCachePruneResult PruneAssetThumbnailDiskCache(
         return result;
 
     std::error_code error;
-    if (!std::filesystem::exists(root, error) || error)
+    const auto artifactsRoot = NormalizePath(projectRoot) / "Library" / "Artifacts";
+    if (!NLS::Core::FilesystemQuery::Exists(root).value &&
+        !NLS::Core::FilesystemQuery::Exists(artifactsRoot).value)
         return result;
 
-    // Presentation current/previous are a durability contract, not ordinary
-    // LRU entries. Keep both generations protected even when the disk budget
-    // is exceeded; otherwise pruning can create a dangling presentation index.
-    std::unordered_set<std::string> protectedPaths;
-    const auto addProtectedPath = [&](const std::string& storedPath)
-    {
-        if (storedPath.empty())
-            return;
-        const auto stored = std::filesystem::path(storedPath);
-        const auto path = stored.is_absolute()
-            ? NormalizePath(stored)
-            : NormalizePath(root / stored);
-        if (IsCacheCandidateContained(projectRoot, path))
-            protectedPaths.insert(path.generic_string());
+    std::vector<std::filesystem::path> packPaths;
+    const std::vector<std::filesystem::path> packScanRoots {
+        root / "packs",
+        NormalizePath(projectRoot) / "Library" / "Artifacts"
     };
-    const auto addProtectedEntry = [&](const nlohmann::json& value)
-    {
-        if (!value.is_object())
-            return;
-        addProtectedPath(value.value("imagePath", std::string {}));
-        const auto metadataPath = value.value("metadataPath", std::string {});
-        addProtectedPath(metadataPath);
-        addProtectedPath(metadataPath.empty()
-            ? std::string {}
-            : std::filesystem::path(metadataPath + ".failure").generic_string());
-    };
-    const auto presentationRoot = root / "presentation";
-    for (std::filesystem::recursive_directory_iterator iterator(presentationRoot, error), end;
+    for (const auto& scanRoot : packScanRoots)
+    for (std::filesystem::recursive_directory_iterator iterator(scanRoot, error), end;
          iterator != end;
          iterator.increment(error))
     {
@@ -2899,59 +2933,64 @@ AssetThumbnailDiskCachePruneResult PruneAssetThumbnailDiskCache(
             error.clear();
             continue;
         }
-        if (iterator->path().extension() != ".json" ||
+        if (iterator->path().extension() != ".info" ||
             !iterator->is_regular_file(error) || error)
         {
             error.clear();
             continue;
         }
-        const auto index = LoadMetadata(iterator->path());
-        if (!index.has_value())
-            continue;
-        if (index->contains("current"))
-            addProtectedEntry(index->at("current"));
-        if (index->contains("previous"))
-            addProtectedEntry(index->at("previous"));
+        packPaths.push_back(NormalizePath(iterator->path()));
     }
 
+    // Presentation current/previous are a durability contract, not ordinary
+    // LRU entries. Keep both generations protected even when the disk budget
+    // is exceeded; otherwise pruning can create a dangling presentation.
+    std::unordered_set<std::string> protectedPackCacheKeys;
     std::vector<DiskCachePruneEntry> entries;
-    for (std::filesystem::recursive_directory_iterator iterator(root, error), end; iterator != end; iterator.increment(error))
+    for (const auto& packPath : packPaths)
     {
-        if (error)
-        {
-            error.clear();
+        if (!IsPackPathContained(projectRoot, packPath))
             continue;
+        const auto loaded = LoadPackCached(packPath);
+        if (!loaded)
+            continue;
+        for (const auto& record : loaded->presentations)
+        {
+            if (!record.currentCacheKey.empty())
+                protectedPackCacheKeys.insert(record.currentCacheKey);
+            if (!record.previousCacheKey.empty())
+                protectedPackCacheKeys.insert(record.previousCacheKey);
         }
 
-        const auto& path = iterator->path();
-        if (IsPathInside(path, root / "presentation"))
-            continue;
-        const auto extension = path.extension();
-        const bool isMetadataFile = extension == ".json";
-        const bool isFailureFile = extension == ".failure";
-        if (!iterator->is_regular_file(error) || error || (!isMetadataFile && !isFailureFile))
+        std::error_code timeError;
+        const auto packTime = std::filesystem::last_write_time(packPath, timeError);
+        std::unordered_map<std::string, size_t> unitIndexByCacheKey;
+        for (const auto& packEntry : loaded->entries)
         {
-            error.clear();
-            continue;
+            const auto found = unitIndexByCacheKey.find(packEntry.cacheKey);
+            if (found == unitIndexByCacheKey.end())
+            {
+                DiskCachePruneEntry unit;
+                unit.packPath = packPath;
+                unit.cacheKey = packEntry.cacheKey;
+                unit.imagePath = NormalizePath(std::filesystem::path(packEntry.imagePath));
+                unit.lastWriteTime = timeError
+                    ? std::filesystem::file_time_type::min()
+                    : packTime;
+                unit.byteSize = packEntry.imageSize + FileSizeOrZero(unit.imagePath);
+                unitIndexByCacheKey.emplace(packEntry.cacheKey, entries.size());
+                entries.push_back(std::move(unit));
+            }
+            else
+            {
+                entries[found->second].byteSize += packEntry.imageSize;
+            }
         }
-
-        if (isFailureFile)
-        {
-            auto metadataPath = path;
-            metadataPath.replace_extension("");
-            std::error_code metadataError;
-            if (std::filesystem::is_regular_file(metadataPath, metadataError) && !metadataError)
-                continue;
-        }
-
-        auto entry = BuildPruneEntry(projectRoot, path);
-        if (!entry.has_value())
-            continue;
-        entry->protectedByPresentation =
-            protectedPaths.find(entry->metadataPath.generic_string()) != protectedPaths.end() ||
-            protectedPaths.find(entry->imagePath.generic_string()) != protectedPaths.end() ||
-            protectedPaths.find(entry->failurePath.generic_string()) != protectedPaths.end();
-        entries.push_back(std::move(*entry));
+    }
+    for (auto& entry : entries)
+    {
+        entry.protectedByPresentation =
+            protectedPackCacheKeys.find(entry.cacheKey) != protectedPackCacheKeys.end();
     }
 
     std::sort(
@@ -2961,13 +3000,21 @@ AssetThumbnailDiskCachePruneResult PruneAssetThumbnailDiskCache(
         {
             if (left.lastWriteTime != right.lastWriteTime)
                 return left.lastWriteTime > right.lastWriteTime;
-            return left.metadataPath.generic_string() > right.metadataPath.generic_string();
+            const auto leftKey = left.packPath.generic_string() + "|" + left.cacheKey;
+            const auto rightKey = right.packPath.generic_string() + "|" + right.cacheKey;
+            return leftKey > rightKey;
         });
 
     result.scannedEntries = entries.size();
 
     uint64_t retainedBytes = 0u;
     size_t retainedEntries = 0u;
+    struct PackPruneRemoval
+    {
+        std::filesystem::path packPath;
+        std::unordered_set<std::string> cacheKeys;
+    };
+    std::unordered_map<std::string, PackPruneRemoval> packRemovalsByPath;
     for (const auto& entry : entries)
     {
         if (entry.protectedByPresentation)
@@ -2987,9 +3034,62 @@ AssetThumbnailDiskCachePruneResult PruneAssetThumbnailDiskCache(
             continue;
         }
 
-        RemovePruneEntryFiles(projectRoot, entry);
+        auto& removal = packRemovalsByPath[entry.packPath.generic_string()];
+        removal.packPath = entry.packPath;
+        removal.cacheKeys.insert(entry.cacheKey);
+        RemoveThumbnailEntryFiles(projectRoot, root, entry.imagePath);
         ++result.removedEntries;
         result.removedBytes += entry.byteSize;
+    }
+
+    for (auto& [pathKey, removal] : packRemovalsByPath)
+    {
+        (void)pathKey;
+        LoadedThumbnailPack pack;
+        if (!ReadAssetThumbnailPack(removal.packPath, pack.entries, pack.presentations, true))
+            continue;
+        const size_t before = pack.entries.size();
+        for (const auto& cacheKey : removal.cacheKeys)
+            (void)RemovePackEntriesForCacheKey(pack.entries, cacheKey);
+        std::erase_if(pack.presentations, [&](const AssetThumbnailPackPresentation& record) {
+            return removal.cacheKeys.find(record.currentCacheKey) != removal.cacheKeys.end() ||
+                removal.cacheKeys.find(record.previousCacheKey) != removal.cacheKeys.end();
+        });
+        if (pack.entries.empty() && pack.presentations.empty())
+        {
+            (void)NLS::Core::GetFileSystem().Delete(removal.packPath.string(), /*recurse=*/false);
+            InvalidatePackCacheEntry(removal.packPath);
+        }
+        else if (pack.entries.size() != before)
+        {
+            (void)StoreThumbnailPack(
+                projectRoot, root, removal.packPath, pack.entries, pack.presentations);
+        }
+    }
+
+    // Single storage scheme: legacy per-entry JSON/index artifacts are
+    // garbage-collected here instead of being read.
+    for (std::filesystem::recursive_directory_iterator iterator(root, error), end;
+         iterator != end;
+         iterator.increment(error))
+    {
+        if (error)
+        {
+            error.clear();
+            continue;
+        }
+        const auto path = NormalizePath(iterator->path());
+        if (IsPathInside(path, root / "packs") ||
+            !iterator->is_regular_file(error) || error)
+        {
+            error.clear();
+            continue;
+        }
+        const auto extension = path.extension();
+        if (extension != ".json" && extension != ".failure" && extension != ".png")
+            continue;
+        result.removedBytes += FileSizeOrZero(path);
+        (void)NLS::Core::GetFileSystem().Delete(path.string(), /*recurse=*/false);
     }
 
     result.remainingEntries = retainedEntries;

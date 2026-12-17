@@ -7,8 +7,9 @@
 #include <VFX/SystemRenderProxy.h>
 #include <VFX/SpriteRenderer.h>
 #include "SceneRenderOptions.h"
+#include <Rendering/Sprites/SpriteSorting.h>
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 struct ParticleViewInput
 {
@@ -21,6 +22,7 @@ struct ParticleViewInput
     std::string materialError;
     uint64_t ownerId = 0;
     int32_t sortingLayerRank = 0;
+    Render::SpriteSortingScopesPtr sortingGroups;
 };
 
 class NLS_ENGINE_API ParticleSceneRenderer final
@@ -30,8 +32,8 @@ public:
     ~ParticleSceneRenderer();
     ParticleSceneRenderer(const ParticleSceneRenderer&) = delete;
     ParticleSceneRenderer& operator=(const ParticleSceneRenderer&) = delete;
-    bool AppendPass(std::shared_ptr<Render::RHI::RHIDevice> device, Render::Context::RenderScenePackage& package,
-        const Render::FrameGraph::FrozenFrameDescriptor& view, const std::vector<ParticleViewInput>& particles, std::string& error,
+    bool AppendPass(std::shared_ptr<Render::RHIDevice> device, Render::RenderScenePackage& package,
+        const Render::FrozenFrameDescriptor& view, const std::vector<ParticleViewInput>& particles, std::string& error,
         const SceneRenderOptions& options = {});
 private:
     struct State;

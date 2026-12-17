@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Engine::Audio
+namespace NLS::Engine
 {
 struct AudioPcm
 {

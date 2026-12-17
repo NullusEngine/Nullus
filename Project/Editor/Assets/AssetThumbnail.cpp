@@ -4,7 +4,7 @@
 
 #include <utility>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 AssetThumbnail::AssetThumbnail(
     std::weak_ptr<AssetThumbnailPool> pool,

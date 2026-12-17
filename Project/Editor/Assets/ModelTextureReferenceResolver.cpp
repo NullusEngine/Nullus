@@ -7,7 +7,7 @@
 #include <sstream>
 #include <utility>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
@@ -58,7 +58,7 @@ bool CaseInsensitiveMatch(const std::string& lhs, const std::string& rhs)
 
 bool IsTextureCandidate(const ModelTextureAssetCandidate& candidate)
 {
-    return candidate.assetType == NLS::Core::Assets::AssetType::Texture;
+    return candidate.assetType == NLS::Core::AssetType::Texture;
 }
 
 bool HasUsableArtifact(const ModelTextureAssetCandidate& candidate)
@@ -79,7 +79,7 @@ bool IsViableTextureCandidate(
 
 std::string CandidateAssetTypeToken(const ModelTextureAssetCandidate& candidate)
 {
-    return candidate.assetType == NLS::Core::Assets::AssetType::Texture ? "texture" : "unknown";
+    return candidate.assetType == NLS::Core::AssetType::Texture ? "texture" : "unknown";
 }
 
 std::string BuildMappingFingerprintRow(const ModelTextureAssetCandidate& candidate)
@@ -111,15 +111,6 @@ void ApplyProjectTextureResolution(
     result.resourcePath = candidate.artifactPath;
 }
 
-}
-
-std::string ResolveModelTextureBuildTargetPlatform(const std::string& artifactTargetPlatform)
-{
-#if defined(_WIN32)
-    if (artifactTargetPlatform == "editor")
-        return "win64-dx12";
-#endif
-    return artifactTargetPlatform;
 }
 
 void ApplyModelTextureFallback(ResolvedModelTextureReference& result)

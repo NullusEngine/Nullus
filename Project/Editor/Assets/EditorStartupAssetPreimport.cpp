@@ -1,11 +1,18 @@
 #include "Assets/EditorStartupAssetPreimport.h"
+#include "Core/Filesystem/FileSystem.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
-#include "Assets/AssetDatabaseFacade.h"
-#include "Assets/ArtifactDatabaseManifestUtils.h"
+#include "Assets/AssetDatabase.h"
+#include "Assets/ArtifactDatabasePatch.h"
 #include "Assets/EditorAssetDragDropBridge.h"
 #include "Assets/EditorAssetDatabase.h"
 #include "Assets/EditorAssetPath.h"
-#include "Assets/ExternalAssetImporter.h"
+#include "Assets/AssetPipelineVersions.h"
+#include "Assets/AssetTypeRegistry.h"
+#include "Assets/ImporterRegistry.h"
+#include "Assets/ImportedAssetDB.h"
+#include "Serialize/AssetDefinitionSerializer.h"
+#include "Cook/CookTypes.h"
 #include "Debug/Logger.h"
 #include "Guid.h"
 #include "Profiling/Profiler.h"
@@ -40,16 +47,17 @@
 #include <unordered_set>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
 constexpr const char* kProjectStandardPbrShaderPath = "Assets/Engine/Shaders/ShaderLab/StandardPBR.shader";
-constexpr const char* kStartupAssetPreimportStampVersion = "9";
+// Older indexes could certify an owner after only its build inputs were republished.
+constexpr const char* kStartupAssetPreimportStampVersion = "12";
 constexpr const char* kStartupAssetPreimportStampPath = "Library/Editor/StartupAssetPreimport.stamp";
 constexpr std::array<uint8_t, 8u> kStartupAssetPreimportBinaryMagic {
     'N', 'L', 'S', 'S', 'P', 'I', 'D', 'X'};
-constexpr uint32_t kStartupAssetPreimportBinarySchemaVersion = 2u;
+constexpr uint32_t kStartupAssetPreimportBinarySchemaVersion = 4u;
 constexpr uint64_t kMaxStartupAssetPreimportIndexEntryCount = 4u * 1024u * 1024u;
 constexpr uint32_t kMaxStartupAssetPreimportIndexStringSize = 16u * 1024u * 1024u;
 
@@ -66,6 +74,12 @@ struct StartupAssetPreimportSourceEntry
     std::string stamp;
     std::string contentHash;
     std::string fingerprint;
+    // Per-asset import key (INC-01): FNV-1a over the asset's own content
+    // hash, its .meta settings hash, the importer/build-target component for
+    // its asset type, and the content hashes of its manifest dependencies.
+    // This entry is current iff this hash still matches the recomputed one;
+    // there is no global stamp deciding freshness for every asset at once.
+    std::string inputHash;
     std::filesystem::path absolutePath;
 };
 
@@ -97,12 +111,17 @@ struct StartupAssetPreimportDirectoryEntry
 struct StartupAssetPreimportIndex
 {
     std::string projectRoot;
-    std::string importerFingerprint;
+    // Soft signal only: a changed ArtifactDB means another writer may have
+    // touched manifests, so startup re-asks the façade per asset whether its
+    // manifest is still current. It never invalidates source/artifact caches.
     std::string artifactDatabaseStamp;
     std::vector<StartupAssetPreimportSourceEntry> sources;
     std::vector<StartupAssetPreimportDirectoryEntry> sourceDirectories;
     std::vector<StartupAssetPreimportDependencyEntry> dependencies;
     std::vector<StartupAssetPreimportArtifactEntry> artifacts;
+    // Editor asset paths whose import failed but whose source is unchanged;
+    // retained as negative-cache entries so later launches skip them.
+    std::vector<std::string> failedSources;
     bool loadedFromLegacyText = false;
 };
 
@@ -114,6 +133,7 @@ struct StartupAssetPreimportCacheAnalysis
     std::vector<std::string> candidatePreimportAssetPaths;
     std::vector<std::filesystem::path> currentSourceAssetPaths;
     std::vector<StartupAssetPreimportSourceEntry> currentSources;
+    std::vector<StartupAssetPreimportDependencyEntry> currentDependencies;
     std::optional<StartupAssetPreimportIndex> loadedIndex;
     bool patchLoadedIndexOnCacheHit = false;
     bool startupCacheValidatedArtifactPayloads = false;
@@ -223,7 +243,8 @@ void ParallelForStartupCacheItems(const size_t itemCount, Function&& function)
     const auto workerCount = std::min(itemCount, maximumWorkerCount);
     if (workerCount == 1u)
     {
-        function(0u);
+        for (size_t index = 0; index < itemCount; ++index)
+            function(index);
         return;
     }
     std::atomic<size_t> nextIndex {0u};
@@ -574,7 +595,7 @@ bool ArtifactPayloadContentMatchesStartupCache(
         return false;
 
     ++StartupAssetPreimportContentHashReadCountForTestingStorage();
-    const auto storageFileName = NLS::Core::Assets::BuildArtifactStorageFileNameFromFile(path);
+    const auto storageFileName = NLS::Core::BuildArtifactStorageFileNameFromFile(path);
     return !storageFileName.empty() &&
         expectedContentHash == std::string(kSha256Prefix) + storageFileName;
 }
@@ -645,74 +666,67 @@ void LogStartupIndexPatchSkipped(std::string_view reason)
 
 std::filesystem::path GetStartupAssetPreimportStampPath(const std::filesystem::path& projectRoot)
 {
-    return NLS::Core::Assets::NormalizeAssetPath(projectRoot) / kStartupAssetPreimportStampPath;
+    return NLS::Core::NormalizeAssetPath(projectRoot) / kStartupAssetPreimportStampPath;
 }
 
-const std::array<NLS::Core::Assets::AssetType, 12u>& StartupPreimportAssetTypes()
+const std::array<NLS::Core::AssetType, 12u>& StartupPreimportAssetTypes()
 {
     // UI documents, styles and localization tables are ordinary project assets
     // with importers of their own. Leaving them out of this list meant a .ui file
     // received its .meta but never an artifact manifest, so the Inspector object
     // picker had no candidates and the runtime had nothing to load.
-    static constexpr std::array<NLS::Core::Assets::AssetType, 12u> kStartupPreimportAssetTypes = {
-        NLS::Core::Assets::AssetType::ModelScene,
-        NLS::Core::Assets::AssetType::Prefab,
-        NLS::Core::Assets::AssetType::Material,
-        NLS::Core::Assets::AssetType::Texture,
-        NLS::Core::Assets::AssetType::Shader,
-        NLS::Core::Assets::AssetType::UIDocument,
-        NLS::Core::Assets::AssetType::UIStyleSheet,
-        NLS::Core::Assets::AssetType::LocalizationTable,
-        NLS::Core::Assets::AssetType::AnimationClip,
-        NLS::Core::Assets::AssetType::BlendSpace,
-        NLS::Core::Assets::AssetType::BoneMask,
-        NLS::Core::Assets::AssetType::AnimationGraph
+    static constexpr std::array<NLS::Core::AssetType, 12u> kStartupPreimportAssetTypes = {
+        NLS::Core::AssetType::ModelScene,
+        NLS::Core::AssetType::Prefab,
+        NLS::Core::AssetType::Material,
+        NLS::Core::AssetType::Texture,
+        NLS::Core::AssetType::Shader,
+        NLS::Core::AssetType::VisualTreeAsset,
+        NLS::Core::AssetType::UIStyleSheet,
+        NLS::Core::AssetType::LocalizationTable,
+        NLS::Core::AssetType::AnimationClip,
+        NLS::Core::AssetType::BlendSpace,
+        NLS::Core::AssetType::BoneMask,
+        NLS::Core::AssetType::AnimationGraph
     };
     return kStartupPreimportAssetTypes;
 }
 
-bool IsStartupPreimportAssetType(const NLS::Core::Assets::AssetType assetType)
+bool IsStartupPreimportAssetType(const NLS::Core::AssetType assetType)
 {
     const auto& assetTypes = StartupPreimportAssetTypes();
     return std::find(assetTypes.begin(), assetTypes.end(), assetType) != assetTypes.end();
 }
 
-std::string StartupManifestTargetPlatformForAssetType(const NLS::Core::Assets::AssetType assetType)
+std::string StartupCompilerRevisions(NLS::Core::AssetType type, const std::filesystem::path& path)
 {
-    if (assetType == NLS::Core::Assets::AssetType::Texture)
-    {
-#if defined(_WIN32)
-        return "win64-dx12";
-#else
-        return "editor";
-#endif
-    }
-    return "editor";
+    const auto* descriptor = NLS::Core::FindAssetTypeDescriptor(type);
+    if (!descriptor || !descriptor->Has(NLS::Core::AssetTypeCapability::SharedCompiler))
+        return {};
+    const auto* importer = NLS::Core::ImporterRegistry::Instance().SelectImporter(*descriptor, path);
+    if (!importer)
+        return {};
+    return ";cook=" + importer->revision + ";reflection=" + std::to_string(NLS::Core::AssetDefinitionSerializer::EncodingRevision);
 }
 
-std::string ComputeStartupImporterFingerprint()
+// The importer-side component of one asset's input key. Only the inputs
+// that affect this asset type are included, so bumping (say) the texture
+// postprocessor invalidates texture keys and nothing else.
+std::string StartupImporterComponentForAssetType(const NLS::Core::AssetType assetType)
 {
-#if defined(NLS_ENABLE_TEST_HOOKS)
-    ++StartupAssetPreimportImporterFingerprintComputeCountForTestingStorage();
-#endif
     std::ostringstream stream;
-    stream << "startup-manifest-freshness-v1;";
-    for (const auto assetType : StartupPreimportAssetTypes())
+    stream << "importer=" << NLS::Core::GetCurrentImporterVersion(assetType)
+           << ";target=" << NLS::Core::ResolveArtifactTargetPlatform(assetType);
+    if (assetType == NLS::Core::AssetType::Texture)
     {
-        const auto typeValue = static_cast<uint32_t>(assetType);
-        stream << "importer:" << typeValue << '='
-            << NLS::Core::Assets::GetCurrentImporterVersion(assetType)
-            << ';';
-        stream << "build-target:" << typeValue << '='
-            << StartupManifestTargetPlatformForAssetType(assetType)
-            << ';';
+        stream << ";texturePostprocessor=" << NLS::Core::kExternalTextureBuildPipelineDependencyName
+            << ':' << NLS::Core::kExternalTextureBuildPipelineVersion;
     }
-    stream << "postprocessor:" << kExternalTextureBuildPipelineDependencyName << '='
-        << kExternalTexturePostprocessorVersion
-        << ';';
-    stream << "postprocessor:shader-compiler-toolchain="
-        << NLS::Render::ShaderCompiler::BuildShaderCompilerToolchainDependencyFingerprint()
-        << ';';
+    if (assetType == NLS::Core::AssetType::Shader)
+    {
+        stream << ";shaderToolchain="
+            << NLS::Render::BuildShaderCompilerToolchainDependencyFingerprint();
+    }
     return stream.str();
 }
 
@@ -732,128 +746,12 @@ std::string StartupSourceEntryKey(
     return key;
 }
 
-std::string StartupDirectoryEntryKey(
-    const std::string_view rootMount,
-    const std::string_view relativePath)
-{
-    return StartupSourceEntryKey(rootMount, relativePath);
-}
-
 bool ShouldIgnoreStartupSourceTimestampOnlyChange(
     const std::string_view rootMount,
     const std::string_view relativePath)
 {
     return NormalizeEditorAssetPath(std::filesystem::path(rootMount) / std::filesystem::path(relativePath)) ==
         kProjectStandardPbrShaderPath;
-}
-
-struct StartupManifestFreshnessFingerprint
-{
-    std::string namespaceTag;
-    std::unordered_map<std::string, std::string> values;
-};
-
-std::optional<NLS::Core::Assets::AssetType> TryParseStartupManifestFreshnessAssetType(const std::string_view key)
-{
-    constexpr std::string_view kImporterPrefix = "importer:";
-    constexpr std::string_view kBuildTargetPrefix = "build-target:";
-    std::string_view payload;
-    if (key.rfind(kImporterPrefix, 0u) == 0u)
-        payload = key.substr(kImporterPrefix.size());
-    else if (key.rfind(kBuildTargetPrefix, 0u) == 0u)
-        payload = key.substr(kBuildTargetPrefix.size());
-    else
-        return std::nullopt;
-
-    uint32_t rawValue = 0u;
-    std::istringstream stream {std::string(payload)};
-    stream >> rawValue;
-    if (stream.fail())
-        return std::nullopt;
-
-    const auto assetType = static_cast<NLS::Core::Assets::AssetType>(rawValue);
-    return IsStartupPreimportAssetType(assetType)
-        ? std::optional<NLS::Core::Assets::AssetType> {assetType}
-        : std::nullopt;
-}
-
-std::optional<StartupManifestFreshnessFingerprint> ParseStartupManifestFreshnessFingerprint(const std::string& text)
-{
-    StartupManifestFreshnessFingerprint fingerprint;
-    std::stringstream stream(text);
-    std::string token;
-    while (std::getline(stream, token, ';'))
-    {
-        if (token.empty())
-            continue;
-        if (fingerprint.namespaceTag.empty())
-        {
-            fingerprint.namespaceTag = token;
-            continue;
-        }
-
-        const auto separator = token.find('=');
-        if (separator == std::string::npos || separator == 0u || separator + 1u >= token.size())
-            return std::nullopt;
-        fingerprint.values.emplace(token.substr(0u, separator), token.substr(separator + 1u));
-    }
-
-    return fingerprint.namespaceTag.empty()
-        ? std::nullopt
-        : std::optional<StartupManifestFreshnessFingerprint> {std::move(fingerprint)};
-}
-
-std::optional<std::vector<NLS::Core::Assets::AssetType>> TryGetStartupManifestFreshnessAffectedAssetTypes(
-    const std::string& previousFingerprint,
-    const std::string& currentFingerprint)
-{
-    const auto previous = ParseStartupManifestFreshnessFingerprint(previousFingerprint);
-    const auto current = ParseStartupManifestFreshnessFingerprint(currentFingerprint);
-    if (!previous.has_value() || !current.has_value() || previous->namespaceTag != current->namespaceTag)
-        return std::nullopt;
-
-    std::vector<NLS::Core::Assets::AssetType> affectedTypes;
-    std::unordered_set<NLS::Core::Assets::AssetType> uniqueAffectedTypes;
-    std::unordered_set<std::string> keys;
-    for (const auto& [key, _] : previous->values)
-        keys.insert(key);
-    for (const auto& [key, _] : current->values)
-        keys.insert(key);
-
-    for (const auto& key : keys)
-    {
-        const auto previousValue = previous->values.find(key);
-        const auto currentValue = current->values.find(key);
-        const std::string_view previousText = previousValue != previous->values.end() ? previousValue->second : std::string_view {};
-        const std::string_view currentText = currentValue != current->values.end() ? currentValue->second : std::string_view {};
-        if (previousText == currentText)
-            continue;
-
-        if (const auto assetType = TryParseStartupManifestFreshnessAssetType(key); assetType.has_value())
-        {
-            if (uniqueAffectedTypes.insert(*assetType).second)
-                affectedTypes.push_back(*assetType);
-            continue;
-        }
-
-        if (key == std::string("postprocessor:") + kExternalTextureBuildPipelineDependencyName)
-        {
-            if (uniqueAffectedTypes.insert(NLS::Core::Assets::AssetType::Texture).second)
-                affectedTypes.push_back(NLS::Core::Assets::AssetType::Texture);
-            continue;
-        }
-
-        if (key == "postprocessor:shader-compiler-toolchain")
-        {
-            if (uniqueAffectedTypes.insert(NLS::Core::Assets::AssetType::Shader).second)
-                affectedTypes.push_back(NLS::Core::Assets::AssetType::Shader);
-            continue;
-        }
-
-        return std::nullopt;
-    }
-
-    return affectedTypes;
 }
 
 std::filesystem::path ResolveStartupRootMountedPath(
@@ -871,20 +769,25 @@ std::filesystem::path ResolveStartupRootMountedPath(
             continue;
 
         std::error_code error;
-        if (std::filesystem::is_regular_file(root.path, error) && !error)
+        if (NLS::Core::FilesystemQuery::IsRegularFile(root.path).value)
         {
             if (normalizedRelativePath.empty() ||
                 normalizedRelativePath == NormalizeEditorAssetPath(root.path.filename()))
             {
-                const auto normalizedPath = NLS::Core::Assets::NormalizeAssetPath(root.path);
+                const auto normalizedPath = NLS::Core::NormalizeAssetPath(root.path);
                 if (normalizedPath.empty())
                     return {};
                 return normalizedPath;
             }
-            return {};
+            // Several roots can share one mount path (the ShaderLab entries are one
+            // example: each mounts at Assets/Engine/Shaders/ShaderLab but points at a
+            // different single shader file). A file root that does not match this
+            // relative path must not end the search, or the sibling root that does
+            // match never gets a chance to resolve it.
+            continue;
         }
 
-        const auto normalizedPath = NLS::Core::Assets::NormalizeAssetPath(root.path / normalizedRelativePath);
+        const auto normalizedPath = NLS::Core::NormalizeAssetPath(root.path / normalizedRelativePath);
         if (normalizedPath.empty())
             return {};
         return normalizedPath;
@@ -901,7 +804,7 @@ bool IsStartupPreimportSourcePath(const std::filesystem::path& editorAssetPath)
     {
         normalized.resize(normalized.size() - kMetaSuffix.size());
     }
-    return IsStartupPreimportAssetType(NLS::Core::Assets::InferAssetType(normalized));
+    return IsStartupPreimportAssetType(NLS::Core::InferAssetType(normalized));
 }
 
 bool IsStartupMetaPath(const std::string& assetPath)
@@ -909,20 +812,6 @@ bool IsStartupMetaPath(const std::string& assetPath)
     constexpr std::string_view kMetaSuffix = ".meta";
     return assetPath.size() > kMetaSuffix.size() &&
         assetPath.compare(assetPath.size() - kMetaSuffix.size(), kMetaSuffix.size(), kMetaSuffix) == 0;
-}
-
-bool IsStartupManifestFreshnessAffectedSourcePath(
-    const std::string& editorAssetPath,
-    const std::vector<NLS::Core::Assets::AssetType>& affectedTypes)
-{
-    if (affectedTypes.empty())
-        return false;
-
-    auto normalizedPath = NormalizeEditorAssetPath(editorAssetPath);
-    if (IsStartupMetaPath(normalizedPath))
-        normalizedPath.resize(normalizedPath.size() - 5u);
-    const auto assetType = NLS::Core::Assets::InferAssetType(normalizedPath);
-    return std::find(affectedTypes.begin(), affectedTypes.end(), assetType) != affectedTypes.end();
 }
 
 std::vector<EditorAssetRoot> MakeStartupSourceRoots(const std::filesystem::path& projectRoot);
@@ -965,7 +854,7 @@ std::vector<std::string> BuildStartupPreimportCandidateAssetPaths(
         auto normalizedChangedPath = NormalizeEditorAssetPath(changedPath);
         if (IsStartupMetaPath(normalizedChangedPath))
             normalizedChangedPath.resize(normalizedChangedPath.size() - 5u);
-        if (IsStartupPreimportAssetType(NLS::Core::Assets::InferAssetType(normalizedChangedPath)))
+        if (IsStartupPreimportAssetType(NLS::Core::InferAssetType(normalizedChangedPath)))
             candidates.push_back(normalizedChangedPath);
 
         if (!includeDependencyOwners)
@@ -985,7 +874,7 @@ std::vector<std::string> BuildStartupPreimportCandidateAssetPaths(
             [](const std::string& assetPath)
             {
                 return assetPath.empty() ||
-                    !IsStartupPreimportAssetType(NLS::Core::Assets::InferAssetType(assetPath));
+                    !IsStartupPreimportAssetType(NLS::Core::InferAssetType(assetPath));
             }),
         candidates.end());
     std::sort(candidates.begin(), candidates.end());
@@ -1004,7 +893,7 @@ std::vector<std::filesystem::path> ResolveStartupChangedSourceAssetPaths(
         auto normalizedChangedPath = NormalizeEditorAssetPath(changedPath);
         if (IsStartupMetaPath(normalizedChangedPath))
             normalizedChangedPath.resize(normalizedChangedPath.size() - 5u);
-        if (!IsStartupPreimportAssetType(NLS::Core::Assets::InferAssetType(normalizedChangedPath)))
+        if (!IsStartupPreimportAssetType(NLS::Core::InferAssetType(normalizedChangedPath)))
             continue;
 
         std::filesystem::path fallbackPath;
@@ -1013,7 +902,7 @@ std::vector<std::filesystem::path> ResolveStartupChangedSourceAssetPaths(
             const auto mountPath = NormalizeEditorAssetPath(root.mountPath);
             std::string relativePath;
             std::error_code error;
-            if (std::filesystem::is_regular_file(root.path, error) && !error)
+            if (NLS::Core::FilesystemQuery::IsRegularFile(root.path).value)
             {
                 const auto rootEditorPath = NormalizeEditorAssetPath(
                     std::filesystem::path(mountPath) / root.path.filename());
@@ -1037,7 +926,7 @@ std::vector<std::filesystem::path> ResolveStartupChangedSourceAssetPaths(
                 fallbackPath = absolutePath;
 
             error.clear();
-            if (std::filesystem::is_regular_file(absolutePath, error) && !error)
+            if (NLS::Core::FilesystemQuery::IsRegularFile(absolutePath).value)
             {
                 absolutePaths.push_back(absolutePath);
                 fallbackPath.clear();
@@ -1077,7 +966,7 @@ std::vector<EditorAssetRoot> MakeStartupSourceRoots(const std::filesystem::path&
                 root.mountPath / "ShaderLab",
                 root.libraryPath
             });
-            if (std::filesystem::is_regular_file(root.path / "ShaderLab" / "SpriteUnlit.shader"))
+            if (NLS::Core::FilesystemQuery::IsRegularFile(root.path / "ShaderLab" / "SpriteUnlit.shader").value)
                 startupRoots.push_back({
                     root.path / "ShaderLab" / "SpriteUnlit.shader",
                     true,
@@ -1116,11 +1005,11 @@ void CollectStartupSourceEntriesForRoot(
     const std::unordered_map<std::string, StartupAssetPreimportSourceEntry>* previousByKey)
 {
     std::error_code error;
-    if (!std::filesystem::exists(root.path, error) || error)
+    if (!NLS::Core::FilesystemQuery::Exists(root.path).value)
         return;
 
     std::vector<std::filesystem::path> paths;
-    if (std::filesystem::is_regular_file(root.path, error) && !error)
+    if (NLS::Core::FilesystemQuery::IsRegularFile(root.path).value)
     {
         paths.push_back(root.path);
     }
@@ -1148,52 +1037,41 @@ void CollectStartupSourceEntriesForRoot(
         }
     }
 
-    std::sort(paths.begin(), paths.end());
     const auto mountPath = NormalizeEditorAssetPath(root.mountPath);
-    for (const auto& path : paths)
+    const auto first = sources.size();
+    for (auto& path : paths)
     {
         auto relativePath = path.lexically_relative(root.path);
         if (relativePath.empty() || relativePath == ".")
             relativePath = path.filename();
-        const auto relativeEditorPath = NormalizeEditorAssetPath(relativePath);
+        auto relativeEditorPath = NormalizeEditorAssetPath(relativePath);
         const auto editorAssetPath = NormalizeEditorAssetPath(std::filesystem::path(mountPath) / relativeEditorPath);
-        if (!IsStartupPreimportSourcePath(editorAssetPath))
-            continue;
+        if (IsStartupPreimportSourcePath(editorAssetPath))
+            sources.push_back({mountPath, std::move(relativeEditorPath), {}, {}, {}, {}, std::move(path)});
+    }
 
-        const auto metadata = FileMetadataForStartupCache(path);
-        if (!metadata.has_value())
-            continue;
-
-        std::string contentHash;
+    ParallelForStartupCacheItems(sources.size() - first, [&](const size_t index)
+                                 {
+        auto& source = sources[first + index];
+        const auto metadata = FileMetadataForStartupCache(source.absolutePath);
+        if (!metadata)
+            return;
+        source.stamp = metadata->stamp;
+        source.fingerprint = metadata->fingerprint;
         if (previousByKey)
         {
-            const auto previous = previousByKey->find(StartupSourceEntryKey(mountPath, relativeEditorPath));
-            contentHash = ResolveStartupContentHash(
-                path,
-                metadata->fingerprint,
-                previous != previousByKey->end() ? previous->second.fingerprint : std::string {},
-                previous != previousByKey->end() ? previous->second.contentHash : std::string {});
-            if (contentHash.empty())
+            const auto previous = previousByKey->find(StartupSourceEntryKey(source.rootMount, source.relativePath));
+            if (previous != previousByKey->end())
             {
-                continue;
+                source.contentHash = ResolveStartupContentHash(
+                    source.absolutePath, source.fingerprint, previous->second.fingerprint, previous->second.contentHash);
+                return;
             }
         }
-        else
-        {
-            contentHash = FileContentHashForStartupCache(path);
-        }
-
-        if (contentHash.empty())
-            continue;
-        sources.push_back({
-            mountPath,
-            relativeEditorPath,
-            metadata->stamp,
-            contentHash,
-            metadata->fingerprint,
-            path
-        });
-    }
+        source.contentHash = FileContentHashForStartupCache(source.absolutePath); });
+    sources.erase(std::remove_if(sources.begin() + first, sources.end(), [](const auto& source)
+                                 { return source.contentHash.empty(); }),
+                  sources.end());
 }
 
 struct StartupSourceCollection
@@ -1206,7 +1084,7 @@ std::optional<StartupSourceCollection> CollectStartupSourceEntries(
     const std::filesystem::path& projectRoot,
     const std::unordered_map<std::string, StartupAssetPreimportSourceEntry>* previousByKey = nullptr)
 {
-    const auto normalizedProjectRoot = NLS::Core::Assets::NormalizeAssetPath(projectRoot);
+    const auto normalizedProjectRoot = NLS::Core::NormalizeAssetPath(projectRoot);
     if (normalizedProjectRoot.empty() || normalizedProjectRoot == normalizedProjectRoot.root_path())
         return std::nullopt;
 
@@ -1313,6 +1191,7 @@ std::optional<StartupSourceCollection> TryCollectStartupSourceEntriesFromIndex(
                     previous->second.stamp,
                     previous->second.contentHash,
                     previous->second.fingerprint,
+                    {},
                     absolutePath
                 };
                 return;
@@ -1347,6 +1226,7 @@ std::optional<StartupSourceCollection> TryCollectStartupSourceEntriesFromIndex(
                     previous->second.stamp,
                     previous->second.contentHash,
                     previous->second.fingerprint,
+                    {},
                     absolutePath
                 };
                 return;
@@ -1358,6 +1238,7 @@ std::optional<StartupSourceCollection> TryCollectStartupSourceEntriesFromIndex(
                 metadata->stamp,
                 contentHash,
                 metadata->fingerprint,
+                {},
                 absolutePath
             };
         });
@@ -1380,11 +1261,11 @@ std::filesystem::path ResolveStartupArtifactPath(
     const std::filesystem::path& projectRoot,
     const std::string& artifactPath)
 {
-    const auto path = NLS::Core::Assets::NormalizeAssetPath(artifactPath);
+    const auto path = NLS::Core::NormalizeAssetPath(artifactPath);
     if (path.empty())
         return {};
 
-    const auto artifactRoot = NLS::Core::Assets::NormalizeAssetPath(projectRoot / "Library" / "Artifacts");
+    const auto artifactRoot = NLS::Core::NormalizeAssetPath(projectRoot / "Library" / "Artifacts");
     if (artifactRoot.empty())
         return {};
     if (!path.is_absolute())
@@ -1410,43 +1291,6 @@ bool SourceEntriesEqual(
     for (size_t index = 0u; index < lhs.size(); ++index)
     {
         if (lhs[index].rootMount != rhs[index].rootMount ||
-            lhs[index].relativePath != rhs[index].relativePath ||
-            lhs[index].stamp != rhs[index].stamp ||
-            lhs[index].contentHash != rhs[index].contentHash)
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool ArtifactEntriesEqual(
-    const std::vector<StartupAssetPreimportArtifactEntry>& lhs,
-    const std::vector<StartupAssetPreimportArtifactEntry>& rhs)
-{
-    if (lhs.size() != rhs.size())
-        return false;
-    for (size_t index = 0u; index < lhs.size(); ++index)
-    {
-        if (lhs[index].relativePath != rhs[index].relativePath ||
-            lhs[index].stamp != rhs[index].stamp ||
-            lhs[index].contentHash != rhs[index].contentHash)
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool DependencyEntriesEqual(
-    const std::vector<StartupAssetPreimportDependencyEntry>& lhs,
-    const std::vector<StartupAssetPreimportDependencyEntry>& rhs)
-{
-    if (lhs.size() != rhs.size())
-        return false;
-    for (size_t index = 0u; index < lhs.size(); ++index)
-    {
-        if (lhs[index].ownerAssetPath != rhs[index].ownerAssetPath ||
             lhs[index].relativePath != rhs[index].relativePath ||
             lhs[index].stamp != rhs[index].stamp ||
             lhs[index].contentHash != rhs[index].contentHash)
@@ -1508,6 +1352,7 @@ void SortStartupDependencyEntries(std::vector<StartupAssetPreimportDependencyEnt
 
 std::filesystem::path ResolveStartupDependencyPath(
     const std::filesystem::path& projectRoot,
+    const std::vector<EditorAssetRoot>& roots,
     const std::string& dependencyPath)
 {
     const auto normalized = std::filesystem::path(NormalizeEditorAssetPath(dependencyPath));
@@ -1518,7 +1363,12 @@ std::filesystem::path ResolveStartupDependencyPath(
         if (part == "..")
             return {};
     }
-    return NLS::Core::Assets::NormalizeAssetPath(projectRoot / normalized);
+    // Shader include dependencies use logical asset paths, including read-only
+    // mounts such as Assets/Engine/Shaders. They need the same resolution as
+    // their owning shader, otherwise an engine include update leaves old bytecode current.
+    if (const auto mounted = ResolveEditorAssetPath(roots, normalized.generic_string()); !mounted.empty())
+        return mounted;
+    return NLS::Core::NormalizeAssetPath(projectRoot / normalized);
 }
 
 std::vector<StartupAssetPreimportDependencyEntry> CollectStartupDependencyEntriesFromIndex(
@@ -1527,11 +1377,13 @@ std::vector<StartupAssetPreimportDependencyEntry> CollectStartupDependencyEntrie
 {
     std::vector<StartupAssetPreimportDependencyEntry> dependencies;
     dependencies.reserve(index.dependencies.size());
+    const auto roots = MakeProjectEditorAssetRoots(projectRoot);
     std::vector<std::filesystem::path> dependencyPaths(index.dependencies.size());
     for (size_t dependencyIndex = 0u; dependencyIndex < index.dependencies.size(); ++dependencyIndex)
     {
         dependencyPaths[dependencyIndex] = ResolveStartupDependencyPath(
             projectRoot,
+            roots,
             index.dependencies[dependencyIndex].relativePath);
     }
 
@@ -1563,18 +1415,10 @@ std::vector<StartupAssetPreimportDependencyEntry> CollectStartupDependencyEntrie
         const auto metadata = FileMetadataForStartupCache(absolutePath);
         if (!metadata.has_value())
             continue;
-        if (metadata->stamp != dependency.stamp)
-        {
-            dependencies.push_back({
-                dependency.ownerAssetPath,
-                NormalizeEditorAssetPath(dependency.relativePath),
-                metadata->stamp,
-                {},
-                {}
-            });
-            continue;
-        }
 
+        // A changed stamp (including timestamp-only touches) resolves the
+        // real content hash: owners are invalidated by content, below, not
+        // by metadata noise.
         const auto contentHash = ResolveStartupContentHash(
             absolutePath,
             metadata->fingerprint,
@@ -1604,19 +1448,20 @@ struct StartupDependencyCandidate
 void AppendStartupDependencyCandidates(
     std::vector<StartupDependencyCandidate>& candidates,
     const std::filesystem::path& projectRoot,
+    const std::vector<EditorAssetRoot>& roots,
     const std::string& ownerAssetPath,
-    const NLS::Core::Assets::ArtifactManifest& manifest)
+    const NLS::Core::ArtifactManifest& manifest)
 {
     for (const auto& dependency : manifest.dependencies)
     {
-        if (dependency.kind != NLS::Core::Assets::AssetDependencyKind::SourceFileHash)
+        if (dependency.kind != NLS::Core::AssetDependencyKind::SourceFileHash)
             continue;
 
         const auto relativePath = NormalizeEditorAssetPath(dependency.value);
         if (relativePath.empty() || relativePath == NormalizeEditorAssetPath(ownerAssetPath))
             continue;
 
-        const auto absolutePath = ResolveStartupDependencyPath(projectRoot, relativePath);
+        const auto absolutePath = ResolveStartupDependencyPath(projectRoot, roots, relativePath);
         candidates.push_back({
             NormalizeEditorAssetPath(ownerAssetPath),
             relativePath,
@@ -1625,14 +1470,127 @@ void AppendStartupDependencyCandidates(
     }
 }
 
+// Computes the per-asset input key for every source entry from data already
+// collected for the index (own content hashes, sibling .meta content hashes,
+// dependency content hashes) plus the importer component for the asset type.
+// No file reads happen here, so cache validation stays on its fast path.
+void AssignStartupSourceInputHashes(
+    std::vector<StartupAssetPreimportSourceEntry>& sources,
+    const std::vector<StartupAssetPreimportDependencyEntry>& dependencies)
+{
+    std::unordered_map<std::string, std::string> contentHashBySourceKey;
+    contentHashBySourceKey.reserve(sources.size());
+    for (const auto& source : sources)
+        contentHashBySourceKey.emplace(StartupSourceEntryKey(source.rootMount, source.relativePath), source.contentHash);
+
+    std::unordered_map<std::string, std::string> dependencyPartByOwner;
+    for (const auto& dependency : dependencies)
+    {
+        auto& part = dependencyPartByOwner[NormalizeEditorAssetPath(dependency.ownerAssetPath)];
+        part += NormalizeEditorAssetPath(dependency.relativePath);
+        part.push_back('=');
+        part += dependency.contentHash;
+        part.push_back(';');
+    }
+
+    constexpr std::string_view kMetaSuffix = ".meta";
+    for (auto& source : sources)
+    {
+        const auto editorAssetPath = ToStartupEditorAssetPath(source);
+        const bool isMeta = editorAssetPath.size() > kMetaSuffix.size() &&
+            std::string_view(editorAssetPath).substr(editorAssetPath.size() - kMetaSuffix.size()) == kMetaSuffix;
+        const auto assetPath = isMeta
+            ? editorAssetPath.substr(0u, editorAssetPath.size() - kMetaSuffix.size())
+            : editorAssetPath;
+        const auto assetType = NLS::Core::InferAssetType(assetPath);
+
+        std::string settingsHash;
+        if (!isMeta)
+        {
+            const auto metaKey = StartupSourceEntryKey(source.rootMount, source.relativePath + ".meta");
+            if (const auto found = contentHashBySourceKey.find(metaKey); found != contentHashBySourceKey.end())
+                settingsHash = found->second;
+        }
+
+        std::string dependencyPart;
+        if (const auto found = dependencyPartByOwner.find(assetPath); found != dependencyPartByOwner.end())
+            dependencyPart = found->second;
+
+        std::string canonical = "startup-asset-input-v1;type=";
+        canonical += std::to_string(static_cast<uint32_t>(assetType));
+        canonical += ";content=";
+        canonical += source.contentHash;
+        canonical += ";settings=";
+        canonical += settingsHash;
+        canonical += ";importer=";
+        canonical += StartupImporterComponentForAssetType(assetType);
+        canonical += StartupCompilerRevisions(assetType, assetPath);
+        canonical += ";deps=";
+        canonical += dependencyPart;
+
+        uint64_t hash = 1469598103934665603ull;
+        for (const char character : canonical)
+        {
+            hash ^= static_cast<uint8_t>(character);
+            hash *= 1099511628211ull;
+        }
+        source.inputHash = "input-fnv1a64:" + std::to_string(hash);
+    }
+}
+
+// A targeted source refresh can omit unchanged owners. Inspect the committed
+// catalog after publication so a new texture hash is visible to its consumers.
+std::optional<std::vector<std::string>> StaleStartupBuildInputOwners(const std::filesystem::path& projectRoot)
+{
+    NLS::Core::ImportedAssetDB catalog;
+    const auto path = NLS::Core::ArtifactDatabasePathForProject(projectRoot);
+    if (!catalog.Load(path))
+        return std::nullopt;
+
+    std::unordered_set<NLS::Core::AssetId> visited;
+    std::vector<std::string> stale;
+    for (const auto& record : catalog.GetRecords())
+    {
+        if (visited.contains(record.sourceAssetId) || record.sourcePath.empty())
+            continue;
+        const auto type = NLS::Core::InferAssetType(record.sourcePath);
+        if (!IsStartupPreimportAssetType(type) || record.targetPlatform != NLS::Core::ResolveArtifactTargetPlatform(type))
+            continue;
+        visited.insert(record.sourceAssetId);
+        const auto manifest = catalog.BuildManifestForSource(record.sourceAssetId, record.targetPlatform);
+        if (!manifest || NLS::Cook::AssetCompiler::AreArtifactBuildInputsCurrent(*manifest, catalog))
+            continue;
+        const auto sourcePath = NormalizeEditorAssetPath(record.sourcePath);
+        if (sourcePath.starts_with("Assets/") && NLS::Core::FilesystemQuery::IsRegularFile(projectRoot / sourcePath).value)
+            stale.push_back(sourcePath);
+    }
+    return stale;
+}
+
 std::optional<StartupAssetPreimportIndex> BuildStartupAssetPreimportIndex(
     const std::filesystem::path& projectRoot,
-    AssetDatabaseFacade& database,
-    const StartupAssetPreimportIndex* previousIndex = nullptr)
+    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
+    const StartupAssetPreimportIndex* previousIndex = nullptr,
+    const std::unordered_set<std::string>* failedSourcePaths = nullptr,
+    std::vector<std::string>* staleOwners = nullptr)
 {
-    const auto normalizedProjectRoot = NLS::Core::Assets::NormalizeAssetPath(projectRoot);
+    NLS_PROFILE_NAMED_SCOPE("AssetPreimport::BuildIndex");
+    const auto normalizedProjectRoot = NLS::Core::NormalizeAssetPath(projectRoot);
     if (normalizedProjectRoot.empty() || normalizedProjectRoot == normalizedProjectRoot.root_path())
         return std::nullopt;
+
+    auto outdated = StaleStartupBuildInputOwners(normalizedProjectRoot);
+    if (!outdated)
+        return std::nullopt;
+    if (failedSourcePaths)
+        std::erase_if(*outdated, [&](const auto& path)
+                      { return failedSourcePaths->contains(path); });
+    if (!outdated->empty())
+    {
+        if (staleOwners)
+            *staleOwners = std::move(*outdated);
+        return std::nullopt;
+    }
 
     std::unordered_map<std::string, StartupAssetPreimportSourceEntry> previousSourcesByKey;
     if (previousIndex != nullptr)
@@ -1650,13 +1608,20 @@ std::optional<StartupAssetPreimportIndex> BuildStartupAssetPreimportIndex(
 
     StartupAssetPreimportIndex index;
     index.projectRoot = normalizedProjectRoot.generic_string();
-    index.importerFingerprint = ComputeStartupImporterFingerprint();
-    index.artifactDatabaseStamp = GetArtifactDatabaseDataFileStamp(GetProjectArtifactDatabasePath(normalizedProjectRoot));
+    index.artifactDatabaseStamp = NLS::Core::ArtifactDatabaseDataFileStamp(
+        NLS::Core::ArtifactDatabasePathForProject(normalizedProjectRoot));
     index.sources = std::move(sources->sources);
     index.sourceDirectories = std::move(sources->sourceDirectories);
-    if (index.artifactDatabaseStamp.empty())
-        return std::nullopt;
-
+    if (failedSourcePaths != nullptr && !failedSourcePaths->empty())
+    {
+        index.failedSources.assign(failedSourcePaths->begin(), failedSourcePaths->end());
+        std::sort(index.failedSources.begin(), index.failedSources.end());
+    }
+    // Failed sources stay in the index as negative-cache entries: their
+    // source stamps let the next analysis recognize them as unchanged and
+    // skip re-importing (and re-failing) them until the source or importer
+    // actually changes. They appear in failedSources above and intentionally
+    // have no artifact entries below.
     struct ArtifactMetadataCandidate
     {
         std::filesystem::path absolutePath;
@@ -1665,26 +1630,34 @@ std::optional<StartupAssetPreimportIndex> BuildStartupAssetPreimportIndex(
     };
     std::vector<ArtifactMetadataCandidate> artifactCandidates;
     std::vector<StartupDependencyCandidate> dependencyCandidates;
+    const auto dependencyRoots = MakeProjectEditorAssetRoots(normalizedProjectRoot);
     for (const auto& source : index.sources)
     {
         const auto assetPath = ToStartupEditorAssetPath(source);
-        if (!IsStartupPreimportAssetType(NLS::Core::Assets::InferAssetType(assetPath)))
+        if (!IsStartupPreimportAssetType(NLS::Core::InferAssetType(assetPath)))
             continue;
-        if (database.AssetPathToGUID(assetPath).empty())
+        if (NLS::Editor::AssetDatabase::AssetPathToGUID(assetPath, databaseRoots).empty())
             continue;
 
-        const auto manifest = database.GetArtifactManifestForAssetPath(assetPath);
+        const auto manifest = NLS::Editor::AssetDatabase::GetResolvedArtifactManifestForAssetPath(assetPath, databaseRoots);
         if (!manifest.has_value())
+        {
+            if (failedSourcePaths != nullptr && failedSourcePaths->contains(assetPath))
+                continue;
+            return std::nullopt;
+        }
+        if (!NLS::Cook::AssetCompiler::ArePublishedCookRevisionsCurrent(*manifest, source.absolutePath))
             return std::nullopt;
         AppendStartupDependencyCandidates(
             dependencyCandidates,
             normalizedProjectRoot,
+            dependencyRoots,
             assetPath,
             *manifest);
 
         for (const auto& artifact : manifest->subAssets)
         {
-            const auto absoluteArtifactPath = database.ResolveArtifactPathAtPath(assetPath, artifact.subAssetKey);
+            const std::filesystem::path absoluteArtifactPath(artifact.artifactPath);
             if (absoluteArtifactPath.empty() ||
                 artifact.contentHash.empty())
             {
@@ -1693,12 +1666,19 @@ std::optional<StartupAssetPreimportIndex> BuildStartupAssetPreimportIndex(
 
             artifactCandidates.push_back({
                 absoluteArtifactPath,
-                NLS::Core::Assets::NormalizeAssetPath(absoluteArtifactPath).generic_string(),
+                NLS::Core::NormalizeAssetPath(absoluteArtifactPath).generic_string(),
                 artifact.contentHash
             });
         }
     }
 
+    std::unordered_map<std::string, const StartupAssetPreimportDependencyEntry*> previousDependencies;
+    if (previousIndex)
+    {
+        previousDependencies.reserve(previousIndex->dependencies.size());
+        for (const auto& dependency : previousIndex->dependencies)
+            previousDependencies.emplace(dependency.relativePath, &dependency);
+    }
     std::vector<std::optional<StartupFileMetadata>> dependencyMetadata(dependencyCandidates.size());
     std::vector<std::string> dependencyContentHashes(dependencyCandidates.size());
     ParallelForStartupCacheItems(
@@ -1707,7 +1687,15 @@ std::optional<StartupAssetPreimportIndex> BuildStartupAssetPreimportIndex(
         {
             const auto& candidate = dependencyCandidates[dependencyIndex];
             dependencyMetadata[dependencyIndex] = FileMetadataForStartupCache(candidate.absolutePath);
-            dependencyContentHashes[dependencyIndex] = FileContentHashForStartupCache(candidate.absolutePath);
+            const auto& metadata = dependencyMetadata[dependencyIndex];
+            if (!metadata)
+                return;
+            const auto previous = previousDependencies.find(candidate.relativePath);
+            if (previous == previousDependencies.end())
+                dependencyContentHashes[dependencyIndex] = FileContentHashForStartupCache(candidate.absolutePath);
+            else
+                dependencyContentHashes[dependencyIndex] = ResolveStartupContentHash(
+                    candidate.absolutePath, metadata->fingerprint, previous->second->fingerprint, previous->second->contentHash);
         });
     index.dependencies.reserve(dependencyCandidates.size());
     for (size_t dependencyIndex = 0u; dependencyIndex < dependencyCandidates.size(); ++dependencyIndex)
@@ -1766,71 +1754,8 @@ std::optional<StartupAssetPreimportIndex> BuildStartupAssetPreimportIndex(
             }),
         index.dependencies.end());
     SortStartupArtifactEntries(index.artifacts);
+    AssignStartupSourceInputHashes(index.sources, index.dependencies);
     return index;
-}
-
-std::optional<StartupAssetPreimportSourceEntry> BuildStartupSourceEntryForEditorPath(
-    const std::filesystem::path& projectRoot,
-    const std::string& editorAssetPath,
-    const std::unordered_map<std::string, StartupAssetPreimportSourceEntry>& previousByKey)
-{
-    const auto normalizedEditorPath = NormalizeEditorAssetPath(editorAssetPath);
-    if (normalizedEditorPath.empty() || !IsStartupPreimportSourcePath(normalizedEditorPath))
-        return std::nullopt;
-
-    const auto roots = MakeStartupSourceRoots(projectRoot);
-    for (const auto& root : roots)
-    {
-        const auto mountPath = NormalizeEditorAssetPath(root.mountPath);
-        std::string relativePath;
-        std::error_code error;
-        if (std::filesystem::is_regular_file(root.path, error) && !error)
-        {
-            const auto rootEditorPath = NormalizeEditorAssetPath(
-                std::filesystem::path(mountPath) / root.path.filename());
-            if (rootEditorPath != normalizedEditorPath)
-                continue;
-            relativePath = NormalizeEditorAssetPath(root.path.filename());
-        }
-        else
-        {
-            const auto mountPrefix = mountPath + "/";
-            if (normalizedEditorPath.rfind(mountPrefix, 0u) != 0u)
-                continue;
-            relativePath = NormalizeEditorAssetPath(normalizedEditorPath.substr(mountPrefix.size()));
-        }
-
-        const auto absolutePath = ResolveStartupRootMountedPath(
-            roots,
-            mountPath,
-            relativePath);
-        if (absolutePath.empty())
-            continue;
-
-        const auto metadata = FileMetadataForStartupCache(absolutePath);
-        if (!metadata.has_value())
-            continue;
-
-        const auto previous = previousByKey.find(StartupSourceEntryKey(mountPath, relativePath));
-        const auto contentHash = ResolveStartupContentHash(
-            absolutePath,
-            metadata->fingerprint,
-            previous != previousByKey.end() ? previous->second.fingerprint : std::string {},
-            previous != previousByKey.end() ? previous->second.contentHash : std::string {});
-        if (contentHash.empty())
-            continue;
-
-        return StartupAssetPreimportSourceEntry {
-            mountPath,
-            relativePath,
-            metadata->stamp,
-            contentHash,
-            metadata->fingerprint,
-            absolutePath
-        };
-    }
-
-    return std::nullopt;
 }
 
 bool TryPatchStartupAssetPreimportIndexForEmptyPlan(
@@ -1848,146 +1773,68 @@ bool TryPatchStartupAssetPreimportIndexForEmptyPlan(
         LogStartupIndexPatchSkipped("no-changed-source-list");
         return false;
     }
-    if (cacheAnalysis.changedSourcePaths->empty())
+    const bool artifactDatabaseStampOnly =
+        cacheAnalysis.profile.missReason == "artifact-database-stamp-mismatch";
+    if (!artifactDatabaseStampOnly && cacheAnalysis.changedSourcePaths->empty())
     {
         LogStartupIndexPatchSkipped("empty-changed-source-list");
         return false;
     }
-    if (cacheAnalysis.profile.missReason != "source-mismatch" &&
-        cacheAnalysis.profile.missReason != "manifest-freshness-mismatch")
+    if (!artifactDatabaseStampOnly &&
+        cacheAnalysis.profile.missReason != "source-mismatch" &&
+        cacheAnalysis.profile.missReason != "input-hash-mismatch")
     {
         LogStartupIndexPatchSkipped("miss-reason-" + cacheAnalysis.profile.missReason);
         return false;
     }
 
-    // Cache analysis has already checked source layout, source metadata/content,
-    // dependencies, ArtifactDB, and artifact payloads. Do not hash each changed
-    // source a second time merely to update its metadata in the index.
-    if (cacheAnalysis.profile.missReason == "source-mismatch")
+    // Cache analysis has already validated source layout, source content,
+    // per-asset input keys, dependencies and artifact payloads. When the
+    // facade planned no imports, patching only refreshes stamps/keys in the
+    // index; do not re-read files here.
+    if (cacheAnalysis.currentSources.empty())
     {
-        if (cacheAnalysis.currentSources.empty())
-        {
-            LogStartupIndexPatchSkipped("no-validated-current-sources");
-            return false;
-        }
-        if (cacheAnalysis.currentSources.size() != cacheAnalysis.loadedIndex->sources.size())
-        {
-            LogStartupIndexPatchSkipped("validated-source-count-mismatch");
-            return false;
-        }
-
-        std::unordered_map<std::string, const StartupAssetPreimportSourceEntry*> previousByKey;
-        previousByKey.reserve(cacheAnalysis.loadedIndex->sources.size());
-        for (const auto& source : cacheAnalysis.loadedIndex->sources)
-            previousByKey.emplace(SourceEntryKey(source), &source);
-
-        for (const auto& currentSource : cacheAnalysis.currentSources)
-        {
-            const auto previous = previousByKey.find(SourceEntryKey(currentSource));
-            if (previous == previousByKey.end())
-            {
-                LogStartupIndexPatchSkipped("validated-source-not-indexed");
-                return false;
-            }
-            if (currentSource.contentHash.empty())
-            {
-                LogStartupIndexPatchSkipped("validated-source-content-unavailable");
-                return false;
-            }
-            if (!previous->second->contentHash.empty() &&
-                previous->second->contentHash != currentSource.contentHash)
-            {
-                LogStartupIndexPatchSkipped("validated-source-content-mismatch");
-                return false;
-            }
-        }
-
-        StartupAssetPreimportIndex patchedIndex = *cacheAnalysis.loadedIndex;
-        patchedIndex.sources = cacheAnalysis.currentSources;
-        std::sort(
-            patchedIndex.sources.begin(),
-            patchedIndex.sources.end(),
-            [](const auto& lhs, const auto& rhs)
-            {
-                return std::tie(lhs.rootMount, lhs.relativePath, lhs.stamp, lhs.contentHash) <
-                    std::tie(rhs.rootMount, rhs.relativePath, rhs.stamp, rhs.contentHash);
-            });
-        if (!WriteStartupAssetPreimportIndex(stampPath, patchedIndex))
-        {
-            LogStartupIndexPatchSkipped("write-failed");
-            return false;
-        }
-
-        ++StartupAssetPreimportPatchedIndexWriteCountForTestingStorage();
-        return true;
-    }
-
-    const auto normalizedProjectRoot = NLS::Core::Assets::NormalizeAssetPath(projectRoot);
-    if (normalizedProjectRoot.empty())
-    {
-        LogStartupIndexPatchSkipped("empty-project-root");
+        LogStartupIndexPatchSkipped("no-validated-current-sources");
         return false;
     }
-    if (!StartupSourceDirectoriesMatchIndex(MakeStartupSourceRoots(normalizedProjectRoot), *cacheAnalysis.loadedIndex))
+    if (cacheAnalysis.currentSources.size() != cacheAnalysis.loadedIndex->sources.size())
     {
-        LogStartupIndexPatchSkipped("source-directory-mismatch");
+        LogStartupIndexPatchSkipped("validated-source-count-mismatch");
         return false;
+    }
+
+    std::unordered_map<std::string, const StartupAssetPreimportSourceEntry*> previousByKey;
+    previousByKey.reserve(cacheAnalysis.loadedIndex->sources.size());
+    for (const auto& source : cacheAnalysis.loadedIndex->sources)
+        previousByKey.emplace(SourceEntryKey(source), &source);
+
+    for (const auto& currentSource : cacheAnalysis.currentSources)
+    {
+        const auto previous = previousByKey.find(SourceEntryKey(currentSource));
+        if (previous == previousByKey.end())
+        {
+            LogStartupIndexPatchSkipped("validated-source-not-indexed");
+            return false;
+        }
+        if (currentSource.contentHash.empty())
+        {
+            LogStartupIndexPatchSkipped("validated-source-content-unavailable");
+            return false;
+        }
+        if (!previous->second->contentHash.empty() &&
+            previous->second->contentHash != currentSource.contentHash)
+        {
+            // Genuine content changes must go through import + full rebuild,
+            // never an in-place patch that would mark them current.
+            LogStartupIndexPatchSkipped("validated-source-content-mismatch");
+            return false;
+        }
     }
 
     StartupAssetPreimportIndex patchedIndex = *cacheAnalysis.loadedIndex;
-    patchedIndex.importerFingerprint = ComputeStartupImporterFingerprint();
-    patchedIndex.artifactDatabaseStamp = GetArtifactDatabaseDataFileStamp(GetProjectArtifactDatabasePath(normalizedProjectRoot));
-    if (patchedIndex.artifactDatabaseStamp.empty())
-    {
-        LogStartupIndexPatchSkipped("artifact-database-stamp-unavailable");
-        return false;
-    }
-    std::unordered_map<std::string, size_t> sourceIndexByKey;
-    sourceIndexByKey.reserve(patchedIndex.sources.size());
-    std::unordered_map<std::string, StartupAssetPreimportSourceEntry> previousByKey;
-    previousByKey.reserve(patchedIndex.sources.size());
-    for (size_t index = 0u; index < patchedIndex.sources.size(); ++index)
-    {
-        const auto key = SourceEntryKey(patchedIndex.sources[index]);
-        sourceIndexByKey.emplace(key, index);
-        previousByKey.emplace(key, patchedIndex.sources[index]);
-    }
-
-    for (const auto& changedSourcePath : *cacheAnalysis.changedSourcePaths)
-    {
-        const auto currentSource = BuildStartupSourceEntryForEditorPath(
-            normalizedProjectRoot,
-            NormalizeEditorAssetPath(changedSourcePath),
-            previousByKey);
-        if (!currentSource.has_value())
-        {
-            LogStartupIndexPatchSkipped("changed-source-unavailable:" + NormalizeEditorAssetPath(changedSourcePath));
-            return false;
-        }
-
-        const auto key = SourceEntryKey(*currentSource);
-        const auto existing = sourceIndexByKey.find(key);
-        if (existing == sourceIndexByKey.end())
-        {
-            LogStartupIndexPatchSkipped("changed-source-not-indexed:" + key);
-            return false;
-        }
-        const auto& previousContentHash = patchedIndex.sources[existing->second].contentHash;
-        if (!previousContentHash.empty() &&
-            previousContentHash != currentSource->contentHash &&
-            cacheAnalysis.profile.missReason != "manifest-freshness-mismatch")
-        {
-            LogStartupIndexPatchSkipped("changed-source-content-mismatch:" + key);
-            return false;
-        }
-        if (currentSource->contentHash.empty())
-        {
-            LogStartupIndexPatchSkipped("changed-source-content-unavailable:" + key);
-            return false;
-        }
-        patchedIndex.sources[existing->second] = *currentSource;
-    }
-
+    patchedIndex.artifactDatabaseStamp = NLS::Core::ArtifactDatabaseDataFileStamp(
+        NLS::Core::ArtifactDatabasePathForProject(projectRoot));
+    patchedIndex.sources = cacheAnalysis.currentSources;
     std::sort(
         patchedIndex.sources.begin(),
         patchedIndex.sources.end(),
@@ -1996,6 +1843,38 @@ bool TryPatchStartupAssetPreimportIndexForEmptyPlan(
             return std::tie(lhs.rootMount, lhs.relativePath, lhs.stamp, lhs.contentHash) <
                 std::tie(rhs.rootMount, rhs.relativePath, rhs.stamp, rhs.contentHash);
         });
+    if (!cacheAnalysis.currentDependencies.empty() || !patchedIndex.dependencies.empty())
+        patchedIndex.dependencies = cacheAnalysis.currentDependencies;
+
+    // A failed source whose input key changed is no longer a negative-cache
+    // entry; drop it so the next analysis replans it normally.
+    if (!patchedIndex.failedSources.empty())
+    {
+        std::vector<std::string> retainedFailedSources;
+        retainedFailedSources.reserve(patchedIndex.failedSources.size());
+        for (const auto& failedSource : patchedIndex.failedSources)
+        {
+            const auto normalizedFailed = NormalizeEditorAssetPath(failedSource);
+            bool inputChanged = true;
+            for (const auto& previousSource : cacheAnalysis.loadedIndex->sources)
+            {
+                if (ToStartupEditorAssetPath(previousSource) != normalizedFailed)
+                    continue;
+                for (const auto& currentSource : cacheAnalysis.currentSources)
+                {
+                    if (ToStartupEditorAssetPath(currentSource) == normalizedFailed)
+                    {
+                        inputChanged = currentSource.inputHash != previousSource.inputHash;
+                        break;
+                    }
+                }
+                break;
+            }
+            if (!inputChanged)
+                retainedFailedSources.push_back(failedSource);
+        }
+        patchedIndex.failedSources = std::move(retainedFailedSources);
+    }
 
     if (!WriteStartupAssetPreimportIndex(stampPath, patchedIndex))
     {
@@ -2125,7 +2004,8 @@ std::optional<std::vector<uint8_t>> SerializeStartupAssetPreimportIndex(
     if (index.sources.size() > kMaxStartupAssetPreimportIndexEntryCount ||
         index.sourceDirectories.size() > kMaxStartupAssetPreimportIndexEntryCount ||
         index.dependencies.size() > kMaxStartupAssetPreimportIndexEntryCount ||
-        index.artifacts.size() > kMaxStartupAssetPreimportIndexEntryCount)
+        index.artifacts.size() > kMaxStartupAssetPreimportIndexEntryCount ||
+        index.failedSources.size() > kMaxStartupAssetPreimportIndexEntryCount)
     {
         return std::nullopt;
     }
@@ -2139,7 +2019,6 @@ std::optional<std::vector<uint8_t>> SerializeStartupAssetPreimportIndex(
     AppendStartupIndexUInt32(bytes, kStartupAssetPreimportBinarySchemaVersion);
     if (!AppendStartupIndexString(bytes, kStartupAssetPreimportStampVersion) ||
         !AppendStartupIndexString(bytes, index.projectRoot) ||
-        !AppendStartupIndexString(bytes, index.importerFingerprint) ||
         !AppendStartupIndexString(bytes, index.artifactDatabaseStamp))
     {
         return std::nullopt;
@@ -2149,13 +2028,15 @@ std::optional<std::vector<uint8_t>> SerializeStartupAssetPreimportIndex(
     AppendStartupIndexUInt64(bytes, index.sourceDirectories.size());
     AppendStartupIndexUInt64(bytes, index.dependencies.size());
     AppendStartupIndexUInt64(bytes, index.artifacts.size());
+    AppendStartupIndexUInt64(bytes, index.failedSources.size());
     for (const auto& source : index.sources)
     {
         if (!AppendStartupIndexString(bytes, source.rootMount) ||
             !AppendStartupIndexString(bytes, source.relativePath) ||
             !AppendStartupIndexString(bytes, source.stamp) ||
             !AppendStartupIndexString(bytes, source.contentHash) ||
-            !AppendStartupIndexString(bytes, source.fingerprint))
+            !AppendStartupIndexString(bytes, source.fingerprint) ||
+            !AppendStartupIndexString(bytes, source.inputHash))
         {
             return std::nullopt;
         }
@@ -2190,14 +2071,17 @@ std::optional<std::vector<uint8_t>> SerializeStartupAssetPreimportIndex(
             return std::nullopt;
         }
     }
+    for (const auto& failedSource : index.failedSources)
+    {
+        if (!AppendStartupIndexString(bytes, failedSource))
+            return std::nullopt;
+    }
     return bytes;
 }
 
 std::optional<StartupAssetPreimportIndex> LoadBinaryStartupAssetPreimportIndex(
     const std::vector<uint8_t>& bytes,
-    const std::string* expectedProjectRoot,
-    const std::function<std::string()>& expectedImporterFingerprintProvider,
-    const std::function<std::string()>& expectedArtifactDatabaseStampProvider)
+    const std::string* expectedProjectRoot)
 {
     if (!IsStartupAssetPreimportBinaryIndex(bytes))
         return std::nullopt;
@@ -2214,7 +2098,6 @@ std::optional<StartupAssetPreimportIndex> LoadBinaryStartupAssetPreimportIndex(
         !reader.ReadString(stampVersion) ||
         stampVersion != kStartupAssetPreimportStampVersion ||
         !reader.ReadString(index.projectRoot) ||
-        !reader.ReadString(index.importerFingerprint) ||
         !reader.ReadString(index.artifactDatabaseStamp))
     {
         return std::nullopt;
@@ -2222,25 +2105,17 @@ std::optional<StartupAssetPreimportIndex> LoadBinaryStartupAssetPreimportIndex(
 
     if (expectedProjectRoot != nullptr && index.projectRoot != *expectedProjectRoot)
         return index;
-    if (expectedImporterFingerprintProvider &&
-        index.importerFingerprint != expectedImporterFingerprintProvider())
-    {
-        return index;
-    }
-    if (expectedArtifactDatabaseStampProvider &&
-        index.artifactDatabaseStamp != expectedArtifactDatabaseStampProvider())
-    {
-        return index;
-    }
 
     size_t sourceCount = 0u;
     size_t sourceDirectoryCount = 0u;
     size_t dependencyCount = 0u;
     size_t artifactCount = 0u;
+    size_t failedSourceCount = 0u;
     if (!ReadStartupIndexEntryCount(reader, sourceCount) ||
         !ReadStartupIndexEntryCount(reader, sourceDirectoryCount) ||
         !ReadStartupIndexEntryCount(reader, dependencyCount) ||
-        !ReadStartupIndexEntryCount(reader, artifactCount))
+        !ReadStartupIndexEntryCount(reader, artifactCount) ||
+        !ReadStartupIndexEntryCount(reader, failedSourceCount))
     {
         return std::nullopt;
     }
@@ -2249,6 +2124,7 @@ std::optional<StartupAssetPreimportIndex> LoadBinaryStartupAssetPreimportIndex(
     index.sourceDirectories.reserve(sourceDirectoryCount);
     index.dependencies.reserve(dependencyCount);
     index.artifacts.reserve(artifactCount);
+    index.failedSources.reserve(failedSourceCount);
     for (size_t sourceIndex = 0u; sourceIndex < sourceCount; ++sourceIndex)
     {
         StartupAssetPreimportSourceEntry source;
@@ -2256,7 +2132,8 @@ std::optional<StartupAssetPreimportIndex> LoadBinaryStartupAssetPreimportIndex(
             !reader.ReadString(source.relativePath) ||
             !reader.ReadString(source.stamp) ||
             !reader.ReadString(source.contentHash) ||
-            !reader.ReadString(source.fingerprint))
+            !reader.ReadString(source.fingerprint) ||
+            !reader.ReadString(source.inputHash))
         {
             return std::nullopt;
         }
@@ -2298,10 +2175,15 @@ std::optional<StartupAssetPreimportIndex> LoadBinaryStartupAssetPreimportIndex(
         }
         index.artifacts.push_back(std::move(artifact));
     }
+    for (size_t failedIndex = 0u; failedIndex < failedSourceCount; ++failedIndex)
+    {
+        std::string failedSource;
+        if (!reader.ReadString(failedSource))
+            return std::nullopt;
+        index.failedSources.push_back(std::move(failedSource));
+    }
     if (!reader.IsAtEnd() ||
-        index.projectRoot.empty() ||
-        index.importerFingerprint.empty() ||
-        index.artifactDatabaseStamp.empty())
+        index.projectRoot.empty())
     {
         return std::nullopt;
     }
@@ -2321,9 +2203,7 @@ std::optional<StartupAssetPreimportIndex> LoadBinaryStartupAssetPreimportIndex(
 
 std::optional<StartupAssetPreimportIndex> LoadLegacyStartupAssetPreimportIndex(
     const std::filesystem::path& stampPath,
-    const std::string* expectedProjectRoot = nullptr,
-    const std::function<std::string()>& expectedImporterFingerprintProvider = {},
-    const std::function<std::string()>& expectedArtifactDatabaseStampProvider = {})
+    const std::string* expectedProjectRoot = nullptr)
 {
     std::ifstream input(stampPath, std::ios::binary);
     if (!input)
@@ -2363,32 +2243,11 @@ std::optional<StartupAssetPreimportIndex> LoadLegacyStartupAssetPreimportIndex(
                 return index;
             }
         }
-        else if (key == "importers")
-        {
-            stream >> std::quoted(index.importerFingerprint);
-            if (stream.fail())
-                return std::nullopt;
-            if (sawVersion &&
-                expectedImporterFingerprintProvider &&
-                (expectedProjectRoot == nullptr || index.projectRoot == *expectedProjectRoot) &&
-                index.importerFingerprint != expectedImporterFingerprintProvider())
-            {
-                return index;
-            }
-        }
         else if (key == "artifactDb")
         {
             stream >> std::quoted(index.artifactDatabaseStamp);
             if (stream.fail())
                 return std::nullopt;
-            if (sawVersion &&
-                expectedArtifactDatabaseStampProvider &&
-                (expectedProjectRoot == nullptr || index.projectRoot == *expectedProjectRoot) &&
-                (!expectedImporterFingerprintProvider || index.importerFingerprint == expectedImporterFingerprintProvider()) &&
-                index.artifactDatabaseStamp != expectedArtifactDatabaseStampProvider())
-            {
-                return index;
-            }
         }
         else if (key == "sourceCount")
         {
@@ -2433,7 +2292,8 @@ std::optional<StartupAssetPreimportIndex> LoadLegacyStartupAssetPreimportIndex(
                 >> std::quoted(source.relativePath)
                 >> std::quoted(source.stamp)
                 >> std::quoted(source.contentHash)
-                >> std::quoted(source.fingerprint);
+                >> std::quoted(source.fingerprint)
+                >> std::quoted(source.inputHash);
             if (stream.fail())
                 return std::nullopt;
             index.sources.push_back(std::move(source));
@@ -2483,9 +2343,7 @@ std::optional<StartupAssetPreimportIndex> LoadLegacyStartupAssetPreimportIndex(
 
     if (!sawVersion ||
         !sawEnd ||
-        index.projectRoot.empty() ||
-        index.importerFingerprint.empty() ||
-        index.artifactDatabaseStamp.empty())
+        index.projectRoot.empty())
     {
         return std::nullopt;
     }
@@ -2518,8 +2376,9 @@ bool WriteLegacyStartupAssetPreimportIndex(
     const StartupAssetPreimportIndex& index)
 {
     std::error_code error;
-    std::filesystem::create_directories(stampPath.parent_path(), error);
-    if (error)
+std::string directoryDiagnostics;
+    if (!stampPath.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(stampPath.parent_path().string(), &directoryDiagnostics))
+
         return false;
 
     auto tempPath = stampPath;
@@ -2527,7 +2386,6 @@ bool WriteLegacyStartupAssetPreimportIndex(
     std::ostringstream serialized;
     serialized << "version " << std::quoted(std::string(kStartupAssetPreimportStampVersion)) << '\n';
     serialized << "projectRoot " << std::quoted(index.projectRoot) << '\n';
-    serialized << "importers " << std::quoted(index.importerFingerprint) << '\n';
     serialized << "artifactDb " << std::quoted(index.artifactDatabaseStamp) << '\n';
     serialized << "sourceCount " << index.sources.size() << '\n';
     serialized << "sourceDirectoryCount " << index.sourceDirectories.size() << '\n';
@@ -2540,7 +2398,8 @@ bool WriteLegacyStartupAssetPreimportIndex(
             << std::quoted(source.relativePath) << ' '
             << std::quoted(source.stamp) << ' '
             << std::quoted(source.contentHash) << ' '
-            << std::quoted(source.fingerprint) << '\n';
+            << std::quoted(source.fingerprint) << ' '
+            << std::quoted(source.inputHash) << '\n';
     }
     for (const auto& directory : index.sourceDirectories)
     {
@@ -2588,23 +2447,21 @@ bool WriteLegacyStartupAssetPreimportIndex(
     output.close();
     if (!output)
     {
-        std::filesystem::remove(tempPath, error);
+        (void)NLS::Core::GetFileSystem().Delete(tempPath.string(), /*recurse=*/false);
         return false;
     }
 
-    error.clear();
-    std::filesystem::rename(tempPath, stampPath, error);
-    if (error)
+    // Two atomic attempts: rename, and if that fails clear the target and try once more. AtomicMove rather than
+    // Move, because a copy fallback here would leave both the stamp and the temp file present.
+    std::string renameDiagnostics;
+    if (!NLS::Core::GetFileSystem().AtomicMove(tempPath.string(), stampPath.string(), &renameDiagnostics))
     {
-        error.clear();
-        std::filesystem::remove(stampPath, error);
-        error.clear();
-        std::filesystem::rename(tempPath, stampPath, error);
-    }
-    if (error)
-    {
-        std::filesystem::remove(tempPath, error);
-        return false;
+        (void)NLS::Core::GetFileSystem().Delete(stampPath.string(), /*recurse=*/false);
+        if (!NLS::Core::GetFileSystem().AtomicMove(tempPath.string(), stampPath.string(), &renameDiagnostics))
+        {
+            (void)NLS::Core::GetFileSystem().Delete(tempPath.string(), /*recurse=*/false);
+            return false;
+        }
     }
     ++StartupAssetPreimportShardWriteCountForTestingStorage();
     return true;
@@ -2612,9 +2469,7 @@ bool WriteLegacyStartupAssetPreimportIndex(
 
 std::optional<StartupAssetPreimportIndex> LoadStartupAssetPreimportIndex(
     const std::filesystem::path& stampPath,
-    const std::string* expectedProjectRoot = nullptr,
-    const std::function<std::string()>& expectedImporterFingerprintProvider = {},
-    const std::function<std::string()>& expectedArtifactDatabaseStampProvider = {})
+    const std::string* expectedProjectRoot = nullptr)
 {
 #if defined(NLS_ENABLE_TEST_HOOKS)
     ++StartupAssetPreimportIndexLoadCountForTestingStorage();
@@ -2631,9 +2486,7 @@ std::optional<StartupAssetPreimportIndex> LoadStartupAssetPreimportIndex(
     {
         return LoadLegacyStartupAssetPreimportIndex(
             stampPath,
-            expectedProjectRoot,
-            expectedImporterFingerprintProvider,
-            expectedArtifactDatabaseStampProvider);
+            expectedProjectRoot);
     }
 
     input.clear();
@@ -2643,9 +2496,7 @@ std::optional<StartupAssetPreimportIndex> LoadStartupAssetPreimportIndex(
         std::istreambuf_iterator<char>()};
     return LoadBinaryStartupAssetPreimportIndex(
         bytes,
-        expectedProjectRoot,
-        expectedImporterFingerprintProvider,
-        expectedArtifactDatabaseStampProvider);
+        expectedProjectRoot);
 }
 
 bool WriteStartupAssetPreimportIndex(
@@ -2660,8 +2511,9 @@ bool WriteStartupAssetPreimportIndex(
     }
 
     std::error_code error;
-    std::filesystem::create_directories(stampPath.parent_path(), error);
-    if (error)
+std::string directoryDiagnostics2;
+    if (!stampPath.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(stampPath.parent_path().string(), &directoryDiagnostics2))
+
         return false;
 
     {
@@ -2687,23 +2539,21 @@ bool WriteStartupAssetPreimportIndex(
     output.close();
     if (!output)
     {
-        std::filesystem::remove(tempPath, error);
+        (void)NLS::Core::GetFileSystem().Delete(tempPath.string(), /*recurse=*/false);
         return false;
     }
 
-    error.clear();
-    std::filesystem::rename(tempPath, stampPath, error);
-    if (error)
+    // Two atomic attempts: rename, and if that fails clear the target and try once more. AtomicMove rather than
+    // Move, because a copy fallback here would leave both the stamp and the temp file present.
+    std::string renameDiagnostics;
+    if (!NLS::Core::GetFileSystem().AtomicMove(tempPath.string(), stampPath.string(), &renameDiagnostics))
     {
-        error.clear();
-        std::filesystem::remove(stampPath, error);
-        error.clear();
-        std::filesystem::rename(tempPath, stampPath, error);
-    }
-    if (error)
-    {
-        std::filesystem::remove(tempPath, error);
-        return false;
+        (void)NLS::Core::GetFileSystem().Delete(stampPath.string(), /*recurse=*/false);
+        if (!NLS::Core::GetFileSystem().AtomicMove(tempPath.string(), stampPath.string(), &renameDiagnostics))
+        {
+            (void)NLS::Core::GetFileSystem().Delete(tempPath.string(), /*recurse=*/false);
+            return false;
+        }
     }
     ++StartupAssetPreimportShardWriteCountForTestingStorage();
     return true;
@@ -2713,6 +2563,7 @@ StartupAssetPreimportCacheAnalysis AnalyzeStartupAssetPreimportCache(
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& stampPath)
 {
+    NLS_PROFILE_NAMED_SCOPE("AssetPreimport::AnalyzeCache");
     StartupAssetPreimportCacheAnalysis analysis;
     const auto checkBegin = std::chrono::steady_clock::now();
     const auto metadataQueriesAtBegin = StartupAssetPreimportFileMetadataQueryCountForTestingStorage().load();
@@ -2750,32 +2601,8 @@ StartupAssetPreimportCacheAnalysis AnalyzeStartupAssetPreimportCache(
             analysis.profile.missReason = std::move(reason);
             return finishAnalysis();
     };
-    const auto normalizedProjectRoot = NLS::Core::Assets::NormalizeAssetPath(projectRoot);
+    const auto normalizedProjectRoot = NLS::Core::NormalizeAssetPath(projectRoot);
     const auto normalizedProjectRootString = normalizedProjectRoot.generic_string();
-    std::string importerFingerprint;
-    bool importerFingerprintResolved = false;
-    const auto resolveImporterFingerprint =
-        [&importerFingerprint, &importerFingerprintResolved]() -> std::string
-        {
-            if (!importerFingerprintResolved)
-            {
-                importerFingerprint = ComputeStartupImporterFingerprint();
-                importerFingerprintResolved = true;
-            }
-            return importerFingerprint;
-        };
-    std::string artifactDatabaseStamp;
-    bool artifactDatabaseStampResolved = false;
-    const auto resolveArtifactDatabaseStamp =
-        [&artifactDatabaseStamp, &artifactDatabaseStampResolved, &normalizedProjectRoot]() -> std::string
-        {
-            if (!artifactDatabaseStampResolved)
-            {
-                artifactDatabaseStamp = GetArtifactDatabaseDataFileStamp(GetProjectArtifactDatabasePath(normalizedProjectRoot));
-                artifactDatabaseStampResolved = true;
-            }
-            return artifactDatabaseStamp;
-        };
     auto validationStageBegin = std::chrono::steady_clock::now();
     const auto logValidationStage =
         [&validationStageBegin](std::string_view stage, const size_t itemCount = 0u)
@@ -2785,9 +2612,7 @@ StartupAssetPreimportCacheAnalysis AnalyzeStartupAssetPreimportCache(
         };
     auto index = LoadStartupAssetPreimportIndex(
         stampPath,
-        &normalizedProjectRootString,
-        resolveImporterFingerprint,
-        resolveArtifactDatabaseStamp);
+        &normalizedProjectRootString);
     logValidationStage("Cache validation stage LoadIndex");
     if (!index.has_value())
     {
@@ -2799,42 +2624,18 @@ StartupAssetPreimportCacheAnalysis AnalyzeStartupAssetPreimportCache(
     {
         return finishMiss("project-root-mismatch");
     }
-    const auto currentImporterFingerprint = resolveImporterFingerprint();
-    const bool manifestFreshnessMismatch = index->importerFingerprint != currentImporterFingerprint;
-    std::optional<std::vector<NLS::Core::Assets::AssetType>> manifestFreshnessAffectedTypes;
-    if (manifestFreshnessMismatch)
-    {
-        if (auto affectedTypes = TryGetStartupManifestFreshnessAffectedAssetTypes(
-                index->importerFingerprint,
-                currentImporterFingerprint);
-            affectedTypes.has_value())
-        {
-            manifestFreshnessAffectedTypes = std::move(*affectedTypes);
-        }
-
-        if (index->sources.empty() &&
-            index->sourceDirectories.empty() &&
-            index->dependencies.empty() &&
-            index->artifacts.empty())
-        {
-            auto fullIndex = LoadStartupAssetPreimportIndex(stampPath);
-            logValidationStage("Cache validation stage LoadFullIndexForImporterMismatch");
-            if (fullIndex.has_value())
-            {
-                analysis.loadedIndex = *fullIndex;
-                analysis.patchLoadedIndexOnCacheHit = fullIndex->loadedFromLegacyText;
-                index = fullIndex;
-            }
-        }
-    }
-    const auto currentArtifactDatabaseStamp = resolveArtifactDatabaseStamp();
-    if (currentArtifactDatabaseStamp.empty())
-        return finishMiss("artifact-database-unavailable");
-    if (manifestFreshnessMismatch && index->artifactDatabaseStamp.empty())
-        return finishMiss("manifest-freshness-mismatch");
-    const bool artifactDatabaseStampMismatch = index->artifactDatabaseStamp != currentArtifactDatabaseStamp;
-    if (artifactDatabaseStampMismatch)
-        return finishMiss("artifact-database-stamp-mismatch");
+    // Freshness is decided per asset below: each source entry's stored input
+    // key (source + settings + importer component + dependency hashes) is
+    // compared with the recomputed key, and artifact payloads are validated
+    // per file. The ArtifactDB stamp is only a signal that some writer may
+    // have edited manifest metadata (importer versions); it makes the plan
+    // re-ask the façade per asset and never invalidates cached sources.
+    const auto currentArtifactDatabaseStamp = NLS::Core::ArtifactDatabaseDataFileStamp(
+        NLS::Core::ArtifactDatabasePathForProject(normalizedProjectRoot));
+    const bool artifactDatabaseStampChanged =
+        !index->artifactDatabaseStamp.empty() &&
+        !currentArtifactDatabaseStamp.empty() &&
+        index->artifactDatabaseStamp != currentArtifactDatabaseStamp;
     analysis.profile.sourceEntryCount = index->sources.size();
     analysis.profile.sourceDirectoryEntryCount = index->sourceDirectories.size();
     analysis.profile.dependencyEntryCount = index->dependencies.size();
@@ -2860,13 +2661,47 @@ StartupAssetPreimportCacheAnalysis AnalyzeStartupAssetPreimportCache(
     {
         return finishMiss("source-collection-failed");
     }
-    const auto& currentSources = currentSourceCollection->sources;
+    auto currentSources = currentSourceCollection->sources;
     const auto currentDependencies = CollectStartupDependencyEntriesFromIndex(normalizedProjectRoot, *index);
     logValidationStage("Cache validation stage CollectDependenciesFromIndex", index->dependencies.size());
-    if (!DependencyEntriesEqual(index->dependencies, currentDependencies))
+    analysis.currentDependencies = currentDependencies;
+    AssignStartupSourceInputHashes(currentSources, currentDependencies);
+    logValidationStage("Cache validation stage ComputeSourceInputKeys", currentSources.size());
+
+    // Dependency changes invalidate only their owners (compared below),
+    // instead of failing the whole cache validation.
+    const auto dependencySignatureByOwner =
+        [](const std::vector<StartupAssetPreimportDependencyEntry>& dependencies)
     {
-        return finishMiss("dependency-mismatch");
+        std::unordered_map<std::string, std::string> signatures;
+        for (const auto& dependency : dependencies)
+        {
+            auto& signature = signatures[NormalizeEditorAssetPath(dependency.ownerAssetPath)];
+            signature += NormalizeEditorAssetPath(dependency.relativePath);
+            signature.push_back('=');
+            signature += dependency.contentHash;
+            signature.push_back(';');
+        }
+        return signatures;
+    };
+    const auto previousDependencySignatures = dependencySignatureByOwner(index->dependencies);
+    const auto currentDependencySignatures = dependencySignatureByOwner(currentDependencies);
+    std::vector<std::string> changedDependencyOwnerPaths;
+    for (const auto& [ownerPath, signature] : currentDependencySignatures)
+    {
+        const auto previous = previousDependencySignatures.find(ownerPath);
+        if (previous == previousDependencySignatures.end() || previous->second != signature)
+            changedDependencyOwnerPaths.push_back(ownerPath);
     }
+    for (const auto& [ownerPath, _] : previousDependencySignatures)
+    {
+        if (!currentDependencySignatures.contains(ownerPath))
+            changedDependencyOwnerPaths.push_back(ownerPath);
+    }
+    std::sort(changedDependencyOwnerPaths.begin(), changedDependencyOwnerPaths.end());
+    changedDependencyOwnerPaths.erase(
+        std::unique(changedDependencyOwnerPaths.begin(), changedDependencyOwnerPaths.end()),
+        changedDependencyOwnerPaths.end());
 
     std::vector<StartupArtifactCacheValidationResult> artifactValidationResults(index->artifacts.size());
     ParallelForStartupCacheItems(
@@ -2956,72 +2791,64 @@ StartupAssetPreimportCacheAnalysis AnalyzeStartupAssetPreimportCache(
     analysis.currentSources = currentSources;
     for (const auto& source : currentSources)
     {
-        if (!source.absolutePath.empty() && !NLS::Core::Assets::IsMetaFilePath(source.absolutePath))
+        if (!source.absolutePath.empty() && !NLS::Core::IsMetaFilePath(source.absolutePath))
             analysis.currentSourceAssetPaths.push_back(source.absolutePath);
     }
     logValidationStage("Cache validation stage BuildCurrentSourcePaths", currentSources.size());
 
     std::vector<std::filesystem::path> changedPaths;
-    std::vector<std::filesystem::path> manifestAffectedEditorPaths;
     std::vector<std::filesystem::path> sourceChangedEditorPaths;
-    std::vector<std::filesystem::path> manifestAffectedAbsoluteSourcePaths;
+    std::vector<std::filesystem::path> dependencyChangedEditorPaths;
     std::vector<std::filesystem::path> sourceChangedAbsoluteSourcePaths;
+    std::vector<std::filesystem::path> dependencyChangedAbsoluteSourcePaths;
     bool sourceContentChanged = false;
+    bool inputHashChanged = false;
     size_t metadataOnlySourceChangeCount = 0u;
     size_t contentChangedSourceCount = 0u;
-    if (manifestFreshnessMismatch &&
-        manifestFreshnessAffectedTypes.has_value() &&
-        !manifestFreshnessAffectedTypes->empty())
-    {
-        for (const auto& source : currentSources)
-        {
-            const auto editorAssetPath = ToStartupEditorAssetPath(source);
-            if (IsStartupManifestFreshnessAffectedSourcePath(editorAssetPath, *manifestFreshnessAffectedTypes))
-            {
-                changedPaths.push_back(editorAssetPath);
-                manifestAffectedEditorPaths.push_back(editorAssetPath);
-                if (!source.absolutePath.empty() && !NLS::Core::Assets::IsMetaFilePath(source.absolutePath))
-                    manifestAffectedAbsoluteSourcePaths.push_back(source.absolutePath);
-            }
-        }
-    }
+    size_t inputHashChangedSourceCount = 0u;
 
     const bool sourceEntriesChanged = !SourceEntriesEqual(index->sources, currentSources);
-    if (sourceEntriesChanged)
     {
         for (const auto& source : currentSources)
         {
             const auto key = SourceEntryKey(source);
             const auto previous = previousSourcesByKey.find(key);
+            const auto editorAssetPath = ToStartupEditorAssetPath(source);
+            const auto recordChangedSource = [&]()
+            {
+                changedPaths.push_back(editorAssetPath);
+                sourceChangedEditorPaths.push_back(editorAssetPath);
+                if (!source.absolutePath.empty() && !NLS::Core::IsMetaFilePath(source.absolutePath))
+                    sourceChangedAbsoluteSourcePaths.push_back(source.absolutePath);
+            };
+
             if (previous == previousSourcesByKey.end())
             {
                 sourceContentChanged = true;
                 ++contentChangedSourceCount;
-                const auto editorAssetPath = ToStartupEditorAssetPath(source);
-                changedPaths.push_back(editorAssetPath);
-                sourceChangedEditorPaths.push_back(editorAssetPath);
-                if (!source.absolutePath.empty() && !NLS::Core::Assets::IsMetaFilePath(source.absolutePath))
-                    sourceChangedAbsoluteSourcePaths.push_back(source.absolutePath);
+                recordChangedSource();
                 continue;
             }
 
-            if (!SourceEntryMetadataEqual(source, previous->second))
+            const bool contentChanged = !SourceEntryContentEqual(source, previous->second);
+            const bool keyChanged = previous->second.inputHash != source.inputHash;
+            if (contentChanged)
             {
-                if (!SourceEntryContentEqual(source, previous->second))
-                {
-                    sourceContentChanged = true;
-                    ++contentChangedSourceCount;
-                }
-                else
-                {
-                    ++metadataOnlySourceChangeCount;
-                }
-                const auto editorAssetPath = ToStartupEditorAssetPath(source);
-                changedPaths.push_back(editorAssetPath);
-                sourceChangedEditorPaths.push_back(editorAssetPath);
-                if (!source.absolutePath.empty() && !NLS::Core::Assets::IsMetaFilePath(source.absolutePath))
-                    sourceChangedAbsoluteSourcePaths.push_back(source.absolutePath);
+                sourceContentChanged = true;
+                ++contentChangedSourceCount;
             }
+            else if (keyChanged)
+            {
+                inputHashChanged = true;
+                ++inputHashChangedSourceCount;
+            }
+            else if (!SourceEntryMetadataEqual(source, previous->second))
+            {
+                ++metadataOnlySourceChangeCount;
+            }
+
+            if (contentChanged || keyChanged || !SourceEntryMetadataEqual(source, previous->second))
+                recordChangedSource();
             previousSourcesByKey.erase(previous);
         }
 
@@ -3032,35 +2859,63 @@ StartupAssetPreimportCacheAnalysis AnalyzeStartupAssetPreimportCache(
             const auto editorAssetPath = ToStartupEditorAssetPath(removedSource);
             changedPaths.push_back(editorAssetPath);
             sourceChangedEditorPaths.push_back(editorAssetPath);
-            if (!removedSource.absolutePath.empty() && !NLS::Core::Assets::IsMetaFilePath(removedSource.absolutePath))
+            if (!removedSource.absolutePath.empty() && !NLS::Core::IsMetaFilePath(removedSource.absolutePath))
                 sourceChangedAbsoluteSourcePaths.push_back(removedSource.absolutePath);
+        }
+    }
+
+    for (const auto& ownerPath : changedDependencyOwnerPaths)
+    {
+        inputHashChanged = true;
+        changedPaths.push_back(ownerPath);
+        dependencyChangedEditorPaths.push_back(ownerPath);
+        for (const auto& source : currentSources)
+        {
+            if (ToStartupEditorAssetPath(source) == ownerPath &&
+                !source.absolutePath.empty() &&
+                !NLS::Core::IsMetaFilePath(source.absolutePath))
+            {
+                dependencyChangedAbsoluteSourcePaths.push_back(source.absolutePath);
+                break;
+            }
         }
     }
     logValidationStage("Cache validation stage DetectChangedSources", currentSources.size());
 
-    if (!changedPaths.empty())
+    if (!changedPaths.empty() || artifactDatabaseStampChanged)
     {
         std::sort(changedPaths.begin(), changedPaths.end());
         changedPaths.erase(std::unique(changedPaths.begin(), changedPaths.end()), changedPaths.end());
         LogStartupTiming(
-            manifestFreshnessMismatch
-                ? "Manifest-freshness startup cache check"
+            inputHashChanged
+                ? "Per-asset input-key startup cache check"
                 : "Changed-source startup cache check",
             checkBegin,
             changedPaths.size());
-        auto manifestCandidateAssetPaths = BuildStartupPreimportCandidateAssetPaths(
+        auto dependencyCandidateAssetPaths = BuildStartupPreimportCandidateAssetPaths(
             *index,
-            manifestAffectedEditorPaths,
+            dependencyChangedEditorPaths,
             false);
         auto sourceCandidateAssetPaths = BuildStartupPreimportCandidateAssetPaths(
             *index,
             sourceChangedEditorPaths,
             false);
-        analysis.candidatePreimportAssetPaths = std::move(manifestCandidateAssetPaths);
+        analysis.candidatePreimportAssetPaths = std::move(dependencyCandidateAssetPaths);
         analysis.candidatePreimportAssetPaths.insert(
             analysis.candidatePreimportAssetPaths.end(),
             sourceCandidateAssetPaths.begin(),
             sourceCandidateAssetPaths.end());
+        if (artifactDatabaseStampChanged)
+        {
+            // Manifests may have been edited by another writer; ask the
+            // façade per asset instead of trusting the cached freshness.
+            for (const auto& source : currentSources)
+            {
+                const auto editorAssetPath = ToStartupEditorAssetPath(source);
+                if (IsStartupPreimportAssetType(NLS::Core::InferAssetType(editorAssetPath)))
+                    analysis.candidatePreimportAssetPaths.push_back(editorAssetPath);
+            }
+        }
         std::sort(analysis.candidatePreimportAssetPaths.begin(), analysis.candidatePreimportAssetPaths.end());
         analysis.candidatePreimportAssetPaths.erase(
             std::unique(
@@ -3069,27 +2924,20 @@ StartupAssetPreimportCacheAnalysis AnalyzeStartupAssetPreimportCache(
             analysis.candidatePreimportAssetPaths.end());
         size_t resolvedRefreshSourcePathCount = 0u;
         const size_t sourceChangedAbsoluteSourcePathCount = sourceChangedAbsoluteSourcePaths.size();
-        const size_t manifestAffectedAbsoluteSourcePathCount = manifestAffectedAbsoluteSourcePaths.size();
-        if (sourceEntriesChanged)
-        {
-            std::sort(sourceChangedAbsoluteSourcePaths.begin(), sourceChangedAbsoluteSourcePaths.end());
-            sourceChangedAbsoluteSourcePaths.erase(
-                std::unique(sourceChangedAbsoluteSourcePaths.begin(), sourceChangedAbsoluteSourcePaths.end()),
-                sourceChangedAbsoluteSourcePaths.end());
-            if (sourceChangedAbsoluteSourcePaths.empty())
-                sourceChangedAbsoluteSourcePaths = ResolveStartupChangedSourceAssetPaths(normalizedProjectRoot, changedPaths);
-            analysis.targetedRefreshSourceAssetPaths = sourceChangedAbsoluteSourcePaths.empty()
-                ? analysis.currentSourceAssetPaths
-                : std::move(sourceChangedAbsoluteSourcePaths);
-        }
-        else
-        {
-            std::sort(manifestAffectedAbsoluteSourcePaths.begin(), manifestAffectedAbsoluteSourcePaths.end());
-            manifestAffectedAbsoluteSourcePaths.erase(
-                std::unique(manifestAffectedAbsoluteSourcePaths.begin(), manifestAffectedAbsoluteSourcePaths.end()),
-                manifestAffectedAbsoluteSourcePaths.end());
-            analysis.targetedRefreshSourceAssetPaths = std::move(manifestAffectedAbsoluteSourcePaths);
-        }
+        const size_t dependencyChangedAbsoluteSourcePathCount = dependencyChangedAbsoluteSourcePaths.size();
+        sourceChangedAbsoluteSourcePaths.insert(
+            sourceChangedAbsoluteSourcePaths.end(),
+            dependencyChangedAbsoluteSourcePaths.begin(),
+            dependencyChangedAbsoluteSourcePaths.end());
+        std::sort(sourceChangedAbsoluteSourcePaths.begin(), sourceChangedAbsoluteSourcePaths.end());
+        sourceChangedAbsoluteSourcePaths.erase(
+            std::unique(sourceChangedAbsoluteSourcePaths.begin(), sourceChangedAbsoluteSourcePaths.end()),
+            sourceChangedAbsoluteSourcePaths.end());
+        if (sourceChangedAbsoluteSourcePaths.empty() && sourceEntriesChanged)
+            sourceChangedAbsoluteSourcePaths = ResolveStartupChangedSourceAssetPaths(normalizedProjectRoot, changedPaths);
+        analysis.targetedRefreshSourceAssetPaths = sourceChangedAbsoluteSourcePaths.empty()
+            ? analysis.currentSourceAssetPaths
+            : std::move(sourceChangedAbsoluteSourcePaths);
         std::vector<std::filesystem::path> refreshEditorPaths;
         refreshEditorPaths.reserve(analysis.candidatePreimportAssetPaths.size() + 1u);
         for (const auto& candidateAssetPath : analysis.candidatePreimportAssetPaths)
@@ -3111,11 +2959,9 @@ StartupAssetPreimportCacheAnalysis AnalyzeStartupAssetPreimportCache(
             "Cache validation stage BuildTargetedRefreshPaths",
             analysis.targetedRefreshSourceAssetPaths.size());
         analysis.changedSourcePaths = std::move(changedPaths);
-        analysis.startupCacheValidatedArtifactPayloads =
-            (manifestFreshnessMismatch && !sourceEntriesChanged) ||
-            (sourceEntriesChanged && !sourceContentChanged);
+        analysis.startupCacheValidatedArtifactPayloads = !sourceContentChanged;
         analysis.startupCacheValidatedManifestFreshness =
-            sourceEntriesChanged && !sourceContentChanged && !manifestFreshnessMismatch;
+            !sourceContentChanged && !inputHashChanged && !artifactDatabaseStampChanged;
         NLS_LOG_INFO(
             "[StartupAssetPreimport] Targeted startup miss paths: changed=" +
             std::to_string(analysis.changedSourcePaths->size()) +
@@ -3125,12 +2971,14 @@ StartupAssetPreimportCacheAnalysis AnalyzeStartupAssetPreimportCache(
             " sourceContentChanged=" + std::string(sourceContentChanged ? "true" : "false") +
             " metadataOnlySources=" + std::to_string(metadataOnlySourceChangeCount) +
             " contentChangedSources=" + std::to_string(contentChangedSourceCount) +
+            " inputKeyChangedSources=" + std::to_string(inputHashChangedSourceCount) +
+            " dependencyChangedOwners=" + std::to_string(changedDependencyOwnerPaths.size()) +
             " cacheValidatedArtifacts=" +
                 std::string(analysis.startupCacheValidatedArtifactPayloads ? "true" : "false") +
             " cacheValidatedManifestFreshness=" +
                 std::string(analysis.startupCacheValidatedManifestFreshness ? "true" : "false") +
             " sourceChangedAbs=" + std::to_string(sourceChangedAbsoluteSourcePathCount) +
-            " manifestAffectedAbs=" + std::to_string(manifestAffectedAbsoluteSourcePathCount));
+            " dependencyChangedAbs=" + std::to_string(dependencyChangedAbsoluteSourcePathCount));
         if (!analysis.candidatePreimportAssetPaths.empty())
         {
             std::ostringstream candidates;
@@ -3142,19 +2990,25 @@ StartupAssetPreimportCacheAnalysis AnalyzeStartupAssetPreimportCache(
             }
             NLS_LOG_INFO("[StartupAssetPreimport] Targeted startup candidate assets: " + candidates.str());
         }
-        analysis.profile.missReason = manifestFreshnessMismatch
-            ? "manifest-freshness-mismatch"
-            : "source-mismatch";
+        analysis.profile.missReason = inputHashChanged
+            ? "input-hash-mismatch"
+            : sourceEntriesChanged || sourceContentChanged
+                ? "source-mismatch"
+                : "artifact-database-stamp-mismatch";
         return finishAnalysis();
     }
-
-    if (manifestFreshnessMismatch)
-        return finishMiss("manifest-freshness-mismatch");
 
     LogStartupTiming(
         "Cache validation",
         checkBegin,
         index->sources.size() + index->dependencies.size() + index->artifacts.size());
+    if (!index->failedSources.empty())
+    {
+        NLS_LOG_WARNING(
+            "[StartupAssetPreimport] " + std::to_string(index->failedSources.size()) +
+            " previously failed source(s) remain unimported and unchanged; "
+            "they will be retried only after their source or importer changes.");
+    }
     analysis.cacheHit = true;
     return finishAnalysis();
 }
@@ -3184,7 +3038,7 @@ void PublishStartupAssetPreimportProgress(
 
 PreparedPrefabCachePreflightSummary PreflightPreparedPrefabCache(
     const std::filesystem::path& projectRoot,
-    const AssetDatabaseFacade& database,
+    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
     const size_t maxPreflightCount,
     const std::chrono::milliseconds maxPreflightDuration,
     const std::vector<std::string>& priorityAssetPaths,
@@ -3195,10 +3049,10 @@ PreparedPrefabCachePreflightSummary PreflightPreparedPrefabCache(
         return summary;
 
     std::error_code error;
-    if (!std::filesystem::is_directory(projectRoot / "Library" / "PreparedPrefabCache", error) || error)
+    if (!NLS::Core::FilesystemQuery::IsDirectory(projectRoot / "Library" / "PreparedPrefabCache").value)
         return summary;
 
-    auto modelAssets = database.FindAssets("type:model-scene", {});
+    auto modelAssets = NLS::Editor::AssetDatabase::FindAssets("type:model-scene", {}, databaseRoots);
     for (auto& assetPath : modelAssets)
         assetPath = NormalizeEditorAssetPath(assetPath);
     modelAssets.erase(
@@ -3260,10 +3114,10 @@ PreparedPrefabCachePreflightSummary PreflightPreparedPrefabCache(
         }
         ++summary.attemptedCount;
 
-        const auto guid = database.AssetPathToGUID(assetPath);
+        const auto guid = NLS::Editor::AssetDatabase::AssetPathToGUID(assetPath, databaseRoots);
         auto assetId = guid.empty()
-            ? NLS::Core::Assets::AssetId {}
-            : NLS::Core::Assets::AssetId(NLS::Guid::Parse(guid));
+            ? NLS::Core::AssetId {}
+            : NLS::Core::AssetId(NLS::Guid::Parse(guid));
         if (!assetId.IsValid())
             continue;
 
@@ -3273,7 +3127,7 @@ PreparedPrefabCachePreflightSummary PreflightPreparedPrefabCache(
             assetPath,
             "prefab:" + std::filesystem::path(assetPath).stem().generic_string(),
             assetId,
-            NLS::Core::Assets::AssetType::ModelScene);
+            NLS::Core::AssetType::ModelScene);
         request.loadMode = UnifiedPrefabLoadMode::Prewarm;
         request.ownerKind = UnifiedPrefabOwnerKind::AsyncJob;
         request.ownerScopeId = "startup-prepared-prefab-cache";
@@ -3329,6 +3183,7 @@ StartupAssetPreimportResult RunBlockingStartupAssetPreimport(
     StartupAssetPreimportProgressSink progressSink,
     StartupAssetPreimportCacheAnalysisTask* cacheAnalysisTask)
 {
+    NLS_PROFILE_NAMED_SCOPE("AssetPreimport::RunBlocking");
     StartupAssetPreimportResult result;
     if (options.projectRoot.empty())
         return result;
@@ -3404,15 +3259,35 @@ StartupAssetPreimportResult RunBlockingStartupAssetPreimport(
     }
     LogStartupTiming("Startup asset cache miss analysis", cacheCheckBegin);
 
-    AssetDatabaseFacade database(MakeProjectEditorAssetRoots(options.projectRoot));
-    database.SetResidentPrefabPreviewRegistry(options.residentPrefabPreviewRegistry);
+    const auto databaseRoots = MakeProjectEditorAssetRoots(options.projectRoot);
+    NLS::Editor::AssetDatabase::SetResidentPrefabPreviewRegistry(options.residentPrefabPreviewRegistry, databaseRoots);
     ImportProgressTracker tracker;
-    tracker.Subscribe([progressSink](const ImportProgressEvent& event)
+    std::unordered_map<std::string, ImportJobTerminalStatus> terminalStatusBySource;
+    std::mutex terminalStatusMutex;
+    tracker.Subscribe([progressSink, &terminalStatusBySource, &terminalStatusMutex](const ImportProgressEvent& event)
     {
+        if (event.terminalStatus != ImportJobTerminalStatus::None && !event.sourcePath.empty())
+        {
+            std::lock_guard lock(terminalStatusMutex);
+            terminalStatusBySource.insert_or_assign(
+                NormalizeEditorAssetPath(event.sourcePath),
+                event.terminalStatus);
+        }
         LogStartupAssetPreimportProgress(event);
         if (progressSink)
             progressSink(event);
     });
+    if (options.cancelFlag)
+    {
+        tracker.Subscribe([cancelFlag = options.cancelFlag, &tracker](const ImportProgressEvent& event)
+        {
+            if (cancelFlag->load(std::memory_order_relaxed) && event.jobId.IsValid())
+            {
+                if (const auto token = tracker.GetCancellationToken(event.jobId); token.has_value())
+                    token->get().Cancel();
+            }
+        });
+    }
 
     AssetPreimportScheduler scheduler;
     PublishStartupAssetPreimportProgress(
@@ -3425,18 +3300,16 @@ StartupAssetPreimportResult RunBlockingStartupAssetPreimport(
     const auto& targetedRefreshSourcePaths = cacheAnalysis.targetedRefreshSourceAssetPaths.empty()
         ? cacheAnalysis.currentSourceAssetPaths
         : cacheAnalysis.targetedRefreshSourceAssetPaths;
+    // The analysis already enumerated the current sources; registering
+    // exactly those paths avoids a second full source scan here.
     const bool canUseTargetedRefresh =
-        cacheAnalysis.changedSourcePaths.has_value() &&
-        !cacheAnalysis.changedSourcePaths->empty() &&
         !targetedRefreshSourcePaths.empty();
-    bool refreshSucceeded = canUseTargetedRefresh
-        ? database.RefreshKnownSourceAssets(targetedRefreshSourcePaths)
-        : database.Refresh();
+    bool refreshSucceeded = canUseTargetedRefresh ? NLS::Editor::AssetDatabase::RefreshKnownSourceAssets(targetedRefreshSourcePaths, databaseRoots) : NLS::Editor::AssetDatabase::Refresh(databaseRoots);
     if (!refreshSucceeded && canUseTargetedRefresh)
-        refreshSucceeded = database.Refresh();
+        refreshSucceeded = NLS::Editor::AssetDatabase::Refresh(databaseRoots);
     if (!refreshSucceeded)
     {
-        result.diagnostics = database.GetDiagnostics();
+        result.diagnostics = NLS::Editor::AssetDatabase::GetDiagnostics(databaseRoots);
         result.hadRunningJobsAfterCompletion = tracker.HasRunningJobs();
         return result;
     }
@@ -3446,10 +3319,10 @@ StartupAssetPreimportResult RunBlockingStartupAssetPreimport(
             : "Startup asset database refresh",
         refreshBegin);
 
-    if (database.AssetPathToGUID(kProjectStandardPbrShaderPath).empty())
+    if (NLS::Editor::AssetDatabase::AssetPathToGUID(kProjectStandardPbrShaderPath, databaseRoots).empty())
     {
-        NLS::Core::Assets::AssetDiagnostic diagnostic;
-        diagnostic.severity = NLS::Core::Assets::AssetDiagnosticSeverity::Error;
+        NLS::Core::AssetDiagnostic diagnostic;
+        diagnostic.severity = NLS::Core::AssetDiagnosticSeverity::Error;
         diagnostic.code = "startup-standard-pbr-source-missing";
         diagnostic.path = kProjectStandardPbrShaderPath;
         diagnostic.message =
@@ -3459,8 +3332,7 @@ StartupAssetPreimportResult RunBlockingStartupAssetPreimport(
         return result;
     }
 
-    size_t internalImportCount = 0u;
-    bool standardPbrDependencyReady = database.IsArtifactManifestCurrentForAssetPath(kProjectStandardPbrShaderPath);
+    bool standardPbrDependencyReady = NLS::Editor::AssetDatabase::IsArtifactManifestCurrentForAssetPath(kProjectStandardPbrShaderPath, false, databaseRoots);
     if (!standardPbrDependencyReady)
     {
         PublishStartupAssetPreimportProgress(
@@ -3469,11 +3341,12 @@ StartupAssetPreimportResult RunBlockingStartupAssetPreimport(
             0.025,
             "Importing built-in shader dependency",
             kProjectStandardPbrShaderPath);
-        const auto beforeInternalImportCount = database.GetCompletedImportCount();
-        if (!database.ImportAssetFromCurrentDatabase(
+        const auto beforeInternalImportCount = NLS::Editor::AssetDatabase::GetCompletedImportCount(databaseRoots);
+        if (!NLS::Editor::AssetDatabase::ImportAssetFromCurrentDatabase(
                 kProjectStandardPbrShaderPath,
                 tracker,
-                1u))
+                1u,
+                databaseRoots))
         {
             NLS_LOG_WARNING(
                 "[StartupAssetPreimport] Built-in StandardPBR ShaderLab artifact import failed; "
@@ -3481,19 +3354,18 @@ StartupAssetPreimportResult RunBlockingStartupAssetPreimport(
         }
         else
         {
-            internalImportCount = database.GetCompletedImportCount() - beforeInternalImportCount;
+            result.importedShaderDependencyCount = NLS::Editor::AssetDatabase::GetCompletedImportCount(databaseRoots) - beforeInternalImportCount;
             standardPbrDependencyReady = true;
         }
     }
 
     constexpr auto spriteShaderPath = "Assets/Engine/Shaders/ShaderLab/SpriteUnlit.shader";
-    if (!database.AssetPathToGUID(spriteShaderPath).empty() &&
-        !database.IsArtifactManifestCurrentForAssetPath(spriteShaderPath))
+    if (!NLS::Editor::AssetDatabase::AssetPathToGUID(spriteShaderPath, databaseRoots).empty() && !NLS::Editor::AssetDatabase::IsArtifactManifestCurrentForAssetPath(spriteShaderPath, false, databaseRoots))
     {
-        const auto beforeImportCount = database.GetCompletedImportCount();
-        if (!database.ImportAssetFromCurrentDatabase(spriteShaderPath, tracker, 1u))
+        const auto beforeImportCount = NLS::Editor::AssetDatabase::GetCompletedImportCount(databaseRoots);
+        if (!NLS::Editor::AssetDatabase::ImportAssetFromCurrentDatabase(spriteShaderPath, tracker, 1u, databaseRoots))
             NLS_LOG_WARNING("[StartupAssetPreimport] Built-in SpriteUnlit shader import failed; Sprite rendering will report the missing artifact.");
-        internalImportCount += database.GetCompletedImportCount() - beforeImportCount;
+        result.importedShaderDependencyCount += NLS::Editor::AssetDatabase::GetCompletedImportCount(databaseRoots) - beforeImportCount;
     }
 
     PublishStartupAssetPreimportProgress(
@@ -3514,7 +3386,16 @@ StartupAssetPreimportResult RunBlockingStartupAssetPreimport(
         planRequest.startupCacheValidatedManifestFreshness =
             cacheAnalysis.startupCacheValidatedManifestFreshness;
     }
-    const auto plan = scheduler.BuildPlan(database, planRequest);
+    else if (!cacheAnalysis.candidatePreimportAssetPaths.empty())
+    {
+        // Stamp-mismatch revalidation: candidates were already enumerated by
+        // the analysis, so planning reuses them instead of rescanning.
+        planRequest.candidateAssetPaths = cacheAnalysis.candidatePreimportAssetPaths;
+        planRequest.startupCacheValidatedArtifactPayloads = cacheAnalysis.startupCacheValidatedArtifactPayloads;
+        planRequest.startupCacheValidatedManifestFreshness =
+            cacheAnalysis.startupCacheValidatedManifestFreshness;
+    }
+    const auto plan = scheduler.BuildPlan(databaseRoots, planRequest);
     result.plannedAssetCount = plan.assetPaths.size();
     LogStartupTiming("Startup asset import planning", planBegin, result.plannedAssetCount);
     PublishStartupAssetPreimportProgress(
@@ -3528,17 +3409,37 @@ StartupAssetPreimportResult RunBlockingStartupAssetPreimport(
             ? "Assets"
             : std::to_string(plan.assetPaths.size()) + " assets");
 
+    if (options.cancelFlag && options.cancelFlag->load(std::memory_order_relaxed))
+    {
+        result.succeeded = false;
+        return result;
+    }
+
+    const auto completedBeforePlan = NLS::Editor::AssetDatabase::GetCompletedImportCount(databaseRoots);
     const auto importBegin = std::chrono::steady_clock::now();
     result.succeeded = scheduler.RunAlreadyPlanned(
-        database,
+        databaseRoots,
         tracker,
         planRequest,
         plan);
-    result.importedAssetCount =
-        database.GetCompletedImportCount() >= internalImportCount
-            ? database.GetCompletedImportCount() - internalImportCount
-            : 0u;
+    const auto completedAfterPlan = NLS::Editor::AssetDatabase::GetCompletedImportCount(databaseRoots);
+    result.importedAssetCount = completedAfterPlan >= completedBeforePlan ? completedAfterPlan - completedBeforePlan : 0u;
     LogStartupTiming("Startup asset import execution", importBegin, result.importedAssetCount);
+    std::unordered_set<std::string> failedSourcePaths;
+    bool hasCancelledImport = false;
+    {
+        std::lock_guard lock(terminalStatusMutex);
+        for (const auto& [sourcePath, terminalStatus] : terminalStatusBySource)
+        {
+            if (terminalStatus == ImportJobTerminalStatus::Failed)
+                failedSourcePaths.insert(sourcePath);
+            else if (terminalStatus == ImportJobTerminalStatus::Cancelled)
+                hasCancelledImport = true;
+        }
+    }
+    // The index is keyed per asset, so a background publisher rewriting the
+    // ArtifactDB after this point no longer invalidates it: artifact entries
+    // and input keys are rechecked per file on the next launch.
     if (result.succeeded)
     {
         if (options.enablePreparedPrefabCachePreflight)
@@ -3546,7 +3447,7 @@ StartupAssetPreimportResult RunBlockingStartupAssetPreimport(
             const auto preflightBegin = std::chrono::steady_clock::now();
             const auto preflight = PreflightPreparedPrefabCache(
                 options.projectRoot,
-                database,
+                databaseRoots,
                 options.maxPreparedPrefabCachePreflightCount,
                 options.maxPreparedPrefabCachePreflightDuration,
                 options.priorityPreparedPrefabAssetPaths,
@@ -3560,8 +3461,11 @@ StartupAssetPreimportResult RunBlockingStartupAssetPreimport(
         }
 
         const auto indexBuildBegin = std::chrono::steady_clock::now();
+        // Internal shader imports can change ArtifactDB and its payload set
+        // after cache analysis; the previous index cannot be patched safely.
         const bool patchedStartupIndex =
             standardPbrDependencyReady &&
+            result.importedShaderDependencyCount == 0u &&
             result.plannedAssetCount == 0u &&
             result.importedAssetCount == 0u &&
             TryPatchStartupAssetPreimportIndexForEmptyPlan(options.projectRoot, startupStampPath, cacheAnalysis);
@@ -3572,10 +3476,49 @@ StartupAssetPreimportResult RunBlockingStartupAssetPreimport(
         else
         {
             ++StartupAssetPreimportFullIndexRebuildCountForTestingStorage();
-            const auto startupIndex = BuildStartupAssetPreimportIndex(
-                options.projectRoot,
-                database,
-                cacheAnalysis.loadedIndex ? &*cacheAnalysis.loadedIndex : nullptr);
+            std::optional<StartupAssetPreimportIndex> startupIndex;
+            std::unordered_set<std::string> repaired;
+            for (;;)
+            {
+                std::vector<std::string> staleOwners;
+                startupIndex = BuildStartupAssetPreimportIndex(
+                    options.projectRoot,
+                    databaseRoots,
+                    cacheAnalysis.loadedIndex ? &*cacheAnalysis.loadedIndex : nullptr,
+                    nullptr,
+                    &staleOwners);
+                if (staleOwners.empty())
+                    break;
+
+                std::erase_if(staleOwners, [&](const auto& path)
+                              { return repaired.contains(path); });
+                if (staleOwners.empty() || (options.cancelFlag && options.cancelFlag->load(std::memory_order_relaxed)))
+                {
+                    result.succeeded = false;
+                    break;
+                }
+                const std::vector<std::filesystem::path> changed(staleOwners.begin(), staleOwners.end());
+                const auto refresh = ResolveStartupChangedSourceAssetPaths(options.projectRoot, changed);
+                if (refresh.empty() || !AssetDatabase::RefreshKnownSourceAssets(refresh, databaseRoots))
+                {
+                    result.succeeded = false;
+                    break;
+                }
+
+                AssetPreimportRequest followup;
+                followup.reason = AssetPreimportReason::EditorStartup;
+                followup.candidateAssetPaths = std::move(staleOwners);
+                const auto owners = scheduler.BuildPlan(databaseRoots, followup);
+                if (owners.assetPaths.empty())
+                    break;
+                repaired.insert(owners.assetPaths.begin(), owners.assetPaths.end());
+                result.plannedAssetCount += owners.assetPaths.size();
+                const auto before = AssetDatabase::GetCompletedImportCount(databaseRoots);
+                result.succeeded = scheduler.RunAlreadyPlanned(databaseRoots, tracker, followup, owners);
+                result.importedAssetCount += AssetDatabase::GetCompletedImportCount(databaseRoots) - before;
+                if (!result.succeeded)
+                    break;
+            }
             LogStartupTiming("Startup asset cache index rebuild", indexBuildBegin);
             if (standardPbrDependencyReady &&
                 startupIndex.has_value() &&
@@ -3585,8 +3528,34 @@ StartupAssetPreimportResult RunBlockingStartupAssetPreimport(
             }
         }
     }
+    else if (standardPbrDependencyReady &&
+        !failedSourcePaths.empty() &&
+        !hasCancelledImport &&
+        !tracker.HasRunningJobs())
+    {
+        const auto indexBuildBegin = std::chrono::steady_clock::now();
+        ++StartupAssetPreimportFullIndexRebuildCountForTestingStorage();
+        auto startupIndex = BuildStartupAssetPreimportIndex(
+            options.projectRoot,
+            databaseRoots,
+            cacheAnalysis.loadedIndex ? &*cacheAnalysis.loadedIndex : nullptr,
+            &failedSourcePaths);
+        LogStartupTiming("Startup asset partial cache index rebuild", indexBuildBegin);
+        if (!startupIndex || !WriteStartupAssetPreimportIndex(startupStampPath, *startupIndex))
+        {
+            NLS_LOG_WARNING(
+                "[StartupAssetPreimport] Could not persist the successful portion of the startup cache; "
+                "the next launch may repeat completed imports.");
+        }
+        else
+        {
+            NLS_LOG_INFO(
+                "[StartupAssetPreimport] Cached successful assets; failed sources will be retried next launch: " +
+                std::to_string(failedSourcePaths.size()));
+        }
+    }
     result.hadRunningJobsAfterCompletion = tracker.HasRunningJobs();
-    result.diagnostics = database.GetDiagnostics();
+    result.diagnostics = NLS::Editor::AssetDatabase::GetDiagnostics(databaseRoots);
     return result;
 }
 
@@ -3683,11 +3652,11 @@ size_t GetStartupAssetPreimportImporterFingerprintComputeCountForTesting()
 
 bool RewriteStartupAssetPreimportIndexForTesting(const std::filesystem::path& projectRoot)
 {
-    AssetDatabaseFacade database(MakeProjectEditorAssetRoots(projectRoot));
-    if (!database.Refresh())
+    const auto databaseRoots = MakeProjectEditorAssetRoots(projectRoot);
+    if (!NLS::Editor::AssetDatabase::Refresh(databaseRoots))
         return false;
 
-    const auto startupIndex = BuildStartupAssetPreimportIndex(projectRoot, database);
+    const auto startupIndex = BuildStartupAssetPreimportIndex(projectRoot, databaseRoots);
     if (!startupIndex.has_value())
         return false;
     return WriteStartupAssetPreimportIndex(GetStartupAssetPreimportStampPath(projectRoot), *startupIndex);
@@ -3695,11 +3664,11 @@ bool RewriteStartupAssetPreimportIndexForTesting(const std::filesystem::path& pr
 
 bool RewriteStartupAssetPreimportIndexAsLegacyTextForTesting(const std::filesystem::path& projectRoot)
 {
-    AssetDatabaseFacade database(MakeProjectEditorAssetRoots(projectRoot));
-    if (!database.Refresh())
+    const auto databaseRoots = MakeProjectEditorAssetRoots(projectRoot);
+    if (!NLS::Editor::AssetDatabase::Refresh(databaseRoots))
         return false;
 
-    const auto startupIndex = BuildStartupAssetPreimportIndex(projectRoot, database);
+    const auto startupIndex = BuildStartupAssetPreimportIndex(projectRoot, databaseRoots);
     if (!startupIndex.has_value())
         return false;
     return WriteLegacyStartupAssetPreimportIndex(GetStartupAssetPreimportStampPath(projectRoot), *startupIndex);

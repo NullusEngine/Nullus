@@ -4,7 +4,7 @@
 #include <cmath>
 #include <utility>
 
-namespace NLS::Editor::Icons
+namespace NLS::Editor
 {
 namespace
 {
@@ -67,19 +67,23 @@ IconLoadResult IconService::ResolveInternal(
     const std::string_view p_id,
     const std::uint32_t p_pixels)
 {
+    const auto fallback = [&](IconResolveStatus status) -> IconLoadResult {
+        if (p_id == kDefaultAssetIconId) return {};
+        return Fallback(p_pixels, status);
+    };
     if (m_registry == nullptr)
-        return Fallback(p_pixels, IconResolveStatus::Missing);
+        return fallback(IconResolveStatus::Missing);
 
     const IconDefinition* definition = m_registry->Find(p_id);
     if (definition == nullptr)
     {
         ReportOnce("unknown:" + std::string(p_id),
             "[IconService] Unknown icon \"" + std::string(p_id) + "\" falls back to the asset default.");
-        return Fallback(p_pixels, IconResolveStatus::Fallback);
+        return fallback(IconResolveStatus::Fallback);
     }
 
     if (definition->kind == IconKind::Generated)
-        return Fallback(p_pixels, IconResolveStatus::Fallback);
+        return fallback(IconResolveStatus::Fallback);
 
     if (definition->kind == IconKind::Glyph)
     {
@@ -107,7 +111,7 @@ IconLoadResult IconService::ResolveInternal(
     {
         ReportOnce("path:" + definition->id,
             "[IconService] Icon \"" + definition->id + "\" has no resolved path.");
-        return Fallback(p_pixels, IconResolveStatus::Fallback);
+        return fallback(IconResolveStatus::Fallback);
     }
 
     const std::string basePath = path->string();
@@ -155,7 +159,7 @@ IconLoadResult IconService::ResolveInternal(
     {
         ReportOnce("file:" + definition->id,
             "[IconService] Icon \"" + definition->id + "\" is missing file " + tierPath + ".");
-        return Fallback(p_pixels, IconResolveStatus::Fallback);
+        return fallback(IconResolveStatus::Fallback);
     }
 
     const auto loadTextureAt = [&](const std::string& p_texturePath, const std::uint32_t p_texturePixels) -> bool
@@ -183,7 +187,7 @@ IconLoadResult IconService::ResolveInternal(
         {
             ReportOnce("load:" + definition->id,
                 "[IconService] Failed to load icon \"" + definition->id + "\" from " + texturePath + ".");
-            return Fallback(p_pixels, IconResolveStatus::Fallback);
+            return fallback(IconResolveStatus::Fallback);
         }
 
         // Atlas page unavailable: fall back to the standalone tier file.
@@ -199,13 +203,13 @@ IconLoadResult IconService::ResolveInternal(
         {
             ReportOnce("load:" + definition->id,
                 "[IconService] Failed to load icon \"" + definition->id + "\" from " + texturePath + ".");
-            return Fallback(p_pixels, IconResolveStatus::Fallback);
+            return fallback(IconResolveStatus::Fallback);
         }
     }
 
     const auto textureIterator = m_textures.find(texturePath);
     if (textureIterator == m_textures.end())
-        return Fallback(p_pixels, IconResolveStatus::Fallback);
+        return fallback(IconResolveStatus::Fallback);
 
     CacheEntry entry;
     entry.path = texturePath;
@@ -225,7 +229,7 @@ IconLoadResult IconService::ResolveInternal(
     {
         ReportOnce("register:" + definition->id,
             "[IconService] Icon \"" + definition->id + "\" could not be registered with the UI texture registry.");
-        return Fallback(p_pixels, IconResolveStatus::Fallback);
+        return fallback(IconResolveStatus::Fallback);
     }
 
     entry.icon.valid = true;
@@ -356,6 +360,7 @@ IconDiagnostics IconService::GetDiagnostics() const
 
 void IconService::InvalidateModule(const std::string_view p_module)
 {
+    ++m_textureRevision;
     for (auto iterator = m_entries.begin(); iterator != m_entries.end();)
     {
         if (iterator->second.module == p_module)
@@ -442,6 +447,7 @@ void IconService::OnDeviceRecreated()
 
 void IconService::Clear()
 {
+    ++m_textureRevision;
     for (auto& [path, texture] : m_textures)
     {
         if (texture.view && m_bindings.releaseTextureView)

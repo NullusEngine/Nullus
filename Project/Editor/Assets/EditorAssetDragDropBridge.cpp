@@ -1,15 +1,17 @@
 #include "Assets/EditorAssetDragDropBridge.h"
+#include "Core/Filesystem/FileSystem.h"
 
 #include "Assets/AssetMeta.h"
-#include "Assets/ArtifactDatabase.h"
+#include "Assets/ImportedAssetDB.h"
+#include "Assets/AssetDatabase.h"
 #include "Assets/AssetImporterFacade.h"
-#include "Assets/ArtifactDatabaseManifestUtils.h"
+#include "Assets/ArtifactDatabasePatch.h"
 #include "Assets/ArtifactLoadTelemetry.h"
 #include "Assets/EditorAssetPath.h"
-#include "Assets/ExternalAssetImporter.h"
+#include "Assets/AssetPipelineVersions.h"
 #include "Assets/ImportedPrefabRendererDependencyTemplates.h"
 #include "Assets/ModelTextureReferenceResolver.h"
-#include "Assets/NativeArtifactContainer.h"
+#include "Assets/SerializedFile.h"
 #include "Assets/SourceFileHashCache.h"
 #include "Core/ServiceLocator.h"
 #include "Debug/Logger.h"
@@ -28,6 +30,7 @@
 #include <condition_variable>
 #include <fstream>
 #include <future>
+#include <thread>
 #include <iterator>
 #include <Json/json.hpp>
 #include <limits>
@@ -37,14 +40,15 @@
 #include <system_error>
 #include <unordered_map>
 #include <vector>
+#include "Core/Filesystem/FileSystemQuery.h"
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
 struct FastImportedPrefabLoadResult
 {
-    std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact> prefab;
+    std::shared_ptr<const NLS::Engine::PrefabArtifact> prefab;
     std::optional<UnifiedPrefabLoadKey> key;
     std::shared_ptr<const std::vector<ImportedPrefabRendererDependencyTemplate>> rendererDependencyTemplates;
     size_t prefabArtifactBytes = 0u;
@@ -68,8 +72,8 @@ struct ImportedAssetHandle
 {
     std::string assetPath;
     std::string prefabSubAssetKey;
-    NLS::Core::Assets::AssetType assetType = NLS::Core::Assets::AssetType::Unknown;
-    NLS::Core::Assets::AssetId assetId;
+    NLS::Core::AssetType assetType = NLS::Core::AssetType::Unknown;
+    NLS::Core::AssetId assetId;
 };
 
 struct ImportedPrefabHotCacheEntry
@@ -139,7 +143,7 @@ struct ModelTextureMappingDependencyFingerprintResult
 
 constexpr size_t kMaxImportedPrefabHotCacheEntries = 16u;
 constexpr size_t kMaxImportedPrefabHotCacheBytes = 64u * 1024u * 1024u;
-constexpr uint32_t kPersistentPreparedPrefabCacheSchemaVersion = 7u;
+constexpr uint32_t kPersistentPreparedPrefabCacheSchemaVersion = 8u;
 constexpr uint32_t kPreparedPrefabReflectionSchemaVersion = 1u;
 constexpr uint32_t kPreparedPrefabSerializationFormatVersion = 1u;
 constexpr uint32_t kPreparedPrefabDependencyManifestVersion = 1u;
@@ -156,7 +160,7 @@ class ScopedBlockingPrefabDropProgress
 public:
     ScopedBlockingPrefabDropProgress(
         ImportProgressTracker* tracker,
-        NLS::Core::Assets::AssetId assetId,
+        NLS::Core::AssetId assetId,
         std::string sourcePath)
         : m_tracker(tracker)
     {
@@ -193,9 +197,7 @@ public:
 
     void FinishForDragDropResult(const AssetDragDropResult& result)
     {
-        Finish(result.status == DragDropOperationStatus::Committed
-            ? ImportJobTerminalStatus::Succeeded
-            : ImportJobTerminalStatus::Failed);
+        Finish(result.status == DragDropOperationStatus::Committed ? ImportJobTerminalStatus::Succeeded : ImportJobTerminalStatus::Failed);
     }
 
     void FinishForPendingHandoff()
@@ -247,12 +249,105 @@ std::string FileStamp(const std::filesystem::path& path)
 }
 
 // A load validates hundreds of dependencies against one authoritative database
-// snapshot. Keep it scoped to the operation so a later reimport is always seen.
+// snapshot. The snapshot stays scoped to the operation so a later reimport is
+// always seen; the underlying fully-materialized ImportedAssetDB is cached
+// per session and reused while the data.mdb stamp is unchanged, because
+// Load() re-reads every manifest/record/dependency into memory.
 struct PrefabArtifactDatabaseSnapshot
 {
-    std::optional<NLS::Core::Assets::ArtifactDatabase> database;
+    std::shared_ptr<const NLS::Core::ImportedAssetDB> database;
     bool attempted = false;
 };
+
+struct SessionPrefabArtifactDatabaseCache
+{
+    std::string stamp;
+    std::filesystem::path databasePath;
+    std::shared_ptr<const NLS::Core::ImportedAssetDB> database;
+    std::shared_future<std::shared_ptr<const NLS::Core::ImportedAssetDB>> loading;
+    std::filesystem::path loadingPath;
+    std::string loadingStamp;
+};
+
+std::mutex& SessionPrefabArtifactDatabaseCacheMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+SessionPrefabArtifactDatabaseCache& SessionPrefabArtifactDatabaseCacheInstance()
+{
+    static SessionPrefabArtifactDatabaseCache cache;
+    return cache;
+}
+
+std::shared_ptr<const NLS::Core::ImportedAssetDB> LoadSessionPrefabArtifactDatabase(
+    const std::filesystem::path& databasePath,
+    const std::string& stamp)
+{
+    auto loaded = std::make_shared<NLS::Core::ImportedAssetDB>();
+    {
+        std::lock_guard databaseLock(NLS::Core::ArtifactDatabasePathMutex(databasePath));
+        if (!loaded->Load(databasePath))
+            return nullptr;
+    }
+    if (!stamp.empty())
+    {
+        std::lock_guard lock(SessionPrefabArtifactDatabaseCacheMutex());
+        auto& cache = SessionPrefabArtifactDatabaseCacheInstance();
+        cache.stamp = stamp;
+        cache.databasePath = databasePath;
+        cache.database = loaded;
+    }
+    return loaded;
+}
+
+void WarmSessionPrefabArtifactDatabaseImpl(const std::filesystem::path& projectRoot)
+{
+    const auto databasePath = NLS::Core::ArtifactDatabasePathForProject(projectRoot);
+    const auto stamp = NLS::Core::ArtifactDatabaseDataFileStamp(databasePath);
+    std::lock_guard lock(SessionPrefabArtifactDatabaseCacheMutex());
+    auto& cache = SessionPrefabArtifactDatabaseCacheInstance();
+    if (cache.database && cache.databasePath == databasePath && !stamp.empty() && cache.stamp == stamp)
+        return;
+    if (cache.loading.valid() && cache.loadingPath == databasePath && cache.loadingStamp == stamp)
+        return;
+    cache.loadingPath = databasePath;
+    cache.loadingStamp = stamp;
+    cache.loading = std::async(
+        std::launch::async,
+        [databasePath, stamp] { return LoadSessionPrefabArtifactDatabase(databasePath, stamp); })
+        .share();
+}
+
+std::shared_ptr<const NLS::Core::ImportedAssetDB> GetSessionPrefabArtifactDatabase(
+    const std::filesystem::path& projectRoot)
+{
+    const auto databasePath = NLS::Core::ArtifactDatabasePathForProject(projectRoot);
+    const auto stamp = NLS::Core::ArtifactDatabaseDataFileStamp(databasePath);
+    if (!stamp.empty())
+    {
+        std::lock_guard lock(SessionPrefabArtifactDatabaseCacheMutex());
+        auto& cache = SessionPrefabArtifactDatabaseCacheInstance();
+        if (cache.database && cache.databasePath == databasePath && cache.stamp == stamp)
+            return cache.database;
+    }
+
+    WarmSessionPrefabArtifactDatabaseImpl(projectRoot);
+    std::shared_future<std::shared_ptr<const NLS::Core::ImportedAssetDB>> pending;
+    {
+        std::lock_guard lock(SessionPrefabArtifactDatabaseCacheMutex());
+        pending = SessionPrefabArtifactDatabaseCacheInstance().loading;
+    }
+    if (!pending.valid())
+        return nullptr;
+
+    NLS::Base::PerformanceStageScope scope(
+        NLS::Base::PerformanceStageDomain::Prefab,
+        "LoadPrefabArtifactDatabaseSnapshot",
+        NLS::Base::PerformanceStageThread::Main);
+    return pending.get();
+}
 
 thread_local PrefabArtifactDatabaseSnapshot* g_prefabArtifactDatabaseSnapshot = nullptr;
 
@@ -276,9 +371,9 @@ private:
     PrefabArtifactDatabaseSnapshot* m_previous;
 };
 
-std::optional<NLS::Core::Assets::ArtifactManifest> LoadArtifactManifestForSource(
+std::optional<NLS::Core::ArtifactManifest> LoadArtifactManifestForSource(
     const std::filesystem::path& projectRoot,
-    const NLS::Core::Assets::AssetId sourceAssetId,
+    const NLS::Core::AssetId sourceAssetId,
     const std::string& targetPlatform = "editor")
 {
     if (g_prefabArtifactDatabaseSnapshot != nullptr)
@@ -287,21 +382,11 @@ std::optional<NLS::Core::Assets::ArtifactManifest> LoadArtifactManifestForSource
         if (!snapshot.attempted)
         {
             snapshot.attempted = true;
-            NLS::Base::Profiling::PerformanceStageScope scope(
-                NLS::Base::Profiling::PerformanceStageDomain::Prefab,
-                "LoadPrefabArtifactDatabaseSnapshot",
-                NLS::Base::Profiling::PerformanceStageThread::Main);
-            const auto databasePath = GetProjectArtifactDatabasePath(projectRoot);
-            std::lock_guard databaseLock(GetProjectArtifactDatabaseManifestMutex(databasePath));
-            snapshot.database.emplace();
-            if (!snapshot.database->Load(databasePath))
-                snapshot.database.reset();
+            snapshot.database = GetSessionPrefabArtifactDatabase(projectRoot);
         }
-        return snapshot.database.has_value()
-            ? snapshot.database->BuildManifestForSource(sourceAssetId, targetPlatform)
-            : std::nullopt;
+        return snapshot.database ? snapshot.database->BuildManifestForSource(sourceAssetId, targetPlatform) : std::nullopt;
     }
-    return LoadArtifactManifestFromProjectArtifactDB(projectRoot, sourceAssetId, targetPlatform);
+    return NLS::Core::ReadProjectArtifactManifest(projectRoot, sourceAssetId, targetPlatform);
 }
 
 std::string ToLower(std::string value)
@@ -391,7 +476,7 @@ std::string BuildModelTextureMappingDependencyProjectStamp(
     if (mode == "source-path")
     {
         const auto sourcePath = (projectRoot / NormalizeEditorAssetPath(query)).lexically_normal();
-        const auto metaPath = NLS::Core::Assets::GetAssetMetaPath(sourcePath);
+        const auto metaPath = NLS::Core::GetAssetMetaPath(sourcePath);
         stamp += "|source@" + NormalizeEditorAssetPath(query) + "@" + FileStamp(sourcePath);
         stamp += "|meta@" + FileStamp(metaPath);
     }
@@ -402,11 +487,11 @@ std::string BuildModelTextureMappingDependencyProjectStamp(
     const std::filesystem::path& projectRoot,
     const std::string& dependencyValue)
 {
-    const auto artifactDatabasePath = GetProjectArtifactDatabasePath(projectRoot);
+    const auto artifactDatabasePath = NLS::Core::ArtifactDatabasePathForProject(projectRoot);
     return BuildModelTextureMappingDependencyProjectStamp(
         projectRoot,
         dependencyValue,
-        GetArtifactDatabaseDataFileStamp(artifactDatabasePath));
+        NLS::Core::ArtifactDatabaseDataFileStamp(artifactDatabasePath));
 }
 
 std::string BuildModelTextureMappingDependencyFingerprintCacheKey(
@@ -415,13 +500,7 @@ std::string BuildModelTextureMappingDependencyFingerprintCacheKey(
     const std::string& targetPlatform,
     const std::string& artifactDatabaseDataStamp)
 {
-    return projectRoot.lexically_normal().generic_string() +
-        "|" + dependencyValue +
-        "|" + targetPlatform +
-        "|" + BuildModelTextureMappingDependencyProjectStamp(
-            projectRoot,
-            dependencyValue,
-            artifactDatabaseDataStamp);
+    return projectRoot.lexically_normal().generic_string() + "|" + dependencyValue + "|" + targetPlatform + "|" + BuildModelTextureMappingDependencyProjectStamp(projectRoot, dependencyValue, artifactDatabaseDataStamp);
 }
 
 std::string BuildModelTextureMappingDependencyFingerprintCacheKey(
@@ -429,12 +508,12 @@ std::string BuildModelTextureMappingDependencyFingerprintCacheKey(
     const std::string& dependencyValue,
     const std::string& targetPlatform)
 {
-    const auto artifactDatabasePath = GetProjectArtifactDatabasePath(projectRoot);
+    const auto artifactDatabasePath = NLS::Core::ArtifactDatabasePathForProject(projectRoot);
     return BuildModelTextureMappingDependencyFingerprintCacheKey(
         projectRoot,
         dependencyValue,
         targetPlatform,
-        GetArtifactDatabaseDataFileStamp(artifactDatabasePath));
+        NLS::Core::ArtifactDatabaseDataFileStamp(artifactDatabasePath));
 }
 
 std::optional<std::string> TryGetCachedModelTextureMappingDependencyFingerprint(
@@ -499,11 +578,7 @@ std::string BuildModelTextureMappingArtifactDatabaseTextureIndexCacheKey(
     const std::string& targetPlatform,
     const std::string& artifactDatabaseDataStamp)
 {
-    return projectRoot.lexically_normal().generic_string() +
-        "|" +
-        targetPlatform +
-        "|artifactDb@" +
-        artifactDatabaseDataStamp;
+    return projectRoot.lexically_normal().generic_string() + "|" + targetPlatform + "|artifactDb@" + artifactDatabaseDataStamp;
 }
 
 std::shared_ptr<const ModelTextureMappingArtifactDatabaseLookupIndex>
@@ -587,7 +662,7 @@ bool WriteJsonAtomically(
     const nlohmann::json& root)
 {
     std::error_code error;
-    std::filesystem::create_directories(path.parent_path(), error);
+    (void)NLS::Core::GetFileSystem().CreatePath(path.parent_path().string(), nullptr);
 
     const auto tempPath = path.string() + ".tmp";
     {
@@ -599,12 +674,14 @@ bool WriteJsonAtomically(
             return false;
     }
 
-    std::filesystem::remove(path, error);
+    (void)NLS::Core::GetFileSystem().Delete(path.string(), /*recurse=*/false);
     error.clear();
-    std::filesystem::rename(tempPath, path, error);
-    if (error)
+    // The atomic replace step: a transaction primitive, so AtomicMove is used rather than Move -- if the
+    // rename cannot happen the caller must hear it, not receive a copy-then-delete middle state.
+    std::string renameDiagnostics;
+    if (!NLS::Core::GetFileSystem().AtomicMove(tempPath, path.string(), &renameDiagnostics))
     {
-        std::filesystem::remove(tempPath, error);
+        (void)NLS::Core::GetFileSystem().Delete(tempPath, /*recurse=*/false);
         return false;
     }
     return true;
@@ -639,13 +716,11 @@ TryLoadPersistentModelTextureMappingArtifactDatabaseTextureIndex(
         const auto root = nlohmann::json::parse(input, nullptr, false);
         if (root.is_discarded() || !root.is_object())
             return nullptr;
-        if (root.value("schemaVersion", 0u) !=
-            kPersistentModelTextureMappingArtifactDatabaseTextureIndexSchemaVersion)
+        if (root.value("schemaVersion", 0u) != kPersistentModelTextureMappingArtifactDatabaseTextureIndexSchemaVersion)
         {
             return nullptr;
         }
-        if (root.value("targetPlatform", std::string()) != targetPlatform ||
-            root.value("artifactDatabaseDataStamp", std::string()) != artifactDatabaseDataStamp)
+        if (root.value("targetPlatform", std::string()) != targetPlatform || root.value("artifactDatabaseDataStamp", std::string()) != artifactDatabaseDataStamp)
         {
             return nullptr;
         }
@@ -671,12 +746,12 @@ TryLoadPersistentModelTextureMappingArtifactDatabaseTextureIndex(
                 return nullptr;
 
             ModelTextureAssetCandidate candidate;
-            candidate.assetId = NLS::Core::Assets::AssetId(*guid);
+            candidate.assetId = NLS::Core::AssetId(*guid);
             candidate.subAssetKey = item.value("subAssetKey", std::string());
             candidate.editorPath = *editorPath;
             candidate.artifactPath = item.value("artifactPath", std::string());
             candidate.displayName = item.value("displayName", std::string());
-            candidate.assetType = NLS::Core::Assets::AssetType::Texture;
+            candidate.assetType = NLS::Core::AssetType::Texture;
             candidate.imported = item.value("imported", true);
             candidate.rootIndex = item.value("rootIndex", 0u);
             candidate.artifactHashOrVersion = item.value("artifactHashOrVersion", std::string());
@@ -798,11 +873,9 @@ std::optional<ModelTextureAssetCandidate> BuildModelTextureMappingCandidateForEd
 #if defined(NLS_ENABLE_TEST_HOOKS)
     ++ModelTextureMappingDependencyMetaLoadCountForTestingStorage();
 #endif
-    const auto meta = NLS::Core::Assets::AssetMeta::Load(
-        NLS::Core::Assets::GetAssetMetaPath(absolutePath));
-    if (!meta.has_value() ||
-        !meta->id.IsValid() ||
-        meta->assetType != NLS::Core::Assets::AssetType::Texture)
+    const auto meta = NLS::Core::AssetMeta::Load(
+        NLS::Core::GetAssetMetaPath(absolutePath));
+    if (!meta.has_value() || !meta->id.IsValid() || meta->assetType != NLS::Core::AssetType::Texture)
     {
         return std::nullopt;
     }
@@ -811,12 +884,12 @@ std::optional<ModelTextureAssetCandidate> BuildModelTextureMappingCandidateForEd
     candidate.assetId = meta->id;
     candidate.editorPath = normalizedEditorPath;
     candidate.displayName = absolutePath.stem().generic_string();
-    candidate.assetType = NLS::Core::Assets::AssetType::Texture;
+    candidate.assetType = NLS::Core::AssetType::Texture;
     candidate.imported = false;
     candidate.rootIndex = 0u;
     candidate.nameQuery = nameQuery;
 
-    const auto textureTargetPlatform = ResolveModelTextureBuildTargetPlatform(targetPlatform);
+    const auto textureTargetPlatform = NLS::Core::ResolveArtifactTargetPlatform(NLS::Core::AssetType::Texture, targetPlatform);
     auto manifest = LoadArtifactManifestForSource(projectRoot, meta->id, textureTargetPlatform);
     if (!manifest.has_value())
         manifest = LoadArtifactManifestForSource(projectRoot, meta->id);
@@ -825,10 +898,9 @@ std::optional<ModelTextureAssetCandidate> BuildModelTextureMappingCandidateForEd
         const auto exactTextureArtifact = std::find_if(
             manifest->subAssets.begin(),
             manifest->subAssets.end(),
-            [&textureTargetPlatform](const NLS::Core::Assets::ImportedArtifact& artifact)
+            [&textureTargetPlatform](const NLS::Core::ImportedArtifact& artifact)
             {
-                return artifact.artifactType == NLS::Core::Assets::ArtifactType::Texture &&
-                    artifact.targetPlatform == textureTargetPlatform;
+                return artifact.artifactType == NLS::Core::ArtifactType::Texture && artifact.targetPlatform == textureTargetPlatform;
             });
         auto textureArtifact = exactTextureArtifact;
         if (textureArtifact == manifest->subAssets.end())
@@ -836,18 +908,16 @@ std::optional<ModelTextureAssetCandidate> BuildModelTextureMappingCandidateForEd
             textureArtifact = std::find_if(
                 manifest->subAssets.begin(),
                 manifest->subAssets.end(),
-                [](const NLS::Core::Assets::ImportedArtifact& artifact)
+                [](const NLS::Core::ImportedArtifact& artifact)
                 {
-                    return artifact.artifactType == NLS::Core::Assets::ArtifactType::Texture;
+                    return artifact.artifactType == NLS::Core::ArtifactType::Texture;
                 });
         }
         if (textureArtifact != manifest->subAssets.end())
         {
             candidate.subAssetKey = textureArtifact->subAssetKey;
             candidate.artifactPath = textureArtifact->artifactPath;
-            candidate.displayName = textureArtifact->displayName.empty()
-                ? candidate.displayName
-                : textureArtifact->displayName;
+            candidate.displayName = textureArtifact->displayName.empty() ? candidate.displayName : textureArtifact->displayName;
             candidate.imported = true;
             candidate.artifactHashOrVersion = textureArtifact->contentHash;
         }
@@ -866,7 +936,9 @@ std::vector<ModelTextureAssetCandidate> BuildModelTextureMappingProjectTextureIn
     std::vector<ModelTextureAssetCandidate> candidates;
     const auto assetsRoot = (projectRoot / "Assets").lexically_normal();
     std::error_code error;
-    if (!std::filesystem::is_directory(assetsRoot, error))
+    // Split from the shared `error`, which the directory ITERATOR below keeps using. After a successful
+    // is_directory the old error_code was empty anyway, so the iterator still starts clean.
+    if (!NLS::Core::FilesystemQuery::IsDirectory(assetsRoot).value)
         return candidates;
 
     for (std::filesystem::recursive_directory_iterator iterator(
@@ -897,8 +969,8 @@ std::shared_ptr<const ModelTextureMappingArtifactDatabaseLookupIndex> BuildModel
     const std::filesystem::path& projectRoot,
     const std::string& targetPlatform)
 {
-    const auto artifactDatabasePath = GetProjectArtifactDatabasePath(projectRoot);
-    const auto artifactDatabaseDataStamp = GetArtifactDatabaseDataFileStamp(artifactDatabasePath);
+    const auto artifactDatabasePath = NLS::Core::ArtifactDatabasePathForProject(projectRoot);
+    const auto artifactDatabaseDataStamp = NLS::Core::ArtifactDatabaseDataFileStamp(artifactDatabasePath);
     std::string cacheKey;
     if (!artifactDatabaseDataStamp.empty())
     {
@@ -918,27 +990,25 @@ std::shared_ptr<const ModelTextureMappingArtifactDatabaseLookupIndex> BuildModel
         }
     }
 
-    NLS::Core::Assets::ArtifactDatabase artifactDatabase;
+    NLS::Core::ImportedAssetDB artifactDatabase;
     if (!artifactDatabase.Load(artifactDatabasePath))
         return nullptr;
 #if defined(NLS_ENABLE_TEST_HOOKS)
     ++ModelTextureMappingDependencyArtifactDatabaseLoadCountForTestingStorage();
 #endif
 
-    const auto textureTargetPlatform = ResolveModelTextureBuildTargetPlatform(targetPlatform);
-    std::unordered_map<std::string, const NLS::Core::Assets::ArtifactDatabaseRecord*> selectedTextureRecords;
+    const auto textureTargetPlatform = NLS::Core::ResolveArtifactTargetPlatform(NLS::Core::AssetType::Texture, targetPlatform);
+    std::unordered_map<std::string, const NLS::Core::ArtifactDatabaseRecord*> selectedTextureRecords;
     for (const auto& record : artifactDatabase.GetRecords())
     {
-        if (record.artifactType != NLS::Core::Assets::ArtifactType::Texture ||
-            record.status != NLS::Core::Assets::ArtifactRecordStatus::UpToDate)
+        if (record.artifactType != NLS::Core::ArtifactType::Texture || record.status != NLS::Core::ArtifactRecordStatus::UpToDate)
         {
             continue;
         }
 
         const auto selectionKey = record.sourceAssetId.ToString() + "\n" + record.subAssetKey;
         const auto selected = selectedTextureRecords.find(selectionKey);
-        if (selected != selectedTextureRecords.end() &&
-            selected->second->targetPlatform == textureTargetPlatform)
+        if (selected != selectedTextureRecords.end() && selected->second->targetPlatform == textureTargetPlatform)
         {
             continue;
         }
@@ -955,10 +1025,8 @@ std::shared_ptr<const ModelTextureMappingArtifactDatabaseLookupIndex> BuildModel
         candidate.editorPath = NormalizeEditorAssetPath(record->sourcePath);
         candidate.subAssetKey = record->subAssetKey;
         candidate.artifactPath = record->artifactPath;
-        candidate.displayName = record->displayName.empty()
-            ? std::filesystem::path(record->sourcePath).stem().generic_string()
-            : record->displayName;
-        candidate.assetType = NLS::Core::Assets::AssetType::Texture;
+        candidate.displayName = record->displayName.empty() ? std::filesystem::path(record->sourcePath).stem().generic_string() : record->displayName;
+        candidate.assetType = NLS::Core::AssetType::Texture;
         candidate.imported = true;
         candidate.rootIndex = 0u;
         candidate.artifactHashOrVersion = record->contentHash;
@@ -977,42 +1045,6 @@ std::shared_ptr<const ModelTextureMappingArtifactDatabaseLookupIndex> BuildModel
     return index;
 }
 
-std::optional<std::string> ComputeModelTextureMappingDependencyFingerprintFromArtifactDatabaseIndex(
-    const std::vector<ModelTextureAssetCandidate>& artifactDatabaseIndex,
-    const std::string& query,
-    const std::string& mode)
-{
-    std::vector<ModelTextureAssetCandidate> candidates;
-    for (auto candidate : artifactDatabaseIndex)
-    {
-        if (mode == "source-path")
-        {
-            if (!CaseInsensitiveMatch(
-                    NormalizeEditorAssetPath(candidate.editorPath),
-                    NormalizeEditorAssetPath(query)))
-            {
-                continue;
-            }
-        }
-        else
-        {
-            const auto path = std::filesystem::path(candidate.editorPath);
-            if (!CaseInsensitiveMatch(NormalizeEditorAssetPath(path.filename()), query) &&
-                !CaseInsensitiveMatch(NormalizeEditorAssetPath(path.stem()), query))
-            {
-                continue;
-            }
-            candidate.nameQuery = query;
-        }
-
-        candidates.push_back(std::move(candidate));
-    }
-
-    if (candidates.empty())
-        return std::nullopt;
-    return BuildModelTextureMappingFingerprint(candidates);
-}
-
 std::optional<std::string> ComputeModelTextureMappingDependencyFingerprintFromArtifactDatabaseLookupIndex(
     const ModelTextureMappingArtifactDatabaseLookupIndex& index,
     const std::string& query,
@@ -1023,9 +1055,7 @@ std::optional<std::string> ComputeModelTextureMappingDependencyFingerprintFromAr
         return std::nullopt;
 
     const auto lookupKey = NormalizeModelTextureMappingLookupKey(query);
-    const auto& lookup = mode == "source-path"
-        ? index.sourcePathCandidates
-        : index.nameTokenCandidates;
+    const auto& lookup = mode == "source-path" ? index.sourcePathCandidates : index.nameTokenCandidates;
     const auto found = lookup.find(lookupKey);
     if (found == lookup.end())
         return std::nullopt;
@@ -1084,10 +1114,10 @@ std::optional<ModelTextureMappingDependencyFingerprintResult> ComputeModelTextur
             projectRoot,
             query,
             mode,
-        targetPlatform);
+            targetPlatform);
         fromArtifactDatabase.has_value())
     {
-        return ModelTextureMappingDependencyFingerprintResult {std::move(*fromArtifactDatabase), true};
+        return ModelTextureMappingDependencyFingerprintResult{std::move(*fromArtifactDatabase), true};
     }
 
     if (mode == "source-path")
@@ -1095,7 +1125,7 @@ std::optional<ModelTextureMappingDependencyFingerprintResult> ComputeModelTextur
 #if defined(NLS_ENABLE_TEST_HOOKS)
         ++ModelTextureMappingDependencySourcePathFallbackCountForTestingStorage();
 #endif
-        return ModelTextureMappingDependencyFingerprintResult {
+        return ModelTextureMappingDependencyFingerprintResult{
             ComputeModelTextureMappingDependencyFingerprintFromSourcePathFallback(projectRoot, query, targetPlatform),
             true};
     }
@@ -1108,15 +1138,14 @@ std::optional<ModelTextureMappingDependencyFingerprintResult> ComputeModelTextur
     for (auto candidate : index)
     {
         const auto path = std::filesystem::path(candidate.editorPath);
-        if (!CaseInsensitiveMatch(NormalizeEditorAssetPath(path.filename()), query) &&
-            !CaseInsensitiveMatch(NormalizeEditorAssetPath(path.stem()), query))
+        if (!CaseInsensitiveMatch(NormalizeEditorAssetPath(path.filename()), query) && !CaseInsensitiveMatch(NormalizeEditorAssetPath(path.stem()), query))
         {
             continue;
         }
         candidate.nameQuery = query;
         candidates.push_back(std::move(candidate));
     }
-    return ModelTextureMappingDependencyFingerprintResult {BuildModelTextureMappingFingerprint(candidates), false};
+    return ModelTextureMappingDependencyFingerprintResult{BuildModelTextureMappingFingerprint(candidates), false};
 }
 
 std::optional<std::string> ComputeModelTextureMappingDependencyFingerprintFromFallbackIndex(
@@ -1127,8 +1156,7 @@ std::optional<std::string> ComputeModelTextureMappingDependencyFingerprintFromFa
     for (auto candidate : projectTextureIndex)
     {
         const auto path = std::filesystem::path(candidate.editorPath);
-        if (!CaseInsensitiveMatch(NormalizeEditorAssetPath(path.filename()), query) &&
-            !CaseInsensitiveMatch(NormalizeEditorAssetPath(path.stem()), query))
+        if (!CaseInsensitiveMatch(NormalizeEditorAssetPath(path.filename()), query) && !CaseInsensitiveMatch(NormalizeEditorAssetPath(path.stem()), query))
         {
             continue;
         }
@@ -1193,17 +1221,17 @@ std::vector<std::optional<std::string>> ComputeModelTextureMappingDependencyFing
     const std::vector<std::string>& dependencyValues,
     const std::string& targetPlatform)
 {
-    NLS::Base::Profiling::PerformanceStageScope batchScope(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+    NLS::Base::PerformanceStageScope batchScope(
+        NLS::Base::PerformanceStageDomain::Prefab,
         "ComputeModelTextureMappingDependencyFingerprintBatch",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageThread::Main);
     std::vector<std::optional<std::string>> fingerprints;
     fingerprints.reserve(dependencyValues.size());
     std::optional<std::vector<ModelTextureAssetCandidate>> projectTextureIndex;
     std::shared_ptr<const ModelTextureMappingArtifactDatabaseLookupIndex> artifactDatabaseLookupIndex;
     bool triedArtifactDatabaseTextureIndex = false;
-    const auto artifactDatabasePath = GetProjectArtifactDatabasePath(projectRoot);
-    const auto artifactDatabaseDataStamp = GetArtifactDatabaseDataFileStamp(artifactDatabasePath);
+    const auto artifactDatabasePath = NLS::Core::ArtifactDatabasePathForProject(projectRoot);
+    const auto artifactDatabaseDataStamp = NLS::Core::ArtifactDatabaseDataFileStamp(artifactDatabasePath);
     size_t invalidDependencyCount = 0u;
     size_t cacheHitCount = 0u;
     size_t cacheMissCount = 0u;
@@ -1345,14 +1373,13 @@ std::string Hex64(const uint64_t value)
 
 std::string PreparedPrefabCacheBytesHash(const std::vector<uint8_t>& bytes)
 {
-    return NLS::Core::Assets::ComputeNativeArtifactPayloadHash(bytes.data(), bytes.size());
+    return NLS::Core::ComputeSerializedFilePayloadHash(bytes.data(), bytes.size());
 }
 
 std::string PreparedPrefabCacheTextDigest(const std::string& text)
 {
     const auto* bytes = reinterpret_cast<const uint8_t*>(text.data());
-    return NLS::Core::Assets::ComputeNativeArtifactPayloadHash(bytes, text.size()) +
-        ":bytes:" + std::to_string(text.size());
+    return NLS::Core::ComputeSerializedFilePayloadHash(bytes, text.size()) + ":bytes:" + std::to_string(text.size());
 }
 
 std::string PreparedPrefabCacheFilenameToken(std::string text)
@@ -1371,10 +1398,7 @@ std::filesystem::path PersistentPreparedPrefabCachePath(
     const std::filesystem::path& projectRoot,
     const UnifiedPrefabLoadKey& key)
 {
-    return projectRoot /
-        "Library" /
-        "PreparedPrefabCache" /
-        (Hex64(StableFnv1a64(key.runtimeCacheIdentity)) + ".json");
+    return projectRoot / "Library" / "PreparedPrefabCache" / (Hex64(StableFnv1a64(key.runtimeCacheIdentity)) + ".json");
 }
 
 std::string PersistentPreparedPrefabCacheSidecarFilename(
@@ -1382,10 +1406,7 @@ std::string PersistentPreparedPrefabCacheSidecarFilename(
     const char* kind,
     const std::string& contentHash)
 {
-    return cachePath.stem().generic_string() +
-        "." + kind +
-        "." + PreparedPrefabCacheFilenameToken(contentHash) +
-        ".objectgraphbin";
+    return cachePath.stem().generic_string() + "." + kind + "." + PreparedPrefabCacheFilenameToken(contentHash) + ".objectgraphbin";
 }
 
 bool IsPreparedPrefabCacheSidecarExtension(const std::filesystem::path& path)
@@ -1461,8 +1482,9 @@ bool WritePreparedPrefabCacheTextFile(
     const std::string& text)
 {
     std::error_code error;
-    std::filesystem::create_directories(path.parent_path(), error);
-    if (error)
+    std::string directoryDiagnostics;
+    if (!path.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(path.parent_path().string(), &directoryDiagnostics))
+
         return false;
 
     const auto tempPath = path.string() + ".tmp";
@@ -1473,18 +1495,16 @@ bool WritePreparedPrefabCacheTextFile(
         output << text;
     }
 
-    error.clear();
-    std::filesystem::rename(tempPath, path, error);
-    if (error)
+    // Rename, and on failure clear the target and retry once -- the retry is a second atomic attempt, not a copy.
+    std::string renameDiagnostics;
+    if (!NLS::Core::GetFileSystem().AtomicMove(tempPath, path.string(), &renameDiagnostics))
     {
-        std::filesystem::remove(path, error);
-        error.clear();
-        std::filesystem::rename(tempPath, path, error);
-    }
-    if (error)
-    {
-        std::filesystem::remove(tempPath, error);
-        return false;
+        (void)NLS::Core::GetFileSystem().Delete(path.string(), /*recurse=*/false);
+        if (!NLS::Core::GetFileSystem().AtomicMove(tempPath, path.string(), &renameDiagnostics))
+        {
+            (void)NLS::Core::GetFileSystem().Delete(tempPath, /*recurse=*/false);
+            return false;
+        }
     }
     return true;
 }
@@ -1494,8 +1514,9 @@ bool WritePreparedPrefabCacheBinaryFile(
     const std::vector<uint8_t>& bytes)
 {
     std::error_code error;
-    std::filesystem::create_directories(path.parent_path(), error);
-    if (error)
+    std::string directoryDiagnostics2;
+    if (!path.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(path.parent_path().string(), &directoryDiagnostics2))
+
         return false;
 
     const auto tempPath = path.string() + ".tmp";
@@ -1511,18 +1532,16 @@ bool WritePreparedPrefabCacheBinaryFile(
         }
     }
 
-    error.clear();
-    std::filesystem::rename(tempPath, path, error);
-    if (error)
+    // Rename, and on failure clear the target and retry once -- the retry is a second atomic attempt, not a copy.
+    std::string renameDiagnostics;
+    if (!NLS::Core::GetFileSystem().AtomicMove(tempPath, path.string(), &renameDiagnostics))
     {
-        std::filesystem::remove(path, error);
-        error.clear();
-        std::filesystem::rename(tempPath, path, error);
-    }
-    if (error)
-    {
-        std::filesystem::remove(tempPath, error);
-        return false;
+        (void)NLS::Core::GetFileSystem().Delete(path.string(), /*recurse=*/false);
+        if (!NLS::Core::GetFileSystem().AtomicMove(tempPath, path.string(), &renameDiagnostics))
+        {
+            (void)NLS::Core::GetFileSystem().Delete(tempPath, /*recurse=*/false);
+            return false;
+        }
     }
     return true;
 }
@@ -1532,18 +1551,17 @@ std::optional<std::vector<uint8_t>> ReadPreparedPrefabCacheSidecarBytes(
     const nlohmann::json& root,
     const char* sidecarField,
     const char* hashField,
-    NLS::Base::Profiling::PerformanceStageScope& scope,
+    NLS::Base::PerformanceStageScope& scope,
     const char* byteCounterName,
     const char* stageName)
 {
-    NLS::Base::Profiling::PerformanceStageScope sidecarScope(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+    NLS::Base::PerformanceStageScope sidecarScope(
+        NLS::Base::PerformanceStageDomain::Prefab,
         stageName,
-        NLS::Base::Profiling::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageThread::Main);
     const auto sidecar = root.find(sidecarField);
     const auto hash = root.find(hashField);
-    if (sidecar == root.end() || !sidecar->is_string() ||
-        hash == root.end() || !hash->is_string())
+    if (sidecar == root.end() || !sidecar->is_string() || hash == root.end() || !hash->is_string())
     {
         return std::nullopt;
     }
@@ -1569,7 +1587,7 @@ void RemoveStalePreparedPrefabCacheSidecars(
 {
     std::error_code error;
     const auto cacheDirectory = cachePath.parent_path();
-    if (!std::filesystem::is_directory(cacheDirectory, error))
+    if (!NLS::Core::FilesystemQuery::IsDirectory(cacheDirectory).value)
         return;
 
     const auto prefix = cachePath.stem().generic_string() + ".";
@@ -1586,23 +1604,14 @@ void RemoveStalePreparedPrefabCacheSidecars(
         if (std::find(retainedFilenames.begin(), retainedFilenames.end(), filename) != retainedFilenames.end())
             continue;
 
-        std::filesystem::remove(entry.path(), error);
+        (void)NLS::Core::GetFileSystem().Delete(entry.path().string(), /*recurse=*/false);
         error.clear();
     }
 }
 
 std::string BuildUnifiedPrefabRuntimeCacheIdentity(const UnifiedPrefabLoadKey& key)
 {
-    return key.artifactIdentity +
-        "|manifest@" + key.stamps.manifestStamp +
-        "|dependency@" + key.stamps.dependencyStamp +
-        "|prefab@" + key.stamps.prefabArtifactStamp +
-        "|rendererReadiness@" + (key.rendererArtifactReadinessRequired ? "required" : "graph") +
-        "|renderer@" + key.stamps.rendererArtifactStamp +
-        "|importer@" + std::to_string(key.prefabImporterVersion) +
-        "|reflection@" + std::to_string(key.reflectionSchemaVersion) +
-        "|serialization@" + std::to_string(key.serializationFormatVersion) +
-        "|dependencyManifest@" + std::to_string(key.dependencyManifestVersion);
+    return key.artifactIdentity + "|manifest@" + key.stamps.manifestStamp + "|dependency@" + key.stamps.dependencyStamp + "|prefab@" + key.stamps.prefabArtifactStamp + "|rendererReadiness@" + (key.rendererArtifactReadinessRequired ? "required" : "graph") + "|renderer@" + key.stamps.rendererArtifactStamp + "|importer@" + std::to_string(key.prefabImporterVersion) + "|reflection@" + std::to_string(key.reflectionSchemaVersion) + "|serialization@" + std::to_string(key.serializationFormatVersion) + "|dependencyManifest@" + std::to_string(key.dependencyManifestVersion);
 }
 
 PreparedPrefabCacheFreshnessRecord BuildPreparedPrefabCacheFreshnessRecord(
@@ -1663,38 +1672,12 @@ bool PreparedPrefabCacheDigestMatches(
     return digest.has_value() && *digest == PreparedPrefabCacheTextDigest(expectedText);
 }
 
-PreparedPrefabCacheFreshnessRecord ReadPreparedPrefabCacheFreshnessRecord(
-    const nlohmann::json& root)
-{
-    PreparedPrefabCacheFreshnessRecord record;
-    record.schemaVersion = ReadPreparedPrefabCacheUIntValue(root, "schema").value_or(0u);
-    record.runtimeCacheIdentity = ReadPreparedPrefabCacheStringValue(root, "runtimeCacheIdentity").value_or(std::string {});
-    record.manifestStamp = ReadPreparedPrefabCacheStringValue(root, "manifestStamp").value_or(std::string {});
-    record.dependencyStamp = ReadPreparedPrefabCacheStringValue(root, "dependencyStamp").value_or(std::string {});
-    record.prefabArtifactStamp = ReadPreparedPrefabCacheStringValue(root, "prefabArtifactStamp").value_or(std::string {});
-    record.rendererArtifactStamp = ReadPreparedPrefabCacheStringValue(root, "rendererArtifactStamp").value_or(std::string {});
-    record.prefabImporterVersion = ReadPreparedPrefabCacheUIntValue(root, "prefabImporterVersion").value_or(0u);
-    record.reflectionSchemaVersion = ReadPreparedPrefabCacheUIntValue(root, "reflectionSchemaVersion").value_or(0u);
-    record.serializationFormatVersion = ReadPreparedPrefabCacheUIntValue(root, "serializationFormatVersion").value_or(0u);
-    record.dependencyManifestVersion = ReadPreparedPrefabCacheUIntValue(root, "dependencyManifestVersion").value_or(0u);
-    return record;
-}
-
 bool IsPreparedPrefabCacheFresh(
     const PreparedPrefabCacheFreshnessRecord& record,
     const UnifiedPrefabLoadKey& key)
 {
     const auto expected = BuildPreparedPrefabCacheFreshnessRecord(key);
-    return record.schemaVersion == expected.schemaVersion &&
-        record.runtimeCacheIdentity == expected.runtimeCacheIdentity &&
-        record.manifestStamp == expected.manifestStamp &&
-        record.dependencyStamp == expected.dependencyStamp &&
-        record.prefabArtifactStamp == expected.prefabArtifactStamp &&
-        record.rendererArtifactStamp == expected.rendererArtifactStamp &&
-        record.prefabImporterVersion == expected.prefabImporterVersion &&
-        record.reflectionSchemaVersion == expected.reflectionSchemaVersion &&
-        record.serializationFormatVersion == expected.serializationFormatVersion &&
-        record.dependencyManifestVersion == expected.dependencyManifestVersion;
+    return record.schemaVersion == expected.schemaVersion && record.runtimeCacheIdentity == expected.runtimeCacheIdentity && record.manifestStamp == expected.manifestStamp && record.dependencyStamp == expected.dependencyStamp && record.prefabArtifactStamp == expected.prefabArtifactStamp && record.rendererArtifactStamp == expected.rendererArtifactStamp && record.prefabImporterVersion == expected.prefabImporterVersion && record.reflectionSchemaVersion == expected.reflectionSchemaVersion && record.serializationFormatVersion == expected.serializationFormatVersion && record.dependencyManifestVersion == expected.dependencyManifestVersion;
 }
 
 bool IsPreparedPrefabCacheFresh(
@@ -1707,21 +1690,7 @@ bool IsPreparedPrefabCacheFresh(
     const auto reflectionSchemaVersion = ReadPreparedPrefabCacheUIntValue(root, "reflectionSchemaVersion");
     const auto serializationFormatVersion = ReadPreparedPrefabCacheUIntValue(root, "serializationFormatVersion");
     const auto dependencyManifestVersion = ReadPreparedPrefabCacheUIntValue(root, "dependencyManifestVersion");
-    return schemaVersion.has_value() &&
-        *schemaVersion == expected.schemaVersion &&
-        PreparedPrefabCacheDigestMatches(root, "runtimeCacheIdentityDigest", expected.runtimeCacheIdentity) &&
-        PreparedPrefabCacheDigestMatches(root, "manifestStampDigest", expected.manifestStamp) &&
-        PreparedPrefabCacheDigestMatches(root, "dependencyStampDigest", expected.dependencyStamp) &&
-        PreparedPrefabCacheDigestMatches(root, "prefabArtifactStampDigest", expected.prefabArtifactStamp) &&
-        PreparedPrefabCacheDigestMatches(root, "rendererArtifactStampDigest", expected.rendererArtifactStamp) &&
-        prefabImporterVersion.has_value() &&
-        *prefabImporterVersion == expected.prefabImporterVersion &&
-        reflectionSchemaVersion.has_value() &&
-        *reflectionSchemaVersion == expected.reflectionSchemaVersion &&
-        serializationFormatVersion.has_value() &&
-        *serializationFormatVersion == expected.serializationFormatVersion &&
-        dependencyManifestVersion.has_value() &&
-        *dependencyManifestVersion == expected.dependencyManifestVersion;
+    return schemaVersion.has_value() && *schemaVersion == expected.schemaVersion && PreparedPrefabCacheDigestMatches(root, "runtimeCacheIdentityDigest", expected.runtimeCacheIdentity) && PreparedPrefabCacheDigestMatches(root, "manifestStampDigest", expected.manifestStamp) && PreparedPrefabCacheDigestMatches(root, "dependencyStampDigest", expected.dependencyStamp) && PreparedPrefabCacheDigestMatches(root, "prefabArtifactStampDigest", expected.prefabArtifactStamp) && PreparedPrefabCacheDigestMatches(root, "rendererArtifactStampDigest", expected.rendererArtifactStamp) && prefabImporterVersion.has_value() && *prefabImporterVersion == expected.prefabImporterVersion && reflectionSchemaVersion.has_value() && *reflectionSchemaVersion == expected.reflectionSchemaVersion && serializationFormatVersion.has_value() && *serializationFormatVersion == expected.serializationFormatVersion && dependencyManifestVersion.has_value() && *dependencyManifestVersion == expected.dependencyManifestVersion;
 }
 
 void PrunePersistentPreparedPrefabCacheDirectory(const std::filesystem::path& cacheDirectory)
@@ -1729,13 +1698,13 @@ void PrunePersistentPreparedPrefabCacheDirectory(const std::filesystem::path& ca
     struct CacheFile
     {
         std::filesystem::path path;
-        std::filesystem::file_time_type lastWriteTime {};
+        std::filesystem::file_time_type lastWriteTime{};
         uintmax_t size = 0u;
         std::vector<std::filesystem::path> sidecars;
     };
 
     std::error_code error;
-    if (!std::filesystem::is_directory(cacheDirectory, error))
+    if (!NLS::Core::FilesystemQuery::IsDirectory(cacheDirectory).value)
         return;
 
     std::vector<CacheFile> files;
@@ -1804,15 +1773,13 @@ void PrunePersistentPreparedPrefabCacheDirectory(const std::filesystem::path& ca
         });
 
     size_t firstRetained = 0u;
-    while (firstRetained < files.size() &&
-        (files.size() - firstRetained > kMaxPersistentPreparedPrefabCacheEntries ||
-            retainedBytes > kMaxPersistentPreparedPrefabCacheBytes))
+    while (firstRetained < files.size() && (files.size() - firstRetained > kMaxPersistentPreparedPrefabCacheEntries || retainedBytes > kMaxPersistentPreparedPrefabCacheBytes))
     {
-        std::filesystem::remove(files[firstRetained].path, error);
+        (void)NLS::Core::GetFileSystem().Delete(files[firstRetained].path.string(), /*recurse=*/false);
         error.clear();
         for (const auto& sidecar : files[firstRetained].sidecars)
         {
-            std::filesystem::remove(sidecar, error);
+            (void)NLS::Core::GetFileSystem().Delete(sidecar.string(), /*recurse=*/false);
             error.clear();
         }
         retainedBytes -= std::min(retainedBytes, files[firstRetained].size);
@@ -1820,23 +1787,22 @@ void PrunePersistentPreparedPrefabCacheDirectory(const std::filesystem::path& ca
     }
 }
 
-size_t EstimatePrefabHotCacheBytes(const NLS::Engine::Assets::PrefabArtifact& prefab)
+size_t EstimatePrefabHotCacheBytes(const NLS::Engine::PrefabArtifact& prefab)
 {
     size_t bytes = sizeof(prefab);
-    bytes += prefab.graph.objects.size() * sizeof(NLS::Engine::Serialize::ObjectRecord);
-    bytes += prefab.graph.overrides.size() * sizeof(NLS::Engine::Serialize::PatchOperation);
-    bytes += prefab.graph.prefabInstances.size() * sizeof(NLS::Engine::Serialize::PrefabInstanceRecord);
-    bytes += prefab.resolvedAssets.size() * sizeof(NLS::Engine::Assets::PrefabResolvedAsset);
-    bytes += prefab.baseChain.size() * sizeof(NLS::Core::Assets::AssetId);
-    bytes += prefab.sourceToRuntimeObject.size() *
-        (sizeof(NLS::Engine::Serialize::ObjectId) * 2u);
+    bytes += prefab.graph.objects.size() * sizeof(NLS::Engine::ObjectRecord);
+    bytes += prefab.graph.overrides.size() * sizeof(NLS::Engine::PatchOperation);
+    bytes += prefab.graph.prefabInstances.size() * sizeof(NLS::Engine::PrefabInstanceRecord);
+    bytes += prefab.resolvedAssets.size() * sizeof(NLS::Engine::PrefabResolvedAsset);
+    bytes += prefab.baseChain.size() * sizeof(NLS::Core::AssetId);
+    bytes += prefab.sourceToRuntimeObject.size() * (sizeof(NLS::Engine::ObjectId) * 2u);
 
     for (const auto& object : prefab.graph.objects)
     {
         bytes += object.typeName.size();
         bytes += object.debugName.size();
         bytes += object.debugPath.size();
-        bytes += object.properties.size() * sizeof(NLS::Engine::Serialize::PropertyRecord);
+        bytes += object.properties.size() * sizeof(NLS::Engine::PropertyRecord);
         for (const auto& property : object.properties)
             bytes += property.name.size();
     }
@@ -1860,8 +1826,7 @@ void MaybePrunePersistentPreparedPrefabCacheDirectory(const std::filesystem::pat
         std::lock_guard<std::mutex> lock(pruneMutex);
         ++cacheWritesSincePrune;
         const auto now = std::chrono::steady_clock::now();
-        if (cacheWritesSincePrune >= kPersistentPreparedPrefabCachePruneWriteInterval ||
-            now - lastPrune >= std::chrono::seconds(30))
+        if (cacheWritesSincePrune >= kPersistentPreparedPrefabCachePruneWriteInterval || now - lastPrune >= std::chrono::seconds(30))
         {
             cacheWritesSincePrune = 0u;
             lastPrune = now;
@@ -1908,7 +1873,7 @@ ImportedPrefabInFlightLoads()
 
 std::atomic_size_t& ImportedPrefabInFlightSharedSubscriberCount()
 {
-    static std::atomic_size_t count {0u};
+    static std::atomic_size_t count{0u};
     return count;
 }
 
@@ -1932,13 +1897,13 @@ std::mutex& ImportedPrefabLoadedKeyMutex()
 
 struct ImportedPrefabLoadedKeyEntry
 {
-    std::weak_ptr<const NLS::Engine::Assets::PrefabArtifact> prefab;
+    std::weak_ptr<const NLS::Engine::PrefabArtifact> prefab;
     UnifiedPrefabLoadKey key;
 };
 
-std::unordered_map<const NLS::Engine::Assets::PrefabArtifact*, ImportedPrefabLoadedKeyEntry>& ImportedPrefabLoadedKeys()
+std::unordered_map<const NLS::Engine::PrefabArtifact*, ImportedPrefabLoadedKeyEntry>& ImportedPrefabLoadedKeys()
 {
-    static std::unordered_map<const NLS::Engine::Assets::PrefabArtifact*, ImportedPrefabLoadedKeyEntry> keys;
+    static std::unordered_map<const NLS::Engine::PrefabArtifact*, ImportedPrefabLoadedKeyEntry> keys;
     return keys;
 }
 
@@ -1955,7 +1920,7 @@ void PruneExpiredImportedPrefabLoadedKeys()
 }
 
 void RememberImportedPrefabLoadedKey(
-    const std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact>& prefab,
+    const std::shared_ptr<const NLS::Engine::PrefabArtifact>& prefab,
     const UnifiedPrefabLoadKey& key)
 {
     if (!prefab)
@@ -1967,7 +1932,7 @@ void RememberImportedPrefabLoadedKey(
 }
 
 std::optional<UnifiedPrefabLoadKey> FindRememberedImportedPrefabLoadedKey(
-    const NLS::Engine::Assets::PrefabArtifact& prefab)
+    const NLS::Engine::PrefabArtifact& prefab)
 {
     std::lock_guard<std::mutex> lock(ImportedPrefabLoadedKeyMutex());
     auto& keys = ImportedPrefabLoadedKeys();
@@ -2001,14 +1966,13 @@ std::optional<FastImportedPrefabLoadResult> TryGetImportedPrefabHotCache(
                 continue;
 
             entry.lastUsed = cache.useCounter;
-            NLS::Core::Assets::RecordArtifactLoadTelemetry({
-                NLS::Core::Assets::ArtifactLoadTelemetryStage::CacheHit,
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - begin),
-                entry.estimatedBytes,
-                key.source.sourceAssetPath});
-            NLS::Core::Assets::CheckArtifactLoadBudget(
-                NLS::Core::Assets::ArtifactLoadBudgetKind::HotCacheLookup,
+            NLS::Core::RecordArtifactLoadTelemetry({NLS::Core::ArtifactLoadTelemetryStage::CacheHit,
+                                                    std::chrono::duration_cast<std::chrono::microseconds>(
+                                                        std::chrono::steady_clock::now() - begin),
+                                                    entry.estimatedBytes,
+                                                    key.source.sourceAssetPath});
+            NLS::Core::CheckArtifactLoadBudget(
+                NLS::Core::ArtifactLoadBudgetKind::HotCacheLookup,
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - begin),
                 key.source.sourceAssetPath);
@@ -2024,14 +1988,13 @@ std::optional<FastImportedPrefabLoadResult> TryGetImportedPrefabHotCache(
         return cachedResult;
     }
 
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::CacheMiss,
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - begin),
-        0u,
-        key.source.sourceAssetPath});
-    NLS::Core::Assets::CheckArtifactLoadBudget(
-        NLS::Core::Assets::ArtifactLoadBudgetKind::HotCacheLookup,
+    NLS::Core::RecordArtifactLoadTelemetry({NLS::Core::ArtifactLoadTelemetryStage::CacheMiss,
+                                            std::chrono::duration_cast<std::chrono::microseconds>(
+                                                std::chrono::steady_clock::now() - begin),
+                                            0u,
+                                            key.source.sourceAssetPath});
+    NLS::Core::CheckArtifactLoadBudget(
+        NLS::Core::ArtifactLoadBudgetKind::HotCacheLookup,
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - begin),
         key.source.sourceAssetPath);
@@ -2040,8 +2003,7 @@ std::optional<FastImportedPrefabLoadResult> TryGetImportedPrefabHotCache(
 
 void EvictImportedPrefabHotCacheToBudget(ImportedPrefabHotCache& cache)
 {
-    while ((!cache.entries.empty() && cache.entries.size() > kMaxImportedPrefabHotCacheEntries) ||
-        cache.retainedBytes > kMaxImportedPrefabHotCacheBytes)
+    while ((!cache.entries.empty() && cache.entries.size() > kMaxImportedPrefabHotCacheEntries) || cache.retainedBytes > kMaxImportedPrefabHotCacheBytes)
     {
         const auto victim = std::min_element(
             cache.entries.begin(),
@@ -2054,11 +2016,10 @@ void EvictImportedPrefabHotCacheToBudget(ImportedPrefabHotCache& cache)
             break;
 
         cache.retainedBytes -= std::min(cache.retainedBytes, victim->estimatedBytes);
-        NLS::Core::Assets::RecordArtifactLoadTelemetry({
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::Eviction,
-            {},
-            victim->estimatedBytes,
-            victim->key.source.sourceAssetPath});
+        NLS::Core::RecordArtifactLoadTelemetry({NLS::Core::ArtifactLoadTelemetryStage::Eviction,
+                                                {},
+                                                victim->estimatedBytes,
+                                                victim->key.source.sourceAssetPath});
         cache.entries.erase(victim);
     }
 }
@@ -2071,8 +2032,7 @@ void PutImportedPrefabHotCache(
         return;
 
     auto rendererDependencyTemplates = result.rendererDependencyTemplates;
-    if (key.rendererArtifactReadinessRequired &&
-        (!rendererDependencyTemplates || rendererDependencyTemplates->empty()))
+    if (key.rendererArtifactReadinessRequired && (!rendererDependencyTemplates || rendererDependencyTemplates->empty()))
     {
         rendererDependencyTemplates = std::make_shared<const std::vector<ImportedPrefabRendererDependencyTemplate>>(
             BuildImportedPrefabRendererDependencyTemplates(*result.prefab));
@@ -2081,10 +2041,7 @@ void PutImportedPrefabHotCache(
     {
         rendererDependencyTemplates = std::make_shared<const std::vector<ImportedPrefabRendererDependencyTemplate>>();
     }
-    const size_t estimatedBytes =
-        EstimatePrefabHotCacheBytes(*result.prefab) +
-        EstimateRendererDependencyTemplateBytes(*rendererDependencyTemplates) +
-        result.prefabArtifactBytes;
+    const size_t estimatedBytes = EstimatePrefabHotCacheBytes(*result.prefab) + EstimateRendererDependencyTemplateBytes(*rendererDependencyTemplates) + result.prefabArtifactBytes;
     if (estimatedBytes > kMaxImportedPrefabHotCacheBytes)
         return;
 
@@ -2120,10 +2077,10 @@ std::optional<FastImportedPrefabLoadResult> TryLoadPersistentPreparedPrefabCache
     const UnifiedPrefabLoadKey& key,
     const bool allowSynthesizedRendererDependencyTemplates = true)
 {
-    NLS::Base::Profiling::PerformanceStageScope loadScope(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+    NLS::Base::PerformanceStageScope loadScope(
+        NLS::Base::PerformanceStageDomain::Prefab,
         "LoadPreparedPrefabCache",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageThread::Main);
 
     const auto begin = std::chrono::steady_clock::now();
     const auto cachePath = PersistentPreparedPrefabCachePath(projectRoot, key);
@@ -2137,10 +2094,10 @@ std::optional<FastImportedPrefabLoadResult> TryLoadPersistentPreparedPrefabCache
     loadScope.AddCounter("diskByteCount", cacheText->size());
     nlohmann::json root;
     {
-        NLS::Base::Profiling::PerformanceStageScope metadataParseScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+        NLS::Base::PerformanceStageScope metadataParseScope(
+            NLS::Base::PerformanceStageDomain::Prefab,
             "ParsePreparedPrefabCacheMetadata",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
+            NLS::Base::PerformanceStageThread::Main);
         metadataParseScope.AddCounter("diskByteCount", cacheText->size());
         root = nlohmann::json::parse(*cacheText, nullptr, false);
     }
@@ -2170,14 +2127,56 @@ std::optional<FastImportedPrefabLoadResult> TryLoadPersistentPreparedPrefabCache
         return std::nullopt;
     }
 
-    std::optional<NLS::Engine::Serialize::ObjectGraphDocument> document;
+    // The runtime-resolved graph is an independent sidecar document; start its
+    // read/decode now so it overlaps the main graph decode and metadata parsing.
+    std::future<std::optional<NLS::Engine::ObjectGraphDocument>> runtimeDecodeFuture;
+    if (root.contains("runtimeResolvedGraphSidecar") ||
+        root.contains("runtimeResolvedGraphHash") ||
+        root.contains("runtimeResolvedGraphFingerprint"))
     {
-        NLS::Base::Profiling::PerformanceStageScope graphParseScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+        auto prefetchedRuntimeBytes = ReadPreparedPrefabCacheSidecarBytes(
+            cachePath,
+            root,
+            "runtimeResolvedGraphSidecar",
+            "runtimeResolvedGraphHash",
+            loadScope,
+            "runtimeResolvedGraphByteCount",
+            "ReadPreparedPrefabCacheRuntimeGraphSidecar");
+        if (prefetchedRuntimeBytes.has_value())
+        {
+            try
+            {
+                runtimeDecodeFuture = std::async(
+                    std::launch::async,
+                    [bytes = std::move(*prefetchedRuntimeBytes)]() -> std::optional<NLS::Engine::ObjectGraphDocument>
+                    {
+                        try
+                        {
+                            return NLS::Engine::ObjectGraphBinaryCache::Read(bytes);
+                        }
+                        catch (...)
+                        {
+                            return std::nullopt;
+                        }
+                    });
+            }
+            catch (...)
+            {
+                // Thread creation failed under load; the synchronous branch
+                // below re-reads and decodes on this thread.
+                runtimeDecodeFuture = std::future<std::optional<NLS::Engine::ObjectGraphDocument>>{};
+            }
+        }
+    }
+
+    std::optional<NLS::Engine::ObjectGraphDocument> document;
+    {
+        NLS::Base::PerformanceStageScope graphParseScope(
+            NLS::Base::PerformanceStageDomain::Prefab,
             "DecodePreparedPrefabCacheGraph",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
+            NLS::Base::PerformanceStageThread::Main);
         graphParseScope.AddCounter("prefabArtifactBytes", graphBytes->size());
-        document = NLS::Engine::Serialize::ObjectGraphBinaryCache::Read(*graphBytes);
+        document = NLS::Engine::ObjectGraphBinaryCache::Read(*graphBytes);
     }
     if (!document.has_value())
     {
@@ -2185,10 +2184,10 @@ std::optional<FastImportedPrefabLoadResult> TryLoadPersistentPreparedPrefabCache
         return std::nullopt;
     }
 
-    auto prefab = std::make_shared<NLS::Engine::Assets::PrefabArtifact>();
+    auto prefab = std::make_shared<NLS::Engine::PrefabArtifact>();
     prefab->assetId = key.source.sourceAssetId;
     prefab->graph = std::move(*document);
-    prefab->generatedModelPrefab = key.source.assetType == NLS::Core::Assets::AssetType::ModelScene;
+    prefab->generatedModelPrefab = key.source.assetType == NLS::Core::AssetType::ModelScene;
 
     if (const auto resolvedAssets = root.find("resolvedAssets");
         resolvedAssets != root.end() && resolvedAssets->is_array())
@@ -2201,7 +2200,7 @@ std::optional<FastImportedPrefabLoadResult> TryLoadPersistentPreparedPrefabCache
                 return std::nullopt;
             }
 
-            const auto assetIdText = resolved.value("assetId", std::string {});
+            const auto assetIdText = resolved.value("assetId", std::string{});
             if (assetIdText.empty())
             {
                 loadScope.AddCounter("cacheMisses");
@@ -2214,11 +2213,11 @@ std::optional<FastImportedPrefabLoadResult> TryLoadPersistentPreparedPrefabCache
                 return std::nullopt;
             }
 
-            NLS::Engine::Assets::PrefabResolvedAsset asset;
-            asset.assetId = NLS::Core::Assets::AssetId(*assetGuid);
-            asset.expectedType = resolved.value("expectedType", std::string {});
-            asset.subAssetKey = resolved.value("subAssetKey", std::string {});
-            asset.artifactPath = resolved.value("artifactPath", std::string {});
+            NLS::Engine::PrefabResolvedAsset asset;
+            asset.assetId = NLS::Core::AssetId(*assetGuid);
+            asset.expectedType = resolved.value("expectedType", std::string{});
+            asset.subAssetKey = resolved.value("subAssetKey", std::string{});
+            asset.artifactPath = resolved.value("artifactPath", std::string{});
             prefab->resolvedAssets.push_back(std::move(asset));
         }
     }
@@ -2228,52 +2227,94 @@ std::optional<FastImportedPrefabLoadResult> TryLoadPersistentPreparedPrefabCache
     {
         for (const auto& base : *baseChain)
         {
-            const auto baseText = base.is_string() ? base.get<std::string>() : std::string {};
+            const auto baseText = base.is_string() ? base.get<std::string>() : std::string{};
             const auto baseGuid = NLS::Guid::TryParse(baseText);
             if (baseGuid.has_value())
-                prefab->baseChain.push_back(NLS::Core::Assets::AssetId(*baseGuid));
+                prefab->baseChain.push_back(NLS::Core::AssetId(*baseGuid));
         }
     }
 
-    const auto runtimeGraphFingerprintValue =
-        NLS::Engine::Assets::BuildPrefabRuntimeResolvedGraphFingerprint(*prefab);
-    const bool hasRuntimeResolvedGraphMetadata =
-        root.contains("runtimeResolvedGraphSidecar") ||
-        root.contains("runtimeResolvedGraphHash") ||
-        root.contains("runtimeResolvedGraphFingerprint");
+    if (const auto correspondence = root.find("sourceToRuntime");
+        correspondence != root.end())
+    {
+        if (!correspondence->is_array())
+        {
+            loadScope.AddCounter("cacheMisses");
+            return std::nullopt;
+        }
+
+        for (const auto& item : *correspondence)
+        {
+            if (!item.is_object())
+            {
+                loadScope.AddCounter("cacheMisses");
+                return std::nullopt;
+            }
+
+            const auto sourceObjectGuid = NLS::Guid::TryParse(item.value("sourceObject", std::string{}));
+            const auto runtimeObjectGuid = NLS::Guid::TryParse(item.value("runtimeObject", std::string{}));
+            if (!sourceObjectGuid.has_value() || !runtimeObjectGuid.has_value())
+            {
+                loadScope.AddCounter("cacheMisses");
+                return std::nullopt;
+            }
+
+            prefab->sourceToRuntimeObject.emplace(
+                NLS::Engine::ObjectId(*sourceObjectGuid),
+                NLS::Engine::ObjectId(*runtimeObjectGuid));
+        }
+        loadScope.AddCounter("sourceToRuntimeCount", prefab->sourceToRuntimeObject.size());
+    }
+
+    const auto runtimeGraphFingerprintValue = NLS::Engine::BuildPrefabRuntimeResolvedGraphFingerprint(*prefab);
+    const bool hasRuntimeResolvedGraphMetadata = root.contains("runtimeResolvedGraphSidecar") || root.contains("runtimeResolvedGraphHash") || root.contains("runtimeResolvedGraphFingerprint");
     if (hasRuntimeResolvedGraphMetadata)
     {
         const auto runtimeGraphFingerprintJson = root.find("runtimeResolvedGraphFingerprint");
-        if (runtimeGraphFingerprintJson == root.end() ||
-            !runtimeGraphFingerprintJson->is_string() ||
-            runtimeGraphFingerprintJson->get_ref<const std::string&>() != std::to_string(runtimeGraphFingerprintValue))
+        if (runtimeGraphFingerprintJson == root.end() || !runtimeGraphFingerprintJson->is_string() || runtimeGraphFingerprintJson->get_ref<const std::string&>() != std::to_string(runtimeGraphFingerprintValue))
         {
             loadScope.AddCounter("cacheMisses");
             return std::nullopt;
         }
 
-        auto runtimeGraphBytes = ReadPreparedPrefabCacheSidecarBytes(
-            cachePath,
-            root,
-            "runtimeResolvedGraphSidecar",
-            "runtimeResolvedGraphHash",
-            loadScope,
-            "runtimeResolvedGraphByteCount",
-            "ReadPreparedPrefabCacheRuntimeGraphSidecar");
-        if (!runtimeGraphBytes.has_value())
+        std::optional<NLS::Engine::ObjectGraphDocument> runtimeDocument;
+        if (runtimeDecodeFuture.valid())
         {
-            loadScope.AddCounter("cacheMisses");
-            return std::nullopt;
-        }
-
-        std::optional<NLS::Engine::Serialize::ObjectGraphDocument> runtimeDocument;
-        {
-            NLS::Base::Profiling::PerformanceStageScope runtimeGraphParseScope(
-                NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+            NLS::Base::PerformanceStageScope runtimeGraphParseScope(
+                NLS::Base::PerformanceStageDomain::Prefab,
                 "DecodePreparedPrefabCacheRuntimeGraph",
-                NLS::Base::Profiling::PerformanceStageThread::Main);
+                NLS::Base::PerformanceStageThread::Main);
+            try
+            {
+                runtimeDocument = runtimeDecodeFuture.get();
+            }
+            catch (...)
+            {
+                runtimeDocument = std::nullopt;
+            }
+        }
+        else
+        {
+            auto runtimeGraphBytes = ReadPreparedPrefabCacheSidecarBytes(
+                cachePath,
+                root,
+                "runtimeResolvedGraphSidecar",
+                "runtimeResolvedGraphHash",
+                loadScope,
+                "runtimeResolvedGraphByteCount",
+                "ReadPreparedPrefabCacheRuntimeGraphSidecar");
+            if (!runtimeGraphBytes.has_value())
+            {
+                loadScope.AddCounter("cacheMisses");
+                return std::nullopt;
+            }
+
+            NLS::Base::PerformanceStageScope runtimeGraphParseScope(
+                NLS::Base::PerformanceStageDomain::Prefab,
+                "DecodePreparedPrefabCacheRuntimeGraph",
+                NLS::Base::PerformanceStageThread::Main);
             runtimeGraphParseScope.AddCounter("runtimeResolvedGraphByteCount", runtimeGraphBytes->size());
-            runtimeDocument = NLS::Engine::Serialize::ObjectGraphBinaryCache::Read(*runtimeGraphBytes);
+            runtimeDocument = NLS::Engine::ObjectGraphBinaryCache::Read(*runtimeGraphBytes);
         }
         if (!runtimeDocument.has_value())
         {
@@ -2281,8 +2322,7 @@ std::optional<FastImportedPrefabLoadResult> TryLoadPersistentPreparedPrefabCache
             return std::nullopt;
         }
 
-        prefab->runtimeResolvedGraph =
-            std::make_shared<NLS::Engine::Serialize::ObjectGraphDocument>(std::move(*runtimeDocument));
+        prefab->runtimeResolvedGraph = std::make_shared<NLS::Engine::ObjectGraphDocument>(std::move(*runtimeDocument));
         prefab->runtimeResolvedGraphFingerprint = runtimeGraphFingerprintValue;
         loadScope.AddCounter("runtimeResolvedGraphRestoredCount", 1u);
     }
@@ -2294,8 +2334,7 @@ std::optional<FastImportedPrefabLoadResult> TryLoadPersistentPreparedPrefabCache
 
     std::vector<ImportedPrefabRendererDependencyTemplate> rendererDependencyTemplates;
     const bool rendererDependencyTemplatesRequired = key.rendererArtifactReadinessRequired;
-    const bool hasRendererDependencyTemplatesField =
-        root.contains("rendererDependencyTemplates");
+    const bool hasRendererDependencyTemplatesField = root.contains("rendererDependencyTemplates");
     if (rendererDependencyTemplatesRequired)
     {
         if (const auto templates = root.find("rendererDependencyTemplates");
@@ -2315,7 +2354,7 @@ std::optional<FastImportedPrefabLoadResult> TryLoadPersistentPreparedPrefabCache
                     return std::nullopt;
                 }
 
-                const auto sourceObjectText = item.value("sourceObject", std::string {});
+                const auto sourceObjectText = item.value("sourceObject", std::string{});
                 const auto sourceObjectGuid = NLS::Guid::TryParse(sourceObjectText);
                 if (!sourceObjectGuid.has_value())
                 {
@@ -2324,8 +2363,8 @@ std::optional<FastImportedPrefabLoadResult> TryLoadPersistentPreparedPrefabCache
                 }
 
                 ImportedPrefabRendererDependencyTemplate dependency;
-                dependency.sourceObject = NLS::Engine::Serialize::ObjectId(*sourceObjectGuid);
-                dependency.meshPath = item.value("meshPath", std::string {});
+                dependency.sourceObject = NLS::Engine::ObjectId(*sourceObjectGuid);
+                dependency.meshPath = item.value("meshPath", std::string{});
                 if (const auto materialPaths = item.find("materialPaths");
                     materialPaths != item.end() && materialPaths->is_array())
                 {
@@ -2348,16 +2387,12 @@ std::optional<FastImportedPrefabLoadResult> TryLoadPersistentPreparedPrefabCache
         loadScope.AddCounter("rendererDependencyTemplatesSkippedCount", 1u);
     }
 
-    const auto validationFingerprint =
-        NLS::Engine::Assets::BuildPrefabArtifactValidationFingerprint(*prefab);
+    const auto validationFingerprint = NLS::Engine::BuildPrefabArtifactValidationFingerprint(*prefab);
     const auto cachedValidationFingerprint = root.find("validationFingerprint");
-    if (cachedValidationFingerprint != root.end() &&
-        cachedValidationFingerprint->is_string() &&
-        cachedValidationFingerprint->get<std::string>() == std::to_string(validationFingerprint))
+    if (cachedValidationFingerprint != root.end() && cachedValidationFingerprint->is_string() && cachedValidationFingerprint->get<std::string>() == std::to_string(validationFingerprint))
     {
         prefab->validationFingerprint = validationFingerprint;
-        prefab->validationDiagnostics =
-            std::make_shared<const NLS::Engine::Serialize::SerializationDiagnosticList>();
+        prefab->validationDiagnostics = std::make_shared<const NLS::Engine::SerializationDiagnosticList>();
         loadScope.AddCounter("validationCachePrimedCount", 1u);
     }
     else
@@ -2383,22 +2418,21 @@ std::optional<FastImportedPrefabLoadResult> TryLoadPersistentPreparedPrefabCache
         }
         rendererDependencyTemplates = BuildImportedPrefabRendererDependencyTemplates(*result.prefab);
     }
-    result.rendererDependencyTemplates =
-        std::make_shared<const std::vector<ImportedPrefabRendererDependencyTemplate>>(
-            std::move(rendererDependencyTemplates));
+    result.rendererDependencyTemplates = std::make_shared<const std::vector<ImportedPrefabRendererDependencyTemplate>>(
+        std::move(rendererDependencyTemplates));
     loadScope.AddCounter("objectCount", result.prefab->graph.objects.size());
     loadScope.AddCounter("dependencyCount", result.prefab->resolvedAssets.size());
     loadScope.AddCounter("cacheHits");
     RememberImportedPrefabLoadedKey(result.prefab, key);
     std::error_code error;
     std::filesystem::last_write_time(cachePath, std::filesystem::file_time_type::clock::now(), error);
-    NLS::Core::Assets::ArtifactLoadTelemetryRecord telemetry;
-    telemetry.stage = NLS::Core::Assets::ArtifactLoadTelemetryStage::CacheHit;
+    NLS::Core::ArtifactLoadTelemetryRecord telemetry;
+    telemetry.stage = NLS::Core::ArtifactLoadTelemetryStage::CacheHit;
     telemetry.elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - begin);
     telemetry.byteCount = graphBytes->size();
     telemetry.path = cachePath.generic_string();
-    NLS::Core::Assets::RecordArtifactLoadTelemetry(telemetry);
+    NLS::Core::RecordArtifactLoadTelemetry(telemetry);
     return result;
 }
 
@@ -2410,18 +2444,17 @@ void StorePersistentPreparedPrefabCache(
     if (!result.prefab || result.rendererDependencyMissing)
         return;
 
-    NLS::Base::Profiling::PerformanceStageScope storeScope(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+    NLS::Base::PerformanceStageScope storeScope(
+        NLS::Base::PerformanceStageDomain::Prefab,
         "StorePreparedPrefabCache",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageThread::Main);
     storeScope.AddCounter("objectCount", result.prefab->graph.objects.size());
     storeScope.AddCounter("dependencyCount", result.prefab->resolvedAssets.size());
 
     const auto cachePath = PersistentPreparedPrefabCachePath(projectRoot, key);
-    const auto graphBytes = NLS::Engine::Serialize::ObjectGraphBinaryCache::Write(result.prefab->graph);
+    const auto graphBytes = NLS::Engine::ObjectGraphBinaryCache::Write(result.prefab->graph);
     const auto graphHash = PreparedPrefabCacheBytesHash(graphBytes);
-    const auto graphSidecarFilename =
-        PersistentPreparedPrefabCacheSidecarFilename(cachePath, "graph", graphHash);
+    const auto graphSidecarFilename = PersistentPreparedPrefabCacheSidecarFilename(cachePath, "graph", graphHash);
     storeScope.AddCounter("prefabArtifactBytes", graphBytes.size());
 
     nlohmann::json root = nlohmann::json::object();
@@ -2444,7 +2477,7 @@ void StorePersistentPreparedPrefabCache(
     root["resolvedAssets"] = nlohmann::json::array();
     root["baseChain"] = nlohmann::json::array();
     root["validationFingerprint"] = std::to_string(
-        NLS::Engine::Assets::BuildPrefabArtifactValidationFingerprint(*result.prefab));
+        NLS::Engine::BuildPrefabArtifactValidationFingerprint(*result.prefab));
 
     for (const auto& resolved : result.prefab->resolvedAssets)
     {
@@ -2458,18 +2491,35 @@ void StorePersistentPreparedPrefabCache(
     for (const auto& base : result.prefab->baseChain)
         root["baseChain"].push_back(base.ToString());
 
-    const auto runtimeGraphFingerprint =
-        NLS::Engine::Assets::BuildPrefabRuntimeResolvedGraphFingerprint(*result.prefab);
+    {
+        std::vector<std::pair<std::string, std::string>> correspondence;
+        correspondence.reserve(result.prefab->sourceToRuntimeObject.size());
+        for (const auto& [sourceObject, runtimeObject] : result.prefab->sourceToRuntimeObject)
+        {
+            correspondence.emplace_back(
+                sourceObject.GetGuid().ToString(),
+                runtimeObject.GetGuid().ToString());
+        }
+        std::sort(correspondence.begin(), correspondence.end());
+        root["sourceToRuntime"] = nlohmann::json::array();
+        for (const auto& [sourceObject, runtimeObject] : correspondence)
+        {
+            nlohmann::json item = nlohmann::json::object();
+            item["sourceObject"] = sourceObject;
+            item["runtimeObject"] = runtimeObject;
+            root["sourceToRuntime"].push_back(std::move(item));
+        }
+        storeScope.AddCounter("sourceToRuntimeCount", correspondence.size());
+    }
+
+    const auto runtimeGraphFingerprint = NLS::Engine::BuildPrefabRuntimeResolvedGraphFingerprint(*result.prefab);
     std::optional<std::vector<uint8_t>> runtimeGraphBytes;
     std::optional<std::string> runtimeGraphSidecarFilename;
-    if (result.prefab->runtimeResolvedGraph &&
-        result.prefab->runtimeResolvedGraphFingerprint == runtimeGraphFingerprint)
+    if (result.prefab->runtimeResolvedGraph && result.prefab->runtimeResolvedGraphFingerprint == runtimeGraphFingerprint)
     {
-        runtimeGraphBytes =
-            NLS::Engine::Serialize::ObjectGraphBinaryCache::Write(*result.prefab->runtimeResolvedGraph);
+        runtimeGraphBytes = NLS::Engine::ObjectGraphBinaryCache::Write(*result.prefab->runtimeResolvedGraph);
         const auto runtimeGraphHash = PreparedPrefabCacheBytesHash(*runtimeGraphBytes);
-        runtimeGraphSidecarFilename =
-            PersistentPreparedPrefabCacheSidecarFilename(cachePath, "runtime", runtimeGraphHash);
+        runtimeGraphSidecarFilename = PersistentPreparedPrefabCacheSidecarFilename(cachePath, "runtime", runtimeGraphHash);
         root["runtimeResolvedGraphSidecar"] = *runtimeGraphSidecarFilename;
         root["runtimeResolvedGraphHash"] = runtimeGraphHash;
         root["runtimeResolvedGraphFingerprint"] = std::to_string(runtimeGraphFingerprint);
@@ -2500,15 +2550,14 @@ void StorePersistentPreparedPrefabCache(
     }
 
     std::error_code error;
-    std::filesystem::create_directories(cachePath.parent_path(), error);
-    if (error)
+    std::string directoryDiagnostics3;
+    if (!cachePath.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(cachePath.parent_path().string(), &directoryDiagnostics3))
+
         return;
 
     if (!WritePreparedPrefabCacheBinaryFile(cachePath.parent_path() / graphSidecarFilename, graphBytes))
         return;
-    if (runtimeGraphBytes.has_value() &&
-        runtimeGraphSidecarFilename.has_value() &&
-        !WritePreparedPrefabCacheBinaryFile(cachePath.parent_path() / *runtimeGraphSidecarFilename, *runtimeGraphBytes))
+    if (runtimeGraphBytes.has_value() && runtimeGraphSidecarFilename.has_value() && !WritePreparedPrefabCacheBinaryFile(cachePath.parent_path() / *runtimeGraphSidecarFilename, *runtimeGraphBytes))
     {
         return;
     }
@@ -2542,62 +2591,236 @@ std::string ToEditorAssetPathFromProjectRoot(
 }
 
 bool HasDependency(
-    const NLS::Core::Assets::ArtifactManifest& manifest,
-    const NLS::Core::Assets::AssetDependencyKind kind,
+    const NLS::Core::ArtifactManifest& manifest,
+    const NLS::Core::AssetDependencyKind kind,
     const std::string_view value,
     const std::string_view hashOrVersion)
 {
     return std::any_of(
         manifest.dependencies.begin(),
         manifest.dependencies.end(),
-        [kind, value, hashOrVersion](const NLS::Core::Assets::AssetDependencyRecord& dependency)
+        [kind, value, hashOrVersion](const NLS::Core::AssetDependencyRecord& dependency)
         {
-            return dependency.kind == kind &&
-                dependency.value == value &&
-                dependency.hashOrVersion == hashOrVersion;
+            return dependency.kind == kind && dependency.value == value && dependency.hashOrVersion == hashOrVersion;
         });
 }
 
 bool HasCurrentExternalTextureBuildPipelineDependency(
-    const NLS::Core::Assets::ArtifactManifest& manifest,
-    const NLS::Core::Assets::AssetType assetType)
+    const NLS::Core::ArtifactManifest& manifest,
+    const NLS::Core::AssetType assetType)
 {
-    if (assetType != NLS::Core::Assets::AssetType::ModelScene)
+    if (assetType != NLS::Core::AssetType::ModelScene)
         return true;
 
     const bool hasTextureArtifact = std::any_of(
         manifest.subAssets.begin(),
         manifest.subAssets.end(),
-        [](const NLS::Core::Assets::ImportedArtifact& artifact)
+        [](const NLS::Core::ImportedArtifact& artifact)
         {
-            return artifact.artifactType == NLS::Core::Assets::ArtifactType::Texture;
+            return artifact.artifactType == NLS::Core::ArtifactType::Texture;
         });
     if (!hasTextureArtifact)
         return true;
 
     return HasDependency(
         manifest,
-        NLS::Core::Assets::AssetDependencyKind::PostprocessorVersion,
-        kExternalTextureBuildPipelineDependencyName,
-        std::to_string(kExternalTexturePostprocessorVersion));
+        NLS::Core::AssetDependencyKind::PostprocessorVersion,
+        NLS::Core::kExternalTextureBuildPipelineDependencyName,
+        std::to_string(NLS::Core::kExternalTextureBuildPipelineVersion));
 }
 
-bool ManifestDependenciesAreCurrent(
-    const NLS::Core::Assets::ArtifactManifest& manifest,
-    const NLS::Core::Assets::AssetMeta& meta,
+std::string BuildManifestContentStamp(const NLS::Core::ArtifactManifest& manifest);
+std::string BuildDependencyManifestStamp(const NLS::Core::ArtifactManifest& manifest);
+
+std::filesystem::path ManifestValidationCacheDirectory(const std::filesystem::path& projectRoot)
+{
+    return projectRoot / "Library" / "PreparedPrefabValidation";
+}
+
+// Disk-stamp snapshot of everything the full dependency validation verifies,
+// so a repeated open can trust the last successful result without re-reading
+// and re-hashing every dependency input. Any input change (source, meta,
+// dependency file, ArtifactDB) changes the stamp and forces revalidation.
+std::string BuildManifestValidationStamp(
+    const NLS::Core::ArtifactManifest& manifest,
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& absoluteAssetPath)
 {
-    NLS::Base::Profiling::PerformanceStageScope scope(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+    std::string combined;
+    combined += "manifest=" + BuildManifestContentStamp(manifest);
+    combined += "|deps=" + BuildDependencyManifestStamp(manifest);
+    combined += "|source=" + BuildSourceFileHashCacheFileStamp(absoluteAssetPath);
+    combined += "|meta=" + BuildSourceFileHashCacheFileStamp(NLS::Core::GetAssetMetaPath(absoluteAssetPath));
+    combined += "|db=" + NLS::Core::ArtifactDatabaseDataFileStamp(NLS::Core::ArtifactDatabasePathForProject(projectRoot));
+    combined += "|versions=" + std::to_string(kPreparedPrefabReflectionSchemaVersion) + "," +
+        std::to_string(kPreparedPrefabSerializationFormatVersion) + "," +
+        std::to_string(NLS::Core::kExternalTextureBuildPipelineVersion);
+    std::vector<std::pair<std::string, std::optional<std::filesystem::path>>> pathDependencies;
+    std::unordered_map<std::string, std::optional<std::filesystem::path>> resolvedPathByValue;
+    const auto collectPathDependencies = [&](const std::vector<NLS::Core::AssetDependencyRecord>& dependencies)
+    {
+        for (const auto& dependency : dependencies)
+        {
+            if (dependency.kind != NLS::Core::AssetDependencyKind::SourceFileHash &&
+                dependency.kind != NLS::Core::AssetDependencyKind::PathToGuidMapping)
+            {
+                continue;
+            }
+            const auto [resolvedIt, inserted] = resolvedPathByValue.try_emplace(
+                dependency.value,
+                std::nullopt);
+            if (inserted)
+            {
+                resolvedIt->second = ResolveEditorManifestDependencyPath(projectRoot, dependency.value);
+            }
+            pathDependencies.emplace_back(dependency.value, resolvedIt->second);
+        }
+    };
+    collectPathDependencies(manifest.dependencies);
+    for (const auto& artifact : manifest.subAssets)
+        if (artifact.dependencies)
+            collectPathDependencies(*artifact.dependencies);
+
+    // File-identity stamps are independent per dependency; compute them in
+    // parallel chunks and join in manifest order so the digest is unchanged.
+    // Stamps are memoized per process: the same manifest is revalidated
+    // several times per session, and statting every dependency file on each
+    // validation dominated warm startup. A changed dependency keeps its old
+    // stamp only until restart or watcher-driven reimport rebuilds inputs.
+    static std::mutex fileStampMemoMutex;
+    static std::unordered_map<std::string, std::string> fileStampMemo;
+    const auto memoizedFileStamp = [](const std::filesystem::path& path)
+    {
+        const std::string key = path.generic_string();
+        {
+            std::lock_guard lock(fileStampMemoMutex);
+            if (const auto found = fileStampMemo.find(key); found != fileStampMemo.end())
+                return found->second;
+        }
+        std::string stamp = BuildSourceFileHashCacheFileStamp(path);
+        {
+            std::lock_guard lock(fileStampMemoMutex);
+            fileStampMemo.emplace(key, stamp);
+        }
+        return stamp;
+    };
+    std::vector<std::string> pathStamps(pathDependencies.size());
+    const auto computeStampRange = [&](size_t begin, size_t end)
+    {
+        for (size_t index = begin; index < end; ++index)
+        {
+            const auto& [value, path] = pathDependencies[index];
+            pathStamps[index] = path ? memoizedFileStamp(*path) : std::string("missing");
+        }
+    };
+    constexpr size_t kParallelStampThreshold = 32u;
+    if (pathDependencies.size() < kParallelStampThreshold)
+    {
+        computeStampRange(0u, pathDependencies.size());
+    }
+    else
+    {
+        const size_t workerCount = std::min<size_t>(
+            8u,
+            std::max<size_t>(1u, std::thread::hardware_concurrency() / 2u));
+        const size_t chunkSize = (pathDependencies.size() + workerCount - 1u) / workerCount;
+        try
+        {
+            std::vector<std::future<void>> pending;
+            pending.reserve(workerCount);
+            for (size_t begin = 0u; begin < pathDependencies.size(); begin += chunkSize)
+            {
+                const size_t end = std::min(begin + chunkSize, pathDependencies.size());
+                pending.push_back(std::async(std::launch::async, computeStampRange, begin, end));
+            }
+            for (auto& task : pending)
+                task.get();
+        }
+        catch (...)
+        {
+            computeStampRange(0u, pathDependencies.size());
+        }
+    }
+    combined.reserve(combined.size() + pathDependencies.size() * 96u);
+    for (size_t index = 0u; index < pathDependencies.size(); ++index)
+    {
+        combined.push_back('|');
+        combined += pathDependencies[index].first;
+        combined.push_back('@');
+        combined += pathStamps[index];
+    }
+    return PreparedPrefabCacheTextDigest(combined);
+}
+
+std::filesystem::path ManifestValidationCachePath(
+    const std::filesystem::path& projectRoot,
+    const NLS::Core::ArtifactManifest& manifest,
+    const std::string& stamp)
+{
+    const auto token = PreparedPrefabCacheFilenameToken(manifest.sourceAssetId.ToString());
+    const auto digest = PreparedPrefabCacheFilenameToken(stamp.substr(0u, 16u));
+    return ManifestValidationCacheDirectory(projectRoot) / (token + "." + digest + ".json");
+}
+
+bool TryReadManifestValidationStamp(
+    const std::filesystem::path& projectRoot,
+    const NLS::Core::ArtifactManifest& manifest,
+    const std::string& stamp)
+{
+    const auto text = ReadPreparedPrefabCacheTextFile(
+        ManifestValidationCachePath(projectRoot, manifest, stamp));
+    if (!text)
+        return false;
+    const auto root = nlohmann::json::parse(*text, nullptr, false);
+    return !root.is_discarded() && root.value("stamp", std::string {}) == stamp;
+}
+
+void StoreManifestValidationStamp(
+    const std::filesystem::path& projectRoot,
+    const NLS::Core::ArtifactManifest& manifest,
+    const std::string& stamp)
+{
+    const auto path = ManifestValidationCachePath(projectRoot, manifest, stamp);
+    nlohmann::json root = nlohmann::json::object();
+    root["stamp"] = stamp;
+    if (!WritePreparedPrefabCacheTextFile(path, root.dump()))
+        return;
+
+    // One live validation result per source asset; drop superseded stamps.
+    const auto prefix = PreparedPrefabCacheFilenameToken(manifest.sourceAssetId.ToString()) + ".";
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator(path.parent_path(), error))
+    {
+        if (error)
+            break;
+        const auto filename = entry.path().filename().string();
+        if (entry.is_regular_file(error) && filename != path.filename().string() &&
+            filename.rfind(prefix, 0u) == 0u)
+        {
+            std::filesystem::remove(entry.path(), error);
+        }
+        error.clear();
+    }
+}
+
+bool ManifestDependenciesAreCurrent(
+    const NLS::Core::ArtifactManifest& manifest,
+    const NLS::Core::AssetMeta& meta,
+    const std::filesystem::path& projectRoot,
+    const std::filesystem::path& absoluteAssetPath)
+{
+    NLS::Base::PerformanceStageScope scope(
+        NLS::Base::PerformanceStageDomain::Prefab,
         "ManifestDependenciesAreCurrent",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageThread::Main);
     const auto sourceHashContentReadsAtBegin = GetSourceFileHashContentReadCount();
     size_t sourceHashDependencyCount = 0u;
     size_t mappingDependencyCount = 0u;
     size_t mappingFallbackFileStampCount = 0u;
+    bool validationStampHit = false;
     const auto finish = [&](const bool current)
     {
+        scope.AddCounter("stampFastPath", validationStampHit ? 1u : 0u);
         scope.AddCounter("dependencyCount", manifest.dependencies.size());
         scope.AddCounter("sourceHashDependencyCount", sourceHashDependencyCount);
         scope.AddCounter("mappingDependencyCount", mappingDependencyCount);
@@ -2609,28 +2832,47 @@ bool ManifestDependenciesAreCurrent(
         return current;
     };
 
-    if (manifest.importerId != meta.importerId ||
-        manifest.importerVersion != meta.importerVersion ||
-        manifest.targetPlatform != "editor" ||
-        !HasCurrentExternalTextureBuildPipelineDependency(manifest, meta.assetType))
+    if (manifest.importerId != meta.importerId || manifest.importerVersion != meta.importerVersion || manifest.targetPlatform != "editor")
     {
         return finish(false);
     }
 
+    const auto validationStamp = BuildManifestValidationStamp(manifest, projectRoot, absoluteAssetPath);
+    if (TryReadManifestValidationStamp(projectRoot, manifest, validationStamp))
+    {
+        validationStampHit = true;
+        return finish(true);
+    }
+
+    const EditorAssetRoot root{projectRoot / "Assets", false, "Assets", projectRoot / "Library"};
+    const auto options = AssetDatabase::MakeEditorCookOptions(
+        root, meta, projectRoot / "Library" / "Artifacts", projectRoot / "Library" / "ArtifactStaging", NLS::Core::ArtifactDatabasePathForProject(projectRoot));
+    const auto* database = g_prefabArtifactDatabaseSnapshot && g_prefabArtifactDatabaseSnapshot->database ? g_prefabArtifactDatabaseSnapshot->database.get() : nullptr;
+    if (const auto current = NLS::Cook::AssetCompiler::AreCookedInputsCurrent(
+            options, absoluteAssetPath, meta, manifest, database, true, false))
+    {
+        if (*current)
+            StoreManifestValidationStamp(projectRoot, manifest, validationStamp);
+        return finish(*current);
+    }
+
+    if (!HasCurrentExternalTextureBuildPipelineDependency(manifest, meta.assetType))
+        return finish(false);
+
     const auto assetPath = ToEditorAssetPathFromProjectRoot(projectRoot, absoluteAssetPath);
     const auto metaPath = ToEditorAssetPathFromProjectRoot(
         projectRoot,
-        NLS::Core::Assets::GetAssetMetaPath(absoluteAssetPath));
+        NLS::Core::GetAssetMetaPath(absoluteAssetPath));
     std::vector<std::string> mappingDependencyValues;
     {
-        NLS::Base::Profiling::PerformanceStageScope collectMappingScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+        NLS::Base::PerformanceStageScope collectMappingScope(
+            NLS::Base::PerformanceStageDomain::Prefab,
             "CollectManifestMappingDependencies",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
+            NLS::Base::PerformanceStageThread::Main);
         mappingDependencyValues.reserve(manifest.dependencies.size());
         for (const auto& dependency : manifest.dependencies)
         {
-            if (dependency.kind == NLS::Core::Assets::AssetDependencyKind::PathToGuidMapping)
+            if (dependency.kind == NLS::Core::AssetDependencyKind::PathToGuidMapping)
             {
                 mappingDependencyValues.push_back(dependency.value);
                 ++mappingDependencyCount;
@@ -2641,10 +2883,10 @@ bool ManifestDependenciesAreCurrent(
     }
     std::vector<std::optional<std::string>> mappingFingerprints;
     {
-        NLS::Base::Profiling::PerformanceStageScope mappingScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+        NLS::Base::PerformanceStageScope mappingScope(
+            NLS::Base::PerformanceStageDomain::Prefab,
             "ComputeManifestMappingFingerprints",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
+            NLS::Base::PerformanceStageThread::Main);
         mappingScope.AddCounter("mappingDependencyCount", mappingDependencyValues.size());
         mappingFingerprints = ComputeModelTextureMappingDependencyFingerprints(
             projectRoot,
@@ -2656,13 +2898,13 @@ bool ManifestDependenciesAreCurrent(
     bool checkedAsset = false;
     bool checkedMeta = false;
     {
-        NLS::Base::Profiling::PerformanceStageScope checkScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+        NLS::Base::PerformanceStageScope checkScope(
+            NLS::Base::PerformanceStageDomain::Prefab,
             "CheckManifestDependencyRecords",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
+            NLS::Base::PerformanceStageThread::Main);
         for (const auto& dependency : manifest.dependencies)
         {
-            if (dependency.kind == NLS::Core::Assets::AssetDependencyKind::SourceFileHash)
+            if (dependency.kind == NLS::Core::AssetDependencyKind::SourceFileHash)
             {
                 ++sourceHashDependencyCount;
                 const auto normalizedValue = NormalizeEditorAssetPath(dependency.value);
@@ -2670,8 +2912,7 @@ bool ManifestDependenciesAreCurrent(
                     checkedAsset = true;
 
                 const auto dependencyPath = ResolveEditorManifestDependencyPath(projectRoot, dependency.value);
-                if (!dependencyPath.has_value() ||
-                    dependency.hashOrVersion != CachedSourceFileContentHash(projectRoot, *dependencyPath, false))
+                if (!dependencyPath.has_value() || dependency.hashOrVersion != CachedSourceFileContentHash(projectRoot, *dependencyPath, false))
                 {
                     FlushSourceFileHashCache(projectRoot);
                     return finish(false);
@@ -2679,11 +2920,9 @@ bool ManifestDependenciesAreCurrent(
                 continue;
             }
 
-            if (dependency.kind == NLS::Core::Assets::AssetDependencyKind::PathToGuidMapping)
+            if (dependency.kind == NLS::Core::AssetDependencyKind::PathToGuidMapping)
             {
-                const auto mappingFingerprint = mappingFingerprintIndex < mappingFingerprints.size()
-                    ? mappingFingerprints[mappingFingerprintIndex++]
-                    : std::optional<std::string> {};
+                const auto mappingFingerprint = mappingFingerprintIndex < mappingFingerprints.size() ? mappingFingerprints[mappingFingerprintIndex++] : std::optional<std::string>{};
                 if (mappingFingerprint.has_value())
                 {
                     if (*mappingFingerprint != dependency.hashOrVersion)
@@ -2699,11 +2938,7 @@ bool ManifestDependenciesAreCurrent(
                 const auto dependencyPath = ResolveEditorManifestDependencyPath(projectRoot, dependency.value);
                 if (!dependencyPath.has_value())
                     return finish(false);
-                const auto currentStamp = normalizedValue == metaPath &&
-                    meta.assetType == NLS::Core::Assets::AssetType::ModelScene &&
-                    dependency.hashOrVersion.starts_with("model-import:")
-                    ? NLS::Core::Assets::ComputeModelImportSettingsFingerprint(meta)
-                    : FileStamp(*dependencyPath);
+                const auto currentStamp = normalizedValue == metaPath && meta.assetType == NLS::Core::AssetType::ModelScene && dependency.hashOrVersion.starts_with("model-import:") ? NLS::Core::ComputeModelImportSettingsFingerprint(meta) : FileStamp(*dependencyPath);
                 if (dependency.hashOrVersion != currentStamp)
                     return finish(false);
                 continue;
@@ -2715,7 +2950,10 @@ bool ManifestDependenciesAreCurrent(
     }
 
     FlushSourceFileHashCache(projectRoot);
-    return finish(checkedAsset && checkedMeta);
+    const bool current = checkedAsset && checkedMeta;
+    if (current)
+        StoreManifestValidationStamp(projectRoot, manifest, validationStamp);
+    return finish(current);
 }
 
 bool IsPathInsideRoot(
@@ -2782,8 +3020,7 @@ std::filesystem::path ResolveManifestArtifactPath(
     {
         candidates.push_back(path.lexically_normal());
         if (auto remapped = TryRemapImportedArtifactPathToCurrentRoot(path, artifactRoot);
-            remapped.has_value() &&
-            std::find(candidates.begin(), candidates.end(), *remapped) == candidates.end())
+            remapped.has_value() && std::find(candidates.begin(), candidates.end(), *remapped) == candidates.end())
         {
             candidates.push_back(*remapped);
         }
@@ -2791,7 +3028,7 @@ std::filesystem::path ResolveManifestArtifactPath(
     else
     {
         const auto projectRelative = (projectRoot / path).lexically_normal();
-        if (NLS::Core::Assets::IsContentStorageArtifactPath(path.generic_string()))
+        if (NLS::Core::IsContentStorageArtifactPath(path.generic_string()))
             candidates.push_back(projectRelative);
         candidates.push_back((artifactRoot / path).lexically_normal());
         if (std::find(candidates.begin(), candidates.end(), projectRelative) == candidates.end())
@@ -2800,9 +3037,7 @@ std::filesystem::path ResolveManifestArtifactPath(
 
     for (const auto& candidate : candidates)
     {
-        if (!candidate.empty() &&
-            IsPathInsideRoot(candidate, artifactRoot) &&
-            std::filesystem::is_regular_file(candidate))
+        if (!candidate.empty() && IsPathInsideRoot(candidate, artifactRoot) && NLS::Core::FilesystemQuery::IsRegularFile(candidate).value)
         {
             return candidate;
         }
@@ -2819,9 +3054,9 @@ struct ImportedArtifactDependencyRef
 };
 
 std::optional<ImportedArtifactDependencyRef> ParseImportedArtifactDependencyRef(
-    const NLS::Core::Assets::AssetDependencyRecord& dependency)
+    const NLS::Core::AssetDependencyRecord& dependency, const std::string& ownerPlatform)
 {
-    if (dependency.kind != NLS::Core::Assets::AssetDependencyKind::ImportedArtifact)
+    if (dependency.kind != NLS::Core::AssetDependencyKind::ImportedArtifact)
         return std::nullopt;
 
     ImportedArtifactDependencyRef result;
@@ -2844,6 +3079,11 @@ std::optional<ImportedArtifactDependencyRef> ParseImportedArtifactDependencyRef(
         result.subAssetKey = result.subAssetKey.substr(0u, targetSeparator);
     }
 
+    if (result.targetPlatform.empty())
+        result.targetPlatform = result.subAssetKey.starts_with("texture:") ?
+                                    NLS::Core::ResolveArtifactTargetPlatform(NLS::Core::AssetType::Texture, ownerPlatform) :
+                                    ownerPlatform;
+
     if (!NLS::Guid::TryParse(result.assetIdText).has_value() || result.subAssetKey.empty())
         return std::nullopt;
 
@@ -2851,46 +3091,34 @@ std::optional<ImportedArtifactDependencyRef> ParseImportedArtifactDependencyRef(
 }
 
 std::string BuildRendererArtifactStamp(
-    const NLS::Core::Assets::ArtifactManifest& manifest,
+    const NLS::Core::ArtifactManifest& manifest,
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& artifactRoot)
 {
     std::vector<std::string> stamps;
     for (const auto& artifact : manifest.subAssets)
     {
-        if (artifact.artifactType != NLS::Core::Assets::ArtifactType::Mesh &&
-            artifact.artifactType != NLS::Core::Assets::ArtifactType::Material &&
-            artifact.artifactType != NLS::Core::Assets::ArtifactType::Texture)
+        if (artifact.artifactType != NLS::Core::ArtifactType::Mesh && artifact.artifactType != NLS::Core::ArtifactType::Material && artifact.artifactType != NLS::Core::ArtifactType::Texture)
         {
             continue;
         }
 
         stamps.push_back(
-            artifact.subAssetKey +
-            "=" +
-            std::filesystem::path(artifact.artifactPath).lexically_normal().generic_string() +
-            "@" +
-            artifact.contentHash +
-            "|file@" +
-            FileStamp(ResolveManifestArtifactPath(projectRoot, artifactRoot, artifact.artifactPath)));
+            artifact.subAssetKey + "=" + std::filesystem::path(artifact.artifactPath).lexically_normal().generic_string() + "@" + artifact.contentHash + "|file@" + FileStamp(ResolveManifestArtifactPath(projectRoot, artifactRoot, artifact.artifactPath)));
     }
     for (const auto& dependency : manifest.dependencies)
     {
-        const auto importedRef = ParseImportedArtifactDependencyRef(dependency);
+        const auto importedRef = ParseImportedArtifactDependencyRef(dependency, manifest.targetPlatform);
         if (!importedRef.has_value())
             continue;
 
-        if (importedRef->subAssetKey.rfind("mesh:", 0u) != 0u &&
-            importedRef->subAssetKey.rfind("material:", 0u) != 0u &&
-            importedRef->subAssetKey.rfind("texture:", 0u) != 0u)
+        if (importedRef->subAssetKey.rfind("mesh:", 0u) != 0u && importedRef->subAssetKey.rfind("material:", 0u) != 0u && importedRef->subAssetKey.rfind("texture:", 0u) != 0u)
         {
             continue;
         }
 
-        const auto dependencyTargetPlatform = importedRef->targetPlatform.empty()
-            ? manifest.targetPlatform
-            : importedRef->targetPlatform;
-        const auto externalAssetId = NLS::Core::Assets::AssetId(NLS::Guid::Parse(importedRef->assetIdText));
+        const auto& dependencyTargetPlatform = importedRef->targetPlatform;
+        const auto externalAssetId = NLS::Core::AssetId(NLS::Guid::Parse(importedRef->assetIdText));
         const auto externalArtifactRoot = projectRoot / "Library" / "Artifacts";
         const auto externalManifest = LoadArtifactManifestForSource(
             projectRoot,
@@ -2914,14 +3142,7 @@ std::string BuildRendererArtifactStamp(
             externalArtifactRoot,
             artifact->artifactPath);
         stamps.push_back(
-            "dependencyArtifact=" +
-            dependency.value +
-            "|" +
-            std::filesystem::path(artifact->artifactPath).lexically_normal().generic_string() +
-            "@" +
-            dependency.hashOrVersion +
-            "|file@" +
-            FileStamp(resolvedPath));
+            "dependencyArtifact=" + dependency.value + "|" + std::filesystem::path(artifact->artifactPath).lexically_normal().generic_string() + "@" + dependency.hashOrVersion + "|file@" + FileStamp(resolvedPath));
     }
 
     std::sort(stamps.begin(), stamps.end());
@@ -2932,115 +3153,111 @@ std::string BuildRendererArtifactStamp(
         combined.push_back(';');
     }
     return combined;
+}
+
+namespace
+{
+    void AppendStampHash(uint64_t& hash, const std::string_view text)
+    {
+        for (const unsigned char ch : text)
+        {
+            hash ^= ch;
+            hash *= 1099511628211ULL;
+        }
+        hash ^= 0xffu;
+        hash *= 1099511628211ULL;
+    }
+
+    void AppendStampHashUInt(uint64_t& hash, const uint64_t value)
+    {
+        for (uint32_t shift = 0u; shift < 64u; shift += 8u)
+        {
+            hash ^= static_cast<unsigned char>((value >> shift) & 0xffu);
+            hash *= 1099511628211ULL;
+        }
+        hash ^= 0xffu;
+        hash *= 1099511628211ULL;
+    }
+
+    std::string FinishStampHash(const uint64_t hash)
+    {
+        return "fnv1a:" + std::to_string(hash);
+    }
 }
 
 std::string BuildManifestContentStamp(
-    const NLS::Core::Assets::ArtifactManifest& manifest)
+    const NLS::Core::ArtifactManifest& manifest)
 {
-    std::vector<std::string> stamps;
-    stamps.push_back("source=" + manifest.sourceAssetId.ToString());
-    stamps.push_back("importer=" + manifest.importerId);
-    stamps.push_back("importerVersion=" + std::to_string(manifest.importerVersion));
-    stamps.push_back("target=" + manifest.targetPlatform);
-    stamps.push_back("primary=" + manifest.primarySubAssetKey);
+    // Incremental hashing in manifest order: same uniqueness as the previous
+    // sorted join without materializing and sorting thousands of stamp lines.
+    uint64_t hash = 14695981039346656037ULL;
+    AppendStampHash(hash, "source=");
+    {
+        const auto guidBytes = manifest.sourceAssetId.GetGuid().GetBytes();
+        AppendStampHash(hash, {reinterpret_cast<const char*>(guidBytes.data()), guidBytes.size()});
+    }
+    AppendStampHash(hash, "importer=");
+    AppendStampHash(hash, manifest.importerId);
+    AppendStampHash(hash, "importerVersion=");
+    AppendStampHashUInt(hash, manifest.importerVersion);
+    AppendStampHash(hash, "target=");
+    AppendStampHash(hash, manifest.targetPlatform);
+    AppendStampHash(hash, "primary=");
+    AppendStampHash(hash, manifest.primarySubAssetKey);
     for (const auto& dependency : manifest.dependencies)
     {
-        stamps.push_back(
-            "dependency=" +
-            std::to_string(static_cast<int>(dependency.kind)) +
-            "|" +
-            NormalizeEditorAssetPath(dependency.value) +
-            "@" +
-            dependency.hashOrVersion);
+        AppendStampHash(hash, "dependency=");
+        AppendStampHashUInt(hash, static_cast<uint64_t>(static_cast<int>(dependency.kind)));
+        AppendStampHash(hash, NormalizeEditorAssetPath(dependency.value));
+        AppendStampHash(hash, dependency.hashOrVersion);
     }
     for (const auto& artifact : manifest.subAssets)
     {
-        stamps.push_back(
-            "artifact=" +
-            artifact.sourceAssetId.ToString() +
-            "|" +
-            artifact.subAssetKey +
-            "|" +
-            std::to_string(static_cast<int>(artifact.artifactType)) +
-            "|" +
-            artifact.loaderId +
-            "|" +
-            artifact.targetPlatform +
-            "|" +
-            std::filesystem::path(artifact.artifactPath).lexically_normal().generic_string() +
-            "@" +
-            artifact.contentHash);
+        AppendStampHash(hash, "artifact=");
+        {
+            const auto guidBytes = artifact.sourceAssetId.GetGuid().GetBytes();
+            AppendStampHash(hash, {reinterpret_cast<const char*>(guidBytes.data()), guidBytes.size()});
+        }
+        AppendStampHash(hash, artifact.subAssetKey);
+        AppendStampHashUInt(hash, static_cast<uint64_t>(static_cast<int>(artifact.artifactType)));
+        AppendStampHash(hash, artifact.loaderId);
+        AppendStampHash(hash, artifact.targetPlatform);
+        AppendStampHash(hash, artifact.artifactPath);
+        AppendStampHash(hash, artifact.contentHash);
     }
-    std::sort(stamps.begin(), stamps.end());
-
-    std::string combined = "artifactdb";
-    for (const auto& stamp : stamps)
-    {
-        combined.push_back(';');
-        combined += stamp;
-    }
-    return combined;
+    return FinishStampHash(hash);
 }
 
-std::string BuildDependencyManifestStamp(const NLS::Core::Assets::ArtifactManifest& manifest)
+std::string BuildDependencyManifestStamp(const NLS::Core::ArtifactManifest& manifest)
 {
-    std::vector<std::string> stamps;
-    stamps.push_back("version=" + std::to_string(kPreparedPrefabDependencyManifestVersion));
+    uint64_t hash = 14695981039346656037ULL;
+    AppendStampHash(hash, "version=");
+    AppendStampHashUInt(hash, kPreparedPrefabDependencyManifestVersion);
     for (const auto& dependency : manifest.dependencies)
     {
-        stamps.push_back(
-            std::to_string(static_cast<int>(dependency.kind)) +
-            "|" +
-            NormalizeEditorAssetPath(dependency.value) +
-            "@" +
-            dependency.hashOrVersion);
+        AppendStampHashUInt(hash, static_cast<uint64_t>(static_cast<int>(dependency.kind)));
+        AppendStampHash(hash, NormalizeEditorAssetPath(dependency.value));
+        AppendStampHash(hash, dependency.hashOrVersion);
     }
-    std::sort(stamps.begin(), stamps.end());
-
-    std::string combined;
-    for (const auto& stamp : stamps)
-    {
-        combined += stamp;
-        combined.push_back(';');
-    }
-    return combined;
+    return FinishStampHash(hash);
 }
 
 std::string BuildPrefabArtifactContentStamp(
-    const NLS::Core::Assets::ImportedArtifact& prefabArtifact,
+    const NLS::Core::ImportedArtifact& prefabArtifact,
     const std::filesystem::path& prefabPath)
 {
-    return "prefab=" +
-        prefabArtifact.sourceAssetId.ToString() +
-        "|" +
-        prefabArtifact.subAssetKey +
-        "|" +
-        prefabArtifact.loaderId +
-        "|" +
-        prefabArtifact.targetPlatform +
-        "|" +
-        std::filesystem::path(prefabArtifact.artifactPath).lexically_normal().generic_string() +
-        "@" +
-        prefabArtifact.contentHash +
-        "|file@" +
-        FileStamp(prefabPath);
+    return "prefab=" + prefabArtifact.sourceAssetId.ToString() + "|" + prefabArtifact.subAssetKey + "|" + prefabArtifact.loaderId + "|" + prefabArtifact.targetPlatform + "|" + std::filesystem::path(prefabArtifact.artifactPath).lexically_normal().generic_string() + "@" + prefabArtifact.contentHash + "|file@" + FileStamp(prefabPath);
 }
 
 std::string BuildUnifiedPrefabArtifactIdentity(const PrefabSourceIdentity& source)
 {
-    return source.projectRootId +
-        "|" + source.sourceAssetId.ToString() +
-        "|" + source.sourceAssetPath +
-        "|" + source.prefabSubAssetKey +
-        "|" + NLS::Core::Assets::ToString(source.assetType) +
-        "|" + source.importerId +
-        "|" + std::to_string(source.importerVersion);
+    return source.projectRootId + "|" + source.sourceAssetId.ToString() + "|" + source.sourceAssetPath + "|" + source.prefabSubAssetKey + "|" + NLS::Core::ToString(source.assetType) + "|" + source.importerId + "|" + std::to_string(source.importerVersion);
 }
 
 UnifiedPrefabLoadKey BuildUnifiedPrefabLoadKeyFromResolvedArtifacts(
     PrefabSourceIdentity source,
-    const NLS::Core::Assets::ArtifactManifest& manifest,
-    const NLS::Core::Assets::ImportedArtifact& prefabArtifact,
+    const NLS::Core::ArtifactManifest& manifest,
+    const NLS::Core::ImportedArtifact& prefabArtifact,
     const std::filesystem::path& prefabPath,
     const bool rendererArtifactReadinessRequired,
     std::string rendererArtifactStamp)
@@ -3066,24 +3283,24 @@ UnifiedPrefabLoadKey BuildUnifiedPrefabLoadKeyFromResolvedArtifacts(
     return key;
 }
 
-std::optional<NLS::Core::Assets::ArtifactManifest> LoadFastManifest(
+std::optional<NLS::Core::ArtifactManifest> LoadFastManifest(
     const std::filesystem::path& projectRoot,
-    const NLS::Core::Assets::AssetId sourceAssetId)
+    const NLS::Core::AssetId sourceAssetId)
 {
-    NLS::Core::Assets::ArtifactLoadTelemetryRecord telemetry;
-    telemetry.stage = NLS::Core::Assets::ArtifactLoadTelemetryStage::ManifestValidation;
-    telemetry.path = GetProjectArtifactDatabasePath(projectRoot).generic_string();
-    NLS::Core::Assets::RecordArtifactLoadTelemetry(telemetry);
+    NLS::Core::ArtifactLoadTelemetryRecord telemetry;
+    telemetry.stage = NLS::Core::ArtifactLoadTelemetryStage::ManifestValidation;
+    telemetry.path = NLS::Core::ArtifactDatabasePathForProject(projectRoot).generic_string();
+    NLS::Core::RecordArtifactLoadTelemetry(telemetry);
 
     return LoadArtifactManifestForSource(projectRoot, sourceAssetId);
 }
 
 std::vector<uint8_t> ReadAllBytes(const std::filesystem::path& path)
 {
-    NLS::Core::Assets::ArtifactLoadTelemetryRecord telemetry;
-    telemetry.stage = NLS::Core::Assets::ArtifactLoadTelemetryStage::NativeArtifactFileRead;
+    NLS::Core::ArtifactLoadTelemetryRecord telemetry;
+    telemetry.stage = NLS::Core::ArtifactLoadTelemetryStage::SerializedFileFileRead;
     telemetry.path = path.generic_string();
-    NLS::Core::Assets::RecordArtifactLoadTelemetry(telemetry);
+    NLS::Core::RecordArtifactLoadTelemetry(telemetry);
 
     std::ifstream input(path, std::ios::binary);
     if (!input)
@@ -3094,20 +3311,11 @@ std::vector<uint8_t> ReadAllBytes(const std::filesystem::path& path)
         std::istreambuf_iterator<char>()};
 }
 
-bool HasNativeArtifactHeader(const std::filesystem::path& path)
+bool HasSerializedFileHeader(const std::filesystem::path& path)
 {
-    std::error_code error;
-    if (std::filesystem::file_size(path, error) < NLS::Core::Assets::NativeArtifactContainerHeaderSize() || error)
-        return false;
-
-    std::ifstream input(path, std::ios::binary);
-    if (!input)
-        return false;
-
-    std::vector<uint8_t> header(NLS::Core::Assets::NativeArtifactContainerHeaderSize());
-    input.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
-    return input.gcount() == static_cast<std::streamsize>(header.size()) &&
-        NLS::Core::Assets::IsNativeArtifactContainer(header);
+    NLS::Core::SerializedFileFileStream stream(path);
+    std::vector<uint8_t> header(NLS::Core::SerializedFileHeaderSize());
+    return stream.ReadAt(0u, header.data(), header.size()) && NLS::Core::ReadSerializedFileHeader(header, stream.Size()).has_value();
 }
 
 bool IsReadableMaterialArtifact(const std::filesystem::path& path)
@@ -3116,18 +3324,16 @@ bool IsReadableMaterialArtifact(const std::filesystem::path& path)
     if (bytes.empty())
         return false;
 
-    const auto container = NLS::Core::Assets::ReadNativeArtifactContainerView(
+    const auto container = NLS::Core::ReadSerializedFileView(
         bytes,
-        NLS::Core::Assets::ArtifactType::Material,
+        NLS::Core::ArtifactType::Material,
         1u);
     return container.has_value() && container->payloadSize > 0u;
 }
 
-bool IsRendererArtifactType(const NLS::Core::Assets::ArtifactType artifactType)
+bool IsRendererArtifactType(const NLS::Core::ArtifactType artifactType)
 {
-    return artifactType == NLS::Core::Assets::ArtifactType::Mesh ||
-        artifactType == NLS::Core::Assets::ArtifactType::Material ||
-        artifactType == NLS::Core::Assets::ArtifactType::Texture;
+    return artifactType == NLS::Core::ArtifactType::Mesh || artifactType == NLS::Core::ArtifactType::Material || artifactType == NLS::Core::ArtifactType::Texture;
 }
 
 FastImportedPrefabLoadResult MakeRendererDependencyMissingResult(
@@ -3141,7 +3347,7 @@ FastImportedPrefabLoadResult MakeRendererDependencyMissingResult(
 }
 
 FastImportedPrefabLoadResult ValidateRendererArtifactReadable(
-    const NLS::Core::Assets::ImportedArtifact& artifact,
+    const NLS::Core::ImportedArtifact& artifact,
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& artifactRoot)
 {
@@ -3152,36 +3358,25 @@ FastImportedPrefabLoadResult ValidateRendererArtifactReadable(
     if (resolvedPath.empty())
     {
         return MakeRendererDependencyMissingResult(
-            "The generated model renderer dependency is missing: " +
-            artifact.subAssetKey +
-            " artifactPath=" +
-            artifact.artifactPath +
-            " artifactRoot=" +
-            artifactRoot.generic_string());
+            "The generated model renderer dependency is missing: " + artifact.subAssetKey + " artifactPath=" + artifact.artifactPath + " artifactRoot=" + artifactRoot.generic_string());
     }
 
-    if (artifact.artifactType == NLS::Core::Assets::ArtifactType::Texture &&
-        !NLS::Render::Assets::LoadTextureArtifact(resolvedPath).has_value())
+    if (artifact.artifactType == NLS::Core::ArtifactType::Texture && !NLS::Render::LoadTextureArtifact(resolvedPath).has_value())
     {
         return MakeRendererDependencyMissingResult(
-            "The generated model texture dependency is not a readable native texture artifact: " +
-            artifact.subAssetKey);
+            "The generated model texture dependency is not a readable native texture artifact: " + artifact.subAssetKey);
     }
 
-    if (artifact.artifactType == NLS::Core::Assets::ArtifactType::Mesh &&
-        !NLS::Render::Assets::LoadMeshArtifact(resolvedPath).has_value())
+    if (artifact.artifactType == NLS::Core::ArtifactType::Mesh && !NLS::Render::LoadMeshArtifact(resolvedPath).has_value())
     {
         return MakeRendererDependencyMissingResult(
-            "The generated model mesh dependency is not a readable native mesh artifact: " +
-            artifact.subAssetKey);
+            "The generated model mesh dependency is not a readable native mesh artifact: " + artifact.subAssetKey);
     }
 
-    if (artifact.artifactType == NLS::Core::Assets::ArtifactType::Material &&
-        !IsReadableMaterialArtifact(resolvedPath))
+    if (artifact.artifactType == NLS::Core::ArtifactType::Material && !IsReadableMaterialArtifact(resolvedPath))
     {
         return MakeRendererDependencyMissingResult(
-            "The generated model material dependency is not a readable native material artifact: " +
-            artifact.subAssetKey);
+            "The generated model material dependency is not a readable native material artifact: " + artifact.subAssetKey);
     }
 
     return {};
@@ -3189,25 +3384,18 @@ FastImportedPrefabLoadResult ValidateRendererArtifactReadable(
 
 bool IsRendererDependencySubAssetKey(const std::string& subAssetKey)
 {
-    return subAssetKey.rfind("mesh:", 0u) == 0u ||
-        subAssetKey.rfind("material:", 0u) == 0u ||
-        subAssetKey.rfind("texture:", 0u) == 0u;
+    return subAssetKey.rfind("mesh:", 0u) == 0u || subAssetKey.rfind("material:", 0u) == 0u || subAssetKey.rfind("texture:", 0u) == 0u;
 }
 
 FastImportedPrefabLoadResult ValidateRendererManifestDependenciesReady(
-    const NLS::Core::Assets::ArtifactManifest& manifest,
+    const NLS::Core::ArtifactManifest& manifest,
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& artifactRoot,
     std::vector<std::string>& visitedDependencies)
 {
     for (const auto& artifact : manifest.subAssets)
     {
-        if (artifact.artifactType == NLS::Core::Assets::ArtifactType::Prefab ||
-            artifact.artifactType == NLS::Core::Assets::ArtifactType::Model ||
-            artifact.artifactType == NLS::Core::Assets::ArtifactType::Skeleton ||
-            artifact.artifactType == NLS::Core::Assets::ArtifactType::Skin ||
-            artifact.artifactType == NLS::Core::Assets::ArtifactType::AnimationClip ||
-            artifact.artifactType == NLS::Core::Assets::ArtifactType::MorphTarget)
+        if (artifact.artifactType == NLS::Core::ArtifactType::Prefab || artifact.artifactType == NLS::Core::ArtifactType::Model || artifact.artifactType == NLS::Core::ArtifactType::Skeleton || artifact.artifactType == NLS::Core::ArtifactType::Skin || artifact.artifactType == NLS::Core::ArtifactType::AnimationClip || artifact.artifactType == NLS::Core::ArtifactType::MorphTarget)
         {
             continue;
         }
@@ -3219,26 +3407,22 @@ FastImportedPrefabLoadResult ValidateRendererManifestDependenciesReady(
 
     for (const auto& dependency : manifest.dependencies)
     {
-        const auto importedRef = ParseImportedArtifactDependencyRef(dependency);
+        const auto importedRef = ParseImportedArtifactDependencyRef(dependency, manifest.targetPlatform);
         if (!importedRef.has_value())
             continue;
 
         if (!IsRendererDependencySubAssetKey(importedRef->subAssetKey))
             continue;
 
-        const auto dependencyTargetPlatform = importedRef->targetPlatform.empty()
-            ? manifest.targetPlatform
-            : importedRef->targetPlatform;
-        const auto dependencyKey =
-            importedRef->assetIdText + "#" + importedRef->subAssetKey + "@" + dependencyTargetPlatform;
-        if (std::find(visitedDependencies.begin(), visitedDependencies.end(), dependencyKey) !=
-            visitedDependencies.end())
+        const auto& dependencyTargetPlatform = importedRef->targetPlatform;
+        const auto dependencyKey = importedRef->assetIdText + "#" + importedRef->subAssetKey + "@" + dependencyTargetPlatform;
+        if (std::find(visitedDependencies.begin(), visitedDependencies.end(), dependencyKey) != visitedDependencies.end())
         {
             continue;
         }
         visitedDependencies.push_back(dependencyKey);
 
-        const auto externalAssetId = NLS::Core::Assets::AssetId(NLS::Guid::Parse(importedRef->assetIdText));
+        const auto externalAssetId = NLS::Core::AssetId(NLS::Guid::Parse(importedRef->assetIdText));
         const auto externalArtifactRoot = projectRoot / "Library" / "Artifacts";
         const auto externalManifest = LoadArtifactManifestForSource(
             projectRoot,
@@ -3277,13 +3461,13 @@ FastImportedPrefabLoadResult ValidateRendererManifestDependenciesReady(
 }
 
 FastImportedPrefabLoadResult GeneratedModelRendererArtifactFilesExist(
-    const NLS::Core::Assets::ArtifactManifest& manifest,
+    const NLS::Core::ArtifactManifest& manifest,
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& artifactRoot,
     std::vector<std::string>& visitedDependencies);
 
 FastImportedPrefabLoadResult ValidateGeneratedModelRendererArtifactsReady(
-    const NLS::Core::Assets::ArtifactManifest& manifest,
+    const NLS::Core::ArtifactManifest& manifest,
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& artifactRoot)
 {
@@ -3296,7 +3480,7 @@ FastImportedPrefabLoadResult ValidateGeneratedModelRendererArtifactsReady(
 }
 
 FastImportedPrefabLoadResult GeneratedModelRendererArtifactFilesExist(
-    const NLS::Core::Assets::ArtifactManifest& manifest,
+    const NLS::Core::ArtifactManifest& manifest,
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& artifactRoot)
 {
@@ -3309,7 +3493,7 @@ FastImportedPrefabLoadResult GeneratedModelRendererArtifactFilesExist(
 }
 
 FastImportedPrefabLoadResult GeneratedModelRendererArtifactFilesExist(
-    const NLS::Core::Assets::ArtifactManifest& manifest,
+    const NLS::Core::ArtifactManifest& manifest,
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& artifactRoot,
     std::vector<std::string>& visitedDependencies)
@@ -3318,9 +3502,7 @@ FastImportedPrefabLoadResult GeneratedModelRendererArtifactFilesExist(
 
     for (const auto& artifact : manifest.subAssets)
     {
-        if (artifact.artifactType != NLS::Core::Assets::ArtifactType::Mesh &&
-            artifact.artifactType != NLS::Core::Assets::ArtifactType::Material &&
-            artifact.artifactType != NLS::Core::Assets::ArtifactType::Texture)
+        if (artifact.artifactType != NLS::Core::ArtifactType::Mesh && artifact.artifactType != NLS::Core::ArtifactType::Material && artifact.artifactType != NLS::Core::ArtifactType::Texture)
         {
             continue;
         }
@@ -3330,45 +3512,37 @@ FastImportedPrefabLoadResult GeneratedModelRendererArtifactFilesExist(
         {
             result.rendererDependencyMissing = true;
             result.diagnosticCode = "dragdrop-renderer-dependency-missing";
-            result.diagnosticMessage =
-                "The generated model renderer dependency is missing: " +
-                artifact.subAssetKey;
+            result.diagnosticMessage = "The generated model renderer dependency is missing: " + artifact.subAssetKey;
             return result;
         }
 
-        if (!HasNativeArtifactHeader(resolvedPath))
+        if (!HasSerializedFileHeader(resolvedPath))
         {
             result.rendererDependencyMissing = true;
             result.diagnosticCode = "dragdrop-renderer-dependency-missing";
-            result.diagnosticMessage =
-                "The generated model renderer dependency is not a native artifact file: " +
-                artifact.subAssetKey;
+            result.diagnosticMessage = "The generated model renderer dependency is not a native artifact file: " + artifact.subAssetKey;
             return result;
         }
     }
 
     for (const auto& dependency : manifest.dependencies)
     {
-        const auto importedRef = ParseImportedArtifactDependencyRef(dependency);
+        const auto importedRef = ParseImportedArtifactDependencyRef(dependency, manifest.targetPlatform);
         if (!importedRef.has_value())
             continue;
 
         if (!IsRendererDependencySubAssetKey(importedRef->subAssetKey))
             continue;
 
-        const auto dependencyTargetPlatform = importedRef->targetPlatform.empty()
-            ? manifest.targetPlatform
-            : importedRef->targetPlatform;
-        const auto dependencyKey =
-            importedRef->assetIdText + "#" + importedRef->subAssetKey + "@" + dependencyTargetPlatform;
-        if (std::find(visitedDependencies.begin(), visitedDependencies.end(), dependencyKey) !=
-            visitedDependencies.end())
+        const auto& dependencyTargetPlatform = importedRef->targetPlatform;
+        const auto dependencyKey = importedRef->assetIdText + "#" + importedRef->subAssetKey + "@" + dependencyTargetPlatform;
+        if (std::find(visitedDependencies.begin(), visitedDependencies.end(), dependencyKey) != visitedDependencies.end())
         {
             continue;
         }
         visitedDependencies.push_back(dependencyKey);
 
-        const auto externalAssetId = NLS::Core::Assets::AssetId(NLS::Guid::Parse(importedRef->assetIdText));
+        const auto externalAssetId = NLS::Core::AssetId(NLS::Guid::Parse(importedRef->assetIdText));
         const auto externalArtifactRoot = projectRoot / "Library" / "Artifacts";
         const auto externalManifest = LoadArtifactManifestForSource(
             projectRoot,
@@ -3378,9 +3552,7 @@ FastImportedPrefabLoadResult GeneratedModelRendererArtifactFilesExist(
         {
             result.rendererDependencyMissing = true;
             result.diagnosticCode = "dragdrop-renderer-dependency-missing";
-            result.diagnosticMessage =
-                "The generated model renderer dependency manifest is missing: " +
-                importedRef->subAssetKey;
+            result.diagnosticMessage = "The generated model renderer dependency manifest is missing: " + importedRef->subAssetKey;
             return result;
         }
 
@@ -3389,9 +3561,7 @@ FastImportedPrefabLoadResult GeneratedModelRendererArtifactFilesExist(
         {
             result.rendererDependencyMissing = true;
             result.diagnosticCode = "dragdrop-renderer-dependency-missing";
-            result.diagnosticMessage =
-                "The generated model renderer dependency is missing from its manifest: " +
-                importedRef->subAssetKey;
+            result.diagnosticMessage = "The generated model renderer dependency is missing from its manifest: " + importedRef->subAssetKey;
             return result;
         }
 
@@ -3403,23 +3573,15 @@ FastImportedPrefabLoadResult GeneratedModelRendererArtifactFilesExist(
         {
             result.rendererDependencyMissing = true;
             result.diagnosticCode = "dragdrop-renderer-dependency-missing";
-            result.diagnosticMessage =
-                "The generated model renderer dependency is missing: " +
-                artifact->subAssetKey +
-                " artifactPath=" +
-                artifact->artifactPath +
-                " artifactRoot=" +
-                externalArtifactRoot.generic_string();
+            result.diagnosticMessage = "The generated model renderer dependency is missing: " + artifact->subAssetKey + " artifactPath=" + artifact->artifactPath + " artifactRoot=" + externalArtifactRoot.generic_string();
             return result;
         }
 
-        if (!HasNativeArtifactHeader(resolvedPath))
+        if (!HasSerializedFileHeader(resolvedPath))
         {
             result.rendererDependencyMissing = true;
             result.diagnosticCode = "dragdrop-renderer-dependency-missing";
-            result.diagnosticMessage =
-                "The generated model renderer dependency is not a native artifact file: " +
-                artifact->subAssetKey;
+            result.diagnosticMessage = "The generated model renderer dependency is not a native artifact file: " + artifact->subAssetKey;
             return result;
         }
 
@@ -3439,7 +3601,7 @@ FastImportedPrefabLoadResult LoadImportedPrefabFast(
     const std::filesystem::path& projectRoot,
     const std::string& assetPath,
     const std::string& prefabSubAssetKey,
-    const NLS::Core::Assets::AssetType assetType,
+    const NLS::Core::AssetType assetType,
     const ImportedPrefabArtifactLoadMode loadMode = ImportedPrefabArtifactLoadMode::RequireRendererArtifactFiles)
 {
     FastImportedPrefabLoadResult result;
@@ -3450,8 +3612,8 @@ FastImportedPrefabLoadResult LoadImportedPrefabFast(
         return result;
     };
     const auto absolutePath = (projectRoot / std::filesystem::path(assetPath)).lexically_normal();
-    const auto meta = NLS::Core::Assets::AssetMeta::Load(
-        NLS::Core::Assets::GetAssetMetaPath(absolutePath));
+    const auto meta = NLS::Core::AssetMeta::Load(
+        NLS::Core::GetAssetMetaPath(absolutePath));
     if (!meta.has_value() || !meta->id.IsValid())
         return fail(
             "imported-prefab-meta-missing",
@@ -3459,7 +3621,7 @@ FastImportedPrefabLoadResult LoadImportedPrefabFast(
     auto currentMeta = *meta;
     currentMeta.importerVersion = std::max(
         currentMeta.importerVersion,
-        NLS::Core::Assets::GetCurrentImporterVersion(currentMeta.assetType));
+        NLS::Core::GetCurrentImporterVersion(currentMeta.assetType));
 
     const auto artifactRoot = projectRoot / "Library" / "Artifacts";
     auto manifest = LoadFastManifest(projectRoot, currentMeta.id);
@@ -3472,11 +3634,9 @@ FastImportedPrefabLoadResult LoadImportedPrefabFast(
             "imported-prefab-manifest-stale",
             "The imported asset manifest dependencies are no longer current.");
 
-    if (assetType == NLS::Core::Assets::AssetType::ModelScene &&
-        loadMode == ImportedPrefabArtifactLoadMode::RequireRendererArtifactFiles)
+    if (assetType == NLS::Core::AssetType::ModelScene && loadMode == ImportedPrefabArtifactLoadMode::RequireRendererArtifactFiles)
     {
-        NLS::Core::Assets::RecordArtifactLoadTelemetry({
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::DependencyScan});
+        NLS::Core::RecordArtifactLoadTelemetry({NLS::Core::ArtifactLoadTelemetryStage::DependencyScan});
         auto rendererReadiness = GeneratedModelRendererArtifactFilesExist(
             *manifest,
             projectRoot,
@@ -3486,8 +3646,7 @@ FastImportedPrefabLoadResult LoadImportedPrefabFast(
     }
 
     const auto* prefabArtifact = manifest->FindSubAsset(prefabSubAssetKey);
-    if (!prefabArtifact ||
-        prefabArtifact->artifactType != NLS::Core::Assets::ArtifactType::Prefab)
+    if (!prefabArtifact || prefabArtifact->artifactType != NLS::Core::ArtifactType::Prefab)
     {
         return fail(
             "imported-prefab-subasset-missing",
@@ -3511,9 +3670,7 @@ FastImportedPrefabLoadResult LoadImportedPrefabFast(
         *prefabArtifact,
         prefabPath,
         IncludeRendererArtifactStamp(loadMode),
-        IncludeRendererArtifactStamp(loadMode)
-            ? BuildRendererArtifactStamp(*manifest, projectRoot, artifactRoot)
-            : std::string {});
+        IncludeRendererArtifactStamp(loadMode) ? BuildRendererArtifactStamp(*manifest, projectRoot, artifactRoot) : std::string{});
     result.key = cacheKey;
     if (auto cached = TryGetImportedPrefabHotCache(cacheKey); cached.has_value())
         return *cached;
@@ -3530,9 +3687,9 @@ FastImportedPrefabLoadResult LoadImportedPrefabFast(
             "The prefab artifact file could not be read or is empty.");
     result.prefabArtifactBytes = bytes.size();
 
-    const auto container = NLS::Core::Assets::ReadNativeArtifactContainerView(
+    const auto container = NLS::Core::ReadSerializedFileView(
         bytes,
-        NLS::Core::Assets::ArtifactType::Prefab,
+        NLS::Core::ArtifactType::Prefab,
         1u);
     if (!container.has_value())
         return fail(
@@ -3543,13 +3700,13 @@ FastImportedPrefabLoadResult LoadImportedPrefabFast(
             "imported-prefab-payload-empty",
             "The prefab artifact container has no prefab payload.");
 
-    std::vector<NLS::Engine::Assets::PrefabResolvedAsset> resolvedAssets;
+    std::vector<NLS::Engine::PrefabResolvedAsset> resolvedAssets;
     for (const auto& artifact : manifest->subAssets)
     {
-        if (artifact.artifactType == NLS::Core::Assets::ArtifactType::Prefab)
+        if (artifact.artifactType == NLS::Core::ArtifactType::Prefab)
             continue;
 
-        auto expectedType = NLS::Engine::Assets::PrefabResolvedAssetTypeForArtifactType(artifact.artifactType);
+        auto expectedType = NLS::Engine::PrefabResolvedAssetTypeForArtifactType(artifact.artifactType);
 
         if (!expectedType.empty())
         {
@@ -3560,54 +3717,55 @@ FastImportedPrefabLoadResult LoadImportedPrefabFast(
             if (resolvedArtifactPath.empty())
                 resolvedArtifactPath = std::filesystem::path(artifact.artifactPath).lexically_normal();
 
-            resolvedAssets.push_back({
-                artifact.sourceAssetId,
-                std::move(expectedType),
-                artifact.subAssetKey,
-                resolvedArtifactPath.generic_string()
-            });
+            resolvedAssets.push_back({artifact.sourceAssetId,
+                                      std::move(expectedType),
+                                      artifact.subAssetKey,
+                                      resolvedArtifactPath.generic_string()});
         }
     }
 
     const std::string payload(
         reinterpret_cast<const char*>(container->payloadData),
         container->payloadSize);
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::PrefabGraphLoad});
-    const auto validationProof = NLS::Engine::Assets::FindPrefabValidationProofFingerprint(
+    NLS::Core::RecordArtifactLoadTelemetry({NLS::Core::ArtifactLoadTelemetryStage::PrefabGraphLoad});
+    const auto validationProof = NLS::Engine::FindPrefabValidationProofFingerprint(
         container->metadata.dependencies,
         prefabSubAssetKey);
-    auto graphValidationResolvedAssets =
-        NLS::Engine::Assets::BuildPrefabValidationResolvedAssetsFromManifest(*manifest);
-    auto importResult = NLS::Engine::Assets::ImportPrefabArtifact(
+    auto graphValidationResolvedAssets = NLS::Engine::BuildPrefabValidationResolvedAssetsFromManifest(*manifest);
+    auto importResult = NLS::Engine::ImportPrefabArtifact(
         payload,
         meta->id,
         std::move(resolvedAssets),
-        NLS::Engine::Assets::PrefabImportOptions {
-            .trustResolvedAssets = assetType == NLS::Core::Assets::AssetType::ModelScene,
-            .trustGraphValidation = assetType == NLS::Core::Assets::AssetType::ModelScene,
+        NLS::Engine::PrefabImportOptions{
+            .trustResolvedAssets = assetType == NLS::Core::AssetType::ModelScene,
+            .trustGraphValidation = assetType == NLS::Core::AssetType::ModelScene,
             .trustedGraphValidationFingerprint = validationProof,
-            .trustedGraphValidationResolvedAssets = std::move(graphValidationResolvedAssets)
-        });
+            .trustedGraphValidationResolvedAssets = std::move(graphValidationResolvedAssets)});
     if (importResult.diagnostics.HasErrors())
         return fail(
             "imported-prefab-import-failed",
             "The prefab artifact payload failed to import.");
 
-    auto prefab = std::make_shared<NLS::Engine::Assets::PrefabArtifact>(
+    auto prefab = std::make_shared<NLS::Engine::PrefabArtifact>(
         std::move(importResult.artifact));
-    prefab->generatedModelPrefab = assetType == NLS::Core::Assets::AssetType::ModelScene;
+    prefab->generatedModelPrefab = assetType == NLS::Core::AssetType::ModelScene;
+    if (prefab->sourceToRuntimeObject.empty())
+    {
+        // The runtime-resolved graph keeps the source graph object ids, so the
+        // source-to-runtime correspondence is the identity over graph objects.
+        // Persisting it lets prepared-cache hits restore a complete artifact.
+        for (const auto& record : prefab->graph.objects)
+            prefab->sourceToRuntimeObject.emplace(record.id, record.id);
+    }
     result.prefab = std::move(prefab);
     if (cacheKey.rendererArtifactReadinessRequired)
     {
-        result.rendererDependencyTemplates =
-            std::make_shared<const std::vector<ImportedPrefabRendererDependencyTemplate>>(
-                BuildImportedPrefabRendererDependencyTemplates(*result.prefab));
+        result.rendererDependencyTemplates = std::make_shared<const std::vector<ImportedPrefabRendererDependencyTemplate>>(
+            BuildImportedPrefabRendererDependencyTemplates(*result.prefab));
     }
     else
     {
-        result.rendererDependencyTemplates =
-            std::make_shared<const std::vector<ImportedPrefabRendererDependencyTemplate>>();
+        result.rendererDependencyTemplates = std::make_shared<const std::vector<ImportedPrefabRendererDependencyTemplate>>();
     }
     RememberImportedPrefabLoadedKey(result.prefab, cacheKey);
     PutImportedPrefabHotCache(cacheKey, result);
@@ -3620,12 +3778,7 @@ std::string BuildImportedPrefabInFlightKey(
     const PrefabSourceIdentity& source,
     const UnifiedPrefabReadiness requiredReadiness)
 {
-    return projectRoot.lexically_normal().generic_string() + "\x1f" +
-        source.sourceAssetId.ToString() + "\x1f" +
-        source.sourceAssetPath + "\x1f" +
-        source.prefabSubAssetKey + "\x1f" +
-        std::to_string(static_cast<int>(source.assetType)) + "\x1f" +
-        std::to_string(static_cast<int>(requiredReadiness));
+    return projectRoot.lexically_normal().generic_string() + "\x1f" + source.sourceAssetId.ToString() + "\x1f" + source.sourceAssetPath + "\x1f" + source.prefabSubAssetKey + "\x1f" + std::to_string(static_cast<int>(source.assetType)) + "\x1f" + std::to_string(static_cast<int>(requiredReadiness));
 }
 
 FastImportedPrefabLoadResult LoadImportedPrefabThroughInFlight(
@@ -3669,18 +3822,14 @@ FastImportedPrefabLoadResult LoadImportedPrefabThroughInFlight(
         ++control.activeProducers;
         control.condition.notify_all();
         control.condition.wait(lock, [&control]
-        {
-            return !control.paused;
-        });
+                               { return !control.paused; });
         --control.activeProducers;
     }
 #endif
 
     try
     {
-        const auto loadMode = requiredReadiness == UnifiedPrefabReadiness::MeshMaterialTextureReady
-            ? ImportedPrefabArtifactLoadMode::RequireRendererArtifactFiles
-            : ImportedPrefabArtifactLoadMode::PreviewGraphOnly;
+        const auto loadMode = requiredReadiness == UnifiedPrefabReadiness::MeshMaterialTextureReady ? ImportedPrefabArtifactLoadMode::RequireRendererArtifactFiles : ImportedPrefabArtifactLoadMode::PreviewGraphOnly;
         auto result = LoadImportedPrefabFast(
             projectRoot,
             source.sourceAssetPath,
@@ -3717,10 +3866,8 @@ EditorAssetDragDropBridgeResult MakePendingImportedPrefabResult(
     result.pendingImport = true;
     result.dragDrop.operation = DragDropOperationKind::InstantiatePrefab;
     result.dragDrop.status = DragDropOperationStatus::Rejected;
-    result.dragDrop.diagnostics.push_back({
-        loadResult.rendererDependencyMissing ? loadResult.diagnosticCode : fallbackCode,
-        loadResult.rendererDependencyMissing ? loadResult.diagnosticMessage : fallbackMessage
-    });
+    result.dragDrop.diagnostics.push_back({loadResult.rendererDependencyMissing ? loadResult.diagnosticCode : fallbackCode,
+                                           loadResult.rendererDependencyMissing ? loadResult.diagnosticMessage : fallbackMessage});
     return result;
 }
 
@@ -3734,14 +3881,8 @@ EditorAssetDragDropBridgeResult MakePendingImportedPrefabResult(
     result.pendingImport = true;
     result.dragDrop.operation = DragDropOperationKind::InstantiatePrefab;
     result.dragDrop.status = DragDropOperationStatus::Rejected;
-    result.dragDrop.diagnostics.push_back({
-        loadResult.rendererDependencyMissing && !loadResult.diagnosticCode.empty()
-            ? loadResult.diagnosticCode
-            : fallbackCode,
-        loadResult.rendererDependencyMissing && !loadResult.diagnosticMessage.empty()
-            ? loadResult.diagnosticMessage
-            : fallbackMessage
-    });
+    result.dragDrop.diagnostics.push_back({loadResult.rendererDependencyMissing && !loadResult.diagnosticCode.empty() ? loadResult.diagnosticCode : fallbackCode,
+                                           loadResult.rendererDependencyMissing && !loadResult.diagnosticMessage.empty() ? loadResult.diagnosticMessage : fallbackMessage});
     return result;
 }
 
@@ -3755,14 +3896,8 @@ EditorAssetDragDropBridgeResult MakePendingImportedPrefabResult(
     result.pendingImport = true;
     result.dragDrop.operation = DragDropOperationKind::InstantiatePrefab;
     result.dragDrop.status = DragDropOperationStatus::Rejected;
-    result.dragDrop.diagnostics.push_back({
-        loadResult.rendererDependencyMissing && !loadResult.diagnosticCode.empty()
-            ? loadResult.diagnosticCode
-            : fallbackCode,
-        loadResult.rendererDependencyMissing && !loadResult.diagnosticMessage.empty()
-            ? loadResult.diagnosticMessage
-            : fallbackMessage
-    });
+    result.dragDrop.diagnostics.push_back({loadResult.rendererDependencyMissing && !loadResult.diagnosticCode.empty() ? loadResult.diagnosticCode : fallbackCode,
+                                           loadResult.rendererDependencyMissing && !loadResult.diagnosticMessage.empty() ? loadResult.diagnosticMessage : fallbackMessage});
     return result;
 }
 
@@ -3778,26 +3913,21 @@ std::optional<ImportedAssetHandle> ResolveImportedAssetHandleForPayload(
     if (!payloadAssetId.IsValid())
         return std::nullopt;
 
-    const auto currentMeta = NLS::Core::Assets::AssetMeta::Load(
-        NLS::Core::Assets::GetAssetMetaPath((projectRoot / std::filesystem::path(assetPath)).lexically_normal()));
-    if (currentMeta.has_value() &&
-        currentMeta->id.IsValid() &&
-        currentMeta->id != payloadAssetId)
+    const auto currentMeta = NLS::Core::AssetMeta::Load(
+        NLS::Core::GetAssetMetaPath((projectRoot / std::filesystem::path(assetPath)).lexically_normal()));
+    if (currentMeta.has_value() && currentMeta->id.IsValid() && currentMeta->id != payloadAssetId)
     {
         return std::nullopt;
     }
 
     auto prefabSubAssetKey = GetEditorAssetDragPayloadSubAssetKey(payload);
-    auto assetType = payload.generatedModelPrefab != 0u
-        ? NLS::Core::Assets::AssetType::ModelScene
-        : NLS::Core::Assets::InferAssetType(projectRoot / assetPath);
+    auto assetType = payload.generatedModelPrefab != 0u ? NLS::Core::AssetType::ModelScene : NLS::Core::InferAssetType(projectRoot / assetPath);
     prefabSubAssetKey = NormalizeGeneratedPrefabSubAssetKeyForAssetPath(
         assetPath,
         std::move(prefabSubAssetKey),
         assetType);
 
-    if (assetType != NLS::Core::Assets::AssetType::ModelScene &&
-        assetType != NLS::Core::Assets::AssetType::Prefab)
+    if (assetType != NLS::Core::AssetType::ModelScene && assetType != NLS::Core::AssetType::Prefab)
     {
         return std::nullopt;
     }
@@ -3806,14 +3936,13 @@ std::optional<ImportedAssetHandle> ResolveImportedAssetHandleForPayload(
         std::move(assetPath),
         std::move(prefabSubAssetKey),
         assetType,
-        payloadAssetId
-    };
+        payloadAssetId};
 }
 
 bool IsImportedPrefabArtifactCurrentForPayload(
     const std::filesystem::path& projectRoot,
     const EditorAssetDragPayload& payload,
-    const NLS::Engine::Assets::PrefabArtifact& prefab,
+    const NLS::Engine::PrefabArtifact& prefab,
     const std::string& assetPath,
     const std::string& prefabSubAssetKey,
     const UnifiedPrefabReadiness requiredReadiness)
@@ -3823,15 +3952,15 @@ bool IsImportedPrefabArtifactCurrentForPayload(
         return false;
 
     const auto absolutePath = (projectRoot / std::filesystem::path(assetPath)).lexically_normal();
-    const auto meta = NLS::Core::Assets::AssetMeta::Load(
-        NLS::Core::Assets::GetAssetMetaPath(absolutePath));
+    const auto meta = NLS::Core::AssetMeta::Load(
+        NLS::Core::GetAssetMetaPath(absolutePath));
     if (!meta.has_value() || !meta->id.IsValid() || meta->id != prefab.assetId)
         return false;
 
     auto currentMeta = *meta;
     currentMeta.importerVersion = std::max(
         currentMeta.importerVersion,
-        NLS::Core::Assets::GetCurrentImporterVersion(currentMeta.assetType));
+        NLS::Core::GetCurrentImporterVersion(currentMeta.assetType));
 
     const auto artifactRoot = projectRoot / "Library" / "Artifacts";
     const auto manifest = LoadFastManifest(projectRoot, currentMeta.id);
@@ -3840,8 +3969,7 @@ bool IsImportedPrefabArtifactCurrentForPayload(
     if (!ManifestDependenciesAreCurrent(*manifest, currentMeta, projectRoot, absolutePath))
         return false;
 
-    if (requiredReadiness == UnifiedPrefabReadiness::MeshMaterialTextureReady &&
-        currentMeta.assetType == NLS::Core::Assets::AssetType::ModelScene)
+    if (requiredReadiness == UnifiedPrefabReadiness::MeshMaterialTextureReady && currentMeta.assetType == NLS::Core::AssetType::ModelScene)
     {
         auto rendererReadiness = ValidateGeneratedModelRendererArtifactsReady(
             *manifest,
@@ -3852,16 +3980,15 @@ bool IsImportedPrefabArtifactCurrentForPayload(
     }
 
     const auto* prefabManifestRecord = manifest->FindSubAsset(prefabSubAssetKey);
-    return prefabManifestRecord != nullptr &&
-        prefabManifestRecord->artifactType == NLS::Core::Assets::ArtifactType::Prefab;
+    return prefabManifestRecord != nullptr && prefabManifestRecord->artifactType == NLS::Core::ArtifactType::Prefab;
 }
 
 UnifiedPrefabLoadRequest MakeUnifiedPrefabLoadRequestForAsset(
     const std::filesystem::path& projectRoot,
     const std::string& assetPath,
     const std::string& prefabSubAssetKey,
-    NLS::Core::Assets::AssetId assetId,
-    const NLS::Core::Assets::AssetType assetType,
+    NLS::Core::AssetId assetId,
+    const NLS::Core::AssetType assetType,
     const UnifiedPrefabLoadMode loadMode,
     const UnifiedPrefabOwnerKind ownerKind,
     std::string ownerScopeId)
@@ -3881,14 +4008,14 @@ UnifiedPrefabLoadRequest MakeUnifiedPrefabLoadRequestForAsset(
     return request;
 }
 
-}
+} // namespace
 
 std::string NormalizeGeneratedPrefabSubAssetKeyForAssetPath(
     const std::string& assetPath,
     std::string subAssetKey,
-    const NLS::Core::Assets::AssetType assetType)
+    const NLS::Core::AssetType assetType)
 {
-    if (assetType != NLS::Core::Assets::AssetType::ModelScene)
+    if (assetType != NLS::Core::AssetType::ModelScene)
         return subAssetKey;
 
     if (subAssetKey.empty() || subAssetKey.rfind("model:", 0u) == 0u)
@@ -3919,7 +4046,7 @@ TryGetImportedPrefabRendererDependencyTemplates(const UnifiedPrefabLoadKey& key)
 }
 
 std::optional<UnifiedPrefabLoadKey> TryGetImportedPrefabLoadKeyForArtifact(
-    const NLS::Engine::Assets::PrefabArtifact& prefab)
+    const NLS::Engine::PrefabArtifact& prefab)
 {
     return FindRememberedImportedPrefabLoadedKey(prefab);
 }
@@ -4029,8 +4156,8 @@ bool WaitForImportedPrefabInFlightLoadOwnerForTesting(const uint32_t timeoutMill
 }
 
 bool ManifestDependenciesAreCurrentForTesting(
-    const NLS::Core::Assets::ArtifactManifest& manifest,
-    const NLS::Core::Assets::AssetMeta& meta,
+    const NLS::Core::ArtifactManifest& manifest,
+    const NLS::Core::AssetMeta& meta,
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& absoluteAssetPath)
 {
@@ -4070,23 +4197,21 @@ std::optional<UnifiedPrefabLoadKey> EditorAssetDragDropBridge::BuildUnifiedPrefa
         request.source.prefabSubAssetKey,
         request.source.sourceAssetId,
         request.source.assetType);
-    if (source.sourceAssetPath.empty() ||
-        source.prefabSubAssetKey.empty() ||
-        !source.sourceAssetId.IsValid())
+    if (source.sourceAssetPath.empty() || source.prefabSubAssetKey.empty() || !source.sourceAssetId.IsValid())
     {
         return std::nullopt;
     }
 
     const auto absolutePath = (projectRoot / std::filesystem::path(source.sourceAssetPath)).lexically_normal();
-    const auto meta = NLS::Core::Assets::AssetMeta::Load(
-        NLS::Core::Assets::GetAssetMetaPath(absolutePath));
+    const auto meta = NLS::Core::AssetMeta::Load(
+        NLS::Core::GetAssetMetaPath(absolutePath));
     if (!meta.has_value() || !meta->id.IsValid() || meta->id != source.sourceAssetId)
         return std::nullopt;
 
     auto currentMeta = *meta;
     currentMeta.importerVersion = std::max(
         currentMeta.importerVersion,
-        NLS::Core::Assets::GetCurrentImporterVersion(currentMeta.assetType));
+        NLS::Core::GetCurrentImporterVersion(currentMeta.assetType));
     source = NormalizePrefabSourceIdentity(
         projectRoot,
         source.sourceAssetPath,
@@ -4102,8 +4227,7 @@ std::optional<UnifiedPrefabLoadKey> EditorAssetDragDropBridge::BuildUnifiedPrefa
         return std::nullopt;
 
     const auto* prefabArtifact = manifest->FindSubAsset(source.prefabSubAssetKey);
-    if (!prefabArtifact ||
-        prefabArtifact->artifactType != NLS::Core::Assets::ArtifactType::Prefab)
+    if (!prefabArtifact || prefabArtifact->artifactType != NLS::Core::ArtifactType::Prefab)
     {
         return std::nullopt;
     }
@@ -4122,16 +4246,14 @@ std::optional<UnifiedPrefabLoadKey> EditorAssetDragDropBridge::BuildUnifiedPrefa
         *prefabArtifact,
         prefabPath,
         IncludeRendererArtifactStamp(loadMode),
-        IncludeRendererArtifactStamp(loadMode)
-            ? BuildRendererArtifactStamp(*manifest, projectRoot, artifactRoot)
-            : std::string {});
+        IncludeRendererArtifactStamp(loadMode) ? BuildRendererArtifactStamp(*manifest, projectRoot, artifactRoot) : std::string{});
 }
 
 std::optional<UnifiedPrefabLoadKey> EditorAssetDragDropBridge::TryFindImportedPrefabHotCacheKey(
     const std::string& assetPath,
     const std::string& prefabSubAssetKey,
-    const NLS::Core::Assets::AssetId assetId,
-    const NLS::Core::Assets::AssetType assetType,
+    const NLS::Core::AssetId assetId,
+    const NLS::Core::AssetType assetType,
     const UnifiedPrefabReadiness requiredReadiness) const
 {
     auto source = NormalizePrefabSourceIdentity(
@@ -4140,30 +4262,19 @@ std::optional<UnifiedPrefabLoadKey> EditorAssetDragDropBridge::TryFindImportedPr
         prefabSubAssetKey,
         assetId,
         assetType);
-    if (source.sourceAssetPath.empty() ||
-        source.prefabSubAssetKey.empty() ||
-        !source.sourceAssetId.IsValid() ||
-        source.assetType == NLS::Core::Assets::AssetType::Unknown)
+    if (source.sourceAssetPath.empty() || source.prefabSubAssetKey.empty() || !source.sourceAssetId.IsValid() || source.assetType == NLS::Core::AssetType::Unknown)
     {
         return std::nullopt;
     }
 
-    const bool rendererReadinessRequired =
-        requiredReadiness == UnifiedPrefabReadiness::MeshMaterialTextureReady;
+    const bool rendererReadinessRequired = requiredReadiness == UnifiedPrefabReadiness::MeshMaterialTextureReady;
     std::lock_guard<std::mutex> lock(ImportedPrefabHotCacheMutex());
     auto& cache = ImportedPrefabHotCacheState();
     ++cache.useCounter;
     for (auto it = cache.entries.rbegin(); it != cache.entries.rend(); ++it)
     {
         auto& entry = *it;
-        if (entry.key.source.sourceAssetPath != source.sourceAssetPath ||
-            entry.key.source.prefabSubAssetKey != source.prefabSubAssetKey ||
-            entry.key.source.sourceAssetId != source.sourceAssetId ||
-            entry.key.source.assetType != source.assetType ||
-            !entry.result.prefab ||
-            entry.result.prefab->assetId != source.sourceAssetId ||
-            entry.key.rendererArtifactReadinessRequired != rendererReadinessRequired ||
-            entry.key.runtimeCacheIdentity.empty())
+        if (entry.key.source.sourceAssetPath != source.sourceAssetPath || entry.key.source.prefabSubAssetKey != source.prefabSubAssetKey || entry.key.source.sourceAssetId != source.sourceAssetId || entry.key.source.assetType != source.assetType || !entry.result.prefab || entry.result.prefab->assetId != source.sourceAssetId || entry.key.rendererArtifactReadinessRequired != rendererReadinessRequired || entry.key.runtimeCacheIdentity.empty())
         {
             continue;
         }
@@ -4178,14 +4289,11 @@ std::optional<UnifiedPrefabLoadKey> EditorAssetDragDropBridge::TryFindImportedPr
 bool EditorAssetDragDropBridge::IsImportedPrefabHotCacheKeyCurrent(
     const std::string& assetPath,
     const std::string& prefabSubAssetKey,
-    const NLS::Core::Assets::AssetId assetId,
-    const NLS::Core::Assets::AssetType assetType,
+    const NLS::Core::AssetId assetId,
+    const NLS::Core::AssetType assetType,
     const UnifiedPrefabLoadKey& hotCacheKey) const
 {
-    if (assetPath.empty() ||
-        prefabSubAssetKey.empty() ||
-        !assetId.IsValid() ||
-        hotCacheKey.runtimeCacheIdentity.empty())
+    if (assetPath.empty() || prefabSubAssetKey.empty() || !assetId.IsValid() || hotCacheKey.runtimeCacheIdentity.empty())
     {
         return false;
     }
@@ -4199,14 +4307,11 @@ bool EditorAssetDragDropBridge::IsImportedPrefabHotCacheKeyCurrent(
         UnifiedPrefabLoadMode::FinalDrop,
         UnifiedPrefabOwnerKind::SceneInstance,
         assetPath);
-    request.requiredReadiness = hotCacheKey.rendererArtifactReadinessRequired
-        ? UnifiedPrefabReadiness::MeshMaterialTextureReady
-        : UnifiedPrefabReadiness::PrefabGraphOnly;
+    request.requiredReadiness = hotCacheKey.rendererArtifactReadinessRequired ? UnifiedPrefabReadiness::MeshMaterialTextureReady : UnifiedPrefabReadiness::PrefabGraphOnly;
     request.allowPending = false;
 
     const auto currentKey = BuildUnifiedPrefabLoadKey(request);
-    return currentKey.has_value() &&
-        currentKey->runtimeCacheIdentity == hotCacheKey.runtimeCacheIdentity;
+    return currentKey.has_value() && currentKey->runtimeCacheIdentity == hotCacheKey.runtimeCacheIdentity;
 }
 
 bool EditorAssetDragDropBridge::PreloadPreparedPrefabHotCache(
@@ -4269,9 +4374,7 @@ UnifiedPrefabSharedLoadResult EditorAssetDragDropBridge::LoadUnifiedPrefabShared
         request.source.prefabSubAssetKey,
         request.source.sourceAssetId,
         request.source.assetType);
-    if (source.sourceAssetPath.empty() ||
-        source.prefabSubAssetKey.empty() ||
-        !source.sourceAssetId.IsValid())
+    if (source.sourceAssetPath.empty() || source.prefabSubAssetKey.empty() || !source.sourceAssetId.IsValid())
     {
         result.pending = request.allowPending;
         result.diagnosticCode = "prefab-load-invalid-source";
@@ -4298,16 +4401,12 @@ UnifiedPrefabSharedLoadResult EditorAssetDragDropBridge::LoadUnifiedPrefabShared
     }
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - begin);
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::PrefabUnifiedSharedLoad,
-        elapsed,
-        static_cast<size_t>(result.prefab != nullptr) +
-            (static_cast<size_t>(result.pending) << 1u) +
-            (static_cast<size_t>(result.rendererDependencyMissing) << 2u),
-        source.sourceAssetPath +
-            (joinedInFlightLoad ? "|inflight-shared" : "|inflight-owner")});
-    NLS::Core::Assets::CheckArtifactLoadBudget(
-        NLS::Core::Assets::ArtifactLoadBudgetKind::PrefabUnifiedSharedLoad,
+    NLS::Core::RecordArtifactLoadTelemetry({NLS::Core::ArtifactLoadTelemetryStage::PrefabUnifiedSharedLoad,
+                                            elapsed,
+                                            static_cast<size_t>(result.prefab != nullptr) + (static_cast<size_t>(result.pending) << 1u) + (static_cast<size_t>(result.rendererDependencyMissing) << 2u),
+                                            source.sourceAssetPath + (joinedInFlightLoad ? "|inflight-shared" : "|inflight-owner")});
+    NLS::Core::CheckArtifactLoadBudget(
+        NLS::Core::ArtifactLoadBudgetKind::PrefabUnifiedSharedLoad,
         std::chrono::duration_cast<std::chrono::milliseconds>(elapsed),
         source.sourceAssetPath);
     return result;
@@ -4338,13 +4437,12 @@ bool EditorAssetDragDropBridge::PreloadImportedAssetHandlePrefabHotCache(
     const bool preloaded = rendererPreloaded || graphPreloaded;
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - begin);
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::PrefabVisiblePrewarmLoad,
-        elapsed,
-        preloaded ? 1u : 0u,
-        handle->assetPath});
-    NLS::Core::Assets::CheckArtifactLoadBudget(
-        NLS::Core::Assets::ArtifactLoadBudgetKind::PrefabVisiblePrewarm,
+    NLS::Core::RecordArtifactLoadTelemetry({NLS::Core::ArtifactLoadTelemetryStage::PrefabDragPreloadLoad,
+                                            elapsed,
+                                            preloaded ? 1u : 0u,
+                                            handle->assetPath});
+    NLS::Core::CheckArtifactLoadBudget(
+        NLS::Core::ArtifactLoadBudgetKind::PrefabDragPreload,
         std::chrono::duration_cast<std::chrono::milliseconds>(elapsed),
         handle->assetPath);
     return preloaded;
@@ -4394,16 +4492,8 @@ std::pair<std::string, std::string> EditorAssetDragDropBridge::NormalizePrefabRe
     const auto assetPath = NormalizeResourcePath(resourcePath.substr(0u, marker));
     auto subAssetKey = resourcePath.substr(marker + 1u);
     constexpr std::string_view prefabExtension = ".prefab";
-    if (subAssetKey.size() >= prefabExtension.size() &&
-        std::equal(
-            prefabExtension.rbegin(),
-            prefabExtension.rend(),
-            subAssetKey.rbegin(),
-            [](char a, char b)
-            {
-                return static_cast<char>(std::tolower(static_cast<unsigned char>(a))) ==
-                    static_cast<char>(std::tolower(static_cast<unsigned char>(b)));
-            }))
+    if (subAssetKey.size() >= prefabExtension.size() && std::equal(prefabExtension.rbegin(), prefabExtension.rend(), subAssetKey.rbegin(), [](char a, char b)
+                                                                   { return static_cast<char>(std::tolower(static_cast<unsigned char>(a))) == static_cast<char>(std::tolower(static_cast<unsigned char>(b))); }))
     {
         subAssetKey.resize(subAssetKey.size() - prefabExtension.size());
     }
@@ -4417,31 +4507,30 @@ bool EditorAssetDragDropBridge::ImportModelIfNeeded(const std::string& resourceP
         return false;
 
     const auto absolutePath = ProjectRoot() / assetPath;
-    const auto assetType = NLS::Core::Assets::InferAssetType(absolutePath);
-    if (assetType != NLS::Core::Assets::AssetType::ModelScene &&
-        assetType != NLS::Core::Assets::AssetType::Prefab)
+    const auto assetType = NLS::Core::InferAssetType(absolutePath);
+    if (assetType != NLS::Core::AssetType::ModelScene && assetType != NLS::Core::AssetType::Prefab)
         return false;
 
-    AssetDatabaseFacade database(MakeProjectEditorAssetRoots(ProjectRoot()));
-    if (!database.Refresh())
+    const auto roots = MakeProjectEditorAssetRoots(ProjectRoot());
+    if (!AssetDatabase::Refresh(roots))
         return false;
 
-    return database.LoadSubAssetAtPath(assetPath, prefabSubAssetKey).has_value();
+    return AssetDatabase::LoadSubAssetAtPath(assetPath, prefabSubAssetKey, roots).has_value();
 }
 
 EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::InstantiateImportedAsset(
-    NLS::Engine::Assets::PrefabArtifact& prefab,
+    NLS::Engine::PrefabArtifact& prefab,
     const std::string& prefabSubAssetKey,
-    const NLS::Core::Assets::AssetType assetType,
-    NLS::Engine::SceneSystem::Scene& scene,
-    NLS::Core::Assets::AssetId sceneAssetId,
+    const NLS::Core::AssetType assetType,
+    NLS::Engine::Scene& scene,
+    NLS::Core::AssetId sceneAssetId,
     PrefabInstanceRegistry* prefabInstanceRegistry,
     NLS::Engine::GameObject* parent,
     ImportProgressTracker* progressTracker,
     const std::string& progressLabel) const
 {
     return InstantiateImportedAsset(
-        static_cast<const NLS::Engine::Assets::PrefabArtifact&>(prefab),
+        static_cast<const NLS::Engine::PrefabArtifact&>(prefab),
         prefabSubAssetKey,
         assetType,
         scene,
@@ -4453,16 +4542,16 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::InstantiateImportedAs
 }
 
 EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::InstantiateImportedAsset(
-    const NLS::Engine::Assets::PrefabArtifact& prefab,
+    const NLS::Engine::PrefabArtifact& prefab,
     const std::string& prefabSubAssetKey,
-    const NLS::Core::Assets::AssetType assetType,
-    NLS::Engine::SceneSystem::Scene& scene,
-    NLS::Core::Assets::AssetId sceneAssetId,
+    const NLS::Core::AssetType assetType,
+    NLS::Engine::Scene& scene,
+    NLS::Core::AssetId sceneAssetId,
     PrefabInstanceRegistry* prefabInstanceRegistry,
     NLS::Engine::GameObject* parent,
     ImportProgressTracker* progressTracker,
     const std::string& progressLabel,
-    std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact> sharedPrefab) const
+    std::shared_ptr<const NLS::Engine::PrefabArtifact> sharedPrefab) const
 {
     EditorAssetDragDropBridgeResult result;
 
@@ -4474,33 +4563,29 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::InstantiateImportedAs
     // publishes. An empty path disables that registration path entirely.
     const auto sourceAssetPath = NormalizeResourcePath(progressLabel);
 
-    const auto payloadKind = assetType == NLS::Core::Assets::AssetType::ModelScene
-        ? DragPayloadKind::GeneratedModelPrefabAsset
-        : DragPayloadKind::PrefabAsset;
-    const bool deferRendererResourceResolution = assetType == NLS::Core::Assets::AssetType::ModelScene;
-    result.dragDrop = AssetDragDropWorkflow().Execute({
-        {payloadKind, prefab.assetId, prefabSubAssetKey, nullptr, nullptr, nullptr, sourceAssetPath, &prefab, std::move(sharedPrefab)},
-        {DropTargetKind::Hierarchy, &scene, parent, 0u, false},
-        sceneAssetId,
-        DragDropOperationKind::None,
-        nullptr,
-        prefabInstanceRegistry,
-        {},
-        deferRendererResourceResolution,
-        true
-    });
+    const auto payloadKind = assetType == NLS::Core::AssetType::ModelScene ? DragPayloadKind::GeneratedModelPrefabAsset : DragPayloadKind::PrefabAsset;
+    const bool deferRendererResourceResolution = assetType == NLS::Core::AssetType::ModelScene;
+    result.dragDrop = AssetDragDropWorkflow().Execute({{payloadKind, prefab.assetId, prefabSubAssetKey, nullptr, nullptr, nullptr, sourceAssetPath, &prefab, std::move(sharedPrefab)},
+                                                       {DropTargetKind::Hierarchy, &scene, parent, 0u, false},
+                                                       sceneAssetId,
+                                                       DragDropOperationKind::None,
+                                                       std::nullopt,
+                                                       prefabInstanceRegistry,
+                                                       {},
+                                                       deferRendererResourceResolution,
+                                                       true});
     if (const auto key = TryGetImportedPrefabLoadKeyForArtifact(prefab); key.has_value())
         result.dragDrop.rendererDependencyTemplates = TryGetImportedPrefabRendererDependencyTemplates(*key);
     return result;
 }
 
 EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::InstantiateImportedAsset(
-    AssetDatabaseFacade& database,
+    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
     const std::string& assetPath,
     const std::string& prefabSubAssetKey,
-    const NLS::Core::Assets::AssetType assetType,
-    NLS::Engine::SceneSystem::Scene& scene,
-    NLS::Core::Assets::AssetId sceneAssetId,
+    const NLS::Core::AssetType assetType,
+    NLS::Engine::Scene& scene,
+    NLS::Core::AssetId sceneAssetId,
     PrefabInstanceRegistry* prefabInstanceRegistry,
     NLS::Engine::GameObject* parent,
     ImportProgressTracker* progressTracker,
@@ -4508,7 +4593,7 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::InstantiateImportedAs
 {
     ScopedBlockingPrefabDropProgress progress(progressTracker, {}, progressLabel.empty() ? assetPath : progressLabel);
     progress.Report(ImportPhase::SourceParse, 0.15, "Loading prefab artifact");
-    auto prefab = database.LoadPrefabArtifactAtPath(assetPath, prefabSubAssetKey);
+    auto prefab = NLS::Editor::AssetDatabase::LoadPrefabArtifactAtPath(assetPath, prefabSubAssetKey, databaseRoots);
     if (!prefab.has_value())
         return {};
 
@@ -4529,8 +4614,8 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::InstantiateImportedAs
 
 EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropModelAssetIntoHierarchy(
     const std::string& resourcePath,
-    NLS::Engine::SceneSystem::Scene& scene,
-    NLS::Core::Assets::AssetId sceneAssetId,
+    NLS::Engine::Scene& scene,
+    NLS::Core::AssetId sceneAssetId,
     PrefabInstanceRegistry* prefabInstanceRegistry,
     NLS::Engine::GameObject* parent,
     ImportProgressTracker* progressTracker) const
@@ -4542,16 +4627,15 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropModelAssetIntoHie
         return result;
 
     const auto absolutePath = ProjectRoot() / assetPath;
-    const auto assetType = NLS::Core::Assets::InferAssetType(absolutePath);
-    if (assetType != NLS::Core::Assets::AssetType::ModelScene &&
-        assetType != NLS::Core::Assets::AssetType::Prefab)
+    const auto assetType = NLS::Core::InferAssetType(absolutePath);
+    if (assetType != NLS::Core::AssetType::ModelScene && assetType != NLS::Core::AssetType::Prefab)
         return result;
-    if (!std::filesystem::exists(absolutePath))
+    if (!NLS::Core::FilesystemQuery::Exists(absolutePath).value)
         return result;
 
-    const auto meta = NLS::Core::Assets::AssetMeta::Load(
-        NLS::Core::Assets::GetAssetMetaPath(absolutePath.lexically_normal()));
-    const auto assetId = meta.has_value() ? meta->id : NLS::Core::Assets::AssetId {};
+    const auto meta = NLS::Core::AssetMeta::Load(
+        NLS::Core::GetAssetMetaPath(absolutePath.lexically_normal()));
+    const auto assetId = meta.has_value() ? meta->id : NLS::Core::AssetId{};
     auto finalDropRequest = MakeUnifiedPrefabLoadRequestForAsset(
         ProjectRoot(),
         assetPath,
@@ -4591,7 +4675,7 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropModelAssetIntoHie
 
 EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropModelAssetIntoHierarchyAsync(
     const std::string& resourcePath,
-    NLS::Engine::SceneSystem::Scene& scene,
+    NLS::Engine::Scene& scene,
     EditorAssetDragDropAsyncRequest request) const
 {
     EditorAssetDragDropBridgeResult result;
@@ -4601,16 +4685,15 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropModelAssetIntoHie
         return result;
 
     const auto absolutePath = ProjectRoot() / assetPath;
-    const auto assetType = NLS::Core::Assets::InferAssetType(absolutePath);
-    if (assetType != NLS::Core::Assets::AssetType::ModelScene &&
-        assetType != NLS::Core::Assets::AssetType::Prefab)
+    const auto assetType = NLS::Core::InferAssetType(absolutePath);
+    if (assetType != NLS::Core::AssetType::ModelScene && assetType != NLS::Core::AssetType::Prefab)
         return result;
-    if (!std::filesystem::exists(absolutePath))
+    if (!NLS::Core::FilesystemQuery::Exists(absolutePath).value)
         return result;
 
-    const auto meta = NLS::Core::Assets::AssetMeta::Load(
-        NLS::Core::Assets::GetAssetMetaPath(absolutePath.lexically_normal()));
-    const auto assetId = meta.has_value() ? meta->id : NLS::Core::Assets::AssetId {};
+    const auto meta = NLS::Core::AssetMeta::Load(
+        NLS::Core::GetAssetMetaPath(absolutePath.lexically_normal()));
+    const auto assetId = meta.has_value() ? meta->id : NLS::Core::AssetId{};
     auto finalDropRequest = MakeUnifiedPrefabLoadRequestForAsset(
         ProjectRoot(),
         assetPath,
@@ -4651,10 +4734,8 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropModelAssetIntoHie
         result.pendingImport = false;
         result.dragDrop.status = DragDropOperationStatus::Rejected;
         result.dragDrop.diagnostics.clear();
-        result.dragDrop.diagnostics.push_back({
-            "dragdrop-background-task-unavailable",
-            "The asset import request cannot continue because no background completion pipeline was provided."
-        });
+        result.dragDrop.diagnostics.push_back({"dragdrop-background-task-unavailable",
+                                               "The asset import request cannot continue because no background completion pipeline was provided."});
         progress.FinishForDragDropResult(result.dragDrop);
         (void)scene;
         return result;
@@ -4666,49 +4747,39 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropModelAssetIntoHie
             std::move(request.completion));
         auto importAndComplete =
             [roots, assetPath, progressTracker = request.progressTracker, completion]() mutable
+        {
+            EditorAssetDragDropBridgeResult completionResult;
+            completionResult.handled = true;
+            completionResult.pendingImport = false;
+            completionResult.importSucceeded = false;
+            completionResult.dragDrop.operation = DragDropOperationKind::InstantiatePrefab;
+            completionResult.dragDrop.status = DragDropOperationStatus::Rejected;
+            try
             {
-                EditorAssetDragDropBridgeResult completionResult;
-                completionResult.handled = true;
-                completionResult.pendingImport = false;
-                completionResult.importSucceeded = false;
-                completionResult.dragDrop.operation = DragDropOperationKind::InstantiatePrefab;
-                completionResult.dragDrop.status = DragDropOperationStatus::Rejected;
-                try
+                AssetImporterFacade importer(roots);
+                const bool imported = progressTracker != nullptr ? importer.SaveAndReimport(assetPath, *progressTracker) : importer.SaveAndReimport(assetPath);
+                for (const auto& diagnostic : importer.GetDiagnostics())
                 {
-                    AssetImporterFacade importer(roots);
-                    const bool imported = progressTracker != nullptr
-                        ? importer.SaveAndReimport(assetPath, *progressTracker)
-                        : importer.SaveAndReimport(assetPath);
-                    for (const auto& diagnostic : importer.GetDiagnostics())
-                    {
-                        completionResult.dragDrop.diagnostics.push_back({
-                            diagnostic.code,
-                            diagnostic.message
-                        });
-                    }
+                    completionResult.dragDrop.diagnostics.push_back({diagnostic.code,
+                                                                     diagnostic.message});
+                }
 
-                    completionResult.importSucceeded = imported;
-                    completionResult.dragDrop.status = imported
-                        ? DragDropOperationStatus::Committed
-                        : DragDropOperationStatus::Rejected;
-                }
-                catch (const std::exception& exception)
-                {
-                    completionResult.dragDrop.diagnostics.push_back({
-                        "dragdrop-background-import-failed",
-                        std::string("The asset import request failed before completion: ") + exception.what()
-                    });
-                }
-                catch (...)
-                {
-                    completionResult.dragDrop.diagnostics.push_back({
-                        "dragdrop-background-import-failed",
-                        "The asset import request failed before completion with an unknown exception."
-                    });
-                }
-                if (completion && *completion)
-                    (*completion)(std::move(completionResult));
-            };
+                completionResult.importSucceeded = imported;
+                completionResult.dragDrop.status = imported ? DragDropOperationStatus::Committed : DragDropOperationStatus::Rejected;
+            }
+            catch (const std::exception& exception)
+            {
+                completionResult.dragDrop.diagnostics.push_back({"dragdrop-background-import-failed",
+                                                                 std::string("The asset import request failed before completion: ") + exception.what()});
+            }
+            catch (...)
+            {
+                completionResult.dragDrop.diagnostics.push_back({"dragdrop-background-import-failed",
+                                                                 "The asset import request failed before completion with an unknown exception."});
+            }
+            if (completion && *completion)
+                (*completion)(std::move(completionResult));
+        };
         const bool scheduled = request.scheduleBackgroundTask(importAndComplete);
         if (!scheduled)
         {
@@ -4716,10 +4787,8 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropModelAssetIntoHie
             result.importSucceeded = false;
             result.dragDrop.status = DragDropOperationStatus::Rejected;
             result.dragDrop.diagnostics.clear();
-            result.dragDrop.diagnostics.push_back({
-                "dragdrop-background-task-rejected",
-                "The asset import request could not be scheduled because the editor background task system is not accepting required work."
-            });
+            result.dragDrop.diagnostics.push_back({"dragdrop-background-task-rejected",
+                                                   "The asset import request could not be scheduled because the editor background task system is not accepting required work."});
             if (completion && *completion)
                 (*completion)(result);
             progress.FinishForDragDropResult(result.dragDrop);
@@ -4735,8 +4804,8 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropModelAssetIntoHie
 
 EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropImportedAssetHandleIntoHierarchy(
     const EditorAssetDragPayload& payload,
-    NLS::Engine::SceneSystem::Scene& scene,
-    NLS::Core::Assets::AssetId sceneAssetId,
+    NLS::Engine::Scene& scene,
+    NLS::Core::AssetId sceneAssetId,
     PrefabInstanceRegistry* prefabInstanceRegistry,
     NLS::Engine::GameObject* parent,
     ImportProgressTracker* progressTracker) const
@@ -4751,32 +4820,25 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropImportedAssetHand
     if (!payloadAssetId.IsValid())
         return result;
 
-    const auto currentMeta = NLS::Core::Assets::AssetMeta::Load(
-        NLS::Core::Assets::GetAssetMetaPath((ProjectRoot() / std::filesystem::path(assetPath)).lexically_normal()));
-    if (currentMeta.has_value() &&
-        currentMeta->id.IsValid() &&
-        currentMeta->id != payloadAssetId)
+    const auto currentMeta = NLS::Core::AssetMeta::Load(
+        NLS::Core::GetAssetMetaPath((ProjectRoot() / std::filesystem::path(assetPath)).lexically_normal()));
+    if (currentMeta.has_value() && currentMeta->id.IsValid() && currentMeta->id != payloadAssetId)
     {
         result.handled = true;
         result.dragDrop.operation = DragDropOperationKind::InstantiatePrefab;
-        result.dragDrop.diagnostics.push_back({
-            "dragdrop-asset-identity-mismatch",
-            "The dragged asset handle no longer matches the asset identity for this path."
-        });
+        result.dragDrop.diagnostics.push_back({"dragdrop-asset-identity-mismatch",
+                                               "The dragged asset handle no longer matches the asset identity for this path."});
         return result;
     }
 
     auto prefabSubAssetKey = GetEditorAssetDragPayloadSubAssetKey(payload);
-    auto assetType = payload.generatedModelPrefab != 0u
-        ? NLS::Core::Assets::AssetType::ModelScene
-        : NLS::Core::Assets::InferAssetType(ProjectRoot() / assetPath);
+    auto assetType = payload.generatedModelPrefab != 0u ? NLS::Core::AssetType::ModelScene : NLS::Core::InferAssetType(ProjectRoot() / assetPath);
     prefabSubAssetKey = NormalizeGeneratedPrefabSubAssetKeyForAssetPath(
         assetPath,
         std::move(prefabSubAssetKey),
         assetType);
 
-    if (assetType != NLS::Core::Assets::AssetType::ModelScene &&
-        assetType != NLS::Core::Assets::AssetType::Prefab)
+    if (assetType != NLS::Core::AssetType::ModelScene && assetType != NLS::Core::AssetType::Prefab)
     {
         return result;
     }
@@ -4798,9 +4860,7 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropImportedAssetHand
         auto pendingResult = MakePendingImportedPrefabResult(
             fastLoad,
             payload.imported == 0u ? "dragdrop-asset-import-pending" : "dragdrop-asset-artifact-missing",
-            payload.imported == 0u
-                ? "The dragged asset is not imported yet; import must complete before it can be instantiated."
-                : "The dragged asset has no committed prefab artifact available for non-blocking instantiation.");
+            payload.imported == 0u ? "The dragged asset is not imported yet; import must complete before it can be instantiated." : "The dragged asset has no committed prefab artifact available for non-blocking instantiation.");
         if (fastLoad.rendererDependencyMissing)
             pendingResult.pendingImport = false;
         if (pendingResult.pendingImport)
@@ -4814,10 +4874,8 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropImportedAssetHand
     {
         result.handled = true;
         result.dragDrop.operation = DragDropOperationKind::InstantiatePrefab;
-        result.dragDrop.diagnostics.push_back({
-            "dragdrop-asset-identity-mismatch",
-            "The dragged asset handle no longer matches the committed artifact for this path."
-        });
+        result.dragDrop.diagnostics.push_back({"dragdrop-asset-identity-mismatch",
+                                               "The dragged asset handle no longer matches the committed artifact for this path."});
         return result;
     }
 
@@ -4841,22 +4899,18 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropImportedAssetHand
 EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::TryDropImportedAssetHandleFromHotCacheIntoHierarchy(
     const std::string& assetPath,
     const std::string& prefabSubAssetKey,
-    NLS::Core::Assets::AssetId assetId,
-    NLS::Core::Assets::AssetType assetType,
+    NLS::Core::AssetId assetId,
+    NLS::Core::AssetType assetType,
     const UnifiedPrefabLoadKey& hotCacheKey,
-    NLS::Engine::SceneSystem::Scene& scene,
-    NLS::Core::Assets::AssetId sceneAssetId,
+    NLS::Engine::Scene& scene,
+    NLS::Core::AssetId sceneAssetId,
     PrefabInstanceRegistry* prefabInstanceRegistry,
     NLS::Engine::GameObject* parent,
     ImportProgressTracker* progressTracker,
     const bool allowGraphOnlyPreview) const
 {
     EditorAssetDragDropBridgeResult result;
-    if (assetPath.empty() ||
-        prefabSubAssetKey.empty() ||
-        !assetId.IsValid() ||
-        (assetType != NLS::Core::Assets::AssetType::ModelScene &&
-            assetType != NLS::Core::Assets::AssetType::Prefab))
+    if (assetPath.empty() || prefabSubAssetKey.empty() || !assetId.IsValid() || (assetType != NLS::Core::AssetType::ModelScene && assetType != NLS::Core::AssetType::Prefab))
     {
         return result;
     }
@@ -4867,10 +4921,8 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::TryDropImportedAssetH
     {
         result.handled = true;
         result.dragDrop.operation = DragDropOperationKind::InstantiatePrefab;
-        result.dragDrop.diagnostics.push_back({
-            "dragdrop-hot-cache-key-not-renderer-ready",
-            "Graph-only prefab hot-cache keys are only valid for transient Scene View preview."
-        });
+        result.dragDrop.diagnostics.push_back({"dragdrop-hot-cache-key-not-renderer-ready",
+                                               "Graph-only prefab hot-cache keys are only valid for transient Scene View preview."});
         return result;
     }
 
@@ -4880,42 +4932,28 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::TryDropImportedAssetH
         prefabSubAssetKey,
         assetId,
         assetType);
-    if (source.sourceAssetPath.empty() ||
-        hotCacheKey.source.sourceAssetPath != source.sourceAssetPath ||
-        hotCacheKey.source.prefabSubAssetKey != source.prefabSubAssetKey ||
-        hotCacheKey.source.sourceAssetId != source.sourceAssetId ||
-        hotCacheKey.source.assetType != source.assetType)
+    if (source.sourceAssetPath.empty() || hotCacheKey.source.sourceAssetPath != source.sourceAssetPath || hotCacheKey.source.prefabSubAssetKey != source.prefabSubAssetKey || hotCacheKey.source.sourceAssetId != source.sourceAssetId || hotCacheKey.source.assetType != source.assetType)
     {
         result.handled = true;
         result.dragDrop.operation = DragDropOperationKind::InstantiatePrefab;
-        result.dragDrop.diagnostics.push_back({
-            "dragdrop-hot-cache-key-mismatch",
-            "The dragged asset handle no longer matches the prefab hot-cache key."
-        });
+        result.dragDrop.diagnostics.push_back({"dragdrop-hot-cache-key-mismatch",
+                                               "The dragged asset handle no longer matches the prefab hot-cache key."});
         return result;
     }
 
-    if (hotCacheKey.rendererArtifactReadinessRequired &&
-        !IsImportedPrefabHotCacheKeyCurrent(
-            assetPath,
-            prefabSubAssetKey,
-            assetId,
-            assetType,
-            hotCacheKey))
+    if (hotCacheKey.rendererArtifactReadinessRequired && !IsImportedPrefabHotCacheKeyCurrent(assetPath, prefabSubAssetKey, assetId, assetType, hotCacheKey))
     {
         result.handled = true;
         result.dragDrop.operation = DragDropOperationKind::InstantiatePrefab;
-        result.dragDrop.diagnostics.push_back({
-            "dragdrop-cached-artifact-stale",
-            "The cached prefab artifact is no longer current for this asset."
-        });
+        result.dragDrop.diagnostics.push_back({"dragdrop-cached-artifact-stale",
+                                               "The cached prefab artifact is no longer current for this asset."});
         return result;
     }
 
     const auto cached = TryGetImportedPrefabHotCache(hotCacheKey);
     if (!cached.has_value() || !cached->prefab)
         return MakePendingImportedPrefabResult(
-            UnifiedPrefabSharedLoadResult {},
+            UnifiedPrefabSharedLoadResult{},
             "dragdrop-prefab-hot-cache-pending",
             "The dragged prefab is still loading in the background.");
 
@@ -4923,10 +4961,8 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::TryDropImportedAssetH
     {
         result.handled = true;
         result.dragDrop.operation = DragDropOperationKind::InstantiatePrefab;
-        result.dragDrop.diagnostics.push_back({
-            "dragdrop-asset-identity-mismatch",
-            "The dragged asset handle no longer matches the cached prefab artifact."
-        });
+        result.dragDrop.diagnostics.push_back({"dragdrop-asset-identity-mismatch",
+                                               "The dragged asset handle no longer matches the cached prefab artifact."});
         return result;
     }
 
@@ -4945,8 +4981,8 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::TryDropImportedAssetH
 
 EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropImportedAssetHandleIntoHierarchyBlocking(
     const EditorAssetDragPayload& payload,
-    NLS::Engine::SceneSystem::Scene& scene,
-    NLS::Core::Assets::AssetId sceneAssetId,
+    NLS::Engine::Scene& scene,
+    NLS::Core::AssetId sceneAssetId,
     PrefabInstanceRegistry* prefabInstanceRegistry,
     NLS::Engine::GameObject* parent,
     ImportProgressTracker* progressTracker) const
@@ -4958,9 +4994,7 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropImportedAssetHand
     auto reimportAsset = [&]() -> std::optional<EditorAssetDragDropBridgeResult>
     {
         AssetImporterFacade importer(MakeProjectEditorAssetRoots(ProjectRoot()));
-        const bool imported = progressTracker
-            ? importer.SaveAndReimport(assetPath, *progressTracker)
-            : importer.SaveAndReimport(assetPath);
+        const bool imported = progressTracker ? importer.SaveAndReimport(assetPath, *progressTracker) : importer.SaveAndReimport(assetPath);
         if (!imported)
         {
             EditorAssetDragDropBridgeResult result;
@@ -4971,10 +5005,8 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropImportedAssetHand
             result.dragDrop.status = DragDropOperationStatus::Rejected;
             for (const auto& diagnostic : importer.GetDiagnostics())
             {
-                result.dragDrop.diagnostics.push_back({
-                    diagnostic.code,
-                    diagnostic.message
-                });
+                result.dragDrop.diagnostics.push_back({diagnostic.code,
+                                                       diagnostic.message});
             }
             return result;
         }
@@ -4988,11 +5020,7 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropImportedAssetHand
         prefabInstanceRegistry,
         parent,
         progressTracker);
-    const auto shouldReimportAfterInitialDrop =
-        !result.dragDrop.diagnostics.empty() &&
-        (result.dragDrop.diagnostics.front().code == "dragdrop-renderer-dependency-missing" ||
-         result.dragDrop.diagnostics.front().code == "dragdrop-asset-artifact-missing" ||
-         result.dragDrop.diagnostics.front().code == "dragdrop-asset-import-pending");
+    const auto shouldReimportAfterInitialDrop = !result.dragDrop.diagnostics.empty() && (result.dragDrop.diagnostics.front().code == "dragdrop-renderer-dependency-missing" || result.dragDrop.diagnostics.front().code == "dragdrop-asset-artifact-missing" || result.dragDrop.diagnostics.front().code == "dragdrop-asset-import-pending");
     if (shouldReimportAfterInitialDrop)
     {
         if (auto failure = reimportAsset(); failure.has_value())
@@ -5011,16 +5039,16 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropImportedAssetHand
 
 EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropImportedPrefabArtifactIntoHierarchy(
     const EditorAssetDragPayload& payload,
-    NLS::Engine::Assets::PrefabArtifact& prefab,
-    NLS::Engine::SceneSystem::Scene& scene,
-    NLS::Core::Assets::AssetId sceneAssetId,
+    NLS::Engine::PrefabArtifact& prefab,
+    NLS::Engine::Scene& scene,
+    NLS::Core::AssetId sceneAssetId,
     PrefabInstanceRegistry* prefabInstanceRegistry,
     NLS::Engine::GameObject* parent,
     ImportProgressTracker* progressTracker) const
 {
     return DropImportedPrefabArtifactIntoHierarchy(
         payload,
-        static_cast<const NLS::Engine::Assets::PrefabArtifact&>(prefab),
+        static_cast<const NLS::Engine::PrefabArtifact&>(prefab),
         scene,
         sceneAssetId,
         prefabInstanceRegistry,
@@ -5030,9 +5058,9 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropImportedPrefabArt
 
 EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropImportedPrefabArtifactIntoHierarchy(
     const EditorAssetDragPayload& payload,
-    const NLS::Engine::Assets::PrefabArtifact& prefab,
-    NLS::Engine::SceneSystem::Scene& scene,
-    NLS::Core::Assets::AssetId sceneAssetId,
+    const NLS::Engine::PrefabArtifact& prefab,
+    NLS::Engine::Scene& scene,
+    NLS::Core::AssetId sceneAssetId,
     PrefabInstanceRegistry* prefabInstanceRegistry,
     NLS::Engine::GameObject* parent,
     ImportProgressTracker* progressTracker) const
@@ -5051,24 +5079,19 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropImportedPrefabArt
     {
         result.handled = true;
         result.dragDrop.operation = DragDropOperationKind::InstantiatePrefab;
-        result.dragDrop.diagnostics.push_back({
-            "dragdrop-asset-identity-mismatch",
-            "The dragged asset handle no longer matches the cached prefab artifact."
-        });
+        result.dragDrop.diagnostics.push_back({"dragdrop-asset-identity-mismatch",
+                                               "The dragged asset handle no longer matches the cached prefab artifact."});
         return result;
     }
 
     auto prefabSubAssetKey = GetEditorAssetDragPayloadSubAssetKey(payload);
-    const auto assetType = prefab.generatedModelPrefab
-        ? NLS::Core::Assets::AssetType::ModelScene
-        : NLS::Core::Assets::InferAssetType(ProjectRoot() / assetPath);
+    const auto assetType = prefab.generatedModelPrefab ? NLS::Core::AssetType::ModelScene : NLS::Core::InferAssetType(ProjectRoot() / assetPath);
     prefabSubAssetKey = NormalizeGeneratedPrefabSubAssetKeyForAssetPath(
         assetPath,
         std::move(prefabSubAssetKey),
         assetType);
 
-    if (assetType != NLS::Core::Assets::AssetType::ModelScene &&
-        assetType != NLS::Core::Assets::AssetType::Prefab)
+    if (assetType != NLS::Core::AssetType::ModelScene && assetType != NLS::Core::AssetType::Prefab)
     {
         return result;
     }
@@ -5083,10 +5106,8 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropImportedPrefabArt
     {
         result.handled = true;
         result.dragDrop.operation = DragDropOperationKind::InstantiatePrefab;
-        result.dragDrop.diagnostics.push_back({
-            "dragdrop-cached-artifact-stale",
-            "The cached prefab artifact is no longer current for this asset."
-        });
+        result.dragDrop.diagnostics.push_back({"dragdrop-cached-artifact-stale",
+                                               "The cached prefab artifact is no longer current for this asset."});
         return result;
     }
 
@@ -5107,7 +5128,7 @@ EditorAssetDragDropBridgeResult EditorAssetDragDropBridge::DropImportedPrefabArt
     return dropResult;
 }
 
-std::optional<NLS::Engine::Assets::PrefabArtifact> EditorAssetDragDropBridge::TryLoadImportedPrefabArtifact(
+std::optional<NLS::Engine::PrefabArtifact> EditorAssetDragDropBridge::TryLoadImportedPrefabArtifact(
     const std::string& assetPath,
     const std::string& prefabSubAssetKey) const
 {
@@ -5118,7 +5139,7 @@ std::optional<NLS::Engine::Assets::PrefabArtifact> EditorAssetDragDropBridge::Tr
     return *prefab;
 }
 
-std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact> EditorAssetDragDropBridge::TryLoadImportedPrefabArtifactShared(
+std::shared_ptr<const NLS::Engine::PrefabArtifact> EditorAssetDragDropBridge::TryLoadImportedPrefabArtifactShared(
     const std::string& assetPath,
     const std::string& prefabSubAssetKey) const
 {
@@ -5126,16 +5147,15 @@ std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact> EditorAssetDragDropBr
     if (normalizedAssetPath.empty() || prefabSubAssetKey.empty())
         return {};
 
-    const auto assetType = NLS::Core::Assets::InferAssetType(ProjectRoot() / normalizedAssetPath);
-    if (assetType != NLS::Core::Assets::AssetType::ModelScene &&
-        assetType != NLS::Core::Assets::AssetType::Prefab)
+    const auto assetType = NLS::Core::InferAssetType(ProjectRoot() / normalizedAssetPath);
+    if (assetType != NLS::Core::AssetType::ModelScene && assetType != NLS::Core::AssetType::Prefab)
     {
         return {};
     }
 
-    const auto meta = NLS::Core::Assets::AssetMeta::Load(
-        NLS::Core::Assets::GetAssetMetaPath((ProjectRoot() / normalizedAssetPath).lexically_normal()));
-    const auto assetId = meta.has_value() ? meta->id : NLS::Core::Assets::AssetId {};
+    const auto meta = NLS::Core::AssetMeta::Load(
+        NLS::Core::GetAssetMetaPath((ProjectRoot() / normalizedAssetPath).lexically_normal()));
+    const auto assetId = meta.has_value() ? meta->id : NLS::Core::AssetId{};
     auto fastLoad = LoadUnifiedPrefabShared(MakeUnifiedPrefabLoadRequestForAsset(
         ProjectRoot(),
         normalizedAssetPath,
@@ -5150,4 +5170,9 @@ std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact> EditorAssetDragDropBr
 
     return fastLoad.prefab;
 }
+
+void NLS::Editor::WarmSessionPrefabArtifactDatabase(const std::filesystem::path& projectRoot)
+{
+    WarmSessionPrefabArtifactDatabaseImpl(projectRoot);
 }
+} // namespace NLS::Editor

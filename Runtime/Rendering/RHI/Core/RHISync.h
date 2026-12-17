@@ -2,7 +2,7 @@
 
 #include "Rendering/RHI/Core/RHIEnums.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     enum class RHICompletionStatusCode : uint8_t
     {

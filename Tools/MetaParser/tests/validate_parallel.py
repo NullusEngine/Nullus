@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import time
 import unittest
@@ -53,7 +54,7 @@ STRUCT(Item{index:02})
 ''')
         self.config.update(
             RootDir=str(self.root), SourceDir=str(source), OutputDir=str(self.output),
-            TargetName="Fixture", ModuleName="Fixture", Headers=self.headers,
+            TargetName="Fixture", ModuleName="Fixture", Headers=self.headers, RuntimeCatalog="",
         )
         self.config["IncludeDirs"] = [str(source)] + self.config["IncludeDirs"]
         self.environment = dict(os.environ)
@@ -98,6 +99,169 @@ class ParallelParserTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result, elapsed
 
+    def test_tag_metadata_on_types_fields_enums_and_functions(self):
+        root = self.fixture.root / "TagMetadata"
+        header = root / "Fixture.h"
+        output = root / "Gen"
+        write_text(header, '''#pragma once
+#define CLASS(name, ...) class __attribute__((annotate("Reflection, " #__VA_ARGS__))) name
+#define STRUCT(name, ...) struct __attribute__((annotate("Reflection, " #__VA_ARGS__))) name
+#define ENUM(name, ...) enum class __attribute__((annotate("Reflection, " #__VA_ARGS__))) name
+#define PROPERTY(...) __attribute__((annotate("Property, " #__VA_ARGS__)))
+#define FUNCTION(...) __attribute__((annotate("Function, " #__VA_ARGS__)))
+#define GENERATED_BODY()
+namespace NLS::meta {
+class MetaProperty {};
+CLASS(Tag) : public MetaProperty {
+public: Tag(const char*); Tag(const char*, const char*);
+};
+}
+namespace NLS::Fixture {
+ENUM(Options, Tag("SerializeAsNumber")) : unsigned { A = 1, B = A << 1 };
+STRUCT(Widget, Tag("DisallowMultipleComponent")) {
+    GENERATED_BODY()
+    static constexpr int DefaultValue = 2;
+    PROPERTY(Tag("ReadOnly", "Advanced")) int value = DefaultValue;
+    FUNCTION(Tag("AssetTypeDescriptor")) static int Describe(int input = DefaultValue) { return input; }
+};
+}
+''')
+        config = {
+            "RootDir": str(root), "SourceDir": str(root), "Headers": [str(header)],
+            "OutputDir": str(output), "IncludeDirs": [str(root)], "UseCache": False,
+        }
+        result, _ = self.fixture.run(name="tag-metadata", extra=config)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        generated = (output / "Fixture.generated.cpp").read_text(encoding="utf-8")
+        self.assertIn("NLS::Fixture::Options::B", generated)
+        self.assertIn("static_cast<int (*)(int)>(&NLS::Fixture::Widget::Describe)", generated)
+        self.assertNotIn('"DefaultValue"', generated)
+        for arguments in ('"SerializeAsNumber"', '"DisallowMultipleComponent"',
+                          '"ReadOnly", "Advanced"', '"AssetTypeDescriptor"'):
+            self.assertIn(f'MetaPropertyInitializer<NLS::meta::Tag>({arguments})', generated)
+
+    def test_inherited_static_function_metadata(self):
+        root = self.fixture.root / "FunctionMetadata"
+        header = root / "Fixture.h"
+        output = root / "Gen"
+        write_text(header, '''#pragma once
+#define CLASS(name, ...) class __attribute__((annotate("Reflection, " #__VA_ARGS__))) name
+#define STRUCT(name, ...) struct __attribute__((annotate("Reflection, " #__VA_ARGS__))) name
+#define FUNCTION(...) __attribute__((annotate("Function, " #__VA_ARGS__)))
+#define GENERATED_BODY()
+namespace NLS::meta {
+class MetaProperty {};
+CLASS(FunctionMarker) : public MetaProperty {
+public: explicit FunctionMarker(const char*) {}
+};
+}
+namespace NLS::Fixture {
+template<int Value> class Base {
+    FUNCTION() static int PrivateHelper() { return 0; }
+public:
+    FUNCTION(Inherit, ::NLS::meta::FunctionMarker("base")) static int Describe() { return Value; }
+    FUNCTION(Inherit, ::NLS::meta::FunctionMarker("int")) static int Overloaded(int value) { return value; }
+    FUNCTION(Inherit, ::NLS::meta::FunctionMarker("float")) static float Overloaded(float value) { return value; }
+    FUNCTION(::NLS::meta::FunctionMarker("local")) static int LocalOnly() { return Value; }
+    static int Unmarked() { return Value; }
+};
+STRUCT(Derived) : Base<7> { GENERATED_BODY() };
+STRUCT(Indirect) : Derived { GENERATED_BODY() };
+STRUCT(Override) : Base<7> {
+    GENERATED_BODY()
+    FUNCTION(::NLS::meta::FunctionMarker("override")) static int Describe() { return 8; }
+};
+STRUCT(Hidden) : Base<7> { GENERATED_BODY() static int Describe() { return 9; } };
+}
+''')
+        config = {
+            "RootDir": str(root), "SourceDir": str(root), "Headers": [str(header)],
+            "OutputDir": str(output), "IncludeDirs": [str(root)], "UseCache": False,
+        }
+        result, _ = self.fixture.run(name="function-metadata", extra=config)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        generated = (output / "Fixture.generated.cpp").read_text(encoding="utf-8")
+
+        def registration(name):
+            match = re.search(rf"void RegisterType_NLS__Fixture__{name}\(.*?\n\}}\n", generated, re.S)
+            self.assertIsNotNone(match, name)
+            return match.group(0)
+
+        for name in ("Derived", "Indirect"):
+            block = registration(name)
+            self.assertIn(f'&NLS::Fixture::{name}::Describe', block)
+            self.assertIn('MetaPropertyInitializer<NLS::meta::FunctionMarker>("base")', block)
+            self.assertIn(f'static_cast<int (*)(int)>(&NLS::Fixture::{name}::Overloaded)', block)
+            self.assertIn(f'static_cast<float (*)(float)>(&NLS::Fixture::{name}::Overloaded)', block)
+            self.assertNotIn('"Unmarked"', block)
+            self.assertNotIn('"LocalOnly"', block)
+        self.assertIn('MetaPropertyInitializer<NLS::meta::FunctionMarker>("override")', registration("Override"))
+        self.assertNotIn('"Describe"', registration("Hidden"))
+
+        cached_config = dict(config, UseCache=True, CacheDirectory=str(root / "Cache"))
+        first, _ = self.fixture.run(name="function-metadata-cache-first", extra=cached_config)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        second, _ = self.fixture.run(name="function-metadata-cache-second", extra=cached_config)
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertIn("CacheHits=1", second.stdout)
+        self.assertEqual(generated, (output / "Fixture.generated.cpp").read_text(encoding="utf-8"))
+
+    def test_unknown_function_metadata_is_rejected(self):
+        root = self.fixture.root / "InvalidFunctionMetadata"
+        header = root / "Fixture.h"
+        write_text(header, '''#pragma once
+#define STRUCT(name, ...) struct __attribute__((annotate("Reflection, " #__VA_ARGS__))) name
+#define FUNCTION(...) __attribute__((annotate("Function, " #__VA_ARGS__)))
+#define GENERATED_BODY()
+namespace NLS::Fixture {
+STRUCT(Sample) { GENERATED_BODY() FUNCTION(MissingMarker) static int Describe() { return 1; } };
+}
+''')
+        result, _ = self.fixture.run(name="invalid-function-metadata", extra={
+            "RootDir": str(root), "SourceDir": str(root), "Headers": [str(header)],
+            "OutputDir": str(root / "Gen"), "IncludeDirs": [str(root)], "UseCache": False,
+        })
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unsupported FUNCTION argument `MissingMarker`", result.stdout + result.stderr)
+
+    def test_inherit_flag_requires_static_function(self):
+        root = self.fixture.root / "InvalidInheritedFunction"
+        header = root / "Fixture.h"
+        write_text(header, '''#pragma once
+#define STRUCT(name, ...) struct __attribute__((annotate("Reflection, " #__VA_ARGS__))) name
+#define FUNCTION(...) __attribute__((annotate("Function, " #__VA_ARGS__)))
+#define GENERATED_BODY()
+namespace NLS::Fixture {
+STRUCT(Sample) { GENERATED_BODY() FUNCTION(Inherit) int Describe() const { return 1; } };
+}
+''')
+        result, _ = self.fixture.run(name="invalid-inherited-function", extra={
+            "RootDir": str(root), "SourceDir": str(root), "Headers": [str(header)],
+            "OutputDir": str(root / "Gen"), "IncludeDirs": [str(root)], "UseCache": False,
+        })
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FUNCTION(Inherit) requires a static function", result.stdout + result.stderr)
+
+    def test_ambiguous_inherited_static_function_is_rejected(self):
+        root = self.fixture.root / "AmbiguousInheritedFunction"
+        header = root / "Fixture.h"
+        write_text(header, '''#pragma once
+#define STRUCT(name, ...) struct __attribute__((annotate("Reflection, " #__VA_ARGS__))) name
+#define FUNCTION(...) __attribute__((annotate("Function, " #__VA_ARGS__)))
+#define GENERATED_BODY()
+namespace NLS::Fixture {
+struct Left { FUNCTION(Inherit) static int Describe() { return 1; } };
+struct Right { FUNCTION(Inherit) static int Describe() { return 2; } };
+STRUCT(Sample) : Left, Right { GENERATED_BODY() };
+}
+''')
+        result, _ = self.fixture.run(name="ambiguous-inherited-function", extra={
+            "RootDir": str(root), "SourceDir": str(root), "Headers": [str(header)],
+            "OutputDir": str(root / "Gen"), "IncludeDirs": [str(root)], "UseCache": False,
+        })
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Inherited reflected static function 'NLS::Fixture::Sample::Describe' is ambiguous", result.stdout + result.stderr)
+
     def test_executor_output_equivalence_and_catalog_reuse(self):
         snapshots = []
         for mode, jobs in (("serial", 1), ("threads", 4), ("processes", 4)):
@@ -137,9 +301,20 @@ class ParallelParserTests(unittest.TestCase):
 
     def test_environment_overrides_and_dotnet_host(self):
         dotnet = Path(self.fixture.environment["DOTNET_ROOT"]) / ("dotnet.exe" if os.name == "nt" else "dotnet")
+        if os.name == "nt":
+            command = [
+                "powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", str(self.fixture.repo / "Tools" / "RunRepositoryDotnet.ps1"), str(dotnet),
+                str(self.fixture.parser.with_suffix(".dll")),
+            ]
+        else:
+            command = [
+                str(self.fixture.repo / "Tools" / "RunRepositoryDotnet.sh"), str(dotnet),
+                str(self.fixture.parser.with_suffix(".dll")),
+            ]
         result, _ = self.fixture.run("invalid", -1, name="dotnet-host", environment={
             "NLS_META_PARSER_MODE": "processes", "NLS_META_PARSER_JOBS": "2",
-        }, command=[str(dotnet), str(self.fixture.parser.with_suffix(".dll"))])
+        }, command=command)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Mode=processes, Jobs=2", result.stdout)
 
@@ -165,6 +340,65 @@ class ParallelParserTests(unittest.TestCase):
                       for path in (fixture.root / f"Gen{index}").rglob("*") if path.is_file()}
                      for index in range(2)]
         self.assertEqual(snapshots[0], snapshots[1])
+
+    def test_object_bridge_through_non_reflected_template_bases(self):
+        fixture = ParserFixture(self.fixture.parser, self.fixture.base_config,
+                                self.fixture.root / "object-template" / str(time.monotonic_ns()), count=0)
+        header = fixture.root / "Runtime/Fixture/ObjectTemplate.h"
+        write_text(header, '''#pragma once
+#include "Object/Object.h"
+#include "Reflection/Macros.h"
+namespace NLS::Fixture {
+class ObjectRoot : public NLS::Object {};
+template<int N> class ObjectWrapper : public ObjectRoot {};
+STRUCT(AssetViaTemplate) : public ObjectWrapper<1> {
+    GENERATED_BODY()
+};
+STRUCT(ReflectedBase) : public NLS::Object {
+    GENERATED_BODY()
+    PROPERTY() int inheritedValue = 1;
+};
+template<class T> class DependentWrapper : public T {};
+STRUCT(AssetViaDependentTemplate) : public DependentWrapper<NLS::Object> {
+    GENERATED_BODY()
+};
+STRUCT(AssetViaReflectedTemplate) : public DependentWrapper<ReflectedBase> {
+    GENERATED_BODY()
+    PROPERTY() int ownValue = 2;
+};
+template<class T> class NestedWrapper : public DependentWrapper<T> {};
+STRUCT(AssetViaNestedTemplate) : public NestedWrapper<NLS::Object> {
+    GENERATED_BODY()
+};
+class ValueRoot {};
+STRUCT(ValueViaDependentTemplate) : public DependentWrapper<ValueRoot> {
+    GENERATED_BODY()
+};
+template<class T> class IgnoreObjectArgument : public DependentWrapper<ValueRoot> {};
+STRUCT(ValueDespiteObjectArgument) : public IgnoreObjectArgument<NLS::Object> {
+    GENERATED_BODY()
+};
+template<int N> class ValueWrapper {};
+STRUCT(ValueViaTemplate) : public ValueWrapper<1> {
+    GENERATED_BODY()
+};
+}
+''')
+        fixture.config["Headers"] = [str(header)]
+        result, _ = fixture.run("serial", 1, "object-template")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        generated = (fixture.output / "ObjectTemplate.generated.h").read_text(encoding="utf-8")
+        self.assertIn('GetObjectTypeName(void) const override { return "NLS::Fixture::AssetViaTemplate"; }', generated)
+        self.assertIn('GetObjectTypeName(void) const override { return "NLS::Fixture::AssetViaDependentTemplate"; }', generated)
+        self.assertIn('GetObjectTypeName(void) const override { return "NLS::Fixture::AssetViaNestedTemplate"; }', generated)
+        self.assertNotIn('GetObjectTypeName(void) const override { return "NLS::Fixture::ValueViaDependentTemplate"; }', generated)
+        self.assertNotIn('GetObjectTypeName(void) const override { return "NLS::Fixture::ValueDespiteObjectArgument"; }', generated)
+        self.assertNotIn('GetObjectTypeName(void) const override { return "NLS::Fixture::ValueViaTemplate"; }', generated)
+        source = (fixture.output / "ObjectTemplate.generated.cpp").read_text(encoding="utf-8")
+        start = source.index("void RegisterType_NLS__Fixture__AssetViaReflectedTemplate(")
+        end = source.find("\nvoid RegisterType_", start + 1)
+        registration = source[start:end if end >= 0 else None]
+        self.assertIn('db.ResolveRegisteredType(moduleKey, "NLS::Fixture::ReflectedBase", reportMissingType)', registration)
 
     def test_parse_failure_preserves_existing_outputs(self):
         self.success(name="before-failure")

@@ -1,10 +1,11 @@
 #include "Rendering/Core/RendererStats.h"
 #include "Rendering/Context/FrameSubmissionTelemetry.h"
 #include "Rendering/Data/DrawCallOptimizationStats.h"
+#include "Profiling/Profiler.h"
 
 #include <algorithm>
 
-namespace NLS::Render::Core
+namespace NLS::Render
 {
 namespace
 {
@@ -27,7 +28,7 @@ namespace
     }
 
     template<typename TTelemetry>
-    void ApplyThreadedFrameTelemetryFields(const TTelemetry& telemetry, Data::FrameInfo& frameInfo)
+    void ApplyThreadedFrameTelemetryFields(const TTelemetry& telemetry, FrameInfo& frameInfo)
     {
         frameInfo.inFlightFrameCount = telemetry.inFlightFrameCount;
         frameInfo.blockedFrameCount = ResolveBlockedFrameCount(telemetry);
@@ -82,8 +83,8 @@ void RendererStats::BeginFrame()
     m_frameInfo.reservedSlotWaitTimeoutCount = 0u;
     m_frameInfo.reservedSlotWaitTotalNs = 0u;
     m_frameInfo.reservedSlotWaitMaxNs = 0u;
-    m_frameInfo.publishState = Data::FramePublishState::Direct;
-    m_frameInfo.retirementState = Data::FrameRetirementState::Direct;
+    m_frameInfo.publishState = FramePublishState::Direct;
+    m_frameInfo.retirementState = FrameRetirementState::Direct;
     m_frameInfo.descriptorMainlineActive = false;
     m_frameInfo.pipelineMainlineActive = false;
     m_frameInfo.transientLifetimeMainlineActive = false;
@@ -156,11 +157,28 @@ void RendererStats::BeginFrame()
 
 void RendererStats::EndFrame()
 {
-    std::lock_guard lock(m_statsMutex);
-    m_isFrameInfoValid = true;
+    uint64_t batches = 0u;
+    uint64_t instances = 0u;
+    uint64_t triangles = 0u;
+    uint64_t vertices = 0u;
+    {
+        std::lock_guard lock(m_statsMutex);
+        m_isFrameInfoValid = true;
+        batches = m_frameInfo.batchCount;
+        instances = m_frameInfo.instanceCount;
+        triangles = m_frameInfo.polyCount;
+        vertices = m_frameInfo.vertexCount;
+    }
+    // Feed the shared profiler facade so the editor panel (and any future counter
+    // destination) sees the same per-frame rendering totals. No-ops when profiling is
+    // disabled.
+    Base::Profiler::SubmitCounter("Batches Count", "Render", static_cast<double>(batches));
+    Base::Profiler::SubmitCounter("Instances Count", "Render", static_cast<double>(instances));
+    Base::Profiler::SubmitCounter("Triangles Count", "Render", static_cast<double>(triangles));
+    Base::Profiler::SubmitCounter("Vertices Count", "Render", static_cast<double>(vertices));
 }
 
-void RendererStats::RecordSubmittedDraw(const Entities::Drawable& drawable, const uint32_t instanceCount)
+void RendererStats::RecordSubmittedDraw(const Drawable& drawable, const uint32_t instanceCount)
 {
     std::lock_guard lock(m_statsMutex);
     if (drawable.mesh == nullptr || drawable.material == nullptr || instanceCount == 0u)
@@ -234,7 +252,7 @@ void RendererStats::RecordRenderSnapshotBufferCreation(const uint64_t count)
 }
 
 void RendererStats::RecordDrawCallOptimizationStats(
-    const NLS::Render::Data::DrawCallOptimizationStats& stats)
+    const NLS::Render::DrawCallOptimizationStats& stats)
 {
     std::lock_guard lock(m_statsMutex);
     m_frameInfo.rawVisibleObjectCount = stats.rawVisibleObjectCount;
@@ -281,39 +299,39 @@ void RendererStats::RecordObjectDataRevisionReuse(const bool hit)
 }
 
 void RendererStats::RecordObjectDataRevisionFallback(
-    const NLS::Render::Data::ObjectDataRevisionFallbackReason reason)
+    const NLS::Render::ObjectDataRevisionFallbackReason reason)
 {
     std::lock_guard lock(m_statsMutex);
-    auto record = [reason](NLS::Render::Data::FrameInfo& frameInfo)
+    auto record = [reason](NLS::Render::FrameInfo& frameInfo)
     {
         switch (reason)
         {
-        case NLS::Render::Data::ObjectDataRevisionFallbackReason::Descriptor:
+        case NLS::Render::ObjectDataRevisionFallbackReason::Descriptor:
             ++frameInfo.objectDataRevisionDescriptorFallbackCount;
             break;
-        case NLS::Render::Data::ObjectDataRevisionFallbackReason::MetadataUnavailable:
+        case NLS::Render::ObjectDataRevisionFallbackReason::MetadataUnavailable:
             ++frameInfo.objectDataRevisionMetadataUnavailableCount;
             break;
-        case NLS::Render::Data::ObjectDataRevisionFallbackReason::MetadataUninitialized:
+        case NLS::Render::ObjectDataRevisionFallbackReason::MetadataUninitialized:
             ++frameInfo.objectDataRevisionMetadataUninitializedCount;
             break;
-        case NLS::Render::Data::ObjectDataRevisionFallbackReason::MetadataInvalid:
+        case NLS::Render::ObjectDataRevisionFallbackReason::MetadataInvalid:
             ++frameInfo.objectDataRevisionMetadataMismatchCount;
             ++frameInfo.objectDataRevisionMetadataInvalidCount;
             break;
-        case NLS::Render::Data::ObjectDataRevisionFallbackReason::StableIdentityMismatch:
+        case NLS::Render::ObjectDataRevisionFallbackReason::StableIdentityMismatch:
             ++frameInfo.objectDataRevisionMetadataMismatchCount;
             ++frameInfo.objectDataRevisionStableIdentityMismatchCount;
             break;
-        case NLS::Render::Data::ObjectDataRevisionFallbackReason::TransformMismatch:
+        case NLS::Render::ObjectDataRevisionFallbackReason::TransformMismatch:
             ++frameInfo.objectDataRevisionMetadataMismatchCount;
             ++frameInfo.objectDataRevisionTransformMismatchCount;
             break;
-        case NLS::Render::Data::ObjectDataRevisionFallbackReason::ObjectIndexMismatch:
+        case NLS::Render::ObjectDataRevisionFallbackReason::ObjectIndexMismatch:
             ++frameInfo.objectDataRevisionMetadataMismatchCount;
             ++frameInfo.objectDataRevisionObjectIndexMismatchCount;
             break;
-        case NLS::Render::Data::ObjectDataRevisionFallbackReason::ObjectCountMismatch:
+        case NLS::Render::ObjectDataRevisionFallbackReason::ObjectCountMismatch:
             ++frameInfo.objectDataRevisionMetadataMismatchCount;
             ++frameInfo.objectDataRevisionObjectCountMismatchCount;
             break;
@@ -353,10 +371,10 @@ void RendererStats::RecordDrawCommandMove(const uint64_t count)
 
 
 void RendererStats::RecordLargeSceneTelemetry(
-    const NLS::Render::Data::LargeSceneTelemetry& telemetry)
+    const NLS::Render::LargeSceneTelemetry& telemetry)
 {
     std::lock_guard lock(m_statsMutex);
-    const auto accumulate = [&telemetry](NLS::Render::Data::LargeSceneTelemetry& target)
+    const auto accumulate = [&telemetry](NLS::Render::LargeSceneTelemetry& target)
     {
         target.registeredPrimitiveCount += telemetry.registeredPrimitiveCount;
         target.staticPrimitiveCount += telemetry.staticPrimitiveCount;
@@ -369,6 +387,7 @@ void RendererStats::RecordLargeSceneTelemetry(
         AccumulateArray(target.culledByReason, telemetry.culledByReason);
         AccumulateArray(target.lodSelectionCount, telemetry.lodSelectionCount);
         target.activeHLODClusterCount += telemetry.activeHLODClusterCount;
+        target.lodCrossFadeDrawCount += telemetry.lodCrossFadeDrawCount;
         target.occlusionTestCount += telemetry.occlusionTestCount;
         target.occlusionCulledCount += telemetry.occlusionCulledCount;
         target.streamingRequestCount += telemetry.streamingRequestCount;
@@ -425,7 +444,7 @@ void RendererStats::RecordLargeSceneTelemetry(
 }
 
 void RendererStats::RecordPickingDiagnostics(
-    const NLS::Render::Data::PickingDiagnostics& diagnostics)
+    const NLS::Render::PickingDiagnostics& diagnostics)
 {
     std::lock_guard lock(m_statsMutex);
     auto& target = m_frameInfo.picking;
@@ -439,7 +458,43 @@ void RendererStats::RecordPickingDiagnostics(
     target.visiblePickableDrawCount += diagnostics.visiblePickableDrawCount;
 }
 
-void RendererStats::SetThreadedFrameTelemetry(const NLS::Render::Context::ThreadedFrameTelemetry& telemetry)
+void RendererStats::RecordTransientPoolTelemetry(
+    const NLS::Render::FrameInfo::TransientPoolTelemetry& telemetry)
+{
+    std::lock_guard lock(m_statsMutex);
+    auto& target = m_frameInfo.transientPool;
+    // Counters are cumulative in the pool, so replace rather than accumulate.
+    target.availableTextureCount = telemetry.availableTextureCount;
+    target.pendingRetirementTextureCount = telemetry.pendingRetirementTextureCount;
+    target.availableBufferCount = telemetry.availableBufferCount;
+    target.pendingRetirementBufferCount = telemetry.pendingRetirementBufferCount;
+    target.quarantinedCount = telemetry.quarantinedCount;
+    target.cachedTextureBytes = telemetry.cachedTextureBytes;
+    target.cachedBufferBytes = telemetry.cachedBufferBytes;
+    target.createdTextureCount = telemetry.createdTextureCount;
+    target.createdBufferCount = telemetry.createdBufferCount;
+    target.reuseTextureCount = telemetry.reuseTextureCount;
+    target.reuseBufferCount = telemetry.reuseBufferCount;
+    target.retiredTextureCount = telemetry.retiredTextureCount;
+    target.retiredBufferCount = telemetry.retiredBufferCount;
+    target.quarantined = telemetry.quarantined;
+    target.quarantineDiagnostic = telemetry.quarantineDiagnostic;
+}
+
+void RendererStats::RecordRdgSelectionTelemetry(
+    const NLS::Render::FrameInfo::RdgSelectionTelemetry& telemetry)
+{
+    std::lock_guard lock(m_statsMutex);
+    auto& target = m_frameInfo.rdgSelection;
+    // Same convention as the pool: cumulative counters are replaced, not summed.
+    target.authoritative = telemetry.authoritative;
+    target.rejectedSelectionCount = telemetry.rejectedSelectionCount;
+    target.lastRejectionReason = telemetry.lastRejectionReason;
+    target.submittedPassCount = telemetry.submittedPassCount;
+    target.rdgSelectedPassCount = telemetry.rdgSelectedPassCount;
+}
+
+void RendererStats::SetThreadedFrameTelemetry(const NLS::Render::ThreadedFrameTelemetry& telemetry)
 {
     std::lock_guard lock(m_statsMutex);
     ApplyThreadedFrameTelemetry(telemetry, m_frameInfo);
@@ -457,20 +512,20 @@ bool RendererStats::ReuseLastThreadedFrameTelemetry()
 }
 
 void RendererStats::ApplyThreadedFrameTelemetry(
-    const NLS::Render::Context::ThreadedFrameTelemetry& telemetry,
-    Data::FrameInfo& frameInfo)
+    const NLS::Render::ThreadedFrameTelemetry& telemetry,
+    FrameInfo& frameInfo)
 {
     ApplyThreadedFrameTelemetryFields(telemetry, frameInfo);
 }
 
-Data::FrameInfo RendererStats::GetFrameInfo() const
+FrameInfo RendererStats::GetFrameInfo() const
 {
     std::lock_guard lock(m_statsMutex);
     NLS_ASSERT(m_isFrameInfoValid, "Invalid FrameInfo data! Make sure to retrieve frame info after the frame got fully rendered");
     return m_frameInfo;
 }
 
-Data::FrameInfo RendererStats::GetCumulativeFrameInfo() const
+FrameInfo RendererStats::GetCumulativeFrameInfo() const
 {
     std::lock_guard lock(m_statsMutex);
     return m_cumulativeFrameInfo;

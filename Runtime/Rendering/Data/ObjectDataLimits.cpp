@@ -1,6 +1,6 @@
 #include "Rendering/Data/ObjectDataLimits.h"
 
-namespace NLS::Render::Data
+namespace NLS::Render
 {
 #if defined(NLS_ENABLE_TEST_HOOKS)
     namespace

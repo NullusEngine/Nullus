@@ -4,7 +4,7 @@
 
 #include "Rendering/RenderDef.h"
 
-namespace NLS::Render::FrameGraph
+namespace NLS::Render
 {
     class NLS_RENDER_API RenderGraphPassParameterAllocator
     {

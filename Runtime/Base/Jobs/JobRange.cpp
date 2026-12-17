@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <limits>
 
-namespace NLS::Base::Jobs
+namespace NLS::Base
 {
     namespace
     {

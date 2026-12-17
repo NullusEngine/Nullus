@@ -19,7 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 enum class PrefabEditorOperationStatus
 {
@@ -36,18 +36,22 @@ struct PrefabEditorDiagnostic
 
 struct PrefabOverrideRecord
 {
-    NLS::Engine::Serialize::ObjectId sourceObject;
-    NLS::Engine::Serialize::ObjectId instanceObject;
+    NLS::Engine::ObjectId sourceObject;
+    NLS::Engine::ObjectId instanceObject;
     std::string propertyPath;
-    NLS::Engine::Serialize::PatchOperation patch;
-    std::optional<NLS::Engine::Serialize::ObjectRecord> objectRecord;
-    std::vector<NLS::Engine::Serialize::ObjectRecord> objectRecords;
+    NLS::Engine::PatchOperation patch;
+    std::optional<NLS::Engine::ObjectRecord> objectRecord;
+    std::vector<NLS::Engine::ObjectRecord> objectRecords;
     std::string owningPrefabLayer;
+    // Set only for an added GameObject override.  It is editor-session state
+    // used to persist the source-added-object -> Scene-object correspondence;
+    // it never enters the serialized patch payload.
+    NLS::Engine::GameObject* liveAddedObject = nullptr;
 };
 
 struct PrefabStageState
 {
-    NLS::Core::Assets::AssetId prefabAssetId;
+    NLS::Core::AssetId prefabAssetId;
     std::string prefabAssetPath;
     std::string prefabSubAssetKey;
     bool loaded = false;
@@ -55,14 +59,19 @@ struct PrefabStageState
     bool editable = true;
     bool generatedReadOnly = false;
     NLS::Engine::GameObject* stageRoot = nullptr;
-    NLS::Engine::Serialize::ObjectGraphDocument openedGraph;
-    std::unique_ptr<NLS::Engine::SceneSystem::Scene> stageScene;
+    NLS::Engine::ObjectGraphDocument openedGraph;
+    // Source object IDs are the Prefab's durable identity.  Instantiation
+    // binds them to a separate stage Scene namespace; retain that bridge so a
+    // stage save can remap renamed/reordered objects by identity instead of
+    // guessing from names or child order.
+    std::unordered_map<NLS::Engine::ObjectId, NLS::Engine::ObjectId> sourceToStageObject;
+    std::unique_ptr<NLS::Engine::Scene> stageScene;
 };
 
 struct OpenPrefabStageRequest
 {
-    NLS::Engine::Assets::PrefabArtifact* prefab = nullptr;
-    NLS::Core::Assets::AssetId prefabAssetId;
+    NLS::Engine::PrefabArtifact* prefab = nullptr;
+    NLS::Core::AssetId prefabAssetId;
     std::string prefabSubAssetKey;
     bool generatedReadOnly = false;
     std::string prefabAssetPath;
@@ -70,19 +79,54 @@ struct OpenPrefabStageRequest
 
 struct PrefabVariantRequest
 {
-    NLS::Core::Assets::AssetId basePrefabAssetId;
+    NLS::Core::AssetId basePrefabAssetId;
     std::string basePrefabSubAssetKey;
     std::filesystem::path destinationPath;
-    NLS::Core::Assets::AssetId newVariantAssetId;
+    NLS::Core::AssetId newVariantAssetId;
+};
+
+struct PrefabReplaceSettings
+{
+    bool keepPropertyOverrides = true;
+    bool keepAddedComponents = true;
+    bool keepRemovedComponents = true;
+    bool keepAddedGameObjects = true;
+    bool keepRemovedGameObjects = true;
+    bool changeRootNameToAssetName = true;
+};
+
+struct PrefabConvertSettings
+{
+    bool componentsNotMatchedBecomesOverride = false;
+    bool gameObjectsNotMatchedBecomesOverride = false;
+    bool recordPropertyOverridesOfMatches = false;
+    bool changeRootNameToAssetName = true;
+};
+
+struct ReplacePrefabInstanceRequest
+{
+    const NLS::Engine::PrefabArtifact* newPrefab = nullptr;
+    NLS::Core::AssetId newPrefabAssetId;
+    std::string newPrefabSubAssetKey;
+};
+
+struct ConvertToPrefabInstanceRequest
+{
+    const NLS::Engine::PrefabArtifact* prefab = nullptr;
+    NLS::Core::AssetId prefabAssetId;
+    std::string prefabSubAssetKey;
+    NLS::Core::AssetId sceneAssetId;
+    NLS::Engine::GameObject* root = nullptr;
+    std::string prefabAssetPath;
 };
 
 struct CreateEditableVariantRequest
 {
-    NLS::Engine::Assets::PrefabArtifact* basePrefab = nullptr;
-    NLS::Core::Assets::AssetId basePrefabAssetId;
+    NLS::Engine::PrefabArtifact* basePrefab = nullptr;
+    NLS::Core::AssetId basePrefabAssetId;
     std::string basePrefabSubAssetKey;
     std::filesystem::path destinationPath;
-    NLS::Core::Assets::AssetId newVariantAssetId;
+    NLS::Core::AssetId newVariantAssetId;
     bool baseIsGeneratedReadOnly = false;
     bool destinationExists = false;
 };
@@ -90,33 +134,34 @@ struct CreateEditableVariantRequest
 struct PrefabUnpackResult
 {
     NLS::Engine::GameObject* root = nullptr;
-    std::vector<NLS::Engine::Serialize::ObjectId> sceneOwnedObjects;
-    std::vector<NLS::Engine::Serialize::ObjectIdentifier> preservedAssetReferences;
+    std::vector<NLS::Engine::ObjectId> sceneOwnedObjects;
+    std::vector<NLS::Engine::ObjectIdentifier> preservedAssetReferences;
 };
 
 struct PrefabInstanceRecord
 {
-    NLS::Core::Assets::AssetId prefabAssetId;
-    NLS::Core::Assets::AssetId sceneAssetId;
+    NLS::Core::AssetId prefabAssetId;
+    NLS::Core::AssetId sceneAssetId;
     std::string prefabSubAssetKey;
     bool generatedReadOnly = false;
     bool unpacked = false;
     NLS::Engine::GameObject* instanceRoot = nullptr;
-    NLS::Engine::Serialize::ObjectGraphDocument sourceGraph;
-    std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact> sharedSourcePrefab;
-    std::unordered_map<NLS::Engine::Serialize::ObjectId, NLS::Engine::Serialize::ObjectId> sourceToInstance;
-    std::unordered_map<const NLS::Engine::GameObject*, NLS::Engine::Serialize::ObjectId> sourceByInstanceObject;
-    std::vector<NLS::Engine::Serialize::PatchOperation> localPatches;
-    NLS::Engine::Serialize::ObjectId preservedInstanceRootObject;
-    std::vector<NLS::Engine::Serialize::ObjectRecord> preservedAddedObjects;
-    std::vector<NLS::Engine::Serialize::PrefabInstanceObjectCorrespondence> preservedCorrespondence;
-    std::vector<NLS::Engine::Serialize::ObjectIdentifier> preservedAssetReferences;
-    std::vector<NLS::Engine::Assets::PrefabResolvedAsset> preservedResolvedAssets;
+    NLS::Engine::ObjectGraphDocument sourceGraph;
+    std::shared_ptr<const NLS::Engine::PrefabArtifact> sharedSourcePrefab;
+    std::unordered_map<NLS::Engine::ObjectId, NLS::Engine::ObjectId> sourceToInstance;
+    std::unordered_map<const NLS::Engine::GameObject*, NLS::Engine::ObjectId> sourceByInstanceObject;
+    std::vector<NLS::Engine::PatchOperation> localPatches;
+    NLS::Engine::ObjectId preservedInstanceRootObject;
+    std::vector<NLS::Engine::ObjectRecord> preservedAddedObjects;
+    std::vector<NLS::Engine::PrefabInstanceObjectCorrespondence> preservedCorrespondence;
+    std::vector<NLS::Engine::PrefabInstanceObjectCorrespondence> preservedAddedCorrespondence;
+    std::vector<NLS::Engine::ObjectIdentifier> preservedAssetReferences;
+    std::vector<NLS::Engine::PrefabResolvedAsset> preservedResolvedAssets;
     std::vector<PrefabInstanceRecord> nestedInstances;
 
-    const NLS::Engine::Serialize::ObjectGraphDocument& SourceGraph() const;
-    const NLS::Engine::Assets::PrefabArtifact* SharedSourcePrefab() const;
-    void UseSharedSourcePrefab(std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact> prefab);
+    const NLS::Engine::ObjectGraphDocument& SourceGraph() const;
+    const NLS::Engine::PrefabArtifact* SharedSourcePrefab() const;
+    void UseSharedSourcePrefab(std::shared_ptr<const NLS::Engine::PrefabArtifact> prefab);
 };
 
 enum class PrefabHierarchyState
@@ -142,7 +187,7 @@ struct PrefabHierarchyPresentation
 {
     PrefabHierarchyState state = PrefabHierarchyState::None;
     PrefabHierarchyColorToken color = PrefabHierarchyColorToken::Default;
-    NLS::Core::Assets::AssetId assetId;
+    NLS::Core::AssetId assetId;
     std::string subAssetKey;
     bool hasOverrides = false;
     bool missingAsset = false;
@@ -160,19 +205,19 @@ public:
     const PrefabInstanceRecord* FindRootInstance(const NLS::Engine::GameObject& object) const;
     bool RemoveRootInstance(const NLS::Engine::GameObject& object);
     bool RemoveObjectMapping(const NLS::Engine::GameObject& object);
-    void MarkAssetMissing(NLS::Core::Assets::AssetId assetId, bool missing);
-    void MarkAssetMissing(NLS::Core::Assets::AssetId assetId, const std::string& prefabSubAssetKey, bool missing);
-    bool IsAssetMissing(NLS::Core::Assets::AssetId assetId, const std::string& prefabSubAssetKey) const;
-    void MarkAssetPendingResources(NLS::Core::Assets::AssetId assetId, bool pending);
-    void MarkAssetPendingResources(NLS::Core::Assets::AssetId assetId, const std::string& prefabSubAssetKey, bool pending);
+    void MarkAssetMissing(NLS::Core::AssetId assetId, bool missing);
+    void MarkAssetMissing(NLS::Core::AssetId assetId, const std::string& prefabSubAssetKey, bool missing);
+    bool IsAssetMissing(NLS::Core::AssetId assetId, const std::string& prefabSubAssetKey) const;
+    void MarkAssetPendingResources(NLS::Core::AssetId assetId, bool pending);
+    void MarkAssetPendingResources(NLS::Core::AssetId assetId, const std::string& prefabSubAssetKey, bool pending);
     void MarkInstanceResourceFailure(const NLS::Engine::GameObject& instanceRoot, bool failed);
     void MarkInstancePendingResources(const NLS::Engine::GameObject& instanceRoot, bool pending);
-    void ClearInstancePendingResourcesForPrefab(NLS::Core::Assets::AssetId assetId);
+    void ClearInstancePendingResourcesForPrefab(NLS::Core::AssetId assetId);
     PrefabInstanceRecord* FindInstance(const NLS::Engine::GameObject& object);
     const PrefabInstanceRecord* FindInstance(const NLS::Engine::GameObject& object) const;
     const std::deque<PrefabInstanceRecord>& GetInstances() const { return m_instances; }
     std::vector<PrefabInstanceRecord*> FindInstancesForPrefab(
-        NLS::Core::Assets::AssetId prefabAssetId,
+        NLS::Core::AssetId prefabAssetId,
         const std::string& prefabSubAssetKey = {});
     PrefabHierarchyPresentation GetPresentation(const NLS::Engine::GameObject& object) const;
     // Monotonic identity for cache validation. Any registration, removal, or
@@ -195,18 +240,18 @@ struct CreatePrefabFromSelectionRequest
 {
     NLS::Engine::GameObject* selectedRoot = nullptr;
     std::vector<NLS::Engine::GameObject*> selectedRoots;
-    NLS::Core::Assets::AssetId destinationAssetId;
+    NLS::Core::AssetId destinationAssetId;
     std::filesystem::path destinationPath;
 };
 
 struct InstantiatePrefabRequest
 {
-    NLS::Engine::Assets::PrefabArtifact* prefab = nullptr;
-    NLS::Core::Assets::AssetId prefabAssetId;
+    NLS::Engine::PrefabArtifact* prefab = nullptr;
+    NLS::Core::AssetId prefabAssetId;
     std::string prefabSubAssetKey;
-    NLS::Core::Assets::AssetId sceneAssetId;
+    NLS::Core::AssetId sceneAssetId;
     bool deferAssetReferenceResolution = false;
-    const NLS::Engine::Assets::PrefabArtifact* constPrefab = nullptr;
+    const NLS::Engine::PrefabArtifact* constPrefab = nullptr;
     bool synchronousAssetReferencePrewarm = false;
     bool skipDeferredAssetReferenceCacheLookup = false;
     // Optional canonical source path used to publish a scene-resident preview
@@ -218,15 +263,15 @@ struct PrefabEditorOperationResult
 {
     PrefabEditorOperationStatus status = PrefabEditorOperationStatus::Failed;
     std::vector<PrefabEditorDiagnostic> diagnostics;
-    std::optional<NLS::Engine::Assets::PrefabArtifact> artifact;
+    std::optional<NLS::Engine::PrefabArtifact> artifact;
     std::optional<PrefabInstanceRecord> instance;
     std::optional<PrefabStageState> stage;
     std::optional<PrefabUnpackResult> unpack;
-    NLS::Core::Assets::AssetId createdPrefabAssetId;
+    NLS::Core::AssetId createdPrefabAssetId;
     std::filesystem::path createdPrefabPath;
     std::string prefabSourceText;
-    std::vector<NLS::Core::Assets::AssetDependencyChange> dependencyChanges;
-    std::vector<NLS::Core::Assets::AssetDependencyRecord> dependencyRefreshRequests;
+    std::vector<NLS::Core::AssetDependencyChange> dependencyChanges;
+    std::vector<NLS::Core::AssetDependencyRecord> dependencyRefreshRequests;
 };
 
 class PrefabEditorWorkflow
@@ -235,27 +280,27 @@ public:
     PrefabEditorOperationResult CreatePrefabFromSelection(const CreatePrefabFromSelectionRequest& request) const;
     PrefabEditorOperationResult InstantiatePrefab(
         const InstantiatePrefabRequest& request,
-        NLS::Engine::SceneSystem::Scene& scene) const;
+        NLS::Engine::Scene& scene) const;
     PrefabEditorOperationResult ConnectExistingPrefabInstance(
         const InstantiatePrefabRequest& request,
         NLS::Engine::GameObject& root) const;
     std::vector<PrefabOverrideRecord> DiscoverOverrides(
-        const NLS::Engine::Assets::PrefabArtifact& prefab,
+        const NLS::Engine::PrefabArtifact& prefab,
         const PrefabInstanceRecord& instance) const;
     std::vector<PrefabOverrideRecord> DiscoverOverridesForObject(
-        const NLS::Engine::Assets::PrefabArtifact& prefab,
+        const NLS::Engine::PrefabArtifact& prefab,
         const PrefabInstanceRecord& instance,
         NLS::Engine::GameObject& liveObject,
         bool includeStoredLocalPatches = true) const;
     PrefabEditorOperationResult ApplySelectedOverride(
-        NLS::Engine::Assets::PrefabArtifact& prefab,
+        NLS::Engine::PrefabArtifact& prefab,
         const PrefabOverrideRecord& overrideRecord) const;
     PrefabEditorOperationResult ApplyAllOverrides(
-        NLS::Engine::Assets::PrefabArtifact& prefab,
+        NLS::Engine::PrefabArtifact& prefab,
         const std::vector<PrefabOverrideRecord>& overrides) const;
     PrefabEditorOperationResult RevertSelectedOverride(
         PrefabInstanceRecord& instance,
-        const NLS::Engine::Serialize::PatchOperation& patch) const;
+        const NLS::Engine::PatchOperation& patch) const;
     PrefabEditorOperationResult RevertAllOverrides(PrefabInstanceRecord& instance) const;
     // Rebuild a connected instance from a freshly imported source while
     // preserving and replaying its local override patches. Inspector Undo
@@ -263,20 +308,69 @@ public:
     // override may replace.
     PrefabEditorOperationResult RefreshConnectedInstance(
         PrefabInstanceRecord& instance,
-        const NLS::Engine::Assets::PrefabArtifact& prefab) const;
+        const NLS::Engine::PrefabArtifact& prefab) const;
+    /**
+     * @brief Records the instance's current live property modifications.
+     * @param instance Connected instance whose local patches are replaced by the live diff.
+     * @param prefab Current source prefab artifact to diff against.
+     * @return Committed result carrying the updated instance record.
+     */
+    PrefabEditorOperationResult RecordPrefabInstancePropertyModifications(
+        PrefabInstanceRecord& instance,
+        const NLS::Engine::PrefabArtifact& prefab) const;
+    /**
+     * @brief Replaces an instance's local patches and rebuilds it from the source.
+     * @param instance Connected instance to modify.
+     * @param prefab Current source prefab artifact.
+     * @param modifications Modifications to store as the instance's local patches.
+     * @return Committed result when the refreshed instance matches the modifications.
+     */
+    PrefabEditorOperationResult SetPrefabInstancePropertyModifications(
+        PrefabInstanceRecord& instance,
+        const NLS::Engine::PrefabArtifact& prefab,
+        const std::vector<NLS::Engine::PrefabPropertyModification>& modifications) const;
+    /**
+     * @brief Drops local patches whose source object no longer exists in the source prefab.
+     * @param instance Connected instance to clean.
+     * @param currentPrefab Current source prefab artifact to validate patch targets against.
+     * @return Committed result carrying the cleaned instance record.
+     */
+    PrefabEditorOperationResult RemoveUnusedOverrides(
+        PrefabInstanceRecord& instance,
+        const NLS::Engine::PrefabArtifact& currentPrefab) const;
+    /**
+     * @brief Reconnects an instance to a different prefab, matching objects by hierarchy.
+     * @param instance Connected instance to reconnect; updated in place.
+     * @param request Replacement prefab artifact and asset identity.
+     * @param settings Which override classes survive the replacement.
+     * @return Committed result carrying the reconnected instance record.
+     */
+    PrefabEditorOperationResult ReplacePrefabInstance(
+        PrefabInstanceRecord& instance,
+        const ReplacePrefabInstanceRequest& request,
+        const PrefabReplaceSettings& settings) const;
+    /**
+     * @brief Connects a plain GameObject hierarchy to a prefab, matching objects by hierarchy.
+     * @param request Prefab artifact, asset identity and plain root to connect.
+     * @param settings Which unmatched objects and property differences become overrides.
+     * @return Committed result carrying the new instance record.
+     */
+    PrefabEditorOperationResult ConvertToPrefabInstance(
+        const ConvertToPrefabInstanceRequest& request,
+        const PrefabConvertSettings& settings) const;
     PrefabEditorOperationResult OpenPrefabStage(const OpenPrefabStageRequest& request) const;
     void MarkStageDirty(PrefabStageState& stage) const;
     PrefabEditorOperationResult SavePrefabStage(
         PrefabStageState& stage,
-        NLS::Engine::Assets::PrefabArtifact& prefab,
+        NLS::Engine::PrefabArtifact& prefab,
         PrefabInstanceRegistry* instanceRegistry = nullptr) const;
     PrefabEditorOperationResult DiscardPrefabStage(PrefabStageState& stage) const;
     PrefabEditorOperationResult CreateEditableVariant(const CreateEditableVariantRequest& request) const;
     PrefabEditorOperationResult ValidateNestedPrefabs(
-        const std::vector<NLS::Engine::Assets::PrefabArtifact>& prefabs) const;
+        const std::vector<NLS::Engine::PrefabArtifact>& prefabs) const;
     PrefabEditorOperationResult UnpackPrefabInstance(PrefabInstanceRecord& instance) const;
     PrefabEditorOperationResult AggregatePrefabEditorDiagnostics(
         std::initializer_list<std::reference_wrapper<const PrefabEditorOperationResult>> operationResults,
-        const std::vector<NLS::Engine::Assets::PrefabArtifact>& artifacts) const;
+        const std::vector<NLS::Engine::PrefabArtifact>& artifacts) const;
 };
 }

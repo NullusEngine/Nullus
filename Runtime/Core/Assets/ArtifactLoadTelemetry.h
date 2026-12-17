@@ -8,17 +8,17 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 enum class ArtifactLoadTelemetryStage : uint8_t
 {
     PrefabGraphLoad,
     ManifestValidation,
     DependencyScan,
-    NativeArtifactFileRead,
+    SerializedFileFileRead,
     NativeContainerParseHash,
-    NativeArtifactLowCopyView,
-    NativeArtifactPayloadCopy,
+    SerializedFileLowCopyView,
+    SerializedFilePayloadCopy,
     CpuDeserialize,
     RuntimeResourceCreation,
     GpuUpload,
@@ -29,8 +29,8 @@ enum class ArtifactLoadTelemetryStage : uint8_t
     LifetimeRelease,
     LifetimeTrimSkip,
     Eviction,
-    PrefabVisiblePrewarmSchedule,
-    PrefabVisiblePrewarmLoad,
+    PrefabDragPreloadSchedule,
+    PrefabDragPreloadLoad,
     PrefabUnifiedSharedLoad,
     PrefabRendererTaskBuild,
     PrefabRendererResolutionStep,
@@ -137,7 +137,7 @@ enum class ArtifactLoadTelemetryStage : uint8_t
     GpuUploadCommandSetup,
     GpuUploadSubmit,
     GpuUploadFenceWait,
-    NativeArtifactFileMap
+    SerializedFileFileMap
 };
 
 enum class ArtifactLoadBudgetKind : uint8_t
@@ -145,7 +145,7 @@ enum class ArtifactLoadBudgetKind : uint8_t
     WarmTexturedPreviewFirstVisible,
     MouseReleaseUiThreadWork,
     HotCacheLookup,
-    PrefabVisiblePrewarm,
+    PrefabDragPreload,
     PrefabUnifiedSharedLoad,
     PrefabRendererTaskBuild,
     PrefabRendererResolutionStep
@@ -181,7 +181,7 @@ struct ArtifactLoadBudget
     static constexpr int kWarmTexturedPreviewFirstVisibleBudgetMs = 200;
     static constexpr int kMouseReleaseFrameBudgetMs = 17;
     static constexpr int kHotCacheLookupBudgetMs = 10;
-    static constexpr int kPrefabVisiblePrewarmBudgetMs = 250;
+    static constexpr int kPrefabDragPreloadBudgetMs = 250;
     static constexpr int kPrefabUnifiedSharedLoadBudgetMs = 50;
     static constexpr int kPrefabRendererTaskBuildBudgetMs = 5;
     static constexpr int kPrefabRendererResolutionStepBudgetMs = 5;
@@ -223,8 +223,8 @@ inline int BudgetMilliseconds(const ArtifactLoadBudgetKind kind)
         return ArtifactLoadBudget::kMouseReleaseFrameBudgetMs;
     case ArtifactLoadBudgetKind::HotCacheLookup:
         return ArtifactLoadBudget::kHotCacheLookupBudgetMs;
-    case ArtifactLoadBudgetKind::PrefabVisiblePrewarm:
-        return ArtifactLoadBudget::kPrefabVisiblePrewarmBudgetMs;
+    case ArtifactLoadBudgetKind::PrefabDragPreload:
+        return ArtifactLoadBudget::kPrefabDragPreloadBudgetMs;
     case ArtifactLoadBudgetKind::PrefabUnifiedSharedLoad:
         return ArtifactLoadBudget::kPrefabUnifiedSharedLoadBudgetMs;
     case ArtifactLoadBudgetKind::PrefabRendererTaskBuild:

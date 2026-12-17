@@ -10,8 +10,8 @@ namespace
 	constexpr size_t kMaxRetiredFramebufferResourceSets = 16u;
 
 	bool SameOptimizedColorClearValue(
-		const NLS::Render::RHI::RHITextureDesc::OptimizedClearValue& left,
-		const NLS::Render::RHI::RHITextureDesc::OptimizedClearValue& right)
+		const NLS::Render::RHITextureDesc::OptimizedClearValue& left,
+		const NLS::Render::RHITextureDesc::OptimizedClearValue& right)
 	{
 		return left.enabled == right.enabled &&
 			left.color[0] == right.color[0] &&
@@ -20,41 +20,42 @@ namespace
 			left.color[3] == right.color[3];
 	}
 
-		NLS::Render::RHI::RHITextureDesc CreateColorTextureDesc(
+		NLS::Render::RHITextureDesc CreateColorTextureDesc(
 			uint32_t width,
 			uint32_t height,
-			NLS::Render::RHI::TextureColorSpace colorSpace,
-			const NLS::Render::RHI::RHITextureDesc::OptimizedClearValue& optimizedClearValue)
+			NLS::Render::TextureColorSpace colorSpace,
+        NLS::Render::TextureFormat colorFormat,
+			const NLS::Render::RHITextureDesc::OptimizedClearValue& optimizedClearValue)
 	{
-		NLS::Render::RHI::RHITextureDesc desc{};
+		NLS::Render::RHITextureDesc desc{};
 		desc.extent.width = width;
 		desc.extent.height = height;
 		desc.extent.depth = 1;
-			desc.dimension = NLS::Render::RHI::TextureDimension::Texture2D;
-			desc.format = NLS::Render::RHI::TextureFormat::RGBA8;
+			desc.dimension = NLS::Render::TextureDimension::Texture2D;
+            desc.format = colorFormat;
 			desc.colorSpace = colorSpace;
-		desc.usage = NLS::Render::RHI::TextureUsageFlags::Sampled | NLS::Render::RHI::TextureUsageFlags::ColorAttachment;
+		desc.usage = NLS::Render::TextureUsageFlags::Sampled | NLS::Render::TextureUsageFlags::ColorAttachment;
 		desc.optimizedClearValue = optimizedClearValue;
 		desc.debugName = "FramebufferColorTexture";
 		return desc;
 	}
 
-	NLS::Render::RHI::RHITextureDesc CreateDepthTextureDesc(uint32_t width, uint32_t height)
+	NLS::Render::RHITextureDesc CreateDepthTextureDesc(uint32_t width, uint32_t height)
 	{
-		NLS::Render::RHI::RHITextureDesc desc{};
+		NLS::Render::RHITextureDesc desc{};
 		desc.extent.width = width;
 		desc.extent.height = height;
 		desc.extent.depth = 1;
-		desc.dimension = NLS::Render::RHI::TextureDimension::Texture2D;
-		desc.format = NLS::Render::RHI::TextureFormat::Depth24Stencil8;
-		desc.usage = NLS::Render::RHI::TextureUsageFlags::DepthStencilAttachment | NLS::Render::RHI::TextureUsageFlags::Sampled;
-		desc.optimizedClearValue = NLS::Render::RHI::RHITextureDesc::OptimizedClearValue::DepthStencil();
+		desc.dimension = NLS::Render::TextureDimension::Texture2D;
+		desc.format = NLS::Render::TextureFormat::Depth24Stencil8;
+		desc.usage = NLS::Render::TextureUsageFlags::DepthStencilAttachment | NLS::Render::TextureUsageFlags::Sampled;
+		desc.optimizedClearValue = NLS::Render::RHITextureDesc::OptimizedClearValue::DepthStencil();
 		desc.debugName = "FramebufferDepthTexture";
 		return desc;
 	}
 }
 
-bool NLS::Render::Buffers::Framebuffer::RetiredResourceSet::HasResources() const
+bool NLS::Render::Framebuffer::RetiredResourceSet::HasResources() const
 {
 	return colorTexture != nullptr ||
 		depthStencilTexture != nullptr ||
@@ -62,7 +63,7 @@ bool NLS::Render::Buffers::Framebuffer::RetiredResourceSet::HasResources() const
 		depthStencilView != nullptr;
 }
 
-void NLS::Render::Buffers::Framebuffer::RetiredResourceSet::Reset()
+void NLS::Render::Framebuffer::RetiredResourceSet::Reset()
 {
 	colorView.reset();
 	depthStencilView.reset();
@@ -70,17 +71,19 @@ void NLS::Render::Buffers::Framebuffer::RetiredResourceSet::Reset()
 	depthStencilTexture.reset();
 }
 
-NLS::Render::Buffers::Framebuffer::Framebuffer(
+NLS::Render::Framebuffer::Framebuffer(
 	uint16_t p_width,
 	uint16_t p_height,
-	NLS::Render::RHI::TextureColorSpace colorSpace)
-	: m_colorSpace(colorSpace)
+    NLS::Render::TextureColorSpace colorSpace,
+    NLS::Render::TextureFormat colorFormat)
+    : m_colorSpace(colorSpace)
+    , m_colorFormat(colorFormat)
 {
 	if (p_width == 0u || p_height == 0u)
 		return;
 
-	auto& driver = NLS::Render::Context::RequireLocatedDriver("Framebuffer constructor");
-	auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(driver);
+	auto& driver = NLS::Render::RequireLocatedDriver("Framebuffer constructor");
+	auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(driver);
 	if (device == nullptr)
 	{
 		NLS_LOG_WARNING("Framebuffer: Explicit RHI device not available");
@@ -91,6 +94,7 @@ NLS::Render::Buffers::Framebuffer::Framebuffer(
 			p_width,
 			p_height,
 			m_colorSpace,
+        m_colorFormat,
 			m_colorOptimizedClearValue));
 	if (m_explicitRenderTexture == nullptr)
 	{
@@ -110,12 +114,12 @@ NLS::Render::Buffers::Framebuffer::Framebuffer(
 	m_height = p_height;
 }
 
-NLS::Render::Buffers::Framebuffer::~Framebuffer()
+NLS::Render::Framebuffer::~Framebuffer()
 {
 	Release();
 }
 
-void NLS::Render::Buffers::Framebuffer::Release()
+void NLS::Render::Framebuffer::Release()
 {
 	std::scoped_lock lock(m_resourceMutex);
 	ResetCurrentResources();
@@ -124,7 +128,7 @@ void NLS::Render::Buffers::Framebuffer::Release()
 	m_retiredResourceSets.clear();
 }
 
-void NLS::Render::Buffers::Framebuffer::ResetCurrentResources()
+void NLS::Render::Framebuffer::ResetCurrentResources()
 {
 	m_explicitRenderTextureView.reset();
 	m_explicitDepthStencilTextureView.reset();
@@ -132,7 +136,7 @@ void NLS::Render::Buffers::Framebuffer::ResetCurrentResources()
 	m_explicitDepthStencilTexture.reset();
 }
 
-void NLS::Render::Buffers::Framebuffer::RetireCurrentResources()
+void NLS::Render::Framebuffer::RetireCurrentResources()
 {
 	RetiredResourceSet resourceSet;
 	resourceSet.colorTexture = std::move(m_explicitRenderTexture);
@@ -144,7 +148,7 @@ void NLS::Render::Buffers::Framebuffer::RetireCurrentResources()
 		m_retiredResourceSets.push_back(std::move(resourceSet));
 }
 
-void NLS::Render::Buffers::Framebuffer::PruneRetiredResources()
+void NLS::Render::Framebuffer::PruneRetiredResources()
 {
 	while (m_retiredResourceSets.size() > kMaxRetiredFramebufferResourceSets)
 	{
@@ -153,13 +157,13 @@ void NLS::Render::Buffers::Framebuffer::PruneRetiredResources()
 	}
 }
 
-void NLS::Render::Buffers::Framebuffer::Resize(uint16_t p_width, uint16_t p_height, bool p_forceUpdate)
+void NLS::Render::Framebuffer::Resize(uint16_t p_width, uint16_t p_height, bool p_forceUpdate)
 {
 	std::scoped_lock lock(m_resourceMutex);
 	ResizeLocked(p_width, p_height, p_forceUpdate);
 }
 
-void NLS::Render::Buffers::Framebuffer::ResizeLocked(uint16_t p_width, uint16_t p_height, bool p_forceUpdate)
+void NLS::Render::Framebuffer::ResizeLocked(uint16_t p_width, uint16_t p_height, bool p_forceUpdate)
 {
 	if (!p_forceUpdate && p_width == m_width && p_height == m_height)
 		return;
@@ -172,8 +176,8 @@ void NLS::Render::Buffers::Framebuffer::ResizeLocked(uint16_t p_width, uint16_t 
 		return;
 	}
 
-	auto& driver = NLS::Render::Context::RequireLocatedDriver("Framebuffer::Resize");
-	auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(driver);
+	auto& driver = NLS::Render::RequireLocatedDriver("Framebuffer::Resize");
+	auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(driver);
 	if (device == nullptr)
 	{
 		NLS_LOG_WARNING("Framebuffer::Resize: Explicit RHI device not available");
@@ -184,6 +188,7 @@ void NLS::Render::Buffers::Framebuffer::ResizeLocked(uint16_t p_width, uint16_t 
 			p_width,
 			p_height,
 			m_colorSpace,
+        m_colorFormat,
 			m_colorOptimizedClearValue));
 	if (nextColorTexture == nullptr)
 	{
@@ -208,10 +213,10 @@ void NLS::Render::Buffers::Framebuffer::ResizeLocked(uint16_t p_width, uint16_t 
 	PruneRetiredResources();
 }
 
-void NLS::Render::Buffers::Framebuffer::SetOptimizedColorClearValue(float r, float g, float b, float a)
+void NLS::Render::Framebuffer::SetOptimizedColorClearValue(float r, float g, float b, float a)
 {
 	std::scoped_lock lock(m_resourceMutex);
-	const auto clearValue = NLS::Render::RHI::RHITextureDesc::OptimizedClearValue::Color(r, g, b, a);
+	const auto clearValue = NLS::Render::RHITextureDesc::OptimizedClearValue::Color(r, g, b, a);
 
 	if (SameOptimizedColorClearValue(m_colorOptimizedClearValue, clearValue))
 		return;
@@ -221,20 +226,20 @@ void NLS::Render::Buffers::Framebuffer::SetOptimizedColorClearValue(float r, flo
 		ResizeLocked(m_width, m_height, true);
 }
 
-std::shared_ptr<NLS::Render::RHI::RHITexture> NLS::Render::Buffers::Framebuffer::GetExplicitTextureHandle() const
+std::shared_ptr<NLS::Render::RHITexture> NLS::Render::Framebuffer::GetExplicitTextureHandle() const
 {
 	std::scoped_lock lock(m_resourceMutex);
 	return m_explicitRenderTexture;
 }
 
-std::shared_ptr<NLS::Render::RHI::RHITexture> NLS::Render::Buffers::Framebuffer::GetExplicitDepthStencilTextureHandle() const
+std::shared_ptr<NLS::Render::RHITexture> NLS::Render::Framebuffer::GetExplicitDepthStencilTextureHandle() const
 {
 	std::scoped_lock lock(m_resourceMutex);
 	return m_explicitDepthStencilTexture;
 }
 
-NLS::Render::Buffers::Framebuffer::ExplicitResourceSnapshot
-NLS::Render::Buffers::Framebuffer::CaptureExplicitResourceSnapshot(
+NLS::Render::Framebuffer::ExplicitResourceSnapshot
+NLS::Render::Framebuffer::CaptureExplicitResourceSnapshot(
 	const std::string& colorViewDebugName,
 	const std::string& depthStencilViewDebugName) const
 {
@@ -247,13 +252,13 @@ NLS::Render::Buffers::Framebuffer::CaptureExplicitResourceSnapshot(
 	return snapshot;
 }
 
-std::shared_ptr<NLS::Render::RHI::RHITextureView> NLS::Render::Buffers::Framebuffer::GetOrCreateExplicitColorView(const std::string& debugName) const
+std::shared_ptr<NLS::Render::RHITextureView> NLS::Render::Framebuffer::GetOrCreateExplicitColorView(const std::string& debugName) const
 {
 	std::scoped_lock lock(m_resourceMutex);
 	return GetOrCreateExplicitColorViewLocked(debugName);
 }
 
-std::shared_ptr<NLS::Render::RHI::RHITextureView> NLS::Render::Buffers::Framebuffer::GetOrCreateExplicitColorViewLocked(const std::string& debugName) const
+std::shared_ptr<NLS::Render::RHITextureView> NLS::Render::Framebuffer::GetOrCreateExplicitColorViewLocked(const std::string& debugName) const
 {
 	if (m_explicitRenderTexture == nullptr)
 		return nullptr;
@@ -261,28 +266,28 @@ std::shared_ptr<NLS::Render::RHI::RHITextureView> NLS::Render::Buffers::Framebuf
 	if (m_explicitRenderTextureView != nullptr)
 		return m_explicitRenderTextureView;
 
-	auto& driver = NLS::Render::Context::RequireLocatedDriver("Framebuffer::GetOrCreateExplicitColorView");
-	auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(driver);
+	auto& driver = NLS::Render::RequireLocatedDriver("Framebuffer::GetOrCreateExplicitColorView");
+	auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(driver);
 	if (device == nullptr)
 		return nullptr;
 
-		NLS::Render::RHI::RHITextureViewDesc viewDesc{};
+		NLS::Render::RHITextureViewDesc viewDesc{};
 		viewDesc.format = m_explicitRenderTexture->GetDesc().format;
 		viewDesc.colorSpace = m_explicitRenderTexture->GetDesc().colorSpace;
-	viewDesc.viewType = NLS::Render::RHI::TextureViewType::Texture2D;
+	viewDesc.viewType = NLS::Render::TextureViewType::Texture2D;
 	viewDesc.debugName = debugName.empty() ? "FramebufferColorView" : debugName;
 
 	m_explicitRenderTextureView = device->CreateTextureView(m_explicitRenderTexture, viewDesc);
 	return m_explicitRenderTextureView;
 }
 
-std::shared_ptr<NLS::Render::RHI::RHITextureView> NLS::Render::Buffers::Framebuffer::GetOrCreateExplicitDepthStencilView(const std::string& debugName) const
+std::shared_ptr<NLS::Render::RHITextureView> NLS::Render::Framebuffer::GetOrCreateExplicitDepthStencilView(const std::string& debugName) const
 {
 	std::scoped_lock lock(m_resourceMutex);
 	return GetOrCreateExplicitDepthStencilViewLocked(debugName);
 }
 
-std::shared_ptr<NLS::Render::RHI::RHITextureView> NLS::Render::Buffers::Framebuffer::GetOrCreateExplicitDepthStencilViewLocked(const std::string& debugName) const
+std::shared_ptr<NLS::Render::RHITextureView> NLS::Render::Framebuffer::GetOrCreateExplicitDepthStencilViewLocked(const std::string& debugName) const
 {
 	if (m_explicitDepthStencilTexture == nullptr)
 		return nullptr;
@@ -290,14 +295,14 @@ std::shared_ptr<NLS::Render::RHI::RHITextureView> NLS::Render::Buffers::Framebuf
 	if (m_explicitDepthStencilTextureView != nullptr)
 		return m_explicitDepthStencilTextureView;
 
-	auto& driver = NLS::Render::Context::RequireLocatedDriver("Framebuffer::GetOrCreateExplicitDepthStencilView");
-	auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(driver);
+	auto& driver = NLS::Render::RequireLocatedDriver("Framebuffer::GetOrCreateExplicitDepthStencilView");
+	auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(driver);
 	if (device == nullptr)
 		return nullptr;
 
-	NLS::Render::RHI::RHITextureViewDesc viewDesc{};
+	NLS::Render::RHITextureViewDesc viewDesc{};
 	viewDesc.format = m_explicitDepthStencilTexture->GetDesc().format;
-	viewDesc.viewType = NLS::Render::RHI::TextureViewType::Texture2D;
+	viewDesc.viewType = NLS::Render::TextureViewType::Texture2D;
 	viewDesc.debugName = debugName.empty() ? "FramebufferDepthView" : debugName;
 
 	m_explicitDepthStencilTextureView = device->CreateTextureView(m_explicitDepthStencilTexture, viewDesc);

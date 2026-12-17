@@ -1,16 +1,26 @@
 #include "VfxSession.h"
-#include "VfxStackEditor.h"
 #include <algorithm>
 #include <cmath>
 
-namespace NLS::Editor::VFXTools
+namespace NLS::Editor
 {
+namespace
+{
+const std::string& VfxSourceId(const NLS::VFX::Stack& item)
+{
+    return item.inheritedId.empty() ? item.id : item.inheritedId;
+}
+const std::string& VfxSourceId(const NLS::VFX::Module& item)
+{
+    return item.inheritedId.empty() ? item.id : item.inheritedId;
+}
+}
 void VfxSession::SetCameraContext(const NLS::VFX::CameraContext& camera)
 {
     m_camera = camera;
     m_instance.SetCameraContext(m_camera);
 }
-void VfxSession::SetLibrary(NLS::VFX::Authoring::SourceLibrary library)
+void VfxSession::SetLibrary(NLS::VFX::SourceLibrary library)
 {
     const auto semantic = library.SemanticSource();
     if (semantic != m_librarySource || !m_libraryError.empty()) { m_librarySource = semantic; m_revision = 0; }
@@ -26,12 +36,12 @@ bool VfxSession::Rebuild(bool force)
     if (!force && m_revision == document.Revision()) return m_issues.empty();
     if (!force && !autoCompile) return m_issues.empty();
     m_revision = document.Revision();
-    const auto source = NLS::VFX::Authoring::SemanticSource(document.Asset())+m_librarySource;
+    const auto source = NLS::VFX::SemanticSource(document.Asset())+m_librarySource;
     if (!force && source == m_attemptedSource) return m_issues.empty();
     m_attemptedSource = source;
     auto candidate = std::make_shared<NLS::VFX::CompiledSystem>();
-    NLS::VFX::Authoring::System resolved; std::vector<NLS::VFX::Authoring::SourceDependency> dependencies;
-    if (!NLS::VFX::Authoring::Compile(document.Asset(),m_library,*candidate,dependencies,m_issues,&resolved)) return false;
+    NLS::VFX::System resolved; std::vector<NLS::VFX::SourceDependency> dependencies;
+    if (!NLS::VFX::Compile(document.Asset(),m_library,*candidate,dependencies,m_issues,&resolved)) return false;
     NLS::VFX::SystemInstance instance; std::string error;
     if (!instance.Initialize(candidate,error)) { m_issues = {{error}}; return false; }
     instance.SetCameraContext(m_camera);
@@ -50,7 +60,7 @@ bool VfxSession::Rebuild(bool force)
     // publication. Seeking advances fixed simulation frames, never a huge dt.
     std::vector<std::shared_ptr<const NLS::VFX::SystemFrame>> frames{instance.Capture()};
     m_program = std::move(candidate); m_instance = std::move(instance); m_parameters = std::move(parameters); ++m_generation;
-    m_resolved = std::move(resolved); m_dependencies = std::move(dependencies);
+    m_resolved.SwapAuthoringState(resolved); m_dependencies = std::move(dependencies);
     m_frames = std::move(frames);
     m_seekTarget = age > 0 ? std::optional<double>{age} : std::nullopt;
     m_seekElapsed = 0;
@@ -110,13 +120,13 @@ bool VfxSession::SetParameter(const std::string& name, NLS::VFX::Value value)
     if (!m_program || std::none_of(document.Asset().parameters.begin(),document.Asset().parameters.end(),[&](const auto& parameter) { return parameter.name == name; }) || !m_instance.SetParameter(name,value)) return false;
     m_parameters[name] = value; m_frames.push_back(m_instance.Capture()); return true;
 }
-const NLS::VFX::Authoring::System& VfxSession::EditingSystem()
+const NLS::VFX::System& VfxSession::EditingSystem()
 {
     if (m_editingRevision != document.Revision() || m_editingLifetime.lock() != document.Lifetime().lock())
     {
-        std::vector<NLS::VFX::Authoring::SourceDependency> dependencies;
-        std::vector<NLS::VFX::Authoring::Issue> issues;
-        if (!m_library.Resolve(document.Asset(),m_editingSystem,dependencies,issues)) m_editingSystem = document.Asset();
+        std::vector<NLS::VFX::SourceDependency> dependencies;
+        std::vector<NLS::VFX::Issue> issues;
+        if (!m_library.Resolve(document.Asset(),m_editingSystem,dependencies,issues)) m_editingSystem.CopyAuthoringStateFrom(document.Asset());
         m_editingRevision = document.Revision();
         m_editingLifetime = document.Lifetime();
     }
@@ -239,39 +249,39 @@ void VfxSession::ReconcileSelection()
 bool VfxSession::SetModulesEnabled(const std::vector<std::string>& moduleIds,const bool enabled)
 {
     if (moduleIds.empty()) return false;
-    auto candidate = document.Asset(); bool found = false;
+    NLS::VFX::System candidate; candidate.CopyAuthoringStateFrom(document.Asset()); bool found = false;
     for (auto& emitter : candidate.emitters) for (auto& stack : emitter.stacks) for (auto& module : stack.modules)
         if (std::find(moduleIds.begin(),moduleIds.end(),module.id) != moduleIds.end()) { module.enabled = enabled; found = true; }
     if (!found) return false;
-    return document.Apply(std::move(candidate),enabled ? "Enable modules" : "Disable modules");
+    return document.Apply(candidate,enabled ? "Enable modules" : "Disable modules");
 }
 bool VfxSession::SetEmittersEnabled(const std::vector<std::string>& emitterIds,const bool enabled)
 {
     if (emitterIds.empty()) return false;
-    auto candidate = document.Asset(); bool found = false;
+    NLS::VFX::System candidate; candidate.CopyAuthoringStateFrom(document.Asset()); bool found = false;
     for (auto& emitter : candidate.emitters)
         if (std::find(emitterIds.begin(),emitterIds.end(),emitter.settings.id) != emitterIds.end()) { emitter.enabled = enabled; found = true; }
     if (!found) return false;
-    return document.Apply(std::move(candidate),enabled ? "Enable emitters" : "Disable emitters");
+    return document.Apply(candidate,enabled ? "Enable emitters" : "Disable emitters");
 }
 bool VfxSession::DeleteModules(const std::vector<std::string>& moduleIds)
 {
     if (moduleIds.empty()) return false;
-    auto candidate = document.Asset(); bool found = false;
+    NLS::VFX::System candidate; candidate.CopyAuthoringStateFrom(document.Asset()); bool found = false;
     for (auto& emitter : candidate.emitters) for (auto& stack : emitter.stacks)
         found |= std::erase_if(stack.modules,[&](const auto& module) { return std::find(moduleIds.begin(),moduleIds.end(),module.id) != moduleIds.end(); }) > 0;
     if (!found) return false;
-    if (!document.Apply(std::move(candidate),"Delete modules")) return false;
+    if (!document.Apply(candidate,"Delete modules")) return false;
     m_selectedModules.clear(); ReconcileSelection();
     return true;
 }
 bool VfxSession::DeleteEmitters(const std::vector<std::string>& emitterIds)
 {
     if (emitterIds.empty()) return false;
-    auto candidate = document.Asset();
+    NLS::VFX::System candidate; candidate.CopyAuthoringStateFrom(document.Asset());
     const auto removed = std::erase_if(candidate.emitters,[&](const auto& emitter) { return std::find(emitterIds.begin(),emitterIds.end(),emitter.settings.id) != emitterIds.end(); });
     if (removed == 0) return false;
-    if (!document.Apply(std::move(candidate),"Delete emitters")) return false;
+    if (!document.Apply(candidate,"Delete emitters")) return false;
     m_selectedEmitters.clear(); ReconcileSelection();
     return true;
 }
@@ -279,21 +289,21 @@ std::vector<std::string> VfxSession::DuplicateModules(const std::vector<std::str
 {
     std::vector<std::string> result;
     if (moduleIds.empty()) return result;
-    auto candidate = document.Asset(); std::string error;
+    NLS::VFX::System candidate; candidate.CopyAuthoringStateFrom(document.Asset()); std::string error;
     for (const auto& id : moduleIds)
     {
-        const auto copy = NLS::VFX::Authoring::DuplicateModule(candidate,id,error);
+        const auto copy = NLS::VFX::DuplicateModule(candidate,id,error);
         if (copy.empty()) { m_actionError = error; return {}; }
         result.push_back(copy);
     }
-    if (!document.Apply(std::move(candidate),"Duplicate modules")) return {};
+    if (!document.Apply(candidate,"Duplicate modules")) return {};
     ReconcileSelection();
     return result;
 }
 void VfxSession::SelectModules(const std::vector<std::string>& moduleIds)
 {
     if (moduleIds.empty()) return;
-    auto candidate = document.Asset();
+    const auto& candidate = document.Asset();
     for (auto& emitter : candidate.emitters) for (auto& stack : emitter.stacks) for (auto& module : stack.modules)
         if (module.id == moduleIds.front())
         {
@@ -306,33 +316,33 @@ bool VfxSession::AddModule(const std::string& emitterId,const std::string& stack
 {
     m_actionError.clear();
     const auto& view = EditingSystem();
-    const NLS::VFX::Authoring::Stack* target = nullptr;
+    const NLS::VFX::Stack* target = nullptr;
     for (const auto& emitter : view.emitters) if (emitter.settings.id == emitterId)
         for (const auto& stack : emitter.stacks) if (stack.id == stackId || VfxSourceId(stack) == stackId) target = &stack;
     if (!target) { m_actionError = "The emitter or stage is no longer available."; return false; }
-    NLS::VFX::Authoring::Module module;
+    NLS::VFX::Module module;
     if (asset)
     {
         const auto* source = m_library.Script(script);
-        const auto* version = source ? NLS::VFX::Authoring::SelectVersion(*source,{}) : nullptr;
-        if (!source || source->kind != NLS::VFX::Authoring::AssetKind::Module || !version ||
+        const auto* version = source ? NLS::VFX::SelectVersion(*source,{}) : nullptr;
+        if (!source || source->kind != NLS::VFX::AssetKind::Module || !version ||
             std::find(version->stages.begin(),version->stages.end(),target->stage) == version->stages.end())
         { m_actionError = "This script is not a compatible module for this stage."; return false; }
-        module = NLS::VFX::Authoring::InstantiateModule(*source);
+        module = NLS::VFX::InstantiateModule(*source);
     }
     else
     {
-        const auto* definition = NLS::VFX::Authoring::FindModule(script);
-        if (!definition || !NLS::VFX::Authoring::SupportsStage(*definition,target->stage))
+        const auto* definition = NLS::VFX::FindModule(script);
+        if (!definition || !NLS::VFX::SupportsStage(*definition,target->stage))
         { m_actionError = "This module cannot run in this stage."; return false; }
-        module = NLS::VFX::Authoring::CreateModule(script);
+        module = NLS::VFX::CreateModule(script);
     }
     if (!document.EndEdit()) { m_actionError = document.Error(); return false; }
-    auto candidate = document.Asset();
+    NLS::VFX::System candidate; candidate.CopyAuthoringStateFrom(document.Asset());
     auto emitter = std::find_if(candidate.emitters.begin(),candidate.emitters.end(),[&](const auto& item) { return item.settings.id == emitterId; });
     const auto sourceStack = std::string(VfxSourceId(*target));
     auto local = std::find_if(emitter->stacks.begin(),emitter->stacks.end(),[&](const auto& stack)
-    { return stack.id == sourceStack || (target->stage != NLS::VFX::Authoring::Stage::Simulation && target->stage != NLS::VFX::Authoring::Stage::Event && stack.stage == target->stage); });
+    { return stack.id == sourceStack || (target->stage != NLS::VFX::AuthoringStage::Simulation && target->stage != NLS::VFX::AuthoringStage::Event && stack.stage == target->stage); });
     if (local == emitter->stacks.end())
     {
         auto stack = *target; stack.id = sourceStack; stack.inheritedId.clear(); stack.modules.clear();
@@ -340,20 +350,20 @@ bool VfxSession::AddModule(const std::string& emitterId,const std::string& stack
     }
     const auto id = module.id; const auto localStack = local->id;
     local->modules.push_back(std::move(module));
-    if (!document.Apply(std::move(candidate),"Add module")) { m_actionError = document.Error(); return false; }
+    if (!document.Apply(candidate,"Add module")) { m_actionError = document.Error(); return false; }
     SelectModule(emitterId,localStack,id); return true;
 }
 bool VfxSession::SetModuleEnabled(const std::string& emitterId,const std::string& moduleId,bool enabled)
 {
     m_actionError.clear();
-    const NLS::VFX::Authoring::Module* target = nullptr;
+    const NLS::VFX::Module* target = nullptr;
     for (const auto& emitter : EditingSystem().emitters) if (emitter.settings.id == emitterId)
         for (const auto& stack : emitter.stacks) for (const auto& module : stack.modules)
             if (module.id == moduleId || VfxSourceId(module) == moduleId) target = &module;
     if (!target) { m_actionError = "The module is no longer available."; return false; }
     const auto id = std::string(VfxSourceId(*target));
     if (!document.EndEdit()) { m_actionError = document.Error(); return false; }
-    auto candidate = document.Asset();
+    NLS::VFX::System candidate; candidate.CopyAuthoringStateFrom(document.Asset());
     for (auto& emitter : candidate.emitters) if (emitter.settings.id == emitterId)
     {
         bool local = false;
@@ -365,18 +375,18 @@ bool VfxSession::SetModuleEnabled(const std::string& emitterId,const std::string
             item->enabled = enabled;
         }
     }
-    if (!document.Apply(std::move(candidate),enabled ? "Enable module" : "Disable module")) { m_actionError = document.Error(); return false; }
+    if (!document.Apply(candidate,enabled ? "Enable module" : "Disable module")) { m_actionError = document.Error(); return false; }
     return true;
 }
 bool VfxSession::SetEmitterEnabled(const std::string& id,bool enabled)
 {
     m_actionError.clear();
     if (!document.EndEdit()) { m_actionError = document.Error(); return false; }
-    auto candidate = document.Asset();
+    NLS::VFX::System candidate; candidate.CopyAuthoringStateFrom(document.Asset());
     const auto emitter = std::find_if(candidate.emitters.begin(),candidate.emitters.end(),[&](const auto& value) { return value.settings.id == id; });
     if (emitter == candidate.emitters.end()) { m_actionError = "The emitter is no longer available."; return false; }
     emitter->enabled = enabled;
-    if (!document.Apply(std::move(candidate),enabled ? "Enable emitter" : "Disable emitter")) { m_actionError = document.Error(); return false; }
+    if (!document.Apply(candidate,enabled ? "Enable emitter" : "Disable emitter")) { m_actionError = document.Error(); return false; }
     return true;
 }
 }

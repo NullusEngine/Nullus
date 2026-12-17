@@ -2,11 +2,26 @@
 
 #include "Rendering/Entities/Camera.h"
 #include "Math/Matrix4.h"
+#include "Math/Vector4.h"
 
-namespace NLS::Render::Entities
+namespace NLS::Render
 {
+void Camera::SetTransparencySortMode(int mode)
+{if(mode==0||mode==1)m_transparencySortMode=mode;}
+void Camera::SetTransparencySortAxis(Maths::Vector3 axis)
+{
+    const double length=std::hypot(double(axis.x),double(axis.y),double(axis.z));
+    if(!std::isfinite(length)||length<1e-6)return;
+    m_transparencySortAxis={float(axis.x/length),float(axis.y/length),float(axis.z/length)};
+}
+float Camera::GetTransparencySortDistance(Maths::Vector3 worldPosition) const
+{
+    if(m_transparencySortMode==1)return worldPosition.x*m_transparencySortAxis.x+
+        worldPosition.y*m_transparencySortAxis.y+worldPosition.z*m_transparencySortAxis.z;
+    return -(m_viewMatrix*Maths::Vector4(worldPosition.x,worldPosition.y,worldPosition.z,1)).z;
+}
 Camera::Camera() :
-	m_projectionMode(Settings::EProjectionMode::PERSPECTIVE),
+	m_projectionMode(EProjectionMode::PERSPECTIVE),
 	m_fov(45.0f),
 	m_size(5.0f),
 	m_near(0.1f),
@@ -24,7 +39,7 @@ Camera::Camera() :
 
 Camera::Camera(Maths::Transform* p_transform) :
 	Entity{ p_transform },
-    m_projectionMode(Settings::EProjectionMode::PERSPECTIVE),
+    m_projectionMode(EProjectionMode::PERSPECTIVE),
 	m_fov(45.0f),
     m_size(5.0f),
 	m_near(0.1f),
@@ -138,12 +153,12 @@ const Maths::Matrix4& Camera::GetViewMatrix() const
 	return m_viewMatrix;
 }
 
-const Data::Frustum& Camera::GetFrustum() const
+const Frustum& Camera::GetFrustum() const
 {
 	return m_frustum;
 }
 
-const Data::Frustum* Camera::GetGeometryFrustum() const
+const Frustum* Camera::GetGeometryFrustum() const
 {
 	if (m_frustumGeometryCulling)
 	{
@@ -153,7 +168,7 @@ const Data::Frustum* Camera::GetGeometryFrustum() const
 	return nullptr;
 }
 
-const Data::Frustum* Camera::GetLightFrustum() const
+const Frustum* Camera::GetLightFrustum() const
 {
 	if (m_frustumLightCulling)
 	{
@@ -173,7 +188,7 @@ bool Camera::HasFrustumLightCulling() const
 	return m_frustumLightCulling;
 }
 
-Settings::EProjectionMode Camera::GetProjectionMode() const
+EProjectionMode Camera::GetProjectionMode() const
 {
     return m_projectionMode;
 }
@@ -257,7 +272,7 @@ void Camera::SetFrustumLightCulling(bool p_enable)
 	m_frustumLightCulling = p_enable;
 }
 
-void Camera::SetProjectionMode(Settings::EProjectionMode p_projectionMode)
+void Camera::SetProjectionMode(EProjectionMode p_projectionMode)
 {
     m_projectionMode = p_projectionMode;
 }
@@ -270,7 +285,6 @@ void Camera::SetVisibleLayerMask(const uint32_t p_layerMask)
 Maths::Matrix4 Camera::CalculateProjectionMatrix(uint16_t p_windowWidth, uint16_t p_windowHeight) const
 {
     using namespace Maths;
-    using namespace Settings;
 
     const auto ratio = p_windowWidth / static_cast<float>(p_windowHeight);
 
@@ -307,4 +321,4 @@ Maths::Matrix4 Camera::CalculateViewMatrix() const
 		return Maths::Matrix4::Identity;
 	}
 }
-} // namespace NLS::Render::Entities
+} // namespace NLS::Render

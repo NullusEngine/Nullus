@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	/**
 	* Defines the types that a uniform can take

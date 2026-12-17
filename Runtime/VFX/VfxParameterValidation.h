@@ -1,7 +1,7 @@
 #pragma once
 #include "VfxProgram.h"
 
-namespace NLS::VFX::Detail
+namespace NLS::VFX
 {
 using ParameterTypes = std::unordered_map<std::string,ValueType>;
 inline bool AddParameterType(ParameterTypes& types,const std::string& name,ValueType type,std::string& error)
@@ -14,7 +14,7 @@ inline bool AddParameterType(ParameterTypes& types,const std::string& name,Value
 inline bool AddParameterTypes(ParameterTypes& types,const Program& program,std::string& error)
 {
     for (const auto& parameter : program.parameters.entries)
-        if (!AddParameterType(types, parameter.name, Typed::ToValueType(parameter.type), error))
+        if (!AddParameterType(types, parameter.name, ToValueType(parameter.type), error))
             return false;
     return true;
 }

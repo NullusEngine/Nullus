@@ -12,15 +12,15 @@ namespace
         NLS_JOB_SAFETY_GUARANTEED_NO_SYNC_WAIT == 1,
         "C ABI safety constants are part of the stable binding contract.");
     static_assert(
-        static_cast<uint32_t>(NLS::Base::Jobs::JobCompletionStatus::Count) == 5u,
+        static_cast<uint32_t>(NLS::Base::JobCompletionStatus::Count) == 5u,
         "Update C binding completion status mapping when native completion statuses change.");
 
-    NLS::Base::Jobs::JobHandle ToNativeHandle(const NLS_BindingJobHandle& handle)
+    NLS::Base::JobHandle ToNativeHandle(const NLS_BindingJobHandle& handle)
     {
         return {handle.id, handle.generation};
     }
 
-    void FromNativeHandle(const NLS::Base::Jobs::JobHandle handle, NLS_BindingJobHandle& outHandle)
+    void FromNativeHandle(const NLS::Base::JobHandle handle, NLS_BindingJobHandle& outHandle)
     {
         outHandle.structSize = sizeof(NLS_BindingJobHandle);
         outHandle.version = kBindingVersion;
@@ -61,7 +61,7 @@ namespace
             return status;
 
         if (!IsDefaultHandle(handle) &&
-            !NLS::Base::Jobs::Internal::IsKnownJobHandle(ToNativeHandle(handle)))
+            !NLS::Base::IsKnownJobHandle(ToNativeHandle(handle)))
         {
             return NLS_JOB_STATUS_INVALID_HANDLE;
         }
@@ -80,44 +80,44 @@ namespace
             safetyPolicy == NLS_JOB_SAFETY_GUARANTEED_NO_SYNC_WAIT;
     }
 
-    NLS::Base::Jobs::JobPriority ToPriority(const uint32_t priority)
+    NLS::Base::JobPriority ToPriority(const uint32_t priority)
     {
         return priority == NLS_JOB_PRIORITY_HIGH
-            ? NLS::Base::Jobs::JobPriority::High
-            : NLS::Base::Jobs::JobPriority::Normal;
+            ? NLS::Base::JobPriority::High
+            : NLS::Base::JobPriority::Normal;
     }
 
-    NLS::Base::Jobs::JobSafetyPolicy ToSafetyPolicy(const uint32_t safetyPolicy)
+    NLS::Base::JobSafetyPolicy ToSafetyPolicy(const uint32_t safetyPolicy)
     {
         return safetyPolicy == NLS_JOB_SAFETY_GUARANTEED_NO_SYNC_WAIT
-            ? NLS::Base::Jobs::JobSafetyPolicy::GuaranteedNoSyncWait
-            : NLS::Base::Jobs::JobSafetyPolicy::MaySyncWait;
+            ? NLS::Base::JobSafetyPolicy::GuaranteedNoSyncWait
+            : NLS::Base::JobSafetyPolicy::MaySyncWait;
     }
 
-    NLS_JobStatusCode ToBindingCompletionStatus(const NLS::Base::Jobs::JobCompletionStatus status)
+    NLS_JobStatusCode ToBindingCompletionStatus(const NLS::Base::JobCompletionStatus status)
     {
         switch (status)
         {
-        case NLS::Base::Jobs::JobCompletionStatus::Succeeded:
+        case NLS::Base::JobCompletionStatus::Succeeded:
             return NLS_JOB_STATUS_OK;
-        case NLS::Base::Jobs::JobCompletionStatus::Cancelled:
+        case NLS::Base::JobCompletionStatus::Cancelled:
             return NLS_JOB_STATUS_CANCELLED;
-        case NLS::Base::Jobs::JobCompletionStatus::Failed:
-        case NLS::Base::Jobs::JobCompletionStatus::Pending:
+        case NLS::Base::JobCompletionStatus::Failed:
+        case NLS::Base::JobCompletionStatus::Pending:
             return NLS_JOB_STATUS_FAILED;
-        case NLS::Base::Jobs::JobCompletionStatus::Unknown:
+        case NLS::Base::JobCompletionStatus::Unknown:
             return NLS_JOB_STATUS_INVALID_HANDLE;
-        case NLS::Base::Jobs::JobCompletionStatus::Count:
+        case NLS::Base::JobCompletionStatus::Count:
             break;
         }
         return NLS_JOB_STATUS_INVALID_HANDLE;
     }
 
-    bool IsTerminalCompletionStatus(const NLS::Base::Jobs::JobCompletionStatus status)
+    bool IsTerminalCompletionStatus(const NLS::Base::JobCompletionStatus status)
     {
-        return status == NLS::Base::Jobs::JobCompletionStatus::Succeeded ||
-            status == NLS::Base::Jobs::JobCompletionStatus::Cancelled ||
-            status == NLS::Base::Jobs::JobCompletionStatus::Failed;
+        return status == NLS::Base::JobCompletionStatus::Succeeded ||
+            status == NLS::Base::JobCompletionStatus::Cancelled ||
+            status == NLS::Base::JobCompletionStatus::Failed;
     }
 }
 
@@ -126,10 +126,10 @@ NLS_JobStatusCode NLS_Jobs_GetWorkerCount(uint32_t* outWorkerCount)
     if (outWorkerCount == nullptr)
         return NLS_JOB_STATUS_INVALID_ARGUMENT;
 
-    if (!NLS::Base::Jobs::IsJobSystemInitialized())
+    if (!NLS::Base::IsJobSystemInitialized())
         return NLS_JOB_STATUS_NOT_INITIALIZED;
 
-    *outWorkerCount = NLS::Base::Jobs::GetJobWorkerCount();
+    *outWorkerCount = NLS::Base::GetJobWorkerCount();
     return NLS_JOB_STATUS_OK;
 }
 
@@ -149,14 +149,14 @@ NLS_JobStatusCode NLS_Jobs_Schedule(
     if (!IsValidPriority(desc->priority) || !IsValidSafetyPolicy(desc->safetyPolicy))
         return NLS_JOB_STATUS_INVALID_ARGUMENT;
 
-    if (!NLS::Base::Jobs::IsJobSystemInitialized())
+    if (!NLS::Base::IsJobSystemInitialized())
         return NLS_JOB_STATUS_NOT_INITIALIZED;
 
     const auto dependencyStatus = ValidateDependency(desc->dependency);
     if (dependencyStatus != NLS_JOB_STATUS_OK)
         return dependencyStatus;
 
-    NLS::Base::Jobs::JobScheduleDesc nativeDesc;
+    NLS::Base::JobScheduleDesc nativeDesc;
     nativeDesc.function = desc->callback;
     nativeDesc.userData = desc->userData;
     nativeDesc.dependency = ToNativeHandle(desc->dependency);
@@ -164,7 +164,7 @@ NLS_JobStatusCode NLS_Jobs_Schedule(
     nativeDesc.safetyPolicy = ToSafetyPolicy(desc->safetyPolicy);
     nativeDesc.debugName = desc->debugName;
 
-    const auto handle = NLS::Base::Jobs::ScheduleJob(nativeDesc);
+    const auto handle = NLS::Base::ScheduleJob(nativeDesc);
     if (handle.id == 0u)
         return NLS_JOB_STATUS_INVALID_ARGUMENT;
 
@@ -188,7 +188,7 @@ NLS_JobStatusCode NLS_Jobs_ScheduleForEach(
     if (!IsValidPriority(desc->priority) || !IsValidSafetyPolicy(desc->safetyPolicy))
         return NLS_JOB_STATUS_INVALID_ARGUMENT;
 
-    if (!NLS::Base::Jobs::IsJobSystemInitialized())
+    if (!NLS::Base::IsJobSystemInitialized())
         return NLS_JOB_STATUS_NOT_INITIALIZED;
 
     const auto dependencyStatus = ValidateDependency(desc->dependency);
@@ -201,7 +201,7 @@ NLS_JobStatusCode NLS_Jobs_ScheduleForEach(
         return NLS_JOB_STATUS_OK;
     }
 
-    NLS::Base::Jobs::JobForEachDesc nativeDesc;
+    NLS::Base::JobForEachDesc nativeDesc;
     nativeDesc.function = desc->callback;
     nativeDesc.userData = desc->userData;
     nativeDesc.iterationCount = desc->iterationCount;
@@ -212,7 +212,7 @@ NLS_JobStatusCode NLS_Jobs_ScheduleForEach(
     nativeDesc.safetyPolicy = ToSafetyPolicy(desc->safetyPolicy);
     nativeDesc.debugName = desc->debugName;
 
-    const auto handle = NLS::Base::Jobs::ScheduleJobForEach(nativeDesc);
+    const auto handle = NLS::Base::ScheduleJobForEach(nativeDesc);
     if (handle.id == 0u)
         return NLS_JOB_STATUS_INVALID_ARGUMENT;
 
@@ -231,16 +231,16 @@ NLS_JobStatusCode NLS_Jobs_IsCompleted(
     if (status != NLS_JOB_STATUS_OK)
         return status;
 
-    if (!IsDefaultHandle(*handle) && !NLS::Base::Jobs::IsJobSystemInitialized())
+    if (!IsDefaultHandle(*handle) && !NLS::Base::IsJobSystemInitialized())
         return NLS_JOB_STATUS_NOT_INITIALIZED;
 
     if (!IsDefaultHandle(*handle) &&
-        !NLS::Base::Jobs::Internal::IsKnownJobHandle(ToNativeHandle(*handle)))
+        !NLS::Base::IsKnownJobHandle(ToNativeHandle(*handle)))
     {
         return NLS_JOB_STATUS_INVALID_HANDLE;
     }
 
-    *outCompleted = NLS::Base::Jobs::IsCompleted(ToNativeHandle(*handle)) ? 1u : 0u;
+    *outCompleted = NLS::Base::IsCompleted(ToNativeHandle(*handle)) ? 1u : 0u;
     return NLS_JOB_STATUS_OK;
 }
 
@@ -256,15 +256,15 @@ NLS_JobStatusCode NLS_Jobs_Complete(NLS_BindingJobHandle* handle)
     if (IsDefaultHandle(*handle))
         return NLS_JOB_STATUS_OK;
 
-    if (!NLS::Base::Jobs::IsJobSystemInitialized())
+    if (!NLS::Base::IsJobSystemInitialized())
         return NLS_JOB_STATUS_NOT_INITIALIZED;
 
     auto nativeHandle = ToNativeHandle(*handle);
-    if (!NLS::Base::Jobs::Internal::IsKnownJobHandle(nativeHandle))
+    if (!NLS::Base::IsKnownJobHandle(nativeHandle))
         return NLS_JOB_STATUS_INVALID_HANDLE;
 
-    NLS::Base::Jobs::CompleteNoClear(nativeHandle);
-    const auto completionStatus = NLS::Base::Jobs::Internal::GetJobCompletionStatus(nativeHandle);
+    NLS::Base::CompleteNoClear(nativeHandle);
+    const auto completionStatus = NLS::Base::GetJobCompletionStatus(nativeHandle);
     if (IsTerminalCompletionStatus(completionStatus))
     {
         nativeHandle = {};
@@ -285,14 +285,14 @@ NLS_JobStatusCode NLS_Jobs_ClearWithoutSync(NLS_BindingJobHandle* handle)
     if (IsDefaultHandle(*handle))
         return NLS_JOB_STATUS_OK;
 
-    if (!NLS::Base::Jobs::IsJobSystemInitialized())
+    if (!NLS::Base::IsJobSystemInitialized())
         return NLS_JOB_STATUS_NOT_INITIALIZED;
 
     auto nativeHandle = ToNativeHandle(*handle);
-    if (!NLS::Base::Jobs::Internal::IsKnownJobHandle(nativeHandle))
+    if (!NLS::Base::IsKnownJobHandle(nativeHandle))
         return NLS_JOB_STATUS_INVALID_HANDLE;
 
-    NLS::Base::Jobs::ClearWithoutSync(nativeHandle);
+    NLS::Base::ClearWithoutSync(nativeHandle);
     FromNativeHandle(nativeHandle, *handle);
     return NLS_JOB_STATUS_OK;
 }

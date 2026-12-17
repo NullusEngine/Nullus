@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "org.nullus.sample.assettools",
+  "name": "Asset Tools",
+  "version": "1.0.0",
+  "engineVersion": "^1.0.0",
+  "pluginApiVersion": 1,
+  "description": "SDK-only Inspector, localization importer and build processor examples.",
+  "modules": [{"name":"AssetTools","type":"Developer","loadingPhase":"PreEngine","hosts":["Editor","NullusBuild"],"binary":"Binaries/NullusAssetTools","safeUnload":true,"projectReinitialization":true}],
+  "dependencies": [],
+  "content": [],
+  "canPackage": true
+}

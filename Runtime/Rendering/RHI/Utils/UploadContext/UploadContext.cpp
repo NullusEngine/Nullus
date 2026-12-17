@@ -8,7 +8,7 @@
 #include "Rendering/RHI/Core/RHIResource.h"
 #include "Rendering/RHI/Utils/UploadContext/TextureUploadRegion.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     namespace
     {
@@ -349,6 +349,9 @@ namespace NLS::Render::RHI
             {
                 if (request.destination == nullptr || request.data == nullptr || request.size == 0)
                     return "UploadBuffer request is missing destination, data, or size";
+                const auto destinationSize = request.destination->GetDesc().size;
+                if (request.destinationOffset > destinationSize || request.size > destinationSize - request.destinationOffset)
+                    return "UploadBuffer range is outside the destination buffer";
                 if (request.destination->GetDesc().memoryUsage != MemoryUsage::GPUOnly)
                     return "UploadBuffer destination uses " +
                         MemoryUsageName(request.destination->GetDesc().memoryUsage) +

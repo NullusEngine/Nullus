@@ -1,5 +1,7 @@
 #include "BuildReport.h"
 
+#include "Core/Filesystem/FileSystem.h"
+
 #include "Assets/ArtifactManifest.h"
 
 #include <algorithm>
@@ -251,9 +253,20 @@ std::optional<BuildReport> BuildReport::FromJson(const std::string& json, std::s
 
 bool BuildReport::Save(const std::filesystem::path& path, std::string* error) const
 {
-    std::error_code directoryError;
+    // As in BuildProfileIO: a directory that cannot be created must be named, not turned into
+    // "cannot write the report" against a file the reader will find missing for another reason.
     if (!path.parent_path().empty())
-        std::filesystem::create_directories(path.parent_path(), directoryError);
+    {
+        std::string directoryDiagnostics;
+        if (!NLS::Core::GetFileSystem().CreatePath(path.parent_path().string(),
+                &directoryDiagnostics))
+        {
+            if (error != nullptr)
+                *error = "cannot create the build report directory '" +
+                    path.parent_path().string() + "' (" + directoryDiagnostics + ")";
+            return false;
+        }
+    }
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
     if (!output)
     {
@@ -305,7 +318,7 @@ std::string ComputeFileSha256(const std::filesystem::path& path)
     std::ifstream stream(path, std::ios::binary);
     if (!stream)
         return {};
-    NLS::Core::Assets::Sha256Hasher hasher;
+    NLS::Core::Sha256Hasher hasher;
     std::vector<uint8_t> buffer(256u * 1024u);
     while (stream)
     {
@@ -316,12 +329,12 @@ std::string ComputeFileSha256(const std::filesystem::path& path)
     }
     if (stream.bad())
         return {};
-    return NLS::Core::Assets::ToHexString(hasher.Finalize());
+    return NLS::Core::ToHexString(hasher.Finalize());
 }
 
 std::string ComputeStringSha256(const std::string& text)
 {
-    return NLS::Core::Assets::ToHexString(NLS::Core::Assets::ComputeSha256(
+    return NLS::Core::ToHexString(NLS::Core::ComputeSha256(
         reinterpret_cast<const uint8_t*>(text.data()),
         text.size()));
 }

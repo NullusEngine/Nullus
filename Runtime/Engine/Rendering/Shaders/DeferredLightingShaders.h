@@ -3,11 +3,11 @@
 #include "EngineDef.h"
 #include "Rendering/Resources/ShaderType.h"
 
-namespace NLS::Render::Engine::Shaders
+namespace NLS::Render
 {
     class NLS_ENGINE_API DeferredLightingPS
     {
     public:
-        static const Resources::ShaderType& GetStaticShaderType();
+        static const ShaderType& GetStaticShaderType();
     };
 }

@@ -5,13 +5,13 @@
 
 #include <string>
 
-namespace NLS::Engine::SceneSystem
+namespace NLS::Engine
 {
 class Scene;
 class SceneManager;
 }
 
-namespace NLS::Windowing::Inputs
+namespace NLS::Windowing
 {
 class InputManager;
 }
@@ -41,12 +41,12 @@ public:
     static bool ReadMouseButton(int button, int transition = 0);
     static Maths::Vector2 ReadMousePosition();
     static Maths::Vector2 ReadMouseScroll();
-    static void SetScene(NLS::Engine::SceneSystem::Scene* scene);
-    static NLS::Engine::SceneSystem::Scene* GetScene();
-    static void SetSceneManager(NLS::Engine::SceneSystem::SceneManager* sceneManager);
-    static NLS::Engine::SceneSystem::SceneManager* GetSceneManager();
-    static void SetInputManager(NLS::Windowing::Inputs::InputManager* input);
-    static NLS::Windowing::Inputs::InputManager* GetInputManager();
+    static void SetScene(NLS::Engine::Scene* scene);
+    static NLS::Engine::Scene* GetScene();
+    static void SetSceneManager(NLS::Engine::SceneManager* sceneManager);
+    static NLS::Engine::SceneManager* GetSceneManager();
+    static void SetInputManager(NLS::Windowing::InputManager* input);
+    static NLS::Windowing::InputManager* GetInputManager();
 
     static float GetTimeScale();
     static void SetTimeScale(float value);

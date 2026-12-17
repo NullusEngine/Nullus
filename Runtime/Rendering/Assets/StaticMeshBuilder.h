@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
 struct StaticMeshLODBuildResult
 {

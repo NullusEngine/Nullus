@@ -14,7 +14,7 @@
 #include "Rendering/ShaderLab/ShaderLabDiagnostic.h"
 #include "Rendering/ShaderLab/ShaderLabSourceLocation.h"
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     using ShaderLabFloat4 = std::array<float, 4>;
 
@@ -70,9 +70,9 @@ namespace NLS::Render::ShaderLab
     {
         ShaderLabCullMode cullMode = ShaderLabCullMode::Back;
         bool depthWrite = true;
-        NLS::Render::Settings::EComparaisonAlgorithm depthCompare =
-            NLS::Render::Settings::EComparaisonAlgorithm::LESS;
-        NLS::Render::RHI::RHIBlendStateDesc blend{};
+        NLS::Render::EComparaisonAlgorithm depthCompare =
+            NLS::Render::EComparaisonAlgorithm::LESS;
+        NLS::Render::RHIBlendStateDesc blend{};
     };
 
     struct NLS_RENDER_API ShaderLabPassDesc
@@ -107,6 +107,6 @@ namespace NLS::Render::ShaderLab
 
     NLS_RENDER_API const char* ToString(ShaderLabPropertyType type);
     NLS_RENDER_API const char* ToString(ShaderLabCullMode mode);
-    NLS_RENDER_API NLS::Render::Settings::ECullFace ToRhiCullFace(ShaderLabCullMode mode);
-    NLS_RENDER_API NLS::Render::RHI::RHIRasterStateDesc ToRhiRasterState(ShaderLabCullMode mode);
+    NLS_RENDER_API NLS::Render::ECullFace ToRhiCullFace(ShaderLabCullMode mode);
+    NLS_RENDER_API NLS::Render::RHIRasterStateDesc ToRhiRasterState(ShaderLabCullMode mode);
 }

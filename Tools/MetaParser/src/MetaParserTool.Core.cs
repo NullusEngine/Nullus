@@ -121,7 +121,8 @@ internal static partial class MetaParserTool
                 EnumValues = (existing.EnumValues ?? []).Concat(type.EnumValues ?? [])
                     .DistinctBy(static value => value.Name)
                     .ToList(),
-                IsScriptable = existing.IsScriptable || type.IsScriptable
+                IsScriptable = existing.IsScriptable || type.IsScriptable,
+                IsEngineObject = existing.IsEngineObject || type.IsEngineObject
             };
         }
 
@@ -479,17 +480,22 @@ internal static partial class MetaParserTool
                 if (string.IsNullOrWhiteSpace(typeName))
                     continue;
 
-                result.Add(new ReflectBaseInfo(typeName));
+                result.Add(new ReflectBaseInfo(typeName, (baseType.Type.GetCanonicalType() as CppClass)?.SourceFile));
             }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"[MetaParser] Warning: skipping base on {cls.FullName}: {ex.Message}");
             }
         }
+        CollectNearestReflectedBases(cls, new HashSet<CppClass>(),
+            new Dictionary<string, CppType>(StringComparer.Ordinal), result);
         return result.DistinctBy(x => x.TypeName).ToList();
     }
 
-    private static List<ReflectFieldInfo> ExtractFields(CppClass cls, IReadOnlyDictionary<string, List<string>> visibleTypes)
+    private static List<ReflectFieldInfo> ExtractFields(
+        CppClass cls,
+        IReadOnlyDictionary<string, List<string>> visibleTypes,
+        IReadOnlyDictionary<string, List<string>> metaPropertyTypes)
     {
         var result = new List<ReflectFieldInfo>();
         var accessorCandidates = ExtractAccessorCandidates(cls, visibleTypes);
@@ -528,7 +534,7 @@ internal static partial class MetaParserTool
                         binding.GetterExpression,
                         binding.SetterExpression,
                         false,
-                        ExtractPropertyMetas(propertyAttributes),
+                        ExtractMetas(propertyAttributes, "Property", cls, metaPropertyTypes),
                         HasScriptableMetadata(propertyAttributes, "Property")));
                     continue;
                 }
@@ -554,7 +560,7 @@ internal static partial class MetaParserTool
                     $"&{cls.FullName}::{field.Name}",
                     $"&{cls.FullName}::{field.Name}",
                     isPrivateField,
-                    ExtractPropertyMetas(propertyAttributes),
+                    ExtractMetas(propertyAttributes, "Property", cls, metaPropertyTypes),
                     HasScriptableMetadata(propertyAttributes, "Property")));
             }
             catch (Exception ex)
@@ -568,9 +574,12 @@ internal static partial class MetaParserTool
         return result;
     }
 
-    private static List<ReflectMethodInfo> ExtractMethods(CppClass cls, IReadOnlyDictionary<string, List<string>> visibleTypes)
+    private static List<ReflectMethodInfo> ExtractMethods(
+        CppClass cls,
+        IReadOnlyDictionary<string, List<string>> visibleTypes,
+        IReadOnlyDictionary<string, List<string>> metaPropertyTypes)
     {
-        var candidateMethods = ExtractMethodCandidates(cls, visibleTypes);
+        var candidateMethods = ExtractMethodCandidates(cls, visibleTypes, metaPropertyTypes);
 
         var inlineMethods = candidateMethods
             .Where(candidate => candidate.IsFunction)
@@ -581,15 +590,72 @@ internal static partial class MetaParserTool
                 candidate.IsPrivate,
                 candidate.ReturnTypeName,
                 candidate.ParameterTypeNames,
-                candidate.IsScriptable))
+                candidate.IsScriptable,
+                candidate.MethodMetas))
             .ToList();
+
+        var hiddenNames = cls.Functions.Select(static method => method.Name).ToHashSet(StringComparer.Ordinal);
+        var inherited = new List<(CppClass Owner, MethodCandidateInfo Method)>();
+        var ancestry = new HashSet<CppClass>(ReferenceEqualityComparer.Instance) { cls };
+
+        void CollectInheritedStaticMethods(CppClass derived, HashSet<string> hidden)
+        {
+            foreach (var baseType in derived.BaseTypes)
+            {
+                if (baseType.Visibility != CppVisibility.Public && baseType.Visibility != CppVisibility.Default)
+                    continue;
+                if (baseType.Type.GetCanonicalType() is not CppClass specialization)
+                    continue;
+
+                var baseClass = specialization.SpecializedTemplate ?? specialization;
+                if (!ancestry.Add(baseClass))
+                    continue;
+
+                var candidates = ExtractMethodCandidates(baseClass, visibleTypes, metaPropertyTypes, inheritableOnly: true);
+                foreach (var candidate in candidates)
+                {
+                    if (candidate.IsStatic && candidate.IsInheritable && !hidden.Contains(candidate.Name))
+                        inherited.Add((baseClass, candidate));
+                }
+
+                var baseHidden = new HashSet<string>(hidden, StringComparer.Ordinal);
+                baseHidden.UnionWith(baseClass.Functions.Select(static method => method.Name));
+                CollectInheritedStaticMethods(baseClass, baseHidden);
+                ancestry.Remove(baseClass);
+            }
+        }
+
+        CollectInheritedStaticMethods(cls, hiddenNames);
+        foreach (var group in inherited.GroupBy(static item => item.Method.Name, StringComparer.Ordinal))
+        {
+            var owners = group.Select(static item => item.Owner).Distinct<CppClass>(ReferenceEqualityComparer.Instance).ToList();
+            if (owners.Count > 1)
+                throw new FormatException($"Inherited reflected static function '{cls.FullName}::{group.Key}' is ambiguous.");
+
+            var owner = owners[0];
+            var overloaded = owner.Functions.Count(method => method.Name == group.Key) > 1;
+            foreach (var candidate in group.Select(static item => item.Method)
+                         .DistinctBy(static method => method.PointerExpression))
+            {
+                var pointer = overloaded
+                    ? candidate.PointerExpression.Replace($"&{owner.FullName}::", $"&{cls.FullName}::", StringComparison.Ordinal)
+                    : $"&{cls.FullName}::{candidate.Name}";
+                inlineMethods.Add(new ReflectMethodInfo(
+                    candidate.Name, pointer, true, false, candidate.ReturnTypeName,
+                    candidate.ParameterTypeNames, candidate.IsScriptable, candidate.MethodMetas));
+            }
+        }
 
         return inlineMethods
             .DistinctBy(static method => $"{method.IsStatic}:{method.Name}:{method.PointerExpression}")
             .ToList();
     }
 
-    private static List<MethodCandidateInfo> ExtractMethodCandidates(CppClass cls, IReadOnlyDictionary<string, List<string>> visibleTypes)
+    private static List<MethodCandidateInfo> ExtractMethodCandidates(
+        CppClass cls,
+        IReadOnlyDictionary<string, List<string>> visibleTypes,
+        IReadOnlyDictionary<string, List<string>> metaPropertyTypes,
+        bool inheritableOnly = false)
     {
         var methods = new List<MethodCandidateInfo>();
 
@@ -597,6 +663,10 @@ internal static partial class MetaParserTool
         {
             try
             {
+                var functionAttributes = GetMacroReflectionAttributes(method, "Function");
+                if (inheritableOnly && !HasMetadataToken(functionAttributes, "Function", "Inherit"))
+                    continue;
+
                 var propertyAttributes = GetMacroReflectionAttributes(method, "Property");
                 if (propertyAttributes.Count > 0)
                 {
@@ -606,7 +676,6 @@ internal static partial class MetaParserTool
                         "PROPERTY(Getter(Name), Setter(Name)) on that field.");
                 }
 
-                var functionAttributes = GetMacroReflectionAttributes(method, "Function");
                 foreach (var attribute in functionAttributes)
                 {
                     foreach (var token in SplitTopLevel(StripAttributeMarker(attribute, "Function"), ','))
@@ -633,7 +702,7 @@ internal static partial class MetaParserTool
                 }
                 if (method.Visibility != CppVisibility.Public && method.Visibility != CppVisibility.Default)
                     continue;
-                if (method.IsStatic || method.IsConstructor || method.IsDestructor)
+                if (method.IsConstructor || method.IsDestructor)
                     continue;
                 if (string.IsNullOrWhiteSpace(method.Name)
                     || method.Name.StartsWith("operator", StringComparison.Ordinal)
@@ -658,17 +727,25 @@ internal static partial class MetaParserTool
                     .Select(parameter => NormalizeAstSignatureTypeName(parameter.Type, cls, visibleTypes))
                     .ToList();
                 var isScriptable = HasScriptableMetadata(functionAttributes, "Function");
+                var isInheritable = HasMetadataToken(functionAttributes, "Function", "Inherit");
+                if (isInheritable && !method.IsStatic)
+                    throw new FormatException($"FUNCTION(Inherit) requires a static function on '{cls.FullName}::{method.Name}'.");
 
+                var pointerExpression = method.IsStatic
+                    ? $"static_cast<{signatureReturnTypeName} (*)({string.Join(", ", signatureParameterTypeNames)})>(&{cls.FullName}::{method.Name})"
+                    : BuildMethodPointerExpression(cls.FullName, method.Name, signatureReturnTypeName, signatureParameterTypeNames, method.IsConst);
                 methods.Add(new MethodCandidateInfo(
                     method.Name,
-                    BuildMethodPointerExpression(cls.FullName, method.Name, signatureReturnTypeName, signatureParameterTypeNames, method.IsConst),
+                    pointerExpression,
                     returnTypeName,
                     parameterTypeNames,
-                    false,
+                    method.IsStatic,
                     false,
                     method.IsConst,
                     isFunction,
-                    isScriptable));
+                    isScriptable,
+                    ExtractMetas(functionAttributes, "Function", cls, metaPropertyTypes),
+                    isInheritable));
             }
             catch (Exception ex)
             {
@@ -946,81 +1023,109 @@ internal static partial class MetaParserTool
         return matching[0];
     }
 
-    private static List<ReflectTypeMetaInfo> ExtractPropertyMetas(IEnumerable<string> propertyAttributes)
+    private static List<ReflectTypeMetaInfo> ExtractMetas(
+        IEnumerable<string> attributes,
+        string marker,
+        CppClass owner,
+        IReadOnlyDictionary<string, List<string>> metaPropertyTypes)
+        => ExtractMetas(attributes, marker, ExtractNamespace(owner.FullName, owner.Name), metaPropertyTypes);
+
+    private static List<ReflectTypeMetaInfo> ExtractMetas(
+        IEnumerable<string> attributes,
+        string marker,
+        string ownerNamespace,
+        IReadOnlyDictionary<string, List<string>> metaPropertyTypes)
     {
         var metas = new List<ReflectTypeMetaInfo>();
-        foreach (var attribute in propertyAttributes)
+        foreach (var attribute in attributes)
         {
-            var tokens = SplitTopLevel(StripAttributeMarker(attribute, "Property"), ',');
-            foreach (var token in tokens)
+            foreach (var token in SplitTopLevel(StripAttributeMarker(attribute, marker), ','))
             {
-                var trimmed = token.Trim();
-                if (string.IsNullOrWhiteSpace(trimmed))
-                    continue;
-                if (IsCppAstEmptyReflectionArgumentArtifact(trimmed))
+                if (IsCppAstEmptyReflectionArgumentArtifact(token))
                     continue;
 
-                // Accessor bindings are consumed by the property binding pass
-                // and never become runtime metadata.
-                if (TryParseMacroInvocation(trimmed, out var markerName, out _)
-                    && (string.Equals(markerName, "Getter", StringComparison.Ordinal)
-                        || string.Equals(markerName, "Setter", StringComparison.Ordinal)))
+                var name = token;
+                var arguments = string.Empty;
+                if (TryParseMacroInvocation(token, out var invokedName, out var invokedArguments))
                 {
+                    name = invokedName;
+                    arguments = invokedArguments;
+                }
+
+                // These arguments affect code generation, not runtime metadata.
+                if (name is "Getter" or "Setter" or "Scriptable" ||
+                    (marker == "Function" && name == "Inherit"))
+                    continue;
+
+                // The declaration side keeps the `Overlay(...)` spelling; the C++ metadata type
+        // is OverlayAttribute so it cannot be confused with the editor overlay base class.
+        var typeName = ResolveMetaPropertyType(AliasMetaPropertyName(name), ownerNamespace, metaPropertyTypes);
+                if (typeName is null)
+                {
+                    if (marker is "Property" or "Function")
+                        throw new FormatException(
+                            $"Unsupported {marker.ToUpperInvariant()} argument `{token}`. " +
+                            "Use a reflected MetaProperty type supported by this declaration.");
                     continue;
                 }
 
-                if (string.Equals(trimmed, "Scriptable", StringComparison.Ordinal))
-                    continue;
-                if (string.Equals(trimmed, "RequiresRestart", StringComparison.Ordinal))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::RequiresRestart", ""));
-                else if (TryParseRangeMeta(trimmed, out var rangeInitializer))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::Range", rangeInitializer));
-                else if (TryParseStringMeta(trimmed, "DisplayName", out var displayNameInitializer))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::DisplayName", displayNameInitializer));
-                else if (TryParseStringMeta(trimmed, "Tooltip", out var tooltipInitializer))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::Tooltip", tooltipInitializer));
-                else if (TryParseStringMeta(trimmed, "Header", out var headerInitializer))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::Header", headerInitializer));
-                else if (TryParseFiniteFloatMeta(trimmed, "Space", true, out var spaceInitializer))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::Space", spaceInitializer));
-                else if (TryParseFiniteFloatMeta(trimmed, "Min", false, out var minInitializer))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::Min", minInitializer));
-                else if (TryParseFiniteFloatMeta(trimmed, "Max", false, out var maxInitializer))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::Max", maxInitializer));
-                else if (string.Equals(trimmed, "Multiline", StringComparison.Ordinal))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::Multiline", ""));
-                else if (string.Equals(trimmed, "ReadOnly", StringComparison.Ordinal))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::ReadOnly", ""));
-                else if (string.Equals(trimmed, "HideInInspector", StringComparison.Ordinal))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::HideInInspector", ""));
-                else if (string.Equals(trimmed, "Flags", StringComparison.Ordinal))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::Flags", ""));
-                else if (string.Equals(trimmed, "ColorUsage", StringComparison.Ordinal))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::ColorUsage", ""));
-                else if (TryParseStringMeta(trimmed, "ReferenceTypeConstraint", out var referenceConstraintInitializer))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::ReferenceTypeConstraint", referenceConstraintInitializer));
-                else if (TryParseStringMeta(trimmed, "FormerlySerializedAs", out var formerlySerializedAsInitializer))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::FormerlySerializedAs", formerlySerializedAsInitializer));
-                else
-                    throw new FormatException(
-                        $"Unsupported PROPERTY argument `{trimmed}`. " +
-                        "PROPERTY accepts only metadata calls such as DisplayName(\"...\"), Getter(Name) or Setter(Name); " +
-                        "the reflected property name is always the annotated field name.");
+                var initializer = NormalizeMetaInitializer(typeName, arguments, token);
+                metas.Add(new ReflectTypeMetaInfo(typeName, initializer));
             }
         }
 
-        return metas
-            .DistinctBy(static meta => $"{meta.PropertyTypeName}:{meta.InitializerArguments}")
-            .ToList();
+        return metas.Distinct().ToList();
+    }
+
+    private static string AliasMetaPropertyName(string name)
+    {
+        return name == "Overlay" ? "OverlayAttribute" : name;
+    }
+
+    private static string? ResolveMetaPropertyType(
+        string name,
+        string ownerNamespace,
+        IReadOnlyDictionary<string, List<string>> metaPropertyTypes)
+    {
+        var simpleName = ExtractSimpleClassName(name);
+        if (!metaPropertyTypes.TryGetValue(simpleName, out var candidates))
+            return null;
+
+        if (name.StartsWith("::", StringComparison.Ordinal))
+            return candidates.Contains(name[2..], StringComparer.Ordinal) ? name[2..] : null;
+
+        foreach (var scope in EnumerateNamespaceSearchOrder(ownerNamespace))
+        {
+            var qualifiedName = $"{scope}::{name}";
+            if (candidates.Contains(qualifiedName, StringComparer.Ordinal))
+                return qualifiedName;
+        }
+
+        if (candidates.Contains(name, StringComparer.Ordinal))
+            return name;
+        if (name != simpleName)
+            return null;
+
+        var engineName = $"NLS::meta::{name}";
+        if (candidates.Contains(engineName, StringComparer.Ordinal))
+            return engineName;
+        if (candidates.Count == 1)
+            return candidates[0];
+
+        throw new FormatException(
+            $"Metadata `{name}` is ambiguous. Qualify one of these types: {string.Join(", ", candidates.Order(StringComparer.Ordinal))}.");
     }
 
     private static bool HasScriptableMetadata(IEnumerable<string> attributes, string marker)
+        => HasMetadataToken(attributes, marker, "Scriptable");
+
+    private static bool HasMetadataToken(IEnumerable<string> attributes, string marker, string expected)
     {
         foreach (var attribute in attributes)
         {
             foreach (var token in SplitTopLevel(StripAttributeMarker(attribute, marker), ','))
             {
-                if (string.Equals(token.Trim(), "Scriptable", StringComparison.Ordinal))
+                if (string.Equals(token.Trim(), expected, StringComparison.Ordinal))
                     return true;
             }
         }
@@ -1031,15 +1136,410 @@ internal static partial class MetaParserTool
         => token.StartsWith("=", StringComparison.Ordinal) &&
            token.Contains("System.Collections.Generic.List", StringComparison.Ordinal);
 
-    private static bool TryParseRangeMeta(string token, out string initializerArguments)
-    {
-        initializerArguments = string.Empty;
-        if (!token.StartsWith("Range(", StringComparison.Ordinal) ||
-            !token.EndsWith(")", StringComparison.Ordinal))
-            return false;
+    private static string NormalizeMetaInitializer(string typeName, string arguments, string token)
+        => typeName switch
+        {
+            "NLS::meta::Range" => NormalizeRangeInitializer(arguments, token),
+            "NLS::meta::Order" or "NLS::meta::Space" => NormalizeFiniteFloatInitializer(typeName, arguments, token, true),
+            "NLS::meta::Min" or "NLS::meta::Max" => NormalizeFiniteFloatInitializer(typeName, arguments, token, false),
+            // Overlay declarations have a fixed grammar: a malformed one is a generation
+            // error, not an overlay that silently falls back to defaults.
+            "NLS::meta::OverlayAttribute" => NormalizeOverlayInitializer(arguments, token),
+            _ => arguments
+        };
 
-        var body = token.Substring("Range(".Length, token.Length - "Range(".Length - 1);
-        var parts = SplitTopLevel(body, ',');
+    // Overlay(WindowType, "id", named arguments...)
+    //
+    // The overlay attribute is initialized with named fields:
+    //   displayName, ussName, defaultDisplay, defaultDockZone, defaultDockPosition,
+    //   defaultDockIndex, defaultLayout, defaultSize/minSize/maxSize, priority, group.
+    // Dock/layout/priority names are translated here, at generation time, so a typo fails this
+    // build instead of hiding an overlay.
+    //
+    // The legacy positional form Overlay(WindowType, "id", dock, order, width, height[, priority])
+    // is still accepted and mapped onto the same field set.
+    private static string NormalizeOverlayInitializer(string arguments, string token)
+    {
+        var parts = SplitTopLevel(arguments, ',');
+        if (parts.Count < 2)
+        {
+            throw new FormatException(
+                $"`{token}` must declare at least a window type and an overlay id.");
+        }
+
+        var windowType = parts[0].Trim();
+        if (windowType.Length == 0 || windowType.IndexOf('"') >= 0)
+            throw new FormatException($"`{token}`: the first argument must be a window type name, not a string literal.");
+
+        var id = parts[1].Trim();
+        if (id.Length < 3 || id[0] != '"' || id[id.Length - 1] != '"')
+            throw new FormatException($"`{token}`: the second argument must be a quoted overlay id such as \"Orientation\".");
+        if (id.Substring(1, id.Length - 2).Trim().Length == 0)
+            throw new FormatException($"`{token}`: the overlay id must not be empty.");
+
+        var named = false;
+        for (var i = 2; i < parts.Count; ++i)
+        {
+            if (IndexOfTopLevelAssignment(parts[i]) >= 0)
+            {
+                named = true;
+                break;
+            }
+        }
+
+        if (!named)
+            return NormalizeLegacyOverlayInitializer(windowType, id, parts, token);
+
+        for (var i = 2; i < parts.Count; ++i)
+        {
+            if (IndexOfTopLevelAssignment(parts[i]) < 0)
+                throw new FormatException(
+                    $"`{token}`: cannot mix positional and named Overlay arguments (`{parts[i].Trim()}`).");
+        }
+
+        // The defaults for a newly declared overlay.
+        var displayName = "\"\"";
+        var ussName = "\"\"";
+        var defaultDisplay = true;
+        var dockZone = 5;      // RightColumn
+        var dockPosition = 1;  // Bottom
+        var dockIndex = 2147483647;
+        var layout = 4;        // Panel
+        var defaultWidth = -1.0f;
+        var defaultHeight = -1.0f;
+        var minWidth = -1.0f;
+        var minHeight = -1.0f;
+        var maxWidth = -1.0f;
+        var maxHeight = -1.0f;
+        var priority = -100000;
+        var group = "\"\"";
+
+        for (var i = 2; i < parts.Count; ++i)
+        {
+            var part = parts[i];
+            var assignment = IndexOfTopLevelAssignment(part);
+            var key = part.Substring(0, assignment).Trim().ToLowerInvariant();
+            var value = part.Substring(assignment + 1).Trim();
+
+            switch (key)
+            {
+            case "displayname":
+                displayName = RequireOverlayStringLiteral(value, token, "displayName");
+                break;
+            case "ussname":
+                ussName = RequireOverlayStringLiteral(value, token, "ussName");
+                break;
+            case "defaultdisplay":
+                defaultDisplay = ParseOverlayBool(value, token, "defaultDisplay");
+                break;
+            case "defaultdockzone":
+                dockZone = ParseOverlayDockZone(value, token);
+                break;
+            case "defaultdockposition":
+                dockPosition = ParseOverlayDockPosition(value, token);
+                break;
+            case "defaultdockindex":
+                if (!int.TryParse(value, out dockIndex) || dockIndex < 0)
+                    throw new FormatException($"`{token}`: defaultDockIndex must be a non-negative integer.");
+                break;
+            case "defaultlayout":
+                layout = ParseOverlayLayout(value, token);
+                break;
+            case "defaultsize":
+            {
+                var size = ParseOverlaySize(value, token, "defaultSize");
+                defaultWidth = size.Width;
+                defaultHeight = size.Height;
+                break;
+            }
+            case "minsize":
+            {
+                var size = ParseOverlaySize(value, token, "minSize");
+                minWidth = size.Width;
+                minHeight = size.Height;
+                break;
+            }
+            case "maxsize":
+            {
+                var size = ParseOverlaySize(value, token, "maxSize");
+                maxWidth = size.Width;
+                maxHeight = size.Height;
+                break;
+            }
+            case "defaultwidth":
+                defaultWidth = ParseOverlayPositiveFloat(value, token, "defaultWidth");
+                break;
+            case "defaultheight":
+                defaultHeight = ParseOverlayPositiveFloat(value, token, "defaultHeight");
+                break;
+            case "minwidth":
+                minWidth = ParseOverlayPositiveFloat(value, token, "minWidth");
+                break;
+            case "minheight":
+                minHeight = ParseOverlayPositiveFloat(value, token, "minHeight");
+                break;
+            case "maxwidth":
+                maxWidth = ParseOverlayPositiveFloat(value, token, "maxWidth");
+                break;
+            case "maxheight":
+                maxHeight = ParseOverlayPositiveFloat(value, token, "maxHeight");
+                break;
+            case "priority":
+                priority = ParseOverlayPriority(value, token);
+                break;
+            case "group":
+                group = RequireOverlayStringLiteral(value, token, "group");
+                break;
+            default:
+                throw new FormatException(
+                    $"`{token}`: unknown Overlay field `{key}`. Use displayName, ussName, defaultDisplay, " +
+                    "defaultDockZone, defaultDockPosition, defaultDockIndex, defaultLayout, defaultSize, " +
+                    "minSize, maxSize, defaultWidth/Height, minWidth/Height, maxWidth/Height, priority or group.");
+            }
+        }
+
+        if (minWidth > 0f && maxWidth > 0f && minWidth > maxWidth)
+            throw new FormatException($"`{token}`: minSize width must not exceed maxSize width.");
+        if (minHeight > 0f && maxHeight > 0f && minHeight > maxHeight)
+            throw new FormatException($"`{token}`: minSize height must not exceed maxSize height.");
+
+        return BuildOverlayInitializer(windowType, id, displayName, ussName, dockZone, dockPosition,
+            dockIndex, layout, defaultDisplay, defaultWidth, defaultHeight,
+            minWidth, minHeight, maxWidth, maxHeight, priority, group);
+    }
+
+    private static string NormalizeLegacyOverlayInitializer(string windowType, string id, List<string> parts, string token)
+    {
+        if (parts.Count != 6 && parts.Count != 7)
+        {
+            throw new FormatException(
+                $"`{token}` must be Overlay(WindowType, \"id\", dock, order, width, height[, priority]) " +
+                $"or the named form. Received {parts.Count} argument(s).");
+        }
+
+        var dockZone = ParseOverlayDockZone(parts[2], token);
+        if (!int.TryParse(parts[3].Trim(), out var order) || order < 0)
+            throw new FormatException($"`{token}`: the order argument must be a non-negative integer.");
+        var width = ParseOverlayPositiveFloat(parts[4], token, "width");
+        var height = ParseOverlayPositiveFloat(parts[5], token, "height");
+        var priority = 0;
+        if (parts.Count == 7 && !int.TryParse(parts[6].Trim(), out priority))
+            throw new FormatException($"`{token}`: the priority argument must be an integer.");
+
+        return BuildOverlayInitializer(windowType, id, id, id, dockZone, /*dockPosition=*/0, order,
+            /*layout=*/4, /*defaultDisplay=*/true, width, height,
+            -1.0f, -1.0f, -1.0f, -1.0f, priority, "\"\"");
+    }
+
+    private static string BuildOverlayInitializer(string windowType, string id, string displayName,
+        string ussName, int dockZone, int dockPosition, int dockIndex, int layout,
+        bool defaultDisplay, float defaultWidth, float defaultHeight,
+        float minWidth, float minHeight, float maxWidth, float maxHeight,
+        int priority, string group)
+        => $"\"{windowType}\", {id}, {displayName}, {ussName}, {dockZone}, {dockPosition}, " +
+           $"{dockIndex}, {layout}, {(defaultDisplay ? "true" : "false")}, " +
+           $"{FloatLiteral(defaultWidth)}, {FloatLiteral(defaultHeight)}, " +
+           $"{FloatLiteral(minWidth)}, {FloatLiteral(minHeight)}, " +
+           $"{FloatLiteral(maxWidth)}, {FloatLiteral(maxHeight)}, {priority}, {group}";
+
+    private static string RequireOverlayStringLiteral(string raw, string token, string field)
+    {
+        var text = raw.Trim();
+        if (text.Length < 2 || text[0] != '"' || text[text.Length - 1] != '"')
+            throw new FormatException($"`{token}`: {field} must be a quoted string.");
+        return text;
+    }
+
+    private static bool ParseOverlayBool(string raw, string token, string field)
+    {
+        var text = raw.Trim();
+        if (bool.TryParse(text, out var value))
+            return value;
+        throw new FormatException($"`{token}`: {field} must be true or false.");
+    }
+
+    private static float ParseOverlayPositiveFloat(string raw, string token, string field)
+    {
+        if (!TryParseFiniteFloatLiteral(raw.Trim(), out var value) || value <= 0f)
+            throw new FormatException($"`{token}`: {field} must be a positive number.");
+        return value;
+    }
+
+    private static (float Width, float Height) ParseOverlaySize(string raw, string token, string field)
+    {
+        var text = raw.Trim();
+        if (text.Length >= 2 && text[0] == '{' && text[text.Length - 1] == '}')
+            text = text.Substring(1, text.Length - 2);
+        var parts = SplitTopLevel(text, ',');
+        if (parts.Count != 2 ||
+            !TryParseFiniteFloatLiteral(parts[0].Trim(), out var width) || width <= 0f ||
+            !TryParseFiniteFloatLiteral(parts[1].Trim(), out var height) || height <= 0f)
+        {
+            throw new FormatException($"`{token}`: {field} must be {{width, height}} with positive values.");
+        }
+        return (width, height);
+    }
+
+    private static int ParseOverlayDockZone(string raw, string token)
+    {
+        var value = raw.Trim().ToLowerInvariant();
+        switch (value)
+        {
+        case "lefttoolbar":
+        case "left":
+            return 0;
+        case "righttoolbar":
+        case "right":
+            return 1;
+        case "toptoolbar":
+        case "top":
+            return 2;
+        case "bottomtoolbar":
+        case "bottom":
+            return 3;
+        case "leftcolumn":
+            return 4;
+        case "rightcolumn":
+            return 5;
+        case "floating":
+            return 6;
+        case "leftdynamicpanel":
+            return 7;
+        case "rightdynamicpanel":
+            return 8;
+        default:
+            throw new FormatException(
+                $"`{token}`: unknown dock zone `{raw}`. Use LeftToolbar, RightToolbar, TopToolbar, " +
+                "BottomToolbar, LeftColumn, RightColumn, Floating, LeftDynamicPanel or RightDynamicPanel.");
+        }
+    }
+
+    private static int ParseOverlayDockPosition(string raw, string token)
+    {
+        var value = raw.Trim().ToLowerInvariant();
+        if (value == "top")
+            return 0;
+        if (value == "bottom")
+            return 1;
+        throw new FormatException($"`{token}`: defaultDockPosition must be Top or Bottom.");
+    }
+
+    private static int ParseOverlayLayout(string raw, string token)
+    {
+        switch (raw.Trim().ToLowerInvariant())
+        {
+        case "panel":
+            return 4;
+        case "horizontaltoolbar":
+        case "horizontal":
+            return 1;
+        case "verticaltoolbar":
+        case "vertical":
+            return 2;
+        default:
+            throw new FormatException(
+                $"`{token}`: defaultLayout must be Panel, HorizontalToolbar or VerticalToolbar.");
+        }
+    }
+
+    private static int ParseOverlayPriority(string raw, string token)
+    {
+        if (int.TryParse(raw.Trim(), out var value))
+            return value;
+        switch (raw.Trim().ToLowerInvariant())
+        {
+        case "tools": return 0;
+        case "toolcontexts": return 1;
+        case "toolsettings": return 2;
+        case "gridandsnap":
+        case "gridsnap": return 3;
+        case "drawmodes": return 5;
+        case "viewoptions": return 6;
+        case "search": return 11;
+        case "orientation": return 12;
+        case "cameras": return 13;
+        case "ainavigation": return 20;
+        case "lightingvisualization": return 31;
+        case "pbrvalidation": return 32;
+        case "lightingvisualizationcolor": return 33;
+        case "clothconstraints": return 41;
+        case "clothcollisions": return 42;
+        case "default": return -100000;
+        default:
+            throw new FormatException(
+                $"`{token}`: priority must be an integer or a declared OverlayPriority name.");
+        }
+    }
+
+    private static int IndexOfTopLevelAssignment(string text)
+    {
+        var parenDepth = 0;
+        var angleDepth = 0;
+        var braceDepth = 0;
+        var bracketDepth = 0;
+        var inString = false;
+        var stringDelimiter = '\0';
+
+        for (var i = 0; i < text.Length; ++i)
+        {
+            var ch = text[i];
+            if (inString)
+            {
+                if (ch == stringDelimiter)
+                    inString = false;
+                continue;
+            }
+
+            switch (ch)
+            {
+            case '\'':
+            case '"':
+                inString = true;
+                stringDelimiter = ch;
+                break;
+            case '(':
+                ++parenDepth;
+                break;
+            case ')':
+                --parenDepth;
+                break;
+            case '<':
+                ++angleDepth;
+                break;
+            case '>':
+                --angleDepth;
+                break;
+            case '{':
+                ++braceDepth;
+                break;
+            case '}':
+                --braceDepth;
+                break;
+            case '[':
+                ++bracketDepth;
+                break;
+            case ']':
+                --bracketDepth;
+                break;
+            case '=':
+                if (parenDepth == 0 && angleDepth == 0 && braceDepth == 0 && bracketDepth == 0)
+                    return i;
+                break;
+            }
+        }
+
+        return -1;
+    }
+
+    private static string FloatLiteral(float value)
+    {
+        var text = value.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+        return text.IndexOf('.') >= 0 ? text + "f" : text + ".0f";
+    }
+
+private static string NormalizeRangeInitializer(string arguments, string token)
+    {
+        var parts = SplitTopLevel(arguments, ',');
         if (parts.Count != 2 ||
             !TryParseFiniteFloatLiteral(parts[0], out var min) ||
             !TryParseFiniteFloatLiteral(parts[1], out var max))
@@ -1050,56 +1550,23 @@ internal static partial class MetaParserTool
         if (min > max)
             throw new FormatException($"Range metadata min must be less than or equal to max, got `{token}`.");
 
-        initializerArguments =
-            $"{FormatFloatInitializer(min)}, {FormatFloatInitializer(max)}";
-        return true;
+        return $"{FormatFloatInitializer(min)}, {FormatFloatInitializer(max)}";
     }
 
-    private static bool TryParseStringMeta(string token, string macroName, out string initializerArguments)
-    {
-        initializerArguments = string.Empty;
-        if (!TryParseMacroInvocation(token, out var parsedMacroName, out var macroBody) ||
-            !string.Equals(parsedMacroName, macroName, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        if (macroBody.Length < 2 || macroBody[0] != '"' || macroBody[^1] != '"')
-        {
-            throw new FormatException(
-                $"{macroName} metadata must be {macroName}(\"...\"), got `{token}`.");
-        }
-
-        initializerArguments = macroBody;
-        return true;
-    }
-
-    private static bool TryParseFiniteFloatMeta(
+    private static string NormalizeFiniteFloatInitializer(
+        string typeName,
+        string arguments,
         string token,
-        string macroName,
-        bool requireNonNegative,
-        out string initializerArguments)
+        bool requireNonNegative)
     {
-        initializerArguments = string.Empty;
-        if (!TryParseMacroInvocation(token, out var parsedMacroName, out var macroBody) ||
-            !string.Equals(parsedMacroName, macroName, StringComparison.Ordinal))
-        {
-            return false;
-        }
+        var name = ExtractSimpleClassName(typeName);
+        if (!TryParseFiniteFloatLiteral(arguments, out var value))
+            throw new FormatException($"{name} metadata must be {name}(<finite-number>), got `{token}`.");
 
-        if (!TryParseFiniteFloatLiteral(macroBody, out var value))
-        {
-            throw new FormatException(
-                $"{macroName} metadata must be {macroName}(<finite-number>), got `{token}`.");
-        }
         if (requireNonNegative && value < 0.0f)
-        {
-            throw new FormatException(
-                $"{macroName} metadata must not be negative, got `{token}`.");
-        }
+            throw new FormatException($"{name} metadata must not be negative, got `{token}`.");
 
-        initializerArguments = FormatFloatInitializer(value);
-        return true;
+        return FormatFloatInitializer(value);
     }
 
     private static bool TryParseFiniteFloatLiteral(string text, out float value)
@@ -1450,44 +1917,6 @@ internal static partial class MetaParserTool
         return separatorIndex < 0 ? trimmed : trimmed[..separatorIndex];
     }
 
-    private static List<ReflectTypeMetaInfo> ExtractTypeMetas(CppClass cls)
-    {
-        var metas = new List<ReflectTypeMetaInfo>();
-        foreach (var attribute in GetReflectionAttributes(cls, "Reflection"))
-        {
-            foreach (var token in SplitTopLevel(StripAttributeMarker(attribute, "Reflection"), ','))
-            {
-                var trimmed = token.Trim();
-                if (string.IsNullOrWhiteSpace(trimmed) ||
-                    string.Equals(trimmed, "Scriptable", StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                // CLASS metadata accepts both function-style declarations and
-                // marker declarations.  The latter must not be discarded just
-                // because it has no parentheses: component availability is
-                // resolved entirely through generated reflection metadata.
-                if (string.Equals(trimmed, "DisallowMultipleComponent", StringComparison.Ordinal))
-                {
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::DisallowMultipleComponent", string.Empty));
-                    continue;
-                }
-
-                if (!TryParseMacroInvocation(trimmed, out var macroName, out var macroArgs))
-                    continue;
-
-                if (string.Equals(macroName, "ComponentMenu", StringComparison.Ordinal))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::ComponentMenu", macroArgs.Trim()));
-                else if (string.Equals(macroName, "RequireComponent", StringComparison.Ordinal))
-                    metas.Add(new ReflectTypeMetaInfo("NLS::meta::RequireComponent", macroArgs.Trim()));
-            }
-        }
-
-        return metas
-            .DistinctBy(static meta => $"{meta.PropertyTypeName}:{meta.InitializerArguments}")
-            .ToList();
-    }
 
     private static string ExtractNamespace(string fullName, string className)
     {
@@ -1553,7 +1982,12 @@ internal static partial class MetaParserTool
         case CppPointerType pointer:
             return $"{GetAstTypeName(pointer.ElementType)}*";
         case CppTypedef typedef:
-            return !string.IsNullOrWhiteSpace(typedef.FullName) ? typedef.FullName : typedef.Name;
+            // A C++ alias shares the underlying type's reflection identity.
+            // Keep standard-library aliases such as std::string intact, since
+            // their implementation types are not the public serialized type.
+            var aliasName = !string.IsNullOrWhiteSpace(typedef.FullName) ? typedef.FullName : typedef.Name;
+            return aliasName.StartsWith("std::", StringComparison.Ordinal)
+                ? aliasName : GetAstTypeName(typedef.ElementType);
         case CppClass cls:
             return !string.IsNullOrWhiteSpace(cls.FullName) ? cls.FullName : cls.Name;
         case CppEnum cppEnum:

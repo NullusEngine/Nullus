@@ -5,7 +5,7 @@
 
 #include "Rendering/Entities/Drawable.h"
 
-namespace NLS::Render::Data
+namespace NLS::Render
 {
     struct DrawableInstanceCount
     {
@@ -14,7 +14,7 @@ namespace NLS::Render::Data
         bool fromMaterial = false;
     };
 
-    inline DrawableInstanceCount ResolveDrawableInstanceCount(const Entities::Drawable& drawable)
+    inline DrawableInstanceCount ResolveDrawableInstanceCount(const Drawable& drawable)
     {
         if (drawable.instanceCount != 0u)
             return { drawable.instanceCount, true, false };

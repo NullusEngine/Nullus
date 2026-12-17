@@ -3,16 +3,29 @@
 #include "GameObject.h"
 #include "Rendering/Entities/Camera.h"
 #include "SceneSystem/Scene.h"
+#include <cmath>
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
+void CameraComponent::SetTransparencySortMode(ETransparencySortMode value)
+{
+    if(value!=ETransparencySortMode::CameraDepth&&value!=ETransparencySortMode::CustomAxis)return;
+    transparencySortMode=value;if(m_camera)m_camera->SetTransparencySortMode(int(value));MarkRenderStateChanged();
+}
+void CameraComponent::SetTransparencySortAxis(Maths::Vector3 value)
+{
+    const double length=std::hypot(double(value.x),double(value.y),double(value.z));
+    if(!std::isfinite(length)||length<1e-6)return;
+    transparencySortAxis={float(value.x/length),float(value.y/length),float(value.z/length)};
+    if(m_camera)m_camera->SetTransparencySortAxis(transparencySortAxis);MarkRenderStateChanged();
+}
 struct CameraComponent::PresentationCamera
 {
     Maths::Transform pose;
-    Render::Entities::Camera camera{&pose};
+    Render::Camera camera{&pose};
 };
 
-Render::Entities::Camera* CameraComponent::GetRenderCamera()
+Render::Camera* CameraComponent::GetRenderCamera()
 {
     if (!m_camera || !m_owner) return m_camera;
     const auto* scene = m_owner->GetScene();
@@ -35,7 +48,7 @@ CameraComponent::CameraComponent()
 
 void CameraComponent::OnCreate()
 {
-		m_camera = new Render::Entities::Camera(&m_owner->GetTransform()->GetTransform());
+		m_camera = new Render::Camera(&m_owner->GetTransform()->GetTransform());
 		SetFov(fov);
 		SetSize(size);
 		SetNear(nearClip);
@@ -45,6 +58,7 @@ void CameraComponent::OnCreate()
 		SetFrustumLightCulling(frustumLightCulling);
 		SetProjectionMode(projectionMode);
 		SetVisibleLayers(visibleLayers);
+            SetTransparencySortMode(transparencySortMode);SetTransparencySortAxis(transparencySortAxis);
 }
 
 void CameraComponent::SetFov(float p_value)
@@ -95,7 +109,7 @@ void CameraComponent::SetFrustumLightCulling(bool p_enable)
 	MarkRenderStateChanged();
 }
 
-void CameraComponent::SetProjectionMode(Render::Settings::EProjectionMode p_projectionMode)
+void CameraComponent::SetProjectionMode(Render::EProjectionMode p_projectionMode)
 {
 		projectionMode = p_projectionMode;
 		if (m_camera)
@@ -154,7 +168,7 @@ bool CameraComponent::HasFrustumLightCulling() const
 		return frustumLightCulling;
 }
 
-Render::Settings::EProjectionMode CameraComponent::GetProjectionMode() const
+Render::EProjectionMode CameraComponent::GetProjectionMode() const
 {
 		return projectionMode;
 }
@@ -164,9 +178,9 @@ NLS::Engine::LayerMask CameraComponent::GetVisibleLayers() const
 		return visibleLayers;
 }
 
-Render::Entities::Camera* CameraComponent::GetCamera()
+Render::Camera* CameraComponent::GetCamera()
 {
 	return m_camera;
 }
-} // namespace NLS::Engine::Components
+} // namespace NLS::Engine
 

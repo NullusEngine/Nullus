@@ -5,22 +5,20 @@
 #include <string_view>
 #include <vector>
 
-#include <Json/json.hpp>
 #include <Math/Color.h>
 #include <Math/Vector2.h>
 #include <Reflection/ExternalReflectionRegistration.h>
 
-#include <Engine/UI/UIResourceReference.h>
+#include <UI/Documents/VisualTreeAsset.h>
 
-namespace NLS::Editor::UIDocumentTools
+namespace NLS::Editor
 {
     class UIDocumentDesignerModel;
 
     // Editor-only reflected view models for the UI document inspector.
     //
-    // The .ui JSON remains the single source of truth. These structs are
-    // transient editing copies consumed by Properties::PropertyPanel;
-    // changes are written back through UIDocumentDesignerModel so validation,
+    // These are transient inspector values backed by the authored asset.
+    // Changes are written back through UIDocumentDesignerModel so validation,
     // global undo and the runtime schema stay authoritative.
 
     enum class UIDocumentLayoutModeEdit : uint8_t
@@ -101,43 +99,42 @@ namespace NLS::Editor::UIDocumentTools
     {
         std::string text;
         bool password = false;
-        Engine::UI::UITextureReference texture;
-        Engine::UI::UIFontReference font;
+        NLS::UI::UITextureReference texture;
+        NLS::UI::UIFontReference font;
         UIDocumentNineSliceEdit nineSlice;
         uint64_t fontAssetId = 0u;
         uint32_t fontPixelSize = 16u;
         bool requiresRenderTarget = false;
     };
 
-    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentTools::UIDocumentLayoutModeEdit)
-    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentTools::UIDocumentDirectionEdit)
-    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentTools::UIDocumentAlignEdit)
-    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentTools::UIDocumentElementEdit)
-    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentTools::UIDocumentRectEdit)
-    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentTools::UIDocumentLayoutEdit)
-    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentTools::UIDocumentStyleEdit)
-    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentTools::UIDocumentNineSliceEdit)
-    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentTools::UIDocumentContentEdit)
+    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentLayoutModeEdit)
+    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentDirectionEdit)
+    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentAlignEdit)
+    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentElementEdit)
+    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentRectEdit)
+    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentLayoutEdit)
+    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentStyleEdit)
+    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentNineSliceEdit)
+    NLS_META_EXTERNAL_TYPE_NAME(NLS::Editor::UIDocumentContentEdit)
 
     // Registers the external types, enum labels and inspector metadata.
     void EnsureUIDocumentInspectorReflection();
 
     [[nodiscard]] bool IsTextLikeElement(std::string_view type);
 
-    [[nodiscard]] const char* ToJson(UIDocumentLayoutModeEdit value);
-    [[nodiscard]] const char* ToJson(UIDocumentDirectionEdit value);
-    [[nodiscard]] const char* ToJson(UIDocumentAlignEdit value);
-    [[nodiscard]] UIDocumentLayoutModeEdit LayoutModeFromJson(std::string_view value);
-    [[nodiscard]] UIDocumentDirectionEdit DirectionFromJson(std::string_view value);
-    [[nodiscard]] UIDocumentAlignEdit AlignFromJson(std::string_view value);
+    [[nodiscard]] const char* ToNxmlKeyword(UIDocumentLayoutModeEdit value);
+    [[nodiscard]] const char* ToNxmlKeyword(UIDocumentDirectionEdit value);
+    [[nodiscard]] const char* ToNxmlKeyword(UIDocumentAlignEdit value);
+    [[nodiscard]] UIDocumentLayoutModeEdit LayoutModeFromNxmlKeyword(std::string_view value);
+    [[nodiscard]] UIDocumentDirectionEdit DirectionFromNxmlKeyword(std::string_view value);
+    [[nodiscard]] UIDocumentAlignEdit AlignFromNxmlKeyword(std::string_view value);
 
-    // Reads from the node JSON with runtime defaults. `node` is the node object
-    // as it appears under "$.root..." in the document.
-    [[nodiscard]] UIDocumentElementEdit ReadElementEdit(const nlohmann::json& node);
-    [[nodiscard]] UIDocumentRectEdit ReadRectEdit(const nlohmann::json& node);
-    [[nodiscard]] UIDocumentLayoutEdit ReadLayoutEdit(const nlohmann::json& node);
-    [[nodiscard]] UIDocumentStyleEdit ReadStyleEdit(const nlohmann::json& node);
-    [[nodiscard]] UIDocumentContentEdit ReadContentEdit(const nlohmann::json& node);
+    // Reads the node's authored values and runtime defaults.
+    [[nodiscard]] UIDocumentElementEdit ReadElementEdit(const UI::VisualElementAsset& node);
+    [[nodiscard]] UIDocumentRectEdit ReadRectEdit(const UI::VisualElementAsset& node);
+    [[nodiscard]] UIDocumentLayoutEdit ReadLayoutEdit(const UI::VisualElementAsset& node);
+    [[nodiscard]] UIDocumentStyleEdit ReadStyleEdit(const UI::VisualElementAsset& node);
+    [[nodiscard]] UIDocumentContentEdit ReadContentEdit(const UI::VisualElementAsset& node);
 
     // Applies only the fields reported by ReflectedPropertyEdit::paths. All
     // calls go through SetNodePropertyOnSelection, so multi-selection edits are

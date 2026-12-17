@@ -1,88 +1,86 @@
-#include "Panels/Toolbar.h"
+﻿#include "Panels/Toolbar.h"
+#include "Panels/MainToolbarRegistry.h"
 
-#include "ImGui/imgui.h"
-
-#include <ServiceLocator.h>
-
-#include "Core/EditorActions.h"
-#include "Core/EditorResources.h"
+#include "Core/PlayModeController.h"
+#include "Core/EditorStyle.h"
+#include "Panels/SceneView.h"
 #include "Icons/Generated/IconIds.generated.h"
 #include "Icons/IconPainter.h"
-#include "UI/UIManager.h"
-#include "Settings/EditorSettings.h"
 #include "Shortcuts/EditorCommandInvocation.h"
 
-using namespace NLS;
+#include <UI/Controls/Button.h>
+#include <UI/Controls/Dropdown.h>
+#include <UI/Controls/Label.h>
 
-Editor::Panels::Toolbar::Toolbar
-(
-	const std::string& p_title,
-	bool p_opened,
-	const UI::PanelWindowSettings& p_windowSettings
-) : PanelWindow(p_title, p_opened, p_windowSettings)
+#include <algorithm>
+#include <array>
+#include <functional>
+
+namespace NLS::Editor
 {
-	m_editorModeChangedListener =
-		EDITOR_EVENT(EditorModeChangedEvent) += [this](Editor::Core::EditorActions::EEditorMode p_newMode)
-	{
-		m_mode = p_newMode;
-	};
-
-	EDITOR_EXEC(SetEditorMode(Editor::Core::EditorActions::EEditorMode::EDIT));
+namespace
+{
+void Place(UI::UIElement& element, const float x, const float y, const float width, const float height)
+{
+    UI::UILayoutParams layout;
+    layout.mode = UI::UILayoutMode::Absolute;
+    layout.offsetMin = {x, y};
+    layout.size = {width, height};
+    layout.clipChildren = true;
+    element.SetLayout(layout);
+}
 }
 
-Editor::Panels::Toolbar::~Toolbar()
+void AppendPlayToolbar(UI::UIElement& parent, const PlayModeController& play, const float width, const float top,
+    IconPainter* icons)
 {
-	EDITOR_EVENT(EditorModeChangedEvent) -= m_editorModeChangedListener;
-}
-
-void Editor::Panels::Toolbar::_Draw_Impl()
-{
-	NLS_SERVICE(UI::UIManager).PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 10));
-
-	UI::PanelWindow::_Draw_Impl();
-
-	NLS_SERVICE(UI::UIManager).PopStyleVar();
-}
-
-void Editor::Panels::Toolbar::DrawToolbarContent()
-{
-    auto& controller = EDITOR_EXEC(GetPlayModeController());
-    const auto state = controller.GetState();
-    const bool busy = controller.IsTransitioning();
-    const bool active = controller.IsActive();
-    const bool paused = state == Editor::Core::PlaySessionState::Paused;
-    const auto& tint=Settings::EditorSettings::GetGameViewSettingsObject().playTint;
-    auto& painter = EDITOR_CONTEXT(editorResources)->GetIconPainter();
-    auto& shortcuts = NLS_SERVICE(Shortcuts::EditorShortcutService);
-    const auto playHint = std::string(active ? "Stop (" : "Play (") + shortcuts.GetBindingDisplayText("editor.play") + ")";
-    const auto pauseHint = std::string(paused ? "Resume (" : "Pause (") + shortcuts.GetBindingDisplayText("editor.pause") + ")";
-    const auto stepHint = "Step (" + shortcuts.GetBindingDisplayText("editor.step") + ")";
-    auto draw = [&painter](const char* id, Icons::IconId icon, const char* tooltip, bool enabled)
-    {
-        Icons::IconButtonOptions options;
-        options.tooltip = tooltip;
-        options.enabled = enabled;
-        return painter.Button(id, icon, Icons::IconToken::Small, options);
+    const bool active = play.IsActive();
+    const bool controls = active && !play.IsTransitioning() && play.GetState() != PlaySessionState::Faulted;
+    const auto& metrics = GetEditorMetrics();
+    const float buttonWidth = 58.0f;
+    const float buttonHeight = metrics.controlHeight;
+    const float gap = metrics.toolbarGap;
+    float x = (std::max)(0.0f, (width - 3 * buttonWidth - 2 * gap) * 0.5f);
+    auto button = [&](const char* id, const char* title, const bool enabled, const bool selected,
+                      const std::string_view iconId) {
+        auto control = std::make_unique<UI::Button>(id);
+        control->SetText(title);
+        control->AddClass("editor-control");
+        control->AddClass("editor-play-control");
+        control->SetEnabled(enabled);
+        control->SetSelected(selected);
+        control->SetTooltip(title);
+        Place(*control, x, top, buttonWidth, buttonHeight);
+        if (icons != nullptr && !iconId.empty())
+        {
+            auto icon = icons->MakeIconElement(std::string(id) + "/icon", IconId{iconId}, {16.0f, 16.0f},
+                selected ? IconState::Selected : enabled ? IconState::Normal : IconState::Disabled);
+            if (icon)
+            {
+                Place(*icon, (buttonWidth - 16.0f) * 0.5f, 4.0f, 16.0f, 16.0f);
+                control->SetText(std::string{});
+                control->AddChild(std::move(icon));
+            }
+        }
+        if (enabled) control->AddEventListener(UI::UIEventType::Click, [id](UI::UIEvent&) {
+            InvokeEditorCommand(id, CommandSource::Toolbar);
+        });
+        parent.AddChild(std::move(control));
+        x += buttonWidth + gap;
     };
-    if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(tint.r,tint.g,tint.b,tint.a));
-    if (draw("##ToolbarPlay", active ? Icons::EditorIcons::ToolStop : Icons::EditorIcons::ToolPlay,
-        playHint.c_str(), !busy || active)) Shortcuts::InvokeEditorCommand("editor.play", Shortcuts::CommandSource::Toolbar);
-    if (active) ImGui::PopStyleColor();
-    ImGui::SameLine(0, 2);
-    if (paused) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(tint.r,tint.g,tint.b,tint.a));
-    if (draw("##ToolbarPause", Icons::EditorIcons::ToolPause, pauseHint.c_str(),
-        active && !busy && state != Editor::Core::PlaySessionState::Faulted))
+    button("editor.play", active ? "Stop" : "Play", active || !play.IsTransitioning(), active,
+        active ? ToolStop.value : ToolPlay.value);
+    button("editor.pause", "Pause", controls, play.GetState() == PlaySessionState::Paused, ToolPause.value);
+    button("editor.step", "Step", controls, false, ToolStepForward.value);
+
+    if (!play.GetError().empty() && x < width)
     {
-        Shortcuts::InvokeEditorCommand("editor.pause", Shortcuts::CommandSource::Toolbar);
+        auto error = std::make_unique<UI::Label>("play-error");
+        error->SetText(play.GetError());
+        Place(*error, x + gap, top, (std::max)(0.0f, width - x - gap), buttonHeight);
+        parent.AddChild(std::move(error));
     }
-    if (paused) ImGui::PopStyleColor();
-    ImGui::SameLine(0, 2);
-    if (draw("##ToolbarNext", Icons::EditorIcons::ToolStepForward, stepHint.c_str(),
-        active && !busy && state != Editor::Core::PlaySessionState::Faulted)) Shortcuts::InvokeEditorCommand("editor.step", Shortcuts::CommandSource::Toolbar);
-    if (state == Editor::Core::PlaySessionState::Faulted || !controller.GetError().empty())
-    {
-        ImGui::SameLine();
-        ImGui::TextUnformatted(state == Editor::Core::PlaySessionState::Faulted ? "Play failed: Stop to retry recovery" : "Play entry failed");
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", controller.GetError().c_str());
-    }
+    MainToolbarRegistry::Get().Append(parent, width);
+}
+
 }

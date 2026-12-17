@@ -1,16 +1,30 @@
 #include "InputSerialization.h"
+
+#include "Filesystem/FileSystemQuery.h"
+#include "InputReplaySerialization.h"
+#include "Assets/ArtifactWriter.h"
+#include "Assets/StructuredArtifactCodec.h"
+#include "Reflection/Variant.h"
+#include "Reflection/Enum.h"
+#include "Reflection/Field.h"
+#include "Reflection/RuntimeMetaProperties.h"
+#include "Serialize/AssetDefinitionSerializer.h"
+#include "Serialize/Serializer.h"
+#include "AssemblyCore.h"
 #include <Json/json.hpp>
+#include <algorithm>
 #include <fstream>
 #include <sstream>
 #include <cmath>
 #include <limits>
-#include <unordered_set>
+#include <charconv>
+#include <set>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
 #endif
 
-namespace NLS::Core::Inputs
+namespace NLS::Core
 {
 using namespace NLS::Input;
 using Json = nlohmann::json;
@@ -60,120 +74,223 @@ template<class T> Json Write(const T& value)
     else if constexpr (std::is_same_v<T, Guid>) return value.ToString();
     else return Json(value);
 }
-template<class T> bool Read(const Json& value, std::vector<T>& result)
-{
-    if (!value.is_array() || value.size() > 65536) return false;
-    result.clear(); result.reserve(value.size());
-    for (const auto& element : value) { T entry{}; if (!Read(element, entry)) return false; result.push_back(std::move(entry)); }
-    return true;
-}
-template<class T> Json Write(const std::vector<T>& value)
-{
-    Json array = Json::array();
-    for (const auto& entry : value) array.push_back(Write(entry));
-    return array;
-}
-// Declare specializations before vector readers instantiate dependent calls.
-template<> bool Read(const Json&, InputValue&);
-template<> bool Read(const Json&, ControlPath&);
-template<> bool Read(const Json&, ControlPart&);
-template<> bool Read(const Json&, Processor&);
-template<> bool Read(const Json&, Interaction&);
-template<> bool Read(const Json&, Chord&);
-template<> bool Read(const Json&, ActionDefinition&);
-template<> bool Read(const Json&, BindingDefinition&);
-template<> bool Read(const Json&, ContextDefinition&);
-template<> bool Read(const Json&, BindingOverride&);
-template<> Json Write(const InputValue&);
-template<> Json Write(const ControlPath&);
-template<> Json Write(const ControlPart&);
-template<> Json Write(const Processor&);
-template<> Json Write(const Interaction&);
-template<> Json Write(const Chord&);
-template<> Json Write(const ActionDefinition&);
-template<> Json Write(const BindingDefinition&);
-template<> Json Write(const ContextDefinition&);
-template<> Json Write(const BindingOverride&);
 
-// Field uses the vector overload as well (declared after its forward declaration).
-template<class T> bool ArrayField(const Json& object, const char* key, std::vector<T>& result)
+constexpr size_t MaximumInputArrayEntries = 65536u;
+
+void CheckInputArrayLimits(const Json& value, const size_t depth = 0u)
 {
-    if (!object.is_object()) return false;
-    const auto it = object.find(key); return it == object.end() || Read(*it, result);
+    if (depth > 96u) throw std::length_error("Input configuration nesting exceeds its limit.");
+    if (value.is_array())
+    {
+        if (value.size() > MaximumInputArrayEntries)
+            throw std::length_error("Input configuration array exceeds its limit.");
+        for (const auto& item : value) CheckInputArrayLimits(item, depth + 1u);
+    }
+    else if (value.is_object())
+    {
+        for (const auto& item : value.items()) CheckInputArrayLimits(item.value(), depth + 1u);
+    }
 }
-template<> bool Read(const Json& j, InputValue& v)
+
+// Legacy input files store vectors as arrays and enums as numbers. Traverse
+// reflected fields so these representations need no per-field dispatch.
+void TransformInputJson(const meta::Type type, Json& value, const bool toReflected)
 {
-    return j.is_array() && j.size() == 3 && Read(j[0], v.vector.x) && Read(j[1], v.vector.y) && Read(j[2], v.vector.z);
+    if (!type.IsValid()) throw std::invalid_argument("Input configuration type is not reflected.");
+    if (type.IsArray())
+    {
+        if (!value.is_array()) return;
+        for (auto& item : value) TransformInputJson(type.GetArrayType(), item, toReflected);
+        return;
+    }
+    if (type.IsEnum())
+    {
+        if (!toReflected && value.is_string())
+        {
+            const auto entry = type.GetEnum().GetValue(value.get<std::string>());
+            if (!entry.IsValid()) throw std::invalid_argument("Invalid input enumeration value.");
+            const auto& enumeration = type.GetEnum();
+            const auto bits = enumeration.GetBits(entry);
+            value = enumeration.GetUnderlyingType().IsSigned()
+                ? Json(static_cast<int64_t>(bits))
+                : Json(bits);
+        }
+        else if (toReflected && value.is_number_integer())
+        {
+            const auto underlying = type.GetEnum().GetUnderlyingType();
+            const auto size = underlying.GetSize();
+            if (underlying.IsSigned())
+            {
+                if (value.is_number_unsigned())
+                {
+                    const auto parsed = value.get<uint64_t>();
+                    const auto maximum = size < sizeof(int64_t)
+                        ? (uint64_t{1} << (size * 8u - 1u)) - 1u
+                        : static_cast<uint64_t>((std::numeric_limits<int64_t>::max)());
+                    if (parsed > maximum)
+                        throw std::invalid_argument("Input enumeration value is outside its underlying type range.");
+                }
+                else if (size < sizeof(int64_t))
+                {
+                    const auto parsed = value.get<int64_t>();
+                    const auto bits = static_cast<unsigned>(size * 8u);
+                    const auto minimum = -(int64_t{1} << (bits - 1u));
+                    const auto maximum = (int64_t{1} << (bits - 1u)) - 1;
+                    if (parsed < minimum || parsed > maximum)
+                        throw std::invalid_argument("Input enumeration value is outside its underlying type range.");
+                }
+            }
+            else
+            {
+                if (value.is_number_integer() && !value.is_number_unsigned() && value.get<int64_t>() < 0)
+                    throw std::invalid_argument("Input enumeration value is outside its underlying type range.");
+                const auto parsed = value.get<uint64_t>();
+                if (size < sizeof(uint64_t) && parsed >= (uint64_t{1} << (size * 8u)))
+                    throw std::invalid_argument("Input enumeration value is outside its underlying type range.");
+            }
+        }
+        return;
+    }
+    if (!toReflected && type.IsPrimitive() && !type.IsFloatingPoint() && value.is_number())
+    {
+        value = type.IsSigned() ? Json(value.get<int64_t>()) : Json(value.get<uint64_t>());
+        return;
+    }
+    if (type == NLS_TYPEOF(InputValue))
+    {
+        if (toReflected && value.is_array())
+            value = Json{{"vector", std::move(value)}};
+        else if (!toReflected)
+        {
+            auto vector = value.at("vector");
+            TransformInputJson(type.GetField("vector").GetType(), vector, false);
+            value = std::move(vector);
+            return;
+        }
+    }
+    if (type.GetKind() == meta::TypeKind::Vector3)
+    {
+        if (toReflected && value.is_array())
+        {
+            if (value.size() != 3u) throw std::invalid_argument("Input vector requires three components.");
+            value = Json{{"x", value[0]}, {"y", value[1]}, {"z", value[2]}};
+        }
+        else if (!toReflected)
+            value = Json::array({value.at("x"), value.at("y"), value.at("z")});
+        return;
+    }
+    if (!value.is_object() || type.IsPrimitive() || type.HasStringJsonCodec()) return;
+    for (const auto& field : type.GetFields())
+    {
+        const auto* former = field.GetMeta().GetProperty<meta::FormerlySerializedAs>();
+        auto found = value.find(field.GetName());
+        if (found == value.end() && toReflected && former) found = value.find(former->name);
+        if (found == value.end()) continue;
+        TransformInputJson(field.GetType(), *found, toReflected);
+        if (!toReflected && former)
+        {
+            auto fieldValue = std::move(*found);
+            value.erase(found);
+            value[former->name] = std::move(fieldValue);
+        }
+    }
 }
-template<> Json Write(const InputValue& v) { return Json::array({v.vector.x, v.vector.y, v.vector.z}); }
-template<> bool Read(const Json& j, ControlPath& v)
+
+void TransferInputDefinition(ObjectArchive& archive, InputDefinition& definition)
 {
-    return j.is_object() && Field(j, "device", v.device) && Field(j, "kind", v.kind) && Field(j, "control", v.control) && Field(j, "code", v.code) &&
-        static_cast<int>(v.device) <= 2 && static_cast<int>(v.kind) <= 6 &&
-        (v.kind != ControlKind::Button || v.control < 512) && (v.kind != ControlKind::Axis || v.control < 16);
+    archive.TransferField("version", definition.version);
+    archive.TransferField("id", definition.id);
+    if (archive.IsWriting())
+    {
+        if (definition.defaultContext.IsValid())
+            archive.TransferField("defaultContext", definition.defaultContext);
+    }
+    else if (archive.HasField("defaultContext"))
+        archive.TransferField("defaultContext", definition.defaultContext);
+    archive.TransferSequence("actions", definition.actions);
+    archive.TransferSequence("contexts", definition.contexts);
 }
-template<> Json Write(const ControlPath& v)
+
+void TransferBindingOverride(ObjectArchive& archive, BindingOverride& value)
 {
-    // Device handles are session-local. Profiles persist a device type/control,
-    // then InputUser pairing selects the player's actual physical device.
-    return {{"device", Write(v.device)}, {"kind", Write(v.kind)}, {"control", v.control}, {"code", v.code}};
+    meta::Variant fields(value, meta::variant_policy::NoCopy {});
+    archive.TransferObject(fields, {"chord"});
+    if (archive.IsWriting())
+    {
+        if (!value.chord || !archive.BeginObjectField("chord"))
+            return;
+        meta::Variant chord(*value.chord, meta::variant_policy::NoCopy {});
+        archive.TransferObject(chord);
+        archive.EndObject();
+        return;
+    }
+
+    if (!archive.BeginObjectField("chord"))
+    {
+        value.chord.reset();
+        return;
+    }
+    Chord chord;
+    meta::Variant chordValue(chord, meta::variant_policy::NoCopy {});
+    archive.TransferObject(chordValue);
+    archive.EndObject();
+    value.chord = std::move(chord);
 }
-template<> bool Read(const Json& j, ControlPart& v) { return j.is_object() && j.contains("path") && Read(j["path"], v.path) && Field(j, "contribution", v.contribution); }
-template<> Json Write(const ControlPart& v) { return {{"path", Write(v.path)}, {"contribution", Write(v.contribution)}}; }
-template<> bool Read(const Json& j, Processor& v)
+
+void TransferInputProfile(ObjectArchive& archive, InputProfile& profile)
 {
-    InputValue scale(1, 1, 1);
-    if (!j.is_object() || !Field(j, "kind", v.kind) || static_cast<int>(v.kind) > 4 || !Field(j, "scale", scale) || !Field(j, "minimum", v.minimum) || !Field(j, "maximum", v.maximum)) return false;
-    v.scale = scale.vector;
-    return v.minimum <= v.maximum;
+    archive.TransferField("version", profile.version);
+    archive.TransferSequence("overrides", profile.overrides, TransferBindingOverride);
+    archive.TransferField("pointerSensitivity", profile.pointerSensitivity);
+    archive.TransferField("gamepadSensitivity", profile.gamepadSensitivity);
+    archive.TransferSequence("unresolved", profile.unresolved, TransferBindingOverride);
 }
-template<> Json Write(const Processor& v) { return {{"kind", Write(v.kind)}, {"scale", Write(InputValue(v.scale.x, v.scale.y, v.scale.z))}, {"minimum", v.minimum}, {"maximum", v.maximum}}; }
-template<> bool Read(const Json& j, Interaction& v)
-{ return j.is_object() && Field(j, "kind", v.kind) && static_cast<int>(v.kind) <= 5 && Field(j, "duration", v.duration) && Field(j, "interval", v.interval) && Field(j, "count", v.count) && v.duration > 0 && v.interval > 0 && v.count > 0; }
-template<> Json Write(const Interaction& v) { return {{"kind", Write(v.kind)}, {"duration", v.duration}, {"interval", v.interval}, {"count", v.count}}; }
-template<> bool Read(const Json& j, Chord& v)
-{ return j.is_object() && ArrayField(j, "controls", v.controls) && Field(j, "modifiers", v.modifiers) && static_cast<int>(v.modifiers) < 32 && Field(j, "forbiddenModifiers", v.forbiddenModifiers) && static_cast<int>(v.forbiddenModifiers) < 32 && Field(j, "match", v.modifierMatch) && static_cast<int>(v.modifierMatch) <= 1 && Field(j, "matchModifiers", v.matchModifiers); }
-template<> Json Write(const Chord& v) { return {{"controls", Write(v.controls)}, {"modifiers", Write(v.modifiers)}, {"forbiddenModifiers", Write(v.forbiddenModifiers)}, {"match", Write(v.modifierMatch)}, {"matchModifiers", v.matchModifiers}}; }
-template<> bool Read(const Json& j, ActionDefinition& v)
+
+void TransformProfileChords(Json& source, const bool toReflected)
 {
-    return j.is_object() && j.contains("id") && Read(j["id"], v.id) && Field(j, "name", v.name) && Field(j, "type", v.type) && static_cast<int>(v.type) <= 3 &&
-        Field(j, "nature", v.nature) && static_cast<int>(v.nature) <= 2 && Field(j, "aggregation", v.aggregation) && static_cast<int>(v.aggregation) <= 1 &&
-        Field(j, "pressThreshold", v.pressThreshold) && Field(j, "releaseThreshold", v.releaseThreshold) && ArrayField(j, "processors", v.processors) && Field(j, "chord", v.chord) && Field(j, "interaction", v.interaction);
+    for (const auto* field : {"overrides", "unresolved"})
+    {
+        const auto entries = source.find(field);
+        if (entries == source.end())
+            continue;
+        if (!entries->is_array())
+            throw std::invalid_argument("Invalid input profile overrides.");
+        for (auto& entry : *entries)
+        {
+            if (!entry.is_object())
+                throw std::invalid_argument("Invalid input profile override.");
+            const auto chord = entry.find("chord");
+            if (chord != entry.end())
+                TransformInputJson(NLS_TYPEOF(Chord), *chord, toReflected);
+        }
+    }
 }
-template<> Json Write(const ActionDefinition& v)
+
+void TransformInputSourceJson(Json& source, InputActionsDefinition&)
 {
-    return {{"id", Write(v.id)}, {"name", v.name}, {"type", Write(v.type)}, {"nature", Write(v.nature)}, {"aggregation", Write(v.aggregation)},
-        {"pressThreshold", v.pressThreshold}, {"releaseThreshold", v.releaseThreshold}, {"processors", Write(v.processors)}, {"chord", Write(v.chord)}, {"interaction", Write(v.interaction)}};
+    TransformInputJson(NLS_TYPEOF(InputDefinition), source, true);
 }
-template<> bool Read(const Json& j, BindingDefinition& v)
+
+void TransformInputSourceJson(Json& source, InputProfileDefinition&)
 {
-    return j.is_object() && j.contains("id") && j.contains("action") && Read(j["id"], v.id) && Read(j["action"], v.action) &&
-        Field(j, "composite", v.composite) && static_cast<int>(v.composite) <= 3 && Field(j, "nature", v.nature) && static_cast<int>(v.nature) <= 2 &&
-        ArrayField(j, "parts", v.parts) && ArrayField(j, "processors", v.processors) && Field(j, "chord", v.chord) && Field(j, "hasInteraction", v.hasInteraction) && Field(j, "interaction", v.interaction);
+    TransformInputJson(NLS_TYPEOF(InputProfile), source, true);
+    TransformProfileChords(source, true);
 }
-template<> Json Write(const BindingDefinition& v)
+
+void CopyLegacyInputAsset(InputActionsDefinition& target, InputActionsDefinition& source)
 {
-    return {{"id", Write(v.id)}, {"action", Write(v.action)}, {"composite", Write(v.composite)}, {"nature", Write(v.nature)}, {"parts", Write(v.parts)},
-        {"processors", Write(v.processors)}, {"chord", Write(v.chord)}, {"hasInteraction", v.hasInteraction}, {"interaction", Write(v.interaction)}};
+    target.data = std::move(source.data);
+    target.compiledInput = std::move(source.compiledInput);
 }
-template<> bool Read(const Json& j, ContextDefinition& v)
+
+void CopyLegacyInputAsset(InputProfileDefinition& target, InputProfileDefinition& source)
 {
-    return j.is_object() && j.contains("id") && Read(j["id"], v.id) && Field(j, "name", v.name) && Field(j, "priority", v.priority) &&
-        Field(j, "consumption", v.consumption) && static_cast<int>(v.consumption) <= 3 && Field(j, "reacquire", v.reacquire) && static_cast<int>(v.reacquire) <= 1 && ArrayField(j, "bindings", v.bindings);
+    target.data = std::move(source.data);
 }
-template<> Json Write(const ContextDefinition& v) { return {{"id", Write(v.id)}, {"name", v.name}, {"priority", v.priority}, {"consumption", Write(v.consumption)}, {"reacquire", Write(v.reacquire)}, {"bindings", Write(v.bindings)}}; }
-template<> bool Read(const Json& j, BindingOverride& v)
-{
-    if (!j.is_object() || !j.contains("binding") || !Read(j["binding"], v.binding) || !Field(j, "state", v.state) || static_cast<int>(v.state) > 2 || !ArrayField(j, "parts", v.parts)) return false;
-    if (j.contains("chord")) { Chord chord; if (!Read(j["chord"], chord)) return false; v.chord = chord; }
-    return true;
-}
-template<> Json Write(const BindingOverride& v)
-{
-    Json result = {{"binding", Write(v.binding)}, {"state", Write(v.state)}, {"parts", Write(v.parts)}};
-    if (v.chord) result["chord"] = Write(*v.chord);
-    return result;
-}
+
+template<class Asset>
+bool ReadLegacyInputPayload(const Json& payload, std::string_view schema, Asset& result);
+
 bool ReadFile(const std::filesystem::path& path, std::string& content, std::vector<std::string>& diagnostics)
 {
     std::ifstream stream(path, std::ios::binary);
@@ -201,41 +318,496 @@ bool AtomicWrite(const std::filesystem::path& path, const std::string& text, std
     return true;
 }
 }
+namespace
+{
+template<class Asset>
+bool ReadInputSource(std::string_view source, const AssetId& assetId, const AssetTypeId& typeId,
+    std::string_view schemaId, uint32_t schemaVersion, Asset& result, std::vector<std::string>& diagnostics)
+{
+    AssemblyCore::Initialize();
+    if (source.size() > 64u * 1024u * 1024u)
+    {
+        diagnostics.emplace_back("Input configuration exceeds the configured size limit.");
+        return false;
+    }
+    Json parsed;
+    try
+    {
+        std::vector<std::set<std::string>> objectKeys;
+        parsed = Json::parse(source.begin(), source.end(), [&](int, Json::parse_event_t event, Json& value)
+        {
+            if (event == Json::parse_event_t::object_start)
+                objectKeys.emplace_back();
+            else if (event == Json::parse_event_t::key &&
+                !objectKeys.back().insert(value.get<std::string>()).second)
+                throw std::invalid_argument("Duplicate input definition field: " + value.get<std::string>());
+            else if (event == Json::parse_event_t::object_end)
+                objectKeys.pop_back();
+            return true;
+        });
+    }
+    catch (const std::exception& error)
+    {
+        diagnostics.push_back(error.what());
+        return false;
+    }
+
+    if (const auto format = parsed.is_object() ? parsed.find("format") : parsed.end();
+        parsed.is_object() && format != parsed.end())
+    {
+        const auto type = parsed.find("assetTypeId");
+        const auto id = parsed.find("assetId");
+        const auto schema = parsed.find("schemaId");
+        const auto version = parsed.find("schemaVersion");
+        const auto parsedId = id != parsed.end() && id->is_string()
+            ? Guid::TryParse(id->get_ref<const std::string&>()) : std::nullopt;
+        uint32_t envelopeSchemaVersion = 0u;
+        bool validEnvelopeSchemaVersion = false;
+        if (version != parsed.end() && version->is_number_integer())
+        {
+            const auto maximum = static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)());
+            if (version->is_number_unsigned())
+            {
+                const auto parsedVersion = version->get<uint64_t>();
+                validEnvelopeSchemaVersion = parsedVersion <= maximum;
+                if (validEnvelopeSchemaVersion)
+                    envelopeSchemaVersion = static_cast<uint32_t>(parsedVersion);
+            }
+            else
+            {
+                const auto parsedVersion = version->get<int64_t>();
+                validEnvelopeSchemaVersion = parsedVersion >= 0 && static_cast<uint64_t>(parsedVersion) <= maximum;
+                if (validEnvelopeSchemaVersion)
+                    envelopeSchemaVersion = static_cast<uint32_t>(parsedVersion);
+            }
+        }
+        if (!format->is_string() || format->get_ref<const std::string&>() != "Nullus.AssetDefinition" ||
+            type == parsed.end() || !type->is_string() ||
+            MakeAssetTypeId(type->get_ref<const std::string&>()) != MakeAssetTypeId(typeId.value) ||
+            !parsedId || !parsedId->IsValid() ||
+            (assetId.IsValid() && AssetId(*parsedId) != assetId) ||
+            schema == parsed.end() || !schema->is_string() || schema->get_ref<const std::string&>() != schemaId ||
+            !validEnvelopeSchemaVersion ||
+            (envelopeSchemaVersion != schemaVersion && envelopeSchemaVersion != 1u))
+        {
+            diagnostics.emplace_back("Input asset envelope identity or schema does not match the requested asset.");
+            return false;
+        }
+    }
+
+    auto* definitionValue = &parsed;
+    if (parsed.is_object())
+        if (auto value = parsed.find("value"); value != parsed.end() && value->is_object())
+            definitionValue = &*value;
+
+    Asset legacy;
+    try
+    {
+        if (ReadLegacyInputPayload(*definitionValue, schemaId, legacy))
+        {
+            CopyLegacyInputAsset(result, legacy);
+            return true;
+        }
+    }
+    catch (const std::exception& error)
+    {
+        diagnostics.push_back(error.what());
+        return false;
+    }
+
+    if (!definitionValue->is_object())
+    {
+        diagnostics.emplace_back("Input configuration must be an object.");
+        return false;
+    }
+    try
+    {
+        CheckInputArrayLimits(*definitionValue);
+        TransformInputSourceJson(*definitionValue, result);
+    }
+    catch (const std::exception& error)
+    {
+        diagnostics.push_back(error.what());
+        return false;
+    }
+
+    const auto normalizedSource = parsed.dump();
+    // Input asset deserializers validate a candidate before changing result.
+    meta::Variant target(result, meta::variant_policy::NoCopy {});
+    AssetDefinitionReadOptions options {typeId, assetId, std::string(schemaId), schemaVersion};
+    options.allowLegacyValue = true;
+    options.maxDepth = 96u;
+    std::vector<AssetDefinitionDiagnostic> errors;
+    bool loaded = AssetDefinitionSerializer::Deserialize(target, normalizedSource, options, errors);
+    const bool legacyVersion = !loaded && schemaVersion != 1u &&
+        std::any_of(errors.begin(), errors.end(), [](const auto& error)
+        { return error.code == "definition-schema-version-mismatch"; });
+    if (legacyVersion)
+    {
+        errors.clear();
+        options.expectedSchemaVersion = 1u;
+        loaded = AssetDefinitionSerializer::Deserialize(target, normalizedSource, options, errors);
+    }
+    if (!loaded)
+    {
+        for (const auto& error : errors) diagnostics.push_back(error.message);
+        if (errors.empty()) diagnostics.emplace_back("Input definition is invalid.");
+        return false;
+    }
+    return true;
+}
+
+template<class Asset>
+bool ReadLegacyInputPayload(const Json& payload, const std::string_view schema, Asset& result)
+{
+    const auto field = payload.find("serializedPayload");
+    if (field == payload.end()) return false;
+    if (!payload.contains("version") || payload["version"] != 1 || !field->is_string())
+        throw std::invalid_argument("Invalid legacy input definition.");
+    const auto& source = field->get_ref<const std::string&>();
+    const auto value = Json::parse(source, nullptr, false);
+    if (!value.is_object() || value.contains("format") || value.contains("serializedPayload"))
+        throw std::invalid_argument("Invalid legacy input payload.");
+    std::vector<std::string> diagnostics;
+    const std::string schemaName(schema);
+    if (!ReadInputSource(source, {}, MakeAssetTypeId(schemaName), schemaName,
+            Asset::DefinitionSchemaVersion, result, diagnostics))
+        throw std::invalid_argument(diagnostics.empty() ? "Invalid legacy input payload." : diagnostics.front());
+    return true;
+}
+
+template<class Asset>
+bool CompileInputAsset(std::string_view source, const AssetId& assetId, const AssetTypeId& typeId,
+    std::string_view schemaId, uint32_t schemaVersion, ArtifactType type, const char* loader,
+    ArtifactPayload& artifact, std::string& error)
+{
+    Asset definition;
+    std::vector<std::string> diagnostics;
+    if (!ReadInputSource(source, assetId, typeId, schemaId, schemaVersion, definition, diagnostics))
+    {
+        error = diagnostics.empty() ? "Input definition is invalid." : diagnostics.front();
+        return false;
+    }
+    ArtifactPayload result;
+    std::vector<AssetDefinitionDiagnostic> codecErrors;
+    if (!GenericStructuredArtifactCodec::Encode(meta::Variant(definition, meta::variant_policy::NoCopy {}),
+            {typeId, assetId, std::string(schemaId), schemaVersion}, result.payload, codecErrors))
+    {
+        error = codecErrors.empty() ? "Input artifact encoding failed." : codecErrors.front().message;
+        return false;
+    }
+    result.artifactType = type;
+    result.codecId = loader;
+    result.loaderId = loader;
+    result.subAssetKey = std::string(loader) + ":main";
+    artifact = std::move(result);
+    error.clear();
+    return true;
+}
+
+}
+
+void InputActionsDefinition::Transfer(ObjectArchive& archive)
+{
+    AssemblyCore::Initialize();
+    if (archive.IsWriting())
+    {
+        TransferInputDefinition(archive, data);
+        return;
+    }
+
+    InputActionsDefinition candidate;
+    TransferInputDefinition(archive, candidate.data);
+    std::vector<std::string> diagnostics;
+    auto compiled = CompiledInput::Compile(candidate.data, diagnostics);
+    if (!compiled)
+        throw std::invalid_argument(diagnostics.empty() ? "Invalid input actions." : diagnostics.front());
+    data = std::move(candidate.data);
+    compiledInput = std::move(compiled);
+}
+
+void InputProfileDefinition::Transfer(ObjectArchive& archive)
+{
+    AssemblyCore::Initialize();
+    if (archive.IsWriting())
+    {
+        TransferInputProfile(archive, data);
+        return;
+    }
+
+    InputProfile candidate;
+    TransferInputProfile(archive, candidate);
+    std::vector<std::string> diagnostics;
+    if (!ValidateInputProfile(candidate, diagnostics))
+        throw std::invalid_argument(diagnostics.empty() ? "Invalid input profile." : diagnostics.front());
+    data = std::move(candidate);
+}
+
 bool ParseInputDefinition(std::string_view text, InputDefinition& result, std::vector<std::string>& diagnostics)
 {
-    auto root = Json::parse(text.begin(), text.end(), nullptr, false);
-    InputDefinition value;
-    if (root.is_discarded() || !root.is_object() || !root.contains("version") || !root.contains("id") || !Read(root["version"], value.version) || value.version != 1 || !Read(root["id"], value.id) ||
-        !ArrayField(root, "actions", value.actions) || !ArrayField(root, "contexts", value.contexts) || !Field(root, "defaultContext", value.defaultContext))
-    { diagnostics.emplace_back("Invalid .inputactions data or unsupported version"); return false; }
-    if (!CompiledInput::Compile(value, diagnostics)) return false;
-    result = std::move(value); return true;
+    InputActionsDefinition definition;
+    if (!ReadInputSource(text, {}, MakeAssetTypeId("input-actions"), "input-actions",
+            InputActionsDefinition::DefinitionSchemaVersion, definition, diagnostics)) return false;
+    result = std::move(definition.data);
+    return true;
 }
+
 std::string SerializeInputDefinition(const InputDefinition& value)
 {
-    Json result = {{"version", value.version}, {"id", Write(value.id)}, {"actions", Write(value.actions)}, {"contexts", Write(value.contexts)}};
-    if (value.defaultContext.IsValid()) result["defaultContext"] = Write(value.defaultContext);
+    InputActionsDefinition definition;
+    definition.data = value;
+    std::vector<uint8_t> bytes;
+    std::string error;
+    if (!AssetDefinitionSerializer::SerializeTransfer(definition, SerializationFormat::JsonText, bytes, error))
+        throw std::invalid_argument(error);
+    auto result = Json::parse(bytes.begin(), bytes.end());
+    TransformInputJson(NLS_TYPEOF(InputDefinition), result, false);
     return result.dump(2);
 }
+
 bool ParseInputProfile(std::string_view text, InputProfile& result, std::vector<std::string>& diagnostics)
 {
-    auto root = Json::parse(text.begin(), text.end(), nullptr, false);
-    InputProfile value;
-    if (root.is_discarded() || !root.is_object() || !root.contains("version") || !Read(root["version"], value.version) || value.version != 1 ||
-        !ArrayField(root, "overrides", value.overrides) || !ArrayField(root, "unresolved", value.unresolved) || !Field(root, "pointerSensitivity", value.pointerSensitivity) || !Field(root, "gamepadSensitivity", value.gamepadSensitivity) || value.pointerSensitivity <= 0 || value.gamepadSensitivity <= 0)
-    { diagnostics.emplace_back("Invalid .inputprofile data or unsupported version"); return false; }
-    std::unordered_set<BindingId> ids;
-    for (const auto& entry : value.overrides) if (!ids.insert(entry.binding).second) { diagnostics.emplace_back("Duplicate profile BindingId"); return false; }
-    result = std::move(value); return true;
+    InputProfileDefinition definition;
+    if (!ReadInputSource(text, {}, MakeAssetTypeId("input-profile"), "input-profile",
+            InputProfileDefinition::DefinitionSchemaVersion, definition, diagnostics)) return false;
+    result = std::move(definition.data);
+    return true;
 }
+
 std::string SerializeInputProfile(const InputProfile& value)
-{ return Json({{"version", value.version}, {"pointerSensitivity", value.pointerSensitivity}, {"gamepadSensitivity", value.gamepadSensitivity}, {"overrides", Write(value.overrides)}, {"unresolved", Write(value.unresolved)}}).dump(2); }
+{
+    InputProfileDefinition definition;
+    definition.data = value;
+    std::vector<uint8_t> bytes;
+    std::string error;
+    if (!AssetDefinitionSerializer::SerializeTransfer(definition, SerializationFormat::JsonText, bytes, error))
+        throw std::invalid_argument(error);
+    auto result = Json::parse(bytes.begin(), bytes.end());
+    TransformInputJson(NLS_TYPEOF(InputProfile), result, false);
+    TransformProfileChords(result, false);
+    return result.dump(2);
+}
+
 bool LoadInputDefinition(const std::filesystem::path& path, InputDefinition& result, std::vector<std::string>& diagnostics)
 { std::string content; return ReadFile(path, content, diagnostics) && ParseInputDefinition(content, result, diagnostics); }
 bool LoadInputProfile(const std::filesystem::path& path, InputProfile& result, std::vector<std::string>& diagnostics)
 { std::string content; return ReadFile(path, content, diagnostics) && ParseInputProfile(content, result, diagnostics); }
 bool SaveInputProfile(const std::filesystem::path& path, const InputProfile& profile, std::string& error)
-{ return AtomicWrite(path, SerializeInputProfile(profile), error); }
+{
+    try { return AtomicWrite(path, SerializeInputProfile(profile), error); }
+    catch (const std::exception& failure) { error = failure.what(); return false; }
+}
 bool SaveInputDefinition(const std::filesystem::path& path, const InputDefinition& definition, std::string& error)
-{ return AtomicWrite(path, SerializeInputDefinition(definition), error); }
+{
+    try { return AtomicWrite(path, SerializeInputDefinition(definition), error); }
+    catch (const std::exception& failure) { error = failure.what(); return false; }
+}
+
+bool CompileInputActionsAsset(std::string_view source, const AssetId& assetId, const AssetTypeId& typeId,
+    std::string_view schemaId, uint32_t schemaVersion, ArtifactPayload& artifact, std::string& error)
+{
+    return CompileInputAsset<InputActionsDefinition>(source, assetId, typeId, schemaId, schemaVersion,
+        ArtifactType::InputActions, "input-actions", artifact, error);
+}
+
+bool CompileInputProfileAsset(std::string_view source, const AssetId& assetId, const AssetTypeId& typeId,
+    std::string_view schemaId, uint32_t schemaVersion, ArtifactPayload& artifact, std::string& error)
+{
+    return CompileInputAsset<InputProfileDefinition>(source, assetId, typeId, schemaId, schemaVersion,
+        ArtifactType::InputProfile, "input-profile", artifact, error);
+}
+
+namespace
+{
+constexpr size_t MaximumReplayBytes = 128u * 1024u * 1024u;
+constexpr size_t MaximumReplayRecords = 1000000;
+
+template<class Definition, class JsonValue, class Visit>
+void ReplayDefinitionPaths(Definition& definition, JsonValue& json, Visit visit)
+{
+    for (size_t a = 0; a < definition.actions.size(); ++a)
+        for (size_t c = 0; c < definition.actions[a].chord.controls.size(); ++c)
+            visit(definition.actions[a].chord.controls[c], json["actions"][a]["chord"]["controls"][c]);
+    for (size_t c = 0; c < definition.contexts.size(); ++c)
+        for (size_t b = 0; b < definition.contexts[c].bindings.size(); ++b)
+        {
+            auto& binding = definition.contexts[c].bindings[b]; auto& node = json["contexts"][c]["bindings"][b];
+            for (size_t p = 0; p < binding.parts.size(); ++p) visit(binding.parts[p].path, node["parts"][p]["path"]);
+            for (size_t p = 0; p < binding.chord.controls.size(); ++p) visit(binding.chord.controls[p], node["chord"]["controls"][p]);
+        }
+}
+template<class Profile, class JsonValue, class Visit>
+void ReplayProfilePaths(Profile& profile, JsonValue& json, Visit visit)
+{
+    auto entries = [&](auto& values, auto& nodes)
+    {
+        for (size_t i = 0; i < values.size(); ++i)
+        {
+            for (size_t p = 0; p < values[i].parts.size(); ++p) visit(values[i].parts[p].path, nodes[i]["parts"][p]["path"]);
+            if (values[i].chord)
+                for (size_t p = 0; p < values[i].chord->controls.size(); ++p) visit(values[i].chord->controls[p], nodes[i]["chord"]["controls"][p]);
+        }
+    };
+    entries(profile.overrides, json["overrides"]); entries(profile.unresolved, json["unresolved"]);
+}
+bool ReplayIdField(const Json& node, const char* field, uint64_t& value)
+{
+    const auto it = node.find(field); if (it == node.end()) return true;
+    if (it->is_string())
+    {
+        const auto text = it->get<std::string>(); uint64_t candidate = 0;
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), candidate);
+        if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) return false;
+        value = candidate; return true;
+    }
+    // The bundled JSON facade uses floating point numbers. Accept old numeric
+    // identities only when every bit is representable; write new ones as text.
+    uint64_t candidate = 0;
+    if (!Read(*it, candidate) || candidate > 9007199254740991ull) return false;
+    value = candidate; return true;
+}
+void WriteReplayPath(const ControlPath& path, Json& node) { if (path.deviceId) node["sessionDevice"] = std::to_string(path.deviceId.value); }
+void ReadReplayPath(ControlPath& path, const Json& node)
+{
+    if (!ReplayIdField(node, "sessionDevice", path.deviceId.value)) throw std::invalid_argument("Invalid replay device reference");
+}
+Json WriteReplayEvent(const InputEvent& event)
+{
+    if (event.type > InputEventType::DeviceReset || event.ingress > IngressKind::Cocoa || event.source > InputEventSource::Cocoa || static_cast<unsigned>(event.flags) > 15 ||
+        !std::isfinite(event.timestamp) || !std::isfinite(event.x) || !std::isfinite(event.y) ||
+        !std::isfinite(event.screenX) || !std::isfinite(event.screenY)) throw std::invalid_argument("Nonfinite replay event");
+    return {{"sequence", std::to_string(event.sequence)}, {"timestamp", event.timestamp}, {"device", std::to_string(event.device.value)}, {"window", std::to_string(event.window.value)},
+        {"type", Write(event.type)}, {"ingress", Write(event.ingress)}, {"source", Write(event.source)}, {"flags", Write(event.flags)}, {"control", event.control},
+        {"scanCode", event.scanCode}, {"modifiers", event.modifiers}, {"logicalKey", event.logicalKey},
+        {"x", event.x}, {"y", event.y}, {"screenX", event.screenX}, {"screenY", event.screenY}};
+}
+bool ReadReplayEvent(const Json& j, InputEvent& event)
+{
+    return j.is_object() && j.contains("type") && ReplayIdField(j, "sequence", event.sequence) && Field(j, "timestamp", event.timestamp) &&
+        ReplayIdField(j, "device", event.device.value) && ReplayIdField(j, "window", event.window.value) && Field(j, "type", event.type) &&
+        Field(j, "ingress", event.ingress) && Field(j, "source", event.source) && event.source <= InputEventSource::Cocoa && Field(j, "flags", event.flags) && Field(j, "control", event.control) &&
+        Field(j, "scanCode", event.scanCode) && Field(j, "modifiers", event.modifiers) && Field(j, "logicalKey", event.logicalKey) &&
+        Field(j, "x", event.x) && Field(j, "y", event.y) && Field(j, "screenX", event.screenX) && Field(j, "screenY", event.screenY) &&
+        event.type <= InputEventType::DeviceReset && event.ingress <= IngressKind::Cocoa && static_cast<unsigned>(event.flags) <= 15;
+}
+}
+
+std::string SerializeInputReplay(std::span<const InputReplayRecord> records)
+{
+    if (records.size() > MaximumReplayRecords) throw std::length_error("Input replay record limit exceeded");
+    Json entries = Json::array();
+    for (const auto& record : records)
+    {
+        if (record.operation > ReplayOperation::RebindingSuspension || !std::isfinite(record.time) || record.time < 0 ||
+            record.reason > CancelReason::Stop || record.deviceKind > DeviceKind::Gamepad || record.reacquire > Reacquire::ResumeImmediately)
+            throw std::invalid_argument("Invalid replay operation/time");
+        Json node{{"operation", Write(record.operation)}, {"user", std::to_string(record.user)}, {"object", std::to_string(record.object)}, {"time", record.time},
+            {"enabled", record.enabled}, {"priority", record.priority}, {"deviceKind", Write(record.deviceKind)},
+            {"reason", Write(record.reason)}, {"reacquire", Write(record.reacquire)}};
+        if (record.sequence) node["sequence"] = std::to_string(record.sequence);
+        if (record.context.IsValid()) node["context"] = Write(record.context);
+        if (record.operation == ReplayOperation::Event) node["event"] = WriteReplayEvent(record.event);
+        if (record.operation == ReplayOperation::AddDevice)
+            node["device"] = {{"kind", Write(record.device.kind)}, {"name", record.device.name}, {"layout", record.device.layout},
+                {"hardwareGuid", record.device.hardwareGuid}, {"rawPointerMotion", record.device.rawPointerMotion},
+                {"buttonCount", record.device.buttonCount}, {"axisCount", record.device.axisCount}};
+        if (record.operation == ReplayOperation::Definition)
+        {
+            node["definition"] = nullptr;
+            if (record.definition)
+            {
+                const auto& data = record.definition->GetDefinition();
+                auto json = Json::parse(SerializeInputDefinition(data));
+                ReplayDefinitionPaths(data, json, WriteReplayPath); node["definition"] = std::move(json);
+            }
+        }
+        if (record.operation == ReplayOperation::Profile)
+        {
+            auto json = Json::parse(SerializeInputProfile(record.profile));
+            ReplayProfilePaths(record.profile, json, WriteReplayPath); node["profile"] = std::move(json);
+        }
+        entries.push_back(std::move(node));
+    }
+    auto text = Json{{"format", "Nullus.InputReplay"}, {"version", 1}, {"records", std::move(entries)}}.dump(2);
+    if (text.size() > MaximumReplayBytes) throw std::length_error("Input replay file limit exceeded");
+    return text;
+}
+bool ParseInputReplay(std::string_view text, std::vector<InputReplayRecord>& records, std::vector<std::string>& diagnostics)
+{
+    try
+    {
+        if (text.size() > MaximumReplayBytes) throw std::length_error("Input replay file limit exceeded");
+        auto root = Json::parse(text.begin(), text.end(), [](int depth, Json::parse_event_t, Json&)
+        { if (depth > 96) throw std::length_error("Input replay nesting limit exceeded"); return true; });
+        if (!root.is_object() || root.value("format", std::string{}) != "Nullus.InputReplay" ||
+            !root.contains("version") || root["version"] != 1 || !root.contains("records") ||
+            !root["records"].is_array() || root["records"].size() > MaximumReplayRecords)
+            throw std::invalid_argument("Invalid .inputreplay data or unsupported version");
+        std::vector<InputReplayRecord> candidate; candidate.reserve(root["records"].size());
+        for (const auto& node : root["records"])
+        {
+            InputReplayRecord record;
+            if (!node.is_object() || !node.contains("operation") || !Field(node, "operation", record.operation) ||
+                record.operation > ReplayOperation::RebindingSuspension || !ReplayIdField(node, "user", record.user) ||
+                !ReplayIdField(node, "object", record.object) || !Field(node, "time", record.time) || record.time < 0 ||
+                !Field(node, "enabled", record.enabled) || !Field(node, "priority", record.priority) ||
+                !Field(node, "deviceKind", record.deviceKind) || record.deviceKind > DeviceKind::Gamepad ||
+                !Field(node, "reason", record.reason) || record.reason > CancelReason::Stop ||
+                !Field(node, "reacquire", record.reacquire) || record.reacquire > Reacquire::ResumeImmediately ||
+                !Field(node, "context", record.context) || !ReplayIdField(node, "sequence", record.sequence)) throw std::invalid_argument("Invalid replay record fields");
+            if (record.operation == ReplayOperation::Event && (!node.contains("event") || !ReadReplayEvent(node["event"], record.event)))
+                throw std::invalid_argument("Invalid replay control event");
+            if (record.operation == ReplayOperation::AddDevice)
+            {
+                if (!node.contains("device")) throw std::invalid_argument("Missing replay device");
+                const auto& device = node["device"];
+                if (!Field(device, "kind", record.device.kind) || record.device.kind > DeviceKind::Gamepad ||
+                    !Field(device, "name", record.device.name) || !Field(device, "layout", record.device.layout) ||
+                    !Field(device, "hardwareGuid", record.device.hardwareGuid) || !Field(device, "rawPointerMotion", record.device.rawPointerMotion) ||
+                    !Field(device, "buttonCount", record.device.buttonCount) || record.device.buttonCount > ButtonControlCount ||
+                    !Field(device, "axisCount", record.device.axisCount) || record.device.axisCount > AxisControlCount)
+                    throw std::invalid_argument("Invalid replay device layout");
+            }
+            if (record.operation == ReplayOperation::Definition)
+            {
+                if (!node.contains("definition")) throw std::invalid_argument("Missing replay action definition");
+                if (!node["definition"].is_null())
+                {
+                    InputDefinition data;
+                    if (!ParseInputDefinition(node["definition"].dump(), data, diagnostics)) return false;
+                    ReplayDefinitionPaths(data, node["definition"], ReadReplayPath);
+                    record.definition = CompiledInput::Compile(std::move(data), diagnostics);
+                    if (!record.definition) return false;
+                }
+            }
+            if (record.operation == ReplayOperation::Profile)
+            {
+                if (!node.contains("profile") || !ParseInputProfile(node["profile"].dump(), record.profile, diagnostics)) return false;
+                ReplayProfilePaths(record.profile, node["profile"], ReadReplayPath);
+            }
+            candidate.push_back(std::move(record));
+        }
+        records = std::move(candidate); return true;
+    }
+    catch (const std::exception& error) { diagnostics.push_back(error.what()); return false; }
+}
+bool SaveInputReplay(const std::filesystem::path& path, std::span<const InputReplayRecord> records, std::string& error)
+{
+    try { return AtomicWrite(path, SerializeInputReplay(records), error); }
+    catch (const std::exception& failure) { error = failure.what(); return false; }
+}
+bool LoadInputReplay(const std::filesystem::path& path, std::vector<InputReplayRecord>& records, std::vector<std::string>& diagnostics)
+{
+    const NLS::Core::QueryResult<uint64_t> lengthResult =
+        NLS::Core::FilesystemQuery::FileSize(path);
+    if (!lengthResult.Ok() || lengthResult.value > MaximumReplayBytes)
+    {
+        diagnostics.push_back(lengthResult.Ok()
+            ? "Input replay file limit exceeded"
+            : std::string("Input replay file unavailable (") +
+                NLS::Core::FilesystemQuery::DescribeError(lengthResult.error) + ")");
+        return false;
+    }
+    std::string text; return ReadFile(path, text, diagnostics) && ParseInputReplay(text, records, diagnostics);
+}
 }

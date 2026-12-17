@@ -1,6 +1,7 @@
-#include "Precompiled.h"
+﻿#include "Precompiled.h"
 
 #include "ReflectionDiagnostics.h"
+#include "Containers/Vector.h"
 
 #include <mutex>
 #include <sstream>
@@ -9,9 +10,9 @@ namespace NLS::meta
 {
     namespace
     {
-        std::vector<ReflectionDiagnostic>& Diagnostics()
+        NLS::Vector<ReflectionDiagnostic, Base::AllocationCategory::Engine>& Diagnostics()
         {
-            static std::vector<ReflectionDiagnostic> diagnostics;
+            static NLS::Vector<ReflectionDiagnostic, Base::AllocationCategory::Engine> diagnostics;
             return diagnostics;
         }
 
@@ -44,13 +45,18 @@ namespace NLS::meta
 
     const std::vector<ReflectionDiagnostic>& ReflectionDiagnostics::Get()
     {
-        return Diagnostics();
+        // Returning a reference let callers read the vector while another
+        // thread appended to it. Diagnostics are tiny, so hand out a copy.
+        static thread_local std::vector<ReflectionDiagnostic> snapshot;
+        snapshot = Snapshot();
+        return snapshot;
     }
 
     std::vector<ReflectionDiagnostic> ReflectionDiagnostics::Snapshot()
     {
         std::scoped_lock lock(DiagnosticsMutex());
-        return Diagnostics();
+        const auto& diagnostics = Diagnostics();
+        return {diagnostics.begin(), diagnostics.end()};
     }
 
     ReflectionDiagnosticCounts ReflectionDiagnostics::Count()

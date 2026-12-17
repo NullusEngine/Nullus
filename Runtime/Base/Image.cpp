@@ -5,8 +5,8 @@
 #include <stb/stb_image_write.h>
 #include "Image.h"
 #include "Detail/SvgRasterizer.h"
+#include <Debug/Logger.h>
 #include <algorithm>
-#include <iostream>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -97,7 +97,7 @@ Image::Image(const uint8_t* encodedData, size_t encodedDataSize, bool flipVertic
 
     if (!DecodeImage(encodedData, encodedDataSize, flipVertically, width, height, channels, data))
     {
-        std::cerr << "Failed to load image from memory." << std::endl;
+        NLS_LOG_ERROR("Failed to load image from memory.");
         return;
     }
 
@@ -161,14 +161,14 @@ void Image::Load(const std::string& filename, bool flipVertically)
     std::vector<uint8_t> encodedBytes;
     if (!ReadFileBytes(filename, encodedBytes))
     {
-        std::cerr << "Failed to read image file: " << filename << std::endl;
+        NLS_LOG_ERROR("Failed to read image file: " + filename);
         width = height = channels = 0;
         return;
     }
 
     if (!DecodeImage(encodedBytes.data(), encodedBytes.size(), flipVertically, width, height, channels, data))
     {
-        std::cerr << "Failed to load image: " << filename << std::endl;
+        NLS_LOG_ERROR("Failed to load image: " + filename);
         width = height = channels = 0;
         return;
     }
@@ -200,7 +200,7 @@ const unsigned char* Image::GetData() const
 }
 void Image::SetData(const unsigned char* newData) {
     if (!newData) {
-        std::cerr << "Invalid image data provided." << std::endl;
+        NLS_LOG_ERROR("Invalid image data provided.");
         return;
     }
     const size_t dataSize = static_cast<size_t>(width) * static_cast<size_t>(height) * static_cast<size_t>(channels);
@@ -230,16 +230,15 @@ void Image::Save(const std::string& filename) const
         if (format == "png" || format == "jpg" || format == "bmp")
         {
             stbi_write_png(filename.c_str(), width, height, channels, data.data(), width * channels);
-            std::cout << "Image saved as " << filename << std::endl;
         }
         else
         {
-            std::cerr << "Unsupported image format for saving: " << format << std::endl;
+            NLS_LOG_ERROR("Unsupported image format for saving: " + format);
         }
     }
     else
     {
-        std::cerr << "No image data to save." << std::endl;
+        NLS_LOG_ERROR("No image data to save.");
     }
 }
 } // namespace NLS

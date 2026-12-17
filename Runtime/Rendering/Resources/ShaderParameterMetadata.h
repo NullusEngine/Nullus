@@ -6,7 +6,7 @@
 #include "Rendering/RenderDef.h"
 #include "Rendering/Resources/ShaderParameterStruct.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     struct NLS_RENDER_API ShaderRootParameterMetadata
     {

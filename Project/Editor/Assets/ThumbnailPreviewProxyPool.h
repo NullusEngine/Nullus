@@ -10,13 +10,10 @@
 namespace NLS::Engine
 {
 class GameObject;
-namespace SceneSystem
-{
 class Scene;
 }
-}
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 /// Reuses the transient objects used to assemble thumbnail preview scenes.
 ///
@@ -54,7 +51,7 @@ public:
     };
 
     explicit ThumbnailPreviewProxyPool(
-        NLS::Engine::SceneSystem::Scene& scene,
+        NLS::Engine::Scene& scene,
         size_t maxObjects = 512u);
     ~ThumbnailPreviewProxyPool();
 
@@ -80,10 +77,11 @@ private:
 
     struct State
     {
-        NLS::Engine::SceneSystem::Scene* scene = nullptr;
+        NLS::Engine::Scene* scene = nullptr;
         size_t maxObjects = 0u;
         std::vector<Slot> slots;
         size_t activeLeaseCount = 0u;
+        bool collectionPending = false;
         size_t reuseHitCount = 0u;
         size_t allocationCount = 0u;
 

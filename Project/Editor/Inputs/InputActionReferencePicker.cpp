@@ -2,7 +2,7 @@
 #include <Core/Inputs/InputSerialization.h>
 #include <algorithm>
 
-namespace NLS::Editor::Inputs
+namespace NLS::Editor
 {
 std::vector<InputActionChoice> BuildInputActionChoices(const std::filesystem::path& root, std::vector<std::string>& diagnostics)
 {
@@ -14,7 +14,7 @@ std::vector<InputActionChoice> BuildInputActionChoices(const std::filesystem::pa
     {
         if (!iterator->is_regular_file(ec) || iterator->path().extension() != ".inputactions") continue;
         Input::InputDefinition definition;
-        if (!NLS::Core::Inputs::LoadInputDefinition(iterator->path(), definition, diagnostics)) continue;
+        if (!NLS::Core::LoadInputDefinition(iterator->path(), definition, diagnostics)) continue;
         if (!Input::CompiledInput::Compile(definition, diagnostics)) continue;
         const auto asset = iterator->path().lexically_relative(root).generic_string();
         for (const auto& action : definition.actions)

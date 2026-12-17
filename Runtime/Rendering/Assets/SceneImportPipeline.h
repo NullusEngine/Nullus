@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Rendering/Assets/ImportedScene.h"
+#include "Rendering/Assets/HlodProxySchema.h"
 #include "RenderDef.h"
 
 #include <filesystem>
@@ -8,16 +9,17 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
-namespace NLS::Render::Resources::Parsers
+namespace NLS::Render
 {
 class IModelParser;
 struct ParsedMeshData;
 }
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
 enum class SceneModelSourceFormat
 {
@@ -36,7 +38,7 @@ struct SceneImporterDescriptor
 struct ScriptedSceneImportRequest
 {
     std::filesystem::path sourcePath;
-    NLS::Core::Assets::AssetId sourceAssetId;
+    NLS::Core::AssetId sourceAssetId;
     std::string sceneKey;
 };
 
@@ -77,39 +79,55 @@ private:
 };
 
 NLS_RENDER_API std::vector<GeneratedSceneSubAsset> GenerateSceneSubAssets(const ImportedScene& scene);
+// Overload for importers that already planned HLOD clusters. Passing the plans
+// avoids recomputing the hierarchy walk a second time for the same import.
+NLS_RENDER_API std::vector<GeneratedSceneSubAsset> GenerateSceneSubAssets(
+    const ImportedScene& scene,
+    const std::vector<HlodProxyClusterPlan>& hlodProxyPlans);
+// Proxy sub-asset records for a precomputed cluster plan. Kept separate because
+// clustering needs mesh access that GenerateSceneSubAssets does not have.
+NLS_RENDER_API std::vector<GeneratedSceneSubAsset> GenerateHlodProxySubAssets(
+    const std::vector<HlodProxyClusterPlan>& plans);
 NLS_RENDER_API const char* ToSubAssetPrefix(ImportedSceneSubAssetType type);
 NLS_RENDER_API std::string BuildPrimitiveMeshSourceKey(const std::string& meshKey, size_t primitiveIndex);
 NLS_RENDER_API std::optional<std::pair<std::string, size_t>> ParsePrimitiveMeshSourceKey(const std::string& meshKey);
 NLS_RENDER_API ImportedScene ImportGltfSceneJson(
     const std::string& jsonText,
-    NLS::Core::Assets::AssetId sourceAssetId,
+    NLS::Core::AssetId sourceAssetId,
     std::string sceneKey);
 NLS_RENDER_API ImportedScene ImportGltfSceneJson(
     const std::string& jsonText,
-    NLS::Core::Assets::AssetId sourceAssetId,
+    NLS::Core::AssetId sourceAssetId,
     std::string sceneKey,
     const SceneImportSettings& settings);
 NLS_RENDER_API ImportedScene ImportGltfSceneBytes(
     const std::vector<uint8_t>& sourceBytes,
-    NLS::Core::Assets::AssetId sourceAssetId,
+    NLS::Core::AssetId sourceAssetId,
     std::string sceneKey);
 NLS_RENDER_API ImportedScene ImportGltfSceneBytes(
     const std::vector<uint8_t>& sourceBytes,
-    NLS::Core::Assets::AssetId sourceAssetId,
+    NLS::Core::AssetId sourceAssetId,
     std::string sceneKey,
     const SceneImportSettings& settings);
 NLS_RENDER_API void ApplySceneImportSettings(ImportedScene& scene);
+NLS_RENDER_API void RecordModelGeometryFingerprints(ImportedScene& scene, const std::vector<ParsedMeshData>& meshes);
+NLS_RENDER_API bool StabilizeModelSubAssetIdentities(
+    ImportedScene& scene,
+    const NLS::Core::ArtifactManifest* previous,
+    std::string& error,
+    std::unordered_map<std::string, std::string>* parserMeshKeys = nullptr,
+    uint32_t sourceImporterVersion = UINT32_MAX);
 NLS_RENDER_API ImportedScene ImportParserModelScene(
-    Resources::Parsers::IModelParser& parser,
+    IModelParser& parser,
     const std::filesystem::path& sourcePath,
     SceneModelSourceFormat sourceFormat,
-    NLS::Core::Assets::AssetId sourceAssetId,
+    NLS::Core::AssetId sourceAssetId,
     std::string sceneKey);
 NLS_RENDER_API ImportedScene ImportParsedModelScene(
-    const std::vector<Resources::Parsers::ParsedMeshData>& meshes,
+    const std::vector<ParsedMeshData>& meshes,
     const std::vector<std::string>& materialNames,
     const std::filesystem::path& sourcePath,
     SceneModelSourceFormat sourceFormat,
-    NLS::Core::Assets::AssetId sourceAssetId,
+    NLS::Core::AssetId sourceAssetId,
     std::string sceneKey);
 }

@@ -1,5 +1,7 @@
 #include "Windows/WindowsDesktopPlatform.h"
 
+#include "Filesystem/FileSystemQuery.h"
+
 #include "ArchiveWriter.h"
 #include "BuildFileUtils.h"
 #include "BuildPipeline.h"
@@ -107,7 +109,8 @@ std::string FindSigntool()
     {
         std::error_code error;
         const std::filesystem::path rootPath(root);
-        if (!std::filesystem::is_directory(rootPath, error))
+        // `error` is kept: the enumeration below takes it.
+        if (!NLS::Core::FilesystemQuery::IsDirectory(rootPath).value)
             continue;
         std::vector<std::filesystem::path> versions;
         for (const auto& entry : std::filesystem::directory_iterator(rootPath, error))
@@ -121,7 +124,7 @@ std::string FindSigntool()
             for (const char* architecture : {"x64", "x86"})
             {
                 const auto candidate = version / architecture / "signtool.exe";
-                if (std::filesystem::is_regular_file(candidate, error))
+                if (NLS::Core::FilesystemQuery::IsRegularFile(candidate).value)
                     return candidate.string();
             }
         }
@@ -215,8 +218,7 @@ bool WindowsDesktopPlatform::IsRuntimeTemplateFile(const std::filesystem::path& 
         return false;
     if (extension == ".log" || extension == ".pdb" || extension == ".lib" || extension == ".exp")
         return false;
-    if (text.rfind("Assets/Editor/", 0u) == 0u ||
-        text.rfind("Assets/Templates/", 0u) == 0u)
+    if (text.starts_with("Assets/Engine/Library/") || text.rfind("Assets/Editor/", 0u) == 0u || text.rfind("Assets/Templates/", 0u) == 0u)
     {
         return false;
     }
@@ -253,11 +255,11 @@ std::optional<PlayerTemplateInfo> WindowsDesktopPlatform::ResolvePlayerTemplate(
     for (auto& candidate : candidates)
     {
         std::error_code candidateError;
-        if (!std::filesystem::is_directory(candidate, candidateError))
+        if (!NLS::Core::FilesystemQuery::IsDirectory(candidate).value)
             continue;
 
         const auto executablePath = candidate / "Game.exe";
-        if (!std::filesystem::is_regular_file(executablePath, candidateError))
+        if (!NLS::Core::FilesystemQuery::IsRegularFile(executablePath).value)
             continue;
 
         PlayerTemplateInfo info;
@@ -266,7 +268,7 @@ std::optional<PlayerTemplateInfo> WindowsDesktopPlatform::ResolvePlayerTemplate(
         info.executableName = ResolveWindowsExecutableName(context.profile);
         info.sourceBuilt = !context.profile.customNativeModules.empty();
 
-        if (const auto descriptor = NLS::Engine::Assets::PlayerDescriptor::Load(candidate / "Player.info", nullptr);
+        if (const auto descriptor = NLS::Engine::PlayerDescriptor::Load(candidate / "Player.info", nullptr);
             descriptor.has_value())
         {
             info.engineVersion = descriptor->engineVersion;
@@ -369,7 +371,9 @@ bool WindowsDesktopPlatform::AssemblePlayer(
     {
         const auto source = player.directory / relative;
         std::error_code relativeError;
-        if (!std::filesystem::is_regular_file(source, relativeError))
+        // Control flow only: an unreadable source is skipped, which is what the error_code check
+        // also did, and the copy that follows would report the same problem again.
+        if (!NLS::Core::FilesystemQuery::IsRegularFile(source).value)
             continue;
 
         auto relativeText = ToForwardSlashes(relative.generic_string());
@@ -406,7 +410,9 @@ bool WindowsDesktopPlatform::AssemblePlayer(
         const std::filesystem::path icon(context.profile.iconPath);
         const auto source = icon.is_absolute() ? icon : context.projectRoot / icon;
         std::error_code iconError;
-        if (std::filesystem::is_regular_file(source, iconError))
+        // A positive query, and deliberately NOT propagated: the copy below reports its own failures,
+        // so a failed query here is correctly equivalent to "this profile has no icon".
+        if (NLS::Core::FilesystemQuery::IsRegularFile(source).value)
         {
             if (!CopyFileEnsuringDirectory(source, context.stagingRoot / source.filename(), error))
                 return false;
@@ -577,7 +583,9 @@ bool WindowsDesktopPlatform::ValidateOutput(
         return true;
 
     const auto executable = packageDirectory / (context.product.executableName + ".exe");
-    if (!std::filesystem::is_regular_file(executable))
+    // The failure branch below already reports "no executable", so the query's reason is not
+    // propagated here -- doing so would report the same problem twice with two different messages.
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(executable).value)
     {
         if (error != nullptr)
             *error = "packaged executable missing for launch validation: " + executable.string();

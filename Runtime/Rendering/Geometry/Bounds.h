@@ -4,11 +4,11 @@
 
 #include "Rendering/RenderDef.h"
 
-namespace NLS::Render::Geometry
+namespace NLS::Render
 {
 struct NLS_RENDER_API Bounds
 {
     NLS::Maths::Vector3 center {};
     NLS::Maths::Vector3 size {};
 };
-} // namespace NLS::Render::Geometry
+} // namespace NLS::Render

@@ -6,7 +6,7 @@
 
 #include "Inspector/PropertyTypeTraits.h"
 
-namespace NLS::Editor::Settings
+namespace NLS::Editor
 {
 std::string NormalizeSettingsSearchText(std::string_view p_text)
 {
@@ -19,6 +19,12 @@ std::string NormalizeSettingsSearchText(std::string_view p_text)
             result.push_back(static_cast<char>(std::tolower(ch)));
     }
     return result;
+}
+
+EditorSettingsRegistry& EditorSettingsRegistry::SharedRegistry()
+{
+    static EditorSettingsRegistry registry;
+    return registry;
 }
 
 bool EditorSettingsRegistry::Register(EditorSettingObject p_object)
@@ -38,6 +44,7 @@ bool EditorSettingsRegistry::Register(EditorSettingObject p_object)
                 return p_left.displayName < p_right.displayName;
             return p_left.id < p_right.id;
         });
+    ++m_revision;
     return true;
 }
 
@@ -63,6 +70,16 @@ const std::vector<EditorSettingObject>& EditorSettingsRegistry::GetObjects() con
     return m_objects;
 }
 
+std::vector<const EditorSettingObject*> EditorSettingsRegistry::GetObjectsByScope(
+    EditorSettingPersistenceScope scope) const
+{
+    std::vector<const EditorSettingObject*> result;
+    for (const auto& object : m_objects)
+        if (object.scope == scope)
+            result.push_back(&object);
+    return result;
+}
+
 std::vector<const EditorSettingObject*> EditorSettingsRegistry::Search(std::string_view p_query) const
 {
     const auto normalizedQuery = NormalizeSettingsSearchText(p_query);
@@ -81,9 +98,9 @@ std::vector<const EditorSettingObject*> EditorSettingsRegistry::Search(std::stri
             {
                 if (!field.IsValid())
                     continue;
-                const auto metadata = NLS::Editor::Inspector::BuildEditorPropertyMetadata(field);
+                const auto metadata = NLS::Editor::BuildEditorPropertyMetadata(field);
                 const auto label = metadata.displayName.empty()
-                    ? NLS::Editor::Inspector::FormatInspectorDisplayName(field.GetName())
+                    ? NLS::Editor::FormatInspectorDisplayName(field.GetName())
                     : metadata.displayName;
                 if (NormalizeSettingsSearchText(label).find(normalizedQuery) != std::string::npos)
                 {
@@ -100,6 +117,16 @@ std::vector<const EditorSettingObject*> EditorSettingsRegistry::Search(std::stri
     return results;
 }
 
+std::vector<const EditorSettingObject*> EditorSettingsRegistry::SearchByScope(
+    std::string_view p_query, EditorSettingPersistenceScope scope) const
+{
+    std::vector<const EditorSettingObject*> result;
+    for (const auto* object : Search(p_query))
+        if (object->scope == scope)
+            result.push_back(object);
+    return result;
+}
+
 std::vector<std::string> EditorSettingsRegistry::GetCategories() const
 {
     std::set<std::string> categories;
@@ -110,6 +137,9 @@ std::vector<std::string> EditorSettingsRegistry::GetCategories() const
 
 void EditorSettingsRegistry::Clear()
 {
+    if (m_objects.empty())
+        return;
     m_objects.clear();
+    ++m_revision;
 }
 }

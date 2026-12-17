@@ -1,6 +1,8 @@
 #pragma once
 
 #include "CoreDef.h"
+#include "Containers/OrderedMap.h"
+#include "Containers/Vector.h"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -9,10 +11,11 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
-namespace NLS::Core::Modules
+namespace NLS::Core
 {
 enum class HostKind : uint32_t { Editor = 1, Game = 2, Build = 4 };
 enum class ModuleType { Runtime, Editor, Developer, ThirdParty };
@@ -31,6 +34,8 @@ struct ModuleDescriptor
     uint32_t hosts = 3;
     std::vector<std::string> dependencies;
     bool supportsUnload = false;
+    bool supportsProjectReinitialization = false;
+    std::string implementationFingerprint;
 };
 
 class ModuleScope;
@@ -55,8 +60,11 @@ private:
 class NLS_CORE_API ModuleScope : public std::enable_shared_from_this<ModuleScope>
 {
 public:
-    explicit ModuleScope(std::string id);
+    explicit ModuleScope(std::string id, std::string implementationFingerprint = {});
+    ~ModuleScope();
     const std::string& Id() const { return m_id; }
+    const std::string& ImplementationFingerprint() const { return m_implementationFingerprint; }
+    void ExtendImplementationFingerprint(std::string_view fingerprint);
     ExecutionGuard Enter(bool startupWork = false);
     bool CanAcquire() const;
     bool AddLease();
@@ -74,6 +82,7 @@ private:
     friend class ExecutionGuard;
     void Leave();
     std::string m_id;
+    std::string m_implementationFingerprint;
     mutable std::mutex m_mutex;
     bool m_accepting = true;
     bool m_committed = false;
@@ -81,9 +90,9 @@ private:
     bool m_cleaned = false;
     uint64_t m_calls = 0;
     uint64_t m_leases = 0;
-    std::vector<std::function<void()>> m_revocations;
-    std::vector<std::function<void()>> m_cleanups;
-    std::vector<std::pair<std::function<void()>, std::function<bool()>>> m_async;
+    NLS::Vector<std::function<void()>, NLS::Base::AllocationCategory::Engine> m_revocations;
+    NLS::Vector<std::function<void()>, NLS::Base::AllocationCategory::Engine> m_cleanups;
+    NLS::Vector<std::pair<std::function<void()>, std::function<bool()>>, NLS::Base::AllocationCategory::Engine> m_async;
     std::string m_cleanupError;
 };
 
@@ -94,12 +103,17 @@ struct ExtensionCall
     uint32_t event = 0;
     double deltaSeconds = 0;
     uint64_t value = 0;
+    std::string_view input;
+    std::string output;
+    uint64_t expectedRegistryRevision=0;
 };
 struct ExtensionDescriptor
 {
     std::string id;
     std::string kind;
     int32_t priority = 0;
+    std::string implementationFingerprint;
+    std::string ownerModule;
 };
 namespace Detail { struct ExtensionEntry; struct RegistryState; }
 
@@ -149,6 +163,13 @@ public:
     std::vector<ExtensionLease> FindKind(const std::string& kind) const;
     size_t Count() const;
     uint64_t Revision() const;
+    // Worker requests are marshalled to the host thread. The caller retains
+    // its input/output ownership; queued work carries the module lease.
+    bool Dispatch(const std::string& id, ExtensionCall& call, const std::atomic_bool* cancel = nullptr);
+    void PumpRequests();
+    void CancelPendingRequests();
+    void OpenRequests();
+    void SetRequestScheduler(std::function<bool(std::function<void()>)> schedule);
 private:
     std::shared_ptr<Detail::RegistryState> m_state;
 };
@@ -193,6 +214,10 @@ public:
     const std::string& LastError() const { return m_error; }
     std::vector<std::string> Ids() const;
     bool HasPinnedModules() const;
+    bool CanReinitializeProject() const;
+    // Called only after the old Application and all its project objects died.
+    // Keeps factories/code mappings and the authoritative registry instance.
+    bool ResetProjectInstances();
     void SetDrainTimeout(std::chrono::milliseconds timeout) { m_drainTimeout = timeout; }
 private:
     struct Record;
@@ -204,7 +229,7 @@ private:
     ExtensionRegistry& m_extensions;
     HostKind m_host;
     std::thread::id m_thread;
-    std::map<std::string, std::shared_ptr<Record>> m_records;
+    NLS::OrderedMap<std::string, std::shared_ptr<Record>, NLS::Base::AllocationCategory::Engine> m_records;
     std::string m_error;
     std::chrono::milliseconds m_drainTimeout{5000};
 };

@@ -3,7 +3,7 @@
 #include <memory>
 #include <mutex>
 
-namespace NLS::Base::TaskGraph
+namespace NLS::Base
 {
     namespace
     {

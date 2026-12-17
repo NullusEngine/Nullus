@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
     namespace
     {

@@ -8,7 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 class AssetThumbnailAtlas final
 {

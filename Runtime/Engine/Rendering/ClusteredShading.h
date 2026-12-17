@@ -10,7 +10,7 @@
 #include <Rendering/Entities/Camera.h>
 #include "EngineDef.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
     struct NLS_ENGINE_API ClusteredShadingSettings
     {
@@ -19,7 +19,6 @@ namespace NLS::Engine::Rendering
         uint32_t gridSizeY = 9;
         uint32_t gridSizeZ = 32;
         uint32_t maxLightsPerCluster = 32;
-        bool linkedListCulling = true;
     };
 
     struct NLS_ENGINE_API LightGridDimensions
@@ -29,9 +28,8 @@ namespace NLS::Engine::Rendering
         uint32_t z = 1;
     };
 
-    NLS_ENGINE_API uint32_t GetLightGridInjectionGroupSize();
+    NLS_ENGINE_API uint32_t GetLightGridGroupSize();
     NLS_ENGINE_API uint32_t GetNumCulledLightsGridStride();
-    NLS_ENGINE_API uint32_t GetLightLinkStride();
 
     NLS_ENGINE_API LightGridDimensions CalculateLightGridDimensions(
         const ClusteredShadingSettings& settings,
@@ -40,11 +38,9 @@ namespace NLS::Engine::Rendering
     NLS_ENGINE_API bool TryCalculateLightGridBufferElementCounts(
         const ClusteredShadingSettings& settings,
         const LightGridDimensions& dimensions,
-        uint32_t lightLinkStride,
         uint32_t numCulledLightsGridStride,
         uint64_t maxElementCount,
         uint64_t& outClusterCount,
-        uint64_t& outCulledLightLinksCount,
         uint64_t& outNumCulledLightsGridCount,
         uint64_t& outCulledLightDataGridCount);
 
@@ -83,8 +79,8 @@ namespace NLS::Engine::Rendering
 
     NLS_ENGINE_API ClusteredLightGrid BuildClusteredLightGrid(
         const ClusteredShadingSettings& settings,
-        const std::vector<std::reference_wrapper<const NLS::Render::Entities::Light>>& lights,
-        const NLS::Render::Entities::Camera& camera,
+        const std::vector<std::reference_wrapper<const NLS::Render::Light>>& lights,
+        const NLS::Render::Camera& camera,
         const Maths::Matrix4& view,
         const Maths::Matrix4& projection,
         uint32_t renderWidth,

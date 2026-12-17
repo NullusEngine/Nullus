@@ -10,23 +10,23 @@
 #include "Rendering/RHI/Core/RHIResource.h"
 #include "Rendering/Resources/Texture2D.h"
 
-using namespace NLS::Render::Resources;
+using namespace NLS::Render;
 
 namespace
 {
-	NLS::Render::RHI::TextureColorSpace ToRhiTextureColorSpace(
-		const NLS::Render::Assets::TextureArtifactColorSpace colorSpace)
+	NLS::Render::TextureColorSpace ToRhiTextureColorSpace(
+		const NLS::Render::TextureArtifactColorSpace colorSpace)
 	{
-		return colorSpace == NLS::Render::Assets::TextureArtifactColorSpace::Srgb
-			? NLS::Render::RHI::TextureColorSpace::SRGB
-			: NLS::Render::RHI::TextureColorSpace::Linear;
+		return colorSpace == NLS::Render::TextureArtifactColorSpace::Srgb
+			? NLS::Render::TextureColorSpace::SRGB
+			: NLS::Render::TextureColorSpace::Linear;
 	}
 
-		NLS::Render::RHI::TextureFilter ToRHITextureFilter(NLS::Render::Settings::ETextureFilteringMode mode)
+		NLS::Render::TextureFilter ToRHITextureFilter(NLS::Render::ETextureFilteringMode mode)
 		{
-			return mode == NLS::Render::Settings::ETextureFilteringMode::LINEAR
-				? NLS::Render::RHI::TextureFilter::Linear
-				: NLS::Render::RHI::TextureFilter::Nearest;
+			return mode == NLS::Render::ETextureFilteringMode::LINEAR
+				? NLS::Render::TextureFilter::Linear
+				: NLS::Render::TextureFilter::Nearest;
 		}
 
 		std::chrono::microseconds NonZeroElapsedMicros(
@@ -44,8 +44,8 @@ namespace
 			const std::chrono::steady_clock::time_point end,
 			const size_t byteCount)
 		{
-			NLS::Core::Assets::RecordArtifactLoadTelemetry({
-				NLS::Core::Assets::ArtifactLoadTelemetryStage::GpuUpload,
+			NLS::Core::RecordArtifactLoadTelemetry({
+				NLS::Core::ArtifactLoadTelemetryStage::GpuUpload,
 				NonZeroElapsedMicros(begin, end),
 				byteCount,
 				{}
@@ -98,42 +98,42 @@ namespace
 			return converted;
 		}
 
-		std::shared_ptr<NLS::Render::RHI::RHITexture> CreateUploadedRgba8Texture(
+		std::shared_ptr<NLS::Render::RHITexture> CreateUploadedRgba8Texture(
 			const uint32_t width,
 			const uint32_t height,
 			const void* uploadData,
 			const size_t uploadDataSize)
 		{
-			auto* driver = NLS::Render::Context::TryGetLocatedDriver();
+			auto* driver = NLS::Render::TryGetLocatedDriver();
 			auto device = driver != nullptr
-				? NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(*driver)
+				? NLS::Render::DriverRendererAccess::GetExplicitDevice(*driver)
 				: nullptr;
 			if (device == nullptr || width == 0u || height == 0u || uploadData == nullptr || uploadDataSize == 0u)
 				return nullptr;
 
-			NLS::Render::RHI::RHITextureDesc desc{};
+			NLS::Render::RHITextureDesc desc{};
 			desc.extent.width = static_cast<uint16_t>(width);
 			desc.extent.height = static_cast<uint16_t>(height);
 			desc.extent.depth = 1u;
-			desc.dimension = NLS::Render::RHI::TextureDimension::Texture2D;
-			desc.format = NLS::Render::RHI::TextureFormat::RGBA8;
-			desc.colorSpace = NLS::Render::RHI::TextureColorSpace::Linear;
-			desc.usage = NLS::Render::RHI::TextureUsageFlags::Sampled;
+			desc.dimension = NLS::Render::TextureDimension::Texture2D;
+			desc.format = NLS::Render::TextureFormat::RGBA8;
+			desc.colorSpace = NLS::Render::TextureColorSpace::Linear;
+			desc.usage = NLS::Render::TextureUsageFlags::Sampled;
 			desc.debugName = "TextureResourceInitialUpload";
 
-			NLS::Render::RHI::RHITextureUploadDesc uploadDesc{};
+			NLS::Render::RHITextureUploadDesc uploadDesc{};
 			uploadDesc.data = uploadData;
 			uploadDesc.dataSize = uploadDataSize;
 			uploadDesc.extent = desc.extent;
-			uploadDesc.rowPitch = NLS::Render::RHI::CalculateTextureRowPitch(desc.format, width);
-			uploadDesc.slicePitch = NLS::Render::RHI::CalculateTextureSlicePitch(desc.format, width, height, 1u);
+			uploadDesc.rowPitch = NLS::Render::CalculateTextureRowPitch(desc.format, width);
+			uploadDesc.slicePitch = NLS::Render::CalculateTextureSlicePitch(desc.format, width, height, 1u);
 			uploadDesc.debugName = "TextureResourceInitialUpload";
 			return device->CreateTexture(desc, uploadDesc);
 		}
 	}
 
 std::unique_ptr<Texture2D> Texture2D::WrapExternal(
-	const std::shared_ptr<NLS::Render::RHI::RHITexture>& textureResource,
+	const std::shared_ptr<NLS::Render::RHITexture>& textureResource,
 	uint32_t inWidth,
 	uint32_t inHeight)
 {
@@ -143,7 +143,7 @@ std::unique_ptr<Texture2D> Texture2D::WrapExternal(
 }
 
 void Texture2D::WrapExternalInPlace(
-	const std::shared_ptr<NLS::Render::RHI::RHITexture>& textureResource,
+	const std::shared_ptr<NLS::Render::RHITexture>& textureResource,
 	uint32_t inWidth,
 	uint32_t inHeight)
 {
@@ -184,11 +184,11 @@ void Texture2D::SetTextureResource(const Image* image)
 			if (!RecreateRHITextureIfNeeded(
 			    nextWidth,
 			    nextHeight,
-		    NLS::Render::RHI::TextureFormat::RGBA8,
+		    NLS::Render::TextureFormat::RGBA8,
 		    ToRHITextureFilter(firstFilter),
 		    ToRHITextureFilter(secondFilter),
-		    NLS::Render::RHI::TextureWrap::Repeat,
-		    NLS::Render::RHI::TextureWrap::Repeat,
+		    NLS::Render::TextureWrap::Repeat,
+		    NLS::Render::TextureWrap::Repeat,
 		    isMimapped,
 		    uploadData.data(),
 		    uploadData.size()))
@@ -234,7 +234,7 @@ bool Texture2D::SetRgba8TextureResource(
 	return m_explicitTexture != nullptr;
 }
 
-bool Texture2D::SetTextureResource(const NLS::Render::Assets::TextureArtifactData& artifact)
+bool Texture2D::SetTextureResource(const NLS::Render::TextureArtifactData& artifact)
 {
 	if (artifact.width == 0u || artifact.height == 0u || artifact.mips.empty())
 		return false;
@@ -246,42 +246,42 @@ bool Texture2D::SetTextureResource(const NLS::Render::Assets::TextureArtifactDat
 	{
 		width = artifact.width;
 		height = artifact.height;
-		bitsPerPixel = NLS::Render::RHI::GetTextureFormatBytesPerPixel(artifact.format);
+		bitsPerPixel = NLS::Render::GetTextureFormatBytesPerPixel(artifact.format);
 		isMimapped = artifact.mips.size() > 1u;
 	};
 
-	auto* driver = NLS::Render::Context::TryGetLocatedDriver();
+	auto* driver = NLS::Render::TryGetLocatedDriver();
 	auto device = driver != nullptr
-		? NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(*driver)
+		? NLS::Render::DriverRendererAccess::GetExplicitDevice(*driver)
 		: nullptr;
 	if (device == nullptr)
 	{
-		if (NLS::Render::RHI::IsTextureFormatCompressed(artifact.format))
+		if (NLS::Render::IsTextureFormatCompressed(artifact.format))
 			return false;
 		applyArtifactMetadata();
 		return true;
 	}
-	if (NLS::Render::RHI::IsTextureFormatCompressed(artifact.format))
+	if (NLS::Render::IsTextureFormatCompressed(artifact.format))
 	{
 		const auto& capability = device->GetCapabilities().GetTextureFormatCapability(artifact.format);
 		if (!capability.sampled || !capability.upload)
 			return false;
-		if (artifact.colorSpace == NLS::Render::Assets::TextureArtifactColorSpace::Srgb && !capability.supportsSrgbView)
+		if (artifact.colorSpace == NLS::Render::TextureArtifactColorSpace::Srgb && !capability.supportsSrgbView)
 			return false;
 	}
 
-	NLS::Render::RHI::RHITextureDesc desc{};
+	NLS::Render::RHITextureDesc desc{};
 	desc.extent.width = artifact.width;
 	desc.extent.height = artifact.height;
 	desc.extent.depth = 1u;
-	desc.dimension = NLS::Render::RHI::TextureDimension::Texture2D;
+	desc.dimension = NLS::Render::TextureDimension::Texture2D;
 	desc.format = artifact.format;
 	desc.colorSpace = ToRhiTextureColorSpace(artifact.colorSpace);
 	desc.mipLevels = static_cast<uint32_t>(artifact.mips.size());
-	desc.usage = NLS::Render::RHI::TextureUsageFlags::Sampled;
+	desc.usage = NLS::Render::TextureUsageFlags::Sampled;
 	desc.debugName = "TextureArtifactResource";
 
-	NLS::Render::RHI::RHITextureUploadDesc uploadDesc{};
+	NLS::Render::RHITextureUploadDesc uploadDesc{};
 	size_t uploadDataSize = 0u;
 	uploadDesc.subresources.reserve(artifact.mips.size());
 	for (const auto& mip : artifact.mips)

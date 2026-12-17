@@ -6,7 +6,10 @@
 
 #pragma once
 
+#include <functional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 
 #include "MetaProperty.h"
 #include "Type.h"
@@ -18,16 +21,211 @@
         return new type(*this);                                 \
     }
 
-/** @brief Ensures associative enum values are serialized as their literal value.
- */
-class SerializeAsNumber : public NLS::meta::MetaProperty
-{
-public:
-    NLS_META_PROPERTY_CLONE(SerializeAsNumber)
-};
-
 namespace NLS::meta
 {
+// General-purpose labels for reflected types, fields and functions. Supply
+// multiple labels in one Tag so MetaManager retains them as one property.
+CLASS(NLS_BASE_API Tag) : public MetaProperty
+{
+public:
+    GENERATED_BODY()
+    NLS_META_PROPERTY_CLONE(Tag)
+
+    explicit Tag(const char* input);
+
+    template<typename... Args>
+    Tag(const char* first, Args... rest) : Tag(first)
+    {
+        (Parse(rest), ...);
+    }
+
+    bool HasTag(std::string_view name) const;
+    // The returned view remains valid while this Tag is alive and unchanged.
+    std::string_view GetTag(std::string_view name) const;
+    void Parse(std::string_view input);
+    void Parse(const char* input) { if (input) Parse(std::string_view(input)); }
+
+private:
+    struct KeyHash
+    {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view value) const noexcept
+        {
+            return std::hash<std::string_view>{}(value);
+        }
+    };
+
+    void ParseSingle(std::string_view input);
+    std::unordered_map<std::string, std::string, KeyHash, std::equal_to<>> m_tags;
+};
+
+// Declares which factory tag name(s) a control class answers for: the class names its
+// document type name(s) itself and a factory discovers the mapping by scanning the
+// reflection registry, so no central registration table is kept. Names travel as strings
+// because this module sits below every UI module that owns the tag enum; the
+// consumer maps them back through its own name table and ignores names it does not know.
+CLASS(NLS_BASE_API ElementType) : public MetaProperty
+{
+public:
+    GENERATED_BODY()
+    NLS_META_PROPERTY_CLONE(ElementType)
+
+    explicit ElementType(const char* name);
+    ElementType(const char* first, const char* second);
+
+    [[nodiscard]] const std::vector<std::string>& Names() const { return m_names; }
+
+private:
+    std::vector<std::string> m_names;
+};
+
+// Editor overlay declaration channel. The fields are editorWindowType, id, displayName,
+// ussName, defaultDisplay, defaultDockZone, defaultDockPosition, defaultDockIndex,
+// defaultLayout, default/min/max size, priority and group. MetaParser accepts both the
+// named form
+//     Overlay(SceneView, "Orientation", defaultDockZone = RightColumn,
+//             defaultSize = {85, 109}, priority = Orientation)
+// and the legacy positional form
+//     Overlay(SceneView, "Orientation", RightColumn, 0, 85, 109[, priority]).
+// An unknown dock/layout/priority, empty id or non-positive size fails generation, so a
+// typo cannot quietly turn into an overlay that falls back to defaults.
+CLASS(NLS_BASE_API OverlayAttribute) : public MetaProperty
+{
+public:
+    GENERATED_BODY()
+    NLS_META_PROPERTY_CLONE(OverlayAttribute)
+
+    // A non-positive value means "not set", which avoids requiring <limits> in generated code.
+    static constexpr float UnsetSize = -1.0f;
+    // The default dock index is int.MaxValue, meaning "append".
+    static constexpr int UnsetDockIndex = 2147483647;
+
+    OverlayAttribute(const char* windowType, const char* id, const char* displayName, const char* ussName, int defaultDockZone, int defaultDockPosition, int defaultDockIndex, int defaultLayout, bool defaultDisplay, float defaultWidth, float defaultHeight, float minWidth, float minHeight, float maxWidth, float maxHeight, int priority, const char* group);
+
+    // Legacy positional constructor kept so generated code from an older MetaParser still
+    // compiles; its odd dock encoding is translated to the DockZone values below.
+    OverlayAttribute(const char* windowType, const char* id, int dock, int order,
+        float width, float height, int priority);
+
+    OverlayAttribute() = default;
+    OverlayAttribute(const OverlayAttribute&) = default;
+    OverlayAttribute& operator=(const OverlayAttribute&) = default;
+
+    [[nodiscard]] const std::string& WindowType() const { return m_windowType; }
+    [[nodiscard]] const std::string& Id() const { return m_id; }
+    [[nodiscard]] const std::string& DisplayName() const
+    {
+        return m_displayName;
+    }
+    [[nodiscard]] const std::string& UssName() const
+    {
+        return m_ussName;
+    }
+    [[nodiscard]] bool DefaultDisplay() const
+    {
+        return m_defaultDisplay;
+    }
+    [[nodiscard]] int DefaultDockZone() const
+    {
+        return m_defaultDockZone;
+    }
+    [[nodiscard]] int DefaultDockPosition() const
+    {
+        return m_defaultDockPosition;
+    }
+    [[nodiscard]] int DefaultDockIndex() const
+    {
+        return m_defaultDockIndex;
+    }
+    [[nodiscard]] int DefaultLayout() const
+    {
+        return m_defaultLayout;
+    }
+    [[nodiscard]] float DefaultWidth() const
+    {
+        return m_defaultWidth;
+    }
+    [[nodiscard]] float DefaultHeight() const
+    {
+        return m_defaultHeight;
+    }
+    [[nodiscard]] float MinWidth() const
+    {
+        return m_minWidth;
+    }
+    [[nodiscard]] float MinHeight() const
+    {
+        return m_minHeight;
+    }
+    [[nodiscard]] float MaxWidth() const
+    {
+        return m_maxWidth;
+    }
+    [[nodiscard]] float MaxHeight() const
+    {
+        return m_maxHeight;
+    }
+    [[nodiscard]] int Priority() const { return m_priority; }
+    [[nodiscard]] const std::string& Group() const
+    {
+        return m_group;
+    }
+
+    [[nodiscard]] bool HasDefaultSize() const
+    {
+        return m_defaultWidth > 0.0f && m_defaultHeight > 0.0f;
+    }
+    [[nodiscard]] bool HasMinSize() const
+    {
+        return m_minWidth > 0.0f && m_minHeight > 0.0f;
+    }
+    [[nodiscard]] bool HasMaxSize() const
+    {
+        return m_maxWidth > 0.0f && m_maxHeight > 0.0f;
+    }
+    [[nodiscard]] bool HasDockIndex() const
+    {
+        return m_defaultDockIndex != UnsetDockIndex;
+    }
+
+    // Legacy accessors kept for existing call sites that predate the current fields.
+    [[nodiscard]] int Dock() const
+    {
+        return m_defaultDockZone;
+    }
+    [[nodiscard]] int Order() const
+    {
+        return m_defaultDockIndex;
+    }
+    [[nodiscard]] float Width() const
+    {
+        return m_defaultWidth;
+    }
+    [[nodiscard]] float Height() const
+    {
+        return m_defaultHeight;
+    }
+
+private:
+    std::string m_windowType;
+    std::string m_id;
+    std::string m_displayName;
+    std::string m_ussName;
+    bool m_defaultDisplay = true;
+    int m_defaultDockZone = 5;     // DockZone.RightColumn
+    int m_defaultDockPosition = 1; // DockPosition.Bottom
+    int m_defaultDockIndex = UnsetDockIndex;
+    int m_defaultLayout = 4; // Layout.Panel
+    float m_defaultWidth = UnsetSize;
+    float m_defaultHeight = UnsetSize;
+    float m_minWidth = UnsetSize;
+    float m_minHeight = UnsetSize;
+    float m_maxWidth = UnsetSize;
+    float m_maxHeight = UnsetSize;
+    int m_priority = -100000; // OverlayPriority.Default
+    std::string m_group;
+};
+
 enum class SerializationFieldIntent
 {
     Value,
@@ -57,54 +255,6 @@ public:
     SerializationFieldIntent intent = SerializationFieldIntent::Value;
 };
 
-CLASS(SerializeField) : public SerializationIntent
-{
-public:
-    GENERATED_BODY()
-    NLS_META_PROPERTY_CLONE(SerializeField)
-
-    SerializeField()
-        : SerializationIntent(SerializationFieldIntent::Value)
-    {
-    }
-};
-
-CLASS(Transient) : public SerializationIntent
-{
-public:
-    GENERATED_BODY()
-    NLS_META_PROPERTY_CLONE(Transient)
-
-    Transient()
-        : SerializationIntent(SerializationFieldIntent::Transient)
-    {
-    }
-};
-
-CLASS(OwnedReference) : public SerializationIntent
-{
-public:
-    GENERATED_BODY()
-    NLS_META_PROPERTY_CLONE(OwnedReference)
-
-    OwnedReference()
-        : SerializationIntent(SerializationFieldIntent::OwnedReference)
-    {
-    }
-};
-
-CLASS(ObjectReference) : public SerializationIntent
-{
-public:
-    GENERATED_BODY()
-    NLS_META_PROPERTY_CLONE(ObjectReference)
-
-    ObjectReference()
-        : SerializationIntent(SerializationFieldIntent::ObjectReference)
-    {
-    }
-};
-
 CLASS(AssetReference) : public SerializationIntent
 {
 public:
@@ -115,30 +265,18 @@ public:
         : SerializationIntent(SerializationFieldIntent::AssetReference)
     {
     }
-};
 
-CLASS(EditorOnly) : public NLS::meta::MetaProperty
-{
-public:
-    GENERATED_BODY()
-    NLS_META_PROPERTY_CLONE(EditorOnly)
-
-    bool IsEditorOnly() const
+    AssetReference(std::string guidField, std::string pathField, std::string subAssetField = "subAssetKey")
+        : AssetReference()
     {
-        return true;
+        this->guidField = std::move(guidField);
+        this->pathField = std::move(pathField);
+        this->subAssetField = std::move(subAssetField);
     }
-};
 
-CLASS(RuntimeOnly) : public NLS::meta::MetaProperty
-{
-public:
-    GENERATED_BODY()
-    NLS_META_PROPERTY_CLONE(RuntimeOnly)
-
-    bool IsRuntimeOnly() const
-    {
-        return true;
-    }
+    std::string guidField = "guid";
+    std::string pathField = "path";
+    std::string subAssetField = "subAssetKey";
 };
 
 CLASS(FormerlySerializedAs) : public NLS::meta::MetaProperty
@@ -201,22 +339,31 @@ public:
     std::string path;
 };
 
-// Component constraints are type metadata, so every editor surface and the
-// runtime-facing add-component helpers can make the same decision without a
-// panel-specific allow-list.
-CLASS(DisallowMultipleComponent) : public NLS::meta::MetaProperty
+// A semantic icon id is an editor hint; component declarations do not depend
+// on editor resources or rendering code.
+CLASS(Icon) : public NLS::meta::MetaProperty
 {
 public:
     GENERATED_BODY()
-    NLS_META_PROPERTY_CLONE(DisallowMultipleComponent)
+    NLS_META_PROPERTY_CLONE(Icon)
+
+    Icon() = default;
+    explicit Icon(const char* p_value)
+        : value(p_value ? p_value : "")
+    {
+    }
+
+    std::string value;
 };
 
+// Component constraints are type metadata, so every editor surface and the
+// runtime-facing add-component helpers can make the same decision without a
+// panel-specific allow-list.
 CLASS(RequireComponent) : public NLS::meta::MetaProperty
 {
 public:
     GENERATED_BODY()
     NLS_META_PROPERTY_CLONE(RequireComponent)
-
     RequireComponent() = default;
     explicit RequireComponent(const char* p_typeNames)
         : typeNames(p_typeNames ? p_typeNames : "")
@@ -226,18 +373,6 @@ public:
     // A semicolon-delimited list keeps the reflection macro invocation simple
     // while allowing a component to declare more than one prerequisite.
     std::string typeNames;
-};
-
-CLASS(RequiresRestart) : public NLS::meta::MetaProperty
-{
-public:
-    GENERATED_BODY()
-    NLS_META_PROPERTY_CLONE(RequiresRestart)
-
-    bool IsRestartRequired() const
-    {
-        return true;
-    }
 };
 
 CLASS(Range) : public NLS::meta::MetaProperty
@@ -350,39 +485,94 @@ public:
     float value = 0.0f;
 };
 
-CLASS(Multiline) : public NLS::meta::MetaProperty
+// Persisted .meta key for a field. The reflected member name remains the
+// stable serialized field name; MetaKey only changes the key=value spelling
+// written to and read from AssetMeta. This keeps renamed C++ members
+// compatible with existing asset files without treating a UI DisplayName as
+// persistent storage.
+CLASS(MetaKey) : public NLS::meta::MetaProperty
 {
 public:
     GENERATED_BODY()
-    NLS_META_PROPERTY_CLONE(Multiline)
+    NLS_META_PROPERTY_CLONE(MetaKey)
+
+    MetaKey() = default;
+    explicit MetaKey(const char* p_value)
+        : value(p_value ? p_value : "")
+    {
+    }
+
+    std::string value;
 };
 
-CLASS(ReadOnly) : public NLS::meta::MetaProperty
+// Persisted keys for a composite field whose components live in several
+// independent .meta entries (for example a Vector2 stored as PIVOT_X/PIVOT_Y).
+// Values are a semicolon-delimited list in component order. When absent the
+// field's MetaKey (or reflected name) owns the whole value.
+CLASS(MetaKeys) : public NLS::meta::MetaProperty
 {
 public:
     GENERATED_BODY()
-    NLS_META_PROPERTY_CLONE(ReadOnly)
+    NLS_META_PROPERTY_CLONE(MetaKeys)
+
+    MetaKeys() = default;
+    explicit MetaKeys(const char* p_values)
+        : values(p_values ? p_values : "")
+    {
+    }
+
+    std::string values;
 };
 
-CLASS(HideInInspector) : public NLS::meta::MetaProperty
+// Inspector section grouping for reflected configuration fields. Category
+// names are presentation-only; they never participate in persistence.
+CLASS(Category) : public NLS::meta::MetaProperty
 {
 public:
     GENERATED_BODY()
-    NLS_META_PROPERTY_CLONE(HideInInspector)
+    NLS_META_PROPERTY_CLONE(Category)
+
+    Category() = default;
+    explicit Category(const char* p_value)
+        : value(p_value ? p_value : "")
+    {
+    }
+
+    std::string value;
 };
 
-CLASS(Flags) : public NLS::meta::MetaProperty
+// Stable ordering inside a Category. Reflected fields without an explicit
+// order keep declaration order.
+CLASS(Order) : public NLS::meta::MetaProperty
 {
 public:
     GENERATED_BODY()
-    NLS_META_PROPERTY_CLONE(Flags)
+    NLS_META_PROPERTY_CLONE(Order)
+
+    Order() = default;
+    explicit Order(float p_value)
+        : value(p_value)
+    {
+    }
+
+    float value = 0.0f;
 };
 
-CLASS(ColorUsage) : public NLS::meta::MetaProperty
+// Explicit PropertyDrawer identifier for a reflected field. Unlike a UI path
+// match this is declared beside the storage type and survives layout changes.
+CLASS(CustomDrawer) : public NLS::meta::MetaProperty
 {
 public:
     GENERATED_BODY()
-    NLS_META_PROPERTY_CLONE(ColorUsage)
+    NLS_META_PROPERTY_CLONE(CustomDrawer)
+
+    CustomDrawer() = default;
+    explicit CustomDrawer(const char* p_value)
+        : value(p_value ? p_value : "")
+    {
+    }
+
+    std::string value;
 };
 
 CLASS(ReferenceTypeConstraint) : public NLS::meta::MetaProperty

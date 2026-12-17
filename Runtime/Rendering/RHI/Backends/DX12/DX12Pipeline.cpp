@@ -14,47 +14,47 @@
 #include "Rendering/RHI/Backends/DX12/DX12PipelineCacheBlobUtils.h"
 #include "Rendering/RHI/Utils/PipelineCache/PipelineCache.h"
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
 #if defined(_WIN32)
 	namespace
 	{
-		D3D12_COMPARISON_FUNC ToD3D12ComparisonFunc(NLS::Render::Settings::EComparaisonAlgorithm algorithm)
+		D3D12_COMPARISON_FUNC ToD3D12ComparisonFunc(NLS::Render::EComparaisonAlgorithm algorithm)
 		{
 			switch (algorithm)
 			{
-			case NLS::Render::Settings::EComparaisonAlgorithm::NEVER: return D3D12_COMPARISON_FUNC_NEVER;
-			case NLS::Render::Settings::EComparaisonAlgorithm::LESS: return D3D12_COMPARISON_FUNC_LESS;
-			case NLS::Render::Settings::EComparaisonAlgorithm::EQUAL: return D3D12_COMPARISON_FUNC_EQUAL;
-			case NLS::Render::Settings::EComparaisonAlgorithm::LESS_EQUAL: return D3D12_COMPARISON_FUNC_LESS_EQUAL;
-			case NLS::Render::Settings::EComparaisonAlgorithm::GREATER: return D3D12_COMPARISON_FUNC_GREATER;
-			case NLS::Render::Settings::EComparaisonAlgorithm::NOTEQUAL: return D3D12_COMPARISON_FUNC_NOT_EQUAL;
-			case NLS::Render::Settings::EComparaisonAlgorithm::GREATER_EQUAL: return D3D12_COMPARISON_FUNC_GREATER_EQUAL;
-			case NLS::Render::Settings::EComparaisonAlgorithm::ALWAYS:
+			case NLS::Render::EComparaisonAlgorithm::NEVER: return D3D12_COMPARISON_FUNC_NEVER;
+			case NLS::Render::EComparaisonAlgorithm::LESS: return D3D12_COMPARISON_FUNC_LESS;
+			case NLS::Render::EComparaisonAlgorithm::EQUAL: return D3D12_COMPARISON_FUNC_EQUAL;
+			case NLS::Render::EComparaisonAlgorithm::LESS_EQUAL: return D3D12_COMPARISON_FUNC_LESS_EQUAL;
+			case NLS::Render::EComparaisonAlgorithm::GREATER: return D3D12_COMPARISON_FUNC_GREATER;
+			case NLS::Render::EComparaisonAlgorithm::NOTEQUAL: return D3D12_COMPARISON_FUNC_NOT_EQUAL;
+			case NLS::Render::EComparaisonAlgorithm::GREATER_EQUAL: return D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+			case NLS::Render::EComparaisonAlgorithm::ALWAYS:
 			default:
 				return D3D12_COMPARISON_FUNC_ALWAYS;
 			}
 		}
 
-		D3D12_STENCIL_OP ToD3D12StencilOp(NLS::Render::Settings::EOperation operation)
+		D3D12_STENCIL_OP ToD3D12StencilOp(NLS::Render::EOperation operation)
 		{
 			switch (operation)
 			{
-			case NLS::Render::Settings::EOperation::KEEP: return D3D12_STENCIL_OP_KEEP;
-			case NLS::Render::Settings::EOperation::ZERO: return D3D12_STENCIL_OP_ZERO;
-			case NLS::Render::Settings::EOperation::REPLACE: return D3D12_STENCIL_OP_REPLACE;
-			case NLS::Render::Settings::EOperation::INCREMENT: return D3D12_STENCIL_OP_INCR_SAT;
-			case NLS::Render::Settings::EOperation::INCREMENT_WRAP: return D3D12_STENCIL_OP_INCR;
-			case NLS::Render::Settings::EOperation::DECREMENT: return D3D12_STENCIL_OP_DECR_SAT;
-			case NLS::Render::Settings::EOperation::DECREMENT_WRAP: return D3D12_STENCIL_OP_DECR;
-			case NLS::Render::Settings::EOperation::INVERT: return D3D12_STENCIL_OP_INVERT;
+			case NLS::Render::EOperation::KEEP: return D3D12_STENCIL_OP_KEEP;
+			case NLS::Render::EOperation::ZERO: return D3D12_STENCIL_OP_ZERO;
+			case NLS::Render::EOperation::REPLACE: return D3D12_STENCIL_OP_REPLACE;
+			case NLS::Render::EOperation::INCREMENT: return D3D12_STENCIL_OP_INCR_SAT;
+			case NLS::Render::EOperation::INCREMENT_WRAP: return D3D12_STENCIL_OP_INCR;
+			case NLS::Render::EOperation::DECREMENT: return D3D12_STENCIL_OP_DECR_SAT;
+			case NLS::Render::EOperation::DECREMENT_WRAP: return D3D12_STENCIL_OP_DECR;
+			case NLS::Render::EOperation::INVERT: return D3D12_STENCIL_OP_INVERT;
 			default: return D3D12_STENCIL_OP_KEEP;
 			}
 		}
 
-		DXGI_FORMAT ToD3D12Format(NLS::Render::RHI::TextureFormat format)
+		DXGI_FORMAT ToD3D12Format(NLS::Render::TextureFormat format)
 		{
-			const DXGI_FORMAT dxgiFormat = NLS::Render::RHI::DX12::ToDXGIFormat(format);
+			const DXGI_FORMAT dxgiFormat = NLS::Render::ToDXGIFormat(format);
 			return dxgiFormat != DXGI_FORMAT_UNKNOWN ? dxgiFormat : DXGI_FORMAT_R8G8B8A8_UNORM;
 		}
 
@@ -83,7 +83,7 @@ namespace NLS::Render::Backend
 				object->SetName(wideName.c_str());
 		}
 
-		std::string PipelineKeyLabel(const NLS::Render::RHI::PipelineCacheKey& key)
+		std::string PipelineKeyLabel(const NLS::Render::PipelineCacheKey& key)
 		{
 			std::ostringstream stream;
 			stream << std::hex << key.hash;
@@ -131,14 +131,14 @@ namespace NLS::Render::Backend
 
 	NativeDX12PipelineLayout::NativeDX12PipelineLayout(
 		ID3D12Device* device,
-		NLS::Render::RHI::RHIPipelineLayoutDesc desc)
+		NLS::Render::RHIPipelineLayoutDesc desc)
 		: m_device(device)
 		, m_desc(std::move(desc))
 	{
 #if defined(_WIN32)
 		if (m_device != nullptr)
 		{
-			const auto ownedRootParameters = NLS::Render::RHI::DX12::BuildDX12OwnedRootParameters(m_desc);
+			const auto ownedRootParameters = NLS::Render::BuildDX12OwnedRootParameters(m_desc);
 			m_descriptorTables = ownedRootParameters.descriptorTables;
 			m_pushConstantRootParameterOffset = ownedRootParameters.pushConstantRootParameterOffset;
 			m_pushConstantRootParameters = ownedRootParameters.pushConstantRootParameters;
@@ -177,7 +177,7 @@ namespace NLS::Render::Backend
 	NativeDX12PipelineLayout::~NativeDX12PipelineLayout() = default;
 
 	std::string_view NativeDX12PipelineLayout::GetDebugName() const { return m_desc.debugName; }
-	const NLS::Render::RHI::RHIPipelineLayoutDesc& NativeDX12PipelineLayout::GetDesc() const { return m_desc; }
+	const NLS::Render::RHIPipelineLayoutDesc& NativeDX12PipelineLayout::GetDesc() const { return m_desc; }
 	bool NativeDX12PipelineLayout::IsValid() const
 	{
 #if defined(_WIN32)
@@ -189,21 +189,21 @@ namespace NLS::Render::Backend
 #if defined(_WIN32)
 	ID3D12RootSignature* NativeDX12PipelineLayout::GetRootSignature() const { return m_rootSignature.Get(); }
 #endif
-	const std::vector<NLS::Render::RHI::DX12::DX12DescriptorTableDesc>& NativeDX12PipelineLayout::GetDescriptorTables() const { return m_descriptorTables; }
+	const std::vector<NLS::Render::DX12DescriptorTableDesc>& NativeDX12PipelineLayout::GetDescriptorTables() const { return m_descriptorTables; }
 	uint32_t NativeDX12PipelineLayout::GetPushConstantRootParameterOffset() const { return m_pushConstantRootParameterOffset; }
-	const std::vector<NLS::Render::RHI::DX12::DX12PushConstantRootParameterDesc>& NativeDX12PipelineLayout::GetPushConstantRootParameters() const { return m_pushConstantRootParameters; }
+	const std::vector<NLS::Render::DX12PushConstantRootParameterDesc>& NativeDX12PipelineLayout::GetPushConstantRootParameters() const { return m_pushConstantRootParameters; }
 
-	NativeDX12ShaderModule::NativeDX12ShaderModule(NLS::Render::RHI::RHIShaderModuleDesc desc)
+	NativeDX12ShaderModule::NativeDX12ShaderModule(NLS::Render::RHIShaderModuleDesc desc)
 		: m_desc(std::move(desc))
 	{
 	}
 
 	std::string_view NativeDX12ShaderModule::GetDebugName() const { return m_desc.debugName; }
-	const NLS::Render::RHI::RHIShaderModuleDesc& NativeDX12ShaderModule::GetDesc() const { return m_desc; }
+	const NLS::Render::RHIShaderModuleDesc& NativeDX12ShaderModule::GetDesc() const { return m_desc; }
 
 	NativeDX12GraphicsPipeline::NativeDX12GraphicsPipeline(
 		ID3D12Device* device,
-		NLS::Render::RHI::RHIGraphicsPipelineDesc desc)
+		NLS::Render::RHIGraphicsPipelineDesc desc)
 		: m_device(device)
 		, m_desc(std::move(desc))
 	{
@@ -252,7 +252,7 @@ namespace NLS::Render::Backend
 	}
 
 	std::string_view NativeDX12GraphicsPipeline::GetDebugName() const { return m_desc.debugName; }
-	const NLS::Render::RHI::RHIGraphicsPipelineDesc& NativeDX12GraphicsPipeline::GetDesc() const { return m_desc; }
+	const NLS::Render::RHIGraphicsPipelineDesc& NativeDX12GraphicsPipeline::GetDesc() const { return m_desc; }
 	bool NativeDX12GraphicsPipeline::IsValid() const
 	{
 #if defined(_WIN32)
@@ -321,7 +321,7 @@ namespace NLS::Render::Backend
 
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
 		psoDesc.pRootSignature = m_rootSignature;
-		const auto inputLayout = NLS::Render::RHI::DX12::BuildDX12OwnedInputLayout(m_desc);
+		const auto inputLayout = NLS::Render::BuildDX12OwnedInputLayout(m_desc);
 
 		if (m_desc.vertexShader)
 		{
@@ -354,11 +354,11 @@ namespace NLS::Render::Backend
 		psoDesc.StreamOutput.NumStrides = 0;
 		psoDesc.StreamOutput.RasterizedStream = 0;
 
-		psoDesc.BlendState = NLS::Render::RHI::DX12::BuildDX12BlendState(m_desc);
+		psoDesc.BlendState = NLS::Render::BuildDX12BlendState(m_desc);
 
 		psoDesc.SampleMask = UINT_MAX;
 
-		psoDesc.RasterizerState = NLS::Render::RHI::DX12::BuildDX12RasterizerState(m_desc);
+		psoDesc.RasterizerState = NLS::Render::BuildDX12RasterizerState(m_desc);
 
 		const bool hasDepthAttachment = m_desc.renderTargetLayout.hasDepth;
 		const bool depthTestEnabled = hasDepthAttachment && m_desc.depthStencilState.depthTest;
@@ -383,9 +383,9 @@ namespace NLS::Render::Backend
 		D3D12_PRIMITIVE_TOPOLOGY_TYPE topoType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 		switch (m_desc.primitiveTopology)
 		{
-		case NLS::Render::RHI::PrimitiveTopology::PointList: topoType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT; break;
-		case NLS::Render::RHI::PrimitiveTopology::LineList: topoType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE; break;
-		case NLS::Render::RHI::PrimitiveTopology::TriangleList: topoType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; break;
+		case NLS::Render::PrimitiveTopology::PointList: topoType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT; break;
+		case NLS::Render::PrimitiveTopology::LineList: topoType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE; break;
+		case NLS::Render::PrimitiveTopology::TriangleList: topoType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; break;
 		}
 		psoDesc.PrimitiveTopologyType = topoType;
 		const auto colorFormatCount = std::min<size_t>(m_desc.renderTargetLayout.colorFormats.size(), 8u);
@@ -398,7 +398,7 @@ namespace NLS::Render::Backend
 		{
 				for (size_t colorFormatIndex = 0; colorFormatIndex < colorFormatCount; ++colorFormatIndex)
 				{
-					psoDesc.RTVFormats[colorFormatIndex] = NLS::Render::RHI::DX12::ToDXGIFormat(
+					psoDesc.RTVFormats[colorFormatIndex] = NLS::Render::ToDXGIFormat(
 						m_desc.renderTargetLayout.colorFormats[colorFormatIndex],
 						m_desc.renderTargetLayout.GetColorSpace(colorFormatIndex));
 				}
@@ -411,19 +411,19 @@ namespace NLS::Render::Backend
 			: 1u;
 		psoDesc.SampleDesc.Quality = 0;
 		psoDesc.NodeMask = 0;
-		const auto cacheKey = NLS::Render::RHI::BuildGraphicsPipelineCacheKey(m_desc);
-		const auto pipelineDebugLabel = NLS::Render::RHI::DX12::BuildDX12GraphicsPipelineDebugLabel(m_desc, PipelineKeyLabel(cacheKey));
-		const auto cacheBlobPaths = NLS::Render::RHI::DX12::BuildDX12PipelineCacheBlobPaths(
+		const auto cacheKey = NLS::Render::BuildGraphicsPipelineCacheKey(m_desc);
+		const auto pipelineDebugLabel = NLS::Render::BuildDX12GraphicsPipelineDebugLabel(m_desc, PipelineKeyLabel(cacheKey));
+		const auto cacheBlobPaths = NLS::Render::BuildDX12PipelineCacheBlobPaths(
 			cacheKey,
 			"graphics",
-			NLS::Render::RHI::DX12::GetDX12PipelineCacheBlobRoot());
-		const auto cachedBlob = NLS::Render::RHI::DX12::ReadDX12PipelineCacheBlob(cacheBlobPaths.blobPath);
-		psoDesc.CachedPSO = NLS::Render::RHI::DX12::BuildDX12CachedPipelineStateView(cachedBlob);
+			NLS::Render::GetDX12PipelineCacheBlobRoot());
+		const auto cachedBlob = NLS::Render::ReadDX12PipelineCacheBlob(cacheBlobPaths.blobPath);
+		psoDesc.CachedPSO = NLS::Render::BuildDX12CachedPipelineStateView(cachedBlob);
 		const bool usedCachedBlob = psoDesc.CachedPSO.pCachedBlob != nullptr && psoDesc.CachedPSO.CachedBlobSizeInBytes != 0u;
 		psoDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
 
 		HRESULT hr = m_device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&m_pipelineState));
-		if (NLS::Render::RHI::DX12::ShouldRetryDX12PipelineCreationWithoutCachedBlob(usedCachedBlob, hr))
+		if (NLS::Render::ShouldRetryDX12PipelineCreationWithoutCachedBlob(usedCachedBlob, hr))
 		{
 			psoDesc.CachedPSO = {};
 			hr = m_device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&m_pipelineState));
@@ -473,7 +473,7 @@ namespace NLS::Render::Backend
 		Microsoft::WRL::ComPtr<ID3DBlob> createdBlob;
 		if (SUCCEEDED(m_pipelineState->GetCachedBlob(&createdBlob)) && createdBlob != nullptr)
 		{
-			NLS::Render::RHI::DX12::WriteDX12PipelineCacheBlobAtomically(
+			NLS::Render::WriteDX12PipelineCacheBlobAtomically(
 				cacheBlobPaths.blobPath,
 				createdBlob->GetBufferPointer(),
 				createdBlob->GetBufferSize());
@@ -483,7 +483,7 @@ namespace NLS::Render::Backend
 
 	NativeDX12ComputePipeline::NativeDX12ComputePipeline(
 		ID3D12Device* device,
-		NLS::Render::RHI::RHIComputePipelineDesc desc)
+		NLS::Render::RHIComputePipelineDesc desc)
 		: m_device(device)
 		, m_desc(std::move(desc))
 	{
@@ -527,7 +527,7 @@ namespace NLS::Render::Backend
 	}
 
 	std::string_view NativeDX12ComputePipeline::GetDebugName() const { return m_desc.debugName; }
-	const NLS::Render::RHI::RHIComputePipelineDesc& NativeDX12ComputePipeline::GetDesc() const { return m_desc; }
+	const NLS::Render::RHIComputePipelineDesc& NativeDX12ComputePipeline::GetDesc() const { return m_desc; }
 	bool NativeDX12ComputePipeline::IsValid() const
 	{
 #if defined(_WIN32)
@@ -556,19 +556,19 @@ namespace NLS::Render::Backend
 		psoDesc.CS.pShaderBytecode = shaderDesc.bytecode.data();
 		psoDesc.CS.BytecodeLength = shaderDesc.bytecode.size();
 		psoDesc.NodeMask = 0;
-		const auto cacheKey = NLS::Render::RHI::BuildComputePipelineCacheKey(m_desc);
-		const auto pipelineDebugLabel = NLS::Render::RHI::DX12::BuildDX12ComputePipelineDebugLabel(m_desc, PipelineKeyLabel(cacheKey));
-		const auto cacheBlobPaths = NLS::Render::RHI::DX12::BuildDX12PipelineCacheBlobPaths(
+		const auto cacheKey = NLS::Render::BuildComputePipelineCacheKey(m_desc);
+		const auto pipelineDebugLabel = NLS::Render::BuildDX12ComputePipelineDebugLabel(m_desc, PipelineKeyLabel(cacheKey));
+		const auto cacheBlobPaths = NLS::Render::BuildDX12PipelineCacheBlobPaths(
 			cacheKey,
 			"compute",
-			NLS::Render::RHI::DX12::GetDX12PipelineCacheBlobRoot());
-		const auto cachedBlob = NLS::Render::RHI::DX12::ReadDX12PipelineCacheBlob(cacheBlobPaths.blobPath);
-		psoDesc.CachedPSO = NLS::Render::RHI::DX12::BuildDX12CachedPipelineStateView(cachedBlob);
+			NLS::Render::GetDX12PipelineCacheBlobRoot());
+		const auto cachedBlob = NLS::Render::ReadDX12PipelineCacheBlob(cacheBlobPaths.blobPath);
+		psoDesc.CachedPSO = NLS::Render::BuildDX12CachedPipelineStateView(cachedBlob);
 		const bool usedCachedBlob = psoDesc.CachedPSO.pCachedBlob != nullptr && psoDesc.CachedPSO.CachedBlobSizeInBytes != 0u;
 		psoDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
 
 		HRESULT hr = m_device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&m_pipelineState));
-		if (NLS::Render::RHI::DX12::ShouldRetryDX12PipelineCreationWithoutCachedBlob(usedCachedBlob, hr))
+		if (NLS::Render::ShouldRetryDX12PipelineCreationWithoutCachedBlob(usedCachedBlob, hr))
 		{
 			psoDesc.CachedPSO = {};
 			hr = m_device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&m_pipelineState));
@@ -584,7 +584,7 @@ namespace NLS::Render::Backend
 		Microsoft::WRL::ComPtr<ID3DBlob> createdBlob;
 		if (SUCCEEDED(m_pipelineState->GetCachedBlob(&createdBlob)) && createdBlob != nullptr)
 		{
-			NLS::Render::RHI::DX12::WriteDX12PipelineCacheBlobAtomically(
+			NLS::Render::WriteDX12PipelineCacheBlobAtomically(
 				cacheBlobPaths.blobPath,
 				createdBlob->GetBufferPointer(),
 				createdBlob->GetBufferSize());

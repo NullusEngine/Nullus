@@ -7,12 +7,12 @@
 
 namespace NLS::VFX
 {
+using namespace NLS::Render;
 namespace
 {
-using namespace Render::FrameGraph;
-Render::RHI::RHICommandBuffer& Commands(void* context)
+Render::RHICommandBuffer& Commands(void* context)
 {
-    auto* execution = static_cast<FrameGraphExecutionContext*>(context);
+    auto* execution = static_cast<Render::FrameGraphExecutionContext*>(context);
     if (!execution || !execution->commandBuffer || !execution->device)
         throw std::runtime_error("Particle passes require an explicit FrameGraph execution context");
     return *execution->commandBuffer;
@@ -24,7 +24,7 @@ std::shared_ptr<GpuSimulationPass> AddGpuSimulationPass(::FrameGraph& graph,
 {
     if (!emitter || !emitter->Data().AttributeBuffer()) throw std::invalid_argument("Particle graph requires an initialized GPU emitter");
     auto result = std::make_shared<GpuSimulationPass>(); result->emitter = std::move(emitter);
-    const auto import = [&](const char* name, const std::shared_ptr<Render::RHI::RHIBuffer>& buffer)
+    const auto import = [&](const char* name, const std::shared_ptr<Render::RHIBuffer>& buffer)
     {
         FrameGraphBuffer::Desc desc; desc.size = buffer->GetDesc().size; desc.debugName = name;
         return graph.import<FrameGraphBuffer>(name,desc,FrameGraphBuffer::WrapExternal(buffer));
@@ -51,7 +51,7 @@ std::shared_ptr<GpuSimulationPass> AddGpuSimulationPass(::FrameGraph& graph,
 
 std::shared_ptr<SpriteRenderPass> AddSpriteRenderPass(::FrameGraph& graph,
     std::shared_ptr<GpuSimulationPass> simulation, std::shared_ptr<const SpriteRenderer> renderer,
-    SpriteView view, FrameGraphResource color, FrameGraphResource depth, Render::RHI::LoadOp load, SpriteDrawContext drawContext)
+    SpriteView view, FrameGraphResource color, FrameGraphResource depth, Render::LoadOp load, SpriteDrawContext drawContext)
 {
     if (!simulation || !renderer || color < 0 || !graph.isValid(color)) throw std::invalid_argument("Sprite pass requires simulation, renderer and a color target");
     if (depth >= 0 && !graph.isValid(depth)) throw std::invalid_argument("Sprite pass depth target is obsolete");
@@ -66,18 +66,18 @@ std::shared_ptr<SpriteRenderPass> AddSpriteRenderPass(::FrameGraph& graph,
         if (!simulation->frame) throw std::runtime_error("Sprite simulation pass did not produce a frame");
         const auto& target = resources.template get<FrameGraphTexture>(result->color);
         if (!target.explicitView) throw std::runtime_error("Sprite pass color view is unavailable");
-        Render::RHI::RHIRenderPassDesc pass;
-        Render::RHI::RHIRenderPassColorAttachmentDesc attachment;
+        Render::RHIRenderPassDesc pass;
+        Render::RHIRenderPassColorAttachmentDesc attachment;
         attachment.view = target.explicitView; attachment.loadOp = load;
         pass.colorAttachments.push_back(std::move(attachment));
         pass.renderArea = {0,0,target.explicitTexture->GetDesc().extent.width,target.explicitTexture->GetDesc().extent.height};
         pass.debugName = "VfxSprites";
-        pass.attachmentsRequireExternalStateTransitions = static_cast<FrameGraphExecutionContext*>(context)->CanTrackExplicitResourceState();
+        pass.attachmentsRequireExternalStateTransitions = static_cast<Render::FrameGraphExecutionContext*>(context)->CanTrackExplicitResourceState();
         if (depth >= 0)
         {
-            Render::RHI::RHIRenderPassDepthStencilAttachmentDesc depthAttachment;
+            Render::RHIRenderPassDepthStencilAttachmentDesc depthAttachment;
             depthAttachment.view = resources.template get<FrameGraphTexture>(result->depth).explicitView;
-            depthAttachment.depthLoadOp = Render::RHI::LoadOp::Load;
+            depthAttachment.depthLoadOp = Render::LoadOp::Load;
             depthAttachment.readOnlyDepthStencil = !renderer->WritesDepth(); pass.depthStencilAttachment = std::move(depthAttachment);
             if (!renderer->WritesDepth()) drawContext.sceneDepth = pass.depthStencilAttachment->view;
         }

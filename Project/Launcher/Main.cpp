@@ -2,37 +2,43 @@
 #include "Core/LauncherProjectMetadata.h"
 
 #include <filesystem>
+#include "Core/Filesystem/FileSystemQuery.h"
 #include <cstdio>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include <Platform/Process/Process.h>
+#include <Platform/SystemInfo.h>
 #include <Rendering/Settings/GraphicsBackendUtils.h>
 #include <Rendering/Context/RenderingThreadSystem.h>
 #include <Utils/PathParser.h>
+#include <Debug/Logger.h>
 
 using namespace NLS;
 
-static std::optional<Render::Settings::EGraphicsBackend> backendOverride;
-static Render::Settings::RenderDocSettings renderDocSettings;
+static std::optional<Render::EGraphicsBackend> backendOverride;
+static Render::RenderDocSettings renderDocSettings;
 static bool hasRenderDocOverride = false;
 
 static void LaunchEditor(const std::string& projectPath, const std::string& preferredEditorExecutablePath)
 {
     std::string editorPath = preferredEditorExecutablePath;
-    if (!editorPath.empty() && !std::filesystem::exists(editorPath))
+    if (!editorPath.empty() && !NLS::Core::FilesystemQuery::Exists(editorPath).value)
         editorPath.clear();
 
-    std::string editorName =
-#ifdef _WIN32
-        "Editor.exe";
-#else
-        "Editor";
-#endif
+    const std::string editorName =
+        std::string("Editor") + Platform::GetCurrentExecutablePath().extension().string();
     if (editorPath.empty())
     {
-        auto resolvedEditorPath = Platform::Process::FindExecutable(editorName);
+        // The editor ships beside the launcher, which is not on PATH when the hub is started directly.
+        const auto localEditor = Platform::GetCurrentExecutablePath().parent_path() / editorName;
+        if (NLS::Core::FilesystemQuery::Exists(localEditor).value)
+            editorPath = localEditor.string();
+    }
+    if (editorPath.empty())
+    {
+        auto resolvedEditorPath = Platform::FindExecutable(editorName);
         if (resolvedEditorPath.has_value())
             editorPath = resolvedEditorPath->string();
     }
@@ -51,7 +57,7 @@ static void LaunchEditor(const std::string& projectPath, const std::string& pref
     if (backendOverride.has_value())
     {
         args.push_back("--backend");
-        args.push_back(Render::Settings::ToString(backendOverride.value()));
+        args.push_back(Render::ToString(backendOverride.value()));
     }
 
     if (hasRenderDocOverride)
@@ -74,7 +80,7 @@ static void LaunchEditor(const std::string& projectPath, const std::string& pref
         targetPath = settingsFilePath.string();
     args.push_back(targetPath);
 
-    auto result = Platform::Process::Launch(editorPath, args);
+    auto result = Platform::Launch(editorPath, args);
     if (!result.success)
     {
         std::fprintf(stderr, "[Launcher] Failed to launch Editor: %s\n", result.errorMessage.c_str());
@@ -83,8 +89,28 @@ static void LaunchEditor(const std::string& projectPath, const std::string& pref
 
 int main(int argc, char** argv)
 {
-    const Render::Context::ScopedGameThread gameThread;
-    std::filesystem::current_path(std::filesystem::path(argv[0]).parent_path());
+    // Request process DPI scaling before creating the first window. Platform owns the native
+    // implementation and reports when the host cannot provide the requested mode.
+    if (const auto dpiAwareness = NLS::Platform::DeclareDpiAwareness(
+        NLS::Platform::DpiAwareness::PerMonitorAware);
+        dpiAwareness != NLS::Platform::DpiAwareness::PerMonitorAware)
+    {
+        std::fprintf(stderr, "[main] DPI awareness: %s\n",
+            NLS::Platform::DescribeDpiAwareness(dpiAwareness));
+    }
+    const Render::ScopedGameThread gameThread;
+    // argv[0] can be a bare file name; resolve it so current_path("") cannot throw.
+    {
+        const auto executable = std::filesystem::absolute(argv[0]);
+        const auto executableDirectory = executable.parent_path();
+        if (!executableDirectory.empty())
+        {
+            std::error_code error;
+            std::filesystem::current_path(executableDirectory, error);
+            if (error)
+                NLS_LOG_WARNING("Unable to set the launcher working directory: " + error.message());
+        }
+    }
 
     // Parse command-line arguments (same flags as Editor, minus project_path)
     for (int i = 1; i < argc; ++i)
@@ -94,7 +120,7 @@ int main(int argc, char** argv)
         if ((arg == "--backend" || arg == "-b") && i + 1 < argc)
         {
             std::string backendName = argv[++i];
-            backendOverride = Render::Settings::TryParseGraphicsBackend(backendName);
+            backendOverride = Render::TryParseGraphicsBackend(backendName);
             if (!backendOverride.has_value())
             {
                 std::fprintf(stderr, "[Launcher] Unknown graphics backend: %s\n", backendName.c_str());
@@ -103,7 +129,7 @@ int main(int argc, char** argv)
             }
 
             if (const auto restriction =
-                Render::Settings::GetPhase1BackendSelectionRestrictionMessage(backendOverride.value(), "Launcher CLI");
+                Render::GetPhase1BackendSelectionRestrictionMessage(backendOverride.value(), "Launcher CLI");
                 restriction.has_value())
             {
                 std::fprintf(stderr, "[Launcher] %s\n", restriction->c_str());
@@ -152,7 +178,7 @@ int main(int argc, char** argv)
     Launcher launcher(
         backendOverride,
         hasRenderDocOverride
-            ? std::optional<Render::Settings::RenderDocSettings>(renderDocSettings)
+            ? std::optional<Render::RenderDocSettings>(renderDocSettings)
             : std::nullopt);
     const auto result = launcher.Run();
 

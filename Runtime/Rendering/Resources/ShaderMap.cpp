@@ -1,6 +1,6 @@
 #include "Rendering/Resources/ShaderMap.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     void ShaderMap::RegisterCompiledShader(
         const ShaderType* shaderType,

@@ -4,7 +4,7 @@
 #include <cmath>
 #include <limits>
 
-namespace NLS::Render::DistanceField
+namespace NLS::Render
 {
     bool ValidateDistanceFieldMip(const DistanceFieldMip& mip, std::string* error)
     {

@@ -4,7 +4,7 @@
 
 #include "RenderDef.h"
 
-namespace NLS::Render::Data
+namespace NLS::Render
 {
     inline constexpr uint32_t kMaxObjectDataCount = 1u << 20u;
 

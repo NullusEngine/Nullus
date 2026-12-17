@@ -1,6 +1,3 @@
-#include <UI/Widgets/Menu/MenuList.h>
-#include <UI/Widgets/Menu/MenuItem.h>
-
 #include <Debug/Logger.h>
 #include <Object/Object.h>
 #include <Reflection/Type.h>
@@ -22,29 +19,30 @@
 #include "Components/MeshFilter.h"
 #include "Engine/PrimitiveType.h"
 using namespace NLS;
+using namespace NLS::Editor;
 
 namespace
 {
-NLS::Editor::Undo::UndoScopeId BuildCreationUndoScope(const NLS::Engine::SceneSystem::Scene& scene)
+NLS::Editor::UndoScopeId BuildCreationUndoScope(const NLS::Engine::Scene& scene)
 {
-    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::EditorActions>())
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorActions>())
         return {};
-    return NLS::Core::ServiceLocator::Get<NLS::Editor::Core::EditorActions>().GetUndoScopeForScene(scene);
+    return NLS::Core::ServiceLocator::Get<NLS::Editor::EditorActions>().GetUndoScopeForScene(scene);
 }
 
 NLS::Engine::GameObject* ResolveCreationParent(const InstanceID parentId)
 {
-    return parentId == InstanceID_None
+    return parentId == NLS::InstanceID_None
         ? nullptr
         : NLS::Object::IDToPointer<NLS::Engine::GameObject>(parentId);
 }
 
-NLS::Engine::SceneSystem::Scene* ResolveCreationScene(NLS::Engine::GameObject* parent)
+NLS::Engine::Scene* ResolveCreationScene(NLS::Engine::GameObject* parent)
 {
     if (parent != nullptr)
         return parent->GetScene();
 
-    const auto& context = NLS::Core::ServiceLocator::Get<NLS::Editor::Core::EditorActions>().GetContext();
+    const auto& context = NLS::Core::ServiceLocator::Get<NLS::Editor::EditorActions>().GetContext();
     if (context.activePrefabStage.has_value() && context.activePrefabStage->stageScene)
         return context.activePrefabStage->stageScene.get();
     return context.sceneManager.GetCurrentScene();
@@ -53,15 +51,15 @@ NLS::Engine::SceneSystem::Scene* ResolveCreationScene(NLS::Engine::GameObject* p
 template<typename TFactory>
 void ExecuteCreationThroughUndo(const InstanceID parentId, TFactory&& factory)
 {
-    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::Undo::EditorUndoService>() ||
-        !NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::EditorActions>())
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>() ||
+        !NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorActions>())
     {
         NLS_LOG_WARNING("GameObject creation was rejected because the global Undo service is unavailable.");
         return;
     }
 
     auto* parent = ResolveCreationParent(parentId);
-    if (parentId != InstanceID_None && parent == nullptr)
+    if (parentId != NLS::InstanceID_None && parent == nullptr)
     {
         NLS_LOG_WARNING("GameObject creation was rejected because its parent no longer exists.");
         return;
@@ -74,7 +72,7 @@ void ExecuteCreationThroughUndo(const InstanceID parentId, TFactory&& factory)
         return;
     }
 
-    auto& undoService = NLS::Core::ServiceLocator::Get<NLS::Editor::Undo::EditorUndoService>();
+    auto& undoService = NLS::Core::ServiceLocator::Get<NLS::Editor::EditorUndoService>();
     const auto result = factory(undoService, *scene, parent, BuildCreationUndoScope(*scene));
     if (!result.Succeeded())
     {
@@ -88,12 +86,12 @@ template<class T>
 void CreateGameObjectWithComponentThroughUndo(const InstanceID parentId)
 {
     ExecuteCreationThroughUndo(parentId, [](
-        NLS::Editor::Undo::EditorUndoService& undoService,
-        NLS::Engine::SceneSystem::Scene& scene,
+        NLS::Editor::EditorUndoService& undoService,
+        NLS::Engine::Scene& scene,
         NLS::Engine::GameObject* parent,
-        NLS::Editor::Undo::UndoScopeId scope)
+        NLS::Editor::UndoScopeId scope)
     {
-        return NLS::Editor::Panels::HierarchyUndo::CreateGameObjectWithComponent(
+        return NLS::Editor::CreateGameObjectWithComponent(
             undoService,
             scene,
             parent,
@@ -107,12 +105,12 @@ void CreatePrimitiveThroughUndo(
     const NLS::Engine::PrimitiveType primitiveType)
 {
     ExecuteCreationThroughUndo(parentId, [primitiveType](
-        NLS::Editor::Undo::EditorUndoService& undoService,
-        NLS::Engine::SceneSystem::Scene& scene,
+        NLS::Editor::EditorUndoService& undoService,
+        NLS::Engine::Scene& scene,
         NLS::Engine::GameObject* parent,
-        NLS::Editor::Undo::UndoScopeId scope)
+        NLS::Editor::UndoScopeId scope)
     {
-        return NLS::Editor::Panels::HierarchyUndo::CreatePrimitiveGameObject(
+        return NLS::Editor::CreatePrimitiveGameObject(
             undoService,
             scene,
             parent,
@@ -124,12 +122,12 @@ void CreatePrimitiveThroughUndo(
 void CreateEmptyThroughUndo(const InstanceID parentId)
 {
     ExecuteCreationThroughUndo(parentId, [](
-        NLS::Editor::Undo::EditorUndoService& undoService,
-        NLS::Engine::SceneSystem::Scene& scene,
+        NLS::Editor::EditorUndoService& undoService,
+        NLS::Engine::Scene& scene,
         NLS::Engine::GameObject* parent,
-        NLS::Editor::Undo::UndoScopeId scope)
+        NLS::Editor::UndoScopeId scope)
     {
-        return NLS::Editor::Panels::HierarchyUndo::CreateEmptyGameObject(
+        return NLS::Editor::CreateEmptyGameObject(
             undoService,
             scene,
             parent,
@@ -155,43 +153,34 @@ std::function<void()> Combine(std::function<void()> p_a, std::optional<std::func
 template<class T>
 std::function<void()> GameObjectWithComponentCreationHandler(Engine::GameObject* p_parent, std::optional<std::function<void()>> p_onItemClicked)
 {
-    const auto parentId = p_parent != nullptr ? p_parent->GetInstanceID() : InstanceID_None;
+    const auto parentId = p_parent != nullptr ? p_parent->GetInstanceID() : NLS::InstanceID_None;
     return Combine([parentId] { CreateGameObjectWithComponentThroughUndo<T>(parentId); }, p_onItemClicked);
 }
 
 std::function<void()> PrimitiveCreationHandler(Engine::GameObject* p_parent, Engine::PrimitiveType p_type, std::optional<std::function<void()>> p_onItemClicked)
 {
-    const auto parentId = p_parent != nullptr ? p_parent->GetInstanceID() : InstanceID_None;
+    const auto parentId = p_parent != nullptr ? p_parent->GetInstanceID() : NLS::InstanceID_None;
     return Combine([parentId, p_type] { CreatePrimitiveThroughUndo(parentId, p_type); }, p_onItemClicked);
 }
 
-void Editor::Utils::GameObjectCreationMenu::GenerateGameObjectCreationMenu(UI::Widgets::MenuList& p_menuList, Engine::GameObject* p_parent, std::optional<std::function<void()>> p_onItemClicked)
+std::vector<GameObjectCreationMenu::Entry> GameObjectCreationMenu::Build(Engine::GameObject* parent, std::optional<std::function<void()>> afterCreate)
 {
-    using namespace NLS::UI;
-    using namespace NLS::Engine::Components;
-
-    const auto parentId = p_parent != nullptr ? p_parent->GetInstanceID() : InstanceID_None;
-    p_menuList.CreateWidget<Widgets::MenuItem>("Create Empty").ClickedEvent +=
-        Combine([parentId] { CreateEmptyThroughUndo(parentId); }, p_onItemClicked);
-
-    auto& twoD = p_menuList.CreateWidget<Widgets::MenuList>("2D Objects");
-    auto& primitives = p_menuList.CreateWidget<Widgets::MenuList>("Primitives");
-    auto& physicals = p_menuList.CreateWidget<Widgets::MenuList>("Physicals");
-    auto& lights = p_menuList.CreateWidget<Widgets::MenuList>("Lights");
-    auto& audio = p_menuList.CreateWidget<Widgets::MenuList>("Audio");
-    auto& others = p_menuList.CreateWidget<Widgets::MenuList>("Others");
-
-    twoD.CreateWidget<Widgets::MenuItem>("Sprite").ClickedEvent                 += GameObjectWithComponentCreationHandler<SpriteRendererComponent>(p_parent, p_onItemClicked);
-    primitives.CreateWidget<Widgets::MenuItem>("Cube").ClickedEvent              += PrimitiveCreationHandler(p_parent, Engine::PrimitiveType::Cube, p_onItemClicked);
-    primitives.CreateWidget<Widgets::MenuItem>("Sphere").ClickedEvent            += PrimitiveCreationHandler(p_parent, Engine::PrimitiveType::Sphere, p_onItemClicked);
-    primitives.CreateWidget<Widgets::MenuItem>("Cone").ClickedEvent              += PrimitiveCreationHandler(p_parent, Engine::PrimitiveType::Cone, p_onItemClicked);
-    primitives.CreateWidget<Widgets::MenuItem>("Cylinder").ClickedEvent          += PrimitiveCreationHandler(p_parent, Engine::PrimitiveType::Cylinder, p_onItemClicked);
-    primitives.CreateWidget<Widgets::MenuItem>("Plane").ClickedEvent             += PrimitiveCreationHandler(p_parent, Engine::PrimitiveType::Plane, p_onItemClicked);
-    primitives.CreateWidget<Widgets::MenuItem>("Gear").ClickedEvent              += PrimitiveCreationHandler(p_parent, Engine::PrimitiveType::Gear, p_onItemClicked);
-    primitives.CreateWidget<Widgets::MenuItem>("Helix").ClickedEvent             += PrimitiveCreationHandler(p_parent, Engine::PrimitiveType::Helix, p_onItemClicked);
-    primitives.CreateWidget<Widgets::MenuItem>("Pipe").ClickedEvent              += PrimitiveCreationHandler(p_parent, Engine::PrimitiveType::Pipe, p_onItemClicked);
-    primitives.CreateWidget<Widgets::MenuItem>("Pyramid").ClickedEvent           += PrimitiveCreationHandler(p_parent, Engine::PrimitiveType::Pyramid, p_onItemClicked);
-    primitives.CreateWidget<Widgets::MenuItem>("Torus").ClickedEvent             += PrimitiveCreationHandler(p_parent, Engine::PrimitiveType::Torus, p_onItemClicked);
-    lights.CreateWidget<Widgets::MenuItem>("Light").ClickedEvent                 += GameObjectWithComponentCreationHandler<LightComponent>(p_parent, p_onItemClicked);
-    others.CreateWidget<Widgets::MenuItem>("Camera").ClickedEvent                += GameObjectWithComponentCreationHandler<CameraComponent>(p_parent, p_onItemClicked);
+    using namespace NLS::Engine;
+    const auto parentId = parent ? parent->GetInstanceID() : NLS::InstanceID_None;
+    return {
+        {"Create Empty", Combine([parentId] { CreateEmptyThroughUndo(parentId); }, afterCreate)},
+        {"Sprite", GameObjectWithComponentCreationHandler<SpriteRendererComponent>(parent, afterCreate)},
+        {"Cube", PrimitiveCreationHandler(parent, PrimitiveType::Cube, afterCreate)},
+        {"Sphere", PrimitiveCreationHandler(parent, PrimitiveType::Sphere, afterCreate)},
+        {"Cone", PrimitiveCreationHandler(parent, PrimitiveType::Cone, afterCreate)},
+        {"Cylinder", PrimitiveCreationHandler(parent, PrimitiveType::Cylinder, afterCreate)},
+        {"Plane", PrimitiveCreationHandler(parent, PrimitiveType::Plane, afterCreate)},
+        {"Gear", PrimitiveCreationHandler(parent, PrimitiveType::Gear, afterCreate)},
+        {"Helix", PrimitiveCreationHandler(parent, PrimitiveType::Helix, afterCreate)},
+        {"Pipe", PrimitiveCreationHandler(parent, PrimitiveType::Pipe, afterCreate)},
+        {"Pyramid", PrimitiveCreationHandler(parent, PrimitiveType::Pyramid, afterCreate)},
+        {"Torus", PrimitiveCreationHandler(parent, PrimitiveType::Torus, afterCreate)},
+        {"Light", GameObjectWithComponentCreationHandler<LightComponent>(parent, afterCreate)},
+        {"Camera", GameObjectWithComponentCreationHandler<CameraComponent>(parent, afterCreate)},
+    };
 }

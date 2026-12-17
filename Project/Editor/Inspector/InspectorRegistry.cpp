@@ -4,35 +4,60 @@
 #include <atomic>
 #include <stdexcept>
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 namespace
 {
 std::atomic<uint64_t> g_nextInspectorRegistryLifecycleId {1u};
-
-bool MatchesMetadataKey(const PropertyNode& node, const std::string& key)
-{
-    if (!node.metadata.customDrawer.empty() && node.metadata.customDrawer == key)
-        return true;
-    if (key == "Flags") return node.metadata.flags;
-    if (key == "Multiline") return node.metadata.multiline;
-    if (key == "ColorUsage") return node.metadata.colorUsage;
-    if (key == "Range") return node.metadata.rangeMin.has_value() && node.metadata.rangeMax.has_value();
-    if (key == "Min") return node.metadata.min.has_value();
-    if (key == "Max") return node.metadata.max.has_value();
-    if (key == "ReadOnly") return node.readOnly || node.metadata.readOnly;
-    if (key == "HideInInspector") return node.metadata.hideInInspector;
-    if (key == "Header") return !node.metadata.header.empty();
-    if (key == "Space") return node.metadata.spaceBefore > 0.0f;
-    if (key == "Tooltip") return !node.metadata.tooltip.empty();
-    if (key == "ReferenceTypeConstraint") return !node.metadata.referenceTypeConstraint.empty();
-    return false;
-}
 } // namespace
 
 InspectorRegistry::InspectorRegistry()
     : m_lifecycleId(g_nextInspectorRegistryLifecycleId.fetch_add(1u, std::memory_order_relaxed))
 {
+    // The built-in keys are registered through the same entry point a third
+    // party uses, so there is exactly one place that decides what a metadata
+    // key means. A custom drawer that matches on its own metadata behaves
+    // identically to one that matches on Range.
+    RegisterMetadataKey("Flags", [](const PropertyNode& node) { return node.metadata.flags; });
+    RegisterMetadataKey("NonReorderable", [](const PropertyNode& node) { return node.metadata.nonReorderable; });
+    RegisterMetadataKey("EnumButtons", [](const PropertyNode& node) { return node.metadata.enumButtons; });
+    RegisterMetadataKey("Multiline", [](const PropertyNode& node) { return node.metadata.multiline; });
+    RegisterMetadataKey("Delayed", [](const PropertyNode& node) { return node.metadata.delayed; });
+    RegisterMetadataKey("ColorUsage", [](const PropertyNode& node) { return node.metadata.colorUsage; });
+    RegisterMetadataKey("Range", [](const PropertyNode& node)
+        { return node.metadata.rangeMin.has_value() && node.metadata.rangeMax.has_value(); });
+    RegisterMetadataKey("Min", [](const PropertyNode& node) { return node.metadata.min.has_value(); });
+    RegisterMetadataKey("Max", [](const PropertyNode& node) { return node.metadata.max.has_value(); });
+    RegisterMetadataKey("ReadOnly", [](const PropertyNode& node)
+        { return node.readOnly || node.metadata.readOnly; });
+    RegisterMetadataKey("HideInInspector", [](const PropertyNode& node) { return node.metadata.hideInInspector; });
+    RegisterMetadataKey("Header", [](const PropertyNode& node) { return !node.metadata.header.empty(); });
+    RegisterMetadataKey("Space", [](const PropertyNode& node) { return node.metadata.spaceBefore > 0.0f; });
+    RegisterMetadataKey("Tooltip", [](const PropertyNode& node) { return !node.metadata.tooltip.empty(); });
+    RegisterMetadataKey("ReferenceTypeConstraint", [](const PropertyNode& node)
+        { return !node.metadata.referenceTypeConstraint.empty(); });
+}
+
+void InspectorRegistry::RegisterMetadataKey(std::string key, MetadataKeyResolver resolver)
+{
+    if (key.empty())
+        throw std::logic_error("A metadata key must have a name.");
+    if (!resolver)
+        throw std::logic_error("Metadata key '" + key + "' has no resolver.");
+    if (m_metadataKeys.find(key) != m_metadataKeys.end())
+        throw std::logic_error("Duplicate metadata key registration: " + key);
+    m_metadataKeys.emplace(std::move(key), std::move(resolver));
+    ++m_version;
+}
+
+bool InspectorRegistry::MatchesMetadataKey(const PropertyNode& node, const std::string& key) const
+{
+    // A row can name its drawer explicitly; a decorator keyed on that name has
+    // to match it, which the predicate table cannot express.
+    if (!node.metadata.customDrawer.empty() && node.metadata.customDrawer == key)
+        return true;
+    const auto found = m_metadataKeys.find(key);
+    return found != m_metadataKeys.end() && found->second(node);
 }
 
 InspectorRegistry& InspectorRegistry::Get()
@@ -56,18 +81,6 @@ const IInspectorTargetAdapter* InspectorRegistry::ResolveTargetAdapter(const Ins
         return adapter && adapter->CanBuild(targets);
     });
     return found != m_adapters.end() ? found->get() : nullptr;
-}
-
-void InspectorRegistry::RegisterTargetEditor(TargetEditorRegistration registration)
-{
-    const auto duplicate = std::find_if(m_targetEditors.begin(), m_targetEditors.end(), [&](const auto& existing)
-    {
-        return existing.targetKind == registration.targetKind;
-    });
-    if (duplicate != m_targetEditors.end())
-        throw std::logic_error("Duplicate Inspector target editor registration: " + registration.identifier);
-    m_targetEditors.push_back(std::move(registration));
-    ++m_version;
 }
 
 void InspectorRegistry::RegisterComponentEditor(ComponentEditorRegistration registration)
@@ -280,4 +293,4 @@ bool InspectorRegistry::IsDuplicate(const PropertyDrawerRegistration& registrati
             existing.propertyKind == registration.propertyKind;
     });
 }
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

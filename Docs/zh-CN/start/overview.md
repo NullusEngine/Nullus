@@ -39,7 +39,7 @@ Nullus 是一个面向实时 3D 创作的 C++20 原生引擎。它把运行时�
 - **游戏开发者**：用编辑器搭场景、导入资产、写 C# 或 Lua 脚本，见[使用编辑器](../editor/workspace.md)与[游戏逻辑与脚本](../scripting/overview.md)。
 - **技术美术**：写 ShaderLab、调材质、管纹理与网格构建管线，见[材质与 ShaderLab](../rendering/materials.md)与[模型、网格与纹理](../assets/models-textures.md)。
 - **引擎开发者**：扩展运行时模块、渲染后端或编辑器，见[扩展与引擎架构](../architecture/modules.md)。
-- **从其他引擎迁移的团队**：先读[核心概念与术语](concepts.md)，那里给出了与 Unity、Unreal 的对照。
+- **初次接触本引擎的团队**：先读[核心概念与术语](concepts.md)，那里定义了构成场景的类型。
 
 ## 版本与兼容
 
@@ -55,4 +55,4 @@ Nullus Engine 使用自定义 Source-Available License：允许查看和修改�
 
 1. [环境准备与构建](../getting-started/build.md)：把源码变成可运行的编辑器。
 2. [第一个项目](../getting-started/first-project.md)：创建项目、搭一个场景、挂上第一个脚本。
-3. [核心概念与术语](concepts.md)：把 Unity 或 Unreal 的既有认知映射到 Nullus。
+3. [核心概念与术语](concepts.md)：定义对象模型与术语。

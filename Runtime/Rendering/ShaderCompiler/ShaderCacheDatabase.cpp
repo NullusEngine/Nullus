@@ -1,11 +1,12 @@
 #include "Rendering/ShaderCompiler/ShaderCacheDatabase.h"
+#include "Core/Filesystem/FileSystem.h"
 
 #include <algorithm>
 #include <charconv>
 #include <fstream>
 #include <sstream>
 
-namespace NLS::Render::ShaderCompiler
+namespace NLS::Render
 {
 namespace
 {
@@ -147,7 +148,7 @@ void ShaderCacheDatabase::RemoveByAssetPath(const std::string& assetPath)
 
 const ShaderCacheRecord* ShaderCacheDatabase::Find(
     const std::string& cacheKey,
-    const ShaderStage stage,
+    const ShaderCompilationStage stage,
     const ShaderTargetPlatform targetPlatform) const
 {
     const auto found = m_indexByKey.find(MakeKey(cacheKey, stage, targetPlatform));
@@ -173,8 +174,9 @@ ShaderCacheDatabaseStats ShaderCacheDatabase::GetStats() const
 bool ShaderCacheDatabase::Save(const std::filesystem::path& path) const
 {
     std::error_code error;
-    std::filesystem::create_directories(path.parent_path(), error);
-    if (error)
+std::string directoryDiagnostics;
+    if (!path.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(path.parent_path().string(), &directoryDiagnostics))
+
         return false;
 
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
@@ -225,7 +227,7 @@ bool ShaderCacheDatabase::Load(const std::filesystem::path& path)
         ShaderCacheRecord record;
         record.cacheKey = fields[0];
         record.assetPath = fields[1];
-        record.stage = ParseEnum<ShaderStage>(fields[2]);
+        record.stage = ParseEnum<ShaderCompilationStage>(fields[2]);
         record.targetPlatform = ParseEnum<ShaderTargetPlatform>(fields[3]);
         record.entryPoint = fields[4];
         record.targetProfile = fields[5];
@@ -255,7 +257,7 @@ void ShaderCacheDatabase::RebuildIndex()
 
 std::string ShaderCacheDatabase::MakeKey(
     const std::string& cacheKey,
-    const ShaderStage stage,
+    const ShaderCompilationStage stage,
     const ShaderTargetPlatform targetPlatform)
 {
     return cacheKey + "\n" +

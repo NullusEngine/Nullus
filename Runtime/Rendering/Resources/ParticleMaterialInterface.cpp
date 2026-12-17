@@ -4,7 +4,7 @@
 #include <array>
 #include <unordered_set>
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 bool ValidateParticleSpriteReflection(const ShaderReflection& reflection, std::string& error)
 {

@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 InspectorPropertiesLayout BuildInspectorPropertiesLayout(
     const float availableWidthPixels,
@@ -96,4 +96,81 @@ InspectorMultiFieldLayout BuildInspectorMultiFieldLayout(
     result.inputWidth = (std::max)(1.0f, result.groupWidth - labelWidth);
     return result;
 }
-} // namespace NLS::Editor::Inspector
+
+std::vector<InspectorPropertySection> BuildInspectorPropertySections(
+    const std::vector<PropertyNode>& properties,
+    const std::vector<std::string>& declaredOrder)
+{
+    std::vector<InspectorPropertySection> sections;
+    if (properties.empty())
+        return sections;
+
+    // Advanced rows always trail the ordinary sections so the common importer
+    // surface stays short regardless of declaration order.
+    InspectorPropertySection advanced;
+    advanced.title = "Advanced";
+    advanced.advanced = true;
+
+    for (const auto& property : properties)
+    {
+        if (property.metadata.advanced && property.metadata.header.empty())
+        {
+            advanced.properties.push_back(property);
+            continue;
+        }
+
+        const auto category = property.metadata.header;
+        if (!sections.empty() && sections.back().title == category &&
+            sections.back().advanced == property.metadata.advanced)
+        {
+            sections.back().properties.push_back(property);
+            continue;
+        }
+        InspectorPropertySection section;
+        section.title = category;
+        section.advanced = property.metadata.advanced;
+        section.properties.push_back(property);
+        sections.push_back(std::move(section));
+    }
+
+    if (!advanced.properties.empty())
+        sections.push_back(std::move(advanced));
+
+    if (declaredOrder.empty() || sections.size() <= 1u)
+        return sections;
+
+    // Reorder to the declared category order. Categories that the layout does
+    // not mention, and any section without a title, keep their reflected order
+    // and follow the declared ones.
+    std::vector<InspectorPropertySection> ordered;
+    ordered.reserve(sections.size());
+    const auto takeMatching = [&sections, &ordered](const std::string& title,
+                                                    const bool matchAdvanced)
+    {
+        for (auto it = sections.begin(); it != sections.end();)
+        {
+            if (it->title == title && it->advanced == matchAdvanced)
+            {
+                ordered.push_back(std::move(*it));
+                it = sections.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    };
+    for (const auto& category : declaredOrder)
+    {
+        // "Advanced" is a collapsing bucket, not a reflected Category, so it is
+        // matched by its synthesized flag instead of the metadata header.
+        if (category == "Advanced")
+            takeMatching(category, true);
+        else
+            takeMatching(category, false);
+    }
+    for (auto& section : sections)
+        ordered.push_back(std::move(section));
+    return ordered;
+}
+} // namespace NLS::Editor

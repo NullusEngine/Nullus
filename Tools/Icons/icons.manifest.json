@@ -125,15 +125,15 @@
     {
       "id": "editor.icon.asset.scene",
       "module": "editor",
-      "kind": "monochrome",
-      "source": "editor/asset-scene.svg",
+      "kind": "color",
+      "source": "../../../App/Assets/Engine/Brand/NullusLogoMarkLight.svg",
       "sizes": [
         32,
         64,
         128
       ],
       "defaultToken": "Large",
-      "themeable": true,
+      "themeable": false,
       "tags": [
         "asset",
         "file"
@@ -488,6 +488,105 @@
       }
     },
     {
+      "id": "editor.icon.asset.animation-clip",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/asset-animation-clip.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Large",
+      "themeable": false,
+      "tags": ["asset", "file", "animation"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.asset.animation-graph",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/asset-animation-graph.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Large",
+      "themeable": false,
+      "tags": ["asset", "file", "animation"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.asset.blend-space",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/asset-blend-space.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Large",
+      "themeable": false,
+      "tags": ["asset", "file", "animation"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.asset.bone-mask",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/asset-bone-mask.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Large",
+      "themeable": false,
+      "tags": ["asset", "file", "animation"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.asset.input-actions",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/asset-input-actions.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Large",
+      "themeable": false,
+      "tags": ["asset", "file", "input"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.asset.input-profile",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/asset-input-profile.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Large",
+      "themeable": false,
+      "tags": ["asset", "file", "input"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.asset.physics-material",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/asset-physics-material.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Large",
+      "themeable": false,
+      "tags": ["asset", "file", "physics"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.asset.collision-mesh",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/asset-collision-mesh.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Large",
+      "themeable": false,
+      "tags": ["asset", "file", "physics"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.asset.physics-shape",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/asset-physics-shape.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Large",
+      "themeable": false,
+      "tags": ["asset", "file", "physics"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
       "id": "editor.icon.tool.play",
       "module": "editor",
       "kind": "monochrome",
@@ -716,6 +815,83 @@
         "author": "Nullus",
         "source": "original"
       }
+    },
+    {
+      "id": "editor.icon.toolbar.view",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/toolbar-view.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["tool", "view"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.toolbar.transform",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/toolbar-transform.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["tool", "transform"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.cursor.fps-view",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/cursor-fps-view.svg",
+      "sizes": [32],
+      "defaultToken": "Small",
+      "themeable": false,
+      "tags": ["cursor", "scene-view"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.cursor.orbit-view",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/cursor-orbit-view.svg",
+      "sizes": [32],
+      "defaultToken": "Small",
+      "themeable": false,
+      "tags": ["cursor", "scene-view"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.cursor.pan-view",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/cursor-pan-view.svg",
+      "sizes": [32],
+      "defaultToken": "Small",
+      "themeable": false,
+      "tags": ["cursor", "scene-view"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.cursor.slide-arrow",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/cursor-slide-arrow.svg",
+      "sizes": [32],
+      "defaultToken": "Small",
+      "themeable": false,
+      "tags": ["cursor", "scene-view"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.cursor.zoom",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/cursor-zoom.svg",
+      "sizes": [32],
+      "defaultToken": "Small",
+      "themeable": false,
+      "tags": ["cursor", "scene-view"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
     },
     {
       "id": "editor.icon.toolbar.move",
@@ -992,6 +1168,48 @@
       }
     },
     {
+      "id": "editor.icon.glyph.plus",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/glyph-plus.svg",
+      "sizes": [
+        16,
+        32,
+        48
+      ],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": [
+        "glyph"
+      ],
+      "license": {
+        "name": "CC0-1.0",
+        "author": "Nullus",
+        "source": "original"
+      }
+    },
+    {
+      "id": "editor.icon.glyph.bookmark",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/glyph-bookmark.svg",
+      "sizes": [
+        16,
+        32,
+        48
+      ],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": [
+        "glyph"
+      ],
+      "license": {
+        "name": "CC0-1.0",
+        "author": "Nullus",
+        "source": "original"
+      }
+    },
+    {
       "id": "editor.icon.generated.missing",
       "module": "editor",
       "kind": "color",
@@ -1212,6 +1430,50 @@
       }
     },
     {
+      "id": "editor.icon.toolbar.picking",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/toolbar-picking.svg",
+      "sizes": [
+        16,
+        32,
+        48
+      ],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": [
+        "toolbar",
+        "scene"
+      ],
+      "license": {
+        "name": "CC0-1.0",
+        "author": "Nullus",
+        "source": "original"
+      }
+    },
+    {
+      "id": "editor.icon.toolbar.picking.off",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/toolbar-picking-off.svg",
+      "sizes": [
+        16,
+        32,
+        48
+      ],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": [
+        "toolbar",
+        "scene"
+      ],
+      "license": {
+        "name": "CC0-1.0",
+        "author": "Nullus",
+        "source": "original"
+      }
+    },
+    {
       "id": "editor.icon.toolbar.camera",
       "module": "editor",
       "kind": "monochrome",
@@ -1298,6 +1560,402 @@
         "author": "Nullus",
         "source": "original"
       }
+    },
+    {
+      "id": "editor.icon.toolbar.lighting",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/toolbar-lighting.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["toolbar", "scene", "lighting"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.toolbar.audio",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/toolbar-audio.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["toolbar", "scene", "audio"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.toolbar.2d.on",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/toolbar-2d-on.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["toolbar", "scene", "state", "on"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.toolbar.effects.on",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/toolbar-effects-on.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["toolbar", "scene", "effects", "state", "on"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.toolbar.lighting.on",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/toolbar-lighting-on.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["toolbar", "scene", "lighting", "state", "on"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.toolbar.audio.on",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/toolbar-audio-on.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["toolbar", "scene", "audio", "state", "on"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.toolbar.orthographic",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/toolbar-orthographic.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["toolbar", "scene", "camera"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.toolbar.rgb",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/toolbar-rgb.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": false,
+      "tags": ["toolbar", "scene", "buffer"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.toolbar.alpha",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/toolbar-alpha.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["toolbar", "scene", "buffer"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.inspector.lock",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/inspector-lock.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["inspector", "lock"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.inspector.unlock",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/inspector-unlock.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["inspector", "lock"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.inspector.tag",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/inspector-tag.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["inspector", "tag"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.inspector.layer",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/inspector-layer.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["inspector", "layer"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.inspector.constrain-scale",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/inspector-constrain-scale.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["inspector", "transform", "scale"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "launcher.icon.chevron.left",
+      "module": "launcher",
+      "kind": "monochrome",
+      "source": "launcher/chevron-left.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["launcher", "navigation"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "launcher.icon.grid.view",
+      "module": "launcher",
+      "kind": "monochrome",
+      "source": "launcher/grid-view.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["launcher", "view"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "launcher.icon.list.view",
+      "module": "launcher",
+      "kind": "monochrome",
+      "source": "launcher/list-view.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["launcher", "view"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "launcher.icon.more",
+      "module": "launcher",
+      "kind": "monochrome",
+      "source": "launcher/more.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["launcher", "action"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "launcher.icon.nav.installs",
+      "module": "launcher",
+      "kind": "monochrome",
+      "source": "launcher/nav-installs.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["launcher", "navigation"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "launcher.icon.nav.projects",
+      "module": "launcher",
+      "kind": "monochrome",
+      "source": "launcher/nav-projects.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["launcher", "navigation"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "launcher.icon.nav.settings",
+      "module": "launcher",
+      "kind": "monochrome",
+      "source": "launcher/nav-settings.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["launcher", "navigation"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "launcher.icon.nav.templates",
+      "module": "launcher",
+      "kind": "monochrome",
+      "source": "launcher/nav-templates.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["launcher", "navigation"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "launcher.icon.open.folder",
+      "module": "launcher",
+      "kind": "monochrome",
+      "source": "launcher/open-folder.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["launcher", "action", "folder"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "launcher.icon.plus",
+      "module": "launcher",
+      "kind": "monochrome",
+      "source": "launcher/plus.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["launcher", "action"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "launcher.icon.search",
+      "module": "launcher",
+      "kind": "monochrome",
+      "source": "launcher/search.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["launcher", "search"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "launcher.icon.star.filled",
+      "module": "launcher",
+      "kind": "monochrome",
+      "source": "launcher/star-filled.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["launcher", "favorite"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "launcher.icon.star.outline",
+      "module": "launcher",
+      "kind": "monochrome",
+      "source": "launcher/star-outline.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["launcher", "favorite"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "launcher.icon.status.valid",
+      "module": "launcher",
+      "kind": "monochrome",
+      "source": "launcher/status-valid.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["launcher", "status"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "launcher.icon.status.warning",
+      "module": "launcher",
+      "kind": "monochrome",
+      "source": "launcher/status-warning.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["launcher", "status"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "launcher.icon.brand.mark",
+      "module": "launcher",
+      "kind": "color",
+      "source": "../../../App/Assets/Engine/Brand/NullusLogoMarkLight.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Large",
+      "themeable": false,
+      "tags": ["launcher", "brand", "logo"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.glyph.filter-type",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/glyph-filter-type.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["glyph", "filter"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.glyph.filter-label",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/glyph-filter-label.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["glyph", "filter", "label"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.asset.folder-favorite",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/asset-folder-favorite.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Large",
+      "themeable": false,
+      "tags": ["asset", "file", "favorite"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.asset.folder-empty",
+      "module": "editor",
+      "kind": "color",
+      "source": "editor/asset-folder-empty.svg",
+      "sizes": [32, 64, 128],
+      "defaultToken": "Large",
+      "themeable": false,
+      "tags": ["asset", "file", "folder"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.glyph.foldout-collapsed",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/glyph-foldout-collapsed.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["glyph", "foldout"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
+    },
+    {
+      "id": "editor.icon.glyph.foldout-expanded",
+      "module": "editor",
+      "kind": "monochrome",
+      "source": "editor/glyph-foldout-expanded.svg",
+      "sizes": [16, 32, 48],
+      "defaultToken": "Small",
+      "themeable": true,
+      "tags": ["glyph", "foldout"],
+      "license": {"name": "CC0-1.0", "author": "Nullus", "source": "original"}
     }
   ]
 }

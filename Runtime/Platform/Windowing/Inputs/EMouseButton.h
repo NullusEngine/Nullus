@@ -1,6 +1,6 @@
 #pragma once
 
-namespace NLS::Windowing::Inputs
+namespace NLS::Windowing
 {
 	/**
 	* Mouse buttons

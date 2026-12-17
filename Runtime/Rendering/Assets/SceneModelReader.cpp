@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <sstream>
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
 SceneImportSettings ReadSceneImportSettings(const std::map<std::string,std::string>& values)
 {
@@ -23,23 +23,28 @@ SceneImportSettings ReadSceneImportSettings(const std::map<std::string,std::stri
     const auto reader=text("MODEL_FBX_READER");
     if(reader=="assimp")s.fbxReaderSelection=Animation::FbxReaderSelection::Assimp;
     else if(reader=="autodesk")s.fbxReaderSelection=Animation::FbxReaderSelection::Autodesk;
-    s.lodGroup=text("LOD_GROUP","None");s.importMeshLODs=flag("IMPORT_MESH_LODS",false);s.minLOD=uint32_t(std::max(0.,number("MIN_LOD",0)));s.autoComputeLODScreenSize=flag("AUTO_COMPUTE_LOD_SCREEN_SIZE",true);
+    s.lodGroup=text("LOD_GROUP","None");s.importMeshLODs=flag("IMPORT_MESH_LODS",false);s.minLOD=uint32_t(std::max(0.,number("MIN_LOD",0)));s.maxLOD=uint32_t(std::max(0.,number("MAX_LOD",0)));s.autoComputeLODScreenSize=flag("AUTO_COMPUTE_LOD_SCREEN_SIZE",true);s.generateHlodProxies=flag("GENERATE_HLOD_PROXIES",true);
     return s;
 }
-Animation::ImportSettings AnimationSettingsForAsset(const NLS::Core::Assets::AssetMeta& meta)
+Animation::ImportSettings AnimationSettingsForAsset(const NLS::Core::AssetMeta& meta)
 {ImportedScene scene;scene.sourceAssetId=meta.id;scene.importSettings=ReadSceneImportSettings(meta.settings);return AnimationSettingsForScene(scene);}
-bool ReadModelSource(const std::filesystem::path& source,const NLS::Core::Assets::AssetMeta& meta,
-    Resources::Parsers::EModelParserFlags flags,std::vector<Resources::Parsers::ParsedMeshData>& meshes,
+bool ReadModelSource(const std::filesystem::path& source,const NLS::Core::AssetMeta& meta,
+    EModelParserFlags flags,std::vector<ParsedMeshData>& meshes,
     std::vector<std::string>& materials,std::vector<std::string>& dependencies,ImportedScene& scene,std::string& error)
 {
-    using namespace Resources::Parsers;
     auto extension=source.extension().string();std::transform(extension.begin(),extension.end(),extension.begin(),[](unsigned char c){return char(std::tolower(c));});
     const auto format=extension==".fbx"?SceneModelSourceFormat::Fbx:extension==".obj"?SceneModelSourceFormat::Obj:SceneModelSourceFormat::Gltf;
     const auto settings=AnimationSettingsForAsset(meta);bool loaded=false,fallback=false;
     auto import=[&](auto& parser)
     {
         meshes.clear();materials.clear();dependencies.clear();
-        if(!parser.LoadModelData(source.string(),meshes,materials,flags,&dependencies,false,settings))return false;
+        // FBX/OBJ authored UVs use a bottom-left origin; flip to the glTF
+        // top-left convention (FBX also uses meter scale), matching the
+        // editor importer's parser flags.
+        auto effectiveFlags=flags;
+        if(format==SceneModelSourceFormat::Fbx)effectiveFlags|=EModelParserFlags::GLOBAL_SCALE|EModelParserFlags::FLIP_UVS;
+        else if(format==SceneModelSourceFormat::Obj)effectiveFlags|=EModelParserFlags::FLIP_UVS;
+        if(!parser.LoadModelData(source.string(),meshes,materials,effectiveFlags,&dependencies,false,settings))return false;
         scene=ImportParsedModelScene(meshes,materials,source,format,meta.id,source.stem().string());scene.importSettings=ReadSceneImportSettings(meta.settings);
         parser.PopulateImportedSceneData(source,format,scene);return true;
     };
@@ -50,10 +55,29 @@ bool ReadModelSource(const std::filesystem::path& source,const NLS::Core::Assets
         fallback=!loaded;
     }
     if(!loaded){AssimpParser parser;loaded=import(parser);}
-    if(!loaded&&format!=SceneModelSourceFormat::Gltf){error="The selected model reader rejected the source";return false;}
-    if(format==SceneModelSourceFormat::Gltf&&(!loaded||scene.animationData))
+    if (fallback)
+        scene.diagnostics.push_back({"fbx-reader-fallback", "Autodesk FBX reader was unavailable or rejected the file. Retried with Assimp."});
+    if (!loaded && format != SceneModelSourceFormat::Gltf)
     {
-        AnimationCompiler::GltfSourcePayload payload;if(!AnimationCompiler::ReadGltfSourcePayload(source,settings,payload,error))return false;
+#if !NLS_HAS_ASSIMP_FBX_IMPORTER
+        if (format == SceneModelSourceFormat::Fbx)
+            scene.diagnostics.push_back({"assimp-fbx-unavailable", "Assimp was built without FBX support."});
+#endif
+        error = "The selected model reader rejected the source";
+        return false;
+    }
+    if(format==SceneModelSourceFormat::Gltf)
+    {
+        // The JSON source reader preserves glTF primitive/material splits
+        // that Assimp merges away; prefer it and keep the Assimp result only
+        // when the JSON reader rejects the document.
+        AnimationCompiler::GltfSourcePayload payload;std::string payloadError;
+        if(!AnimationCompiler::ReadGltfSourcePayload(source,settings,payload,payloadError))
+        {
+            if(!loaded){error=payloadError;return false;}
+        }
+        else
+        {
         scene=ImportGltfSceneJson(payload.json,meta.id,source.stem().string(),ReadSceneImportSettings(meta.settings));
         meshes.clear();materials.clear();dependencies=std::move(payload.externalFiles);
         for(const auto& primitive:payload.primitives)
@@ -72,8 +96,8 @@ bool ReadModelSource(const std::filesystem::path& source,const NLS::Core::Assets
         for(const auto& material:scene.materials)materials.push_back(material.name);
         for(auto& texture:scene.textures)if(auto image=payload.embeddedImages.find(texture.sourceKey);image!=payload.embeddedImages.end())
         {texture.embeddedBytes=std::move(image->second);texture.embeddedCompressed=true;texture.embeddedFormat=texture.mimeType=="image/jpeg"?"jpg":"png";}
+        }
     }
-    if(fallback)scene.diagnostics.push_back({"fbx-reader-fallback","Autodesk FBX reader was unavailable or rejected the file; the whole source was imported with Assimp"});
     return AttachAnimationSceneData(source,scene,error);
 }
 }

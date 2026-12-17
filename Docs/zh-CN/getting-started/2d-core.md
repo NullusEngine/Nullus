@@ -1,6 +1,6 @@
 # 2D Core 制作入口
 
-本文对应 Phase 1 的已实现入口。构建、自动测试、可见编辑器操作与独立发布的实际验收状态分别记录在 `Docs/Plans/2D/Progress.md`；后续制作工具仍按功能矩阵推进。
+本文介绍 2D Core 制作入口。构建、自动测试、可见编辑器操作与独立发布需另行执行；后续制作工具的状态见[功能状态矩阵](../roadmap/index.md)。
 
 ## 创建项目与场景
 
@@ -51,6 +51,8 @@ NullusBuild.exe build --project "D:\Projects\SpriteDemo\SpriteDemo.nullus" --out
 Tools\2D\ValidateTemplatePlayer.ps1 -ProductDirectory "<成品目录>" -EvidenceDirectory "<新的证据目录>" -HideSpriteAuthoringSources
 ```
 
+脚本按运行时清单版本检查 Sprite、纹理和着色器。v1 使用 `loaderId`，v2 检查包内文件名、本地编号和子资产键。可执行文件改名后，添加 `-PlayerExecutable "SpriteDemo.exe"` 并使用成品中的实际文件名。
+
 该 Windows/DX12 检查会保存实际呈现的 PNG、日志和 `evidence.json`，检查一个可见 Sprite Draw、脚本宿主初始化、原生模块路径及源图片未随内容包发布，并在检查期间隐藏 Sprite 着色器作者文件。它不能替代 Editor 的实际鼠标验收或其他平台验证。
 
 已有场景可以指定 `-ExpectedSubmittedSprites`、`-ExpectedVisibleSprites` 和 `-ExpectedStartScene`，避免为了验收改写场景。可见 Sprite 仍须共用一个批次。
@@ -77,4 +79,4 @@ Tools\2D\ValidateSpriteBenchmark.ps1 -ProductDirectory "<成品目录>" -Benchma
 
 此脚本在临时目录复制成品并替换副本的启动场景，检查 10,000 Sprite、一个批次、一次 Draw 和实际 GPU 回读。它保留原始成品和工程。记录的总时间包含启动、加载、绘制、回读及退出，不代表稳定帧时间或性能分位数。
 
-Sprite Editor、Atlas、Pixel Perfect、Physics2D、Tilemap、逐帧动画、2D 光照和高级制作能力的入口与验收按后续阶段补齐，完整功能矩阵见 `Docs/Plans/2D/FeatureMatrix.md`。
+Sprite Editor、Atlas、Pixel Perfect、Physics2D、Tilemap、逐帧动画、2D 光照和高级制作能力的入口按后续阶段补齐，完整状态见[功能状态矩阵](../roadmap/index.md)。

@@ -1,14 +1,15 @@
 #include "RuntimeAssetManifestStartup.h"
-#include <Core/ServiceLocator.h>
-#include <Core/ResourceManagement/ShaderManager.h>
-#include <Rendering/Resources/Loaders/ShaderPassArtifactRegistry.h>
+#include "Engine/Assets/AssetLoadService.h"
+#include "Core/Filesystem/FileSystemQuery.h"
+#include <Debug/Logger.h>   // the logger moved to Runtime/Base; the Core/ prefix no longer resolves
+#include <Core/ResourceManagement/ResourceLifetimeRegistry.h>
+#include <Rendering/Resources/Material.h>
 
-#include "Assets/ArtifactDatabase.h"
+#include "Assets/ImportedAssetDB.h"
 #include "Assets/ContentSource.h"
 #include "Assets/NpakArchive.h"
-#include "Core/ResourceManagement/MaterialManager.h"
 #include "Engine/Assets/RuntimeManifestSerialization.h"
-#include "Guid.h"
+#include "Engine/Serialize/PathNamePersistentManager.h"
 #include "Platform/Process/Process.h"
 #include "Version.h"
 
@@ -18,36 +19,10 @@
 #include <sstream>
 #include <unordered_set>
 
-namespace NLS::Game::RuntimeAssets
+namespace NLS::Game
 {
 namespace
 {
-    std::string LoaderIdForArtifactType(const NLS::Core::Assets::ArtifactType artifactType)
-    {
-        using NLS::Core::Assets::ArtifactType;
-        switch (artifactType)
-        {
-        case ArtifactType::Model: return "model";
-        case ArtifactType::Mesh: return "mesh";
-        case ArtifactType::Material: return "material";
-        case ArtifactType::Texture: return "texture";
-        case ArtifactType::Skeleton: return "skeleton";
-        case ArtifactType::Skin: return "skin";
-        case ArtifactType::AnimationClip: return "animationClip";
-        case ArtifactType::MorphTarget: return "morphTarget";
-        case ArtifactType::Prefab: return "prefab";
-        case ArtifactType::Scene: return "scene";
-        case ArtifactType::ECSScene: return "ecs-scene";
-        case ArtifactType::ECSPrefab: return "ecs-prefab";
-        case ArtifactType::Shader: return "shader";
-        case ArtifactType::Audio: return "audio";
-        case ArtifactType::Unknown:
-        case ArtifactType::Count:
-        default:
-            return {};
-        }
-    }
-
     bool IsContentHashBoundToArtifactPath(
         const std::string& artifactPath,
         const std::string& contentHash)
@@ -56,105 +31,40 @@ namespace
             return false;
 
         const auto fileName = std::filesystem::path(artifactPath).filename().generic_string();
-        return NLS::Core::Assets::IsArtifactStorageFileName(fileName) &&
+        return NLS::Core::IsArtifactStorageFileName(fileName) &&
             contentHash == "sha256:" + fileName;
     }
 
     bool IsValidRuntimeArtifactEntry(
-        const NLS::Core::Assets::ArtifactType artifactType,
+        const NLS::Core::ArtifactType artifactType,
         const std::string& loaderId,
         const std::string& artifactPath,
         const std::string& contentHash)
     {
-        const auto expectedLoaderId = LoaderIdForArtifactType(artifactType);
-        return !expectedLoaderId.empty() &&
-            loaderId == expectedLoaderId &&
+        return *NLS::Core::ArtifactSchemaName(artifactType) != '\0' &&
+            !loaderId.empty() &&
             !artifactPath.empty() &&
             IsContentHashBoundToArtifactPath(artifactPath, contentHash) &&
-            NLS::Core::Assets::IsContentStorageArtifactPath(artifactPath);
+            NLS::Core::IsContentStorageArtifactPath(artifactPath);
     }
 
     void RegisterRuntimeManifestArtifactAuthorizations(
-        const NLS::Engine::Assets::RuntimeAssetManifest& manifest)
+        const NLS::Engine::RuntimeAssetManifest& manifest)
     {
-        NLS::Core::Assets::ClearRuntimeArtifactAuthorization();
+        NLS::Core::ClearRuntimeArtifactAuthorization();
         for (const auto& entry : manifest.entries)
-            NLS::Core::Assets::RegisterRuntimeAuthorizedArtifactPath(entry.artifactPath);
+            NLS::Core::RegisterRuntimeAuthorizedArtifactPath(entry.artifactPath);
         for (const auto& pack : manifest.assetPacks)
         {
             for (const auto& entry : pack.entries)
-                NLS::Core::Assets::RegisterRuntimeAuthorizedArtifactPath(entry.artifactPath);
+                NLS::Core::RegisterRuntimeAuthorizedArtifactPath(entry.artifactPath);
         }
-        NLS::Core::Assets::SetRuntimeArtifactAuthorizationEnabled(true);
-    }
-
-    bool IsMaterialEntry(
-        const NLS::Core::Assets::ArtifactType artifactType,
-        const std::string& loaderId)
-    {
-        return artifactType == NLS::Core::Assets::ArtifactType::Material || loaderId == "material";
-    }
-
-    bool IsRuntimeDependencyKind(const NLS::Core::Assets::AssetDependencyKind kind)
-    {
-        return kind == NLS::Core::Assets::AssetDependencyKind::ImportedArtifact ||
-            kind == NLS::Core::Assets::AssetDependencyKind::PrefabBase ||
-            kind == NLS::Core::Assets::AssetDependencyKind::NestedPrefab;
-    }
-
-    std::optional<NLS::Engine::Assets::RuntimeAssetRef> ToRuntimeDependencyRef(
-        const NLS::Core::Assets::AssetDependencyRecord& dependency)
-    {
-        if (!IsRuntimeDependencyKind(dependency.kind))
-            return std::nullopt;
-
-        const auto parsedGuid = NLS::Guid::TryParse(dependency.value);
-        if (!parsedGuid.has_value() || dependency.hashOrVersion.empty())
-            return std::nullopt;
-
-        return NLS::Engine::Assets::RuntimeAssetRef {
-            NLS::Core::Assets::AssetId(*parsedGuid),
-            dependency.hashOrVersion
-        };
-    }
-
-    std::vector<NLS::Engine::Assets::RuntimeAssetRef> BuildRuntimeDependencies(
-        const NLS::Core::Assets::ArtifactManifest& manifest,
-        const NLS::Core::Assets::ArtifactDatabaseRecord& record)
-    {
-        std::vector<NLS::Engine::Assets::RuntimeAssetRef> dependencies;
-        for (const auto& dependency : manifest.dependencies)
-        {
-            auto reference = ToRuntimeDependencyRef(dependency);
-            if (reference.has_value() &&
-                std::find(dependencies.begin(), dependencies.end(), *reference) == dependencies.end())
-            {
-                dependencies.push_back(*reference);
-            }
-        }
-        // Imported model roots own the embedded resources in the same manifest.
-        if (record.subAssetKey == manifest.primarySubAssetKey ||
-            record.artifactType == NLS::Core::Assets::ArtifactType::Prefab ||
-            record.artifactType == NLS::Core::Assets::ArtifactType::Model)
-        {
-            for (const auto& artifact : manifest.subAssets)
-            {
-                if (artifact.subAssetKey == record.subAssetKey)
-                    continue;
-                const NLS::Engine::Assets::RuntimeAssetRef reference {
-                    artifact.sourceAssetId.IsValid() ? artifact.sourceAssetId : manifest.sourceAssetId,
-                    artifact.subAssetKey
-                };
-                if (std::find(dependencies.begin(), dependencies.end(), reference) == dependencies.end())
-                    dependencies.push_back(reference);
-            }
-        }
-        return dependencies;
+        NLS::Core::SetRuntimeArtifactAuthorizationEnabled(true);
     }
 
     bool ContainsPackSelection(
         const std::vector<std::pair<std::string, std::string>>& packs,
-        const NLS::Engine::Assets::RuntimeAssetPack& pack)
+        const NLS::Engine::RuntimeAssetPack& pack)
     {
         return std::any_of(
             packs.begin(),
@@ -166,18 +76,18 @@ namespace
     }
 
     void AddUniqueReference(
-        std::vector<NLS::Engine::Assets::RuntimeAssetRef>& references,
-        const NLS::Engine::Assets::RuntimeAssetRef& reference)
+        std::vector<NLS::Engine::RuntimeAssetRef>& references,
+        const NLS::Engine::RuntimeAssetRef& reference)
     {
         if (std::find(references.begin(), references.end(), reference) == references.end())
             references.push_back(reference);
     }
 
-    std::vector<NLS::Engine::Assets::RuntimeAssetRef> ResolvePrewarmRoots(
-        const NLS::Engine::Assets::RuntimeAssetManifest& manifest,
+    std::vector<NLS::Engine::RuntimeAssetRef> ResolvePrewarmRoots(
+        const NLS::Engine::RuntimeAssetManifest& manifest,
         const RuntimeMaterialPrewarmOptions& options)
     {
-        std::vector<NLS::Engine::Assets::RuntimeAssetRef> roots = options.roots;
+        std::vector<NLS::Engine::RuntimeAssetRef> roots = options.roots;
 
         for (const auto& pack : manifest.assetPacks)
         {
@@ -194,20 +104,6 @@ namespace
         return roots;
     }
 
-    NLS::Engine::Assets::RuntimeAssetManifestEntry MakeRuntimeEntry(
-        const NLS::Core::Assets::ArtifactDatabaseRecord& record,
-        std::vector<NLS::Engine::Assets::RuntimeAssetRef> dependencies)
-    {
-        return {
-            record.artifactSourceAssetId.IsValid() ? record.artifactSourceAssetId : record.sourceAssetId,
-            record.subAssetKey,
-            record.artifactType,
-            record.loaderId,
-            record.artifactPath,
-            record.contentHash,
-            std::move(dependencies)
-        };
-    }
 }
 
 std::filesystem::path ResolveRuntimeArtifactDatabasePathForProjectSettings(
@@ -228,15 +124,14 @@ std::optional<PackagedRuntime> DetectPackagedRuntime(const std::filesystem::path
     if (installRoot.empty())
         return std::nullopt;
 
-    std::error_code error;
     const auto contentRoot = installRoot / "Data" / "User";
-    if (!std::filesystem::is_directory(contentRoot, error))
+    if (!NLS::Core::FilesystemQuery::IsDirectory(contentRoot).value)
         return std::nullopt;
-    if (!std::filesystem::is_regular_file(contentRoot / "Game.ini", error))
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(contentRoot / "Game.ini").value)
         return std::nullopt;
 
     std::string descriptorError;
-    const auto descriptor = NLS::Engine::Assets::PlayerDescriptor::LoadForInstallRoot(installRoot, &descriptorError);
+    const auto descriptor = NLS::Engine::PlayerDescriptor::LoadForInstallRoot(installRoot, &descriptorError);
     if (!descriptor.has_value())
         return std::nullopt;
 
@@ -252,7 +147,7 @@ std::optional<PackagedRuntime> DetectPackagedRuntime(const std::filesystem::path
     for (const auto& package : descriptor->contentPackages)
     {
         const auto packagePath = installRoot / std::filesystem::path(package);
-        if (!std::filesystem::is_regular_file(packagePath, error))
+        if (!NLS::Core::FilesystemQuery::IsRegularFile(packagePath).value)
         {
             NLS_LOG_ERROR("Packaged runtime is missing content package: " + packagePath.string());
             return std::nullopt;
@@ -276,21 +171,21 @@ bool ValidatePackagedRuntimeCompatibility(const PackagedRuntime& runtime, std::s
 
     // Mount the shipped packages before validating the manifest so artifact
     // existence checks read the same bytes the runtime will load.
-    NLS::Core::Assets::ClearContentMounts();
+    NLS::Core::ClearContentMounts();
     for (const auto& package : runtime.packages)
     {
         std::string mountError;
-        auto archive = NLS::Core::Assets::NpakArchive::Open(package, &mountError);
+        auto archive = NLS::Core::NpakArchive::Open(package, &mountError);
         if (!archive.has_value())
             return fail(mountError);
-        if (archive->GetInfo().formatVersion != NLS::Core::Assets::NpakFormatVersion)
+        if (archive->GetInfo().formatVersion != NLS::Core::NpakFormatVersion)
         {
             return fail(
                 "content package '" + package.string() + "' uses container version " +
                 std::to_string(archive->GetInfo().formatVersion) + " but this player expects " +
-                std::to_string(NLS::Core::Assets::NpakFormatVersion));
+                std::to_string(NLS::Core::NpakFormatVersion));
         }
-        if (!NLS::Core::Assets::MountContentPackage(package, runtime.contentRoot, &mountError))
+        if (!NLS::Core::MountContentPackage(package, runtime.contentRoot, &mountError))
             return fail(mountError);
     }
 
@@ -357,12 +252,12 @@ bool ValidatePackagedRuntimeCompatibility(const PackagedRuntime& runtime, std::s
     return true;
 }
 
-std::optional<NLS::Engine::Assets::RuntimeAssetDatabase> LoadRuntimeAssetDatabaseForProjectSettings(
+std::optional<NLS::Engine::RuntimeAssetDatabase> LoadRuntimeAssetDatabaseForProjectSettings(
     const std::filesystem::path& projectSettingsPath,
     const PackagedRuntime* packagedRuntime)
 {
-    NLS::Core::Assets::ClearRuntimeArtifactAuthorization();
-    NLS::Core::Assets::SetRuntimeArtifactAuthorizationEnabled(false);
+    NLS::Core::ClearRuntimeArtifactAuthorization();
+    NLS::Core::SetRuntimeArtifactAuthorizationEnabled(false);
 
     if (packagedRuntime != nullptr)
     {
@@ -378,7 +273,7 @@ std::optional<NLS::Engine::Assets::RuntimeAssetDatabase> LoadRuntimeAssetDatabas
         manifestText << manifestStream.rdbuf();
 
         std::string manifestError;
-        auto manifest = NLS::Engine::Assets::DeserializeRuntimeAssetManifest(
+        auto manifest = NLS::Engine::DeserializeRuntimeAssetManifest(
             manifestText.str(),
             &manifestError);
         if (!manifest.has_value())
@@ -399,15 +294,12 @@ std::optional<NLS::Engine::Assets::RuntimeAssetDatabase> LoadRuntimeAssetDatabas
         }
 
         RegisterRuntimeManifestArtifactAuthorizations(*manifest);
-        return NLS::Engine::Assets::RuntimeAssetDatabase(std::move(*manifest));
+        return NLS::Engine::RuntimeAssetDatabase(std::move(*manifest));
     }
 
-    NLS::Core::Assets::ArtifactDatabase artifactDatabase;
+    NLS::Core::ImportedAssetDB artifactDatabase;
     if (!artifactDatabase.Load(ResolveRuntimeArtifactDatabasePathForProjectSettings(projectSettingsPath)))
         return std::nullopt;
-
-    NLS::Engine::Assets::RuntimeAssetManifest manifest;
-    manifest.schemaVersion = 1u;
 
     const auto stats = artifactDatabase.GetStats();
     if (stats.totalRecords == 0u)
@@ -436,15 +328,15 @@ std::optional<NLS::Engine::Assets::RuntimeAssetDatabase> LoadRuntimeAssetDatabas
         }
     }
     if (configuredPlatform.empty())
-        configuredPlatform = NLS::Platform::Process::CurrentArtifactPlatformTag();
+        configuredPlatform = NLS::Platform::CurrentArtifactPlatformTag();
 
-    std::vector<const NLS::Core::Assets::ArtifactDatabaseRecord*> records;
+    std::vector<const NLS::Core::ArtifactDatabaseRecord*> records;
     records.reserve(stats.totalRecords);
     bool hasInvalidRecord = false;
     std::string targetPlatform;
-    artifactDatabase.VisitRecords([&](const NLS::Core::Assets::ArtifactDatabaseRecord& record)
+    artifactDatabase.VisitRecords([&](const NLS::Core::ArtifactDatabaseRecord& record)
     {
-        if (record.status != NLS::Core::Assets::ArtifactRecordStatus::UpToDate)
+        if (record.status != NLS::Core::ArtifactRecordStatus::UpToDate)
             return;
         if (record.targetPlatform.empty())
         {
@@ -475,39 +367,71 @@ std::optional<NLS::Engine::Assets::RuntimeAssetDatabase> LoadRuntimeAssetDatabas
     if (hasInvalidRecord || records.empty())
         return std::nullopt;
 
+    NLS::Engine::RuntimeManifestBuilder builder;
+    std::unordered_set<NLS::Core::AssetId> addedSources;
+    std::vector<NLS::Engine::RuntimeAssetRef> allArtifacts;
+    std::vector<NLS::Engine::RuntimeAssetRef> primaryRoots;
     for (const auto* record : records)
     {
         if (record == nullptr)
             return std::nullopt;
-
-        if (manifest.targetPlatform.empty())
-            manifest.targetPlatform = record->targetPlatform;
-        const auto sourceManifest = artifactDatabase.BuildManifestForSource(record->sourceAssetId, record->targetPlatform);
-        if (!sourceManifest.has_value())
-            return std::nullopt;
-
-        manifest.entries.push_back(MakeRuntimeEntry(*record, BuildRuntimeDependencies(*sourceManifest, *record)));
-        if (record->primarySubAssetKey == record->subAssetKey)
+        if (addedSources.insert(record->sourceAssetId).second)
         {
-            AddUniqueReference(manifest.roots, {
-                record->artifactSourceAssetId.IsValid() ? record->artifactSourceAssetId : record->sourceAssetId,
-                record->subAssetKey
-            });
+            auto sourceManifest = artifactDatabase.BuildManifestForSource(record->sourceAssetId, record->targetPlatform);
+            if (!sourceManifest.has_value())
+                return std::nullopt;
+            builder.AddArtifactManifest(std::move(*sourceManifest));
         }
+        const NLS::Engine::RuntimeAssetRef reference {
+            record->artifactSourceAssetId.IsValid() ? record->artifactSourceAssetId : record->sourceAssetId,
+            record->subAssetKey};
+        allArtifacts.push_back(reference);
+        if (record->primarySubAssetKey == record->subAssetKey)
+            AddUniqueReference(primaryRoots, reference);
     }
 
-    RegisterRuntimeManifestArtifactAuthorizations(manifest);
-    return NLS::Engine::Assets::RuntimeAssetDatabase(std::move(manifest));
+    auto built = builder.Build(allArtifacts, targetPlatform);
+    if (built.diagnostics.HasErrors())
+    {
+        for (const auto& diagnostic : built.diagnostics.GetItems())
+            if (diagnostic.IsError())
+                NLS_LOG_ERROR("Development runtime manifest: " + diagnostic.code + " " + diagnostic.path);
+        return std::nullopt;
+    }
+    built.manifest.roots = std::move(primaryRoots);
+    RegisterRuntimeManifestArtifactAuthorizations(built.manifest);
+    return NLS::Engine::RuntimeAssetDatabase(std::move(built.manifest));
 }
 
-size_t PrewarmRuntimeMaterialAssets(
-    const NLS::Engine::Assets::RuntimeAssetDatabase& runtimeDatabase,
-    NLS::Core::ResourceManagement::MaterialManager& materialManager,
+Engine::RuntimeAssetRef ResolvePlayerStartScene(
+    const Engine::RuntimeAssetDatabase& database, Filesystem::IniFile& settings, Core::ArtifactType expectedType)
+{
+    const Engine::RuntimeAssetManifestEntry* entry = nullptr;
+    if (const auto* files = database.PlayerFiles())
+    {
+        entry = files->ResolveRoot(settings.GetOrDefault<std::string>("start_scene_file", ""),
+                                   settings.GetOrDefault<std::string>("start_scene_local_id", ""),
+                                   expectedType);
+    }
+    else
+    {
+        const auto guid = Guid::TryParse(settings.GetOrDefault<std::string>("start_scene_asset", ""));
+        const auto key = settings.GetOrDefault<std::string>("start_scene_subasset", "");
+        if (guid && guid->IsValid())
+            entry = database.Resolve({Core::AssetId(*guid), key});
+    }
+    if (!entry || entry->artifactType != expectedType)
+        throw std::invalid_argument("The configured start scene is absent from the runtime manifest or has the wrong type.");
+    return entry->Reference();
+}
+
+std::vector<NLS::Engine::RuntimeAssetRef> CollectRuntimeMaterialPrewarmTargets(
+    const NLS::Engine::RuntimeAssetDatabase& runtimeDatabase,
     const RuntimeMaterialPrewarmOptions& options)
 {
-    size_t loadedCount = 0u;
-    std::queue<NLS::Engine::Assets::RuntimeAssetRef> pending;
-    std::unordered_set<NLS::Engine::Assets::RuntimeAssetRef> visited;
+    std::vector<NLS::Engine::RuntimeAssetRef> targets;
+    std::queue<NLS::Engine::RuntimeAssetRef> pending;
+    std::unordered_set<NLS::Engine::RuntimeAssetRef> visited;
 
     for (const auto& root : ResolvePrewarmRoots(runtimeDatabase.GetManifest(), options))
         pending.push(root);
@@ -527,46 +451,41 @@ size_t PrewarmRuntimeMaterialAssets(
         for (const auto& dependency : entry->dependencies)
             pending.push(dependency);
 
-        if (entry->artifactPath.empty() || !IsMaterialEntry(entry->artifactType, entry->loaderId))
+        if (entry->artifactPath.empty() || entry->artifactType != NLS::Core::ArtifactType::Material)
             continue;
-
-        // A packaged Player has a runtime manifest, not the editor ArtifactDB.
-        // Resolve the material's frozen shader dependencies through that same
-        // manifest and register their native artifacts before material creation.
-        if (NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::ShaderManager>())
-        {
-            using namespace NLS::Render::Resources::Loaders;
-            const auto payload = MaterialLoader::ReadSerializedPayload(
-                NLS::Core::ResourceManagement::MaterialManager::ResolveResourcePath(entry->artifactPath));
-            std::istringstream lines(payload);std::string line, shaderSource;
-            while (std::getline(lines, line))
-                if (line.starts_with("shader="))
-                {shaderSource=line.substr(7);if(!shaderSource.empty()&&shaderSource.back()=='\r')shaderSource.pop_back();break;}
-            if (!shaderSource.empty())
-            {
-                std::queue<NLS::Engine::Assets::RuntimeAssetRef> shaderPending;
-                std::unordered_set<NLS::Engine::Assets::RuntimeAssetRef> shaderVisited;
-                for (const auto& dependency : entry->dependencies) shaderPending.push(dependency);
-                std::vector<std::string> artifacts;
-                while (!shaderPending.empty())
-                {
-                    const auto dependency=shaderPending.front();shaderPending.pop();
-                    if(!shaderVisited.insert(dependency).second)continue;
-                    const auto* shaderEntry=runtimeDatabase.Resolve(dependency);if(!shaderEntry)continue;
-                    for(const auto& child:shaderEntry->dependencies)shaderPending.push(child);
-                    if(shaderEntry->artifactType!=NLS::Core::Assets::ArtifactType::Shader)continue;
-                    if(NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::ShaderManager>().GetResource(shaderEntry->artifactPath,true))
-                        artifacts.push_back(shaderEntry->artifactPath);
-                }
-                RegisterShaderPassArtifacts(shaderSource,std::move(artifacts));
-            }
-        }
-
-        if (materialManager.LoadArtifactWithoutTextures(
-            entry->artifactPath, runtimeDatabase.GetManifest().targetPlatform) != nullptr)
-            ++loadedCount;
+        targets.push_back(reference);
     }
 
-    return loadedCount;
+    return targets;
+}
+
+std::vector<NLS::Core::ResourceHandle<NLS::Render::Material>> PrewarmRuntimeMaterialAssets(
+    NLS::Engine::AssetLoadService& assets,
+    const RuntimeMaterialPrewarmOptions& options)
+{
+    std::vector<NLS::Core::ResourceHandle<NLS::Render::Material>> retainedMaterials;
+    const auto database = assets.CurrentManifestSnapshot();
+    if (!database)
+        return retainedMaterials;
+
+    const auto targets = CollectRuntimeMaterialPrewarmTargets(*database, options);
+    retainedMaterials.reserve(targets.size());
+    for (const auto& reference : targets)
+    {
+        NLS::Engine::AssetLoadError error;
+        const auto ownerToken = "runtime-prewarm:" + reference.assetId.ToString() + "#" + reference.subAssetKey;
+        auto material = assets.Load<NLS::Render::Material>(
+            reference,
+            ownerToken,
+            error,
+            NLS::Core::ResourceLifetimeOwnerKind::AsyncPrewarm);
+        if (!material)
+        {
+            NLS_LOG_WARNING("Runtime material prewarm failed for " + ownerToken + ": " + error.message);
+            continue;
+        }
+        retainedMaterials.push_back(std::move(material));
+    }
+    return retainedMaterials;
 }
 }

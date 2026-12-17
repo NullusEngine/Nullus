@@ -6,12 +6,12 @@
 #include "Rendering/SceneProxy.h"
 #include "EngineDef.h"
 
-namespace NLS::Engine::SceneSystem
+namespace NLS::Engine
 {
     class Scene;
 }
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
     struct SpriteRenderProxy;
     /**
@@ -29,14 +29,14 @@ namespace NLS::Engine::Rendering
         SceneProxySourceRegistry& operator=(const SceneProxySourceRegistry&) = delete;
 
         SceneProxyUpdateBatch Collect(
-            SceneSystem::Scene& scene,
+            Scene& scene,
             const SceneProxyExtractionOptions& options,
             uint64_t frameId = 0u);
 
         void Reset();
         // Complete immutable Sprite revision for a view, captured only on the
         // game thread and retained independently of the source scene lifetime.
-        std::vector<std::shared_ptr<const SpriteRenderProxy>> CaptureSprites(SceneSystem::Scene& scene);
+        std::vector<std::shared_ptr<const SpriteRenderProxy>> CaptureSprites(Scene& scene);
 
         [[nodiscard]] size_t GetTrackedPrimitiveProxyCount() const;
         [[nodiscard]] size_t GetTrackedLightProxyCount() const;

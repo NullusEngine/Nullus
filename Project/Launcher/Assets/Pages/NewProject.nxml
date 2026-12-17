@@ -1,0 +1,107 @@
+<?visual-tree-asset version="1"?>
+<NXML xmlns:ui="nullus:ui">
+  <style src="../Launcher.nss" />
+  <ui:VisualElement name="new-project-page" class="launcher-root new-project-page">
+    <ui:VisualElement name="new-project-page-header" class="new-project-page-header">
+      <ui:Button name="new-project-back" class="hub-button secondary hub-button-with-leading-icon new-project-back">
+        <ui:VisualElement class="hub-button-leading-content hub-button-leading-back">
+          <ui:Image name="new-project-back-icon" class="hub-button-icon hub-leading-icon" />
+          <ui:Label name="new-project-back-label" class="hub-button-label hub-leading-label" />
+        </ui:VisualElement>
+      </ui:Button>
+      <ui:Shape name="new-project-header-divider" class="new-project-header-divider" />
+      <ui:VisualElement class="page-heading">
+        <ui:Label name="new-project-page-title" class="new-project-page-title" />
+        <ui:Label name="new-project-page-subtitle" class="page-subtitle" />
+      </ui:VisualElement>
+    </ui:VisualElement>
+    <ui:VisualElement name="new-project-body" class="new-project-body">
+      <ui:VisualElement name="new-project-template-column" class="wizard-panel template-column">
+        <ui:VisualElement name="template-category-bar" class="template-category-bar" />
+        <ui:VisualElement name="template-search-group" class="template-search-group">
+          <ui:Image name="template-search-icon" class="projects-search-icon" />
+          <ui:TextField name="template-search" class="template-search" />
+        </ui:VisualElement>
+        <ui:VisualElement name="template-scroll-region" class="template-scroll-region">
+          <ui:ScrollView name="template-list" class="template-list">
+            <ui:Label name="template-list-empty" class="template-list-empty" />
+            <ui:VisualElement name="template-items" class="template-items" />
+          </ui:ScrollView>
+          <ui:Scrollbar name="template-list-scrollbar" class="wizard-scrollbar" />
+        </ui:VisualElement>
+      </ui:VisualElement>
+      <ui:VisualElement name="new-project-details" class="wizard-panel project-details">
+        <ui:VisualElement name="new-project-detail-region" class="new-project-detail-region">
+          <ui:ScrollView name="new-project-detail-scroll" class="new-project-detail-scroll">
+            <ui:VisualElement name="new-project-detail-content" class="new-project-detail-content">
+              <ui:VisualElement name="selected-template-heading" class="selected-template-heading">
+                <ui:Image name="selected-template-icon" class="selected-template-icon" />
+                <ui:VisualElement class="selected-template-copy">
+                  <ui:Label name="selected-template-name" class="selected-template-name" />
+                  <ui:Label name="selected-template-category" class="selected-template-category" />
+                </ui:VisualElement>
+              </ui:VisualElement>
+              <ui:Label name="selected-template-description" class="selected-template-description" />
+              <ui:Shape name="new-project-detail-divider" class="new-project-detail-divider" />
+              <ui:VisualElement name="new-project-no-editor-warning" class="new-project-no-editor-warning">
+                <ui:Image name="new-project-no-editor-icon" class="new-project-no-editor-icon" />
+                <ui:Shape name="new-project-warning-divider" class="new-project-warning-divider" />
+                <ui:VisualElement class="new-project-no-editor-copy">
+                  <ui:Label name="new-project-no-editor-title" class="new-project-no-editor-title" />
+                  <ui:Label name="new-project-no-editor-body" class="new-project-no-editor-body" />
+                </ui:VisualElement>
+                <ui:Button name="new-project-go-installs" class="hub-button secondary new-project-go-installs">
+                  <ui:Label name="new-project-go-installs-label" class="hub-button-label" />
+                </ui:Button>
+              </ui:VisualElement>
+              <ui:Label name="new-project-name-label" class="form-label" />
+              <ui:TextField name="new-project-name" class="hub-text-field" />
+              <ui:Label name="new-project-location-label" class="form-label" />
+              <ui:VisualElement name="new-project-location-row" class="new-project-location-row">
+                <ui:TextField name="new-project-location" class="hub-text-field location-field" />
+                <ui:Button name="new-project-browse" class="hub-button secondary browse-button">
+                  <ui:Label name="new-project-browse-label" class="hub-button-label" />
+                </ui:Button>
+              </ui:VisualElement>
+              <ui:Label name="new-project-location-hint" class="form-hint" />
+              <ui:Label name="new-project-editor-label" class="form-label" />
+              <ui:Dropdown name="new-project-editor-dropdown" class="hub-dropdown new-project-editor-dropdown" />
+              <ui:Label name="new-project-editor-hint" class="form-hint editor-hint" />
+              <ui:Label name="new-project-template-compatibility" class="form-hint template-compatibility" />
+              <ui:Label name="new-project-validation" class="new-project-validation" />
+              <ui:Button name="new-project-advanced-toggle" class="new-project-advanced-toggle">
+                <ui:VisualElement name="new-project-advanced-chevron" class="new-project-advanced-chevron" />
+                <ui:Label name="new-project-advanced-label" class="hub-button-label advanced-label" />
+              </ui:Button>
+              <ui:VisualElement name="new-project-advanced-fields" class="new-project-advanced-fields">
+                <ui:Label name="new-project-resolution-label" class="form-label" />
+                <ui:VisualElement class="resolution-fields">
+                  <ui:TextField name="new-project-width" class="hub-text-field" />
+                  <ui:TextField name="new-project-height" class="hub-text-field" />
+                </ui:VisualElement>
+                <ui:Button name="new-project-backend" class="hub-button secondary advanced-option">
+                  <ui:Label name="new-project-backend-label" class="hub-button-label" />
+                </ui:Button>
+                <ui:Button name="new-project-vsync" class="hub-button secondary advanced-option">
+                  <ui:Label name="new-project-vsync-label" class="hub-button-label" />
+                </ui:Button>
+                <ui:Button name="new-project-multisampling" class="hub-button secondary advanced-option">
+                  <ui:Label name="new-project-multisampling-label" class="hub-button-label" />
+                </ui:Button>
+              </ui:VisualElement>
+            </ui:VisualElement>
+          </ui:ScrollView>
+          <ui:Scrollbar name="new-project-detail-scrollbar" class="wizard-scrollbar" />
+        </ui:VisualElement>
+        <ui:VisualElement name="new-project-footer-actions" class="new-project-footer-actions">
+          <ui:Button name="new-project-cancel" class="hub-button secondary new-project-cancel">
+            <ui:Label name="new-project-cancel-label" class="hub-button-label" />
+          </ui:Button>
+          <ui:Button name="new-project-create" class="hub-button primary new-project-create">
+            <ui:Label name="new-project-create-label" class="hub-button-label" />
+          </ui:Button>
+        </ui:VisualElement>
+      </ui:VisualElement>
+    </ui:VisualElement>
+  </ui:VisualElement>
+</NXML>

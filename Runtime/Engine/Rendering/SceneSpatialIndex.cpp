@@ -8,7 +8,7 @@
 
 #include "Rendering/Geometry/BoundingSphereUtils.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 	namespace
 	{
@@ -48,11 +48,11 @@ namespace NLS::Engine::Rendering
 		struct IndexedPrimitive
 		{
 			ScenePrimitiveHandle handle;
-			NLS::Render::Geometry::Bounds worldBounds;
+			NLS::Render::Bounds worldBounds;
 			uint32_t layer = 0u;
 			bool active = true;
-			Components::MeshRenderer::EFrustumBehaviour frustumBehaviour =
-				Components::MeshRenderer::EFrustumBehaviour::CULL_MODEL;
+			MeshRenderer::EFrustumBehaviour frustumBehaviour =
+				MeshRenderer::EFrustumBehaviour::CULL_MODEL;
 			SceneSpatialIndexPrimitiveClass primitiveClass = SceneSpatialIndexPrimitiveClass::Static;
 		};
 
@@ -69,14 +69,14 @@ namespace NLS::Engine::Rendering
 			};
 		}
 
-		NLS::Render::Geometry::Bounds ExtractWorldBounds(const ScenePrimitiveSnapshotRecord& record)
+		NLS::Render::Bounds ExtractWorldBounds(const ScenePrimitiveSnapshotRecord& record)
 		{
-                auto bounds=NLS::Render::Geometry::TransformBounds(record.modelBounds, record.worldMatrix);
+                auto bounds=NLS::Render::TransformBounds(record.modelBounds, record.worldMatrix);
                 const auto padding=record.maximumWorldDisplacement*2.f;
                 bounds.size+=Maths::Vector3(padding,padding,padding);return bounds;
 		}
 
-		float DistanceToBounds(const Maths::Vector3& point, const NLS::Render::Geometry::Bounds& bounds)
+		float DistanceToBounds(const Maths::Vector3& point, const NLS::Render::Bounds& bounds)
 		{
 			const auto halfSize = bounds.size * 0.5f;
 			const auto dx = std::max(std::abs(point.x - bounds.center.x) - halfSize.x, 0.0f);
@@ -85,27 +85,27 @@ namespace NLS::Engine::Rendering
 			return Maths::Vector3(dx, dy, dz).Length();
 		}
 
-		float FarthestDistanceToBounds(const Maths::Vector3& point, const NLS::Render::Geometry::Bounds& bounds)
+		float FarthestDistanceToBounds(const Maths::Vector3& point, const NLS::Render::Bounds& bounds)
 		{
-			const auto corners = NLS::Render::Geometry::BuildBoundsCorners(bounds);
+			const auto corners = NLS::Render::BuildBoundsCorners(bounds);
 			float distance = 0.0f;
 			for (const auto& corner : corners)
 				distance = std::max(distance, Maths::Vector3::Distance(point, corner));
 			return distance;
 		}
 
-		NLS::Render::Geometry::Bounds QueryBounds(const SceneSpatialIndexQuery& query)
+		NLS::Render::Bounds QueryBounds(const SceneSpatialIndexQuery& query)
 		{
 			const auto radius = std::max(0.0f, query.radius);
 			return { query.center, { radius * 2.0f, radius * 2.0f, radius * 2.0f } };
 		}
 
-		Maths::Vector3 BoundsMin(const NLS::Render::Geometry::Bounds& bounds)
+		Maths::Vector3 BoundsMin(const NLS::Render::Bounds& bounds)
 		{
 			return bounds.center - bounds.size * 0.5f;
 		}
 
-		Maths::Vector3 BoundsMax(const NLS::Render::Geometry::Bounds& bounds)
+		Maths::Vector3 BoundsMax(const NLS::Render::Bounds& bounds)
 		{
 			return bounds.center + bounds.size * 0.5f;
 		}
@@ -146,14 +146,14 @@ namespace NLS::Engine::Rendering
 		bool QueryPasses(
 			const IndexedPrimitive& primitive,
 			const SceneSpatialIndexQuery& query,
-			const NLS::Render::Geometry::Bounds& queryBounds)
+			const NLS::Render::Bounds& queryBounds)
 		{
 			if (!primitive.active || !LayerPasses(primitive, query.visibleLayerMask))
 				return false;
 
 			const bool frustumUnbounded =
-				primitive.frustumBehaviour == Components::MeshRenderer::EFrustumBehaviour::DISABLED;
-			if (!frustumUnbounded && !NLS::Render::Geometry::BoundsOverlap(queryBounds, primitive.worldBounds))
+				primitive.frustumBehaviour == MeshRenderer::EFrustumBehaviour::DISABLED;
+			if (!frustumUnbounded && !NLS::Render::BoundsOverlap(queryBounds, primitive.worldBounds))
 				return false;
 
 			if (query.distanceCullingEnabled)
@@ -255,14 +255,24 @@ namespace NLS::Engine::Rendering
 			return xy * extentZ;
 		}
 
-		template <typename VisitHandle>
-		void VisitQueryCells(
-			const CellBuckets& buckets,
-			const CellKey& minCell,
-			const CellKey& maxCell,
-			const bool dynamicBuckets,
-			VisitHandle&& visitHandle)
-		{
+        bool QueryCoversBuckets(const CellBuckets& buckets, const CellKey& minCell, const CellKey& maxCell)
+        {
+            if (buckets.empty())
+                return true;
+            if (ResolveCellVolume(minCell, maxCell) < buckets.size())
+                return false;
+
+            return std::all_of(buckets.begin(), buckets.end(), [&](const auto& bucket)
+                               { return CellIntersectsQueryAABB(bucket.first, minCell, maxCell); });
+        }
+        template<typename VisitHandle>
+        void VisitQueryCells(
+            const CellBuckets& buckets,
+            const CellKey& minCell,
+            const CellKey& maxCell,
+            const bool dynamicBuckets,
+            VisitHandle&& visitHandle)
+        {
 			const auto queryCellVolume = ResolveCellVolume(minCell, maxCell);
 			if (queryCellVolume > static_cast<uint64_t>(buckets.size()))
 			{
@@ -333,7 +343,7 @@ namespace NLS::Engine::Rendering
 		BucketCellMap dynamicBucketCells;
 		std::vector<ScenePrimitiveHandle> dirtyOverlayHandles;
 		std::vector<ScenePrimitiveHandle> frustumUnboundedHandles;
-		NLS::Render::Data::LargeSceneTelemetry lastUpdateTelemetry;
+		NLS::Render::LargeSceneTelemetry lastUpdateTelemetry;
 		size_t staticPrimitiveCount = 0u;
 		size_t dynamicPrimitiveCount = 0u;
 		bool initialized = false;
@@ -382,7 +392,7 @@ namespace NLS::Engine::Rendering
 				SortAndUnique(dirtyOverlayHandles);
 			}
 
-			if (primitive.frustumBehaviour == Components::MeshRenderer::EFrustumBehaviour::DISABLED)
+			if (primitive.frustumBehaviour == MeshRenderer::EFrustumBehaviour::DISABLED)
 				AddFrustumUnboundedHandle(frustumUnboundedHandles, primitive.handle);
 		}
 
@@ -523,7 +533,7 @@ namespace NLS::Engine::Rendering
 		{
 			if (primitive.primitiveClass == SceneSpatialIndexPrimitiveClass::Dynamic)
 				InsertBucket(storage.dynamicBuckets, storage.dynamicBucketCells, primitive);
-			if (primitive.frustumBehaviour == Components::MeshRenderer::EFrustumBehaviour::DISABLED)
+			if (primitive.frustumBehaviour == MeshRenderer::EFrustumBehaviour::DISABLED)
 				storage.frustumUnboundedHandles.push_back(handle);
 		}
 		SortAndUnique(storage.frustumUnboundedHandles);
@@ -636,55 +646,82 @@ namespace NLS::Engine::Rendering
 		const auto queryBounds = QueryBounds(query);
 		const auto minCell = ToCell(BoundsMin(queryBounds));
 		const auto maxCell = ToCell(BoundsMax(queryBounds));
-		std::unordered_set<ScenePrimitiveHandle, HandleHash> visited;
-		visited.reserve(storage.records.size());
-		result.candidatePrimitiveHandles.reserve(storage.records.size());
-		auto visitHandle = [&](const ScenePrimitiveHandle& handle, const bool dynamicRecord)
-		{
-			if (!visited.insert(handle).second)
-				return;
-
-			const auto found = storage.records.find(handle);
-			if (found == storage.records.end())
-				return;
-
-			const auto& primitive = found->second;
-			++result.primitiveRecordsTouched;
-			if (dynamicRecord)
+        result.candidatePrimitiveHandles.reserve(storage.records.size());
+        const auto visitPrimitive = [&](const IndexedPrimitive& primitive, const bool dynamicRecord)
+        {
+            ++result.primitiveRecordsTouched;
+            if (dynamicRecord)
 				++result.dynamicRecordsTouched;
 
 			if (!QueryPasses(primitive, query, queryBounds))
 				return;
 
-			result.candidatePrimitiveHandles.push_back(handle);
-			if (dynamicRecord)
-				++result.dynamicCandidateCount;
-		};
+            result.candidatePrimitiveHandles.push_back(primitive.handle);
+            if (dynamicRecord)
+                ++result.dynamicCandidateCount;
+        };
 
-		auto visitBuckets = [&](const CellBuckets& buckets, const bool dynamicBuckets)
-		{
-			VisitQueryCells(buckets, minCell, maxCell, dynamicBuckets, visitHandle);
-		};
+        if (!storage.useLastGoodStaticBuckets && QueryCoversBuckets(storage.staticBuckets, minCell, maxCell) && QueryCoversBuckets(storage.dynamicBuckets, minCell, maxCell))
+        {
+            // Each record is reached exactly once. Compact handles allow ordered output without sorting.
+            const auto sceneId = storage.records.begin()->first.sceneId;
+            std::vector<const IndexedPrimitive*> ordered(storage.records.size() * 2u);
+            bool dense = true;
+            for (const auto& [handle, primitive] : storage.records)
+            {
+                if (handle.sceneId != sceneId || handle.index >= ordered.size() || ordered[handle.index] != nullptr)
+                {
+                    dense = false;
+                    break;
+                }
+                ordered[handle.index] = &primitive;
+            }
+            if (dense)
+            {
+                for (const auto* primitive : ordered)
+                {
+                    if (primitive != nullptr)
+                        visitPrimitive(*primitive, primitive->primitiveClass == SceneSpatialIndexPrimitiveClass::Dynamic);
+                }
+            }
+            else
+            {
+                for (const auto& [handle, primitive] : storage.records)
+                    visitPrimitive(primitive, primitive.primitiveClass == SceneSpatialIndexPrimitiveClass::Dynamic);
+                std::sort(result.candidatePrimitiveHandles.begin(), result.candidatePrimitiveHandles.end(), HandleLess);
+            }
+        }
+        else
+        {
+            std::unordered_set<ScenePrimitiveHandle, HandleHash> visited;
+            const auto visitHandle = [&](const ScenePrimitiveHandle& handle, const bool dynamicRecord)
+            {
+                if (!visited.insert(handle).second)
+                    return;
+                const auto found = storage.records.find(handle);
+                if (found != storage.records.end())
+                    visitPrimitive(found->second, dynamicRecord);
+            };
 
-		visitBuckets(storage.staticBuckets, false);
-		if (storage.useLastGoodStaticBuckets)
-		{
-			result.telemetry.staticIndexLastGoodQueryCount = 1u;
-			result.telemetry.staticIndexDirtyOverlayCount =
-				static_cast<uint64_t>(storage.dirtyOverlayHandles.size());
-			result.telemetry.spatialRebuildFallbackCount = 1u;
-			result.fallbackReason = SceneSpatialIndexFallbackReason::RebuildBudgetExceeded;
-			for (const auto& handle : storage.dirtyOverlayHandles)
-				visitHandle(handle, false);
-		}
+            VisitQueryCells(storage.staticBuckets, minCell, maxCell, false, visitHandle);
+            if (storage.useLastGoodStaticBuckets)
+            {
+                result.telemetry.staticIndexLastGoodQueryCount = 1u;
+                result.telemetry.staticIndexDirtyOverlayCount = static_cast<uint64_t>(storage.dirtyOverlayHandles.size());
+                result.telemetry.spatialRebuildFallbackCount = 1u;
+                result.fallbackReason = SceneSpatialIndexFallbackReason::RebuildBudgetExceeded;
+                for (const auto& handle : storage.dirtyOverlayHandles)
+                    visitHandle(handle, false);
+            }
 
-		visitBuckets(storage.dynamicBuckets, true);
-		for (const auto& handle : storage.frustumUnboundedHandles)
-			visitHandle(handle, false);
+            VisitQueryCells(storage.dynamicBuckets, minCell, maxCell, true, visitHandle);
+            for (const auto& handle : storage.frustumUnboundedHandles)
+                visitHandle(handle, false);
 
-		SortAndUnique(result.candidatePrimitiveHandles);
-		result.candidateCount = static_cast<uint64_t>(result.candidatePrimitiveHandles.size());
-		result.telemetry.spatialCandidateCount = result.candidateCount;
+            SortAndUnique(result.candidatePrimitiveHandles);
+        }
+        result.candidateCount = static_cast<uint64_t>(result.candidatePrimitiveHandles.size());
+        result.telemetry.spatialCandidateCount = result.candidateCount;
 		result.telemetry.primitiveRecordsTouched = result.primitiveRecordsTouched;
 		result.telemetry.visibilityTestedPrimitiveCount = result.candidateCount;
 		result.telemetry.dynamicCandidateCount = result.dynamicCandidateCount;
@@ -735,7 +772,7 @@ namespace NLS::Engine::Rendering
 		return m_storage->initialized;
 	}
 
-	NLS::Render::Data::LargeSceneTelemetry SceneSpatialIndex::GetLastUpdateTelemetry() const
+	NLS::Render::LargeSceneTelemetry SceneSpatialIndex::GetLastUpdateTelemetry() const
 	{
 		return m_storage->lastUpdateTelemetry;
 	}

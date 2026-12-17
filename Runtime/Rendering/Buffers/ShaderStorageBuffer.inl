@@ -6,14 +6,14 @@
 
 namespace
 {
-	std::shared_ptr<NLS::Render::RHI::RHIDevice> GetExplicitDeviceForSSBO()
+	std::shared_ptr<NLS::Render::RHIDevice> GetExplicitDeviceForSSBO()
 	{
-		auto& driver = NLS::Render::Context::RequireLocatedDriver("ShaderStorageBuffer");
-		return NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(driver);
+		auto& driver = NLS::Render::RequireLocatedDriver("ShaderStorageBuffer");
+		return NLS::Render::DriverRendererAccess::GetExplicitDevice(driver);
 	}
 }
 
-namespace NLS::Render::Buffers
+namespace NLS::Render
 {
 	template<typename T>
 	inline void ShaderStorageBuffer::SendBlocks(T* p_data, size_t p_size)
@@ -27,13 +27,13 @@ namespace NLS::Render::Buffers
 
 		m_explicitBuffer.reset();
 
-		NLS::Render::RHI::RHIBufferDesc desc;
+		NLS::Render::RHIBufferDesc desc;
 		desc.size = p_size;
-		desc.usage = NLS::Render::RHI::BufferUsageFlags::Storage;
-		desc.memoryUsage = NLS::Render::RHI::MemoryUsage::GPUOnly;
+		desc.usage = NLS::Render::BufferUsageFlags::Storage;
+		desc.memoryUsage = NLS::Render::MemoryUsage::GPUOnly;
 		desc.debugName = "ShaderStorageBuffer";
 
-		NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+		NLS::Render::RHIBufferUploadDesc uploadDesc;
 		uploadDesc.data = p_data;
 		uploadDesc.dataSize = p_size;
 		uploadDesc.debugName = "ShaderStorageBufferInitialUpload";

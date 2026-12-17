@@ -1,4 +1,6 @@
 #include "Panels/AView.h"
+#include "UI/EditorUiScale.h"
+#include "Panels/EditorPanelPrimitives.h"
 #include "Panels/ViewFrameLifecycle.h"
 #include "Core/EditorActions.h"
 #include "Core/EditorCameraPerformanceBenchmark.h"
@@ -12,9 +14,10 @@
 #include "Settings/EditorSettings.h"
 #include "Profiling/Profiler.h"
 #include "ServiceLocator.h"
-#include "UI/UIManager.h"
-#include "ImGui/imgui.h"
-#include "ImGui/imgui_internal.h"
+#include <UI/Controls/Image.h>
+#include <UI/Controls/Label.h>
+#include <Rendering/RHI/Core/RHIRenderSurfaceConvention.h>
+#include <Windowing/Window.h>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -25,6 +28,7 @@
 #endif
 
 using namespace NLS;
+using namespace NLS::Editor;
 
 namespace
 {
@@ -57,182 +61,248 @@ namespace
     }
 
     const char* ToStaticFrameCacheReasonScope(
-        const Editor::Panels::StaticFrameCacheDecisionReason reason)
+        const StaticFrameCacheDecisionReason reason)
     {
         switch (reason)
         {
-        case Editor::Panels::StaticFrameCacheDecisionReason::Hit:
+        case StaticFrameCacheDecisionReason::Hit:
             return "AView::StaticCacheHit";
-        case Editor::Panels::StaticFrameCacheDecisionReason::Disabled:
+        case StaticFrameCacheDecisionReason::Disabled:
             return "AView::StaticCacheMiss::Disabled";
-        case Editor::Panels::StaticFrameCacheDecisionReason::Invalid:
+        case StaticFrameCacheDecisionReason::Invalid:
             return "AView::StaticCacheMiss::Invalid";
-        case Editor::Panels::StaticFrameCacheDecisionReason::MissingImage:
+        case StaticFrameCacheDecisionReason::MissingImage:
             return "AView::StaticCacheMiss::MissingImage";
-        case Editor::Panels::StaticFrameCacheDecisionReason::MissingTextureView:
+        case StaticFrameCacheDecisionReason::MissingTextureView:
             return "AView::StaticCacheMiss::MissingTextureView";
-        case Editor::Panels::StaticFrameCacheDecisionReason::MissingKey:
+        case StaticFrameCacheDecisionReason::MissingKey:
             return "AView::StaticCacheMiss::MissingKey";
-        case Editor::Panels::StaticFrameCacheDecisionReason::KeyChanged:
+        case StaticFrameCacheDecisionReason::KeyChanged:
             return "AView::StaticCacheMiss::KeyChanged";
-        case Editor::Panels::StaticFrameCacheDecisionReason::Resized:
+        case StaticFrameCacheDecisionReason::Resized:
             return "AView::StaticCacheMiss::Resized";
-        case Editor::Panels::StaticFrameCacheDecisionReason::ImmediateReadback:
+        case StaticFrameCacheDecisionReason::ImmediateReadback:
             return "AView::StaticCacheMiss::ImmediateReadback";
-        case Editor::Panels::StaticFrameCacheDecisionReason::ForcedRender:
+        case StaticFrameCacheDecisionReason::ForcedRender:
             return "AView::StaticCacheMiss::ForcedRender";
-        case Editor::Panels::StaticFrameCacheDecisionReason::None:
+        case StaticFrameCacheDecisionReason::None:
         default:
             return "AView::StaticCacheMiss::None";
         }
     }
 
-    std::optional<Render::Context::ThreadedFrameTelemetry> TryGetAvailableThreadedFrameTelemetry(
-        Render::Context::Driver* driver)
+    std::optional<Render::ThreadedFrameTelemetry> TryGetAvailableThreadedFrameTelemetry(
+        Render::Driver* driver)
     {
         if (driver == nullptr ||
-            !Render::Context::DriverRendererAccess::IsThreadedRenderingEnabled(*driver))
+            !Render::DriverRendererAccess::IsThreadedRenderingEnabled(*driver))
         {
             return std::nullopt;
         }
 
-        return Render::Context::DriverRendererAccess::TryGetThreadedFrameTelemetry(*driver);
+        return Render::DriverRendererAccess::TryGetThreadedFrameTelemetry(*driver);
     }
 
 }
 
-Editor::Panels::AView::AView
-(
-	const std::string& p_title,
-	bool p_opened,
-	const UI::PanelWindowSettings& p_windowSettings
-) : PanelWindow(p_title, p_opened, p_windowSettings),
-    m_viewportOverlayDrawSplitter(std::make_unique<ImDrawListSplitter>())
+AView::AView(UI::PanelSpec spec) : UI::Panel(std::move(spec))
 {
-	m_image = &CreateWidget<UI::Widgets::Image>(m_fbo.GetOrCreateExplicitColorView("Editor.AView.Output"), Maths::Vector2{ 0.f, 0.f });
-	m_image->flipVertically =
-        NLS::Core::ServiceLocator::Contains<UI::UIManager>() &&
-        NLS_SERVICE(UI::UIManager).ShouldFlipPresentedRenderTargetVertically();
-	panelSettings.scrollable = false;
 }
 
-Editor::Panels::AView::~AView() = default;
-
-void Editor::Panels::AView::Update(float p_deltaTime)
+AView::~AView()
 {
-	(void)p_deltaTime;
+    SetOutputTextureView({});
 }
 
-void Editor::Panels::AView::_Draw_Impl()
+void AView::SetOutputTextureView(std::shared_ptr<Render::RHITextureView> view)
 {
-    m_viewportImageAvailableForInput = false;
-    NLS_SERVICE(UI::UIManager).PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-	UI::PanelWindow::_Draw_Impl();
-    NLS_SERVICE(UI::UIManager).PopStyleVar();
+    if (m_outputTextureView == view) return;
+    if (m_outputTextureId.IsValid())
+        if (auto* driver = Render::TryGetLocatedDriver())
+            Render::DriverUIAccess::ReleaseUiTextureView(*driver, m_outputTextureView);
+    m_outputTextureId = {};
+    m_outputTextureView = std::move(view);
 }
 
-void Editor::Panels::AView::OnBeforeDrawWidgets()
+void AView::Update(float deltaTime)
 {
-#if defined(__APPLE__)
-    if (!IsSceneRendererAvailable())
+    m_frameDeltaSeconds = deltaTime;
+}
+
+void AView::OnOpenChanged(bool opened)
+{
+    if (!opened)
     {
-        if (auto* driver = Render::Context::TryGetLocatedDriver();
-            driver != nullptr && driver->GetActiveGraphicsBackend() == Render::Settings::EGraphicsBackend::METAL)
-        {
-            if (m_metalViewportRenderer == nullptr)
-                m_metalViewportRenderer = Editor::Rendering::CreateMetalViewportRenderer(*driver, name);
+        m_viewportImageAvailableForInput = false;
+        m_imageWindowRect = {};
+    }
+}
 
-            if (m_metalViewportRenderer != nullptr)
-            {
-                SyncViewToCurrentContentRegion();
-                if (m_metalViewportRenderer->Render(
-                        m_lastResolvedViewSize.first,
-                        m_lastResolvedViewSize.second,
-                        GetCamera(),
-                        GetScene()))
-                {
-                    m_image->textureView = m_metalViewportRenderer->GetOutputTextureView();
-                    // The native preview submits outside the generic scene renderer, so
-                    // keep view-level post-frame validation and bookkeeping on the same path.
-                    AfterRenderFrame();
-                    return;
-                }
-            }
-        }
+Maths::Rect AView::ResolveViewportRect(float width, float height) const
+{
+    return {0, 0, width, height};
+}
 
-        ImGui::TextUnformatted("Native Metal viewport preview is unavailable.");
+Maths::Rect AView::ResolveContentRect(Maths::Rect viewportRect)
+{
+    return viewportRect;
+}
+
+Maths::Rect AView::ResolvePresentedImage(Maths::Rect viewportRect)
+{
+    return viewportRect;
+}
+
+std::unique_ptr<UI::UIElement> AView::BuildContent(float width, float height)
+{
+    if (m_pendingSurface)
+        return std::move(m_pendingSurface);
+    Maths::Rect viewport;
+    auto root = BuildViewportSurface(width, height, viewport);
+    if (viewport.width > 0.0f && viewport.height > 0.0f)
+        UpdateViewportLayers(*root, viewport, nullptr);
+    return root;
+}
+
+void AView::UpdateContent(UI::UIElement& root, float width, float height)
+{
+    Maths::Rect viewport;
+    auto next = BuildViewportSurface(width, height, viewport);
+    if (viewport.width > 0 && viewport.height > 0 && UpdateViewportLayers(*next, viewport, &root))
         return;
+
+    m_pendingSurface = std::move(next);
+    MarkContentDirty();
+}
+
+std::unique_ptr<UI::UIElement> AView::BuildViewportSurface(float width, float height, Maths::Rect& viewport)
+{
+    m_imageWindowRect = {};
+    viewport = ResolveViewportRect(width, height);
+    auto root = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "viewport-root");
+    UI::UILayoutParams layout;
+    layout.mode = UI::UILayoutMode::Absolute;
+    layout.size = {width, height};
+    layout.clipChildren = true;
+    root->SetLayout(layout);
+    ApplyPanelSurface(*root);
+    if (viewport.width <= 0.0f || viewport.height <= 0.0f) return root;
+
+    const auto rect = GetRect();
+    m_viewportWindowRect = {rect.x + viewport.x, rect.y + viewport.y,
+        viewport.width, viewport.height};
+    // Displacement shrinks the rendered content while the overlay viewport stays full.
+    const auto content = ResolveContentRect(viewport);
+    m_imageWindowRect = {rect.x + content.x, rect.y + content.y, content.width, content.height};
+
+    SyncViewToCurrentContentRegion({content.width, content.height});
+    UpdatePreRenderOverlayCameraMatrices();
+    BeforeRenderViewport();
+    auto* driver = Render::TryGetLocatedDriver();
+#if defined(__APPLE__)
+    if (!IsSceneRendererAvailable() && driver && driver->GetActiveGraphicsBackend() == Render::EGraphicsBackend::METAL)
+    {
+        if (!m_metalViewportRenderer)
+            m_metalViewportRenderer = CreateMetalViewportRenderer(*driver, GetName());
+        if (m_metalViewportRenderer && m_metalViewportRenderer->Render(
+                m_lastResolvedViewSize.first, m_lastResolvedViewSize.second, GetCamera(), GetScene()))
+        {
+            SetOutputTextureView(m_metalViewportRenderer->GetOutputTextureView());
+            AfterRenderFrame();
+        }
     }
+    else
 #endif
+    {
+        if (!std::exchange(m_skipNextRenderFrame, false) && !ShouldDeferRenderFrame())
+            Render(m_lastResolvedViewSize.first, m_lastResolvedViewSize.second);
+    }
 
+    m_viewportImageAvailableForInput = false;
+    const auto imageRect = ResolvePresentedImage(content);
+    m_imageWindowRect = {rect.x + imageRect.x, rect.y + imageRect.y,
+        imageRect.width, imageRect.height};
+    if (m_outputTextureView && driver)
     {
-        NLS_PROFILE_NAMED_SCOPE("AView::SyncViewToCurrentContentRegion");
-	    SyncViewToCurrentContentRegion();
-    }
-    {
-        NLS_PROFILE_NAMED_SCOPE("AView::DrawPreRenderOverlay");
-        UpdatePreRenderOverlayCameraMatrices();
-        BeginViewportOverlayDrawListChannels();
-        DrawPreRenderViewportOverlay();
-        FinishPreRenderViewportOverlayDrawList();
-    }
-    {
-        NLS_PROFILE_NAMED_SCOPE("AView::RenderView");
-        const bool skipExplicitFrame = m_skipNextRenderFrame;
-        const bool deferRenderFrame = ShouldDeferRenderFrame();
-        if (skipExplicitFrame || deferRenderFrame)
+        if (!m_outputTextureId.IsValid())
+            m_outputTextureId = Render::DriverUIAccess::RegisterUiTextureView(*driver, m_outputTextureView,
+                RequiresRetiredFrameConsumption() ? UI::UiTextureSynchronizationScope::PreviousFrameOrStatic
+                                                  : UI::UiTextureSynchronizationScope::SameFrameProducer);
+        if (m_outputTextureId.IsValid())
         {
-            m_skipNextRenderFrame = false;
-            if (skipExplicitFrame)
-                NLS_LOG_INFO(std::string("[Startup] AView deferred render frame panel=") + name + " reason=explicit");
-        }
-        else
-        {
-	        Render(m_lastResolvedViewSize.first, m_lastResolvedViewSize.second);
+            auto image = std::make_unique<UI::Image>("framebuffer");
+            UI::ImageOptions options;
+            options.textureId = m_outputTextureId.value;
+            options.textureGeneration = m_outputTextureId.generation;
+            options.textureWidth = m_lastResolvedViewSize.first;
+            options.textureHeight = m_lastResolvedViewSize.second;
+            const auto convention = Render::GetRenderSurfaceConvention(driver->GetNativeDeviceInfo().backend);
+            if (convention.RequiresPresentedTextureVerticalFlip())
+            {
+                options.hasTextureUv = true;
+                options.uvTopLeft = {0, 1};
+                options.uvBottomRight = {1, 0};
+            }
+            (void)image->Synchronize(options);
+            auto clip = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "viewport-image-clip");
+            layout.offsetMin = {viewport.x, viewport.y};
+            layout.size = {viewport.width, viewport.height};
+            clip->SetLayout(layout);
+            layout.offsetMin = {imageRect.x - viewport.x, imageRect.y - viewport.y};
+            layout.size = {imageRect.width, imageRect.height};
+            image->SetLayout(layout);
+            clip->AddChild(std::move(image));
+            root->AddChild(std::move(clip));
+            m_viewportImageAvailableForInput = true;
         }
     }
+    else if (!IsSceneRendererAvailable())
+    {
+        auto label = std::make_unique<UI::Label>("scene-renderer-unavailable");
+        label->SetText("Viewport rendering is unavailable on this backend.");
+        layout.size = {width, 24};
+        label->SetLayout(layout);
+        root->AddChild(std::move(label));
+    }
+    return root;
 }
 
-void Editor::Panels::AView::OnAfterDrawWidgets()
+void AView::InitFrame()
 {
-    NLS_PROFILE_NAMED_SCOPE("AView::DrawViewportOverlay");
-    DrawViewportOverlay();
-    EndViewportOverlayDrawListChannels();
-    MarkViewportImageInputBoundsForLastDraw();
-}
-
-void Editor::Panels::AView::InitFrame()
-{
-	m_renderer->AddDescriptor<Engine::Rendering::BaseSceneRenderer::SceneDescriptor>(
+	m_renderer->AddDescriptor<Engine::BaseSceneRenderer::SceneDescriptor>(
 		CreateSceneDescriptor()
 	);
 }
 
-void Editor::Panels::AView::EnsureRenderer()
+void AView::EnsureRenderer()
 {
 }
 
-void Editor::Panels::AView::Render()
+void AView::Render()
 {
 	auto [winWidth, winHeight] = GetSafeSize();
 	Render(winWidth, winHeight);
 }
 
-void Editor::Panels::AView::RequestSkipNextRenderFrame()
+void AView::RequestSkipNextRenderFrame()
 {
     m_skipNextRenderFrame = true;
 }
 
-std::pair<uint16_t, uint16_t> Editor::Panels::AView::ResolveRenderSize(Maths::Vector2 available) const
+std::pair<uint16_t, uint16_t> AView::ResolveRenderSize(Maths::Vector2 available) const
 {
-    return {static_cast<uint16_t>(available.x), static_cast<uint16_t>(available.y)};
+    const auto scale = EditorUiScale::FromWindow(*EDITOR_CONTEXT(window)).pixelsPerPoint;
+    const auto pixels = [scale](float points)
+    {
+        return static_cast<uint16_t>((std::clamp)(std::round(points * scale), 0.0f, static_cast<float>((std::numeric_limits<uint16_t>::max)())));
+    };
+    return {pixels(available.x), pixels(available.y)};
 }
 
-void Editor::Panels::AView::SyncViewToCurrentContentRegion()
+void AView::SyncViewToCurrentContentRegion(Maths::Vector2 availableContentRegion)
 {
     m_resizedViewThisFrame = false;
 
-	const ImVec2 availableContentRegion = ImGui::GetContentRegionAvail();
 	const float clampedWidth = std::clamp(
 		availableContentRegion.x,
 		0.0f,
@@ -246,11 +316,11 @@ void Editor::Panels::AView::SyncViewToCurrentContentRegion()
 	const auto winHeight = static_cast<uint16_t>(clampedHeight);
 
     std::pair<uint16_t, uint16_t> requestedSize = ResolveRenderSize({float(winWidth), float(winHeight)});
-    auto* driver = Render::Context::TryGetLocatedDriver();
+    auto* driver = Render::TryGetLocatedDriver();
 #if defined(__APPLE__)
     if (!IsSceneRendererAvailable() &&
         driver != nullptr &&
-        driver->GetActiveGraphicsBackend() == Render::Settings::EGraphicsBackend::METAL)
+        driver->GetActiveGraphicsBackend() == Render::EGraphicsBackend::METAL)
     {
         m_resizedViewThisFrame = m_lastResolvedViewSize != requestedSize;
         if (m_resizedViewThisFrame)
@@ -259,54 +329,42 @@ void Editor::Panels::AView::SyncViewToCurrentContentRegion()
         // Metal previews own their output texture and must not resize the legacy framebuffer.
         m_lastResolvedViewSize = requestedSize;
         m_pendingResolvedViewSize.reset();
-        m_image->size = Maths::Vector2(
-            static_cast<float>(requestedSize.first),
-            static_cast<float>(requestedSize.second));
         return;
     }
 #endif
     const bool threadedRendering =
         driver != nullptr &&
-        Render::Context::DriverRendererAccess::IsThreadedRenderingEnabled(*driver);
+        Render::DriverRendererAccess::IsThreadedRenderingEnabled(*driver);
     auto currentTelemetry = TryGetAvailableThreadedFrameTelemetry(driver);
 
     if (threadedRendering &&
-        (Editor::Panels::ShouldDeferRetirementAwareViewResizeUntilTelemetryAvailable(
+        (ShouldDeferRetirementAwareViewResizeUntilTelemetryAvailable(
                 requestedSize,
                 m_lastResolvedViewSize,
                 RequiresImmediateRetiredFrameReadback(),
                 currentTelemetry.has_value()) ||
             (currentTelemetry.has_value() &&
-                Editor::Panels::ShouldDeferRetirementAwareViewResize(
+                ShouldDeferRetirementAwareViewResize(
                     requestedSize,
                     m_lastResolvedViewSize,
                     RequiresImmediateRetiredFrameReadback(),
                     currentTelemetry.value()))))
     {
         m_pendingResolvedViewSize = requestedSize;
-        m_image->size = Maths::Vector2(
-            static_cast<float>(m_lastResolvedViewSize.first),
-            static_cast<float>(m_lastResolvedViewSize.second));
         return;
     }
 
     if (!ApplyResolvedViewSize(requestedSize.first, requestedSize.second))
     {
-        m_image->size = Maths::Vector2(
-            static_cast<float>(m_lastResolvedViewSize.first),
-            static_cast<float>(m_lastResolvedViewSize.second));
         return;
     }
-    m_image->size = Maths::Vector2(
-        static_cast<float>(m_lastResolvedViewSize.first),
-        static_cast<float>(m_lastResolvedViewSize.second));
 }
 
-void Editor::Panels::AView::Render(const uint16_t p_width, const uint16_t p_height)
+void AView::Render(const uint16_t p_width, const uint16_t p_height)
 {
-	NLS_PROFILE_NAMED_SCOPE(name.c_str());
-    const Core::EditorCameraPerformanceStageScope cameraPerformanceStageScope(
-        Core::EditorCameraPerformanceStage::SceneRender);
+	NLS_PROFILE_NAMED_SCOPE(GetName().c_str());
+    const EditorCameraPerformanceStageScope cameraPerformanceStageScope(
+        EditorCameraPerformanceStage::SceneRender);
     m_lastRenderFramePublished = false;
     if (!IsSceneRendererAvailable())
     {
@@ -314,7 +372,7 @@ void Editor::Panels::AView::Render(const uint16_t p_width, const uint16_t p_heig
         {
             NLS_LOG_INFO(
                 "AView: skipping scene renderer for panel=" +
-                name +
+                GetName() +
                 " because the active backend does not provide scene rendering.");
             m_loggedSceneRendererUnavailable = true;
         }
@@ -337,7 +395,7 @@ void Editor::Panels::AView::Render(const uint16_t p_width, const uint16_t p_heig
             const auto now = std::chrono::steady_clock::now();
             NLS_LOG_INFO(
                 std::string("[Startup] AView::Render panel=") +
-                name +
+                GetName() +
                 " stage " +
                 stage +
                 " elapsedMs=" +
@@ -352,14 +410,14 @@ void Editor::Panels::AView::Render(const uint16_t p_width, const uint16_t p_heig
 	{
         const auto staticFrameCacheKey = BuildStaticFrameCacheKey(*camera, *scene, p_width, p_height);
         logStartupRenderStage("BuildStaticFrameCacheKey");
-        auto* cacheDriver = Render::Context::TryGetLocatedDriver();
+        auto* cacheDriver = Render::TryGetLocatedDriver();
         const bool staticFrameCacheRequiresTextureView =
             cacheDriver != nullptr &&
-            Render::Context::DriverRendererAccess::HasExplicitRHI(*cacheDriver);
+            Render::DriverRendererAccess::HasExplicitRHI(*cacheDriver);
         const bool forceStaticFrameRender =
             ShouldForceStaticFrameRender() ||
             (cacheDriver != nullptr &&
-                Render::Context::DriverUIAccess::ShouldForceRenderDocCaptureFrameRender(*cacheDriver));
+                Render::DriverUIAccess::ShouldForceRenderDocCaptureFrameRender(*cacheDriver));
         logStartupRenderStage("ResolveStaticFrameCacheInputs");
 
         auto resolveStaticFrameCacheDecision = [&]() {
@@ -367,9 +425,7 @@ void Editor::Panels::AView::Render(const uint16_t p_width, const uint16_t p_heig
                 return StaticFrameCacheDecisionReason::Disabled;
             if (!m_staticFrameCacheValid)
                 return StaticFrameCacheDecisionReason::Invalid;
-            if (m_image == nullptr)
-                return StaticFrameCacheDecisionReason::MissingImage;
-            if (staticFrameCacheRequiresTextureView && m_image->textureView == nullptr)
+            if (staticFrameCacheRequiresTextureView && m_outputTextureView == nullptr)
                 return StaticFrameCacheDecisionReason::MissingTextureView;
             if (!m_lastStaticFrameCacheKey.has_value())
                 return StaticFrameCacheDecisionReason::MissingKey;
@@ -409,17 +465,13 @@ void Editor::Panels::AView::Render(const uint16_t p_width, const uint16_t p_heig
         if (m_renderer == nullptr)
             return;
 
-        Render::Context::ThreadedFrameTelemetry beforeTelemetry {};
-        auto* driver = Render::Context::TryGetLocatedDriver();
+        auto* driver = Render::TryGetLocatedDriver();
         const bool threadedRendering =
             driver != nullptr &&
-            Render::Context::DriverRendererAccess::IsThreadedRenderingEnabled(*driver);
-        const auto beforeTelemetrySnapshot = TryGetAvailableThreadedFrameTelemetry(driver);
-        if (beforeTelemetrySnapshot.has_value())
-        {
-            beforeTelemetry = beforeTelemetrySnapshot.value();
-            m_lastAvailablePublishedFrameCount = beforeTelemetry.publishedFrameCount;
-        }
+            Render::DriverRendererAccess::IsThreadedRenderingEnabled(*driver);
+        const bool delayMatrices = ShouldDelayRetirementAwareViewOverlayMatrices(
+            RequiresRetiredFrameConsumption(), RequiresImmediateRetiredFrameReadback(), threadedRendering);
+        const auto beforeTelemetrySnapshot = delayMatrices ? TryGetAvailableThreadedFrameTelemetry(driver) : std::nullopt;
         logStartupRenderStage("ResolveBeforeTelemetry");
         {
             NLS_PROFILE_NAMED_SCOPE("AView::InitFrame");
@@ -427,7 +479,7 @@ void Editor::Panels::AView::Render(const uint16_t p_width, const uint16_t p_heig
         }
         logStartupRenderStage("InitFrame");
 
-		Render::Data::FrameDescriptor frameDescriptor;
+		Render::FrameDescriptor frameDescriptor;
 		frameDescriptor.renderWidth = p_width;
 		frameDescriptor.renderHeight = p_height;
 		frameDescriptor.camera = camera;
@@ -437,18 +489,21 @@ void Editor::Panels::AView::Render(const uint16_t p_width, const uint16_t p_heig
 			// clear color recreates its texture and would discard earlier cameras.
 			if (!frameDescriptor.outputViewport)
 				m_fbo.SetOptimizedColorClearValue(clearColor.x, clearColor.y, clearColor.z, 1.0f);
-		m_image->textureView = m_fbo.GetOrCreateExplicitColorView("Editor.AView.Output");
-        NLS::Render::FrameGraph::SetExternalSceneOutputFramebuffer(frameDescriptor, &m_fbo);
+		SetOutputTextureView(m_fbo.GetOrCreateExplicitColorView("Editor.AView.Output"));
+        NLS::Render::SetExternalSceneOutputFramebuffer(frameDescriptor, &m_fbo);
         logStartupRenderStage("PrepareFrameDescriptor");
 
         bool rendererFrameActive = false;
         {
             NLS_PROFILE_NAMED_SCOPE("AView::RendererBeginFrame");
-            const Core::EditorCameraPerformanceStageScope stageScope(
-                Core::EditorCameraPerformanceStage::SceneRenderBeginFrame);
-            m_renderer->SetLargeSceneSettings(Editor::Settings::EditorSettings::BuildLargeSceneSettings());
+            const EditorCameraPerformanceStageScope stageScope(
+                EditorCameraPerformanceStage::SceneRenderBeginFrame);
+            m_renderer->SetLargeSceneSettings(EditorSettings::BuildLargeSceneSettings());
 		    m_renderer->BeginFrame(frameDescriptor);
             rendererFrameActive = m_renderer->IsFrameActive();
+            // One gather per view per frame drives the dithered LOD fade timers.
+            if (auto* sceneDescriptor = m_renderer->TryGetDescriptor<Engine::BaseSceneRenderer::SceneDescriptor>())
+                sceneDescriptor->lodTransitionDeltaSeconds = m_frameDeltaSeconds;
         }
         logStartupRenderStage("RendererBeginFrame");
         ViewOverlayCameraMatrices submittedOverlayMatrices;
@@ -456,15 +511,15 @@ void Editor::Panels::AView::Render(const uint16_t p_width, const uint16_t p_heig
         submittedOverlayMatrices.projection = camera->GetProjectionMatrix();
 		{
 			NLS_PROFILE_NAMED_SCOPE("AView::DrawFrame");
-			const Core::EditorCameraPerformanceStageScope stageScope(
-			    Core::EditorCameraPerformanceStage::SceneRenderDrawFrame);
+			const EditorCameraPerformanceStageScope stageScope(
+			    EditorCameraPerformanceStage::SceneRenderDrawFrame);
 			DrawFrame();
 		}
         logStartupRenderStage("DrawFrame");
         {
             NLS_PROFILE_NAMED_SCOPE("AView::RendererEndFrame");
-		    const Core::EditorCameraPerformanceStageScope stageScope(
-		        Core::EditorCameraPerformanceStage::SceneRenderEndFrame);
+		    const EditorCameraPerformanceStageScope stageScope(
+		        EditorCameraPerformanceStage::SceneRenderEndFrame);
 		    m_renderer->EndFrame();
         }
         logStartupRenderStage("RendererEndFrame");
@@ -472,32 +527,32 @@ void Editor::Panels::AView::Render(const uint16_t p_width, const uint16_t p_heig
         {
             m_lastRenderedFrameInfo = m_renderer->GetFrameInfo();
         }
-        std::optional<Render::Context::ThreadedFrameTelemetry> postRenderDrainTelemetry;
+        std::optional<Render::ThreadedFrameTelemetry> postRenderDrainTelemetry;
         const bool hadInFlightFrameBeforeRender =
             beforeTelemetrySnapshot.has_value() &&
             beforeTelemetrySnapshot->inFlightFrameCount > 0u;
-        if (Editor::Panels::ShouldDrainAfterRetirementAwareViewRender(
+        if (ShouldDrainAfterRetirementAwareViewRender(
             RequiresRetiredFrameConsumption(),
             RequiresImmediateRetiredFrameReadback(),
             m_resizedViewThisFrame,
             RequiresSynchronizedRetiredFramePresentation(),
             hadInFlightFrameBeforeRender))
         {
-            if (auto* driver = Render::Context::TryGetLocatedDriver();
-                driver != nullptr && Render::Context::DriverRendererAccess::IsThreadedRenderingEnabled(*driver))
+            if (auto* driver = Render::TryGetLocatedDriver();
+                driver != nullptr && Render::DriverRendererAccess::IsThreadedRenderingEnabled(*driver))
             {
                 // Immediate readback consumers need the just-submitted offscreen frame retired.
                 // Texture-only consumers can present the latest available texture without a CPU drain.
                 {
                     NLS_PROFILE_NAMED_SCOPE("AView::DrainThreadedRendering");
-	                const Core::EditorCameraPerformanceStageScope stageScope(
-	                    Core::EditorCameraPerformanceStage::SceneRenderDrain);
-                    if (Render::Context::DriverRendererAccess::TryDrainThreadedRendering(*driver))
+	                const EditorCameraPerformanceStageScope stageScope(
+	                    EditorCameraPerformanceStage::SceneRenderDrain);
+                    if (Render::DriverRendererAccess::TryDrainThreadedRendering(*driver))
                     {
                         postRenderDrainTelemetry = TryGetAvailableThreadedFrameTelemetry(driver);
                         if (postRenderDrainTelemetry.has_value() && m_lastRenderedFrameInfo.has_value())
                         {
-                            Render::Core::RendererStats::ApplyThreadedFrameTelemetry(
+                            Render::RendererStats::ApplyThreadedFrameTelemetry(
                                 postRenderDrainTelemetry.value(),
                                 m_lastRenderedFrameInfo.value());
                         }
@@ -506,44 +561,26 @@ void Editor::Panels::AView::Render(const uint16_t p_width, const uint16_t p_heig
                 logStartupRenderStage("DrainThreadedRendering");
             }
         }
-        bool framePublished = !threadedRendering;
-        uint64_t latestPublishedFrameId = 0u;
+        const auto latestPublishedFrameId = threadedRendering && rendererFrameActive ? m_renderer->GetLastThreadedFrameId() : 0u;
+        const bool framePublished = threadedRendering ? latestPublishedFrameId != 0u : rendererFrameActive;
         uint64_t latestRetiredFrameId = 0u;
-        if (threadedRendering && driver != nullptr)
+        if (delayMatrices)
         {
-            const auto afterTelemetrySnapshot = postRenderDrainTelemetry.has_value()
-                ? postRenderDrainTelemetry
-                : TryGetAvailableThreadedFrameTelemetry(driver);
-            if (afterTelemetrySnapshot.has_value())
-            {
-                const auto& afterTelemetry = afterTelemetrySnapshot.value();
-                framePublished = Editor::Panels::DidThreadedFramePublishAdvance(
-                    beforeTelemetrySnapshot,
-                    m_lastAvailablePublishedFrameCount,
-                    afterTelemetry);
-                latestPublishedFrameId = afterTelemetry.latestPublishedFrameId;
-                latestRetiredFrameId = afterTelemetry.latestRetiredFrameId;
-                m_lastAvailablePublishedFrameCount = afterTelemetry.publishedFrameCount;
-            }
-            else if (beforeTelemetrySnapshot.has_value())
-            {
-                latestPublishedFrameId = beforeTelemetry.latestPublishedFrameId;
-                latestRetiredFrameId = beforeTelemetry.latestRetiredFrameId;
-            }
+            const auto afterTelemetrySnapshot = postRenderDrainTelemetry ? postRenderDrainTelemetry : TryGetAvailableThreadedFrameTelemetry(driver);
+            if (afterTelemetrySnapshot)
+                latestRetiredFrameId = afterTelemetrySnapshot->latestRetiredFrameId;
+            else if (beforeTelemetrySnapshot)
+                latestRetiredFrameId = beforeTelemetrySnapshot->latestRetiredFrameId;
         }
         m_lastRenderFramePublished = framePublished;
         logStartupRenderStage("ResolveAfterTelemetry");
-        const bool outputFrameRenderedSynchronously =
-            rendererFrameActive &&
-            !threadedRendering;
-        if (outputFrameRenderedSynchronously &&
-            driver != nullptr &&
-            m_image != nullptr &&
-            m_image->textureView != nullptr)
+        // The dock checks for unchanged UI before the render thread retires this frame.
+        // Invalidate its presentation on publication. GPU ordering still belongs to the driver.
+        if (framePublished && driver != nullptr && m_outputTextureView != nullptr)
         {
-            Render::Context::DriverUIAccess::NotifyUiTextureContentChanged(
+            Render::DriverUIAccess::NotifyUiTextureContentChanged(
                 *driver,
-                m_image->textureView);
+                m_outputTextureView);
         }
         {
             NLS_PROFILE_NAMED_SCOPE("AView::UpdateSubmittedOverlayCameraMatrices");
@@ -566,14 +603,14 @@ void Editor::Panels::AView::Render(const uint16_t p_width, const uint16_t p_heig
 	}
 }
 
-bool Editor::Panels::AView::WasLastRenderFramePublished() const
+bool AView::WasLastRenderFramePublished() const
 {
     return m_lastRenderFramePublished;
 }
 
-void Editor::Panels::AView::ConfigureFrameDescriptor(Render::Data::FrameDescriptor& descriptor)
+void AView::ConfigureFrameDescriptor(Render::FrameDescriptor& descriptor)
 {
-    if (!NLS::Core::ServiceLocator::Contains<Core::EditorActions>())
+    if (!NLS::Core::ServiceLocator::Contains<EditorActions>())
         return;
     auto& play=EDITOR_EXEC(GetRuntimePlaySession());
     if(play.IsActive() && GetScene()==EDITOR_CONTEXT(sceneManager).GetCurrentScene())
@@ -584,68 +621,82 @@ void Editor::Panels::AView::ConfigureFrameDescriptor(Render::Data::FrameDescript
     }
 }
 
-void Editor::Panels::AView::DrawFrame()
+void AView::DrawFrame()
 {
 	m_renderer->DrawFrame();
 }
 
-void Editor::Panels::AView::AfterRenderFrame()
+void AView::AfterRenderFrame()
 {
 }
 
-void Editor::Panels::AView::DrawPreRenderViewportOverlay()
+void AView::BeforeRenderViewport()
 {
 }
 
-void Editor::Panels::AView::DrawViewportOverlay()
+bool AView::UpdateViewportLayers(UI::UIElement& next, Maths::Rect, UI::UIElement* live)
 {
+    if (!live)
+        return false;
+    auto* image = dynamic_cast<UI::Image*>(live->FindByName("framebuffer"));
+    const auto* nextImage = dynamic_cast<UI::Image*>(next.FindByName("framebuffer"));
+    if (!image || !nextImage)
+        return !image && !nextImage && live->GetChildren().size() == next.GetChildren().size();
+    auto* clip = live->FindByName("viewport-image-clip");
+    auto* nextClip = next.FindByName("viewport-image-clip");
+    if (!clip || !nextClip)
+        return false;
+    clip->SetLayout(nextClip->GetAuthoredLayout());
+    image->SetLayout(nextImage->GetAuthoredLayout());
+    (void)image->Synchronize(nextImage->GetOptions());
+    return true;
 }
 
-bool Editor::Panels::AView::RequiresRetiredFrameConsumption() const
+bool AView::RequiresRetiredFrameConsumption() const
 {
     return m_requiresRetiredFrameConsumption;
 }
 
-void Editor::Panels::AView::SetRequiresRetiredFrameConsumption(const bool requiresRetiredFrameConsumption)
+void AView::SetRequiresRetiredFrameConsumption(const bool requiresRetiredFrameConsumption)
 {
     m_requiresRetiredFrameConsumption = requiresRetiredFrameConsumption;
 }
 
-bool Editor::Panels::AView::RequiresImmediateRetiredFrameReadback() const
+bool AView::RequiresImmediateRetiredFrameReadback() const
 {
     return m_requiresImmediateRetiredFrameReadback;
 }
 
-void Editor::Panels::AView::SetRequiresImmediateRetiredFrameReadback(
+void AView::SetRequiresImmediateRetiredFrameReadback(
     const bool requiresImmediateRetiredFrameReadback)
 {
     m_requiresImmediateRetiredFrameReadback = requiresImmediateRetiredFrameReadback;
 }
 
-bool Editor::Panels::AView::IsSceneRendererAvailable() const
+bool AView::IsSceneRendererAvailable() const
 {
-    auto* driver = Render::Context::TryGetLocatedDriver();
+    auto* driver = Render::TryGetLocatedDriver();
     if (driver == nullptr)
         return false;
 
-    const auto device = Render::Context::DriverRendererAccess::GetExplicitDevice(*driver);
+    const auto device = Render::DriverRendererAccess::GetExplicitDevice(*driver);
     return device != nullptr && device->GetCapabilities().GetFeature(
-        Render::RHI::RHIDeviceFeature::CurrentSceneRenderer).supported;
+        Render::RHIDeviceFeature::CurrentSceneRenderer).supported;
 }
 
-bool Editor::Panels::AView::RequiresSynchronizedRetiredFramePresentation() const
+bool AView::RequiresSynchronizedRetiredFramePresentation() const
 {
     return false;
 }
 
-bool Editor::Panels::AView::ShouldUseStaticFrameCache() const
+bool AView::ShouldUseStaticFrameCache() const
 {
     return m_staticFrameCacheEnabled;
 }
 
-uint64_t Editor::Panels::AView::BuildStaticFrameCacheKey(
-    const Render::Entities::Camera& camera,
-    const Engine::SceneSystem::Scene& scene,
+uint64_t AView::BuildStaticFrameCacheKey(
+    const Render::Camera& camera,
+    const Engine::Scene& scene,
     const uint16_t width,
     const uint16_t height) const
 {
@@ -685,7 +736,7 @@ uint64_t Editor::Panels::AView::BuildStaticFrameCacheKey(
     return seed;
 }
 
-void Editor::Panels::AView::TraceStaticFrameCacheKeyChanged(
+void AView::TraceStaticFrameCacheKeyChanged(
     const uint64_t previousKey,
     const uint64_t currentKey) const
 {
@@ -693,41 +744,41 @@ void Editor::Panels::AView::TraceStaticFrameCacheKeyChanged(
     (void)currentKey;
 }
 
-void Editor::Panels::AView::CommitStaticFrameCacheKey(const uint64_t staticFrameCacheKey)
+void AView::CommitStaticFrameCacheKey(const uint64_t staticFrameCacheKey)
 {
     m_lastStaticFrameCacheKey = staticFrameCacheKey;
 }
 
-bool Editor::Panels::AView::ShouldForceStaticFrameRender() const
+bool AView::ShouldForceStaticFrameRender() const
 {
     return false;
 }
 
-bool Editor::Panels::AView::ShouldDeferRenderFrame() const
+bool AView::ShouldDeferRenderFrame() const
 {
     return false;
 }
 
-bool Editor::Panels::AView::ApplyResolvedViewSize(const uint16_t p_width, const uint16_t p_height)
+bool AView::ApplyResolvedViewSize(const uint16_t p_width, const uint16_t p_height)
 {
     m_resizedViewThisFrame = m_lastResolvedViewSize.first != p_width ||
         m_lastResolvedViewSize.second != p_height;
 
     if (m_resizedViewThisFrame)
     {
-        auto* driver = Render::Context::TryGetLocatedDriver();
+        auto* driver = Render::TryGetLocatedDriver();
         const bool threadedRendering =
             driver != nullptr &&
-            Render::Context::DriverRendererAccess::IsThreadedRenderingEnabled(*driver);
+            Render::DriverRendererAccess::IsThreadedRenderingEnabled(*driver);
         const auto currentTelemetry = TryGetAvailableThreadedFrameTelemetry(driver);
         if (threadedRendering &&
-            (Editor::Panels::ShouldDeferRetirementAwareViewResizeUntilTelemetryAvailable(
+            (ShouldDeferRetirementAwareViewResizeUntilTelemetryAvailable(
                     { p_width, p_height },
                     m_lastResolvedViewSize,
                     RequiresImmediateRetiredFrameReadback(),
                     currentTelemetry.has_value()) ||
                 (currentTelemetry.has_value() &&
-                    Editor::Panels::ShouldDeferRetirementAwareViewResize(
+                    ShouldDeferRetirementAwareViewResize(
                         { p_width, p_height },
                         m_lastResolvedViewSize,
                         RequiresImmediateRetiredFrameReadback(),
@@ -738,45 +789,38 @@ bool Editor::Panels::AView::ApplyResolvedViewSize(const uint16_t p_width, const 
             return false;
         }
 
-        if (m_image != nullptr && m_image->textureView != nullptr &&
-            NLS::Core::ServiceLocator::Contains<UI::UIManager>())
-        {
-            NLS_SERVICE(UI::UIManager).ReleaseTextureViewHandle(m_image->textureView);
-        }
-
-        if (m_image != nullptr)
-            m_image->textureView.reset();
+        SetOutputTextureView({});
         InvalidateStaticFrameCache();
     }
 
     m_lastResolvedViewSize = { p_width, p_height };
     m_fbo.Resize(p_width, p_height);
-    m_image->textureView = m_fbo.GetOrCreateExplicitColorView("Editor.AView.Output");
+    SetOutputTextureView(m_fbo.GetOrCreateExplicitColorView("Editor.AView.Output"));
     m_pendingResolvedViewSize.reset();
     return true;
 }
 
-void Editor::Panels::AView::SetStaticFrameCacheEnabled(const bool enabled)
+void AView::SetStaticFrameCacheEnabled(const bool enabled)
 {
     m_staticFrameCacheEnabled = enabled;
     if (!enabled)
         InvalidateStaticFrameCache();
 }
 
-void Editor::Panels::AView::InvalidateStaticFrameCache()
+void AView::InvalidateStaticFrameCache()
 {
     m_staticFrameCacheValid = false;
     m_lastStaticFrameCacheKey.reset();
     m_lastStaticFrameCacheDecisionReason = StaticFrameCacheDecisionReason::Invalid;
 }
 
-Editor::Panels::StaticFrameCacheDecisionReason
-Editor::Panels::AView::GetLastStaticFrameCacheDecisionReason() const
+StaticFrameCacheDecisionReason
+AView::GetLastStaticFrameCacheDecisionReason() const
 {
     return m_lastStaticFrameCacheDecisionReason;
 }
 
-void Editor::Panels::AView::UpdatePreRenderOverlayCameraMatrices()
+void AView::UpdatePreRenderOverlayCameraMatrices()
 {
     auto* camera = GetCamera();
     if (camera == nullptr)
@@ -785,11 +829,11 @@ void Editor::Panels::AView::UpdatePreRenderOverlayCameraMatrices()
     if (m_lastResolvedViewSize.first > 0u && m_lastResolvedViewSize.second > 0u)
         camera->CacheMatrices(m_lastResolvedViewSize.first, m_lastResolvedViewSize.second);
 
-    auto* driver = Render::Context::TryGetLocatedDriver();
+    auto* driver = Render::TryGetLocatedDriver();
     const bool threadedRendering =
         driver != nullptr &&
-        Render::Context::DriverRendererAccess::IsThreadedRenderingEnabled(*driver);
-    const bool delayOverlayMatrices = Editor::Panels::ShouldDelayRetirementAwareViewOverlayMatrices(
+        Render::DriverRendererAccess::IsThreadedRenderingEnabled(*driver);
+    const bool delayOverlayMatrices = ShouldDelayRetirementAwareViewOverlayMatrices(
         RequiresRetiredFrameConsumption(),
         RequiresImmediateRetiredFrameReadback(),
         threadedRendering);
@@ -802,53 +846,14 @@ void Editor::Panels::AView::UpdatePreRenderOverlayCameraMatrices()
     m_overlayCameraMatricesForCurrentDraw = currentMatrices;
 }
 
-void Editor::Panels::AView::BeginViewportOverlayDrawListChannels()
-{
-    auto* drawList = ImGui::GetWindowDrawList();
-    if (drawList == nullptr || m_viewportOverlayDrawSplitter == nullptr)
-        return;
-
-    m_viewportOverlayDrawSplitter->Split(drawList, 2);
-    m_viewportOverlayDrawSplitter->SetCurrentChannel(drawList, 1);
-    m_viewportOverlayDrawListChannelsActive = true;
-}
-
-void Editor::Panels::AView::FinishPreRenderViewportOverlayDrawList()
-{
-    if (!m_viewportOverlayDrawListChannelsActive || m_viewportOverlayDrawSplitter == nullptr)
-        return;
-
-    if (auto* drawList = ImGui::GetWindowDrawList())
-        m_viewportOverlayDrawSplitter->SetCurrentChannel(drawList, 0);
-}
-
-void Editor::Panels::AView::EndViewportOverlayDrawListChannels()
-{
-    if (!m_viewportOverlayDrawListChannelsActive || m_viewportOverlayDrawSplitter == nullptr)
-        return;
-
-    if (auto* drawList = ImGui::GetWindowDrawList())
-        m_viewportOverlayDrawSplitter->Merge(drawList);
-
-    m_viewportOverlayDrawListChannelsActive = false;
-}
-
-void Editor::Panels::AView::MarkViewportImageInputBoundsForLastDraw()
-{
-    m_viewportImageAvailableForInput =
-        m_image != nullptr &&
-        m_image->WasDrawnThisFrame() &&
-        HasViewportImageBounds();
-}
-
-void Editor::Panels::AView::UpdateSubmittedOverlayCameraMatrices(
+void AView::UpdateSubmittedOverlayCameraMatrices(
     const ViewOverlayCameraMatrices& submittedMatrices,
     const bool threadedRendering,
     const bool framePublished,
     const uint64_t latestPublishedFrameId,
     const uint64_t latestRetiredFrameId)
 {
-    const bool delayOverlayMatrices = Editor::Panels::ShouldDelayRetirementAwareViewOverlayMatrices(
+    const bool delayOverlayMatrices = ShouldDelayRetirementAwareViewOverlayMatrices(
         RequiresRetiredFrameConsumption(),
         RequiresImmediateRetiredFrameReadback(),
         threadedRendering);
@@ -885,7 +890,7 @@ void Editor::Panels::AView::UpdateSubmittedOverlayCameraMatrices(
     m_overlayCameraMatricesForCurrentDraw = selectedMatrices;
 }
 
-Editor::Panels::ViewOverlayCameraMatrices Editor::Panels::AView::GetViewportOverlayCameraMatrices() const
+ViewOverlayCameraMatrices AView::GetViewportOverlayCameraMatrices() const
 {
     if (m_overlayCameraMatricesForCurrentDraw.has_value())
         return m_overlayCameraMatricesForCurrentDraw.value();
@@ -896,132 +901,72 @@ Editor::Panels::ViewOverlayCameraMatrices Editor::Panels::AView::GetViewportOver
     return {};
 }
 
-Maths::Vector2 Editor::Panels::AView::GetCurrentViewportImageMin() const
+Maths::Vector2 AView::GetCurrentViewportImageMin() const
 {
-    return {
-        ImGui::GetCursorScreenPos().x,
-        ImGui::GetCursorScreenPos().y
-    };
+    return {m_imageWindowRect.x, m_imageWindowRect.y};
 }
 
-Maths::Vector2 Editor::Panels::AView::GetCurrentViewportImageMax() const
+Maths::Vector2 AView::GetCurrentViewportImageMax() const
 {
-    const auto imageMin = GetCurrentViewportImageMin();
-    return {
-        imageMin.x + static_cast<float>(m_lastResolvedViewSize.first),
-        imageMin.y + static_cast<float>(m_lastResolvedViewSize.second)
-    };
+    return {m_imageWindowRect.x + m_imageWindowRect.width, m_imageWindowRect.y + m_imageWindowRect.height};
 }
 
-std::pair<uint16_t, uint16_t> Editor::Panels::AView::GetSafeSize() const
+std::pair<uint16_t, uint16_t> AView::GetSafeSize() const
 {
-	if (m_lastResolvedViewSize.first > 0u || m_lastResolvedViewSize.second > 0u)
-		return m_lastResolvedViewSize;
-
-	constexpr float kTitleBarHeight = 25.0f; // <--- this takes into account the imgui window title bar
-	const auto& size = GetSize();
-	return {
-		static_cast<uint16_t>(size.x),
-		static_cast<uint16_t>(std::max(0.0f, size.y - kTitleBarHeight)) // <--- clamp to prevent the output size to be negative
-	}; 
+    return m_lastResolvedViewSize;
 }
 
-const Engine::Rendering::BaseSceneRenderer& Editor::Panels::AView::GetRenderer() const
+const Engine::BaseSceneRenderer& AView::GetRenderer() const
 {
 	return *m_renderer.get();
 }
 
-const std::optional<Render::Data::FrameInfo>& Editor::Panels::AView::GetLastRenderedFrameInfoSnapshot() const
+const std::optional<Render::FrameInfo>& AView::GetLastRenderedFrameInfoSnapshot() const
 {
     return m_lastRenderedFrameInfo;
 }
 
-bool Editor::Panels::AView::IsMouseWithinView(const Maths::Vector2& mousePosition) const
+bool AView::IsMouseWithinView(const Maths::Vector2& pointer) const
 {
-    if (m_image == nullptr || !m_image->HasLastDrawBounds())
-        return false;
-
-    const auto& min = m_image->GetLastDrawMin();
-    const auto& max = m_image->GetLastDrawMax();
-    return mousePosition.x >= min.x && mousePosition.x < max.x &&
-        mousePosition.y >= min.y && mousePosition.y < max.y;
+    if (!HasViewportImageBounds()) return false;
+    const auto min = GetCurrentViewportImageMin();
+    const auto max = GetCurrentViewportImageMax();
+    return pointer.x >= min.x && pointer.x < max.x && pointer.y >= min.y && pointer.y < max.y &&
+        pointer.x >= m_viewportWindowRect.x && pointer.x < m_viewportWindowRect.x + m_viewportWindowRect.width &&
+        pointer.y >= m_viewportWindowRect.y && pointer.y < m_viewportWindowRect.y + m_viewportWindowRect.height;
 }
 
-bool Editor::Panels::AView::IsMouseHoveringView(const Maths::Vector2& mousePosition) const
+bool AView::IsMouseHoveringView(const Maths::Vector2& pointer) const
 {
-    if (!enabled || !IsOpened() || !IsMouseWithinView(mousePosition) || ImGui::GetCurrentContext() == nullptr)
-        return false;
-
-    auto* window = ImGui::FindWindowByName((name + GetPanelID()).c_str());
-    if (window == nullptr || !ImGui::IsWindowContentHoverable(window))
-        return false;
-
-    const auto& context = *ImGui::GetCurrentContext();
-    ImGuiWindow* hoveredWindow = nullptr;
-    if (context.WithinFrameScope && mousePosition.x == context.IO.MousePos.x && mousePosition.y == context.IO.MousePos.y)
-    {
-        // NewFrame resolves the topmost window before clearing per-frame Active flags.
-        // A fresh scan while drawing Scene would miss floating windows drawn later.
-        hoveredWindow = context.HoveredWindow;
-    }
-    else
-    {
-        // Camera updates run before NewFrame and need a hit test at the new mouse position.
-        ImGui::FindHoveredWindowEx({mousePosition.x, mousePosition.y}, false, &hoveredWindow, nullptr);
-    }
-    if (hoveredWindow != window)
-        return false;
-
-    return context.ActiveId == 0 || context.ActiveIdAllowOverlap || context.ActiveIdWindow == window;
+    return IsHovered() && IsMouseWithinView(pointer);
 }
 
-bool Editor::Panels::AView::HasViewportImageInputBounds() const
+bool AView::HasViewportImageInputBounds() const { return HasViewportImageBounds(); }
+bool AView::WasViewportImageDrawnThisFrame() const { return HasViewportImageBounds(); }
+
+std::optional<Maths::Vector2> AView::GetLocalViewPosition(const Maths::Vector2& pointer) const
 {
-    return enabled && IsOpened() && m_viewportImageAvailableForInput && HasViewportImageBounds();
+    if (!IsMouseWithinView(pointer)) return std::nullopt;
+    return Maths::Vector2{(pointer.x - m_imageWindowRect.x) * m_lastResolvedViewSize.first / m_imageWindowRect.width,
+        (pointer.y - m_imageWindowRect.y) * m_lastResolvedViewSize.second / m_imageWindowRect.height};
 }
 
-bool Editor::Panels::AView::WasViewportImageDrawnThisFrame() const
+bool AView::HasViewportImageBounds() const
 {
-    return enabled &&
-        IsOpened() &&
-        m_image != nullptr &&
-        m_image->WasDrawnThisFrame() &&
-        HasViewportImageBounds();
+    return IsOpened() && m_viewportImageAvailableForInput && m_imageWindowRect.width > 0 && m_imageWindowRect.height > 0;
 }
 
-std::optional<Maths::Vector2> Editor::Panels::AView::GetLocalViewPosition(const Maths::Vector2& mousePosition) const
+Maths::Vector2 AView::GetViewportImageMin() const
 {
-    if (m_image == nullptr || !m_image->HasLastDrawBounds() || !IsMouseWithinView(mousePosition))
-        return std::nullopt;
-
-    const auto& min = m_image->GetLastDrawMin();
-    const auto& max = m_image->GetLastDrawMax();
-    Maths::Vector2 localPosition {
-        mousePosition.x - min.x,
-        mousePosition.y - min.y
-    };
-
-    localPosition.x = std::clamp(localPosition.x, 0.0f, std::max(0.0f, max.x - min.x));
-    localPosition.y = std::clamp(localPosition.y, 0.0f, std::max(0.0f, max.y - min.y));
-    return localPosition;
+    return HasViewportImageBounds() ? GetCurrentViewportImageMin() : Maths::Vector2{};
 }
 
-bool Editor::Panels::AView::HasViewportImageBounds() const
+Maths::Vector2 AView::GetViewportImageMax() const
 {
-    return m_image != nullptr && m_image->HasLastDrawBounds();
+    return HasViewportImageBounds() ? GetCurrentViewportImageMax() : Maths::Vector2{};
 }
 
-Maths::Vector2 Editor::Panels::AView::GetViewportImageMin() const
-{
-    return HasViewportImageBounds() ? m_image->GetLastDrawMin() : Maths::Vector2 {};
-}
-
-Maths::Vector2 Editor::Panels::AView::GetViewportImageMax() const
-{
-    return HasViewportImageBounds() ? m_image->GetLastDrawMax() : Maths::Vector2 {};
-}
-
-Engine::Rendering::BaseSceneRenderer::SceneDescriptor Editor::Panels::AView::CreateSceneDescriptor()
+Engine::BaseSceneRenderer::SceneDescriptor AView::CreateSceneDescriptor()
 {
 	auto scene = GetScene();
 

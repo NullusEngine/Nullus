@@ -10,7 +10,7 @@
 #include <cctype>
 #include <cstring>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
@@ -40,9 +40,9 @@ EditorAssetDragPayload MakeEditorAssetDragPayload(
 
 EditorAssetDragPayload MakeEditorAssetDragPayload(
     const std::string& assetPath,
-    const NLS::Core::Assets::AssetId assetId,
+    const NLS::Core::AssetId assetId,
     const std::string& subAssetKey,
-    const NLS::Core::Assets::ArtifactType artifactType,
+    const NLS::Core::ArtifactType artifactType,
     const bool generatedModelPrefab,
     const bool imported,
     const bool generatedBrowserSubAsset)
@@ -63,9 +63,9 @@ EditorAssetDragPayload MakeEditorAssetDragPayload(
 #if defined(NLS_ENABLE_TEST_HOOKS)
 EditorAssetDragPayload MakeEditorAssetDragPayloadForTesting(
     const std::string& assetPath,
-    const NLS::Core::Assets::AssetId assetId,
+    const NLS::Core::AssetId assetId,
     const std::string& subAssetKey,
-    const NLS::Core::Assets::ArtifactType artifactType,
+    const NLS::Core::ArtifactType artifactType,
     const bool generatedModelPrefab,
     const bool imported,
     const bool generatedBrowserSubAsset)
@@ -83,7 +83,7 @@ EditorAssetDragPayload MakeEditorAssetDragPayloadForTesting(
 
 bool CanStoreEditorAssetDragPayload(
     const std::string& assetPath,
-    const NLS::Core::Assets::AssetId assetId,
+    const NLS::Core::AssetId assetId,
     const std::string& subAssetKey)
 {
     return assetPath.size() < kEditorAssetDragPayloadPathCapacity &&
@@ -106,17 +106,17 @@ std::string GetEditorAssetDragPayloadSubAssetKey(const EditorAssetDragPayload& p
     return payload.subAssetKey;
 }
 
-NLS::Core::Assets::AssetId GetEditorAssetDragPayloadAssetId(const EditorAssetDragPayload& payload)
+NLS::Core::AssetId GetEditorAssetDragPayloadAssetId(const EditorAssetDragPayload& payload)
 {
     const auto guid = NLS::Guid::TryParse(GetEditorAssetDragPayloadGuid(payload));
     return guid.has_value()
-        ? NLS::Core::Assets::AssetId(*guid)
-        : NLS::Core::Assets::AssetId {};
+        ? NLS::Core::AssetId(*guid)
+        : NLS::Core::AssetId {};
 }
 
-NLS::Core::Assets::ArtifactType GetEditorAssetDragPayloadArtifactType(const EditorAssetDragPayload& payload)
+NLS::Core::ArtifactType GetEditorAssetDragPayloadArtifactType(const EditorAssetDragPayload& payload)
 {
-    using NLS::Core::Assets::ArtifactType;
+    using NLS::Core::ArtifactType;
     if (payload.artifactType >= static_cast<uint32_t>(ArtifactType::Count))
         return ArtifactType::Unknown;
 
@@ -136,7 +136,7 @@ NLS::Core::Assets::ArtifactType GetEditorAssetDragPayloadArtifactType(const Edit
     case ArtifactType::Scene:
     case ArtifactType::Shader:
     case ArtifactType::Audio:
-    case ArtifactType::UIDocument:
+    case ArtifactType::VisualTreeAsset:
     case ArtifactType::UIStyleSheet:
     case ArtifactType::Font:
     case ArtifactType::LocalizationTable:
@@ -166,13 +166,13 @@ bool CanMoveEditorAssetDragPayloadAsPhysicalProjectFile(const EditorAssetDragPay
 }
 std::optional<EditorAssetDragPayload> ResolveSpriteDragPayload(const EditorAssetDragPayload& payload)
 {
-    using Type=NLS::Core::Assets::ArtifactType;
+    using Type=NLS::Core::ArtifactType;
     const auto type=GetEditorAssetDragPayloadArtifactType(payload);
     if(type==Type::Sprite)return payload;
-    if(type!=Type::Texture||!NLS::Core::ServiceLocator::Contains<Engine::Assets::RuntimeAssetDatabase>())return {};
+    if(type!=Type::Texture||!NLS::Core::ServiceLocator::Contains<Engine::RuntimeAssetDatabase>())return {};
     const auto id=GetEditorAssetDragPayloadAssetId(payload);
-    const Engine::Assets::RuntimeAssetManifestEntry* single=nullptr;
-    for(const auto& entry:NLS_SERVICE(Engine::Assets::RuntimeAssetDatabase).GetManifest().entries)
+    const Engine::RuntimeAssetManifestEntry* single=nullptr;
+    for(const auto& entry:NLS_SERVICE(Engine::RuntimeAssetDatabase).GetManifest().entries)
         if(entry.assetId==id&&entry.artifactType==Type::Sprite){if(single)return {};single=&entry;}
     if(!single)return {};
     return MakeEditorAssetDragPayload(GetEditorAssetDragPayloadPath(payload),id,single->subAssetKey,Type::Sprite,false,true,true);
@@ -199,12 +199,12 @@ std::optional<EditorAssetDragPayload> ResolveSpriteDragPayload(
     const auto withinAssets = source.lexically_relative(assetsRoot);
     if (withinAssets.empty() || withinAssets.is_absolute()) return {};
     for (const auto& part : withinAssets) if (part == "..") return {};
-    const auto meta = NLS::Core::Assets::AssetMeta::Load(NLS::Core::Assets::GetAssetMetaPath(source));
-    if (!meta || meta->assetType != NLS::Core::Assets::AssetType::Texture) return {};
+    const auto meta = NLS::Core::AssetMeta::Load(NLS::Core::GetAssetMetaPath(source));
+    if (!meta || meta->assetType != NLS::Core::AssetType::Texture) return {};
     const auto editorPath = (std::filesystem::path("Assets") / withinAssets).generic_string();
     if (!CanStoreEditorAssetDragPayload(editorPath, meta->id, key)) return {};
     return ResolveSpriteDragPayload(MakeEditorAssetDragPayload(editorPath, meta->id, key,
-        key.empty() ? NLS::Core::Assets::ArtifactType::Texture : NLS::Core::Assets::ArtifactType::Sprite,
+        key.empty() ? NLS::Core::ArtifactType::Texture : NLS::Core::ArtifactType::Sprite,
         false, true, !key.empty()));
 }
 }

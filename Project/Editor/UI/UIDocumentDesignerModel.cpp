@@ -1,24 +1,37 @@
 #include "UI/UIDocumentDesignerModel.h"
+#include "Core/Filesystem/FileSystem.h"
+#include "UI/Documents/NxmlWriter.h"
+#include "UI/Documents/NxmlTypeRegistry.h"
+#include "UI/Documents/VisualTreeAssetCodec.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <sstream>
+#include <unordered_set>
 #include <utility>
 
 #include <Guid.h>
+#include <Reflection/Variant.h>
 #include <ServiceLocator.h>
 
-namespace NLS::Editor::UIDocumentTools
+namespace NLS::Editor
 {
     namespace
     {
         using State = Detail::UIDocumentDesignerState;
+        using Node = UIDocumentDesignerModel::Node;
+        using Value = UIDocumentDesignerModel::PropertyValue;
+        using UI::VisualTreeAsset;
+        using UI::VisualTreeAssetCodec;
         using EditState = Detail::UIDocumentDesignerEditState;
-        using UndoService = NLS::Editor::Undo::EditorUndoService;
-        using UndoScopeId = NLS::Editor::Undo::UndoScopeId;
+        using UndoService = NLS::Editor::EditorUndoService;
+        using UndoScopeId = NLS::Editor::UndoScopeId;
 
         UndoService* TryGetUndoService()
         {
@@ -44,42 +57,31 @@ namespace NLS::Editor::UIDocumentTools
         UndoScopeId MakeScope(const State& state)
         {
             return {
-                NLS::Editor::Undo::UndoScopeKind::UIDocument,
+                NLS::Editor::UndoScopeKind::UIDocument,
                 state.canonicalPath,
                 state.generation
             };
         }
 
-        bool ContainsNode(const nlohmann::json& node, const std::string_view nodeGuid)
+        bool ContainsNode(const Node& node, const Guid& nodeGuid)
         {
-            if (node.value("nodeGuid", std::string {}) == nodeGuid)
-                return true;
-            const auto children = node.find("children");
-            if (children == node.end() || !children->is_array())
-                return false;
-            return std::any_of(
-                children->begin(),
-                children->end(),
-                [nodeGuid](const nlohmann::json& child) { return ContainsNode(child, nodeGuid); });
+            return node.nodeGuid == nodeGuid || std::any_of(node.children.begin(), node.children.end(),
+                [&nodeGuid](const auto& child) { return ContainsNode(*child, nodeGuid); });
         }
 
         void RevalidateState(State& state)
         {
             state.diagnostics.clear();
-            std::vector<NLS::Engine::UI::UIDocumentDiagnostic> runtimeDiagnostics;
-            (void)NLS::Engine::UI::UIDocument::LoadFromJson(state.document.dump(), &runtimeDiagnostics);
-            for (const auto& diagnostic : runtimeDiagnostics)
-                state.diagnostics.push_back({ diagnostic.path, diagnostic.message, diagnostic.error });
+            if (!state.document.GetRoot())
+                state.diagnostics.push_back({"$.root", "UI document requires a root element", true});
         }
 
         // Keeps the primary selection (first entry) and the selection list in
         // sync, dropping entries whose node disappeared from the document.
         void FilterSelection(State& state, std::vector<std::string> requested)
         {
-            const auto root = state.document.find("root");
-            const std::string rootGuid = root == state.document.end()
-                ? std::string {}
-                : root->value("nodeGuid", std::string {});
+            const auto* root = state.document.GetRoot();
+            const std::string rootGuid = root ? root->nodeGuid.ToString() : std::string {};
 
             std::vector<std::string> filtered;
             filtered.reserve(requested.size());
@@ -87,7 +89,7 @@ namespace NLS::Editor::UIDocumentTools
             {
                 if (guid.empty() || std::find(filtered.begin(), filtered.end(), guid) != filtered.end())
                     continue;
-                if (ContainsNode(*root, guid))
+                if (const auto key = Guid::TryParse(guid); root && key && ContainsNode(*root, *key))
                     filtered.push_back(std::move(guid));
             }
             if (filtered.empty() && !rootGuid.empty())
@@ -98,23 +100,22 @@ namespace NLS::Editor::UIDocumentTools
                 : state.selectedNodeGuids.front();
         }
 
-        void RestoreState(
-            State& state,
-            nlohmann::json document,
-            std::vector<std::string> selection,
-            const bool localDirty)
+        bool RestoreState(State& state, const std::string_view snapshot,
+            std::vector<std::string> selection, const bool localDirty)
         {
-            state.document = std::move(document);
+            auto asset = VisualTreeAssetCodec::Decode(snapshot);
+            if (!asset)
+                return false;
+            state.document = std::move(*asset);
             FilterSelection(state, std::move(selection));
             state.localDirty = localDirty;
             ++state.documentRevision;
             RevalidateState(state);
+            return true;
         }
 
-        // A committed designer command owns its large JSON payload through the
-        // editor's blob store. The active edit keeps its live JSON in memory,
-        // but once it reaches history this releases the duplicated snapshot
-        // memory without capturing a raw Editor or model pointer.
+        // Snapshots use the same typed encoding as imported assets, allowing
+        // large history entries to use the Editor's existing blob store.
         class UIDocumentSnapshotStorage final
         {
         public:
@@ -152,10 +153,10 @@ namespace NLS::Editor::UIDocumentTools
                 return *this;
             }
 
-            [[nodiscard]] static UIDocumentSnapshotStorage Create(nlohmann::json document)
+            [[nodiscard]] static UIDocumentSnapshotStorage Create(std::string document)
             {
                 UIDocumentSnapshotStorage result;
-                const auto serialized = document.dump();
+                const auto& serialized = document;
                 if (auto* undo = TryGetUndoService())
                 {
                     if (auto store = undo->GetSnapshotBlobStore();
@@ -177,7 +178,7 @@ namespace NLS::Editor::UIDocumentTools
                 return result;
             }
 
-            [[nodiscard]] bool Materialize(nlohmann::json& document, std::string& error) const
+            [[nodiscard]] bool Materialize(std::string& document, std::string& error) const
             {
                 if (m_inlineDocument.has_value())
                 {
@@ -199,20 +200,13 @@ namespace NLS::Editor::UIDocumentTools
                     return false;
                 }
 
-                const std::string serialized(loaded.bytes.begin(), loaded.bytes.end());
-                auto parsed = nlohmann::json::parse(serialized, nullptr, false);
-                if (parsed.is_discarded())
-                {
-                    error = "The UI document snapshot is invalid.";
-                    return false;
-                }
-                document = std::move(parsed);
+                document.assign(loaded.bytes.begin(), loaded.bytes.end());
                 return true;
             }
 
             [[nodiscard]] std::optional<UIDocumentSnapshotStorage> Clone() const
             {
-                nlohmann::json document;
+                std::string document;
                 std::string error;
                 if (!Materialize(document, error))
                     return std::nullopt;
@@ -223,7 +217,7 @@ namespace NLS::Editor::UIDocumentTools
             {
                 return m_inlineDocument.has_value()
                     ? m_inlineBytes
-                    : sizeof(NLS::Editor::Undo::UndoBlobReference);
+                    : sizeof(NLS::Editor::UndoBlobReference);
             }
 
             [[nodiscard]] size_t GetBlobBytes() const noexcept
@@ -240,22 +234,22 @@ namespace NLS::Editor::UIDocumentTools
                 m_store.reset();
             }
 
-            std::optional<nlohmann::json> m_inlineDocument;
+            std::optional<std::string> m_inlineDocument;
             size_t m_inlineBytes = 0u;
-            std::shared_ptr<NLS::Editor::Undo::UndoBlobStore> m_store;
-            NLS::Editor::Undo::UndoBlobReference m_blob;
+            std::shared_ptr<NLS::Editor::UndoBlobStore> m_store;
+            NLS::Editor::UndoBlobReference m_blob;
         };
 
-        class UIDocumentSnapshotUndoCommand final : public NLS::Editor::Undo::IEditorUndoCommand
+        class UIDocumentSnapshotUndoCommand final : public NLS::Editor::IEditorUndoCommand
         {
         public:
             UIDocumentSnapshotUndoCommand(
                 std::weak_ptr<State> state,
-                NLS::Editor::Undo::UndoCommandInfo info,
-                nlohmann::json beforeDocument,
+                NLS::Editor::UndoCommandInfo info,
+                std::string beforeDocument,
                 std::vector<std::string> beforeSelection,
                 const bool beforeLocalDirty,
-                nlohmann::json afterDocument,
+                std::string afterDocument,
                 std::vector<std::string> afterSelection,
                 const bool afterLocalDirty)
                 : m_state(std::move(state))
@@ -270,52 +264,45 @@ namespace NLS::Editor::UIDocumentTools
                 RefreshEstimatedSizes();
             }
 
-            [[nodiscard]] NLS::Editor::Undo::UndoCommandInfo GetInfo() const override
+            [[nodiscard]] NLS::Editor::UndoCommandInfo GetInfo() const override
             {
                 return m_info;
             }
 
-            [[nodiscard]] NLS::Editor::Undo::UndoValidationResult Validate(
-                const NLS::Editor::Undo::UndoDirection,
-                const NLS::Editor::Undo::UndoExecutionContext&) const override
+            [[nodiscard]] NLS::Editor::UndoValidationResult Validate(
+                const NLS::Editor::UndoDirection,
+                const NLS::Editor::UndoExecutionContext&) const override
             {
                 const auto state = m_state.lock();
                 if (!state || state->path.empty())
-                    return NLS::Editor::Undo::UndoValidationResult::Stale("UI document is no longer open");
+                    return NLS::Editor::UndoValidationResult::Stale("UI document is no longer open");
                 if (m_info.scopes.empty() || MakeScope(*state) != m_info.scopes.front())
-                    return NLS::Editor::Undo::UndoValidationResult::Stale("UI document was reloaded");
-                return NLS::Editor::Undo::UndoValidationResult::Ready();
+                    return NLS::Editor::UndoValidationResult::Stale("UI document was reloaded");
+                return NLS::Editor::UndoValidationResult::Ready();
             }
 
-            NLS::Editor::Undo::UndoStartResult Apply(
-                const NLS::Editor::Undo::UndoDirection direction,
-                const NLS::Editor::Undo::UndoExecutionContext&,
-                NLS::Editor::Undo::UndoCompletion) override
+            NLS::Editor::UndoStartResult Apply(
+                const NLS::Editor::UndoDirection direction,
+                const NLS::Editor::UndoExecutionContext&,
+                NLS::Editor::UndoCompletion) override
             {
                 const auto state = m_state.lock();
                 if (!state)
-                    return NLS::Editor::Undo::UndoStartResult::Failed("UI document is no longer open");
+                    return NLS::Editor::UndoStartResult::Failed("UI document is no longer open");
 
-                if (direction == NLS::Editor::Undo::UndoDirection::Undo)
-                {
-                    nlohmann::json document;
-                    std::string error;
-                    if (!m_beforeDocument.Materialize(document, error))
-                        return NLS::Editor::Undo::UndoStartResult::Failed(std::move(error));
-                    RestoreState(*state, std::move(document), m_beforeSelection, m_beforeLocalDirty);
-                }
-                else
-                {
-                    nlohmann::json document;
-                    std::string error;
-                    if (!m_afterDocument.Materialize(document, error))
-                        return NLS::Editor::Undo::UndoStartResult::Failed(std::move(error));
-                    RestoreState(*state, std::move(document), m_afterSelection, m_afterLocalDirty);
-                }
-                return NLS::Editor::Undo::UndoStartResult::Completed();
+                const bool undo = direction == NLS::Editor::UndoDirection::Undo;
+                const auto& storage = undo ? m_beforeDocument : m_afterDocument;
+                std::string snapshot;
+                std::string error;
+                if (!storage.Materialize(snapshot, error))
+                    return NLS::Editor::UndoStartResult::Failed(std::move(error));
+                if (!RestoreState(*state, snapshot, undo ? m_beforeSelection : m_afterSelection,
+                        undo ? m_beforeLocalDirty : m_afterLocalDirty))
+                    return NLS::Editor::UndoStartResult::Failed("The UI document snapshot is invalid");
+                return NLS::Editor::UndoStartResult::Completed();
             }
 
-            bool TryMergeFrom(const NLS::Editor::Undo::IEditorUndoCommand& newer) override
+            bool TryMergeFrom(const NLS::Editor::IEditorUndoCommand& newer) override
             {
                 const auto* documentCommand = dynamic_cast<const UIDocumentSnapshotUndoCommand*>(&newer);
                 if (documentCommand == nullptr ||
@@ -347,7 +334,7 @@ namespace NLS::Editor::UIDocumentTools
             }
 
             std::weak_ptr<State> m_state;
-            NLS::Editor::Undo::UndoCommandInfo m_info;
+            NLS::Editor::UndoCommandInfo m_info;
             UIDocumentSnapshotStorage m_beforeDocument;
             std::vector<std::string> m_beforeSelection;
             bool m_beforeLocalDirty = false;
@@ -356,67 +343,69 @@ namespace NLS::Editor::UIDocumentTools
             bool m_afterLocalDirty = false;
         };
 
-        class UIDocumentContinuousEdit final : public NLS::Editor::Undo::IEditorUndoEdit
+        class UIDocumentContinuousEdit final : public NLS::Editor::IEditorUndoEdit
         {
         public:
             UIDocumentContinuousEdit(
                 std::shared_ptr<EditState> state,
-                NLS::Editor::Undo::UndoCommandInfo info)
+                NLS::Editor::UndoCommandInfo info)
                 : m_state(std::move(state))
                 , m_info(std::move(info))
             {
             }
 
-            [[nodiscard]] NLS::Editor::Undo::UndoValidationResult Validate(
-                const NLS::Editor::Undo::UndoExecutionContext&) const override
+            [[nodiscard]] NLS::Editor::UndoValidationResult Validate(
+                const NLS::Editor::UndoExecutionContext&) const override
             {
                 if (!m_state)
-                    return NLS::Editor::Undo::UndoValidationResult::Stale("UI document edit no longer exists");
+                    return NLS::Editor::UndoValidationResult::Stale("UI document edit no longer exists");
                 const auto target = m_state->target.lock();
                 if (!target || target->path.empty())
-                    return NLS::Editor::Undo::UndoValidationResult::Stale("UI document is no longer open");
+                    return NLS::Editor::UndoValidationResult::Stale("UI document is no longer open");
                 if (MakeScope(*target) != m_state->scope)
-                    return NLS::Editor::Undo::UndoValidationResult::Stale("UI document was reloaded");
-                return NLS::Editor::Undo::UndoValidationResult::Ready();
+                    return NLS::Editor::UndoValidationResult::Stale("UI document was reloaded");
+                return NLS::Editor::UndoValidationResult::Ready();
             }
 
-            NLS::Editor::Undo::UndoStartResult Preview(
-                const NLS::Editor::Undo::UndoExecutionContext&,
-                NLS::Editor::Undo::UndoCompletion) override
+            NLS::Editor::UndoStartResult Preview(
+                const NLS::Editor::UndoExecutionContext&,
+                NLS::Editor::UndoCompletion) override
             {
                 if (!m_state)
-                    return NLS::Editor::Undo::UndoStartResult::Failed("UI document edit no longer exists");
+                    return NLS::Editor::UndoStartResult::Failed("UI document edit no longer exists");
                 const auto target = m_state->target.lock();
                 if (!target || MakeScope(*target) != m_state->scope)
-                    return NLS::Editor::Undo::UndoStartResult::Failed("UI document was reloaded");
+                    return NLS::Editor::UndoStartResult::Failed("UI document was reloaded");
 
                 // A one-shot UI command restores its before snapshot before
                 // beginning the service session.  Applying after here makes
                 // Preview the sole mutation point; continuous edits reapply
                 // their current state here under the same context.
-                RestoreState(
+                if (!RestoreState(
                     *target,
                     m_state->afterDocument,
                     m_state->afterSelection,
-                    m_state->afterLocalDirty);
-                return NLS::Editor::Undo::UndoStartResult::Completed();
+                    m_state->afterLocalDirty))
+                    return NLS::Editor::UndoStartResult::Failed("The UI document snapshot is invalid");
+                return NLS::Editor::UndoStartResult::Completed();
             }
 
-            NLS::Editor::Undo::UndoStartResult Cancel(
-                const NLS::Editor::Undo::UndoExecutionContext&,
-                NLS::Editor::Undo::UndoCompletion) override
+            NLS::Editor::UndoStartResult Cancel(
+                const NLS::Editor::UndoExecutionContext&,
+                NLS::Editor::UndoCompletion) override
             {
                 if (!m_state)
-                    return NLS::Editor::Undo::UndoStartResult::Failed("UI document edit no longer exists");
+                    return NLS::Editor::UndoStartResult::Failed("UI document edit no longer exists");
                 const auto target = m_state->target.lock();
                 if (!target)
-                    return NLS::Editor::Undo::UndoStartResult::Failed("UI document is no longer open");
-                RestoreState(
+                    return NLS::Editor::UndoStartResult::Failed("UI document is no longer open");
+                if (!RestoreState(
                     *target,
                     m_state->beforeDocument,
                     m_state->beforeSelection,
-                    m_state->beforeLocalDirty);
-                return NLS::Editor::Undo::UndoStartResult::Completed();
+                    m_state->beforeLocalDirty))
+                    return NLS::Editor::UndoStartResult::Failed("The UI document snapshot is invalid");
+                return NLS::Editor::UndoStartResult::Completed();
             }
 
             [[nodiscard]] bool HasChanges() const override
@@ -424,7 +413,7 @@ namespace NLS::Editor::UIDocumentTools
                 return m_state && m_state->beforeDocument != m_state->afterDocument;
             }
 
-            [[nodiscard]] NLS::Editor::Undo::UndoCommandPtr BuildCommand() override
+            [[nodiscard]] NLS::Editor::UndoCommandPtr BuildCommand() override
             {
                 if (!HasChanges())
                     return {};
@@ -441,7 +430,7 @@ namespace NLS::Editor::UIDocumentTools
 
         private:
             std::shared_ptr<EditState> m_state;
-            NLS::Editor::Undo::UndoCommandInfo m_info;
+            NLS::Editor::UndoCommandInfo m_info;
         };
 
         std::string DefaultNodeName(const std::string_view type)
@@ -464,123 +453,294 @@ namespace NLS::Editor::UIDocumentTools
             return "Element";
         }
 
-        nlohmann::json Color(float red, float green, float blue, float alpha)
-        {
-            return nlohmann::json::array({ red, green, blue, alpha });
-        }
-
-        // ------------------------------------------------------------------
-        // Property path schema
-        // ------------------------------------------------------------------
         enum class PropertyKind : uint8_t
         {
-            String,
-            Bool,
-            Vector2,
-            NonNegativeFloat,
-            UnitFloat,
-            UInt,
-            UInt64,
-            PositiveUInt,
-            Color,
-            LayoutMode,
-            Direction,
-            Align
+            String, Bool, Vector2, NonNegativeFloat, UnitFloat, UInt64, PositiveUInt,
+            Color, LayoutMode, Direction, Align, AssetId
         };
 
         struct PropertySpec
         {
             std::string_view path;
+            std::string_view attribute;
             PropertyKind kind;
+            Value (*read)(const Node&);
+            void (*write)(Node&, const Value&);
         };
+
+        std::string CanonicalAttribute(std::string_view name)
+        {
+            std::string key;
+            for (const unsigned char c : name)
+                if (c != '-' && c != '_')
+                    key.push_back(static_cast<char>(std::tolower(c)));
+            if (key == "enable") return "styleenabled";
+            if (key == "enabled" || key == "visible") return "style" + key;
+            if (key == "fontsize") return "fontpixelsize";
+            if (key == "fontresourcepath") return "fontpath";
+            if (key == "textureresourcepath") return "texturepath";
+            return key;
+        }
+
+        bool HasAttribute(const Node& node, std::string_view name)
+        {
+            const auto key = CanonicalAttribute(name);
+            return std::any_of(node.authoredAttributes.begin(), node.authoredAttributes.end(),
+                [&key](const auto& stored) { return CanonicalAttribute(stored) == key; });
+        }
+
+        void MarkAttribute(Node& node, std::string_view name)
+        {
+            if (!HasAttribute(node, name))
+                node.authoredAttributes.emplace_back(name);
+        }
+
+        std::string FloatAttributeText(float value)
+        {
+            char buffer[64];
+            const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value);
+            return std::string(buffer, result.ptr);
+        }
+
+        UI::NxmlAttributeValue ToOverrideValue(const Value& value)
+        {
+            return std::visit([](const auto& field) -> UI::NxmlAttributeValue
+            {
+                using T = std::decay_t<decltype(field)>;
+                if constexpr (std::is_same_v<T, Maths::Vector2>)
+                    return FloatAttributeText(field.x) + "," + FloatAttributeText(field.y);
+                else if constexpr (std::is_same_v<T, Maths::Color>)
+                    return FloatAttributeText(field.r) + "," + FloatAttributeText(field.g) + "," +
+                        FloatAttributeText(field.b) + "," + FloatAttributeText(field.a);
+                else if constexpr (std::is_same_v<T, float>)
+                    return static_cast<double>(field);
+                else if constexpr (std::is_same_v<T, uint32_t>)
+                    return static_cast<uint64_t>(field);
+                else
+                    return field;
+            }, value);
+        }
+
+        constexpr std::array kModes{
+            std::pair{"Absolute", UI::UILayoutMode::Absolute}, std::pair{"Stack", UI::UILayoutMode::Stack},
+            std::pair{"Flex", UI::UILayoutMode::Flex}, std::pair{"Grid", UI::UILayoutMode::Grid},
+            std::pair{"Overlay", UI::UILayoutMode::Overlay}, std::pair{"Scroll", UI::UILayoutMode::Scroll}};
+        constexpr std::array kDirections{
+            std::pair{"Vertical", UI::UIStackDirection::Vertical}, std::pair{"Horizontal", UI::UIStackDirection::Horizontal}};
+        constexpr std::array kAlignments{
+            std::pair{"Start", UI::UIAlign::Start}, std::pair{"Center", UI::UIAlign::Center},
+            std::pair{"End", UI::UIAlign::End}, std::pair{"Stretch", UI::UIAlign::Stretch}};
+
+        template<class Enum, size_t N>
+        auto FindKeyword(const std::array<std::pair<const char*, Enum>, N>& keywords, std::string_view name)
+        {
+            return std::find_if(keywords.begin(), keywords.end(),
+                [name](const auto& entry) { return entry.first == name; });
+        }
+
+        template<class Enum, size_t N>
+        std::string FindSpelling(const std::array<std::pair<const char*, Enum>, N>& keywords, const Enum value)
+        {
+            const auto found = std::find_if(keywords.begin(), keywords.end(),
+                [value](const auto& entry) { return entry.second == value; });
+            return found != keywords.end() ? found->first : keywords.front().first;
+        }
+
+        template<auto Section, auto Field>
+        constexpr PropertySpec MemberProperty(std::string_view path, std::string_view attribute, PropertyKind kind)
+        {
+            using T = std::remove_cvref_t<decltype((std::declval<Node>().*Section).*Field)>;
+            return {path, attribute, kind,
+                [](const Node& node) -> Value { return (node.*Section).*Field; },
+                [](Node& node, const Value& value) { (node.*Section).*Field = std::get<T>(value); }};
+        }
+
+        template<auto Ref, auto Getter, auto Setter>
+        constexpr PropertySpec ReferenceProperty(std::string_view path, std::string_view attribute, PropertyKind kind)
+        {
+            return {path, attribute, kind,
+                [](const Node& node) -> Value { return ((node.*Ref).*Getter)(); },
+                [](Node& node, const Value& value) { ((node.*Ref).*Setter)(std::get<std::string>(value)); }};
+        }
+
+        void SetNodeTextValue(Node& node, const std::string& value)
+        {
+            node.text = value;
+            std::erase_if(node.attributes, [](const auto& attribute) { return attribute.name == "text"; });
+        }
+
+        std::string JoinClasses(const Node& node)
+        {
+            std::string value;
+            for (const auto& name : node.classes)
+            {
+                if (!value.empty()) value += ' ';
+                value += name;
+            }
+            return value;
+        }
+
+        void SetClasses(Node& node, std::string value)
+        {
+            node.classes.clear();
+            std::replace(value.begin(), value.end(), ',', ' ');
+            std::istringstream names(std::move(value));
+            std::string name;
+            while (names >> name)
+                node.classes.push_back(std::move(name));
+        }
 
         constexpr PropertySpec kPropertySpecs[] = {
-            { "name", PropertyKind::String },
-            { "className", PropertyKind::String },
-            { "text", PropertyKind::String },
-            { "password", PropertyKind::Bool },
-            { "requiresRenderTarget", PropertyKind::Bool },
-            { "fontAssetId", PropertyKind::UInt64 },
-            { "fontPixelSize", PropertyKind::PositiveUInt },
-            { "layout.mode", PropertyKind::LayoutMode },
-            { "layout.direction", PropertyKind::Direction },
-            { "layout.align", PropertyKind::Align },
-            { "layout.anchorMin", PropertyKind::Vector2 },
-            { "layout.anchorMax", PropertyKind::Vector2 },
-            { "layout.pivot", PropertyKind::Vector2 },
-            { "layout.offsetMin", PropertyKind::Vector2 },
-            { "layout.offsetMax", PropertyKind::Vector2 },
-            { "layout.size", PropertyKind::Vector2 },
-            { "layout.minSize", PropertyKind::Vector2 },
-            { "layout.maxSize", PropertyKind::Vector2 },
-            { "layout.margin", PropertyKind::Vector2 },
-            { "layout.padding", PropertyKind::Vector2 },
-            { "layout.aspectRatio", PropertyKind::NonNegativeFloat },
-            { "layout.spacing", PropertyKind::NonNegativeFloat },
-            { "layout.flexGrow", PropertyKind::NonNegativeFloat },
-            { "layout.gridColumns", PropertyKind::PositiveUInt },
-            { "layout.clipChildren", PropertyKind::Bool },
-            { "style.backgroundColor", PropertyKind::Color },
-            { "style.color", PropertyKind::Color },
-            { "style.opacity", PropertyKind::UnitFloat },
-            { "style.visible", PropertyKind::Bool },
-            { "style.enabled", PropertyKind::Bool },
-            { "style.interactive", PropertyKind::Bool },
-            { "texture.assetId", PropertyKind::String },
-            { "texture.subAssetKey", PropertyKind::String },
-            { "texture.path", PropertyKind::String },
-            { "font.assetId", PropertyKind::String },
-            { "font.subAssetKey", PropertyKind::String },
-            { "font.path", PropertyKind::String },
-            { "nineSlice.left", PropertyKind::NonNegativeFloat },
-            { "nineSlice.top", PropertyKind::NonNegativeFloat },
-            { "nineSlice.right", PropertyKind::NonNegativeFloat },
-            { "nineSlice.bottom", PropertyKind::NonNegativeFloat },
+            {"name", "name", PropertyKind::String,
+                [](const Node& node) -> Value { return node.name; },
+                [](Node& node, const Value& value) { node.name = std::get<std::string>(value); }},
+            {"className", "class", PropertyKind::String,
+                [](const Node& node) -> Value { return JoinClasses(node); },
+                [](Node& node, const Value& value) { SetClasses(node, std::get<std::string>(value)); }},
+            {"text", "text", PropertyKind::String,
+                [](const Node& node) -> Value { return node.text; },
+                [](Node& node, const Value& value) { SetNodeTextValue(node, std::get<std::string>(value)); }},
+            {"password", "password-mode", PropertyKind::Bool,
+                [](const Node& node) -> Value { return node.passwordMode; },
+                [](Node& node, const Value& value) { node.passwordMode = std::get<bool>(value); node.passwordModeSpecified = true; }},
+            {"requiresRenderTarget", "render-target", PropertyKind::Bool,
+                [](const Node& node) -> Value { return node.requiresRenderTarget; },
+                [](Node& node, const Value& value) { node.requiresRenderTarget = std::get<bool>(value); }},
+            {"fontAssetId", "font-asset-id", PropertyKind::UInt64,
+                [](const Node& node) -> Value { return node.fontAssetId; },
+                [](Node& node, const Value& value) { node.fontAssetId = std::get<uint64_t>(value); }},
+            {"fontPixelSize", "font-pixel-size", PropertyKind::PositiveUInt,
+                [](const Node& node) -> Value { return node.fontPixelSize; },
+                [](Node& node, const Value& value) { node.fontPixelSize = std::min(65535u, std::get<uint32_t>(value)); }},
+            {"layout.mode", "layout-mode", PropertyKind::LayoutMode,
+                [](const Node& node) -> Value { return FindSpelling(kModes, node.layout.mode); },
+                [](Node& node, const Value& value) { node.layout.mode = FindKeyword(kModes, std::get<std::string>(value))->second; }},
+            {"layout.direction", "layout-direction", PropertyKind::Direction,
+                [](const Node& node) -> Value { return FindSpelling(kDirections, node.layout.direction); },
+                [](Node& node, const Value& value) { node.layout.direction = FindKeyword(kDirections, std::get<std::string>(value))->second; }},
+            {"layout.align", "layout-align", PropertyKind::Align,
+                [](const Node& node) -> Value { return FindSpelling(kAlignments, node.layout.align); },
+                [](Node& node, const Value& value) { node.layout.align = FindKeyword(kAlignments, std::get<std::string>(value))->second; }},
+            MemberProperty<&Node::layout, &UI::UILayoutParams::anchorMin>("layout.anchorMin", "layout-anchor-min", PropertyKind::Vector2),
+            MemberProperty<&Node::layout, &UI::UILayoutParams::anchorMax>("layout.anchorMax", "layout-anchor-max", PropertyKind::Vector2),
+            MemberProperty<&Node::layout, &UI::UILayoutParams::pivot>("layout.pivot", "layout-pivot", PropertyKind::Vector2),
+            MemberProperty<&Node::layout, &UI::UILayoutParams::offsetMin>("layout.offsetMin", "layout-offset-min", PropertyKind::Vector2),
+            MemberProperty<&Node::layout, &UI::UILayoutParams::offsetMax>("layout.offsetMax", "layout-offset-max", PropertyKind::Vector2),
+            MemberProperty<&Node::layout, &UI::UILayoutParams::size>("layout.size", "layout-size", PropertyKind::Vector2),
+            MemberProperty<&Node::layout, &UI::UILayoutParams::minSize>("layout.minSize", "layout-min-size", PropertyKind::Vector2),
+            MemberProperty<&Node::layout, &UI::UILayoutParams::maxSize>("layout.maxSize", "layout-max-size", PropertyKind::Vector2),
+            MemberProperty<&Node::layout, &UI::UILayoutParams::margin>("layout.margin", "layout-margin", PropertyKind::Vector2),
+            MemberProperty<&Node::layout, &UI::UILayoutParams::padding>("layout.padding", "layout-padding", PropertyKind::Vector2),
+            MemberProperty<&Node::layout, &UI::UILayoutParams::aspectRatio>("layout.aspectRatio", "layout-aspect-ratio", PropertyKind::NonNegativeFloat),
+            MemberProperty<&Node::layout, &UI::UILayoutParams::spacing>("layout.spacing", "layout-spacing", PropertyKind::NonNegativeFloat),
+            MemberProperty<&Node::layout, &UI::UILayoutParams::flexGrow>("layout.flexGrow", "layout-flex-grow", PropertyKind::NonNegativeFloat),
+            MemberProperty<&Node::layout, &UI::UILayoutParams::gridColumns>("layout.gridColumns", "layout-grid-columns", PropertyKind::PositiveUInt),
+            MemberProperty<&Node::layout, &UI::UILayoutParams::clipChildren>("layout.clipChildren", "layout-clip-children", PropertyKind::Bool),
+            MemberProperty<&Node::style, &UI::UIStyle::backgroundColor>("style.backgroundColor", "style-background-color", PropertyKind::Color),
+            MemberProperty<&Node::style, &UI::UIStyle::color>("style.color", "style-color", PropertyKind::Color),
+            MemberProperty<&Node::style, &UI::UIStyle::opacity>("style.opacity", "style-opacity", PropertyKind::UnitFloat),
+            MemberProperty<&Node::style, &UI::UIStyle::visible>("style.visible", "style-visible", PropertyKind::Bool),
+            MemberProperty<&Node::style, &UI::UIStyle::enabled>("style.enabled", "style-enabled", PropertyKind::Bool),
+            MemberProperty<&Node::style, &UI::UIStyle::interactive>("style.interactive", "style-interactive", PropertyKind::Bool),
+            ReferenceProperty<&Node::texture, &UI::UITextureReference::GetAssetIdString, &UI::UITextureReference::SetAssetIdString>(
+                "texture.assetId", "texture-asset-id", PropertyKind::AssetId),
+            ReferenceProperty<&Node::texture, &UI::UITextureReference::GetSubAssetKey, &UI::UITextureReference::SetSubAssetKey>(
+                "texture.subAssetKey", "texture-sub-asset-key", PropertyKind::String),
+            ReferenceProperty<&Node::texture, &UI::UITextureReference::GetResourcePath, &UI::UITextureReference::SetResourcePath>(
+                "texture.path", "texture-path", PropertyKind::String),
+            ReferenceProperty<&Node::font, &UI::UIFontReference::GetAssetIdString, &UI::UIFontReference::SetAssetIdString>(
+                "font.assetId", "font-asset-id", PropertyKind::AssetId),
+            ReferenceProperty<&Node::font, &UI::UIFontReference::GetSubAssetKey, &UI::UIFontReference::SetSubAssetKey>(
+                "font.subAssetKey", "font-sub-asset-key", PropertyKind::String),
+            ReferenceProperty<&Node::font, &UI::UIFontReference::GetResourcePath, &UI::UIFontReference::SetResourcePath>(
+                "font.path", "font-path", PropertyKind::String),
+            MemberProperty<&Node::nineSlice, &UI::UIInsets::left>("nineSlice.left", "nine-slice-left", PropertyKind::NonNegativeFloat),
+            MemberProperty<&Node::nineSlice, &UI::UIInsets::top>("nineSlice.top", "nine-slice-top", PropertyKind::NonNegativeFloat),
+            MemberProperty<&Node::nineSlice, &UI::UIInsets::right>("nineSlice.right", "nine-slice-right", PropertyKind::NonNegativeFloat),
+            MemberProperty<&Node::nineSlice, &UI::UIInsets::bottom>("nineSlice.bottom", "nine-slice-bottom", PropertyKind::NonNegativeFloat),
         };
 
-        const PropertySpec* FindPropertySpec(const std::string_view path)
+        const PropertySpec* FindPropertySpec(std::string_view path)
         {
-            const auto iterator = std::find_if(
-                std::begin(kPropertySpecs),
-                std::end(kPropertySpecs),
-                [path](const PropertySpec& spec) { return spec.path == path; });
-            return iterator == std::end(kPropertySpecs) ? nullptr : &*iterator;
+            const auto found = std::find_if(std::begin(kPropertySpecs), std::end(kPropertySpecs),
+                [path](const auto& spec) { return spec.path == path; });
+            return found == std::end(kPropertySpecs) ? nullptr : &*found;
         }
 
-        bool ReadVector2Value(const nlohmann::json& value, nlohmann::json& normalized)
+        constexpr std::string_view kControlPrefix = "attribute.";
+
+        const UI::NxmlAttributeDescriptor* ControlAttribute(const Node& node, std::string_view path)
         {
-            if (!value.is_array() || value.size() < 2u ||
-                !value[0].is_number() || !value[1].is_number())
-            {
-                return false;
-            }
-            normalized = nlohmann::json::array({
-                value[0].get<float>(),
-                value[1].get<float>() });
-            return true;
+            if (!path.starts_with(kControlPrefix) || !node.templateSource.empty())
+                return nullptr;
+            const auto* type = UI::NxmlTypeRegistry::Find(node.xmlType);
+            if (!type)
+                return nullptr;
+            path.remove_prefix(kControlPrefix.size());
+            const auto found = std::find_if(type->attributes.begin(), type->attributes.end(), [path](const auto& field)
+                                            { return field.name == path; });
+            return found == type->attributes.end() ? nullptr : &*found;
         }
 
-        bool ReadColorValue(const nlohmann::json& value, nlohmann::json& normalized)
+        bool NormalizePropertyValue(const PropertySpec& spec, Value& value)
         {
-            if (!value.is_array() || value.size() < 3u)
+            switch (spec.kind)
+            {
+            case PropertyKind::String: return std::holds_alternative<std::string>(value);
+            case PropertyKind::Bool: return std::holds_alternative<bool>(value);
+            case PropertyKind::Vector2:
+                if (const auto* point = std::get_if<Maths::Vector2>(&value))
+                    return std::isfinite(point->x) && std::isfinite(point->y);
                 return false;
-            for (size_t index = 0u; index < value.size() && index < 4u; ++index)
-            {
-                if (!value[index].is_number())
-                    return false;
+            case PropertyKind::NonNegativeFloat:
+            case PropertyKind::UnitFloat:
+                if (auto* number = std::get_if<float>(&value); number && std::isfinite(*number))
+                {
+                    *number = spec.kind == PropertyKind::UnitFloat ? std::clamp(*number, 0.0f, 1.0f) : std::max(0.0f, *number);
+                    return true;
+                }
+                return false;
+            case PropertyKind::Color:
+                if (auto* color = std::get_if<Maths::Color>(&value))
+                {
+                    for (auto* channel : {&color->r, &color->g, &color->b, &color->a})
+                    {
+                        if (!std::isfinite(*channel)) return false;
+                        *channel = std::clamp(*channel, 0.0f, 1.0f);
+                    }
+                    return true;
+                }
+                return false;
+            case PropertyKind::UInt64:
+                if (const auto* number = std::get_if<uint32_t>(&value))
+                    value = static_cast<uint64_t>(*number);
+                return std::holds_alternative<uint64_t>(value);
+            case PropertyKind::PositiveUInt:
+                if (auto* number = std::get_if<uint32_t>(&value))
+                {
+                    *number = std::max(1u, *number);
+                    if (spec.path == "fontPixelSize") *number = std::min(65535u, *number);
+                    return true;
+                }
+                return false;
+            case PropertyKind::LayoutMode:
+            case PropertyKind::Direction:
+            case PropertyKind::Align:
+            case PropertyKind::AssetId:
+                if (const auto* name = std::get_if<std::string>(&value))
+                {
+                    switch (spec.kind)
+                    {
+                    case PropertyKind::LayoutMode: return FindKeyword(kModes, *name) != kModes.end();
+                    case PropertyKind::Direction: return FindKeyword(kDirections, *name) != kDirections.end();
+                    case PropertyKind::Align: return FindKeyword(kAlignments, *name) != kAlignments.end();
+                    case PropertyKind::AssetId: return name->empty() || Guid::TryParse(*name).has_value();
+                    default: break;
+                    }
+                }
+                return false;
             }
-            const auto component = [&value](const size_t index, const float fallback)
-            {
-                return value.size() > index && value[index].is_number()
-                    ? std::clamp(value[index].get<float>(), 0.0f, 1.0f)
-                    : fallback;
-            };
-            normalized = nlohmann::json::array({
-                component(0u, 0.0f),
-                component(1u, 0.0f),
-                component(2u, 0.0f),
-                component(3u, 1.0f) });
-            return true;
+            return false;
         }
     }
 
@@ -596,13 +756,13 @@ namespace NLS::Editor::UIDocumentTools
         if (scope.IsValid())
         {
             if (auto* undo = TryGetUndoService())
-                undo->InvalidateScope(scope, NLS::Editor::Undo::UndoInvalidationReason::ScopeClosed);
+                undo->InvalidateScope(scope, NLS::Editor::UndoInvalidationReason::ScopeClosed);
         }
     }
 
-    std::string UIDocumentDesignerModel::CreateDocumentSource(const std::string_view documentName)
+    std::string UIDocumentDesignerModel::CreateDocumentSource(std::string_view documentName)
     {
-        return CreateEmptyDocument(documentName).dump(2) + "\n";
+        return UI::NxmlWriter::Write(CreateEmptyDocument(documentName));
     }
 
     bool UIDocumentDesignerModel::Load(const std::filesystem::path& path)
@@ -610,52 +770,41 @@ namespace NLS::Editor::UIDocumentTools
         std::ifstream input(path, std::ios::binary);
         if (!input)
         {
-            m_state->diagnostics = {{ path.string(), "could not open UI document", true }};
+            m_state->diagnostics = {{path.string(), "could not open UI document", true}};
             return false;
         }
-
         std::ostringstream source;
         source << input.rdbuf();
-        try
+        std::vector<UI::NxmlImportDiagnostic> diagnostics;
+        auto document = UI::NxmlImporter::Import(source.str(), &diagnostics);
+        if (!document)
         {
-            auto document = Json::parse(source.str());
-            if (!document.is_object())
-            {
-                m_state->diagnostics = {{ "$", "document root must be an object", true }};
-                return false;
-            }
-
-            CancelActiveTransaction();
-            const auto previousScope = GetUndoScope();
-            if (previousScope.IsValid())
-            {
-                if (auto* undo = TryGetUndoService())
-                    undo->InvalidateScope(previousScope, NLS::Editor::Undo::UndoInvalidationReason::Reloaded);
-            }
-
-            m_state->path = path;
-            m_state->canonicalPath = CanonicalPathKey(path);
-            m_state->document = std::move(document);
-            ++m_state->generation;
-            m_state->requiresSave = EnsureStableIdentifiers(m_state->document);
-            m_state->localDirty = m_state->requiresSave;
-            FilterSelection(
-                *m_state,
-                { m_state->document["root"].value("nodeGuid", std::string {}) });
-            ++m_state->documentRevision;
-            Revalidate();
-            if (auto* undo = TryGetUndoService())
-                undo->MarkSaved(GetUndoScope());
-            return std::none_of(
-                m_state->diagnostics.begin(),
-                m_state->diagnostics.end(),
-                [](const UIDocumentDesignerDiagnostic& diagnostic) { return diagnostic.error; });
-        }
-        catch (const std::exception& exception)
-        {
-            m_state->diagnostics = {{ "$", std::string("invalid JSON: ") + exception.what(), true }};
+            m_state->diagnostics.clear();
+            for (const auto& diagnostic : diagnostics)
+                m_state->diagnostics.push_back({diagnostic.path, diagnostic.message, diagnostic.error});
+            if (m_state->diagnostics.empty())
+                m_state->diagnostics.push_back({path.string(), "could not import UI document", true});
             return false;
         }
+
+        CancelActiveTransaction();
+        const auto previousScope = GetUndoScope();
+        if (previousScope.IsValid())
+            if (auto* undo = TryGetUndoService())
+                undo->InvalidateScope(previousScope, UndoInvalidationReason::Reloaded);
+
+        m_state->path = path;
+        m_state->canonicalPath = CanonicalPathKey(path);
+        m_state->requiresSave = EnsureStableIdentifiers(*document);
+        m_state->document = std::move(*document);
+        ++m_state->generation;
+        m_state->localDirty = m_state->requiresSave;
+        FilterSelection(*m_state, {GetRootGuid()});
+        ++m_state->documentRevision;
+        Revalidate();
+        if (auto* undo = TryGetUndoService())
+            undo->MarkSaved(GetUndoScope());
+        return !HasErrors();
     }
 
     bool UIDocumentDesignerModel::Save()
@@ -670,7 +819,8 @@ namespace NLS::Editor::UIDocumentTools
         if (HasErrors())
             return false;
 
-        if (!WriteTextFileAtomically(m_state->path, m_state->document.dump(2) + "\n"))
+        const auto source = UI::NxmlWriter::Write(m_state->document, 2);
+        if (source.empty() || !WriteTextFileAtomically(m_state->path, source))
         {
             m_state->diagnostics.push_back({ m_state->path.string(), "could not save UI document", true });
             return false;
@@ -717,31 +867,32 @@ namespace NLS::Editor::UIDocumentTools
             [](const UIDocumentDesignerDiagnostic& diagnostic) { return !diagnostic.error; });
     }
 
-    NLS::Editor::Undo::UndoScopeId UIDocumentDesignerModel::GetUndoScope() const
+    NLS::Editor::UndoScopeId UIDocumentDesignerModel::GetUndoScope() const
     {
-        return IsLoaded() ? MakeScope(*m_state) : NLS::Editor::Undo::UndoScopeId {};
+        return IsLoaded() ? MakeScope(*m_state) : NLS::Editor::UndoScopeId {};
     }
 
     std::string UIDocumentDesignerModel::GetRootGuid() const
     {
-        const auto root = m_state->document.find("root");
-        return root == m_state->document.end() ? std::string {} : root->value("nodeGuid", std::string {});
+        const auto* root = m_state->document.GetRoot();
+        return root ? root->nodeGuid.ToString() : std::string {};
     }
 
-    const UIDocumentDesignerModel::Json* UIDocumentDesignerModel::FindNode(
-        const std::string_view nodeGuid) const
+    const UIDocumentDesignerModel::Node* UIDocumentDesignerModel::FindNode(std::string_view nodeGuid) const
     {
-        const auto root = m_state->document.find("root");
-        return root == m_state->document.end() ? nullptr : FindNodeRecursive(*root, nodeGuid);
+        const auto guid = Guid::TryParse(nodeGuid);
+        const auto* root = m_state->document.GetRoot();
+        return guid && root ? FindNodeRecursive(*root, *guid) : nullptr;
     }
 
-    UIDocumentDesignerModel::Json* UIDocumentDesignerModel::FindNode(const std::string_view nodeGuid)
+    UIDocumentDesignerModel::Node* UIDocumentDesignerModel::FindNode(std::string_view nodeGuid)
     {
-        const auto root = m_state->document.find("root");
-        return root == m_state->document.end() ? nullptr : FindNodeRecursive(*root, nodeGuid);
+        const auto guid = Guid::TryParse(nodeGuid);
+        auto* root = m_state->document.GetRoot();
+        return guid && root ? FindNodeRecursive(*root, *guid) : nullptr;
     }
 
-    const UIDocumentDesignerModel::Json* UIDocumentDesignerModel::GetSelectedNode() const
+    const UIDocumentDesignerModel::Node* UIDocumentDesignerModel::GetSelectedNode() const
     {
         return FindNode(m_state->selectedNodeGuid);
     }
@@ -759,142 +910,79 @@ namespace NLS::Editor::UIDocumentTools
     }
 
     bool UIDocumentDesignerModel::TryGetNodeLocation(
-        const std::string_view nodeGuid,
-        std::string& parentNodeGuid,
-        size_t& index) const
+        std::string_view nodeGuid, std::string& parentNodeGuid, size_t& index) const
     {
-        const auto root = m_state->document.find("root");
-        if (root == m_state->document.end() || nodeGuid.empty())
+        const auto guid = Guid::TryParse(nodeGuid);
+        const auto* root = m_state->document.GetRoot();
+        if (!guid || !root || root->nodeGuid == *guid)
             return false;
-        if (root->value("nodeGuid", std::string {}) == nodeGuid)
-        {
-            parentNodeGuid.clear();
-            index = 0u;
-            return false;
-        }
-
-        const auto* parent = FindParentRecursive(*root, nodeGuid);
+        const auto* parent = FindParentRecursive(*root, *guid);
         if (parent == nullptr)
             return false;
-        parentNodeGuid = parent->value("nodeGuid", std::string {});
-        return TryGetNodeIndexInParent(*parent, nodeGuid, index);
+        parentNodeGuid = parent->nodeGuid.ToString();
+        return TryGetNodeIndexInParent(*parent, *guid, index);
     }
 
     bool UIDocumentDesignerModel::IsNodeInSubtree(
-        const std::string_view nodeGuid,
-        const std::string_view candidateDescendant) const
+        std::string_view nodeGuid, std::string_view candidateDescendant) const
     {
         const auto* node = FindNode(nodeGuid);
-        return node != nullptr && !candidateDescendant.empty() &&
-            ContainsNode(*node, candidateDescendant);
+        const auto guid = Guid::TryParse(candidateDescendant);
+        return node && guid && ContainsNode(*node, *guid);
     }
 
-    size_t UIDocumentDesignerModel::GetChildCount(const std::string_view nodeGuid) const
+    size_t UIDocumentDesignerModel::GetChildCount(std::string_view nodeGuid) const
     {
         const auto* node = FindNode(nodeGuid);
-        if (node == nullptr)
-            return 0u;
-        const auto children = node->find("children");
-        return children != node->end() && children->is_array() ? children->size() : 0u;
+        return node ? node->children.size() : 0u;
     }
 
-    const UIDocumentDesignerModel::Json* UIDocumentDesignerModel::FindNodeByDiagnosticPath(
-        const std::string_view diagnosticPath) const
+    const UIDocumentDesignerModel::Node* UIDocumentDesignerModel::FindNodeByDiagnosticPath(
+        std::string_view path) const
     {
-        if (diagnosticPath.empty())
+        if (!path.starts_with("$.root") || (path.size() > 6 && path[6] != '.'))
             return nullptr;
-
-        const auto* current = &m_state->document;
-        const Json* lastNode = nullptr;
-        size_t offset = 0u;
-        while (offset < diagnosticPath.size())
+        const auto* node = m_state->document.GetRoot();
+        path.remove_prefix(6);
+        constexpr std::string_view childSegment = ".children[";
+        while (node && path.starts_with(childSegment))
         {
-            // Skip separators.
-            while (offset < diagnosticPath.size() && diagnosticPath[offset] == '.')
-            {
-                if (offset > 0u && diagnosticPath[offset - 1u] == '.')
-                    return lastNode;  // ".." is not a valid document path
-                ++offset;
-            }
-            if (offset >= diagnosticPath.size())
+            path.remove_prefix(childSegment.size());
+            const auto close = path.find(']');
+            if (close == std::string_view::npos)
                 break;
-
-            const auto segmentBegin = offset;
-            while (offset < diagnosticPath.size() &&
-                   diagnosticPath[offset] != '.' &&
-                   diagnosticPath[offset] != '[')
-            {
-                ++offset;
-            }
-            const auto key = diagnosticPath.substr(segmentBegin, offset - segmentBegin);
-            if (key.empty() || !current->is_object())
-                return lastNode;
-            if (key == "$")
-                continue;  // document root marker
-            const auto member = current->find(std::string(key));
-            if (member == current->end())
-                return lastNode;
-            current = &*member;
-            if (current->is_object() && current->contains("nodeGuid"))
-                lastNode = current;
-
-            while (offset < diagnosticPath.size() && diagnosticPath[offset] == '[')
-            {
-                const auto close = diagnosticPath.find(']', offset);
-                if (close == std::string_view::npos)
-                    return lastNode;
-                const auto indexText = diagnosticPath.substr(offset + 1u, close - offset - 1u);
-                if (indexText.empty() ||
-                    !std::all_of(indexText.begin(), indexText.end(), [](const char character)
-                    {
-                        return character >= '0' && character <= '9';
-                    }))
-                {
-                    return lastNode;
-                }
-                const auto index = static_cast<size_t>(std::stoull(std::string(indexText)));
-                if (!current->is_array() || index >= current->size())
-                    return lastNode;
-                current = &(*current)[index];
-                if (current->is_object() && current->contains("nodeGuid"))
-                    lastNode = current;
-                offset = close + 1u;
-            }
+            size_t index{};
+            const auto parsed = std::from_chars(path.data(), path.data() + close, index);
+            if (parsed.ec != std::errc() || parsed.ptr != path.data() + close || index >= node->children.size())
+                break;
+            node = node->children[index].get();
+            path.remove_prefix(close + 1);
         }
-        return lastNode;
+        return node;
     }
 
-    std::string UIDocumentDesignerModel::BuildDiagnosticPath(const std::string_view nodeGuid) const
+    std::string UIDocumentDesignerModel::BuildDiagnosticPath(std::string_view nodeGuid) const
     {
-        std::string path;
-        const auto root = m_state->document.find("root");
-        if (root == m_state->document.end())
-            return path;
-
-        const std::function<bool(const Json&, const std::string&)> capture =
-            [&capture, &path, nodeGuid](const Json& node, const std::string& current) -> bool
+        const auto guid = Guid::TryParse(nodeGuid);
+        const auto* root = m_state->document.GetRoot();
+        if (!guid || !root)
+            return {};
+        std::string path = "$.root";
+        const auto walk = [&](auto&& self, const Node& node) -> bool
+        {
+            if (node.nodeGuid == *guid)
+                return true;
+            const auto length = path.size();
+            for (size_t index = 0; index < node.children.size(); ++index)
             {
-                if (node.value("nodeGuid", std::string {}) == nodeGuid)
-                {
-                    path = current;
+                path += ".children[" + std::to_string(index) + "]";
+                if (self(self, *node.children[index]))
                     return true;
-                }
-                const auto children = node.find("children");
-                if (children == node.end() || !children->is_array())
-                    return false;
-                for (size_t index = 0u; index < children->size(); ++index)
-                {
-                    if (capture(
-                            (*children)[index],
-                            current + ".children[" + std::to_string(index) + "]"))
-                    {
-                        return true;
-                    }
-                }
-                return false;
-            };
-        (void)capture(*root, "$.root");
-        return path;
+                path.resize(length);
+            }
+            return false;
+        };
+        return walk(walk, *root) ? path : std::string {};
     }
 
     void UIDocumentDesignerModel::SelectNode(std::string nodeGuid)
@@ -941,43 +1029,69 @@ namespace NLS::Editor::UIDocumentTools
         SetSelection({});
     }
 
-    bool UIDocumentDesignerModel::IsSupportedPropertyPath(const std::string_view path)
+    const std::vector<std::string>& UIDocumentDesignerModel::GetElementTypes()
     {
-        return FindPropertySpec(path) != nullptr;
+        static const auto names = []
+        {
+            std::vector<std::string> result;
+            for (unsigned index = 0; index < static_cast<unsigned>(UI::UIElementType::Unknown); ++index)
+            {
+                const auto type = static_cast<UI::UIElementType>(index);
+                if (type != UI::UIElementType::TemplateContainer)
+                    result.emplace_back(UI::ToString(type));
+            }
+            for (const auto& type : UI::NxmlTypeRegistry::All())
+            {
+                if (type.xmlType != "TemplateContainer" && type.xmlType != "Label")
+                    result.push_back(type.xmlType);
+            }
+            std::sort(result.begin(), result.end());
+            result.erase(std::unique(result.begin(), result.end()), result.end());
+            return result;
+        }();
+        return names;
     }
 
-    const UIDocumentDesignerModel::Json* UIDocumentDesignerModel::GetNodeProperty(
+    bool UIDocumentDesignerModel::IsSupportedPropertyPath(const std::string_view path)
+    {
+        if (!path.starts_with(kControlPrefix))
+            return FindPropertySpec(path) != nullptr;
+        const auto name = path.substr(kControlPrefix.size());
+        for (const auto& type : UI::NxmlTypeRegistry::All())
+            for (const auto& attribute : type.attributes)
+                if (attribute.name == name)
+                    return true;
+        return false;
+    }
+
+    std::optional<UIDocumentDesignerModel::PropertyValue> UIDocumentDesignerModel::GetNodeProperty(
         const std::string_view nodeGuid,
         const std::string_view path) const
     {
         const auto* node = FindNode(nodeGuid);
-        return node == nullptr ? nullptr : ReadNodeProperty(*node, path);
+        return node ? ReadNodeProperty(*node, path) : std::nullopt;
     }
 
     bool UIDocumentDesignerModel::SetNodeProperty(
         const std::string_view nodeGuid,
         const std::string_view path,
-        Json value,
+        PropertyValue value,
         const bool recordUndo,
         std::string label,
         std::string mergeKey,
         const bool allowMerge)
     {
         auto* node = FindNode(nodeGuid);
-        if (node == nullptr || !node->is_object())
+        const auto* spec = FindPropertySpec(path);
+        if (!node || (spec ? !NormalizePropertyValue(*spec, value) : !ControlAttribute(*node, path)))
             return false;
 
-        Json normalized;
-        if (!NormalizePropertyValue(path, value, normalized))
-            return false;
-
-        const auto* current = ReadNodeProperty(*node, path);
-        if (current != nullptr && *current == normalized)
+        if (const auto current = ReadNodeProperty(*node, path); current && *current == value)
             return false;
 
         const auto mergeStartedAt = std::chrono::steady_clock::now();
         const auto before = CaptureSnapshot();
-        if (!WriteNodeProperty(*node, path, normalized))
+        if (!WriteNodeProperty(*node, path, value))
             return false;
 
         if (label.empty())
@@ -996,7 +1110,7 @@ namespace NLS::Editor::UIDocumentTools
 
     bool UIDocumentDesignerModel::SetNodePropertyOnSelection(
         const std::string_view path,
-        Json value,
+        PropertyValue value,
         const bool recordUndo,
         std::string label,
         std::string mergeKey,
@@ -1042,7 +1156,7 @@ namespace NLS::Editor::UIDocumentTools
         const float y,
         const bool recordUndo)
     {
-        return SetNodeProperty(nodeGuid, path, Json::array({ x, y }), recordUndo);
+        return SetNodeProperty(nodeGuid, path, Maths::Vector2{x, y}, recordUndo);
     }
 
     bool UIDocumentDesignerModel::SetNodeFloat(
@@ -1084,7 +1198,7 @@ namespace NLS::Editor::UIDocumentTools
         return SetNodeProperty(
             nodeGuid,
             path,
-            Color(red, green, blue, alpha),
+            Maths::Color{red, green, blue, alpha},
             recordUndo);
     }
 
@@ -1107,15 +1221,13 @@ namespace NLS::Editor::UIDocumentTools
         if (node == nullptr)
             return false;
         const auto normalizedSize = static_cast<uint32_t>(pixelSize == 0u ? 1u : pixelSize);
-        const auto currentAsset = node->value("fontAssetId", 0ull);
-        const auto currentSize = node->value("fontPixelSize", 16u);
-        if (currentAsset == fontAssetId && currentSize == normalizedSize)
+        if (node->fontAssetId == fontAssetId && node->fontPixelSize == normalizedSize)
             return false;
 
         const auto mergeStartedAt = std::chrono::steady_clock::now();
         const auto before = CaptureSnapshot();
-        (*node)["fontAssetId"] = fontAssetId;
-        (*node)["fontPixelSize"] = normalizedSize;
+        WriteNodeProperty(*node, "fontAssetId", fontAssetId);
+        WriteNodeProperty(*node, "fontPixelSize", normalizedSize);
         return FinishChange(
             before,
             mergeStartedAt,
@@ -1137,35 +1249,27 @@ namespace NLS::Editor::UIDocumentTools
         const auto mergeStartedAt = std::chrono::steady_clock::now();
         const auto before = CaptureSnapshot();
         auto node = CreateNode(type, DefaultNodeName(type));
-        const auto nodeGuid = node.value("nodeGuid", std::string {});
-        (*parent)["children"].push_back(std::move(node));
+        const auto nodeGuid = node->nodeGuid.ToString();
+        parent->children.push_back(std::move(node));
         SetSelection({ nodeGuid });
         return FinishChange(before, mergeStartedAt, true, "Add UI Element", nodeGuid);
     }
 
     bool UIDocumentDesignerModel::RemoveNode(const std::string_view nodeGuid)
     {
-        const auto root = m_state->document.find("root");
-        if (root == m_state->document.end() || root->value("nodeGuid", std::string {}) == nodeGuid)
+        auto* root = m_state->document.GetRoot();
+        const auto guid = Guid::TryParse(nodeGuid);
+        if (!root || !guid || root->nodeGuid == *guid)
             return false;
-
-        auto* parent = FindParentRecursive(*root, nodeGuid);
-        if (parent == nullptr || !parent->contains("children") || !(*parent)["children"].is_array())
+        auto* parent = FindParentRecursive(*root, *guid);
+        size_t index = 0;
+        if (!parent || !TryGetNodeIndexInParent(*parent, *guid, index))
             return false;
 
         const auto mergeStartedAt = std::chrono::steady_clock::now();
         const auto before = CaptureSnapshot();
-        const std::string parentGuid = parent->value("nodeGuid", std::string {});
-        auto& children = (*parent)["children"];
-        children.erase(
-            std::remove_if(
-                children.begin(),
-                children.end(),
-                [nodeGuid](const Json& child)
-                {
-                    return child.value("nodeGuid", std::string {}) == nodeGuid;
-                }),
-            children.end());
+        const auto parentGuid = parent->nodeGuid.ToString();
+        parent->children.erase(parent->children.begin() + static_cast<ptrdiff_t>(index));
         // Keep the surviving selection when a batch delete removed one node,
         // otherwise fall back to the parent.
         std::vector<std::string> surviving;
@@ -1177,7 +1281,7 @@ namespace NLS::Editor::UIDocumentTools
         if (surviving.empty())
             surviving.push_back(parentGuid);
         SetSelection(std::move(surviving));
-        return FinishChange(before, mergeStartedAt, true, "Delete UI Element", std::string(nodeGuid));
+        return FinishChange(before, mergeStartedAt, true, "Delete UI Element", guid->ToString());
     }
 
     bool UIDocumentDesignerModel::SetNodeName(
@@ -1219,7 +1323,7 @@ namespace NLS::Editor::UIDocumentTools
         return SetNodeProperty(
             nodeGuid,
             "layout.size",
-            Json::array({ std::max(0.0f, width), std::max(0.0f, height) }),
+            Maths::Vector2{std::max(0.0f, width), std::max(0.0f, height)},
             recordUndo,
             "Edit UI Size",
             "UIDocument.Size:" + std::string(nodeGuid),
@@ -1269,7 +1373,7 @@ namespace NLS::Editor::UIDocumentTools
         return SetNodeProperty(
             nodeGuid,
             "style.backgroundColor",
-            Color(red, green, blue, alpha),
+            Maths::Color{red, green, blue, alpha},
             recordUndo,
             "Edit UI Background",
             "UIDocument.Background:" + std::string(nodeGuid),
@@ -1291,9 +1395,9 @@ namespace NLS::Editor::UIDocumentTools
         const auto mergeStartedAt = std::chrono::steady_clock::now();
         const auto before = CaptureSnapshot();
         auto node = CreateNode(type, DefaultNodeName(type));
-        node["layout"]["offsetMin"] = Json::array({ localX, localY });
-        const auto nodeGuid = node.value("nodeGuid", std::string {});
-        (*parent)["children"].push_back(std::move(node));
+        WriteNodeProperty(*node, "layout.offsetMin", Maths::Vector2{localX, localY});
+        const auto nodeGuid = node->nodeGuid.ToString();
+        parent->children.push_back(std::move(node));
         SetSelection({ nodeGuid });
         return FinishChange(before, mergeStartedAt, true, "Add UI Element", nodeGuid);
     }
@@ -1316,11 +1420,11 @@ namespace NLS::Editor::UIDocumentTools
         const auto mergeStartedAt = std::chrono::steady_clock::now();
         const auto before = CaptureSnapshot();
 
-        Json copy = *source;
-        AssignFreshIdentifiers(copy);
-        const auto copyGuid = copy.value("nodeGuid", std::string {});
+        auto copy = VisualTreeAsset::CloneTree(*source);
+        AssignFreshIdentifiers(*copy);
+        const auto copyGuid = copy->nodeGuid.ToString();
 
-        auto& children = (*parent)["children"];
+        auto& children = parent->children;
         const auto insertPosition = children.begin() + static_cast<std::ptrdiff_t>(
             std::min(index + 1u, children.size()));
         children.insert(insertPosition, std::move(copy));
@@ -1349,47 +1453,29 @@ namespace NLS::Editor::UIDocumentTools
             return false;
 
         auto* oldParent = FindNode(oldParentGuid);
-        const auto* source = FindNode(nodeGuid);
-        if (oldParent == nullptr || source == nullptr)
+        if (oldParent == nullptr)
+            return false;
+
+        auto& oldChildren = oldParent->children;
+        size_t targetIndex = index;
+        if (oldParent == newParent && targetIndex > oldIndex)
+            --targetIndex;
+        targetIndex = std::min(targetIndex, newParent->children.size() - (oldParent == newParent ? 1u : 0u));
+        if (oldParent == newParent && oldIndex == targetIndex)
             return false;
 
         const auto mergeStartedAt = std::chrono::steady_clock::now();
         const auto before = CaptureSnapshot();
+        auto extracted = std::move(oldChildren[oldIndex]);
+        const auto extractedGuid = extracted->nodeGuid;
+        oldChildren.erase(oldChildren.begin() + static_cast<ptrdiff_t>(oldIndex));
+        // Child assets keep their addresses when the vector moves its owning pointers.
+        auto& newChildren = newParent->children;
+        newChildren.insert(newChildren.begin() + static_cast<ptrdiff_t>(targetIndex), std::move(extracted));
 
-        Json extracted = *source;
-        auto& oldChildren = (*oldParent)["children"];
-        oldChildren.erase(
-            std::remove_if(
-                oldChildren.begin(),
-                oldChildren.end(),
-                [nodeGuid](const Json& child)
-                {
-                    return child.value("nodeGuid", std::string {}) == nodeGuid;
-                }),
-            oldChildren.end());
-
-        // Re-resolve the parent: erasing may have invalidated references if the
-        // parent lives in the same children array.
-        newParent = FindNode(parentNodeGuid);
-        if (newParent == nullptr)
-        {
-            RestoreSnapshot(before);
-            return false;
-        }
-
-        size_t targetIndex = index;
-        if (oldParentGuid == parentNodeGuid && oldIndex < targetIndex)
-            --targetIndex;
-        auto& newChildren = (*newParent)["children"];
-        if (!newChildren.is_array())
-            newChildren = Json::array();
-        targetIndex = std::min(targetIndex, newChildren.size());
-        newChildren.insert(
-            newChildren.begin() + static_cast<std::ptrdiff_t>(targetIndex),
-            std::move(extracted));
-
-        SetSelection({ std::string(nodeGuid) });
-        return FinishChange(before, mergeStartedAt, true, "Move UI Element", std::string(nodeGuid));
+        auto movedGuid = extractedGuid.ToString();
+        SetSelection({movedGuid});
+        return FinishChange(before, mergeStartedAt, true, "Move UI Element", std::move(movedGuid));
     }
 
     bool UIDocumentDesignerModel::NudgeNode(
@@ -1399,55 +1485,25 @@ namespace NLS::Editor::UIDocumentTools
     {
         if (std::abs(deltaX) <= 0.0001f && std::abs(deltaY) <= 0.0001f)
             return false;
-        const auto* node = FindNode(nodeGuid);
-        if (node == nullptr || IsRootNode(nodeGuid))
+        auto* node = FindNode(nodeGuid);
+        const auto* parent = FindNode(GetNodeParentGuid(nodeGuid));
+        if (!node || !parent || IsRootNode(nodeGuid))
             return false;
-        const auto parentGuid = GetNodeParentGuid(nodeGuid);
-        const auto* parent = FindNode(parentGuid);
-        if (parent == nullptr)
+        const auto parentMode = parent->layout.mode;
+        if (parentMode != UI::UILayoutMode::Absolute && parentMode != UI::UILayoutMode::Overlay &&
+            parentMode != UI::UILayoutMode::Scroll)
             return false;
-        const auto parentMode = parent->value("layout", Json::object()).value("mode", std::string("Absolute"));
-        if (parentMode != "Absolute" && parentMode != "Overlay" && parentMode != "Scroll")
-            return false;
-
-        const auto layout = node->value("layout", Json::object());
-        const auto anchorMin = layout.value("anchorMin", Json::array({ 0.0f, 0.0f }));
-        const auto anchorMax = layout.value("anchorMax", Json::array({ 0.0f, 0.0f }));
-        const auto readComponent = [](const Json& array, const size_t index) -> float
-        {
-            return array.is_array() && array.size() > index && array[index].is_number()
-                ? array[index].get<float>()
-                : 0.0f;
-        };
-        const bool stretchedX = std::abs(
-            readComponent(anchorMax, 0u) - readComponent(anchorMin, 0u)) > 0.0001f;
-        const bool stretchedY = std::abs(
-            readComponent(anchorMax, 1u) - readComponent(anchorMin, 1u)) > 0.0001f;
-
-        auto offsetMin = layout.value("offsetMin", Json::array({ 0.0f, 0.0f }));
-        auto offsetMax = layout.value("offsetMax", Json::array({ 0.0f, 0.0f }));
-        const auto shifted = [](const Json& array, const float delta, const size_t index) -> Json
-        {
-            Json result = array.is_array() && array.size() >= 2u ? array : Json::array({ 0.0f, 0.0f });
-            result[index] = (result[index].is_number() ? result[index].get<float>() : 0.0f) + delta;
-            return result;
-        };
 
         const auto mergeStartedAt = std::chrono::steady_clock::now();
         const auto before = CaptureSnapshot();
-        offsetMin = shifted(offsetMin, deltaX, 0u);
-        offsetMin = shifted(offsetMin, deltaY, 1u);
-        if (stretchedX)
-            offsetMax = shifted(offsetMax, deltaX, 0u);
-        if (stretchedY)
-            offsetMax = shifted(offsetMax, deltaY, 1u);
-
-        auto* mutableNode = FindNode(nodeGuid);
-        if (mutableNode == nullptr)
-            return false;
-        (*mutableNode)["layout"]["offsetMin"] = std::move(offsetMin);
+        const Maths::Vector2 delta{deltaX, deltaY};
+        const auto& layout = node->layout;
+        const bool stretchedX = std::abs(layout.anchorMax.x - layout.anchorMin.x) > 0.0001f;
+        const bool stretchedY = std::abs(layout.anchorMax.y - layout.anchorMin.y) > 0.0001f;
+        WriteNodeProperty(*node, "layout.offsetMin", layout.offsetMin + delta);
         if (stretchedX || stretchedY)
-            (*mutableNode)["layout"]["offsetMax"] = std::move(offsetMax);
+            WriteNodeProperty(*node, "layout.offsetMax", layout.offsetMax +
+                Maths::Vector2{stretchedX ? deltaX : 0.0f, stretchedY ? deltaY : 0.0f});
         return FinishChange(
             before,
             mergeStartedAt,
@@ -1514,7 +1570,7 @@ namespace NLS::Editor::UIDocumentTools
         const auto* node = FindNode(nodeGuid);
         if (node == nullptr)
             return false;
-        const auto current = node->value("style", Json::object()).value("visible", true);
+        const auto current = node->style.visible;
         if (current == visible)
             return false;
         return SetNodeProperty(
@@ -1529,32 +1585,22 @@ namespace NLS::Editor::UIDocumentTools
 
     bool UIDocumentDesignerModel::SetNodeOffsets(
         const std::string_view nodeGuid,
-        const NLS::Engine::UI::UIVector2 offsetMin,
-        const NLS::Engine::UI::UIVector2 offsetMax,
+        const NLS::Maths::Vector2 offsetMin,
+        const NLS::Maths::Vector2 offsetMax,
         const bool recordUndo)
     {
         auto* node = FindNode(nodeGuid);
         if (node == nullptr)
             return false;
 
-        const auto sameVector = [](const Json& value, const float x, const float y)
-        {
-            return value.is_array() && value.size() >= 2u &&
-                value[0].is_number() && value[1].is_number() &&
-                std::abs(value[0].get<float>() - x) <= 0.0001f &&
-                std::abs(value[1].get<float>() - y) <= 0.0001f;
-        };
-        const auto layout = node->value("layout", Json::object());
-        if (sameVector(layout.value("offsetMin", Json::array()), offsetMin.x, offsetMin.y) &&
-            sameVector(layout.value("offsetMax", Json::array()), offsetMax.x, offsetMax.y))
-        {
+        if (node->layout.offsetMin == offsetMin &&
+            node->layout.offsetMax == offsetMax)
             return false;
-        }
 
         const auto mergeStartedAt = std::chrono::steady_clock::now();
         const auto before = CaptureSnapshot();
-        (*node)["layout"]["offsetMin"] = Json::array({ offsetMin.x, offsetMin.y });
-        (*node)["layout"]["offsetMax"] = Json::array({ offsetMax.x, offsetMax.y });
+        WriteNodeProperty(*node, "layout.offsetMin", offsetMin);
+        WriteNodeProperty(*node, "layout.offsetMax", offsetMax);
         return FinishChange(
             before,
             mergeStartedAt,
@@ -1567,35 +1613,26 @@ namespace NLS::Editor::UIDocumentTools
 
     bool UIDocumentDesignerModel::SetNodeSizeAndOffsets(
         const std::string_view nodeGuid,
-        const NLS::Engine::UI::UIVector2 size,
-        const NLS::Engine::UI::UIVector2 offsetMin,
-        const NLS::Engine::UI::UIVector2 offsetMax,
+        NLS::Maths::Vector2 size,
+        const NLS::Maths::Vector2 offsetMin,
+        const NLS::Maths::Vector2 offsetMax,
         const bool recordUndo)
     {
         auto* node = FindNode(nodeGuid);
         if (node == nullptr)
             return false;
 
-        const auto sameVector = [](const Json& value, const float x, const float y)
-        {
-            return value.is_array() && value.size() >= 2u &&
-                value[0].is_number() && value[1].is_number() &&
-                std::abs(value[0].get<float>() - x) <= 0.0001f &&
-                std::abs(value[1].get<float>() - y) <= 0.0001f;
-        };
-        const auto layout = node->value("layout", Json::object());
-        if (sameVector(layout.value("size", Json::array()), size.x, size.y) &&
-            sameVector(layout.value("offsetMin", Json::array()), offsetMin.x, offsetMin.y) &&
-            sameVector(layout.value("offsetMax", Json::array()), offsetMax.x, offsetMax.y))
-        {
+        size = {std::max(0.0f, size.x), std::max(0.0f, size.y)};
+        if (node->layout.size == size &&
+            node->layout.offsetMin == offsetMin &&
+            node->layout.offsetMax == offsetMax)
             return false;
-        }
 
         const auto mergeStartedAt = std::chrono::steady_clock::now();
         const auto before = CaptureSnapshot();
-        (*node)["layout"]["size"] = Json::array({ std::max(0.0f, size.x), std::max(0.0f, size.y) });
-        (*node)["layout"]["offsetMin"] = Json::array({ offsetMin.x, offsetMin.y });
-        (*node)["layout"]["offsetMax"] = Json::array({ offsetMax.x, offsetMax.y });
+        WriteNodeProperty(*node, "layout.size", size);
+        WriteNodeProperty(*node, "layout.offsetMin", offsetMin);
+        WriteNodeProperty(*node, "layout.offsetMax", offsetMax);
         return FinishChange(
             before,
             mergeStartedAt,
@@ -1606,41 +1643,33 @@ namespace NLS::Editor::UIDocumentTools
             true);
     }
 
-    std::string UIDocumentDesignerModel::SerializeNode(const std::string_view nodeGuid) const
+    std::string UIDocumentDesignerModel::SerializeNode(std::string_view nodeGuid) const
     {
         const auto* node = FindNode(nodeGuid);
-        return node == nullptr ? std::string {} : node->dump();
+        if (!node)
+            return {};
+        VisualTreeAsset subtree;
+        subtree.SetRoot(VisualTreeAsset::CloneTree(*node));
+        return VisualTreeAssetCodec::Encode(subtree);
     }
 
     bool UIDocumentDesignerModel::PasteNode(
-        const std::string_view parentNodeGuid,
-        const size_t index,
-        const std::string_view serializedNode)
+        std::string_view parentNodeGuid, size_t index, std::string_view serializedNode)
     {
         auto* parent = FindNode(parentNodeGuid);
-        if (parent == nullptr || serializedNode.empty())
+        if (!parent || serializedNode.empty())
             return false;
-
-        auto parsed = Json::parse(serializedNode.begin(), serializedNode.end(), nullptr, false);
-        if (parsed.is_discarded() || !parsed.is_object() ||
-            !parsed.contains("type") || !parsed["type"].is_string() ||
-            !IsSupportedElementType(parsed["type"].get<std::string>()))
-        {
+        auto subtree = VisualTreeAssetCodec::Decode(serializedNode);
+        if (!subtree || !subtree->GetRoot() || !IsSupportedElementType(subtree->GetRoot()->xmlType))
             return false;
-        }
-
-        AssignFreshIdentifiers(parsed);
-        const auto copyGuid = parsed.value("nodeGuid", std::string {});
-
+        auto child = VisualTreeAsset::CloneTree(*subtree->GetRoot());
+        AssignFreshIdentifiers(*child);
+        const auto copyGuid = child->nodeGuid.ToString();
         const auto mergeStartedAt = std::chrono::steady_clock::now();
         const auto before = CaptureSnapshot();
-        auto& children = (*parent)["children"];
-        if (!children.is_array())
-            children = Json::array();
-        const auto position = children.begin() + static_cast<std::ptrdiff_t>(
-            std::min(index, children.size()));
-        children.insert(position, std::move(parsed));
-        SetSelection({ copyGuid });
+        auto& children = parent->children;
+        children.insert(children.begin() + static_cast<ptrdiff_t>(std::min(index, children.size())), std::move(child));
+        SetSelection({copyGuid});
         return FinishChange(before, mergeStartedAt, true, "Paste UI Element", copyGuid);
     }
 
@@ -1665,7 +1694,7 @@ namespace NLS::Editor::UIDocumentTools
         edit->afterLocalDirty = before.localDirty;
 
         ActiveTransaction active { edit, std::nullopt };
-        NLS::Editor::Undo::UndoCommandInfo info;
+        NLS::Editor::UndoCommandInfo info;
         info.label = std::move(label);
         info.sourceModule = "UIDocumentDesigner";
         info.scopes = { edit->scope };
@@ -1673,7 +1702,7 @@ namespace NLS::Editor::UIDocumentTools
             info.affected = before.selection;
         info.mergeKey = std::move(mergeKey);
 
-        NLS::Editor::Undo::UndoEditDesc description;
+        NLS::Editor::UndoEditDesc description;
         description.info = info;
         description.edit = std::make_unique<UIDocumentContinuousEdit>(edit, std::move(info));
         auto begun = undo->BeginEditSession(std::move(description));
@@ -1688,7 +1717,7 @@ namespace NLS::Editor::UIDocumentTools
             return;
 
         if (m_activeTransaction->edit &&
-            m_state->document == m_activeTransaction->edit->beforeDocument)
+            VisualTreeAssetCodec::Encode(m_state->document) == m_activeTransaction->edit->beforeDocument)
         {
             // Even a no-op preview can have changed the selected node. Let the
             // session's cancel path restore the complete before snapshot.
@@ -1749,366 +1778,240 @@ namespace NLS::Editor::UIDocumentTools
     }
 
     bool UIDocumentDesignerModel::BuildRuntimeDocument(
-        NLS::Engine::UI::UIDocument& document,
-        std::vector<NLS::Engine::UI::UIDocumentDiagnostic>* diagnostics) const
+        UI::UIDocument& document, std::vector<UI::UIDocumentDiagnostic>* diagnostics) const
     {
-        auto parsed = NLS::Engine::UI::UIDocument::LoadFromJson(m_state->document.dump(), diagnostics);
-        if (!parsed.has_value())
+        auto copy = m_state->document.Clone();
+        auto preview = UI::UIDocument::LoadFromAsset(std::move(*copy), m_state->path, diagnostics);
+        if (!preview)
             return false;
-        document = std::move(*parsed);
+        document = std::move(*preview);
         return true;
     }
 
-    UIDocumentDesignerModel::Json UIDocumentDesignerModel::CreateNode(
-        const std::string_view type,
-        const std::string_view name)
+    std::unique_ptr<UIDocumentDesignerModel::Node> UIDocumentDesignerModel::CreateNode(
+        std::string_view type, std::string_view name)
     {
-        Json node {
-            { "nodeGuid", NLS::Guid::New().ToString() },
-            { "type", std::string(type) },
-            { "name", std::string(name) },
-            { "layout", {
-                { "mode", "Absolute" },
-                { "size", Json::array({ 160.0f, 32.0f }) }
-            } }
-        };
-        if (type == "Text" || type == "RichText" || type == "Button" || type == "TextField")
-            node["text"] = DefaultNodeName(type);
-        if (type == "Panel")
-            node["style"] = {{ "backgroundColor", Color(0.12f, 0.13f, 0.16f, 1.0f) }};
+        auto node = std::make_unique<Node>();
+        node->xmlType = type == "Panel" ? "VisualElement" : type == "Text" ? "Label" : type;
+        node->type = type == "VisualElement" ? UI::UIElementType::Panel
+            : type == "Label" ? UI::UIElementType::Text : UI::ElementTypeFromString(type);
+        node->name = name;
+        node->nodeGuid = Guid::New();
+        node->hasLayout = true;
+        node->layout.size = {160.0f, 32.0f};
+        node->authoredAttributes = {"name", "layout-mode", "layout-size", "node-guid"};
+        switch (node->type)
+        {
+        case UI::UIElementType::Text:
+        case UI::UIElementType::RichText:
+        case UI::UIElementType::Button:
+        case UI::UIElementType::TextField:
+            SetNodeTextValue(*node, DefaultNodeName(type));
+            MarkAttribute(*node, "text");
+            break;
+        case UI::UIElementType::Panel:
+            node->hasStyle = true;
+            node->style.backgroundColor = {0.12f, 0.13f, 0.16f, 1.0f};
+            MarkAttribute(*node, "style-background-color");
+            break;
+        default: break;
+        }
         return node;
     }
 
-    UIDocumentDesignerModel::Json UIDocumentDesignerModel::CreateEmptyDocument(
-        const std::string_view documentName)
+    VisualTreeAsset UIDocumentDesignerModel::CreateEmptyDocument(std::string_view name)
     {
-        auto root = CreateNode("Panel", documentName.empty() ? "Root" : documentName);
-        root["layout"] = {
-            { "mode", "Overlay" },
-            { "size", Json::array({ 1920.0f, 1080.0f }) }
-        };
-        root["style"] = {{ "backgroundColor", Color(0.0f, 0.0f, 0.0f, 0.0f) }};
-
-        return {
-            { "version", 1u },
-            { "documentId", NLS::Guid::New().ToString() },
-            { "root", std::move(root) }
-        };
+        auto root = CreateNode("Panel", name.empty() ? "Root" : name);
+        root->layout.mode = UI::UILayoutMode::Overlay;
+        root->layout.size = {1920.0f, 1080.0f};
+        root->style.backgroundColor = {0.0f, 0.0f, 0.0f, 0.0f};
+        VisualTreeAsset document;
+        document.SetDocumentId(Guid::New());
+        document.SetRoot(std::move(root));
+        return document;
     }
 
-    UIDocumentDesignerModel::Json* UIDocumentDesignerModel::FindNodeRecursive(
-        Json& node,
-        const std::string_view nodeGuid)
+    UIDocumentDesignerModel::Node* UIDocumentDesignerModel::FindNodeRecursive(Node& node, const Guid& guid)
     {
-        if (node.value("nodeGuid", std::string {}) == nodeGuid)
+        return const_cast<Node*>(FindNodeRecursive(std::as_const(node), guid));
+    }
+
+    const UIDocumentDesignerModel::Node* UIDocumentDesignerModel::FindNodeRecursive(const Node& node, const Guid& guid)
+    {
+        if (node.nodeGuid == guid)
             return &node;
-        const auto children = node.find("children");
-        if (children == node.end() || !children->is_array())
-            return nullptr;
-        for (auto& child : *children)
-        {
-            if (auto* found = FindNodeRecursive(child, nodeGuid))
+        for (const auto& child : node.children)
+            if (const auto* found = FindNodeRecursive(std::as_const(*child), guid))
                 return found;
-        }
         return nullptr;
     }
 
-    const UIDocumentDesignerModel::Json* UIDocumentDesignerModel::FindNodeRecursive(
-        const Json& node,
-        const std::string_view nodeGuid)
+    UIDocumentDesignerModel::Node* UIDocumentDesignerModel::FindParentRecursive(Node& node, const Guid& guid)
     {
-        if (node.value("nodeGuid", std::string {}) == nodeGuid)
-            return &node;
-        const auto children = node.find("children");
-        if (children == node.end() || !children->is_array())
-            return nullptr;
-        for (const auto& child : *children)
-        {
-            if (const auto* found = FindNodeRecursive(child, nodeGuid))
-                return found;
-        }
-        return nullptr;
+        return const_cast<Node*>(FindParentRecursive(std::as_const(node), guid));
     }
 
-    UIDocumentDesignerModel::Json* UIDocumentDesignerModel::FindParentRecursive(
-        Json& node,
-        const std::string_view childNodeGuid)
+    const UIDocumentDesignerModel::Node* UIDocumentDesignerModel::FindParentRecursive(const Node& node, const Guid& guid)
     {
-        const auto children = node.find("children");
-        if (children == node.end() || !children->is_array())
-            return nullptr;
-        for (auto& child : *children)
+        for (const auto& child : node.children)
         {
-            if (child.value("nodeGuid", std::string {}) == childNodeGuid)
+            if (child->nodeGuid == guid)
                 return &node;
-            if (auto* found = FindParentRecursive(child, childNodeGuid))
-                return found;
+            if (const auto* parent = FindParentRecursive(std::as_const(*child), guid))
+                return parent;
         }
         return nullptr;
     }
 
-    const UIDocumentDesignerModel::Json* UIDocumentDesignerModel::FindParentRecursive(
-        const Json& node,
-        const std::string_view childNodeGuid)
+    bool UIDocumentDesignerModel::TryGetNodeIndexInParent(const Node& parent, const Guid& guid, size_t& index)
     {
-        const auto children = node.find("children");
-        if (children == node.end() || !children->is_array())
-            return nullptr;
-        for (const auto& child : *children)
-        {
-            if (child.value("nodeGuid", std::string {}) == childNodeGuid)
-                return &node;
-            if (const auto* found = FindParentRecursive(child, childNodeGuid))
-                return found;
-        }
-        return nullptr;
-    }
-
-    bool UIDocumentDesignerModel::TryGetNodeIndexInParent(
-        const Json& parent,
-        const std::string_view childNodeGuid,
-        size_t& index)
-    {
-        const auto children = parent.find("children");
-        if (children == parent.end() || !children->is_array())
+        const auto found = std::find_if(parent.children.begin(), parent.children.end(),
+            [&guid](const auto& child) { return child->nodeGuid == guid; });
+        if (found == parent.children.end())
             return false;
-        for (size_t candidate = 0u; candidate < children->size(); ++candidate)
-        {
-            if ((*children)[candidate].value("nodeGuid", std::string {}) == childNodeGuid)
-            {
-                index = candidate;
-                return true;
-            }
-        }
-        return false;
+        index = static_cast<size_t>(found - parent.children.begin());
+        return true;
     }
 
-    void UIDocumentDesignerModel::AssignFreshIdentifiers(Json& node)
+    void UIDocumentDesignerModel::AssignFreshIdentifiers(Node& node)
     {
-        node["nodeGuid"] = NLS::Guid::New().ToString();
-        const auto children = node.find("children");
-        if (children == node.end() || !children->is_array())
-            return;
-        for (auto& child : *children)
-            AssignFreshIdentifiers(child);
+        node.nodeGuid = Guid::New();
+        MarkAttribute(node, "node-guid");
+        for (auto& child : node.children)
+            AssignFreshIdentifiers(*child);
     }
 
-    bool UIDocumentDesignerModel::EnsureStableIdentifiers(Json& document)
+    bool UIDocumentDesignerModel::EnsureStableIdentifiers(VisualTreeAsset& document)
     {
         bool changed = false;
-        if (!document.contains("version"))
+        if (!document.GetDocumentId().IsValid())
         {
-            document["version"] = 1u;
+            document.SetDocumentId(Guid::New());
             changed = true;
         }
-        if (!document.contains("documentId") || !document["documentId"].is_string() ||
-            !NLS::Guid::TryParse(document.value("documentId", std::string {})).has_value())
+        std::unordered_set<Guid> used;
+        const auto ensure = [&](auto&& self, Node& node) -> void
         {
-            document["documentId"] = NLS::Guid::New().ToString();
-            changed = true;
-        }
-        if (!document.contains("root") || !document["root"].is_object())
-        {
-            document["root"] = CreateNode("Panel", "Root");
-            changed = true;
-        }
-
-        const auto ensureNode = [&changed](auto&& self, Json& node) -> void
-        {
-            if (!node.contains("nodeGuid") || !node["nodeGuid"].is_string() ||
-                !NLS::Guid::TryParse(node.value("nodeGuid", std::string {})).has_value())
+            if (!node.nodeGuid.IsValid() || !used.insert(node.nodeGuid).second || !HasAttribute(node, "node-guid"))
             {
-                node["nodeGuid"] = NLS::Guid::New().ToString();
+                node.nodeGuid = Guid::New();
+                used.insert(node.nodeGuid);
+                MarkAttribute(node, "node-guid");
                 changed = true;
             }
-            if (!node.contains("type") || !node["type"].is_string())
-            {
-                node["type"] = "Panel";
-                changed = true;
-            }
-            if (node.contains("children") && node["children"].is_array())
-            {
-                for (auto& child : node["children"])
-                    self(self, child);
-            }
+            for (auto& child : node.children)
+                self(self, *child);
         };
-        ensureNode(ensureNode, document["root"]);
+        if (auto* root = document.GetRoot())
+            ensure(ensure, *root);
         return changed;
     }
 
-    bool UIDocumentDesignerModel::IsSupportedElementType(const std::string_view type)
+    bool UIDocumentDesignerModel::IsSupportedElementType(std::string_view type)
     {
-        return type == "Panel" || type == "Image" || type == "NineSlice" || type == "Text" ||
-            type == "RichText" || type == "Button" || type == "Toggle" || type == "Radio" ||
-            type == "Slider" || type == "ProgressBar" || type == "TextField" ||
-            type == "Dropdown" || type == "ScrollView" || type == "Scrollbar" || type == "ListView";
+        return type == "VisualElement" || type == "Label" ||
+            UI::ElementTypeFromString(type) != UI::UIElementType::Unknown || UI::NxmlTypeRegistry::Find(type) != nullptr;
     }
 
-    bool UIDocumentDesignerModel::IsSupportedLayoutMode(const std::string_view mode)
+    bool UIDocumentDesignerModel::IsSupportedLayoutMode(std::string_view mode)
     {
-        return mode == "Absolute" || mode == "Stack" || mode == "Flex" || mode == "Grid" ||
-            mode == "Overlay" || mode == "Scroll";
+        return FindKeyword(kModes, mode) != kModes.end();
     }
 
-    bool UIDocumentDesignerModel::NormalizePropertyValue(
-        const std::string_view path,
-        const Json& value,
-        Json& normalized,
-        std::string* reason)
+    bool UIDocumentDesignerModel::WriteNodeProperty(Node& node, std::string_view path, const PropertyValue& value)
     {
-        const auto* spec = FindPropertySpec(path);
-        if (spec == nullptr)
+        if (const auto* field = ControlAttribute(node, path))
         {
-            if (reason != nullptr)
-                *reason = "unsupported UI property: " + std::string(path);
-            return false;
-        }
-
-        const auto fail = [reason, path](const char* expected)
-        {
-            if (reason != nullptr)
-                *reason = std::string(expected) + " expected for property " + std::string(path);
-            return false;
-        };
-
-        switch (spec->kind)
-        {
-        case PropertyKind::String:
-            if (!value.is_string())
-                return fail("string");
-            normalized = value;
-            return true;
-        case PropertyKind::Bool:
-            if (!value.is_boolean())
-                return fail("boolean");
-            normalized = value;
-            return true;
-        case PropertyKind::Vector2:
-            return ReadVector2Value(value, normalized) || fail("number pair");
-        case PropertyKind::NonNegativeFloat:
-            if (!value.is_number())
-                return fail("number");
-            normalized = std::max(0.0f, value.get<float>());
-            return true;
-        case PropertyKind::UnitFloat:
-            if (!value.is_number())
-                return fail("number");
-            normalized = std::clamp(value.get<float>(), 0.0f, 1.0f);
-            return true;
-        case PropertyKind::UInt:
-            if (!value.is_number_unsigned() && !value.is_number_integer())
-                return fail("unsigned integer");
-            normalized = static_cast<uint32_t>(std::max<int64_t>(0, value.get<int64_t>()));
-            return true;
-        case PropertyKind::UInt64:
-            if (!value.is_number_unsigned() && !value.is_number_integer())
-                return fail("unsigned integer");
-            normalized = value.is_number_unsigned()
-                ? value.get<uint64_t>()
-                : static_cast<uint64_t>(std::max<int64_t>(0, value.get<int64_t>()));
-            return true;
-        case PropertyKind::PositiveUInt:
-            if (!value.is_number_unsigned() && !value.is_number_integer())
-                return fail("unsigned integer");
-            normalized = std::max<uint32_t>(
-                1u,
-                static_cast<uint32_t>(std::max<int64_t>(0, value.get<int64_t>())));
-            // The runtime stores fontPixelSize as uint16_t.
-            if (path == "fontPixelSize")
-                normalized = std::min<uint32_t>(65535u, normalized.get<uint32_t>());
-            return true;
-        case PropertyKind::Color:
-            return ReadColorValue(value, normalized) || fail("color array");
-        case PropertyKind::LayoutMode:
-            if (!value.is_string() || !IsSupportedLayoutMode(value.get<std::string>()))
-                return fail("layout mode");
-            normalized = value;
-            return true;
-        case PropertyKind::Direction:
-            if (!value.is_string())
-                return fail("string");
-            if (value.get<std::string>() != "Horizontal" && value.get<std::string>() != "Vertical")
-                return fail("direction");
-            normalized = value;
-            return true;
-        case PropertyKind::Align:
-            if (!value.is_string())
-                return fail("string");
-            if (value.get<std::string>() != "Start" && value.get<std::string>() != "Center" &&
-                value.get<std::string>() != "End" && value.get<std::string>() != "Stretch")
-            {
-                return fail("alignment");
-            }
-            normalized = value;
-            return true;
-        }
-        return false;
-    }
-
-    bool UIDocumentDesignerModel::WriteNodeProperty(
-        Json& node,
-        const std::string_view path,
-        const Json& value)
-    {
-        if (path.empty())
-            return false;
-
-        Json* current = &node;
-        size_t start = 0u;
-        while (start <= path.size())
-        {
-            const auto separator = path.find('.', start);
-            const auto segment = path.substr(
-                start,
-                separator == std::string_view::npos
-                    ? std::string_view::npos
-                    : separator - start);
-            if (segment.empty())
+            const auto* text = std::get_if<std::string>(&value);
+            meta::Variant parsed;
+            if (!text || !UI::NxmlTypeRegistry::ParseAttributeValue(field->field.GetType(), *text, parsed))
                 return false;
 
-            if (separator == std::string_view::npos)
+            const auto& name = field->name;
+            if (name == "value")
             {
-                (*current)[std::string(segment)] = value;
-                return true;
+                double number{};
+                const auto end = text->data() + text->size();
+                const auto result = std::from_chars(text->data(), end, number);
+                if (result.ec != std::errc() || result.ptr != end || !std::isfinite(number))
+                    return false;
+                node.value = number;
             }
-
-            auto& child = (*current)[std::string(segment)];
-            if (!child.is_object())
-                child = Json::object();
-            current = &child;
-            start = separator + 1u;
+            else if (name == "selected")
+            {
+                int32_t index{};
+                const auto end = text->data() + text->size();
+                const auto result = std::from_chars(text->data(), end, index);
+                if (result.ec != std::errc() || result.ptr != end)
+                    return false;
+                node.selected = index;
+            }
+            else
+            {
+                const auto match = [&name](const auto& attribute)
+                { return attribute.name == name; };
+                const auto it = std::find_if(node.attributes.begin(), node.attributes.end(), match);
+                if (it == node.attributes.end())
+                    node.attributes.push_back({name, *text});
+                else
+                    it->value = *text;
+            }
+            MarkAttribute(node, name);
+            return true;
         }
-        return false;
+        const auto* spec = FindPropertySpec(path);
+        if (!spec)
+            return false;
+        spec->write(node, value);
+        MarkAttribute(node, spec->attribute);
+        if (path.starts_with("layout.")) node.hasLayout = true;
+        if (path.starts_with("style.")) node.hasStyle = true;
+        if (path.starts_with("nineSlice.")) node.hasNineSlice = true;
+        if (path == "style.interactive") node.style.interactiveSpecified = true;
+        if (path == "style.color") node.style.colorSpecified = true;
+        if (path == "style.enabled" || path == "style.visible")
+            std::erase_if(node.attributes, [path](const auto& attribute) { return path.substr(6) == attribute.name; });
+        if (!node.templateSource.empty() && path != "name" && !path.starts_with("texture.") &&
+            !path.starts_with("font.") && !path.starts_with("nineSlice."))
+        {
+            const auto key = CanonicalAttribute(spec->attribute);
+            auto& overrides = node.templateOverrides;
+            const auto found = std::find_if(overrides.begin(), overrides.end(), [&](const auto& attribute)
+            {
+                return CanonicalAttribute(attribute.name) == key;
+            });
+            UI::NxmlAttribute entry{std::string(spec->attribute), ToOverrideValue(spec->read(node))};
+            if (found == overrides.end())
+                overrides.push_back(std::move(entry));
+            else
+                *found = std::move(entry);
+        }
+        return true;
     }
 
-    const UIDocumentDesignerModel::Json* UIDocumentDesignerModel::ReadNodeProperty(
-        const Json& node,
-        const std::string_view path)
+    std::optional<UIDocumentDesignerModel::PropertyValue> UIDocumentDesignerModel::ReadNodeProperty(
+        const Node& node, std::string_view path)
     {
-        if (path.empty())
-            return nullptr;
-
-        const Json* current = &node;
-        size_t start = 0u;
-        while (start <= path.size())
+        if (const auto* field = ControlAttribute(node, path))
         {
-            const auto separator = path.find('.', start);
-            const auto segment = path.substr(
-                start,
-                separator == std::string_view::npos
-                    ? std::string_view::npos
-                    : separator - start);
-            if (segment.empty() || !current->is_object())
-                return nullptr;
-            const auto member = current->find(std::string(segment));
-            if (member == current->end())
-                return nullptr;
-            if (separator == std::string_view::npos)
-                return &*member;
-            current = &*member;
-            start = separator + 1u;
+            if (field->name == "value" && node.value)
+            {
+                char buffer[64];
+                const auto result = std::to_chars(buffer, buffer + sizeof(buffer), *node.value);
+                return std::string(buffer, result.ptr);
+            }
+            if (field->name == "selected" && node.selected)
+                return std::to_string(*node.selected);
+            for (const auto& entry : node.attributes)
+                if (entry.name == field->name)
+                    if (const auto* text = std::get_if<std::string>(&entry.value))
+                        return *text;
+            return std::nullopt;
         }
-        return nullptr;
+        const auto* spec = FindPropertySpec(path);
+        if (!spec || !HasAttribute(node, spec->attribute))
+            return std::nullopt;
+        return spec->read(node);
     }
 
     std::string UIDocumentDesignerModel::DefaultPropertyLabel(const std::string_view path)
@@ -2133,8 +2036,9 @@ namespace NLS::Editor::UIDocumentTools
         std::error_code error;
         if (!path.parent_path().empty())
         {
-            std::filesystem::create_directories(path.parent_path(), error);
-            if (error)
+std::string directoryDiagnostics;
+    if (!path.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(path.parent_path().string(), &directoryDiagnostics))
+
                 return false;
         }
 
@@ -2148,16 +2052,19 @@ namespace NLS::Editor::UIDocumentTools
                 return false;
         }
 
-        std::filesystem::rename(temporaryPath, path, error);
-        if (!error)
-            return true;
-        std::filesystem::remove(path, error);
-        error.clear();
-        std::filesystem::rename(temporaryPath, path, error);
-        if (!error)
-            return true;
-        std::filesystem::remove(temporaryPath, error);
-        return false;
+        // Two atomic attempts: rename, and if that fails clear the target and try once more.
+        std::string renameDiagnostics;
+        if (!NLS::Core::GetFileSystem().AtomicMove(temporaryPath, path.string(), &renameDiagnostics))
+        {
+            (void)NLS::Core::GetFileSystem().Delete(path.string(), /*recurse=*/false);
+            if (!NLS::Core::GetFileSystem().AtomicMove(temporaryPath, path.string(),
+                    &renameDiagnostics))
+            {
+                (void)NLS::Core::GetFileSystem().Delete(temporaryPath, /*recurse=*/false);
+                return false;
+            }
+        }
+        return true;
     }
 
     void UIDocumentDesignerModel::SyncPrimarySelection(Detail::UIDocumentDesignerState& state)
@@ -2170,7 +2077,7 @@ namespace NLS::Editor::UIDocumentTools
     UIDocumentDesignerModel::DocumentSnapshot UIDocumentDesignerModel::CaptureSnapshot() const
     {
         return {
-            m_state->document,
+            VisualTreeAssetCodec::Encode(m_state->document),
             m_state->selectedNodeGuids,
             m_state->localDirty,
             m_state->documentRevision
@@ -2235,7 +2142,7 @@ namespace NLS::Editor::UIDocumentTools
         if (!scope.IsValid() || undo == nullptr || before.document == after.document)
             return false;
 
-        NLS::Editor::Undo::UndoCommandInfo info;
+        NLS::Editor::UndoCommandInfo info;
         info.label = std::move(label);
         info.sourceModule = "UIDocumentDesigner";
         info.scopes = { scope };
@@ -2243,7 +2150,7 @@ namespace NLS::Editor::UIDocumentTools
             info.affected = { std::move(affected) };
         info.mergeKey = std::move(mergeKey);
         info.allowMerge = allowMerge;
-        info.estimatedBytes = before.document.dump().size() + after.document.dump().size();
+        info.estimatedBytes = before.document.size() + after.document.size();
 
         auto edit = std::make_shared<EditState>();
         edit->target = m_state;
@@ -2260,7 +2167,7 @@ namespace NLS::Editor::UIDocumentTools
         // durable after snapshot under the global Undo mutation context.
         RestoreSnapshot(before);
         auto commandInfo = info;
-        NLS::Editor::Undo::UndoEditDesc description;
+        NLS::Editor::UndoEditDesc description;
         description.info = std::move(info);
         description.edit = std::make_unique<UIDocumentContinuousEdit>(std::move(edit), std::move(commandInfo));
         description.mergeStartedAt = mergeStartedAt;

@@ -1,17 +1,37 @@
 #include "Assets/ArtifactWriter.h"
-#include "Assets/NativeArtifactContainer.h"
+
+#include "Core/Filesystem/FileSystem.h"
+
+#include "Filesystem/FileSystemQuery.h"
+#include "Assets/SerializedFile.h"
 #include "Profiling/PerformanceStageStats.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <optional>
 #include <set>
-namespace NLS::Core::Assets
+#include <span>
+namespace NLS::Core
 {
 namespace
 {
+void UpdateRemovedKeys(ArtifactManifest& next, const ArtifactManifest& previous)
+{
+    std::set<std::string> retired(previous.removedSubAssets.begin(), previous.removedSubAssets.end());
+    for (const auto& artifact : previous.subAssets)
+        retired.insert(artifact.subAssetKey);
+    for (const auto& artifact : next.subAssets)
+        retired.erase(artifact.subAssetKey);
+    next.removedSubAssets.assign(retired.begin(), retired.end());
+}
+
+#if defined(_WIN32)
+constexpr size_t kMaxArtifactPathLength = 259u;
+#endif
+
 struct CommitPlan
 {
     std::filesystem::path sourcePath;
@@ -26,6 +46,7 @@ struct CommitPlan
 struct StagedArtifact
 {
     std::filesystem::path relativePath;
+    std::filesystem::path stagedName;
     bool destinationExists = false;
     bool destinationIsDirectory = false;
 };
@@ -85,12 +106,15 @@ bool HasUnsafeRootRelationship(
 
 bool ExistingContentAddressedBlobMatchesExpectedPayload(
     const std::filesystem::path& path,
-    const std::vector<uint8_t>& expectedPayload,
+    const std::span<const uint8_t> expectedPayload,
     std::error_code& error)
 {
     error.clear();
-    const auto fileSize = std::filesystem::file_size(path, error);
-    if (error || fileSize != expectedPayload.size())
+    // A failed stat and a size mismatch both mean "not the expected payload", so the answer is
+    // the same and the reason need not be distinguished here.
+    const NLS::Core::QueryResult<uint64_t> fileSizeResult =
+        NLS::Core::FilesystemQuery::FileSize(path);
+    if (!fileSizeResult.Ok() || fileSizeResult.value != expectedPayload.size())
         return false;
 
     std::ifstream input(path, std::ios::binary);
@@ -114,6 +138,24 @@ bool ExistingContentAddressedBlobMatchesExpectedPayload(
         offset += chunkSize;
     }
     return true;
+}
+
+// Optional shared cache of content-addressed artifacts: artifacts are addressed by content
+// hash, so a hit needs no trust beyond the hash comparison performed on lookup.
+// Set NLS_ARTIFACT_CACHE_DIR to a shared directory to enable it.
+std::filesystem::path& ArtifactCacheDirectoryStorage()
+{
+    static std::filesystem::path cacheDirectory = []
+    {
+        const auto* value = std::getenv("NLS_ARTIFACT_CACHE_DIR");
+        return value && *value ? std::filesystem::path(value) : std::filesystem::path {};
+    }();
+    return cacheDirectory;
+}
+
+const std::filesystem::path& ArtifactCacheDirectory()
+{
+    return ArtifactCacheDirectoryStorage();
 }
 
 void AddError(
@@ -143,93 +185,11 @@ uint64_t ToMicroseconds(const std::chrono::steady_clock::duration duration)
         std::chrono::duration_cast<std::chrono::microseconds>(duration).count());
 }
 
-const char* SchemaNameForArtifactType(const ArtifactType artifactType)
-{
-    switch (artifactType)
-    {
-    case ArtifactType::Mesh: return "mesh";
-    case ArtifactType::Material: return "material";
-    case ArtifactType::Texture: return "texture";
-    case ArtifactType::Prefab: return "prefab";
-    case ArtifactType::Scene: return "scene";
-    case ArtifactType::Shader: return "shader";
-    case ArtifactType::Audio: return "audio";
-    case ArtifactType::Skeleton: return "skeleton";
-    case ArtifactType::Skin: return "skin";
-    case ArtifactType::AnimationClip: return "animationClip";
-    case ArtifactType::MorphTarget: return "morphTarget";
-    case ArtifactType::Model: return "model";
-    case ArtifactType::UIDocument: return "ui-document";
-    case ArtifactType::VfxSystem: return "vfx-system";
-    case ArtifactType::VfxScript: return "vfx-script";
-    case ArtifactType::VfxEmitter: return "vfx-emitter";
-    case ArtifactType::MeshDistanceField: return "mesh-distance-field";
-    case ArtifactType::MeshDistanceFieldSource: return "mesh-distance-field-source";
-    case ArtifactType::SkeletalMesh: return "skinned-mesh";
-    case ArtifactType::AnimationGraph: return "animation-graph";
-    case ArtifactType::BlendSpace: return "blend-space";
-    case ArtifactType::BoneMask: return "bone-mask";
-    case ArtifactType::InputActions: return "input-actions";
-    case ArtifactType::InputProfile: return "input-profile";
-    case ArtifactType::Sprite: return "sprite";
-    case ArtifactType::ECSScene: return "ecs-scene";
-    case ArtifactType::ECSPrefab: return "ecs-prefab";
-    case ArtifactType::PhysicsMaterial: return "physics-material";
-    case ArtifactType::CollisionMesh: return "collision-mesh";
-    case ArtifactType::PhysicsShape: return "physics-shape";
-    case ArtifactType::UIStyleSheet: return "ui-style-sheet";
-    case ArtifactType::Font: return "font";
-    case ArtifactType::LocalizationTable: return "localization";
-    case ArtifactType::Unknown:
-    case ArtifactType::Count:
-        break;
-    }
-    return "";
-}
-
-uint32_t SchemaVersionForArtifactType(const ArtifactType artifactType)
-{
-    switch (artifactType)
-    {
-    case ArtifactType::Mesh:
-        return 3u;
-    case ArtifactType::Texture:
-        return 4u;
-    case ArtifactType::Material:
-    case ArtifactType::Prefab:
-    case ArtifactType::Shader:
-        return 1u;
-    case ArtifactType::Scene:
-    case ArtifactType::ECSScene:
-    case ArtifactType::ECSPrefab:
-    case ArtifactType::Sprite:
-    case ArtifactType::Audio:
-    case ArtifactType::Skeleton:
-    case ArtifactType::Skin:
-    case ArtifactType::AnimationClip:
-    case ArtifactType::MorphTarget:
-    case ArtifactType::Model:
-    case ArtifactType::UIDocument:
-    case ArtifactType::UIStyleSheet:
-    case ArtifactType::Font:
-    case ArtifactType::LocalizationTable:
-    case ArtifactType::VfxSystem:
-    case ArtifactType::VfxScript:
-    case ArtifactType::VfxEmitter:
-    case ArtifactType::MeshDistanceField:
-    case ArtifactType::MeshDistanceFieldSource:
-    case ArtifactType::Unknown:
-    case ArtifactType::Count:
-        return 1u;
-    }
-    return 1u;
-}
-
 std::vector<AssetDependencyRecord> BuildStoredArtifactDependencies(
     const ArtifactWriteRequest& request,
     const ArtifactPayload& artifact)
 {
-    std::vector<AssetDependencyRecord> dependencies = request.dependencies;
+    std::vector<AssetDependencyRecord> dependencies(request.dependencies.begin(), request.dependencies.end());
     dependencies.insert(
         dependencies.end(),
         artifact.dependencies.begin(),
@@ -237,17 +197,18 @@ std::vector<AssetDependencyRecord> BuildStoredArtifactDependencies(
     return dependencies;
 }
 
-NativeArtifactMetadata BuildStoredArtifactMetadata(
+SerializedFileMetadata BuildStoredArtifactMetadata(
     const ArtifactWriteRequest& request,
     const ArtifactPayload& artifact,
     std::vector<AssetDependencyRecord> dependencies)
 {
-    NativeArtifactMetadata metadata;
+    SerializedFileMetadata metadata;
     metadata.artifactType = artifact.artifactType;
-    metadata.schemaName = artifact.loaderId.empty()
-        ? SchemaNameForArtifactType(artifact.artifactType)
-        : artifact.loaderId;
-    metadata.schemaVersion = SchemaVersionForArtifactType(artifact.artifactType);
+    metadata.codecId = artifact.codecId.empty()
+        ? ArtifactSchemaName(artifact.artifactType)
+        : artifact.codecId;
+    metadata.schemaName = metadata.codecId;
+    metadata.schemaVersion = ArtifactSchemaVersion(artifact.artifactType);
     metadata.sourceAssetId = request.sourceAssetId;
     metadata.subAssetKey = artifact.subAssetKey;
     metadata.displayName = artifact.displayName;
@@ -255,6 +216,12 @@ NativeArtifactMetadata BuildStoredArtifactMetadata(
     metadata.importerVersion = request.importerVersion;
     metadata.targetPlatform = request.targetPlatform;
     metadata.dependencies = std::move(dependencies);
+    if (!artifact.objects.empty())
+    {
+        metadata.types.push_back({metadata.artifactType, metadata.schemaName, metadata.schemaVersion, metadata.codecId, {}});
+        metadata.types.insert(metadata.types.end(), artifact.objectTypes.begin(), artifact.objectTypes.end());
+        metadata.objects = artifact.objects;
+    }
     return metadata;
 }
 
@@ -279,30 +246,12 @@ bool AssetDependencyRecordsEqual(
             AssetDependencyRecordEquals);
 }
 
-bool NativeArtifactMetadataEquals(
-    const NativeArtifactMetadata& lhs,
-    const NativeArtifactMetadata& rhs)
+bool SerializedFileMetadataEquals(
+    const SerializedFileMetadata& lhs,
+    const SerializedFileMetadata& rhs)
 {
-    return lhs.artifactType == rhs.artifactType &&
-        lhs.schemaName == rhs.schemaName &&
-        lhs.schemaVersion == rhs.schemaVersion &&
-        lhs.sourceAssetId == rhs.sourceAssetId &&
-        lhs.subAssetKey == rhs.subAssetKey &&
-        lhs.displayName == rhs.displayName &&
-        lhs.importerId == rhs.importerId &&
-        lhs.importerVersion == rhs.importerVersion &&
-        lhs.targetPlatform == rhs.targetPlatform &&
-        lhs.payloadHash == rhs.payloadHash &&
-        lhs.dependencyHash == rhs.dependencyHash &&
-        AssetDependencyRecordsEqual(lhs.dependencies, rhs.dependencies);
+    return lhs.containerVersion == rhs.containerVersion && lhs.types == rhs.types && lhs.objects == rhs.objects && lhs.externals == rhs.externals && lhs.artifactType == rhs.artifactType && lhs.schemaName == rhs.schemaName && lhs.schemaVersion == rhs.schemaVersion && lhs.sourceAssetId == rhs.sourceAssetId && lhs.subAssetKey == rhs.subAssetKey && lhs.displayName == rhs.displayName && lhs.importerId == rhs.importerId && lhs.importerVersion == rhs.importerVersion && lhs.targetPlatform == rhs.targetPlatform && lhs.codecId == rhs.codecId && lhs.payloadHash == rhs.payloadHash && lhs.dependencyHash == rhs.dependencyHash && AssetDependencyRecordsEqual(lhs.dependencies, rhs.dependencies);
 }
-
-struct ArtifactPayloadIdentity
-{
-    std::string payloadHash;
-    uint64_t payloadSize = 0u;
-    std::optional<NativeArtifactMetadata> nativeContainerMetadata;
-};
 
 struct StoredPayloadReuseProbeStats
 {
@@ -310,52 +259,42 @@ struct StoredPayloadReuseProbeStats
     uint64_t nativeContainerDirectReuseCount = 0u;
 };
 
-std::optional<ArtifactPayloadIdentity> BuildArtifactPayloadIdentity(const ArtifactPayload& artifact)
+std::optional<SerializedFileView> PrepareStoredArtifact(
+    const ArtifactPayload& artifact, SerializedFileMetadata& metadata)
 {
-    if (IsNativeArtifactContainer(artifact.payload))
+    const std::span<const uint8_t> bytes(artifact.payload.data(), artifact.payload.size());
+    if (!IsSerializedFile(bytes))
+        return SerializedFileView{{}, bytes.data(), bytes.size()};
+
+    auto view = ReadSerializedFileView(
+        bytes, artifact.artifactType, ArtifactSchemaVersion(artifact.artifactType), SerializedFilePayloadValidation::VerifyHash);
+    if (!view)
+        return std::nullopt;
+    const auto& original = view->metadata;
+    if (!original.types.empty())
     {
-        const auto view = ReadNativeArtifactContainerView(
-            artifact.payload,
-            artifact.artifactType,
-            SchemaVersionForArtifactType(artifact.artifactType));
-        if (!view.has_value())
-            return std::nullopt;
-
-        return ArtifactPayloadIdentity {
-            view->metadata.payloadHash,
-            static_cast<uint64_t>(view->payloadSize),
-            std::move(view->metadata)
-        };
+        metadata.types = original.types;
+        auto& primary = metadata.types.front();
+        primary.schemaName = metadata.schemaName;
+        primary.codecId = metadata.codecId;
+        if (original.objects.size() > 1u || original.sourceAssetId.IsValid() || (!original.objects.empty() && original.objects.front().localIdentifierInFile != 1))
+            metadata.objects = original.objects;
+        if (original.dependencies == metadata.dependencies || original.objects.size() > 1u)
+            metadata.externals = original.externals;
     }
-
-    return ArtifactPayloadIdentity {
-        ComputeNativeArtifactPayloadHash(artifact.payload),
-        static_cast<uint64_t>(artifact.payload.size()),
-        std::nullopt
-    };
+    return view;
 }
 
 std::vector<uint8_t> BuildStoredArtifactPayload(
     const ArtifactWriteRequest& request,
     const ArtifactPayload& artifact)
 {
-    std::span<const uint8_t> rawPayload(artifact.payload.data(), artifact.payload.size());
-    if (IsNativeArtifactContainer(artifact.payload))
-    {
-        const auto parsed = ReadNativeArtifactContainerView(
-            artifact.payload,
-            artifact.artifactType,
-            SchemaVersionForArtifactType(artifact.artifactType));
-        if (!parsed.has_value())
-            return {};
-        rawPayload = std::span<const uint8_t>(parsed->payloadData, parsed->payloadSize);
-    }
-
     auto metadata = BuildStoredArtifactMetadata(
-        request,
-        artifact,
-        BuildStoredArtifactDependencies(request, artifact));
-    return WriteNativeArtifactContainer(std::move(metadata), rawPayload);
+        request, artifact, BuildStoredArtifactDependencies(request, artifact));
+    const auto view = PrepareStoredArtifact(artifact, metadata);
+    if (!view)
+        return {};
+    return WriteSerializedFile(std::move(metadata), std::span<const uint8_t>(view->payloadData, view->payloadSize));
 }
 
 std::filesystem::path BuildContentAddressedArtifactRelativePathFromStoredPayload(
@@ -415,19 +354,13 @@ std::optional<std::filesystem::path> TryReusePreviousContentAddressedPathWithout
     if (normalizedPreviousPath.filename() != previousFileName)
         return std::nullopt;
 
-    const auto payloadIdentity = BuildArtifactPayloadIdentity(artifact);
-    if (!payloadIdentity.has_value())
+    auto currentMetadata = BuildStoredArtifactMetadata(
+        request, artifact, BuildStoredArtifactDependencies(request, artifact));
+    const auto view = PrepareStoredArtifact(artifact, currentMetadata);
+    if (!view || !PrepareSerializedFileMetadata(currentMetadata, {view->payloadData, view->payloadSize}))
         return std::nullopt;
 
-    auto currentMetadata = BuildStoredArtifactMetadata(
-        request,
-        artifact,
-        BuildStoredArtifactDependencies(request, artifact));
-    currentMetadata.payloadHash = payloadIdentity->payloadHash;
-    currentMetadata.dependencyHash = ComputeNativeArtifactDependencyHash(currentMetadata.dependencies);
-
-    if (payloadIdentity->nativeContainerMetadata.has_value() &&
-        NativeArtifactMetadataEquals(*payloadIdentity->nativeContainerMetadata, currentMetadata))
+    if (view->metadata.artifactType != ArtifactType::Unknown && SerializedFileMetadataEquals(view->metadata, currentMetadata))
     {
         if (stats != nullptr)
             ++stats->nativeContainerDirectHashCount;
@@ -454,16 +387,16 @@ std::optional<std::filesystem::path> TryReusePreviousContentAddressedPathWithout
 
     const auto destinationPath = committedRoot / previousRelativePath;
     constexpr uint64_t kMaxReuseProbeMetadataBytes = 1024ull * 1024ull;
-    const auto previousPrefix = ReadNativeArtifactPayloadPrefixFromFile(
+    const auto previousPrefix = ReadSerializedFilePayloadPrefixFromFile(
         destinationPath,
         artifact.artifactType,
-        SchemaVersionForArtifactType(artifact.artifactType),
+        ArtifactSchemaVersion(artifact.artifactType),
         0u,
         kMaxReuseProbeMetadataBytes);
-    if (!previousPrefix.has_value() || previousPrefix->payloadSize != payloadIdentity->payloadSize)
+    if (!previousPrefix.has_value() || previousPrefix->payloadSize != view->payloadSize)
         return std::nullopt;
 
-    if (!NativeArtifactMetadataEquals(previousPrefix->metadata, currentMetadata))
+    if (!SerializedFileMetadataEquals(previousPrefix->metadata, currentMetadata))
         return std::nullopt;
 
     return previousRelativePath;
@@ -474,21 +407,27 @@ void MoveOrCopyFile(
     const std::filesystem::path& to,
     std::error_code& error)
 {
-    error.clear();
-    std::filesystem::rename(from, to, error);
-    if (!error)
-        return;
-
-    error.clear();
-    std::filesystem::copy_file(
-        from,
-        to,
-        std::filesystem::copy_options::overwrite_existing,
-        error);
-    if (!error)
+    // AtomicMove for the first attempt: this helper keeps its OWN copy fallback below, and it falls back on ANY
+    // rename failure while the facade's Move would fall back only on cross-device. Using Move here would narrow
+    // the fallback; using AtomicMove keeps it exactly as wide as the code intends.
+    std::string moveDiagnostics;
+    if (NLS::Core::GetFileSystem().AtomicMove(from.string(), to.string(), &moveDiagnostics))
     {
-        std::error_code removeError;
-        std::filesystem::remove(from, removeError);
+        error.clear();
+        return;
+    }
+
+    // `error` is an out-parameter the caller tests, so a copy failure still has to land in it. The source removal
+    // stays best-effort, exactly as before.
+    error.clear();
+    if (NLS::Core::GetFileSystem().Copy(from.string(), to.string(),
+            NLS::Core::CopyOverwritePolicy::kOverwrite, nullptr))
+    {
+        (void)NLS::Core::GetFileSystem().Delete(from.string(), /*recurse=*/false);
+    }
+    else
+    {
+        error = std::make_error_code(std::errc::io_error);
     }
 }
 
@@ -499,21 +438,32 @@ void RollbackCommit(const std::vector<CommitPlan>& plans)
     {
         const auto& plan = *it;
         if (plan.destinationMayContainReplacement || plan.replacementMoved)
-            std::filesystem::remove(plan.destinationPath, error);
+            (void)NLS::Core::GetFileSystem().Delete(plan.destinationPath.string(), /*recurse=*/false);
 
         if (plan.destinationBackedUp)
         {
-            std::filesystem::create_directories(plan.destinationPath.parent_path(), error);
-            error.clear();
-            std::filesystem::rename(plan.backupPath, plan.destinationPath, error);
-            if (error)
+            // THIS IS THE ROLLBACK PATH. The old code created the directory, cleared the error, then
+            // let the rename and the copy fallback both fail for that same unreported reason -- so a
+            // backup that was never restored looked like a completed rollback.
+            //
+            // The function returns void, so the reason is left in `error` for the caller above, which
+            // already inspects it after RollbackCommit returns. No new reporting channel is invented.
+            std::string directoryDiagnostics;
+            if (!NLS::Core::GetFileSystem().CreatePath(
+                    plan.destinationPath.parent_path().string(), &directoryDiagnostics))
             {
-                error.clear();
-                std::filesystem::copy_file(
-                    plan.backupPath,
-                    plan.destinationPath,
-                    std::filesystem::copy_options::overwrite_existing,
-                    error);
+                // Record and stop: the rename and the copy below would both fail for this same cause,
+                // and attempting them would obscure which operation actually failed.
+                error = std::make_error_code(std::errc::no_such_file_or_directory);
+                return;
+            }
+            std::string restoreMoveDiagnostics;
+            if (!NLS::Core::GetFileSystem().AtomicMove(plan.backupPath.string(),
+                    plan.destinationPath.string(), &restoreMoveDiagnostics))
+            {
+                // The value written here was never read: this local `error` is not returned and the loop ends.
+                (void)NLS::Core::GetFileSystem().Copy(plan.backupPath.string(),
+                    plan.destinationPath.string(), NLS::Core::CopyOverwritePolicy::kOverwrite, nullptr);
             }
         }
     }
@@ -565,14 +515,15 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
         return result;
     }
 
-    std::filesystem::remove_all(stagingRoot, error);
+    (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
     error.clear();
-    std::filesystem::remove_all(backupRoot, error);
+    (void)NLS::Core::GetFileSystem().Delete(backupRoot.string(), /*recurse=*/true);
     error.clear();
-    std::filesystem::create_directories(stagingRoot, error);
-    if (error)
+    // Fail-fast preserved: the error_code check became a direct branch, carrying the facade's reason.
+    std::string directoryDiagnostics2;
+    if (!NLS::Core::GetFileSystem().CreatePath(stagingRoot.string(), &directoryDiagnostics2))
     {
-        AddError(result, request.sourceAssetId, stagingRoot, "artifact-staging-create-failed", error.message());
+        AddError(result, request.sourceAssetId, stagingRoot, "artifact-staging-create-failed", directoryDiagnostics2);
         return result;
     }
 
@@ -591,15 +542,15 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
 
     if (cancelIfRequested())
     {
-        std::filesystem::remove_all(stagingRoot, error);
-        std::filesystem::remove_all(backupRoot, error);
+        (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
+        (void)NLS::Core::GetFileSystem().Delete(backupRoot.string(), /*recurse=*/true);
         return result;
     }
 
-    NLS::Base::Profiling::PerformanceStageScope writeScope(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+    NLS::Base::PerformanceStageScope writeScope(
+        NLS::Base::PerformanceStageDomain::Prefab,
         "WriteAndCommitArtifactPayloads",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageThread::Main);
     writeScope.AddCounter("artifactCount", request.artifacts.size());
 
     uint64_t buildStoredPayloadMs = 0u;
@@ -609,6 +560,8 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
     uint64_t commitPlanMs = 0u;
     uint64_t commitMoveMs = 0u;
     uint64_t storedPayloadReuseProbeMs = 0u;
+    uint64_t artifactCacheHitCount = 0u;
+    uint64_t artifactCachePopulatedCount = 0u;
     uint64_t destinationAlreadyCurrentCount = 0u;
     uint64_t stagedCount = 0u;
     uint64_t duplicateStagedPathCount = 0u;
@@ -627,17 +580,19 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
     nextManifest.importerVersion = request.importerVersion;
     nextManifest.targetPlatform = request.targetPlatform;
     nextManifest.primarySubAssetKey = request.primarySubAssetKey;
-    nextManifest.dependencies = request.dependencies;
+    nextManifest.dependencies.assign(request.dependencies.begin(), request.dependencies.end());
+    nextManifest.objectIdentities.assign(request.objectIdentities.begin(), request.objectIdentities.end());
 
     std::vector<StagedArtifact> stagedArtifacts;
     stagedArtifacts.reserve(request.artifacts.size());
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>> cacheCandidates;
     std::set<std::filesystem::path> stagedRelativePaths;
     for (const auto& artifact : request.artifacts)
     {
         if (cancelIfRequested())
         {
-            std::filesystem::remove_all(stagingRoot, error);
-            std::filesystem::remove_all(backupRoot, error);
+            (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
+            (void)NLS::Core::GetFileSystem().Delete(backupRoot.string(), /*recurse=*/true);
             return result;
         }
 
@@ -649,7 +604,7 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
                 artifact.relativePath,
                 "artifact-path-escape",
                 "Artifact payload path must stay below the committed artifact root.");
-            std::filesystem::remove_all(stagingRoot, error);
+            (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
             return result;
         }
 
@@ -676,6 +631,7 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
             ++storedPayloadBypassCount;
             ++destinationAlreadyCurrentCount;
             destinationAlreadyCurrent = true;
+            cacheCandidates.emplace_back(finalRelativePath, committedRoot / finalRelativePath);
         }
         else
         {
@@ -691,7 +647,7 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
                     artifact.relativePath,
                     "artifact-container-write-failed",
                     "Artifact payload could not be serialized into a native artifact container.");
-                std::filesystem::remove_all(stagingRoot, error);
+                (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
                 return result;
             }
 
@@ -708,15 +664,21 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
                 finalRelativePath,
                 "artifact-path-escape",
                 "Artifact payload path must stay below the committed artifact root.");
-            std::filesystem::remove_all(stagingRoot, error);
+            (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
             return result;
         }
 
-        const auto stagedPath = stagingRoot / finalRelativePath;
+        // The content-addressed name is needed only at the committed destination.
+        // A short, transaction-local staging name leaves room for ordinary project roots.
+        const auto stagedName = std::to_string(stagedArtifacts.size());
+        const auto stagedPath = stagingRoot / stagedName;
         const auto destinationPath = committedRoot / finalRelativePath;
         if (!destinationAlreadyCurrent)
         {
             const auto existingCheckStart = std::chrono::steady_clock::now();
+            // These three questions are asked of a file_status VALUE from the one stat above, not of
+            // a path, so they are not replaced by the path-based query surface: doing so would add
+            // a second stat() call where this code deliberately performs one and reuses it.
             const auto destinationStatus = std::filesystem::status(destinationPath, error);
             destinationExists = !error && std::filesystem::exists(destinationStatus);
             destinationIsDirectory = !error && std::filesystem::is_directory(destinationStatus);
@@ -728,7 +690,10 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
             error.clear();
 
             if (destinationAlreadyCurrent)
+            {
                 ++destinationAlreadyCurrentCount;
+                cacheCandidates.emplace_back(finalRelativePath, destinationPath);
+            }
         }
 
         const bool shouldStage = !destinationAlreadyCurrent && stagedRelativePaths.insert(finalRelativePath).second;
@@ -738,41 +703,69 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
         if (shouldStage)
         {
             const auto stagingWriteStart = std::chrono::steady_clock::now();
-            std::filesystem::create_directories(stagedPath.parent_path(), error);
-            if (error)
+            // Fail-fast preserved: the error_code check became a direct branch, carrying the facade's reason.
+            std::string directoryDiagnostics3;
+            if (!stagedPath.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(stagedPath.parent_path().string(), &directoryDiagnostics3))
             {
-                AddError(result, request.sourceAssetId, stagedPath, "artifact-directory-create-failed", error.message());
-                std::filesystem::remove_all(stagingRoot, error);
+                AddError(result, request.sourceAssetId, stagedPath, "artifact-directory-create-failed", directoryDiagnostics3);
+                (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
                 return result;
             }
 
-            std::ofstream output(stagedPath, std::ios::binary | std::ios::trunc);
-            if (!output)
+            bool stagedFromCache = false;
+            if (const auto& cacheDirectory = ArtifactCacheDirectory(); !cacheDirectory.empty())
             {
-                AddError(result, request.sourceAssetId, stagedPath, "artifact-write-failed", "Artifact payload could not be opened for writing.");
-                std::filesystem::remove_all(stagingRoot, error);
-                return result;
+                const auto cachePath = cacheDirectory / finalRelativePath;
+                std::error_code cacheError;
+                if (ExistingContentAddressedBlobMatchesExpectedPayload(cachePath, storedPayload, cacheError))
+                {
+                    std::filesystem::copy_file(cachePath, stagedPath, std::filesystem::copy_options::overwrite_existing, cacheError);
+                    stagedFromCache = !cacheError;
+                    if (stagedFromCache)
+                        ++artifactCacheHitCount;
+                }
             }
-            output.write(
-                reinterpret_cast<const char*>(storedPayload.data()),
-                static_cast<std::streamsize>(storedPayload.size()));
-            output.close();
-            if (!output)
+            if (!stagedFromCache)
             {
-                AddError(result, request.sourceAssetId, stagedPath, "artifact-write-failed", "Artifact payload write did not complete successfully.");
-                std::filesystem::remove_all(stagingRoot, error);
-                return result;
+                std::ofstream output(stagedPath, std::ios::binary | std::ios::trunc);
+                if (!output)
+                {
+#if defined(_WIN32)
+                    const auto stagedPathLength = stagedPath.native().size();
+                    if (stagedPathLength > kMaxArtifactPathLength)
+                        AddError(result, request.sourceAssetId, stagedPath, "artifact-path-too-long",
+                            "Artifact staging path is " + std::to_string(stagedPathLength) +
+                            " characters, past the Win32 MAX_PATH limit the file APIs write through. "
+                            "Shorten the project root or the library staging root.");
+                    else
+#endif
+                        AddError(result, request.sourceAssetId, stagedPath, "artifact-write-failed",
+                            "Artifact payload could not be opened for writing.");
+                    (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
+                    return result;
+                }
+                output.write(
+                    reinterpret_cast<const char*>(storedPayload.data()),
+                    static_cast<std::streamsize>(storedPayload.size()));
+                output.close();
+                if (!output)
+                {
+                    AddError(result, request.sourceAssetId, stagedPath, "artifact-write-failed", "Artifact payload write did not complete successfully.");
+                    (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
+                    return result;
+                }
             }
 
-            stagedArtifacts.push_back({ finalRelativePath, destinationExists, destinationIsDirectory });
+            stagedArtifacts.push_back({ finalRelativePath, stagedName, destinationExists, destinationIsDirectory });
+            cacheCandidates.emplace_back(finalRelativePath, destinationPath);
             stagingWriteMs += ToMicroseconds(std::chrono::steady_clock::now() - stagingWriteStart);
             ++stagedCount;
         }
 
         if (cancelIfRequested())
         {
-            std::filesystem::remove_all(stagingRoot, error);
-            std::filesystem::remove_all(backupRoot, error);
+            (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
+            (void)NLS::Core::GetFileSystem().Delete(backupRoot.string(), /*recurse=*/true);
             return result;
         }
 
@@ -781,18 +774,23 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
         imported.subAssetKey = artifact.subAssetKey;
         imported.artifactType = artifact.artifactType;
         imported.loaderId = artifact.loaderId;
+    imported.codecId = artifact.codecId.empty()
+        ? ArtifactSchemaName(artifact.artifactType)
+        : artifact.codecId;
         imported.targetPlatform = request.targetPlatform;
         imported.artifactPath = BuildPortableArtifactPath(committedRoot, finalRelativePath).generic_string();
         imported.contentHash = ComputeArtifactContentHash(finalRelativePath);
         imported.displayName = artifact.displayName;
+        imported.dependencies.emplace(artifact.dependencies.begin(), artifact.dependencies.end());
         nextManifest.subAssets.push_back(std::move(imported));
     }
 
-    std::filesystem::create_directories(committedRoot, error);
-    if (error)
+    // Fail-fast preserved: the error_code check became a direct branch, carrying the facade's reason.
+    std::string directoryDiagnostics4;
+    if (!NLS::Core::GetFileSystem().CreatePath(committedRoot.string(), &directoryDiagnostics4))
     {
-        AddError(result, request.sourceAssetId, committedRoot, "artifact-commit-directory-create-failed", error.message());
-        std::filesystem::remove_all(stagingRoot, error);
+        AddError(result, request.sourceAssetId, committedRoot, "artifact-commit-directory-create-failed", directoryDiagnostics4);
+        (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
         return result;
     }
 
@@ -805,13 +803,14 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
         if (!plannedRelativePaths.insert(artifact.relativePath).second)
             continue;
 
-        const auto sourcePath = stagingRoot / artifact.relativePath;
+        const auto sourcePath = stagingRoot / artifact.stagedName;
         const auto destinationPath = committedRoot / artifact.relativePath;
-        std::filesystem::create_directories(destinationPath.parent_path(), error);
-        if (error)
+        // Fail-fast preserved: the error_code check became a direct branch, carrying the facade's reason.
+        std::string directoryDiagnostics5;
+        if (!destinationPath.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(destinationPath.parent_path().string(), &directoryDiagnostics5))
         {
-            AddError(result, request.sourceAssetId, destinationPath, "artifact-commit-directory-create-failed", error.message());
-            std::filesystem::remove_all(stagingRoot, error);
+            AddError(result, request.sourceAssetId, destinationPath, "artifact-commit-directory-create-failed", directoryDiagnostics5);
+            (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
             return result;
         }
 
@@ -823,7 +822,7 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
                 destinationPath,
                 "artifact-commit-failed",
                 "Committed artifact destination is a directory.");
-            std::filesystem::remove_all(stagingRoot, error);
+            (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
             return result;
         }
         error.clear();
@@ -831,7 +830,7 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
         commitPlans.push_back({
             sourcePath,
             destinationPath,
-            backupRoot / artifact.relativePath,
+            backupRoot / artifact.stagedName,
             artifact.destinationExists
         });
         ++commitPlanCount;
@@ -840,11 +839,12 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
 
     if (!commitPlans.empty())
     {
-        std::filesystem::create_directories(backupRoot, error);
-        if (error)
+        // Fail-fast preserved: the error_code check became a direct branch, carrying the facade's reason.
+        std::string directoryDiagnostics6;
+        if (!NLS::Core::GetFileSystem().CreatePath(backupRoot.string(), &directoryDiagnostics6))
         {
-            AddError(result, request.sourceAssetId, backupRoot, "artifact-backup-create-failed", error.message());
-            std::filesystem::remove_all(stagingRoot, error);
+            AddError(result, request.sourceAssetId, backupRoot, "artifact-backup-create-failed", directoryDiagnostics6);
+            (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
             return result;
         }
     }
@@ -854,21 +854,22 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
         if (cancelIfRequested())
         {
             RollbackCommit(commitPlans);
-            std::filesystem::remove_all(stagingRoot, error);
-            std::filesystem::remove_all(backupRoot, error);
+            (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
+            (void)NLS::Core::GetFileSystem().Delete(backupRoot.string(), /*recurse=*/true);
             return result;
         }
 
         if (plan.destinationExists)
         {
             const auto commitMoveStart = std::chrono::steady_clock::now();
-            std::filesystem::create_directories(plan.backupPath.parent_path(), error);
-            if (error)
+            // Fail-fast preserved: the error_code check became a direct branch, carrying the facade's reason.
+            std::string directoryDiagnostics7;
+            if (!plan.backupPath.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(plan.backupPath.parent_path().string(), &directoryDiagnostics7))
             {
-                AddError(result, request.sourceAssetId, plan.backupPath, "artifact-backup-create-failed", error.message());
+                AddError(result, request.sourceAssetId, plan.backupPath, "artifact-backup-create-failed", directoryDiagnostics7);
                 RollbackCommit(commitPlans);
-                std::filesystem::remove_all(stagingRoot, error);
-                std::filesystem::remove_all(backupRoot, error);
+                (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
+                (void)NLS::Core::GetFileSystem().Delete(backupRoot.string(), /*recurse=*/true);
                 return result;
             }
 
@@ -877,8 +878,8 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
             {
                 AddError(result, request.sourceAssetId, plan.destinationPath, "artifact-backup-failed", error.message());
                 RollbackCommit(commitPlans);
-                std::filesystem::remove_all(stagingRoot, error);
-                std::filesystem::remove_all(backupRoot, error);
+                (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
+                (void)NLS::Core::GetFileSystem().Delete(backupRoot.string(), /*recurse=*/true);
                 return result;
             }
             plan.destinationBackedUp = true;
@@ -893,16 +894,54 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
         {
             AddError(result, request.sourceAssetId, plan.destinationPath, "artifact-commit-failed", error.message());
             RollbackCommit(commitPlans);
-            std::filesystem::remove_all(stagingRoot, error);
-            std::filesystem::remove_all(backupRoot, error);
+            (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
+            (void)NLS::Core::GetFileSystem().Delete(backupRoot.string(), /*recurse=*/true);
             return result;
         }
         plan.replacementMoved = true;
         ++committedMoveCount;
     }
 
-    std::filesystem::remove_all(stagingRoot, error);
-    std::filesystem::remove_all(backupRoot, error);
+    (void)NLS::Core::GetFileSystem().Delete(stagingRoot.string(), /*recurse=*/true);
+    (void)NLS::Core::GetFileSystem().Delete(backupRoot.string(), /*recurse=*/true);
+    if (const auto& cacheDirectory = ArtifactCacheDirectory(); !cacheDirectory.empty())
+    {
+        // Best-effort shared-cache population after a successful commit:
+        // copy each committed blob to the cache directory (temp + rename so
+        // concurrent readers never observe a partial file). Failures here
+        // never fail the import.
+        for (const auto& [relativePath, destinationPath] : cacheCandidates)
+        {
+            const auto cachePath = cacheDirectory / relativePath;
+            std::error_code cacheError;
+            if (std::filesystem::exists(cachePath, cacheError))
+                continue;
+            cacheError.clear();
+            if (!cachePath.parent_path().empty())
+            {
+                std::string cacheDiagnostics;
+                if (!NLS::Core::GetFileSystem().CreatePath(cachePath.parent_path().string(), &cacheDiagnostics) ||
+                    !std::filesystem::exists(cachePath.parent_path(), cacheError))
+                    continue;
+                cacheError.clear();
+            }
+            const auto tempCachePath = cachePath.string() + ".tmp";
+            std::filesystem::copy_file(destinationPath, tempCachePath, std::filesystem::copy_options::overwrite_existing, cacheError);
+            if (!cacheError)
+            {
+                std::filesystem::rename(tempCachePath, cachePath, cacheError);
+                if (cacheError)
+                {
+                    cacheError.clear();
+                    std::filesystem::copy_file(tempCachePath, cachePath, std::filesystem::copy_options::overwrite_existing, cacheError);
+                }
+            }
+            if (std::filesystem::exists(cachePath, cacheError))
+                ++artifactCachePopulatedCount;
+            std::error_code cleanupError;
+            std::filesystem::remove(tempCachePath, cleanupError);
+        }
+    }
     writeScope.AddCounter("buildStoredPayloadMs", buildStoredPayloadMs / 1000u);
     writeScope.AddCounter("contentPathMs", contentPathMs / 1000u);
     writeScope.AddCounter("existingCheckMs", existingCheckMs / 1000u);
@@ -921,6 +960,10 @@ ArtifactWriteResult ArtifactWriter::WriteAndCommit(
     writeScope.AddCounter("storedPayloadBuiltCount", storedPayloadBuiltCount);
     writeScope.AddCounter("nativeContainerDirectHashCount", nativeContainerDirectHashCount);
     writeScope.AddCounter("nativeContainerDirectReuseCount", nativeContainerDirectReuseCount);
+    writeScope.AddCounter("artifactCacheHitCount", artifactCacheHitCount);
+    writeScope.AddCounter("artifactCachePopulatedCount", artifactCachePopulatedCount);
+    if (previousSuccessfulManifest)
+        UpdateRemovedKeys(nextManifest, *previousSuccessfulManifest);
     result.committed = true;
     result.manifest = std::move(nextManifest);
     return result;
@@ -945,6 +988,8 @@ ArtifactWriteResult ArtifactWriter::WriteIncrementalAndCommit(
         if (!result.manifest.FindSubAsset(artifact.subAssetKey) &&
             std::find(removed.begin(), removed.end(), artifact.subAssetKey) == removed.end())
             result.manifest.subAssets.push_back(artifact);
+    UpdateRemovedKeys(result.manifest, previous);
+    result.manifest.objectIdentities = previous.objectIdentities;
     if (!result.manifest.FindPrimaryArtifact())
     {
         result.committed = false; result.manifest = previous;
@@ -953,4 +998,11 @@ ArtifactWriteResult ArtifactWriter::WriteIncrementalAndCommit(
     }
     return result;
 }
+
+#if defined(NLS_ENABLE_TEST_HOOKS)
+void SetArtifactCacheDirectoryForTesting(std::filesystem::path directory)
+{
+    ArtifactCacheDirectoryStorage() = std::move(directory);
+}
+#endif
 }

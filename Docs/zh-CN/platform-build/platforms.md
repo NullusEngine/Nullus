@@ -29,9 +29,11 @@
 
 | 配置 | 说明 |
 | --- | --- |
-| `Debug` | 未优化，带断言与调试信息 |
+| `Debug` | 保留断言、运行时检查和调试信息。MSVC 默认对引擎与渲染库启用内联。 |
 | `RelWithDebInfo` | 优化并保留调试信息，用于性能测量 |
 | `Release` | 优化构建，CI 与发布使用 |
+
+在 Windows 上使用 MSVC 编译时，`NLS_MSVC_DEBUG_RENDER_INLINING` 默认开启。`NLS_Engine` 和 `NLS_Render` 允许函数内联，调试器单步执行时可能跳过内联调用。需要逐步跟踪这两个库时，给 CMake 配置命令添加 `-DNLS_MSVC_DEBUG_RENDER_INLINING=OFF`，然后重新构建 Debug。
 
 Windows 与 macOS 上 CI 只保留 Release 配置，Debug 覆盖由 Linux 工作流承担。这意味着其他平台的 Debug 回归需要本地执行，见[调试与测试](../quality/debugging.md)。
 

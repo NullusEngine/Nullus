@@ -10,12 +10,12 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Cook::Detail
+namespace NLS::Cook
 {
 struct ShaderCookOutput
 {
-    std::vector<NLS::Core::Assets::ArtifactPayload> payloads;
-    std::vector<NLS::Core::Assets::AssetDependencyRecord> dependencies;
+    std::vector<NLS::Core::ArtifactPayload> payloads;
+    std::vector<NLS::Core::AssetDependencyRecord> dependencies;
     std::vector<CookDiagnostic> diagnostics;
     std::string primarySubAssetKey;
 };
@@ -26,7 +26,12 @@ struct ShaderCookOutput
 NLS_COOK_API bool CookShaderAsset(
     const CookOptions& options,
     const std::filesystem::path& source,
-    const NLS::Core::Assets::AssetMeta& meta,
+    const NLS::Core::AssetMeta& meta,
     ShaderCookOutput& output,
     std::string& error);
-} // namespace NLS::Cook::Detail
+bool CookShaderGraphAsset(
+    const CookOptions& options,
+    const std::filesystem::path& source,
+    ShaderCookOutput& output,
+    std::string& error);
+} // namespace NLS::Cook

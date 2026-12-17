@@ -9,12 +9,12 @@
 #include <string_view>
 #include <vector>
 
-#include <Json/json.hpp>
+#include <variant>
 
-#include "Engine/UI/UIDocument.h"
+#include "UI/Documents/UIDocument.h"
 #include "Undo/EditorUndoService.h"
 
-namespace NLS::Editor::UIDocumentTools
+namespace NLS::Editor
 {
     struct UIDocumentDesignerDiagnostic
     {
@@ -32,7 +32,7 @@ namespace NLS::Editor::UIDocumentTools
         {
             std::filesystem::path path;
             std::string canonicalPath;
-            nlohmann::json document;
+            NLS::UI::VisualTreeAsset document;
             // Primary selection: the first entry of selectedNodeGuids. Kept as
             // its own member because existing callers and history snapshots
             // treat the selection as a single node.
@@ -48,28 +48,23 @@ namespace NLS::Editor::UIDocumentTools
         struct UIDocumentDesignerEditState
         {
             std::weak_ptr<UIDocumentDesignerState> target;
-            NLS::Editor::Undo::UndoScopeId scope;
-            nlohmann::json beforeDocument;
+            NLS::Editor::UndoScopeId scope;
+            std::string beforeDocument;
             std::vector<std::string> beforeSelection;
             bool beforeLocalDirty = false;
-            nlohmann::json afterDocument;
+            std::string afterDocument;
             std::vector<std::string> afterSelection;
             bool afterLocalDirty = false;
         };
     }
 
-    // Owns the editable JSON source used by the Editor Designer. Runtime UI
-    // always receives the validated UIDocument representation instead.
-    //
-    // The JSON document is the single source of truth for every edit. Views
-    // (canvas, hierarchy, inspector) never mutate it directly: they issue
-    // property/structure commands here so a gesture, a rename and a drag all
-    // end up as one global undo command with the same semantics as the
-    // existing setters.
+    // Edits the authored asset. Preview instances and global undo snapshots
+    // are built from it and never own the live editing state.
     class UIDocumentDesignerModel final
     {
     public:
-        using Json = nlohmann::json;
+        using Node = NLS::UI::VisualElementAsset;
+        using PropertyValue = std::variant<bool, float, uint32_t, uint64_t, std::string, Maths::Vector2, Maths::Color>;
 
         UIDocumentDesignerModel();
         ~UIDocumentDesignerModel();
@@ -90,7 +85,7 @@ namespace NLS::Editor::UIDocumentTools
         [[nodiscard]] bool IsLoaded() const { return !m_state->path.empty(); }
         [[nodiscard]] bool IsDirty() const;
         [[nodiscard]] const std::filesystem::path& GetPath() const { return m_state->path; }
-        [[nodiscard]] const Json& GetDocument() const { return m_state->document; }
+        [[nodiscard]] const NLS::UI::VisualTreeAsset& GetDocument() const { return m_state->document; }
         [[nodiscard]] const std::string& GetSelectedNodeGuid() const { return m_state->selectedNodeGuid; }
         [[nodiscard]] const std::vector<std::string>& GetSelectedNodes() const
         {
@@ -103,13 +98,13 @@ namespace NLS::Editor::UIDocumentTools
         [[nodiscard]] bool HasErrors() const;
         [[nodiscard]] bool HasWarnings() const;
         [[nodiscard]] uint64_t GetDocumentRevision() const { return m_state->documentRevision; }
-        [[nodiscard]] NLS::Editor::Undo::UndoScopeId GetUndoScope() const;
+        [[nodiscard]] NLS::Editor::UndoScopeId GetUndoScope() const;
         [[nodiscard]] std::string GetRootGuid() const;
 
         // ---- Node queries -------------------------------------------------
-        [[nodiscard]] const Json* FindNode(std::string_view nodeGuid) const;
-        [[nodiscard]] Json* FindNode(std::string_view nodeGuid);
-        [[nodiscard]] const Json* GetSelectedNode() const;
+        [[nodiscard]] const Node* FindNode(std::string_view nodeGuid) const;
+        [[nodiscard]] Node* FindNode(std::string_view nodeGuid);
+        [[nodiscard]] const Node* GetSelectedNode() const;
         [[nodiscard]] bool IsRootNode(std::string_view nodeGuid) const;
         [[nodiscard]] std::string GetNodeParentGuid(std::string_view nodeGuid) const;
         [[nodiscard]] bool TryGetNodeLocation(
@@ -120,9 +115,9 @@ namespace NLS::Editor::UIDocumentTools
             std::string_view nodeGuid,
             std::string_view candidateDescendant) const;
         [[nodiscard]] size_t GetChildCount(std::string_view nodeGuid) const;
-        // Deepest node that the JSON diagnostic path points at. Used to turn
+        // Deepest node that the diagnostic path points at. Used to turn
         // "$.root.children[0].children[2].layout.size" back into a selection.
-        [[nodiscard]] const Json* FindNodeByDiagnosticPath(std::string_view diagnosticPath) const;
+        [[nodiscard]] const Node* FindNodeByDiagnosticPath(std::string_view diagnosticPath) const;
         // Path of a node inside the document, matching the runtime
         // diagnostic format ($.root.children[0]...).
         [[nodiscard]] std::string BuildDiagnosticPath(std::string_view nodeGuid) const;
@@ -135,21 +130,27 @@ namespace NLS::Editor::UIDocumentTools
         void ClearSelection();
 
         // ---- Property editing ---------------------------------------------
+        /**
+         * @brief Lists the canonical document tags available to the designer.
+         * @return Sorted built-in and reflected NXML element names.
+         */
+        [[nodiscard]] static const std::vector<std::string>& GetElementTypes();
+
         static bool IsSupportedPropertyPath(std::string_view path);
-        [[nodiscard]] const Json* GetNodeProperty(std::string_view nodeGuid, std::string_view path) const;
+        [[nodiscard]] std::optional<PropertyValue> GetNodeProperty(std::string_view nodeGuid, std::string_view path) const;
         // Paths are validated against the runtime schema and values are
         // normalized (clamped, type-checked) before they reach the document.
         bool SetNodeProperty(
             std::string_view nodeGuid,
             std::string_view path,
-            Json value,
+            PropertyValue value,
             bool recordUndo = true,
             std::string label = {},
             std::string mergeKey = {},
             bool allowMerge = false);
         bool SetNodePropertyOnSelection(
             std::string_view path,
-            Json value,
+            PropertyValue value,
             bool recordUndo = true,
             std::string label = {},
             std::string mergeKey = {},
@@ -206,14 +207,14 @@ namespace NLS::Editor::UIDocumentTools
         // Canvas gesture writes: one change, one preview update.
         bool SetNodeOffsets(
             std::string_view nodeGuid,
-            NLS::Engine::UI::UIVector2 offsetMin,
-            NLS::Engine::UI::UIVector2 offsetMax,
+            NLS::Maths::Vector2 offsetMin,
+            NLS::Maths::Vector2 offsetMax,
             bool recordUndo = true);
         bool SetNodeSizeAndOffsets(
             std::string_view nodeGuid,
-            NLS::Engine::UI::UIVector2 size,
-            NLS::Engine::UI::UIVector2 offsetMin,
-            NLS::Engine::UI::UIVector2 offsetMax,
+            NLS::Maths::Vector2 size,
+            NLS::Maths::Vector2 offsetMin,
+            NLS::Maths::Vector2 offsetMax,
             bool recordUndo = true);
         [[nodiscard]] std::string SerializeNode(std::string_view nodeGuid) const;
         bool PasteNode(
@@ -229,13 +230,13 @@ namespace NLS::Editor::UIDocumentTools
         [[nodiscard]] bool HasActiveTransaction() const { return m_activeTransaction.has_value(); }
 
         [[nodiscard]] bool BuildRuntimeDocument(
-            NLS::Engine::UI::UIDocument& document,
-            std::vector<NLS::Engine::UI::UIDocumentDiagnostic>* diagnostics = nullptr) const;
+            NLS::UI::UIDocument& document,
+            std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics = nullptr) const;
 
     private:
         struct DocumentSnapshot
         {
-            Json document;
+            std::string document;
             std::vector<std::string> selection;
             bool localDirty = false;
             uint64_t documentRevision = 0u;
@@ -244,30 +245,25 @@ namespace NLS::Editor::UIDocumentTools
         struct ActiveTransaction
         {
             std::shared_ptr<Detail::UIDocumentDesignerEditState> edit;
-            std::optional<NLS::Editor::Undo::UndoEditSession> session;
+            std::optional<NLS::Editor::UndoEditSession> session;
         };
 
-        static Json CreateNode(std::string_view type, std::string_view name);
-        static Json CreateEmptyDocument(std::string_view documentName);
-        static Json* FindNodeRecursive(Json& node, std::string_view nodeGuid);
-        static const Json* FindNodeRecursive(const Json& node, std::string_view nodeGuid);
-        static Json* FindParentRecursive(Json& node, std::string_view childNodeGuid);
-        static const Json* FindParentRecursive(const Json& node, std::string_view childNodeGuid);
+        static std::unique_ptr<Node> CreateNode(std::string_view type, std::string_view name);
+        static NLS::UI::VisualTreeAsset CreateEmptyDocument(std::string_view documentName);
+        static Node* FindNodeRecursive(Node& node, const Guid& guid);
+        static const Node* FindNodeRecursive(const Node& node, const Guid& guid);
+        static Node* FindParentRecursive(Node& node, const Guid& guid);
+        static const Node* FindParentRecursive(const Node& node, const Guid& guid);
         static bool TryGetNodeIndexInParent(
-            const Json& parent,
-            std::string_view childNodeGuid,
+            const Node& parent,
+            const Guid& childNodeGuid,
             size_t& index);
-        static void AssignFreshIdentifiers(Json& node);
-        static bool EnsureStableIdentifiers(Json& document);
+        static void AssignFreshIdentifiers(Node& node);
+        static bool EnsureStableIdentifiers(NLS::UI::VisualTreeAsset& document);
         static bool IsSupportedElementType(std::string_view type);
         static bool IsSupportedLayoutMode(std::string_view mode);
-        static bool NormalizePropertyValue(
-            std::string_view path,
-            const Json& value,
-            Json& normalized,
-            std::string* reason = nullptr);
-        static bool WriteNodeProperty(Json& node, std::string_view path, const Json& value);
-        static const Json* ReadNodeProperty(const Json& node, std::string_view path);
+        static bool WriteNodeProperty(Node& node, std::string_view path, const PropertyValue& value);
+        static std::optional<PropertyValue> ReadNodeProperty(const Node& node, std::string_view path);
         static std::string DefaultPropertyLabel(std::string_view path);
         static bool WriteTextFileAtomically(const std::filesystem::path& path, const std::string& text);
 

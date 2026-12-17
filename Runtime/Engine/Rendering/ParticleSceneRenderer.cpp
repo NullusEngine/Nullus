@@ -9,7 +9,7 @@
 #include <tuple>
 #include <utility>
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 struct ParticleSceneRenderer::State
 {
@@ -19,7 +19,7 @@ struct ParticleSceneRenderer::State
         uint64_t device = 0;
         size_t emitter = 0;
         uint32_t debugMode = 0;
-        Render::RHI::RHIRenderTargetLayoutDesc targets;
+        Render::RHIRenderTargetLayoutDesc targets;
         std::shared_ptr<VFX::ParticleRenderer> renderer;
     };
     std::vector<Pipeline> pipelines;
@@ -41,7 +41,7 @@ namespace
  * asynchronous readback, so ordering can trail simulation by a few frames. The
  * component origin remains the fallback before the first successful readback.
  */
-float EmitterViewDepth(const Maths::Matrix4& worldToView, const Maths::Matrix4& localToWorld,
+float EmitterViewDepth(const Render::Camera& viewCamera, const Maths::Matrix4& localToWorld,
     const std::optional<VFX::ParticleBounds>& bounds)
 {
     Maths::Vector4 center{0,0,0,1};
@@ -51,19 +51,20 @@ float EmitterViewDepth(const Maths::Matrix4& worldToView, const Maths::Matrix4& 
         center.y = (bounds->minimum[1]+bounds->maximum[1])*0.5f;
         center.z = (bounds->minimum[2]+bounds->maximum[2])*0.5f;
     }
-    const float depth = -(worldToView * (localToWorld * center)).z;
+    const auto world=localToWorld*center;
+    const float depth = viewCamera.GetTransparencySortDistance({world.x,world.y,world.z});
     return std::isfinite(depth) ? depth : 0.0f;
 }
 }
 ParticleSceneRenderer::ParticleSceneRenderer() : m_state(std::make_unique<State>()) {}
 ParticleSceneRenderer::~ParticleSceneRenderer() = default;
 
-bool ParticleSceneRenderer::AppendPass(std::shared_ptr<Render::RHI::RHIDevice> device, Render::Context::RenderScenePackage& package,
-    const Render::FrameGraph::FrozenFrameDescriptor& view, const std::vector<ParticleViewInput>& particles, std::string& error,
+bool ParticleSceneRenderer::AppendPass(std::shared_ptr<Render::RHIDevice> device, Render::RenderScenePackage& package,
+    const Render::FrozenFrameDescriptor& view, const std::vector<ParticleViewInput>& particles, std::string& error,
     const SceneRenderOptions& options)
 {
-    namespace rhi = Render::RHI;
-    namespace context = Render::Context;
+    namespace rhi = NLS::Render;
+    namespace context = NLS::Render;
     const uint32_t debugMode = options.geometryMode == SceneGeometryDrawMode::Wireframe ? 11u : static_cast<uint32_t>(options.debugMode);
     if (particles.empty()) { error.clear(); return true; }
     if (!device || !view.descriptor.camera) { error = "Particle scene rendering requires a device and frozen camera"; return false; }
@@ -184,7 +185,7 @@ bool ParticleSceneRenderer::AppendPass(std::shared_ptr<Render::RHI::RHIDevice> d
                 camera.cameraForward = {-cameraView.data[8],-cameraView.data[9],-cameraView.data[10],0};
                 camera.frustumCulling = program->asset.emitters[index].frustumCulling;
                 const auto& orderingBounds = data->orderingBounds ? data->orderingBounds : data->cpuBounds;
-                const float emitterDepth = EmitterViewDepth(cameraView,input.localToWorld,orderingBounds);
+                const float emitterDepth = EmitterViewDepth(*view.descriptor.camera,input.localToWorld,orderingBounds);
                 VFX::SpriteDrawContext drawContext;
                 drawContext.debugMode = debugMode;
                 if (index < input.materials.size() && !input.materials[index].empty()) drawContext.material = input.materials[index][0];
@@ -216,8 +217,8 @@ bool ParticleSceneRenderer::AppendPass(std::shared_ptr<Render::RHI::RHIDevice> d
                 }
                 context::RecordedDrawCommandInput command;
                 command.pipeline = draw->pipeline; command.passBindingSet = draw->bindings;
-                if (!solid) command.transparentSortKey = Render::Sprites::SpriteSortKey{
-                    input.sortingLayerRank,0,emitterDepth,input.ownerId};
+                if (!solid) command.transparentSortKey = Render::BuildSpriteSortKey(
+                    {input.sortingLayerRank,0,emitterDepth,input.ownerId},input.sortingGroups,*view.descriptor.camera);
                 command.materialBindingSet = draw->materialBindings;
                 for (const auto& slot : draw->meshSlots)
                     for (const auto& buffer : {slot.mesh->GetVertexBuffer(),slot.mesh->GetIndexBuffer()})

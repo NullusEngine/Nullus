@@ -13,7 +13,8 @@ public sealed record GeneratedMethodTemplateModel(
     string PointerExpression,
     bool IsStatic,
     bool IsPrivate,
-    string AccessorName);
+    string AccessorName,
+    List<GeneratedTypeMetaTemplateModel> MethodMetas);
 
 public sealed record GeneratedTypeMetaTemplateModel(
     string PropertyTypeName,
@@ -40,7 +41,7 @@ public sealed record GeneratedTypeTemplateModel(
     bool IsEnum,
     List<string> EnumValues,
     List<string> Bases,
-    List<string> PPtrFieldTypeRegistrations,
+    List<string> ObjectRefFieldTypeRegistrations,
     List<GeneratedTypeMetaTemplateModel> TypeMetas,
     List<GeneratedFieldTemplateModel> Fields,
     List<GeneratedMethodTemplateModel> Methods);

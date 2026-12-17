@@ -11,7 +11,7 @@ namespace NLS::VFX
 {
 namespace
 {
-using namespace Render::RHI;
+using namespace NLS::Render;
 struct Constants
 {
     std::array<float,16> localToWorld;
@@ -29,7 +29,7 @@ RHIBindingSetEntry Bind(uint32_t binding, BindingType type, const std::shared_pt
 }
 }
 
-bool ParticleSorter::Initialize(std::shared_ptr<Render::RHI::RHIDevice> device, const std::vector<Attribute>& attributes,
+bool ParticleSorter::Initialize(std::shared_ptr<Render::RHIDevice> device, const std::vector<Attribute>& attributes,
     const GpuSortShaders& shaders, std::string& error)
 {
     if (!device || !device->IsBackendReady() || !device->GetCapabilities().supportsCompute ||
@@ -113,7 +113,7 @@ std::shared_ptr<const ParticleSortResources> ParticleSorter::Prepare(const Parti
             Bind(2,BindingType::StructuredBuffer,data.counters,4),Bind(0,BindingType::StorageBuffer,resources->keys,16)};
         auto set = m_device->CreateBindingSet(binding);
         if (!set) { error = "Particle sort binding creation failed"; return {}; }
-        Render::Context::RecordedComputeDispatchInput dispatch;
+        Render::RecordedComputeDispatchInput dispatch;
         dispatch.debugName = index ? "VfxSortStep" : "VfxSortInitialize";
         dispatch.pipeline = index ? m_step : m_initialize;
         dispatch.bindingSets = {{BindingPointMap::kPassDescriptorSet,std::move(set)}};
@@ -136,13 +136,13 @@ std::shared_ptr<const ParticleSortResources> ParticleSorter::Prepare(const Parti
     error.clear(); return resources;
 }
 
-bool ParticleSorter::Record(Render::RHI::RHICommandBuffer& commands, const ParticleSortResources& resources, std::string& error)
+bool ParticleSorter::Record(Render::RHICommandBuffer& commands, const ParticleSortResources& resources, std::string& error)
 {
     if (!commands.IsRecording() || commands.IsChildCommandBuffer())
     { error = "Particle sorting requires a recording primary command buffer"; return false; }
     try
     {
-        if (Render::Context::RecordComputeDispatchInputs(commands,resources.dispatches) != resources.dispatches.size())
+        if (Render::RecordComputeDispatchInputs(commands,resources.dispatches) != resources.dispatches.size())
         { error = "Particle sort dispatch recording failed"; return false; }
     }
     catch (const std::exception& exception) { error = exception.what(); return false; }

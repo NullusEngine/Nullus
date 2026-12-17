@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 enum class EditorTaskState { Running, Succeeded, Failed, Cancelled };
 using EditorTaskId = uint64_t;

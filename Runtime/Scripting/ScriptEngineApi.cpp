@@ -2,10 +2,13 @@
 #include "InputScriptApi.h"
 
 #include "Base/Object/Object.h"
+#include "Core/ServiceLocator.h"
 #include "Engine/Components/Component.h"
 #include "Engine/Components/TransformComponent.h"
+#include "Engine/Assets/AssetLoadService.h"
 #include "Engine/GameObject.h"
 #include "Engine/SceneSystem/SceneManager.h"
+#include "Debug/Logger.h"
 #include "Windowing/Inputs/InputManager.h"
 
 #include <algorithm>
@@ -26,9 +29,9 @@ struct DeferredDestroy
     uint64_t sessionId = 0;
 };
 
-NLS::Engine::SceneSystem::Scene* g_scene = nullptr;
-NLS::Engine::SceneSystem::SceneManager* g_sceneManager = nullptr;
-NLS::Windowing::Inputs::InputManager* g_input = nullptr;
+NLS::Engine::Scene* g_scene = nullptr;
+NLS::Engine::SceneManager* g_sceneManager = nullptr;
+NLS::Windowing::InputManager* g_input = nullptr;
 float g_timeScale = 1.0f;
 float g_fixedDeltaTime = 1.0f / 60.0f;
 float g_maximumDeltaTime = 0.25f;
@@ -85,9 +88,9 @@ bool ScriptEngineApi::ReadKey(int key, int transition)
         return transition == 1 ? g_gameInput->pressed[key] : transition == 2 ? g_gameInput->released[key] : g_gameInput->keys[key];
     }
     if (!g_input || key < 32 || key > 348) return false;
-    const auto code = static_cast<Windowing::Inputs::EKey>(key);
+    const auto code = static_cast<Windowing::EKey>(key);
     return transition == 1 ? g_input->IsKeyPressed(code) : transition == 2 ? g_input->IsKeyReleased(code)
-        : g_input->GetKeyState(code) == Windowing::Inputs::EKeyState::KEY_DOWN;
+        : g_input->GetKeyState(code) == Windowing::EKeyState::KEY_DOWN;
 }
 bool ScriptEngineApi::ReadMouseButton(int button, int transition)
 {
@@ -98,9 +101,9 @@ bool ScriptEngineApi::ReadMouseButton(int button, int transition)
         return transition == 1 ? g_gameInput->mousePressed[button] : transition == 2 ? g_gameInput->mouseReleased[button] : g_gameInput->mouse[button];
     }
     if (!g_input) return false;
-    const auto code = static_cast<Windowing::Inputs::EMouseButton>(button);
+    const auto code = static_cast<Windowing::EMouseButton>(button);
     return transition == 1 ? g_input->IsMouseButtonPressed(code) : transition == 2 ? g_input->IsMouseButtonReleased(code)
-        : g_input->GetMouseButtonState(code) == Windowing::Inputs::EMouseButtonState::MOUSE_DOWN;
+        : g_input->GetMouseButtonState(code) == Windowing::EMouseButtonState::MOUSE_DOWN;
 }
 Maths::Vector2 ScriptEngineApi::ReadMousePosition()
 {
@@ -113,12 +116,12 @@ Maths::Vector2 ScriptEngineApi::ReadMouseScroll()
         : g_input ? g_input->GetWheelMovement() : Maths::Vector2{};
 }
 
-void ScriptEngineApi::SetScene(NLS::Engine::SceneSystem::Scene* scene) { g_scene = scene; }
-NLS::Engine::SceneSystem::Scene* ScriptEngineApi::GetScene() { return g_scene; }
-void ScriptEngineApi::SetSceneManager(NLS::Engine::SceneSystem::SceneManager* sceneManager) { g_sceneManager = sceneManager; }
-NLS::Engine::SceneSystem::SceneManager* ScriptEngineApi::GetSceneManager() { return g_sceneManager; }
-void ScriptEngineApi::SetInputManager(NLS::Windowing::Inputs::InputManager* input) { g_input = input; }
-NLS::Windowing::Inputs::InputManager* ScriptEngineApi::GetInputManager() { return g_input; }
+void ScriptEngineApi::SetScene(NLS::Engine::Scene* scene) { g_scene = scene; }
+NLS::Engine::Scene* ScriptEngineApi::GetScene() { return g_scene; }
+void ScriptEngineApi::SetSceneManager(NLS::Engine::SceneManager* sceneManager) { g_sceneManager = sceneManager; }
+NLS::Engine::SceneManager* ScriptEngineApi::GetSceneManager() { return g_sceneManager; }
+void ScriptEngineApi::SetInputManager(NLS::Windowing::InputManager* input) { g_input = input; }
+NLS::Windowing::InputManager* ScriptEngineApi::GetInputManager() { return g_input; }
 
 float ScriptEngineApi::GetTimeScale() { return g_timeScale; }
 void ScriptEngineApi::SetTimeScale(float value)
@@ -194,10 +197,10 @@ void ScriptEngineApi::FlushDeferredDestructions()
             gameObject->MarkAsDestroy();
             continue;
         }
-        if (auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object))
+        if (auto* component = dynamic_cast<NLS::Engine::Component*>(object))
         {
             auto* owner = component->gameobject();
-            if (owner && component->GetType() != NLS_TYPEOF(NLS::Engine::Components::TransformComponent))
+            if (owner && component->GetType() != NLS_TYPEOF(NLS::Engine::TransformComponent))
                 owner->RemoveComponent(component);
         }
     }
@@ -209,10 +212,19 @@ void ScriptEngineApi::FlushDeferredDestructions()
         // Scene replacement is intentionally performed after all lifecycle
         // callbacks and deferred object destruction for this frame.
         const bool playing=g_scene && g_scene->IsPlaying();
-        if(g_sceneManager->LoadScene(path, false))
+        const auto* database = Core::ServiceLocator::Contains<Engine::RuntimeAssetDatabase>() ?
+                                   &Core::ServiceLocator::Get<Engine::RuntimeAssetDatabase>() :
+                                   nullptr;
+        const bool loaded = database && database->PlayerFiles() ? g_sceneManager->LoadSceneAssetBySourcePath(*database, path) :
+                                                                  Core::ServiceLocator::Contains<Engine::AssetLoadService>() && g_sceneManager->LoadSceneAssetBySourcePath(Core::ServiceLocator::Get<Engine::AssetLoadService>(), path);
+        if (loaded)
         {
             SetScene(g_sceneManager->GetCurrentScene());
             if(playing && g_scene && !g_scene->IsPlaying())g_scene->Play();
+        }
+        else
+        {
+            NLS_LOG_ERROR("Script scene load failed: no unique cooked Scene artifact resolves from path '" + path + "'.");
         }
     }
 }

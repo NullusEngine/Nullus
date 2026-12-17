@@ -11,6 +11,8 @@
 
 #include "Variant.h"
 
+#include <string_view>
+
 #include "FieldGetter.h"
 #include "FieldSetter.h"
 
@@ -40,6 +42,10 @@ namespace NLS::meta
         Type GetClassType(void) const;
 
         const std::string &GetName(void) const;
+
+        /** @brief The reflected DisplayName when one is declared, otherwise
+         *         the storage name. */
+        [[nodiscard]] std::string_view GetDisplayName(void) const;
 
         Variant GetValue(const Variant &instance) const;
         Variant GetValueReference(const Variant &instance) const;

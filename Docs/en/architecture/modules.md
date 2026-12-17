@@ -36,6 +36,30 @@ Nullus is organized in three layers: runtime libraries, project programs, and to
 
 Dependencies point one way: `Base` does not depend on `Engine`, and `Engine` does not depend on `Editor`. `Project/*` may depend on `Runtime/*`, never the reverse.
 
+## Namespaces
+
+A C++ namespace has at most two segments, and the module name follows the CMake target:
+
+```cpp
+namespace NLS::Render          // correct: two segments, matching NLS_Render
+namespace NLS                   // correct: one segment, for the few types every module shares
+{
+    namespace Render::RHI       // wrong: a third level appeared
+```
+
+| Rule | Meaning |
+| --- | --- |
+| At most two segments | A declaration is `NLS::<Module>` or shallower. Bare `NLS` is allowed. |
+| Module name is the target | `NLS_Render` -> `Render`, `NLS_Math` -> `Math`; not the directory name or a legacy spelling. |
+| Implementation details are anonymous | Types and functions used by one `.cpp` go into an anonymous namespace, not a `::Detail` segment. |
+| One tests namespace | Test-only helpers live in `NLS::Tests`, disambiguated by a prefix. |
+| Generated code is exempt | `NLS::meta`, `NLS::meta_generated`, `NLS::meta_traits`, and anything under `Gen/`. |
+| C# is out of scope | `Nullus.*` assembly namespaces are not governed by this rule. |
+
+The test is how much implementation detail a caller must know to spell a type. Two segments expose the module, and the directory already appears in the header path; deeper levels turn moving a file into renaming a type, and make the public surface change with directory churn.
+
+Existing code is still being migrated. `Tools/Verify/namespaces.py --baseline` gates only *new* deep declarations in CI, and `--list` prints everything left to migrate.
+
 ## Project programs
 
 | Program | Responsibility |
@@ -63,7 +87,7 @@ The Editor and Game share engine code, which is why the editor viewport and the 
 | Tool | Purpose |
 | --- | --- |
 | `Tools/MetaParser` | Scans C++ declarations and generates reflection registration plus the scripting API manifest |
-| `Tools/DXC` | Shader compiler |
+| `ThirdParty/.cache/dxc` | Shader compiler (fetched from `ThirdParty/dependencies.json`, no longer checked in) |
 | `Tools/ReflectionTest` | Lightweight reflection pipeline smoke tool |
 | `Tools/Performance` | Asset prewarm and performance helper scripts |
 | `Tools/RenderDoc` | RenderDoc launch, self-check, and analysis scripts |
@@ -84,6 +108,14 @@ MetaParser produces code at build time under:
 - `Project/<Target>/Gen/`
 
 These directories are build output and must not be edited by hand. Change the source declarations and rebuild.
+
+CMake writes the Runtime module settings to `Tools/MetaParser/RuntimeCatalog.json` in the build tree.
+MetaParser starts with the target's own headers and loads Runtime declarations as needed for fields,
+base classes and Editor extensions. It uses the owning module's defines and include paths for each
+dependency. A single target can skip unrelated modules. To check all configured, non-excluded targets,
+build `NullusReflectionBatch`.
+For example, building the Editor after UI can reuse the UI reflection models even though the Editor
+has additional include paths. A changed dependency or module setting can require a fresh parse.
 
 ## Directories and artifacts
 

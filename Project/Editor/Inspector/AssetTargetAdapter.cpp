@@ -1,5 +1,7 @@
 #include "Inspector/AssetTargetAdapter.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 #include "Inspector/AssetImporterEditing.h"
+#include "Inspector/ImporterDraftStore.h"
 
 #include <algorithm>
 #include <any>
@@ -12,6 +14,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <functional>
 #include <map>
 #include <memory>
@@ -28,6 +31,9 @@
 #include <Assets/AssetImporterFacade.h>
 #include <Assets/AssetImporterSettings.h>
 #include <Assets/AssetMeta.h>
+#include "Assets/AssetImporterRegistry.h"
+#include "Assets/ImporterConfigCodec.h"
+#include "Assets/ImporterConfigSettings.h"
 #include "Project/Editor/Assets/DistanceFieldBuildService.h"
 #include "Panels/AssetBrowser.h"
 #include <Components/Component.h>
@@ -66,19 +72,46 @@ std::string LowerAscii(std::string value)
 }
 }
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 namespace
 {
 struct ImporterDraft
 {
+    // Persisted key=value map. This remains the Apply/Undo/import-facing shape,
+    // and unknown extension keys survive round trips here.
     std::map<std::string, std::string> settings;
+    // Reflected configuration decoded from settings. Sole source of field
+    // types, C++ defaults and Inspector presentation metadata.
+    meta::Type configType;
+    // Stable identity of the asset in AssetImporterRegistry. The registry is the single owner of
+    // the live importer instance AND the only place the reflected configuration lives. The draft
+    // deliberately keeps no copy: importers are plain value types, so a Variant copy would own
+    // a detached duplicate and edits would never reach the live instance.
+    std::string importerKey;
     bool initialized = false;
     bool dirty = false;
     bool available = false;
     bool reimportQueued = false;
+    // Reimport operation token. Asynchronous completions compare it to reject
+    // stale work; it is unrelated to Inspector structure/value revisions.
     uint64_t revision = 0u;
+    // structureRevision changes only when the reflected field layout changes.
+    // valueRevision changes on every value edit so draws refresh without
+    // rebuilding the TypeTree or the property projection.
+    uint64_t structureRevision = 0u;
+    uint64_t valueRevision = 0u;
+    uint64_t cachedSchema = 0u;
+    uint64_t schemaValueRevision = 0u;
+    uint64_t schemaDraftRevision = 0u;
+    // On-disk .meta fingerprint observed when the draft was loaded. An external
+    // change with local edits must not silently overwrite the draft.
+    std::string persistedFingerprint;
+    bool externallyModified = false;
     std::string lastError;
+    // Diagnostics: report a failed initialization once per draft instead of once
+    // per frame, because an unavailable draft is retried on every query.
+    bool initializationFailureLogged = false;
 };
 
 using ReimportCompletion = std::function<void(bool, std::string)>;
@@ -88,7 +121,7 @@ std::unordered_map<std::string, ImporterDraft> g_importerDrafts;
 #if defined(NLS_ENABLE_TEST_HOOKS)
 // The regular liveness check deliberately requires a real project asset. Unit
 // tests can opt into an explicit in-memory target without manufacturing an
-// Editor::Core::Context (which would start graphics and filesystem services).
+// Context (which would start graphics and filesystem services).
 // Tests execute this fixture only on the test thread; production never reads
 // this set.
 std::unordered_set<std::string> g_importerDraftTestTargets;
@@ -112,10 +145,10 @@ std::string NormalizeAssetRelativePath(std::string path)
 
 std::filesystem::path ResolveAssetSourcePath(const InspectorTargetHandle& handle)
 {
-    if (!NLS::Core::ServiceLocator::Contains<Core::Context>())
+    if (!NLS::Core::ServiceLocator::Contains<Context>())
         return {};
 
-    const auto& context = NLS::Core::ServiceLocator::Get<Core::Context>();
+    const auto& context = NLS::Core::ServiceLocator::Get<Context>();
     const auto relativePath = NormalizeAssetRelativePath(handle.resourcePath);
     if (relativePath.empty())
         return {};
@@ -135,6 +168,57 @@ std::string DraftKey(const InspectorTargetHandle& handle)
     return NormalizeAssetRelativePath(handle.resourcePath);
 }
 
+// Live reflected configuration for a draft. Importers are plain value types
+// owned by AssetImporterRegistry, so there is exactly one copy and it lives in
+// the registry; the draft must never cache a Variant copy of it.
+meta::Variant* DraftConfig(ImporterDraft& draft)
+{
+    if (draft.importerKey.empty())
+        return nullptr;
+    return AssetImporterRegistry::Get().FindMutableValue(draft.importerKey);
+}
+
+const meta::Variant* DraftConfig(const ImporterDraft& draft)
+{
+    if (draft.importerKey.empty())
+        return nullptr;
+    return AssetImporterRegistry::Get().FindValue(draft.importerKey);
+}
+
+// Loads (or reloads) the reflected importer for `draft` from `settings` through
+// the AssetImporterRegistry, which owns the live instance for this asset.
+// draft.config becomes a non-owning view over that instance. `draft.importerKey`
+// is the registry key, so every reader of the same asset edits the same object instead of a
+// private copy.
+bool LoadImporterInstance(
+    ImporterDraft& draft,
+    const std::string& assetKey,
+    const std::map<std::string, std::string>& settings,
+    std::string* error)
+{
+    auto& registry = AssetImporterRegistry::Get();
+    std::string loadError;
+    if (!registry.LoadSettings(assetKey, draft.configType, settings, &loadError))
+    {
+        if (error != nullptr)
+            *error = loadError.empty()
+                ? "The importer configuration type has no default constructor."
+                : std::move(loadError);
+        return false;
+    }
+    // The registry owns the concrete importer Variant; the draft borrows it so
+    // field reads and writes address the live instance.
+    const auto* value = registry.FindValue(assetKey);
+    if (value == nullptr || !value->IsValid())
+    {
+        if (error != nullptr)
+            *error = "The importer instance could not be created.";
+        return false;
+    }
+    draft.importerKey = assetKey;
+    return true;
+}
+
 [[nodiscard]] InspectorTargetHandle MakeDurableAssetUndoTarget(InspectorTargetHandle handle)
 {
     // Asset undo resolves from its GUID/path. An Inspector handle's instance ID
@@ -143,99 +227,195 @@ std::string DraftKey(const InspectorTargetHandle& handle)
     return handle;
 }
 
-std::optional<NLS::Core::Assets::AssetMeta> LoadImporterMeta(const InspectorTargetHandle& handle)
+std::optional<NLS::Core::AssetMeta> LoadImporterMeta(const InspectorTargetHandle& handle)
 {
-    const auto sourcePath = ResolveAssetSourcePath(handle);
+    auto sourcePath = ResolveAssetSourcePath(handle);
+#if defined(NLS_ENABLE_TEST_HOOKS)
+    if (g_importerDraftTestTargets.contains(DraftKey(handle)) && std::filesystem::path(handle.resourcePath).is_absolute())
+        sourcePath = handle.resourcePath;
+#endif
     if (sourcePath.empty())
         return std::nullopt;
-    return NLS::Core::Assets::AssetMeta::Load(NLS::Core::Assets::GetAssetMetaPath(sourcePath));
+    return NLS::Core::AssetMeta::Load(NLS::Core::GetAssetMetaPath(sourcePath));
 }
 
-bool IsModelImporterMeta(const NLS::Core::Assets::AssetMeta& meta)
+bool IsModelImporterMeta(const NLS::Core::AssetMeta& meta)
 {
-    return meta.assetType == NLS::Core::Assets::AssetType::ModelScene;
+    return meta.assetType == NLS::Core::AssetType::ModelScene;
 }
 
-void EnsureModelImporterDraftDefaults(
+// Stable content fingerprint of the persisted importer settings. Used to detect
+// an external .meta rewrite without relying on file timestamps alone.
+std::string MetaContentFingerprint(const std::map<std::string, std::string>& settings)
+{
+    std::string text;
+    for (const auto& [key, value] : settings)
+    {
+        text += key;
+        text.push_back('=');
+        text += value;
+        text.push_back('\n');
+    }
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (const unsigned char character : text)
+    {
+        hash ^= character;
+        hash *= 1099511628211ULL;
+    }
+    return std::to_string(hash);
+}
+
+// Keeps the draft map a *minimal override set*: refresh values only for keys the
+// map already declares, and preserve unknown extension keys the codec cannot
+// describe. Without this, EncodeImporterConfig(omitDefaults = false) would
+// materialize every reflected field into the draft, so a key such as
+// SPRITE_BORDER_LEFT would acquire a floating default spelling that the importer's
+// integer parser rejects.
+std::map<std::string, std::string> PreserveExistingKeys(
+    const std::map<std::string, std::string>& original,
+    std::map<std::string, std::string> refreshed)
+{
+    for (auto it = refreshed.begin(); it != refreshed.end();)
+    {
+        if (original.contains(it->first))
+            ++it;
+        else
+            it = refreshed.erase(it);
+    }
+    // Unknown extension keys must survive even though the codec never re-emits
+    // them: they are not reflected fields, so encoding cannot describe them.
+    for (const auto& [key, value] : original)
+        if (!refreshed.contains(key))
+            refreshed[key] = value;
+    return refreshed;
+}
+
+void AssignDraftConfig(
     ImporterDraft& draft,
-    const NLS::Core::Assets::AssetMeta& meta)
+    const std::map<std::string, std::string>& settings,
+    const std::optional<std::string>& persistedFingerprint = std::nullopt)
 {
-    if (!IsModelImporterMeta(meta))
-        return;
+    draft.settings = settings;
+    std::string loadError;
+    if (!LoadImporterInstance(draft, draft.importerKey, settings, &loadError) &&
+        !loadError.empty())
+        draft.lastError = std::move(loadError);
+    // Refresh only keys the map already describes. EncodeImporterConfig with
+    // omitDefaults = false would otherwise invent keys for every reflected
+    // field, writing C++ defaults into .meta and feeding integer-only consumers
+    // (for example SPRITE_BORDER_LEFT) a floating spelling they reject.
+    std::map<std::string, std::string> materialized = settings;
+    std::string encodeError;
+    if (const auto* config = DraftConfig(draft);
+        config != nullptr &&
+        EncodeImporterConfig(draft.configType, *config, materialized, &encodeError, false))
+        draft.settings = PreserveExistingKeys(settings, materialized);
+    draft.externallyModified = false;
+    if (persistedFingerprint.has_value())
+        draft.persistedFingerprint = *persistedFingerprint;
+    ++draft.valueRevision;
+}
 
-    static const std::map<std::string, std::string> modelDefaults {
-        {"CALC_TANGENT_SPACE", "true"},
-        {"JOIN_IDENTICAL_VERTICES", "true"},
-        {"MAKE_LEFT_HANDED", "false"},
-        {"TRIANGULATE", "true"},
-        {"REMOVE_COMPONENT", "false"},
-        {"GEN_NORMALS", "false"},
-        {"GEN_SMOOTH_NORMALS", "true"},
-        {"SPLIT_LARGE_MESHES", "false"},
-        {"PRE_TRANSFORM_VERTICES", "true"},
-        {"LIMIT_BONE_WEIGHTS", "false"},
-        {"VALIDATE_DATA_STRUCTURE", "false"},
-        {"IMPROVE_CACHE_LOCALITY", "true"},
-        {"REMOVE_REDUNDANT_MATERIALS", "false"},
-        {"FIX_INFACING_NORMALS", "false"},
-        {"SORT_BY_PTYPE", "false"},
-        {"FIND_DEGENERATES", "false"},
-        {"FIND_INVALID_DATA", "true"},
-        {"GEN_UV_COORDS", "true"},
-        {"TRANSFORM_UV_COORDS", "false"},
-        {"FIND_INSTANCES", "true"},
-        {"OPTIMIZE_MESHES", "true"},
-        {"OPTIMIZE_GRAPH", "true"},
-        {"FLIP_UVS", "false"},
-        {"FLIP_WINDING_ORDER", "false"},
-        {"SPLIT_BY_BONE_COUNT", "false"},
-        {"DEBONE", "true"},
-        {"GLOBAL_SCALE", "true"},
-        {"EMBED_TEXTURES", "false"},
-        {"FORCE_GEN_NORMALS", "false"},
-        {"DROP_NORMALS", "false"},
-        {"GEN_BOUNDING_BOXES", "false"},
-        {"MODEL_FBX_READER", "autodesk-with-assimp-fallback"},
-        {"DISTANCE_FIELD_GENERATION", "inherit"},
-        {"DISTANCE_FIELD_RESOLUTION_SCALE", "1.0"},
-        {"DISTANCE_FIELD_TWO_SIDED", "false"}
-    };
-    for (const auto& [key, value] : modelDefaults)
-        draft.settings.try_emplace(key, value);
+// Applies a persisted settings map to an existing draft and rebuilds the
+// reflected configuration from it. Unknown keys stay untouched, and structural
+// metadata is preserved so only values change.
+void ApplyDraftSettings(
+    ImporterDraft& draft,
+    std::map<std::string, std::string> settings,
+    const NLS::Core::AssetMeta& meta)
+{
+    // Model assets have importer-owned defaults (texture remaps, LOD presets)
+    // produced by the pipeline rather than the schema. Materialize them first
+    // so the reflected decode sees the same effective values the importer reads.
+    if (IsModelImporterMeta(meta))
+    {
+        auto normalizedMeta = meta;
+        normalizedMeta.settings = settings;
+        StoreModelLODInspectorSettings(normalizedMeta.settings,
+            BuildModelLODInspectorView(normalizedMeta.settings));
+        StoreModelTextureResolutionSettings(normalizedMeta,
+            LoadModelTextureResolutionSettings(normalizedMeta));
+        settings = std::move(normalizedMeta.settings);
+    }
+    else if (meta.assetType == NLS::Core::AssetType::Texture)
+    {
+        const auto spriteId = settings.find("SPRITE_ID");
+        if (spriteId == settings.end())
+            settings["SPRITE_ID"] =
+                NLS::Guid::NewDeterministic(meta.id.ToString() + ":sprite:single").ToString();
+    }
 
-    auto normalizedMeta = meta;
-    normalizedMeta.settings = draft.settings;
-    const auto lodView = BuildModelLODInspectorView(normalizedMeta.settings);
-    StoreModelLODInspectorSettings(normalizedMeta.settings, lodView);
-    const auto textureSettings = Assets::LoadModelTextureResolutionSettings(normalizedMeta);
-    Assets::StoreModelTextureResolutionSettings(normalizedMeta, textureSettings);
-    for (const auto& [key, value] : normalizedMeta.settings)
-        draft.settings.try_emplace(key, value);
+    draft.settings = std::move(settings);
+    std::string loadError;
+    if (!LoadImporterInstance(draft, draft.importerKey, draft.settings, &loadError) &&
+        !loadError.empty())
+        draft.lastError = std::move(loadError);
+    else
+        draft.lastError.clear();
+    // Refresh values for keys the map already declares. Newly encoded keys are
+    // C++ defaults, and writing them into the draft would make .meta a
+    // materialized copy instead of a minimal override set.
+    const auto diskFingerprint = MetaContentFingerprint(meta.settings);
+    std::map<std::string, std::string> materialized = draft.settings;
+    std::string encodeError;
+    if (const auto* config = DraftConfig(draft);
+        config != nullptr &&
+        EncodeImporterConfig(draft.configType, *config, materialized, &encodeError, false))
+        draft.settings = PreserveExistingKeys(draft.settings, std::move(materialized));
+    draft.persistedFingerprint = diskFingerprint;
+    draft.externallyModified = false;
+    ++draft.valueRevision;
 }
 
 ImporterDraft& EnsureImporterDraftLocked(const InspectorTargetHandle& handle)
 {
-    NLS_PROFILE_NAMED_SCOPE("Inspector::AssetTargetAdapter::EnsureImporterDraft");
+    NLS_PROFILE_NAMED_SCOPE("AssetTargetAdapter::EnsureImporterDraft");
     auto& draft = g_importerDrafts[DraftKey(handle)];
     if (draft.initialized)
         return draft;
 
-    draft.initialized = true;
-    if (const auto meta = LoadImporterMeta(handle); meta.has_value())
+    // Never latch initialization on a transient failure. The .meta may be
+    // absent for a frame (the asset is still importing, the file is being
+    // rewritten, or Context is not provided yet during startup) and the
+    // reflected importer type may not be registered yet while the editor
+    // assemblies are still loading. Marking the draft initialized then would
+    // leave the Inspector permanently empty for that asset, because every
+    // later frame takes the fast path above. Retry on the next frame instead.
+    draft.importerKey = DraftKey(handle);
+    const auto reportInitializationFailure = [&draft, &handle](const char* reason)
     {
-        draft.settings = meta->settings;
-        EnsureModelImporterDraftDefaults(draft, *meta);
-        if (meta->assetType == NLS::Core::Assets::AssetType::Texture)
-        {
-            draft.settings.try_emplace("TEXTURE_TYPE", "default");
-            draft.settings.try_emplace("SPRITE_MODE", "single");
-            draft.settings.try_emplace("SPRITE_PIXELS_PER_UNIT", "100.0");
-            draft.settings.try_emplace("SPRITE_PIVOT_X", "0.5");
-            draft.settings.try_emplace("SPRITE_PIVOT_Y", "0.5");
-            draft.settings.try_emplace("SPRITE_ID", NLS::Guid::NewDeterministic(meta->id.ToString()+":sprite:single").ToString());
-        }
-        draft.available = true;
+        draft.lastError = reason;
+        if (draft.initializationFailureLogged)
+            return;
+        draft.initializationFailureLogged = true;
+        NLS_LOG_WARNING(std::string("Importer draft could not initialize for '") +
+            handle.resourcePath + "': " + reason);
+    };
+    const auto meta = LoadImporterMeta(handle);
+    if (!meta.has_value())
+    {
+        reportInitializationFailure("the asset metadata is not available yet");
+        return draft;
     }
+
+    // Resolve the reflected configuration from the persisted importer id. The
+    // C++ struct is the only source of defaults; .meta merely overrides them.
+    draft.configType = ResolveImporterConfigType(
+        ResolveImporterIdForAsset(meta->importerId, ResolveAssetSourcePath(handle), meta->assetType));
+    if (!draft.configType.IsValid())
+    {
+        reportInitializationFailure("the importer configuration type is not registered yet");
+        return draft;
+    }
+
+    draft.lastError.clear();
+    draft.initialized = true;
+    ApplyDraftSettings(draft, meta->settings, *meta);
+
+    draft.structureRevision = 1u;
+    if (draft.valueRevision == 0u)
+        draft.valueRevision = 1u;
+    draft.available = true;
     return draft;
 }
 
@@ -245,89 +425,65 @@ bool IsImporterTargetAlive(const InspectorTargetHandle& handle)
     if (g_importerDraftTestTargets.contains(DraftKey(handle)))
         return true;
 #endif
-    std::error_code error;
-    return std::filesystem::is_regular_file(ResolveAssetSourcePath(handle), error) && !error;
+    return NLS::Core::FilesystemQuery::IsRegularFile(ResolveAssetSourcePath(handle)).value;
 }
 
 meta::Type ImporterSettingType(const std::string& name, const std::string& value)
 {
     if (name == "DISTANCE_FIELD_RESOLUTION_SCALE") return NLS_TYPEOF(double);
     if (name == "DISTANCE_FIELD_TWO_SIDED") return NLS_TYPEOF(bool);
-    const auto declared = Assets::GetImporterSettingType(name);
+    const auto declared = GetImporterSettingType(name);
     if (declared.IsValid()) return declared;
-    const auto lowercase = LowerAscii(value);
-    if (lowercase == "true" || lowercase == "false")
-        return NLS_TYPEOF(bool);
-
-    int64_t integer = 0;
-    const auto [integerEnd, integerError] = std::from_chars(value.data(), value.data() + value.size(), integer);
-    if (integerError == std::errc {} && integerEnd == value.data() + value.size())
-        return NLS_TYPEOF(int64_t);
-
-    if (!value.empty())
-    {
-        char* end = nullptr;
-        (void)std::strtod(value.c_str(), &end);
-        if (end != value.c_str() && *end == '\0')
-            return NLS_TYPEOF(double);
-    }
+    // Unknown keys fall back to a display-only string. They are never parsed
+    // back into a typed setting because value spelling is not a type system.
+    static_cast<void>(value);
     return NLS_TYPEOF(std::string);
 }
 
-NLS::Core::Assets::AssetMeta BuildImporterMetaForApply(
-    const NLS::Core::Assets::AssetMeta& original,
+NLS::Core::AssetMeta BuildImporterMetaForApply(
+    const NLS::Core::AssetMeta& original,
     const std::map<std::string, std::string>& settings)
 {
     auto updated = original;
-    updated.settings = settings;
-    if (!IsModelImporterMeta(original)) return updated;
-
-    ImporterDraft baseline;
-    baseline.settings = original.settings;
-    EnsureModelImporterDraftDefaults(baseline, original);
-    for (const auto& [key, value] : settings)
+    updated.settings = original.settings;
+    const auto configType = ResolveImporterConfigType(
+        ResolveImporterIdForAsset(original.importerId, {}, original.assetType));
+    auto configInstance = MakeImporterConfigInstance(configType);
+    if (configInstance.IsValid() &&
+        DecodeImporterConfig(configType, settings, configInstance.view, nullptr))
     {
-        const auto found = baseline.settings.find(key);
-        if (found == baseline.settings.end()) continue;
-        bool same = value == found->second;
-        // Native stream edits canonicalize numbers, e.g. 1.0 becomes 1.
-        // Preserve unchanged source spelling as well as absent UI defaults.
-        if (!same && ImporterSettingType(key, found->second) == NLS_TYPEOF(double))
-        {
-            char *beforeEnd = nullptr, *afterEnd = nullptr;
-            const auto before = std::strtod(found->second.c_str(), &beforeEnd);
-            const auto after = std::strtod(value.c_str(), &afterEnd);
-            same = beforeEnd != found->second.c_str() && *beforeEnd == '\0' &&
-                afterEnd != value.c_str() && *afterEnd == '\0' &&
-                std::isfinite(before) && std::isfinite(after) && before == after;
-        }
-        if (!same) continue;
-        if (const auto persisted = original.settings.find(key); persisted != original.settings.end())
-            updated.settings[key] = persisted->second;
-        else
-            updated.settings.erase(key);
+        std::map<std::string, std::string> encoded = original.settings;
+        // Default omission drops only keys that a field value has returned to
+        // its C++ default. Pre-existing keys are then re-merged so an unrelated
+        // edit cannot change an existing .meta line (and therefore the
+        // model-import fingerprint).
+        EncodeImporterConfig(configType, configInstance.view, encoded, nullptr);
+        for (const auto& [key, value] : original.settings)
+            if (!encoded.contains(key))
+                encoded[key] = value;
+        updated.settings = std::move(encoded);
     }
     return updated;
 }
 
-NLS::Render::Resources::Material* ResolveMaterial(const InspectorTargetHandle& handle)
+NLS::Render::Material* ResolveMaterial(const InspectorTargetHandle& handle)
 {
-    if (!NLS::Core::ServiceLocator::Contains<Core::Context>())
+    if (!NLS::Core::ServiceLocator::Contains<Context>())
         return nullptr;
 
-    auto& context = NLS::Core::ServiceLocator::Get<Core::Context>();
+    auto& context = NLS::Core::ServiceLocator::Get<Context>();
     return context.materialManager[NormalizeAssetRelativePath(handle.resourcePath)];
 }
 
-NLS::Render::Resources::Material* FindRegisteredMaterial(const InspectorTargetHandle& handle)
+NLS::Render::Material* FindRegisteredMaterial(const InspectorTargetHandle& handle)
 {
     // Per-frame Inspector queries must never start a material load. The
     // serialized backend owns the one-time load; actions only operate on a
     // material that is already registered.
-    if (!NLS::Core::ServiceLocator::Contains<Core::Context>())
+    if (!NLS::Core::ServiceLocator::Contains<Context>())
         return nullptr;
 
-    auto& context = NLS::Core::ServiceLocator::Get<Core::Context>();
+    auto& context = NLS::Core::ServiceLocator::Get<Context>();
     return context.materialManager.FindRegisteredMaterialByEquivalentArtifactPath(
         NormalizeAssetRelativePath(handle.resourcePath));
 }
@@ -339,30 +495,30 @@ bool IsMaterialTargetAlive(const InspectorTargetHandle& handle)
 
 void MarkMaterialUndoScopeSaved(const InspectorTargetHandle& handle)
 {
-    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::Undo::EditorUndoService>())
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>())
         return;
 
-    NLS::Core::ServiceLocator::Get<NLS::Editor::Undo::EditorUndoService>()
+    NLS::Core::ServiceLocator::Get<NLS::Editor::EditorUndoService>()
         .MarkSaved(MakeInspectorUndoScope(handle));
 }
 
 void ResetMaterialUndoScopeAfterReload(const InspectorTargetHandle& handle)
 {
-    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::Undo::EditorUndoService>())
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>())
         return;
 
-    auto& undo = NLS::Core::ServiceLocator::Get<NLS::Editor::Undo::EditorUndoService>();
+    auto& undo = NLS::Core::ServiceLocator::Get<NLS::Editor::EditorUndoService>();
     const auto scope = MakeInspectorUndoScope(handle);
-    undo.InvalidateScope(scope, NLS::Editor::Undo::UndoInvalidationReason::Reloaded);
+    undo.InvalidateScope(scope, NLS::Editor::UndoInvalidationReason::Reloaded);
     undo.MarkSaved(scope);
 }
 
 void ResetImporterUndoScopeAfterReimport(const InspectorTargetHandle& handle)
 {
-    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::Undo::EditorUndoService>())
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>())
         return;
 
-    auto& undo = NLS::Core::ServiceLocator::Get<NLS::Editor::Undo::EditorUndoService>();
+    auto& undo = NLS::Core::ServiceLocator::Get<NLS::Editor::EditorUndoService>();
     const auto scope = MakeInspectorUndoScope(handle);
     if (!scope.IsValid())
         return;
@@ -370,7 +526,7 @@ void ResetImporterUndoScopeAfterReimport(const InspectorTargetHandle& handle)
     // A manual reimport replaces generated data outside a command's before/
     // after snapshot. It must invalidate this durable asset scope, not the
     // currently selected Inspector target.
-    undo.InvalidateScope(scope, NLS::Editor::Undo::UndoInvalidationReason::AssetReimported);
+    undo.InvalidateScope(scope, NLS::Editor::UndoInvalidationReason::AssetReimported);
     undo.MarkSaved(scope);
 }
 
@@ -399,16 +555,16 @@ bool QueueReimportAsset(
 
     const auto importSynchronously = [&]()
     {
-        if (!NLS::Core::ServiceLocator::Contains<Core::Context>())
+        if (!NLS::Core::ServiceLocator::Contains<Context>())
             return false;
         const auto projectRoot = std::filesystem::path(
-            NLS::Core::ServiceLocator::Get<Core::Context>().projectPath);
-        NLS::Editor::Assets::AssetImporterFacade importer(
-            NLS::Editor::Assets::MakeProjectEditorAssetRoots(projectRoot));
+            NLS::Core::ServiceLocator::Get<Context>().projectPath);
+        NLS::Editor::AssetImporterFacade importer(
+            NLS::Editor::MakeProjectEditorAssetRoots(projectRoot));
         return importer.SaveAndReimport(editorAssetPath);
     };
 
-    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::EditorActions>())
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorActions>())
     {
         bool imported = false;
         std::string completionError;
@@ -455,8 +611,8 @@ bool QueueReimportAsset(
         std::string completionError;
         try
         {
-            NLS::Editor::Assets::AssetImporterFacade importer(
-                NLS::Editor::Assets::MakeProjectEditorAssetRoots(projectRoot));
+            NLS::Editor::AssetImporterFacade importer(
+                NLS::Editor::MakeProjectEditorAssetRoots(projectRoot));
             importer.SetResidentPrefabPreviewRegistry(residentPrefabPreviewRegistry);
             // The task must not retain Context-owned objects (in particular
             // ImportProgressTracker) across frames. Inspector state already
@@ -465,7 +621,7 @@ bool QueueReimportAsset(
             imported = importer.SaveAndReimport(editorAssetPath);
             if (!imported)
                 for (const auto& diagnostic : importer.GetDiagnostics())
-                    if (diagnostic.severity == NLS::Core::Assets::AssetDiagnosticSeverity::Error)
+                    if (diagnostic.severity == NLS::Core::AssetDiagnosticSeverity::Error)
                         completionError += diagnostic.code + ": " + diagnostic.message + "\n";
         }
         catch (const std::exception& exception)
@@ -481,9 +637,9 @@ bool QueueReimportAsset(
         // EditorActions owns and drains tracked background work before it is
         // destroyed. Resolve it only at dispatch time so this task captures no
         // raw EditorActions/Context pointer.
-        if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::EditorActions>())
+        if (NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorActions>())
         {
-            NLS::Core::ServiceLocator::Get<NLS::Editor::Core::EditorActions>().DelayAction([
+            NLS::Core::ServiceLocator::Get<NLS::Editor::EditorActions>().DelayAction([
                 completion = std::move(completion),
                 imported,
                 completionError = std::move(completionError)]() mutable
@@ -501,7 +657,7 @@ bool QueueReimportAsset(
 void CompleteImporterReimport(
     const InspectorTargetHandle& handle,
     const uint64_t operationRevision,
-    const std::optional<NLS::Core::Assets::AssetMeta>& rollbackMeta,
+    const std::optional<NLS::Core::AssetMeta>& rollbackMeta,
     const std::filesystem::path& rollbackMetaPath,
     const std::optional<std::map<std::string, std::string>>& appliedSettings,
     const bool imported,
@@ -542,6 +698,7 @@ void CompleteImporterReimport(
         if (appliedSettings.has_value())
         {
             draft.settings = *appliedSettings;
+            AssignDraftConfig(draft, draft.settings);
             draft.dirty = !imported;
             draft.available = true;
         }
@@ -568,11 +725,11 @@ void CompleteImporterReimport(
 struct ImporterApplyUndoState
 {
     InspectorTargetHandle handle;
-    NLS::Core::Assets::AssetMeta before;
-    NLS::Core::Assets::AssetMeta after;
+    NLS::Core::AssetMeta before;
+    NLS::Core::AssetMeta after;
     // This is updated from disk after every successful import because an
     // importer may normalize its metadata while writing the artifact.
-    NLS::Core::Assets::AssetMeta expectedCurrent;
+    NLS::Core::AssetMeta expectedCurrent;
     struct SourceFingerprint
     {
         uintmax_t size = 0u;
@@ -586,7 +743,7 @@ struct ImporterApplyUndoState
     std::optional<SourceFingerprint> sourceFingerprint;
     uint64_t operationGeneration = 0u;
     uint64_t activeOperationGeneration = 0u;
-    NLS::Editor::Undo::UndoPendingToken activePendingToken = 0u;
+    NLS::Editor::UndoPendingToken activePendingToken = 0u;
     uint64_t activeDraftRevision = 0u;
     bool operationActive = false;
 };
@@ -596,7 +753,8 @@ std::optional<ImporterApplyUndoState::SourceFingerprint> ReadImporterSourceFinge
 {
     std::error_code error;
     const auto sourcePath = ResolveAssetSourcePath(handle);
-    if (sourcePath.empty() || !std::filesystem::is_regular_file(sourcePath, error) || error)
+    // The trailing `|| error` restates what `.value` already says for a failed query.
+    if (sourcePath.empty() || !NLS::Core::FilesystemQuery::IsRegularFile(sourcePath).value)
         return std::nullopt;
 
     const auto size = std::filesystem::file_size(sourcePath, error);
@@ -611,7 +769,7 @@ std::optional<ImporterApplyUndoState::SourceFingerprint> ReadImporterSourceFinge
 void ClearImporterApplyOperation(
     const std::shared_ptr<ImporterApplyUndoState>& state,
     const uint64_t operationGeneration,
-    const NLS::Editor::Undo::UndoPendingToken pendingToken,
+    const NLS::Editor::UndoPendingToken pendingToken,
     const uint64_t draftRevision)
 {
     if (state == nullptr || state->activeOperationGeneration != operationGeneration ||
@@ -627,7 +785,7 @@ void ClearImporterApplyOperation(
 bool IsImporterApplyOperationCurrent(
     const std::shared_ptr<ImporterApplyUndoState>& state,
     const uint64_t operationGeneration,
-    const NLS::Editor::Undo::UndoPendingToken pendingToken,
+    const NLS::Editor::UndoPendingToken pendingToken,
     const uint64_t draftRevision)
 {
     if (state == nullptr || !state->operationActive ||
@@ -648,7 +806,7 @@ bool IsImporterApplyOperationCurrent(
 void AbandonInvalidatedImporterApplyOperation(
     const std::shared_ptr<ImporterApplyUndoState>& state,
     const uint64_t operationGeneration,
-    const NLS::Editor::Undo::UndoPendingToken pendingToken,
+    const NLS::Editor::UndoPendingToken pendingToken,
     const uint64_t draftRevision)
 {
     if (state == nullptr || state->activeOperationGeneration != operationGeneration ||
@@ -681,11 +839,11 @@ void AbandonInvalidatedImporterApplyOperation(
 void FinishImporterApplyDraftFailure(
     const std::shared_ptr<ImporterApplyUndoState>& state,
     const uint64_t operationGeneration,
-    const NLS::Editor::Undo::UndoPendingToken pendingToken,
+    const NLS::Editor::UndoPendingToken pendingToken,
     const uint64_t draftRevision,
-    const NLS::Editor::Undo::UndoDirection direction,
-    const NLS::Core::Assets::AssetMeta& attempted,
-    const NLS::Core::Assets::AssetMeta& restored,
+    const NLS::Editor::UndoDirection direction,
+    const NLS::Core::AssetMeta& attempted,
+    const NLS::Core::AssetMeta& restored,
     std::string error)
 {
     if (state == nullptr || state->activeOperationGeneration != operationGeneration ||
@@ -705,13 +863,13 @@ void FinishImporterApplyDraftFailure(
             ++draft.revision;
             draft.available = true;
 
-            if (direction == NLS::Editor::Undo::UndoDirection::Redo)
+            if (direction == NLS::Editor::UndoDirection::Redo)
             {
                 // The command was not recorded (or Redo did not advance), so
                 // keep the requested after-state as a retryable Inspector
                 // draft.
                 draft.settings = attempted.settings;
-                EnsureModelImporterDraftDefaults(draft, attempted);
+                AssignDraftConfig(draft, attempted.settings);
                 draft.dirty = true;
             }
             else
@@ -721,7 +879,7 @@ void FinishImporterApplyDraftFailure(
                 // the restored committed state visible so the same Undo
                 // operation can retry.
                 draft.settings = restored.settings;
-                EnsureModelImporterDraftDefaults(draft, restored);
+                AssignDraftConfig(draft, restored.settings);
                 draft.dirty = false;
             }
 
@@ -736,24 +894,24 @@ void FinishImporterApplyDraftFailure(
 
 void CompleteImporterApplyUndo(
     const std::shared_ptr<ImporterApplyUndoState>& state,
-    const NLS::Editor::Undo::UndoExecutionContext& context,
+    const NLS::Editor::UndoExecutionContext& context,
     const uint64_t operationGeneration,
-    const NLS::Editor::Undo::UndoPendingToken pendingToken,
+    const NLS::Editor::UndoPendingToken pendingToken,
     const uint64_t draftRevision,
-    const NLS::Editor::Undo::UndoDirection direction,
-    const NLS::Core::Assets::AssetMeta& attempted,
-    const NLS::Core::Assets::AssetMeta& restored,
+    const NLS::Editor::UndoDirection direction,
+    const NLS::Core::AssetMeta& attempted,
+    const NLS::Core::AssetMeta& restored,
     const std::filesystem::path& metaPath,
     const bool imported,
     std::string error,
-    NLS::Editor::Undo::UndoCompletion completion)
+    NLS::Editor::UndoCompletion completion)
 {
     // Reimport completes after the command's initial Apply scope has returned.
     // Establish the original mutation context and retain the service-owned
     // validity lease for every delayed metadata/draft mutation. Scope
     // invalidation closes the lease gate before it returns, so a stale worker
     // completion cannot overwrite a newly reloaded asset.
-    const NLS::Editor::Undo::ScopedEditorUndoMutationContext mutationContext(context);
+    const NLS::Editor::ScopedEditorUndoMutationContext mutationContext(context);
     auto mutationLease = context.TryAcquireOperationMutation();
     if (!mutationLease)
     {
@@ -761,7 +919,7 @@ void CompleteImporterApplyUndo(
         AbandonInvalidatedImporterApplyOperation(state, operationGeneration, pendingToken, draftRevision);
         if (completion)
         {
-            completion(NLS::Editor::Undo::UndoCompletionResult::Failed(
+            completion(NLS::Editor::UndoCompletionResult::Failed(
                 "The importer reimport completion was invalidated."));
         }
         return;
@@ -773,7 +931,7 @@ void CompleteImporterApplyUndo(
         mutationLease.Release();
         if (completion)
         {
-            completion(NLS::Editor::Undo::UndoCompletionResult::Failed(
+            completion(NLS::Editor::UndoCompletionResult::Failed(
                 "The importer reimport completion is stale."));
         }
         return;
@@ -781,10 +939,10 @@ void CompleteImporterApplyUndo(
 
     bool completed = imported;
     bool rollbackSucceeded = true;
-    std::optional<NLS::Core::Assets::AssetMeta> persisted;
+    std::optional<NLS::Core::AssetMeta> persisted;
     if (completed)
     {
-        persisted = NLS::Core::Assets::AssetMeta::Load(metaPath);
+        persisted = NLS::Core::AssetMeta::Load(metaPath);
         if (!persisted.has_value() || persisted->id != restored.id)
         {
             completed = false;
@@ -803,7 +961,7 @@ void CompleteImporterApplyUndo(
             AbandonInvalidatedImporterApplyOperation(state, operationGeneration, pendingToken, draftRevision);
             if (completion)
             {
-                completion(NLS::Editor::Undo::UndoCompletionResult::Failed(
+                completion(NLS::Editor::UndoCompletionResult::Failed(
                     "The importer reimport completion was invalidated."));
             }
             return;
@@ -826,7 +984,7 @@ void CompleteImporterApplyUndo(
             error);
         mutationLease.Release();
         if (completion)
-            completion(NLS::Editor::Undo::UndoCompletionResult::Failed(std::move(error), !rollbackSucceeded));
+            completion(NLS::Editor::UndoCompletionResult::Failed(std::move(error), !rollbackSucceeded));
         return;
     }
 
@@ -848,11 +1006,11 @@ void CompleteImporterApplyUndo(
             ++draft.revision;
             draft.available = true;
             draft.settings = persisted->settings;
-            EnsureModelImporterDraftDefaults(draft, *persisted);
+            AssignDraftConfig(draft, persisted->settings);
             draft.dirty = false;
             draft.lastError.clear();
 
-            if (direction == NLS::Editor::Undo::UndoDirection::Redo)
+            if (direction == NLS::Editor::UndoDirection::Redo)
                 state->after = *persisted;
             else
                 state->before = *persisted;
@@ -867,7 +1025,7 @@ void CompleteImporterApplyUndo(
         mutationLease.Release();
         if (completion)
         {
-            completion(NLS::Editor::Undo::UndoCompletionResult::Failed(
+            completion(NLS::Editor::UndoCompletionResult::Failed(
                 "The importer reimport completion was superseded."));
         }
         return;
@@ -875,17 +1033,17 @@ void CompleteImporterApplyUndo(
 
     mutationLease.Release();
     if (completion)
-        completion(NLS::Editor::Undo::UndoCompletionResult::Succeeded());
+        completion(NLS::Editor::UndoCompletionResult::Succeeded());
 }
 
-class ImporterApplyUndoCommand final : public NLS::Editor::Undo::IEditorUndoCommand
+class ImporterApplyUndoCommand final : public NLS::Editor::IEditorUndoCommand
 {
 public:
     ImporterApplyUndoCommand(
-        NLS::Editor::Undo::UndoCommandInfo info,
+        NLS::Editor::UndoCommandInfo info,
         InspectorTargetHandle handle,
-        NLS::Core::Assets::AssetMeta before,
-        NLS::Core::Assets::AssetMeta after)
+        NLS::Core::AssetMeta before,
+        NLS::Core::AssetMeta after)
         : m_info(std::move(info))
         , m_state(std::make_shared<ImporterApplyUndoState>())
     {
@@ -898,7 +1056,7 @@ public:
         m_state->sourceFingerprint = ReadImporterSourceFingerprint(m_state->handle);
     }
 
-    [[nodiscard]] NLS::Editor::Undo::UndoCommandInfo GetInfo() const override
+    [[nodiscard]] NLS::Editor::UndoCommandInfo GetInfo() const override
     {
         return m_info;
     }
@@ -908,18 +1066,18 @@ public:
         return true;
     }
 
-    [[nodiscard]] NLS::Editor::Undo::UndoValidationResult Validate(
-        NLS::Editor::Undo::UndoDirection,
-        const NLS::Editor::Undo::UndoExecutionContext&) const override
+    [[nodiscard]] NLS::Editor::UndoValidationResult Validate(
+        NLS::Editor::UndoDirection,
+        const NLS::Editor::UndoExecutionContext&) const override
     {
         if (m_state == nullptr || m_state->operationActive)
         {
-            return NLS::Editor::Undo::UndoValidationResult::Conflict(
+            return NLS::Editor::UndoValidationResult::Conflict(
                 "The importer command is already reimporting this asset.");
         }
         if (!IsImporterTargetAlive(m_state->handle))
         {
-            return NLS::Editor::Undo::UndoValidationResult::Stale(
+            return NLS::Editor::UndoValidationResult::Stale(
                 "The importer source asset no longer exists.");
         }
 
@@ -927,19 +1085,19 @@ public:
         if (!m_state->sourceFingerprint.has_value() || !sourceFingerprint.has_value() ||
             *sourceFingerprint != *m_state->sourceFingerprint)
         {
-            return NLS::Editor::Undo::UndoValidationResult::Conflict(
+            return NLS::Editor::UndoValidationResult::Conflict(
                 "The source asset changed outside the Undo timeline.");
         }
 
         const auto current = LoadImporterMeta(m_state->handle);
         if (!current.has_value() || current->id != m_state->before.id)
         {
-            return NLS::Editor::Undo::UndoValidationResult::Stale(
+            return NLS::Editor::UndoValidationResult::Stale(
                 "The importer metadata now belongs to a different asset.");
         }
         if (*current != m_state->expectedCurrent)
         {
-            return NLS::Editor::Undo::UndoValidationResult::Conflict(
+            return NLS::Editor::UndoValidationResult::Conflict(
                 "The importer metadata changed outside the Undo timeline.");
         }
 
@@ -947,56 +1105,56 @@ public:
         const auto& draft = EnsureImporterDraftLocked(m_state->handle);
         const auto editorAssetPath = ToEditorAssetPath(m_state->handle);
         if (draft.reimportQueued ||
-            (!editorAssetPath.empty() && NLS::Editor::Assets::AssetImporterFacade::IsReimportInProgress(editorAssetPath)))
+            (!editorAssetPath.empty() && NLS::Editor::AssetImporterFacade::IsReimportInProgress(editorAssetPath)))
         {
-            return NLS::Editor::Undo::UndoValidationResult::Conflict(
+            return NLS::Editor::UndoValidationResult::Conflict(
                 "The importer is already reimporting this asset.");
         }
-        return NLS::Editor::Undo::UndoValidationResult::Ready();
+        return NLS::Editor::UndoValidationResult::Ready();
     }
 
-    NLS::Editor::Undo::UndoStartResult Apply(
-        const NLS::Editor::Undo::UndoDirection direction,
-        const NLS::Editor::Undo::UndoExecutionContext& context,
-        NLS::Editor::Undo::UndoCompletion completion) override
+    NLS::Editor::UndoStartResult Apply(
+        const NLS::Editor::UndoDirection direction,
+        const NLS::Editor::UndoExecutionContext& context,
+        NLS::Editor::UndoCompletion completion) override
     {
         const auto validation = Validate(direction, context);
-        if (validation.state != NLS::Editor::Undo::UndoValidationState::Ready)
-            return NLS::Editor::Undo::UndoStartResult::Failed(validation.message);
+        if (validation.state != NLS::Editor::UndoValidationState::Ready)
+            return NLS::Editor::UndoStartResult::Failed(validation.message);
 
-        auto attempted = direction == NLS::Editor::Undo::UndoDirection::Redo
+        auto attempted = direction == NLS::Editor::UndoDirection::Redo
             ? m_state->after
             : m_state->before;
         const auto restored = m_state->expectedCurrent;
         const auto sourcePath = ResolveAssetSourcePath(m_state->handle);
-        const auto metaPath = NLS::Core::Assets::GetAssetMetaPath(sourcePath);
+        const auto metaPath = NLS::Core::GetAssetMetaPath(sourcePath);
         const auto editorAssetPath = ToEditorAssetPath(m_state->handle);
-        bool distanceFieldsOnly = attempted.assetType == NLS::Core::Assets::AssetType::ModelScene &&
-            NLS::Core::Assets::ComputeModelImportSettingsFingerprint(attempted) ==
-                NLS::Core::Assets::ComputeModelImportSettingsFingerprint(restored) &&
-            NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::EditorActions>();
+        bool distanceFieldsOnly = attempted.assetType == NLS::Core::AssetType::ModelScene &&
+            NLS::Core::ComputeModelImportSettingsFingerprint(attempted) ==
+                NLS::Core::ComputeModelImportSettingsFingerprint(restored) &&
+            NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorActions>();
         std::string distanceFieldSourceIdentity;
         if (distanceFieldsOnly)
         {
-            const auto database = EDITOR_PANEL(NLS::Editor::Panels::AssetBrowser, "Asset Browser").GetAssetDatabaseSnapshot();
-            const auto manifest = database ? database->GetArtifactManifestForAssetPath(editorAssetPath) : std::nullopt;
+            const auto database = EDITOR_PANEL(NLS::Editor::AssetBrowser, "Asset Browser").GetAssetDatabaseSnapshot();
+            const auto manifest = database ? NLS::Editor::AssetDatabase::GetPublishedManifest(*database, editorAssetPath, {}) : std::nullopt;
             distanceFieldsOnly = manifest && std::any_of(manifest->subAssets.begin(),manifest->subAssets.end(),
-                [](const auto& artifact){return artifact.artifactType==NLS::Core::Assets::ArtifactType::Mesh;});
+                [](const auto& artifact){return artifact.artifactType==NLS::Core::ArtifactType::Mesh;});
             if (distanceFieldsOnly)
             {
-                distanceFieldSourceIdentity=NLS::Render::DistanceField::DistanceFieldSourceManifestIdentity(*manifest);
+                distanceFieldSourceIdentity=NLS::Render::DistanceFieldSourceManifestIdentity(*manifest);
                 if (!restored.settings.contains("NULLUS_IMPORTER_DIRTY"))
                     attempted.settings.erase("NULLUS_IMPORTER_DIRTY");
             }
         }
-        const auto previousMetaStamp=NLS::Editor::Assets::DistanceFieldBuildService::MetadataStamp(metaPath);
+        const auto previousMetaStamp=NLS::Editor::DistanceFieldBuildService::MetadataStamp(metaPath);
         const auto distanceFieldResolution = attempted.settings.find("DISTANCE_FIELD_RESOLUTION_SCALE");
         NLS_LOG_INFO("Importer Apply: " + editorAssetPath + " distanceFieldResolution=" +
             (distanceFieldResolution == attempted.settings.end() ? std::string("inherit") : distanceFieldResolution->second));
         // Saving the draft wakes the file watcher before the background task
         // starts. Reserve the import through its completion so that watcher
         // work cannot import the intermediate metadata or invalidate this Undo.
-        auto reimportGuard = std::make_shared<NLS::Editor::Assets::AssetImporterFacade::ScopedReimportInProgress>(editorAssetPath);
+        auto reimportGuard = std::make_shared<NLS::Editor::AssetImporterFacade::ScopedReimportInProgress>(editorAssetPath);
         if (sourcePath.empty() || !attempted.Save(metaPath))
         {
             constexpr std::string_view message = "The importer metadata could not be saved for reimport.";
@@ -1005,18 +1163,18 @@ public:
                 auto& draft = EnsureImporterDraftLocked(m_state->handle);
                 draft.lastError = message;
             }
-            return NLS::Editor::Undo::UndoStartResult::Failed(std::string(message));
+            return NLS::Editor::UndoStartResult::Failed(std::string(message));
         }
 
         if (distanceFieldsOnly)
         {
-            NLS::Editor::Assets::DistanceFieldBuildRequest request;
+            NLS::Editor::DistanceFieldBuildRequest request;
             request.projectRoot=EDITOR_EXEC(GetContext()).projectPath;request.assetPath=editorAssetPath;
             request.previousMetaStamp=previousMetaStamp;request.sourceIdentityHint=std::move(distanceFieldSourceIdentity);
-            if (!NLS::Editor::Assets::DistanceFieldBuildService::Queue(std::move(request)))
+            if (!NLS::Editor::DistanceFieldBuildService::Queue(std::move(request)))
             {
                 const bool rollbackSucceeded=restored.Save(metaPath);
-                return NLS::Editor::Undo::UndoStartResult::Failed("The distance field build could not be queued.",!rollbackSucceeded);
+                return NLS::Editor::UndoStartResult::Failed("The distance field build could not be queued.",!rollbackSucceeded);
             }
             // Settings commit immediately. Undo/Redo queues a new generation;
             // an older background build cannot publish over the restored recipe.
@@ -1025,10 +1183,10 @@ public:
                 std::lock_guard lock(g_importerDraftMutex);
                 auto& draft=EnsureImporterDraftLocked(m_state->handle);
                 draft.settings=attempted.settings;draft.dirty=false;draft.available=true;
-                EnsureModelImporterDraftDefaults(draft, attempted);
+                AssignDraftConfig(draft, attempted.settings);
                 draft.reimportQueued=false;draft.lastError.clear();++draft.revision;
             }
-            return NLS::Editor::Undo::UndoStartResult::Completed();
+            return NLS::Editor::UndoStartResult::Completed();
         }
 
         uint64_t draftRevision = 0u;
@@ -1038,7 +1196,7 @@ public:
             if (draft.reimportQueued)
             {
                 const bool rollbackSucceeded = restored.Save(metaPath);
-                return NLS::Editor::Undo::UndoStartResult::Failed(
+                return NLS::Editor::UndoStartResult::Failed(
                     "The importer began reimporting before the Undo command could start.",
                     !rollbackSucceeded);
             }
@@ -1086,7 +1244,7 @@ public:
             },
             error);
         if (queued)
-            return NLS::Editor::Undo::UndoStartResult::Pending();
+            return NLS::Editor::UndoStartResult::Pending();
 
         const bool rollbackSucceeded = restored.Save(metaPath);
         FinishImporterApplyDraftFailure(
@@ -1098,47 +1256,110 @@ public:
             attempted,
             restored,
             error);
-        return NLS::Editor::Undo::UndoStartResult::Failed(
+        return NLS::Editor::UndoStartResult::Failed(
             error.empty() ? "The importer reimport could not be queued." : std::move(error),
             !rollbackSucceeded);
     }
 
-    bool TryMergeFrom(const NLS::Editor::Undo::IEditorUndoCommand&) override
+    bool TryMergeFrom(const NLS::Editor::IEditorUndoCommand&) override
     {
         // Importing writes an artifact and is intentionally never time-merged.
         return false;
     }
 
 private:
-    NLS::Editor::Undo::UndoCommandInfo m_info;
+    NLS::Editor::UndoCommandInfo m_info;
     std::shared_ptr<ImporterApplyUndoState> m_state;
 };
 } // namespace
 
 namespace ImporterDraftStreamDetail
 {
-struct Snapshot
-{
-    std::map<std::string, std::string> settings;
-    bool available = false;
-    bool reimporting = false;
-    uint64_t revision = 0u;
-};
+using Snapshot = ImporterDraftSnapshot;
 
-meta::Type SettingType(const std::string& name, const std::string& value)
+static std::optional<NLS::Core::AssetMeta> RefreshPersistedSettings(ImporterDraft& draft, const InspectorTargetHandle& handle)
 {
-    return ImporterSettingType(name, value);
+    // Detect an external .meta rewrite without discarding local work. The
+    // Inspector surfaces the conflict and Apply/Revert reconcile it explicitly.
+    const auto meta = LoadImporterMeta(handle);
+    if (meta.has_value())
+    {
+        const auto fingerprint = MetaContentFingerprint(meta->settings);
+        if (draft.persistedFingerprint.empty())
+            draft.persistedFingerprint = fingerprint;
+        else if (fingerprint == draft.persistedFingerprint)
+        {
+            if (draft.externallyModified)
+            {
+                draft.externallyModified = false;
+                ++draft.valueRevision;
+            }
+        }
+        else
+        {
+            if (draft.dirty || draft.reimportQueued)
+            {
+                if (!draft.externallyModified)
+                    ++draft.valueRevision;
+                draft.externallyModified = true;
+            }
+            else
+            {
+                draft.settings = meta->settings;
+                std::string loadError;
+                if (!LoadImporterInstance(draft, draft.importerKey, draft.settings, &loadError) && !loadError.empty())
+                    draft.lastError = std::move(loadError);
+                draft.persistedFingerprint = fingerprint;
+                draft.externallyModified = false;
+                ++draft.valueRevision;
+            }
+        }
+    }
+    return meta;
 }
 
-Snapshot Read(const InspectorTargetHandle& handle)
+ImporterDraftSnapshot Read(const InspectorTargetHandle& handle)
 {
     std::lock_guard lock(g_importerDraftMutex);
-    const auto& draft = EnsureImporterDraftLocked(handle);
-    return {draft.settings,
-        draft.available && IsImporterTargetAlive(handle),
-        draft.reimportQueued ||
-            NLS::Editor::Assets::AssetImporterFacade::IsReimportInProgress(ToEditorAssetPath(handle)),
-        draft.revision};
+    auto& draft = EnsureImporterDraftLocked(handle);
+    if (!draft.available)
+    {
+        ImporterDraftSnapshot unavailable;
+        unavailable.configType = draft.configType;
+        unavailable.error = draft.lastError;
+        return unavailable;
+    }
+
+    const auto meta = RefreshPersistedSettings(draft, handle);
+
+    Snapshot snapshot;
+    snapshot.settings = draft.settings;
+    snapshot.configType = draft.configType;
+    snapshot.config = DraftConfig(draft);
+    snapshot.available = IsImporterTargetAlive(handle);
+    snapshot.reimporting = draft.reimportQueued ||
+        NLS::Editor::AssetImporterFacade::IsReimportInProgress(ToEditorAssetPath(handle));
+    // The registry owns the live reflected configuration, so dirtiness is
+    // "live instance values differ from what .meta persists".
+    snapshot.dirty = draft.dirty;
+    if (const auto* config = DraftConfig(draft);
+        config != nullptr && draft.configType.IsValid())
+    {
+        const std::map<std::string, std::string> emptySettings;
+        const auto& persistedSettings = meta ? meta->settings : emptySettings;
+        auto persistedInstance = MakeImporterConfigInstance(draft.configType);
+        if (persistedInstance.IsValid() &&
+            DecodeImporterConfig(draft.configType, persistedSettings, persistedInstance.view, nullptr))
+        {
+            snapshot.dirty = !ImporterConfigEquals(
+                draft.configType, *config, persistedInstance.view);
+        }
+    }
+    snapshot.externallyModified = draft.externallyModified;
+    snapshot.structureRevision = draft.structureRevision;
+    snapshot.valueRevision = draft.valueRevision;
+    snapshot.error = draft.lastError;
+    return snapshot;
 }
 
 bool Write(const InspectorTargetHandle& handle, std::map<std::string, std::string> settings)
@@ -1146,13 +1367,23 @@ bool Write(const InspectorTargetHandle& handle, std::map<std::string, std::strin
     if (!IsImporterTargetAlive(handle))
         return false;
 
+    const auto meta = LoadImporterMeta(handle);
     std::map<std::string, std::string> persisted;
     bool hasPersistedSettings = false;
-    if (const auto meta = LoadImporterMeta(handle); meta.has_value())
+    if (meta.has_value())
     {
         ImporterDraft baseline;
         baseline.settings = meta->settings;
-        EnsureModelImporterDraftDefaults(baseline, *meta);
+        if (IsModelImporterMeta(*meta))
+        {
+            auto normalizedMeta = *meta;
+            normalizedMeta.settings = baseline.settings;
+            StoreModelLODInspectorSettings(normalizedMeta.settings,
+                BuildModelLODInspectorView(normalizedMeta.settings));
+            StoreModelTextureResolutionSettings(normalizedMeta,
+                LoadModelTextureResolutionSettings(normalizedMeta));
+            baseline.settings = normalizedMeta.settings;
+        }
         persisted = std::move(baseline.settings);
         hasPersistedSettings = true;
     }
@@ -1160,17 +1391,41 @@ bool Write(const InspectorTargetHandle& handle, std::map<std::string, std::strin
     std::lock_guard lock(g_importerDraftMutex);
     auto& draft = EnsureImporterDraftLocked(handle);
     if (!draft.available || draft.reimportQueued ||
-        NLS::Editor::Assets::AssetImporterFacade::IsReimportInProgress(ToEditorAssetPath(handle)))
+        NLS::Editor::AssetImporterFacade::IsReimportInProgress(ToEditorAssetPath(handle)))
     {
         return false;
     }
     if (draft.settings == settings)
         return true;
 
+    // The reflected configuration instance is rebuilt from the new stream map
+    // so both representations stay in lockstep. Unknown keys survive. Loading it
+    // into the registry keeps the live importer object authoritative for this asset.
+    std::string loadError;
+    if (!LoadImporterInstance(draft, draft.importerKey, settings, &loadError))
+    {
+        draft.lastError = loadError.empty()
+            ? "The importer configuration could not be decoded."
+            : std::move(loadError);
+        return false;
+    }
+
+    // dirty compares effective values: the stream carries the full value set
+    // while .meta only stores overrides, so a byte comparison would always
+    // report a change.
+    bool dirty = !hasPersistedSettings;
+    if (const auto* config = DraftConfig(draft); config != nullptr && hasPersistedSettings)
+    {
+        auto persistedConfig = MakeImporterConfigInstance(draft.configType);
+        std::string persistedError;
+        DecodeImporterConfig(draft.configType, persisted, persistedConfig.view, &persistedError);
+        dirty = !ImporterConfigEquals(draft.configType, *config, persistedConfig.view);
+    }
+
     draft.settings = std::move(settings);
-    draft.dirty = !hasPersistedSettings || draft.settings != persisted;
+    draft.dirty = dirty;
     draft.lastError.clear();
-    ++draft.revision;
+    ++draft.valueRevision;
     return true;
 }
 
@@ -1187,29 +1442,49 @@ uint64_t SchemaSignature(const Snapshot& snapshot)
             hash *= prime;
         }
     };
+    // Structure only: the reflected field layout plus extension key names.
+    // Values deliberately do not participate, so ordinary numeric edits never
+    // rebuild the TypeTree.
+    if (!snapshot.configType.IsValid())
+        return 1u;
+    append(snapshot.configType.GetName());
+    for (const auto& field : snapshot.configType.GetFields())
+    {
+        append(field.GetName());
+        append(field.GetType().GetName());
+    }
+    const auto known = EnumerateImporterConfigFields(snapshot.configType);
     for (const auto& [key, value] : snapshot.settings)
     {
-        append(key);
-        append(SettingType(key, value).GetName());
+        static_cast<void>(value);
+        const auto reflected = std::any_of(known.begin(), known.end(), [&key](const auto& entry)
+        {
+            return std::find(entry.metaKeys.begin(), entry.metaKeys.end(), key) != entry.metaKeys.end();
+        });
+        if (!reflected)
+            append(key);
     }
     return hash == 0u ? 1u : hash;
 }
 
 bool IsCompatible(const Snapshot& left, const Snapshot& right)
 {
-    if (!left.available || !right.available || left.settings.size() != right.settings.size())
+    if (!left.available || !right.available)
         return false;
-    auto leftIt = left.settings.begin();
-    auto rightIt = right.settings.begin();
-    for (; leftIt != left.settings.end(); ++leftIt, ++rightIt)
-    {
-        if (leftIt->first != rightIt->first ||
-            SettingType(leftIt->first, leftIt->second) != SettingType(rightIt->first, rightIt->second))
-        {
-            return false;
-        }
-    }
-    return true;
+    if (left.configType != right.configType)
+        return false;
+    return SchemaSignature(left) == SchemaSignature(right);
+}
+
+std::vector<std::string> ReflectedFieldNames(const meta::Type configType)
+{
+    std::vector<std::string> result;
+    if (!configType.IsValid() || !configType.IsClass())
+        return result;
+    for (const auto& field : configType.GetFields())
+        if (field.IsValid())
+            result.push_back(field.GetName());
+    return result;
 }
 } // namespace ImporterDraftStreamDetail
 
@@ -1217,41 +1492,51 @@ ImporterEditingState ReadImporterEditingState(const InspectorTargetHandle& targe
 {
     if (target.kind != InspectorTargetKind::AssetImporter) return {};
     std::lock_guard lock(g_importerDraftMutex);
-    const auto& draft = EnsureImporterDraftLocked(target);
-    return {draft.settings, draft.available && IsImporterTargetAlive(target), draft.dirty,
-        draft.reimportQueued || NLS::Editor::Assets::AssetImporterFacade::IsReimportInProgress(ToEditorAssetPath(target)),
-        draft.revision, draft.lastError};
+    auto& draft = EnsureImporterDraftLocked(target);
+    ImporterEditingState state;
+    // draft.settings is materialized from the registry-owned importer instance
+    // on every load/edit, so it already reflects Native-backend writes. Re-encoding
+    // here would re-emit reflected defaults (alphaThreshold = 0.5) into maps that
+    // other tools validate as integer .meta spellings.
+    state.settings = draft.settings;
+    state.available = draft.available && IsImporterTargetAlive(target);
+    state.dirty = draft.dirty;
+    state.reimporting = draft.reimportQueued ||
+        NLS::Editor::AssetImporterFacade::IsReimportInProgress(ToEditorAssetPath(target));
+    state.revision = draft.revision;
+    state.error = draft.lastError;
+    return state;
 }
 
 namespace
 {
-class ImporterDraftEditCommand final : public Undo::IEditorUndoCommand
+class ImporterDraftEditCommand final : public IEditorUndoCommand
 {
 public:
     InspectorTargetHandle target;
-    Undo::UndoCommandInfo info;
+    UndoCommandInfo info;
     std::map<std::string,std::string> before,after;
-    Undo::UndoCommandInfo GetInfo() const override { return info; }
-    Undo::UndoValidationResult Validate(Undo::UndoDirection direction,const Undo::UndoExecutionContext&) const override
+    UndoCommandInfo GetInfo() const override { return info; }
+    UndoValidationResult Validate(UndoDirection direction,const UndoExecutionContext&) const override
     {
         const auto current = ReadImporterEditingState(target);
-        if (!current.available) return Undo::UndoValidationResult::Stale("The importer asset was closed or removed.");
+        if (!current.available) return UndoValidationResult::Stale("The importer asset was closed or removed.");
         if (const auto meta = LoadImporterMeta(target); meta && !target.assetId.empty() && meta->id.ToString() != target.assetId)
-            return Undo::UndoValidationResult::Stale("The source path now belongs to another asset.");
-        if (current.reimporting) return Undo::UndoValidationResult::Conflict("The asset is currently reimporting.");
-        if (current.settings != (direction == Undo::UndoDirection::Undo ? after : before))
-            return Undo::UndoValidationResult::Conflict("Importer settings changed outside this edit.");
-        return Undo::UndoValidationResult::Ready();
+            return UndoValidationResult::Stale("The source path now belongs to another asset.");
+        if (current.reimporting) return UndoValidationResult::Conflict("The asset is currently reimporting.");
+        if (current.settings != (direction == UndoDirection::Undo ? after : before))
+            return UndoValidationResult::Conflict("Importer settings changed outside this edit.");
+        return UndoValidationResult::Ready();
     }
-    Undo::UndoStartResult Apply(Undo::UndoDirection direction,const Undo::UndoExecutionContext& context,Undo::UndoCompletion) override
+    UndoStartResult Apply(UndoDirection direction,const UndoExecutionContext& context,UndoCompletion) override
     {
         const auto checked = Validate(direction,context);
-        if (checked.state != Undo::UndoValidationState::Ready) return Undo::UndoStartResult::Failed(checked.message);
-        if (!ImporterDraftStreamDetail::Write(target,direction == Undo::UndoDirection::Undo ? before : after))
-            return Undo::UndoStartResult::Failed("Importer settings could not be updated.");
-        return Undo::UndoStartResult::Completed();
+        if (checked.state != UndoValidationState::Ready) return UndoStartResult::Failed(checked.message);
+        if (!ImporterDraftStreamDetail::Write(target,direction == UndoDirection::Undo ? before : after))
+            return UndoStartResult::Failed("Importer settings could not be updated.");
+        return UndoStartResult::Completed();
     }
-    bool TryMergeFrom(const Undo::IEditorUndoCommand& value) override
+    bool TryMergeFrom(const IEditorUndoCommand& value) override
     {
         const auto* next = dynamic_cast<const ImporterDraftEditCommand*>(&value);
         if (!next || target != next->target || info.scopes != next->info.scopes || after != next->before) return false;
@@ -1266,7 +1551,7 @@ public:
 };
 }
 
-bool EditImporterSettings(Undo::EditorUndoService& undo,const InspectorTargetHandle& target,
+bool EditImporterSettings(EditorUndoService& undo,const InspectorTargetHandle& target,
     const std::map<std::string,std::string>& expected,std::map<std::string,std::string> replacement,
     std::string label,std::string mergeKey,std::string& error)
 {
@@ -1303,7 +1588,7 @@ bool AssetTargetAdapter::CanBuild(const InspectorTargetSet& targets) const
 
 uint64_t AssetTargetAdapter::GetStructureVersion(const InspectorTargetSet& targets) const
 {
-    NLS_PROFILE_NAMED_SCOPE("Inspector::AssetTargetAdapter::GetStructureVersion");
+    NLS_PROFILE_NAMED_SCOPE("AssetTargetAdapter::GetStructureVersion");
     const auto* target = targets.Primary();
     if (target == nullptr)
         return 0u;
@@ -1325,16 +1610,19 @@ uint64_t AssetTargetAdapter::GetStructureVersion(const InspectorTargetSet& targe
 
     std::error_code error;
     const auto sourcePath = ResolveAssetSourcePath(*target);
-    const auto metaPath = NLS::Core::Assets::GetAssetMetaPath(sourcePath);
-    if (std::filesystem::exists(metaPath, error) && !error)
+    const auto metaPath = NLS::Core::GetAssetMetaPath(sourcePath);
+    if (NLS::Core::FilesystemQuery::Exists(metaPath).value)
     {
         version ^= static_cast<uint64_t>(std::filesystem::file_size(metaPath, error));
         error.clear();
         version ^= static_cast<uint64_t>(std::filesystem::last_write_time(metaPath, error).time_since_epoch().count());
     }
     {
+        // Only structural changes rebuild the property projection. Value edits
+        // bump valueRevision, which the SerializedObject data generation
+        // already covers, so typing in a numeric field never recreates the tree.
         std::lock_guard lock(g_importerDraftMutex);
-        version ^= EnsureImporterDraftLocked(*target).revision;
+        version ^= EnsureImporterDraftLocked(*target).structureRevision;
     }
     return version;
 }
@@ -1343,7 +1631,7 @@ InspectorPresentation AssetTargetAdapter::BuildPresentation(
     const InspectorTargetSet& targets,
     const InspectorBuildContext& context) const
 {
-    NLS_PROFILE_NAMED_SCOPE("Inspector::AssetTargetAdapter::BuildPresentation");
+    NLS_PROFILE_NAMED_SCOPE("AssetTargetAdapter::BuildPresentation");
     InspectorPresentation presentation;
     auto& tree = presentation;
     tree.targets = targets;
@@ -1376,7 +1664,7 @@ InspectorPresentation AssetTargetAdapter::BuildPresentation(
 
 std::vector<InspectorTargetAction> AssetTargetAdapter::GetActions(const InspectorTargetSet& targets) const
 {
-    NLS_PROFILE_NAMED_SCOPE("Inspector::AssetTargetAdapter::GetActions");
+    NLS_PROFILE_NAMED_SCOPE("AssetTargetAdapter::GetActions");
     const auto* target = targets.Primary();
     if (target == nullptr)
         return {};
@@ -1397,7 +1685,7 @@ std::vector<InspectorTargetAction> AssetTargetAdapter::GetActions(const Inspecto
     const bool alive = draft.available && IsImporterTargetAlive(*target);
     const auto editorPath = ToEditorAssetPath(*target);
     const bool reimporting = draft.reimportQueued ||
-        (!editorPath.empty() && NLS::Editor::Assets::AssetImporterFacade::IsReimportInProgress(editorPath));
+        (!editorPath.empty() && NLS::Editor::AssetImporterFacade::IsReimportInProgress(editorPath));
     if (reimporting)
     {
         return {
@@ -1427,9 +1715,9 @@ bool AssetTargetAdapter::ExecuteAction(
 
     if (target->kind == InspectorTargetKind::Material)
     {
-        if (NLS::Core::ServiceLocator::Contains<Materials::MaterialEditingService>())
+        if (NLS::Core::ServiceLocator::Contains<MaterialEditingService>())
         {
-            auto& service=NLS::Core::ServiceLocator::Get<Materials::MaterialEditingService>();
+            auto& service=NLS::Core::ServiceLocator::Get<MaterialEditingService>();
             if (const auto session=service.OpenTarget(target->assetId,target->resourcePath,error))
             {
                 switch(action)
@@ -1443,7 +1731,7 @@ bool AssetTargetAdapter::ExecuteAction(
                     session->failedSource.clear();service.RequestPreview(*session);return true;
                 case InspectorTargetActionKind::Preview:
                     if (session->preview)
-                    {auto& view=EDITOR_PANEL(NLS::Editor::Panels::AssetView,"Asset View");view.SetOwnedMaterial(session->preview);view.Open();return true;}
+                    {auto& view=EDITOR_PANEL(NLS::Editor::AssetView,"Asset View");view.SetOwnedMaterial(session->preview);view.Open();return true;}
                     error="The material preview is still compiling";return false;
                 default: break;
                 }
@@ -1460,7 +1748,7 @@ bool AssetTargetAdapter::ExecuteAction(
         switch (action)
         {
         case InspectorTargetActionKind::Save:
-            if (!NLS::Render::Resources::Loaders::MaterialLoader::TrySave(*material, filePath.string()))
+            if (!NLS::Render::MaterialLoader::TrySave(*material, filePath.string()))
             {
                 error = "The material could not be saved.";
                 return false;
@@ -1468,7 +1756,7 @@ bool AssetTargetAdapter::ExecuteAction(
             MarkMaterialUndoScopeSaved(*target);
             return true;
         case InspectorTargetActionKind::Reload:
-            if (!NLS::Render::Resources::Loaders::MaterialLoader::TryReload(*material, filePath.string()))
+            if (!NLS::Render::MaterialLoader::TryReload(*material, filePath.string()))
             {
                 error = "The material could not be reloaded.";
                 return false;
@@ -1477,7 +1765,7 @@ bool AssetTargetAdapter::ExecuteAction(
             return true;
         case InspectorTargetActionKind::Preview:
         {
-            auto& assetView = EDITOR_PANEL(NLS::Editor::Panels::AssetView, "Asset View");
+            auto& assetView = EDITOR_PANEL(NLS::Editor::AssetView, "Asset View");
             assetView.SetResource(material);
             assetView.Open();
             assetView.Focus();
@@ -1501,7 +1789,7 @@ bool AssetTargetAdapter::ExecuteAction(
         auto& draft = EnsureImporterDraftLocked(*target);
         const auto editorAssetPath = ToEditorAssetPath(*target);
         if (draft.reimportQueued ||
-            (!editorAssetPath.empty() && NLS::Editor::Assets::AssetImporterFacade::IsReimportInProgress(editorAssetPath)))
+            (!editorAssetPath.empty() && NLS::Editor::AssetImporterFacade::IsReimportInProgress(editorAssetPath)))
         {
             error = "Importer settings cannot be reverted while reimport is in progress.";
             return false;
@@ -1513,11 +1801,20 @@ bool AssetTargetAdapter::ExecuteAction(
             return false;
         }
         draft.settings = meta->settings;
-        EnsureModelImporterDraftDefaults(draft, *meta);
+        // Revert re-reads the disk configuration through the reflected schema so
+        // the displayed values and the persisted map cannot drift apart.
+        std::string loadError;
+        if (!LoadImporterInstance(draft, draft.importerKey, draft.settings, &loadError))
+        {
+            error = loadError.empty() ? "The importer configuration type is unavailable." : std::move(loadError);
+            return false;
+        }
         draft.available = true;
         draft.dirty = false;
+        draft.externallyModified = false;
+        draft.persistedFingerprint = MetaContentFingerprint(meta->settings);
         draft.lastError.clear();
-        ++draft.revision;
+        ++draft.valueRevision;
         return true;
     }
 
@@ -1540,7 +1837,7 @@ bool AssetTargetAdapter::ExecuteAction(
                 return false;
             }
             if (draft.reimportQueued ||
-                (!editorAssetPath.empty() && NLS::Editor::Assets::AssetImporterFacade::IsReimportInProgress(editorAssetPath)))
+                (!editorAssetPath.empty() && NLS::Editor::AssetImporterFacade::IsReimportInProgress(editorAssetPath)))
             {
                 error = "Reimport is already in progress.";
                 return false;
@@ -1578,7 +1875,7 @@ bool AssetTargetAdapter::ExecuteAction(
     }
 
     const auto handle = MakeDurableAssetUndoTarget(*target);
-    NLS::Core::Assets::AssetMeta original;
+    NLS::Core::AssetMeta original;
     NLS_LOG_INFO("Importer Apply requested: " + handle.resourcePath);
     std::map<std::string, std::string> draftSettings;
     {
@@ -1586,25 +1883,45 @@ bool AssetTargetAdapter::ExecuteAction(
         auto& draft = EnsureImporterDraftLocked(handle);
         const auto meta = LoadImporterMeta(handle);
         const auto editorAssetPath = ToEditorAssetPath(handle);
-        if (!draft.available || !draft.dirty || !meta.has_value())
+        if (!draft.available || !meta.has_value())
         {
             error = "There are no importer changes to apply.";
             NLS_LOG_ERROR("Importer Apply rejected: " + handle.resourcePath + ": " + error);
             return false;
         }
+        // Apply writes the live importer's effective values, so read them straight from the
+        // registry-owned instance.
+        std::map<std::string, std::string> live = draft.settings;
+        const auto* config = DraftConfig(draft);
+        if (config != nullptr && draft.configType.IsValid())
+            EncodeImporterConfig(draft.configType, *config, live, nullptr, false);
+        draftSettings = std::move(live);
+        if (!draft.dirty && config != nullptr)
+        {
+            // Dirtiness is derived from the instance vs .meta, so recompute it
+            // here rather than trusting the staged draft flag.
+            auto persistedInstance = MakeImporterConfigInstance(draft.configType);
+            if (!persistedInstance.IsValid() ||
+                !DecodeImporterConfig(draft.configType, meta->settings, persistedInstance.view, nullptr) ||
+                ImporterConfigEquals(draft.configType, *config, persistedInstance.view))
+            {
+                error = "There are no importer changes to apply.";
+                NLS_LOG_ERROR("Importer Apply rejected: " + handle.resourcePath + ": " + error);
+                return false;
+            }
+        }
         if (draft.reimportQueued ||
-            (!editorAssetPath.empty() && NLS::Editor::Assets::AssetImporterFacade::IsReimportInProgress(editorAssetPath)))
+            (!editorAssetPath.empty() && NLS::Editor::AssetImporterFacade::IsReimportInProgress(editorAssetPath)))
         {
             error = "Importer settings cannot be applied while reimport is in progress.";
             NLS_LOG_ERROR("Importer Apply rejected: " + handle.resourcePath + ": " + error);
             return false;
         }
         original = *meta;
-        draftSettings = draft.settings;
     }
 
     auto updated = BuildImporterMetaForApply(original, draftSettings);
-    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::Undo::EditorUndoService>())
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>())
     {
         error = "The global Undo service is unavailable; importer settings were not applied.";
         return false;
@@ -1614,12 +1931,12 @@ bool AssetTargetAdapter::ExecuteAction(
         "Apply Importer Settings",
         {handle},
         PropertyPath("Importer.Settings"));
-    info.affected.push_back(NLS::Core::Assets::GetAssetMetaPath(ResolveAssetSourcePath(handle)).generic_string());
+    info.affected.push_back(NLS::Core::GetAssetMetaPath(ResolveAssetSourcePath(handle)).generic_string());
     const auto scope = MakeInspectorUndoScope(handle);
     if (scope.IsValid())
         info.writeThroughScopes.push_back(scope);
     info.estimatedBytes = sizeof(ImporterApplyUndoCommand) +
-        sizeof(NLS::Core::Assets::AssetMeta) * 2u;
+        sizeof(NLS::Core::AssetMeta) * 2u;
     for (const auto& [key, value] : original.settings)
         info.estimatedBytes += key.size() + value.size();
     for (const auto& [key, value] : updated.settings)
@@ -1627,7 +1944,7 @@ bool AssetTargetAdapter::ExecuteAction(
 
     auto command = std::make_unique<ImporterApplyUndoCommand>(
         std::move(info), handle, std::move(original), std::move(updated));
-    const auto result = NLS::Core::ServiceLocator::Get<NLS::Editor::Undo::EditorUndoService>()
+    const auto result = NLS::Core::ServiceLocator::Get<NLS::Editor::EditorUndoService>()
         .Execute(std::move(command));
     if (!result.Succeeded())
     {
@@ -1636,6 +1953,18 @@ bool AssetTargetAdapter::ExecuteAction(
             : result.message;
         NLS_LOG_ERROR("Importer Apply rejected: " + handle.resourcePath + ": " + error);
         return false;
+    }
+
+    // The command owns the asynchronous .meta write. Mark the draft clean now so
+    // the Inspector stops reporting pending changes; Read() also recomputes
+    // dirtiness from the instance vs the persisted map, so this only covers the
+    // window while the write is still in flight.
+    {
+        std::lock_guard lock(g_importerDraftMutex);
+        auto& draft = EnsureImporterDraftLocked(handle);
+        draft.dirty = false;
+        draft.settings = std::move(draftSettings);
+        ++draft.valueRevision;
     }
     return true;
 }
@@ -1664,6 +1993,8 @@ TestHooks::ImporterCompletionStateForTesting TestHooks::CompleteAssetImporterRei
         draft.reimportQueued = true;
         draft.revision = activeRevision;
         draft.settings = std::move(initialSettings);
+        std::string loadError;
+        LoadImporterInstance(draft, draft.importerKey, draft.settings, &loadError);
         draft.lastError.clear();
     }
 
@@ -1692,6 +2023,9 @@ TestHooks::ImporterCompletionStateForTesting TestHooks::CompleteAssetImporterRei
             g_importerDrafts.erase(found);
         }
     }
+    // The draft was dropped, so the registry-owned importer for it must not
+    // outlive the test and leak into a later seed of the same asset.
+    AssetImporterRegistry::Get().Release(DraftKey(durableTarget));
     return result;
 }
 
@@ -1704,12 +2038,22 @@ void TestHooks::SeedImporterDraftForTesting(
     g_importerDraftTestTargets.insert(key);
     std::lock_guard lock(g_importerDraftMutex);
     auto& draft = g_importerDrafts[key];
+    // Tests seed raw settings; resolve a reflected configuration from the
+    // asset path so the projection and byte stream exercise the production
+    // schema path without requiring an imported .meta file.
+    const auto inferredType = NLS::Core::InferAssetType(
+        NormalizeAssetRelativePath(durableTarget.resourcePath));
+    draft.configType = ResolveImporterConfigType(
+        NLS::Core::InferImporterId(inferredType));
+    draft.importerKey = key;
     draft.settings = std::move(settings);
+    AssignDraftConfig(draft, draft.settings);
     draft.initialized = true;
     draft.dirty = false;
     draft.available = true;
     draft.reimportQueued = false;
     draft.revision = 1u;
+    draft.structureRevision = 1u;
     draft.lastError.clear();
 }
 
@@ -1718,31 +2062,35 @@ void TestHooks::ClearImporterDraftForTesting(const InspectorTargetHandle& target
     const auto key = DraftKey(MakeDurableAssetUndoTarget(target));
     {
         std::lock_guard lock(g_importerDraftMutex);
+        // Erase the draft first: its non-owning config view must be gone before
+        // the registry destroys the instance it points at, otherwise a later
+        // read of that draft would dereference freed memory.
         g_importerDrafts.erase(key);
     }
+    AssetImporterRegistry::Get().Release(key);
     g_importerDraftTestTargets.erase(key);
 }
 
 std::map<std::string, std::string> TestHooks::BuildImporterSettingsForApplyForTesting(
-    const NLS::Core::Assets::AssetMeta& original,
+    const NLS::Core::AssetMeta& original,
     const std::map<std::string, std::string>& draft)
 {
     return BuildImporterMetaForApply(original, draft).settings;
 }
 #endif
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 namespace
 {
-using Engine::Serialize::NativeSerializedStreamCodec;
-using Engine::Serialize::SerializedByteStream;
-using Engine::Serialize::SerializedNodeFlags;
-using Engine::Serialize::SerializedNodeKind;
-using Engine::Serialize::SerializedReferenceTable;
-using Engine::Serialize::SerializedTypeTree;
-using Engine::Serialize::SerializedTypeTreeNode;
+using Engine::NativeSerializedStreamCodec;
+using Engine::SerializedByteStream;
+using Engine::SerializedNodeFlags;
+using Engine::SerializedNodeKind;
+using Engine::SerializedReferenceTable;
+using Engine::SerializedTypeTree;
+using Engine::SerializedTypeTreeNode;
 
 bool IsLegalImporterFieldName(const std::string_view name)
 {
@@ -1768,96 +2116,90 @@ uint64_t StableImporterFieldId(const std::string_view name)
     return hash == 0u ? 1u : hash;
 }
 
-template <typename TValue>
-void AppendImporterScalar(std::vector<uint8_t>& bytes, const TValue value)
-{
-    const auto start = bytes.size();
-    bytes.resize(start + sizeof(TValue));
-    std::memcpy(bytes.data() + start, &value, sizeof(TValue));
-}
-
-bool AppendImporterValue(
-    std::vector<uint8_t>& bytes,
-    const std::string& source,
-    const SerializedTypeTreeNode& node,
+// Decodes one reflected field from its stream slice back into the configuration
+// instance. Uses the canonical codec so composite/array/enum layouts stay
+// identical to the runtime serializer.
+bool DecodeImporterFieldFrom(
+    const meta::Field& field,
+    const SerializedByteStream&,
+    const Engine::SerializedByteCursor& cursor,
+    const SerializedReferenceTable& references,
+    meta::Variant& config,
     std::string& error)
 {
-    switch (node.kind)
+    const auto type = field.GetType();
+    const auto tree = NativeSerializedStreamCodec::BuildTypeTree(type, {"value", false});
+    if (!tree || !tree->FindNode(tree->GetRoot()))
     {
-    case SerializedNodeKind::Enum:
+        error = "Importer field schema is unavailable: " + field.GetName();
+        return false;
+    }
+    std::vector<uint8_t> bytes(cursor.GetByteSize());
+    if (!cursor.Read(bytes.data(), bytes.size()))
     {
-        const auto type = meta::Type(node.typeId);
-        const auto value = Assets::ImporterEnumFromSettingString(type, source);
-        if (!value.IsValid())
-        {
-            error = "Importer enum setting is invalid: " + node.serializedName;
-            return false;
-        }
-        const auto tree = NativeSerializedStreamCodec::BuildTypeTree(type);
-        SerializedReferenceTable references;
-        std::vector<uint8_t> encoded;
-        if (!tree || !NativeSerializedStreamCodec::EncodeVariant(value, *tree, references, encoded, &error)) return false;
-        bytes.insert(bytes.end(), encoded.begin(), encoded.end());
-        return true;
+        error = "Importer field is truncated: " + field.GetName();
+        return false;
     }
-    case SerializedNodeKind::Boolean:
+    const auto decoded = NativeSerializedStreamCodec::DecodeVariant(
+        bytes, *tree, type, references, &error, cursor.GetByteOffset());
+    if (!decoded.has_value() || !decoded->IsValid())
+        return false;
+    // Unsigned configuration fields cannot represent a negative authoring value.
+    // The importer historically clamped these to zero instead of wrapping around,
+    // so preserve that behavior for any unsigned integral field.
+    if (type.IsPrimitive() && !type.IsFloatingPoint() && type != NLS_TYPEOF(bool) && !type.IsSigned())
     {
-        std::string lower = source;
-        std::transform(lower.begin(), lower.end(), lower.begin(), [](const unsigned char character)
-        {
-            return static_cast<char>(std::tolower(character));
-        });
-        if (lower != "true" && lower != "false")
-        {
-            error = "Importer boolean setting is invalid.";
-            return false;
-        }
-        AppendImporterScalar(bytes, static_cast<uint8_t>(lower == "true"));
-        return true;
+        const auto signedValue = decoded->ToInt();
+        if (signedValue < 0)
+            return field.SetValue(config, meta::Variant(static_cast<uint32_t>(0u)));
     }
-    case SerializedNodeKind::Integer:
-    {
-        int64_t value = 0;
-        const auto [end, parseError] = std::from_chars(source.data(), source.data() + source.size(), value);
-        if (parseError != std::errc {} || end != source.data() + source.size())
-        {
-            error = "Importer integer setting is invalid.";
-            return false;
-        }
-        AppendImporterScalar(bytes, value);
-        return true;
-    }
-    case SerializedNodeKind::Float:
-    {
-        char* end = nullptr;
-        const double value = std::strtod(source.c_str(), &end);
-        if (end == source.c_str() || *end != '\0')
-        {
-            error = "Importer floating-point setting is invalid.";
-            return false;
-        }
-        AppendImporterScalar(bytes, value);
-        return true;
-    }
-    case SerializedNodeKind::String:
-    {
-        if (source.size() > (std::numeric_limits<uint32_t>::max)())
-        {
-            error = "Importer string setting exceeds the native stream limit.";
-            return false;
-        }
-        AppendImporterScalar(bytes, static_cast<uint32_t>(source.size()));
-        bytes.insert(bytes.end(), source.begin(), source.end());
-        bytes.resize((bytes.size() + 3u) & ~size_t {3u}, 0u);
-        return true;
-    }
-    }
-    error = "Importer setting has an unsupported stream type.";
-    return false;
+    return field.SetValue(config, *decoded);
 }
 
+// Encodes one reflected field into the stream payload at the given alignment
+// origin so nested String/Array padding matches the canonical layout.
+bool EncodeImporterFieldInto(
+    const meta::Field& field,
+    const meta::Variant& config,
+    const size_t alignmentOrigin,
+    SerializedReferenceTable& references,
+    std::vector<uint8_t>& output,
+    std::string& error)
+{
+    const auto type = field.GetType();
+    const auto tree = NativeSerializedStreamCodec::BuildTypeTree(type, {field.GetName(), false});
+    if (!tree)
+    {
+        error = "Importer field schema is unavailable: " + field.GetName();
+        return false;
+    }
+    std::vector<uint8_t> bytes;
+    if (!NativeSerializedStreamCodec::EncodeVariant(
+            field.GetValue(config), *tree, references, bytes, &error, alignmentOrigin))
+        return false;
+    output.insert(output.end(), bytes.begin(), bytes.end());
+    return true;
+}
+
+// Reads an extension string node back into the persisted settings map.
+bool DecodeImporterExtension(
+    const Engine::SerializedByteCursor& cursor,
+    std::string& value)
+{
+    uint32_t length = 0u;
+    if (!cursor.Read(&length, sizeof(length)) ||
+        length > cursor.GetByteSize() - sizeof(length))
+        return false;
+    value.assign(length, '\\0');
+    return length == 0u || cursor.Read(value.data(), length, sizeof(length));
+}
+
+// Decodes the edited byte stream back into the persisted key=value map. Reflected
+// fields are decoded through their C++ type and re-encoded with the historical
+// .meta spelling; extension rows are read as raw strings.
 bool DecodeImporterSettings(
     const SerializedByteStream& source,
+    const meta::Type configType,
     std::map<std::string, std::string>& settings,
     std::string& error)
 {
@@ -1873,100 +2215,61 @@ bool DecodeImporterSettings(
         error = "Importer stream has no settings root.";
         return false;
     }
+    if (!configType.IsValid() || !configType.IsClass())
+    {
+        error = "The importer configuration type is unavailable.";
+        return false;
+    }
+
+    auto configInstance = NLS::Editor::MakeImporterConfigInstance(configType);
+    if (!configInstance.IsValid())
+    {
+        error = "The importer configuration type has no default constructor.";
+        return false;
+    }
+    auto& config = configInstance.view;
+
     const auto stream = std::make_shared<SerializedByteStream>(source);
+    const auto references = source.GetReferences() != nullptr
+        ? *source.GetReferences() : SerializedReferenceTable {};
     for (auto child = schema->GetFirstChild(settingsNode->id); child != nullptr;
          child = schema->GetNextSibling(child->id))
     {
-        const auto cursor = NativeSerializedStreamCodec::ResolveCursor(
-            stream, "Importer.Settings." + child->serializedName);
+        const auto path = "Importer.Settings." + child->serializedName;
+        const auto cursor = NativeSerializedStreamCodec::ResolveCursor(stream, path);
         if (!cursor.has_value())
         {
             error = "Importer stream property is truncated: " + child->serializedName;
             return false;
         }
-        switch (child->kind)
+
+        if (child->propertyPath.empty())
         {
-        case SerializedNodeKind::Enum:
-        {
-            uint64_t bits = 0;
-            if (child->fixedByteSize <= 0 || child->fixedByteSize > sizeof(bits) ||
-                !cursor->Read(&bits, static_cast<size_t>(child->fixedByteSize)))
+            std::string value;
+            if (!DecodeImporterExtension(*cursor, value))
             {
-                error = "Importer enum setting is truncated.";
-                return false;
-            }
-            const auto type = meta::Type(child->typeId).GetEnum();
-            auto key = Assets::ImporterEnumToSettingString(type.FromBits(bits));
-            if (key.empty())
-            {
-                error = "Importer enum setting has an unnamed value: " + child->serializedName;
-                return false;
-            }
-            settings[child->serializedName] = std::move(key);
-            break;
-        }
-        case SerializedNodeKind::Boolean:
-        {
-            uint8_t value = 0u;
-            if (!cursor->Read(&value, sizeof(value)))
-            {
-                error = "Importer boolean setting is truncated.";
-                return false;
-            }
-            settings[child->serializedName] = value != 0u ? "true" : "false";
-            break;
-        }
-        case SerializedNodeKind::Integer:
-        {
-            int64_t value = 0;
-            if (!cursor->Read(&value, sizeof(value)))
-            {
-                error = "Importer integer setting is truncated.";
-                return false;
-            }
-            if (child->serializedName == "MIN_LOD")
-                value = (std::max)(int64_t {0}, value);
-            settings[child->serializedName] = std::to_string(value);
-            break;
-        }
-        case SerializedNodeKind::Float:
-        {
-            double value = 0.0;
-            if (!cursor->Read(&value, sizeof(value)))
-            {
-                error = "Importer floating-point setting is truncated.";
-                return false;
-            }
-            std::ostringstream text;
-            text.precision(12);
-            text << value;
-            settings[child->serializedName] = text.str();
-            break;
-        }
-        case SerializedNodeKind::String:
-        {
-            uint32_t length = 0u;
-            if (!cursor->Read(&length, sizeof(length)) ||
-                length > cursor->GetByteSize() - sizeof(length))
-            {
-                error = "Importer string setting is truncated.";
-                return false;
-            }
-            std::string value(length, '\0');
-            if (length != 0u && !cursor->Read(value.data(), length, sizeof(length)))
-            {
-                error = "Importer string setting is truncated.";
+                error = "Importer extension setting is truncated: " + child->serializedName;
                 return false;
             }
             settings[child->serializedName] = std::move(value);
-            break;
+            continue;
         }
-        default:
-            error = "Importer stream has an unsupported property type.";
+
+        const auto field = configType.GetField(child->propertyPath);
+        if (!field.IsValid())
+        {
+            error = "Importer field is missing from the reflected schema: " + child->propertyPath;
             return false;
         }
+        if (!DecodeImporterFieldFrom(field, source, *cursor, references, config, error))
+            return false;
     }
-    return true;
+
+    // Materialize every effective reflected value into the draft map. The draft
+    // reflects a value, not a minimal `.meta` override set; Apply later
+    // re-encodes with default omission when writing the file.
+    NLS::Editor::EncodeImporterConfig(configType, config, settings, &error, false);
+    return error.empty();
 }
 } // namespace
 
@@ -1977,93 +2280,179 @@ std::shared_ptr<ImporterDraftSerializedBackend> ImporterDraftSerializedBackend::
 
 bool ImporterDraftSerializedBackend::Supports(const SerializedTargetSet& targets)
 {
-    if (targets.Empty())
+    if (targets.Empty() || targets.targets.front().kind != InspectorTargetKind::AssetImporter)
         return false;
-    const auto first = Inspector::ImporterDraftStreamDetail::Read(targets.targets.front());
+    const auto first = ImporterDraftStreamDetail::Read(targets.targets.front());
     if (!first.available || first.reimporting)
         return false;
-    return std::all_of(targets.targets.begin(), targets.targets.end(), [&first](const SerializedTargetHandle& target)
-    {
-        return target.kind == Inspector::InspectorTargetKind::AssetImporter &&
-            Inspector::ImporterDraftStreamDetail::IsCompatible(
-                first, Inspector::ImporterDraftStreamDetail::Read(target));
-    });
+    return std::all_of(std::next(targets.targets.begin()), targets.targets.end(), [&first](const SerializedTargetHandle& target)
+                       { return target.kind == InspectorTargetKind::AssetImporter && ImporterDraftStreamDetail::IsCompatible(first, ImporterDraftStreamDetail::Read(target)); });
 }
 
-Engine::Serialize::TypeTreeResult ImporterDraftSerializedBackend::BuildTypeTree(
+Engine::TypeTreeResult ImporterDraftSerializedBackend::BuildTypeTree(
     const SerializedTargetSet& targets,
     const SerializedInspectorMode) const
 {
     if (!Supports(targets))
         return {nullptr, "Importer drafts are unavailable, busy, or have incompatible schemas."};
-    const auto snapshot = Inspector::ImporterDraftStreamDetail::Read(targets.targets.front());
+    const auto snapshot = ImporterDraftStreamDetail::Read(targets.targets.front());
+    const auto fail = [&targets](std::string message)
+    {
+        // The Inspector only shows "No editable properties" when the type tree
+        // fails, so name the asset and the reason in the log instead of leaving
+        // an empty panel without any trace.
+        NLS_LOG_WARNING("Importer type tree failed for '" +
+            targets.targets.front().resourcePath + "': " + message);
+        return Engine::TypeTreeResult{nullptr, std::move(message)};
+    };
+    if (!snapshot.configType.IsValid())
+        return fail("Importer configuration type is unavailable.");
+
     auto tree = std::make_shared<SerializedTypeTree>();
     SerializedTypeTreeNode root;
     root.serializedName = "Importer";
-    root.typeName = "ImporterDraft";
+    root.typeName = snapshot.configType.GetName();
+    root.displayName = snapshot.configType.GetName();
     root.kind = SerializedNodeKind::Generic;
     root.fixedByteSize = -1;
     const auto rootId = tree->AddNode(std::move(root));
 
     SerializedTypeTreeNode settings;
     settings.parent = rootId;
+    // The "Settings" wrapper is kept so existing property paths and drawer
+    // registrations (Importer.Settings.<key>) remain stable.
     settings.serializedName = "Settings";
     settings.typeName = "ImporterSettings";
     settings.kind = SerializedNodeKind::Generic;
     settings.fixedByteSize = -1;
     const auto settingsId = tree->AddNode(std::move(settings));
-    tree->GetNodes()[rootId - 1u].firstChild = settingsId;
 
-    Engine::Serialize::SerializedNodeId previous = 0u;
-    for (const auto& [name, value] : snapshot.settings)
+    Engine::SerializedNodeId previous = 0u;
+    const auto appendChild = [&](SerializedTypeTreeNode node)
     {
-        if (!IsLegalImporterFieldName(name))
-            return {nullptr, "Importer setting name cannot be represented by a serialized property path: " + name};
-        const auto fieldTree = NativeSerializedStreamCodec::BuildTypeTree(
-            Inspector::ImporterDraftStreamDetail::SettingType(name, value));
-        if (!fieldTree) return {nullptr, "Importer setting has no reflected schema: " + name};
-        SerializedTypeTreeNode leaf = *fieldTree->FindNode(fieldTree->GetRoot());
-        leaf.id = 0;
-        leaf.parent = settingsId;
-        leaf.fieldId = StableImporterFieldId(name);
-        leaf.serializedName = name;
-        const auto id = tree->AddNode(std::move(leaf));
+        node.parent = settingsId;
+        node.id = 0u;
+        const auto id = tree->AddNode(std::move(node));
         if (previous == 0u)
             tree->GetNodes()[settingsId - 1u].firstChild = id;
         else
             tree->GetNodes()[previous - 1u].nextSibling = id;
         previous = id;
+    };
+
+    // 1. Reflected configuration fields. Types come from the C++ schema, not
+    // from the string values in .meta.
+    const auto knownKeys = std::vector<ImporterConfigFieldKey>(
+        EnumerateImporterConfigFields(snapshot.configType));
+    for (const auto& field : snapshot.configType.GetFields())
+    {
+        if (!field.IsValid())
+            continue;
+        const auto metaKeys = MetaKeysForFieldName(knownKeys, field.GetName());
+        const auto nodeName = metaKeys.empty() ? field.GetName() : metaKeys.front();
+        if (!IsLegalImporterFieldName(nodeName))
+        {
+            return fail("Importer field name cannot be represented by a serialized property path: " +
+                nodeName);
+        }
+
+        const auto valueTree = NativeSerializedStreamCodec::BuildTypeTree(field.GetType(), {"value", false});
+        if (!valueTree || !valueTree->FindNode(valueTree->GetRoot()))
+            return fail("Importer field has no reflected serialization schema: " + field.GetName());
+
+        SerializedTypeTreeNode node = *valueTree->FindNode(valueTree->GetRoot());
+        node.serializedName = nodeName;
+        node.fieldId = StableImporterFieldId(nodeName);
+        node.propertyPath = field.GetName();
+        node.ownerTypeName = "ImporterSettings";
+        node.displayName = field.GetMeta().GetProperty<meta::DisplayName>() != nullptr
+            ? field.GetMeta().GetProperty<meta::DisplayName>()->value
+            : field.GetName();
+        if (const auto* tooltip = field.GetMeta().GetProperty<meta::Tooltip>(); tooltip != nullptr)
+            node.tooltip = tooltip->value;
+        if (const auto* category = field.GetMeta().GetProperty<meta::Category>(); category != nullptr)
+            node.category = category->value;
+        node.advanced = field.GetMeta().HasTag("Advanced");
+        if (const auto* displayName = field.GetMeta().GetProperty<meta::DisplayName>(); displayName != nullptr)
+            node.displayName = displayName->value;
+        appendChild(std::move(node));
     }
+
+    // 2. Extension keys not described by the reflected schema. They stay
+    // visible as read-only string fields so plugin or legacy settings are never
+    // silently dropped.
+    for (const auto& [key, value] : snapshot.settings)
+    {
+        static_cast<void>(value);
+        const bool reflected = std::any_of(knownKeys.begin(), knownKeys.end(),
+            [&key](const ImporterConfigFieldKey& entry)
+            {
+                return std::find(entry.metaKeys.begin(), entry.metaKeys.end(), key) != entry.metaKeys.end();
+            });
+        if (reflected || !IsLegalImporterFieldName(key))
+            continue;
+        SerializedTypeTreeNode extension;
+        extension.serializedName = key;
+        extension.typeName = "String";
+        extension.kind = SerializedNodeKind::String;
+        extension.fixedByteSize = -1;
+        extension.numericKind = Engine::SerializedNumericKind::Unknown;
+        extension.flags = SerializedNodeFlags::ReadOnly;
+        extension.fieldId = StableImporterFieldId(key);
+        extension.ownerTypeName = "ImporterSettings";
+        extension.displayName = key;
+        extension.tooltip = "Extension setting preserved from the original metadata file.";
+        appendChild(std::move(extension));
+    }
+
     tree->RebuildIndexes();
     return {std::move(tree), {}};
 }
 
-Engine::Serialize::StreamResult ImporterDraftSerializedBackend::SerializeTarget(
+Engine::StreamResult ImporterDraftSerializedBackend::SerializeTarget(
     const SerializedTargetHandle& target,
     std::shared_ptr<const SerializedTypeTree> schema,
     SerializedReferenceTable& references) const
 {
-    const auto snapshot = Inspector::ImporterDraftStreamDetail::Read(target);
-    if (!snapshot.available || snapshot.reimporting || schema == nullptr)
+    const auto snapshot = ImporterDraftStreamDetail::Read(target);
+    if (!snapshot.available || schema == nullptr || snapshot.config == nullptr)
         return {nullptr, "Importer draft is no longer available."};
 
     const auto* settings = schema->FindPath("Importer.Settings");
     if (settings == nullptr)
         return {nullptr, "Importer TypeTree has no settings root."};
+
     std::vector<uint8_t> bytes;
     std::string error;
     for (auto child = schema->GetFirstChild(settings->id); child != nullptr;
          child = schema->GetNextSibling(child->id))
     {
-        const auto found = snapshot.settings.find(child->serializedName);
-        if (found == snapshot.settings.end() || !AppendImporterValue(
-                bytes, found->second, *child, error))
+        if (!child->propertyPath.empty())
         {
-            return {nullptr, error.empty()
-                ? "Importer draft changed while its byte stream was being built."
-                : std::move(error)};
+            const auto field = snapshot.configType.GetField(child->propertyPath);
+            if (!field.IsValid() || !EncodeImporterFieldInto(
+                    field, *snapshot.config, bytes.size(), references, bytes, error))
+            {
+                return {nullptr, error.empty()
+                    ? "Importer draft changed while its byte stream was being built."
+                    : std::move(error)};
+            }
+            continue;
         }
+
+        // Extension string node.
+        const auto found = snapshot.settings.find(child->serializedName);
+        if (child->kind != SerializedNodeKind::String || found == snapshot.settings.end())
+            return {nullptr, "Importer extension setting changed during serialization."};
+        if (found->second.size() > (std::numeric_limits<uint32_t>::max)())
+            return {nullptr, "Importer extension setting exceeds the stream limit."};
+        const auto origin = static_cast<uint32_t>(found->second.size());
+        bytes.resize(bytes.size() + sizeof(origin));
+        std::memcpy(bytes.data() + bytes.size() - sizeof(origin), &origin, sizeof(origin));
+        bytes.insert(bytes.end(), found->second.begin(), found->second.end());
+        bytes.resize((bytes.size() + 3u) & ~size_t {3u}, 0u);
     }
+
     auto stream = std::make_shared<SerializedByteStream>(std::move(schema));
     stream->SetBytes(std::move(bytes));
     stream->SetReferences(std::make_shared<SerializedReferenceTable>(references));
@@ -2075,22 +2464,28 @@ ValidationResult ImporterDraftSerializedBackend::ValidateAndNormalize(
     const std::span<const SerializedPropertyPath> modifiedPaths,
     SerializedByteStream& stream) const
 {
-    const auto snapshot = Inspector::ImporterDraftStreamDetail::Read(target);
+    const auto snapshot = ImporterDraftStreamDetail::Read(target);
     if (!snapshot.available || snapshot.reimporting)
         return ValidationResult::Failure("Importer draft is no longer editable.");
     for (const auto& path : modifiedPaths)
     {
         const auto text = path.ToString();
-        if (text.rfind("Importer.Settings.", 0u) != 0u ||
-            !NativeSerializedStreamCodec::ResolveCursor(
-                std::make_shared<SerializedByteStream>(stream), text).has_value())
-        {
+        const auto* node = stream.GetSchema() != nullptr
+            ? stream.GetSchema()->FindPath(text) : nullptr;
+        if (text.rfind("Importer.Settings.", 0u) != 0u || node == nullptr)
             return ValidationResult::Failure("Importer property is no longer writable: " + text);
-        }
+        // Extension values are information-preserving read-only rows.
+        if (node->propertyPath.empty())
+            return ValidationResult::Failure("Importer extension setting is read-only: " + text);
+        if (!NativeSerializedStreamCodec::ResolveCursor(
+                std::make_shared<SerializedByteStream>(stream), text).has_value())
+            return ValidationResult::Failure("Importer property is no longer writable: " + text);
     }
+
+    // Ensure every reflected value decodes before the edit is committed.
     std::map<std::string, std::string> decoded;
     std::string error;
-    return DecodeImporterSettings(stream, decoded, error)
+    return DecodeImporterSettings(stream, snapshot.configType, decoded, error)
         ? ValidationResult::Success()
         : ValidationResult::Failure(error.empty() ? "Importer draft stream is invalid." : std::move(error));
 }
@@ -2098,23 +2493,40 @@ ValidationResult ImporterDraftSerializedBackend::ValidateAndNormalize(
 ApplyResult ImporterDraftSerializedBackend::DeserializeTarget(
     const SerializedTargetHandle& target,
     const SerializedByteStream& stream,
-    const Undo::UndoExecutionContext&) const
+    const UndoExecutionContext&) const
 {
-    std::map<std::string, std::string> settings;
+    const auto snapshot = ImporterDraftStreamDetail::Read(target);
+    if (!snapshot.configType.IsValid())
+        return ApplyResult::Failure("The importer configuration type is unavailable.");
+
+    // Preserve every pre-existing key, then overwrite only the keys the decoded
+    // reflected configuration describes.
+    std::map<std::string, std::string> settings = snapshot.settings;
     std::string error;
-    if (!DecodeImporterSettings(stream, settings, error))
+    if (!DecodeImporterSettings(stream, snapshot.configType, settings, error))
         return ApplyResult::Failure(error.empty() ? "Importer draft stream is invalid." : std::move(error));
-    return Inspector::ImporterDraftStreamDetail::Write(target, std::move(settings))
+    return ImporterDraftStreamDetail::Write(target, std::move(settings))
         ? ApplyResult::Success()
         : ApplyResult::Failure("Importer draft could not be updated while reimport is in progress.");
 }
 
 SerializedVersionStamp ImporterDraftSerializedBackend::GetVersion(const SerializedTargetHandle& target) const
 {
-    const auto snapshot = Inspector::ImporterDraftStreamDetail::Read(target);
-    if (!snapshot.available)
+    std::lock_guard lock(g_importerDraftMutex);
+    auto& draft = EnsureImporterDraftLocked(target);
+    if (!draft.available || !draft.configType.IsValid() || !IsImporterTargetAlive(target))
         return {};
-    const auto schema = Inspector::ImporterDraftStreamDetail::SchemaSignature(snapshot);
-    return {snapshot.revision, schema, schema};
+
+    (void)ImporterDraftStreamDetail::RefreshPersistedSettings(draft, target);
+    if (!draft.cachedSchema || draft.schemaValueRevision != draft.valueRevision || draft.schemaDraftRevision != draft.revision)
+    {
+        ImporterDraftSnapshot layout;
+        layout.configType = draft.configType;
+        layout.settings = draft.settings;
+        draft.cachedSchema = ImporterDraftStreamDetail::SchemaSignature(layout);
+        draft.schemaValueRevision = draft.valueRevision;
+        draft.schemaDraftRevision = draft.revision;
+    }
+    return {draft.valueRevision, draft.cachedSchema, draft.structureRevision};
 }
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

@@ -1,6 +1,6 @@
 #include "Rendering/RHI/Core/RHIResource.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     bool RHITexture::RequiresExternalClearValueMessageFilter() const
     {

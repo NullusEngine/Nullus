@@ -16,6 +16,11 @@ param(
     [ValidateSet('scene', 'game')]
     [string]$FocusView = 'scene',
     [string]$SelectGameObject = '',
+    [ValidateSet('normal', 'isolated')]
+    [string]$ViewMode = 'normal',
+    [ValidateSet('stationary', 'forward')]
+    [string]$CameraMotion = 'stationary',
+    [string]$SceneCamera = '-10,3,10;0,135,0',
     [int]$Trials = 3,
     [int]$WarmupFrames = 30,
     [int]$MeasuredFrames = 300,
@@ -62,21 +67,28 @@ for ($trial = 1; $trial -le $Trials; ++$trial) {
     $arguments = @(
         '--backend', 'dx12',
         '--editor-validation-focus-view', $FocusView,
-        '--editor-validation-exclusive-view', $FocusView,
         '--editor-camera-performance-output', $outputPath,
         '--editor-camera-performance-warmup-frames', $WarmupFrames,
         '--editor-camera-performance-frames', $MeasuredFrames,
         '--editor-camera-performance-settle-frames', $SettleFrames
     )
+    if ($ViewMode -eq 'normal') {
+        $arguments += '--editor-camera-performance-normal-views'
+    } else {
+        $arguments += @('--editor-validation-exclusive-view', $FocusView)
+    }
+    if ($CameraMotion -eq 'stationary') {
+        $arguments += '--editor-camera-performance-stationary'
+    }
     if ($FocusView -eq 'scene') {
-        $arguments += @('--editor-validation-scene-camera', '-10,3,10;0,135,0')
+        $arguments += @('--editor-validation-scene-camera', $SceneCamera)
     }
     if (-not [string]::IsNullOrWhiteSpace($SelectGameObject)) {
         $arguments += @('--editor-validation-select-gameobject', $SelectGameObject)
     }
     $arguments += $projectFullPath
 
-    $process = Start-Process -FilePath $editorPath -ArgumentList $arguments -PassThru
+    $process = Start-Process -FilePath $editorPath -ArgumentList $arguments -PassThru -WindowStyle Hidden
     $summary = $null
     $summaryDeadline = [DateTime]::UtcNow.AddMinutes(10)
     while ([DateTime]::UtcNow -lt $summaryDeadline) {

@@ -29,7 +29,7 @@
 #undef CreateSemaphore
 #endif
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
 #if defined(_WIN32)
 	namespace
@@ -37,18 +37,18 @@ namespace NLS::Render::Backend
 			constexpr uint64_t kDX12InitialUploadFenceWaitTimeoutNanoseconds = 5'000'000'000ull;
 
 			void RecordInitialUploadTelemetry(
-				const NLS::Core::Assets::ArtifactLoadTelemetryStage stage,
+				const NLS::Core::ArtifactLoadTelemetryStage stage,
 				const std::chrono::steady_clock::time_point begin,
 				const size_t byteCount)
 			{
-				if (!NLS::Core::Assets::IsArtifactLoadTelemetryEnabled())
+				if (!NLS::Core::IsArtifactLoadTelemetryEnabled())
 					return;
 
 				auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
 					std::chrono::steady_clock::now() - begin);
 				if (elapsed.count() == 0)
 					elapsed = std::chrono::microseconds(1);
-				NLS::Core::Assets::RecordArtifactLoadTelemetry({
+				NLS::Core::RecordArtifactLoadTelemetry({
 					stage,
 					elapsed,
 					byteCount,
@@ -97,9 +97,9 @@ namespace NLS::Render::Backend
 			object->SetName(wideName.c_str());
 		}
 
-		bool IsDepthStencilFormatWithStencil(const NLS::Render::RHI::TextureFormat format)
+		bool IsDepthStencilFormatWithStencil(const NLS::Render::TextureFormat format)
 		{
-			return format == NLS::Render::RHI::TextureFormat::Depth24Stencil8;
+			return format == NLS::Render::TextureFormat::Depth24Stencil8;
 		}
 
 		bool WaitForDX12FenceValue(
@@ -142,7 +142,7 @@ namespace NLS::Render::Backend
 			}
 
 			const DWORD waitTimeoutMs =
-				NLS::Render::RHI::DX12::ConvertDX12WaitTimeoutNanosecondsToMilliseconds(
+				NLS::Render::ConvertDX12WaitTimeoutNanosecondsToMilliseconds(
 					kDX12InitialUploadFenceWaitTimeoutNanoseconds);
 			const DWORD waitResult = WaitForSingleObject(fenceEvent, waitTimeoutMs);
 			CloseHandle(fenceEvent);
@@ -218,14 +218,14 @@ namespace NLS::Render::Backend
 
 			std::lock_guard<std::mutex> lock(DX12InitialUploadQuarantineMutex());
 			DX12InitialUploadQuarantine().push_back(std::move(submission));
-			NLS::Render::Context::MarkLocatedDriverUnsafeGpuWorkQuarantined(
+			NLS::Render::MarkLocatedDriverUnsafeGpuWorkQuarantined(
 				"DX12 initial upload queued GPU work without a reliable fence; quarantined submitted resources \"" +
 				debugName +
 				"\" hr=" +
 				std::to_string(signalResult));
 			if (FAILED(deviceStatus))
 			{
-				NLS::Render::Context::MarkLocatedDriverDeviceLost(
+				NLS::Render::MarkLocatedDriverDeviceLost(
 					"DX12 initial upload detected device lost after ExecuteCommandLists; quarantined submitted resources \"" +
 					debugName +
 					"\" hr=" +
@@ -311,7 +311,7 @@ namespace NLS::Render::Backend
 			const bool completed = WaitForDX12FenceValue(
 				pending.fence.Get(), 1u, pending.debugName);
 			RecordInitialUploadTelemetry(
-				NLS::Core::Assets::ArtifactLoadTelemetryStage::GpuUploadFenceWait,
+				NLS::Core::ArtifactLoadTelemetryStage::GpuUploadFenceWait,
 				waitBegin,
 				pending.stagingBytes);
 			if (completed)
@@ -372,11 +372,12 @@ namespace NLS::Render::Backend
 				std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> staging;
 				std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> targets;
 				size_t stagingBytes = 0u;
-				bool failed = false;
+                size_t stagingCapacity = 0u;
+                bool failed = false;
 
-				bool Record(ID3D12Resource* target, const Microsoft::WRL::ComPtr<ID3D12Resource>& upload,
-					const NLS::Render::RHI::DX12::DX12InitialUploadRequest& request)
-				{
+                bool Record(ID3D12Resource* target, const Microsoft::WRL::ComPtr<ID3D12Resource>& upload,
+                            const size_t uploadOffset, const NLS::Render::DX12InitialUploadRequest& request)
+                {
 						constexpr size_t kMaxBuffers = 256u;
 					constexpr size_t kMaxStagingBytes = 32u * 1024u * 1024u;
 					if (failed || target == nullptr || staging.size() >= kMaxBuffers ||
@@ -410,8 +411,8 @@ namespace NLS::Render::Backend
 					barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
 					barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 					commandList->ResourceBarrier(1u, &barrier);
-					commandList->CopyBufferRegion(target, request.destinationOffset, upload.Get(), 0u, request.dataSize);
-					barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                    commandList->CopyBufferRegion(target, request.destinationOffset, upload.Get(), uploadOffset, request.dataSize);
+                    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
 					barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
 					commandList->ResourceBarrier(1u, &barrier);
 					staging.push_back(upload);
@@ -500,24 +501,24 @@ namespace NLS::Render::Backend
 
 			thread_local std::unique_ptr<DX12InitialTextureUploadBatch> g_initialTextureUploadBatch;
 
-			NLS::Render::RHI::ResourceState ResolveUploadedTextureState(const NLS::Render::RHI::RHITextureDesc& desc)
+			NLS::Render::ResourceState ResolveUploadedTextureState(const NLS::Render::RHITextureDesc& desc)
 		{
-			using NLS::Render::RHI::ResourceState;
-			using NLS::Render::RHI::TextureUsageFlags;
+			using NLS::Render::ResourceState;
+			using NLS::Render::TextureUsageFlags;
 
-			if (NLS::Render::RHI::HasTextureUsage(desc.usage, TextureUsageFlags::Sampled))
+			if (NLS::Render::HasTextureUsage(desc.usage, TextureUsageFlags::Sampled))
 				return ResourceState::ShaderRead;
-			if (NLS::Render::RHI::HasTextureUsage(desc.usage, TextureUsageFlags::Storage))
+			if (NLS::Render::HasTextureUsage(desc.usage, TextureUsageFlags::Storage))
 				return ResourceState::ShaderWrite;
-			if (NLS::Render::RHI::HasTextureUsage(desc.usage, TextureUsageFlags::ColorAttachment))
+			if (NLS::Render::HasTextureUsage(desc.usage, TextureUsageFlags::ColorAttachment))
 				return ResourceState::RenderTarget;
-			if (NLS::Render::RHI::HasTextureUsage(desc.usage, TextureUsageFlags::DepthStencilAttachment))
+			if (NLS::Render::HasTextureUsage(desc.usage, TextureUsageFlags::DepthStencilAttachment))
 				return ResourceState::DepthWrite;
-			if (NLS::Render::RHI::HasTextureUsage(desc.usage, TextureUsageFlags::CopySrc))
+			if (NLS::Render::HasTextureUsage(desc.usage, TextureUsageFlags::CopySrc))
 				return ResourceState::CopySrc;
-			if (NLS::Render::RHI::HasTextureUsage(desc.usage, TextureUsageFlags::CopyDst))
+			if (NLS::Render::HasTextureUsage(desc.usage, TextureUsageFlags::CopyDst))
 				return ResourceState::CopyDst;
-			if (NLS::Render::RHI::HasTextureUsage(desc.usage, TextureUsageFlags::Present))
+			if (NLS::Render::HasTextureUsage(desc.usage, TextureUsageFlags::Present))
 				return ResourceState::Present;
 			return ResourceState::Unknown;
 		}
@@ -537,23 +538,23 @@ namespace NLS::Render::Backend
 
 			bool UploadBuffer(
 				ID3D12Resource* bufferResource,
-				const NLS::Render::RHI::DX12::DX12InitialUploadRequest& uploadRequest,
+				const NLS::Render::DX12InitialUploadRequest& uploadRequest,
 				const std::string& debugName) const;
 
 			bool UploadTexture(
 				ID3D12Resource* textureResource,
-				const NLS::Render::RHI::RHITextureDesc& desc,
-				const NLS::Render::RHI::DX12::DX12InitialUploadRequest& uploadRequest,
+				const NLS::Render::RHITextureDesc& desc,
+				const NLS::Render::DX12InitialUploadRequest& uploadRequest,
 				const std::string& debugName,
-				NLS::Render::RHI::ResourceState beforeState,
-				NLS::Render::RHI::ResourceState& outFinalState) const;
+				NLS::Render::ResourceState beforeState,
+				NLS::Render::ResourceState& outFinalState) const;
 
 			bool UploadTextureRegion(
 				ID3D12Resource* textureResource,
 				const NativeDX12Texture& nativeTexture,
-				const NLS::Render::RHI::RHITextureUpdateDesc& update,
+				const NLS::Render::RHITextureUpdateDesc& update,
 				const std::string& debugName,
-				NLS::Render::RHI::ResourceState& outFinalState) const;
+				NLS::Render::ResourceState& outFinalState) const;
 
 		private:
 			bool AcquireCommandObjects(
@@ -622,9 +623,9 @@ namespace NLS::Render::Backend
 	bool DX12InitialUploadContext::UploadTextureRegion(
 		ID3D12Resource* textureResource,
 		const NativeDX12Texture& nativeTexture,
-		const NLS::Render::RHI::RHITextureUpdateDesc& update,
+		const NLS::Render::RHITextureUpdateDesc& update,
 		const std::string& debugName,
-		NLS::Render::RHI::ResourceState& outFinalState) const
+		NLS::Render::ResourceState& outFinalState) const
 	{
 		const auto& textureDesc = nativeTexture.GetDesc();
 		if (m_device == nullptr ||
@@ -638,9 +639,9 @@ namespace NLS::Render::Backend
 			return false;
 		}
 
-        NLS::Render::RHI::TextureUploadRegionLayout layout;
+        NLS::Render::TextureUploadRegionLayout layout;
         std::string layoutError;
-        if (!NLS::Render::RHI::ValidateTextureUploadRegion(textureDesc, update.mipLevel,
+        if (!NLS::Render::ValidateTextureUploadRegion(textureDesc, update.mipLevel,
             update.arrayLayer, {static_cast<int32_t>(update.x), static_cast<int32_t>(update.y),
                 static_cast<int32_t>(update.z)}, update.extent,
             update.rowPitch, update.slicePitch, update.dataSize, layout, layoutError))
@@ -703,7 +704,7 @@ namespace NLS::Render::Backend
 			return false;
 
 		const auto beforeState = nativeTexture.GetState();
-		const auto beforeDxState = beforeState == NLS::Render::RHI::ResourceState::Unknown
+		const auto beforeDxState = beforeState == NLS::Render::ResourceState::Unknown
 			? D3D12_RESOURCE_STATE_COMMON
 			: NativeDX12CommandBuffer::ToD3D12ResourceState(beforeState);
 		if (beforeDxState != D3D12_RESOURCE_STATE_COPY_DEST)
@@ -722,7 +723,7 @@ namespace NLS::Render::Backend
 		sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 		sourceLocation.PlacedFootprint.Offset = 0u;
 		sourceLocation.PlacedFootprint.Footprint.Format =
-			NLS::Render::RHI::DX12::ToDXGIFormat(textureDesc.format);
+			NLS::Render::ToDXGIFormat(textureDesc.format);
 		sourceLocation.PlacedFootprint.Footprint.Width = update.extent.width;
 		sourceLocation.PlacedFootprint.Footprint.Height = update.extent.height;
 		sourceLocation.PlacedFootprint.Footprint.Depth = 1u;
@@ -750,10 +751,10 @@ namespace NLS::Render::Backend
 			&sourceBox);
         }
 
-		outFinalState = textureDesc.usage != NLS::Render::RHI::TextureUsageFlags::None
+		outFinalState = textureDesc.usage != NLS::Render::TextureUsageFlags::None
 			? ResolveUploadedTextureState(textureDesc)
 			: beforeState;
-		const auto finalDxState = outFinalState == NLS::Render::RHI::ResourceState::Unknown
+		const auto finalDxState = outFinalState == NLS::Render::ResourceState::Unknown
 			? D3D12_RESOURCE_STATE_COMMON
 			: NativeDX12CommandBuffer::ToD3D12ResourceState(outFinalState);
 		if (finalDxState != D3D12_RESOURCE_STATE_COPY_DEST)
@@ -776,7 +777,7 @@ namespace NLS::Render::Backend
 		if (FAILED(m_device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
 			return false;
 			ID3D12CommandList* commandLists[] = { commandList.Get() };
-			const auto submission = NLS::Render::RHI::DX12::SubmitDX12CommandLists(
+			const auto submission = NLS::Render::SubmitDX12CommandLists(
 				m_graphicsQueue, commandLists, fence.Get(), 1u, "UploadTextureRegion " + debugName);
 			if (!submission.Succeeded())
 			{
@@ -810,31 +811,31 @@ namespace NLS::Render::Backend
 			}
 
 	bool HasBufferUsageFlag(
-		const NLS::Render::RHI::BufferUsageFlags usage,
-		const NLS::Render::RHI::BufferUsageFlags flag)
+		const NLS::Render::BufferUsageFlags usage,
+		const NLS::Render::BufferUsageFlags flag)
 	{
 		return (static_cast<uint32_t>(usage) & static_cast<uint32_t>(flag)) != 0u;
 	}
 
-	bool IsValidUploadHeapBufferUsage(const NLS::Render::RHI::BufferUsageFlags usage)
+	bool IsValidUploadHeapBufferUsage(const NLS::Render::BufferUsageFlags usage)
 	{
 		constexpr auto allowed =
-			static_cast<uint32_t>(NLS::Render::RHI::BufferUsageFlags::CopySrc) |
-			static_cast<uint32_t>(NLS::Render::RHI::BufferUsageFlags::Vertex) |
-			static_cast<uint32_t>(NLS::Render::RHI::BufferUsageFlags::Index) |
-				static_cast<uint32_t>(NLS::Render::RHI::BufferUsageFlags::Indirect) |
-			static_cast<uint32_t>(NLS::Render::RHI::BufferUsageFlags::Uniform) |
-			static_cast<uint32_t>(NLS::Render::RHI::BufferUsageFlags::ShaderRead);
+			static_cast<uint32_t>(NLS::Render::BufferUsageFlags::CopySrc) |
+			static_cast<uint32_t>(NLS::Render::BufferUsageFlags::Vertex) |
+			static_cast<uint32_t>(NLS::Render::BufferUsageFlags::Index) |
+				static_cast<uint32_t>(NLS::Render::BufferUsageFlags::Indirect) |
+			static_cast<uint32_t>(NLS::Render::BufferUsageFlags::Uniform) |
+			static_cast<uint32_t>(NLS::Render::BufferUsageFlags::ShaderRead);
 		const auto bits = static_cast<uint32_t>(usage);
 		return bits != 0u && (bits & ~allowed) == 0u;
 	}
 
-	bool IsValidReadbackHeapBufferUsage(const NLS::Render::RHI::BufferUsageFlags usage)
+	bool IsValidReadbackHeapBufferUsage(const NLS::Render::BufferUsageFlags usage)
 	{
-		return usage == NLS::Render::RHI::BufferUsageFlags::CopyDst;
+		return usage == NLS::Render::BufferUsageFlags::CopyDst;
 	}
 
-		class DX12UploadBackend final : public NLS::Render::RHI::UploadBackend
+		class DX12UploadBackend final : public NLS::Render::UploadBackend
 		{
 		public:
             uint32_t TextureRowAlignment() const override { return D3D12_TEXTURE_DATA_PITCH_ALIGNMENT; }
@@ -844,7 +845,7 @@ namespace NLS::Render::Backend
 			{
 			}
 
-			std::shared_ptr<NLS::Render::RHI::RHIBuffer> CreateStagingBuffer(
+			std::shared_ptr<NLS::Render::RHIBuffer> CreateStagingBuffer(
 				const void* data,
 				size_t size,
 				std::string debugName) override
@@ -852,13 +853,13 @@ namespace NLS::Render::Backend
 				if (m_device == nullptr || data == nullptr || size == 0u)
 					return nullptr;
 
-				NLS::Render::RHI::RHIBufferDesc desc;
+				NLS::Render::RHIBufferDesc desc;
 				desc.size = size;
-				desc.usage = NLS::Render::RHI::BufferUsageFlags::CopySrc;
-				desc.memoryUsage = NLS::Render::RHI::MemoryUsage::CPUToGPU;
+				desc.usage = NLS::Render::BufferUsageFlags::CopySrc;
+				desc.memoryUsage = NLS::Render::MemoryUsage::CPUToGPU;
 				desc.debugName = debugName.empty() ? "DX12UploadStagingBuffer" : std::move(debugName);
 
-				NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+				NLS::Render::RHIBufferUploadDesc uploadDesc;
 				uploadDesc.data = data;
 				uploadDesc.dataSize = size;
 				uploadDesc.destinationOffset = 0u;
@@ -877,16 +878,16 @@ namespace NLS::Render::Backend
 
 		bool DX12InitialUploadContext::UploadTexture(
 			ID3D12Resource* textureResource,
-			const NLS::Render::RHI::RHITextureDesc& desc,
-			const NLS::Render::RHI::DX12::DX12InitialUploadRequest& uploadRequest,
+			const NLS::Render::RHITextureDesc& desc,
+			const NLS::Render::DX12InitialUploadRequest& uploadRequest,
 			const std::string& debugName,
-			const NLS::Render::RHI::ResourceState beforeState,
-			NLS::Render::RHI::ResourceState& outFinalState) const
+			const NLS::Render::ResourceState beforeState,
+			NLS::Render::ResourceState& outFinalState) const
 		{
 			if (m_device == nullptr ||
 				m_graphicsQueue == nullptr ||
 				textureResource == nullptr ||
-				uploadRequest.resourceKind != NLS::Render::RHI::DX12::DX12InitialUploadResourceKind::Texture ||
+				uploadRequest.resourceKind != NLS::Render::DX12InitialUploadResourceKind::Texture ||
 				(uploadRequest.data == nullptr && uploadRequest.textureSubresources.empty()))
 			{
 				return false;
@@ -965,7 +966,7 @@ namespace NLS::Render::Backend
 
 			SetDx12ObjectName(uploadBuffer.Get(), debugName + "UploadBuffer");
 			RecordInitialUploadTelemetry(
-				NLS::Core::Assets::ArtifactLoadTelemetryStage::GpuUploadPrepare,
+				NLS::Core::ArtifactLoadTelemetryStage::GpuUploadPrepare,
 				prepareBegin,
 				static_cast<size_t>(uploadBufferSize));
 
@@ -1017,7 +1018,7 @@ namespace NLS::Render::Backend
 					auto* dstSlice = dstSubresource + static_cast<size_t>(depthSlice) * dstSlicePitch;
 					for (UINT row = 0; row < rowsPerDepthSlice; ++row)
 					{
-						const auto rowCopyResult = NLS::Render::RHI::DX12::CopyDX12TextureUploadRow(
+						const auto rowCopyResult = NLS::Render::CopyDX12TextureUploadRow(
 							desc.format,
 							srcSlice + static_cast<size_t>(row) * subresource.rowPitch,
 							subresource.rowPitch,
@@ -1036,7 +1037,7 @@ namespace NLS::Render::Backend
 
 				uploadBuffer->Unmap(0, nullptr);
 				RecordInitialUploadTelemetry(
-					NLS::Core::Assets::ArtifactLoadTelemetryStage::GpuUploadCpuCopy,
+					NLS::Core::ArtifactLoadTelemetryStage::GpuUploadCpuCopy,
 					cpuCopyBegin,
 					static_cast<size_t>(uploadBufferSize));
 				if (g_initialTextureUploadBatch != nullptr &&
@@ -1045,7 +1046,7 @@ namespace NLS::Render::Backend
 				{
 					outFinalState = ResolveUploadedTextureState(desc);
 					const D3D12_RESOURCE_STATES finalState =
-						outFinalState == NLS::Render::RHI::ResourceState::Unknown
+						outFinalState == NLS::Render::ResourceState::Unknown
 						? D3D12_RESOURCE_STATE_COMMON
 						: NativeDX12CommandBuffer::ToD3D12ResourceState(outFinalState);
 					return g_initialTextureUploadBatch->Record(
@@ -1090,7 +1091,7 @@ namespace NLS::Render::Backend
 
 			outFinalState = ResolveUploadedTextureState(desc);
 			const D3D12_RESOURCE_STATES finalDxState =
-				outFinalState == NLS::Render::RHI::ResourceState::Unknown
+				outFinalState == NLS::Render::ResourceState::Unknown
 				? D3D12_RESOURCE_STATE_COMMON
 				: NativeDX12CommandBuffer::ToD3D12ResourceState(outFinalState);
 
@@ -1123,14 +1124,14 @@ namespace NLS::Render::Backend
 			SetDx12ObjectName(fence.Get(), debugName + "UploadFence");
 			const UINT64 fenceValue = 1u;
 			RecordInitialUploadTelemetry(
-				NLS::Core::Assets::ArtifactLoadTelemetryStage::GpuUploadCommandSetup,
+				NLS::Core::ArtifactLoadTelemetryStage::GpuUploadCommandSetup,
 				commandSetupBegin,
 				static_cast<size_t>(uploadBufferSize));
 
 			const auto submitBegin = std::chrono::steady_clock::now();
 			{
 				ID3D12CommandList* commandLists[] = { commandList.Get() };
-				const auto submission = NLS::Render::RHI::DX12::SubmitDX12CommandLists(
+				const auto submission = NLS::Render::SubmitDX12CommandLists(
 					m_graphicsQueue, commandLists, fence.Get(), fenceValue, "UploadInitialTextureData " + debugName);
 				hr = submission.nativeStatus;
 				if (!submission.Succeeded())
@@ -1160,7 +1161,7 @@ namespace NLS::Render::Backend
 				}
 			}
 			RecordInitialUploadTelemetry(
-				NLS::Core::Assets::ArtifactLoadTelemetryStage::GpuUploadSubmit,
+				NLS::Core::ArtifactLoadTelemetryStage::GpuUploadSubmit,
 				submitBegin,
 				static_cast<size_t>(uploadBufferSize));
 
@@ -1187,7 +1188,7 @@ namespace NLS::Render::Backend
 				return false;
 			}
 			RecordInitialUploadTelemetry(
-				NLS::Core::Assets::ArtifactLoadTelemetryStage::GpuUploadFenceWait,
+				NLS::Core::ArtifactLoadTelemetryStage::GpuUploadFenceWait,
 				fenceWaitBegin,
 				static_cast<size_t>(uploadBufferSize));
 			return true;
@@ -1195,91 +1196,102 @@ namespace NLS::Render::Backend
 
 		bool DX12InitialUploadContext::UploadBuffer(
 			ID3D12Resource* bufferResource,
-			const NLS::Render::RHI::DX12::DX12InitialUploadRequest& uploadRequest,
+			const NLS::Render::DX12InitialUploadRequest& uploadRequest,
 			const std::string& debugName) const
 		{
 			if (m_device == nullptr ||
 				m_graphicsQueue == nullptr ||
 				bufferResource == nullptr ||
-				uploadRequest.resourceKind != NLS::Render::RHI::DX12::DX12InitialUploadResourceKind::Buffer ||
+				uploadRequest.resourceKind != NLS::Render::DX12InitialUploadResourceKind::Buffer ||
 				uploadRequest.data == nullptr ||
 				uploadRequest.dataSize == 0u)
 			{
 				return false;
 			}
+            const auto prepareBegin = std::chrono::steady_clock::now();
+            auto* batch = g_initialBufferUploadBatch.get();
+            if (batch != nullptr && (batch->device != m_device || batch->queue != m_graphicsQueue))
+                batch = nullptr;
 
-			const auto prepareBegin = std::chrono::steady_clock::now();
-			D3D12_HEAP_PROPERTIES uploadHeapProps{};
-			uploadHeapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
-			uploadHeapProps.CreationNodeMask = 1;
-			uploadHeapProps.VisibleNodeMask = 1;
+            const bool sharedStaging = batch != nullptr && batch->stagingCapacity != 0u;
+            const size_t uploadOffset = sharedStaging ? batch->stagingBytes : 0u;
+            if (sharedStaging && uploadRequest.dataSize > batch->stagingCapacity - uploadOffset)
+            {
+                batch->failed = true;
+                return false;
+            }
 
-			D3D12_RESOURCE_DESC uploadDesc{};
-			uploadDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-			uploadDesc.Width = static_cast<UINT64>(uploadRequest.dataSize);
-			uploadDesc.Height = 1;
-			uploadDesc.DepthOrArraySize = 1;
-			uploadDesc.MipLevels = 1;
-			uploadDesc.Format = DXGI_FORMAT_UNKNOWN;
-			uploadDesc.SampleDesc.Count = 1;
-			uploadDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-			uploadDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            Microsoft::WRL::ComPtr<ID3D12Resource> uploadBuffer;
+            if (sharedStaging && !batch->staging.empty())
+            {
+                // Keep a reference per target so a failed submission can quarantine each pair.
+                uploadBuffer = batch->staging.front();
+            }
+            else
+            {
+                D3D12_HEAP_PROPERTIES uploadHeapProps{};
+                uploadHeapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
+                uploadHeapProps.CreationNodeMask = 1;
+                uploadHeapProps.VisibleNodeMask = 1;
 
-			Microsoft::WRL::ComPtr<ID3D12Resource> uploadBuffer;
-			const HRESULT uploadCreateResult = m_device->CreateCommittedResource(
-				&uploadHeapProps,
-				D3D12_HEAP_FLAG_NONE,
-				&uploadDesc,
-				D3D12_RESOURCE_STATE_GENERIC_READ,
-				nullptr,
-				IID_PPV_ARGS(uploadBuffer.GetAddressOf()));
-			if (FAILED(uploadCreateResult))
-			{
-				NLS_LOG_ERROR("UploadInitialBufferData: failed to create upload buffer for \"" + debugName + "\" hr=" + std::to_string(uploadCreateResult));
-				return false;
-			}
+                D3D12_RESOURCE_DESC uploadDesc{};
+                uploadDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                uploadDesc.Width = sharedStaging ? batch->stagingCapacity : uploadRequest.dataSize;
+                uploadDesc.Height = 1;
+                uploadDesc.DepthOrArraySize = 1;
+                uploadDesc.MipLevels = 1;
+                uploadDesc.Format = DXGI_FORMAT_UNKNOWN;
+                uploadDesc.SampleDesc.Count = 1;
+                uploadDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                uploadDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-			SetDx12ObjectName(uploadBuffer.Get(), debugName + "UploadBuffer");
-			RecordInitialUploadTelemetry(
-				NLS::Core::Assets::ArtifactLoadTelemetryStage::GpuUploadPrepare,
-				prepareBegin,
-				uploadRequest.dataSize);
+                const HRESULT uploadCreateResult = m_device->CreateCommittedResource(
+                    &uploadHeapProps,
+                    D3D12_HEAP_FLAG_NONE,
+                    &uploadDesc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    nullptr,
+                    IID_PPV_ARGS(uploadBuffer.GetAddressOf()));
+                if (FAILED(uploadCreateResult))
+                {
+                    NLS_LOG_ERROR("UploadInitialBufferData: failed to create upload buffer for \"" + debugName + "\" hr=" + std::to_string(uploadCreateResult));
+                    return false;
+                }
 
-			const auto cpuCopyBegin = std::chrono::steady_clock::now();
-			void* mappedData = nullptr;
-			D3D12_RANGE readRange{};
-			readRange.Begin = 0;
-			readRange.End = 0;
-			const HRESULT mapResult = uploadBuffer->Map(0, &readRange, &mappedData);
-			if (FAILED(mapResult) || mappedData == nullptr)
-			{
-				NLS_LOG_ERROR("UploadInitialBufferData: failed to map upload buffer for \"" + debugName + "\" hr=" + std::to_string(mapResult));
-				return false;
-			}
-			std::memcpy(mappedData, uploadRequest.data, uploadRequest.dataSize);
-			D3D12_RANGE writeRange{};
-			writeRange.Begin = 0;
-			writeRange.End = uploadRequest.dataSize;
-				uploadBuffer->Unmap(0, &writeRange);
-				RecordInitialUploadTelemetry(
-					NLS::Core::Assets::ArtifactLoadTelemetryStage::GpuUploadCpuCopy,
-					cpuCopyBegin,
-					uploadRequest.dataSize);
-				if (g_initialBufferUploadBatch != nullptr &&
-					g_initialBufferUploadBatch->device == m_device &&
-					g_initialBufferUploadBatch->queue == m_graphicsQueue)
-				{
-					return g_initialBufferUploadBatch->Record(bufferResource, uploadBuffer, uploadRequest);
-				}
+                SetDx12ObjectName(uploadBuffer.Get(), debugName + "UploadBuffer");
+            }
+            RecordInitialUploadTelemetry(
+                NLS::Core::ArtifactLoadTelemetryStage::GpuUploadPrepare,
+                prepareBegin,
+                uploadRequest.dataSize);
 
-				const auto commandSetupBegin = std::chrono::steady_clock::now();
-				Microsoft::WRL::ComPtr<ID3D12CommandAllocator> commandAllocator;
-				Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commandList;
-				std::unique_lock<std::mutex> commandObjectsLock;
-				if (!AcquireCommandObjects(commandAllocator, commandList, commandObjectsLock))
-				{
-					NLS_LOG_ERROR("UploadInitialBufferData: failed to acquire upload command objects for \"" + debugName + "\"");
-					return false;
+            const auto cpuCopyBegin = std::chrono::steady_clock::now();
+            void* mappedData = nullptr;
+            const D3D12_RANGE readRange{};
+            const HRESULT mapResult = uploadBuffer->Map(0, &readRange, &mappedData);
+            if (FAILED(mapResult) || mappedData == nullptr)
+            {
+                NLS_LOG_ERROR("UploadInitialBufferData: failed to map upload buffer for \"" + debugName + "\" hr=" + std::to_string(mapResult));
+                return false;
+            }
+            std::memcpy(static_cast<uint8_t*>(mappedData) + uploadOffset, uploadRequest.data, uploadRequest.dataSize);
+            const D3D12_RANGE writeRange{uploadOffset, uploadOffset + uploadRequest.dataSize};
+            uploadBuffer->Unmap(0, &writeRange);
+            RecordInitialUploadTelemetry(
+                NLS::Core::ArtifactLoadTelemetryStage::GpuUploadCpuCopy,
+                cpuCopyBegin,
+                uploadRequest.dataSize);
+            if (batch != nullptr)
+                return batch->Record(bufferResource, uploadBuffer, uploadOffset, uploadRequest);
+
+            const auto commandSetupBegin = std::chrono::steady_clock::now();
+            Microsoft::WRL::ComPtr<ID3D12CommandAllocator> commandAllocator;
+            Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> commandList;
+            std::unique_lock<std::mutex> commandObjectsLock;
+            if (!AcquireCommandObjects(commandAllocator, commandList, commandObjectsLock))
+            {
+                NLS_LOG_ERROR("UploadInitialBufferData: failed to acquire upload command objects for \"" + debugName + "\"");
+                return false;
 				}
 
 			D3D12_RESOURCE_BARRIER toCopyDestBarrier{};
@@ -1323,14 +1335,14 @@ namespace NLS::Render::Backend
 			SetDx12ObjectName(fence.Get(), debugName + "UploadFence");
 			const UINT64 fenceValue = 1u;
 			RecordInitialUploadTelemetry(
-				NLS::Core::Assets::ArtifactLoadTelemetryStage::GpuUploadCommandSetup,
+				NLS::Core::ArtifactLoadTelemetryStage::GpuUploadCommandSetup,
 				commandSetupBegin,
 				uploadRequest.dataSize);
 
 			const auto submitBegin = std::chrono::steady_clock::now();
 			{
 				ID3D12CommandList* commandLists[] = { commandList.Get() };
-				const auto submission = NLS::Render::RHI::DX12::SubmitDX12CommandLists(
+				const auto submission = NLS::Render::SubmitDX12CommandLists(
 					m_graphicsQueue, commandLists, fence.Get(), fenceValue, "UploadInitialBufferData " + debugName);
 				const HRESULT signalResult = submission.nativeStatus;
 				if (!submission.Succeeded())
@@ -1360,7 +1372,7 @@ namespace NLS::Render::Backend
 				}
 			}
 			RecordInitialUploadTelemetry(
-				NLS::Core::Assets::ArtifactLoadTelemetryStage::GpuUploadSubmit,
+				NLS::Core::ArtifactLoadTelemetryStage::GpuUploadSubmit,
 				submitBegin,
 				uploadRequest.dataSize);
 
@@ -1387,7 +1399,7 @@ namespace NLS::Render::Backend
 				return false;
 			}
 			RecordInitialUploadTelemetry(
-				NLS::Core::Assets::ArtifactLoadTelemetryStage::GpuUploadFenceWait,
+				NLS::Core::ArtifactLoadTelemetryStage::GpuUploadFenceWait,
 				fenceWaitBegin,
 				uploadRequest.dataSize);
 			return true;
@@ -1417,7 +1429,10 @@ namespace NLS::Render::Backend
 					uploadBytes += size;
 					batch->heapSize += AlignUp(size, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
 				}
-				auto createHeap = [&](const UINT64 size, Microsoft::WRL::ComPtr<ID3D12Heap>& heap)
+                batch->stagingCapacity = static_cast<size_t>(uploadBytes);
+                batch->staging.reserve(bufferSizes.size());
+                batch->targets.reserve(bufferSizes.size());
+                auto createHeap = [&](const UINT64 size, Microsoft::WRL::ComPtr<ID3D12Heap>& heap)
 				{
 					D3D12_HEAP_DESC desc{};
 					desc.SizeInBytes = size;
@@ -1481,7 +1496,7 @@ namespace NLS::Render::Backend
 		const auto submitBegin = std::chrono::steady_clock::now();
 		{
 			ID3D12CommandList* lists[] = {batch->commandList.Get()};
-			const auto submission = NLS::Render::RHI::DX12::SubmitDX12CommandLists(
+			const auto submission = NLS::Render::SubmitDX12CommandLists(
 				batch->queue, lists, fence.Get(), 1u, "StartupMeshBufferBatch");
 			if (!submission.Succeeded())
 			{
@@ -1492,7 +1507,7 @@ namespace NLS::Render::Backend
 			}
 		}
 		RecordInitialUploadTelemetry(
-			NLS::Core::Assets::ArtifactLoadTelemetryStage::GpuUploadSubmit,
+			NLS::Core::ArtifactLoadTelemetryStage::GpuUploadSubmit,
 			submitBegin, batch->stagingBytes);
 		DX12PendingInitialUpload pending;
 		pending.device = batch->device;
@@ -1502,8 +1517,8 @@ namespace NLS::Render::Backend
 		pending.staging = std::move(batch->staging);
 		pending.targets = std::move(batch->targets);
 		pending.fence = std::move(fence);
-		pending.stagingBytes = batch->stagingBytes;
-		pending.debugName = "StartupMeshBufferBatch";
+        pending.stagingBytes = batch->stagingCapacity != 0u ? batch->stagingCapacity : batch->stagingBytes;
+        pending.debugName = "StartupMeshBufferBatch";
 		QueuePendingInitialUpload(std::move(pending));
 		return true;
 	}
@@ -1544,7 +1559,7 @@ namespace NLS::Render::Backend
 		const auto submitBegin = std::chrono::steady_clock::now();
 		{
 			ID3D12CommandList* lists[] = {batch->commandList.Get()};
-			const auto submission = NLS::Render::RHI::DX12::SubmitDX12CommandLists(
+			const auto submission = NLS::Render::SubmitDX12CommandLists(
 				batch->queue, lists, fence.Get(), 1u, "StartupTextureBatch");
 			if (!submission.Succeeded())
 			{
@@ -1555,7 +1570,7 @@ namespace NLS::Render::Backend
 			}
 		}
 		RecordInitialUploadTelemetry(
-			NLS::Core::Assets::ArtifactLoadTelemetryStage::GpuUploadSubmit,
+			NLS::Core::ArtifactLoadTelemetryStage::GpuUploadSubmit,
 			submitBegin, batch->stagingBytes);
 		DX12PendingInitialUpload pending;
 		pending.device = batch->device;
@@ -1618,8 +1633,8 @@ namespace NLS::Render::Backend
 		ID3D12Device* device,
 		ID3D12CommandQueue* graphicsQueue,
 		DX12InitialUploadCommandObjects* initialUploadCommandObjects,
-		const NLS::Render::RHI::RHIBufferDesc& desc,
-		const NLS::Render::RHI::RHIBufferUploadDesc& uploadDesc)
+		const NLS::Render::RHIBufferDesc& desc,
+		const NLS::Render::RHIBufferUploadDesc& uploadDesc)
 		: m_device(device)
 		, m_graphicsQueue(graphicsQueue)
 		, m_desc(desc)
@@ -1649,16 +1664,16 @@ namespace NLS::Render::Backend
 		resourceDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
 		D3D12_HEAP_TYPE heapType = D3D12_HEAP_TYPE_DEFAULT;
-		if (HasBufferUsageFlag(desc.usage, NLS::Render::RHI::BufferUsageFlags::Uniform))
+		if (HasBufferUsageFlag(desc.usage, NLS::Render::BufferUsageFlags::Uniform))
 			heapType = D3D12_HEAP_TYPE_UPLOAD;
-		else if (desc.memoryUsage == NLS::Render::RHI::MemoryUsage::CPUToGPU)
+		else if (desc.memoryUsage == NLS::Render::MemoryUsage::CPUToGPU)
 			heapType = D3D12_HEAP_TYPE_UPLOAD;
-		else if (desc.memoryUsage == NLS::Render::RHI::MemoryUsage::GPUToCPU)
+		else if (desc.memoryUsage == NLS::Render::MemoryUsage::GPUToCPU)
 			heapType = D3D12_HEAP_TYPE_READBACK;
 		if (heapType == D3D12_HEAP_TYPE_UPLOAD)
-			m_desc.memoryUsage = NLS::Render::RHI::MemoryUsage::CPUToGPU;
+			m_desc.memoryUsage = NLS::Render::MemoryUsage::CPUToGPU;
 		else if (heapType == D3D12_HEAP_TYPE_READBACK)
-			m_desc.memoryUsage = NLS::Render::RHI::MemoryUsage::GPUToCPU;
+			m_desc.memoryUsage = NLS::Render::MemoryUsage::GPUToCPU;
 		if (heapType == D3D12_HEAP_TYPE_UPLOAD && !IsValidUploadHeapBufferUsage(desc.usage))
 		{
 			NLS_LOG_ERROR("NativeDX12Buffer: upload heap buffer usage is not supported for \"" + desc.debugName + "\"");
@@ -1671,13 +1686,13 @@ namespace NLS::Render::Backend
 		}
 
 		const bool isUniformBuffer =
-			HasBufferUsageFlag(desc.usage, NLS::Render::RHI::BufferUsageFlags::Uniform);
+			HasBufferUsageFlag(desc.usage, NLS::Render::BufferUsageFlags::Uniform);
 		const UINT64 resourceSize = isUniformBuffer
 			? AlignUp(static_cast<UINT64>(desc.size), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT)
 			: static_cast<UINT64>(desc.size);
 		resourceDesc.Width = resourceSize;
 		const bool isStorageBuffer =
-			HasBufferUsageFlag(desc.usage, NLS::Render::RHI::BufferUsageFlags::Storage);
+			HasBufferUsageFlag(desc.usage, NLS::Render::BufferUsageFlags::Storage);
 		if (isStorageBuffer && heapType == D3D12_HEAP_TYPE_DEFAULT)
 			resourceDesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 		const bool hasInitialData = uploadDesc.HasData();
@@ -1738,7 +1753,7 @@ namespace NLS::Render::Backend
 		if (FAILED(createResourceResult) || m_resource == nullptr)
 			return;
 
-		SetDx12ObjectName(m_resource.Get(), NLS::Render::RHI::DX12::BuildDX12BufferDebugLabel(desc));
+		SetDx12ObjectName(m_resource.Get(), NLS::Render::BuildDX12BufferDebugLabel(desc));
 
 		if (heapType == D3D12_HEAP_TYPE_UPLOAD)
 		{
@@ -1766,7 +1781,7 @@ namespace NLS::Render::Backend
 
 		else if (needsDefaultHeapUpload && m_graphicsQueue != nullptr)
 		{
-			const auto uploadRequest = NLS::Render::RHI::DX12::BuildDX12InitialBufferUploadRequest(desc, uploadDesc);
+			const auto uploadRequest = NLS::Render::BuildDX12InitialBufferUploadRequest(desc, uploadDesc);
 			const std::string bufferName = desc.debugName.empty() ? "BufferResource" : desc.debugName;
 			DX12InitialUploadContext uploadContext(
 				device,
@@ -1777,11 +1792,11 @@ namespace NLS::Render::Backend
 		}
 
 		if (heapType == D3D12_HEAP_TYPE_UPLOAD)
-			m_state = NLS::Render::RHI::ResourceState::GenericRead;
+			m_state = NLS::Render::ResourceState::GenericRead;
 		else if (heapType == D3D12_HEAP_TYPE_READBACK)
-			m_state = NLS::Render::RHI::ResourceState::CopyDst;
+			m_state = NLS::Render::ResourceState::CopyDst;
 		else
-			m_state = NLS::Render::RHI::ResourceState::Unknown;
+			m_state = NLS::Render::ResourceState::Unknown;
 		m_valid = m_resource != nullptr;
 #endif
 	}
@@ -1800,9 +1815,9 @@ namespace NLS::Render::Backend
 	}
 
 	std::string_view NativeDX12Buffer::GetDebugName() const { return m_desc.debugName; }
-	const NLS::Render::RHI::RHIBufferDesc& NativeDX12Buffer::GetDesc() const { return m_desc; }
-	NLS::Render::RHI::ResourceState NativeDX12Buffer::GetState() const { return m_state; }
-	void NativeDX12Buffer::SetState(NLS::Render::RHI::ResourceState state) { m_state = state; }
+	const NLS::Render::RHIBufferDesc& NativeDX12Buffer::GetDesc() const { return m_desc; }
+	NLS::Render::ResourceState NativeDX12Buffer::GetState() const { return m_state; }
+	void NativeDX12Buffer::SetState(NLS::Render::ResourceState state) { m_state = state; }
 
 	uint64_t NativeDX12Buffer::GetGPUAddress() const
 	{
@@ -1815,29 +1830,29 @@ namespace NLS::Render::Backend
 #endif
 	}
 
-	NLS::Render::RHI::RHIUpdateResult NativeDX12Buffer::UpdateData(
-		const NLS::Render::RHI::RHIBufferUploadDesc& uploadDesc)
+	NLS::Render::RHIUpdateResult NativeDX12Buffer::UpdateData(
+		const NLS::Render::RHIBufferUploadDesc& uploadDesc)
 	{
 #if defined(_WIN32)
 		if (m_resource == nullptr || uploadDesc.data == nullptr || uploadDesc.dataSize == 0u)
 		{
 			return {
-				NLS::Render::RHI::RHIUpdateStatusCode::InvalidArgument,
+				NLS::Render::RHIUpdateStatusCode::InvalidArgument,
 				"NativeDX12Buffer::UpdateData requires a valid buffer and non-empty upload data"
 			};
 		}
 		if (uploadDesc.destinationOffset + uploadDesc.dataSize > m_desc.size)
 		{
 			return {
-				NLS::Render::RHI::RHIUpdateStatusCode::InvalidArgument,
+				NLS::Render::RHIUpdateStatusCode::InvalidArgument,
 				"NativeDX12Buffer::UpdateData upload exceeds destination buffer size"
 			};
 		}
-		if (m_desc.memoryUsage != NLS::Render::RHI::MemoryUsage::CPUToGPU &&
-			!HasBufferUsageFlag(m_desc.usage, NLS::Render::RHI::BufferUsageFlags::Uniform))
+		if (m_desc.memoryUsage != NLS::Render::MemoryUsage::CPUToGPU &&
+			!HasBufferUsageFlag(m_desc.usage, NLS::Render::BufferUsageFlags::Uniform))
 		{
 			return {
-				NLS::Render::RHI::RHIUpdateStatusCode::Unsupported,
+				NLS::Render::RHIUpdateStatusCode::Unsupported,
 				"NativeDX12Buffer::UpdateData only supports CPU-to-GPU/upload heap buffers"
 			};
 		}
@@ -1845,7 +1860,7 @@ namespace NLS::Render::Backend
 		if (m_persistentlyMappedUploadData == nullptr)
 		{
 			return {
-				NLS::Render::RHI::RHIUpdateStatusCode::BackendFailure,
+				NLS::Render::RHIUpdateStatusCode::BackendFailure,
 				"NativeDX12Buffer::UpdateData destination buffer is not persistently mapped"
 			};
 		}
@@ -1854,19 +1869,19 @@ namespace NLS::Render::Backend
 			static_cast<uint8_t*>(m_persistentlyMappedUploadData) + uploadDesc.destinationOffset,
 			uploadDesc.data,
 			uploadDesc.dataSize);
-		return { NLS::Render::RHI::RHIUpdateStatusCode::Success, {} };
+		return { NLS::Render::RHIUpdateStatusCode::Success, {} };
 #else
 		(void)uploadDesc;
-		return { NLS::Render::RHI::RHIUpdateStatusCode::Unsupported, "DX12 buffer updates are only supported on Windows" };
+		return { NLS::Render::RHIUpdateStatusCode::Unsupported, "DX12 buffer updates are only supported on Windows" };
 #endif
 	}
 
-	NLS::Render::RHI::NativeHandle NativeDX12Buffer::GetNativeBufferHandle()
+	NLS::Render::NativeHandle NativeDX12Buffer::GetNativeBufferHandle()
 	{
 #if defined(_WIN32)
 		if (!m_valid)
 			return {};
-		return { NLS::Render::RHI::BackendType::DX12, static_cast<void*>(m_resource.Get()) };
+		return { NLS::Render::BackendType::DX12, static_cast<void*>(m_resource.Get()) };
 #else
 		return {};
 #endif
@@ -1874,13 +1889,13 @@ namespace NLS::Render::Backend
 
 	NativeDX12Texture::NativeDX12Texture(
 		ID3D12Device* device,
-		const NLS::Render::RHI::RHITextureDesc& desc,
-		const NLS::Render::RHI::RHITextureUploadDesc& uploadDesc)
+		const NLS::Render::RHITextureDesc& desc,
+		const NLS::Render::RHITextureUploadDesc& uploadDesc)
 		: m_device(device)
 		, m_desc(desc)
 	{
 #if defined(_WIN32)
-		if (desc.memoryUsage != NLS::Render::RHI::MemoryUsage::GPUOnly)
+		if (desc.memoryUsage != NLS::Render::MemoryUsage::GPUOnly)
 		{
 			NLS_LOG_ERROR("NativeDX12Texture: textures only support GPUOnly memory usage for \"" + desc.debugName + "\"");
 			return;
@@ -1898,29 +1913,29 @@ namespace NLS::Render::Backend
 		}
 
 		const bool isDepthTexture =
-			NLS::Render::RHI::HasTextureUsage(desc.usage, NLS::Render::RHI::TextureUsageFlags::DepthStencilAttachment);
+			NLS::Render::HasTextureUsage(desc.usage, NLS::Render::TextureUsageFlags::DepthStencilAttachment);
 		const bool isColorAttachment =
-			NLS::Render::RHI::HasTextureUsage(desc.usage, NLS::Render::RHI::TextureUsageFlags::ColorAttachment);
+			NLS::Render::HasTextureUsage(desc.usage, NLS::Render::TextureUsageFlags::ColorAttachment);
 		const auto layerCount = static_cast<UINT16>(
-			NLS::Render::RHI::GetTextureLayerCount(desc.dimension, desc.arrayLayers));
+			NLS::Render::GetTextureLayerCount(desc.dimension, desc.arrayLayers));
 
 		D3D12_RESOURCE_DIMENSION dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-		if (desc.dimension == NLS::Render::RHI::TextureDimension::Texture1D)
+		if (desc.dimension == NLS::Render::TextureDimension::Texture1D)
 			dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
-		else if (desc.dimension == NLS::Render::RHI::TextureDimension::Texture3D)
+		else if (desc.dimension == NLS::Render::TextureDimension::Texture3D)
 			dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-		else if (desc.dimension == NLS::Render::RHI::TextureDimension::TextureCube)
+		else if (desc.dimension == NLS::Render::TextureDimension::TextureCube)
 			dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
 
 		D3D12_RESOURCE_DESC resourceDesc{};
 		resourceDesc.Dimension = dimension;
 		resourceDesc.Width = desc.extent.width;
-		resourceDesc.Height = desc.dimension == NLS::Render::RHI::TextureDimension::Texture1D ? 1u : desc.extent.height;
-		resourceDesc.DepthOrArraySize = desc.dimension == NLS::Render::RHI::TextureDimension::Texture3D
+		resourceDesc.Height = desc.dimension == NLS::Render::TextureDimension::Texture1D ? 1u : desc.extent.height;
+		resourceDesc.DepthOrArraySize = desc.dimension == NLS::Render::TextureDimension::Texture3D
 			? static_cast<UINT16>((std::max)(desc.extent.depth, 1u))
 			: layerCount;
 		resourceDesc.MipLevels = desc.mipLevels;
-		resourceDesc.Format = NLS::Render::RHI::DX12::ToDX12ResourceFormat(desc.format, desc.colorSpace);
+		resourceDesc.Format = NLS::Render::ToDX12ResourceFormat(desc.format, desc.colorSpace);
 		resourceDesc.SampleDesc.Count = desc.sampleCount;
 		resourceDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 		resourceDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -1929,7 +1944,7 @@ namespace NLS::Render::Backend
 			resourceDesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 		if (isColorAttachment)
 			resourceDesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-		if (static_cast<uint32_t>(desc.usage) & static_cast<uint32_t>(NLS::Render::RHI::TextureUsageFlags::Storage))
+		if (static_cast<uint32_t>(desc.usage) & static_cast<uint32_t>(NLS::Render::TextureUsageFlags::Storage))
 			resourceDesc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
 		const D3D12_HEAP_PROPERTIES heapProperties{
@@ -1947,7 +1962,7 @@ namespace NLS::Render::Backend
 		const D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_COMMON;
 
 		D3D12_CLEAR_VALUE clearValue{};
-		clearValue.Format = NLS::Render::RHI::DX12::ToDX12OptimizedClearFormat(desc.format, desc.colorSpace);
+		clearValue.Format = NLS::Render::ToDX12OptimizedClearFormat(desc.format, desc.colorSpace);
 		if (isDepthTexture)
 		{
 			clearValue.DepthStencil = {
@@ -1974,8 +1989,8 @@ namespace NLS::Render::Backend
 
 		if (m_resource != nullptr)
 		{
-			SetDx12ObjectName(m_resource.Get(), NLS::Render::RHI::DX12::BuildDX12TextureDebugLabel(desc));
-			m_state = NLS::Render::RHI::ResourceState::Unknown;
+			SetDx12ObjectName(m_resource.Get(), NLS::Render::BuildDX12TextureDebugLabel(desc));
+			m_state = NLS::Render::ResourceState::Unknown;
 		}
 #endif
 	}
@@ -1989,9 +2004,9 @@ namespace NLS::Render::Backend
 	}
 
 	std::string_view NativeDX12Texture::GetDebugName() const { return m_desc.debugName; }
-	const NLS::Render::RHI::RHITextureDesc& NativeDX12Texture::GetDesc() const { return m_desc; }
-	NLS::Render::RHI::ResourceState NativeDX12Texture::GetState() const { return m_state; }
-	void NativeDX12Texture::SetState(NLS::Render::RHI::ResourceState state)
+	const NLS::Render::RHITextureDesc& NativeDX12Texture::GetDesc() const { return m_desc; }
+	NLS::Render::ResourceState NativeDX12Texture::GetState() const { return m_state; }
+	void NativeDX12Texture::SetState(NLS::Render::ResourceState state)
 	{
 		m_state = state;
 		m_partialStateDirty = false;
@@ -1999,10 +2014,10 @@ namespace NLS::Render::Backend
 	bool NativeDX12Texture::HasPartialStateDirty() const { return m_partialStateDirty; }
 	void NativeDX12Texture::MarkPartialStateDirty() { m_partialStateDirty = true; }
 
-	NLS::Render::RHI::NativeHandle NativeDX12Texture::GetNativeImageHandle()
+	NLS::Render::NativeHandle NativeDX12Texture::GetNativeImageHandle()
 	{
 #if defined(_WIN32)
-		return { NLS::Render::RHI::BackendType::DX12, static_cast<void*>(m_resource.Get()) };
+		return { NLS::Render::BackendType::DX12, static_cast<void*>(m_resource.Get()) };
 #else
 		return {};
 #endif
@@ -2014,17 +2029,17 @@ namespace NLS::Render::Backend
 		return m_resource.Get();
 	}
 
-	DXGI_FORMAT NativeDX12Texture::ToDxgiFormat(NLS::Render::RHI::TextureFormat format)
+	DXGI_FORMAT NativeDX12Texture::ToDxgiFormat(NLS::Render::TextureFormat format)
 	{
-		const DXGI_FORMAT dxgiFormat = NLS::Render::RHI::DX12::ToDXGIFormat(format);
+		const DXGI_FORMAT dxgiFormat = NLS::Render::ToDXGIFormat(format);
 		return dxgiFormat != DXGI_FORMAT_UNKNOWN ? dxgiFormat : DXGI_FORMAT_R8G8B8A8_UNORM;
 	}
 #endif
 
 	NativeDX12TextureView::NativeDX12TextureView(
 		ID3D12Device* device,
-		const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
-		const NLS::Render::RHI::RHITextureViewDesc& desc)
+		const std::shared_ptr<NLS::Render::RHITexture>& texture,
+		const NLS::Render::RHITextureViewDesc& desc)
 		: m_device(device)
 		, m_texture(texture)
 		, m_desc(desc)
@@ -2041,7 +2056,7 @@ namespace NLS::Render::Backend
 		if (resource == nullptr)
 			return;
 
-		const auto descriptors = NLS::Render::RHI::DX12::BuildDX12TextureViewDescriptorSet(texture->GetDesc(), desc);
+		const auto descriptors = NLS::Render::BuildDX12TextureViewDescriptorSet(texture->GetDesc(), desc);
 		if (descriptors.hasSrv)
 		{
 			D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{};
@@ -2052,7 +2067,7 @@ namespace NLS::Render::Backend
 				return;
 			SetDx12ObjectName(
 				m_srvHeap.Get(),
-				NLS::Render::RHI::DX12::BuildDX12TextureViewDebugLabel(desc, texture->GetDebugName()) + " SRVHeap");
+				NLS::Render::BuildDX12TextureViewDebugLabel(desc, texture->GetDebugName()) + " SRVHeap");
 			m_srvHandle = m_srvHeap->GetCPUDescriptorHandleForHeapStart();
 			device->CreateShaderResourceView(resource, &descriptors.srvDesc, m_srvHandle);
 			m_hasSrv = true;
@@ -2068,7 +2083,7 @@ namespace NLS::Render::Backend
 			{
 				SetDx12ObjectName(
 					m_rtvHeap.Get(),
-					NLS::Render::RHI::DX12::BuildDX12TextureViewDebugLabel(desc, texture->GetDebugName()) + " RTVHeap");
+					NLS::Render::BuildDX12TextureViewDebugLabel(desc, texture->GetDebugName()) + " RTVHeap");
 				m_rtvHandle = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
 				device->CreateRenderTargetView(resource, &descriptors.rtvDesc, m_rtvHandle);
 			}
@@ -2084,7 +2099,7 @@ namespace NLS::Render::Backend
 			{
 				SetDx12ObjectName(
 					m_dsvHeap.Get(),
-					NLS::Render::RHI::DX12::BuildDX12TextureViewDebugLabel(desc, texture->GetDebugName()) + " DSVHeap");
+					NLS::Render::BuildDX12TextureViewDebugLabel(desc, texture->GetDebugName()) + " DSVHeap");
 				m_dsvHandle = m_dsvHeap->GetCPUDescriptorHandleForHeapStart();
 				device->CreateDepthStencilView(resource, &descriptors.dsvDesc, m_dsvHandle);
 			}
@@ -2103,17 +2118,17 @@ namespace NLS::Render::Backend
 	}
 
 	std::string_view NativeDX12TextureView::GetDebugName() const { return m_desc.debugName; }
-	const NLS::Render::RHI::RHITextureViewDesc& NativeDX12TextureView::GetDesc() const { return m_desc; }
-	const std::shared_ptr<NLS::Render::RHI::RHITexture>& NativeDX12TextureView::GetTexture() const { return m_texture; }
-	NLS::Render::RHI::NativeHandle NativeDX12TextureView::GetNativeRenderTargetView() { return { NLS::Render::RHI::BackendType::DX12, reinterpret_cast<void*>(m_rtvHandle.ptr) }; }
-	NLS::Render::RHI::NativeHandle NativeDX12TextureView::GetNativeDepthStencilView() { return { NLS::Render::RHI::BackendType::DX12, reinterpret_cast<void*>(m_dsvHandle.ptr) }; }
-	NLS::Render::RHI::NativeHandle NativeDX12TextureView::GetNativeDepthStencilView(
-		const NLS::Render::RHI::RHIDepthStencilViewAccess access)
+	const NLS::Render::RHITextureViewDesc& NativeDX12TextureView::GetDesc() const { return m_desc; }
+	const std::shared_ptr<NLS::Render::RHITexture>& NativeDX12TextureView::GetTexture() const { return m_texture; }
+	NLS::Render::NativeHandle NativeDX12TextureView::GetNativeRenderTargetView() { return { NLS::Render::BackendType::DX12, reinterpret_cast<void*>(m_rtvHandle.ptr) }; }
+	NLS::Render::NativeHandle NativeDX12TextureView::GetNativeDepthStencilView() { return { NLS::Render::BackendType::DX12, reinterpret_cast<void*>(m_dsvHandle.ptr) }; }
+	NLS::Render::NativeHandle NativeDX12TextureView::GetNativeDepthStencilView(
+		const NLS::Render::RHIDepthStencilViewAccess access)
 	{
 #if defined(_WIN32)
-		if (access == NLS::Render::RHI::RHIDepthStencilViewAccess::ReadWrite)
+		if (access == NLS::Render::RHIDepthStencilViewAccess::ReadWrite)
 			return GetNativeDepthStencilView();
-		if (access != NLS::Render::RHI::RHIDepthStencilViewAccess::ReadOnlyDepthStencil)
+		if (access != NLS::Render::RHIDepthStencilViewAccess::ReadOnlyDepthStencil)
 			return {};
 
 		if (m_device == nullptr || m_texture == nullptr)
@@ -2128,7 +2143,7 @@ namespace NLS::Render::Backend
 		std::lock_guard lock(m_readOnlyDepthStencilDsvMutex);
 		if (m_readOnlyDepthStencilDsvHeap == nullptr)
 		{
-			const auto descriptors = NLS::Render::RHI::DX12::BuildDX12TextureViewDescriptorSet(
+			const auto descriptors = NLS::Render::BuildDX12TextureViewDescriptorSet(
 				m_texture->GetDesc(),
 				m_desc,
 				true);
@@ -2145,7 +2160,7 @@ namespace NLS::Render::Backend
 
 			SetDx12ObjectName(
 				heap.Get(),
-				NLS::Render::RHI::DX12::BuildDX12TextureViewDebugLabel(m_desc, m_texture->GetDebugName()) +
+				NLS::Render::BuildDX12TextureViewDebugLabel(m_desc, m_texture->GetDebugName()) +
 					" ReadOnlyDSVHeap");
 			const auto handle = heap->GetCPUDescriptorHandleForHeapStart();
 			m_device->CreateDepthStencilView(resource, &descriptors.dsvDesc, handle);
@@ -2153,19 +2168,19 @@ namespace NLS::Render::Backend
 			m_readOnlyDepthStencilDsvHandle = handle;
 		}
 		 
-		return { NLS::Render::RHI::BackendType::DX12, reinterpret_cast<void*>(m_readOnlyDepthStencilDsvHandle.ptr) };
+		return { NLS::Render::BackendType::DX12, reinterpret_cast<void*>(m_readOnlyDepthStencilDsvHandle.ptr) };
 #else
 		(void)access;
 		return {};
 #endif
 	}
 
-	NLS::Render::RHI::NativeHandle NativeDX12TextureView::GetNativeShaderResourceView()
+	NLS::Render::NativeHandle NativeDX12TextureView::GetNativeShaderResourceView()
 	{
 #if defined(_WIN32)
 		if (!m_hasSrv || m_srvHeap == nullptr)
 			return {};
-		return { NLS::Render::RHI::BackendType::DX12, reinterpret_cast<void*>(m_srvHeap->GetGPUDescriptorHandleForHeapStart().ptr) };
+		return { NLS::Render::BackendType::DX12, reinterpret_cast<void*>(m_srvHeap->GetGPUDescriptorHandleForHeapStart().ptr) };
 #else
 		return {};
 #endif
@@ -2184,22 +2199,22 @@ namespace NLS::Render::Backend
 	}
 #endif
 
-	NativeDX12Sampler::NativeDX12Sampler(ID3D12Device*, const NLS::Render::RHI::SamplerDesc& desc, const std::string& debugName)
+	NativeDX12Sampler::NativeDX12Sampler(ID3D12Device*, const NLS::Render::SamplerDesc& desc, const std::string& debugName)
 		: m_desc(desc)
 		, m_debugName(debugName)
 	{
 	}
 
 	std::string_view NativeDX12Sampler::GetDebugName() const { return m_debugName; }
-	const NLS::Render::RHI::SamplerDesc& NativeDX12Sampler::GetDesc() const { return m_desc; }
-	NLS::Render::RHI::NativeHandle NativeDX12Sampler::GetNativeSamplerHandle() { return { NLS::Render::RHI::BackendType::DX12, nullptr }; }
+	const NLS::Render::SamplerDesc& NativeDX12Sampler::GetDesc() const { return m_desc; }
+	NLS::Render::NativeHandle NativeDX12Sampler::GetNativeSamplerHandle() { return { NLS::Render::BackendType::DX12, nullptr }; }
 
-	std::shared_ptr<NLS::Render::RHI::RHITexture> CreateNativeDX12Texture(
+	std::shared_ptr<NLS::Render::RHITexture> CreateNativeDX12Texture(
 		ID3D12Device* device,
 		ID3D12CommandQueue* graphicsQueue,
 		DX12InitialUploadCommandObjects* initialUploadCommandObjects,
-		const NLS::Render::RHI::RHITextureDesc& desc,
-		const NLS::Render::RHI::RHITextureUploadDesc& uploadDesc)
+		const NLS::Render::RHITextureDesc& desc,
+		const NLS::Render::RHITextureUploadDesc& uploadDesc)
 	{
 #if defined(_WIN32)
 		if (device == nullptr)
@@ -2217,7 +2232,7 @@ namespace NLS::Render::Backend
 
 		const bool needsInitialUpload =
 			uploadDesc.HasData() &&
-			!NLS::Render::RHI::DX12::IsDepthStencilFormat(desc.format);
+			!NLS::Render::IsDepthStencilFormat(desc.format);
 
 		if (needsInitialUpload)
 		{
@@ -2228,16 +2243,16 @@ namespace NLS::Render::Backend
 				return nullptr;
 			}
 			RecordInitialUploadTelemetry(
-				NLS::Core::Assets::ArtifactLoadTelemetryStage::GpuResourceCreate,
+				NLS::Core::ArtifactLoadTelemetryStage::GpuResourceCreate,
 				resourceCreateBegin,
 				uploadDesc.dataSize);
 
-			NLS::Render::RHI::ResourceState finalState = NLS::Render::RHI::ResourceState::Unknown;
+			NLS::Render::ResourceState finalState = NLS::Render::ResourceState::Unknown;
 			const std::string textureName = desc.debugName.empty() ? "TextureResource" : desc.debugName;
 				const auto uploadPlanBegin = std::chrono::steady_clock::now();
-				const auto uploadRequest = NLS::Render::RHI::DX12::BuildDX12InitialTextureUploadRequest(desc, uploadDesc);
+				const auto uploadRequest = NLS::Render::BuildDX12InitialTextureUploadRequest(desc, uploadDesc);
 				RecordInitialUploadTelemetry(
-					NLS::Core::Assets::ArtifactLoadTelemetryStage::GpuUploadPlanBuild,
+					NLS::Core::ArtifactLoadTelemetryStage::GpuUploadPlanBuild,
 					uploadPlanBegin,
 					uploadRequest.dataSize);
 			if (uploadRequest.dataSize < uploadRequest.texturePlan.totalBytes)
@@ -2269,24 +2284,24 @@ namespace NLS::Render::Backend
 #endif
 	}
 
-	NLS::Render::RHI::RHIUpdateResult UpdateNativeDX12Texture(
+	NLS::Render::RHIUpdateResult UpdateNativeDX12Texture(
 		ID3D12Device* device,
 		ID3D12CommandQueue* graphicsQueue,
 		DX12InitialUploadCommandObjects* initialUploadCommandObjects,
-		const NLS::Render::RHI::RHITextureUpdateDesc& desc)
+		const NLS::Render::RHITextureUpdateDesc& desc)
 	{
 #if defined(_WIN32)
 		if (device == nullptr || graphicsQueue == nullptr)
 		{
 			return {
-				NLS::Render::RHI::RHIUpdateStatusCode::InvalidArgument,
+				NLS::Render::RHIUpdateStatusCode::InvalidArgument,
 				"DX12 texture update requires a valid device and graphics queue"
 			};
 		}
 		if (desc.texture == nullptr || desc.data == nullptr || desc.dataSize == 0u)
 		{
 			return {
-				NLS::Render::RHI::RHIUpdateStatusCode::InvalidArgument,
+				NLS::Render::RHIUpdateStatusCode::InvalidArgument,
 				"DX12 texture update requires a texture, data pointer, and non-zero data size"
 			};
 		}
@@ -2297,9 +2312,9 @@ namespace NLS::Render::Backend
 			desc.extent.width == textureDesc.extent.width &&
 			desc.extent.height == textureDesc.extent.height &&
 			(std::max)(desc.extent.depth, 1u) == (std::max)(textureDesc.extent.depth, 1u);
-        if (!fullTextureUpdate && (NLS::Render::RHI::IsTextureFormatCompressed(textureDesc.format) || textureDesc.format == NLS::Render::RHI::TextureFormat::RGB8))
+        if (!fullTextureUpdate && (NLS::Render::IsTextureFormatCompressed(textureDesc.format) || textureDesc.format == NLS::Render::TextureFormat::RGB8))
 			return {
-				NLS::Render::RHI::RHIUpdateStatusCode::Unsupported,
+				NLS::Render::RHIUpdateStatusCode::Unsupported,
 				"DX12 texture region updates do not support compressed textures"
 			};
 
@@ -2308,22 +2323,22 @@ namespace NLS::Render::Backend
 		if (resource == nullptr)
 		{
 			return {
-				NLS::Render::RHI::RHIUpdateStatusCode::InvalidArgument,
+				NLS::Render::RHIUpdateStatusCode::InvalidArgument,
 				"DX12 texture update target is not a native DX12 texture"
 			};
 		}
 
-		if (NLS::Render::RHI::DX12::IsDepthStencilFormat(textureDesc.format))
+		if (NLS::Render::IsDepthStencilFormat(textureDesc.format))
 		{
 			return {
-				NLS::Render::RHI::RHIUpdateStatusCode::Unsupported,
+				NLS::Render::RHIUpdateStatusCode::Unsupported,
 				"DX12 texture update does not support depth/stencil textures"
 			};
 		}
 
         const auto uploadRequest = fullTextureUpdate
-            ? NLS::Render::RHI::DX12::BuildDX12InitialTextureUploadRequest(textureDesc, desc.data)
-            : NLS::Render::RHI::DX12::DX12InitialUploadRequest{};
+            ? NLS::Render::BuildDX12InitialTextureUploadRequest(textureDesc, desc.data)
+            : NLS::Render::DX12InitialUploadRequest{};
         const auto& subresources = uploadRequest.texturePlan.subresources;
         const bool tightlyPackedSingleSubresource = subresources.size() == 1u &&
             (desc.rowPitch == 0u || desc.rowPitch == subresources.front().rowPitch) &&
@@ -2331,10 +2346,10 @@ namespace NLS::Render::Backend
                 subresources.front().slicePitch / (std::max)(subresources.front().depth, 1u));
         // Preserve deferred batch submission for tightly packed whole-texture updates.
         // The region path still handles custom source pitches and individual subresources.
-        if (!fullTextureUpdate || (!NLS::Render::RHI::IsTextureFormatCompressed(textureDesc.format) &&
-            textureDesc.format != NLS::Render::RHI::TextureFormat::RGB8 && !tightlyPackedSingleSubresource))
+        if (!fullTextureUpdate || (!NLS::Render::IsTextureFormatCompressed(textureDesc.format) &&
+            textureDesc.format != NLS::Render::TextureFormat::RGB8 && !tightlyPackedSingleSubresource))
 		{
-			NLS::Render::RHI::ResourceState finalState = textureDesc.usage != NLS::Render::RHI::TextureUsageFlags::None
+			NLS::Render::ResourceState finalState = textureDesc.usage != NLS::Render::TextureUsageFlags::None
 				? ResolveUploadedTextureState(textureDesc)
 				: nativeTexture->GetState();
 			DX12InitialUploadContext uploadContext(
@@ -2349,23 +2364,23 @@ namespace NLS::Render::Backend
 				finalState))
 			{
 				return {
-					NLS::Render::RHI::RHIUpdateStatusCode::BackendFailure,
+					NLS::Render::RHIUpdateStatusCode::BackendFailure,
 					"DX12 texture region upload failed"
 				};
 			}
 			nativeTexture->SetState(finalState);
-			return { NLS::Render::RHI::RHIUpdateStatusCode::Success, {} };
+			return { NLS::Render::RHIUpdateStatusCode::Success, {} };
 		}
 
 		if (uploadRequest.dataSize == 0u || uploadRequest.dataSize > desc.dataSize)
 		{
 			return {
-				NLS::Render::RHI::RHIUpdateStatusCode::InvalidArgument,
+				NLS::Render::RHIUpdateStatusCode::InvalidArgument,
 				"DX12 texture update data size is smaller than the required upload size"
 			};
 		}
 
-		NLS::Render::RHI::ResourceState finalState = textureDesc.usage != NLS::Render::RHI::TextureUsageFlags::None
+		NLS::Render::ResourceState finalState = textureDesc.usage != NLS::Render::TextureUsageFlags::None
 			? ResolveUploadedTextureState(textureDesc)
 			: desc.texture->GetState();
 		const std::string textureName = desc.debugName.empty()
@@ -2378,26 +2393,26 @@ namespace NLS::Render::Backend
 		if (!uploadContext.UploadTexture(resource, textureDesc, uploadRequest, textureName, nativeTexture->GetState(), finalState))
 		{
 			return {
-				NLS::Render::RHI::RHIUpdateStatusCode::BackendFailure,
+				NLS::Render::RHIUpdateStatusCode::BackendFailure,
 				"DX12 texture update upload failed"
 			};
 		}
 
 		nativeTexture->SetState(finalState);
-		return { NLS::Render::RHI::RHIUpdateStatusCode::Success, {} };
+		return { NLS::Render::RHIUpdateStatusCode::Success, {} };
 #else
 		(void)device;
 		(void)graphicsQueue;
 		(void)initialUploadCommandObjects;
 		(void)desc;
 		return {
-			NLS::Render::RHI::RHIUpdateStatusCode::Unsupported,
+			NLS::Render::RHIUpdateStatusCode::Unsupported,
 			"DX12 texture update is only available on Windows"
 		};
 #endif
 	}
 
-	std::shared_ptr<NLS::Render::RHI::UploadBackend> CreateDX12UploadBackend(ID3D12Device* device)
+	std::shared_ptr<NLS::Render::UploadBackend> CreateDX12UploadBackend(ID3D12Device* device)
 	{
 #if defined(_WIN32)
 		if (device == nullptr)

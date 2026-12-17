@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$ProductDirectory,
     [Parameter(Mandatory=$true)][string]$EvidenceDirectory,
+    [string]$PlayerExecutable='Game.exe',
     [switch]$HideSpriteAuthoringSources,
     [string]$ExpectedStartScene='Scenes/Main.scene',
     [ValidateRange(1,1000000)][int]$ExpectedSubmittedSprites=1,
@@ -10,6 +11,11 @@ param(
 $ErrorActionPreference='Stop'
 if([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT){throw 'This acceptance runner requires Windows/DX12.'}
 $productRoot=(Resolve-Path -LiteralPath $ProductDirectory).Path
+if([IO.Path]::GetFileName($PlayerExecutable) -ne $PlayerExecutable -or [IO.Path]::GetExtension($PlayerExecutable) -ine '.exe'){
+    throw 'PlayerExecutable must be an executable filename inside the product directory.'
+}
+$playerPath=Join-Path $productRoot $PlayerExecutable
+if(-not (Test-Path -LiteralPath $playerPath -PathType Leaf)){throw "Missing product executable: $PlayerExecutable"}
 $evidenceRoot=[IO.Path]::GetFullPath($EvidenceDirectory)
 [void][IO.Directory]::CreateDirectory($evidenceRoot)
 $descriptor=Get-Content -LiteralPath (Join-Path $productRoot 'Player.info') -Raw | ConvertFrom-Json
@@ -21,8 +27,14 @@ foreach($contractFile in @('ScriptApi.json','ScriptApi.bin')){
     if(-not (Test-Path -LiteralPath (Join-Path $apiRoot $contractFile))){throw "Missing Script API contract file: $contractFile"}
 }
 $manifest=Get-Content -LiteralPath (Join-Path $productRoot $descriptor.runtimeManifestPath) -Raw | ConvertFrom-Json
-foreach($loader in @('sprite','texture','shader')){
-    if(-not @($manifest.entries | Where-Object loaderId -eq $loader).Count){throw "Missing $loader artifact."}
+if($manifest.schemaVersion -notin @(1,2)){throw 'Unsupported runtime manifest version.'}
+foreach($kind in @('sprite','texture','shader')){
+    $records=if($manifest.schemaVersion -eq 2){
+        $manifest.entries | Where-Object { $_.file -and $_.localId -and $_.subAssetKey -like "${kind}:*" }
+    } else {
+        $manifest.entries | Where-Object loaderId -eq $kind
+    }
+    if(-not $records){throw "Missing $kind artifact."}
 }
 if(Test-Path -LiteralPath (Join-Path $productRoot 'Data/User/Assets/Textures/Hero.png')){throw 'Source Hero.png was shipped.'}
 $usesCSharp=@($descriptor.scriptBackends) -contains 'csharp'
@@ -50,7 +62,7 @@ try {
     }
     $arguments=@('--backend','dx12','--no-renderdoc','--sprite-template-validation-output',('"'+$imagePath+'"'),
         '--material-validation-summary',('"'+$reportPath+'"'),'--material-validation-after-frames','300','--material-validation-swapchain')
-    $player=Start-Process -FilePath (Join-Path $productRoot 'Game.exe') -ArgumentList $arguments -WorkingDirectory $productRoot `
+    $player=Start-Process -FilePath $playerPath -ArgumentList $arguments -WorkingDirectory $productRoot `
         -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
     $modules=@{}
     $deadline=[DateTime]::UtcNow.AddSeconds(40)

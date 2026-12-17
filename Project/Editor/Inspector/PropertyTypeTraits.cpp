@@ -9,6 +9,7 @@
 #include <Reflection/RuntimeMetaProperties.h>
 
 #include <Components/Component.h>
+#include <Base/Time/Hash128.h>
 #include <GameObject.h>
 #include <LayerMask.h>
 #include <Math/ExternalReflection.h>
@@ -16,6 +17,8 @@
 #include <Math/BoundsInt.h>
 #include <Math/Matrix4.h>
 #include <Serialize/SerializedSpecialTypes.h>
+#include <Serialize/SerializedEditorTypes.h>
+#include <Base/Guid.h>
 #include <Math/RectInt.h>
 #include <Math/Vector2.h>
 #include <Math/Vector2Int.h>
@@ -29,7 +32,7 @@
 
 #include "Inspector/ObjectReferenceSupport.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 namespace
 {
@@ -50,21 +53,35 @@ void OverlayMetadata(EditorPropertyMetadata& destination, const EditorPropertyMe
     if (!source.enabledIf.empty()) destination.enabledIf = source.enabledIf;
     if (!source.codeLanguage.empty()) destination.codeLanguage = source.codeLanguage;
     destination.multiline = destination.multiline || source.multiline;
+    destination.delayed = destination.delayed || source.delayed;
     destination.readOnly = destination.readOnly || source.readOnly;
     destination.hideInInspector = destination.hideInInspector || source.hideInInspector;
     destination.flags = destination.flags || source.flags;
-    destination.colorUsage = destination.colorUsage || source.colorUsage;
+    destination.nonReorderable = destination.nonReorderable || source.nonReorderable;
+    destination.enumButtons = destination.enumButtons || source.enumButtons;
+    destination.enumIncludeObsolete = destination.enumIncludeObsolete || source.enumIncludeObsolete;
+    for (const auto& name : source.enumObsoleteNames)
+    {
+        if (std::find(destination.enumObsoleteNames.begin(), destination.enumObsoleteNames.end(), name) ==
+            destination.enumObsoleteNames.end())
+            destination.enumObsoleteNames.push_back(name);
+    }
+    if (source.colorUsage)
+    {
+        destination.colorUsage = true;
+        destination.colorShowAlpha = source.colorShowAlpha;
+        destination.colorHdr = source.colorHdr;
+    }
+    if (source.gradientUsage)
+    {
+        destination.gradientUsage = true;
+        destination.gradientHdr = source.gradientHdr;
+        destination.gradientColorSpace = source.gradientColorSpace;
+    }
     if (!source.referenceTypeConstraint.empty()) destination.referenceTypeConstraint = source.referenceTypeConstraint;
     if (!source.customDrawer.empty()) destination.customDrawer = source.customDrawer;
 }
 
-bool HasCanonicalTypeName(
-    const meta::Type& type,
-    const std::initializer_list<std::string_view> aliases)
-{
-    const std::string_view name = type.GetName();
-    return std::find(aliases.begin(), aliases.end(), name) != aliases.end();
-}
 } // namespace
 
 InspectorPropertyKind GetInspectorPropertyKind(const meta::Type& type)
@@ -75,31 +92,60 @@ InspectorPropertyKind GetInspectorPropertyKind(const meta::Type& type)
         return InspectorPropertyKind::Array;
     if (type.IsEnum())
         return InspectorPropertyKind::Enum;
-    if (type == NLS_TYPEOF(bool) || HasCanonicalTypeName(type, {"bool"}))
-        return InspectorPropertyKind::Boolean;
-    // Generated reflection records C++ spelling, while NLS_TYPEOF() follows
-    // the compiler typedef spelling.  Check both so aliases such as uint64_t
-    // and unsigned int never fall through to a type-name label in the UI.
-    if (type == NLS_TYPEOF(int8_t) || HasCanonicalTypeName(type, {"int8_t", "signed char", "char"}))
-        return InspectorPropertyKind::SignedInteger8;
-    if (type == NLS_TYPEOF(uint8_t) || HasCanonicalTypeName(type, {"uint8_t", "unsigned char"}))
-        return InspectorPropertyKind::UnsignedInteger8;
-    if (type == NLS_TYPEOF(int16_t) || HasCanonicalTypeName(type, {"int16_t", "short", "short int", "signed short", "signed short int"}))
-        return InspectorPropertyKind::SignedInteger16;
-    if (type == NLS_TYPEOF(uint16_t) || HasCanonicalTypeName(type, {"uint16_t", "unsigned short", "unsigned short int"}))
-        return InspectorPropertyKind::UnsignedInteger16;
-    if (type == NLS_TYPEOF(int32_t) || type == NLS_TYPEOF(int) ||
-        HasCanonicalTypeName(type, {"int32_t", "int", "signed", "signed int"}))
-        return InspectorPropertyKind::SignedInteger32;
-    if (type == NLS_TYPEOF(uint32_t) || type == NLS_TYPEOF(unsigned int) ||
-        HasCanonicalTypeName(type, {"uint32_t", "unsigned", "unsigned int"}))
-        return InspectorPropertyKind::UnsignedInteger32;
-    if (type == NLS_TYPEOF(int64_t) ||
-        HasCanonicalTypeName(type, {"int64_t", "long long", "long long int", "__int64", "signed __int64"}))
-        return InspectorPropertyKind::SignedInteger64;
-    if (type == NLS_TYPEOF(uint64_t) ||
-        HasCanonicalTypeName(type, {"uint64_t", "unsigned long long", "unsigned long long int", "unsigned __int64"}))
-        return InspectorPropertyKind::UnsignedInteger64;
+
+    // The shared classification decides the common cases, so the Inspector and
+    // the serializer cannot disagree about the same type. What remains below is
+    // Inspector-specific: the exact integer-width split that drives which
+    // control a row gets, plus the alias spellings the editor still has to
+    // accept for types that never reach the reflection table.
+    switch (type.GetKind())
+    {
+    case meta::TypeKind::Bool: return InspectorPropertyKind::Boolean;
+    case meta::TypeKind::Float: return InspectorPropertyKind::Float;
+    case meta::TypeKind::String: return InspectorPropertyKind::String;
+    case meta::TypeKind::Vector2: return InspectorPropertyKind::Vector2;
+    case meta::TypeKind::Vector3: return InspectorPropertyKind::Vector3;
+    case meta::TypeKind::Vector4: return InspectorPropertyKind::Vector4;
+    case meta::TypeKind::Vector2Int: return InspectorPropertyKind::Vector2Int;
+    case meta::TypeKind::Vector3Int: return InspectorPropertyKind::Vector3Int;
+    case meta::TypeKind::Quaternion: return InspectorPropertyKind::Quaternion;
+    case meta::TypeKind::Color: return InspectorPropertyKind::Color;
+    case meta::TypeKind::Rect: return InspectorPropertyKind::Rect;
+    case meta::TypeKind::RectInt: return InspectorPropertyKind::RectInt;
+    case meta::TypeKind::Bounds: return InspectorPropertyKind::Bounds;
+    case meta::TypeKind::BoundsInt: return InspectorPropertyKind::BoundsInt;
+    case meta::TypeKind::AnimationCurve: return InspectorPropertyKind::AnimationCurve;
+    case meta::TypeKind::Gradient: return InspectorPropertyKind::Gradient;
+    case meta::TypeKind::ObjectReference: return InspectorPropertyKind::ObjectReference;
+    case meta::TypeKind::ExposedReference: return InspectorPropertyKind::ObjectReference;
+    default: break;
+    }
+
+    // Integer widths stay here: TypeKind only says "signed or unsigned", and the
+    // row needs the exact width to choose between the int8/16/32/64 controls.
+    // The width is the registered sizeof, never an alias spelling.
+    if (type.GetKind() == meta::TypeKind::SignedInteger)
+    {
+        switch (type.GetSize())
+        {
+        case 1u: return InspectorPropertyKind::SignedInteger8;
+        case 2u: return InspectorPropertyKind::SignedInteger16;
+        case 4u: return InspectorPropertyKind::SignedInteger32;
+        case 8u: return InspectorPropertyKind::SignedInteger64;
+        default: return InspectorPropertyKind::Unsupported;
+        }
+    }
+    if (type.GetKind() == meta::TypeKind::UnsignedInteger)
+    {
+        switch (type.GetSize())
+        {
+        case 1u: return InspectorPropertyKind::UnsignedInteger8;
+        case 2u: return InspectorPropertyKind::UnsignedInteger16;
+        case 4u: return InspectorPropertyKind::UnsignedInteger32;
+        case 8u: return InspectorPropertyKind::UnsignedInteger64;
+        default: return InspectorPropertyKind::Unsupported;
+        }
+    }
     if (type == NLS_TYPEOF(float))
         return InspectorPropertyKind::Float;
     if (type == NLS_TYPEOF(double))
@@ -119,8 +165,8 @@ InspectorPropertyKind GetInspectorPropertyKind(const meta::Type& type)
     if (type == NLS_TYPEOF(Maths::Rect))
         return InspectorPropertyKind::Rect;
     if (type == NLS_TYPEOF(Maths::Matrix4)) return InspectorPropertyKind::Matrix;
-    if (type == NLS_TYPEOF(Engine::Serialize::AnimationCurve)) return InspectorPropertyKind::AnimationCurve;
-    if (type == NLS_TYPEOF(Engine::Serialize::Gradient)) return InspectorPropertyKind::Gradient;
+    if (type == NLS_TYPEOF(Engine::AnimationCurve)) return InspectorPropertyKind::AnimationCurve;
+    if (type == NLS_TYPEOF(Engine::Gradient)) return InspectorPropertyKind::Gradient;
     if (type == NLS_TYPEOF(Maths::Vector2Int))
         return InspectorPropertyKind::Vector2Int;
     if (type == NLS_TYPEOF(Maths::Vector3Int))
@@ -131,12 +177,26 @@ InspectorPropertyKind GetInspectorPropertyKind(const meta::Type& type)
         return InspectorPropertyKind::Bounds;
     if (type == NLS_TYPEOF(Maths::BoundsInt))
         return InspectorPropertyKind::BoundsInt;
-    if (type == NLS_TYPEOF(Render::Geometry::Bounds))
+    if (type == NLS_TYPEOF(Render::Bounds))
         return InspectorPropertyKind::Bounds;
-    if (type == NLS_TYPEOF(Render::Geometry::BoundingSphere))
+    if (type == NLS_TYPEOF(Render::BoundingSphere))
         return InspectorPropertyKind::BoundingSphere;
     if (type == NLS_TYPEOF(Engine::LayerMask))
         return InspectorPropertyKind::LayerMask;
+    if (type == NLS_TYPEOF(Engine::RenderingLayerMask))
+        return InspectorPropertyKind::RenderingLayerMask;
+    if (type == NLS_TYPEOF(Engine::ManagedReference))
+        return InspectorPropertyKind::ManagedReference;
+    if (type == NLS_TYPEOF(NLS::Hash128))
+        return InspectorPropertyKind::Hash128;
+    if (type == NLS_TYPEOF(NLS::Guid))
+        return InspectorPropertyKind::Guid;
+    if (type == NLS_TYPEOF(Engine::EntityId))
+        return InspectorPropertyKind::EntityId;
+    if (type == NLS_TYPEOF(Engine::LoadableObjectId))
+        return InspectorPropertyKind::LoadableObjectId;
+    if (type == NLS_TYPEOF(Engine::LoadableSceneId))
+        return InspectorPropertyKind::LoadableSceneId;
     if (IsSupportedInspectorObjectReferenceType(type))
         return InspectorPropertyKind::ObjectReference;
     if (type.IsClass())
@@ -156,6 +216,9 @@ EditorPropertyMetadata BuildEditorPropertyMetadata(const meta::Field& field)
         metadata.tooltip = tooltip->value;
     if (const auto* header = field.GetMeta().GetProperty<meta::Header>())
         metadata.header = header->value;
+    if (const auto* category = field.GetMeta().GetProperty<meta::Category>();
+        category != nullptr && metadata.header.empty())
+        metadata.header = category->value;
     if (const auto* space = field.GetMeta().GetProperty<meta::Space>())
         metadata.spaceBefore = (std::max)(0.0f, space->value);
     if (const auto* range = field.GetMeta().GetProperty<meta::Range>())
@@ -167,11 +230,18 @@ EditorPropertyMetadata BuildEditorPropertyMetadata(const meta::Field& field)
         metadata.min = minimum->value;
     if (const auto* maximum = field.GetMeta().GetProperty<meta::Max>())
         metadata.max = maximum->value;
-    metadata.multiline = field.GetMeta().GetProperty<meta::Multiline>() != nullptr;
-    metadata.readOnly = metadata.readOnly || field.GetMeta().GetProperty<meta::ReadOnly>() != nullptr;
-    metadata.hideInInspector = field.GetMeta().GetProperty<meta::HideInInspector>() != nullptr;
-    metadata.flags = field.GetMeta().GetProperty<meta::Flags>() != nullptr;
-    metadata.colorUsage = field.GetMeta().GetProperty<meta::ColorUsage>() != nullptr;
+    metadata.multiline = field.GetMeta().HasTag("Multiline");
+    metadata.delayed = field.GetMeta().HasTag("Delayed");
+    metadata.readOnly = metadata.readOnly || field.GetMeta().HasTag("ReadOnly");
+    metadata.hideInInspector = field.GetMeta().HasTag("HideInInspector");
+    metadata.flags = field.GetMeta().HasTag("Flags");
+    metadata.nonReorderable = field.GetMeta().HasTag("NonReorderable");
+    metadata.enumButtons = field.GetMeta().HasTag("EnumButtons");
+    metadata.enumIncludeObsolete = field.GetMeta().HasTag("EnumIncludeObsolete");
+    metadata.colorUsage = field.GetMeta().HasTag("ColorUsage");
+    metadata.advanced = field.GetMeta().HasTag("Advanced");
+    if (const auto* drawer = field.GetMeta().GetProperty<meta::CustomDrawer>())
+        metadata.customDrawer = drawer->value;
     if (const auto* constraint = field.GetMeta().GetProperty<meta::ReferenceTypeConstraint>())
         metadata.referenceTypeConstraint = constraint->value;
 
@@ -193,10 +263,20 @@ EditorPropertyMetadata BuildEditorPropertyMetadata(
     metadata.min = source.min;
     metadata.max = source.max;
     metadata.multiline = source.multiline;
+    metadata.delayed = source.delayed;
     metadata.readOnly = source.readOnly;
     metadata.hideInInspector = source.hideInInspector;
     metadata.flags = source.flags;
+    metadata.nonReorderable = source.nonReorderable;
+    metadata.enumButtons = source.enumButtons;
+    metadata.enumIncludeObsolete = source.enumIncludeObsolete;
+    metadata.enumObsoleteNames = source.enumObsoleteNames;
     metadata.colorUsage = source.colorUsage;
+    metadata.colorShowAlpha = source.colorShowAlpha;
+    metadata.colorHdr = source.colorHdr;
+    metadata.gradientUsage = source.gradientUsage;
+    metadata.gradientHdr = source.gradientHdr;
+    metadata.gradientColorSpace = source.gradientColorSpace;
     metadata.referenceTypeConstraint = source.referenceTypeConstraint;
     return BuildEditorPropertyMetadata(ownerTypeName, field.name, std::move(metadata));
 }
@@ -213,15 +293,24 @@ EditorPropertyMetadata BuildEditorPropertyMetadata(
 
 std::string FormatInspectorDisplayName(const std::string_view name)
 {
+    // Only the leaf name is shown: the enclosing namespaces are an implementation
+    // detail and a panel reading "NLS::Engine::Transform Component" spends
+    // half its width on text the user never types.
+    std::string_view leaf = name;
+    if (const auto separator = name.rfind("::"); separator != std::string_view::npos)
+        leaf = name.substr(separator + 2u);
+    if (leaf.empty())
+        leaf = name;
+
     std::string result;
-    result.reserve(name.size() + 4u);
-    for (size_t index = 0u; index < name.size(); ++index)
+    result.reserve(leaf.size() + 4u);
+    for (size_t index = 0u; index < leaf.size(); ++index)
     {
-        const char current = name[index];
-        const bool previousLower = index > 0u && std::islower(static_cast<unsigned char>(name[index - 1u])) != 0;
-        const bool nextLower = index + 1u < name.size() && std::islower(static_cast<unsigned char>(name[index + 1u])) != 0;
+        const char current = leaf[index];
+        const bool previousLower = index > 0u && std::islower(static_cast<unsigned char>(leaf[index - 1u])) != 0;
+        const bool nextLower = index + 1u < leaf.size() && std::islower(static_cast<unsigned char>(leaf[index + 1u])) != 0;
         if (index > 0u && std::isupper(static_cast<unsigned char>(current)) != 0 &&
-            (previousLower || (std::isupper(static_cast<unsigned char>(name[index - 1u])) != 0 && nextLower)))
+            (previousLower || (std::isupper(static_cast<unsigned char>(leaf[index - 1u])) != 0 && nextLower)))
         {
             result.push_back(' ');
         }
@@ -281,4 +370,4 @@ uint64_t InspectorMetadataRegistry::GetVersion() const
 {
     return m_version;
 }
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

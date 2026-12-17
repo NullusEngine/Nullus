@@ -24,8 +24,22 @@ struct RemoveShapeCommand { PhysicsShapeReference shape; };
 struct Gravity3D { Maths::Vector3 value; };
 struct Gravity2D { Maths::Vector2 value; };
 struct SolverSubsteps2D { uint32_t value; };
+struct CollisionLayers { CollisionLayerMatrix matrix; };
+struct IgnoreCollision { PhysicsBodyReference first,second; bool ignored; };
+struct Joint3D { PhysicsBodyReference first,second; PhysicsJointReference previous; JointSettings3D settings; };
+struct Joint2D { PhysicsBodyReference first,second; PhysicsJointReference previous; JointSettings2D settings; };
+struct JointUpdate3D { PhysicsJointReference joint; JointSettings3D settings; };
+struct JointUpdate2D { PhysicsJointReference joint; JointSettings2D settings; };
+struct JointRemove { PhysicsJointReference joint; };
+struct CommandResult : PhysicsCommandResult
+{
+    JointHandle joint;
+    JointHandle2D joint2D;
+    CommandResult()=default;
+    CommandResult(PhysicsCommandResult result) : PhysicsCommandResult(std::move(result)) {}
+};
 using Command = std::variant<Create3D, Create2D, Attach3D, Attach2D, Dynamics3D, Dynamics2D, RemoveBodyCommand, RemoveShapeCommand,
-    Gravity3D, Gravity2D, SolverSubsteps2D, ReplaceGroup3D, ReplaceGroup2D>;
+    Gravity3D, Gravity2D, SolverSubsteps2D, ReplaceGroup3D, ReplaceGroup2D,CollisionLayers,IgnoreCollision,Joint3D,Joint2D,JointUpdate3D,JointUpdate2D,JointRemove>;
 
 PhysicsCommandResult Failure(PhysicsCommandError error)
 { PhysicsCommandResult result; result.status=PhysicsCommandStatus::Failed; result.error=error; return result; }
@@ -76,7 +90,7 @@ struct PhysicsCommandBuffer::State
     uint64_t identity = nextBufferIdentity.fetch_add(1), generation = 1;
     mutable std::mutex mutex;
     std::vector<std::shared_ptr<const Command>> commands;
-    std::vector<PhysicsCommandResult> results;
+    std::vector<CommandResult> results;
     size_t committed = 0;
 
     PhysicsCommandTicket Record(Command value)
@@ -84,18 +98,18 @@ struct PhysicsCommandBuffer::State
         auto snapshot=std::make_shared<const Command>(std::move(value));
         std::lock_guard lock(mutex);
         commands.push_back(std::move(snapshot));
-        try { results.push_back({PhysicsCommandStatus::Pending}); }
+        try { CommandResult pending; pending.status=PhysicsCommandStatus::Pending; results.push_back(pending); }
         catch (...) { commands.pop_back(); throw; }
         return {identity,generation,commands.size()-1};
     }
-    const PhysicsCommandResult* Resolve(PhysicsCommandTicket ticket, const std::vector<PhysicsCommandResult>& values, size_t before) const
+    const CommandResult* Resolve(PhysicsCommandTicket ticket, const std::vector<CommandResult>& values, size_t before) const
     {
         if (ticket.buffer!=identity || ticket.generation!=generation || ticket.index>=before ||
             ticket.index>=values.size() || values[ticket.index].status!=PhysicsCommandStatus::Applied) return nullptr;
         return &values[ticket.index];
     }
     template<class Handle, class Reference>
-    Handle ResolveHandle(const Reference& reference, const std::vector<PhysicsCommandResult>& values, size_t before) const
+    Handle ResolveHandle(const Reference& reference, const std::vector<CommandResult>& values, size_t before) const
     {
         if (reference.command.IsValid())
         {
@@ -103,20 +117,27 @@ struct PhysicsCommandBuffer::State
             if constexpr (std::is_same_v<Handle,BodyHandle>) return result->body;
             else if constexpr (std::is_same_v<Handle,BodyHandle2D>) return result->body2D;
             else if constexpr (std::is_same_v<Handle,ShapeHandle>) return result->shape;
-            else return result->shape2D;
+            else if constexpr (std::is_same_v<Handle,ShapeHandle2D>) return result->shape2D;
+            else if constexpr (std::is_same_v<Handle,JointHandle>) return result->joint;
+            else return result->joint2D;
         }
         if constexpr (std::is_same_v<Handle,BodyHandle>) return reference.body;
         else if constexpr (std::is_same_v<Handle,BodyHandle2D>) return reference.body2D;
         else if constexpr (std::is_same_v<Handle,ShapeHandle>) return reference.shape;
-        else return reference.shape2D;
+        else if constexpr (std::is_same_v<Handle,ShapeHandle2D>) return reference.shape2D;
+        else if constexpr (std::is_same_v<Handle,JointHandle>) return reference.joint;
+        else return reference.joint2D;
     }
     template<class World, class Body, class Shape>
-    PhysicsCommandResult Apply(World& world, const Command& command, const std::vector<PhysicsCommandResult>& values, size_t index) const
+    CommandResult Apply(World& world, const Command& command, const std::vector<CommandResult>& values, size_t index) const
     {
-        return std::visit([&](const auto& value) -> PhysicsCommandResult
+        return std::visit([&](const auto& value) -> CommandResult
         {
             using Value=std::decay_t<decltype(value)>;
-            PhysicsCommandResult result; result.status=PhysicsCommandStatus::Applied;
+            CommandResult result; result.status=PhysicsCommandStatus::Applied;
+            using Joint=std::conditional_t<std::is_same_v<World,PhysicsWorld>,JointHandle,JointHandle2D>;
+            const auto saveJoint=[&](Joint handle)
+            { if constexpr(std::is_same_v<World,PhysicsWorld>) result.joint=handle; else result.joint2D=handle; };
             const auto saveBody=[&](Body handle)
             {
                 if constexpr (std::is_same_v<Body,BodyHandle>) result.body=handle;
@@ -145,6 +166,45 @@ struct PhysicsCommandBuffer::State
                     removed=world.Remove(handle);
                 }
                 if (!removed) { result.status=PhysicsCommandStatus::Skipped; result.error=PhysicsCommandError::StaleOrForeignHandle; }
+            }
+            else if constexpr(std::is_same_v<Value,JointRemove>)
+            {
+                const auto joint=ResolveHandle<Joint>(value.joint,values,index);
+                if(!joint.IsValid()) return Failure(PhysicsCommandError::InvalidReference);
+                saveJoint(joint);
+                if(!world.Remove(joint)) { result.status=PhysicsCommandStatus::Skipped; result.error=PhysicsCommandError::StaleOrForeignHandle; }
+            }
+            else if constexpr((std::is_same_v<World,PhysicsWorld> && (std::is_same_v<Value,Joint3D> || std::is_same_v<Value,JointUpdate3D>)) ||
+                (std::is_same_v<World,PhysicsWorld2D> && (std::is_same_v<Value,Joint2D> || std::is_same_v<Value,JointUpdate2D>)))
+            {
+                std::string error;
+                if constexpr(std::is_same_v<Value,JointUpdate3D> || std::is_same_v<Value,JointUpdate2D>)
+                {
+                    const auto joint=ResolveHandle<Joint>(value.joint,values,index);
+                    if(!world.IsValid(joint)) return Failure(PhysicsCommandError::InvalidReference);
+                    if(!world.UpdateJoint(joint,value.settings,error)) return Failure(PhysicsCommandError::BackendRejected);
+                    saveJoint(joint);
+                }
+                else
+                {
+                    const auto first=ResolveHandle<Body>(value.first,values,index),second=ResolveHandle<Body>(value.second,values,index);
+                    const bool worldAnchor=value.second.body==BodyHandle{} && value.second.body2D==BodyHandle2D{} && value.second.command==PhysicsCommandTicket{};
+                    if(!world.IsValid(first) || (!worldAnchor && !world.IsValid(second))) return Failure(PhysicsCommandError::InvalidReference);
+                    const bool replacing=value.previous.joint!=JointHandle{} || value.previous.joint2D!=JointHandle2D{} || value.previous.command!=PhysicsCommandTicket{};
+                    const auto previous=ResolveHandle<Joint>(value.previous,values,index);
+                    if(replacing && !world.IsValid(previous)) return Failure(PhysicsCommandError::InvalidReference);
+                    const auto joint=world.CreateJoint(first,second,value.settings,error);
+                    if(!joint.IsValid()) return Failure(PhysicsCommandError::BackendRejected);
+                    if(replacing) world.Remove(previous);
+                    saveJoint(joint);
+                }
+            }
+            else if constexpr(std::is_same_v<Value,CollisionLayers>)
+            { if(!world.SetCollisionLayers(value.matrix)) return Failure(PhysicsCommandError::BackendRejected); }
+            else if constexpr(std::is_same_v<Value,IgnoreCollision>)
+            {
+                const auto first=ResolveHandle<Body>(value.first,values,index),second=ResolveHandle<Body>(value.second,values,index);
+                if(!world.SetCollisionIgnored(first,second,value.ignored)) return Failure(PhysicsCommandError::InvalidReference);
             }
             else if constexpr ((std::is_same_v<World,PhysicsWorld> && std::is_same_v<Value,Gravity3D>) ||
                 (std::is_same_v<World,PhysicsWorld2D> && std::is_same_v<Value,Gravity2D>))
@@ -243,12 +303,21 @@ PhysicsCommandTicket PhysicsCommandBuffer::RemoveShape(PhysicsShapeReference sha
 PhysicsCommandTicket PhysicsCommandBuffer::SetGravity(Maths::Vector3 gravity) { return m_state->Record(Gravity3D{gravity}); }
 PhysicsCommandTicket PhysicsCommandBuffer::SetGravity(Maths::Vector2 gravity) { return m_state->Record(Gravity2D{gravity}); }
 PhysicsCommandTicket PhysicsCommandBuffer::SetSolverSubsteps(uint32_t subdivisions) { return m_state->Record(SolverSubsteps2D{subdivisions}); }
+PhysicsCommandTicket PhysicsCommandBuffer::SetCollisionLayers(const CollisionLayerMatrix& matrix) { return m_state->Record(CollisionLayers{matrix}); }
+PhysicsCommandTicket PhysicsCommandBuffer::SetCollisionIgnored(PhysicsBodyReference first,PhysicsBodyReference second,bool ignored) { return m_state->Record(IgnoreCollision{first,second,ignored}); }
+PhysicsCommandTicket PhysicsCommandBuffer::CreateJoint(PhysicsBodyReference first,PhysicsBodyReference second,const JointSettings3D& settings) { return ReplaceJoint(first,second,{},settings); }
+PhysicsCommandTicket PhysicsCommandBuffer::CreateJoint(PhysicsBodyReference first,PhysicsBodyReference second,const JointSettings2D& settings) { return ReplaceJoint(first,second,{},settings); }
+PhysicsCommandTicket PhysicsCommandBuffer::ReplaceJoint(PhysicsBodyReference first,PhysicsBodyReference second,PhysicsJointReference previous,const JointSettings3D& settings) { return m_state->Record(Joint3D{first,second,previous,settings}); }
+PhysicsCommandTicket PhysicsCommandBuffer::ReplaceJoint(PhysicsBodyReference first,PhysicsBodyReference second,PhysicsJointReference previous,const JointSettings2D& settings) { return m_state->Record(Joint2D{first,second,previous,settings}); }
+PhysicsCommandTicket PhysicsCommandBuffer::UpdateJoint(PhysicsJointReference joint,const JointSettings3D& settings) { return m_state->Record(JointUpdate3D{joint,settings}); }
+PhysicsCommandTicket PhysicsCommandBuffer::UpdateJoint(PhysicsJointReference joint,const JointSettings2D& settings) { return m_state->Record(JointUpdate2D{joint,settings}); }
+PhysicsCommandTicket PhysicsCommandBuffer::RemoveJoint(PhysicsJointReference joint) { return m_state->Record(JointRemove{joint}); }
 
 PhysicsCommandCommitReport PhysicsCommandBuffer::Commit()
 {
     auto& state=*m_state;
     std::vector<std::shared_ptr<const Command>> snapshot;
-    std::vector<PhysicsCommandResult> results;
+    std::vector<CommandResult> results;
     size_t begin=0, end=0;
     {
         std::lock_guard lock(state.mutex);
@@ -296,6 +365,12 @@ PhysicsCommandResult PhysicsCommandBuffer::GetResult(PhysicsCommandTicket ticket
     return m_state->results[ticket.index];
 }
 size_t PhysicsCommandBuffer::GetPendingCount() const { std::lock_guard lock(m_state->mutex); return m_state->commands.size()-m_state->committed; }
+PhysicsJointCommandResult PhysicsCommandBuffer::GetJointResult(PhysicsCommandTicket ticket) const
+{
+    std::lock_guard lock(m_state->mutex);
+    if(ticket.buffer!=m_state->identity || ticket.generation!=m_state->generation || ticket.index>=m_state->results.size()) return {};
+    const auto& value=m_state->results[ticket.index]; return {value.status,value.error,value.joint,value.joint2D};
+}
 size_t PhysicsCommandBuffer::GetResultCount() const { std::lock_guard lock(m_state->mutex); return m_state->results.size(); }
 bool PhysicsCommandBuffer::IsCommitting() const { std::lock_guard lock(m_state->mutex); return m_state->committing; }
 bool PhysicsCommandBuffer::Reset()

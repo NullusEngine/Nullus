@@ -1,5 +1,6 @@
 #pragma once
 #include "System.h"
+#include "Containers/Vector.h"
 
 namespace NLS::ECS
 {
@@ -46,10 +47,10 @@ private:
     void Build();
     void Update(size_t index, SystemPhase phase, const SystemTime& time, bool jobsEnabled);
     World& m_world;
-    std::vector<std::unique_ptr<Entry>> m_systems;
-    std::vector<std::vector<bool>> m_edges;
-    std::array<std::vector<size_t>, static_cast<size_t>(SystemPhase::Count)> m_orders;
-    std::vector<SystemDependency> m_dependencies;
+    NLS::Vector<std::unique_ptr<Entry>, NLS::Base::AllocationCategory::Engine> m_systems;
+    NLS::Vector<std::vector<bool>, NLS::Base::AllocationCategory::Engine> m_edges;
+    std::array<NLS::Vector<size_t, NLS::Base::AllocationCategory::Engine>, static_cast<size_t>(SystemPhase::Count)> m_orders;
+    NLS::Vector<SystemDependency, NLS::Base::AllocationCategory::Engine> m_dependencies;
     bool m_dirty = true, m_running = false, m_phaseRunning = false, m_lifecycleRunning = false, m_destroyed = false;
     EntityCommandBuffer m_commands;
     CommandPlaybackResult m_lastPlayback;

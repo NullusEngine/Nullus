@@ -1,6 +1,6 @@
 # Editor Script Extensions
 
-The editor is not closed: a project can ship editor scripts under its own `Assets` directory to register custom Inspectors, tool windows, and menu items. This page covers the boundaries and entry points.
+The editor is not closed: a project can ship editor scripts under its own `Assets` directory to register custom Inspectors, tool windows, menu items, and static preview providers. This page covers the boundaries and entry points.
 
 ## Assembly split
 
@@ -19,6 +19,7 @@ Editor scripts may reference `Nullus.Editor`; runtime project code may not.
 | Custom Inspector | `ComponentEditor` with `[CustomEditor]` and `[CanEditMultipleObjects]` |
 | Custom tool window | `EditorWindow` with `[EditorMenuItem]` |
 | Menu item | `[EditorMenuItem]`, top level restricted to `Window` or `Tools` |
+| Static preview provider | `StaticPreviewProvider` subclass |
 
 Menu items end up next to the built-in panels in the editor's top-level menus.
 
@@ -74,7 +75,24 @@ Exceptions thrown by a script or editor are caught:
 
 - Script `CustomPropertyDrawer` registration is not exposed.
 - There is no arbitrary ImGui passthrough.
-- Extension points are limited to Inspectors, tool windows, and menu items.
+- Extension points are limited to Inspectors, tool windows, menu items, and static preview providers.
+
+## Static preview providers
+
+Derive from `StaticPreviewProvider` to generate a Project window preview on the editor main thread. Override `SupportedArtifactTypes` with serialized artifact names such as `"mesh"` or `"material"` to select individual object types inside a model. A matching type takes precedence over `SupportedExtensions`. For example, `public override string[] SupportedArtifactTypes => new[] { "mesh" };` selects meshes while leaving materials to their own provider. Providers must be stateless and have a parameterless constructor. Return RGBA pixels within the requested size. If no image is available the browser can display an icon.
+
+```csharp
+public sealed class CustomPreviewProvider : StaticPreviewProvider
+{
+    public override string[] SupportedExtensions => new[] { ".custom" };
+
+    public override bool RenderStaticPreview(StaticPreviewRequest request, out StaticPreviewImage? image)
+    {
+        image = new StaticPreviewImage { Rgba = ..., Width = request.RequestedSize, Height = request.RequestedSize };
+        return true;
+    }
+}
+```
 
 ## Icon registration boundary
 

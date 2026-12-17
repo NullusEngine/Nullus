@@ -9,7 +9,7 @@
 #include "Rendering/ShaderCompiler/ShaderCompilationTypes.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	enum class NLS_RENDER_API ShaderResourceKind : uint8_t
 	{
@@ -34,12 +34,12 @@ namespace NLS::Render::Resources
 	struct NLS_RENDER_API ShaderConstantBufferDesc
 	{
 		std::string name;
-		ShaderCompiler::ShaderStage stage = ShaderCompiler::ShaderStage::Vertex;
+		ShaderCompilationStage stage = ShaderCompilationStage::Vertex;
 		uint32_t bindingSpace = 0;
 		uint32_t bindingIndex = 0;
 		uint32_t byteSize = 0;
 		std::vector<ShaderCBufferMemberDesc> members;
-		RHI::ShaderStageMask stageMask = RHI::ShaderStageMask::Vertex;
+		ShaderStageMask stageMask = ShaderStageMask::Vertex;
 	};
 
 	struct NLS_RENDER_API ShaderPropertyDesc
@@ -47,7 +47,7 @@ namespace NLS::Render::Resources
 		std::string name;
 		UniformType type = UniformType::UNIFORM_FLOAT;
 		ShaderResourceKind kind = ShaderResourceKind::Value;
-		ShaderCompiler::ShaderStage stage = ShaderCompiler::ShaderStage::Vertex;
+		ShaderCompilationStage stage = ShaderCompilationStage::Vertex;
 		uint32_t bindingSpace = 0;
 		uint32_t bindingIndex = 0;
 		int32_t location = -1;
@@ -55,8 +55,8 @@ namespace NLS::Render::Resources
 		uint32_t byteOffset = 0;
 		uint32_t byteSize = 0;
 		std::string parentConstantBuffer;
-		RHI::ShaderStageMask stageMask = RHI::ShaderStageMask::Vertex;
-        RHI::TextureDimension textureDimension = RHI::TextureDimension::Texture2D;
+		ShaderStageMask stageMask = ShaderStageMask::Vertex;
+        TextureDimension textureDimension = TextureDimension::Texture2D;
 	};
 
 	struct NLS_RENDER_API ShaderReflection
@@ -69,7 +69,7 @@ namespace NLS::Render::Resources
         // Stages within that combination are merged, never different variants.
         struct NLS_RENDER_API ShaderVariantReflection
         {
-            ShaderCompiler::ShaderTargetPlatform targetPlatform = ShaderCompiler::ShaderTargetPlatform::Unknown;
+            ShaderTargetPlatform targetPlatform = ShaderTargetPlatform::Unknown;
             uint64_t keywordHash = 0u;
             ShaderReflection reflection;
         };

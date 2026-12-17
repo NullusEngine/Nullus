@@ -1,20 +1,30 @@
 #pragma once
 
+#include "Assets/Asset.h"
+#include "Reflection/Macros.h"
+
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <VFX/VfxGraph.h>
 
-namespace NLS::VFX::Authoring
+#if !defined(__REFLECTION_PARSER__)
+#include "Authoring/VfxAuthoring.generated.h"
+#endif
+
+namespace NLS::VFX
 {
 inline constexpr uint32_t kSchemaVersion = 2;
 enum class AssetKind : uint8_t { System, Emitter, Module, Function, DynamicInput, ParameterCollection, ParameterDefinitions, EffectType, DataChannel, SimCache };
-enum class Stage : uint8_t { SystemSpawn, SystemUpdate, EmitterSpawn, EmitterUpdate, ParticleSpawn, ParticleUpdate, Event, Simulation };
+enum class AuthoringStage : uint8_t { SystemSpawn, SystemUpdate, EmitterSpawn, EmitterUpdate, ParticleSpawn, ParticleUpdate, Event, Simulation };
 enum class InputMode : uint8_t { Literal, Parameter, DynamicInput, Curve, Script };
 enum class CurveInterpolation : uint8_t { Linear, Cubic };
-struct VersionReference
+STRUCT(VersionReference)
 {
-    std::string asset, version;
+    GENERATED_BODY()
+    PROPERTY() std::string asset;
+    PROPERTY() std::string version;
     bool Empty() const { return asset.empty() && version.empty(); }
 };
 struct CurveKey
@@ -25,17 +35,20 @@ struct CurveKey
 };
 NLS_VFX_API Value EvaluateCurve(std::span<const CurveKey> keys, float time);
 
-struct Parameter
+STRUCT(Parameter)
 {
-    std::string id, name;
+    GENERATED_BODY()
+    PROPERTY() std::string id;
+    PROPERTY() std::string name;
     ValueType type = ValueType::Float;
     Value value{};
 };
-struct Input
+STRUCT(Input)
 {
+    GENERATED_BODY()
     InputMode mode = InputMode::Literal;
     Value value{};
-    std::string parameter;
+    PROPERTY() std::string parameter;
     // A single WriteAttribute named "Output" is the expression result.
     Graph expression;
     std::vector<CurveKey> curve;
@@ -44,71 +57,92 @@ struct Input
     ValueType type = ValueType::Float;
     std::map<std::string,ValueType> scriptArgumentTypes;
 };
-struct Module
+STRUCT(Module)
 {
-    std::string id, script;
-    bool enabled = true;
+    GENERATED_BODY()
+    PROPERTY() std::string id;
+    PROPERTY() std::string script;
+    PROPERTY() bool enabled = true;
     std::map<std::string,Input> inputs;
     VersionReference scriptAsset;
     std::string inheritedId; // Filled only by SourceLibrary::Resolve.
 };
-struct Stack
+STRUCT(Stack)
 {
-    std::string id;
-    Stage stage = Stage::ParticleUpdate;
-    std::string name;
-    bool enabled = true;
-    uint32_t iterations = 1;
+    GENERATED_BODY()
+    PROPERTY() std::string id;
+    AuthoringStage stage = AuthoringStage::ParticleUpdate;
+    PROPERTY() std::string name;
+    PROPERTY() bool enabled = true;
+    PROPERTY() uint32_t iterations = 1;
     std::vector<Module> modules;
     std::string inheritedId; // Filled only by SourceLibrary::Resolve.
     SimulationStageBindings bindings;
 };
 // Editor-only annotations persisted in the source asset. They never reach the
 // runtime artifact and SemanticSource() omits them.
-struct Comment
+STRUCT(Comment)
 {
-    std::string id, text;
+    GENERATED_BODY()
+    PROPERTY() std::string id;
+    PROPERTY() std::string text;
     std::array<float,2> position{0,0};
     std::array<float,2> size{220,120};
-    uint32_t color = 0xFF2A2A3A; // ImGui IM_COL32 layout (ABGR).
+    PROPERTY() uint32_t color = 0xFF2A2A3A; // ImGui IM_COL32 layout (ABGR).
 };
-struct Group
+STRUCT(Group)
 {
-    std::string id, title;
-    std::vector<std::string> emitters;
+    GENERATED_BODY()
+    PROPERTY() std::string id;
+    PROPERTY() std::string title;
+    PROPERTY() std::vector<std::string> emitters;
 };
-struct Emitter
+
+STRUCT(EmitterModuleOverride)
 {
+    GENERATED_BODY()
+    PROPERTY() std::string module;
+    std::optional<bool> enabled;
+    std::map<std::string,Input> inputs;
+};
+
+STRUCT(EmitterStackOverride)
+{
+    GENERATED_BODY()
+    PROPERTY() std::string stack;
+    std::optional<bool> enabled;
+    std::optional<uint32_t> iterations;
+    std::optional<std::string> name;
+    std::optional<SimulationStageBindings> bindings;
+};
+
+STRUCT(Emitter)
+{
+    GENERATED_BODY()
+    using ModuleOverride = EmitterModuleOverride;
+    using StackOverride = EmitterStackOverride;
+
     EmitterAsset settings;
-    bool enabled = true;
+    PROPERTY() bool enabled = true;
     std::array<float,2> position{};
     std::vector<Stack> stacks;
     VersionReference parent;
     // A referenced emitter inherits settings and modules. Local stacks append
     // modules; overrides address stable module IDs from the referenced version.
-    struct ModuleOverride
-    {
-        std::string module;
-        std::optional<bool> enabled;
-        std::map<std::string,Input> inputs;
-    };
     std::vector<ModuleOverride> overrides;
-    std::vector<std::string> settingsOverrides;
-    struct StackOverride
-    {
-        std::string stack;
-        std::optional<bool> enabled;
-        std::optional<uint32_t> iterations;
-        std::optional<std::string> name;
-        std::optional<SimulationStageBindings> bindings;
-    };
+    PROPERTY() std::vector<std::string> settingsOverrides;
     std::vector<StackOverride> stackOverrides;
 };
-struct System
+STRUCT(System) : Core::BuiltinAsset<Core::AssetType::VfxSystem, kSchemaVersion>
 {
-    uint32_t version = kSchemaVersion;
+    GENERATED_BODY()
+    NLS_VFX_API void Transfer(Core::ObjectArchive& archive) override;
+    NLS_VFX_API void CopyAuthoringStateFrom(const System& source);
+    NLS_VFX_API void SwapAuthoringState(System& other) noexcept;
+
+    PROPERTY() uint32_t version = kSchemaVersion;
     AssetKind kind = AssetKind::System;
-    std::string id, name;
+    PROPERTY() std::string id;
     std::vector<Parameter> parameters;
     // System-stage graph state, evaluated once (Spawn) and per tick (Update)
     // before the emitter passes.
@@ -122,16 +156,19 @@ struct System
     SystemCompletionSettings completion;
 };
 
-struct InputMetadata
+STRUCT(InputMetadata)
 {
+    GENERATED_BODY()
     // Optional authoring metadata. ASCII names only; the editor falls back to
     // the input name when displayName is empty.
-    std::string displayName;
-    std::string tooltip;
-    std::string unit;      // e.g. "cm", "cm/s", "deg", "s", "x"
-    std::string visibleIf; // input name; the row is hidden while it is zero
-    bool hasRange = false;
-    float minimum = 0, maximum = 0, step = 0;
+    PROPERTY() std::string displayName;
+    PROPERTY() std::string tooltip;
+    PROPERTY() std::string unit;      // e.g. "cm", "cm/s", "deg", "s", "x"
+    PROPERTY() std::string visibleIf; // input name; the row is hidden while it is zero
+    PROPERTY() bool hasRange = false;
+    PROPERTY() float minimum = 0;
+    PROPERTY() float maximum = 0;
+    PROPERTY() float step = 0;
 };
 // Semantic capabilities consumed by the compiler when a module participates in
 // stack-level policies (force ordering, collision, spawning and partitioning).
@@ -165,10 +202,10 @@ struct InputDefinition
 struct ModuleDefinition
 {
     std::string id, name, category, description;
-    Stage stage;
+    AuthoringStage stage;
     std::vector<InputDefinition> inputs;
     std::string requiresModule;
-    std::vector<Stage> additionalStages;
+    std::vector<AuthoringStage> additionalStages;
     // Attributes the module reads or writes. The stack lowering registers any
     // missing ones on the emitter before the module graph is built, so a
     // renderer can consume them (for example Particles.Rotation for sprites).
@@ -184,13 +221,13 @@ class SourceLibrary;
 
 NLS_VFX_API std::span<const ModuleDefinition> ModuleLibrary();
 NLS_VFX_API const ModuleDefinition* FindModule(std::string_view id);
-NLS_VFX_API bool SupportsStage(const ModuleDefinition& module, Stage stage);
-NLS_VFX_API const char* StageName(Stage stage);
-NLS_VFX_API System CreateSystem(std::string name = "Particle System");
+NLS_VFX_API bool SupportsStage(const ModuleDefinition& module, AuthoringStage stage);
+NLS_VFX_API const char* StageName(AuthoringStage stage);
+NLS_VFX_API std::unique_ptr<System> CreateSystem(std::string name = "Particle System");
 NLS_VFX_API Emitter CreateEmitter(std::string name = "Emitter");
 NLS_VFX_API Module CreateModule(std::string_view script);
-NLS_VFX_API Stack* FindStack(Emitter& emitter, Stage stage);
-NLS_VFX_API Stack CreateSimulationStage(std::string name = "Simulation Stage");
+NLS_VFX_API Stack* FindStack(Emitter& emitter, AuthoringStage stage);
+NLS_VFX_API Stack CreateAuthoringStack(std::string name = "Simulation AuthoringStage");
 NLS_VFX_API bool MoveSimulationStage(Emitter& emitter, std::string_view stack, size_t index, std::string& error);
 NLS_VFX_API std::string DuplicateSimulationStage(Emitter& emitter, std::string_view stack, std::string& error);
 NLS_VFX_API bool Validate(const System& system, std::vector<Issue>& issues);

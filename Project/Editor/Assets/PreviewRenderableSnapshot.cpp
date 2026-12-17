@@ -8,7 +8,7 @@
 #include <optional>
 #include <unordered_map>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
@@ -19,8 +19,8 @@ struct ParsedPreviewTransform
     NLS::Maths::Vector3 localScale {1.0f, 1.0f, 1.0f};
 };
 
-const NLS::Engine::Serialize::PropertyRecord* FindProperty(
-    const NLS::Engine::Serialize::ObjectRecord& record,
+const NLS::Engine::PropertyRecord* FindProperty(
+    const NLS::Engine::ObjectRecord& record,
     const std::string& name)
 {
     for (const auto& property : record.properties)
@@ -31,41 +31,41 @@ const NLS::Engine::Serialize::PropertyRecord* FindProperty(
     return nullptr;
 }
 
-std::vector<NLS::Engine::Serialize::ObjectId> ReadOwnedObjectArray(
-    const NLS::Engine::Serialize::ObjectRecord& record,
+std::vector<NLS::Engine::ObjectId> ReadOwnedObjectArray(
+    const NLS::Engine::ObjectRecord& record,
     const std::string& propertyName)
 {
-    std::vector<NLS::Engine::Serialize::ObjectId> ids;
+    std::vector<NLS::Engine::ObjectId> ids;
     const auto* property = FindProperty(record, propertyName);
-    if (!property || property->value.GetKind() != NLS::Engine::Serialize::PropertyValue::Kind::Array)
+    if (!property || property->value.GetKind() != NLS::Engine::PropertyValue::Kind::Array)
         return ids;
 
     for (const auto& value : property->value.GetArray())
     {
-        if (value.GetKind() == NLS::Engine::Serialize::PropertyValue::Kind::OwnedReference)
+        if (value.GetKind() == NLS::Engine::PropertyValue::Kind::OwnedReference)
             ids.push_back(value.GetObjectId());
     }
     return ids;
 }
 
 template<typename ComponentType>
-bool RecordIsComponent(const NLS::Engine::Serialize::ObjectRecord& record)
+bool RecordIsComponent(const NLS::Engine::ObjectRecord& record)
 {
     static const std::string typeName = NLS_TYPEOF(ComponentType).GetName();
     return record.typeName == typeName;
 }
 
-bool RecordIsGameObject(const NLS::Engine::Serialize::ObjectRecord& record)
+bool RecordIsGameObject(const NLS::Engine::ObjectRecord& record)
 {
     static const std::string typeName = NLS_TYPEOF(NLS::Engine::GameObject).GetName();
     return record.typeName == typeName;
 }
 
-const NLS::Engine::Serialize::PropertyValue* FindObjectValue(
-    const NLS::Engine::Serialize::PropertyValue& value,
+const NLS::Engine::PropertyValue* FindObjectValue(
+    const NLS::Engine::PropertyValue& value,
     const std::string& name)
 {
-    if (value.GetKind() != NLS::Engine::Serialize::PropertyValue::Kind::Object)
+    if (value.GetKind() != NLS::Engine::PropertyValue::Kind::Object)
         return nullptr;
 
     for (const auto& [propertyName, propertyValue] : value.GetObject())
@@ -76,17 +76,17 @@ const NLS::Engine::Serialize::PropertyValue* FindObjectValue(
     return nullptr;
 }
 
-std::optional<float> ReadFloat(const NLS::Engine::Serialize::PropertyValue& value)
+std::optional<float> ReadFloat(const NLS::Engine::PropertyValue& value)
 {
-    if (value.GetKind() == NLS::Engine::Serialize::PropertyValue::Kind::Number)
+    if (value.GetKind() == NLS::Engine::PropertyValue::Kind::Number)
         return static_cast<float>(value.GetNumber());
-    if (value.GetKind() == NLS::Engine::Serialize::PropertyValue::Kind::Integer)
+    if (value.GetKind() == NLS::Engine::PropertyValue::Kind::Integer)
         return static_cast<float>(value.GetInteger());
     return std::nullopt;
 }
 
 std::optional<NLS::Maths::Vector3> ReadVector3(
-    const NLS::Engine::Serialize::PropertyValue& value)
+    const NLS::Engine::PropertyValue& value)
 {
     const auto* x = FindObjectValue(value, "x");
     const auto* y = FindObjectValue(value, "y");
@@ -104,7 +104,7 @@ std::optional<NLS::Maths::Vector3> ReadVector3(
 }
 
 std::optional<NLS::Maths::Quaternion> ReadQuaternion(
-    const NLS::Engine::Serialize::PropertyValue& value)
+    const NLS::Engine::PropertyValue& value)
 {
     const auto* x = FindObjectValue(value, "x");
     const auto* y = FindObjectValue(value, "y");
@@ -129,7 +129,7 @@ std::optional<NLS::Maths::Quaternion> ReadQuaternion(
 }
 
 ParsedPreviewTransform ReadEmbeddedGameObjectPreviewTransform(
-    const NLS::Engine::Serialize::ObjectRecord& record)
+    const NLS::Engine::ObjectRecord& record)
 {
     ParsedPreviewTransform transform;
     const auto* transformProperty = FindProperty(record, "m_transform");
@@ -166,14 +166,14 @@ ParsedPreviewTransform ReadEmbeddedGameObjectPreviewTransform(
     return transform;
 }
 
-bool IsTransformComponentRecord(const NLS::Engine::Serialize::ObjectRecord& record)
+bool IsTransformComponentRecord(const NLS::Engine::ObjectRecord& record)
 {
-    static const std::string typeName = NLS_TYPEOF(NLS::Engine::Components::TransformComponent).GetName();
+    static const std::string typeName = NLS_TYPEOF(NLS::Engine::TransformComponent).GetName();
     return record.typeName == typeName;
 }
 
 std::optional<ParsedPreviewTransform> ReadTransformComponentPreviewTransform(
-    const NLS::Engine::Serialize::ObjectRecord& record)
+    const NLS::Engine::ObjectRecord& record)
 {
     if (!IsTransformComponentRecord(record))
         return std::nullopt;
@@ -207,19 +207,19 @@ std::optional<ParsedPreviewTransform> ReadTransformComponentPreviewTransform(
 }
 
 std::optional<ParsedPreviewTransform> ReadOwnedTransformComponentPreviewTransform(
-    const NLS::Engine::Serialize::ObjectRecord& record,
-    const std::unordered_map<NLS::Engine::Serialize::ObjectId, const NLS::Engine::Serialize::ObjectRecord*>& recordsById)
+    const NLS::Engine::ObjectRecord& record,
+    const std::unordered_map<NLS::Engine::ObjectId, const NLS::Engine::ObjectRecord*>& recordsById)
 {
     const auto* components = FindProperty(record, "components");
     if (components == nullptr ||
-        components->value.GetKind() != NLS::Engine::Serialize::PropertyValue::Kind::Array)
+        components->value.GetKind() != NLS::Engine::PropertyValue::Kind::Array)
     {
         return std::nullopt;
     }
 
     for (const auto& component : components->value.GetArray())
     {
-        if (component.GetKind() != NLS::Engine::Serialize::PropertyValue::Kind::OwnedReference)
+        if (component.GetKind() != NLS::Engine::PropertyValue::Kind::OwnedReference)
             continue;
 
         const auto found = recordsById.find(component.GetObjectId());
@@ -236,8 +236,8 @@ std::optional<ParsedPreviewTransform> ReadOwnedTransformComponentPreviewTransfor
 }
 
 ParsedPreviewTransform ReadPreviewTransform(
-    const NLS::Engine::Serialize::ObjectRecord& record,
-    const std::unordered_map<NLS::Engine::Serialize::ObjectId, const NLS::Engine::Serialize::ObjectRecord*>& recordsById)
+    const NLS::Engine::ObjectRecord& record,
+    const std::unordered_map<NLS::Engine::ObjectId, const NLS::Engine::ObjectRecord*>& recordsById)
 {
     if (auto transform = ReadOwnedTransformComponentPreviewTransform(record, recordsById);
         transform.has_value())
@@ -248,13 +248,13 @@ ParsedPreviewTransform ReadPreviewTransform(
     return ReadEmbeddedGameObjectPreviewTransform(record);
 }
 
-std::optional<NLS::Engine::Serialize::ObjectId> ReadPreviewParentObject(
-    const NLS::Engine::Serialize::ObjectGraphDocument& graph,
-    const NLS::Engine::Serialize::ObjectRecord& record)
+std::optional<NLS::Engine::ObjectId> ReadPreviewParentObject(
+    const NLS::Engine::ObjectGraphDocument& graph,
+    const NLS::Engine::ObjectRecord& record)
 {
     const auto* parentProperty = FindProperty(record, "parent");
     if (parentProperty == nullptr ||
-        parentProperty->value.GetKind() != NLS::Engine::Serialize::PropertyValue::Kind::ObjectReference)
+        parentProperty->value.GetKind() != NLS::Engine::PropertyValue::Kind::ObjectReference)
     {
         return std::nullopt;
     }
@@ -286,11 +286,11 @@ ParsedPreviewTransform CombinePreviewTransforms(
 }
 
 ParsedPreviewTransform ReadPreviewWorldTransform(
-    const NLS::Engine::Serialize::ObjectGraphDocument& graph,
-    const std::unordered_map<NLS::Engine::Serialize::ObjectId, const NLS::Engine::Serialize::ObjectRecord*>& recordsById,
-    const NLS::Engine::Serialize::ObjectRecord& record,
-    std::unordered_map<NLS::Engine::Serialize::ObjectId, ParsedPreviewTransform>& cache,
-    std::unordered_map<NLS::Engine::Serialize::ObjectId, bool>& visiting)
+    const NLS::Engine::ObjectGraphDocument& graph,
+    const std::unordered_map<NLS::Engine::ObjectId, const NLS::Engine::ObjectRecord*>& recordsById,
+    const NLS::Engine::ObjectRecord& record,
+    std::unordered_map<NLS::Engine::ObjectId, ParsedPreviewTransform>& cache,
+    std::unordered_map<NLS::Engine::ObjectId, bool>& visiting)
 {
     if (const auto cached = cache.find(record.id);
         cached != cache.end())
@@ -328,10 +328,10 @@ ParsedPreviewTransform ReadPreviewWorldTransform(
     return local;
 }
 
-std::unordered_map<NLS::Engine::Serialize::ObjectId, const NLS::Engine::Serialize::ObjectRecord*>
-BuildObjectRecordIndex(const NLS::Engine::Serialize::ObjectGraphDocument& graph)
+std::unordered_map<NLS::Engine::ObjectId, const NLS::Engine::ObjectRecord*>
+BuildObjectRecordIndex(const NLS::Engine::ObjectGraphDocument& graph)
 {
-    std::unordered_map<NLS::Engine::Serialize::ObjectId, const NLS::Engine::Serialize::ObjectRecord*> recordsById;
+    std::unordered_map<NLS::Engine::ObjectId, const NLS::Engine::ObjectRecord*> recordsById;
     recordsById.reserve(graph.objects.size());
     for (const auto& object : graph.objects)
         recordsById.emplace(object.id, &object);
@@ -340,11 +340,11 @@ BuildObjectRecordIndex(const NLS::Engine::Serialize::ObjectGraphDocument& graph)
 
 struct ResolvedAssetIdIndex
 {
-    std::unordered_map<std::string, NLS::Core::Assets::AssetId> byReference;
+    std::unordered_map<std::string, NLS::Core::AssetId> byReference;
 };
 
 ResolvedAssetIdIndex BuildResolvedAssetIdIndex(
-    const NLS::Engine::Assets::PrefabArtifact& prefab)
+    const NLS::Engine::PrefabArtifact& prefab)
 {
     ResolvedAssetIdIndex index;
     index.byReference.reserve(prefab.resolvedAssets.size() * 3u);
@@ -363,7 +363,7 @@ ResolvedAssetIdIndex BuildResolvedAssetIdIndex(
     return index;
 }
 
-NLS::Core::Assets::AssetId FindResolvedAssetIdForPath(
+NLS::Core::AssetId FindResolvedAssetIdForPath(
     const ResolvedAssetIdIndex& index,
     const std::string& artifactPath)
 {
@@ -387,13 +387,13 @@ NLS::Core::Assets::AssetId FindResolvedAssetIdForPath(
 }
 
 size_t CountPreviewRendererGameObjects(
-    const NLS::Engine::Serialize::ObjectGraphDocument& graph)
+    const NLS::Engine::ObjectGraphDocument& graph)
 {
     const auto objectRecordsById = BuildObjectRecordIndex(graph);
     size_t count = 0u;
     for (const auto& sourceObject : graph.objects)
     {
-        if (sourceObject.state != NLS::Engine::Serialize::ObjectRecordState::Alive ||
+        if (sourceObject.state != NLS::Engine::ObjectRecordState::Alive ||
             !RecordIsGameObject(sourceObject))
         {
             continue;
@@ -405,7 +405,7 @@ size_t CountPreviewRendererGameObjects(
             const auto foundComponentRecord = objectRecordsById.find(componentId);
             if (foundComponentRecord != objectRecordsById.end() &&
                 foundComponentRecord->second != nullptr &&
-                RecordIsComponent<NLS::Engine::Components::MeshRenderer>(*foundComponentRecord->second))
+                RecordIsComponent<NLS::Engine::MeshRenderer>(*foundComponentRecord->second))
             {
                 ++count;
                 break;
@@ -417,7 +417,7 @@ size_t CountPreviewRendererGameObjects(
 }
 
 PreviewRenderableSnapshot BuildPreviewRenderableSnapshot(
-    const NLS::Engine::Assets::PrefabArtifact& prefab,
+    const NLS::Engine::PrefabArtifact& prefab,
     const std::vector<ImportedPrefabRendererDependencyTemplate>& templates)
 {
     PreviewRenderableSnapshot snapshot;
@@ -425,8 +425,8 @@ PreviewRenderableSnapshot BuildPreviewRenderableSnapshot(
     const auto recordsById = BuildObjectRecordIndex(prefab.graph);
     const auto resolvedAssetIds = BuildResolvedAssetIdIndex(prefab);
     snapshot.drawItems.reserve(templates.size());
-    std::unordered_map<NLS::Engine::Serialize::ObjectId, ParsedPreviewTransform> transformCache;
-    std::unordered_map<NLS::Engine::Serialize::ObjectId, bool> visitingTransforms;
+    std::unordered_map<NLS::Engine::ObjectId, ParsedPreviewTransform> transformCache;
+    std::unordered_map<NLS::Engine::ObjectId, bool> visitingTransforms;
 
     for (const auto& item : templates)
     {
@@ -461,7 +461,7 @@ PreviewRenderableSnapshot BuildPreviewRenderableSnapshot(
 }
 
 PreviewRenderableSnapshot BuildPreviewRenderableSnapshot(
-    const NLS::Engine::Assets::PrefabArtifact& prefab)
+    const NLS::Engine::PrefabArtifact& prefab)
 {
     return BuildPreviewRenderableSnapshot(prefab, BuildImportedPrefabRendererDependencyTemplates(prefab));
 }

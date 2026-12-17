@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace NLS::Editor::Icons
+namespace NLS::Editor
 {
     enum class IconState
     {
@@ -21,8 +21,7 @@ namespace NLS::Editor::Icons
     };
 
     /**
-    * Editor icon color tokens. Values use ImGui's IM_COL32 byte order so they
-    * can be consumed by IconPainter without Runtime/UI depending on this header.
+    * Editor color tokens packed as RGBA, with red in the least-significant byte.
     */
     struct EditorIconTheme
     {

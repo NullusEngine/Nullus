@@ -6,7 +6,7 @@
 #include <utility>
 #include <Platform/Process/Process.h>
 
-namespace NLS::Editor::Scripting
+namespace NLS::Editor
 {
 struct ManagedScriptProjectPaths
 {
@@ -17,7 +17,7 @@ struct ManagedScriptProjectPaths
 
 inline std::optional<ManagedScriptProjectPaths> ResolveManagedScriptProject(
     const std::filesystem::path& projectRoot,
-    std::filesystem::path sdkRoot = NLS::Platform::Process::ResolveInstallResourceRoots().installRoot)
+    std::filesystem::path sdkRoot = NLS::Platform::ResolveInstallResourceRoots().installRoot)
 {
     if (projectRoot.empty())
         return std::nullopt;

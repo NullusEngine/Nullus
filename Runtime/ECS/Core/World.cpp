@@ -148,22 +148,22 @@ bool World::IsAlive(Entity entity) const
     CheckReadThread();
     return entity.index < m_slots.size() && m_slots[entity.index].alive && m_slots[entity.index].generation == entity.generation;
 }
-Detail::EntitySlot& World::Require(Entity entity)
+EntitySlot& World::Require(Entity entity)
 {
     if (!IsAlive(entity)) throw std::invalid_argument("Stale, foreign, or destroyed ECS Entity");
     return m_slots[entity.index];
 }
-const Detail::EntitySlot& World::Require(Entity entity) const { return const_cast<World*>(this)->Require(entity); }
-Detail::Archetype& World::GetArchetype(std::vector<ComponentId> signature)
+const EntitySlot& World::Require(Entity entity) const { return const_cast<World*>(this)->Require(entity); }
+Archetype& World::GetArchetype(std::vector<ComponentId> signature)
 {
     Normalize(signature);
     if (const auto iterator = m_archetypes.find(signature); iterator != m_archetypes.end()) return *iterator->second;
-    auto archetype = std::make_unique<Detail::Archetype>();
+    auto archetype = std::make_unique<Archetype>();
     archetype->id = m_archetypeOrder.size();
-    archetype->signature = signature;
+    archetype->signature.assign(signature.begin(), signature.end());
     for (const auto id : signature) archetype->types.push_back(&m_registry->Get(id));
     // Validate layouts now, before publishing the archetype to query caches.
-    auto first = std::make_unique<Detail::Chunk>(archetype->types, m_config.chunkBytes);
+    auto first = std::make_unique<Chunk>(archetype->types, m_config.chunkBytes);
     archetype->allocationHint = first.get();
     archetype->chunks.push_back(std::move(first));
     m_archetypeOrder.reserve(m_archetypeOrder.size() + 1);
@@ -173,7 +173,7 @@ Detail::Archetype& World::GetArchetype(std::vector<ComponentId> signature)
     ++m_chunkAllocations;
     return *pointer;
 }
-Detail::Chunk& World::Destination(Detail::Archetype& archetype, const Detail::Chunk* source,
+Chunk& World::Destination(Archetype& archetype, const Chunk* source,
     ComponentId replacementType, const void* replacement)
 {
     struct SharedKey { const ComponentTypeInfo* type; const void* value; std::unique_ptr<ComponentValue> owned; };
@@ -187,7 +187,7 @@ Detail::Chunk& World::Destination(Detail::Archetype& archetype, const Detail::Ch
         else { key.owned = std::make_unique<ComponentValue>(*type); key.value = key.owned->Data(); }
         keys.push_back(std::move(key));
     }
-    const auto matches = [&](Detail::Chunk& chunk)
+    const auto matches = [&](Chunk& chunk)
     {
         if (chunk.count == chunk.capacity) return false;
         if (!chunk.count) return true;
@@ -195,13 +195,13 @@ Detail::Chunk& World::Destination(Detail::Archetype& archetype, const Detail::Ch
             if (!key.type->equals(chunk.Find(key.type->id)->shared->Data(), key.value)) return false;
         return true;
     };
-    Detail::Chunk* destination = nullptr;
+    Chunk* destination = nullptr;
     if (archetype.allocationHint && matches(*archetype.allocationHint)) destination = archetype.allocationHint;
     if (!destination)
         for (auto& chunk : archetype.chunks) if (matches(*chunk)) { destination = chunk.get(); break; }
     if (!destination)
     {
-        auto chunk = std::make_unique<Detail::Chunk>(archetype.types, m_config.chunkBytes);
+        auto chunk = std::make_unique<Chunk>(archetype.types, m_config.chunkBytes);
         destination = chunk.get();
         archetype.chunks.push_back(std::move(chunk));
         ++m_chunkAllocations;
@@ -271,7 +271,7 @@ std::vector<Entity> World::CreateEntities(size_t count, std::span<const Componen
     catch (...) { for (const auto entity : result) DestroyEntity(entity); throw; }
     return result;
 }
-void World::RemoveRow(Detail::Location location, uint64_t version) noexcept
+void World::RemoveRow(Location location, uint64_t version) noexcept
 {
     auto& chunk = *location.chunk;
     const auto last = chunk.count - 1;
@@ -315,7 +315,7 @@ bool World::DestroyEntity(Entity entity)
 }
 size_t World::DestroyEntities(std::span<const Entity> entities)
 { CheckStructural(); size_t count = 0; for (const auto entity : entities) count += DestroyEntity(entity) ? 1 : 0; return count; }
-void World::Migrate(Entity entity, Detail::Archetype& target, const ComponentTypeInfo* added,
+void World::Migrate(Entity entity, Archetype& target, const ComponentTypeInfo* added,
     void* value, ComponentId replacement)
 {
     auto& slot = Require(entity);
@@ -349,7 +349,7 @@ void World::AddMoved(Entity entity, const ComponentTypeInfo& type, void* value)
     auto signature = Require(entity).location.archetype->signature;
     if (std::binary_search(signature.begin(), signature.end(), type.id)) throw std::invalid_argument("ECS component already exists");
     signature.push_back(type.id);
-    auto& target = GetArchetype(std::move(signature));
+    auto& target = GetArchetype(std::vector<ComponentId>(signature.begin(), signature.end()));
     Migrate(entity, target, &type, value);
 }
 void World::AddComponent(Entity entity, ComponentId type, const void* value)
@@ -366,7 +366,7 @@ bool World::RemoveComponent(Entity entity, ComponentId type)
     const auto iterator = std::lower_bound(signature.begin(), signature.end(), type);
     if (iterator == signature.end() || *iterator != type) return false;
     signature.erase(iterator);
-    auto& target = GetArchetype(std::move(signature));
+    auto& target = GetArchetype(std::vector<ComponentId>(signature.begin(), signature.end()));
     Migrate(entity, target, nullptr, nullptr);
     return true;
 }
@@ -439,7 +439,7 @@ std::vector<Entity> World::GetEntities() const
         if (m_slots[index].alive) entities.push_back({m_id, static_cast<uint32_t>(index), m_slots[index].generation});
     return entities;
 }
-std::vector<ComponentId> World::GetEntityComponents(Entity entity) const { return Require(entity).location.archetype->signature; }
+std::vector<ComponentId> World::GetEntityComponents(Entity entity) const { const auto& signature = Require(entity).location.archetype->signature; return {signature.begin(), signature.end()}; }
 size_t World::GetEntityArchetype(Entity entity) const { return Require(entity).location.archetype->id; }
 void World::SetScene(Entity entity, uint64_t scene) { CheckStructural(); Require(entity); m_scenes[entity.index] = scene; }
 uint64_t World::GetScene(Entity entity) const { Require(entity); return m_scenes[entity.index]; }
@@ -458,7 +458,7 @@ WorldStatistics World::GetStatistics() const
     CheckStructural();
     WorldStatistics result;
     result.entities = m_entityCount; result.archetypes = m_archetypeOrder.size();
-    result.metadataBytes = m_slots.capacity() * sizeof(Detail::EntitySlot) + m_scenes.capacity() * sizeof(uint64_t);
+    result.metadataBytes = m_slots.capacity() * sizeof(EntitySlot) + m_scenes.capacity() * sizeof(uint64_t);
     for (auto* archetype : m_archetypeOrder)
     {
         result.componentInstances += archetype->entityCount * archetype->types.size();
@@ -466,7 +466,7 @@ WorldStatistics World::GetStatistics() const
         {
             ++result.chunks; result.capacity += chunk->capacity; result.chunkBytes += chunk->bytes;
             result.emptyChunks += chunk->count == 0 ? 1 : 0;
-            result.metadataBytes += sizeof(Detail::Chunk) + chunk->columns.capacity() * sizeof(Detail::Column);
+            result.metadataBytes += sizeof(Chunk) + chunk->columns.capacity() * sizeof(Column);
             for (const auto& column : chunk->columns)
             { result.metadataBytes += column.enabled.capacity(); if (column.shared) result.sharedBytes += column.type->size; }
         }
@@ -483,7 +483,7 @@ std::vector<ArchetypeStatistics> World::GetArchetypeStatistics() const
     for (const auto* archetype : m_archetypeOrder)
     {
         ArchetypeStatistics entry;
-        entry.id = archetype->id; entry.components = archetype->signature; entry.entities = archetype->entityCount;
+        entry.id = archetype->id; entry.components.assign(archetype->signature.begin(), archetype->signature.end()); entry.entities = archetype->entityCount;
         entry.chunks = archetype->chunks.size();
         for (const auto& chunk : archetype->chunks) { entry.capacity += chunk->capacity; entry.bytes += chunk->bytes; }
         result.push_back(std::move(entry));

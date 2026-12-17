@@ -1,12 +1,14 @@
 #pragma once
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 enum class EGizmoOperation
 {
     TRANSLATE,
     ROTATE,
     SCALE,
-    RECT
+    RECT,
+    VIEW,
+    TRANSFORM
 };
 }

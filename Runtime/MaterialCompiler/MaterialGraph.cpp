@@ -45,7 +45,7 @@ MaterialGraphAsset CreateDefaultMaterialGraph(std::string name)
 {
     MaterialGraphAsset graph;graph.id=NLS::Guid::New().ToString();graph.name=std::move(name);
     MaterialGraphParameter color;
-    color.id=Render::Resources::MakeMaterialParameterId(graph.id,"Base Color");color.name="Base Color";
+    color.id=Render::MakeMaterialParameterId(graph.id,"Base Color");color.name="Base Color";
     color.type=MaterialGraphType::Float4;color.color=true;color.value=std::array<float,4>{0.8f,0.8f,0.8f,1};
     graph.parameters.push_back(color);
     const auto node=AddMaterialGraphNode(graph,"Parameter",MaterialGraphType::Float4);
@@ -111,13 +111,13 @@ std::string SerializeMaterialGraph(const MaterialGraphAsset& graph)
         {"functionInputs",Json::array()},{"functionOutputs",Json::array()},{"comments",Json::object()}};
     for(const auto& parameter:graph.parameters)
     {
-        Render::Resources::MaterialParameterDesc value;value.id=parameter.id;value.name=parameter.name;value.defaultValue=parameter.value;
-        using U=Render::Resources::UniformType;
+        Render::MaterialParameterDesc value;value.id=parameter.id;value.name=parameter.name;value.defaultValue=parameter.value;
+        using U=Render::UniformType;
         value.type=parameter.type==MaterialGraphType::Float?U::UNIFORM_FLOAT:parameter.type==MaterialGraphType::Float2?U::UNIFORM_FLOAT_VEC2:
             parameter.type==MaterialGraphType::Float3?U::UNIFORM_FLOAT_VEC3:parameter.type==MaterialGraphType::Float4?U::UNIFORM_FLOAT_VEC4:
             parameter.type==MaterialGraphType::Int?U::UNIFORM_INT:parameter.type==MaterialGraphType::Bool?U::UNIFORM_BOOL:
             parameter.type==MaterialGraphType::Texture2D?U::UNIFORM_SAMPLER_2D:U::UNIFORM_SAMPLER_CUBE;
-        const auto encoded=Json::parse(Render::Resources::SerializeMaterialParameterSchema({1,{value}}));
+        const auto encoded=Json::parse(Render::SerializeMaterialParameterSchema({1,{value}}));
         root["parameters"].push_back({{"value",encoded},{"group",parameter.group},{"type",static_cast<int>(parameter.type)},
             {"color",parameter.color},{"static",parameter.isStatic},{"range",parameter.range?Json(*parameter.range):Json{}}});
     }
@@ -150,7 +150,7 @@ bool DeserializeMaterialGraph(std::string_view source,MaterialGraphAsset& asset,
         graph.doubleSided=root.value("doubleSided",false);graph.maximumWorldDisplacement=root.value("maximumWorldDisplacement",0.f);
         for(const auto& value:root.at("parameters"))
         {
-            const auto schema=Render::Resources::DeserializeMaterialParameterSchema(value.at("value").dump());
+            const auto schema=Render::DeserializeMaterialParameterSchema(value.at("value").dump());
             if(!schema || schema->parameters.size()!=1){error="Invalid graph parameter";return false;}
             const auto& definition=schema->parameters[0];MaterialGraphParameter parameter;
             parameter.id=definition.id;parameter.name=definition.name;parameter.value=definition.defaultValue;
@@ -186,6 +186,6 @@ bool DeserializeMaterialGraph(std::string_view source,MaterialGraphAsset& asset,
 bool SaveMaterialGraph(const MaterialGraphAsset& asset,const std::filesystem::path& path,std::string& error)
 {
     if(!ValidateMaterialGraph(asset,error))return false;
-    return Render::ShaderCompiler::WriteShaderArtifactTextAtomic(path.generic_string(),SerializeMaterialGraph(asset),&error);
+    return Render::WriteShaderArtifactTextAtomic(path.generic_string(),SerializeMaterialGraph(asset),&error);
 }
 }

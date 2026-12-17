@@ -1,12 +1,13 @@
+// The camera reads no host UI state; the retained panel passes the input-blocked answer through HandleInputs.
+
 #include "VfxPreviewCamera.h"
 #include "Core/Context.h"
 #include "Settings/EditorSettings.h"
 #include <ServiceLocator.h>
-#include <imgui.h>
 #include <algorithm>
 #include <cmath>
 
-namespace NLS::Editor::VFXTools
+namespace NLS::Editor
 {
 VfxPreviewCamera::VfxPreviewCamera()
 {
@@ -16,19 +17,18 @@ VfxPreviewCamera::VfxPreviewCamera()
 }
 VfxPreviewCamera::~VfxPreviewCamera() = default;
 void VfxPreviewCamera::HandleInputs(const Maths::Vector2& minimum,const Maths::Vector2& maximum,
-    float deltaTime,bool inputAvailable)
+    float deltaTime,bool inputAvailable,bool inputBlocked)
 {
-    if (!NLS::Core::ServiceLocator::Contains<Core::Context>()) return;
+    if (!NLS::Core::ServiceLocator::Contains<Context>()) return;
     if (!m_controller)
     {
-        const auto& context = NLS::Core::ServiceLocator::Get<Core::Context>();
-        m_controller = std::make_unique<Core::CameraController>(m_camera,*context.inputManager,*context.window);
+        const auto& context = NLS::Core::ServiceLocator::Get<Context>();
+        m_controller = std::make_unique<CameraController>(m_camera,*context.inputManager,*context.window);
         m_controller->SetFocusState(&m_focus);
     }
     m_controller->SetViewportInputBounds(minimum,maximum,inputAvailable);
-    m_controller->SetSpeed(Settings::EditorSettings::GetViewSettingsObject().sceneViewCameraSpeed);
-    m_controller->SetInputBlocked(ImGui::GetIO().WantTextInput ||
-        ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel));
+    m_controller->SetSpeed(EditorSettings::GetViewSettingsObject().sceneViewCameraSpeed);
+    m_controller->SetInputBlocked(inputBlocked);
     m_controller->HandleInputs(deltaTime);
 }
 void VfxPreviewCamera::SuspendInputs()
@@ -59,19 +59,19 @@ std::array<float,16> VfxPreviewCamera::ViewProjection(uint32_t width,uint32_t he
     std::array<float,16> result{};
     std::copy(std::begin(matrix.data),std::end(matrix.data),result.begin()); return result;
 }
-VFX::SpriteView VfxPreviewCamera::MakeView(uint32_t width,uint32_t height) const
+NLS::VFX::SpriteView VfxPreviewCamera::MakeView(uint32_t width,uint32_t height) const
 {
-    VFX::SpriteView view; view.viewProjection = ViewProjection(width,height);
+    NLS::VFX::SpriteView view; view.viewProjection = ViewProjection(width,height);
     const auto& matrix = m_camera.GetViewMatrix();
     view.cameraRight = {matrix.data[0],matrix.data[1],matrix.data[2],0};
     view.cameraUp = {matrix.data[4],matrix.data[5],matrix.data[6],0};
     view.cameraForward = {-matrix.data[8],-matrix.data[9],-matrix.data[10],0};
     view.frustumCulling = true; return view;
 }
-VFX::CameraContext VfxPreviewCamera::MakeContext(uint32_t width,uint32_t height) const
+NLS::VFX::CameraContext VfxPreviewCamera::MakeContext(uint32_t width,uint32_t height) const
 {
     const auto view = MakeView(width,height); const auto& position = m_camera.GetPosition();
-    VFX::CameraContext result;
+    NLS::VFX::CameraContext result;
     result.position = {position.x,position.y,position.z,0};
     result.right = view.cameraRight; result.up = view.cameraUp; result.forward = view.cameraForward;
     result.fovDegrees = m_camera.GetFov(); result.viewportWidth = static_cast<float>((std::max)(1u,width));

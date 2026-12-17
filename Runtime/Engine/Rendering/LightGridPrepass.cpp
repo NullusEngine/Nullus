@@ -1,8 +1,10 @@
 #include "Rendering/LightGridPrepass.h"
+#include "Rendering/FrameBindingOwnership.h"
 
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <string>
@@ -46,7 +48,7 @@ namespace
     }
 
     void PackCapturedLight(
-        const NLS::Engine::Rendering::LightGridPrepass::CapturedLight& light,
+        const NLS::Engine::LightGridPrepass::CapturedLight& light,
         std::vector<uint32_t>& packedWords)
     {
         packedWords.push_back(PackFloat(light.position.x));
@@ -70,14 +72,14 @@ namespace
         packedWords.push_back(0u);
     }
 
-    bool ShouldLogLightGridHotPathFailureDiagnostics(const NLS::Render::Context::Driver& driver)
+    bool ShouldLogLightGridHotPathFailureDiagnostics(const NLS::Render::Driver& driver)
     {
-        return NLS::Engine::Rendering::LightGridPrepass::ShouldLogHotPathFailureDiagnostics(
-            NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(driver));
+        return NLS::Engine::LightGridPrepass::ShouldLogHotPathFailureDiagnostics(
+            NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(driver));
     }
 
     void LogLightGridHotPathFailure(
-        const NLS::Render::Context::Driver& driver,
+        const NLS::Render::Driver& driver,
         const std::string& message)
     {
         if (ShouldLogLightGridHotPathFailureDiagnostics(driver))
@@ -85,44 +87,43 @@ namespace
     }
 
     bool PipelineCacheKeysEqual(
-        const NLS::Render::RHI::PipelineCacheKey& lhs,
-        const NLS::Render::RHI::PipelineCacheKey& rhs)
+        const NLS::Render::PipelineCacheKey& lhs,
+        const NLS::Render::PipelineCacheKey& rhs)
     {
         return lhs.hash == rhs.hash &&
             lhs.backend == rhs.backend &&
             lhs.stableDebugName == rhs.stableDebugName;
     }
 
-    bool IsPipelineCacheKeyUnset(const NLS::Render::RHI::PipelineCacheKey& key)
+    bool IsPipelineCacheKeyUnset(const NLS::Render::PipelineCacheKey& key)
     {
         return key.hash == 0u &&
-            key.backend == NLS::Render::RHI::NativeBackendType::None &&
+            key.backend == NLS::Render::NativeBackendType::None &&
             key.stableDebugName.empty();
     }
 
     bool MatchesPipelineCacheKey(
-        const NLS::Render::RHI::PipelineCacheKey& cachedKey,
-        const NLS::Render::RHI::PipelineCacheKey& currentKey)
+        const NLS::Render::PipelineCacheKey& cachedKey,
+        const NLS::Render::PipelineCacheKey& currentKey)
     {
         return IsPipelineCacheKeyUnset(cachedKey) ||
             PipelineCacheKeysEqual(cachedKey, currentKey);
     }
 
     bool AreSameLightGridSettings(
-        const NLS::Engine::Rendering::ClusteredShadingSettings& lhs,
-        const NLS::Engine::Rendering::ClusteredShadingSettings& rhs)
+        const NLS::Engine::ClusteredShadingSettings& lhs,
+        const NLS::Engine::ClusteredShadingSettings& rhs)
     {
         return lhs.lightGridPixelSize == rhs.lightGridPixelSize &&
             lhs.gridSizeX == rhs.gridSizeX &&
             lhs.gridSizeY == rhs.gridSizeY &&
             lhs.gridSizeZ == rhs.gridSizeZ &&
-            lhs.maxLightsPerCluster == rhs.maxLightsPerCluster &&
-            lhs.linkedListCulling == rhs.linkedListCulling;
+            lhs.maxLightsPerCluster == rhs.maxLightsPerCluster;
     }
 
     bool AreSameCapturedLights(
-        const std::vector<NLS::Engine::Rendering::LightGridPrepass::CapturedLight>& lhs,
-        const std::vector<NLS::Engine::Rendering::LightGridPrepass::CapturedLight>& rhs)
+        const std::vector<NLS::Engine::LightGridPrepass::CapturedLight>& lhs,
+        const std::vector<NLS::Engine::LightGridPrepass::CapturedLight>& rhs)
     {
         if (lhs.size() != rhs.size())
             return false;
@@ -144,10 +145,10 @@ namespace
         return true;
     }
 
-    std::shared_ptr<NLS::Render::RHI::RHIBuffer> FindBindingBuffer(
-        const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& bindingSet,
+    std::shared_ptr<NLS::Render::RHIBuffer> FindBindingBuffer(
+        const std::shared_ptr<NLS::Render::RHIBindingSet>& bindingSet,
         const std::string_view name,
-        const NLS::Render::RHI::BindingType type,
+        const NLS::Render::BindingType type,
         const uint32_t binding)
     {
         if (bindingSet == nullptr || bindingSet->GetDesc().layout == nullptr)
@@ -157,7 +158,7 @@ namespace
         const auto layoutEntry = std::find_if(
             layoutEntries.begin(),
             layoutEntries.end(),
-            [name, type, binding](const NLS::Render::RHI::RHIBindingLayoutEntry& entry)
+            [name, type, binding](const NLS::Render::RHIBindingLayoutEntry& entry)
             {
                 return entry.name == name && entry.type == type && entry.binding == binding;
             });
@@ -168,7 +169,7 @@ namespace
         const auto bindingEntry = std::find_if(
             bindingEntries.begin(),
             bindingEntries.end(),
-            [layoutEntry](const NLS::Render::RHI::RHIBindingSetEntry& entry)
+            [layoutEntry](const NLS::Render::RHIBindingSetEntry& entry)
             {
                 return entry.type == layoutEntry->type && entry.binding == layoutEntry->binding;
             });
@@ -177,35 +178,25 @@ namespace
 
 }
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
-    NLS::Render::Resources::ShaderParameterStruct LightGridPrepass::LightGridResetParameters::Build()
+    NLS::Render::ShaderParameterStruct LightGridPrepass::LightGridBuildParameters::Build()
     {
-        return NLS::Render::Engine::Shaders::LightGridResetCS::GetStaticShaderType().GetRootParameterStructs().front();
+        return NLS::Render::LightGridBuildCS::GetStaticShaderType().GetRootParameterStructs().front();
     }
 
-    NLS::Render::Resources::ShaderParameterStruct LightGridPrepass::LightGridInjectionParameters::Build()
+    NLS::Render::ShaderParameterStruct LightGridPrepass::LightGridGraphicsParameters::Build()
     {
-        return NLS::Render::Engine::Shaders::LightGridInjectionCS::GetStaticShaderType().GetRootParameterStructs().front();
-    }
-
-    NLS::Render::Resources::ShaderParameterStruct LightGridPrepass::LightGridCompactParameters::Build()
-    {
-        return NLS::Render::Engine::Shaders::LightGridCompactCS::GetStaticShaderType().GetRootParameterStructs().front();
-    }
-
-    NLS::Render::Resources::ShaderParameterStruct LightGridPrepass::LightGridGraphicsParameters::Build()
-    {
-        return NLS::Render::Resources::ShaderParameterStructBuilder("LightGridGraphicsParameters")
-            .SetGroup(NLS::Render::Resources::ShaderParameterGroupKind::Pass)
-            .AddUniformBuffer("ForwardLightData", 0u, sizeof(ForwardLightData), NLS::Render::RHI::ShaderStageMask::AllGraphics)
-            .AddStructuredBuffer("u_ForwardLocalLightBuffer", 0u, NLS::Render::RHI::ShaderStageMask::AllGraphics)
-            .AddStructuredBuffer("u_NumCulledLightsGrid", 1u, NLS::Render::RHI::ShaderStageMask::AllGraphics)
-            .AddStructuredBuffer("u_CulledLightDataGrid", 2u, NLS::Render::RHI::ShaderStageMask::AllGraphics)
+        return NLS::Render::ShaderParameterStructBuilder("LightGridGraphicsParameters")
+            .SetGroup(NLS::Render::ShaderParameterGroupKind::Pass)
+            .AddUniformBuffer("ForwardLightData", 0u, sizeof(ForwardLightData), NLS::Render::ShaderStageMask::AllGraphics)
+            .AddStructuredBuffer("u_ForwardLocalLightBuffer", 0u, NLS::Render::ShaderStageMask::AllGraphics)
+            .AddStructuredBuffer("u_NumCulledLightsGrid", 1u, NLS::Render::ShaderStageMask::AllGraphics)
+            .AddStructuredBuffer("u_CulledLightDataGrid", 2u, NLS::Render::ShaderStageMask::AllGraphics)
             .Build();
     }
 
-    LightGridPrepass::LightGridPrepass(NLS::Render::Context::Driver& driver)
+    LightGridPrepass::LightGridPrepass(NLS::Render::Driver& driver)
         : m_driver(driver)
     {
     }
@@ -213,13 +204,13 @@ namespace NLS::Engine::Rendering
     LightGridPrepass::~LightGridPrepass() = default;
 
     bool LightGridPrepass::ShouldLogHotPathFailureDiagnostics(
-        const NLS::Render::Settings::EngineDiagnosticsSettings& diagnostics)
+        const NLS::Render::EngineDiagnosticsSettings& diagnostics)
     {
         return diagnostics.logRenderDrawPath;
     }
 
     LightGridPrepass::PreparedFrameInputs LightGridPrepass::CaptureFrameInputs(
-        const NLS::Render::Data::LightingDescriptor& lightingDescriptor,
+        const NLS::Render::LightingDescriptor& lightingDescriptor,
         const bool hasSkyboxTexture)
     {
         NLS_PROFILE_SCOPE();
@@ -245,8 +236,8 @@ namespace NLS::Engine::Rendering
     }
 
     bool LightGridPrepass::Prepare(
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor,
-        const NLS::Render::Data::LightingDescriptor& lightingDescriptor,
+        const NLS::Render::FrameDescriptor& frameDescriptor,
+        const NLS::Render::LightingDescriptor& lightingDescriptor,
         const bool hasSkyboxTexture)
     {
         NLS_PROFILE_SCOPE();
@@ -256,11 +247,12 @@ namespace NLS::Engine::Rendering
     }
 
     bool LightGridPrepass::Prepare(
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+        const NLS::Render::FrameDescriptor& frameDescriptor,
         const PreparedFrameInputs& preparedFrameInputs)
     {
         NLS_PROFILE_SCOPE();
         m_computeDispatchInputs.clear();
+        m_graphicsPassBindingSet.reset();
         auto& frameData = m_frameScratch;
         if (!BuildFrameData(frameDescriptor, preparedFrameInputs, preparedFrameInputs.hasSkyboxTexture, frameData))
         {
@@ -268,7 +260,7 @@ namespace NLS::Engine::Rendering
             return false;
         }
 
-        auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_driver);
+        auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_driver);
         if (device == nullptr)
         {
             LogLightGridHotPathFailure(m_driver, "LightGridPrepass::Prepare failed: explicit RHI device is unavailable.");
@@ -291,12 +283,12 @@ namespace NLS::Engine::Rendering
         if (preparedCacheKey.has_value() && TryReusePreparedResources(preparedCacheKey.value(), frameData.forwardLightData))
             return true;
 
-        NLS::Render::RHI::RHIBufferDesc constantsDesc;
+        NLS::Render::RHIBufferDesc constantsDesc;
         constantsDesc.size = sizeof(ForwardLightData);
-        constantsDesc.usage = NLS::Render::RHI::BufferUsageFlags::Uniform;
-        constantsDesc.memoryUsage = NLS::Render::RHI::MemoryUsage::CPUToGPU;
+        constantsDesc.usage = NLS::Render::BufferUsageFlags::Uniform;
+        constantsDesc.memoryUsage = NLS::Render::MemoryUsage::CPUToGPU;
         constantsDesc.debugName = "ForwardLightDataUniformBuffer";
-        NLS::Render::RHI::RHIBufferUploadDesc constantsUploadDesc;
+        NLS::Render::RHIBufferUploadDesc constantsUploadDesc;
         constantsUploadDesc.data = &frameData.forwardLightData;
         constantsUploadDesc.dataSize = sizeof(frameData.forwardLightData);
         constantsUploadDesc.debugName = "ForwardLightDataInitialUpload";
@@ -304,15 +296,15 @@ namespace NLS::Engine::Rendering
 
         auto createStorageBuffer = [&](std::string_view debugName, const std::vector<uint32_t>& data)
         {
-            NLS::Render::RHI::RHIBufferDesc desc;
+            NLS::Render::RHIBufferDesc desc;
             desc.size = std::max<size_t>(sizeof(uint32_t), data.size() * sizeof(uint32_t));
-            desc.usage = NLS::Render::RHI::BufferUsageFlags::Storage;
-            desc.memoryUsage = NLS::Render::RHI::MemoryUsage::GPUOnly;
+            desc.usage = NLS::Render::BufferUsageFlags::Storage;
+            desc.memoryUsage = NLS::Render::MemoryUsage::GPUOnly;
             desc.debugName = std::string(debugName);
             if (data.empty())
                 return device->CreateBuffer(desc);
 
-            NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+            NLS::Render::RHIBufferUploadDesc uploadDesc;
             uploadDesc.data = data.data();
             uploadDesc.dataSize = data.size() * sizeof(uint32_t);
             uploadDesc.debugName = desc.debugName + "InitialUpload";
@@ -320,7 +312,7 @@ namespace NLS::Engine::Rendering
         };
 
         auto CreateOrReusePreparedBuffer = [&](
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer>& cachedBuffer,
+            std::shared_ptr<NLS::Render::RHIBuffer>& cachedBuffer,
             size_t& cachedSize,
             std::string_view debugName,
             const std::vector<uint32_t>& data)
@@ -329,37 +321,37 @@ namespace NLS::Engine::Rendering
             if (cachedBuffer != nullptr && cachedSize == requestedSize)
                 return cachedBuffer;
 
-            NLS::Render::RHI::RHIBufferDesc desc;
+            NLS::Render::RHIBufferDesc desc;
             desc.size = requestedSize;
-            desc.usage = NLS::Render::RHI::BufferUsageFlags::Storage;
-            desc.memoryUsage = NLS::Render::RHI::MemoryUsage::GPUOnly;
+            desc.usage = NLS::Render::BufferUsageFlags::Storage;
+            desc.memoryUsage = NLS::Render::MemoryUsage::GPUOnly;
             desc.debugName = std::string(debugName);
-            cachedBuffer = device->CreateBuffer(desc);
+            if (debugName == "NumCulledLightsGrid")
+            {
+                std::vector<uint32_t> initialHeaders(data.size(), 0u);
+                for (size_t index = 1u; index < initialHeaders.size(); index += 2u)
+                    initialHeaders[index] = 0x80000000u;
+                NLS::Render::RHIBufferUploadDesc upload;
+                upload.data = initialHeaders.data();
+                upload.dataSize = initialHeaders.size() * sizeof(uint32_t);
+                upload.debugName = "LightGridInitialFullLightingHeaders";
+                cachedBuffer = device->CreateBuffer(desc, upload);
+            }
+            else
+                cachedBuffer = device->CreateBuffer(desc);
             cachedSize = cachedBuffer != nullptr ? requestedSize : 0u;
             return cachedBuffer;
         };
 
-        auto forwardLocalLightBuffer = createStorageBuffer("ForwardLocalLightBuffer", frameData.forwardLocalLightData);
-        auto startOffsetGridBuffer = CreateOrReusePreparedBuffer(
-            m_preparedBufferCache.startOffsetGrid,
-            m_preparedBufferCache.startOffsetGridSize,
-            "LightGridStartOffsetGrid",
-            frameData.startOffsetGrid);
-        auto culledLightLinksBuffer = CreateOrReusePreparedBuffer(
-            m_preparedBufferCache.culledLightLinks,
-            m_preparedBufferCache.culledLightLinksSize,
-            "LightGridCulledLightLinks",
-            frameData.culledLightLinks);
-        auto linkCounterBuffer = CreateOrReusePreparedBuffer(
-            m_preparedBufferCache.linkCounter,
-            m_preparedBufferCache.linkCounterSize,
-            "LightGridLinkCounter",
-            frameData.linkCounter);
-        auto compactCounterBuffer = CreateOrReusePreparedBuffer(
-            m_preparedBufferCache.compactCounter,
-            m_preparedBufferCache.compactCounterSize,
-            "LightGridCompactCounter",
-            frameData.compactCounter);
+        // Light values are immutable while this key matches. Camera motion only
+        // needs new frame constants and bindings, not another GPU light upload.
+        auto forwardLocalLightBuffer = preparedCacheKey.has_value() && m_preparedResourceCache.valid &&
+            AreSamePreparedResourceCacheKeys(m_preparedResourceCache.key, *preparedCacheKey)
+            ? FindBindingBuffer(m_preparedResourceCache.graphicsPassBindingSet,
+                "u_ForwardLocalLightBuffer", NLS::Render::BindingType::StructuredBuffer, 0u)
+            : nullptr;
+        if (forwardLocalLightBuffer == nullptr)
+            forwardLocalLightBuffer = createStorageBuffer("ForwardLocalLightBuffer", frameData.forwardLocalLightData);
         auto numCulledLightsGridBuffer = CreateOrReusePreparedBuffer(
             m_preparedBufferCache.numCulledLightsGrid,
             m_preparedBufferCache.numCulledLightsGridSize,
@@ -373,10 +365,6 @@ namespace NLS::Engine::Rendering
 
         if (constantsBuffer == nullptr ||
             forwardLocalLightBuffer == nullptr ||
-            startOffsetGridBuffer == nullptr ||
-            culledLightLinksBuffer == nullptr ||
-            linkCounterBuffer == nullptr ||
-            compactCounterBuffer == nullptr ||
             numCulledLightsGridBuffer == nullptr ||
             culledLightDataGridBuffer == nullptr)
         {
@@ -384,75 +372,37 @@ namespace NLS::Engine::Rendering
             return false;
         }
 
-        const auto descriptorLifetime = NLS::Render::RHI::DescriptorAllocationLifetime::Persistent;
+        const auto descriptorLifetime = NLS::Render::DescriptorAllocationLifetime::Persistent;
 
-        auto injectionSetDesc = NLS::Render::Resources::BuildBindingSetDescFromShaderParameters(
-            m_injectionGlobalShader.parameters,
-            m_injectionBindingLayout,
+        auto buildSetDesc = NLS::Render::BuildBindingSetDescFromShaderParameters(
+            m_buildGlobalShader.parameters,
+            m_buildBindingLayout,
             {
-                NLS::Render::Resources::ShaderParameterBindingValue::UniformBuffer("Forward", constantsBuffer, sizeof(ForwardLightData)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StructuredBuffer("u_ForwardLocalLightBuffer", forwardLocalLightBuffer, frameData.forwardLocalLightData.size() * sizeof(uint32_t)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StorageBuffer("u_LightGridStartOffsetGrid", startOffsetGridBuffer, frameData.startOffsetGrid.size() * sizeof(uint32_t)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StorageBuffer("u_LightGridCulledLightLinks", culledLightLinksBuffer, frameData.culledLightLinks.size() * sizeof(uint32_t)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StorageBuffer("u_LightGridLinkCounter", linkCounterBuffer, frameData.linkCounter.size() * sizeof(uint32_t))
+                NLS::Render::ShaderParameterBindingValue::UniformBuffer("Forward", constantsBuffer, sizeof(ForwardLightData)),
+                NLS::Render::ShaderParameterBindingValue::StructuredBuffer("u_ForwardLocalLightBuffer", forwardLocalLightBuffer, frameData.forwardLocalLightData.size() * sizeof(uint32_t)),
+                NLS::Render::ShaderParameterBindingValue::StorageBuffer("u_NumCulledLightsGrid", numCulledLightsGridBuffer, frameData.numCulledLightsGrid.size() * sizeof(uint32_t)),
+                NLS::Render::ShaderParameterBindingValue::StorageBuffer("u_CulledLightDataGrid", culledLightDataGridBuffer, frameData.culledLightDataGrid.size() * sizeof(uint32_t))
             },
-            "LightGridInjectionBindingSet");
-        auto injectionBindingSet = NLS::Render::Context::DriverRendererAccess::CreateExplicitBindingSet(
-            m_driver,
-            injectionSetDesc,
-            descriptorLifetime);
+            "LightGridBuildBindingSet");
+        auto buildBindingSet = NLS::Render::DriverRendererAccess::CreateExplicitBindingSet(
+            m_driver, buildSetDesc, descriptorLifetime);
 
-        auto resetSetDesc = NLS::Render::Resources::BuildBindingSetDescFromShaderParameters(
-            m_resetGlobalShader.parameters,
-            m_resetBindingLayout,
-            {
-                NLS::Render::Resources::ShaderParameterBindingValue::UniformBuffer("Forward", constantsBuffer, sizeof(ForwardLightData)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StorageBuffer("u_LightGridStartOffsetGrid", startOffsetGridBuffer, frameData.startOffsetGrid.size() * sizeof(uint32_t)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StorageBuffer("u_LightGridCulledLightLinks", culledLightLinksBuffer, frameData.culledLightLinks.size() * sizeof(uint32_t)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StorageBuffer("u_LightGridLinkCounter", linkCounterBuffer, frameData.linkCounter.size() * sizeof(uint32_t)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StorageBuffer("u_LightGridCompactCounter", compactCounterBuffer, frameData.compactCounter.size() * sizeof(uint32_t)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StorageBuffer("u_NumCulledLightsGrid", numCulledLightsGridBuffer, frameData.numCulledLightsGrid.size() * sizeof(uint32_t)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StorageBuffer("u_CulledLightDataGrid", culledLightDataGridBuffer, frameData.culledLightDataGrid.size() * sizeof(uint32_t))
-            },
-            "LightGridResetBindingSet");
-        auto resetBindingSet = NLS::Render::Context::DriverRendererAccess::CreateExplicitBindingSet(
-            m_driver,
-            resetSetDesc,
-            descriptorLifetime);
-
-        auto compactSetDesc = NLS::Render::Resources::BuildBindingSetDescFromShaderParameters(
-            m_compactGlobalShader.parameters,
-            m_compactBindingLayout,
-            {
-                NLS::Render::Resources::ShaderParameterBindingValue::UniformBuffer("Forward", constantsBuffer, sizeof(ForwardLightData)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StructuredBuffer("u_LightGridStartOffsetGrid", startOffsetGridBuffer, frameData.startOffsetGrid.size() * sizeof(uint32_t)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StructuredBuffer("u_LightGridCulledLightLinks", culledLightLinksBuffer, frameData.culledLightLinks.size() * sizeof(uint32_t)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StorageBuffer("u_LightGridCompactCounter", compactCounterBuffer, frameData.compactCounter.size() * sizeof(uint32_t)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StorageBuffer("u_NumCulledLightsGrid", numCulledLightsGridBuffer, frameData.numCulledLightsGrid.size() * sizeof(uint32_t)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StorageBuffer("u_CulledLightDataGrid", culledLightDataGridBuffer, frameData.culledLightDataGrid.size() * sizeof(uint32_t))
-            },
-            "LightGridCompactBindingSet");
-        auto compactBindingSet = NLS::Render::Context::DriverRendererAccess::CreateExplicitBindingSet(
-            m_driver,
-            compactSetDesc,
-            descriptorLifetime);
-
-        auto graphicsSetDesc = NLS::Render::Resources::BuildBindingSetDescFromShaderParameters(
+        auto graphicsSetDesc = NLS::Render::BuildBindingSetDescFromShaderParameters(
             LightGridGraphicsParameters::Build(),
             m_graphicsBindingLayout,
             {
-                NLS::Render::Resources::ShaderParameterBindingValue::UniformBuffer("ForwardLightData", constantsBuffer, sizeof(ForwardLightData)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StructuredBuffer("u_ForwardLocalLightBuffer", forwardLocalLightBuffer, frameData.forwardLocalLightData.size() * sizeof(uint32_t)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StructuredBuffer("u_NumCulledLightsGrid", numCulledLightsGridBuffer, frameData.numCulledLightsGrid.size() * sizeof(uint32_t)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StructuredBuffer("u_CulledLightDataGrid", culledLightDataGridBuffer, frameData.culledLightDataGrid.size() * sizeof(uint32_t))
+                NLS::Render::ShaderParameterBindingValue::UniformBuffer("ForwardLightData", constantsBuffer, sizeof(ForwardLightData)),
+                NLS::Render::ShaderParameterBindingValue::StructuredBuffer("u_ForwardLocalLightBuffer", forwardLocalLightBuffer, frameData.forwardLocalLightData.size() * sizeof(uint32_t)),
+                NLS::Render::ShaderParameterBindingValue::StructuredBuffer("u_NumCulledLightsGrid", numCulledLightsGridBuffer, frameData.numCulledLightsGrid.size() * sizeof(uint32_t)),
+                NLS::Render::ShaderParameterBindingValue::StructuredBuffer("u_CulledLightDataGrid", culledLightDataGridBuffer, frameData.culledLightDataGrid.size() * sizeof(uint32_t))
             },
             "LightGridGraphicsBindingSet");
-        m_graphicsPassBindingSet = NLS::Render::Context::DriverRendererAccess::CreateExplicitBindingSet(
+        m_graphicsPassBindingSet = NLS::Render::DriverRendererAccess::CreateExplicitBindingSet(
             m_driver,
             graphicsSetDesc,
             descriptorLifetime);
 
-        if (resetBindingSet == nullptr || injectionBindingSet == nullptr || compactBindingSet == nullptr || m_graphicsPassBindingSet == nullptr)
+        if (buildBindingSet == nullptr || m_graphicsPassBindingSet == nullptr)
         {
             LogLightGridHotPathFailure(m_driver, "LightGridPrepass::Prepare failed: one or more clustered lighting binding sets could not be created.");
             return false;
@@ -465,53 +415,13 @@ namespace NLS::Engine::Rendering
         };
         const auto gridDispatchGroups = CalculateLightGridDispatchGroups(gridDimensions);
 
-        auto resetDispatchInput = NLS::Render::Resources::ComputeShaderUtils::BuildRecordedDispatch(
-            m_resetGlobalShader,
-            m_resetPipeline,
-            resetBindingSet,
-            { gridDispatchGroups.x, gridDispatchGroups.y, gridDispatchGroups.z },
-            "LightGridReset");
-        resetDispatchInput.shaderWriteBuffersBefore = {
-            startOffsetGridBuffer,
-            culledLightLinksBuffer,
-            linkCounterBuffer,
-            compactCounterBuffer,
-            numCulledLightsGridBuffer,
-            culledLightDataGridBuffer
-        };
-
-        auto injectionDispatchInput = NLS::Render::Resources::ComputeShaderUtils::BuildRecordedDispatch(
-            m_injectionGlobalShader,
-            m_injectionPipeline,
-            injectionBindingSet,
-            { gridDispatchGroups.x, gridDispatchGroups.y, gridDispatchGroups.z },
-            "LightGridInjection");
-        injectionDispatchInput.shaderReadBuffersBefore = { forwardLocalLightBuffer };
-        injectionDispatchInput.shaderWriteBuffersBefore = {
-            startOffsetGridBuffer,
-            culledLightLinksBuffer,
-            linkCounterBuffer
-        };
-
-        auto compactDispatchInput = NLS::Render::Resources::ComputeShaderUtils::BuildRecordedDispatch(
-            m_compactGlobalShader,
-            m_compactPipeline,
-            compactBindingSet,
-            { gridDispatchGroups.x, gridDispatchGroups.y, gridDispatchGroups.z },
-            "LightGridCompact");
-        compactDispatchInput.shaderReadBuffersBefore = { startOffsetGridBuffer, culledLightLinksBuffer };
-        compactDispatchInput.shaderWriteBuffersBefore = {
-            compactCounterBuffer,
-            numCulledLightsGridBuffer,
-            culledLightDataGridBuffer
-        };
-        compactDispatchInput.shaderReadBuffersAfter = { numCulledLightsGridBuffer, culledLightDataGridBuffer };
-
-        m_computeDispatchInputs = {
-            std::move(resetDispatchInput),
-            std::move(injectionDispatchInput),
-            std::move(compactDispatchInput)
-        };
+        auto buildDispatchInput = NLS::Render::ComputeShaderUtils::BuildRecordedDispatch(
+            m_buildGlobalShader, m_buildPipeline, buildBindingSet,
+            { gridDispatchGroups.x, gridDispatchGroups.y, gridDispatchGroups.z }, "LightGridBuild");
+        buildDispatchInput.shaderReadBuffersBefore = { forwardLocalLightBuffer };
+        buildDispatchInput.shaderWriteBuffersBefore = { numCulledLightsGridBuffer, culledLightDataGridBuffer };
+        buildDispatchInput.shaderReadBuffersAfter = { numCulledLightsGridBuffer, culledLightDataGridBuffer };
+        m_computeDispatchInputs = { std::move(buildDispatchInput) };
 
         if (preparedCacheKey.has_value())
             StorePreparedResourceCache(preparedCacheKey.value());
@@ -520,7 +430,7 @@ namespace NLS::Engine::Rendering
     }
 
     std::optional<LightGridPrepass::PreparedResourceCacheKey> LightGridPrepass::BuildPreparedResourceCacheKey(
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+        const NLS::Render::FrameDescriptor& frameDescriptor,
         const PreparedFrameInputs& preparedFrameInputs) const
     {
         if (frameDescriptor.camera == nullptr)
@@ -546,26 +456,19 @@ namespace NLS::Engine::Rendering
             !LightGridPrepass::AreSamePreparedResourceCacheKeys(m_preparedResourceCache.key, key) ||
             m_preparedResourceCache.forwardLightDataBuffer == nullptr ||
             m_preparedResourceCache.graphicsPassBindingSet == nullptr ||
-            m_preparedResourceCache.computeDispatchInputs.size() != 3u ||
-            m_preparedResourceCache.computeDispatchInputs[0].pipeline != m_resetPipeline ||
-            m_preparedResourceCache.computeDispatchInputs[1].pipeline != m_injectionPipeline ||
-            m_preparedResourceCache.computeDispatchInputs[2].pipeline != m_compactPipeline)
+            m_preparedResourceCache.computeDispatchInputs.size() != 1u ||
+            m_preparedResourceCache.computeDispatchInputs[0].pipeline != m_buildPipeline)
             return false;
 
-        NLS::Render::RHI::RHIBufferUploadDesc constantsUploadDesc;
-        constantsUploadDesc.data = &forwardLightData;
-        constantsUploadDesc.dataSize = sizeof(forwardLightData);
-        constantsUploadDesc.debugName = "ForwardLightDataCameraMotionUpload";
-        const auto updateResult = m_preparedResourceCache.forwardLightDataBuffer->UpdateData(constantsUploadDesc);
-        if (!updateResult.Succeeded())
+        // A previous frame can still read this uniform buffer. Changed camera
+        // constants get a new owned buffer; unchanged frames reuse the whole set.
+        if (!AreSameForwardLightData(m_preparedResourceCache.forwardLightData, forwardLightData))
             return false;
 
         m_graphicsPassBindingSet = m_preparedResourceCache.graphicsPassBindingSet;
-        if (AreSameForwardLightData(m_preparedResourceCache.forwardLightData, forwardLightData))
-            m_computeDispatchInputs.clear();
-        else
-            m_computeDispatchInputs = m_preparedResourceCache.computeDispatchInputs;
-        m_preparedResourceCache.forwardLightData = forwardLightData;
+        // CPU preparation does not prove that an earlier package reached the
+        // GPU. Every published clustered frame carries its producers with it.
+        m_computeDispatchInputs = m_preparedResourceCache.computeDispatchInputs;
         return true;
     }
 
@@ -574,14 +477,14 @@ namespace NLS::Engine::Rendering
         if (m_graphicsBindingLayout != nullptr)
             return true;
 
-        auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_driver);
+        auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_driver);
         if (device == nullptr)
         {
             LogLightGridHotPathFailure(m_driver, "LightGridPrepass::EnsureGraphicsBindingLayout failed: explicit RHI device is unavailable.");
             return false;
         }
 
-        auto desc = NLS::Render::Resources::BuildBindingLayoutDescFromShaderParameters(
+        auto desc = NLS::Render::BuildBindingLayoutDescFromShaderParameters(
             LightGridGraphicsParameters::Build(),
             "LightGridGraphicsBindingLayout");
         m_graphicsBindingLayout = device->CreateBindingLayout(desc);
@@ -589,10 +492,63 @@ namespace NLS::Engine::Rendering
     }
 
     bool LightGridPrepass::EnsureFallbackGraphicsPassBindingSet(
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+        const NLS::Render::FrameDescriptor& frameDescriptor,
         const bool hasSkyboxTexture)
     {
-        auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_driver);
+        PreparedFrameInputs inputs;
+        inputs.hasSkyboxTexture = hasSkyboxTexture;
+        return EnsureFallbackGraphicsPassBindingSet(frameDescriptor, inputs);
+    }
+
+    bool LightGridPrepass::ShouldUseClusteredLighting(
+        const NLS::Render::FrameDescriptor& frameDescriptor,
+        const PreparedFrameInputs& inputs)
+    {
+        if (frameDescriptor.camera == nullptr)
+            return false;
+        uint32_t localCount = 0u;
+        uint32_t containingCameraCount = 0u;
+        const auto cameraPosition = frameDescriptor.camera->GetPosition();
+        for (const auto& light : inputs.lights)
+        {
+            if (light.type != NLS::Render::ELightType::POINT &&
+                light.type != NLS::Render::ELightType::SPOT)
+                continue;
+            ++localCount;
+            const auto delta = light.position - cameraPosition;
+            if (light.type == NLS::Render::ELightType::POINT && light.range > 0.0f &&
+                delta.x * delta.x + delta.y * delta.y + delta.z * delta.z < light.range * light.range * 0.25f)
+                ++containingCameraCount;
+        }
+        // Few lights and strongly overlapping point lights cannot repay grid
+        // setup. Both modes retain every light and use the same shading loop.
+        return localCount >= 8u && containingCameraCount * 4u < localCount * 3u;
+    }
+
+    bool LightGridPrepass::EnsureFallbackGraphicsPassBindingSet(
+        const NLS::Render::FrameDescriptor& frameDescriptor,
+        const PreparedFrameInputs& preparedFrameInputs)
+    {
+        NLS_PROFILE_SCOPE();
+        m_computeDispatchInputs.clear();
+        m_graphicsPassBindingSet.reset();
+        PackedFrameData frameData;
+        if (!BuildFallbackFrameData(frameDescriptor, preparedFrameInputs, frameData))
+            return false;
+        const auto key = BuildPreparedResourceCacheKey(frameDescriptor, preparedFrameInputs);
+        const auto slot = NLS::Render::DriverRendererAccess::GetActiveFrameContextSlotIndex(m_driver);
+        const size_t cacheIndex = slot ? *slot + 1u : 0u;
+        if (cacheIndex >= m_fallbackResourceCaches.size())
+            m_fallbackResourceCaches.resize(cacheIndex + 1u);
+        auto& bindings = m_fallbackResourceCaches[cacheIndex];
+        auto& cache = bindings.current;
+        const bool sameLights = key.has_value() && cache.valid && AreSamePreparedResourceCacheKeys(cache.key, *key);
+        if (sameLights && AreSameForwardLightData(cache.forwardLightData, frameData.forwardLightData))
+        {
+            m_graphicsPassBindingSet = cache.graphicsPassBindingSet;
+            return true;
+        }
+        auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_driver);
         if (device == nullptr)
         {
             LogLightGridHotPathFailure(m_driver, "LightGridPrepass::EnsureFallbackGraphicsPassBindingSet failed: explicit RHI device is unavailable.");
@@ -602,41 +558,90 @@ namespace NLS::Engine::Rendering
         if (!EnsureGraphicsBindingLayout())
             return false;
 
-        PackedFrameData frameData;
-        if (!BuildFallbackFrameData(frameDescriptor, hasSkyboxTexture, frameData))
-            return false;
-
-        NLS::Render::RHI::RHIBufferDesc constantsDesc;
+        NLS::Render::RHIBufferDesc constantsDesc;
         constantsDesc.size = sizeof(ForwardLightData);
-        constantsDesc.usage = NLS::Render::RHI::BufferUsageFlags::Uniform;
-        constantsDesc.memoryUsage = NLS::Render::RHI::MemoryUsage::CPUToGPU;
+        constantsDesc.usage = NLS::Render::BufferUsageFlags::Uniform;
+        constantsDesc.memoryUsage = NLS::Render::MemoryUsage::CPUToGPU;
         constantsDesc.debugName = "ForwardLightDataUniformBuffer";
-        NLS::Render::RHI::RHIBufferUploadDesc constantsUploadDesc;
+        NLS::Render::RHIBufferUploadDesc constantsUploadDesc;
         constantsUploadDesc.data = &frameData.forwardLightData;
         constantsUploadDesc.dataSize = sizeof(frameData.forwardLightData);
         constantsUploadDesc.debugName = "ForwardLightDataFallbackInitialUpload";
+        if (sameLights && slot)
+        {
+            // Command lists can retain the last binding until recording restarts on this slot.
+            for (auto* candidate : {&cache.graphicsPassBindingSet, &bindings.spare})
+            {
+                if (!*candidate)
+                    continue;
+                const auto buffer = FindBindingBuffer(*candidate, "ForwardLightData", NLS::Render::BindingType::UniformBuffer, 0u);
+                if (!CanUpdateFrameBinding(*candidate, buffer) || !buffer->UpdateData(constantsUploadDesc).Succeeded())
+                    continue;
+
+                if (candidate == &bindings.spare)
+                    bindings.spare.swap(cache.graphicsPassBindingSet);
+                cache.forwardLightData = frameData.forwardLightData;
+                m_graphicsPassBindingSet = cache.graphicsPassBindingSet;
+                return true;
+            }
+        }
         auto constantsBuffer = device->CreateBuffer(constantsDesc, constantsUploadDesc);
 
         auto createStructuredBuffer = [&device](std::string_view debugName, const std::vector<uint32_t>& data)
         {
-            NLS::Render::RHI::RHIBufferDesc desc;
+            NLS::Render::RHIBufferDesc desc;
             desc.size = std::max<size_t>(sizeof(uint32_t), data.size() * sizeof(uint32_t));
-            desc.usage = NLS::Render::RHI::BufferUsageFlags::Storage;
-            desc.memoryUsage = NLS::Render::RHI::MemoryUsage::GPUOnly;
+            desc.usage = NLS::Render::BufferUsageFlags::Storage;
+            desc.memoryUsage = NLS::Render::MemoryUsage::GPUOnly;
             desc.debugName = std::string(debugName);
             if (data.empty())
                 return device->CreateBuffer(desc);
 
-            NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+            NLS::Render::RHIBufferUploadDesc uploadDesc;
             uploadDesc.data = data.data();
             uploadDesc.dataSize = data.size() * sizeof(uint32_t);
             uploadDesc.debugName = desc.debugName + "InitialUpload";
             return device->CreateBuffer(desc, uploadDesc);
         };
 
-        auto forwardLocalLightBuffer = createStructuredBuffer("ForwardLocalLightBuffer", frameData.forwardLocalLightData);
-        auto numCulledLightsGridBuffer = createStructuredBuffer("NumCulledLightsGrid", frameData.numCulledLightsGrid);
-        auto culledLightDataGridBuffer = createStructuredBuffer("CulledLightDataGrid", frameData.culledLightDataGrid);
+        // Fallback grids are immutable sentinels. The packed light buffer depends only on the lights,
+        // while camera constants and descriptor ownership stay with their original frame slot.
+        auto gridSource = cache.graphicsPassBindingSet;
+        auto lightSource = sameLights ? cache.graphicsPassBindingSet : nullptr;
+        if (!lightSource)
+        {
+            for (const auto& other : m_fallbackResourceCaches)
+            {
+                const auto& candidate = other.current;
+                if (!candidate.valid || !candidate.graphicsPassBindingSet)
+                    continue;
+                if (!gridSource)
+                    gridSource = candidate.graphicsPassBindingSet;
+                if (AreSameCapturedLights(candidate.key.lights, preparedFrameInputs.lights))
+                {
+                    lightSource = candidate.graphicsPassBindingSet;
+                    break;
+                }
+            }
+        }
+        auto forwardLocalLightBuffer = FindBindingBuffer(lightSource,
+                                                         "u_ForwardLocalLightBuffer",
+                                                         NLS::Render::BindingType::StructuredBuffer,
+                                                         0u);
+        if (forwardLocalLightBuffer == nullptr)
+            forwardLocalLightBuffer = createStructuredBuffer("ForwardLocalLightBuffer", frameData.forwardLocalLightData);
+        auto numCulledLightsGridBuffer = FindBindingBuffer(gridSource,
+                                                           "u_NumCulledLightsGrid",
+                                                           NLS::Render::BindingType::StructuredBuffer,
+                                                           1u);
+        if (numCulledLightsGridBuffer == nullptr)
+            numCulledLightsGridBuffer = createStructuredBuffer("NumCulledLightsGrid", frameData.numCulledLightsGrid);
+        auto culledLightDataGridBuffer = FindBindingBuffer(gridSource,
+                                                           "u_CulledLightDataGrid",
+                                                           NLS::Render::BindingType::StructuredBuffer,
+                                                           2u);
+        if (culledLightDataGridBuffer == nullptr)
+            culledLightDataGridBuffer = createStructuredBuffer("CulledLightDataGrid", frameData.culledLightDataGrid);
         if (constantsBuffer == nullptr ||
             forwardLocalLightBuffer == nullptr ||
             numCulledLightsGridBuffer == nullptr ||
@@ -646,22 +651,28 @@ namespace NLS::Engine::Rendering
             return false;
         }
 
-        auto graphicsSetDesc = NLS::Render::Resources::BuildBindingSetDescFromShaderParameters(
+        auto graphicsSetDesc = NLS::Render::BuildBindingSetDescFromShaderParameters(
             LightGridGraphicsParameters::Build(),
             m_graphicsBindingLayout,
             {
-                NLS::Render::Resources::ShaderParameterBindingValue::UniformBuffer("ForwardLightData", constantsBuffer, sizeof(ForwardLightData)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StructuredBuffer("u_ForwardLocalLightBuffer", forwardLocalLightBuffer, frameData.forwardLocalLightData.size() * sizeof(uint32_t)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StructuredBuffer("u_NumCulledLightsGrid", numCulledLightsGridBuffer, frameData.numCulledLightsGrid.size() * sizeof(uint32_t)),
-                NLS::Render::Resources::ShaderParameterBindingValue::StructuredBuffer("u_CulledLightDataGrid", culledLightDataGridBuffer, frameData.culledLightDataGrid.size() * sizeof(uint32_t))
+                NLS::Render::ShaderParameterBindingValue::UniformBuffer("ForwardLightData", constantsBuffer, sizeof(ForwardLightData)),
+                NLS::Render::ShaderParameterBindingValue::StructuredBuffer("u_ForwardLocalLightBuffer", forwardLocalLightBuffer, frameData.forwardLocalLightData.size() * sizeof(uint32_t)),
+                NLS::Render::ShaderParameterBindingValue::StructuredBuffer("u_NumCulledLightsGrid", numCulledLightsGridBuffer, frameData.numCulledLightsGrid.size() * sizeof(uint32_t)),
+                NLS::Render::ShaderParameterBindingValue::StructuredBuffer("u_CulledLightDataGrid", culledLightDataGridBuffer, frameData.culledLightDataGrid.size() * sizeof(uint32_t))
             },
             "LightGridFallbackGraphicsBindingSet");
-        m_fallbackGraphicsPassBindingSet = NLS::Render::Context::DriverRendererAccess::CreateExplicitBindingSet(
+        m_graphicsPassBindingSet = NLS::Render::DriverRendererAccess::CreateExplicitBindingSet(
             m_driver,
             graphicsSetDesc,
-            NLS::Render::RHI::DescriptorAllocationLifetime::Persistent);
-        m_graphicsPassBindingSet = m_fallbackGraphicsPassBindingSet;
-        m_computeDispatchInputs.clear();
+            NLS::Render::DescriptorAllocationLifetime::Persistent);
+        if (m_graphicsPassBindingSet != nullptr && key.has_value())
+        {
+            cache.valid = true;
+            cache.key = *key;
+            cache.forwardLightData = frameData.forwardLightData;
+            bindings.spare = sameLights && slot ? std::move(cache.graphicsPassBindingSet) : nullptr;
+            cache.graphicsPassBindingSet = m_graphicsPassBindingSet;
+        }
         return m_graphicsPassBindingSet != nullptr;
     }
 
@@ -681,7 +692,7 @@ namespace NLS::Engine::Rendering
         m_preparedResourceCache.forwardLightDataBuffer = FindBindingBuffer(
             m_graphicsPassBindingSet,
             "ForwardLightData",
-            NLS::Render::RHI::BindingType::UniformBuffer,
+            NLS::Render::BindingType::UniformBuffer,
             0u);
         m_preparedResourceCache.graphicsPassBindingSet = m_graphicsPassBindingSet;
         m_preparedResourceCache.computeDispatchInputs = m_computeDispatchInputs;
@@ -708,7 +719,7 @@ namespace NLS::Engine::Rendering
     }
 
     LightGridPrepass::PreparedComputeRequest LightGridPrepass::BuildPreparedComputeRequest(
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+        const NLS::Render::FrameDescriptor& frameDescriptor,
         const std::shared_ptr<LightGridPrepass>& lightGridPrepass,
         const std::optional<PreparedFrameInputs>& preparedFrameInputs)
     {
@@ -719,7 +730,7 @@ namespace NLS::Engine::Rendering
         return request;
     }
 
-    NLS::Render::FrameGraph::PreparedComputeDispatchSource LightGridPrepass::BuildPreparedComputeDispatchSource(
+    NLS::Render::PreparedComputeDispatchSource LightGridPrepass::BuildPreparedComputeDispatchSource(
         const PreparedComputeRequest& preparedComputeRequest)
     {
         NLS_PROFILE_SCOPE();
@@ -766,17 +777,17 @@ namespace NLS::Engine::Rendering
         return lightGridPrepass->GetPreparedComputeDispatchSource();
     }
 
-    const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& LightGridPrepass::GetGraphicsPassBindingSet() const
+    const std::shared_ptr<NLS::Render::RHIBindingSet>& LightGridPrepass::GetGraphicsPassBindingSet() const
     {
         return m_graphicsPassBindingSet;
     }
 
-    NLS::Render::FrameGraph::PreparedComputeDispatchSource LightGridPrepass::GetPreparedComputeDispatchSource() const
+    NLS::Render::PreparedComputeDispatchSource LightGridPrepass::GetPreparedComputeDispatchSource() const
     {
-        return NLS::Render::FrameGraph::BuildPreparedComputeDispatchSource(m_computeDispatchInputs);
+        return NLS::Render::BuildPreparedComputeDispatchSource(m_computeDispatchInputs);
     }
 
-    std::vector<NLS::Render::Context::RecordedComputeDispatchInput> LightGridPrepass::GetPreparedComputeDispatchInputs() const
+    std::vector<NLS::Render::RecordedComputeDispatchInput> LightGridPrepass::GetPreparedComputeDispatchInputs() const
     {
         return m_computeDispatchInputs;
     }
@@ -784,142 +795,47 @@ namespace NLS::Engine::Rendering
     bool LightGridPrepass::EnsureShadersLoaded()
     {
         NLS_PROFILE_SCOPE();
-        if (!NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::ShaderManager>())
-        {
-            LogLightGridHotPathFailure(m_driver, "LightGridPrepass requires ShaderManager to resolve engine shader assets.");
+        if (!NLS::Core::ServiceLocator::Contains<NLS::Core::ShaderManager>())
             return false;
-        }
-
-        auto& shaderManager = NLS_SERVICE(NLS::Core::ResourceManagement::ShaderManager);
-        if (m_resetShader == nullptr)
-            m_resetShader = shaderManager[":Shaders/LightGridReset.hlsl"];
-        if (m_injectionShader == nullptr)
-            m_injectionShader = shaderManager[":Shaders/LightGridInjection.hlsl"];
-        if (m_compactShader == nullptr)
-            m_compactShader = shaderManager[":Shaders/LightGridCompact.hlsl"];
-        if (m_resetShader == nullptr)
-            LogLightGridHotPathFailure(m_driver, "LightGridPrepass failed to load :Shaders/LightGridReset.hlsl.");
-        if (m_injectionShader == nullptr)
-            LogLightGridHotPathFailure(m_driver, "LightGridPrepass failed to load :Shaders/LightGridInjection.hlsl.");
-        if (m_compactShader == nullptr)
-            LogLightGridHotPathFailure(m_driver, "LightGridPrepass failed to load :Shaders/LightGridCompact.hlsl.");
-        return m_resetShader != nullptr && m_injectionShader != nullptr && m_compactShader != nullptr;
+        if (m_buildShader == nullptr)
+            m_buildShader = NLS_SERVICE(NLS::Core::ShaderManager)[":Shaders/LightGridBuild.hlsl"];
+        return m_buildShader != nullptr;
     }
 
     bool LightGridPrepass::EnsurePipelines()
     {
         NLS_PROFILE_SCOPE();
-        auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_driver);
-        auto pipelineCache = NLS::Render::Context::DriverRendererAccess::GetPipelineCache(m_driver);
-        if (device == nullptr || m_resetShader == nullptr || m_injectionShader == nullptr || m_compactShader == nullptr)
-        {
-            LogLightGridHotPathFailure(m_driver, "LightGridPrepass::EnsurePipelines failed: device or shader asset is null.");
+        auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_driver);
+        if (device == nullptr || m_buildShader == nullptr)
             return false;
-        }
-
-        m_resetGlobalShader = {
-            "LightGridResetCS",
-            NLS::Render::ShaderCompiler::ShaderStage::Compute,
-            m_resetShader,
-            LightGridResetParameters::Build()
-        };
-        m_injectionGlobalShader = {
-            "LightGridInjectionCS",
-            NLS::Render::ShaderCompiler::ShaderStage::Compute,
-            m_injectionShader,
-            LightGridInjectionParameters::Build()
-        };
-        m_compactGlobalShader = {
-            "LightGridCompactCS",
-            NLS::Render::ShaderCompiler::ShaderStage::Compute,
-            m_compactShader,
-            LightGridCompactParameters::Build()
-        };
-
-        if (m_resetBindingLayout == nullptr)
-        {
-            m_resetBindingLayout = NLS::Render::Resources::ComputeShaderUtils::CreatePassBindingLayout(
-                device,
-                m_resetGlobalShader.parameters);
-        }
-
-        if (m_injectionBindingLayout == nullptr)
-        {
-            m_injectionBindingLayout = NLS::Render::Resources::ComputeShaderUtils::CreatePassBindingLayout(
-                device,
-                m_injectionGlobalShader.parameters);
-        }
-
-        if (m_compactBindingLayout == nullptr)
-        {
-            m_compactBindingLayout = NLS::Render::Resources::ComputeShaderUtils::CreatePassBindingLayout(
-                device,
-                m_compactGlobalShader.parameters);
-        }
-
+        const auto generation = m_buildShader->GetGeneration();
+        if (m_buildPipeline != nullptr && m_pipelineDevice == device.get() && m_buildShaderGeneration == generation)
+            return true;
+        m_buildGlobalShader = { "LightGridBuildCS", NLS::Render::ShaderCompilationStage::Compute,
+            m_buildShader, LightGridBuildParameters::Build() };
+        if (m_buildBindingLayout == nullptr)
+            m_buildBindingLayout = NLS::Render::ComputeShaderUtils::CreatePassBindingLayout(
+                device, m_buildGlobalShader.parameters);
         if (!EnsureGraphicsBindingLayout())
             return false;
-
-        if (m_resetPipelineLayout == nullptr)
+        if (m_buildPipelineLayout == nullptr)
+            m_buildPipelineLayout = NLS::Render::ComputeShaderUtils::CreatePipelineLayout(
+                device, m_buildBindingLayout, "LightGridBuildPipelineLayout");
+        m_buildPipeline = NLS::Render::ComputeShaderUtils::CreateComputePipeline(
+            device, NLS::Render::DriverRendererAccess::GetPipelineCache(m_driver),
+            m_buildGlobalShader, m_buildPipelineLayout, m_buildPipeline, m_buildPipelineKey,
+            "LightGridBuildPipeline");
+        if (m_buildPipeline != nullptr)
         {
-            m_resetPipelineLayout = NLS::Render::Resources::ComputeShaderUtils::CreatePipelineLayout(
-                device,
-                m_resetBindingLayout,
-                "LightGridResetPipelineLayout");
+            m_pipelineDevice = device.get();
+            m_buildShaderGeneration = generation;
         }
-
-        if (m_injectionPipelineLayout == nullptr)
-        {
-            m_injectionPipelineLayout = NLS::Render::Resources::ComputeShaderUtils::CreatePipelineLayout(
-                device,
-                m_injectionBindingLayout,
-                "LightGridInjectionPipelineLayout");
-        }
-
-        if (m_compactPipelineLayout == nullptr)
-        {
-            m_compactPipelineLayout = NLS::Render::Resources::ComputeShaderUtils::CreatePipelineLayout(
-                device,
-                m_compactBindingLayout,
-                "LightGridCompactPipelineLayout");
-        }
-
-        m_resetPipeline = NLS::Render::Resources::ComputeShaderUtils::CreateComputePipeline(
-            device,
-            pipelineCache,
-            m_resetGlobalShader,
-            m_resetPipelineLayout,
-            m_resetPipeline,
-            m_resetPipelineKey,
-            "LightGridResetPipeline");
-        m_injectionPipeline = NLS::Render::Resources::ComputeShaderUtils::CreateComputePipeline(
-            device,
-            pipelineCache,
-            m_injectionGlobalShader,
-            m_injectionPipelineLayout,
-            m_injectionPipeline,
-            m_injectionPipelineKey,
-            "LightGridInjectionPipeline");
-        m_compactPipeline = NLS::Render::Resources::ComputeShaderUtils::CreateComputePipeline(
-            device,
-            pipelineCache,
-            m_compactGlobalShader,
-            m_compactPipelineLayout,
-            m_compactPipeline,
-            m_compactPipelineKey,
-            "LightGridCompactPipeline");
-        if (m_resetPipeline == nullptr)
-            LogLightGridHotPathFailure(m_driver, "LightGridPrepass::EnsurePipelines failed: LightGridResetPipeline is null.");
-        if (m_injectionPipeline == nullptr)
-            LogLightGridHotPathFailure(m_driver, "LightGridPrepass::EnsurePipelines failed: LightGridInjectionPipeline is null.");
-        if (m_compactPipeline == nullptr)
-            LogLightGridHotPathFailure(m_driver, "LightGridPrepass::EnsurePipelines failed: LightGridCompactPipeline is null.");
-        return m_resetPipeline != nullptr && m_injectionPipeline != nullptr && m_compactPipeline != nullptr;
+        return m_buildPipeline != nullptr;
     }
 
     bool LightGridPrepass::BuildFrameData(
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor,
-        const NLS::Render::Data::LightingDescriptor& lightingDescriptor,
+        const NLS::Render::FrameDescriptor& frameDescriptor,
+        const NLS::Render::LightingDescriptor& lightingDescriptor,
         const bool hasSkyboxTexture,
         PackedFrameData& outFrameData) const
     {
@@ -931,7 +847,7 @@ namespace NLS::Engine::Rendering
     }
 
     bool LightGridPrepass::BuildFrameData(
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+        const NLS::Render::FrameDescriptor& frameDescriptor,
         const PreparedFrameInputs& preparedFrameInputs,
         const bool hasSkyboxTexture,
         PackedFrameData& outFrameData) const
@@ -964,22 +880,37 @@ namespace NLS::Engine::Rendering
             m_settings,
             frameDescriptor.renderWidth,
             frameDescriptor.renderHeight);
+        const float cameraFar = frameDescriptor.camera->GetFar() + 10.0f;
+        float lightGridFar = frameDescriptor.camera->GetNear() + 1.0f;
+        for (const auto& light : preparedFrameInputs.lights)
+        {
+            if (light.type != NLS::Render::ELightType::POINT &&
+                light.type != NLS::Render::ELightType::SPOT)
+                continue;
+            const auto viewPosition = frameDescriptor.camera->GetViewMatrix() *
+                NLS::Maths::Vector4(light.position.x, light.position.y, light.position.z, 1.0f);
+            if (!std::isfinite(viewPosition.z) || !std::isfinite(light.range))
+            {
+                lightGridFar = cameraFar;
+                break;
+            }
+            lightGridFar = std::max(lightGridFar, -viewPosition.z + std::max(light.range, 0.0f) + 0.01f);
+        }
+        // Concentrate slices where local lights can reach. The final slice still
+        // covers distant geometry; camera clipping and reconstruction stay intact.
         const auto zParams = CalculateLightGridZParams(
             frameDescriptor.camera->GetNear(),
-            frameDescriptor.camera->GetFar() + 10.0f,
+            std::min(cameraFar, lightGridFar),
             gridDimensions.z);
         uint64_t clusterCount = 0u;
-        uint64_t culledLightLinksCount = 0u;
         uint64_t numCulledLightsGridCount = 0u;
         uint64_t culledLightDataGridCount = 0u;
         if (!TryCalculateLightGridBufferElementCounts(
             m_settings,
             gridDimensions,
-            NLS::Engine::Rendering::GetLightLinkStride(),
-            NLS::Engine::Rendering::GetNumCulledLightsGridStride(),
+            NLS::Engine::GetNumCulledLightsGridStride(),
             kMaxLightGridBufferElementCount,
             clusterCount,
-            culledLightLinksCount,
             numCulledLightsGridCount,
             culledLightDataGridCount))
         {
@@ -1016,7 +947,7 @@ namespace NLS::Engine::Rendering
             zParams.x,
             zParams.y,
             zParams.z,
-            m_settings.linkedListCulling ? 1.0f : 0.0f
+            0.0f
         };
         outFrameData.forwardLightData.pixelParams = {
             static_cast<float>(m_settings.lightGridPixelSize),
@@ -1040,7 +971,10 @@ namespace NLS::Engine::Rendering
             deferredSceneLightCount * kLightWordStride,
             deferredSceneLightWords.begin());
 
-        if (preparedFrameInputs.lights.size() > kDeferredSceneLightCapacity)
+        const auto frameDevice = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_driver);
+        if (preparedFrameInputs.lights.size() > kDeferredSceneLightCapacity && frameDevice != nullptr &&
+            frameDevice->GetAdapter() != nullptr &&
+            frameDevice->GetAdapter()->GetBackendType() == NLS::Render::NativeBackendType::Vulkan)
         {
             static std::atomic_bool s_loggedDeferredLightTruncation = false;
             bool expected = false;
@@ -1053,18 +987,14 @@ namespace NLS::Engine::Rendering
             }
         }
 
-        outFrameData.startOffsetGrid.resize(static_cast<size_t>(clusterCount));
-        outFrameData.culledLightLinks.resize(static_cast<size_t>(culledLightLinksCount));
-        outFrameData.linkCounter.resize(1u);
-        outFrameData.compactCounter.resize(1u);
         outFrameData.numCulledLightsGrid.resize(static_cast<size_t>(numCulledLightsGridCount));
         outFrameData.culledLightDataGrid.resize(static_cast<size_t>(culledLightDataGridCount));
         return true;
     }
 
     bool LightGridPrepass::BuildFallbackFrameData(
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor,
-        const bool hasSkyboxTexture,
+        const NLS::Render::FrameDescriptor& frameDescriptor,
+        const PreparedFrameInputs& preparedFrameInputs,
         PackedFrameData& outFrameData) const
     {
         if (frameDescriptor.camera == nullptr)
@@ -1104,26 +1034,35 @@ namespace NLS::Engine::Rendering
             static_cast<float>(m_settings.maxLightsPerCluster)
         };
         outFrameData.forwardLightData.lightingParams = {
-            0.0f,
+            static_cast<float>(preparedFrameInputs.lights.size()),
             0.15f,
             kDefaultAmbientFloor,
-            hasSkyboxTexture ? 1.0f : 0.0f
+            preparedFrameInputs.hasSkyboxTexture ? 1.0f : 0.0f
         };
         outFrameData.forwardLightData.zParams = {
             zParams.x,
             zParams.y,
             zParams.z,
-            m_settings.linkedListCulling ? 1.0f : 0.0f
+            0.0f
         };
         outFrameData.forwardLightData.pixelParams = {
             static_cast<float>(m_settings.lightGridPixelSize),
             1.0f / static_cast<float>(frameDescriptor.renderHeight == 0u ? 1u : frameDescriptor.renderHeight),
             frameDescriptor.applyToneMapping ? 0.0f : 1.0f,
-            0.0f
+            -1.0f
         };
 
-        outFrameData.forwardLocalLightData.assign(1u, 0u);
-        outFrameData.numCulledLightsGrid.assign(NLS::Engine::Rendering::GetNumCulledLightsGridStride(), 0u);
+        outFrameData.forwardLocalLightData.reserve(preparedFrameInputs.lights.size() * kLightWordStride);
+        for (const auto& light : preparedFrameInputs.lights)
+            PackCapturedLight(light, outFrameData.forwardLocalLightData);
+        auto& deferredWords = outFrameData.forwardLightData.deferredSceneLightWords;
+        const auto deferredCount = (std::min)(preparedFrameInputs.lights.size(), size_t(kDeferredSceneLightCapacity));
+        std::copy_n(outFrameData.forwardLocalLightData.begin(), deferredCount * kLightWordStride, deferredWords.begin());
+        if (outFrameData.forwardLocalLightData.empty())
+            outFrameData.forwardLocalLightData.assign(1u, 0u);
+        // The one-cell header selects the complete light array in the same
+        // iterator used by clustered and overflow cells. No light is discarded.
+        outFrameData.numCulledLightsGrid = { 0u, 0x80000000u };
         outFrameData.culledLightDataGrid.assign(1u, 0u);
         return true;
     }

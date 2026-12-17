@@ -1,14 +1,20 @@
 #include "Panels/ComponentSearchPanel.h"
+#include "Panels/EditorPanelPrimitives.h"
+#include "Inspector/NativeReflectionAdapter.h"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cfloat>
 #include <cstring>
+#include <functional>
 #include <string_view>
 #include <utility>
 
-#include <imgui.h>
+#include <UI/Controls/Button.h>
+#include <UI/Controls/Label.h>
+#include <UI/Controls/ScrollView.h>
+#include <UI/Controls/TextField.h>
 
 #include <Reflection/RuntimeMetaProperties.h>
 #include <Reflection/TypeCreator.h>
@@ -30,12 +36,12 @@
 #include "Components/TransformComponent.h"
 #include "GameObject.h"
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
 namespace
 {
-using NLS::Engine::Components::Component;
-using NLS::Engine::Components::TransformComponent;
+using NLS::Engine::Component;
+using NLS::Engine::TransformComponent;
 using NLS::Scripting::ScriptComponent;
 
 constexpr std::string_view kComponentSuffix = "Component";
@@ -102,7 +108,7 @@ bool IsCandidateComponentType(const NLS::meta::Type& p_type)
 bool DisallowsMultiple(const NLS::meta::Type& p_type)
 {
     return p_type.IsValid() &&
-        p_type.GetMeta().GetProperty<NLS::meta::DisallowMultipleComponent>() != nullptr;
+        p_type.GetMeta().HasTag("DisallowMultipleComponent");
 }
 
 std::vector<NLS::meta::Type> ResolveRequiredComponentTypes(const NLS::meta::Type& p_type)
@@ -159,10 +165,9 @@ bool EnsureRequiredComponents(
     return true;
 }
 
-bool ComponentMatchesRequiredType(const NLS::Engine::Components::Component& p_component, const NLS::meta::Type& p_requiredType)
+bool ComponentMatchesRequiredType(const NLS::Engine::Component& p_component, const NLS::meta::Type& p_requiredType)
 {
-    const auto type = p_component.GetType();
-    return type == p_requiredType || type.DerivesFrom(p_requiredType);
+    return p_component.GetType().IsA(p_requiredType);
 }
 
 bool HasScriptAsset(
@@ -215,34 +220,6 @@ std::vector<std::string> SplitMenuPath(std::string_view p_path)
     return tokens;
 }
 
-std::string TruncateUtf8ForWidth(std::string_view p_text, const float p_width)
-{
-    if (p_width <= 0.0f || ImGui::CalcTextSize(p_text.data(), p_text.data() + p_text.size()).x <= p_width)
-        return std::string(p_text);
-
-    constexpr std::string_view suffix = "...";
-    std::string result;
-    result.reserve(p_text.size());
-    for (size_t offset = 0u; offset < p_text.size();)
-    {
-        const unsigned char lead = static_cast<unsigned char>(p_text[offset]);
-        const size_t length = (lead & 0x80u) == 0u ? 1u :
-            (lead & 0xe0u) == 0xc0u ? 2u :
-            (lead & 0xf0u) == 0xe0u ? 3u :
-            (lead & 0xf8u) == 0xf0u ? 4u : 1u;
-        if (offset + length > p_text.size())
-            break;
-
-        const auto candidate = result + std::string(p_text.substr(offset, length)) + std::string(suffix);
-        if (ImGui::CalcTextSize(candidate.c_str()).x > p_width)
-            break;
-
-        result += p_text.substr(offset, length);
-        offset += length;
-    }
-
-    return result.empty() ? std::string(suffix) : result + std::string(suffix);
-}
 
 std::string GetEntryCategoryPath(const ComponentSearchEntry& p_entry)
 {
@@ -260,60 +237,6 @@ std::string GetEntryCategoryPath(const ComponentSearchEntry& p_entry)
     }
 
     return p_entry.menuPath;
-}
-
-float GetComponentPickerUiScale()
-{
-    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::Context>())
-    {
-        const auto& context = NLS::Core::ServiceLocator::Get<NLS::Editor::Core::Context>();
-        if (context.uiManager)
-            return (std::max)(0.75f, context.uiManager->GetScale());
-    }
-
-    return 1.0f;
-}
-
-struct ComponentPickerPopupPlacement
-{
-    ImVec2 position;
-    ImVec2 pivot;
-    ImVec2 size;
-};
-
-ComponentPickerPopupPlacement GetComponentPickerPopupPlacement(
-    const float p_anchorMinX,
-    const float p_anchorMinY,
-    const float p_anchorMaxX,
-    const float p_anchorMaxY)
-{
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const float scale = GetComponentPickerUiScale();
-    const float margin = 8.0f * scale;
-    const float availableWidth = (std::max)(1.0f, viewport->WorkSize.x - margin * 2.0f);
-    const float popupWidth = (std::min)(360.0f * scale, availableWidth);
-    const float desiredHeight = 430.0f * scale;
-    // Reserve both a viewport safety inset and a gap to the button.  This
-    // lets the first popup frame be positioned directly instead of relying
-    // on ImGui's deferred pivot layout, which briefly overlaps the trigger.
-    const float minimumY = viewport->WorkPos.y + margin;
-    const float maximumY = viewport->WorkPos.y + viewport->WorkSize.y - margin;
-    const float aboveHeight = (std::max)(0.0f, p_anchorMinY - margin - minimumY);
-    const float belowHeight = (std::max)(0.0f, maximumY - (p_anchorMaxY + margin));
-    const bool openAbove = belowHeight < desiredHeight && aboveHeight > belowHeight;
-    const float popupHeight = (std::max)(1.0f, (std::min)(desiredHeight, openAbove ? aboveHeight : belowHeight));
-
-    const float minimumX = viewport->WorkPos.x + margin;
-    const float maximumX = viewport->WorkPos.x + viewport->WorkSize.x - margin - popupWidth;
-    const float centeredX = (p_anchorMinX + p_anchorMaxX - popupWidth) * 0.5f;
-    const float x = (std::clamp)(centeredX, minimumX, maximumX);
-    const float y = openAbove
-        ? p_anchorMinY - margin - popupHeight
-        : p_anchorMaxY + margin;
-    return {
-        ImVec2(x, y),
-        ImVec2(0.0f, 0.0f),
-        ImVec2(popupWidth, popupHeight)};
 }
 
 ComponentCategoryNode* FindOrCreateChild(ComponentCategoryNode& p_parent, const std::string& p_label)
@@ -361,58 +284,47 @@ void SortCategoryTree(std::vector<ComponentCategoryNode>& p_nodes)
 }
 } // namespace
 
-ComponentSearchPanel::ComponentSearchPanel()
+ComponentSearchPanel::ComponentSearchPanel() = default;
+
+void ComponentSearchPanel::SetTargetGameObject(Engine::GameObject* object)
 {
-    lineBreak = true;
-}
-
-void ComponentSearchPanel::SetTargetGameObject(Engine::GameObject* p_GameObject)
-{
-    if (m_targetGameObject == p_GameObject)
-        return;
-
-    if (p_GameObject == nullptr)
-    {
-        ClearTarget();
-        return;
-    }
-
-    m_targetGameObject = p_GameObject;
+    if (!object) { ClearTarget(); return; }
+    if (GetTargetGameObject() == object) return;
+    m_target = InspectorTargetHandle::FromObject(*object, InspectorTargetKind::GameObject);
     RefreshEntries();
 }
 
-void ComponentSearchPanel::OpenForGameObject(Engine::GameObject* p_GameObject)
+void ComponentSearchPanel::OpenForGameObject(Engine::GameObject* object)
 {
-    m_targetGameObject = p_GameObject;
     m_query.clear();
-    std::memset(m_queryBuffer, 0, sizeof(m_queryBuffer));
+    SetTargetGameObject(object);
+    if (!object) return;
     RefreshEntries();
-    m_popupDismissRequested = false;
-    m_popupRequested = true;
+    m_open = true;
 }
 
 void ComponentSearchPanel::RefreshEntries()
 {
     std::filesystem::path projectAssetsFolder;
     const NLS::Scripting::ScriptRuntime* scriptRuntime = nullptr;
-    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::Context>())
+    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Context>())
     {
-        const auto& context = NLS::Core::ServiceLocator::Get<NLS::Editor::Core::Context>();
+        const auto& context = NLS::Core::ServiceLocator::Get<NLS::Editor::Context>();
         projectAssetsFolder = context.projectAssetsPath;
         scriptRuntime = &context.scriptRuntime;
     }
-    else if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::EditorActions>())
+    else if (NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorActions>())
     {
         projectAssetsFolder = std::filesystem::path(EDITOR_CONTEXT(projectAssetsPath));
         scriptRuntime = &EDITOR_CONTEXT(scriptRuntime);
     }
 
-    m_entries = BuildComponentEntries(m_targetGameObject, m_query, projectAssetsFolder, scriptRuntime);
+    m_entries = BuildComponentEntries(GetTargetGameObject(), m_query, projectAssetsFolder, scriptRuntime);
     m_categories = NormalizeSearchText(m_query).empty()
         ? BuildCategoryTree(m_entries)
         : std::vector<ComponentCategoryNode> {};
 
-    if (!m_targetGameObject)
+    if (!GetTargetGameObject())
         SetStatusMessage("No GameObject selected", true);
     else if (GetViewModeForQuery(m_query) == ComponentPickerViewMode::SearchResults && m_entries.empty())
         SetStatusMessage("No components match your search", true);
@@ -424,15 +336,12 @@ void ComponentSearchPanel::RefreshEntries()
 
 void ComponentSearchPanel::ClearTarget()
 {
-    m_targetGameObject = nullptr;
+    m_target = {};
     m_entries.clear();
     m_categories.clear();
     m_query.clear();
-    std::memset(m_queryBuffer, 0, sizeof(m_queryBuffer));
     SetStatusMessage("No GameObject selected", true);
-    m_popupRequested = false;
-    m_popupDismissRequested = true;
-    m_popupOpen = false;
+    ClosePopup();
 }
 
 void ComponentSearchPanel::NotifyGameObjectComponentsChanged()
@@ -442,15 +351,7 @@ void ComponentSearchPanel::NotifyGameObjectComponentsChanged()
 
 Engine::GameObject* ComponentSearchPanel::GetTargetGameObject() const
 {
-    return m_targetGameObject;
-}
-
-void ComponentSearchPanel::SetAnchorRect(const ImVec2& p_min, const ImVec2& p_max)
-{
-    m_anchorMinX = p_min.x;
-    m_anchorMinY = p_min.y;
-    m_anchorMaxX = p_max.x;
-    m_anchorMaxY = p_max.y;
+    return dynamic_cast<Engine::GameObject*>(NativeReflectionAdapter::ResolveObject(m_target));
 }
 
 std::string ComponentSearchPanel::NormalizeSearchText(std::string_view p_value)
@@ -516,7 +417,7 @@ std::string ComponentSearchPanel::GetAddabilityReason(const meta::Type& p_type, 
     return {};
 }
 
-std::string ComponentSearchPanel::GetRemovalBlockReason(const Engine::Components::Component* p_component)
+std::string ComponentSearchPanel::GetRemovalBlockReason(const Engine::Component* p_component)
 {
     if (p_component == nullptr || p_component->gameobject() == nullptr)
         return "The component no longer belongs to a GameObject";
@@ -531,7 +432,7 @@ std::string ComponentSearchPanel::GetRemovalBlockReason(const Engine::Components
 
         for (const auto& requiredType : ResolveRequiredComponentTypes(dependent->GetType()))
         {
-            if (targetType != requiredType && !targetType.DerivesFrom(requiredType))
+            if (!targetType.IsA(requiredType))
                 continue;
 
             const bool hasAlternateProvider = std::any_of(
@@ -590,7 +491,9 @@ std::vector<ComponentSearchEntry> ComponentSearchPanel::BuildComponentEntries(
         entries.push_back(std::move(entry));
     };
 
-    for (const meta::Type& type : meta::Type::GetTypes())
+    // The component family comes from the reflection graph, not from a scan
+    // of every reflected type followed by a predicate.
+    for (const meta::Type& type : NLS_TYPEOF(Component).GetDerivedTypes(true))
         appendEntry(type);
 
     // ScriptComponent is the shared native type for concrete script assets.
@@ -644,14 +547,14 @@ std::vector<ComponentSearchEntry> ComponentSearchPanel::BuildComponentEntries(
             entries.push_back(std::move(entry));
         };
 
-        for (auto& asset : NLS::Editor::Assets::FindProjectScriptAssets(p_projectAssetsFolder))
+        for (auto& asset : NLS::Editor::FindProjectScriptAssets(p_projectAssetsFolder))
             appendScriptEntry(std::move(asset), {});
 
         // Built-in scripts use the same concrete ScriptComponent entry as
         // project scripts.  Their descriptor owns a stable AssetId and source
         // payload, so selecting one is indistinguishable from selecting an
         // imported project asset for mounting and serialization.
-        for (const auto& descriptor : NLS::Editor::Assets::BuiltInScriptRegistry::GetAll())
+        for (const auto& descriptor : NLS::Editor::BuiltInScriptRegistry::GetAll())
             appendScriptEntry(descriptor.asset, descriptor.menuPath);
     }
 
@@ -734,111 +637,31 @@ bool ComponentSearchPanel::TryAddComponentFromEntry(Engine::GameObject* p_GameOb
     return p_GameObject->AddComponent(p_entry.componentType) != nullptr;
 }
 
-void ComponentSearchPanel::_Draw_Impl()
-{
-    if (m_popupRequested)
-    {
-        ImGui::OpenPopup(kPopupId.data());
-        m_popupRequested = false;
-    }
-
-    const auto placement = GetComponentPickerPopupPlacement(
-        m_anchorMinX,
-        m_anchorMinY,
-        m_anchorMaxX,
-        m_anchorMaxY);
-    ImGui::SetNextWindowPos(placement.position, ImGuiCond_Appearing, placement.pivot);
-    ImGui::SetNextWindowSize(placement.size, ImGuiCond_Appearing);
-    ImGui::SetNextWindowViewport(ImGui::GetMainViewport()->ID);
-
-    const ImGuiWindowFlags flags =
-        ImGuiWindowFlags_NoMove
-        | ImGuiWindowFlags_NoTitleBar
-        | ImGuiWindowFlags_NoSavedSettings;
-
-    if (!ImGui::BeginPopup(kPopupId.data(), flags))
-    {
-        m_popupOpen = false;
-        return;
-    }
-
-    m_popupOpen = true;
-
-    if (m_popupDismissRequested || m_targetGameObject == nullptr)
-    {
-        m_popupDismissRequested = false;
-        m_popupOpen = false;
-        ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-        return;
-    }
-
-    if (ImGui::IsWindowAppearing())
-        ImGui::SetKeyboardFocusHere();
-
-    ImGui::SetNextItemWidth(-FLT_MIN);
-    if (ImGui::InputTextWithHint(
-            "##ComponentSearchQuery",
-            "Search components",
-            m_queryBuffer,
-            sizeof(m_queryBuffer)))
-    {
-        SyncQueryFromBuffer();
-        RefreshEntries();
-    }
-
-    ImGui::Separator();
-
-    if (!m_statusMessage.empty())
-    {
-        if (m_statusIsError)
-            ImGui::TextColored(ImVec4{0.96f, 0.56f, 0.56f, 1.0f}, "%s", m_statusMessage.c_str());
-        else
-            ImGui::TextUnformatted(m_statusMessage.c_str());
-    }
-
-    ImGui::BeginChild("##ComponentPickerContent", ImVec2(0.0f, 0.0f), false);
-    if (GetViewModeForQuery(m_query) == ComponentPickerViewMode::Categories)
-        DrawCategoryNodes(m_categories);
-    else
-        DrawSearchResults();
-    ImGui::EndChild();
-
-    ImGui::EndPopup();
-}
-
-void ComponentSearchPanel::ClosePopup()
-{
-    if (m_popupOpen)
-        ImGui::CloseCurrentPopup();
-
-    m_popupOpen = false;
-}
-
 bool ComponentSearchPanel::TryCommitEntry(const ComponentSearchEntry& p_entry)
 {
     bool added = false;
     std::string failureReason;
-    if (m_targetGameObject != nullptr && p_entry.isAddable &&
-        NLS::Core::ServiceLocator::Contains<NLS::Editor::Undo::EditorUndoService>())
+    auto* object = GetTargetGameObject();
+    if (object != nullptr && p_entry.isAddable &&
+        NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>())
     {
-        const auto owner = NLS::Editor::Inspector::InspectorTargetHandle::FromObject(
-            *m_targetGameObject,
-            NLS::Editor::Inspector::InspectorTargetKind::GameObject);
-        auto info = NLS::Editor::Inspector::BuildInspectorUndoCommandInfo(
+        const auto owner = NLS::Editor::InspectorTargetHandle::FromObject(
+            *object,
+            NLS::Editor::InspectorTargetKind::GameObject);
+        auto info = NLS::Editor::BuildInspectorUndoCommandInfo(
             "Add " + p_entry.displayName,
             {owner},
-            NLS::Editor::Inspector::PropertyPath("GameObject.components"));
-        const auto before = NLS::Editor::Inspector::CaptureComponentStructure(*m_targetGameObject);
-        info.estimatedBytes = sizeof(NLS::Editor::Inspector::ComponentStructureSnapshot) +
-            before.components.size() * sizeof(NLS::Editor::Inspector::ComponentSnapshot);
+            NLS::Editor::PropertyPath("GameObject.components"));
+        const auto before = NLS::Editor::CaptureComponentStructure(*object);
+        info.estimatedBytes = sizeof(NLS::Editor::ComponentStructureSnapshot) +
+            before.components.size() * sizeof(NLS::Editor::ComponentSnapshot);
 
-        NLS::Editor::Inspector::ComponentStructureEditOperation operation;
-        operation.kind = NLS::Editor::Inspector::ComponentStructureEditKind::Add;
+        NLS::Editor::ComponentStructureEditOperation operation;
+        operation.kind = NLS::Editor::ComponentStructureEditKind::Add;
         operation.componentTypeName = p_entry.componentType.GetName();
         operation.scriptAsset = p_entry.scriptAsset;
-        const auto ownerTarget = NLS::Editor::Inspector::CaptureComponentStructureOwner(
-            *m_targetGameObject,
+        const auto ownerTarget = NLS::Editor::CaptureComponentStructureOwner(
+            *object,
             info);
         if (!ownerTarget.has_value())
         {
@@ -846,8 +669,8 @@ bool ComponentSearchPanel::TryCommitEntry(const ComponentSearchEntry& p_entry)
         }
         else
         {
-            const auto result = NLS::Editor::Inspector::ExecuteComponentStructureEdit(
-                NLS::Core::ServiceLocator::Get<NLS::Editor::Undo::EditorUndoService>(),
+            const auto result = NLS::Editor::ExecuteComponentStructureEdit(
+                NLS::Core::ServiceLocator::Get<NLS::Editor::EditorUndoService>(),
                 std::move(info),
                 *ownerTarget,
                 before,
@@ -874,123 +697,110 @@ bool ComponentSearchPanel::TryCommitEntry(const ComponentSearchEntry& p_entry)
     return false;
 }
 
-void ComponentSearchPanel::DrawCategoryNodes(const std::vector<ComponentCategoryNode>& p_nodes)
+std::unique_ptr<UI::UIElement> ComponentSearchPanel::BuildContent(float width, float height)
 {
-    for (const ComponentCategoryNode& node : p_nodes)
-        DrawCategoryNode(node);
-}
-
-void ComponentSearchPanel::DrawCategoryNode(const ComponentCategoryNode& p_node)
-{
-    if (!p_node.children.empty())
+    if (!m_open || !GetTargetGameObject()) return {};
+    auto root = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "component-picker");
+    auto place = [](UI::UIElement& element, float x, float y, float w, float h) {
+        UI::UILayoutParams layout;
+        layout.mode = UI::UILayoutMode::Absolute;
+        layout.offsetMin = {x, y};
+        layout.size = {(std::max)(0.0f, w), (std::max)(0.0f, h)};
+        layout.clipChildren = true;
+        element.SetLayout(layout);
+    };
+    place(*root, 0, 0, width, height);
+    ApplyPanelSurface(*root);
+    auto search = std::make_unique<UI::TextField>("component-query");
+    UI::TextFieldOptions options;
+    options.commitMode = UI::ETextFieldCommitMode::Continuous;
+    options.placeholder = "Search components";
+    search->Synchronize(m_query, options);
+    place(*search, 4, 4, width - 68, 25);
+    search->AddEventListener(UI::UIEventType::ValueChanged, [this](UI::UIEvent& event) {
+        m_query = static_cast<const UI::TextField&>(*event.target).GetEditBuffer();
+        RefreshEntries();
+    });
+    root->AddChild(std::move(search));
+    auto close = std::make_unique<UI::Button>("component-picker-close");
+    close->SetText("Back");
+    close->AddEventListener(UI::UIEventType::Click, [this](UI::UIEvent&) { ClosePopup(); });
+    place(*close, width - 60, 4, 56, 25);
+    root->AddChild(std::move(close));
+    float top = 33;
+    if (!m_statusMessage.empty())
     {
-        if (ImGui::BeginMenu(p_node.label.c_str()))
+        auto label = std::make_unique<UI::Label>("component-message");
+        label->SetText(m_statusMessage);
+        auto style = label->GetStyle();
+        if (m_statusIsError) style.color = {1.0f, 0.58f, 0.54f, 1.0f};
+        label->SetStyle(style);
+        place(*label, 4, top, width - 8, 25);
+        root->AddChild(std::move(label));
+        top += 28;
+    }
+    auto list = std::make_unique<UI::ScrollView>("component-entries/" + m_query);
+    UI::ScrollViewOptions scroll;
+    scroll.region.size = {width, (std::max)(1.0f, height - top)};
+    scroll.region.offset = {0, top};
+    scroll.region.border = false;
+    list->Synchronize(scroll);
+    float y = 4;
+    if (!NormalizeSearchText(m_query).empty())
+    {
+        // A query shows flat results.
+        for (const auto& entry : m_entries)
         {
-            for (const ComponentCategoryNode& child : p_node.children)
-                DrawCategoryNode(child);
-
-            for (const ComponentSearchEntry& entry : p_node.entries)
-                DrawMenuEntry(entry);
-
-            ImGui::EndMenu();
+            auto button = std::make_unique<UI::Button>(entry.searchKey);
+            button->SetText(entry.menuPath.empty() ? entry.displayName : entry.menuPath + " / " + entry.displayName);
+            button->SetEnabled(entry.isAddable);
+            ApplyPanelControl(*button);
+            if (entry.isAddable)
+                button->AddEventListener(UI::UIEventType::Click, [this, entry](UI::UIEvent&) { TryCommitEntry(entry); });
+            place(*button, 4, y, width - 8, 24);
+            list->AddChild(std::move(button));
+            y += 26;
         }
-        return;
     }
-
-    if (!p_node.entries.empty())
+    else
     {
-        if (p_node.entries.size() == 1)
+        // Without a query the picker is a category list: a muted group header followed by its
+        // components, indented once per nesting level.
+        std::function<void(const ComponentCategoryNode&, unsigned)> appendCategory =
+            [&](const ComponentCategoryNode& category, const unsigned depth)
         {
-            const ComponentSearchEntry& entry = p_node.entries.front();
-            DrawMenuEntry(entry);
-            return;
-        }
-
-        if (ImGui::BeginMenu(p_node.label.c_str()))
-        {
-            for (const ComponentSearchEntry& entry : p_node.entries)
-                DrawMenuEntry(entry);
-
-            ImGui::EndMenu();
-        }
+            const float indent = 8.0f + static_cast<float>((std::min)(depth, 4u)) * 12.0f;
+            if (!category.label.empty())
+            {
+                auto header = std::make_unique<UI::Label>("component-category/" + category.fullPath);
+                header->SetText(category.label);
+                header->AddClass("editor-property-label");
+                header->SetInteractive(false);
+                place(*header, indent, y, (std::max)(0.0f, width - indent - 8.0f), 18);
+                list->AddChild(std::move(header));
+                y += 20;
+            }
+            for (const auto& entry : category.entries)
+            {
+                auto button = std::make_unique<UI::Button>(entry.searchKey);
+                button->SetText(entry.displayName);
+                button->SetEnabled(entry.isAddable);
+                button->AddClass("editor-inspector-foldout-button");
+                if (entry.isAddable)
+                    button->AddEventListener(UI::UIEventType::Click, [this, entry](UI::UIEvent&) { TryCommitEntry(entry); });
+                place(*button, indent, y, (std::max)(0.0f, width - indent - 8.0f), 20);
+                list->AddChild(std::move(button));
+                y += 22;
+            }
+            for (const auto& child : category.children)
+                appendCategory(child, depth + 1u);
+        };
+        for (const auto& category : m_categories)
+            appendCategory(category, 0u);
     }
-}
-
-void ComponentSearchPanel::DrawMenuEntry(const ComponentSearchEntry& p_entry)
-{
-    ImGui::PushID(p_entry.searchKey.c_str());
-    ImGui::BeginDisabled(!p_entry.isAddable);
-    const bool selected = ImGui::MenuItem(p_entry.displayName.c_str());
-    ImGui::EndDisabled();
-    if (!p_entry.isAddable &&
-        ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) &&
-        !p_entry.availabilityReason.empty())
-    {
-        ImGui::SetTooltip("%s", p_entry.availabilityReason.c_str());
-    }
-    ImGui::PopID();
-
-    if (selected)
-        TryCommitEntry(p_entry);
-}
-
-void ComponentSearchPanel::DrawSearchResults()
-{
-    for (const ComponentSearchEntry& entry : m_entries)
-        DrawSearchEntry(entry);
-}
-
-void ComponentSearchPanel::DrawSearchEntry(const ComponentSearchEntry& p_entry)
-{
-    const std::string categoryPath = GetEntryCategoryPath(p_entry);
-    const auto& style = ImGui::GetStyle();
-    const float lineHeight = ImGui::GetTextLineHeight();
-    const float rowHeight = categoryPath.empty()
-        ? lineHeight + style.FramePadding.y * 2.0f
-        : lineHeight * 2.0f + style.FramePadding.y * 2.0f;
-
-    ImGui::PushID(p_entry.searchKey.c_str());
-    ImGui::BeginDisabled(!p_entry.isAddable);
-    const bool selected = ImGui::Selectable(
-        "##ComponentSearchEntry",
-        false,
-        0,
-        ImVec2(0.0f, rowHeight));
-    ImGui::EndDisabled();
-
-    const ImVec2 rowMin = ImGui::GetItemRectMin();
-    const ImVec2 rowMax = ImGui::GetItemRectMax();
-    const float textWidth = (std::max)(0.0f, rowMax.x - rowMin.x - style.FramePadding.x * 2.0f);
-    const auto primaryColor = ImGui::GetColorU32(
-        p_entry.isAddable ? ImGuiCol_Text : ImGuiCol_TextDisabled);
-    ImGui::GetWindowDrawList()->AddText(
-        ImVec2(rowMin.x + style.FramePadding.x, rowMin.y + style.FramePadding.y),
-        primaryColor,
-        TruncateUtf8ForWidth(p_entry.displayName, textWidth).c_str());
-    if (!categoryPath.empty())
-    {
-        ImGui::GetWindowDrawList()->AddText(
-            ImVec2(rowMin.x + style.FramePadding.x, rowMin.y + style.FramePadding.y + lineHeight),
-            ImGui::GetColorU32(ImGuiCol_TextDisabled),
-            TruncateUtf8ForWidth(categoryPath, textWidth).c_str());
-    }
-
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-    {
-        if (!p_entry.isAddable && !p_entry.availabilityReason.empty())
-            ImGui::SetTooltip("%s", p_entry.availabilityReason.c_str());
-        else if (!categoryPath.empty())
-            ImGui::SetTooltip("%s\n%s", p_entry.displayName.c_str(), categoryPath.c_str());
-    }
-    ImGui::PopID();
-
-    if (selected)
-        TryCommitEntry(p_entry);
-}
-
-void ComponentSearchPanel::SyncQueryFromBuffer()
-{
-    m_query = m_queryBuffer;
+    list->SetContentExtent({width, y});
+    root->AddChild(std::move(list));
+    return root;
 }
 
 void ComponentSearchPanel::SetStatusMessage(std::string p_message, bool p_isError)
@@ -998,4 +808,4 @@ void ComponentSearchPanel::SetStatusMessage(std::string p_message, bool p_isErro
     m_statusMessage = std::move(p_message);
     m_statusIsError = p_isError;
 }
-} // namespace NLS::Editor::Panels
+} // namespace NLS::Editor

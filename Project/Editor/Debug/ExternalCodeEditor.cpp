@@ -17,9 +17,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "Core/Filesystem/FileSystemQuery.h"
 #endif
 
-namespace NLS::Editor::Debug
+namespace NLS::Editor
 {
 namespace
 {
@@ -77,7 +78,7 @@ std::optional<std::filesystem::path> FindVisualStudio2022()
         const std::filesystem::path installPath(buffer.data());
         const auto devenv = installPath / "Common7" / "IDE" / "devenv.exe";
         std::error_code fileError;
-        if (std::filesystem::is_regular_file(devenv, fileError) && !fileError)
+        if (NLS::Core::FilesystemQuery::IsRegularFile(devenv).value)
             return devenv;
         return std::nullopt;
     };
@@ -118,7 +119,7 @@ std::optional<std::filesystem::path> FindVisualStudio2022()
             const auto candidate = root / "Microsoft Visual Studio" / kEdition / product /
                 "Common7" / "IDE" / "devenv.exe";
             std::error_code fileError;
-            if (std::filesystem::is_regular_file(candidate, fileError) && !fileError)
+            if (NLS::Core::FilesystemQuery::IsRegularFile(candidate).value)
                 return candidate;
         }
     }
@@ -239,7 +240,7 @@ ExternalCodeEditorResult ExternalCodeEditor::OpenAtLine(
     {
         if (const auto visualStudioPath = FindVisualStudio2022(); visualStudioPath.has_value())
         {
-            const auto launch = NLS::Platform::Process::Launch(*visualStudioPath,
+            const auto launch = NLS::Platform::Launch(*visualStudioPath,
                 BuildVisualStudioLineArguments(sourcePath, line));
             if (launch.success) return {true, false, true, {}};
         }
@@ -263,7 +264,7 @@ ExternalCodeEditorResult ExternalCodeEditor::Open(
 
     if (!visualStudioCodePath.empty())
     {
-        const auto launch = NLS::Platform::Process::Launch(
+        const auto launch = NLS::Platform::Launch(
             visualStudioCodePath,
             BuildVisualStudioCodeArguments(sourcePath, line, column));
         if (launch.success)
@@ -282,7 +283,7 @@ ExternalCodeEditorResult ExternalCodeEditor::Open(
     {
         if (const auto visualStudioPath = FindVisualStudio2022(); visualStudioPath.has_value())
         {
-            const auto launch = NLS::Platform::Process::Launch(
+            const auto launch = NLS::Platform::Launch(
                 *visualStudioPath,
                 {"/Edit", sourcePath.string()});
             if (launch.success)
@@ -298,7 +299,7 @@ ExternalCodeEditorResult ExternalCodeEditor::Open(
 
     // Keep the final fallback deliberately free of PATH or shell interpolation.
     // It remains useful on platforms without Visual Studio.
-    if (std::filesystem::exists(sourcePath))
+    if (NLS::Core::FilesystemQuery::Exists(sourcePath).value)
     {
         NLS::Platform::SystemCalls::OpenFile(sourcePath.string());
         result.success = true;
@@ -325,12 +326,12 @@ ExternalCodeEditorResult ExternalCodeEditor::OpenProject(
         result.errorMessage = "Cannot open an empty managed project path.";
         return result;
     }
-    if (!std::filesystem::exists(projectRoot))
+    if (!NLS::Core::FilesystemQuery::Exists(projectRoot).value)
     {
         result.errorMessage = "Managed project root does not exist: " + projectRoot.string();
         return result;
     }
-    if (!std::filesystem::exists(projectFile))
+    if (!NLS::Core::FilesystemQuery::Exists(projectFile).value)
     {
         result.errorMessage = "Managed project file does not exist: " + projectFile.string();
         return result;
@@ -338,7 +339,7 @@ ExternalCodeEditorResult ExternalCodeEditor::OpenProject(
 
     if (!visualStudioCodePath.empty())
     {
-        const auto launch = NLS::Platform::Process::Launch(
+        const auto launch = NLS::Platform::Launch(
             visualStudioCodePath,
             {"--reuse-window", projectRoot.string()});
         if (launch.success)
@@ -362,7 +363,7 @@ ExternalCodeEditorResult ExternalCodeEditor::OpenProject(
                 // devenv from routing the file to an unrelated open VS window.
                 ShowWindow(matchingVisualStudio->window, SW_RESTORE);
                 SetForegroundWindow(matchingVisualStudio->window);
-                const auto launch = NLS::Platform::Process::Launch(
+                const auto launch = NLS::Platform::Launch(
                     matchingVisualStudio->executable.empty()
                         ? *visualStudioPath
                         : matchingVisualStudio->executable,
@@ -398,7 +399,7 @@ ExternalCodeEditorResult ExternalCodeEditor::OpenProject(
                 "File.OpenFile " +
                 (sourceHasWhitespace ? "\"" + source + "\"" : source));
         }
-        const auto launch = NLS::Platform::Process::Launch(*visualStudioPath, arguments);
+        const auto launch = NLS::Platform::Launch(*visualStudioPath, arguments);
         if (launch.success)
         {
             result.success = true;
@@ -427,7 +428,7 @@ ExternalCodeEditorResult ExternalCodeEditor::OpenWorkspace(
         result.errorMessage = "Cannot open an empty workspace path.";
         return result;
     }
-    if (!std::filesystem::exists(workspaceRoot))
+    if (!NLS::Core::FilesystemQuery::Exists(workspaceRoot).value)
     {
         result.errorMessage = "Workspace root does not exist: " + workspaceRoot.string();
         return result;
@@ -435,7 +436,7 @@ ExternalCodeEditorResult ExternalCodeEditor::OpenWorkspace(
 
     if (!visualStudioCodePath.empty())
     {
-        const auto launch = NLS::Platform::Process::Launch(
+        const auto launch = NLS::Platform::Launch(
             visualStudioCodePath,
             {"--reuse-window", workspaceRoot.string()});
         if (launch.success)
@@ -462,7 +463,7 @@ ExternalCodeEditorResult ExternalCodeEditor::OpenDebugWorkspace(
     const auto workspace = !visualStudioCodePath.empty()
         ? manifest.visualStudioCodeWorkspace
         : manifest.visualStudioSolution;
-    if (workspace.empty() || !std::filesystem::is_regular_file(workspace))
+    if (workspace.empty() || !NLS::Core::FilesystemQuery::IsRegularFile(workspace).value)
     {
         result.errorMessage = "Generated Nullus IDE workspace does not exist: " + workspace.string();
         return result;
@@ -476,7 +477,7 @@ ExternalCodeEditorResult ExternalCodeEditor::OpenDebugWorkspace(
             arguments.emplace_back("--goto");
             arguments.emplace_back(sourcePath.string() + ":1:1");
         }
-        const auto launch = NLS::Platform::Process::Launch(visualStudioCodePath, arguments);
+        const auto launch = NLS::Platform::Launch(visualStudioCodePath, arguments);
         if (!launch.success)
         {
             result.errorMessage = launch.errorMessage;
@@ -502,7 +503,7 @@ ExternalCodeEditorResult ExternalCodeEditor::OpenDebugWorkspace(
         const bool sourceHasWhitespace = source.find_first_of(" \t\r\n") != std::string::npos;
         arguments.emplace_back("File.OpenFile " + (sourceHasWhitespace ? "\"" + source + "\"" : source));
     }
-    const auto launch = NLS::Platform::Process::Launch(*visualStudioPath, arguments);
+    const auto launch = NLS::Platform::Launch(*visualStudioPath, arguments);
     if (!launch.success)
     {
         result.errorMessage = launch.errorMessage;

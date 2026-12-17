@@ -87,6 +87,12 @@ struct NLS_SCRIPTING_API NativeObjectHandle
     {
         return {static_cast<uint64_t>(static_cast<uint32_t>(instanceId))};
     }
+    // UI elements are not engine Objects and have no InstanceID; their event
+    // payload uses the document node key in the low word instead.
+    static constexpr NativeObjectHandle FromNodeKey(uint32_t nodeKey)
+    {
+        return {static_cast<uint64_t>(nodeKey)};
+    }
     friend constexpr bool operator==(NativeObjectHandle, NativeObjectHandle) = default;
 };
 
@@ -157,7 +163,9 @@ enum class ScriptValueKind : uint8_t
     Quaternion,
     Color,
     ObjectReference,
-    Struct
+    Struct,
+    ManagedReference,
+    Character
 };
 
 struct NLS_SCRIPTING_API ScriptEnumValue
@@ -172,6 +180,17 @@ struct NLS_SCRIPTING_API ScriptStructValue
     uint64_t typeId = 0;
     std::vector<uint8_t> bytes;
     friend bool operator==(const ScriptStructValue&, const ScriptStructValue&) = default;
+};
+
+// A [SerializeReference] value is an owned polymorphic script object. The
+// runtime type name and JSON payload cross the managed ABI together; native
+// serialization keeps them as data and does not attempt to instantiate a
+// managed type itself.
+struct NLS_SCRIPTING_API ScriptManagedReference
+{
+    std::string typeName;
+    std::string json;
+    friend bool operator==(const ScriptManagedReference&, const ScriptManagedReference&) = default;
 };
 
 struct NLS_SCRIPTING_API ScriptType
@@ -208,6 +227,7 @@ using ScriptValue = std::variant<
     NLS::Maths::Color,
     NativeObjectHandle,
     ScriptObjectReference,
+    ScriptManagedReference,
     ScriptStructValue>;
 
 using ScriptFieldId = uint64_t;
@@ -228,10 +248,20 @@ struct NLS_SCRIPTING_API ScriptFieldMetadata
     std::optional<float> min;
     std::optional<float> max;
     bool multiline = false;
+    bool delayed = false;
     bool readOnly = false;
     bool hideInInspector = false;
     bool flags = false;
+    bool nonReorderable = false;
+    bool enumButtons = false;
+    bool enumIncludeObsolete = false;
+    std::vector<std::string> enumObsoleteNames;
     bool colorUsage = false;
+    bool colorShowAlpha = true;
+    bool colorHdr = false;
+    bool gradientUsage = false;
+    bool gradientHdr = false;
+    int32_t gradientColorSpace = 0;
     std::string referenceTypeConstraint;
 };
 
@@ -283,11 +313,13 @@ struct NLS_SCRIPTING_API ScriptTypeDescriptor
     std::vector<ScriptMethodDescriptor> methods;
     std::vector<ScriptPropertyDescriptor> properties;
     std::vector<ScriptFieldDescriptor> fields;
+    // Optional registered editor icon id, declared on the concrete script type.
+    std::string iconId;
 };
 
 struct NLS_SCRIPTING_API ScriptAsset
 {
-    NLS::Core::Assets::AssetId assetId;
+    NLS::Core::AssetId assetId;
     ScriptLanguage language = ScriptLanguage::Unknown;
     std::string sourcePath;
     std::string sourceText;
@@ -371,7 +403,7 @@ struct NLS_SCRIPTING_API ScriptError
 {
     ScriptLanguage language = ScriptLanguage::Unknown;
     ScriptBackendId backend;
-    NLS::Core::Assets::AssetId scriptAsset;
+    NLS::Core::AssetId scriptAsset;
     ScriptInstanceHandle instance;
     ScriptErrorSeverity severity = ScriptErrorSeverity::Error;
     std::string message;

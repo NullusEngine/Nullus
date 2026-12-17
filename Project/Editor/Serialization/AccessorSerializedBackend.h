@@ -1,10 +1,11 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 
 #include "Serialization/SerializedObject.h"
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 class AccessorSerializedBackend final : public ISerializedTargetBackend
 {
@@ -17,22 +18,30 @@ public:
     [[nodiscard]] static bool Supports(const SerializedTargetSet& targets);
     [[nodiscard]] static bool SupportsComponentHeader(const SerializedTargetSet& targets);
 
-    NLS::Engine::Serialize::TypeTreeResult BuildTypeTree(
+    NLS::Engine::TypeTreeResult BuildTypeTree(
         const SerializedTargetSet& targets,
         SerializedInspectorMode mode) const override;
-    NLS::Engine::Serialize::StreamResult SerializeTarget(
+    NLS::Engine::StreamResult SerializeTarget(
         const SerializedTargetHandle& target,
-        std::shared_ptr<const NLS::Engine::Serialize::SerializedTypeTree> schema,
-        NLS::Engine::Serialize::SerializedReferenceTable& references) const override;
+        std::shared_ptr<const NLS::Engine::SerializedTypeTree> schema,
+        NLS::Engine::SerializedReferenceTable& references) const override;
     ValidationResult ValidateAndNormalize(
         const SerializedTargetHandle& target,
         std::span<const SerializedPropertyPath> modifiedPaths,
-        NLS::Engine::Serialize::SerializedByteStream& stream) const override;
+        NLS::Engine::SerializedByteStream& stream) const override;
     ApplyResult DeserializeTarget(
         const SerializedTargetHandle& target,
-        const NLS::Engine::Serialize::SerializedByteStream& stream,
-        const Undo::UndoExecutionContext& context) const override;
+        const NLS::Engine::SerializedByteStream& stream,
+        const UndoExecutionContext& context) const override;
     SerializedVersionStamp GetVersion(const SerializedTargetHandle& target) const override;
+
+    // Writes readable/writable reflected fields synchronously and can restore
+    // them from the captured Variants, so this backend may take part in an
+    // all-or-nothing multi-target edit.
+    [[nodiscard]] SerializedBatchCapability GetBatchCapability() const override
+    {
+        return SerializedBatchCapability::SynchronousRecoverable;
+    }
 
 private:
     explicit AccessorSerializedBackend(bool componentHeaderOnly)
@@ -40,6 +49,8 @@ private:
     {
     }
 
+    struct FieldLayout;
+    mutable std::atomic<std::shared_ptr<const FieldLayout>> m_layout;
     bool m_componentHeaderOnly = false;
 };
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

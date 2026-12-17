@@ -8,7 +8,7 @@
 #include "Rendering/ShaderLab/ShaderLabParser.h"
 #include "Rendering/ShaderLab/ShaderLabVariant.h"
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     struct NLS_RENDER_API ShaderLabReloadValidationResult
     {

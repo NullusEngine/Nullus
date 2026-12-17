@@ -24,6 +24,7 @@
 #include <iterator>
 #include <cstring>
 using namespace NLS;
+using namespace NLS::Editor;
 
 namespace
 {
@@ -53,7 +54,7 @@ namespace
 
     void HashPickableSource(
         uint64_t& seed,
-        const Engine::Rendering::ScenePickablePrimitiveDrawSource& source)
+        const Engine::ScenePickablePrimitiveDrawSource& source)
     {
         HashCombine(seed, source.ownerInstanceId);
         HashPointer(seed, source.mesh);
@@ -82,55 +83,28 @@ namespace
         return (static_cast<uint64_t>(y) << 32u) | static_cast<uint64_t>(x);
     }
 
-    uint32_t DecodePixelPickId(const uint8_t (&pixel)[3])
-    {
-        return (pixel[2] << 16u) | (pixel[1] << 8u) | pixel[0];
-    }
-
-    template<typename Lifecycle>
-    class ScopedPickingPixelReadback
-    {
-    public:
-        explicit ScopedPickingPixelReadback(Lifecycle& lifecycle)
-            : m_lifecycle(&lifecycle)
-        {
-        }
-
-        ~ScopedPickingPixelReadback()
-        {
-            if (m_lifecycle != nullptr)
-                m_lifecycle->EndPixelReadback();
-        }
-
-        ScopedPickingPixelReadback(const ScopedPickingPixelReadback&) = delete;
-        ScopedPickingPixelReadback& operator=(const ScopedPickingPixelReadback&) = delete;
-
-    private:
-        Lifecycle* m_lifecycle = nullptr;
-    };
-
     bool HasCompletedPickingReadback(
-        const NLS::Render::Context::Driver& driver,
-        const Editor::Rendering::PickingReadbackLifecycle<Engine::SceneSystem::Scene>::Frame& frame)
+        const NLS::Render::Driver& driver,
+        const PickingReadbackLifecycle<Engine::Scene>::Frame& frame)
     {
         if (frame.readbackTexture == nullptr)
             return false;
         if (frame.readbackGeneration != 0u)
         {
-            return NLS::Render::Context::DriverRendererAccess::HasCompletedReadbackTexture(
+            return NLS::Render::DriverRendererAccess::HasCompletedReadbackTexture(
                 driver,
                 frame.readbackTexture,
                 frame.readbackGeneration);
         }
 
-        return NLS::Render::Context::DriverRendererAccess::HasCompletedReadbackTexture(
+        return NLS::Render::DriverRendererAccess::HasCompletedReadbackTexture(
             driver,
             frame.readbackTexture);
     }
 }
 
-Editor::Rendering::PickingRenderPass::PickingRenderPass(NLS::Render::Core::CompositeRenderer& p_renderer) :
-	NLS::Render::Core::ARenderPass(p_renderer),
+PickingRenderPass::PickingRenderPass(NLS::Render::CompositeRenderer& p_renderer) :
+	NLS::Render::ARenderPass(p_renderer),
 	m_debugModelRenderer(p_renderer)
 {
 	/* Light Material */
@@ -141,105 +115,119 @@ Editor::Rendering::PickingRenderPass::PickingRenderPass(NLS::Render::Core::Compo
 	/* Picking Material */
 	m_gameObjectPickingMaterial.SetShader(EDITOR_CONTEXT(shaderManager)[":Shaders/Unlit.hlsl"]);
 	m_gameObjectPickingMaterial.Set("u_Diffuse", Maths::Vector4(1.f, 1.f, 1.f, 1.0f));
-	m_gameObjectPickingMaterial.Set<NLS::Render::Resources::Texture2D*>("u_DiffuseMap", Editor::Rendering::GetEditorDefaultWhiteTexture());
+	m_gameObjectPickingMaterial.Set<NLS::Render::Texture2D*>("u_DiffuseMap", GetEditorDefaultWhiteTexture());
 	m_gameObjectPickingMaterial.Set("u_TextureTiling", Maths::Vector2(1.0f, 1.0f));
 	m_gameObjectPickingMaterial.Set("u_TextureOffset", Maths::Vector2(0.0f, 0.0f));
 }
 
-Editor::Rendering::PickingRenderPass::PickingResult Editor::Rendering::PickingRenderPass::DecodePickingResult(
-    const PickingReadbackLifecycle<Engine::SceneSystem::Scene>::Frame& frame,
-	const uint8_t (&pixel)[3]) const
+Engine::GameObject* PickingRenderPass::DecodePickingPickId(
+    const PickingReadbackLifecycle<Engine::Scene>::Frame& frame, const uint32_t pickId) const
 {
-    return DecodePickingPickId(frame, DecodePixelPickId(pixel));
+    if (pickId == 0u || pickId > frame.pickRegistry.size())
+        return nullptr;
+
+    const auto instance = frame.pickRegistry[pickId - 1u];
+    auto* object = instance != NLS::InstanceID_None ? NLS::Object::IDToPointer<Engine::GameObject>(instance) : nullptr;
+    return object && object->IsAlive() ? object : nullptr;
 }
 
-Editor::Rendering::PickingRenderPass::PickingResult Editor::Rendering::PickingRenderPass::DecodePickingPickId(
-    const PickingReadbackLifecycle<Engine::SceneSystem::Scene>::Frame& frame,
-    const uint32_t pickID) const
+void PickingRenderPass::ResetPixelReadback()
 {
-    if (pickID == 0u || pickID > frame.pickRegistry.size())
-        return std::nullopt;
-
-	const auto instanceId = frame.pickRegistry[pickID - 1u];
-	auto* gameObjectUnderMouse = instanceId != NLS::InstanceID_None
-		? NLS::Object::IDToPointer<Engine::GameObject>(instanceId)
-		: nullptr;
-	if (gameObjectUnderMouse && gameObjectUnderMouse->IsAlive())
-	{
-        return gameObjectUnderMouse;
-	}
-
-	return std::nullopt;
+    m_pendingPixelReadback.reset();
+    m_readbackLifecycle.EndPixelReadback();
 }
 
-Editor::Rendering::PickingRenderPass::PickingResult Editor::Rendering::PickingRenderPass::PickAtRenderCoordinate(
-	uint32_t p_x,
-	uint32_t p_y)
+std::optional<PickingRenderPass::PickingSample> PickingRenderPass::TryPickAtRenderCoordinate(
+    PickingPoint position, HitProxyPickingRequestKind kind)
 {
-    NLS_PROFILE_NAMED_SCOPE("PickingRenderPass::PickAtRenderCoordinate");
+    NLS_PROFILE_NAMED_SCOPE("PickingRenderPass::TryPickAtRenderCoordinate");
     PromotePendingFrameIfReadbackAvailable();
-    const auto* readableFrame = m_readbackLifecycle.GetReadableFrame();
-	if (!SupportsPickingReadback() || readableFrame == nullptr)
-		return std::nullopt;
-    if (!HasCompletedPickingReadback(m_renderer.GetDriver(), *readableFrame))
-    {
+    const auto* frame = m_readbackLifecycle.GetReadableFrame();
+    auto& driver = m_renderer.GetDriver();
+    if (!SupportsPickingReadback() || !frame || !HasCompletedPickingReadback(driver, *frame))
         return std::nullopt;
+
+    if (m_pendingPixelReadback)
+    {
+        const auto& pending = *m_pendingPixelReadback;
+        const auto center = pending.region.points.front();
+        const bool changedClick = kind == HitProxyPickingRequestKind::Click && (center.x != position.x || center.y != position.y);
+        if (pending.serial != frame->serial || pending.kind != kind || changedClick)
+            ResetPixelReadback();
     }
 
-	const uint64_t maxX = static_cast<uint64_t>(p_x) + 1u;
-	const uint64_t maxY = static_cast<uint64_t>(p_y) + 1u;
-	if (maxX > static_cast<uint64_t>(readableFrame->width) ||
-		maxY > static_cast<uint64_t>(readableFrame->height))
-	{
-		return std::nullopt;
-	}
+    const auto region = PickingRegion::Around(position, {frame->width, frame->height}, kind);
+    if (region.count == 0u || frame->pickRegistry.empty())
+        return PickingSample{position};
 
-    const uint64_t coordinateKey = PackPickingCoordinate(p_x, p_y);
-    PickingResult cachedResult;
-    if (TryReuseCachedPickingPixel(*readableFrame, coordinateKey, cachedResult))
+    if (m_pendingPixelReadback)
     {
-        NLS_PROFILE_NAMED_SCOPE("PickingRenderPass::PickAtRenderCoordinate::CachedPixel");
-        return cachedResult;
+        NLS_PROFILE_NAMED_SCOPE("EditorPicking::PollPixels");
+        const auto& pending = *m_pendingPixelReadback;
+        Render::RHIReadbackResult result;
+        {
+            std::lock_guard lock(pending.state->mutex);
+            if (!pending.state->beginAttempted)
+                return std::nullopt;
+            result = {pending.state->resultCode, pending.state->resultMessage, pending.state->completion};
+        }
+        result = Render::DriverRendererAccess::PollReadbackCompletion(driver, result);
+        if (result.completion)
+            return std::nullopt;
+        if (result.Succeeded())
+        {
+            PickingSample sample{pending.region.points.front()};
+            for (uint32_t i = 0; i < pending.region.count; ++i)
+            {
+                const auto point = pending.region.points[i];
+                const auto id = pending.region.Decode(*pending.pixels, point);
+                StoreCachedPickingPixel(*frame, PackPickingCoordinate(point.x, point.y), id);
+                if (!sample.object)
+                    sample.object = DecodePickingPickId(*frame, id);
+            }
+            ResetPixelReadback();
+            return sample;
+        }
+        ResetPixelReadback();
+        if (result.code == Render::RHIReadbackStatusCode::DeviceLost)
+            return std::nullopt;
+    }
+
+    for (uint32_t i = 0; i < region.count; ++i)
+    {
+        const auto point = region.points[i];
+        Engine::GameObject* object = nullptr;
+        if (!TryReuseCachedPickingPixel(*frame, PackPickingCoordinate(point.x, point.y), object))
+            break;
+        if (object || i + 1u == region.count)
+            return PickingSample{position, object};
     }
 
     if (!m_readbackLifecycle.TryBeginPixelReadback())
         return std::nullopt;
-    ScopedPickingPixelReadback pixelReadback(m_readbackLifecycle);
-
-	uint8_t pixel[3]{};
-    NLS::Render::RHI::RHIReadbackResult readbackResult;
-    {
-        NLS_PROFILE_NAMED_SCOPE("PickingRenderPass::PickAtRenderCoordinate::ReadPixelsChecked");
-	    readbackResult = NLS::Render::Context::DriverRendererAccess::ReadPixelsChecked(
-            m_renderer.GetDriver(),
-            readableFrame->readbackTexture,
-		    p_x,
-		    p_y,
-		    1u,
-		    1u,
-		    NLS::Render::Settings::EPixelDataFormat::RGB,
-		    NLS::Render::Settings::EPixelDataType::UNSIGNED_BYTE,
-		    pixel);
-    }
-	if (!readbackResult.Succeeded())
-	{
-        if (readbackResult.message.find("previous async readback has not been completed") == std::string::npos)
-        {
-		    NLS_LOG_WARNING("PickingRenderPass::PickAtRenderCoordinate readback failed: " + readbackResult.message);
-        }
-		return std::nullopt;
-	}
-
-    StoreCachedPickingPixel(*readableFrame, coordinateKey, DecodePixelPickId(pixel));
-	return DecodePickingResult(*readableFrame, pixel);
+    NLS_PROFILE_NAMED_SCOPE("EditorPicking::QueuePixels");
+    auto pixels = std::make_shared<PickingRegion::Pixels>();
+    Render::PostSubmitTextureReadbackRequest request;
+    request.texture = frame->readbackTexture;
+    request.x = region.left;
+    request.y = region.top;
+    request.width = region.width;
+    request.height = region.height;
+    request.format = Render::EPixelDataFormat::RGB;
+    request.destination = pixels->data();
+    request.destinationKeepAlive = pixels;
+    request.state = std::make_shared<Render::PostSubmitTextureReadbackState>();
+    m_pendingPixelReadback = PendingPixelReadback{frame->serial, kind, region, std::move(pixels), request.state};
+    m_renderer.SetNextFramePostSubmitTextureReadback(std::move(request));
+    return std::nullopt;
 }
 
-bool Editor::Rendering::PickingRenderPass::SupportsPickingReadback() const
+bool PickingRenderPass::SupportsPickingReadback() const
 {
 	return m_renderer.SupportsEditorPickingReadback();
 }
 
-bool Editor::Rendering::PickingRenderPass::HasReadablePickingFrame() const
+bool PickingRenderPass::HasReadablePickingFrame() const
 {
     PromotePendingFrameIfReadbackAvailable();
     const auto* readableFrame = m_readbackLifecycle.GetReadableFrame();
@@ -247,7 +235,7 @@ bool Editor::Rendering::PickingRenderPass::HasReadablePickingFrame() const
         HasCompletedPickingReadback(m_renderer.GetDriver(), *readableFrame);
 }
 
-uint64_t Editor::Rendering::PickingRenderPass::GetReadablePickingFrameSerial() const
+uint64_t PickingRenderPass::GetReadablePickingFrameSerial() const
 {
     PromotePendingFrameIfReadbackAvailable();
     const auto* readableFrame = m_readbackLifecycle.GetReadableFrame();
@@ -257,7 +245,7 @@ uint64_t Editor::Rendering::PickingRenderPass::GetReadablePickingFrameSerial() c
         : 0u;
 }
 
-uint64_t Editor::Rendering::PickingRenderPass::GetSubmittedPickingFrameSerial() const
+uint64_t PickingRenderPass::GetSubmittedPickingFrameSerial() const
 {
     if (const auto* pending = m_readbackLifecycle.GetPendingFrame(); pending != nullptr)
         return pending->serial;
@@ -266,8 +254,8 @@ uint64_t Editor::Rendering::PickingRenderPass::GetSubmittedPickingFrameSerial() 
     return 0u;
 }
 
-std::optional<NLS::Editor::Panels::HitProxyPickingSignature>
-Editor::Rendering::PickingRenderPass::GetReadablePickingFrameSignature() const
+std::optional<NLS::Editor::HitProxyPickingSignature>
+PickingRenderPass::GetReadablePickingFrameSignature() const
 {
     PromotePendingFrameIfReadbackAvailable();
     const auto* readableFrame = m_readbackLifecycle.GetReadableFrame();
@@ -280,8 +268,8 @@ Editor::Rendering::PickingRenderPass::GetReadablePickingFrameSignature() const
     return readableFrame->signature;
 }
 
-std::optional<NLS::Editor::Panels::HitProxyPickingSignature>
-Editor::Rendering::PickingRenderPass::GetSubmittedPickingFrameSignature() const
+std::optional<NLS::Editor::HitProxyPickingSignature>
+PickingRenderPass::GetSubmittedPickingFrameSignature() const
 {
     if (const auto* pendingFrame = m_readbackLifecycle.GetPendingFrame(); pendingFrame != nullptr)
         return pendingFrame->signature;
@@ -290,16 +278,16 @@ Editor::Rendering::PickingRenderPass::GetSubmittedPickingFrameSignature() const
     return std::nullopt;
 }
 
-bool Editor::Rendering::PickingRenderPass::CanResolvePickingRequest(
-    const NLS::Editor::Panels::HitProxyPickingRequestKind requestKind,
+bool PickingRenderPass::CanResolvePickingRequest(
+    const NLS::Editor::HitProxyPickingRequestKind requestKind,
     const uint64_t minimumReadablePickingFrameSerial,
-    const NLS::Editor::Panels::HitProxyPickingSignature& requestSignature) const
+    const NLS::Editor::HitProxyPickingSignature& requestSignature) const
 {
     PromotePendingFrameIfReadbackAvailable();
     const auto* readableFrame = m_readbackLifecycle.GetReadableFrame();
     return readableFrame != nullptr &&
         HasCompletedPickingReadback(m_renderer.GetDriver(), *readableFrame) &&
-        NLS::Editor::Panels::ShouldResolveHitProxyPickingRequest(
+        NLS::Editor::ShouldResolveHitProxyPickingRequest(
             requestKind,
             true,
             readableFrame->serial,
@@ -308,26 +296,26 @@ bool Editor::Rendering::PickingRenderPass::CanResolvePickingRequest(
             readableFrame->signature);
 }
 
-const std::optional<NLS::Render::Context::RenderPassCommandInput>& Editor::Rendering::PickingRenderPass::GetPreparedThreadedPassInput() const
+const std::optional<NLS::Render::RenderPassCommandInput>& PickingRenderPass::GetPreparedThreadedPassInput() const
 {
     return m_preparedThreadedPassInput;
 }
 
-std::optional<NLS::Render::Context::RenderPassCommandInput> Editor::Rendering::PickingRenderPass::ConsumePreparedThreadedPassInput()
+std::optional<NLS::Render::RenderPassCommandInput> PickingRenderPass::ConsumePreparedThreadedPassInput()
 {
     auto passInput = std::move(m_preparedThreadedPassInput);
     m_preparedThreadedPassInput.reset();
     return passInput;
 }
 
-void Editor::Rendering::PickingRenderPass::OnBeginFrame(const NLS::Render::Data::FrameDescriptor&)
+void PickingRenderPass::OnBeginFrame(const NLS::Render::FrameDescriptor&)
 {
     PromotePendingFrameIfReadbackAvailable();
     m_preparedThreadedPassInput.reset();
     m_queuedPickingFrameSerial = 0u;
 
     const auto device =
-        NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_renderer.GetDriver());
+        NLS::Render::DriverRendererAccess::GetExplicitDevice(m_renderer.GetDriver());
     const uint64_t deviceIdentity = device != nullptr ? device->GetCacheIdentity() : 0u;
     if (!m_capturedPickingDrawCommands.drawCommands.empty() &&
         m_capturedPickingDrawCommands.guards.deviceIdentity != deviceIdentity)
@@ -337,7 +325,7 @@ void Editor::Rendering::PickingRenderPass::OnBeginFrame(const NLS::Render::Data:
     }
 }
 
-void Editor::Rendering::PickingRenderPass::PromotePendingFrameIfReadbackAvailable() const
+void PickingRenderPass::PromotePendingFrameIfReadbackAvailable() const
 {
     const auto* pendingFrame = m_readbackLifecycle.GetPendingFrame();
     m_readbackLifecycle.PromotePendingFrameIfReadbackAvailable(
@@ -345,25 +333,27 @@ void Editor::Rendering::PickingRenderPass::PromotePendingFrameIfReadbackAvailabl
         HasCompletedPickingReadback(m_renderer.GetDriver(), *pendingFrame));
 }
 
-void Editor::Rendering::PickingRenderPass::ResetPickingFrameState()
+void PickingRenderPass::ResetPickingFrameState()
 {
+    ResetPixelReadback();
     m_readbackLifecycle.ResetSubmittedFrame();
 }
 
-void Editor::Rendering::PickingRenderPass::DiscardUnpublishedPickingFrame()
+void PickingRenderPass::DiscardUnpublishedPickingFrame()
 {
+    ResetPixelReadback();
     if (m_queuedPickingFrameSerial != 0u)
         (void)m_readbackLifecycle.CancelPendingFrame(m_queuedPickingFrameSerial);
     m_queuedPickingFrameSerial = 0u;
     m_preparedThreadedPassInput.reset();
 }
 
-Editor::Rendering::PickingReadbackLifecycle<Engine::SceneSystem::Scene>::Frame
-Editor::Rendering::PickingRenderPass::BuildSubmittedReadbackFrame(
-    Engine::SceneSystem::Scene& scene,
+PickingReadbackLifecycle<Engine::Scene>::Frame
+PickingRenderPass::BuildSubmittedReadbackFrame(
+    Engine::Scene& scene,
     const uint64_t serial,
     const uint64_t readbackGeneration,
-    const NLS::Editor::Panels::HitProxyPickingSignature& signature) const
+    const NLS::Editor::HitProxyPickingSignature& signature) const
 {
     const auto& frameDescriptor = m_renderer.GetFrameDescriptor();
     return {
@@ -378,12 +368,12 @@ Editor::Rendering::PickingRenderPass::BuildSubmittedReadbackFrame(
     };
 }
 
-NLS::Editor::Panels::HitProxyPickingSignature
-Editor::Rendering::PickingRenderPass::BuildCurrentPickingSignature(
-    Engine::SceneSystem::Scene& scene) const
+NLS::Editor::HitProxyPickingSignature
+PickingRenderPass::BuildCurrentPickingSignature(
+    Engine::Scene& scene) const
 {
     const auto& frameDescriptor = m_renderer.GetFrameDescriptor();
-    NLS::Editor::Panels::HitProxyPickingSignature signature;
+    NLS::Editor::HitProxyPickingSignature signature;
     signature.renderWidth = frameDescriptor.renderWidth;
     signature.renderHeight = frameDescriptor.renderHeight;
     signature.viewId = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&m_renderer));
@@ -399,7 +389,7 @@ Editor::Rendering::PickingRenderPass::BuildCurrentPickingSignature(
 
     uint64_t sceneRevision = 0x51CE0001u;
     HashPointer(sceneRevision, &scene);
-    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::EditorActions>())
+    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorActions>())
     {
         const auto token = EDITOR_EXEC(CaptureSceneMutationToken());
         HashCombine(sceneRevision, token.mainSceneGeneration);
@@ -408,7 +398,7 @@ Editor::Rendering::PickingRenderPass::BuildCurrentPickingSignature(
     signature.pickableSceneRevision = sceneRevision;
 
     uint64_t drawSourceHash = 0xD2A7500Du;
-    if (const auto* sceneRenderer = dynamic_cast<Engine::Rendering::BaseSceneRenderer*>(&m_renderer);
+    if (const auto* sceneRenderer = dynamic_cast<Engine::BaseSceneRenderer*>(&m_renderer);
         sceneRenderer != nullptr && sceneRenderer->HasLastVisiblePickablePrimitiveDrawSources())
     {
         const auto sources = sceneRenderer->GetLastVisiblePickablePrimitiveDrawSources();
@@ -427,7 +417,7 @@ Editor::Rendering::PickingRenderPass::BuildCurrentPickingSignature(
 
             auto& actor = *modelRenderer->gameobject();
             HashPickableActor(drawSourceHash, actor);
-            if (auto* meshFilter = actor.GetComponent<Engine::Components::MeshFilter>())
+            if (auto* meshFilter = actor.GetComponent<Engine::MeshFilter>())
             {
                 auto* mesh = meshFilter->ResolveMesh();
                 HashPointer(drawSourceHash, mesh);
@@ -445,7 +435,7 @@ Editor::Rendering::PickingRenderPass::BuildCurrentPickingSignature(
         HashCombine(drawSourceHash,component->GetRenderRevision());
         HashCombine(drawSourceHash,component->IsActiveAndEnabled());
     }
-    HashCombine(drawSourceHash,std::hash<std::string>{}(Engine::Assets::CaptureSpriteSortingLayers()->Serialize()));
+    HashCombine(drawSourceHash,std::hash<std::string>{}(Engine::CaptureSpriteSortingLayers()->Serialize()));
     HashCombine(drawSourceHash, static_cast<uint64_t>(fastAccess.cameras.size()));
     for (auto* cameraComponent : fastAccess.cameras)
     {
@@ -469,31 +459,32 @@ Editor::Rendering::PickingRenderPass::BuildCurrentPickingSignature(
     HashFloat(drawSourceHash, helpers.lightBillboardScale);
     HashCombine(drawSourceHash, helpers.icons3D);
     HashCombine(drawSourceHash, helpers.fadeGizmos);
-    if (m_renderer.HasDescriptor<Engine::Rendering::BaseSceneRenderer::SceneDescriptor>())
-        for (const auto id : m_renderer.GetDescriptor<Engine::Rendering::BaseSceneRenderer::SceneDescriptor>().viewOptions.hiddenObjectIds)
+    HashFloat(drawSourceHash, helpers.gizmoFadeSize);
+    if (m_renderer.HasDescriptor<Engine::BaseSceneRenderer::SceneDescriptor>())
+        for (const auto id : m_renderer.GetDescriptor<Engine::BaseSceneRenderer::SceneDescriptor>().viewOptions.hiddenObjectIds)
             HashCombine(drawSourceHash, static_cast<uint64_t>(id));
     signature.pickableDrawSourceHash = drawSourceHash;
     return signature;
 }
 
-bool Editor::Rendering::PickingRenderPass::CanReuseReadablePickingFrameForSignature(
-    const NLS::Editor::Panels::HitProxyPickingSignature& signature) const
+bool PickingRenderPass::CanReuseReadablePickingFrameForSignature(
+    const NLS::Editor::HitProxyPickingSignature& signature) const
 {
     PromotePendingFrameIfReadbackAvailable();
-    if(const auto* sceneRenderer=dynamic_cast<Engine::Rendering::BaseSceneRenderer*>(&m_renderer);
+    if(const auto* sceneRenderer=dynamic_cast<Engine::BaseSceneRenderer*>(&m_renderer);
         sceneRenderer && sceneRenderer->HasLastVisiblePickablePrimitiveDrawSources())
         for(const auto& source:*sceneRenderer->GetLastVisiblePickablePrimitiveDrawSources())
             if(source.material && source.material->GetShader() && source.material->GetShader()->GetMaterialInterface()->usesWorldPositionOffset)return false;
     const auto* readableFrame = m_readbackLifecycle.GetReadableFrame();
     return readableFrame != nullptr &&
         HasCompletedPickingReadback(m_renderer.GetDriver(), *readableFrame) &&
-        NLS::Editor::Panels::ShouldReuseHitProxyPickingFrame(
+        NLS::Editor::ShouldReuseHitProxyPickingFrame(
             true,
             signature,
             readableFrame->signature);
 }
 
-void Editor::Rendering::PickingRenderPass::Draw(NLS::Render::Data::PipelineState p_pso)
+void PickingRenderPass::Draw(NLS::Render::PipelineState p_pso)
 {
     NLS_PROFILE_NAMED_SCOPE("PickingRenderPass::Draw");
 	if (!SupportsPickingReadback())
@@ -509,20 +500,20 @@ void Editor::Rendering::PickingRenderPass::Draw(NLS::Render::Data::PipelineState
         return;
     }
 
-    if (!m_renderer.HasDescriptor<Engine::Rendering::BaseSceneRenderer::SceneDescriptor>() ||
+    if (!m_renderer.HasDescriptor<Engine::BaseSceneRenderer::SceneDescriptor>() ||
         !m_renderer.HasDescriptor<DebugSceneRenderer::DebugSceneDescriptor>())
     {
         ResetPickingFrameState();
         return;
     }
 
-	auto& sceneDescriptor = m_renderer.GetDescriptor<Engine::Rendering::BaseSceneRenderer::SceneDescriptor>();
+	auto& sceneDescriptor = m_renderer.GetDescriptor<Engine::BaseSceneRenderer::SceneDescriptor>();
     auto& debugSceneDescriptor = m_renderer.GetDescriptor<DebugSceneRenderer::DebugSceneDescriptor>();
     if (!debugSceneDescriptor.requestPickingFrame)
         return;
 
     uint64_t visiblePickableDrawCount = 0u;
-    const auto* sceneRenderer = dynamic_cast<Engine::Rendering::BaseSceneRenderer*>(&m_renderer);
+    const auto* sceneRenderer = dynamic_cast<Engine::BaseSceneRenderer*>(&m_renderer);
     if (sceneRenderer != nullptr && sceneRenderer->HasLastVisiblePickablePrimitiveDrawSources())
     {
         const auto sources = sceneRenderer->GetLastVisiblePickablePrimitiveDrawSources();
@@ -533,7 +524,7 @@ void Editor::Rendering::PickingRenderPass::Draw(NLS::Render::Data::PipelineState
     const auto recordPickingDiagnostics =
         [&](const uint64_t rebuiltFrames, const uint64_t reusedFrames, const uint64_t hoverBudgetSkips)
         {
-            NLS::Render::Data::PickingDiagnostics diagnostics;
+            NLS::Render::PickingDiagnostics diagnostics;
             diagnostics.rebuiltFrames = rebuiltFrames;
             diagnostics.reusedFrames = reusedFrames;
             diagnostics.hoverBudgetSkips = hoverBudgetSkips;
@@ -547,7 +538,7 @@ void Editor::Rendering::PickingRenderPass::Draw(NLS::Render::Data::PipelineState
 
     if (sceneRenderer != nullptr &&
         sceneRenderer->HasLastVisiblePickablePrimitiveDrawSources() &&
-        Editor::Panels::ShouldSkipSceneHoverPickingForVisibleDrawBudget(
+        ShouldSkipSceneHoverPickingForVisibleDrawBudget(
             debugSceneDescriptor.requestPickingFrameForClick,
             visiblePickableDrawCount,
             debugSceneDescriptor.hoverPickingVisibleDrawBudget))
@@ -562,7 +553,7 @@ void Editor::Rendering::PickingRenderPass::Draw(NLS::Render::Data::PipelineState
     // Keep an in-flight hover readback until it can be consumed, even under CPU/GPU latency.
     if (const auto* pending = m_readbackLifecycle.GetPendingFrame();
         !debugSceneDescriptor.requestPickingFrameForClick && pending != nullptr &&
-        Editor::Panels::HitProxyPickingSignaturesMatch(pending->signature, pickingSignature))
+        HitProxyPickingSignaturesMatch(pending->signature, pickingSignature))
     {
         NLS_PROFILE_NAMED_SCOPE("EditorPicking::ReusePending");
         return;
@@ -582,10 +573,10 @@ void Editor::Rendering::PickingRenderPass::Draw(NLS::Render::Data::PipelineState
     m_submittedPickIds.clear();
 	m_gameObjectPickingFramebuffer.Resize(frameDescriptor.renderWidth, frameDescriptor.renderHeight);
     const auto readbackTexture = m_gameObjectPickingFramebuffer.GetExplicitTextureHandle();
-    NLS::Render::Context::DriverRendererAccess::InvalidateCompletedReadbackTexture(
+    NLS::Render::DriverRendererAccess::InvalidateCompletedReadbackTexture(
         m_renderer.GetDriver(),
         readbackTexture);
-    if (NLS::Render::Context::DriverRendererAccess::IsThreadedRenderingEnabled(m_renderer.GetDriver()))
+    if (NLS::Render::DriverRendererAccess::IsThreadedRenderingEnabled(m_renderer.GetDriver()))
     {
         m_preparedThreadedPassInput = BuildThreadedPassInput(p_pso, 0u, pickingSignature);
         if (!m_preparedThreadedPassInput.has_value())
@@ -594,7 +585,7 @@ void Editor::Rendering::PickingRenderPass::Draw(NLS::Render::Data::PipelineState
             return;
         }
         const uint64_t readbackGeneration =
-            NLS::Render::Context::DriverRendererAccess::BeginReadbackTextureSubmission(
+            NLS::Render::DriverRendererAccess::BeginReadbackTextureSubmission(
                 m_renderer.GetDriver(),
                 readbackTexture);
         m_preparedThreadedPassInput->readbackTextureGeneration = readbackGeneration;
@@ -611,14 +602,14 @@ void Editor::Rendering::PickingRenderPass::Draw(NLS::Render::Data::PipelineState
         ResetPickingFrameState();
         return;
     }
-    else if (NLS::Render::Context::DriverRendererAccess::HasExplicitRHI(m_renderer.GetDriver()))
+    else if (NLS::Render::DriverRendererAccess::HasExplicitRHI(m_renderer.GetDriver()))
     {
         const uint64_t readbackGeneration =
-            NLS::Render::Context::DriverRendererAccess::BeginReadbackTextureSubmission(
+            NLS::Render::DriverRendererAccess::BeginReadbackTextureSubmission(
                 m_renderer.GetDriver(),
                 readbackTexture);
         if (readbackGeneration == 0u ||
-            !NLS::Render::Context::DriverRendererAccess::SetActiveReadbackTexture(
+            !NLS::Render::DriverRendererAccess::SetActiveReadbackTexture(
                 m_renderer.GetDriver(),
                 readbackTexture,
                 readbackGeneration))
@@ -642,15 +633,15 @@ void Editor::Rendering::PickingRenderPass::Draw(NLS::Render::Data::PipelineState
     }
 }
 
-bool Editor::Rendering::PickingRenderPass::RenderPickingScene(NLS::Render::Data::PipelineState p_pso)
+bool PickingRenderPass::RenderPickingScene(NLS::Render::PipelineState p_pso)
 {
     NLS_PROFILE_NAMED_SCOPE("PickingRenderPass::RenderPickingScene");
-    p_pso.rasterizationMode = NLS::Render::Settings::ERasterizationMode::FILL;
+    p_pso.rasterizationMode = NLS::Render::ERasterizationMode::FILL;
 	// TODO: Make sure we only render when the view is hovered and not being resized.
 	if (!SupportsPickingReadback())
 		return false;
 
-	using namespace Engine::Rendering;
+	using namespace NLS::Engine;
 
 	NLS_ASSERT(m_renderer.HasDescriptor<BaseSceneRenderer::SceneDescriptor>(), "Cannot find SceneDescriptor attached to this renderer");
 	NLS_ASSERT(m_renderer.HasDescriptor<DebugSceneRenderer::DebugSceneDescriptor>(), "Cannot find DebugSceneDescriptor attached to this renderer");
@@ -670,7 +661,7 @@ bool Editor::Rendering::PickingRenderPass::RenderPickingScene(NLS::Render::Data:
 	if (!startedPickingPass)
 		return false;
 
-    if (const auto* sceneRenderer = dynamic_cast<Engine::Rendering::BaseSceneRenderer*>(&m_renderer);
+    if (const auto* sceneRenderer = dynamic_cast<Engine::BaseSceneRenderer*>(&m_renderer);
         sceneRenderer != nullptr && sceneRenderer->HasLastVisiblePickablePrimitiveDrawSources())
     {
         DrawPickableModelSources(*sceneRenderer->GetLastVisiblePickablePrimitiveDrawSources());
@@ -682,17 +673,17 @@ bool Editor::Rendering::PickingRenderPass::RenderPickingScene(NLS::Render::Data:
 	DrawPickableCameras(p_pso, scene);
 	DrawPickableLights(p_pso, scene);
 
-    NLS::Render::Context::RenderPassCommandInput spriteInput;
+    NLS::Render::RenderPassCommandInput spriteInput;
     spriteInput.renderWidth=frameDescriptor.renderWidth;spriteInput.renderHeight=frameDescriptor.renderHeight;
     spriteInput.colorAttachmentViews={m_gameObjectPickingFramebuffer.GetOrCreateExplicitColorView("EditorPickingColorView")};
     spriteInput.depthStencilAttachmentView=m_gameObjectPickingFramebuffer.GetOrCreateExplicitDepthStencilView("EditorPickingDepthView");
     AppendPickableSprites(scene,spriteInput);
-    if(auto commands=NLS::Render::Context::DriverRendererAccess::GetActiveExplicitCommandBuffer(m_renderer.GetDriver()))
+    if(auto commands=NLS::Render::DriverRendererAccess::GetActiveExplicitCommandBuffer(m_renderer.GetDriver()))
         for(const auto& draw:spriteInput.recordedDrawCommands)
         {
             commands->BindGraphicsPipeline(draw.pipeline);
-            commands->BindBindingSet(NLS::Render::RHI::BindingPointMap::kPassDescriptorSet,draw.passBindingSet);
-            commands->BindBindingSet(NLS::Render::RHI::BindingPointMap::kMaterialDescriptorSet,draw.materialBindingSet);
+            commands->BindBindingSet(NLS::Render::BindingPointMap::kPassDescriptorSet,draw.passBindingSet);
+            commands->BindBindingSet(NLS::Render::BindingPointMap::kMaterialDescriptorSet,draw.materialBindingSet);
             commands->Draw(draw.vertexCount,draw.instanceCount,draw.vertexStart,0);
         }
 
@@ -700,14 +691,14 @@ bool Editor::Rendering::PickingRenderPass::RenderPickingScene(NLS::Render::Data:
 	return true;
 }
 
-std::optional<NLS::Render::Context::RenderPassCommandInput> Editor::Rendering::PickingRenderPass::BuildThreadedPassInput(
-    NLS::Render::Data::PipelineState p_pso,
+std::optional<NLS::Render::RenderPassCommandInput> PickingRenderPass::BuildThreadedPassInput(
+    NLS::Render::PipelineState p_pso,
     const uint64_t readbackGeneration,
-    const NLS::Editor::Panels::HitProxyPickingSignature& pickingSignature)
+    const NLS::Editor::HitProxyPickingSignature& pickingSignature)
 {
     NLS_PROFILE_NAMED_SCOPE("PickingRenderPass::BuildThreadedPassInput");
-    p_pso.rasterizationMode = NLS::Render::Settings::ERasterizationMode::FILL;
-    using namespace Engine::Rendering;
+    p_pso.rasterizationMode = NLS::Render::ERasterizationMode::FILL;
+    using namespace NLS::Engine;
 
     NLS_ASSERT(m_renderer.HasDescriptor<BaseSceneRenderer::SceneDescriptor>(), "Cannot find SceneDescriptor attached to this renderer");
     NLS_ASSERT(m_renderer.HasDescriptor<DebugSceneRenderer::DebugSceneDescriptor>(), "Cannot find DebugSceneDescriptor attached to this renderer");
@@ -716,11 +707,11 @@ std::optional<NLS::Render::Context::RenderPassCommandInput> Editor::Rendering::P
     auto& scene = sceneDescriptor.scene;
     const auto& frameDescriptor = m_renderer.GetFrameDescriptor();
 
-    NLS::Render::Context::RenderPassCommandInput passInput;
-    passInput.kind = NLS::Render::Context::RenderPassCommandKind::Helper;
+    NLS::Render::RenderPassCommandInput passInput;
+    passInput.kind = NLS::Render::RenderPassCommandKind::Helper;
     passInput.debugName = "EditorPickingPass";
-    passInput.queueType = NLS::Render::RHI::QueueType::Graphics;
-    passInput.queueDependencyPolicy = NLS::Render::Context::QueueDependencyPolicy::Previous;
+    passInput.queueType = NLS::Render::QueueType::Graphics;
+    passInput.queueDependencyPolicy = NLS::Render::QueueDependencyPolicy::Previous;
     passInput.requiresFrameData = true;
     passInput.requiresObjectData = true;
     passInput.targetsSwapchain = false;
@@ -739,11 +730,11 @@ std::optional<NLS::Render::Context::RenderPassCommandInput> Editor::Rendering::P
     passInput.depthStencilAttachmentView =
         m_gameObjectPickingFramebuffer.GetOrCreateExplicitDepthStencilView("EditorPickingDepthView");
 
-    const auto* sceneRenderer = dynamic_cast<Engine::Rendering::BaseSceneRenderer*>(&m_renderer);
+    const auto* sceneRenderer = dynamic_cast<Engine::BaseSceneRenderer*>(&m_renderer);
     const bool usesVisibleDrawSources =
         sceneRenderer != nullptr && sceneRenderer->HasLastVisiblePickablePrimitiveDrawSources();
     bool capturedDrawCommandsStale = true;
-    NLS::Render::Buffers::ScopedUniformBufferSnapshotBatch snapshotBatch;
+    NLS::Render::ScopedUniformBufferSnapshotBatch snapshotBatch;
 
     if (usesVisibleDrawSources)
     {
@@ -795,10 +786,10 @@ std::optional<NLS::Render::Context::RenderPassCommandInput> Editor::Rendering::P
     return passInput;
 }
 
-void Editor::Rendering::PickingRenderPass::AppendPickableSprites(Engine::SceneSystem::Scene& scene,
-    NLS::Render::Context::RenderPassCommandInput& input)
+void PickingRenderPass::AppendPickableSprites(Engine::Scene& scene,
+    NLS::Render::RenderPassCommandInput& input)
 {
-    using namespace Engine::Rendering;
+    using namespace NLS::Engine;
     std::vector<std::shared_ptr<const SpriteRenderProxy>> sprites;
     const auto& options=m_renderer.GetDescriptor<BaseSceneRenderer::SceneDescriptor>().viewOptions;
     for(auto* component:scene.GetFastAccessComponents().sprites)
@@ -811,13 +802,13 @@ void Editor::Rendering::PickingRenderPass::AppendPickableSprites(Engine::SceneSy
         sprites.push_back(std::move(picking));
     }
     if(sprites.empty())return;
-    NLS::Render::Context::RenderScenePackage package;
+    NLS::Render::RenderScenePackage package;
     package.renderWidth=input.renderWidth;package.renderHeight=input.renderHeight;
     package.externalSceneOutputColorView=input.colorAttachmentViews.front();package.externalSceneOutputDepthView=input.depthStencilAttachmentView;
     auto initialized=input;initialized.drawCount=1;initialized.usesColorAttachment=true;initialized.writesDepthStencilAttachment=true;
     package.passCommandInputs.push_back(std::move(initialized));
-    const auto frozen=NLS::Render::FrameGraph::FreezeFrameDescriptor(m_renderer.GetFrameDescriptor());std::string error;
-    if(!m_spritePickingRenderer.AppendPass(NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_renderer.GetDriver()),package,frozen,sprites,error))
+    const auto frozen=NLS::Render::FreezeFrameDescriptor(m_renderer.GetFrameDescriptor());std::string error;
+    if(!m_spritePickingRenderer.AppendPass(NLS::Render::DriverRendererAccess::GetExplicitDevice(m_renderer.GetDriver()),package,frozen,sprites,error))
     {NLS_LOG_ERROR("Sprite picking: "+error);return;}
     if(package.passCommandInputs.size()<2)return;
     auto& pass=package.passCommandInputs.back();
@@ -826,16 +817,16 @@ void Editor::Rendering::PickingRenderPass::AppendPickableSprites(Engine::SceneSy
     // The picking pass writes its depth buffer for mesh geometry, so retain that
     // attachment declaration and append only Sprite texture reads.
     for(const auto& access:pass.textureResourceAccesses)
-        if(access.mode==NLS::Render::Context::ResourceAccessMode::Read&&access.texture!=input.depthStencilAttachmentView->GetTexture())input.textureResourceAccesses.push_back(access);
+        if(access.mode==NLS::Render::ResourceAccessMode::Read&&access.texture!=input.depthStencilAttachmentView->GetTexture())input.textureResourceAccesses.push_back(access);
 }
 
-Editor::Rendering::PickingRenderPass::PickingCaptureGuards
-Editor::Rendering::PickingRenderPass::BuildPickingCaptureGuards(
-    const NLS::Render::Data::PipelineState p_pso) const
+PickingRenderPass::PickingCaptureGuards
+PickingRenderPass::BuildPickingCaptureGuards(
+    const NLS::Render::PipelineState p_pso) const
 {
     PickingCaptureGuards guards;
     const auto device =
-        NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_renderer.GetDriver());
+        NLS::Render::DriverRendererAccess::GetExplicitDevice(m_renderer.GetDriver());
     guards.deviceIdentity = device != nullptr ? device->GetCacheIdentity() : 0u;
     guards.pipelineStateBits = p_pso.bits.to_ullong();
 
@@ -858,16 +849,16 @@ Editor::Rendering::PickingRenderPass::BuildPickingCaptureGuards(
     return guards;
 }
 
-bool Editor::Rendering::PickingRenderPass::TryReuseCapturedPickingDrawCommands(
-    const NLS::Editor::Panels::HitProxyPickingSignature& pickingSignature,
-    const NLS::Render::Data::PipelineState p_pso,
+bool PickingRenderPass::TryReuseCapturedPickingDrawCommands(
+    const NLS::Editor::HitProxyPickingSignature& pickingSignature,
+    const NLS::Render::PipelineState p_pso,
     const bool usesVisibleDrawSources,
-    std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands)
+    std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands)
 {
     auto& cache = m_capturedPickingDrawCommands;
     if (cache.drawCommands.empty() ||
         cache.usesVisibleDrawSources != usesVisibleDrawSources ||
-        !NLS::Editor::Panels::HitProxyPickingDrawCommandSignaturesMatch(
+        !NLS::Editor::HitProxyPickingDrawCommandSignaturesMatch(
             cache.signature,
             pickingSignature) ||
         !(cache.guards == BuildPickingCaptureGuards(p_pso)))
@@ -878,7 +869,7 @@ bool Editor::Rendering::PickingRenderPass::TryReuseCapturedPickingDrawCommands(
     NLS_PROFILE_NAMED_SCOPE("EditorPicking::ReuseDrawCommands");
     // The picked geometry is baked into immutable binding-set snapshots. Only
     // frame constants are per-slot, so refresh that single binding once per hit.
-    std::shared_ptr<NLS::Render::RHI::RHIBindingSet> currentFrameBindingSet;
+    std::shared_ptr<NLS::Render::RHIBindingSet> currentFrameBindingSet;
     if (auto* provider = m_renderer.GetFrameObjectBindingProvider(); provider != nullptr)
     {
         if (!provider->CaptureFrameBindingSet(currentFrameBindingSet))
@@ -898,11 +889,11 @@ bool Editor::Rendering::PickingRenderPass::TryReuseCapturedPickingDrawCommands(
     return true;
 }
 
-void Editor::Rendering::PickingRenderPass::StoreCapturedPickingDrawCommands(
-    const NLS::Editor::Panels::HitProxyPickingSignature& pickingSignature,
-    const NLS::Render::Data::PipelineState p_pso,
+void PickingRenderPass::StoreCapturedPickingDrawCommands(
+    const NLS::Editor::HitProxyPickingSignature& pickingSignature,
+    const NLS::Render::PipelineState p_pso,
     const bool usesVisibleDrawSources,
-    const std::vector<NLS::Render::Context::RecordedDrawCommandInput>& drawCommands)
+    const std::vector<NLS::Render::RecordedDrawCommandInput>& drawCommands)
 {
     auto& cache = m_capturedPickingDrawCommands;
     cache = {};
@@ -931,14 +922,14 @@ void Editor::Rendering::PickingRenderPass::StoreCapturedPickingDrawCommands(
     cache.pickIds = m_submittedPickIds;
 }
 
-bool Editor::Rendering::PickingRenderPass::TryReuseCachedPickingPixel(
-    const PickingReadbackLifecycle<Engine::SceneSystem::Scene>::Frame& frame,
+bool PickingRenderPass::TryReuseCachedPickingPixel(
+    const PickingReadbackLifecycle<Engine::Scene>::Frame& frame,
     const uint64_t coordinateKey,
-    PickingResult& outResult)
+    Engine::GameObject*& outResult)
 {
     auto& cache = m_cachedPickingPixels;
     if (!cache.valid ||
-        !NLS::Editor::Panels::HitProxyPickingSignaturesMatch(cache.signature, frame.signature) ||
+        !NLS::Editor::HitProxyPickingSignaturesMatch(cache.signature, frame.signature) ||
         !(cache.guards == m_capturedPickingDrawCommands.guards) ||
         m_capturedPickingDrawCommands.drawCommands.empty())
     {
@@ -955,14 +946,14 @@ bool Editor::Rendering::PickingRenderPass::TryReuseCachedPickingPixel(
     return true;
 }
 
-void Editor::Rendering::PickingRenderPass::StoreCachedPickingPixel(
-    const PickingReadbackLifecycle<Engine::SceneSystem::Scene>::Frame& frame,
+void PickingRenderPass::StoreCachedPickingPixel(
+    const PickingReadbackLifecycle<Engine::Scene>::Frame& frame,
     const uint64_t coordinateKey,
     const uint32_t pickId)
 {
     auto& cache = m_cachedPickingPixels;
     if (!cache.valid ||
-        !NLS::Editor::Panels::HitProxyPickingSignaturesMatch(cache.signature, frame.signature) ||
+        !NLS::Editor::HitProxyPickingSignaturesMatch(cache.signature, frame.signature) ||
         !(cache.guards == m_capturedPickingDrawCommands.guards))
     {
         cache = {};
@@ -978,7 +969,7 @@ void Editor::Rendering::PickingRenderPass::StoreCachedPickingPixel(
     cache.pickIdsByCoordinate.insert_or_assign(coordinateKey, pickId);
 }
 
-void PreparePickingMaterial(uint32_t pickID, NLS::Render::Resources::Material& p_material)
+void PreparePickingMaterial(uint32_t pickID, NLS::Render::Material& p_material)
 {
 	auto bytes = reinterpret_cast<uint8_t*>(&pickID);
 	auto color = Maths::Vector4{ bytes[0] / 255.0f, bytes[1] / 255.0f, bytes[2] / 255.0f, 1.0f };
@@ -986,12 +977,12 @@ void PreparePickingMaterial(uint32_t pickID, NLS::Render::Resources::Material& p
 	p_material.Set("u_Diffuse", color);
 }
 
-uint32_t Editor::Rendering::PickingRenderPass::RegisterPickableGameObject(Engine::GameObject& actor)
+uint32_t PickingRenderPass::RegisterPickableGameObject(Engine::GameObject& actor)
 {
     return RegisterPickableInstance(actor.GetInstanceID());
 }
 
-uint32_t Editor::Rendering::PickingRenderPass::RegisterPickableInstance(
+uint32_t PickingRenderPass::RegisterPickableInstance(
     const NLS::InstanceID instanceId)
 {
     const auto found = m_submittedPickIds.find(instanceId);
@@ -1004,13 +995,13 @@ uint32_t Editor::Rendering::PickingRenderPass::RegisterPickableInstance(
     return pickId;
 }
 
-void Editor::Rendering::PickingRenderPass::CapturePickableModels(
-    NLS::Render::Data::PipelineState p_pso,
-    Engine::SceneSystem::Scene& p_scene,
-    std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands)
+void PickingRenderPass::CapturePickableModels(
+    NLS::Render::PipelineState p_pso,
+    Engine::Scene& p_scene,
+    std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands)
 {
     NLS_PROFILE_NAMED_SCOPE("PickingRenderPass::CapturePickableModels");
-    auto modelPickingPso = Editor::Rendering::CreateEditorUnculledPipelineState(p_pso);
+    auto modelPickingPso = CreateEditorUnculledPipelineState(p_pso);
 
     for (auto modelRenderer : p_scene.GetFastAccessComponents().modelRenderers)
     {
@@ -1018,7 +1009,7 @@ void Editor::Rendering::PickingRenderPass::CapturePickableModels(
         if (!actor.IsActive() || IsSceneObjectHidden(m_renderer, actor.GetInstanceID()))
             continue;
 
-        auto* meshFilter = actor.GetComponent<Engine::Components::MeshFilter>();
+        auto* meshFilter = actor.GetComponent<Engine::MeshFilter>();
         auto* mesh = meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr;
         if (mesh == nullptr)
             continue;
@@ -1034,7 +1025,7 @@ void Editor::Rendering::PickingRenderPass::CapturePickableModels(
                 stateMask = material->GenerateStateMask();
         }
 
-        NLS::Render::Entities::Drawable drawable;
+        NLS::Render::Drawable drawable;
         drawable.mesh = mesh;
         auto* sourceMaterial=materials && mesh->GetMaterialIndex()<materials->size()?materials->at(mesh->GetMaterialIndex()):nullptr;
         auto* shader=sourceMaterial?sourceMaterial->ResolveShaderForLightMode("Picking"):nullptr;
@@ -1042,20 +1033,20 @@ void Editor::Rendering::PickingRenderPass::CapturePickableModels(
         if(picking){picking->SetShader(shader);PreparePickingMaterial(RegisterPickableGameObject(actor),*picking);}
         drawable.material = picking?picking.get():&m_gameObjectPickingMaterial;
         drawable.stateMask = stateMask;
-        Engine::Rendering::EngineDrawableDescriptor descriptor;
+        Engine::EngineDrawableDescriptor descriptor;
         descriptor.modelMatrix = modelMatrix;
         descriptor.requiresImmutableObjectBinding = true;
         drawable.AddDescriptor(std::move(descriptor));
 
-        NLS::Render::Resources::MaterialPipelineStateOverrides unculledOverrides;
+        NLS::Render::MaterialPipelineStateOverrides unculledOverrides;
         unculledOverrides.culling = false;
         unculledOverrides.wireframe = false;
 
-        NLS::Render::Context::RecordedDrawCommandInput drawCommand;
+        NLS::Render::RecordedDrawCommandInput drawCommand;
         if (m_renderer.CaptureRecordedDrawCommand(
             drawable,
             unculledOverrides,
-            NLS::Render::Settings::EComparaisonAlgorithm::LESS,
+            NLS::Render::EComparaisonAlgorithm::LESS,
             picking?"Picking":"Forward",drawCommand))
         {
             outDrawCommands.push_back(std::move(drawCommand));
@@ -1063,9 +1054,9 @@ void Editor::Rendering::PickingRenderPass::CapturePickableModels(
     }
 }
 
-void Editor::Rendering::PickingRenderPass::CapturePickableModelSources(
-    const std::vector<Engine::Rendering::ScenePickablePrimitiveDrawSource>& sources,
-    std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands)
+void PickingRenderPass::CapturePickableModelSources(
+    const std::vector<Engine::ScenePickablePrimitiveDrawSource>& sources,
+    std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands)
 {
     NLS_PROFILE_NAMED_SCOPE("PickingRenderPass::CapturePickableModelSources");
 
@@ -1076,27 +1067,27 @@ void Editor::Rendering::PickingRenderPass::CapturePickableModelSources(
 
         PreparePickingMaterial(RegisterPickableInstance(source.ownerInstanceId), m_gameObjectPickingMaterial);
 
-        NLS::Render::Entities::Drawable drawable;
+        NLS::Render::Drawable drawable;
         drawable.mesh = source.mesh;
         auto* shader=source.material?source.material->ResolveShaderForLightMode("Picking"):nullptr;
         auto picking=shader?source.material->CreateDynamicCopy():nullptr;
         if(picking){picking->SetShader(shader);PreparePickingMaterial(RegisterPickableInstance(source.ownerInstanceId),*picking);}
         drawable.material = picking?picking.get():&m_gameObjectPickingMaterial;
         drawable.stateMask = source.stateMask;
-        Engine::Rendering::EngineDrawableDescriptor descriptor;
+        Engine::EngineDrawableDescriptor descriptor;
         descriptor.modelMatrix = source.worldMatrix;
         descriptor.requiresImmutableObjectBinding = true;
         drawable.AddDescriptor(std::move(descriptor));
 
-        NLS::Render::Resources::MaterialPipelineStateOverrides unculledOverrides;
+        NLS::Render::MaterialPipelineStateOverrides unculledOverrides;
         unculledOverrides.culling = false;
         unculledOverrides.wireframe = false;
 
-        NLS::Render::Context::RecordedDrawCommandInput drawCommand;
+        NLS::Render::RecordedDrawCommandInput drawCommand;
         if (m_renderer.CaptureRecordedDrawCommand(
             drawable,
             unculledOverrides,
-            NLS::Render::Settings::EComparaisonAlgorithm::LESS,
+            NLS::Render::EComparaisonAlgorithm::LESS,
             picking?"Picking":"Forward",drawCommand))
         {
             outDrawCommands.push_back(std::move(drawCommand));
@@ -1104,12 +1095,12 @@ void Editor::Rendering::PickingRenderPass::CapturePickableModelSources(
     }
 }
 
-void Editor::Rendering::PickingRenderPass::DrawPickableModels(
-	NLS::Render::Data::PipelineState p_pso,
-	Engine::SceneSystem::Scene& p_scene
+void PickingRenderPass::DrawPickableModels(
+	NLS::Render::PipelineState p_pso,
+	Engine::Scene& p_scene
 )
 {
-	auto modelPickingPso = Editor::Rendering::CreateEditorUnculledPipelineState(p_pso);
+	auto modelPickingPso = CreateEditorUnculledPipelineState(p_pso);
 
 	for (auto modelRenderer : p_scene.GetFastAccessComponents().modelRenderers)
 	{
@@ -1117,7 +1108,7 @@ void Editor::Rendering::PickingRenderPass::DrawPickableModels(
 
 		if (actor.IsActive() && !IsSceneObjectHidden(m_renderer, actor.GetInstanceID()))
 		{
-            auto* meshFilter = actor.GetComponent<Engine::Components::MeshFilter>();
+            auto* meshFilter = actor.GetComponent<Engine::MeshFilter>();
             if (auto* mesh = meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr)
 			{
                 const auto* materials = &modelRenderer->ResolveMaterials();
@@ -1134,16 +1125,16 @@ void Editor::Rendering::PickingRenderPass::DrawPickableModels(
 						    stateMask = material->GenerateStateMask();
 					}
 
-					NLS::Render::Entities::Drawable drawable;
+					NLS::Render::Drawable drawable;
 					drawable.mesh = mesh;
 					drawable.material = &m_gameObjectPickingMaterial;
 					drawable.stateMask = stateMask;
 
-					drawable.AddDescriptor<Engine::Rendering::EngineDrawableDescriptor>({
+					drawable.AddDescriptor<Engine::EngineDrawableDescriptor>({
 						modelMatrix
 					});
 
-					NLS::Render::Resources::MaterialPipelineStateOverrides unculledOverrides;
+					NLS::Render::MaterialPipelineStateOverrides unculledOverrides;
 					unculledOverrides.culling = false;
 					m_renderer.DrawEntity(drawable, unculledOverrides);
 			}
@@ -1151,8 +1142,8 @@ void Editor::Rendering::PickingRenderPass::DrawPickableModels(
 	}
 }
 
-void Editor::Rendering::PickingRenderPass::DrawPickableModelSources(
-    const std::vector<Engine::Rendering::ScenePickablePrimitiveDrawSource>& sources)
+void PickingRenderPass::DrawPickableModelSources(
+    const std::vector<Engine::ScenePickablePrimitiveDrawSource>& sources)
 {
     for (const auto& source : sources)
     {
@@ -1161,32 +1152,32 @@ void Editor::Rendering::PickingRenderPass::DrawPickableModelSources(
 
         PreparePickingMaterial(RegisterPickableInstance(source.ownerInstanceId), m_gameObjectPickingMaterial);
 
-        NLS::Render::Entities::Drawable drawable;
+        NLS::Render::Drawable drawable;
         drawable.mesh = source.mesh;
         auto* shader=source.material?source.material->ResolveShaderForLightMode("Picking"):nullptr;
         auto picking=shader?source.material->CreateDynamicCopy():nullptr;
         if(picking){picking->SetShader(shader);PreparePickingMaterial(RegisterPickableInstance(source.ownerInstanceId),*picking);}
         drawable.material = picking?picking.get():&m_gameObjectPickingMaterial;
         drawable.stateMask = source.stateMask;
-        drawable.AddDescriptor<Engine::Rendering::EngineDrawableDescriptor>({
+        drawable.AddDescriptor<Engine::EngineDrawableDescriptor>({
             source.worldMatrix
         });
 
-        NLS::Render::Resources::MaterialPipelineStateOverrides unculledOverrides;
+        NLS::Render::MaterialPipelineStateOverrides unculledOverrides;
         unculledOverrides.culling = false;
         unculledOverrides.wireframe = false;
-        m_renderer.DrawEntity(drawable, unculledOverrides,NLS::Render::Settings::EComparaisonAlgorithm::LESS,picking?"Picking":"Forward");
+        m_renderer.DrawEntity(drawable, unculledOverrides,NLS::Render::EComparaisonAlgorithm::LESS,picking?"Picking":"Forward");
     }
 }
 
-void Editor::Rendering::PickingRenderPass::DrawPickableCameras(
-	NLS::Render::Data::PipelineState p_pso,
-	Engine::SceneSystem::Scene& p_scene
+void PickingRenderPass::DrawPickableCameras(
+	NLS::Render::PipelineState p_pso,
+	Engine::Scene& p_scene
 )
 {
     const auto& helpers = GetSceneViewDebugDrawSettings(m_renderer);
     if (!helpers.debugDrawEnabled || !helpers.debugDrawCameraIcons) return;
-	auto cameraPickingPso = Editor::Rendering::CreateEditorOverlayPipelineState(p_pso);
+	auto cameraPickingPso = CreateEditorOverlayPipelineState(p_pso);
 
 	for (auto camera : p_scene.GetFastAccessComponents().cameras)
 	{
@@ -1200,9 +1191,7 @@ void Editor::Rendering::PickingRenderPass::DrawPickableCameras(
             auto rotation = Maths::Quaternion::ToMatrix4(actor.GetTransform()->GetWorldRotation());
 			auto modelMatrix = translation * rotation;
             const auto& frame = m_renderer.GetFrameDescriptor();
-            const auto icon = ComputeSceneIconPresentation(*frame.camera, actor.GetTransform()->GetWorldPosition(),
-                frame.renderHeight, EDITOR_CONTEXT(editorResources)->GetMesh("Camera")->GetBounds().size.y,
-                helpers.lightBillboardScale, helpers.icons3D, helpers.fadeGizmos, 2.0f);
+            const auto icon = ComputeSceneIconPresentation(*frame.camera, actor.GetTransform()->GetWorldPosition(), frame.renderHeight, EDITOR_CONTEXT(editorResources)->GetMesh("Camera")->GetBounds().size.y, helpers.lightBillboardScale, helpers.icons3D, helpers.fadeGizmos, 2.0f, helpers.gizmoFadeSize);
             if (icon.opacity <= 0.0f) continue;
             modelMatrix = modelMatrix * Maths::Matrix4::Scaling(Maths::Vector3(icon.scale, icon.scale, icon.scale));
 
@@ -1211,15 +1200,15 @@ void Editor::Rendering::PickingRenderPass::DrawPickableCameras(
 	}
 }
 
-void Editor::Rendering::PickingRenderPass::CapturePickableCameras(
-    NLS::Render::Data::PipelineState p_pso,
-    Engine::SceneSystem::Scene& p_scene,
-    std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands)
+void PickingRenderPass::CapturePickableCameras(
+    NLS::Render::PipelineState p_pso,
+    Engine::Scene& p_scene,
+    std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands)
 {
     NLS_PROFILE_NAMED_SCOPE("PickingRenderPass::CapturePickableCameras");
     const auto& helpers = GetSceneViewDebugDrawSettings(m_renderer);
     if (!helpers.debugDrawEnabled || !helpers.debugDrawCameraIcons) return;
-    auto cameraPickingPso = Editor::Rendering::CreateEditorOverlayPipelineState(p_pso);
+    auto cameraPickingPso = CreateEditorOverlayPipelineState(p_pso);
     auto* cameraMesh = EDITOR_CONTEXT(editorResources)->GetMesh("Camera");
     if (cameraMesh == nullptr)
         return;
@@ -1235,9 +1224,7 @@ void Editor::Rendering::PickingRenderPass::CapturePickableCameras(
         auto rotation = Maths::Quaternion::ToMatrix4(actor.GetTransform()->GetWorldRotation());
         auto modelMatrix = translation * rotation;
             const auto& frame = m_renderer.GetFrameDescriptor();
-            const auto icon = ComputeSceneIconPresentation(*frame.camera, actor.GetTransform()->GetWorldPosition(),
-                frame.renderHeight, EDITOR_CONTEXT(editorResources)->GetMesh("Camera")->GetBounds().size.y,
-                helpers.lightBillboardScale, helpers.icons3D, helpers.fadeGizmos, 2.0f);
+            const auto icon = ComputeSceneIconPresentation(*frame.camera, actor.GetTransform()->GetWorldPosition(), frame.renderHeight, EDITOR_CONTEXT(editorResources)->GetMesh("Camera")->GetBounds().size.y, helpers.lightBillboardScale, helpers.icons3D, helpers.fadeGizmos, 2.0f, helpers.gizmoFadeSize);
             if (icon.opacity <= 0.0f) continue;
             modelMatrix = modelMatrix * Maths::Matrix4::Scaling(Maths::Vector3(icon.scale, icon.scale, icon.scale));
         m_debugModelRenderer.CaptureMeshDrawCommandsWithSingleMaterial(
@@ -1250,9 +1237,9 @@ void Editor::Rendering::PickingRenderPass::CapturePickableCameras(
     }
 }
 
-void Editor::Rendering::PickingRenderPass::DrawPickableLights(
-	NLS::Render::Data::PipelineState p_pso,
-	Engine::SceneSystem::Scene& p_scene
+void PickingRenderPass::DrawPickableLights(
+	NLS::Render::PipelineState p_pso,
+	Engine::Scene& p_scene
 )
 {
     const auto& helpers = GetSceneViewDebugDrawSettings(m_renderer);
@@ -1260,7 +1247,7 @@ void Editor::Rendering::PickingRenderPass::DrawPickableLights(
     const auto lightBillboardScale = helpers.lightBillboardScale;
 	if (lightBillboardScale > 0.001f)
 	{
-		auto lightPickingPso = Editor::Rendering::CreateEditorOverlayPipelineState(p_pso);
+		auto lightPickingPso = CreateEditorOverlayPipelineState(p_pso);
 
 		m_lightMaterial.Set<float>("u_Scale", lightBillboardScale * 0.1f);
 
@@ -1271,26 +1258,24 @@ void Editor::Rendering::PickingRenderPass::DrawPickableLights(
 			if (actor.IsActive() && !IsSceneObjectHidden(m_renderer, actor.GetInstanceID()))
 			{
 				const auto& frame = m_renderer.GetFrameDescriptor();
-            const auto icon = ComputeSceneIconPresentation(*frame.camera, actor.GetTransform()->GetWorldPosition(),
-                frame.renderHeight, EDITOR_CONTEXT(editorResources)->GetMesh("Vertical_Plane")->GetBounds().size.y,
-                helpers.lightBillboardScale, helpers.icons3D, helpers.fadeGizmos);
-            if (icon.opacity <= 0.0f) continue;
-            m_lightMaterial.Set<float>("u_Scale", ComputeLightBillboardShaderScale(
-                *frame.camera, actor.GetTransform()->GetWorldPosition(), icon, helpers.icons3D));
-            PreparePickingMaterial(RegisterPickableGameObject(actor), m_lightMaterial);
-				auto& lightMesh = *EDITOR_CONTEXT(editorResources)->GetMesh("Vertical_Plane");
-				auto modelMatrix = Maths::Matrix4::Translation(actor.GetTransform()->GetWorldPosition());
+                const auto icon = ComputeSceneIconPresentation(*frame.camera, actor.GetTransform()->GetWorldPosition(), frame.renderHeight, EDITOR_CONTEXT(editorResources)->GetMesh("Vertical_Plane")->GetBounds().size.y, helpers.lightBillboardScale, helpers.icons3D, helpers.fadeGizmos, 0.1f, helpers.gizmoFadeSize);
+                if (icon.opacity <= 0.0f)
+                    continue;
+                m_lightMaterial.Set<float>("u_Scale", ComputeLightBillboardShaderScale(*frame.camera, actor.GetTransform()->GetWorldPosition(), icon, helpers.icons3D));
+                PreparePickingMaterial(RegisterPickableGameObject(actor), m_lightMaterial);
+                auto& lightMesh = *EDITOR_CONTEXT(editorResources)->GetMesh("Vertical_Plane");
+                auto modelMatrix = Maths::Matrix4::Translation(actor.GetTransform()->GetWorldPosition());
 
-				m_debugModelRenderer.DrawMeshWithSingleMaterial(lightPickingPso, lightMesh, m_lightMaterial, modelMatrix);
-			}
-		}
-	}
+                m_debugModelRenderer.DrawMeshWithSingleMaterial(lightPickingPso, lightMesh, m_lightMaterial, modelMatrix);
+            }
+        }
+    }
 }
 
-void Editor::Rendering::PickingRenderPass::CapturePickableLights(
-    NLS::Render::Data::PipelineState p_pso,
-    Engine::SceneSystem::Scene& p_scene,
-    std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands)
+void PickingRenderPass::CapturePickableLights(
+    NLS::Render::PipelineState p_pso,
+    Engine::Scene& p_scene,
+    std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands)
 {
     NLS_PROFILE_NAMED_SCOPE("PickingRenderPass::CapturePickableLights");
     const auto& helpers = GetSceneViewDebugDrawSettings(m_renderer);
@@ -1299,7 +1284,7 @@ void Editor::Rendering::PickingRenderPass::CapturePickableLights(
     if (lightBillboardScale <= 0.001f)
         return;
 
-    auto lightPickingPso = Editor::Rendering::CreateEditorOverlayPipelineState(p_pso);
+    auto lightPickingPso = CreateEditorOverlayPipelineState(p_pso);
     auto* lightMesh = EDITOR_CONTEXT(editorResources)->GetMesh("Vertical_Plane");
     if (lightMesh == nullptr)
         return;
@@ -1312,13 +1297,11 @@ void Editor::Rendering::PickingRenderPass::CapturePickableLights(
             continue;
 
         const auto& frame = m_renderer.GetFrameDescriptor();
-            const auto icon = ComputeSceneIconPresentation(*frame.camera, actor.GetTransform()->GetWorldPosition(),
-                frame.renderHeight, EDITOR_CONTEXT(editorResources)->GetMesh("Vertical_Plane")->GetBounds().size.y,
-                helpers.lightBillboardScale, helpers.icons3D, helpers.fadeGizmos);
-            if (icon.opacity <= 0.0f) continue;
-            m_lightMaterial.Set<float>("u_Scale", ComputeLightBillboardShaderScale(
-                *frame.camera, actor.GetTransform()->GetWorldPosition(), icon, helpers.icons3D));
-            PreparePickingMaterial(RegisterPickableGameObject(actor), m_lightMaterial);
+        const auto icon = ComputeSceneIconPresentation(*frame.camera, actor.GetTransform()->GetWorldPosition(), frame.renderHeight, EDITOR_CONTEXT(editorResources)->GetMesh("Vertical_Plane")->GetBounds().size.y, helpers.lightBillboardScale, helpers.icons3D, helpers.fadeGizmos, 0.1f, helpers.gizmoFadeSize);
+        if (icon.opacity <= 0.0f)
+            continue;
+        m_lightMaterial.Set<float>("u_Scale", ComputeLightBillboardShaderScale(*frame.camera, actor.GetTransform()->GetWorldPosition(), icon, helpers.icons3D));
+        PreparePickingMaterial(RegisterPickableGameObject(actor), m_lightMaterial);
         auto modelMatrix = Maths::Matrix4::Translation(actor.GetTransform()->GetWorldPosition());
         m_debugModelRenderer.CaptureMeshDrawCommandsWithSingleMaterial(
             lightPickingPso,

@@ -1,5 +1,6 @@
 #pragma once
 #include "ECS/ECSDef.h"
+#include "Containers/Map.h"
 #include <concepts>
 #include <atomic>
 #include <cstddef>
@@ -69,7 +70,7 @@ struct ComponentTypeInfo
 class NLS_ECS_API ComponentRegistry final
 {
 public:
-    template<class T> const ComponentTypeInfo& Register(ComponentRegistration registration)
+    template<class T> const ComponentTypeInfo& Register(ComponentRegistration registration, bool bindNativeType = true)
     {
         static_assert(std::is_default_constructible_v<T>, "ECS values must be default constructible");
         static_assert(std::is_nothrow_move_constructible_v<T>, "ECS values require noexcept move construction; use an owning indirect value otherwise");
@@ -89,7 +90,7 @@ public:
         info->editorDescription = std::move(registration.editorDescription);
         info->size = info->kind == ComponentKind::Tag ? 0 : sizeof(T);
         info->alignment = alignof(T);
-        info->nativeType = typeid(T);
+        info->nativeType = bindNativeType ? std::type_index(typeid(T)) : std::type_index(typeid(void));
         info->triviallyRelocatable = std::is_trivially_copyable_v<T>;
         info->construct = [](void* destination) { std::construct_at(static_cast<T*>(destination)); };
         info->move = [](void* destination, void* source) noexcept
@@ -105,6 +106,11 @@ public:
             throw std::invalid_argument("ECS shared components require copying and value equality");
         return Insert(std::move(info));
     }
+
+    // Schema-driven values can share native storage operations while keeping
+    // distinct stable identities. Access these types by ID, not Get<T>().
+    template<class T> const ComponentTypeInfo& RegisterNamed(ComponentRegistration registration)
+    { return Register<T>(std::move(registration), false); }
 
     template<class T> const ComponentTypeInfo& Register(std::string name,
         ComponentKind kind = ComponentKind::Data, uint32_t version = 1)
@@ -124,10 +130,10 @@ private:
     const ComponentTypeInfo& Insert(std::unique_ptr<ComponentTypeInfo> info);
     const ComponentTypeInfo& Get(std::type_index type) const;
     mutable std::mutex m_mutex;
-    std::unordered_map<ComponentId, std::unique_ptr<ComponentTypeInfo>> m_types;
-    std::unordered_map<std::type_index, ComponentId> m_nativeTypes;
-    std::unordered_map<std::string, ComponentId> m_names;
-    std::unordered_map<ComponentId, std::shared_ptr<const ComponentCodec>> m_codecs;
+    NLS::Map<ComponentId, std::unique_ptr<ComponentTypeInfo>, NLS::Base::AllocationCategory::Engine> m_types;
+    NLS::Map<std::type_index, ComponentId, NLS::Base::AllocationCategory::Engine> m_nativeTypes;
+    NLS::Map<std::string, ComponentId, NLS::Base::AllocationCategory::Engine> m_names;
+    NLS::Map<ComponentId, std::shared_ptr<const ComponentCodec>, NLS::Base::AllocationCategory::Engine> m_codecs;
 };
 
 template<class T> struct DynamicBuffer

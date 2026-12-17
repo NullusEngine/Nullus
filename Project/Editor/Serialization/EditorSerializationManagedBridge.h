@@ -10,7 +10,7 @@ namespace NLS::Scripting
 class CoreClrHost;
 }
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 struct EditorSerializationBridgeResult
 {
@@ -39,4 +39,4 @@ void UninstallManagedSerializationBridge(
 // Directory-relative lookup used by hosts that only know the scripting
 // assembly path; returns an empty path when the editor assembly is absent.
 std::filesystem::path ResolveManagedEditorAssembly(const std::filesystem::path& scriptingAssembly);
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

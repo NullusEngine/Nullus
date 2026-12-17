@@ -7,7 +7,7 @@
 #include <map>
 #include <string_view>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
@@ -268,7 +268,7 @@ std::optional<ModelTextureResolutionReport> ParseModelTextureResolutionReport(co
             const auto guid = NLS::Guid::TryParse(*targetAssetId);
             if (!guid.has_value())
                 return std::nullopt;
-            entry.targetAssetId = NLS::Core::Assets::AssetId(*guid);
+            entry.targetAssetId = NLS::Core::AssetId(*guid);
         }
 
         for (uint32_t diagnosticIndex = 0u; diagnosticIndex < *diagnosticCount; ++diagnosticIndex)

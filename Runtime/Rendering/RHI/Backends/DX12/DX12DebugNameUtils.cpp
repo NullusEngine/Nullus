@@ -4,7 +4,7 @@
 
 #include "Rendering/RHI/RHITypes.h"
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
 	namespace
 	{

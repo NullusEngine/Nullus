@@ -3,9 +3,9 @@
 #include <algorithm>
 #include <Guid.h>
 
-namespace NLS::Editor::VFXTools
+namespace NLS::Editor
 {
-namespace author = NLS::VFX::Authoring;
+namespace author = NLS::VFX;
 
 VfxClipboard& VfxClipboard::Get()
 {

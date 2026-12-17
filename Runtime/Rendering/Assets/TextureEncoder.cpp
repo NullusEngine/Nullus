@@ -1,8 +1,10 @@
 #include "Rendering/Assets/TextureEncoder.h"
 
 #include <algorithm>
+#include <array>
+#include <utility>
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
 bool TextureEncoderRegistry::Register(std::shared_ptr<ITextureEncoder> encoder)
 {
@@ -35,7 +37,7 @@ const ITextureEncoder* TextureEncoderRegistry::Find(const std::string_view encod
     return found != m_encoders.end() ? found->get() : nullptr;
 }
 
-const ITextureEncoder* TextureEncoderRegistry::FindForFormat(const RHI::TextureFormat format) const
+const ITextureEncoder* TextureEncoderRegistry::FindForFormat(const TextureFormat format) const
 {
     const auto found = std::find_if(
         m_encoders.begin(),
@@ -45,5 +47,46 @@ const ITextureEncoder* TextureEncoderRegistry::FindForFormat(const RHI::TextureF
             return candidate != nullptr && candidate->SupportsFormat(format);
         });
     return found != m_encoders.end() ? found->get() : nullptr;
+}
+
+TextureBackendCapabilities BuildTextureBackendCapabilitiesForEncoder(
+    std::string targetPlatform,
+    const ITextureEncoder* encoder)
+{
+    TextureBackendCapabilities capabilities;
+    capabilities.targetPlatform = std::move(targetPlatform);
+    const auto addFormat = [&capabilities](
+        const TextureFormat format,
+        const bool supportsSrgbView,
+        const bool supportsUnalignedBlockTextures = false)
+    {
+        TextureFormatCapability capability;
+        capability.format = format;
+        capability.sampled = true;
+        capability.upload = true;
+        capability.supportsSrgbView = supportsSrgbView;
+        capability.supportsUnalignedBlockTextures = supportsUnalignedBlockTextures;
+        capabilities.supportedFormats.emplace(format, std::move(capability));
+    };
+
+    addFormat(TextureFormat::RGBA8, true);
+    addFormat(TextureFormat::RGBA16F, false);
+
+    if (capabilities.targetPlatform == "win64-dx12" && encoder != nullptr)
+    {
+        constexpr std::array compressedFormats = {
+            TextureFormat::BC1,
+            TextureFormat::BC3,
+            TextureFormat::BC5,
+            TextureFormat::BC7
+        };
+        for (const auto format : compressedFormats)
+        {
+            if (!encoder->SupportsFormat(format))
+                continue;
+            addFormat(format, format != TextureFormat::BC5, true);
+        }
+    }
+    return capabilities;
 }
 }

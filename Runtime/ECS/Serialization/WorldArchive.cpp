@@ -1,4 +1,5 @@
 #include "WorldArchive.h"
+#include <tuple>
 #include "ECS/Core/World.h"
 #include <algorithm>
 #include <charconv>
@@ -75,7 +76,8 @@ void Validate(const WorldDocument& document, const ArchiveLimits& limits)
         throw std::invalid_argument("Invalid ECS document kind");
     if (document.entities.size() > limits.maxEntities || document.resources.size() > limits.maxEntities)
         throw std::length_error("ECS document entity/dependency limit exceeded");
-    std::set<std::string> ids, authoringIds, resources;
+    std::set<std::string> ids, authoringIds;
+    std::set<std::pair<std::string, std::string>> resources;
     for (const auto& entity : document.entities)
     {
         StringLimit(entity.id); StringLimit(entity.authoringId, false);
@@ -98,7 +100,8 @@ void Validate(const WorldDocument& document, const ArchiveLimits& limits)
     for (const auto& dependency : document.resources)
     {
         StringLimit(dependency.guid); StringLimit(dependency.hashOrVersion, false);
-        if (!resources.insert(dependency.guid).second) throw std::invalid_argument("Duplicate ECS resource dependency");
+        StringLimit(dependency.subAssetKey, false);
+        if (!resources.emplace(dependency.guid, dependency.subAssetKey).second) throw std::invalid_argument("Duplicate ECS resource dependency");
     }
 }
 std::vector<Access> ReadAccess(const World& world)
@@ -131,7 +134,11 @@ ComponentJson Payload(const WorldDocument& document)
         result["entities"].push_back(std::move(record));
     }
     for (const auto& dependency : document.resources)
-        result["resources"].push_back({{"guid", dependency.guid}, {"hash_or_version", dependency.hashOrVersion}});
+    {
+        ComponentJson resource{{"guid", dependency.guid}, {"hash_or_version", dependency.hashOrVersion}};
+        if (!dependency.subAssetKey.empty()) resource["sub_asset_key"] = dependency.subAssetKey;
+        result["resources"].push_back(std::move(resource));
+    }
     return result;
 }
 // The bundled JSON callback DOM parser scans its parent array at every object
@@ -222,7 +229,8 @@ WorldDocument WorldArchive::Capture(World& world, std::span<const PersistentEnti
         }
         result.entities.push_back(std::move(entity));
     }
-    std::sort(result.resources.begin(), result.resources.end(), [](const auto& a, const auto& b) { return a.guid < b.guid; });
+    std::sort(result.resources.begin(), result.resources.end(), [](const auto& a, const auto& b)
+        { return std::tie(a.guid, a.subAssetKey) < std::tie(b.guid, b.subAssetKey); });
     Validate(result, limits); return result;
 }
 WorldDocument WorldArchive::CaptureAll(World& world, DocumentKind kind, ArchiveLimits limits)
@@ -402,7 +410,8 @@ WorldDocument WorldArchive::Parse(std::string_view text, ArchiveLimits limits)
             throw std::invalid_argument("ECS entity layout does not match its archetype");
         result.entities.push_back(std::move(entity));
     }
-    for (const auto& item : resources) result.resources.push_back({item.at("guid").get<std::string>(), item.at("hash_or_version").get<std::string>()});
+    for (const auto& item : resources) result.resources.push_back({item.at("guid").get<std::string>(),
+        item.at("hash_or_version").get<std::string>(), item.value("sub_asset_key", std::string{})});
     Validate(result, limits); return result;
 }
 WorldDocument WorldArchive::ReadFile(const std::filesystem::path& path, ArchiveLimits limits)

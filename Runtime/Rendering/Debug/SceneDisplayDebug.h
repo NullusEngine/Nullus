@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <Math/Vector4.h>
 
-namespace NLS::Render::Debug
+namespace NLS::Render
 {
 // Values are shared with SceneDebug.hlsl and the particle view constants.
 enum class SceneDisplayDebugMode : uint8_t

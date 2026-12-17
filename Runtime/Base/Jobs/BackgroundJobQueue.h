@@ -5,7 +5,7 @@
 #include <vector>
 #include <thread>
 
-namespace NLS::Base::Jobs
+namespace NLS::Base
 {
     using MainThreadContinuationFunction = void(*)(void* userData);
 
@@ -32,10 +32,8 @@ namespace NLS::Base::Jobs
     NLS_BASE_API bool ScheduleMainThreadContinuation(const MainThreadContinuationDesc& desc);
     NLS_BASE_API uint32_t DrainMainThreadContinuations(uint32_t maxContinuations = 0u);
 
-    namespace Internal
-    {
         NLS_BASE_API bool StartBackgroundJobQueue(uint32_t workerCount, size_t maxPendingJobCount = 65536u);
-        NLS_BASE_API uint32_t GetBackgroundJobWorkerCount();
+        NLS_BASE_API uint32_t GetBackgroundQueueWorkerCount();
         NLS_BASE_API void SetMainThreadContinuationOwner(std::thread::id owner);
         NLS_BASE_API bool IsMainThreadContinuationOwner();
         NLS_BASE_API uint64_t GetBackgroundAcceptedWorkBoundary();
@@ -60,5 +58,4 @@ namespace NLS::Base::Jobs
         NLS_BASE_API bool HasBackgroundJobQueueForTesting();
         NLS_BASE_API void ResetBackgroundJobQueueForTesting();
 #endif
-    }
 }

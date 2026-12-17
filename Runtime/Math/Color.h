@@ -33,12 +33,12 @@ namespace NLS::Maths
 		* Compares two colors, returns true if they are identical
 		* @param p_other
 		*/
-		bool operator==(const Color& p_other);
+		bool operator==(const Color& p_other) const;
 
 		/**
 		* Compares two colors, returns true if they are different
 		* @param p_other
 		*/
-		bool operator!=(const Color& p_other);
+		bool operator!=(const Color& p_other) const;
 	};
 }

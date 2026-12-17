@@ -48,7 +48,7 @@ Defaults for the texture import snapshot:
 | `mipmapEnabled` | `true` | Whether to generate mips |
 | `maxTextureSize` | `2048` | Maximum edge length |
 | `resizePolicy` | `keep` | Resize policy |
-| `compressionIntent` | `default` | Compression intent |
+| `compressionIntent` | `quick` | BC7 speed preset; set `default` for the higher-quality mode |
 | `explicitFormat` | empty | Explicit format override |
 | `platformOverrides` | empty | Per-platform overrides |
 
@@ -63,6 +63,20 @@ The offline artifacts currently support RGBA8, RGBA16F, BC1, BC3, BC5, and BC7:
 - The Windows editor's `directxtex-bc` encoder has unit-level coverage for BC1, BC3, BC5, and BC7 artifact payloads.
 - Artifacts preserve target platform, build identity, encoder ID and version, array layers, and cube face ordering metadata.
 - Loading a compressed artifact at runtime requires backend format capability. Missing capability fails closed and logs an unsupported compressed texture artifact warning instead of silently degrading.
+
+When importing a 2D texture, the editor saves a 16 × 16 file icon before platform compression. In list view, the Project window reads this icon in the background. In grid view, the icon can appear while the full preview is loading. For example, switch from the list to the grid after importing a PNG to see the larger preview replace its icon. If the imported artifact is older or its icon fails verification, the window uses the type icon. Reimport the texture to rebuild the file icon.
+
+Editor extensions can call `AssetThumbnailService::GetMiniThumbnail(request)` on the editor thread for a resident 2D texture. A 301 × 159 texture returns its original view even if the request specifies 16 pixels. The result keeps that version alive until released. If the texture is unavailable, the call returns the type icon without queuing a full preview. Release the result before shutting down the texture manager.
+
+On Windows with Direct3D 12, the Project window uses GPU filtering to resize large source images for static previews of 64 to 128 pixels. Decoding and PNG encoding run on workers. While the GPU copies the image back, the Project window can continue to process input. If all readback slots are in use, the editor keeps the rendered image and retries the copy. Images that already fit the requested size and matching mip levels skip the resize.
+
+Expand a sprite texture in the Project window to see a separate preview for each sprite. The preview keeps the original frame and transparent padding. At a requested size of 128 pixels, a 41 × 27 sprite appears as 82 × 54 pixels. If a sprite record is missing or belongs to another source, reimport the texture to restore its preview.
+
+For an imported 2D image decoded as RGBA8, the texture artifact also contains a 16 × 16 file icon sampled before compression. The icon can be read independently of the texture mip data. Reimport older images to add it. The Player build omits this editor icon.
+
+For a 2D texture with several mip levels, the Project window can read an individual level of the imported artifact. The reader checks the directory and the selected level. For example, an artifact with a 2048-pixel base level and a complete mip chain can supply a 128-pixel preview directly. The editor verifies the entire payload of an older artifact without a mip index. Reimport the texture to rebuild the index.
+
+Standalone images and model textures use different source decoders, but `TextureFormatResolver` makes the shared decisions for format, color space, mips, size limits, and platform overrides. Cook reads the image and writes the artifact from that result; it no longer chooses a compression format independently. On Windows, normals default to BC5, masks and opaque color to BC1, color with transparency to BC7, and UI to RGBA8. Standalone images default to a 2048-pixel maximum edge. New textures use the `quick` compression intent by default; it changes BC7 encoding speed and quality only. Set `compressionIntent` explicitly to `default` when higher BC7 quality is required. A platform override can still select compression quality for its target platform.
 
 BC6H, ASTC4x4, and ETC2 RGBA8 are currently descriptor and registry extension points only. Vulkan, ASTC, ETC2, BC6H, cubemap runtime loading, and streaming mips each need their own encoder or backend evidence before support can be claimed.
 

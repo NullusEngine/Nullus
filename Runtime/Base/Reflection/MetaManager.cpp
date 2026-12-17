@@ -10,6 +10,7 @@
 
 #include "Type.h"
 #include "Variant.h"
+#include "RuntimeMetaProperties.h"
 
 #include "Debug/Assertion.h"
 
@@ -75,6 +76,12 @@ namespace NLS::meta
                 return { };
 
             return ObjectVariant( search->second );
+        }
+
+        bool MetaManager::HasTag(const std::string_view name) const
+        {
+            const auto* tags = GetProperty<Tag>();
+            return tags && tags->HasTag(name);
         }
 
         ///////////////////////////////////////////////////////////////////////

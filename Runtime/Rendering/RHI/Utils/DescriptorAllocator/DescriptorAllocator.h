@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <atomic>
 #include <cstdint>
@@ -7,10 +7,11 @@
 #include <vector>
 #include <mutex>
 
+#include "Containers/Vector.h"
 #include "RenderDef.h"
 #include "Rendering/RHI/Core/RHIBinding.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     enum class NLS_RENDER_API DescriptorAllocationLifetime : uint8_t
     {
@@ -108,7 +109,7 @@ namespace NLS::Render::RHI
         uint64_t m_currentFrameIndex = 0u;
         uint64_t m_transientOffset = 0u;
         uint64_t m_persistentOffset = 0u;
-        std::vector<FreeRange> m_persistentFreeRanges;
+        NLS::Vector<FreeRange, NLS::Base::AllocationCategory::Rendering> m_persistentFreeRanges;
         std::shared_ptr<std::atomic_uint64_t> m_sharedAllocationFailureCount;
     };
 

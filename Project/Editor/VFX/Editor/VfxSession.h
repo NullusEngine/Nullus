@@ -4,7 +4,7 @@
 #include <VFXCompiler/VfxStackCompiler.h>
 #include <utility>
 
-namespace NLS::Editor::VFXTools
+namespace NLS::Editor
 {
 enum class VfxSelection { System, Emitter, Stack, Module };
 // A document owns an independent compile generation, selection and transport.
@@ -12,13 +12,13 @@ enum class VfxSelection { System, Emitter, Stack, Module };
 class VfxSession final
 {
 public:
-    explicit VfxSession(Undo::EditorUndoService* undo = nullptr) : document(undo) {}
+    explicit VfxSession(EditorUndoService* undo = nullptr) : document(undo) {}
     bool Rebuild(bool force = false);
-    void SetLibrary(NLS::VFX::Authoring::SourceLibrary library);
+    void SetLibrary(NLS::VFX::SourceLibrary library);
     void SetLibraryError(std::string error);
-    const NLS::VFX::Authoring::SourceLibrary& Library() const { return m_library; }
-    const NLS::VFX::Authoring::System& Resolved() const { return m_resolved; }
-    const std::vector<NLS::VFX::Authoring::SourceDependency>& Dependencies() const { return m_dependencies; }
+    const NLS::VFX::SourceLibrary& Library() const { return m_library; }
+    const NLS::VFX::System& Resolved() const { return m_resolved; }
+    const std::vector<NLS::VFX::SourceDependency>& Dependencies() const { return m_dependencies; }
     bool Tick(double deltaTime);
     // Single-frame stepping and scrubbing: advances by the exact delta without
     // the playback speed factor and while paused.
@@ -52,7 +52,7 @@ public:
     std::vector<std::string> DuplicateModules(const std::vector<std::string>& moduleIds);
     // Selects the ids as a multi-selection and makes the first one primary.
     void SelectModules(const std::vector<std::string>& moduleIds);
-    const NLS::VFX::Authoring::System& EditingSystem();
+    const NLS::VFX::System& EditingSystem();
     void ReconcileSelection();
     bool AddModule(const std::string& emitter, const std::string& stack, const std::string& script, bool asset = false);
     bool SetModuleEnabled(const std::string& emitter, const std::string& module, bool enabled);
@@ -64,7 +64,7 @@ public:
     // True when the document changed after the last accepted compile attempt,
     // for example while Auto Compile is disabled or a rebuild is only queued.
     bool IsOutOfDate() const { return m_revision != document.Revision(); }
-    const std::vector<NLS::VFX::Authoring::Issue>& Issues() const { return m_issues; }
+    const std::vector<NLS::VFX::Issue>& Issues() const { return m_issues; }
     const std::string& AttemptedSource() const { return m_attemptedSource; }
     const std::unordered_map<std::string,NLS::VFX::Value>& Parameters() const { return m_parameters; }
     std::vector<std::shared_ptr<const NLS::VFX::SystemFrame>> TakeFrames() { return std::exchange(m_frames,{}); }
@@ -79,18 +79,18 @@ private:
     std::string m_attemptedSource;
     std::shared_ptr<const NLS::VFX::CompiledSystem> m_program;
     NLS::VFX::SystemInstance m_instance;
-    std::vector<NLS::VFX::Authoring::Issue> m_issues;
+    std::vector<NLS::VFX::Issue> m_issues;
     std::unordered_map<std::string,NLS::VFX::Value> m_parameters;
     std::vector<std::shared_ptr<const NLS::VFX::SystemFrame>> m_frames;
     std::optional<double> m_seekTarget;
     NLS::VFX::CameraContext m_camera;
     double m_seekElapsed = 0;
-    NLS::VFX::Authoring::SourceLibrary m_library;
-    NLS::VFX::Authoring::System m_resolved;
-    std::vector<NLS::VFX::Authoring::SourceDependency> m_dependencies;
+    NLS::VFX::SourceLibrary m_library;
+    NLS::VFX::System m_resolved;
+    std::vector<NLS::VFX::SourceDependency> m_dependencies;
     std::string m_librarySource;
     std::string m_libraryError;
-    NLS::VFX::Authoring::System m_editingSystem;
+    NLS::VFX::System m_editingSystem;
     uint64_t m_editingRevision = 0;
     std::weak_ptr<const void> m_editingLifetime;
     std::string m_actionError;

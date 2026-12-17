@@ -13,7 +13,7 @@
 #include <limits>
 #include <vector>
 
-namespace NLS::Render::Geometry
+namespace NLS::Render
 {
 inline Bounds ComputeBounds(const std::vector<Vertex>& vertices)
 {

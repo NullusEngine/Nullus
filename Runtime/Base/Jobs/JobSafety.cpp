@@ -1,6 +1,6 @@
 #include "Jobs/JobSafety.h"
 
-namespace NLS::Base::Jobs
+namespace NLS::Base
 {
     namespace
     {

@@ -12,57 +12,57 @@
 #include "Eventing/Event.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::Core
+namespace NLS::Render
 {
 /**
  * A renderer relying on composition to define rendering logic.
  */
-class NLS_RENDER_API CompositeRenderer : public ABaseRenderer, public Data::Describable
+class NLS_RENDER_API CompositeRenderer : public ABaseRenderer, public Describable
 {
 public:
-    using PipelineState = Data::PipelineState;
+    using PipelineState = PipelineState;
 
-    NLS::Event<PipelineState&, const Entities::Drawable&> preDrawEntityEvent;
-    NLS::Event<const Entities::Drawable&> postDrawEntityEvent;
+    NLS::Event<PipelineState&, const Drawable&> preDrawEntityEvent;
+    NLS::Event<const Drawable&> postDrawEntityEvent;
 
-    CompositeRenderer(Context::Driver& p_driver);
+    CompositeRenderer(Driver& p_driver);
     CompositeRenderer(const CompositeRenderer&) = delete;
     CompositeRenderer& operator=(const CompositeRenderer&) = delete;
 
-    virtual void BeginFrame(const Data::FrameDescriptor& p_frameDescriptor);
-    void BeginFrameForBackgroundPreview(const Data::FrameDescriptor& p_frameDescriptor) override;
+    virtual void BeginFrame(const FrameDescriptor& p_frameDescriptor);
+    void BeginFrameForBackgroundPreview(const FrameDescriptor& p_frameDescriptor) override;
     virtual void DrawFrame();
     virtual void EndFrame() override;
     void AbortFrameForBackgroundPreview() override;
 
     virtual void DrawEntity(
         PipelineState p_pso,
-        const Entities::Drawable& p_drawable,
+        const Drawable& p_drawable,
         std::string_view lightMode = "Forward"
     ) override;
     void DrawEntity(
-        const Entities::Drawable& p_drawable,
-        Resources::MaterialPipelineStateOverrides pipelineOverrides = {},
-        Settings::EComparaisonAlgorithm depthCompareOverride = Settings::EComparaisonAlgorithm::LESS,
+        const Drawable& p_drawable,
+        MaterialPipelineStateOverrides pipelineOverrides = {},
+        EComparaisonAlgorithm depthCompareOverride = EComparaisonAlgorithm::LESS,
         std::string_view lightMode = "Forward");
     bool CaptureRecordedDrawCommand(
         PipelineState p_pso,
-        const Entities::Drawable& p_drawable,
-        Context::RecordedDrawCommandInput& outDraw,
+        const Drawable& p_drawable,
+        RecordedDrawCommandInput& outDraw,
         std::string_view lightMode = "Forward");
     bool CaptureRecordedDrawCommand(
-        const Entities::Drawable& p_drawable,
-        Resources::MaterialPipelineStateOverrides pipelineOverrides,
-        Settings::EComparaisonAlgorithm depthCompareOverride,
-        Context::RecordedDrawCommandInput& outDraw);
+        const Drawable& p_drawable,
+        MaterialPipelineStateOverrides pipelineOverrides,
+        EComparaisonAlgorithm depthCompareOverride,
+        RecordedDrawCommandInput& outDraw);
     bool CaptureRecordedDrawCommand(
-        const Entities::Drawable& p_drawable,
-        Resources::MaterialPipelineStateOverrides pipelineOverrides,
-        Settings::EComparaisonAlgorithm depthCompareOverride,
+        const Drawable& p_drawable,
+        MaterialPipelineStateOverrides pipelineOverrides,
+        EComparaisonAlgorithm depthCompareOverride,
         std::string_view lightMode,
-        Context::RecordedDrawCommandInput& outDraw);
-    void ExecutePass(Core::ARenderPass& pass);
-    void ExecutePass(Core::ARenderPass& pass, PipelineState pso);
+        RecordedDrawCommandInput& outDraw);
+    void ExecutePass(ARenderPass& pass);
+    void ExecutePass(ARenderPass& pass, PipelineState pso);
 
     template<typename T, typename ... Args>
     T& AddPass(const std::string& p_name, uint32_t p_order, Args&&... p_args);
@@ -73,18 +73,18 @@ public:
     void SetFrameObjectBindingProvider(std::unique_ptr<FrameObjectBindingProvider> provider);
     FrameObjectBindingProvider* GetFrameObjectBindingProvider() const;
     bool HasFrameObjectBindingProvider() const;
-    void SetDebugDrawService(std::unique_ptr<Debug::DebugDrawService> service);
-    Debug::DebugDrawService* GetDebugDrawService() const;
+    void SetDebugDrawService(std::unique_ptr<DebugDrawService> service);
+    DebugDrawService* GetDebugDrawService() const;
     bool HasDebugDrawService() const;
 
-    [[nodiscard]] Data::FrameInfo GetFrameInfo() const;
-    [[nodiscard]] Data::FrameInfo GetCumulativeFrameInfo() const;
+    [[nodiscard]] FrameInfo GetFrameInfo() const;
+    [[nodiscard]] FrameInfo GetCumulativeFrameInfo() const;
     bool IsFrameInfoValid() const;
     void ResetFrameStatistics();
     void FinalizeFrameStatistics();
-    void RecordPickingDiagnostics(const Data::PickingDiagnostics& diagnostics);
+    void RecordPickingDiagnostics(const PickingDiagnostics& diagnostics);
     void RecordObjectDataRevisionReuse(bool hit);
-    void RecordObjectDataRevisionFallback(Data::ObjectDataRevisionFallbackReason reason);
+    void RecordObjectDataRevisionFallback(ObjectDataRevisionFallbackReason reason);
     void RecordObjectDataFastPath(bool hit);
     void RecordDrawCommandCopy(uint64_t count);
     void RecordDrawCommandMove(uint64_t count);
@@ -92,24 +92,24 @@ public:
      * Telemetry hook for binding sets that are not built through the uniform-buffer
      * helper. The indexed object-data path creates its per-slot engine object
      * binding set directly on the driver, so the before/after preparation delta
-     * cannot observe it and Frame Info would report zero for it.
+     * cannot observe it and the frame telemetry would report zero for it.
      */
     void RecordRenderBindingSetCreation(uint64_t count = 1u);
 
 protected:
     void DrawEntity(
-        const Entities::Drawable& p_drawable,
-        Resources::Material& effectiveMaterial,
-        Resources::MaterialPipelineStateOverrides pipelineOverrides,
-        Settings::EComparaisonAlgorithm depthCompareOverride,
+        const Drawable& p_drawable,
+        Material& effectiveMaterial,
+        MaterialPipelineStateOverrides pipelineOverrides,
+        EComparaisonAlgorithm depthCompareOverride,
         std::string_view lightMode);
     RendererStats* GetMutableRendererStats() const override;
     void OnThreadedFramePublishFailed() override;
     void DrawRegisteredPasses();
     void DrawRegisteredPasses(PipelineState pso);
-    std::multimap<uint32_t, std::pair<std::string, std::unique_ptr<Core::ARenderPass>>> m_passes;
+    std::multimap<uint32_t, std::pair<std::string, std::unique_ptr<ARenderPass>>> m_passes;
     std::unique_ptr<FrameObjectBindingProvider> m_frameObjectBindingProvider;
-    std::unique_ptr<Debug::DebugDrawService> m_debugDrawService;
+    std::unique_ptr<DebugDrawService> m_debugDrawService;
     RendererStats m_rendererStats;
     bool m_compositeFrameActive = false;
 };

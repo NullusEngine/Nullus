@@ -2,7 +2,7 @@
 
 #include <utility>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
     RecentBackgroundWorkGate::Completion::Completion(RecentBackgroundWorkGate& gate, std::string key)
         : m_gate(&gate), m_key(std::move(key))

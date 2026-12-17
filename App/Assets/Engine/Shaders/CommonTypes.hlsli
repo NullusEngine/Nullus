@@ -61,6 +61,48 @@ cbuffer ObjectIndexConstants : register(b1, space3)
 #endif
 static const uint NLS_OBJECT_FLAG_RECEIVE_SHADOWS = 1u;
 static const uint NLS_OBJECT_FLAG_CAST_SHADOWS = 2u;
+
+// Dithered LOD cross-fade. u_ObjectPadding0 packs coverage in bits 0..7 and an
+// inversion bit at bit 8. NLS_LOD_FADE_OPAQUE disables dithering entirely so all
+// ordinary draws pass through untouched.
+static const uint NLS_LOD_FADE_OPAQUE = 0xFFFFFFFFu;
+
+// Must stay `static`: a plain file-scope `const` in HLSL is an *external* global,
+// so DXC packs it into a synthetic `$Globals` cbuffer at b1/space0. Nothing binds
+// that register, and every shader that includes this header then fails D3D12
+// pipeline creation with "Shader CBV descriptor range ... is not fully bound in
+// root signature". These are compile-time constants, so give them internal
+// linkage like the NLS_OBJECT_FLAG_* pair above.
+static const uint NLS_LOD_FADE_COVERAGE_MASK = 0xFFu;
+static const uint NLS_LOD_FADE_INVERTED = 1u << 8u;
+
+float NLSLodDitherThreshold(const uint2 pixel, const uint frameIndex)
+{
+    // 4x4 ordered Bayer matrix, offset per frame so the pattern does not freeze.
+    const uint2 p = (pixel + uint2(frameIndex, frameIndex * 7u)) & 3u;
+    const uint index = p.y * 4u + p.x;
+    static const float kBayer4x4[16] = {
+         0.0f,  8.0f,  2.0f, 10.0f,
+        12.0f,  4.0f, 14.0f,  6.0f,
+         3.0f, 11.0f,  1.0f,  9.0f,
+        15.0f,  7.0f, 13.0f,  5.0f};
+    return (kBayer4x4[index] + 0.5f) / 16.0f;
+}
+
+// Returns true when this pixel must be discarded. Coverage 0..255 selects how much
+// of the surface is kept; the inverted variant keeps the exact complement, so the
+// outgoing and incoming LOD levels never both cover or both skip the same pixel.
+bool NLSLodCrossFadeClip(const uint fadeParams, const float2 positionCS, const uint frameIndex)
+{
+    if (fadeParams == NLS_LOD_FADE_OPAQUE || fadeParams == 0u)
+        return false;
+    const uint coverage = fadeParams & NLS_LOD_FADE_COVERAGE_MASK;
+    // In the pixel stage SV_Position is already in pixel coordinates.
+    const uint2 pixel = uint2(positionCS);
+    const float threshold = NLSLodDitherThreshold(pixel, frameIndex) * 256.0f;
+    const bool keep = threshold < (float)coverage;
+    return (fadeParams & NLS_LOD_FADE_INVERTED) != 0u ? keep : !keep;
+}
 #endif
 #endif
 

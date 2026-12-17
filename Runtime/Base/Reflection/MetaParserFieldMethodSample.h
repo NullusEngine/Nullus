@@ -23,25 +23,25 @@ namespace NLS::meta
             Range(-2.5f, 3.25f),
             Min(-5.0f),
             Max(5.0f),
-            ReadOnly)
+            Tag("ReadOnly", "Advanced"))
         float inspectorMetadataValue = 0.0f;
 
-        PROPERTY(Multiline)
+        PROPERTY(Tag("Multiline"))
         std::string inspectorNotes;
 
-        PROPERTY(HideInInspector)
+        PROPERTY(Tag("HideInInspector"))
         int inspectorHiddenValue = 0;
 
-        PROPERTY(Flags)
+        PROPERTY(Tag("Flags"))
         int inspectorFlagValue = 0;
 
-        PROPERTY(ColorUsage)
+        PROPERTY(Tag("ColorUsage"))
         int inspectorColorValue = 0;
 
         PROPERTY(ReferenceTypeConstraint("NLS::Object"))
         int inspectorReferenceValue = 0;
 
-        FUNCTION()
+        FUNCTION(Tooltip("Reads the reflected value."))
         int GetValue() const
         {
             return value;
@@ -51,6 +51,12 @@ namespace NLS::meta
         void SetValue(int v)
         {
             value = v;
+        }
+
+        FUNCTION(Tooltip("Returns a static reflected value."))
+        static int GetStaticValue()
+        {
+            return 42;
         }
     };
 }

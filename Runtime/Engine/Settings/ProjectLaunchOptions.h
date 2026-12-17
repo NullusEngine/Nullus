@@ -6,7 +6,7 @@
 #include <string>
 #include "Rendering/Settings/RhiThreadMode.h"
 
-namespace NLS::Engine::Settings
+namespace NLS::Engine
 {
 // Launch options live in the project file (.nullus) because they are read while
 // the editor and the game are starting and cannot change afterwards. The
@@ -23,8 +23,8 @@ constexpr const char* RenderDocStartupCaptureFrames = "renderdoc_startup_capture
 struct ProjectLaunchOptions
 {
     bool verticalSynchronization = true;
-    Render::Settings::RhiThreadModePreference rhiThreadMode =
-        Render::Settings::RhiThreadModePreference::BackendDefault;
+    Render::RhiThreadModePreference rhiThreadMode =
+        Render::RhiThreadModePreference::BackendDefault;
     int renderDocStartupCaptureFrames = 0;
 
     // False when the project file does not carry the key yet, so callers can

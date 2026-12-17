@@ -1,7 +1,10 @@
 #include "BuildPipelineStaging.h"
 
+#include "Filesystem/FileSystemQuery.h"
+
 #include "BuildFileUtils.h"
 #include <Core/Assets/AssetMeta.h>
+#include "Assets/AssetTypeRegistry.h"
 #include "BuildPipelineInternal.h"
 
 #include "Assets/ContentSource.h"
@@ -9,18 +12,14 @@
 #include "Engine/Assets/PlayerDescriptor.h"
 #include "Plugins/RuntimeDeployment.h"
 #include "Engine/Assets/RuntimeManifestSerialization.h"
-#include "Engine/Assets/PrefabSceneExpansion.h"
-#include "Engine/Assets/PrefabAsset.h"
-#include "Engine/Serialize/ObjectGraphReader.h"
-#include "Engine/Serialize/ObjectGraphWriter.h"
-#include "Assets/NativeArtifactContainer.h"
+#include "Engine/Serialize/PathNamePersistentManager.h"
 
 #include <algorithm>
 #include <fstream>
 #include <set>
 #include <unordered_map>
 
-namespace NLS::Build::Detail
+namespace NLS::Build
 {
 namespace
 {
@@ -33,7 +32,7 @@ std::string StartSceneAssetPath(std::string value)
 
 std::string PortableArtifactKey(const std::string& artifactPath)
 {
-    const auto portable = NLS::Core::Assets::TryMakePortableContentArtifactPath(artifactPath);
+    const auto portable = NLS::Core::TryMakePortableContentArtifactPath(artifactPath);
     return portable.empty() ? artifactPath : portable;
 }
 
@@ -66,7 +65,7 @@ bool WriteRuntimeManifest(
             *error = "cannot write runtime manifest '" + manifestPath.string() + "'";
         return false;
     }
-    output << NLS::Engine::Assets::SerializeRuntimeAssetManifest(collection.manifest);
+    output << NLS::Engine::SerializeRuntimeAssetManifest(collection.manifest);
     return output.good();
 }
 
@@ -78,21 +77,21 @@ bool WriteGameIni(const BuildContext& context, const DependencyCollectionResult&
 
     auto text = ReadTextFileOrEmpty(context.projectFile);
     text = SetIniValue(std::move(text), "start_scene", StartSceneAssetPath(context.profile.startScene));
-    std::string startSceneAsset, startSceneSubasset;
-    if (NLS::Core::Assets::InferAssetType(context.profile.startScene) == NLS::Core::Assets::AssetType::ECSScene)
+    const auto& manifest = collection.manifest;
+    const auto expected = Core::InferAssetType(context.profile.startScene) == Core::AssetType::ECSScene ? Core::ArtifactType::ECSScene : Core::ArtifactType::Scene;
+    const auto start = StartSceneAssetPath(context.profile.startScene);
+    const auto entry = std::find_if(manifest.entries.begin(), manifest.entries.end(), [&](const auto& candidate)
+                                    { return candidate.artifactType == expected && StartSceneAssetPath(candidate.sourcePath) == start && std::find(manifest.roots.begin(), manifest.roots.end(), candidate.Reference()) != manifest.roots.end(); });
+    if (entry == manifest.entries.end() || entry->filePath.empty() || !entry->localIdentifierInFile)
     {
-        const auto id = BuildDependencyCollector::LoadAssetIdForPath(context.projectAssetsPath, context.profile.startScene, error);
-        const auto found = id ? std::find_if(collection.manifest.entries.begin(), collection.manifest.entries.end(),
-            [&](const auto& entry) { return entry.assetId == *id && entry.artifactType == NLS::Core::Assets::ArtifactType::ECSScene; }) : collection.manifest.entries.end();
-        if (found == collection.manifest.entries.end())
-        {
-            if (error) *error = "The ECS start scene is absent from the collected runtime manifest";
-            return false;
-        }
-        startSceneAsset = found->assetId.ToString(); startSceneSubasset = found->subAssetKey;
+        if (error)
+            *error = "The start scene is absent from the serialized player roots.";
+        return false;
     }
-    text = SetIniValue(std::move(text), "start_scene_asset", startSceneAsset);
-    text = SetIniValue(std::move(text), "start_scene_subasset", startSceneSubasset);
+    text = SetIniValue(std::move(text), "start_scene_asset", "");
+    text = SetIniValue(std::move(text), "start_scene_subasset", "");
+    text = SetIniValue(std::move(text), "start_scene_file", entry->filePath);
+    text = SetIniValue(std::move(text), "start_scene_local_id", std::to_string(entry->localIdentifierInFile));
     text = SetIniValue(
         std::move(text),
         "graphics_backend",
@@ -144,30 +143,20 @@ bool WriteRawAssets(const BuildContext& context, std::string* error)
         });
         extensions.insert(lowered);
     }
-    const auto startScene = [](std::string value)
-    {
-        value = ToForwardSlashes(std::move(value));
-        std::transform(value.begin(), value.end(), value.begin(), [](const unsigned char character)
-        {
-            return static_cast<char>(std::tolower(character));
-        });
-        return value;
-    }(StartSceneAssetPath(context.profile.startScene));
-
     return CopyTreeFiltered(
         context.projectAssetsPath,
         context.stagingRoot / "Data" / "User" / "Assets",
-        [&extensions, &startScene](const std::string& relative)
+        [&extensions](const std::string& relative)
         {
             auto lowered = relative;
             std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](const unsigned char character)
-            {
-                return static_cast<char>(std::tolower(character));
-            });
-            if (lowered == startScene && NLS::Core::Assets::InferAssetType(relative) != NLS::Core::Assets::AssetType::ECSScene)
-                return true;
+                           { return static_cast<char>(std::tolower(character)); });
             const auto dot = lowered.find_last_of('.');
             if (dot == std::string::npos)
+                return false;
+            const auto* descriptor = NLS::Core::FindAssetTypeDescriptor(std::filesystem::path(relative));
+            if (descriptor != nullptr &&
+                descriptor->Has(NLS::Core::AssetTypeCapability::RuntimeLoad))
                 return false;
             return extensions.find(lowered.substr(dot)) != extensions.end();
         },
@@ -190,7 +179,7 @@ bool WritePackages(
                                   const std::string& packageName,
                                   const std::vector<const CollectedArtifact*>& artifacts) -> bool
     {
-        NLS::Core::Assets::NpakWriter writer;
+        NLS::Core::NpakWriter writer;
         writer.Clear();
         std::unordered_map<std::string, std::string> keyToArtifact;
         for (const auto* artifact : artifacts)
@@ -221,10 +210,11 @@ bool WritePackages(
             for (const auto& raw : collection.rawFiles)
                 if (raw.relativePath.rfind("Assets/Plugins/",0) == 0 && !writer.AddFileFromDisk(raw.relativePath,raw.hostPath,error)) return false;
             const auto sorting = context.projectAssetsPath / "Settings" / "SpriteSortingLayers.json";
-            if (std::filesystem::exists(sorting) && !writer.AddFileFromDisk("Assets/Settings/SpriteSortingLayers.json", sorting, error)) return false;
+            // Optional input: its absence is not an error, so the reason is not surfaced.
+            if (NLS::Core::FilesystemQuery::Exists(sorting).value && !writer.AddFileFromDisk("Assets/Settings/SpriteSortingLayers.json", sorting, error)) return false;
         }
         const auto packagePath = packagesDirectory / packageFileName;
-        NLS::Core::Assets::NpakWriteOptions options;
+        NLS::Core::NpakWriteOptions options;
         options.blockSize = 256u * 1024u;
         options.compressionLevel = 3;
         options.enableCompression = true;
@@ -295,7 +285,7 @@ bool WritePlayerDescriptor(
     BuildReport& report,
     std::string* error)
 {
-    NLS::Engine::Assets::PlayerDescriptor descriptor;
+    NLS::Engine::PlayerDescriptor descriptor;
     descriptor.playerId = context.product.playerId;
     descriptor.engineVersion = context.product.engineVersion;
     descriptor.targetId = BuildTargetId(context.profile.target);
@@ -325,20 +315,21 @@ bool WritePlayerDescriptor(
     const auto managedRuntimeConfig = context.stagingRoot / "Scripts" / "GameScripts.runtimeconfig.json";
     const auto managedAssembly = context.stagingRoot / "Scripts" / "GameScripts.dll";
     std::error_code existsError;
-    if (std::filesystem::is_regular_file(managedRuntimeConfig, existsError) &&
-        std::filesystem::is_regular_file(managedAssembly, existsError))
+    // Both must be present before either path is declared; && preserves that.
+    if (NLS::Core::FilesystemQuery::IsRegularFile(managedRuntimeConfig).value &&
+        NLS::Core::FilesystemQuery::IsRegularFile(managedAssembly).value)
     {
         descriptor.scripts.managedRuntimeConfig = "Scripts/GameScripts.runtimeconfig.json";
         descriptor.scripts.managedAssembly = "Scripts/GameScripts.dll";
     }
     const auto dotnetRoot = context.stagingRoot / "Runtime" / "dotnet";
-    if (std::filesystem::is_directory(dotnetRoot, existsError))
+    if (NLS::Core::FilesystemQuery::IsDirectory(dotnetRoot).value)
         descriptor.scripts.dotnetRoot = "Runtime/dotnet";
     const auto scriptApi = context.stagingRoot / "Scripts" / "Api";
-    if (std::filesystem::is_directory(scriptApi, existsError))
+    if (NLS::Core::FilesystemQuery::IsDirectory(scriptApi).value)
         descriptor.scripts.scriptApiDirectory = "Scripts/Api";
 
-    const auto destination = context.stagingRoot / NLS::Engine::Assets::PlayerDescriptor::FileName();
+    const auto destination = context.stagingRoot / NLS::Engine::PlayerDescriptor::FileName();
     if (!descriptor.Save(destination, error))
         return false;
 
@@ -347,62 +338,6 @@ bool WritePlayerDescriptor(
 }
 } // namespace
 
-bool ExpandStagedPrefabScenes(
-    const BuildContext& context,
-    const DependencyCollectionResult& collection,
-    std::string* error)
-{
-    namespace S = NLS::Engine::Serialize;
-    namespace A = NLS::Core::Assets;
-    const auto assets = context.stagingRoot / "Data/User/Assets";
-    const NLS::Engine::Assets::PrefabGraphResolver resolver = [&](const S::ObjectIdentifier& reference, std::string& message)
-        -> std::optional<S::ObjectGraphDocument>
-    {
-        const auto hint = NLS::Engine::Assets::ExtractPrefabAssetReferenceSubAssetKeyHint(reference.filePath);
-        const auto found = std::find_if(collection.manifest.entries.begin(), collection.manifest.entries.end(), [&](const auto& entry)
-        {
-            return entry.assetId.GetGuid() == reference.guid && entry.artifactType == A::ArtifactType::Prefab &&
-                ((reference.localIdentifierInFile && S::MakeLocalIdentifierInFile(reference.guid, entry.subAssetKey) == reference.localIdentifierInFile) ||
-                 (!hint.empty() && entry.subAssetKey == hint) || (!reference.localIdentifierInFile && hint.empty()));
-        });
-        if (found == collection.manifest.entries.end())
-        { message = "Prefab is absent from the cooked dependency closure: " + reference.guid.ToString() + "#" + hint; return {}; }
-        const auto collected = std::find_if(collection.artifacts.begin(), collection.artifacts.end(), [&](const auto& artifact)
-        { return artifact.artifactPath == found->artifactPath; });
-        const auto path = collected == collection.artifacts.end()
-            ? BuildDependencyCollector::ResolveArtifactHostPath(context.projectRoot, found->artifactPath) : collected->hostPath;
-        std::ifstream input(path, std::ios::binary);
-        if (!input) { message = "Cannot read cooked Prefab: " + path.string(); return {}; }
-        const std::vector<uint8_t> bytes(std::istreambuf_iterator<char>(input), {});
-        const auto native = A::ReadNativeArtifactContainer(bytes, A::ArtifactType::Prefab, 1u);
-        if (!native || native->metadata.sourceAssetId != found->assetId || native->metadata.subAssetKey != found->subAssetKey)
-        { message = "Invalid cooked Prefab identity or payload: " + path.string(); return {}; }
-        auto document = S::ObjectGraphReader::Read(std::string(native->payload.begin(), native->payload.end()));
-        if (!document) message = "Invalid cooked Prefab graph: " + path.string();
-        return document;
-    };
-    std::error_code filesystemError;
-    for (const auto& file : std::filesystem::recursive_directory_iterator(assets, filesystemError))
-    {
-        if (filesystemError) { if (error) *error = filesystemError.message(); return false; }
-        if (!file.is_regular_file()) continue;
-        auto extension = file.path().extension().string();
-        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char value) { return char(std::tolower(value)); });
-        if (extension != ".scene") continue;
-        auto document = S::ObjectGraphReader::Read(ReadTextFileOrEmpty(file.path()));
-        if (!document) { if (error) *error = "Invalid staged scene: " + file.path().string(); return false; }
-        if (document->prefabInstances.empty()) continue;
-        std::string message;
-        if (!NLS::Engine::Assets::ExpandPrefabInstances(*document, resolver, message))
-        { if (error) *error = file.path().string() + ": " + message; return false; }
-        std::ofstream output(file.path(), std::ios::binary | std::ios::trunc);
-        output << S::ObjectGraphWriter::Write(*document);
-        if (!output) { if (error) *error = "Cannot write expanded runtime scene: " + file.path().string(); return false; }
-    }
-    if (filesystemError) { if (error) *error = filesystemError.message(); return false; }
-    return true;
-}
-
 bool StageContent(
     const BuildContext& context,
     const DependencyCollectionResult& collection,
@@ -410,9 +345,13 @@ bool StageContent(
     std::vector<std::string>& contentPackages,
     std::string* error)
 {
-    if (!WriteRawAssets(context, error))
+    if (collection.manifest.schemaVersion != Engine::kPathNameManifestVersion)
+    {
+        if (error)
+            *error = "Player staging requires a serialized path-based manifest.";
         return false;
-    if (!ExpandStagedPrefabScenes(context, collection, error))
+    }
+    if (!WriteRawAssets(context, error))
         return false;
     if (!WriteRuntimeManifest(context, collection, error))
         return false;
@@ -451,7 +390,7 @@ bool VerifyStagedContent(
     {
         const auto packagePath = context.stagingRoot / "Data" / "User" / "Packages" / package;
         std::string openError;
-        auto archive = NLS::Core::Assets::NpakArchive::Open(packagePath, &openError);
+        auto archive = NLS::Core::NpakArchive::Open(packagePath, &openError);
         if (!archive.has_value())
         {
             if (error != nullptr)
@@ -475,28 +414,26 @@ bool VerifyStagedContent(
     const auto manifestPath = context.stagingRoot / "Data" / "User" / "RuntimeAssetManifest.json";
     const auto manifestText = ReadTextFileOrEmpty(manifestPath);
     std::string manifestError;
-    auto manifest = NLS::Engine::Assets::DeserializeRuntimeAssetManifest(manifestText, &manifestError);
+    auto manifest = NLS::Engine::DeserializeRuntimeAssetManifest(manifestText, &manifestError);
     if (!manifest.has_value())
     {
         if (error != nullptr)
             *error = "runtime manifest verification failed: " + manifestError;
         return false;
     }
-    if (NLS::Core::Assets::InferAssetType(context.profile.startScene) == NLS::Core::Assets::AssetType::ECSScene)
+    const bool ecs = Core::InferAssetType(context.profile.startScene) == Core::AssetType::ECSScene;
+    const auto ini = ReadTextFileOrEmpty(context.stagingRoot / "Data/User/Game.ini");
+    const Engine::RuntimeAssetDatabase database(*manifest);
+    const auto* files = database.PlayerFiles();
+    const auto* start = files ? files->ResolveRoot(ReadIniValue(ini, "start_scene_file", ""), ReadIniValue(ini, "start_scene_local_id", ""), ecs ? Core::ArtifactType::ECSScene : Core::ArtifactType::Scene) : nullptr;
+    if (!start || StartSceneAssetPath(start->sourcePath) != StartSceneAssetPath(context.profile.startScene))
     {
-        const auto ini = ReadTextFileOrEmpty(context.stagingRoot / "Data/User/Game.ini");
-        const auto id = NLS::Guid::TryParse(ReadIniValue(ini, "start_scene_asset", ""));
-        const auto key = ReadIniValue(ini, "start_scene_subasset", "");
-        const auto found = id ? std::find_if(manifest->entries.begin(), manifest->entries.end(), [&](const auto& entry)
-            { return entry.assetId == NLS::Core::Assets::AssetId(*id) && entry.subAssetKey == key &&
-                entry.artifactType == NLS::Core::Assets::ArtifactType::ECSScene && entry.loaderId == "ecs-scene"; }) : manifest->entries.end();
-        if (found == manifest->entries.end())
-        {
-            if (error) *error = "ECS start-scene identity does not resolve to a scene in the runtime manifest";
-            return false;
-        }
-        report.cachedStages.push_back("ecs-start-scene-present");
+        if (error)
+            *error = ecs ? "ECS start-scene identity does not resolve to the configured root." : "Start scene identity does not resolve to the configured root.";
+        return false;
     }
+    if (ecs)
+        report.cachedStages.push_back("ecs-start-scene-present");
     size_t missingArtifacts = 0u;
     for (const auto& entry : manifest->entries)
     {
@@ -513,21 +450,16 @@ bool VerifyStagedContent(
     }
 
     // 3. The player descriptor must exist and describe the same build.
-    const auto descriptorPath = context.stagingRoot / NLS::Engine::Assets::PlayerDescriptor::FileName();
+    const auto descriptorPath = context.stagingRoot / NLS::Engine::PlayerDescriptor::FileName();
     std::string descriptorError;
-    const auto descriptor = NLS::Engine::Assets::PlayerDescriptor::Load(descriptorPath, &descriptorError);
+    const auto descriptor = NLS::Engine::PlayerDescriptor::Load(descriptorPath, &descriptorError);
     if (!descriptor.has_value())
     {
         if (error != nullptr)
             *error = descriptorError;
         return false;
     }
-    if (!context.profile.startScene.empty() &&
-        std::filesystem::exists(context.stagingRoot / "Data" / "User" / "Assets" /
-            std::filesystem::path(StartSceneAssetPath(context.profile.startScene))))
-    {
-        report.cachedStages.push_back("start-scene-present");
-    }
+    report.cachedStages.push_back("start-scene-present");
 
     if (missingArtifacts > 0u)
     {
@@ -553,7 +485,8 @@ bool StageSymbols(
     for (const auto& symbolFile : symbolFiles)
     {
         std::error_code symbolError;
-        if (!std::filesystem::is_regular_file(symbolFile, symbolError))
+        // The copy below reports its own failure, so a missing symbol file just skips.
+        if (!NLS::Core::FilesystemQuery::IsRegularFile(symbolFile).value)
             continue;
         if (!CopyFileEnsuringDirectory(symbolFile, symbolsDirectory / symbolFile.filename(), error))
             return false;
@@ -582,7 +515,6 @@ void WriteLicenseInventory(const BuildContext& context, BuildReport& report)
     output << "zstd 1.5.6 (BSD-3-Clause / GPL-2.0 dual license)\n";
     output << "assimp (BSD-3-Clause)\n";
     output << "glfw (Zlib)\n";
-    output << "ImGui (MIT)\n";
     output << "Lua 5.4 (MIT)\n";
     output << "PhysX (BSD-3-Clause)\n";
     output << "spirv-cross (Apache-2.0)\n";
@@ -597,4 +529,4 @@ void WriteLicenseInventory(const BuildContext& context, BuildReport& report)
         "Third-party license inventory written.",
         destination.string());
 }
-} // namespace NLS::Build::Detail
+} // namespace NLS::Build

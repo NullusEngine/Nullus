@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
@@ -50,7 +50,6 @@ bool CanBorrowBudgetForForwardProgress(const AssetThumbnailRenderWorkKind kind)
 bool CanRetryOversizedWork(const AssetThumbnailRenderWorkKind kind)
 {
     return kind == AssetThumbnailRenderWorkKind::PreviewWarmup ||
-        kind == AssetThumbnailRenderWorkKind::LightGpuPreview ||
         kind == AssetThumbnailRenderWorkKind::GpuPreviewContinuation ||
         kind == AssetThumbnailRenderWorkKind::HeavyGpuPreview;
 }
@@ -127,6 +126,7 @@ void AssetThumbnailRenderScheduler::BeginFrame(
     m_previousFrameOverTarget = previousFrameOverTarget;
     m_gpuPreviewContinuationStartedThisFrame = false;
     m_backgroundGenerationStartedThisFrame = false;
+    m_lightGpuPreviewStartedThisFrame = false;
     m_activeWork.reset();
     m_frameInitialized = true;
 }
@@ -176,23 +176,25 @@ bool AssetThumbnailRenderScheduler::TryBeginLightGpuPreview(
     const AssetBrowserLightGpuThumbnailPumpInput& input)
 {
     SetLastRejection(AssetThumbnailRenderScheduleRejection::None);
-    auto scheduledInput = input;
-    scheduledInput.nextAllowedSeconds = m_nextLightGpuPreviewTime;
-    if (!PlanAssetBrowserLightGpuThumbnailPump(scheduledInput).shouldPump)
+    if (!PlanAssetBrowserLightGpuThumbnailPump(input).shouldPump)
     {
         if (input.interactive)
             SetLastRejection(AssetThumbnailRenderScheduleRejection::InteractiveSuppressed);
-        else if (!input.allowGpuPreviewStart || !input.hasQueuedWork ||
-            !input.hasPreviewRenderer || input.standardPbrShaderPassPrewarmPending)
-            SetLastRejection(AssetThumbnailRenderScheduleRejection::WorkNotAllowed);
-        else if (input.nowSeconds < input.deferredUntilSeconds ||
-            input.nowSeconds < scheduledInput.nextAllowedSeconds)
+        else if (input.nowSeconds < input.deferredUntilSeconds)
             SetLastRejection(AssetThumbnailRenderScheduleRejection::NextAllowedTime);
         else
             SetLastRejection(AssetThumbnailRenderScheduleRejection::WorkNotAllowed);
         return false;
     }
-    return TryBeginWork(AssetThumbnailRenderWorkKind::LightGpuPreview);
+    if (m_lightGpuPreviewStartedThisFrame)
+    {
+        SetLastRejection(AssetThumbnailRenderScheduleRejection::WorkNotAllowed);
+        return false;
+    }
+    if (!TryBeginWork(AssetThumbnailRenderWorkKind::LightGpuPreview))
+        return false;
+    m_lightGpuPreviewStartedThisFrame = true;
+    return true;
 }
 
 bool AssetThumbnailRenderScheduler::TryBeginHeavyGpuPreview(
@@ -341,15 +343,6 @@ void AssetThumbnailRenderScheduler::FinishActiveWork(
     FinishWork(kind, elapsedMicroseconds, madeProgress);
 }
 
-void AssetThumbnailRenderScheduler::RecordLightGpuPreviewResult(
-    const bool producedResult,
-    const double nowSeconds,
-    const double defaultDelaySeconds)
-{
-    if (producedResult)
-        m_nextLightGpuPreviewTime = nowSeconds + defaultDelaySeconds;
-}
-
 void AssetThumbnailRenderScheduler::RecordHeavyGpuPreviewResult(
     const bool producedResult,
     const bool pending,
@@ -417,11 +410,6 @@ uint64_t AssetThumbnailRenderScheduler::GetEstimatedWorkMicroseconds(
     const AssetThumbnailRenderWorkKind kind) const
 {
     return m_estimatedWorkMicroseconds[WorkKindIndex(kind)];
-}
-
-double AssetThumbnailRenderScheduler::GetNextLightGpuPreviewTime() const
-{
-    return m_nextLightGpuPreviewTime;
 }
 
 double AssetThumbnailRenderScheduler::GetNextHeavyGpuPreviewTime() const
@@ -498,10 +486,10 @@ bool AssetThumbnailRenderScheduler::TryBeginWork(
     const bool canAdvanceQueuedContinuation =
         kind == AssetThumbnailRenderWorkKind::GpuPreviewContinuation &&
         !m_gpuPreviewContinuationStartedThisFrame;
-    if (estimate > remaining &&
-        !canBorrowForProgress &&
-        !canAdvanceBackgroundLane &&
-        !canAdvanceQueuedContinuation)
+    // Startup shader compilation shares this estimate with cheap follow-up work.
+    // A completion poll may already have used a small part of an otherwise idle frame.
+    const bool canStartLightPreview = kind == AssetThumbnailRenderWorkKind::LightGpuPreview && !m_interactive && remaining > m_frameBudgetMicroseconds / 2u;
+    if (estimate > remaining && !canStartLightPreview && !canBorrowForProgress && !canAdvanceBackgroundLane && !canAdvanceQueuedContinuation)
     {
         const auto index = WorkKindIndex(kind);
         if (!m_interactive &&

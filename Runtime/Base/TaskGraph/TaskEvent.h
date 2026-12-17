@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <mutex>
 
-namespace NLS::Base::TaskGraph
+namespace NLS::Base
 {
     /**
      * Manual-reset event used by named-thread task queues and frame completion.

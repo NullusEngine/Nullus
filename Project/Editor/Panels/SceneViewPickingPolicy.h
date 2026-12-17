@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
     enum class HitProxyPickingRequestKind : uint8_t
     {
@@ -120,9 +120,8 @@ namespace NLS::Editor::Panels
         bool mouseOverView,
         bool wantTextInput)
     {
-        return shortcutsWindowOpen ||
-            wantTextInput ||
-            (isAnyItemActive && !mouseOverView);
+        (void)mouseOverView;
+        return shortcutsWindowOpen || wantTextInput || isAnyItemActive;
     }
 
     inline bool ShouldResolvePendingSceneClickPick(

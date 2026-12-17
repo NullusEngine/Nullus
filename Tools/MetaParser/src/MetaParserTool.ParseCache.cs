@@ -11,7 +11,20 @@ internal static partial class MetaParserTool
 {
     private sealed record ParseCacheStatistics(int Hits = 0, int Misses = 0, int SharedHits = 0, int TotalJobs = 0);
     private sealed record ParseBatch(
-        Dictionary<string, List<ReflectTypeInfo>> Types, ParseCacheStatistics Cache, List<CppSourceFile> Sources);
+        Dictionary<string, List<ReflectTypeInfo>> Types, ParseCacheStatistics Cache, List<CppSourceFile> Sources)
+    {
+        public ParseBatch Append(ParseBatch next)
+        {
+            foreach (var pair in next.Types)
+                Types.Add(pair.Key, pair.Value);
+            Sources.AddRange(next.Sources);
+            return this with
+            {
+                Cache = new ParseCacheStatistics(Cache.Hits + next.Cache.Hits, Cache.Misses + next.Cache.Misses,
+                    Cache.SharedHits + next.Cache.SharedHits, next.Cache.TotalJobs)
+            };
+        }
+    }
     private sealed record ParseCacheEnvelope(string Checksum, string Payload);
     private sealed record ParseSearchInput(string Path, string Hash);
     private sealed record ParseCacheEntry(
@@ -20,7 +33,7 @@ internal static partial class MetaParserTool
 
     private sealed class HeaderParseCache
     {
-        private const int Version = 1;
+        private const int Version = 4;
         private static readonly Lazy<string> NativeIdentity = new(() =>
         {
             var directories = new[] { AppContext.BaseDirectory }
@@ -43,12 +56,12 @@ internal static partial class MetaParserTool
         private readonly string _sharedContext = string.Empty;
         private readonly HashSet<string> _visibilityDefines;
         private readonly List<string> _searchRoots;
-        private readonly ConcurrentDictionary<string, Lazy<string>> _hashes = new(PathComparer);
-        private readonly ConcurrentDictionary<string, Lazy<string>> _trees = new(PathComparer);
-        private readonly ConcurrentDictionary<string, Lazy<string>> _ancestors = new(PathComparer);
-        private readonly ConcurrentDictionary<string, string> _texts = new(PathComparer);
-        private readonly ConcurrentDictionary<string, Lazy<SourceVisibilityAnalysis>> _sourceAnalyses = new(PathComparer);
-        private readonly CacheLookupMemo _lookups = new(new CacheLookupProfile());
+        private readonly ConcurrentDictionary<string, Lazy<string>> _hashes;
+        private readonly ConcurrentDictionary<string, Lazy<string>> _trees;
+        private readonly ConcurrentDictionary<string, Lazy<string>> _ancestors;
+        private readonly ConcurrentDictionary<string, string> _texts;
+        private readonly ConcurrentDictionary<string, Lazy<SourceVisibilityAnalysis>> _sourceAnalyses;
+        private readonly CacheLookupMemo _lookups;
         private readonly ConcurrentDictionary<string, CppSourceFile> _used = new(PathComparer);
         private readonly int _totalJobs;
         private bool _enabled;
@@ -58,23 +71,20 @@ internal static partial class MetaParserTool
         public ParseCacheStatistics Statistics => new(_hits, _misses, _sharedHits, _totalJobs);
         public List<CppSourceFile> Sources => _used.Values.ToList();
 
-        public HeaderParseCache(PrecompileParams config, SharedParseInputs? shared = null)
+        public HeaderParseCache(PrecompileParams config, SharedParseInputs shared)
         {
             _config = config;
             _directory = Path.GetFullPath(Environment.GetEnvironmentVariable("NLS_META_PARSER_CACHE_DIR")
                 ?? (string.IsNullOrWhiteSpace(config.CacheDirectory)
                     ? Path.Combine(config.RootDir, "Library", "MetaParserCache") : config.CacheDirectory));
             _directoryPrefix = Path.TrimEndingDirectorySeparator(_directory) + Path.DirectorySeparatorChar;
-            if (shared is not null)
-            {
-                _hashes = shared.Hashes;
-                _texts = shared.Texts;
-                _sourceAnalyses = shared.SourceAnalyses;
-                var search = shared.ForCacheDirectory(_directory);
-                _trees = search.Trees;
-                _ancestors = search.Ancestors;
-                _lookups = search.Lookups;
-            }
+            _hashes = shared.Hashes;
+            _texts = shared.Texts;
+            _sourceAnalyses = shared.SourceAnalyses;
+            var search = shared.ForCacheDirectory(_directory);
+            _trees = search.Trees;
+            _ancestors = search.Ancestors;
+            _lookups = search.Lookups;
             _visibilityDefines = new HashSet<string>(config.VisibilityDefines, StringComparer.Ordinal);
             if (_visibilityDefines.Any(name => !Regex.IsMatch(name, @"^[A-Za-z_]\w*$", RegexOptions.CultureInvariant)))
                 throw new ArgumentException("VisibilityDefines must contain macro names without values.");

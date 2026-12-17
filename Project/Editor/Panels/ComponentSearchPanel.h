@@ -7,16 +7,15 @@
 #include <vector>
 
 #include <Eventing/Event.h>
-#include <UI/Widgets/AWidget.h>
+#include <UI/Core/UIElement.h>
+#include "Inspector/InspectorTypes.h"
 #include <Reflection/Type.h>
 #include <Scripting/ScriptTypes.h>
-
-struct ImVec2;
 
 namespace NLS::Engine
 {
   class GameObject;
-  namespace Components { class Component; }
+  class Component;
 }
 
 namespace NLS::Scripting
@@ -24,7 +23,7 @@ namespace NLS::Scripting
 class ScriptRuntime;
 }
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
 struct ComponentSearchEntry
 {
@@ -53,7 +52,7 @@ enum class ComponentPickerViewMode
     SearchResults
 };
 
-class ComponentSearchPanel : public NLS::UI::Widgets::AWidget
+class ComponentSearchPanel
 {
 public:
     ComponentSearchPanel();
@@ -65,7 +64,9 @@ public:
     void NotifyGameObjectComponentsChanged();
 
     Engine::GameObject* GetTargetGameObject() const;
-    void SetAnchorRect(const ImVec2& p_min, const ImVec2& p_max);
+    std::unique_ptr<UI::UIElement> BuildContent(float width, float height);
+    bool IsOpen() const { return m_open; }
+    void ClosePopup() { m_open = false; }
 
     static std::string NormalizeSearchText(std::string_view p_value);
     static std::string MakeDisplayName(const meta::Type& p_type);
@@ -73,7 +74,7 @@ public:
     static std::vector<meta::Type> GetRequiredComponentTypes(const meta::Type& p_type);
     static bool IsTypeAddableToGameObject(const meta::Type& p_type, const Engine::GameObject* p_GameObject);
     static std::string GetAddabilityReason(const meta::Type& p_type, const Engine::GameObject* p_gameObject);
-    static std::string GetRemovalBlockReason(const Engine::Components::Component* p_component);
+    static std::string GetRemovalBlockReason(const Engine::Component* p_component);
     static std::vector<ComponentSearchEntry> BuildComponentEntries(
         Engine::GameObject* p_GameObject,
         std::string_view p_query = {},
@@ -85,34 +86,17 @@ public:
 
     NLS::Event<> ComponentAddedEvent;
 
-protected:
-    void _Draw_Impl() override;
-
 private:
-    void ClosePopup();
-    bool TryCommitEntry(const ComponentSearchEntry& p_entry);
-    void DrawCategoryNodes(const std::vector<ComponentCategoryNode>& p_nodes);
-    void DrawCategoryNode(const ComponentCategoryNode& p_node);
-    void DrawMenuEntry(const ComponentSearchEntry& p_entry);
-    void DrawSearchResults();
-    void DrawSearchEntry(const ComponentSearchEntry& p_entry);
-    void SyncQueryFromBuffer();
+    bool TryCommitEntry(const ComponentSearchEntry& entry);
     void SetStatusMessage(std::string p_message, bool p_isError);
 
 private:
-    Engine::GameObject* m_targetGameObject = nullptr;
+    InspectorTargetHandle m_target;
     std::vector<ComponentSearchEntry> m_entries;
     std::vector<ComponentCategoryNode> m_categories;
     std::string m_query;
     std::string m_statusMessage;
     bool m_statusIsError = false;
-    bool m_popupRequested = false;
-    bool m_popupOpen = false;
-    bool m_popupDismissRequested = false;
-    float m_anchorMinX = 0.0f;
-    float m_anchorMinY = 0.0f;
-    float m_anchorMaxX = 0.0f;
-    float m_anchorMaxY = 0.0f;
-    char m_queryBuffer[256] = {};
+    bool m_open = false;
 };
-} // namespace NLS::Editor::Panels
+} // namespace NLS::Editor

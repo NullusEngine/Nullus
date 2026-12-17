@@ -11,7 +11,7 @@
 #include "Rendering/Settings/EProjectionMode.h"
 #include "Rendering/Entities/Entity.h"
 
-namespace NLS::Render::Entities
+namespace NLS::Render
 {
 	/**
 	* Represents a camera. Wraps projection and view calculation based on applied rotation and the given positions
@@ -122,17 +122,17 @@ namespace NLS::Render::Entities
 		/**
 		* Returns the cached frustum
 		*/
-		const NLS::Render::Data::Frustum& GetFrustum() const;
+		const NLS::Render::Frustum& GetFrustum() const;
 
 		/**
 		* Returns the frustum of the camera used for lights culling
 		*/
-		const NLS::Render::Data::Frustum* GetGeometryFrustum() const;
+		const NLS::Render::Frustum* GetGeometryFrustum() const;
 
 		/**
 		* Returns the frustum of the camera used for lights culling
 		*/
-		const NLS::Render::Data::Frustum* GetLightFrustum() const;
+		const NLS::Render::Frustum* GetLightFrustum() const;
 
 		/**
 		* Returns true if the frustum culling for geometry is enabled
@@ -147,7 +147,7 @@ namespace NLS::Render::Entities
 		/**
 		* Returns the current projection mode
 		*/
-		NLS::Render::Settings::EProjectionMode GetProjectionMode() const;
+		NLS::Render::EProjectionMode GetProjectionMode() const;
 
 		/**
 		* Returns the layer mask rendered by this view.
@@ -235,22 +235,29 @@ namespace NLS::Render::Entities
 		* Defines the projection mode the camera should adopt
 		* @param p_projectionMode
 		*/
-		void SetProjectionMode(NLS::Render::Settings::EProjectionMode p_projectionMode);
+		void SetProjectionMode(NLS::Render::EProjectionMode p_projectionMode);
 
 		/**
 		* Defines the layer mask rendered by this view.
 		*/
 		void SetVisibleLayerMask(uint32_t p_layerMask);
+            // 0: historical camera-view depth. 1: larger dot(world, axis) draws
+            // first. A (0,1,0) axis therefore puts lower Y objects in front.
+            void SetTransparencySortMode(int mode);
+            int GetTransparencySortMode() const { return m_transparencySortMode; }
+            void SetTransparencySortAxis(Maths::Vector3 axis);
+            Maths::Vector3 GetTransparencySortAxis() const { return m_transparencySortAxis; }
+            float GetTransparencySortDistance(Maths::Vector3 worldPosition) const;
 
 	private:
 		Maths::Matrix4 CalculateProjectionMatrix(uint16_t p_windowWidth, uint16_t p_windowHeight) const;
 		Maths::Matrix4 CalculateViewMatrix() const;
 
 	private:
-		NLS::Render::Data::Frustum m_frustum;
+		NLS::Render::Frustum m_frustum;
 		Maths::Matrix4 m_viewMatrix;
 		Maths::Matrix4 m_projectionMatrix;
-		NLS::Render::Settings::EProjectionMode m_projectionMode;
+		NLS::Render::EProjectionMode m_projectionMode;
 
 		float m_fov;
 		float m_size;
@@ -268,5 +275,7 @@ namespace NLS::Render::Entities
 		bool m_clearStencilBuffer;
 
 		uint32_t m_visibleLayerMask;
+            int m_transparencySortMode=0;
+            Maths::Vector3 m_transparencySortAxis{0,1,0};
 	};
 }

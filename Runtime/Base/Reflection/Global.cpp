@@ -71,8 +71,9 @@ namespace NLS::meta
 
     bool Global::SetValue(const Argument &value) const
     {
-        // read only?
-        if (IsValid( ) && m_setter != nullptr)
+        // See Field::SetValue: the setter reads through the declared type, so
+        // only an exact-typed argument is a valid write.
+        if (IsValid( ) && m_setter != nullptr && value.GetType( ) == GetType( ))
         {
             m_setter->SetValue( value );
 

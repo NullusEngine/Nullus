@@ -30,6 +30,62 @@ internal static partial class MetaParserTool
         return headers;
     }
 
+    private static List<string> RequiredCatalogHeaders(
+        PreparedTarget target, ParseBatch parsed, HashSet<string> pending,
+        IReadOnlyList<ReflectTypeInfo> types, string[] extensions, ReflectionTypeCatalog catalog)
+    {
+        var sources = parsed.Sources.Select(source => source.Path).ToHashSet(PathComparer);
+        var bases = parsed.Types.Values.SelectMany(group => group).SelectMany(type => type.Bases).Distinct().ToArray();
+
+        // Unqualified lookup depends on global ambiguity. Without a complete inclusion graph
+        // (for example an uncached parse), preserve the full catalog as well.
+        if (parsed.Types.Keys.Any(header => !sources.Contains(header))
+            || bases.Select(info => info.TypeName).Concat(extensions).Any(name => !name.Contains("::", StringComparison.Ordinal)))
+            return pending.ToList();
+
+        var candidates = new HashSet<string>(PathComparer);
+        foreach (var parent in bases)
+        {
+            if (!string.IsNullOrWhiteSpace(parent.SourceFilePath))
+            {
+                if (pending.Contains(parent.SourceFilePath))
+                    candidates.Add(parent.SourceFilePath);
+            }
+            else if (!catalog.ReflectedBaseTypeNames.ContainsKey(NormalizeTypeName(parent.TypeName)))
+            {
+                candidates.UnionWith(pending.Where(sources.Contains));
+            }
+        }
+
+        // Forward declarations and editor registrations can name types outside the include graph.
+        var missing = extensions.Where(name => !catalog.ReflectedBaseTypeNames.ContainsKey(name))
+            .Select(ExtractSimpleClassName).ToHashSet(StringComparer.Ordinal);
+        foreach (var field in types.SelectMany(type => type.Fields))
+        {
+            if (IsSupportedReflectionFieldType(field.TypeName, catalog.SupportedTypeNames, out _))
+                continue;
+            var name = NormalizePropertyTypeName(field.TypeName);
+            while (TryGetArrayElementType(name, out var item))
+                name = NormalizePropertyTypeName(item);
+            if (TryGetObjectRefElementType(name, out var reference))
+                name = NormalizePropertyTypeName(reference);
+            missing.Add(ExtractSimpleClassName(name));
+        }
+        if (missing.Count > 0)
+        {
+            foreach (var name in missing)
+            {
+                var matches = pending.Where(header => target.RuntimeHeaders[header].Contains(name, StringComparison.Ordinal)).ToList();
+                var included = matches.Where(sources.Contains).ToList();
+                candidates.UnionWith(included.Count > 0 ? included : matches);
+            }
+            // A macro may construct the name. Only Clang can decide whether a declaration is active.
+            if (candidates.Count == 0)
+                return pending.ToList();
+        }
+        return candidates.ToList();
+    }
+
     private static ReflectionTypeCatalog BuildReflectionTypeCatalog(
         string rootDir,
         IReadOnlyList<ReflectTypeInfo> types,
@@ -47,8 +103,8 @@ internal static partial class MetaParserTool
         AddSupportedReflectionType(catalog, "NLS::NamedObject");
         catalog.ReflectedDirectBaseTypeNames["NLS::NamedObject"] = ["NLS::Object"];
 
-        foreach (var pptrTargetTypeName in BuildSupportedPPtrObjectTargetTypeNames(rootDir))
-            AddSupportedReflectionType(catalog, pptrTargetTypeName);
+        foreach (var objectRefTargetTypeName in BuildSupportedObjectRefTargetTypeNames(rootDir))
+            AddSupportedReflectionType(catalog, objectRefTargetTypeName);
 
         foreach (var type in types)
         {
@@ -61,7 +117,9 @@ internal static partial class MetaParserTool
             foreach (var externalTypeName in ExtractExternalReflectionTypeNames(headerText))
                 AddSupportedReflectionType(catalog, externalTypeName);
 
-            foreach (var reflectedType in parsedHeaders[headerPath])
+            if (!parsedHeaders.TryGetValue(headerPath, out var headerTypes))
+                continue;
+            foreach (var reflectedType in headerTypes)
             {
                 AddSupportedReflectionType(catalog, reflectedType.QualifiedName);
                 reflectedTypes.Add(reflectedType);
@@ -74,21 +132,21 @@ internal static partial class MetaParserTool
         return catalog;
     }
 
-    private static HashSet<string> BuildSupportedPPtrObjectTargetTypeNames(string rootDir)
+    private static HashSet<string> BuildSupportedObjectRefTargetTypeNames(string rootDir)
     {
         var supportedTypeNames = new HashSet<string>(StringComparer.Ordinal);
-        var pptrResourceTypesPath = Path.Combine(rootDir, "Runtime", "Engine", "Serialize", "PPtrResourceTypes.h");
-        if (!File.Exists(pptrResourceTypesPath))
+        var objectRefResourceTypesPath = Path.Combine(rootDir, "Runtime", "Engine", "Serialize", "ObjectRefResourceTypes.h");
+        if (!File.Exists(objectRefResourceTypesPath))
             return supportedTypeNames;
 
-        var headerText = StripCommentsAndDisabledPreprocessorBlocks(File.ReadAllText(pptrResourceTypesPath));
+        var headerText = StripCommentsAndDisabledPreprocessorBlocks(File.ReadAllText(objectRefResourceTypesPath));
         var targetsMacro = Regex.Match(
             headerText,
-            @"#define\s+NLS_ENGINE_SERIALIZE_PPTR_RESOURCE_TARGETS\s*\(\s*APPLY\s*\)(?<body>(?:\s*\\\s*\r?\n\s*APPLY\s*\((?:\\\s*\r?\n|[^\r\n)])*\))+)",
+            @"#define\s+NLS_ENGINE_SERIALIZE_OBJECT_REF_RESOURCE_TARGETS\s*\(\s*APPLY\s*\)(?<body>(?:\s*\\\s*\r?\n\s*APPLY\s*\((?:\\\s*\r?\n|[^\r\n)])*\))+)",
             RegexOptions.Multiline);
         if (!targetsMacro.Success)
             throw new InvalidOperationException(
-                $"Failed to parse NLS_ENGINE_SERIALIZE_PPTR_RESOURCE_TARGETS from '{pptrResourceTypesPath}'.");
+                $"Failed to parse NLS_ENGINE_SERIALIZE_OBJECT_REF_RESOURCE_TARGETS from '{objectRefResourceTypesPath}'.");
 
         foreach (Match target in Regex.Matches(targetsMacro.Groups["body"].Value, @"APPLY\s*\(\s*(?<type>[^,\)]+)\s*,"))
             AddSupportedReflectionType(supportedTypeNames, target.Groups["type"].Value.Trim());
@@ -96,7 +154,7 @@ internal static partial class MetaParserTool
         if (supportedTypeNames.Count == 0)
         {
             throw new InvalidOperationException(
-                $"NLS_ENGINE_SERIALIZE_PPTR_RESOURCE_TARGETS in '{pptrResourceTypesPath}' did not contain any APPLY target entries.");
+                $"NLS_ENGINE_SERIALIZE_OBJECT_REF_RESOURCE_TARGETS in '{objectRefResourceTypesPath}' did not contain any APPLY target entries.");
         }
 
         return supportedTypeNames;
@@ -154,15 +212,15 @@ internal static partial class MetaParserTool
             return false;
         }
 
-        if (TryGetPPtrElementType(normalizedTypeName, out var pptrElementTypeName))
+        if (TryGetObjectRefElementType(normalizedTypeName, out var objectRefElementTypeName))
         {
-            if (IsSupportedPPtrObjectTargetType(pptrElementTypeName, supportedTypeNames))
+            if (IsSupportedObjectRefTargetType(objectRefElementTypeName, supportedTypeNames))
             {
                 reason = string.Empty;
                 return true;
             }
 
-            reason = $"PPtr object references require a supported external editor Object target type; '{pptrElementTypeName}' is not in the registered PPtr target set.";
+            reason = $"ObjectRef object references require a supported external editor Object target type; '{objectRefElementTypeName}' is not in the registered ObjectRef target set.";
             return false;
         }
 
@@ -203,20 +261,38 @@ internal static partial class MetaParserTool
         return !string.IsNullOrWhiteSpace(elementTypeName);
     }
 
-    private static bool TryGetPPtrElementType(string typeName, out string elementTypeName)
+    private static bool TryGetObjectRefElementType(string typeName, out string elementTypeName)
     {
-        const string PPtrPrefix = "NLS::Engine::Serialize::PPtr<";
-        if (!typeName.StartsWith(PPtrPrefix, StringComparison.Ordinal) || !typeName.EndsWith('>'))
+        // `Serialize` was flattened into NLS::Engine, so reflected spellings no longer
+        // carry the extra namespace segment. Old prefixes stay accepted for any
+        // header that has not been migrated yet.
+        const string ObjectRefPrefix = "NLS::Engine::ObjectRef<";
+        const string LegacyPPtrPrefix = "NLS::Engine::PPtr<";
+        const string OldObjectRefPrefix = "NLS::Engine::Serialize::ObjectRef<";
+        const string OldPPtrPrefix = "NLS::Engine::Serialize::PPtr<";
+
+        var objectRef = typeName.StartsWith(ObjectRefPrefix, StringComparison.Ordinal)
+            || typeName.StartsWith(OldObjectRefPrefix, StringComparison.Ordinal);
+        var legacyPPtr = typeName.StartsWith(LegacyPPtrPrefix, StringComparison.Ordinal)
+            || typeName.StartsWith(OldPPtrPrefix, StringComparison.Ordinal);
+        if ((!objectRef && !legacyPPtr) || !typeName.EndsWith('>'))
         {
             elementTypeName = string.Empty;
             return false;
         }
 
-        elementTypeName = typeName[PPtrPrefix.Length..^1].Trim();
+        var prefixLength = typeName.StartsWith(ObjectRefPrefix, StringComparison.Ordinal)
+            ? ObjectRefPrefix.Length
+            : typeName.StartsWith(OldObjectRefPrefix, StringComparison.Ordinal)
+                ? OldObjectRefPrefix.Length
+                : typeName.StartsWith(LegacyPPtrPrefix, StringComparison.Ordinal)
+                    ? LegacyPPtrPrefix.Length
+                    : OldPPtrPrefix.Length;
+        elementTypeName = typeName[prefixLength..^1].Trim();
         return !string.IsNullOrWhiteSpace(elementTypeName);
     }
 
-    private static bool IsSupportedPPtrObjectTargetType(string typeName, HashSet<string> supportedTypeNames)
+    private static bool IsSupportedObjectRefTargetType(string typeName, HashSet<string> supportedTypeNames)
     {
         var normalizedTypeName = NormalizePropertyTypeName(typeName);
         return supportedTypeNames.Contains(normalizedTypeName);

@@ -5,7 +5,7 @@
 #include <sstream>
 #include <utility>
 
-namespace NLS::Base::Profiling
+namespace NLS::Base
 {
 namespace
 {

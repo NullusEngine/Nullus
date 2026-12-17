@@ -8,7 +8,7 @@
 #include "Rendering/RHI/Core/RHIBinding.h"
 #include "Rendering/Resources/ShaderReflection.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	enum class ShaderBindingValidationSeverity : uint8_t
 	{
@@ -49,13 +49,13 @@ namespace NLS::Render::Resources
 	struct ShaderParameterBindingContract
 	{
 		std::string name;
-		RHI::BindingType type = RHI::BindingType::UniformBuffer;
+		BindingType type = BindingType::UniformBuffer;
 		uint32_t descriptorSet = 0u;
 		uint32_t registerSpace = 0u;
 		uint32_t binding = 0u;
 		uint32_t count = 1u;
 		uint32_t elementStride = 0u;
-		RHI::ShaderStageMask stageMask = RHI::ShaderStageMask::AllGraphics;
+		ShaderStageMask stageMask = ShaderStageMask::AllGraphics;
 		bool required = true;
 	};
 
@@ -74,7 +74,7 @@ namespace NLS::Render::Resources
 		std::string name;
 		ShaderParameterGroupKind groupKind = ShaderParameterGroupKind::Frame;
 		uint32_t descriptorSet = 0u;
-		RHI::BindingType type = RHI::BindingType::UniformBuffer;
+		BindingType type = BindingType::UniformBuffer;
 		uint32_t binding = 0u;
 		bool hasResource = true;
 		uint64_t resourceVersion = 0u;
@@ -84,7 +84,7 @@ namespace NLS::Render::Resources
 	NLS_RENDER_API ShaderBindingValidationResult ValidateShaderBindingReflection(
 		const ShaderReflection& reflection);
 
-	NLS_RENDER_API std::vector<RHI::RHIBindingLayoutDesc> BuildExplicitBindingLayoutDescsBySet(
+	NLS_RENDER_API std::vector<RHIBindingLayoutDesc> BuildExplicitBindingLayoutDescsBySet(
 		const ShaderReflection& reflection,
 		std::string_view debugNamePrefix);
 

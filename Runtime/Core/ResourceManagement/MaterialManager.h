@@ -13,15 +13,15 @@
 #include <optional>
 #include <unordered_set>
 
-namespace NLS::Core::ResourceManagement
+namespace NLS::Core
 {
 	/**
 	* ResourceManager of textures
 	*/
-class NLS_RESOURCE_MANAGEMENT_API MaterialManager : public AResourceManager<Render::Resources::Material>
+class NLS_RESOURCE_MANAGEMENT_API MaterialManager : public AResourceManager<Render::Material>
 	{
     public:
-        using Material = Render::Resources::Material;
+        using Material = Render::Material;
 
         ~MaterialManager();
 
@@ -32,7 +32,7 @@ class NLS_RESOURCE_MANAGEMENT_API MaterialManager : public AResourceManager<Rend
 		* @param p_path
 		*/
         virtual Material* CreateResource(const std::string& p_path) override;
-        Material* CreateResource(const std::string& p_path, const NLS::Render::Resources::Loaders::MaterialLoader::LoadOptions& options);
+        Material* CreateResource(const std::string& p_path, const NLS::Render::MaterialLoader::LoadOptions& options);
 
         static std::string ResolveResourcePath(const std::string& path);
 
@@ -155,7 +155,7 @@ class NLS_RESOURCE_MANAGEMENT_API MaterialManager : public AResourceManager<Rend
         static size_t GetTotalAsyncArtifactRequestCountForTesting();
         static size_t GetFailedAsyncArtifactRequestCountForTesting();
 #endif
-        void ClearShaderReferences(const NLS::Render::Resources::Shader* p_shader);
+        void ClearShaderReferences(const NLS::Render::Shader* p_shader);
 
     protected:
         void OnResourceRegistered(const std::string& p_path, Material* p_resource) override;

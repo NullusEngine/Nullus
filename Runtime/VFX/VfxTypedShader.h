@@ -15,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-namespace NLS::VFX::Typed
+namespace NLS::VFX
 {
 struct TypedShaderStage
 {
@@ -50,7 +50,7 @@ struct HlslGenerationOptions
     std::unordered_map<std::string,std::string> parameterExpressions;
 };
 
-inline bool GenerateTypedHlsl(const Graph& authored,const OptimizationResult& authoredLayout,
+inline bool GenerateTypedHlsl(const TypedGraph& authored,const OptimizationResult& authoredLayout,
     const TypeRegistry& types,std::span<const Attribute> attributes,
     std::string& source,std::string& error,std::span<const std::string> parameterOrder = {},
     std::string_view functionName = "VfxEvaluate",const HlslGenerationOptions& options = {})
@@ -58,7 +58,7 @@ inline bool GenerateTypedHlsl(const Graph& authored,const OptimizationResult& au
     source.clear();
     VFX::Graph declarations;declarations.dataInterfaces=authored.dataInterfaces;
     if(!ValidateGraphDeclarations(declarations,error))return false;
-    Graph scalarGraph; OptimizationResult scalarLayout; OptimizationStats scalarStats;
+    TypedGraph scalarGraph; OptimizationResult scalarLayout; OptimizationStats scalarStats;
     const bool aggregates=std::any_of(authored.nodes.begin(),authored.nodes.end(),[&](const auto& node)
     { const auto* type=types.Get(node.type);return node.operation==Operation::StructMake || node.operation==Operation::StructGet || (type && type->IsStruct()); });
     if(aggregates && (!LowerTypedAggregates(authored,types,scalarGraph,error) || !OptimizeGraph(scalarGraph,types,scalarLayout,scalarStats,error)))return false;
@@ -188,7 +188,7 @@ int VfxFloatToInt(float value)
     {
         return id < graph.nodes.size() ? types.Get(graph.nodes[id].type) : nullptr;
     };
-    const auto inputExpr = [&](const Node& node,uint32_t slot,uint32_t component) -> std::string
+    const auto inputExpr = [&](const TypedNode& node,uint32_t slot,uint32_t component) -> std::string
     {
         const auto input = node.inputs[slot];
         const auto* type = nodeType(input);
@@ -198,11 +198,11 @@ int VfxFloatToInt(float value)
         if (width == 1) return value+".x";
         return value+"."+std::string(1,"xyzw"[component < width ? component : 0]);
     };
-    const auto scalarExpr = [&](const Node& node,uint32_t slot) { return inputExpr(node,slot,0); };
+    const auto scalarExpr = [&](const TypedNode& node,uint32_t slot) { return inputExpr(node,slot,0); };
     // A typed register only carries a scalar in its x component, so a scalar
     // operand must be broadcast across the operation width. Without this a
     // vector multiplied by a scalar constant would only scale its x channel.
-    const auto operandExpr = [&](const Node& node,uint32_t slot,uint32_t outputWidth,bool integerOutput) -> std::string
+    const auto operandExpr = [&](const TypedNode& node,uint32_t slot,uint32_t outputWidth,bool integerOutput) -> std::string
     {
         const auto input = node.inputs[slot];
         const auto* type = nodeType(input);
@@ -458,7 +458,7 @@ int VfxFloatToInt(float value)
     return true;
 }
 
-inline bool GenerateTypedComputeHlsl(const Graph& graph,const OptimizationResult& layout,
+inline bool GenerateTypedComputeHlsl(const TypedGraph& graph,const OptimizationResult& layout,
     const TypeRegistry& types,std::span<const Attribute> attributes,ScriptStage stage,
     std::string& source,std::string& error,std::span<const std::string> parameterOrder = {})
 {
@@ -632,7 +632,7 @@ void Main(uint3 dispatchId : SV_DispatchThreadID)
     return true;
 }
 
-inline TypedShaderMap BuildTypedShaderMap(const Graph& graph,const OptimizationResult& layout,
+inline TypedShaderMap BuildTypedShaderMap(const TypedGraph& graph,const OptimizationResult& layout,
     const TypeRegistry& types,std::span<const Attribute> attributes,ScriptStage stage,std::string& error,
     std::span<const std::string> parameterOrder = {})
 {
@@ -647,4 +647,4 @@ inline TypedShaderMap BuildTypedShaderMap(const Graph& graph,const OptimizationR
     map.stages.push_back({entry,std::move(source)});
     return map;
 }
-} // namespace NLS::VFX::Typed
+} // namespace NLS::VFX

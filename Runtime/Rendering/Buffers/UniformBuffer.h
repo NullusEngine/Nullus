@@ -8,20 +8,20 @@
 #include "Rendering/RHI/Core/RHIResource.h"
 #include "Rendering/Settings/EAccessSpecifier.h"
 #include "RenderDef.h"
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 }
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 class RHIDevice;
 }
 
-namespace NLS::Render::Buffers
+namespace NLS::Render
 {
 struct ExplicitUniformBufferSnapshot
 {
-    std::shared_ptr<RHI::RHIBuffer> buffer;
+    std::shared_ptr<RHIBuffer> buffer;
     uint64_t offset = 0u;
     bool createdBuffer = false;
 };
@@ -38,13 +38,13 @@ public:
 private:
     friend class UniformBuffer;
     ExplicitUniformBufferSnapshot Allocate(
-        const std::shared_ptr<RHI::RHIDevice>& device,
+        const std::shared_ptr<RHIDevice>& device,
         const std::vector<uint8_t>& data,
         const std::string& debugName);
 
     ScopedUniformBufferSnapshotBatch* m_previous = nullptr;
-    std::shared_ptr<RHI::RHIDevice> m_device;
-    std::shared_ptr<RHI::RHIBuffer> m_page;
+    std::shared_ptr<RHIDevice> m_device;
+    std::shared_ptr<RHIBuffer> m_page;
     uint64_t m_cursor = 0u;
     bool m_failed = false;
 };
@@ -66,7 +66,7 @@ public:
         size_t p_size,
         uint32_t p_bindingPoint = 0,
         uint32_t p_offset = 0,
-        Settings::EAccessSpecifier p_accessSpecifier = Settings::EAccessSpecifier::DYNAMIC_DRAW);
+        EAccessSpecifier p_accessSpecifier = EAccessSpecifier::DYNAMIC_DRAW);
 
     /**
      * Destructor of the UniformBuffer
@@ -91,10 +91,10 @@ public:
 
     void SetRawData(const void* p_data, uint32_t size, size_t p_offset = 0);
     ExplicitUniformBufferSnapshot CreateExplicitSnapshot(const std::string& debugName = {}) const;
-    std::shared_ptr<RHI::RHIBuffer> CreateExplicitSnapshotBuffer(const std::string& debugName = {}) const;
+    std::shared_ptr<RHIBuffer> CreateExplicitSnapshotBuffer(const std::string& debugName = {}) const;
 
-    const std::shared_ptr<RHI::RHIBuffer>& GetBufferHandle() const { return m_explicitBuffer; }
-    const std::shared_ptr<RHI::RHIBuffer>& GetExplicitRHIBufferHandle() const { return GetBufferHandle(); }
+    const std::shared_ptr<RHIBuffer>& GetBufferHandle() const { return m_explicitBuffer; }
+    const std::shared_ptr<RHIBuffer>& GetExplicitRHIBufferHandle() const { return GetBufferHandle(); }
     /**
      * CPU-side copy of the buffer contents.
      *
@@ -111,8 +111,8 @@ private:
 private:
     size_t m_size = 0;
     std::vector<uint8_t> m_shadowData;
-    std::shared_ptr<RHI::RHIBuffer> m_explicitBuffer;
+    std::shared_ptr<RHIBuffer> m_explicitBuffer;
 };
-} // namespace NLS::Render::Buffers
+} // namespace NLS::Render
 
 #include "Rendering/Buffers/UniformBuffer.inl"

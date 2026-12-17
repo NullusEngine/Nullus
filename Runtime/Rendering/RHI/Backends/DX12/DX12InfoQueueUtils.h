@@ -9,7 +9,7 @@
 #include <mutex>
 #include <wrl/client.h>
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
 	inline std::mutex& Dx12InfoQueueMessageFilterMutex()
 	{

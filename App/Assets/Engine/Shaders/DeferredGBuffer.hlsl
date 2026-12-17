@@ -69,6 +69,10 @@ GBufferOutput PSMain(VSOutput input, bool isFrontFace : SV_IsFrontFace)
 {
     GBufferOutput output;
 
+    // Dithered LOD cross-fade: thin out the outgoing level on a stable pixel mask.
+    if (NLSLodCrossFadeClip(u_ObjectPadding0, input.PositionCS.xy, (uint)u_Time))
+        discard;
+
     const float2 texCoord = input.TexCoord;
     const float4 albedoSample = u_AlbedoMap.Sample(u_LinearWrapSampler, texCoord);
     const float3 albedo = albedoSample.rgb * u_Albedo.rgb;

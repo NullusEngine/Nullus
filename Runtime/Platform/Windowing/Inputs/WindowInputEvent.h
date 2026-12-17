@@ -1,11 +1,11 @@
 #pragma once
 #include <cstdint>
 
-namespace NLS::Windowing::Inputs
+namespace NLS::Windowing
 {
 enum class WindowInputEventType : uint8_t
 {
-    KeyDown, KeyUp, KeyRepeat, MouseDown, MouseUp, PointerMove, Wheel,
+    KeyDown, KeyUp, KeyRepeat, MouseDown, MouseUp, PointerMove, Wheel, Swipe,
     Character, FocusGained, FocusLost, CaptureLost
 };
 struct WindowInputEvent

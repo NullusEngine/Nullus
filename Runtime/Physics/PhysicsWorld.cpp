@@ -1,4 +1,5 @@
 #include "PhysicsWorld.h"
+#include "PhysXProfilerBridge.h"
 
 #include <algorithm>
 #include <atomic>
@@ -6,6 +7,7 @@
 #include <cmath>
 #include <chrono>
 #include <map>
+#include <set>
 #include <limits>
 #include <mutex>
 #include <shared_mutex>
@@ -16,6 +18,10 @@
 #include <extensions/PxCustomGeometryExt.h>
 #include <geometry/PxConvexCoreGeometry.h>
 #include <TaskGraph/TaskGraph.h>
+#include <characterkinematic/PxCapsuleController.h>
+#include <characterkinematic/PxControllerManager.h>
+#include <characterkinematic/PxControllerBehavior.h>
+#include <functional>
 
 namespace NLS::Physics
 {
@@ -65,11 +71,11 @@ PxHitFlags SweepFlags(const PxGeometry& geometry, bool precise)
 class EngineDispatcher final : public PxCpuDispatcher
 {
 public:
-    std::shared_ptr<Base::TaskGraph::TaskGraph> graph;
+    std::shared_ptr<Base::TaskGraph> graph;
     void submitTask(PxBaseTask& task) override
     {
         if (!graph) { task.run(); task.release(); return; }
-        Base::TaskGraph::TaskDesc desc;
+        Base::TaskDesc desc;
         desc.function = [&task] { task.run(); task.release(); };
         desc.debugName = "Physics3D"; desc.cancellable = false;
         const auto submission = graph->SubmitTracked(std::move(desc));
@@ -82,7 +88,7 @@ public:
     {
         for (;;)
         {
-            std::vector<Base::TaskGraph::TaskCompletion> completions;
+            std::vector<Base::TaskCompletion> completions;
             { std::lock_guard lock(m_mutex); completions.swap(m_completions); }
             if (completions.empty()) break;
             for (auto& completion : completions) (void)completion.Wait();
@@ -90,7 +96,7 @@ public:
     }
 private:
     std::mutex m_mutex;
-    std::vector<Base::TaskGraph::TaskCompletion> m_completions;
+    std::vector<Base::TaskCompletion> m_completions;
 };
 
 struct Sdk
@@ -103,6 +109,7 @@ struct Sdk
     {
         foundation = PxCreateFoundation(PX_PHYSICS_VERSION,allocator,errors);
         if (!foundation) throw std::runtime_error("PhysX foundation initialization failed");
+        InstallPhysXProfilerBridge();
         physics = PxCreatePhysics(PX_PHYSICS_VERSION,*foundation,PxTolerancesScale(),false,nullptr);
         if (!physics) { foundation->release(); foundation = nullptr; throw std::runtime_error("PhysX SDK initialization failed"); }
     }
@@ -126,6 +133,9 @@ struct BodyRecord
     BodySettings settings;
     std::vector<ShapeHandle> shapes;
     uint64_t poseRevision = 1;
+    bool lastAwake=true;
+    CharacterHandle character;
+    Maths::Vector3 characterVelocity;
 };
 
 struct ShapeRecord
@@ -430,10 +440,86 @@ std::shared_ptr<const CookedCollisionMesh> CookedCollisionMesh::Deserialize(std:
     catch (const std::exception& exception) { error=exception.what(); return {}; }
 }
 
+struct CharacterRecord3D final : PxUserControllerHitReport,PxQueryFilterCallback,PxControllerFilterCallback,PxControllerBehaviorCallback
+{
+    CharacterHandle handle;
+    CharacterSettings settings;
+    CharacterState3D sample;
+    PxCapsuleController* native=nullptr;
+    Maths::Vector3 desired,previousFoot;
+    float verticalVelocity=0,pendingJump=-1;
+    uint64_t cacheRevision=~uint64_t{0};
+    std::function<bool(const ShapeRecord&)> accepts;
+    std::vector<CharacterHit3D> hits;
+    bool canRide=true;
+    ~CharacterRecord3D() override { if(native) native->release(); }
+    PxQueryHitType::Enum preFilter(const PxFilterData&,const PxShape* shape,const PxRigidActor*,PxHitFlags&) override
+    {
+        const auto* other=static_cast<const ShapeRecord*>(shape->userData);
+        return other && other->body!=sample.body && !other->settings.trigger && accepts(*other)?PxQueryHitType::eBLOCK:PxQueryHitType::eNONE;
+    }
+    PxQueryHitType::Enum postFilter(const PxFilterData&,const PxQueryHit&,const PxShape*,const PxRigidActor*) override { return PxQueryHitType::eBLOCK; }
+    bool filter(const PxController&,const PxController& other) override
+    {
+        const auto* record=static_cast<const CharacterRecord3D*>(other.getUserData());
+        if(!record || record==this) return false;
+        PxShape* shape=nullptr; other.getActor()->getShapes(&shape,1);
+        const auto* data=shape?static_cast<const ShapeRecord*>(shape->userData):nullptr;
+        return data && accepts(*data);
+    }
+    PxControllerBehaviorFlags getBehaviorFlags(const PxShape&,const PxActor&) override
+    {
+        return canRide ? PxControllerBehaviorFlags{PxControllerBehaviorFlag::eCCT_CAN_RIDE_ON_OBJECT} : PxControllerBehaviorFlags{};
+    }
+    PxControllerBehaviorFlags getBehaviorFlags(const PxController&) override
+    {
+        return canRide ? PxControllerBehaviorFlags{PxControllerBehaviorFlag::eCCT_CAN_RIDE_ON_OBJECT} : PxControllerBehaviorFlags{};
+    }
+    PxControllerBehaviorFlags getBehaviorFlags(const PxObstacle&) override { return {}; }
+    void Hit(const PxControllerHit& hit,const ShapeRecord* other)
+    {
+        if(!other) return;
+        if(hits.size()>=128) { sample.hitsTruncated=true; return; }
+        CharacterHit3D value; value.character=handle; value.other=other->body; value.shape=other->handle;
+        value.owner=settings.owner; value.otherOwner=other->settings.owner; value.subShapeId=other->settings.subShapeId;
+        value.position={float(hit.worldPos.x),float(hit.worldPos.y),float(hit.worldPos.z)}; value.normal=FromNative(hit.worldNormal);
+        value.hasPointAndNormal=hit.worldNormal.isFinite() && hit.worldNormal.magnitudeSquared()>0.5f; hits.push_back(value);
+    }
+    void onShapeHit(const PxControllerShapeHit& hit) override { Hit(hit,static_cast<const ShapeRecord*>(hit.shape->userData)); }
+    void onControllerHit(const PxControllersHit& hit) override
+    { PxShape* shape=nullptr; hit.other->getActor()->getShapes(&shape,1); Hit(hit,shape?static_cast<const ShapeRecord*>(shape->userData):nullptr); }
+    void onObstacleHit(const PxControllerObstacleHit&) override {}
+};
+
+struct JointRecord3D
+{
+    JointHandle handle;
+    BodyHandle first,second;
+    JointSettings3D settings;
+    PxJoint* native=nullptr;
+    JointState3D sample;
+    ~JointRecord3D() { if(native) native->release(); }
+};
+
+struct SimulationFiltering3D
+{
+    uint64_t world=0;
+    CollisionLayerMatrix layers;
+    std::set<std::pair<BodyHandle,BodyHandle>> ignored;
+    std::map<std::pair<BodyHandle,BodyHandle>,uint32_t> jointSuppressed;
+    bool Allows(PxFilterData first,PxFilterData second) const
+    {
+        if(!layers.Allows(first.word0&second.word1,second.word0&first.word1)) return false;
+        BodyHandle a{world,first.word2,first.word3},b{world,second.word2,second.word3};
+        if(b<a) std::swap(a,b); return !ignored.contains({a,b}) && !jointSuppressed.contains({a,b});
+    }
+};
 static PxFilterFlags SimulationFilter(PxFilterObjectAttributes a, PxFilterData first, PxFilterObjectAttributes b,
-    PxFilterData second, PxPairFlags& flags, const void*, PxU32)
+    PxFilterData second, PxPairFlags& flags, const void* block, PxU32 size)
 {
     if (!(first.word0 & second.word1) || !(second.word0 & first.word1)) return PxFilterFlag::eSUPPRESS;
+    if(block && size==sizeof(const SimulationFiltering3D*))
+        if(!(*static_cast<const SimulationFiltering3D* const*>(block))->Allows(first,second)) return PxFilterFlag::eSUPPRESS;
     if (PxFilterObjectIsTrigger(a) || PxFilterObjectIsTrigger(b)) flags = PxPairFlag::eTRIGGER_DEFAULT;
     else flags = PxPairFlag::eCONTACT_DEFAULT | PxPairFlag::eNOTIFY_TOUCH_FOUND | PxPairFlag::eNOTIFY_TOUCH_PERSISTS |
         PxPairFlag::eNOTIFY_TOUCH_LOST | PxPairFlag::eNOTIFY_CONTACT_POINTS | PxPairFlag::eDETECT_CCD_CONTACT;
@@ -447,12 +533,23 @@ struct PhysicsWorld::State : PxSimulationEventCallback
     PxScene* scene = nullptr;
     PxMaterial* material = nullptr;
     uint64_t world = 0;
-    mutable Detail::WorldAccessMutex mutex;
+    mutable WorldAccessMutex mutex;
     std::vector<std::unique_ptr<BodyRecord>> bodies;
     std::vector<std::unique_ptr<ShapeRecord>> shapes;
+    PxControllerManager* controllerManager=nullptr;
+    std::vector<std::unique_ptr<CharacterRecord3D>> characters;
+    std::vector<uint32_t> characterGenerations,freeCharacters;
+    std::vector<CharacterHit3D> characterHits;
+    uint32_t characterCount=0;
+    std::vector<std::unique_ptr<JointRecord3D>> joints;
+    std::vector<uint32_t> jointGenerations,freeJoints;
+    std::vector<JointState3D> jointEvents;
+    uint32_t jointCount=0;
     std::vector<uint32_t> generations, shapeGenerations, freeBodies, freeShapes;
     PhysicsStatistics statistics;
     uint64_t topologyRevision = 0;
+    SimulationFiltering3D filtering;
+    std::vector<ActivationEvent<BodyHandle>> activationEvents;
     std::vector<ContactEvent> events, callbackEvents;
     std::mutex callbackMutex;
     struct PairKey
@@ -551,7 +648,11 @@ struct PhysicsWorld::State : PxSimulationEventCallback
     }
     void CollectEvents()
     {
-        std::erase_if(shapeContacts, [&](const auto& entry) { return !Find(entry.first.first) || !Find(entry.first.second); });
+        std::erase_if(shapeContacts, [&](const auto& entry)
+        {
+            const auto* a=Find(entry.first.first); const auto* b=Find(entry.first.second);
+            return !a || !b || !filtering.Allows(a->shape->getSimulationFilterData(),b->shape->getSimulationFilterData());
+        });
         std::map<OwnerPair, ContactEvent> began;
         {
             std::lock_guard lock(callbackMutex);
@@ -559,7 +660,8 @@ struct PhysicsWorld::State : PxSimulationEventCallback
             {
                 const auto key = ShapeKey(event);
                 if (event.phase == ContactPhase::Exit) shapeContacts.erase(key);
-                else if (Find(key.first) && Find(key.second)) shapeContacts[key] = event;
+                else if (const auto* a=Find(key.first); a)
+                    if(const auto* b=Find(key.second); b && filtering.Allows(a->shape->getSimulationFilterData(),b->shape->getSimulationFilterData())) shapeContacts[key] = event;
                 if (event.phase == ContactPhase::Enter)
                 { auto canonical = event; began[AggregateKey(canonical)] = canonical; }
             }
@@ -593,11 +695,21 @@ struct PhysicsWorld::State : PxSimulationEventCallback
                 event.phase = ContactPhase::Exit; event.pointCount = 0; event.hasContactData = false; events.push_back(event);
             }
         ownerContacts = std::move(current);
+        for(const auto& body:bodies) if(body && body->settings.dynamic && !body->settings.kinematic)
+        {
+            const bool awake=!body->actor->is<PxRigidDynamic>()->isSleeping();
+            if(awake!=body->lastAwake) activationEvents.push_back({body->handle,statistics.stepIndex,awake});
+            body->lastAwake=awake;
+        }
     }
     ~State()
     {
         dispatcher.Wait();
         if (scene) scene->setSimulationEventCallback(nullptr);
+        joints.clear();
+        for(const auto& character:characters) if(character) if(auto* body=Find(character->sample.body)) body->actor=nullptr;
+        characters.clear();
+        if(controllerManager) controllerManager->release();
         for (const auto& body : bodies) if (body && body->actor) body->actor->release();
         if (scene) scene->release();
         if (material) material->release();
@@ -611,6 +723,24 @@ struct PhysicsWorld::State : PxSimulationEventCallback
     {
         if (handle.world != world || handle.index >= shapes.size() || shapeGenerations[handle.index] != handle.generation) return nullptr;
         return shapes[handle.index].get();
+    }
+    JointRecord3D* Find(JointHandle handle) const
+    {
+        return handle.world==world && handle.index<joints.size() && jointGenerations[handle.index]==handle.generation?joints[handle.index].get():nullptr;
+    }
+    bool RemoveJoint(JointHandle handle);
+    CharacterRecord3D* Find(CharacterHandle handle) const
+    { return handle.world==world && handle.index<characters.size() && characterGenerations[handle.index]==handle.generation?characters[handle.index].get():nullptr; }
+    bool RemoveCharacter(CharacterHandle handle);
+    void UpdateCharacters(float delta);
+    void FinishCharacters(float delta);
+    void SetCharacterFoot(CharacterRecord3D& record,Maths::Vector3 foot,bool keepVelocity);
+    void SetJointSuppression(BodyHandle first,BodyHandle second,bool suppress);
+    void CollectJointEvents();
+    void Refilter(BodyRecord& body)
+    {
+        if(!body.shapes.empty()) scene->resetFiltering(*body.actor);
+        if(auto* dynamic=body.actor->is<PxRigidDynamic>(); dynamic && !body.settings.kinematic) dynamic->wakeUp();
     }
     void UpdateMass(BodyRecord& body)
     {
@@ -641,7 +771,7 @@ struct PhysicsWorld::State : PxSimulationEventCallback
             settings.frictionCombine>MaterialCombineMode::Maximum || settings.restitutionCombine>MaterialCombineMode::Maximum) return {};
         std::unique_lock lock(mutex);
         auto* body = Find(bodyHandle);
-        if (!body || ((geometry.getType() == PxGeometryType::eTRIANGLEMESH || geometry.getType() == PxGeometryType::eHEIGHTFIELD) && body->settings.dynamic) ||
+        if (!body || body->character.IsValid() || ((geometry.getType() == PxGeometryType::eTRIANGLEMESH || geometry.getType() == PxGeometryType::eHEIGHTFIELD) && body->settings.dynamic) ||
             (settings.trigger && (geometry.getType() == PxGeometryType::eTRIANGLEMESH || geometry.getType() == PxGeometryType::eHEIGHTFIELD))) return {};
         auto* dynamic=body->actor->is<PxRigidDynamic>();
         const bool sleeping=dynamic && !body->settings.kinematic && dynamic->isSleeping();
@@ -666,7 +796,7 @@ struct PhysicsWorld::State : PxSimulationEventCallback
         if (customMaterial) shapeMaterial->release();
         if (!shape) return {};
         shape->setLocalPose(Pose(settings.localPosition, settings.localRotation));
-        shape->setSimulationFilterData(PxFilterData(settings.layer, settings.collisionMask, 0, 0));
+        shape->setSimulationFilterData(PxFilterData(settings.layer, settings.collisionMask, bodyHandle.index, bodyHandle.generation));
         shape->userData = record.get();
         if (!body->actor->attachShape(*shape)) { shape->release(); return {}; }
         record->shape = shape;
@@ -688,6 +818,7 @@ struct PhysicsWorld::State : PxSimulationEventCallback
         auto* shape = Find(handle); if (!shape) return false;
         if (auto* body = Find(shape->body))
         {
+            if(body->character.IsValid()) return false;
             auto* dynamic=body->actor->is<PxRigidDynamic>();
             const bool sleeping=dynamic && !body->settings.kinematic && dynamic->isSleeping();
             body->actor->detachShape(*shape->shape);
@@ -705,7 +836,7 @@ struct PhysicsWorld::State : PxSimulationEventCallback
 struct PhysicsWorld::ReadAccess::Impl
 {
     std::shared_ptr<State> state;
-    std::shared_lock<Detail::WorldAccessMutex> lock;
+    std::shared_lock<WorldAccessMutex> lock;
     QueryFilter filter;
     Impl(std::shared_ptr<State> value, QueryFilter queryFilter) : state(std::move(value)),lock(state->mutex),filter(std::move(queryFilter)) {}
     ShapeQueryStatus Geometry(const QueryGeometry3D& input, PxGeometryHolder& geometry, PxQuat& alignment, BodyHandle& source) const
@@ -766,8 +897,8 @@ std::shared_ptr<PhysicsWorld> PhysicsWorld::Create(const WorldSettings& settings
         state->sdk = AcquireSdk(); state->dispatcher.graph = settings.tasks;
         if (!state->dispatcher.graph && settings.workerCount)
         {
-            Base::TaskGraph::TaskGraphConfig config; config.workerCount = (std::min)(settings.workerCount, 31u);
-            state->dispatcher.graph = std::make_shared<Base::TaskGraph::TaskGraph>(config);
+            Base::TaskGraphConfig config; config.workerCount = (std::min)(settings.workerCount, 31u);
+            state->dispatcher.graph = std::make_shared<Base::TaskGraph>(config);
             if (!state->dispatcher.graph->Start()) throw std::runtime_error("Cannot start the physics task graph.");
         }
         if (state->dispatcher.graph && !state->dispatcher.graph->IsStarted())
@@ -776,6 +907,8 @@ std::shared_ptr<PhysicsWorld> PhysicsWorld::Create(const WorldSettings& settings
         desc.gravity = ToNative(settings.gravity);
         desc.cpuDispatcher = &state->dispatcher;
         desc.filterShader = SimulationFilter;
+        const SimulationFiltering3D* filtering=&state->filtering;
+        desc.filterShaderData=&filtering; desc.filterShaderDataSize=sizeof(filtering);
         desc.simulationEventCallback = state.get();
         desc.flags |= PxSceneFlag::eENABLE_CCD;
         state->scene = state->sdk->physics->createScene(desc);
@@ -783,6 +916,7 @@ std::shared_ptr<PhysicsWorld> PhysicsWorld::Create(const WorldSettings& settings
         if (!state->scene || !state->material) throw std::runtime_error("PhysX scene creation failed");
         static std::atomic<uint64_t> next{1};
         state->world = next.fetch_add(1);
+        state->filtering.world=state->world;
         error.clear();
         return std::shared_ptr<PhysicsWorld>(new PhysicsWorld(std::move(state)));
     }
@@ -830,6 +964,7 @@ BodyHandle PhysicsWorld::CreateBody(const BodySettings& settings)
     m_state->bodies[index] = std::move(record);
     m_state->scene->addActor(*actor); ++m_state->statistics.bodyCount; ++m_state->topologyRevision;
     if (settings.dynamic && !settings.kinematic && !settings.startAwake) static_cast<PxRigidDynamic*>(actor)->putToSleep();
+    if(settings.dynamic && !settings.kinematic) m_state->bodies[index]->lastAwake=!static_cast<PxRigidDynamic*>(actor)->isSleeping();
     return handle;
 }
 bool PhysicsWorld::UpdateDynamics(BodyHandle handle, const BodySettings& settings)
@@ -837,7 +972,7 @@ bool PhysicsWorld::UpdateDynamics(BodyHandle handle, const BodySettings& setting
     if (!std::isfinite(settings.mass) || settings.mass<=0 || !std::isfinite(1.0f/settings.mass) || !std::isfinite(settings.linearDamping) || settings.linearDamping<0 ||
         !std::isfinite(settings.angularDamping) || settings.angularDamping<0 || !ValidMassProperties(settings)) return false;
     std::unique_lock lock(m_state->mutex);
-    auto* body=m_state->Find(handle); if (!body || body->settings.dynamic!=settings.dynamic) return false;
+    auto* body=m_state->Find(handle); if (!body || body->character.IsValid() || body->settings.dynamic!=settings.dynamic) return false;
     if (auto* dynamic=body->actor->is<PxRigidDynamic>())
     {
         dynamic->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_CCD,false);
@@ -1039,10 +1174,16 @@ BodyHandle PhysicsWorld::AddTriangleMesh(std::span<const Maths::Vector3> vertice
     if (body.IsValid() && !AttachTriangleMesh(body, vertices, indices, LegacyShape(settings)).IsValid()) { Remove(body); return {}; }
     return body;
 }
+#include "PhysicsJoints3D.inl"
+#include "PhysicsCharacters3D.inl"
+
 bool PhysicsWorld::Remove(BodyHandle handle)
 {
     std::unique_lock lock(m_state->mutex);
     auto* body = m_state->Find(handle); if (!body) return false;
+    if(body->character.IsValid()) return m_state->RemoveCharacter(body->character);
+    for(const auto& joint:m_state->joints) if(joint && (joint->first==handle || joint->second==handle)) m_state->RemoveJoint(joint->handle);
+    std::erase_if(m_state->filtering.ignored,[&](const auto& pair){return pair.first==handle || pair.second==handle;});
     m_state->scene->removeActor(*body->actor);
     body->actor->release(); body->actor = nullptr;
     for (const auto shape : body->shapes)
@@ -1074,9 +1215,12 @@ void PhysicsWorld::Step(float delta)
     std::unique_lock lock(m_state->mutex);
     ++m_state->statistics.stepIndex;
     const auto begin = std::chrono::steady_clock::now();
+    m_state->UpdateCharacters(delta);
     m_state->scene->simulate(delta);
     m_state->scene->fetchResults(true);
     m_state->dispatcher.Wait();
+    m_state->FinishCharacters(delta);
+    m_state->CollectJointEvents();
     m_state->statistics.stepMilliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
     m_state->CollectEvents();
 }
@@ -1084,6 +1228,30 @@ std::vector<ContactEvent> PhysicsWorld::TakeContactEvents()
 {
     std::unique_lock lock(m_state->mutex);
     auto events=std::move(m_state->events); m_state->events.clear(); return events;
+}
+std::vector<ActivationEvent<BodyHandle>> PhysicsWorld::TakeActivationEvents()
+{ std::unique_lock lock(m_state->mutex); auto events=std::move(m_state->activationEvents); m_state->activationEvents.clear(); return events; }
+CollisionLayerMatrix PhysicsWorld::GetCollisionLayers() const
+{ std::shared_lock lock(m_state->mutex); return m_state->filtering.layers; }
+bool PhysicsWorld::SetCollisionLayers(const CollisionLayerMatrix& matrix)
+{
+    if(!matrix.IsValid()) return false;
+    std::unique_lock lock(m_state->mutex); if(matrix==m_state->filtering.layers) return true;
+    m_state->filtering.layers=matrix; ++m_state->topologyRevision;
+    for(const auto& body:m_state->bodies) if(body) m_state->Refilter(*body); return true;
+}
+bool PhysicsWorld::SetCollisionIgnored(BodyHandle first,BodyHandle second,bool ignored)
+{
+    std::unique_lock lock(m_state->mutex);
+    auto* a=m_state->Find(first); auto* b=m_state->Find(second); if(!a || !b || first==second) return false;
+    if(second<first) std::swap(first,second);
+    const bool changed=ignored?m_state->filtering.ignored.emplace(first,second).second:m_state->filtering.ignored.erase({first,second})!=0;
+    if(changed) { ++m_state->topologyRevision; m_state->Refilter(*a); m_state->Refilter(*b); } return true;
+}
+bool PhysicsWorld::IsCollisionIgnored(BodyHandle first,BodyHandle second) const
+{
+    std::shared_lock lock(m_state->mutex); if(!m_state->Find(first) || !m_state->Find(second)) return false;
+    if(second<first) std::swap(first,second); return m_state->filtering.ignored.contains({first,second});
 }
 bool PhysicsWorld::GetTransform(BodyHandle handle, Maths::Vector3& position, Maths::Quaternion& rotation) const
 {
@@ -1135,6 +1303,7 @@ BodyState ReadBodyState(const BodyRecord& body, uint64_t stepIndex)
         const auto massPose=dynamic->getCMassLocalPose(); state.centerOfMass=FromNative(massPose.p);
         state.massFrameRotation={massPose.q.x,massPose.q.y,massPose.q.z,massPose.q.w};
     }
+    if(body.character.IsValid()) state.velocity=body.characterVelocity;
     return state;
 }
 }
@@ -1187,7 +1356,7 @@ bool PhysicsWorld::SetKinematicTarget(BodyHandle handle, Maths::Vector3 position
     std::unique_lock lock(m_state->mutex);
     const auto* body = m_state->Find(handle);
     auto* dynamic = body ? body->actor->is<PxRigidDynamic>() : nullptr;
-    if (!dynamic || !body->settings.kinematic) return false;
+    if (!dynamic || !body->settings.kinematic || body->character.IsValid()) return false;
     dynamic->setKinematicTarget(Pose(position,rotation)); return true;
 }
 bool PhysicsWorld::SetAwake(BodyHandle handle, bool awake)
@@ -1220,6 +1389,7 @@ PhysicsStatistics PhysicsWorld::GetStatistics() const
     return stats;
 }
 uint64_t PhysicsWorld::GetRevision() const noexcept { return m_state->mutex.Revision(); }
+uint64_t PhysicsWorld::GetIdentity() const noexcept { return m_state->world; }
 
 PhysicsState PhysicsWorld::CaptureState() const
 {
@@ -1245,7 +1415,14 @@ bool PhysicsWorld::RestoreState(const PhysicsState& state, std::string& error)
     }
     for (const auto& saved : state.bodies)
     {
-        auto* body = m_state->Find(saved.body); body->actor->setGlobalPose(Pose(saved.position, saved.rotation));
+        auto* body = m_state->Find(saved.body);
+        if(auto* character=m_state->Find(body->character))
+        {
+            m_state->SetCharacterFoot(*character,saved.position-Maths::Vector3{0,character->settings.height*0.5f+character->settings.contactOffset,0},false);
+            character->desired={saved.velocity.x,0,saved.velocity.z}; character->verticalVelocity=saved.velocity.y; character->sample.velocity=saved.velocity;
+            character->sample.stepIndex=state.stepIndex; body->characterVelocity=saved.velocity; continue;
+        }
+        body->actor->setGlobalPose(Pose(saved.position, saved.rotation));
         if (++body->poseRevision == 0) ++body->poseRevision;
         if (auto* dynamic = body->actor->is<PxRigidDynamic>(); dynamic && !body->settings.kinematic)
         {
@@ -1255,9 +1432,11 @@ bool PhysicsWorld::RestoreState(const PhysicsState& state, std::string& error)
         }
     }
     m_state->statistics.stepIndex = state.stepIndex; m_state->statistics.stepMilliseconds = 0;
-    m_state->events.clear();
+    m_state->events.clear(); m_state->activationEvents.clear(); m_state->jointEvents.clear(); m_state->characterHits.clear();
+    for(const auto& joint:m_state->joints) if(joint) { joint->sample.hasReactionData=false; joint->sample.stepIndex=state.stepIndex; }
     { std::lock_guard callbackLock(m_state->callbackMutex); m_state->callbackEvents.clear(); }
     m_state->shapeContacts.clear(); m_state->ownerContacts.clear();
+    for(const auto& body:m_state->bodies) if(body && body->settings.dynamic && !body->settings.kinematic) body->lastAwake=!body->actor->is<PxRigidDynamic>()->isSleeping();
     m_state->scene->flushQueryUpdates(); error.clear(); return true;
 }
 bool PhysicsWorld::SetTransform(BodyHandle handle, Maths::Vector3 position, Maths::Quaternion rotation)
@@ -1265,8 +1444,9 @@ bool PhysicsWorld::SetTransform(BodyHandle handle, Maths::Vector3 position, Math
     if (!Finite(position) || !ValidRotation(rotation)) return false;
     std::unique_lock lock(m_state->mutex);
     auto* body = m_state->Find(handle);
-    if (!body) return false;
+    if (!body || body->character.IsValid()) return false;
     body->actor->setGlobalPose(Pose(position,rotation));
+    for(const auto& character:m_state->characters) if(character) character->native->invalidateCache();
     if (++body->poseRevision == 0) ++body->poseRevision;
     m_state->scene->flushQueryUpdates();
     return true;
@@ -1311,12 +1491,12 @@ std::vector<QueryHit> PhysicsWorld::ReadAccess::RaycastAll(Maths::Vector3 origin
 QueryBufferResult PhysicsWorld::ReadAccess::RaycastNonAlloc(Maths::Vector3 origin, Maths::Vector3 direction, float distance, std::span<QueryHit> output) const
 {
     if (!ValidRay(origin,direction,distance) || (!m_impl->filter.includeStatic && !m_impl->filter.includeDynamic)) return {};
-    Detail::BoundedQueryResults<QueryHit> results(output);
+    BoundedQueryResults<QueryHit> results(output);
     struct Collector : PxRaycastCallback
     {
         PxRaycastHit storage[64];
-        Detail::BoundedQueryResults<QueryHit>& results;
-        explicit Collector(Detail::BoundedQueryResults<QueryHit>& output) : PxRaycastCallback(storage,64), results(output) {}
+        BoundedQueryResults<QueryHit>& results;
+        explicit Collector(BoundedQueryResults<QueryHit>& output) : PxRaycastCallback(storage,64), results(output) {}
         PxAgain processTouches(const PxRaycastHit* hits, PxU32 count) override
         { for (PxU32 i=0;i<count;++i) results.Add(Convert(hits[i])); return true; }
     } collector(results);
@@ -1362,12 +1542,12 @@ std::vector<BodyHandle> PhysicsWorld::ReadAccess::OverlapSphere(float radius, Ma
 QueryBufferResult PhysicsWorld::ReadAccess::OverlapSphereNonAlloc(float radius, Maths::Vector3 center, std::span<QueryHit> output) const
 {
     if (!std::isfinite(radius) || radius<=0 || !Finite(center) || (!m_impl->filter.includeStatic && !m_impl->filter.includeDynamic)) return {};
-    Detail::BoundedQueryResults<QueryHit> results(output);
+    BoundedQueryResults<QueryHit> results(output);
     struct Collector : PxOverlapCallback
     {
         PxOverlapHit storage[64];
-        Detail::BoundedQueryResults<QueryHit>& results;
-        explicit Collector(Detail::BoundedQueryResults<QueryHit>& output) : PxOverlapCallback(storage,64), results(output) {}
+        BoundedQueryResults<QueryHit>& results;
+        explicit Collector(BoundedQueryResults<QueryHit>& output) : PxOverlapCallback(storage,64), results(output) {}
         void Add(const PxOverlapHit& native)
         {
             const auto* shape=static_cast<const ShapeRecord*>(native.shape->userData);
@@ -1435,7 +1615,7 @@ ShapeQueryBufferResult PhysicsWorld::ReadAccess::SweepShapeNonAlloc(const QueryG
     auto pose=Pose(origin,rotation); pose.q=pose.q*alignment;
     if (!ValidQueryBounds(native.any(),pose)) return {{},ShapeQueryStatus::InvalidInput};
     if (!m_impl->filter.includeStatic && !m_impl->filter.includeDynamic) return {};
-    Detail::BoundedQueryResults<QueryHit> results(output); QueryCollector<PxSweepHit,Detail::BoundedQueryResults<QueryHit>> collector(results);
+    BoundedQueryResults<QueryHit> results(output); QueryCollector<PxSweepHit,BoundedQueryResults<QueryHit>> collector(results);
     Filter filter(m_impl->filter,true,source);
     m_impl->state->scene->sweep(native.any(),pose,ToNative(direction.Normalised()),distance,collector,
         SweepFlags(native.any(),geometry.preferPreciseSweep),QueryFlags(m_impl->filter),&filter);
@@ -1468,7 +1648,7 @@ ShapeQueryBufferResult PhysicsWorld::ReadAccess::OverlapShapeNonAlloc(const Quer
     auto pose=Pose(position,rotation); pose.q=pose.q*alignment;
     if (!ValidQueryBounds(native.any(),pose)) return {{},ShapeQueryStatus::InvalidInput};
     if (!m_impl->filter.includeStatic && !m_impl->filter.includeDynamic) return {};
-    Detail::BoundedQueryResults<QueryHit> results(output); QueryCollector<PxOverlapHit,Detail::BoundedQueryResults<QueryHit>> collector(results);
+    BoundedQueryResults<QueryHit> results(output); QueryCollector<PxOverlapHit,BoundedQueryResults<QueryHit>> collector(results);
     Filter filter(m_impl->filter,true,source);
     m_impl->state->scene->overlap(native.any(),pose,collector,QueryFlags(m_impl->filter),&filter);
     collector.Finish(); return {results.Finish(),ShapeQueryStatus::Success};

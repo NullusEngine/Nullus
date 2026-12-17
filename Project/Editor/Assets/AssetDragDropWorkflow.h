@@ -2,7 +2,7 @@
 
 #include "Assets/AssetId.h"
 #include "Assets/AssetVersion.h"
-#include "Assets/AssetDatabaseFacade.h"
+#include "Assets/AssetDatabase.h"
 #include "Assets/EditorAssetDatabase.h"
 #include "Assets/ImportedPrefabRendererDependencyTemplates.h"
 #include "Assets/PrefabEditorWorkflow.h"
@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 enum class DragPayloadKind
 {
@@ -59,20 +59,20 @@ enum class DragDropOperationStatus
 struct DragPayload
 {
     DragPayloadKind kind = DragPayloadKind::Unknown;
-    NLS::Core::Assets::AssetId assetId;
+    NLS::Core::AssetId assetId;
     std::string subAssetKey;
-    NLS::Engine::Assets::PrefabArtifact* prefab = nullptr;
+    NLS::Engine::PrefabArtifact* prefab = nullptr;
     NLS::Engine::GameObject* object = nullptr;
     PrefabInstanceRecord* prefabInstance = nullptr;
     std::string assetPath;
-    const NLS::Engine::Assets::PrefabArtifact* constPrefab = nullptr;
-    std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact> sharedPrefab;
+    const NLS::Engine::PrefabArtifact* constPrefab = nullptr;
+    std::shared_ptr<const NLS::Engine::PrefabArtifact> sharedPrefab;
 };
 
 struct DropTarget
 {
     DropTargetKind kind = DropTargetKind::Unknown;
-    NLS::Engine::SceneSystem::Scene* scene = nullptr;
+    NLS::Engine::Scene* scene = nullptr;
     NLS::Engine::GameObject* parent = nullptr;
     size_t insertionIndex = 0u;
     bool readOnly = false;
@@ -84,11 +84,11 @@ struct AssetDragDropRequest
 {
     DragPayload payload;
     DropTarget target;
-    NLS::Core::Assets::AssetId sceneAssetId;
+    NLS::Core::AssetId sceneAssetId;
     DragDropOperationKind requestedOperation = DragDropOperationKind::None;
-    AssetDatabaseFacade* assetDatabase = nullptr;
+    AssetDatabase::AssetRoots assetRoots;
     PrefabInstanceRegistry* prefabInstanceRegistry = nullptr;
-    NLS::Core::Assets::AssetId destinationAssetId;
+    NLS::Core::AssetId destinationAssetId;
     bool deferAssetReferenceResolution = false;
     bool synchronousAssetReferencePrewarm = false;
 };
@@ -103,7 +103,7 @@ struct MaterialSlotAssignment
 {
     NLS::Engine::GameObject* targetObject = nullptr;
     size_t slot = 0u;
-    NLS::Engine::Serialize::ObjectIdentifier material;
+    NLS::Engine::ObjectIdentifier material;
 };
 
 struct AssetDragDropResult
@@ -112,17 +112,17 @@ struct AssetDragDropResult
     DragDropOperationKind operation = DragDropOperationKind::None;
     std::vector<AssetDragDropDiagnostic> diagnostics;
     std::optional<PrefabInstanceRecord> instance;
-    std::optional<NLS::Engine::Assets::PrefabArtifact> artifact;
-    std::vector<NLS::Core::Assets::AssetId> createdAssets;
+    std::optional<NLS::Engine::PrefabArtifact> artifact;
+    std::vector<NLS::Core::AssetId> createdAssets;
     std::vector<std::filesystem::path> createdAssetPaths;
-    std::vector<NLS::Core::Assets::AssetId> modifiedAssets;
-    std::vector<NLS::Core::Assets::AssetId> modifiedScenes;
+    std::vector<NLS::Core::AssetId> modifiedAssets;
+    std::vector<NLS::Core::AssetId> modifiedScenes;
     std::vector<NLS::Engine::GameObject*> selectedObjects;
     std::vector<MaterialSlotAssignment> materialAssignments;
-    std::vector<NLS::Core::Assets::AssetDependencyChange> dependencyChanges;
-    std::vector<NLS::Core::Assets::AssetDependencyRecord> dependencyRefreshRequests;
+    std::vector<NLS::Core::AssetDependencyChange> dependencyChanges;
+    std::vector<NLS::Core::AssetDependencyRecord> dependencyRefreshRequests;
     std::vector<EditorAssetCommandDescriptor> commandDescriptors;
-    std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact> sharedArtifact;
+    std::shared_ptr<const NLS::Engine::PrefabArtifact> sharedArtifact;
     std::shared_ptr<const std::vector<ImportedPrefabRendererDependencyTemplate>> rendererDependencyTemplates;
     bool deferredAssetReferenceResolutionRequested = false;
 };

@@ -1,4 +1,5 @@
 #include <Components/CameraComponent.h>
+#include "UI/EditorUiScale.h"
 #include <Rendering/Buffers/UniformBuffer.h>
 #include <Rendering/SceneRendererFactory.h>
 #include <Engine/Rendering/GameOutput.h>
@@ -6,17 +7,25 @@
 #include <Engine/Components/MeshFilter.h>
 #include <Rendering/Resources/Mesh.h>
 #include "Panels/GameView.h"
+#include "Panels/EditorPanelPrimitives.h"
 #include "Core/EditorActions.h"
 #include "Core/EditorInputFrame.h"
 #include "Settings/EditorSettings.h"
 #include "Settings/EditorSettingsPersistence.h"
-#include "ImGui/imgui.h"
-#include "ImGui/imgui_internal.h"
+#include <UI/Controls/Button.h>
+#include <UI/Controls/Dropdown.h>
+#include <UI/Controls/Label.h>
+#include <UI/Controls/Shape.h>
+#include <UI/Controls/TextField.h>
+#include <Components/PhysicsColliderComponent.h>
+#include <Components/LightComponent.h>
+#include <charconv>
 #include <Scripting/ScriptEngineApi.h>
 #include <Rendering/RHI/Core/RHIResource.h>
-#include <Rendering/UI/UIDrawSnapshotAdapter.h>
+#include <UI/Rendering/UIDrawSnapshotAdapter.h>
 #include <Rendering/Context/DriverAccess.h>
-#include <Engine/UI/UIDocumentSourceResolver.h>
+#include <UI/Documents/UIDocumentSourceResolver.h>
+#include <UI/Dev/SharedDemoTree.h>
 #include <filesystem>
 #include <algorithm>
 #include <cmath>
@@ -24,50 +33,86 @@
 #include <chrono>
 #include <array>
 #include <cstring>
-#include <GLFW/glfw3.h>
 
 using namespace NLS;
+using namespace NLS::Editor;
 namespace
 {
+constexpr float toolbarRowHeight = 26.0f;
+constexpr float toolbarGap = 4.0f;
+
 float GameViewFramebufferScale()
 {
-    // Monitor DPI scales fonts; framebuffer/window coordinates determine pixels.
-    // On Windows these are usually equal even at 150% monitor DPI.
-    const auto& io=ImGui::GetIO();
-    // DX12 uses imgui_impl_win32: its PlatformHandle is an HWND, not a GLFWwindow.
-    if(!io.BackendPlatformName || std::strcmp(io.BackendPlatformName,"imgui_impl_glfw")!=0)
-        return io.DisplayFramebufferScale.x>0?io.DisplayFramebufferScale.x:1;
-    const auto* viewport=ImGui::GetWindowViewport();
-    auto* window=viewport?static_cast<GLFWwindow*>(viewport->PlatformHandle):nullptr;
-    if(!window)return ImGui::GetIO().DisplayFramebufferScale.x;
-    int width=0,height=0,pixelsWidth=0,pixelsHeight=0;
-    glfwGetWindowSize(window,&width,&height);glfwGetFramebufferSize(window,&pixelsWidth,&pixelsHeight);
-    return width>0 && pixelsWidth>0?float(pixelsWidth)/width:1;
+    const auto& window = *EDITOR_CONTEXT(window);
+    return EditorUiScale::FromWindow(window).pixelsPerPoint;
 }
+
+void Place(UI::UIElement& element, Maths::Rect rect)
+{
+    UI::UILayoutParams layout;
+    layout.mode = UI::UILayoutMode::Absolute;
+    layout.offsetMin = {rect.x, rect.y};
+    layout.size = {rect.width, rect.height};
+    layout.clipChildren = true;
+    element.SetLayout(layout);
 }
+
+Maths::Color Rgba(unsigned r, unsigned g, unsigned b, unsigned a)
+{
+    return {r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f};
+}
+} // namespace
 #include "GameViewGizmos.inl"
-void Editor::Panels::GameView::BeginPlayPreview()
+void GameView::BeginPlayPreview()
 {
     m_wasOpenedBeforePlay = IsOpened();
-    m_maximized = Settings::EditorSettings::GetGameViewSettingsObject().maximizeOnPlay;
+    m_maximized = EditorSettings::GetGameViewSettingsObject().maximizeOnPlay || std::getenv("NLS_EDITOR_FOCUS_GAMEVIEW") != nullptr;
+    if (m_maximized)
+    {
+        m_previousDock = GetDock();
+        m_previousRect = GetRect();
+        const auto surface = EDITOR_EXEC(GetPanelsManager()).GetSurfaceSize();
+        SetDock(UI::EPanelDock::Floating);
+        SetRect({0, 0, surface.x, surface.y});
+    }
     m_outputNeedsClear=true;
     m_outputSession=0;m_outputFrame=0;
-    Render::Context::DriverRendererAccess::SetPreviewVsyncOverride(*EDITOR_CONTEXT(driver),
-        Settings::EditorSettings::GetGameViewSettingsObject().vsync?std::optional<bool>(true):std::nullopt);
+    Render::DriverRendererAccess::SetPreviewVsyncOverride(*EDITOR_CONTEXT(driver),
+        EditorSettings::GetGameViewSettingsObject().vsync?std::optional<bool>(true):std::nullopt);
     Open();
     Focus();
 }
-void Editor::Panels::GameView::EndPlayPreview()
+void GameView::EndPlayPreview()
 {
     ReleaseGameInput();
-    m_maximized = false;
-    Render::Context::DriverRendererAccess::SetPreviewVsyncOverride(*EDITOR_CONTEXT(driver),std::nullopt);
+    if (std::exchange(m_maximized, false))
+    {
+        SetDock(m_previousDock);
+        SetRect(m_previousRect);
+    }
+    Render::DriverRendererAccess::SetPreviewVsyncOverride(*EDITOR_CONTEXT(driver),std::nullopt);
     m_outputNeedsClear=true;
     m_outputSession=0;m_outputFrame=0;
     if (!m_wasOpenedBeforePlay) Close();
 }
 
-void Editor::Panels::GameView::ReleaseGameInput()
+void GameView::Update(float deltaSeconds)
+{
+    AView::Update(deltaSeconds);
+    if (m_maximized)
+    {
+        const auto surface = EDITOR_EXEC(GetPanelsManager()).GetSurfaceSize();
+        SetRect({0, 0, surface.x, surface.y});
+    }
+    if (!IsOpened() || !IsHovered() || EDITOR_EXEC(GetPlayModeController()).IsActive()) return;
+    const auto frame = CaptureEditorInputFrame(*EDITOR_CONTEXT(inputManager));
+    if (frame.sourceInputFrame == m_lastPointerInputFrame) return;
+    m_lastPointerInputFrame = frame.sourceInputFrame;
+    const auto& settings = EditorSettings::GetGameViewSettingsObject();
+    if (!settings.fit && frame.mouse[2]) m_pan += frame.delta;
+}
+
+void GameView::ReleaseGameInput()
 {
     if (m_input.IsFocused())
     {
@@ -77,201 +122,262 @@ void Editor::Panels::GameView::ReleaseGameInput()
     m_input.Release();
 }
 
-NLS::Scripting::GameInputFrame Editor::Panels::GameView::CaptureGameInput()
+NLS::Scripting::GameInputFrame GameView::CaptureGameInput()
 {
-    auto raw = Core::CaptureEditorInputFrame(*EDITOR_CONTEXT(inputManager));
-    auto pointer = raw.position;
-    bool ownsPointer = false;
-    bool windowFocused=EDITOR_CONTEXT(window)->IsFocused();
-    if (auto* context=ImGui::GetCurrentContext())
-    {
-        auto* window = ImGui::FindWindowByName((name + GetPanelID()).c_str());
-        ImGuiWindow* hovered = nullptr;
-        ImGui::FindHoveredWindowEx({pointer.x, pointer.y}, false, &hovered, nullptr);
-        if (window && ImGui::IsWindowContentHoverable(window))
-            for (auto* parent = hovered; parent; parent = parent->ParentWindow)
-                if (parent == window) { ownsPointer = true; break; }
-        if(window)
-        {
-            const auto& platform=ImGui::GetPlatformIO();
-            if(platform.Platform_GetWindowFocus)windowFocused=platform.Platform_GetWindowFocus(window->Viewport);
-            if(m_input.IsFocused() && context->NavWindow && context->NavWindow->RootWindow!=window->RootWindow)windowFocused=false;
-        }
-    }
+    auto raw = CaptureEditorInputFrame(*EDITOR_CONTEXT(inputManager));
+    const auto pointer = EditorUiScale::FromWindow(*EDITOR_CONTEXT(window)).ToPoints(EDITOR_CONTEXT(inputManager)->GetMousePosition());
+    const bool ownsPointer = IsHovered() && m_presentation.Contains(pointer);
+    const bool windowFocused = EDITOR_CONTEXT(window)->IsFocused() && (!m_input.IsFocused() || IsFocused());
     auto& controller = EDITOR_EXEC(GetPlayModeController());
-    const bool active = controller.GetState() == Core::PlaySessionState::Playing || controller.GetState() == Core::PlaySessionState::Stepping;
+    const bool active = controller.GetState() == PlaySessionState::Playing || controller.GetState() == PlaySessionState::Stepping;
     if (!IsOpened() || !active) ReleaseGameInput();
     const bool wasFocused = m_input.IsFocused();
     auto frame = m_input.Route(std::move(raw), m_presentation, pointer, ownsPointer,
         IsOpened() && windowFocused, active && m_presentation.sessionId==controller.GetSessionId() &&
-        m_presentation.display==uint32_t(Settings::EditorSettings::GetGameViewSettingsObject().display), controller.GetSessionId());
+        m_presentation.display==static_cast<uint32_t>(EditorSettings::GetGameViewSettingsObject().display), controller.GetSessionId());
     if (wasFocused && !m_input.IsFocused())
         EDITOR_CONTEXT(window)->SetCursorMode(Cursor::ECursorMode::NORMAL);
     EDITOR_EXEC(GetRuntimePlaySession()).NotifyFocus(frame.focused);
     return frame;
 }
 
-void Editor::Panels::GameView::_Draw_Impl()
+void GameView::OnFocusChanged(bool focused)
 {
-    if (m_maximized)
-    {
-        const auto* viewport = ImGui::GetMainViewport();
-        ImGui::SetNextWindowDockID(0, ImGuiCond_Always);
-        ImGui::SetNextWindowPos(viewport->WorkPos, ImGuiCond_Always);
-        ImGui::SetNextWindowSize(viewport->WorkSize, ImGuiCond_Always);
-    }
-    AView::_Draw_Impl();
+    if (!focused) ReleaseGameInput();
 }
 
-std::pair<uint16_t, uint16_t> Editor::Panels::GameView::ResolveRenderSize(Maths::Vector2 available) const
+void GameView::OnOpenChanged(bool opened)
 {
-    const auto& settings = Settings::EditorSettings::GetGameViewSettingsObject();
-    const auto view = Core::GameViewPresentation::Resolve({}, available,
-        static_cast<Core::GameViewSizeMode>(std::clamp(settings.sizeMode, 0, 2)),
+    AView::OnOpenChanged(opened);
+    if (!opened) ReleaseGameInput();
+}
+
+Maths::Rect GameView::ResolveViewportRect(float width, float height) const
+{
+    const float rowStride = toolbarRowHeight + toolbarGap;
+    const float optionsTop = m_showOptions ? 3.0f * rowStride : 0.0f;
+    const float top = toolbarGap + rowStride + optionsTop;
+    return {0, top, width, (std::max)(0.0f, height - top)};
+}
+
+Maths::Rect GameView::ResolvePresentedImage(Maths::Rect viewport)
+{
+    auto size = GetSafeSize();
+    if (m_outputTextureView && m_outputTextureView->GetTexture())
+    {
+        const auto& actual = m_outputTextureView->GetTexture()->GetDesc().extent;
+        size = {static_cast<uint16_t>(actual.width), static_cast<uint16_t>(actual.height)};
+    }
+    const auto& settings = EditorSettings::GetGameViewSettingsObject();
+    m_presentation = GameViewPresentation::Resolve({m_viewportWindowRect.x, m_viewportWindowRect.y},
+        {viewport.width, viewport.height}, GameViewSizeMode::FixedResolution,
+        size.first, size.second, GameViewFramebufferScale(), false, settings.fit, settings.scale, m_pan);
+    m_presentation.generation = m_outputFrame;
+    m_presentation.sessionId = m_outputSession;
+    m_presentation.display = m_outputDisplay;
+    const auto imageSize = m_presentation.imageMax - m_presentation.imageMin;
+    return {viewport.x + m_presentation.imageMin.x - m_viewportWindowRect.x,
+        viewport.y + m_presentation.imageMin.y - m_viewportWindowRect.y, imageSize.x, imageSize.y};
+}
+
+std::pair<uint16_t, uint16_t> GameView::ResolveRenderSize(Maths::Vector2 available) const
+{
+    const auto& settings = EditorSettings::GetGameViewSettingsObject();
+    const auto view = GameViewPresentation::Resolve({}, available,
+        settings.sizeMode,
         std::clamp(settings.width, 1, 8192), std::clamp(settings.height, 1, 8192),
         GameViewFramebufferScale(), settings.lowResolution, true, 1, {});
     return {static_cast<uint16_t>(view.width), static_cast<uint16_t>(view.height)};
 }
 
-void Editor::Panels::GameView::DrawControls()
+void GameView::SaveViewSettings()
 {
-    auto& settings = Settings::EditorSettings::GetGameViewSettingsObject();
-    bool changed = false;
-    ImGui::SetNextItemWidth(100);
-    changed |= ImGui::Combo("##Display", &settings.display, "Display 1\0Display 2\0Display 3\0Display 4\0Display 5\0Display 6\0Display 7\0Display 8\0");
-    ImGui::SameLine();
-    const char* label = settings.sizeMode == 0 ? "Free Aspect" : settings.sizeMode == 1 ? "Aspect Ratio" : "Fixed Resolution";
-    ImGui::SetNextItemWidth(140);
-    if (ImGui::BeginCombo("##Resolution", label))
-    {
-        struct Preset { const char* name; int mode, width, height; };
-        const Preset presets[] = {{"Free Aspect",0,16,9},{"16:9",1,16,9},{"4:3",1,4,3},{"9:16",1,9,16},
-            {"1280 x 720",2,1280,720},{"1920 x 1080",2,1920,1080},{"3840 x 2160",2,3840,2160}};
-        for (const auto& preset : presets)
-            if (ImGui::Selectable(preset.name))
-            { settings.sizeMode=preset.mode; settings.width=preset.width; settings.height=preset.height; changed=true; m_pan={}; }
-        ImGui::Separator();
-        ImGui::SetNextItemWidth(120); changed |= ImGui::InputInt("Width", &settings.width);
-        ImGui::SetNextItemWidth(120); changed |= ImGui::InputInt("Height", &settings.height);
-        changed |= ImGui::RadioButton("Custom aspect", &settings.sizeMode, 1);
-        changed |= ImGui::RadioButton("Custom pixels", &settings.sizeMode, 2);
-        changed |= ImGui::Checkbox("Low Resolution Aspect Ratios", &settings.lowResolution);
-        ImGui::EndCombo();
-    }
-    ImGui::SameLine();
-    changed |= ImGui::Checkbox("Fit", &settings.fit);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(90);
-    if (ImGui::SliderFloat("##Scale", &settings.scale, 0.1f, 8, "%.2fx")) { settings.fit=false; changed=true; }
-    ImGui::SameLine();
-    if (ImGui::Button("1:1")) { settings.fit=false; settings.scale=1; m_pan={}; changed=true; }
-    ImGui::SameLine();
-    if (ImGui::Button("Options")) ImGui::OpenPopup("GameViewOptions");
-    if (ImGui::BeginPopup("GameViewOptions"))
-    {
-        changed |= ImGui::Checkbox("Maximize on Play", &settings.maximizeOnPlay);
-        changed |= ImGui::Checkbox("Mute Audio", &settings.muteAudio);
-        changed |= ImGui::Checkbox("Editor Shortcuts", &settings.editorShortcuts);
-        changed |= ImGui::Checkbox("VSync (Game preview)", &settings.vsync);
-        ImGui::TextWrapped("Preview VSync applies to the Editor window. Project VSync is restored when Play stops.");
-        const auto effective=Render::Context::DriverRendererAccess::GetEffectivePresentVsync(*EDITOR_CONTEXT(driver));
-        ImGui::Text("Effective Editor VSync: %s",effective?(*effective?"On":"Off"):"Unavailable");
-        changed |= ImGui::Checkbox("Stats", &settings.stats);
-        changed |= ImGui::Checkbox("Gizmos", &settings.gizmos);
-        if (settings.gizmos)
-        {
-            changed |= ImGui::Checkbox("Cameras", &settings.cameraGizmos);
-            changed |= ImGui::Checkbox("Lights", &settings.lightGizmos);
-            changed |= ImGui::Checkbox("Colliders", &settings.colliderGizmos);
-            changed |= ImGui::Checkbox("Bounds", &settings.boundsGizmos);
-        }
-        changed |= ImGui::Checkbox("Warn if No Cameras Rendering", &settings.warnNoCamera);
-        changed |= ImGui::Checkbox("Clear Every Frame in Edit Mode", &settings.clearInEdit);
-        ImGui::EndPopup();
-    }
-    settings.width=std::clamp(settings.width,1,8192);
-    settings.height=std::clamp(settings.height,1,8192);
-    settings.display=std::clamp(settings.display,0,7);
-    if (changed)
-    {
-        if(EDITOR_EXEC(GetPlayModeController()).IsActive())
-            Render::Context::DriverRendererAccess::SetPreviewVsyncOverride(*EDITOR_CONTEXT(driver),settings.vsync?std::optional<bool>(true):std::nullopt);
-        Settings::EditorSettingsRegistry registry;
-        Settings::EditorSettings::RegisterSettingObjects(registry);
-        Settings::EditorSettingsPersistence::Save(std::filesystem::path(EDITOR_CONTEXT(projectPath))/"UserSettings"/"editor-settings.json", registry);
-        InvalidateStaticFrameCache();
-    }
+    const auto& settings = EditorSettings::GetGameViewSettingsObject();
+    if (EDITOR_EXEC(GetPlayModeController()).IsActive())
+        Render::DriverRendererAccess::SetPreviewVsyncOverride(*EDITOR_CONTEXT(driver),
+            settings.vsync ? std::optional<bool>(true) : std::nullopt);
+    EditorSettingsRegistry registry;
+    EditorSettings::RegisterSettingObjects(registry);
+    EditorSettingsPersistence::Save(EditorSettingsPersistence::UserSettingsPath(), registry);
+    InvalidateStaticFrameCache();
 }
 
-void Editor::Panels::GameView::OnBeforeDrawWidgets()
+void GameView::AppendControls(UI::UIElement& root, float width)
 {
-    DrawControls();
-    ImGui::BeginChild("GameCanvas", ImVec2(0,0), false, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    m_canvasStarted = true;
-    const auto origin = ImGui::GetCursorScreenPos();
-    const auto available = ImGui::GetContentRegionAvail();
-    ImGui::GetWindowDrawList()->AddRectFilled(origin, {origin.x+available.x,origin.y+available.y}, IM_COL32(0,0,0,255));
-    AView::OnBeforeDrawWidgets();
-    auto size=GetSafeSize();
-    if (m_image->textureView && m_image->textureView->GetTexture())
+    auto& settings = EditorSettings::GetGameViewSettingsObject();
+    float x = toolbarGap;
+    float y = toolbarGap;
+    const float step = toolbarRowHeight + toolbarGap;
+    const auto place = [&](UI::UIElement& element, float requestedWidth) {
+        const float available = (std::max)(0.0f, width - x - toolbarGap);
+        const float actualWidth = (std::min)(requestedWidth, available);
+        Place(element, {x, y, actualWidth, toolbarRowHeight});
+        x += actualWidth + toolbarGap;
+    };
+    const auto addButton = [&](std::string id, std::string text, float requestedWidth, std::function<void()> action, bool selected = false) {
+        auto control = std::make_unique<UI::Button>(std::move(id));
+        control->SetText(std::move(text));
+        control->SetSelected(selected);
+        ApplyPanelControl(*control, selected);
+        place(*control, requestedWidth);
+        control->AddEventListener(UI::UIEventType::Click, [action = std::move(action)](UI::UIEvent&) { action(); });
+        root.AddChild(std::move(control));
+    };
+    const auto toggle = [&](const char* id, const char* label, float requestedWidth, bool EditorGameViewSettingsObject::* field) {
+        addButton(id, label, requestedWidth, [this, field] {
+            auto& current = EditorSettings::GetGameViewSettingsObject();
+            current.*field = !(current.*field);
+            SaveViewSettings();
+        }, settings.*field);
+    };
+    addButton("display", "Display " + std::to_string(static_cast<int>(settings.display) + 1), width * 0.16f, [this] {
+        auto& current = EditorSettings::GetGameViewSettingsObject();
+        current.display = static_cast<GameViewDisplayIndex>((static_cast<int>(current.display) + 1) % 8);
+        SaveViewSettings();
+    });
+    struct Preset { const char* name; GameViewSizeMode mode; int width; int height; };
+    static constexpr std::array presets{Preset{"Free Aspect", GameViewSizeMode::FreeAspect, 16, 9}, Preset{"16:9", GameViewSizeMode::AspectRatio, 16, 9},
+        Preset{"4:3", GameViewSizeMode::AspectRatio, 4, 3}, Preset{"9:16", GameViewSizeMode::AspectRatio, 9, 16}, Preset{"1280 x 720", GameViewSizeMode::FixedResolution, 1280, 720},
+        Preset{"1920 x 1080", GameViewSizeMode::FixedResolution, 1920, 1080}, Preset{"3840 x 2160", GameViewSizeMode::FixedResolution, 3840, 2160}};
+    auto preset = std::make_unique<UI::Dropdown>("resolution");
+    UI::DropdownOptions options;
+    for (size_t i = 0; i < presets.size(); ++i)
     {
-        const auto& desc=m_image->textureView->GetTexture()->GetDesc();
-        size={static_cast<uint16_t>(desc.extent.width),static_cast<uint16_t>(desc.extent.height)};
+        const auto& item = presets[i];
+        options.items.push_back(item.name);
+        if (settings.sizeMode == item.mode && (item.mode == GameViewSizeMode::FreeAspect || (settings.width == item.width && settings.height == item.height)))
+            options.selected = static_cast<int32_t>(i);
     }
-    auto& settings=Settings::EditorSettings::GetGameViewSettingsObject();
-    if (EDITOR_EXEC(GetCurrentEditorMode()) != Core::EditorActions::EEditorMode::PLAY && ImGui::IsWindowHovered())
+    options.items.emplace_back("Custom");
+    if (options.selected < 0) options.selected = static_cast<int32_t>(presets.size());
+    (void)preset->Synchronize(options);
+    place(*preset, width * 0.24f);
+    preset->AddEventListener(UI::UIEventType::ValueChanged, [this](UI::UIEvent& event) {
+        const auto index = static_cast<const UI::Dropdown&>(*event.target).GetSelected();
+        if (index < 0 || static_cast<size_t>(index) >= presets.size()) return;
+        const auto& preset = presets[static_cast<size_t>(index)];
+        auto& current = EditorSettings::GetGameViewSettingsObject();
+        current.sizeMode = preset.mode;
+        current.width = preset.width;
+        current.height = preset.height;
+        m_pan = {};
+        SaveViewSettings();
+    });
+    toggle("fit", "Fit", width * 0.11f, &EditorGameViewSettingsObject::fit);
+    addButton("original-scale", "1:1", width * 0.11f, [this] {
+        auto& current = EditorSettings::GetGameViewSettingsObject();
+        current.fit = false;
+        current.scale = 1;
+        m_pan = {};
+        SaveViewSettings();
+    });
+    addButton("options", "Options", width * 0.17f, [this] { m_showOptions = !m_showOptions; });
+    if (m_showOptions)
     {
-        if (ImGui::GetIO().MouseWheel != 0)
-        { settings.fit=false; settings.scale=std::clamp(settings.scale*std::pow(1.15f,ImGui::GetIO().MouseWheel),0.1f,8.0f); }
-        if (!settings.fit && ImGui::IsMouseDragging(ImGuiMouseButton_Middle))
-            m_pan += Maths::Vector2{ImGui::GetIO().MouseDelta.x,ImGui::GetIO().MouseDelta.y};
+        auto row = [&] { x = toolbarGap; y += step; };
+        row();
+        toggle("maximize", "Maximize", width / 6.4f, &EditorGameViewSettingsObject::maximizeOnPlay);
+        toggle("mute", "Mute", width / 6.4f, &EditorGameViewSettingsObject::muteAudio);
+        toggle("shortcuts", "Shortcuts", width / 6.4f, &EditorGameViewSettingsObject::editorShortcuts);
+        toggle("vsync", "VSync", width / 6.4f, &EditorGameViewSettingsObject::vsync);
+        toggle("stats", "Stats", width / 6.4f, &EditorGameViewSettingsObject::stats);
+        toggle("gizmos", "Gizmos", width / 6.4f, &EditorGameViewSettingsObject::gizmos);
+        row();
+        toggle("cameras", "Cameras", width / 6.4f, &EditorGameViewSettingsObject::cameraGizmos);
+        toggle("lights", "Lights", width / 6.4f, &EditorGameViewSettingsObject::lightGizmos);
+        toggle("colliders", "Colliders", width / 6.4f, &EditorGameViewSettingsObject::colliderGizmos);
+        toggle("bounds", "Bounds", width / 6.4f, &EditorGameViewSettingsObject::boundsGizmos);
+        toggle("warning", "Warn", width / 6.4f, &EditorGameViewSettingsObject::warnNoCamera);
+        toggle("clear", "Clear", width / 6.4f, &EditorGameViewSettingsObject::clearInEdit);
+        row();
+        toggle("low-res", "Low-res", width * 0.18f, &EditorGameViewSettingsObject::lowResolution);
+        const auto numeric = [&](const char* id, int EditorGameViewSettingsObject::* field) {
+            auto control = std::make_unique<UI::TextField>(id);
+            UI::TextFieldOptions options;
+            options.filter.allowedCharacters = "0123456789";
+            options.filter.maxLengthBytes = 4;
+            control->Synchronize(std::to_string(settings.*field), options);
+            control->AddEventListener(UI::UIEventType::ValueChanged, [this, field](UI::UIEvent& event) {
+                const auto& text = static_cast<const UI::TextField&>(*event.target).GetEditBuffer();
+                int value = 0;
+                if (std::from_chars(text.data(), text.data() + text.size(), value).ec != std::errc{}) return;
+                auto& current = EditorSettings::GetGameViewSettingsObject();
+                current.*field = std::clamp(value, 1, 8192);
+                SaveViewSettings();
+            });
+            place(*control, width * 0.19f);
+            root.AddChild(std::move(control));
+        };
+        numeric("width", &EditorGameViewSettingsObject::width);
+        numeric("height", &EditorGameViewSettingsObject::height);
+        addButton("custom-mode", settings.sizeMode == GameViewSizeMode::AspectRatio ? "Aspect" : "Pixels", width * 0.18f, [this] {
+            auto& current = EditorSettings::GetGameViewSettingsObject();
+            current.sizeMode = current.sizeMode == GameViewSizeMode::AspectRatio ? GameViewSizeMode::FixedResolution : GameViewSizeMode::AspectRatio;
+            SaveViewSettings();
+        });
     }
-    m_presentation=Core::GameViewPresentation::Resolve({origin.x,origin.y},{available.x,available.y},
-        Core::GameViewSizeMode::FixedResolution,size.first,size.second,GameViewFramebufferScale(),false,settings.fit,settings.scale,m_pan);
-    m_presentation.generation=m_outputFrame;
-    m_presentation.sessionId=m_outputSession;
-    m_presentation.display=m_outputDisplay;
-    m_image->size=m_presentation.imageMax-m_presentation.imageMin;
-    ImGui::SetCursorScreenPos({m_presentation.imageMin.x,m_presentation.imageMin.y});
+    root.AddChild(std::move(preset));
 }
 
-void Editor::Panels::GameView::OnAfterDrawWidgets()
+void GameView::PrepareContent()
 {
-    AView::OnAfterDrawWidgets();
-    const auto& settings=Settings::EditorSettings::GetGameViewSettingsObject();
-    if(settings.gizmos)DrawGizmos();
-    const auto min=m_presentation.clipMin;
+    const auto& settings = EditorSettings::GetGameViewSettingsObject();
+    ObserveContent(m_showOptions, settings.display, settings.sizeMode, settings.width, settings.height, settings.fit, settings.gizmos, settings.stats, settings.warnNoCamera && !GetCamera());
+    if (m_showOptions)
+        ObserveContent(settings.maximizeOnPlay, settings.muteAudio, settings.editorShortcuts, settings.vsync, settings.cameraGizmos, settings.lightGizmos, settings.colliderGizmos, settings.boundsGizmos, settings.warnNoCamera, settings.clearInEdit, settings.lowResolution);
+}
+
+bool GameView::UpdateViewportLayers(UI::UIElement& root, Maths::Rect viewport, UI::UIElement* live)
+{
+    const auto& settings = EditorSettings::GetGameViewSettingsObject();
+    if (!settings.gizmos && !settings.stats && AView::UpdateViewportLayers(root, viewport, live))
+        return true;
+    if (settings.gizmos) AppendGizmos(root, viewport);
     if (!GetCamera() && settings.warnNoCamera)
-        ImGui::GetWindowDrawList()->AddText({min.x+12,min.y+12},IM_COL32(240,200,100,255),"No cameras rendering");
+    {
+        auto warning = std::make_unique<UI::Label>("camera-warning");
+        warning->SetText("No cameras rendering");
+        Place(*warning, {viewport.x + 10, viewport.y + 8, viewport.width - 20, 22});
+        root.AddChild(std::move(warning));
+    }
     if (settings.stats)
     {
+        const auto& session = EDITOR_EXEC(GetRuntimePlaySession());
+        const auto& frame = session.GetFrame();
         char text[256];
-        const auto& session=EDITOR_EXEC(GetRuntimePlaySession());
-        const auto& frame=session.GetFrame();
-        char draws[96];
-        if(m_outputStats)std::snprintf(draws,sizeof(draws),"Draws: %llu | Triangles: %llu | Vertices: %llu",
-            static_cast<unsigned long long>(m_outputStats->batchCount),static_cast<unsigned long long>(m_outputStats->polyCount),static_cast<unsigned long long>(m_outputStats->vertexCount));
-        else std::snprintf(draws,sizeof(draws),"Draws: \xe2\x80\x94 | Triangles: \xe2\x80\x94 | Vertices: \xe2\x80\x94");
-        std::snprintf(text,sizeof(text),"Game: %.1f FPS | %u x %u\nCPU: %.2f ms | GPU: \xe2\x80\x94 | Audio Voices: %zu\n%s",
-            frame.unscaledDeltaTime>0 ? 1.0/frame.unscaledDeltaTime : 0.0,m_presentation.width,m_presentation.height,
-            session.GetLastTickMilliseconds()+m_lastRenderMilliseconds,session.GetAudioVoiceCount(),draws);
-        ImGui::GetWindowDrawList()->AddText({min.x+12,min.y+38},IM_COL32_WHITE,text);
+        std::snprintf(text, sizeof(text), "Game: %.1f FPS | %u x %u\nCPU: %.2f ms | Audio Voices: %zu",
+            frame.unscaledDeltaTime > 0 ? 1.0 / frame.unscaledDeltaTime : 0.0,
+            m_presentation.width, m_presentation.height, session.GetLastTickMilliseconds() + m_lastRenderMilliseconds,
+            session.GetAudioVoiceCount());
+        auto label = std::make_unique<UI::Label>("game-stats");
+        std::string stats(text);
+        if (m_outputStats)
+            stats += "\nDraws: " + std::to_string(m_outputStats->batchCount) + " | Triangles: " +
+                std::to_string(m_outputStats->polyCount) + " | Vertices: " + std::to_string(m_outputStats->vertexCount);
+        label->SetText(std::move(stats));
+        Place(*label, {viewport.x + 10, viewport.y + 32, viewport.width - 20, 72});
+        root.AddChild(std::move(label));
     }
-    if (m_canvasStarted) { ImGui::EndChild(); m_canvasStarted=false; }
+    root.SetInteractive(true);
+    root.AddEventListener(UI::UIEventType::Scroll, [this, viewport](UI::UIEvent& event) {
+        if (event.position.y < viewport.y || EDITOR_EXEC(GetPlayModeController()).IsActive()) return;
+        auto& current = EditorSettings::GetGameViewSettingsObject();
+        current.fit = false;
+        current.scale = std::clamp(current.scale * std::pow(1.15f, -event.wheel), 0.1f, 8.0f);
+        event.StopPropagation();
+    });
+    AppendControls(root, viewport.width);
+    return false;
 }
-Editor::Panels::GameView::GameView
-(
-	const std::string & p_title,
-	bool p_opened,
-	const UI::PanelWindowSettings & p_windowSettings
-) :
-	AView(p_title, p_opened, p_windowSettings),
-	m_sceneManager(EDITOR_CONTEXT(sceneManager))
+
+GameView::GameView(const std::string& title, bool opened)
+    : AView({.name = title, .identity = "game-view", .dock = UI::EPanelDock::Center, .opened = opened}),
+      m_sceneManager(EDITOR_CONTEXT(sceneManager))
 {
     SetRequiresRetiredFrameConsumption(true);
 }
 
-void Editor::Panels::GameView::EnsureRenderer()
+void GameView::EnsureRenderer()
 {
     if (m_renderer != nullptr)
         return;
@@ -279,24 +385,24 @@ void Editor::Panels::GameView::EnsureRenderer()
         return;
 
     NLS_LOG_INFO("[Startup] Creating Game View renderer");
-    m_renderer = Engine::Rendering::CreateSceneRenderer(*EDITOR_CONTEXT(driver),Engine::Rendering::SceneRendererKind::Forward);
+    m_renderer = Engine::CreateSceneRenderer(*EDITOR_CONTEXT(driver),Engine::SceneRendererKind::Forward);
 }
 
-Render::Entities::Camera* Editor::Panels::GameView::GetCamera()
+Render::Camera* GameView::GetCamera()
 {
     if(m_renderingOutput)return &m_outputCamera;
     auto* scene=m_sceneManager.GetCurrentScene();
     if(!scene)return nullptr;
-    const auto output=Engine::Rendering::GameOutput::Build(*scene,Settings::EditorSettings::GetGameViewSettingsObject().display,m_lastResolvedViewSize.first,m_lastResolvedViewSize.second);
+    const auto output=Engine::GameOutput::Build(*scene,static_cast<uint32_t>(EditorSettings::GetGameViewSettingsObject().display),m_lastResolvedViewSize.first,m_lastResolvedViewSize.second);
     return output.cameras.empty()?nullptr:output.cameras.front()->GetRenderCamera();
 }
 
-Engine::SceneSystem::Scene* Editor::Panels::GameView::GetScene()
+Engine::Scene* GameView::GetScene()
 {
 	return m_sceneManager.GetCurrentScene();
 }
 
-Engine::Rendering::BaseSceneRenderer::SceneDescriptor Editor::Panels::GameView::CreateSceneDescriptor()
+Engine::BaseSceneRenderer::SceneDescriptor GameView::CreateSceneDescriptor()
 {
 	auto descriptor = AView::CreateSceneDescriptor();
 	descriptor.trustSceneRenderContentRevision = true;
@@ -305,7 +411,7 @@ Engine::Rendering::BaseSceneRenderer::SceneDescriptor Editor::Panels::GameView::
 	return descriptor;
 }
 
-void Editor::Panels::GameView::ConfigureFrameDescriptor(Render::Data::FrameDescriptor& descriptor)
+void GameView::ConfigureFrameDescriptor(Render::FrameDescriptor& descriptor)
 {
     if(!m_renderingOutput)return;
     descriptor.outputViewport=m_outputViewport;
@@ -318,17 +424,17 @@ void Editor::Panels::GameView::ConfigureFrameDescriptor(Render::Data::FrameDescr
         descriptor.simulationFrame=session.GetFrame().frameIndex;
         descriptor.gameTime=session.GetFrame().time;
         if(m_lastCameraPass)
-            descriptor.gameUiSnapshot=Render::UI::AdaptUIDrawSnapshot(session.GetUI().BuildScreenSnapshot(m_renderOutputWidth,m_renderOutputHeight,1,session.GetFrame().frameIndex,Settings::EditorSettings::GetGameViewSettingsObject().display));
+            descriptor.gameUiSnapshot=NLS::UI::AdaptUIDrawSnapshot(session.GetUI().BuildScreenSnapshot(m_renderOutputWidth,m_renderOutputHeight,1,session.GetFrame().frameIndex,static_cast<uint32_t>(EditorSettings::GetGameViewSettingsObject().display)));
     }
-    else if(m_lastCameraPass)descriptor.gameUiSnapshot=m_previewSnapshot;
+    else if(m_lastCameraPass)descriptor.gameUiSnapshot=m_uiCoreSnapshot?m_uiCoreSnapshot:m_previewSnapshot;
 }
 
-void Editor::Panels::GameView::Render(uint16_t width,uint16_t height)
+void GameView::Render(uint16_t width,uint16_t height)
 {
     auto* scene=GetScene();
     if(!scene || !width || !height || !IsSceneRendererAvailable())return;
-    const auto& settings=Settings::EditorSettings::GetGameViewSettingsObject();
-    const auto output=Engine::Rendering::GameOutput::Build(*scene,settings.display,width,height);
+    const auto& settings=EditorSettings::GetGameViewSettingsObject();
+    const auto output=Engine::GameOutput::Build(*scene,static_cast<uint32_t>(settings.display),width,height);
     m_renderOutputWidth=width;m_renderOutputHeight=height;
     const auto renderStarted=std::chrono::steady_clock::now();
     const auto& session=EDITOR_EXEC(GetRuntimePlaySession());
@@ -336,7 +442,7 @@ void Editor::Panels::GameView::Render(uint16_t width,uint16_t height)
     const auto sceneEpoch=static_cast<uint64_t>(scene->GetInstanceID());
     if(m_outputSession!=sessionId || m_outputSceneEpoch!=sceneEpoch || m_outputDisplay!=output.display || m_outputWidth!=width || m_outputHeight!=height)
         m_outputNeedsClear=true;
-    Render::Data::FrameInfo totalStats{};
+    Render::FrameInfo totalStats{};
     bool hasStats=true,allPublished=true;
     const size_t count=output.cameras.size()+1;
     if(m_cameraRenderers.size()+1<count)m_cameraRenderers.resize(count-1);
@@ -347,13 +453,57 @@ void Editor::Panels::GameView::Render(uint16_t width,uint16_t height)
         for(auto* canvas:m_previewUI.GetCanvases())
             if(canvas && !canvas->GetDocument() && !canvas->GetDocumentPath().empty())
             {
-                const auto path=Engine::UI::ResolveProjectUIDocumentPath(EDITOR_CONTEXT(projectAssetsPath),canvas->GetDocumentPath());
+                const auto path=NLS::UI::ResolveProjectUIDocumentPath(EDITOR_CONTEXT(projectAssetsPath),canvas->GetDocumentPath());
                 if(!path.empty())canvas->LoadDocumentResolvedPath(path,nullptr);
             }
+        // One real scale for this frame's UI. The panel wants a logical extent with a
+        // physical/logical ratio (VisualPanel.h:29-35), and the preview UI service wants
+        // a scale for the target it is about to lay out against. Both want the window's
+        // ratio, which is what the DPI scale helper applies.
+        const float viewDpiScale = EDITOR_CONTEXT(window) != nullptr
+        	? EDITOR_CONTEXT(window)->GetDpiScale() : 1.0f;
         m_previewUI.SetInputDisplay(output.display);
-        m_previewUI.ConfigureOutput(output.display,{float(width),float(height)},1);
-        m_previewUI.Tick(0,{float(width),float(height)},1,0);
-        m_previewSnapshot=Render::UI::AdaptUIDrawSnapshot(m_previewUI.GetLatestSnapshot());
+        // The preview target is `width`x`height` physical, so it is laid out at that
+        // scale rather than at a literal 1.
+        m_previewUI.ConfigureOutput(output.display,{float(width),float(height)},viewDpiScale);
+        m_previewUI.Tick(0,{float(width),float(height)},viewDpiScale,0);
+        // The shared core's own tree, drawn through the same snapshot and the same renderer as the
+        // document canvases above. This is what makes the core's output visible in a real render
+        // target instead of only in an offscreen check: the editor host builds a VisualPanel,
+        // produces a frame and hands it to the GameView's UI overlay.
+        //
+        // The tree is built once when the panel has no root yet, not per frame: BuildFrame arranges
+        // the existing tree each frame, so rebuilding would allocate a tree only to throw it away.
+        if (std::getenv("NLS_EDITOR_UICORE_DEMO") != nullptr)
+        {
+            auto& panel = m_uiCorePanel;
+            if (!panel)
+                panel = std::make_unique<NLS::UI::VisualPanel>();
+            NLS::UI::PanelSettings panelSettings;
+            // `width`/`height` are the physical render extent (ResolveRenderSize already
+            // multiplied the logical size by the framebuffer scale), and PanelSettings
+            // width is documented as logical, so the logical extent is used here instead.
+            const auto logicalViewSize = EDITOR_CONTEXT(window) != nullptr
+            	? EDITOR_CONTEXT(window)->GetSize() : Maths::Vector2{ float(width), float(height) };
+            panelSettings.width = logicalViewSize.x;
+            panelSettings.height = logicalViewSize.y;
+            // The real ratio, not a literal 1: the panel is rebuilt every frame, so a literal
+            // here would size its elements in device pixels rather than logical units.
+            panelSettings.dpiScale = viewDpiScale;
+            panelSettings.frameId = 0u;
+            panel->SetSettings(panelSettings);
+            if (panel->GetRoot() == nullptr)
+            {
+                NLS::UI::DemoTreeSizes demoSizes;
+                demoSizes.surfaceWidth = static_cast<float>(width);
+                demoSizes.surfaceHeight = static_cast<float>(height);
+                panel->SetRoot(NLS::UI::BuildSharedDemoTree(demoSizes));
+            }
+            NLS::UI::UIDrawSnapshot coreSnapshot;
+            if (panel->BuildFrame(coreSnapshot))
+                m_uiCoreSnapshot = NLS::UI::AdaptUIDrawSnapshot(coreSnapshot);
+        }
+        m_previewSnapshot=NLS::UI::AdaptUIDrawSnapshot(m_previewUI.GetLatestSnapshot());
     }
     const bool clear=m_outputNeedsClear || (edit && settings.clearInEdit) || output.cameras.empty();
     // Separate renderer capture state per camera; all packages retain the same immutable attachments.
@@ -369,7 +519,7 @@ void Editor::Panels::GameView::Render(uint16_t width,uint16_t height)
             continue;
         if(m_backgroundPass)
         {
-            m_outputCamera=Render::Entities::Camera{};
+            m_outputCamera=Render::Camera{};
             m_outputCamera.SetClearColor({0,0,0});
             m_outputCamera.SetClearColorBuffer(clear);
             m_outputCamera.SetClearDepthBuffer(clear);
@@ -381,10 +531,10 @@ void Editor::Panels::GameView::Render(uint16_t width,uint16_t height)
             auto* camera=output.cameras[index-1];
             m_outputCamera=*camera->GetRenderCamera();
             const auto mode=camera->GetClearMode();
-            m_includeSkybox=mode==Engine::Components::CameraComponent::ECameraClearMode::SKYBOX;
-            m_outputCamera.SetClearColorBuffer(mode==Engine::Components::CameraComponent::ECameraClearMode::SKYBOX || mode==Engine::Components::CameraComponent::ECameraClearMode::SOLID_COLOR);
-            m_outputCamera.SetClearDepthBuffer(mode!=Engine::Components::CameraComponent::ECameraClearMode::NOTHING);
-            m_outputCamera.SetClearStencilBuffer(mode!=Engine::Components::CameraComponent::ECameraClearMode::NOTHING);
+            m_includeSkybox=mode==Engine::CameraComponent::ECameraClearMode::SKYBOX;
+            m_outputCamera.SetClearColorBuffer(mode==Engine::CameraComponent::ECameraClearMode::SKYBOX || mode==Engine::CameraComponent::ECameraClearMode::SOLID_COLOR);
+            m_outputCamera.SetClearDepthBuffer(mode!=Engine::CameraComponent::ECameraClearMode::NOTHING);
+            m_outputCamera.SetClearStencilBuffer(mode!=Engine::CameraComponent::ECameraClearMode::NOTHING);
             const auto rect=camera->GetViewportRect();
             const int x=std::clamp(int(std::round(rect.x*width)),0,int(width)-1);
             const int y=std::clamp(int(std::round((1-rect.y-rect.w)*height)),0,int(height)-1);

@@ -1,0 +1,66 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "windows-parallel",
+      "displayName": "Windows x64 parallel build",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "NLS_ENABLE_MSVC_MULTIPROCESSOR_COMPILATION": true,
+        "NLS_MSVC_MP_JOBS": "8",
+        "NLS_ENABLE_PCH": true,
+        "NLS_ENABLE_PARALLEL_REFLECTION_GENERATION": true
+      }
+    },
+    {
+      "name": "windows-ninja",
+      "displayName": "Windows x64 Ninja (MSVC)",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "generator": "Ninja Multi-Config",
+      "binaryDir": "${sourceDir}/Build-ninja",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "cl",
+        "CMAKE_CXX_COMPILER": "cl",
+        "NLS_ENABLE_EDITOR_ASSET_PCH": true,
+        "CMAKE_CONFIGURATION_TYPES": "Debug;Release"
+      }
+    },
+    {
+      "name": "windows-ninja-arm64",
+      "inherits": "windows-ninja",
+      "displayName": "Windows ARM64 Ninja (MSVC)",
+      "cacheVariables": {
+        "NLS_ENABLE_EDITOR_ASSET_PCH": null
+      },
+      "binaryDir": "${sourceDir}/Build-ninja-arm64"
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-parallel",
+      "configurePreset": "windows-parallel",
+      "jobs": 3
+    },
+    {
+      "name": "windows-ninja",
+      "configurePreset": "windows-ninja",
+      "jobs": 24
+    },
+    {
+      "name": "windows-ninja-arm64",
+      "inherits": "windows-ninja",
+      "configurePreset": "windows-ninja-arm64"
+    }
+  ]
+}

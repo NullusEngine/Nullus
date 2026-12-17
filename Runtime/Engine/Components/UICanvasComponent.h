@@ -1,12 +1,13 @@
 #pragma once
+#include "UI/Rendering/UIDrawSnapshot.h"
 
 #include "Components/Component.h"
 #include "EngineDef.h"
 #include "Reflection/Macros.h"
-#include "Engine/UI/UIDocument.h"
-#include "Engine/UI/UIDocumentReference.h"
-#include "Engine/UI/UIInputRouter.h"
-#include "Engine/UI/UISignal.h"
+#include "UI/Documents/UIDocument.h"
+#include "UI/Documents/UIDocumentReference.h"
+#include "UI/Events/UIInputRouter.h"
+#include "UI/Documents/UISignal.h"
 #include "Math/Vector2.h"
 #include "Components/UICanvasComponent.generated.h"
 
@@ -17,9 +18,9 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
-    CLASS(NLS_ENGINE_API UICanvasComponent, Scriptable, ComponentMenu("UI/Canvas"), DisallowMultipleComponent) : public Component
+    CLASS(NLS_ENGINE_API UICanvasComponent, Scriptable, ComponentMenu("UI/Canvas"), Tag("DisallowMultipleComponent"), Icon("editor.icon.asset.ui-document")) : public Component
     {
     public:
         GENERATED_BODY()
@@ -58,40 +59,40 @@ namespace NLS::Engine::Components
         void OnCreate() override;
         void OnDestroy() override;
 
-        bool LoadDocument(const std::string& path, std::vector<UI::UIDocumentDiagnostic>* diagnostics = nullptr);
-        // Loads a resolved development source path without replacing the
-        // serialized Assets-relative document reference.
-        bool LoadDocumentResolvedPath(const std::string& path, std::vector<UI::UIDocumentDiagnostic>* diagnostics = nullptr);
+        bool LoadDocument(const std::string& path, std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics = nullptr);
+        // Editor/development source preview; published runtime loads use AssetLoadService.
+        bool LoadDocumentResolvedPath(const std::string& path, std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics = nullptr);
         // Loads a resolved source path and commits the logical Assets-relative
         // reference only after the document has parsed successfully. This is
         // used by editor object pickers so a failed load never clears a valid
         // document or leaves a half-assigned reference behind.
         bool LoadDocumentResolvedPathAsReference(
             const std::string& resolvedPath,
-            UI::UIDocumentReference reference,
-            std::vector<UI::UIDocumentDiagnostic>* diagnostics = nullptr);
+            NLS::UI::UIDocumentReference reference,
+            std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics = nullptr);
         // Compatibility overload for runtime callers that still only have a
         // logical path. It is deliberately not a reflected property.
         bool LoadDocumentResolvedPathAsReference(
             const std::string& resolvedPath,
             const std::string& logicalPath,
-            std::vector<UI::UIDocumentDiagnostic>* diagnostics = nullptr);
-        bool LoadDocumentArtifact(const std::string& path, std::vector<UI::UIDocumentDiagnostic>* diagnostics = nullptr);
-        bool LoadDocumentJson(std::string_view json, std::vector<UI::UIDocumentDiagnostic>* diagnostics = nullptr);
-        void SetDocument(std::shared_ptr<const UI::UIDocument> document);
+            std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics = nullptr);
+        // Development tool for loose artifacts, unavailable with a runtime manifest.
+        bool LoadDocumentArtifact(const std::string& path, std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics = nullptr);
+        bool LoadDocumentMarkup(std::string_view markup, std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics = nullptr);
+        void SetDocument(std::shared_ptr<const NLS::UI::UIDocument> document);
         FUNCTION()
-        UI::UIDocumentReference GetDocumentReference() const { return document; }
+        NLS::UI::UIDocumentReference GetDocumentReference() const { return document; }
         FUNCTION()
-        void SetDocumentReference(UI::UIDocumentReference reference);
+        void SetDocumentReference(NLS::UI::UIDocumentReference reference);
         // Legacy runtime API. It is no longer a reflected or serialized string
         // field, and exists only for callers that have not moved to references.
         [[nodiscard]] std::string GetDocumentPath() const { return document.GetResourcePath(); }
         void SetDocumentPath(std::string path);
-        [[nodiscard]] const UI::UIDocument* GetDocument() const { return m_document.get(); }
-        [[nodiscard]] UI::UIDocumentInstance* GetInstance() const { return m_instance.get(); }
+        [[nodiscard]] const NLS::UI::UIDocument* GetDocument() const { return m_document.get(); }
+        [[nodiscard]] NLS::UI::UIDocumentInstance* GetInstance() const { return m_instance.get(); }
 
-        void Tick(float deltaSeconds, UI::UIVector2 viewportSize, float dpiScale, uint64_t frameId);
-        [[nodiscard]] std::shared_ptr<NLS::Render::UI::UIDrawSnapshot> BuildDrawSnapshot(
+        void Tick(float deltaSeconds, NLS::Maths::Vector2 viewportSize, float dpiScale, uint64_t frameId);
+        [[nodiscard]] std::shared_ptr<NLS::UI::UIDrawSnapshot> BuildDrawSnapshot(
             uint64_t frameId,
             uint32_t viewportWidth,
             uint32_t viewportHeight,
@@ -116,8 +117,8 @@ namespace NLS::Engine::Components
         void SetCameraId(uint64_t cameraId) { this->cameraId = cameraId; }
         FUNCTION(Scriptable)
         uint64_t GetCameraId() const { return cameraId; }
-        void SetReferenceResolution(UI::UIVector2 resolution) { referenceResolution = resolution; }
-        [[nodiscard]] UI::UIVector2 GetReferenceResolution() const { return referenceResolution; }
+        void SetReferenceResolution(NLS::Maths::Vector2 resolution) { referenceResolution = resolution; }
+        [[nodiscard]] NLS::Maths::Vector2 GetReferenceResolution() const { return referenceResolution; }
         FUNCTION() void SetUpdatePolicy(UpdatePolicy policy) { updatePolicy = policy; }
         FUNCTION() UpdatePolicy GetUpdatePolicy() const { return updatePolicy; }
         FUNCTION() void SetDpiScaleMode(DpiScaleMode mode) { dpiScaleMode = mode; }
@@ -126,8 +127,8 @@ namespace NLS::Engine::Components
         void SetDpiMatch(float match) { dpiMatch = std::clamp(match, 0.0f, 1.0f); }
         FUNCTION(Scriptable)
         float GetDpiMatch() const { return dpiMatch; }
-        void SetWorldSize(UI::UIVector2 size) { worldSize = size; }
-        [[nodiscard]] UI::UIVector2 GetWorldSize() const { return worldSize; }
+        void SetWorldSize(NLS::Maths::Vector2 size) { worldSize = size; }
+        [[nodiscard]] NLS::Maths::Vector2 GetWorldSize() const { return worldSize; }
         FUNCTION()
         NLS::Maths::Vector2 GetReferenceResolutionInspector() const
         {
@@ -202,18 +203,18 @@ namespace NLS::Engine::Components
         bool GetElementChecked(uint64_t handle) const;
         FUNCTION(Scriptable)
         bool FocusElement(uint64_t handle);
-        NLS::Engine::UI::UISignalSubscriptionHandle ConnectSignal(
+        NLS::UI::UISignalSubscriptionHandle ConnectSignal(
             std::string name,
-            NLS::Engine::UI::UISignalBus::Handler handler);
-        bool DisconnectSignal(NLS::Engine::UI::UISignalSubscriptionHandle handle);
+            NLS::UI::UISignalBus::Handler handler);
+        bool DisconnectSignal(NLS::UI::UISignalSubscriptionHandle handle);
         uint32_t EmitSignal(
             const std::string& name,
-            const std::vector<UI::UIValue>& arguments = {});
+            const std::vector<NLS::UI::UIValue>& arguments = {});
 
-        [[nodiscard]] float ComputeEffectiveScale(UI::UIVector2 viewportSize, float dpiScale) const;
+        [[nodiscard]] float ComputeEffectiveScale(NLS::Maths::Vector2 viewportSize, float dpiScale) const;
 
-        [[nodiscard]] UI::UIInputRouter& GetInputRouter() { return m_inputRouter; }
-        [[nodiscard]] const UI::UIInputRouter& GetInputRouter() const { return m_inputRouter; }
+        [[nodiscard]] NLS::UI::UIInputRouter& GetInputRouter() { return m_inputRouter; }
+        [[nodiscard]] const NLS::UI::UIInputRouter& GetInputRouter() const { return m_inputRouter; }
         [[nodiscard]] bool IsRenderable() const
         {
             return gameobject() == nullptr ? IsSelfEnabled() : IsActiveAndEnabled();
@@ -224,22 +225,25 @@ namespace NLS::Engine::Components
         // layout for the editor, asset packs for a built game) and only commits
         // the live document once parsing succeeded.
         bool LoadDocumentReference(
-            const UI::UIDocumentReference& reference,
-            std::vector<UI::UIDocumentDiagnostic>* diagnostics);
+            const NLS::UI::UIDocumentReference& reference,
+            std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics,
+            NLS::UI::UIDocumentReference* resolvedReference = nullptr);
         bool LoadDocumentFile(
             const std::string& path,
             bool updateSerializedPath,
-            std::vector<UI::UIDocumentDiagnostic>* diagnostics);
-        [[nodiscard]] UI::UIElement* ResolveElementHandle(uint64_t handle) const;
+            std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics);
+        [[nodiscard]] NLS::UI::UIElement* ResolveElementHandle(uint64_t handle) const;
+        [[nodiscard]] static NLS::UI::UIElement* FindElementByNodeKey(NLS::UI::UIElement* element, uint32_t nodeKey);
 
         // Serialized scene property. The common ObjectReference drawer uses
         // this stable asset identity and resource path directly. Public
         // accessors below perform the live-document transition.
-        PROPERTY(DisplayName("Document"), Getter(GetDocumentReference), Setter(SetDocumentReference))
-        UI::UIDocumentReference document;
-        std::shared_ptr<const UI::UIDocument> m_document;
-        std::unique_ptr<UI::UIDocumentInstance> m_instance;
-        UI::UIInputRouter m_inputRouter;
+        PROPERTY(DisplayName("Document"), Getter(GetDocumentReference), Setter(SetDocumentReference),
+            ::NLS::meta::AssetReference("assetId", "resourcePath"))
+        NLS::UI::UIDocumentReference document;
+        std::shared_ptr<const NLS::UI::UIDocument> m_document;
+        std::unique_ptr<NLS::UI::UIDocumentInstance> m_instance;
+        NLS::UI::UIInputRouter m_inputRouter;
         PROPERTY(DisplayName("Render Mode"), Getter(GetRenderMode), Setter(SetRenderMode))
         RenderMode renderModeValue = RenderMode::ScreenOverlay;
         PROPERTY(DisplayName("Target Display (0-7)"), Getter(GetTargetDisplay), Setter(SetTargetDisplay))
@@ -259,9 +263,9 @@ namespace NLS::Engine::Components
         PROPERTY(DisplayName("Camera Id"), Getter(GetCameraId), Setter(SetCameraId))
         uint64_t cameraId = 0u;
         PROPERTY(DisplayName("Reference Resolution"), Getter(GetReferenceResolutionInspector), Setter(SetReferenceResolutionInspector))
-        UI::UIVector2 referenceResolution { 1920.0f, 1080.0f };
+        NLS::Maths::Vector2 referenceResolution { 1920.0f, 1080.0f };
         PROPERTY(DisplayName("World Size"), Getter(GetWorldSizeInspector), Setter(SetWorldSizeInspector))
-        UI::UIVector2 worldSize { 1.0f, 1.0f };
+        NLS::Maths::Vector2 worldSize { 1.0f, 1.0f };
         PROPERTY(DisplayName("Pixels Per Unit"), Getter(GetPixelsPerUnit), Setter(SetPixelsPerUnit))
         float pixelsPerUnit = 100.0f;
         PROPERTY(DisplayName("Depth Test"), Getter(GetDepthTest), Setter(SetDepthTest))
@@ -270,7 +274,7 @@ namespace NLS::Engine::Components
         bool depthWrite = false;
         PROPERTY(DisplayName("Always On Top"), Getter(GetAlwaysOnTop), Setter(SetAlwaysOnTop))
         bool alwaysOnTop = false;
-        UI::UIVector2 m_lastViewport;
+        NLS::Maths::Vector2 m_lastViewport;
         float m_lastDpiScale = 1.0f;
         uint64_t m_lastFrameId = 0u;
     };

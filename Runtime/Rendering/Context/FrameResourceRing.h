@@ -12,7 +12,7 @@
 #include "Rendering/RHI/Core/RHISwapchain.h"
 #include "Rendering/RHI/Core/RHISync.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     /**
      * One frame slot's resources. It carries no scheduling state: the frame
@@ -23,9 +23,9 @@ namespace NLS::Render::Context
     {
         size_t slotIndex = 0u;
         uint64_t leaseGeneration = 0u;
-        std::shared_ptr<RHI::RHIFrameContext> frameContext;
+        std::shared_ptr<RHIFrameContext> frameContext;
         // Signalled when every GPU command issued from this slot has completed.
-        std::shared_ptr<RHI::RHIFence> gpuFence;
+        std::shared_ptr<RHIFence> gpuFence;
         // Resources that must outlive the GPU work, released on reset.
         std::vector<std::shared_ptr<void>> ownedResources;
         std::vector<uint64_t> streamingDependencyPins;
@@ -56,8 +56,8 @@ namespace NLS::Render::Context
         void Grow(size_t slotCount);
         void EnsureFrameContexts(size_t frameContextCount);
         [[nodiscard]] size_t GetFrameContextCount() const noexcept { return m_frameContextCount; }
-        [[nodiscard]] RHI::RHIFrameContext& GetFrameContext(size_t slotIndex);
-        [[nodiscard]] const RHI::RHIFrameContext& GetFrameContext(size_t slotIndex) const;
+        [[nodiscard]] RHIFrameContext& GetFrameContext(size_t slotIndex);
+        [[nodiscard]] const RHIFrameContext& GetFrameContext(size_t slotIndex) const;
         [[nodiscard]] bool IsRetirementPending(size_t slotIndex) const;
         [[nodiscard]] bool HasPendingRetirements() const;
         [[nodiscard]] size_t GetOwnedResourceCount() const;
@@ -102,7 +102,7 @@ namespace NLS::Render::Context
          * finishes. A null fence confirms that no GPU work references this slot
          * and releases its resources immediately.
          */
-        void RetireSlot(size_t slotIndex, std::shared_ptr<RHI::RHIFence> gpuFence);
+        void RetireSlot(size_t slotIndex, std::shared_ptr<RHIFence> gpuFence);
 
         [[nodiscard]] FrameResourceSlot* PeekSlot(size_t slotIndex);
         [[nodiscard]] const FrameResourceSlot* PeekSlot(size_t slotIndex) const;

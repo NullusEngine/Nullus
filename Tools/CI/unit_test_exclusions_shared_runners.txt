@@ -50,7 +50,6 @@ SceneViewRendererGpuTests.*
 SpriteGpu.*
 SpriteMixedGpu.*
 ThumbnailRendererRegistryTests.*
-TimelineProfilerGpuLifecycleTests.*
 UE5RenderArchitectureContractTests.*
 VfxGpuTests.*
 VfxMeshTests.*

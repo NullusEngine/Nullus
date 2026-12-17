@@ -7,7 +7,7 @@
 #include <string_view>
 #include <vector>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 // Unicode 15.1 NFC, independent of host filesystem normalization/casing.
 NLS_CORE_API std::string NormalizePluginAssetPath(std::string_view path);

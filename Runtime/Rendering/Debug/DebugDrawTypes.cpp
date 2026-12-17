@@ -1,6 +1,6 @@
 #include "Rendering/Debug/DebugDrawTypes.h"
 
-namespace NLS::Render::Debug
+namespace NLS::Render
 {
 DebugDrawLifetime DebugDrawLifetime::OneFrame()
 {

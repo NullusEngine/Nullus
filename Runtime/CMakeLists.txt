@@ -3,6 +3,8 @@ set(NLS_META_LIBCLANG_OSX_VERSION "18.1.3" CACHE INTERNAL "macOS libclang runtim
 set(NLS_META_LIBCLANGSHARP_VERSION "18.1.3.1" CACHE INTERNAL "libclangsharp runtime package version for MetaParser")
 
 function(nls_collect_runtime_files OUT_HEADERS OUT_SOURCES SOURCE_DIR)
+    set(_exclude_dirs ${ARGN})
+
     file(GLOB_RECURSE _headers CONFIGURE_DEPENDS
       ${SOURCE_DIR}/*.h
       ${SOURCE_DIR}/*.hpp
@@ -12,11 +14,31 @@ function(nls_collect_runtime_files OUT_HEADERS OUT_SOURCES SOURCE_DIR)
       ${SOURCE_DIR}/*.cpp
       ${SOURCE_DIR}/*.c
     )
+    # Objective-C++ sources exist only on Apple platforms. Globbing them unconditionally is safe --
+    # on other platforms the pattern simply matches nothing -- but listing them in a target would
+    # fail there, so the platform CMakeLists still has to exclude those directories.
+    if(APPLE)
+      file(GLOB_RECURSE _objc_sources CONFIGURE_DEPENDS
+        ${SOURCE_DIR}/*.mm
+        ${SOURCE_DIR}/*.m
+      )
+      list(APPEND _sources ${_objc_sources})
+    endif()
 
     list(FILTER _headers EXCLUDE REGEX "/Gen/")
     list(FILTER _sources EXCLUDE REGEX "/Gen/")
     list(FILTER _headers EXCLUDE REGEX "[/_\\\\]_DISABLED/")
     list(FILTER _sources EXCLUDE REGEX "[/_\\\\]_DISABLED/")
+
+    # Subtrees that belong to a target nested inside this one's source directory.
+    #
+    # NLS_UI globs Runtime/UI recursively, and Runtime/UI/Core is a separate target living there. Without this the UI
+    # target would compile the core's sources too -- duplicate symbols, and an ImGui dependency pulled onto the core
+    # through the UI target's link line. The caller names the subdirectory rather than the glob trying to know.
+    foreach(_exclude IN LISTS _exclude_dirs)
+      list(FILTER _headers EXCLUDE REGEX "/${_exclude}/")
+      list(FILTER _sources EXCLUDE REGEX "/${_exclude}/")
+    endforeach()
 
     set(_existing_headers "")
     foreach(_header IN LISTS _headers)
@@ -34,6 +56,26 @@ function(nls_collect_runtime_files OUT_HEADERS OUT_SOURCES SOURCE_DIR)
 
     set(${OUT_HEADERS} ${_existing_headers} PARENT_SCOPE)
     set(${OUT_SOURCES} ${_existing_sources} PARENT_SCOPE)
+endfunction()
+
+# Splits an explicit source list into headers and translation units.
+#
+# nls_collect_runtime_files does this implicitly while it walks a directory; a
+# target that passes SOURCES instead still needs the split, because source_group
+# and the reflection pass treat headers and sources differently.
+function(nls_partition_sources_by_ext OUT_HEADERS OUT_SOURCES)
+    set(_headers "")
+    set(_sources "")
+    foreach(_file IN LISTS ARGN)
+        get_filename_component(_ext "${_file}" EXT)
+        if(_ext STREQUAL ".h" OR _ext STREQUAL ".hpp" OR _ext STREQUAL ".inl")
+            list(APPEND _headers "${_file}")
+        else()
+            list(APPEND _sources "${_file}")
+        endif()
+    endforeach()
+    set(${OUT_HEADERS} "${_headers}" PARENT_SCOPE)
+    set(${OUT_SOURCES} "${_sources}" PARENT_SCOPE)
 endfunction()
 
 function(nls_json_quote OUT_VAR INPUT)
@@ -329,11 +371,22 @@ function(nls_detect_clang_resource_dir OUT_RESOURCE_DIR)
     cmake_parse_arguments(NLS "${options}" "${oneValueArgs}" "" ${ARGN})
 
     set(_resource_dir "")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND NLS_COMPILER STREQUAL CMAKE_CXX_COMPILER)
+        set(${OUT_RESOURCE_DIR} "" PARENT_SCOPE)
+        return()
+    endif()
     set(_clangxx_program "${NLS_COMPILER}")
     if(NOT _clangxx_program)
         find_program(_clangxx_program NAMES clang++ clang)
     endif()
     if(_clangxx_program)
+        string(SHA256 _key "${_clangxx_program}")
+        get_property(_probed GLOBAL PROPERTY "NLS_CLANG_RESOURCE_DIR_${_key}" SET)
+        if(_probed)
+            get_property(_resource_dir GLOBAL PROPERTY "NLS_CLANG_RESOURCE_DIR_${_key}")
+            set(${OUT_RESOURCE_DIR} "${_resource_dir}" PARENT_SCOPE)
+            return()
+        endif()
         execute_process(
             COMMAND "${_clangxx_program}" -print-resource-dir
             OUTPUT_VARIABLE _clang_resource_dir
@@ -344,6 +397,7 @@ function(nls_detect_clang_resource_dir OUT_RESOURCE_DIR)
         if(_clang_resource_result EQUAL 0 AND EXISTS "${_clang_resource_dir}")
             set(_resource_dir "${_clang_resource_dir}")
         endif()
+        set_property(GLOBAL PROPERTY "NLS_CLANG_RESOURCE_DIR_${_key}" "${_resource_dir}")
     endif()
     set(${OUT_RESOURCE_DIR} "${_resource_dir}" PARENT_SCOPE)
 endfunction()
@@ -351,7 +405,7 @@ endfunction()
 function(nls_get_common_meta_include_dirs OUT_VAR)
     set(_dirs
         "${NLS_ROOT_DIR}/Runtime"
-        "${NLS_ThirdParty_DIR}"
+        "${NLS_ThirdParty_INCLUDE_DIR}"
         # Scripting headers are visible to the reflection catalog even when
         # the current target is another runtime module (the catalog scans all
         # reflected Runtime headers for supported base types).
@@ -373,11 +427,11 @@ endfunction()
 function(nls_add_target)
     set(options)
     set(oneValueArgs NAME CATEGORY SOURCE_DIR)
-    set(multiValueArgs LIBS APPEND_INCLUDE_DIR)
+    set(multiValueArgs LIBS APPEND_INCLUDE_DIR EXCLUDE_DIRS)
 
     cmake_parse_arguments(TARGET "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
-    nls_collect_runtime_files(HEAD_FILES SRC_FILES "${TARGET_SOURCE_DIR}")
+    nls_collect_runtime_files(HEAD_FILES SRC_FILES "${TARGET_SOURCE_DIR}" ${TARGET_EXCLUDE_DIRS})
 
     source_group(TREE ${TARGET_SOURCE_DIR} FILES ${HEAD_FILES})
     source_group(TREE ${TARGET_SOURCE_DIR} FILES ${SRC_FILES})
@@ -415,14 +469,52 @@ function(nls_add_target)
     )
 endfunction()
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    option(NLS_MSVC_DEBUG_RENDER_INLINING "Inline C++ functions in Debug engine and renderer builds" ON)
+endif()
+
 function(nls_add_runtime_target)
-    set(options NO_REFLECTION)
-    set(oneValueArgs NAME SOURCE_DIR)
-    set(multiValueArgs LIBS APPEND_INCLUDE_DIR)
+    set(options NO_REFLECTION DEBUG_RENDER_INLINING)
+    set(oneValueArgs NAME SOURCE_DIR GEN_DIR)
+    set(multiValueArgs LIBS APPEND_INCLUDE_DIR EXCLUDE_DIRS SOURCES)
 
     cmake_parse_arguments(TARGET "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
-    nls_collect_runtime_files(HEAD_FILES SRC_FILES "${TARGET_SOURCE_DIR}")
+    if(TARGET_SOURCES)
+        # An explicit source list wins over the directory walk. Two targets can then
+        # share one source tree (for example Runtime/UI split between the new core
+        # and the legacy ImGui carrier) without either one picking up the other's
+        # files. SOURCE_DIR stays the include root and the source_group anchor.
+        if(NOT TARGET_SOURCE_DIR)
+            message(FATAL_ERROR
+                "nls_add_runtime_target(${TARGET_NAME}): SOURCES requires SOURCE_DIR "
+                "to remain the include root and source_group anchor.")
+        endif()
+
+        if(TARGET_EXCLUDE_DIRS)
+            message(FATAL_ERROR
+                "nls_add_runtime_target(${TARGET_NAME}): SOURCES and EXCLUDE_DIRS are "
+                "mutually exclusive -- an explicit list has nothing left to exclude.")
+        endif()
+
+        set(HEAD_FILES ${TARGET_SOURCES})
+        set(SRC_FILES)
+        nls_partition_sources_by_ext(HEAD_FILES SRC_FILES ${TARGET_SOURCES})
+
+        foreach(_src IN LISTS TARGET_SOURCES)
+            if(NOT EXISTS "${_src}")
+                message(FATAL_ERROR
+                    "nls_add_runtime_target(${TARGET_NAME}): listed source does not exist: ${_src}")
+            endif()
+        endforeach()
+    else()
+        if(NOT TARGET_SOURCE_DIR)
+            message(FATAL_ERROR
+                "nls_add_runtime_target(${TARGET_NAME}): needs either SOURCE_DIR or SOURCES.")
+        endif()
+
+        nls_collect_runtime_files(HEAD_FILES SRC_FILES "${TARGET_SOURCE_DIR}" ${TARGET_EXCLUDE_DIRS})
+    endif()
 
     source_group(TREE ${TARGET_SOURCE_DIR} FILES ${HEAD_FILES})
     source_group(TREE ${TARGET_SOURCE_DIR} FILES ${SRC_FILES})
@@ -459,10 +551,20 @@ function(nls_add_runtime_target)
         ${TARGET_LIBS}
     )
 
+    if(TARGET_DEBUG_RENDER_INLINING AND NLS_MSVC_DEBUG_RENDER_INLINING AND
+       CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND
+       NOT CMAKE_CXX_FLAGS_DEBUG MATCHES "(^| )[-/](ZI|Ob[123])( |$)")
+        # MSVC's default /Ob0 conflicts with /Ob2. Keep /Od, runtime checks and the cached flags intact.
+        string(REGEX REPLACE "(^| )[-/]Ob0( |$)" " " _nls_debug_flags "${CMAKE_CXX_FLAGS_DEBUG}")
+        set(CMAKE_CXX_FLAGS_DEBUG "${_nls_debug_flags}" PARENT_SCOPE)
+        target_compile_options(${TARGET_NAME} PRIVATE
+            "$<$<AND:$<CONFIG:Debug>,$<COMPILE_LANGUAGE:CXX>>:/Ob2;/Oi;/Zo>")
+    endif()
+
     nls_target_precompile_headers(${TARGET_NAME} "${NLS_ROOT_DIR}/Runtime/NullusRuntimePch.h")
 
     if(NOT TARGET_NO_REFLECTION)
-        nls_add_meta_generation(${TARGET_NAME} "${TARGET_SOURCE_DIR}" "${HEAD_FILES}")
+        nls_add_meta_generation(${TARGET_NAME} "${TARGET_SOURCE_DIR}" "${HEAD_FILES}" "${TARGET_GEN_DIR}")
     endif()
 endfunction()
 
@@ -481,15 +583,15 @@ function(nls_define_meta_generation_command)
             ${_headers}
             "${_params_file}"
             "${_params_template}"
-            ${_meta_parser_tool_sources}
-            ${_meta_parser_template_files}
+            "${_runtime_catalog}"
+            ${_meta_parser_inputs}
         WORKING_DIRECTORY "${_meta_generation_working_directory}"
         VERBATIM
         COMMENT "Generating reflection bindings for ${_target_name}"
     )
 endfunction()
 
-function(nls_add_meta_generation TARGET_NAME SOURCE_DIR HEADERS)
+function(nls_add_meta_generation TARGET_NAME SOURCE_DIR HEADERS GEN_DIR)
     set(_target_name "${TARGET_NAME}")
     set(_source_dir "${SOURCE_DIR}")
     set(_headers ${HEADERS} ${ARGN})
@@ -498,20 +600,21 @@ function(nls_add_meta_generation TARGET_NAME SOURCE_DIR HEADERS)
         message(FATAL_ERROR "MetaParser target must exist before runtime targets are configured.")
     endif()
 
-    set(_gen_dir "${_source_dir}/Gen")
+    # GEN_DIR lets a target write its reflection output somewhere other than
+    # SourceDir/Gen. Two targets that share a source tree must not both write
+    # SourceDir/Gen: the generated files would race and the last writer would
+    # decide which module name the reflection table carries.
+    set(_gen_dir "${GEN_DIR}")
+    if("${_gen_dir}" STREQUAL "")
+        set(_gen_dir "${_source_dir}/Gen")
+    endif()
     set(_gen_cpp "${_gen_dir}/MetaGenerated.cpp")
     set(_gen_h "${_gen_dir}/MetaGenerated.h")
     set(_gen_stamp "${CMAKE_CURRENT_BINARY_DIR}/${_target_name}_MetaGenerated.stamp")
     set(_params_template "${NLS_ROOT_DIR}/Tools/MetaParser/precompile.json.in")
     set(_params_file "${CMAKE_CURRENT_BINARY_DIR}/${_target_name}.precompile.json")
-    file(GLOB _meta_parser_template_files CONFIGURE_DEPENDS
-        "${NLS_ROOT_DIR}/Tools/MetaParser/src/Templates/*.tt"
-    )
-    file(GLOB_RECURSE _meta_parser_tool_sources CONFIGURE_DEPENDS
-        "${NLS_ROOT_DIR}/Tools/MetaParser/src/*.cs"
-    )
-    list(FILTER _meta_parser_tool_sources EXCLUDE REGEX [[/bin/]])
-    list(FILTER _meta_parser_tool_sources EXCLUDE REGEX [[/obj/]])
+    set(_runtime_catalog "${CMAKE_BINARY_DIR}/Tools/MetaParser/RuntimeCatalog.json")
+    get_target_property(_meta_parser_inputs MetaParser NLS_META_GENERATION_INPUTS)
 
     nls_get_common_meta_include_dirs(_common_include_dirs)
     set(_include_dirs ${_common_include_dirs} ${_source_dir} ${_gen_dir} ${TARGET_APPEND_INCLUDE_DIR})
@@ -652,6 +755,7 @@ function(nls_add_meta_generation TARGET_NAME SOURCE_DIR HEADERS)
         set(NLS_META_CACHE_ENABLED false)
     endif()
     nls_json_quote(NLS_META_CACHE_DIRECTORY "${NLS_META_PARSER_CACHE_DIR}")
+    nls_json_quote(NLS_META_RUNTIME_CATALOG "${_runtime_catalog}")
     nls_json_quote(NLS_META_ROOT_DIR "${NLS_ROOT_DIR}")
     nls_json_quote(NLS_META_SOURCE_DIR "${_source_dir}")
     nls_json_quote(NLS_META_TARGET_NAME "${_target_name}")
@@ -715,9 +819,16 @@ function(nls_add_meta_generation TARGET_NAME SOURCE_DIR HEADERS)
             endif()
         endforeach()
         set(_meta_parser_launcher "${CMAKE_CURRENT_BINARY_DIR}/${_target_name}_run_metaparser_$<CONFIG>.cmd")
+        # NLS_DOTNET_EXECUTABLE may be a repository .cmd wrapper.  Launching the
+        # framework-dependent MetaParser apphost directly with that wrapper's
+        # directory as DOTNET_ROOT makes the Windows host resolve the wrong
+        # runtime and return 0xc0000142.  Reuse the same pinned SDK boundary as
+        # the MetaParser build and execute the published DLL explicitly.
+        set(_meta_parser_runner "${NLS_ROOT_DIR}/Tools/RunRepositoryDotnet.cmd")
+        set(_meta_parser_dll "${CMAKE_BINARY_DIR}/Tools/MetaParser/publish/$<CONFIG>/MetaParser.dll")
         file(GENERATE
             OUTPUT "${_meta_parser_launcher}"
-            CONTENT "@echo off\nsetlocal\nset \"DOTNET_ROOT=${NLS_DOTNET_ROOT}\"\nset \"PATH=${_meta_parser_path_prefix};%PATH%\"\nif not exist \"${_meta_parser_libclang_native}\" echo [MetaParser] Missing native dependency: ${_meta_parser_libclang_native} & exit /b 5\nif not exist \"${_meta_parser_clangsharp_native}\" echo [MetaParser] Missing native dependency: ${_meta_parser_clangsharp_native} & exit /b 5\npowershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File \"${NLS_ROOT_DIR}/Tools/BuildCleanEnvironment.ps1\" \"$<SHELL_PATH:${NLS_META_PARSER_EXECUTABLE}>\" %*\nexit /b %ERRORLEVEL%\n"
+            CONTENT "@echo off\nsetlocal\nset \"PATH=${_meta_parser_path_prefix};%PATH%\"\nif not exist \"${_meta_parser_libclang_native}\" echo [MetaParser] Missing native dependency: ${_meta_parser_libclang_native} & exit /b 5\nif not exist \"${_meta_parser_clangsharp_native}\" echo [MetaParser] Missing native dependency: ${_meta_parser_clangsharp_native} & exit /b 5\ncall \"$<SHELL_PATH:${_meta_parser_runner}>\" \"$<SHELL_PATH:${NLS_DOTNET_EXECUTABLE}>\" \"$<SHELL_PATH:${_meta_parser_dll}>\" %*\nexit /b %ERRORLEVEL%\n"
         )
         set(_meta_parser_command "${_meta_parser_launcher}")
     elseif(APPLE)
@@ -809,7 +920,7 @@ function(nls_add_meta_generation TARGET_NAME SOURCE_DIR HEADERS)
         # project ownership of the rule. The compiling project only consumes
         # the generated sources, preventing a second parser invocation.
         add_subdirectory("${NLS_ROOT_DIR}/Tools/CMake/ReflectionGeneration"
-            "${CMAKE_CURRENT_BINARY_DIR}/ReflectionGeneration")
+            "${CMAKE_CURRENT_BINARY_DIR}/ReflectionGeneration/${_target_name}")
         set_property(TARGET ${_target_name} PROPERTY
             NLS_REFLECTION_GENERATION_TARGET "${_generation_target}")
         set_property(TARGET ${_target_name} PROPERTY
@@ -882,6 +993,7 @@ add_subdirectory("Plugins")
 add_subdirectory("Packages")
 add_subdirectory("Base")
 add_subdirectory("ECS")
+
 add_subdirectory("Rendering")
 add_subdirectory("MaterialCompiler")
 add_subdirectory("UI")
@@ -889,5 +1001,12 @@ add_subdirectory("Scripting")
 add_subdirectory("VFX")
 add_subdirectory("Physics")
 add_subdirectory("VFXCompiler")
+if(TARGET NLS_Cook AND TARGET NLS_VFXCompiler)
+    target_link_libraries(NLS_Cook PRIVATE NLS_VFXCompiler)
+endif()
 add_subdirectory("Animation")
 add_subdirectory("AnimationCompiler")
+
+if(TARGET NLS_Cook)
+    target_link_libraries(NLS_Cook PRIVATE NLS_UI NLS_Animation NLS_VFX)
+endif()

@@ -10,16 +10,16 @@
 #include "GameObject.h"
 #include "SceneSystem/Scene.h"
 
-namespace NLS::Editor::Undo::PrefabSave
+namespace NLS::Editor
 {
 // A Prefab connection is identified by the asset, the concrete subasset and
 // the owning scene/stage. Matching only the asset GUID can disconnect a newer
 // connection that was established outside the Undo timeline.
 [[nodiscard]] inline bool MatchesInstanceIdentity(
-    const NLS::Editor::Assets::PrefabInstanceRecord& instance,
-    const NLS::Core::Assets::AssetId prefabAssetId,
+    const NLS::Editor::PrefabInstanceRecord& instance,
+    const NLS::Core::AssetId prefabAssetId,
     const std::string_view prefabSubAssetKey,
-    const NLS::Core::Assets::AssetId sceneAssetId)
+    const NLS::Core::AssetId sceneAssetId)
 {
     return instance.prefabAssetId == prefabAssetId &&
         instance.prefabSubAssetKey == prefabSubAssetKey &&
@@ -30,11 +30,11 @@ namespace NLS::Editor::Undo::PrefabSave
 // Unsaved current scenes intentionally have no asset identifier. Other loaded
 // scenes cannot be associated safely and are rejected instead of inheriting the
 // current scene's identity.
-[[nodiscard]] inline std::optional<NLS::Core::Assets::AssetId> ResolveOwningSceneAssetId(
+[[nodiscard]] inline std::optional<NLS::Core::AssetId> ResolveOwningSceneAssetId(
     const NLS::Engine::GameObject& gameObject,
-    const NLS::Engine::SceneSystem::Scene* currentScene,
+    const NLS::Engine::Scene* currentScene,
     const std::filesystem::path& currentSceneSourcePath,
-    const NLS::Editor::Assets::PrefabStageState* activePrefabStage,
+    const NLS::Editor::PrefabStageState* activePrefabStage,
     std::string& error)
 {
     error.clear();
@@ -65,10 +65,10 @@ namespace NLS::Editor::Undo::PrefabSave
     }
 
     if (currentSceneSourcePath.empty())
-        return NLS::Core::Assets::AssetId {};
+        return NLS::Core::AssetId {};
 
-    const auto metadata = NLS::Core::Assets::AssetMeta::Load(
-        NLS::Core::Assets::GetAssetMetaPath(currentSceneSourcePath));
+    const auto metadata = NLS::Core::AssetMeta::Load(
+        NLS::Core::GetAssetMetaPath(currentSceneSourcePath));
     if (!metadata.has_value() || !metadata->id.IsValid())
     {
         error = "the active Scene is missing a valid .meta asset identifier";
@@ -76,4 +76,4 @@ namespace NLS::Editor::Undo::PrefabSave
     }
     return metadata->id;
 }
-} // namespace NLS::Editor::Undo::PrefabSave
+} // namespace NLS::Editor

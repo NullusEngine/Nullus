@@ -1,72 +1,34 @@
 #include "Panels/BuildProfilesPanel.h"
+#include "Panels/EditorPanelPrimitives.h"
 
-#include <imgui.h>
-
-#include <algorithm>
-#include <cstdio>
-#include <cstring>
-
-#include "Core/Context.h"
 #include "Core/EditorActions.h"
 #include "Build/BuildFileUtils.h"
 #include "Build/BuildPipelineInternal.h"
 #include "Build/IBuildPlatform.h"
-#include "Inspector/ReflectedEditHost.h"
-#include <ServiceLocator.h>
+#include "Inspector/InspectorValueField.h"
+#include <UI/Controls/Button.h>
+#include <UI/Controls/Label.h>
+#include <UI/Controls/ScrollView.h>
+#include <UI/Controls/TextField.h>
+#include <UI/Core/IdentityScope.h>
 
-namespace
-{
-constexpr size_t kBufferSize = 512u;
+#include <algorithm>
+#include <sstream>
+#include <type_traits>
+#include <utility>
+#include "Core/Filesystem/FileSystemQuery.h"
 
-void CopyToBuffer(const std::string& value, char (&buffer)[kBufferSize])
+namespace NLS::Editor
 {
-    std::fill(std::begin(buffer), std::end(buffer), '\0');
-    const auto length = (std::min)(value.size(), kBufferSize - 1u);
-    if (length > 0u)
-        std::memcpy(buffer, value.data(), length);
+BuildProfilesPanel::BuildProfilesPanel(const std::string& title, bool opened)
+    : UI::Panel({.name = title, .identity = "build-profiles", .dock = UI::EPanelDock::Center, .opened = opened})
+{
+    if (opened) ReloadProfiles();
 }
 
-template <size_t N>
-bool InputString(const char* label, std::string& value, char (&buffer)[N])
+void BuildProfilesPanel::OnOpenChanged(bool opened)
 {
-    if (ImGui::InputText(label, buffer, N))
-    {
-        value = buffer;
-        return true;
-    }
-    return false;
-}
-
-const char* ModeName(const NLS::Build::BuildMode mode)
-{
-    return NLS::Build::ToString(mode);
-}
-} // namespace
-
-namespace NLS::Editor::Panels
-{
-BuildProfilesPanel::BuildProfilesPanel(
-    const std::string& p_title,
-    const bool p_opened,
-    const UI::PanelWindowSettings& p_windowSettings)
-    : UI::PanelWindow(p_title, p_opened, p_windowSettings)
-    , m_opened(p_opened)
-{
-    minSize = {760.0f, 480.0f};
-    ReloadProfiles();
-}
-
-void BuildProfilesPanel::Open()
-{
-    m_opened = true;
-    enabled = true;
-    ReloadProfiles();
-}
-
-void BuildProfilesPanel::Close()
-{
-    m_opened = false;
-    enabled = false;
+    if (opened && !m_dirty) ReloadProfiles();
 }
 
 std::filesystem::path BuildProfilesPanel::GetProjectRoot() const
@@ -81,16 +43,16 @@ std::filesystem::path BuildProfilesPanel::GetProfilesPath() const
 
 void BuildProfilesPanel::ReloadProfiles()
 {
-    m_activePropertyProfile.clear();
+    MarkContentDirty();
     m_profileDocuments.clear();
-    m_properties.CancelEdits();
     m_document = {};
     m_diagnostics.clear();
     m_profileIds.clear();
 
     const auto profilesPath = GetProfilesPath();
-    std::error_code existsError;
-    if (!std::filesystem::is_regular_file(profilesPath, existsError))
+    // A fresh project has no profile document; that is the ordinary absence, not an error. The typed query says
+    // which one it is instead of collapsing both into a false.
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(profilesPath).value)
     {
         // A fresh project has no profile document yet. Synthesize the host
         // default so the panel can show and save a working configuration.
@@ -98,9 +60,9 @@ void BuildProfilesPanel::ReloadProfiles()
             EDITOR_CONTEXT(projectSettings).GetOrDefault<std::string>("executable_name", "Game"),
             GetProjectRoot().stem().string(),
             EDITOR_CONTEXT(projectSettings).GetOrDefault<std::string>("start_scene", std::string {}),
-            NLS::Build::Detail::DetectHostPlatform(),
-            NLS::Build::Detail::DetectHostArchitecture(),
-            NLS::Build::Detail::DetectHostBackend());
+            NLS::Build::DetectHostPlatform(),
+            NLS::Build::DetectHostArchitecture(),
+            NLS::Build::DetectHostBackend());
         m_document.schemaVersion = 1u;
         m_document.defaultProfileId = profile.id;
         m_selectedProfileId = profile.id;
@@ -131,6 +93,7 @@ void BuildProfilesPanel::ReloadProfiles()
 
 void BuildProfilesPanel::LoadLastReport()
 {
+    MarkContentDirty();
     m_hasLastReport = false;
     const auto candidates = {
         GetProjectRoot() / "Dist" / m_selectedProfileId / "BuildReport.json",
@@ -171,6 +134,7 @@ bool BuildProfilesPanel::ValidateForSave(
 
 bool BuildProfilesPanel::SaveProfiles()
 {
+    MarkContentDirty();
     for(auto& [id,source]:m_profileDocuments)
     {
         (void)source->EndEdit();
@@ -198,243 +162,240 @@ bool BuildProfilesPanel::SaveProfiles()
     return true;
 }
 
-void BuildProfilesPanel::DrawProfileList()
+void BuildProfilesPanel::AddProfile()
 {
-    if (ImGui::Button("Reload"))
-        ReloadProfiles();
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!m_dirty);
-    if (ImGui::Button("Save"))
-        SaveProfiles();
-    ImGui::EndDisabled();
-
-    ImGui::Separator();
-    ImGui::TextUnformatted("Profiles");
-    for (const auto& profile : m_document.profiles)
+    MarkContentDirty();
+    if (m_newProfileId.empty()) return;
+    if (std::find(m_profileIds.begin(), m_profileIds.end(), m_newProfileId) != m_profileIds.end())
     {
-        const bool selected = profile.id == m_selectedProfileId;
-        if (ImGui::Selectable(profile.id.c_str(), selected))
-        {
-            m_selectedProfileId = profile.id;
-            LoadLastReport();
-        }
-        if (selected && !m_document.defaultProfileId.empty() &&
-            m_document.defaultProfileId == profile.id)
-        {
-            ImGui::SameLine();
-            ImGui::TextDisabled("(default)");
-        }
+        m_statusMessage = "A profile with that id already exists.";
+        return;
     }
-
-    ImGui::Separator();
-    char newId[kBufferSize] {};
-    CopyToBuffer(m_newProfileId, newId);
-    ImGui::InputText("New profile id", newId, kBufferSize);
-    m_newProfileId = newId;
-    ImGui::BeginDisabled(m_newProfileId.empty());
-    if (ImGui::Button("Add profile"))
-    {
-        if (std::find(m_profileIds.begin(), m_profileIds.end(), m_newProfileId) != m_profileIds.end())
-        {
-            m_statusMessage = "A profile with that id already exists.";
-        }
-        else
-        {
-            auto profile = NLS::Build::MakeDefaultBuildProfile(
-                EDITOR_CONTEXT(projectSettings).GetOrDefault<std::string>("executable_name", "Game"),
-                GetProjectRoot().stem().string(),
-                EDITOR_CONTEXT(projectSettings).GetOrDefault<std::string>("start_scene", std::string {}),
-                NLS::Build::Detail::DetectHostPlatform(),
-                NLS::Build::Detail::DetectHostArchitecture(),
-                NLS::Build::Detail::DetectHostBackend());
-            profile.id = m_newProfileId;
-            profile.displayName = m_newProfileId;
-            m_document.profiles.push_back(std::move(profile));
-            m_profileIds.push_back(m_newProfileId);
-            m_selectedProfileId = m_newProfileId;
-            m_dirty = true;
-            m_newProfileId.clear();
-        }
-    }
-    ImGui::EndDisabled();
+    auto profile = Build::MakeDefaultBuildProfile(
+        EDITOR_CONTEXT(projectSettings).GetOrDefault<std::string>("executable_name", "Game"), GetProjectRoot().stem().string(),
+        EDITOR_CONTEXT(projectSettings).GetOrDefault<std::string>("start_scene", {}), Build::DetectHostPlatform(),
+        Build::DetectHostArchitecture(), Build::DetectHostBackend());
+    profile.id = profile.displayName = m_newProfileId;
+    m_profileIds.push_back(profile.id);
+    m_selectedProfileId = profile.id;
+    m_document.profiles.push_back(std::move(profile));
+    m_dirty = true;
+    m_newProfileId.clear();
+    LoadLastReport();
 }
 
-void BuildProfilesPanel::DrawProfileDetails()
+void BuildProfilesPanel::EditProfile(const std::string& id, const std::function<void(Build::BuildProfile&)>& edit)
 {
-    auto* profile = const_cast<NLS::Build::BuildProfile*>(
-        NLS::Build::FindBuildProfile(m_document, m_selectedProfileId));
-    if (profile == nullptr)
-        return;
-
-    if(m_activePropertyProfile!=profile->id)
+    const auto found = std::find_if(m_document.profiles.begin(), m_document.profiles.end(), [&](const auto& item) { return item.id == id; });
+    if (found == m_document.profiles.end() || id != m_selectedProfileId) return;
+    MarkContentDirty();
+    auto& source = m_profileDocuments[id];
+    if (!source)
     {
-        const auto previous=m_profileDocuments.find(m_activePropertyProfile);
-        if(previous!=m_profileDocuments.end())
-        {
-            (void)previous->second->EndEdit(false);
-            std::vector<NLS::Build::BuildDiagnostic> diagnostics;
-            if(auto value=NLS::Build::ParseBuildProfile(previous->second->Asset(),diagnostics))
-                for(auto& old:m_document.profiles) if(old.id==m_activePropertyProfile) {old=std::move(*value);break;}
-        }
-        m_properties.CancelEdits();m_activePropertyProfile=profile->id;
+        auto* undo = NLS::Core::ServiceLocator::Contains<EditorUndoService>() ? &NLS_SERVICE(EditorUndoService) : nullptr;
+        source = std::make_unique<SourcePropertyDocument>(undo);
+        source->New(Build::SerializeBuildProfile(*found));
+        if (!m_dirty) source->MarkSaved();
     }
-    auto& source=m_profileDocuments[profile->id];
-    if(!source)
+    auto candidate = *found;
+    edit(candidate);
+    if (source->BeginEdit("Edit build profile") && source->PreviewEdit(Build::SerializeBuildProfile(candidate)) && source->EndEdit())
     {
-        auto* undo=NLS::Core::ServiceLocator::Contains<Undo::EditorUndoService>() ? &NLS::Core::ServiceLocator::Get<Undo::EditorUndoService>() : nullptr;
-        source=std::make_unique<Properties::SourcePropertyDocument>(undo);
-        source->New(NLS::Build::SerializeBuildProfile(*profile));
-        if(!m_dirty) source->MarkSaved();
-    }
-    std::vector<NLS::Build::BuildDiagnostic> parseDiagnostics;
-    if(auto latest=NLS::Build::ParseBuildProfile(source->Asset(),parseDiagnostics)) *profile=std::move(*latest);
-    m_properties.SetLifetime(source->Lifetime());
-    Inspector::ReflectedPropertyEdit aggregate;
-    const auto field=[&]<class T>(const char* label,T& value,const Inspector::ReflectedPropertyOptions& options=Inspector::ReflectedPropertyOptions{})
-    {
-        auto edit=m_properties.DrawValue(profile->id+":"+label,label,value,options);
-        aggregate.changed|=edit.changed;aggregate.completed|=edit.completed;aggregate.canceled|=edit.canceled;
-        return edit.changed;
-    };
-    const auto choice=[&](const char* label,auto& value,std::initializer_list<const char*> labels)
-    {
-        int32_t index=static_cast<int32_t>(value);Inspector::ReflectedPropertyOptions options;
-        int32_t i=0;for(const auto* name:labels) {Inspector::InspectorPropertyChoice item{std::to_string(i),name};item.typedValue=i++;options.choices.push_back(std::move(item));}
-        const bool changed=field(label,index,options);if(changed) value=static_cast<std::remove_reference_t<decltype(value)>>(index);return changed;
-    };
-    bool changed=false;
-    ImGui::Text("Profile: %s",profile->id.c_str());
-    changed|=field("Display name",profile->displayName);changed|=field("Product name",profile->productName);
-    changed|=field("Company",profile->companyName);changed|=field("Version",profile->version);
-    changed|=field("Build number",profile->buildNumber);changed|=field("Executable name",profile->executableName);
-    changed|=field("Start scene",profile->startScene);changed|=field("Icon path",profile->iconPath);
-    changed|=choice("Mode",profile->mode,{"Development","Shipping"});
-    ImGui::SeparatorText("Target");
-    if(choice("Platform",profile->target.platform,{"Windows","Linux","macOS","Android","iOS","Web","Unknown"}))
-    {profile->target.artifactPlatform=NLS::Build::DefaultArtifactPlatform(profile->target.platform);changed=true;}
-    changed|=choice("Architecture",profile->target.architecture,{"x64","arm64","unknown"});
-    changed|=choice("Graphics backend",profile->target.graphicsBackend,{"DX12","Vulkan","Metal","WebGPU","OpenGL","None"});
-    changed|=field("Minimum OS",profile->target.minimumOSVersion);changed|=field("Artifact platform",profile->target.artifactPlatform);changed|=field("Shader target",profile->target.shaderTarget);
-    Inspector::ReflectedPropertyOptions textureOptions;textureOptions.metadata.emplace();textureOptions.metadata->min=0;textureOptions.metadata->max=16384;
-    textureOptions.metadata->tooltip="0 keeps the source size; otherwise the cooker clamps the longest texture edge.";
-    changed|=field("Max texture size",profile->target.maxTextureSize,textureOptions);
-
-    // Capability report
-    NLS::Build::RegisterDefaultBuildPlatforms();
-    const auto* adapter = NLS::Build::BuildPlatformRegistry::Get().Find(profile->target);
-    if (adapter == nullptr)
-    {
-        ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.25f, 1.0f), "No adapter: this target is not implemented yet.");
+        *found = std::move(candidate);
+        m_dirty = true;
+        m_statusMessage.clear();
     }
     else
     {
-        const auto capability = adapter->GetCapability(profile->target);
-        if (!capability.toolchainAvailable)
-        {
-            ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.25f, 1.0f), "Toolchain: %s", capability.reason.c_str());
-        }
-        else
-        {
-            ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.45f, 1.0f), "Adapter ready on this host.");
-        }
-    }
-
-    // Output and signing
-    ImGui::SeparatorText("Output");
-    changed|=choice("Format",profile->outputFormat,{"zip","tar.zst","appimage","dmg","apk","aab","ipa","directory"});
-    changed|=field("Output directory",profile->outputDirectory);changed|=field("Player template",profile->playerTemplatePath);
-    changed|=field("Signing reference",profile->signingProfile);changed|=field("Include debug symbols",profile->includeDebugSymbols);
-    changed|=field("Validate launch after build",profile->validateLaunchOnBuild);
-    ImGui::SeparatorText("Content");
-    for(auto pair:{std::pair{"Keep rules",&profile->keepAssetPaths},std::pair{"Asset packs",&profile->assetPackSelections}})
-    {
-        NLS::Array<std::string> values(*pair.second);
-        if(field(pair.first,values)) {pair.second->assign(values.begin(),values.end());changed=true;}
-    }
-    class Host final:public Inspector::IReflectedEditHost
-    {
-    public:
-        Host(Properties::SourcePropertyDocument& document,const NLS::Build::BuildProfile& candidate):doc(document),value(candidate){}
-        bool BeginPropertyEdit(std::string_view label) override{return doc.BeginEdit(std::string(label));}
-        bool PreviewPropertyEdit() override{return doc.PreviewEdit(NLS::Build::SerializeBuildProfile(value));}
-        bool CommitPropertyEdit() override{return doc.EndEdit();}
-        bool CancelPropertyEdit() override{return doc.EndEdit(false);}
-        bool IsPropertyEditOpen() const override{return doc.IsEditing();}
-        Properties::SourcePropertyDocument& doc;const NLS::Build::BuildProfile& value;
-    } host(*source,*profile);
-    if(!Inspector::ApplyReflectedEdit(host,aggregate,"Edit build profile")) m_statusMessage=source->Error();
-    (void)Inspector::FinishReflectedEdits(m_properties,host);
-    if(aggregate.canceled) {std::vector<NLS::Build::BuildDiagnostic> diagnostics;if(auto restored=NLS::Build::ParseBuildProfile(source->Asset(),diagnostics)) *profile=std::move(*restored);}
-    if(changed) m_dirty=true;
-
-    ImGui::SeparatorText("Build");
-    if (ImGui::Button("Build with this profile"))
-    {
-        if (m_dirty && !SaveProfiles())
-            return;
-        EDITOR_EXEC(Build(false, false, profile->id));
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Build and run"))
-    {
-        if (m_dirty && !SaveProfiles())
-            return;
-        EDITOR_EXEC(Build(true, false, profile->id));
+        m_statusMessage = source->Error();
+        if (source->IsEditing()) (void)source->EndEdit(false);
     }
 }
 
-void BuildProfilesPanel::DrawActions()
+void BuildProfilesPanel::PrepareContent()
 {
-    if (!m_diagnostics.empty())
+    if (const auto source = m_profileDocuments.find(m_selectedProfileId); source != m_profileDocuments.end())
+        ObserveContent(source->second->Revision());
+}
+
+std::unique_ptr<UI::UIElement> BuildProfilesPanel::BuildContent(float width, float height)
+{
+    UI::IdentityScopeGuard identity(GetContentIdentity());
+    auto root = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "build-profiles-root");
+    UI::UILayoutParams rootLayout;
+    rootLayout.size = {width, height};
+    rootLayout.clipChildren = true;
+    root->SetLayout(rootLayout);
+    auto list = std::make_unique<UI::ScrollView>("build-profile-fields/" + m_selectedProfileId);
+    UI::ScrollViewOptions scroll;
+    scroll.region.size = {width, height};
+    scroll.region.border = false;
+    list->Synchronize(scroll);
+    float y = 5;
+    auto append = [&](std::unique_ptr<UI::UIElement> element, float x, float w, float h = 26.0f) {
+        UI::UILayoutParams layout;
+        layout.offsetMin = {x, y};
+        layout.size = {(std::max)(0.0f, w), h};
+        layout.clipChildren = true;
+        element->SetLayout(layout);
+        list->AddChild(std::move(element));
+    };
+    auto row = [&] { y += 30; };
+    auto label = [&](std::string key, std::string text) {
+        auto element = std::make_unique<UI::Label>(std::move(key));
+        element->SetText(std::move(text));
+        append(std::move(element), 5, width - 10);
+        row();
+    };
+    auto button = [&](std::string key, std::string text, std::function<void()> action, bool enabled = true, bool selected = false) {
+        auto element = std::make_unique<UI::Button>(std::move(key));
+        element->SetText(std::move(text));
+        element->SetEnabled(enabled);
+        element->SetSelected(selected);
+        ApplyPanelControl(*element, selected);
+        if (enabled) element->AddEventListener(UI::UIEventType::Click, [action = std::move(action)](UI::UIEvent&) { action(); });
+        append(std::move(element), 5, width - 10);
+        row();
+    };
+    button("reload", "Reload", [this] { ReloadProfiles(); });
+    button("save", "Save", [this] { SaveProfiles(); }, m_dirty);
+    for (const auto& profile : m_document.profiles)
+        button("profile/" + profile.id, profile.id + (profile.id == m_document.defaultProfileId ? " (default)" : ""),
+            [this, id = profile.id] { m_selectedProfileId = id; LoadLastReport(); }, true, profile.id == m_selectedProfileId);
+    auto name = std::make_unique<UI::TextField>("new-profile");
+    UI::TextFieldOptions nameOptions;
+    nameOptions.placeholder = "New profile id";
+    nameOptions.commitMode = UI::ETextFieldCommitMode::Continuous;
+    name->Synchronize(m_newProfileId, nameOptions);
+    name->AddEventListener(UI::UIEventType::ValueChanged, [this](UI::UIEvent& event) {
+        const bool wasEmpty = m_newProfileId.empty();
+        m_newProfileId = static_cast<const UI::TextField&>(*event.target).GetEditBuffer();
+        if (wasEmpty != m_newProfileId.empty())
+            MarkContentDirty();
+    });
+    append(std::move(name), 5, width - 10);
+    row();
+    button("add-profile", "Add profile", [this] { AddProfile(); }, !m_newProfileId.empty());
+
+    const auto current = std::find_if(m_document.profiles.begin(), m_document.profiles.end(), [&](const auto& profile) {
+        return profile.id == m_selectedProfileId;
+    });
+    if (current != m_document.profiles.end())
     {
-        ImGui::SeparatorText("Diagnostics");
-        for (const auto& diagnostic : m_diagnostics)
+        const auto id = current->id;
+        if (const auto source = m_profileDocuments.find(id); source != m_profileDocuments.end())
         {
-            const auto color = diagnostic.IsError()
-                ? ImVec4(0.95f, 0.35f, 0.35f, 1.0f)
-                : ImVec4(0.95f, 0.75f, 0.35f, 1.0f);
-            ImGui::TextColored(color, "[%s] %s", diagnostic.code.c_str(), diagnostic.message.c_str());
-            if (!diagnostic.detail.empty())
-                ImGui::TextDisabled("  %s", diagnostic.detail.c_str());
+            std::vector<Build::BuildDiagnostic> diagnostics;
+            if (auto value = Build::ParseBuildProfile(source->second->Asset(), diagnostics)) *current = std::move(*value);
         }
+        auto field = [&]<class T>(const char* title, T value, auto change, std::initializer_list<const char*> choices = {}) {
+            const std::string key(title);
+            PropertyNode node;
+            node.path = PropertyPath(id + "/" + key);
+            if constexpr (std::is_same_v<T, std::string>) node.kind = InspectorPropertyKind::String;
+            else if constexpr (std::is_same_v<T, bool>) node.kind = InspectorPropertyKind::Boolean;
+            else if constexpr (std::is_unsigned_v<T>) node.kind = InspectorPropertyKind::UnsignedInteger32;
+            else node.kind = InspectorPropertyKind::SignedInteger32;
+            if (choices.size())
+            {
+                node.kind = InspectorPropertyKind::Choice;
+                int32_t index = 0;
+                for (const char* option : choices)
+                {
+                    InspectorPropertyChoice choice;
+                    choice.value = std::to_string(index);
+                    choice.label = option;
+                    choice.typedValue = meta::Variant(index++);
+                    node.choices.push_back(std::move(choice));
+                }
+            }
+            auto titleElement = std::make_unique<UI::Label>("label/" + key);
+            titleElement->SetText(title);
+            append(std::move(titleElement), 5, width * 0.39f);
+            auto control = BuildInspectorValueField(node, meta::Variant(value), false,
+                [this, id, change](meta::Variant edited, uint64_t) {
+                    if (edited.IsValid()) EditProfile(id, [&](Build::BuildProfile& profile) { change(profile, edited.GetValue<T>()); });
+                });
+            append(std::move(control), width * 0.41f, width * 0.59f - 5);
+            row();
+        };
+        label("profile-heading", "Profile " + id);
+        #define PROFILE_FIELD(Label, Name) field(Label, current->Name, [](auto& profile, auto value) { profile.Name = std::move(value); })
+        PROFILE_FIELD("Display name", displayName);
+        PROFILE_FIELD("Product name", productName);
+        PROFILE_FIELD("Company", companyName);
+        PROFILE_FIELD("Version", version);
+        PROFILE_FIELD("Build number", buildNumber);
+        PROFILE_FIELD("Executable name", executableName);
+        PROFILE_FIELD("Start scene", startScene);
+        PROFILE_FIELD("Icon path", iconPath);
+        field("Mode", static_cast<int32_t>(current->mode), [](auto& profile, int32_t value) {
+            profile.mode = static_cast<decltype(profile.mode)>(value);
+        }, {"Development", "Shipping"});
+        field("Platform", static_cast<int32_t>(current->target.platform), [](auto& profile, int32_t value) {
+            profile.target.platform = static_cast<decltype(profile.target.platform)>(value);
+            profile.target.artifactPlatform = Build::DefaultArtifactPlatform(profile.target.platform);
+        }, {"Windows", "Linux", "macOS", "Android", "iOS", "Web", "Unknown"});
+        field("Architecture", static_cast<int32_t>(current->target.architecture), [](auto& profile, int32_t value) {
+            profile.target.architecture = static_cast<decltype(profile.target.architecture)>(value);
+        }, {"x64", "arm64", "Unknown"});
+        field("Graphics backend", static_cast<int32_t>(current->target.graphicsBackend), [](auto& profile, int32_t value) {
+            profile.target.graphicsBackend = static_cast<decltype(profile.target.graphicsBackend)>(value);
+        }, {"DX12", "Vulkan", "Metal", "WebGPU", "OpenGL", "None"});
+        PROFILE_FIELD("Minimum OS", target.minimumOSVersion);
+        PROFILE_FIELD("Artifact platform", target.artifactPlatform);
+        PROFILE_FIELD("Shader target", target.shaderTarget);
+        field("Max texture size", current->target.maxTextureSize, [](auto& profile, auto value) {
+            profile.target.maxTextureSize = (std::min)(value, static_cast<decltype(value)>(16384));
+        });
+        Build::RegisterDefaultBuildPlatforms();
+        if (const auto* adapter = Build::BuildPlatformRegistry::Get().Find(current->target))
+        {
+            const auto capability = adapter->GetCapability(current->target);
+            label("capability", capability.toolchainAvailable ? "Adapter ready on this host." : capability.reason);
+        }
+        else label("capability", "No adapter for this target.");
+        field("Format", static_cast<int32_t>(current->outputFormat), [](auto& profile, int32_t value) {
+            profile.outputFormat = static_cast<decltype(profile.outputFormat)>(value);
+        }, {"zip", "tar.zst", "appimage", "dmg", "apk", "aab", "ipa", "directory"});
+        PROFILE_FIELD("Output directory", outputDirectory);
+        PROFILE_FIELD("Player template", playerTemplatePath);
+        PROFILE_FIELD("Signing reference", signingProfile);
+        PROFILE_FIELD("Include debug symbols", includeDebugSymbols);
+        PROFILE_FIELD("Validate launch", validateLaunchOnBuild);
+        #undef PROFILE_FIELD
+        auto listField = [&](const char* title, std::vector<std::string> Build::BuildProfile::* member) {
+            std::string joined;
+            for (const auto& item : (*current).*member)
+            {
+                if (!joined.empty()) joined += '\n';
+                joined += item;
+            }
+            field(title, std::move(joined), [member](auto& profile, std::string value) {
+                auto& paths = profile.*member;
+                paths.clear();
+                std::istringstream stream(value);
+                for (std::string line; std::getline(stream, line);)
+                    if (!line.empty()) paths.push_back(std::move(line));
+            });
+        };
+        listField("Keep rules", &Build::BuildProfile::keepAssetPaths);
+        listField("Asset packs", &Build::BuildProfile::assetPackSelections);
+        button("build", "Build with this profile", [this, id] { if (!m_dirty || SaveProfiles()) EDITOR_EXEC(Build(false, false, id)); });
+        button("build-run", "Build and run", [this, id] { if (!m_dirty || SaveProfiles()) EDITOR_EXEC(Build(true, false, id)); });
     }
-    if (!m_statusMessage.empty())
-        ImGui::TextWrapped("%s", m_statusMessage.c_str());
-}
-
-void BuildProfilesPanel::DrawLastReport()
-{
-    ImGui::SeparatorText("Last build");
-    if (!m_hasLastReport)
+    if (!m_statusMessage.empty()) label("build-status", m_statusMessage);
+    for (size_t i = 0; i < m_diagnostics.size(); ++i)
+        label("diagnostic/" + std::to_string(i), m_diagnostics[i].code + " " + m_diagnostics[i].message);
+    if (m_hasLastReport)
     {
-        ImGui::TextDisabled("No build report found for this profile.");
-        return;
+        label("report", (m_lastReport.succeeded ? "Succeeded " : "Failed ") + m_lastReport.finishedUtc);
+        label("report-target", m_lastReport.targetId);
+        for (const auto& output : m_lastReport.outputs)
+            label("output/" + output.path, output.path + " (" + std::to_string(output.size) + " bytes)");
     }
-    ImGui::Text("%s", m_lastReport.succeeded ? "Succeeded" : "Failed");
-    ImGui::Text("Target: %s", m_lastReport.targetId.c_str());
-    ImGui::Text("Finished: %s", m_lastReport.finishedUtc.c_str());
-    for (const auto& output : m_lastReport.outputs)
-        ImGui::BulletText("%s (%llu bytes)", output.path.c_str(), static_cast<unsigned long long>(output.size));
-    for (const auto& diagnostic : m_lastReport.diagnostics)
-    {
-        if (diagnostic.severity == NLS::Build::DiagnosticSeverity::Error)
-            ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "%s", diagnostic.message.c_str());
-    }
+    list->SetContentExtent({width, y});
+    root->AddChild(std::move(list));
+    return root;
 }
-
-void BuildProfilesPanel::_Draw_Impl()
-{
-    if (!m_opened)
-        return;
-
-    ImGui::BeginChild("##profiles", ImVec2(240.0f, 0.0f), true);
-    DrawProfileList();
-    ImGui::EndChild();
-    ImGui::SameLine();
-    ImGui::BeginChild("##details", ImVec2(0.0f, 0.0f), true);
-    DrawProfileDetails();
-    DrawActions();
-    DrawLastReport();
-    ImGui::EndChild();
 }
-} // namespace NLS::Editor::Panels

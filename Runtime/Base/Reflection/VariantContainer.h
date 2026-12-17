@@ -13,6 +13,8 @@
 
 #include "Object.h"
 
+#include <memory>
+
 #define DEFAULT_TYPE_HANDLER(typeName)                                                           \
     template<typename U = T>                                                                     \
     typeName get##typeName(                                                                      \
@@ -41,12 +43,14 @@ namespace NLS::meta
             Type GetType(void) const override;
 
             void *GetPtr(void) const override;
+            NLS::Object *GetObjectPointer(void) const override;
 
             int ToInt(void) const override;
             bool ToBool(void) const override;
             float ToFloat(void) const override;
             double ToDouble(void) const override;
             std::string ToString(void) const override;
+            bool AssignFrom(const VariantBase& value) override;
 
             VariantBase *Clone(void) const override;
 

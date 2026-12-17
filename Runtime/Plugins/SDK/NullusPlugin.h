@@ -24,18 +24,24 @@
 #define NLS_PLUGIN_ARCH 0u
 #endif
 #define NLS_PLUGIN_ABI_MAJOR 1u
-#define NLS_PLUGIN_ABI_MINOR 0u
+#define NLS_PLUGIN_ABI_MINOR 1u
 #define NLS_PLUGIN_OK 0u
 #define NLS_PLUGIN_INVALID 1u
 #define NLS_PLUGIN_UNAVAILABLE 2u
 #define NLS_PLUGIN_FAILED 3u
 #define NLS_PLUGIN_BUFFER_TOO_SMALL 4u
 #define NLS_PLUGIN_CAP_SAFE_UNLOAD UINT64_C(1)
+#define NLS_PLUGIN_CAP_PROJECT_REINITIALIZE UINT64_C(2)
 #define NLS_PLUGIN_EVENT_BEGIN 1u
 #define NLS_PLUGIN_EVENT_TICK 2u
 #define NLS_PLUGIN_EVENT_END 3u
 #define NLS_PLUGIN_EVENT_EDITOR_DRAW 4u
 #define NLS_PLUGIN_EVENT_COMMAND 5u
+#define NLS_PLUGIN_EVENT_DESCRIBE 10u
+#define NLS_PLUGIN_EVENT_INSPECT 11u
+#define NLS_PLUGIN_EVENT_IMPORT 12u
+#define NLS_PLUGIN_EVENT_BUILD 13u
+#define NLS_PLUGIN_HOST_CAP_REQUESTS UINT64_C(1)
 
 #pragma pack(push, 8)
 typedef uint64_t NlsPluginHandle;
@@ -84,6 +90,11 @@ typedef struct NlsPluginHostApi
     void* (NLS_PLUGIN_CALL *alloc)(uint64_t bytes);
     void (NLS_PLUGIN_CALL *free)(void* memory);
     NlsPluginResult (NLS_PLUGIN_CALL *read_resource)(void*, NlsPluginHandle, NlsPluginString path, void* buffer, uint64_t capacity, uint64_t* required);
+    // ABI 1.1 append-only. For request events, call.value is a borrowed opaque
+    // invocation handle, valid only inside that callback and for its owner.
+    // Input uses caller buffers; output is copied immediately (UTF-8, <=1 MiB).
+    NlsPluginResult (NLS_PLUGIN_CALL *read_call_input)(void*, NlsPluginHandle owner, NlsPluginHandle call, void* buffer, uint64_t capacity, uint64_t* required);
+    NlsPluginResult (NLS_PLUGIN_CALL *write_call_output)(void*, NlsPluginHandle owner, NlsPluginHandle call, NlsPluginString output);
 } NlsPluginHostApi;
 typedef struct NlsPluginApi
 {

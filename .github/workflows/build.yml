@@ -1,0 +1,470 @@
+name: Build
+
+# Cross-platform build and regression gate. The three platforms used to be
+# separate workflows; they are one matrix here so the coverage stays identical
+# while the file count drops. Platform-specific steps stay behind `if:` guards.
+#
+# Windows runs the shipping Release configuration; Linux and macOS run Debug.
+# macOS has no usable GPU on the Intel runner, so it runs the packaging and
+# reflection checks only.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Build Windows
+            os: windows-2022
+            configuration: Release
+            build_script: ''
+          - name: Build Linux
+            os: ubuntu-latest
+            configuration: Debug
+            build_script: './build_linux.sh debug'
+          - name: Build MacOS
+            os: macos-15-intel
+            configuration: Release
+            build_script: './build_macos.sh release'
+    env:
+      NLS_BUILD_CONFIGURATION: ${{ matrix.configuration }}
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 15
+
+      - name: Setup .NET SDK
+        timeout-minutes: 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.408'
+
+      - name: Restore managed scripting projects
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet restore Managed/Nullus.ScriptGenerator/Nullus.ScriptGenerator.csproj --nologo
+          dotnet restore Managed/Nullus.ScriptAnalysis/Nullus.ScriptAnalysis.csproj --nologo
+          dotnet restore Managed/Nullus.Managed/Nullus.Managed.csproj --nologo
+          dotnet restore Managed/Nullus.EngineScripts/Nullus.EngineScripts.csproj --nologo
+          dotnet restore Managed/Nullus.GameScripts/Nullus.GameScripts.csproj --nologo
+          dotnet restore Managed/Nullus.GameScriptsEditor/Nullus.GameScriptsEditor.csproj --nologo
+          dotnet restore Managed/Nullus.Editor/Nullus.Editor.csproj --nologo
+
+      - name: Cache third-party downloads
+        timeout-minutes: 10
+        uses: actions/cache@v4
+        with:
+          path: ThirdParty/.cache
+          key: third-party-${{ runner.os }}-${{ hashFiles('ThirdParty/dependencies.json') }}
+          restore-keys: |
+            third-party-${{ runner.os }}-
+
+      # --- Windows toolchain -------------------------------------------------
+      - name: Install Vulkan SDK
+        if: runner.os == 'Windows'
+        timeout-minutes: 30
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $choco = Get-Command choco -ErrorAction SilentlyContinue
+          if (-not $choco) {
+            throw "Chocolatey is required on windows-2022 to install Vulkan SDK, but choco was not found."
+          }
+
+          $vulkanSdkPackageVersion = '1.4.341'
+          $vulkanSdkInstallVersion = "$vulkanSdkPackageVersion.0"
+          $installExitCode = 1
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            Write-Host "Installing Vulkan SDK attempt $attempt/3"
+            & $choco.Source install vulkan-sdk --version=$vulkanSdkPackageVersion -y --no-progress
+            $installExitCode = $LASTEXITCODE
+            if ($installExitCode -eq 0) {
+              break
+            }
+
+            if ($attempt -lt 3) {
+              Write-Warning "Chocolatey Vulkan SDK install failed with exit code $installExitCode; retrying after a short delay."
+              Start-Sleep -Seconds 15
+            }
+          }
+          if ($installExitCode -ne 0) {
+            throw "Chocolatey failed to install Vulkan SDK after 3 attempts with exit code $installExitCode."
+          }
+
+          function Test-VulkanSdkRoot {
+            param([string]$Path)
+
+            if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Container)) {
+              return $false
+            }
+
+            $hasHeaders = Test-Path -LiteralPath (Join-Path $Path 'Include\vulkan\vulkan.h') -PathType Leaf
+            $hasLoaderLib = Test-Path -LiteralPath (Join-Path $Path 'Lib\vulkan-1.lib') -PathType Leaf
+            $hasBin = Test-Path -LiteralPath (Join-Path $Path 'Bin') -PathType Container
+            return $hasHeaders -and $hasLoaderLib -and $hasBin
+          }
+
+          $candidates = @()
+          $candidates += "C:\VulkanSDK\$vulkanSdkInstallVersion"
+          if ($env:VULKAN_SDK) {
+            $candidates += $env:VULKAN_SDK
+          }
+          if ($env:VK_SDK_PATH) {
+            $candidates += $env:VK_SDK_PATH
+          }
+          if (Test-Path -LiteralPath 'C:\VulkanSDK\latest' -PathType Container) {
+            $candidates += 'C:\VulkanSDK\latest'
+          }
+          if (Test-Path -LiteralPath 'C:\VulkanSDK' -PathType Container) {
+            $candidates += @(Get-ChildItem -LiteralPath 'C:\VulkanSDK' -Directory |
+              Sort-Object Name -Descending |
+              ForEach-Object { $_.FullName })
+          }
+          if (Test-Path -LiteralPath 'C:\Program Files\VulkanSDK' -PathType Container) {
+            $candidates += @(Get-ChildItem -LiteralPath 'C:\Program Files\VulkanSDK' -Directory |
+              Sort-Object Name -Descending |
+              ForEach-Object { $_.FullName })
+          }
+
+          $candidates = @($candidates | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+          $vulkanSdk = $candidates |
+            Where-Object { Test-VulkanSdkRoot $_ } |
+            Select-Object -First 1
+
+          if (-not $vulkanSdk) {
+            $candidateText = if ($candidates.Count -gt 0) { $candidates -join ', ' } else { '<none>' }
+            throw "Vulkan SDK installation did not produce a usable SDK root. Checked: $candidateText"
+          }
+
+          Write-Host "Using Vulkan SDK: $vulkanSdk"
+          "VULKAN_SDK=$vulkanSdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "VK_SDK_PATH=$vulkanSdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $vulkanBin = Join-Path $vulkanSdk 'Bin'
+          if (Test-Path -LiteralPath $vulkanBin -PathType Container) {
+            $vulkanBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 20
+        shell: powershell
+        run: cmake -S . -B build\windows -G "Visual Studio 17 2022" -A x64 -DCMAKE_CONFIGURATION_TYPES=${{ env.NLS_BUILD_CONFIGURATION }} -DNLS_BUILD_TESTS=ON
+
+      - name: Restore MetaParser (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: powershell
+        run: |
+          $dotnetVersion = (dotnet --version).Trim()
+          if ($dotnetVersion -ne '8.0.408') {
+            Write-Error "Expected .NET SDK 8.0.408, found $dotnetVersion"
+            exit 1
+          }
+          dotnet restore 'build\windows\Tools\MetaParser\generated\src\MetaParser.csproj' --nologo
+
+      - name: Build (Windows)
+        id: build_step
+        if: runner.os == 'Windows'
+        timeout-minutes: 180
+        shell: powershell
+        continue-on-error: true
+        run: |
+          $buildArgs = @(
+            "--build", "build/windows",
+            "--config", "${{ env.NLS_BUILD_CONFIGURATION }}",
+            "--target", "NullusRegressionTests", "ReflectionTest",
+            "--",
+            "/m:3",
+            "/flp:logfile=build_windows_${{ env.NLS_BUILD_CONFIGURATION }}_msbuild.log;verbosity=diagnostic",
+            "/bl:build_windows_${{ env.NLS_BUILD_CONFIGURATION }}.binlog"
+          )
+          & cmake @buildArgs *>&1 | Tee-Object -FilePath "build_windows_${{ env.NLS_BUILD_CONFIGURATION }}.log"
+          $buildExit = $LASTEXITCODE
+          "exit_code=$buildExit" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          if ($buildExit -ne 0) {
+            exit $buildExit
+          }
+
+      - name: Dump build log on failure (Windows)
+        if: always() && runner.os == 'Windows' && steps.build_step.outputs.exit_code != '0'
+        shell: powershell
+        run: |
+          $logPath = "build_windows_${{ env.NLS_BUILD_CONFIGURATION }}.log"
+          $msbuildLogPath = "build_windows_${{ env.NLS_BUILD_CONFIGURATION }}_msbuild.log"
+          if (Test-Path $logPath) {
+            Write-Output "::group::Last 200 lines of Windows build log"
+            Get-Content $logPath -Tail 200
+            Write-Output "::endgroup::"
+            Get-Content $logPath -Tail 50 | ForEach-Object { Write-Output "::error::$_" }
+          }
+          if (Test-Path $msbuildLogPath) {
+            Write-Output "::group::Last 200 lines of Windows MSBuild log"
+            Get-Content $msbuildLogPath -Tail 200
+            Write-Output "::endgroup::"
+            Get-Content $msbuildLogPath -Tail 50 | ForEach-Object { Write-Output "::error::$_" }
+          }
+
+      - name: Upload Windows build logs
+        if: always() && runner.os == 'Windows' && steps.build_step.outputs.exit_code != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-build-logs-${{ env.NLS_BUILD_CONFIGURATION }}-x64
+          path: |
+            build_windows_${{ env.NLS_BUILD_CONFIGURATION }}.log
+            build_windows_${{ env.NLS_BUILD_CONFIGURATION }}_msbuild.log
+            build_windows_${{ env.NLS_BUILD_CONFIGURATION }}.binlog
+
+      - name: Fail on build error (Windows)
+        if: always() && runner.os == 'Windows' && steps.build_step.outputs.exit_code != '0'
+        shell: powershell
+        run: |
+          $exitCodeText = '${{ steps.build_step.outputs.exit_code }}'
+          if ([string]::IsNullOrWhiteSpace($exitCodeText)) {
+            Write-Output "::error::Windows build timed out or ended before reporting an exit code."
+            exit 1
+          }
+          exit [int]$exitCodeText
+
+      # --- Linux and macOS toolchain ----------------------------------------
+      - name: Install system build dependencies (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 20
+        run: |
+          sudo apt update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build pkg-config clang \
+            libwayland-dev libwayland-bin wayland-protocols \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev libxfixes-dev libxkbcommon-dev \
+            libgl1-mesa-dev libglu1-mesa-dev libvulkan-dev spirv-tools
+
+      - name: Install native shader compiler (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_version="1.4.335.1"
+          installer_root="${RUNNER_TEMP}/nullus-vulkan-installer"
+          sdk_root="${RUNNER_TEMP}/nullus-vulkan-sdk"
+          mkdir -p "$installer_root"
+          curl --fail --location --retry 3 --retry-delay 5 \
+            "https://sdk.lunarg.com/sdk/download/${sdk_version}/mac/vulkansdk-macos-${sdk_version}.zip" \
+            -o "${RUNNER_TEMP}/nullus-vulkan-sdk.zip"
+          unzip -q "${RUNNER_TEMP}/nullus-vulkan-sdk.zip" -d "$installer_root"
+          installer_app="$(find "$installer_root" -maxdepth 3 -type d -name '*.app' -print -quit)"
+          test -n "$installer_app"
+          installer_executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$installer_app/Contents/Info.plist")"
+          "$installer_app/Contents/MacOS/$installer_executable" \
+            --root "$sdk_root" --accept-licenses --default-answer --confirm-command install copy_only=1
+          dxc_path="${sdk_root}/macOS/bin/dxc"
+          test -x "$dxc_path"
+          export DYLD_LIBRARY_PATH="${sdk_root}/macOS/lib:${DYLD_LIBRARY_PATH:-}"
+          "$dxc_path" --version
+          printf '[numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) {}\n' > "${RUNNER_TEMP}/nullus-dxc-check.hlsl"
+          "$dxc_path" -E main -T cs_6_0 -Fo "${RUNNER_TEMP}/nullus-dxc-check.dxil" "${RUNNER_TEMP}/nullus-dxc-check.hlsl"
+          "$dxc_path" -spirv -E main -T cs_6_0 -Fo "${RUNNER_TEMP}/nullus-dxc-check.spv" "${RUNNER_TEMP}/nullus-dxc-check.hlsl"
+          # Export only compiler paths so CMake keeps the existing backend selection.
+          echo "DXC_PATH=$dxc_path" >> "$GITHUB_ENV"
+          echo "DYLD_LIBRARY_PATH=$DYLD_LIBRARY_PATH" >> "$GITHUB_ENV"
+
+      - name: Cache the compiler output (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-linux-${{ hashFiles('CMakeLists.txt', 'Runtime/**/CMakeLists.txt', 'Tests/**/CMakeLists.txt', 'Project/**/CMakeLists.txt') }}
+          restore-keys: |
+            ccache-linux-
+
+      - name: Cache the compiler output (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-macos-${{ hashFiles('CMakeLists.txt', 'Runtime/**/CMakeLists.txt', 'Tests/**/CMakeLists.txt', 'Project/**/CMakeLists.txt') }}
+          restore-keys: |
+            ccache-macos-
+
+      - name: Build (Linux and macOS)
+        if: runner.os != 'Windows'
+        timeout-minutes: 240
+        shell: bash
+        run: |
+          set -o pipefail
+          # The runner has four cores; three parallel compile jobs keep the
+          # memory budget of the heavy translation units and still cut the
+          # build time to a third.
+          launcher=""
+          if command -v ccache >/dev/null 2>&1; then
+            ccache --max-size=5G >/dev/null 2>&1 || true
+            launcher="-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          fi
+          NLS_CMAKE_OPTIONS="-DNLS_BUILD_TESTS=ON ${launcher}" \
+            NLS_BUILD_TARGETS="NullusRegressionTests ReflectionTest" \
+            NLS_BUILD_JOBS=3 ${{ matrix.build_script }} 2>&1 | tee "build_${{ runner.os }}.log"
+
+      - name: Dump build log on failure (Linux and macOS)
+        if: failure() && runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [[ -f "build_${{ runner.os }}.log" ]]; then
+            echo "::group::Last 200 lines of build log"
+            tail -n 200 "build_${{ runner.os }}.log"
+            echo "::endgroup::"
+            while IFS= read -r line; do
+              echo "::error::$line"
+            done < <(tail -n 20 "build_${{ runner.os }}.log")
+          fi
+
+      # --- Tests -------------------------------------------------------------
+      - name: Run unit tests (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 90
+        shell: powershell
+        run: |
+          Get-ChildItem "build/windows/bin/${{ env.NLS_BUILD_CONFIGURATION }}" | Format-Table -AutoSize
+          $unitLog = "nullus_unit_tests.log"
+          $reflectionLog = "reflection_test.log"
+          $unitExe = (Resolve-Path "build/windows/bin/${{ env.NLS_BUILD_CONFIGURATION }}/NullusUnitTests.exe").Path
+          $reflectionExe = (Resolve-Path "build/windows/bin/${{ env.NLS_BUILD_CONFIGURATION }}/ReflectionTest.exe").Path
+          # The exclusion list keeps the slow and the known-failing tests out of
+          # the CI run; they still run in a local test run. The filter uses a
+          # single leading '-': gtest splits the filter at the first '-' only.
+          # The environment variable applies to every gtest binary of the step.
+          $excludedTests = Get-Content "Tools/CI/unit_test_exclusions.txt" |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and -not $_.TrimStart().StartsWith('#') } |
+            ForEach-Object { $_.Trim() }
+          $env:GTEST_FILTER = '-' + ($excludedTests -join ':')
+          Write-Output "GTEST_FILTER: $($env:GTEST_FILTER)"
+          # The engine writes diagnostics to stderr, and the runner treats a
+          # redirected stderr record as a terminating error, so the preference
+          # is relaxed for this step and the exit code of the test binary is
+          # used instead.
+          $previousErrorActionPreference = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & $unitExe 2>&1 | Tee-Object -FilePath $unitLog
+          $unitExit = $LASTEXITCODE
+          $ErrorActionPreference = $previousErrorActionPreference
+          if ($unitExit -ne 0) {
+            Write-Output "::error::NullusUnitTests failed with exit code $unitExit"
+            Get-Content $unitLog -Tail 200 | ForEach-Object { Write-Output "::error::$_" }
+            exit $unitExit
+          }
+          & ctest --test-dir build/windows -C "${{ env.NLS_BUILD_CONFIGURATION }}" --output-on-failure `
+            --no-tests=error -LE performance -E '^NullusUnitTests$'
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          $reflectionCommand = '"' + $reflectionExe + '" 2>&1'
+          cmd /d /c $reflectionCommand | Tee-Object -FilePath $reflectionLog
+          $reflectionExit = $LASTEXITCODE
+          if ($reflectionExit -ne 0) {
+            Write-Output "::error::ReflectionTest failed with exit code $reflectionExit"
+            Get-Content $reflectionLog -Tail 200 | ForEach-Object { Write-Output "::error::$_" }
+            exit $reflectionExit
+          }
+
+      - name: Run unit tests (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 180
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/ThirdParty/.cache/dxc/1.9.2602/src/lib:${{ github.workspace }}/ThirdParty/.cache/dxc/1.9.2602/src/bin
+        run: |
+          set -euo pipefail
+          ls -R build/linux/bin || true
+          NULLUS_UNIT_TESTS="$(find build/linux -type f -name NullusUnitTests | head -n 1)"
+          REFLECTION_TEST="$(find build/linux -type f -name ReflectionTest | head -n 1)"
+          echo "NullusUnitTests: ${NULLUS_UNIT_TESTS}"
+          echo "ReflectionTest: ${REFLECTION_TEST}"
+          test -n "${NULLUS_UNIT_TESTS}"
+          test -n "${REFLECTION_TEST}"
+          file "${NULLUS_UNIT_TESTS}" || true
+          file "${REFLECTION_TEST}" || true
+          run_test() {
+            local label="$1"
+            local log_path="$2"
+            shift 2
+            echo "Running ${label}"
+            set +e
+            "$@" 2>&1 | tee "${log_path}"
+            local test_exit=${PIPESTATUS[0]}
+            set -e
+            if [[ ${test_exit} -ne 0 ]]; then
+              echo "::error::${label} failed with exit code ${test_exit}"
+              while IFS= read -r line; do
+                echo "::error::$line"
+              done < <(tail -n 200 "${log_path}")
+              exit "${test_exit}"
+            fi
+          }
+          # The exclusion list keeps the slow and the known-failing tests out of
+          # the CI run; they still run in a local test run. The filter uses a
+          # single leading '-': gtest splits the filter at the first '-' only.
+          # The environment variable applies to every gtest binary of the step.
+          # The rendering and the asset import suites are skipped as well,
+          # because they wait for a frame, a readback, or a model import that
+          # the shared runner does not reach.
+          export GTEST_FILTER="-$(cat Tools/CI/unit_test_exclusions.txt Tools/CI/unit_test_exclusions_shared_runners.txt | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' | paste -sd: -)"
+          echo "GTEST_FILTER: ${GTEST_FILTER}"
+          run_test "NullusUnitTests" nullus_unit_tests.log "${NULLUS_UNIT_TESTS}"
+          # ThirdPartyPristineCheck is included deliberately: it is the licence
+          # and reproducibility gate, and the shared runners are where a
+          # tracked vendor tree or a stale notices bundle would otherwise slip
+          # through unnoticed.
+          ctest --test-dir build/linux -C Debug --output-on-failure \
+            --no-tests=error -LE performance -E '^NullusUnitTests$'
+          run_test "ReflectionTest" reflection_test.log "${REFLECTION_TEST}"
+
+      - name: Run unit tests (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 120
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -R build/macos/bin || true
+          REFLECTION_TEST="$(find build/macos -type f -name ReflectionTest | head -n 1)"
+          echo "ReflectionTest: ${REFLECTION_TEST}"
+          test -n "${REFLECTION_TEST}"
+          file "${REFLECTION_TEST}" || true
+          run_test() {
+            local label="$1"
+            local log_path="$2"
+            shift 2
+            echo "Running ${label}"
+            set +e
+            "$@" 2>&1 | tee "${log_path}"
+            local test_exit=${PIPESTATUS[0]}
+            set -e
+            if [[ ${test_exit} -ne 0 ]]; then
+              echo "::error::${label} failed with exit code ${test_exit}"
+              while IFS= read -r line; do
+                echo "::error::$line"
+              done < <(tail -n 200 "${log_path}")
+              exit "${test_exit}"
+            fi
+          }
+          # The macOS runner is an Intel host without a usable GPU. The unit test
+          # binary opens a software Metal device for the rendering suites and
+          # waits for a frame or a readback that never arrives, so the job runs
+          # the packaging and the reflection checks only. The Windows and the
+          # Linux workflows run the test suites.
+          ctest --test-dir build/macos -C Release --output-on-failure \
+            -R '^(NullusBuildTests|NullusPropertyControlsTests)$'
+          run_test "ReflectionTest" reflection_test.log "${REFLECTION_TEST}"

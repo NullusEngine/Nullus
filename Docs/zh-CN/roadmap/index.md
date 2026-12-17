@@ -22,7 +22,7 @@
 | 模型导入 | 已实现 | glTF / FBX / OBJ，生成网格、材质、纹理与 Prefab | [模型、网格与纹理](../assets/models-textures.md) |
 | 纹理 Mip 与压缩 | 部分实现 | RGBA8/16F、BC1/3/5/7；BC6H、ASTC、ETC2 仅为扩展点 | 同上 |
 | 静态网格 LOD | 已实现 | 导入期构建，运行时选择 | [LOD 与 HLOD](../large-scenes/lod-hlod.md) |
-| HLOD | 部分实现 | 代理机制存在，兼容性范围受限 | 同上 |
+| HLOD | 已实现 | 离线 `hlod-proxy:` 聚类与简化已生成，运行时抑制与可检查性消费该代理 | 同上 |
 | 可见性管线 | 已实现 | 空间索引、多模式对照、稀疏句柄输出 | [可见性与遮挡剔除](../large-scenes/visibility-occlusion.md) |
 | HZB 遮挡剔除 | 部分实现 | DX12 按能力保守启用，其它后端未验证 | 同上 |
 | 资源驻留 | 部分实现 | 预算与去重机制存在，流式世界加载未实现 | [资源驻留与预算](../large-scenes/streaming.md) |
@@ -46,12 +46,12 @@
 | RenderDoc 集成 | 已实现 | 应用内抓取、运行器、抓取分析 | 同上 |
 | 测试体系 | 已实现 | 行为测试、性能测试、反射冒烟 | [调试与测试](../quality/debugging.md) |
 | 骨骼动画 | 部分实现 | Animator、GPU 蒙皮、状态机、BlendSpace、Workbench 与 Cook；高阶角色能力和完整验收未完成 | [动画制作工作流](../animation/workflow.md) |
-| 物理 | 部分实现 | PhysX 静态碰撞体和原生场景查询；无动力学刚体或角色控制器 | [物理现状与规划](../physics/roadmap.md) |
-| 音频 | 规划中 | 有 `Audio` 工件类型，无播放实现 | [音频与特效现状及规划](../audio-vfx/roadmap.md) |
+| 物理 | 部分实现 | PhysX 静态碰撞体和原生场景查询；无动力学刚体或角色控制器 | [物理与交互概览](../physics/overview.md) |
+| 音频 | 规划中 | 有 `Audio` 工件类型，无播放实现 | — |
 | 粒子 | 部分实现 | CPU/GPU 发射器、模块栈、整系统预览、Sprite/Mesh 与 Cook；完整功能和平台验收未完成 | [粒子制作工作流](../audio-vfx/particles.md) |
-| 后处理 | 规划中 | 无通用后处理栈 | [音频与特效现状及规划](../audio-vfx/roadmap.md) |
+| 后处理 | 规划中 | 无通用后处理栈 | — |
 | 视频与时间线 | 规划中 | 无实现 | 同上 |
-| 游戏 AI 基础 | 部分实现 | 原生状态机与下推自动机，未暴露给脚本 | [AI 与联网现状及规划](../ai-networking/roadmap.md) |
+| 游戏 AI 基础 | 部分实现 | 原生状态机与下推自动机，未暴露给脚本 | — |
 | 导航与行为树 | 规划中 | 无实现 | 同上 |
 | 联网 | 规划中 | 无传输、会话、复制 | 同上 |
 | 打包与分发 | 部分实现 | Build Profile、依赖收集、Cook、`.npak` 与桌面 Player；安装器和自动更新未完成 | [Player 打包与分发](../platform-build/packaging.md) |

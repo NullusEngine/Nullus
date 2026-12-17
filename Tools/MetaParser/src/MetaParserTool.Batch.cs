@@ -129,6 +129,7 @@ internal static partial class MetaParserTool
         Console.WriteLine(FormattableString.Invariant(
             $"[MetaParser] BatchTargets={configs.Count}, TargetJobs={targetJobs}, FileHashes={inputs.Hashes.Count}, DirectoryScans={inputs.DirectoryScans}, Total={timer.Elapsed.TotalMilliseconds:F0}ms"));
         inputs.Profile.Write();
+        WriteParseStageProfile();
         return 0;
     }
 }

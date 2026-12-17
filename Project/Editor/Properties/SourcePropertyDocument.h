@@ -1,19 +1,21 @@
 #pragma once
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include "Undo/EditorUndoService.h"
 
-namespace NLS::Editor::Properties
+namespace NLS::Editor
 {
 namespace Detail
 {
-struct DocumentState
+struct SourcePropertyState
 {
-    std::string asset, id;
+    std::string id;
     std::filesystem::path path;
     std::string source, savedSource, savedFileHash;
-    Undo::UndoScopeId scope;
+    UndoScopeId scope;
     uint64_t revision = 1;
 };
 struct EditState;
@@ -21,10 +23,11 @@ struct EditState;
 class SourcePropertyDocument final
 {
 public:
-    explicit SourcePropertyDocument(Undo::EditorUndoService* undo = nullptr);
+    explicit SourcePropertyDocument(EditorUndoService* undo = nullptr);
     ~SourcePropertyDocument();
     void New(std::string source);
-    bool Load(const std::filesystem::path& path);
+    bool Load(const std::filesystem::path& path,
+        const std::function<bool(std::string_view, std::string&)>& validate = {});
     bool Save(const std::filesystem::path& path = {});
     bool Apply(std::string source, std::string label);
     void MarkSaved();
@@ -66,10 +69,10 @@ public:
 
 private:
     void Replace(std::string source, std::filesystem::path path);
-    Undo::EditorUndoService* m_undo = nullptr;
-    std::shared_ptr<Detail::DocumentState> m_state;
+    EditorUndoService* m_undo = nullptr;
+    std::shared_ptr<Detail::SourcePropertyState> m_state;
     std::shared_ptr<Detail::EditState> m_edit;
-    std::optional<Undo::UndoEditSession> m_session;
+    std::optional<UndoEditSession> m_session;
     std::string m_error;
 };
-} // namespace NLS::Editor::Properties
+} // namespace NLS::Editor

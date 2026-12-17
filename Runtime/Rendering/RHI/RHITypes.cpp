@@ -1,6 +1,6 @@
 #include "Rendering/RHI/RHITypes.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 constexpr float SamplerDesc::UnboundedMaxLod;
 }

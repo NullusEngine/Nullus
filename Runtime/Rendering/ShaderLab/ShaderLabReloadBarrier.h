@@ -2,7 +2,7 @@
 
 #include <shared_mutex>
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     inline std::shared_mutex& GetShaderLabReloadBarrier()
     {

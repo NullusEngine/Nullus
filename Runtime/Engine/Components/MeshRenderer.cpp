@@ -11,9 +11,9 @@
 #include "Rendering/Resources/Mesh.h"
 #include "Serialize/ObjectReferenceResolver.h"
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
-using RenderMaterial = Render::Resources::Material;
+using RenderMaterial = Render::Material;
 
 namespace
 {
@@ -33,7 +33,7 @@ namespace
         if (path.empty())
             return {};
 
-        auto resolved = Core::ResourceManagement::MaterialManager::ResolveResourcePath(path);
+        auto resolved = Core::MaterialManager::ResolveResourcePath(path);
         std::replace(resolved.begin(), resolved.end(), '\\', '/');
         return std::filesystem::path(resolved).lexically_normal().generic_string();
     }
@@ -49,9 +49,9 @@ namespace
 
     const void* ResolveMaterialAssetDatabaseIdentity()
     {
-        if (!NLS::Core::ServiceLocator::Contains<NLS::Engine::Assets::RuntimeAssetDatabase>())
+        if (!NLS::Core::ServiceLocator::Contains<NLS::Engine::RuntimeAssetDatabase>())
             return nullptr;
-        return &NLS_SERVICE(NLS::Engine::Assets::RuntimeAssetDatabase);
+        return &NLS_SERVICE(NLS::Engine::RuntimeAssetDatabase);
     }
 
 }
@@ -121,12 +121,12 @@ MeshRenderer::EFrustumBehaviour MeshRenderer::GetFrustumBehaviour() const
     return frustumBehaviour;
 }
 
-const Render::Geometry::BoundingSphere& MeshRenderer::GetCustomBoundingSphere() const
+const Render::BoundingSphere& MeshRenderer::GetCustomBoundingSphere() const
 {
     return customBoundingSphere;
 }
 
-void MeshRenderer::SetCustomBoundingSphere(const Render::Geometry::BoundingSphere& p_boundingSphere)
+void MeshRenderer::SetCustomBoundingSphere(const Render::BoundingSphere& p_boundingSphere)
 {
     customBoundingSphere = p_boundingSphere;
     MarkRenderStateChanged();
@@ -169,13 +169,13 @@ void MeshRenderer::SetResolvedMaterialFromReference(uint32_t p_index, RenderMate
 
     if (p_index < materials.size())
     {
-        NLS::Engine::Serialize::ObjectIdentifier identifier;
-        if (NLS::Engine::Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(
+        NLS::Engine::ObjectIdentifier identifier;
+        if (NLS::Engine::PersistentManager::Instance().InstanceIDToObjectIdentifier(
                 materials[p_index].GetInstanceID(),
                 identifier) &&
-            !NLS::Engine::Serialize::BindResolvedObjectReference(p_material, materials[p_index]))
+            !NLS::Engine::BindResolvedObjectReference(p_material, materials[p_index]))
         {
-            const auto referencePath = NLS::Engine::Serialize::ResolveAssetReferencePath(identifier);
+            const auto referencePath = NLS::Engine::ResolveAssetReferencePath(identifier);
             if (MaterialArtifactPathMatches(p_material.path, referencePath))
             {
                 m_materials[p_index] = &p_material;
@@ -304,11 +304,11 @@ MeshRenderer::Material* MeshRenderer::ResolveMaterialSlot(const size_t p_index)
     if (resolvedMaterial != nullptr && !Material::IsLive(resolvedMaterial))
         resolvedMaterial = nullptr;
 
-    NLS::Engine::Serialize::ObjectIdentifier identifier;
+    NLS::Engine::ObjectIdentifier identifier;
     const auto path = p_index < materials.size() &&
-                      NLS::Engine::Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(materials[p_index].GetInstanceID(), identifier) &&
+                      NLS::Engine::PersistentManager::Instance().InstanceIDToObjectIdentifier(materials[p_index].GetInstanceID(), identifier) &&
                       identifier.IsAsset()
-        ? NLS::Engine::Serialize::ResolveAssetReferencePath(identifier)
+        ? NLS::Engine::ResolveAssetReferencePath(identifier)
         : m_materialPaths[p_index];
 
     if (path.empty())
@@ -317,17 +317,19 @@ MeshRenderer::Material* MeshRenderer::ResolveMaterialSlot(const size_t p_index)
     if (resolvedMaterial != nullptr && MaterialArtifactPathMatches(resolvedMaterial->path, path))
         return recordResolution(resolvedMaterial);
 
-    if (!Core::ServiceLocator::Contains<Core::ResourceManagement::MaterialManager>())
+    if (!Core::ServiceLocator::Contains<Core::MaterialManager>())
         return recordResolution(resolvedMaterial);
 
-    auto& materialManager = NLS_SERVICE(Core::ResourceManagement::MaterialManager);
+    auto& materialManager = NLS_SERVICE(Core::MaterialManager);
     auto* material = materialManager.FindRegisteredMaterialByEquivalentArtifactPath(path);
+    if (!material && PathNamePersistentManager::Active())
+        material = materialManager.GetResource(path, true);
 
     if (material)
     {
         if (p_index < materials.size() &&
-            NLS::Engine::Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(materials[p_index].GetInstanceID(), identifier) &&
-            !NLS::Engine::Serialize::BindResolvedObjectReference(*material, materials[p_index]))
+            NLS::Engine::PersistentManager::Instance().InstanceIDToObjectIdentifier(materials[p_index].GetInstanceID(), identifier) &&
+            !NLS::Engine::BindResolvedObjectReference(*material, materials[p_index]))
         {
             return recordResolution(m_materials[p_index]);
         }
@@ -385,7 +387,7 @@ NLS::Array<std::string> MeshRenderer::GetMaterialPaths() const
     return result;
 }
 
-NLS::Array<NLS::Engine::Serialize::PPtr<MeshRenderer::Material>> MeshRenderer::GetMaterialReferences() const
+NLS::Array<NLS::Engine::ObjectRef<MeshRenderer::Material>> MeshRenderer::GetMaterialReferences() const
 {
     return materials;
 }
@@ -406,7 +408,7 @@ void MeshRenderer::SetMaterialPaths(const NLS::Array<std::string>& p_paths)
         MarkRenderStateChanged();
     }
 
-    if (!Core::ServiceLocator::Contains<Core::ResourceManagement::MaterialManager>())
+    if (!Core::ServiceLocator::Contains<Core::MaterialManager>())
         return;
 
     for (size_t index = 0; index < slotCount; ++index)
@@ -414,7 +416,7 @@ void MeshRenderer::SetMaterialPaths(const NLS::Array<std::string>& p_paths)
         if (p_paths[index].empty())
             continue;
 
-        if (auto* material = NLS_SERVICE(Core::ResourceManagement::MaterialManager)[p_paths[index]])
+        if (auto* material = NLS_SERVICE(Core::MaterialManager)[p_paths[index]])
             SetMaterialAtIndex(static_cast<uint32_t>(index), *material);
     }
 }
@@ -451,7 +453,7 @@ bool MeshRenderer::IsTransientRenderingSuppressed() const
     return m_transientRenderingSuppressed;
 }
 
-void MeshRenderer::SetMaterialReferences(const NLS::Array<NLS::Engine::Serialize::PPtr<Material>>& p_references)
+void MeshRenderer::SetMaterialReferences(const NLS::Array<NLS::Engine::ObjectRef<Material>>& p_references)
 {
     RemoveAllMaterials();
     materials = p_references;
@@ -460,9 +462,9 @@ void MeshRenderer::SetMaterialReferences(const NLS::Array<NLS::Engine::Serialize
         return;
     for (size_t index = 0; index < slotCount; ++index)
     {
-        NLS::Engine::Serialize::ObjectIdentifier identifier;
-        if (NLS::Engine::Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(p_references[index].GetInstanceID(), identifier))
-            m_materialPaths[index] = identifier.guid.IsValid() ? identifier.filePath : std::string {};
+        NLS::Engine::ObjectIdentifier identifier;
+        if (NLS::Engine::PersistentManager::Instance().InstanceIDToObjectIdentifier(p_references[index].GetInstanceID(), identifier))
+            m_materialPaths[index] = identifier.IsAsset() ? identifier.filePath : std::string{};
         else
             m_materialPaths[index].clear();
         m_failedMaterialPaths[index].clear();
@@ -470,13 +472,13 @@ void MeshRenderer::SetMaterialReferences(const NLS::Array<NLS::Engine::Serialize
     }
 }
 
-void MeshRenderer::SetMaterialObjectIdentifiers(const NLS::Array<NLS::Engine::Serialize::ObjectIdentifier>& p_identifiers)
+void MeshRenderer::SetMaterialObjectIdentifiers(const NLS::Array<NLS::Engine::ObjectIdentifier>& p_identifiers)
 {
-    NLS::Array<NLS::Engine::Serialize::PPtr<Material>> references;
+    NLS::Array<NLS::Engine::ObjectRef<Material>> references;
     references.reserve(p_identifiers.size());
     for (const auto& identifier : p_identifiers)
     {
-        references.emplace_back(NLS::Engine::Serialize::PersistentManager::Instance().ObjectIdentifierToInstanceID(identifier));
+        references.emplace_back(NLS::Engine::PersistentManager::Instance().ObjectIdentifierToInstanceID(identifier));
     }
     SetMaterialReferences(references);
 }

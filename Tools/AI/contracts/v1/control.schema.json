@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:nullus:ai:control:1",
+  "title": "Nullus AI Control contracts v1",
+  "$defs": {
+    "Id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" },
+    "TaskId": { "$ref": "#/$defs/Id" },
+    "SessionId": { "$ref": "#/$defs/Id" },
+    "ProjectId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$", "description": "Opaque existing engine project identity, including ComputeProjectId content hashes. Not a replacement UUID or a filesystem path." },
+    "BuildId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$", "description": "Opaque verified build identity. Does not imply that P3 InstallationAssembler exists." },
+    "Timestamp": { "type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$", "maxLength": 24 },
+    "Hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "IdempotencyKey": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$" },
+    "ProtocolVersion": {
+      "type": "object", "additionalProperties": false,
+      "required": ["major", "minor"],
+      "properties": { "major": { "type": "integer", "minimum": 1, "maximum": 65535 }, "minor": { "type": "integer", "minimum": 0, "maximum": 65535 } }
+    },
+    "ComponentHandshake": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schemaVersion", "component", "componentVersion", "protocol", "schemaVersions"],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "component": { "enum": ["control-host", "mcp-adapter", "agent-host", "editor-bridge", "test-client"] },
+        "componentVersion": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$", "maxLength": 32 },
+        "protocol": { "$ref": "#/$defs/ProtocolVersion" },
+        "schemaVersions": { "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": true, "items": { "type": "integer", "minimum": 1, "maximum": 65535 } }
+      }
+    },
+    "ProjectIdentity": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schemaVersion", "projectId", "locationHash"],
+      "properties": { "schemaVersion": { "const": 1 }, "projectId": { "$ref": "#/$defs/ProjectId" }, "locationHash": { "$ref": "#/$defs/Hash" }, "originProjectId": { "$ref": "#/$defs/ProjectId" } }
+    },
+    "WorkspaceIdentity": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schemaVersion", "workspaceId", "repositoryId", "sourceSnapshotHash"],
+      "properties": { "schemaVersion": { "const": 1 }, "workspaceId": { "$ref": "#/$defs/Id" }, "repositoryId": { "$ref": "#/$defs/Id" }, "sourceSnapshotHash": { "$ref": "#/$defs/Hash" } }
+    },
+    "EditorIdentity": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schemaVersion", "instanceId", "projectId", "workspaceId", "buildId", "sessionGeneration", "capabilityVersion", "processId", "processStartedAt", "imageHash", "launchNonce"],
+      "properties": {
+        "schemaVersion": { "const": 1 }, "instanceId": { "$ref": "#/$defs/Id" }, "projectId": { "$ref": "#/$defs/ProjectId" },
+        "workspaceId": { "oneOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] }, "buildId": { "$ref": "#/$defs/BuildId" },
+        "sessionGeneration": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }, "capabilityVersion": { "$ref": "#/$defs/ProtocolVersion" },
+        "processId": { "type": "integer", "minimum": 1, "maximum": 4294967295 }, "processStartedAt": { "$ref": "#/$defs/Timestamp" }, "imageHash": { "$ref": "#/$defs/Hash" },
+        "launchNonce": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "Principal": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schemaVersion", "principalId", "clientInstanceId", "assurance", "securityBoundaryId", "createdAt"],
+      "properties": {
+        "schemaVersion": { "const": 1 }, "principalId": { "$ref": "#/$defs/Id" }, "clientInstanceId": { "$ref": "#/$defs/Id" },
+        "assurance": { "enum": ["Unregistered", "BootstrapReadOnly", "Registered"] },
+        "securityBoundaryId": { "oneOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] }, "createdAt": { "$ref": "#/$defs/Timestamp" }
+      }
+    },
+    "PermissionScope": {
+      "type": "object", "additionalProperties": false,
+      "required": ["projectId", "workspaceId", "editorInstanceId", "sessionGeneration", "toolIds"],
+      "properties": {
+        "projectId": { "oneOf": [{ "$ref": "#/$defs/ProjectId" }, { "type": "null" }] }, "workspaceId": { "oneOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] },
+        "editorInstanceId": { "oneOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] }, "sessionGeneration": { "oneOf": [{ "type": "integer", "minimum": 1, "maximum": 9007199254740991 }, { "type": "null" }] },
+        "toolIds": { "type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,95}$" } }
+      }
+    },
+    "CapabilityGrant": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schemaVersion", "grantId", "issuerId", "principalId", "taskId", "scope", "issuedAt", "expiresAt", "policyGeneration", "approvalId"],
+      "properties": {
+        "schemaVersion": { "const": 1 }, "grantId": { "$ref": "#/$defs/Id" }, "issuerId": { "$ref": "#/$defs/Id" }, "principalId": { "$ref": "#/$defs/Id" }, "taskId": { "$ref": "#/$defs/TaskId" },
+        "scope": { "$ref": "#/$defs/PermissionScope" }, "issuedAt": { "$ref": "#/$defs/Timestamp" }, "expiresAt": { "$ref": "#/$defs/Timestamp" },
+        "policyGeneration": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }, "approvalId": { "$ref": "#/$defs/Id" }
+      }
+    },
+    "InvocationPermit": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schemaVersion", "permitId", "grantId", "principalId", "taskId", "operationId", "idempotencyKey", "scope", "toolId", "parametersHash", "connectionNonce", "expiresAt", "policyGeneration", "signature"],
+      "properties": {
+        "schemaVersion": { "const": 1 }, "permitId": { "$ref": "#/$defs/Id" }, "grantId": { "$ref": "#/$defs/Id" }, "principalId": { "$ref": "#/$defs/Id" }, "taskId": { "$ref": "#/$defs/TaskId" }, "operationId": { "$ref": "#/$defs/Id" },
+        "idempotencyKey": { "$ref": "#/$defs/IdempotencyKey" }, "scope": { "$ref": "#/$defs/PermissionScope" }, "toolId": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,95}$" },
+        "parametersHash": { "$ref": "#/$defs/Hash" }, "connectionNonce": { "type": "string", "pattern": "^[0-9a-f]{64}$" }, "expiresAt": { "$ref": "#/$defs/Timestamp" },
+        "policyGeneration": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "signature": { "type": "object", "additionalProperties": false, "required": ["algorithm", "keyId", "value"], "properties": { "algorithm": { "const": "Ed25519" }, "keyId": { "$ref": "#/$defs/Id" }, "value": { "type": "string", "pattern": "^[A-Za-z0-9_-]{86}$" } } }
+      }
+    },
+    "ErrorCode": { "enum": ["InvalidSchema", "RequestTooLarge", "DeadlineExceeded", "AuthenticationRequired", "AuthenticationFailed", "PermissionDenied", "OperationNotFound", "IdempotencyConflict", "StateConflict", "ProtocolIncompatible", "ComponentIncompatible", "StorageIncompatible", "HostUnavailable", "HostBusy", "InternalError"] },
+    "ControlError": {
+      "type": "object", "additionalProperties": false,
+      "required": ["code", "message", "retryable", "correlationId"],
+      "properties": { "code": { "$ref": "#/$defs/ErrorCode" }, "message": { "type": "string", "minLength": 1, "maxLength": 512 }, "retryable": { "type": "boolean" }, "correlationId": { "$ref": "#/$defs/Id" } }
+    },
+    "JsonValue": { "oneOf": [{ "type": "null" }, { "type": "boolean" }, { "type": "number" }, { "type": "string", "maxLength": 16384 }, { "type": "array", "maxItems": 1024, "items": { "$ref": "#/$defs/JsonValue" } }, { "type": "object", "maxProperties": 256, "additionalProperties": { "$ref": "#/$defs/JsonValue" } }] },
+    "RequestContext": {
+      "type": "object", "additionalProperties": false,
+      "required": ["requestId", "sessionId", "taskId", "deadline", "idempotencyKey"],
+      "properties": { "requestId": { "$ref": "#/$defs/Id" }, "sessionId": { "$ref": "#/$defs/SessionId" }, "taskId": { "oneOf": [{ "$ref": "#/$defs/TaskId" }, { "type": "null" }] }, "deadline": { "$ref": "#/$defs/Timestamp" }, "idempotencyKey": { "oneOf": [{ "$ref": "#/$defs/IdempotencyKey" }, { "type": "null" }] } }
+    },
+    "IpcRequest": {
+      "type": "object", "additionalProperties": false,
+      "required": ["protocol", "method", "context", "params"],
+      "properties": { "protocol": { "$ref": "#/$defs/ProtocolVersion" }, "method": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,95}$" }, "context": { "$ref": "#/$defs/RequestContext" }, "params": { "type": "object", "maxProperties": 16, "additionalProperties": { "$ref": "#/$defs/JsonValue" } } }
+    },
+    "HandshakeParameters": {
+      "type": "object", "additionalProperties": false,
+      "required": ["component", "readToken"],
+      "properties": { "component": { "$ref": "#/$defs/ComponentHandshake" }, "readToken": { "type": "string", "pattern": "^[0-9a-f]{64}$" } }
+    },
+    "EmptyParameters": { "type": "object", "additionalProperties": false, "properties": {} },
+    "OperationQuery": { "type": "object", "additionalProperties": false, "required": ["operationId"], "properties": { "operationId": { "$ref": "#/$defs/Id" } } },
+    "HealthToolInput": { "type": "object", "additionalProperties": false, "properties": { "deadline": { "$ref": "#/$defs/Timestamp" } } },
+    "OperationToolInput": { "type": "object", "additionalProperties": false, "required": ["operationId"], "properties": { "operationId": { "$ref": "#/$defs/Id" }, "deadline": { "$ref": "#/$defs/Timestamp" } } },
+    "OperationState": { "enum": ["Queued", "Running", "CancelRequested", "Succeeded", "Failed", "Cancelled", "Interrupted", "NeedsReconciliation"] },
+    "RecordSubmission": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schemaVersion", "taskId", "sessionId", "idempotencyKey", "kind", "parameters", "deadline"],
+      "properties": { "schemaVersion": { "const": 1 }, "taskId": { "$ref": "#/$defs/TaskId" }, "sessionId": { "$ref": "#/$defs/SessionId" }, "idempotencyKey": { "$ref": "#/$defs/IdempotencyKey" }, "kind": { "const": "recordOnly" }, "parameters": { "$ref": "#/$defs/JsonValue" }, "deadline": { "$ref": "#/$defs/Timestamp" } }
+    },
+    "Operation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schemaVersion", "operationId", "ownerPrincipalId", "taskId", "sessionId", "idempotencyKey", "kind", "parametersHash", "parameters", "deadline", "state", "revision", "createdAt", "updatedAt", "result", "error"],
+      "properties": {
+        "schemaVersion": { "const": 1 }, "operationId": { "$ref": "#/$defs/Id" }, "ownerPrincipalId": { "$ref": "#/$defs/Id" }, "taskId": { "$ref": "#/$defs/TaskId" }, "sessionId": { "$ref": "#/$defs/SessionId" },
+        "idempotencyKey": { "$ref": "#/$defs/IdempotencyKey" }, "kind": { "const": "recordOnly" }, "parametersHash": { "$ref": "#/$defs/Hash" }, "parameters": { "$ref": "#/$defs/JsonValue" }, "deadline": { "$ref": "#/$defs/Timestamp" },
+        "state": { "$ref": "#/$defs/OperationState" }, "revision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }, "createdAt": { "$ref": "#/$defs/Timestamp" }, "updatedAt": { "$ref": "#/$defs/Timestamp" },
+        "result": { "$ref": "#/$defs/JsonValue" }, "error": { "oneOf": [{ "$ref": "#/$defs/ControlError" }, { "type": "null" }] }
+      }
+    },
+    "Cancellation": {
+      "type": "object", "additionalProperties": false, "required": ["operationId", "expectedRevision"],
+      "properties": { "operationId": { "$ref": "#/$defs/Id" }, "expectedRevision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 } }
+    },
+    "OperationReceipt": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schemaVersion", "operationId", "requestHash", "state", "revision", "recordedAt"],
+      "properties": { "schemaVersion": { "const": 1 }, "operationId": { "$ref": "#/$defs/Id" }, "requestHash": { "$ref": "#/$defs/Hash" }, "state": { "$ref": "#/$defs/OperationState" }, "revision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }, "recordedAt": { "$ref": "#/$defs/Timestamp" } }
+    },
+    "HostHealth": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schemaVersion", "status", "hostVersion", "protocol", "serverEpoch", "startedAt", "editorConnected", "executionEnabled", "authorizationMode", "capabilities"],
+      "properties": { "schemaVersion": { "const": 1 }, "status": { "const": "Ready" }, "hostVersion": { "type": "string", "maxLength": 32 }, "protocol": { "$ref": "#/$defs/ProtocolVersion" }, "serverEpoch": { "$ref": "#/$defs/Id" }, "startedAt": { "$ref": "#/$defs/Timestamp" }, "editorConnected": { "const": false }, "executionEnabled": { "const": false }, "authorizationMode": { "const": "bootstrap-read-only" }, "capabilities": { "type": "array", "maxItems": 2, "uniqueItems": true, "items": { "enum": ["control_health", "operations_get"] } } }
+    },
+    "HandshakeResult": {
+      "type": "object", "additionalProperties": false, "required": ["component", "serverEpoch", "access"],
+      "properties": { "component": { "$ref": "#/$defs/ComponentHandshake" }, "serverEpoch": { "$ref": "#/$defs/Id" }, "access": { "const": "bootstrap-read-only" } }
+    },
+    "IpcResponse": {
+      "oneOf": [
+        { "type": "object", "additionalProperties": false, "required": ["requestId", "ok", "result"], "properties": { "requestId": { "$ref": "#/$defs/Id" }, "ok": { "const": true }, "result": { "oneOf": [{ "$ref": "#/$defs/HostHealth" }, { "$ref": "#/$defs/Operation" }, { "$ref": "#/$defs/HandshakeResult" }] } } },
+        { "type": "object", "additionalProperties": false, "required": ["requestId", "ok", "error"], "properties": { "requestId": { "oneOf": [{ "$ref": "#/$defs/Id" }, { "type": "null" }] }, "ok": { "const": false }, "error": { "$ref": "#/$defs/ControlError" } } }
+      ]
+    }
+  }
+}

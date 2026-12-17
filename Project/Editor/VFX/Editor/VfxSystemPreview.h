@@ -7,7 +7,7 @@
 #include <VFX/SpriteMaterial.h>
 #include "Rendering/EditorGridRenderer.h"
 
-namespace NLS::Editor::VFXTools
+namespace NLS::Editor
 {
 struct VfxSystemPreviewInput
 {
@@ -17,8 +17,8 @@ struct VfxSystemPreviewInput
     NLS::VFX::Value background{0.025f,0.028f,0.032f,1};
     std::vector<std::vector<NLS::VFX::SpriteMaterial>> materials;
     std::vector<std::vector<std::shared_ptr<const NLS::VFX::MeshRenderGeometry>>> meshes;
-    std::shared_ptr<const Rendering::EditorGridShaders> gridShaders;
-    std::shared_ptr<const Rendering::EditorGridShaders> axesShaders;
+    std::shared_ptr<const EditorGridShaders> gridShaders;
+    std::shared_ptr<const EditorGridShaders> axesShaders;
     Maths::Vector3 gridEye{}, gridColor{0.176f,0.176f,0.176f};
     bool showGrid = false;
     bool showOriginAxis = false;
@@ -30,17 +30,17 @@ class VfxSystemPreview final
 public:
     VfxSystemPreview();
     ~VfxSystemPreview();
-    void Update(std::shared_ptr<NLS::Render::RHI::RHIDevice> device,
+    void Update(std::shared_ptr<NLS::Render::RHIDevice> device,
         std::shared_ptr<const NLS::VFX::CompiledSystem> system,
         std::vector<std::shared_ptr<const NLS::VFX::SystemFrame>> frames,
         const std::filesystem::path& cacheRoot, VfxSystemPreviewInput input);
     bool CanAdvance() const;
     void Clear();
-    std::shared_ptr<NLS::Render::RHI::RHITextureView> View();
+    std::shared_ptr<NLS::Render::RHITextureView> View();
     std::string Status() const;
 private:
     struct State;
     std::shared_ptr<State> m_state;
-    std::shared_ptr<NLS::Render::RHI::RHITextureView> m_display;
+    std::shared_ptr<NLS::Render::RHITextureView> m_display;
 };
 }

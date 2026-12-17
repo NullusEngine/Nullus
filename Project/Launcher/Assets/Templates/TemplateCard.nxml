@@ -1,0 +1,14 @@
+<?visual-tree-asset version="1"?>
+<NXML xmlns:ui="nullus:ui">
+  <style src="../Launcher.nss" />
+  <ui:Button name="template-card" class="template-card">
+    <ui:VisualElement name="template-card-icon-tile" class="template-card-icon-tile">
+      <ui:Image name="template-card-icon" class="template-card-icon" />
+    </ui:VisualElement>
+    <ui:VisualElement class="template-card-details">
+      <ui:Label name="template-card-name" class="template-card-name" />
+      <ui:Label name="template-card-category" class="template-card-category" />
+      <ui:Label name="template-card-description" class="template-card-description" />
+    </ui:VisualElement>
+  </ui:Button>
+</NXML>

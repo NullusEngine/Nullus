@@ -8,7 +8,11 @@ This page takes the shortest path to a running result: create a project, build a
 
 ## 1. Create a project
 
-Start the Launcher, choose to create a project, and provide a name, a disk location, and a template. The creation wizard:
+The Launcher sidebar keeps Projects, Installs, and Settings in one place. In Installs, use Add Version to register an Editor already on this computer, then set a default version if needed. Projects can be filtered by Recent, All Projects, or Starred, searched, and shown as a list or a grid.
+
+Choose New Project in Projects, select Empty Project or 2D Core from the template metadata, and enter a project name and save location. Location is the parent folder; the page shows the final project path. Select a valid Editor Version before creating. Resolve a path error or directory conflict shown by the page before continuing.
+
+The creation wizard:
 
 1. Creates the project directory plus `Assets/`, `ProjectSettings/`, and `UserSettings/`.
 2. Copies the selected template's `content/` into the project. The built-in Empty Project template lives in `App/Assets/Templates/EmptyProject` and ships `Assets/Scripts/ExampleBehaviour.cs` and `ExampleBehaviour.lua`.
@@ -20,7 +24,7 @@ Start the Launcher, choose to create a project, and provide a name, a disk locat
 
 ## 2. Open the editor
 
-Open the new project from the Launcher. Confirm that the title and project path point to the directory you just created. The first open requires asset initialization and script compilation; an asset still being imported is not necessarily missing.
+Open the new project from the Launcher. Confirm that the title and project path point to the directory you just created. The first open requires asset initialization and script compilation; an asset still being imported is not necessarily missing. If the configured FBX reader is unavailable, the editor still opens and logs the import error; the asset remains unavailable until its import issue is resolved.
 
 ## 3. Build a scene
 

@@ -4,7 +4,7 @@
 
 #include "Rendering/RHI/Core/RHIEnums.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     class RHIBuffer;
     class RHISampler;

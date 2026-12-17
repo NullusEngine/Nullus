@@ -14,8 +14,8 @@ class EnemyMovement final : public NLS::ECS::System
 public:
     void OnUpdate(NLS::ECS::SystemContext& context) override
     {
-        context.world.Query<NLS::ECS::Write<NLS::Engine::ECSIntegration::WorldPose>>()
-            .Each([&](NLS::ECS::Entity, NLS::Engine::ECSIntegration::WorldPose& pose)
+        context.world.Query<NLS::ECS::Write<NLS::Engine::WorldPose>>()
+            .Each([&](NLS::ECS::Entity, NLS::Engine::WorldPose& pose)
             { pose.position[0] += static_cast<float>(context.time.deltaTime) * 10; });
     }
 };
@@ -27,23 +27,23 @@ int main()
     {
         using namespace NLS::Scripting;
         using namespace NLS::Engine;
-        using namespace NLS::Engine::ECSIntegration;
+        using namespace NLS::Engine;
         ScriptApiDatabase api; ScriptTypeDescriptor type; type.name = "HybridPlayer"; type.id = MakeStableScriptId(type.name);
         type.fields.push_back({1, "updates", {0, ScriptValueKind::Int32, "int", 4, 4, true}});
         if (!api.RegisterType(type)) throw std::runtime_error("Script type registration failed");
         ScriptRuntime scripts;
         if (!scripts.RegisterBackend(std::make_unique<LuaScriptBackend>()).Succeeded() || !scripts.Initialize(api).Succeeded())
             throw std::runtime_error("Lua initialization failed");
-        SceneSystem::SceneManager scenes;
+        SceneManager scenes;
         auto& player = scenes.GetCurrentScene()->CreateGameObject("Player");
-        auto& camera = scenes.GetCurrentScene()->CreateGameObject("Camera"); camera.AddComponent<Components::CameraComponent>();
+        auto& camera = scenes.GetCurrentScene()->CreateGameObject("Camera"); camera.AddComponent<CameraComponent>();
         auto* script = player.AddComponent<ScriptComponent>();
-        ScriptAsset asset; asset.assetId = NLS::Core::Assets::AssetId::New(); asset.language = ScriptLanguage::Lua;
+        ScriptAsset asset; asset.assetId = NLS::Core::AssetId::New(); asset.language = ScriptLanguage::Lua;
         asset.scriptType = type.id; asset.sourcePath = "HybridPlayer.lua";
         asset.sourceText = "return {updates=0, Update=function(self) self.updates=self.updates+1 end}";
         script->SetScriptAsset(asset);
         RuntimePlaySession session;
-        session.EnableECS([](RuntimeWorld& runtime, SceneSystem::Scene& scene)
+        session.EnableECS([](RuntimeWorld& runtime, Scene& scene)
         {
             auto entity = runtime.GetWorld().CreateEntity();
             auto& enemy = scene.CreateGameObject("Enemy presentation");

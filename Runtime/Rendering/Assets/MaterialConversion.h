@@ -2,15 +2,17 @@
 
 #include "Assets/ArtifactWriter.h"
 #include "Rendering/Assets/ImportedScene.h"
+#include "Rendering/Assets/MaterialAsset.h"
 #include "RenderDef.h"
 
 #include <filesystem>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <string>
 #include <vector>
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
 enum class MaterialSourceModel
 {
@@ -74,7 +76,7 @@ struct ConvertedMaterialArtifact
     std::vector<ConvertedMaterialTextureSlot> textureSlots;
     std::vector<ConvertedMaterialFactor> factors;
     std::vector<MaterialConversionDiagnostic> diagnostics;
-    std::string serializedPayload;
+    std::shared_ptr<MaterialAsset> definition = std::make_shared<MaterialAsset>();
 };
 
 struct MaterialConversionContext
@@ -98,6 +100,7 @@ NLS_RENDER_API ConvertedMaterialArtifact ConvertImportedSceneMaterial(
     MaterialSourceModel sourceModel,
     const MaterialConversionContext& context);
 
-NLS_RENDER_API std::vector<NLS::Core::Assets::ArtifactPayload> BuildMaterialArtifactPayloads(
-    const std::vector<ConvertedMaterialArtifact>& materials);
+NLS_RENDER_API bool BuildMaterialArtifactPayloads(
+    const std::vector<ConvertedMaterialArtifact>& materials, Core::AssetId sourceAssetId,
+    std::vector<Core::ArtifactPayload>& payloads, std::string& error);
 }

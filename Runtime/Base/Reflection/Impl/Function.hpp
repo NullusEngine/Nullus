@@ -16,6 +16,7 @@ namespace NLS::meta
     )
         : Invokable( name )
         , m_parentType( parentType )
+        , m_getReturnType( [] { return NLS_TYPEOF(ReturnType); } )
         , m_invoker( new FunctionInvoker<ReturnType, ArgTypes...>( function ) )
     {
         TypeUnpacker<ArgTypes...>::Apply( m_signature );

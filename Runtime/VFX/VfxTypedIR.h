@@ -20,19 +20,19 @@
 #include <utility>
 #include <vector>
 
-namespace NLS::VFX::Typed
+namespace NLS::VFX
 {
 using ValueId = uint32_t;
 using NodeId = uint64_t;
 
 using Operation = VFX::Operation;
 
-struct Node
+struct TypedNode
 {
     Operation operation = Operation::Constant;
     TypeId type = kInvalidType;
     std::vector<ValueId> inputs;
-    Value value {};
+    TypedValue value {};
     std::string name;
     uint32_t randomStream = 0;
     // Struct/data-interface metadata. Empty for ordinary scalar/vector nodes.
@@ -40,9 +40,9 @@ struct Node
     std::vector<uint32_t> fieldIndices;
 };
 
-struct Graph
+struct TypedGraph
 {
-    std::vector<Node> nodes;
+    std::vector<TypedNode> nodes;
     ScriptStage stage = ScriptStage::ParticleUpdate;
     std::vector<VFX::DataInterfaceDefinition> dataInterfaces;
     std::vector<ParameterMapEntry> declaredParameters;
@@ -106,14 +106,14 @@ inline int32_t TypedInt(float value) { return std::bit_cast<int32_t>(value); }
 inline float TypedFloat(int32_t value) { return std::bit_cast<float>(value); }
 inline float TypedBool(bool value) { return TypedFloat(value ? -1 : 0); }
 
-inline bool IsConstantScalar(const Node& node,const TypeRegistry& types)
+inline bool IsConstantScalar(const TypedNode& node,const TypeRegistry& types)
 {
     const auto* type = types.Get(node.type);
     return type && IsScalarOrVector(type->kind);
 }
 
-inline bool EvaluateConstant(const Graph& graph,ValueId value,const TypeRegistry& types,
-    std::unordered_map<ValueId,std::optional<Value>>& cache,std::string& error)
+inline bool EvaluateConstant(const TypedGraph& graph,ValueId value,const TypeRegistry& types,
+    std::unordered_map<ValueId,std::optional<TypedValue>>& cache,std::string& error)
 {
     if (const auto found = cache.find(value); found != cache.end()) return found->second.has_value();
     if (value >= graph.nodes.size()) { error = "Constant evaluator received an invalid value ID"; return false; }
@@ -123,7 +123,7 @@ inline bool EvaluateConstant(const Graph& graph,ValueId value,const TypeRegistry
         cache[value] = node.value;
         return true;
     }
-    const auto evaluateInput = [&](uint32_t index,Value& result) -> bool
+    const auto evaluateInput = [&](uint32_t index,TypedValue& result) -> bool
     {
         if (index >= node.inputs.size()) { error = "Typed constant node has a missing input"; return false; }
         if (!EvaluateConstant(graph,node.inputs[index],types,cache,error)) return false;
@@ -134,7 +134,7 @@ inline bool EvaluateConstant(const Graph& graph,ValueId value,const TypeRegistry
     if (!outputType || !IsScalarOrVector(outputType->kind))
     { error = "Typed constant node has a non-scalar type"; return false; }
     const auto width = TypeWidth(*outputType);
-    const auto component = [](const Value& input,uint32_t index,uint32_t fallbackWidth) -> float
+    const auto component = [](const TypedValue& input,uint32_t index,uint32_t fallbackWidth) -> float
     {
         return input.scalar[index < fallbackWidth ? index : 0];
     };
@@ -143,7 +143,7 @@ inline bool EvaluateConstant(const Graph& graph,ValueId value,const TypeRegistry
         const auto* type = types.Get(graph.nodes[node.inputs[index]].type);
         return type ? TypeWidth(*type) : 1u;
     };
-    Value result;
+    TypedValue result;
     result.type = node.type;
     switch (node.operation)
     {
@@ -154,7 +154,7 @@ inline bool EvaluateConstant(const Graph& graph,ValueId value,const TypeRegistry
     case Operation::Minimum:
     case Operation::Maximum:
     {
-        Value a, b;
+        TypedValue a, b;
         if (!evaluateInput(0,a) || !evaluateInput(1,b)) return false;
         const auto aw = inputWidth(0), bw = inputWidth(1);
         for (uint32_t i = 0; i < width; ++i)
@@ -188,7 +188,7 @@ inline bool EvaluateConstant(const Graph& graph,ValueId value,const TypeRegistry
     case Operation::Clamp:
     case Operation::Lerp:
     {
-        Value a, b, c;
+        TypedValue a, b, c;
         if (!evaluateInput(0,a) || !evaluateInput(1,b) || !evaluateInput(2,c)) return false;
         const auto aw = inputWidth(0), bw = inputWidth(1), cw = inputWidth(2);
         for (uint32_t i = 0; i < width; ++i)
@@ -206,7 +206,7 @@ inline bool EvaluateConstant(const Graph& graph,ValueId value,const TypeRegistry
     }
     case Operation::Select:
     {
-        Value condition, yes, no;
+        TypedValue condition, yes, no;
         if (!evaluateInput(0,condition) || !evaluateInput(1,yes) || !evaluateInput(2,no)) return false;
         const auto selected = condition.scalar[0] != 0 ? yes : no;
         result.scalar = selected.scalar;
@@ -216,7 +216,7 @@ inline bool EvaluateConstant(const Graph& graph,ValueId value,const TypeRegistry
     case Operation::LessThan: case Operation::LessEqual:
     case Operation::GreaterThan: case Operation::GreaterEqual:
     {
-        Value a,b;
+        TypedValue a,b;
         if (!evaluateInput(0,a) || !evaluateInput(1,b)) return false;
         const auto* inputType = types.Get(graph.nodes[node.inputs[0]].type);
         const bool integral = inputType && (inputType->kind == TypeKind::Bool || inputType->kind == TypeKind::Int32);
@@ -233,7 +233,7 @@ inline bool EvaluateConstant(const Graph& graph,ValueId value,const TypeRegistry
     }
     case Operation::LogicalAnd: case Operation::LogicalOr:
     {
-        Value a,b;
+        TypedValue a,b;
         if (!evaluateInput(0,a) || !evaluateInput(1,b)) return false;
         result.type = kBool;
         result.scalar[0] = TypedBool(node.operation == Operation::LogicalAnd ?
@@ -242,7 +242,7 @@ inline bool EvaluateConstant(const Graph& graph,ValueId value,const TypeRegistry
     }
     case Operation::LogicalNot:
     {
-        Value a;
+        TypedValue a;
         if (!evaluateInput(0,a)) return false;
         result.type = kBool;
         result.scalar[0] = TypedBool(a.scalar[0] == 0);
@@ -250,7 +250,7 @@ inline bool EvaluateConstant(const Graph& graph,ValueId value,const TypeRegistry
     }
     case Operation::Sine: case Operation::Cosine: case Operation::Absolute: case Operation::SquareRoot:
     {
-        Value a;
+        TypedValue a;
         if (!evaluateInput(0,a)) return false;
         for (uint32_t i = 0; i < width; ++i)
         {
@@ -271,7 +271,7 @@ inline bool EvaluateConstant(const Graph& graph,ValueId value,const TypeRegistry
     case Operation::Length:
     case Operation::Dot:
     {
-        Value a,b;
+        TypedValue a,b;
         if (!evaluateInput(0,a) || (node.operation == Operation::Dot && !evaluateInput(1,b))) return false;
         const auto aw = inputWidth(0);
         float value = 0;
@@ -287,7 +287,7 @@ inline bool EvaluateConstant(const Graph& graph,ValueId value,const TypeRegistry
     }
     case Operation::Convert:
     {
-        Value a;
+        TypedValue a;
         if (!evaluateInput(0,a)) return false;
         const auto aw = inputWidth(0);
         for (uint32_t i = 0; i < width; ++i)
@@ -335,12 +335,12 @@ struct OptimizationStats
     uint32_t nodesRemoved = 0;
 };
 
-inline bool OptimizeGraph(Graph& graph,const TypeRegistry& types,OptimizationResult& layout,
+inline bool OptimizeGraph(TypedGraph& graph,const TypeRegistry& types,OptimizationResult& layout,
     OptimizationStats& stats,std::string& error)
 {
     stats = {};
     layout = {};
-    std::unordered_map<ValueId,std::optional<Value>> constants;
+    std::unordered_map<ValueId,std::optional<TypedValue>> constants;
     for (uint32_t index = 0; index < graph.nodes.size(); ++index)
     {
         auto& node = graph.nodes[index];
@@ -368,7 +368,7 @@ inline bool OptimizeGraph(Graph& graph,const TypeRegistry& types,OptimizationRes
     for (uint32_t index = 0; index < graph.nodes.size(); ++index)
         if (graph.nodes[index].operation == Operation::WriteAttribute) mark(index);
     std::vector<uint32_t> remap(graph.nodes.size(),UINT32_MAX);
-    std::vector<Node> optimized;
+    std::vector<TypedNode> optimized;
     optimized.reserve(graph.nodes.size());
     for (uint32_t index = 0; index < graph.nodes.size(); ++index)
         if (keep[index])
@@ -389,7 +389,7 @@ inline bool OptimizeGraph(Graph& graph,const TypeRegistry& types,OptimizationRes
 
     std::vector<ParameterMapEntry> parameters = graph.declaredParameters;
     std::vector<AttributeSlot> attributes;
-    const auto parameter = [&](std::string_view name,TypeId type,const Value& value)
+    const auto parameter = [&](std::string_view name,TypeId type,const TypedValue& value)
     {
         const auto found = std::find_if(parameters.begin(),parameters.end(),
             [&](const ParameterMapEntry& entry) { return entry.name == name; });
@@ -422,7 +422,7 @@ inline bool OptimizeGraph(Graph& graph,const TypeRegistry& types,OptimizationRes
     for (const auto& binding : graph.dataInterfaces)
         for (size_t index=0; index<binding.data.size(); ++index)
         {
-            Value value;
+            TypedValue value;
             value.type = FromValueType(DataInterfaceStorageType(binding));
             value.scalar = binding.data[index];
             if (!parameter(DataInterfaceParameter(binding.name,index),value.type,value)) return false;
@@ -439,14 +439,14 @@ inline bool OptimizeGraph(Graph& graph,const TypeRegistry& types,OptimizationRes
 // GPU aggregate lowering uses the same field bundle semantics as the source
 // frontend. This also accepts directly constructed Typed IR, including nested
 // structs, struct parameters/constants, selects and aggregate attribute writes.
-inline bool LowerTypedAggregates(const Graph& source,const TypeRegistry& types,Graph& output,std::string& error)
+inline bool LowerTypedAggregates(const TypedGraph& source,const TypeRegistry& types,TypedGraph& output,std::string& error)
 {
-    Graph result;result.stage=source.stage;result.dataInterfaces=source.dataInterfaces;
+    TypedGraph result;result.stage=source.stage;result.dataInterfaces=source.dataInterfaces;
     struct Bundle {TypeId type=kInvalidType;ValueId value=UINT32_MAX;std::vector<Bundle> fields;};
     std::vector<Bundle> bundles;
-    const auto append=[&](Node node)->ValueId {const auto id=static_cast<ValueId>(result.nodes.size());result.nodes.push_back(std::move(node));return id;};
-    std::function<bool(const Node&,TypeId,const std::string&,const Value&,Bundle&)> expand;
-    expand=[&](const Node& node,TypeId id,const std::string& name,const Value& literal,Bundle& out)
+    const auto append=[&](TypedNode node)->ValueId {const auto id=static_cast<ValueId>(result.nodes.size());result.nodes.push_back(std::move(node));return id;};
+    std::function<bool(const TypedNode&,TypeId,const std::string&,const TypedValue&,Bundle&)> expand;
+    expand=[&](const TypedNode& node,TypeId id,const std::string& name,const TypedValue& literal,Bundle& out)
     {
         const auto* type=types.Get(id);if(!type){error="Unknown typed aggregate field type";return false;}
         out.type=id;
@@ -455,7 +455,7 @@ inline bool LowerTypedAggregates(const Graph& source,const TypeRegistry& types,G
             if(!literal.fields.empty() && literal.fields.size()!=type->fields.size()){error="Struct literal field count mismatch";return false;}
             for(size_t f=0;f<type->fields.size();++f)
             {
-                Bundle child;Value value;value.type=type->fields[f].type;
+                Bundle child;TypedValue value;value.type=type->fields[f].type;
                 if(!literal.fields.empty())value=literal.fields[f];
                 if(!expand(node,type->fields[f].type,name+"."+type->fields[f].name,value,child))return false;
                 out.fields.push_back(std::move(child));
@@ -464,7 +464,7 @@ inline bool LowerTypedAggregates(const Graph& source,const TypeRegistry& types,G
         else
         {
             if(!IsScalarOrVector(type->kind)){error="Unsupported aggregate field type";return false;}
-            Node field=node;field.type=id;field.name=name;field.value=literal;field.value.type=id;field.inputs.clear();out.value=append(std::move(field));
+            TypedNode field=node;field.type=id;field.name=name;field.value=literal;field.value.type=id;field.inputs.clear();out.value=append(std::move(field));
         }
         return true;
     };
@@ -497,7 +497,7 @@ inline bool LowerTypedAggregates(const Graph& source,const TypeRegistry& types,G
             {
                 Bundle value=a;
                 if(!a.fields.empty()){for(size_t f=0;f<a.fields.size();++f)value.fields[f]=choose(a.fields[f],b.fields[f]);}
-                else {Node selected;selected.operation=Operation::Select;selected.type=a.type;selected.inputs={inputs[0].value,a.value,b.value};value.value=append(std::move(selected));}
+                else {TypedNode selected;selected.operation=Operation::Select;selected.type=a.type;selected.inputs={inputs[0].value,a.value,b.value};value.value=append(std::move(selected));}
                 return value;
             };value=choose(inputs[1],inputs[2]);
         }
@@ -507,13 +507,13 @@ inline bool LowerTypedAggregates(const Graph& source,const TypeRegistry& types,G
             std::function<void(const Bundle&,const std::string&)> write=[&](const Bundle& field,const std::string& name)
             {
                 if(!field.fields.empty()){const auto* desc=types.Get(field.type);for(size_t f=0;f<field.fields.size();++f)write(field.fields[f],name+"."+desc->fields[f].name);}
-                else {Node leaf=node;leaf.type=field.type;leaf.name=name;leaf.inputs={field.value};append(std::move(leaf));}
+                else {TypedNode leaf=node;leaf.type=field.type;leaf.name=name;leaf.inputs={field.value};append(std::move(leaf));}
             };write(inputs[0],node.name);
         }
         else
         {
             if(type->IsStruct()){error="Unsupported operation on a struct value";return false;}
-            Node leaf=node;leaf.inputs.clear();
+            TypedNode leaf=node;leaf.inputs.clear();
             for(const auto& input:inputs){if(!input.fields.empty()){error="Extract a struct field before scalar arithmetic";return false;}leaf.inputs.push_back(input.value);}
             value.value=append(std::move(leaf));
         }
@@ -524,7 +524,7 @@ inline bool LowerTypedAggregates(const Graph& source,const TypeRegistry& types,G
 }
 
 inline bool TranslateGraph(const VFX::Graph& authored, const TypeRegistry& types,
-                           std::span<const Attribute> attributes, Graph& result, std::string& error)
+                           std::span<const Attribute> attributes, TypedGraph& result, std::string& error)
 {
     result = {};
     VFX::Graph source;
@@ -532,7 +532,7 @@ inline bool TranslateGraph(const VFX::Graph& authored, const TypeRegistry& types
         return false;
     if (source.nodes.size() > 65536 || attributes.size() > 1024 || static_cast<uint32_t>(source.stage) > static_cast<uint32_t>(ScriptStage::SystemUpdate))
     {
-        error = "Graph stage, node or attribute limit exceeded";
+        error = "TypedGraph stage, node or attribute limit exceeded";
         return false;
     }
     result.stage = source.stage;
@@ -569,7 +569,7 @@ inline bool TranslateGraph(const VFX::Graph& authored, const TypeRegistry& types
         }
         if (depth > 512 || visiting[index->second])
         {
-            error = "Graph contains a dependency cycle or exceeds depth 512";
+            error = "TypedGraph contains a dependency cycle or exceeds depth 512";
             return false;
         }
         const auto& node = source.nodes[index->second];
@@ -647,9 +647,9 @@ inline bool TranslateGraph(const VFX::Graph& authored, const TypeRegistry& types
                 return false;
             }
             if (found == result.declaredParameters.end())
-                result.declaredParameters.push_back({node.name, type, 0, Value{type, node.value}});
+                result.declaredParameters.push_back({node.name, type, 0, TypedValue{type, node.value}});
         }
-        Node value;
+        TypedNode value;
         value.operation = node.operation;
         value.type = FromValueType(resolved);
         value.inputs = std::move(inputs);
@@ -680,7 +680,7 @@ inline bool TranslateGraph(const VFX::Graph& authored, const TypeRegistry& types
     std::vector<uint32_t> remap(result.nodes.size());
     for (uint32_t i = 0; i < order.size(); ++i)
         remap[order[i]] = i;
-    std::vector<Node> ordered;
+    std::vector<TypedNode> ordered;
     ordered.reserve(order.size());
     for (const auto i : order)
     {
@@ -693,4 +693,4 @@ inline bool TranslateGraph(const VFX::Graph& authored, const TypeRegistry& types
     error.clear();
     return true;
 }
-} // namespace NLS::VFX::Typed
+} // namespace NLS::VFX

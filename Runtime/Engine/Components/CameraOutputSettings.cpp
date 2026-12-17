@@ -1,7 +1,7 @@
 #include "CameraComponent.h"
 #include <algorithm>
 #include <cmath>
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
 void CameraComponent::SetTargetDisplay(int value) {targetDisplay=std::clamp(value,0,7);MarkRenderStateChanged();}
 void CameraComponent::SetDepth(float value) {if(std::isfinite(value)){depth=value;MarkRenderStateChanged();}}

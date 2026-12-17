@@ -6,14 +6,13 @@
 #include <vector>
 
 #include <Core/ServiceLocator.h>
-#include <UI/Settings/PanelWindowSettings.h>
 
 #include "Core/EditorActions.h"
 #include "Core/PanelsManager.h"
 #include "Panels/EditorTopBar.h"
 #include "Panels/ScriptedEditorWindow.h"
 
-namespace NLS::Editor::Scripting
+namespace NLS::Editor
 {
 namespace
 {
@@ -40,11 +39,11 @@ std::string TitleFor(std::string_view editorTypeName)
     return simple.empty() ? std::string(editorTypeName) : std::string(simple);
 }
 
-Core::PanelsManager* TryGetPanelsManager()
+PanelsManager* TryGetPanelsManager()
 {
-    if (!NLS::Core::ServiceLocator::Contains<Core::EditorActions>())
+    if (!NLS::Core::ServiceLocator::Contains<EditorActions>())
         return nullptr;
-    return &NLS::Core::ServiceLocator::Get<Core::EditorActions>().GetPanelsManager();
+    return &NLS::Core::ServiceLocator::Get<EditorActions>().GetPanelsManager();
 }
 } // namespace
 
@@ -59,7 +58,7 @@ bool EditorScriptWindowService::HasScriptWindow(std::string_view editorTypeName)
     return m_windows.find(std::string(editorTypeName)) != m_windows.end();
 }
 
-Panels::ScriptedEditorWindow* EditorScriptWindowService::FindScriptWindow(std::string_view editorTypeName) const
+ScriptedEditorWindow* EditorScriptWindowService::FindScriptWindow(std::string_view editorTypeName) const
 {
     const auto iterator = m_windows.find(std::string(editorTypeName));
     return iterator != m_windows.end() ? iterator->second : nullptr;
@@ -83,15 +82,11 @@ void EditorScriptWindowService::OpenWindow(std::string_view editorTypeName)
         return;
 
     const auto title = TitleFor(editorTypeName);
-    UI::PanelWindowSettings settings;
-    settings.closable = true;
-    settings.collapsable = true;
-    settings.dockable = true;
-
-    auto window = std::make_unique<Panels::ScriptedEditorWindow>(title, key, settings);
+    auto window = std::make_unique<ScriptedEditorWindow>(title, key);
     auto* raw = window.get();
     manager->AddPanel(std::string(kPanelIdPrefix) + key, std::move(window));
     m_windows.emplace(key, raw);
+    raw->Focus();
 
     // A scripted Window menu entry already opens this panel, so adding a second
     // toggleable entry would duplicate the menu path.  Only windows without a
@@ -103,7 +98,7 @@ void EditorScriptWindowService::OpenWindow(std::string_view editorTypeName)
         [&](const auto& item) { return item.editorTypeName == key; });
 
     if (!hasScriptedEntry && manager->HasPanel(kWindowMenuOwner))
-        manager->GetPanelAs<Panels::EditorTopBar>(kWindowMenuOwner).RegisterWindowPanel(title, *raw);
+        manager->GetPanelAs<EditorTopBar>(kWindowMenuOwner).RegisterWindowPanel(title, *raw);
 }
 
 void EditorScriptWindowService::CloseWindow(std::string_view editorTypeName)
@@ -131,4 +126,4 @@ void EditorScriptWindowService::CloseAllWindows()
         window->SetOpened(false);
     }
 }
-} // namespace NLS::Editor::Scripting
+} // namespace NLS::Editor

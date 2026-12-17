@@ -3,7 +3,7 @@
 #include <filesystem>
 #include <string>
 
-namespace NLS::Editor::Debug
+namespace NLS::Editor
 {
 struct ProjectDebugManifest;
 

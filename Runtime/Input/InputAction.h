@@ -9,33 +9,42 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#if !defined(NLS_INPUT_NO_REFLECTION)
+#include <Reflection/RuntimeMetaProperties.h>
+#endif
+#if !defined(__REFLECTION_PARSER__) && !defined(NLS_INPUT_NO_REFLECTION)
+#include "InputAction.generated.h"
+#endif
 
 namespace NLS::Input
 {
 using ActionId = Guid;
 using ContextId = Guid;
 using BindingId = Guid;
-enum class ValueType : uint8_t { Button, Axis, Vector2, Vector3 };
-enum class ValueNature : uint8_t { State, Delta, Rate };
-enum class Aggregation : uint8_t { MaximumMagnitude, Sum };
-enum class ControlKind : uint8_t { Button, Axis, PointerPosition, PointerDelta, Wheel, ScanCode, LogicalKey };
-enum class Modifier : uint8_t { None = 0, Shift = 1, Control = 2, Alt = 4, Super = 8, Primary = 16 };
-enum class ModifierMatch : uint8_t { Exact, RequiredSubset };
-enum class Composite : uint8_t { Direct, Axis, Vector2, Vector3 };
-enum class ProcessorKind : uint8_t { Scale, Invert, Deadzone, Normalize, Clamp };
-enum class InteractionKind : uint8_t { Press, Release, Hold, Tap, MultiTap, Repeat };
-enum class Consumption : uint8_t { Never, OnActuated, OnStarted, OnPerformed };
-enum class Reacquire : uint8_t { RequireRelease, ResumeImmediately };
-enum class OverrideState : uint8_t { Default, Override, ExplicitlyUnbound };
+ENUM(ValueType) : uint8_t { Button, Axis, Vector2, Vector3 };
+ENUM(ValueNature) : uint8_t { State, Delta, Rate };
+ENUM(Aggregation) : uint8_t { MaximumMagnitude, Sum };
+ENUM(ControlKind) : uint8_t { Button, Axis, PointerPosition, PointerDelta, Wheel, ScanCode, LogicalKey };
+ENUM(Modifier, Tag("SerializeAsNumber")) : uint8_t { None = 0, Shift = 1, Control = 2, Alt = 4, Super = 8, Primary = 16 };
+ENUM(ModifierMatch) : uint8_t { Exact, RequiredSubset };
+ENUM(Composite) : uint8_t { Direct, Axis, Vector2, Vector3 };
+ENUM(ProcessorKind) : uint8_t { Scale, Invert, Deadzone, Normalize, Clamp };
+ENUM(InteractionKind) : uint8_t { Press, Release, Hold, Tap, MultiTap, Repeat };
+ENUM(Consumption) : uint8_t { Never, OnActuated, OnStarted, OnPerformed };
+ENUM(Reacquire) : uint8_t { RequireRelease, ResumeImmediately };
+ENUM(OverrideState) : uint8_t { Default, Override, ExplicitlyUnbound };
 enum class ActionPhase : uint8_t { Started, Pressed, Released, Performed, Canceled, ValueChanged };
 enum class CancelReason : uint8_t { None, FocusLost, DeviceLost, ContextDisabled, RoutingChanged, Rebinding, DefinitionChanged, Pause, Stop };
 enum class UpdateMode : uint8_t { Dynamic, Fixed };
 
 constexpr Modifier operator|(Modifier a, Modifier b) { return static_cast<Modifier>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b)); }
 
-struct NLS_INPUT_API InputValue
+STRUCT(NLS_INPUT_API InputValue)
 {
-    Maths::Vector3 vector;
+#if !defined(NLS_INPUT_NO_REFLECTION)
+    GENERATED_BODY()
+#endif
+    PROPERTY() Maths::Vector3 vector;
     InputValue(float x = 0, float y = 0, float z = 0) : vector(x, y, z) {}
     bool AsButton(float threshold = 0.5f) const;
     float AsAxis() const { return vector.x; }
@@ -44,102 +53,137 @@ struct NLS_INPUT_API InputValue
     friend bool operator==(const InputValue& a, const InputValue& b) { return a.vector == b.vector; }
 };
 
-struct ControlPath
+STRUCT(ControlPath)
 {
-    DeviceKind device = DeviceKind::Keyboard;
-    ControlKind kind = ControlKind::Button;
-    uint16_t control = 0;
+#if !defined(NLS_INPUT_NO_REFLECTION)
+    GENERATED_BODY()
+#endif
+    PROPERTY() DeviceKind device = DeviceKind::Keyboard;
+    PROPERTY() ControlKind kind = ControlKind::Button;
+    PROPERTY() uint16_t control = 0;
     // Optional exact device, scancode, or Unicode logical identity.
     DeviceId deviceId;
-    uint32_t code = 0;
+    PROPERTY() uint32_t code = 0;
     friend bool operator==(const ControlPath&, const ControlPath&) = default;
 };
-struct ControlPart
+STRUCT(ControlPart)
 {
-    ControlPath path;
+#if !defined(NLS_INPUT_NO_REFLECTION)
+    GENERATED_BODY()
+#endif
+    PROPERTY() ControlPath path;
     // Composite contributions: W=(0,1), S=(0,-1), A=(-1,0), D=(1,0).
-    InputValue contribution{1};
+    PROPERTY() InputValue contribution{1};
 };
-struct Processor
+STRUCT(Processor)
 {
-    ProcessorKind kind = ProcessorKind::Scale;
-    Maths::Vector3 scale{1, 1, 1};
-    float minimum = 0.125f;
-    float maximum = 1.0f;
+#if !defined(NLS_INPUT_NO_REFLECTION)
+    GENERATED_BODY()
+#endif
+    PROPERTY() ProcessorKind kind = ProcessorKind::Scale;
+    PROPERTY() Maths::Vector3 scale{1, 1, 1};
+    PROPERTY() float minimum = 0.125f;
+    PROPERTY() float maximum = 1.0f;
 };
-struct Interaction
+STRUCT(Interaction)
 {
-    InteractionKind kind = InteractionKind::Press;
-    double duration = 0.5;
-    double interval = 0.2;
-    uint32_t count = 2;
+#if !defined(NLS_INPUT_NO_REFLECTION)
+    GENERATED_BODY()
+#endif
+    PROPERTY() InteractionKind kind = InteractionKind::Press;
+    PROPERTY() double duration = 0.5;
+    PROPERTY() double interval = 0.2;
+    PROPERTY() uint32_t count = 2;
 };
-struct Chord
+STRUCT(Chord)
 {
-    std::vector<ControlPath> controls;
-    Modifier modifiers = Modifier::None;
-    Modifier forbiddenModifiers = Modifier::None;
-    ModifierMatch modifierMatch = ModifierMatch::RequiredSubset;
-    bool matchModifiers = false;
+#if !defined(NLS_INPUT_NO_REFLECTION)
+    GENERATED_BODY()
+#endif
+    PROPERTY() std::vector<ControlPath> controls;
+    PROPERTY() Modifier modifiers = Modifier::None;
+    PROPERTY() Modifier forbiddenModifiers = Modifier::None;
+    PROPERTY(FormerlySerializedAs("match")) ModifierMatch modifierMatch = ModifierMatch::RequiredSubset;
+    PROPERTY() bool matchModifiers = false;
 };
-struct ActionDefinition
+STRUCT(ActionDefinition)
 {
-    ActionId id;
-    std::string name;
-    ValueType type = ValueType::Button;
-    ValueNature nature = ValueNature::State;
-    Aggregation aggregation = Aggregation::MaximumMagnitude;
-    float pressThreshold = 0.5f;
-    float releaseThreshold = 0.4f;
-    std::vector<Processor> processors;
-    Chord chord;
-    Interaction interaction;
+#if !defined(NLS_INPUT_NO_REFLECTION)
+    GENERATED_BODY()
+#endif
+    PROPERTY() ActionId id;
+    PROPERTY() std::string name;
+    PROPERTY() ValueType type = ValueType::Button;
+    PROPERTY() ValueNature nature = ValueNature::State;
+    PROPERTY() Aggregation aggregation = Aggregation::MaximumMagnitude;
+    PROPERTY() float pressThreshold = 0.5f;
+    PROPERTY() float releaseThreshold = 0.4f;
+    PROPERTY() std::vector<Processor> processors;
+    PROPERTY() Chord chord;
+    PROPERTY() Interaction interaction;
 };
-struct BindingDefinition
+STRUCT(BindingDefinition)
 {
-    BindingId id;
-    ActionId action;
-    Composite composite = Composite::Direct;
-    ValueNature nature = ValueNature::State;
-    std::vector<ControlPart> parts;
-    std::vector<Processor> processors;
-    Chord chord;
-    bool hasInteraction = false;
-    Interaction interaction;
+#if !defined(NLS_INPUT_NO_REFLECTION)
+    GENERATED_BODY()
+#endif
+    PROPERTY() BindingId id;
+    PROPERTY() ActionId action;
+    PROPERTY() Composite composite = Composite::Direct;
+    PROPERTY() ValueNature nature = ValueNature::State;
+    PROPERTY() std::vector<ControlPart> parts;
+    PROPERTY() std::vector<Processor> processors;
+    PROPERTY() Chord chord;
+    PROPERTY() bool hasInteraction = false;
+    PROPERTY() Interaction interaction;
 };
-struct ContextDefinition
+STRUCT(ContextDefinition)
 {
-    ContextId id;
-    std::string name;
-    int priority = 0;
-    Consumption consumption = Consumption::OnActuated;
-    Reacquire reacquire = Reacquire::RequireRelease;
-    std::vector<BindingDefinition> bindings;
+#if !defined(NLS_INPUT_NO_REFLECTION)
+    GENERATED_BODY()
+#endif
+    PROPERTY() ContextId id;
+    PROPERTY() std::string name;
+    PROPERTY() int priority = 0;
+    PROPERTY() Consumption consumption = Consumption::OnActuated;
+    PROPERTY() Reacquire reacquire = Reacquire::RequireRelease;
+    PROPERTY() std::vector<BindingDefinition> bindings;
 };
-struct InputDefinition
+STRUCT(InputDefinition)
 {
-    uint32_t version = 1;
-    Guid id;
-    ContextId defaultContext;
-    std::vector<ActionDefinition> actions;
-    std::vector<ContextDefinition> contexts;
+#if !defined(NLS_INPUT_NO_REFLECTION)
+    GENERATED_BODY()
+#endif
+    PROPERTY() uint32_t version = 1;
+    PROPERTY() Guid id;
+    PROPERTY() ContextId defaultContext;
+    PROPERTY() std::vector<ActionDefinition> actions;
+    PROPERTY() std::vector<ContextDefinition> contexts;
 };
-struct BindingOverride
+STRUCT(BindingOverride)
 {
-    BindingId binding;
-    OverrideState state = OverrideState::Default;
-    std::vector<ControlPart> parts;
+#if !defined(NLS_INPUT_NO_REFLECTION)
+    GENERATED_BODY()
+#endif
+    PROPERTY() BindingId binding;
+    PROPERTY() OverrideState state = OverrideState::Default;
+    PROPERTY() std::vector<ControlPart> parts;
     std::optional<Chord> chord;
 };
-struct InputProfile
+STRUCT(InputProfile)
 {
-    uint32_t version = 1;
-    std::vector<BindingOverride> overrides;
-    float pointerSensitivity = 1.0f;
-    float gamepadSensitivity = 1.0f;
+#if !defined(NLS_INPUT_NO_REFLECTION)
+    GENERATED_BODY()
+#endif
+    PROPERTY() uint32_t version = 1;
+    PROPERTY() std::vector<BindingOverride> overrides;
+    PROPERTY() float pointerSensitivity = 1.0f;
+    PROPERTY() float gamepadSensitivity = 1.0f;
     // Retained for user resolution; never evaluated until explicitly applied.
-    std::vector<BindingOverride> unresolved;
+    PROPERTY() std::vector<BindingOverride> unresolved;
 };
+
+NLS_INPUT_API bool ValidateInputProfile(const InputProfile& profile, std::vector<std::string>& diagnostics);
 
 struct ActionHandle
 {

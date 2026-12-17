@@ -13,7 +13,7 @@
 #include <string_view>
 #include <utility>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 meta::Type GetImporterSettingType(const std::string& name)
 {
@@ -130,14 +130,14 @@ bool HasPrefix(const std::string& value, const std::string_view prefix)
 }
 
 void AddRemapMalformedDiagnostic(
-    NLS::Core::Assets::AssetDiagnostics* diagnostics,
+    NLS::Core::AssetDiagnostics* diagnostics,
     const std::string& settingKey)
 {
     if (diagnostics == nullptr)
         return;
 
     diagnostics->push_back({
-        NLS::Core::Assets::AssetDiagnosticSeverity::Warning,
+        NLS::Core::AssetDiagnosticSeverity::Warning,
         "model-texture-remap-malformed",
         {},
         {},
@@ -238,7 +238,7 @@ std::string StringFromImporterSettings(
 }
 
 ModelTextureResolutionSettings LoadModelTextureResolutionSettings(
-    const NLS::Core::Assets::AssetMeta& meta)
+    const NLS::Core::AssetMeta& meta)
 {
     ModelTextureResolutionSettings result;
 
@@ -271,7 +271,7 @@ ModelTextureResolutionSettings LoadModelTextureResolutionSettings(
 }
 
 void StoreModelTextureResolutionSettings(
-    NLS::Core::Assets::AssetMeta& meta,
+    NLS::Core::AssetMeta& meta,
     const ModelTextureResolutionSettings& settings)
 {
     meta.settings[kModelTextureSettingsVersionKey] = std::to_string(kCurrentModelTextureSettingsVersion);
@@ -290,8 +290,8 @@ std::string MakeModelTextureRemapSettingKey(const std::string& stableSourceKey)
 }
 
 std::vector<ModelTextureExplicitRemapSetting> LoadModelTextureRemapSettings(
-    const NLS::Core::Assets::AssetMeta& meta,
-    NLS::Core::Assets::AssetDiagnostics* diagnostics)
+    const NLS::Core::AssetMeta& meta,
+    NLS::Core::AssetDiagnostics* diagnostics)
 {
     std::vector<ModelTextureExplicitRemapSetting> remaps;
 
@@ -340,7 +340,7 @@ std::vector<ModelTextureExplicitRemapSetting> LoadModelTextureRemapSettings(
 
         ModelTextureExplicitRemapSetting remap;
         remap.sourceStableKey = *sourceKey;
-        remap.targetAssetId = NLS::Core::Assets::AssetId(*guid);
+        remap.targetAssetId = NLS::Core::AssetId(*guid);
         remap.targetSubAssetKey = *subAssetKey;
         remap.targetEditorPath = editorPath.value_or(std::string {});
         remaps.push_back(std::move(remap));
@@ -350,7 +350,7 @@ std::vector<ModelTextureExplicitRemapSetting> LoadModelTextureRemapSettings(
 }
 
 void StoreModelTextureRemapSetting(
-    NLS::Core::Assets::AssetMeta& meta,
+    NLS::Core::AssetMeta& meta,
     const ModelTextureExplicitRemapSetting& remap)
 {
     if (remap.sourceStableKey.empty() || !remap.targetAssetId.IsValid())
@@ -365,13 +365,13 @@ void StoreModelTextureRemapSetting(
 }
 
 void ClearModelTextureRemapSetting(
-    NLS::Core::Assets::AssetMeta& meta,
+    NLS::Core::AssetMeta& meta,
     const std::string& stableSourceKey)
 {
     meta.settings.erase(MakeModelTextureRemapSettingKey(stableSourceKey));
 }
 
-std::string ComputeModelTextureSettingsFingerprint(const NLS::Core::Assets::AssetMeta& meta)
+std::string ComputeModelTextureSettingsFingerprint(const NLS::Core::AssetMeta& meta)
 {
     const auto settings = LoadModelTextureResolutionSettings(meta);
     std::vector<std::string> parts {
@@ -444,16 +444,21 @@ ModelImporterSettings ModelImporterSettingsFromSerialized(
     result.lodGroup = StringFromImporterSettings(settings, "LOD_GROUP", result.lodGroup);
     result.importMeshLODs = BoolFromImporterSettings(settings, "IMPORT_MESH_LODS", result.importMeshLODs);
     result.minLOD = UIntFromImporterSettings(settings, "MIN_LOD", result.minLOD);
+    result.maxLOD = UIntFromImporterSettings(settings, "MAX_LOD", result.maxLOD);
     result.autoComputeLODScreenSize = BoolFromImporterSettings(
         settings,
         "AUTO_COMPUTE_LOD_SCREEN_SIZE",
         result.autoComputeLODScreenSize);
+    result.generateHlodProxies = BoolFromImporterSettings(
+        settings,
+        "GENERATE_HLOD_PROXIES",
+        result.generateHlodProxies);
     return result;
 }
 
-NLS::Render::Assets::SceneImportSettings ToSceneImportSettings(const ModelImporterSettings& settings)
+NLS::Render::SceneImportSettings ToSceneImportSettings(const ModelImporterSettings& settings)
 {
-    NLS::Render::Assets::SceneImportSettings result;
+    NLS::Render::SceneImportSettings result;
     result.globalScale = settings.globalScale;
     result.axisConversion = settings.axisConversion;
     result.unitConversion = settings.unitConversion;
@@ -475,11 +480,13 @@ NLS::Render::Assets::SceneImportSettings ToSceneImportSettings(const ModelImport
     result.lodGroup = settings.lodGroup;
     result.importMeshLODs = settings.importMeshLODs;
     result.minLOD = settings.minLOD;
+    result.maxLOD = settings.maxLOD;
     result.autoComputeLODScreenSize = settings.autoComputeLODScreenSize;
+    result.generateHlodProxies = settings.generateHlodProxies;
     return result;
 }
 
-NLS::Render::Assets::SceneImportSettings ToSceneImportSettings(
+NLS::Render::SceneImportSettings ToSceneImportSettings(
     const std::map<std::string, std::string>& settings)
 {
     return ToSceneImportSettings(ModelImporterSettingsFromSerialized(settings));

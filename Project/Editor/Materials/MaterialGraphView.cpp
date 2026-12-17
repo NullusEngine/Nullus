@@ -1,559 +1,309 @@
 #include "MaterialGraphView.h"
-#include "Inspector/ReflectedEditHost.h"
-#include "Math/ExternalReflection.h"
-#include <algorithm>
-#include <set>
-#include <imgui.h>
-#include <imgui_stdlib.h>
-#include <UI/ImGuiExtensions/ImGuiNodeEditor/imgui_node_editor.h>
 
-namespace NLS::Editor::Materials
+#include "MaterialCompiler/MaterialGraph.h"
+#include "Properties/SourcePropertyDocument.h"
+#include "UI/RetainedEditorForm.h"
+#include <Math/Vector4.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <array>
+#include <map>
+#include <set>
+#include <string_view>
+
+namespace NLS::Editor
 {
 namespace
 {
-namespace ed = ax::NodeEditor;
 using namespace MaterialCompiler;
-using Type = MaterialGraphType;
-struct Pin
+
+constexpr std::array operations{"Constant", "Parameter", "StaticSwitch", "UV", "WorldPosition", "WorldNormal",
+    "ViewDirection", "Time", "Add", "Subtract", "Multiply", "Divide", "Lerp", "Clamp", "Power", "OneMinus",
+    "Saturate", "Sine", "Cosine", "Frac", "Abs", "Normalize", "Length", "Dot", "Cross", "Fresnel", "Noise",
+    "NormalMap", "Sampler", "SampleTexture", "Swizzle", "Append", "DDX", "DDY", "Function", "FunctionInput",
+    "CustomHLSL", "ParticleColor", "ParticleBaseColor", "ParticleAge", "ParticleNormalizedAge", "ParticleVelocity",
+    "DynamicParameter"};
+
+std::set<std::string> Inputs(const MaterialGraphNode& node)
 {
-    uint64_t node = 0;
-    std::string name;
-    uint32_t output = 0;
-    bool source = false;
-};
-std::vector<std::string> Inputs(const MaterialGraphNode& node)
-{
-    const auto& op = node.operation;
-    if (op == "CustomHLSL")
-    {
-        std::vector<std::string> result;
-        for (const auto& p : node.customInputs)
-            result.push_back(p.name);
-        return result;
-    }
-    if (op == "Function")
-    {
-        std::vector<std::string> result;
-        for (const auto& [name, link] : node.inputs)
-            result.push_back(name);
-        return result;
-    }
-    if (op == "StaticSwitch")
-        return {"True", "False"};
-    if (op == "SampleTexture")
-        return {"Texture", "Sampler", "UV", "LOD"};
-    if (op == "Add" || op == "Subtract" || op == "Multiply" || op == "Divide" || op == "Dot" || op == "Cross" || op == "Append")
-        return {"A", "B"};
-    if (op == "Lerp")
-        return {"A", "B", "T"};
-    if (op == "Clamp")
-        return {"Value", "Min", "Max"};
-    if (op == "Power")
-        return {"Base", "Exponent"};
-    if (op == "Fresnel")
-        return {"Exponent"};
-    if (op == "Noise")
-        return {"Position"};
-    if (op == "NormalMap")
-        return {"Sample"};
-    if (op == "Swizzle" || op == "OneMinus" || op == "Saturate" || op == "Sine" || op == "Cosine" || op == "Frac" || op == "Abs" || op == "Normalize" || op == "Length" || op == "DDX" || op == "DDY")
-        return {"Value"};
-    return {};
+    static const std::map<std::string_view, std::initializer_list<std::string_view>, std::less<>> pins{
+        {"StaticSwitch", {"True", "False"}}, {"SampleTexture", {"Texture", "Sampler", "UV", "LOD"}},
+        {"Add", {"A", "B"}}, {"Subtract", {"A", "B"}}, {"Multiply", {"A", "B"}}, {"Divide", {"A", "B"}},
+        {"Dot", {"A", "B"}}, {"Cross", {"A", "B"}}, {"Append", {"A", "B"}}, {"Lerp", {"A", "B", "T"}},
+        {"Clamp", {"Value", "Min", "Max"}}, {"Power", {"Base", "Exponent"}}, {"Fresnel", {"Exponent"}},
+        {"Noise", {"Position"}}, {"NormalMap", {"Sample"}}, {"Swizzle", {"Value"}}, {"OneMinus", {"Value"}},
+        {"Saturate", {"Value"}}, {"Sine", {"Value"}}, {"Cosine", {"Value"}}, {"Frac", {"Value"}},
+        {"Abs", {"Value"}}, {"Normalize", {"Value"}}, {"Length", {"Value"}}, {"DDX", {"Value"}}, {"DDY", {"Value"}}};
+    std::set<std::string> result;
+    if (const auto found = pins.find(node.operation); found != pins.end())
+        for (auto name : found->second) result.emplace(name);
+    for (const auto& port : node.customInputs) result.insert(port.name);
+    for (const auto& [name, link] : node.inputs) result.insert(name);
+    return result;
 }
+
 bool WouldCycle(const MaterialGraphAsset& graph, uint64_t source, uint64_t destination)
 {
-    std::set<uint64_t> seen;
-    const auto visit = [&](auto&& self, uint64_t id) -> bool
+    std::set<uint64_t> visited;
+    std::vector<uint64_t> pending{source};
+    while (!pending.empty())
     {
-        if (id == destination)
-            return true;
-        if (!seen.insert(id).second)
-            return false;
-        const auto* node = FindMaterialGraphNode(graph, id);
-        if (!node)
-            return false;
-        for (const auto& [pin, link] : node->inputs)
-            if (link.node && self(self, link.node))
-                return true;
-        return false;
-    };
-    return visit(visit, source);
-}
-template<class T>
-bool DrawGraphField(Properties::PropertyPanel& editor, Inspector::ReflectedPropertyEdit& aggregate,
-                    const char* label, T& value, const Inspector::ReflectedPropertyOptions& options = {})
-{
-    const auto edit = editor.Draw(std::to_string(ImGui::GetID(label)), label, value, options);
-    aggregate.changed |= edit.changed;
-    aggregate.completed |= edit.completed;
-    aggregate.canceled |= edit.canceled;
-    aggregate.paths.insert(aggregate.paths.end(), edit.paths.begin(), edit.paths.end());
-    return edit.changed;
-}
-bool TypeControl(Properties::PropertyPanel& editor, Inspector::ReflectedPropertyEdit& aggregate, const char* label, Type& type, bool resources = true)
-{
-    const char* names[] = {"Float", "Float2", "Float3", "Float4", "Int", "Static Bool", "Texture2D", "TextureCube", "Sampler"};
-    int32_t value = static_cast<int32_t>(type);
-    Inspector::ReflectedPropertyOptions options;
-    for (int32_t index = 0; index < (resources ? 9 : 6); ++index)
-    {
-        Inspector::InspectorPropertyChoice choice{std::to_string(index), names[index]};
-        choice.typedValue = index;
-        options.choices.push_back(std::move(choice));
+        const auto id = pending.back();
+        pending.pop_back();
+        if (id == destination) return true;
+        if (!visited.insert(id).second) continue;
+        if (const auto* node = FindMaterialGraphNode(graph, id))
+            for (const auto& [name, link] : node->inputs)
+                if (link.node) pending.push_back(link.node);
     }
-    if (!DrawGraphField(editor, aggregate, label, value, options))
-        return false;
-    type = static_cast<Type>(value);
-    return true;
-}
-class GraphPropertyEditHost final : public Inspector::IReflectedEditHost
-{
-public:
-    GraphPropertyEditHost(SourceTools::MaterialSourceDocument& document, const MaterialGraphAsset& graph)
-        : m_document(document), m_graph(graph) {}
-    bool BeginPropertyEdit(std::string_view label) override { return m_document.BeginEdit(std::string(label)); }
-    bool PreviewPropertyEdit() override { return m_document.PreviewEdit(SerializeMaterialGraph(m_graph)); }
-    bool CommitPropertyEdit() override { return m_document.EndEdit(); }
-    bool CancelPropertyEdit() override { return m_document.EndEdit(false); }
-    bool IsPropertyEditOpen() const override { return m_document.IsEditing(); }
-
-private:
-    SourceTools::MaterialSourceDocument& m_document;
-    const MaterialGraphAsset& m_graph;
-};
-void Ports(Properties::PropertyPanel& editor, Inspector::ReflectedPropertyEdit& aggregate, const char* label, std::vector<MaterialGraphPort>& ports, bool& changed)
-{
-    if (!ImGui::TreeNode(label))
-        return;
-    for (size_t i = 0; i < ports.size(); ++i)
-    {
-        ImGui::PushID(static_cast<int>(i));
-        changed |= DrawGraphField(editor, aggregate, "Name", ports[i].name);
-        changed |= TypeControl(editor, aggregate, "Type", ports[i].type);
-        if (ImGui::SmallButton("Remove"))
-        {
-            ports.erase(ports.begin() + i);
-            changed = true;
-            ImGui::PopID();
-            break;
-        }
-        ImGui::PopID();
-    }
-    if (ImGui::SmallButton("Add port"))
-    {
-        uint64_t id = 1;
-        for (const auto& port : ports)
-            id = std::max(id, port.id + 1);
-        ports.push_back({id, "Port" + std::to_string(id), Type::Float});
-        changed = true;
-    }
-    ImGui::TreePop();
-}
-} // namespace
-
-MaterialGraphView::MaterialGraphView()
-{
-    ed::Config config;
-    config.SettingsFile = nullptr;
-    m_context = ed::CreateEditor(&config);
-}
-MaterialGraphView::~MaterialGraphView()
-{
-    if (m_context)
-        ed::DestroyEditor(m_context);
+    return false;
 }
 
-void MaterialGraphView::DrawSettings(MaterialGraphAsset& graph, bool& changed)
+PropertyNode TypeField(std::string id, std::string title)
 {
-    if (ImGui::CollapsingHeader("Graph settings"))
-    {
-        changed |= DrawGraphField(m_properties, m_propertyEdit, "Name", graph.name);
-        int domain = static_cast<int>(graph.domain), shading = static_cast<int>(graph.shading), blend = static_cast<int>(graph.blend);
-        const auto choice = [&](const char* label, int& value, std::initializer_list<const char*> names)
-        {Inspector::ReflectedPropertyOptions options;int32_t index=0;for(const auto* name:names){Inspector::InspectorPropertyChoice item{std::to_string(index),name};item.typedValue=index++;options.choices.push_back(std::move(item));}return DrawGraphField(m_properties,m_propertyEdit,label,value,options); };
-        if (choice("Domain", domain, {"Surface", "Particle Sprite"}))
-        {
-            graph.domain = static_cast<MaterialGraphDomain>(domain);
-            if (graph.domain == MaterialGraphDomain::ParticleSprite)
-                graph.shading = MaterialGraphShading::Unlit;
-            changed = true;
-        }
-        if (choice("Shading", shading, {"PBR", "Unlit"}))
-        {
-            graph.shading = static_cast<MaterialGraphShading>(shading);
-            changed = true;
-        }
-        if (choice("Blend", blend, {"Opaque", "Masked", "Alpha", "Premultiplied", "Additive"}))
-        {
-            graph.blend = static_cast<MaterialGraphBlend>(blend);
-            changed = true;
-        }
-        changed |= DrawGraphField(m_properties, m_propertyEdit, "Double sided", graph.doubleSided);
-        Inspector::ReflectedPropertyOptions displacement;
-        displacement.metadata.emplace();
-        displacement.metadata->min = 0;
-        displacement.metadata->max = 100000;
-        changed |= DrawGraphField(m_properties, m_propertyEdit, "Maximum world displacement", graph.maximumWorldDisplacement, displacement);
-        if (graph.function)
-        {
-            Ports(m_properties, m_propertyEdit, "Function inputs", graph.functionInputs, changed);
-            Ports(m_properties, m_propertyEdit, "Function outputs", graph.functionOutputs, changed);
-        }
-    }
-    if (ImGui::CollapsingHeader("Parameters", ImGuiTreeNodeFlags_DefaultOpen))
-    {
-        for (size_t i = 0; i < graph.parameters.size(); ++i)
-        {
-            auto& p = graph.parameters[i];
-            ImGui::PushID(static_cast<int>(i));
-            if (ImGui::TreeNode(p.name.c_str()))
-            {
-                changed |= DrawGraphField(m_properties, m_propertyEdit, "Label", p.name);
-                changed |= DrawGraphField(m_properties, m_propertyEdit, "Group", p.group);
-                auto type = p.type;
-                if (TypeControl(m_properties, m_propertyEdit, "Value type", type) && type != Type::Sampler)
-                {
-                    p.type = type;
-                    p.isStatic = type == Type::Bool;
-                    if (type == Type::Bool)
-                        p.value = false;
-                    else if (type == Type::Int)
-                        p.value = int32_t{};
-                    else if (type == Type::Texture2D || type == Type::TextureCube)
-                        p.value = std::string{};
-                    else if (type == Type::Float)
-                        p.value = 0.f;
-                    else
-                        p.value = std::array<float, 4>{};
-                    changed = true;
-                }
-                std::visit([&](auto& v)
-                           {
-                    using T=std::decay_t<decltype(v)>;
-                    if constexpr(std::is_same_v<T,std::array<float,4>>)
-                    {
-                        changed|=DrawGraphField(m_properties,m_propertyEdit,"Color",p.color);
-                        if(p.color){Maths::Color color(v[0],v[1],v[2],v[3]);changed|=DrawGraphField(m_properties,m_propertyEdit,"Default",color);v={color.r,color.g,color.b,color.a};}
-                        else{Maths::Vector4 vector(v[0],v[1],v[2],v[3]);changed|=DrawGraphField(m_properties,m_propertyEdit,"Default",vector);v={vector.x,vector.y,vector.z,vector.w};}
-                    }
-                    else if constexpr(std::is_same_v<T,std::array<float,16>>)
-                    {
-                        for(size_t row=0;row<4;++row){Maths::Vector4 vector(v[row*4],v[row*4+1],v[row*4+2],v[row*4+3]);ImGui::PushID(static_cast<int>(row));changed|=DrawGraphField(m_properties,m_propertyEdit,"Default",vector);ImGui::PopID();v[row*4]=vector.x;v[row*4+1]=vector.y;v[row*4+2]=vector.z;v[row*4+3]=vector.w;}
-                    }
-                    else changed|=DrawGraphField(m_properties,m_propertyEdit,"Default",v); },
-                           p.value);
-                bool range = p.range.has_value();
-                if (DrawGraphField(m_properties, m_propertyEdit, "Range", range))
-                {
-                    p.range = range ? std::optional{std::array<float, 2>{0, 1}} : std::nullopt;
-                    changed = true;
-                }
-                if (p.range)
-                {
-                    Maths::Vector2 bounds((*p.range)[0], (*p.range)[1]);
-                    changed |= DrawGraphField(m_properties, m_propertyEdit, "Min / Max", bounds);
-                    *p.range = {bounds.x, bounds.y};
-                }
-                if (ImGui::Button("Create parameter node"))
-                {
-                    const auto id = AddMaterialGraphNode(graph, p.isStatic ? "StaticSwitch" : "Parameter", p.isStatic ? Type::Float : p.type);
-                    graph.nodes.back().parameter = p.id;
-                    m_selected = id;
-                    changed = true;
-                }
-                if (ImGui::Button("Remove parameter"))
-                {
-                    graph.parameters.erase(graph.parameters.begin() + i);
-                    changed = true;
-                    ImGui::TreePop();
-                    ImGui::PopID();
-                    break;
-                }
-                ImGui::TreePop();
-            }
-            ImGui::PopID();
-        }
-        if (ImGui::Button("Add parameter"))
-        {
-            const auto name = "Parameter " + std::to_string(graph.parameters.size() + 1);
-            uint64_t id = Render::Resources::MakeMaterialParameterId(graph.id, name);
-            while (std::any_of(graph.parameters.begin(), graph.parameters.end(), [&](const auto& p)
-                               { return p.id == id; }))
-                ++id;
-            graph.parameters.push_back({id, name});
-            changed = true;
-        }
-    }
+    return FormChoice(std::move(id), std::move(title),
+        {"Float", "Float2", "Float3", "Float4", "Int", "Bool", "Texture2D", "TextureCube", "Sampler"});
 }
 
-void MaterialGraphView::DrawNodeProperties(MaterialGraphAsset& graph, bool& changed)
+std::string NodeLabel(const MaterialGraphNode& node)
 {
-    auto* node = FindMaterialGraphNode(graph, m_selected);
-    if (!node)
-        return;
-    ImGui::PushID(std::to_string(node->id).c_str());
-    ImGui::SeparatorText(node->operation.c_str());
-    changed |= DrawGraphField(m_properties, m_propertyEdit, "Node label / swizzle", node->name);
-    changed |= TypeControl(m_properties, m_propertyEdit, "Output type", node->type);
-    if (node->operation == "Constant" || node->operation == "DynamicParameter")
-    {
-        Maths::Vector4 value(node->value[0], node->value[1], node->value[2], node->value[3]);
-        changed |= DrawGraphField(m_properties, m_propertyEdit, "Value", value);
-        node->value = {value.x, value.y, value.z, value.w};
-    }
-    if (node->operation == "Parameter" || node->operation == "StaticSwitch")
-        for (const auto& p : graph.parameters)
-            if (ImGui::Selectable(p.name.c_str(), p.id == node->parameter))
-            {
-                node->parameter = p.id;
-                changed = true;
-            }
-    if (node->operation == "FunctionInput")
-        for (const auto& p : graph.functionInputs)
-            if (ImGui::Selectable(p.name.c_str(), p.id == node->parameter))
-            {
-                node->parameter = p.id;
-                node->type = p.type;
-                changed = true;
-            }
-    if (node->operation == "CustomHLSL")
-    {
-        Ports(m_properties, m_propertyEdit, "Inputs", node->customInputs, changed);
-        Ports(m_properties, m_propertyEdit, "Outputs", node->customOutputs, changed);
-        Inspector::ReflectedPropertyOptions codeOptions;codeOptions.metadata.emplace();codeOptions.metadata->multiline=true;codeOptions.metadata->codeLanguage="hlsl";
-        changed |= DrawGraphField(m_properties,m_propertyEdit,"HLSL",node->code,codeOptions);
-        for (size_t i = 0; i < node->includes.size(); ++i)
-        {
-            ImGui::PushID(static_cast<int>(i));
-            changed |= DrawGraphField(m_properties, m_propertyEdit, "Include", node->includes[i]);
-            ImGui::PopID();
-        }
-        if (ImGui::Button("Add include"))
-        {
-            node->includes.emplace_back();
-            changed = true;
-        }
-    }
-    if (node->operation == "Function")
-    {
-        changed |= DrawGraphField(m_properties, m_propertyEdit, "Function asset", node->function.path);
-        Ports(m_properties, m_propertyEdit, "Call inputs", node->customInputs, changed);
-        Ports(m_properties, m_propertyEdit, "Call outputs", node->customOutputs, changed);
-        for (const auto& port : node->customInputs)
-            node->inputs.try_emplace(port.name, MaterialGraphLink{});
-    }
-    Inspector::ReflectedPropertyOptions commentOptions;commentOptions.metadata.emplace();commentOptions.metadata->multiline=true;
-    changed |= DrawGraphField(m_properties,m_propertyEdit,"Comment",graph.comments[node->id],commentOptions);
-    ImGui::PopID();
+    return node.name.empty() ? node.operation + " #" + std::to_string(node.id) : node.name;
+}
 }
 
-void MaterialGraphView::Draw(SourceTools::MaterialSourceDocument& document)
+std::unique_ptr<UI::UIElement> MaterialGraphView::Build(const std::shared_ptr<SourcePropertyDocument>& document,
+    float width, float height)
 {
+    RetainedEditorForm form("graph", width, height);
     MaterialGraphAsset graph;
-    if (m_workingGraph && m_sourceRevision == document.Revision())
-        graph = *m_workingGraph;
-    else if (!DeserializeMaterialGraph(document.Asset(), graph, m_error))
+    if (!DeserializeMaterialGraph(document->Asset(), graph, m_error))
     {
-        ImGui::TextWrapped("%s", m_error.c_str());
-        return;
+        form.Label("parse-error", m_error);
+        return form.Finish();
     }
-    m_properties.SetLifetime(document.Lifetime());
-    m_propertyEdit = {};
-    ImGui::PushID(graph.id.c_str());
-    bool changed = false;
-    const float sidebar = std::min(320.f, ImGui::GetContentRegionAvail().x * 0.4f);
-    ImGui::BeginChild("Graph properties", {sidebar, 0}, true);
-    DrawSettings(graph, changed);
-    DrawNodeProperties(graph, changed);
-    if (!m_error.empty())
-        ImGui::TextWrapped("%s", m_error.c_str());
-    ImGui::EndChild();
-    ImGui::SameLine();
-    ImGui::BeginChild("Graph canvas", {0, 0});
-    ed::SetCurrentEditor(m_context);
-    if (m_revision != document.Revision())
-    {
-        for (const auto& node : graph.nodes)
-            ed::SetNodePosition(ed::NodeId(node.id + 2), {node.position[0], node.position[1]});
-        if (!m_revision)
-            ed::SetNodePosition(ed::NodeId(1), {650, 150});
-        m_revision = document.Revision();
-    }
-    std::map<uintptr_t, Pin> pins;
-    std::map<std::pair<uint64_t, uint32_t>, ed::PinId> outputs;
-    struct Edge
-    {
-        uint64_t node;
-        std::string pin;
+    if (!m_error.empty()) form.Label("graph-error", m_error);
+    const auto edit = [this, document](std::string label, auto operation) -> PropertyValueCommit {
+        return [this, document, label = std::move(label), operation](meta::Variant value, uint64_t) {
+            MaterialGraphAsset current;
+            if (!DeserializeMaterialGraph(document->Asset(), current, m_error) || !operation(current, value)) return;
+            if (!document->Apply(SerializeMaterialGraph(current), label)) m_error = document->Error();
+            else m_error.clear();
+        };
     };
-    std::map<uintptr_t, Edge> edges;
-    std::map<std::pair<uint64_t, std::string>, ed::PinId> inputs;
-    uintptr_t serial = 1;
-    const auto addPin = [&](Pin pin)
-    {const ed::PinId id(serial++);pins[id.Get()]=pin;ed::BeginPin(id,pin.source?ed::PinKind::Output:ed::PinKind::Input);
-        ImGui::TextUnformatted(pin.name.c_str());ed::EndPin();return id; };
-    ed::Begin("MaterialGraph", ImGui::GetContentRegionAvail());
+    const auto graphText = [&](const char* id, const char* label, const std::string& value, std::string MaterialGraphAsset::* member) {
+        form.Field(FormProperty(id, label, InspectorPropertyKind::String), meta::Variant(value), edit(label,
+            [member](auto& current, const meta::Variant& next) { current.*member = next.GetValue<std::string>(); return true; }));
+    };
+    graphText("graph-name", "Graph name", graph.name, &MaterialGraphAsset::name);
+    if (!graph.function)
+    {
+        form.Field(FormChoice("domain", "Domain", {"Surface", "Particle Sprite"}), meta::Variant(int32_t(graph.domain)),
+            edit("Change graph domain", [](auto& current, const meta::Variant& value) {
+                current.domain = static_cast<MaterialGraphDomain>(value.GetValue<int32_t>()); return true;
+            }));
+        form.Field(FormChoice("shading", "Shading", {"PBR", "Unlit"}), meta::Variant(int32_t(graph.shading)),
+            edit("Change graph shading", [](auto& current, const meta::Variant& value) {
+                current.shading = static_cast<MaterialGraphShading>(value.GetValue<int32_t>()); return true;
+            }));
+        form.Field(FormChoice("blend", "Blend", {"Opaque", "Masked", "Alpha", "Premultiplied", "Additive"}),
+            meta::Variant(int32_t(graph.blend)), edit("Change graph blend", [](auto& current, const meta::Variant& value) {
+                current.blend = static_cast<MaterialGraphBlend>(value.GetValue<int32_t>()); return true;
+            }));
+        form.Field(FormProperty("double-sided", "Double sided", InspectorPropertyKind::Boolean), meta::Variant(graph.doubleSided),
+            edit("Change graph culling", [](auto& current, const meta::Variant& value) { current.doubleSided = value.GetValue<bool>(); return true; }));
+        form.Field(FormProperty("displacement", "Maximum displacement", InspectorPropertyKind::Float), meta::Variant(graph.maximumWorldDisplacement),
+            edit("Change maximum displacement", [](auto& current, const meta::Variant& value) {
+                current.maximumWorldDisplacement = value.GetValue<float>(); return true;
+            }));
+    }
+    auto operation = FormProperty("operation", "New operation", InspectorPropertyKind::Choice);
+    for (const auto* name : operations) operation.choices.push_back({name, name});
+    form.Field(std::move(operation), meta::Variant(m_newOperation), [this](meta::Variant selected, uint64_t) {
+        m_newOperation = selected.GetValue<std::string>();
+    });
+    form.Button("add-node", "Add Node", [this, apply = edit("Add material node", [this](auto& current, const meta::Variant& value) {
+        m_selected = AddMaterialGraphNode(current, value.GetValue<std::string>());
+        if (auto* node = FindMaterialGraphNode(current, m_selected); node && node->operation == "CustomHLSL") node->code = "return 0.0;";
+        return m_selected != 0;
+    })] { apply(meta::Variant(m_newOperation), ~0ull); });
+    // The canvas is the graph: nodes are positioned in canvas space, links are the graph's own connections, and
+    // selection/move/connect edits go back through the document so Undo sees one command per gesture.
+    const std::string outputId = "__output";
+    std::vector<UI::NodeCanvasNode> canvasNodes;
+    float rightMost = 0.0f;
     for (const auto& node : graph.nodes)
     {
-        ed::BeginNode(ed::NodeId(node.id + 2));
-        ImGui::TextUnformatted(node.operation.c_str());
-        if (!node.name.empty())
-            ImGui::TextDisabled("%s", node.name.c_str());
-        for (const auto& pin : Inputs(node))
-            inputs[{node.id, pin}] = addPin({node.id, pin, 0, false});
-        const auto count = std::max(size_t(1), node.customOutputs.size());
-        for (uint32_t i = 0; i < count; ++i)
-            outputs[{node.id, i}] = addPin({node.id, i < node.customOutputs.size() ? node.customOutputs[i].name : "Value", i, true});
-        ed::EndNode();
+        UI::NodeCanvasNode view;
+        view.id = std::to_string(node.id);
+        view.title = NodeLabel(node);
+        view.position = { node.position[0], node.position[1] };
+        for (const auto& pin : Inputs(node)) view.inputs.push_back({ pin, pin });
+        if (node.customOutputs.empty())
+            view.outputs.push_back({ "out", "Out" });
+        else
+            for (const auto& port : node.customOutputs) view.outputs.push_back({ std::to_string(port.id), port.name });
+        view.accent = node.operation == "CustomHLSL" ? Maths::Color{ 0.55f, 0.45f, 0.85f, 1.0f } : Maths::Color{ 0.35f, 0.55f, 0.85f, 1.0f };
+        canvasNodes.push_back(std::move(view));
+        rightMost = (std::max)(rightMost, node.position[0] + 200.0f);
     }
-    ed::BeginNode(ed::NodeId(1));
-    ImGui::TextUnformatted(graph.function ? "Function Output" : "Material Output");
-    std::vector<std::string> rootPins;
+    UI::NodeCanvasNode outputView;
+    outputView.id = outputId;
+    outputView.title = graph.function ? "Function Output" : "Material Output";
+    outputView.position = { rightMost + 260.0f, 40.0f };
+    outputView.size = { 200.0f, 150.0f };
+    outputView.accent = { 0.85f, 0.65f, 0.30f, 1.0f };
+    std::vector<std::string> outputPins = graph.function
+        ? std::vector<std::string>(graph.functionOutputs.size())
+        : std::vector<std::string>{ "BaseColor", "Metallic", "Roughness", "AmbientOcclusion", "Normal", "Emissive", "Opacity", "AlphaCutoff", "WorldPositionOffset" };
     if (graph.function)
-        for (const auto& port : graph.functionOutputs)
-            rootPins.push_back(port.name);
-    else
-        rootPins = {"BaseColor", "Metallic", "Roughness", "AmbientOcclusion", "Normal", "Emissive", "Opacity", "AlphaCutoff", "WorldPositionOffset"};
-    for (const auto& pin : rootPins)
-        inputs[{0, pin}] = addPin({0, pin, 0, false});
-    ed::EndNode();
-    uintptr_t linkId = 1;
-    const auto edge = [&](uint64_t node, const std::string& pin, const MaterialGraphLink& link)
-    {
-        if (!link.node)
-            return;
-        const auto source = outputs.find({link.node, link.output});
-        const auto destination = inputs.find({node, pin});
-        if (source == outputs.end() || destination == inputs.end())
-            return;
-        edges[linkId] = {node, pin};
-        ed::Link(ed::LinkId(linkId++), source->second, destination->second);
+        for (size_t index = 0u; index < graph.functionOutputs.size(); ++index) outputPins[index] = graph.functionOutputs[index].name;
+    for (const auto& pin : outputPins) outputView.inputs.push_back({ pin, pin });
+    canvasNodes.push_back(std::move(outputView));
+
+    std::vector<UI::NodeCanvasLink> canvasLinks;
+    m_linkPins.clear();
+    const auto outputPortId = [](const MaterialGraphNode& node, const uint32_t output) {
+        return output < node.customOutputs.size() ? std::to_string(node.customOutputs[output].id) : std::string("out");
     };
     for (const auto& node : graph.nodes)
         for (const auto& [pin, link] : node.inputs)
-            edge(node.id, pin, link);
+        {
+            if (!link.node) continue;
+            if (const auto* source = FindMaterialGraphNode(graph, link.node))
+            {
+                canvasLinks.push_back({ std::to_string(source->id),
+                    outputPortId(*source, link.output), std::to_string(node.id), pin });
+                m_linkPins.emplace_back(std::to_string(node.id), pin);
+            }
+        }
     for (const auto& [pin, link] : graph.outputs)
-        edge(0, pin, link);
-    if (ed::BeginCreate())
     {
-        ed::PinId a, b;
-        if (ed::QueryNewLink(&a, &b) && pins.contains(a.Get()) && pins.contains(b.Get()))
+        if (!link.node) continue;
+        if (const auto* source = FindMaterialGraphNode(graph, link.node))
         {
-            auto source = pins.at(a.Get()), destination = pins.at(b.Get());
-            if (!source.source)
-                std::swap(source, destination);
-            if (source.source && !destination.source && (!destination.node || !WouldCycle(graph, source.node, destination.node)))
-            {
-                if (ed::AcceptNewItem())
-                {
-                    auto& links = destination.node ? FindMaterialGraphNode(graph, destination.node)->inputs : graph.outputs;
-                    links[destination.name] = {source.node, source.output};
-                    changed = true;
-                }
-            }
-            else
-                ed::RejectNewItem({0.9f, 0.2f, 0.2f, 1});
+            canvasLinks.push_back({ std::to_string(source->id), outputPortId(*source, link.output), outputId, pin });
+            m_linkPins.emplace_back(outputId, pin);
         }
     }
-    ed::EndCreate();
-    if (ed::BeginDelete())
+
+    // The canvas needs a link's source node to exist; a link that names a node the graph lost is dropped from the
+    // view rather than drawn as a dangling edge.
+    std::erase_if(canvasLinks, [&](const UI::NodeCanvasLink& link)
     {
-        ed::LinkId link;
-        while (ed::QueryDeletedLink(&link))
-            if (edges.contains(link.Get()) && ed::AcceptDeletedItem())
-            {
-                const auto& e = edges.at(link.Get());
-                (e.node ? FindMaterialGraphNode(graph, e.node)->inputs : graph.outputs).erase(e.pin);
-                changed = true;
-            }
-        ed::NodeId node;
-        while (ed::QueryDeletedNode(&node))
+        return link.fromNode.empty() ||
+            std::none_of(canvasNodes.begin(), canvasNodes.end(), [&](const UI::NodeCanvasNode& node) { return node.id == link.fromNode; });
+    });
+
+    m_canvas.SetGraph(std::move(canvasNodes), std::move(canvasLinks));
+    const float canvasHeight = (std::min)(360.0f, (std::max)(220.0f, height * 0.5f));
+    UI::NodeCanvasCallbacks canvasCallbacks;
+    canvasCallbacks.onNodeSelected = [this, outputId](const std::string& id) {
+        m_selected = id == outputId ? 0u : static_cast<uint64_t>(std::strtoull(id.c_str(), nullptr, 10));
+    };
+    canvasCallbacks.onNodeMoved = [this, document, outputId](const std::string& id, const Maths::Vector2 position) {
+        if (id == outputId) return;
+        MaterialGraphAsset current;
+        if (!DeserializeMaterialGraph(document->Asset(), current, m_error)) return;
+        if (auto* node = FindMaterialGraphNode(current, static_cast<uint64_t>(std::strtoull(id.c_str(), nullptr, 10))))
         {
-            if (node.Get() < 2)
-            {
-                ed::RejectDeletedItem();
-                continue;
-            }
-            if (ed::AcceptDeletedItem())
-            {
-                const auto id = node.Get() - 2;
-                std::erase_if(graph.nodes, [&](const auto& n)
-                              { return n.id == id; });
-                for (auto& n : graph.nodes)
-                    std::erase_if(n.inputs, [&](const auto& p)
-                                  { return p.second.node == id; });
-                std::erase_if(graph.outputs, [&](const auto& p)
-                              { return p.second.node == id; });
-                graph.comments.erase(id);
-                changed = true;
-            }
+            node->position = { position.x, position.y };
+            if (!document->Apply(SerializeMaterialGraph(current), "Move material node")) m_error = document->Error();
+            else m_error.clear();
         }
-    }
-    ed::EndDelete();
-    if (ed::ShowBackgroundContextMenu())
-    {
-        ed::Suspend();
-        ImGui::OpenPopup("Add Material Node");
-        ed::Resume();
-    }
-    ed::Suspend();
-    if (ImGui::BeginPopup("Add Material Node"))
-    {
-        const char* operations[] = {"Constant", "Parameter", "StaticSwitch", "UV", "WorldPosition", "WorldNormal", "ViewDirection", "Time", "Add", "Subtract", "Multiply", "Divide", "Lerp", "Clamp", "Power", "OneMinus", "Saturate", "Sine", "Cosine", "Frac", "Abs", "Normalize", "Length", "Dot", "Cross", "Fresnel", "Noise", "NormalMap", "Sampler", "SampleTexture", "Swizzle", "Append", "DDX", "DDY", "Function", "FunctionInput", "CustomHLSL", "ParticleColor", "ParticleBaseColor", "ParticleAge", "ParticleNormalizedAge", "ParticleVelocity", "DynamicParameter"};
-        for (const auto* op : operations)
-            if (ImGui::MenuItem(op))
-            {
-                m_selected = AddMaterialGraphNode(graph, op);
-                auto& n = graph.nodes.back();
-                const auto pos = ed::ScreenToCanvas(ImGui::GetMousePos());
-                n.position = {pos.x, pos.y};
-                if (n.operation == "CustomHLSL")
-                    n.code = "return 0.0;";
-                changed = true;
-            }
-        ImGui::EndPopup();
-    }
-    ed::Resume();
-    ed::End();
-    ed::NodeId selected;
-    if (ed::GetSelectedNodes(&selected, 1) == 1 && selected.Get() >= 2)
-        m_selected = selected.Get() - 2;
-    bool moved = false;
-    if (!changed)
-        for (auto& node : graph.nodes)
+    };
+    canvasCallbacks.onLinkCreated = [this, document, outputId](const UI::NodeCanvasLink& link) {
+        MaterialGraphAsset current;
+        if (!DeserializeMaterialGraph(document->Asset(), current, m_error)) return;
+        const uint64_t sourceId = static_cast<uint64_t>(std::strtoull(link.fromNode.c_str(), nullptr, 10));
+        if (!FindMaterialGraphNode(current, sourceId)) return;
+        uint32_t output = 0u;
+        if (const auto* source = FindMaterialGraphNode(current, sourceId))
+            for (size_t index = 0u; index < source->customOutputs.size(); ++index)
+                if (std::to_string(source->customOutputs[index].id) == link.fromPort) output = static_cast<uint32_t>(index);
+        if (link.toNode == outputId)
         {
-            const auto p = ed::GetNodePosition(ed::NodeId(node.id + 2));
-            if (std::abs(p.x - node.position[0]) > 0.1f || std::abs(p.y - node.position[1]) > 0.1f)
-            {
-                node.position = {p.x, p.y};
-                moved = true;
-            }
+            current.outputs[link.toPort] = { sourceId, output };
         }
-    ed::SetCurrentEditor(nullptr);
-    ImGui::EndChild();
-    ImGui::PopID();
-    GraphPropertyEditHost host(document, graph);
-    if (!Inspector::ApplyReflectedEdit(host, m_propertyEdit, "Edit material graph properties"))
-        m_error = document.Error();
-    if (m_propertyEdit.canceled)
+        else
+        {
+            const uint64_t destinationId = static_cast<uint64_t>(std::strtoull(link.toNode.c_str(), nullptr, 10));
+            auto* destination = FindMaterialGraphNode(current, destinationId);
+            if (!destination || WouldCycle(current, sourceId, destinationId)) return;
+            destination->inputs[link.toPort] = { sourceId, output };
+        }
+        if (!document->Apply(SerializeMaterialGraph(current), "Connect material pin")) m_error = document->Error();
+        else m_error.clear();
+    };
+    canvasCallbacks.onLinkDeleted = [this, document, outputId](const size_t index) {
+        if (index >= m_linkPins.size()) return;
+        MaterialGraphAsset current;
+        if (!DeserializeMaterialGraph(document->Asset(), current, m_error)) return;
+        const auto& [destination, pin] = m_linkPins[index];
+        if (destination == outputId) current.outputs.erase(pin);
+        else if (auto* node = FindMaterialGraphNode(current, static_cast<uint64_t>(std::strtoull(destination.c_str(), nullptr, 10))))
+            node->inputs.erase(pin);
+        else return;
+        if (!document->Apply(SerializeMaterialGraph(current), "Disconnect material pin")) m_error = document->Error();
+        else m_error.clear();
+    };
+    if (!m_canvasInitialized)
     {
-        m_workingGraph.reset();
-        m_sourceRevision = 0;
-        return;
+        m_canvas.FitToContent({ (std::max)(width - 8.0f, 1.0f), canvasHeight });
+        m_canvasInitialized = true;
     }
-    if (changed && !m_propertyEdit.changed)
+    auto canvasElement = m_canvas.Build({(std::max)(width - 8.0f, 1.0f), canvasHeight}, canvasCallbacks);
+    form.Add(std::move(canvasElement), canvasHeight);
+
+
+
+    const auto* selected = FindMaterialGraphNode(graph, m_selected);
+    const auto nodeId = selected ? selected->id : 0;
+    const auto nodeEdit = [&](std::string label, auto action) {
+        return edit(std::move(label), [nodeId, action](auto& current, const meta::Variant& value) {
+            auto* node = FindMaterialGraphNode(current, nodeId);
+            if (!node) return false;
+            action(current, *node, value);
+            return true;
+        });
+    };
+    if (selected)
     {
-        (void)document.EndEdit();
-        if (!document.Apply(SerializeMaterialGraph(graph), "Edit material graph"))
-            m_error = document.Error();
+        form.Field(FormProperty("node-name", "Node name", InspectorPropertyKind::String), meta::Variant(selected->name),
+            nodeEdit("Rename material node", [](auto&, auto& node, const meta::Variant& value) { node.name = value.GetValue<std::string>(); }));
+        form.Field(TypeField("node-type", "Result type"), meta::Variant(int32_t(selected->type)), nodeEdit("Change result type",
+            [](auto&, auto& node, const meta::Variant& value) { node.type = static_cast<MaterialGraphType>(value.GetValue<int32_t>()); }));
+        const auto& data = selected->value;
+        form.Field(FormProperty("constant", "Value", InspectorPropertyKind::Vector4), Maths::Vector4(data[0], data[1], data[2], data[3]),
+            nodeEdit("Change node value", [](auto&, auto& node, const meta::Variant& value) {
+                const auto v = value.GetValue<Maths::Vector4>(); node.value = {v.x, v.y, v.z, v.w};
+            }));
+        auto parameter = FormProperty("node-parameter", "Parameter", InspectorPropertyKind::Choice);
+        parameter.choices.push_back({"0", "None", {}, true, meta::Variant(uint64_t{0})});
+        for (const auto& entry : graph.parameters)
+            parameter.choices.push_back({std::to_string(entry.id), entry.name, {}, true, meta::Variant(uint64_t(entry.id))});
+        form.Field(std::move(parameter), meta::Variant(uint64_t(selected->parameter)), nodeEdit("Set node parameter",
+            [](auto&, auto& node, const meta::Variant& value) { node.parameter = value.GetValue<uint64_t>(); }));
+        if (selected->operation == "CustomHLSL")
+        {
+            auto code = FormProperty("node-code", "HLSL", InspectorPropertyKind::String);
+            code.metadata.multiline = true;
+            form.Field(std::move(code), meta::Variant(selected->code), nodeEdit("Edit custom HLSL",
+                [](auto&, auto& node, const meta::Variant& value) { node.code = value.GetValue<std::string>(); }));
+        }
+        const auto comment = graph.comments.find(nodeId);
+        form.Field(FormProperty("node-comment", "Comment", InspectorPropertyKind::String),
+            meta::Variant(comment == graph.comments.end() ? std::string{} : comment->second), nodeEdit("Change node comment",
+                [nodeId](auto& current, auto&, const meta::Variant& value) { current.comments[nodeId] = value.GetValue<std::string>(); }));
+        form.Button("delete-node", "Delete Node", [this, nodeId, apply = edit("Delete material node", [nodeId](auto& current, const meta::Variant&) {
+            if (!std::erase_if(current.nodes, [nodeId](const auto& node) { return node.id == nodeId; })) return false;
+            for (auto& node : current.nodes) std::erase_if(node.inputs, [nodeId](const auto& link) { return link.second.node == nodeId; });
+            std::erase_if(current.outputs, [nodeId](const auto& link) { return link.second.node == nodeId; });
+            current.comments.erase(nodeId);
+            return true;
+        })] { apply({}, ~0ull); m_selected = 0; });
     }
-    else if (moved)
-    {
-        if (document.BeginEdit("Move material nodes"))
-            (void)document.PreviewEdit(SerializeMaterialGraph(graph));
-    }
-    (void)Inspector::FinishReflectedEdits(m_properties, host);
-    m_workingGraph = std::move(graph);
-    m_sourceRevision = document.Revision();
+
+    return form.Finish();
 }
-} // namespace NLS::Editor::Materials
+}

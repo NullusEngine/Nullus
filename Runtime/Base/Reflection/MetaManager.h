@@ -12,6 +12,7 @@
 #include "JsonConfig.h"
 
 #include <string>
+#include <string_view>
 #include <map>
 #include <vector>
 
@@ -43,6 +44,17 @@ namespace NLS::meta
 
         template<typename PropertyType>
         const PropertyType *GetProperty(void) const;
+
+        bool HasTag(std::string_view name) const;
+
+        void Assign(const Initializer& properties)
+        {
+            for (auto& property : m_properties)
+                delete property.second;
+            m_properties.clear();
+            for (const auto& property : properties)
+                m_properties[property.first] = property.second;
+        }
 
         // Sets the given property
         void SetProperty(Type type, const MetaProperty *value);

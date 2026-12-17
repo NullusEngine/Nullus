@@ -1,4 +1,5 @@
 #include "LauncherProjectMetadata.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
 #include "LauncherSettings.h"
 
@@ -16,7 +17,7 @@ std::filesystem::path FindProjectSettingsFilePath(const std::filesystem::path& p
     if (std::filesystem::is_regular_file(projectPath, ec) && projectPath.extension() == ".nullus")
         return projectPath;
 
-    if (!std::filesystem::is_directory(projectPath, ec))
+    if (!NLS::Core::FilesystemQuery::IsDirectory(projectPath).value)
         return {};
 
     const auto canonicalNamePath = projectPath / (projectPath.filename().string() + ".nullus");

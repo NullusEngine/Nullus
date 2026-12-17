@@ -4,15 +4,15 @@
 #include "SceneSystem/Scene.h"
 #include <algorithm>
 #include <vector>
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 struct GameOutput
 {
     uint32_t display = 0, width = 0, height = 0;
     uint64_t sessionId = 0, frameId = 0;
     // Used on the game thread only. Render packages freeze camera state.
-    std::vector<Components::CameraComponent*> cameras;
-    static GameOutput Build(SceneSystem::Scene& scene,uint32_t display,uint32_t width,uint32_t height)
+    std::vector<CameraComponent*> cameras;
+    static GameOutput Build(Scene& scene,uint32_t display,uint32_t width,uint32_t height)
     {
         GameOutput output;output.display=display;output.width=width;output.height=height;
         for(auto* camera : scene.GetFastAccessComponents().cameras)

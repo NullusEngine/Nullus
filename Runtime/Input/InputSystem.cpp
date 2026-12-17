@@ -1,4 +1,6 @@
 #include "InputSystem.h"
+#include "InputRecorder.h"
+#include "InputAggregation.h"
 
 #include <algorithm>
 #include <chrono>
@@ -32,7 +34,7 @@ InputSystem::InputSystem(Clock clock) : m_clock(std::move(clock))
     m_keyboard = RegisterDevice({DeviceKind::Keyboard, "Keyboard", "Keyboard", {}, false});
     m_mouse = RegisterDevice({DeviceKind::Mouse, "Mouse", "Mouse", {}, false});
 }
-InputSystem::~InputSystem() = default;
+InputSystem::~InputSystem() { if (m_recorder) m_recorder->SystemDestroyed(); }
 
 double InputSystem::Now() const { return std::max(m_lastTimestamp, m_clock()); }
 
@@ -69,6 +71,18 @@ const DeviceState* InputSystem::FindDevice(DeviceId device) const
 {
     return const_cast<InputSystem*>(this)->FindMutableDevice(device);
 }
+DeviceId InputSystem::GetAggregateDevice(DeviceId id) const
+{
+    const auto* device = FindDevice(id);
+    return !device ? DeviceId{} : device->descriptor.kind == DeviceKind::Keyboard ? m_keyboard :
+        device->descriptor.kind == DeviceKind::Mouse ? m_mouse : DeviceId{};
+}
+std::span<const bool> InputSystem::GetDirectButtons(DeviceKind kind) const
+{
+    if (kind == DeviceKind::Keyboard) return m_directKeyboard;
+    if (kind == DeviceKind::Mouse) return m_directMouse;
+    return {};
+}
 void InputSystem::ResetDevice(DeviceState& state)
 {
     state.buttons.fill(false);
@@ -77,6 +91,8 @@ void InputSystem::ResetDevice(DeviceState& state)
     state.wheel = {};
     state.hasPointerPosition = false;
     state.hasScreenPosition = false;
+    state.hasHostPosition = false;
+    state.hostPosition = {};
     state.synchronized = false;
     auto& deferred = m_deferredTransients[Slot(state.id.value)];
     deferred.delta = {}; deferred.wheel = {};
@@ -103,6 +119,7 @@ WindowId InputSystem::RegisterWindow(uintptr_t nativeHandle, IngressKind ingress
     auto& state = m_windows[slot];
     const WindowId id{Handle(slot, state.id.value)};
     state = {id, nativeHandle, ingress, true, focused};
+    if (m_recorder) m_recorder->RecordWindow(id, true);
     return id;
 }
 WindowState* InputSystem::FindMutableWindow(WindowId window)
@@ -115,6 +132,22 @@ const WindowState* InputSystem::GetWindowState(WindowId window) const
 {
     return const_cast<InputSystem*>(this)->FindMutableWindow(window);
 }
+bool InputSystem::SynchronizeWindowFocus(
+    const WindowId window, const bool focused, const InputEventSource source)
+{
+    const auto* state = GetWindowState(window);
+    if (!state)
+        return false;
+    if (state->focused == focused)
+        return true;
+
+    InputEvent event;
+    event.window = window;
+    event.ingress = state->ingress;
+    event.source = source;
+    event.type = focused ? InputEventType::FocusGained : InputEventType::FocusLost;
+    return SubmitEvent(event);
+}
 bool InputSystem::UnregisterWindow(WindowId window)
 {
     auto* state = FindMutableWindow(window);
@@ -125,14 +158,16 @@ bool InputSystem::UnregisterWindow(WindowId window)
     event.type = InputEventType::FocusLost;
     SubmitEvent(event);
     state->registered = false;
+    if (m_recorder) m_recorder->RecordWindow(window, false);
     return true;
 }
 
 bool InputSystem::SubmitEvent(InputEvent event)
 {
     auto reject = [this] { ++m_rejectedEvents; return false; };
-    if (static_cast<uint8_t>(event.type) > static_cast<uint8_t>(InputEventType::DeviceReset) ||
-        static_cast<uint8_t>(event.ingress) > static_cast<uint8_t>(IngressKind::Win32)) return reject();
+    if (static_cast<uint8_t>(event.type) > static_cast<uint8_t>(InputEventType::Swipe) ||
+        static_cast<uint8_t>(event.ingress) > static_cast<uint8_t>(IngressKind::Cocoa) ||
+        event.source > InputEventSource::Cocoa) return reject();
     WindowState* window = nullptr;
     if (event.window)
     {
@@ -146,32 +181,68 @@ bool InputSystem::SubmitEvent(InputEvent event)
     auto* device = event.device ? FindMutableDevice(event.device) : nullptr;
     if (event.device && (!device || (!device->connected && event.type != InputEventType::DeviceAdded))) return reject();
     auto* deferred = device && m_pumpFinished ? &m_deferredTransients[Slot(event.device.value)] : nullptr;
+    if (device && device->descriptor.kind == DeviceKind::Mouse && (static_cast<uint8_t>(event.flags) & 4u) && event.type != InputEventType::PointerMove)
+    {
+        const auto position = [&](DeviceState& state)
+        {
+            if (event.type != InputEventType::Wheel) state.position = {float(event.x), float(event.y)};
+            if (event.hasHostPosition)
+            {
+                state.hostPosition = { float(event.hostX), float(event.hostY) };
+                state.hasHostPosition = true;
+            }
+            state.screenPosition = {float(event.screenX),float(event.screenY)}; state.hasPointerPosition = state.hasScreenPosition = true;
+        };
+        position(*device);
+        if (const auto aggregate = GetAggregateDevice(event.device); aggregate && aggregate != event.device) position(*FindMutableDevice(aggregate));
+        if (event.window) m_pointerWindow = event.window;
+    }
     switch (event.type)
     {
     case InputEventType::ButtonDown:
     case InputEventType::ButtonUp:
     case InputEventType::ButtonRepeat:
+    {
         if (!device || event.control >= device->buttons.size()) return reject();
         if (device->descriptor.kind == DeviceKind::Mouse && event.type == InputEventType::ButtonDown && event.window) m_pointerWindow = event.window;
         if ((static_cast<unsigned int>(event.flags) & static_cast<unsigned int>(InputEventFlags::FocusReset)) != 0)
-            break; // GLFW focus-release notifications are not physical key-ups.
-        if (event.type == InputEventType::ButtonDown)
+            break; // Focus-release notifications are not physical key-ups.
+        const auto aggregateId = GetAggregateDevice(event.device);
+        const bool direct = aggregateId == event.device;
+        auto* aggregate = aggregateId ? FindMutableDevice(aggregateId) : nullptr;
+        const bool aggregateWasDown = aggregate && aggregate->buttons[event.control];
+        const bool wasDown = device->buttons[event.control];
+        if (event.type != InputEventType::ButtonRepeat)
         {
-            if (!device->buttons[event.control])
+            const bool down = event.type == InputEventType::ButtonDown;
+            if (direct)
             {
-                if (deferred) deferred->pressed[event.control] = true;
-                else device->pressed[event.control] = true;
+                auto& buttons = device->descriptor.kind == DeviceKind::Keyboard ? m_directKeyboard : m_directMouse;
+                buttons[event.control] = down;
             }
-            device->buttons[event.control] = true;
+            else device->buttons[event.control] = down;
+            if (aggregate)
+                aggregate->buttons[event.control] = AggregateButton(m_devices, aggregateId, device->descriptor.kind,
+                    GetDirectButtons(device->descriptor.kind), event.control);
         }
-        else if (event.type == InputEventType::ButtonUp)
+        if (event.type == InputEventType::ButtonDown && !wasDown && device->buttons[event.control])
         {
-            if (deferred) deferred->released[event.control] = true;
-            else device->released[event.control] = true;
-            device->buttons[event.control] = false;
+            if (deferred) deferred->pressed[event.control] = true; else device->pressed[event.control] = true;
         }
+        if (event.type == InputEventType::ButtonUp && !device->buttons[event.control])
+        { if (deferred) deferred->released[event.control] = true; else device->released[event.control] = true; }
         device->synchronized = true;
+        RememberKey(*device, event);
+        if (direct && device->descriptor.kind == DeviceKind::Keyboard) RememberKey(device->directKeyIdentities, event);
+        if (aggregate && !direct)
+        {
+            auto& flags = m_deferredTransients[Slot(aggregateId.value)];
+            const bool down = aggregate->buttons[event.control]; aggregate->synchronized = true; RememberKey(*aggregate, event);
+            if (!aggregateWasDown && down) { if (m_pumpFinished) flags.pressed[event.control] = true; else aggregate->pressed[event.control] = true; }
+            if (aggregateWasDown && !down) { if (m_pumpFinished) flags.released[event.control] = true; else aggregate->released[event.control] = true; }
+        }
         break;
+    }
     case InputEventType::Axis:
         if (!device || event.control >= device->axes.size()) return reject();
         device->axes[event.control] = static_cast<float>(event.x);
@@ -181,14 +252,23 @@ bool InputSystem::SubmitEvent(InputEvent event)
         if (device->hasPointerPosition && (static_cast<unsigned int>(event.flags) & 3u) == 0)
         {
             const bool screen = (static_cast<unsigned int>(event.flags) & 4u) != 0;
-            const auto previous = screen ? device->screenPosition : device->position;
-            const Maths::Vector2 delta{static_cast<float>(screen ? event.screenX : event.x) - previous.x,
-                static_cast<float>(screen ? event.screenY : event.y) - previous.y};
+            const bool host = !screen && event.hasHostPosition && device->hasHostPosition;
+            const auto previous = screen ? device->screenPosition : (host ? device->hostPosition : device->position);
+            const Maths::Vector2 current = screen
+                ? Maths::Vector2{ static_cast<float>(event.screenX), static_cast<float>(event.screenY) }
+                : (host ? Maths::Vector2{ static_cast<float>(event.hostX), static_cast<float>(event.hostY) }
+                        : Maths::Vector2{ static_cast<float>(event.x), static_cast<float>(event.y) });
+            const Maths::Vector2 delta = current - previous;
             if (deferred) deferred->delta += delta;
             else device->delta += delta;
         }
         device->position = {static_cast<float>(event.x), static_cast<float>(event.y)};
         device->screenPosition = {static_cast<float>(event.screenX), static_cast<float>(event.screenY)};
+        if (event.hasHostPosition)
+        {
+            device->hostPosition = { static_cast<float>(event.hostX), static_cast<float>(event.hostY) };
+            device->hasHostPosition = true;
+        }
         device->hasPointerPosition = true;
         device->hasScreenPosition = (static_cast<unsigned int>(event.flags) & 4u) != 0;
         m_pointerWindow = event.window;
@@ -211,6 +291,12 @@ bool InputSystem::SubmitEvent(InputEvent event)
     case InputEventType::DeviceReset:
         if (!device) return reject();
         ResetDevice(*device);
+        if (event.device == m_keyboard || event.device == m_mouse)
+        {
+            (event.device == m_keyboard ? m_directKeyboard : m_directMouse).fill(false);
+            for (auto& physical : m_devices)
+                if (physical.connected && physical.id != event.device && physical.descriptor.kind == device->descriptor.kind) ResetDevice(physical);
+        }
         break;
     case InputEventType::FocusGained:
     case InputEventType::FocusLost:
@@ -219,9 +305,28 @@ bool InputSystem::SubmitEvent(InputEvent event)
         break;
     default: break;
     }
+    if (device)
+    {
+        const auto aggregateId = GetAggregateDevice(event.device);
+        if (aggregateId && aggregateId != event.device)
+        {
+            auto* aggregate = FindMutableDevice(aggregateId);
+            if (event.type == InputEventType::PointerDelta || event.type == InputEventType::Wheel)
+            {
+                auto& transient = m_deferredTransients[Slot(aggregateId.value)];
+                const Maths::Vector2 value{static_cast<float>(event.x), static_cast<float>(event.y)};
+                if (event.type == InputEventType::PointerDelta) { if (m_pumpFinished) transient.delta += value; else aggregate->delta += value; }
+                else { if (m_pumpFinished) transient.wheel += value; else aggregate->wheel += value; }
+            }
+            if (event.type == InputEventType::DeviceRemoved || event.type == InputEventType::DeviceReset)
+                for (uint16_t c = 0; c < ButtonControlCount; ++c)
+                    aggregate->buttons[c] = AggregateButton(m_devices, aggregateId, device->descriptor.kind, GetDirectButtons(device->descriptor.kind), c);
+        }
+    }
     event.sequence = AllocateSequence();
     m_lastTimestamp = event.timestamp;
     m_events.push_back(event);
+    if (m_recorder) m_recorder->RecordEvent(event);
     return true;
 }
 
@@ -240,7 +345,13 @@ bool InputSystem::WasButtonReleased(DeviceId id, uint16_t control) const
     const auto* state = FindDevice(id);
     return state && control < state->released.size() && state->released[control];
 }
-Maths::Vector2 InputSystem::GetMousePosition() const { return FindDevice(m_mouse)->position; }
+Maths::Vector2 InputSystem::GetMousePosition() const
+{
+    const auto* mouse = FindDevice(m_mouse);
+    if (mouse == nullptr)
+        return {};
+    return mouse->hasHostPosition ? mouse->hostPosition : mouse->position;
+}
 Maths::Vector2 InputSystem::GetPointerScreenPosition() const { return FindDevice(m_mouse)->screenPosition; }
 Maths::Vector2 InputSystem::GetMouseDelta() const { return FindDevice(m_mouse)->delta; }
 Maths::Vector2 InputSystem::GetMouseWheel() const { return FindDevice(m_mouse)->wheel; }
@@ -252,12 +363,15 @@ GamepadState InputSystem::GetGamepadState(DeviceId id) const
     result.id = id;
     result.connected = true;
     result.mapped = state->descriptor.layout == "Gamepad";
+    result.buttonCount = state->descriptor.buttonCount ? state->descriptor.buttonCount : result.mapped ? 15 : 0;
+    result.axisCount = state->descriptor.axisCount ? state->descriptor.axisCount : result.mapped ? 6 : 0;
     std::copy_n(state->buttons.begin(), result.buttons.size(), result.buttons.begin());
     std::copy_n(state->axes.begin(), result.axes.size(), result.axes.begin());
     return result;
 }
 bool InputSystem::HasTransientEvents() const
 {
+    if (m_activitySequence > m_activityConsumed) return true;
     return std::any_of(m_events.begin(), m_events.end(), [](const InputEvent& event)
     {
         return event.type != InputEventType::DeviceAdded &&
@@ -267,6 +381,8 @@ bool InputSystem::HasTransientEvents() const
 }
 void InputSystem::EndFrame()
 {
+    m_activityConsumed = GetEventPumpSequence();
+    if (m_recorder) { InputReplayRecord record; record.operation = ReplayOperation::EndFrame; m_recorder->Record(record); }
     ++m_frameIndex;
     for (size_t i = 0; i < m_devices.size(); ++i)
     {
@@ -302,5 +418,6 @@ void InputSystem::FinishEventPump()
     m_pumpSequence = m_sequence;
     m_pumpFinished = true;
     for (auto& deferred : m_deferredTransients) deferred = {};
+    if (m_recorder) { InputReplayRecord record; record.operation = ReplayOperation::FinishEventPump; m_recorder->Record(record); }
 }
 }

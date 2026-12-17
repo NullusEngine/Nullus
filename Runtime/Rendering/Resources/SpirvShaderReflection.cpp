@@ -3,7 +3,7 @@
 #include <cstring>
 #include <spirv_cross.hpp>
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 namespace
 {
@@ -29,7 +29,7 @@ uint32_t ArraySize(const spirv_cross::SPIRType& type)
 }
 }
 
-bool ReflectSpirvShader(std::span<const uint8_t> bytecode, ShaderCompiler::ShaderStage stage,
+bool ReflectSpirvShader(std::span<const uint8_t> bytecode, ShaderCompilationStage stage,
     ShaderReflection& reflection, std::string& error)
 {
     try
@@ -41,8 +41,8 @@ bool ReflectSpirvShader(std::span<const uint8_t> bytecode, ShaderCompiler::Shade
         spirv_cross::Compiler compiler(std::move(words));
         const auto resources = compiler.get_shader_resources();
         ShaderReflection candidate;
-        const auto mask = stage == ShaderCompiler::ShaderStage::Vertex ? RHI::ShaderStageMask::Vertex :
-            stage == ShaderCompiler::ShaderStage::Compute ? RHI::ShaderStageMask::Compute : RHI::ShaderStageMask::Fragment;
+        const auto mask = stage == ShaderCompilationStage::Vertex ? ShaderStageMask::Vertex :
+            stage == ShaderCompilationStage::Compute ? ShaderStageMask::Compute : ShaderStageMask::Fragment;
         auto addBuffer = [&](const spirv_cross::Resource& resource, bool pushConstant)
         {
             const auto& type = compiler.get_type(resource.base_type_id);
@@ -108,9 +108,9 @@ bool ReflectSpirvShader(std::span<const uint8_t> bytecode, ShaderCompiler::Shade
                 ? UniformType::UNIFORM_SAMPLER_CUBE : UniformType::UNIFORM_SAMPLER_2D;
             if (type.basetype == spirv_cross::SPIRType::Image)
             {
-                if (type.image.dim == spv::Dim3D) property.textureDimension = RHI::TextureDimension::Texture3D;
-                else if (type.image.dim == spv::DimCube) property.textureDimension = RHI::TextureDimension::TextureCube;
-                else if (type.image.arrayed) property.textureDimension = RHI::TextureDimension::Texture2DArray;
+                if (type.image.dim == spv::Dim3D) property.textureDimension = TextureDimension::Texture3D;
+                else if (type.image.dim == spv::DimCube) property.textureDimension = TextureDimension::TextureCube;
+                else if (type.image.arrayed) property.textureDimension = TextureDimension::Texture2DArray;
             }
             if (kind == ShaderResourceKind::StructuredBuffer || kind == ShaderResourceKind::StorageBuffer)
             {

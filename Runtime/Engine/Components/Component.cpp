@@ -1,7 +1,7 @@
 #include "Components/Component.h"
 #include "GameObject.h"
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
 Component::Component()
 {
@@ -92,4 +92,15 @@ void Component::MarkRenderStateChanged()
     if (m_owner != nullptr)
         m_owner->MarkRenderStateChanged();
 }
-} // namespace NLS::Engine::Components
+
+void Component::MarkHierarchyRenderStateChanged()
+{
+    if(!m_owner)return;
+    std::vector<GameObject*> pending{m_owner};
+    while(!pending.empty())
+    {
+        auto* object=pending.back();pending.pop_back();object->MarkRenderStateChanged();
+        pending.insert(pending.end(),object->GetChildren().begin(),object->GetChildren().end());
+    }
+}
+} // namespace NLS::Engine

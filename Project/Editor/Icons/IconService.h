@@ -13,21 +13,21 @@
 #include <vector>
 
 #include <Math/Vector2.h>
-#include <Rendering/UI/UiDrawDataSnapshot.h>
+#include <UI/Rendering/UiDrawDataSnapshot.h>
 
 #include "Icons/EditorIconCatalog.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     class Texture2D;
 }
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     class RHITextureView;
 }
 
-namespace NLS::Editor::Icons
+namespace NLS::Editor
 {
     /**
     * A bitmap icon ready to draw. The texture id is the engine-native,
@@ -35,7 +35,7 @@ namespace NLS::Editor::Icons
     */
     struct ResolvedIcon
     {
-        Render::UI::UiTextureId texture;
+        NLS::UI::UiTextureId texture;
         Maths::Vector2 uvMin { 0.0f, 1.0f };
         Maths::Vector2 uvMax { 1.0f, 0.0f };
         float pixelSize = 0.0f;
@@ -99,8 +99,8 @@ namespace NLS::Editor::Icons
     */
     struct IconTexture
     {
-        Render::Resources::Texture2D* texture = nullptr;
-        std::shared_ptr<Render::RHI::RHITextureView> view;
+        Render::Texture2D* texture = nullptr;
+        std::shared_ptr<Render::RHITextureView> view;
 
         explicit operator bool() const { return texture != nullptr; }
     };
@@ -111,11 +111,11 @@ namespace NLS::Editor::Icons
         std::function<std::optional<std::filesystem::path>(std::string_view)> resolvePath;
         std::function<bool(const std::string&)> fileExists;
         std::function<std::optional<IconTexture>(const std::string&)> loadTexture;
-        std::function<void(Render::Resources::Texture2D*)> destroyTexture;
-        std::function<Render::UI::UiTextureId(
-            const std::shared_ptr<Render::RHI::RHITextureView>&)> registerTextureView;
+        std::function<void(Render::Texture2D*)> destroyTexture;
+        std::function<NLS::UI::UiTextureId(
+            const std::shared_ptr<Render::RHITextureView>&)> registerTextureView;
         std::function<void(
-            const std::shared_ptr<Render::RHI::RHITextureView>&)> releaseTextureView;
+            const std::shared_ptr<Render::RHITextureView>&)> releaseTextureView;
         // Optional: available pixel tiers for a file (P3 multi-tier assets).
         std::function<std::vector<std::uint32_t>(const std::string&)> availableTiers;
         // Optional atlas lookup. Returning a frame switches the resolution to
@@ -163,6 +163,18 @@ namespace NLS::Editor::Icons
         void ResetUsageCounts();
         IconDiagnostics GetDiagnostics() const;
 
+        /**
+         * @brief Enumerate icons available to editor pickers.
+         * @return Live registry, including definitions supplied by loaded modules.
+         */
+        [[nodiscard]] const IconRegistry& GetRegistry() const { return *m_registry; }
+
+        /**
+         * @brief Identifies invalidated texture bindings held by retained controls.
+         * @return Revision advanced when cached icons are invalidated or cleared.
+         */
+        [[nodiscard]] std::uint64_t GetTextureRevision() const { return m_textureRevision; }
+
         // Hot reload / plugin unload: entries are retired, not destroyed inline.
         void InvalidateModule(std::string_view p_module);
         void SetFrameId(std::uint64_t p_frameId);
@@ -205,6 +217,7 @@ namespace NLS::Editor::Icons
         std::size_t m_idlePreloadIndex = 0;
         std::size_t m_estimatedTextureBytes = 0;
         std::uint64_t m_frameId = 0;
+        std::uint64_t m_textureRevision = 0;
         std::size_t m_resolutionCount = 0;
         std::size_t m_fallbackCount = 0;
         std::size_t m_cacheHitCount = 0;

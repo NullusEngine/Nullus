@@ -12,6 +12,12 @@
 #include <vector>
 
 #include "VfxDef.h"
+#include "Reflection/Macros.h"
+#include "Reflection/RuntimeMetaProperties.h"
+
+#if !defined(__REFLECTION_PARSER__)
+#include "VfxGraph.generated.h"
+#endif
 
 namespace NLS::VFX
 {
@@ -118,17 +124,19 @@ struct Graph
     std::vector<DataInterfaceDefinition> dataInterfaces;
 };
 
-struct Attribute
+STRUCT(Attribute)
 {
-    std::string name;
+    GENERATED_BODY()
+    PROPERTY() std::string name;
     ValueType type = ValueType::Float;
     Value defaultValue {};
 };
 
-struct Burst
+STRUCT(Burst)
 {
-    double time = 0;
-    uint32_t count = 0;
+    GENERATED_BODY()
+    PROPERTY() double time = 0;
+    PROPERTY() uint32_t count = 0;
 };
 // CPU-published event payload queued for a GPU receiver. The render proxy
 // forwards these to GpuEmitter before its next frame recording. The receiver's
@@ -150,32 +158,44 @@ struct GpuEventSpawn
     uint64_t targetParticleId = 0;
 };
 
-struct SimulationStageBindings
+STRUCT(SimulationStageBindings)
 {
-    std::string enabled, iterations;
-    bool enabledDefault = true; // Runtime fallback, baked from the System parameter.
-    bool typed = false; // v4 bindings use Bool/Int32; v3 bindings retain scalar compatibility.
+    GENERATED_BODY()
+    PROPERTY() std::string enabled;
+    PROPERTY() std::string iterations;
+    PROPERTY() bool enabledDefault = true; // Runtime fallback, baked from the System parameter.
+    PROPERTY() bool typed = false; // v4 bindings use Bool/Int32; v3 bindings retain scalar compatibility.
 };
 struct SimulationStageExecution
 {
     bool enabled = false;
     uint32_t iterations = 0;
 };
-struct SimulationStage
+STRUCT(SimulationStage)
 {
-    std::string id;
-    std::string name = "Simulation Stage";
-    bool enabled = true;
-    uint32_t iterations = 1;
+    GENERATED_BODY()
+    PROPERTY() std::string id;
+    PROPERTY() std::string name = "Simulation Stage";
+    PROPERTY() bool enabled = true;
+    PROPERTY() uint32_t iterations = 1;
     Graph graph;
     SimulationStageBindings bindings;
 };
 
-struct AssetReference
+STRUCT(AssetReference)
 {
-    std::string guid;
-    int64_t localId = 0;
-    [[nodiscard]] bool Empty() const { return guid.empty() && localId == 0; }
+    GENERATED_BODY()
+    PROPERTY() std::string guid;
+    PROPERTY() int64_t localId = 0;
+    PROPERTY()
+    std::string filePath;
+
+    /// @brief Checks whether the renderer slot has no asset.
+    /// @return True when both identity forms and the local ID are absent.
+    [[nodiscard]] bool Empty() const
+    {
+        return guid.empty() && filePath.empty() && localId == 0;
+    }
 };
 enum class SpriteBlendMode : uint8_t { Translucent, Additive, Masked, Opaque, Premultiplied };
 enum class SpriteAlignment : uint8_t { Camera, Velocity };
@@ -191,17 +211,24 @@ struct MaterialParameterBinding
     ValueType type = ValueType::Float;
     Value defaultValue{};
 };
-struct SpriteSettings
+STRUCT(SpriteSettings)
 {
-    AssetReference material, texture;
+    GENERATED_BODY()
+    PROPERTY(::NLS::meta::AssetReference("guid", "filePath", "localId"))
+    AssetReference material;
+    PROPERTY(::NLS::meta::AssetReference("guid", "filePath", "localId"))
+    AssetReference texture;
     SpriteBlendMode blend = SpriteBlendMode::Translucent;
     SpriteAlignment alignment = SpriteAlignment::Camera;
     Value tint{1,1,1,1};
-    float emissive = 1, alphaCutoff = 0.333f, softDistance = 0;
-    uint32_t subImagesX = 1, subImagesY = 1;
-    bool blendSubImages = false;
-    bool circularMask = true;
-    bool useMaterialShader = false;
+    PROPERTY() float emissive = 1;
+    PROPERTY() float alphaCutoff = 0.333f;
+    PROPERTY() float softDistance = 0;
+    PROPERTY() uint32_t subImagesX = 1;
+    PROPERTY() uint32_t subImagesY = 1;
+    PROPERTY() bool blendSubImages = false;
+    PROPERTY() bool circularMask = true;
+    PROPERTY() bool useMaterialShader = false;
     std::array<DynamicMaterialBinding,4> dynamicParameters{{
         {"Particles.DynamicMaterialParameter"},{"Particles.DynamicMaterialParameter1"},
         {"Particles.DynamicMaterialParameter2"},{"Particles.DynamicMaterialParameter3"}}};
@@ -211,17 +238,20 @@ struct SpriteSettings
 // A mesh renderer draws one slot per particle. Particles.MeshIndex selects the
 // slot; an empty slot list is invalid and the count is capped at 8.
 inline constexpr std::size_t kMaxMeshSlots = 8;
-struct MeshSettings
+STRUCT(MeshSettings)
 {
+    GENERATED_BODY()
+    PROPERTY(::NLS::meta::AssetReference("guid", "filePath", "localId"))
     std::vector<AssetReference> meshes;
     // Optional per-slot material override; an empty entry uses the emitter material.
+    PROPERTY(::NLS::meta::AssetReference("guid", "filePath", "localId"))
     std::vector<AssetReference> materials;
-    std::string meshIndexAttribute = "Particles.MeshIndex";
+    PROPERTY() std::string meshIndexAttribute = "Particles.MeshIndex";
     // Negative selects a LOD from the projected screen size; otherwise the
     // clamped level index is used for every slot.
-    int32_t lodIndex = -1;
-    std::string scaleAttribute = "Particles.Scale";
-    std::string orientationAttribute = "Particles.MeshOrientation";
+    PROPERTY() int32_t lodIndex = -1;
+    PROPERTY() std::string scaleAttribute = "Particles.Scale";
+    PROPERTY() std::string orientationAttribute = "Particles.MeshOrientation";
     Value defaultScale{1,1,1,0};
     // Quaternion in xyzw order, normalized by the renderer. Zero selects identity.
     Value defaultOrientation{0,0,0,1};
@@ -233,19 +263,23 @@ NLS_VFX_API SpriteSettings ResolveMeshSlotMaterialSettings(const SpriteSettings&
 
 // Ribbon/beam renderer. The strip connects particles in draw order; the width
 // comes from a particle attribute so a module can drive it over time.
-struct RibbonSettings
+STRUCT(RibbonSettings)
 {
+    GENERATED_BODY()
     // Empty selects the default "Particles.RibbonWidth" column.
-    std::string widthAttribute = "Particles.RibbonWidth";
+    PROPERTY() std::string widthAttribute = "Particles.RibbonWidth";
     // Reuses the sprite material and texture slot so a ribbon can be textured
     // with the same asset pipeline as a sprite.
-    AssetReference material, texture;
+    PROPERTY(::NLS::meta::AssetReference("guid", "filePath", "localId"))
+    AssetReference material;
+    PROPERTY(::NLS::meta::AssetReference("guid", "filePath", "localId"))
+    AssetReference texture;
     SpriteBlendMode blend = SpriteBlendMode::Additive;
     Value tint{1,1,1,1};
-    float emissive = 1;
-    float uvTilingDistance = 1;
-    bool tileUvOverDistance = false;
-    bool useMaterialShader = false;
+    PROPERTY() float emissive = 1;
+    PROPERTY() float uvTilingDistance = 1;
+    PROPERTY() bool tileUvOverDistance = false;
+    PROPERTY() bool useMaterialShader = false;
 };
 NLS_VFX_API bool ValidateRibbonSettings(const RibbonSettings& settings, std::string& error);
 // Maps ribbon settings onto the shared particle draw settings so the existing
@@ -253,55 +287,60 @@ NLS_VFX_API bool ValidateRibbonSettings(const RibbonSettings& settings, std::str
 // without a second settings concept.
 NLS_VFX_API SpriteSettings ResolveRibbonDrawSettings(const RibbonSettings& settings);
 
-struct EmitterAsset
+// These types remain available as EmitterAsset::EventReceiver/EventHandler.
+// Standalone declarations allow MetaParser to generate their reflection data.
+STRUCT(EmitterEventReceiver)
 {
-    std::string id;
-    std::string name = "Emitter";
+    GENERATED_BODY()
+    PROPERTY() std::string sourceEmitter; // Empty accepts any emitter in the System.
+    ParticleEventSelection eventKind = ParticleEventSelection::None;
+    PROPERTY() uint32_t spawnCount = 1;
+    PROPERTY() float randomAge = 0;
+    PROPERTY() uint32_t maxEventsPerFrame = 0;
+    EventExecutionMode executionMode = EventExecutionMode::SpawnedParticles;
+    bool Empty() const { return eventKind == ParticleEventSelection::None; }
+};
+
+STRUCT(EmitterEventHandler)
+{
+    GENERATED_BODY()
+    PROPERTY() std::string id;
+    PROPERTY() std::string name;
+    EmitterEventReceiver receiver;
+    Graph graph;
+};
+
+STRUCT(EmitterAsset)
+{
+    GENERATED_BODY()
+    using EventReceiver = EmitterEventReceiver;
+    using EventHandler = EmitterEventHandler;
+
+    PROPERTY() std::string id;
+    PROPERTY() std::string name = "Emitter";
     SimulationTarget target = SimulationTarget::CPU;
-    uint32_t capacity = 10000;
+    PROPERTY() uint32_t capacity = 10000;
     // Zero selects a small initial allocation; capacity remains the particle limit.
-    uint32_t initialCapacity = 0;
-    uint32_t seed = 1;
-    double spawnRate = 100;
+    PROPERTY() uint32_t initialCapacity = 0;
+    PROPERTY() uint32_t seed = 1;
+    PROPERTY() double spawnRate = 100;
     // Spawn Per Frame: an exact per-sub-step particle count, independent of the
     // elapsed delta. Kept separate from spawnRate because the rate path scales
     // with time while this must stay frame based.
-    uint32_t spawnPerFrame = 0;
+    PROPERTY() uint32_t spawnPerFrame = 0;
     // Spawn Per Unit: particles per world unit the owning system travels. The
     // fractional remainder carries across steps so slow motion still emits.
-    double spawnPerUnit = 0;
-    double duration = 5;
-    bool looping = true;
-    bool interpolatedSpawning = true;
-    bool sortByViewDepth = false;
-    bool frustumCulling = true;
+    PROPERTY() double spawnPerUnit = 0;
+    PROPERTY() double duration = 5;
+    PROPERTY() bool looping = true;
+    PROPERTY() bool interpolatedSpawning = true;
+    PROPERTY() bool sortByViewDepth = false;
+    PROPERTY() bool frustumCulling = true;
     bool collisionEnabled = false;
     float collisionRadius = 0;
     float restitution = 0.5f;
     float friction = 0;
     uint32_t collisionLayers = ~0u;
-    // Event handler reception. When eventKind is set the emitter spawns
-    // particles at the positions of the chosen events published by another
-    // emitter in the same System instead of using its own emission schedule.
-    struct EventReceiver
-    {
-        std::string sourceEmitter;          // Empty accepts any emitter in the System.
-        ParticleEventSelection eventKind = ParticleEventSelection::None;
-        uint32_t spawnCount = 1;            // Particles created per received event.
-        float randomAge = 0;                // Randomises the initial age in [0, randomAge].
-        // Maximum events consumed by this handler per System tick; zero means
-        // unlimited. Mirrors Niagara's Max Events Per Frame handler property.
-        uint32_t maxEventsPerFrame = 0;
-        EventExecutionMode executionMode = EventExecutionMode::SpawnedParticles;
-        bool Empty() const { return eventKind == ParticleEventSelection::None; }
-    };
-    struct EventHandler
-    {
-        std::string id;                     // Stable Event stack identity.
-        std::string name;                   // Authoring/debug label.
-        EventReceiver receiver;
-        Graph graph;
-    };
     // One entry per Event stack. Each handler has its own receiver policy and
     // per-event program, matching Niagara's independently executed handlers.
     std::vector<EventHandler> eventHandlers;
@@ -309,11 +348,11 @@ struct EmitterAsset
     // emitter published spawn/death/collision events; keeping all bits as the
     // default preserves that behavior for existing assets while Generate
     // modules can now suppress individual channels.
-    uint32_t eventGenerationMask = kParticleEventGenerationAll;
+    PROPERTY() uint32_t eventGenerationMask = kParticleEventGenerationAll;
     // Set once an authoring Generate module defines the policy. A materialized
     // emitter without any Generate module keeps publishing every channel so
     // existing assets retain their behavior.
-    bool hasEventGenerationPolicy = false;
+    PROPERTY() bool hasEventGenerationPolicy = false;
     std::vector<Burst> bursts;
     std::vector<Attribute> attributes;
     Graph spawn;
@@ -331,28 +370,50 @@ struct EmitterAsset
     RibbonSettings ribbon;
 };
 
-struct ParameterDefinition
+/// @brief Visits the asset fields retained by each renderer, including inactive settings.
+/// @param emitter Source or compiled emitter.
+/// @param visit Receives a reference and whether it is used by the selected renderer.
+template<class Emitter, class Visitor>
+void VisitRendererReferences(Emitter& emitter, Visitor&& visit)
 {
-    std::string name;
+    const auto slots = [&](auto& settings, bool active)
+    {
+        visit(settings.material, active);
+        visit(settings.texture, active);
+    };
+    slots(emitter.sprite, emitter.renderer != RendererType::Ribbon);
+    slots(emitter.ribbon, emitter.renderer == RendererType::Ribbon);
+    for (auto& mesh : emitter.mesh.meshes)
+        visit(mesh, emitter.renderer == RendererType::Mesh);
+    for (auto& material : emitter.mesh.materials)
+        visit(material, emitter.renderer == RendererType::Mesh);
+}
+
+STRUCT(ParameterDefinition)
+{
+    GENERATED_BODY()
+    PROPERTY() std::string name;
     ValueType type = ValueType::Float;
     Value value{};
 };
 // System-level completion policy. When enabled the System reports complete once
 // every emitter has held zero particles for the configured grace period, which
 // lets externally driven systems stay alive while waiting for input.
-struct SystemCompletionSettings
+STRUCT(SystemCompletionSettings)
 {
-    bool enabled = false;
-    double unusedGracePeriod = 0.5;
+    GENERATED_BODY()
+    PROPERTY() bool enabled = false;
+    PROPERTY() double unusedGracePeriod = 0.5;
     bool operator==(const SystemCompletionSettings&) const = default;
 };
 
-struct SystemTimingSettings
+STRUCT(SystemTimingSettings)
 {
-    bool fixedTick = false;
-    double fixedTickDelta = 0.01667;
-    uint32_t warmupTickCount = 0;
-    double warmupTickDelta = 1.0/15.0;
+    GENERATED_BODY()
+    PROPERTY() bool fixedTick = false;
+    PROPERTY() double fixedTickDelta = 0.01667;
+    PROPERTY() uint32_t warmupTickCount = 0;
+    PROPERTY() double warmupTickDelta = 1.0/15.0;
     double WarmupTime() const { return warmupTickCount*warmupTickDelta; }
     bool operator==(const SystemTimingSettings&) const = default;
 };
@@ -360,11 +421,12 @@ inline constexpr uint32_t kMaxSystemFixedTicks = 100;
 inline constexpr uint32_t kMaxSystemWarmupTicks = 1024;
 NLS_VFX_API bool ValidateSystemTiming(const SystemTimingSettings& settings,std::string& error);
 NLS_VFX_API bool SetSystemWarmupTime(SystemTimingSettings& settings,double seconds);
-struct SystemAsset
+STRUCT(SystemAsset)
 {
-    uint32_t version = 1;
-    std::string id;
-    std::string name = "Particle System";
+    GENERATED_BODY()
+    PROPERTY() uint32_t version = 1;
+    PROPERTY() std::string id;
+    PROPERTY() std::string name = "Particle System";
     std::vector<EmitterAsset> emitters;
     std::vector<ParameterDefinition> parameters;
     // System-stage script state. SystemSpawn runs once per system activation;

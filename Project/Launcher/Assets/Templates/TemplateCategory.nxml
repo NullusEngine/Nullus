@@ -1,0 +1,7 @@
+<?visual-tree-asset version="1"?>
+<NXML xmlns:ui="nullus:ui">
+  <style src="../Launcher.nss" />
+  <ui:Button name="template-category" class="template-category">
+    <ui:Label name="template-category-label" class="template-category-label" />
+  </ui:Button>
+</NXML>

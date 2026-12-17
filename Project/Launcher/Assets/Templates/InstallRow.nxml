@@ -1,0 +1,21 @@
+<?visual-tree-asset version="1"?>
+<NXML xmlns:ui="nullus:ui">
+  <style src="../Launcher.nss" />
+  <ui:VisualElement name="install-row" class="install-row">
+    <ui:Image name="install-row-icon" class="install-row-icon" />
+    <ui:VisualElement class="install-row-details">
+      <ui:Label name="install-row-version" class="install-row-version" />
+      <ui:Label name="install-row-path" class="install-row-path" />
+    </ui:VisualElement>
+    <ui:Label name="install-row-status" class="install-row-status" />
+    <ui:Label name="install-row-default" class="install-row-default" />
+    <ui:Button name="install-row-folder" class="hub-button secondary install-row-folder">
+      <ui:Image name="install-row-folder-icon" class="install-row-action-icon" />
+      <ui:Label name="install-row-folder-label" class="hub-button-label" />
+    </ui:Button>
+    <ui:Button name="install-row-more" class="hub-button secondary install-row-more">
+      <ui:Image name="install-row-more-icon" class="install-row-action-icon" />
+      <ui:Label name="install-row-more-label" class="hub-button-label" />
+    </ui:Button>
+  </ui:VisualElement>
+</NXML>

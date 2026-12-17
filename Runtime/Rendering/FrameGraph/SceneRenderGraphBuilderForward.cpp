@@ -8,7 +8,7 @@
 #include "Rendering/FrameGraph/FrameGraphExecutionPlan.h"
 #include "Rendering/FrameGraph/SceneRenderGraphBuilderInternal.h"
 
-namespace NLS::Render::FrameGraph
+namespace NLS::Render
 {
     namespace
     {
@@ -18,29 +18,69 @@ namespace NLS::Render::FrameGraph
             FrameGraphResource depth = -1;
         };
 
+        /**
+         * Resolves whether a forward scene descriptor will actually produce a
+         * pass for this package.
+         *
+         * `BuildForwardScenePassInputs` skips a descriptor whose kind has no
+         * draws (unless the opaque pass carries a clear). The descriptor list
+         * must use the same predicate: `CompileAndApplyThreadedRenderSceneExecution`
+         * maps metadata to pass inputs positionally only when the two counts
+         * match, so a descriptor without a matching input is otherwise turned
+         * into a synthetic empty pass that still opens a render pass with a
+         * loaded colour attachment.
+         */
+        bool ForwardDescriptorProducesPass(
+            const NLS::Render::RenderScenePackage& package,
+            const NLS::Render::RenderPassCommandKind kind)
+        {
+            uint64_t drawCount = 0u;
+            switch (kind)
+            {
+            case NLS::Render::RenderPassCommandKind::Opaque: drawCount = package.opaqueDrawCount; break;
+            case NLS::Render::RenderPassCommandKind::Decal: drawCount = package.decalDrawCount; break;
+            case NLS::Render::RenderPassCommandKind::Skybox: drawCount = package.skyboxDrawCount; break;
+            case NLS::Render::RenderPassCommandKind::Transparent: drawCount = package.transparentDrawCount; break;
+            case NLS::Render::RenderPassCommandKind::Helper: drawCount = package.helperDrawCount; break;
+            default: break;
+            }
+
+            if (drawCount > 0u)
+                return true;
+            // An empty opaque pass is still real when it clears the target.
+            return kind == NLS::Render::RenderPassCommandKind::Opaque &&
+                (package.clearColorBuffer || package.clearDepthBuffer || package.clearStencilBuffer);
+        }
+
         std::vector<ForwardScenePassDescriptor> GetPreparedForwardScenePassDescriptors(
-            const NLS::Render::Context::RenderScenePackage& package)
+            const NLS::Render::RenderScenePackage& package)
         {
             const auto sceneDescriptors = GetForwardScenePassDescriptors();
-            std::vector<ForwardScenePassDescriptor> descriptors(sceneDescriptors.begin(), sceneDescriptors.end());
+            std::vector<ForwardScenePassDescriptor> descriptors;
+            descriptors.reserve(sceneDescriptors.size() + 1u);
+            for (const auto& descriptor : sceneDescriptors)
+            {
+                if (ForwardDescriptorProducesPass(package, descriptor.metadata.commandKind))
+                    descriptors.push_back(descriptor);
+            }
             if (package.helperDrawCount > 0u)
             {
                 ForwardScenePassDescriptor helper;
-                helper.metadata.commandKind = NLS::Render::Context::RenderPassCommandKind::Helper;
+                helper.metadata.commandKind = NLS::Render::RenderPassCommandKind::Helper;
                 helper.metadata.role = ThreadedRenderScenePassRole::Helper;
                 helper.metadata.executionMode = ThreadedRenderScenePassExecutionMode::Output;
-                helper.metadata.queueType = NLS::Render::RHI::QueueType::Graphics;
-                helper.metadata.queueDependencyPolicy = NLS::Render::Context::QueueDependencyPolicy::Previous;
+                helper.metadata.queueType = NLS::Render::QueueType::Graphics;
+                helper.metadata.queueDependencyPolicy = NLS::Render::QueueDependencyPolicy::Previous;
                 SetThreadedRenderScenePassGraphPassName(helper.metadata, "ForwardHelper");
                 descriptors.push_back(std::move(helper));
             }
             return descriptors;
         }
 
-        std::vector<NLS::Render::Context::RenderPassCommandInput> BuildForwardScenePassInputs(
-            const NLS::Render::Context::RenderScenePackage& package)
+        std::vector<NLS::Render::RenderPassCommandInput> BuildForwardScenePassInputs(
+            const NLS::Render::RenderScenePackage& package)
         {
-            std::vector<NLS::Render::Context::RenderPassCommandInput> passInputs;
+            std::vector<NLS::Render::RenderPassCommandInput> passInputs;
             const auto descriptors = GetPreparedForwardScenePassDescriptors(package);
             passInputs.reserve(descriptors.size());
 
@@ -51,31 +91,32 @@ namespace NLS::Render::FrameGraph
                 uint64_t drawCount = 0u;
                 switch (metadata.commandKind)
                 {
-                case NLS::Render::Context::RenderPassCommandKind::Opaque:
+                case NLS::Render::RenderPassCommandKind::Opaque:
                     drawCount = package.opaqueDrawCount;
                     break;
-                case NLS::Render::Context::RenderPassCommandKind::Decal:
+                case NLS::Render::RenderPassCommandKind::Decal:
                     drawCount = package.decalDrawCount;
                     break;
-                case NLS::Render::Context::RenderPassCommandKind::Skybox:
+                case NLS::Render::RenderPassCommandKind::Skybox:
                     drawCount = package.skyboxDrawCount;
                     break;
-                case NLS::Render::Context::RenderPassCommandKind::Transparent:
+                case NLS::Render::RenderPassCommandKind::Transparent:
                     drawCount = package.transparentDrawCount;
                     break;
-                case NLS::Render::Context::RenderPassCommandKind::Helper:
+                case NLS::Render::RenderPassCommandKind::Helper:
                     drawCount = package.helperDrawCount;
                     break;
                 default:
                     break;
                 }
 
-                const bool clearOnlyOpaque = metadata.commandKind == NLS::Render::Context::RenderPassCommandKind::Opaque &&
-                    (package.clearColorBuffer || package.clearDepthBuffer || package.clearStencilBuffer);
-                if (drawCount == 0u && !clearOnlyOpaque)
+                // Same predicate the descriptor list uses: the two must agree
+                // pass-for-pass, because the executor maps metadata to inputs
+                // positionally only when their counts match.
+                if (!ForwardDescriptorProducesPass(package, metadata.commandKind))
                     continue;
 
-                NLS::Render::Context::RenderPassCommandInput input;
+                NLS::Render::RenderPassCommandInput input;
                 input.kind = metadata.commandKind;
                 input.drawCount = drawCount;
                 input.requiresFrameData = true;
@@ -84,14 +125,14 @@ namespace NLS::Render::FrameGraph
                 input.renderWidth = package.renderWidth;
                 input.renderHeight = package.renderHeight;
                 input.clearColorValue = package.clearColorValue;
-                input.clearColor = metadata.commandKind == NLS::Render::Context::RenderPassCommandKind::Opaque && package.clearColorBuffer;
-                input.clearDepth = metadata.commandKind == NLS::Render::Context::RenderPassCommandKind::Opaque && package.clearDepthBuffer;
-                input.clearStencil = metadata.commandKind == NLS::Render::Context::RenderPassCommandKind::Opaque && package.clearStencilBuffer;
+                input.clearColor = metadata.commandKind == NLS::Render::RenderPassCommandKind::Opaque && package.clearColorBuffer;
+                input.clearDepth = metadata.commandKind == NLS::Render::RenderPassCommandKind::Opaque && package.clearDepthBuffer;
+                input.clearStencil = metadata.commandKind == NLS::Render::RenderPassCommandKind::Opaque && package.clearStencilBuffer;
                 input.usesColorAttachment = true;
                 input.usesDepthStencilAttachment = true;
                 input.writesDepthStencilAttachment =
-                    metadata.commandKind == NLS::Render::Context::RenderPassCommandKind::Opaque ||
-                    metadata.commandKind == NLS::Render::Context::RenderPassCommandKind::Skybox ||
+                    metadata.commandKind == NLS::Render::RenderPassCommandKind::Opaque ||
+                    metadata.commandKind == NLS::Render::RenderPassCommandKind::Skybox ||
                     input.clearDepth ||
                     input.clearStencil;
 
@@ -113,7 +154,7 @@ namespace NLS::Render::FrameGraph
             if (std::none_of(
                 passInputs.begin(),
                 passInputs.end(),
-                [](const NLS::Render::Context::RenderPassCommandInput& input)
+                [](const NLS::Render::RenderPassCommandInput& input)
                 {
                     return input.clearColor || input.clearDepth || input.clearStencil;
                 }))
@@ -121,7 +162,7 @@ namespace NLS::Render::FrameGraph
                 const auto firstOutputPass = std::find_if(
                     passInputs.begin(),
                     passInputs.end(),
-                    [](const NLS::Render::Context::RenderPassCommandInput& input)
+                    [](const NLS::Render::RenderPassCommandInput& input)
                     {
                         return input.usesColorAttachment || input.usesDepthStencilAttachment;
                     });
@@ -199,13 +240,13 @@ namespace NLS::Render::FrameGraph
         return { {
             {
                 {
-                    NLS::Render::Context::RenderPassCommandKind::Opaque,
-                    NLS::Render::FrameGraph::ThreadedRenderScenePassRole::Opaque,
-                    NLS::Render::FrameGraph::ThreadedRenderScenePassExecutionMode::Output,
-                    NLS::Render::RHI::QueueType::Graphics,
-                    NLS::Render::Context::QueueDependencyPolicy::Previous,
+                    NLS::Render::RenderPassCommandKind::Opaque,
+                    NLS::Render::ThreadedRenderScenePassRole::Opaque,
+                    NLS::Render::ThreadedRenderScenePassExecutionMode::Output,
+                    NLS::Render::QueueType::Graphics,
+                    NLS::Render::QueueDependencyPolicy::Previous,
                     "ForwardOpaque",
-                    NLS::Render::FrameGraph::kThreadedPlanUsePassDrawCount,
+                    NLS::Render::kThreadedPlanUsePassDrawCount,
                     true,
                     true,
                     {
@@ -215,31 +256,31 @@ namespace NLS::Render::FrameGraph
             },
             {
                 {
-                    NLS::Render::Context::RenderPassCommandKind::Decal,
-                    NLS::Render::FrameGraph::ThreadedRenderScenePassRole::Decal,
-                    NLS::Render::FrameGraph::ThreadedRenderScenePassExecutionMode::Output,
-                    NLS::Render::RHI::QueueType::Graphics,
-                    NLS::Render::Context::QueueDependencyPolicy::Previous,
+                    NLS::Render::RenderPassCommandKind::Decal,
+                    NLS::Render::ThreadedRenderScenePassRole::Decal,
+                    NLS::Render::ThreadedRenderScenePassExecutionMode::Output,
+                    NLS::Render::QueueType::Graphics,
+                    NLS::Render::QueueDependencyPolicy::Previous,
                     "ForwardDecal"
                 }
             },
             {
                 {
-                    NLS::Render::Context::RenderPassCommandKind::Skybox,
-                    NLS::Render::FrameGraph::ThreadedRenderScenePassRole::Skybox,
-                    NLS::Render::FrameGraph::ThreadedRenderScenePassExecutionMode::Output,
-                    NLS::Render::RHI::QueueType::Graphics,
-                    NLS::Render::Context::QueueDependencyPolicy::Previous,
+                    NLS::Render::RenderPassCommandKind::Skybox,
+                    NLS::Render::ThreadedRenderScenePassRole::Skybox,
+                    NLS::Render::ThreadedRenderScenePassExecutionMode::Output,
+                    NLS::Render::QueueType::Graphics,
+                    NLS::Render::QueueDependencyPolicy::Previous,
                     "ForwardSkybox"
                 }
             },
             {
                 {
-                    NLS::Render::Context::RenderPassCommandKind::Transparent,
-                    NLS::Render::FrameGraph::ThreadedRenderScenePassRole::Transparent,
-                    NLS::Render::FrameGraph::ThreadedRenderScenePassExecutionMode::Output,
-                    NLS::Render::RHI::QueueType::Graphics,
-                    NLS::Render::Context::QueueDependencyPolicy::Previous,
+                    NLS::Render::RenderPassCommandKind::Transparent,
+                    NLS::Render::ThreadedRenderScenePassRole::Transparent,
+                    NLS::Render::ThreadedRenderScenePassExecutionMode::Output,
+                    NLS::Render::QueueType::Graphics,
+                    NLS::Render::QueueDependencyPolicy::Previous,
                     "ForwardTransparent"
                 }
             }
@@ -248,9 +289,11 @@ namespace NLS::Render::FrameGraph
 
     void ReserveForwardSceneGraph(
         ::FrameGraph& frameGraph,
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor)
+        const NLS::Render::FrameDescriptor& frameDescriptor)
     {
         NLS_PROFILE_SCOPE();
+        // Reserve for the maximum; the graph grows anyway, and a per-package
+        // count here would couple this cheap reservation to the package.
         frameGraph.reserve(
             GetForwardScenePassDescriptors().size(),
             !FrameTargetsSwapchain(frameDescriptor) ? 2 : 0);
@@ -272,7 +315,7 @@ namespace NLS::Render::FrameGraph
             colorResourceName,
             depthResourceName);
         const auto importedTargets = ResolveImportedSceneRenderTargets(blackboard);
-        preparedGraph.execution = Detail::CompilePreparedSceneGraphExecution(
+        preparedGraph.execution = CompilePreparedSceneGraphExecution(
             lightGridContext,
             importedTargets.color,
             importedTargets.depth,
@@ -313,7 +356,7 @@ namespace NLS::Render::FrameGraph
     }
 
     CompiledThreadedRenderSceneExecution CompileAndApplyPreparedForwardLightGridSceneExecution(
-        NLS::Render::Context::RenderScenePackage& package,
+        NLS::Render::RenderScenePackage& package,
         const LightGridCompileContext& lightGridContext)
     {
         NLS_PROFILE_SCOPE();
@@ -324,11 +367,11 @@ namespace NLS::Render::FrameGraph
             -1,
             [&lightGridContext]()
             {
-                return Detail::BuildPreparedLightGridDispatchSource(lightGridContext);
+                return BuildPreparedLightGridDispatchSource(lightGridContext);
             },
-            [&lightGridContext](NLS::Render::Context::RenderScenePackage& scenePackage)
+            [&lightGridContext](NLS::Render::RenderScenePackage& scenePackage)
             {
-                Detail::ResolvePreparedLightGridPassBindings(scenePackage, lightGridContext);
+                ResolvePreparedLightGridPassBindings(scenePackage, lightGridContext);
             },
             GetPreparedForwardScenePassDescriptors(package),
             [&package](const auto& lightGridComputeSource, const auto& compiledPasses)
@@ -341,8 +384,8 @@ namespace NLS::Render::FrameGraph
     }
 
     void FinalizePreparedForwardScenePackage(
-        NLS::Render::Context::RenderScenePackage& package,
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor)
+        NLS::Render::RenderScenePackage& package,
+        const NLS::Render::FrameDescriptor& frameDescriptor)
     {
         NLS_PROFILE_SCOPE();
         if (!package.targetsSwapchain &&
@@ -354,28 +397,28 @@ namespace NLS::Render::FrameGraph
                 "ForwardOutputColorView",
                 "ForwardOutputDepthView",
                 {
-                    NLS::Render::Context::RenderPassCommandKind::Opaque,
-                    NLS::Render::Context::RenderPassCommandKind::Decal,
-                    NLS::Render::Context::RenderPassCommandKind::Skybox,
-                    NLS::Render::Context::RenderPassCommandKind::Transparent,
-                    NLS::Render::Context::RenderPassCommandKind::Helper
+                    NLS::Render::RenderPassCommandKind::Opaque,
+                    NLS::Render::RenderPassCommandKind::Decal,
+                    NLS::Render::RenderPassCommandKind::Skybox,
+                    NLS::Render::RenderPassCommandKind::Transparent,
+                    NLS::Render::RenderPassCommandKind::Helper
                 });
             RegisterExternalSceneOutputExtractions(package, frameDescriptor);
         }
     }
 
     ForwardScenePassExecutionKind GetForwardScenePassExecutionKind(
-        NLS::Render::Context::RenderPassCommandKind kind)
+        NLS::Render::RenderPassCommandKind kind)
     {
         switch (kind)
         {
-        case NLS::Render::Context::RenderPassCommandKind::Opaque:
+        case NLS::Render::RenderPassCommandKind::Opaque:
             return ForwardScenePassExecutionKind::Opaque;
-        case NLS::Render::Context::RenderPassCommandKind::Decal:
+        case NLS::Render::RenderPassCommandKind::Decal:
             return ForwardScenePassExecutionKind::Decal;
-        case NLS::Render::Context::RenderPassCommandKind::Skybox:
+        case NLS::Render::RenderPassCommandKind::Skybox:
             return ForwardScenePassExecutionKind::Skybox;
-        case NLS::Render::Context::RenderPassCommandKind::Transparent:
+        case NLS::Render::RenderPassCommandKind::Transparent:
             return ForwardScenePassExecutionKind::Transparent;
         default:
             return ForwardScenePassExecutionKind::Unknown;
@@ -383,7 +426,7 @@ namespace NLS::Render::FrameGraph
     }
 
     ForwardScenePassPipelineKind GetForwardScenePassPipelineKind(
-        NLS::Render::Context::RenderPassCommandKind kind)
+        NLS::Render::RenderPassCommandKind kind)
     {
         return GetForwardScenePassExecutionKind(kind) == ForwardScenePassExecutionKind::Skybox
             ? ForwardScenePassPipelineKind::Skybox

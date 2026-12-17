@@ -14,28 +14,38 @@
 #include <Physics/PhysicsCommandBuffer.h>
 #include "Assets/PhysicsAssetReadScope.h"
 #include "SceneSystem/Scene.h"
+#include "SceneSystem/ScenePhysicsCollision.h"
 #include "Rendering/SceneRenderStoreRegistry.h"
 #include "GameObject.h"
 #include "Profiling/PerformanceStageStats.h"
-#include "Serialize/PPtr.h"
+#include "Serialize/ObjectRef.h"
+#include "ECS/RenderWorld.h"
+#include "Components/PhysicsJointComponent.h"
+#include "Components/PhysicsJoint2DComponent.h"
+#include "Components/CharacterControllerComponent.h"
+#include "Components/CharacterController2DComponent.h"
 using namespace NLS;
-using namespace NLS::Engine::SceneSystem;
+using namespace NLS::Engine;
 
 namespace
 {
     using NLS::Engine::GameObject;
-    namespace Components = NLS::Engine::Components;
-    void ReleaseComponentPhysics(Components::Component& component,Scene& scene)
+    namespace Components = NLS::Engine;
+    void ReleaseComponentPhysics(Component& component,class Scene& scene)
     {
         // Query geometry can be recreated after RuntimeDestroy (Stop/editing).
         // Always route final cleanup through this scene before losing ownership,
         // independently of whether gameplay OnDestroy was already delivered.
-        if(auto* body=dynamic_cast<Components::RigidbodyComponent*>(&component)) body->ReleaseToScene(scene);
-        else if(auto* body=dynamic_cast<Components::Rigidbody2DComponent*>(&component)) body->ReleaseToScene(scene);
-        else if(auto* collider=dynamic_cast<Components::PhysicsColliderComponent*>(&component)) collider->ReleaseToScene(scene);
-        else if(auto* collider=dynamic_cast<Components::PhysicsCollider2DComponent*>(&component)) collider->ReleaseToScene(scene);
+        if(auto* body=dynamic_cast<RigidbodyComponent*>(&component)) body->ReleaseToScene(scene);
+        else if(auto* body=dynamic_cast<Rigidbody2DComponent*>(&component)) body->ReleaseToScene(scene);
+        else if(auto* collider=dynamic_cast<PhysicsColliderComponent*>(&component)) collider->ReleaseToScene(scene);
+        else if(auto* collider=dynamic_cast<PhysicsCollider2DComponent*>(&component)) collider->ReleaseToScene(scene);
+        else if(auto* joint=dynamic_cast<PhysicsJointComponent*>(&component)) joint->ReleaseToScene(scene);
+        else if(auto* joint=dynamic_cast<PhysicsJoint2DComponent*>(&component)) joint->ReleaseToScene(scene);
+        else if(auto* character=dynamic_cast<CharacterControllerComponent*>(&component)) character->ReleaseToScene(scene);
+        else if(auto* character=dynamic_cast<CharacterController2DComponent*>(&component)) character->ReleaseToScene(scene);
     }
-    void ReleaseObjectPhysics(GameObject& object,Scene& scene)
+    void ReleaseObjectPhysics(GameObject& object,class Scene& scene)
     {
         // A normal live component still cleans up in its original callback order.
         // Only resources recreated after an earlier OnDestroy need this bridge.
@@ -59,11 +69,27 @@ namespace
         if (!world || !handle.IsValid()) return false;
         auto& commands=GetPhysicsCommands(buffers,world);
         if constexpr (std::is_same_v<Handle,Physics::BodyHandle> || std::is_same_v<Handle,Physics::BodyHandle2D>) commands.RemoveBody(handle);
+        else if constexpr (std::is_same_v<Handle,Physics::JointHandle> || std::is_same_v<Handle,Physics::JointHandle2D>) commands.RemoveJoint(handle);
         else commands.RemoveShape(handle);
         return true;
     }
+    template<class Visitor>
+    void VisitPhysicsJoints(class Scene& scene,Visitor&& visitor)
+    {
+        std::vector<NLS::InstanceID> snapshot;
+        for(const auto* object:scene.GetGameObjects()) if(object)
+            for(const auto& component:object->GetComponents())
+                if(dynamic_cast<PhysicsJointComponent*>(component.get()) || dynamic_cast<PhysicsJoint2DComponent*>(component.get())) snapshot.push_back(component->GetInstanceID());
+        for(auto id:snapshot)
+        {
+            auto* component=dynamic_cast<Component*>(NLS::Object::IDToPointerNoThreadCheck(id));
+            if(!component || !component->gameobject() || component->gameobject()->GetScene()!=&scene) continue;
+            if(auto* joint=dynamic_cast<PhysicsJointComponent*>(component)) visitor(*joint);
+            else if(auto* joint=dynamic_cast<PhysicsJoint2DComponent*>(component)) visitor(*joint);
+        }
+    }
 	template<class Visitor>
-	void VisitLiveActors(Scene& scene, Visitor&& visitor)
+	void VisitLiveActors(class Scene& scene, Visitor&& visitor)
 	{
 		std::vector<NLS::InstanceID> snapshot;
 		for (auto* actor : scene.GetGameObjects())
@@ -88,12 +114,11 @@ namespace
 		}
 
     template<class Visitor>
-    void VisitPhysicsControllers(Scene& scene, Visitor&& visitor)
+    void VisitPhysicsControllers(class Scene& scene, Visitor&& visitor)
     {
         struct Controller
         {
-            Components::RigidbodyComponent* body3D = nullptr;
-            Components::Rigidbody2DComponent* body2D = nullptr;
+            Component* component = nullptr;
             size_t depth = 0;
         };
         const auto& components = scene.GetFastAccessComponents();
@@ -105,15 +130,21 @@ namespace
             for (; owner; owner = owner->GetParent()) ++depth;
             return depth;
         };
-        for (auto* body : components.rigidbodies) if (body) controllers.push_back({body, nullptr, depthOf(body->gameobject())});
-        for (auto* body : components.rigidbodies2D) if (body) controllers.push_back({nullptr, body, depthOf(body->gameobject())});
+        for (auto* body : components.rigidbodies) if (body) controllers.push_back({body, depthOf(body->gameobject())});
+        for (auto* body : components.rigidbodies2D) if (body) controllers.push_back({body, depthOf(body->gameobject())});
+        for(auto* object:scene.GetGameObjects()) if(object)
+            for(const auto& component:object->GetComponents())
+                if(dynamic_cast<CharacterControllerComponent*>(component.get()) || dynamic_cast<CharacterController2DComponent*>(component.get()))
+                    controllers.push_back({component.get(),depthOf(object)});
         std::stable_sort(controllers.begin(), controllers.end(), [](const auto& a, const auto& b) { return a.depth < b.depth; });
         // Parent-first world-pose writeback also covers bodies created before
         // their parents and hierarchies mixing the two physics dimensions.
         for (const auto& controller : controllers)
         {
-            if (controller.body3D) visitor(*controller.body3D);
-            else visitor(*controller.body2D);
+            if(auto* body=dynamic_cast<RigidbodyComponent*>(controller.component)) visitor(*body);
+            else if(auto* body=dynamic_cast<Rigidbody2DComponent*>(controller.component)) visitor(*body);
+            else if(auto* character=dynamic_cast<CharacterControllerComponent*>(controller.component)) visitor(*character);
+            else if(auto* character=dynamic_cast<CharacterController2DComponent*>(controller.component)) visitor(*character);
         }
     }
 
@@ -122,7 +153,7 @@ namespace
 class Scene::ScopedFastAccessRebuildDeferral
 {
 public:
-	explicit ScopedFastAccessRebuildDeferral(Scene& scene)
+	explicit ScopedFastAccessRebuildDeferral(class Scene& scene)
 		: m_scene(scene)
 	{
 		m_scene.BeginFastAccessRebuildDeferral();
@@ -134,7 +165,7 @@ public:
 	}
 
 private:
-	Scene& m_scene;
+	class Scene& m_scene;
 };
 
 Scene::Scene()
@@ -144,7 +175,8 @@ Scene::Scene()
 
 Scene::~Scene()
 {
-    NLS::Engine::Serialize::PersistentManager::Instance().ClearObjectGraphIds(*this);
+    NLS::Engine::ForgetSceneRenderSnapshots(uint64_t(GetInstanceID()));
+    NLS::Engine::PersistentManager::Instance().ClearObjectGraphIds(*this);
     m_isStopping = true;
     std::unordered_set<GameObject*> notifiedActors;
     for (auto* actor : m_gameobject)
@@ -168,10 +200,12 @@ Scene::~Scene()
     });
 
 	m_gameobject.clear();
+	MarkNameIndexDirty();
     CommitPhysicsCommands();
     m_fastAccessComponents = {};
     m_fastAccessComponentsValid = false;
-    NLS::Engine::Rendering::SceneRenderStoreRegistry::Release(this);
+    NLS::Engine::SceneRenderStoreRegistry::Release(this);
+    PhysicsDetail::ReleaseCollisionState(*this);
 }
 
 void Scene::Play()
@@ -205,12 +239,13 @@ void Scene::Stop()
         VisitLiveActors(*this, [](GameObject& actor) { actor.SetSleeping(true); });
     }
     const auto& physics=GetFastAccessComponents();
-    for (auto* body:physics.rigidbodies) if (body) body->ResetSimulation();
-    for (auto* body:physics.rigidbodies2D) if (body) body->ResetSimulation();
+    VisitPhysicsControllers(*this,[](auto& controller){controller.ResetSimulation();});
     for (auto* collider:physics.physicsColliders) if (collider) collider->Release();
     for (auto* collider:physics.physicsColliders2D) if (collider) collider->Release();
+    VisitPhysicsJoints(*this,[](auto& joint){joint.Release();});
     CommitPhysicsCommands();
 	m_isPlaying = false;
+    PhysicsDetail::ResetCollisionRuntime(*this);
 	m_physicsInterpolationAlpha = 1;
 	m_isStopping = false;
     m_physicsWorld2D.reset();
@@ -256,8 +291,7 @@ void Scene::FixedUpdate(float p_deltaTime)
     const bool wasPlaying=m_isPlaying;
 	SynchronizePhysics();
     if (wasPlaying && !m_isPlaying) return;
-    for (auto* body : GetFastAccessComponents().rigidbodies) if (body) body->ApplyPendingCommands();
-    for (auto* body : GetFastAccessComponents().rigidbodies2D) if (body) body->ApplyPendingCommands();
+    VisitPhysicsControllers(*this,[](auto& controller){controller.ApplyPendingCommands();});
 	VisitLiveActors(*this, [p_deltaTime](GameObject& actor) { actor.OnFixedUpdate(p_deltaTime); });
 }
 
@@ -274,23 +308,36 @@ std::vector<NLS::Physics::ContactEvent> Scene::SimulatePhysics(float delta)
     SynchronizePhysics();
     if (!m_isPlaying) return {};
     std::vector<NLS::Physics::ContactEvent> events;
+    std::vector<Physics::ContactEvent2D> contacts2D;
+    std::vector<Physics::ActivationEvent<Physics::BodyHandle>> activation3D;
+    std::vector<Physics::ActivationEvent<Physics::BodyHandle2D>> activation2D;
+    std::vector<Physics::JointState3D> jointBreaks3D;
+    std::vector<Physics::JointState2D> jointBreaks2D;
+    std::vector<Physics::CharacterHit3D> characterHits3D;
+    std::vector<Physics::CharacterHit2D> characterHits2D;
+    VisitPhysicsControllers(*this,[](auto& controller){controller.ApplyPendingCommands();});
     if (const auto world = PeekPhysicsWorld())
     {
-        const auto bodies = GetFastAccessComponents().rigidbodies;
-        for (auto* body : bodies) if (body) body->ApplyPendingCommands();
         world->Step(delta);
         events = world->TakeContactEvents();
+        activation3D=world->TakeActivationEvents();
+        jointBreaks3D=world->TakeJointBreakEvents();
+        characterHits3D=world->TakeCharacterHits();
     }
     if (const auto world = PeekPhysicsWorld2D())
     {
-        const auto bodies = GetFastAccessComponents().rigidbodies2D;
-        for (auto* body : bodies) if (body) body->ApplyPendingCommands();
         world->Step(delta);
+        contacts2D=world->TakeContactEvents(); activation2D=world->TakeActivationEvents();
+        jointBreaks2D=world->TakeJointBreakEvents();
+        characterHits2D=world->TakeCharacterHits();
     }
     VisitPhysicsControllers(*this, [](auto& body) { body.ReadSimulationPose(); });
     {
         const PhysicsMutationDeferral deferral(*this);
-        for (const auto& event : events) PhysicsContactEvent.Invoke(event);
+        for (const auto& event : events) PhysicsContactEvent.InvokeGuarded([&]{return !m_physicsStopPending && PhysicsDetail::ContactOwnerAlive(*this,event.firstOwner,false) && PhysicsDetail::ContactOwnerAlive(*this,event.secondOwner,false);},event);
+        PhysicsDetail::DispatchPhysicsEvents(*this,contacts2D,activation3D,activation2D);
+        PhysicsDetail::DispatchJointEvents(*this,jointBreaks3D,jointBreaks2D);
+        PhysicsDetail::DispatchCharacterEvents(*this,characterHits3D,characterHits2D);
     }
     return events;
 }
@@ -325,6 +372,7 @@ bool Scene::AddGameObject(GameObject* gameObject, AddGameObjectActivation activa
 	if (!gameObject || m_isStopping)
 		return false;
 
+
 	GameObject& instance = *gameObject;
     size_t sceneObjectCount = 0u;
     size_t sceneComponentCount = 0u;
@@ -336,25 +384,37 @@ bool Scene::AddGameObject(GameObject* gameObject, AddGameObjectActivation activa
 			if (!go)
 				return;
 
-            NLS::Base::Profiling::PerformanceStageScope componentScope(
-                NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+            NLS::Base::PerformanceStageScope componentScope(
+                NLS::Base::PerformanceStageDomain::Prefab,
                 "SceneRegisterComponents",
-                NLS::Base::Profiling::PerformanceStageThread::Main);
+                NLS::Base::PerformanceStageThread::Main);
 			for (auto&& component : go->GetComponents())
 			{
 				OnComponentAdded(component.get());
                 ++sceneComponentCount;
 			}
             componentScope.AddCounter("componentCount", go->GetComponents().size());
-			go->ComponentAddedEvent += std::bind(&Scene::OnComponentAdded, this, std::placeholders::_1);
-			go->ComponentRemovedEvent += std::bind(&Scene::OnComponentRemoved, this, std::placeholders::_1);
+	            if (go->m_sceneComponentAddedListener != NLS::InvalidListenerID)
+                go->ComponentAddedEvent -= go->m_sceneComponentAddedListener;
+            if (go->m_sceneComponentRemovedListener != NLS::InvalidListenerID)
+                go->ComponentRemovedEvent -= go->m_sceneComponentRemovedListener;
+            go->m_sceneComponentAddedListener = go->ComponentAddedEvent +=
+                [this, go](Component* component) {
+                    if (go->GetScene() == this)
+                        OnComponentAdded(component);
+                };
+            go->m_sceneComponentRemovedListener = go->ComponentRemovedEvent +=
+                [this, go](Component* component) {
+                    if (go->GetScene() == this)
+                        OnComponentRemoved(component);
+                };
 		};
 
     {
-        NLS::Base::Profiling::PerformanceStageScope addScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+        NLS::Base::PerformanceStageScope addScope(
+            NLS::Base::PerformanceStageDomain::Prefab,
             "SceneAddGameObjects",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
+            NLS::Base::PerformanceStageThread::Main);
         std::unordered_set<GameObject*> trackedObjects;
         trackedObjects.reserve(m_gameobject.size() + 16u);
         for (auto* tracked : m_gameobject)
@@ -376,9 +436,11 @@ bool Scene::AddGameObject(GameObject* gameObject, AddGameObjectActivation activa
                 ++hashTrackedLookupCount;
 			    if (trackedObjects.insert(go).second)
 			    {
-				    m_gameobject.push_back(go);
-                    ++sceneObjectCount;
-				    AddComponents(go);
+			m_gameobject.push_back(go);
+			MarkNameIndexDirty();
+            MarkHierarchyChanged();
+            ++sceneObjectCount;
+            AddComponents(go);
 			    }
 			    for (auto&& child : go->GetChildren())
 			    {
@@ -386,13 +448,16 @@ bool Scene::AddGameObject(GameObject* gameObject, AddGameObjectActivation activa
 			    }
 		    };
         AddGameObjectRecursively(&instance);
+
         addScope.AddCounter("objectCount", sceneObjectCount);
         addScope.AddCounter("hashTrackedLookupCount", hashTrackedLookupCount);
         addScope.AddCounter("linearTrackedLookupCount", 0u);
     }
 
+
     if (activation == AddGameObjectActivation::Immediate)
         ActivateGameObjectForPlay(&instance);
+
 	return true;
 }
 
@@ -416,18 +481,13 @@ size_t Scene::ActivateGameObjectForPlay(GameObject* gameObject)
         return 0u;
 
     size_t activatedObjectCount = 0u;
-    const auto wasAwaked = gameObject->HasAwaked();
-    const auto wasStarted = gameObject->HasStarted();
-    if (!wasAwaked || !wasStarted)
+    if (!gameObject->HasAwaked())
     {
         gameObject->SetSleeping(false);
         if (gameObject->IsActive())
         {
-            if (!wasAwaked)
-                gameObject->OnAwake();
+            gameObject->OnAwake();
             gameObject->OnEnable();
-            if (!wasStarted)
-                // Start is deferred until the first simulation update.
             ++activatedObjectCount;
         }
     }
@@ -438,7 +498,54 @@ size_t Scene::ActivateGameObjectForPlay(GameObject* gameObject)
     return activatedObjectCount;
 }
 
-bool Scene::DestroyGameObject(GameObject& p_target)
+bool Scene::TransferGameObjectSubtreeTo(Scene& destination, GameObject& root)
+{
+    if (&destination == this || root.GetScene() != this || m_isStopping || destination.m_isStopping ||
+        IsPhysicsMutationDeferred() || IsPhysicsSynchronizing() ||
+        destination.IsPhysicsMutationDeferred() || destination.IsPhysicsSynchronizing())
+        return false;
+    if (std::find(m_gameobject.begin(), m_gameobject.end(), &root) == m_gameobject.end())
+        return false;
+
+    auto* transform = root.GetTransform();
+    if (transform == nullptr)
+        return false;
+    const auto worldPosition = transform->GetWorldPosition();
+    const auto worldRotation = transform->GetWorldRotation();
+    const auto worldScale = transform->GetWorldScale();
+
+    std::vector<GameObject*> subtree;
+    std::unordered_set<GameObject*> visited;
+    CollectGameObjectSubtree(root, subtree, visited);
+    if (subtree.empty() || !visited.contains(&root))
+        return false;
+
+    ScopedFastAccessRebuildDeferral sourceRebuild(*this);
+    ScopedFastAccessRebuildDeferral destinationRebuild(destination);
+    root.DetachFromParent();
+    transform->SetWorldPosition(worldPosition);
+    transform->SetWorldRotation(worldRotation);
+    transform->SetWorldScale(worldScale);
+
+    for (auto* object : subtree)
+    {
+        if (object == nullptr)
+            continue;
+        for (const auto& component : object->GetComponents())
+            if (component)
+                OnComponentRemoved(component.get());
+        if (object->m_sceneComponentAddedListener != NLS::InvalidListenerID)
+            object->ComponentAddedEvent -= object->m_sceneComponentAddedListener;
+        if (object->m_sceneComponentRemovedListener != NLS::InvalidListenerID)
+            object->ComponentRemovedEvent -= object->m_sceneComponentRemovedListener;
+        object->m_sceneComponentAddedListener = NLS::InvalidListenerID;
+        object->m_sceneComponentRemovedListener = NLS::InvalidListenerID;
+    }
+    RemoveGameObjectsFromSceneList(visited);
+    return destination.AddGameObject(&root, AddGameObjectActivation::Deferred);
+}
+
+bool Scene::DestroyGameObjectImmediately(GameObject& p_target)
 {
 	const auto found = std::find_if(m_gameobject.begin(), m_gameobject.end(), [&p_target](Engine::GameObject* element)
 	{
@@ -470,18 +577,29 @@ void Scene::CollectGarbages()
     DestroyCollectedGameObjects(garbage);
 }
 
-Engine::GameObject* Scene::FindGameObjectByName(const std::string& p_name) const
-{
-	auto result = std::find_if(m_gameobject.begin(), m_gameobject.end(), [p_name](Engine::GameObject* element)
-	{ 
-		return element->GetName() == p_name;
-	});
+	void Scene::RebuildNameIndexIfDirty() const
+	{
+		if (!m_nameIndexDirty)
+			return;
 
-	if (result != m_gameobject.end())
-		return *result;
-	else
-		return nullptr;
-}
+		m_nameIndex.clear();
+		m_nameIndex.reserve(m_gameobject.size());
+		for (auto* object : m_gameobject)
+		{
+			// A destroyed-but-not-yet-collected object must not be found by name.
+			if (object == nullptr || !object->IsAlive())
+				continue;
+			m_nameIndex[object->GetName()].push_back(object);
+		}
+		m_nameIndexDirty = false;
+	}
+
+	Engine::GameObject* Scene::FindGameObjectByName(const std::string& p_name) const
+	{
+		RebuildNameIndexIfDirty();
+		const auto found = m_nameIndex.find(p_name);
+		return found != m_nameIndex.end() && !found->second.empty() ? found->second.front() : nullptr;
+	}
 
 Engine::GameObject* Scene::FindGameObjectByTag(const std::string & p_tag) const
 {
@@ -498,11 +616,14 @@ Engine::GameObject* Scene::FindGameObjectByTag(const std::string & p_tag) const
 
 std::vector<std::reference_wrapper<Engine::GameObject>> Scene::FindGameObjectsByName(const std::string & p_name) const
 {
-	std::vector<std::reference_wrapper<Engine::GameObject>> actors;
+	RebuildNameIndexIfDirty();
 
-	for (auto actor : m_gameobject)
+	std::vector<std::reference_wrapper<Engine::GameObject>> actors;
+	const auto found = m_nameIndex.find(p_name);
+	if (found != m_nameIndex.end())
 	{
-		if (actor->GetName() == p_name)
+		actors.reserve(found->second.size());
+		for (auto* actor : found->second)
 			actors.push_back(std::ref(*actor));
 	}
 
@@ -522,7 +643,7 @@ std::vector<std::reference_wrapper<Engine::GameObject>> Scene::FindGameObjectsBy
 	return actors;
 }
 
-Engine::Components::CameraComponent* Scene::FindMainCamera() const
+Engine::CameraComponent* Scene::FindMainCamera() const
 {
 	for (auto* camera : m_fastAccessComponents.cameras)
 	{
@@ -540,7 +661,7 @@ Engine::Components::CameraComponent* Scene::FindMainCamera() const
 	{
 		if (actor && actor->IsActive())
 		{
-			if (auto* camera = actor->GetComponent<Engine::Components::CameraComponent>())
+			if (auto* camera = actor->GetComponent<Engine::CameraComponent>())
 			{
 				return camera;
 			}
@@ -550,14 +671,14 @@ Engine::Components::CameraComponent* Scene::FindMainCamera() const
 	return nullptr;
 }
 
-void Scene::OnComponentAdded(Components::Component* p_compononent)
+void Scene::OnComponentAdded(Component* p_compononent)
 {
     RequestFastAccessComponentsRebuild();
     MarkRenderContentChanged();
     ComponentAddedEvent.Invoke(p_compononent);
 }
 
-void Scene::OnComponentRemoved(Components::Component* p_compononent)
+void Scene::OnComponentRemoved(Component* p_compononent)
 {
     if(p_compononent) ReleaseComponentPhysics(*p_compononent,*this);
     RequestFastAccessComponentsRebuild();
@@ -577,7 +698,7 @@ const std::vector<Engine::GameObject*>& Scene::GetGameObjects() const
 const Scene::FastAccessComponents& Scene::GetFastAccessComponents() const
 {
 	if (!m_fastAccessComponentsValid)
-		const_cast<Scene*>(this)->RebuildFastAccessComponents();
+		const_cast<class Scene*>(this)->RebuildFastAccessComponents();
 	return m_fastAccessComponents;
 }
 
@@ -645,13 +766,25 @@ void Scene::QueuePhysicsRemoval(const std::shared_ptr<Physics::PhysicsWorld2D>& 
     NotifyPhysicsChanged();
     if (!m_isPlaying && !m_isStopping && !m_synchronizingPhysics && !m_physicsMutationDeferralDepth) CommitPhysicsCommands();
 }
+void Scene::QueuePhysicsRemoval(const std::shared_ptr<Physics::PhysicsWorld>& world,Physics::JointHandle joint)
+{
+    if(!EnqueuePhysicsRemoval(m_physicsStructuralCommands,world,joint)) return;
+    NotifyPhysicsChanged();
+    if(!m_isPlaying && !m_isStopping && !m_synchronizingPhysics && !m_physicsMutationDeferralDepth) CommitPhysicsCommands();
+}
+void Scene::QueuePhysicsRemoval(const std::shared_ptr<Physics::PhysicsWorld2D>& world,Physics::JointHandle2D joint)
+{
+    if(!EnqueuePhysicsRemoval(m_physicsStructuralCommands,world,joint)) return;
+    NotifyPhysicsChanged();
+    if(!m_isPlaying && !m_isStopping && !m_synchronizingPhysics && !m_physicsMutationDeferralDepth) CommitPhysicsCommands();
+}
 size_t Scene::GetPendingPhysicsCommandCount() const
 {
     size_t count=0;
     for (const auto& buffer:m_physicsStructuralCommands) count+=buffer->GetPendingCount();
     return count;
 }
-Scene::PhysicsMutationDeferral::PhysicsMutationDeferral(Scene& scene) : m_scene(scene) { ++m_scene.m_physicsMutationDeferralDepth; }
+Scene::PhysicsMutationDeferral::PhysicsMutationDeferral(class Scene& scene) : m_scene(scene) { ++m_scene.m_physicsMutationDeferralDepth; }
 Scene::PhysicsMutationDeferral::~PhysicsMutationDeferral() { --m_scene.m_physicsMutationDeferralDepth; }
 bool Scene::TrySyncTransforms()
 {
@@ -709,9 +842,7 @@ void Scene::SetPhysicsInterpolationAlpha(double alpha)
 void Scene::ResetPhysicsInterpolation()
 {
     m_physicsInterpolationAlpha = 1;
-    const auto& components = GetFastAccessComponents();
-    for (auto* body : components.rigidbodies) if (body) body->ResetInterpolation();
-    for (auto* body : components.rigidbodies2D) if (body) body->ResetInterpolation();
+    VisitPhysicsControllers(*this,[](auto& controller){controller.ResetInterpolation();});
     MarkRenderContentChanged();
 }
 
@@ -732,18 +863,22 @@ PhysicsPresentationTransform Scene::CapturePhysicsPresentationTransform(const Ga
         bool hasController = false, hasPose = false;
         for (const auto& component : ancestor->GetComponents())
         {
-            if (auto* body = dynamic_cast<Components::RigidbodyComponent*>(component.get()); body && body->IsActiveAndEnabled())
+            if (auto* body = dynamic_cast<RigidbodyComponent*>(component.get()); body && body->IsActiveAndEnabled())
             {
                 hasController = true;
                 hasPose = body->TryGetPresentationPose(m_physicsInterpolationAlpha, authoring, presented);
                 break;
             }
-            if (auto* body = dynamic_cast<Components::Rigidbody2DComponent*>(component.get()); body && body->IsActiveAndEnabled())
+            if (auto* body = dynamic_cast<Rigidbody2DComponent*>(component.get()); body && body->IsActiveAndEnabled())
             {
                 hasController = true;
                 hasPose = body->TryGetPresentationPose(m_physicsInterpolationAlpha, authoring, presented);
                 break;
             }
+            if(auto* character=dynamic_cast<CharacterControllerComponent*>(component.get()); character && character->IsActiveAndEnabled())
+            { hasController=true; hasPose=character->TryGetPresentationPose(m_physicsInterpolationAlpha,authoring,presented); break; }
+            if(auto* character=dynamic_cast<CharacterController2DComponent*>(component.get()); character && character->IsActiveAndEnabled())
+            { hasController=true; hasPose=character->TryGetPresentationPose(m_physicsInterpolationAlpha,authoring,presented); break; }
         }
         if (!hasController) continue;
         if (!hasPose) return captured;
@@ -788,7 +923,7 @@ const std::shared_ptr<NLS::Physics::PhysicsWorld2D>& Scene::GetPhysicsWorld2D()
 void Scene::SynchronizePhysics()
 {
     NLS_PROFILE_NAMED_SCOPE("Scene::SynchronizePhysics");
-    const Assets::PhysicsAssetReadScope physicsAssetScope;
+    const PhysicsAssetReadScope physicsAssetScope;
     if (m_synchronizingPhysics || m_physicsMutationDeferralDepth) return;
     if (m_physicsStopPending) { Stop(); return; }
     struct SynchronizationScope
@@ -799,11 +934,19 @@ void Scene::SynchronizePhysics()
     } scope(m_synchronizingPhysics);
     CommitPhysicsCommands();
     const auto& components = GetFastAccessComponents();
-    const auto world2D = components.rigidbodies2D.empty() && components.physicsColliders2D.empty() ? PeekPhysicsWorld2D() : GetPhysicsWorld2D();
+    bool characters3D=false,characters2D=false;
+    for(const auto* object:GetGameObjects()) if(object)
+        for(const auto& component:object->GetComponents()) if(component && component->IsActiveAndEnabled())
+        {
+            characters3D=characters3D || dynamic_cast<CharacterControllerComponent*>(component.get())!=nullptr;
+            characters2D=characters2D || dynamic_cast<CharacterController2DComponent*>(component.get())!=nullptr;
+        }
+    const auto world2D = !characters2D && components.rigidbodies2D.empty() && components.physicsColliders2D.empty() ? PeekPhysicsWorld2D() : GetPhysicsWorld2D();
     const auto batch2D = world2D ? world2D->BeginMutationBatch() : nullptr;
     const auto& colliders = components.physicsColliders;
-    const auto& world = colliders.empty() && components.rigidbodies.empty() ? PeekPhysicsWorld() : GetPhysicsWorld();
+    const auto& world = !characters3D && colliders.empty() && components.rigidbodies.empty() ? PeekPhysicsWorld() : GetPhysicsWorld();
     const auto batch = world ? world->BeginMutationBatch() : nullptr;
+    PhysicsDetail::CommitCollisionSettings(*this);
     VisitPhysicsControllers(*this, [](auto& body) { body.Synchronize(); });
     for (auto* collider : components.physicsColliders2D) if (collider) collider->Synchronize();
 	for (auto* collider : colliders)
@@ -812,9 +955,10 @@ void Scene::SynchronizePhysics()
     CommitPhysicsCommands();
     if (m_physicsSettings.interpolate)
     {
-        for (auto* body : components.rigidbodies) if (body) body->RefreshInterpolation();
-        for (auto* body : components.rigidbodies2D) if (body) body->RefreshInterpolation();
+        VisitPhysicsControllers(*this,[](auto& controller){controller.RefreshInterpolation();});
     }
+    VisitPhysicsJoints(*this,[](auto& joint){joint.Synchronize();});
+    CommitPhysicsCommands();
 }
 
 void Scene::NotifyGameObjectDestroyed(GameObject& p_actor)
@@ -864,7 +1008,9 @@ void Scene::RemoveGameObjectsFromSceneList(const std::unordered_set<GameObject*>
         {
             return p_gameObjects.contains(element);
         }),
-        m_gameobject.end());
+		m_gameobject.end());
+	MarkNameIndexDirty();
+    MarkHierarchyChanged();
 }
 
 void Scene::DestroyGameObjectSubtree(GameObject& p_actor)
@@ -910,10 +1056,10 @@ void Scene::DestroyCollectedGameObjects(std::vector<GameObject*>& p_gameObjects)
 
 void Scene::RebuildFastAccessComponents()
 {
-    NLS::Base::Profiling::PerformanceStageScope rebuildScope(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+    NLS::Base::PerformanceStageScope rebuildScope(
+        NLS::Base::PerformanceStageDomain::Prefab,
         "SceneRebuildFastAccess",
-        NLS::Base::Profiling::PerformanceStageThread::Main);
+        NLS::Base::PerformanceStageThread::Main);
     rebuildScope.AddCounter("rebuildCount");
     rebuildScope.AddCounter("trackedObjectCount", m_gameobject.size());
 
@@ -950,13 +1096,13 @@ void Scene::RebuildFastAccessComponents()
             CollectExactComponents(*go, m_fastAccessComponents.sprites);
             for (const auto& component : go->GetComponents())
             {
-                if (auto* collider = dynamic_cast<Components::PhysicsColliderComponent*>(component.get()))
+                if (auto* collider = dynamic_cast<PhysicsColliderComponent*>(component.get()))
                     m_fastAccessComponents.physicsColliders.push_back(collider);
-                if (auto* body = dynamic_cast<Components::RigidbodyComponent*>(component.get()))
+                if (auto* body = dynamic_cast<RigidbodyComponent*>(component.get()))
                     m_fastAccessComponents.rigidbodies.push_back(body);
-                if (auto* body = dynamic_cast<Components::Rigidbody2DComponent*>(component.get()))
+                if (auto* body = dynamic_cast<Rigidbody2DComponent*>(component.get()))
                     m_fastAccessComponents.rigidbodies2D.push_back(body);
-                if (auto* collider = dynamic_cast<Components::PhysicsCollider2DComponent*>(component.get()))
+                if (auto* collider = dynamic_cast<PhysicsCollider2DComponent*>(component.get()))
                     m_fastAccessComponents.physicsColliders2D.push_back(collider);
             }
 
@@ -1014,4 +1160,3 @@ void Scene::EndFastAccessRebuildDeferral()
         RebuildFastAccessComponents();
     }
 }
-

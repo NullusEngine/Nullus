@@ -7,7 +7,7 @@
 #include "Rendering/Context/RenderScenePackage.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     struct NLS_RENDER_API RhiSubmissionFrame
     {
@@ -21,7 +21,7 @@ namespace NLS::Render::Context
         uint64_t recordedDrawCount = 0u;
         uint64_t recordedPassCount = 0u;
         uint64_t recordedWorkUnitCount = 0u;
-        RHI::RHICommandListSubmissionMetadata commandListSubmission;
+        RHICommandListSubmissionMetadata commandListSubmission;
         std::vector<ParallelDrawCommandBatchMetadata> parallelDrawCommandBatches;
         uint32_t parallelRecordingWorkerCount = 0u;
         uint64_t translatedWorkUnitCount = 0u;
@@ -115,8 +115,8 @@ namespace NLS::Render::Context
         uint64_t failedRetiredFrameCount = 0u;
         uint64_t droppedForSwapchainRecreationFrameCount = 0u;
         uint64_t latestDroppedForSwapchainRecreationFrameId = 0u;
-        Data::FramePublishState publishState = Data::FramePublishState::Direct;
-        Data::FrameRetirementState retirementState = Data::FrameRetirementState::Direct;
+        FramePublishState publishState = FramePublishState::Direct;
+        FrameRetirementState retirementState = FrameRetirementState::Direct;
         ThreadedFramePublishOrigin publishOrigin = ThreadedFramePublishOrigin::Unknown;
         RenderSceneAttribution renderSceneAttribution = RenderSceneAttribution::Unknown;
         RhiSubmissionAttribution rhiSubmissionAttribution = RhiSubmissionAttribution::Unknown;

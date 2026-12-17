@@ -7,7 +7,7 @@
 #include "Assets/AssetBrowserPresentation.h"
 #include "Icons/EditorIconCatalog.h"
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
     /**
     * The single authority for asset type -> icon id. Browser rows, file icons
@@ -16,7 +16,7 @@ namespace NLS::Editor::Assets
     * Priority for path-based lookups:
     *   plugin extension mapping
     *   -> language-specific extension (.cs/.lua)
-    *   -> Core::Assets::InferAssetType(path)
+    *   -> Core::InferAssetType(path)
     *   -> editor.icon.asset.default
     */
     class AssetIconResolver
@@ -24,23 +24,27 @@ namespace NLS::Editor::Assets
     public:
         static AssetIconResolver& Default();
 
-        Icons::IconId ResolveAssetType(NLS::Core::Assets::AssetType p_type) const;
-        Icons::IconId ResolvePath(std::string_view p_path) const;
-        Icons::IconId ResolveImporter(std::string_view p_importerId) const;
-        Icons::IconId ResolveBrowserType(AssetBrowserItemType p_type) const;
-        Icons::IconId ResolveThumbnailFallback(
+        IconId ResolveAssetType(NLS::Core::AssetType p_type) const;
+        IconId ResolvePath(std::string_view p_path) const;
+        IconId ResolveImporter(std::string_view p_importerId) const;
+        IconId ResolveBrowserType(AssetBrowserItemType p_type) const;
+        /// @brief Resolves the folder icon for an empty/non-empty folder.
+        /// @param empty Whether the folder has no assets.
+        /// @return Folder or folder-empty icon id.
+        IconId ResolveFolderIcon(bool empty) const;
+        IconId ResolveThumbnailFallback(
             AssetThumbnailKind p_kind,
             std::string_view p_sourcePath = {}) const;
 
         // Plugins may override extension/importer mappings without touching the
         // Runtime AssetType enum. Keys are case-insensitive; extensions may be
         // passed with or without a leading dot.
-        void RegisterExtension(std::string_view p_extension, Icons::IconId p_icon);
-        void RegisterImporter(std::string_view p_importerId, Icons::IconId p_icon);
+        void RegisterExtension(std::string_view p_extension, IconId p_icon);
+        void RegisterImporter(std::string_view p_importerId, IconId p_icon);
         void ClearPluginMappings();
 
         // Null-terminated id for legacy APIs that return const char*.
-        static const char* IconIdCString(Icons::IconId p_icon) { return p_icon.value.data(); }
+        static const char* IconIdCString(IconId p_icon) { return p_icon.value.data(); }
 
     private:
         static std::string NormalizeExtension(std::string_view p_extension);

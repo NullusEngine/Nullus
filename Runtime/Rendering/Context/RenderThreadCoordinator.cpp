@@ -14,7 +14,7 @@
 #include "Rendering/RHI/Core/RHIDevice.h"
 #include "Rendering/Settings/GraphicsBackendUtils.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     namespace
     {
@@ -46,7 +46,7 @@ namespace NLS::Render::Context
                 request.state->beginAttempted = true;
                 request.state->beginInProgress = false;
                 request.state->beginSucceeded = false;
-                request.state->resultCode = RHI::RHIReadbackStatusCode::BackendFailure;
+                request.state->resultCode = RHIReadbackStatusCode::BackendFailure;
                 request.state->resultMessage = diagnostic;
                 request.state->completion.reset();
             }
@@ -167,8 +167,8 @@ namespace NLS::Render::Context
             ++impl.frameTelemetry.publishedFrameCount;
             impl.frameTelemetry.latestPublishedFrameId = packet.frameId;
             impl.frameTelemetry.publishOrigin = ThreadedFramePublishOrigin::PreparedBuilder;
-            impl.frameTelemetry.publishState = Data::FramePublishState::Open;
-            impl.frameTelemetry.retirementState = Data::FrameRetirementState::Pending;
+            impl.frameTelemetry.publishState = FramePublishState::Open;
+            impl.frameTelemetry.retirementState = FrameRetirementState::Pending;
         }
         pending->complete = [lifetime, implPtr = &impl, swapchain = packet.targetsSwapchain]
         {

@@ -6,7 +6,7 @@ This page walks through building Nullus from scratch: dependencies, the three pl
 
 | Dependency | Requirement | Notes |
 | --- | --- | --- |
-| Git | Any recent version | Submodules must be fetched |
+| Git | Any recent version | Used to fetch the repository and version information; submodules are no longer involved |
 | CMake | 3.22 or newer | Minimum required by the project and Box2D 3.2.0 |
 | C++ compiler | C++20 capable | MSVC (VS 2022) on Windows, GCC/Clang on Linux, Xcode toolchain on macOS |
 | Python | 3.8 or newer | Used by the dependency setup scripts |
@@ -18,8 +18,9 @@ This page walks through building Nullus from scratch: dependencies, the three pl
 ```bash
 git clone https://github.com/NullusEngine/Nullus.git
 cd Nullus
-git submodule update --init --recursive
 ```
+
+The repository carries no third-party sources and no git submodules. Every dependency is described by `ThirdParty/dependencies.json`; on the first configure CMake downloads each `(url, sha256)` archive into `ThirdParty/.cache/` and performs no network access afterwards. For an offline build with a cold cache, configure with `-DNLS_THIRD_PARTY_AUTO_DOWNLOAD=OFF` so the missing archive fails the configure instead of degrading silently.
 
 ## Preparing dependencies
 
@@ -37,22 +38,40 @@ Linux / macOS:
 
 The scripts prepare third-party content inside the repository working tree and do not require elevated system permissions. The .NET SDK follows the same repository-local policy.
 
+To enable Autodesk FBX import, prepare the FBX SDK with `SetupDependencies` and configure with `-DNLS_ENABLE_AUTODESK_FBX_SDK=ON`. Add `-DNLS_REQUIRE_BUNDLED_FBX_SDK=ON` to make a missing SDK a configuration error. See [the FBX SDK setup guide](../../../ThirdParty/FBX/README.md) for the bundled layout and license requirements.
+
 ## Building
 
 ### Windows
 
-```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Debug --target Editor Launcher
-```
-
-The repository also ships a wrapper that creates `build/windows`, derives MSBuild parallelism from the CPU count, and restores the MetaParser project when needed:
+To build the editor and launcher, open a regular PowerShell session at the repository root.
 
 ```powershell
-build_windows.bat Debug x64
+$env:NLS_BUILD_TARGETS = "Editor Launcher"
+.\build_windows.bat Debug x64
 ```
 
-Environment variables: `NLS_BUILD_JOBS` overrides MSBuild parallelism, `NLS_MSVC_MP_JOBS` limits target-internal `/MP` compilers, and `NLS_BUILD_TARGETS` restricts the build to named targets.
+The script loads MSVC in its own process and uses Ninja Multi-Config by default. Install Desktop development with C++ and C++ CMake tools for Windows in VS 2022, or use a VS developer prompt for the target architecture with `cl`, `cmake` and `ninja` available. The first build configures the project. Later builds reuse the cache. Omitting both arguments selects Debug and x64. Run `Remove-Item Env:NLS_BUILD_TARGETS` to clear the selection above and build all default targets.
+
+Debug and Release share `Build-ninja` on x64. Run `.\build_windows.bat Release` to switch configurations. ARM64 requires the matching MSVC tools and uses `Build-ninja-arm64`. The default limit is 24 concurrent tasks. Set `$env:NLS_BUILD_JOBS = "8"` to reduce memory usage. See [Build options](../reference/build-options.md) for other settings.
+
+To use CMake directly, run the same preset in a VS 2022 x64 developer prompt.
+
+```powershell
+cmake --preset windows-ninja
+cmake --build --preset windows-ninja --config Release --target Editor
+```
+
+The Windows x64 Ninja preset precompiles frequently used editor asset headers. For an existing build directory, run `cmake --preset windows-ninja` once in a VS developer prompt to apply the setting. Switching rebuilds the files that use this precompiled header. Subsequent source edits require less parsing, but edits to `AssetDatabase.h` or its dependencies trigger wider rebuilds. If you frequently edit these headers or have limited memory, run `cmake --preset windows-ninja -DNLS_ENABLE_EDITOR_ASSET_PCH=OFF` to keep only the base precompiled header.
+
+#### Visual Studio solution
+
+To generate `build/Nullus.sln`, select the VS 2022 x64 preset explicitly. It enables parallel reflection generation and MSVC `/MP8`, with up to three concurrent projects in the command-line build. Build with VS and Ninja one at a time because the separate build trees share generated reflection files and application outputs.
+
+```powershell
+cmake --preset windows-parallel
+cmake --build --preset windows-parallel --config Release --target Editor
+```
 
 ### Linux
 
@@ -63,6 +82,8 @@ Environment variables: `NLS_BUILD_JOBS` overrides MSBuild parallelism, `NLS_MSVC
 
 The script creates `build/linux`, prefers `gcc`/`g++` when `CC`/`CXX` are unset, and exports `compile_commands.json`.
 
+Repeated calls with the same configuration reuse the existing CMake cache. Switching Debug/Release or `NLS_CMAKE_OPTIONS` triggers a configure. Use a separate build directory to switch generators. Changes to CMake files are still detected automatically by the generator.
+
 ### macOS
 
 ```bash
@@ -70,6 +91,8 @@ The script creates `build/linux`, prefers `gcc`/`g++` when `CC`/`CXX` are unset,
 ```
 
 macOS builds default to the Metal backend. Metal is not supported on non-Apple platforms and cannot be reached through a null-device fallback.
+
+Repeated calls reuse the existing CMake cache. Changing `NLS_CMAKE_OPTIONS` triggers a configure, and changes to CMake files are still detected automatically by the generator.
 
 ### WSL and Vulkan
 
@@ -80,6 +103,8 @@ macOS builds default to the Metal backend. Metal is not supported on non-Apple p
 
 This uses the `build/wsl-vulkan` directory. `--install-deps` installs the Vulkan/GLFW/Ninja prerequisites, and `--run-editor` starts a Debug editor smoke run after both configurations build.
 
+Debug and Release use separate build directories and reuse matching caches on later runs. Changes to CMake files are still detected automatically by the generator. Set `NLS_FORCE_CMAKE_CONFIGURE=1` to force configuration.
+
 ## Build targets
 
 | Target | Purpose |
@@ -88,6 +113,7 @@ This uses the `build/wsl-vulkan` directory. `--install-deps` installs the Vulkan
 | `Game` | The game runtime |
 | `Launcher` | Project launcher |
 | `NullusBuild` | Headless packaging CLI and shared build pipeline |
+| `NullusRegressionTests` | Build all regular CTest executables with `NLS_BUILD_TESTS=ON`. Run `ctest --test-dir Build-tests -C Debug -j 4 -LE performance --output-on-failure --no-tests=error` in the configured build tree. |
 | `NullusUnitTests` | Behavior tests (needs `NLS_BUILD_TESTS=ON`) |
 | `NullusGpuTests` | Consolidated GPU tests (needs `NLS_BUILD_TESTS=ON`) |
 | `NullusBuildTests` / `NullusPropertyControlsTests` | Packaging and UI dependency boundary tests |
@@ -153,7 +179,6 @@ Lower the parallelism:
 
 ```bat
 set NLS_BUILD_JOBS=8
-set NLS_MSVC_MP_JOBS=4
 build_windows.bat Debug x64
 ```
 

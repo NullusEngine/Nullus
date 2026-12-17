@@ -25,7 +25,7 @@ namespace NLS::meta
                 IsDynamic
             };
 
-            ctor.m_meta = meta;
+            ctor.m_meta.Assign(meta);
 
             if (IsDynamic)
                 dynamicConstructors.emplace( signature, ctor );
@@ -75,7 +75,7 @@ namespace NLS::meta
                 !methodSetter ? nullptr : new SetterType( methodSetter )
             );
 
-            fields.back( ).m_meta = meta;
+            fields.back( ).m_meta.Assign(meta);
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -109,7 +109,7 @@ namespace NLS::meta
                 !methodSetter ? nullptr : new SetterType( methodSetter )    
             );
 
-            fields.back( ).m_meta = meta;
+            fields.back( ).m_meta.Assign(meta);
         }
 
         template<typename ClassType, typename FieldType, typename GetterReturnType>
@@ -135,7 +135,7 @@ namespace NLS::meta
                 !fieldSetter ? nullptr : new FieldSetter<ClassType, FieldType, false>( fieldSetter )   
             );
 
-            fields.back( ).m_meta = meta;
+            fields.back( ).m_meta.Assign(meta);
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -163,7 +163,7 @@ namespace NLS::meta
                 !fieldSetter ? nullptr : new FieldSetter<ClassType, FieldType, false>( fieldSetter )  
             );
 
-            fields.back( ).m_meta = meta;
+            fields.back( ).m_meta.Assign(meta);
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -191,7 +191,7 @@ namespace NLS::meta
                 !methodSetter ? nullptr : new SetterType( methodSetter )
             );
 
-            fields.back( ).m_meta = meta;
+            fields.back( ).m_meta.Assign(meta);
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -212,7 +212,7 @@ namespace NLS::meta
                 !fieldSetter ? nullptr : new FieldSetter<ClassType, FieldType, false>( fieldSetter ) 
             );
 
-            fields.back( ).m_meta = meta;
+            fields.back( ).m_meta.Assign(meta);
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -246,7 +246,7 @@ namespace NLS::meta
                 !functionSetter ? nullptr : new SetterType( functionSetter )
             );
 
-            fields.back( ).m_meta = meta;
+            fields.back( ).m_meta.Assign(meta);
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -280,7 +280,7 @@ namespace NLS::meta
                 !functionSetter ? nullptr : new SetterType( functionSetter )
             );
 
-            fields.back( ).m_meta = meta;
+            fields.back( ).m_meta.Assign(meta);
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -303,7 +303,7 @@ namespace NLS::meta
                 NLS_TYPEOF( ClassType )
             );
 
-            staticFields.back( ).m_meta = meta;
+            staticFields.back( ).m_meta.Assign(meta);
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -324,7 +324,7 @@ namespace NLS::meta
                 NLS_TYPEOF( ClassType )
             );
 
-            staticFields.back( ).m_meta = meta;
+            staticFields.back( ).m_meta.Assign(meta);
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -345,7 +345,7 @@ namespace NLS::meta
                 NLS_TYPEOF( ClassType )
             );
 
-            staticFields.back( ).m_meta = meta;
+            staticFields.back( ).m_meta.Assign(meta);
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -364,7 +364,7 @@ namespace NLS::meta
                 NLS_TYPEOF( ClassType )
             );
 
-            staticFields.back( ).m_meta = meta;
+            staticFields.back( ).m_meta.Assign(meta);
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -389,7 +389,7 @@ namespace NLS::meta
         {
             Method meth( name, method );
 
-            meth.m_meta = meta;
+            meth.m_meta.Assign(meta);
 
             methods[ name ].emplace( meth.GetSignature( ), meth );
         }
@@ -405,7 +405,7 @@ namespace NLS::meta
         {
             Function fn( name, function, NLS_TYPEOF( ClassType ) );
 
-            fn.m_meta = meta;
+            fn.m_meta.Assign(meta);
 
             staticMethods[ name ].emplace( fn.GetSignature( ), fn );
         }

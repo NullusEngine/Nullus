@@ -10,18 +10,18 @@
 #include "Reflection/Macros.h"
 #include "Components/SkyBoxComponent.generated.h"
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
 	/**
 	* A MeshRenderer makes a mesh renderable in the world.
 	*/
-	CLASS(NLS_ENGINE_API SkyBoxComponent, DisallowMultipleComponent) : public Component
+	CLASS(NLS_ENGINE_API SkyBoxComponent, Tag("DisallowMultipleComponent"), Icon("editor.icon.asset.material")) : public Component
 	{
     public:
 		GENERATED_BODY()
-        using Mesh = Render::Resources::Mesh;
-        using Material = Render::Resources::Material;
-        using TextureCube = Render::Resources::TextureCube;
+        using Mesh = Render::Mesh;
+        using Material = Render::Material;
+        using TextureCube = Render::TextureCube;
 
         ENUM(SkyMode)
         {

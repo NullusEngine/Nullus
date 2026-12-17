@@ -1,4 +1,5 @@
 #include "Rendering/Assets/DistanceFieldBuilder.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +17,7 @@
 #include "Rendering/Assets/DistanceFieldBuildService.h"
 #include "Rendering/Assets/SceneImportPipeline.h"
 
-namespace NLS::Render::DistanceField
+namespace NLS::Render
 {
     // Preserve the previous scalar algorithm as an independent numerical oracle.
 #if defined(NLS_ENABLE_TEST_HOOKS)
@@ -171,7 +172,7 @@ namespace NLS::Render::DistanceField
         { try { result.resolutionScale=std::stof(it->second); } catch(...) { result.resolutionScale=0; } }
         if(const auto it=settings.find("DISTANCE_FIELD_TWO_SIDED");it!=settings.end()) result.twoSided=it->second=="true" || it->second=="1";
         std::error_code ec;
-        if(!projectRoot.empty() && std::filesystem::is_directory(projectRoot,ec))
+        if(!projectRoot.empty() && NLS::Core::FilesystemQuery::IsDirectory(projectRoot).value)
         {
             std::vector<std::filesystem::path> files;
             for(std::filesystem::directory_iterator it(projectRoot,ec),end;!ec && it!=end;it.increment(ec))
@@ -190,10 +191,10 @@ namespace NLS::Render::DistanceField
         return result;
     }
 
-    bool AppendDistanceFieldPayloads(const std::string& key,std::span<const Assets::MeshArtifactData> sections,
-        const DistanceFieldBuildSettings& settings,std::vector<NLS::Core::Assets::ArtifactPayload>& payloads,
+    bool AppendDistanceFieldPayloads(const std::string& key,std::span<const MeshArtifactData> sections,
+        const DistanceFieldBuildSettings& settings,std::vector<NLS::Core::ArtifactPayload>& payloads,
         std::vector<std::string>& diagnostics,const std::atomic_bool* cancellation,
-        const NLS::Core::Assets::IArtifactWriteCancellation* importCancellation)
+        const NLS::Core::IArtifactWriteCancellation* importCancellation)
     {
         auto result=BuildMeshDistanceField(sections,settings,cancellation,importCancellation);
         diagnostics.insert(diagnostics.end(),result.diagnostics.begin(),result.diagnostics.end());
@@ -203,23 +204,23 @@ namespace NLS::Render::DistanceField
         for(uint32_t i=0;i<2;++i)
         {
             asset.mipPaths[i]=DistanceFieldSubAssetKey(key,i);
-            auto bytes=SerializeDistanceFieldMip(asset.mips[i]);
+            auto bytes=SerializeDistanceFieldMipPayload(asset.mips[i]);
             if(bytes.empty()) return false;
-            payloads.push_back({asset.mipPaths[i],NLS::Core::Assets::ArtifactType::MeshDistanceField,
+            payloads.push_back({asset.mipPaths[i],NLS::Core::ArtifactType::MeshDistanceField,
                 "mesh-distance-field-mip",key+" Distance Field Mip "+std::to_string(i),
                 std::filesystem::path("distancefields")/(asset.buildIdentity+"-mip"+std::to_string(i)+".nldf"),std::move(bytes)});
         }
-        auto bytes=SerializeDistanceFieldArtifact(asset);
+        auto bytes=SerializeDistanceFieldArtifactPayload(asset);
         if(bytes.empty()) return false;
-        payloads.push_back({DistanceFieldSubAssetKey(key),NLS::Core::Assets::ArtifactType::MeshDistanceField,
+        payloads.push_back({DistanceFieldSubAssetKey(key),NLS::Core::ArtifactType::MeshDistanceField,
             "mesh-distance-field",key+" Distance Field",std::filesystem::path("distancefields")/(asset.buildIdentity+"-main.nldf"),std::move(bytes)});
         return true;
     }
 
-    bool AppendDistanceFieldModelPayloads(const Assets::ImportedScene& scene,
-        const std::map<std::string,Assets::MeshArtifactData>& meshes,const DistanceFieldBuildSettings& settings,
-        std::vector<NLS::Core::Assets::ArtifactPayload>& payloads,std::vector<std::string>& diagnostics,
-        const std::atomic_bool* cancellation,const NLS::Core::Assets::IArtifactWriteCancellation* importCancellation,
+    bool AppendDistanceFieldModelPayloads(const ImportedScene& scene,
+        const std::map<std::string,MeshArtifactData>& meshes,const DistanceFieldBuildSettings& settings,
+        std::vector<NLS::Core::ArtifactPayload>& payloads,std::vector<std::string>& diagnostics,
+        const std::atomic_bool* cancellation,const NLS::Core::IArtifactWriteCancellation* importCancellation,
         const DistanceFieldModelBuildOptions* options)
     {
         const auto source=DescribeDistanceFieldSource(scene,meshes);
@@ -228,7 +229,7 @@ namespace NLS::Render::DistanceField
         if(std::any_of(source.meshes.begin(),source.meshes.end(),[](const auto& m){return m.participates && m.geometryIdentity.empty();}))
         {diagnostics.push_back("Distance field source geometry is invalid");return false;}
         auto request=options?*options:DistanceFieldModelBuildOptions{};
-        request.loadMesh=[&](const std::string& key)->std::optional<Assets::MeshArtifactData>
+        request.loadMesh=[&](const std::string& key)->std::optional<MeshArtifactData>
         {const auto it=meshes.find(key);return it==meshes.end()?std::nullopt:std::optional(it->second);};
         auto built=DistanceFieldBuildService::Build(source,settings,request,cancellation,importCancellation);
         diagnostics.insert(diagnostics.end(),built.diagnostics.begin(),built.diagnostics.end());
@@ -238,9 +239,9 @@ namespace NLS::Render::DistanceField
     }
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
-    DistanceFieldBuildResult BuildReferenceMeshDistanceField(std::span<const Assets::MeshArtifactData> sections,
+    DistanceFieldBuildResult BuildReferenceMeshDistanceField(std::span<const MeshArtifactData> sections,
         const DistanceFieldBuildSettings& settings,const std::atomic_bool* cancellation,
-        const NLS::Core::Assets::IArtifactWriteCancellation* importCancellation)
+        const NLS::Core::IArtifactWriteCancellation* importCancellation)
     {
         DistanceFieldBuildResult result;
         const auto cancelled=[&]() { return (cancellation && cancellation->load(std::memory_order_relaxed)) ||
@@ -296,7 +297,7 @@ namespace NLS::Render::DistanceField
         bvh.Build(0,static_cast<uint32_t>(bvh.triangles.size()));
         auto asset=std::make_shared<MeshDistanceFieldArtifact>();
         asset->twoSided=settings.twoSided;
-        asset->buildIdentity=NLS::Core::Assets::ToHexString(NLS::Core::Assets::ComputeSha256(identity.data(),identity.size()));
+        asset->buildIdentity=NLS::Core::ToHexString(NLS::Core::ComputeSha256(identity.data(),identity.size()));
         V size=bvh.nodes[0].hi-bvh.nodes[0].lo;
         const float longest=(std::max)({size.x,size.y,size.z});
         const uint32_t resolution=std::clamp(uint32_t(std::ceil(settings.maxResolution*settings.resolutionScale)),7u,512u);

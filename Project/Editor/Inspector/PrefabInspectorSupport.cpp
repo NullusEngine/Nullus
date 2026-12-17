@@ -1,4 +1,5 @@
 #include "Inspector/PrefabInspectorSupport.h"
+#include "Core/Filesystem/FileSystem.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -12,7 +13,7 @@
 #include <unordered_set>
 #include <utility>
 
-#include <Assets/AssetDatabaseFacade.h>
+#include <Assets/AssetDatabase.h>
 #include <Assets/PrefabUtilityFacade.h>
 #include <Components/Component.h>
 #include <GameObject.h>
@@ -23,32 +24,33 @@
 #include "Core/Context.h"
 #include "Core/EditorActions.h"
 #include "Inspector/NativeReflectionAdapter.h"
+#include "Inspector/PropertyTypeTraits.h"
 #include "Undo/EditorUndoMutationContext.h"
 #include "Undo/EditorUndoService.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 namespace
 {
-using NLS::Engine::Assets::PrefabArtifact;
-using NLS::Engine::Components::Component;
+using NLS::Engine::PrefabArtifact;
+using NLS::Engine::Component;
 using NLS::Engine::GameObject;
-using NLS::Engine::Serialize::ObjectGraphDocument;
-using NLS::Engine::Serialize::ObjectId;
-using NLS::Engine::Serialize::ObjectRecord;
-using NLS::Engine::Serialize::PatchOperation;
-using NLS::Engine::Serialize::PatchOperationType;
-using NLS::Core::Assets::AssetId;
+using NLS::Engine::ObjectGraphDocument;
+using NLS::Engine::ObjectId;
+using NLS::Engine::ObjectRecord;
+using NLS::Engine::PatchOperation;
+using NLS::Engine::PatchOperationType;
+using NLS::Core::AssetId;
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
-Assets::PrefabInstanceRegistry* g_testInstanceRegistry = nullptr;
+PrefabInstanceRegistry* g_testInstanceRegistry = nullptr;
 std::filesystem::path g_testProjectAssetsPath;
 uint64_t g_markerDiscoveryCount = 0u;
 #endif
 
 struct PrefabInspectorServices
 {
-    Assets::PrefabInstanceRegistry* instanceRegistry = nullptr;
+    PrefabInstanceRegistry* instanceRegistry = nullptr;
     std::filesystem::path projectAssetsPath;
 };
 
@@ -59,21 +61,21 @@ std::optional<PrefabInspectorServices> ResolvePrefabInspectorServices()
         return PrefabInspectorServices {g_testInstanceRegistry, g_testProjectAssetsPath};
 #endif
 
-    if (!NLS::Core::ServiceLocator::Contains<Core::Context>())
+    if (!NLS::Core::ServiceLocator::Contains<Context>())
         return std::nullopt;
 
-    auto& context = NLS::Core::ServiceLocator::Get<Core::Context>();
+    auto& context = NLS::Core::ServiceLocator::Get<Context>();
     return PrefabInspectorServices {&context.prefabInstanceRegistry, context.projectAssetsPath};
 }
 
 struct PrefabOverrideSnapshot
 {
-    Assets::PrefabInstanceRecord* instance = nullptr;
+    PrefabInstanceRecord* instance = nullptr;
     std::shared_ptr<const PrefabArtifact> source;
-    std::vector<Assets::PrefabOverrideDescriptor> overrides;
+    std::vector<PrefabOverrideDescriptor> overrides;
 };
 
-using PrefabSnapshotCache = std::unordered_map<Assets::PrefabInstanceRecord*, PrefabOverrideSnapshot>;
+using PrefabSnapshotCache = std::unordered_map<PrefabInstanceRecord*, PrefabOverrideSnapshot>;
 
 // An Inspector selection handle is only valid for the frame in which it is
 // resolved. Prefab history instead identifies an instance by the ObjectGraph
@@ -97,7 +99,7 @@ struct PrefabInstanceUndoSnapshot
 {
     PrefabInstanceUndoIdentity identity;
     std::vector<PatchOperation> localPatches;
-    std::vector<Assets::PrefabOverrideDescriptor> overrides;
+    std::vector<PrefabOverrideDescriptor> overrides;
 };
 
 struct PrefabInspectorUndoState
@@ -106,7 +108,7 @@ struct PrefabInspectorUndoState
     AssetId prefabAssetId;
     std::string prefabSubAssetKey;
     std::string sourceAssetPath;
-    Undo::UndoScopeId ownerScope;
+    UndoScopeId ownerScope;
     bool sourceChanged = false;
     std::string sourceBefore;
     std::string sourceAfter;
@@ -115,7 +117,7 @@ struct PrefabInspectorUndoState
     // PrefabOverrideDescriptor contains only ObjectGraph identities and
     // serialized patch payloads. It is safe to retain for the command's first
     // Redo, unlike the live inspector snapshot that produced it.
-    std::vector<Assets::PrefabOverrideDescriptor> requestedOverrides;
+    std::vector<PrefabOverrideDescriptor> requestedOverrides;
 };
 
 GameObject* ResolveGameObject(const InspectorTargetHandle& handle)
@@ -145,21 +147,21 @@ std::vector<ObjectId> GetOwnedReferences(const ObjectRecord& record, const std::
         return candidate.name == propertyName;
     });
     if (property == record.properties.end() ||
-        property->value.GetKind() != NLS::Engine::Serialize::PropertyValue::Kind::Array)
+        property->value.GetKind() != NLS::Engine::PropertyValue::Kind::Array)
     {
         return result;
     }
 
     for (const auto& value : property->value.GetArray())
     {
-        if (value.GetKind() == NLS::Engine::Serialize::PropertyValue::Kind::OwnedReference)
+        if (value.GetKind() == NLS::Engine::PropertyValue::Kind::OwnedReference)
             result.push_back(value.GetObjectId());
     }
     return result;
 }
 
 std::optional<ObjectId> FindSourceObject(
-    const Assets::PrefabInstanceRecord& instance,
+    const PrefabInstanceRecord& instance,
     const GameObject& gameObject)
 {
     const auto found = instance.sourceByInstanceObject.find(&gameObject);
@@ -169,7 +171,7 @@ std::optional<ObjectId> FindSourceObject(
 }
 
 std::optional<ObjectId> FindSourceComponent(
-    const Assets::PrefabInstanceRecord& instance,
+    const PrefabInstanceRecord& instance,
     const PrefabArtifact& source,
     const Component& component)
 {
@@ -210,7 +212,7 @@ std::optional<ObjectId> FindSourceComponent(
     return std::nullopt;
 }
 
-std::shared_ptr<const PrefabArtifact> BuildSourceArtifact(const Assets::PrefabInstanceRecord& instance)
+std::shared_ptr<const PrefabArtifact> BuildSourceArtifact(const PrefabInstanceRecord& instance)
 {
     if (instance.sharedSourcePrefab != nullptr)
         return instance.sharedSourcePrefab;
@@ -248,7 +250,7 @@ PrefabOverrideSnapshot* ResolveSnapshot(
     if (snapshot.source == nullptr || snapshot.source->graph.objects.empty())
         return nullptr;
 
-    snapshot.overrides = Assets::PrefabUtilityFacade().GetPrefabOverridesForObject(
+    snapshot.overrides = PrefabUtilityFacade().GetPrefabOverridesForObject(
         *snapshot.source,
         *instance,
         *owner,
@@ -256,10 +258,10 @@ PrefabOverrideSnapshot* ResolveSnapshot(
     return &cache.emplace(instance, std::move(snapshot)).first->second;
 }
 
-bool IsStructuralOverride(const Assets::PrefabOverrideDescriptor& descriptor)
+bool IsStructuralOverride(const PrefabOverrideDescriptor& descriptor)
 {
-    return descriptor.kind != Assets::PrefabOverrideKind::Property &&
-        descriptor.kind != Assets::PrefabOverrideKind::DefaultOverride &&
+    return descriptor.kind != PrefabOverrideKind::Property &&
+        descriptor.kind != PrefabOverrideKind::DefaultOverride &&
         descriptor.patch.type != PatchOperationType::ReplaceProperty;
 }
 
@@ -273,7 +275,7 @@ bool IsSamePatchIdentity(const PatchOperation& left, const PatchOperation& right
         (!left.hasIndex || left.index == right.index);
 }
 
-std::vector<Assets::PrefabOverrideDescriptor> CollectOverridesForNode(
+std::vector<PrefabOverrideDescriptor> CollectOverridesForNode(
     const PropertyNode& node,
     PrefabOverrideSnapshot& snapshot)
 {
@@ -295,7 +297,7 @@ std::vector<Assets::PrefabOverrideDescriptor> CollectOverridesForNode(
     const auto sourceComponent = component != nullptr
         ? FindSourceComponent(*snapshot.instance, *snapshot.source, *component)
         : std::optional<ObjectId> {};
-    std::vector<Assets::PrefabOverrideDescriptor> result;
+    std::vector<PrefabOverrideDescriptor> result;
     for (const auto& descriptor : snapshot.overrides)
     {
         if (node.isComponent)
@@ -322,8 +324,8 @@ std::vector<Assets::PrefabOverrideDescriptor> CollectOverridesForNode(
             continue;
 
         const auto sourceObject = sourceComponent.has_value() ? *sourceComponent : *sourceOwner;
-        if ((descriptor.kind == Assets::PrefabOverrideKind::Property ||
-                descriptor.kind == Assets::PrefabOverrideKind::DefaultOverride) &&
+        if ((descriptor.kind == PrefabOverrideKind::Property ||
+                descriptor.kind == PrefabOverrideKind::DefaultOverride) &&
             descriptor.patch.type == PatchOperationType::ReplaceProperty &&
             descriptor.sourceObject == sourceObject &&
             descriptor.propertyPath == node.fieldName)
@@ -342,7 +344,7 @@ void RefreshNodeOverrides(PropertyNode& node, PrefabOverrideQuery& query)
         RefreshNodeOverrides(child, query);
 }
 
-std::string DescribeFailure(const Assets::PrefabOperationResult& result)
+std::string DescribeFailure(const PrefabOperationResult& result)
 {
     if (!result.diagnostics.empty())
     {
@@ -353,7 +355,7 @@ std::string DescribeFailure(const Assets::PrefabOperationResult& result)
 }
 
 bool MatchesUndoState(
-    const Assets::PrefabInstanceRecord& instance,
+    const PrefabInstanceRecord& instance,
     const PrefabInspectorUndoState& state)
 {
     return !instance.unpacked &&
@@ -362,7 +364,7 @@ bool MatchesUndoState(
 }
 
 std::optional<PrefabInstanceUndoIdentity> MakePrefabInstanceUndoIdentity(
-    const Assets::PrefabInstanceRecord& instance)
+    const PrefabInstanceRecord& instance)
 {
     if (instance.instanceRoot == nullptr)
         return std::nullopt;
@@ -376,7 +378,7 @@ std::optional<PrefabInstanceUndoIdentity> MakePrefabInstanceUndoIdentity(
             rootObject = sourceRoot->second;
     }
 
-    const int64_t rootFileId = NLS::Engine::Serialize::MakeLocalIdentifierInFile(rootObject);
+    const int64_t rootFileId = NLS::Engine::MakeLocalIdentifierInFile(rootObject);
     if (!rootObject.IsValid() || rootFileId == 0)
         return std::nullopt;
 
@@ -384,7 +386,7 @@ std::optional<PrefabInstanceUndoIdentity> MakePrefabInstanceUndoIdentity(
 }
 
 bool MatchesPrefabInstanceUndoIdentity(
-    const Assets::PrefabInstanceRecord& instance,
+    const PrefabInstanceRecord& instance,
     const PrefabInstanceUndoIdentity& identity)
 {
     const auto current = MakePrefabInstanceUndoIdentity(instance);
@@ -392,7 +394,7 @@ bool MatchesPrefabInstanceUndoIdentity(
 }
 
 std::optional<PrefabInstanceUndoSnapshot> CaptureInstanceUndoSnapshot(
-    const Assets::PrefabInstanceRecord& instance)
+    const PrefabInstanceRecord& instance)
 {
     const auto identity = MakePrefabInstanceUndoIdentity(instance);
     if (!identity.has_value())
@@ -403,12 +405,12 @@ std::optional<PrefabInstanceUndoSnapshot> CaptureInstanceUndoSnapshot(
     snapshot.localPatches = instance.localPatches;
     const auto source = BuildSourceArtifact(instance);
     if (source != nullptr)
-        snapshot.overrides = Assets::PrefabUtilityFacade().GetPrefabOverrides(*source, instance, true);
+        snapshot.overrides = PrefabUtilityFacade().GetPrefabOverrides(*source, instance, true);
     return snapshot;
 }
 
 std::vector<PrefabInstanceUndoSnapshot> CaptureInstanceUndoSnapshots(
-    Assets::PrefabInstanceRegistry& instanceRegistry,
+    PrefabInstanceRegistry& instanceRegistry,
     const AssetId prefabAssetId,
     const std::string& prefabSubAssetKey)
 {
@@ -423,8 +425,8 @@ std::vector<PrefabInstanceUndoSnapshot> CaptureInstanceUndoSnapshots(
     return snapshots;
 }
 
-Assets::PrefabInstanceRecord* ResolveUndoInstance(
-    Assets::PrefabInstanceRegistry& instanceRegistry,
+PrefabInstanceRecord* ResolveUndoInstance(
+    PrefabInstanceRegistry& instanceRegistry,
     const PrefabInstanceUndoSnapshot& snapshot,
     const PrefabInspectorUndoState& state)
 {
@@ -465,8 +467,8 @@ bool IsPrefabUndoStateValid(const PrefabInspectorUndoState& state, const bool re
 }
 
 void SynchronizeLocalPatches(
-    Assets::PrefabInstanceRecord& instance,
-    const std::vector<Assets::PrefabOverrideDescriptor>& overrides)
+    PrefabInstanceRecord& instance,
+    const std::vector<PrefabOverrideDescriptor>& overrides)
 {
     NLS_EDITOR_UNDO_REQUIRE_MUTATION_CONTEXT("synchronizing prefab override patches");
     for (const auto& descriptor : overrides)
@@ -483,8 +485,8 @@ void SynchronizeLocalPatches(
 }
 
 void RemoveAppliedPatches(
-    Assets::PrefabInstanceRecord& instance,
-    const std::vector<Assets::PrefabOverrideDescriptor>& overrides)
+    PrefabInstanceRecord& instance,
+    const std::vector<PrefabOverrideDescriptor>& overrides)
 {
     NLS_EDITOR_UNDO_REQUIRE_MUTATION_CONTEXT("removing applied prefab override patches");
     instance.localPatches.erase(
@@ -529,8 +531,9 @@ bool WriteTextFileAtomically(const std::filesystem::path& path, const std::strin
 {
     NLS_EDITOR_UNDO_REQUIRE_MUTATION_CONTEXT("writing a prefab source file");
     std::error_code error;
-    std::filesystem::create_directories(path.parent_path(), error);
-    if (error)
+std::string directoryDiagnostics;
+    if (!path.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(path.parent_path().string(), &directoryDiagnostics))
+
         return false;
 
     auto temporary = path;
@@ -543,61 +546,61 @@ bool WriteTextFileAtomically(const std::filesystem::path& path, const std::strin
         if (!output.good())
         {
             output.close();
-            std::filesystem::remove(temporary, error);
+            (void)NLS::Core::GetFileSystem().Delete(temporary.string(), /*recurse=*/false);
             return false;
         }
     }
 
-    std::filesystem::rename(temporary, path, error);
-    if (!error)
+    // AtomicMove rather than Move: this function ALREADY has its own copy fallback below, so a fallback inside the
+    // facade would copy twice.
+    std::string renameDiagnostics;
+    if (NLS::Core::GetFileSystem().AtomicMove(temporary.string(), path.string(), &renameDiagnostics))
         return true;
 
     // Windows does not always permit replacement rename. Preserve the old
     // file until a fully written temporary exists, then use overwrite copy as
     // the portable fallback.
-    error.clear();
-    const bool copied = std::filesystem::copy_file(
-        temporary,
-        path,
-        std::filesystem::copy_options::overwrite_existing,
-        error);
-    std::filesystem::remove(temporary, error);
-    return copied && !error;
+    // Same shape as the original: the copy must succeed AND the temporary must then be gone. The temp file was just
+    // written on the line above, so a false from the delete is a real failure rather than an "already absent".
+    const bool copied = NLS::Core::GetFileSystem().Copy(temporary.string(), path.string(),
+        NLS::Core::CopyOverwritePolicy::kOverwrite, nullptr);
+    const bool cleaned = NLS::Core::GetFileSystem().Delete(temporary.string(), /*recurse=*/false);
+    return copied && cleaned;
 }
 
 void MarkOwningSceneDirty(GameObject* owner)
 {
-    if (owner != nullptr && NLS::Core::ServiceLocator::Contains<Core::EditorActions>())
-        NLS::Core::ServiceLocator::Get<Core::EditorActions>().MarkOwningSceneDirty(*owner);
+    if (owner != nullptr && NLS::Core::ServiceLocator::Contains<EditorActions>())
+        NLS::Core::ServiceLocator::Get<EditorActions>().MarkOwningSceneDirty(*owner);
 }
 
-Undo::UndoScopeId CapturePrefabOwnerUndoScope(
+UndoScopeId CapturePrefabOwnerUndoScope(
     const GameObject& owner,
     const PrefabInstanceUndoIdentity& primaryInstance)
 {
-    if (owner.GetScene() != nullptr && NLS::Core::ServiceLocator::Contains<Core::EditorActions>())
+    if (owner.GetScene() != nullptr && NLS::Core::ServiceLocator::Contains<EditorActions>())
     {
-        const auto scope = NLS::Core::ServiceLocator::Get<Core::EditorActions>().GetUndoScopeForScene(
+        const auto scope = NLS::Core::ServiceLocator::Get<EditorActions>().GetUndoScopeForScene(
             *owner.GetScene());
         if (scope.IsValid())
             return scope;
     }
 
-    if (NLS::Core::ServiceLocator::Contains<Core::Context>())
+    if (NLS::Core::ServiceLocator::Contains<Context>())
     {
-        const auto& context = NLS::Core::ServiceLocator::Get<Core::Context>();
+        const auto& context = NLS::Core::ServiceLocator::Get<Context>();
         if (context.activePrefabStage.has_value() &&
             context.activePrefabStage->stageScene.get() == owner.GetScene() &&
             !context.activePrefabStage->prefabAssetPath.empty())
         {
-            return {Undo::UndoScopeKind::PrefabStage, context.activePrefabStage->prefabAssetPath, 0u};
+            return {UndoScopeKind::PrefabStage, context.activePrefabStage->prefabAssetPath, 0u};
         }
 
         if (context.sceneManager.GetCurrentScene() == owner.GetScene())
         {
             const auto scenePath = context.sceneManager.GetCurrentSceneSourcePath();
             return {
-                Undo::UndoScopeKind::Scene,
+                UndoScopeKind::Scene,
                 scenePath.empty() ? std::string("untitled-scene") : scenePath,
                 0u};
         }
@@ -606,14 +609,14 @@ Undo::UndoScopeId CapturePrefabOwnerUndoScope(
     // Tests and detached preview scenes do not have an Editor Context. The
     // ObjectGraph root is still durable for the lifetime of this history.
     return {
-        Undo::UndoScopeKind::Scene,
+        UndoScopeKind::Scene,
         "prefab-instance:" + primaryInstance.rootObject.GetGuid().ToString(),
         0u};
 }
 
 bool BuildPrefabUndoState(
-    Assets::PrefabInstanceRegistry& instanceRegistry,
-    const Assets::PrefabInstanceRecord& instance,
+    PrefabInstanceRegistry& instanceRegistry,
+    const PrefabInstanceRecord& instance,
     const bool sourceChanged,
     PrefabInspectorUndoState& state,
     std::string& error)
@@ -656,7 +659,7 @@ bool BuildPrefabUndoState(
 }
 
 bool RestorePrefabInstanceSnapshots(
-    Assets::PrefabInstanceRegistry& instanceRegistry,
+    PrefabInstanceRegistry& instanceRegistry,
     const PrefabInspectorUndoState& state,
     const std::vector<PrefabInstanceUndoSnapshot>& snapshots,
     const std::shared_ptr<const PrefabArtifact>& source,
@@ -671,7 +674,7 @@ bool RestorePrefabInstanceSnapshots(
 
     struct ResolvedSnapshot
     {
-        Assets::PrefabInstanceRecord* instance = nullptr;
+        PrefabInstanceRecord* instance = nullptr;
         const PrefabInstanceUndoSnapshot* snapshot = nullptr;
     };
     std::vector<ResolvedSnapshot> resolved;
@@ -697,14 +700,14 @@ bool RestorePrefabInstanceSnapshots(
         return false;
     }
 
-    Assets::PrefabUtilityFacade facade;
+    PrefabUtilityFacade facade;
     for (const auto& entry : resolved)
     {
         auto overlay = *source;
         if (!entry.snapshot->overrides.empty())
         {
             const auto materialized = facade.MaterializeOverrideView(overlay, entry.snapshot->overrides);
-            if (materialized.status != Assets::PrefabOperationStatus::Committed)
+            if (materialized.status != PrefabOperationStatus::Committed)
             {
                 error = DescribeFailure(materialized);
                 return false;
@@ -713,7 +716,7 @@ bool RestorePrefabInstanceSnapshots(
 
         entry.instance->localPatches = entry.snapshot->localPatches;
         const auto refreshed = facade.RefreshConnectedInstance(*entry.instance, overlay);
-        if (refreshed.status != Assets::PrefabOperationStatus::Committed)
+        if (refreshed.status != PrefabOperationStatus::Committed)
         {
             error = DescribeFailure(refreshed);
             return false;
@@ -816,8 +819,8 @@ bool RestorePrefabUndoState(
         return false;
     }
 
-    Assets::AssetDatabaseFacade database(Assets::MakeProjectEditorAssetRoots(projectRoot));
-    if (!database.Refresh())
+    const auto databaseRoots = MakeProjectEditorAssetRoots(projectRoot);
+    if (!NLS::Editor::AssetDatabase::Refresh(databaseRoots))
     {
         error = "The asset database could not be refreshed for prefab Undo.";
         return false;
@@ -827,22 +830,22 @@ bool RestorePrefabUndoState(
         instanceRegistry,
         state.prefabAssetId,
         state.prefabSubAssetKey);
-    if (!WriteTextFileAtomically(absolutePath, desiredSource) ||
-        !database.ReimportAsset(state.sourceAssetPath))
+    if (!WriteTextFileAtomically(absolutePath, desiredSource) || !NLS::Editor::AssetDatabase::ReimportAsset(state.sourceAssetPath, databaseRoots))
     {
         (void)WriteTextFileAtomically(absolutePath, *currentSource);
-        (void)database.ReimportAsset(state.sourceAssetPath);
+        (void)NLS::Editor::AssetDatabase::ReimportAsset(state.sourceAssetPath, databaseRoots);
         error = "The prefab source was restored because Undo reimport failed.";
         return false;
     }
 
-    auto importedSource = database.LoadPrefabArtifactByAssetId(
+    auto importedSource = NLS::Editor::AssetDatabase::LoadPrefabArtifactByAssetId(
         state.prefabAssetId,
-        state.prefabSubAssetKey);
+        state.prefabSubAssetKey,
+        databaseRoots);
     if (!importedSource.has_value())
     {
         (void)WriteTextFileAtomically(absolutePath, *currentSource);
-        (void)database.ReimportAsset(state.sourceAssetPath);
+        (void)NLS::Editor::AssetDatabase::ReimportAsset(state.sourceAssetPath, databaseRoots);
         error = "The prefab source was restored because Undo could not load the reimported artifact.";
         return false;
     }
@@ -855,11 +858,12 @@ bool RestorePrefabUndoState(
     // Best-effort reconstruction of the state that preceded the Undo attempt
     // keeps failure behavior transactional even for structural overrides.
     (void)WriteTextFileAtomically(absolutePath, *currentSource);
-    if (database.ReimportAsset(state.sourceAssetPath))
+    if (NLS::Editor::AssetDatabase::ReimportAsset(state.sourceAssetPath, databaseRoots))
     {
-        if (auto rollbackSource = database.LoadPrefabArtifactByAssetId(
+        if (auto rollbackSource = NLS::Editor::AssetDatabase::LoadPrefabArtifactByAssetId(
                 state.prefabAssetId,
-                state.prefabSubAssetKey);
+                state.prefabSubAssetKey,
+                databaseRoots);
             rollbackSource.has_value())
         {
             std::string rollbackError;
@@ -874,8 +878,8 @@ bool RestorePrefabUndoState(
     return false;
 }
 
-Assets::PrefabInstanceRecord* ResolvePrimaryUndoInstance(
-    Assets::PrefabInstanceRegistry& instanceRegistry,
+PrefabInstanceRecord* ResolvePrimaryUndoInstance(
+    PrefabInstanceRegistry& instanceRegistry,
     const PrefabInspectorUndoState& state)
 {
     const auto primary = std::find_if(
@@ -936,8 +940,8 @@ bool ApplyInitialPrefabRevert(
 
     const auto source = BuildSourceArtifact(*primary);
     SynchronizeLocalPatches(*primary, state.requestedOverrides);
-    const auto result = Assets::PrefabUtilityFacade().RevertOverrideGroup(*primary, state.requestedOverrides);
-    if (result.status != Assets::PrefabOperationStatus::Committed)
+    const auto result = PrefabUtilityFacade().RevertOverrideGroup(*primary, state.requestedOverrides);
+    if (result.status != PrefabOperationStatus::Committed)
     {
         error = DescribeFailure(result);
         (void)RestoreInitialPrefabUndoState(state, error, rollbackFailed);
@@ -1010,32 +1014,33 @@ bool ApplyInitialPrefabSourceChange(
         return false;
     }
 
-    Assets::AssetDatabaseFacade database(Assets::MakeProjectEditorAssetRoots(projectRoot));
-    if (!database.Refresh())
+    const auto databaseRoots = MakeProjectEditorAssetRoots(projectRoot);
+    if (!NLS::Editor::AssetDatabase::Refresh(databaseRoots))
     {
         error = "The asset database could not be refreshed before applying prefab overrides.";
         return false;
     }
-    auto mutablePrefab = database.LoadPrefabArtifactByAssetId(
+    auto mutablePrefab = NLS::Editor::AssetDatabase::LoadPrefabArtifactByAssetId(
         state.prefabAssetId,
-        state.prefabSubAssetKey);
+        state.prefabSubAssetKey,
+        databaseRoots);
     if (!mutablePrefab.has_value())
     {
         error = "The editable prefab source artifact could not be loaded.";
         return false;
     }
 
-    const auto result = Assets::PrefabUtilityFacade().ApplyOverrideGroup(
+    const auto result = PrefabUtilityFacade().ApplyOverrideGroup(
         *mutablePrefab,
         state.requestedOverrides,
         primary->generatedReadOnly || mutablePrefab->generatedModelPrefab);
-    if (result.status != Assets::PrefabOperationStatus::Committed)
+    if (result.status != PrefabOperationStatus::Committed)
     {
         error = DescribeFailure(result);
         return false;
     }
 
-    const auto updatedSource = NLS::Engine::Serialize::ObjectGraphWriter::Write(mutablePrefab->graph);
+    const auto updatedSource = NLS::Engine::ObjectGraphWriter::Write(mutablePrefab->graph);
     if (!WriteTextFileAtomically(absolutePath, updatedSource))
     {
         error = "The prefab source file could not be written; no override was applied.";
@@ -1043,16 +1048,17 @@ bool ApplyInitialPrefabSourceChange(
     }
     state.sourceAfter = updatedSource;
 
-    if (!database.ReimportAsset(state.sourceAssetPath))
+    if (!NLS::Editor::AssetDatabase::ReimportAsset(state.sourceAssetPath, databaseRoots))
     {
         error = "The prefab source reimport failed.";
         (void)RestoreInitialPrefabUndoState(state, error, rollbackFailed);
         return false;
     }
 
-    auto importedPrefab = database.LoadPrefabArtifactByAssetId(
+    auto importedPrefab = NLS::Editor::AssetDatabase::LoadPrefabArtifactByAssetId(
         state.prefabAssetId,
-        state.prefabSubAssetKey);
+        state.prefabSubAssetKey,
+        databaseRoots);
     if (!importedPrefab.has_value())
     {
         error = "The reimported prefab source artifact could not be loaded.";
@@ -1083,88 +1089,88 @@ bool ApplyInitialPrefabSourceChange(
     return true;
 }
 
-class PrefabInspectorUndoCommand final : public Undo::IEditorUndoCommand
+class PrefabInspectorUndoCommand final : public IEditorUndoCommand
 {
 public:
-    PrefabInspectorUndoCommand(Undo::UndoCommandInfo info, PrefabInspectorUndoState state)
+    PrefabInspectorUndoCommand(UndoCommandInfo info, PrefabInspectorUndoState state)
         : m_info(std::move(info))
         , m_state(std::move(state))
     {
     }
 
-    [[nodiscard]] Undo::UndoCommandInfo GetInfo() const override
+    [[nodiscard]] UndoCommandInfo GetInfo() const override
     {
         return m_info;
     }
 
-    [[nodiscard]] Undo::UndoValidationResult Validate(
-        const Undo::UndoDirection direction,
-        const Undo::UndoExecutionContext&) const override
+    [[nodiscard]] UndoValidationResult Validate(
+        const UndoDirection direction,
+        const UndoExecutionContext&) const override
     {
-        const bool isInitialRedo = direction == Undo::UndoDirection::Redo && m_state.instancesAfter.empty();
+        const bool isInitialRedo = direction == UndoDirection::Redo && m_state.instancesAfter.empty();
         if (!IsPrefabUndoStateValid(m_state, !isInitialRedo))
         {
-            return Undo::UndoValidationResult::Stale(
+            return UndoValidationResult::Stale(
                 "The prefab or its recorded connected instance no longer exists.");
         }
 
         if (!m_state.sourceChanged)
             return isInitialRedo && m_state.requestedOverrides.empty()
-                ? Undo::UndoValidationResult::Failed("The prefab override action no longer has a stable patch payload.")
-                : Undo::UndoValidationResult::Ready();
+                ? UndoValidationResult::Failed("The prefab override action no longer has a stable patch payload.")
+                : UndoValidationResult::Ready();
 
         const auto relativePath = std::filesystem::path(m_state.sourceAssetPath).lexically_normal();
         if (!IsSafeProjectRelativeAssetPath(relativePath))
-            return Undo::UndoValidationResult::Failed("The prefab Undo record contains an unsafe source path.");
+            return UndoValidationResult::Failed("The prefab Undo record contains an unsafe source path.");
 
         const auto services = ResolvePrefabInspectorServices();
         if (!services.has_value() || services->projectAssetsPath.empty())
         {
-            return Undo::UndoValidationResult::Stale(
+            return UndoValidationResult::Stale(
                 "The prefab source cannot be resolved in the current editor context.");
         }
 
         const auto projectRoot = services->projectAssetsPath.parent_path();
         if (projectRoot.empty())
         {
-            return Undo::UndoValidationResult::Stale(
+            return UndoValidationResult::Stale(
                 "The prefab source project root is no longer available.");
         }
 
         const auto currentSource = ReadTextFile((projectRoot / relativePath).lexically_normal());
         if (!currentSource.has_value())
-            return Undo::UndoValidationResult::Stale("The prefab source file no longer exists.");
+            return UndoValidationResult::Stale("The prefab source file no longer exists.");
 
-        const auto& expectedSource = direction == Undo::UndoDirection::Redo
+        const auto& expectedSource = direction == UndoDirection::Redo
             ? m_state.sourceBefore
             : m_state.sourceAfter;
         return *currentSource == expectedSource
-            ? Undo::UndoValidationResult::Ready()
-            : Undo::UndoValidationResult::Conflict(
+            ? UndoValidationResult::Ready()
+            : UndoValidationResult::Conflict(
                 "The prefab source changed outside Inspector; Undo was not applied.");
     }
 
-    Undo::UndoStartResult Apply(
-        const Undo::UndoDirection direction,
-        const Undo::UndoExecutionContext&,
-        Undo::UndoCompletion) override
+    UndoStartResult Apply(
+        const UndoDirection direction,
+        const UndoExecutionContext&,
+        UndoCompletion) override
     {
         std::string error;
         bool rollbackFailed = false;
-        const bool isInitialRedo = direction == Undo::UndoDirection::Redo && m_state.instancesAfter.empty();
+        const bool isInitialRedo = direction == UndoDirection::Redo && m_state.instancesAfter.empty();
         const bool applied = isInitialRedo
             ? (m_state.sourceChanged
                 ? ApplyInitialPrefabSourceChange(m_state, error, rollbackFailed)
                 : ApplyInitialPrefabRevert(m_state, error, rollbackFailed))
-            : RestorePrefabUndoState(m_state, direction == Undo::UndoDirection::Redo, error);
+            : RestorePrefabUndoState(m_state, direction == UndoDirection::Redo, error);
         return applied
-            ? Undo::UndoStartResult::Completed()
-            : Undo::UndoStartResult::Failed(error.empty()
+            ? UndoStartResult::Completed()
+            : UndoStartResult::Failed(error.empty()
                 ? "The prefab override state could not be restored."
                 : std::move(error), rollbackFailed);
     }
 
-    bool TryMergeFrom(const Undo::IEditorUndoCommand&) override
+    bool TryMergeFrom(const IEditorUndoCommand&) override
     {
         // Applying/reverting prefab overrides changes structure and may touch a
         // source asset. It is never a time-mergeable inspector edit.
@@ -1172,13 +1178,13 @@ public:
     }
 
 private:
-    Undo::UndoCommandInfo m_info;
+    UndoCommandInfo m_info;
     PrefabInspectorUndoState m_state;
 };
 
-Undo::UndoCommandInfo BuildPrefabUndoCommandInfo(const PrefabInspectorUndoState& state, std::string label)
+UndoCommandInfo BuildPrefabUndoCommandInfo(const PrefabInspectorUndoState& state, std::string label)
 {
-    Undo::UndoCommandInfo info;
+    UndoCommandInfo info;
     info.label = std::move(label);
     info.sourceModule = "Prefab Inspector";
     if (state.ownerScope.IsValid())
@@ -1189,7 +1195,7 @@ Undo::UndoCommandInfo BuildPrefabUndoCommandInfo(const PrefabInspectorUndoState&
         : state.sourceAssetPath;
     if (!sourceKey.empty())
     {
-        const Undo::UndoScopeId assetScope {Undo::UndoScopeKind::Asset, sourceKey, 0u};
+        const UndoScopeId assetScope {UndoScopeKind::Asset, sourceKey, 0u};
         info.scopes.push_back(assetScope);
         if (state.sourceChanged)
             info.writeThroughScopes.push_back(assetScope);
@@ -1199,7 +1205,7 @@ Undo::UndoCommandInfo BuildPrefabUndoCommandInfo(const PrefabInspectorUndoState&
     info.estimatedBytes = sizeof(PrefabInspectorUndoState) +
         state.sourceBefore.size() + state.sourceAfter.size() +
         (state.instancesBefore.size() * 2u + state.instancesAfter.size()) * sizeof(PrefabInstanceUndoSnapshot) +
-        state.requestedOverrides.size() * sizeof(Assets::PrefabOverrideDescriptor);
+        state.requestedOverrides.size() * sizeof(PrefabOverrideDescriptor);
     return info;
 }
 
@@ -1208,13 +1214,13 @@ bool ExecutePrefabUndo(
     std::string label,
     std::string& error)
 {
-    if (!NLS::Core::ServiceLocator::Contains<Undo::EditorUndoService>())
+    if (!NLS::Core::ServiceLocator::Contains<EditorUndoService>())
     {
         error = "The global Undo service is unavailable; the prefab change was not applied.";
         return false;
     }
 
-    auto result = NLS::Core::ServiceLocator::Get<Undo::EditorUndoService>().Execute(
+    auto result = NLS::Core::ServiceLocator::Get<EditorUndoService>().Execute(
         std::make_unique<PrefabInspectorUndoCommand>(
             BuildPrefabUndoCommandInfo(state, std::move(label)),
             std::move(state)));
@@ -1229,7 +1235,7 @@ bool ExecutePrefabUndo(
 
 bool ApplyOverridesToSource(
     PrefabOverrideSnapshot& snapshot,
-    const std::vector<Assets::PrefabOverrideDescriptor>& overrides,
+    const std::vector<PrefabOverrideDescriptor>& overrides,
     std::string& error)
 {
     const auto services = ResolvePrefabInspectorServices();
@@ -1238,7 +1244,7 @@ bool ApplyOverridesToSource(
         error = "The prefab instance is no longer available.";
         return false;
     }
-    if (!NLS::Core::ServiceLocator::Contains<Undo::EditorUndoService>())
+    if (!NLS::Core::ServiceLocator::Contains<EditorUndoService>())
     {
         error = "The global Undo service is unavailable; the prefab change was not applied.";
         return false;
@@ -1257,14 +1263,14 @@ bool ApplyOverridesToSource(
         return false;
     undoState.requestedOverrides = overrides;
 
-    Assets::AssetDatabaseFacade database(Assets::MakeProjectEditorAssetRoots(projectRoot));
-    if (!database.Refresh())
+    const auto databaseRoots = MakeProjectEditorAssetRoots(projectRoot);
+    if (!NLS::Editor::AssetDatabase::Refresh(databaseRoots))
     {
         error = "The asset database could not be refreshed before applying prefab overrides.";
         return false;
     }
 
-    const auto assetPath = database.GUIDToAssetPath(undoState.prefabAssetId.ToString());
+    const auto assetPath = NLS::Editor::AssetDatabase::GUIDToAssetPath(undoState.prefabAssetId.ToString(), databaseRoots);
     const auto relativePath = std::filesystem::path(assetPath).lexically_normal();
     if (!IsSafeProjectRelativeAssetPath(relativePath))
     {
@@ -1288,7 +1294,7 @@ bool ApplyOverridesToSource(
 
 bool RevertOverridesOnInstance(
     PrefabOverrideSnapshot& snapshot,
-    const std::vector<Assets::PrefabOverrideDescriptor>& overrides,
+    const std::vector<PrefabOverrideDescriptor>& overrides,
     std::string& error)
 {
     if (snapshot.instance == nullptr)
@@ -1302,7 +1308,7 @@ bool RevertOverridesOnInstance(
         error = "The prefab instance registry is no longer available.";
         return false;
     }
-    if (!NLS::Core::ServiceLocator::Contains<Undo::EditorUndoService>())
+    if (!NLS::Core::ServiceLocator::Contains<EditorUndoService>())
     {
         error = "The global Undo service is unavailable; the prefab change was not applied.";
         return false;
@@ -1319,7 +1325,7 @@ bool RevertOverridesOnInstance(
 }
 
 std::vector<PrefabInspectorAction> BuildActions(
-    const std::vector<Assets::PrefabOverrideDescriptor>& overrides,
+    const std::vector<PrefabOverrideDescriptor>& overrides,
     const bool isComponent,
     const bool isTarget,
     const PrefabOverrideSnapshot* snapshot)
@@ -1361,7 +1367,7 @@ uint64_t MixGuidFingerprint(uint64_t hash, const NLS::Guid& guid)
 // Local patches are the only prefab-override state that survives selection
 // changes. Hashing their identities keeps the cached marker index honest
 // without serializing any live object.
-uint64_t ComputeLocalPatchFingerprint(const Assets::PrefabInstanceRecord& instance)
+uint64_t ComputeLocalPatchFingerprint(const PrefabInstanceRecord& instance)
 {
     uint64_t hash = 1469598103934665603ull;
     const auto mix = [&hash](const uint64_t value)
@@ -1395,7 +1401,7 @@ struct SourceObjectOverrideStates
 // these tables instead of rescanning serialized properties or override lists.
 struct OwnerOverrideIndex
 {
-    const Assets::PrefabInstanceRecord* instance = nullptr;
+    const PrefabInstanceRecord* instance = nullptr;
     const void* registryIdentity = nullptr;
     uint64_t registryRevision = 0u;
     uint64_t patchFingerprint = 0u;
@@ -1411,8 +1417,8 @@ struct OwnerOverrideIndex
 
 void BuildOwnerOverrideIndex(
     OwnerOverrideIndex& index,
-    Assets::PrefabInstanceRegistry& registry,
-    Assets::PrefabInstanceRecord& instance,
+    PrefabInstanceRegistry& registry,
+    PrefabInstanceRecord& instance,
     GameObject& owner)
 {
     index = OwnerOverrideIndex {};
@@ -1432,7 +1438,7 @@ void BuildOwnerOverrideIndex(
 #if defined(NLS_ENABLE_TEST_HOOKS)
     ++g_markerDiscoveryCount;
 #endif
-    const auto overrides = Assets::PrefabUtilityFacade().GetPrefabOverrideMarkersForObject(
+    const auto overrides = PrefabUtilityFacade().GetPrefabOverrideMarkersForObject(
         *index.source,
         instance,
         owner,
@@ -1452,8 +1458,8 @@ void BuildOwnerOverrideIndex(
             continue;
         }
 
-        if ((descriptor.kind == Assets::PrefabOverrideKind::Property ||
-                descriptor.kind == Assets::PrefabOverrideKind::DefaultOverride) &&
+        if ((descriptor.kind == PrefabOverrideKind::Property ||
+                descriptor.kind == PrefabOverrideKind::DefaultOverride) &&
             descriptor.patch.type == PatchOperationType::ReplaceProperty)
         {
             index.propertiesBySource[descriptor.sourceObject].properties.insert(descriptor.propertyPath);
@@ -1585,7 +1591,7 @@ struct PrefabOverrideQuery::Impl
     std::unordered_map<const GameObject*, OwnerOverrideIndex> indexesByOwner;
     std::unordered_map<std::string, PrefabOverrideState> states;
     std::unordered_map<const GameObject*, OwnerOverrideIndex*> resolvedThisRefresh;
-    std::unordered_map<const GameObject*, const Assets::PrefabInstanceRecord*> instanceByOwner;
+    std::unordered_map<const GameObject*, const PrefabInstanceRecord*> instanceByOwner;
     const void* registryIdentity = nullptr;
     uint64_t registryRevision = 0u;
     uint64_t refreshSerial = 0u;
@@ -1720,7 +1726,7 @@ bool PrefabOverrideQuery::HasInstance(const InspectorTargetHandle& target) const
         m_impl->instanceByOwner.clear();
     }
 
-    const Assets::PrefabInstanceRecord* instance = nullptr;
+    const PrefabInstanceRecord* instance = nullptr;
     if (const auto found = m_impl->instanceByOwner.find(owner);
         found != m_impl->instanceByOwner.end())
     {
@@ -1746,6 +1752,11 @@ void RefreshPrefabOverrideStates(
         RefreshNodeOverrides(node, query);
 }
 
+uint64_t GetPrefabInspectorRevision()
+{
+    const auto services = ResolvePrefabInspectorServices();
+    return services && services->instanceRegistry ? services->instanceRegistry->GetRevision() : 0u;
+}
 void RefreshPrefabOverrideStates(InspectorPresentation& tree)
 {
     PrefabOverrideQuery query;
@@ -1764,7 +1775,7 @@ void TestHooks::ResetPrefabOverrideMarkerDiscoveryCountForTesting()
 }
 
 TestHooks::ScopedPrefabInspectorServicesForTesting::ScopedPrefabInspectorServicesForTesting(
-    Assets::PrefabInstanceRegistry& instanceRegistry,
+    PrefabInstanceRegistry& instanceRegistry,
     std::filesystem::path projectAssetsPath)
     : m_previousInstanceRegistry(g_testInstanceRegistry),
       m_previousProjectAssetsPath(std::move(g_testProjectAssetsPath))
@@ -1780,6 +1791,27 @@ TestHooks::ScopedPrefabInspectorServicesForTesting::~ScopedPrefabInspectorServic
 }
 #endif
 
+namespace
+{
+PrefabInstanceRecord* ResolveTargetPrefabInstance(const InspectorTargetSet& targets, GameObject*& owner)
+{
+    owner = nullptr;
+    const auto* target = targets.Primary();
+    if (target == nullptr)
+        return nullptr;
+    owner = ResolveGameObject(*target);
+    if (owner == nullptr)
+        return nullptr;
+    const auto services = ResolvePrefabInspectorServices();
+    if (!services.has_value() || services->instanceRegistry == nullptr)
+        return nullptr;
+    auto* instance = services->instanceRegistry->FindInstance(*owner);
+    if (instance == nullptr || instance->unpacked || !instance->prefabAssetId.IsValid())
+        return nullptr;
+    return instance;
+}
+} // namespace
+
 PrefabOverrideState GetPrefabOverrideState(const PropertyNode& node)
 {
     PrefabSnapshotCache cache;
@@ -1794,6 +1826,278 @@ PrefabOverrideState GetPrefabOverrideState(const PropertyNode& node)
             ? PrefabOverrideState::StructuralOverride
             : PrefabOverrideState::PropertyOverride);
 }
+
+bool IsAddedPrefabComponent(const PropertyNode& componentNode)
+{
+    if (!componentNode.isComponent)
+        return false;
+
+    auto* component = dynamic_cast<Component*>(NativeReflectionAdapter::ResolveObject(componentNode.target));
+    if (component == nullptr || component->gameobject() == nullptr)
+        return false;
+    auto* owner = component->gameobject();
+
+    const auto services = ResolvePrefabInspectorServices();
+    if (!services.has_value() || services->instanceRegistry == nullptr)
+        return false;
+    auto* instance = services->instanceRegistry->FindInstance(*owner);
+    if (instance == nullptr || instance->unpacked || !instance->prefabAssetId.IsValid())
+        return false;
+
+    const auto sourceOwner = FindSourceObject(*instance, *owner);
+    if (!sourceOwner.has_value())
+        return true;
+
+    const auto& sourceGraph = instance->SourceGraph();
+    const auto* sourceOwnerRecord = FindObjectRecord(sourceGraph, *sourceOwner);
+    if (sourceOwnerRecord == nullptr)
+        return false;
+
+    // The instance matches source components of the same type in order; a component whose type
+    // budget is already exhausted has no source counterpart and is an Added Component override.
+    std::unordered_map<std::string, size_t> remaining;
+    for (const auto& id : GetOwnedReferences(*sourceOwnerRecord, "components"))
+        if (const auto* record = FindObjectRecord(sourceGraph, id))
+            ++remaining[record->typeName];
+
+    for (const auto& candidate : owner->GetComponents())
+    {
+        if (candidate == nullptr)
+            continue;
+        const auto typeName = candidate->GetType().GetName();
+        auto found = remaining.find(typeName);
+        if (found != remaining.end() && found->second > 0u)
+        {
+            --found->second;
+            if (candidate.get() == component)
+                return false;
+            continue;
+        }
+        if (candidate.get() == component)
+            return true;
+    }
+    return false;
+}
+
+std::string GetPrefabSourceDisplayName(const InspectorTargetSet& targets)
+{
+    GameObject* owner = nullptr;
+    const auto* instance = ResolveTargetPrefabInstance(targets, owner);
+    if (instance == nullptr)
+        return {};
+    constexpr std::string_view prefix = "prefab:";
+    if (instance->prefabSubAssetKey.starts_with(prefix) &&
+        instance->prefabSubAssetKey.size() > prefix.size())
+        return instance->prefabSubAssetKey.substr(prefix.size());
+    return "Prefab";
+}
+
+bool IsPrefabInstanceTarget(const InspectorTargetSet& targets)
+{
+    GameObject* owner = nullptr;
+    return ResolveTargetPrefabInstance(targets, owner) != nullptr;
+}
+
+std::vector<RemovedPrefabComponent> GetRemovedPrefabComponents(const InspectorTargetSet& targets)
+{
+    std::vector<RemovedPrefabComponent> result;
+    if (!targets.IsSingleTarget())
+        return result;
+
+    GameObject* owner = nullptr;
+    const auto* instance = ResolveTargetPrefabInstance(targets, owner);
+    if (instance == nullptr)
+        return result;
+    const auto sourceOwner = FindSourceObject(*instance, *owner);
+    if (!sourceOwner.has_value())
+        return result;
+
+    const auto& graph = instance->SourceGraph();
+    const auto* sourceOwnerRecord = FindObjectRecord(graph, *sourceOwner);
+    if (sourceOwnerRecord == nullptr)
+        return result;
+
+    // Match live components to source components by type order, the same rule the Inspector uses
+    // for Added Component detection. Unmatched source components are Removed Component overrides.
+    const auto sourceComponents = GetOwnedReferences(*sourceOwnerRecord, "components");
+    std::vector<bool> matched(sourceComponents.size(), false);
+    for (const auto& live : owner->GetComponents())
+    {
+        if (!live)
+            continue;
+        const auto typeName = live->GetType().GetName();
+        for (size_t index = 0u; index < sourceComponents.size(); ++index)
+        {
+            if (matched[index])
+                continue;
+            const auto* record = FindObjectRecord(graph, sourceComponents[index]);
+            if (record == nullptr || record->typeName != typeName)
+                continue;
+            matched[index] = true;
+            break;
+        }
+    }
+
+    for (size_t index = 0u; index < sourceComponents.size(); ++index)
+    {
+        if (matched[index])
+            continue;
+        const auto* record = FindObjectRecord(graph, sourceComponents[index]);
+        if (record == nullptr)
+            continue;
+        RemovedPrefabComponent entry;
+        entry.typeName = record->typeName;
+        entry.displayName = FormatInspectorDisplayName(record->typeName);
+        constexpr std::string_view componentSuffix = " Component";
+        if (entry.displayName.ends_with(componentSuffix))
+            entry.displayName.resize(entry.displayName.size() - componentSuffix.size());
+        entry.sourceObjectId = record->id.GetGuid().ToString();
+        result.push_back(std::move(entry));
+    }
+    return result;
+}
+
+bool RestoreRemovedPrefabComponent(const InspectorTargetSet& targets,
+    const std::string& sourceObjectId, std::string& error)
+{
+    const auto* target = targets.Primary();
+    if (target == nullptr)
+    {
+        error = "There is no selected prefab instance.";
+        return false;
+    }
+
+    PrefabSnapshotCache cache;
+    auto* snapshot = ResolveSnapshot(*target, cache);
+    if (snapshot == nullptr || snapshot->source == nullptr || snapshot->instance == nullptr)
+    {
+        error = "The selected target has no prefab overrides.";
+        return false;
+    }
+
+    auto fullSnapshot = *snapshot;
+    fullSnapshot.overrides = PrefabUtilityFacade().GetPrefabOverrides(
+        *fullSnapshot.source,
+        *fullSnapshot.instance,
+        true);
+    const auto found = std::find_if(fullSnapshot.overrides.begin(), fullSnapshot.overrides.end(),
+        [&sourceObjectId](const PrefabOverrideDescriptor& descriptor)
+        {
+            return descriptor.kind == PrefabOverrideKind::RemovedComponent &&
+                descriptor.patch.object.GetGuid().ToString() == sourceObjectId;
+        });
+    if (found == fullSnapshot.overrides.end())
+    {
+        error = "This removed component no longer has an override.";
+        return false;
+    }
+    return RevertOverridesOnInstance(fullSnapshot, {*found}, error);
+}
+
+std::string GetPrefabSourceSubAssetKey(const InspectorTargetSet& targets)
+{
+    GameObject* owner = nullptr;
+    const auto* instance = ResolveTargetPrefabInstance(targets, owner);
+    return instance != nullptr ? instance->prefabSubAssetKey : std::string{};
+}
+
+std::string ResolvePrefabSourceAssetPath(const InspectorTargetSet& targets)
+{
+    GameObject* owner = nullptr;
+    const auto* instance = ResolveTargetPrefabInstance(targets, owner);
+    if (instance == nullptr)
+        return {};
+
+    const auto services = ResolvePrefabInspectorServices();
+    if (!services.has_value())
+        return {};
+    auto assetsPath = services->projectAssetsPath;
+    if (assetsPath.filename().empty() && assetsPath.has_parent_path())
+        assetsPath = assetsPath.parent_path();
+    const auto projectRoot = assetsPath.parent_path();
+    if (projectRoot.empty())
+        return {};
+
+    // The lookup is cached per prefab asset id: the first call refreshes the editor asset database,
+    // later calls only verify the cached path still exists.
+    static std::unordered_map<std::string, std::string> pathCache;
+    const auto key = instance->prefabAssetId.ToString();
+    if (const auto found = pathCache.find(key); found != pathCache.end())
+    {
+        std::error_code error;
+        if (std::filesystem::exists(projectRoot / found->second, error) && !error)
+            return found->second;
+        pathCache.erase(found);
+    }
+
+    const auto databaseRoots = MakeProjectEditorAssetRoots(projectRoot);
+    if (!NLS::Editor::AssetDatabase::Refresh(databaseRoots))
+        return {};
+    const auto path = NLS::Editor::AssetDatabase::GUIDToAssetPath(key, databaseRoots);
+    if (path.empty())
+        return {};
+    pathCache.emplace(key, path);
+    return path;
+}
+
+namespace
+{
+std::string DescribeOverrideOwner(const ObjectRecord& record)
+{
+    static const std::string gameObjectType = NLS_TYPEOF(GameObject).GetName();
+    if (record.typeName == gameObjectType)
+        return record.debugName.empty() ? "GameObject" : record.debugName;
+    auto name = FormatInspectorDisplayName(record.typeName);
+    constexpr std::string_view suffix = " Component";
+    if (name.ends_with(suffix))
+        name.resize(name.size() - suffix.size());
+    return name;
+}
+
+std::string MakeOverrideIdentity(const PrefabOverrideDescriptor& descriptor)
+{
+    return std::to_string(static_cast<int>(descriptor.kind)) + "|" +
+        std::to_string(static_cast<int>(descriptor.patch.type)) + "|" +
+        descriptor.patch.target.GetGuid().ToString() + "|" +
+        descriptor.patch.object.GetGuid().ToString() + "|" +
+        descriptor.patch.property + "|" +
+        (descriptor.patch.hasIndex ? std::to_string(descriptor.patch.index) : std::string("-")) + "|" +
+        descriptor.propertyPath + "|" +
+        descriptor.sourceObject.GetGuid().ToString();
+}
+
+std::string DescribeOverride(const PrefabOverrideDescriptor& descriptor, const PrefabArtifact& source)
+{
+    const auto* record = FindObjectRecord(source.graph, descriptor.sourceObject);
+    const auto owner = record != nullptr ? DescribeOverrideOwner(*record) : std::string{};
+    const auto typeName = record != nullptr
+        ? FormatInspectorDisplayName(record->typeName)
+        : std::string{};
+    switch (descriptor.kind)
+    {
+    case PrefabOverrideKind::AddedComponent:
+        return "Added Component" + (typeName.empty() ? std::string{} : " (" + typeName + ")");
+    case PrefabOverrideKind::RemovedComponent:
+        return "Removed Component" + (typeName.empty() ? std::string{} : " (" + typeName + ")");
+    case PrefabOverrideKind::ReorderedComponent:
+        return "Reordered Component" + (typeName.empty() ? std::string{} : " (" + typeName + ")");
+    case PrefabOverrideKind::AddedGameObject:
+        return "Added GameObject" + (owner.empty() ? std::string{} : " (" + owner + ")");
+    case PrefabOverrideKind::RemovedGameObject:
+        return "Removed GameObject" + (owner.empty() ? std::string{} : " (" + owner + ")");
+    case PrefabOverrideKind::ReorderedGameObject:
+        return "Reordered GameObject" + (owner.empty() ? std::string{} : " (" + owner + ")");
+    case PrefabOverrideKind::NestedPrefab:
+        return "Nested Prefab";
+    case PrefabOverrideKind::Property:
+    case PrefabOverrideKind::DefaultOverride:
+        return (owner.empty() ? std::string("Property") : owner) + "." +
+            (descriptor.propertyPath.empty() ? std::string("Value") : descriptor.propertyPath);
+    default:
+        return "Override";
+    }
+}
+} // namespace
 
 std::vector<PrefabInspectorAction> GetPrefabInspectorActions(const PropertyNode& node)
 {
@@ -1821,7 +2125,7 @@ std::vector<PrefabInspectorAction> GetPrefabInspectorActions(const InspectorTarg
         return {};
 
     auto fullSnapshot = *snapshot;
-    fullSnapshot.overrides = Assets::PrefabUtilityFacade().GetPrefabOverrides(
+    fullSnapshot.overrides = PrefabUtilityFacade().GetPrefabOverrides(
         *fullSnapshot.source,
         *fullSnapshot.instance,
         true);
@@ -1830,6 +2134,81 @@ std::vector<PrefabInspectorAction> GetPrefabInspectorActions(const InspectorTarg
         false,
         true,
         &fullSnapshot);
+}
+
+std::vector<PrefabOverrideMenuItem> GetPrefabOverrideMenuItems(const InspectorTargetSet& targets)
+{
+    const auto* target = targets.Primary();
+    if (target == nullptr)
+        return {};
+
+    PrefabSnapshotCache cache;
+    auto* snapshot = ResolveSnapshot(*target, cache);
+    if (snapshot == nullptr || snapshot->source == nullptr || snapshot->instance == nullptr)
+        return {};
+
+    const auto overrides = PrefabUtilityFacade().GetPrefabOverrides(
+        *snapshot->source,
+        *snapshot->instance,
+        true);
+    std::vector<PrefabOverrideMenuItem> items;
+    items.reserve(overrides.size());
+    for (const auto& descriptor : overrides)
+    {
+        PrefabOverrideMenuItem item;
+        item.label = DescribeOverride(descriptor, *snapshot->source);
+        item.identity = MakeOverrideIdentity(descriptor);
+        item.canApply = descriptor.canApply;
+        // Reordered/Nested structural overrides cannot be restored by the current live-state
+        // revert path; keep Apply available but do not offer a Revert that would drop the patch
+        // without rebuilding the object. Removed components/objects are restored by the prefab
+        // workflow's structural revert.
+        const bool structuralRevertSupported =
+            descriptor.kind != PrefabOverrideKind::ReorderedComponent &&
+            descriptor.kind != PrefabOverrideKind::ReorderedGameObject &&
+            descriptor.kind != PrefabOverrideKind::NestedPrefab;
+        item.canRevert = descriptor.canRevert && structuralRevertSupported;
+        items.push_back(std::move(item));
+    }
+    return items;
+}
+
+bool ExecutePrefabOverrideMenuItem(const InspectorTargetSet& targets, const std::string& identity,
+    const PrefabInspectorActionKind action, std::string& error)
+{
+    const auto* target = targets.Primary();
+    if (target == nullptr)
+    {
+        error = "There is no selected prefab instance.";
+        return false;
+    }
+
+    PrefabSnapshotCache cache;
+    auto* snapshot = ResolveSnapshot(*target, cache);
+    if (snapshot == nullptr || snapshot->source == nullptr || snapshot->instance == nullptr)
+    {
+        error = "The selected target has no prefab overrides.";
+        return false;
+    }
+
+    auto fullSnapshot = *snapshot;
+    fullSnapshot.overrides = PrefabUtilityFacade().GetPrefabOverrides(
+        *fullSnapshot.source,
+        *fullSnapshot.instance,
+        true);
+    const auto found = std::find_if(fullSnapshot.overrides.begin(), fullSnapshot.overrides.end(),
+        [&identity](const PrefabOverrideDescriptor& descriptor)
+        {
+            return MakeOverrideIdentity(descriptor) == identity;
+        });
+    if (found == fullSnapshot.overrides.end())
+    {
+        error = "This prefab override no longer exists.";
+        return false;
+    }
+    return action == PrefabInspectorActionKind::Apply
+        ? ApplyOverridesToSource(fullSnapshot, {*found}, error)
+        : RevertOverridesOnInstance(fullSnapshot, {*found}, error);
 }
 
 bool ExecutePrefabInspectorAction(
@@ -1879,7 +2258,7 @@ bool ExecutePrefabInspectorAction(
     }
 
     auto fullSnapshot = *snapshot;
-    fullSnapshot.overrides = Assets::PrefabUtilityFacade().GetPrefabOverrides(
+    fullSnapshot.overrides = PrefabUtilityFacade().GetPrefabOverrides(
         *fullSnapshot.source,
         *fullSnapshot.instance,
         true);
@@ -1892,4 +2271,4 @@ bool ExecutePrefabInspectorAction(
         ? ApplyOverridesToSource(fullSnapshot, fullSnapshot.overrides, error)
         : RevertOverridesOnInstance(fullSnapshot, fullSnapshot.overrides, error);
 }
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

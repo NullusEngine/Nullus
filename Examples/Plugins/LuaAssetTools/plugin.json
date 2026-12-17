@@ -1,0 +1,10 @@
+{
+  "schemaVersion":1,
+  "id":"org.nullus.sample.luatools",
+  "name":"Lua Asset Tools",
+  "version":"1.0.0",
+  "engineVersion":"^1.0.0",
+  "pluginApiVersion":1,
+  "modules":[{"name":"LuaTools","type":"Developer","loadingPhase":"PostEngine","hosts":["Editor","NullusBuild"],"scriptBackend":"Lua","script":"AssetTools.lua","safeUnload":true,"projectReinitialization":true}],
+  "dependencies":[],"content":[],"canPackage":true
+}

@@ -7,7 +7,7 @@
 
 #include "Serialization/SerializedObjectHandleRegistry.h"
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 class SerializedProperty;
 using SerializedPropertyHandle = uint64_t;
@@ -61,4 +61,4 @@ private:
     mutable std::mutex m_mutex;
     std::vector<Entry> m_entries;
 };
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

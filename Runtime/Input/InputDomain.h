@@ -21,9 +21,13 @@ public:
     void EnqueueChange(std::function<void()> change);
     void DispatchDynamicEvents();
     void BeginFixedTick(uint64_t tick, double deltaTime);
+    // Host/replay initialization before users exist; never retargets queued commands.
+    void InitializeFixedTick(uint64_t nextTick);
     void SetSuspended(bool suspended, CancelReason reason = CancelReason::Pause);
     void Cancel(CancelReason reason);
 private:
+    friend class InputRecorder;
+    InputRecorder* m_recorder = nullptr;
     InputSystem& m_system;
     std::string m_name;
     std::vector<std::shared_ptr<InputUser>> m_users;

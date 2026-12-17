@@ -11,7 +11,7 @@ namespace NLS::Engine
     class GameObject;
 }
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     class Material;
 }
@@ -23,5 +23,5 @@ namespace NLS::Engine
     NLS_ENGINE_API bool ConfigurePrimitiveGameObject(
         GameObject& gameObject,
         PrimitiveType type,
-        Render::Resources::Material* material = nullptr);
+        Render::Material* material = nullptr);
 }

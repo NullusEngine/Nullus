@@ -10,7 +10,7 @@
 #include "Rendering/Resources/ShaderReflection.h"
 #include "Rendering/ShaderLab/ShaderLabTypes.h"
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     struct NLS_RENDER_API ShaderLabPropertyBinding
     {
@@ -26,7 +26,7 @@ namespace NLS::Render::ShaderLab
         uint32_t bindingSpace = 0;
         uint32_t bindingIndex = 0;
         uint32_t byteSize = 0;
-        NLS::Render::RHI::ShaderStageMask stageMask = NLS::Render::RHI::ShaderStageMask::None;
+        NLS::Render::ShaderStageMask stageMask = NLS::Render::ShaderStageMask::None;
     };
 
     struct NLS_RENDER_API ShaderLabTextureBinding
@@ -35,7 +35,7 @@ namespace NLS::Render::ShaderLab
         uint32_t bindingSpace = 0;
         uint32_t bindingIndex = 0;
         int32_t arraySize = 1;
-        NLS::Render::RHI::ShaderStageMask stageMask = NLS::Render::RHI::ShaderStageMask::None;
+        NLS::Render::ShaderStageMask stageMask = NLS::Render::ShaderStageMask::None;
     };
 
     struct NLS_RENDER_API ShaderLabSamplerBinding
@@ -44,7 +44,7 @@ namespace NLS::Render::ShaderLab
         uint32_t bindingSpace = 0;
         uint32_t bindingIndex = 0;
         int32_t arraySize = 1;
-        NLS::Render::RHI::ShaderStageMask stageMask = NLS::Render::RHI::ShaderStageMask::None;
+        NLS::Render::ShaderStageMask stageMask = NLS::Render::ShaderStageMask::None;
     };
 
     struct NLS_RENDER_API ShaderLabMaterialBindingLayout
@@ -57,7 +57,7 @@ namespace NLS::Render::ShaderLab
     };
 
     NLS_RENDER_API ShaderLabMaterialBindingLayout BuildShaderLabMaterialBindingLayout(
-        const NLS::Render::Resources::ShaderReflection& reflection,
-        uint32_t materialBindingSpace = NLS::Render::RHI::BindingPointMap::kMaterialBindingSpace,
+        const NLS::Render::ShaderReflection& reflection,
+        uint32_t materialBindingSpace = NLS::Render::BindingPointMap::kMaterialBindingSpace,
         std::string_view materialConstantBufferName = "MaterialProperties");
 }

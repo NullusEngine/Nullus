@@ -2,24 +2,27 @@
 
 #include <algorithm>
 #include <functional>
+#include <iterator>
 #include <mutex>
+#include <vector>
 
 #include <Reflection/Field.h>
 #include <Serialize/NativeSerializedStream.h>
 
+#include "Serialization/NativeReflectionSerializedBackend.h"
 #include "Settings/EditorSettingObject.h"
 #include "Settings/EditorSettingsRegistry.h"
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 namespace
 {
-using Engine::Serialize::NativeSerializedStreamCodec;
-using Engine::Serialize::SerializedByteStream;
-using Engine::Serialize::SerializedReferenceTable;
+using Engine::NativeSerializedStreamCodec;
+using Engine::SerializedByteStream;
+using Engine::SerializedReferenceTable;
 
 std::mutex g_settingsRegistryMutex;
-Settings::EditorSettingsRegistry* g_settingsRegistry = nullptr;
+std::vector<EditorSettingsRegistry*> g_settingsRegistries;
 uint64_t g_settingsRegistryRevision = 1u;
 
 bool SameType(const meta::Type& left, const meta::Type& right)
@@ -42,7 +45,7 @@ uint64_t HashCombine(const uint64_t seed, const uint64_t value)
     return seed ^ (value + 0x9e3779b97f4a7c15ULL + (seed << 6U) + (seed >> 2U));
 }
 
-uint64_t HashSettingValues(const Settings::EditorSettingObject& setting)
+uint64_t HashSettingValues(const EditorSettingObject& setting)
 {
     auto instance = setting.makeVariant();
     if (!instance.IsValid())
@@ -54,10 +57,7 @@ uint64_t HashSettingValues(const Settings::EditorSettingObject& setting)
         if (!field.IsValid())
             continue;
         hash = HashCombine(hash, static_cast<uint64_t>(std::hash<std::string> {}(field.GetName())));
-        const auto value = field.GetValue(instance);
-        hash = HashCombine(hash, value.IsValid()
-            ? static_cast<uint64_t>(std::hash<std::string> {}(value.ToString()))
-            : 0u);
+        hash = HashCombine(hash, NativeReflectionSerializedBackend::GetValueRevision(field.GetValue(instance)));
     }
     return hash;
 }
@@ -84,40 +84,44 @@ bool ProjectSettingsSerializedBackend::Supports(const SerializedTargetSet& targe
     });
 }
 
-void ProjectSettingsSerializedBackend::BindRegistry(Settings::EditorSettingsRegistry& registry)
+void ProjectSettingsSerializedBackend::BindRegistry(EditorSettingsRegistry& registry)
 {
     std::lock_guard lock(g_settingsRegistryMutex);
-    g_settingsRegistry = &registry;
-    ++g_settingsRegistryRevision;
-}
-
-void ProjectSettingsSerializedBackend::UnbindRegistry(const Settings::EditorSettingsRegistry& registry)
-{
-    std::lock_guard lock(g_settingsRegistryMutex);
-    if (g_settingsRegistry == &registry)
-    {
-        g_settingsRegistry = nullptr;
+    if (g_settingsRegistries.empty() || g_settingsRegistries.back() != &registry)
         ++g_settingsRegistryRevision;
-    }
+    g_settingsRegistries.push_back(&registry);
 }
 
-const Settings::EditorSettingObject* ProjectSettingsSerializedBackend::ResolveSetting(
+void ProjectSettingsSerializedBackend::UnbindRegistry(const EditorSettingsRegistry& registry)
+{
+    std::lock_guard lock(g_settingsRegistryMutex);
+    const auto found = std::find(g_settingsRegistries.rbegin(), g_settingsRegistries.rend(), &registry);
+    if (found == g_settingsRegistries.rend())
+        return;
+    const auto* previous = g_settingsRegistries.back();
+    g_settingsRegistries.erase(std::prev(found.base()));
+    if (g_settingsRegistries.empty() || g_settingsRegistries.back() != previous)
+        ++g_settingsRegistryRevision;
+}
+
+const EditorSettingObject* ProjectSettingsSerializedBackend::ResolveSetting(
     const SerializedTargetHandle& target)
 {
-    if (target.kind != Inspector::InspectorTargetKind::ProjectSettings || target.resourcePath.empty())
+    if (target.kind != InspectorTargetKind::ProjectSettings || target.resourcePath.empty())
         return nullptr;
 
     std::lock_guard lock(g_settingsRegistryMutex);
-    return g_settingsRegistry != nullptr ? g_settingsRegistry->Find(target.resourcePath) : nullptr;
+    return g_settingsRegistries.empty() ? nullptr : g_settingsRegistries.back()->Find(target.resourcePath);
 }
 
 uint64_t ProjectSettingsSerializedBackend::GetRegistryRevision()
 {
     std::lock_guard lock(g_settingsRegistryMutex);
-    return g_settingsRegistryRevision;
+    return g_settingsRegistries.empty() ? g_settingsRegistryRevision :
+                                          HashCombine(g_settingsRegistryRevision, g_settingsRegistries.back()->GetRevision());
 }
 
-Engine::Serialize::TypeTreeResult ProjectSettingsSerializedBackend::BuildTypeTree(
+Engine::TypeTreeResult ProjectSettingsSerializedBackend::BuildTypeTree(
     const SerializedTargetSet& targets,
     const SerializedInspectorMode mode) const
 {
@@ -136,13 +140,13 @@ Engine::Serialize::TypeTreeResult ProjectSettingsSerializedBackend::BuildTypeTre
         tree->RebuildIndexes();
     }
     return tree == nullptr
-        ? Engine::Serialize::TypeTreeResult {nullptr, "Failed to build the Project Settings TypeTree."}
-        : Engine::Serialize::TypeTreeResult {std::move(tree), {}};
+        ? Engine::TypeTreeResult {nullptr, "Failed to build the Project Settings TypeTree."}
+        : Engine::TypeTreeResult {std::move(tree), {}};
 }
 
-Engine::Serialize::StreamResult ProjectSettingsSerializedBackend::SerializeTarget(
+Engine::StreamResult ProjectSettingsSerializedBackend::SerializeTarget(
     const SerializedTargetHandle& target,
-    std::shared_ptr<const Engine::Serialize::SerializedTypeTree> schema,
+    std::shared_ptr<const Engine::SerializedTypeTree> schema,
     SerializedReferenceTable& references) const
 {
     const auto* setting = ResolveSetting(target);
@@ -189,7 +193,7 @@ ValidationResult ProjectSettingsSerializedBackend::ValidateAndNormalize(
 ApplyResult ProjectSettingsSerializedBackend::DeserializeTarget(
     const SerializedTargetHandle& target,
     const SerializedByteStream& stream,
-    const Undo::UndoExecutionContext&) const
+    const UndoExecutionContext&) const
 {
     const auto* setting = ResolveSetting(target);
     const auto schema = stream.GetSchema();
@@ -255,4 +259,4 @@ SerializedVersionStamp ProjectSettingsSerializedBackend::GetVersion(const Serial
         static_cast<uint64_t>(std::hash<std::string> {}(setting->type.GetName())));
     return {HashSettingValues(*setting), schema, schema};
 }
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

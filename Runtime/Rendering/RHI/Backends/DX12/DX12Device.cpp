@@ -1,12 +1,13 @@
 #include "Rendering/RHI/Backends/DX12/DX12Device.h"
 
 #include <cwchar>
+#include <exception>
 
 #include <Debug/Logger.h>
 #include "Rendering/RHI/Backends/DX12/DX12FormatUtils.h"
 #include "Rendering/Settings/GraphicsBackendUtils.h"
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
 	bool DX12DeviceResources::IsValid() const
 	{
@@ -16,7 +17,7 @@ namespace NLS::Render::Backend
 			factory != nullptr &&
 			adapter != nullptr &&
 			shaderModel6Supported &&
-			capabilities.GetFeature(NLS::Render::RHI::RHIDeviceFeature::BackendReady).supported;
+			capabilities.GetFeature(NLS::Render::RHIDeviceFeature::BackendReady).supported;
 #else
 		return false;
 #endif
@@ -225,57 +226,64 @@ namespace NLS::Render::Backend
 					return false;
 
 				Microsoft::WRL::ComPtr<ID3D12Device> testDevice;
-				if (SUCCEEDED(D3D12CreateDevice(candidate.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&testDevice))))
+				try
 				{
-					const auto shaderModelSupport = QueryDX12ShaderModel6Support(testDevice.Get());
-					if (!shaderModelSupport.supported)
+					if (SUCCEEDED(D3D12CreateDevice(candidate.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&testDevice))))
 					{
-						rejectionDiagnostics =
-							NarrowAdapterName(adapterDesc) + ": " +
-							BuildShaderModelFailureDiagnostic(shaderModelSupport);
-						return false;
-					}
+						const auto shaderModelSupport = QueryDX12ShaderModel6Support(testDevice.Get());
+						if (!shaderModelSupport.supported)
+						{
+							rejectionDiagnostics =
+								NarrowAdapterName(adapterDesc) + ": " +
+								BuildShaderModelFailureDiagnostic(shaderModelSupport);
+							return false;
+						}
 
-					accepted = std::move(candidate);
-					return true;
+						accepted = std::move(candidate);
+						return true;
+					}
+				}
+				catch (const std::exception& exception)
+				{
+					// Some adapters (virtual/remoting displays) make dxcore throw
+					// std::invalid_argument instead of returning an HRESULT.
+					// Enumeration must skip them, not abort device creation.
+					rejectionDiagnostics =
+						NarrowAdapterName(adapterDesc) + ": device creation threw: " + exception.what();
 				}
 
 				return false;
 			};
 
-			// Hybrid laptops enumerate the integrated GPU first. Prefer the
-			// high-performance adapter so the editor renders on the discrete GPU
-			// instead of quietly falling back to the integrated one.
-			Microsoft::WRL::ComPtr<IDXGIAdapter1> preferred;
-			if (SUCCEEDED(factory->EnumAdapterByGpuPreference(
-					0u,
-					DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-					IID_PPV_ARGS(&preferred))))
-			{
-				Microsoft::WRL::ComPtr<IDXGIAdapter1> accepted;
-				if (tryAcceptAdapter(preferred.Get(), accepted))
-					return accepted;
-			}
+            // On hybrid systems the display may be wired to the integrated GPU while
+            // the high-performance render adapter has no physical outputs.
+            bool useGpuPreference = true;
+            for (UINT index = 0u;; ++index)
+            {
+                Microsoft::WRL::ComPtr<IDXGIAdapter1> candidate;
+                HRESULT result = DXGI_ERROR_UNSUPPORTED;
+                if (useGpuPreference)
+                {
+                    result = factory->EnumAdapterByGpuPreference(
+                        index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&candidate));
+                    if (index == 0u && FAILED(result) && result != DXGI_ERROR_NOT_FOUND)
+                        useGpuPreference = false;
+                }
+                if (!useGpuPreference)
+                    result = factory->EnumAdapters1(index, &candidate);
+                if (FAILED(result))
+                    break;
+                if (tryAcceptAdapter(candidate.Get(), adapter))
+                    return adapter;
+            }
+            return {};
+        }
 
-			for (UINT adapterIndex = 0; ; ++adapterIndex)
-			{
-				Microsoft::WRL::ComPtr<IDXGIAdapter1> candidate;
-				if (factory->EnumAdapters1(adapterIndex, &candidate) == DXGI_ERROR_NOT_FOUND)
-					break;
-
-				Microsoft::WRL::ComPtr<IDXGIAdapter1> accepted;
-				if (tryAcceptAdapter(candidate.Get(), accepted))
-					return accepted;
-			}
-
-			return adapter;
-		}
-
-		void PopulateDX12TextureFormatCapabilities(
+        void PopulateDX12TextureFormatCapabilities(
 			ID3D12Device* device,
-			NLS::Render::RHI::RHIDeviceCapabilities& capabilities)
+			NLS::Render::RHIDeviceCapabilities& capabilities)
 		{
-			using NLS::Render::RHI::TextureFormat;
+			using NLS::Render::TextureFormat;
 
 			if (device == nullptr)
 				return;
@@ -284,7 +292,7 @@ namespace NLS::Render::Backend
 			{
 				const auto format = static_cast<TextureFormat>(formatValue);
 				D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
-				support.Format = NLS::Render::RHI::DX12::ToDXGIFormat(format);
+				support.Format = NLS::Render::ToDXGIFormat(format);
 				bool supportsSrgbView = false;
 
 				std::string diagnosticReason;
@@ -293,7 +301,7 @@ namespace NLS::Render::Backend
 					diagnosticReason = "DX12 has no native format mapping for this texture format";
 					capabilities.SetTextureFormatCapability(
 						format,
-						NLS::Render::RHI::DX12::BuildDX12TextureFormatCapability(
+						NLS::Render::BuildDX12TextureFormatCapability(
 							format,
 							D3D12_FORMAT_SUPPORT1_NONE,
 							D3D12_FORMAT_SUPPORT2_NONE,
@@ -311,7 +319,7 @@ namespace NLS::Render::Backend
 					diagnosticReason = "CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT) failed hr=" + std::to_string(hr);
 					capabilities.SetTextureFormatCapability(
 						format,
-						NLS::Render::RHI::DX12::BuildDX12TextureFormatCapability(
+						NLS::Render::BuildDX12TextureFormatCapability(
 							format,
 							D3D12_FORMAT_SUPPORT1_NONE,
 							D3D12_FORMAT_SUPPORT2_NONE,
@@ -320,10 +328,10 @@ namespace NLS::Render::Backend
 					continue;
 				}
 
-				const auto* descriptor = NLS::Render::RHI::GetTextureFormatDescriptor(format);
-				const DXGI_FORMAT srgbFormat = NLS::Render::RHI::DX12::ToDXGIFormat(
+				const auto* descriptor = NLS::Render::GetTextureFormatDescriptor(format);
+				const DXGI_FORMAT srgbFormat = NLS::Render::ToDXGIFormat(
 					format,
-					NLS::Render::RHI::TextureColorSpace::SRGB);
+					NLS::Render::TextureColorSpace::SRGB);
 				if (descriptor != nullptr &&
 					descriptor->supportsSrgbView &&
 					srgbFormat != DXGI_FORMAT_UNKNOWN)
@@ -342,7 +350,7 @@ namespace NLS::Render::Backend
 
 				capabilities.SetTextureFormatCapability(
 					format,
-					NLS::Render::RHI::DX12::BuildDX12TextureFormatCapability(
+					NLS::Render::BuildDX12TextureFormatCapability(
 						format,
 						support.Support1,
 						support.Support2,
@@ -350,13 +358,13 @@ namespace NLS::Render::Backend
 			}
 		}
 
-		NLS::Render::RHI::RHIDeviceCapabilities BuildDX12Capabilities(
+		NLS::Render::RHIDeviceCapabilities BuildDX12Capabilities(
 			ID3D12Device* device,
 			ID3D12CommandQueue* computeQueue)
 		{
-			using NLS::Render::RHI::RHIDeviceFeature;
+			using NLS::Render::RHIDeviceFeature;
 
-			NLS::Render::RHI::RHIDeviceCapabilities capabilities{};
+			NLS::Render::RHIDeviceCapabilities capabilities{};
 			capabilities.SetFeature(RHIDeviceFeature::BackendReady, true);
 			capabilities.SetFeature(RHIDeviceFeature::Graphics, true);
 			capabilities.SetFeature(RHIDeviceFeature::Compute, true);
@@ -441,9 +449,9 @@ namespace NLS::Render::Backend
 		DX12DeviceResources resources;
 #if defined(_WIN32)
 		const bool gpuBasedValidation =
-			NLS::Render::Settings::IsEnvironmentFlagEnabled("NLS_DX12_GPU_VALIDATION");
+			NLS::Render::IsEnvironmentFlagEnabled("NLS_DX12_GPU_VALIDATION");
 			const bool diagnosticsEnabled = debugMode || gpuBasedValidation ||
-				NLS::Render::Settings::IsEnvironmentFlagEnabled("NLS_DX12_DEBUG_LAYER");
+				NLS::Render::IsEnvironmentFlagEnabled("NLS_DX12_DEBUG_LAYER");
 			const auto dredConfiguration = ConfigureDx12Dred(diagnosticsEnabled);
 		resources.dredDiagnosticsEnabled = dredConfiguration.diagnosticsEnabled;
 		resources.dredAutoBreadcrumbsEnabled = dredConfiguration.autoBreadcrumbsEnabled;
@@ -479,9 +487,9 @@ namespace NLS::Render::Backend
 		for (UINT outputIndex = 0u; ; ++outputIndex)
 		{
 			Microsoft::WRL::ComPtr<IDXGIOutput> displayOutput;
-			if (resources.adapter->EnumOutputs(outputIndex, &displayOutput) == DXGI_ERROR_NOT_FOUND)
-				break;
-			++displayOutputCount;
+            if (FAILED(resources.adapter->EnumOutputs(outputIndex, &displayOutput)))
+                break;
+            ++displayOutputCount;
 		}
 		NLS_LOG_INFO(
 			"CreateDX12RhiDevice: selected adapter=\"" + resources.hardware +

@@ -135,6 +135,18 @@ namespace NLS
 			void UpdateLocalMatrix();
 
 			/**
+			* Recompute the world matrix from the parent if a mutation has since
+			* invalidated it. Reads call this, so a change only flags the subtree.
+			*/
+			void EnsureWorldCurrent();
+
+			/**
+			* Flag this transform and every descendant stale. Deliberately does no
+			* matrix work: propagation is a flag walk, not a recompute.
+			*/
+			void MarkWorldStaleAndPropagate();
+
+			/**
 			* Set the position of the transform in the local space
 			* @param p_newPosition
 			*/
@@ -270,12 +282,24 @@ namespace NLS
 			Vector3 m_localPosition;
 			Quaternion m_localRotation;
 			Vector3 m_localScale;
-			Vector3 m_worldPosition;
-			Quaternion m_worldRotation;
-			Vector3 m_worldScale;
+			// The world state starts out equal to the local state, because a transform without
+			// a parent *is* its own world. Leaving these default-constructed made them zero, and
+			// GenerateMatricesWorld() -- which SetWorldPosition/Rotation/Scale all funnel
+			// through -- rebuilds from the members it was not asked to change. The first
+			// SetWorldPosition therefore wrote a zero world scale back into the local scale,
+			// collapsing every transform that was positioned before its world matrix had ever
+			// been read.
+			Vector3 m_worldPosition{0.0f, 0.0f, 0.0f};
+			Quaternion m_worldRotation{Quaternion::Identity};
+			Vector3 m_worldScale{1.0f, 1.0f, 1.0f};
 
 			Matrix4 m_localMatrix;
 			Matrix4 m_worldMatrix;
+
+			// Set by any mutation that can change a descendant's world matrix, and
+			// cleared when a read recomputes it. A change therefore costs one flag
+			// walk instead of a matrix walk over the whole subtree.
+			bool m_worldStale = false;
 
 			Transform* m_parent;
 		};

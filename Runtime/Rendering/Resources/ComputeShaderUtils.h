@@ -11,12 +11,12 @@
 #include "Rendering/Resources/ShaderParameterStruct.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     struct ComputeShaderUtils final
     {
-        static std::shared_ptr<RHI::RHIBindingLayout> CreatePassBindingLayout(
-            const std::shared_ptr<RHI::RHIDevice>& device,
+        static std::shared_ptr<RHIBindingLayout> CreatePassBindingLayout(
+            const std::shared_ptr<RHIDevice>& device,
             const ShaderParameterStruct& parameters)
         {
             if (device == nullptr)
@@ -25,28 +25,28 @@ namespace NLS::Render::Resources
             return device->CreateBindingLayout(BuildBindingLayoutDescFromShaderParameters(parameters));
         }
 
-        static std::shared_ptr<RHI::RHIPipelineLayout> CreatePipelineLayout(
-            const std::shared_ptr<RHI::RHIDevice>& device,
-            const std::shared_ptr<RHI::RHIBindingLayout>& passBindingLayout,
+        static std::shared_ptr<RHIPipelineLayout> CreatePipelineLayout(
+            const std::shared_ptr<RHIDevice>& device,
+            const std::shared_ptr<RHIBindingLayout>& passBindingLayout,
             std::string_view debugName)
         {
             if (device == nullptr || passBindingLayout == nullptr)
                 return nullptr;
 
-            RHI::RHIPipelineLayoutDesc desc;
+            RHIPipelineLayoutDesc desc;
             desc.debugName = std::string(debugName);
-            desc.bindingLayouts.resize(RHI::BindingPointMap::kPassDescriptorSet + 1u);
-            desc.bindingLayouts[RHI::BindingPointMap::kPassDescriptorSet] = passBindingLayout;
+            desc.bindingLayouts.resize(BindingPointMap::kPassDescriptorSet + 1u);
+            desc.bindingLayouts[BindingPointMap::kPassDescriptorSet] = passBindingLayout;
             return device->CreatePipelineLayout(desc);
         }
 
-        static std::shared_ptr<RHI::RHIComputePipeline> CreateComputePipeline(
-            const std::shared_ptr<RHI::RHIDevice>& device,
-            const std::shared_ptr<RHI::PipelineCache>& pipelineCache,
+        static std::shared_ptr<RHIComputePipeline> CreateComputePipeline(
+            const std::shared_ptr<RHIDevice>& device,
+            const std::shared_ptr<PipelineCache>& pipelineCache,
             const GlobalShader& globalShader,
-            const std::shared_ptr<RHI::RHIPipelineLayout>& pipelineLayout,
-            std::shared_ptr<RHI::RHIComputePipeline> existingPipeline,
-            RHI::PipelineCacheKey& existingPipelineKey,
+            const std::shared_ptr<RHIPipelineLayout>& pipelineLayout,
+            std::shared_ptr<RHIComputePipeline> existingPipeline,
+            PipelineCacheKey& existingPipelineKey,
             std::string_view debugName,
             const bool prewarm = true)
         {
@@ -57,11 +57,11 @@ namespace NLS::Render::Resources
             if (shaderModule == nullptr)
                 return nullptr;
 
-            RHI::RHIComputePipelineDesc desc;
+            RHIComputePipelineDesc desc;
             desc.pipelineLayout = pipelineLayout;
             desc.computeShader = shaderModule;
             desc.debugName = std::string(debugName);
-            const auto cacheKey = RHI::BuildComputePipelineCacheKey(desc);
+            const auto cacheKey = BuildComputePipelineCacheKey(desc);
             if (existingPipeline != nullptr &&
                 existingPipelineKey.hash == cacheKey.hash &&
                 existingPipelineKey.backend == cacheKey.backend &&
@@ -77,17 +77,17 @@ namespace NLS::Render::Resources
                 {
                     return device->CreateComputePipeline(desc);
                 },
-                prewarm ? RHI::PipelineCacheRequestMode::Prewarm : RHI::PipelineCacheRequestMode::Runtime);
+                prewarm ? PipelineCacheRequestMode::Prewarm : PipelineCacheRequestMode::Runtime);
         }
 
-        static Context::RecordedComputeDispatchInput BuildRecordedDispatch(
+        static RecordedComputeDispatchInput BuildRecordedDispatch(
             const GlobalShader& globalShader,
-            std::shared_ptr<RHI::RHIComputePipeline> pipeline,
-            std::shared_ptr<RHI::RHIBindingSet> passBindingSet,
+            std::shared_ptr<RHIComputePipeline> pipeline,
+            std::shared_ptr<RHIBindingSet> passBindingSet,
             const std::array<uint32_t, 3u>& groupCounts,
             std::string_view debugName)
         {
-            Context::RecordedComputeDispatchInput input;
+            RecordedComputeDispatchInput input;
             input.debugName = std::string(debugName.empty() ? std::string_view(globalShader.debugName) : debugName);
             input.pipeline = std::move(pipeline);
             input.bindingSets.push_back({ globalShader.parameters.descriptorSet, std::move(passBindingSet) });

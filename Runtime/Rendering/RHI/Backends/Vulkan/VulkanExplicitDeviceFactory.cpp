@@ -1,16 +1,22 @@
 #include "Rendering/RHI/Backends/Vulkan/VulkanExplicitDeviceFactory.h"
+#include "Rendering/Assets/TextureMipGenerator.h"
 
 #include <atomic>
 #include <array>
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <Debug/Logger.h>
+#include "Profiling/Profiler.h"
+#include "Rendering/Context/FrameDebugCapture.h"
 #include "Rendering/Context/DriverAccess.h"
 #include "Rendering/Context/RhiCommandListExecutor.h"
 #include "Rendering/RHI/Core/RHIDevice.h"
@@ -22,14 +28,54 @@
 #include "Rendering/RHI/BindingPointMap.h"
 
 #if NLS_HAS_VULKAN
+// S2/D3c: VK_USE_PLATFORM_WIN32_KHR makes <vulkan/vulkan.h> pull in <windows.h> (for HWND/HINSTANCE),
+// which defines the min/max macros and breaks std::numeric_limits<T>::max() used in this file.
+// NOMINMAX must therefore be set BEFORE the Vulkan include, not after.
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef VK_USE_PLATFORM_WIN32_KHR
+#define VK_USE_PLATFORM_WIN32_KHR
+#endif
+#elif defined(__linux__)
+// Makes <vulkan/vulkan.h> pull in vulkan_xlib.h, which declares vkCreateXlibSurfaceKHR and
+// VkXlibSurfaceCreateInfoKHR.
+#ifndef VK_USE_PLATFORM_XLIB_KHR
+#define VK_USE_PLATFORM_XLIB_KHR
+#endif
+#endif
 #include <vulkan/vulkan.h>
 #define VMA_IMPLEMENTATION
 #include <vk_mem_alloc.h>
-#define GLFW_INCLUDE_NONE
-#include <GLFW/glfw3.h>
+#if defined(_WIN32)
+// Pulling <windows.h> in (via VK_USE_PLATFORM_WIN32_KHR) brings the API aliasing macros with it.
+// std::numeric_limits<T>::max() breaks on the min/max macros (NOMINMAX above handles those), but
+// CreateSemaphore is a real name this file uses for RHIDevice::CreateSemaphore -- without the undef
+// it rewrites every declaration to CreateSemaphoreA and the overrides stop matching their base.
+// The DX12 backend headers do the same thing for the same reason.
+#ifdef CreateSemaphore
+#undef CreateSemaphore
+#endif
+#ifdef CreateSemaphoreEx
+#undef CreateSemaphoreEx
+#endif
+#endif
+#if defined(__linux__)
+// The X11 window backend owns the Display and the Window id; the WSI below converts them into a
+// VkSurfaceKHR, and its helper functions require the engine's own header.
+#include "Windowing/Backends/X11/X11Window.h"
+// Xlib defines Success as an integer macro; the RHI uses scoped status enums.
+#ifdef Success
+#undef Success
+#endif
+#endif
+// No third-party windowing header here: each platform with WSI support creates its
+// surface natively (Win32 and Xlib), and macOS has no Vulkan driver without MoltenVK, which this
+// repository does not bundle.
 #endif
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
@@ -44,9 +90,114 @@ namespace NLS::Render::Backend
 #if NLS_HAS_VULKAN
 	namespace
 	{
+        // --- Platform surface (WSI), created from the native window handle ---------------------
+        //
+        // One library used to provide both the surface and the instance extensions needed for it.
+        // Now that the window is a native Win32 window (S1), Windows can create the surface itself
+        // and the extension list is a constant, so no third-party library is part of the Vulkan path.
+        //
+        // Linux creates its surface through Xlib; macOS has no Vulkan driver and asks for nothing at all.
+        // per-platform WSI implementation (Xlib/Wayland/Metal), which is out of scope here.
+
+        // The instance extensions a Vulkan instance needs in order to create a surface.
+        //
+        // A library used to answer this list. Each platform now has a
+        // constant answer, except macOS which asks for nothing.
+        std::vector<const char*> PlatformInstanceExtensions()
+        {
+#if defined(_WIN32)
+            return { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME };
+#elif defined(__linux__)
+            // These two are exactly what Xlib surfaces need on Linux. They are needed for
+            // vkCreateXlibSurfaceKHR; the surface extension stops the instance from being created
+            // without WSI support at all.
+            return { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_XLIB_SURFACE_EXTENSION_NAME };
+#elif defined(__APPLE__)
+            // macOS has no Vulkan driver: Vulkan on this platform means MoltenVK, and MoltenVK's
+            // surface comes from a CAMetalLayer through VK_EXT_metal_surface. The repository does
+            // not bundle MoltenVK, and macOS renders through Metal here, so a Vulkan instance on
+            // macOS is a "not supported" case. Returning an empty list keeps
+            // this compiling and lets instance creation fail with a clear reason instead of pulling
+            // the Vulkan path clear of a surface that cannot be created.
+            return {};
+#else
+            // Unlisted platform: no WSI is known, so no extensions are requested.
+            return {};
+#endif
+        }
+
+        // Creates a VkSurfaceKHR for a window handle.
+        //
+        // One shape per platform with WSI support, because each one is genuinely different:
+        //   Windows  -- HWND through vkCreateWin32SurfaceKHR (D3c Win32 WSI)
+        //   Linux    -- X11 Window id through vkCreateXlibSurfaceKHR (the engine's own X11 backend)
+        //   macOS    -- unsupported: Vulkan there means MoltenVK, whose surface comes from a
+        //               CAMetalLayer through VK_EXT_metal_surface. The repository does not bundle
+        //               MoltenVK and macOS renders through Metal, so this reports "no surface"
+        //               instead of asking for a surface that cannot exist.
+        //
+        // `platformWindow` is the legacy window pointer; `nativeWindowHandle`
+        // carries the HWND or XID where the engine's own backend does.
+        VkResult CreatePlatformSurface(VkInstance instance, void* platformWindow, void* nativeWindowHandle,
+            VkSurfaceKHR* outSurface)
+        {
+#if defined(_WIN32)
+            (void)platformWindow; // null on Windows: the window is native
+            if (instance == VK_NULL_HANDLE || nativeWindowHandle == nullptr || outSurface == nullptr)
+                return VK_ERROR_INITIALIZATION_FAILED;
+
+            VkWin32SurfaceCreateInfoKHR createInfo{};
+            createInfo.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+            createInfo.hinstance = ::GetModuleHandleW(nullptr);
+            createInfo.hwnd = static_cast<HWND>(nativeWindowHandle);
+            return vkCreateWin32SurfaceKHR(instance, &createInfo, nullptr, outSurface);
+#elif defined(__linux__)
+            (void)platformWindow; // null on Linux once the X11 backend owns the window
+            if (instance == VK_NULL_HANDLE || nativeWindowHandle == nullptr || outSurface == nullptr)
+                return VK_ERROR_INITIALIZATION_FAILED;
+
+            // The X11 surface needs the Display that owns the window id, not just the id. The
+            // engine's X11 backend keeps one shared connection per process, so asking it for the
+            // Display keeps the WSI honest: a surface created from a different connection would be
+            // rejected by the driver.
+            void* displayHandle = NLS::Platform::GetSharedConnection();
+            if (displayHandle == nullptr)
+            {
+                NLS_LOG_ERROR("Vulkan Xlib surface requires the window's open Display connection");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+
+            VkXlibSurfaceCreateInfoKHR createInfo{};
+            createInfo.sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR;
+            createInfo.dpy = static_cast<Display*>(displayHandle);
+            createInfo.window = static_cast<Window>(reinterpret_cast<uintptr_t>(nativeWindowHandle));
+            return vkCreateXlibSurfaceKHR(instance, &createInfo, nullptr, outSurface);
+#else
+            // macOS and any unlisted platform: no native WSI implementation is wired, so this fails
+            // explicitly rather than silently producing an invalid surface.
+            (void)instance;
+            (void)platformWindow;
+            (void)nativeWindowHandle;
+            return VK_ERROR_INITIALIZATION_FAILED;
+#endif
+        }
+
+        // Resolves whether a surface source is available, given the two optional pointers the RHI
+        // carries. Every platform with WSI support now goes through the engine's own window handle.
+        bool HasPlatformSurfaceSource(void* platformWindow, void* nativeWindowHandle)
+        {
+#if defined(_WIN32) || defined(__linux__)
+            (void)platformWindow;
+            return nativeWindowHandle != nullptr;
+#else
+            (void)platformWindow;
+            (void)nativeWindowHandle;
+            return false;
+#endif
+        }
         struct VulkanSynchronousSubmission
         {
-            NLS::Render::RHI::RHIQueueOperationResult result;
+            NLS::Render::RHIQueueOperationResult result;
             bool gpuCompleted = false;
         };
 
@@ -89,7 +240,7 @@ namespace NLS::Render::Backend
             VkQueue queue, const VkSubmitInfo& submitInfo, const std::string& debugName)
         {
             VulkanSynchronousSubmission submission;
-            submission.result = NLS::Render::Context::RhiCommandListExecutor::Get().RunBackendOperation(
+            submission.result = NLS::Render::RhiCommandListExecutor::Get().RunBackendOperation(
                 debugName,
                 [&]
                 {
@@ -99,33 +250,33 @@ namespace NLS::Render::Backend
                     const VkResult completionResult = submitResult == VK_SUCCESS
                         ? vkQueueWaitIdle(queue) : submitResult;
                     submission.gpuCompleted = completionResult == VK_SUCCESS;
-                    return NLS::Render::RHI::RHIQueueOperationResult{
-                        submission.gpuCompleted ? NLS::Render::RHI::RHIQueueOperationStatusCode::Success :
-                            (completionResult == VK_ERROR_DEVICE_LOST ? NLS::Render::RHI::RHIQueueOperationStatusCode::DeviceLost :
-                                NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure),
+                    return NLS::Render::RHIQueueOperationResult{
+                        submission.gpuCompleted ? NLS::Render::RHIQueueOperationStatusCode::Success :
+                            (completionResult == VK_ERROR_DEVICE_LOST ? NLS::Render::RHIQueueOperationStatusCode::DeviceLost :
+                                NLS::Render::RHIQueueOperationStatusCode::BackendFailure),
                         submission.gpuCompleted ? std::string{} : debugName + ": VkResult=" + std::to_string(completionResult),
                         mayHaveQueued};
                 });
             if (!submission.gpuCompleted && submission.result.mayHaveQueuedGpuWork)
             {
-                NLS::Render::Context::MarkLocatedDriverUnsafeGpuWorkQuarantined(submission.result.message);
-                if (submission.result.code == NLS::Render::RHI::RHIQueueOperationStatusCode::DeviceLost)
-                    NLS::Render::Context::MarkLocatedDriverDeviceLost(submission.result.message);
+                NLS::Render::MarkLocatedDriverUnsafeGpuWorkQuarantined(submission.result.message);
+                if (submission.result.code == NLS::Render::RHIQueueOperationStatusCode::DeviceLost)
+                    NLS::Render::MarkLocatedDriverDeviceLost(submission.result.message);
             }
             return submission;
         }
 
-        NLS::Render::RHI::RHIQueueOperationResult WaitVulkanQueueIdle(VkQueue queue)
+        NLS::Render::RHIQueueOperationResult WaitVulkanQueueIdle(VkQueue queue)
         {
-            return NLS::Render::Context::RhiCommandListExecutor::Get().RunBackendOperation(
+            return NLS::Render::RhiCommandListExecutor::Get().RunBackendOperation(
                 "Vulkan::WaitQueueIdle",
                 [queue]
                 {
                     const VkResult result = vkQueueWaitIdle(queue);
-                    return NLS::Render::RHI::RHIQueueOperationResult{
-                        result == VK_SUCCESS ? NLS::Render::RHI::RHIQueueOperationStatusCode::Success :
-                            (result == VK_ERROR_DEVICE_LOST ? NLS::Render::RHI::RHIQueueOperationStatusCode::DeviceLost :
-                                NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure),
+                    return NLS::Render::RHIQueueOperationResult{
+                        result == VK_SUCCESS ? NLS::Render::RHIQueueOperationStatusCode::Success :
+                            (result == VK_ERROR_DEVICE_LOST ? NLS::Render::RHIQueueOperationStatusCode::DeviceLost :
+                                NLS::Render::RHIQueueOperationStatusCode::BackendFailure),
                         result == VK_SUCCESS ? std::string{} : "Vulkan queue wait failed VkResult=" + std::to_string(result)};
                 });
         }
@@ -153,12 +304,23 @@ namespace NLS::Render::Backend
                 : (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) != 0
                     ? "[Vulkan][Validation][Warning] "
                     : "[Vulkan][Validation] ";
+            const std::string message = callbackData->pMessage;
+            // Optional third-party overlay layers can advertise a stale manifest path. The Vulkan
+            // loader reports that environmental problem through the application's debug messenger;
+            // it is not a validation error in the engine's command stream and must not poison tests
+            // that compare the engine's validation count before and after a submission.
+            const bool missingOptionalLayerManifest =
+                message.find("loader_get_json: Failed to open JSON file") != std::string::npos;
             if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0)
             {
 #if defined(NLS_ENABLE_TEST_HOOKS)
-                g_vulkanValidationErrorCount.fetch_add(1u, std::memory_order_relaxed);
+                if (!missingOptionalLayerManifest)
+                    g_vulkanValidationErrorCount.fetch_add(1u, std::memory_order_relaxed);
 #endif
-                NLS_LOG_ERROR(std::string(prefix) + callbackData->pMessage);
+                if (!missingOptionalLayerManifest)
+                    NLS_LOG_ERROR(std::string(prefix) + message);
+                else
+                    NLS_LOG_WARNING(std::string(prefix) + message);
             }
             else
                 NLS_LOG_WARNING(std::string(prefix) + callbackData->pMessage);
@@ -183,7 +345,7 @@ namespace NLS::Render::Backend
                 destroy(instance, messenger, nullptr);
         }
 #else
-        // Older generated Vulkan headers (for example GLFW's bundled glad
+        // Older generated Vulkan headers (for example a bundled glad
         // header) may omit VK_EXT_debug_utils. Keep the backend buildable and
         // disable only the optional callback in that case.
         using VulkanDebugMessengerHandle = VkDebugReportCallbackEXT;
@@ -194,35 +356,35 @@ namespace NLS::Render::Backend
         using VulkanDebugMessengerHandle = VkDebugUtilsMessengerEXT;
 #endif
 
-        VkCompareOp ToVkCompareOp(NLS::Render::Settings::EComparaisonAlgorithm algorithm)
+        VkCompareOp ToVkCompareOp(NLS::Render::EComparaisonAlgorithm algorithm)
         {
             switch (algorithm)
             {
-            case NLS::Render::Settings::EComparaisonAlgorithm::NEVER: return VK_COMPARE_OP_NEVER;
-            case NLS::Render::Settings::EComparaisonAlgorithm::LESS: return VK_COMPARE_OP_LESS;
-            case NLS::Render::Settings::EComparaisonAlgorithm::EQUAL: return VK_COMPARE_OP_EQUAL;
-            case NLS::Render::Settings::EComparaisonAlgorithm::LESS_EQUAL: return VK_COMPARE_OP_LESS_OR_EQUAL;
-            case NLS::Render::Settings::EComparaisonAlgorithm::GREATER: return VK_COMPARE_OP_GREATER;
-            case NLS::Render::Settings::EComparaisonAlgorithm::NOTEQUAL: return VK_COMPARE_OP_NOT_EQUAL;
-            case NLS::Render::Settings::EComparaisonAlgorithm::GREATER_EQUAL: return VK_COMPARE_OP_GREATER_OR_EQUAL;
-            case NLS::Render::Settings::EComparaisonAlgorithm::ALWAYS:
+            case NLS::Render::EComparaisonAlgorithm::NEVER: return VK_COMPARE_OP_NEVER;
+            case NLS::Render::EComparaisonAlgorithm::LESS: return VK_COMPARE_OP_LESS;
+            case NLS::Render::EComparaisonAlgorithm::EQUAL: return VK_COMPARE_OP_EQUAL;
+            case NLS::Render::EComparaisonAlgorithm::LESS_EQUAL: return VK_COMPARE_OP_LESS_OR_EQUAL;
+            case NLS::Render::EComparaisonAlgorithm::GREATER: return VK_COMPARE_OP_GREATER;
+            case NLS::Render::EComparaisonAlgorithm::NOTEQUAL: return VK_COMPARE_OP_NOT_EQUAL;
+            case NLS::Render::EComparaisonAlgorithm::GREATER_EQUAL: return VK_COMPARE_OP_GREATER_OR_EQUAL;
+            case NLS::Render::EComparaisonAlgorithm::ALWAYS:
             default:
                 return VK_COMPARE_OP_ALWAYS;
             }
         }
 
-        VkStencilOp ToVkStencilOp(NLS::Render::Settings::EOperation operation)
+        VkStencilOp ToVkStencilOp(NLS::Render::EOperation operation)
         {
             switch (operation)
             {
-            case NLS::Render::Settings::EOperation::KEEP: return VK_STENCIL_OP_KEEP;
-            case NLS::Render::Settings::EOperation::ZERO: return VK_STENCIL_OP_ZERO;
-            case NLS::Render::Settings::EOperation::REPLACE: return VK_STENCIL_OP_REPLACE;
-            case NLS::Render::Settings::EOperation::INCREMENT: return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
-            case NLS::Render::Settings::EOperation::INCREMENT_WRAP: return VK_STENCIL_OP_INCREMENT_AND_WRAP;
-            case NLS::Render::Settings::EOperation::DECREMENT: return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
-            case NLS::Render::Settings::EOperation::DECREMENT_WRAP: return VK_STENCIL_OP_DECREMENT_AND_WRAP;
-            case NLS::Render::Settings::EOperation::INVERT: return VK_STENCIL_OP_INVERT;
+            case NLS::Render::EOperation::KEEP: return VK_STENCIL_OP_KEEP;
+            case NLS::Render::EOperation::ZERO: return VK_STENCIL_OP_ZERO;
+            case NLS::Render::EOperation::REPLACE: return VK_STENCIL_OP_REPLACE;
+            case NLS::Render::EOperation::INCREMENT: return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+            case NLS::Render::EOperation::INCREMENT_WRAP: return VK_STENCIL_OP_INCREMENT_AND_WRAP;
+            case NLS::Render::EOperation::DECREMENT: return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
+            case NLS::Render::EOperation::DECREMENT_WRAP: return VK_STENCIL_OP_DECREMENT_AND_WRAP;
+            case NLS::Render::EOperation::INVERT: return VK_STENCIL_OP_INVERT;
             default: return VK_STENCIL_OP_KEEP;
             }
         }
@@ -234,10 +396,10 @@ namespace NLS::Render::Backend
         {
             switch (rhiSetIndex)
             {
-            case NLS::Render::RHI::BindingPointMap::kFrameDescriptorSet: return NLS::Render::RHI::BindingPointMap::kFrameBindingSpace;
-            case NLS::Render::RHI::BindingPointMap::kMaterialDescriptorSet: return NLS::Render::RHI::BindingPointMap::kMaterialBindingSpace;
-            case NLS::Render::RHI::BindingPointMap::kObjectDescriptorSet: return NLS::Render::RHI::BindingPointMap::kObjectBindingSpace;
-            case NLS::Render::RHI::BindingPointMap::kPassDescriptorSet: return NLS::Render::RHI::BindingPointMap::kPassBindingSpace;
+            case NLS::Render::BindingPointMap::kFrameDescriptorSet: return NLS::Render::BindingPointMap::kFrameBindingSpace;
+            case NLS::Render::BindingPointMap::kMaterialDescriptorSet: return NLS::Render::BindingPointMap::kMaterialBindingSpace;
+            case NLS::Render::BindingPointMap::kObjectDescriptorSet: return NLS::Render::BindingPointMap::kObjectBindingSpace;
+            case NLS::Render::BindingPointMap::kPassDescriptorSet: return NLS::Render::BindingPointMap::kPassBindingSpace;
             default: return rhiSetIndex;
             }
         }
@@ -246,21 +408,21 @@ namespace NLS::Render::Backend
         // shaders. Keep the public RHI binding coordinates in HLSL terms and
         // translate only when constructing Vulkan descriptor layouts/updates.
         uint32_t ToVulkanDescriptorBinding(
-            const NLS::Render::RHI::BindingType type,
+            const NLS::Render::BindingType type,
             const uint32_t registerSpace,
             const uint32_t binding)
         {
             switch (type)
             {
-            case NLS::Render::RHI::BindingType::UniformBuffer:
+            case NLS::Render::BindingType::UniformBuffer:
                 return 8u + registerSpace * 4u + binding;
-			case NLS::Render::RHI::BindingType::StructuredBuffer:
-			case NLS::Render::RHI::BindingType::Texture:
+			case NLS::Render::BindingType::StructuredBuffer:
+			case NLS::Render::BindingType::Texture:
 				return registerSpace * 16u + binding;
-			case NLS::Render::RHI::BindingType::StorageBuffer:
-			case NLS::Render::RHI::BindingType::RWTexture:
+			case NLS::Render::BindingType::StorageBuffer:
+			case NLS::Render::BindingType::RWTexture:
 				return 128u + registerSpace * 16u + binding;
-			case NLS::Render::RHI::BindingType::Sampler:
+			case NLS::Render::BindingType::Sampler:
 				return (registerSpace == 0u ? 0u : 64u + registerSpace * 16u) + binding;
             default:
                 return binding;
@@ -311,18 +473,18 @@ namespace NLS::Render::Backend
             return allocator;
         }
 
-        VmaMemoryUsage ToVmaMemoryUsage(NLS::Render::RHI::MemoryUsage usage)
+        VmaMemoryUsage ToVmaMemoryUsage(NLS::Render::MemoryUsage usage)
         {
             switch (usage)
             {
-            case NLS::Render::RHI::MemoryUsage::CPUToGPU: return VMA_MEMORY_USAGE_CPU_TO_GPU;
-            case NLS::Render::RHI::MemoryUsage::GPUToCPU: return VMA_MEMORY_USAGE_GPU_TO_CPU;
-            case NLS::Render::RHI::MemoryUsage::GPUOnly:
+            case NLS::Render::MemoryUsage::CPUToGPU: return VMA_MEMORY_USAGE_CPU_TO_GPU;
+            case NLS::Render::MemoryUsage::GPUToCPU: return VMA_MEMORY_USAGE_GPU_TO_CPU;
+            case NLS::Render::MemoryUsage::GPUOnly:
             default:
                 return VMA_MEMORY_USAGE_GPU_ONLY;
             }
         }
-		class NativeVulkanFence final : public NLS::Render::RHI::RHIFence
+		class NativeVulkanFence final : public NLS::Render::RHIFence
 		{
 		public:
 			NativeVulkanFence(VkDevice device, VkFence fence, const std::string& debugName)
@@ -382,7 +544,7 @@ namespace NLS::Render::Backend
 #endif
 		};
 
-		class NativeVulkanSemaphore final : public NLS::Render::RHI::RHISemaphore
+		class NativeVulkanSemaphore final : public NLS::Render::RHISemaphore
 		{
 		public:
 			NativeVulkanSemaphore(VkDevice device, VkSemaphore semaphore, const std::string& debugName)
@@ -432,9 +594,9 @@ namespace NLS::Render::Backend
 			}
 #endif
 
-			NLS::Render::RHI::NativeHandle GetNativeSemaphoreHandle() override
+			NLS::Render::NativeHandle GetNativeSemaphoreHandle() override
 			{
-				return { NLS::Render::RHI::BackendType::Vulkan, reinterpret_cast<void*>(m_semaphore) };
+				return { NLS::Render::BackendType::Vulkan, reinterpret_cast<void*>(m_semaphore) };
 			}
 
 #if NLS_HAS_VULKAN
@@ -449,7 +611,7 @@ namespace NLS::Render::Backend
 #endif
 		};
 
-		class NativeVulkanAdapter final : public NLS::Render::RHI::RHIAdapter
+		class NativeVulkanAdapter final : public NLS::Render::RHIAdapter
 		{
 		public:
 			NativeVulkanAdapter(const std::string& vendor, const std::string& hardware)
@@ -459,7 +621,7 @@ namespace NLS::Render::Backend
 			}
 
 			std::string_view GetDebugName() const override { return "NativeVulkanAdapter"; }
-			NLS::Render::RHI::NativeBackendType GetBackendType() const override { return NLS::Render::RHI::NativeBackendType::Vulkan; }
+			NLS::Render::NativeBackendType GetBackendType() const override { return NLS::Render::NativeBackendType::Vulkan; }
 			std::string_view GetVendor() const override { return m_vendor; }
 			std::string_view GetHardware() const override { return m_hardware; }
 
@@ -477,13 +639,13 @@ namespace NLS::Render::Backend
 		class NativeVulkanTexture;
 
 #if NLS_HAS_VULKAN
-		VkFormat ResolveVulkanAttachmentFormat(const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture);
+		VkFormat ResolveVulkanAttachmentFormat(const std::shared_ptr<NLS::Render::RHITexture>& texture);
 		void SetVulkanTextureLogicalState(
-			const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
-			NLS::Render::RHI::ResourceState state);
+			const std::shared_ptr<NLS::Render::RHITexture>& texture,
+			NLS::Render::ResourceState state);
 #endif
 
-		class NativeVulkanQueue final : public NLS::Render::RHI::RHIQueue
+		class NativeVulkanQueue final : public NLS::Render::RHIQueue
 		{
 		public:
 			NativeVulkanQueue(VkDevice device, VkQueue queue, const std::string& debugName)
@@ -494,19 +656,19 @@ namespace NLS::Render::Backend
 			}
 
 			std::string_view GetDebugName() const override { return m_debugName; }
-			NLS::Render::RHI::QueueType GetType() const override { return NLS::Render::RHI::QueueType::Graphics; }
-			void Submit(const NLS::Render::RHI::RHISubmitDesc& submitDesc) override;
-			NLS::Render::RHI::RHIQueueOperationResult SubmitChecked(const NLS::Render::RHI::RHISubmitDesc& submitDesc) override;
-			void Present(const NLS::Render::RHI::RHIPresentDesc& presentDesc) override;
-			NLS::Render::RHI::RHIQueueOperationResult PresentChecked(const NLS::Render::RHI::RHIPresentDesc& presentDesc) override;
+			NLS::Render::QueueType GetType() const override { return NLS::Render::QueueType::Graphics; }
+			void Submit(const NLS::Render::RHISubmitDesc& submitDesc) override;
+			NLS::Render::RHIQueueOperationResult SubmitChecked(const NLS::Render::RHISubmitDesc& submitDesc) override;
+			void Present(const NLS::Render::RHIPresentDesc& presentDesc) override;
+			NLS::Render::RHIQueueOperationResult PresentChecked(const NLS::Render::RHIPresentDesc& presentDesc) override;
 
 #if NLS_HAS_VULKAN
 			VkQueue GetQueue() const { return m_queue; }
 #endif
 
 		private:
-			NLS::Render::RHI::RHIQueueOperationResult SubmitOnSubmitLane(const NLS::Render::RHI::RHISubmitDesc& submitDesc);
-			NLS::Render::RHI::RHIQueueOperationResult PresentOnSubmitLane(const NLS::Render::RHI::RHIPresentDesc& presentDesc);
+			NLS::Render::RHIQueueOperationResult SubmitOnSubmitLane(const NLS::Render::RHISubmitDesc& submitDesc);
+			NLS::Render::RHIQueueOperationResult PresentOnSubmitLane(const NLS::Render::RHIPresentDesc& presentDesc);
 			std::mutex m_queueMutex;
 			VkDevice m_device = nullptr;
 			VkQueue m_queue = nullptr;
@@ -514,7 +676,7 @@ namespace NLS::Render::Backend
 		};
 
 #if NLS_HAS_VULKAN
-		static uint32_t FindMemoryType(VkPhysicalDevice physicalDevice, VkMemoryRequirements memRequirements, NLS::Render::RHI::MemoryUsage memoryUsage)
+		static uint32_t FindMemoryType(VkPhysicalDevice physicalDevice, VkMemoryRequirements memRequirements, NLS::Render::MemoryUsage memoryUsage)
 		{
 			VkPhysicalDeviceMemoryProperties memProperties;
 			vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
@@ -522,13 +684,13 @@ namespace NLS::Render::Backend
 			VkMemoryPropertyFlags desiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 			switch (memoryUsage)
 			{
-			case NLS::Render::RHI::MemoryUsage::CPUToGPU:
+			case NLS::Render::MemoryUsage::CPUToGPU:
 				desiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 				break;
-			case NLS::Render::RHI::MemoryUsage::GPUToCPU:
+			case NLS::Render::MemoryUsage::GPUToCPU:
 				desiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 				break;
-			case NLS::Render::RHI::MemoryUsage::GPUOnly:
+			case NLS::Render::MemoryUsage::GPUOnly:
 			default:
 				desiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 				break;
@@ -825,6 +987,12 @@ namespace NLS::Render::Backend
 #if NLS_HAS_VULKAN
 			VkDevice device = nullptr;
 			VkCommandPool commandPool = nullptr;
+			// Resolved GPU timestamps are calibration-based per device; the
+			// command buffers reach the physical device/queue through this
+			// token (pools are only ever created for the graphics family).
+			VkPhysicalDevice physicalDevice = nullptr;
+			VkQueue graphicsQueue = nullptr;
+			uint32_t queueFamilyIndex = 0u;
 
 			~NativeVulkanCommandPoolLifetime()
 			{
@@ -834,7 +1002,7 @@ namespace NLS::Render::Backend
 #endif
 		};
 
-		class NativeVulkanCommandBuffer final : public NLS::Render::RHI::RHICommandBuffer
+		class NativeVulkanCommandBuffer final : public NLS::Render::RHICommandBuffer
 		{
 		public:
 			NativeVulkanCommandBuffer(VkDevice device, VkCommandPool commandPool,
@@ -883,6 +1051,10 @@ namespace NLS::Render::Backend
                 m_explicitResourceStates = false;
                 m_indirectBufferKeepAlive.clear();
                 m_indexBufferBound = false;
+                // Each recording starts clean: a gap found in the previous frame must not suppress
+                // draws in this one, and the log stays once-per-occurrence rather than once-per-lifetime.
+                m_bindingGapDetected = false;
+                m_bindingGapLogged = false;
 #if NLS_HAS_VULKAN
 				if (m_commandBuffer == nullptr)
 					return;
@@ -897,6 +1069,7 @@ namespace NLS::Render::Backend
 				beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 				vkBeginCommandBuffer(m_commandBuffer, &beginInfo);
 				m_recording = true;
+				NLS::Render::FrameDebugCaptureStore::Instance().BeginFrameCapture(m_commandBuffer);
 #endif
 			}
 			void End() override
@@ -904,6 +1077,8 @@ namespace NLS::Render::Backend
 #if NLS_HAS_VULKAN
 				if (m_commandBuffer == nullptr)
 					return;
+				FlushPendingGpuProfileScopes();
+				NLS::Render::FrameDebugCaptureStore::Instance().EndFrameCapture(m_commandBuffer);
 				vkEndCommandBuffer(m_commandBuffer);
 				m_recording = false;
 #endif
@@ -913,26 +1088,125 @@ namespace NLS::Render::Backend
 #if NLS_HAS_VULKAN
 				if (m_commandBuffer == nullptr)
 					return;
+				NLS::Render::FrameDebugCaptureStore::Instance().DiscardCapture(m_commandBuffer);
+				DiscardPendingGpuProfileScopes();
 				DestroyActiveRenderPass();
 				m_imageLayouts.clear();
 				vkResetCommandBuffer(m_commandBuffer, 0);
 #endif
 			}
-			bool IsRecording() const override { return m_recording; }
-			NLS::Render::RHI::NativeHandle GetNativeCommandBuffer() const override
+			void BeginGpuProfileScope(std::string_view name, std::string_view sourceFunction) override
 			{
 #if NLS_HAS_VULKAN
-				return { NLS::Render::RHI::BackendType::Vulkan, reinterpret_cast<void*>(m_commandBuffer) };
+				if (!m_recording || m_commandBuffer == VK_NULL_HANDLE)
+					return;
+
+				// Resolved-timestamp recording (mirrors the DX12 backend):
+				// pump completed batches from earlier submissions, then
+				// bracket this scope with timestamp queries on a per-device
+				// pool shared across queues (the device clock makes ticks
+				// comparable across queues).
+				auto deviceState = GetOrCreateResolvedGpuDeviceState();
+				if (deviceState != nullptr)
+					PumpResolvedGpuSpans(*deviceState);
+				uint32_t beginQueryIndex = UINT32_MAX;
+				uint32_t endQueryIndex = UINT32_MAX;
+				if (deviceState != nullptr && NLS::Base::Profiler::IsEnabled() &&
+					EnsureResolvedGpuDeviceState(*deviceState))
+				{
+					auto& state = *deviceState;
+					std::lock_guard lock(state.mutex);
+					const uint32_t candidateBegin = state.nextQueryIndex;
+					const uint32_t candidateEnd = candidateBegin + 1u;
+					if (!state.inFlightQueries.contains(candidateBegin) &&
+						!state.inFlightQueries.contains(candidateEnd))
+					{
+						beginQueryIndex = candidateBegin;
+						endQueryIndex = candidateEnd;
+						state.nextQueryIndex = candidateEnd + 1u;
+						if (state.nextQueryIndex >= kResolvedGpuQueryCount)
+							state.nextQueryIndex = 2u;
+						state.inFlightQueries.insert(beginQueryIndex);
+						state.inFlightQueries.insert(endQueryIndex);
+						vkCmdResetQueryPool(m_commandBuffer, state.queryPool, beginQueryIndex, 2u);
+						vkCmdWriteTimestamp(m_commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+							state.queryPool, beginQueryIndex);
+					}
+				}
+
+				auto event = NLS::Base::Profiler::BeginGpuScope(
+					reinterpret_cast<void*>(m_commandBuffer),
+					m_poolLifetime != nullptr ? reinterpret_cast<void*>(m_poolLifetime->graphicsQueue) : nullptr,
+					name,
+					sourceFunction);
+				if (event.active)
+					m_gpuProfileScopeStack.push_back({std::move(event), beginQueryIndex, endQueryIndex});
+				else if (beginQueryIndex != UINT32_MAX && deviceState != nullptr)
+				{
+					// No destination took the scope event; still complete the
+					// query pair so ring indices stay balanced, and let
+					// resolution dispatch decide delivery by capability.
+					vkCmdWriteTimestamp(m_commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+						deviceState->queryPool, endQueryIndex);
+					m_pendingResolvedGpuSpans.push_back(
+						{std::string(name), NLS::Base::Profiler::CurrentThreadName(), 0u, beginQueryIndex, endQueryIndex});
+				}
+#endif
+			}
+			void EndGpuProfileScope() override
+			{
+#if NLS_HAS_VULKAN
+				if (m_gpuProfileScopeStack.empty())
+					return;
+				auto record = std::move(m_gpuProfileScopeStack.back());
+				m_gpuProfileScopeStack.pop_back();
+				auto deviceState = m_resolvedDeviceState;
+				if (record.beginQueryIndex != UINT32_MAX && deviceState != nullptr &&
+					deviceState->queryPool != VK_NULL_HANDLE && m_commandBuffer != VK_NULL_HANDLE)
+				{
+					vkCmdWriteTimestamp(m_commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+						deviceState->queryPool, record.endQueryIndex);
+					m_pendingResolvedGpuSpans.push_back({record.event.name, record.event.threadName,
+						record.event.depth, record.beginQueryIndex, record.endQueryIndex});
+				}
+				NLS::Base::Profiler::EndGpuScope(record.event);
+#endif
+			}
+			bool IsRecording() const override { return m_recording; }
+			NLS::Render::NativeHandle GetNativeCommandBuffer() const override
+			{
+#if NLS_HAS_VULKAN
+				return { NLS::Render::BackendType::Vulkan, reinterpret_cast<void*>(m_commandBuffer) };
 #else
 				return {};
 #endif
 			}
 
-			void BeginRenderPass(const NLS::Render::RHI::RHIRenderPassDesc& desc) override
+			void BeginRenderPass(const NLS::Render::RHIRenderPassDesc& desc) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_commandBuffer == nullptr)
 					return;
+
+				m_currentPassDebugName = desc.debugName;
+				if (NLS::Render::FrameDebugCaptureStore::Instance().IsCapturing())
+				{
+					NLS::Render::FrameDebugEvent passEvent;
+					passEvent.type = NLS::Render::FrameDebugEventType::BeginRenderPass;
+					passEvent.name = desc.debugName;
+					if (!desc.colorAttachments.empty() && desc.colorAttachments[0].view != nullptr)
+					{
+						passEvent.renderTargetView = desc.colorAttachments[0].view;
+						passEvent.renderTarget = desc.colorAttachments[0].view->GetTexture();
+						if (passEvent.renderTarget != nullptr)
+						{
+							passEvent.renderTargetName = passEvent.renderTarget->GetDesc().debugName;
+							passEvent.renderTargetWidth = passEvent.renderTarget->GetDesc().extent.width;
+							passEvent.renderTargetHeight = passEvent.renderTarget->GetDesc().extent.height;
+						}
+					}
+					NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(passEvent));
+				}
 
 				// The baseline WSL device exposes Vulkan 1.1. Keep the classic
 				// render-pass path as the only compiled path until dynamic rendering
@@ -957,15 +1231,15 @@ namespace NLS::Render::Backend
 						if (attachment.view != nullptr && attachment.view->GetTexture() != nullptr)
 						{
 							auto imgHandle = attachment.view->GetTexture()->GetNativeImageHandle();
-							if (imgHandle.backend == NLS::Render::RHI::BackendType::Vulkan)
+							if (imgHandle.backend == NLS::Render::BackendType::Vulkan)
 							{
 								colorAttInfo.imageView = reinterpret_cast<VkImageView>(imgHandle.handle);
 								colorAttInfo.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 							}
 						}
-						colorAttInfo.loadOp = (attachment.loadOp == NLS::Render::RHI::LoadOp::Clear) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+						colorAttInfo.loadOp = (attachment.loadOp == NLS::Render::LoadOp::Clear) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
 						colorAttInfo.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-						if (attachment.loadOp == NLS::Render::RHI::LoadOp::Clear)
+						if (attachment.loadOp == NLS::Render::LoadOp::Clear)
 							colorAttInfo.clearValue = { attachment.clearValue.r, attachment.clearValue.g, attachment.clearValue.b, attachment.clearValue.a };
 						colorAttachments.push_back(colorAttInfo);
 					}
@@ -981,22 +1255,22 @@ namespace NLS::Render::Backend
 						if (dsView != nullptr && dsView->GetTexture() != nullptr)
 						{
 							auto imgHandle = dsView->GetTexture()->GetNativeImageHandle();
-							if (imgHandle.backend == NLS::Render::RHI::BackendType::Vulkan)
+							if (imgHandle.backend == NLS::Render::BackendType::Vulkan)
 							{
 								depthAttInfo.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
 								depthAttInfo.imageView = reinterpret_cast<VkImageView>(imgHandle.handle);
 								depthAttInfo.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-								depthAttInfo.loadOp = (desc.depthStencilAttachment->depthLoadOp == NLS::Render::RHI::LoadOp::Clear) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+								depthAttInfo.loadOp = (desc.depthStencilAttachment->depthLoadOp == NLS::Render::LoadOp::Clear) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
 								depthAttInfo.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-								if (desc.depthStencilAttachment->depthLoadOp == NLS::Render::RHI::LoadOp::Clear)
+								if (desc.depthStencilAttachment->depthLoadOp == NLS::Render::LoadOp::Clear)
 									depthAttInfo.clearValue.depthStencil.depth = desc.depthStencilAttachment->clearValue.depth;
 								hasDepth = true;
 
 								// Stencil uses same attachment
 								stencilAttInfo = depthAttInfo;
-								stencilAttInfo.loadOp = (desc.depthStencilAttachment->stencilLoadOp == NLS::Render::RHI::LoadOp::Clear) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-								stencilAttInfo.storeOp = (desc.depthStencilAttachment->stencilStoreOp == NLS::Render::RHI::StoreOp::Store) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
-								if (desc.depthStencilAttachment->stencilLoadOp == NLS::Render::RHI::LoadOp::Clear)
+								stencilAttInfo.loadOp = (desc.depthStencilAttachment->stencilLoadOp == NLS::Render::LoadOp::Clear) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+								stencilAttInfo.storeOp = (desc.depthStencilAttachment->stencilStoreOp == NLS::Render::StoreOp::Store) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+								if (desc.depthStencilAttachment->stencilLoadOp == NLS::Render::LoadOp::Clear)
 									stencilAttInfo.clearValue.depthStencil.stencil = desc.depthStencilAttachment->clearValue.stencil;
 								hasStencil = true;
 							}
@@ -1022,16 +1296,16 @@ namespace NLS::Render::Backend
 						if (attachment.view != nullptr && attachment.view->GetTexture() != nullptr)
 						{
 							auto imgHandle = attachment.view->GetTexture()->GetNativeImageHandle();
-							VkImage image = (imgHandle.backend == NLS::Render::RHI::BackendType::Vulkan) ? static_cast<VkImage>(imgHandle.handle) : VK_NULL_HANDLE;
+							VkImage image = (imgHandle.backend == NLS::Render::BackendType::Vulkan) ? static_cast<VkImage>(imgHandle.handle) : VK_NULL_HANDLE;
 							if (image != VK_NULL_HANDLE)
 							{
 								VkImageMemoryBarrier barrier{};
 								barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 								barrier.srcAccessMask = 0;
 								barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-								barrier.oldLayout = NLS::Render::RHI::HasTextureUsage(
+								barrier.oldLayout = NLS::Render::HasTextureUsage(
 									attachment.view->GetTexture()->GetDesc().usage,
-									NLS::Render::RHI::TextureUsageFlags::Present)
+									NLS::Render::TextureUsageFlags::Present)
 									? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
 									: VK_IMAGE_LAYOUT_UNDEFINED;
 								barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -1052,7 +1326,7 @@ namespace NLS::Render::Backend
 					if (desc.depthStencilAttachment.has_value() && desc.depthStencilAttachment->view != nullptr)
 					{
 						auto imgHandle = desc.depthStencilAttachment->view->GetTexture()->GetNativeImageHandle();
-						VkImage image = (imgHandle.backend == NLS::Render::RHI::BackendType::Vulkan) ? static_cast<VkImage>(imgHandle.handle) : VK_NULL_HANDLE;
+						VkImage image = (imgHandle.backend == NLS::Render::BackendType::Vulkan) ? static_cast<VkImage>(imgHandle.handle) : VK_NULL_HANDLE;
 						if (image != VK_NULL_HANDLE)
 						{
 							VkImageMemoryBarrier barrier{};
@@ -1065,7 +1339,7 @@ namespace NLS::Render::Backend
 							barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 							barrier.image = image;
                             barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-                            if(desc.depthStencilAttachment->view->GetTexture()->GetDesc().format==NLS::Render::RHI::TextureFormat::Depth24Stencil8)
+                            if(desc.depthStencilAttachment->view->GetTexture()->GetDesc().format==NLS::Render::TextureFormat::Depth24Stencil8)
                                 barrier.subresourceRange.aspectMask|=VK_IMAGE_ASPECT_STENCIL_BIT;
 							barrier.subresourceRange.baseMipLevel = 0;
 							barrier.subresourceRange.levelCount = 1;
@@ -1090,43 +1364,43 @@ namespace NLS::Render::Backend
 				imageViews.reserve(desc.colorAttachments.size() + 1u);
 				clearValues.reserve(desc.colorAttachments.size() + 1u);
 
-				const auto toFormat = [](const NLS::Render::RHI::TextureFormat format)
+				const auto toFormat = [](const NLS::Render::TextureFormat format)
 				{
 					switch (format)
 					{
-					case NLS::Render::RHI::TextureFormat::R8: return VK_FORMAT_R8_UNORM;
-					case NLS::Render::RHI::TextureFormat::RG8: return VK_FORMAT_R8G8_UNORM;
-					case NLS::Render::RHI::TextureFormat::RGB8: return VK_FORMAT_R8G8B8A8_UNORM;
-					case NLS::Render::RHI::TextureFormat::RGBA16F: return VK_FORMAT_R16G16B16A16_SFLOAT;
-					case NLS::Render::RHI::TextureFormat::Depth32F: return VK_FORMAT_D32_SFLOAT;
-					case NLS::Render::RHI::TextureFormat::Depth24Stencil8: return VK_FORMAT_D32_SFLOAT_S8_UINT;
-					case NLS::Render::RHI::TextureFormat::RGBA8:
+					case NLS::Render::TextureFormat::R8: return VK_FORMAT_R8_UNORM;
+					case NLS::Render::TextureFormat::RG8: return VK_FORMAT_R8G8_UNORM;
+					case NLS::Render::TextureFormat::RGB8: return VK_FORMAT_R8G8B8A8_UNORM;
+					case NLS::Render::TextureFormat::RGBA16F: return VK_FORMAT_R16G16B16A16_SFLOAT;
+					case NLS::Render::TextureFormat::Depth32F: return VK_FORMAT_D32_SFLOAT;
+					case NLS::Render::TextureFormat::Depth24Stencil8: return VK_FORMAT_D32_SFLOAT_S8_UINT;
+					case NLS::Render::TextureFormat::RGBA8:
 					default: return VK_FORMAT_R8G8B8A8_UNORM;
 					}
 				};
-				const auto getView = [](const std::shared_ptr<NLS::Render::RHI::RHITextureView>& view) -> VkImageView
+				const auto getView = [](const std::shared_ptr<NLS::Render::RHITextureView>& view) -> VkImageView
 				{
 					if (view == nullptr)
 						return VkImageView{};
 					const auto native = view->GetNativeRenderTargetView();
-					return native.backend == NLS::Render::RHI::BackendType::Vulkan
+					return native.backend == NLS::Render::BackendType::Vulkan
 						? reinterpret_cast<VkImageView>(native.handle)
 						: VkImageView{};
 				};
-				const auto isPresent = [](const std::shared_ptr<NLS::Render::RHI::RHITextureView>& view)
+				const auto isPresent = [](const std::shared_ptr<NLS::Render::RHITextureView>& view)
 				{
 					return view != nullptr && view->GetTexture() != nullptr &&
-						NLS::Render::RHI::HasTextureUsage(view->GetTexture()->GetDesc().usage, NLS::Render::RHI::TextureUsageFlags::Present);
+						NLS::Render::HasTextureUsage(view->GetTexture()->GetDesc().usage, NLS::Render::TextureUsageFlags::Present);
 				};
-				const auto toLoadOp = [](const NLS::Render::RHI::LoadOp op)
+				const auto toLoadOp = [](const NLS::Render::LoadOp op)
 				{
-					return op == NLS::Render::RHI::LoadOp::Clear
+					return op == NLS::Render::LoadOp::Clear
 						? VK_ATTACHMENT_LOAD_OP_CLEAR
-						: (op == NLS::Render::RHI::LoadOp::DontCare ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD);
+						: (op == NLS::Render::LoadOp::DontCare ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD);
 				};
-				const auto toStoreOp = [](const NLS::Render::RHI::StoreOp op)
+				const auto toStoreOp = [](const NLS::Render::StoreOp op)
 				{
-					return op == NLS::Render::RHI::StoreOp::Store ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+					return op == NLS::Render::StoreOp::Store ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
 				};
 
 				for (const auto& color : desc.colorAttachments)
@@ -1151,7 +1425,7 @@ namespace NLS::Render::Backend
 					// first render pass compatible with the actual WSI state; later command
 					// buffers use the tracked PRESENT layout or an explicit FrameGraph barrier.
 					const auto nativeImage = color.view->GetTexture()->GetNativeImageHandle();
-					const VkImage colorImage = nativeImage.backend == NLS::Render::RHI::BackendType::Vulkan
+					const VkImage colorImage = nativeImage.backend == NLS::Render::BackendType::Vulkan
 						? static_cast<VkImage>(nativeImage.handle)
 						: VK_NULL_HANDLE;
 					const bool presentAttachment = isPresent(color.view);
@@ -1278,7 +1552,7 @@ namespace NLS::Render::Backend
 					if (color.view != nullptr && color.view->GetTexture() != nullptr)
 					{
 						const auto native = color.view->GetTexture()->GetNativeImageHandle();
-					if (native.backend == NLS::Render::RHI::BackendType::Vulkan)
+					if (native.backend == NLS::Render::BackendType::Vulkan)
 					{
 						const auto image = static_cast<VkImage>(native.handle);
 						const auto& colorRange = color.view->GetDesc().subresourceRange;
@@ -1296,7 +1570,7 @@ namespace NLS::Render::Backend
 					desc.depthStencilAttachment->view->GetTexture() != nullptr)
 				{
 					const auto native = desc.depthStencilAttachment->view->GetTexture()->GetNativeImageHandle();
-					if (native.backend == NLS::Render::RHI::BackendType::Vulkan)
+					if (native.backend == NLS::Render::BackendType::Vulkan)
 					{
 						const auto& depthRange = desc.depthStencilAttachment->view->GetDesc().subresourceRange;
 						SetTrackedImageLayout(
@@ -1315,6 +1589,13 @@ namespace NLS::Render::Backend
 #if NLS_HAS_VULKAN
 				if (m_commandBuffer == nullptr)
 					return;
+				{
+					NLS::Render::FrameDebugEvent passEvent;
+					passEvent.type = NLS::Render::FrameDebugEventType::EndRenderPass;
+					passEvent.name = m_currentPassDebugName;
+					NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(passEvent));
+					m_currentPassDebugName.clear();
+				}
 				if (m_inRenderPass)
 				{
 					vkCmdEndRenderPass(m_commandBuffer);
@@ -1327,7 +1608,7 @@ namespace NLS::Render::Backend
 				m_inRenderPass = false;
 #endif
 			}
-			void SetViewport(const NLS::Render::RHI::RHIViewport& viewport) override
+			void SetViewport(const NLS::Render::RHIViewport& viewport) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_commandBuffer == nullptr)
@@ -1343,10 +1624,17 @@ namespace NLS::Render::Backend
 				vp.height = -viewport.height;
 				vp.minDepth = viewport.minDepth;
 				vp.maxDepth = viewport.maxDepth;
+				{
+					NLS::Render::FrameDebugEvent viewportEvent;
+					viewportEvent.type = NLS::Render::FrameDebugEventType::SetViewport;
+					viewportEvent.countA = static_cast<uint32_t>(viewport.width);
+					viewportEvent.countB = static_cast<uint32_t>(viewport.height);
+					NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(viewportEvent));
+				}
 				vkCmdSetViewport(m_commandBuffer, 0, 1, &vp);
 #endif
 			}
-			void SetScissor(const NLS::Render::RHI::RHIRect2D& rect) override
+			void SetScissor(const NLS::Render::RHIRect2D& rect) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_commandBuffer == nullptr)
@@ -1356,24 +1644,31 @@ namespace NLS::Render::Backend
 				scissor.offset.y = static_cast<int32_t>(rect.y);
 				scissor.extent.width = rect.width;
 				scissor.extent.height = rect.height;
+				{
+					NLS::Render::FrameDebugEvent scissorEvent;
+					scissorEvent.type = NLS::Render::FrameDebugEventType::SetScissor;
+					scissorEvent.countA = rect.width;
+					scissorEvent.countB = rect.height;
+					NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(scissorEvent));
+				}
 				vkCmdSetScissor(m_commandBuffer, 0, 1, &scissor);
 #endif
 			}
-			void BindGraphicsPipeline(const std::shared_ptr<NLS::Render::RHI::RHIGraphicsPipeline>& pipeline) override;
-			void BindComputePipeline(const std::shared_ptr<NLS::Render::RHI::RHIComputePipeline>& pipeline) override;
-			void BindBindingSet(uint32_t setIndex, const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& bindingSet) override;
-			void PushConstants(NLS::Render::RHI::ShaderStageMask stageMask, uint32_t offset, uint32_t size, const void* data) override
+			void BindGraphicsPipeline(const std::shared_ptr<NLS::Render::RHIGraphicsPipeline>& pipeline) override;
+			void BindComputePipeline(const std::shared_ptr<NLS::Render::RHIComputePipeline>& pipeline) override;
+			void BindBindingSet(uint32_t setIndex, const std::shared_ptr<NLS::Render::RHIBindingSet>& bindingSet) override;
+			void PushConstants(NLS::Render::ShaderStageMask stageMask, uint32_t offset, uint32_t size, const void* data) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_commandBuffer == nullptr || m_boundPipelineLayout == VK_NULL_HANDLE)
 					return;
 
 				VkShaderStageFlags flags = 0;
-				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::RHI::ShaderStageMask::Vertex))
+				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::ShaderStageMask::Vertex))
 					flags |= VK_SHADER_STAGE_VERTEX_BIT;
-				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::RHI::ShaderStageMask::Fragment))
+				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::ShaderStageMask::Fragment))
 					flags |= VK_SHADER_STAGE_FRAGMENT_BIT;
-				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::RHI::ShaderStageMask::Compute))
+				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::ShaderStageMask::Compute))
 					flags |= VK_SHADER_STAGE_COMPUTE_BIT;
 				if (flags == 0)
 					flags = VK_SHADER_STAGE_ALL_GRAPHICS;
@@ -1387,13 +1682,13 @@ namespace NLS::Render::Backend
 				vkCmdPushConstants(m_commandBuffer, m_boundPipelineLayout, flags, offset, size, data);
 #endif
 			}
-			void BindVertexBuffer(uint32_t slot, const NLS::Render::RHI::RHIVertexBufferView& view) override
+			void BindVertexBuffer(uint32_t slot, const NLS::Render::RHIVertexBufferView& view) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_commandBuffer == nullptr || view.buffer == nullptr)
 					return;
 				auto vbHandle = view.buffer->GetNativeBufferHandle();
-				if (vbHandle.backend != NLS::Render::RHI::BackendType::Vulkan)
+				if (vbHandle.backend != NLS::Render::BackendType::Vulkan)
 					return;
 				VkBuffer vkBuffer = static_cast<VkBuffer>(vbHandle.handle);
 				if (vkBuffer == VK_NULL_HANDLE)
@@ -1403,62 +1698,136 @@ namespace NLS::Render::Backend
 				vkCmdBindVertexBuffers(m_commandBuffer, slot, 1, buffers, offsets);
 #endif
 			}
-			void BindIndexBuffer(const NLS::Render::RHI::RHIIndexBufferView& view) override
+			void BindIndexBuffer(const NLS::Render::RHIIndexBufferView& view) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_commandBuffer == nullptr || view.buffer == nullptr)
 					return;
 				auto ibHandle = view.buffer->GetNativeBufferHandle();
-				if (ibHandle.backend != NLS::Render::RHI::BackendType::Vulkan)
+				if (ibHandle.backend != NLS::Render::BackendType::Vulkan)
 					return;
 				VkBuffer vkBuffer = static_cast<VkBuffer>(ibHandle.handle);
 				if (vkBuffer == VK_NULL_HANDLE)
 					return;
 				vkCmdBindIndexBuffer(m_commandBuffer, vkBuffer, view.offset,
-					view.indexType == NLS::Render::RHI::IndexType::UInt16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+					view.indexType == NLS::Render::IndexType::UInt16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
                     m_indexBufferBound = true;
                     m_indirectBufferKeepAlive.push_back(view.buffer);
 #endif
 			}
 			void Draw(uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance) override
 			{
-#if NLS_HAS_VULKAN
-				if (m_commandBuffer != nullptr)
-					vkCmdDraw(m_commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
-#endif
+				// Strict policy: a draw whose descriptor sets cannot be bound must FAIL, not be
+				// dropped. The void form cannot report, so it routes through the checked form and
+				// surfaces the refusal as an error instead of silently producing a wrong frame.
+				const NLS::Render::RHICommandRecordingResult result =
+					DrawChecked(vertexCount, instanceCount, firstVertex, firstInstance);
+				if (!result.Succeeded())
+					NLS_LOG_ERROR("NativeVulkanCommandBuffer::Draw: " + result.message);
 			}
 			void DrawIndexed(uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance) override
 			{
+				const NLS::Render::RHICommandRecordingResult result =
+					DrawIndexedChecked(indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+				if (!result.Succeeded())
+					NLS_LOG_ERROR("NativeVulkanCommandBuffer::DrawIndexed: " + result.message);
+			}
+			NLS::Render::RHICommandRecordingResult DrawChecked(
+				uint32_t vertexCount,
+				uint32_t instanceCount,
+				uint32_t firstVertex,
+				uint32_t firstInstance) override
+			{
 #if NLS_HAS_VULKAN
-				if (m_commandBuffer != nullptr)
-					vkCmdDrawIndexed(m_commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+				if (m_commandBuffer == nullptr)
+					return { NLS::Render::RHICommandRecordingStatusCode::InvalidArgument,
+						"NativeVulkanCommandBuffer::DrawChecked: command buffer is null" };
+				// A shader that statically uses an unbound set makes the driver lose the WHOLE device
+				// (VK_ERROR_DEVICE_LOST, not one missing draw), so the draw genuinely cannot be
+				// recorded. But dropping it silently would produce a frame that looks plausible and
+				// is wrong, so report it as a hard failure that the caller propagates. The DX12
+				// backend returns the same class of error for missing descriptor tables.
+				NLS::Render::RHICommandRecordingResult gap = CheckBindingGap("DrawChecked");
+				if (!gap.Succeeded())
+					return gap;
+				{
+					NLS::Render::FrameDebugEvent drawEvent;
+					drawEvent.type = NLS::Render::FrameDebugEventType::Draw;
+					drawEvent.pipelineName = m_boundPipeline != nullptr ? m_boundPipeline->GetDesc().debugName : std::string{};
+					drawEvent.countA = vertexCount;
+					drawEvent.countB = instanceCount;
+					drawEvent.countC = firstVertex;
+					drawEvent.countD = static_cast<int32_t>(firstInstance);
+					NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(drawEvent));
+				}
+				vkCmdDraw(m_commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
 #endif
+				return {};
+			}
+			NLS::Render::RHICommandRecordingResult DrawIndexedChecked(
+				uint32_t indexCount,
+				uint32_t instanceCount,
+				uint32_t firstIndex,
+				int32_t vertexOffset,
+				uint32_t firstInstance) override
+			{
+#if NLS_HAS_VULKAN
+				if (m_commandBuffer == nullptr)
+					return { NLS::Render::RHICommandRecordingStatusCode::InvalidArgument,
+						"NativeVulkanCommandBuffer::DrawIndexedChecked: command buffer is null" };
+				NLS::Render::RHICommandRecordingResult gap = CheckBindingGap("DrawIndexedChecked");
+				if (!gap.Succeeded())
+					return gap;
+				{
+					NLS::Render::FrameDebugEvent drawEvent;
+					drawEvent.type = NLS::Render::FrameDebugEventType::DrawIndexed;
+					drawEvent.pipelineName = m_boundPipeline != nullptr ? m_boundPipeline->GetDesc().debugName : std::string{};
+					drawEvent.countA = indexCount;
+					drawEvent.countB = instanceCount;
+					drawEvent.countC = firstIndex;
+					drawEvent.countD = vertexOffset;
+					NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(drawEvent));
+				}
+				vkCmdDrawIndexed(m_commandBuffer, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
+#endif
+				return {};
 			}
 			void Dispatch(uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_commandBuffer != nullptr && m_computePipelineBound)
+				{
+					{
+						NLS::Render::FrameDebugEvent dispatchEvent;
+						dispatchEvent.type = NLS::Render::FrameDebugEventType::Dispatch;
+						dispatchEvent.pipelineName = m_boundComputePipeline != nullptr ? m_boundComputePipeline->GetDesc().debugName : std::string{};
+						dispatchEvent.countA = groupCountX;
+						dispatchEvent.countB = groupCountY;
+						dispatchEvent.countC = groupCountZ;
+						NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(dispatchEvent));
+					}
 					vkCmdDispatch(m_commandBuffer, groupCountX, groupCountY, groupCountZ);
+				}
 #endif
 			}
-                NLS::Render::RHI::RHICommandRecordingResult DrawIndirect(
-                    const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& arguments, uint64_t offset = 0) override
+                NLS::Render::RHICommandRecordingResult DrawIndirect(
+                    const std::shared_ptr<NLS::Render::RHIBuffer>& arguments, uint64_t offset = 0) override
                 { return RecordIndirect(arguments,offset,0); }
-                NLS::Render::RHI::RHICommandRecordingResult DrawIndexedIndirect(
-                    const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& arguments, uint64_t offset = 0) override
+                NLS::Render::RHICommandRecordingResult DrawIndexedIndirect(
+                    const std::shared_ptr<NLS::Render::RHIBuffer>& arguments, uint64_t offset = 0) override
                 { return RecordIndirect(arguments,offset,1); }
-                NLS::Render::RHI::RHICommandRecordingResult DispatchIndirect(
-                    const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& arguments, uint64_t offset = 0) override
+                NLS::Render::RHICommandRecordingResult DispatchIndirect(
+                    const std::shared_ptr<NLS::Render::RHIBuffer>& arguments, uint64_t offset = 0) override
                 { return RecordIndirect(arguments,offset,2); }
 
-				void CopyBuffer(const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& source, const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& destination, const NLS::Render::RHI::RHIBufferCopyRegion& region) override
+				void CopyBuffer(const std::shared_ptr<NLS::Render::RHIBuffer>& source, const std::shared_ptr<NLS::Render::RHIBuffer>& destination, const NLS::Render::RHIBufferCopyRegion& region) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_commandBuffer == nullptr || source == nullptr || destination == nullptr)
 					return;
 				auto srcHandle = source->GetNativeBufferHandle();
 				auto dstHandle = destination->GetNativeBufferHandle();
-				if (srcHandle.backend != NLS::Render::RHI::BackendType::Vulkan || dstHandle.backend != NLS::Render::RHI::BackendType::Vulkan)
+				if (srcHandle.backend != NLS::Render::BackendType::Vulkan || dstHandle.backend != NLS::Render::BackendType::Vulkan)
 					return;
 				VkBuffer srcBuffer = static_cast<VkBuffer>(srcHandle.handle);
 				VkBuffer dstBuffer = static_cast<VkBuffer>(dstHandle.handle);
@@ -1468,25 +1837,40 @@ namespace NLS::Render::Backend
 				copyRegion.srcOffset = region.srcOffset;
 				copyRegion.dstOffset = region.dstOffset;
 				copyRegion.size = region.size;
+				{
+					NLS::Render::FrameDebugEvent copyEvent;
+					copyEvent.type = NLS::Render::FrameDebugEventType::CopyBuffer;
+					copyEvent.byteCount = region.size;
+					NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(copyEvent));
+				}
 				vkCmdCopyBuffer(m_commandBuffer, srcBuffer, dstBuffer, 1, &copyRegion);
 #endif
 			}
-			void CopyBufferToTexture(const NLS::Render::RHI::RHIBufferToTextureCopyDesc& desc) override
+			void CopyBufferToTexture(const NLS::Render::RHIBufferToTextureCopyDesc& desc) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_commandBuffer == nullptr || desc.source == nullptr || desc.destination == nullptr)
 					return;
 
 				auto srcBufHandle = desc.source->GetNativeBufferHandle();
-				VkBuffer srcBuffer = (srcBufHandle.backend == NLS::Render::RHI::BackendType::Vulkan) ? static_cast<VkBuffer>(srcBufHandle.handle) : VK_NULL_HANDLE;
+				VkBuffer srcBuffer = (srcBufHandle.backend == NLS::Render::BackendType::Vulkan) ? static_cast<VkBuffer>(srcBufHandle.handle) : VK_NULL_HANDLE;
 				if (srcBuffer == VK_NULL_HANDLE)
 					return;
 
 				auto dstImgHandle = desc.destination->GetNativeImageHandle();
-				VkImage dstImage = (dstImgHandle.backend == NLS::Render::RHI::BackendType::Vulkan) ? static_cast<VkImage>(dstImgHandle.handle) : VK_NULL_HANDLE;
+				VkImage dstImage = (dstImgHandle.backend == NLS::Render::BackendType::Vulkan) ? static_cast<VkImage>(dstImgHandle.handle) : VK_NULL_HANDLE;
 				if (dstImage == VK_NULL_HANDLE)
 					return;
 
+				{
+					NLS::Render::FrameDebugEvent copyEvent;
+					copyEvent.type = NLS::Render::FrameDebugEventType::CopyBufferToTexture;
+					copyEvent.renderTarget = desc.destination;
+					copyEvent.renderTargetName = desc.destination->GetDesc().debugName;
+					copyEvent.renderTargetWidth = desc.destination->GetDesc().extent.width;
+					copyEvent.renderTargetHeight = desc.destination->GetDesc().extent.height;
+					NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(copyEvent));
+				}
 				VkBufferImageCopy copyRegion{};
 				copyRegion.bufferOffset = desc.bufferOffset;
 				copyRegion.bufferRowLength = 0; // Tightly packed
@@ -1505,19 +1889,28 @@ namespace NLS::Render::Backend
 				vkCmdCopyBufferToImage(m_commandBuffer, srcBuffer, dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
 #endif
 			}
-			void CopyTexture(const NLS::Render::RHI::RHITextureCopyDesc& desc) override
+			void CopyTexture(const NLS::Render::RHITextureCopyDesc& desc) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_commandBuffer == nullptr || desc.source == nullptr || desc.destination == nullptr)
 					return;
 
 				auto srcImgHandle = desc.source->GetNativeImageHandle();
-				VkImage srcImage = (srcImgHandle.backend == NLS::Render::RHI::BackendType::Vulkan) ? static_cast<VkImage>(srcImgHandle.handle) : VK_NULL_HANDLE;
+				VkImage srcImage = (srcImgHandle.backend == NLS::Render::BackendType::Vulkan) ? static_cast<VkImage>(srcImgHandle.handle) : VK_NULL_HANDLE;
 				auto dstImgHandle = desc.destination->GetNativeImageHandle();
-				VkImage dstImage = (dstImgHandle.backend == NLS::Render::RHI::BackendType::Vulkan) ? static_cast<VkImage>(dstImgHandle.handle) : VK_NULL_HANDLE;
+				VkImage dstImage = (dstImgHandle.backend == NLS::Render::BackendType::Vulkan) ? static_cast<VkImage>(dstImgHandle.handle) : VK_NULL_HANDLE;
 				if (srcImage == VK_NULL_HANDLE || dstImage == VK_NULL_HANDLE)
 					return;
 
+				{
+					NLS::Render::FrameDebugEvent copyEvent;
+					copyEvent.type = NLS::Render::FrameDebugEventType::CopyTexture;
+					copyEvent.renderTarget = desc.destination;
+					copyEvent.renderTargetName = desc.destination->GetDesc().debugName;
+					copyEvent.renderTargetWidth = desc.destination->GetDesc().extent.width;
+					copyEvent.renderTargetHeight = desc.destination->GetDesc().extent.height;
+					NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(copyEvent));
+				}
 				VkImageCopy copyRegion{};
 				copyRegion.srcOffset.x = desc.sourceOffset.x;
 				copyRegion.srcOffset.y = desc.sourceOffset.y;
@@ -1540,7 +1933,7 @@ namespace NLS::Render::Backend
 				vkCmdCopyImage(m_commandBuffer, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
 #endif
 			}
-            NLS::Render::RHI::RHIBarrierDesc FilterBarrierDesc(const NLS::Render::RHI::RHIBarrierDesc& barrier) const override
+            NLS::Render::RHIBarrierDesc FilterBarrierDesc(const NLS::Render::RHIBarrierDesc& barrier) const override
             {
                 if (barrier.statesAreExplicit)
                     return barrier;
@@ -1548,19 +1941,19 @@ namespace NLS::Render::Backend
 #if NLS_HAS_VULKAN
                 for (auto& transition : resolved.textureBarriers)
                 {
-                    if (transition.texture == nullptr || transition.before != NLS::Render::RHI::ResourceState::Present)
+                    if (transition.texture == nullptr || transition.before != NLS::Render::ResourceState::Present)
                         continue;
                     const auto handle = transition.texture->GetNativeImageHandle();
-                    if (handle.backend == NLS::Render::RHI::BackendType::Vulkan &&
+                    if (handle.backend == NLS::Render::BackendType::Vulkan &&
                         !HasVulkanImageLayout(static_cast<VkImage>(handle.handle),
                             transition.subresourceRange.baseMipLevel, transition.subresourceRange.baseArrayLayer))
-                        transition.before = NLS::Render::RHI::ResourceState::Unknown;
+                        transition.before = NLS::Render::ResourceState::Unknown;
                 }
 #endif
                 return resolved;
             }
 
-            void CommitResourceStates(const NLS::Render::RHI::RHIBarrierDesc& barrier) override
+            void CommitResourceStates(const NLS::Render::RHIBarrierDesc& barrier) override
             {
 #if NLS_HAS_VULKAN
                 for (const auto& transition : barrier.textureBarriers)
@@ -1568,10 +1961,10 @@ namespace NLS::Render::Backend
                     if (transition.texture == nullptr)
                         continue;
                     const auto handle = transition.texture->GetNativeImageHandle();
-                    const auto range = NLS::Render::RHI::NormalizeTextureSubresourceRange(
+                    const auto range = NLS::Render::NormalizeTextureSubresourceRange(
                         transition.texture->GetDesc(), transition.subresourceRange);
                     const auto layout = ToVkImageLayout(transition.after);
-                    if (handle.backend != NLS::Render::RHI::BackendType::Vulkan || !range.has_value() ||
+                    if (handle.backend != NLS::Render::BackendType::Vulkan || !range.has_value() ||
                         layout == VK_IMAGE_LAYOUT_UNDEFINED || layout == VK_IMAGE_LAYOUT_PREINITIALIZED)
                         continue;
                     for (uint32_t mip = range->baseMipLevel; mip < range->baseMipLevel + range->mipLevelCount; ++mip)
@@ -1581,8 +1974,13 @@ namespace NLS::Render::Backend
                 }
 #endif
             }
-			void Barrier(const NLS::Render::RHI::RHIBarrierDesc& barrier) override
+			void Barrier(const NLS::Render::RHIBarrierDesc& barrier) override
 			{
+				{
+					NLS::Render::FrameDebugEvent barrierEvent;
+					barrierEvent.type = NLS::Render::FrameDebugEventType::Barrier;
+					NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(barrierEvent));
+				}
                 m_explicitResourceStates = barrier.statesAreExplicit;
 #if NLS_HAS_VULKAN
 				if (m_commandBuffer == nullptr)
@@ -1602,7 +2000,7 @@ namespace NLS::Render::Backend
 					vkBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 					vkBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 					auto bufHandle = bb.buffer->GetNativeBufferHandle();
-					vkBarrier.buffer = (bufHandle.backend == NLS::Render::RHI::BackendType::Vulkan) ? static_cast<VkBuffer>(bufHandle.handle) : VK_NULL_HANDLE;
+					vkBarrier.buffer = (bufHandle.backend == NLS::Render::BackendType::Vulkan) ? static_cast<VkBuffer>(bufHandle.handle) : VK_NULL_HANDLE;
 					vkBarrier.offset = 0;
 					vkBarrier.size = bb.buffer->GetDesc().size;
 					bufferBarriers.push_back(vkBarrier);
@@ -1612,7 +2010,7 @@ namespace NLS::Render::Backend
 				for (const auto& tb : barrier.textureBarriers)
 				{
 					auto imgHandle = tb.texture->GetNativeImageHandle();
-					VkImage image = (imgHandle.backend == NLS::Render::RHI::BackendType::Vulkan) ? static_cast<VkImage>(imgHandle.handle) : VK_NULL_HANDLE;
+					VkImage image = (imgHandle.backend == NLS::Render::BackendType::Vulkan) ? static_cast<VkImage>(imgHandle.handle) : VK_NULL_HANDLE;
 					if (image == VK_NULL_HANDLE)
 						continue;
 
@@ -1626,7 +2024,7 @@ namespace NLS::Render::Backend
 					const uint32_t mipLevelCount = tb.subresourceRange.mipLevelCount != 0u
 						? tb.subresourceRange.mipLevelCount
 						: (baseMipLevel < textureDesc.mipLevels ? textureDesc.mipLevels - baseMipLevel : 0u);
-					const uint32_t textureLayerCount = textureDesc.dimension == NLS::Render::RHI::TextureDimension::TextureCube
+					const uint32_t textureLayerCount = textureDesc.dimension == NLS::Render::TextureDimension::TextureCube
 						? 6u
 						: std::max(1u, textureDesc.arrayLayers);
 					const uint32_t arrayLayerCount = tb.subresourceRange.arrayLayerCount != 0u
@@ -1643,9 +2041,9 @@ namespace NLS::Render::Backend
 						// A newly acquired swapchain image has an undefined initial layout;
 						// the first command buffer must not claim PRESENT_SRC_KHR unless this
 						// command buffer has already tracked the image from an earlier pass.
-						const bool isPresentImage = NLS::Render::RHI::HasTextureUsage(
+						const bool isPresentImage = NLS::Render::HasTextureUsage(
 							tb.texture->GetDesc().usage,
-							NLS::Render::RHI::TextureUsageFlags::Present);
+							NLS::Render::TextureUsageFlags::Present);
 						vkBarrier.oldLayout = isPresentImage
 							? VK_IMAGE_LAYOUT_UNDEFINED
 							: ToVkImageLayout(tb.before);
@@ -1663,8 +2061,8 @@ namespace NLS::Render::Backend
 					vkBarrier.image = image;
 					const auto textureFormat = tb.texture->GetDesc().format;
 					vkBarrier.subresourceRange.aspectMask =
-                        textureFormat==NLS::Render::RHI::TextureFormat::Depth24Stencil8?VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT:
-                        textureFormat==NLS::Render::RHI::TextureFormat::Depth32F?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT;
+                        textureFormat==NLS::Render::TextureFormat::Depth24Stencil8?VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT:
+                        textureFormat==NLS::Render::TextureFormat::Depth32F?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT;
 					vkBarrier.subresourceRange.baseMipLevel = baseMipLevel;
 					vkBarrier.subresourceRange.levelCount = mipLevelCount;
 					vkBarrier.subresourceRange.baseArrayLayer = baseArrayLayer;
@@ -1710,10 +2108,10 @@ namespace NLS::Render::Backend
 #endif
 
 		private:
-                NLS::Render::RHI::RHICommandRecordingResult RecordIndirect(
-                    const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& arguments, uint64_t offset, uint32_t kind)
+                NLS::Render::RHICommandRecordingResult RecordIndirect(
+                    const std::shared_ptr<NLS::Render::RHIBuffer>& arguments, uint64_t offset, uint32_t kind)
                 {
-                    using namespace NLS::Render::RHI;
+                    using namespace NLS::Render;
                     const auto bytes = kind == 0 ? sizeof(RHIDrawIndirectArguments) : kind == 1 ? sizeof(RHIDrawIndexedIndirectArguments) : sizeof(RHIDispatchIndirectArguments);
                     const auto valid = ValidateIndirectArguments(arguments,offset,static_cast<uint32_t>(bytes));
                     if (!valid.Succeeded()) return valid;
@@ -1724,6 +2122,15 @@ namespace NLS::Render::Backend
                         (kind == 1 && !m_indexBufferBound) || (kind == 2 && (m_inRenderPass || !m_computePipelineBound)))
                         return {RHICommandRecordingStatusCode::InvalidArgument,"Vulkan indirect command requires a matching pipeline, render scope and Vulkan arguments"};
                     const auto buffer = static_cast<VkBuffer>(native.handle);
+                    {
+                        NLS::Render::FrameDebugEvent indirectEvent;
+                        indirectEvent.type = kind == 0 ? NLS::Render::FrameDebugEventType::DrawIndirect
+                            : kind == 1 ? NLS::Render::FrameDebugEventType::DrawIndexedIndirect
+                            : NLS::Render::FrameDebugEventType::DispatchIndirect;
+                        indirectEvent.countA = static_cast<uint32_t>(offset);
+                        indirectEvent.resourceName = arguments->GetDesc().debugName;
+                        NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(indirectEvent));
+                    }
                     if (kind == 0) vkCmdDrawIndirect(m_commandBuffer,buffer,offset,1,sizeof(RHIDrawIndirectArguments));
                     else if (kind == 1) vkCmdDrawIndexedIndirect(m_commandBuffer,buffer,offset,1,sizeof(RHIDrawIndexedIndirectArguments));
                     else vkCmdDispatchIndirect(m_commandBuffer,buffer,offset);
@@ -1737,7 +2144,324 @@ namespace NLS::Render::Backend
 			bool m_inRenderPass = false;
 			bool m_dynamicRenderingEnabled = false;
             bool m_explicitResourceStates = false;
+			// A descriptor set the bound pipeline needs could not be bound because the pipeline
+			// layout and the set disagree. Submitting a draw in that state violates the Vulkan spec
+			// ("uses set N but that set is not bound") and the driver responds with
+			// VK_ERROR_DEVICE_LOST -- the whole device dies, not just the draw. The draw therefore
+			// cannot be recorded, but it must FAIL loudly rather than be dropped: a silently missing
+			// draw renders as a plausible-looking wrong frame, which is strictly worse than an error.
+			bool m_bindingGapDetected = false;
+			bool m_bindingGapLogged = false;
+			std::string m_bindingGapDescription;
 #if NLS_HAS_VULKAN
+			// Returns a failure result carrying the diagnosis when a required set is unbound.
+			NLS::Render::RHICommandRecordingResult CheckBindingGap(const char* drawCall) const
+			{
+				if (!m_bindingGapDetected)
+					return {};
+				return {
+					NLS::Render::RHICommandRecordingStatusCode::BackendFailure,
+					std::string("NativeVulkanCommandBuffer::") + drawCall +
+					": a descriptor set required by the bound pipeline is not bound, so the draw was "
+					"not recorded. Submitting it would raise VK_ERROR_DEVICE_LOST for the whole device. " +
+					m_bindingGapDescription
+				};
+			}
+#endif
+#if NLS_HAS_VULKAN
+			// Resolved GPU timestamps (mirrors NativeDX12CommandBuffer): the
+			// timestamp pool, ring indices, and pending batches are shared per
+			// device, not per command buffer, because pools mint a fresh
+			// buffer per frame. States live in a process-lifetime map keyed
+			// by VkDevice.
+			static constexpr uint32_t kResolvedGpuQueryCount = 2048u;
+			struct GpuProfileScopeRecord
+			{
+				NLS::Base::ProfilerGpuScopeEvent event;
+				uint32_t beginQueryIndex = UINT32_MAX;
+				uint32_t endQueryIndex = UINT32_MAX;
+			};
+			struct PendingResolvedGpuSpan
+			{
+				std::string name;
+				std::string threadName;
+				uint32_t depth = 0u;
+				uint32_t beginQueryIndex = 0u;
+				uint32_t endQueryIndex = 0u;
+			};
+			struct ResolvedGpuBatch
+			{
+				std::vector<PendingResolvedGpuSpan> spans;
+			};
+			struct ResolvedGpuDeviceState
+			{
+				VkQueryPool queryPool = VK_NULL_HANDLE;
+				float timestampPeriodNs = 0.0f;
+				uint32_t nextQueryIndex = 2u;
+				bool failed = false;
+				bool calibrated = false;
+				int64_t calibrationOffsetUs = 0;
+				std::unordered_set<uint32_t> inFlightQueries;
+				std::deque<ResolvedGpuBatch> batches;
+				std::mutex mutex;
+			};
+			std::vector<GpuProfileScopeRecord> m_gpuProfileScopeStack;
+			std::vector<PendingResolvedGpuSpan> m_pendingResolvedGpuSpans;
+			std::string m_currentPassDebugName;
+			std::shared_ptr<ResolvedGpuDeviceState> m_resolvedDeviceState;
+
+			static int64_t SteadyNowMicroseconds()
+			{
+				return std::chrono::duration_cast<std::chrono::microseconds>(
+					std::chrono::steady_clock::now().time_since_epoch()).count();
+			}
+
+			std::shared_ptr<ResolvedGpuDeviceState> GetOrCreateResolvedGpuDeviceState()
+			{
+				if (m_device == VK_NULL_HANDLE)
+					return nullptr;
+				if (m_resolvedDeviceState == nullptr)
+				{
+					static std::mutex statesMutex;
+					static std::unordered_map<VkDevice, std::shared_ptr<ResolvedGpuDeviceState>> statesByDevice;
+					std::lock_guard lock(statesMutex);
+					const auto found = statesByDevice.find(m_device);
+					if (found == statesByDevice.end())
+						m_resolvedDeviceState = statesByDevice.emplace(m_device, std::make_shared<ResolvedGpuDeviceState>()).first->second;
+					else
+						m_resolvedDeviceState = found->second;
+				}
+				return m_resolvedDeviceState;
+			}
+
+			bool EnsureResolvedGpuDeviceState(ResolvedGpuDeviceState& state)
+			{
+				if (state.queryPool != VK_NULL_HANDLE)
+					return !state.failed;
+				if (state.failed || m_device == VK_NULL_HANDLE || m_poolLifetime == nullptr ||
+					m_poolLifetime->physicalDevice == VK_NULL_HANDLE ||
+					m_poolLifetime->graphicsQueue == VK_NULL_HANDLE)
+					return false;
+
+				VkQueryPoolCreateInfo poolInfo{};
+				poolInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+				poolInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+				poolInfo.queryCount = kResolvedGpuQueryCount;
+				if (vkCreateQueryPool(m_device, &poolInfo, nullptr, &state.queryPool) != VK_SUCCESS)
+				{
+					NLS_LOG_WARNING("NativeVulkanCommandBuffer: timestamp query pool creation failed name=" + m_debugName);
+					state.failed = true;
+					return false;
+				}
+				VkPhysicalDeviceProperties properties{};
+				vkGetPhysicalDeviceProperties(m_poolLifetime->physicalDevice, &properties);
+				state.timestampPeriodNs = properties.limits.timestampPeriod;
+				if (state.timestampPeriodNs <= 0.0f || !CalibrateResolvedGpuDeviceState(state))
+				{
+					NLS_LOG_WARNING("NativeVulkanCommandBuffer: timestamp period/calibration unavailable name=" + m_debugName);
+					vkDestroyQueryPool(m_device, state.queryPool, nullptr);
+					state.queryPool = VK_NULL_HANDLE;
+					state.failed = true;
+					return false;
+				}
+				return true;
+			}
+
+			// Pairs one dedicated timestamp query (index 0, reserved from the
+			// ring) with the CPU steady clock around its submission. Unlike
+			// DX12's GetClockCalibration this is approximate (the GPU executes
+			// the timestamp after vkQueueSubmit returns), so resolved spans
+			// can drift from CPU scopes by roughly the submission latency.
+			bool CalibrateResolvedGpuDeviceState(ResolvedGpuDeviceState& state)
+			{
+				VkCommandPool tempPool = VK_NULL_HANDLE;
+				VkCommandBuffer tempCommandBuffer = VK_NULL_HANDLE;
+				VkFence fence = VK_NULL_HANDLE;
+				bool calibrated = false;
+				uint64_t calibrationTick = 0u;
+				do
+				{
+					VkCommandPoolCreateInfo poolInfo{};
+					poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+					poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+					poolInfo.queueFamilyIndex = m_poolLifetime->queueFamilyIndex;
+					if (vkCreateCommandPool(m_device, &poolInfo, nullptr, &tempPool) != VK_SUCCESS)
+						break;
+					VkCommandBufferAllocateInfo allocInfo{};
+					allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+					allocInfo.commandPool = tempPool;
+					allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+					allocInfo.commandBufferCount = 1u;
+					if (vkAllocateCommandBuffers(m_device, &allocInfo, &tempCommandBuffer) != VK_SUCCESS)
+						break;
+					VkFenceCreateInfo fenceInfo{};
+					fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+					if (vkCreateFence(m_device, &fenceInfo, nullptr, &fence) != VK_SUCCESS)
+						break;
+					VkCommandBufferBeginInfo beginInfo{};
+					beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+					beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+					if (vkBeginCommandBuffer(tempCommandBuffer, &beginInfo) != VK_SUCCESS)
+						break;
+					vkCmdResetQueryPool(tempCommandBuffer, state.queryPool, 0u, 1u);
+					vkCmdWriteTimestamp(tempCommandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, state.queryPool, 0u);
+					if (vkEndCommandBuffer(tempCommandBuffer) != VK_SUCCESS)
+						break;
+					VkSubmitInfo submitInfo{};
+					submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+					submitInfo.commandBufferCount = 1u;
+					submitInfo.pCommandBuffers = &tempCommandBuffer;
+					const int64_t cpuBeforeUs = SteadyNowMicroseconds();
+					if (vkQueueSubmit(m_poolLifetime->graphicsQueue, 1u, &submitInfo, fence) != VK_SUCCESS)
+						break;
+					if (vkWaitForFences(m_device, 1u, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+						break;
+					if (vkGetQueryPoolResults(m_device, state.queryPool, 0u, 1u, sizeof(uint64_t),
+							&calibrationTick, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+						break;
+					const long double offsetNs = static_cast<long double>(cpuBeforeUs) * 1000.0L -
+						static_cast<long double>(calibrationTick) * static_cast<long double>(state.timestampPeriodNs);
+					state.calibrationOffsetUs = static_cast<int64_t>(offsetNs / 1000.0L);
+					state.calibrated = true;
+					calibrated = true;
+				} while (false);
+				if (tempCommandBuffer != VK_NULL_HANDLE && tempPool != VK_NULL_HANDLE)
+					vkFreeCommandBuffers(m_device, tempPool, 1u, &tempCommandBuffer);
+				if (tempPool != VK_NULL_HANDLE)
+					vkDestroyCommandPool(m_device, tempPool, nullptr);
+				if (fence != VK_NULL_HANDLE)
+					vkDestroyFence(m_device, fence, nullptr);
+				return calibrated;
+			}
+
+			void PumpResolvedGpuSpans(ResolvedGpuDeviceState& state)
+			{
+				std::lock_guard lock(state.mutex);
+				if (state.queryPool == VK_NULL_HANDLE || state.timestampPeriodNs <= 0.0f || !state.calibrated)
+					return;
+
+				struct PairProbe
+				{
+					uint64_t tick = 0u;
+					VkResult status = VK_NOT_READY;
+					uint32_t padding = 0u;
+				};
+				const auto tickToMicroseconds = [&state](const uint64_t tick) -> int64_t {
+					const long double us = static_cast<long double>(tick) *
+						static_cast<long double>(state.timestampPeriodNs) / 1000.0L;
+					return state.calibrationOffsetUs + static_cast<int64_t>(us);
+				};
+
+				while (!state.batches.empty())
+				{
+					auto& front = state.batches.front();
+					struct ResolvedTicks
+					{
+						PendingResolvedGpuSpan span;
+						uint64_t beginTick = 0u;
+						uint64_t endTick = 0u;
+					};
+					std::vector<ResolvedTicks> resolved;
+					resolved.reserve(front.spans.size());
+					bool available = true;
+					bool hardError = false;
+					for (const auto& pending : front.spans)
+					{
+						// Classic availability probe: without WAIT, VK_SUCCESS
+						// means both timestamps are valid. (WITH_STATUS is
+						// not used: some drivers ignore the KHR bit and
+						// report per-query NOT_READY alongside real ticks.)
+						PairProbe probe[2]{};
+						const VkResult result = vkGetQueryPoolResults(m_device, state.queryPool,
+							pending.beginQueryIndex, 2u, sizeof(probe), probe, sizeof(PairProbe),
+							VK_QUERY_RESULT_64_BIT);
+						if (result == VK_NOT_READY)
+						{
+							available = false;
+							break;
+						}
+						if (result != VK_SUCCESS)
+						{
+							hardError = true;
+							break;
+						}
+						resolved.push_back({pending, probe[0].tick, probe[1].tick});
+					}
+					if (!available && !hardError)
+						return;
+					if (hardError)
+					{
+						// Drop the batch instead of stalling the ring forever.
+						for (const auto& pending : front.spans)
+						{
+							state.inFlightQueries.erase(pending.beginQueryIndex);
+							state.inFlightQueries.erase(pending.endQueryIndex);
+						}
+						state.batches.pop_front();
+						state.failed = true;
+						return;
+					}
+					for (const auto& item : resolved)
+					{
+						state.inFlightQueries.erase(item.span.beginQueryIndex);
+						state.inFlightQueries.erase(item.span.endQueryIndex);
+						NLS::Base::ProfilerResolvedGpuSpan span;
+						span.name = item.span.name;
+						span.threadName = item.span.threadName;
+						span.depth = item.span.depth;
+						span.startUs = tickToMicroseconds(item.beginTick);
+						span.endUs = tickToMicroseconds(item.endTick);
+						if (span.endUs < span.startUs)
+							span.endUs = span.startUs;
+						NLS::Base::Profiler::SubmitResolvedGpuSpan(std::move(span));
+					}
+					state.batches.pop_front();
+				}
+			}
+
+			void FlushPendingGpuProfileScopes()
+			{
+				while (!m_gpuProfileScopeStack.empty())
+					EndGpuProfileScope();
+				auto deviceState = GetOrCreateResolvedGpuDeviceState();
+				if (!m_pendingResolvedGpuSpans.empty() && deviceState != nullptr)
+				{
+					ResolvedGpuBatch batch;
+					batch.spans = std::move(m_pendingResolvedGpuSpans);
+					m_pendingResolvedGpuSpans.clear();
+					std::lock_guard lock(deviceState->mutex);
+					deviceState->batches.push_back(std::move(batch));
+				}
+			}
+
+			void DiscardPendingGpuProfileScopes()
+			{
+				if (m_gpuProfileScopeStack.empty() && m_pendingResolvedGpuSpans.empty())
+					return;
+				auto deviceState = m_resolvedDeviceState;
+				if (deviceState != nullptr)
+				{
+					std::lock_guard lock(deviceState->mutex);
+					for (const auto& record : m_gpuProfileScopeStack)
+					{
+						if (record.beginQueryIndex != UINT32_MAX)
+						{
+							deviceState->inFlightQueries.erase(record.beginQueryIndex);
+							deviceState->inFlightQueries.erase(record.endQueryIndex);
+						}
+					}
+					for (const auto& pending : m_pendingResolvedGpuSpans)
+					{
+						deviceState->inFlightQueries.erase(pending.beginQueryIndex);
+						deviceState->inFlightQueries.erase(pending.endQueryIndex);
+					}
+				}
+				for (auto& record : m_gpuProfileScopeStack)
+					NLS::Base::Profiler::EndGpuScope(record.event);
+				m_gpuProfileScopeStack.clear();
+				m_pendingResolvedGpuSpans.clear();
+			}
+
 			VkDevice m_device = nullptr;
 			VkCommandPool m_commandPool = nullptr;
 			// Keeps the allocating pool (and its VkCommandPool) alive until this
@@ -1753,11 +2477,11 @@ namespace NLS::Render::Backend
 			std::unordered_map<VulkanImageLayoutKey, VkImageLayout, VulkanImageLayoutKeyHash> m_imageLayouts;
 			std::vector<VkImage> m_activePresentImages;
 #endif
-			std::shared_ptr<NLS::Render::RHI::RHIGraphicsPipeline> m_boundPipeline;
-			std::shared_ptr<NLS::Render::RHI::RHIComputePipeline> m_boundComputePipeline;
+			std::shared_ptr<NLS::Render::RHIGraphicsPipeline> m_boundPipeline;
+			std::shared_ptr<NLS::Render::RHIComputePipeline> m_boundComputePipeline;
 			bool m_computePipelineBound = false;
                 bool m_indexBufferBound = false;
-                std::vector<std::shared_ptr<NLS::Render::RHI::RHIBuffer>> m_indirectBufferKeepAlive;
+                std::vector<std::shared_ptr<NLS::Render::RHIBuffer>> m_indirectBufferKeepAlive;
 
 #if NLS_HAS_VULKAN
 			VkImageLayout GetTrackedImageLayout(
@@ -1822,9 +2546,9 @@ namespace NLS::Render::Backend
 #endif
 
 #if NLS_HAS_VULKAN
-                static VkPipelineStageFlags ToVkPipelineStages(NLS::Render::RHI::PipelineStageMask mask)
+                static VkPipelineStageFlags ToVkPipelineStages(NLS::Render::PipelineStageMask mask)
                 {
-                    using NLS::Render::RHI::PipelineStageMask;
+                    using NLS::Render::PipelineStageMask;
                     if (mask == PipelineStageMask::AllCommands) return VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
                     VkPipelineStageFlags stages = 0;
                     const auto has = [&](PipelineStageMask bit) { return (static_cast<uint32_t>(mask)&static_cast<uint32_t>(bit)) != 0; };
@@ -1839,60 +2563,60 @@ namespace NLS::Render::Backend
                     if (has(PipelineStageMask::DrawIndirect)) stages |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
                     return stages ? stages : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
                 }
-			static VkAccessFlags ToVkAccessFlags(NLS::Render::RHI::AccessMask mask)
+			static VkAccessFlags ToVkAccessFlags(NLS::Render::AccessMask mask)
 			{
 				VkAccessFlags flags = 0;
-                    if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::RHI::AccessMask::HostRead)) flags |= VK_ACCESS_HOST_READ_BIT;
-                    if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::RHI::AccessMask::HostWrite)) flags |= VK_ACCESS_HOST_WRITE_BIT;
-                    if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::RHI::AccessMask::VertexRead)) flags |= VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
-                    if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::RHI::AccessMask::IndexRead)) flags |= VK_ACCESS_INDEX_READ_BIT;
-                    if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::RHI::AccessMask::UniformRead)) flags |= VK_ACCESS_UNIFORM_READ_BIT;
-                    if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::RHI::AccessMask::IndirectRead))
+                    if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::AccessMask::HostRead)) flags |= VK_ACCESS_HOST_READ_BIT;
+                    if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::AccessMask::HostWrite)) flags |= VK_ACCESS_HOST_WRITE_BIT;
+                    if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::AccessMask::VertexRead)) flags |= VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+                    if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::AccessMask::IndexRead)) flags |= VK_ACCESS_INDEX_READ_BIT;
+                    if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::AccessMask::UniformRead)) flags |= VK_ACCESS_UNIFORM_READ_BIT;
+                    if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::AccessMask::IndirectRead))
                         flags |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::RHI::AccessMask::MemoryRead))
+				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::AccessMask::MemoryRead))
 					flags |= VK_ACCESS_MEMORY_READ_BIT;
-				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::RHI::AccessMask::MemoryWrite))
+				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::AccessMask::MemoryWrite))
 					flags |= VK_ACCESS_MEMORY_WRITE_BIT;
-				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::RHI::AccessMask::ShaderRead))
+				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::AccessMask::ShaderRead))
 					flags |= VK_ACCESS_SHADER_READ_BIT;
-				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::RHI::AccessMask::ShaderWrite))
+				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::AccessMask::ShaderWrite))
 					flags |= VK_ACCESS_SHADER_WRITE_BIT;
-				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::RHI::AccessMask::ColorAttachmentRead))
+				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::AccessMask::ColorAttachmentRead))
 					flags |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
-				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::RHI::AccessMask::ColorAttachmentWrite))
+				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::AccessMask::ColorAttachmentWrite))
 					flags |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::RHI::AccessMask::DepthStencilRead))
+				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::AccessMask::DepthStencilRead))
 					flags |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
-				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::RHI::AccessMask::DepthStencilWrite))
+				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::AccessMask::DepthStencilWrite))
 					flags |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::RHI::AccessMask::CopyRead))
+				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::AccessMask::CopyRead))
 					flags |= VK_ACCESS_TRANSFER_READ_BIT;
-				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::RHI::AccessMask::CopyWrite))
+				if (static_cast<uint32_t>(mask) & static_cast<uint32_t>(NLS::Render::AccessMask::CopyWrite))
 					flags |= VK_ACCESS_TRANSFER_WRITE_BIT;
 				return flags;
 			}
 
-			static VkImageLayout ToVkImageLayout(NLS::Render::RHI::ResourceState state)
+			static VkImageLayout ToVkImageLayout(NLS::Render::ResourceState state)
 			{
 				switch (state)
 				{
-				case NLS::Render::RHI::ResourceState::CopySrc:
+				case NLS::Render::ResourceState::CopySrc:
 					return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-				case NLS::Render::RHI::ResourceState::CopyDst:
+				case NLS::Render::ResourceState::CopyDst:
 					return VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-				case NLS::Render::RHI::ResourceState::RenderTarget:
+				case NLS::Render::ResourceState::RenderTarget:
 					return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-				case NLS::Render::RHI::ResourceState::DepthRead:
-				case NLS::Render::RHI::ResourceState::DepthRead | NLS::Render::RHI::ResourceState::ShaderRead:
+				case NLS::Render::ResourceState::DepthRead:
+				case NLS::Render::ResourceState::DepthRead | NLS::Render::ResourceState::ShaderRead:
 					return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-				case NLS::Render::RHI::ResourceState::DepthWrite:
+				case NLS::Render::ResourceState::DepthWrite:
 					return VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-				case NLS::Render::RHI::ResourceState::ShaderRead:
-					case NLS::Render::RHI::ResourceState::ShaderReadNonPixel:
+				case NLS::Render::ResourceState::ShaderRead:
+					case NLS::Render::ResourceState::ShaderReadNonPixel:
 					return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-				case NLS::Render::RHI::ResourceState::Present:
+				case NLS::Render::ResourceState::Present:
 					return VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-				case NLS::Render::RHI::ResourceState::Unknown:
+				case NLS::Render::ResourceState::Unknown:
 					return VK_IMAGE_LAYOUT_UNDEFINED;
 				default:
 					return VK_IMAGE_LAYOUT_GENERAL;
@@ -1901,20 +2625,20 @@ namespace NLS::Render::Backend
 #endif
 		};
 
-		NLS::Render::RHI::RHIQueueOperationResult NativeVulkanQueue::SubmitChecked(const NLS::Render::RHI::RHISubmitDesc& submitDesc)
+		NLS::Render::RHIQueueOperationResult NativeVulkanQueue::SubmitChecked(const NLS::Render::RHISubmitDesc& submitDesc)
 		{
-			return NLS::Render::Context::RhiCommandListExecutor::Get().RunBackendOperation(
+			return NLS::Render::RhiCommandListExecutor::Get().RunBackendOperation(
 				"NativeVulkanQueue::Submit", [this, &submitDesc] { return SubmitOnSubmitLane(submitDesc); });
 		}
 
-		NLS::Render::RHI::RHIQueueOperationResult NativeVulkanQueue::SubmitOnSubmitLane(const NLS::Render::RHI::RHISubmitDesc& submitDesc)
+		NLS::Render::RHIQueueOperationResult NativeVulkanQueue::SubmitOnSubmitLane(const NLS::Render::RHISubmitDesc& submitDesc)
 		{
-			NLS::Render::RHI::RHIQueueOperationResult result;
+			NLS::Render::RHIQueueOperationResult result;
 #if NLS_HAS_VULKAN
 			std::lock_guard<std::mutex> queueLock(m_queueMutex);
 			if (m_device == VK_NULL_HANDLE || m_queue == VK_NULL_HANDLE)
 			{
-				result.code = NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument;
+				result.code = NLS::Render::RHIQueueOperationStatusCode::InvalidArgument;
 				result.message = "Vulkan queue is not initialized";
 				return result;
 			}
@@ -1928,7 +2652,7 @@ namespace NLS::Render::Backend
 				auto* nativeCmdBuffer = dynamic_cast<NativeVulkanCommandBuffer*>(cmdBuffer.get());
 				if (nativeCmdBuffer == nullptr || nativeCmdBuffer->GetCommandBuffer() == VK_NULL_HANDLE)
 				{
-					result.code = NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument;
+					result.code = NLS::Render::RHIQueueOperationStatusCode::InvalidArgument;
 					result.message = "Submit contains a non-Vulkan command buffer";
 					return result;
 				}
@@ -1937,7 +2661,7 @@ namespace NLS::Render::Backend
 			if (vkCommandBuffers.empty() && submitDesc.signalFence == nullptr &&
 				submitDesc.signalSemaphores.empty() && submitDesc.waitSemaphores.empty())
 			{
-				result.code = NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument;
+				result.code = NLS::Render::RHIQueueOperationStatusCode::InvalidArgument;
 				result.message = "Submit contains no command buffers";
 				return result;
 			}
@@ -1951,7 +2675,7 @@ namespace NLS::Render::Backend
 				auto* nativeSemaphore = dynamic_cast<NativeVulkanSemaphore*>(semaphore.get());
 				if (nativeSemaphore == nullptr || nativeSemaphore->GetSemaphore() == VK_NULL_HANDLE)
 				{
-					result.code = NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument;
+					result.code = NLS::Render::RHIQueueOperationStatusCode::InvalidArgument;
 					result.message = "Submit contains a non-Vulkan wait semaphore";
 					return result;
 				}
@@ -1974,13 +2698,13 @@ namespace NLS::Render::Backend
 				auto* nativeSemaphore = dynamic_cast<NativeVulkanSemaphore*>(semaphore.get());
 				if (nativeSemaphore == nullptr || nativeSemaphore->GetSemaphore() == VK_NULL_HANDLE)
 				{
-					result.code = NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument;
+					result.code = NLS::Render::RHIQueueOperationStatusCode::InvalidArgument;
 					result.message = "Submit contains a non-Vulkan signal semaphore";
 					return result;
 				}
 				if (!nativeSemaphore->Recreate())
 				{
-					result.code = NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure;
+					result.code = NLS::Render::RHIQueueOperationStatusCode::BackendFailure;
 					result.message = "Failed to recreate Vulkan signal semaphore";
 					return result;
 				}
@@ -2000,7 +2724,7 @@ namespace NLS::Render::Backend
 				auto* nativeFence = dynamic_cast<NativeVulkanFence*>(submitDesc.signalFence.get());
 				if (nativeFence == nullptr || nativeFence->GetFence() == VK_NULL_HANDLE)
 				{
-					result.code = NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument;
+					result.code = NLS::Render::RHIQueueOperationStatusCode::InvalidArgument;
 					result.message = "Submit contains a non-Vulkan signal fence";
 					return result;
 				}
@@ -2014,49 +2738,49 @@ namespace NLS::Render::Backend
 			result.frameFenceSignalQueued = vkResult == VK_SUCCESS && signalFence != VK_NULL_HANDLE;
 			if (vkResult == VK_SUCCESS)
 			{
-				result.code = NLS::Render::RHI::RHIQueueOperationStatusCode::Success;
+				result.code = NLS::Render::RHIQueueOperationStatusCode::Success;
 				return result;
 			}
 			result.code = vkResult == VK_ERROR_DEVICE_LOST
-				? NLS::Render::RHI::RHIQueueOperationStatusCode::DeviceLost
-				: NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure;
+				? NLS::Render::RHIQueueOperationStatusCode::DeviceLost
+				: NLS::Render::RHIQueueOperationStatusCode::BackendFailure;
 			result.message = "vkQueueSubmit failed with VkResult=" + std::to_string(vkResult);
 #else
 			(void)submitDesc;
-			result.code = NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure;
+			result.code = NLS::Render::RHIQueueOperationStatusCode::BackendFailure;
 			result.message = "Vulkan backend is not compiled";
 #endif
 			return result;
 		}
 
-		void NativeVulkanQueue::Submit(const NLS::Render::RHI::RHISubmitDesc& submitDesc)
+		void NativeVulkanQueue::Submit(const NLS::Render::RHISubmitDesc& submitDesc)
 		{
 			const auto result = SubmitChecked(submitDesc);
 			if (!result.Succeeded())
 				NLS_LOG_ERROR("NativeVulkanQueue::Submit: " + result.message);
 		}
 
-		NLS::Render::RHI::RHIQueueOperationResult NativeVulkanQueue::PresentChecked(const NLS::Render::RHI::RHIPresentDesc& presentDesc)
+		NLS::Render::RHIQueueOperationResult NativeVulkanQueue::PresentChecked(const NLS::Render::RHIPresentDesc& presentDesc)
 		{
-			return NLS::Render::Context::RhiCommandListExecutor::Get().RunBackendOperation(
+			return NLS::Render::RhiCommandListExecutor::Get().RunBackendOperation(
 				"NativeVulkanQueue::Present", [this, &presentDesc] { return PresentOnSubmitLane(presentDesc); }, true);
 		}
 
-		NLS::Render::RHI::RHIQueueOperationResult NativeVulkanQueue::PresentOnSubmitLane(const NLS::Render::RHI::RHIPresentDesc& presentDesc)
+		NLS::Render::RHIQueueOperationResult NativeVulkanQueue::PresentOnSubmitLane(const NLS::Render::RHIPresentDesc& presentDesc)
 		{
-			NLS::Render::RHI::RHIQueueOperationResult result;
+			NLS::Render::RHIQueueOperationResult result;
 #if NLS_HAS_VULKAN
 			std::lock_guard<std::mutex> queueLock(m_queueMutex);
 			if (m_queue == VK_NULL_HANDLE || presentDesc.swapchain == nullptr)
 			{
-				result.code = NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument;
+				result.code = NLS::Render::RHIQueueOperationStatusCode::InvalidArgument;
 				result.message = "Present queue or swapchain is null";
 				return result;
 			}
 			const VkSwapchainKHR swapchain = static_cast<VkSwapchainKHR>(presentDesc.swapchain->GetNativeSwapchainHandle().handle);
 			if (swapchain == VK_NULL_HANDLE)
 			{
-				result.code = NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument;
+				result.code = NLS::Render::RHIQueueOperationStatusCode::InvalidArgument;
 				result.message = "Present swapchain handle is null";
 				return result;
 			}
@@ -2066,7 +2790,7 @@ namespace NLS::Render::Backend
 				auto* nativeSemaphore = dynamic_cast<NativeVulkanSemaphore*>(semaphore.get());
 				if (nativeSemaphore == nullptr || nativeSemaphore->GetSemaphore() == VK_NULL_HANDLE)
 				{
-					result.code = NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument;
+					result.code = NLS::Render::RHIQueueOperationStatusCode::InvalidArgument;
 					result.message = "Present contains a non-Vulkan wait semaphore";
 					return result;
 				}
@@ -2108,15 +2832,15 @@ namespace NLS::Render::Backend
 						result.frameFenceSignalQueued = fenceResult == VK_SUCCESS;
 						if (fenceResult != VK_SUCCESS)
 						{
-							result.code = NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure;
+							result.code = NLS::Render::RHIQueueOperationStatusCode::BackendFailure;
 							result.message = "vkQueueSubmit for present fence failed with VkResult=" + std::to_string(fenceResult);
 							return result;
 						}
 					}
 				}
 				result.code = swapchainOutOfDate
-					? NLS::Render::RHI::RHIQueueOperationStatusCode::SwapchainOutOfDate
-					: NLS::Render::RHI::RHIQueueOperationStatusCode::Success;
+					? NLS::Render::RHIQueueOperationStatusCode::SwapchainOutOfDate
+					: NLS::Render::RHIQueueOperationStatusCode::Success;
 				if (swapchainOutOfDate)
 					result.message = "vkQueuePresentKHR returned VK_ERROR_OUT_OF_DATE_KHR";
 				else if (vkResult == VK_SUBOPTIMAL_KHR)
@@ -2124,30 +2848,34 @@ namespace NLS::Render::Backend
 				return result;
 			}
 			result.code = vkResult == VK_ERROR_DEVICE_LOST
-				? NLS::Render::RHI::RHIQueueOperationStatusCode::DeviceLost
-				: NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure;
+				? NLS::Render::RHIQueueOperationStatusCode::DeviceLost
+				: NLS::Render::RHIQueueOperationStatusCode::BackendFailure;
 			result.message = vkResult == VK_ERROR_OUT_OF_DATE_KHR
 				? "vkQueuePresentKHR returned VK_ERROR_OUT_OF_DATE_KHR"
 				: "vkQueuePresentKHR failed with VkResult=" + std::to_string(vkResult);
 #else
 			(void)presentDesc;
-			result.code = NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure;
+			result.code = NLS::Render::RHIQueueOperationStatusCode::BackendFailure;
 			result.message = "Vulkan backend is not compiled";
 #endif
 			return result;
 		}
 
-		void NativeVulkanQueue::Present(const NLS::Render::RHI::RHIPresentDesc& presentDesc)
+		void NativeVulkanQueue::Present(const NLS::Render::RHIPresentDesc& presentDesc)
 		{
 			const auto result = PresentChecked(presentDesc);
 			if (!result.Succeeded())
 				NLS_LOG_ERROR("NativeVulkanQueue::Present: " + result.message);
 		}
 
-		class NativeVulkanCommandPool final : public NLS::Render::RHI::RHICommandPool
+		class NativeVulkanCommandPool final : public NLS::Render::RHICommandPool
 		{
 		public:
-			NativeVulkanCommandPool(VkDevice device, VkCommandPool commandPool, NLS::Render::RHI::QueueType queueType, const std::string& debugName, bool dynamicRenderingEnabled)
+			NativeVulkanCommandPool(VkDevice device, VkCommandPool commandPool, NLS::Render::QueueType queueType, const std::string& debugName, bool dynamicRenderingEnabled,
+#if NLS_HAS_VULKAN
+				VkPhysicalDevice physicalDevice = nullptr, VkQueue graphicsQueue = nullptr, uint32_t queueFamilyIndex = 0u
+#endif
+			)
 				: m_device(device)
 				, m_commandPool(commandPool)
 				, m_queueType(queueType)
@@ -2158,13 +2886,16 @@ namespace NLS::Render::Backend
 				m_lifetime = std::make_shared<NativeVulkanCommandPoolLifetime>();
 				m_lifetime->device = device;
 				m_lifetime->commandPool = commandPool;
+				m_lifetime->physicalDevice = physicalDevice;
+				m_lifetime->graphicsQueue = graphicsQueue;
+				m_lifetime->queueFamilyIndex = queueFamilyIndex;
 #endif
 			}
 			~NativeVulkanCommandPool() = default;
 
 			std::string_view GetDebugName() const override { return m_debugName; }
-			NLS::Render::RHI::QueueType GetQueueType() const override { return m_queueType; }
-			std::shared_ptr<NLS::Render::RHI::RHICommandBuffer> CreateCommandBuffer(std::string debugName) override
+			NLS::Render::QueueType GetQueueType() const override { return m_queueType; }
+			std::shared_ptr<NLS::Render::RHICommandBuffer> CreateCommandBuffer(std::string debugName) override
 			{
 #if NLS_HAS_VULKAN
 				return std::make_shared<NativeVulkanCommandBuffer>(
@@ -2192,13 +2923,13 @@ namespace NLS::Render::Backend
 #if NLS_HAS_VULKAN
 			std::shared_ptr<NativeVulkanCommandPoolLifetime> m_lifetime;
 #endif
-			NLS::Render::RHI::QueueType m_queueType = NLS::Render::RHI::QueueType::Graphics;
+			NLS::Render::QueueType m_queueType = NLS::Render::QueueType::Graphics;
 			std::string m_debugName;
 			bool m_dynamicRenderingEnabled = false;
 		};
 
 		// Minimal texture wrapper for swapchain images that just provides GetNativeImageHandle()
-		class NativeVulkanSwapchainTexture final : public NLS::Render::RHI::RHITexture
+		class NativeVulkanSwapchainTexture final : public NLS::Render::RHITexture
 		{
 		public:
 			NativeVulkanSwapchainTexture(VkDevice device, VkImage image, VkFormat format, uint32_t width, uint32_t height)
@@ -2206,69 +2937,69 @@ namespace NLS::Render::Backend
 				, m_image(image)
 				, m_format(format)
 			{
-				m_desc.format = NLS::Render::RHI::TextureFormat::RGBA8;
-				m_desc.dimension = NLS::Render::RHI::TextureDimension::Texture2D;
+				m_desc.format = NLS::Render::TextureFormat::RGBA8;
+				m_desc.dimension = NLS::Render::TextureDimension::Texture2D;
 				m_desc.extent.width = width;
 				m_desc.extent.height = height;
 				m_desc.extent.depth = 1;
 				m_desc.arrayLayers = 1;
 				m_desc.mipLevels = 1;
-				m_desc.usage = NLS::Render::RHI::TextureUsageFlags::ColorAttachment | NLS::Render::RHI::TextureUsageFlags::Present;
+				m_desc.usage = NLS::Render::TextureUsageFlags::ColorAttachment | NLS::Render::TextureUsageFlags::Present;
 			}
 
 			std::string_view GetDebugName() const override { return "SwapchainTexture"; }
-			const NLS::Render::RHI::RHITextureDesc& GetDesc() const override { return m_desc; }
-			NLS::Render::RHI::ResourceState GetState() const override { return NLS::Render::RHI::ResourceState::Present; }
-			NLS::Render::RHI::NativeHandle GetNativeImageHandle() override { return { NLS::Render::RHI::BackendType::Vulkan, reinterpret_cast<void*>(m_image) }; }
+			const NLS::Render::RHITextureDesc& GetDesc() const override { return m_desc; }
+			NLS::Render::ResourceState GetState() const override { return NLS::Render::ResourceState::Present; }
+			NLS::Render::NativeHandle GetNativeImageHandle() override { return { NLS::Render::BackendType::Vulkan, reinterpret_cast<void*>(m_image) }; }
 			VkFormat GetFormat() const { return m_format; }
 
 		private:
 			VkDevice m_device = nullptr;
 			VkImage m_image = VK_NULL_HANDLE;
 			VkFormat m_format = VK_FORMAT_UNDEFINED;
-			NLS::Render::RHI::RHITextureDesc m_desc{};
+			NLS::Render::RHITextureDesc m_desc{};
 		};
 
 #if NLS_HAS_VULKAN
-		VkFormat ResolveVulkanAttachmentFormat(const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture)
+		VkFormat ResolveVulkanAttachmentFormat(const std::shared_ptr<NLS::Render::RHITexture>& texture)
 		{
 			if (const auto* swapchainTexture = dynamic_cast<const NativeVulkanSwapchainTexture*>(texture.get()))
 				return swapchainTexture->GetFormat();
 			if (texture == nullptr)
 				return VK_FORMAT_R8G8B8A8_UNORM;
 			const auto& desc = texture->GetDesc();
-			const bool srgb = desc.colorSpace == NLS::Render::RHI::TextureColorSpace::SRGB;
+			const bool srgb = desc.colorSpace == NLS::Render::TextureColorSpace::SRGB;
 			switch (desc.format)
 			{
-			case NLS::Render::RHI::TextureFormat::R8: return VK_FORMAT_R8_UNORM;
-			case NLS::Render::RHI::TextureFormat::RG8: return VK_FORMAT_R8G8_UNORM;
-			case NLS::Render::RHI::TextureFormat::RGB8:
-			case NLS::Render::RHI::TextureFormat::RGBA8:
+			case NLS::Render::TextureFormat::R8: return VK_FORMAT_R8_UNORM;
+			case NLS::Render::TextureFormat::RG8: return VK_FORMAT_R8G8_UNORM;
+			case NLS::Render::TextureFormat::RGB8:
+			case NLS::Render::TextureFormat::RGBA8:
 				return srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-			case NLS::Render::RHI::TextureFormat::R16F: return VK_FORMAT_R16_SFLOAT;
-			case NLS::Render::RHI::TextureFormat::RG16F: return VK_FORMAT_R16G16_SFLOAT;
-			case NLS::Render::RHI::TextureFormat::RGBA16F: return VK_FORMAT_R16G16B16A16_SFLOAT;
-			case NLS::Render::RHI::TextureFormat::R32F: return VK_FORMAT_R32_SFLOAT;
-			case NLS::Render::RHI::TextureFormat::RG32F: return VK_FORMAT_R32G32_SFLOAT;
-			case NLS::Render::RHI::TextureFormat::RGBA32F: return VK_FORMAT_R32G32B32A32_SFLOAT;
-			case NLS::Render::RHI::TextureFormat::Depth32F: return VK_FORMAT_D32_SFLOAT;
+			case NLS::Render::TextureFormat::R16F: return VK_FORMAT_R16_SFLOAT;
+			case NLS::Render::TextureFormat::RG16F: return VK_FORMAT_R16G16_SFLOAT;
+			case NLS::Render::TextureFormat::RGBA16F: return VK_FORMAT_R16G16B16A16_SFLOAT;
+			case NLS::Render::TextureFormat::R32F: return VK_FORMAT_R32_SFLOAT;
+			case NLS::Render::TextureFormat::RG32F: return VK_FORMAT_R32G32_SFLOAT;
+			case NLS::Render::TextureFormat::RGBA32F: return VK_FORMAT_R32G32B32A32_SFLOAT;
+			case NLS::Render::TextureFormat::Depth32F: return VK_FORMAT_D32_SFLOAT;
 			// D24_UNORM_S8_UINT is not supported by several Vulkan 1.1
 			// implementations (including the AMD adapter used for the Windows
 			// smoke run). Preserve stencil using a 32-bit depth/stencil format. Use the
 			// same physical format for images, views, barriers and pipelines.
-			case NLS::Render::RHI::TextureFormat::Depth24Stencil8: return VK_FORMAT_D32_SFLOAT_S8_UINT;
-			case NLS::Render::RHI::TextureFormat::BC1: return srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
-			case NLS::Render::RHI::TextureFormat::BC3: return srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
-			case NLS::Render::RHI::TextureFormat::BC5: return VK_FORMAT_BC5_UNORM_BLOCK;
-			case NLS::Render::RHI::TextureFormat::BC7: return srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
-			case NLS::Render::RHI::TextureFormat::BC6H: return VK_FORMAT_BC6H_UFLOAT_BLOCK;
+			case NLS::Render::TextureFormat::Depth24Stencil8: return VK_FORMAT_D32_SFLOAT_S8_UINT;
+			case NLS::Render::TextureFormat::BC1: return srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+			case NLS::Render::TextureFormat::BC3: return srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+			case NLS::Render::TextureFormat::BC5: return VK_FORMAT_BC5_UNORM_BLOCK;
+			case NLS::Render::TextureFormat::BC7: return srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+			case NLS::Render::TextureFormat::BC6H: return VK_FORMAT_BC6H_UFLOAT_BLOCK;
 			default: return VK_FORMAT_R8G8B8A8_UNORM;
 			}
 		}
 #endif
 
 		// Helper class to wrap a swapchain backbuffer as a texture view
-		class NativeVulkanSwapchainBackbufferView final : public NLS::Render::RHI::RHITextureView
+		class NativeVulkanSwapchainBackbufferView final : public NLS::Render::RHITextureView
 		{
 		public:
 			NativeVulkanSwapchainBackbufferView(VkDevice device, VkImage image, VkImageView imageView, VkFormat format, uint32_t width, uint32_t height)
@@ -2277,8 +3008,8 @@ namespace NLS::Render::Backend
 				, m_imageView(imageView)
 				, m_format(format)
 			{
-				m_desc.format = NLS::Render::RHI::TextureFormat::RGBA8;
-				m_desc.viewType = NLS::Render::RHI::TextureViewType::Texture2D;
+				m_desc.format = NLS::Render::TextureFormat::RGBA8;
+				m_desc.viewType = NLS::Render::TextureViewType::Texture2D;
 				m_desc.subresourceRange.baseMipLevel = 0;
 				m_desc.subresourceRange.mipLevelCount = 1;
 				m_desc.subresourceRange.baseArrayLayer = 0;
@@ -2297,26 +3028,26 @@ namespace NLS::Render::Backend
 			}
 
 			std::string_view GetDebugName() const override { return "SwapchainBackbufferView"; }
-			const NLS::Render::RHI::RHITextureViewDesc& GetDesc() const override { return m_desc; }
+			const NLS::Render::RHITextureViewDesc& GetDesc() const override { return m_desc; }
 
-			const std::shared_ptr<NLS::Render::RHI::RHITexture>& GetTexture() const override
+			const std::shared_ptr<NLS::Render::RHITexture>& GetTexture() const override
 			{
 				return m_texture;
 			}
 
-			NLS::Render::RHI::NativeHandle GetNativeRenderTargetView() override
+			NLS::Render::NativeHandle GetNativeRenderTargetView() override
 			{
-				return { NLS::Render::RHI::BackendType::Vulkan, reinterpret_cast<void*>(m_imageView) };
+				return { NLS::Render::BackendType::Vulkan, reinterpret_cast<void*>(m_imageView) };
 			}
 
-			NLS::Render::RHI::NativeHandle GetNativeDepthStencilView() override
+			NLS::Render::NativeHandle GetNativeDepthStencilView() override
 			{
-				return { NLS::Render::RHI::BackendType::Vulkan, nullptr };
+				return { NLS::Render::BackendType::Vulkan, nullptr };
 			}
 
-			NLS::Render::RHI::NativeHandle GetNativeShaderResourceView() override
+			NLS::Render::NativeHandle GetNativeShaderResourceView() override
 			{
-				return { NLS::Render::RHI::BackendType::Vulkan, reinterpret_cast<void*>(m_imageView) };
+				return { NLS::Render::BackendType::Vulkan, reinterpret_cast<void*>(m_imageView) };
 			}
 
 			VkImage GetImage() const { return m_image; }
@@ -2327,14 +3058,14 @@ namespace NLS::Render::Backend
 			VkImage m_image = VK_NULL_HANDLE;
 			VkImageView m_imageView = VK_NULL_HANDLE;
 			VkFormat m_format = VK_FORMAT_UNDEFINED;
-			NLS::Render::RHI::RHITextureViewDesc m_desc{};
-			std::shared_ptr<NLS::Render::RHI::RHITexture> m_texture;
+			NLS::Render::RHITextureViewDesc m_desc{};
+			std::shared_ptr<NLS::Render::RHITexture> m_texture;
 		};
 
-		class NativeVulkanSwapchain final : public NLS::Render::RHI::RHISwapchain
+		class NativeVulkanSwapchain final : public NLS::Render::RHISwapchain
 		{
 		public:
-			NativeVulkanSwapchain(VkDevice device, VkQueue queue, VkSwapchainKHR swapchain, VkSurfaceKHR surface, const NLS::Render::RHI::SwapchainDesc& desc, VkFormat imageFormat)
+			NativeVulkanSwapchain(VkDevice device, VkQueue queue, VkSwapchainKHR swapchain, VkSurfaceKHR surface, const NLS::Render::SwapchainDesc& desc, VkFormat imageFormat)
 				: m_device(device)
 				, m_queue(queue)
 				, m_swapchain(swapchain)
@@ -2363,11 +3094,11 @@ namespace NLS::Render::Backend
 			}
 
 			std::string_view GetDebugName() const override { return "NativeVulkanSwapchain"; }
-			const NLS::Render::RHI::SwapchainDesc& GetDesc() const override { return m_desc; }
+			const NLS::Render::SwapchainDesc& GetDesc() const override { return m_desc; }
 			uint32_t GetImageCount() const override { return m_imageCount; }
-			std::optional<NLS::Render::RHI::RHIAcquiredImage> AcquireNextImage(
-				const std::shared_ptr<NLS::Render::RHI::RHISemaphore>& signalSemaphore,
-				const std::shared_ptr<NLS::Render::RHI::RHIFence>& signalFence) override
+			std::optional<NLS::Render::RHIAcquiredImage> AcquireNextImage(
+				const std::shared_ptr<NLS::Render::RHISemaphore>& signalSemaphore,
+				const std::shared_ptr<NLS::Render::RHIFence>& signalFence) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_device == nullptr || m_swapchain == nullptr)
@@ -2446,7 +3177,7 @@ namespace NLS::Render::Backend
 					return std::nullopt;
 				}
 
-				NLS::Render::RHI::RHIAcquiredImage image;
+				NLS::Render::RHIAcquiredImage image;
 				image.imageIndex = imageIndex;
 				image.suboptimal = result == VK_SUBOPTIMAL_KHR;
 				image.imageView = GetBackbufferView(imageIndex);
@@ -2455,7 +3186,7 @@ namespace NLS::Render::Backend
 				return std::nullopt;
 #endif
 			}
-			std::shared_ptr<NLS::Render::RHI::RHITextureView> GetBackbufferView(uint32_t index) override
+			std::shared_ptr<NLS::Render::RHITextureView> GetBackbufferView(uint32_t index) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_swapchain == nullptr || m_device == nullptr)
@@ -2479,6 +3210,72 @@ namespace NLS::Render::Backend
 #endif
 				return nullptr;
 			}
+			// Receive the monitor the Win32 exclusive struct needs and load the two device entry
+			// points. Called once after construction, then again whenever the surface changes.
+			void EnableFullScreenExclusiveSupport(void* hmonitor)
+			{
+			#if NLS_HAS_VULKAN && defined(_WIN32)
+				m_hmonitor = hmonitor;
+				if (m_device == nullptr)
+					return;
+				m_acquireFullScreenExclusive =
+					reinterpret_cast<PFN_vkAcquireFullScreenExclusiveModeEXT>(
+						vkGetDeviceProcAddr(m_device, "vkAcquireFullScreenExclusiveModeEXT"));
+				m_releaseFullScreenExclusive =
+					reinterpret_cast<PFN_vkReleaseFullScreenExclusiveModeEXT>(
+						vkGetDeviceProcAddr(m_device, "vkReleaseFullScreenExclusiveModeEXT"));
+			#else
+				(void)hmonitor;
+			#endif
+			}
+
+			bool SetExclusiveFullscreen(bool enabled, uint32_t refreshRateHz) override
+			{
+			#if NLS_HAS_VULKAN && defined(_WIN32)
+				(void)refreshRateHz; // Vulkan has no display-mode refresh request of its own: the
+				// compositor keeps the desktop's rate. The DX12 path resizes the display
+				// target instead, which Vulkan does not expose here.
+
+				if (m_device == nullptr || m_swapchain == nullptr)
+					return false;
+
+				// A driver without the extension cannot let an application own the display;
+				// reporting success would be the lie this contract exists to avoid.
+				if (m_acquireFullScreenExclusive == nullptr || m_releaseFullScreenExclusive == nullptr)
+					return false;
+
+				if (enabled)
+				{
+					if (m_desc.exclusiveFullscreen)
+						return true; // already owned; a repeat request must not toggle
+					if (m_acquireFullScreenExclusive(m_device, m_swapchain) != VK_SUCCESS)
+					{
+						NLS_LOG_WARNING("NativeVulkanSwapchain::SetExclusiveFullscreen: acquiring exclusive "
+							"mode was refused; staying in the compositor-presented form.");
+						return false;
+					}
+					m_desc.exclusiveFullscreen = true;
+					return true;
+				}
+
+				if (!m_desc.exclusiveFullscreen)
+					return true; // already released
+				if (m_releaseFullScreenExclusive(m_device, m_swapchain) != VK_SUCCESS)
+				{
+					NLS_LOG_WARNING("NativeVulkanSwapchain::SetExclusiveFullscreen: releasing exclusive "
+						"mode failed; the driver still owns the display.");
+					return false;
+				}
+				m_desc.exclusiveFullscreen = false;
+				return true;
+			#else
+				// Only the Win32 surface carries this extension.
+				(void)enabled;
+				(void)refreshRateHz;
+				return false;
+			#endif
+			}
+
 			bool Resize(uint32_t width, uint32_t height) override
 			{
 #if NLS_HAS_VULKAN
@@ -2569,6 +3366,27 @@ namespace NLS::Render::Backend
 				createInfo.clipped = VK_TRUE;
 				createInfo.oldSwapchain = oldSwapchain;
 
+				// A rebuilt swapchain re-declares the permission: the flag belongs to the swapchain being
+				// created, so a resize would otherwise drop the ability the previous one had. Once the app
+				// owns the display it asks for APPLICATION_CONTROLLED, which says it means to keep it.
+				//
+				// The monitor node comes first because vk.xml declares "VkSurfaceFullScreenExclusiveWin32InfoEXT"
+				// as extending VkSwapchainCreateInfoKHR, and it names HMONITOR -- the display, not the window.
+				VkSurfaceFullScreenExclusiveWin32InfoEXT win32FullScreenExclusiveInfo{};
+				win32FullScreenExclusiveInfo.sType =
+					VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT;
+				win32FullScreenExclusiveInfo.pNext = nullptr;
+				win32FullScreenExclusiveInfo.hmonitor = static_cast<HMONITOR>(m_hmonitor);
+
+				VkSurfaceFullScreenExclusiveInfoEXT fullScreenExclusiveInfo{};
+				fullScreenExclusiveInfo.sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT;
+				fullScreenExclusiveInfo.fullScreenExclusive = m_desc.exclusiveFullscreen
+					? VK_FULL_SCREEN_EXCLUSIVE_APPLICATION_CONTROLLED_EXT
+					: VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT;
+
+				win32FullScreenExclusiveInfo.pNext = &fullScreenExclusiveInfo;
+				createInfo.pNext = &win32FullScreenExclusiveInfo;
+
 				VkSwapchainKHR newSwapchain = VK_NULL_HANDLE;
 				if (vkCreateSwapchainKHR(m_device, &createInfo, nullptr, &newSwapchain) != VK_SUCCESS)
 					return false;
@@ -2592,9 +3410,9 @@ namespace NLS::Render::Backend
 				return false;
 			}
 
-			NLS::Render::RHI::NativeHandle GetNativeSwapchainHandle() override
+			NLS::Render::NativeHandle GetNativeSwapchainHandle() override
 			{
-				return { NLS::Render::RHI::BackendType::Vulkan, reinterpret_cast<void*>(m_swapchain) };
+				return { NLS::Render::BackendType::Vulkan, reinterpret_cast<void*>(m_swapchain) };
 			}
 
 #if NLS_HAS_VULKAN
@@ -2616,7 +3434,13 @@ namespace NLS::Render::Backend
 			VkPhysicalDevice m_physicalDevice = nullptr;
 			VkSwapchainKHR m_swapchain = nullptr;
 			VkSurfaceKHR m_surface = nullptr;
-			NLS::Render::RHI::SwapchainDesc m_desc{};
+			// Monitor for the Win32 full-screen-exclusive struct, received from the device.
+			void* m_hmonitor = nullptr;
+			// vkAcquireFullScreenExclusiveModeEXT / vkReleaseFullScreenExclusiveModeEXT are device
+			// extension entry points, so they are loaded rather than linked.
+			PFN_vkAcquireFullScreenExclusiveModeEXT m_acquireFullScreenExclusive = nullptr;
+			PFN_vkReleaseFullScreenExclusiveModeEXT m_releaseFullScreenExclusive = nullptr;
+			NLS::Render::SwapchainDesc m_desc{};
 			uint32_t m_imageCount = 2;
 			uint32_t m_nextImageIndex = 0;
 			VkFormat m_imageFormat = VK_FORMAT_UNDEFINED;
@@ -2695,10 +3519,10 @@ namespace NLS::Render::Backend
 			}
 		};
 
-		class NativeVulkanBuffer final : public NLS::Render::RHI::RHIBuffer
+		class NativeVulkanBuffer final : public NLS::Render::RHIBuffer
 		{
 		public:
-			NativeVulkanBuffer(VkDevice device, VmaAllocator allocator, const NLS::Render::RHI::RHIBufferDesc& desc, const NLS::Render::RHI::RHIBufferUploadDesc& initialData)
+			NativeVulkanBuffer(VkDevice device, VmaAllocator allocator, const NLS::Render::RHIBufferDesc& desc, const NLS::Render::RHIBufferUploadDesc& initialData)
 				: m_device(device)
 				, m_allocator(allocator)
 				, m_desc(desc)
@@ -2713,21 +3537,21 @@ namespace NLS::Render::Backend
 				bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 				bufferInfo.size = desc.size;
 				bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-				if (NLS::Render::RHI::HasBufferUsage(desc.usage, NLS::Render::RHI::BufferUsageFlags::Vertex))
+				if (NLS::Render::HasBufferUsage(desc.usage, NLS::Render::BufferUsageFlags::Vertex))
 					bufferInfo.usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-				if (NLS::Render::RHI::HasBufferUsage(desc.usage, NLS::Render::RHI::BufferUsageFlags::Index))
+				if (NLS::Render::HasBufferUsage(desc.usage, NLS::Render::BufferUsageFlags::Index))
 					bufferInfo.usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-				if (NLS::Render::RHI::HasBufferUsage(desc.usage, NLS::Render::RHI::BufferUsageFlags::Uniform))
+				if (NLS::Render::HasBufferUsage(desc.usage, NLS::Render::BufferUsageFlags::Uniform))
 					bufferInfo.usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-					if (NLS::Render::RHI::HasBufferUsage(desc.usage, NLS::Render::RHI::BufferUsageFlags::Storage) ||
-                        NLS::Render::RHI::HasBufferUsage(desc.usage, NLS::Render::RHI::BufferUsageFlags::ShaderRead))
+					if (NLS::Render::HasBufferUsage(desc.usage, NLS::Render::BufferUsageFlags::Storage) ||
+                        NLS::Render::HasBufferUsage(desc.usage, NLS::Render::BufferUsageFlags::ShaderRead))
 					bufferInfo.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-				if (NLS::Render::RHI::HasBufferUsage(desc.usage, NLS::Render::RHI::BufferUsageFlags::Indirect))
+				if (NLS::Render::HasBufferUsage(desc.usage, NLS::Render::BufferUsageFlags::Indirect))
 					bufferInfo.usage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 				bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
 				const auto allocationUsage = initialData.HasData()
-					? NLS::Render::RHI::MemoryUsage::CPUToGPU
+					? NLS::Render::MemoryUsage::CPUToGPU
 					: desc.memoryUsage;
 				VmaAllocationCreateInfo allocationInfo{};
 				allocationInfo.usage = ToVmaMemoryUsage(allocationUsage);
@@ -2768,15 +3592,15 @@ namespace NLS::Render::Backend
 			}
 
 			std::string_view GetDebugName() const override { return m_desc.debugName; }
-			const NLS::Render::RHI::RHIBufferDesc& GetDesc() const override { return m_desc; }
-			NLS::Render::RHI::ResourceState GetState() const override { return m_state; }
+			const NLS::Render::RHIBufferDesc& GetDesc() const override { return m_desc; }
+			NLS::Render::ResourceState GetState() const override { return m_state; }
 			uint64_t GetGPUAddress() const override { return 0; } // Vulkan doesn't use GPU addresses like DX12
-			NLS::Render::RHI::NativeHandle GetNativeBufferHandle() override { return { NLS::Render::RHI::BackendType::Vulkan, reinterpret_cast<void*>(m_buffer) }; }
+			NLS::Render::NativeHandle GetNativeBufferHandle() override { return { NLS::Render::BackendType::Vulkan, reinterpret_cast<void*>(m_buffer) }; }
 #if NLS_HAS_VULKAN
                 VkDevice GetDevice() const { return m_device; }
                 bool ReadData(void* destination, size_t size)
                 {
-                    if (m_desc.memoryUsage != NLS::Render::RHI::MemoryUsage::GPUToCPU || !destination || size > m_desc.size) return false;
+                    if (m_desc.memoryUsage != NLS::Render::MemoryUsage::GPUToCPU || !destination || size > m_desc.size) return false;
                     void* mapped = nullptr;
                     if (vmaMapMemory(m_allocator,m_allocation,&mapped) != VK_SUCCESS || !mapped) return false;
                     const auto result = vmaInvalidateAllocation(m_allocator,m_allocation,0,size);
@@ -2785,30 +3609,30 @@ namespace NLS::Render::Backend
                     return result == VK_SUCCESS;
                 }
 #endif
-			NLS::Render::RHI::RHIUpdateResult UpdateData(const NLS::Render::RHI::RHIBufferUploadDesc& uploadDesc) override
+			NLS::Render::RHIUpdateResult UpdateData(const NLS::Render::RHIBufferUploadDesc& uploadDesc) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_allocator == VK_NULL_HANDLE || m_allocation == VK_NULL_HANDLE || !uploadDesc.HasData() ||
 					uploadDesc.destinationOffset + uploadDesc.dataSize > m_desc.size)
-					return { NLS::Render::RHI::RHIUpdateStatusCode::InvalidArgument, "Vulkan buffer update is out of bounds" };
+					return { NLS::Render::RHIUpdateStatusCode::InvalidArgument, "Vulkan buffer update is out of bounds" };
 				void* mappedData = nullptr;
 				if (vmaMapMemory(m_allocator, m_allocation, &mappedData) != VK_SUCCESS || mappedData == nullptr)
-					return { NLS::Render::RHI::RHIUpdateStatusCode::BackendFailure, "Vulkan buffer memory is not host visible" };
+					return { NLS::Render::RHIUpdateStatusCode::BackendFailure, "Vulkan buffer memory is not host visible" };
 				std::memcpy(static_cast<uint8_t*>(mappedData) + uploadDesc.destinationOffset, uploadDesc.data, uploadDesc.dataSize);
 				vmaFlushAllocation(m_allocator, m_allocation, uploadDesc.destinationOffset, uploadDesc.dataSize);
 				vmaUnmapMemory(m_allocator, m_allocation);
-				return { NLS::Render::RHI::RHIUpdateStatusCode::Success, {} };
+				return { NLS::Render::RHIUpdateStatusCode::Success, {} };
 #else
 				(void)uploadDesc;
-				return { NLS::Render::RHI::RHIUpdateStatusCode::Unsupported, "Vulkan is not compiled" };
+				return { NLS::Render::RHIUpdateStatusCode::Unsupported, "Vulkan is not compiled" };
 #endif
 			}
 
 		private:
 			VkDevice m_device = nullptr;
 			VmaAllocator m_allocator = VK_NULL_HANDLE;
-			NLS::Render::RHI::RHIBufferDesc m_desc{};
-			NLS::Render::RHI::ResourceState m_state = NLS::Render::RHI::ResourceState::Unknown;
+			NLS::Render::RHIBufferDesc m_desc{};
+			NLS::Render::ResourceState m_state = NLS::Render::ResourceState::Unknown;
 #if NLS_HAS_VULKAN
 			VkBuffer m_buffer = VK_NULL_HANDLE;
 			VmaAllocation m_allocation = VK_NULL_HANDLE;
@@ -2816,14 +3640,14 @@ namespace NLS::Render::Backend
 		};
 
 #if NLS_HAS_VULKAN
-            class VulkanBufferReadbackToken final : public NLS::Render::RHI::RHICompletionToken
+            class VulkanBufferReadbackToken final : public NLS::Render::RHICompletionToken
             {
             public:
                 std::shared_ptr<void> deviceOwner;
-                std::shared_ptr<NLS::Render::RHI::RHIBuffer> source;
+                std::shared_ptr<NLS::Render::RHIBuffer> source;
                 std::shared_ptr<NativeVulkanBuffer> staging;
-                std::shared_ptr<NLS::Render::RHI::RHICommandPool> pool;
-                std::shared_ptr<NLS::Render::RHI::RHICommandBuffer> commands;
+                std::shared_ptr<NLS::Render::RHICommandPool> pool;
+                std::shared_ptr<NLS::Render::RHICommandBuffer> commands;
                 std::shared_ptr<NativeVulkanFence> fence;
                 void* destination = nullptr;
                 size_t size = 0;
@@ -2836,15 +3660,15 @@ namespace NLS::Render::Backend
                         struct Lifetime { std::shared_ptr<void> device; std::vector<std::shared_ptr<void>> resources; };
                         auto lifetime = std::make_shared<Lifetime>();
                         lifetime->device = deviceOwner; lifetime->resources = {source,staging,pool,commands,fence};
-                        NLS::Render::Context::RhiCommandListExecutor::Get().DeferRelease({std::move(lifetime)});
+                        NLS::Render::RhiCommandListExecutor::Get().DeferRelease({std::move(lifetime)});
                     }
                 }
                 std::string_view GetDebugName() const override { return "VulkanBufferReadback"; }
-                NLS::Render::RHI::RHICompletionStatus Poll() override
+                NLS::Render::RHICompletionStatus Poll() override
                 {
                     std::lock_guard lock(m_mutex); return Complete(vkGetFenceStatus(staging->GetDevice(),fence->GetFence()));
                 }
-                NLS::Render::RHI::RHICompletionStatus Wait(uint64_t timeout) override
+                NLS::Render::RHICompletionStatus Wait(uint64_t timeout) override
                 {
                     std::lock_guard lock(m_mutex);
                     if (m_status.IsComplete()) return m_status;
@@ -2852,9 +3676,9 @@ namespace NLS::Render::Backend
                     return Complete(vkWaitForFences(staging->GetDevice(),1,&nativeFence,VK_TRUE,timeout ? timeout : UINT64_MAX));
                 }
             private:
-                NLS::Render::RHI::RHICompletionStatus Complete(VkResult result)
+                NLS::Render::RHICompletionStatus Complete(VkResult result)
                 {
-                    using namespace NLS::Render::RHI;
+                    using namespace NLS::Render;
                     if (m_status.IsComplete() || result == VK_NOT_READY || result == VK_TIMEOUT) return m_status;
                     if (result == VK_ERROR_DEVICE_LOST) m_status = {RHICompletionStatusCode::DeviceLost,"Vulkan device lost during buffer readback"};
                     else if (result != VK_SUCCESS || !staging->ReadData(destination,size))
@@ -2863,13 +3687,13 @@ namespace NLS::Render::Backend
                     return m_status;
                 }
                 std::mutex m_mutex;
-                NLS::Render::RHI::RHICompletionStatus m_status;
+                NLS::Render::RHICompletionStatus m_status;
             };
 #endif
-			class NativeVulkanTexture final : public NLS::Render::RHI::RHITexture
+			class NativeVulkanTexture final : public NLS::Render::RHITexture
 		{
 		public:
-			NativeVulkanTexture(VkDevice device, VmaAllocator allocator, const NLS::Render::RHI::RHITextureDesc& desc, const NLS::Render::RHI::RHITextureUploadDesc&)
+			NativeVulkanTexture(VkDevice device, VmaAllocator allocator, const NLS::Render::RHITextureDesc& desc, const NLS::Render::RHITextureUploadDesc&)
 				: m_device(device)
 				, m_allocator(allocator)
 				, m_desc(desc)
@@ -2879,7 +3703,7 @@ namespace NLS::Render::Backend
 					return;
 
 				VkImageType imageType = VK_IMAGE_TYPE_2D;
-				if (desc.dimension == NLS::Render::RHI::TextureDimension::TextureCube)
+				if (desc.dimension == NLS::Render::TextureDimension::TextureCube)
 					imageType = VK_IMAGE_TYPE_2D;
 
 				VkImageCreateInfo imageInfo{};
@@ -2888,7 +3712,7 @@ namespace NLS::Render::Backend
 				imageInfo.extent.width = desc.extent.width;
 				imageInfo.extent.height = desc.extent.height;
 				imageInfo.extent.depth = 1;
-				imageInfo.arrayLayers = (desc.dimension == NLS::Render::RHI::TextureDimension::TextureCube) ? 6 : std::max(1u, desc.arrayLayers);
+				imageInfo.arrayLayers = (desc.dimension == NLS::Render::TextureDimension::TextureCube) ? 6 : std::max(1u, desc.arrayLayers);
 				imageInfo.mipLevels = std::max(1u, desc.mipLevels);
 				imageInfo.format = ToVkFormat(desc.format, desc.colorSpace);
 				imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -2897,7 +3721,7 @@ namespace NLS::Render::Backend
 				imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
 				imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-				if (desc.dimension == NLS::Render::RHI::TextureDimension::TextureCube)
+				if (desc.dimension == NLS::Render::TextureDimension::TextureCube)
 					imageInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
 
 				VmaAllocationCreateInfo allocationInfo{};
@@ -2925,17 +3749,17 @@ namespace NLS::Render::Backend
 			}
 
 			std::string_view GetDebugName() const override { return m_desc.debugName; }
-			const NLS::Render::RHI::RHITextureDesc& GetDesc() const override { return m_desc; }
-			NLS::Render::RHI::ResourceState GetState() const override
+			const NLS::Render::RHITextureDesc& GetDesc() const override { return m_desc; }
+			NLS::Render::ResourceState GetState() const override
 			{
 				return m_state.load(std::memory_order_acquire);
 			}
-			NLS::Render::RHI::NativeHandle GetNativeImageHandle() override { return { NLS::Render::RHI::BackendType::Vulkan, reinterpret_cast<void*>(m_image) }; }
+			NLS::Render::NativeHandle GetNativeImageHandle() override { return { NLS::Render::BackendType::Vulkan, reinterpret_cast<void*>(m_image) }; }
 
 #if NLS_HAS_VULKAN
 			VkImage GetImage() const { return m_image; }
 			VkFormat GetFormat() const { return ToVkFormat(m_desc.format, m_desc.colorSpace); }
-			void SetState(const NLS::Render::RHI::ResourceState state)
+			void SetState(const NLS::Render::ResourceState state)
 			{
 				m_state.store(state, std::memory_order_release);
 			}
@@ -2943,47 +3767,47 @@ namespace NLS::Render::Backend
 
 #if NLS_HAS_VULKAN
 			static VkFormat ToVkFormat(
-				NLS::Render::RHI::TextureFormat format,
-				NLS::Render::RHI::TextureColorSpace colorSpace = NLS::Render::RHI::TextureColorSpace::Linear)
+				NLS::Render::TextureFormat format,
+				NLS::Render::TextureColorSpace colorSpace = NLS::Render::TextureColorSpace::Linear)
 			{
-				const bool srgb = colorSpace == NLS::Render::RHI::TextureColorSpace::SRGB;
+				const bool srgb = colorSpace == NLS::Render::TextureColorSpace::SRGB;
 				switch (format)
 				{
-				case NLS::Render::RHI::TextureFormat::RGBA8:
-				case NLS::Render::RHI::TextureFormat::RGB8: return srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-				case NLS::Render::RHI::TextureFormat::R8: return VK_FORMAT_R8_UNORM;
-				case NLS::Render::RHI::TextureFormat::RG8: return VK_FORMAT_R8G8_UNORM;
-				case NLS::Render::RHI::TextureFormat::R16F: return VK_FORMAT_R16_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::RG16F: return VK_FORMAT_R16G16_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::RGBA16F: return VK_FORMAT_R16G16B16A16_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::R32F: return VK_FORMAT_R32_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::RG32F: return VK_FORMAT_R32G32_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::RGBA32F: return VK_FORMAT_R32G32B32A32_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::BC1: return srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
-				case NLS::Render::RHI::TextureFormat::BC3: return srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
-				case NLS::Render::RHI::TextureFormat::BC5: return VK_FORMAT_BC5_UNORM_BLOCK;
-				case NLS::Render::RHI::TextureFormat::BC7: return srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
-				case NLS::Render::RHI::TextureFormat::BC6H: return VK_FORMAT_BC6H_UFLOAT_BLOCK;
-				case NLS::Render::RHI::TextureFormat::Depth32F: return VK_FORMAT_D32_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::Depth24Stencil8: return VK_FORMAT_D32_SFLOAT_S8_UINT;
+				case NLS::Render::TextureFormat::RGBA8:
+				case NLS::Render::TextureFormat::RGB8: return srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+				case NLS::Render::TextureFormat::R8: return VK_FORMAT_R8_UNORM;
+				case NLS::Render::TextureFormat::RG8: return VK_FORMAT_R8G8_UNORM;
+				case NLS::Render::TextureFormat::R16F: return VK_FORMAT_R16_SFLOAT;
+				case NLS::Render::TextureFormat::RG16F: return VK_FORMAT_R16G16_SFLOAT;
+				case NLS::Render::TextureFormat::RGBA16F: return VK_FORMAT_R16G16B16A16_SFLOAT;
+				case NLS::Render::TextureFormat::R32F: return VK_FORMAT_R32_SFLOAT;
+				case NLS::Render::TextureFormat::RG32F: return VK_FORMAT_R32G32_SFLOAT;
+				case NLS::Render::TextureFormat::RGBA32F: return VK_FORMAT_R32G32B32A32_SFLOAT;
+				case NLS::Render::TextureFormat::BC1: return srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC3: return srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC5: return VK_FORMAT_BC5_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC7: return srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC6H: return VK_FORMAT_BC6H_UFLOAT_BLOCK;
+				case NLS::Render::TextureFormat::Depth32F: return VK_FORMAT_D32_SFLOAT;
+				case NLS::Render::TextureFormat::Depth24Stencil8: return VK_FORMAT_D32_SFLOAT_S8_UINT;
 				default: return VK_FORMAT_R8G8B8A8_UNORM;
 				}
 			}
 
-			static VkImageUsageFlags ToVkImageUsage(NLS::Render::RHI::TextureUsageFlags usage)
+			static VkImageUsageFlags ToVkImageUsage(NLS::Render::TextureUsageFlags usage)
 			{
 				VkImageUsageFlags flags = 0;
-				if (static_cast<uint32_t>(usage) & static_cast<uint32_t>(NLS::Render::RHI::TextureUsageFlags::Sampled))
+				if (static_cast<uint32_t>(usage) & static_cast<uint32_t>(NLS::Render::TextureUsageFlags::Sampled))
 					flags |= VK_IMAGE_USAGE_SAMPLED_BIT;
-				if (static_cast<uint32_t>(usage) & static_cast<uint32_t>(NLS::Render::RHI::TextureUsageFlags::ColorAttachment))
+				if (static_cast<uint32_t>(usage) & static_cast<uint32_t>(NLS::Render::TextureUsageFlags::ColorAttachment))
 					flags |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-				if (static_cast<uint32_t>(usage) & static_cast<uint32_t>(NLS::Render::RHI::TextureUsageFlags::DepthStencilAttachment))
+				if (static_cast<uint32_t>(usage) & static_cast<uint32_t>(NLS::Render::TextureUsageFlags::DepthStencilAttachment))
 					flags |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-				if (static_cast<uint32_t>(usage) & static_cast<uint32_t>(NLS::Render::RHI::TextureUsageFlags::Storage))
+				if (static_cast<uint32_t>(usage) & static_cast<uint32_t>(NLS::Render::TextureUsageFlags::Storage))
 					flags |= VK_IMAGE_USAGE_STORAGE_BIT;
-				if (static_cast<uint32_t>(usage) & static_cast<uint32_t>(NLS::Render::RHI::TextureUsageFlags::CopySrc))
+				if (static_cast<uint32_t>(usage) & static_cast<uint32_t>(NLS::Render::TextureUsageFlags::CopySrc))
 					flags |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-				if (static_cast<uint32_t>(usage) & static_cast<uint32_t>(NLS::Render::RHI::TextureUsageFlags::CopyDst))
+				if (static_cast<uint32_t>(usage) & static_cast<uint32_t>(NLS::Render::TextureUsageFlags::CopyDst))
 					flags |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 				return flags;
 			}
@@ -2992,9 +3816,9 @@ namespace NLS::Render::Backend
 		private:
 			VkDevice m_device = nullptr;
 			VmaAllocator m_allocator = VK_NULL_HANDLE;
-			NLS::Render::RHI::RHITextureDesc m_desc{};
-			std::atomic<NLS::Render::RHI::ResourceState> m_state {
-				NLS::Render::RHI::ResourceState::Unknown
+			NLS::Render::RHITextureDesc m_desc{};
+			std::atomic<NLS::Render::ResourceState> m_state {
+				NLS::Render::ResourceState::Unknown
 			};
 #if NLS_HAS_VULKAN
 			VkImage m_image = VK_NULL_HANDLE;
@@ -3004,18 +3828,18 @@ namespace NLS::Render::Backend
 
 #if NLS_HAS_VULKAN
 		void SetVulkanTextureLogicalState(
-			const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
-			const NLS::Render::RHI::ResourceState state)
+			const std::shared_ptr<NLS::Render::RHITexture>& texture,
+			const NLS::Render::ResourceState state)
 		{
 			if (auto* nativeTexture = dynamic_cast<NativeVulkanTexture*>(texture.get()))
 				nativeTexture->SetState(state);
 		}
 #endif
 
-		class NativeVulkanTextureView final : public NLS::Render::RHI::RHITextureView
+		class NativeVulkanTextureView final : public NLS::Render::RHITextureView
 		{
 		public:
-			NativeVulkanTextureView(VkDevice device, const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture, const NLS::Render::RHI::RHITextureViewDesc& desc)
+			NativeVulkanTextureView(VkDevice device, const std::shared_ptr<NLS::Render::RHITexture>& texture, const NLS::Render::RHITextureViewDesc& desc)
 				: m_device(device)
 				, m_texture(texture)
 				, m_desc(desc)
@@ -3026,7 +3850,7 @@ namespace NLS::Render::Backend
 
 				// Get the native image handle from the texture
 				auto imgHandle = texture->GetNativeImageHandle();
-				VkImage image = (imgHandle.backend == NLS::Render::RHI::BackendType::Vulkan) ? static_cast<VkImage>(imgHandle.handle) : VK_NULL_HANDLE;
+				VkImage image = (imgHandle.backend == NLS::Render::BackendType::Vulkan) ? static_cast<VkImage>(imgHandle.handle) : VK_NULL_HANDLE;
 				if (image == VK_NULL_HANDLE)
 					return;
 
@@ -3035,21 +3859,21 @@ namespace NLS::Render::Backend
 				viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 				viewInfo.image = image;
 				const auto textureDimension = texture->GetDesc().dimension;
-				const bool isCube = desc.viewType == NLS::Render::RHI::TextureViewType::Cube ||
-					(textureDimension == NLS::Render::RHI::TextureDimension::TextureCube &&
-						desc.viewType == NLS::Render::RHI::TextureViewType::Auto);
+				const bool isCube = desc.viewType == NLS::Render::TextureViewType::Cube ||
+					(textureDimension == NLS::Render::TextureDimension::TextureCube &&
+						desc.viewType == NLS::Render::TextureViewType::Auto);
 				viewInfo.viewType = isCube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D;
 				const auto& textureDesc = texture->GetDesc();
 				const auto textureFormat = textureDesc.format;
 				const bool usesDefaultViewFormat =
-					desc.format == NLS::Render::RHI::TextureFormat::RGBA8 &&
-					desc.colorSpace == NLS::Render::RHI::TextureColorSpace::Linear;
+					desc.format == NLS::Render::TextureFormat::RGBA8 &&
+					desc.colorSpace == NLS::Render::TextureColorSpace::Linear;
 				const auto effectiveFormat = usesDefaultViewFormat ? textureFormat : desc.format;
 				const auto effectiveColorSpace = usesDefaultViewFormat ? textureDesc.colorSpace : desc.colorSpace;
 				viewInfo.format = ToVkFormat(effectiveFormat, effectiveColorSpace);
 				viewInfo.subresourceRange.aspectMask =
-                        textureFormat==NLS::Render::RHI::TextureFormat::Depth24Stencil8?VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT:
-                        textureFormat==NLS::Render::RHI::TextureFormat::Depth32F?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT;
+                        textureFormat==NLS::Render::TextureFormat::Depth24Stencil8?VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT:
+                        textureFormat==NLS::Render::TextureFormat::Depth32F?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT;
 				viewInfo.subresourceRange.baseMipLevel = desc.subresourceRange.baseMipLevel;
 				viewInfo.subresourceRange.levelCount = desc.subresourceRange.mipLevelCount != 0u
 					? desc.subresourceRange.mipLevelCount
@@ -3067,8 +3891,8 @@ namespace NLS::Render::Backend
 				// A sampled depth/stencil image must select one aspect. Keep the
 				// combined view for attachment use and expose a depth-only view to
 				// descriptor updates.
-				if (textureFormat == NLS::Render::RHI::TextureFormat::Depth24Stencil8 ||
-					textureFormat == NLS::Render::RHI::TextureFormat::Depth32F)
+				if (textureFormat == NLS::Render::TextureFormat::Depth24Stencil8 ||
+					textureFormat == NLS::Render::TextureFormat::Depth32F)
 				{
 					VkImageViewCreateInfo shaderViewInfo = viewInfo;
 					shaderViewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -3094,39 +3918,39 @@ namespace NLS::Render::Backend
 
 #if NLS_HAS_VULKAN
 			static VkFormat ToVkFormat(
-				NLS::Render::RHI::TextureFormat format,
-				NLS::Render::RHI::TextureColorSpace colorSpace = NLS::Render::RHI::TextureColorSpace::Linear)
+				NLS::Render::TextureFormat format,
+				NLS::Render::TextureColorSpace colorSpace = NLS::Render::TextureColorSpace::Linear)
 			{
-				const bool srgb = colorSpace == NLS::Render::RHI::TextureColorSpace::SRGB;
+				const bool srgb = colorSpace == NLS::Render::TextureColorSpace::SRGB;
 				switch (format)
 				{
-				case NLS::Render::RHI::TextureFormat::RGBA8:
-				case NLS::Render::RHI::TextureFormat::RGB8: return srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-				case NLS::Render::RHI::TextureFormat::R8: return VK_FORMAT_R8_UNORM;
-				case NLS::Render::RHI::TextureFormat::RG8: return VK_FORMAT_R8G8_UNORM;
-				case NLS::Render::RHI::TextureFormat::R16F: return VK_FORMAT_R16_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::RG16F: return VK_FORMAT_R16G16_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::RGBA16F: return VK_FORMAT_R16G16B16A16_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::R32F: return VK_FORMAT_R32_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::RG32F: return VK_FORMAT_R32G32_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::RGBA32F: return VK_FORMAT_R32G32B32A32_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::BC1: return srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
-				case NLS::Render::RHI::TextureFormat::BC3: return srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
-				case NLS::Render::RHI::TextureFormat::BC5: return VK_FORMAT_BC5_UNORM_BLOCK;
-				case NLS::Render::RHI::TextureFormat::BC7: return srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
-				case NLS::Render::RHI::TextureFormat::BC6H: return VK_FORMAT_BC6H_UFLOAT_BLOCK;
-				case NLS::Render::RHI::TextureFormat::Depth32F: return VK_FORMAT_D32_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::Depth24Stencil8: return VK_FORMAT_D32_SFLOAT_S8_UINT;
+				case NLS::Render::TextureFormat::RGBA8:
+				case NLS::Render::TextureFormat::RGB8: return srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+				case NLS::Render::TextureFormat::R8: return VK_FORMAT_R8_UNORM;
+				case NLS::Render::TextureFormat::RG8: return VK_FORMAT_R8G8_UNORM;
+				case NLS::Render::TextureFormat::R16F: return VK_FORMAT_R16_SFLOAT;
+				case NLS::Render::TextureFormat::RG16F: return VK_FORMAT_R16G16_SFLOAT;
+				case NLS::Render::TextureFormat::RGBA16F: return VK_FORMAT_R16G16B16A16_SFLOAT;
+				case NLS::Render::TextureFormat::R32F: return VK_FORMAT_R32_SFLOAT;
+				case NLS::Render::TextureFormat::RG32F: return VK_FORMAT_R32G32_SFLOAT;
+				case NLS::Render::TextureFormat::RGBA32F: return VK_FORMAT_R32G32B32A32_SFLOAT;
+				case NLS::Render::TextureFormat::BC1: return srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC3: return srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC5: return VK_FORMAT_BC5_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC7: return srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC6H: return VK_FORMAT_BC6H_UFLOAT_BLOCK;
+				case NLS::Render::TextureFormat::Depth32F: return VK_FORMAT_D32_SFLOAT;
+				case NLS::Render::TextureFormat::Depth24Stencil8: return VK_FORMAT_D32_SFLOAT_S8_UINT;
 				default: return VK_FORMAT_R8G8B8A8_UNORM;
 				}
 			}
 #endif
 
 			std::string_view GetDebugName() const override { return m_desc.debugName; }
-			const NLS::Render::RHI::RHITextureViewDesc& GetDesc() const override { return m_desc; }
-			const std::shared_ptr<NLS::Render::RHI::RHITexture>& GetTexture() const override { return m_texture; }
-			NLS::Render::RHI::NativeHandle GetNativeRenderTargetView() override { return { NLS::Render::RHI::BackendType::Vulkan, reinterpret_cast<void*>(m_imageView) }; }
-			NLS::Render::RHI::NativeHandle GetNativeShaderResourceView() override { return { NLS::Render::RHI::BackendType::Vulkan, reinterpret_cast<void*>(m_shaderResourceView) }; }
+			const NLS::Render::RHITextureViewDesc& GetDesc() const override { return m_desc; }
+			const std::shared_ptr<NLS::Render::RHITexture>& GetTexture() const override { return m_texture; }
+			NLS::Render::NativeHandle GetNativeRenderTargetView() override { return { NLS::Render::BackendType::Vulkan, reinterpret_cast<void*>(m_imageView) }; }
+			NLS::Render::NativeHandle GetNativeShaderResourceView() override { return { NLS::Render::BackendType::Vulkan, reinterpret_cast<void*>(m_shaderResourceView) }; }
 
 #if NLS_HAS_VULKAN
 			VkImageView GetImageView() const { return m_imageView; }
@@ -3134,18 +3958,18 @@ namespace NLS::Render::Backend
 
 		private:
 			VkDevice m_device = nullptr;
-			std::shared_ptr<NLS::Render::RHI::RHITexture> m_texture;
-			NLS::Render::RHI::RHITextureViewDesc m_desc{};
+			std::shared_ptr<NLS::Render::RHITexture> m_texture;
+			NLS::Render::RHITextureViewDesc m_desc{};
 #if NLS_HAS_VULKAN
 			VkImageView m_imageView = VK_NULL_HANDLE;
 			VkImageView m_shaderResourceView = VK_NULL_HANDLE;
 #endif
 		};
 
-		class NativeVulkanSampler final : public NLS::Render::RHI::RHISampler
+		class NativeVulkanSampler final : public NLS::Render::RHISampler
 		{
 		public:
-			NativeVulkanSampler(VkDevice device, const NLS::Render::RHI::SamplerDesc& desc, const std::string& debugName)
+			NativeVulkanSampler(VkDevice device, const NLS::Render::SamplerDesc& desc, const std::string& debugName)
 				: m_device(device)
 				, m_desc(desc)
 				, m_debugName(debugName)
@@ -3158,7 +3982,7 @@ namespace NLS::Render::Backend
 				samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
 				samplerInfo.magFilter = ToVkFilter(desc.magFilter);
 				samplerInfo.minFilter = ToVkFilter(desc.minFilter);
-				samplerInfo.mipmapMode = desc.mipFilter == NLS::Render::RHI::TextureMipFilter::Nearest
+				samplerInfo.mipmapMode = desc.mipFilter == NLS::Render::TextureMipFilter::Nearest
 					? VK_SAMPLER_MIPMAP_MODE_NEAREST
 					: VK_SAMPLER_MIPMAP_MODE_LINEAR;
 				samplerInfo.addressModeU = ToVkSamplerAddressMode(desc.wrapU);
@@ -3186,15 +4010,15 @@ namespace NLS::Render::Backend
 			}
 
 			std::string_view GetDebugName() const override { return m_debugName; }
-			const NLS::Render::RHI::SamplerDesc& GetDesc() const override { return m_desc; }
-			NLS::Render::RHI::NativeHandle GetNativeSamplerHandle() override { return { NLS::Render::RHI::BackendType::Vulkan, reinterpret_cast<void*>(m_sampler) }; }
+			const NLS::Render::SamplerDesc& GetDesc() const override { return m_desc; }
+			NLS::Render::NativeHandle GetNativeSamplerHandle() override { return { NLS::Render::BackendType::Vulkan, reinterpret_cast<void*>(m_sampler) }; }
 
 #if NLS_HAS_VULKAN
 			VkSampler GetSampler() const { return m_sampler; }
 #endif
 
 		private:
-			NLS::Render::RHI::SamplerDesc m_desc{};
+			NLS::Render::SamplerDesc m_desc{};
 			std::string m_debugName;
 			VkDevice m_device = nullptr;
 #if NLS_HAS_VULKAN
@@ -3202,19 +4026,19 @@ namespace NLS::Render::Backend
 #endif
 
 #if NLS_HAS_VULKAN
-			static VkFilter ToVkFilter(NLS::Render::RHI::TextureFilter filter)
+			static VkFilter ToVkFilter(NLS::Render::TextureFilter filter)
 			{
-				return filter == NLS::Render::RHI::TextureFilter::Nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+				return filter == NLS::Render::TextureFilter::Nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
 			}
 
-			static VkSamplerAddressMode ToVkSamplerAddressMode(NLS::Render::RHI::TextureWrap wrap)
+			static VkSamplerAddressMode ToVkSamplerAddressMode(NLS::Render::TextureWrap wrap)
 			{
 				switch (wrap)
 				{
-				case NLS::Render::RHI::TextureWrap::ClampToEdge: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-				case NLS::Render::RHI::TextureWrap::MirrorRepeat: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
-				case NLS::Render::RHI::TextureWrap::ClampToBorder: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-				case NLS::Render::RHI::TextureWrap::Repeat:
+				case NLS::Render::TextureWrap::ClampToEdge: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+				case NLS::Render::TextureWrap::MirrorRepeat: return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+				case NLS::Render::TextureWrap::ClampToBorder: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+				case NLS::Render::TextureWrap::Repeat:
 				default:
 					return VK_SAMPLER_ADDRESS_MODE_REPEAT;
 				}
@@ -3222,10 +4046,10 @@ namespace NLS::Render::Backend
 #endif
 		};
 
-		class NativeVulkanBindingLayout final : public NLS::Render::RHI::RHIBindingLayout
+		class NativeVulkanBindingLayout final : public NLS::Render::RHIBindingLayout
 		{
 		public:
-			explicit NativeVulkanBindingLayout(VkDevice device, NLS::Render::RHI::RHIBindingLayoutDesc desc)
+			explicit NativeVulkanBindingLayout(VkDevice device, NLS::Render::RHIBindingLayoutDesc desc)
 				: m_device(device)
 				, m_desc(std::move(desc))
 			{
@@ -3253,20 +4077,20 @@ namespace NLS::Render::Backend
 
 					switch (entry.type)
 					{
-					case NLS::Render::RHI::BindingType::UniformBuffer:
+					case NLS::Render::BindingType::UniformBuffer:
 						binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 						break;
-					case NLS::Render::RHI::BindingType::StructuredBuffer:
-					case NLS::Render::RHI::BindingType::StorageBuffer:
+					case NLS::Render::BindingType::StructuredBuffer:
+					case NLS::Render::BindingType::StorageBuffer:
 						binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 						break;
-					case NLS::Render::RHI::BindingType::Texture:
+					case NLS::Render::BindingType::Texture:
 						binding.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 						break;
-					case NLS::Render::RHI::BindingType::RWTexture:
+					case NLS::Render::BindingType::RWTexture:
 						binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 						break;
-					case NLS::Render::RHI::BindingType::Sampler:
+					case NLS::Render::BindingType::Sampler:
 						binding.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
 						break;
 					default:
@@ -3340,7 +4164,7 @@ namespace NLS::Render::Backend
 			}
 
 			std::string_view GetDebugName() const override { return m_desc.debugName; }
-			const NLS::Render::RHI::RHIBindingLayoutDesc& GetDesc() const override { return m_desc; }
+			const NLS::Render::RHIBindingLayoutDesc& GetDesc() const override { return m_desc; }
 
 #if NLS_HAS_VULKAN
 			VkDescriptorSetLayout GetDescriptorSetLayout() const { return m_descriptorSetLayout; }
@@ -3353,21 +4177,21 @@ namespace NLS::Render::Backend
 
 		private:
 			VkDevice m_device = nullptr;
-			NLS::Render::RHI::RHIBindingLayoutDesc m_desc;
+			NLS::Render::RHIBindingLayoutDesc m_desc;
 #if NLS_HAS_VULKAN
 			VkDescriptorSetLayout m_descriptorSetLayout = VK_NULL_HANDLE;
 			VulkanDescriptorLayoutSignature m_signature;
 #endif
 
 #if NLS_HAS_VULKAN
-			static VkShaderStageFlags ToVkShaderStageFlags(NLS::Render::RHI::ShaderStageMask stageMask)
+			static VkShaderStageFlags ToVkShaderStageFlags(NLS::Render::ShaderStageMask stageMask)
 			{
 				VkShaderStageFlags flags = 0;
-				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::RHI::ShaderStageMask::Vertex))
+				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::ShaderStageMask::Vertex))
 					flags |= VK_SHADER_STAGE_VERTEX_BIT;
-				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::RHI::ShaderStageMask::Fragment))
+				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::ShaderStageMask::Fragment))
 					flags |= VK_SHADER_STAGE_FRAGMENT_BIT;
-				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::RHI::ShaderStageMask::Compute))
+				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::ShaderStageMask::Compute))
 					flags |= VK_SHADER_STAGE_COMPUTE_BIT;
 				if (flags == 0)
 					flags = VK_SHADER_STAGE_ALL_GRAPHICS;
@@ -3376,10 +4200,10 @@ namespace NLS::Render::Backend
 #endif
 		};
 
-		class NativeVulkanBindingSet final : public NLS::Render::RHI::RHIBindingSet
+		class NativeVulkanBindingSet final : public NLS::Render::RHIBindingSet
 		{
 		public:
-			explicit NativeVulkanBindingSet(VkDevice device, NLS::Render::RHI::RHIBindingSetDesc desc)
+			explicit NativeVulkanBindingSet(VkDevice device, NLS::Render::RHIBindingSetDesc desc)
 				: m_device(device)
 				, m_desc(std::move(desc))
 			{
@@ -3407,20 +4231,20 @@ namespace NLS::Render::Backend
 					VkDescriptorType type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; // Default
 					switch (entry.type)
 					{
-					case NLS::Render::RHI::BindingType::UniformBuffer:
+					case NLS::Render::BindingType::UniformBuffer:
 						type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 						break;
-					case NLS::Render::RHI::BindingType::StructuredBuffer:
-					case NLS::Render::RHI::BindingType::StorageBuffer:
+					case NLS::Render::BindingType::StructuredBuffer:
+					case NLS::Render::BindingType::StorageBuffer:
 						type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 						break;
-					case NLS::Render::RHI::BindingType::Texture:
+					case NLS::Render::BindingType::Texture:
 						type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 						break;
-					case NLS::Render::RHI::BindingType::Sampler:
+					case NLS::Render::BindingType::Sampler:
 						type = VK_DESCRIPTOR_TYPE_SAMPLER;
 						break;
-					case NLS::Render::RHI::BindingType::RWTexture:
+					case NLS::Render::BindingType::RWTexture:
 						type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 						break;
 					}
@@ -3500,7 +4324,7 @@ namespace NLS::Render::Backend
 
 				const auto& layoutEntries = m_desc.layout != nullptr
 					? m_desc.layout->GetDesc().entries
-					: std::vector<NLS::Render::RHI::RHIBindingLayoutEntry>{};
+					: std::vector<NLS::Render::RHIBindingLayoutEntry>{};
 				std::vector<VkWriteDescriptorSet> writes;
 				writes.reserve(m_desc.entries.size() + layoutEntries.size());
 				std::vector<VkDescriptorBufferInfo> bufferInfos;
@@ -3553,17 +4377,17 @@ namespace NLS::Render::Backend
 
 						switch (entry.type)
 						{
-						case NLS::Render::RHI::BindingType::UniformBuffer:
-						case NLS::Render::RHI::BindingType::StructuredBuffer:
-						case NLS::Render::RHI::BindingType::StorageBuffer:
+						case NLS::Render::BindingType::UniformBuffer:
+						case NLS::Render::BindingType::StructuredBuffer:
+						case NLS::Render::BindingType::StorageBuffer:
 						if (entry.buffer != nullptr)
 						{
-							write.descriptorType = entry.type == NLS::Render::RHI::BindingType::UniformBuffer
+							write.descriptorType = entry.type == NLS::Render::BindingType::UniformBuffer
 								? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
 								: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 							VkDescriptorBufferInfo bufferInfo{};
 							auto bufHandle = entry.buffer->GetNativeBufferHandle();
-							bufferInfo.buffer = (bufHandle.backend == NLS::Render::RHI::BackendType::Vulkan) ? static_cast<VkBuffer>(bufHandle.handle) : VK_NULL_HANDLE;
+							bufferInfo.buffer = (bufHandle.backend == NLS::Render::BackendType::Vulkan) ? static_cast<VkBuffer>(bufHandle.handle) : VK_NULL_HANDLE;
 							bufferInfo.offset = entry.bufferOffset;
 							bufferInfo.range = entry.bufferRange > 0 ? entry.bufferRange : VK_WHOLE_SIZE;
 							bufferInfos.push_back(bufferInfo);
@@ -3572,16 +4396,16 @@ namespace NLS::Render::Backend
 							writtenBindings.push_back(vulkanBinding);
 						}
 						break;
-					case NLS::Render::RHI::BindingType::Texture:
+					case NLS::Render::BindingType::Texture:
 						{
 							write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 							VkDescriptorImageInfo imageInfo{};
 							if (entry.textureView != nullptr)
 							{
 								auto srvHandle = entry.textureView->GetNativeShaderResourceView();
-								if (srvHandle.backend == NLS::Render::RHI::BackendType::Vulkan)
+								if (srvHandle.backend == NLS::Render::BackendType::Vulkan)
 									imageInfo.imageView = static_cast<VkImageView>(srvHandle.handle);
-								imageInfo.imageLayout = entry.textureState == (NLS::Render::RHI::ResourceState::DepthRead | NLS::Render::RHI::ResourceState::ShaderRead)
+								imageInfo.imageLayout = entry.textureState == (NLS::Render::ResourceState::DepthRead | NLS::Render::ResourceState::ShaderRead)
 									? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 							}
 							if (imageInfo.imageView == VK_NULL_HANDLE)
@@ -3598,14 +4422,14 @@ namespace NLS::Render::Backend
 							}
 						}
 						break;
-					case NLS::Render::RHI::BindingType::Sampler:
+					case NLS::Render::BindingType::Sampler:
 						{
 							write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
 							VkDescriptorImageInfo imageInfo{};
 							if (entry.sampler != nullptr)
 							{
 								auto samplerHandle = entry.sampler->GetNativeSamplerHandle();
-								if (samplerHandle.backend == NLS::Render::RHI::BackendType::Vulkan)
+								if (samplerHandle.backend == NLS::Render::BackendType::Vulkan)
 									imageInfo.sampler = static_cast<VkSampler>(samplerHandle.handle);
 							}
 							if (imageInfo.sampler == VK_NULL_HANDLE)
@@ -3619,14 +4443,14 @@ namespace NLS::Render::Backend
 							}
 						}
 						break;
-					case NLS::Render::RHI::BindingType::RWTexture:
+					case NLS::Render::BindingType::RWTexture:
 						{
 							write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 							VkDescriptorImageInfo imageInfo{};
 							if (entry.textureView != nullptr)
 							{
 								auto srvHandle = entry.textureView->GetNativeShaderResourceView();
-								if (srvHandle.backend == NLS::Render::RHI::BackendType::Vulkan)
+								if (srvHandle.backend == NLS::Render::BackendType::Vulkan)
 									imageInfo.imageView = static_cast<VkImageView>(srvHandle.handle);
 							}
 							if (imageInfo.imageView == VK_NULL_HANDLE)
@@ -3663,16 +4487,16 @@ namespace NLS::Render::Backend
 					VkDescriptorImageInfo imageInfo{};
 					switch (layoutEntry.type)
 					{
-					case NLS::Render::RHI::BindingType::Texture:
+					case NLS::Render::BindingType::Texture:
 						descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 						imageInfo.imageView = fallbackViewForBinding(vulkanBinding);
 						imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 						break;
-					case NLS::Render::RHI::BindingType::Sampler:
+					case NLS::Render::BindingType::Sampler:
 						descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
 						imageInfo.sampler = fallbackResources.sampler;
 						break;
-					case NLS::Render::RHI::BindingType::RWTexture:
+					case NLS::Render::BindingType::RWTexture:
 						descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 						imageInfo.imageView = fallbackViewForBinding(vulkanBinding);
 						imageInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -3704,7 +4528,7 @@ namespace NLS::Render::Backend
 			}
 
 			std::string_view GetDebugName() const override { return m_desc.debugName; }
-			const NLS::Render::RHI::RHIBindingSetDesc& GetDesc() const override { return m_desc; }
+			const NLS::Render::RHIBindingSetDesc& GetDesc() const override { return m_desc; }
 
 #if NLS_HAS_VULKAN
 			VkDescriptorSet GetDescriptorSet() const { return m_descriptorSet; }
@@ -3717,7 +4541,7 @@ namespace NLS::Render::Backend
 
 		private:
 		#if NLS_HAS_VULKAN
-			uint32_t ResolveVulkanBinding(const NLS::Render::RHI::RHIBindingSetEntry& entry) const
+			uint32_t ResolveVulkanBinding(const NLS::Render::RHIBindingSetEntry& entry) const
 			{
 				if (m_desc.layout != nullptr)
 				{
@@ -3731,7 +4555,7 @@ namespace NLS::Render::Backend
 			}
 		#endif
 			VkDevice m_device = nullptr;
-			NLS::Render::RHI::RHIBindingSetDesc m_desc;
+			NLS::Render::RHIBindingSetDesc m_desc;
 #if NLS_HAS_VULKAN
 			VkDescriptorPool m_descriptorPool = VK_NULL_HANDLE;
 			VkDescriptorSet m_descriptorSet = VK_NULL_HANDLE;
@@ -3739,10 +4563,10 @@ namespace NLS::Render::Backend
 #endif
 		};
 
-		class NativeVulkanPipelineLayout final : public NLS::Render::RHI::RHIPipelineLayout
+		class NativeVulkanPipelineLayout final : public NLS::Render::RHIPipelineLayout
 		{
 		public:
-				explicit NativeVulkanPipelineLayout(VkDevice device, NLS::Render::RHI::RHIPipelineLayoutDesc desc)
+				explicit NativeVulkanPipelineLayout(VkDevice device, NLS::Render::RHIPipelineLayoutDesc desc)
 				: m_device(device)
 				, m_desc(std::move(desc))
 			{
@@ -3875,12 +4699,32 @@ namespace NLS::Render::Backend
 			}
 
 			std::string_view GetDebugName() const override { return m_desc.debugName; }
-			const NLS::Render::RHI::RHIPipelineLayoutDesc& GetDesc() const override { return m_desc; }
+			const NLS::Render::RHIPipelineLayoutDesc& GetDesc() const override { return m_desc; }
 
 #if NLS_HAS_VULKAN
 			VkPipelineLayout GetPipelineLayout() const { return m_pipelineLayout; }
 			bool IsEmptyDescriptorSet(uint32_t vulkanSetIndex) const
 			{
+				// NOTE: this deliberately does NOT treat a "named layout with zero bindings" as empty,
+				// even though it looks equivalent.
+				//
+				// Only a slot whose VkDescriptorSetLayout IS the canonical placeholder can safely
+				// accept any set. A material-declared layout (Material:SetN BindingLayout) that
+				// happens to declare nothing is still a layout with 0 descriptors, and binding a set
+				// that HAS descriptors to it is illegal -- the validation layer says so outright:
+				//
+				//   pDescriptorSets[0] ... is not compatible with the corresponding VkPipelineLayout
+				//   ... due to: VkDescriptorSetLayout ... from pipeline layout has 0 total
+				//   descriptors, but VkDescriptorSetLayout ..., trying to bind, has 1.
+				//
+				// Widening this to cover empty-signature layouts removed 2 of 3 skipped binds but
+				// introduced 10 illegal binds, so the widening was reverted. The skipped binds are
+				// the honest state: the renderer is binding EngineFrameBindingSet /
+				// EngineObjectBindingSet to slots the material pipeline does not declare, and the
+				// backend refuses those draws (see m_bindingGapDetected) instead of losing the device.
+				// Fixing that is a rendering-side decision: either the pipeline layout must declare
+				// the frame/object spaces, or the renderer must stop binding them to material
+				// pipelines.
 				return vulkanSetIndex >= m_setLayouts.size() ||
 					(m_emptyDescriptorSetLayout != VK_NULL_HANDLE && m_setLayouts[vulkanSetIndex] == m_emptyDescriptorSetLayout);
 			}
@@ -3911,6 +4755,19 @@ namespace NLS::Render::Backend
 				const auto* actual = bindingSet.GetBindingLayout();
 				result += " expected=" + (expected != nullptr ? std::string(expected->GetDebugName()) : std::string("<empty>"));
 				result += " actual=" + (actual != nullptr ? std::string(actual->GetDebugName()) : std::string("<null>"));
+				// Whether the slot is canonical-empty decides which compatibility rule applies, so
+				// report it: a "expectedSig=[]" that is NOT reported as empty means m_setLayouts and
+				// m_emptyDescriptorSetLayout disagree, which is a different bug from a real mismatch.
+				result += " emptySlot=" + std::string(IsEmptyDescriptorSet(vulkanSetIndex) ? "yes" : "no");
+				// Distinguish "no layout object" from "a layout object whose signature happens to be
+				// empty": both print expectedSig=[] but only the second means the pipeline layout was
+				// built from a set that declared bindings, which would point at the signature being
+				// dropped rather than at the slot being unused.
+				result += " layoutObject=" + std::string(expected != nullptr ? "present" : "null");
+				result += " expectedSigCount=" + std::to_string(expected != nullptr ? expected->GetSignature().size() : 0u);
+				result += " expectedVkLayout=" + std::to_string(expected != nullptr
+					? reinterpret_cast<uintptr_t>(expected->GetDescriptorSetLayout())
+					: 0u);
 				const auto appendSignature = [&result](const char* label, const NativeVulkanBindingLayout* layout)
 				{
 					result += " " + std::string(label) + "[";
@@ -3936,7 +4793,7 @@ namespace NLS::Render::Backend
 
 		private:
 			VkDevice m_device = nullptr;
-			NLS::Render::RHI::RHIPipelineLayoutDesc m_desc;
+			NLS::Render::RHIPipelineLayoutDesc m_desc;
 #if NLS_HAS_VULKAN
 			VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
 			VkDescriptorSetLayout m_emptyDescriptorSetLayout = VK_NULL_HANDLE;
@@ -3945,14 +4802,14 @@ namespace NLS::Render::Backend
 #endif
 
 #if NLS_HAS_VULKAN
-			static VkShaderStageFlags ToVkShaderStageFlags(NLS::Render::RHI::ShaderStageMask stageMask)
+			static VkShaderStageFlags ToVkShaderStageFlags(NLS::Render::ShaderStageMask stageMask)
 			{
 				VkShaderStageFlags flags = 0;
-				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::RHI::ShaderStageMask::Vertex))
+				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::ShaderStageMask::Vertex))
 					flags |= VK_SHADER_STAGE_VERTEX_BIT;
-				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::RHI::ShaderStageMask::Fragment))
+				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::ShaderStageMask::Fragment))
 					flags |= VK_SHADER_STAGE_FRAGMENT_BIT;
-				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::RHI::ShaderStageMask::Compute))
+				if (static_cast<uint32_t>(stageMask) & static_cast<uint32_t>(NLS::Render::ShaderStageMask::Compute))
 					flags |= VK_SHADER_STAGE_COMPUTE_BIT;
 				if (flags == 0)
 					flags = VK_SHADER_STAGE_ALL_GRAPHICS;
@@ -3961,7 +4818,7 @@ namespace NLS::Render::Backend
 #endif
 		};
 
-		void NativeVulkanCommandBuffer::BindGraphicsPipeline(const std::shared_ptr<NLS::Render::RHI::RHIGraphicsPipeline>& pipeline)
+		void NativeVulkanCommandBuffer::BindGraphicsPipeline(const std::shared_ptr<NLS::Render::RHIGraphicsPipeline>& pipeline)
 		{
 #if NLS_HAS_VULKAN
 			if (m_commandBuffer == nullptr || pipeline == nullptr || !m_recording)
@@ -3992,13 +4849,13 @@ namespace NLS::Render::Backend
 #endif
 		}
 
-		void NativeVulkanCommandBuffer::BindBindingSet(uint32_t setIndex, const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& bindingSet)
+		void NativeVulkanCommandBuffer::BindBindingSet(uint32_t setIndex, const std::shared_ptr<NLS::Render::RHIBindingSet>& bindingSet)
 		{
 #if NLS_HAS_VULKAN
 			if (m_commandBuffer == nullptr || bindingSet == nullptr || !m_recording)
 				return;
 
-			std::shared_ptr<NLS::Render::RHI::RHIBindingSet> resolvedBindingSet = bindingSet;
+			std::shared_ptr<NLS::Render::RHIBindingSet> resolvedBindingSet = bindingSet;
 			auto* nativeBindingSet = dynamic_cast<NativeVulkanBindingSet*>(resolvedBindingSet.get());
 			while (nativeBindingSet == nullptr && resolvedBindingSet != nullptr)
 			{
@@ -4022,6 +4879,35 @@ namespace NLS::Render::Backend
 						" pipeline=" + (m_boundPipeline != nullptr ? std::string(m_boundPipeline->GetDebugName()) : std::string("<none>")) +
 						" bindingSet=" + std::string(nativeBindingSet->GetDebugName()) + " " +
 						m_boundPipelineLayoutOwner->DescribeDescriptorSetCompatibility(vulkanSetIndex, *nativeBindingSet));
+				// Skipping the bind and then submitting a draw is illegal: the shader statically
+				// references this set, so the draw would read an unbound descriptor set and the
+				// driver kills the device (VK_ERROR_DEVICE_LOST). Remember the gap so the draw can
+				// be refused instead of poisoning the queue.
+				m_bindingGapDetected = true;
+				if (!m_bindingGapLogged)
+				{
+					m_bindingGapLogged = true;
+					const std::string description =
+						"binding set rhi=" + std::to_string(setIndex) +
+						" vk=" + std::to_string(vulkanSetIndex) +
+						" pipeline=" + (m_boundPipeline != nullptr ? std::string(m_boundPipeline->GetDebugName()) : std::string("<none>")) +
+						" bindingSet=" + std::string(nativeBindingSet->GetDebugName()) + " " +
+						m_boundPipelineLayoutOwner->DescribeDescriptorSetCompatibility(vulkanSetIndex, *nativeBindingSet);
+					// Process-wide once. The gap repeats for every command buffer of every frame
+					// (several per frame), so a per-buffer log floods the file and buries the
+					// diagnosis. The first occurrence carries everything needed to locate the
+					// mismatch: which set, which pipeline, and both layouts.
+					static bool s_bindingGapReported = false;
+					if (!s_bindingGapReported)
+					{
+						s_bindingGapReported = true;
+						NLS_LOG_ERROR(
+							"NativeVulkanCommandBuffer: a descriptor set the pipeline needs cannot be bound, so "
+							"draws using it are refused. Refusing keeps the device alive; submitting anyway "
+							"raises VK_ERROR_DEVICE_LOST (the whole device, not just the draw). Reported once "
+							"per process; further occurrences are silent. " + description);
+					}
+				}
 				return;
 			}
 
@@ -4042,10 +4928,10 @@ namespace NLS::Render::Backend
 #endif
 		}
 
-		class NativeVulkanShaderModule final : public NLS::Render::RHI::RHIShaderModule
+		class NativeVulkanShaderModule final : public NLS::Render::RHIShaderModule
 		{
 		public:
-			explicit NativeVulkanShaderModule(VkDevice device, NLS::Render::RHI::RHIShaderModuleDesc desc)
+			explicit NativeVulkanShaderModule(VkDevice device, NLS::Render::RHIShaderModuleDesc desc)
 				: m_device(device)
 				, m_desc(std::move(desc))
 			{
@@ -4080,7 +4966,7 @@ namespace NLS::Render::Backend
 			}
 
 			std::string_view GetDebugName() const override { return m_desc.debugName; }
-			const NLS::Render::RHI::RHIShaderModuleDesc& GetDesc() const override { return m_desc; }
+			const NLS::Render::RHIShaderModuleDesc& GetDesc() const override { return m_desc; }
 
 #if NLS_HAS_VULKAN
 			VkShaderModule GetShaderModule() const { return m_shaderModule; }
@@ -4088,19 +4974,19 @@ namespace NLS::Render::Backend
 
 		private:
 			VkDevice m_device = nullptr;
-			NLS::Render::RHI::RHIShaderModuleDesc m_desc;
+			NLS::Render::RHIShaderModuleDesc m_desc;
 #if NLS_HAS_VULKAN
 			VkShaderModule m_shaderModule = VK_NULL_HANDLE;
 #endif
 		};
 
-		class NativeVulkanGraphicsPipeline final : public NLS::Render::RHI::RHIGraphicsPipeline
+		class NativeVulkanGraphicsPipeline final : public NLS::Render::RHIGraphicsPipeline
 		{
 		public:
 			explicit NativeVulkanGraphicsPipeline(
 				VkDevice device,
 				VkFormat swapchainFormat,
-				NLS::Render::RHI::RHIGraphicsPipelineDesc desc)
+				NLS::Render::RHIGraphicsPipelineDesc desc)
 				: m_device(device)
 				, m_swapchainFormat(swapchainFormat)
 				, m_desc(std::move(desc))
@@ -4210,7 +5096,7 @@ namespace NLS::Render::Backend
 						break;
 					}
 					attr.offset = va.offset;
-					using NLS::Render::RHI::RHIVertexFormat;
+					using NLS::Render::RHIVertexFormat;
 					switch (va.format)
 					{
 					case RHIVertexFormat::Float: attr.format = VK_FORMAT_R32_SFLOAT; break;
@@ -4235,9 +5121,9 @@ namespace NLS::Render::Backend
 				VkPrimitiveTopology vkTopology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 				switch (m_desc.primitiveTopology)
 				{
-				case NLS::Render::RHI::PrimitiveTopology::PointList: vkTopology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; break;
-				case NLS::Render::RHI::PrimitiveTopology::LineList: vkTopology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; break;
-				case NLS::Render::RHI::PrimitiveTopology::TriangleList: vkTopology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; break;
+				case NLS::Render::PrimitiveTopology::PointList: vkTopology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; break;
+				case NLS::Render::PrimitiveTopology::LineList: vkTopology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; break;
+				case NLS::Render::PrimitiveTopology::TriangleList: vkTopology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; break;
 				default: vkTopology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; break;
 				}
 
@@ -4262,9 +5148,9 @@ namespace NLS::Render::Backend
 				{
 					switch (m_desc.rasterState.cullFace)
 					{
-					case NLS::Render::Settings::ECullFace::FRONT: vkCullMode = VK_CULL_MODE_FRONT_BIT; break;
-					case NLS::Render::Settings::ECullFace::BACK: vkCullMode = VK_CULL_MODE_BACK_BIT; break;
-					case NLS::Render::Settings::ECullFace::FRONT_AND_BACK: vkCullMode = VK_CULL_MODE_FRONT_AND_BACK; break;
+					case NLS::Render::ECullFace::FRONT: vkCullMode = VK_CULL_MODE_FRONT_BIT; break;
+					case NLS::Render::ECullFace::BACK: vkCullMode = VK_CULL_MODE_BACK_BIT; break;
+					case NLS::Render::ECullFace::FRONT_AND_BACK: vkCullMode = VK_CULL_MODE_FRONT_AND_BACK; break;
 					}
 				}
 
@@ -4306,32 +5192,32 @@ namespace NLS::Render::Backend
 				// Color blend state must have exactly one attachment entry per color
 				// attachment in the render pass. Mesa is less forgiving than the
 				// validation layer here and can crash when the counts differ.
-				const auto toBlendFactor = [](NLS::Render::RHI::RHIBlendFactor factor)
+				const auto toBlendFactor = [](NLS::Render::RHIBlendFactor factor)
 				{
 					switch (factor)
 					{
-					case NLS::Render::RHI::RHIBlendFactor::Zero: return VK_BLEND_FACTOR_ZERO;
-					case NLS::Render::RHI::RHIBlendFactor::One: return VK_BLEND_FACTOR_ONE;
-					case NLS::Render::RHI::RHIBlendFactor::SrcColor: return VK_BLEND_FACTOR_SRC_COLOR;
-					case NLS::Render::RHI::RHIBlendFactor::InvSrcColor: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
-					case NLS::Render::RHI::RHIBlendFactor::SrcAlpha: return VK_BLEND_FACTOR_SRC_ALPHA;
-					case NLS::Render::RHI::RHIBlendFactor::InvSrcAlpha: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-					case NLS::Render::RHI::RHIBlendFactor::DstAlpha: return VK_BLEND_FACTOR_DST_ALPHA;
-					case NLS::Render::RHI::RHIBlendFactor::InvDstAlpha: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
-					case NLS::Render::RHI::RHIBlendFactor::DstColor: return VK_BLEND_FACTOR_DST_COLOR;
-					case NLS::Render::RHI::RHIBlendFactor::InvDstColor: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+					case NLS::Render::RHIBlendFactor::Zero: return VK_BLEND_FACTOR_ZERO;
+					case NLS::Render::RHIBlendFactor::One: return VK_BLEND_FACTOR_ONE;
+					case NLS::Render::RHIBlendFactor::SrcColor: return VK_BLEND_FACTOR_SRC_COLOR;
+					case NLS::Render::RHIBlendFactor::InvSrcColor: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+					case NLS::Render::RHIBlendFactor::SrcAlpha: return VK_BLEND_FACTOR_SRC_ALPHA;
+					case NLS::Render::RHIBlendFactor::InvSrcAlpha: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+					case NLS::Render::RHIBlendFactor::DstAlpha: return VK_BLEND_FACTOR_DST_ALPHA;
+					case NLS::Render::RHIBlendFactor::InvDstAlpha: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+					case NLS::Render::RHIBlendFactor::DstColor: return VK_BLEND_FACTOR_DST_COLOR;
+					case NLS::Render::RHIBlendFactor::InvDstColor: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
 					default: return VK_BLEND_FACTOR_ONE;
 					}
 				};
-				const auto toBlendOp = [](NLS::Render::RHI::RHIBlendOp op)
+				const auto toBlendOp = [](NLS::Render::RHIBlendOp op)
 				{
 					switch (op)
 					{
-					case NLS::Render::RHI::RHIBlendOp::Subtract: return VK_BLEND_OP_SUBTRACT;
-					case NLS::Render::RHI::RHIBlendOp::ReverseSubtract: return VK_BLEND_OP_REVERSE_SUBTRACT;
-					case NLS::Render::RHI::RHIBlendOp::Min: return VK_BLEND_OP_MIN;
-					case NLS::Render::RHI::RHIBlendOp::Max: return VK_BLEND_OP_MAX;
-					case NLS::Render::RHI::RHIBlendOp::Add:
+					case NLS::Render::RHIBlendOp::Subtract: return VK_BLEND_OP_SUBTRACT;
+					case NLS::Render::RHIBlendOp::ReverseSubtract: return VK_BLEND_OP_REVERSE_SUBTRACT;
+					case NLS::Render::RHIBlendOp::Min: return VK_BLEND_OP_MIN;
+					case NLS::Render::RHIBlendOp::Max: return VK_BLEND_OP_MAX;
+					case NLS::Render::RHIBlendOp::Add:
 					default: return VK_BLEND_OP_ADD;
 					}
 				};
@@ -4346,7 +5232,7 @@ namespace NLS::Render::Backend
 				{
 					const auto& target = index < m_desc.blendState.renderTargets.size()
 						? m_desc.blendState.renderTargets[index]
-						: NLS::Render::RHI::RHIRenderTargetBlendStateDesc{};
+						: NLS::Render::RHIRenderTargetBlendStateDesc{};
 					auto& attachment = colorBlendAttachments[index];
 					attachment.colorWriteMask = static_cast<VkColorComponentFlags>(
 						static_cast<uint8_t>(target.colorWriteMask) & 0x0Fu);
@@ -4422,7 +5308,7 @@ namespace NLS::Render::Backend
 			}
 
 			std::string_view GetDebugName() const override { return m_desc.debugName; }
-			const NLS::Render::RHI::RHIGraphicsPipelineDesc& GetDesc() const override { return m_desc; }
+			const NLS::Render::RHIGraphicsPipelineDesc& GetDesc() const override { return m_desc; }
 			uint64_t GetPipelineHandle() const override { return reinterpret_cast<uint64_t>(m_pipeline); }
 
 #if NLS_HAS_VULKAN
@@ -4430,30 +5316,84 @@ namespace NLS::Render::Backend
 #endif
 
 		private:
-			VkFormat ToVkFormat(NLS::Render::RHI::TextureFormat format)
+			// Color-space aware variant. The pipeline's render pass must use the same VkFormat as the
+			// render pass the command buffer records into, and that one is derived from the texture's
+			// colorSpace (ResolveVulkanAttachmentFormat). Without this override the pipeline always
+			// produced the UNORM form and disagreed with an SRGB attachment.
+			static VkFormat ToVkFormat(
+				NLS::Render::TextureFormat format,
+				NLS::Render::TextureColorSpace colorSpace)
+			{
+				const bool srgb = colorSpace == NLS::Render::TextureColorSpace::SRGB;
+				switch (format)
+				{
+				case NLS::Render::TextureFormat::RGB8:
+				case NLS::Render::TextureFormat::RGBA8:
+					return srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+				case NLS::Render::TextureFormat::BC1:
+					return srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC3:
+					return srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC7:
+					return srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+				default:
+					// Every other format this backend uses has no distinct sRGB representation, so
+					// the colour space cannot change it. Recurse into the colour-space-less switch by
+					// delegating to the same mapping directly (a static helper cannot call the
+					// non-static overload).
+					return ToVkFormatUnawareOfColorSpace(format);
+				}
+			}
+
+			static VkFormat ToVkFormatUnawareOfColorSpace(NLS::Render::TextureFormat format)
 			{
 				switch (format)
 				{
-				case NLS::Render::RHI::TextureFormat::R8: return VK_FORMAT_R8_UNORM;
-				case NLS::Render::RHI::TextureFormat::RG8: return VK_FORMAT_R8G8_UNORM;
+				case NLS::Render::TextureFormat::R8: return VK_FORMAT_R8_UNORM;
+				case NLS::Render::TextureFormat::RG8: return VK_FORMAT_R8G8_UNORM;
+				case NLS::Render::TextureFormat::RGB8:
+				case NLS::Render::TextureFormat::RGBA8: return VK_FORMAT_R8G8B8A8_UNORM;
+				case NLS::Render::TextureFormat::R16F: return VK_FORMAT_R16_SFLOAT;
+				case NLS::Render::TextureFormat::RG16F: return VK_FORMAT_R16G16_SFLOAT;
+				case NLS::Render::TextureFormat::RGBA16F: return VK_FORMAT_R16G16B16A16_SFLOAT;
+				case NLS::Render::TextureFormat::R32F: return VK_FORMAT_R32_SFLOAT;
+				case NLS::Render::TextureFormat::RG32F: return VK_FORMAT_R32G32_SFLOAT;
+				case NLS::Render::TextureFormat::RGBA32F: return VK_FORMAT_R32G32B32A32_SFLOAT;
+				case NLS::Render::TextureFormat::BC1: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC3: return VK_FORMAT_BC3_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC5: return VK_FORMAT_BC5_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC7: return VK_FORMAT_BC7_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC6H: return VK_FORMAT_BC6H_UFLOAT_BLOCK;
+				case NLS::Render::TextureFormat::Depth32F: return VK_FORMAT_D32_SFLOAT;
+				case NLS::Render::TextureFormat::Depth24Stencil8: return VK_FORMAT_D32_SFLOAT_S8_UINT;
+				default: return VK_FORMAT_R8G8B8A8_UNORM;
+				}
+			}
+
+			VkFormat ToVkFormat(NLS::Render::TextureFormat format)
+			{
+				switch (format)
+				{
+				case NLS::Render::TextureFormat::R8: return VK_FORMAT_R8_UNORM;
+				case NLS::Render::TextureFormat::RG8: return VK_FORMAT_R8G8_UNORM;
 				// The RHI exposes RGB8, but Vulkan has no universally supported
 				// three-byte color attachment format. Textures use the same padded
 				// representation as NativeVulkanTexture.
-				case NLS::Render::RHI::TextureFormat::RGB8:
-				case NLS::Render::RHI::TextureFormat::RGBA8: return VK_FORMAT_R8G8B8A8_UNORM;
-				case NLS::Render::RHI::TextureFormat::R16F: return VK_FORMAT_R16_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::RG16F: return VK_FORMAT_R16G16_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::RGBA16F: return VK_FORMAT_R16G16B16A16_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::R32F: return VK_FORMAT_R32_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::RG32F: return VK_FORMAT_R32G32_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::RGBA32F: return VK_FORMAT_R32G32B32A32_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::BC1: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
-				case NLS::Render::RHI::TextureFormat::BC3: return VK_FORMAT_BC3_UNORM_BLOCK;
-				case NLS::Render::RHI::TextureFormat::BC5: return VK_FORMAT_BC5_UNORM_BLOCK;
-				case NLS::Render::RHI::TextureFormat::BC7: return VK_FORMAT_BC7_UNORM_BLOCK;
-				case NLS::Render::RHI::TextureFormat::BC6H: return VK_FORMAT_BC6H_UFLOAT_BLOCK;
-				case NLS::Render::RHI::TextureFormat::Depth32F: return VK_FORMAT_D32_SFLOAT;
-				case NLS::Render::RHI::TextureFormat::Depth24Stencil8: return VK_FORMAT_D32_SFLOAT_S8_UINT;
+				case NLS::Render::TextureFormat::RGB8:
+				case NLS::Render::TextureFormat::RGBA8: return VK_FORMAT_R8G8B8A8_UNORM;
+				case NLS::Render::TextureFormat::R16F: return VK_FORMAT_R16_SFLOAT;
+				case NLS::Render::TextureFormat::RG16F: return VK_FORMAT_R16G16_SFLOAT;
+				case NLS::Render::TextureFormat::RGBA16F: return VK_FORMAT_R16G16B16A16_SFLOAT;
+				case NLS::Render::TextureFormat::R32F: return VK_FORMAT_R32_SFLOAT;
+				case NLS::Render::TextureFormat::RG32F: return VK_FORMAT_R32G32_SFLOAT;
+				case NLS::Render::TextureFormat::RGBA32F: return VK_FORMAT_R32G32B32A32_SFLOAT;
+				case NLS::Render::TextureFormat::BC1: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC3: return VK_FORMAT_BC3_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC5: return VK_FORMAT_BC5_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC7: return VK_FORMAT_BC7_UNORM_BLOCK;
+				case NLS::Render::TextureFormat::BC6H: return VK_FORMAT_BC6H_UFLOAT_BLOCK;
+				case NLS::Render::TextureFormat::Depth32F: return VK_FORMAT_D32_SFLOAT;
+				case NLS::Render::TextureFormat::Depth24Stencil8: return VK_FORMAT_D32_SFLOAT_S8_UINT;
 				default: return VK_FORMAT_R8G8B8A8_UNORM;
 				}
 			}
@@ -4472,16 +5412,29 @@ namespace NLS::Render::Backend
 				const std::string_view vertexShaderName = m_desc.vertexShader != nullptr
 					? m_desc.vertexShader->GetDebugName()
 					: std::string_view{};
-				const bool isImGuiOverlay = vertexShaderName.find("RHIImGuiOverlay") != std::string_view::npos ||
-					m_desc.debugName.find("ImGui") != std::string::npos ||
+				const bool isUiOverlay = vertexShaderName.find("RHIUiOverlay") != std::string_view::npos ||
+					m_desc.debugName.find("RHIUi") != std::string::npos ||
 					m_desc.debugName.find("UIOverlay") != std::string::npos;
 				for (size_t i = 0; i < pipelineColorCount; ++i)
 				{
 					VkAttachmentDescription colorAtt{};
-					colorAtt.format = ToVkFormat(i < m_desc.renderTargetLayout.colorFormats.size()
-						? m_desc.renderTargetLayout.colorFormats[i]
-						: NLS::Render::RHI::TextureFormat::RGBA8);
-					if (isImGuiOverlay && m_swapchainFormat != VK_FORMAT_UNDEFINED)
+					// The format must carry the texture's color space, or the pipeline's render pass
+					// disagrees with the one the command buffer records into. That is exactly what
+					// happened: NativeVulkanCommandBuffer's attachment comes from
+					// ResolveVulkanAttachmentFormat, which reads the texture's colorSpace and yields
+					// VK_FORMAT_R8G8B8A8_SRGB, while this side used the colorSpace-less ToVkFormat
+					// overload and always produced VK_FORMAT_R8G8B8A8_UNORM. The validation layer
+					// reported the mismatch as "pAttachments[0].format (R8G8B8A8_SRGB) !=
+					// pAttachments[0].format (R8G8B8A8_UNORM)".
+					//
+					// RHIRenderTargetLayoutDesc already carries colorSpaces (and defaults to Linear
+					// for indexes it does not set), so the two sides can agree without new plumbing.
+					colorAtt.format = ToVkFormat(
+						i < m_desc.renderTargetLayout.colorFormats.size()
+							? m_desc.renderTargetLayout.colorFormats[i]
+							: NLS::Render::TextureFormat::RGBA8,
+						m_desc.renderTargetLayout.GetColorSpace(i));
+					if (isUiOverlay && m_swapchainFormat != VK_FORMAT_UNDEFINED)
 						colorAtt.format = m_swapchainFormat;
 					colorAtt.samples = VK_SAMPLE_COUNT_1_BIT;
 					colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -4552,16 +5505,16 @@ namespace NLS::Render::Backend
 
 			VkDevice m_device = nullptr;
 			VkFormat m_swapchainFormat = VK_FORMAT_UNDEFINED;
-			NLS::Render::RHI::RHIGraphicsPipelineDesc m_desc;
+			NLS::Render::RHIGraphicsPipelineDesc m_desc;
 #if NLS_HAS_VULKAN
 			VkPipeline m_pipeline = VK_NULL_HANDLE;
 #endif
 		};
 
-		class NativeVulkanComputePipeline final : public NLS::Render::RHI::RHIComputePipeline
+		class NativeVulkanComputePipeline final : public NLS::Render::RHIComputePipeline
 		{
 		public:
-			explicit NativeVulkanComputePipeline(VkDevice device, NLS::Render::RHI::RHIComputePipelineDesc desc)
+			explicit NativeVulkanComputePipeline(VkDevice device, NLS::Render::RHIComputePipelineDesc desc)
 				: m_device(device)
 				, m_desc(std::move(desc))
 			{
@@ -4594,7 +5547,7 @@ namespace NLS::Render::Backend
 			}
 
 			std::string_view GetDebugName() const override { return m_desc.debugName; }
-			const NLS::Render::RHI::RHIComputePipelineDesc& GetDesc() const override { return m_desc; }
+			const NLS::Render::RHIComputePipelineDesc& GetDesc() const override { return m_desc; }
 			VkPipeline GetPipeline() const { return m_pipeline; }
 			VkPipelineLayout GetPipelineLayout() const
 			{
@@ -4608,11 +5561,11 @@ namespace NLS::Render::Backend
 
 		private:
 			VkDevice m_device = nullptr;
-			NLS::Render::RHI::RHIComputePipelineDesc m_desc;
+			NLS::Render::RHIComputePipelineDesc m_desc;
 			VkPipeline m_pipeline = VK_NULL_HANDLE;
 		};
 
-		void NativeVulkanCommandBuffer::BindComputePipeline(const std::shared_ptr<NLS::Render::RHI::RHIComputePipeline>& pipeline)
+		void NativeVulkanCommandBuffer::BindComputePipeline(const std::shared_ptr<NLS::Render::RHIComputePipeline>& pipeline)
 		{
 #if NLS_HAS_VULKAN
 			if (m_commandBuffer == VK_NULL_HANDLE || pipeline == nullptr || !m_recording)
@@ -4631,7 +5584,7 @@ namespace NLS::Render::Backend
 #endif
 		}
 
-		class NativeVulkanExplicitDevice final : public NLS::Render::RHI::RHIDevice,
+		class NativeVulkanExplicitDevice final : public NLS::Render::RHIDevice,
             public std::enable_shared_from_this<NativeVulkanExplicitDevice>
 		{
 		public:
@@ -4662,7 +5615,7 @@ namespace NLS::Render::Backend
 				VkSurfaceKHR surface,
 				VkSwapchainKHR swapchain,
 				uint32_t graphicsQueueFamilyIndex,
-				const NLS::Render::RHI::RHIDeviceCapabilities& capabilities,
+				const NLS::Render::RHIDeviceCapabilities& capabilities,
 				const std::string& vendor,
 				const std::string& hardware,
 				bool dynamicRenderingEnabled = false)
@@ -4686,12 +5639,12 @@ namespace NLS::Render::Backend
 			}
 
 			std::string_view GetDebugName() const override { return "NativeVulkanExplicitDevice"; }
-			const std::shared_ptr<NLS::Render::RHI::RHIAdapter>& GetAdapter() const override { return m_rhiAdapter; }
-			const NLS::Render::RHI::RHIDeviceCapabilities& GetCapabilities() const override { return m_capabilities; }
-			NLS::Render::RHI::NativeRenderDeviceInfo GetNativeDeviceInfo() const override
+			const std::shared_ptr<NLS::Render::RHIAdapter>& GetAdapter() const override { return m_rhiAdapter; }
+			const NLS::Render::RHIDeviceCapabilities& GetCapabilities() const override { return m_capabilities; }
+			NLS::Render::NativeRenderDeviceInfo GetNativeDeviceInfo() const override
 			{
-				NLS::Render::RHI::NativeRenderDeviceInfo info{};
-				info.backend = NLS::Render::RHI::NativeBackendType::Vulkan;
+				NLS::Render::NativeRenderDeviceInfo info{};
+				info.backend = NLS::Render::NativeBackendType::Vulkan;
 #if NLS_HAS_VULKAN
 				info.instance = reinterpret_cast<void*>(m_instance);
 				info.physicalDevice = reinterpret_cast<void*>(m_physicalDevice);
@@ -4708,7 +5661,7 @@ namespace NLS::Render::Backend
 			}
 			bool IsBackendReady() const override { return m_device != nullptr && m_allocator != VK_NULL_HANDLE; }
 
-			std::shared_ptr<NLS::Render::RHI::RHIQueue> GetQueue(NLS::Render::RHI::QueueType queueType) override
+			std::shared_ptr<NLS::Render::RHIQueue> GetQueue(NLS::Render::QueueType queueType) override
 			{
 				// The baseline WSL llvmpipe device exposes one queue family/queue.  Return
 				// the same RHI wrapper for every queue type so async-compute capability
@@ -4719,17 +5672,20 @@ namespace NLS::Render::Backend
 				return m_queues[0];
 			}
 
-			std::shared_ptr<NLS::Render::RHI::RHISwapchain> CreateSwapchain(const NLS::Render::RHI::SwapchainDesc& desc) override
+			std::shared_ptr<NLS::Render::RHISwapchain> CreateSwapchain(const NLS::Render::SwapchainDesc& desc) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_device == nullptr || m_physicalDevice == nullptr)
 					return nullptr;
 
 				// Create surface if it doesn't exist yet (deferred surface creation)
-				if (m_surface == nullptr && desc.platformWindow != nullptr)
+				// S2/D3c: the handle comes from nativeWindowHandle on Windows and from platformWindow
+				// elsewhere; CreatePlatformSurface picks the right API per platform.
+				if (m_surface == nullptr
+					&& HasPlatformSurfaceSource(desc.platformWindow, desc.nativeWindowHandle))
 				{
-					GLFWwindow* window = static_cast<GLFWwindow*>(desc.platformWindow);
-					if (glfwCreateWindowSurface(m_instance, window, nullptr, &m_surface) != VK_SUCCESS)
+					if (CreatePlatformSurface(m_instance, desc.platformWindow, desc.nativeWindowHandle,
+						&m_surface) != VK_SUCCESS)
 					{
 						NLS_LOG_ERROR("NativeVulkanExplicitDevice::CreateSwapchain: failed to create surface from window");
 						return nullptr;
@@ -4828,6 +5784,24 @@ namespace NLS::Render::Backend
 				createInfo.clipped = VK_TRUE;
 				createInfo.oldSwapchain = VK_NULL_HANDLE;
 
+				// Ask for permission to own the display later. Without ALLOWED here,
+				// vkAcquireFullScreenExclusiveModeEXT fails unconditionally: the swapchain was
+				// never allowed to take the display in the first place.
+				//
+				// The monitor node precedes it for the same reason as on the rebuild path.
+				VkSurfaceFullScreenExclusiveWin32InfoEXT win32FullScreenExclusiveInfo{};
+				win32FullScreenExclusiveInfo.sType =
+					VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT;
+				win32FullScreenExclusiveInfo.pNext = nullptr;
+				win32FullScreenExclusiveInfo.hmonitor = static_cast<HMONITOR>(m_hmonitor);
+
+				VkSurfaceFullScreenExclusiveInfoEXT fullScreenExclusiveInfo{};
+				fullScreenExclusiveInfo.sType = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT;
+				fullScreenExclusiveInfo.fullScreenExclusive = VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT;
+
+				win32FullScreenExclusiveInfo.pNext = &fullScreenExclusiveInfo;
+				createInfo.pNext = &win32FullScreenExclusiveInfo;
+
 				VkSwapchainKHR newSwapchain = VK_NULL_HANDLE;
 				if (vkCreateSwapchainKHR(m_device, &createInfo, nullptr, &newSwapchain) != VK_SUCCESS)
 					return nullptr;
@@ -4842,13 +5816,20 @@ namespace NLS::Render::Backend
 				CreateUIResources();
 
 				// Create SwapchainDesc for the NativeVulkanSwapchain
-				NLS::Render::RHI::SwapchainDesc swapchainDesc = desc;
+				NLS::Render::SwapchainDesc swapchainDesc = desc;
 				swapchainDesc.width = extent.width;
 				swapchainDesc.height = extent.height;
 				swapchainDesc.imageCount = imageCount;
 
 				auto swapchain = std::make_shared<NativeVulkanSwapchain>(m_device, m_graphicsQueue, newSwapchain, m_surface, swapchainDesc, selectedFormat.format);
 				swapchain->SetPhysicalDevice(m_physicalDevice);
+				// The exclusive struct wants an HMONITOR: the display the window is on, taken
+				// from the same handle the surface was created from. MONITOR_DEFAULTTONEAREST
+				// covers a window that straddles two displays or is off-screen momentarily.
+				if (desc.nativeWindowHandle != nullptr)
+					m_hmonitor = MonitorFromWindow(static_cast<HWND>(desc.nativeWindowHandle),
+						MONITOR_DEFAULTTONEAREST);
+				swapchain->EnableFullScreenExclusiveSupport(m_hmonitor);
 
 				return swapchain;
 #else
@@ -4856,17 +5837,17 @@ namespace NLS::Render::Backend
 #endif
 			}
 
-			std::shared_ptr<NLS::Render::RHI::RHIBuffer> CreateBuffer(const NLS::Render::RHI::RHIBufferDesc& desc, const NLS::Render::RHI::RHIBufferUploadDesc& uploadDesc) override;
-			std::shared_ptr<NLS::Render::RHI::RHITexture> CreateTexture(const NLS::Render::RHI::RHITextureDesc& desc, const NLS::Render::RHI::RHITextureUploadDesc& uploadDesc) override;
-			std::shared_ptr<NLS::Render::RHI::RHITextureView> CreateTextureView(const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture, const NLS::Render::RHI::RHITextureViewDesc& desc) override;
-			std::shared_ptr<NLS::Render::RHI::RHISampler> CreateSampler(const NLS::Render::RHI::SamplerDesc& desc, std::string debugName) override;
-			std::shared_ptr<NLS::Render::RHI::RHIBindingLayout> CreateBindingLayout(const NLS::Render::RHI::RHIBindingLayoutDesc& desc) override;
-			std::shared_ptr<NLS::Render::RHI::RHIBindingSet> CreateBindingSet(const NLS::Render::RHI::RHIBindingSetDesc& desc) override;
-			std::shared_ptr<NLS::Render::RHI::RHIPipelineLayout> CreatePipelineLayout(const NLS::Render::RHI::RHIPipelineLayoutDesc& desc) override;
-			std::shared_ptr<NLS::Render::RHI::RHIShaderModule> CreateShaderModule(const NLS::Render::RHI::RHIShaderModuleDesc& desc) override;
-			std::shared_ptr<NLS::Render::RHI::RHIGraphicsPipeline> CreateGraphicsPipeline(const NLS::Render::RHI::RHIGraphicsPipelineDesc& desc) override;
-			std::shared_ptr<NLS::Render::RHI::RHIComputePipeline> CreateComputePipeline(const NLS::Render::RHI::RHIComputePipelineDesc& desc) override;
-			std::shared_ptr<NLS::Render::RHI::RHICommandPool> CreateCommandPool(NLS::Render::RHI::QueueType queueType, std::string debugName) override
+			std::shared_ptr<NLS::Render::RHIBuffer> CreateBuffer(const NLS::Render::RHIBufferDesc& desc, const NLS::Render::RHIBufferUploadDesc& uploadDesc) override;
+			std::shared_ptr<NLS::Render::RHITexture> CreateTexture(const NLS::Render::RHITextureDesc& desc, const NLS::Render::RHITextureUploadDesc& uploadDesc) override;
+			std::shared_ptr<NLS::Render::RHITextureView> CreateTextureView(const std::shared_ptr<NLS::Render::RHITexture>& texture, const NLS::Render::RHITextureViewDesc& desc) override;
+			std::shared_ptr<NLS::Render::RHISampler> CreateSampler(const NLS::Render::SamplerDesc& desc, std::string debugName) override;
+			std::shared_ptr<NLS::Render::RHIBindingLayout> CreateBindingLayout(const NLS::Render::RHIBindingLayoutDesc& desc) override;
+			std::shared_ptr<NLS::Render::RHIBindingSet> CreateBindingSet(const NLS::Render::RHIBindingSetDesc& desc) override;
+			std::shared_ptr<NLS::Render::RHIPipelineLayout> CreatePipelineLayout(const NLS::Render::RHIPipelineLayoutDesc& desc) override;
+			std::shared_ptr<NLS::Render::RHIShaderModule> CreateShaderModule(const NLS::Render::RHIShaderModuleDesc& desc) override;
+			std::shared_ptr<NLS::Render::RHIGraphicsPipeline> CreateGraphicsPipeline(const NLS::Render::RHIGraphicsPipelineDesc& desc) override;
+			std::shared_ptr<NLS::Render::RHIComputePipeline> CreateComputePipeline(const NLS::Render::RHIComputePipelineDesc& desc) override;
+			std::shared_ptr<NLS::Render::RHICommandPool> CreateCommandPool(NLS::Render::QueueType queueType, std::string debugName) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_device == nullptr)
@@ -4882,12 +5863,16 @@ namespace NLS::Render::Backend
 				if (result != VK_SUCCESS)
 					return nullptr;
 
-				return std::make_shared<NativeVulkanCommandPool>(m_device, vkCommandPool, queueType, debugName.empty() ? "CommandPool" : debugName, m_dynamicRenderingEnabled);
+				return std::make_shared<NativeVulkanCommandPool>(m_device, vkCommandPool, queueType, debugName.empty() ? "CommandPool" : debugName, m_dynamicRenderingEnabled,
+#if NLS_HAS_VULKAN
+					m_physicalDevice, m_graphicsQueue, m_graphicsQueueFamilyIndex
+#endif
+				);
 #else
 				return nullptr;
 #endif
 			}
-			std::shared_ptr<NLS::Render::RHI::RHIFence> CreateFence(std::string debugName) override
+			std::shared_ptr<NLS::Render::RHIFence> CreateFence(std::string debugName) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_device == nullptr)
@@ -4907,7 +5892,7 @@ namespace NLS::Render::Backend
 				return nullptr;
 #endif
 			}
-			std::shared_ptr<NLS::Render::RHI::RHISemaphore> CreateSemaphore(std::string debugName) override
+			std::shared_ptr<NLS::Render::RHISemaphore> CreateSemaphore(std::string debugName) override
 			{
 #if NLS_HAS_VULKAN
 				if (m_device == nullptr)
@@ -4928,9 +5913,9 @@ namespace NLS::Render::Backend
 			}
 
 			// Readback support
-                NLS::Render::RHI::RHIReadbackResult BeginReadBuffer(const NLS::Render::RHI::RHIBufferReadbackDesc& desc) override
+                NLS::Render::RHIReadbackResult BeginReadBuffer(const NLS::Render::RHIBufferReadbackDesc& desc) override
                 {
-                    using namespace NLS::Render::RHI;
+                    using namespace NLS::Render;
 #if NLS_HAS_VULKAN
                     const auto source = std::dynamic_pointer_cast<NativeVulkanBuffer>(desc.source);
                     if (!source || source->GetDevice() != m_device || !desc.data || !desc.size ||
@@ -4961,7 +5946,7 @@ namespace NLS::Render::Backend
                     token->commands->Barrier(after); token->commands->End();
                     RHISubmitDesc submit;
                     submit.commandBuffers = {token->commands}; submit.signalFence = token->fence; submit.waitSemaphores = desc.waitSemaphores;
-                    const auto result = NLS::Render::Context::RhiCommandListExecutor::Get().RunBackendOperation("VulkanBufferReadback",[&] { return GetQueue(QueueType::Graphics)->SubmitChecked(submit); });
+                    const auto result = NLS::Render::RhiCommandListExecutor::Get().RunBackendOperation("VulkanBufferReadback",[&] { return GetQueue(QueueType::Graphics)->SubmitChecked(submit); });
                     token->submitted = result.Succeeded() || result.mayHaveQueuedGpuWork;
                     if (!result.Succeeded()) return {RHIReadbackStatusCode::BackendFailure,result.message};
                     return {RHIReadbackStatusCode::Success,{},std::move(token)};
@@ -4970,22 +5955,22 @@ namespace NLS::Render::Backend
 #endif
                 }
 			void ReadPixels(
-			    const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
+			    const std::shared_ptr<NLS::Render::RHITexture>& texture,
 			    uint32_t x,
 			    uint32_t y,
 			    uint32_t width,
 			    uint32_t height,
-			    NLS::Render::Settings::EPixelDataFormat format,
-			    NLS::Render::Settings::EPixelDataType type,
+			    NLS::Render::EPixelDataFormat format,
+			    NLS::Render::EPixelDataType type,
 				void* data) override;
-			NLS::Render::RHI::RHIReadbackResult ReadPixelsChecked(
-			    const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
+			NLS::Render::RHIReadbackResult ReadPixelsChecked(
+			    const std::shared_ptr<NLS::Render::RHITexture>& texture,
 			    uint32_t x,
 			    uint32_t y,
 			    uint32_t width,
 			    uint32_t height,
-			    NLS::Render::Settings::EPixelDataFormat format,
-			    NLS::Render::Settings::EPixelDataType type,
+			    NLS::Render::EPixelDataFormat format,
+			    NLS::Render::EPixelDataType type,
 			    void* data) override;
 
 		private:
@@ -4996,15 +5981,17 @@ namespace NLS::Render::Backend
 			VmaAllocator m_allocator = VK_NULL_HANDLE;
 			VkQueue m_graphicsQueue = nullptr;
 			VkSurfaceKHR m_surface = nullptr;
+			// Monitor for the Win32 full-screen-exclusive struct, derived from the window.
+			void* m_hmonitor = nullptr;
 			VkSwapchainKHR m_swapchain = nullptr;
 			VkFormat m_swapchainFormat = VK_FORMAT_R8G8B8A8_UNORM;
 			uint32_t m_graphicsQueueFamilyIndex = 0;
-			NLS::Render::RHI::RHIDeviceCapabilities m_capabilities{};
-			std::shared_ptr<NLS::Render::RHI::RHIAdapter> m_rhiAdapter;
-			std::array<std::shared_ptr<NLS::Render::RHI::RHIQueue>, 3> m_queues{};
+			NLS::Render::RHIDeviceCapabilities m_capabilities{};
+			std::shared_ptr<NLS::Render::RHIAdapter> m_rhiAdapter;
+			std::array<std::shared_ptr<NLS::Render::RHIQueue>, 3> m_queues{};
 			bool m_dynamicRenderingEnabled = false;
 
-			// UI rendering resources for ImGui
+			// UI rendering resources for the retained overlay
 			VkRenderPass m_uiRenderPass = VK_NULL_HANDLE;
 			VkDescriptorPool m_uiDescriptorPool = VK_NULL_HANDLE;
 			VkSampler m_uiTextureSampler = VK_NULL_HANDLE;
@@ -5014,7 +6001,7 @@ namespace NLS::Render::Backend
 
 			void CreateUIResources();
 			void DestroyUIResources();
-			bool UploadTexture(const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture, const NLS::Render::RHI::RHITextureUploadDesc& uploadDesc);
+			bool UploadTexture(const std::shared_ptr<NLS::Render::RHITexture>& texture, const NLS::Render::RHITextureUploadDesc& uploadDesc);
 
 			// UI submission uses the generic FrameGraph overlay path. The native
 			// command buffer is exposed through NativeRenderDeviceInfo when needed.
@@ -5151,8 +6138,8 @@ namespace NLS::Render::Backend
 
 		// NativeVulkanExplicitDevice method implementations
 		bool NativeVulkanExplicitDevice::UploadTexture(
-			const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
-			const NLS::Render::RHI::RHITextureUploadDesc& uploadDesc)
+			const std::shared_ptr<NLS::Render::RHITexture>& texture,
+			const NLS::Render::RHITextureUploadDesc& uploadDesc)
 		{
 #if NLS_HAS_VULKAN
 			if (!uploadDesc.HasData())
@@ -5288,7 +6275,7 @@ namespace NLS::Render::Backend
 			uploadBarrier.image = nativeTexture->GetImage();
 			uploadBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 			uploadBarrier.subresourceRange.levelCount = std::max(1u, textureDesc.mipLevels);
-			uploadBarrier.subresourceRange.layerCount = textureDesc.dimension == NLS::Render::RHI::TextureDimension::TextureCube ? 6u : std::max(1u, textureDesc.arrayLayers);
+			uploadBarrier.subresourceRange.layerCount = textureDesc.dimension == NLS::Render::TextureDimension::TextureCube ? 6u : std::max(1u, textureDesc.arrayLayers);
 			vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &uploadBarrier);
 			vkCmdCopyBufferToImage(commandBuffer, stagingBuffer, nativeTexture->GetImage(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(copyRegions.size()), copyRegions.data());
 			VkImageMemoryBarrier shaderBarrier = uploadBarrier;
@@ -5327,9 +6314,9 @@ namespace NLS::Render::Backend
 			vmaDestroyBuffer(m_allocator, stagingBuffer, stagingAllocation);
 			if (submitted)
 			{
-				nativeTexture->SetState(NLS::Render::RHI::ResourceState::ShaderRead);
+				nativeTexture->SetState(NLS::Render::ResourceState::ShaderRead);
 				const uint32_t mipCount = std::max(1u, textureDesc.mipLevels);
-				const uint32_t layerCount = textureDesc.dimension == NLS::Render::RHI::TextureDimension::TextureCube
+				const uint32_t layerCount = textureDesc.dimension == NLS::Render::TextureDimension::TextureCube
 					? 6u
 					: std::max(1u, textureDesc.arrayLayers);
 				for (uint32_t mipLevel = 0u; mipLevel < mipCount; ++mipLevel)
@@ -5346,7 +6333,7 @@ namespace NLS::Render::Backend
 #endif
 		}
 
-		std::shared_ptr<NLS::Render::RHI::RHIBuffer> NativeVulkanExplicitDevice::CreateBuffer(const NLS::Render::RHI::RHIBufferDesc& desc, const NLS::Render::RHI::RHIBufferUploadDesc& uploadDesc)
+		std::shared_ptr<NLS::Render::RHIBuffer> NativeVulkanExplicitDevice::CreateBuffer(const NLS::Render::RHIBufferDesc& desc, const NLS::Render::RHIBufferUploadDesc& uploadDesc)
 		{
 			if (m_device == nullptr)
 				return nullptr;
@@ -5354,7 +6341,7 @@ namespace NLS::Render::Backend
 			return buffer != nullptr && buffer->GetNativeBufferHandle().handle != nullptr ? buffer : nullptr;
 		}
 
-		std::shared_ptr<NLS::Render::RHI::RHITexture> NativeVulkanExplicitDevice::CreateTexture(const NLS::Render::RHI::RHITextureDesc& desc, const NLS::Render::RHI::RHITextureUploadDesc& uploadDesc)
+		std::shared_ptr<NLS::Render::RHITexture> NativeVulkanExplicitDevice::CreateTexture(const NLS::Render::RHITextureDesc& desc, const NLS::Render::RHITextureUploadDesc& uploadDesc)
 		{
 #if NLS_HAS_VULKAN
 			if (m_device == nullptr)
@@ -5370,7 +6357,7 @@ namespace NLS::Render::Backend
 #endif
 		}
 
-		std::shared_ptr<NLS::Render::RHI::RHITextureView> NativeVulkanExplicitDevice::CreateTextureView(const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture, const NLS::Render::RHI::RHITextureViewDesc& desc)
+		std::shared_ptr<NLS::Render::RHITextureView> NativeVulkanExplicitDevice::CreateTextureView(const std::shared_ptr<NLS::Render::RHITexture>& texture, const NLS::Render::RHITextureViewDesc& desc)
 		{
 #if NLS_HAS_VULKAN
 			if (texture == nullptr)
@@ -5382,7 +6369,7 @@ namespace NLS::Render::Backend
 #endif
 		}
 
-		std::shared_ptr<NLS::Render::RHI::RHISampler> NativeVulkanExplicitDevice::CreateSampler(const NLS::Render::RHI::SamplerDesc& desc, std::string debugName)
+		std::shared_ptr<NLS::Render::RHISampler> NativeVulkanExplicitDevice::CreateSampler(const NLS::Render::SamplerDesc& desc, std::string debugName)
 		{
 #if NLS_HAS_VULKAN
 			if (m_device == nullptr)
@@ -5394,44 +6381,44 @@ namespace NLS::Render::Backend
 #endif
 		}
 
-		std::shared_ptr<NLS::Render::RHI::RHIBindingLayout> NativeVulkanExplicitDevice::CreateBindingLayout(const NLS::Render::RHI::RHIBindingLayoutDesc& desc)
+		std::shared_ptr<NLS::Render::RHIBindingLayout> NativeVulkanExplicitDevice::CreateBindingLayout(const NLS::Render::RHIBindingLayoutDesc& desc)
 		{
 			return std::make_shared<NativeVulkanBindingLayout>(m_device, desc);
 		}
 
-		std::shared_ptr<NLS::Render::RHI::RHIBindingSet> NativeVulkanExplicitDevice::CreateBindingSet(const NLS::Render::RHI::RHIBindingSetDesc& desc)
+		std::shared_ptr<NLS::Render::RHIBindingSet> NativeVulkanExplicitDevice::CreateBindingSet(const NLS::Render::RHIBindingSetDesc& desc)
 		{
 			return std::make_shared<NativeVulkanBindingSet>(m_device, desc);
 		}
 
-		std::shared_ptr<NLS::Render::RHI::RHIPipelineLayout> NativeVulkanExplicitDevice::CreatePipelineLayout(const NLS::Render::RHI::RHIPipelineLayoutDesc& desc)
+		std::shared_ptr<NLS::Render::RHIPipelineLayout> NativeVulkanExplicitDevice::CreatePipelineLayout(const NLS::Render::RHIPipelineLayoutDesc& desc)
 		{
 			return std::make_shared<NativeVulkanPipelineLayout>(m_device, desc);
 		}
 
-		std::shared_ptr<NLS::Render::RHI::RHIShaderModule> NativeVulkanExplicitDevice::CreateShaderModule(const NLS::Render::RHI::RHIShaderModuleDesc& desc)
+		std::shared_ptr<NLS::Render::RHIShaderModule> NativeVulkanExplicitDevice::CreateShaderModule(const NLS::Render::RHIShaderModuleDesc& desc)
 		{
 			return std::make_shared<NativeVulkanShaderModule>(m_device, desc);
 		}
 
-		std::shared_ptr<NLS::Render::RHI::RHIGraphicsPipeline> NativeVulkanExplicitDevice::CreateGraphicsPipeline(const NLS::Render::RHI::RHIGraphicsPipelineDesc& desc)
+		std::shared_ptr<NLS::Render::RHIGraphicsPipeline> NativeVulkanExplicitDevice::CreateGraphicsPipeline(const NLS::Render::RHIGraphicsPipelineDesc& desc)
 		{
 			return std::make_shared<NativeVulkanGraphicsPipeline>(m_device, m_swapchainFormat, desc);
 		}
 
-		std::shared_ptr<NLS::Render::RHI::RHIComputePipeline> NativeVulkanExplicitDevice::CreateComputePipeline(const NLS::Render::RHI::RHIComputePipelineDesc& desc)
+		std::shared_ptr<NLS::Render::RHIComputePipeline> NativeVulkanExplicitDevice::CreateComputePipeline(const NLS::Render::RHIComputePipelineDesc& desc)
 		{
 			return std::make_shared<NativeVulkanComputePipeline>(m_device, desc);
 		}
 
 		void NativeVulkanExplicitDevice::ReadPixels(
-		    const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
+		    const std::shared_ptr<NLS::Render::RHITexture>& texture,
 		    uint32_t x,
 		    uint32_t y,
 		    uint32_t width,
 		    uint32_t height,
-		    NLS::Render::Settings::EPixelDataFormat format,
-		    NLS::Render::Settings::EPixelDataType type,
+		    NLS::Render::EPixelDataFormat format,
+		    NLS::Render::EPixelDataType type,
 		    void* data)
 		{
 #if NLS_HAS_VULKAN
@@ -5440,25 +6427,39 @@ namespace NLS::Render::Backend
 
 			// Get VkImage from the texture
 			auto imgHandle = texture->GetNativeImageHandle();
-			VkImage srcImage = (imgHandle.backend == NLS::Render::RHI::BackendType::Vulkan) ? static_cast<VkImage>(imgHandle.handle) : VK_NULL_HANDLE;
+			VkImage srcImage = (imgHandle.backend == NLS::Render::BackendType::Vulkan) ? static_cast<VkImage>(imgHandle.handle) : VK_NULL_HANDLE;
 			if (srcImage == VK_NULL_HANDLE)
 				return;
 
 			const auto& desc = texture->GetDesc();
-			const auto bytesPerPixel = [srcFormat = desc.format]()
-			{
-				switch (srcFormat)
-				{
-				case NLS::Render::RHI::TextureFormat::RGB8: return 3u;
-				case NLS::Render::RHI::TextureFormat::RGBA16F: return 8u;
-				case NLS::Render::RHI::TextureFormat::RGBA8:
-				default:
-					return 4u;
-				}
-			}();
-			const VkDeviceSize readbackSize = static_cast<VkDeviceSize>(width) * static_cast<VkDeviceSize>(height) * bytesPerPixel;
+            const bool stencilPlane = format == NLS::Render::EPixelDataFormat::STENCIL_INDEX;
+            const bool depthPlane = format == NLS::Render::EPixelDataFormat::DEPTH_COMPONENT;
+            const bool packed = desc.format == NLS::Render::TextureFormat::Depth24Stencil8;
+            if (stencilPlane && (!packed || type != NLS::Render::EPixelDataType::UNSIGNED_BYTE))
+                return;
+            if (depthPlane && ((!packed && desc.format != NLS::Render::TextureFormat::Depth32F) || type != NLS::Render::EPixelDataType::FLOAT))
+                return;
+            const VkImageAspectFlags copyAspect = stencilPlane ? VK_IMAGE_ASPECT_STENCIL_BIT :
+                                                                 (depthPlane ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
+            const VkImageAspectFlags barrierAspect = packed ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : copyAspect;
+            const auto bytesPerPixel = stencilPlane ? 1u : [srcFormat = desc.format]()
+            {
+                switch (srcFormat)
+                {
+                    case NLS::Render::TextureFormat::RGB8:
+                        return 3u;
+                    case NLS::Render::TextureFormat::RGBA16F:
+                        return 8u;
+                    case NLS::Render::TextureFormat::RGBA32F:
+                        return 16u;
+                    case NLS::Render::TextureFormat::RGBA8:
+                    default:
+                        return 4u;
+                }
+            }();
+            const VkDeviceSize readbackSize = static_cast<VkDeviceSize>(width) * static_cast<VkDeviceSize>(height) * bytesPerPixel;
 
-			// Create staging buffer
+            // Create staging buffer
 			VkBuffer readbackBuffer = VK_NULL_HANDLE;
 			VmaAllocation readbackAllocation = VK_NULL_HANDLE;
 			const VkBufferCreateInfo bufferInfo{
@@ -5532,30 +6533,29 @@ namespace NLS::Render::Backend
 					return GetVulkanImageLayout(srcImage, 0u, 0u);
 				switch (texture->GetState())
 				{
-				case NLS::Render::RHI::ResourceState::Present: return VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-				case NLS::Render::RHI::ResourceState::ShaderRead:
-				case NLS::Render::RHI::ResourceState::ShaderReadNonPixel: return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-				case NLS::Render::RHI::ResourceState::RenderTarget: return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-				case NLS::Render::RHI::ResourceState::CopySrc: return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+				case NLS::Render::ResourceState::Present: return VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+				case NLS::Render::ResourceState::ShaderRead:
+				case NLS::Render::ResourceState::ShaderReadNonPixel: return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				case NLS::Render::ResourceState::RenderTarget: return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+				case NLS::Render::ResourceState::CopySrc: return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 				// Readback must restore a legal destination layout. Unknown is a
 				// discard hint for normal FrameGraph barriers, but it cannot be used as
 				// the destination of this copy's restore barrier.
 				default: return VK_IMAGE_LAYOUT_GENERAL;
 				}
 			}();
-			VkImageMemoryBarrier transitionBarrier{
-				VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-				nullptr,
-				0,  // srcAccessMask
-				VK_ACCESS_TRANSFER_READ_BIT,  // dstAccessMask
-				sourceLayout,
-				VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,  // newLayout
-				VK_QUEUE_FAMILY_IGNORED,
-				VK_QUEUE_FAMILY_IGNORED,
-				srcImage,
-				{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
-			};
-			vkCmdPipelineBarrier(
+            VkImageMemoryBarrier transitionBarrier{
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                nullptr,
+                0,                           // srcAccessMask
+                VK_ACCESS_TRANSFER_READ_BIT, // dstAccessMask
+                sourceLayout,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, // newLayout
+                VK_QUEUE_FAMILY_IGNORED,
+                VK_QUEUE_FAMILY_IGNORED,
+                srcImage,
+                {barrierAspect, 0, 1, 0, 1}};
+            vkCmdPipelineBarrier(
 				commandBuffer,
 				VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
 				VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -5565,15 +6565,14 @@ namespace NLS::Render::Backend
 				1, &transitionBarrier);
 
 			// Copy image to buffer
-			const VkBufferImageCopy copyRegion{
-				0,
-				0,
-				0,
-				{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-				{ static_cast<int32_t>(x), static_cast<int32_t>(y), 0 },
-				{ width, height, 1 }
-			};
-			vkCmdCopyImageToBuffer(
+            const VkBufferImageCopy copyRegion{
+                0,
+                0,
+                0,
+                {copyAspect, 0, 0, 1},
+                {static_cast<int32_t>(x), static_cast<int32_t>(y), 0},
+                {width, height, 1}};
+            vkCmdCopyImageToBuffer(
 				commandBuffer,
 				srcImage,
 				VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -5641,21 +6640,27 @@ namespace NLS::Render::Backend
 				vmaMapMemory(m_allocator, readbackAllocation, &mappedData) == VK_SUCCESS)
 			{
 				const VkFormat sourceFormat = ResolveVulkanAttachmentFormat(texture);
-				const bool sourceIsBgra = sourceFormat == VK_FORMAT_B8G8R8A8_UNORM ||
-					sourceFormat == VK_FORMAT_B8G8R8A8_SRGB;
-				if (format == NLS::Render::Settings::EPixelDataFormat::RGB && bytesPerPixel >= 3)
-				{
-					// RGB format: expand from source format to RGB
-					const auto* srcBytes = static_cast<const uint8_t*>(mappedData);
-					auto* dstBytes = static_cast<uint8_t*>(data);
-					for (uint32_t i = 0; i < width * height; ++i)
-					{
-						dstBytes[i * 3 + 0] = srcBytes[i * bytesPerPixel + (sourceIsBgra ? 2u : 0u)];
-						dstBytes[i * 3 + 1] = srcBytes[i * bytesPerPixel + 1u];
-						dstBytes[i * 3 + 2] = srcBytes[i * bytesPerPixel + (sourceIsBgra ? 0u : 2u)];
-					}
-				}
-				else if (sourceIsBgra && bytesPerPixel >= 4u && format == NLS::Render::Settings::EPixelDataFormat::RGBA)
+                const bool sourceIsBgra = sourceFormat == VK_FORMAT_B8G8R8A8_UNORM || sourceFormat == VK_FORMAT_B8G8R8A8_SRGB;
+                if (desc.format == NLS::Render::TextureFormat::RGBA16F && type == NLS::Render::EPixelDataType::FLOAT && format == NLS::Render::EPixelDataFormat::RGBA)
+                {
+                    auto* target = static_cast<float*>(data);
+                    const auto* half = static_cast<const uint16_t*>(mappedData);
+                    for (size_t i = 0; i < static_cast<size_t>(width) * height * 4; ++i)
+                        target[i] = NLS::Render::HalfBitsToFloat(half[i]);
+                }
+                else if (format == NLS::Render::EPixelDataFormat::RGB && bytesPerPixel >= 3)
+                {
+                    // RGB format: expand from source format to RGB
+                    const auto* srcBytes = static_cast<const uint8_t*>(mappedData);
+                    auto* dstBytes = static_cast<uint8_t*>(data);
+                    for (uint32_t i = 0; i < width * height; ++i)
+                    {
+                        dstBytes[i * 3 + 0] = srcBytes[i * bytesPerPixel + (sourceIsBgra ? 2u : 0u)];
+                        dstBytes[i * 3 + 1] = srcBytes[i * bytesPerPixel + 1u];
+                        dstBytes[i * 3 + 2] = srcBytes[i * bytesPerPixel + (sourceIsBgra ? 0u : 2u)];
+                    }
+                }
+                else if (sourceIsBgra && bytesPerPixel >= 4u && format == NLS::Render::EPixelDataFormat::RGBA)
 				{
 					const auto* srcBytes = static_cast<const uint8_t*>(mappedData);
 					auto* dstBytes = static_cast<uint8_t*>(data);
@@ -5690,28 +6695,34 @@ namespace NLS::Render::Backend
 #endif
 		}
 
-		NLS::Render::RHI::RHIReadbackResult NativeVulkanExplicitDevice::ReadPixelsChecked(
-		    const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
+		NLS::Render::RHIReadbackResult NativeVulkanExplicitDevice::ReadPixelsChecked(
+		    const std::shared_ptr<NLS::Render::RHITexture>& texture,
 		    uint32_t x,
 		    uint32_t y,
 		    uint32_t width,
 		    uint32_t height,
-		    NLS::Render::Settings::EPixelDataFormat format,
-		    NLS::Render::Settings::EPixelDataType type,
+		    NLS::Render::EPixelDataFormat format,
+		    NLS::Render::EPixelDataType type,
 		    void* data)
 		{
 			if (texture == nullptr || data == nullptr || width == 0u || height == 0u || m_device == VK_NULL_HANDLE)
-				return { NLS::Render::RHI::RHIReadbackStatusCode::InvalidArgument, "Vulkan ReadPixels arguments are invalid" };
-			const auto nativeHandle = texture->GetNativeImageHandle();
-			if (nativeHandle.backend != NLS::Render::RHI::BackendType::Vulkan || nativeHandle.handle == nullptr)
-				return { NLS::Render::RHI::RHIReadbackStatusCode::InvalidArgument, "Texture has no Vulkan image handle" };
-			ReadPixels(texture, x, y, width, height, format, type, data);
-			return { NLS::Render::RHI::RHIReadbackStatusCode::Success, {} };
-		}
-	}
+				return { NLS::Render::RHIReadbackStatusCode::InvalidArgument, "Vulkan ReadPixels arguments are invalid" };
+            const auto& source = texture->GetDesc();
+            const bool depth = format == NLS::Render::EPixelDataFormat::DEPTH_COMPONENT;
+            const bool stencil = format == NLS::Render::EPixelDataFormat::STENCIL_INDEX;
+            const bool packed = source.format == NLS::Render::TextureFormat::Depth24Stencil8;
+            if ((depth || stencil) && (source.sampleCount != 1 || (depth && ((!packed && source.format != NLS::Render::TextureFormat::Depth32F) || type != NLS::Render::EPixelDataType::FLOAT)) || (stencil && (!packed || type != NLS::Render::EPixelDataType::UNSIGNED_BYTE))))
+                return {NLS::Render::RHIReadbackStatusCode::InvalidArgument, "Unsupported Vulkan depth/stencil readback"};
+            const auto nativeHandle = texture->GetNativeImageHandle();
+            if (nativeHandle.backend != NLS::Render::BackendType::Vulkan || nativeHandle.handle == nullptr)
+                return {NLS::Render::RHIReadbackStatusCode::InvalidArgument, "Texture has no Vulkan image handle"};
+            ReadPixels(texture, x, y, width, height, format, type, data);
+            return {NLS::Render::RHIReadbackStatusCode::Success, {}};
+        }
+        } // namespace
 
 
-	std::shared_ptr<NLS::Render::RHI::RHIDevice> CreateNativeVulkanExplicitDevice(
+	std::shared_ptr<NLS::Render::RHIDevice> CreateNativeVulkanExplicitDevice(
 		VkInstance_T* instance,
 		VkPhysicalDevice_T* physicalDevice,
 		VkDevice_T* device,
@@ -5719,7 +6730,7 @@ namespace NLS::Render::Backend
 		VkSurfaceKHR_T* surface,
 		VkSwapchainKHR_T* swapchain,
 		uint32_t graphicsQueueFamilyIndex,
-		const NLS::Render::RHI::RHIDeviceCapabilities& capabilities,
+		const NLS::Render::RHIDeviceCapabilities& capabilities,
 		const std::string& vendor,
 		const std::string& hardware,
 		bool dynamicRenderingEnabled)
@@ -5741,11 +6752,14 @@ namespace NLS::Render::Backend
 #endif
 
 #if NLS_HAS_VULKAN
-	std::shared_ptr<NLS::Render::RHI::RHIDevice> CreateVulkanRhiDevice(void* platformWindow)
+	std::shared_ptr<NLS::Render::RHIDevice> CreateVulkanRhiDevice(void* platformWindow, void* nativeWindowHandle)
 	{
-		if (platformWindow == nullptr)
+		// S2/D3c: which handle is meaningful depends on the platform -- HWND on Windows, an XID
+		// elsewhere. HasPlatformSurfaceSource encodes that, so this check works on both without an
+		// #ifdef here.
+		if (!HasPlatformSurfaceSource(platformWindow, nativeWindowHandle))
 		{
-			NLS_LOG_ERROR("CreateVulkanRhiDevice: platformWindow is nullptr");
+			NLS_LOG_ERROR("CreateVulkanRhiDevice: no window handle to create a surface from");
 			return nullptr;
 		}
 
@@ -5760,16 +6774,14 @@ namespace NLS::Render::Backend
 			VK_API_VERSION_1_1
 		};
 
-		uint32_t requiredExtensionCount = 0;
-		const char** requiredExtensions = glfwGetRequiredInstanceExtensions(&requiredExtensionCount);
-		if (requiredExtensions == nullptr || requiredExtensionCount == 0u)
+		// S2/D3c: on Windows the two WSI extensions are constants; elsewhere they still come from
+		// on Linux. PlatformInstanceExtensions hides the difference from the caller.
+		std::vector<const char*> instanceExtensions = PlatformInstanceExtensions();
+		if (instanceExtensions.empty())
 		{
-			NLS_LOG_ERROR("CreateVulkanRhiDevice: GLFW did not provide Vulkan WSI instance extensions");
+			NLS_LOG_ERROR("CreateVulkanRhiDevice: no Vulkan WSI instance extensions available");
 			return nullptr;
 		}
-		std::vector<const char*> instanceExtensions;
-		if (requiredExtensions != nullptr)
-			instanceExtensions.assign(requiredExtensions, requiredExtensions + requiredExtensionCount);
 
 		uint32_t availableExtensionCount = 0u;
 		std::vector<VkExtensionProperties> availableExtensions;
@@ -5861,10 +6873,10 @@ namespace NLS::Render::Backend
 
 		// Create surface from window
 		VkSurfaceKHR surface = VK_NULL_HANDLE;
-		GLFWwindow* window = static_cast<GLFWwindow*>(platformWindow);
-		if (glfwCreateWindowSurface(instance, window, nullptr, &surface) != VK_SUCCESS)
+		const VkResult surfaceResult = CreatePlatformSurface(instance, platformWindow, nativeWindowHandle, &surface);
+		if (surfaceResult != VK_SUCCESS)
 		{
-			NLS_LOG_ERROR("CreateVulkanRhiDevice: failed to create Vulkan surface");
+			NLS_LOG_ERROR("CreateVulkanRhiDevice: failed to create Vulkan surface, VkResult=" + std::to_string(surfaceResult));
 			DestroyVulkanDebugMessenger(instance, debugMessenger);
 			vkDestroyInstance(instance, nullptr);
 			return nullptr;
@@ -5988,14 +7000,14 @@ namespace NLS::Render::Backend
 		vkGetDeviceQueue(device, graphicsQueueFamilyIndex, 0, &graphicsQueue);
 
 		// Build capabilities
-		NLS::Render::RHI::RHIDeviceCapabilities capabilities{};
+		NLS::Render::RHIDeviceCapabilities capabilities{};
 		capabilities.backendReady = true;
 		capabilities.supportsGraphics = true;
 		capabilities.supportsCompute = true;
-        capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::DrawIndirect,true);
-        capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::DrawIndexedIndirect,true);
-        capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::DispatchIndirect,true);
-        capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::IndirectFirstInstance,enabledFeatures.drawIndirectFirstInstance == VK_TRUE);
+        capabilities.SetFeature(NLS::Render::RHIDeviceFeature::DrawIndirect,true);
+        capabilities.SetFeature(NLS::Render::RHIDeviceFeature::DrawIndexedIndirect,true);
+        capabilities.SetFeature(NLS::Render::RHIDeviceFeature::DispatchIndirect,true);
+        capabilities.SetFeature(NLS::Render::RHIDeviceFeature::IndirectFirstInstance,enabledFeatures.drawIndirectFirstInstance == VK_TRUE);
 		capabilities.supportsSwapchain = true;
 		capabilities.supportsFramebufferBlit = true;
 		// Vulkan uses the same transfer/blit path for depth resources as the
@@ -6013,18 +7025,18 @@ namespace NLS::Render::Backend
 		capabilities.supportsCentralizedDescriptorManagement = true;
 		capabilities.supportsPipelineStateCache = true;
 		// Independent command pools and explicit planned barriers isolate translation.
-		capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::ParallelCommandRecording, true);
-		capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::ParallelCommandTranslation, true);
+		capabilities.SetFeature(NLS::Render::RHIDeviceFeature::ParallelCommandRecording, true);
+		capabilities.SetFeature(NLS::Render::RHIDeviceFeature::ParallelCommandTranslation, true);
 		capabilities.supportsTransientResourceAllocator = true;
 		capabilities.supportsAsyncReadback = true;
 		capabilities.supportsUIOverlayFrameGraph = true;
 		capabilities.maxTextureDimension2D = 4096;  // Conservative default
 		capabilities.maxColorAttachments = 8;
 		capabilities.SetFeature(
-			NLS::Render::RHI::RHIDeviceFeature::UITextureAtlasRegionUpload,
+			NLS::Render::RHIDeviceFeature::UITextureAtlasRegionUpload,
 			true);
 		capabilities.SetFeature(
-			NLS::Render::RHI::RHIDeviceFeature::RhiTasksMode,
+			NLS::Render::RHIDeviceFeature::RhiTasksMode,
 			true,
 			"Vulkan supports the logical RHI lane on TaskGraph workers: pools are per worker/slot/queue family and vkQueueSubmit is serialized by the lane");
 
@@ -6051,7 +7063,7 @@ namespace NLS::Render::Backend
 			false);
 	}
 #else
-	std::shared_ptr<NLS::Render::RHI::RHIDevice> CreateVulkanRhiDevice(void* /*platformWindow*/)
+	std::shared_ptr<NLS::Render::RHIDevice> CreateVulkanRhiDevice(void* /*platformWindow*/, void* /*nativeWindowHandle*/)
 	{
 		NLS_LOG_WARNING("CreateVulkanRhiDevice: Vulkan not available at build time");
 		return nullptr;

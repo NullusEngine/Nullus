@@ -1,4 +1,8 @@
 #include "ManagedScriptBuildService.h"
+#include "Core/Filesystem/FileSystem.h"
+#include "RepositoryDotnetInvocation.h"
+
+#include "Filesystem/FileSystemQuery.h"
 
 #include "Assets/ArtifactManifest.h"
 #include "Platform/Process/Process.h"
@@ -58,15 +62,18 @@ std::optional<ManagedScriptProjectPaths> ResolveManagedScriptProject(
     if (error)
         normalizedRoot = projectRoot.lexically_normal();
 
-    std::vector<std::filesystem::path> probes;
-    for (auto candidate = normalizedRoot; !candidate.empty(); candidate = candidate.parent_path())
+    // A project-local SDK is an explicit override. Otherwise use the SDK of
+    // this build tool before an unrelated checkout containing the game project.
+    std::vector<std::filesystem::path> probes {normalizedRoot};
+    const auto resourceRoots = NLS::Platform::ResolveInstallResourceRoots();
+    for (auto candidate = resourceRoots.installRoot; !candidate.empty(); candidate = candidate.parent_path())
     {
         probes.push_back(candidate);
         if (candidate == candidate.parent_path())
             break;
     }
-    const auto resourceRoots = NLS::Platform::Process::ResolveInstallResourceRoots();
-    for (auto candidate = resourceRoots.installRoot; !candidate.empty(); candidate = candidate.parent_path())
+
+    for (auto candidate = normalizedRoot.parent_path(); !candidate.empty(); candidate = candidate.parent_path())
     {
         probes.push_back(candidate);
         if (candidate == candidate.parent_path())
@@ -77,7 +84,7 @@ std::optional<ManagedScriptProjectPaths> ResolveManagedScriptProject(
     {
         const auto projectFile =
             candidate / "Managed" / "Nullus.GameScripts" / "Nullus.GameScripts.csproj";
-        if (std::filesystem::is_regular_file(projectFile, error))
+        if (NLS::Core::FilesystemQuery::IsRegularFile(projectFile).value)
         {
             return ManagedScriptProjectPaths {
                 normalizedRoot,
@@ -98,7 +105,9 @@ std::string BuildSourceDigest(
         projectRoot / "Assets",
         managedRoot / "Managed" / "Nullus.EngineScripts" / "Scripts"})
     {
-        if (!std::filesystem::is_directory(directory, error))
+        // `error` is kept: the iterator below takes it.
+        std::error_code error;
+        if (!NLS::Core::FilesystemQuery::IsDirectory(directory).value)
             continue;
         for (const auto& entry : std::filesystem::recursive_directory_iterator(directory, error))
         {
@@ -118,10 +127,10 @@ std::string BuildSourceDigest(
         combined += ReadText(source);
         combined.push_back('\n');
     }
-    const auto bytes = NLS::Core::Assets::ComputeSha256(
+    const auto bytes = NLS::Core::ComputeSha256(
         reinterpret_cast<const uint8_t*>(combined.data()),
         combined.size());
-    return NLS::Core::Assets::ToHexString(bytes);
+    return NLS::Core::ToHexString(bytes);
 }
 
 #if defined(_WIN32)
@@ -262,7 +271,7 @@ std::filesystem::path ManagedScriptBuildService::ResolveRepositoryDotnet(
     }
 
     std::vector<std::filesystem::path> probes;
-    const auto resourceRoots = NLS::Platform::Process::ResolveInstallResourceRoots();
+    const auto resourceRoots = NLS::Platform::ResolveInstallResourceRoots();
     for (auto candidate = resourceRoots.installRoot; !candidate.empty(); candidate = candidate.parent_path())
     {
         probes.push_back(candidate);
@@ -285,7 +294,8 @@ std::filesystem::path ManagedScriptBuildService::ResolveRepositoryDotnet(
 #else
         const auto dotnet = root / "Tools" / "Dotnet" / "linux" / "x64" / "dotnet";
 #endif
-        if (std::filesystem::is_regular_file(dotnet, error))
+        // A probe whose negative outcome is the fallback "dotnet" below, so no reason is surfaced.
+        if (NLS::Core::FilesystemQuery::IsRegularFile(dotnet).value)
             return dotnet;
     }
     return "dotnet";
@@ -305,20 +315,32 @@ std::string ManagedScriptBuildService::BuildCommand(const ManagedScriptBuildRequ
         ? request.projectRoot / "Library" / "ScriptBuild" / "ProjectManaged"
         : request.outputRoot;
     const auto staging = outputRoot / ".staging";
-    const auto cliHome = outputRoot / ".dotnet-home";
+    const auto dotnetStateRoot = outputRoot / ".dotnet-state";
+    const auto cliHome = dotnetStateRoot / "home";
+    const auto scratchRoot = dotnetStateRoot / "temp";
     const auto dotnet = request.dotnetPath.empty()
         ? ResolveRepositoryDotnet(request.projectRoot)
         : request.dotnetPath;
+    const auto dotnetCommand = BuildRepositoryDotnetInvocation(dotnet, request.projectRoot);
 
 #if defined(_WIN32)
     const auto environment =
+        "set \"NLS_DOTNET_STATE_ROOT=" + dotnetStateRoot.string() + "\" && "
         "set \"DOTNET_CLI_HOME=" + cliHome.string() + "\" && "
+        "set \"NUGET_SCRATCH=" + scratchRoot.string() + "\" && "
+        "set \"TEMP=" + scratchRoot.string() + "\" && "
+        "set \"TMP=" + scratchRoot.string() + "\" && "
         "set \"DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1\" && "
         "set \"DOTNET_NOLOGO=1\" && "
         "set \"DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0\" && ";
 #else
     const auto environment =
+        "NLS_DOTNET_STATE_ROOT=" + Quote(dotnetStateRoot) + " "
         "DOTNET_CLI_HOME=" + Quote(cliHome) + " "
+        "NUGET_SCRATCH=" + Quote(scratchRoot) + " "
+        "TEMP=" + Quote(scratchRoot) + " "
+        "TMP=" + Quote(scratchRoot) + " "
+        "TMPDIR=" + Quote(scratchRoot) + " "
         "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 "
         "DOTNET_NOLOGO=1 "
         "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0 ";
@@ -326,11 +348,11 @@ std::string ManagedScriptBuildService::BuildCommand(const ManagedScriptBuildRequ
 
     const auto restore = [&](const std::filesystem::path& project)
     {
-        return environment + Quote(dotnet) + " restore " + Quote(project) + " --nologo";
+        return environment + dotnetCommand + " restore " + Quote(project) + " --nologo";
     };
     const auto build = [&](const std::filesystem::path& project, const std::string& extra)
     {
-        return Quote(dotnet) + " build " + Quote(project) +
+        return dotnetCommand + " build " + Quote(project) +
             " --configuration " + request.configuration +
             " --no-restore --no-incremental --nologo --output " + Quote(staging) + extra;
     };
@@ -381,20 +403,27 @@ ManagedScriptBuildResult ManagedScriptBuildService::Build(const ManagedScriptBui
     const auto staging = outputRoot / ".staging";
     const auto logPath = outputRoot / "last-build.log";
     std::error_code error;
-    std::filesystem::remove_all(staging, error);
-    std::filesystem::create_directories(staging, error);
-    if (error)
+    // The removal's own result was discarded; the create below is what this branch reports.
+    (void)NLS::Core::GetFileSystem().Delete(staging.string(), /*recurse=*/true);
+    std::string directoryDiagnostics;
+    if (!NLS::Core::GetFileSystem().CreatePath(staging.string(), &directoryDiagnostics))
+
     {
-        result.output = "Unable to create managed build output: " + error.message();
+        result.output = "Unable to create managed build output: " + directoryDiagnostics;
         return result;
     }
-    std::filesystem::remove(outputRoot / "last-failure.sarif", error);
+    // The result was cleared on the next line, so it bought only the non-throwing overload.
+    (void)NLS::Core::GetFileSystem().Delete((outputRoot / "last-failure.sarif").string(),
+        /*recurse=*/false);
     error.clear();
 
     const auto dotnet = request.dotnetPath.empty()
         ? ResolveRepositoryDotnet(request.projectRoot)
         : request.dotnetPath;
-    if (dotnet != std::filesystem::path("dotnet") && !std::filesystem::exists(dotnet))
+    // The path comparison stays first: an explicitly-set "dotnet" must not be queried as a
+    // relative path, and short-circuit order decides that.
+    if (dotnet != std::filesystem::path("dotnet")
+        && !NLS::Core::FilesystemQuery::Exists(dotnet).value)
     {
         result.output = "Repository-local .NET SDK was not found: " + dotnet.string();
         return result;
@@ -417,7 +446,8 @@ ManagedScriptBuildResult ManagedScriptBuildService::Build(const ManagedScriptBui
     const auto require = [&](const char* name)
     {
         const auto path = staging / name;
-        if (!std::filesystem::is_regular_file(path, error))
+        // The message below already names the problem, so the reason is not duplicated here.
+        if (!NLS::Core::FilesystemQuery::IsRegularFile(path).value)
         {
             result.output += "\nManaged build completed but '" + std::string(name) + "' was missing.";
             result.exitCode = -1;

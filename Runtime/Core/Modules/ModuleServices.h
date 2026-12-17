@@ -1,10 +1,11 @@
 #pragma once
 #include "ModuleSystem.h"
 #include "Core/ServiceLocator.h"
+#include "Containers/Vector.h"
 #include <stdexcept>
 #include <filesystem>
 
-namespace NLS::Core::Modules
+namespace NLS::Core
 {
 struct ScriptModuleProvider
 {
@@ -16,6 +17,8 @@ struct HostLifecycle
 {
     std::function<bool(LoadingPhase)> advance;
     std::function<void()> close;
+    std::function<bool()> projectSwitchPending;
+    std::function<void()> cancelProjectSwitch;
 };
 inline void AdvanceHostPhase(LoadingPhase phase)
 {
@@ -30,6 +33,7 @@ class RuntimeExtensionService
 {
 public:
     explicit RuntimeExtensionService(ExtensionRegistry& registry) : m_registry(registry) {}
+    ~RuntimeExtensionService() = default;
     bool Prepare()
     {
         return !ServiceLocator::Contains<HostLifecycle>() || ServiceLocator::Get<HostLifecycle>().advance(LoadingPhase::PrePlay);
@@ -55,6 +59,6 @@ private:
     ExtensionRegistry& m_registry;
     bool m_active = false;
     uint64_t m_revision=UINT64_MAX;
-    std::vector<std::string> m_ids;
+    NLS::Vector<std::string, NLS::Base::AllocationCategory::Engine> m_ids;
 };
 }

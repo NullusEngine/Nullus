@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-namespace NLS::Base::Jobs
+namespace NLS::Base
 {
     NLS_BASE_API bool InitializeJobSystem(const JobSystemConfig& config = {});
     NLS_BASE_API bool TryInitializeJobSystem(const JobSystemConfig& config = {});
@@ -208,8 +208,6 @@ namespace NLS::Base::Jobs
     NLS_BASE_API void ResetJobSystemForTesting();
 #endif
 
-    namespace Internal
-    {
         /** Shared engine consumers retain the one foreground scheduler. The
          * first configuration wins until the last owner releases it. */
         NLS_BASE_API bool AcquireJobSystem(const JobSystemConfig& config);
@@ -260,5 +258,4 @@ namespace NLS::Base::Jobs
         NLS_BASE_API bool IsCurrentJobWorkerHandle(JobHandle handle);
         NLS_BASE_API JobHandle GetCurrentJobWorkerHandle();
         NLS_BASE_API bool DoesJobDependencyChainContainCurrentWorker(JobHandle handle);
-    }
 }

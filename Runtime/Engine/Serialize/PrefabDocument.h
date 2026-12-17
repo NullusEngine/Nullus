@@ -6,12 +6,11 @@
 #include "Serialize/ObjectGraphDocument.h"
 #include "Serialize/SerializationDiagnostic.h"
 
-namespace NLS::Engine::Serialize
+namespace NLS::Engine
 {
     struct PrefabDocument
     {
         ObjectGraphDocument graph;
-        ObjectIdentifier basePrefab;
     };
 
     struct PrefabInstantiationResult

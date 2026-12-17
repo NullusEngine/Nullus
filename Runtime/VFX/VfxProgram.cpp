@@ -146,7 +146,7 @@ float RandomFloat(uint64_t particle, uint32_t seed, uint32_t stream, uint64_t ti
 bool EmitterScript::Initialize(std::vector<Attribute> attributes, const Program& update, const Program& spawn)
 {
     std::string error;
-    if (!Typed::ValidateBytecodeProgram(update, m_types, error) || !Typed::ValidateBytecodeProgram(spawn, m_types, error))
+    if (!ValidateBytecodeProgram(update, m_types, error) || !ValidateBytecodeProgram(spawn, m_types, error))
         return false;
     ParticleDataSet data;
     try
@@ -158,9 +158,9 @@ bool EmitterScript::Initialize(std::vector<Attribute> attributes, const Program&
         return false;
     }
     std::vector<int32_t> bindings, spawnBindings;
-    if (!Typed::BindBytecodeAttributes(update, data, bindings, error) || !Typed::BindBytecodeAttributes(spawn, data, spawnBindings, error) || !data.Spawn(1))
+    if (!BindBytecodeAttributes(update, data, bindings, error) || !BindBytecodeAttributes(spawn, data, spawnBindings, error) || !data.Spawn(1))
         return false;
-    if (!Typed::ExecuteParticleProgram(spawn, data, 0, 1, {}, error, spawnBindings))
+    if (!ExecuteParticleProgram(spawn, data, 0, 1, {}, error, spawnBindings))
         return false;
     std::set<std::string> writes;
     for (const auto* program : {&update, &spawn})
@@ -187,7 +187,7 @@ bool EmitterScript::Reset(const ExecutionContext& context)
         return false;
     }
     std::string error;
-    return m_data.Spawn(1) && Typed::ExecuteParticleProgram(m_spawn, m_data, 0, 1, context, error, m_spawnBindings);
+    return m_data.Spawn(1) && ExecuteParticleProgram(m_spawn, m_data, 0, 1, context, error, m_spawnBindings);
 }
 bool EmitterScript::HasWrite(std::string_view name) const
 {
@@ -198,7 +198,7 @@ bool EmitterScript::Tick(const ExecutionContext& context)
     if (m_update.instructions.empty())
         return true;
     std::string error;
-    return Typed::ExecuteParticleProgram(m_update, m_data, 0, 1, context, error, m_bindings);
+    return ExecuteParticleProgram(m_update, m_data, 0, 1, context, error, m_bindings);
 }
 float EmitterScript::Read(std::string_view name,float fallback) const
 {

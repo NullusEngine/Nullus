@@ -1,8 +1,12 @@
 #pragma once
+#include "CollisionFiltering.h"
 
 #include "PhysicsDef.h"
 #include "PhysicsAccess.h"
 #include "PhysicsQuery.h"
+#include "JointSettings.h"
+#include "OneWaySurface2D.h"
+#include "CharacterSettings.h"
 #include <Math/Vector2.h>
 #include <compare>
 #include <cstdint>
@@ -10,8 +14,9 @@
 #include <span>
 #include <string>
 #include <vector>
+#include <array>
 
-namespace NLS::Base::TaskGraph { class TaskGraph; }
+namespace NLS::Base { class TaskGraph; }
 
 namespace NLS::Physics
 {
@@ -30,13 +35,16 @@ struct ShapeHandle2D
     auto operator<=>(const ShapeHandle2D&) const = default;
 };
 enum class BodyType2D : uint8_t { Static, Dynamic, Kinematic };
+using JointState2D=JointStateSnapshot<JointHandle2D,BodyHandle2D,Maths::Vector2,float>;
+using CharacterState2D=CharacterStateSnapshot<CharacterHandle2D,BodyHandle2D,ShapeHandle2D,Maths::Vector2>;
+using CharacterHit2D=CharacterHitSnapshot<CharacterHandle2D,BodyHandle2D,ShapeHandle2D,Maths::Vector2>;
 enum class ForceMode2D : uint8_t { Force, Acceleration, Impulse, VelocityChange };
 struct WorldSettings2D
 {
     Maths::Vector2 gravity{0, -9.81f};
     uint32_t solverSubsteps = 4;
     uint32_t workerCount = 0;
-    std::shared_ptr<Base::TaskGraph::TaskGraph> tasks;
+    std::shared_ptr<Base::TaskGraph> tasks;
 };
 struct BodySettings2D
 {
@@ -88,12 +96,49 @@ struct QueryHit2D
     bool hasPointAndNormal = false;
     uint32_t subShapeId = 0;
 };
+
+// New shape-query DTO preserves the legacy QueryHit2D layout and ABI.
+struct ShapeQueryHit2D
+{
+    BodyHandle2D body;
+    ShapeHandle2D shape;
+    uint64_t owner = 0;
+    Maths::Vector2 position, normal;
+    float distance = 0, fraction = 0;
+    bool hasPointAndNormal = false;
+    uint32_t subShapeId = 0;
+    bool initialOverlap = false;
+};
+enum class QueryGeometryType2D : uint8_t { Circle, Box, Capsule, ConvexPolygon, Shape };
+struct QueryGeometry2D
+{
+    QueryGeometryType2D type = QueryGeometryType2D::Circle;
+    Maths::Vector2 halfExtents{0.5f,0.5f};
+    float radius = 0.5f, halfHeight = 0.5f;
+    std::vector<Maths::Vector2> vertices;
+    ShapeHandle2D shape;
+    bool includeInitialOverlaps = true;
+};
 struct PhysicsStatistics2D
 {
     uint64_t stepIndex = 0;
     uint32_t bodyCount = 0, shapeCount = 0, activeBodyCount = 0, sleepingBodyCount = 0;
     uint32_t contactCount = 0, jointCount = 0;
     double stepMilliseconds = 0;
+};
+
+struct ContactEvent2D
+{
+    BodyHandle2D first,second;
+    ShapeHandle2D firstShape,secondShape;
+    uint64_t firstOwner=0,secondOwner=0,stepIndex=0;
+    uint32_t firstSubShapeId=0,secondSubShapeId=0;
+    ContactPhase phase=ContactPhase::Enter;
+    bool trigger=false;
+    struct Point { Maths::Vector2 position,normal,impulse; float separation=0; };
+    std::array<Point,2> points{};
+    uint32_t pointCount=0;
+    bool hasContactData=false,hasImpulseData=false;
 };
 
 // Public coordinates are meters; rotations and angular velocities use radians.
@@ -135,8 +180,40 @@ public:
     bool SetSolverSubsteps(uint32_t subdivisions);
     uint32_t GetSolverSubsteps() const;
     void Step(float fixedDeltaTime);
+    std::vector<ContactEvent2D> TakeContactEvents();
+    std::vector<ActivationEvent<BodyHandle2D>> TakeActivationEvents();
+    CollisionLayerMatrix GetCollisionLayers() const;
+    bool SetCollisionLayers(const CollisionLayerMatrix& matrix);
+    bool SetCollisionIgnored(BodyHandle2D first,BodyHandle2D second,bool ignored);
+    bool IsCollisionIgnored(BodyHandle2D first,BodyHandle2D second) const;
+    JointHandle2D CreateJoint(BodyHandle2D first,BodyHandle2D second,const JointSettings2D& settings,std::string& error);
+    bool UpdateJoint(JointHandle2D joint,const JointSettings2D& settings,std::string& error);
+    bool Remove(JointHandle2D joint);
+    bool IsValid(JointHandle2D joint) const;
+    bool GetJointState(JointHandle2D joint,JointState2D& state) const;
+    bool GetJointSettings(JointHandle2D joint,JointSettings2D& settings) const;
+    uint32_t GetJointCount() const;
+    std::vector<JointState2D> TakeJointBreakEvents();
+    bool SetOneWaySurface(ShapeHandle2D shape,const OneWaySurface2D& settings,std::string& error);
+    bool GetOneWaySurface(ShapeHandle2D shape,OneWaySurface2D& settings) const;
+    bool SetOneWayIgnored(BodyHandle2D body,bool ignored);
+    bool IsOneWayIgnored(BodyHandle2D body) const;
+    OneWayDiagnostics2D GetOneWayDiagnostics() const;
+    CharacterHandle2D CreateCharacter(Maths::Vector2 foot,const CharacterSettings& settings,std::string& error);
+    bool UpdateCharacter(CharacterHandle2D character,const CharacterSettings& settings,std::string& error);
+    bool Remove(CharacterHandle2D character);
+    bool IsValid(CharacterHandle2D character) const;
+    bool GetCharacterState(CharacterHandle2D character,CharacterState2D& state) const;
+    bool GetCharacterSettings(CharacterHandle2D character,CharacterSettings& settings) const;
+    bool SetCharacterVelocity(CharacterHandle2D character,Maths::Vector2 horizontalVelocity);
+    bool JumpCharacter(CharacterHandle2D character,float speed=-1);
+    bool DropCharacter(CharacterHandle2D character,float seconds=0.2f);
+    bool TeleportCharacter(CharacterHandle2D character,Maths::Vector2 foot,bool keepVelocity=false);
+    uint32_t GetCharacterCount() const;
+    std::vector<CharacterHit2D> TakeCharacterHits();
     PhysicsStatistics2D GetStatistics() const;
     uint64_t GetRevision() const noexcept;
+    uint64_t GetIdentity() const noexcept;
     PhysicsState2D CaptureState() const;
     bool RestoreState(const PhysicsState2D& state, std::string& error);
     [[nodiscard]] std::unique_ptr<PhysicsMutationBatch> BeginMutationBatch();
@@ -152,6 +229,19 @@ public:
         std::vector<QueryHit2D> OverlapCircle(Maths::Vector2 center, float radius) const;
         QueryBufferResult OverlapCircleNonAlloc(Maths::Vector2 center, float radius, std::span<QueryHit2D> output) const;
         bool CircleCast(Maths::Vector2 origin, float radius, Maths::Vector2 direction, float distance, QueryHit2D& hit) const;
+        // Shape templates strip their native local pose. Supply GetShapeWorldPose
+        // for an in-place query; their entire owning body is excluded automatically.
+        bool GetShapeWorldPose(ShapeHandle2D shape, Maths::Vector2& position, float& rotation) const;
+        bool SweepShape(const QueryGeometry2D& geometry, Maths::Vector2 origin, float rotation,
+            Maths::Vector2 direction, float distance, ShapeQueryHit2D& hit, ShapeQueryStatus* status = nullptr) const;
+        std::vector<ShapeQueryHit2D> SweepShapeAll(const QueryGeometry2D& geometry, Maths::Vector2 origin, float rotation,
+            Maths::Vector2 direction, float distance, ShapeQueryStatus* status = nullptr) const;
+        ShapeQueryBufferResult SweepShapeNonAlloc(const QueryGeometry2D& geometry, Maths::Vector2 origin, float rotation,
+            Maths::Vector2 direction, float distance, std::span<ShapeQueryHit2D> output) const;
+        std::vector<ShapeQueryHit2D> OverlapShape(const QueryGeometry2D& geometry, Maths::Vector2 position, float rotation,
+            ShapeQueryStatus* status = nullptr) const;
+        ShapeQueryBufferResult OverlapShapeNonAlloc(const QueryGeometry2D& geometry, Maths::Vector2 position, float rotation,
+            std::span<ShapeQueryHit2D> output) const;
     private:
         struct Impl;
         explicit ReadAccess(std::unique_ptr<Impl> impl);

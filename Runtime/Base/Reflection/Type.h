@@ -10,12 +10,22 @@
 #include "Macros.h"
 
 #include "TypeID.h"
+#include "TypeKind.h"
 #include "TypeConfig.h"
 #include "InvokableConfig.h"
 #include "ArgumentConfig.h"
-#include "JsonConfig.h"
+#if defined(__REFLECTION_PARSER__)
+// Generated headers need the Type declarations, without the JSON and Variant implementations.
+namespace NLS
+{
+class Json;
+}
+#else
+    #include "JsonConfig.h"
+#endif
 
 #include <string>
+#include <string_view>
 #include <vector>
 #include <set>
 #include <functional>
@@ -75,7 +85,7 @@ namespace NLS::meta
             /** @brief Gets all types registered in the main 
              *         reflection database.
              */
-            static List GetTypes(void);
+            static const List &GetTypes(void);
 
             /** @brief Gets a type based on the qualified string name.
              *  @param name Name of the type.
@@ -138,10 +148,26 @@ namespace NLS::meta
              */
             bool IsValid(void) const;
 
+            /** @brief Gets the reflection generation this handle was resolved in.
+             *  Equality includes it, so a handle from an unloaded module does
+             *  not alias a type that later reused the same slot.
+             */
+            unsigned GetGeneration(void) const;
+
             /** @brief Determines if this type is primitive.
              *  @return true if the type is among (int, bool, char, etc).
              */
             bool IsPrimitive(void) const;
+
+            /** @brief Gets the registered byte size of this type.
+             *  @return sizeof of the registered C++ type, or 0 when unknown.
+             *          An array handle reports its element size.
+             */
+            std::uint32_t GetSize(void) const;
+
+            // Scalar JSON conversions are installed by the reflected type.
+            bool HasStringJsonCodec() const;
+            bool CanDeserializeScalarJson(const Json& value) const;
 
             /** @brief Determines if this type is a floating point
              *          float, double, long double, etc.
@@ -170,6 +196,18 @@ namespace NLS::meta
              */
             bool IsClass(void) const;
 
+            /** @brief True for a reflected, non-pointer Object-derived type. */
+            bool IsObject(void) const;
+
+            /** @brief The shared classification every consumer projects onto its
+             *         own enum.
+             *
+             *  Filled once when registration completes, from the reflection
+             *  table plus any kind a module declared for a value type of its
+             *  own. An invalid or unclassified type reports Unknown.
+             */
+            TypeKind GetKind(void) const;
+
             /** @brief Determines if this type is an array type.
              *  @return true if the type is an array type.
              */
@@ -182,7 +220,11 @@ namespace NLS::meta
              *  @return Qualified name of the type as it is declared.
              *          ie - "boost::regex"
              */
-            std::string GetName(void) const;
+            // Returns a reference into the reflection table, which lives at a
+            // stable address inside a deque and is immutable after Freeze. Array
+            // spelling comes from a precomputed member rather than a per-call
+            // concatenation, so callers pay no allocation.
+            const std::string &GetName(void) const;
 
             /** @brief Gets meta data for this type.
              *  @return Meta Data Manager for this type.
@@ -216,32 +258,74 @@ namespace NLS::meta
              */
             const Enum &GetEnum(void) const;
 
+            /** @brief Gets the type declared through ReflectionBase, if any.
+             *  This is the fallback inheritance edge for reflected value types
+             *  that have no generated C++ base-class link.
+             */
+            [[nodiscard]] Type GetReflectedBaseType(void) const;
+
+            /** @brief Parses a scalar attribute/config token into a Variant of
+             *         this exact type. Returns false for unsupported kinds,
+             *         malformed text or values that do not fit the width.
+             */
+            [[nodiscard]] bool TryParseScalar(std::string_view text, Variant &value) const;
+
+            /** @brief Formats a scalar Variant of this exact type as text. */
+            [[nodiscard]] std::string FormatScalar(const Variant &value) const;
+
             ///////////////////////////////////////////////////////////////////
             ///////////////////////////////////////////////////////////////////
 
-            /** @brief Determines if this type derives from the specified 
-             *         runtime type.
+            /** @brief Determines if this type derives from the specified
+             *         runtime type at any depth.
              *  @param other Other class type.
-             *  @return true if both types are class types and this type
-             *          derives from "other".
+             *  @return true when this type is a (transitive) derived class of
+             *          "other". The type itself is not a match; use IsA() for
+             *          the self-inclusive form.
              */
             bool DerivesFrom(const Type &other) const;
 
-            /** @brief Determines if this type derives from the specified 
-             *         runtime type.
-             *  @return true if both types are class types and this type
-             *          derives from "other".
+            /** @brief Determines if this type derives from the specified
+             *         runtime type at any depth.
+             *  @return true when this type is a (transitive) derived class of
+             *          "T". The type itself is not a match.
              */
             template<typename T>
             bool DerivesFrom(void) const;
+
+            /** @brief Determines if this type is the specified type or derives
+             *         from it at any depth.
+             *  @param other Other class type.
+             *  @return true when "*this == other" or DerivesFrom(other).
+             */
+            bool IsA(const Type &other) const;
+
+            /** @brief Self-inclusive form of IsA(const Type &). */
+            template<typename T>
+            bool IsA(void) const;
 
             /** @brief Gets all base classes for this type.
              *  @return Type set of all base classes for this type.
              */
             const Set &GetBaseClasses(void) const;
 
-            /** @brief Gets all classes that derive from this class type.
-             *  @return Type set of all derived classes for this type.
+            /** @brief Gets base types breadth-first: direct bases first,
+             *         then their bases. Excludes this type and repeats none.
+             *  @param transitive When false only the direct bases are returned.
+             */
+            [[nodiscard]] std::vector<Type> GetBaseTypes(bool transitive = true) const;
+
+            /** @brief Gets types that declare this type as a base, directly
+             *         when transitive is false, at any depth otherwise.
+             *         Excludes this type and repeats none.
+             */
+            [[nodiscard]] std::vector<Type> GetDerivedTypes(bool transitive = true) const;
+            TypeKey GetReflectedBaseKey() const;
+            const void* CastToReflectedBase(const Variant& value, TypeKey base) const;
+
+            /** @brief Gets the types that declare this type as a direct base.
+             *  @return Stored direct derived-class edges; no transitive walk.
+             *          Use GetDerivedTypes() for the transitive form.
              */
             const Set &GetDerivedClasses(void) const;
 
@@ -326,7 +410,7 @@ namespace NLS::meta
              *         assuming it's a class type.
              *  @return Set of static methods for this type.
              */
-            std::vector<Function> GetStaticMethods(void) const;
+            const std::vector<Function> &GetStaticMethods(void) const;
 
             /** @brief Gets a static method for this type.
              *  @param name Name of the static method.
@@ -357,6 +441,18 @@ namespace NLS::meta
              */
             const std::vector<Field> &GetFields(void) const;
 
+            /** @brief Gets this type's fields plus every field declared by its
+             *         base classes, in declaration order with base classes first.
+             *
+             *  GetFields() returns only what the type itself declares, so code
+             *  that walks a reflected class to build a schema or a browse tree
+             *  silently misses inherited members. This returns the union.
+             *
+             *  @return Fields of this type and its transitive base classes.
+             *          An invalid or non-class type returns an empty list.
+             */
+            const std::vector<Field> &GetAllFields(void) const;
+
             /** @brief Gets a specific field for this type.
              *  @param name Name of the field.
              *  @return Reference to the field in the reflection database.
@@ -383,7 +479,12 @@ namespace NLS::meta
             template<typename ClassType>
             static Json SerializeJson(const ClassType &instance, bool invokeHook = true);
 
-            Json SerializeJson(const Variant &instance, bool invokeHook = true) const;
+            /// @brief Serializes reflected values using the same field selection throughout the tree.
+            /// @param instance Reflected value matching this type.
+            /// @param invokeHook Whether to run the object's serialization hook.
+            /// @param includeField Optional predicate applied before accessing each reflected member.
+            /// @return JSON representation of the selected fields.
+            Json SerializeJson(const Variant& instance, bool invokeHook = true, bool (*includeField)(const Field&) = nullptr) const;
             Json SerializeJson(const Variant &instance, SerializationGetterOverride getterOverride, bool invokeHook = true) const;
 
             template<typename ClassType>
@@ -415,4 +516,6 @@ namespace NLS::meta
     };
 }
 
-#include "Impl/Type.hpp"
+#if !defined(__REFLECTION_PARSER__)
+    #include "Impl/Type.hpp"
+#endif

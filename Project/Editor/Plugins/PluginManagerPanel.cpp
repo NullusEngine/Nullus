@@ -1,13 +1,24 @@
 #include "PluginManagerPanel.h"
+#include <Plugins/Manifest.h>
+#include <Plugins/PluginManager.h>
 #include "Packages/RemotePackageSources.h"
 #include "Core/EditorTaskProgressService.h"
 #include "Jobs/BackgroundJobQueue.h"
-#include "ImGui/imgui.h"
+#include <UI/Controls/Button.h>
+#include <UI/Controls/Label.h>
+#include <UI/Controls/ScrollView.h>
+#include <UI/Controls/TextField.h>
+#include <UI/Core/IdentityScope.h>
 #include "Platform/Utils/SystemCalls.h"
+#include <Core/Modules/ExtensionRequests.h>
+#include <Core/ServiceLocator.h>
 #include <algorithm>
-#include <cstring>
+#include <array>
+#include <mutex>
+#include <utility>
+#include "Core/Filesystem/FileSystemQuery.h"
 
-namespace NLS::Editor::PluginSupport
+namespace NLS::Editor
 {
 struct PluginManagerPanel::State
 {
@@ -19,7 +30,7 @@ struct PluginManagerPanel::State
     std::string message;
 };
 PluginManagerPanel::PluginManagerPanel(NLS::Plugins::PluginManager& manager, NLS::Plugins::PluginHost& host)
-    : PanelWindow("Plugin Manager",false), m_manager(manager), m_host(host), m_state(std::make_shared<State>())
+    : UI::Panel({"Plugin Manager", "plugin-manager", UI::EPanelDock::Center, false}), m_manager(manager), m_host(host), m_state(std::make_shared<State>())
 {
     try { m_packages = std::make_shared<NLS::Packages::PackageManager>(manager.ProjectRoot()); NLS::Packages::ConfigureRemotePackageSources(*m_packages); m_packages->AddSearchRoot(manager.EnginePluginRoot()); Refresh(); }
     catch (const std::exception& e) { m_state->message = e.what(); }
@@ -35,12 +46,13 @@ void PluginManagerPanel::Start(const std::string& title, std::function<NLS::Pack
         std::shared_ptr<State> state;
         std::shared_ptr<NLS::Packages::PackageManager> packages;
         std::function<NLS::Packages::PackageResult()> operation;
-        Core::EditorTaskHandle task;
+        EditorTaskHandle task;
+        std::filesystem::path engineRoot;
     };
     auto state = m_state;
     auto* work = new Work{state,m_packages,std::move(operation),
-        Core::TryBeginEditorTask(title,"Working",std::nullopt,[state] { state->cancel = true; })};
-    NLS::Base::Jobs::BackgroundJobDesc job;
+        TryBeginEditorTask(title,"Working",std::nullopt,[state] { state->cancel = true; }),m_manager.EnginePluginRoot()};
+    NLS::Base::BackgroundJobDesc job;
     job.debugName = "Plugin package operation"; job.userData = work; job.cancelUserData = work;
     job.function = [](void* data) {
         std::unique_ptr<Work> work(static_cast<Work*>(data));
@@ -48,23 +60,23 @@ void PluginManagerPanel::Start(const std::string& title, std::function<NLS::Pack
         {
             auto result = work->operation();
             auto rows = work->packages->List();
-            auto config = NLS::Plugins::PluginManager::ReadConfiguration(work->packages->Project());
+            auto config = NLS::Plugins::PluginManager::ReadConfiguration(work->packages->Project(),work->engineRoot);
             { std::lock_guard lock(work->state->mutex); work->state->rows = std::move(rows); work->state->config = std::move(config);
               work->state->message = result.succeeded ? "Completed. Code plugin changes take effect after restarting the editor." : result.error; }
-            work->task.Finish(result.succeeded ? Core::EditorTaskState::Succeeded : Core::EditorTaskState::Failed,result.error);
+            work->task.Finish(result.succeeded ? EditorTaskState::Succeeded : EditorTaskState::Failed,result.error);
         }
         catch (const std::exception& e)
-        { std::lock_guard lock(work->state->mutex); work->state->message = e.what(); work->task.Finish(Core::EditorTaskState::Failed,e.what()); }
+        { std::lock_guard lock(work->state->mutex); work->state->message = e.what(); work->task.Finish(EditorTaskState::Failed,e.what()); }
         work->state->busy = false;
     };
     job.cancelFunction = [](void* data) {
         std::unique_ptr<Work> work(static_cast<Work*>(data)); work->state->cancel = true;
-        work->task.Finish(Core::EditorTaskState::Cancelled,"Cancelled"); work->state->busy = false;
+        work->task.Finish(EditorTaskState::Cancelled,"Cancelled"); work->state->busy = false;
     };
-    const auto handle = NLS::Base::Jobs::ScheduleBackgroundJob(job);
+    const auto handle = NLS::Base::ScheduleBackgroundJob(job);
     if (!handle.id)
     {
-        work->task.Finish(Core::EditorTaskState::Failed,"Background scheduler rejected the operation");
+        work->task.Finish(EditorTaskState::Failed,"Background scheduler rejected the operation");
         delete work; m_state->busy = false;
         std::lock_guard lock(m_state->mutex); m_state->message = "Background scheduler is unavailable.";
     }
@@ -73,92 +85,264 @@ void PluginManagerPanel::Refresh()
 {
     Start("Scan plugins",[] { NLS::Packages::PackageResult result; result.succeeded = true; return result; });
 }
-void PluginManagerPanel::OnAfterDrawWidgets()
+
+void PluginManagerPanel::OnOpenChanged(bool opened)
+{
+    if (!opened)
+    {
+        m_pendingInstall.reset();
+        m_pendingApproval.reset();
+    }
+}
+
+void PluginManagerPanel::PrepareContent()
+{
+    ObserveContent(m_state->busy.load(), m_manager.HasPendingProjectSwitch(), m_host.Extensions().Revision());
+    ObserveContent(m_manager.Catalog().Diagnostics());
+    if (NLS::Core::ServiceLocator::Contains<NLS::Core::ExtensionRequests>())
+        ObserveContent(NLS::Core::ServiceLocator::Get<NLS::Core::ExtensionRequests>().Diagnostics());
+    for (const auto& plugin : m_manager.Active())
+    {
+        ObserveContent(plugin.id, plugin.version.String());
+        for (const auto& module : plugin.modules)
+            ObserveContent(m_host.Modules().State(module.descriptor.id));
+    }
+}
+
+std::unique_ptr<UI::UIElement> PluginManagerPanel::BuildContent(float width, float height)
 {
     std::vector<NLS::Plugins::PluginManifest> rows;
     NLS::Plugins::ProjectPluginConfiguration config;
     std::string message;
-    { std::lock_guard lock(m_state->mutex); rows = m_state->rows; config = m_state->config; message = m_state->message;
-      for (const auto& remote : m_state->remote)
-          if (std::none_of(rows.begin(),rows.end(),[&](const auto& local) { return local.id == remote.id && local.version == remote.version && local.source == remote.source; })) rows.push_back(remote); }
-    ImGui::InputText("Search",m_query,sizeof(m_query));
-    const bool busy = m_state->busy.load();
-    ImGui::BeginDisabled(busy || !m_packages);
-    if (ImGui::Button("Rescan")) Refresh(); ImGui::SameLine();
-    if (ImGui::Button("Validate")) { auto p = m_packages; Start("Validate plugins",[p] { return p->Validate(); }); } ImGui::SameLine();
-    if (ImGui::Button("Restore offline")) { auto p = m_packages; Start("Restore plugins",[p] { return p->RestoreOffline(); }); } ImGui::SameLine();
-    if (ImGui::Button("Repair")) { auto p = m_packages; Start("Repair plugins",[p] { return p->Repair(); }); }
-    ImGui::Combo("Source",&m_sourceKind,"Directory\0ZIP\0Git HTTPS\0Nullus HTTPS Registry\0");
-    ImGui::InputText("Package location",m_source,sizeof(m_source));
-    if (m_sourceKind == 2) ImGui::InputText("Full commit",m_revision,sizeof(m_revision));
-    if (m_sourceKind == 3) { ImGui::InputText("Package ID",m_packageId,sizeof(m_packageId)); ImGui::InputText("Version range",m_version,sizeof(m_version)); }
-    if (m_sourceKind == 3 && ImGui::Button("Search Registry") && m_source[0])
     {
-        auto packages = m_packages; auto state = m_state; const std::string source = m_source, query = m_query;
-        Start("Search Registry",[packages,state,source,query] {
-            auto results = packages->SearchRegistry(source,query,&state->cancel);
-            { std::lock_guard lock(state->mutex); state->remote = std::move(results); }
-            NLS::Packages::PackageResult result; result.succeeded = true; return result;
+        std::lock_guard lock(m_state->mutex);
+        rows = m_state->rows;
+        config = m_state->config;
+        message = m_state->message;
+        for (const auto& remote : m_state->remote)
+            if (std::none_of(rows.begin(), rows.end(), [&](const auto& local) {
+                return local.id == remote.id && local.version == remote.version && local.source == remote.source;
+            }))
+                rows.push_back(remote);
+    }
+
+    UI::IdentityScopeGuard panelIdentity(GetContentIdentity());
+    const auto identity = [](std::string_view name) { return UI::IdentityScope::CombineName(name); };
+    auto scroll = std::make_unique<UI::ScrollView>("plugin-manager-content");
+    scroll->SetIdentity(identity("content"));
+    UI::ScrollViewOptions scrollOptions;
+    scrollOptions.region.size = {width, height};
+    scrollOptions.region.border = false;
+    scrollOptions.region.backgroundColor = {0.12f, 0.13f, 0.15f, 1.0f};
+    scroll->Synchronize(scrollOptions);
+    constexpr float margin = 8;
+    float y = margin;
+    auto append = [&](std::unique_ptr<UI::UIElement> element, std::string_view id, float rowHeight) {
+        UI::UILayoutParams layout;
+        layout.mode = UI::UILayoutMode::Absolute;
+        layout.offsetMin = {margin, y};
+        layout.size = {(std::max)(1.0f, width - margin * 2), rowHeight};
+        layout.clipChildren = true;
+        element->SetLayout(layout);
+        element->SetIdentity(identity(id));
+        scroll->AddChild(std::move(element));
+        y += rowHeight + 4;
+    };
+    auto label = [&](const std::string& id, std::string text) {
+        auto element = std::make_unique<UI::Label>(id);
+        const auto lines = 1 + std::count(text.begin(), text.end(), '\n');
+        element->SetText(std::move(text));
+        append(std::move(element), id, 20.0f * static_cast<float>(lines));
+    };
+    auto button = [&](const std::string& id, std::string text, bool enabled, std::function<void()> action) {
+        auto element = std::make_unique<UI::Button>(id);
+        element->SetText(std::move(text));
+        element->SetEnabled(enabled);
+        element->SetBackgroundColor({0.19f, 0.22f, 0.27f, 1.0f});
+        if (enabled)
+            element->AddEventListener(UI::UIEventType::Click, [this, action = std::move(action)](UI::UIEvent&)
+                                      {
+                MarkContentDirty();
+                action(); });
+        append(std::move(element), id, 24);
+    };
+    auto field = [&](const std::string& id, const char* placeholder, std::string& value, uint32_t maxBytes) {
+        auto element = std::make_unique<UI::TextField>(id);
+        UI::TextFieldOptions options;
+        options.placeholder = placeholder;
+        options.filter.maxLengthBytes = maxBytes;
+        options.commitMode = UI::ETextFieldCommitMode::Continuous;
+        element->Synchronize(value, options);
+        element->SetBackgroundColor({0.09f, 0.10f, 0.13f, 1.0f});
+        element->AddEventListener(UI::UIEventType::ValueChanged, [this, &value](UI::UIEvent& event)
+                                  {
+            MarkContentDirty();
+            value = static_cast<const UI::TextField&>(*event.target).GetEditBuffer();
         });
-    }
-    if (ImGui::Button("Install / Update") && m_source[0]) ImGui::OpenPopup("Confirm package installation");
-    if (ImGui::BeginPopupModal("Confirm package installation",nullptr,ImGuiWindowFlags_AlwaysAutoResize))
+        append(std::move(element), id, 24);
+    };
+
+    const bool busy = m_state->busy.load();
+    if (busy) label("busy", "Working...");
+    if (!message.empty()) label("status", std::move(message));
+    if (m_pendingInstall)
     {
-        ImGui::TextWrapped("Install package from %s? Installation keeps new plugins disabled.",m_source);
-        if (ImGui::Button("Install"))
-        {
-            NLS::Packages::PackageRequest request{static_cast<NLS::Packages::PackageSourceKind>(m_sourceKind),m_source};
-            if (m_sourceKind == 2) request.revision = m_revision;
-            if (m_sourceKind == 3) { request.id = m_packageId; request.version = m_version; }
-            request.cancel = &m_state->cancel;
-            auto p = m_packages; auto state = m_state; Start("Install plugin",[p,request,state] { return p->Install(request); }); ImGui::CloseCurrentPopup();
-        }
-        ImGui::SameLine(); if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup(); ImGui::EndPopup();
+        const auto request = *m_pendingInstall;
+        label("install-warning", "Install package from " + request.location + "?\nNew plugins stay disabled.");
+        if (!request.id.empty()) label("install-package", request.id + " " + request.version);
+        if (!request.revision.empty()) label("install-revision", request.revision);
+        button("install-confirm", "Install", !busy && m_packages, [this, request] {
+            auto packages = m_packages;
+            auto state = m_state;
+            auto install = request;
+            install.cancel = &state->cancel;
+            m_pendingInstall.reset();
+            Start("Install plugin", [packages, install, state] { return packages->Install(install); });
+        });
+        button("install-cancel", "Cancel", true, [this] { m_pendingInstall.reset(); });
     }
-    ImGui::Separator();
-    for (const auto& plugin : rows)
+    else if (m_pendingApproval)
     {
-        if (m_query[0] && plugin.id.find(m_query) == std::string::npos && plugin.name.find(m_query) == std::string::npos) continue;
-        const auto key = plugin.id + "@" + plugin.version.String() + "|" + plugin.source;
-        if (ImGui::Selectable((plugin.name + " " + plugin.version.String() + "##" + key).c_str(),m_selected == key))
-        { m_selected = key; std::strncpy(m_source,plugin.source.c_str(),sizeof(m_source)-1); m_source[sizeof(m_source)-1] = 0; }
-        if (m_selected != key) continue;
-        ImGui::Indent(); ImGui::TextUnformatted(plugin.id.c_str()); ImGui::TextWrapped("%s",plugin.description.c_str());
-        ImGui::TextWrapped("Author: %s\nSource: %s\nEngine: %s",plugin.author.c_str(),plugin.source.c_str(),plugin.engineVersion.c_str());
-        for (const auto& warning : plugin.warnings) ImGui::TextWrapped("%s",warning.c_str());
-        if (!std::filesystem::is_regular_file(plugin.root / "plugin.json"))
+        const auto [id, source] = *m_pendingApproval;
+        label("approve-warning", "Allow package build scripts and tools to run?\nContent changes require approval again. Build outputs must be outside the package.");
+        label("approve-package", id + "\n" + source);
+        button("approve-confirm", "Approve source build", !busy && m_packages, [this, id] {
+            auto packages = m_packages;
+            m_pendingApproval.reset();
+            Start("Approve source build", [packages, id] { return packages->ApproveSourceBuild(id); });
+        });
+        button("approve-cancel", "Cancel", true, [this] { m_pendingApproval.reset(); });
+    }
+    else
+    {
+        field("search", "Search", m_query, 255);
+        field("project", "Target project (.nullus or directory)", m_project, 2047);
+        button("switch-project", m_projectRestartRequired ? "Restart into project" : "Switch project",
+            !busy && !m_project.empty() && !m_manager.HasPendingProjectSwitch(), [this] {
+                const auto result = m_manager.RequestProjectSwitch(std::filesystem::u8path(m_project), m_projectRestartRequired);
+                m_projectRestartRequired = result == NLS::Plugins::ProjectSwitchResult::RestartRequired;
+                std::lock_guard lock(m_state->mutex);
+                m_state->message = result == NLS::Plugins::ProjectSwitchResult::Pending
+                    ? "Closing the current project at the application boundary." : m_manager.LastError();
+            });
+
+        const bool available = !busy && m_packages;
+        button("rescan", "Rescan", available, [this] { Refresh(); });
+        auto packageOperation = [&](const std::string& id, const char* title, auto method) {
+            button(id, title, available, [this, title, method] {
+                auto packages = m_packages;
+                Start(title, [packages, method] { return ((*packages).*method)(); });
+            });
+        };
+        packageOperation("validate", "Validate plugins", &Packages::PackageManager::Validate);
+        packageOperation("restore", "Restore offline", &Packages::PackageManager::RestoreOffline);
+        packageOperation("repair", "Repair plugins", &Packages::PackageManager::Repair);
+
+        constexpr std::array sourceNames{"Directory", "ZIP", "Git HTTPS", "Nullus HTTPS Registry"};
+        button("source-kind", "Source: " + std::string(sourceNames[static_cast<size_t>(m_sourceKind)]), available, [this] {
+            m_sourceKind = static_cast<Packages::PackageSourceKind>((static_cast<size_t>(m_sourceKind) + 1) % sourceNames.size());
+        });
+        field("source", "Package location", m_source, 2047);
+        if (m_sourceKind == Packages::PackageSourceKind::Git)
+            field("commit", "Full commit", m_revision, 64);
+        if (m_sourceKind == Packages::PackageSourceKind::Registry)
         {
-            ImGui::TextUnformatted("Available in Registry. TLS and SHA-256 verify transport and content; publisher signatures are not available.");
-            if (ImGui::Button("Use this version"))
-            { std::strncpy(m_packageId,plugin.id.c_str(),sizeof(m_packageId)-1); const auto version = plugin.version.String(); std::strncpy(m_version,version.c_str(),sizeof(m_version)-1); m_sourceKind = 3; }
-            ImGui::Unindent(); continue;
+            field("package", "Package ID", m_packageId, 255);
+            field("version", "Version range", m_version, 127);
+            button("search-registry", "Search registry", available && !m_source.empty(), [this] {
+                auto packages = m_packages;
+                auto state = m_state;
+                Start("Search Registry", [packages, state, source = m_source, query = m_query] {
+                    auto results = packages->SearchRegistry(source, query, &state->cancel);
+                    std::lock_guard lock(state->mutex);
+                    state->remote = std::move(results);
+                    Packages::PackageResult result;
+                    result.succeeded = true;
+                    return result;
+                });
+            });
         }
-        const bool desired = config.enabled.count(plugin.id) && config.enabled.at(plugin.id);
-        const auto active = std::find_if(m_manager.Active().begin(),m_manager.Active().end(),[&](const auto& p) { return p.id == plugin.id; });
-        ImGui::Text("Target: %s | Running: %s",desired ? "Enabled" : "Disabled",active != m_manager.Active().end() ? active->version.String().c_str() : "No");
-        if (desired != (active != m_manager.Active().end()) || (active != m_manager.Active().end() && active->version != plugin.version)) ImGui::TextUnformatted("Restart required");
-        const auto id = plugin.id; auto p = m_packages;
-        if (ImGui::Button(desired ? "Disable" : "Enable")) Start(desired ? "Disable plugin" : "Enable plugin",[p,id,desired] { return p->SetEnabled(id,!desired); });
-        ImGui::SameLine(); if (ImGui::Button("Uninstall")) Start("Uninstall plugin",[p,id] { return p->Uninstall(id); });
-        ImGui::SameLine(); if (ImGui::Button("Open directory")) NLS::Platform::SystemCalls::OpenFile(plugin.root.string());
-        if (std::any_of(plugin.modules.begin(),plugin.modules.end(),[](const auto& m) { return !m.sourceTarget.empty(); }))
-        {
-            if (ImGui::Button("Review / approve source build")) ImGui::OpenPopup("Approve source build");
-            if (ImGui::BeginPopupModal("Approve source build",nullptr,ImGuiWindowFlags_AlwaysAutoResize))
+        button("install-review", "Install / Update", available && !m_source.empty(), [this] {
+            Packages::PackageRequest request{m_sourceKind, m_source};
+            if (m_sourceKind == Packages::PackageSourceKind::Git) request.revision = m_revision;
+            if (m_sourceKind == Packages::PackageSourceKind::Registry)
             {
-                ImGui::TextWrapped("Allow build scripts and tools shipped in this package to run? Package content changes require approval again. Build outputs must be outside the package.\n%s",plugin.source.c_str());
-                if (ImGui::Button("Approve")) { Start("Approve source build",[p,id] { return p->ApproveSourceBuild(id); }); ImGui::CloseCurrentPopup(); }
-                ImGui::SameLine(); if (ImGui::Button("Cancel approval")) ImGui::CloseCurrentPopup(); ImGui::EndPopup();
+                request.id = m_packageId;
+                request.version = m_version;
             }
+            m_pendingInstall = std::move(request);
+        });
+
+        for (const auto& plugin : rows)
+        {
+            if (!m_query.empty() && plugin.id.find(m_query) == std::string::npos && plugin.name.find(m_query) == std::string::npos)
+                continue;
+            const auto version = plugin.version.String();
+            const auto key = plugin.id + "@" + version + "|" + plugin.source;
+            button("row/" + key, plugin.name + " " + version, !busy, [this, key, source = plugin.source] {
+                m_selected = key;
+                m_source = source;
+            });
+            if (m_selected != key) continue;
+
+            label("plugin-id", plugin.id);
+            label("description", plugin.description);
+            label("metadata", "Author: " + plugin.author + "\nSource: " + plugin.source + "\nEngine: " + plugin.engineVersion);
+            for (size_t i = 0; i < plugin.warnings.size(); ++i)
+                label("warning/" + std::to_string(i), plugin.warnings[i]);
+            if (!NLS::Core::FilesystemQuery::IsRegularFile(plugin.root / "plugin.json").value)
+            {
+                label("remote", "Available in Registry. TLS and SHA-256 verify transport and content. Publisher signatures are unavailable.");
+                button("choose-version", "Use this version", available, [this, id = plugin.id, version] {
+                    m_packageId = id;
+                    m_version = version;
+                    m_sourceKind = Packages::PackageSourceKind::Registry;
+                });
+                continue;
+            }
+            const bool desired = config.enabled.contains(plugin.id) && config.enabled.at(plugin.id);
+            const auto& activePlugins = m_manager.Active();
+            const auto active = std::find_if(activePlugins.begin(), activePlugins.end(), [&](const auto& p) { return p.id == plugin.id; });
+            const bool loaded = active != activePlugins.end();
+            label("active", std::string("Target: ") + (desired ? "Enabled" : "Disabled") + " | Running: " +
+                (loaded ? active->version.String() : "No"));
+            if (desired != loaded || (loaded && active->version != plugin.version)) label("restart", "Restart required");
+            button("enable", desired ? "Disable" : "Enable", available, [this, id = plugin.id, desired] {
+                auto packages = m_packages;
+                Start(desired ? "Disable plugin" : "Enable plugin", [packages, id, desired] { return packages->SetEnabled(id, !desired); });
+            });
+            button("uninstall", "Uninstall", available, [this, id = plugin.id] {
+                auto packages = m_packages;
+                Start("Uninstall plugin", [packages, id] { return packages->Uninstall(id); });
+            });
+            button("open-directory", "Open directory", true, [root = plugin.root] { Platform::SystemCalls::OpenFile(root.string()); });
+            if (std::any_of(plugin.modules.begin(), plugin.modules.end(), [](const auto& module) { return !module.sourceTarget.empty(); }))
+                button("approve-review", "Review source build", available, [this, id = plugin.id, source = plugin.source] {
+                    m_pendingApproval.emplace(id, source);
+                });
+            for (size_t i = 0; i < plugin.modules.size(); ++i)
+            {
+                const auto& module = plugin.modules[i];
+                label("module/" + std::to_string(i), "Module: " + module.name + " (state " +
+                    std::to_string(static_cast<int>(m_host.Modules().State(module.descriptor.id))) + ")");
+            }
+            for (const auto& dependency : plugin.dependencies)
+                label("requires/" + dependency.id, "Requires: " + dependency.id + " " + dependency.version);
+            for (const auto& other : rows)
+                if (std::any_of(other.dependencies.begin(), other.dependencies.end(), [&](const auto& dependency) { return dependency.id == plugin.id; }))
+                    label("required-by/" + other.id, "Required by: " + other.id);
         }
-        for (const auto& module : plugin.modules) ImGui::BulletText("Module: %s (state %d)",module.name.c_str(),static_cast<int>(m_host.Modules().State(module.descriptor.id)));
-        for (const auto& dependency : plugin.dependencies) ImGui::BulletText("Requires: %s %s",dependency.id.c_str(),dependency.version.c_str());
-        for (const auto& other : rows) for (const auto& dependency : other.dependencies) if (dependency.id == plugin.id) ImGui::BulletText("Required by: %s",other.id.c_str());
-        ImGui::Unindent();
+        const auto& diagnostics = m_manager.Catalog().Diagnostics();
+        for (size_t i = 0; i < diagnostics.size(); ++i)
+            label("catalog/" + std::to_string(i), diagnostics[i]);
+        if (NLS::Core::ServiceLocator::Contains<NLS::Core::ExtensionRequests>())
+        {
+            const auto& diagnostics = NLS::Core::ServiceLocator::Get<NLS::Core::ExtensionRequests>().Diagnostics();
+            for (size_t i = 0; i < diagnostics.size(); ++i)
+                label("extension/" + std::to_string(i), diagnostics[i]);
+        }
     }
-    ImGui::EndDisabled();
-    if (busy) ImGui::TextUnformatted("Working...");
-    if (!message.empty()) ImGui::TextWrapped("%s",message.c_str());
-    for (const auto& diagnostic : m_manager.Catalog().Diagnostics()) ImGui::TextWrapped("%s",diagnostic.c_str());
+    scroll->SetContentExtent({width, y + margin});
+    return scroll;
 }
 }

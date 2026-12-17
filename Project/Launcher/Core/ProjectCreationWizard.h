@@ -23,7 +23,7 @@ struct ProjectCreationConfig
     std::string projectLocation;
     std::string templateId; // Template directory name (empty = no template content)
     std::string editorExecutablePath;
-    Render::Settings::EGraphicsBackend selectedBackend = Render::Settings::GetPlatformDefaultGraphicsBackend();
+    Render::EGraphicsBackend selectedBackend = Render::GetPlatformDefaultGraphicsBackend();
     int windowWidth = 1280;
     int windowHeight = 720;
     bool vsync = true;
@@ -38,34 +38,7 @@ struct ProjectCreationValidationResult
     bool requiresModalPrompt = false;
 };
 
-inline ProjectCreationValidationResult ValidateProjectCreationConfig(const ProjectCreationConfig& config)
-{
-    if (config.editorExecutablePath.empty())
-        return { false, LauncherTextKey::WizardEditorVersionRequired, true };
-
-    if (config.projectName.empty())
-        return { false, LauncherTextKey::NameEmpty, false };
-    if (config.projectName.size() > 128)
-        return { false, LauncherTextKey::NameTooLong, false };
-    if (!std::regex_match(config.projectName, std::regex("^[a-zA-Z0-9_-]+$")))
-        return { false, LauncherTextKey::NameInvalid, false };
-    if (config.projectLocation.empty())
-        return { false, LauncherTextKey::LocationEmpty, false };
-    if (!std::filesystem::exists(config.projectLocation))
-        return { false, LauncherTextKey::LocationNotExist, false };
-
-    const std::filesystem::path fullProjectPath = std::filesystem::path(config.projectLocation) / config.projectName;
-    if (std::filesystem::exists(fullProjectPath))
-        return { false, LauncherTextKey::DirExistsPrefix, false };
-
-    if (config.windowWidth < 640 || config.windowWidth > 7680 ||
-        config.windowHeight < 480 || config.windowHeight > 4320)
-    {
-        return { false, LauncherTextKey::ResolutionInvalid, false };
-    }
-
-    return { true, LauncherTextKey::MissingText, false };
-}
+ProjectCreationValidationResult ValidateProjectCreationConfig(const ProjectCreationConfig& config);
 
 class ProjectCreationWizard
 {
@@ -128,11 +101,11 @@ private:
     // Available backends for the dropdown
     struct BackendOption
     {
-        Render::Settings::EGraphicsBackend backend;
+        Render::EGraphicsBackend backend;
         const char* label;
     };
     static inline const BackendOption s_backends[] = {
-        {Render::Settings::GetPhase1RequiredRuntimeBackend(), "DirectX 12"},
+        {Render::GetPhase1RequiredRuntimeBackend(), "DirectX 12"},
     };
     static inline const int s_backendCount = 1;
     static inline const int s_sampleCounts[] = {1, 2, 4, 8};

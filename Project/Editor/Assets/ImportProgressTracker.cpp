@@ -1,9 +1,10 @@
 #include "Assets/ImportProgressTracker.h"
 
 #include <algorithm>
+#include <exception>
 #include <utility>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
@@ -25,18 +26,21 @@ bool ImportCancellationToken::IsCancellationRequested() const
 }
 
 ImportJobId ImportProgressTracker::BeginJob(
-    NLS::Core::Assets::AssetId assetId,
+    NLS::Core::AssetId assetId,
     std::string sourcePath,
     std::string targetPlatform,
     const size_t batchTotalAssets)
 {
-    std::vector<Subscriber> subscribers;
-    ImportProgressEvent publishedEvent;
+    bool dispatch = false;
     ImportJobId jobId;
 
     {
         std::lock_guard lock(m_mutex);
-        if (!HasRunningJobsLocked() && GetFinishedBatchAssetCountLocked(m_batchProgress) >= m_batchProgress.totalAssets)
+        // A finished batch is only reset for a genuinely new batch (different
+        // total): retries of the same logical batch must keep monotonic
+        // progress instead of restarting from zero.
+        if (!HasRunningJobsLocked() && GetFinishedBatchAssetCountLocked(m_batchProgress) >= m_batchProgress.totalAssets &&
+            m_batchProgress.totalAssets != batchTotalAssets)
         {
             m_batchProgress = {};
             m_batchProgressByTargetPlatform.clear();
@@ -45,7 +49,8 @@ ImportJobId ImportProgressTracker::BeginJob(
         const auto targetPlatformKey = targetPlatform;
         auto& targetProgress = GetMutableBatchProgressForTargetLocked(targetPlatformKey);
         if (!HasRunningJobsLocked(targetPlatformKey) &&
-            GetFinishedBatchAssetCountLocked(targetProgress) >= targetProgress.totalAssets)
+            GetFinishedBatchAssetCountLocked(targetProgress) >= targetProgress.totalAssets &&
+            targetProgress.totalAssets != batchTotalAssets)
         {
             targetProgress = {};
         }
@@ -65,12 +70,10 @@ ImportJobId ImportProgressTracker::BeginJob(
         targetProgress.activeJob = jobId;
         inserted->second.current.normalizedProgress =
             CalculateTargetBatchProgressLocked(inserted->second.current.targetPlatform);
-        Publish(inserted->second, inserted->second.current);
-        publishedEvent = inserted->second.current;
-        subscribers = m_subscribers;
+        dispatch = Publish(inserted->second, inserted->second.current);
     }
-    for (const auto& subscriber : subscribers)
-        subscriber(publishedEvent);
+    if (dispatch)
+        DispatchNotifications();
     return jobId;
 }
 
@@ -80,8 +83,7 @@ void ImportProgressTracker::ReportProgress(
     const double normalizedProgress,
     std::string message)
 {
-    std::vector<Subscriber> subscribers;
-    ImportProgressEvent publishedEvent;
+    bool dispatch = false;
     {
         std::lock_guard lock(m_mutex);
         auto* state = FindJob(jobId);
@@ -97,21 +99,18 @@ void ImportProgressTracker::ReportProgress(
         event.localProgress = state->localProgress;
         event.message = std::move(message);
         event.cancellationRequested = state->cancellation.IsCancellationRequested();
-        Publish(*state, std::move(event));
-        publishedEvent = state->current;
-        subscribers = m_subscribers;
+        dispatch = Publish(*state, std::move(event));
     }
-    for (const auto& subscriber : subscribers)
-        subscriber(publishedEvent);
+    if (dispatch)
+        DispatchNotifications();
 }
 
 void ImportProgressTracker::FinishJob(
     const ImportJobId jobId,
     const ImportJobTerminalStatus status,
-    NLS::Core::Assets::AssetDiagnostics diagnostics)
+    NLS::Core::AssetDiagnostics diagnostics)
 {
-    std::vector<Subscriber> subscribers;
-    ImportProgressEvent publishedEvent;
+    bool dispatch = false;
     {
         std::lock_guard lock(m_mutex);
         auto* state = FindJob(jobId);
@@ -149,7 +148,7 @@ void ImportProgressTracker::FinishJob(
         state->finished = true;
         event.normalizedProgress = CalculateTargetBatchProgressLocked(event.targetPlatform);
         event.localProgress = state->localProgress;
-        Publish(*state, std::move(event));
+        dispatch = Publish(*state, std::move(event));
 
         m_batchProgress.activeJob.reset();
         targetProgress.activeJob.reset();
@@ -159,8 +158,7 @@ void ImportProgressTracker::FinishJob(
             {
                 if (!m_batchProgress.activeJob.has_value())
                     m_batchProgress.activeJob = job.current.jobId;
-                if (job.current.targetPlatform == event.targetPlatform &&
-                    !targetProgress.activeJob.has_value())
+                if (job.current.targetPlatform == state->current.targetPlatform && !targetProgress.activeJob.has_value())
                 {
                     targetProgress.activeJob = job.current.jobId;
                 }
@@ -168,11 +166,9 @@ void ImportProgressTracker::FinishJob(
             if (m_batchProgress.activeJob.has_value() && targetProgress.activeJob.has_value())
                 break;
         }
-        publishedEvent = state->current;
-        subscribers = m_subscribers;
     }
-    for (const auto& subscriber : subscribers)
-        subscriber(publishedEvent);
+    if (dispatch)
+        DispatchNotifications();
 }
 
 std::optional<ImportCancellationTokenHandle> ImportProgressTracker::GetCancellationToken(
@@ -262,7 +258,7 @@ size_t ImportProgressTracker::GetFinishedBatchAssetCountLocked(const ImportBatch
         progress.cancelledAssets;
 }
 
-double ImportProgressTracker::CalculateTargetBatchProgressLocked(const std::string& targetPlatform) const
+double ImportProgressTracker::CalculateTargetBatchProgressLocked(const std::string& targetPlatform)
 {
     const auto found = m_batchProgressByTargetPlatform.find(targetPlatform);
     if (found == m_batchProgressByTargetPlatform.end() || found->second.totalAssets == 0u)
@@ -275,13 +271,15 @@ double ImportProgressTracker::CalculateTargetBatchProgressLocked(const std::stri
             localProgressSum += ClampProgress(job.localProgress);
     }
 
-    const auto& progress = found->second;
+    auto& progress = found->second;
     const auto finishedAssets =
         std::min(GetFinishedBatchAssetCountLocked(progress), progress.totalAssets);
     const auto aggregateProgress =
         (static_cast<double>(finishedAssets) + localProgressSum) /
         static_cast<double>(progress.totalAssets);
-    return ClampProgress(aggregateProgress);
+    progress.highWaterProgress =
+        std::max(progress.highWaterProgress, ClampProgress(aggregateProgress));
+    return progress.highWaterProgress;
 }
 
 ImportBatchProgress& ImportProgressTracker::GetMutableBatchProgressForTargetLocked(
@@ -290,11 +288,43 @@ ImportBatchProgress& ImportProgressTracker::GetMutableBatchProgressForTargetLock
     return m_batchProgressByTargetPlatform[targetPlatform];
 }
 
-void ImportProgressTracker::Publish(ImportJobState& state, ImportProgressEvent event)
+bool ImportProgressTracker::Publish(ImportJobState& state, ImportProgressEvent event)
 {
     event.cancellationRequested = state.cancellation.IsCancellationRequested();
     state.current = event;
     m_eventsByJob[event.jobId.value].push_back(event);
+    if (m_subscribers.empty())
+        return false;
+    m_notifications.emplace_back(std::move(event), m_subscribers);
+    return m_notifications.size() == 1u;
+}
+
+void ImportProgressTracker::DispatchNotifications()
+{
+    std::exception_ptr failure;
+    std::unique_lock lock(m_mutex);
+    while (!m_notifications.empty())
+    {
+        // Keep the front slot until delivery finishes so no concurrent publisher becomes a second dispatcher.
+        auto notification = std::move(m_notifications.front());
+        lock.unlock();
+        for (const auto& subscriber : notification.second)
+        {
+            try
+            {
+                subscriber(notification.first);
+            }
+            catch (...)
+            {
+                if (!failure)
+                    failure = std::current_exception();
+            }
+        }
+        lock.lock();
+        m_notifications.pop_front();
+    }
+    if (failure)
+        std::rethrow_exception(failure);
 }
 
 ImportProgressTracker::ImportJobState* ImportProgressTracker::FindJob(const ImportJobId jobId)

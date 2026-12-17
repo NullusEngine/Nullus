@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <memory>
@@ -12,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace NLS::Base::Profiling
+namespace NLS::Base
 {
 class ProfilerDestinationRegistration final
 {
@@ -154,6 +155,7 @@ using ProfilerDestinationRegistrations =
 
 std::mutex g_profilerMutex;
 std::atomic_bool g_enabled = false;
+std::atomic_bool g_deepProfileEnabled = false;
 ProfilerDestinationRegistrations g_destinations;
 ProfilerDestinationRegistrations g_retiredDestinations;
 ProfilerSessionStats g_stats;
@@ -162,6 +164,13 @@ bool g_hasGpuContext = false;
 thread_local uint32_t g_scopeDepth = 0u;
 thread_local uint32_t g_gpuScopeDepth = 0u;
 thread_local std::string g_threadName;
+thread_local ProfilerThreadRole g_threadRole = ProfilerThreadRole::Unknown;
+
+int64_t NowMicroseconds()
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 const std::string& GetCurrentThreadName()
 {
@@ -183,6 +192,13 @@ bool AcceptsGPUScopes(const ProfilerDestinationState& state)
     return state.enabled &&
         state.availability == ProfilerAvailability::Available &&
         (state.capabilities & ProfilerCapability_GPUScopes) != 0u;
+}
+
+bool AcceptsCounters(const ProfilerDestinationState& state)
+{
+    return state.enabled &&
+        state.availability == ProfilerAvailability::Available &&
+        (state.capabilities & ProfilerCapability_Counters) != 0u;
 }
 
 bool AcceptsGPUContextInitialization(const ProfilerDestinationState& state)
@@ -283,6 +299,21 @@ void IProfilerDestination::SubmitGpuCommandLists(const ProfilerGpuCommandListSub
     (void)event;
 }
 
+void IProfilerDestination::OnCounters(const std::vector<ProfilerCounterSample>& counters)
+{
+    (void)counters;
+}
+
+void IProfilerDestination::OnResolvedGpuSpan(const ProfilerResolvedGpuSpan& span)
+{
+    (void)span;
+}
+
+void IProfilerDestination::OnFlowEvent(const ProfilerFlowSample& flow)
+{
+    (void)flow;
+}
+
 void Profiler::SetEnabled(const bool enabled)
 {
     g_enabled.store(enabled, std::memory_order_release);
@@ -291,6 +322,16 @@ void Profiler::SetEnabled(const bool enabled)
 bool Profiler::IsEnabled()
 {
     return g_enabled.load(std::memory_order_acquire);
+}
+
+void Profiler::SetDeepProfileEnabled(const bool enabled)
+{
+    g_deepProfileEnabled.store(enabled, std::memory_order_release);
+}
+
+bool Profiler::IsDeepProfileEnabled()
+{
+    return g_deepProfileEnabled.load(std::memory_order_acquire);
 }
 
 void Profiler::RegisterDestination(IProfilerDestination& destination)
@@ -426,6 +467,7 @@ void Profiler::ResetForTesting()
         std::lock_guard lock(g_profilerMutex);
         PruneRetiredDestinationsLocked();
         g_enabled.store(false, std::memory_order_release);
+        g_deepProfileEnabled.store(false, std::memory_order_release);
         auto activeRegistrations = std::move(g_destinations);
         RetireRegistrations(activeRegistrations);
         for (const auto& registration : activeRegistrations)
@@ -437,6 +479,7 @@ void Profiler::ResetForTesting()
         g_scopeDepth = 0u;
         g_gpuScopeDepth = 0u;
         g_threadName.clear();
+        g_threadRole = ProfilerThreadRole::Unknown;
     }
 
     WaitForRetiredRegistrations(retiredRegistrations);
@@ -456,11 +499,118 @@ size_t Profiler::GetDestinationCountForTesting()
 
 void Profiler::RegisterThread(const std::string_view name)
 {
-    if (name.empty() || name == g_threadName)
+    RegisterThread(name, ProfilerThreadRole::Unknown);
+}
+
+void Profiler::RegisterThread(const std::string_view name, const ProfilerThreadRole role)
+{
+    if (!name.empty() && name != g_threadName)
+    {
+        g_threadName = std::string(name);
+        // Thread metadata must exist even before a destination or capture is active.
+        TracyProfiler::RegisterThread(g_threadName);
+    }
+    if (role != ProfilerThreadRole::Unknown)
+        g_threadRole = role;
+}
+
+void Profiler::SubmitCounter(const std::string_view name, const std::string_view category, const double value)
+{
+    if (!IsEnabled())
         return;
-    g_threadName = std::string(name);
-    // Thread metadata must exist even before a destination or capture is active.
-    TracyProfiler::RegisterThread(g_threadName);
+
+    ProfilerCounterSample sample;
+    sample.name = name.empty() ? std::string("Counter") : std::string(name);
+    sample.category = std::string(category);
+    sample.value = value;
+
+    auto registrations = GetRegisteredDestinations();
+    uint64_t delivered = 0u;
+    const std::vector<ProfilerCounterSample> batch{sample};
+    for (const auto& registration : registrations)
+    {
+        if (!RegistrationAccepts(registration, AcceptsCounters))
+            continue;
+
+        ProfilerDestinationLease lease(registration);
+        if (!lease)
+            continue;
+        lease->OnCounters(batch);
+        ++delivered;
+    }
+
+    std::lock_guard lock(g_profilerMutex);
+    if (delivered > 0u)
+        ++g_stats.acceptedEventCount;
+    else
+        ++g_stats.droppedEventCount;
+}
+
+void Profiler::SubmitResolvedGpuSpan(ProfilerResolvedGpuSpan span)
+{
+    if (!IsEnabled())
+        return;
+    if (span.name.empty())
+        span.name = "GPU Scope";
+    if (span.threadName.empty())
+        span.threadName = GetCurrentThreadName();
+
+    auto registrations = GetRegisteredDestinations();
+    uint64_t delivered = 0u;
+    for (const auto& registration : registrations)
+    {
+        if (!RegistrationAccepts(registration, AcceptsGPUScopes))
+            continue;
+
+        ProfilerDestinationLease lease(registration);
+        if (!lease)
+            continue;
+        lease->OnResolvedGpuSpan(span);
+        ++delivered;
+    }
+
+    std::lock_guard lock(g_profilerMutex);
+    if (delivered > 0u)
+        ++g_stats.acceptedEventCount;
+    else
+        ++g_stats.droppedEventCount;
+}
+
+std::string Profiler::CurrentThreadName()
+{
+    return GetCurrentThreadName();
+}
+
+void Profiler::SubmitFlowEvent(const std::string_view name, const std::string_view fromThread, const std::string_view toThread)
+{
+    if (!IsEnabled())
+        return;
+
+    ProfilerFlowSample flow;
+    flow.name = name.empty() ? std::string("Flow") : std::string(name);
+    flow.fromThread = fromThread.empty() ? GetCurrentThreadName() : std::string(fromThread);
+    flow.toThread = toThread.empty() ? GetCurrentThreadName() : std::string(toThread);
+    flow.timestampUs = NowMicroseconds();
+
+    auto registrations = GetRegisteredDestinations();
+    uint64_t delivered = 0u;
+    for (const auto& registration : registrations)
+    {
+        if (!RegistrationAccepts(registration, AcceptsCPUScopes))
+            continue;
+
+        ProfilerDestinationLease lease(registration);
+        if (!lease)
+            continue;
+        lease->OnFlowEvent(flow);
+        ++delivered;
+    }
+
+    std::lock_guard lock(g_profilerMutex);
+    if (delivered > 0u)
+        ++g_stats.acceptedEventCount;
+    else
+        ++g_stats.droppedEventCount;
 }
 
 ProfilerScopeEvent Profiler::BeginScope(const std::string_view name, const std::string_view sourceFunction)
@@ -482,7 +632,17 @@ ProfilerScopeEvent Profiler::BeginScope(const std::string_view name, const std::
     event.name = name.empty() ? std::string(sourceFunction) : std::string(name);
     event.sourceFunction = std::string(sourceFunction);
     event.threadName = GetCurrentThreadName();
+    event.threadRole = g_threadRole;
+    event.timestampUs = NowMicroseconds();
     event.depth = g_scopeDepth;
+    if (g_deepProfileEnabled.load(std::memory_order_acquire))
+    {
+        // Skip the profiler-internal frames (capture helper + BeginScope;
+        // the ProfilerScope ctor frame may or may not still be present
+        // depending on inlining) so the user code that entered this scope
+        // is at or near the top of the stack.
+        event.callStack = CaptureProfilerCallStack(32u, 2u);
+    }
 
     if (event.name.empty())
         event.name = "Unnamed Scope";
@@ -575,6 +735,8 @@ ProfilerGpuScopeEvent Profiler::BeginGpuScope(
     event.name = name.empty() ? std::string(sourceFunction) : std::string(name);
     event.sourceFunction = std::string(sourceFunction);
     event.threadName = GetCurrentThreadName();
+    event.threadRole = g_threadRole;
+    event.timestampUs = NowMicroseconds();
     event.depth = g_gpuScopeDepth;
 
     if (event.name.empty())

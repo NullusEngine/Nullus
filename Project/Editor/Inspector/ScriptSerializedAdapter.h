@@ -9,7 +9,7 @@ namespace NLS::Scripting
 class ScriptComponent;
 }
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 // Script-specific presentation sidecar. Serialization and all value edits are
 // owned by the canonical byte-stream SerializedObject; this utility only
@@ -25,4 +25,4 @@ public:
         const NLS::Scripting::ScriptComponent& component,
         PropertyNode& node);
 };
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

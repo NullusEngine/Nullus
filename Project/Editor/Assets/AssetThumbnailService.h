@@ -5,6 +5,7 @@
 #include "Assets/AssetThumbnailCache.h"
 #include "Assets/AssetThumbnailFeatureConfig.h"
 #include "Assets/ArtifactManifest.h"
+#include "Assets/AssetReference.h"
 
 #include <atomic>
 #include <chrono>
@@ -20,29 +21,221 @@
 #include <unordered_set>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 class EditorThumbnailPreviewRenderer;
+class TexturePreviewBlitter;
+struct PendingTexturePreview;
 class IEditorThumbnailPreviewRenderer;
 class ResidentPrefabPreviewRegistry;
 struct EditorThumbnailPreviewResult;
 
 struct AssetThumbnailRequestBuildContext
 {
-    std::unordered_map<std::string, std::optional<NLS::Core::Assets::ArtifactManifest>> artifactManifestsByAssetId;
+    std::unordered_map<std::string, std::optional<NLS::Core::ArtifactManifest>> artifactManifestsByAssetId;
     std::unordered_map<std::string, std::string> fileStampsByPath;
     std::unordered_map<std::string, std::filesystem::path> sourcePathsByProjectAndAssetPath;
-    std::shared_ptr<const AssetDatabaseFacade> assetDatabaseSnapshot;
+    std::shared_ptr<const AssetDatabasePublishedState> assetDatabaseSnapshot;
     std::shared_ptr<ResidentPrefabPreviewRegistry> residentPrefabPreviewRegistry;
     bool deferManifestLookups = false;
     AssetThumbnailFeatureConfig featureConfig;
 };
+
+/// @brief Pixel size of a generated static preview image.
+struct AssetThumbnailImageSize
+{
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+};
+
+/// @brief Computes the static-preview size for a plain texture: keep the
+/// source size when it fits the target box, otherwise fit by the smaller
+/// axis ratio (rounded), then clamp each axis to [2, target].
+/// @param sourceWidth Source width in pixels.
+/// @param sourceHeight Source height in pixels.
+/// @param targetWidth Target box width.
+/// @param targetHeight Target box height.
+/// @return Output image size.
+AssetThumbnailImageSize ComputeStaticPreviewTextureSize(
+    uint32_t sourceWidth,
+    uint32_t sourceHeight,
+    uint32_t targetWidth,
+    uint32_t targetHeight);
+
+/// @brief Computes the static-preview size for a non-polygon sprite:
+/// texture sizing first, then integer upscale so both axes try to reach
+/// 64px (bounded by the target box).
+/// @param sourceWidth Sprite rect width in pixels.
+/// @param sourceHeight Sprite rect height in pixels.
+/// @param targetSize Square target box edge.
+/// @return Output image size.
+AssetThumbnailImageSize ComputeStaticPreviewSpriteSize(
+    uint32_t sourceWidth,
+    uint32_t sourceHeight,
+    uint32_t targetSize);
+
+/// @brief Non-owning view of one layer/face image for preview composition.
+struct AssetThumbnailLayerImage
+{
+    const uint8_t* pixels = nullptr;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint32_t rowPitch = 0u;
+};
+
+/**
+ * @brief Checks whether a normal search result can use the texture object directly.
+ * @param item Published asset and its exact sub-asset identity.
+ * @param sourceBytes Source file size, or no value if the size is unavailable.
+ * @return True only for primary textures within the normal search limit.
+ */
+[[nodiscard]] bool CanUseSearchTextureObject(const AssetBrowserItem& item, std::optional<uint64_t> sourceBytes);
+
+/// @brief Immutable identity of an imported file icon, safe to pass to a decode worker.
+struct AssetFileIconSource
+{
+    NLS::Core::AssetId assetId;
+    std::string artifactPath;
+    std::string subAssetKey;
+
+    /// @brief Identifies the imported icon independently from the full preview.
+    /// @return The content-addressed artifact path qualified by the source identity.
+    [[nodiscard]] std::string CacheKey() const;
+};
+
+/**
+ * @brief Resolves a file icon from a published source without reading the filesystem.
+ * @param item Browser row to display.
+ * @param snapshot Current immutable project catalog.
+ * @return An icon source for an up-to-date primary texture, otherwise no value.
+ */
+std::optional<AssetFileIconSource> ResolveAssetFileIconSource(
+    const AssetBrowserItem& item, const AssetDatabasePublishedState& snapshot);
+
+/**
+ * @brief Resolves a texture reference against its exact published object.
+ * @param reference Field identity, including any sub-asset key and file-local number.
+ * @param snapshot Published catalog used by the project window.
+ * @return The primary texture icon when every specified selector agrees.
+ */
+[[nodiscard]] std::optional<AssetFileIconSource> ResolveAssetFileIconSource(
+    const Core::AssetReference& reference, const AssetDatabasePublishedState& snapshot);
+
+/// @brief Tracks visible references without retaining a picker or its controls.
+class AssetFileIconSubscriptions
+{
+public:
+    /**
+     * @brief Shares an icon read between the current viewports.
+     * @param source Verified asset identity in a published catalog.
+     * @param revision Counter owned by the displayed viewport, released when its rows change.
+     * @return The key shared with the browser texture queue.
+     */
+    [[nodiscard]] std::string Watch(const AssetFileIconSource& source, const std::shared_ptr<uint64_t>& revision);
+
+    /**
+     * @brief Returns the source while at least one picker displays the icon.
+     * @param key File icon cache key.
+     * @return A borrowed source or null when there are no subscribers.
+     */
+    [[nodiscard]] const AssetFileIconSource* Find(const std::string& key) const;
+
+    /**
+     * @brief Invalidates only the viewports displaying the changed icon.
+     * @param key File icon cache key.
+     */
+    void Notify(const std::string& key) const;
+
+    /// @brief Subscribes to a canonical image already scheduled by the thumbnail service.
+    /// @param key Normalized preview image path.
+    /// @param revision Viewport counter released with the displayed rows.
+    void WatchImage(const std::string& key, const std::shared_ptr<uint64_t>& revision);
+
+    /// @brief Checks for a live file icon or preview image consumer.
+    /// @param key Normalized image key.
+    /// @return True if any view still displays the key.
+    [[nodiscard]] bool IsWatched(const std::string& key) const;
+
+    /// @brief Removes closed and scrolled-away viewports.
+    /// @return Keys whose last subscriber was removed.
+    [[nodiscard]] std::vector<std::string> Prune();
+
+    /// @brief Invalidates all picker viewports after a catalog or device change.
+    /// @return File keys to withdraw from the load queue unless a browser still needs them.
+    [[nodiscard]] std::vector<std::string> Clear();
+
+private:
+    struct Entry
+    {
+        AssetFileIconSource source;
+        std::vector<std::weak_ptr<uint64_t>> viewports;
+    };
+    std::unordered_map<std::string, Entry> m_entries;
+};
+
+/// @brief Owned RGBA preview image produced by composition helpers.
+struct AssetThumbnailComposedImage
+{
+    std::vector<uint8_t> pixels;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+};
+
+/**
+ * @brief Reads independently verified texture icon pixels for the browser upload queue.
+ * @param projectRoot Project containing the artifact library.
+ * @param source Published artifact and asset identity.
+ * @return A top-first RGBA image or no value for a missing, legacy or invalid icon.
+ * @note Call from a worker because this opens the artifact file.
+ */
+std::optional<AssetThumbnailComposedImage> ReadAssetFileIcon(
+    const std::filesystem::path& projectRoot, const AssetFileIconSource& source);
+
+/// @brief Stores an object preview supplied by an asset producer using the browser cache.
+/// @param request Browser request for the published main object or sub-asset.
+/// @param image Tightly packed RGBA8 pixels.
+/// @return True when the preview was stored for this revision.
+bool StoreSuppliedAssetThumbnail(const AssetThumbnailRequest& request, const AssetThumbnailComposedImage& image);
+
+/// @brief Composes up to six texture layers into one preview using the 2D-array layout
+/// (1/12 offsets, layer 0 at bottom-left).
+/// @param layers Layer images in array order.
+/// @param targetSize Square canvas edge in pixels.
+/// @return Composed RGBA image, or an empty image for no layers.
+AssetThumbnailComposedImage ComposeLayeredTexturePreview(
+    const std::vector<AssetThumbnailLayerImage>& layers,
+    uint32_t targetSize);
+
+/// @brief Renders a Texture3D preview from its median depth slice,
+/// sized with the plain-texture static-preview rule.
+/// @param slices Depth slices in order.
+/// @param targetSize Square target box edge in pixels.
+/// @return Composed RGBA image, or an empty image for no slices.
+AssetThumbnailComposedImage ComposeTexture3DSlicePreview(
+    const std::vector<AssetThumbnailLayerImage>& slices,
+    uint32_t targetSize);
+
+/// @brief Renders a cubemap preview by projecting six faces onto a sphere
+/// (camera distance 5.3, 15-degree FOV).
+/// @param facesByLayer Faces in +X,-X,+Y,-Y,+Z,-Z order.
+/// @param targetSize Square canvas edge in pixels.
+/// @return Composed RGBA image, or an empty image without six faces.
+AssetThumbnailComposedImage RenderCubemapSpherePreview(
+    const std::vector<AssetThumbnailLayerImage>& facesByLayer,
+    uint32_t targetSize);
 
 struct AssetThumbnailGenerationCancelToken
 {
     std::atomic_bool cancelled {false};
     uint64_t generation = 0u;
 };
+
+/**
+ * @brief Determines whether a thumbnail refers to one mesh in an imported model.
+ * @param request Thumbnail identity and artifact type.
+ * @return True for individual meshes, including generated HLOD proxies.
+ */
+[[nodiscard]] bool IsSingleMeshThumbnailRequest(const AssetThumbnailRequest& request);
 
 enum class AssetThumbnailServiceStatus
 {
@@ -159,11 +352,21 @@ bool PromoteAssetThumbnailResultFromPresentationIndex(
 
 struct ThumbnailGenerationBudget
 {
+    /// @brief One largest supported decoded RGBA source must fit in a fresh frame.
+    static constexpr size_t MaxSourceUploadBytes = 4096u * 4096u * 4u;
+
     size_t previewRenderCountBudget = 1u;
     size_t readbackCountBudget = 1u;
     size_t cacheWriteCountBudget = 1u;
     size_t cpuPreparationByteBudget = SIZE_MAX;
     size_t gpuUploadByteBudget = SIZE_MAX;
+
+    /**
+     * @brief Reserves a single texture blit and its readback together.
+     * @param bytes Size of the decoded RGBA upload after any mip reduction.
+     * @return False without spending any budget if the submission must wait.
+     */
+    bool TryReserveTextureBlit(size_t bytes);
 };
 
 std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItem(
@@ -182,7 +385,7 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItem(
 // freshness match.
 std::string BuildPrefabThumbnailDependencyStamp(
     const std::filesystem::path& projectRoot,
-    const NLS::Core::Assets::AssetId& assetId,
+    const NLS::Core::AssetId& assetId,
     const std::string& sourceAssetPath,
     const std::string& subAssetKey,
     const std::string& artifactPath);
@@ -230,7 +433,15 @@ public:
 
     AssetThumbnailServiceResult RequestAssetPreview(const AssetThumbnailRequest& request);
     AssetThumbnailServiceResult GetAssetPreview(const AssetThumbnailRequest& request);
+
+    /**
+     * @brief Returns the resident 2D texture at its native size or the asset type icon.
+     * @param request Object identity and current artifact or source registration.
+     * @return A pinned texture view or a fallback without enqueuing a preview.
+     * @note Call on the editor thread. Release the result before the texture manager shuts down.
+     */
     AssetThumbnailServiceResult GetMiniThumbnail(const AssetThumbnailRequest& request) const;
+
     bool IsLoadingAssetPreview(const AssetThumbnailRequest& request) const;
 
     AssetThumbnailServiceResult GetThumbnail(const AssetThumbnailRequest& request);
@@ -241,9 +452,9 @@ public:
     std::optional<AssetThumbnailServiceResult> GenerateNextThumbnail(
         IEditorThumbnailPreviewRenderer& previewRenderer,
         bool includeHeavyGpuPreviews = true);
+    /// @brief Starts one queued background job, leaving previews that require a renderer in the render queue.
+    /// @return Whether a job started.
     bool StartNextThumbnailGeneration();
-    bool StartNextThumbnailGeneration(EditorThumbnailPreviewRenderer& previewRenderer);
-    bool StartNextThumbnailGeneration(IEditorThumbnailPreviewRenderer& previewRenderer);
     std::optional<AssetThumbnailServiceResult> ConsumeCompletedThumbnail(
         bool maintainPendingRequests = true);
     bool HasInFlightRequest() const;
@@ -274,6 +485,14 @@ public:
     [[nodiscard]] bool IsPresentationInvalidated(const AssetThumbnailRequest& request) const;
     void PruneInvalidatedPresentationBarrier(const std::string& presentationKey);
 #if defined(NLS_ENABLE_TEST_HOOKS)
+    /**
+     * @brief Backdates a pending GPU readback without changing the timeout policy.
+     * @param request Request currently waiting for GPU readback.
+     * @param age Elapsed time since the first pending result.
+     */
+    void SetGpuPreviewReadbackPendingAgeForTesting(
+        const AssetThumbnailRequest& request,
+        std::chrono::steady_clock::duration age);
     void SetGpuPreviewResourcePendingAgeForTesting(
         const AssetThumbnailRequest& request,
         std::chrono::steady_clock::duration age);
@@ -297,6 +516,13 @@ public:
         const AssetThumbnailRequest& request);
     void QueueTerminalAndLateFreshResultForTesting(
         const AssetThumbnailRequest& request);
+    /// @brief Observes cancellation of the active preview generation without holding the service alive.
+    /// @return The generation token, or null if no generation has started.
+    [[nodiscard]] std::shared_ptr<const AssetThumbnailGenerationCancelToken> GetGenerationTokenForTesting() const
+    {
+        return m_generationCancelToken;
+    }
+
     [[nodiscard]] size_t GetResidentPreviewOwnerCountForTesting() const;
     [[nodiscard]] size_t GetReadyResidentMarkerCountForTesting() const;
 #endif
@@ -322,6 +548,8 @@ private:
         AssetThumbnailRequest request;
         bool requeueOnPending = false;
         bool persistenceOnly = false;
+        std::shared_ptr<PendingTexturePreview> texturePreview;
+        bool textureSubmitted = false;
     };
 
     struct CoalescibleThumbnailRequest
@@ -386,11 +614,23 @@ private:
     };
 
     void WaitForInFlightRequests();
+    /**
+     * @brief Advances a decoded texture through upload, asynchronous readback and encoding.
+     * @param work A request whose current worker has finished.
+     * @param result Receives the terminal result if no further work is pending.
+     * @return True while the service should retain the request.
+     */
+    bool AdvanceTexturePreview(InFlightThumbnailRequest& work, AssetThumbnailServiceResult& result);
+
     void PollCompletedGpuPreviewReadbacks(IEditorThumbnailPreviewRenderer& previewRenderer);
     void TrackGpuPreviewReadbackPending(
         const std::string& cacheKey,
         const AssetThumbnailRequest& request);
     void ClearGpuPreviewReadbackPending(const std::string& cacheKey);
+    bool HasGpuPreviewReadbackTimedOut(const std::string& cacheKey) const;
+    bool ShouldDeferGpuPreviewReadback(
+        const std::string& cacheKey,
+        const IEditorThumbnailPreviewRenderer& previewRenderer) const;
     void ClearPendingQueuedRequests(bool preserveResourceDeadlines = false);
     void ClearPendingQueuedRequestsWithDiagnostics(bool preserveResourceDeadlines = false);
     size_t CountCurrentGenerationInFlightRequests() const;
@@ -400,7 +640,6 @@ private:
     std::optional<CoalescibleThumbnailRequest> FindCoalescibleActiveThumbnailRequest(
         const AssetThumbnailRequest& request) const;
     bool AdoptMatchingInFlightRequest(const std::string& cacheKey);
-    bool StartNextThumbnailGeneration(IEditorThumbnailPreviewRenderer* previewRenderer);
     void PumpDeferredPersistenceTickets();
     bool HasQueuedCacheKeys() const;
     bool HasGpuPreviewResourceContinuation(const std::string& cacheKey) const;
@@ -448,7 +687,7 @@ private:
     std::optional<std::string> PopNextQueuedCacheKey();
     std::optional<std::string> PopNextGpuPreviewCacheKey(
         bool includeHeavyGpuPreviews,
-        bool supportsAsynchronousReadbackPolling);
+        const IEditorThumbnailPreviewRenderer& previewRenderer);
     void RestoreDeferredCacheKeys(std::vector<std::string>& deferredCacheKeys);
     void RemoveQueuedCacheKeyOccurrences(const std::string& cacheKey);
     void ReleaseImportedPrefabThumbnailContinuationOwner(
@@ -572,6 +811,7 @@ private:
     uint64_t m_requestSessionId = 0u;
     uint64_t m_nextRequestRevision = 1u;
     std::shared_ptr<AssetThumbnailGenerationCancelToken> m_generationCancelToken;
+    std::shared_ptr<TexturePreviewBlitter> m_textureBlitter;
     std::vector<InFlightThumbnailRequest> m_inFlightThumbnails;
     std::deque<DeferredPersistenceTicket> m_deferredPersistenceTickets;
     std::unordered_map<

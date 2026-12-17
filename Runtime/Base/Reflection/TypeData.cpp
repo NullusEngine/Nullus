@@ -18,7 +18,11 @@ namespace NLS::meta
         , isPrimitive( false )
         , isPointer( false )
         , isClass( false )
-        , enumeration { nullptr }  { }
+        , enumeration { nullptr }
+        {
+            fields.reserve(64u);
+            staticFields.reserve(16u);
+        }
 
         ///////////////////////////////////////////////////////////////////////
 
@@ -28,7 +32,11 @@ namespace NLS::meta
             , isPointer( false )
             , isClass( false )
             , name( name )
-            , enumeration { nullptr } { }
+            , enumeration { nullptr }
+        {
+            fields.reserve(64u);
+            staticFields.reserve(16u);
+        }
 
         TypeData::TypeData(TypeKey key, const std::string &name, TypeKey ownerModuleKey)
             : isEnum( false )
@@ -38,7 +46,11 @@ namespace NLS::meta
             , key( key )
             , name( name )
             , ownerModuleKey( ownerModuleKey )
-            , enumeration { nullptr } { }
+            , enumeration { nullptr }
+        {
+            fields.reserve(64u);
+            staticFields.reserve(16u);
+        }
 
         void TypeData::ResetForUnload(void)
         {
@@ -55,6 +67,34 @@ namespace NLS::meta
             staticFields.clear( );
             methods.clear( );
             staticMethods.clear( );
+
+            // Identity has to go as well. Leaving the key alive made IsAlive()
+            // accept a freshly constructed Type(id) for an unloaded type, and
+            // GetTypes() kept returning dead entries.
+            key = InvalidTypeKey;
+            name.clear( );
+            arrayName.clear( );
+            kind = TypeKind::Unknown;
+            ownerModuleKey = InvalidTypeKey;
+            reflectedBaseKey = InvalidTypeKey;
+            allBases.clear( );
+            allBasesBuilt = false;
+            allFields.clear( );
+            allFieldsBuilt = false;
+            allStaticMethods.clear( );
+            allStaticMethodsBuilt = false;
+            castToReflectedBase = nullptr;
+            readNumericJson = nullptr;
+            writeNumericJson = nullptr;
+            writeStringJson = nullptr;
+            readStringJson = nullptr;
+            isEnum = false;
+            isPrimitive = false;
+            isSigned = false;
+            isFloatingPoint = false;
+            isPointer = false;
+            isClass = false;
+            isObject = false;
         }
 
         void TypeData::LoadBaseClasses(
@@ -149,12 +189,13 @@ namespace NLS::meta
 
         const Method &TypeData::GetMethod(const std::string &name)
         {
-            auto &base = methods[ name ];
+            // find, not operator[]: a typo lookup must not permanently insert
+            // an empty overload map into the database.
+            const auto entry = methods.find(name);
+            if (entry == methods.end() || entry->second.empty())
+                return Method::Invalid();
 
-            if (!base.size( ))
-                return Method::Invalid( );
-
-            return base.begin( )->second;
+            return entry->second.begin()->second;
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -164,12 +205,13 @@ namespace NLS::meta
             const InvokableSignature &signature
         )
         {
-            auto &base = methods[ name ];
+            const auto entry = methods.find(name);
+            if (entry == methods.end())
+                return Method::Invalid();
 
-            auto search = base.find( signature );
-
-            if (search == base.end( ))
-                return Method::Invalid( );
+            const auto search = entry->second.find(signature);
+            if (search == entry->second.end())
+                return Method::Invalid();
 
             return search->second;
         }
@@ -178,12 +220,11 @@ namespace NLS::meta
 
         const Function &TypeData::GetStaticMethod(const std::string &name)
         {
-            auto &base = staticMethods[ name ];
+            const auto entry = staticMethods.find(name);
+            if (entry == staticMethods.end() || entry->second.empty())
+                return Function::Invalid();
 
-            if (!base.size( ))
-                return Function::Invalid( );
-
-            return base.begin( )->second;
+            return entry->second.begin()->second;
         }
 
         ///////////////////////////////////////////////////////////////////////
@@ -193,12 +234,13 @@ namespace NLS::meta
         const InvokableSignature &signature
     )
     {
-        auto &base = staticMethods[ name ];
+        const auto entry = staticMethods.find(name);
+        if (entry == staticMethods.end())
+            return Function::Invalid();
 
-        auto search = base.find( signature );
-
-        if (search == base.end( ))
-            return Function::Invalid( );
+        const auto search = entry->second.find(signature);
+        if (search == entry->second.end())
+            return Function::Invalid();
 
         return search->second;
     }

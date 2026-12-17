@@ -6,7 +6,7 @@
 #include <memory>
 #include <stdexcept>
 
-namespace NLS::Base::Jobs
+namespace NLS::Base
 {
     JobBatchDispatcher::JobBatchDispatcher(const int jobsPerBatch)
         : m_jobsPerBatch(jobsPerBatch)
@@ -20,7 +20,7 @@ namespace NLS::Base::Jobs
 
     JobHandle JobBatchDispatcher::AddJob(const JobScheduleDesc& desc)
     {
-        auto handle = Internal::CreatePendingJobForBatch(desc);
+        auto handle = CreatePendingJobForBatch(desc);
         if (handle.id != 0u)
         {
             m_pendingHandles.push_back(handle);
@@ -37,7 +37,7 @@ namespace NLS::Base::Jobs
 
     JobHandle JobBatchDispatcher::AddForEach(const JobForEachDesc& desc)
     {
-        auto handle = Internal::CreatePendingForEachJobForBatch(desc);
+        auto handle = CreatePendingForEachJobForBatch(desc);
         if (handle.id != 0u)
         {
             m_pendingHandles.push_back(handle);
@@ -62,7 +62,7 @@ namespace NLS::Base::Jobs
     void JobBatchDispatcher::Kick()
     {
         for (const auto handle : m_pendingHandles)
-            Internal::KickPendingJobForBatch(handle);
+            KickPendingJobForBatch(handle);
         m_pendingHandles.clear();
         m_pendingJobCount = 0u;
     }
@@ -93,7 +93,7 @@ namespace NLS::Base::Jobs
 
         for (size_t index = 0u; index < dependencyCount; ++index)
         {
-            if (!Internal::IsKnownJobHandle(dependencies[index]))
+            if (!IsKnownJobHandle(dependencies[index]))
                 return {};
         }
 
@@ -111,6 +111,6 @@ namespace NLS::Base::Jobs
         if (allSame)
             return dependencies[0];
 
-        return Internal::ScheduleMultiDependencyFence(dependencies, dependencyCount);
+        return ScheduleMultiDependencyFence(dependencies, dependencyCount);
     }
 }

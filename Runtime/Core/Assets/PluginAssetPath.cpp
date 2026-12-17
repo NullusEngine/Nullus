@@ -3,7 +3,7 @@
 #include <stdexcept>
 #include <tuple>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 namespace
 {

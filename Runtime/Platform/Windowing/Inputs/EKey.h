@@ -2,7 +2,7 @@
 
 #include "Reflection/Macros.h"
 
-namespace NLS::Windowing::Inputs
+namespace NLS::Windowing
 {
 /**
  * Keyboard keys
@@ -131,4 +131,4 @@ ENUM(EKey)
     KEY_RIGHT_SUPER = 347,
     KEY_MENU = 348
 };
-} // namespace NLS::Windowing::Inputs
+} // namespace NLS::Windowing

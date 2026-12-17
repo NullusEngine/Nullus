@@ -17,7 +17,7 @@ Scripting surface of `CameraComponent`:
 
 Switching between perspective and orthographic keeps the same clipping and visibility logic; `Size` only applies in orthographic mode.
 
-The Scene View uses its own editor camera and never reads a `CameraComponent` from the scene. Entering Play makes the Game View use the scene camera, so "the angle I set up in the editor" and "the runtime image" are two different things.
+Free navigation in the Scene View uses a separate editor camera. Open **Scene Camera** in the toolbar and enable **Dynamic Clipping** to adjust the clipping planes automatically as the view changes. Turn it off to set **Near Clipping Plane** and **Far Clipping Plane** manually. For example, with values of `0.1` and `5000`, an object `300` units straight ahead of the camera is within the clipping range. In Play mode, the Game View uses the scene camera’s `CameraComponent` settings.
 
 ## Lights
 
@@ -67,7 +67,7 @@ World-space path selection, depth test, and depth write are documented in [UI Ov
 
 ## Debug helpers
 
-`Debugging > Debug Draw` overlays helper shapes for cameras and lights so you can check orientation, range, and cone angles. These drawings exist only in the editor viewport.
+`View Options > Gizmos` and its gizmo list overlay helper shapes for cameras and lights so you can check orientation, range, and cone angles. These drawings exist only in the editor viewport.
 
 ## Next steps
 

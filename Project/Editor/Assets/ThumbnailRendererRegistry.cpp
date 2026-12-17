@@ -1,10 +1,11 @@
 #include "Assets/ThumbnailRendererRegistry.h"
 
+#include <algorithm>
 #include <iterator>
 #include <unordered_set>
 #include <utility>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 void ThumbnailRendererRegistry::Register(
     const AssetThumbnailKind kind,
@@ -39,7 +40,7 @@ EditorThumbnailPreviewResourcePumpResult ThumbnailRendererRegistry::PumpResource
 {
     const auto renderer = Find(request.kind);
     if (renderer == nullptr)
-        return { false, false, "thumbnail-renderer-unregistered" };
+        return {false, false, "thumbnail-renderer-unregistered"};
     return renderer->PumpResources(request);
 }
 
@@ -122,6 +123,24 @@ ThumbnailRendererRegistry::PollCompletedReadbacks(const size_t maxCount)
     return completed;
 }
 
+void ThumbnailRendererRegistry::ReleaseCompletedPreviewResources(const AssetThumbnailRequest& request)
+{
+    if (const auto renderer = Find(request.kind))
+        renderer->ReleaseCompletedPreviewResources(request);
+}
+
+bool ThumbnailRendererRegistry::SupportsAsynchronousReadbackPolling() const
+{
+    return std::any_of(m_renderers.begin(), m_renderers.end(), [](const auto& entry)
+                       { return entry.second->SupportsAsynchronousReadbackPollingFor(entry.first); });
+}
+
+bool ThumbnailRendererRegistry::SupportsAsynchronousReadbackPollingFor(const AssetThumbnailKind kind) const
+{
+    const auto renderer = Find(kind);
+    return renderer != nullptr && renderer->SupportsAsynchronousReadbackPollingFor(kind);
+}
+
 bool ThumbnailRendererRegistry::OrphanReadback(
     const EditorThumbnailPreviewReadbackTicket& ticket)
 {
@@ -146,4 +165,4 @@ std::shared_ptr<IEditorThumbnailPreviewRenderer> ThumbnailRendererRegistry::Find
     const auto found = m_renderers.find(kind);
     return found != m_renderers.end() ? found->second : nullptr;
 }
-}
+} // namespace NLS::Editor

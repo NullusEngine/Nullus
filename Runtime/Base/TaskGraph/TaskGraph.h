@@ -1,6 +1,7 @@
-#pragma once
+﻿#pragma once
 
 #include "BaseDef.h"
+#include "Containers/Vector.h"
 #include "TaskGraph/TaskEvent.h"
 
 #include <array>
@@ -15,7 +16,7 @@
 #include <thread>
 #include <vector>
 
-namespace NLS::Base::TaskGraph
+namespace NLS::Base
 {
     inline constexpr uint32_t kAutoTaskGraphWorkerCount = 0xffffffffu;
 
@@ -153,8 +154,8 @@ namespace NLS::Base::TaskGraph
 
     private:
         friend class TaskGraph;
-        std::vector<TaskDesc> m_tasks;
-        std::vector<std::vector<NodeId>> m_dependencies;
+        NLS::Vector<TaskDesc, AllocationCategory::Jobs> m_tasks;
+        NLS::Vector<NLS::Vector<NodeId, AllocationCategory::Jobs>, AllocationCategory::Jobs> m_dependencies;
         bool m_executed = false;
     };
 

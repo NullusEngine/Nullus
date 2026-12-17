@@ -7,11 +7,12 @@
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 enum class ArtifactType
 {
@@ -28,7 +29,7 @@ enum class ArtifactType
     Scene,
     Shader,
     Audio,
-    UIDocument,
+    VisualTreeAsset,
     UIStyleSheet,
     Font,
     LocalizationTable,
@@ -49,8 +50,15 @@ enum class ArtifactType
     CollisionMesh,
     PhysicsShape,
     MeshDistanceFieldSource,
+    Structured,
     Count
 };
+
+// The artifact envelope contract is shared by writers, runtime readers and
+// package validation. These values are stable schema identities, not C++ type
+// names or registration-order values.
+NLS_CORE_API const char* ArtifactSchemaName(ArtifactType type);
+NLS_CORE_API uint32_t ArtifactSchemaVersion(ArtifactType type);
 
 enum class AssetDependencyKind
 {
@@ -66,14 +74,24 @@ enum class AssetDependencyKind
     PrefabOverrideTarget,
     RuntimeComponentCapability,
     RawPackageFile,
-    PrefabValidation
+    PrefabValidation,
+    ArtifactBuildInput,
+    LocalArtifactReference
 };
+
+/// @brief Whether a dependency record kind denotes a reference to another
+/// asset (as opposed to a hash, version, or build-target stamp).
+/// @param kind Dependency record kind.
+/// @return True for asset-reference kinds.
+NLS_CORE_API bool IsAssetDependencyReferenceKind(AssetDependencyKind kind);
 
 struct AssetDependencyRecord
 {
     AssetDependencyKind kind = AssetDependencyKind::SourceFileHash;
     std::string value;
     std::string hashOrVersion;
+
+    friend bool operator==(const AssetDependencyRecord&, const AssetDependencyRecord&) = default;
 };
 
 struct ImportedArtifact
@@ -86,6 +104,25 @@ struct ImportedArtifact
     std::string artifactPath;
     std::string contentHash;
     std::string displayName;
+    std::string codecId;
+    // Only dependencies specific to this artifact; source-wide dependencies
+    // remain on ArtifactManifest. Missing metadata requires a rebuild.
+    std::optional<std::vector<AssetDependencyRecord>> dependencies = std::vector<AssetDependencyRecord>{};
+    friend bool operator==(const ImportedArtifact&, const ImportedArtifact&) = default;
+};
+
+// Build-side history for imported objects. Scene nodes can own stable local
+// object identities even when they do not publish individual artifacts.
+struct ImportedObjectIdentity
+{
+    std::string kind;
+    std::string key;
+    std::string sourceId;
+    std::string path;
+    std::string name;
+    std::string fingerprint;
+    bool retired = false;
+    friend bool operator==(const ImportedObjectIdentity&, const ImportedObjectIdentity&) = default;
 };
 
 struct NLS_CORE_API ArtifactManifest
@@ -97,9 +134,17 @@ struct NLS_CORE_API ArtifactManifest
     std::string primarySubAssetKey;
     std::vector<ImportedArtifact> subAssets;
     std::vector<AssetDependencyRecord> dependencies;
+    // Retired keys across all successful imports of this source and variant.
+    std::vector<std::string> removedSubAssets;
+    std::vector<ImportedObjectIdentity> objectIdentities;
+    std::string sourcePath;
+
+    friend bool operator==(const ArtifactManifest&, const ArtifactManifest&) = default;
 
     const ImportedArtifact* FindPrimaryArtifact() const;
     const ImportedArtifact* FindSubAsset(const std::string& subAssetKey) const;
+    [[nodiscard]] bool IsRemovedSubAsset(const std::string& subAssetKey) const;
+    [[nodiscard]] bool HasCompleteArtifactDependencies() const;
 };
 
 // Streaming SHA-256 used by artifact storage names and the .npak container.

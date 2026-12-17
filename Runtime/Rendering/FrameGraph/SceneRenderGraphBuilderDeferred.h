@@ -12,14 +12,14 @@
 #include "Rendering/FrameGraph/SceneRenderGraphBuilderLightGrid.h"
 #include "Rendering/Resources/Texture2D.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     class RHIBindingSet;
     class RHIBuffer;
     class RHIComputePipeline;
 }
 
-namespace NLS::Render::FrameGraph
+namespace NLS::Render
 {
     using DeferredScenePassDescriptor = ThreadedRenderSceneGraphPassDescriptor<>;
 
@@ -27,14 +27,14 @@ namespace NLS::Render::FrameGraph
     inline constexpr uint32_t kForwardOpaqueStencilBit = 0x80u;
     inline constexpr size_t kDeferredGBufferDepthTextureIndex = kDeferredGBufferColorAttachmentCount;
     inline constexpr size_t kDeferredGBufferTextureCount = kDeferredGBufferColorAttachmentCount + 1u;
-    inline constexpr NLS::Render::RHI::TextureFormat kDeferredGBufferDepthFormat =
-        NLS::Render::RHI::TextureFormat::Depth24Stencil8;
-    inline constexpr NLS::Render::RHI::TextureUsageFlags kDeferredGBufferColorUsage =
-        NLS::Render::RHI::TextureUsageFlags::ColorAttachment |
-        NLS::Render::RHI::TextureUsageFlags::Sampled;
-    inline constexpr NLS::Render::RHI::TextureUsageFlags kDeferredGBufferDepthUsage =
-        NLS::Render::RHI::TextureUsageFlags::DepthStencilAttachment |
-        NLS::Render::RHI::TextureUsageFlags::Sampled;
+    inline constexpr NLS::Render::TextureFormat kDeferredGBufferDepthFormat =
+        NLS::Render::TextureFormat::Depth24Stencil8;
+    inline constexpr NLS::Render::TextureUsageFlags kDeferredGBufferColorUsage =
+        NLS::Render::TextureUsageFlags::ColorAttachment |
+        NLS::Render::TextureUsageFlags::Sampled;
+    inline constexpr NLS::Render::TextureUsageFlags kDeferredGBufferDepthUsage =
+        NLS::Render::TextureUsageFlags::DepthStencilAttachment |
+        NLS::Render::TextureUsageFlags::Sampled;
 
     enum class DeferredGBufferColorSlotRole : uint8_t
     {
@@ -46,8 +46,8 @@ namespace NLS::Render::FrameGraph
     struct DeferredGBufferColorSlotDesc
     {
         DeferredGBufferColorSlotRole role;
-        NLS::Render::RHI::TextureFormat format;
-        NLS::Render::RHI::TextureUsageFlags usage;
+        NLS::Render::TextureFormat format;
+        NLS::Render::TextureUsageFlags usage;
         const char* graphResourceName;
         const char* graphViewName;
         const char* capturedViewName;
@@ -57,7 +57,7 @@ namespace NLS::Render::FrameGraph
     inline constexpr std::array<DeferredGBufferColorSlotDesc, kDeferredGBufferColorAttachmentCount> kDeferredGBufferColorSlots = {
         DeferredGBufferColorSlotDesc{
             DeferredGBufferColorSlotRole::Albedo,
-            NLS::Render::RHI::TextureFormat::RGBA8,
+            NLS::Render::TextureFormat::RGBA8,
             kDeferredGBufferColorUsage,
             "DeferredGBufferAlbedo",
             "DeferredGBufferAlbedoView",
@@ -66,7 +66,7 @@ namespace NLS::Render::FrameGraph
         },
         DeferredGBufferColorSlotDesc{
             DeferredGBufferColorSlotRole::Normal,
-            NLS::Render::RHI::TextureFormat::RGBA8,
+            NLS::Render::TextureFormat::RGBA8,
             kDeferredGBufferColorUsage,
             "DeferredGBufferNormal",
             "DeferredGBufferNormalView",
@@ -75,7 +75,7 @@ namespace NLS::Render::FrameGraph
         },
         DeferredGBufferColorSlotDesc{
             DeferredGBufferColorSlotRole::Material,
-            NLS::Render::RHI::TextureFormat::RGBA8,
+            NLS::Render::TextureFormat::RGBA8,
             kDeferredGBufferColorUsage,
             "DeferredGBufferMaterial",
             "DeferredGBufferMaterialView",
@@ -100,10 +100,10 @@ namespace NLS::Render::FrameGraph
         FindDeferredGBufferColorSlotIndex(DeferredGBufferColorSlotRole::Albedo);
     static_assert(kDeferredGBufferAlbedoColorAttachmentIndex < kDeferredGBufferColorAttachmentCount);
 
-    constexpr std::array<NLS::Render::RHI::TextureFormat, kDeferredGBufferColorAttachmentCount>
+    constexpr std::array<NLS::Render::TextureFormat, kDeferredGBufferColorAttachmentCount>
         BuildDeferredGBufferColorFormats()
     {
-        std::array<NLS::Render::RHI::TextureFormat, kDeferredGBufferColorAttachmentCount> formats{};
+        std::array<NLS::Render::TextureFormat, kDeferredGBufferColorAttachmentCount> formats{};
         for (size_t i = 0u; i < kDeferredGBufferColorAttachmentCount; ++i)
             formats[i] = kDeferredGBufferColorSlots[i].format;
         return formats;
@@ -114,8 +114,8 @@ namespace NLS::Render::FrameGraph
 
     struct DeferredGBufferDepthSlotDesc
     {
-        NLS::Render::RHI::TextureFormat format;
-        NLS::Render::RHI::TextureUsageFlags usage;
+        NLS::Render::TextureFormat format;
+        NLS::Render::TextureUsageFlags usage;
         const char* graphResourceName;
         const char* graphViewName;
         const char* capturedViewName;
@@ -144,32 +144,32 @@ namespace NLS::Render::FrameGraph
 
     struct DeferredPreparedSceneResources
     {
-        std::vector<std::shared_ptr<NLS::Render::RHI::RHITextureView>> gbufferColorViews;
-        std::shared_ptr<NLS::Render::RHI::RHITextureView> gbufferDepthView;
-        std::vector<std::shared_ptr<NLS::Render::RHI::RHITexture>> gbufferTextures;
+        std::vector<std::shared_ptr<NLS::Render::RHITextureView>> gbufferColorViews;
+        std::shared_ptr<NLS::Render::RHITextureView> gbufferDepthView;
+        std::vector<std::shared_ptr<NLS::Render::RHITexture>> gbufferTextures;
     };
 
     struct DeferredPreparedSceneResourceRequest
     {
-        const NLS::Render::Buffers::MultiFramebuffer* gBuffer = nullptr;
-        const NLS::Render::Resources::Texture2D* gbufferAlbedoTexture = nullptr;
-        const NLS::Render::Resources::Texture2D* gbufferNormalTexture = nullptr;
-        const NLS::Render::Resources::Texture2D* gbufferMaterialTexture = nullptr;
-        const NLS::Render::Resources::Texture2D* gbufferDepthTexture = nullptr;
+        const NLS::Render::MultiFramebuffer* gBuffer = nullptr;
+        const NLS::Render::Texture2D* gbufferAlbedoTexture = nullptr;
+        const NLS::Render::Texture2D* gbufferNormalTexture = nullptr;
+        const NLS::Render::Texture2D* gbufferMaterialTexture = nullptr;
+        const NLS::Render::Texture2D* gbufferDepthTexture = nullptr;
     };
 
     struct HZBFrameResourceRequest
     {
-        std::shared_ptr<NLS::Render::RHI::RHITexture> opaqueDepthTexture;
-        std::shared_ptr<NLS::Render::RHI::RHITexture> hzbTexture;
-        std::shared_ptr<NLS::Render::RHI::RHIBuffer> occlusionPrimitiveInputBuffer;
-        std::shared_ptr<NLS::Render::RHI::RHIBuffer> occlusionPrimitiveResultBuffer;
-        std::shared_ptr<NLS::Render::RHI::RHIBuffer> occlusionConstantsBuffer;
-        std::shared_ptr<NLS::Render::RHI::RHIComputePipeline> hzbBuildPipeline;
-        std::vector<std::shared_ptr<NLS::Render::RHI::RHIBindingSet>> hzbBuildBindingSets;
+        std::shared_ptr<NLS::Render::RHITexture> opaqueDepthTexture;
+        std::shared_ptr<NLS::Render::RHITexture> hzbTexture;
+        std::shared_ptr<NLS::Render::RHIBuffer> occlusionPrimitiveInputBuffer;
+        std::shared_ptr<NLS::Render::RHIBuffer> occlusionPrimitiveResultBuffer;
+        std::shared_ptr<NLS::Render::RHIBuffer> occlusionConstantsBuffer;
+        std::shared_ptr<NLS::Render::RHIComputePipeline> hzbBuildPipeline;
+        std::vector<std::shared_ptr<NLS::Render::RHIBindingSet>> hzbBuildBindingSets;
         std::vector<std::array<uint32_t, 3u>> hzbBuildGroupCountsByMip;
-        std::shared_ptr<NLS::Render::RHI::RHIComputePipeline> occlusionPipeline;
-        std::shared_ptr<NLS::Render::RHI::RHIBindingSet> occlusionBindingSet;
+        std::shared_ptr<NLS::Render::RHIComputePipeline> occlusionPipeline;
+        std::shared_ptr<NLS::Render::RHIBindingSet> occlusionBindingSet;
         std::array<uint32_t, 3u> occlusionGroupCounts{ 1u, 1u, 1u };
         bool opaqueDepthEligible = false;
         uint32_t hzbMipCount = 0u;
@@ -179,7 +179,7 @@ namespace NLS::Render::FrameGraph
     {
         ::FrameGraph* frameGraph = nullptr;
         FrameGraphBlackboard* blackboard = nullptr;
-        const NLS::Render::Data::FrameDescriptor* frameDescriptor = nullptr;
+        const NLS::Render::FrameDescriptor* frameDescriptor = nullptr;
         DeferredPreparedSceneResourceRequest preparedResources;
         HZBFrameResourceRequest hzbResources;
         const char* outputColorResourceName = "DeferredOutputColor";
@@ -225,7 +225,7 @@ namespace NLS::Render::FrameGraph
     };
 
     NLS_RENDER_API DeferredScenePassExecutionKind GetDeferredScenePassExecutionKind(
-        NLS::Render::Context::RenderPassCommandKind kind);
+        NLS::Render::RenderPassCommandKind kind);
 
     NLS_RENDER_API DeferredPreparedSceneResources CaptureDeferredPreparedSceneResources(
         const DeferredPreparedSceneResourceRequest& request);
@@ -233,7 +233,7 @@ namespace NLS::Render::FrameGraph
     NLS_RENDER_API DeferredGraphSceneResourceRequest BuildDeferredGraphSceneResourceRequest(
         ::FrameGraph& frameGraph,
         FrameGraphBlackboard& blackboard,
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+        const NLS::Render::FrameDescriptor& frameDescriptor,
         const DeferredPreparedSceneResourceRequest& preparedResources);
 
     NLS_RENDER_API std::array<DeferredScenePassDescriptor, 2> GetDeferredScenePassDescriptors();
@@ -256,21 +256,21 @@ namespace NLS::Render::FrameGraph
     NLS_RENDER_API PreparedComputeDispatchSource BuildHZBPreparedComputeDispatchSource(
         const HZBFrameResourceRequest& request);
 
-    NLS_RENDER_API std::optional<NLS::Render::Context::RenderPassCommandInput>
+    NLS_RENDER_API std::optional<NLS::Render::RenderPassCommandInput>
         BuildDeferredAggregateHelperPassInput(
-            const NLS::Render::Context::RenderScenePackage& package);
+            const NLS::Render::RenderScenePackage& package);
 
     NLS_RENDER_API CompiledThreadedRenderSceneExecution CompileAndApplyPreparedDeferredLightGridSceneExecution(
-        NLS::Render::Context::RenderScenePackage& package,
+        NLS::Render::RenderScenePackage& package,
         const LightGridCompileContext& lightGridContext,
         const DeferredPreparedSceneResources& resources,
-        std::vector<NLS::Render::Context::RenderPassCommandInput>&& appendedPassInputs = {},
+        std::vector<NLS::Render::RenderPassCommandInput>&& appendedPassInputs = {},
         const std::vector<ThreadedRenderScenePassMetadata>& appendedPassMetadata = {},
         DeferredPreparedQueuedDrawCounts queuedDrawCounts = {},
         const PreparedComputeDispatchSource& hzbSource = {},
         const ExternalSceneOutputAttachments* externalOutputAttachments = nullptr);
 
     NLS_RENDER_API void FinalizePreparedDeferredScenePackage(
-        NLS::Render::Context::RenderScenePackage& package,
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor);
+        NLS::Render::RenderScenePackage& package,
+        const NLS::Render::FrameDescriptor& frameDescriptor);
 }

@@ -19,6 +19,7 @@
 #include <Rendering/Data/FrameInfo.h>
 #include <Rendering/Data/StateMask.h>
 #include <Rendering/Entities/Drawable.h>
+#include <Rendering/DistanceField/DistanceFieldSceneData.h>
 #include <Rendering/Geometry/Bounds.h>
 #include <Rendering/Geometry/BoundingSphere.h>
 
@@ -33,28 +34,28 @@ namespace NLS::Engine
 	class GameObject;
 }
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
 	class MeshFilter;
 	class MeshRenderer;
 }
 
-namespace NLS::Engine::SceneSystem
+namespace NLS::Engine
 {
 	class Scene;
 }
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	class Material;
 	class Mesh;
 }
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 #if defined(NLS_ENABLE_TEST_HOOKS)
     NLS_ENGINE_API bool HasResolvedDeclaredMaterialTexturesForTesting(
-        const NLS::Render::Resources::Material& material);
+        const NLS::Render::Material& material);
 #endif
 
 	struct LargeSceneSettings;
@@ -115,16 +116,16 @@ namespace NLS::Engine::Rendering
 	struct ScenePrimitiveSnapshotRecord
 	{
 		ScenePrimitiveHandle handle;
-		NLS::Render::Resources::Mesh* mesh = nullptr;
-		NLS::Render::Geometry::BoundingSphere modelBoundingSphere;
-		NLS::Render::Geometry::Bounds modelBounds;
+		NLS::Render::Mesh* mesh = nullptr;
+		NLS::Render::BoundingSphere modelBoundingSphere;
+		NLS::Render::Bounds modelBounds;
         float maximumWorldDisplacement = 0;
 		Maths::Matrix4 worldMatrix = Maths::Matrix4::Identity;
 		Maths::Matrix4 userMatrix = Maths::Matrix4::Identity;
         bool affectDistanceField = true;
         bool distanceFieldMostlyStatic = true;
-		Components::MeshRenderer::EFrustumBehaviour frustumBehaviour =
-			Components::MeshRenderer::EFrustumBehaviour::DISABLED;
+		MeshRenderer::EFrustumBehaviour frustumBehaviour =
+			MeshRenderer::EFrustumBehaviour::DISABLED;
 		ScenePrimitiveVisibilitySettings visibilitySettings;
 		std::optional<SceneLODGroupHandle> lodGroup;
 		std::optional<SceneHLODClusterHandle> hlodCluster;
@@ -163,8 +164,8 @@ namespace NLS::Engine::Rendering
 
 		struct RenderSceneSyncOptions
 		{
-			NLS::Render::Resources::Material* defaultMaterial = nullptr;
-			NLS::Render::Resources::Material* overrideMaterial = nullptr;
+			NLS::Render::Material* defaultMaterial = nullptr;
+			NLS::Render::Material* overrideMaterial = nullptr;
 			bool requireExplicitMaterialTextures = false;
 			bool allowDefaultMaterialForUnresolvedExplicitMaterials = false;
 			const LargeSceneSettings* largeSceneSettings = nullptr;
@@ -203,7 +204,7 @@ namespace NLS::Engine::Rendering
 	 *
 	 * It carries only values: the scene pointer, the revisions that were observed
 	 * and, when the fast path did not apply, the collected proxy batch. No
-	 * SceneSystem::Scene reference is dereferenced by the consuming half, which is
+	 * Scene reference is dereferenced by the consuming half, which is
 	 * what lets the apply-and-rebuild step run on the render thread.
 	 *
 	 * Hand-off contract: BeginSynchronize and CompleteSynchronize must not run
@@ -229,7 +230,7 @@ namespace NLS::Engine::Rendering
 		// Identity of the scene the facts were read from. The scene must stay alive
 		// until CompleteSynchronize has consumed this request; the pointer is only
 		// compared and stored, never dereferenced.
-		const SceneSystem::Scene* sceneIdentity = nullptr;
+		const Scene* sceneIdentity = nullptr;
 		uint64_t sceneInstanceId = 0u;
 			// Captured with the proxy update, including objects with no render proxy.
 			uint64_t sceneGameObjectCount = 0u;
@@ -257,7 +258,7 @@ namespace NLS::Engine::Rendering
 
 	struct RenderSceneVisibilityOptions
 	{
-		const NLS::Render::Data::Frustum* frustum = nullptr;
+		const NLS::Render::Frustum* frustum = nullptr;
 		Maths::Vector3 cameraPosition{};
 		uint32_t visibleLayerMask = 0xFFFF'FFFFu;
             std::vector<NLS::InstanceID> hiddenObjectIds;
@@ -266,6 +267,9 @@ namespace NLS::Engine::Rendering
 		float lodBias = 1.0f;
 		float verticalFovRadians = 0.0f;
 		uint64_t lodHistoryViewKey = 0u;
+		// Drives dithered LOD fade timers. Set once per gathered frame from the view.
+		bool enableLODTransitionClock = false;
+		float lodTransitionDeltaSeconds = 0.0f;
 		bool allowHLOD = true;
 		bool editorInspectionView = false;
 		std::vector<ScenePrimitiveHandle> selectedPrimitiveHandles;
@@ -278,7 +282,7 @@ namespace NLS::Engine::Rendering
 
 		struct RenderSceneVisibleQueues
 	{
-		using SceneDrawables = std::vector<std::pair<float, NLS::Render::Entities::Drawable>>;
+		using SceneDrawables = std::vector<std::pair<float, NLS::Render::Drawable>>;
 
 		SceneDrawables opaques;
 		SceneDrawables decals;
@@ -286,7 +290,7 @@ namespace NLS::Engine::Rendering
 		SceneDrawables skyboxes;
 	};
 
-	using DrawCallOptimizationStats = NLS::Render::Data::DrawCallOptimizationStats;
+	using DrawCallOptimizationStats = NLS::Render::DrawCallOptimizationStats;
 
 	enum class RenderSceneVisibilityMode
 	{
@@ -308,9 +312,11 @@ namespace NLS::Engine::Rendering
 		uint64_t visibleMeshCount = 0u;
 		uint64_t occlusionTestCount = 0u;
 		uint64_t occlusionCulledCount = 0u;
-		std::array<uint64_t, NLS::Render::Data::kLargeSceneCullReasonCount> culledByReason {};
-		std::array<uint64_t, NLS::Render::Data::kLargeSceneLodSelectionBucketCount> lodSelectionCount {};
+		std::array<uint64_t, NLS::Render::kLargeSceneCullReasonCount> culledByReason {};
+		std::array<uint64_t, NLS::Render::kLargeSceneLodSelectionBucketCount> lodSelectionCount {};
 		std::vector<uint32_t> selectedLODByPrimitive;
+		// Packed dithered cross-fade state per primitive; 0 when idle.
+		std::vector<uint32_t> lodCrossFadeStateByPrimitive;
 		uint64_t activeHLODClusterCount = 0u;
 		uint64_t spatialCandidateCount = 0u;
 		uint64_t fullScanCandidateCount = 0u;
@@ -330,22 +336,26 @@ namespace NLS::Engine::Rendering
 
 	struct RenderCachedDrawCommand
 	{
-		NLS::Render::Resources::Mesh* mesh = nullptr;
-		NLS::Render::Resources::Material* material = nullptr;
-		NLS::Render::Data::StateMask stateMask{};
-		NLS::Render::Settings::EPrimitiveMode primitiveMode = NLS::Render::Settings::EPrimitiveMode::TRIANGLES;
+		NLS::Render::Mesh* mesh = nullptr;
+		NLS::Render::Material* material = nullptr;
+		NLS::Render::StateMask stateMask{};
+		NLS::Render::EPrimitiveMode primitiveMode = NLS::Render::EPrimitiveMode::TRIANGLES;
 		uint64_t buildSerial = 0u;
 		uint64_t opaqueSortToken = (std::numeric_limits<uint64_t>::max)();
+		// 0xFFFFFFFF = fully opaque. Any other value is dithered LOD cross-fade
+		// params (coverage in bits 0..7, inversion at bit 8).
+		uint32_t lodFadeCoverage = 0xFFFF'FFFFu;
 	};
 
 	struct ScenePickablePrimitiveDrawSource
 	{
 		NLS::InstanceID ownerInstanceId = NLS::InstanceID_None;
-		NLS::Render::Resources::Mesh* mesh = nullptr;
+		NLS::Render::Mesh* mesh = nullptr;
 		Maths::Matrix4 worldMatrix = Maths::Matrix4::Identity;
-		NLS::Render::Data::StateMask stateMask{};
-        NLS::Render::Resources::Material* material=nullptr;
-	};
+		NLS::Render::StateMask stateMask{};
+        NLS::Render::Material* material = nullptr;
+        std::shared_ptr<NLS::Render::Material> materialSnapshot;
+    };
 
 		class SceneProxySourceRegistry;
 
@@ -364,11 +374,11 @@ namespace NLS::Engine::Rendering
 		 * when the revision fast path does not apply, walks the scene to collect
 		 * the proxy update batch.
 		 *
-		 * Safe to call on the thread that owns SceneSystem::Scene. The result is
+		 * Safe to call on the thread that owns Scene. The result is
 		 * consumed by CompleteSynchronize on the RenderScene-owning thread.
 		 */
 		[[nodiscard]] RenderSceneSyncRequest BeginSynchronize(
-			SceneSystem::Scene& scene,
+			Scene& scene,
 			const RenderSceneSyncOptions& options = {});
 
 		/**
@@ -400,7 +410,7 @@ namespace NLS::Engine::Rendering
 			const RenderSceneSyncRequest& request);
 
 		[[nodiscard]] SceneProxyUpdateBatch CollectProxyUpdates(
-			SceneSystem::Scene& scene,
+			Scene& scene,
 			const RenderSceneSyncOptions& options = {},
 			uint64_t frameId = 0u);
 		SceneRenderStoreApplyStats ApplyProxyUpdates(const SceneProxyUpdateBatch& batch);
@@ -456,13 +466,16 @@ namespace NLS::Engine::Rendering
 		[[nodiscard]] uint64_t GetOpaqueSortTokenBuildCountForTesting() const;
 #if defined(NLS_ENABLE_TEST_HOOKS)
 		[[nodiscard]] uint64_t GetSpatialCandidateSnapshotCacheHitCountForTesting() const;
+			[[nodiscard]] uint64_t GetPreparedVisibleQueueCacheHitCountForTesting() const;
 #endif
 		[[nodiscard]] const DrawCallOptimizationStats& GetLastDrawCallOptimizationStats() const;
 		[[nodiscard]] const DrawCallOptimizationStats& GetLastDrawCallOptimizationStatsForTesting() const;
-		[[nodiscard]] const NLS::Render::Data::LargeSceneTelemetry& GetLastLargeSceneTelemetry() const;
-		[[nodiscard]] const NLS::Render::Data::LargeSceneTelemetry& GetLastLargeSceneTelemetryForTesting() const;
+		[[nodiscard]] const NLS::Render::LargeSceneTelemetry& GetLastLargeSceneTelemetry() const;
+		[[nodiscard]] const NLS::Render::LargeSceneTelemetry& GetLastLargeSceneTelemetryForTesting() const;
 		[[nodiscard]] std::shared_ptr<const SceneCullReasonDebugSnapshot> GetLastCullReasonDebugSnapshot() const;
 		[[nodiscard]] const std::vector<ScenePrimitiveHandle>& GetLastVisiblePrimitiveHandles() const;
+			[[nodiscard]] const std::vector<ScenePrimitiveHandle>& GetLastDirtyPrimitiveHandles() const;
+		[[nodiscard]] bool HasStaticOcclusionGeometry() const;
 		[[nodiscard]] const std::vector<ScenePrimitiveHandle>& GetLastRemovedPrimitiveHandles() const;
 		[[nodiscard]] std::vector<ScenePrimitiveHandle> GetLivePrimitiveHandles() const;
 		[[nodiscard]] std::vector<ScenePickablePrimitiveDrawSource> CreatePickablePrimitiveDrawSourcesForHandles(
@@ -475,6 +488,14 @@ namespace NLS::Engine::Rendering
 			const RenderSceneVisibilityOptions& options = {},
 			RenderSceneVisibilityMode mode = RenderSceneVisibilityMode::Auto) const;
 		[[nodiscard]] ScenePrimitiveSnapshot CreatePrimitiveSnapshot(uint64_t frameSerial = 0u) const;
+            using DistanceFieldObjectSnapshot = std::shared_ptr<const std::vector<NLS::Render::DistanceFieldObjectInput>>;
+            // Read on the RenderScene-owning thread after synchronization. Unchanged
+            // scenes share the snapshot; transform-only updates inspect dirty slots.
+            [[nodiscard]] DistanceFieldObjectSnapshot GetDistanceFieldObjectSnapshot() const;
+            void ClearDistanceFieldObjectCache() const;
+#if defined(NLS_ENABLE_TEST_HOOKS)
+            uint64_t GetDistanceFieldObjectInspectionCountForTesting() const { return m_distanceFieldObjectInspectionCount; }
+#endif
 		[[nodiscard]] ScenePrimitiveSnapshot CreatePrimitiveSnapshotForHandles(
 			const std::vector<ScenePrimitiveHandle>& handles,
 			const std::vector<ScenePrimitiveHandle>& removedHandles,
@@ -500,6 +521,7 @@ namespace NLS::Engine::Rendering
 	private:
 		struct RepresentationRegistry;
 		struct SpatialCandidateSnapshotCache;
+			struct PreparedVisibleQueueCache;
 		struct RenderSceneVisibilityRangeSnapshot
 		{
 			std::vector<uint64_t> primitiveBits;
@@ -517,8 +539,8 @@ namespace NLS::Engine::Rendering
 
 		struct CachedCommandInputStamp
 		{
-			NLS::Render::Resources::Mesh* mesh = nullptr;
-			NLS::Render::Resources::Material* material = nullptr;
+			NLS::Render::Mesh* mesh = nullptr;
+			NLS::Render::Material* material = nullptr;
 			uint64_t meshContentRevision = 0u;
 			uint64_t meshLODRevisionDigest = 0u;
 			uint64_t materialInstanceId = 0u;
@@ -528,7 +550,7 @@ namespace NLS::Engine::Rendering
 			uint64_t shaderInstanceId = 0u;
 			uint64_t shaderGeneration = 0u;
 			uint8_t stateMask = 0u;
-			NLS::Render::Settings::EPrimitiveMode primitiveMode = NLS::Render::Settings::EPrimitiveMode::TRIANGLES;
+			NLS::Render::EPrimitiveMode primitiveMode = NLS::Render::EPrimitiveMode::TRIANGLES;
 
 			[[nodiscard]] bool operator==(const CachedCommandInputStamp& other) const;
 			[[nodiscard]] bool operator!=(const CachedCommandInputStamp& other) const { return !(*this == other); }
@@ -539,8 +561,8 @@ namespace NLS::Engine::Rendering
 				SceneProxyHandle proxyHandle;
 				NLS::InstanceID ownerInstanceId = NLS::InstanceID_None;
 				Engine::GameObject* owner = nullptr;
-				Components::MeshFilter* meshFilter = nullptr;
-				NLS::Render::Resources::Mesh* mesh = nullptr;
+				MeshFilter* meshFilter = nullptr;
+				NLS::Render::Mesh* mesh = nullptr;
 				Maths::Matrix4 worldMatrix = Maths::Matrix4::Identity;
 				uint32_t layer = 0u;
 				uint64_t ownerRenderRevision = 0u;
@@ -549,7 +571,7 @@ namespace NLS::Engine::Rendering
 				uint64_t meshRendererRenderRevision = 0u;
 				uint64_t meshContentRevision = 0u;
 				uint64_t meshLODRevisionDigest = 0u;
-				NLS::Render::Resources::Material* material = nullptr;
+				NLS::Render::Material* material = nullptr;
 				uint64_t materialInstanceId = 0u;
 				uint64_t requestedMaterialInstanceId = 0u;
 				uint64_t materialParameterRevision = 0u;
@@ -568,7 +590,7 @@ namespace NLS::Engine::Rendering
 		{
 			struct OpaqueSortTokenEntry
 			{
-				NLS::Render::Resources::Mesh* mesh = nullptr;
+				NLS::Render::Mesh* mesh = nullptr;
 				uint64_t meshContentRevision = 0u;
 				uint64_t token = (std::numeric_limits<uint64_t>::max)();
 			};
@@ -581,9 +603,9 @@ namespace NLS::Engine::Rendering
 
 			struct SceneSynchronizationStamp
 			{
-				const SceneSystem::Scene* scene = nullptr;
-				NLS::Render::Resources::Material* defaultMaterial = nullptr;
-				NLS::Render::Resources::Material* overrideMaterial = nullptr;
+				const Scene* scene = nullptr;
+				NLS::Render::Material* defaultMaterial = nullptr;
+				NLS::Render::Material* overrideMaterial = nullptr;
 				bool requireExplicitMaterialTextures = false;
 				bool allowDefaultMaterialForUnresolvedExplicitMaterials = false;
 				bool enableSpatialIndex = true;
@@ -605,7 +627,7 @@ namespace NLS::Engine::Rendering
 		 */
 		struct TrackedMaterialKeys
 		{
-			std::unordered_set<const NLS::Render::Resources::Material*> materials;
+			std::unordered_set<const NLS::Render::Material*> materials;
 			std::unordered_set<uint64_t> instanceIds;
 		};
 
@@ -632,30 +654,32 @@ namespace NLS::Engine::Rendering
 		{
 			ScenePrimitiveHandle handle;
 			SceneProxyHandle proxyHandle;
-			uint32_t stableObjectIndex = NLS::Render::Data::DrawableObjectDescriptor::kInvalidStableObjectIndex;
+			uint32_t stableObjectIndex = NLS::Render::DrawableObjectDescriptor::kInvalidStableObjectIndex;
 			NLS::InstanceID ownerInstanceId = NLS::InstanceID_None;
 			NLS::InstanceID parentInstanceId = NLS::InstanceID_None;
 			uint64_t hlodScopeRootInstanceId = 0u;
 			std::string sourceObjectKey;
+                Render::SpriteSortingScopesPtr sortingGroups;
 			std::string hlodScopeMetadata;
-			Components::MeshRenderer* meshRenderer = nullptr;
+			MeshRenderer* meshRenderer = nullptr;
 			NLS::InstanceID meshRendererInstanceId = NLS::InstanceID_None;
 			Engine::GameObject* owner = nullptr;
-			Components::MeshFilter* meshFilter = nullptr;
-			NLS::Render::Resources::Mesh* mesh = nullptr;
+			MeshFilter* meshFilter = nullptr;
+			NLS::Render::Mesh* mesh = nullptr;
 			PrimitiveInputStamp lastInputStamp;
-			std::vector<CachedCommandSlot> cachedCommands;
-			NLS::Render::Geometry::BoundingSphere modelBoundingSphere;
-			NLS::Render::Geometry::BoundingSphere customBoundingSphere;
-			NLS::Render::Geometry::Bounds modelBounds;
+            std::shared_ptr<NLS::Render::Material> materialSnapshot;
+            std::vector<CachedCommandSlot> cachedCommands;
+			NLS::Render::BoundingSphere modelBoundingSphere;
+			NLS::Render::BoundingSphere customBoundingSphere;
+			NLS::Render::Bounds modelBounds;
                 float maximumWorldDisplacement = 0;
 			Maths::Matrix4 worldMatrix = Maths::Matrix4::Identity;
 			Maths::Matrix4 userMatrix = Maths::Matrix4::Identity;
             bool affectDistanceField = true;
             bool distanceFieldMostlyStatic = true;
 			Maths::Vector3 worldPosition{};
-			Components::MeshRenderer::EFrustumBehaviour frustumBehaviour =
-				Components::MeshRenderer::EFrustumBehaviour::DISABLED;
+			MeshRenderer::EFrustumBehaviour frustumBehaviour =
+				MeshRenderer::EFrustumBehaviour::DISABLED;
 			bool transientRenderingSuppressed = false;
 			ScenePrimitiveVisibilitySettings visibilitySettings;
 			std::optional<SceneLODGroupHandle> lodGroup;
@@ -670,10 +694,10 @@ namespace NLS::Engine::Rendering
 		};
 
 		RenderPrimitive& AllocatePrimitiveSlot(
-			Components::MeshRenderer& meshRenderer,
+			MeshRenderer& meshRenderer,
 			RenderSceneSyncStats& stats);
 		RenderPrimitive& FindOrCreatePrimitive(
-			Components::MeshRenderer& meshRenderer,
+			MeshRenderer& meshRenderer,
 			RenderSceneSyncStats& stats);
 		void TombstonePrimitive(size_t primitiveIndex, RenderSceneSyncStats& stats);
 		void SynchronizePrimitive(
@@ -682,7 +706,7 @@ namespace NLS::Engine::Rendering
 			RenderSceneSyncStats& stats,
 			RenderSceneDeclaredTextureLookupCache& declaredTextureCache);
 		[[nodiscard]] PrimitiveInputStamp BuildPrimitiveInputStamp(
-			Components::MeshRenderer& meshRenderer,
+			MeshRenderer& meshRenderer,
 			const RenderPrimitive& primitive,
 			const RenderSceneSyncOptions& options,
 			RenderSceneDeclaredTextureLookupCache& declaredTextureCache) const;
@@ -693,10 +717,11 @@ namespace NLS::Engine::Rendering
 		[[nodiscard]] bool IntrinsicLODGroupRecordMatches(
 			const LODGroupRecord& record,
 			const RenderPrimitive& primitive,
-			const NLS::Render::Resources::Mesh& mesh) const;
+			const NLS::Render::Mesh& mesh,
+			float hysteresis) const;
 		void MarkPrimitiveDirtyForSnapshot(const RenderPrimitive& primitive);
 		void RemoveMissingPrimitives(
-			const std::unordered_map<Components::MeshRenderer*, NLS::InstanceID>& liveMeshRenderers,
+			const std::unordered_map<MeshRenderer*, NLS::InstanceID>& liveMeshRenderers,
 			RenderSceneSyncStats& stats);
 			bool SynchronizeProxyPrimitives(
 				const RenderSceneSyncOptions& options,
@@ -704,28 +729,28 @@ namespace NLS::Engine::Rendering
 				bool forceFullResync,
 				uint64_t baseStoreChangeSerial,
 				uint64_t& outObservedStoreChangeSerial);
-		NLS::Render::Resources::Material* ResolveMaterialForMesh(
+		NLS::Render::Material* ResolveMaterialForMesh(
 			RenderPrimitive& primitive,
-			NLS::Render::Resources::Mesh& mesh,
+			NLS::Render::Mesh& mesh,
 			const RenderSceneSyncOptions& options,
 			RenderSceneSyncStats& stats,
 			RenderSceneDeclaredTextureLookupCache& declaredTextureCache) const;
 		CachedCommandInputStamp BuildCommandInputStamp(
 			const RenderPrimitive& primitive,
-			NLS::Render::Resources::Mesh& mesh,
-			NLS::Render::Resources::Material& material) const;
+			NLS::Render::Mesh& mesh,
+			NLS::Render::Material& material) const;
 		void RebuildCachedCommand(
 			CachedCommandSlot& slot,
 			const CachedCommandInputStamp& stamp,
 			RenderSceneSyncStats& stats);
 		[[nodiscard]] uint64_t GetMeshLODRevisionDigestForSynchronization(
-			const NLS::Render::Resources::Mesh& mesh) const;
+			const NLS::Render::Mesh& mesh) const;
 		[[nodiscard]] bool IsPrimitiveVisible(
 			const RenderPrimitive& primitive,
 			const RenderSceneVisibilityOptions& options) const;
 		[[nodiscard]] bool IsMeshVisible(
 			const RenderPrimitive& primitive,
-			const NLS::Render::Resources::Mesh& mesh,
+			const NLS::Render::Mesh& mesh,
 			const RenderSceneVisibilityOptions& options) const;
 		[[nodiscard]] const std::vector<size_t>& GetMeshBaseIndices(uint64_t* touchedPrimitiveCount = nullptr) const;
 		void MarkCommandOffsetTableDirty() noexcept;
@@ -779,7 +804,7 @@ namespace NLS::Engine::Rendering
 		[[nodiscard]] bool HasTrackedMaterialMutation();
 		void RefreshTrackedMaterialStates();
 		[[nodiscard]] static SceneSynchronizationStamp BuildSceneSynchronizationStamp(
-			const SceneSystem::Scene* scene,
+			const Scene* scene,
 			const RenderSceneSyncOptions& options);
 		/**
 		 * Single source of truth for what the resolve half last accounted for.
@@ -803,7 +828,7 @@ namespace NLS::Engine::Rendering
 		std::vector<RenderPrimitive> m_primitives;
 		uint32_t m_nextStableObjectIndex = 0u;
 		std::vector<uint32_t> m_freeStableObjectIndices;
-			std::unordered_map<Components::MeshRenderer*, size_t> m_primitiveIndexByMeshRenderer;
+			std::unordered_map<MeshRenderer*, size_t> m_primitiveIndexByMeshRenderer;
 			std::unordered_map<uint64_t, size_t> m_primitiveIndexByProxy;
 			std::unordered_map<NLS::InstanceID, NLS::InstanceID> m_parentByOwnerInstanceId;
 			std::unordered_set<uint64_t> m_trackedMaterialInstanceIds;
@@ -813,9 +838,9 @@ namespace NLS::Engine::Rendering
 		uint64_t m_lastSceneFastAccessRevision = 0u;
 		uint64_t m_lastMeshMutationEpoch = 0u;
 		uint64_t m_lastObservedMaterialMutationEpoch = 0u;
-		mutable std::unordered_map<const NLS::Render::Resources::Mesh*, uint64_t>
+		mutable std::unordered_map<const NLS::Render::Mesh*, uint64_t>
 			m_syncMeshLODRevisionDigestCache;
-		std::unordered_map<NLS::Render::Resources::Material*, TrackedMaterialState>
+		std::unordered_map<NLS::Render::Material*, TrackedMaterialState>
 			m_trackedMaterialStates;
 		uint64_t m_nextCachedCommandBuildSerial = 1u;
 		uint64_t m_cachedCommandBuildCount = 0u;
@@ -825,9 +850,18 @@ namespace NLS::Engine::Rendering
 		mutable bool m_commandOffsetTableDirty = true;
 		std::vector<ScenePrimitiveHandle> m_lastDirtySyncHandles;
 		std::vector<ScenePrimitiveHandle> m_lastRemovedHandles;
+            mutable DistanceFieldObjectSnapshot m_distanceFieldObjectSnapshot;
+            mutable std::vector<std::optional<NLS::Render::DistanceFieldObjectInput>> m_distanceFieldObjectsBySlot;
+            mutable std::unordered_set<uint32_t> m_distanceFieldDirtySlots;
+            mutable uint64_t m_distanceFieldSourceRevision = 0u;
+            mutable uint64_t m_distanceFieldMeshSourceEpoch = 0u;
+            mutable bool m_distanceFieldNeedsFullSnapshot = true;
+#if defined(NLS_ENABLE_TEST_HOOKS)
+            mutable uint64_t m_distanceFieldObjectInspectionCount = 0u;
+#endif
 		RenderSceneSyncStats m_lastSyncStats{};
 		mutable DrawCallOptimizationStats m_lastDrawCallOptimizationStats{};
-		mutable NLS::Render::Data::LargeSceneTelemetry m_lastLargeSceneTelemetry{};
+		mutable NLS::Render::LargeSceneTelemetry m_lastLargeSceneTelemetry{};
 		mutable std::shared_ptr<const SceneCullReasonDebugSnapshot> m_lastCullReasonDebugSnapshot;
 		mutable std::vector<ScenePrimitiveHandle> m_lastVisiblePrimitiveHandles;
 		mutable std::vector<ScenePrimitiveHandle> m_lastRepresentationStreamingInterest;
@@ -835,6 +869,8 @@ namespace NLS::Engine::Rendering
 		std::unique_ptr<RepresentationRegistry> m_representationRegistry;
 		mutable std::unique_ptr<SpatialCandidateSnapshotCache> m_spatialCandidateSnapshotCache;
 		mutable uint64_t m_spatialCandidateSnapshotCacheHitCount = 0u;
+			mutable std::unique_ptr<PreparedVisibleQueueCache> m_preparedVisibleQueueCache;
+			mutable uint64_t m_preparedVisibleQueueCacheHitCount = 0u;
 		std::vector<SceneHLODClusterHandle> m_importedHierarchyHLODClusterHandles;
 		std::shared_ptr<SceneProxySourceRegistry> m_proxySourceRegistry;
 			std::shared_ptr<SceneRenderStore> m_proxyStore;

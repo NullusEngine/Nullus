@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Assets/AssetDatabaseFacade.h"
+#include "Assets/AssetDatabase.h"
 #include "Assets/AssetDiagnostics.h"
 #include "Assets/EditorAssetDragPayload.h"
 #include "Assets/AssetThumbnailCache.h"
@@ -12,6 +12,8 @@
 #include <filesystem>
 #include <cstdint>
 #include <functional>
+#include <list>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -22,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 struct AssetThumbnailServiceResult;
 
@@ -46,6 +48,7 @@ enum class AssetBrowserItemType
     Scene,
     Script,
     Other,
+    Audio,
     Count
 };
 
@@ -70,14 +73,23 @@ struct AssetBrowserItem
     std::string artifactPath;
     AssetBrowserItemKind kind = AssetBrowserItemKind::SourceAsset;
     AssetBrowserItemType type = AssetBrowserItemType::Other;
-    NLS::Core::Assets::AssetId assetId;
+    NLS::Core::AssetId assetId;
     std::string subAssetKey;
     std::string dragResourcePath;
     std::string selectionResourcePath;
-    NLS::Core::Assets::ArtifactType artifactType = NLS::Core::Assets::ArtifactType::Unknown;
+    NLS::Core::ArtifactType artifactType = NLS::Core::ArtifactType::Unknown;
     bool generatedReadOnly = false;
     bool previewableInAssetView = false;
     bool hasGeneratedSubAssets = false;
+    std::vector<std::string> labels;
+    // Asset-pack name assigned in meta (ASSET_PACK_NAME), empty if none.
+    std::string packName;
+    // Highest import diagnostic severity for this asset: 0 none, 1 warning, 2 error.
+    int importSeverity = 0;
+    // Per-kind diagnostic presence. An asset may carry both a warning and an
+    // error; importSeverity alone (the maximum) cannot express that.
+    bool importHasWarning = false;
+    bool importHasError = false;
 
     bool operator==(const AssetBrowserItem&) const = default;
 };
@@ -86,7 +98,7 @@ struct AssetBrowserActionIdentity
 {
     AssetBrowserItemKind kind = AssetBrowserItemKind::Folder;
     std::string canonicalSourcePath;
-    NLS::Core::Assets::AssetId assetId;
+    NLS::Core::AssetId assetId;
     std::string subAssetKey;
 
     bool operator==(const AssetBrowserActionIdentity&) const = default;
@@ -112,6 +124,15 @@ struct AssetBrowserFolderSelection
     bool exists = false;
 };
 
+enum class AssetBrowserSearchScope
+{
+    CurrentFolder,
+    AllAssets,
+    Packages,
+    // "All": assets plus visible packages.
+    All
+};
+
 struct AssetBrowserBuildOptions
 {
     bool includeGeneratedSubAssets = false;
@@ -120,6 +141,38 @@ struct AssetBrowserBuildOptions
     std::unordered_set<std::string> expandedSourceAssets;
     std::string searchQuery;
     AssetBrowserItemType typeFilter = AssetBrowserItemType::All;
+    AssetBrowserSearchScope searchScope = AssetBrowserSearchScope::CurrentFolder;
+    // Explicit recursive-search roots for the CurrentFolder scope. Empty
+    // means the single selected folder.
+    std::vector<std::string> searchFolders;
+    // False selects the single-column layout: browsing enumerates the
+    // selected folder recursively as a flat list.
+    bool twoColumnLayout = true;
+    // Single-column browse root and expanded folder set; items below a
+    // collapsed folder are hidden in that mode.
+    std::string selectedFolder;
+    std::unordered_set<std::string> expandedFolders;
+    // Label filter: an item passes when it carries at least one of these labels.
+    std::vector<std::string> labels;
+    // Path glob filter (glob:), matched against the project-relative path.
+    std::string pathGlob;
+    // Asset-pack filter (b:): an item passes when its pack name matches any.
+    std::vector<std::string> packNames;
+    // Hidden package mount paths excluded from the Packages scope.
+    std::unordered_set<std::string> hiddenPackages;
+    // Folders-first preference: lift folders ahead of files in search results (stable).
+    bool foldersFirst = false;
+    // Global-search result cap; 0 = none.
+    size_t searchResultCap = 0u;
+    // Reverse-reference filter (ref:): normalized source paths whose
+    // assets reference the requested target. Empty with the flag set
+    // matches nothing.
+    std::unordered_set<std::string> referencingSources;
+    bool hasReferenceFilter = false;
+    // Import-log filter: 0 no requirement, 1 has warning, 2 has error, 3 has
+    // warning or error. Legacy persisted value 1 meant "warning or error";
+    // migration maps it to 3 on load (see AssetBrowser settings load).
+    int importLogFilter = 0;
 
     bool operator==(const AssetBrowserBuildOptions&) const = default;
 };
@@ -339,7 +392,6 @@ struct AssetBrowserDisplayItem
     size_t childCount = 0u;
     bool subAsset = false;
     bool expanded = false;
-    bool loadingPlaceholder = false;
 };
 
 bool ShouldShowAssetBrowserSubAssetDisclosure(const AssetBrowserDisplayItem& displayItem);
@@ -389,7 +441,7 @@ AssetBrowserItemType AssetBrowserItemTypeFromPathParserFileType(
 bool AssetBrowserSourceAssetCanHaveGeneratedSubAssets(const std::string& sourceAssetPath);
 
 std::optional<AssetBrowserItemType> AssetBrowserGeneratedArtifactItemType(
-    NLS::Core::Assets::ArtifactType artifactType);
+    NLS::Core::ArtifactType artifactType);
 
 const char* AssetBrowserItemTypeDisplayLabel(AssetBrowserItemType type);
 
@@ -406,6 +458,55 @@ std::string_view ResolveAssetBrowserDisplayFallbackIconId(
 
 AssetBrowserContentViewMode ResolveAssetBrowserContentViewMode(float thumbnailSize);
 
+/// @brief Normalizes a raw zoom-slider value to the effective display
+/// size: below 20 becomes 16 (list), 20-31 becomes 32 (grid minimum),
+/// otherwise clamped to 32-96.
+/// @param thumbnailSize Raw slider value.
+/// @return Effective icon display size.
+float ResolveAssetBrowserThumbnailDisplaySize(float thumbnailSize);
+
+/// @brief Grid layout for the icon grid.
+struct AssetBrowserGridLayout
+{
+    size_t columns = 1u;
+    size_t rows = 0u;
+    float cellWidth = 0.0f;
+    float cellHeight = 0.0f;
+    float horizontalSpacing = 12.0f;
+    float verticalSpacing = 15.0f;
+    float margin = 10.0f;
+    float contentHeight = 0.0f;
+};
+
+/// @brief Height the label under a grid icon needs for one line of the body
+/// font. The reference 14-point band assumes an 11-point face; a larger editor
+/// font must grow the band or the glyph descenders are clipped by the card.
+/// @param bodyFontSize Body font pixel size.
+/// @return Label band height in logical units.
+float AssetBrowserGridLabelHeight(float bodyFontSize);
+
+/// @brief Computes grid columns/rows/spacing for a content width.
+/// @param contentWidth Available width in logical units.
+/// @param iconSize Effective icon size (32-96).
+/// @param itemCount Number of display items.
+/// @param labelHeight Height reserved below the icon for the item label.
+/// @return Layout with cell rectangles via AssetBrowserGridLayoutCellRect.
+AssetBrowserGridLayout ComputeAssetBrowserGridLayout(
+    float contentWidth,
+    float iconSize,
+    size_t itemCount,
+    float labelHeight);
+
+/// @brief Cell rectangle for an item index under a computed layout.
+/// @param layout Layout from ComputeAssetBrowserGridLayout.
+/// @param index Item index in display order.
+/// @param scrollOffset Current vertical scroll offset.
+/// @return Cell rectangle in viewport coordinates.
+AssetBrowserRect AssetBrowserGridLayoutCellRect(
+    const AssetBrowserGridLayout& layout,
+    size_t index,
+    float scrollOffset);
+
 AssetBrowserRect ComputeAssetBrowserThumbnailRect(
     AssetBrowserRect bounds,
     uint32_t imageWidth,
@@ -415,11 +516,70 @@ std::vector<AssetBrowserDisplayItem> BuildAssetBrowserDisplayItems(
     const std::vector<AssetBrowserItem>& items,
     const std::unordered_set<std::string>& expandedSourceAssets);
 
+/// @brief Meta key holding the canonical `;`-joined label list.
+inline constexpr std::string_view kAssetBrowserLabelsKey = "LABELS";
+/// @brief Legacy meta key for labels written by older panels; read-only union.
+inline constexpr std::string_view kAssetBrowserLegacyLabelsKey = "labels";
+
+/// @brief Splits a `;`-joined label list, trimming blanks and removing
+/// case-insensitive duplicates while preserving first-seen spelling.
+/// @param joined Joined label text from asset settings.
+/// @return Normalized labels in first-seen order.
+std::vector<std::string> ParseAssetBrowserLabels(std::string_view joined);
+
+/// @brief Joins labels with `;`, the separator used by asset settings.
+/// @param labels Labels to join.
+/// @return Joined label text.
+std::string JoinAssetBrowserLabels(const std::vector<std::string>& labels);
+
+/// @brief Reads labels from asset settings, unioning the canonical and legacy
+/// keys and deduplicating case-insensitively.
+/// @param settings Asset settings map.
+/// @return Unioned labels in canonical-key-first order.
+std::vector<std::string> ReadAssetBrowserLabels(
+    const std::map<std::string, std::string>& settings);
+
+/// @brief Tests an item against an import-log filter value (see
+/// AssetBrowserBuildOptions::importLogFilter). Items carrying only the legacy
+/// max severity fall back to it when no per-kind flag is set.
+/// @param item Item to test.
+/// @param importLogFilter Filter value 0-3.
+/// @return Whether the item satisfies the filter.
+bool AssetBrowserItemMatchesImportLogFilter(const AssetBrowserItem& item, int importLogFilter);
+
+/// @brief Matches a project-relative path against a glob pattern with
+/// `*`/`?` within a segment and `**` across segments (case-insensitive).
+/// @param path Project-relative path to test.
+/// @param pattern Glob pattern.
+/// @return Whether the path matches.
+bool AssetBrowserPathMatchesGlob(std::string_view path, std::string_view pattern);
+
+/// @brief Parses `git status --porcelain=v1` output into a map from
+/// project-relative path to the two-character XY status.
+/// @param porcelain Raw porcelain output (relative paths).
+/// @return Path to XY status for every reported entry.
+std::map<std::string, std::string> ParseAssetBrowserGitStatus(std::string_view porcelain);
+
+/// @brief Maps a git XY status to a short overlay badge ("M", "A", "D",
+/// "R", "?", "!"), or empty when unmodified.
+/// @param xy Two-character porcelain status.
+/// @return Badge text.
+std::string AssetBrowserVcsBadge(std::string_view xy);
+
+/// @brief Builds the set of normalized source paths whose published
+/// manifests reference the target asset (direct references only).
+/// @param database Published database state.
+/// @param target Project-relative source path, path with `#subAssetKey`,
+/// or asset GUID string.
+/// @return Normalized referencing source paths.
+std::unordered_set<std::string> BuildAssetBrowserReferencingSources(
+    const AssetDatabasePublishedState& database,
+    const std::string& target);
+
 std::vector<AssetBrowserDisplayItem> BuildFilteredAssetBrowserDisplayItems(
     const std::vector<AssetBrowserItem>& items,
     const std::unordered_set<std::string>& expandedSourceAssets,
-    const std::string& searchQuery,
-    AssetBrowserItemType typeFilter);
+    const AssetBrowserBuildOptions& options);
 
 AssetBrowserPresentationBundle BuildAssetBrowserPresentationBundle(
     std::vector<AssetBrowserItem> rootItems,
@@ -446,10 +606,13 @@ std::vector<AssetBrowserGroupSegment> ResolveAssetBrowserVisibleListGroupSegment
 
 const std::array<AssetBrowserItemType, kAssetBrowserItemTypeCount>& AssetBrowserItemTypeFilterOptions();
 
-std::string BuildAssetBrowserThumbnailGenerationScopeKey(
-    const std::string& selectedFolder,
-    uint32_t requestedSize,
-    const std::vector<AssetBrowserItem>& visibleItems);
+/**
+ * @brief Identifies requests that can survive changes to the visible rows.
+ * @param selectedFolder Project-relative folder selected by the browser.
+ * @param requestedSize Preview size in pixels.
+ * @return A generation key shared by all views of the same folder at this size.
+ */
+std::string BuildAssetBrowserThumbnailGenerationScopeKey(const std::string& selectedFolder, uint32_t requestedSize);
 
 std::string BuildAssetBrowserThumbnailItemKey(
     const AssetBrowserItem& item,
@@ -850,13 +1013,6 @@ void ApplyAssetBrowserThumbnailPresentationKeyResult(
         result);
 }
 
-struct AssetBrowserThumbnailGenerationScopeDecision
-{
-    bool canSkip = false;
-    bool scopeChanged = false;
-    bool requerySameScope = false;
-};
-
 struct AssetBrowserPostDrawThumbnailPumpPermissions
 {
     bool allowGpuPreviewStart = false;
@@ -910,7 +1066,6 @@ struct AssetBrowserLightGpuThumbnailPumpInput
     bool standardPbrShaderPassPrewarmPending = false;
     double nowSeconds = 0.0;
     double deferredUntilSeconds = 0.0;
-    double nextAllowedSeconds = 0.0;
 };
 
 struct AssetBrowserLightGpuThumbnailPumpDecision
@@ -965,13 +1120,6 @@ struct AssetBrowserThumbnailRequestBudgetInput
     uint64_t maxElapsedMicroseconds = 0u;
 };
 
-AssetBrowserThumbnailGenerationScopeDecision EvaluateAssetBrowserThumbnailGenerationScope(
-    const std::string& previousScopeKey,
-    uint32_t previousRequestedSize,
-    bool scopeDirty,
-    const std::string& nextScopeKey,
-    uint32_t nextRequestedSize);
-
 AssetBrowserPostDrawThumbnailPumpPermissions PlanAssetBrowserPostDrawThumbnailPump(
     const AssetBrowserPostDrawThumbnailPumpInput& input = {});
 
@@ -1011,13 +1159,76 @@ AssetBrowserFolderNode BuildProjectAssetFolderTree(
 std::vector<AssetBrowserItem> BuildCurrentFolderAssetItems(
     const std::filesystem::path& projectRootOrAssetsRoot,
     const std::string& selectedFolder,
-    const AssetDatabaseFacade* database = nullptr);
+    const AssetDatabasePublishedState* database = nullptr);
 
 std::vector<AssetBrowserItem> BuildCurrentFolderAssetItems(
     const std::filesystem::path& projectRootOrAssetsRoot,
     const std::string& selectedFolder,
-    const AssetDatabaseFacade* database,
+    const AssetDatabasePublishedState* database,
     AssetBrowserBuildOptions options);
+
+// Recursively collects read-only items from the project's package (plugin and
+// built-in) asset roots for the Packages search scope.
+/// @brief Whether build options carry any name/type/label/import-log
+/// condition. A scope alone never activates search.
+/// @param options Build options to test.
+/// @return True when a search (not browsing) should run.
+bool AssetBrowserSearchQueryIsActive(const AssetBrowserBuildOptions& options);
+
+/// @brief Normalizes search roots and drops roots already covered by an
+/// ancestor root (path-segment aware: Art does not cover Art2).
+/// @param roots Candidate project-relative roots.
+/// @return Deduplicated roots in first-seen order.
+std::vector<std::string> DedupeAssetBrowserSearchRoots(std::vector<std::string> roots);
+
+/// @brief Natural-order comparison (digit runs compare numerically).
+/// @param left First text.
+/// @param right Second text.
+/// @return True when left sorts before right.
+bool AssetBrowserNaturalLess(std::string_view left, std::string_view right);
+
+// Recursively collects items under the given folders (deduplicated by
+// path segment), naturally sorted, then filtered by options.
+std::vector<AssetBrowserItem> BuildRecursiveFolderAssetItems(
+    const std::filesystem::path& projectRootOrAssetsRoot,
+    const std::vector<std::string>& folders,
+    const AssetDatabasePublishedState* database,
+    const AssetBrowserBuildOptions& options);
+
+/// @brief Whether a root is a real package root (read-only plugin content,
+/// excluding the built-in engine shader root).
+/// @param root Asset root to test.
+/// @return True for package roots.
+bool IsAssetBrowserPackageRoot(const EditorAssetRoot& root);
+
+/// @brief Returns the package roots whose mount path is not hidden.
+/// @param roots Candidate roots.
+/// @param hiddenPackages Normalized hidden mount paths.
+/// @return Visible package roots.
+std::vector<EditorAssetRoot> FilterAssetBrowserPackageRoots(
+    const std::vector<EditorAssetRoot>& roots,
+    const std::unordered_set<std::string>& hiddenPackages);
+
+/// @brief Lists package mount paths available for a project.
+/// @param projectRoot Project root containing Assets/.
+/// @return Normalized package mount paths in discovery order.
+std::vector<std::string> ListAssetBrowserPackageIds(
+    const std::filesystem::path& projectRoot);
+
+std::vector<AssetBrowserItem> BuildPackageAssetItems(
+    const std::filesystem::path& projectRoot,
+    const AssetBrowserBuildOptions& options);
+
+/// @brief Drops items located below collapsed folders (relative to the
+/// browse root); the root's direct children are always visible.
+/// @param items Items to filter.
+/// @param baseFolder Browse root project-relative path.
+/// @param expandedFolders Expanded folder paths.
+/// @return Visible items in input order.
+std::vector<AssetBrowserItem> FilterAssetBrowserItemsByExpandedFolders(
+    std::vector<AssetBrowserItem> items,
+    const std::string& baseFolder,
+    const std::unordered_set<std::string>& expandedFolders);
 
 std::vector<AssetBrowserItem> FilterAssetBrowserItems(
     const std::vector<AssetBrowserItem>& items,
@@ -1028,16 +1239,17 @@ std::vector<std::string> SelectAssetBrowserThumbnailTextureEvictionCandidates(
     const std::unordered_set<std::string>& usedThisFrame,
     size_t maxResidentTextures);
 
-std::vector<std::string> SelectAssetBrowserThumbnailTextureLoadCandidates(
-    const std::vector<std::string>& queuedKeys,
-    const std::unordered_set<std::string>& residentKeys,
-    size_t maxLoads);
-
-std::vector<std::string> SelectAssetBrowserThumbnailTextureDecodeCandidates(
-    const std::vector<std::string>& queuedKeys,
-    const std::unordered_set<std::string>& residentKeys,
-    const std::unordered_set<std::string>& decodingKeys,
-    size_t maxDecodes);
+/**
+ * @brief Discards obsolete loads while retaining in-flight deduplication markers.
+ * @param queue Waiting keys in request order.
+ * @param queued Deduplication markers for waiting and running decodes.
+ * @param decoding Keys already being read by a worker.
+ * @param requested Whether a view still needs the image.
+ */
+void PruneAssetBrowserThumbnailTextureQueue(
+    std::vector<std::string>& queue, std::unordered_set<std::string>& queued,
+    const std::unordered_set<std::string>& decoding,
+    const std::function<bool(const std::string&)>& requested);
 
 std::vector<std::string> SelectAssetBrowserThumbnailTextureDecodeCandidates(
     const std::vector<std::string>& queuedKeys,
@@ -1061,23 +1273,43 @@ struct AssetBrowserThumbnailTextureFrameReleasePlan
     std::vector<std::string> releaseNow;
 };
 
-AssetBrowserThumbnailTextureFrameReleasePlan BeginAssetBrowserThumbnailTextureFrame(
-    std::unordered_set<std::string> usedThisFrame,
-    std::unordered_set<std::string> pendingRelease);
+/**
+ * @brief Selects offscreen standalone textures in least recently used order.
+ * @param standalone Oldest first, excluding atlas slots.
+ * @param capacity Resident standalone texture limit.
+ * @param budget Maximum number to release in this frame.
+ * @param pinned Whether a view still needs the texture.
+ * @return Keys to release, each copied before any cache mutation.
+ */
+[[nodiscard]] std::vector<std::string> PlanAssetBrowserThumbnailEvictions(
+    const std::list<std::string>& standalone, size_t capacity, size_t budget,
+    const std::function<bool(const std::string&)>& pinned);
 
 AssetBrowserThumbnailTextureFrameReleasePlan PlanAssetBrowserThumbnailTextureFullClear(
     const std::vector<std::string>& residentKeys,
     const std::unordered_set<std::string>& usedThisFrame,
     const std::unordered_set<std::string>& pendingRelease);
 
+/// @brief Selects previewable rows once each in display order.
+/// @param visibleItems Rows exposed by the current viewport, including expanded children.
+/// @param visibleItemsKnown Whether the viewport has been laid out.
+/// @return The visible requests or an empty list before layout.
 std::vector<AssetBrowserItem> SelectAssetBrowserThumbnailGenerationItems(
-    const std::vector<AssetBrowserItem>& currentFolderItems,
     const std::vector<AssetBrowserItem>& visibleItems,
     bool visibleItemsKnown);
 
 // Generated sub-assets can be thumbnailable even though they are not opened
 // in the Asset View. Keep thumbnail scheduling independent from that UI
 // capability flag so unsupported files do not consume thumbnail work.
+/// @brief Classifies an asset for browser thumbnails: by artifact type
+/// when known, otherwise by source path extension.
+/// @param artifactType Artifact type of the asset (Unknown to use the path).
+/// @param sourceAssetPath Project-relative source path of the asset.
+/// @return Browser item type used for thumbnail kind derivation.
+AssetBrowserItemType AssetBrowserItemTypeForArtifact(
+    NLS::Core::ArtifactType artifactType,
+    const std::string& sourceAssetPath);
+
 bool CanGenerateAssetBrowserThumbnail(const AssetBrowserItem& item);
 
 std::vector<AssetBrowserBreadcrumbSegment> BuildAssetBrowserBreadcrumb(const std::string& selectedFolder);
@@ -1104,7 +1336,7 @@ bool CanMoveProjectBrowserResourcePathIntoFolder(
 
 std::optional<EditorAssetDragPayload> MakeAssetBrowserItemDragPayload(
     const AssetBrowserItem& item,
-    const AssetDatabaseFacade* database);
+    const AssetDatabasePublishedState* database);
 
 bool ShouldUseEditorAssetDragPayload(const AssetBrowserItem& item);
 
@@ -1114,13 +1346,13 @@ struct AssetBrowserSubAssetEntry
     std::string sourceAssetPath;
     std::string subAssetKey;
     std::string dragResourcePath;
-    NLS::Core::Assets::AssetId assetId;
-    NLS::Core::Assets::ArtifactType artifactType = NLS::Core::Assets::ArtifactType::Unknown;
+    NLS::Core::AssetId assetId;
+    NLS::Core::ArtifactType artifactType = NLS::Core::ArtifactType::Unknown;
     bool generatedReadOnly = false;
 };
 
 std::vector<AssetBrowserSubAssetEntry> BuildAssetBrowserSubAssetEntries(
-    const AssetDatabaseFacade& database,
+    const AssetDatabasePublishedState& database,
     const std::string& sourceAssetPath);
 
 struct ObjectReferencePickerEntry
@@ -1135,7 +1367,7 @@ std::vector<ObjectReferencePickerEntry> BuildObjectReferencePickerEntriesFromSna
     const std::vector<ObjectReferencePickerAssetSnapshot>& snapshots);
 
 std::vector<ObjectReferencePickerEntry> BuildObjectReferencePickerEntries(
-    const AssetDatabaseFacade& database);
+    const AssetDatabasePublishedState& database);
 
 // Scans the mounted asset roots instead of the database snapshot. UI documents
 // are authoring sources whose picker entry must not depend on an import having
@@ -1161,13 +1393,18 @@ void SetObjectReferencePickerEntries(std::vector<ObjectReferencePickerEntry> ent
 void SetObjectReferencePickerEntriesProvider(ObjectReferencePickerEntriesProvider provider);
 void MarkObjectReferencePickerEntriesDirty();
 bool ShouldDeferObjectReferencePickerEntriesRefresh();
+/// @brief Read the publication version shared by asset catalog consumers.
+/// @return The current version, including invalidation and replacement of the entries.
+uint64_t GetObjectReferencePickerEntriesRevision();
 bool RefreshObjectReferencePickerEntries();
-std::vector<ObjectReferencePickerEntry> GetObjectReferencePickerEntries();
+/// @brief Borrows the current picker catalog on the editor thread.
+/// @return Entries valid until the catalog is updated or invalidated.
+const std::vector<ObjectReferencePickerEntry>& GetObjectReferencePickerEntries();
 
 struct AssetWatcherStartupReport
 {
     bool succeeded = true;
-    NLS::Core::Assets::AssetDiagnostics diagnostics;
+    NLS::Core::AssetDiagnostics diagnostics;
 };
 
 AssetWatcherStartupReport BuildAssetWatcherStartupReport(

@@ -1,6 +1,6 @@
 #include "InputDisplay.h"
 #include <array>
-namespace NLS::Windowing::Inputs
+namespace NLS::Windowing
 {
 std::string GetControlDisplayName(const Input::ControlPath& path)
 {

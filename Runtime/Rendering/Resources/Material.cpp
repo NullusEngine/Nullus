@@ -1,4 +1,4 @@
-#include "Rendering/Resources/Material.h"
+﻿#include "Rendering/Resources/Material.h"
 #include "Rendering/Resources/MaterialRuntimeResource.h"
 
 #include <algorithm>
@@ -16,6 +16,7 @@
 
 #include "Base/Image.h"
 #include "Debug/Logger.h"
+#include "Containers/Set.h"
 #include "Profiling/Profiler.h"
 #include "Math/Vector2.h"
 #include "Math/Vector3.h"
@@ -42,19 +43,48 @@
 
 namespace
 {
-	using ShaderSourceLanguage = NLS::Render::ShaderCompiler::ShaderSourceLanguage;
-	using ShaderResourceKind = NLS::Render::Resources::ShaderResourceKind;
-	using UniformType = NLS::Render::Resources::UniformType;
+	using ShaderSourceLanguage = NLS::Render::ShaderSourceLanguage;
+	using ShaderResourceKind = NLS::Render::ShaderResourceKind;
+	using UniformType = NLS::Render::UniformType;
 	constexpr std::string_view kIndexedObjectDataDiagnosticBindingName = "ObjectIndexConstants";
 
+        template<class T>
+        bool SameScalarMaterialValue(const std::any& before, const std::any& after)
+        {
+            const auto* value = std::any_cast<T>(&before);
+            return value && std::memcmp(value, std::any_cast<T>(&after), sizeof(T)) == 0;
+        }
+
+        bool SameMaterialValue(const std::any& before, const std::any& after)
+        {
+            if (before.type() != after.type()) return false;
+            if (SameScalarMaterialValue<bool>(before, after) ||
+                SameScalarMaterialValue<int>(before, after) ||
+                SameScalarMaterialValue<unsigned int>(before, after) ||
+                SameScalarMaterialValue<float>(before, after) ||
+                SameScalarMaterialValue<double>(before, after) ||
+                SameScalarMaterialValue<NLS::Render::Texture2D*>(before, after) ||
+                SameScalarMaterialValue<NLS::Render::TextureCube*>(before, after)) return true;
+            if (const auto* value = std::any_cast<NLS::Maths::Vector2>(&before))
+                return std::memcmp(value->array, std::any_cast<const NLS::Maths::Vector2&>(after).array, sizeof(value->array)) == 0;
+            if (const auto* value = std::any_cast<NLS::Maths::Vector3>(&before))
+                return std::memcmp(value->array, std::any_cast<const NLS::Maths::Vector3&>(after).array, sizeof(value->array)) == 0;
+            if (const auto* value = std::any_cast<NLS::Maths::Vector4>(&before))
+                return std::memcmp(value->array, std::any_cast<const NLS::Maths::Vector4&>(after).array, sizeof(value->array)) == 0;
+            if (const auto* value = std::any_cast<NLS::Maths::Matrix4>(&before))
+                return std::memcmp(value->data, std::any_cast<const NLS::Maths::Matrix4&>(after).data, sizeof(value->data)) == 0;
+            // Unknown payloads retain the existing explicit invalidation behavior.
+            return false;
+        }
+
 	void ClearNonIndexedObjectDataBindingDiagnostics(
-		std::vector<NLS::Render::Resources::MaterialBindingDiagnostic>& diagnostics)
+		std::vector<NLS::Render::MaterialBindingDiagnostic>& diagnostics)
 	{
 		diagnostics.erase(
 			std::remove_if(
 				diagnostics.begin(),
 				diagnostics.end(),
-				[](const NLS::Render::Resources::MaterialBindingDiagnostic& diagnostic)
+				[](const NLS::Render::MaterialBindingDiagnostic& diagnostic)
 				{
 					return diagnostic.bindingName != kIndexedObjectDataDiagnosticBindingName;
 				}),
@@ -64,7 +94,7 @@ namespace
 	struct ExplicitShaderCacheKey
 	{
 		uint64_t deviceIdentity = 0u;
-		NLS::Render::RHI::NativeBackendType backend = NLS::Render::RHI::NativeBackendType::None;
+		NLS::Render::NativeBackendType backend = NLS::Render::NativeBackendType::None;
 		uint64_t shaderInstanceId = 0u;
 		uint64_t shaderGeneration = 0u;
 		uint64_t keywordHash = 0u;
@@ -97,14 +127,14 @@ namespace
 	};
 
 	void RefreshIndexedObjectDataBindingDiagnostics(
-		std::vector<NLS::Render::Resources::MaterialBindingDiagnostic>& diagnostics,
+		std::vector<NLS::Render::MaterialBindingDiagnostic>& diagnostics,
 		const std::vector<IndexedObjectDataBindingDiagnosticSource>& sources)
 	{
 		diagnostics.erase(
 			std::remove_if(
 				diagnostics.begin(),
 				diagnostics.end(),
-				[](const NLS::Render::Resources::MaterialBindingDiagnostic& diagnostic)
+				[](const NLS::Render::MaterialBindingDiagnostic& diagnostic)
 				{
 					return diagnostic.bindingName == kIndexedObjectDataDiagnosticBindingName;
 				}),
@@ -112,7 +142,7 @@ namespace
 		for (const auto& source : sources)
 		{
 			diagnostics.push_back({
-				NLS::Render::Resources::MaterialBindingDiagnosticSeverity::Error,
+				NLS::Render::MaterialBindingDiagnosticSeverity::Error,
 				std::string(kIndexedObjectDataDiagnosticBindingName),
 				source.message
 			});
@@ -120,12 +150,12 @@ namespace
 	}
 
 	ExplicitShaderCacheKey BuildExplicitShaderCacheKey(
-		const std::shared_ptr<NLS::Render::RHI::RHIDevice>& device,
-		const NLS::Render::Resources::Shader* shader, uint64_t keywordHash)
+		const std::shared_ptr<NLS::Render::RHIDevice>& device,
+		const NLS::Render::Shader* shader, uint64_t keywordHash)
 	{
 		return {
 			device != nullptr ? device->GetCacheIdentity() : 0u,
-			device != nullptr ? device->GetNativeDeviceInfo().backend : NLS::Render::RHI::NativeBackendType::None,
+			device != nullptr ? device->GetNativeDeviceInfo().backend : NLS::Render::NativeBackendType::None,
 			shader != nullptr ? shader->GetInstanceId() : 0u,
 			shader != nullptr ? shader->GetGeneration() : 0u,
             keywordHash
@@ -159,7 +189,7 @@ namespace
 	{
 		std::atomic<uint64_t> epoch { 0u };
 		std::atomic<uint64_t> instanceId { 0u };
-		std::atomic<const NLS::Render::Resources::Material*> material { nullptr };
+		std::atomic<const NLS::Render::Material*> material { nullptr };
 	};
 
 	std::array<MaterialMutationJournalEntry, kMaterialMutationJournalCapacity>& MaterialMutationJournal()
@@ -168,7 +198,7 @@ namespace
 		return journal;
 	}
 
-	void TouchMaterialMutationEpoch(NLS::Render::Resources::Material* material)
+	void TouchMaterialMutationEpoch(NLS::Render::Material* material)
 	{
 		const auto epoch = MaterialMutationEpoch().fetch_add(1u, std::memory_order_relaxed) + 1u;
 		auto& entry = MaterialMutationJournal()[epoch % kMaterialMutationJournalCapacity];
@@ -183,13 +213,13 @@ namespace
 		return mutex;
 	}
 
-	std::unordered_set<NLS::Render::Resources::Material*>& LiveMaterialRegistry()
+	NLS::Set<NLS::Render::Material*, NLS::Base::AllocationCategory::Rendering>& LiveMaterialRegistry()
 	{
-		static std::unordered_set<NLS::Render::Resources::Material*> materials;
+		static NLS::Set<NLS::Render::Material*, NLS::Base::AllocationCategory::Rendering> materials;
 		return materials;
 	}
 
-	void RegisterLiveMaterial(NLS::Render::Resources::Material* material)
+	void RegisterLiveMaterial(NLS::Render::Material* material)
 	{
 		if (material == nullptr)
 			return;
@@ -199,7 +229,7 @@ namespace
 		MaterialLiveRegistryGeneration().fetch_add(1u, std::memory_order_relaxed);
 	}
 
-	void UnregisterLiveMaterial(NLS::Render::Resources::Material* material)
+	void UnregisterLiveMaterial(NLS::Render::Material* material)
 	{
 		if (material == nullptr)
 			return;
@@ -209,7 +239,7 @@ namespace
 		MaterialLiveRegistryGeneration().fetch_add(1u, std::memory_order_relaxed);
 	}
 
-	NLS::Render::RHI::SamplerDesc BuildDefaultSamplerDesc(const std::string& bindingName)
+	NLS::Render::SamplerDesc BuildDefaultSamplerDesc(const std::string& bindingName)
 	{
 		auto toLower = bindingName;
 		std::transform(toLower.begin(), toLower.end(), toLower.begin(), [](unsigned char value)
@@ -217,57 +247,57 @@ namespace
 			return static_cast<char>(std::tolower(value));
 		});
 
-		NLS::Render::RHI::SamplerDesc desc{};
+		NLS::Render::SamplerDesc desc{};
 		desc.minFilter = toLower.find("point") != std::string::npos
-			? NLS::Render::RHI::TextureFilter::Nearest
-			: NLS::Render::RHI::TextureFilter::Linear;
+			? NLS::Render::TextureFilter::Nearest
+			: NLS::Render::TextureFilter::Linear;
 		desc.magFilter = desc.minFilter;
 
 		const auto wrapMode = toLower.find("clamp") != std::string::npos
-			? NLS::Render::RHI::TextureWrap::ClampToEdge
-			: NLS::Render::RHI::TextureWrap::Repeat;
+			? NLS::Render::TextureWrap::ClampToEdge
+			: NLS::Render::TextureWrap::Repeat;
 		desc.wrapU = wrapMode;
 		desc.wrapV = wrapMode;
 		desc.wrapW = wrapMode;
 		return desc;
 	}
 
-	std::shared_ptr<NLS::Render::RHI::RHIDevice> TryGetLocatedExplicitDevice()
+	std::shared_ptr<NLS::Render::RHIDevice> TryGetLocatedExplicitDevice()
 	{
-		auto* driver = NLS::Render::Context::TryGetLocatedDriver();
+		auto* driver = NLS::Render::TryGetLocatedDriver();
 		return driver != nullptr
-			? NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(*driver)
+			? NLS::Render::DriverRendererAccess::GetExplicitDevice(*driver)
 			: nullptr;
 	}
 
-	NLS::Render::RHI::NativeBackendType ResolveDeviceBackend(
-		const std::shared_ptr<NLS::Render::RHI::RHIDevice>& device)
+	NLS::Render::NativeBackendType ResolveDeviceBackend(
+		const std::shared_ptr<NLS::Render::RHIDevice>& device)
 	{
 		if (device == nullptr || device->GetAdapter() == nullptr)
-			return NLS::Render::RHI::NativeBackendType::None;
+			return NLS::Render::NativeBackendType::None;
 		return device->GetAdapter()->GetBackendType();
 	}
 
-	NLS::Render::Resources::Texture2D* CreateDefaultWhiteTexture2D()
+	NLS::Render::Texture2D* CreateDefaultWhiteTexture2D()
 	{
-		NLS::Render::Assets::TextureArtifactData artifact;
+		NLS::Render::TextureArtifactData artifact;
 		artifact.width = 1u;
 		artifact.height = 1u;
-		artifact.format = NLS::Render::RHI::TextureFormat::RGBA8;
-		artifact.colorSpace = NLS::Render::Assets::TextureArtifactColorSpace::Linear;
+		artifact.format = NLS::Render::TextureFormat::RGBA8;
+		artifact.colorSpace = NLS::Render::TextureArtifactColorSpace::Linear;
 		artifact.mips.push_back({
 			0u,
 			1u,
 			1u,
-			NLS::Render::RHI::CalculateTextureRowPitch(NLS::Render::RHI::TextureFormat::RGBA8, 1u),
-			NLS::Render::RHI::CalculateTextureSlicePitch(NLS::Render::RHI::TextureFormat::RGBA8, 1u, 1u, 1u),
+			NLS::Render::CalculateTextureRowPitch(NLS::Render::TextureFormat::RGBA8, 1u),
+			NLS::Render::CalculateTextureSlicePitch(NLS::Render::TextureFormat::RGBA8, 1u, 1u, 1u),
 			std::vector<uint8_t> {255u, 255u, 255u, 255u}
 		});
 
-		auto* created = NLS::Render::Resources::Loaders::TextureLoader::CreateFromArtifact(
+		auto* created = NLS::Render::TextureLoader::CreateFromArtifact(
 			artifact,
-			NLS::Render::Settings::ETextureFilteringMode::NEAREST,
-			NLS::Render::Settings::ETextureFilteringMode::NEAREST,
+			NLS::Render::ETextureFilteringMode::NEAREST,
+			NLS::Render::ETextureFilteringMode::NEAREST,
 			false);
 		if (created != nullptr)
 			created->path = ":Generated/DefaultWhiteTexture";
@@ -279,7 +309,7 @@ namespace
 	{
 		TextureType* texture = nullptr;
 		uint64_t deviceIdentity = 0u;
-		NLS::Render::RHI::NativeBackendType backend = NLS::Render::RHI::NativeBackendType::None;
+		NLS::Render::NativeBackendType backend = NLS::Render::NativeBackendType::None;
 	};
 
 	template<typename TextureType>
@@ -291,9 +321,9 @@ namespace
 		return cache;
 	}
 
-	NLS::Render::Resources::Texture2D* GetDefaultWhiteTexture2D()
+	NLS::Render::Texture2D* GetDefaultWhiteTexture2D()
 	{
-		auto& cache = GetDefaultMaterialTextureCache<NLS::Render::Resources::Texture2D>();
+		auto& cache = GetDefaultMaterialTextureCache<NLS::Render::Texture2D>();
 
 		const auto device = TryGetLocatedExplicitDevice();
 		const auto deviceIdentity = device != nullptr ? device->GetCacheIdentity() : 0u;
@@ -306,17 +336,17 @@ namespace
 			(device == nullptr && cache.texture->GetTextureHandle() != nullptr);
 		if (needsRefresh)
 		{
-			NLS::Render::Resources::Loaders::TextureLoader::Destroy(cache.texture);
+			NLS::Render::TextureLoader::Destroy(cache.texture);
 			cache.texture = CreateDefaultWhiteTexture2D();
 			cache.deviceIdentity = cache.texture != nullptr ? deviceIdentity : 0u;
-			cache.backend = cache.texture != nullptr ? backend : NLS::Render::RHI::NativeBackendType::None;
+			cache.backend = cache.texture != nullptr ? backend : NLS::Render::NativeBackendType::None;
 		}
 		return cache.texture;
 	}
 
-	NLS::Render::Resources::TextureCube* CreateDefaultWhiteTextureCube()
+	NLS::Render::TextureCube* CreateDefaultWhiteTextureCube()
 	{
-		auto* cubeMap = new NLS::Render::Resources::TextureCube();
+		auto* cubeMap = new NLS::Render::TextureCube();
 		std::vector<uint8_t> whitePixel(4, 255);
 		std::vector<NLS::Image> images;
 		images.reserve(6);
@@ -337,9 +367,9 @@ namespace
 		return cubeMap;
 	}
 
-	NLS::Render::Resources::TextureCube* GetDefaultWhiteTextureCube()
+	NLS::Render::TextureCube* GetDefaultWhiteTextureCube()
 	{
-		auto& cache = GetDefaultMaterialTextureCache<NLS::Render::Resources::TextureCube>();
+		auto& cache = GetDefaultMaterialTextureCache<NLS::Render::TextureCube>();
 
 		const auto device = TryGetLocatedExplicitDevice();
 		const auto deviceIdentity = device != nullptr ? device->GetCacheIdentity() : 0u;
@@ -355,7 +385,7 @@ namespace
 			delete cache.texture;
 			cache.texture = CreateDefaultWhiteTextureCube();
 			cache.deviceIdentity = cache.texture != nullptr ? deviceIdentity : 0u;
-			cache.backend = cache.texture != nullptr ? backend : NLS::Render::RHI::NativeBackendType::None;
+			cache.backend = cache.texture != nullptr ? backend : NLS::Render::NativeBackendType::None;
 		}
 		return cache.texture;
 	}
@@ -371,15 +401,15 @@ namespace
 		case UniformType::UNIFORM_FLOAT_VEC3: return std::make_any<NLS::Maths::Vector3>(NLS::Maths::Vector3::Zero);
 		case UniformType::UNIFORM_FLOAT_VEC4: return std::make_any<NLS::Maths::Vector4>(NLS::Maths::Vector4::Zero);
 		case UniformType::UNIFORM_FLOAT_MAT4: return std::make_any<NLS::Maths::Matrix4>(NLS::Maths::Matrix4::Identity);
-		case UniformType::UNIFORM_SAMPLER_2D: return std::make_any<NLS::Render::Resources::Texture2D*>(nullptr);
-		case UniformType::UNIFORM_SAMPLER_CUBE: return std::make_any<NLS::Render::Resources::TextureCube*>(nullptr);
+		case UniformType::UNIFORM_SAMPLER_2D: return std::make_any<NLS::Render::Texture2D*>(nullptr);
+		case UniformType::UNIFORM_SAMPLER_CUBE: return std::make_any<NLS::Render::TextureCube*>(nullptr);
 		default: return {};
 		}
 	}
 
-	bool ShouldExposeToMaterial(const NLS::Render::Resources::ShaderPropertyDesc& property)
+	bool ShouldExposeToMaterial(const NLS::Render::ShaderPropertyDesc& property)
 	{
-		return property.bindingSpace == NLS::Render::RHI::BindingPointMap::kMaterialBindingSpace &&
+		return property.bindingSpace == NLS::Render::BindingPointMap::kMaterialBindingSpace &&
 			(property.kind == ShaderResourceKind::Value ||
 			 property.kind == ShaderResourceKind::SampledTexture ||
 			 property.kind == ShaderResourceKind::Sampler);
@@ -398,48 +428,70 @@ namespace
 
 	bool ShaderLabSourceIdentityMatches(const std::string& lhs, const std::string& rhs)
 	{
-		return NormalizeShaderLabSourceIdentity(lhs) == NormalizeShaderLabSourceIdentity(rhs);
+		const auto normalizedLhs = NormalizeShaderLabSourceIdentity(lhs);
+		const auto normalizedRhs = NormalizeShaderLabSourceIdentity(rhs);
+		if (normalizedLhs == normalizedRhs)
+			return true;
+
+		// Engine shaders load through a physical engine-assets path such as
+		// "../App/Win64_Debug_Runtime_Shared/Assets/...", while materials record
+		// the logical "Assets/..." path. Bridge only that physical/logical pair
+		// so unrelated paths containing an "Assets" segment never alias.
+		const auto isLogical = [](const std::string& path)
+		{
+			return path.rfind("Assets/", 0u) == 0u;
+		};
+		const auto physicalSuffix = [](const std::string& path) -> std::string
+		{
+			const auto marker = path.find("/Assets/");
+			return marker == std::string::npos ? std::string {} : path.substr(marker + 1u);
+		};
+		if (isLogical(normalizedLhs) && !isLogical(normalizedRhs))
+			return normalizedLhs == physicalSuffix(normalizedRhs);
+		if (isLogical(normalizedRhs) && !isLogical(normalizedLhs))
+			return normalizedRhs == physicalSuffix(normalizedLhs);
+		return false;
 	}
 
-    std::shared_ptr<const NLS::Render::Resources::ShaderReflection> SelectMaterialReflection(
-        const NLS::Render::Resources::Shader* shader, uint64_t keywords,
-        const std::shared_ptr<NLS::Render::RHI::RHIDevice>& requestedDevice = {})
+    std::shared_ptr<const NLS::Render::ShaderReflection> SelectMaterialReflection(
+        const NLS::Render::Shader* shader, uint64_t keywords,
+        const std::shared_ptr<NLS::Render::RHIDevice>& requestedDevice = {})
     {
         if (!shader) return {};
         const auto device = requestedDevice ? requestedDevice : TryGetLocatedExplicitDevice();
-        using Target = NLS::Render::ShaderCompiler::ShaderTargetPlatform;
+        using Target = NLS::Render::ShaderTargetPlatform;
         auto target = Target::DXIL;
         if (device)
         {
             switch (device->GetNativeDeviceInfo().backend)
             {
-            case NLS::Render::RHI::NativeBackendType::Vulkan:
-            case NLS::Render::RHI::NativeBackendType::Metal: target = Target::SPIRV; break;
-            case NLS::Render::RHI::NativeBackendType::OpenGL: target = Target::GLSL; break;
+            case NLS::Render::NativeBackendType::Vulkan:
+            case NLS::Render::NativeBackendType::Metal: target = Target::SPIRV; break;
+            case NLS::Render::NativeBackendType::OpenGL: target = Target::GLSL; break;
             default: break;
             }
         }
         return shader->GetReflectionSnapshot(target, keywords);
     }
 
-	NLS::Render::Resources::ResourceBindingLayout BuildMaterialBindingLayoutForShader(
-		const NLS::Render::Resources::Shader* shader,
-        std::shared_ptr<const NLS::Render::Resources::ShaderReflection> reflection = {})
+	NLS::Render::ResourceBindingLayout BuildMaterialBindingLayoutForShader(
+		const NLS::Render::Shader* shader,
+        std::shared_ptr<const NLS::Render::ShaderReflection> reflection = {})
 	{
-		NLS::Render::Resources::ResourceBindingLayout layout;
+		NLS::Render::ResourceBindingLayout layout;
 		if (shader == nullptr)
 			return layout;
 
 		if (!reflection) reflection = shader->GetReflectionSnapshot();
 		for (const auto& constantBuffer : reflection->constantBuffers)
 		{
-			if (constantBuffer.bindingSpace != NLS::Render::RHI::BindingPointMap::kMaterialBindingSpace)
+			if (constantBuffer.bindingSpace != NLS::Render::BindingPointMap::kMaterialBindingSpace)
 				continue;
 
 			layout.bindings.push_back({
 				constantBuffer.name,
-				NLS::Render::Resources::ShaderResourceKind::UniformBuffer,
-				NLS::Render::Resources::UniformType::UNIFORM_FLOAT,
+				NLS::Render::ShaderResourceKind::UniformBuffer,
+				NLS::Render::UniformType::UNIFORM_FLOAT,
 				constantBuffer.bindingSpace,
 				constantBuffer.bindingIndex
 			});
@@ -448,8 +500,8 @@ namespace
 		for (const auto& property : reflection->properties)
 		{
 			if (!ShouldExposeToMaterial(property) ||
-				(property.kind != NLS::Render::Resources::ShaderResourceKind::SampledTexture &&
-				 property.kind != NLS::Render::Resources::ShaderResourceKind::Sampler))
+				(property.kind != NLS::Render::ShaderResourceKind::SampledTexture &&
+				 property.kind != NLS::Render::ShaderResourceKind::Sampler))
 			{
 				continue;
 			}
@@ -467,8 +519,8 @@ namespace
 	}
 
 	void FillMissingMaterialDefaultsFromShader(
-		NLS::Render::Resources::MaterialParameterBlock& parameterBlock,
-		const NLS::Render::Resources::Shader* shader)
+		NLS::Render::MaterialParameterBlock& parameterBlock,
+		const NLS::Render::Shader* shader)
 	{
 		if (shader == nullptr)
 			return;
@@ -495,22 +547,22 @@ namespace
 		}
 	}
 
-	size_t ResolveRenderTargetCount(const NLS::Render::RHI::RHIGraphicsPipelineDesc& desc)
+	size_t ResolveRenderTargetCount(const NLS::Render::RHIGraphicsPipelineDesc& desc)
 	{
 		return std::max<size_t>(1u, desc.renderTargetLayout.colorFormats.size());
 	}
 
-	NLS::Render::RHI::RHIRenderTargetBlendStateDesc MakeNoWriteRenderTargetBlendState()
+	NLS::Render::RHIRenderTargetBlendStateDesc MakeNoWriteRenderTargetBlendState()
 	{
-		NLS::Render::RHI::RHIRenderTargetBlendStateDesc target;
+		NLS::Render::RHIRenderTargetBlendStateDesc target;
 		target.blendEnable = false;
-		target.colorWriteMask = NLS::Render::RHI::RHIColorWriteMask::None;
+		target.colorWriteMask = NLS::Render::RHIColorWriteMask::None;
 		return target;
 	}
 
 	void NormalizeRenderTargetBlendStateCount(
-		NLS::Render::RHI::RHIGraphicsPipelineDesc& desc,
-		const NLS::Render::RHI::RHIRenderTargetBlendStateDesc& fillTarget)
+		NLS::Render::RHIGraphicsPipelineDesc& desc,
+		const NLS::Render::RHIRenderTargetBlendStateDesc& fillTarget)
 	{
 		const auto renderTargetCount = ResolveRenderTargetCount(desc);
 		if (desc.blendState.renderTargets.size() > renderTargetCount)
@@ -524,8 +576,8 @@ namespace
 	}
 
 	void ApplyPipelineStateOverrides(
-		NLS::Render::RHI::RHIGraphicsPipelineDesc& desc,
-		const NLS::Render::Resources::MaterialPipelineStateOverrides& overrides)
+		NLS::Render::RHIGraphicsPipelineDesc& desc,
+		const NLS::Render::MaterialPipelineStateOverrides& overrides)
 	{
 		const auto colorFormats = overrides.GetColorFormats();
 			if (overrides.HasColorFormatsOverride())
@@ -536,7 +588,7 @@ namespace
 				if (!overrides.HasColorSpacesOverride())
 					desc.renderTargetLayout.colorSpaces.clear();
 			const auto templateTarget = desc.blendState.renderTargets.empty()
-				? NLS::Render::RHI::RHIRenderTargetBlendStateDesc{}
+				? NLS::Render::RHIRenderTargetBlendStateDesc{}
 				: desc.blendState.renderTargets.front();
 				desc.blendState.renderTargets.assign(ResolveRenderTargetCount(desc), templateTarget);
 			}
@@ -551,8 +603,8 @@ namespace
 		{
 			desc.blendState.colorWrite = *overrides.colorWrite;
 			const auto writeMask = *overrides.colorWrite
-				? NLS::Render::RHI::RHIColorWriteMask::All
-				: NLS::Render::RHI::RHIColorWriteMask::None;
+				? NLS::Render::RHIColorWriteMask::All
+				: NLS::Render::RHIColorWriteMask::None;
 			if (desc.blendState.renderTargets.empty())
 				desc.blendState.renderTargets.resize(ResolveRenderTargetCount(desc));
 			for (auto& target : desc.blendState.renderTargets)
@@ -577,16 +629,16 @@ namespace
 			desc.blendState.enabled = std::any_of(
 				desc.blendState.renderTargets.begin(),
 				desc.blendState.renderTargets.end(),
-				[](const NLS::Render::RHI::RHIRenderTargetBlendStateDesc& target)
+				[](const NLS::Render::RHIRenderTargetBlendStateDesc& target)
 				{
 					return target.blendEnable;
 				});
 			desc.blendState.colorWrite = std::any_of(
 				desc.blendState.renderTargets.begin(),
 				desc.blendState.renderTargets.end(),
-				[](const NLS::Render::RHI::RHIRenderTargetBlendStateDesc& target)
+				[](const NLS::Render::RHIRenderTargetBlendStateDesc& target)
 				{
-					return target.colorWriteMask != NLS::Render::RHI::RHIColorWriteMask::None;
+					return target.colorWriteMask != NLS::Render::RHIColorWriteMask::None;
 				});
 		}
 		if (overrides.alphaToCoverage.has_value())
@@ -623,23 +675,23 @@ namespace
 
     bool ShouldLogMaterialBindingDiagnostics()
     {
-        return NLS::Render::Settings::GetThreadDiagnosticsSettings().logMaterialBindings;
+        return NLS::Render::GetThreadDiagnosticsSettings().logMaterialBindings;
     }
 
-    NLS::Render::RHI::NativeBackendType ResolveDeviceBackendType(
-        const std::shared_ptr<NLS::Render::RHI::RHIDevice>& device)
+    NLS::Render::NativeBackendType ResolveDeviceBackendType(
+        const std::shared_ptr<NLS::Render::RHIDevice>& device)
     {
         if (device == nullptr)
-            return NLS::Render::RHI::NativeBackendType::None;
+            return NLS::Render::NativeBackendType::None;
 
         const auto& adapter = device->GetAdapter();
         return adapter != nullptr
             ? adapter->GetBackendType()
-            : NLS::Render::RHI::NativeBackendType::None;
+            : NLS::Render::NativeBackendType::None;
     }
 
     uint64_t ResolveDeviceCacheIdentity(
-        const std::shared_ptr<NLS::Render::RHI::RHIDevice>& device)
+        const std::shared_ptr<NLS::Render::RHIDevice>& device)
     {
         return device != nullptr ? device->GetCacheIdentity() : 0u;
     }
@@ -712,13 +764,13 @@ namespace
 	struct MaterialConstantBufferBuildResult
 	{
 		std::vector<uint8_t> data;
-		std::vector<NLS::Render::Resources::MaterialBindingDiagnostic> diagnostics;
+		std::vector<NLS::Render::MaterialBindingDiagnostic> diagnostics;
 		bool success = true;
 	};
 
 	MaterialConstantBufferBuildResult BuildMaterialConstantBufferData(
-		const NLS::Render::Resources::ShaderConstantBufferDesc& constantBuffer,
-		const NLS::Render::Resources::MaterialParameterBlock& parameterBlock)
+		const NLS::Render::ShaderConstantBufferDesc& constantBuffer,
+		const NLS::Render::MaterialParameterBlock& parameterBlock)
 	{
 		MaterialConstantBufferBuildResult result;
 		result.data.resize(constantBuffer.byteSize, 0u);
@@ -727,7 +779,7 @@ namespace
 		{
 			result.success = false;
 			result.diagnostics.push_back({
-				NLS::Render::Resources::MaterialBindingDiagnosticSeverity::Error,
+				NLS::Render::MaterialBindingDiagnosticSeverity::Error,
 				constantBuffer.name,
 				std::move(message)
 			});
@@ -783,46 +835,46 @@ namespace
 		return result;
 	}
 
-	NLS::Render::RHI::ShaderStageMask ToShaderStageMask(const NLS::Render::ShaderCompiler::ShaderStage stage)
+	NLS::Render::ShaderStageMask ToShaderStageMask(const NLS::Render::ShaderCompilationStage stage)
 	{
 		switch (stage)
 		{
-		case NLS::Render::ShaderCompiler::ShaderStage::Vertex: return NLS::Render::RHI::ShaderStageMask::Vertex;
-		case NLS::Render::ShaderCompiler::ShaderStage::Compute: return NLS::Render::RHI::ShaderStageMask::Compute;
-		case NLS::Render::ShaderCompiler::ShaderStage::Pixel:
+		case NLS::Render::ShaderCompilationStage::Vertex: return NLS::Render::ShaderStageMask::Vertex;
+		case NLS::Render::ShaderCompilationStage::Compute: return NLS::Render::ShaderStageMask::Compute;
+		case NLS::Render::ShaderCompilationStage::Pixel:
 		default:
-			return NLS::Render::RHI::ShaderStageMask::Fragment;
+			return NLS::Render::ShaderStageMask::Fragment;
 		}
 	}
 
-	NLS::Render::RHI::BindingType ToBindingType(const ShaderResourceKind kind)
+	NLS::Render::BindingType ToBindingType(const ShaderResourceKind kind)
 	{
 		switch (kind)
 		{
-		case ShaderResourceKind::UniformBuffer: return NLS::Render::RHI::BindingType::UniformBuffer;
-		case ShaderResourceKind::StructuredBuffer: return NLS::Render::RHI::BindingType::StructuredBuffer;
-		case ShaderResourceKind::StorageBuffer: return NLS::Render::RHI::BindingType::StorageBuffer;
-		case ShaderResourceKind::SampledTexture: return NLS::Render::RHI::BindingType::Texture;
+		case ShaderResourceKind::UniformBuffer: return NLS::Render::BindingType::UniformBuffer;
+		case ShaderResourceKind::StructuredBuffer: return NLS::Render::BindingType::StructuredBuffer;
+		case ShaderResourceKind::StorageBuffer: return NLS::Render::BindingType::StorageBuffer;
+		case ShaderResourceKind::SampledTexture: return NLS::Render::BindingType::Texture;
 		case ShaderResourceKind::Sampler:
 		default:
-			return NLS::Render::RHI::BindingType::Sampler;
+			return NLS::Render::BindingType::Sampler;
 		}
 	}
 
 	void UpsertBindingLayoutEntry(
-		NLS::Render::RHI::RHIBindingLayoutDesc& layoutDesc,
+		NLS::Render::RHIBindingLayoutDesc& layoutDesc,
 		const std::string& name,
-		const NLS::Render::RHI::BindingType bindingType,
+		const NLS::Render::BindingType bindingType,
 		const uint32_t setIndex,
 		const uint32_t bindingIndex,
 		const uint32_t count,
-		const NLS::Render::RHI::ShaderStageMask stageMask,
+		const NLS::Render::ShaderStageMask stageMask,
 		const uint32_t elementStride = 0u)
 	{
 		auto existingEntry = std::find_if(
 			layoutDesc.entries.begin(),
 			layoutDesc.entries.end(),
-			[&](const NLS::Render::RHI::RHIBindingLayoutEntry& candidate)
+			[&](const NLS::Render::RHIBindingLayoutEntry& candidate)
 			{
 				return candidate.set == setIndex &&
 					candidate.binding == bindingIndex &&
@@ -838,7 +890,7 @@ namespace
 			return;
 		}
 
-		NLS::Render::RHI::RHIBindingLayoutEntry entry;
+		NLS::Render::RHIBindingLayoutEntry entry;
 		entry.name = name;
 		entry.type = bindingType;
 		entry.set = setIndex;
@@ -850,11 +902,11 @@ namespace
 	}
 
 	uint32_t ResolveResourceElementStride(
-		const NLS::Render::RHI::BindingType bindingType,
+		const NLS::Render::BindingType bindingType,
 		const uint32_t reflectedByteSize)
 	{
-		if (bindingType != NLS::Render::RHI::BindingType::StructuredBuffer &&
-			bindingType != NLS::Render::RHI::BindingType::StorageBuffer)
+		if (bindingType != NLS::Render::BindingType::StructuredBuffer &&
+			bindingType != NLS::Render::BindingType::StorageBuffer)
 		{
 			return 0u;
 		}
@@ -862,25 +914,65 @@ namespace
 		return reflectedByteSize != 0u ? reflectedByteSize : sizeof(uint32_t);
 	}
 
-	std::vector<NLS::Render::RHI::RHIBindingLayoutDesc> BuildExplicitBindingLayoutDescs(
-		const NLS::Render::Resources::Shader& shader,
+	std::vector<NLS::Render::RHIBindingLayoutDesc> BuildExplicitBindingLayoutDescs(
+		const NLS::Render::Shader& shader,
 		std::string_view debugNamePrefix,
-        std::shared_ptr<const NLS::Render::Resources::ShaderReflection> reflection = {})
+        std::shared_ptr<const NLS::Render::ShaderReflection> reflection = {})
 	{
-		if (shader.HasParameterStructs() && !shader.HasVariantReflections())
-			return NLS::Render::Resources::BuildBindingLayoutDescsFromShaderParameters(
+		// The C++ ShaderParameterStruct declarations are the authoritative layout, matching how UE
+		// treats BEGIN_SHADER_PARAMETER_STRUCT: permutations change code, never the binding layout.
+		//
+		// The previous condition only honoured them when the shader had NO variant reflections. A
+		// shader with variants therefore fell back to HLSL reflection, and DXC strips resources a
+		// given permutation does not read -- so the same pass produced a different layout per
+		// variant. DeferredLighting hit exactly that: its SPIRV permutation reads only
+		// u_ForwardLocalLightBuffer, so the pass set got 2 entries while LightGridGraphicsParameters
+		// (the C++ declaration) provides 3 structured buffers plus the uniform, i.e. 4. The bind was
+		// refused and the draws failed.
+		//
+		// Now the declarations win whenever they exist, and reflection only fills in what the
+		// declarations do not describe. That keeps one stable layout across permutations, which is
+		// what lets a single pass binding set serve them all.
+		if (shader.HasParameterStructs())
+		{
+			auto declared = NLS::Render::BuildBindingLayoutDescsFromShaderParameters(
 				shader.GetParameterStructs(),
 				debugNamePrefix);
 
+			if (!reflection) reflection = shader.GetReflectionSnapshot();
+			if (reflection != nullptr)
+			{
+				// Reflection may still contribute sets the declarations omit (for example a
+				// generated set that has no parameter struct). Only merge sets that are missing or
+				// empty on the declared side, so a declared set is never overwritten by a stripped
+				// per-variant view. An empty declared set stays a canonical empty slot: it must not
+				// silently absorb bindings the permutation does not declare, because binding a set
+				// with descriptors to an empty layout is illegal in Vulkan.
+				const auto reflected = NLS::Render::BuildExplicitBindingLayoutDescsBySet(
+					*reflection,
+					debugNamePrefix);
+				if (declared.size() < reflected.size())
+					declared.resize(reflected.size());
+				for (size_t setIndex = 0u; setIndex < reflected.size(); ++setIndex)
+				{
+					if (setIndex >= declared.size())
+						continue;
+					if (declared[setIndex].entries.empty() && !reflected[setIndex].entries.empty())
+						declared[setIndex] = reflected[setIndex];
+				}
+			}
+			return declared;
+		}
+
         if (!reflection) reflection = shader.GetReflectionSnapshot();
-		return NLS::Render::Resources::BuildExplicitBindingLayoutDescsBySet(
+		return NLS::Render::BuildExplicitBindingLayoutDescsBySet(
 			*reflection,
 			debugNamePrefix);
 	}
 
 }
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     bool CaptureMaterialConstantBuffer(const ShaderConstantBufferDesc& layout, const MaterialParameterBlock& parameters,
         std::vector<uint8_t>& bytes, std::string& error)
@@ -1013,7 +1105,7 @@ namespace NLS::Render::Resources
 				hashCombine(seed, *value);
 		};
 
-		auto hashRenderTarget = [&hashCombine](size_t& seed, const RHI::RHIRenderTargetBlendStateDesc& target)
+		auto hashRenderTarget = [&hashCombine](size_t& seed, const RHIRenderTargetBlendStateDesc& target)
 		{
 			hashCombine(seed, target.blendEnable);
 			hashCombine(seed, static_cast<uint32_t>(target.srcColor));
@@ -1069,13 +1161,13 @@ namespace NLS::Render::Resources
 	}
 
 	MaterialPipelineStateOverrides BuildMaterialPipelineStateOverrides(
-		const NLS::Render::ShaderLab::ShaderLabPassState& state)
+		const NLS::Render::ShaderLabPassState& state)
 	{
 		MaterialPipelineStateOverrides overrides;
 		overrides.depthWrite = state.depthWrite;
-		overrides.depthTest = state.depthCompare != Settings::EComparaisonAlgorithm::ALWAYS || state.depthWrite;
+		overrides.depthTest = state.depthCompare != EComparaisonAlgorithm::ALWAYS || state.depthWrite;
 		overrides.depthCompare = state.depthCompare;
-		const auto rasterState = NLS::Render::ShaderLab::ToRhiRasterState(state.cullMode);
+		const auto rasterState = NLS::Render::ToRhiRasterState(state.cullMode);
 		overrides.culling = rasterState.cullEnabled;
 		overrides.cullFace = rasterState.cullFace;
 		overrides.blending = state.blend.enabled;
@@ -1091,20 +1183,20 @@ namespace NLS::Render::Resources
 	{
 		struct MaterialConstantBufferState
 		{
-			std::unique_ptr<NLS::Render::Buffers::UniformBuffer> buffer;
+			std::unique_ptr<NLS::Render::UniformBuffer> buffer;
 			uint32_t size = 0;
 		};
 
 		MaterialResourceSet bindingSet;
 		std::map<std::string, MaterialConstantBufferState> materialConstantBuffers;
-		std::shared_ptr<RHI::RHIBindingLayout> explicitBindingLayout;
-		std::shared_ptr<RHI::RHIBindingSet> explicitBindingSet;
-		std::shared_ptr<RHI::RHIPipelineLayout> explicitPipelineLayout;
-		std::unordered_map<ExplicitShaderCacheKey, std::shared_ptr<RHI::RHIBindingLayout>, ExplicitShaderCacheKeyHash>
+		std::shared_ptr<RHIBindingLayout> explicitBindingLayout;
+		std::shared_ptr<RHIBindingSet> explicitBindingSet;
+		std::shared_ptr<RHIPipelineLayout> explicitPipelineLayout;
+		std::unordered_map<ExplicitShaderCacheKey, std::shared_ptr<RHIBindingLayout>, ExplicitShaderCacheKeyHash>
 			explicitBindingLayoutsByShaderKey;
-		std::unordered_map<ExplicitShaderCacheKey, std::shared_ptr<RHI::RHIBindingSet>, ExplicitShaderCacheKeyHash>
+		std::unordered_map<ExplicitShaderCacheKey, std::shared_ptr<RHIBindingSet>, ExplicitShaderCacheKeyHash>
 			explicitBindingSetsByShaderKey;
-		std::unordered_map<ExplicitShaderCacheKey, std::shared_ptr<RHI::RHIPipelineLayout>, ExplicitShaderCacheKeyHash>
+		std::unordered_map<ExplicitShaderCacheKey, std::shared_ptr<RHIPipelineLayout>, ExplicitShaderCacheKeyHash>
 			explicitPipelineLayoutsByShaderKey;
 		std::unordered_map<uint64_t, std::pair<uint64_t, bool>> passDescriptorSetRequirementsByShader;
 		std::vector<MaterialBindingDiagnostic> explicitBindingDiagnostics;
@@ -1113,9 +1205,9 @@ namespace NLS::Render::Resources
         uint64_t explicitBindingLayoutDeviceIdentity = 0u;
         uint64_t explicitBindingSetDeviceIdentity = 0u;
         uint64_t explicitPipelineLayoutDeviceIdentity = 0u;
-		RHI::NativeBackendType explicitBindingLayoutBackend = RHI::NativeBackendType::None;
-		RHI::NativeBackendType explicitBindingSetBackend = RHI::NativeBackendType::None;
-		RHI::NativeBackendType explicitPipelineLayoutBackend = RHI::NativeBackendType::None;
+		NativeBackendType explicitBindingLayoutBackend = NativeBackendType::None;
+		NativeBackendType explicitBindingSetBackend = NativeBackendType::None;
+		NativeBackendType explicitPipelineLayoutBackend = NativeBackendType::None;
 		uint64_t explicitBindingLayoutShaderInstanceId = 0u;
 		uint64_t explicitBindingLayoutShaderGeneration = 0u;
         uint64_t explicitBindingLayoutKeywordHash = 0u;
@@ -1131,30 +1223,17 @@ namespace NLS::Render::Resources
 #if defined(NLS_ENABLE_TEST_HOOKS)
 		uint64_t indexedObjectDataShaderValidationCount = 0u;
 #endif
-		bool explicitBindingLayoutDirty = true;
+        std::weak_ptr<Material> renderSnapshot;
+        bool explicitBindingLayoutDirty = true;
 		bool explicitBindingSetDirty = true;
 	};
 
-	Material::MaterialRuntimeState& Material::GetRuntimeState() const
-	{
-		// Create-once: a second creator must not replace (and destroy) the state
-		// another thread is already holding a reference into.
-		auto* state = m_runtimeState.load(std::memory_order_acquire);
-		if (state != nullptr)
-			return *state;
-
-		auto created = std::make_unique<MaterialRuntimeState>();
-		auto* expected = static_cast<MaterialRuntimeState*>(nullptr);
-		if (!m_runtimeState.compare_exchange_strong(
-				expected, created.get(), std::memory_order_acq_rel, std::memory_order_acquire))
-			return *expected;
-		return *created.release();
-	}
-
 	void Material::ResetRuntimeState() const
 	{
-		auto& state = GetRuntimeState();
-		state.bindingSet.Clear();
+        std::lock_guard lock(m_runtimeMutex);
+        auto& state = *m_runtimeState;
+        state.renderSnapshot.reset();
+        state.bindingSet.Clear();
 		state.materialConstantBuffers.clear();
 		state.explicitBindingLayout.reset();
 		state.explicitBindingSet.reset();
@@ -1169,9 +1248,9 @@ namespace NLS::Render::Resources
         state.explicitBindingLayoutDeviceIdentity = 0u;
         state.explicitBindingSetDeviceIdentity = 0u;
         state.explicitPipelineLayoutDeviceIdentity = 0u;
-		state.explicitBindingLayoutBackend = RHI::NativeBackendType::None;
-		state.explicitBindingSetBackend = RHI::NativeBackendType::None;
-		state.explicitPipelineLayoutBackend = RHI::NativeBackendType::None;
+		state.explicitBindingLayoutBackend = NativeBackendType::None;
+		state.explicitBindingSetBackend = NativeBackendType::None;
+		state.explicitPipelineLayoutBackend = NativeBackendType::None;
 		state.explicitBindingLayoutShaderInstanceId = 0u;
 		state.explicitBindingLayoutShaderGeneration = 0u;
 		state.explicitBindingSetShaderInstanceId = 0u;
@@ -1191,7 +1270,7 @@ namespace NLS::Render::Resources
 		auto& texture2D = GetDefaultMaterialTextureCache<Texture2D>();
 		if (texture2D.deviceIdentity == deviceIdentity)
 		{
-			Loaders::TextureLoader::Destroy(texture2D.texture);
+			NLS::Render::TextureLoader::Destroy(texture2D.texture);
 			texture2D = {};
 		}
 		auto& textureCube = GetDefaultMaterialTextureCache<TextureCube>();
@@ -1204,8 +1283,9 @@ namespace NLS::Render::Resources
 
 	void Material::EnsureShaderGenerationCacheCurrent() const
 	{
-		auto& state = GetRuntimeState();
-		const auto currentGeneration = m_shader != nullptr ? m_shader->GetGeneration() : 0u;
+        std::lock_guard lock(m_runtimeMutex);
+        auto& state = *m_runtimeState;
+        const auto currentGeneration = m_shader != nullptr ? m_shader->GetGeneration() : 0u;
 		if (state.shaderGeneration == currentGeneration)
 			return;
 
@@ -1217,18 +1297,22 @@ namespace NLS::Render::Resources
 		const auto previousSamplerOverrides = material->m_samplerOverrides;
 
 		material->FillUniform();
-		GetRuntimeState().explicitBindingSetCreationCount = bindingSetCreationCount;
-		GetRuntimeState().explicitSnapshotBufferCreationCount = snapshotBufferCreationCount;
-		for (const auto& [name, value] : previousParameters)
+        m_runtimeState->explicitBindingSetCreationCount = bindingSetCreationCount;
+        m_runtimeState->explicitSnapshotBufferCreationCount = snapshotBufferCreationCount;
+        for (const auto& [name, value] : previousParameters)
 		{
 			if (material->m_parameterBlock.Contains(name))
 				material->m_parameterBlock.Set(name, value);
 		}
 		material->m_textureResourcePaths = previousTextureResourcePaths;
 		material->m_samplerOverrides = previousSamplerOverrides;
+        // Record the generation before the rebuild: RebuildBindingSet re-enters this function,
+        // and without the early-out that re-entry copies a parameter block the outer FillUniform
+        // is still rewriting, which corrupted the map. ResetRuntimeState writes the same value,
+        // so the nested pass only clears caches it is about to rebuild anyway.
+        m_runtimeState->shaderGeneration = currentGeneration;
 		material->RebuildBindingSet();
-		GetRuntimeState().shaderGeneration = currentGeneration;
-	}
+    }
 
 	void Material::PruneStaleExplicitShaderGenerationEntries(
 		const uint64_t shaderInstanceId,
@@ -1237,8 +1321,8 @@ namespace NLS::Render::Resources
 		if (shaderInstanceId == 0u)
 			return;
 
-		auto& state = GetRuntimeState();
-		const auto isStaleGeneration = [shaderInstanceId, shaderGeneration](const ExplicitShaderCacheKey& key)
+        auto& state = *m_runtimeState;
+        const auto isStaleGeneration = [shaderInstanceId, shaderGeneration](const ExplicitShaderCacheKey& key)
 		{
 			return key.shaderInstanceId == shaderInstanceId &&
 				key.shaderGeneration != shaderGeneration;
@@ -1259,7 +1343,7 @@ namespace NLS::Render::Resources
 		{
 			state.explicitBindingSet.reset();
 			state.explicitBindingSetDeviceIdentity = 0u;
-			state.explicitBindingSetBackend = RHI::NativeBackendType::None;
+			state.explicitBindingSetBackend = NativeBackendType::None;
 			state.explicitBindingSetShaderInstanceId = 0u;
 			state.explicitBindingSetShaderGeneration = 0u;
 			state.explicitBindingSetDirty = true;
@@ -1270,7 +1354,7 @@ namespace NLS::Render::Resources
 		{
 			state.explicitPipelineLayout.reset();
 			state.explicitPipelineLayoutDeviceIdentity = 0u;
-			state.explicitPipelineLayoutBackend = RHI::NativeBackendType::None;
+			state.explicitPipelineLayoutBackend = NativeBackendType::None;
 			state.explicitPipelineLayoutShaderInstanceId = 0u;
 			state.explicitPipelineLayoutShaderGeneration = 0u;
 		}
@@ -1279,7 +1363,7 @@ namespace NLS::Render::Resources
 		{
 			state.explicitBindingLayout.reset();
 			state.explicitBindingLayoutDeviceIdentity = 0u;
-			state.explicitBindingLayoutBackend = RHI::NativeBackendType::None;
+			state.explicitBindingLayoutBackend = NativeBackendType::None;
 			state.explicitBindingLayoutShaderInstanceId = 0u;
 			state.explicitBindingLayoutShaderGeneration = 0u;
 			state.explicitBindingLayoutDirty = true;
@@ -1305,40 +1389,42 @@ namespace NLS::Render::Resources
 
 	void Material::InvalidateExplicitBindingSetCache() const
 	{
-		auto& state = GetRuntimeState();
-		++m_bindingRevision;
+        std::lock_guard lock(m_runtimeMutex);
+        auto& state = *m_runtimeState;
+        state.renderSnapshot.reset();
+        ++m_bindingRevision;
 		TouchMaterialMutationEpoch(const_cast<Material*>(this));
 			// Parameter values change resources, not the shader's descriptor or root layout.
 		state.explicitBindingSet.reset();
 		state.explicitBindingSetsByShaderKey.clear();
 			ClearNonIndexedObjectDataBindingDiagnostics(state.explicitBindingDiagnostics);
         state.explicitBindingSetDeviceIdentity = 0u;
-		state.explicitBindingSetBackend = RHI::NativeBackendType::None;
+		state.explicitBindingSetBackend = NativeBackendType::None;
 		state.explicitBindingSetShaderInstanceId = 0u;
 		state.explicitBindingSetShaderGeneration = 0u;
 		state.explicitBindingSetDirty = true;
 	}
 
-	Material::Material(Shader* p_shader)
-		: m_surfaceMode(MaterialSurfaceMode::Opaque)
-		, m_instanceId(NextMaterialInstanceId())
-	{
-		m_runtimeState.store(new MaterialRuntimeState(), std::memory_order_release);
-		RegisterLiveMaterial(this);
-		SetShader(p_shader);
-	}
+    Material::Material(Shader* p_shader)
+        : m_surfaceMode(MaterialSurfaceMode::Opaque)
+        , m_instanceId(NextMaterialInstanceId())
+        , m_runtimeState(std::make_unique<MaterialRuntimeState>())
+    {
+        if (p_shader != nullptr)
+            SetShader(p_shader);
+        RegisterLiveMaterial(this);
+    }
 
 	Material::~Material()
 	{
-		delete m_runtimeState.load(std::memory_order_acquire);
-		m_runtimeState.store(nullptr, std::memory_order_release);
 		UnregisterLiveMaterial(this);
 		TouchMaterialMutationEpoch(this);
 	}
 
 	void Material::TouchRenderStateRevision()
 	{
-		++m_renderStateRevision;
+        m_runtimeState->renderSnapshot.reset();
+        ++m_renderStateRevision;
 		if (m_renderStateRevision == 0u)
 			m_renderStateRevision = 1u;
 		TouchMaterialMutationEpoch(this);
@@ -1346,7 +1432,17 @@ namespace NLS::Render::Resources
 
     void Material::CopyRuntimeFrom(const Material& source)
     {
-        if (&source == this) return;
+        if (&source == this)
+            return;
+        std::scoped_lock lock(m_runtimeMutex, source.m_runtimeMutex);
+        CopyInputsFrom(source);
+        m_parameterBlock.MarkDirty();
+        RebuildBindingLayout();
+        TouchRenderStateRevision();
+    }
+
+    void Material::CopyInputsFrom(const Material& source)
+    {
         m_shader = source.m_shader;
         m_shaderLabSourcePath = source.m_shaderLabSourcePath;
         m_shaderLabSourcePathExplicit = source.m_shaderLabSourcePathExplicit;
@@ -1354,9 +1450,9 @@ namespace NLS::Render::Resources
         m_shaderLabPassShadersByLightMode = source.m_shaderLabPassShadersByLightMode;
         m_parameterBlock = source.m_parameterBlock;
         m_assetData = source.m_assetData;
+        m_assetBaseline = source.m_assetBaseline;
         m_ownedCubeTextures=source.m_ownedCubeTextures;
         m_ownedTextures2D=source.m_ownedTextures2D;
-        m_parameterBlock.MarkDirty();
         m_textureResourcePaths = source.m_textureResourcePaths;
         m_samplerOverrides = source.m_samplerOverrides;
         m_externalBuffers = source.m_externalBuffers;
@@ -1365,9 +1461,32 @@ namespace NLS::Render::Resources
         m_backfaceCulling = source.m_backfaceCulling; m_frontfaceCulling = source.m_frontfaceCulling;
         m_depthTest = source.m_depthTest; m_depthWriting = source.m_depthWriting;
         m_colorWriting = source.m_colorWriting; m_gpuInstances = source.m_gpuInstances;
-        RebuildBindingLayout();
-        TouchRenderStateRevision();
-        ResetRuntimeState();
+    }
+
+    std::shared_ptr<Material> Material::CaptureRenderSnapshot() const
+    {
+        {
+            std::lock_guard lock(m_runtimeMutex);
+            if (auto current = m_runtimeState->renderSnapshot.lock())
+                return current;
+        }
+
+        // Registration takes the live registry lock, which precedes the material lock during shader disposal.
+        auto snapshot = std::make_shared<Material>();
+        std::scoped_lock lock(m_runtimeMutex, snapshot->m_runtimeMutex);
+        if (auto current = m_runtimeState->renderSnapshot.lock())
+            return current;
+
+        snapshot->CopyInputsFrom(*this);
+        snapshot->path = path;
+        snapshot->m_dynamicInstance = m_dynamicInstance;
+        snapshot->m_renderStateRevision = m_renderStateRevision;
+        snapshot->m_bindingRevision = m_bindingRevision;
+        snapshot->m_bindingLayout = m_bindingLayout;
+        snapshot->m_materialLayout = m_materialLayout;
+        snapshot->m_runtimeState->shaderGeneration = m_runtimeState->shaderGeneration;
+        m_runtimeState->renderSnapshot = snapshot;
+        return snapshot;
     }
 
     std::unique_ptr<Material> Material::CreateDynamicCopy() const
@@ -1380,7 +1499,8 @@ namespace NLS::Render::Resources
 
 	void Material::SetShader(Shader* p_shader)
 	{
-		m_shader = p_shader;
+        std::lock_guard lock(m_runtimeMutex);
+        m_shader = p_shader;
 		if (m_shader != nullptr && !m_shaderLabSourcePathExplicit && !m_shader->GetImportedArtifactSourcePath().empty())
 			m_shaderLabSourcePath = m_shader->GetImportedArtifactSourcePath();
 		if (m_shader == nullptr && !m_shaderLabSourcePathExplicit)
@@ -1403,7 +1523,8 @@ namespace NLS::Render::Resources
 
 	void Material::FillUniform()
 	{
-		TouchMaterialMutationEpoch(this);
+        std::lock_guard lock(m_runtimeMutex);
+        TouchMaterialMutationEpoch(this);
 		m_parameterBlock.Clear();
 		m_textureResourcePaths.clear();
 		m_samplerOverrides.clear();
@@ -1463,7 +1584,8 @@ namespace NLS::Render::Resources
 
 	void Material::RebuildBindingLayout()
 	{
-		ResetRuntimeState();
+        std::lock_guard lock(m_runtimeMutex);
+        ResetRuntimeState();
 
 		m_bindingLayout = BuildMaterialBindingLayoutForShader(m_shader);
 		m_materialLayout.bindings = m_bindingLayout;
@@ -1471,13 +1593,14 @@ namespace NLS::Render::Resources
 
 	void Material::RebuildBindingSet() const
 	{
-		RebuildBindingSet(m_shader);
-	}
+        RebuildBindingSet(nullptr);
+    }
 
-	void Material::RebuildBindingSet(const Shader* effectiveShader, const std::shared_ptr<RHI::RHIDevice>& device) const
+	void Material::RebuildBindingSet(const Shader* effectiveShader, const std::shared_ptr<RHIDevice>& device) const
 	{
-		auto& state = GetRuntimeState();
-		EnsureShaderGenerationCacheCurrent();
+        std::lock_guard lock(m_runtimeMutex);
+        auto& state = *m_runtimeState;
+        EnsureShaderGenerationCacheCurrent();
 		state.materialConstantBufferDiagnostics.clear();
 		const auto* shader = effectiveShader != nullptr ? effectiveShader : m_shader;
 		FillMissingMaterialDefaultsFromShader(const_cast<Material*>(this)->m_parameterBlock, shader);
@@ -1582,24 +1705,24 @@ namespace NLS::Render::Resources
 		const auto reflection = selectedReflection;
 		for (const auto& constantBuffer : reflection->constantBuffers)
 		{
-			if (constantBuffer.bindingSpace != NLS::Render::RHI::BindingPointMap::kMaterialBindingSpace ||
+			if (constantBuffer.bindingSpace != NLS::Render::BindingPointMap::kMaterialBindingSpace ||
 				constantBuffer.byteSize == 0)
 			{
 				continue;
 			}
 
-			const auto bindingPoint = NLS::Render::RHI::BindingPointMap::GetUniformBufferBindingPoint(
+			const auto bindingPoint = NLS::Render::BindingPointMap::GetUniformBufferBindingPoint(
 				constantBuffer.bindingSpace,
 				constantBuffer.bindingIndex);
 
 			auto& bufferState = state.materialConstantBuffers[constantBuffer.name];
 			if (!bufferState.buffer || bufferState.size != constantBuffer.byteSize)
 			{
-				bufferState.buffer = std::make_unique<NLS::Render::Buffers::UniformBuffer>(
+				bufferState.buffer = std::make_unique<NLS::Render::UniformBuffer>(
 					constantBuffer.byteSize,
 					bindingPoint,
 					0,
-					Settings::EAccessSpecifier::STREAM_DRAW);
+					EAccessSpecifier::STREAM_DRAW);
 				bufferState.size = constantBuffer.byteSize;
 			}
 
@@ -1632,17 +1755,20 @@ namespace NLS::Render::Resources
 
 	Shader* Material::GetShader()
 	{
-		return m_shader;
+        std::lock_guard lock(m_runtimeMutex);
+        return m_shader;
 	}
 
 	const Shader* Material::GetShader() const
 	{
-		return m_shader;
+        std::lock_guard lock(m_runtimeMutex);
+        return m_shader;
 	}
 
 	Shader* Material::ResolveShaderForLightMode(std::string_view lightMode) const
 	{
-		if (lightMode.empty())
+        std::lock_guard lock(m_runtimeMutex);
+        if (lightMode.empty())
 			return m_shader;
 
 			if (!m_shaderLabSourcePathExplicit && m_shaderLabPassShadersByLightMode.empty())
@@ -1679,7 +1805,8 @@ namespace NLS::Render::Resources
 
 	void Material::SetShaderLabSourcePath(std::string sourcePath)
 	{
-		const auto sourcePathExplicit = !sourcePath.empty();
+        std::lock_guard lock(m_runtimeMutex);
+        const auto sourcePathExplicit = !sourcePath.empty();
 		if (m_shaderLabSourcePath == sourcePath && m_shaderLabSourcePathExplicit == sourcePathExplicit)
 			return;
 
@@ -1702,7 +1829,8 @@ namespace NLS::Render::Resources
 
 	void Material::SetShaderReferencePath(std::string shaderPath)
 	{
-		if (m_shaderReferencePath == shaderPath)
+        std::lock_guard lock(m_runtimeMutex);
+        if (m_shaderReferencePath == shaderPath)
 			return;
 
 		m_shaderReferencePath = std::move(shaderPath);
@@ -1717,7 +1845,8 @@ namespace NLS::Render::Resources
 
 	void Material::RegisterShaderLabPassShader(Shader* shader)
 	{
-		if (shader == nullptr)
+        std::lock_guard lock(m_runtimeMutex);
+        if (shader == nullptr)
 			return;
 
 		const auto sourcePath = shader->GetImportedArtifactSourcePath();
@@ -1754,22 +1883,15 @@ namespace NLS::Render::Resources
 		if (shader == nullptr)
 			return;
 
-		std::vector<Material*> materials;
-		{
 			std::lock_guard lock(LiveMaterialRegistryMutex());
-			materials.assign(LiveMaterialRegistry().begin(), LiveMaterialRegistry().end());
-		}
-
-		for (auto* material : materials)
-		{
-			if (material != nullptr)
-				material->ClearShaderReferences(shader);
-		}
+            for (auto* material : LiveMaterialRegistry())
+                material->ClearShaderReferences(shader);
 	}
 
 	void Material::ClearShaderReferences(const Shader* shader)
 	{
-		if (shader == nullptr)
+        std::lock_guard lock(m_runtimeMutex);
+        if (shader == nullptr)
 			return;
 
 		bool changed = false;
@@ -1815,17 +1937,20 @@ namespace NLS::Render::Resources
 
 	bool Material::HasShader() const
 	{
-		return m_shader != nullptr;
+        std::lock_guard lock(m_runtimeMutex);
+        return m_shader != nullptr;
 	}
 
 	bool Material::IsValid() const
 	{
-		return HasShader();
+        std::lock_guard lock(m_runtimeMutex);
+        return HasShader();
 	}
 
 	void Material::SetBlendable(bool p_transparent)
 	{
-		if (m_surfaceMode == MaterialSurfaceMode::Decal)
+        std::lock_guard lock(m_runtimeMutex);
+        if (m_surfaceMode == MaterialSurfaceMode::Decal)
 		{
 			if (!m_blendable)
 			{
@@ -1859,9 +1984,9 @@ namespace NLS::Render::Resources
 
 	void Material::SetSurfaceMode(const MaterialSurfaceMode surfaceMode)
 	{
-		const bool blendable = surfaceMode == MaterialSurfaceMode::Transparent ||
-			surfaceMode == MaterialSurfaceMode::Decal;
-		if (m_surfaceMode == surfaceMode && m_blendable == blendable)
+        std::lock_guard lock(m_runtimeMutex);
+        const bool blendable = surfaceMode == MaterialSurfaceMode::Transparent || surfaceMode == MaterialSurfaceMode::Decal;
+        if (m_surfaceMode == surfaceMode && m_blendable == blendable)
 			return;
 
 		m_surfaceMode = surfaceMode;
@@ -1871,7 +1996,8 @@ namespace NLS::Render::Resources
 
 	void Material::SetBackfaceCulling(bool p_backfaceCulling)
 	{
-		if (m_backfaceCulling == p_backfaceCulling)
+        std::lock_guard lock(m_runtimeMutex);
+        if (m_backfaceCulling == p_backfaceCulling)
 			return;
 		m_backfaceCulling = p_backfaceCulling;
 		TouchRenderStateRevision();
@@ -1879,7 +2005,8 @@ namespace NLS::Render::Resources
 
 	void Material::SetFrontfaceCulling(bool p_frontfaceCulling)
 	{
-		if (m_frontfaceCulling == p_frontfaceCulling)
+        std::lock_guard lock(m_runtimeMutex);
+        if (m_frontfaceCulling == p_frontfaceCulling)
 			return;
 		m_frontfaceCulling = p_frontfaceCulling;
 		TouchRenderStateRevision();
@@ -1887,7 +2014,8 @@ namespace NLS::Render::Resources
 
 	void Material::SetDepthTest(bool p_depthTest)
 	{
-		if (m_depthTest == p_depthTest)
+        std::lock_guard lock(m_runtimeMutex);
+        if (m_depthTest == p_depthTest)
 			return;
 		m_depthTest = p_depthTest;
 		TouchRenderStateRevision();
@@ -1895,7 +2023,8 @@ namespace NLS::Render::Resources
 
 	void Material::SetDepthWriting(bool p_depthWriting)
 	{
-		if (m_depthWriting == p_depthWriting)
+        std::lock_guard lock(m_runtimeMutex);
+        if (m_depthWriting == p_depthWriting)
 			return;
 		m_depthWriting = p_depthWriting;
 		TouchRenderStateRevision();
@@ -1903,7 +2032,8 @@ namespace NLS::Render::Resources
 
 	void Material::SetColorWriting(bool p_colorWriting)
 	{
-		if (m_colorWriting == p_colorWriting)
+        std::lock_guard lock(m_runtimeMutex);
+        if (m_colorWriting == p_colorWriting)
 			return;
 		m_colorWriting = p_colorWriting;
 		TouchRenderStateRevision();
@@ -1911,7 +2041,8 @@ namespace NLS::Render::Resources
 
 	void Material::SetGPUInstances(int p_instances)
 	{
-		if (m_gpuInstances == p_instances)
+        std::lock_guard lock(m_runtimeMutex);
+        if (m_gpuInstances == p_instances)
 			return;
 		m_gpuInstances = p_instances;
 		TouchRenderStateRevision();
@@ -1919,8 +2050,8 @@ namespace NLS::Render::Resources
 
 	void Material::EnableKeyword(std::string keyword)
 	{
-        GetRuntimeState().passDescriptorSetRequirementsByShader.clear();
-		if (keyword.empty() || m_shaderLabKeywords.Contains(keyword))
+        std::lock_guard lock(m_runtimeMutex);
+        if (keyword.empty() || m_shaderLabKeywords.Contains(keyword))
 			return;
 		m_shaderLabKeywords.Enable(std::move(keyword));
 		TouchRenderStateRevision();
@@ -1929,8 +2060,8 @@ namespace NLS::Render::Resources
 
 	void Material::DisableKeyword(std::string_view keyword)
 	{
-        GetRuntimeState().passDescriptorSetRequirementsByShader.clear();
-		if (!m_shaderLabKeywords.Contains(keyword))
+        std::lock_guard lock(m_runtimeMutex);
+        if (!m_shaderLabKeywords.Contains(keyword))
 			return;
 		m_shaderLabKeywords.Disable(keyword);
 		TouchRenderStateRevision();
@@ -1939,33 +2070,77 @@ namespace NLS::Render::Resources
 
 	bool Material::IsKeywordEnabled(std::string_view keyword) const
 	{
-		return m_shaderLabKeywords.Contains(keyword);
+        std::lock_guard lock(m_runtimeMutex);
+        return m_shaderLabKeywords.Contains(keyword);
 	}
 
 	std::vector<std::string> Material::GetShaderLabKeywordNames() const
 	{
-		return m_shaderLabKeywords.ToVector();
+        std::lock_guard lock(m_runtimeMutex);
+        return m_shaderLabKeywords.ToVector();
 	}
 
-	const NLS::Render::ShaderLab::ShaderLabKeywordSet& Material::GetShaderLabKeywords() const
-	{
-		return m_shaderLabKeywords;
+    NLS::Render::ShaderLabKeywordSet Material::GetShaderLabKeywords() const
+    {
+        std::lock_guard lock(m_runtimeMutex);
+        return m_shaderLabKeywords;
 	}
 
-	bool Material::IsBlendable() const { return m_blendable; }
-	MaterialSurfaceMode Material::GetSurfaceMode() const { return m_surfaceMode; }
-	bool Material::IsDecal() const { return m_surfaceMode == MaterialSurfaceMode::Decal; }
-	bool Material::IsTransparentSurface() const { return m_surfaceMode == MaterialSurfaceMode::Transparent; }
-	bool Material::HasBackfaceCulling() const { return m_backfaceCulling; }
-	bool Material::HasFrontfaceCulling() const { return m_frontfaceCulling; }
-	bool Material::HasDepthTest() const { return m_depthTest; }
-	bool Material::HasDepthWriting() const { return m_depthWriting; }
-	bool Material::HasColorWriting() const { return m_colorWriting; }
-	int Material::GetGPUInstances() const { return m_gpuInstances; }
+    bool Material::IsBlendable() const
+    {
+        std::lock_guard lock(m_runtimeMutex);
+        return m_blendable;
+    }
+    MaterialSurfaceMode Material::GetSurfaceMode() const
+    {
+        std::lock_guard lock(m_runtimeMutex);
+        return m_surfaceMode;
+    }
+    bool Material::IsDecal() const
+    {
+        std::lock_guard lock(m_runtimeMutex);
+        return m_surfaceMode == MaterialSurfaceMode::Decal;
+    }
+    bool Material::IsTransparentSurface() const
+    {
+        std::lock_guard lock(m_runtimeMutex);
+        return m_surfaceMode == MaterialSurfaceMode::Transparent;
+    }
+    bool Material::HasBackfaceCulling() const
+    {
+        std::lock_guard lock(m_runtimeMutex);
+        return m_backfaceCulling;
+    }
+    bool Material::HasFrontfaceCulling() const
+    {
+        std::lock_guard lock(m_runtimeMutex);
+        return m_frontfaceCulling;
+    }
+    bool Material::HasDepthTest() const
+    {
+        std::lock_guard lock(m_runtimeMutex);
+        return m_depthTest;
+    }
+    bool Material::HasDepthWriting() const
+    {
+        std::lock_guard lock(m_runtimeMutex);
+        return m_depthWriting;
+    }
+    bool Material::HasColorWriting() const
+    {
+        std::lock_guard lock(m_runtimeMutex);
+        return m_colorWriting;
+    }
+    int Material::GetGPUInstances() const
+    {
+        std::lock_guard lock(m_runtimeMutex);
+        return m_gpuInstances;
+    }
 
-	const Data::StateMask Material::GenerateStateMask() const
+    const StateMask Material::GenerateStateMask() const
 	{
-		Data::StateMask stateMask{};
+        std::lock_guard lock(m_runtimeMutex);
+        StateMask stateMask{};
 		stateMask.depthWriting = m_depthWriting;
 		stateMask.colorWriting = m_colorWriting;
 		stateMask.blendable = m_blendable;
@@ -1975,25 +2150,26 @@ namespace NLS::Render::Resources
 		return stateMask;
 	}
 
-	std::shared_ptr<RHI::RHIGraphicsPipeline> Material::BuildRecordedGraphicsPipeline(
-		const std::shared_ptr<RHI::RHIDevice>& device,
-        const std::shared_ptr<RHI::PipelineCache>& pipelineCache,
-		Settings::EPrimitiveMode primitiveMode,
-		const Data::PipelineState& pipelineState,
+	std::shared_ptr<RHIGraphicsPipeline> Material::BuildRecordedGraphicsPipeline(
+		const std::shared_ptr<RHIDevice>& device,
+        const std::shared_ptr<PipelineCache>& pipelineCache,
+		EPrimitiveMode primitiveMode,
+		const PipelineState& pipelineState,
 		MaterialPipelineStateOverrides overrides,
 		bool* hasPipelineLayout,
 		bool* hasVertexShader,
 		bool* hasFragmentShader,
 		const Shader* effectiveShader) const
 	{
-		const auto* shader = effectiveShader != nullptr ? effectiveShader : m_shader;
+        std::lock_guard lock(m_runtimeMutex);
+        const auto* shader = effectiveShader != nullptr ? effectiveShader : m_shader;
 		const auto pipelineLayout = GetExplicitPipelineLayout(device, shader);
 		const auto shaderLabKeywordHash = m_shaderLabKeywords.Hash();
 		const auto vertexShader = device != nullptr && shader != nullptr
-			? shader->GetOrCreateExplicitShaderModule(device, NLS::Render::ShaderCompiler::ShaderStage::Vertex, shaderLabKeywordHash)
+			? shader->GetOrCreateExplicitShaderModule(device, NLS::Render::ShaderCompilationStage::Vertex, shaderLabKeywordHash)
 			: nullptr;
 		const auto fragmentShader = device != nullptr && shader != nullptr
-			? shader->GetOrCreateExplicitShaderModule(device, NLS::Render::ShaderCompiler::ShaderStage::Pixel, shaderLabKeywordHash)
+			? shader->GetOrCreateExplicitShaderModule(device, NLS::Render::ShaderCompilationStage::Pixel, shaderLabKeywordHash)
 			: nullptr;
 
 		if (hasPipelineLayout != nullptr)
@@ -2008,43 +2184,43 @@ namespace NLS::Render::Resources
 			vertexShader != nullptr &&
 			fragmentShader != nullptr)
 		{
-			RHI::RHIGraphicsPipelineDesc desc;
+			RHIGraphicsPipelineDesc desc;
 			desc.pipelineLayout = pipelineLayout;
 			desc.vertexShader = vertexShader;
 			desc.fragmentShader = fragmentShader;
 			desc.reflection = SelectMaterialReflection(shader, shaderLabKeywordHash, device);
 			desc.rasterState.cullEnabled = m_backfaceCulling || m_frontfaceCulling;
 			desc.rasterState.cullFace = m_backfaceCulling && m_frontfaceCulling
-				? Settings::ECullFace::FRONT_AND_BACK
-				: m_frontfaceCulling ? Settings::ECullFace::FRONT : Settings::ECullFace::BACK;
+				? ECullFace::FRONT_AND_BACK
+				: m_frontfaceCulling ? ECullFace::FRONT : ECullFace::BACK;
 			desc.blendState.enabled = m_blendable;
 			desc.blendState.colorWrite = m_colorWriting;
-			desc.blendState.renderTargets = { RHI::RHIRenderTargetBlendStateDesc{} };
+			desc.blendState.renderTargets = { RHIRenderTargetBlendStateDesc{} };
 			desc.blendState.renderTargets[0].blendEnable = m_blendable;
 			desc.blendState.renderTargets[0].colorWriteMask = m_colorWriting
-				? RHI::RHIColorWriteMask::All
-				: RHI::RHIColorWriteMask::None;
+				? RHIColorWriteMask::All
+				: RHIColorWriteMask::None;
 			desc.depthStencilState.depthTest = m_depthTest;
 			desc.depthStencilState.depthWrite = m_depthWriting;
 			switch (primitiveMode)
 			{
-			case Settings::EPrimitiveMode::LINES:
-				desc.primitiveTopology = RHI::PrimitiveTopology::LineList;
+			case EPrimitiveMode::LINES:
+				desc.primitiveTopology = PrimitiveTopology::LineList;
 				break;
-			case Settings::EPrimitiveMode::POINTS:
-				desc.primitiveTopology = RHI::PrimitiveTopology::PointList;
+			case EPrimitiveMode::POINTS:
+				desc.primitiveTopology = PrimitiveTopology::PointList;
 				break;
-			case Settings::EPrimitiveMode::TRIANGLES:
+			case EPrimitiveMode::TRIANGLES:
 			default:
-				desc.primitiveTopology = RHI::PrimitiveTopology::TriangleList;
+				desc.primitiveTopology = PrimitiveTopology::TriangleList;
 				break;
 			}
-			desc.renderTargetLayout.colorFormats = { RHI::TextureFormat::RGBA8 };
-			desc.renderTargetLayout.depthFormat = RHI::TextureFormat::Depth24Stencil8;
+			desc.renderTargetLayout.colorFormats = { TextureFormat::RGBA8 };
+			desc.renderTargetLayout.depthFormat = TextureFormat::Depth24Stencil8;
 			desc.renderTargetLayout.hasDepth = true;
 			desc.renderTargetLayout.sampleCount = 1;
 			desc.debugName = "RecordedGraphicsPipeline";
-			desc.vertexBuffers.push_back({ 0u, static_cast<uint32_t>(sizeof(NLS::Render::Geometry::Vertex)), false });
+			desc.vertexBuffers.push_back({ 0u, static_cast<uint32_t>(sizeof(NLS::Render::Vertex)), false });
 			desc.vertexAttributes = {
 				{ 0u, 0u, 0u, 12u },
 				{ 1u, 0u, 12u, 8u },
@@ -2055,10 +2231,10 @@ namespace NLS::Render::Resources
 			if(IsKeywordEnabled("NLS_SKINNED"))
 			{
 				desc.vertexBuffers[0].stride=72;
-				desc.vertexAttributes.push_back({5,0,56,8,RHI::RHIVertexSemantic::BlendIndices,0,RHI::RHIVertexFormat::UInt16x4});
-				desc.vertexAttributes.push_back({6,0,64,8,RHI::RHIVertexSemantic::BlendWeights,0,RHI::RHIVertexFormat::UNorm16x4});
+				desc.vertexAttributes.push_back({5,0,56,8,RHIVertexSemantic::BlendIndices,0,RHIVertexFormat::UInt16x4});
+				desc.vertexAttributes.push_back({6,0,64,8,RHIVertexSemantic::BlendWeights,0,RHIVertexFormat::UNorm16x4});
 			}
-			RHI::ApplyPipelineStateToGraphicsPipelineDesc(pipelineState, desc);
+			ApplyPipelineStateToGraphicsPipelineDesc(pipelineState, desc);
 			if (shader != nullptr && shader->GetShaderLabPassState().has_value())
 				ApplyPipelineStateOverrides(
 					desc,
@@ -2073,26 +2249,26 @@ namespace NLS::Render::Resources
 			if (pipelineCache == nullptr)
 				return nullptr;
 
-			const auto cacheKey = RHI::BuildGraphicsPipelineCacheKey(desc);
+			const auto cacheKey = BuildGraphicsPipelineCacheKey(desc);
 			return pipelineCache->GetOrCreateGraphicsPipeline(
 				cacheKey,
 				[device, desc]()
 				{
 					return device->CreateGraphicsPipeline(desc);
 				},
-				RHI::PipelineCacheRequestMode::Runtime);
+				PipelineCacheRequestMode::Runtime);
 		}
 
 		return nullptr;
 	}
 
-	std::shared_ptr<RHI::RHIBindingSet> Material::GetRecordedBindingSet(const std::shared_ptr<RHI::RHIDevice>& device) const
+	std::shared_ptr<RHIBindingSet> Material::GetRecordedBindingSet(const std::shared_ptr<RHIDevice>& device) const
 	{
-		return GetRecordedBindingSet(device, m_shader);
-	}
+        return GetRecordedBindingSet(device, nullptr);
+    }
 
-	std::shared_ptr<RHI::RHIBindingSet> Material::GetRecordedBindingSet(
-		const std::shared_ptr<RHI::RHIDevice>& device,
+	std::shared_ptr<RHIBindingSet> Material::GetRecordedBindingSet(
+		const std::shared_ptr<RHIDevice>& device,
 		const Shader* effectiveShader) const
 	{
 		return GetExplicitBindingSet(device, effectiveShader);
@@ -2104,8 +2280,9 @@ namespace NLS::Render::Resources
 	}
 
     std::shared_ptr<const MaterialRuntimeResource> Material::CaptureRuntimeResource(
-        const std::shared_ptr<RHI::RHIDevice>& device,const Shader* effectiveShader) const
+        const std::shared_ptr<RHIDevice>& device,const Shader* effectiveShader) const
     {
+        std::lock_guard lock(m_runtimeMutex);
         const auto* shader=effectiveShader?effectiveShader:m_shader;
         if(!shader)return {};
         auto resource=std::make_shared<MaterialRuntimeResource>();
@@ -2122,29 +2299,31 @@ namespace NLS::Render::Resources
         resource->layout.sets=BuildExplicitBindingLayoutDescsBySet(*resource->layout.reflection,"MaterialSnapshot");
         resource->layout.groups=BuildShaderParameterGroupContracts(*resource->layout.reflection,"MaterialSnapshot");
         const auto backend=ResolveDeviceBackendType(device);
-        resource->layout.target=backend==RHI::NativeBackendType::DX12?ShaderCompiler::ShaderTargetPlatform::DXIL:
-            backend==RHI::NativeBackendType::OpenGL?ShaderCompiler::ShaderTargetPlatform::GLSL:ShaderCompiler::ShaderTargetPlatform::SPIRV;
+        resource->layout.target=backend==NativeBackendType::DX12?ShaderTargetPlatform::DXIL:
+            backend==NativeBackendType::OpenGL?ShaderTargetPlatform::GLSL:ShaderTargetPlatform::SPIRV;
         return resource;
     }
 
-	const MaterialResourceSet& Material::GetBindingSet() const
-	{
-		RebuildBindingSet();
-		return GetRuntimeState().bindingSet;
-	}
+    MaterialResourceSet Material::GetBindingSet() const
+    {
+        std::lock_guard lock(m_runtimeMutex);
+        RebuildBindingSet();
+        return m_runtimeState->bindingSet;
+    }
 
-	const std::shared_ptr<RHI::RHIBindingLayout>& Material::GetExplicitBindingLayout(const std::shared_ptr<RHI::RHIDevice>& device) const
-	{
-		return GetExplicitBindingLayout(device, m_shader);
-	}
+    std::shared_ptr<RHIBindingLayout> Material::GetExplicitBindingLayout(const std::shared_ptr<RHIDevice>& device) const
+    {
+        return GetExplicitBindingLayout(device, nullptr);
+    }
 
-	const std::shared_ptr<RHI::RHIBindingLayout>& Material::GetExplicitBindingLayout(
-		const std::shared_ptr<RHI::RHIDevice>& device,
-		const Shader* effectiveShader) const
-	{
-		EnsureShaderGenerationCacheCurrent();
-		auto& state = GetRuntimeState();
-		const auto* shader = effectiveShader != nullptr ? effectiveShader : m_shader;
+    std::shared_ptr<RHIBindingLayout> Material::GetExplicitBindingLayout(
+        const std::shared_ptr<RHIDevice>& device,
+        const Shader* effectiveShader) const
+    {
+        std::lock_guard lock(m_runtimeMutex);
+        EnsureShaderGenerationCacheCurrent();
+        auto& state = *m_runtimeState;
+        const auto* shader = effectiveShader != nullptr ? effectiveShader : m_shader;
 		const auto shaderInstanceId = shader != nullptr ? shader->GetInstanceId() : 0u;
 		const auto shaderGeneration = shader != nullptr ? shader->GetGeneration() : 0u;
 		const auto backend = ResolveDeviceBackendType(device);
@@ -2212,7 +2391,7 @@ namespace NLS::Render::Resources
 		const auto layoutDescs = BuildExplicitBindingLayoutDescs(
 			*shader,
 			path.empty() ? "Material" : path, reflection);
-		constexpr uint32_t materialSetIndex = NLS::Render::RHI::BindingPointMap::kMaterialDescriptorSet;
+		constexpr uint32_t materialSetIndex = NLS::Render::BindingPointMap::kMaterialDescriptorSet;
 		if (device != nullptr &&
 			layoutDescs.size() > materialSetIndex)
 		{
@@ -2225,18 +2404,19 @@ namespace NLS::Render::Resources
 		return state.explicitBindingLayout;
 	}
 
-	const std::shared_ptr<RHI::RHIBindingSet>& Material::GetExplicitBindingSet(const std::shared_ptr<RHI::RHIDevice>& device) const
-	{
-		return GetExplicitBindingSet(device, m_shader);
-	}
+    std::shared_ptr<RHIBindingSet> Material::GetExplicitBindingSet(const std::shared_ptr<RHIDevice>& device) const
+    {
+        return GetExplicitBindingSet(device, nullptr);
+    }
 
-	const std::shared_ptr<RHI::RHIBindingSet>& Material::GetExplicitBindingSet(
-		const std::shared_ptr<RHI::RHIDevice>& device,
-		const Shader* effectiveShader) const
-	{
-		EnsureShaderGenerationCacheCurrent();
-		auto& state = GetRuntimeState();
-		const auto* shader = effectiveShader != nullptr ? effectiveShader : m_shader;
+    std::shared_ptr<RHIBindingSet> Material::GetExplicitBindingSet(
+        const std::shared_ptr<RHIDevice>& device,
+        const Shader* effectiveShader) const
+    {
+        std::lock_guard lock(m_runtimeMutex);
+        EnsureShaderGenerationCacheCurrent();
+        auto& state = *m_runtimeState;
+        const auto* shader = effectiveShader != nullptr ? effectiveShader : m_shader;
 		const auto shaderInstanceId = shader != nullptr ? shader->GetInstanceId() : 0u;
 		const auto shaderGeneration = shader != nullptr ? shader->GetGeneration() : 0u;
 		const auto backend = ResolveDeviceBackendType(device);
@@ -2288,7 +2468,7 @@ namespace NLS::Render::Resources
 			return state.explicitBindingSet;
 		}
 
-		RHI::RHIBindingSetDesc bindingSetDesc;
+		RHIBindingSetDesc bindingSetDesc;
 		bindingSetDesc.layout = explicitLayout;
 		bindingSetDesc.debugName = path.empty() ? "MaterialBindingSet" : path + ":MaterialBindingSet";
 		ClearNonIndexedObjectDataBindingDiagnostics(state.explicitBindingDiagnostics);
@@ -2319,15 +2499,15 @@ namespace NLS::Render::Resources
 
 		for (const auto& entry : explicitLayout->GetDesc().entries)
 		{
-			RHI::RHIBindingSetEntry bindingEntry{};
+			RHIBindingSetEntry bindingEntry{};
 			bindingEntry.binding = entry.binding;
 			bindingEntry.type = entry.type;
 
 			switch (entry.type)
 			{
-			case RHI::BindingType::UniformBuffer:
-			case RHI::BindingType::StructuredBuffer:
-			case RHI::BindingType::StorageBuffer:
+			case BindingType::UniformBuffer:
+			case BindingType::StructuredBuffer:
+			case BindingType::StorageBuffer:
 			{
 				if(auto external=m_externalBuffers.find(entry.name);external!=m_externalBuffers.end()&&external->second)
 				{
@@ -2375,8 +2555,8 @@ namespace NLS::Render::Resources
 				bindingEntry.elementStride = entry.elementStride;
 				break;
 			}
-			case RHI::BindingType::Texture:
-			case RHI::BindingType::RWTexture:
+			case BindingType::Texture:
+			case BindingType::RWTexture:
 			{
 				const auto* parameter = m_parameterBlock.TryGet(entry.name);
 				if (parameter == nullptr)
@@ -2387,7 +2567,7 @@ namespace NLS::Render::Resources
 						: entry.name.find("Cube") != std::string::npos || entry.name.find("Sky") != std::string::npos;
 					// Sampled textures may safely use the engine's white fallback when a
 					// material omits an optional parameter. RWTexture must remain explicit.
-					if (entry.type == RHI::BindingType::Texture)
+					if (entry.type == BindingType::Texture)
 					{
 						const Texture* texture = isCube ? static_cast<Texture*>(GetDefaultWhiteTextureCube()) : static_cast<Texture*>(GetDefaultWhiteTexture2D());
 						if (texture != nullptr && texture->GetTextureHandle())
@@ -2455,7 +2635,7 @@ namespace NLS::Render::Resources
 					NLS_LOG_INFO("[SkyboxMaterial] Texture entry \"" + entry.name + "\" added to binding set");
 				break;
 			}
-			case RHI::BindingType::Sampler:
+			case BindingType::Sampler:
 			{
 				const auto defaultSampler = BuildDefaultSamplerDesc(entry.name);
 				const auto* sampler = state.bindingSet.GetSampler(entry.name);
@@ -2490,18 +2670,19 @@ namespace NLS::Render::Resources
 		return state.explicitBindingSet;
 	}
 
-	const std::shared_ptr<RHI::RHIPipelineLayout>& Material::GetExplicitPipelineLayout(const std::shared_ptr<RHI::RHIDevice>& device) const
-	{
-		return GetExplicitPipelineLayout(device, m_shader);
-	}
+    std::shared_ptr<RHIPipelineLayout> Material::GetExplicitPipelineLayout(const std::shared_ptr<RHIDevice>& device) const
+    {
+        return GetExplicitPipelineLayout(device, nullptr);
+    }
 
-	const std::shared_ptr<RHI::RHIPipelineLayout>& Material::GetExplicitPipelineLayout(
-		const std::shared_ptr<RHI::RHIDevice>& device,
-		const Shader* effectiveShader) const
-	{
-		EnsureShaderGenerationCacheCurrent();
-		auto& state = GetRuntimeState();
-		const auto* shader = effectiveShader != nullptr ? effectiveShader : m_shader;
+    std::shared_ptr<RHIPipelineLayout> Material::GetExplicitPipelineLayout(
+        const std::shared_ptr<RHIDevice>& device,
+        const Shader* effectiveShader) const
+    {
+        std::lock_guard lock(m_runtimeMutex);
+        EnsureShaderGenerationCacheCurrent();
+        auto& state = *m_runtimeState;
+        const auto* shader = effectiveShader != nullptr ? effectiveShader : m_shader;
 		const auto shaderInstanceId = shader != nullptr ? shader->GetInstanceId() : 0u;
 		const auto shaderGeneration = shader != nullptr ? shader->GetGeneration() : 0u;
 		auto backend = ResolveDeviceBackendType(device);
@@ -2509,7 +2690,7 @@ namespace NLS::Render::Resources
 		if (device != nullptr)
 		{
 			const auto nativeInfo = device->GetNativeDeviceInfo();
-			if (nativeInfo.backend != RHI::NativeBackendType::None)
+			if (nativeInfo.backend != NativeBackendType::None)
 				backend = nativeInfo.backend;
 		}
 		const auto cacheKey = BuildExplicitShaderCacheKey(device, shader, m_shaderLabKeywords.Hash());
@@ -2608,7 +2789,7 @@ namespace NLS::Render::Resources
 			return state.explicitPipelineLayout;
 		}
 
-		RHI::RHIPipelineLayoutDesc pipelineLayoutDesc;
+		RHIPipelineLayoutDesc pipelineLayoutDesc;
 		pipelineLayoutDesc.debugName = path.empty() ? "MaterialPipelineLayout" : path + ":MaterialPipelineLayout";
 		if (objectDrawConstantsValidation.IsCompatible() &&
 			BackendSupportsIndexedObjectDataPushConstants(backend))
@@ -2618,7 +2799,7 @@ namespace NLS::Render::Resources
 				0u,
 				kIndexedObjectDataPushConstantSize,
 				1u,
-				NLS::Render::RHI::BindingPointMap::kObjectBindingSpace
+				NLS::Render::BindingPointMap::kObjectBindingSpace
 			});
 		}
 		pipelineLayoutDesc.bindingLayouts.reserve(layoutDescs.size());
@@ -2631,15 +2812,17 @@ namespace NLS::Render::Resources
 		return state.explicitPipelineLayout;
 	}
 
-	const std::vector<MaterialBindingDiagnostic>& Material::GetLastExplicitBindingDiagnostics() const
-	{
-		return GetRuntimeState().explicitBindingDiagnostics;
-	}
+    std::vector<MaterialBindingDiagnostic> Material::GetLastExplicitBindingDiagnostics() const
+    {
+        std::lock_guard lock(m_runtimeMutex);
+        return m_runtimeState->explicitBindingDiagnostics;
+    }
 
 	bool Material::HasExplicitBindingErrors() const
 	{
-		const auto& diagnostics = GetRuntimeState().explicitBindingDiagnostics;
-		return std::any_of(
+        std::lock_guard lock(m_runtimeMutex);
+        const auto& diagnostics = m_runtimeState->explicitBindingDiagnostics;
+        return std::any_of(
 			diagnostics.begin(),
 			diagnostics.end(),
 			[](const MaterialBindingDiagnostic& diagnostic)
@@ -2650,18 +2833,19 @@ namespace NLS::Render::Resources
 
 	bool Material::RequiresPassDescriptorSet() const
 	{
-		return RequiresPassDescriptorSet(m_shader);
-	}
+        return RequiresPassDescriptorSet(nullptr);
+    }
 
 	bool Material::RequiresPassDescriptorSet(const Shader* effectiveShader) const
 	{
-		EnsureShaderGenerationCacheCurrent();
+        std::lock_guard lock(m_runtimeMutex);
+        EnsureShaderGenerationCacheCurrent();
 		const auto* shader = effectiveShader != nullptr ? effectiveShader : m_shader;
 		if (shader == nullptr)
 			return false;
 
-		auto& state = GetRuntimeState();
-		const auto shaderInstanceId = shader->GetInstanceId();
+        auto& state = *m_runtimeState;
+        const auto shaderInstanceId = shader->GetInstanceId();
 		const auto shaderGeneration = shader->GetGeneration();
 		if (const auto cached = state.passDescriptorSetRequirementsByShader.find(shaderInstanceId);
 			cached != state.passDescriptorSetRequirementsByShader.end() &&
@@ -2677,7 +2861,7 @@ namespace NLS::Render::Resources
 			const auto layoutDescs = BuildExplicitBindingLayoutDescs(
 				*shader,
 				path.empty() ? "Material" : path);
-			constexpr uint32_t passSetIndex = NLS::Render::RHI::BindingPointMap::kPassDescriptorSet;
+			constexpr uint32_t passSetIndex = NLS::Render::BindingPointMap::kPassDescriptorSet;
 			requiresPassDescriptorSet =
 				layoutDescs.size() > passSetIndex && !layoutDescs[passSetIndex].entries.empty();
 		}
@@ -2687,7 +2871,7 @@ namespace NLS::Render::Resources
             if (!reflection) return false;
 			for (const auto& constantBuffer : reflection->constantBuffers)
 			{
-				if (constantBuffer.bindingSpace == NLS::Render::RHI::BindingPointMap::kPassBindingSpace)
+				if (constantBuffer.bindingSpace == NLS::Render::BindingPointMap::kPassBindingSpace)
 				{
 					requiresPassDescriptorSet = true;
 					break;
@@ -2698,7 +2882,7 @@ namespace NLS::Render::Resources
 			{
 				for (const auto& property : reflection->properties)
 				{
-					if (property.bindingSpace == NLS::Render::RHI::BindingPointMap::kPassBindingSpace)
+					if (property.bindingSpace == NLS::Render::BindingPointMap::kPassBindingSpace)
 					{
 						requiresPassDescriptorSet = true;
 						break;
@@ -2716,33 +2900,40 @@ namespace NLS::Render::Resources
 
 	void Material::SetRawParameter(const std::string& name, std::any value)
 	{
+        std::lock_guard lock(m_runtimeMutex);
+        if (const auto* previous = m_parameterBlock.TryGet(name); previous && SameMaterialValue(*previous, value))
+            return;
 		m_parameterBlock.Set(name, std::move(value));
 		InvalidateExplicitBindingSetCache();
 	}
 
 	void Material::MarkParametersDirty()
 	{
-		m_parameterBlock.MarkDirty();
+        std::lock_guard lock(m_runtimeMutex);
+        m_parameterBlock.MarkDirty();
 		InvalidateExplicitBindingSetCache();
 	}
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
 	uint64_t Material::GetCachedShaderGenerationForTesting() const
 	{
-		return GetRuntimeState().shaderGeneration;
-	}
+        std::lock_guard lock(m_runtimeMutex);
+        return m_runtimeState->shaderGeneration;
+    }
 
 	uint64_t Material::GetIndexedObjectDataShaderValidationCountForTesting() const
 	{
-		return GetRuntimeState().indexedObjectDataShaderValidationCount;
-	}
+        std::lock_guard lock(m_runtimeMutex);
+        return m_runtimeState->indexedObjectDataShaderValidationCount;
+    }
 
 	Material::ExplicitShaderCacheEntryCountsForTesting Material::GetExplicitShaderCacheEntryCountsForTesting(
 		const uint64_t shaderInstanceId,
 		const uint64_t shaderGeneration) const
 	{
-		const auto& state = GetRuntimeState();
-		auto countEntries = [shaderInstanceId, shaderGeneration](const auto& entries)
+        std::lock_guard lock(m_runtimeMutex);
+        const auto& state = *m_runtimeState;
+        auto countEntries = [shaderInstanceId, shaderGeneration](const auto& entries)
 		{
 			return static_cast<size_t>(std::count_if(
 				entries.begin(),
@@ -2764,8 +2955,9 @@ namespace NLS::Render::Resources
 		const uint64_t shaderInstanceId,
 		const uint64_t shaderGeneration) const
 	{
-		const auto& diagnostics = GetRuntimeState().indexedObjectDataBindingDiagnosticSources;
-		return static_cast<size_t>(std::count_if(
+        std::lock_guard lock(m_runtimeMutex);
+        const auto& diagnostics = m_runtimeState->indexedObjectDataBindingDiagnosticSources;
+        return static_cast<size_t>(std::count_if(
 			diagnostics.begin(),
 			diagnostics.end(),
 			[shaderInstanceId, shaderGeneration](const IndexedObjectDataBindingDiagnosticSource& diagnostic)
@@ -2778,7 +2970,8 @@ namespace NLS::Render::Resources
 
 	void Material::SetTextureResourcePath(const std::string& name, std::string path)
 	{
-		if (name.empty())
+        std::lock_guard lock(m_runtimeMutex);
+        if (name.empty())
 			return;
 
 		if (path.empty())
@@ -2800,13 +2993,15 @@ namespace NLS::Render::Resources
 
 	void Material::ClearTextureResourcePath(const std::string& name)
 	{
-		if (m_textureResourcePaths.erase(name) > 0u)
+        std::lock_guard lock(m_runtimeMutex);
+        if (m_textureResourcePaths.erase(name) > 0u)
 			InvalidateExplicitBindingSetCache();
 	}
 
 	std::string Material::GetTextureResourcePath(const std::string& name) const
 	{
-		const auto found = m_textureResourcePaths.find(name);
+        std::lock_guard lock(m_runtimeMutex);
+        const auto found = m_textureResourcePaths.find(name);
 		return found != m_textureResourcePaths.end() ? found->second : std::string {};
 	}
 
@@ -2815,9 +3010,10 @@ namespace NLS::Render::Resources
 		return m_textureResourcePaths;
 	}
 
-	void Material::SetSamplerOverride(const std::string& name, const RHI::SamplerDesc& sampler)
+	void Material::SetSamplerOverride(const std::string& name, const SamplerDesc& sampler)
 	{
-		if (name.empty())
+        std::lock_guard lock(m_runtimeMutex);
+        if (name.empty())
 			return;
 
 		m_samplerOverrides[name] = sampler;
@@ -2826,26 +3022,28 @@ namespace NLS::Render::Resources
 
 	void Material::ClearSamplerOverride(const std::string& name)
 	{
-		if (m_samplerOverrides.erase(name) > 0u)
+        std::lock_guard lock(m_runtimeMutex);
+        if (m_samplerOverrides.erase(name) > 0u)
 			InvalidateExplicitBindingSetCache();
 	}
 
 	void Material::ClearSamplerOverrides()
 	{
-		if (m_samplerOverrides.empty())
+        std::lock_guard lock(m_runtimeMutex);
+        if (m_samplerOverrides.empty())
 			return;
 
 		m_samplerOverrides.clear();
 		InvalidateExplicitBindingSetCache();
 	}
 
-	const RHI::SamplerDesc* Material::GetSamplerOverride(const std::string& name) const
+	const SamplerDesc* Material::GetSamplerOverride(const std::string& name) const
 	{
 		const auto found = m_samplerOverrides.find(name);
 		return found != m_samplerOverrides.end() ? &found->second : nullptr;
 	}
 
-	const std::map<std::string, RHI::SamplerDesc>& Material::GetSamplerOverrides() const
+	const std::map<std::string, SamplerDesc>& Material::GetSamplerOverrides() const
 	{
 		return m_samplerOverrides;
 	}
@@ -2857,12 +3055,14 @@ namespace NLS::Render::Resources
 
 	uint64_t Material::GetParameterRevision() const
 	{
-		return m_parameterBlock.GetRevision();
+        std::lock_guard lock(m_runtimeMutex);
+        return m_parameterBlock.GetRevision();
 	}
 
 	uint64_t Material::GetRenderStateRevision() const
 	{
-		return m_renderStateRevision;
+        std::lock_guard lock(m_runtimeMutex);
+        return m_renderStateRevision;
 	}
 
 	uint64_t Material::GetGlobalMutationEpoch() noexcept
@@ -2928,18 +3128,21 @@ namespace NLS::Render::Resources
 
 	uint64_t Material::GetBindingRevision() const
 	{
-		return m_bindingRevision;
+        std::lock_guard lock(m_runtimeMutex);
+        return m_bindingRevision;
 	}
 
 	uint64_t Material::GetExplicitBindingSetCreationCount() const
 	{
-		return GetRuntimeState().explicitBindingSetCreationCount;
-	}
+        std::lock_guard lock(m_runtimeMutex);
+        return m_runtimeState->explicitBindingSetCreationCount;
+    }
 
 	uint64_t Material::GetExplicitSnapshotBufferCreationCount() const
 	{
-		return GetRuntimeState().explicitSnapshotBufferCreationCount;
-	}
+        std::lock_guard lock(m_runtimeMutex);
+        return m_runtimeState->explicitSnapshotBufferCreationCount;
+    }
 
 	const std::map<std::string, std::any>& Material::GetUniformsData() const
 	{

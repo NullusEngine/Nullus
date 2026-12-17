@@ -1,4 +1,4 @@
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 	template<typename T>
 	inline Engine::GameObject* EditorActions::CreateMonoComponentGameObject(bool p_focusOnCreation, Engine::GameObject* p_parent)

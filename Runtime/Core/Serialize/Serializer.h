@@ -1,18 +1,29 @@
 #pragma once
 #include "IJsonHandler.h"
 #include "Singleton.h"
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
 namespace NLS
 {
+enum class SerializationFormat : std::uint8_t
+{
+    JsonText,
+    Cbor,
+    Binary
+};
+
 class NLS_CORE_API Serializer : public SingletonWithInst<Serializer>
 {
 public:
-    void SerializeObject(const meta::Variant& obj, json& output);
-    std::string SerializeToString(const meta::Variant& obj);
-    void SerializeToFile(const meta::Variant& obj, const std::string& p_path);
+    /// @brief Serializes a reflected object through its registered handler.
+    /// @param obj Input value.
+    /// @param output Destination value.
+    /// @param purpose Field selection for this object and its children.
+    void SerializeObject(const meta::Variant& obj, json& output, Core::TransferPurpose purpose = Core::TransferPurpose::Document);
 
     void DeserializeObject(meta::Variant& obj, const json& input);
-    void DeserializeFromString(meta::Variant& obj, const std::string& str);
-    void DeserializeFromFile(meta::Variant& obj, const std::string& p_path);
 
     template<class Handler>
     IJsonHandler* AddHandler();

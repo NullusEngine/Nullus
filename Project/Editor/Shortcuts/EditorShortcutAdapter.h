@@ -5,7 +5,7 @@
 #include <Input/InputDomain.h>
 #include <span>
 
-namespace NLS::Editor::Shortcuts
+namespace NLS::Editor
 {
 class EditorShortcutAdapter final
 {
@@ -17,6 +17,7 @@ public:
     void Prepare(const std::vector<ShortcutContext>& contexts, EditorInputRoute route);
     void Dispatch(EditorInputRoute route);
     Input::InputUser& GetUser() { return *m_user; }
+    Input::InputDomain& GetDomain() { return m_domain; }
     Input::InputSystem& GetSystem() { return m_system; }
     const std::vector<Input::BindingId>& GetBindingSlots(const std::string& id) const;
     Input::InputValue GetNavigationValue() const { return m_navigationUser->GetActionValue(m_navigationUser->FindAction(NavigationAction())); }

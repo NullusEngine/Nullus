@@ -17,7 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace NLS::VFX::Typed
+namespace NLS::VFX
 {
 struct BytecodeInstruction
 {
@@ -31,7 +31,7 @@ struct BytecodeInstruction
     uint32_t attribute = (std::numeric_limits<uint32_t>::max)();
     uint32_t parameter = (std::numeric_limits<uint32_t>::max)();
     uint32_t randomStream = 0;
-    Value literal{};
+    TypedValue literal{};
     std::string name;
 };
 
@@ -176,7 +176,7 @@ inline bool ValidateBytecodeProgram(const BytecodeProgram& program, const TypeRe
     return true;
 }
 
-inline bool CompileToBytecode(const Graph& graph, const TypeRegistry& types,
+inline bool CompileToBytecode(const TypedGraph& graph, const TypeRegistry& types,
                               const OptimizationResult& layout, BytecodeProgram& program, std::string& error)
 {
     program = {};
@@ -309,8 +309,8 @@ struct BytecodeExecutionContext
 {
     const TypeRegistry* types = nullptr;
     const std::unordered_map<std::string, VFX::Value>* boundParameters = nullptr;
-    std::unordered_map<std::string,Value> parameters;
-    std::unordered_map<std::string,Value> attributes;
+    std::unordered_map<std::string,TypedValue> parameters;
+    std::unordered_map<std::string,TypedValue> attributes;
     float deltaTime = 0;
     uint32_t seed = 0;
     uint64_t tick = 0;
@@ -348,17 +348,17 @@ inline float TypedRandom(uint64_t particle,uint32_t seed,uint64_t tick,uint32_t 
     return static_cast<float>(value >> 40)*(1.0f/16777216.0f);
 }
 
-inline Value ZeroValue(TypeId type)
+inline TypedValue ZeroValue(TypeId type)
 {
-    Value value; value.type = type; return value;
+    TypedValue value; value.type = type; return value;
 }
 
 inline bool ExecuteBytecodeInstructions(const BytecodeProgram& program, BytecodeExecutionContext& context, std::string& error)
 {
     if (!context.types) { error = "Bytecode execution has no type registry"; return false; }
-    std::vector<Value> registers(program.registerCount);
+    std::vector<TypedValue> registers(program.registerCount);
     for (auto& registerValue : registers) registerValue.type = kInvalidType;
-    const auto readRegister = [&](uint32_t index,Value& output) -> bool
+    const auto readRegister = [&](uint32_t index,TypedValue& output) -> bool
     {
         if (index >= registers.size()) { error = "Bytecode reads an invalid register"; return false; }
         output = registers[index]; return true;
@@ -381,7 +381,7 @@ inline bool ExecuteBytecodeInstructions(const BytecodeProgram& program, Bytecode
         {error="Bytecode reads an uninitialized register";return false;}
         const auto* outputType = context.types->Get(instruction.type);
         if (!outputType) { error = "Bytecode instruction has an unknown result type"; return false; }
-        Value result; result.type = instruction.type;
+        TypedValue result; result.type = instruction.type;
         switch (instruction.operation)
         {
         case Operation::Constant:
@@ -423,7 +423,7 @@ inline bool ExecuteBytecodeInstructions(const BytecodeProgram& program, Bytecode
             if (instruction.attribute >= program.attributes.size())
             { error = "Bytecode write attribute index is invalid"; return false; }
             {
-                Value value;
+                TypedValue value;
                 if (!readRegister(instruction.inputs[0],value)) return false;
                 const auto* inputType = context.types->Get(value.type);
                 const auto* attributeType = context.types->Get(instruction.type);
@@ -473,7 +473,7 @@ inline bool ExecuteBytecodeInstructions(const BytecodeProgram& program, Bytecode
         }
         case Operation::Select:
         {
-            Value condition;
+            TypedValue condition;
             if (!readRegister(instruction.inputs[0],condition)) return false;
             const auto selected = instruction.inputs[condition.scalar[0] != 0 ? 1 : 2];
             if (selected >= registers.size()) { error = "Bytecode Select input is invalid"; return false; }
@@ -779,4 +779,4 @@ inline bool ExecuteParticleProgram(const BytecodeProgram& program, ParticleDataS
         context.attributeBindings.assign(bindings.begin(), bindings.end());
     return ExecuteBytecodeParticles(program, data, first, count, context, error);
 }
-} // namespace NLS::VFX::Typed
+} // namespace NLS::VFX

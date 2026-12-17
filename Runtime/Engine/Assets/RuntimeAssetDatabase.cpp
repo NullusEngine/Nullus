@@ -1,12 +1,13 @@
 #include "Engine/Assets/RuntimeAssetDatabase.h"
+#include "Assets/GUIDPersistentManager.h"
+#include "Serialize/PathNamePersistentManager.h"
 #include "Rendering/Assets/DistanceFieldArtifact.h"
 #include "Rendering/Assets/SceneImportPipeline.h"
 
-#include "Rendering/Assets/ShaderArtifact.h"
-#include "Rendering/Resources/Loaders/ShaderPassArtifactRegistry.h"
 #include "Serialize/ObjectGraphDocument.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <filesystem>
 #include <optional>
@@ -15,7 +16,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace NLS::Engine::Assets
+namespace NLS::Engine
 {
 namespace
 {
@@ -38,15 +39,15 @@ bool HasWindowsRootNameSyntax(const std::string& path)
     return std::isalpha(first) && path[1] == ':';
 }
 
-bool IsEditorHostImagePlatform(const NLS::Core::Assets::ArtifactType type, const std::string& platform, const std::string& target)
+bool IsEditorHostImagePlatform(const NLS::Core::ArtifactType type, const std::string& platform, const std::string& target)
 {
     // Standalone texture imports and their Sprite siblings use a concrete
     // host target. Editor programs/materials are portable and use "editor".
     // Permit only the current editor's texture target in that dependency closure;
     // packaged platform builds still require an exact target match.
 #if defined(_WIN32)
-    return target == "editor" && (type == NLS::Core::Assets::ArtifactType::Texture ||
-        type == NLS::Core::Assets::ArtifactType::Sprite) && platform == "win64-dx12";
+    return target == "editor" && (type == NLS::Core::ArtifactType::Texture ||
+        type == NLS::Core::ArtifactType::Sprite) && platform == "win64-dx12";
 #else
     return false;
 #endif
@@ -64,8 +65,8 @@ bool ContainsEntry(const RuntimeAssetManifest& manifest, const RuntimeAssetRef& 
 }
 
 RuntimeAssetRef MakeReference(
-    NLS::Core::Assets::AssetId sourceAssetId,
-    const NLS::Core::Assets::ImportedArtifact& artifact)
+    NLS::Core::AssetId sourceAssetId,
+    const NLS::Core::ImportedArtifact& artifact)
 {
     return {
         artifact.sourceAssetId.IsValid() ? artifact.sourceAssetId : sourceAssetId,
@@ -74,8 +75,8 @@ RuntimeAssetRef MakeReference(
 }
 
 RuntimeAssetManifestEntry MakeEntry(
-    NLS::Core::Assets::AssetId sourceAssetId,
-    const NLS::Core::Assets::ImportedArtifact& artifact)
+    NLS::Core::AssetId sourceAssetId,
+    const NLS::Core::ImportedArtifact& artifact)
 {
     return {
         artifact.sourceAssetId.IsValid() ? artifact.sourceAssetId : sourceAssetId,
@@ -84,13 +85,14 @@ RuntimeAssetManifestEntry MakeEntry(
         artifact.loaderId,
         artifact.artifactPath,
         artifact.contentHash,
-        {}
+        {},
+        artifact.codecId
     };
 }
 
 RuntimeAssetPackEntry MakePackEntry(
-    NLS::Core::Assets::AssetId sourceAssetId,
-    const NLS::Core::Assets::ImportedArtifact& artifact)
+    NLS::Core::AssetId sourceAssetId,
+    const NLS::Core::ImportedArtifact& artifact)
 {
     return {
         MakeReference(sourceAssetId, artifact),
@@ -98,7 +100,8 @@ RuntimeAssetPackEntry MakePackEntry(
         artifact.loaderId,
         artifact.artifactPath,
         artifact.contentHash,
-        {}
+        {},
+        artifact.codecId
     };
 }
 
@@ -143,27 +146,6 @@ void AddUniqueDependency(std::vector<RuntimeAssetRef>& dependencies, const Runti
         dependencies.push_back(dependency);
 }
 
-bool IsBuildDependencyKind(NLS::Core::Assets::AssetDependencyKind kind)
-{
-    return kind == NLS::Core::Assets::AssetDependencyKind::ImportedArtifact ||
-        kind == NLS::Core::Assets::AssetDependencyKind::PrefabBase ||
-        kind == NLS::Core::Assets::AssetDependencyKind::NestedPrefab;
-}
-
-std::optional<RuntimeAssetRef> ToRuntimeDependencyRef(const NLS::Core::Assets::AssetDependencyRecord& dependency)
-{
-    if (!IsBuildDependencyKind(dependency.kind))
-        return std::nullopt;
-
-    const auto parsedGuid = NLS::Guid::TryParse(dependency.value);
-    if (!parsedGuid.has_value())
-        return std::nullopt;
-
-    return RuntimeAssetRef {
-        NLS::Core::Assets::AssetId(*parsedGuid),
-        dependency.hashOrVersion
-    };
-}
 
 void SortReferences(std::vector<RuntimeAssetRef>& references)
 {
@@ -192,16 +174,23 @@ void SortPackEntries(std::vector<RuntimeAssetPackEntry>& entries)
 }
 
 bool ValidateRuntimeArtifact(
-    const NLS::Core::Assets::ArtifactManifest& manifest,
-    const NLS::Core::Assets::ImportedArtifact& artifact,
+    const NLS::Core::ArtifactManifest& manifest,
+    const NLS::Core::ImportedArtifact& artifact,
     const std::string& targetPlatform,
-    NLS::Core::Assets::ImportDiagnosticList& diagnostics)
+    NLS::Core::ImportDiagnosticList& diagnostics)
 {
+    if (!artifact.dependencies)
+    {
+        diagnostics.Add({NLS::Core::ImportDiagnosticSeverity::Error,
+            "runtime-manifest-artifact-dependencies-unknown", manifest.sourceAssetId,
+            artifact.subAssetKey, "Reimport the source to record artifact dependencies.", true});
+        return false;
+    }
     if (!artifact.targetPlatform.empty() &&
         !IsRuntimeAssetPlatformCompatible(artifact.artifactType,artifact.targetPlatform,targetPlatform))
     {
         diagnostics.Add({
-            NLS::Core::Assets::ImportDiagnosticSeverity::Error,
+            NLS::Core::ImportDiagnosticSeverity::Error,
             "runtime-manifest-artifact-platform-mismatch",
             manifest.sourceAssetId,
             artifact.subAssetKey,
@@ -214,7 +203,7 @@ bool ValidateRuntimeArtifact(
     if (!IsRuntimePackagedAssetPath(artifact.artifactPath))
     {
         diagnostics.Add({
-            NLS::Core::Assets::ImportDiagnosticSeverity::Error,
+            NLS::Core::ImportDiagnosticSeverity::Error,
             "runtime-manifest-source-artifact-path",
             manifest.sourceAssetId,
             artifact.subAssetKey,
@@ -227,7 +216,7 @@ bool ValidateRuntimeArtifact(
     if (artifact.loaderId.empty() || artifact.contentHash.empty())
     {
         diagnostics.Add({
-            NLS::Core::Assets::ImportDiagnosticSeverity::Error,
+            NLS::Core::ImportDiagnosticSeverity::Error,
             "runtime-manifest-incomplete-artifact-metadata",
             manifest.sourceAssetId,
             artifact.subAssetKey,
@@ -240,28 +229,26 @@ bool ValidateRuntimeArtifact(
     return true;
 }
 
-void AddDistanceFieldRuntimeDependencies(const NLS::Core::Assets::ArtifactManifest& manifest,
-    const NLS::Core::Assets::ImportedArtifact& artifact, std::vector<RuntimeAssetRef>& dependencies,
+void AddDistanceFieldRuntimeDependencies(const NLS::Core::ArtifactManifest& manifest,
+    const NLS::Core::ImportedArtifact& artifact, std::vector<RuntimeAssetRef>& dependencies,
     std::queue<RuntimeAssetRef>& pending)
 {
     std::vector<std::string> keys;
-    if (artifact.artifactType == NLS::Core::Assets::ArtifactType::Sprite)
-        keys.push_back(manifest.primarySubAssetKey);
-    if (artifact.artifactType == NLS::Core::Assets::ArtifactType::Mesh)
+    if (artifact.artifactType == NLS::Core::ArtifactType::Mesh)
     {
-        keys.push_back(NLS::Render::DistanceField::DistanceFieldSubAssetKey(artifact.subAssetKey));
+        keys.push_back(NLS::Render::DistanceFieldSubAssetKey(artifact.subAssetKey));
         if (artifact.subAssetKey.starts_with("mesh:"))
-            if (const auto primitive=NLS::Render::Assets::ParsePrimitiveMeshSourceKey(artifact.subAssetKey.substr(5)))
+            if (const auto primitive=NLS::Render::ParsePrimitiveMeshSourceKey(artifact.subAssetKey.substr(5)))
             {
-                const auto groupKey=NLS::Render::DistanceField::DistanceFieldSubAssetKey("mesh:"+primitive->first);
+                const auto groupKey=NLS::Render::DistanceFieldSubAssetKey("mesh:"+primitive->first);
                 if (manifest.FindSubAsset(groupKey))
                 {
                     keys.push_back(groupKey);
                     // Keep the membership complete even for a mesh-only pack. A
                     // renderer containing just one part must use its own field.
                     for (const auto& member:manifest.subAssets)
-                        if (member.artifactType==NLS::Core::Assets::ArtifactType::Mesh && member.subAssetKey!=artifact.subAssetKey && member.subAssetKey.starts_with("mesh:"))
-                            if (const auto other=NLS::Render::Assets::ParsePrimitiveMeshSourceKey(member.subAssetKey.substr(5));other && other->first==primitive->first)
+                        if (member.artifactType==NLS::Core::ArtifactType::Mesh && member.subAssetKey!=artifact.subAssetKey && member.subAssetKey.starts_with("mesh:"))
+                            if (const auto other=NLS::Render::ParsePrimitiveMeshSourceKey(member.subAssetKey.substr(5));other && other->first==primitive->first)
                             {
                                 RuntimeAssetRef reference{manifest.sourceAssetId,member.subAssetKey};
                                 AddUniqueDependency(dependencies,reference); pending.push(std::move(reference));
@@ -269,7 +256,7 @@ void AddDistanceFieldRuntimeDependencies(const NLS::Core::Assets::ArtifactManife
                 }
             }
     }
-    else if (artifact.artifactType == NLS::Core::Assets::ArtifactType::MeshDistanceField && artifact.loaderId == "mesh-distance-field")
+    else if (artifact.artifactType == NLS::Core::ArtifactType::MeshDistanceField && artifact.loaderId == "mesh-distance-field")
         for (uint32_t mip = 0; mip < 2; ++mip) keys.push_back(artifact.subAssetKey + ":mip" + std::to_string(mip));
     for (const auto& key : keys)
         if (manifest.FindSubAsset(key))
@@ -281,58 +268,83 @@ void AddDistanceFieldRuntimeDependencies(const NLS::Core::Assets::ArtifactManife
 }
 
 bool ShouldIncludeSiblingArtifactsForRoot(
-    const NLS::Core::Assets::ArtifactManifest& manifest,
+    const NLS::Core::ArtifactManifest& manifest,
     const RuntimeAssetRef& root,
-    const NLS::Core::Assets::ImportedArtifact& rootArtifact)
+    const NLS::Core::ImportedArtifact& rootArtifact,
+    const bool explicitRoot)
 {
-    if (root.subAssetKey == manifest.primarySubAssetKey)
+    if (explicitRoot && root.subAssetKey == manifest.primarySubAssetKey)
         return true;
 
-    return rootArtifact.artifactType == NLS::Core::Assets::ArtifactType::Prefab ||
-        rootArtifact.artifactType == NLS::Core::Assets::ArtifactType::Model;
+    return rootArtifact.artifactType == NLS::Core::ArtifactType::Prefab ||
+        rootArtifact.artifactType == NLS::Core::ArtifactType::Model;
 }
+}
+
+RuntimeAssetDatabase::RuntimeAssetDatabase()
+    : RuntimeAssetDatabase(RuntimeAssetManifest{})
+{
 }
 
 RuntimeAssetDatabase::RuntimeAssetDatabase(RuntimeAssetManifest manifest)
-    : m_manifest(std::move(manifest))
 {
-    RebuildEntryIndex();
-
-    // Packaged materials address shaders by source path. Register the pass
-    // artifacts from the manifest so MaterialLoader can bind them without an
-    // ArtifactDB (which is a development-only database).
-    std::map<std::string, std::vector<std::string>> shaderPasses;
-    for (const auto& entry : m_manifest.entries)
+    if (manifest.schemaVersion == kPathNameManifestVersion)
     {
-        if (entry.artifactType != NLS::Core::Assets::ArtifactType::Shader ||
-            entry.artifactPath.empty())
-        {
-            continue;
-        }
-        const auto artifact = NLS::Render::Assets::LoadShaderArtifact(entry.artifactPath);
-        if (!artifact.has_value() || artifact->sourcePath.empty())
-            continue;
-        shaderPasses[artifact->sourcePath].push_back(entry.artifactPath);
+        m_manager = std::make_shared<PathNamePersistentManager>(std::move(manifest));
+        return;
     }
-    for (auto& [sourcePath, artifacts] : shaderPasses)
+    m_manager = std::make_shared<GUIDPersistentManager>(std::move(manifest));
+    std::map<std::string, NLS::Core::ArtifactManifest> distanceFieldManifests;
+    for (const auto& entry : GetManifest().entries)
     {
-        NLS::Render::Resources::Loaders::RegisterShaderPassArtifacts(
-            sourcePath,
-            std::move(artifacts));
+        auto& manifest = distanceFieldManifests[entry.assetId.ToString()];
+        manifest.sourceAssetId = entry.assetId;
+        manifest.targetPlatform = GetManifest().targetPlatform;
+        NLS::Core::ImportedArtifact artifact;
+        artifact.sourceAssetId = entry.assetId;
+        artifact.subAssetKey = entry.subAssetKey;
+        artifact.artifactType = entry.artifactType;
+        artifact.loaderId = entry.loaderId;
+        artifact.codecId = entry.codecId;
+        artifact.artifactPath = entry.artifactPath;
+        artifact.contentHash = entry.contentHash;
+        manifest.subAssets.push_back(std::move(artifact));
     }
+    for (const auto& [key, manifest] : distanceFieldManifests)
+        NLS::Render::RegisterDistanceFieldManifest(manifest);
 }
 
-bool IsRuntimeAssetPlatformCompatible(Core::Assets::ArtifactType type, const std::string& platform, const std::string& target)
+void RuntimeAssetDatabase::Activate() const
+{
+    PersistentManager::Activate(m_manager);
+}
+
+void RuntimeAssetDatabase::Deactivate() const
+{
+    PersistentManager::Deactivate(m_manager);
+}
+
+const PathNamePersistentManager* RuntimeAssetDatabase::PlayerFiles() const
+{
+    return GetManifest().schemaVersion == kPathNameManifestVersion ? static_cast<const PathNamePersistentManager*>(m_manager.get()) : nullptr;
+}
+
+const RuntimeAssetManifestEntry* RuntimeAssetDatabase::ResolveObject(const ObjectIdentifier& reference) const
+{
+    return m_manager->ResolveObject(reference);
+}
+
+bool IsRuntimeAssetPlatformCompatible(Core::ArtifactType type, const std::string& platform, const std::string& target)
 {
     // Audio artifacts retain the encoded WAV/MP3/OGG bytes and decode at runtime;
     // unlike GPU textures, their editor artifact is portable across targets.
-    const bool portable = type == Core::Assets::ArtifactType::Audio || type == Core::Assets::ArtifactType::InputActions || type == Core::Assets::ArtifactType::InputProfile || type == Core::Assets::ArtifactType::Sprite;
+    const bool portable = type == Core::ArtifactType::Audio || type == Core::ArtifactType::InputActions || type == Core::ArtifactType::InputProfile || type == Core::ArtifactType::Sprite;
     return platform == target || (portable && platform=="editor" && !target.empty()) ||
         IsEditorHostImagePlatform(type,platform,target);
 }
 
 const RuntimeAssetManifestEntry* RuntimeAssetDatabase::Resolve(
-    NLS::Core::Assets::AssetId assetId,
+    NLS::Core::AssetId assetId,
     const std::string& subAssetKey) const
 {
     return Resolve(RuntimeAssetRef {assetId, subAssetKey});
@@ -340,92 +352,118 @@ const RuntimeAssetManifestEntry* RuntimeAssetDatabase::Resolve(
 
 const RuntimeAssetManifestEntry* RuntimeAssetDatabase::Resolve(const RuntimeAssetRef& reference) const
 {
-    const auto found = m_entryIndex.find(reference);
-    if (found != m_entryIndex.end() && found->second < m_manifest.entries.size())
-        return &m_manifest.entries[found->second];
-    return nullptr;
+    if (reference.assetId.IsValid() && reference.subAssetKey.empty() && reference.filePath.empty() && !reference.localIdentifierInFile)
+        return ResolvePrimary(reference.assetId);
+    return m_manager->Resolve(reference);
 }
 
-const RuntimeAssetManifestEntry* RuntimeAssetDatabase::ResolvePrimary(
-    NLS::Core::Assets::AssetId assetId) const
+const RuntimeAssetManifestEntry* RuntimeAssetDatabase::ResolvePrimary(NLS::Core::AssetId assetId) const
 {
-    if (!assetId.IsValid())
-        return nullptr;
-
-    const RuntimeAssetManifestEntry* first = nullptr;
-    for (const auto& entry : m_manifest.entries)
-    {
-        if (entry.assetId != assetId)
-            continue;
-        if (entry.subAssetKey.empty())
-            return &entry;
-        if (first == nullptr)
-            first = &entry;
-    }
-    return first;
+    return m_manager->ResolvePrimary({assetId.GetGuid(), FileType::SerializedAssetType, {}});
 }
 
 const RuntimeAssetManifestEntry* RuntimeAssetDatabase::ResolveByLocalIdentifierInFile(
-    NLS::Core::Assets::AssetId assetId,
-    int64_t localIdentifierInFile) const
+    NLS::Core::AssetId assetId, int64_t localIdentifierInFile) const
 {
-    const auto found = m_localIdentifierIndex.find({assetId, localIdentifierInFile});
-    if (found != m_localIdentifierIndex.end() && found->second < m_manifest.entries.size())
-        return &m_manifest.entries[found->second];
-    return nullptr;
+    return m_manager->ResolveByLocalIdentifierInFile({assetId.GetGuid(), FileType::SerializedAssetType, {}}, localIdentifierInFile);
 }
 
 const RuntimeAssetManifest& RuntimeAssetDatabase::GetManifest() const
 {
-    return m_manifest;
+    return m_manager->GetManifest();
+}
+
+const RuntimeAssetManifestEntry* RuntimeAssetDatabase::ResolveArtifactPath(const std::string& path) const
+{
+    return m_manager->ResolveArtifactPath(path);
+}
+
+namespace
+{
+const RuntimeAssetManifestEntry* SelectSourceEntry(const RuntimeAssetManifest& manifest, std::string_view canonicalPath,
+                                                   Core::ArtifactType expectedType, std::string_view subAssetKey)
+{
+    const RuntimeAssetManifestEntry* only = nullptr;
+    const RuntimeAssetManifestEntry* primary = nullptr;
+    size_t matchCount = 0u;
+    for (const auto& entry : manifest.entries)
+    {
+        if ((expectedType != Core::ArtifactType::Unknown && entry.artifactType != expectedType) || (entry.sourcePath != canonicalPath && entry.filePath != canonicalPath) || (!subAssetKey.empty() && entry.subAssetKey != subAssetKey))
+            continue;
+
+        only = &entry;
+        ++matchCount;
+        if (entry.primary)
+        {
+            if (primary != nullptr)
+                return nullptr;
+            primary = &entry;
+        }
+    }
+
+    if (primary && subAssetKey.empty())
+        return primary;
+    return matchCount == 1u ? only : nullptr;
+}
+} // namespace
+
+const RuntimeAssetManifestEntry* RuntimeAssetDatabase::ResolveSourceReference(const Core::AssetReference& reference) const
+{
+    if (PlayerFiles())
+        return nullptr;
+    if (const auto guid = Guid::TryParse(reference.guid); guid && guid->IsValid())
+    {
+        const Core::AssetId asset(*guid);
+        if (!reference.localId)
+            return Resolve({asset, reference.subAssetKey});
+        const auto* entry = ResolveByLocalIdentifierInFile(asset, reference.localId);
+        return entry && (reference.subAssetKey.empty() || entry->subAssetKey == reference.subAssetKey) ? entry : nullptr;
+    }
+
+    const std::filesystem::path path(reference.path);
+    const auto canonical = path.lexically_normal().generic_string();
+    if (path.has_root_path() || canonical.empty() || canonical == "." || canonical == ".." || canonical.starts_with("../"))
+        return nullptr;
+    const auto& manifest = GetManifest();
+    const auto* entry = SelectSourceEntry(manifest, canonical, Core::ArtifactType::Unknown, reference.subAssetKey);
+    if (!entry && !canonical.starts_with("Assets/") && std::none_of(manifest.entries.begin(), manifest.entries.end(), [&](const auto& item)
+                                                                    { return item.sourcePath == canonical; }))
+        entry = SelectSourceEntry(manifest, "Assets/" + canonical, Core::ArtifactType::Unknown, reference.subAssetKey);
+    if (entry && reference.localId && entry != ResolveByLocalIdentifierInFile(entry->assetId, reference.localId))
+        return nullptr;
+    return entry;
+}
+
+const RuntimeAssetManifestEntry* RuntimeAssetDatabase::ResolveSourcePath(
+    const std::string_view sourcePath,
+    const NLS::Core::ArtifactType expectedType) const
+{
+    if (sourcePath.empty() || expectedType == NLS::Core::ArtifactType::Unknown)
+        return nullptr;
+
+    const std::filesystem::path requestedPath{std::string(sourcePath)};
+    if (requestedPath.is_absolute() || requestedPath.has_root_name() || requestedPath.has_root_directory())
+        return nullptr;
+
+    const auto canonicalPath = requestedPath.lexically_normal().generic_string();
+    if (canonicalPath.empty() || canonicalPath == "." || canonicalPath == ".." || canonicalPath.starts_with("../"))
+        return nullptr;
+
+    return SelectSourceEntry(GetManifest(), canonicalPath, expectedType, {});
 }
 
 size_t RuntimeAssetDatabase::GetIndexedEntryCount() const
 {
-    return m_entryIndex.size();
+    return GetManifest().entries.size();
 }
 
-void RuntimeAssetDatabase::RebuildEntryIndex()
-{
-    m_entryIndex.clear();
-    m_localIdentifierIndex.clear();
-    m_entryIndex.reserve(m_manifest.entries.size());
-    m_localIdentifierIndex.reserve(m_manifest.entries.size());
-    for (size_t index = 0u; index < m_manifest.entries.size(); ++index)
-    {
-        const auto& entry = m_manifest.entries[index];
-        m_entryIndex[{entry.assetId, entry.subAssetKey}] = index;
-        m_localIdentifierIndex[{
-            entry.assetId,
-            Serialize::MakeLocalIdentifierInFile(entry.assetId.GetGuid(), entry.subAssetKey)
-        }] = index;
-    }
-    std::map<std::string, NLS::Core::Assets::ArtifactManifest> distanceFieldManifests;
-    for (const auto& entry : m_manifest.entries)
-    {
-        auto& manifest = distanceFieldManifests[entry.assetId.ToString()];
-        manifest.sourceAssetId = entry.assetId;
-        manifest.targetPlatform = m_manifest.targetPlatform;
-        NLS::Core::Assets::ImportedArtifact artifact;
-        artifact.sourceAssetId = entry.assetId;
-        artifact.subAssetKey = entry.subAssetKey;
-        artifact.artifactType = entry.artifactType;
-        artifact.loaderId = entry.loaderId;
-        artifact.artifactPath = entry.artifactPath;
-        artifact.contentHash = entry.contentHash;
-        manifest.subAssets.push_back(std::move(artifact));
-    }
-    for (const auto& [key, manifest] : distanceFieldManifests)
-        NLS::Render::DistanceField::RegisterDistanceFieldManifest(manifest);
-}
-
-void RuntimeManifestBuilder::AddArtifactManifest(NLS::Core::Assets::ArtifactManifest manifest)
+void RuntimeManifestBuilder::AddArtifactManifest(NLS::Core::ArtifactManifest manifest)
 {
     m_manifests.push_back(std::move(manifest));
 }
 
-const NLS::Core::Assets::ArtifactManifest* RuntimeManifestBuilder::FindManifest(
-    NLS::Core::Assets::AssetId assetId,
+const NLS::Core::ArtifactManifest* RuntimeManifestBuilder::FindManifest(
+    NLS::Core::AssetId assetId,
     const std::string& targetPlatform) const
 {
     for(int pass=0;pass<2;++pass)for (const auto& manifest : m_manifests)
@@ -441,7 +479,7 @@ const NLS::Core::Assets::ArtifactManifest* RuntimeManifestBuilder::FindManifest(
         const auto found = std::find_if(
             manifest.subAssets.begin(),
             manifest.subAssets.end(),
-            [assetId](const NLS::Core::Assets::ImportedArtifact& artifact)
+            [assetId](const NLS::Core::ImportedArtifact& artifact)
             {
                 return artifact.sourceAssetId == assetId;
             });
@@ -449,6 +487,72 @@ const NLS::Core::Assets::ArtifactManifest* RuntimeManifestBuilder::FindManifest(
             return &manifest;
     }
     return nullptr;
+}
+
+std::optional<RuntimeAssetRef> RuntimeManifestBuilder::ResolveDependency(
+    const Core::AssetDependencyRecord& dependency, const std::string& targetPlatform,
+    Core::ImportDiagnosticList& diagnostics) const
+{
+    using Core::AssetDependencyKind;
+    const bool local = dependency.kind == AssetDependencyKind::LocalArtifactReference;
+    if (!local && dependency.kind != AssetDependencyKind::ImportedArtifact &&
+        dependency.kind != AssetDependencyKind::PrefabBase && dependency.kind != AssetDependencyKind::NestedPrefab)
+        return std::nullopt;
+    const auto guid = Guid::TryParse(dependency.value);
+    if (!guid || !guid->IsValid())
+        return std::nullopt;
+
+    RuntimeAssetRef reference{Core::AssetId(*guid), local ? std::string{} : dependency.hashOrVersion};
+    if (!reference.subAssetKey.empty())
+        return reference;
+    const auto* manifest = FindManifest(reference.assetId, targetPlatform);
+    if (!manifest)
+        return reference;
+    if (!local)
+    {
+        reference.subAssetKey = manifest->primarySubAssetKey;
+        return reference;
+    }
+
+    const auto idText = std::string_view(dependency.hashOrVersion);
+    int64_t id = 0;
+    const auto parsed = std::from_chars(idText.data(), idText.data() + idText.size(), id);
+    if (parsed.ec == std::errc{} && parsed.ptr == idText.data() + idText.size() && id != 0)
+    {
+        const auto matches = [&](std::string_view key) { return MakeLocalIdentifierInFile(*guid, key) == id; };
+        const auto artifact = std::find_if(manifest->subAssets.begin(), manifest->subAssets.end(),
+            [&](const auto& candidate) { return matches(candidate.subAssetKey); });
+        if (artifact != manifest->subAssets.end())
+            return RuntimeAssetRef{reference.assetId, artifact->subAssetKey};
+        const auto removed = std::find_if(manifest->removedSubAssets.begin(), manifest->removedSubAssets.end(), matches);
+        if (removed != manifest->removedSubAssets.end())
+            return RuntimeAssetRef{reference.assetId, *removed};
+
+        const auto* primary = manifest->FindPrimaryArtifact();
+        if (primary && (id == MakeLocalIdentifierInFile(*guid) ||
+                primary->artifactType == Core::ArtifactType::Prefab ||
+                primary->artifactType == Core::ArtifactType::Scene))
+            return RuntimeAssetRef{reference.assetId, primary->subAssetKey};
+    }
+
+    diagnostics.Add({Core::ImportDiagnosticSeverity::Error, "runtime-manifest-missing-local-subasset",
+        reference.assetId, dependency.hashOrVersion, manifest->sourcePath, true});
+    return std::nullopt;
+}
+
+std::vector<RuntimeAssetRef> RuntimeManifestBuilder::ResolveDependencies(
+    const Core::ArtifactManifest& manifest, const std::string& targetPlatform) const
+{
+    std::vector<RuntimeAssetRef> dependencies;
+    Core::ImportDiagnosticList diagnostics;
+    for (const auto& dependency : manifest.dependencies)
+    {
+        auto reference = ResolveDependency(dependency, targetPlatform, diagnostics);
+        if (!reference.has_value() || reference->subAssetKey.empty())
+            continue;
+        AddUniqueDependency(dependencies, *reference);
+    }
+    return dependencies;
 }
 
 RuntimeManifestBuildResult RuntimeManifestBuilder::Build(
@@ -462,6 +566,7 @@ RuntimeManifestBuildResult RuntimeManifestBuilder::Build(
 
     std::queue<RuntimeAssetRef> pending;
     std::unordered_set<RuntimeAssetRef> visited;
+    std::unordered_set<RuntimeAssetRef> explicitRoots;
     for (auto root : roots)
     {
         // Callers may reference an asset by GUID alone. Normalise that to the
@@ -472,6 +577,7 @@ RuntimeManifestBuildResult RuntimeManifestBuilder::Build(
                 root.subAssetKey = manifest->primarySubAssetKey;
         }
         result.manifest.roots.push_back(root);
+        explicitRoots.insert(root);
         pending.push(root);
     }
 
@@ -480,14 +586,11 @@ RuntimeManifestBuildResult RuntimeManifestBuilder::Build(
         auto current = pending.front();
         pending.pop();
 
-        if (!visited.insert(current).second)
-            continue;
-
         const auto* sourceManifest = FindManifest(current.assetId, targetPlatform);
         if (!sourceManifest)
         {
             result.diagnostics.Add({
-                NLS::Core::Assets::ImportDiagnosticSeverity::Error,
+                NLS::Core::ImportDiagnosticSeverity::Error,
                 "runtime-manifest-missing-artifact-manifest",
                 current.assetId,
                 current.subAssetKey,
@@ -502,7 +605,7 @@ RuntimeManifestBuildResult RuntimeManifestBuilder::Build(
         if (current.subAssetKey.empty())
         {
             result.diagnostics.Add({
-                NLS::Core::Assets::ImportDiagnosticSeverity::Error,
+                NLS::Core::ImportDiagnosticSeverity::Error,
                 "runtime-manifest-missing-root-subasset",
                 current.assetId,
                 current.subAssetKey,
@@ -511,14 +614,16 @@ RuntimeManifestBuildResult RuntimeManifestBuilder::Build(
             });
             continue;
         }
-        visited.insert(current);
+        if (!visited.insert(current).second)
+            continue;
 
         const auto* currentArtifact = sourceManifest->FindSubAsset(current.subAssetKey);
         if (!currentArtifact)
         {
             result.diagnostics.Add({
-                NLS::Core::Assets::ImportDiagnosticSeverity::Error,
-                "runtime-manifest-missing-root-subasset",
+                NLS::Core::ImportDiagnosticSeverity::Error,
+                sourceManifest->IsRemovedSubAsset(current.subAssetKey)
+                    ? "runtime-manifest-removed-subasset" : "runtime-manifest-missing-root-subasset",
                 current.assetId,
                 current.subAssetKey,
                 "",
@@ -527,55 +632,47 @@ RuntimeManifestBuildResult RuntimeManifestBuilder::Build(
             continue;
         }
 
+        if (!ValidateRuntimeArtifact(*sourceManifest, *currentArtifact, targetPlatform, result.diagnostics))
+            continue;
+
         std::vector<RuntimeAssetRef> currentDependencies;
-        for (const auto& dependency : sourceManifest->dependencies)
+        const auto collectDependencies = [&](const auto& records)
         {
-            auto dependencyRef = ToRuntimeDependencyRef(dependency);
-            if (!dependencyRef.has_value())
-                continue;
-
-            AddUniqueDependency(currentDependencies, *dependencyRef);
-            pending.push(*dependencyRef);
-        }
-
-        AddDistanceFieldRuntimeDependencies(*sourceManifest, *currentArtifact, currentDependencies, pending);
-        const auto addArtifact = [&](const NLS::Core::Assets::ImportedArtifact& artifact)
-        {
-            if (!ValidateRuntimeArtifact(
-                *sourceManifest,
-                artifact,
-                result.manifest.targetPlatform,
-                result.diagnostics))
+            for (const auto& dependency : records)
             {
-                return;
-            }
-
-            const auto reference = MakeReference(sourceManifest->sourceAssetId, artifact);
-            if (!ContainsEntry(result.manifest, reference))
-                result.manifest.entries.push_back(MakeEntry(sourceManifest->sourceAssetId, artifact));
-
-            if (auto* entry = FindEntry(result.manifest, reference))
-                entry->dependencies = currentDependencies;
-
-            if (artifact.artifactType == NLS::Core::Assets::ArtifactType::Prefab)
-            {
-                result.manifest.prefabEntries.push_back({
-                    reference,
-                    artifact.artifactPath,
-                    currentDependencies
-                });
+                auto dependencyRef = ResolveDependency(dependency, targetPlatform, result.diagnostics);
+                if (!dependencyRef.has_value())
+                    continue;
+                AddUniqueDependency(currentDependencies, *dependencyRef);
+                pending.push(*dependencyRef);
             }
         };
+        collectDependencies(sourceManifest->dependencies);
+        collectDependencies(*currentArtifact->dependencies);
 
-        addArtifact(*currentArtifact);
+        AddDistanceFieldRuntimeDependencies(*sourceManifest, *currentArtifact, currentDependencies, pending);
+        SortReferences(currentDependencies);
+        const auto reference = MakeReference(sourceManifest->sourceAssetId, *currentArtifact);
+        if (!ContainsEntry(result.manifest, reference))
+            result.manifest.entries.push_back(MakeEntry(sourceManifest->sourceAssetId, *currentArtifact));
+        if (auto* entry = FindEntry(result.manifest, reference))
+        {
+            entry->dependencies = currentDependencies;
+            entry->primary = currentArtifact->subAssetKey == sourceManifest->primarySubAssetKey;
+            if (sourceManifest->sourcePath.starts_with("Assets/"))
+                entry->sourcePath = sourceManifest->sourcePath;
+        }
+        if (currentArtifact->artifactType == NLS::Core::ArtifactType::Prefab)
+            result.manifest.prefabEntries.push_back({reference, currentArtifact->artifactPath, currentDependencies});
 
-        if (ShouldIncludeSiblingArtifactsForRoot(*sourceManifest, current, *currentArtifact))
+        if (ShouldIncludeSiblingArtifactsForRoot(*sourceManifest, current, *currentArtifact,
+                explicitRoots.contains(current)))
         {
             for (const auto& artifact : sourceManifest->subAssets)
             {
                 if (artifact.subAssetKey == current.subAssetKey)
                     continue;
-                addArtifact(artifact);
+                pending.push(MakeReference(sourceManifest->sourceAssetId, artifact));
             }
         }
     }
@@ -602,20 +699,24 @@ RuntimeManifestBuildResult RuntimeManifestBuilder::BuildAssetPacks(
     {
         std::queue<RuntimeAssetRef> pending;
         std::unordered_set<RuntimeAssetRef> visited;
+        std::unordered_set<RuntimeAssetRef> explicitRoots;
         std::vector<RuntimeAssetPackEntry> packEntries;
 
         SortReferences(roots);
         roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
-        for (const auto& root : roots)
+        for (auto root : roots)
+        {
+            if (root.subAssetKey.empty())
+                if (const auto* manifest = FindManifest(root.assetId, result.manifest.targetPlatform))
+                    root.subAssetKey = manifest->primarySubAssetKey;
+            explicitRoots.insert(root);
             pending.push(root);
+        }
 
         while (!pending.empty())
         {
             auto current = pending.front();
             pending.pop();
-
-            if (!visited.insert(current).second)
-                continue;
 
             const auto* sourceManifest = FindManifest(current.assetId, result.manifest.targetPlatform);
             if (!sourceManifest)
@@ -625,52 +726,32 @@ RuntimeManifestBuildResult RuntimeManifestBuilder::BuildAssetPacks(
                 current.subAssetKey = sourceManifest->primarySubAssetKey;
             if (current.subAssetKey.empty())
                 continue;
-            visited.insert(current);
+            if (!visited.insert(current).second)
+                continue;
 
             const auto* currentArtifact = sourceManifest->FindSubAsset(current.subAssetKey);
             if (!currentArtifact)
                 continue;
 
-            std::vector<RuntimeAssetRef> dependencies;
-            for (const auto& dependency : sourceManifest->dependencies)
-            {
-                auto dependencyRef = ToRuntimeDependencyRef(dependency);
-                if (!dependencyRef.has_value())
-                    continue;
+            const auto reference = MakeReference(sourceManifest->sourceAssetId, *currentArtifact);
+            const auto* runtimeEntry = FindEntry(result.manifest, reference);
+            if (!runtimeEntry)
+                continue;
+            for (const auto& dependency : runtimeEntry->dependencies)
+                pending.push(dependency);
+            if (!ContainsPackEntry(packEntries, reference))
+                packEntries.push_back(MakePackEntry(sourceManifest->sourceAssetId, *currentArtifact));
+            if (auto* entry = FindPackEntry(packEntries, reference))
+                entry->dependencies = runtimeEntry->dependencies;
 
-                AddUniqueDependency(dependencies, *dependencyRef);
-                pending.push(*dependencyRef);
-            }
-
-            AddDistanceFieldRuntimeDependencies(*sourceManifest, *currentArtifact, dependencies, pending);
-            const auto addPackArtifact = [&](const NLS::Core::Assets::ImportedArtifact& artifact)
-            {
-                if (!ValidateRuntimeArtifact(
-                    *sourceManifest,
-                    artifact,
-                    result.manifest.targetPlatform,
-                    result.diagnostics))
-                {
-                    return;
-                }
-
-                const auto reference = MakeReference(sourceManifest->sourceAssetId, artifact);
-                if (!ContainsPackEntry(packEntries, reference))
-                    packEntries.push_back(MakePackEntry(sourceManifest->sourceAssetId, artifact));
-
-                if (auto* entry = FindPackEntry(packEntries, reference))
-                    entry->dependencies = dependencies;
-            };
-
-            addPackArtifact(*currentArtifact);
-
-            if (ShouldIncludeSiblingArtifactsForRoot(*sourceManifest, current, *currentArtifact))
+            if (ShouldIncludeSiblingArtifactsForRoot(*sourceManifest, current, *currentArtifact,
+                    explicitRoots.contains(current)))
             {
                 for (const auto& artifact : sourceManifest->subAssets)
                 {
                     if (artifact.subAssetKey == current.subAssetKey)
                         continue;
-                    addPackArtifact(artifact);
+                    pending.push(MakeReference(sourceManifest->sourceAssetId, artifact));
                 }
             }
         }
@@ -727,8 +808,8 @@ bool IsRuntimePackagedAssetPath(const std::string& path)
         extension == ".jpeg" ||
         extension == ".tga" ||
         extension == ".scene" ||
-        extension == ".ui" ||
-        extension == ".style" ||
+        extension == ".nxml" ||
+        extension == ".nss" ||
         extension == ".loc" ||
         extension == ".meta")
     {
@@ -736,7 +817,7 @@ bool IsRuntimePackagedAssetPath(const std::string& path)
     }
 
     const auto normalized = std::filesystem::path(path).generic_string();
-    if (!NLS::Core::Assets::IsContentStorageArtifactPath(normalized))
+    if (!NLS::Core::IsContentStorageArtifactPath(normalized))
         return false;
 
     if (normalized.find("SourceAssetDatabase") != std::string::npos)

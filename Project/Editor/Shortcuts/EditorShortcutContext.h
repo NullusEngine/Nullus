@@ -3,7 +3,7 @@
 #include <functional>
 #include <string>
 
-namespace NLS::Editor::Shortcuts
+namespace NLS::Editor
 {
     using ShortcutContextId = std::string;
 

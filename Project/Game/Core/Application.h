@@ -9,7 +9,7 @@
 #include <memory>
 #include <string>
 
-namespace NLS::Game::Core
+namespace NLS::Game
 {
 	/**
 	* Entry point of Game
@@ -24,10 +24,10 @@ namespace NLS::Game::Core
 		* @param projectPathOverride optional project path override from command line
 		*/
 		Application(
-			std::optional<Render::Settings::RenderDocSettings> renderDocOverride = std::nullopt,
-			std::optional<Render::Settings::EGraphicsBackend> backendOverride = std::nullopt,
+			std::optional<Render::RenderDocSettings> renderDocOverride = std::nullopt,
+			std::optional<Render::EGraphicsBackend> backendOverride = std::nullopt,
 			std::optional<std::string> projectPathOverride = std::nullopt,
-				std::optional<Launch::MaterialValidationLaunchSettings> materialValidation = std::nullopt,
+				std::optional<MaterialValidationLaunchSettings> materialValidation = std::nullopt,
                 Scripting::RuntimePlaySession::ECSSetup registerECS = {});
 
 		/**

@@ -6,14 +6,14 @@
 #include "Assets/ModelTextureResolutionReport.h"
 #include "Rendering/Assets/StaticMeshLODSettings.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 ModelLODInspectorView BuildModelLODInspectorView(
     const std::map<std::string, std::string>& serializedSettings)
 {
     ModelLODInspectorView view;
-    const NLS::Render::Assets::StaticMeshLODSettingsRegistry registry;
-    const auto settings = NLS::Editor::Assets::ModelImporterSettingsFromSerialized(serializedSettings);
+    const NLS::Render::StaticMeshLODSettingsRegistry registry;
+    const auto settings = NLS::Editor::ModelImporterSettingsFromSerialized(serializedSettings);
     const auto& presets = registry.GetPresets();
 
     for (size_t index = 0u; index < presets.size(); ++index)
@@ -35,7 +35,11 @@ ModelLODInspectorView BuildModelLODInspectorView(
         : static_cast<int>((std::min)(
             settings.minLOD,
             static_cast<uint32_t>((std::numeric_limits<int>::max)())));
+    view.maxLOD = static_cast<int>((std::min)(
+        settings.maxLOD,
+        static_cast<uint32_t>((std::numeric_limits<int>::max)())));
     view.autoComputeLODScreenSize = settings.autoComputeLODScreenSize;
+    view.generateHlodProxies = settings.generateHlodProxies;
     return view;
 }
 
@@ -48,37 +52,40 @@ void StoreModelLODInspectorSettings(
         ? "None"
         : choice->second;
     serializedSettings["IMPORT_MESH_LODS"] =
-        NLS::Editor::Assets::BoolToImporterSettingString(view.importMeshLODs);
+        NLS::Editor::BoolToImporterSettingString(view.importMeshLODs);
     serializedSettings["MIN_LOD"] = std::to_string((std::max)(0, view.minLOD));
+    serializedSettings["MAX_LOD"] = std::to_string((std::max)(0, view.maxLOD));
     serializedSettings["AUTO_COMPUTE_LOD_SCREEN_SIZE"] =
-        NLS::Editor::Assets::BoolToImporterSettingString(view.autoComputeLODScreenSize);
+        NLS::Editor::BoolToImporterSettingString(view.autoComputeLODScreenSize);
+    serializedSettings["GENERATE_HLOD_PROXIES"] =
+        NLS::Editor::BoolToImporterSettingString(view.generateHlodProxies);
 }
 
 ModelTextureInspectorView BuildModelTextureInspectorView(
-    const NLS::Core::Assets::AssetMeta& modelMeta,
+    const NLS::Core::AssetMeta& modelMeta,
     const std::string& targetPlatform,
     const std::optional<std::string>& reportText)
 {
     ModelTextureInspectorView view;
-    view.settings = NLS::Editor::Assets::LoadModelTextureResolutionSettings(modelMeta);
+    view.settings = NLS::Editor::LoadModelTextureResolutionSettings(modelMeta);
 
     if (!reportText.has_value())
         return view;
 
-    const auto report = NLS::Editor::Assets::ParseModelTextureResolutionReport(*reportText);
+    const auto report = NLS::Editor::ParseModelTextureResolutionReport(*reportText);
     if (!report.has_value())
     {
         view.reportMalformed = true;
         return view;
     }
 
-    const NLS::Editor::Assets::ModelTextureReportContext context {
+    const NLS::Editor::ModelTextureReportContext context {
         modelMeta.id.ToString(),
         targetPlatform,
         modelMeta.importerVersion,
-        NLS::Editor::Assets::ComputeModelTextureSettingsFingerprint(modelMeta)
+        NLS::Editor::ComputeModelTextureSettingsFingerprint(modelMeta)
     };
-    if (!NLS::Editor::Assets::IsModelTextureResolutionReportCurrent(*report, context))
+    if (!NLS::Editor::IsModelTextureResolutionReportCurrent(*report, context))
     {
         view.reportStale = true;
         view.reimportRequired = true;
@@ -90,14 +97,14 @@ ModelTextureInspectorView BuildModelTextureInspectorView(
     {
         ModelTextureInspectorRow row;
         row.sourceStableKey = entry.source.stableKey;
-        row.resolutionKind = NLS::Editor::Assets::ToString(entry.kind);
+        row.resolutionKind = NLS::Editor::ToString(entry.kind);
         row.targetAssetId = entry.targetAssetId.IsValid() ? entry.targetAssetId.ToString() : std::string {};
         row.targetSubAssetKey = entry.targetSubAssetKey;
         row.targetEditorPath = !entry.targetEditorPath.empty()
             ? entry.targetEditorPath.generic_string()
             : entry.resourcePath.generic_string();
         row.usesOrderDerivedStableKey =
-            entry.source.stableKeyStatus == NLS::Editor::Assets::ModelTextureStableKeyStatus::OrderDerived;
+            entry.source.stableKeyStatus == NLS::Editor::ModelTextureStableKeyStatus::OrderDerived;
 
         for (const auto& diagnostic : entry.diagnostics)
         {
@@ -124,28 +131,28 @@ ModelTextureInspectorView BuildModelTextureInspectorView(
 }
 
 void StoreModelTextureInspectorSettings(
-    NLS::Core::Assets::AssetMeta& modelMeta,
-    const NLS::Editor::Assets::ModelTextureResolutionSettings& settings)
+    NLS::Core::AssetMeta& modelMeta,
+    const NLS::Editor::ModelTextureResolutionSettings& settings)
 {
-    NLS::Editor::Assets::StoreModelTextureResolutionSettings(modelMeta, settings);
+    NLS::Editor::StoreModelTextureResolutionSettings(modelMeta, settings);
 }
 
 void StoreModelTextureInspectorRemap(
-    NLS::Core::Assets::AssetMeta& modelMeta,
+    NLS::Core::AssetMeta& modelMeta,
     const std::string& stableSourceKey,
-    const NLS::Core::Assets::AssetId& targetAssetId,
+    const NLS::Core::AssetId& targetAssetId,
     const std::string& targetSubAssetKey,
     const std::string& targetEditorPath)
 {
-    NLS::Editor::Assets::StoreModelTextureRemapSetting(
+    NLS::Editor::StoreModelTextureRemapSetting(
         modelMeta,
         {stableSourceKey, targetAssetId, targetSubAssetKey, targetEditorPath});
 }
 
 void ClearModelTextureInspectorRemap(
-    NLS::Core::Assets::AssetMeta& modelMeta,
+    NLS::Core::AssetMeta& modelMeta,
     const std::string& stableSourceKey)
 {
-    NLS::Editor::Assets::ClearModelTextureRemapSetting(modelMeta, stableSourceKey);
+    NLS::Editor::ClearModelTextureRemapSetting(modelMeta, stableSourceKey);
 }
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

@@ -2,13 +2,13 @@
 #include "Rendering/Resources/Mesh.h"
 #include "Rendering/RHI/Core/RHIDevice.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
-RHIMeshAdapter::RHIMeshAdapter(const Resources::Mesh& mesh)
+RHIMeshAdapter::RHIMeshAdapter(const Mesh& mesh)
 {
     m_vertexCount = mesh.GetVertexCount();
     m_indexCount = mesh.GetIndexCount();
-    m_vertexStride = sizeof(Geometry::Vertex);
+    m_vertexStride = sizeof(Vertex);
 
     // Get formal RHI buffers from mesh's VertexBuffer/IndexBuffer
     auto vertexView = mesh.GetVertexBufferView();

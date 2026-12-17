@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Assets/ArtifactManifest.h"
-#include "Assets/NativeArtifactContainer.h"
+#include "Assets/SerializedFile.h"
 
 #include <atomic>
 #include <cstddef>
@@ -40,7 +40,7 @@
 #endif
 #endif
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 inline constexpr uint32_t kSourceFileHashCacheSchemaVersion = 1u;
 
@@ -60,30 +60,13 @@ inline std::string BuildSourceFileHashCacheFileStamp(const std::filesystem::path
     std::string stamp = "size:" + std::to_string(size) + "|mtime:" + std::to_string(writeTimeTicks);
 
 #if defined(_WIN32)
-    const auto handle = CreateFileW(
-        path.wstring().c_str(),
-        FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-    if (handle != INVALID_HANDLE_VALUE)
+    // One attributes call replaces open + two handle queries per dependency
+    // file; creation/write times plus size still detect replacement or edits.
+    WIN32_FILE_ATTRIBUTE_DATA attributes {};
+    if (GetFileAttributesExW(path.wstring().c_str(), GetFileExInfoStandard, &attributes))
     {
-        FILE_BASIC_INFO basicInfo {};
-        if (GetFileInformationByHandleEx(handle, FileBasicInfo, &basicInfo, sizeof(basicInfo)))
-        {
-            stamp += "|ctime:" + std::to_string(basicInfo.ChangeTime.QuadPart);
-        }
-
-        FILE_ID_INFO fileIdInfo {};
-        if (GetFileInformationByHandleEx(handle, FileIdInfo, &fileIdInfo, sizeof(fileIdInfo)))
-        {
-            stamp += "|volume:" + std::to_string(fileIdInfo.VolumeSerialNumber) + "|fileid:";
-            for (const auto byte : fileIdInfo.FileId.Identifier)
-                stamp += std::to_string(static_cast<unsigned int>(byte)) + ".";
-        }
-        CloseHandle(handle);
+        stamp += "|ctime:" + std::to_string(static_cast<unsigned long long>(attributes.ftCreationTime.dwHighDateTime) << 32 |
+            attributes.ftCreationTime.dwLowDateTime);
     }
 #endif
 
@@ -191,7 +174,7 @@ inline std::string ReadSourceFileContentHashUncached(const std::filesystem::path
         return {};
 
     SourceFileHashCacheContentHashReadCountStorage().fetch_add(1u, std::memory_order_relaxed);
-    return NLS::Core::Assets::ComputeNativeArtifactPayloadHash(bytes);
+    return NLS::Core::ComputeSerializedFilePayloadHash(bytes);
 }
 
 inline std::string MakeSourceFileHashCacheStorageKey(
@@ -353,7 +336,7 @@ inline std::string CachedSourceFileContentHash(
 
 inline void RememberManifestSourceFileHashes(
     const std::filesystem::path& projectRoot,
-    const NLS::Core::Assets::ArtifactManifest& manifest)
+    const NLS::Core::ArtifactManifest& manifest)
 {
     if (projectRoot.empty())
         return;
@@ -365,7 +348,7 @@ inline void RememberManifestSourceFileHashes(
 
         for (const auto& dependency : manifest.dependencies)
         {
-            if (dependency.kind != NLS::Core::Assets::AssetDependencyKind::SourceFileHash ||
+            if (dependency.kind != NLS::Core::AssetDependencyKind::SourceFileHash ||
                 dependency.value.empty() ||
                 dependency.hashOrVersion.empty())
             {

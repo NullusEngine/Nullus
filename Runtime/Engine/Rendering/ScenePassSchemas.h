@@ -3,27 +3,27 @@
 #include "Rendering/FrameGraph/SceneRenderGraphBuilderDeferred.h"
 #include "Rendering/FrameGraph/SceneRenderGraphBuilderForward.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
-    using ForwardScenePassPipelineKind = NLS::Render::FrameGraph::ForwardScenePassPipelineKind;
-    using ForwardScenePassExecutionKind = NLS::Render::FrameGraph::ForwardScenePassExecutionKind;
-    using DeferredScenePassExecutionKind = NLS::Render::FrameGraph::DeferredScenePassExecutionKind;
+    using ForwardScenePassPipelineKind = NLS::Render::ForwardScenePassPipelineKind;
+    using ForwardScenePassExecutionKind = NLS::Render::ForwardScenePassExecutionKind;
+    using DeferredScenePassExecutionKind = NLS::Render::DeferredScenePassExecutionKind;
 
     inline ForwardScenePassExecutionKind GetForwardScenePassExecutionKind(
-        const NLS::Render::Context::RenderPassCommandKind kind)
+        const NLS::Render::RenderPassCommandKind kind)
     {
-        return NLS::Render::FrameGraph::GetForwardScenePassExecutionKind(kind);
+        return NLS::Render::GetForwardScenePassExecutionKind(kind);
     }
 
     inline ForwardScenePassPipelineKind GetForwardScenePassPipelineKind(
-        const NLS::Render::Context::RenderPassCommandKind kind)
+        const NLS::Render::RenderPassCommandKind kind)
     {
-        return NLS::Render::FrameGraph::GetForwardScenePassPipelineKind(kind);
+        return NLS::Render::GetForwardScenePassPipelineKind(kind);
     }
 
     inline DeferredScenePassExecutionKind GetDeferredScenePassExecutionKind(
-        const NLS::Render::Context::RenderPassCommandKind kind)
+        const NLS::Render::RenderPassCommandKind kind)
     {
-        return NLS::Render::FrameGraph::GetDeferredScenePassExecutionKind(kind);
+        return NLS::Render::GetDeferredScenePassExecutionKind(kind);
     }
 }

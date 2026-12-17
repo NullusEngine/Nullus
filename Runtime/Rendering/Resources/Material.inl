@@ -6,12 +6,13 @@
 
 #include "Rendering/Resources/Material.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	template<typename T>
 	inline void Material::Set(const std::string& p_key, const T& p_value)
 	{
-		if (HasShader())
+        std::lock_guard lock(m_runtimeMutex);
+        if (HasShader())
 		{
 			if (m_parameterBlock.Contains(p_key) || EnsureMaterialParameterExists(p_key))
 			{

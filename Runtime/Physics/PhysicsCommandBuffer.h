@@ -38,6 +38,17 @@ struct PhysicsShapeReference
     PhysicsShapeReference(PhysicsCommandTicket value) : command(value) {}
 };
 
+struct PhysicsJointReference
+{
+    JointHandle joint;
+    JointHandle2D joint2D;
+    PhysicsCommandTicket command;
+    PhysicsJointReference() = default;
+    PhysicsJointReference(JointHandle value) : joint(value) {}
+    PhysicsJointReference(JointHandle2D value) : joint2D(value) {}
+    PhysicsJointReference(PhysicsCommandTicket value) : command(value) {}
+};
+
 enum class CollisionGeometryType3D : uint8_t { Box, Sphere, Capsule, Cylinder, ConvexMesh, TriangleMesh, HeightField, CookedMesh };
 struct CollisionGeometry3D
 {
@@ -96,6 +107,13 @@ struct PhysicsCommandCommitReport
     size_t processed = 0, applied = 0, skipped = 0, failed = 0, pending = 0;
     bool busy = false;
 };
+struct PhysicsJointCommandResult
+{
+    PhysicsCommandStatus status=PhysicsCommandStatus::Invalid;
+    PhysicsCommandError error=PhysicsCommandError::None;
+    JointHandle joint;
+    JointHandle2D joint2D;
+};
 
 // One world per buffer. Producers only record owned value snapshots; Commit
 // executes on the world's owning thread, outside callbacks and retained reads.
@@ -130,6 +148,16 @@ public:
     PhysicsCommandTicket SetGravity(Maths::Vector3 gravity);
     PhysicsCommandTicket SetGravity(Maths::Vector2 gravity);
     PhysicsCommandTicket SetSolverSubsteps(uint32_t subdivisions);
+    PhysicsCommandTicket SetCollisionLayers(const CollisionLayerMatrix& matrix);
+    PhysicsCommandTicket SetCollisionIgnored(PhysicsBodyReference first,PhysicsBodyReference second,bool ignored);
+    PhysicsCommandTicket CreateJoint(PhysicsBodyReference first,PhysicsBodyReference second,const JointSettings3D& settings);
+    PhysicsCommandTicket CreateJoint(PhysicsBodyReference first,PhysicsBodyReference second,const JointSettings2D& settings);
+    PhysicsCommandTicket ReplaceJoint(PhysicsBodyReference first,PhysicsBodyReference second,PhysicsJointReference previous,const JointSettings3D& settings);
+    PhysicsCommandTicket ReplaceJoint(PhysicsBodyReference first,PhysicsBodyReference second,PhysicsJointReference previous,const JointSettings2D& settings);
+    PhysicsCommandTicket UpdateJoint(PhysicsJointReference joint,const JointSettings3D& settings);
+    PhysicsCommandTicket UpdateJoint(PhysicsJointReference joint,const JointSettings2D& settings);
+    PhysicsCommandTicket RemoveJoint(PhysicsJointReference joint);
+    PhysicsJointCommandResult GetJointResult(PhysicsCommandTicket ticket) const;
 
     PhysicsCommandCommitReport Commit();
     PhysicsCommandResult GetResult(PhysicsCommandTicket ticket) const;

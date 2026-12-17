@@ -1,5 +1,7 @@
 #include "PackageInspection.h"
 
+#include "Filesystem/FileSystemQuery.h"
+
 #include "BuildFileUtils.h"
 #include "BuildReport.h"
 
@@ -8,9 +10,17 @@
 #include "Engine/Assets/RuntimeManifestSerialization.h"
 
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <set>
 #include <sstream>
+
+#ifdef _WIN32
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #include <windows.h>
+#endif
 
 namespace NLS::Build
 {
@@ -27,8 +37,9 @@ void AddIssue(
 
 bool FileExists(const std::filesystem::path& path)
 {
-    std::error_code error;
-    return std::filesystem::is_regular_file(path, error);
+    // The raw answer is kept: this helper's contract is "can this be packaged", not "why not",
+    // and its callers treat false as absent. Collapsing unreadable into absent is correct here.
+    return NLS::Core::FilesystemQuery::IsRegularFile(path).value;
 }
 
 std::string ReadAllText(const std::filesystem::path& path)
@@ -51,7 +62,7 @@ bool InspectPackage(
     inspection.packageDirectory = packageDirectory;
 
     std::error_code directoryError;
-    if (!std::filesystem::is_directory(packageDirectory, directoryError))
+    if (!NLS::Core::FilesystemQuery::IsDirectory(packageDirectory).value)  // directoryError))
     {
         AddIssue(inspection, "package-missing", "The package directory does not exist.", packageDirectory.string());
         return false;
@@ -59,8 +70,8 @@ bool InspectPackage(
 
     // Player descriptor.
     std::string descriptorError;
-    const auto descriptor = NLS::Engine::Assets::PlayerDescriptor::Load(
-        packageDirectory / NLS::Engine::Assets::PlayerDescriptor::FileName(),
+    const auto descriptor = NLS::Engine::PlayerDescriptor::Load(
+        packageDirectory / NLS::Engine::PlayerDescriptor::FileName(),
         &descriptorError);
     if (!descriptor.has_value())
     {
@@ -96,7 +107,7 @@ bool InspectPackage(
     }
     inspection.hasRuntimeManifest = true;
     std::string manifestError;
-    const auto manifest = NLS::Engine::Assets::DeserializeRuntimeAssetManifest(
+    const auto manifest = NLS::Engine::DeserializeRuntimeAssetManifest(
         ReadAllText(manifestPath),
         &manifestError);
     if (!manifest.has_value())
@@ -134,7 +145,7 @@ bool InspectPackage(
             continue;
         }
         std::string openError;
-        auto archive = NLS::Core::Assets::NpakArchive::Open(packagePath, &openError);
+        auto archive = NLS::Core::NpakArchive::Open(packagePath, &openError);
         if (!archive.has_value())
         {
             AddIssue(
@@ -175,7 +186,7 @@ bool InspectPackage(
     // Every manifest artifact must resolve inside a package.
     for (const auto& entry : manifest->entries)
     {
-        const auto portable = NLS::Core::Assets::TryMakePortableContentArtifactPath(entry.artifactPath);
+        const auto portable = NLS::Core::TryMakePortableContentArtifactPath(entry.artifactPath);
         const auto key = portable.empty() ? entry.artifactPath : portable;
         if (packagedEntries.find(key) == packagedEntries.end())
         {
@@ -191,10 +202,11 @@ bool InspectPackage(
     const auto rawAssets = packageDirectory / "Data" / "User" / "Assets";
     for (const auto& file : EnumerateFiles(rawAssets, true))
     {
-        std::error_code sizeError;
-        const auto size = std::filesystem::file_size(file, sizeError);
-        if (!sizeError)
-            inspection.rawContentBytes += size;
+        // A zero-byte file contributes 0 legitimately, so Ok() decides whether to add at all.
+        const NLS::Core::QueryResult<uint64_t> sizeResult =
+            NLS::Core::FilesystemQuery::FileSize(file);
+        if (sizeResult.Ok())
+            inspection.rawContentBytes += sizeResult.value;
     }
     inspection.fileCount = EnumerateFiles(packageDirectory, true).size();
 
@@ -344,16 +356,30 @@ bool ValidateArchive(const std::filesystem::path& archivePath, PackageInspection
         return false;
     }
 
-    // Use PowerShell's Expand-Archive on Windows; the tool is only used by
-    // validation, never by the packaging pipeline itself.
-    std::ostringstream command;
 #if defined(_WIN32)
-    command << "powershell -NoProfile -NonInteractive -Command \"Expand-Archive -LiteralPath '"
-            << archivePath.string() << "' -DestinationPath '" << temporaryRoot.string() << "' -Force\"";
+    std::array<wchar_t, MAX_PATH> directory{};
+    const auto length = GetSystemDirectoryW(directory.data(), static_cast<UINT>(directory.size()));
+    DWORD result = 1;
+    if (length && length < directory.size())
+    {
+        const auto tar = std::filesystem::path(directory.data()) / L"tar.exe";
+        std::wstring command = L"tar.exe -xf \"" + archivePath.wstring() + L"\" -C \"" + temporaryRoot.wstring() + L"\"";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        if (CreateProcessW(tar.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process))
+        {
+            if (WaitForSingleObject(process.hProcess, INFINITE) == WAIT_OBJECT_0)
+                GetExitCodeProcess(process.hProcess, &result);
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+        }
+    }
 #else
+    std::ostringstream command;
     command << "unzip -o -q '" << archivePath.string() << "' -d '" << temporaryRoot.string() << "'";
-#endif
     const auto result = std::system(command.str().c_str());
+#endif
     if (result != 0)
     {
         AddIssue(inspection, "package-archive-extract", "The archive could not be extracted.", archivePath.string());

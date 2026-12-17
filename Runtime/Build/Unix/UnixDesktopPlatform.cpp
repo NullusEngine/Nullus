@@ -1,5 +1,7 @@
 #include "Unix/UnixDesktopPlatform.h"
 
+#include "Filesystem/FileSystemQuery.h"
+
 #include "ArchiveWriter.h"
 #include "BuildFileUtils.h"
 #include "BuildPipeline.h"
@@ -113,7 +115,7 @@ std::vector<std::filesystem::path> TemplateRoots(
         configurations.push_back("Debug");
 
     std::vector<std::filesystem::path> appRoots;
-    const auto resourceRoots = NLS::Platform::Process::ResolveInstallResourceRoots();
+    const auto resourceRoots = NLS::Platform::ResolveInstallResourceRoots();
     appRoots.push_back(resourceRoots.installRoot / "App");
     appRoots.push_back(std::filesystem::current_path() / "App");
     if (!context.editorExecutablePath.empty())
@@ -146,13 +148,13 @@ std::optional<std::filesystem::path> FindExecutable(
     if (family == PlatformFamily::MacOS)
     {
         const auto bundle = root / "Game.app" / "Contents" / "MacOS" / "Game";
-        if (std::filesystem::is_regular_file(bundle, error))
+        if (NLS::Core::FilesystemQuery::IsRegularFile(bundle).value)
             return bundle;
     }
     for (const auto& name : {"Game", "Game.x86_64"})
     {
         const auto candidate = root / name;
-        if (std::filesystem::is_regular_file(candidate, error))
+        if (NLS::Core::FilesystemQuery::IsRegularFile(candidate).value)
             return candidate;
     }
     return std::nullopt;
@@ -483,8 +485,9 @@ bool UnixDesktopPlatform::CheckToolchain(
     const auto candidate = TemplateRoots(context, m_family);
     for (const auto& root : candidate)
     {
-        std::error_code rootError;
-        if (std::filesystem::is_directory(root, rootError) &&
+        // The directory check stays first so the `&&` short-circuits in the same order as before
+        // and the executable lookup is not performed for a path that is not a directory.
+        if (NLS::Core::FilesystemQuery::IsDirectory(root).value &&
             FindExecutable(root, m_family).has_value())
         {
             return true;
@@ -505,8 +508,7 @@ std::optional<PlayerTemplateInfo> UnixDesktopPlatform::ResolvePlayerTemplate(
 {
     for (const auto& candidate : TemplateRoots(context, m_family))
     {
-        std::error_code rootError;
-        if (!std::filesystem::is_directory(candidate, rootError))
+        if (!NLS::Core::FilesystemQuery::IsDirectory(candidate).value)
             continue;
         const auto executable = FindExecutable(candidate, m_family);
         if (!executable.has_value())
@@ -531,7 +533,7 @@ std::optional<PlayerTemplateInfo> UnixDesktopPlatform::ResolvePlayerTemplate(
                 candidate.string());
         }
 
-        if (const auto descriptor = NLS::Engine::Assets::PlayerDescriptor::Load(
+        if (const auto descriptor = NLS::Engine::PlayerDescriptor::Load(
                 candidate / "Player.info", nullptr);
             descriptor.has_value())
         {
@@ -616,14 +618,7 @@ bool UnixDesktopPlatform::IsRuntimeTemplateFile(const std::filesystem::path& rel
     }
     if (text.rfind(".nullus-runtime-", 0u) == 0u)
         return false;
-    if (text.rfind("Assets/Editor/", 0u) == 0u ||
-        text.rfind("Assets/Templates/", 0u) == 0u ||
-        text.rfind("Library/", 0u) == 0u ||
-        text.rfind("Logs/", 0u) == 0u ||
-        text.rfind("Tracy/", 0u) == 0u ||
-        text.rfind("Tests/", 0u) == 0u ||
-        text.rfind("build/", 0u) == 0u ||
-        text.rfind("obj/", 0u) == 0u)
+    if (text.starts_with("Assets/Engine/Library/") || text.rfind("Assets/Editor/", 0u) == 0u || text.rfind("Assets/Templates/", 0u) == 0u || text.rfind("Library/", 0u) == 0u || text.rfind("Logs/", 0u) == 0u || text.rfind("Tracy/", 0u) == 0u || text.rfind("Tests/", 0u) == 0u || text.rfind("build/", 0u) == 0u || text.rfind("obj/", 0u) == 0u)
     {
         return false;
     }
@@ -809,8 +804,9 @@ bool UnixDesktopPlatform::PackageOutput(
     const auto executable = ExecutableName(context.profile);
     const auto markExecutable = [](const std::filesystem::path& path)
     {
+        // `error` is kept below: the permissions call takes it.
         std::error_code error;
-        if (!std::filesystem::is_regular_file(path, error))
+        if (!NLS::Core::FilesystemQuery::IsRegularFile(path).value)
             return;
         std::filesystem::permissions(
             path,
@@ -866,14 +862,16 @@ bool UnixDesktopPlatform::ValidateOutput(
 
     const auto executable = packageDirectory / ExecutableName(context.profile);
     auto stagedExecutable = executable;
-    if (!std::filesystem::is_regular_file(stagedExecutable))
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(stagedExecutable).value)
     {
         const auto bundled = packageDirectory / "Game.app" / "Contents" / "MacOS" /
             ExecutableName(context.profile);
-        if (std::filesystem::is_regular_file(bundled))
+        // A positive query: its answer selects a substitute path rather than gating a failure,
+        // so the fallback chain must not be merged with the check below.
+        if (NLS::Core::FilesystemQuery::IsRegularFile(bundled).value)
             stagedExecutable = bundled;
     }
-    if (!std::filesystem::is_regular_file(stagedExecutable))
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(stagedExecutable).value)
     {
         if (error != nullptr)
             *error = "packaged executable missing for launch validation: " + executable.string();

@@ -12,12 +12,12 @@
 #include "Rendering/RHI/Core/RHISubresourceRangeUtils.h"
 #include "Rendering/RHI/BindingPointMap.h"
 
-namespace NLS::Render::FrameGraph
+namespace NLS::Render
 {
     namespace
     {
         constexpr std::string_view kDeferredAggregateHelperPassName = "EditorHelperPass";
-        using PassKind=NLS::Render::Context::RenderPassCommandKind;
+        using PassKind=NLS::Render::RenderPassCommandKind;
         ThreadedRenderScenePassMetadata ForwardOpaqueMetadata(PassKind kind,uint64_t count)
         {
             ThreadedRenderScenePassMetadata metadata;metadata.commandKind=kind;
@@ -28,7 +28,7 @@ namespace NLS::Render::FrameGraph
             metadata.visibleDrawCountContribution=count;return metadata;
         }
 
-        bool IsDeferredScenePassKind(const NLS::Render::Context::RenderPassCommandKind kind)
+        bool IsDeferredScenePassKind(const NLS::Render::RenderPassCommandKind kind)
         {
             return GetDeferredScenePassExecutionKind(kind) != DeferredScenePassExecutionKind::Unknown;
         }
@@ -80,8 +80,8 @@ namespace NLS::Render::FrameGraph
         };
 
         bool TextureWrapperMatchesHandle(
-            const NLS::Render::Resources::Texture2D* texture,
-            const std::shared_ptr<NLS::Render::RHI::RHITexture>& expectedHandle)
+            const NLS::Render::Texture2D* texture,
+            const std::shared_ptr<NLS::Render::RHITexture>& expectedHandle)
         {
             return texture != nullptr &&
                 expectedHandle != nullptr &&
@@ -89,18 +89,18 @@ namespace NLS::Render::FrameGraph
         }
 
         bool TextureDescHasRequiredUsage(
-            const NLS::Render::RHI::RHITextureDesc& desc,
-            const NLS::Render::RHI::TextureUsageFlags requiredUsage)
+            const NLS::Render::RHITextureDesc& desc,
+            const NLS::Render::TextureUsageFlags requiredUsage)
         {
             return (static_cast<uint32_t>(desc.usage) & static_cast<uint32_t>(requiredUsage)) ==
                 static_cast<uint32_t>(requiredUsage);
         }
 
         bool TextureWrapperMatchesHandleFormatAndUsage(
-            const NLS::Render::Resources::Texture2D* texture,
-            const std::shared_ptr<NLS::Render::RHI::RHITexture>& expectedHandle,
-            const NLS::Render::RHI::TextureFormat expectedFormat,
-            const NLS::Render::RHI::TextureUsageFlags requiredUsage)
+            const NLS::Render::Texture2D* texture,
+            const std::shared_ptr<NLS::Render::RHITexture>& expectedHandle,
+            const NLS::Render::TextureFormat expectedFormat,
+            const NLS::Render::TextureUsageFlags requiredUsage)
         {
             if (!TextureWrapperMatchesHandle(texture, expectedHandle))
                 return false;
@@ -111,8 +111,8 @@ namespace NLS::Render::FrameGraph
         }
 
         bool TextureDescMatchesFrameDescriptor(
-            const NLS::Render::RHI::RHITextureDesc& desc,
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor)
+            const NLS::Render::RHITextureDesc& desc,
+            const NLS::Render::FrameDescriptor& frameDescriptor)
         {
             return desc.extent.width == frameDescriptor.renderWidth &&
                 desc.extent.height == frameDescriptor.renderHeight &&
@@ -120,11 +120,11 @@ namespace NLS::Render::FrameGraph
         }
 
         bool TextureWrapperMatchesHandleAndFrameDesc(
-            const NLS::Render::Resources::Texture2D* texture,
-            const std::shared_ptr<NLS::Render::RHI::RHITexture>& expectedHandle,
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
-            const NLS::Render::RHI::TextureFormat expectedFormat,
-            const NLS::Render::RHI::TextureUsageFlags requiredUsage)
+            const NLS::Render::Texture2D* texture,
+            const std::shared_ptr<NLS::Render::RHITexture>& expectedHandle,
+            const NLS::Render::FrameDescriptor& frameDescriptor,
+            const NLS::Render::TextureFormat expectedFormat,
+            const NLS::Render::TextureUsageFlags requiredUsage)
         {
             if (!TextureWrapperMatchesHandleFormatAndUsage(
                     texture,
@@ -151,7 +151,7 @@ namespace NLS::Render::FrameGraph
             if (colorHandles.size() < kDeferredGBufferColorAttachmentCount)
                 return false;
 
-            const std::array<const NLS::Render::Resources::Texture2D*, kDeferredGBufferColorAttachmentCount> colorWrappers = {
+            const std::array<const NLS::Render::Texture2D*, kDeferredGBufferColorAttachmentCount> colorWrappers = {
                 request.gbufferAlbedoTexture,
                 request.gbufferNormalTexture,
                 request.gbufferMaterialTexture
@@ -179,7 +179,7 @@ namespace NLS::Render::FrameGraph
 
         bool HasDeferredPreparedSceneResourceRequestMatchingFrameDesc(
             const DeferredPreparedSceneResourceRequest& request,
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor)
+            const NLS::Render::FrameDescriptor& frameDescriptor)
         {
             if (request.gBuffer == nullptr)
                 return false;
@@ -188,7 +188,7 @@ namespace NLS::Render::FrameGraph
             if (colorHandles.size() < kDeferredGBufferColorAttachmentCount)
                 return false;
 
-            const std::array<const NLS::Render::Resources::Texture2D*, kDeferredGBufferColorAttachmentCount> colorWrappers = {
+            const std::array<const NLS::Render::Texture2D*, kDeferredGBufferColorAttachmentCount> colorWrappers = {
                 request.gbufferAlbedoTexture,
                 request.gbufferNormalTexture,
                 request.gbufferMaterialTexture
@@ -217,10 +217,10 @@ namespace NLS::Render::FrameGraph
         }
 
         bool DeferredPreparedSceneResourceTextureMatchesFrameDesc(
-            const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
-            const NLS::Render::RHI::TextureFormat expectedFormat,
-            const NLS::Render::RHI::TextureUsageFlags requiredUsage)
+            const std::shared_ptr<NLS::Render::RHITexture>& texture,
+            const NLS::Render::FrameDescriptor& frameDescriptor,
+            const NLS::Render::TextureFormat expectedFormat,
+            const NLS::Render::TextureUsageFlags requiredUsage)
         {
             if (texture == nullptr)
                 return false;
@@ -232,25 +232,25 @@ namespace NLS::Render::FrameGraph
         }
 
         bool DeferredPreparedSceneResourceViewMatchesSlot(
-            const std::shared_ptr<NLS::Render::RHI::RHITextureView>& view,
-            const NLS::Render::RHI::TextureFormat expectedFormat)
+            const std::shared_ptr<NLS::Render::RHITextureView>& view,
+            const NLS::Render::TextureFormat expectedFormat)
         {
             if (view == nullptr || view->GetTexture() == nullptr)
                 return false;
 
             const auto& desc = view->GetDesc();
             if (desc.format != expectedFormat ||
-                (desc.viewType != NLS::Render::RHI::TextureViewType::Auto &&
-                    desc.viewType != NLS::Render::RHI::TextureViewType::Texture2D))
+                (desc.viewType != NLS::Render::TextureViewType::Auto &&
+                    desc.viewType != NLS::Render::TextureViewType::Texture2D))
             {
                 return false;
             }
 
-            const auto normalizedRange = NLS::Render::RHI::NormalizeTextureSubresourceRange(
+            const auto normalizedRange = NLS::Render::NormalizeTextureSubresourceRange(
                 view->GetTexture()->GetDesc(),
                 desc.subresourceRange);
             return normalizedRange.has_value() &&
-                NLS::Render::RHI::IsFullTextureSubresourceRange(
+                NLS::Render::IsFullTextureSubresourceRange(
                     view->GetTexture()->GetDesc(),
                     *normalizedRange);
         }
@@ -286,7 +286,7 @@ namespace NLS::Render::FrameGraph
 
         bool HasCompleteDeferredPreparedSceneResources(
             const DeferredPreparedSceneResources& resources,
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor)
+            const NLS::Render::FrameDescriptor& frameDescriptor)
         {
             if (!HasCompleteDeferredPreparedSceneResources(resources))
                 return false;
@@ -312,17 +312,17 @@ namespace NLS::Render::FrameGraph
         }
 
         void AddFullTextureResourceAccess(
-            NLS::Render::Context::RenderPassCommandInput& passInput,
-            const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
-            const NLS::Render::Context::ResourceAccessMode mode,
-            const NLS::Render::RHI::ResourceState state,
-            const NLS::Render::RHI::PipelineStageMask stages,
-            const NLS::Render::RHI::AccessMask access)
+            NLS::Render::RenderPassCommandInput& passInput,
+            const std::shared_ptr<NLS::Render::RHITexture>& texture,
+            const NLS::Render::ResourceAccessMode mode,
+            const NLS::Render::ResourceState state,
+            const NLS::Render::PipelineStageMask stages,
+            const NLS::Render::AccessMask access)
         {
             if (texture == nullptr)
                 return;
 
-            NLS::Render::RHI::RHISubresourceRange fullRange;
+            NLS::Render::RHISubresourceRange fullRange;
             fullRange.baseMipLevel = 0u;
             fullRange.mipLevelCount = texture->GetDesc().mipLevels;
             fullRange.baseArrayLayer = 0u;
@@ -338,9 +338,9 @@ namespace NLS::Render::FrameGraph
         }
 
         bool HasTextureWriteResourceAccess(
-            const NLS::Render::Context::RenderPassCommandInput& passInput,
-            const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
-            const NLS::Render::RHI::RHISubresourceRange& subresourceRange)
+            const NLS::Render::RenderPassCommandInput& passInput,
+            const std::shared_ptr<NLS::Render::RHITexture>& texture,
+            const NLS::Render::RHISubresourceRange& subresourceRange)
         {
             if (texture == nullptr)
                 return true;
@@ -348,31 +348,31 @@ namespace NLS::Render::FrameGraph
             return std::any_of(
                 passInput.textureResourceAccesses.begin(),
                 passInput.textureResourceAccesses.end(),
-                [&texture, &subresourceRange](const NLS::Render::Context::TextureResourceAccess& access)
+                [&texture, &subresourceRange](const NLS::Render::TextureResourceAccess& access)
                 {
                     if (access.texture != texture ||
-                        access.mode != NLS::Render::Context::ResourceAccessMode::Write)
+                        access.mode != NLS::Render::ResourceAccessMode::Write)
                     {
                         return false;
                     }
 
-                    const auto accessRange = NLS::Render::RHI::NormalizeTextureSubresourceRange(
+                    const auto accessRange = NLS::Render::NormalizeTextureSubresourceRange(
                         texture->GetDesc(),
                         access.subresourceRange);
-                    const auto requestedRange = NLS::Render::RHI::NormalizeTextureSubresourceRange(
+                    const auto requestedRange = NLS::Render::NormalizeTextureSubresourceRange(
                         texture->GetDesc(),
                         subresourceRange);
                     return accessRange.has_value() &&
                         requestedRange.has_value() &&
-                        NLS::Render::RHI::DoesSubresourceRangeCover(*accessRange, *requestedRange);
+                        NLS::Render::DoesSubresourceRangeCover(*accessRange, *requestedRange);
                 });
         }
 
         bool HasTextureResourceAccess(
-            const NLS::Render::Context::RenderPassCommandInput& passInput,
-            const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
-            const NLS::Render::RHI::RHISubresourceRange& subresourceRange,
-            const NLS::Render::Context::ResourceAccessMode mode)
+            const NLS::Render::RenderPassCommandInput& passInput,
+            const std::shared_ptr<NLS::Render::RHITexture>& texture,
+            const NLS::Render::RHISubresourceRange& subresourceRange,
+            const NLS::Render::ResourceAccessMode mode)
         {
             if (texture == nullptr)
                 return true;
@@ -380,31 +380,31 @@ namespace NLS::Render::FrameGraph
             return std::any_of(
                 passInput.textureResourceAccesses.begin(),
                 passInput.textureResourceAccesses.end(),
-                [&texture, &subresourceRange, mode](const NLS::Render::Context::TextureResourceAccess& access)
+                [&texture, &subresourceRange, mode](const NLS::Render::TextureResourceAccess& access)
                 {
                     if (access.texture != texture || access.mode != mode)
                         return false;
 
-                    const auto accessRange = NLS::Render::RHI::NormalizeTextureSubresourceRange(
+                    const auto accessRange = NLS::Render::NormalizeTextureSubresourceRange(
                         texture->GetDesc(),
                         access.subresourceRange);
-                    const auto requestedRange = NLS::Render::RHI::NormalizeTextureSubresourceRange(
+                    const auto requestedRange = NLS::Render::NormalizeTextureSubresourceRange(
                         texture->GetDesc(),
                         subresourceRange);
                     return accessRange.has_value() &&
                         requestedRange.has_value() &&
-                        NLS::Render::RHI::DoesSubresourceRangeCover(*accessRange, *requestedRange);
+                        NLS::Render::DoesSubresourceRangeCover(*accessRange, *requestedRange);
                 });
         }
 
         void AddTextureResourceAccess(
-            NLS::Render::Context::RenderPassCommandInput& passInput,
-            const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
-            const NLS::Render::RHI::RHISubresourceRange& subresourceRange,
-            const NLS::Render::Context::ResourceAccessMode mode,
-            const NLS::Render::RHI::ResourceState state,
-            const NLS::Render::RHI::PipelineStageMask stages,
-            const NLS::Render::RHI::AccessMask access)
+            NLS::Render::RenderPassCommandInput& passInput,
+            const std::shared_ptr<NLS::Render::RHITexture>& texture,
+            const NLS::Render::RHISubresourceRange& subresourceRange,
+            const NLS::Render::ResourceAccessMode mode,
+            const NLS::Render::ResourceState state,
+            const NLS::Render::PipelineStageMask stages,
+            const NLS::Render::AccessMask access)
         {
             if (texture == nullptr)
                 return;
@@ -420,8 +420,8 @@ namespace NLS::Render::FrameGraph
         }
 
         void RemoveTextureResourceAccesses(
-            NLS::Render::Context::RenderPassCommandInput& passInput,
-            const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture)
+            NLS::Render::RenderPassCommandInput& passInput,
+            const std::shared_ptr<NLS::Render::RHITexture>& texture)
         {
             if (texture == nullptr)
                 return;
@@ -430,7 +430,7 @@ namespace NLS::Render::FrameGraph
                 std::remove_if(
                     passInput.textureResourceAccesses.begin(),
                     passInput.textureResourceAccesses.end(),
-                    [&texture](const NLS::Render::Context::TextureResourceAccess& access)
+                    [&texture](const NLS::Render::TextureResourceAccess& access)
                     {
                         return access.texture == texture;
                     }),
@@ -438,12 +438,12 @@ namespace NLS::Render::FrameGraph
         }
 
         void AddDecalColorAttachmentResourceAccesses(
-            NLS::Render::Context::RenderPassCommandInput& passInput);
+            NLS::Render::RenderPassCommandInput& passInput);
 
         void AddColorAttachmentWriteResourceAccesses(
-            NLS::Render::Context::RenderPassCommandInput& passInput)
+            NLS::Render::RenderPassCommandInput& passInput)
         {
-            if (passInput.kind == NLS::Render::Context::RenderPassCommandKind::Decal)
+            if (passInput.kind == NLS::Render::RenderPassCommandKind::Decal)
             {
                 AddDecalColorAttachmentResourceAccesses(passInput);
                 return;
@@ -454,7 +454,7 @@ namespace NLS::Render::FrameGraph
                 const auto& texture = colorView != nullptr ? colorView->GetTexture() : nullptr;
                 const auto subresourceRange = colorView != nullptr
                     ? colorView->GetDesc().subresourceRange
-                    : NLS::Render::RHI::RHISubresourceRange{};
+                    : NLS::Render::RHISubresourceRange{};
                 if (HasTextureWriteResourceAccess(passInput, texture, subresourceRange))
                     continue;
 
@@ -462,16 +462,16 @@ namespace NLS::Render::FrameGraph
                     passInput,
                     texture,
                     subresourceRange,
-                    NLS::Render::Context::ResourceAccessMode::Write,
-                    NLS::Render::RHI::ResourceState::RenderTarget,
-                    NLS::Render::RHI::PipelineStageMask::RenderTarget,
-                    NLS::Render::RHI::AccessMask::ColorAttachmentRead |
-                        NLS::Render::RHI::AccessMask::ColorAttachmentWrite);
+                    NLS::Render::ResourceAccessMode::Write,
+                    NLS::Render::ResourceState::RenderTarget,
+                    NLS::Render::PipelineStageMask::RenderTarget,
+                    NLS::Render::AccessMask::ColorAttachmentRead |
+                        NLS::Render::AccessMask::ColorAttachmentWrite);
             }
         }
 
         void AddDecalColorAttachmentResourceAccesses(
-            NLS::Render::Context::RenderPassCommandInput& passInput)
+            NLS::Render::RenderPassCommandInput& passInput)
         {
             // The pass binds the full GBuffer MRT set; current color decals write albedo
             // only through their PSO color-write masks.
@@ -481,7 +481,7 @@ namespace NLS::Render::FrameGraph
                 const auto& texture = colorView != nullptr ? colorView->GetTexture() : nullptr;
                 const auto subresourceRange = colorView != nullptr
                     ? colorView->GetDesc().subresourceRange
-                    : NLS::Render::RHI::RHISubresourceRange{};
+                    : NLS::Render::RHISubresourceRange{};
                 if (HasTextureWriteResourceAccess(passInput, texture, subresourceRange))
                     continue;
 
@@ -489,22 +489,22 @@ namespace NLS::Render::FrameGraph
                     passInput,
                     texture,
                     subresourceRange,
-                    NLS::Render::Context::ResourceAccessMode::Write,
-                    NLS::Render::RHI::ResourceState::RenderTarget,
-                    NLS::Render::RHI::PipelineStageMask::RenderTarget,
-                    NLS::Render::RHI::AccessMask::ColorAttachmentRead |
-                        NLS::Render::RHI::AccessMask::ColorAttachmentWrite);
+                    NLS::Render::ResourceAccessMode::Write,
+                    NLS::Render::ResourceState::RenderTarget,
+                    NLS::Render::PipelineStageMask::RenderTarget,
+                    NLS::Render::AccessMask::ColorAttachmentRead |
+                        NLS::Render::AccessMask::ColorAttachmentWrite);
             }
         }
 
         void AttachDeferredGBufferDepthForPostLightingPasses(
-            NLS::Render::Context::RenderPassCommandInput& passInput,
+            NLS::Render::RenderPassCommandInput& passInput,
             const DeferredPreparedSceneResources& resources)
         {
             const bool needsDeferredDepth =
-                passInput.kind == NLS::Render::Context::RenderPassCommandKind::Transparent ||
+                passInput.kind == NLS::Render::RenderPassCommandKind::Transparent ||
                 passInput.kind == PassKind::ForwardOpaqueColor ||
-                passInput.kind == NLS::Render::Context::RenderPassCommandKind::Helper;
+                passInput.kind == NLS::Render::RenderPassCommandKind::Helper;
             if (!needsDeferredDepth ||
                 !passInput.usesDepthStencilAttachment ||
                 resources.gbufferDepthView == nullptr)
@@ -526,15 +526,15 @@ namespace NLS::Render::FrameGraph
             RemoveTextureResourceAccesses(passInput, gbufferDepthTexture);
 
             const auto accessMode = passInput.writesDepthStencilAttachment
-                ? NLS::Render::Context::ResourceAccessMode::Write
-                : NLS::Render::Context::ResourceAccessMode::Read;
+                ? NLS::Render::ResourceAccessMode::Write
+                : NLS::Render::ResourceAccessMode::Read;
             const auto resourceState = passInput.writesDepthStencilAttachment
-                ? NLS::Render::RHI::ResourceState::DepthWrite
-                : NLS::Render::RHI::ResourceState::DepthRead;
+                ? NLS::Render::ResourceState::DepthWrite
+                : NLS::Render::ResourceState::DepthRead;
             const auto accessMask = passInput.writesDepthStencilAttachment
-                ? (NLS::Render::RHI::AccessMask::DepthStencilRead |
-                    NLS::Render::RHI::AccessMask::DepthStencilWrite)
-                : NLS::Render::RHI::AccessMask::DepthStencilRead;
+                ? (NLS::Render::AccessMask::DepthStencilRead |
+                    NLS::Render::AccessMask::DepthStencilWrite)
+                : NLS::Render::AccessMask::DepthStencilRead;
 
             passInput.depthStencilAttachmentView = resources.gbufferDepthView;
             AddFullTextureResourceAccess(
@@ -542,36 +542,36 @@ namespace NLS::Render::FrameGraph
                 gbufferDepthTexture,
                 accessMode,
                 resourceState,
-                NLS::Render::RHI::PipelineStageMask::DepthStencil,
+                NLS::Render::PipelineStageMask::DepthStencil,
                 accessMask);
         }
 
-        NLS::Render::FrameGraph::FrameGraphTexture::Desc MakeGBufferColorDesc(
+        NLS::Render::FrameGraphTexture::Desc MakeGBufferColorDesc(
             uint16_t width,
             uint16_t height,
             size_t attachmentIndex,
             std::string debugName)
         {
-            NLS::Render::FrameGraph::FrameGraphTexture::Desc desc;
+            NLS::Render::FrameGraphTexture::Desc desc;
             desc.extent.width = width;
             desc.extent.height = height;
             desc.extent.depth = 1u;
-            const auto& slot = NLS::Render::FrameGraph::kDeferredGBufferColorSlots[attachmentIndex];
+            const auto& slot = NLS::Render::kDeferredGBufferColorSlots[attachmentIndex];
             desc.format = slot.format;
             desc.usage = slot.usage;
             desc.debugName = std::move(debugName);
             return desc;
         }
 
-        NLS::Render::FrameGraph::FrameGraphTexture::Desc MakeGBufferDepthDesc(uint16_t width, uint16_t height)
+        NLS::Render::FrameGraphTexture::Desc MakeGBufferDepthDesc(uint16_t width, uint16_t height)
         {
-            NLS::Render::FrameGraph::FrameGraphTexture::Desc desc;
+            NLS::Render::FrameGraphTexture::Desc desc;
             desc.extent.width = width;
             desc.extent.height = height;
             desc.extent.depth = 1u;
-            desc.format = NLS::Render::FrameGraph::kDeferredGBufferDepthSlot.format;
-            desc.usage = NLS::Render::FrameGraph::kDeferredGBufferDepthSlot.usage;
-            desc.debugName = NLS::Render::FrameGraph::kDeferredGBufferDepthSlot.debugName;
+            desc.format = NLS::Render::kDeferredGBufferDepthSlot.format;
+            desc.usage = NLS::Render::kDeferredGBufferDepthSlot.usage;
+            desc.debugName = NLS::Render::kDeferredGBufferDepthSlot.debugName;
             return desc;
         }
 
@@ -750,7 +750,7 @@ namespace NLS::Render::FrameGraph
             const auto height = request.frameDescriptor->renderHeight;
             const auto& colorHandles = request.preparedResources.gBuffer->GetExplicitColorTextureHandles();
 
-            const std::array<const NLS::Render::Resources::Texture2D*, kDeferredGBufferColorAttachmentCount> colorWrappers = {
+            const std::array<const NLS::Render::Texture2D*, kDeferredGBufferColorAttachmentCount> colorWrappers = {
                 request.preparedResources.gbufferAlbedoTexture,
                 request.preparedResources.gbufferNormalTexture,
                 request.preparedResources.gbufferMaterialTexture
@@ -766,10 +766,10 @@ namespace NLS::Render::FrameGraph
                     continue;
 
                 const auto& slot = kDeferredGBufferColorSlots[i];
-                *importedColorResources[i] = request.frameGraph->import<NLS::Render::FrameGraph::FrameGraphTexture>(
+                *importedColorResources[i] = request.frameGraph->import<NLS::Render::FrameGraphTexture>(
                     slot.graphResourceName,
                     MakeGBufferColorDesc(width, height, i, slot.debugName),
-                    NLS::Render::FrameGraph::FrameGraphTexture::WrapExternal(
+                    NLS::Render::FrameGraphTexture::WrapExternal(
                         colorHandles[i],
                         request.preparedResources.gBuffer->GetOrCreateExplicitColorView(
                             static_cast<uint32_t>(i),
@@ -779,10 +779,10 @@ namespace NLS::Render::FrameGraph
             const auto depthHandle = request.preparedResources.gBuffer->GetExplicitDepthTextureHandle();
             if (request.preparedResources.gbufferDepthTexture != nullptr && depthHandle != nullptr)
             {
-                resources.gbufferDepth = request.frameGraph->import<NLS::Render::FrameGraph::FrameGraphTexture>(
+                resources.gbufferDepth = request.frameGraph->import<NLS::Render::FrameGraphTexture>(
                     kDeferredGBufferDepthSlot.graphResourceName,
                     MakeGBufferDepthDesc(width, height),
-                    NLS::Render::FrameGraph::FrameGraphTexture::WrapExternal(
+                    NLS::Render::FrameGraphTexture::WrapExternal(
                         depthHandle,
                         request.preparedResources.gBuffer->GetOrCreateExplicitDepthView(
                             kDeferredGBufferDepthSlot.graphViewName)));
@@ -799,14 +799,14 @@ namespace NLS::Render::FrameGraph
                 resources.gbufferDepth >= 0;
         }
 
-        const NLS::Render::Context::RenderPassCommandInput* FindPackagePassInputByKind(
-            const NLS::Render::Context::RenderScenePackage& package,
-            const NLS::Render::Context::RenderPassCommandKind kind)
+        const NLS::Render::RenderPassCommandInput* FindPackagePassInputByKind(
+            const NLS::Render::RenderScenePackage& package,
+            const NLS::Render::RenderPassCommandKind kind)
         {
             const auto passInput = std::find_if(
                 package.passCommandInputs.begin(),
                 package.passCommandInputs.end(),
-                [kind](const NLS::Render::Context::RenderPassCommandInput& input)
+                [kind](const NLS::Render::RenderPassCommandInput& input)
                 {
                     return input.kind == kind;
                 });
@@ -814,13 +814,13 @@ namespace NLS::Render::FrameGraph
         }
 
         bool HasTypedRecordedDrawCommands(
-            const NLS::Render::Context::RenderPassCommandInput* passInput)
+            const NLS::Render::RenderPassCommandInput* passInput)
         {
             return passInput != nullptr && !passInput->recordedDrawCommands.empty();
         }
 
-        const NLS::Render::Context::RenderPassCommandInput* FindDeferredPreparedScenePassInput(
-            const NLS::Render::Context::RenderScenePackage& package,
+        const NLS::Render::RenderPassCommandInput* FindDeferredPreparedScenePassInput(
+            const NLS::Render::RenderScenePackage& package,
             const DeferredScenePassExecutionKind executionKind)
         {
             switch (executionKind)
@@ -829,20 +829,20 @@ namespace NLS::Render::FrameGraph
             {
                 const auto* gbufferInput = FindPackagePassInputByKind(
                     package,
-                    NLS::Render::Context::RenderPassCommandKind::GBuffer);
+                    NLS::Render::RenderPassCommandKind::GBuffer);
                 const auto* opaqueInput = FindPackagePassInputByKind(
                     package,
-                    NLS::Render::Context::RenderPassCommandKind::Opaque);
+                    NLS::Render::RenderPassCommandKind::Opaque);
                 if (HasTypedRecordedDrawCommands(gbufferInput) || opaqueInput == nullptr)
                     return gbufferInput;
                 return opaqueInput;
             }
             case DeferredScenePassExecutionKind::Decal:
-                return FindPackagePassInputByKind(package, NLS::Render::Context::RenderPassCommandKind::Decal);
+                return FindPackagePassInputByKind(package, NLS::Render::RenderPassCommandKind::Decal);
             case DeferredScenePassExecutionKind::Lighting:
-                return FindPackagePassInputByKind(package, NLS::Render::Context::RenderPassCommandKind::Lighting);
+                return FindPackagePassInputByKind(package, NLS::Render::RenderPassCommandKind::Lighting);
             case DeferredScenePassExecutionKind::Transparent:
-                return FindPackagePassInputByKind(package, NLS::Render::Context::RenderPassCommandKind::Transparent);
+                return FindPackagePassInputByKind(package, NLS::Render::RenderPassCommandKind::Transparent);
             case DeferredScenePassExecutionKind::ForwardOpaqueDepth:return FindPackagePassInputByKind(package,PassKind::ForwardOpaqueDepth);
             case DeferredScenePassExecutionKind::ForwardOpaqueColor:return FindPackagePassInputByKind(package,PassKind::ForwardOpaqueColor);
             default:
@@ -852,7 +852,7 @@ namespace NLS::Render::FrameGraph
 
         void ValidateDeferredTypedRecordedDrawSource(
             const char* passName,
-            const NLS::Render::Context::RenderPassCommandInput& typedPassInput,
+            const NLS::Render::RenderPassCommandInput& typedPassInput,
             const uint64_t expectedDrawCount)
         {
             if (typedPassInput.drawCount != expectedDrawCount ||
@@ -865,9 +865,9 @@ namespace NLS::Render::FrameGraph
         }
 
         void AssignDeferredRecordedDrawCommands(
-            NLS::Render::Context::RenderPassCommandInput& passInput,
-            const NLS::Render::Context::RenderPassCommandInput* typedPassInput,
-            const std::vector<NLS::Render::Context::RecordedDrawCommandInput>& fallbackRecordedDrawCommands,
+            NLS::Render::RenderPassCommandInput& passInput,
+            const NLS::Render::RenderPassCommandInput* typedPassInput,
+            const std::vector<NLS::Render::RecordedDrawCommandInput>& fallbackRecordedDrawCommands,
             const uint64_t fallbackBeginOffset,
             const uint64_t drawCount,
             const char* passName)
@@ -941,9 +941,9 @@ namespace NLS::Render::FrameGraph
             return metadata;
         }
 
-        NLS::Render::Context::RenderPassCommandInput BuildDeferredScenePassInput(
+        NLS::Render::RenderPassCommandInput BuildDeferredScenePassInput(
             const CompiledThreadedRenderSceneGraphPass& compiledPass,
-            const NLS::Render::Context::RenderScenePackage& package,
+            const NLS::Render::RenderScenePackage& package,
             const PreparedComputeDispatchSource& preparedComputeSource,
             const uint64_t opaqueDrawCount,
             const uint64_t decalDrawCount,
@@ -951,7 +951,7 @@ namespace NLS::Render::FrameGraph
             const uint64_t transparentDrawCount,
             const DeferredPreparedSceneResources& resources)
         {
-            NLS::Render::Context::RenderPassCommandInput passInput;
+            NLS::Render::RenderPassCommandInput passInput;
             if (TryBuildPreparedComputeDispatchThreadedPassInput(
                 preparedComputeSource,
                 compiledPass,
@@ -989,10 +989,10 @@ namespace NLS::Render::FrameGraph
                     AddFullTextureResourceAccess(
                         passInput,
                         texture,
-                        NLS::Render::Context::ResourceAccessMode::Write,
-                        NLS::Render::RHI::ResourceState::RenderTarget,
-                        NLS::Render::RHI::PipelineStageMask::AllCommands,
-                        NLS::Render::RHI::AccessMask::MemoryRead | NLS::Render::RHI::AccessMask::MemoryWrite);
+                        NLS::Render::ResourceAccessMode::Write,
+                        NLS::Render::ResourceState::RenderTarget,
+                        NLS::Render::PipelineStageMask::AllCommands,
+                        NLS::Render::AccessMask::MemoryRead | NLS::Render::AccessMask::MemoryWrite);
                 }
                 if (resources.gbufferDepthView != nullptr &&
                     resources.gbufferDepthView->GetTexture() != nullptr)
@@ -1000,10 +1000,10 @@ namespace NLS::Render::FrameGraph
                     AddFullTextureResourceAccess(
                         passInput,
                         resources.gbufferDepthView->GetTexture(),
-                        NLS::Render::Context::ResourceAccessMode::Write,
-                        NLS::Render::RHI::ResourceState::DepthWrite,
-                        NLS::Render::RHI::PipelineStageMask::AllCommands,
-                        NLS::Render::RHI::AccessMask::MemoryRead | NLS::Render::RHI::AccessMask::MemoryWrite);
+                        NLS::Render::ResourceAccessMode::Write,
+                        NLS::Render::ResourceState::DepthWrite,
+                        NLS::Render::PipelineStageMask::AllCommands,
+                        NLS::Render::AccessMask::MemoryRead | NLS::Render::AccessMask::MemoryWrite);
                 }
                 break;
             case DeferredScenePassExecutionKind::Decal:
@@ -1033,10 +1033,10 @@ namespace NLS::Render::FrameGraph
                     AddFullTextureResourceAccess(
                         passInput,
                         resources.gbufferDepthView->GetTexture(),
-                        NLS::Render::Context::ResourceAccessMode::Read,
-                        NLS::Render::RHI::ResourceState::DepthRead,
-                        NLS::Render::RHI::PipelineStageMask::DepthStencil,
-                        NLS::Render::RHI::AccessMask::DepthStencilRead);
+                        NLS::Render::ResourceAccessMode::Read,
+                        NLS::Render::ResourceState::DepthRead,
+                        NLS::Render::PipelineStageMask::DepthStencil,
+                        NLS::Render::AccessMask::DepthStencilRead);
                 }
                 break;
             }
@@ -1073,10 +1073,10 @@ namespace NLS::Render::FrameGraph
                     AddFullTextureResourceAccess(
                         passInput,
                         texture,
-                        NLS::Render::Context::ResourceAccessMode::Read,
-                        NLS::Render::RHI::ResourceState::ShaderRead,
-                        NLS::Render::RHI::PipelineStageMask::FragmentShader | NLS::Render::RHI::PipelineStageMask::ComputeShader,
-						NLS::Render::RHI::AccessMask::ShaderRead);
+                        NLS::Render::ResourceAccessMode::Read,
+                        NLS::Render::ResourceState::ShaderRead,
+                        NLS::Render::PipelineStageMask::FragmentShader | NLS::Render::PipelineStageMask::ComputeShader,
+						NLS::Render::AccessMask::ShaderRead);
 				}
 				if (resources.gbufferDepthView != nullptr &&
 					resources.gbufferDepthView->GetTexture() != nullptr)
@@ -1084,10 +1084,10 @@ namespace NLS::Render::FrameGraph
 					AddFullTextureResourceAccess(
 						passInput,
 						resources.gbufferDepthView->GetTexture(),
-						NLS::Render::Context::ResourceAccessMode::Read,
-						NLS::Render::RHI::ResourceState::DepthRead,
-						NLS::Render::RHI::PipelineStageMask::DepthStencil,
-						NLS::Render::RHI::AccessMask::DepthStencilRead);
+						NLS::Render::ResourceAccessMode::Read,
+						NLS::Render::ResourceState::DepthRead,
+						NLS::Render::PipelineStageMask::DepthStencil,
+						NLS::Render::AccessMask::DepthStencilRead);
 				}
 				break;
             }
@@ -1115,10 +1115,10 @@ namespace NLS::Render::FrameGraph
                     AddFullTextureResourceAccess(
                         passInput,
                         resources.gbufferDepthView->GetTexture(),
-                        NLS::Render::Context::ResourceAccessMode::Read,
-                        NLS::Render::RHI::ResourceState::DepthRead,
-                        NLS::Render::RHI::PipelineStageMask::DepthStencil,
-                        NLS::Render::RHI::AccessMask::DepthStencilRead);
+                        NLS::Render::ResourceAccessMode::Read,
+                        NLS::Render::ResourceState::DepthRead,
+                        NLS::Render::PipelineStageMask::DepthStencil,
+                        NLS::Render::AccessMask::DepthStencilRead);
                 }
                 break;
             }
@@ -1133,10 +1133,10 @@ namespace NLS::Render::FrameGraph
                 passInput.usesDepthStencilAttachment=true;passInput.writesDepthStencilAttachment=depth;
                 passInput.depthStencilAttachmentView=resources.gbufferDepthView;
                 if(resources.gbufferDepthView)AddFullTextureResourceAccess(passInput,resources.gbufferDepthView->GetTexture(),
-                    depth?NLS::Render::Context::ResourceAccessMode::Write:NLS::Render::Context::ResourceAccessMode::Read,
-                    depth?NLS::Render::RHI::ResourceState::DepthWrite:NLS::Render::RHI::ResourceState::DepthRead,
-                    NLS::Render::RHI::PipelineStageMask::DepthStencil,
-                    depth?NLS::Render::RHI::AccessMask::DepthStencilRead|NLS::Render::RHI::AccessMask::DepthStencilWrite:NLS::Render::RHI::AccessMask::DepthStencilRead);
+                    depth?NLS::Render::ResourceAccessMode::Write:NLS::Render::ResourceAccessMode::Read,
+                    depth?NLS::Render::ResourceState::DepthWrite:NLS::Render::ResourceState::DepthRead,
+                    NLS::Render::PipelineStageMask::DepthStencil,
+                    depth?NLS::Render::AccessMask::DepthStencilRead|NLS::Render::AccessMask::DepthStencilWrite:NLS::Render::AccessMask::DepthStencilRead);
                 break;
             }
             default:
@@ -1146,18 +1146,18 @@ namespace NLS::Render::FrameGraph
             return passInput;
         }
 
-        std::vector<NLS::Render::Context::RenderPassCommandInput> BuildDeferredScenePassInputs(
+        std::vector<NLS::Render::RenderPassCommandInput> BuildDeferredScenePassInputs(
             const std::vector<CompiledThreadedRenderSceneGraphPass>& compiledPasses,
-            const NLS::Render::Context::RenderScenePackage& package,
+            const NLS::Render::RenderScenePackage& package,
             const PreparedComputeDispatchSource& preparedComputeSource,
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+            const NLS::Render::FrameDescriptor& frameDescriptor,
             const uint64_t opaqueDrawCount,
             const uint64_t decalDrawCount,
             const uint64_t lightingDrawCount,
             const uint64_t transparentDrawCount,
             const DeferredPreparedSceneResources& resources)
         {
-            std::vector<NLS::Render::Context::RenderPassCommandInput> passInputs;
+            std::vector<NLS::Render::RenderPassCommandInput> passInputs;
             if (!HasCompleteDeferredPreparedSceneResources(resources, frameDescriptor))
                 return passInputs;
 
@@ -1179,8 +1179,8 @@ namespace NLS::Render::FrameGraph
             return passInputs;
         }
 
-        std::optional<NLS::Render::Context::RenderPassCommandInput> BuildDeferredAggregateHelperPassInputForSceneSlices(
-            const NLS::Render::Context::RenderScenePackage& package,
+        std::optional<NLS::Render::RenderPassCommandInput> BuildDeferredAggregateHelperPassInputForSceneSlices(
+            const NLS::Render::RenderScenePackage& package,
             const uint64_t opaqueDrawCount,
             const uint64_t decalDrawCount,
             const uint64_t lightingDrawCount,
@@ -1189,7 +1189,7 @@ namespace NLS::Render::FrameGraph
         {
             const auto* typedHelperInput = FindPackagePassInputByKind(
                 package,
-                NLS::Render::Context::RenderPassCommandKind::Helper);
+                NLS::Render::RenderPassCommandKind::Helper);
             if (HasTypedRecordedDrawCommands(typedHelperInput))
             {
                 ValidateDeferredTypedRecordedDrawSource(
@@ -1213,11 +1213,11 @@ namespace NLS::Render::FrameGraph
             if (helperDrawCount == 0u)
                 return std::nullopt;
 
-            NLS::Render::Context::RenderPassCommandInput passInput;
-            passInput.kind = NLS::Render::Context::RenderPassCommandKind::Helper;
+            NLS::Render::RenderPassCommandInput passInput;
+            passInput.kind = NLS::Render::RenderPassCommandKind::Helper;
             passInput.debugName = kDeferredAggregateHelperPassName;
-            passInput.queueType = NLS::Render::RHI::QueueType::Graphics;
-            passInput.queueDependencyPolicy = NLS::Render::Context::QueueDependencyPolicy::Previous;
+            passInput.queueType = NLS::Render::QueueType::Graphics;
+            passInput.queueDependencyPolicy = NLS::Render::QueueDependencyPolicy::Previous;
             passInput.drawCount = static_cast<uint64_t>(helperDrawCount);
             passInput.requiresFrameData = true;
             passInput.requiresObjectData = true;
@@ -1233,7 +1233,7 @@ namespace NLS::Render::FrameGraph
         }
 
         uint64_t ResolveDeferredLightingDrawCount(
-            const NLS::Render::Context::RenderScenePackage& package,
+            const NLS::Render::RenderScenePackage& package,
             const uint64_t opaqueDrawCount,
             const uint64_t decalDrawCount,
             const std::optional<uint64_t> queuedLightingDrawCount = std::nullopt)
@@ -1264,7 +1264,7 @@ namespace NLS::Render::FrameGraph
 
         void ValidateDeferredRecordedDrawSource(
             const char* passName,
-            const NLS::Render::Context::RenderPassCommandInput* typedPassInput,
+            const NLS::Render::RenderPassCommandInput* typedPassInput,
             const uint64_t expectedDrawCount,
             const uint64_t recordedDrawCount,
             const uint64_t sliceBegin)
@@ -1286,7 +1286,7 @@ namespace NLS::Render::FrameGraph
         }
 
         void ValidateDeferredRecordedDrawSliceBoundaries(
-            const NLS::Render::Context::RenderScenePackage& package,
+            const NLS::Render::RenderScenePackage& package,
             const uint64_t opaqueDrawCount,
             const uint64_t decalDrawCount,
             const uint64_t lightingDrawCount,
@@ -1309,7 +1309,7 @@ namespace NLS::Render::FrameGraph
                 DeferredScenePassExecutionKind::Transparent);
             const auto* helperInput = FindPackagePassInputByKind(
                 package,
-                NLS::Render::Context::RenderPassCommandKind::Helper);
+                NLS::Render::RenderPassCommandKind::Helper);
 
             ValidateDeferredRecordedDrawSource(
                 "GBuffer",
@@ -1379,7 +1379,7 @@ namespace NLS::Render::FrameGraph
         }
 
         uint64_t ResolveDeferredDecalDrawCount(
-            const NLS::Render::Context::RenderScenePackage& package,
+            const NLS::Render::RenderScenePackage& package,
             const uint64_t opaqueDrawCount,
             const std::optional<uint64_t> queuedDecalDrawCount = std::nullopt)
         {
@@ -1391,7 +1391,7 @@ namespace NLS::Render::FrameGraph
         }
 
         uint64_t ResolveDeferredTransparentDrawCount(
-            const NLS::Render::Context::RenderScenePackage& package,
+            const NLS::Render::RenderScenePackage& package,
             const uint64_t opaqueDrawCount,
             const uint64_t decalDrawCount,
             const uint64_t lightingDrawCount,
@@ -1411,12 +1411,12 @@ namespace NLS::Render::FrameGraph
         }
 
         void AppendDeferredHelperPassInputForMetadata(
-            std::vector<NLS::Render::Context::RenderPassCommandInput>& passInputs,
-            const NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata& metadata,
-            std::vector<NLS::Render::Context::RenderPassCommandInput>& appendedPassInputs,
-            const std::optional<NLS::Render::Context::RenderPassCommandInput>& aggregateHelperPassInput)
+            std::vector<NLS::Render::RenderPassCommandInput>& passInputs,
+            const NLS::Render::ThreadedRenderScenePassMetadata& metadata,
+            std::vector<NLS::Render::RenderPassCommandInput>& appendedPassInputs,
+            const std::optional<NLS::Render::RenderPassCommandInput>& aggregateHelperPassInput)
         {
-            if (metadata.commandKind != NLS::Render::Context::RenderPassCommandKind::Helper)
+            if (metadata.commandKind != NLS::Render::RenderPassCommandKind::Helper)
                 return;
 
             const auto metadataName = metadata.graphPassName != nullptr
@@ -1445,13 +1445,13 @@ namespace NLS::Render::FrameGraph
         {
             return {
                 {
-                    NLS::Render::Context::RenderPassCommandKind::Transparent,
-                    NLS::Render::FrameGraph::ThreadedRenderScenePassRole::Transparent,
-                    NLS::Render::FrameGraph::ThreadedRenderScenePassExecutionMode::Output,
-                    NLS::Render::RHI::QueueType::Graphics,
-                    NLS::Render::Context::QueueDependencyPolicy::Previous,
+                    NLS::Render::RenderPassCommandKind::Transparent,
+                    NLS::Render::ThreadedRenderScenePassRole::Transparent,
+                    NLS::Render::ThreadedRenderScenePassExecutionMode::Output,
+                    NLS::Render::QueueType::Graphics,
+                    NLS::Render::QueueDependencyPolicy::Previous,
                     "DeferredTransparent",
-                    NLS::Render::FrameGraph::kThreadedPlanUsePassDrawCount,
+                    NLS::Render::kThreadedPlanUsePassDrawCount,
                     true,
                     false
                 }
@@ -1462,13 +1462,13 @@ namespace NLS::Render::FrameGraph
         {
             return {
                 {
-                    NLS::Render::Context::RenderPassCommandKind::Decal,
-                    NLS::Render::FrameGraph::ThreadedRenderScenePassRole::Decal,
-                    NLS::Render::FrameGraph::ThreadedRenderScenePassExecutionMode::Recorded,
-                    NLS::Render::RHI::QueueType::Graphics,
-                    NLS::Render::Context::QueueDependencyPolicy::Previous,
+                    NLS::Render::RenderPassCommandKind::Decal,
+                    NLS::Render::ThreadedRenderScenePassRole::Decal,
+                    NLS::Render::ThreadedRenderScenePassExecutionMode::Recorded,
+                    NLS::Render::QueueType::Graphics,
+                    NLS::Render::QueueDependencyPolicy::Previous,
                     "DeferredDecal",
-                    NLS::Render::FrameGraph::kThreadedPlanUsePassDrawCount,
+                    NLS::Render::kThreadedPlanUsePassDrawCount,
                     false,
                     false
                 }
@@ -1492,17 +1492,17 @@ namespace NLS::Render::FrameGraph
     }
 
     DeferredScenePassExecutionKind GetDeferredScenePassExecutionKind(
-        NLS::Render::Context::RenderPassCommandKind kind)
+        NLS::Render::RenderPassCommandKind kind)
     {
         switch (kind)
         {
-        case NLS::Render::Context::RenderPassCommandKind::GBuffer:
+        case NLS::Render::RenderPassCommandKind::GBuffer:
             return DeferredScenePassExecutionKind::GBuffer;
-        case NLS::Render::Context::RenderPassCommandKind::Decal:
+        case NLS::Render::RenderPassCommandKind::Decal:
             return DeferredScenePassExecutionKind::Decal;
-        case NLS::Render::Context::RenderPassCommandKind::Lighting:
+        case NLS::Render::RenderPassCommandKind::Lighting:
             return DeferredScenePassExecutionKind::Lighting;
-        case NLS::Render::Context::RenderPassCommandKind::Transparent:
+        case NLS::Render::RenderPassCommandKind::Transparent:
             return DeferredScenePassExecutionKind::Transparent;
         case PassKind::ForwardOpaqueDepth:return DeferredScenePassExecutionKind::ForwardOpaqueDepth;
         case PassKind::ForwardOpaqueColor:return DeferredScenePassExecutionKind::ForwardOpaqueColor;
@@ -1532,7 +1532,7 @@ namespace NLS::Render::FrameGraph
 
         auto makeRange = [](const uint32_t baseMipLevel, const uint32_t mipLevelCount)
         {
-            NLS::Render::RHI::RHISubresourceRange range;
+            NLS::Render::RHISubresourceRange range;
             range.baseMipLevel = baseMipLevel;
             range.mipLevelCount = mipLevelCount;
             range.baseArrayLayer = 0u;
@@ -1540,19 +1540,19 @@ namespace NLS::Render::FrameGraph
             return range;
         };
 
-        const auto opaqueDepthRange = NLS::Render::RHI::GetFullTextureSubresourceRange(
+        const auto opaqueDepthRange = NLS::Render::GetFullTextureSubresourceRange(
             request.opaqueDepthTexture->GetDesc());
-        std::vector<NLS::Render::Context::RecordedComputeDispatchInput> dispatches;
+        std::vector<NLS::Render::RecordedComputeDispatchInput> dispatches;
         dispatches.reserve(static_cast<size_t>(hzbMipCount) + 1u);
         for (uint32_t mip = 0u; mip < hzbMipCount; ++mip)
         {
-            NLS::Render::Context::RecordedComputeDispatchInput buildHZB;
+            NLS::Render::RecordedComputeDispatchInput buildHZB;
             buildHZB.debugName = "HZBBuildMip" + std::to_string(mip);
             buildHZB.pipeline = request.hzbBuildPipeline;
             if (request.hzbBuildBindingSets[mip] != nullptr)
             {
                 buildHZB.bindingSets.push_back({
-                    NLS::Render::RHI::BindingPointMap::kPassDescriptorSet,
+                    NLS::Render::BindingPointMap::kPassDescriptorSet,
                     request.hzbBuildBindingSets[mip]
                 });
             }
@@ -1564,20 +1564,20 @@ namespace NLS::Render::FrameGraph
                 buildHZB.textureResourceAccesses.push_back({
                     request.opaqueDepthTexture,
                     opaqueDepthRange,
-                    NLS::Render::Context::ResourceAccessMode::Read,
-                    NLS::Render::RHI::ResourceState::ShaderRead,
-                    NLS::Render::RHI::PipelineStageMask::ComputeShader,
-                    NLS::Render::RHI::AccessMask::ShaderRead
+                    NLS::Render::ResourceAccessMode::Read,
+                    NLS::Render::ResourceState::ShaderRead,
+                    NLS::Render::PipelineStageMask::ComputeShader,
+                    NLS::Render::AccessMask::ShaderRead
                 });
                 buildHZB.textureVisibilityTransitionsBefore.push_back({
                     request.opaqueDepthTexture,
                     opaqueDepthRange,
-                    NLS::Render::RHI::ResourceState::Unknown,
-                    NLS::Render::RHI::ResourceState::ShaderRead,
-                    NLS::Render::RHI::PipelineStageMask::AllCommands,
-                    NLS::Render::RHI::PipelineStageMask::ComputeShader,
-                    NLS::Render::RHI::AccessMask::MemoryRead | NLS::Render::RHI::AccessMask::MemoryWrite,
-                    NLS::Render::RHI::AccessMask::ShaderRead
+                    NLS::Render::ResourceState::Unknown,
+                    NLS::Render::ResourceState::ShaderRead,
+                    NLS::Render::PipelineStageMask::AllCommands,
+                    NLS::Render::PipelineStageMask::ComputeShader,
+                    NLS::Render::AccessMask::MemoryRead | NLS::Render::AccessMask::MemoryWrite,
+                    NLS::Render::AccessMask::ShaderRead
                 });
             }
             else
@@ -1586,61 +1586,61 @@ namespace NLS::Render::FrameGraph
                 buildHZB.textureResourceAccesses.push_back({
                     request.hzbTexture,
                     previousMipRange,
-                    NLS::Render::Context::ResourceAccessMode::Read,
-                    NLS::Render::RHI::ResourceState::ShaderRead,
-                    NLS::Render::RHI::PipelineStageMask::ComputeShader,
-                    NLS::Render::RHI::AccessMask::ShaderRead
+                    NLS::Render::ResourceAccessMode::Read,
+                    NLS::Render::ResourceState::ShaderRead,
+                    NLS::Render::PipelineStageMask::ComputeShader,
+                    NLS::Render::AccessMask::ShaderRead
                 });
                 buildHZB.textureVisibilityTransitionsBefore.push_back({
                     request.hzbTexture,
                     previousMipRange,
-                    NLS::Render::RHI::ResourceState::ShaderWrite,
-                    NLS::Render::RHI::ResourceState::ShaderRead,
-                    NLS::Render::RHI::PipelineStageMask::ComputeShader,
-                    NLS::Render::RHI::PipelineStageMask::ComputeShader,
-                    NLS::Render::RHI::AccessMask::ShaderWrite,
-                    NLS::Render::RHI::AccessMask::ShaderRead
+                    NLS::Render::ResourceState::ShaderWrite,
+                    NLS::Render::ResourceState::ShaderRead,
+                    NLS::Render::PipelineStageMask::ComputeShader,
+                    NLS::Render::PipelineStageMask::ComputeShader,
+                    NLS::Render::AccessMask::ShaderWrite,
+                    NLS::Render::AccessMask::ShaderRead
                 });
             }
             const auto mipRange = makeRange(mip, 1u);
             buildHZB.textureResourceAccesses.push_back({
                 request.hzbTexture,
                 mipRange,
-                NLS::Render::Context::ResourceAccessMode::Write,
-                NLS::Render::RHI::ResourceState::ShaderWrite,
-                NLS::Render::RHI::PipelineStageMask::ComputeShader,
-                NLS::Render::RHI::AccessMask::ShaderWrite
+                NLS::Render::ResourceAccessMode::Write,
+                NLS::Render::ResourceState::ShaderWrite,
+                NLS::Render::PipelineStageMask::ComputeShader,
+                NLS::Render::AccessMask::ShaderWrite
             });
             buildHZB.textureVisibilityTransitionsBefore.push_back({
                 request.hzbTexture,
                 mipRange,
-                NLS::Render::RHI::ResourceState::Unknown,
-                NLS::Render::RHI::ResourceState::ShaderWrite,
-                NLS::Render::RHI::PipelineStageMask::AllCommands,
-                NLS::Render::RHI::PipelineStageMask::ComputeShader,
-                NLS::Render::RHI::AccessMask::MemoryRead | NLS::Render::RHI::AccessMask::MemoryWrite,
-                NLS::Render::RHI::AccessMask::ShaderWrite
+                NLS::Render::ResourceState::Unknown,
+                NLS::Render::ResourceState::ShaderWrite,
+                NLS::Render::PipelineStageMask::AllCommands,
+                NLS::Render::PipelineStageMask::ComputeShader,
+                NLS::Render::AccessMask::MemoryRead | NLS::Render::AccessMask::MemoryWrite,
+                NLS::Render::AccessMask::ShaderWrite
             });
             buildHZB.exportedTextureVisibilityTransitions.push_back({
                 request.hzbTexture,
                 mipRange,
-                NLS::Render::RHI::ResourceState::ShaderWrite,
-                NLS::Render::RHI::ResourceState::ShaderRead,
-                NLS::Render::RHI::PipelineStageMask::ComputeShader,
-                NLS::Render::RHI::PipelineStageMask::ComputeShader,
-                NLS::Render::RHI::AccessMask::ShaderWrite,
-                NLS::Render::RHI::AccessMask::ShaderRead
+                NLS::Render::ResourceState::ShaderWrite,
+                NLS::Render::ResourceState::ShaderRead,
+                NLS::Render::PipelineStageMask::ComputeShader,
+                NLS::Render::PipelineStageMask::ComputeShader,
+                NLS::Render::AccessMask::ShaderWrite,
+                NLS::Render::AccessMask::ShaderRead
             });
             dispatches.push_back(std::move(buildHZB));
         }
 
-        NLS::Render::Context::RecordedComputeDispatchInput occlusion;
+        NLS::Render::RecordedComputeDispatchInput occlusion;
         occlusion.debugName = "HZBOcclusion";
         occlusion.pipeline = request.occlusionPipeline;
         if (request.occlusionBindingSet != nullptr)
         {
             occlusion.bindingSets.push_back({
-                NLS::Render::RHI::BindingPointMap::kPassDescriptorSet,
+                NLS::Render::BindingPointMap::kPassDescriptorSet,
                 request.occlusionBindingSet
             });
         }
@@ -1651,37 +1651,37 @@ namespace NLS::Render::FrameGraph
         occlusion.textureResourceAccesses.push_back({
             request.hzbTexture,
             hzbReadRange,
-            NLS::Render::Context::ResourceAccessMode::Read,
-            NLS::Render::RHI::ResourceState::ShaderRead,
-            NLS::Render::RHI::PipelineStageMask::ComputeShader,
-            NLS::Render::RHI::AccessMask::ShaderRead
+            NLS::Render::ResourceAccessMode::Read,
+            NLS::Render::ResourceState::ShaderRead,
+            NLS::Render::PipelineStageMask::ComputeShader,
+            NLS::Render::AccessMask::ShaderRead
         });
         if (request.occlusionPrimitiveInputBuffer != nullptr)
         {
             const bool inputBufferIsCpuToGpu =
                 request.occlusionPrimitiveInputBuffer->GetDesc().memoryUsage ==
-                NLS::Render::RHI::MemoryUsage::CPUToGPU;
+                NLS::Render::MemoryUsage::CPUToGPU;
             const auto inputBufferState = inputBufferIsCpuToGpu
-                ? NLS::Render::RHI::ResourceState::GenericRead
-                : NLS::Render::RHI::ResourceState::ShaderRead;
+                ? NLS::Render::ResourceState::GenericRead
+                : NLS::Render::ResourceState::ShaderRead;
             if (!inputBufferIsCpuToGpu)
                 occlusion.shaderReadBuffersBefore.push_back(request.occlusionPrimitiveInputBuffer);
             occlusion.bufferResourceAccesses.push_back({
                 request.occlusionPrimitiveInputBuffer,
-                NLS::Render::Context::ResourceAccessMode::Read,
+                NLS::Render::ResourceAccessMode::Read,
                 inputBufferState,
-                NLS::Render::RHI::PipelineStageMask::ComputeShader,
-                NLS::Render::RHI::AccessMask::ShaderRead
+                NLS::Render::PipelineStageMask::ComputeShader,
+                NLS::Render::AccessMask::ShaderRead
             });
         }
         if (request.occlusionConstantsBuffer != nullptr)
         {
             occlusion.bufferResourceAccesses.push_back({
                 request.occlusionConstantsBuffer,
-                NLS::Render::Context::ResourceAccessMode::Read,
-                NLS::Render::RHI::ResourceState::GenericRead,
-                NLS::Render::RHI::PipelineStageMask::ComputeShader,
-                NLS::Render::RHI::AccessMask::ShaderRead
+                NLS::Render::ResourceAccessMode::Read,
+                NLS::Render::ResourceState::GenericRead,
+                NLS::Render::PipelineStageMask::ComputeShader,
+                NLS::Render::AccessMask::ShaderRead
             });
         }
         if (request.occlusionPrimitiveResultBuffer != nullptr)
@@ -1690,10 +1690,10 @@ namespace NLS::Render::FrameGraph
             occlusion.uavBarrierBuffersAfter.push_back(request.occlusionPrimitiveResultBuffer);
             occlusion.bufferResourceAccesses.push_back({
                 request.occlusionPrimitiveResultBuffer,
-                NLS::Render::Context::ResourceAccessMode::Write,
-                NLS::Render::RHI::ResourceState::ShaderWrite,
-                NLS::Render::RHI::PipelineStageMask::ComputeShader,
-                NLS::Render::RHI::AccessMask::ShaderWrite
+                NLS::Render::ResourceAccessMode::Write,
+                NLS::Render::ResourceState::ShaderWrite,
+                NLS::Render::PipelineStageMask::ComputeShader,
+                NLS::Render::AccessMask::ShaderWrite
             });
         }
         dispatches.push_back(std::move(occlusion));
@@ -1708,7 +1708,7 @@ namespace NLS::Render::FrameGraph
         if (!HasCompleteDeferredPreparedSceneResourceRequest(request))
             return resources;
 
-        const std::array<const NLS::Render::Resources::Texture2D*, kDeferredGBufferColorAttachmentCount> colorWrappers = {
+        const std::array<const NLS::Render::Texture2D*, kDeferredGBufferColorAttachmentCount> colorWrappers = {
             request.gbufferAlbedoTexture,
             request.gbufferNormalTexture,
             request.gbufferMaterialTexture
@@ -1733,9 +1733,9 @@ namespace NLS::Render::FrameGraph
         return resources;
     }
 
-    std::optional<NLS::Render::Context::RenderPassCommandInput>
+    std::optional<NLS::Render::RenderPassCommandInput>
         BuildDeferredAggregateHelperPassInput(
-            const NLS::Render::Context::RenderScenePackage& package)
+            const NLS::Render::RenderScenePackage& package)
     {
         return BuildDeferredAggregateHelperPassInputForSceneSlices(
             package,
@@ -1749,7 +1749,7 @@ namespace NLS::Render::FrameGraph
     DeferredGraphSceneResourceRequest BuildDeferredGraphSceneResourceRequest(
         ::FrameGraph& frameGraph,
         FrameGraphBlackboard& blackboard,
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+        const NLS::Render::FrameDescriptor& frameDescriptor,
         const DeferredPreparedSceneResourceRequest& preparedResources)
     {
         DeferredGraphSceneResourceRequest request;
@@ -1765,13 +1765,13 @@ namespace NLS::Render::FrameGraph
         return { {
             {
                 {
-                    NLS::Render::Context::RenderPassCommandKind::GBuffer,
-                    NLS::Render::FrameGraph::ThreadedRenderScenePassRole::Opaque,
-                    NLS::Render::FrameGraph::ThreadedRenderScenePassExecutionMode::Recorded,
-                    NLS::Render::RHI::QueueType::Graphics,
-                    NLS::Render::Context::QueueDependencyPolicy::Previous,
+                    NLS::Render::RenderPassCommandKind::GBuffer,
+                    NLS::Render::ThreadedRenderScenePassRole::Opaque,
+                    NLS::Render::ThreadedRenderScenePassExecutionMode::Recorded,
+                    NLS::Render::QueueType::Graphics,
+                    NLS::Render::QueueDependencyPolicy::Previous,
                     "DeferredGBuffer",
-                    NLS::Render::FrameGraph::kThreadedPlanUsePassDrawCount,
+                    NLS::Render::kThreadedPlanUsePassDrawCount,
                     false,
                     false,
                     {
@@ -1785,11 +1785,11 @@ namespace NLS::Render::FrameGraph
             },
             {
                 {
-                    NLS::Render::Context::RenderPassCommandKind::Lighting,
-                    NLS::Render::FrameGraph::ThreadedRenderScenePassRole::Auxiliary,
-                    NLS::Render::FrameGraph::ThreadedRenderScenePassExecutionMode::Output,
-                    NLS::Render::RHI::QueueType::Graphics,
-                    NLS::Render::Context::QueueDependencyPolicy::Previous,
+                    NLS::Render::RenderPassCommandKind::Lighting,
+                    NLS::Render::ThreadedRenderScenePassRole::Auxiliary,
+                    NLS::Render::ThreadedRenderScenePassExecutionMode::Output,
+                    NLS::Render::QueueType::Graphics,
+                    NLS::Render::QueueDependencyPolicy::Previous,
                     "DeferredLighting",
                     1u,
                     true,
@@ -1832,7 +1832,7 @@ namespace NLS::Render::FrameGraph
         const auto scenePassDescriptors = BuildDeferredScenePassDescriptors(
             includeTransparentPass,
             includeDecalPass);
-        const auto lightGridSource = Detail::BuildPreparedLightGridDispatchSource(lightGridContext);
+        const auto lightGridSource = BuildPreparedLightGridDispatchSource(lightGridContext);
         const auto hzbSource = BuildHZBPreparedComputeDispatchSource(resourceRequest.hzbResources);
         preparedGraph.execution.preparedComputeSource = MergePreparedComputeDispatchSources(
             lightGridSource,
@@ -1846,14 +1846,14 @@ namespace NLS::Render::FrameGraph
         if (scenePassDescriptors.size() > 0u)
             metadata.push_back(scenePassDescriptors.descriptors[0].metadata);
         if (scenePassDescriptors.size() > 1u &&
-            scenePassDescriptors.descriptors[1].metadata.commandKind == NLS::Render::Context::RenderPassCommandKind::Decal)
+            scenePassDescriptors.descriptors[1].metadata.commandKind == NLS::Render::RenderPassCommandKind::Decal)
         {
             metadata.push_back(scenePassDescriptors.descriptors[1].metadata);
         }
         metadata.insert(metadata.end(), hzbSource.metadata.begin(), hzbSource.metadata.end());
         for (size_t i = 1u; i < scenePassDescriptors.size(); ++i)
         {
-            if (scenePassDescriptors.descriptors[i].metadata.commandKind != NLS::Render::Context::RenderPassCommandKind::Decal)
+            if (scenePassDescriptors.descriptors[i].metadata.commandKind != NLS::Render::RenderPassCommandKind::Decal)
                 metadata.push_back(scenePassDescriptors.descriptors[i].metadata);
         }
         PromotePreparedComputeConsumerDependencies(metadata);
@@ -2001,10 +2001,10 @@ namespace NLS::Render::FrameGraph
     }
 
     CompiledThreadedRenderSceneExecution CompileAndApplyPreparedDeferredLightGridSceneExecution(
-        NLS::Render::Context::RenderScenePackage& package,
+        NLS::Render::RenderScenePackage& package,
         const LightGridCompileContext& lightGridContext,
         const DeferredPreparedSceneResources& resources,
-        std::vector<NLS::Render::Context::RenderPassCommandInput>&& appendedPassInputs,
+        std::vector<NLS::Render::RenderPassCommandInput>&& appendedPassInputs,
         const std::vector<ThreadedRenderScenePassMetadata>& appendedPassMetadata,
         const DeferredPreparedQueuedDrawCounts queuedDrawCounts,
         const PreparedComputeDispatchSource& hzbSource,
@@ -2034,14 +2034,14 @@ namespace NLS::Render::FrameGraph
             appendedPassMetadata.end(),
             [](const ThreadedRenderScenePassMetadata& metadata)
             {
-                return metadata.commandKind == NLS::Render::Context::RenderPassCommandKind::Helper &&
+                return metadata.commandKind == NLS::Render::RenderPassCommandKind::Helper &&
                     metadata.graphPassName != nullptr &&
                     std::string_view(metadata.graphPassName) == kDeferredAggregateHelperPassName;
             });
         const auto explicitAggregateHelperInputCount = std::count_if(
             appendedPassInputs.begin(),
             appendedPassInputs.end(),
-            [](const NLS::Render::Context::RenderPassCommandInput& input)
+            [](const NLS::Render::RenderPassCommandInput& input)
             {
                 return input.debugName == kDeferredAggregateHelperPassName;
             });
@@ -2058,7 +2058,7 @@ namespace NLS::Render::FrameGraph
                 queuedDrawCounts,
                 canSliceHelperDraws);
         }
-        const auto lightGridSource = Detail::BuildPreparedLightGridDispatchSource(lightGridContext);
+        const auto lightGridSource = BuildPreparedLightGridDispatchSource(lightGridContext);
         const auto mergedComputeSource = MergePreparedComputeDispatchSources(lightGridSource, hzbSource);
         const auto deferredPassDescriptors = BuildDeferredScenePassDescriptors(
             transparentDrawCount > 0u,
@@ -2075,14 +2075,14 @@ namespace NLS::Render::FrameGraph
         if(const auto* depth=FindPackagePassInputByKind(package,PassKind::ForwardOpaqueDepth))
             scenePassMetadata.push_back(ForwardOpaqueMetadata(PassKind::ForwardOpaqueDepth,depth->drawCount));
         if (deferredPassDescriptors.size() > 1u &&
-            deferredPassDescriptors.descriptors[1].metadata.commandKind == NLS::Render::Context::RenderPassCommandKind::Decal)
+            deferredPassDescriptors.descriptors[1].metadata.commandKind == NLS::Render::RenderPassCommandKind::Decal)
         {
             scenePassMetadata.push_back(deferredPassDescriptors.descriptors[1].metadata);
         }
         scenePassMetadata.insert(scenePassMetadata.end(), hzbSource.metadata.begin(), hzbSource.metadata.end());
         for (size_t i = 1u; i < deferredPassDescriptors.size(); ++i)
         {
-            if (deferredPassDescriptors.descriptors[i].metadata.commandKind != NLS::Render::Context::RenderPassCommandKind::Decal)
+            if (deferredPassDescriptors.descriptors[i].metadata.commandKind != NLS::Render::RenderPassCommandKind::Decal)
                 scenePassMetadata.push_back(deferredPassDescriptors.descriptors[i].metadata);
             if(deferredPassDescriptors.descriptors[i].metadata.commandKind==PassKind::Lighting)
                 if(const auto* color=FindPackagePassInputByKind(package,PassKind::ForwardOpaqueColor))
@@ -2104,7 +2104,7 @@ namespace NLS::Render::FrameGraph
                 }),
             scenePassMetadata.end());
 
-        Detail::ResolvePreparedLightGridPassBindings(package, lightGridContext);
+        ResolvePreparedLightGridPassBindings(package, lightGridContext);
         const bool hasExplicitExternalOutputAttachments = externalOutputAttachments != nullptr;
         const auto explicitExternalOutputAttachments =
             hasExplicitExternalOutputAttachments
@@ -2177,10 +2177,10 @@ namespace NLS::Render::FrameGraph
                         passInputs,
                         resolvedOutputAttachments,
                         {
-                            NLS::Render::Context::RenderPassCommandKind::Lighting,
+                            NLS::Render::RenderPassCommandKind::Lighting,
                             PassKind::ForwardOpaqueColor,
-                            NLS::Render::Context::RenderPassCommandKind::Transparent,
-                            NLS::Render::Context::RenderPassCommandKind::Helper
+                            NLS::Render::RenderPassCommandKind::Transparent,
+                            NLS::Render::RenderPassCommandKind::Helper
                         });
                     for (auto& passInput : passInputs)
                         AddColorAttachmentWriteResourceAccesses(passInput);
@@ -2190,8 +2190,8 @@ namespace NLS::Render::FrameGraph
     }
 
     void FinalizePreparedDeferredScenePackage(
-        NLS::Render::Context::RenderScenePackage& package,
-        const NLS::Render::Data::FrameDescriptor& frameDescriptor)
+        NLS::Render::RenderScenePackage& package,
+        const NLS::Render::FrameDescriptor& frameDescriptor)
     {
         NLS_PROFILE_SCOPE();
         ApplyExternalSceneOutputAttachments(
@@ -2200,9 +2200,9 @@ namespace NLS::Render::FrameGraph
             "DeferredOutputColorView",
             "DeferredOutputDepthView",
             {
-                NLS::Render::Context::RenderPassCommandKind::Lighting,
+                NLS::Render::RenderPassCommandKind::Lighting,
                 PassKind::ForwardOpaqueColor,
-                NLS::Render::Context::RenderPassCommandKind::Transparent
+                NLS::Render::RenderPassCommandKind::Transparent
             });
         RegisterExternalSceneOutputExtractions(package, frameDescriptor);
     }

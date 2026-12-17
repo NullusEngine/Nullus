@@ -1,4 +1,6 @@
-#include "Debug/StackTrace.h"
+﻿#include "Debug/StackTrace.h"
+
+#include "Containers/Deque.h"
 
 #include <sstream>
 
@@ -9,6 +11,7 @@
 #include <dbghelp.h>
 
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <string_view>
@@ -50,11 +53,25 @@ public:
         if (m_stopping || m_queue.size() >= 2048)
         {
             trace->resolved = NLS::Debug::StackTrace::RawText(trace->frames);
+            trace->resolvedFrames = AddressOnlyFrames(trace->frames);
             trace->ready.store(true, std::memory_order_release);
             return;
         }
         m_queue.push_back(trace);
         m_changed.notify_one();
+    }
+
+    static std::vector<NLS::Debug::ResolvedStackFrame> AddressOnlyFrames(const std::vector<uintptr_t>& frames)
+    {
+        std::vector<NLS::Debug::ResolvedStackFrame> result;
+        result.reserve(frames.size());
+        for (const auto frame : frames)
+        {
+            NLS::Debug::ResolvedStackFrame entry;
+            entry.address = frame;
+            result.push_back(std::move(entry));
+        }
+        return result;
     }
 
     void Shutdown()
@@ -97,10 +114,23 @@ private:
                 trace = std::move(m_queue.front());
                 m_queue.pop_front();
             }
-            const auto resolved = initialized ? Resolve(process, trace->frames) : NLS::Debug::StackTrace::RawText(trace->frames);
+            std::string resolved;
+            std::vector<NLS::Debug::ResolvedStackFrame> structured;
+            if (initialized)
+            {
+                auto pair = Resolve(process, trace->frames);
+                resolved = std::move(pair.first);
+                structured = std::move(pair.second);
+            }
+            else
+            {
+                resolved = NLS::Debug::StackTrace::RawText(trace->frames);
+                structured = AddressOnlyFrames(trace->frames);
+            }
             {
                 std::lock_guard lock(trace->mutex);
-                trace->resolved = resolved;
+                trace->resolved = std::move(resolved);
+                trace->resolvedFrames = std::move(structured);
             }
             trace->ready.store(true, std::memory_order_release);
         }
@@ -111,53 +141,82 @@ private:
         }
     }
 
-    static std::string Resolve(HANDLE process, const std::vector<uintptr_t>& frames)
+public:
+    // Resolves one frame. Caller must hold SymbolLock and have initialized
+    // the symbol engine for process (initialized=false degrades to module
+    // names only).
+    static NLS::Debug::ResolvedStackFrame ResolveOneFrame(HANDLE process, bool initialized, uintptr_t frame, bool& refreshed)
     {
-        std::ostringstream output;
-        SymbolLock lock;
-        bool refreshed = false;
-        for (const auto frame : frames)
+        NLS::Debug::ResolvedStackFrame resolved;
+        resolved.address = frame;
+        if (initialized && !refreshed && !SymGetModuleBase64(process, static_cast<DWORD64>(frame)))
         {
-            if (!refreshed && !SymGetModuleBase64(process, static_cast<DWORD64>(frame)))
+            SymRefreshModuleList(process);
+            refreshed = true;
+        }
+        HMODULE module = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(frame), &module))
+        {
+            std::array<wchar_t, 32768> name{};
+            if (GetModuleFileNameW(module, name.data(), static_cast<DWORD>(name.size())))
             {
-                SymRefreshModuleList(process);
-                refreshed = true;
+                std::wstring_view path(name.data());
+                const auto separator = path.find_last_of(L"\\/");
+                const auto filename = separator == std::wstring_view::npos ? path : path.substr(separator + 1);
+                resolved.module = Utf8(std::wstring(filename).c_str());
             }
-            output << "0x" << std::hex << frame << std::dec;
-            HMODULE module = nullptr;
-            if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                reinterpret_cast<LPCWSTR>(frame), &module))
-            {
-                std::array<wchar_t, 32768> name{};
-                if (GetModuleFileNameW(module, name.data(), static_cast<DWORD>(name.size())))
-                {
-                    std::wstring_view path(name.data());
-                    const auto separator = path.find_last_of(L"\\/");
-                    const auto filename = separator == std::wstring_view::npos ? path : path.substr(separator + 1);
-                    output << "  " << Utf8(std::wstring(filename).c_str());
-                }
-            }
+        }
+        if (initialized)
+        {
             alignas(SYMBOL_INFOW) std::array<unsigned char, sizeof(SYMBOL_INFOW) + MAX_SYM_NAME * sizeof(wchar_t)> storage{};
             auto* symbol = reinterpret_cast<SYMBOL_INFOW*>(storage.data());
             symbol->SizeOfStruct = sizeof(SYMBOL_INFOW);
             symbol->MaxNameLen = MAX_SYM_NAME;
             DWORD64 displacement = 0;
             if (SymFromAddrW(process, static_cast<DWORD64>(frame), &displacement, symbol))
-                output << "!" << Utf8(symbol->Name);
+                resolved.symbol = Utf8(symbol->Name);
             IMAGEHLP_LINEW64 line{};
             line.SizeOfStruct = sizeof(line);
             DWORD lineDisplacement = 0;
             if (SymGetLineFromAddrW64(process, static_cast<DWORD64>(frame), &lineDisplacement, &line) && line.FileName)
-                output << " (" << Utf8(line.FileName) << ":" << line.LineNumber << ")";
-            output << '\n';
+            {
+                resolved.file = Utf8(line.FileName);
+                resolved.line = line.LineNumber;
+            }
         }
-        return output.str();
+        return resolved;
+    }
+
+    static std::pair<std::string, std::vector<NLS::Debug::ResolvedStackFrame>> Resolve(
+        HANDLE process, const std::vector<uintptr_t>& frames)
+    {
+        std::ostringstream output;
+        std::vector<NLS::Debug::ResolvedStackFrame> structured;
+        structured.reserve(frames.size());
+        SymbolLock lock;
+        bool refreshed = false;
+        for (const auto frame : frames)
+        {
+            const auto resolved = ResolveOneFrame(process, true, frame, refreshed);
+            output << "0x" << std::hex << frame << std::dec;
+            if (!resolved.module.empty())
+                output << "  " << resolved.module;
+            if (!resolved.symbol.empty())
+                output << "!" << resolved.symbol;
+            if (!resolved.file.empty())
+                output << " (" << resolved.file << ":" << resolved.line << ")";
+            output << '\n';
+            structured.push_back(resolved);
+        }
+        return {output.str(), std::move(structured)};
     }
 
     std::mutex m_mutex;
     std::mutex m_shutdownMutex;
     std::condition_variable m_changed;
-    std::deque<std::shared_ptr<NLS::Debug::NativeStackTrace>> m_queue;
+    NLS::Deque<std::shared_ptr<NLS::Debug::NativeStackTrace>, NLS::Base::AllocationCategory::Profiler>
+        m_queue;
     bool m_stopping = false;
     std::thread m_thread;
 };
@@ -178,6 +237,7 @@ void SubmitTrace(const std::shared_ptr<NLS::Debug::NativeStackTrace>& trace)
     if (g_resolverStopped)
     {
         trace->resolved = NLS::Debug::StackTrace::RawText(trace->frames);
+        trace->resolvedFrames = StackResolver::AddressOnlyFrames(trace->frames);
         trace->ready.store(true, std::memory_order_release);
         return;
     }
@@ -221,6 +281,41 @@ std::string StackTrace::RawText(const std::vector<uintptr_t>& frames)
     std::ostringstream output;
     for (const auto frame : frames) output << "0x" << std::hex << frame << '\n';
     return output.str();
+}
+
+std::vector<ResolvedStackFrame> StackTrace::ResolveFrames(const std::vector<uintptr_t>& frames)
+{
+#if defined(_WIN32)
+    // Route through the resolver thread: DbgHelp symbol initialization is
+    // process-global, so a second SymInitialize on a fresh handle fails and
+    // would leave this thread unable to resolve. The resolver already owns
+    // the initialized engine; submitting and waiting reuses it safely.
+    auto trace = std::make_shared<NativeStackTrace>();
+    trace->frames = frames;
+    SubmitTrace(trace);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!trace->ready.load(std::memory_order_acquire) &&
+        std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    {
+        std::lock_guard lock(trace->mutex);
+        if (!trace->resolvedFrames.empty())
+            return trace->resolvedFrames;
+    }
+    return StackResolver::AddressOnlyFrames(frames);
+#else
+    std::vector<ResolvedStackFrame> resolved;
+    resolved.reserve(frames.size());
+    for (const auto frame : frames)
+    {
+        ResolvedStackFrame entry;
+        entry.address = frame;
+        resolved.push_back(std::move(entry));
+    }
+    return resolved;
+#endif
 }
 
 void StackTrace::Shutdown()

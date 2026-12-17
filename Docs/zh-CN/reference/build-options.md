@@ -1,6 +1,6 @@
 # 构建选项
 
-本页列出 CMake 配置项与构建脚本参数。默认值来自仓库根目录的 `CMakeLists.txt`。
+本页列出 CMake 配置项与构建脚本参数。
 
 ## CMake 选项
 
@@ -18,6 +18,8 @@
 | `NLS_ENABLE_LUA_SCRIPTING` | `ON` | Lua 脚本后端 |
 | `NLS_ENABLE_GAME_UI` | `ON` | 保留模式游戏 UI 运行时与输入注入 |
 | `NLS_ENABLE_LUAPANDA_DEBUGGING` | `OFF` | Debug 构建下编译 LuaPanda 调试集成 |
+| `NLS_ENABLE_AUTODESK_FBX_SDK` | `OFF` | 使用已准备的 Autodesk FBX SDK 启用 FBX 导入 |
+| `NLS_REQUIRE_BUNDLED_FBX_SDK` | `OFF` | Autodesk FBX 集成未启用或仓库内 SDK 不可用时使配置失败 |
 
 ### 性能与诊断
 
@@ -40,10 +42,10 @@
 | 选项 | 默认 | 说明 |
 | --- | --- | --- |
 | `NLS_ENABLE_PCH` | `ON` | 主要的目标使用窄范围预编译头 |
-| `NLS_ENABLE_EDITOR_ASSET_PCH` | `OFF` | 实验性缓存 EditorProject 的资产头包含链，使用目标私有 PCH |
-| `NLS_ENABLE_PARALLEL_REFLECTION_GENERATION` | `OFF` | 实验性独立调度反射生成，与依赖库编译重叠；辅助项目位于 `CMakePredefinedTargets/Reflection` |
-| `NLS_ENABLE_MSVC_MULTIPROCESSOR_COMPILATION` | `ON` | 目标内启用 MSVC `/MP` |
-| `NLS_MSVC_MP_JOBS` | 空 | 限制目标内 `/MP` 的 worker 数 |
+| `NLS_ENABLE_EDITOR_ASSET_PCH` | `windows-ninja` 预设开启，其他配置默认关闭 | 在 `EditorProject` 私有预编译头中缓存 `AssetDatabase.h` 及其依赖，需要 `NLS_ENABLE_PCH=ON` |
+| `NLS_ENABLE_PARALLEL_REFLECTION_GENERATION` | Windows 开启，其他平台关闭 | 反射生成可与依赖库编译重叠，VS 辅助项目位于 `CMakePredefinedTargets/Reflection` |
+| `NLS_ENABLE_MSVC_MULTIPROCESSOR_COMPILATION` | `ON` | 目标内启用 MSVC `/MP`。Ninja 自行调度源文件，忽略此选项 |
+| `NLS_MSVC_MP_JOBS` | `8` | 每个项目的 `/MP` 进程上限，空值使用编译器默认值。Ninja 忽略此选项 |
 | `NLS_ENABLE_CXX_MODULES` | `OFF` | 实验性 C++20 modules 试点目标 |
 
 C++ 标准固定为 C++20，且 `CMAKE_CXX_STANDARD_REQUIRED` 已打开。
@@ -72,10 +74,11 @@ build_windows.bat [Debug|Release] [x64|ARM64]
 
 | 行为 | 说明 |
 | --- | --- |
-| 构建目录 | `build/windows` |
-| 并行度 | `NUMBER_OF_PROCESSORS`，可用 `NLS_BUILD_JOBS` 覆盖 |
-| 配置类型 | 通过 `-DCMAKE_CONFIGURATION_TYPES` 限定为所选配置 |
-| 额外参数 | `NLS_MSVC_MP_JOBS` 透传给 CMake |
+| 生成器 | Ninja Multi-Config，默认使用 `windows-ninja`，ARM64 使用 `windows-ninja-arm64` |
+| 构建目录 | x64 使用 `Build-ninja`，ARM64 使用 `Build-ninja-arm64` |
+| 并行度 | 默认同时执行最多 24 个任务，可用 `NLS_BUILD_JOBS` 覆盖 |
+| 配置类型 | 默认 Debug 和 x64，同一架构的 Debug 和 Release 共用缓存 |
+| 强制配置 | `NLS_FORCE_CMAKE_CONFIGURE=1` 在构建前重新应用预设 |
 | 目标选择 | `NLS_BUILD_TARGETS` 只构建指定目标 |
 
 ### Linux

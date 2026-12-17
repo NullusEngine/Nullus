@@ -1,5 +1,10 @@
 using System.Runtime.InteropServices;
+using System.Reflection;
+using System.Runtime.Loader;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 
 namespace Nullus;
 
@@ -54,6 +59,8 @@ public struct ScriptAbiValue
     public IntPtr Bytes;
     public uint ByteSize;
 }
+
+internal sealed record ManagedReferencePayload(string TypeName, string Json);
 
 [StructLayout(LayoutKind.Sequential)]
 public struct ScriptFrameContext
@@ -114,6 +121,10 @@ public unsafe struct NativeApiTable
     public delegate* unmanaged<ulong, byte*, uint, ulong, ScriptInputValue*, ScriptAbiResult> ReadInputAction;
     public delegate* unmanaged<ulong, uint, byte*, ulong, ulong*, ScriptAbiResult> InputCommand;
     public delegate* unmanaged<ulong, byte*, byte**, uint*, ScriptAbiResult> GetInputBindingName;
+    public delegate* unmanaged<uint, byte*, uint, byte**, uint*, int> InvokeEcs;
+    public delegate* unmanaged<byte> ProfileEnabled;
+    public delegate* unmanaged<byte*, byte> ProfileBegin;
+    public delegate* unmanaged<void> ProfileEnd;
 }
 
 public static class ScriptValueConversion
@@ -136,6 +147,11 @@ public static class ScriptValueConversion
         {
             if (!InputActionReference.TryParse(referenceText, out var reference)) return false;
             converted = reference; return true;
+        }
+        if (targetType == typeof(char) && value is ushort codeUnit)
+        {
+            converted = (char)codeUnit;
+            return true;
         }
         if (targetType.IsEnum)
         {
@@ -201,6 +217,9 @@ public static unsafe class ScriptAbiCodec
     private const uint Quaternion = 17;
     private const uint Color = 18;
     private const uint ObjectReference = 19;
+    private const uint ManagedReference = 21;
+
+    private static readonly JsonSerializerOptions ManagedReferenceJsonOptions = CreateManagedReferenceJsonOptions();
 
     public static bool TryEncode(object? value, ScriptAbiValue* output, List<IntPtr> buffers)
     {
@@ -215,6 +234,7 @@ public static unsafe class ScriptAbiCodec
             case InputActionReference reference:
                 return TryEncode(reference.ToString(), output, buffers);
             case bool boolean: output->Kind = Bool; output->UnsignedValue = boolean ? 1UL : 0UL; return true;
+            case char character: output->Kind = UInt16; output->UnsignedValue = character; return true;
             case sbyte signedByte: output->Kind = Int8; output->SignedValue = signedByte; return true;
             case byte unsignedByte: output->Kind = UInt8; output->UnsignedValue = unsignedByte; return true;
             case short signedShort: output->Kind = Int16; output->SignedValue = signedShort; return true;
@@ -251,6 +271,42 @@ public static unsafe class ScriptAbiCodec
         }
     }
 
+    public static bool TryEncodeManagedReference(object? value, ScriptAbiValue* output, List<IntPtr> buffers)
+    {
+        *output = default;
+        output->Kind = ManagedReference;
+        if (value is null)
+            return true;
+
+        try
+        {
+            var runtimeType = value.GetType();
+            var assemblyName = runtimeType.Assembly.GetName().Name;
+            var typeName = string.IsNullOrWhiteSpace(assemblyName)
+                ? runtimeType.FullName ?? runtimeType.Name
+                : $"{runtimeType.FullName ?? runtimeType.Name}, {assemblyName}";
+            var json = JsonSerializer.Serialize(value, runtimeType, ManagedReferenceJsonOptions);
+            output->Utf8Data = Marshal.StringToCoTaskMemUTF8(typeName);
+            output->Utf8Size = (uint)Encoding.UTF8.GetByteCount(typeName);
+            buffers.Add(output->Utf8Data);
+
+            var bytes = Encoding.UTF8.GetBytes(json);
+            if (bytes.Length != 0)
+            {
+                output->Bytes = Marshal.AllocCoTaskMem(bytes.Length);
+                Marshal.Copy(bytes, 0, output->Bytes, bytes.Length);
+                output->ByteSize = (uint)bytes.Length;
+                buffers.Add(output->Bytes);
+            }
+            return true;
+        }
+        catch (Exception)
+        {
+            *output = default;
+            return false;
+        }
+    }
+
     public static bool TryDecode(ScriptAbiValue input, out object? value)
     {
         value = null;
@@ -273,6 +329,14 @@ public static unsafe class ScriptAbiCodec
                 return value is not null;
             case Enum: value = input.SignedValue; return true;
             case ObjectReference: value = new NativeObjectHandle(input.ObjectValue); return true;
+            case ManagedReference:
+                if (input.Utf8Size > 0 && input.Utf8Data == IntPtr.Zero ||
+                    input.ByteSize > 0 && input.Bytes == IntPtr.Zero)
+                    return false;
+                value = new ManagedReferencePayload(
+                    input.Utf8Size == 0 ? string.Empty : Marshal.PtrToStringUTF8(input.Utf8Data, (int)input.Utf8Size) ?? string.Empty,
+                    input.ByteSize == 0 ? string.Empty : Marshal.PtrToStringUTF8(input.Bytes, (int)input.ByteSize) ?? string.Empty);
+                return true;
             case Vector2: return TryReadStruct(input, out value, typeof(Vector2));
             case Vector3: return TryReadStruct(input, out value, typeof(Vector3));
             case Vector4: return TryReadStruct(input, out value, typeof(Vector4));
@@ -280,6 +344,90 @@ public static unsafe class ScriptAbiCodec
             case Color: return TryReadStruct(input, out value, typeof(Color));
             default: return false;
         }
+    }
+
+    public static bool TryDecodeManagedReference(ScriptAbiValue input, Type declaredType, out object? value)
+    {
+        value = null;
+        if (input.Kind != ManagedReference || !TryDecode(input, out var decoded))
+            return false;
+        if (decoded is not ManagedReferencePayload payload)
+            return false;
+        if (string.IsNullOrWhiteSpace(payload.TypeName))
+            return true;
+
+        var runtimeType = ResolveManagedReferenceType(declaredType, payload.TypeName);
+        if (runtimeType is null || runtimeType.IsAbstract || runtimeType.IsInterface ||
+            runtimeType.ContainsGenericParameters || !declaredType.IsAssignableFrom(runtimeType))
+            return false;
+
+        try
+        {
+            var json = string.IsNullOrWhiteSpace(payload.Json) ? "{}" : payload.Json;
+            value = JsonSerializer.Deserialize(json, runtimeType, ManagedReferenceJsonOptions);
+            return value is not null && declaredType.IsInstanceOfType(value);
+        }
+        catch (Exception)
+        {
+            value = null;
+            return false;
+        }
+    }
+
+    private static Type? ResolveManagedReferenceType(Type declaredType, string typeName)
+    {
+        var comma = typeName.LastIndexOf(", ", StringComparison.Ordinal);
+        var fullName = comma < 0 ? typeName : typeName[..comma];
+        var assemblyName = comma < 0 ? string.Empty : typeName[(comma + 2)..];
+        var loadContext = AssemblyLoadContext.GetLoadContext(declaredType.Assembly) ?? AssemblyLoadContext.Default;
+        foreach (var assembly in loadContext.Assemblies)
+        {
+            if (!string.IsNullOrEmpty(assemblyName) &&
+                !string.Equals(assembly.GetName().Name, assemblyName, StringComparison.Ordinal))
+                continue;
+            var resolved = assembly.GetType(fullName, throwOnError: false, ignoreCase: false);
+            if (resolved is not null)
+                return resolved;
+        }
+        return null;
+    }
+
+    private static JsonSerializerOptions CreateManagedReferenceJsonOptions()
+    {
+        var resolver = new DefaultJsonTypeInfoResolver();
+        resolver.Modifiers.Add(static typeInfo =>
+        {
+            if (typeInfo.Kind != JsonTypeInfoKind.Object)
+                return;
+
+            typeInfo.Properties.Clear();
+            var fields = new Dictionary<string, FieldInfo>(StringComparer.Ordinal);
+            for (var current = typeInfo.Type; current is not null && current != typeof(object); current = current.BaseType)
+            {
+                foreach (var field in current.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                {
+                    if (field.IsStatic || field.IsLiteral || field.IsInitOnly ||
+                        field.IsDefined(typeof(NonSerializedAttribute), inherit: false) ||
+                        !field.IsPublic && !field.IsDefined(typeof(SerializeFieldAttribute), inherit: true))
+                        continue;
+                    fields.TryAdd(field.Name, field);
+                }
+            }
+
+            foreach (var field in fields.Values)
+            {
+                var property = typeInfo.CreateJsonPropertyInfo(field.FieldType, field.Name);
+                property.AttributeProvider = field;
+                property.Get = field.GetValue;
+                property.Set = field.SetValue;
+                typeInfo.Properties.Add(property);
+            }
+        });
+        return new JsonSerializerOptions
+        {
+            TypeInfoResolver = resolver,
+            ReferenceHandler = ReferenceHandler.Preserve
+        };
     }
 
     private static bool StoreStruct<T>(uint kind, T value, ScriptAbiValue* output, List<IntPtr> buffers)

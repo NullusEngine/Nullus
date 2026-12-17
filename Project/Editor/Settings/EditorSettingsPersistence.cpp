@@ -1,8 +1,11 @@
 #include "Settings/EditorSettingsPersistence.h"
+#include "Core/Filesystem/FileSystem.h"
 
+#include <Reflection/Enum.h>
 #include <Reflection/Field.h>
 #include <Reflection/Variant.h>
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -21,14 +24,49 @@
 #include "Reflection/JsonConfig.h"
 #include "Rendering/Geometry/BoundingSphere.h"
 #include "Rendering/Geometry/Bounds.h"
+#include "Settings/EditorPrefs.h"
 #include "Settings/EditorSettings.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
 namespace
 {
 using NLS::Json;
 using namespace NLS;
 
-constexpr int kEditorSettingsVersion = 2;
+constexpr int kEditorSettingsVersion = 3;
+
+float MigrateLegacySceneViewCameraSpeed(const double value)
+{
+    const float speed = static_cast<float>(std::clamp(value, 1.0, 50.0));
+    return speed <= 15.0f
+        ? 0.01f + (speed - 1.0f) * (0.995f / 14.0f)
+        : 1.005f + (speed - 15.0f) * (0.995f / 35.0f);
+}
+
+float MigrateLegacySceneViewCameraMinimum(const double value)
+{
+    const float speed = static_cast<float>(std::clamp(value, 1.0, 98.0));
+    return 0.01f + (speed - 1.0f) * (1.97f / 97.0f);
+}
+
+float MigrateLegacySceneViewCameraMaximum(const double value)
+{
+    const float speed = static_cast<float>(std::clamp(value, 0.02, 99.0));
+    return std::clamp(0.02f + (speed - 0.02f) * (1.98f / 49.98f), 0.02f, 2.0f);
+}
+
+bool HasLegacyDefaultSceneCameraSettings(const Json& fields)
+{
+    return fields.is_object() && fields["cameraDynamicClipping"].is_bool() && !fields["cameraDynamicClipping"].bool_value() &&
+        fields["cameraOcclusionCulling"].is_bool() && fields["cameraOcclusionCulling"].bool_value() &&
+        fields["cameraEasing"].is_bool() && fields["cameraEasing"].bool_value() &&
+        fields["cameraAcceleration"].is_bool() && !fields["cameraAcceleration"].bool_value() &&
+        fields["cameraMinSpeed"].is_number() && fields["cameraMinSpeed"].number_value() == 1.0 &&
+        fields["cameraMaxSpeed"].is_number() && fields["cameraMaxSpeed"].number_value() == 50.0 &&
+        fields["cameraFov"].is_number() && fields["cameraFov"].number_value() == 60.0 &&
+        fields["cameraNear"].is_number() && fields["cameraNear"].number_value() == 0.1 &&
+        fields["cameraFar"].is_number() && fields["cameraFar"].number_value() == 5000.0;
+}
 
 template <typename TValue>
 TValue GetFieldValue(meta::Variant& p_instance, const meta::Field& p_field)
@@ -69,7 +107,7 @@ Json SerializeRect(const Maths::Rect& p_value)
     return Json::object { { "x", p_value.x }, { "y", p_value.y }, { "width", p_value.width }, { "height", p_value.height } };
 }
 
-Json SerializeBounds(const Render::Geometry::Bounds& p_value)
+Json SerializeBounds(const Render::Bounds& p_value)
 {
     return Json::object { { "center", SerializeVector3(p_value.center) }, { "size", SerializeVector3(p_value.size) } };
 }
@@ -79,7 +117,7 @@ Json SerializeColor(const Maths::Color& p_value)
     return Json::object { { "r", p_value.r }, { "g", p_value.g }, { "b", p_value.b }, { "a", p_value.a } };
 }
 
-Json SerializeBoundingSphere(const Render::Geometry::BoundingSphere& p_value)
+Json SerializeBoundingSphere(const Render::BoundingSphere& p_value)
 {
     return Json::object { { "position", SerializeVector3(p_value.position) }, { "radius", p_value.radius } };
 }
@@ -141,7 +179,7 @@ bool TryReadRect(const Json& p_json, Maths::Rect& p_value)
     return true;
 }
 
-bool TryReadBounds(const Json& p_json, Render::Geometry::Bounds& p_value)
+bool TryReadBounds(const Json& p_json, Render::Bounds& p_value)
 {
     if (!p_json.is_object())
         return false;
@@ -161,7 +199,7 @@ bool TryReadColor(const Json& p_json, Maths::Color& p_value)
     return true;
 }
 
-bool TryReadBoundingSphere(const Json& p_json, Render::Geometry::BoundingSphere& p_value)
+bool TryReadBoundingSphere(const Json& p_json, Render::BoundingSphere& p_value)
 {
     if (!p_json.is_object() || !p_json["radius"].is_number())
         return false;
@@ -222,8 +260,8 @@ bool TryReadInteger(const Json& p_json, TValue& p_value)
 
 Json SerializeField(meta::Variant& p_instance, const meta::Field& p_field)
 {
-    using NLS::Editor::Inspector::GetInspectorPropertyKind;
-    using NLS::Editor::Inspector::InspectorPropertyKind;
+    using NLS::Editor::GetInspectorPropertyKind;
+    using NLS::Editor::InspectorPropertyKind;
 
     switch (GetInspectorPropertyKind(p_field.GetType()))
     {
@@ -259,9 +297,9 @@ Json SerializeField(meta::Variant& p_instance, const meta::Field& p_field)
     case InspectorPropertyKind::Rect:
         return SerializeRect(GetFieldValue<Maths::Rect>(p_instance, p_field));
     case InspectorPropertyKind::Bounds:
-        return SerializeBounds(GetFieldValue<Render::Geometry::Bounds>(p_instance, p_field));
+        return SerializeBounds(GetFieldValue<Render::Bounds>(p_instance, p_field));
     case InspectorPropertyKind::BoundingSphere:
-        return SerializeBoundingSphere(GetFieldValue<Render::Geometry::BoundingSphere>(p_instance, p_field));
+        return SerializeBoundingSphere(GetFieldValue<Render::BoundingSphere>(p_instance, p_field));
     case InspectorPropertyKind::Vector3:
         return SerializeVector3(GetFieldValue<Maths::Vector3>(p_instance, p_field));
     case InspectorPropertyKind::Vector4:
@@ -279,8 +317,8 @@ Json SerializeField(meta::Variant& p_instance, const meta::Field& p_field)
 
 void DeserializeField(meta::Variant& p_instance, const meta::Field& p_field, const Json& p_json)
 {
-    using NLS::Editor::Inspector::GetInspectorPropertyKind;
-    using NLS::Editor::Inspector::InspectorPropertyKind;
+    using NLS::Editor::GetInspectorPropertyKind;
+    using NLS::Editor::InspectorPropertyKind;
 
     switch (GetInspectorPropertyKind(p_field.GetType()))
     {
@@ -301,7 +339,13 @@ void DeserializeField(meta::Variant& p_instance, const meta::Field& p_field, con
     {
         int value = 0;
         if (TryReadInteger(p_json, value))
-            SetFieldValue(p_instance, p_field, value);
+        {
+            const auto& enumeration = p_field.GetType().GetEnum();
+            if (enumeration)
+                p_field.SetValue(p_instance, enumeration.FromBits(static_cast<uint64_t>(value)));
+            else
+                SetFieldValue(p_instance, p_field, value);
+        }
         break;
     }
     case InspectorPropertyKind::Float:
@@ -332,14 +376,14 @@ void DeserializeField(meta::Variant& p_instance, const meta::Field& p_field, con
     }
     case InspectorPropertyKind::Bounds:
     {
-        Render::Geometry::Bounds value;
+        Render::Bounds value;
         if (TryReadBounds(p_json, value))
             SetFieldValue(p_instance, p_field, value);
         break;
     }
     case InspectorPropertyKind::BoundingSphere:
     {
-        Render::Geometry::BoundingSphere value;
+        Render::BoundingSphere value;
         if (TryReadBoundingSphere(p_json, value))
             SetFieldValue(p_instance, p_field, value);
         break;
@@ -389,18 +433,41 @@ void ApplyPostLoadMigrations(const Json& p_root)
     const auto version = p_root["version"].is_number()
         ? static_cast<int>(p_root["version"].number_value())
         : 0;
-    auto& debugSettings = NLS::Editor::Settings::EditorSettings::GetDebugDrawSettingsObject();
-    if (version < kEditorSettingsVersion)
+    auto& debugSettings = NLS::Editor::EditorSettings::GetDebugDrawSettingsObject();
+    if (version < 2)
     {
         debugSettings.debugDrawCamera = true;
         debugSettings.debugDrawLighting = true;
     }
+    if (version < 3)
+    {
+        auto& view = NLS::Editor::EditorSettings::GetViewSettingsObject();
+        const auto& viewFields = p_root["objects"]["editor.view"]["fields"];
+        if (viewFields.is_object() && viewFields["sceneViewCameraSpeed"].is_number())
+            view.sceneViewCameraSpeed = MigrateLegacySceneViewCameraSpeed(viewFields["sceneViewCameraSpeed"].number_value());
+
+        auto& scene = NLS::Editor::EditorSettings::GetSceneViewSettingsObject();
+        const auto& legacySceneFields = p_root["objects"]["editor.scene-view"]["fields"];
+        if (legacySceneFields.is_object() && legacySceneFields["cameraMinSpeed"].is_number())
+            scene.cameraMinSpeed = MigrateLegacySceneViewCameraMinimum(legacySceneFields["cameraMinSpeed"].number_value());
+        if (legacySceneFields.is_object() && legacySceneFields["cameraMaxSpeed"].is_number())
+            scene.cameraMaxSpeed = MigrateLegacySceneViewCameraMaximum(legacySceneFields["cameraMaxSpeed"].number_value());
+        if (HasLegacyDefaultSceneCameraSettings(legacySceneFields))
+        {
+            scene.cameraDynamicClipping = true;
+            scene.cameraOcclusionCulling = false;
+            scene.cameraAcceleration = true;
+            scene.cameraNear = 0.03f;
+            scene.cameraFar = 10000.0f;
+        }
+    }
+
     // The old Debug Draw preferences remain defaults for other preview windows.
     // Scene View gets its own copy once, so its toolbar cannot change those views.
     if (!p_root["objects"]["editor.scene-view"].is_object() &&
         p_root["objects"]["editor.debug-draw"].is_object())
     {
-        auto& scene = NLS::Editor::Settings::EditorSettings::GetSceneViewSettingsObject();
+        auto& scene = NLS::Editor::EditorSettings::GetSceneViewSettingsObject();
         scene.showGrid = debugSettings.debugDrawEnabled && debugSettings.debugDrawGrid;
         scene.showGizmos = debugSettings.debugDrawEnabled;
         scene.showCameras = debugSettings.debugDrawCamera;
@@ -413,20 +480,20 @@ void ApplyPostLoadMigrations(const Json& p_root)
     const auto& sceneFields = p_root["objects"]["editor.scene-view"]["fields"];
     if (sceneFields.is_object())
     {
-        auto& scene = NLS::Editor::Settings::EditorSettings::GetSceneViewSettingsObject();
+        auto& scene = NLS::Editor::EditorSettings::GetSceneViewSettingsObject();
         if (!sceneFields["showCameraIcons"].is_bool()) scene.showCameraIcons = scene.showCameras;
         if (!sceneFields["showLightIcons"].is_bool()) scene.showLightIcons = scene.showLights;
     }
 }
 }
 
-namespace NLS::Editor::Settings
+namespace NLS::Editor
 {
 EditorLegacyLaunchOptionValues EditorSettingsPersistence::ReadLegacyLaunchOptionValues(
     const std::filesystem::path& p_path)
 {
     EditorLegacyLaunchOptionValues values;
-    if (!std::filesystem::exists(p_path))
+    if (!NLS::Core::FilesystemQuery::Exists(p_path).value)
         return values;
 
     std::ifstream file(p_path);
@@ -452,7 +519,7 @@ EditorLegacyLaunchOptionValues EditorSettingsPersistence::ReadLegacyLaunchOption
 
 bool EditorSettingsPersistence::Load(const std::filesystem::path& p_path, const EditorSettingsRegistry& p_registry)
 {
-    if (!std::filesystem::exists(p_path))
+    if (!NLS::Core::FilesystemQuery::Exists(p_path).value)
         return true;
 
     std::ifstream file(p_path);
@@ -471,11 +538,20 @@ bool EditorSettingsPersistence::Load(const std::filesystem::path& p_path, const 
 
     for (const auto& settingObject : p_registry.GetObjects())
     {
-        const auto& objectJson = objects[settingObject.id];
+        Json objectJson = objects[settingObject.id];
+        if (!objectJson.is_object() && settingObject.scope == EditorSettingPersistenceScope::Project &&
+            settingObject.id.rfind("editor.project.", 0) == 0)
+        {
+            // One-time migration: fields lived under the former monolithic
+            // "editor.project" object before the per-page split.
+            const Json legacy = objects["editor.project"];
+            if (legacy.is_object())
+                objectJson = legacy;
+        }
         if (!objectJson.is_object())
             continue;
 
-        const auto& fieldsJson = objectJson["fields"];
+        const Json fieldsJson = objectJson["fields"];
         if (!fieldsJson.is_object())
             continue;
 
@@ -497,13 +573,16 @@ bool EditorSettingsPersistence::Load(const std::filesystem::path& p_path, const 
 bool EditorSettingsPersistence::Save(const std::filesystem::path& p_path, const EditorSettingsRegistry& p_registry)
 {
     std::error_code error;
-    std::filesystem::create_directories(p_path.parent_path(), error);
-    if (error)
+std::string directoryDiagnostics;
+    if (!p_path.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(p_path.parent_path().string(), &directoryDiagnostics))
+
         return false;
 
     Json::object objects;
     for (const auto& settingObject : p_registry.GetObjects())
     {
+        if (settingObject.scope != EditorSettingPersistenceScope::User)
+            continue;
         Json::object fields;
         auto instance = settingObject.makeVariant();
         for (const auto& field : settingObject.type.GetFields())
@@ -528,11 +607,113 @@ bool EditorSettingsPersistence::Save(const std::filesystem::path& p_path, const 
         { "objects", objects }
     };
 
-    std::ofstream file(p_path, std::ios::trunc);
-    if (!file.is_open())
+    const auto tempPath = p_path.string() + ".tmp";
+    {
+        std::ofstream file(tempPath, std::ios::trunc);
+        if (!file.is_open())
+            return false;
+        file << root.dump();
+        if (!file.good())
+            return false;
+    }
+    std::filesystem::rename(tempPath, p_path, error);
+    if (error)
+    {
+        std::filesystem::remove(p_path, error);
+        error.clear();
+        std::filesystem::rename(tempPath, p_path, error);
+    }
+    return !error;
+}
+
+bool EditorSettingsPersistence::SaveProjectSettings(const std::filesystem::path& p_path, const EditorSettingsRegistry& p_registry)
+{
+    std::error_code error;
+    std::string directoryDiagnostics;
+    if (!p_path.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(p_path.parent_path().string(), &directoryDiagnostics))
         return false;
 
-    file << root.dump();
+    Json::object objects;
+    for (const auto& settingObject : p_registry.GetObjects())
+    {
+        if (settingObject.scope != EditorSettingPersistenceScope::Project)
+            continue;
+        Json::object fields;
+        auto instance = settingObject.makeVariant();
+        for (const auto& field : settingObject.type.GetFields())
+        {
+            if (!field.IsValid())
+                continue;
+            const auto value = SerializeField(instance, field);
+            if (!value.is_null())
+                fields[field.GetName()] = value;
+        }
+        objects[settingObject.id] = Json::object {
+            { "displayName", settingObject.displayName },
+            { "categoryPath", settingObject.categoryPath },
+            { "fields", fields }
+        };
+    }
+
+    const Json root = Json::object {
+        { "version", kEditorSettingsVersion },
+        { "objects", objects }
+    };
+
+    const auto tempPath = p_path.string() + ".tmp";
+    {
+        std::ofstream file(tempPath, std::ios::trunc);
+        if (!file.is_open())
+            return false;
+        file << root.dump();
+        if (!file.good())
+            return false;
+    }
+    std::filesystem::rename(tempPath, p_path, error);
+    if (error)
+    {
+        std::filesystem::remove(p_path, error);
+        error.clear();
+        std::filesystem::rename(tempPath, p_path, error);
+    }
+    return !error;
+}
+
+std::filesystem::path EditorSettingsPersistence::ResolveProjectSettingsPath(const std::filesystem::path& projectPath)
+{
+    if (projectPath.empty())
+        return std::filesystem::path("ProjectSettings") / "editor-settings.json";
+    return projectPath / "ProjectSettings" / "editor-settings.json";
+}
+
+std::filesystem::path EditorSettingsPersistence::UserSettingsPath()
+{
+    return EditorPrefs::DefaultEditorSettingsPath();
+}
+
+bool EditorSettingsPersistence::ResetToDefaults(const EditorSettingsRegistry& p_registry, const std::string& p_id)
+{
+    const auto* setting = p_registry.Find(p_id);
+    if (setting == nullptr || !setting->makeDefaultVariant)
+        return false;
+    auto instance = setting->makeVariant();
+    auto defaults = setting->makeDefaultVariant();
+    for (const auto& field : setting->type.GetFields())
+    {
+        if (!field.IsValid())
+            continue;
+        const auto value = SerializeField(defaults, field);
+        if (!value.is_null())
+            DeserializeField(instance, field, value);
+    }
     return true;
+}
+
+bool EditorSettingsPersistence::ResetAllToDefaults(const EditorSettingsRegistry& p_registry)
+{
+    bool ok = true;
+    for (const auto& setting : p_registry.GetObjects())
+        ok = ResetToDefaults(p_registry, setting.id) && ok;
+    return ok;
 }
 }

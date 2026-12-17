@@ -15,7 +15,7 @@
 #include <winerror.h>
 #endif
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     struct RHIBufferReadbackDesc;
     class RHITexture;
@@ -24,7 +24,7 @@ namespace NLS::Render::RHI
 struct ID3D12CommandQueue;
 struct ID3D12Device;
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
 #if defined(_WIN32)
     struct NLS_RENDER_API DX12ReadbackLayout
@@ -80,14 +80,14 @@ namespace NLS::Render::RHI::DX12
     NLS_RENDER_API DX12ReadbackBarrierStates BuildDX12ReadbackBarrierStates(ResourceState sourceState);
     NLS_RENDER_API DX12ReadbackRequestValidation ValidateDX12ReadbackRequest(
         DXGI_FORMAT sourceFormat,
-        NLS::Render::Settings::EPixelDataFormat requestedFormat,
-        NLS::Render::Settings::EPixelDataType requestedType);
+        NLS::Render::EPixelDataFormat requestedFormat,
+        NLS::Render::EPixelDataType requestedType);
     NLS_RENDER_API DX12ReadbackResult ValidateDX12ReadPixelsInputs(
         const std::shared_ptr<RHITexture>& texture,
         uint32_t width,
         uint32_t height,
-        NLS::Render::Settings::EPixelDataFormat format,
-        NLS::Render::Settings::EPixelDataType type,
+        NLS::Render::EPixelDataFormat format,
+        NLS::Render::EPixelDataType type,
         void* data);
     NLS_RENDER_API DX12ReadbackResult BuildDX12DeviceRemovedReadbackFailure(
         HRESULT deviceRemovedReason,
@@ -112,8 +112,8 @@ namespace NLS::Render::RHI::DX12
             uint32_t y,
             uint32_t width,
             uint32_t height,
-            NLS::Render::Settings::EPixelDataFormat format,
-            NLS::Render::Settings::EPixelDataType type,
+            NLS::Render::EPixelDataFormat format,
+            NLS::Render::EPixelDataType type,
             void* data);
         DX12ReadbackResult Begin(
             ID3D12Device* device,
@@ -123,8 +123,8 @@ namespace NLS::Render::RHI::DX12
             uint32_t y,
             uint32_t width,
             uint32_t height,
-            NLS::Render::Settings::EPixelDataFormat format,
-            NLS::Render::Settings::EPixelDataType type,
+            NLS::Render::EPixelDataFormat format,
+            NLS::Render::EPixelDataType type,
             void* data);
         DX12ReadbackResult BeginBuffer(
             ID3D12Device* device,
@@ -144,8 +144,8 @@ namespace NLS::Render::RHI::DX12
         uint32_t y,
         uint32_t width,
         uint32_t height,
-        NLS::Render::Settings::EPixelDataFormat format,
-        NLS::Render::Settings::EPixelDataType type,
+        NLS::Render::EPixelDataFormat format,
+        NLS::Render::EPixelDataType type,
         void* data);
 #endif
 }

@@ -6,7 +6,7 @@
 #include <mutex>
 #include <unordered_map>
 
-namespace NLS::Render::Resources::Loaders
+namespace NLS::Render
 {
 namespace
 {
@@ -55,4 +55,4 @@ std::vector<std::string> FindShaderPassArtifacts(const std::string_view shaderSo
     const auto found = g_artifacts.find(key);
     return found == g_artifacts.end() ? std::vector<std::string> {} : found->second;
 }
-} // namespace NLS::Render::Resources::Loaders
+} // namespace NLS::Render

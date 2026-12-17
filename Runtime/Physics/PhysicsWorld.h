@@ -1,4 +1,5 @@
 #pragma once
+#include "CollisionFiltering.h"
 
 #include "CollisionMesh.h"
 
@@ -15,8 +16,10 @@
 #include "PhysicsDef.h"
 #include "PhysicsAccess.h"
 #include "PhysicsQuery.h"
+#include "JointSettings.h"
+#include "CharacterSettings.h"
 
-namespace NLS::Base::TaskGraph { class TaskGraph; }
+namespace NLS::Base { class TaskGraph; }
 
 namespace NLS::Physics
 {
@@ -38,11 +41,14 @@ struct ShapeHandle
 };
 
 enum class ForceMode : uint8_t { Force, Acceleration, Impulse, VelocityChange };
+using JointState3D=JointStateSnapshot<JointHandle,BodyHandle,Maths::Vector3,Maths::Vector3>;
+using CharacterState3D=CharacterStateSnapshot<CharacterHandle,BodyHandle,ShapeHandle,Maths::Vector3>;
+using CharacterHit3D=CharacterHitSnapshot<CharacterHandle,BodyHandle,ShapeHandle,Maths::Vector3>;
 struct WorldSettings
 {
     Maths::Vector3 gravity{0, -9.81f, 0};
     uint32_t workerCount = 0;
-    std::shared_ptr<Base::TaskGraph::TaskGraph> tasks;
+    std::shared_ptr<Base::TaskGraph> tasks;
 };
 
 struct BodySettings
@@ -144,14 +150,6 @@ struct QueryGeometry3D
     ShapeHandle shape;
     bool preferPreciseSweep = true;
 };
-enum class ShapeQueryStatus : uint8_t { Success, InvalidInput, InvalidShape, UnsupportedGeometry };
-struct ShapeQueryBufferResult
-{
-    QueryBufferResult buffer;
-    ShapeQueryStatus status = ShapeQueryStatus::Success;
-};
-
-enum class ContactPhase : uint8_t { Enter, Stay, Exit };
 struct ContactEvent
 {
     BodyHandle first, second;
@@ -219,10 +217,36 @@ public:
     PhysicsStatistics GetStatistics() const;
     // O(1) change token; reads do not advance it. Not a simulation step count.
     uint64_t GetRevision() const noexcept;
+    uint64_t GetIdentity() const noexcept;
     PhysicsState CaptureState() const;
     bool RestoreState(const PhysicsState& state, std::string& error);
     void Step(float fixedDeltaTime);
     std::vector<ContactEvent> TakeContactEvents();
+    std::vector<ActivationEvent<BodyHandle>> TakeActivationEvents();
+    CollisionLayerMatrix GetCollisionLayers() const;
+    bool SetCollisionLayers(const CollisionLayerMatrix& matrix);
+    bool SetCollisionIgnored(BodyHandle first,BodyHandle second,bool ignored);
+    bool IsCollisionIgnored(BodyHandle first,BodyHandle second) const;
+    // An empty second handle anchors the joint to the world. The first is required.
+    JointHandle CreateJoint(BodyHandle first,BodyHandle second,const JointSettings3D& settings,std::string& error);
+    bool UpdateJoint(JointHandle joint,const JointSettings3D& settings,std::string& error);
+    bool Remove(JointHandle joint);
+    bool IsValid(JointHandle joint) const;
+    bool GetJointState(JointHandle joint,JointState3D& state) const;
+    bool GetJointSettings(JointHandle joint,JointSettings3D& settings) const;
+    uint32_t GetJointCount() const;
+    std::vector<JointState3D> TakeJointBreakEvents();
+    CharacterHandle CreateCharacter(Maths::Vector3 foot,const CharacterSettings& settings,std::string& error);
+    bool UpdateCharacter(CharacterHandle character,const CharacterSettings& settings,std::string& error);
+    bool Remove(CharacterHandle character);
+    bool IsValid(CharacterHandle character) const;
+    bool GetCharacterState(CharacterHandle character,CharacterState3D& state) const;
+    bool GetCharacterSettings(CharacterHandle character,CharacterSettings& settings) const;
+    bool SetCharacterVelocity(CharacterHandle character,Maths::Vector3 horizontalVelocity);
+    bool JumpCharacter(CharacterHandle character,float speed=-1);
+    bool TeleportCharacter(CharacterHandle character,Maths::Vector3 foot,bool keepVelocity=false);
+    uint32_t GetCharacterCount() const;
+    std::vector<CharacterHit3D> TakeCharacterHits();
     [[nodiscard]] std::unique_ptr<PhysicsMutationBatch> BeginMutationBatch();
     // Release read views before mutating the world on the same thread.
     [[nodiscard]] std::unique_ptr<ReadAccess> Read(const QueryFilter& filter = {}) const;

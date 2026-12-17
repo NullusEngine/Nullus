@@ -105,6 +105,12 @@ configure_file("${NLS_META_PARSER_LAUNCH_SETTINGS_TEMPLATE}" "${NLS_META_PARSER_
 if(CMAKE_GENERATOR MATCHES "Visual Studio")
     include_external_msproject(MetaParserSource "${NLS_META_PARSER_PROJECT}" PLATFORM AnyCPU)
     set_property(TARGET MetaParserSource PROPERTY FOLDER Tools)
+    # The generated project is exposed for source browsing and debugging only.
+    # MetaParser itself is built by the hermetic custom target below with the
+    # repository-pinned .NET SDK. Building the SDK-style project as part of
+    # ALL_BUILD would make the whole solution depend on whatever SDK the
+    # Visual Studio MSBuild process happens to resolve from the ambient PATH.
+    set_property(TARGET MetaParserSource PROPERTY EXCLUDE_FROM_ALL TRUE)
 endif()
 
 # The SDK project owns template preprocessing for every generator.
@@ -141,6 +147,7 @@ project(MetaParser LANGUAGES NONE)
     )
 set_target_properties(MetaParser PROPERTIES
     FOLDER CMakePredefinedTargets
+    NLS_META_GENERATION_INPUTS "${NLS_META_PARSER_SOURCE_FILES};${NLS_META_PARSER_TEMPLATE_FILES}"
     # The generated SDK project is also named MetaParser.  Give the CMake
     # wrapper a distinct Visual Studio label while keeping its target name and
     # build dependencies unchanged.
@@ -153,11 +160,22 @@ function(nls_define_meta_batch_target)
         return()
     endif()
     set(_configs "")
+    set(_runtime_configs "")
+    set(_runtime_root "${CMAKE_SOURCE_DIR}/Runtime")
     set(_stamps "")
     set(_dependencies "")
     foreach(_target IN LISTS _candidates)
         get_target_property(_excluded ${_target} EXCLUDE_FROM_ALL)
         get_target_property(_source ${_target} SOURCE_DIR)
+        get_target_property(_params ${_target} NLS_META_BATCH_PARAMS)
+        cmake_path(IS_PREFIX _runtime_root "${_source}" NORMALIZE _is_runtime)
+        if(_is_runtime)
+            file(READ "${_params}" _runtime_config)
+            if(_runtime_configs)
+                string(APPEND _runtime_configs ",\n")
+            endif()
+            string(APPEND _runtime_configs "${_runtime_config}")
+        endif()
         while(_source AND NOT _excluded)
             get_property(_excluded DIRECTORY "${_source}" PROPERTY EXCLUDE_FROM_ALL)
             get_property(_source DIRECTORY "${_source}" PROPERTY PARENT_DIRECTORY)
@@ -165,7 +183,6 @@ function(nls_define_meta_batch_target)
         if(_excluded)
             continue()
         endif()
-        get_target_property(_params ${_target} NLS_META_BATCH_PARAMS)
         get_target_property(_stamp ${_target} NLS_META_BATCH_STAMP)
         get_target_property(_dependency ${_target} NLS_META_BATCH_DEPENDENCY)
         list(APPEND _configs "${_params}")
@@ -176,6 +193,9 @@ function(nls_define_meta_batch_target)
             get_target_property(_environment ${_target} NLS_META_BATCH_ENVIRONMENT)
         endif()
     endforeach()
+    # Make changes to any owning module's parse settings visible to all consumers.
+    file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/Tools/MetaParser/RuntimeCatalog.json"
+        CONTENT "[\n@_runtime_configs@\n]\n" @ONLY NEWLINE_STYLE UNIX)
     if(NOT _configs)
         return()
     endif()

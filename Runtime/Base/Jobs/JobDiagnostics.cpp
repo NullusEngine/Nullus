@@ -6,7 +6,7 @@
 #include <thread>
 #include <unordered_map>
 
-namespace NLS::Base::Jobs
+namespace NLS::Base
 {
 namespace
 {
@@ -75,8 +75,6 @@ JobDiagnosticSnapshot CopyJobDiagnosticSnapshot()
         g_diagnosticsEnabled.store(false, std::memory_order_release);
     }
 
-namespace Internal
-{
     void SetJobDiagnosticsRuntimeState(
         const bool initialized,
         const uint32_t workerCount,
@@ -197,5 +195,4 @@ namespace Internal
         record.threadName = threadName != nullptr ? threadName : MakeDefaultThreadName();
         PushBounded(g_snapshot.recentViolations, std::move(record), kMaxRecentViolationRecords);
     }
-}
 }

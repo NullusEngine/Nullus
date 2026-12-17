@@ -4,7 +4,7 @@
 
 #include "Undo/EditorUndoService.h"
 
-namespace NLS::Editor::Undo
+namespace NLS::Editor
 {
 // Asset Browser, importers, and Inspector targets must use the same durable
 // identity. The caller supplies a canonical project resource path (Assets/...)
@@ -19,4 +19,4 @@ namespace NLS::Editor::Undo
         resourcePath.empty() ? std::string {} : "path:" + resourcePath,
         0u};
 }
-} // namespace NLS::Editor::Undo
+} // namespace NLS::Editor

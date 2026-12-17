@@ -1,11 +1,12 @@
 #include "Assets/ArtifactLoadTelemetry.h"
+#include "Containers/Deque.h"
 
 #include <algorithm>
 #include <atomic>
 #include <deque>
 #include <mutex>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 namespace
 {
@@ -15,15 +16,15 @@ std::mutex& ArtifactLoadTelemetryMutex()
     return mutex;
 }
 
-std::deque<ArtifactLoadTelemetryRecord>& ArtifactLoadTelemetryRecords()
+NLS::Deque<ArtifactLoadTelemetryRecord, Base::AllocationCategory::Engine>& ArtifactLoadTelemetryRecords()
 {
-    static std::deque<ArtifactLoadTelemetryRecord> records;
+    static NLS::Deque<ArtifactLoadTelemetryRecord, Base::AllocationCategory::Engine> records;
     return records;
 }
 
-std::deque<ArtifactLoadBudgetMissRecord>& ArtifactLoadBudgetMissRecords()
+NLS::Deque<ArtifactLoadBudgetMissRecord, Base::AllocationCategory::Engine>& ArtifactLoadBudgetMissRecords()
 {
-    static std::deque<ArtifactLoadBudgetMissRecord> records;
+    static NLS::Deque<ArtifactLoadBudgetMissRecord, Base::AllocationCategory::Engine> records;
     return records;
 }
 
@@ -33,8 +34,8 @@ std::atomic_bool& ArtifactLoadTelemetryEnabledFlag()
     return enabled;
 }
 
-template <typename T>
-void PushBounded(std::deque<T>& records, const T& record, const size_t maxRecords)
+template <typename T, Base::AllocationCategory Category>
+void PushBounded(NLS::Deque<T, Category>& records, const T& record, const size_t maxRecords)
 {
     if (records.size() >= maxRecords)
         records.pop_front();
@@ -153,14 +154,14 @@ const char* ArtifactLoadTelemetryStageName(const ArtifactLoadTelemetryStage stag
         return "ManifestValidation";
     case ArtifactLoadTelemetryStage::DependencyScan:
         return "DependencyScan";
-    case ArtifactLoadTelemetryStage::NativeArtifactFileRead:
-        return "NativeArtifactFileRead";
+    case ArtifactLoadTelemetryStage::SerializedFileFileRead:
+        return "SerializedFileFileRead";
     case ArtifactLoadTelemetryStage::NativeContainerParseHash:
         return "NativeContainerParseHash";
-    case ArtifactLoadTelemetryStage::NativeArtifactLowCopyView:
-        return "NativeArtifactLowCopyView";
-    case ArtifactLoadTelemetryStage::NativeArtifactPayloadCopy:
-        return "NativeArtifactPayloadCopy";
+    case ArtifactLoadTelemetryStage::SerializedFileLowCopyView:
+        return "SerializedFileLowCopyView";
+    case ArtifactLoadTelemetryStage::SerializedFilePayloadCopy:
+        return "SerializedFilePayloadCopy";
     case ArtifactLoadTelemetryStage::CpuDeserialize:
         return "CpuDeserialize";
     case ArtifactLoadTelemetryStage::RuntimeResourceCreation:
@@ -181,8 +182,8 @@ const char* ArtifactLoadTelemetryStageName(const ArtifactLoadTelemetryStage stag
         return "GpuUploadSubmit";
     case ArtifactLoadTelemetryStage::GpuUploadFenceWait:
         return "GpuUploadFenceWait";
-    case ArtifactLoadTelemetryStage::NativeArtifactFileMap:
-        return "NativeArtifactFileMap";
+    case ArtifactLoadTelemetryStage::SerializedFileFileMap:
+        return "SerializedFileFileMap";
     case ArtifactLoadTelemetryStage::CacheHit:
         return "CacheHit";
     case ArtifactLoadTelemetryStage::CacheMiss:
@@ -197,10 +198,10 @@ const char* ArtifactLoadTelemetryStageName(const ArtifactLoadTelemetryStage stag
         return "LifetimeTrimSkip";
     case ArtifactLoadTelemetryStage::Eviction:
         return "Eviction";
-    case ArtifactLoadTelemetryStage::PrefabVisiblePrewarmSchedule:
-        return "PrefabVisiblePrewarmSchedule";
-    case ArtifactLoadTelemetryStage::PrefabVisiblePrewarmLoad:
-        return "PrefabVisiblePrewarmLoad";
+    case ArtifactLoadTelemetryStage::PrefabDragPreloadSchedule:
+        return "PrefabDragPreloadSchedule";
+    case ArtifactLoadTelemetryStage::PrefabDragPreloadLoad:
+        return "PrefabDragPreloadLoad";
     case ArtifactLoadTelemetryStage::PrefabUnifiedSharedLoad:
         return "PrefabUnifiedSharedLoad";
     case ArtifactLoadTelemetryStage::PrefabRendererTaskBuild:

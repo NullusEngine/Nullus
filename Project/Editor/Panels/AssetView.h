@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <variant>
 
@@ -9,15 +9,15 @@
 
 #include "Panels/AViewControllable.h"
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
 	/**
 	* Provide a view for assets
 	*/
-	class AssetView : public Editor::Panels::AViewControllable
+	class AssetView : public AViewControllable
 	{
 	public:
-		using ViewableResource = std::variant<Render::Resources::Mesh*, Render::Resources::Texture2D*, Render::Resources::Material*>;
+		using ViewableResource = std::variant<Render::Mesh*, Render::Texture2D*, Render::Material*>;
 
 		/**
 		* Constructor
@@ -25,17 +25,13 @@ namespace NLS::Editor::Panels
 		* @param p_opened
 		* @param p_windowSettings
 		*/
-		AssetView(
-			const std::string& p_title,
-			bool p_opened,
-			const UI::PanelWindowSettings& p_windowSettings
-		);
+		AssetView(const std::string& title, bool opened);
         ~AssetView() override;
 
 		/**
 		 * Returns the scene used by this view
 		 */
-		virtual Engine::SceneSystem::Scene* GetScene();
+		virtual Engine::Scene* GetScene();
         void EnsureRenderer() override;
 
 		/**
@@ -53,20 +49,20 @@ namespace NLS::Editor::Panels
 		* Set the currently viewed resource to the given texture
 		* @param p_texture
 		*/
-        void SetTexture(Render::Resources::Texture2D& p_texture);
+        void SetTexture(Render::Texture2D& p_texture);
 
 		/**
 		* Set the currently viewed resource to the given mesh
 		* @param p_mesh
 		*/
-        void SetMesh(Render::Resources::Mesh& p_mesh);
+        void SetMesh(Render::Mesh& p_mesh);
 
 		/**
 		* Set the currently viewed resource to the given material
 		* @param p_material
 		*/
-        void SetMaterial(Render::Resources::Material& p_material);
-        void SetOwnedMaterial(std::shared_ptr<Render::Resources::Material> material);
+        void SetMaterial(Render::Material& p_material);
+        void SetOwnedMaterial(std::shared_ptr<Render::Material> material);
 
 		/**
 		* Return the currently previewed resource
@@ -77,14 +73,14 @@ namespace NLS::Editor::Panels
 		void ApplyViewSettings() override;
 
 	private:
-        Render::Resources::Material m_defaultMaterial;
-        Render::Resources::Material m_textureMaterial;
+        Render::Material m_defaultMaterial;
+        Render::Material m_textureMaterial;
 
         Engine::GameObject* m_assetActor = nullptr;
-        Engine::Components::MeshFilter* m_meshFilter = nullptr;
-        Engine::Components::MeshRenderer* m_modelRenderer = nullptr;
+        Engine::MeshFilter* m_meshFilter = nullptr;
+        Engine::MeshRenderer* m_modelRenderer = nullptr;
 		ViewableResource m_resource;
-        std::shared_ptr<Render::Resources::Material> m_ownedMaterial;
-        Engine::SceneSystem::Scene m_scene;
+        std::shared_ptr<Render::Material> m_ownedMaterial;
+        Engine::Scene m_scene;
 	};
 }

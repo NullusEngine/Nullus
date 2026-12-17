@@ -27,12 +27,12 @@ Color::Color(Maths::Vector4 p_vector)
 {
 }
 
-bool Color::operator==(const Color& p_other)
+bool Color::operator==(const Color& p_other) const
 {
     return this->r == p_other.r && this->g == p_other.g && this->b == p_other.b && this->a == p_other.a;
 }
 
-bool Color::operator!=(const Color& p_other)
+bool Color::operator!=(const Color& p_other) const
 {
     return !operator==(p_other);
 }

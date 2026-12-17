@@ -1,13 +1,15 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <vector>
 #include <algorithm>
 #include <Math/Vector4.h>
 #include <Rendering/Resources/Material.h>
 #include <Rendering/Debug/SceneDisplayDebug.h>
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 enum class SceneGeometryDrawMode : uint8_t
 {
@@ -16,9 +18,9 @@ enum class SceneGeometryDrawMode : uint8_t
     ShadedWireframe
 };
 
-using SceneDisplayDebugMode = Render::Debug::SceneDisplayDebugMode;
+using SceneDisplayDebugMode = Render::SceneDisplayDebugMode;
 
-inline std::string_view GetSceneDebugLightMode(const Render::Resources::Material& material)
+inline std::string_view GetSceneDebugLightMode(const Render::Material& material)
 {
     return material.ResolveShaderForLightMode("SceneDebug") ? std::string_view("SceneDebug") : std::string_view{};
 }
@@ -31,7 +33,7 @@ struct SceneRenderOptions
 {
     SceneGeometryDrawMode geometryMode = SceneGeometryDrawMode::Shaded;
     SceneDisplayDebugMode debugMode = SceneDisplayDebugMode::None;
-    Render::Debug::SceneDebugParameters debugParameters;
+    Render::SceneDebugParameters debugParameters;
     bool postProcessing = true;
     // Sorted owner ids, frozen with the view. Never modify the shared scene store.
     std::vector<int32_t> hiddenObjectIds;
@@ -44,23 +46,26 @@ struct SceneRenderOptions
     bool includeParticles = true;
     Maths::Vector4 backgroundColor{0.0f, 0.0f, 0.0f, 0.0f};
 
+    std::optional<Render::ECullFace> forwardCullFace;
+    std::shared_ptr<Render::Material> forwardWireMaterial;
+
     bool operator==(const SceneRenderOptions&) const = default;
 };
 
 inline void ApplySceneGeometryOverrides(const SceneRenderOptions& options,
-    Render::Resources::MaterialPipelineStateOverrides& overrides)
+    Render::MaterialPipelineStateOverrides& overrides)
 {
     if (options.geometryMode == SceneGeometryDrawMode::Wireframe) overrides.wireframe = true;
 }
 
-inline Render::Resources::MaterialPipelineStateOverrides BuildSceneWireframeOverlayOverrides()
+inline Render::MaterialPipelineStateOverrides BuildSceneWireframeOverlayOverrides()
 {
-    Render::Resources::MaterialPipelineStateOverrides overrides;
+    Render::MaterialPipelineStateOverrides overrides;
     overrides.wireframe = true;
     overrides.depthTest = true;
     overrides.depthWrite = false;
     overrides.blending = false;
-    overrides.depthCompare = Render::Settings::EComparaisonAlgorithm::LESS_EQUAL;
+    overrides.depthCompare = Render::EComparaisonAlgorithm::LESS_EQUAL;
     return overrides;
 }
 }

@@ -17,13 +17,13 @@ namespace NLS
     class Image;
 }
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	namespace Loaders { class TextureLoader; }
 
 	CLASS(NLS_RENDER_API Texture2D) : public Texture
 	{
-		friend class Loaders::TextureLoader;
+		friend class TextureLoader;
 
 	public:
 		GENERATED_BODY()
@@ -39,30 +39,30 @@ namespace NLS::Render::Resources
 		struct SkipInitialTextureTag {};
 
 		explicit Texture2D(SkipInitialTextureTag)
-			: Texture(RHI::TextureDimension::Texture2D, Texture::SkipInitialTextureTag {})
+			: Texture(TextureDimension::Texture2D, Texture::SkipInitialTextureTag {})
 		{
 		}
 
 		void SetTextureResource(const Image*);
 		bool SetRgba8TextureResource(const void* pixels, size_t pixelBytes, uint32_t width, uint32_t height);
-		bool SetTextureResource(const NLS::Render::Assets::TextureArtifactData& artifact);
+		bool SetTextureResource(const NLS::Render::TextureArtifactData& artifact);
 		void ReloadFrom(const Texture2D& source);
 
 	public:
 		static std::unique_ptr<Texture2D> WrapExternal(
-			const std::shared_ptr<NLS::Render::RHI::RHITexture>& textureResource,
+			const std::shared_ptr<NLS::Render::RHITexture>& textureResource,
 			uint32_t width,
 			uint32_t height);
 		void WrapExternalInPlace(
-			const std::shared_ptr<NLS::Render::RHI::RHITexture>& textureResource,
+			const std::shared_ptr<NLS::Render::RHITexture>& textureResource,
 			uint32_t width,
 			uint32_t height);
 
 		uint32_t width = 0;
 		uint32_t height = 0;
 		uint32_t bitsPerPixel = 0;
-		Settings::ETextureFilteringMode firstFilter = Settings::ETextureFilteringMode::NEAREST;
-		Settings::ETextureFilteringMode secondFilter = Settings::ETextureFilteringMode::NEAREST;
+		ETextureFilteringMode firstFilter = ETextureFilteringMode::NEAREST;
+		ETextureFilteringMode secondFilter = ETextureFilteringMode::NEAREST;
 		std::string path;
 		bool isMimapped = false;
 	};

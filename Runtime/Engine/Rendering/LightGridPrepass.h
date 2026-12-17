@@ -18,12 +18,12 @@
 #include "Rendering/ClusteredShading.h"
 #include "EngineDef.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     class Driver;
 }
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     class RHIBindingLayout;
     class RHIBindingSet;
@@ -32,12 +32,12 @@ namespace NLS::Render::RHI
     class RHIPipelineLayout;
 }
 
-namespace NLS::Render::Settings
+namespace NLS::Render
 {
     struct EngineDiagnosticsSettings;
 }
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
     class NLS_ENGINE_API LightGridPrepass
     {
@@ -50,7 +50,7 @@ namespace NLS::Engine::Rendering
             float range = 10.0f;
             float intensity = 1.0f;
             float outerCutoff = 15.0f;
-            NLS::Render::Settings::ELightType type = NLS::Render::Settings::ELightType::POINT;
+            NLS::Render::ELightType type = NLS::Render::ELightType::POINT;
         };
 
         struct PreparedFrameInputs
@@ -61,40 +61,46 @@ namespace NLS::Engine::Rendering
 
         struct PreparedComputeRequest
         {
-            NLS::Render::Data::FrameDescriptor frameDescriptor{};
+            NLS::Render::FrameDescriptor frameDescriptor{};
             std::shared_ptr<LightGridPrepass> lightGridPrepass;
             std::optional<PreparedFrameInputs> preparedFrameInputs;
         };
 
-        explicit LightGridPrepass(NLS::Render::Context::Driver& driver);
+        explicit LightGridPrepass(NLS::Render::Driver& driver);
         ~LightGridPrepass();
 
         static PreparedFrameInputs CaptureFrameInputs(
-            const NLS::Render::Data::LightingDescriptor& lightingDescriptor,
+            const NLS::Render::LightingDescriptor& lightingDescriptor,
             bool hasSkyboxTexture);
 
         bool Prepare(
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
-            const NLS::Render::Data::LightingDescriptor& lightingDescriptor,
+            const NLS::Render::FrameDescriptor& frameDescriptor,
+            const NLS::Render::LightingDescriptor& lightingDescriptor,
             bool hasSkyboxTexture = false);
         bool Prepare(
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+            const NLS::Render::FrameDescriptor& frameDescriptor,
             const PreparedFrameInputs& preparedFrameInputs);
         static PreparedComputeRequest BuildPreparedComputeRequest(
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+            const NLS::Render::FrameDescriptor& frameDescriptor,
             const std::shared_ptr<LightGridPrepass>& lightGridPrepass,
             const std::optional<PreparedFrameInputs>& preparedFrameInputs = {});
-        static NLS::Render::FrameGraph::PreparedComputeDispatchSource BuildPreparedComputeDispatchSource(
+        static NLS::Render::PreparedComputeDispatchSource BuildPreparedComputeDispatchSource(
             const PreparedComputeRequest& preparedComputeRequest);
         static bool ShouldLogHotPathFailureDiagnostics(
-            const NLS::Render::Settings::EngineDiagnosticsSettings& diagnostics);
+            const NLS::Render::EngineDiagnosticsSettings& diagnostics);
 
         bool EnsureFallbackGraphicsPassBindingSet(
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+            const NLS::Render::FrameDescriptor& frameDescriptor,
             bool hasSkyboxTexture);
-        const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& GetGraphicsPassBindingSet() const;
-        NLS::Render::FrameGraph::PreparedComputeDispatchSource GetPreparedComputeDispatchSource() const;
-        std::vector<NLS::Render::Context::RecordedComputeDispatchInput> GetPreparedComputeDispatchInputs() const;
+        bool EnsureFallbackGraphicsPassBindingSet(
+            const NLS::Render::FrameDescriptor& frameDescriptor,
+            const PreparedFrameInputs& preparedFrameInputs);
+        static bool ShouldUseClusteredLighting(
+            const NLS::Render::FrameDescriptor& frameDescriptor,
+            const PreparedFrameInputs& preparedFrameInputs);
+        const std::shared_ptr<NLS::Render::RHIBindingSet>& GetGraphicsPassBindingSet() const;
+        NLS::Render::PreparedComputeDispatchSource GetPreparedComputeDispatchSource() const;
+        std::vector<NLS::Render::RecordedComputeDispatchInput> GetPreparedComputeDispatchInputs() const;
 
     private:
         static constexpr uint32_t kDeferredSceneLightCapacity = 32u;
@@ -121,10 +127,6 @@ namespace NLS::Engine::Rendering
         {
             ForwardLightData forwardLightData{};
             std::vector<uint32_t> forwardLocalLightData;
-            std::vector<uint32_t> startOffsetGrid;
-            std::vector<uint32_t> culledLightLinks;
-            std::vector<uint32_t> linkCounter;
-            std::vector<uint32_t> compactCounter;
             std::vector<uint32_t> numCulledLightsGrid;
             std::vector<uint32_t> culledLightDataGrid;
         };
@@ -146,71 +148,39 @@ namespace NLS::Engine::Rendering
             bool valid = false;
             PreparedResourceCacheKey key{};
             ForwardLightData forwardLightData{};
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> forwardLightDataBuffer;
-            std::shared_ptr<NLS::Render::RHI::RHIBindingSet> graphicsPassBindingSet;
-            std::vector<NLS::Render::Context::RecordedComputeDispatchInput> computeDispatchInputs;
+            std::shared_ptr<NLS::Render::RHIBuffer> forwardLightDataBuffer;
+            std::shared_ptr<NLS::Render::RHIBindingSet> graphicsPassBindingSet;
+            std::vector<NLS::Render::RecordedComputeDispatchInput> computeDispatchInputs;
         };
 
         struct PreparedBufferCache
         {
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> startOffsetGrid;
-            size_t startOffsetGridSize = 0u;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> culledLightLinks;
-            size_t culledLightLinksSize = 0u;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> linkCounter;
-            size_t linkCounterSize = 0u;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> compactCounter;
-            size_t compactCounterSize = 0u;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> numCulledLightsGrid;
+            std::shared_ptr<NLS::Render::RHIBuffer> numCulledLightsGrid;
             size_t numCulledLightsGridSize = 0u;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> culledLightDataGrid;
+            std::shared_ptr<NLS::Render::RHIBuffer> culledLightDataGrid;
             size_t culledLightDataGridSize = 0u;
         };
 
-        struct LightGridResetParameters
+        struct LightGridBuildParameters
         {
-            static NLS::Render::Resources::ShaderParameterStruct Build();
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> Forward;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> RWStartOffsetGrid;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> RWCulledLightLinks;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> RWLinkCounter;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> RWCompactCounter;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> RWNumCulledLightsGrid;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> RWCulledLightDataGrid;
-        };
-
-        struct LightGridInjectionParameters
-        {
-            static NLS::Render::Resources::ShaderParameterStruct Build();
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> Forward;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> ForwardLocalLightBuffer;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> RWStartOffsetGrid;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> RWCulledLightLinks;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> RWLinkCounter;
-        };
-
-        struct LightGridCompactParameters
-        {
-            static NLS::Render::Resources::ShaderParameterStruct Build();
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> Forward;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> StartOffsetGrid;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> CulledLightLinks;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> RWCompactCounter;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> RWNumCulledLightsGrid;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> RWCulledLightDataGrid;
+            static NLS::Render::ShaderParameterStruct Build();
+            std::shared_ptr<NLS::Render::RHIBuffer> Forward;
+            std::shared_ptr<NLS::Render::RHIBuffer> ForwardLocalLightBuffer;
+            std::shared_ptr<NLS::Render::RHIBuffer> RWNumCulledLightsGrid;
+            std::shared_ptr<NLS::Render::RHIBuffer> RWCulledLightDataGrid;
         };
 
         struct LightGridGraphicsParameters
         {
-            static NLS::Render::Resources::ShaderParameterStruct Build();
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> Forward;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> ForwardLocalLightBuffer;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> NumCulledLightsGrid;
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> CulledLightDataGrid;
+            static NLS::Render::ShaderParameterStruct Build();
+            std::shared_ptr<NLS::Render::RHIBuffer> Forward;
+            std::shared_ptr<NLS::Render::RHIBuffer> ForwardLocalLightBuffer;
+            std::shared_ptr<NLS::Render::RHIBuffer> NumCulledLightsGrid;
+            std::shared_ptr<NLS::Render::RHIBuffer> CulledLightDataGrid;
         };
 
         std::optional<PreparedResourceCacheKey> BuildPreparedResourceCacheKey(
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+            const NLS::Render::FrameDescriptor& frameDescriptor,
             const PreparedFrameInputs& preparedFrameInputs) const;
         bool TryReusePreparedResources(
             const PreparedResourceCacheKey& key,
@@ -227,47 +197,42 @@ namespace NLS::Engine::Rendering
         bool EnsureShadersLoaded();
         bool EnsurePipelines();
         bool BuildFrameData(
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
-            const NLS::Render::Data::LightingDescriptor& lightingDescriptor,
+            const NLS::Render::FrameDescriptor& frameDescriptor,
+            const NLS::Render::LightingDescriptor& lightingDescriptor,
             bool hasSkyboxTexture,
             PackedFrameData& outFrameData) const;
         bool BuildFrameData(
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+            const NLS::Render::FrameDescriptor& frameDescriptor,
             const PreparedFrameInputs& preparedFrameInputs,
             bool hasSkyboxTexture,
             PackedFrameData& outFrameData) const;
         bool BuildFallbackFrameData(
-            const NLS::Render::Data::FrameDescriptor& frameDescriptor,
-            bool hasSkyboxTexture,
+            const NLS::Render::FrameDescriptor& frameDescriptor,
+            const PreparedFrameInputs& preparedFrameInputs,
             PackedFrameData& outFrameData) const;
 
     private:
-        NLS::Render::Context::Driver& m_driver;
+        NLS::Render::Driver& m_driver;
         ClusteredShadingSettings m_settings;
-        NLS::Render::Resources::Shader* m_resetShader = nullptr;
-        NLS::Render::Resources::Shader* m_injectionShader = nullptr;
-        NLS::Render::Resources::Shader* m_compactShader = nullptr;
-        NLS::Render::Resources::GlobalShader m_resetGlobalShader;
-        NLS::Render::Resources::GlobalShader m_injectionGlobalShader;
-        NLS::Render::Resources::GlobalShader m_compactGlobalShader;
-        std::shared_ptr<NLS::Render::RHI::RHIPipelineLayout> m_resetPipelineLayout;
-        std::shared_ptr<NLS::Render::RHI::RHIPipelineLayout> m_injectionPipelineLayout;
-        std::shared_ptr<NLS::Render::RHI::RHIPipelineLayout> m_compactPipelineLayout;
-        std::shared_ptr<NLS::Render::RHI::RHIBindingLayout> m_resetBindingLayout;
-        std::shared_ptr<NLS::Render::RHI::RHIBindingLayout> m_injectionBindingLayout;
-        std::shared_ptr<NLS::Render::RHI::RHIBindingLayout> m_compactBindingLayout;
-        std::shared_ptr<NLS::Render::RHI::RHIBindingLayout> m_graphicsBindingLayout;
-        std::shared_ptr<NLS::Render::RHI::RHIComputePipeline> m_resetPipeline;
-        std::shared_ptr<NLS::Render::RHI::RHIComputePipeline> m_injectionPipeline;
-        std::shared_ptr<NLS::Render::RHI::RHIComputePipeline> m_compactPipeline;
-        NLS::Render::RHI::PipelineCacheKey m_resetPipelineKey;
-        NLS::Render::RHI::PipelineCacheKey m_injectionPipelineKey;
-        NLS::Render::RHI::PipelineCacheKey m_compactPipelineKey;
-        std::shared_ptr<NLS::Render::RHI::RHIBindingSet> m_graphicsPassBindingSet;
-        std::shared_ptr<NLS::Render::RHI::RHIBindingSet> m_fallbackGraphicsPassBindingSet;
-        std::vector<NLS::Render::Context::RecordedComputeDispatchInput> m_computeDispatchInputs;
+        uint64_t m_buildShaderGeneration = 0u;
+        const NLS::Render::RHIDevice* m_pipelineDevice = nullptr;
+        NLS::Render::Shader* m_buildShader = nullptr;
+        NLS::Render::GlobalShader m_buildGlobalShader;
+        std::shared_ptr<NLS::Render::RHIPipelineLayout> m_buildPipelineLayout;
+        std::shared_ptr<NLS::Render::RHIBindingLayout> m_buildBindingLayout;
+        std::shared_ptr<NLS::Render::RHIBindingLayout> m_graphicsBindingLayout;
+        std::shared_ptr<NLS::Render::RHIComputePipeline> m_buildPipeline;
+        NLS::Render::PipelineCacheKey m_buildPipelineKey;
+        std::shared_ptr<NLS::Render::RHIBindingSet> m_graphicsPassBindingSet;
+        std::vector<NLS::Render::RecordedComputeDispatchInput> m_computeDispatchInputs;
         mutable PackedFrameData m_frameScratch;
         PreparedResourceCache m_preparedResourceCache;
+        struct FallbackSlot
+        {
+            PreparedResourceCache current;
+            std::shared_ptr<NLS::Render::RHIBindingSet> spare;
+        };
+        std::vector<FallbackSlot> m_fallbackResourceCaches;
         PreparedBufferCache m_preparedBufferCache;
     };
 

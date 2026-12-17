@@ -4,13 +4,13 @@
 
 #include "RenderDef.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     class RHIDevice;
 }
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
     // Creates the explicit Metal backend used by scene, compute, UI-overlay, and presentation paths.
-    NLS_RENDER_API std::shared_ptr<NLS::Render::RHI::RHIDevice> CreateMetalRhiDevice(bool debugMode = false);
+    NLS_RENDER_API std::shared_ptr<NLS::Render::RHIDevice> CreateMetalRhiDevice(bool debugMode = false);
 }

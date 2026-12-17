@@ -2,8 +2,9 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
-#include <vector>
+#include "Containers/Vector.h"
 #include "EngineDef.h"
 #include "Reflection/Macros.h"
 #include "Reflection/Object.h"
@@ -13,14 +14,18 @@
 #include "GameObject.generated.h"
 namespace NLS::Engine
 {
-namespace SceneSystem
-{
     class Scene;
-}
-namespace Components
-{
     class TransformComponent;
-}
+    class SortingGroupComponent;
+    /** @brief Stable bit assignments shared by scene data and the editor's Static controls. */
+    struct StaticEditorFlags final
+    {
+        static constexpr int32_t ContributeGI = 1 << 0;
+        static constexpr int32_t BatchingStatic = 1 << 2;
+        static constexpr int32_t ReflectionProbeStatic = 1 << 6;
+        static constexpr int32_t All = ContributeGI | BatchingStatic | ReflectionProbeStatic;
+    };
+
 CLASS(NLS_ENGINE_API GameObject, Scriptable) : public NLS::Object
 {
 public:
@@ -30,18 +35,18 @@ public:
     GameObject(SilentCreationTag, const std::string& p_name, const std::string& p_tag = "Untagged");
     ~GameObject();
     template<typename T>
-    T* AddComponent(const std::function<void(Components::Component*)>& func = {});
+    T* AddComponent(const std::function<void(Component*)>& func = {});
     template<typename T>
     T* GetComponent(bool includeSubType = true) const;
-    const std::vector<std::unique_ptr<Components::Component>>& GetComponents() const
+    const std::vector<std::unique_ptr<Component>>& GetComponents() const
     {
         return m_vComponents;
     }
-    bool RemoveComponent(Components::Component* component);
-    bool MoveComponent(Components::Component* component, size_t index);
+    bool RemoveComponent(Component* component);
+    bool MoveComponent(Component* component, size_t index);
 
-    Components::Component* AddComponent(meta::Type type, const std::function<void(Components::Component*)>& func = {});
-    Components::Component* GetComponent(meta::Type type, bool includeSubType = true) const;
+    Component* AddComponent(meta::Type type, const std::function<void(Component*)>& func = {});
+    Component* GetComponent(meta::Type type, bool includeSubType = true) const;
     /**
      * Enable or disable the actor
      * @param p_active
@@ -75,7 +80,7 @@ public:
     bool IsActive() const;
 
     FUNCTION(Scriptable)
-    Components::TransformComponent* GetTransform() const
+    TransformComponent* GetTransform() const
     {
         return m_transform;
     }
@@ -90,10 +95,9 @@ public:
      * @param p_name
      */
     FUNCTION(Scriptable)
-    void SetName(const std::string& p_name)
-    {
-        name = p_name;
-    }
+    // Out of line because it reports the rename to the owning scene, and the
+    // scene definition is not available where this class is declared.
+    void SetName(const std::string& p_name);
     /**
      * Returns true if the actor is not marked as destroyed
      */
@@ -101,7 +105,7 @@ public:
     {
         return !m_destroyed;
     }
-    SceneSystem::Scene* GetScene() const { return m_scene; }
+    Scene* GetScene() const { return m_scene; }
     /**
      * Defines a new tag for the actor
      * @param p_tag
@@ -109,7 +113,10 @@ public:
     FUNCTION(Scriptable)
     void SetTag(const std::string& p_tag)
     {
+        if (p_tag.empty() ? tag == "Untagged" : tag == p_tag)
+            return;
         tag = p_tag.empty() ? "Untagged" : p_tag;
+        MarkPropertiesChanged();
     }
     /**
      * Return the current tag of the actor
@@ -120,6 +127,29 @@ public:
         return tag;
     }
 
+    /**
+     * @brief Override the editor icon used for this object.
+     * @param id Registered icon ID, or an empty string to infer it from components.
+     */
+    FUNCTION()
+    void SetIconId(const std::string& id)
+    {
+        if (iconId == id)
+            return;
+        iconId = id;
+        MarkPropertiesChanged();
+    }
+
+    /**
+     * @brief Read the explicit editor icon selection.
+     * @return Stored icon ID or an empty string for automatic selection.
+     */
+    FUNCTION()
+    const std::string& GetIconId() const
+    {
+        return iconId;
+    }
+
     FUNCTION()
     void SetLayer(int p_layer)
     {
@@ -127,6 +157,7 @@ public:
         if (layer == clampedLayer)
             return;
         layer = clampedLayer;
+        MarkPropertiesChanged();
         MarkRenderStateChanged();
     }
 
@@ -135,6 +166,50 @@ public:
     {
         return layer;
     }
+
+    /**
+     * @brief Replace the static flags used by editor systems.
+     * @param flags Bitwise combination of StaticEditorFlags.
+     */
+    FUNCTION()
+    void SetStaticEditorFlags(int32_t flags)
+    {
+        if (staticEditorFlags == flags)
+            return;
+        staticEditorFlags = flags;
+        MarkPropertiesChanged();
+    }
+
+    /**
+     * @brief Read the static flags for this object.
+     * @return The stored mask, including legacy bits.
+     */
+    FUNCTION()
+    int32_t GetStaticEditorFlags() const
+    {
+        return staticEditorFlags;
+    }
+
+    /**
+     * @brief Set or clear the supported static flags, preserving unrecognized bits.
+     * @param enabled Whether to enable every flag.
+     */
+    FUNCTION()
+    void SetIsStatic(bool enabled)
+    {
+        SetStaticEditorFlags(enabled ? staticEditorFlags | StaticEditorFlags::All : staticEditorFlags & ~StaticEditorFlags::All);
+    }
+
+    /**
+     * @brief Check if any supported static flag is enabled.
+     * @return True for both partial and full masks.
+     */
+    FUNCTION()
+    bool GetIsStatic() const
+    {
+        return (GetStaticEditorFlags() & StaticEditorFlags::All) != 0;
+    }
+
     /**
      * Called when the actor enter in collision with another physical object
      * @param p_otherObject
@@ -201,8 +276,8 @@ public:
     /**
      * Returns the children of this actor
      */
-    std::vector<GameObject*>& GetChildren();
-    const std::vector<GameObject*>& GetChildren() const;
+    NLS::Vector<GameObject*, NLS::Base::AllocationCategory::Engine>& GetChildren();
+    const NLS::Vector<GameObject*, NLS::Base::AllocationCategory::Engine>& GetChildren() const;
 
     
 	/**
@@ -216,9 +291,31 @@ public:
      * @param p_sleeping
      */
     void SetSleeping(bool p_sleeping) { m_sleeping = p_sleeping; }
-    void SetEditorTransient(bool transient) { m_editorTransient = transient; }
+    void SetEditorTransient(bool transient)
+    {
+        if (m_editorTransient == transient)
+            return;
+        m_editorTransient = transient;
+        MarkPropertiesChanged();
+    }
     bool IsEditorTransient() const { return m_editorTransient; }
     uint64_t GetRenderStateRevision() const { return m_renderStateRevision; }
+    /**
+     * @brief Identifies changes to the object's own properties, independent of transform motion.
+     * @return Revision local to this object.
+     */
+    [[nodiscard]] uint64_t GetPropertyRevision() const
+    {
+        return m_propertyRevision;
+    }
+    /**
+     * @brief Tracks additions, removals and reordering of owned components.
+     * @return Revision of this object's component list.
+     */
+    [[nodiscard]] uint64_t GetComponentRevision() const
+    {
+        return m_componentRevision;
+    }
     bool HasAwaked() const { return m_awaked; }
     bool HasStarted() const { return m_started; }
     void SetSourceObjectKey(std::string sourceObjectKey)
@@ -300,10 +397,11 @@ public:
     void OnLateUpdate(float p_deltaTime);
 
 private:
-    friend class SceneSystem::Scene;
-    friend class Components::Component;
+    friend class Scene;
+    friend class Component;
+    friend class SortingGroupComponent;
 
-    void SetScene(SceneSystem::Scene* p_scene) { m_scene = p_scene; }
+    void SetScene(Scene* p_scene) { m_scene = p_scene; }
 
     /**
      * @brief Deleted copy constructor
@@ -318,8 +416,8 @@ private:
 
 public:
     /* Some events that are triggered when an action occur on the actor instance */
-    ::NLS::Event<::NLS::Engine::Components::Component*> ComponentAddedEvent;
-    ::NLS::Event<::NLS::Engine::Components::Component*> ComponentRemovedEvent;
+    ::NLS::Event<::NLS::Engine::Component*> ComponentAddedEvent;
+    ::NLS::Event<::NLS::Engine::Component*> ComponentRemovedEvent;
 
     /* Some events that are triggered when an action occur on any actor */
     static Event<GameObject&> DestroyedEvent;
@@ -329,7 +427,20 @@ public:
     static Event<GameObject&> DettachEvent;
 
 protected:
-    std::vector<std::unique_ptr<Components::Component>> m_vComponents;
+    std::vector<std::unique_ptr<Component>> m_vComponents;
+
+    // TypeID -> index into m_vComponents. Only the exact-type lookup is
+    // indexed; GetComponent(includeSubType) still walks the vector because a
+    // base-type query has to consider every derived component.
+    // Rebuilt lazily: AddComponent/RemoveComponent/MoveComponent mark it
+    // dirty instead of paying an update on every structural change.
+    /** @brief Invalidates the object's property data and the owning scene's hierarchy. */
+    void MarkPropertiesChanged();
+    /** @brief Invalidates the component lookup and membership revision before callbacks observe the change. */
+    void MarkComponentsChanged();
+    void RebuildComponentIndexIfDirty() const;
+    mutable std::unordered_map<meta::TypeID, size_t> m_componentIndex;
+    mutable bool m_componentIndexDirty = true;
     PROPERTY(DisplayName("Active"), Getter(GetActive), Setter(SetActive))
     bool active;
     PROPERTY(DisplayName("Name"), Getter(GetName), Setter(SetName))
@@ -337,8 +448,12 @@ protected:
     /* Settings */
     PROPERTY(DisplayName("Tag"), Getter(GetTag), Setter(SetTag))
     std::string tag;
+    PROPERTY(DisplayName("Icon"), Getter(GetIconId), Setter(SetIconId))
+    std::string iconId;
     PROPERTY(DisplayName("Layer"), Getter(GetLayer), Setter(SetLayer))
     int layer = 0;
+    PROPERTY(DisplayName("Static"), Getter(GetStaticEditorFlags), Setter(SetStaticEditorFlags))
+    int32_t staticEditorFlags = 0;
 
     /* Internal settings */
     bool m_destroyed = false;
@@ -348,13 +463,17 @@ protected:
     bool m_wasActive = false;
     bool m_editorTransient = false;
     uint64_t m_renderStateRevision = 1u;
+    uint64_t m_propertyRevision = 1u;
+    uint64_t m_componentRevision = 1u;
     std::string m_sourceObjectKey;
     std::string m_largeSceneHLODMetadataJson;
     /* Parenting system stuff */
     GameObject* m_parent = nullptr;
-    std::vector<GameObject*> m_children;
-    SceneSystem::Scene* m_scene = nullptr;
-    Components::TransformComponent* m_transform = nullptr;
+    NLS::Vector<GameObject*, NLS::Base::AllocationCategory::Engine> m_children;
+    Scene* m_scene = nullptr;
+    ::NLS::ListenerID m_sceneComponentAddedListener = ::NLS::InvalidListenerID;
+    ::NLS::ListenerID m_sceneComponentRemovedListener = ::NLS::InvalidListenerID;
+    TransformComponent* m_transform = nullptr;
 };
 
 } // namespace NLS::Engine

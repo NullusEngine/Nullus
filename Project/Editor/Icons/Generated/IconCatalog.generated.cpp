@@ -3,7 +3,7 @@
 
 #include "Icons/EditorIconCatalog.h"
 
-namespace NLS::Editor::Icons
+namespace NLS::Editor
 {
 const std::vector<IconDefinition>& GeneratedIconDefinitions()
 {
@@ -81,9 +81,9 @@ const std::vector<IconDefinition>& GeneratedIconDefinitions()
         [] {
             IconDefinition definition;
             definition.id = "editor.icon.asset.scene";
-            definition.kind = IconKind::Monochrome;
+            definition.kind = IconKind::Color;
             definition.defaultToken = IconToken::Large;
-            definition.themeable = true;
+            definition.themeable = false;
             definition.module = "editor";
             definition.glyph = 0;
             definition.aliases = {  };
@@ -304,6 +304,132 @@ const std::vector<IconDefinition>& GeneratedIconDefinitions()
         }(),
         [] {
             IconDefinition definition;
+            definition.id = "editor.icon.asset.animation-clip";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Large;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "asset", "file", "animation" };
+            definition.tiers = { 32, 64, 128 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.asset.animation-graph";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Large;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "asset", "file", "animation" };
+            definition.tiers = { 32, 64, 128 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.asset.blend-space";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Large;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "asset", "file", "animation" };
+            definition.tiers = { 32, 64, 128 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.asset.bone-mask";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Large;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "asset", "file", "animation" };
+            definition.tiers = { 32, 64, 128 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.asset.input-actions";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Large;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "asset", "file", "input" };
+            definition.tiers = { 32, 64, 128 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.asset.input-profile";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Large;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "asset", "file", "input" };
+            definition.tiers = { 32, 64, 128 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.asset.physics-material";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Large;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "asset", "file", "physics" };
+            definition.tiers = { 32, 64, 128 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.asset.collision-mesh";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Large;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "asset", "file", "physics" };
+            definition.tiers = { 32, 64, 128 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.asset.physics-shape";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Large;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "asset", "file", "physics" };
+            definition.tiers = { 32, 64, 128 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
             definition.id = "editor.icon.tool.play";
             definition.kind = IconKind::Monochrome;
             definition.defaultToken = IconToken::Small;
@@ -439,6 +565,104 @@ const std::vector<IconDefinition>& GeneratedIconDefinitions()
             definition.aliases = {  };
             definition.tags = { "scene", "light" };
             definition.tiers = { 128 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.toolbar.view";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "tool", "view" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.toolbar.transform";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "tool", "transform" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.cursor.fps-view";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "cursor", "scene-view" };
+            definition.tiers = { 32 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.cursor.orbit-view";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "cursor", "scene-view" };
+            definition.tiers = { 32 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.cursor.pan-view";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "cursor", "scene-view" };
+            definition.tiers = { 32 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.cursor.slide-arrow";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "cursor", "scene-view" };
+            definition.tiers = { 32 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.cursor.zoom";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "cursor", "scene-view" };
+            definition.tiers = { 32 };
             definition.deprecatedBy = "";
             return definition;
         }(),
@@ -626,6 +850,34 @@ const std::vector<IconDefinition>& GeneratedIconDefinitions()
         }(),
         [] {
             IconDefinition definition;
+            definition.id = "editor.icon.glyph.plus";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "glyph" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.glyph.bookmark";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "glyph" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
             definition.id = "editor.icon.generated.missing";
             definition.kind = IconKind::Color;
             definition.defaultToken = IconToken::Small;
@@ -766,6 +1018,34 @@ const std::vector<IconDefinition>& GeneratedIconDefinitions()
         }(),
         [] {
             IconDefinition definition;
+            definition.id = "editor.icon.toolbar.picking";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "toolbar", "scene" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.toolbar.picking.off";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "toolbar", "scene" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
             definition.id = "editor.icon.toolbar.camera";
             definition.kind = IconKind::Monochrome;
             definition.defaultToken = IconToken::Small;
@@ -816,6 +1096,286 @@ const std::vector<IconDefinition>& GeneratedIconDefinitions()
             definition.glyph = 0;
             definition.aliases = {  };
             definition.tags = { "toolbar", "scene" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.toolbar.lighting";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "toolbar", "scene", "lighting" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.toolbar.audio";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "toolbar", "scene", "audio" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.toolbar.2d.on";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "toolbar", "scene", "state", "on" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.toolbar.effects.on";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "toolbar", "scene", "effects", "state", "on" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.toolbar.lighting.on";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "toolbar", "scene", "lighting", "state", "on" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.toolbar.audio.on";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "toolbar", "scene", "audio", "state", "on" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.toolbar.orthographic";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "toolbar", "scene", "camera" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.toolbar.rgb";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "toolbar", "scene", "buffer" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.toolbar.alpha";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "toolbar", "scene", "buffer" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.inspector.lock";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "inspector", "lock" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.inspector.unlock";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "inspector", "lock" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.inspector.tag";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "inspector", "tag" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.inspector.layer";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "inspector", "layer" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.inspector.constrain-scale";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "inspector", "transform", "scale" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.glyph.filter-type";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "glyph", "filter" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.glyph.filter-label";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "glyph", "filter", "label" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.asset.folder-favorite";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Large;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "asset", "file", "favorite" };
+            definition.tiers = { 32, 64, 128 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.asset.folder-empty";
+            definition.kind = IconKind::Color;
+            definition.defaultToken = IconToken::Large;
+            definition.themeable = false;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "asset", "file", "folder" };
+            definition.tiers = { 32, 64, 128 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.glyph.foldout-collapsed";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "glyph", "foldout" };
+            definition.tiers = { 16, 32, 48 };
+            definition.deprecatedBy = "";
+            return definition;
+        }(),
+        [] {
+            IconDefinition definition;
+            definition.id = "editor.icon.glyph.foldout-expanded";
+            definition.kind = IconKind::Monochrome;
+            definition.defaultToken = IconToken::Small;
+            definition.themeable = true;
+            definition.module = "editor";
+            definition.glyph = 0;
+            definition.aliases = {  };
+            definition.tags = { "glyph", "foldout" };
             definition.tiers = { 16, 32, 48 };
             definition.deprecatedBy = "";
             return definition;

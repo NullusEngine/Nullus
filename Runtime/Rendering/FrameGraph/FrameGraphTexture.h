@@ -7,19 +7,21 @@
 #include "RenderDef.h"
 #include "Rendering/RHI/Core/RHIResource.h"
 
-namespace NLS::Render::FrameGraph
+namespace NLS::Render
 {
 	struct NLS_RENDER_API FrameGraphTexture
 	{
-		using Desc = NLS::Render::RHI::RHITextureDesc;
+		using Desc = NLS::Render::RHITextureDesc;
 
 		bool ownsResource = false;
-		std::shared_ptr<NLS::Render::RHI::RHITexture> explicitTexture;
-		std::shared_ptr<NLS::Render::RHI::RHITextureView> explicitView;
+		// True when this transient texture came from (and returns to) the pool.
+		bool pooledTransient = false;
+		std::shared_ptr<NLS::Render::RHITexture> explicitTexture;
+		std::shared_ptr<NLS::Render::RHITextureView> explicitView;
 
 		static FrameGraphTexture WrapExternal(
-			std::shared_ptr<NLS::Render::RHI::RHITexture> externalTexture,
-			std::shared_ptr<NLS::Render::RHI::RHITextureView> externalView = {})
+			std::shared_ptr<NLS::Render::RHITexture> externalTexture,
+			std::shared_ptr<NLS::Render::RHITextureView> externalView = {})
 		{
 			FrameGraphTexture texture;
 			texture.ownsResource = false;

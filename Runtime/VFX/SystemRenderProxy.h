@@ -15,7 +15,7 @@ public:
     SystemRenderProxy(const SystemRenderProxy&) = delete;
     SystemRenderProxy& operator=(const SystemRenderProxy&) = delete;
     [[nodiscard]] std::shared_ptr<const SystemRenderFrame> Prepare(
-        std::shared_ptr<Render::RHI::RHIDevice> device, const std::shared_ptr<const SystemFrame>& frame, std::string& error);
+        std::shared_ptr<Render::RHIDevice> device, const std::shared_ptr<const SystemFrame>& frame, std::string& error);
     [[nodiscard]] const std::shared_ptr<const CompiledSystem>& Program() const { return m_system; }
 
 private:

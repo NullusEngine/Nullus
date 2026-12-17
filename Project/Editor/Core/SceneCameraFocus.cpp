@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 namespace
 {
@@ -17,6 +17,74 @@ float ClampFocusDistance(const float distance)
 
     return std::max(distance, kMinimumFocusDistance);
 }
+}
+
+Maths::Quaternion RotateSceneCamera(const Maths::Quaternion& rotation, const Maths::Vector2& delta)
+{
+    const auto angleAxis = [](const Maths::Vector3& axis, float radians) {
+        const auto vector = axis * std::sin(radians * 0.5f);
+        return Maths::Quaternion{vector.x, vector.y, vector.z, std::cos(radians * 0.5f)};
+    };
+    // Screen right is opposite the camera transform's right in the viewport view matrix.
+    // The look binding already flips mouse Y, so restore the legacy FPS pitch direction here.
+    const auto pitch = angleAxis(rotation * Maths::Vector3::Right, -delta.y * 0.003f);
+    const auto yaw = angleAxis(Maths::Vector3::Up, -delta.x * 0.003f);
+    return Maths::Quaternion::Normalize(yaw * pitch * rotation);
+}
+
+float GetSceneCameraHalfHeight(float distance, float fov)
+{
+    return distance * std::tan(Maths::DegreesToRadians(std::clamp(fov, 1.0f, 179.0f)) * 0.5f);
+}
+
+float GetSceneCameraDistance(const float sceneViewSize, const float perspectiveFov)
+{
+    const float halfFovRadians = Maths::DegreesToRadians(std::clamp(perspectiveFov, 0.0001f, 179.0f) * 0.5f);
+    return ClampFocusDistance(sceneViewSize / std::sin(halfFovRadians));
+}
+
+float GetSceneCameraVerticalFov(const float perspectiveFov, const float aspect)
+{
+    const float fov = std::clamp(perspectiveFov, 0.0001f, 179.0f);
+    const float safeAspect = std::isfinite(aspect) && aspect > 0.0001f ? aspect : 1.0f;
+    const float aspectScale = safeAspect < 1.0f ? 1.0f / safeAspect : 1.0f;
+    const float tangent = std::tan(Maths::DegreesToRadians(fov * 0.5f)) * aspectScale;
+    return Maths::RadiansToDegrees(2.0f * std::atan(tangent));
+}
+
+float GetSceneCameraVerticalOrthoSize(const float sceneViewSize, const float aspect)
+{
+    const float safeAspect = std::isfinite(aspect) && aspect > 0.0001f ? aspect : 1.0f;
+    return sceneViewSize / std::min(1.0f, safeAspect);
+}
+
+float GetSceneCameraSizeFromVerticalSize(const float verticalSize, const float aspect,
+    const bool orthographic, const float perspectiveFov)
+{
+    const float safeAspect = std::isfinite(aspect) && aspect > 0.0001f ? aspect : 1.0f;
+    if (orthographic) return verticalSize * std::min(1.0f, safeAspect);
+    const float verticalFov = GetSceneCameraVerticalFov(perspectiveFov, safeAspect);
+    const float tangent = std::tan(Maths::DegreesToRadians(verticalFov * 0.5f));
+    const float neutralSine = std::sin(Maths::DegreesToRadians(std::clamp(perspectiveFov, 0.0001f, 179.0f) * 0.5f));
+    return verticalSize * neutralSine / tangent;
+}
+
+float GetSceneCameraSizeFromDistance(const float distance, const float perspectiveFov)
+{
+    return ClampFocusDistance(distance) *
+        std::sin(Maths::DegreesToRadians(std::clamp(perspectiveFov, 0.0001f, 179.0f) * 0.5f));
+}
+
+SceneCameraProjectionSample EvaluateSceneCameraProjection(const float sceneViewSize, const float perspectiveFov,
+    const float aspect, const float orthographicAmount)
+{
+    const float baseFov = std::clamp(perspectiveFov, 1.0f, 179.0f);
+    const float fov = baseFov * (1.0f - std::clamp(orthographicAmount, 0.0f, 1.0f));
+    const bool orthographic = fov <= 3.0f;
+    const float distance = orthographic ? ClampFocusDistance(sceneViewSize * 2.0f) :
+        GetSceneCameraDistance(sceneViewSize, fov);
+    return {GetSceneCameraVerticalFov(fov, aspect), distance,
+        GetSceneCameraVerticalOrthoSize(sceneViewSize, aspect), orthographic};
 }
 
 float GetMinimumSceneCameraFocusDistance()
@@ -35,7 +103,9 @@ SceneCameraFocusState EnsureSceneCameraFocus(
         return {
             p_focus.focusPoint,
             ClampFocusDistance(p_focus.focusDistance),
-            true
+            true,
+            p_focus.sceneViewSize,
+            p_focus.hasSceneViewSize
         };
     }
 
@@ -44,7 +114,9 @@ SceneCameraFocusState EnsureSceneCameraFocus(
     return {
         p_cameraPosition + forward * distance,
         distance,
-        true
+        true,
+        p_focus.sceneViewSize,
+        p_focus.hasSceneViewSize
     };
 }
 
@@ -58,7 +130,9 @@ SceneCameraFocusState UpdateSceneCameraFocusAfterRotation(
     return {
         p_cameraPosition + forward * distance,
         distance,
-        true
+        true,
+        p_focus.sceneViewSize,
+        p_focus.hasSceneViewSize
     };
 }
 
@@ -69,7 +143,9 @@ SceneCameraFocusState UpdateSceneCameraFocusAfterPan(
     return {
         p_focus.focusPoint + p_worldDelta,
         ClampFocusDistance(p_focus.focusDistance),
-        true
+        true,
+        p_focus.sceneViewSize,
+        p_focus.hasSceneViewSize
     };
 }
 
@@ -80,7 +156,9 @@ SceneCameraFocusState UpdateSceneCameraFocusAfterZoom(
     return {
         p_focus.focusPoint,
         ClampFocusDistance(Maths::Vector3::Distance(p_cameraPosition, p_focus.focusPoint)),
-        true
+        true,
+        p_focus.sceneViewSize,
+        false
     };
 }
 

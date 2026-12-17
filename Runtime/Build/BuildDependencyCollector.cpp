@@ -1,19 +1,19 @@
 #include "BuildDependencyCollector.h"
 
+#include "Filesystem/FileSystemQuery.h"
+
 #include "BuildFileUtils.h"
 #include "BuildReport.h"
 
-#include "Assets/ArtifactDatabase.h"
+#include "Assets/ImportedAssetDB.h"
 #include "Assets/ArtifactManifest.h"
 #include "Assets/AssetMeta.h"
-#include "Engine/Assets/PrefabAsset.h"
-#include "Engine/Serialize/ObjectGraphReader.h"
+#include "Assets/AssetTypeRegistry.h"
 #include "Guid.h"
 #include "CookTypes.h"
 
 #include <algorithm>
 #include <cctype>
-#include <deque>
 #include <map>
 #include <queue>
 #include <set>
@@ -25,15 +25,14 @@ namespace NLS::Build
 {
 namespace
 {
-using NLS::Core::Assets::ArtifactDatabase;
-using NLS::Core::Assets::ArtifactDatabaseRecord;
-using NLS::Core::Assets::ArtifactManifest;
-using NLS::Core::Assets::AssetDependencyKind;
-using NLS::Core::Assets::AssetId;
-using NLS::Core::Assets::AssetMeta;
-using NLS::Core::Assets::GetAssetMetaPath;
-using NLS::Engine::Assets::RuntimeAssetRef;
-using NLS::Engine::Assets::RuntimeManifestBuilder;
+using NLS::Core::ImportedAssetDB;
+using NLS::Core::ArtifactDatabaseRecord;
+using NLS::Core::ArtifactManifest;
+using NLS::Core::AssetId;
+using NLS::Core::AssetMeta;
+using NLS::Core::GetAssetMetaPath;
+using NLS::Engine::RuntimeAssetRef;
+using NLS::Engine::RuntimeManifestBuilder;
 
 std::string ToLower(std::string value)
 {
@@ -60,30 +59,15 @@ std::string ReferenceText(const RuntimeAssetRef& reference)
     return reference.assetId.ToString() + ":" + reference.subAssetKey;
 }
 
-bool IsBuildDependencyKind(const AssetDependencyKind kind)
-{
-    return kind == AssetDependencyKind::ImportedArtifact ||
-        kind == AssetDependencyKind::PrefabBase ||
-        kind == AssetDependencyKind::NestedPrefab;
-}
-
-std::optional<RuntimeAssetRef> ToRuntimeRef(const NLS::Core::Assets::AssetDependencyRecord& dependency)
-{
-    if (!IsBuildDependencyKind(dependency.kind) || dependency.hashOrVersion.empty())
-        return std::nullopt;
-    const auto guid = NLS::Guid::TryParse(dependency.value);
-    if (!guid.has_value())
-        return std::nullopt;
-    return RuntimeAssetRef {AssetId(*guid), dependency.hashOrVersion};
-}
-
 std::vector<std::filesystem::path> EnumerateAssetFiles(
     const std::filesystem::path& root,
     const bool recursive)
 {
     std::vector<std::filesystem::path> files;
+    // Control flow only: anything that is not a readable directory yields no files, matching the
+    // previous behaviour. The error_code below is kept because the iterator reuses it.
     std::error_code error;
-    if (!std::filesystem::is_directory(root, error))
+    if (!NLS::Core::FilesystemQuery::IsDirectory(root).value)
         return files;
     if (recursive)
     {
@@ -190,8 +174,9 @@ std::optional<AssetId> BuildDependencyCollector::LoadAssetIdForPath(
     for (const auto& candidate : candidates)
     {
         const auto metaPath = GetAssetMetaPath(candidate);
-        std::error_code metaError;
-        if (!std::filesystem::is_regular_file(metaPath, metaError))
+        // Control flow only: anything that is not a readable .meta file is skipped, which is what
+        // the previous error_code check also did.
+        if (!NLS::Core::FilesystemQuery::IsRegularFile(metaPath).value)
             continue;
         const auto meta = AssetMeta::Load(metaPath);
         if (meta.has_value() && meta->id.IsValid())
@@ -213,7 +198,7 @@ bool BuildDependencyCollector::Collect(
 {
     result = {};
 
-    ArtifactDatabase database;
+    ImportedAssetDB database;
     if (!database.Load(artifactDatabasePath))
     {
         report.AddDiagnostic(
@@ -228,11 +213,10 @@ bool BuildDependencyCollector::Collect(
         ? DefaultArtifactPlatform(profile.target.platform)
         : profile.target.artifactPlatform;
 
-    // 1. Duplicate GUID detection and a GUID → source path/type index used to
-    // scan raw scene and prefab documents. Two source assets sharing an id make
+    // 1. Duplicate GUID detection and a GUID → source path index used by keep
+    // rules. Two source assets sharing an id make
     // runtime resolution ambiguous, so the build stops instead of guessing.
     std::unordered_map<std::string, std::filesystem::path> sourceByGuid;
-    std::unordered_map<std::string, NLS::Core::Assets::AssetType> typeByGuid;
     {
         std::unordered_map<std::string, std::string> idToSource;
         auto metadata = EnumerateAssetFiles(projectAssetsPath,true);
@@ -265,19 +249,13 @@ bool BuildDependencyCollector::Collect(
             auto sourcePath = metaFile;
             sourcePath.replace_extension();
             sourceByGuid.emplace(idText, std::filesystem::absolute(sourcePath));
-            auto assetType = meta->assetType;
-            if (assetType == NLS::Core::Assets::AssetType::Unknown)
-                assetType = NLS::Core::Assets::InferAssetType(sourcePath);
-            typeByGuid.emplace(idText, assetType);
         }
         if (report.HasErrors())
             return false;
     }
 
-    // 2. Roots: the start scene document, explicit keep rules, and every asset
-    // referenced by the raw scene/prefab graph. Scenes and prefabs are shipped
-    // as source documents; their referenced assets must resolve to cooked
-    // artifacts for the target platform.
+    // Roots are the start scene and explicit keep rules. Cooked manifests carry
+    // the complete transitive dependency closure.
     std::vector<std::pair<RuntimeAssetRef, std::string>> roots;
     std::set<std::string> seenRoots;
     const auto addRoot = [&roots, &seenRoots](const RuntimeAssetRef& reference, const std::string& reason)
@@ -287,86 +265,15 @@ bool BuildDependencyCollector::Collect(
             roots.emplace_back(reference, reason);
     };
 
-    const auto findCookedRecord = [&database, &targetPlatform](
-        const AssetId& assetId,
-        const int64_t localIdentifierInFile,
-        const bool requireCooked) -> const ArtifactDatabaseRecord*
+    const auto findCookedRecord = [&](const AssetId& assetId) -> const ArtifactDatabaseRecord*
     {
-        const ArtifactDatabaseRecord* primary = nullptr;
         for (const auto* record : database.FindBySource(assetId))
         {
-            if (record == nullptr || record->targetPlatform != targetPlatform)
-                continue;
-            if (requireCooked &&
-                (record->status != NLS::Core::Assets::ArtifactRecordStatus::UpToDate ||
-                    record->artifactPath.empty()))
-            {
-                continue;
-            }
-            if (localIdentifierInFile != 0 &&
-                NLS::Engine::Serialize::MakeLocalIdentifierInFile(assetId.GetGuid(), record->subAssetKey) ==
-                    localIdentifierInFile)
-            {
+            if (record->targetPlatform == targetPlatform && record->subAssetKey == record->primarySubAssetKey &&
+                record->status == NLS::Core::ArtifactRecordStatus::UpToDate && !record->artifactPath.empty())
                 return record;
-            }
-            if (record->primarySubAssetKey == record->subAssetKey)
-                primary = record;
-            else if (primary == nullptr)
-                primary = record;
         }
-        return primary;
-    };
-
-    std::deque<std::filesystem::path> documentsToScan;
-    std::set<std::string> queuedDocuments;
-    std::map<std::string, std::string> rawDocumentReasons;
-    const auto addRawDocument = [&](const std::filesystem::path& path, const std::string& reason)
-    {
-        const auto normalized = std::filesystem::absolute(path).lexically_normal();
-        const auto key = normalized.generic_string();
-        rawDocumentReasons.emplace(key, reason);
-        if (queuedDocuments.insert(key).second)
-            documentsToScan.push_back(normalized);
-    };
-
-    const auto addReferencedAsset = [&](const NLS::Engine::Serialize::ObjectIdentifier& identifier,
-                                        const std::string& reason) -> bool
-    {
-        if (!identifier.guid.IsValid())
-            return true;
-        const auto guidText = identifier.guid.ToString();
-        const auto typeIt = typeByGuid.find(guidText);
-        const auto isDocument = typeIt != typeByGuid.end() &&
-            (typeIt->second == NLS::Core::Assets::AssetType::Prefab ||
-                typeIt->second == NLS::Core::Assets::AssetType::Scene);
-        if (isDocument)
-        {
-            const auto sourceIt = sourceByGuid.find(guidText);
-            if (sourceIt != sourceByGuid.end())
-                addRawDocument(sourceIt->second, reason);
-            // A cooked prefab artifact is optional at runtime but contributes
-            // prewarm dependency edges when the editor produced one.
-            if (const auto* record = findCookedRecord(AssetId(identifier.guid), identifier.localIdentifierInFile, false);
-                record != nullptr)
-            {
-                addRoot({AssetId(identifier.guid), record->subAssetKey}, "document-of:" + guidText);
-            }
-            return true;
-        }
-
-        const auto* record = findCookedRecord(AssetId(identifier.guid), identifier.localIdentifierInFile, true);
-        if (record == nullptr)
-        {
-            report.AddDiagnostic(
-                DiagnosticSeverity::Error,
-                "build-reference-not-cooked",
-                "A scene or prefab references an asset that has no up-to-date cooked artifact for target '" +
-                    targetPlatform + "'. Run 'NullusBuild bake' or import the asset first.",
-                guidText);
-            return false;
-        }
-        addRoot({AssetId(identifier.guid), record->subAssetKey}, reason);
-        return true;
+        return nullptr;
     };
 
     auto startSceneRelative = NormalizeRelative(profile.startScene);
@@ -382,8 +289,11 @@ bool BuildDependencyCollector::Collect(
     }
 
     const auto startScenePath = projectAssetsPath / std::filesystem::path(startSceneRelative);
-    std::error_code sceneError;
-    if (!std::filesystem::is_regular_file(startScenePath, sceneError))
+    // The previous code reported every failure as "missing". A scene that exists but cannot be
+    // read is a different problem, and the diagnostic now has the reason to say which.
+    const NLS::Core::StatusResult sceneIsFile =
+        NLS::Core::FilesystemQuery::IsRegularFile(startScenePath);
+    if (!sceneIsFile.Ok() || !sceneIsFile.value)
     {
         report.AddDiagnostic(
             DiagnosticSeverity::Error,
@@ -392,45 +302,30 @@ bool BuildDependencyCollector::Collect(
             startScenePath.string());
         return false;
     }
-    if (NLS::Core::Assets::InferAssetType(startScenePath) == NLS::Core::Assets::AssetType::ECSScene)
+    std::string startSceneError;
+    const bool ecs = NLS::Core::InferAssetType(startScenePath) == NLS::Core::AssetType::ECSScene;
+    const auto id = LoadAssetIdForPath(projectAssetsPath, startSceneRelative, &startSceneError);
+    const auto* record = id ? findCookedRecord(*id) : nullptr;
+    if (!record || record->artifactType != (ecs ? NLS::Core::ArtifactType::ECSScene : NLS::Core::ArtifactType::Scene) || record->loaderId != (ecs ? "ecs-scene" : "scene"))
     {
-        std::string error;
-        const auto id = LoadAssetIdForPath(projectAssetsPath, startSceneRelative, &error);
-        const auto* record = id ? findCookedRecord(*id, 0, true) : nullptr;
-        if (!record || record->artifactType != NLS::Core::Assets::ArtifactType::ECSScene || record->loaderId != "ecs-scene")
-        {
-            report.AddDiagnostic(DiagnosticSeverity::Error, "build-ecs-start-scene-not-cooked",
-                "The ECS start scene requires a valid .meta and an up-to-date ECS scene artifact for target '" + targetPlatform + "'.",
-                error.empty() ? startScenePath.string() : error);
-            return false;
-        }
-        addRoot({*id, record->subAssetKey}, "start-scene");
+        report.AddDiagnostic(DiagnosticSeverity::Error,
+            ecs ? "build-ecs-start-scene-not-cooked" : "build-start-scene-not-cooked",
+            "The start scene requires an up-to-date cooked artifact for target '" + targetPlatform + "'.",
+            startSceneError.empty() ? startScenePath.string() : startSceneError);
+        return false;
     }
-    else addRawDocument(startScenePath, "start-scene");
+    addRoot({*id, record->subAssetKey}, "start-scene");
 
-    // Keep rules add documents or cooked roots. A rule may name a GUID, a file,
-    // a directory, or a wildcard pattern.
+    // Keep rules may name a GUID, a file, a directory, or a wildcard pattern.
     const auto addRuleAsset = [&](const std::filesystem::path& sourcePath, const std::string& ruleReason) -> bool
     {
-        std::error_code metaError;
-        const auto metaPath = GetAssetMetaPath(sourcePath);
-        const auto meta = AssetMeta::Load(metaPath);
-        auto assetType = meta.has_value() ? meta->assetType : NLS::Core::Assets::AssetType::Unknown;
-        if (assetType == NLS::Core::Assets::AssetType::Unknown)
-            assetType = NLS::Core::Assets::InferAssetType(sourcePath);
-
-        if (assetType == NLS::Core::Assets::AssetType::Prefab ||
-            assetType == NLS::Core::Assets::AssetType::Scene)
-        {
-            addRawDocument(sourcePath, ruleReason);
-            if (meta.has_value() && meta->id.IsValid())
-            {
-                if (const auto* record = findCookedRecord(meta->id, 0, false); record != nullptr)
-                    addRoot({meta->id, record->subAssetKey}, ruleReason);
-            }
+        const auto meta = AssetMeta::Load(GetAssetMetaPath(sourcePath));
+        const auto* descriptor = meta
+            ? NLS::Core::FindAssetTypeDescriptor(meta->assetTypeId.View()) : nullptr;
+        if (!descriptor)
+            descriptor = NLS::Core::FindAssetTypeDescriptor(sourcePath);
+        if (descriptor && descriptor->Has(NLS::Core::AssetTypeCapability::BuildOnly))
             return true;
-        }
-
         if (!meta.has_value() || !meta->id.IsValid())
         {
             report.AddDiagnostic(
@@ -440,7 +335,7 @@ bool BuildDependencyCollector::Collect(
                 sourcePath.string());
             return false;
         }
-        const auto* record = findCookedRecord(meta->id, 0, true);
+        const auto* record = findCookedRecord(meta->id);
         if (record == nullptr)
         {
             report.AddDiagnostic(
@@ -454,11 +349,11 @@ bool BuildDependencyCollector::Collect(
         addRoot({meta->id, record->subAssetKey}, ruleReason);
         return true;
     };
-    (void)addRuleAsset;
 
     for (const auto& rule : profile.keepAssetPaths)
     {
-        const auto trimmed = NormalizeRelative(rule);
+        auto trimmed = NormalizeRelative(rule);
+        if (trimmed.rfind("Assets/",0)==0) trimmed.erase(0,7);
         if (trimmed.empty())
             continue;
         const auto ruleReason = "keep-rule:" + trimmed;
@@ -470,7 +365,7 @@ bool BuildDependencyCollector::Collect(
                 if (addRuleAsset(sourceIt->second, ruleReason))
                     continue;
             }
-            const auto* record = findCookedRecord(AssetId(*guid), 0, true);
+            const auto* record = findCookedRecord(AssetId(*guid));
             if (record != nullptr)
             {
                 addRoot({AssetId(*guid), record->subAssetKey}, ruleReason);
@@ -485,8 +380,7 @@ bool BuildDependencyCollector::Collect(
         }
 
         const auto fullPath = projectAssetsPath / std::filesystem::path(trimmed);
-        std::error_code error;
-        if (std::filesystem::is_directory(fullPath, error))
+        if (NLS::Core::FilesystemQuery::IsDirectory(fullPath).value)
         {
             for (const auto& file : EnumerateAssetFiles(fullPath, true))
             {
@@ -496,7 +390,9 @@ bool BuildDependencyCollector::Collect(
             }
             continue;
         }
-        if (std::filesystem::is_regular_file(fullPath, error) ||
+        // A positive query: the wildcard case below is handled regardless, so only the
+        // true branch matters here and a failed query is equivalent to a false one.
+        if (NLS::Core::FilesystemQuery::IsRegularFile(fullPath).value ||
             HasWildcard(trimmed))
         {
             if (!HasWildcard(trimmed))
@@ -526,79 +422,20 @@ bool BuildDependencyCollector::Collect(
             trimmed);
     }
 
-    // 3. Scan raw scene/prefab documents and resolve their asset references.
-    while (!documentsToScan.empty())
-    {
-        const auto documentPath = documentsToScan.front();
-        documentsToScan.pop_front();
-        const auto documentKey = documentPath.generic_string();
-
-        const auto text = ReadTextFileOrEmpty(documentPath);
-        auto document = text.empty()
-            ? std::nullopt
-            : NLS::Engine::Serialize::ObjectGraphReader::Read(text);
-        if (!document.has_value())
-        {
-            report.AddDiagnostic(
-                DiagnosticSeverity::Error,
-                documentKey == std::filesystem::absolute(startScenePath).lexically_normal().generic_string()
-                    ? "build-start-scene-invalid"
-                    : "build-document-invalid",
-                "The serialized scene/prefab document could not be parsed.",
-                documentPath.string());
-            continue;
-        }
-
-        std::vector<NLS::Engine::Serialize::ObjectIdentifier> references =
-            NLS::Engine::Assets::CollectPrefabAssetReferences(*document);
-        for (const auto& instance : document->prefabInstances)
-            references.push_back(instance.sourcePrefab);
-
-        std::sort(
-            references.begin(),
-            references.end(),
-            [](const auto& lhs, const auto& rhs) { return lhs.guid.ToString() < rhs.guid.ToString(); });
-        references.erase(
-            std::unique(
-                references.begin(),
-                references.end(),
-                [](const auto& lhs, const auto& rhs)
-                {
-                    return lhs.guid == rhs.guid &&
-                        lhs.localIdentifierInFile == rhs.localIdentifierInFile;
-                }),
-            references.end());
-
-        const auto reason = rawDocumentReasons[documentKey];
-        for (const auto& reference : references)
-            (void)addReferencedAsset(reference, reason + ":reference");
-    }
-
-    // 3. Dependency closure for every root at the target platform.
+    // Dependency closure for every root at the target platform.
     RuntimeManifestBuilder builder;
-    std::map<std::string, std::vector<RuntimeAssetRef>> dependenciesBySource;
+    std::unordered_set<AssetId> addedManifests;
     for (const auto& record : database.GetRecords())
     {
         if (record.targetPlatform != targetPlatform ||
-            record.status != NLS::Core::Assets::ArtifactRecordStatus::UpToDate)
+            record.status != NLS::Core::ArtifactRecordStatus::UpToDate)
         {
             continue;
         }
-        const auto key = record.sourceAssetId.ToString();
-        if (dependenciesBySource.find(key) != dependenciesBySource.end())
+        if (!addedManifests.insert(record.sourceAssetId).second)
             continue;
-        auto manifest = database.BuildManifestForSource(record.sourceAssetId, targetPlatform);
-        if (!manifest.has_value())
-            continue;
-        std::vector<RuntimeAssetRef> dependencies;
-        for (const auto& dependency : manifest->dependencies)
-        {
-            const auto reference = ToRuntimeRef(dependency);
-            if (reference.has_value())
-                dependencies.push_back(*reference);
-        }
-        dependenciesBySource[key] = std::move(dependencies);
-        builder.AddArtifactManifest(std::move(*manifest));
+        if (auto manifest = database.BuildManifestForSource(record.sourceAssetId, targetPlatform))
+            builder.AddArtifactManifest(std::move(*manifest));
     }
 
     std::vector<RuntimeAssetRef> rootRefs;
@@ -617,13 +454,13 @@ bool BuildDependencyCollector::Collect(
     // artifact whenever the reachable content contains Sprites, including
     // Sprite assets kept for objects that scripts create at runtime.
     if (std::any_of(buildResult.manifest.entries.begin(), buildResult.manifest.entries.end(), [](const auto& entry)
-        { return entry.artifactType == NLS::Core::Assets::ArtifactType::Sprite; }))
+        { return entry.artifactType == NLS::Core::ArtifactType::Sprite; }))
     {
         const AssetId shaderId(NLS::Cook::MakeEngineAssetGuid("Assets/Engine/Shaders/ShaderLab/SpriteUnlit.shader"));
         const RuntimeAssetRef shader{shaderId,"shader:SpriteUnlit"};
         const auto* record=database.Find(shaderId,shader.subAssetKey,targetPlatform);
-        if (!record || record->status != NLS::Core::Assets::ArtifactRecordStatus::UpToDate ||
-            record->artifactType != NLS::Core::Assets::ArtifactType::Shader)
+        if (!record || record->status != NLS::Core::ArtifactRecordStatus::UpToDate ||
+            record->artifactType != NLS::Core::ArtifactType::Shader)
         {
             report.AddDiagnostic(DiagnosticSeverity::Error,"build-sprite-shader-not-cooked",
                 "Sprite content requires the cooked built-in SpriteUnlit shader for the selected target.",targetPlatform);
@@ -657,7 +494,7 @@ bool BuildDependencyCollector::Collect(
     for (const auto& diagnostic : buildResult.diagnostics.GetItems())
     {
         report.AddDiagnostic(
-            diagnostic.severity == NLS::Core::Assets::ImportDiagnosticSeverity::Error
+            diagnostic.severity == NLS::Core::ImportDiagnosticSeverity::Error
                 ? DiagnosticSeverity::Error
                 : DiagnosticSeverity::Warning,
             diagnostic.code,
@@ -667,29 +504,40 @@ bool BuildDependencyCollector::Collect(
     if (report.HasErrors())
         return false;
 
-    // 4. Attribute every reachable reference to the root that introduced it so
-    // the build report explains why each asset is included.
+    // Report reasons from the same edges that are written to the package.
     {
-        std::queue<std::pair<RuntimeAssetRef, std::string>> pending;
-        for (const auto& reference : rootRefs)
-            pending.push({reference, reasonByReference[ReferenceText(reference)]});
+        std::unordered_map<RuntimeAssetRef, const NLS::Engine::RuntimeAssetManifestEntry*> byReference;
+        std::unordered_map<AssetId, const NLS::Engine::RuntimeAssetManifestEntry*> primary;
+        for (const auto& entry : buildResult.manifest.entries)
+        {
+            byReference.emplace(RuntimeAssetRef{entry.assetId, entry.subAssetKey}, &entry);
+            if (entry.primary)
+                primary.emplace(entry.assetId, &entry);
+        }
 
+        std::queue<RuntimeAssetRef> pending;
+        for (const auto& reference : buildResult.manifest.roots)
+            pending.push(reference);
         while (!pending.empty())
         {
-            const auto [reference, reason] = pending.front();
+            const auto reference = pending.front();
             pending.pop();
-            const auto key = reference.assetId.ToString();
-            const auto found = dependenciesBySource.find(key);
-            if (found == dependenciesBySource.end())
+            const auto found = byReference.find(reference);
+            if (found == byReference.end())
                 continue;
-            for (const auto& dependency : found->second)
+            const auto reason = reasonByReference.at(ReferenceText(reference)) == "start-scene"
+                ? std::string("start-scene:reference") : "dependency-of:" + reference.subAssetKey;
+            for (auto dependency : found->second->dependencies)
             {
-                const auto dependencyKey = ReferenceText(dependency);
-                if (reasonByReference.find(dependencyKey) != reasonByReference.end())
-                    continue;
-                std::string childReason = "dependency-of:" + reference.subAssetKey;
-                reasonByReference[dependencyKey] = childReason;
-                pending.push({dependency, std::move(childReason)});
+                if (dependency.subAssetKey.empty())
+                {
+                    const auto entry = primary.find(dependency.assetId);
+                    if (entry == primary.end())
+                        continue;
+                    dependency.subAssetKey = entry->second->subAssetKey;
+                }
+                if (reasonByReference.emplace(ReferenceText(dependency), reason).second)
+                    pending.push(std::move(dependency));
             }
         }
     }
@@ -702,17 +550,26 @@ bool BuildDependencyCollector::Collect(
     for (const auto& entry : result.manifest.entries)
     {
         const auto hostPath = ResolveArtifactHostPath(projectRoot, entry.artifactPath);
-        std::error_code sizeError;
-        const auto size = std::filesystem::file_size(hostPath, sizeError);
-        if (sizeError)
+        // A typed query rather than a bare file_size: the previous code reported every failure as
+        // "file is missing", which is wrong for a permission error or an I/O fault on a file that is
+        // present. The reason now decides the diagnostic.
+        std::string sizeDiagnostics;
+        const NLS::Core::QueryResult<uint64_t> sizeResult =
+            NLS::Core::FilesystemQuery::FileSize(hostPath, &sizeDiagnostics);
+        if (!sizeResult.Ok())
         {
+            const bool missing = sizeResult.error == NLS::Core::kFileSystemErrorNotFound;
             report.AddDiagnostic(
                 DiagnosticSeverity::Error,
-                "build-artifact-file-missing",
-                "Cooked artifact file is missing for asset '" + entry.assetId.ToString() + "'.",
+                missing ? "build-artifact-file-missing" : "build-artifact-file-unreadable",
+                missing
+                    ? "Cooked artifact file is missing for asset '" + entry.assetId.ToString() + "'."
+                    : "Cooked artifact file could not be read for asset '" + entry.assetId.ToString() +
+                        "' (" + NLS::Core::FilesystemQuery::DescribeError(sizeResult.error) + ").",
                 hostPath.string());
             continue;
         }
+        const auto size = sizeResult.value;
         CollectedArtifact artifact;
         artifact.reference = ReferenceText({entry.assetId, entry.subAssetKey});
         artifact.artifactPath = entry.artifactPath;
@@ -739,10 +596,13 @@ bool BuildDependencyCollector::Collect(
             const auto normalized = std::filesystem::absolute(path).lexically_normal();
             if (!rawFilesSeen.insert(normalized.generic_string()).second)
                 return;
-            std::error_code sizeError;
-            const auto size = std::filesystem::file_size(path, sizeError);
-            if (sizeError)
+            // A zero-byte file is a valid raw file with size 0, so the query result decides,
+            // not the value -- `if (size == 0) return;` here would silently drop empty files.
+            const NLS::Core::QueryResult<uint64_t> sizeResult =
+                NLS::Core::FilesystemQuery::FileSize(path);
+            if (!sizeResult.Ok())
                 return;
+            const auto size = sizeResult.value;
             CollectedRawFile file;
             file.hostPath = path;
             file.size = size;
@@ -753,18 +613,19 @@ bool BuildDependencyCollector::Collect(
         for (const auto& file : EnumerateAssetFiles(projectAssetsPath, true))
         {
             const auto extension = ToLower(file.extension().string());
-            if (rawExtensions.find(extension) != rawExtensions.end())
+            const auto* descriptor = NLS::Core::FindAssetTypeDescriptor(file);
+            const bool hasRuntimeArtifactRoute = descriptor != nullptr &&
+                descriptor->Has(NLS::Core::AssetTypeCapability::RuntimeLoad);
+            if (!hasRuntimeArtifactRoute && rawExtensions.find(extension) != rawExtensions.end())
                 addRawFile(file, "raw-asset");
         }
-        for (const auto& [rawPath, reason] : rawDocumentReasons)
-            addRawFile(std::filesystem::path(rawPath), reason);
     }
 
     // 7. Explicit pack selections become separate packages. Shared
     // dependencies stay in the base package.
     if (!profile.assetPackSelections.empty())
     {
-        std::vector<NLS::Engine::Assets::AssetPackBuildInput> packInputs;
+        std::vector<NLS::Engine::AssetPackBuildInput> packInputs;
         for (const auto& selection : profile.assetPackSelections)
         {
             const auto separator = selection.find(':');
@@ -778,8 +639,11 @@ bool BuildDependencyCollector::Collect(
                 continue;
 
             const auto packDirectory = projectAssetsPath / std::filesystem::path(packName);
-            std::error_code packError;
-            if (!std::filesystem::is_directory(packDirectory, packError))
+            // A permission failure on a directory that EXISTS is not "missing"; reporting it as
+            // such sends the author looking for an Assets directory that is already there.
+            const NLS::Core::StatusResult packIsDirectory =
+                NLS::Core::FilesystemQuery::IsDirectory(packDirectory);
+            if (!packIsDirectory.Ok() || !packIsDirectory.value)
             {
                 report.AddDiagnostic(
                     DiagnosticSeverity::Error,
@@ -803,7 +667,12 @@ bool BuildDependencyCollector::Collect(
         if (!packInputs.empty())
         {
             auto packResult = builder.BuildAssetPacks(packInputs, targetPlatform);
-            result.manifest.assetPacks = packResult.manifest.assetPacks;
+            if (packResult.diagnostics.HasErrors())
+            {
+                report.AddDiagnostic(DiagnosticSeverity::Error, "build-asset-pack-invalid", "An asset pack contains unresolved dependencies.", profile.id);
+                return false;
+            }
+            result.manifest.assetPacks = std::move(packResult.manifest.assetPacks);
 
             for (const auto& pack : result.manifest.assetPacks)
             {
@@ -827,35 +696,47 @@ bool BuildDependencyCollector::Collect(
                     const auto existing = std::find_if(
                         result.manifest.entries.begin(),
                         result.manifest.entries.end(),
-                        [&packEntry](const NLS::Engine::Assets::RuntimeAssetManifestEntry& entry)
+                        [&packEntry](const NLS::Engine::RuntimeAssetManifestEntry& entry)
                         {
                             return entry.assetId == packEntry.reference.assetId &&
                                 entry.subAssetKey == packEntry.reference.subAssetKey;
                         });
                     if (existing != result.manifest.entries.end())
                         continue;
-                    NLS::Engine::Assets::RuntimeAssetManifestEntry entry;
-                    entry.assetId = packEntry.reference.assetId;
-                    entry.subAssetKey = packEntry.reference.subAssetKey;
-                    entry.artifactType = packEntry.artifactType;
-                    entry.loaderId = packEntry.loaderId;
-                    entry.artifactPath = packEntry.artifactPath;
-                    entry.contentHash = packEntry.contentHash;
-                    entry.dependencies = packEntry.dependencies;
-                    result.manifest.entries.push_back(std::move(entry));
+                    const auto imported = std::find_if(packResult.manifest.entries.begin(), packResult.manifest.entries.end(), [&](const auto& entry)
+                                                       { return entry.Reference() == packEntry.reference; });
+                    if (imported == packResult.manifest.entries.end())
+                    {
+                        report.AddDiagnostic(DiagnosticSeverity::Error, "build-asset-pack-missing-entry", "Selected asset pack has an unindexed object.", pack.packName);
+                        return false;
+                    }
+                    result.manifest.entries.push_back(*imported);
 
                     const auto hostPath = ResolveArtifactHostPath(projectRoot, packEntry.artifactPath);
-                    std::error_code sizeError;
-                    const auto size = std::filesystem::file_size(hostPath, sizeError);
-                    if (sizeError)
+                    // A present-but-unreadable file is a different problem from an absent one;
+                    // reporting both as "missing" sends the reader looking for a file that is
+                    // exactly where they left it.
+                    std::string sizeDiagnostics;
+                    const NLS::Core::QueryResult<uint64_t> sizeResult =
+                        NLS::Core::FilesystemQuery::FileSize(hostPath, &sizeDiagnostics);
+                    if (!sizeResult.Ok())
                     {
+                        const bool missing =
+                            sizeResult.error == NLS::Core::kFileSystemErrorNotFound;
                         report.AddDiagnostic(
                             DiagnosticSeverity::Error,
-                            "build-artifact-file-missing",
-                            "Cooked artifact file is missing for asset pack entry.",
+                            missing ? "build-artifact-file-missing"
+                                    : "build-artifact-file-unreadable",
+                            missing
+                                ? "Cooked artifact file is missing for asset pack entry."
+                                : std::string("Cooked artifact file could not be read for asset "
+                                    "pack entry (") +
+                                    NLS::Core::FilesystemQuery::DescribeError(sizeResult.error) +
+                                    ").",
                             hostPath.string());
                         continue;
                     }
+                    const auto size = sizeResult.value;
                     CollectedArtifact artifact;
                     artifact.reference = ReferenceText(packEntry.reference);
                     artifact.artifactPath = packEntry.artifactPath;

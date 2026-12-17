@@ -6,7 +6,7 @@
 #include "Rendering/Context/FrameSubmissionTelemetry.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     class Driver;
 

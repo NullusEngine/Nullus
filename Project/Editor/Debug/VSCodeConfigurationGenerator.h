@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <string>
 
-namespace NLS::Editor::Debug
+namespace NLS::Editor
 {
 struct VSCodeConfigurationResult
 {

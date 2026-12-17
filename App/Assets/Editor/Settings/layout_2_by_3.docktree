@@ -1,0 +1,9 @@
+S	H	0.47
+S	V	0.50
+L	0	scene-view
+L	0	game-view
+S	H	0.30
+L	0	Hierarchy
+S	H	0.40
+L	0	asset-browser
+L	0	inspector

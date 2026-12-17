@@ -5,6 +5,7 @@
 #include "Math/Vector2.h"
 
 #include <array>
+#include <functional>
 
 namespace NLS::Scripting
 {
@@ -14,8 +15,8 @@ namespace NLS::Scripting
     }
 
     bool UIScriptEventBinding::Bind(
-        NLS::Engine::UI::UIElement& element,
-        const NLS::Engine::UI::UIEventType eventType,
+        NLS::UI::UIElement& element,
+        const NLS::UI::UIEventType eventType,
         ScriptRuntime& runtime,
         const ScriptInstanceHandle instance,
         const ScriptMemberId member)
@@ -31,7 +32,7 @@ namespace NLS::Scripting
         m_callable = callable;
         m_listener = element.AddEventListener(
             eventType,
-            [this](NLS::Engine::UI::UIEvent& event) { OnEvent(event); });
+            [this](NLS::UI::UIEvent& event) { OnEvent(event); });
         if (!m_listener.IsValid())
         {
             runtime.ReleaseCallable(callable);
@@ -57,13 +58,17 @@ namespace NLS::Scripting
         m_listener = {};
     }
 
-    void UIScriptEventBinding::OnEvent(NLS::Engine::UI::UIEvent& event)
+    void UIScriptEventBinding::OnEvent(NLS::UI::UIEvent& event)
     {
         if (!m_runtime || !m_callable.IsValid() || !m_element)
             return;
 
-        const auto objectHandle = NativeObjectHandle::FromInstanceId(
-            static_cast<int32_t>(m_element->GetInstanceID()));
+        // UI elements are not engine Objects, so there is no InstanceID to
+        // report. Use the stable document node key instead, matching the
+        // handle UICanvasComponent exposes to scripts.
+        const auto nodeKey = static_cast<uint32_t>(
+            std::hash<NLS::Guid>{}(m_element->GetNodeGuid()));
+        const auto objectHandle = NativeObjectHandle::FromNodeKey(nodeKey);
         const NLS::Maths::Vector2 position { event.position.x, event.position.y };
         const NLS::Maths::Vector2 delta { event.delta.x, event.delta.y };
         const std::array<ScriptValue, 7u> arguments {

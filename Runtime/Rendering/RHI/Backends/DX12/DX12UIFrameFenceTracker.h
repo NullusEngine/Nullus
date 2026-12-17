@@ -6,7 +6,7 @@
 
 #include "RenderDef.h"
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
     inline constexpr uint32_t GetDX12UIFenceWaitTimeoutMilliseconds()
     {

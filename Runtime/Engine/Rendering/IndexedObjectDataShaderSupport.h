@@ -2,8 +2,8 @@
 
 #include <Rendering/Resources/IndexedObjectDataShaderSupport.h>
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
-using NLS::Render::Resources::BackendSupportsIndexedObjectDataPushConstants;
-using NLS::Render::Resources::ShaderSupportsIndexedObjectData;
+using NLS::Render::BackendSupportsIndexedObjectDataPushConstants;
+using NLS::Render::ShaderSupportsIndexedObjectData;
 }

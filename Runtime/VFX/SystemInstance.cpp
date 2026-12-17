@@ -12,19 +12,19 @@ bool SystemInstance::Initialize(std::shared_ptr<const CompiledSystem> system, st
     if (!system || system->asset.emitters.size() != system->emitters.size() || system->emitters.empty())
     { error = "Particle system requires complete emitter programs"; return false; }
     if (!ValidateSystemTiming(system->asset.timing,error)) return false;
-    Detail::ParameterTypes types;
-    if (!Detail::AddParameterTypes(types,system->asset.parameters,error) ||
-        !Detail::AddParameterTypes(types,system->systemSpawn,error) ||
-        !Detail::AddParameterTypes(types,system->systemUpdate,error)) return false;
+    ParameterTypes types;
+    if (!AddParameterTypes(types,system->asset.parameters,error) ||
+        !AddParameterTypes(types,system->systemSpawn,error) ||
+        !AddParameterTypes(types,system->systemUpdate,error)) return false;
     for (size_t i = 0; i < system->emitters.size(); ++i)
     {
         const auto& program = system->emitters[i];
-        if (!Detail::AddParameterTypes(types,program.spawn,error) || !Detail::AddParameterTypes(types,program.update,error)) return false;
-        for (const auto& stage : program.stages) if (!Detail::AddParameterTypes(types,stage.program,error)) return false;
-        for (const auto& stage : system->asset.emitters[i].simulationStages) if (!Detail::AddStageControlTypes(types,stage.bindings,error)) return false;
+        if (!AddParameterTypes(types,program.spawn,error) || !AddParameterTypes(types,program.update,error)) return false;
+        for (const auto& stage : program.stages) if (!AddParameterTypes(types,stage.program,error)) return false;
+        for (const auto& stage : system->asset.emitters[i].simulationStages) if (!AddStageControlTypes(types,stage.bindings,error)) return false;
     }
     bool validTypes=true;
-    VisitCompiledPrograms(*system,[&](const Program& program){if(validTypes)validTypes=Detail::AddParameterTypes(types,program,error);});
+    VisitCompiledPrograms(*system,[&](const Program& program){if(validTypes)validTypes=AddParameterTypes(types,program,error);});
     std::vector<DataInterfaceDefinition> interfaces;
     if(!validTypes || !CollectCompiledDataInterfaces(*system,interfaces,error))return false;
     std::vector<std::optional<CpuEmitter>> cpu(system->emitters.size());
@@ -47,13 +47,13 @@ bool SystemInstance::Initialize(std::shared_ptr<const CompiledSystem> system, st
     m_systemUpdateProgram = m_system->systemUpdate;
     try { m_systemData.Initialize(m_system->asset.systemAttributes,1,1); }
     catch (const std::invalid_argument& exception) { error = exception.what(); return false; }
-    m_systemData.Spawn(1);
+    (void)m_systemData.Spawn(1);
     if (!m_systemSpawnProgram.instructions.empty())
     {
         ExecutionContext context;
         context.seed = 0;
         context.parameters = &m_parameters;
-        if (!Typed::ExecuteParticleProgram(m_systemSpawnProgram, m_systemData, 0, 1, context, error))
+        if (!ExecuteParticleProgram(m_systemSpawnProgram, m_systemData, 0, 1, context, error))
         {
             error = "System Spawn bytecode failed: " + error;
             return false;
@@ -86,7 +86,7 @@ bool SystemInstance::Tick(double deltaTime)
         context.tick = static_cast<uint64_t>(m_simulationAge*1000000.0);
         context.parameters = &m_parameters;
         std::string error;
-        if (!Typed::ExecuteParticleProgram(m_systemUpdateProgram, m_systemData, 0, 1, context, error))
+        if (!ExecuteParticleProgram(m_systemUpdateProgram, m_systemData, 0, 1, context, error))
             return false;
     }
     const auto& timing = m_system->asset.timing;
@@ -366,13 +366,13 @@ void SystemInstance::Reset()
     try
     {
         m_systemData.Initialize(m_system->asset.systemAttributes,1,1);
-        m_systemData.Spawn(1);
+        (void)m_systemData.Spawn(1);
         if (!m_systemSpawnProgram.instructions.empty())
         {
             ExecutionContext context;
             context.parameters = &m_parameters;
             std::string error;
-            (void)Typed::ExecuteParticleProgram(m_systemSpawnProgram, m_systemData, 0, 1, context, error);
+            (void)ExecuteParticleProgram(m_systemSpawnProgram, m_systemData, 0, 1, context, error);
         }
     }
     catch (const std::invalid_argument&) { m_systemData = {}; }
@@ -404,7 +404,7 @@ bool SystemInstance::SetParameters(const std::unordered_map<std::string,Value>& 
     auto parameters = m_parameters;
     for (const auto& [name,value] : values)
     {
-        if (!Detail::ValidParameter(m_parameterTypes,name,value)) return false;
+        if (!ValidParameter(m_parameterTypes,name,value)) return false;
         parameters.insert_or_assign(name,value);
     }
     if (m_system)

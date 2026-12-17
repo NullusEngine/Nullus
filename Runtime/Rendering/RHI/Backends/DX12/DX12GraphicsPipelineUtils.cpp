@@ -22,9 +22,9 @@ namespace
         }
     }
 
-    const char* ToSemanticName(const NLS::Render::RHI::RHIVertexAttributeDesc& attribute)
+    const char* ToSemanticName(const NLS::Render::RHIVertexAttributeDesc& attribute)
     {
-        using NLS::Render::RHI::RHIVertexSemantic;
+        using NLS::Render::RHIVertexSemantic;
         switch (attribute.semantic)
         {
         case RHIVertexSemantic::Position: return "POSITION";
@@ -53,9 +53,9 @@ namespace
         }
     }
 
-    UINT ToSemanticIndex(const NLS::Render::RHI::RHIVertexAttributeDesc& attribute)
+    UINT ToSemanticIndex(const NLS::Render::RHIVertexAttributeDesc& attribute)
     {
-        if (attribute.semantic != NLS::Render::RHI::RHIVertexSemantic::Automatic)
+        if (attribute.semantic != NLS::Render::RHIVertexSemantic::Automatic)
             return attribute.semanticIndex;
 
         switch (attribute.location)
@@ -71,55 +71,55 @@ namespace
         }
     }
 
-    D3D12_BLEND ToD3D12Blend(const NLS::Render::RHI::RHIBlendFactor factor)
+    D3D12_BLEND ToD3D12Blend(const NLS::Render::RHIBlendFactor factor)
     {
         switch (factor)
         {
-        case NLS::Render::RHI::RHIBlendFactor::Zero: return D3D12_BLEND_ZERO;
-        case NLS::Render::RHI::RHIBlendFactor::One: return D3D12_BLEND_ONE;
-        case NLS::Render::RHI::RHIBlendFactor::SrcColor: return D3D12_BLEND_SRC_COLOR;
-        case NLS::Render::RHI::RHIBlendFactor::InvSrcColor: return D3D12_BLEND_INV_SRC_COLOR;
-        case NLS::Render::RHI::RHIBlendFactor::SrcAlpha: return D3D12_BLEND_SRC_ALPHA;
-        case NLS::Render::RHI::RHIBlendFactor::InvSrcAlpha: return D3D12_BLEND_INV_SRC_ALPHA;
-        case NLS::Render::RHI::RHIBlendFactor::DstAlpha: return D3D12_BLEND_DEST_ALPHA;
-        case NLS::Render::RHI::RHIBlendFactor::InvDstAlpha: return D3D12_BLEND_INV_DEST_ALPHA;
-        case NLS::Render::RHI::RHIBlendFactor::DstColor: return D3D12_BLEND_DEST_COLOR;
-        case NLS::Render::RHI::RHIBlendFactor::InvDstColor: return D3D12_BLEND_INV_DEST_COLOR;
+        case NLS::Render::RHIBlendFactor::Zero: return D3D12_BLEND_ZERO;
+        case NLS::Render::RHIBlendFactor::One: return D3D12_BLEND_ONE;
+        case NLS::Render::RHIBlendFactor::SrcColor: return D3D12_BLEND_SRC_COLOR;
+        case NLS::Render::RHIBlendFactor::InvSrcColor: return D3D12_BLEND_INV_SRC_COLOR;
+        case NLS::Render::RHIBlendFactor::SrcAlpha: return D3D12_BLEND_SRC_ALPHA;
+        case NLS::Render::RHIBlendFactor::InvSrcAlpha: return D3D12_BLEND_INV_SRC_ALPHA;
+        case NLS::Render::RHIBlendFactor::DstAlpha: return D3D12_BLEND_DEST_ALPHA;
+        case NLS::Render::RHIBlendFactor::InvDstAlpha: return D3D12_BLEND_INV_DEST_ALPHA;
+        case NLS::Render::RHIBlendFactor::DstColor: return D3D12_BLEND_DEST_COLOR;
+        case NLS::Render::RHIBlendFactor::InvDstColor: return D3D12_BLEND_INV_DEST_COLOR;
         default:
             return D3D12_BLEND_ONE;
         }
     }
 
-    D3D12_BLEND_OP ToD3D12BlendOp(const NLS::Render::RHI::RHIBlendOp op)
+    D3D12_BLEND_OP ToD3D12BlendOp(const NLS::Render::RHIBlendOp op)
     {
         switch (op)
         {
-        case NLS::Render::RHI::RHIBlendOp::Add: return D3D12_BLEND_OP_ADD;
-        case NLS::Render::RHI::RHIBlendOp::Subtract: return D3D12_BLEND_OP_SUBTRACT;
-        case NLS::Render::RHI::RHIBlendOp::ReverseSubtract: return D3D12_BLEND_OP_REV_SUBTRACT;
-        case NLS::Render::RHI::RHIBlendOp::Min: return D3D12_BLEND_OP_MIN;
-        case NLS::Render::RHI::RHIBlendOp::Max: return D3D12_BLEND_OP_MAX;
+        case NLS::Render::RHIBlendOp::Add: return D3D12_BLEND_OP_ADD;
+        case NLS::Render::RHIBlendOp::Subtract: return D3D12_BLEND_OP_SUBTRACT;
+        case NLS::Render::RHIBlendOp::ReverseSubtract: return D3D12_BLEND_OP_REV_SUBTRACT;
+        case NLS::Render::RHIBlendOp::Min: return D3D12_BLEND_OP_MIN;
+        case NLS::Render::RHIBlendOp::Max: return D3D12_BLEND_OP_MAX;
         default:
             return D3D12_BLEND_OP_ADD;
         }
     }
 
-    UINT8 ToD3D12ColorWriteMask(const NLS::Render::RHI::RHIColorWriteMask mask)
+    UINT8 ToD3D12ColorWriteMask(const NLS::Render::RHIColorWriteMask mask)
     {
         UINT8 d3dMask = 0u;
-        if (NLS::Render::RHI::HasColorWriteMask(mask, NLS::Render::RHI::RHIColorWriteMask::Red))
+        if (NLS::Render::HasColorWriteMask(mask, NLS::Render::RHIColorWriteMask::Red))
             d3dMask |= D3D12_COLOR_WRITE_ENABLE_RED;
-        if (NLS::Render::RHI::HasColorWriteMask(mask, NLS::Render::RHI::RHIColorWriteMask::Green))
+        if (NLS::Render::HasColorWriteMask(mask, NLS::Render::RHIColorWriteMask::Green))
             d3dMask |= D3D12_COLOR_WRITE_ENABLE_GREEN;
-        if (NLS::Render::RHI::HasColorWriteMask(mask, NLS::Render::RHI::RHIColorWriteMask::Blue))
+        if (NLS::Render::HasColorWriteMask(mask, NLS::Render::RHIColorWriteMask::Blue))
             d3dMask |= D3D12_COLOR_WRITE_ENABLE_BLUE;
-        if (NLS::Render::RHI::HasColorWriteMask(mask, NLS::Render::RHI::RHIColorWriteMask::Alpha))
+        if (NLS::Render::HasColorWriteMask(mask, NLS::Render::RHIColorWriteMask::Alpha))
             d3dMask |= D3D12_COLOR_WRITE_ENABLE_ALPHA;
         return d3dMask;
     }
 
     D3D12_RENDER_TARGET_BLEND_DESC ToD3D12RenderTargetBlendState(
-        const NLS::Render::RHI::RHIRenderTargetBlendStateDesc& desc)
+        const NLS::Render::RHIRenderTargetBlendStateDesc& desc)
     {
         D3D12_RENDER_TARGET_BLEND_DESC target = {};
         target.BlendEnable = desc.blendEnable ? TRUE : FALSE;
@@ -136,7 +136,7 @@ namespace
     }
 }
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
     DX12OwnedInputLayout BuildDX12OwnedInputLayout(const RHIGraphicsPipelineDesc& desc)
     {
@@ -215,7 +215,7 @@ namespace NLS::Render::RHI::DX12
         D3D12_RASTERIZER_DESC rasterizerState = {};
         rasterizerState.FillMode = desc.rasterState.wireframe ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
         rasterizerState.CullMode = desc.rasterState.cullEnabled
-            ? (desc.rasterState.cullFace == NLS::Render::Settings::ECullFace::FRONT ? D3D12_CULL_MODE_FRONT : D3D12_CULL_MODE_BACK)
+            ? (desc.rasterState.cullFace == NLS::Render::ECullFace::FRONT ? D3D12_CULL_MODE_FRONT : D3D12_CULL_MODE_BACK)
             : D3D12_CULL_MODE_NONE;
         rasterizerState.FrontCounterClockwise = TRUE;
         rasterizerState.DepthBias = D3D12_DEFAULT_DEPTH_BIAS;

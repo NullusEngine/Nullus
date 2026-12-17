@@ -2,7 +2,7 @@
 
 #include "Guid.h"
 
-namespace NLS::Engine::Serialize
+namespace NLS::Engine
 {
     class ObjectId
     {
@@ -68,18 +68,18 @@ namespace NLS::Engine::Serialize
 namespace std
 {
     template<>
-    struct hash<NLS::Engine::Serialize::ObjectId>
+    struct hash<NLS::Engine::ObjectId>
     {
-        size_t operator()(const NLS::Engine::Serialize::ObjectId& id) const noexcept
+        size_t operator()(const NLS::Engine::ObjectId& id) const noexcept
         {
             return hash<NLS::Guid> {}(id.GetGuid());
         }
     };
 
     template<>
-    struct hash<NLS::Engine::Serialize::AssetId>
+    struct hash<NLS::Engine::AssetId>
     {
-        size_t operator()(const NLS::Engine::Serialize::AssetId& id) const noexcept
+        size_t operator()(const NLS::Engine::AssetId& id) const noexcept
         {
             return hash<NLS::Guid> {}(id.GetGuid());
         }

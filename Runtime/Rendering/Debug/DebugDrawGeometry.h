@@ -5,12 +5,12 @@
 #include "Rendering/Debug/DebugDrawTypes.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::Entities
+namespace NLS::Render
 {
     class Light;
 }
 
-namespace NLS::Render::Debug
+namespace NLS::Render
 {
     class DebugDrawService;
 
@@ -51,6 +51,6 @@ namespace NLS::Render::Debug
 
     bool NLS_RENDER_API SubmitLightVolume(
         DebugDrawService& service,
-        const Entities::Light& light,
+        const Light& light,
         const DebugDrawSubmitOptions& options = {});
 }

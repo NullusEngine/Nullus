@@ -95,6 +95,13 @@
       "aggregation": 0
     },
     {
+      "id": "c01089a2-af3b-48f5-ba82-ef0b2a986bce",
+      "name": "profiler.toggle-recording",
+      "type": 0,
+      "nature": 0,
+      "aggregation": 0
+    },
+    {
       "id": "32e90b8d-e7db-4470-b8aa-00d9c62d49aa",
       "name": "scene-view.fly-down",
       "type": 3,
@@ -988,6 +995,13 @@
       "aggregation": 0
     },
     {
+      "id": "474d58d5-97b8-4c56-b1fd-16d6e70cbcd8",
+      "name": "scene-view.overlay-menu",
+      "type": 0,
+      "nature": 0,
+      "aggregation": 0
+    },
+    {
       "id": "111ba49d-3d0d-4ce7-aac6-0c5685b0d051",
       "name": "ui-designer.pan",
       "type": 0,
@@ -1025,6 +1039,20 @@
     {
       "id": "b1180669-14da-4c49-8172-c0c74ccee28f",
       "name": "ui-designer.constrain",
+      "type": 0,
+      "nature": 0,
+      "aggregation": 0
+    },
+    {
+      "id": "113c537e-0f24-4573-8c2b-2647a736e029",
+      "name": "scene-view.vertex-snap",
+      "type": 0,
+      "nature": 0,
+      "aggregation": 0
+    },
+    {
+      "id": "461dfa96-e8fb-47ae-8096-b8ca205e703c",
+      "name": "scene-view.toggle-vertex-snap",
       "type": 0,
       "nature": 0,
       "aggregation": 0
@@ -1116,6 +1144,13 @@
     {
       "id": "4e0cbc51-9822-54da-9e66-393388518dad",
       "name": "sprite-editor.frame-all",
+      "type": 0,
+      "nature": 0,
+      "aggregation": 0
+    },
+    {
+      "id": "48a17308-de99-4e35-908f-6a78a9ac8bb9",
+      "name": "quick-search.open",
       "type": 0,
       "nature": 0,
       "aggregation": 0
@@ -1280,6 +1315,32 @@
           ],
           "chord": {
             "modifiers": 17,
+            "forbiddenModifiers": 0,
+            "match": 0,
+            "matchModifiers": true
+          }
+        },
+        {
+          "id": "8d18c68c-fc56-4181-859e-ac54bcd0e63d",
+          "action": "48a17308-de99-4e35-908f-6a78a9ac8bb9",
+          "nature": 0,
+          "composite": 0,
+          "parts": [
+            {
+              "path": {
+                "device": 0,
+                "kind": 0,
+                "control": 75
+              },
+              "contribution": [
+                1,
+                0,
+                0
+              ]
+            }
+          ],
+          "chord": {
+            "modifiers": 16,
             "forbiddenModifiers": 0,
             "match": 0,
             "matchModifiers": true
@@ -1471,6 +1532,32 @@
           ],
           "chord": {
             "modifiers": 2,
+            "forbiddenModifiers": 0,
+            "match": 0,
+            "matchModifiers": true
+          }
+        },
+        {
+          "id": "76f419c0-d05a-4e98-b049-dda235590676",
+          "action": "c01089a2-af3b-48f5-ba82-ef0b2a986bce",
+          "nature": 0,
+          "composite": 0,
+          "parts": [
+            {
+              "path": {
+                "device": 0,
+                "kind": 0,
+                "control": 298
+              },
+              "contribution": [
+                1,
+                0,
+                0
+              ]
+            }
+          ],
+          "chord": {
+            "modifiers": 0,
             "forbiddenModifiers": 0,
             "match": 0,
             "matchModifiers": true
@@ -2043,6 +2130,32 @@
                 "device": 0,
                 "kind": 0,
                 "control": 70
+              },
+              "contribution": [
+                1,
+                0,
+                0
+              ]
+            }
+          ],
+          "chord": {
+            "modifiers": 0,
+            "forbiddenModifiers": 0,
+            "match": 0,
+            "matchModifiers": true
+          }
+        },
+        {
+          "id": "c57c8682-d1b7-4f4d-bea1-1e65dfff0cb3",
+          "action": "474d58d5-97b8-4c56-b1fd-16d6e70cbcd8",
+          "nature": 0,
+          "composite": 0,
+          "parts": [
+            {
+              "path": {
+                "device": 0,
+                "kind": 0,
+                "control": 96
               },
               "contribution": [
                 1,
@@ -4777,6 +4890,60 @@
             "forbiddenModifiers": 0,
             "match": 1,
             "matchModifiers": false
+          }
+        },
+        {
+          "id": "f184438b-0848-412e-aeea-1468c795948e",
+          "action": "113c537e-0f24-4573-8c2b-2647a736e029",
+          "nature": 0,
+          "composite": 0,
+          "parts": [
+            {
+              "path": {
+                "device": 0,
+                "kind": 0,
+                "control": 86
+              },
+              "contribution": [
+                1,
+                0,
+                0
+              ]
+            }
+          ],
+          "chord": {
+            "controls": [],
+            "modifiers": 0,
+            "forbiddenModifiers": 31,
+            "match": 1,
+            "matchModifiers": true
+          }
+        },
+        {
+          "id": "3604b4f3-46e6-4402-946f-cd8abf221eda",
+          "action": "461dfa96-e8fb-47ae-8096-b8ca205e703c",
+          "nature": 0,
+          "composite": 0,
+          "parts": [
+            {
+              "path": {
+                "device": 0,
+                "kind": 0,
+                "control": 86
+              },
+              "contribution": [
+                1,
+                0,
+                0
+              ]
+            }
+          ],
+          "chord": {
+            "controls": [],
+            "modifiers": 1,
+            "forbiddenModifiers": 30,
+            "match": 1,
+            "matchModifiers": true
           }
         },
         {

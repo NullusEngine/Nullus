@@ -1,6 +1,7 @@
-#include <UI/Controls/ScalarControl.h>
-#include <UI/Controls/TextControl.h>
+#include "Scripting/EditorScriptGuiFrame.h"
+#include "Inspector/InspectorTypes.h"
 #include "Scripting/EditorScriptHost.h"
+#include "Assets/SerializedFile.h"
 
 #include <algorithm>
 #include <cstring>
@@ -8,8 +9,6 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
-
-#include <imgui.h>
 
 #include <Debug/Logger.h>
 #include <Reflection/TypeConfig.h>
@@ -24,7 +23,7 @@
 #include "Scripting/EditorScriptWindowService.h"
 #include "Shortcuts/EditorCommandInvocation.h"
 
-namespace NLS::Editor::Scripting
+namespace NLS::Editor
 {
 namespace
 {
@@ -103,6 +102,32 @@ uint8_t HostRegisterMenuCommand(const char* path, const char* owner, const char*
     if (EditorScriptHost::Get().RegisterMenuItem(item, error)) return 1;
     EditorScriptHost::Get().LogError(std::move(error));
     return 0;
+}
+
+uint8_t HostRegisterStaticPreviewProvider(const char* providerTypeName, const char* extensionsCsv)
+{
+    EditorScriptStaticPreviewProvider provider;
+    provider.providerTypeName = std::string(SafeString(providerTypeName));
+    std::string_view csv = SafeString(extensionsCsv);
+    while (!csv.empty())
+    {
+        const auto comma = csv.find(',');
+        const auto token = csv.substr(0u, comma);
+        if (token.starts_with("type:"))
+            provider.artifactTypes.push_back(NLS::Core::ArtifactTypeFromName(std::string(token.substr(5u))));
+        else if (!token.empty())
+            provider.extensions.emplace_back(token);
+        if (comma == std::string_view::npos)
+            break;
+        csv = csv.substr(comma + 1u);
+    }
+    std::string error;
+    if (!EditorScriptHost::Get().RegisterStaticPreviewProvider(provider, error))
+    {
+        EditorScriptHost::Get().LogError(std::move(error));
+        return 0u;
+    }
+    return 1u;
 }
 
 void HostClearRegistrations()
@@ -189,162 +214,110 @@ uint8_t HostDrawDefaultInspector(EditorScriptHandle handle)
     return target->ScriptDrawDefaultInspector() ? 1u : 0u;
 }
 
-void HostLabel(EditorScriptHandle handle, const char* text, const char* tooltip)
+void HostLabel(EditorScriptHandle handle, const char* text, const char*)
 {
-    if (TargetFor(handle) == nullptr)
-        return;
-    ImGui::TextUnformatted(text != nullptr ? text : "");
-    if (tooltip != nullptr && *tooltip != '\0' && ImGui::IsItemHovered())
-        ImGui::SetTooltip("%s", tooltip);
+    if (auto* frame = EditorScriptGuiFrame::For(handle)) frame->Label(std::string(SafeString(text)));
 }
 
 void HostSpace(EditorScriptHandle handle, float pixels)
 {
-    if (TargetFor(handle) == nullptr)
-        return;
-    const float scale = ImGui::GetIO().FontGlobalScale > 0.0f ? ImGui::GetIO().FontGlobalScale : 1.0f;
-    ImGui::Dummy(ImVec2(0.0f, pixels * scale));
+    if (auto* frame = EditorScriptGuiFrame::For(handle)) frame->Space(pixels);
+}
+
+template<class T>
+uint8_t ReadGuiField(EditorScriptHandle handle, const char* label, T value, T* output, InspectorPropertyKind kind,
+    std::optional<float> minimum = {}, std::optional<float> maximum = {})
+{
+    auto* frame = EditorScriptGuiFrame::For(handle);
+    if (!frame) return 0;
+    const auto changed = frame->Field(std::string(SafeString(label)), meta::Variant(value), static_cast<uint8_t>(kind), minimum, maximum);
+    if (!changed.IsValid()) return 0;
+    if (output) *output = changed.GetValue<T>();
+    return 1;
 }
 
 uint8_t HostToggle(EditorScriptHandle handle, const char* label, uint8_t value, uint8_t* output)
 {
-    if (TargetFor(handle) == nullptr)
-        return 0u;
-    bool current = value != 0u;
-    const bool changed = NLS::UI::Controls::Toggle(label != nullptr ? label : "",current).changed;
-    if (changed && output != nullptr)
-        *output = current ? 1u : 0u;
-    return changed ? 1u : 0u;
+    bool toggled = false;
+    const auto changed = ReadGuiField(handle, label, value != 0, &toggled, InspectorPropertyKind::Boolean);
+    if (changed && output) *output = toggled ? 1u : 0u;
+    return changed;
 }
 
 uint8_t HostIntField(EditorScriptHandle handle, const char* label, int32_t value, int32_t* output)
 {
-    if (TargetFor(handle) == nullptr)
-        return 0u;
-    int current = value;
-    NLS::UI::Controls::ScalarOptions options;options.drag=true;options.speed=1;
-    const bool changed=NLS::UI::Controls::Numeric(label!=nullptr?label:"",current,options).changed;
-    if (changed && output != nullptr)
-        *output = current;
-    return changed ? 1u : 0u;
+    return ReadGuiField(handle, label, value, output, InspectorPropertyKind::SignedInteger32);
 }
 
 uint8_t HostFloatField(EditorScriptHandle handle, const char* label, float value, float* output)
 {
-    if (TargetFor(handle) == nullptr)
-        return 0u;
-    float current = value;
-    NLS::UI::Controls::ScalarOptions options;options.drag=true;options.speed=1;
-    const bool changed=NLS::UI::Controls::Numeric(label!=nullptr?label:"",current,options).changed;
-    if (changed && output != nullptr)
-        *output = current;
-    return changed ? 1u : 0u;
+    return ReadGuiField(handle, label, value, output, InspectorPropertyKind::Float);
 }
 
-uint8_t HostSlider(
-    EditorScriptHandle handle,
-    const char* label,
-    float value,
-    float minimum,
-    float maximum,
-    float* output)
+uint8_t HostSlider(EditorScriptHandle handle, const char* label, float value, float minimum, float maximum, float* output)
 {
-    if (TargetFor(handle) == nullptr)
-        return 0u;
-    float current = value;
-    NLS::UI::Controls::ScalarOptions options;options.slider=true;options.minimum=&minimum;options.maximum=&maximum;
-    const bool changed=NLS::UI::Controls::Numeric(label!=nullptr?label:"",current,options).changed;
-    if (changed && output != nullptr)
-        *output = current;
-    return changed ? 1u : 0u;
+    return ReadGuiField(handle, label, value, output, InspectorPropertyKind::Float, minimum, maximum);
 }
 
-uint8_t HostTextField(
-    EditorScriptHandle handle,
-    const char* label,
-    const char* value,
-    char* output,
-    uint32_t capacity)
+uint8_t HostTextField(EditorScriptHandle handle, const char* label, const char* value, char* output, uint32_t capacity)
 {
-    if (TargetFor(handle) == nullptr)
-        return 0u;
-    if (output == nullptr || capacity == 0u)
-        return 0u;
-    auto current=std::string(SafeString(value));
-    size_t count=(std::min)(current.size(),static_cast<size_t>(capacity)-1);
-    while(count>0 && count<current.size() && (static_cast<unsigned char>(current[count])&0xc0)==0x80) --count;
-    current.resize(count);
-    const bool changed=NLS::UI::Controls::Text(label!=nullptr?label:"",current,false,{}, {},0,capacity-1).changed;
-    std::memcpy(output,current.data(),current.size());output[current.size()]='\0';
-    return changed ? 1u : 0u;
+    if (!output || !capacity) return 0;
+    std::string current(SafeString(value));
+    auto next = current;
+    const auto changed = ReadGuiField(handle, label, current, &next, InspectorPropertyKind::String);
+    size_t count = (std::min)(next.size(), static_cast<size_t>(capacity) - 1);
+    while (count && count < next.size() && (static_cast<unsigned char>(next[count]) & 0xc0u) == 0x80u) --count;
+    std::memcpy(output, next.data(), count);
+    output[count] = '\0';
+    return changed;
 }
 
-uint8_t HostButton(EditorScriptHandle handle, const char* label, const char* tooltip, uint8_t enabled)
+uint8_t HostButton(EditorScriptHandle handle, const char* label, const char*, uint8_t enabled)
 {
-    if (TargetFor(handle) == nullptr)
-        return 0u;
-    bool clicked = false;
-    if (enabled == 0u)
-        ImGui::BeginDisabled();
-    clicked = ImGui::Button(label != nullptr ? label : "");
-    if (enabled == 0u)
-        ImGui::EndDisabled();
-    if (tooltip != nullptr && *tooltip != '\0' && ImGui::IsItemHovered())
-        ImGui::SetTooltip("%s", tooltip);
-    return clicked ? 1u : 0u;
+    auto* frame = EditorScriptGuiFrame::For(handle);
+    return frame && frame->Button(std::string(SafeString(label)), enabled != 0u) ? 1u : 0u;
 }
 
 void HostHelpBox(EditorScriptHandle handle, const char* text, int32_t kind)
 {
-    if (TargetFor(handle) == nullptr)
-        return;
-    const ImVec4 color = kind == static_cast<int32_t>(EditorScriptMessageKind::Error)
-        ? ImVec4(0.90f, 0.38f, 0.34f, 1.0f)
-        : kind == static_cast<int32_t>(EditorScriptMessageKind::Warning)
-            ? ImVec4(0.95f, 0.72f, 0.28f, 1.0f)
-            : ImVec4(0.60f, 0.75f, 0.90f, 1.0f);
-    ImGui::PushStyleColor(ImGuiCol_Text, color);
-    ImGui::TextWrapped("%s", text != nullptr ? text : "");
-    ImGui::PopStyleColor();
+    if (auto* frame = EditorScriptGuiFrame::For(handle))
+    {
+        const auto color = kind == static_cast<int32_t>(EditorScriptMessageKind::Error) ? Maths::Color{0.90f, 0.38f, 0.34f, 1} :
+            kind == static_cast<int32_t>(EditorScriptMessageKind::Warning) ? Maths::Color{0.95f, 0.72f, 0.28f, 1} : Maths::Color{0.60f, 0.75f, 0.90f, 1};
+        frame->Label(std::string(SafeString(text)), color);
+    }
 }
 
 void HostBeginHorizontal(EditorScriptHandle handle)
 {
-    if (TargetFor(handle) == nullptr)
-        return;
-    ImGui::BeginGroup();
+    if (auto* frame = EditorScriptGuiFrame::For(handle)) frame->BeginGroup(true);
 }
 
 void HostEndHorizontal(EditorScriptHandle handle)
 {
-    if (TargetFor(handle) == nullptr)
-        return;
-    ImGui::EndGroup();
-    ImGui::SameLine();
+    if (auto* frame = EditorScriptGuiFrame::For(handle)) frame->EndGroup();
 }
 
 void HostBeginVertical(EditorScriptHandle handle)
 {
-    if (TargetFor(handle) == nullptr)
-        return;
-    ImGui::BeginGroup();
+    if (auto* frame = EditorScriptGuiFrame::For(handle)) frame->BeginGroup(false);
 }
 
 void HostEndVertical(EditorScriptHandle handle)
 {
-    if (TargetFor(handle) == nullptr)
-        return;
-    ImGui::EndGroup();
+    if (auto* frame = EditorScriptGuiFrame::For(handle)) frame->EndGroup();
 }
 
 void HostOpenWindow(const char* editorTypeName)
 {
-    EditorScriptHost::Get().OpenScriptWindow(SafeString(editorTypeName));
+    if (NLS::Core::ServiceLocator::Contains<EditorActions>())
+        EDITOR_EXEC(DelayAction([name = std::string(SafeString(editorTypeName))] { EditorScriptHost::Get().OpenScriptWindow(name); }));
 }
 
 void HostCloseWindow(const char* editorTypeName)
 {
-    EditorScriptHost::Get().CloseScriptWindow(SafeString(editorTypeName));
+    if (NLS::Core::ServiceLocator::Contains<EditorActions>())
+        EDITOR_EXEC(DelayAction([name = std::string(SafeString(editorTypeName))] { EditorScriptHost::Get().CloseScriptWindow(name); }));
 }
 
 const EditorScriptHostApiTable& BuildHostApiTable()
@@ -383,6 +356,7 @@ const EditorScriptHostApiTable& BuildHostApiTable()
         value.openWindow = &HostOpenWindow;
         value.closeWindow = &HostCloseWindow;
         value.registerMenuCommand = &HostRegisterMenuCommand;
+        value.registerStaticPreviewProvider = &HostRegisterStaticPreviewProvider;
         return value;
     }();
     return table;
@@ -402,20 +376,21 @@ EditorScriptHost& EditorScriptHost::Get()
 
 void EditorScriptHost::ClearRegistrations()
 {
-    if (NLS::Core::ServiceLocator::Contains<Shortcuts::EditorShortcutService>())
+    if (NLS::Core::ServiceLocator::Contains<EditorShortcutService>())
     {
-        auto& registry = NLS::Core::ServiceLocator::Get<Shortcuts::EditorShortcutService>().GetRegistry();
+        auto& registry = NLS::Core::ServiceLocator::Get<EditorShortcutService>().GetRegistry();
         for (const auto& id : m_registeredMenuCommands) registry.UnregisterCommand(id);
     }
-    if (NLS::Core::ServiceLocator::Contains<Core::EditorActions>())
+    if (NLS::Core::ServiceLocator::Contains<EditorActions>())
     {
-        auto& panels = NLS::Core::ServiceLocator::Get<Core::EditorActions>().GetPanelsManager();
+        auto& panels = NLS::Core::ServiceLocator::Get<EditorActions>().GetPanelsManager();
         if (panels.HasPanel("Editor Top Bar"))
-            for (const auto& item : m_menuItems) panels.GetPanelAs<Panels::EditorTopBar>("Editor Top Bar").UnregisterCommand(item.menuPath);
+            for (const auto& item : m_menuItems) panels.GetPanelAs<EditorTopBar>("Editor Top Bar").UnregisterCommand(item.menuPath);
     }
     m_registeredMenuCommands.clear();
     m_descriptors.clear();
     m_menuItems.clear();
+    m_staticPreviewProviders.clear();
 }
 
 bool EditorScriptHost::RegisterComponentEditor(const EditorScriptDescriptor& descriptor, std::string& error)
@@ -465,23 +440,109 @@ bool EditorScriptHost::RegisterMenuItem(const EditorScriptMenuItem& item, std::s
     return true;
 }
 
+bool EditorScriptHost::RegisterStaticPreviewProvider(
+    const EditorScriptStaticPreviewProvider& provider,
+    std::string& error)
+{
+    if (provider.providerTypeName.empty() || (provider.extensions.empty() && provider.artifactTypes.empty()))
+    {
+        error = "A static preview provider needs a name and an extension or artifact type.";
+        return false;
+    }
+
+    const auto duplicate = std::find_if(
+        m_staticPreviewProviders.begin(),
+        m_staticPreviewProviders.end(),
+        [&](const EditorScriptStaticPreviewProvider& existing) {
+            return existing.providerTypeName == provider.providerTypeName;
+        });
+    if (duplicate != m_staticPreviewProviders.end())
+    {
+        error = "Duplicate static preview provider '" + provider.providerTypeName + "'.";
+        return false;
+    }
+
+    EditorScriptStaticPreviewProvider normalized;
+    normalized.providerTypeName = provider.providerTypeName;
+    for (const auto type : provider.artifactTypes)
+    {
+        if (type <= NLS::Core::ArtifactType::Unknown || type >= NLS::Core::ArtifactType::Count)
+        {
+            error = "Unknown static preview artifact type for '" + provider.providerTypeName + "'.";
+            return false;
+        }
+        if (FindStaticPreviewProvider({}, type) != nullptr)
+        {
+            error = std::string("Duplicate static preview provider for ") + NLS::Core::ArtifactTypeName(type);
+            return false;
+        }
+        if (std::find(normalized.artifactTypes.begin(), normalized.artifactTypes.end(), type) == normalized.artifactTypes.end())
+            normalized.artifactTypes.push_back(type);
+    }
+    for (const auto& extension : provider.extensions)
+    {
+        std::string value = extension;
+        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char character) {
+            return static_cast<char>(std::tolower(character));
+        });
+        if (value.empty() || value.front() != '.')
+            value.insert(value.begin(), '.');
+        if (std::find(normalized.extensions.begin(), normalized.extensions.end(), value) ==
+            normalized.extensions.end())
+            normalized.extensions.push_back(std::move(value));
+    }
+    m_staticPreviewProviders.push_back(std::move(normalized));
+    return true;
+}
+
+const EditorScriptStaticPreviewProvider* EditorScriptHost::FindStaticPreviewProvider(
+    const std::string_view sourcePath, const NLS::Core::ArtifactType artifactType) const
+{
+    if (m_staticPreviewProviders.empty())
+        return nullptr;
+    if (artifactType != NLS::Core::ArtifactType::Unknown)
+    {
+        for (const auto& provider : m_staticPreviewProviders)
+        {
+            if (std::find(provider.artifactTypes.begin(), provider.artifactTypes.end(), artifactType) != provider.artifactTypes.end())
+                return &provider;
+        }
+    }
+    if (sourcePath.empty())
+        return nullptr;
+    const auto dot = sourcePath.find_last_of('.');
+    std::string normalized(sourcePath.substr(dot == std::string_view::npos ? 0u : dot));
+    std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char character) {
+        return static_cast<char>(std::tolower(character));
+    });
+    if (normalized.empty() || normalized.front() != '.')
+        normalized.insert(normalized.begin(), '.');
+    for (const auto& provider : m_staticPreviewProviders)
+    {
+        if (std::find(provider.extensions.begin(), provider.extensions.end(), normalized) !=
+            provider.extensions.end())
+            return &provider;
+    }
+    return nullptr;
+}
+
 void EditorScriptHost::ApplyMenuCommandRegistrations()
 {
-    if (!NLS::Core::ServiceLocator::Contains<Shortcuts::EditorShortcutService>()) return;
-    auto& service = NLS::Core::ServiceLocator::Get<Shortcuts::EditorShortcutService>();
+    if (!NLS::Core::ServiceLocator::Contains<EditorShortcutService>()) return;
+    auto& service = NLS::Core::ServiceLocator::Get<EditorShortcutService>();
     for (const auto& item : m_menuItems)
     {
         if (item.commandId.empty() || std::find(m_registeredMenuCommands.begin(), m_registeredMenuCommands.end(), item.commandId) != m_registeredMenuCommands.end()) continue;
         if (service.GetRegistry().FindCommand(item.commandId)) { LogError("Script CommandId is already registered: " + item.commandId); continue; }
-        Shortcuts::ShortcutCommand command; command.id = item.commandId; command.displayName = item.menuPath; command.category = "Scripts";
+        ShortcutCommand command; command.id = item.commandId; command.displayName = item.menuPath; command.category = "Scripts";
         command.availability = [this] { return GetManagedApi() && GetManagedApi()->invokeMenuItem; };
-        command.invoke = [this, id = item.commandId](const Shortcuts::InvocationContext&)
+        command.invoke = [this, id = item.commandId](const InvocationContext&)
         {
             const auto item = std::find_if(m_menuItems.begin(), m_menuItems.end(), [&](const auto& value) { return value.commandId == id; });
             const auto* api = GetManagedApi();
-            if (item == m_menuItems.end() || !api || !api->invokeMenuItem) return Shortcuts::CommandResult::TargetExpired;
+            if (item == m_menuItems.end() || !api || !api->invokeMenuItem) return CommandResult::TargetExpired;
             const auto path = item->menuPath;
-            return api->invokeMenuItem(path.c_str()) ? Shortcuts::CommandResult::Completed : Shortcuts::CommandResult::Failed;
+            return api->invokeMenuItem(path.c_str()) ? CommandResult::Completed : CommandResult::Failed;
         };
         service.RegisterCommand(std::move(command)); m_registeredMenuCommands.push_back(item.commandId);
     }
@@ -489,7 +550,7 @@ void EditorScriptHost::ApplyMenuCommandRegistrations()
 
 void EditorScriptHost::ApplyComponentEditorRegistrations()
 {
-    auto& registry = Inspector::InspectorRegistry::Get();
+    auto& registry = InspectorRegistry::Get();
     registry.UnregisterComponentEditorsByIdentifierPrefix(kScriptEditorIdentifierPrefix);
     ++m_registrationGeneration;
 
@@ -520,7 +581,7 @@ void EditorScriptHost::ApplyComponentEditorRegistrations()
             continue;
         }
 
-        Inspector::ComponentEditorRegistration registration;
+        ComponentEditorRegistration registration;
         registration.inspectedType = isScriptTarget ? scriptComponentType : inspectedType;
         registration.identifier = std::string(kScriptEditorIdentifierPrefix) +
             std::to_string(m_registrationGeneration) + ":" + editorTypeName;
@@ -531,7 +592,7 @@ void EditorScriptHost::ApplyComponentEditorRegistrations()
         registration.scriptTypeName = isScriptTarget ? targetTypeName : std::string {};
         registration.create = [editorTypeName, targetTypeName]
         {
-            return std::make_unique<Inspector::ScriptedComponentEditor>(editorTypeName, targetTypeName);
+            return std::make_unique<ScriptedComponentEditor>(editorTypeName, targetTypeName);
         };
         registry.RegisterComponentEditor(std::move(registration));
         ++fieldCount;
@@ -699,15 +760,15 @@ void EditorScriptHost::LogError(std::string message)
 
 void InstallScriptMenuEntries()
 {
-    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::EditorActions>())
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorActions>())
         return;
 
-    auto& manager = NLS::Core::ServiceLocator::Get<NLS::Editor::Core::EditorActions>().GetPanelsManager();
+    auto& manager = NLS::Core::ServiceLocator::Get<NLS::Editor::EditorActions>().GetPanelsManager();
     // The top bar only exists once Editor construction has created the panels.
     if (!manager.HasPanel("Editor Top Bar"))
         return;
 
-    auto& topBar = manager.GetPanelAs<NLS::Editor::Panels::EditorTopBar>("Editor Top Bar");
+    auto& topBar = manager.GetPanelAs<NLS::Editor::EditorTopBar>("Editor Top Bar");
     EditorScriptHost::Get().ApplyMenuCommandRegistrations();
     for (const auto& item : EditorScriptHost::Get().GetMenuItems())
     {
@@ -718,7 +779,7 @@ void InstallScriptMenuEntries()
         {
             const auto registered = topBar.RegisterCommand(menuPath, [editorTypeName, menuPath, commandId]
             {
-                if (!commandId.empty()) { Shortcuts::InvokeEditorCommand(commandId, Shortcuts::CommandSource::Menu); return; }
+                if (!commandId.empty()) { InvokeEditorCommand(commandId, CommandSource::Menu); return; }
                 auto& host = EditorScriptHost::Get();
                 const auto* api = host.GetManagedApi();
                 if (api != nullptr && api->invokeMenuItem != nullptr)
@@ -745,4 +806,4 @@ void InstallScriptMenuEntries()
         }
     }
 }
-} // namespace NLS::Editor::Scripting
+} // namespace NLS::Editor

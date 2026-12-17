@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-namespace NLS::Editor::Undo
+namespace NLS::Editor
 {
 // History commands keep this value object instead of a file path. Its storage
 // key is a SHA-256 digest and can only be created by UndoBlobStore.
@@ -144,4 +144,4 @@ private:
     std::unordered_map<std::string, BlobEntry> m_entries;
     bool m_initialized = false;
 };
-} // namespace NLS::Editor::Undo
+} // namespace NLS::Editor

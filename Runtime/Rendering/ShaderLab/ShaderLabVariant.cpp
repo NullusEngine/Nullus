@@ -5,7 +5,7 @@
 #include "Rendering/ShaderLab/ShaderLabAsset.h"
 #include "Rendering/ShaderLab/ShaderLabParser.h"
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     namespace
     {
@@ -17,24 +17,24 @@ namespace NLS::Render::ShaderLab
 
         const std::string& GetEntryPointForStage(
             const ShaderLabPassRuntime& pass,
-            const NLS::Render::ShaderCompiler::ShaderStage stage)
+            const NLS::Render::ShaderCompilationStage stage)
         {
             switch (stage)
             {
-            case NLS::Render::ShaderCompiler::ShaderStage::Vertex: return pass.vertexEntry;
-            case NLS::Render::ShaderCompiler::ShaderStage::Pixel: return pass.fragmentEntry;
-            case NLS::Render::ShaderCompiler::ShaderStage::Compute: return pass.computeEntry;
+            case NLS::Render::ShaderCompilationStage::Vertex: return pass.vertexEntry;
+            case NLS::Render::ShaderCompilationStage::Pixel: return pass.fragmentEntry;
+            case NLS::Render::ShaderCompilationStage::Compute: return pass.computeEntry;
             default: return pass.vertexEntry;
             }
         }
 
-        const char* GetTargetProfilePrefix(const NLS::Render::ShaderCompiler::ShaderStage stage)
+        const char* GetTargetProfilePrefix(const NLS::Render::ShaderCompilationStage stage)
         {
             switch (stage)
             {
-            case NLS::Render::ShaderCompiler::ShaderStage::Vertex: return "vs";
-            case NLS::Render::ShaderCompiler::ShaderStage::Pixel: return "ps";
-            case NLS::Render::ShaderCompiler::ShaderStage::Compute: return "cs";
+            case NLS::Render::ShaderCompilationStage::Vertex: return "vs";
+            case NLS::Render::ShaderCompilationStage::Pixel: return "ps";
+            case NLS::Render::ShaderCompilationStage::Compute: return "cs";
             default: return "unknown";
             }
         }
@@ -49,7 +49,7 @@ namespace NLS::Render::ShaderLab
             }
         }
 
-        uint64_t HashCompileOptions(const NLS::Render::ShaderCompiler::ShaderCompileOptions& options)
+        uint64_t HashCompileOptions(const NLS::Render::ShaderCompileOptions& options)
         {
             uint64_t hash = 0;
             HashShaderLabCombineString(hash, options.entryPoint);
@@ -157,10 +157,10 @@ namespace NLS::Render::ShaderLab
         return hash;
     }
 
-    std::vector<NLS::Render::ShaderCompiler::ShaderMacroDefinition>
+    std::vector<NLS::Render::ShaderMacroDefinition>
         BuildShaderLabKeywordMacros(const ShaderLabKeywordSet& keywords)
     {
-        std::vector<NLS::Render::ShaderCompiler::ShaderMacroDefinition> macros;
+        std::vector<NLS::Render::ShaderMacroDefinition> macros;
         for (const auto& keyword : keywords.ToVector())
         {
             if (keyword.empty() || keyword == "_")
@@ -171,19 +171,19 @@ namespace NLS::Render::ShaderLab
         return macros;
     }
 
-    NLS::Render::ShaderCompiler::ShaderCompilationInput BuildShaderLabCompileInput(
+    NLS::Render::ShaderCompilationInput BuildShaderLabCompileInput(
         const ShaderLabPassRuntime& pass,
-        const NLS::Render::ShaderCompiler::ShaderStage stage,
-        const NLS::Render::ShaderCompiler::ShaderTargetPlatform target,
+        const NLS::Render::ShaderCompilationStage stage,
+        const NLS::Render::ShaderTargetPlatform target,
         const ShaderLabShaderModel shaderModel,
         std::string compileSourcePath,
         std::vector<std::string> includeDirectories,
         const ShaderLabKeywordSet& keywords)
     {
-        NLS::Render::ShaderCompiler::ShaderCompilationInput input;
+        NLS::Render::ShaderCompilationInput input;
         input.assetPath = std::move(compileSourcePath);
         input.stage = stage;
-        input.options.sourceLanguage = NLS::Render::ShaderCompiler::ShaderSourceLanguage::HLSL;
+        input.options.sourceLanguage = NLS::Render::ShaderSourceLanguage::HLSL;
         input.options.targetPlatform = target;
         input.options.entryPoint = GetEntryPointForStage(pass, stage);
         input.options.targetProfile =

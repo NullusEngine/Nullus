@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 
-namespace NLS::Base::Threading
+namespace NLS::Base
 {
     inline constexpr uint32_t kFallbackHardwareConcurrency = 4u;
     // Main/Game, Render, and (in DedicatedThread mode) RHI each own a dedicated

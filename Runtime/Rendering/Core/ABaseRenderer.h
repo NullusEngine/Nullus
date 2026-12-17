@@ -33,14 +33,14 @@
 #include <Math/Vector4.h>
 #include "RenderDef.h"
 
-namespace NLS::Render::Buffers
+namespace NLS::Render
 {
     class Framebuffer;
     class MultiFramebuffer;
     class UniformBuffer;
 }
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     struct RHIBindingLayoutDesc;
     struct RHIBindingSetDesc;
@@ -54,12 +54,12 @@ namespace NLS::Render::RHI
     class RHIMesh;
 }
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     struct MaterialPipelineStateOverrides;
 }
 
-namespace NLS::Render::Core
+namespace NLS::Render
 {
 /**
  * A simple base renderer that doesn't handle any object binding, but provide a strong base for other renderers
@@ -68,8 +68,8 @@ namespace NLS::Render::Core
 class NLS_RENDER_API ABaseRenderer : public IRenderer
 {
 public:
-    using PipelineState = Data::PipelineState;
-    using Texture2D = Resources::Texture2D;
+    using PipelineState = PipelineState;
+    using Texture2D = Texture2D;
 
     struct ExplicitUniformBufferBindingDesc
     {
@@ -77,26 +77,26 @@ public:
         uint32_t registerSpace = 0u;
         uint32_t binding = 0u;
         uint64_t range = 0u;
-        RHI::ShaderStageMask stageMask = RHI::ShaderStageMask::AllGraphics;
+        ShaderStageMask stageMask = ShaderStageMask::AllGraphics;
         std::string entryName;
         std::string layoutDebugName;
         std::string setDebugName;
         std::string snapshotDebugName;
     };
 
-    ABaseRenderer(Context::Driver& p_driver);
+    ABaseRenderer(Driver& p_driver);
     virtual ~ABaseRenderer();
 
-    virtual void BeginFrame(const Data::FrameDescriptor& p_frameDescriptor);
+    virtual void BeginFrame(const FrameDescriptor& p_frameDescriptor);
     virtual void EndFrame();
     static bool TryBeginGlobalFrameForBackgroundPreview();
     static void EndGlobalFrameForBackgroundPreview();
-    virtual void BeginFrameForBackgroundPreview(const Data::FrameDescriptor& p_frameDescriptor);
+    virtual void BeginFrameForBackgroundPreview(const FrameDescriptor& p_frameDescriptor);
     virtual void AbortFrameForBackgroundPreview();
 
-    const Data::FrameDescriptor& GetFrameDescriptor() const;
-    Context::Driver& GetDriver();
-    const Context::Driver& GetDriver() const;
+    const FrameDescriptor& GetFrameDescriptor() const;
+    Driver& GetDriver();
+    const Driver& GetDriver() const;
     PipelineState CreatePipelineState() const;
 
     /**
@@ -119,11 +119,15 @@ public:
     bool IsFrameActive() const;
     bool SupportsEditorPickingReadback() const;
     bool HasActiveReadbackSource() const;
-    void SetNextFramePostSubmitTextureReadback(Context::PostSubmitTextureReadbackRequest request);
+    void SetNextFramePostSubmitTextureReadback(PostSubmitTextureReadbackRequest request);
     bool WasLastThreadedFramePublished() const;
+    /** @brief Identifies the frame accepted for this renderer, independently of other views.
+     * @return The published frame ID, or zero if this frame was not published.
+     */
+    [[nodiscard]] uint64_t GetLastThreadedFrameId() const;
     bool IsRenderCoordinateInBounds(uint32_t p_x, uint32_t p_y) const;
-    std::shared_ptr<NLS::Render::RHI::RHIBindingSet> CreateExplicitUniformBufferBindingSet(
-        const NLS::Render::Buffers::UniformBuffer& buffer,
+    std::shared_ptr<NLS::Render::RHIBindingSet> CreateExplicitUniformBufferBindingSet(
+        const NLS::Render::UniformBuffer& buffer,
         const ExplicitUniformBufferBindingDesc& desc) const;
     /**
      * Binds a sub-range of a caller-owned buffer without taking a snapshot of it.
@@ -133,8 +137,8 @@ public:
      * what the snapshot-taking overload has to do to keep a shared buffer's value
      * alive until submission.
      */
-    std::shared_ptr<NLS::Render::RHI::RHIBindingSet> CreateExplicitUniformBufferBindingSetAtOffset(
-        const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& buffer,
+    std::shared_ptr<NLS::Render::RHIBindingSet> CreateExplicitUniformBufferBindingSetAtOffset(
+        const std::shared_ptr<NLS::Render::RHIBuffer>& buffer,
         uint64_t bufferOffset,
         uint64_t bufferRange,
         const ExplicitUniformBufferBindingDesc& desc) const;
@@ -145,55 +149,55 @@ public:
      * layout once per draw must hoist it out of its loop instead of paying for the
      * key construction and the cache lock every time.
      */
-    std::shared_ptr<NLS::Render::RHI::RHIBindingLayout> ResolveExplicitUniformBufferBindingLayout(
+    std::shared_ptr<NLS::Render::RHIBindingLayout> ResolveExplicitUniformBufferBindingLayout(
         const ExplicitUniformBufferBindingDesc& desc) const;
-    std::shared_ptr<NLS::Render::RHI::RHIBindingSet> CreateExplicitUniformBufferBindingSetWithLayout(
-        const std::shared_ptr<NLS::Render::RHI::RHIBindingLayout>& layout,
-        const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& buffer,
+    std::shared_ptr<NLS::Render::RHIBindingSet> CreateExplicitUniformBufferBindingSetWithLayout(
+        const std::shared_ptr<NLS::Render::RHIBindingLayout>& layout,
+        const std::shared_ptr<NLS::Render::RHIBuffer>& buffer,
         uint64_t bufferOffset,
         uint64_t bufferRange,
         const ExplicitUniformBufferBindingDesc& desc) const;
     bool BeginRecordedRenderPass(
-        NLS::Render::Buffers::Framebuffer* p_framebuffer,
+        NLS::Render::Framebuffer* p_framebuffer,
         uint16_t p_width,
         uint16_t p_height,
         bool p_clearColor,
         bool p_clearDepth,
         bool p_clearStencil,
-        const Maths::Vector4& p_clearValue = Core::DefaultOpaqueClearColor());
+        const Maths::Vector4& p_clearValue = DefaultOpaqueClearColor());
     bool BeginRecordedRenderPass(
-        NLS::Render::Buffers::MultiFramebuffer* p_framebuffer,
+        NLS::Render::MultiFramebuffer* p_framebuffer,
         uint16_t p_width,
         uint16_t p_height,
         bool p_clearColor,
         bool p_clearDepth,
         bool p_clearStencil,
-        const Maths::Vector4& p_clearValue = Core::DefaultOpaqueClearColor());
+        const Maths::Vector4& p_clearValue = DefaultOpaqueClearColor());
     bool BeginRecordedRenderPass(
-        NLS::Render::Buffers::MultiFramebuffer* p_framebuffer,
+        NLS::Render::MultiFramebuffer* p_framebuffer,
         uint16_t p_width,
         uint16_t p_height,
         bool p_clearColor,
         bool p_clearDepth,
         bool p_clearStencil,
         bool p_writesDepthStencilAttachment,
-        const Maths::Vector4& p_clearValue = Core::DefaultOpaqueClearColor());
+        const Maths::Vector4& p_clearValue = DefaultOpaqueClearColor());
     bool BeginOutputRenderPass(
         uint16_t p_width,
         uint16_t p_height,
         bool p_clearColor,
         bool p_clearDepth,
         bool p_clearStencil,
-        const Maths::Vector4& p_clearValue = Core::DefaultOpaqueClearColor());
+        const Maths::Vector4& p_clearValue = DefaultOpaqueClearColor());
     bool BeginOutputRenderPass(
         uint16_t p_width,
         uint16_t p_height,
         bool p_clearColor,
         bool p_clearDepth,
         bool p_clearStencil,
-        const std::shared_ptr<RHI::RHITextureView>& p_depthStencilView,
+        const std::shared_ptr<RHITextureView>& p_depthStencilView,
         bool p_writesDepthStencilAttachment,
-        const Maths::Vector4& p_clearValue = Core::DefaultOpaqueClearColor());
+        const Maths::Vector4& p_clearValue = DefaultOpaqueClearColor());
     void EndRecordedRenderPass();
     void EndOutputRenderPass(bool p_startedRecordedPass);
 
@@ -202,24 +206,24 @@ public:
         uint32_t p_y,
         uint32_t p_width,
         uint32_t p_height,
-        Settings::EPixelDataFormat p_format,
-        Settings::EPixelDataType p_type,
+        EPixelDataFormat p_format,
+        EPixelDataType p_type,
         void* p_data) const;
-    RHI::RHIReadbackResult ReadPixelsChecked(
+    RHIReadbackResult ReadPixelsChecked(
         uint32_t p_x,
         uint32_t p_y,
         uint32_t p_width,
         uint32_t p_height,
-        Settings::EPixelDataFormat p_format,
-        Settings::EPixelDataType p_type,
+        EPixelDataFormat p_format,
+        EPixelDataType p_type,
         void* p_data) const;
-    RHI::RHIReadbackResult BeginReadPixels(
+    RHIReadbackResult BeginReadPixels(
         uint32_t p_x,
         uint32_t p_y,
         uint32_t p_width,
         uint32_t p_height,
-        Settings::EPixelDataFormat p_format,
-        Settings::EPixelDataType p_type,
+        EPixelDataFormat p_format,
+        EPixelDataType p_type,
         void* p_data) const;
 
     virtual void Clear(
@@ -230,12 +234,12 @@ public:
 
     virtual void DrawEntity(
         PipelineState p_pso,
-        const Entities::Drawable& p_drawable,
+        const Drawable& p_drawable,
         std::string_view lightMode = "Forward");
     void DrawEntity(
-        const Entities::Drawable& p_drawable,
-        Resources::MaterialPipelineStateOverrides pipelineOverrides = {},
-        Settings::EComparaisonAlgorithm depthCompareOverride = Settings::EComparaisonAlgorithm::LESS,
+        const Drawable& p_drawable,
+        MaterialPipelineStateOverrides pipelineOverrides = {},
+        EComparaisonAlgorithm depthCompareOverride = EComparaisonAlgorithm::LESS,
         std::string_view lightMode = "Forward");
 
     /**
@@ -245,9 +249,9 @@ public:
      * Returns true if the draw was recorded using Formal RHI, false otherwise.
      */
     bool RecordDrawExplicit(
-        const Entities::Drawable& p_drawable,
-        Resources::MaterialPipelineStateOverrides pipelineOverrides = {},
-        Settings::EComparaisonAlgorithm depthCompareOverride = Settings::EComparaisonAlgorithm::LESS,
+        const Drawable& p_drawable,
+        MaterialPipelineStateOverrides pipelineOverrides = {},
+        EComparaisonAlgorithm depthCompareOverride = EComparaisonAlgorithm::LESS,
         std::string_view lightMode = "Forward");
     uint64_t GetExplicitUniformBindingSetCreationCount() const;
     uint64_t GetExplicitUniformSnapshotBufferCreationCount() const;
@@ -258,7 +262,7 @@ protected:
     public:
         PreparedFrameScope(
             const ABaseRenderer& renderer,
-            const Data::FrameDescriptor& frame,
+            const FrameDescriptor& frame,
             PipelineState pipelineState);
         ~PreparedFrameScope();
 
@@ -268,37 +272,37 @@ protected:
     private:
         friend class ABaseRenderer;
         const ABaseRenderer* m_renderer;
-        const Data::FrameDescriptor& m_frame;
+        const FrameDescriptor& m_frame;
         PipelineState m_pipelineState;
         const PreparedFrameScope* m_previous;
-        std::shared_ptr<RHI::RHIBindingSet> m_previousPassBindingSet;
+        std::shared_ptr<RHIBindingSet> m_previousPassBindingSet;
     };
 
-    virtual std::optional<NLS::Render::Context::RenderFramePacket> BuildRenderFramePacket(
-        const Data::FrameDescriptor& frameDescriptor) const;
-    virtual NLS::Render::Context::RenderSceneBuildCommand BuildRenderSceneCommand(
-        const NLS::Render::Context::RenderFramePacket& packet);
+    virtual std::optional<NLS::Render::RenderFramePacket> BuildRenderFramePacket(
+        const FrameDescriptor& frameDescriptor) const;
+    virtual NLS::Render::RenderSceneBuildCommand BuildRenderSceneCommand(
+        const NLS::Render::RenderFramePacket& packet);
     void SetPendingRenderFramePacket(
-        NLS::Render::Context::RenderFramePacket packet);
+        NLS::Render::RenderFramePacket packet);
     void SetPendingRenderSceneCommand(
-        NLS::Render::Context::RenderSceneBuildCommand renderSceneBuilder);
+        NLS::Render::RenderSceneBuildCommand renderSceneBuilder);
     virtual bool TryPublishThreadedFrame();
     virtual void OnThreadedFramePublished(uint64_t publishedFrameId);
     virtual void OnThreadedFramePublishFailed();
     virtual RendererStats* GetMutableRendererStats() const;
     struct PreparedRecordedDraw
     {
-        std::shared_ptr<RHI::RHICommandBuffer> commandBuffer;
-        std::shared_ptr<RHI::RHIGraphicsPipeline> pipeline;
-        std::shared_ptr<RHI::RHIBindingSet> frameBindingSet;
-        std::shared_ptr<RHI::RHIBindingSet> objectBindingSet;
-        std::shared_ptr<RHI::RHIBindingSet> passBindingSet;
-        std::shared_ptr<RHI::RHIBindingSet> materialBindingSet;
-        std::shared_ptr<RHI::RHIMesh> mesh;
+        std::shared_ptr<RHICommandBuffer> commandBuffer;
+        std::shared_ptr<RHIGraphicsPipeline> pipeline;
+        std::shared_ptr<RHIBindingSet> frameBindingSet;
+        std::shared_ptr<RHIBindingSet> objectBindingSet;
+        std::shared_ptr<RHIBindingSet> passBindingSet;
+        std::shared_ptr<RHIBindingSet> materialBindingSet;
+        std::shared_ptr<RHIMesh> mesh;
         uint32_t instanceCount = 0u;
         uint32_t vertexStart = 0u;
         uint32_t vertexCount = 0u;
-        Data::ObjectDrawConstants objectConstants;
+        ObjectDrawConstants objectConstants;
         bool usesObjectIndex = false;
         bool objectBindingImmutable = false;
         std::shared_ptr<const void> materialResourceOwner;
@@ -306,29 +310,29 @@ protected:
 
     virtual bool PrepareRecordedDraw(
         PipelineState p_pso,
-        const Entities::Drawable& p_drawable,
+        const Drawable& p_drawable,
         PreparedRecordedDraw& outDraw) const;
     virtual bool PrepareRecordedDraw(
         PipelineState p_pso,
-        const Entities::Drawable& p_drawable,
+        const Drawable& p_drawable,
         std::string_view lightMode,
         PreparedRecordedDraw& outDraw) const;
     virtual bool PrepareRecordedDraw(
-        const Entities::Drawable& p_drawable,
-        Resources::MaterialPipelineStateOverrides pipelineOverrides,
-        Settings::EComparaisonAlgorithm depthCompareOverride,
+        const Drawable& p_drawable,
+        MaterialPipelineStateOverrides pipelineOverrides,
+        EComparaisonAlgorithm depthCompareOverride,
         PreparedRecordedDraw& outDraw) const;
     virtual bool PrepareRecordedDraw(
-        const Entities::Drawable& p_drawable,
-        Resources::MaterialPipelineStateOverrides pipelineOverrides,
-        Settings::EComparaisonAlgorithm depthCompareOverride,
+        const Drawable& p_drawable,
+        MaterialPipelineStateOverrides pipelineOverrides,
+        EComparaisonAlgorithm depthCompareOverride,
         std::string_view lightMode,
         PreparedRecordedDraw& outDraw) const;
     bool PrepareRecordedDraw(
-        const Entities::Drawable& p_drawable,
-        Resources::Material& effectiveMaterial,
-        Resources::MaterialPipelineStateOverrides pipelineOverrides,
-        Settings::EComparaisonAlgorithm depthCompareOverride,
+        const Drawable& p_drawable,
+        Material& effectiveMaterial,
+        MaterialPipelineStateOverrides pipelineOverrides,
+        EComparaisonAlgorithm depthCompareOverride,
         std::string_view lightMode,
         PreparedRecordedDraw& outDraw) const;
     virtual void BindPreparedGraphicsPipeline(const PreparedRecordedDraw& preparedDraw) const;
@@ -343,7 +347,7 @@ protected:
      */
     bool QueueThreadedRecordedDraw(
         PreparedRecordedDraw preparedDraw,
-        std::vector<Context::RecordedDrawCommandInput>& outCommands);
+        std::vector<RecordedDrawCommandInput>& outCommands);
     void ClearPreparedRecordedDrawStaticBaseCache() const;
 #if defined(NLS_ENABLE_TEST_HOOKS)
     size_t GetPreparedRecordedDrawStaticBaseCacheSizeForTesting() const;
@@ -362,47 +366,47 @@ protected:
     static size_t GetPreparedRecordedDrawStaticBaseCacheAgeSweepBudgetForTesting();
     size_t AdvancePreparedRecordedDrawStaticBaseCacheForTesting(uint64_t frameCount) const;
 #endif
-    NLS::Render::FrameGraph::FrameGraphExecutionContext CreateFrameGraphExecutionContext() const;
-    std::shared_ptr<NLS::Render::RHI::RHICommandBuffer> GetActiveExplicitCommandBuffer() const;
-    std::shared_ptr<NLS::Render::RHI::RHIDevice> GetExplicitDevice() const;
-    void SetActivePreparedPassBindingSet(const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& bindingSet);
-    void CaptureRecordedPassAttachmentViews(const NLS::Render::RHI::RHIRenderPassDesc& renderPassDesc);
+    NLS::Render::FrameGraphExecutionContext CreateFrameGraphExecutionContext() const;
+    std::shared_ptr<NLS::Render::RHICommandBuffer> GetActiveExplicitCommandBuffer() const;
+    std::shared_ptr<NLS::Render::RHIDevice> GetExplicitDevice() const;
+    void SetActivePreparedPassBindingSet(const std::shared_ptr<NLS::Render::RHIBindingSet>& bindingSet);
+    void CaptureRecordedPassAttachmentViews(const NLS::Render::RHIRenderPassDesc& renderPassDesc);
     bool BeginSingleTargetRenderPass(
-        NLS::Render::Buffers::Framebuffer* p_framebuffer,
+        NLS::Render::Framebuffer* p_framebuffer,
         uint16_t p_width,
         uint16_t p_height,
         bool p_clearColor,
         bool p_clearDepth,
         bool p_clearStencil,
-        const std::shared_ptr<RHI::RHITextureView>& p_depthStencilViewOverride,
+        const std::shared_ptr<RHITextureView>& p_depthStencilViewOverride,
         bool p_writesDepthStencilAttachment,
         const Maths::Vector4& p_clearValue);
 
-    Data::FrameDescriptor m_frameDescriptor;
-    Context::Driver& m_driver;
+    FrameDescriptor m_frameDescriptor;
+    Driver& m_driver;
     Texture2D* m_emptyTexture;
     PipelineState m_basePipelineState;
     bool m_isDrawing;
     bool m_frameActive = false;
     bool m_globalFrameReleaseDeferred = false;
     bool m_recordedRenderPassActive = false;
-    std::optional<Context::RenderFramePacket> m_pendingRenderFramePacket;
-    Context::RenderSceneBuildCommand m_pendingRenderSceneCommand;
-    std::vector<Context::PostSubmitTextureReadbackRequest> m_nextFramePostSubmitTextureReadbacks;
-    bool m_lastThreadedFramePublished = false;
-    std::vector<Context::RecordedDrawCommandInput> m_threadedRecordedDrawCommands;
-    std::vector<std::shared_ptr<NLS::Render::RHI::RHITextureView>> m_activeRecordedPassColorViews;
-    std::shared_ptr<NLS::Render::RHI::RHITextureView> m_activeRecordedPassDepthStencilView;
+    std::optional<RenderFramePacket> m_pendingRenderFramePacket;
+    RenderSceneBuildCommand m_pendingRenderSceneCommand;
+    std::vector<PostSubmitTextureReadbackRequest> m_nextFramePostSubmitTextureReadbacks;
+    uint64_t m_lastThreadedFrameId = 0u;
+    std::vector<RecordedDrawCommandInput> m_threadedRecordedDrawCommands;
+    std::vector<std::shared_ptr<NLS::Render::RHITextureView>> m_activeRecordedPassColorViews;
+    std::shared_ptr<NLS::Render::RHITextureView> m_activeRecordedPassDepthStencilView;
 
 private:
-    void BeginFrameInternal(const Data::FrameDescriptor& p_frameDescriptor, bool globalFrameAlreadyAcquired);
+    void BeginFrameInternal(const FrameDescriptor& p_frameDescriptor, bool globalFrameAlreadyAcquired);
     const PreparedFrameScope* FindPreparedFrameScope() const;
-    const Data::FrameDescriptor& GetDrawFrameDescriptor() const;
+    const FrameDescriptor& GetDrawFrameDescriptor() const;
 
     struct PreparedRecordedDrawStaticBaseCacheKey
     {
         uint64_t deviceIdentity = 0u;
-        RHI::NativeBackendType backend = RHI::NativeBackendType::None;
+        NativeBackendType backend = NativeBackendType::None;
         uint64_t materialInstanceId = 0u;
         uint64_t materialParameterRevision = 0u;
         uint64_t materialRenderStateRevision = 0u;
@@ -412,10 +416,10 @@ private:
         uint64_t meshInstanceId = 0u;
         uint64_t meshContentRevision = 0u;
         uintptr_t passBindingSetAddress = 0u;
-        Settings::EPrimitiveMode primitiveMode = Settings::EPrimitiveMode::TRIANGLES;
-        Settings::EComparaisonAlgorithm depthCompareOverride = Settings::EComparaisonAlgorithm::LESS;
-        Data::PipelineState pipelineState {};
-        Resources::MaterialPipelineStateOverrides pipelineOverrides {};
+        EPrimitiveMode primitiveMode = EPrimitiveMode::TRIANGLES;
+        EComparaisonAlgorithm depthCompareOverride = EComparaisonAlgorithm::LESS;
+        PipelineState pipelineState {};
+        MaterialPipelineStateOverrides pipelineOverrides {};
 
         bool operator==(const PreparedRecordedDrawStaticBaseCacheKey& rhs) const;
     };
@@ -426,15 +430,15 @@ private:
     struct PreparedRecordedDrawStaticBaseStableKey
     {
         uint64_t deviceIdentity = 0u;
-        RHI::NativeBackendType backend = RHI::NativeBackendType::None;
+        NativeBackendType backend = NativeBackendType::None;
         uint64_t materialInstanceId = 0u;
         uint64_t materialShaderInstanceId = 0u;
         uint64_t meshInstanceId = 0u;
         uintptr_t passBindingSetAddress = 0u;
-        Settings::EPrimitiveMode primitiveMode = Settings::EPrimitiveMode::TRIANGLES;
-        Settings::EComparaisonAlgorithm depthCompareOverride = Settings::EComparaisonAlgorithm::LESS;
-        Data::PipelineState pipelineState {};
-        Resources::MaterialPipelineStateOverrides pipelineOverrides {};
+        EPrimitiveMode primitiveMode = EPrimitiveMode::TRIANGLES;
+        EComparaisonAlgorithm depthCompareOverride = EComparaisonAlgorithm::LESS;
+        PipelineState pipelineState {};
+        MaterialPipelineStateOverrides pipelineOverrides {};
 
         bool operator==(const PreparedRecordedDrawStaticBaseStableKey& rhs) const;
     };
@@ -444,16 +448,16 @@ private:
     };
     struct PreparedRecordedDrawStaticBaseRevisionKey
     {
-        Data::StaticDrawSceneIdentity stableSceneIdentity;
-        uint64_t groupIdentity = Data::DrawableObjectDescriptor::kInvalidStaticDrawGroupIdentity;
+        StaticDrawSceneIdentity stableSceneIdentity;
+        uint64_t groupIdentity = DrawableObjectDescriptor::kInvalidStaticDrawGroupIdentity;
         uint64_t deviceIdentity = 0u;
         uintptr_t passBindingSetAddress = 0u;
         uint64_t pipelineStateBits = 0u;
         uint64_t pipelineOverridesDigest = 0u;
         uint64_t lightModeDigest = 0u;
-        RHI::NativeBackendType backend = RHI::NativeBackendType::None;
-        Settings::EPrimitiveMode primitiveMode = Settings::EPrimitiveMode::TRIANGLES;
-        Settings::EComparaisonAlgorithm depthCompareOverride = Settings::EComparaisonAlgorithm::LESS;
+        NativeBackendType backend = NativeBackendType::None;
+        EPrimitiveMode primitiveMode = EPrimitiveMode::TRIANGLES;
+        EComparaisonAlgorithm depthCompareOverride = EComparaisonAlgorithm::LESS;
 
         bool operator==(const PreparedRecordedDrawStaticBaseRevisionKey& rhs) const = default;
     };
@@ -469,8 +473,8 @@ private:
     };
     struct PreparedRecordedDrawStaticBaseRevisionExactState
     {
-        Data::PipelineState pipelineState {};
-        Resources::MaterialPipelineStateOverrides pipelineOverrides {};
+        PipelineState pipelineState {};
+        MaterialPipelineStateOverrides pipelineOverrides {};
         std::string lightMode;
     };
     struct PreparedRecordedDrawStaticBaseRevisionStamp
@@ -499,10 +503,10 @@ private:
     };
     struct PreparedRecordedDrawStaticBase
     {
-        std::shared_ptr<RHI::RHIGraphicsPipeline> pipeline;
-        std::shared_ptr<RHI::RHIBindingSet> materialBindingSet;
-        std::shared_ptr<RHI::RHIBindingSet> passBindingSet;
-        std::shared_ptr<RHI::RHIMesh> mesh;
+        std::shared_ptr<RHIGraphicsPipeline> pipeline;
+        std::shared_ptr<RHIBindingSet> materialBindingSet;
+        std::shared_ptr<RHIBindingSet> passBindingSet;
+        std::shared_ptr<RHIMesh> mesh;
         std::shared_ptr<const void> materialResourceOwner;
         int gpuInstances = 0;
         uint64_t lastUsedFrame = 0u;
@@ -519,9 +523,9 @@ private:
         PreparedRecordedDrawStaticBaseRevisionStamp stamp;
         PreparedRecordedDrawStaticBaseCacheKey fullKey;
         std::shared_ptr<PreparedRecordedDrawStaticBase> preparedBase;
-        const Resources::Material* material = nullptr;
-        const Resources::Mesh* mesh = nullptr;
-        const Resources::Shader* shader = nullptr;
+        const Material* material = nullptr;
+        const Mesh* mesh = nullptr;
+        const Shader* shader = nullptr;
         uint64_t lastUsedFrame = 0u;
         uint64_t observedUseFrame = 0u;
         std::list<PreparedRecordedDrawStaticBaseRevisionKey>::iterator lruIterator {};
@@ -530,11 +534,11 @@ private:
 
     std::shared_ptr<const PreparedRecordedDrawStaticBase> ResolvePreparedRecordedDrawStaticBase(
         const char* preparationPath,
-        const Entities::Drawable& drawable,
-        Resources::Material& material,
-        const Resources::MaterialPipelineStateOverrides& pipelineOverrides,
-        Settings::EComparaisonAlgorithm depthCompareOverride,
-        const Data::PipelineState& pipelineState,
+        const Drawable& drawable,
+        Material& material,
+        const MaterialPipelineStateOverrides& pipelineOverrides,
+        EComparaisonAlgorithm depthCompareOverride,
+        const PipelineState& pipelineState,
         std::string_view lightMode) const;
     void EraseStalePreparedRecordedDrawStaticBaseEntries(
         const PreparedRecordedDrawStaticBaseCacheKey& currentKey) const;
@@ -546,12 +550,12 @@ private:
         const PreparedRecordedDrawStaticBaseRevisionKey& revisionKey,
         const PreparedRecordedDrawStaticBaseRevisionStamp& revisionStamp,
         const PreparedRecordedDrawStaticBaseCacheKey& fullKey,
-        const Data::PipelineState& pipelineState,
-        const Resources::MaterialPipelineStateOverrides& pipelineOverrides,
+        const PipelineState& pipelineState,
+        const MaterialPipelineStateOverrides& pipelineOverrides,
         std::string_view lightMode,
-        const Resources::Material& material,
-        const Resources::Mesh& mesh,
-        const Resources::Shader& shader) const;
+        const Material& material,
+        const Mesh& mesh,
+        const Shader& shader) const;
     void ErasePreparedRecordedDrawStaticBaseRevisionIndexEntry(
         const PreparedRecordedDrawStaticBaseRevisionKey& revisionKey) const;
     void TrimPreparedRecordedDrawStaticBaseRevisionIndex(bool includeFrameAgeSweep) const;
@@ -572,50 +576,50 @@ private:
     static PreparedRecordedDrawStaticBaseStableKey BuildPreparedRecordedDrawStaticBaseStableKey(
         const PreparedRecordedDrawStaticBaseCacheKey& key);
     PreparedRecordedDrawStaticBaseRevisionKey BuildPreparedRecordedDrawStaticBaseRevisionKey(
-        const Data::DrawableObjectDescriptor& descriptor,
-        const std::shared_ptr<RHI::RHIDevice>& device,
-        const Resources::MaterialPipelineStateOverrides& pipelineOverrides,
-        Settings::EComparaisonAlgorithm depthCompareOverride,
-        const Data::PipelineState& pipelineState,
-        const std::shared_ptr<RHI::RHIBindingSet>& activePassBindingSet,
-        Settings::EPrimitiveMode primitiveMode,
+        const DrawableObjectDescriptor& descriptor,
+        const std::shared_ptr<RHIDevice>& device,
+        const MaterialPipelineStateOverrides& pipelineOverrides,
+        EComparaisonAlgorithm depthCompareOverride,
+        const PipelineState& pipelineState,
+        const std::shared_ptr<RHIBindingSet>& activePassBindingSet,
+        EPrimitiveMode primitiveMode,
         std::string_view lightMode) const;
     static PreparedRecordedDrawStaticBaseRevisionStamp BuildPreparedRecordedDrawStaticBaseRevisionStamp(
-        const Data::DrawableObjectDescriptor& descriptor,
-        const Resources::Mesh& mesh,
-        const Resources::Material& material,
-        const Resources::Shader& shader);
+        const DrawableObjectDescriptor& descriptor,
+        const Mesh& mesh,
+        const Material& material,
+        const Shader& shader);
     static bool MatchesPreparedRecordedDrawStaticBaseRevisionExactState(
         const PreparedRecordedDrawStaticBaseRevisionExactState& exactState,
-        const Data::PipelineState& pipelineState,
-        const Resources::MaterialPipelineStateOverrides& pipelineOverrides,
+        const PipelineState& pipelineState,
+        const MaterialPipelineStateOverrides& pipelineOverrides,
         std::string_view lightMode);
     static bool MatchesPreparedRecordedDrawStaticBaseRevisionStamp(
         const PreparedRecordedDrawStaticBaseRevisionStamp& stamp,
-        const Data::DrawableObjectDescriptor& descriptor,
-        const Resources::Mesh& mesh,
-        const Resources::Material& material,
-        const Resources::Shader& shader);
+        const DrawableObjectDescriptor& descriptor,
+        const Mesh& mesh,
+        const Material& material,
+        const Shader& shader);
     static bool HasCompleteTrustedPreparedRecordedDrawStaticBaseRevision(
-        const Data::DrawableObjectDescriptor& descriptor);
+        const DrawableObjectDescriptor& descriptor);
     static PreparedRecordedDrawStaticBaseCacheKey BuildPreparedRecordedDrawStaticBaseCacheKey(
-        const Entities::Drawable& drawable,
-        const Resources::Material& material,
-        const std::shared_ptr<RHI::RHIDevice>& device,
-        const Resources::MaterialPipelineStateOverrides& pipelineOverrides,
-        Settings::EComparaisonAlgorithm depthCompareOverride,
-        const Data::PipelineState& pipelineState,
-        const std::shared_ptr<RHI::RHIBindingSet>& passBindingSet,
-        const Resources::Shader* effectiveShader);
+        const Drawable& drawable,
+        const Material& material,
+        const std::shared_ptr<RHIDevice>& device,
+        const MaterialPipelineStateOverrides& pipelineOverrides,
+        EComparaisonAlgorithm depthCompareOverride,
+        const PipelineState& pipelineState,
+        const std::shared_ptr<RHIBindingSet>& passBindingSet,
+        const Shader* effectiveShader);
     static void PopulatePreparedRecordedDrawFromStaticBase(
         PreparedRecordedDraw& outDraw,
-        std::shared_ptr<RHI::RHICommandBuffer> commandBuffer,
-        const Entities::Drawable& drawable,
+        std::shared_ptr<RHICommandBuffer> commandBuffer,
+        const Drawable& drawable,
         const PreparedRecordedDrawStaticBase& staticBase);
-    std::shared_ptr<RHI::RHIBindingSet> CreateExplicitUniformBufferBindingSetForSnapshot(
-        const NLS::Render::Buffers::UniformBuffer& buffer,
+    std::shared_ptr<RHIBindingSet> CreateExplicitUniformBufferBindingSetForSnapshot(
+        const NLS::Render::UniformBuffer& buffer,
         const ExplicitUniformBufferBindingDesc& desc,
-        const std::shared_ptr<RHI::RHIBuffer>& snapshotBuffer,
+        const std::shared_ptr<RHIBuffer>& snapshotBuffer,
         uint64_t snapshotOffset = 0u) const;
 
     static std::atomic_bool s_isDrawing;
@@ -646,9 +650,9 @@ private:
 #endif
     mutable uint64_t m_preparedRecordedDrawStaticBaseCacheFrame = 0u;
     mutable uint64_t m_cachedExplicitDeviceIdentity = 0u;
-    mutable RHI::NativeBackendType m_cachedExplicitDeviceBackend = RHI::NativeBackendType::None;
-    mutable std::shared_ptr<RHI::RHIDevice> m_preparedRecordedDrawDevice;
-    mutable std::unordered_map<std::string, std::weak_ptr<NLS::Render::RHI::RHIBindingLayout>> m_explicitUniformBindingLayouts;
+    mutable NativeBackendType m_cachedExplicitDeviceBackend = NativeBackendType::None;
+    mutable std::shared_ptr<RHIDevice> m_preparedRecordedDrawDevice;
+    mutable std::unordered_map<std::string, std::weak_ptr<NLS::Render::RHIBindingLayout>> m_explicitUniformBindingLayouts;
     // Monotonic counters read per drawable by the capture path. They are
     // plain tallies with no invariant tying them to the cache, so they are
     // relaxed atomics rather than cache-guarded members: the capture path

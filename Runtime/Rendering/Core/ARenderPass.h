@@ -5,7 +5,7 @@
 #include "Rendering/Settings/ERenderPassOrder.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::Core
+namespace NLS::Render
 {
 class CompositeRenderer;
 
@@ -16,9 +16,9 @@ class CompositeRenderer;
 class NLS_RENDER_API ARenderPass
 {
 public:
-    using PipelineState = Data::PipelineState;
+    using PipelineState = PipelineState;
 
-    ARenderPass(Core::CompositeRenderer& p_renderer);
+    ARenderPass(CompositeRenderer& p_renderer);
     virtual ~ARenderPass() = default;
 
     void SetEnabled(bool p_enabled);
@@ -26,14 +26,14 @@ public:
     virtual bool ManagesOwnRenderPass() const;
 
 protected:
-    virtual void OnBeginFrame(const Data::FrameDescriptor& p_frameDescriptor);
+    virtual void OnBeginFrame(const FrameDescriptor& p_frameDescriptor);
     virtual void OnEndFrame();
     virtual void Draw(PipelineState p_pso) = 0;
 
 protected:
-    Core::CompositeRenderer& m_renderer;
+    CompositeRenderer& m_renderer;
     bool m_enabled = true;
 
-    friend class Core::CompositeRenderer;
+    friend class CompositeRenderer;
 };
 }

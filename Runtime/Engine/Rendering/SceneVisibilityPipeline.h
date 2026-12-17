@@ -12,37 +12,20 @@
 
 #include "EngineDef.h"
 #include "Rendering/RenderScene.h"
+#include "Rendering/SceneCullReason.h"
 #include "Rendering/SceneHLOD.h"
 #include "Rendering/SceneLOD.h"
 #include "Rendering/SceneOcclusion.h"
 #include "Rendering/SceneStreamingResidency.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 	class SceneSpatialIndex;
-
-	enum class CullReason : uint8_t
-	{
-		Visible,
-		Inactive,
-		LayerMasked,
-		DistanceCulled,
-		SpatialMiss,
-		FrustumCulled,
-		LODInactive,
-		HLODChildSuppressed,
-		HLODProxyInactive,
-		Occluded,
-		NotResident,
-		MissingMesh,
-		InvalidMaterial,
-		BackendUnsupported
-	};
 
 	static constexpr size_t kSceneVisibilityCullReasonCount =
 		static_cast<size_t>(CullReason::BackendUnsupported) + 1u;
 	static_assert(
-		kSceneVisibilityCullReasonCount <= NLS::Render::Data::kLargeSceneCullReasonCount,
+		kSceneVisibilityCullReasonCount <= NLS::Render::kLargeSceneCullReasonCount,
 		"Large-scene frame telemetry must be able to store every visibility cull reason.");
 
 	struct SceneCullReasonDisplayBucket
@@ -62,7 +45,7 @@ namespace NLS::Engine::Rendering
 
 	struct SceneVisibilityPipelineOptions
 	{
-		const NLS::Render::Data::Frustum* frustum = nullptr;
+		const NLS::Render::Frustum* frustum = nullptr;
 		Maths::Vector3 cameraPosition{};
 		uint32_t visibleLayerMask = 0xFFFF'FFFFu;
             std::vector<uint32_t> hiddenPrimitiveIndices;
@@ -110,6 +93,9 @@ namespace NLS::Engine::Rendering
 		std::vector<ScenePrimitiveCommandOffsetRange> eligibleCommandRanges;
 		std::vector<CullReason> cullReasons;
 		std::vector<uint32_t> selectedLOD;
+		// Parallel to selectedLOD: packed cross-fade state for primitives that are
+		// dissolving between two levels. 0 means no transition.
+		std::vector<uint32_t> lodCrossFadeState;
 		std::vector<SceneHLODClusterHandle> activeHLODClusters;
 		std::vector<ScenePrimitiveHandle> suppressedByHLOD;
 		std::vector<ScenePrimitiveHandle> occludedPrimitiveHandles;
@@ -153,7 +139,7 @@ namespace NLS::Engine::Rendering
 		uint64_t sceneId = 0u;
 		uint64_t primitiveCount = 0u;
 		uint64_t visiblePrimitiveCount = 0u;
-		std::array<uint64_t, NLS::Render::Data::kLargeSceneCullReasonCount> reasonCounts {};
+		std::array<uint64_t, NLS::Render::kLargeSceneCullReasonCount> reasonCounts {};
 		std::vector<SceneCullReasonDebugEntry> entries;
 	};
 

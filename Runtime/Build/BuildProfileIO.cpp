@@ -1,5 +1,7 @@
 #include "BuildProfileIO.h"
 
+#include "Core/Filesystem/FileSystem.h"
+
 #include <Json/json.hpp>
 
 #include <algorithm>
@@ -264,9 +266,23 @@ bool SaveBuildProfiles(
         profiles.push_back(nlohmann::json::parse(SerializeBuildProfile(profile)));
     json["profiles"] = std::move(profiles);
 
-    std::error_code directoryError;
+    // The previous code recorded create_directories' error and never read it, so a directory that
+    // could not be created surfaced only as "cannot write the file" -- pointing the reader at the
+    // wrong object. The failure is now reported against the DIRECTORY.
     if (!documentPath.parent_path().empty())
-        std::filesystem::create_directories(documentPath.parent_path(), directoryError);
+    {
+        std::string directoryDiagnostics;
+        if (!NLS::Core::GetFileSystem().CreatePath(documentPath.parent_path().string(),
+                &directoryDiagnostics))
+        {
+            AddError(
+                diagnostics,
+                "build-profiles-write",
+                "Cannot create the BuildProfiles.json directory (" + directoryDiagnostics + ").",
+                documentPath.parent_path().string());
+            return false;
+        }
+    }
     std::ofstream output(documentPath, std::ios::binary | std::ios::trunc);
     if (!output)
     {

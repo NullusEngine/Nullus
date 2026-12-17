@@ -5,8 +5,9 @@
 #include <cctype>
 #include <unordered_map>
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
+using NLS::Debug::ELogLevel;
 namespace
 {
 void AppendKey(std::string& key, const std::string& value)
@@ -18,8 +19,8 @@ void AppendKey(std::string& key, const std::string& value)
 
 std::string GroupKey(const ConsoleLogEntry& entry)
 {
-    const int severity = entry.level == Debug::ELogLevel::LOG_ERROR ? 2 :
-        entry.level == Debug::ELogLevel::LOG_WARNING ? 1 : 0;
+    const int severity = entry.level == ELogLevel::LOG_ERROR ? 2 :
+        entry.level == ELogLevel::LOG_WARNING ? 1 : 0;
     std::string key = std::to_string(severity) + ":" +
         std::to_string(static_cast<int>(entry.source)) + ":" +
         std::to_string(entry.line) + ":" + std::to_string(entry.column) + ":";
@@ -36,10 +37,10 @@ bool Matches(const ConsoleLogEntry& entry, const ConsoleLogFilter& filter, const
 {
     switch (entry.level)
     {
-    case Debug::ELogLevel::LOG_DEFAULT:
-    case Debug::ELogLevel::LOG_INFO: if (!filter.messages) return false; break;
-    case Debug::ELogLevel::LOG_WARNING: if (!filter.warnings) return false; break;
-    case Debug::ELogLevel::LOG_ERROR: if (!filter.errors) return false; break;
+    case ELogLevel::LOG_DEFAULT:
+    case ELogLevel::LOG_INFO: if (!filter.messages) return false; break;
+    case ELogLevel::LOG_WARNING: if (!filter.warnings) return false; break;
+    case ELogLevel::LOG_ERROR: if (!filter.errors) return false; break;
     }
     if ((entry.source == ConsoleEntrySource::CSharp && !filter.csharp) ||
         (entry.source == ConsoleEntrySource::Lua && !filter.lua) ||
@@ -55,7 +56,7 @@ bool Matches(const ConsoleLogEntry& entry, const ConsoleLogFilter& filter, const
 
 bool ConsoleLogModel::IsPersistentCompilerError(const ConsoleLogEntry& entry)
 {
-    return entry.compilerDiagnostic && entry.level == Debug::ELogLevel::LOG_ERROR;
+    return entry.compilerDiagnostic && entry.level == ELogLevel::LOG_ERROR;
 }
 
 uint64_t ConsoleLogModel::Add(ConsoleLogEntry entry)
@@ -155,10 +156,10 @@ ConsoleLogCounts ConsoleLogModel::Counts() const
     {
         switch (entry.level)
         {
-        case Debug::ELogLevel::LOG_DEFAULT:
-        case Debug::ELogLevel::LOG_INFO: ++counts.messages; break;
-        case Debug::ELogLevel::LOG_WARNING: ++counts.warnings; break;
-        case Debug::ELogLevel::LOG_ERROR: ++counts.errors; break;
+        case ELogLevel::LOG_DEFAULT:
+        case ELogLevel::LOG_INFO: ++counts.messages; break;
+        case ELogLevel::LOG_WARNING: ++counts.warnings; break;
+        case ELogLevel::LOG_ERROR: ++counts.errors; break;
         }
     }
     return counts;

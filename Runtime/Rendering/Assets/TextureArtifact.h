@@ -12,7 +12,13 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Render::Assets
+namespace NLS::Core
+{
+struct SerializedFile;
+struct SerializedObjectInfo;
+} // namespace NLS::Core
+
+namespace NLS::Render
 {
 struct TextureMipGeneratorSettings;
 
@@ -80,9 +86,9 @@ struct TextureArtifactData
     uint32_t width = 0u;
     uint32_t height = 0u;
     uint32_t depth = 1u;
-    RHI::TextureDimension dimension = RHI::TextureDimension::Texture2D;
+    TextureDimension dimension = TextureDimension::Texture2D;
     uint32_t arrayLayers = 1u;
-    RHI::TextureFormat format = RHI::TextureFormat::RGBA8;
+    TextureFormat format = TextureFormat::RGBA8;
     TextureArtifactColorSpace colorSpace = TextureArtifactColorSpace::Linear;
     std::string targetPlatform;
     std::string buildIdentity;
@@ -101,8 +107,23 @@ struct TextureArtifactHeaderPreview
     TextureArtifactColorSpace colorSpace = TextureArtifactColorSpace::Linear;
 };
 
+/**
+ * @brief Encodes a native texture and optionally indexes its 2D mip ranges for independent verification.
+ * @param texture Texture with a complete subresource layout.
+ * @param objects Receives the directory and mip object ranges for a serialized file.
+ * @param primaryId Positive file-local identity of the texture.
+ * @return The encoded payload, or an empty buffer for invalid input.
+ */
+NLS_RENDER_API std::vector<uint8_t> SerializeTextureArtifactPayload(
+    const TextureArtifactData& texture,
+    std::vector<Core::SerializedObjectInfo>* objects = nullptr,
+    int64_t primaryId = 1);
 NLS_RENDER_API std::vector<uint8_t> SerializeTextureArtifact(const TextureArtifactData& texture);
 NLS_RENDER_API std::optional<TextureArtifactData> DeserializeTextureArtifact(const std::vector<uint8_t>& bytes);
+NLS_RENDER_API std::optional<TextureArtifactData> DecodeTextureArtifact(const Core::SerializedFile& artifact);
+// Keeps the validated container alive while mip pixels reference its payload.
+NLS_RENDER_API std::optional<TextureArtifactData> DecodeTextureArtifactShared(
+    std::shared_ptr<Core::SerializedFile> artifact);
 NLS_RENDER_API std::optional<TextureArtifactHeaderPreview> ReadTextureArtifactHeaderPreview(
     const std::filesystem::path& path,
     uint64_t maxMetadataBytes = UINT64_MAX);
@@ -110,6 +131,27 @@ NLS_RENDER_API std::optional<TextureArtifactData> LoadTextureArtifact(const std:
 NLS_RENDER_API std::optional<TextureArtifactData> LoadTextureArtifact(
     const std::filesystem::path& path,
     const std::atomic_bool* cancellationFlag);
+/// @brief Selects a stored mip by its longer edge.
+enum class TextureMipSelection
+{
+    Cover,
+    Fit
+};
+
+/**
+ * @brief Reads one verified 2D mip as a standalone texture. Cubemaps retain all faces and levels.
+ * @param path Native texture artifact.
+ * @param dimension Target length of the longer edge in pixels.
+ * @param selection Cover selects the smallest sufficient mip. Fit selects the largest mip within the limit.
+ * @param cancellationFlag Optional cancellation signal owned by the caller.
+ * @return The selected texture, or no value for invalid, unavailable or cancelled input.
+ * @note If no mip satisfies the constraint, the base level is returned for the caller to resize.
+ */
+NLS_RENDER_API std::optional<TextureArtifactData> LoadTextureArtifactForSize(
+    const std::filesystem::path& path,
+    uint32_t dimension,
+    TextureMipSelection selection,
+    const std::atomic_bool* cancellationFlag = nullptr);
 NLS_RENDER_API std::optional<TextureArtifactData> LoadTextureArtifactBufferedForTesting(
     const std::filesystem::path& path);
 NLS_RENDER_API bool IsNativeTextureArtifact(const std::vector<uint8_t>& bytes);

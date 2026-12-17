@@ -44,7 +44,7 @@ public:
         const ScriptInvocationContext&)>;
 
     explicit LuaScriptBackend(ScriptBackendId id = {2});
-    std::unique_ptr<Core::Modules::IModule> CreatePluginModule(const std::filesystem::path& path);
+    std::unique_ptr<Core::IModule> CreatePluginModule(const std::filesystem::path& path);
 
     ScriptBackendId GetBackendId() const override { return m_id; }
     ScriptLanguage GetLanguage() const override { return ScriptLanguage::Lua; }
@@ -53,11 +53,12 @@ public:
     void Shutdown() override;
     ScriptStatus CaptureFrame(const ScriptFrameContext& frame) override;
     ScriptStatus LoadScript(const ScriptAsset& asset) override;
-    ScriptStatus UnloadScript(const NLS::Core::Assets::AssetId& assetId) override;
+    ScriptStatus UnloadScript(const NLS::Core::AssetId& assetId) override;
     ScriptStatus CreateInstance(const ScriptAsset& asset, NativeObjectHandle owner, ScriptInstanceHandle& output) override;
     ScriptStatus DestroyInstance(ScriptInstanceHandle instance) override;
     ScriptStatus Invoke(ScriptInstanceHandle instance, ScriptCallback callback, const ScriptInvocationContext& context) override;
-    ScriptStatus Reload(const NLS::Core::Assets::AssetId& assetId, const ScriptApiDatabase& api) override;
+    ScriptStatus Reload(const NLS::Core::AssetId& assetId, const ScriptApiDatabase& api) override;
+    const ScriptTypeDescriptor* FindScriptType(ScriptTypeId id) const override;
     bool GetField(ScriptInstanceHandle instance, ScriptFieldId field, ScriptValue& output) override;
     bool SetField(ScriptInstanceHandle instance, ScriptFieldId field, const ScriptValue& value) override;
     std::optional<ScriptError> ConsumeLastDiagnostic() override;
@@ -81,6 +82,7 @@ private:
         ScriptAsset asset;
         uint64_t contentHash = 0;
         int moduleReference = -2;
+        ScriptTypeDescriptor descriptor;
     };
     struct Instance
     {
@@ -107,10 +109,10 @@ private:
 
     ScriptBackendId m_id;
     ScriptApiDatabase m_api;
-    std::unordered_map<NLS::Core::Assets::AssetId, Artifact> m_artifacts;
+    std::unordered_map<NLS::Core::AssetId, Artifact> m_artifacts;
     // A replacement is compiled into this staging map first.  Existing
     // instances keep the active prototype until Reload commits the swap.
-    std::unordered_map<NLS::Core::Assets::AssetId, Artifact> m_pendingArtifacts;
+    std::unordered_map<NLS::Core::AssetId, Artifact> m_pendingArtifacts;
     std::unordered_map<ScriptInstanceHandle, Instance> m_instances;
     std::unordered_set<ScriptInstanceHandle> m_destroyed;
     std::vector<ScriptFrameContext> m_frames;

@@ -5,7 +5,7 @@
 
 #include "EngineDef.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
     class SceneProxySourceRegistry;
     class SceneRenderStore;

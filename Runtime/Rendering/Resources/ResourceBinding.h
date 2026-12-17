@@ -9,13 +9,13 @@
 #include "Rendering/Resources/ShaderReflection.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 	class RHITexture;
 	class RHIBuffer;
 }
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	struct NLS_RENDER_API ResourceBindingDesc
 	{
@@ -37,9 +37,9 @@ namespace NLS::Render::Resources
 		ShaderResourceKind kind = ShaderResourceKind::Value;
 		uint32_t bindingSpace = 0;
 		uint32_t bindingIndex = 0;
-		std::shared_ptr<RHI::RHITexture> textureHandle;
-		std::shared_ptr<RHI::RHIBuffer> bufferHandle;
-		RHI::SamplerDesc sampler{};
+		std::shared_ptr<RHITexture> textureHandle;
+		std::shared_ptr<RHIBuffer> bufferHandle;
+		SamplerDesc sampler{};
 		bool hasSampler = false;
 	};
 }

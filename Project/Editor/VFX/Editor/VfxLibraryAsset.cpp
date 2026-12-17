@@ -1,15 +1,31 @@
 #include "VfxLibraryDocument.h"
-#include <Json/json.hpp>
 #include <fstream>
+#include <utility>
 
-namespace NLS::Editor::VFXTools
+namespace NLS::Editor
 {
-namespace author = NLS::VFX::Authoring;
-LibraryAsset CreateLibraryAsset(author::AssetKind kind,std::string name)
+namespace author = NLS::VFX;
+void LibraryAsset::CopyAuthoringStateFrom(const LibraryAsset& source)
 {
-    LibraryAsset result; result.kind = kind;
-    if (kind == author::AssetKind::Emitter) result.emitter = author::CreateEmitterSource(std::move(name));
-    else result.script = author::CreateScript(kind,std::move(name));
+    if (this == &source) return;
+    LibraryAsset candidate;
+    candidate.kind = source.kind;
+    candidate.script.CopyAuthoringStateFrom(source.script);
+    candidate.emitter.CopyAuthoringStateFrom(source.emitter);
+    SwapAuthoringState(candidate);
+}
+void LibraryAsset::SwapAuthoringState(LibraryAsset& other) noexcept
+{
+    if (this == &other) return;
+    std::swap(kind,other.kind);
+    script.SwapAuthoringState(other.script);
+    emitter.SwapAuthoringState(other.emitter);
+}
+std::unique_ptr<LibraryAsset> CreateLibraryAsset(author::AssetKind kind,std::string name)
+{
+    auto result = std::make_unique<LibraryAsset>(); result->kind = kind;
+    if (kind == author::AssetKind::Emitter) { auto source = author::CreateEmitterSource(std::move(name)); result->emitter.SwapAuthoringState(*source); }
+    else { auto source = author::CreateScript(kind,std::move(name)); result->script.SwapAuthoringState(*source); }
     return result;
 }
 std::string SerializeLibraryAsset(const LibraryAsset& asset)
@@ -19,10 +35,26 @@ bool DeserializeLibraryAsset(std::string_view source,LibraryAsset& asset,std::st
     try
     {
         LibraryAsset candidate;
-        if (nlohmann::json::parse(source).at("kind") == "Emitter")
-        { candidate.kind = author::AssetKind::Emitter; if (!author::DeserializeEmitterSource(source,candidate.emitter,error)) return false; }
-        else { if (!author::DeserializeScript(source,candidate.script,error)) return false; candidate.kind = candidate.script.kind; }
-        asset = std::move(candidate); return true;
+        author::AssetKind sourceKind;
+        if (!author::TryGetSourceAssetKind(source, sourceKind, error))
+            return false;
+        switch (sourceKind)
+        {
+        case author::AssetKind::Emitter:
+            candidate.kind = sourceKind;
+            if (!author::DeserializeEmitterSource(source, candidate.emitter, error)) return false;
+            break;
+        case author::AssetKind::Module:
+        case author::AssetKind::Function:
+        case author::AssetKind::DynamicInput:
+            if (!author::DeserializeScript(source, candidate.script, error)) return false;
+            candidate.kind = candidate.script.kind;
+            break;
+        default:
+            error = "VFX Library Editor does not support this asset kind.";
+            return false;
+        }
+        asset.SwapAuthoringState(candidate); return true;
     }
     catch (const std::exception& exception) { error = exception.what(); return false; }
 }

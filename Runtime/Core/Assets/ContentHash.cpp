@@ -6,7 +6,7 @@
 #include <fstream>
 #include <set>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 std::string HashContentFile(const std::filesystem::path& path)
 {

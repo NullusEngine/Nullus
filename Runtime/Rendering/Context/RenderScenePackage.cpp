@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <utility>
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
 namespace
 {
@@ -159,8 +159,8 @@ namespace
     }
 
     bool AreRenderTargetLayoutsBundleCompatible(
-        const RHI::RHIRenderTargetLayoutDesc& lhs,
-        const RHI::RHIRenderTargetLayoutDesc& rhs)
+        const RHIRenderTargetLayoutDesc& lhs,
+        const RHIRenderTargetLayoutDesc& rhs)
     {
         if (lhs.colorFormats != rhs.colorFormats)
             return false;
@@ -175,7 +175,7 @@ namespace
             lhs.sampleCount == rhs.sampleCount;
     }
 
-    const RHI::RHIRenderTargetLayoutDesc* ResolveRecordedDrawRenderTargetLayout(
+    const RHIRenderTargetLayoutDesc* ResolveRecordedDrawRenderTargetLayout(
         const RecordedDrawCommandInput& drawCommand)
     {
         return drawCommand.pipeline != nullptr
@@ -219,7 +219,7 @@ namespace
         while (begin < recordedDrawCommandCount)
         {
             uint64_t count = 0u;
-            const RHI::RHIRenderTargetLayoutDesc* referenceLayout = nullptr;
+            const RHIRenderTargetLayoutDesc* referenceLayout = nullptr;
             while (begin + count < recordedDrawCommandCount &&
                 count < kRecordedDrawCommandSliceThreshold)
             {

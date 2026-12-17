@@ -62,14 +62,13 @@ Any change to HZB shaders, bindings, resource transitions, dispatch dimensions, 
 
 The editor provides visibility debug overlays showing rejection reasons and similar statistics.
 
-Constraint: debug overlays and Frame Info only consume snapshots published by the renderer. When an overlay is disabled it must not traverse live scenes, synchronize render scenes, or drain resource queues.
+Constraint: debug overlays only consume snapshots published by the renderer. When an overlay is disabled it must not traverse live scenes, synchronize render scenes, or drain resource queues.
 
 ## Related settings
 
 | Location | Item | Notes |
 | --- | --- | --- |
 | `UserSettings/editor-settings.json` | `editor.large-scene.enableHZBOcclusion` | HZB occlusion toggle |
-| Editor menu | `Debugging > Debug Draw` | Overlay debug information |
 | Project settings | Visibility strategy options | Conservative by default |
 
 ## Next steps

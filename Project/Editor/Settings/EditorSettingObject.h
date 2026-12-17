@@ -7,7 +7,7 @@
 #include <functional>
 #include <string>
 
-namespace NLS::Editor::Settings
+namespace NLS::Editor
 {
 enum class EditorSettingPersistenceScope
 {
@@ -22,6 +22,8 @@ struct EditorSettingObject
     std::string categoryPath;
     EditorSettingPersistenceScope scope = EditorSettingPersistenceScope::User;
     std::function<meta::Variant()> makeVariant;
+    // A fresh default-constructed copy, used to reset the page to defaults.
+    std::function<meta::Variant()> makeDefaultVariant;
     meta::Type type = meta::Type::Invalid();
 
     bool IsValid() const

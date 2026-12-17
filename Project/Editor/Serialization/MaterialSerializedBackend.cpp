@@ -21,23 +21,24 @@
 
 #include "Core/Context.h"
 #include "Materials/MaterialEditingService.h"
+#include "Serialize/BinaryBuffer.h"
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 namespace
 {
-using Engine::Serialize::BinaryBufferWriter;
-using Engine::Serialize::NativeSerializedStreamCodec;
-using Engine::Serialize::SerializedByteStream;
-using Engine::Serialize::SerializedNodeFlags;
-using Engine::Serialize::SerializedNodeKind;
-using Engine::Serialize::SerializedNumericKind;
-using Engine::Serialize::SerializedReferenceEntry;
-using Engine::Serialize::SerializedReferenceTable;
-using Engine::Serialize::SerializedTypeTree;
-using Engine::Serialize::SerializedTypeTreeNode;
-using Render::Resources::Material;
-using Render::Resources::Shader;
+using Core::BinaryBufferWriter;
+using Engine::NativeSerializedStreamCodec;
+using Engine::SerializedByteStream;
+using Engine::SerializedNodeFlags;
+using Engine::SerializedNodeKind;
+using Engine::SerializedNumericKind;
+using Engine::SerializedReferenceEntry;
+using Engine::SerializedReferenceTable;
+using Engine::SerializedTypeTree;
+using Engine::SerializedTypeTreeNode;
+using Render::Material;
+using Render::Shader;
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
 MaterialSerializedBackend::TargetResolverForTesting& GetTargetResolverForTesting()
@@ -67,16 +68,16 @@ Material* ResolveMaterial(const SerializedTargetHandle& target)
     if (auto& resolver = GetTargetResolverForTesting(); resolver)
         return resolver(target);
 #endif
-    if (target.kind != Inspector::InspectorTargetKind::Material ||
-        !NLS::Core::ServiceLocator::Contains<Core::Context>())
+    if (target.kind != InspectorTargetKind::Material ||
+        !NLS::Core::ServiceLocator::Contains<Context>())
     {
         return nullptr;
     }
-    auto& context = NLS::Core::ServiceLocator::Get<Core::Context>();
-    if (NLS::Core::ServiceLocator::Contains<Materials::MaterialEditingService>())
+    auto& context = NLS::Core::ServiceLocator::Get<Context>();
+    if (NLS::Core::ServiceLocator::Contains<MaterialEditingService>())
     {
         std::string error;
-        const auto session=NLS::Core::ServiceLocator::Get<Materials::MaterialEditingService>().OpenTarget(
+        const auto session=NLS::Core::ServiceLocator::Get<MaterialEditingService>().OpenTarget(
             target.assetId,target.resourcePath,error);
         if (session) return session->draft.get();
     }
@@ -153,10 +154,10 @@ void CopyValueLayout(SerializedTypeTreeNode& destination, const meta::Type& type
     destination.flags = source->flags;
 }
 
-Engine::Serialize::SerializedNodeId AppendNode(
+Engine::SerializedNodeId AppendNode(
     SerializedTypeTree& tree,
-    const Engine::Serialize::SerializedNodeId parent,
-    Engine::Serialize::SerializedNodeId& previous,
+    const Engine::SerializedNodeId parent,
+    Engine::SerializedNodeId& previous,
     SerializedTypeTreeNode node)
 {
     node.parent = parent;
@@ -169,10 +170,10 @@ Engine::Serialize::SerializedNodeId AppendNode(
     return id;
 }
 
-Engine::Serialize::SerializedNodeId AppendValueNode(
+Engine::SerializedNodeId AppendValueNode(
     SerializedTypeTree& tree,
-    const Engine::Serialize::SerializedNodeId parent,
-    Engine::Serialize::SerializedNodeId& previous,
+    const Engine::SerializedNodeId parent,
+    Engine::SerializedNodeId& previous,
     const std::string_view name,
     const meta::Type& type,
     const bool readOnly = false)
@@ -196,7 +197,7 @@ std::shared_ptr<SerializedTypeTree> BuildMaterialTypeTree(const Material& materi
     root.fixedByteSize = -1;
     const auto rootId = tree->AddNode(std::move(root));
 
-    Engine::Serialize::SerializedNodeId previous = 0u;
+    Engine::SerializedNodeId previous = 0u;
     AppendValueNode(*tree, rootId, previous, "blendable", NLS_TYPEOF(bool));
     AppendValueNode(*tree, rootId, previous, "backfaceCulling", NLS_TYPEOF(bool));
     AppendValueNode(*tree, rootId, previous, "frontfaceCulling", NLS_TYPEOF(bool));
@@ -212,7 +213,7 @@ std::shared_ptr<SerializedTypeTree> BuildMaterialTypeTree(const Material& materi
     uniforms.typeName = "MaterialUniforms";
     uniforms.kind = SerializedNodeKind::Generic;
     uniforms.fixedByteSize = -1;
-    Engine::Serialize::SerializedNodeId uniformsPrevious = 0u;
+    Engine::SerializedNodeId uniformsPrevious = 0u;
     const auto uniformsId = AppendNode(*tree, rootId, previous, std::move(uniforms));
     for (const auto& [name, value] : material.GetUniformsData())
         AppendValueNode(*tree, uniformsId, uniformsPrevious, name, TypeForUniform(GetUniformKind(value)),
@@ -253,10 +254,10 @@ bool AppendMaterialLeaf(
         if (shader != nullptr)
         {
             entry.resourcePath = shader->path;
-            if (!Engine::Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(
+            if (!Engine::PersistentManager::Instance().InstanceIDToObjectIdentifier(
                     shader->GetInstanceID(), entry.identifier))
             {
-                entry.identifier = Engine::Serialize::PersistentManager::Instance()
+                entry.identifier = Engine::PersistentManager::Instance()
                     .GetOrCreateLocalObjectIdentifier(const_cast<Shader&>(*shader));
             }
         }
@@ -522,7 +523,7 @@ bool MaterialSerializedBackend::Supports(const SerializedTargetSet& targets)
     });
 }
 
-Engine::Serialize::TypeTreeResult MaterialSerializedBackend::BuildTypeTree(
+Engine::TypeTreeResult MaterialSerializedBackend::BuildTypeTree(
     const SerializedTargetSet& targets,
     const SerializedInspectorMode) const
 {
@@ -531,7 +532,7 @@ Engine::Serialize::TypeTreeResult MaterialSerializedBackend::BuildTypeTree(
     return {BuildMaterialTypeTree(*ResolveMaterial(targets.targets.front())), {}};
 }
 
-Engine::Serialize::StreamResult MaterialSerializedBackend::SerializeTarget(
+Engine::StreamResult MaterialSerializedBackend::SerializeTarget(
     const SerializedTargetHandle& target,
     std::shared_ptr<const SerializedTypeTree> schema,
     SerializedReferenceTable& references) const
@@ -563,7 +564,7 @@ ValidationResult MaterialSerializedBackend::ValidateAndNormalize(
     for (const auto& path : modifiedPaths)
     {
         const auto* node = schema != nullptr ? schema->FindPath(path.ToString()) : nullptr;
-        if (node == nullptr || Engine::Serialize::HasSerializedNodeFlag(node->flags, SerializedNodeFlags::ReadOnly))
+        if (node == nullptr || Engine::HasSerializedNodeFlag(node->flags, SerializedNodeFlags::ReadOnly))
             return ValidationResult::Failure("Material property is no longer writable: " + path.ToString());
     }
     std::unordered_map<std::string, meta::Variant> values;
@@ -576,7 +577,7 @@ ValidationResult MaterialSerializedBackend::ValidateAndNormalize(
 ApplyResult MaterialSerializedBackend::DeserializeTarget(
     const SerializedTargetHandle& target,
     const SerializedByteStream& stream,
-    const Undo::UndoExecutionContext&) const
+    const UndoExecutionContext&) const
 {
     auto* material = ResolveMaterial(target);
     if (material == nullptr)
@@ -586,9 +587,9 @@ ApplyResult MaterialSerializedBackend::DeserializeTarget(
     auto before=material->CreateDynamicCopy();
     if (!DecodeMaterialValues(stream, values, error) || !ApplyDecodedMaterialValues(*material, values, error))
         return ApplyResult::Failure(error.empty() ? "Material stream could not be applied." : std::move(error));
-    if (NLS::Core::ServiceLocator::Contains<Materials::MaterialEditingService>())
+    if (NLS::Core::ServiceLocator::Contains<MaterialEditingService>())
     {
-        auto& service=NLS::Core::ServiceLocator::Get<Materials::MaterialEditingService>();
+        auto& service=NLS::Core::ServiceLocator::Get<MaterialEditingService>();
         if (const auto session=service.FindDraft(material);session && !service.CaptureInspectorChanges(*session,*before))
         {material->CopyRuntimeFrom(*before);return ApplyResult::Failure(session->error);}
     }
@@ -605,4 +606,4 @@ SerializedVersionStamp MaterialSerializedBackend::GetVersion(const SerializedTar
         (material->GetBindingRevision() << 2u);
     return {revision, schema, schema};
 }
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

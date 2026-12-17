@@ -33,4 +33,5 @@
                Private="false"
                Condition="Exists('$(NullusGameScriptsPath)')" />
   </ItemGroup>
+  <Import Project="../Profiling/DeepProfile.targets" />
 </Project>

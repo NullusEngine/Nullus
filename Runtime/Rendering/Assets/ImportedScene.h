@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
 enum class ImportedSceneSubAssetType
 {
@@ -21,7 +21,10 @@ enum class ImportedSceneSubAssetType
     MorphTarget,
     Model,
     Prefab,
-    SkeletalMesh
+    SkeletalMesh,
+    // Merged, simplified geometry for one HLOD proxy cluster. Keyed
+    // `hlod-proxy:<clusterKey>`; consumed by the generated model prefab.
+    HlodProxy
 };
 
 struct ImportedSceneVertexStream
@@ -95,6 +98,8 @@ struct ImportedSceneNamedRecord
     std::vector<std::string> targets;
     std::vector<ImportedScenePrimitive> primitives;
     std::vector<ImportedSceneMaterialChannel> materialChannels;
+    std::string sourceIdentity;
+    std::string fingerprint;
 };
 
 struct ImportedSceneNode
@@ -107,6 +112,8 @@ struct ImportedSceneNode
     std::vector<double> translation;
     std::vector<double> rotation;
     std::vector<double> scale;
+    std::string sourceIdentity;
+    std::string fingerprint;
 };
 
 struct ImportedSceneBuffer
@@ -163,7 +170,12 @@ struct SceneImportSettings
     std::string lodGroup = "None";
     bool importMeshLODs = false;
     uint32_t minLOD = 0u;
+    // Highest LOD the runtime may select. 0 = no cap.
+    uint32_t maxLOD = 0u;
     bool autoComputeLODScreenSize = true;
+    // Generate offline `hlod-proxy:` mesh artifacts for static opaque clusters.
+    // Without them `enableHLOD` only adds cost, so this defaults on.
+    bool generateHlodProxies = true;
     Animation::FbxReaderSelection fbxReaderSelection = Animation::FbxReaderSelection::AutodeskWithAssimpFallback;
     double animationSampleRate = 0;
     std::vector<std::string> animationTakes;
@@ -172,11 +184,11 @@ struct SceneImportSettings
 
 struct ImportedScene
 {
-    NLS::Core::Assets::AssetId sourceAssetId;
+    NLS::Core::AssetId sourceAssetId;
     std::string sceneKey;
     SceneImportSettings importSettings;
     std::vector<ImportedSceneDiagnostic> diagnostics;
-    std::vector<NLS::Core::Assets::AssetDependencyRecord> dependencies;
+    std::vector<NLS::Core::AssetDependencyRecord> dependencies;
     std::vector<ImportedSceneBuffer> buffers;
     std::vector<ImportedSceneBufferView> bufferViews;
     std::vector<ImportedSceneAccessor> accessors;
@@ -189,6 +201,7 @@ struct ImportedScene
     std::vector<ImportedSceneNamedRecord> animations;
     std::vector<ImportedSceneNamedRecord> morphTargets;
     std::shared_ptr<Animation::Model> animationData;
+    std::vector<Core::ImportedObjectIdentity> objectIdentities;
 };
 
 struct GeneratedSceneSubAsset

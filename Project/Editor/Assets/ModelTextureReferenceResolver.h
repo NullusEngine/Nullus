@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 enum class ModelTextureResolutionKind
 {
@@ -60,12 +60,12 @@ struct ModelTextureSourceReference
 
 struct ModelTextureAssetCandidate
 {
-    NLS::Core::Assets::AssetId assetId;
+    NLS::Core::AssetId assetId;
     std::string subAssetKey;
     std::filesystem::path editorPath;
     std::filesystem::path artifactPath;
     std::string displayName;
-    NLS::Core::Assets::AssetType assetType = NLS::Core::Assets::AssetType::Unknown;
+    NLS::Core::AssetType assetType = NLS::Core::AssetType::Unknown;
     bool imported = true;
     uint32_t rootIndex = 0u;
     std::string artifactHashOrVersion;
@@ -93,7 +93,7 @@ struct ResolvedModelTextureReference
     ModelTextureSourceReference source;
     ModelTextureResolutionKind kind = ModelTextureResolutionKind::Missing;
     std::string materialTextureKey;
-    NLS::Core::Assets::AssetId targetAssetId;
+    NLS::Core::AssetId targetAssetId;
     std::string targetSubAssetKey;
     std::filesystem::path resourcePath;
     std::string modelSubAssetKey;
@@ -106,7 +106,6 @@ struct ResolvedModelTextureReference
 };
 
 void ApplyModelTextureFallback(ResolvedModelTextureReference& result);
-std::string ResolveModelTextureBuildTargetPlatform(const std::string& artifactTargetPlatform);
 std::string MakeModelTextureStableKey(const ModelTextureSourceReference& source);
 std::vector<ModelTextureSourceReference> AssignModelTextureStableKeys(
     std::vector<ModelTextureSourceReference> sources);

@@ -1,36 +1,37 @@
 #include "Panels/Console.h"
-#include "Panels/ConsoleTextSearch.h"
+#include "Panels/EditorPanelPrimitives.h"
 #include "Panels/ConsoleSourceLocation.h"
 
-#include <Scripting/ScriptErrorConsole.h>
-#include <Core/ServiceLocator.h>
 #include <Debug/StackTrace.h>
-#include <UI/UIManager.h>
-#include <imgui.h>
-#include <imgui_internal.h>
+#include <Scripting/ScriptErrorConsole.h>
+#include <UI/Controls/Button.h>
+#include <UI/Controls/Label.h>
+#include <UI/Controls/TextField.h>
+#include <UI/Controls/StatusBarContent.h>
+#include <UI/Core/IdentityScope.h>
+#include <UI/Text/TextLayoutEngine.h>
 
 #include <algorithm>
-#include <cctype>
-#include <cstdio>
+#include <cmath>
 #include <ctime>
-#include <string_view>
 #include <utility>
 
 using namespace NLS;
-using namespace NLS::Editor::Panels;
+using namespace NLS::Editor;
+using namespace NLS::Debug;
 
 namespace
 {
-Debug::ELogLevel ToLogLevel(Scripting::ScriptErrorSeverity severity)
+ELogLevel ToLogLevel(Scripting::ScriptErrorSeverity severity)
 {
     switch (severity)
     {
-    case Scripting::ScriptErrorSeverity::Info: return Debug::ELogLevel::LOG_INFO;
-    case Scripting::ScriptErrorSeverity::Warning: return Debug::ELogLevel::LOG_WARNING;
+    case Scripting::ScriptErrorSeverity::Info: return ELogLevel::LOG_INFO;
+    case Scripting::ScriptErrorSeverity::Warning: return ELogLevel::LOG_WARNING;
     case Scripting::ScriptErrorSeverity::Error:
-    case Scripting::ScriptErrorSeverity::Fatal: return Debug::ELogLevel::LOG_ERROR;
+    case Scripting::ScriptErrorSeverity::Fatal: return ELogLevel::LOG_ERROR;
     }
-    return Debug::ELogLevel::LOG_ERROR;
+    return ELogLevel::LOG_ERROR;
 }
 
 ConsoleEntrySource ToSource(Scripting::ScriptLanguage language)
@@ -40,23 +41,23 @@ ConsoleEntrySource ToSource(Scripting::ScriptLanguage language)
     return ConsoleEntrySource::Build;
 }
 
-ConsoleEntrySource ToSource(Debug::ELogSource source)
+ConsoleEntrySource ToSource(ELogSource source)
 {
     switch (source)
     {
-    case Debug::ELogSource::CSharp: return ConsoleEntrySource::CSharp;
-    case Debug::ELogSource::Lua: return ConsoleEntrySource::Lua;
-    case Debug::ELogSource::Build: return ConsoleEntrySource::Build;
-    case Debug::ELogSource::General: return ConsoleEntrySource::General;
+    case ELogSource::CSharp: return ConsoleEntrySource::CSharp;
+    case ELogSource::Lua: return ConsoleEntrySource::Lua;
+    case ELogSource::Build: return ConsoleEntrySource::Build;
+    case ELogSource::General: return ConsoleEntrySource::General;
     }
     return ConsoleEntrySource::General;
 }
 
 void ApplyStackOptions(const ConsoleOptions& options)
 {
-    Debug::Logger::SetStackTraceMode(Debug::ELogLevel::LOG_DEFAULT, static_cast<Debug::StackTraceMode>(options.messageStack));
-    Debug::Logger::SetStackTraceMode(Debug::ELogLevel::LOG_WARNING, static_cast<Debug::StackTraceMode>(options.warningStack));
-    Debug::Logger::SetStackTraceMode(Debug::ELogLevel::LOG_ERROR, static_cast<Debug::StackTraceMode>(options.errorStack));
+    Logger::SetStackTraceMode(ELogLevel::LOG_DEFAULT, static_cast<StackTraceMode>(options.messageStack));
+    Logger::SetStackTraceMode(ELogLevel::LOG_WARNING, static_cast<StackTraceMode>(options.warningStack));
+    Logger::SetStackTraceMode(ELogLevel::LOG_ERROR, static_cast<StackTraceMode>(options.errorStack));
 }
 
 const char* SourceName(ConsoleEntrySource source)
@@ -99,7 +100,7 @@ std::string ScriptMessage(const Scripting::ScriptError& error)
     std::string location = error.sourcePath;
     if (error.line > 0) location += ":" + std::to_string(error.line);
     if (error.column > 0) location += ":" + std::to_string(error.column);
-    return "[" + std::string(Scripting::ToString(error.language)) + "] " +
+    return "[" + std::string(SourceName(ToSource(error.language))) + "] " +
         (location.empty() ? error.message : location + " - " + error.message);
 }
 
@@ -121,170 +122,79 @@ std::string FullText(const ConsoleLogEntry& entry)
     return result;
 }
 
-ImU32 SeverityColor(Debug::ELogLevel level)
+constexpr float gap = 4.0f;
+constexpr float buttonHeight = 24.0f;
+
+void Place(UI::UIElement& element, float x, float y, float width, float height,
+    UI::UILayoutMode mode = UI::UILayoutMode::Absolute)
 {
-    if (level == Debug::ELogLevel::LOG_ERROR) return IM_COL32(255, 112, 71, 255);
-    if (level == Debug::ELogLevel::LOG_WARNING) return IM_COL32(255, 204, 49, 255);
-    return IM_COL32(170, 178, 189, 255);
+    UI::UILayoutParams layout;
+    layout.mode = mode;
+    layout.offsetMin = {x, y};
+    layout.size = {(std::max)(0.0f, width), (std::max)(0.0f, height)};
+    layout.clipChildren = true;
+    element.SetLayout(layout);
 }
 
-void DrawSeverityIcon(ImDrawList* draw, ImVec2 center, Debug::ELogLevel level, float radius)
+UI::Button& Button(UI::UIElement& parent, std::string id, std::string text,
+    float x, float y, float width, float height, std::function<void()> action)
 {
-    const auto color = SeverityColor(level);
-    if (level == Debug::ELogLevel::LOG_WARNING)
-    {
-        draw->AddTriangleFilled(ImVec2(center.x, center.y - radius),
-            ImVec2(center.x - radius, center.y + radius * .85f),
-            ImVec2(center.x + radius, center.y + radius * .85f), color);
-    }
-    else if (level == Debug::ELogLevel::LOG_ERROR)
-    {
-        const float corner = radius * .42f;
-        draw->PathLineTo(ImVec2(center.x - corner, center.y - radius));
-        draw->PathLineTo(ImVec2(center.x + corner, center.y - radius));
-        draw->PathLineTo(ImVec2(center.x + radius, center.y - corner));
-        draw->PathLineTo(ImVec2(center.x + radius, center.y + corner));
-        draw->PathLineTo(ImVec2(center.x + corner, center.y + radius));
-        draw->PathLineTo(ImVec2(center.x - corner, center.y + radius));
-        draw->PathLineTo(ImVec2(center.x - radius, center.y + corner));
-        draw->PathLineTo(ImVec2(center.x - radius, center.y - corner));
-        draw->PathFillConvex(color);
-    }
-    else
-    {
-        draw->AddCircleFilled(ImVec2(center.x, center.y - radius * .08f), radius * .86f, color, 16);
-        draw->AddTriangleFilled(ImVec2(center.x - radius * .72f, center.y + radius * .42f),
-            ImVec2(center.x - radius * .83f, center.y + radius),
-            ImVec2(center.x - radius * .15f, center.y + radius * .66f), color);
-    }
-    const auto mark = IM_COL32(47, 48, 51, 255);
-    const float thickness = std::max(1.0f, radius * .22f);
-    if (level == Debug::ELogLevel::LOG_WARNING || level == Debug::ELogLevel::LOG_ERROR)
-    {
-        draw->AddLine(ImVec2(center.x, center.y - radius * .45f),
-            ImVec2(center.x, center.y + radius * .2f), mark, thickness);
-        draw->AddCircleFilled(ImVec2(center.x, center.y + radius * .50f), thickness * .55f, mark, 8);
-    }
-    else
-    {
-        draw->AddCircleFilled(ImVec2(center.x, center.y - radius * .42f), thickness * .55f, mark, 8);
-        draw->AddLine(ImVec2(center.x, center.y - radius * .13f),
-            ImVec2(center.x, center.y + radius * .42f), mark, thickness);
-    }
+    auto button = std::make_unique<UI::Button>(id);
+    button->SetText(std::move(text));
+    button->SetEnabled(static_cast<bool>(action));
+    ApplyPanelControl(*button);
+    if (action) button->AddEventListener(UI::UIEventType::Click, [action = std::move(action)](UI::UIEvent& event) {
+        action();
+        event.StopPropagation();
+    });
+    Place(*button, x, y, width, height);
+    auto& result = *button;
+    parent.AddChild(std::move(button));
+    return result;
 }
 
-void RequestGlyphs(const std::string& text)
+void Label(UI::UIElement& parent, std::string id, std::string text, float x, float y, float width, float height)
 {
-    if (Core::ServiceLocator::Contains<UI::UIManager>())
-        Core::ServiceLocator::Get<UI::UIManager>().RequestFontGlyphs(text);
+    auto label = std::make_unique<UI::Label>(std::move(id));
+    label->SetText(std::move(text));
+    Place(*label, x, y, width, height);
+    parent.AddChild(std::move(label));
 }
 
-float SeverityButtonWidth(const std::string& count)
+std::unique_ptr<UI::UIElement> Region(const char* id, float x, float y, float width, float height)
 {
-    return ImGui::GetStyle().FramePadding.x * 2.0f + ImGui::GetFontSize() +
-        ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(count.c_str()).x;
-}
-
-bool SeverityButton(const char* id, const char* tooltip, Debug::ELogLevel level, const std::string& count, bool& enabled)
-{
-    if (enabled) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
-    const bool clicked = ImGui::Button(id, ImVec2(SeverityButtonWidth(count), ImGui::GetFrameHeight()));
-    if (enabled) ImGui::PopStyleColor();
-    if (clicked) enabled = !enabled;
-    const auto min = ImGui::GetItemRectMin();
-    const auto max = ImGui::GetItemRectMax();
-    const float iconSize = ImGui::GetFontSize();
-    const float centerY = (min.y + max.y) * .5f;
-    auto* draw = ImGui::GetWindowDrawList();
-    DrawSeverityIcon(draw, ImVec2(min.x + ImGui::GetStyle().FramePadding.x + iconSize * .5f, centerY), level, iconSize * .42f);
-    draw->AddText(ImVec2(min.x + ImGui::GetStyle().FramePadding.x + iconSize + ImGui::GetStyle().ItemInnerSpacing.x,
-        centerY - ImGui::GetTextLineHeight() * .5f), ImGui::GetColorU32(ImGuiCol_Text), count.c_str());
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tooltip);
-    return clicked;
-}
-
-bool ToggleButton(const char* label, bool& value)
-{
-    if (value) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
-    const bool clicked = ImGui::Button(label);
-    if (value) ImGui::PopStyleColor();
-    if (clicked) value = !value;
-    return clicked;
-}
-
-void DrawWrappedRowText(ImDrawList* draw, ImVec2 position, float width, int maxLines,
-    const std::string& text, const std::string& search)
-{
-    if (width <= 1.0f) return;
-    const ConsoleTextSearch query(search);
-    const auto match = query.Empty() ? ConsoleTextMatch{} : query.Find(text);
-    const char* begin = text.data();
-    const char* end = begin + text.size();
-    const float lineHeight = ImGui::GetTextLineHeight();
-    auto* font = ImGui::GetFont();
-    const float fontSize = ImGui::GetFontSize();
-    const float scale = fontSize / font->FontSize;
-    for (int line = 0; line < maxLines && begin < end; ++line)
-    {
-        const char* newline = std::find(begin, end, '\n');
-        const char* lineEnd = font->CalcWordWrapPositionA(scale, begin, newline, width);
-        if (lineEnd <= begin && begin < newline)
-        {
-            lineEnd = begin + 1;
-            while (lineEnd < newline && (static_cast<unsigned char>(*lineEnd) & 0xc0) == 0x80) ++lineEnd;
-        }
-        if (match)
-        {
-            const char* matchBegin = text.data() + match.begin;
-            const char* matchEnd = text.data() + match.end;
-            const char* visibleBegin = std::max(begin, matchBegin);
-            const char* visibleEnd = std::min(lineEnd, matchEnd);
-            if (visibleBegin < visibleEnd)
-            {
-                const float left = ImGui::CalcTextSize(begin, visibleBegin).x;
-                const float right = ImGui::CalcTextSize(begin, visibleEnd).x;
-                draw->AddRectFilled(ImVec2(position.x + left, position.y),
-                    ImVec2(position.x + right, position.y + lineHeight), IM_COL32(135, 108, 36, 180), 2.0f);
-            }
-        }
-        draw->AddText(position, ImGui::GetColorU32(ImGuiCol_Text), begin, lineEnd);
-        position.y += lineHeight;
-        begin = lineEnd;
-        if (begin == newline && begin < end) ++begin;
-        else while (begin < newline && *begin == ' ') ++begin;
-    }
+    auto region = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, id);
+    Place(*region, x, y, width, height, UI::UILayoutMode::Scroll);
+    region->SetInteractive(true);
+    ApplyPanelSurface(*region);
+    return region;
 }
 }
 
-Console::Console(const std::string& title, bool opened, const UI::PanelWindowSettings& settings)
-    : PanelWindow(title, opened, settings)
+Console::Console(const std::string& title, bool opened)
+    : UI::Panel({.name = title, .identity = "console", .dock = UI::EPanelDock::Bottom, .opened = opened, .dockWith = "asset-browser"})
 {
-    panelSettings.scrollable = false;
     SetOptions(m_options);
-    m_logListener = Debug::Logger::LogEvent += [this](const Debug::LogData& data) { OnLogIntercepted(data); };
+    m_logListener = Logger::LogEvent += [this](const LogData& data) { OnLogIntercepted(data); };
+}
+
+void Console::PrepareContent()
+{
+    ObserveContent(m_model.Revision(), m_model.DroppedCount(), m_options, m_search, m_selectedId);
+    ObserveContent(m_menuRowId, m_menuAnchor, m_openOptions);
 }
 
 Console::~Console()
 {
-    Debug::Logger::LogEvent -= m_logListener;
+    Logger::LogEvent -= m_logListener;
 }
 
-void Console::_Draw_Impl()
-{
-    if (IsOpened() && !(ImGui::GetCurrentContext()->NextWindowData.Flags & ImGuiNextWindowDataFlags_HasSize))
-    {
-        const float fontSize = ImGui::GetFontSize();
-        ImGui::SetNextWindowSize(ImVec2(fontSize * 60.0f, fontSize * 30.0f), ImGuiCond_FirstUseEver);
-    }
-    UI::PanelWindow::_Draw_Impl();
-}
-
-void Console::OnLogIntercepted(const Debug::LogData& data)
+void Console::OnLogIntercepted(const LogData& data)
 {
     std::lock_guard lock(m_pendingLogsMutex);
     if (m_pendingLogs.size() >= 10000)
     {
-        m_pendingDroppedError |= m_pendingLogs.front().data.logLevel == Debug::ELogLevel::LOG_ERROR;
+        m_pendingDroppedError |= m_pendingLogs.front().data.logLevel == ELogLevel::LOG_ERROR;
         m_pendingLogs.pop_front();
         ++m_pendingDropped;
     }
@@ -307,10 +217,10 @@ void Console::FlushPendingLogs()
     for (const auto& log : pending) AddLog(log.data, log.received);
 }
 
-void Console::UpdateStatus(Debug::ELogLevel level, const std::string& message,
+void Console::UpdateStatus(ELogLevel level, const std::string& message,
     std::chrono::steady_clock::time_point received)
 {
-    if (m_options.errorPause && level == Debug::ELogLevel::LOG_ERROR) m_errorPauseRequested = true;
+    if (m_options.errorPause && level == ELogLevel::LOG_ERROR) m_errorPauseRequested = true;
     const auto sequence = ++m_nextConsoleSequence;
     if (received >= m_lastStatusReceipt)
     {
@@ -319,11 +229,8 @@ void Console::UpdateStatus(Debug::ELogLevel level, const std::string& message,
     }
 }
 
-void Console::AddLog(const Debug::LogData& data, std::chrono::steady_clock::time_point received)
+void Console::AddLog(const LogData& data, std::chrono::steady_clock::time_point received)
 {
-    RequestGlyphs(data.message);
-    RequestGlyphs(data.sourceFile);
-    RequestGlyphs(data.scriptStack);
     UpdateStatus(data.logLevel, data.message, received);
     ConsoleLogEntry entry;
     entry.received = received;
@@ -339,7 +246,7 @@ void Console::AddLog(const Debug::LogData& data, std::chrono::steady_clock::time
     {
         entry.nativeFrames = data.nativeStack->frames;
         if (!entry.stackTrace.empty()) entry.stackTrace += '\n';
-        entry.stackTrace += Debug::StackTrace::RawText(entry.nativeFrames);
+        entry.stackTrace += StackTrace::RawText(entry.nativeFrames);
     }
     const auto id = m_model.Add(std::move(entry));
     if (data.nativeStack) m_pendingNativeResolutions.push_back({id, data.nativeStack});
@@ -354,7 +261,6 @@ void Console::UpdateLogState(const Scripting::ScriptErrorConsole* scriptConsole)
     {
         if (!pending.trace->ready.load(std::memory_order_acquire)) return false;
         std::lock_guard lock(pending.trace->mutex);
-        RequestGlyphs(pending.trace->resolved);
         m_model.SetResolvedStack(pending.entryId, pending.trace->resolved);
         return true;
     });
@@ -388,8 +294,6 @@ void Console::AddScriptDiagnostic(const Scripting::ScriptError& error)
 void Console::AddScriptDiagnostic(const Scripting::ScriptError& error, std::chrono::steady_clock::time_point received)
 {
     const auto message = ScriptMessage(error);
-    RequestGlyphs(message);
-    RequestGlyphs(error.stackTrace);
     const auto level = ToLogLevel(error.severity);
     UpdateStatus(level, "[Script] " + message, received);
     ConsoleLogEntry entry;
@@ -403,7 +307,7 @@ void Console::AddScriptDiagnostic(const Scripting::ScriptError& error, std::chro
     {
         entry.nativeFrames = error.nativeStack->frames;
         if (!entry.stackTrace.empty()) entry.stackTrace += '\n';
-        entry.stackTrace += Debug::StackTrace::RawText(entry.nativeFrames);
+        entry.stackTrace += StackTrace::RawText(entry.nativeFrames);
     }
     entry.sourcePath = error.sourcePath;
     entry.line = error.line;
@@ -457,7 +361,8 @@ void Console::Clear()
     m_statusSnapshot = {};
     m_lastStatusReceipt = {};
     m_followBottom = true;
-    m_haveListScroll = false;
+    m_listScroll = 0;
+    m_menuRowId = 0;
     m_rowsDirty = true;
 }
 
@@ -465,9 +370,6 @@ void Console::ReplaceCompilerDiagnostics(std::vector<ConsoleLogEntry> diagnostic
 {
     for (auto& diagnostic : diagnostics)
     {
-        RequestGlyphs(diagnostic.message);
-        RequestGlyphs(diagnostic.sourcePath);
-        RequestGlyphs(diagnostic.stackTrace);
         if (diagnostic.timestamp.empty()) diagnostic.timestamp = CurrentClock();
     }
     m_model.ReplaceCompilerDiagnostics(std::move(diagnostics));
@@ -484,18 +386,19 @@ void Console::FilterLogs()
     m_filter.lua = m_options.lua;
     m_filter.build = m_options.build;
     m_filter.collapse = m_options.collapse;
-    m_filter.search = m_search.data();
+    m_filter.search = m_search;
     m_rowsDirty = true;
+    MarkContentDirty();
 }
 
-bool Console::IsAllowedByFilter(Debug::ELogLevel level)
+bool Console::IsAllowedByFilter(ELogLevel level)
 {
     switch (level)
     {
-    case Debug::ELogLevel::LOG_DEFAULT:
-    case Debug::ELogLevel::LOG_INFO: return m_options.messages;
-    case Debug::ELogLevel::LOG_WARNING: return m_options.warnings;
-    case Debug::ELogLevel::LOG_ERROR: return m_options.errors;
+    case ELogLevel::LOG_DEFAULT:
+    case ELogLevel::LOG_INFO: return m_options.messages;
+    case ELogLevel::LOG_WARNING: return m_options.warnings;
+    case ELogLevel::LOG_ERROR: return m_options.errors;
     }
     return false;
 }
@@ -508,232 +411,14 @@ void Console::RefreshRows()
     m_rowsDirty = false;
 }
 
-void Console::DrawStackMenu()
-{
-    const auto drawMode = [this](const char* label, int& mode)
-    {
-        if (!ImGui::BeginMenu(label)) return;
-        const char* names[] = {"None", "Script Only",
-#if defined(_WIN32)
-            "Full"
-#else
-            "Full (native unavailable)"
-#endif
-        };
-        for (int i = 0; i < 3; ++i)
-            if (ImGui::MenuItem(names[i], nullptr, mode == i)) { mode = i; OptionsChanged(); }
-        ImGui::EndMenu();
-    };
-    if (!ImGui::BeginMenu("Stack Trace Logging")) return;
-    if (ImGui::BeginMenu("All"))
-    {
-        const char* names[] = {"None", "Script Only",
-#if defined(_WIN32)
-            "Full"
-#else
-            "Full (native unavailable)"
-#endif
-        };
-        for (int i = 0; i < 3; ++i)
-            if (ImGui::MenuItem(names[i], nullptr, m_options.messageStack == i &&
-                m_options.warningStack == i && m_options.errorStack == i))
-            {
-                m_options.messageStack = m_options.warningStack = m_options.errorStack = i;
-                OptionsChanged();
-            }
-        ImGui::EndMenu();
-    }
-    drawMode("Messages", m_options.messageStack);
-    drawMode("Warnings", m_options.warningStack);
-    drawMode("Errors", m_options.errorStack);
-    ImGui::EndMenu();
-}
-
-void Console::DrawOptionsMenu()
-{
-    const auto counts = m_model.Counts();
-    const auto messageLabel = "Messages (" + std::to_string(counts.messages) + ")";
-    const auto warningLabel = "Warnings (" + std::to_string(counts.warnings) + ")";
-    const auto errorLabel = "Errors (" + std::to_string(counts.errors) + ")";
-    if (ImGui::MenuItem(messageLabel.c_str(), nullptr, &m_options.messages)) OptionsChanged();
-    if (ImGui::MenuItem(warningLabel.c_str(), nullptr, &m_options.warnings)) OptionsChanged();
-    if (ImGui::MenuItem(errorLabel.c_str(), nullptr, &m_options.errors)) OptionsChanged();
-    ImGui::Separator();
-    if (ImGui::MenuItem("Collapse", nullptr, &m_options.collapse)) OptionsChanged();
-    if (ImGui::MenuItem("Error Pause", nullptr, &m_options.errorPause)) { m_errorPauseRequested = false; OptionsChanged(); }
-    ImGui::Separator();
-    if (ImGui::MenuItem("Clear on Play", nullptr, &m_options.clearOnPlay)) OptionsChanged();
-    if (ImGui::MenuItem("Clear on Build", nullptr, &m_options.clearOnBuild)) OptionsChanged();
-    if (ImGui::MenuItem("Clear on Recompile", nullptr, &m_options.clearOnRecompile)) OptionsChanged();
-    ImGui::Separator();
-    if (ImGui::MenuItem("Show Timestamps", nullptr, &m_options.showTimestamp)) OptionsChanged();
-    if (ImGui::BeginMenu("Log Entry Lines"))
-    {
-        for (int i = 1; i <= 10; ++i)
-        {
-            const auto label = std::to_string(i) + (i == 1 ? " Line" : " Lines");
-            if (ImGui::MenuItem(label.c_str(), nullptr, m_options.lineCount == i))
-            {
-                m_options.lineCount = i;
-                OptionsChanged();
-            }
-        }
-        ImGui::EndMenu();
-    }
-    if (ImGui::BeginMenu("Sources"))
-    {
-        if (ImGui::MenuItem("C#", nullptr, &m_options.csharp)) OptionsChanged();
-        if (ImGui::MenuItem("Lua", nullptr, &m_options.lua)) OptionsChanged();
-        if (ImGui::MenuItem("Build", nullptr, &m_options.build)) OptionsChanged();
-        ImGui::EndMenu();
-    }
-    DrawStackMenu();
-    ImGui::Separator();
-    if (ImGui::MenuItem("Open Editor Log", nullptr, false, static_cast<bool>(m_openLogFile)) && m_openLogFile) m_openLogFile();
-}
-
-void Console::DrawToolbar()
-{
-    const float width = ImGui::GetContentRegionAvail().x;
-    const auto& style = ImGui::GetStyle();
-    const float spacing = style.ItemSpacing.x;
-    const float frame = ImGui::GetFrameHeight();
-    const auto buttonWidth = [&](const char* label) { return ImGui::CalcTextSize(label).x + style.FramePadding.x * 2.0f; };
-    const auto counts = m_model.Counts();
-    const auto messages = std::to_string(counts.messages);
-    const auto warnings = std::to_string(counts.warnings);
-    const auto errors = std::to_string(counts.errors);
-    const float countWidth = SeverityButtonWidth(messages) + SeverityButtonWidth(warnings) + SeverityButtonWidth(errors);
-    const float menuWidth = buttonWidth("...");
-    const float searchMinimum = ImGui::GetFontSize() * 4.0f;
-    const float baseWidth = buttonWidth("Clear") + 1.0f + frame + spacing + searchMinimum + spacing + menuWidth;
-    const bool showCounts = width >= baseWidth + countWidth + spacing * 3.0f;
-    const float neededWithCounts = baseWidth + (showCounts ? countWidth + spacing * 3.0f : 0.0f);
-    const float extraWidth = buttonWidth("Collapse") + buttonWidth("Error Pause") + spacing * 2.0f;
-    const bool showActions = width >= neededWithCounts + extraWidth;
-    const bool showEditor = showActions && width >= neededWithCounts + extraWidth + ImGui::CalcTextSize("Editor").x + spacing;
-    if (ImGui::Button("Clear")) Clear();
-    ImGui::SameLine(0, 1);
-    if (ImGui::ArrowButton("##clear-options", ImGuiDir_Down)) ImGui::OpenPopup("##clear-options-popup");
-    if (ImGui::BeginPopup("##clear-options-popup"))
-    {
-        if (ImGui::MenuItem("Clear on Play", nullptr, &m_options.clearOnPlay)) OptionsChanged();
-        if (ImGui::MenuItem("Clear on Build", nullptr, &m_options.clearOnBuild)) OptionsChanged();
-        if (ImGui::MenuItem("Clear on Recompile", nullptr, &m_options.clearOnRecompile)) OptionsChanged();
-        ImGui::EndPopup();
-    }
-    if (showActions)
-    {
-        ImGui::SameLine();
-        if (ToggleButton("Collapse", m_options.collapse)) OptionsChanged();
-        ImGui::SameLine();
-        if (ToggleButton("Error Pause", m_options.errorPause)) { m_errorPauseRequested = false; OptionsChanged(); }
-        if (showEditor) { ImGui::SameLine(); ImGui::AlignTextToFramePadding(); ImGui::TextDisabled("Editor"); }
-    }
-    ImGui::SameLine();
-    const float reserve = menuWidth + spacing + (showCounts ? countWidth + spacing * 3.0f : 0.0f);
-    ImGui::SetNextItemWidth(std::max(1.0f, ImGui::GetContentRegionAvail().x - reserve));
-    if (ImGui::InputTextWithHint("##console-search", "Search", m_search.data(), m_search.size())) FilterLogs();
-    if (showCounts)
-    {
-        ImGui::SameLine();
-        if (SeverityButton("###console-messages", "Messages", Debug::ELogLevel::LOG_INFO, messages, m_options.messages)) OptionsChanged();
-        ImGui::SameLine();
-        if (SeverityButton("###console-warnings", "Warnings", Debug::ELogLevel::LOG_WARNING, warnings, m_options.warnings)) OptionsChanged();
-        ImGui::SameLine();
-        if (SeverityButton("###console-errors", "Errors", Debug::ELogLevel::LOG_ERROR, errors, m_options.errors)) OptionsChanged();
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("...##console-menu")) ImGui::OpenPopup("##console-menu-popup");
-    if (ImGui::BeginPopup("##console-menu-popup")) { DrawOptionsMenu(); ImGui::EndPopup(); }
-    if (m_model.DroppedCount() > 0)
-        ImGui::TextDisabled("%llu older messages discarded", static_cast<unsigned long long>(m_model.DroppedCount()));
-    ImGui::Separator();
-}
-
-void Console::DrawList(float height)
-{
-    ImGui::BeginChild("##console-list", ImVec2(0, height), true, ImGuiWindowFlags_HorizontalScrollbar);
-    RefreshRows();
-    const float scrollY = ImGui::GetScrollY();
-    const bool atBottom = scrollY >= ImGui::GetScrollMaxY() - 1.0f;
-    if ((ImGui::IsWindowHovered() && ImGui::GetIO().MouseWheel > 0) ||
-        (m_haveListScroll && scrollY < m_lastListScrollY - 1.0f))
-        m_followBottom = false;
-    else if (atBottom)
-        m_followBottom = true;
-
-    if (m_rows.empty())
-        ImGui::TextDisabled(m_model.Entries().empty() ? "No messages." : "No matching messages.");
-
-    const float textHeight = ImGui::GetTextLineHeight();
-    const float rowHeight = textHeight * static_cast<float>(m_options.lineCount) + ImGui::GetStyle().FramePadding.y * 2.0f;
-    const float rowStride = rowHeight + ImGui::GetStyle().ItemSpacing.y;
-    ImGuiListClipper clipper;
-    clipper.Begin(static_cast<int>(m_rows.size()), rowStride);
-    while (clipper.Step())
-    {
-        for (int index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index)
-        {
-            const auto& row = m_rows[static_cast<size_t>(index)];
-            const auto& entry = *row.entry;
-            const auto id = std::to_string(entry.id);
-            ImGui::PushID(id.c_str());
-            const auto start = ImGui::GetCursorScreenPos();
-            if (ImGui::Selectable("##row", row.containsSelection, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(0, rowHeight)))
-            {
-                m_selectedId = entry.id;
-                m_rowsDirty = true;
-                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) OpenEntry(entry);
-            }
-            const auto end = ImGui::GetItemRectMax();
-            if (ImGui::BeginPopupContextItem("##row-context"))
-            {
-                if (ImGui::MenuItem("Copy Message")) ImGui::SetClipboardText(entry.message.c_str());
-                if (ImGui::MenuItem("Copy Full Record")) { const auto text = FullText(entry); ImGui::SetClipboardText(text.c_str()); }
-                if (ImGui::MenuItem("Open Source", nullptr, false, !entry.sourcePath.empty())) OpenEntry(entry);
-                ImGui::EndPopup();
-            }
-            auto* draw = ImGui::GetWindowDrawList();
-            draw->PushClipRect(start, end, true);
-            const float iconSpace = textHeight * 2.1f;
-            DrawSeverityIcon(draw, ImVec2(start.x + iconSpace * .5f, start.y + rowHeight * .5f),
-                entry.level, std::max(3.0f, std::min(rowHeight * .38f, textHeight * .75f)));
-            const auto text = EntryText(entry, m_options.showTimestamp);
-            const auto count = row.count > 1 ? std::to_string(row.count) : std::string{};
-            const float badgeWidth = count.empty() ? 0.0f : ImGui::CalcTextSize(count.c_str()).x + 12.0f;
-            DrawWrappedRowText(draw, ImVec2(start.x + iconSpace, start.y + ImGui::GetStyle().FramePadding.y),
-                end.x - start.x - iconSpace - badgeWidth - 6.0f, m_options.lineCount, text, m_filter.search);
-            if (!count.empty())
-            {
-                const ImVec2 badgeMin(end.x - badgeWidth - 4, start.y + ImGui::GetStyle().FramePadding.y);
-                const ImVec2 badgeMax(end.x - 4, badgeMin.y + textHeight);
-                draw->AddRectFilled(badgeMin, badgeMax, ImGui::GetColorU32(ImGuiCol_FrameBgActive), textHeight * .45f);
-                draw->AddText(ImVec2(badgeMin.x + 6, badgeMin.y), ImGui::GetColorU32(ImGuiCol_Text), count.c_str());
-            }
-            draw->PopClipRect();
-            ImGui::PopID();
-        }
-    }
-    clipper.End();
-
-    if (m_scrollToSelection)
-    {
-        for (size_t i = 0; i < m_rows.size(); ++i) if (m_rows[i].containsSelection)
-            ImGui::SetScrollY(std::max(0.0f, i * rowStride - ImGui::GetWindowHeight() * .5f));
-        m_scrollToSelection = false;
-    }
-    if (m_followBottom && (!atBottom || m_lastDrawnRevision != m_model.Revision()))
-        ImGui::SetScrollY(ImGui::GetCursorPosY());
-    m_lastDrawnRevision = m_model.Revision();
-    m_lastListScrollY = scrollY;
-    m_haveListScroll = true;
-    ImGui::EndChild();
-}
-
 bool Console::ExecuteCommand(const std::string& id)
 {
-    if (id == "end") { m_followBottom = true; return true; }
+    if (id == "end")
+    {
+        ScrollToBottom();
+        return true;
+    }
+    RefreshRows();
     if (id == "previous" || id == "next")
     {
         if (m_rows.empty()) return false;
@@ -741,13 +426,16 @@ bool Console::ExecuteCommand(const std::string& id)
         for (size_t i = 0; i < m_rows.size(); ++i) if (m_rows[i].containsSelection) { selected = static_cast<int>(i); break; }
         selected = std::clamp(selected < 0 ? 0 : selected + (id == "previous" ? -1 : 1), 0, static_cast<int>(m_rows.size()) - 1);
         m_selectedId = m_rows[static_cast<size_t>(selected)].entry->id;
-        m_rowsDirty = true; m_scrollToSelection = true; m_followBottom = false;
+        m_rowsDirty = true;
+        m_scrollToSelection = true;
+        m_followBottom = false;
+        MarkContentDirty();
         return true;
     }
     const auto* entry = m_model.Find(m_selectedId);
     if (!entry) return false;
     if (id == "open") { OpenEntry(*entry); return true; }
-    if (id == "copy") { const auto text = FullText(*entry); ImGui::SetClipboardText(text.c_str()); return true; }
+    if (id == "copy") return m_writeClipboard && m_writeClipboard(FullText(*entry));
     return false;
 }
 
@@ -785,75 +473,279 @@ void Console::OpenEntry(const ConsoleLogEntry& entry)
     }
 }
 
-void Console::DrawDetails(float height)
+std::unique_ptr<UI::UIElement> Console::BuildContent(float width, float height)
 {
-    ImGui::BeginChild("##console-details", ImVec2(0, height), true, ImGuiWindowFlags_HorizontalScrollbar);
-    const auto* entry = m_model.Find(m_selectedId);
-    if (!entry) ImGui::TextDisabled("Select a message to see details.");
-    else
+    RefreshRows();
+    m_firstVisibleRow = 0;
+    m_menuEntryCount = 0;
+    if (!m_model.Find(m_menuRowId)) m_menuRowId = 0;
+
+    UI::IdentityScopeGuard panelIdentity(GetContentIdentity());
+    auto root = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "console-root");
+    Place(*root, 0, 0, width, height);
+    ApplyPanelSurface(*root);
+    root->AddEventListener(UI::UIEventType::Click, [this](UI::UIEvent&) { m_menuRowId = 0; });
+    float x = gap;
+    float y = gap;
+    const auto next = [&](float requested) {
+        const float extent = (std::min)(requested, (std::max)(1.0f, width - gap * 2));
+        if (x > gap && x + extent > width - gap) { x = gap; y += buttonHeight + gap; }
+        const Maths::Rect rect{x, y, extent, buttonHeight};
+        x += extent + gap;
+        return rect;
+    };
+    auto tool = [&](const std::string& id, std::string text, float size, std::function<void()> action) {
+        const auto rect = next(size);
+        Button(*root, id, std::move(text), rect.x, rect.y, rect.width, rect.height, std::move(action));
+    };
+    const auto counts = m_model.Counts();
+    tool("clear", "Clear", 55, [this] { Clear(); });
+    tool("options", m_openOptions ? "Logs" : "Options", 85, [this] { m_openOptions = !m_openOptions; m_menuRowId = 0; });
+    auto toggle = [&](const char* id, std::string label, bool ConsoleOptions::* value, float size) {
+        const auto rect = next(size);
+        auto& toggleButton = Button(*root, id, std::move(label), rect.x, rect.y, rect.width, rect.height, [this, value] {
+            m_options.*value = !(m_options.*value);
+            if (!m_options.errorPause) m_errorPauseRequested = false;
+            OptionsChanged();
+        });
+        toggleButton.SetSelected(m_options.*value);
+    };
+    toggle("messages", "Messages " + std::to_string(counts.messages), &ConsoleOptions::messages, 115);
+    toggle("warnings", "Warnings " + std::to_string(counts.warnings), &ConsoleOptions::warnings, 115);
+    toggle("errors", "Errors " + std::to_string(counts.errors), &ConsoleOptions::errors, 100);
+    const auto searchRect = next(220);
+    auto search = std::make_unique<UI::TextField>("search");
+    UI::TextFieldOptions searchOptions;
+    searchOptions.placeholder = "Search logs";
+    searchOptions.commitMode = UI::ETextFieldCommitMode::Continuous;
+    searchOptions.filter.maxLengthBytes = 511;
+    search->Synchronize(m_search, searchOptions);
+    ApplyPanelSearchField(*search);
+    search->AddEventListener(UI::UIEventType::ValueChanged, [this](UI::UIEvent& event) {
+        m_search = static_cast<const UI::TextField&>(*event.target).GetEditBuffer();
+        m_listScroll = 0;
+        m_followBottom = false;
+        FilterLogs();
+    });
+    Place(*search, searchRect.x, searchRect.y, searchRect.width, searchRect.height);
+    root->AddChild(std::move(search));
+    y += buttonHeight + gap;
+    x = gap;
+    if (m_openOptions)
     {
-        ImGui::TextDisabled("%s%s%s", SourceName(entry->source), entry->timestamp.empty() ? "" : "  ",
-            entry->timestamp.c_str());
-        ImGui::PushTextWrapPos(0);
-        ImGui::TextUnformatted(entry->message.c_str());
-        ImGui::PopTextWrapPos();
+        toggle("collapse", "Collapse", &ConsoleOptions::collapse, 106);
+        toggle("error-pause", "Error pause", &ConsoleOptions::errorPause, 120);
+        toggle("timestamp", "Timestamps", &ConsoleOptions::showTimestamp, 124);
+        toggle("clear-play", "Clear on Play", &ConsoleOptions::clearOnPlay, 140);
+        toggle("clear-build", "Clear on Build", &ConsoleOptions::clearOnBuild, 140);
+        toggle("clear-compile", "Clear on Recompile", &ConsoleOptions::clearOnRecompile, 170);
+        toggle("csharp", "C#", &ConsoleOptions::csharp, 55);
+        toggle("lua", "Lua", &ConsoleOptions::lua, 55);
+        toggle("build", "Build", &ConsoleOptions::build, 62);
+        tool("lines", "Entry lines: " + std::to_string(m_options.lineCount), 120, [this] {
+            m_options.lineCount = m_options.lineCount == 10 ? 1 : m_options.lineCount + 1;
+            OptionsChanged();
+        });
+        const auto stackMode = [&](const char* id, std::string label, int ConsoleOptions::* mode) {
+            constexpr const char* values[] = {"None", "Script", "Full"};
+            tool(id, std::move(label) + values[m_options.*mode], 176, [this, mode] {
+                m_options.*mode = (m_options.*mode + 1) % 3;
+                OptionsChanged();
+            });
+        };
+        stackMode("message-stack", "Message stack: ", &ConsoleOptions::messageStack);
+        stackMode("warning-stack", "Warning stack: ", &ConsoleOptions::warningStack);
+        stackMode("error-stack", "Error stack: ", &ConsoleOptions::errorStack);
+        tool("open-log", "Open Editor Log", 145, m_openLogFile);
+        y += buttonHeight + gap;
+    }
+    if (m_model.DroppedCount())
+    {
+        Label(*root, "dropped", std::to_string(m_model.DroppedCount()) + " older messages discarded", gap, y, width - 2 * gap, 18);
+        y += 20;
+    }
+    constexpr float divider = 5.0f;
+    const float available = height - y - divider;
+    if (available <= 0.0f) return root;
+    const float detailHeight = available * m_options.detailRatio;
+    const float listHeight = available - detailHeight;
+    const float rowHeight = 18.0f * m_options.lineCount + gap;
+    const float listLimit = (std::max)(0.0f, m_rows.size() * rowHeight - listHeight);
+    if (m_followBottom) m_listScroll = listLimit;
+    if (m_scrollToSelection)
+    {
+        const auto selected = std::find_if(m_rows.begin(), m_rows.end(), [](const auto& row) { return row.containsSelection; });
+        if (selected != m_rows.end())
+            m_listScroll = static_cast<float>(selected - m_rows.begin()) * rowHeight - listHeight * 0.5f;
+        m_scrollToSelection = false;
+    }
+    m_listScroll = (std::clamp)(m_listScroll, 0.0f, listLimit);
+    auto list = Region("log-list", 0, y, width, listHeight);
+    list->AddEventListener(UI::UIEventType::Scroll, [this, rowHeight, listLimit](UI::UIEvent& event) {
+        m_listScroll = (std::clamp)(m_listScroll + event.wheel * rowHeight, 0.0f, listLimit);
+        m_followBottom = m_listScroll >= listLimit;
+        m_menuRowId = 0;
+        MarkContentDirty();
+        event.StopPropagation();
+    });
+    if (m_rows.empty())
+        AddPanelMessage(*list, "empty", m_model.Entries().empty() ? "No messages." : "No matching messages.", gap, gap, width - 2 * gap);
+    const size_t first = (std::min)(m_rows.size(), static_cast<size_t>(m_listScroll / rowHeight));
+    const size_t end = (std::min)(m_rows.size(), first + static_cast<size_t>(std::ceil(listHeight / rowHeight)) + 1);
+    for (size_t i = first; i < end; ++i)
+    {
+        const auto& row = m_rows[i];
+        const auto& entry = *row.entry;
+        const auto id = entry.id;
+        const float rowY = i * rowHeight - m_listScroll;
+        const auto key = "log/" + std::to_string(id);
+        auto& rowButton = Button(*list, key, "", 0, rowY, width, rowHeight - 1, [this, id] {
+            const auto now = std::chrono::steady_clock::now();
+            if (m_lastRowClicked == id && now - m_lastRowClickTime < std::chrono::milliseconds(400))
+                if (const auto* current = m_model.Find(id)) OpenEntry(*current);
+            m_lastRowClickTime = now;
+            m_lastRowClicked = id;
+            if (m_selectedId != id) m_detailScroll = 0;
+            m_selectedId = id;
+            m_rowsDirty = true;
+            m_menuRowId = 0;
+            MarkContentDirty();
+        });
+        rowButton.SetSelected(row.containsSelection);
+        ApplyPanelControl(rowButton, row.containsSelection);
+        rowButton.AddEventListener(UI::UIEventType::ContextMenu, [this, id](UI::UIEvent& event) {
+            OpenRowMenu(id, event.position);
+            event.StopPropagation();
+        });
+        auto label = std::make_unique<UI::Label>("message");
+        std::string text = EntryText(entry, m_options.showTimestamp);
+        if (row.count > 1) text = "(" + std::to_string(row.count) + ") " + text;
+        label->SetText(std::move(text));
+        auto style = label->GetStyle();
+        if (entry.level == ELogLevel::LOG_ERROR) style.color = {1.0f, 0.50f, 0.42f, 1.0f};
+        if (entry.level == ELogLevel::LOG_WARNING) style.color = {1.0f, 0.79f, 0.30f, 1.0f};
+        label->SetStyle(style);
+        Place(*label, gap, 1, width - 2 * gap, rowHeight - 2);
+        rowButton.AddChild(std::move(label));
+        if (!m_firstVisibleRow)
+        {
+            m_firstVisibleRow = id;
+            m_firstVisibleRowCentre = {width * 0.5f, y + ((std::max)(0.0f, rowY) + (std::min)(listHeight, rowY + rowHeight)) * 0.5f};
+        }
+    }
+    root->AddChild(std::move(list));
+
+    auto& splitter = AddPanelSplitter(*root, "detail-splitter", 0, y + listHeight, width, divider);
+    splitter.AddEventListener(UI::UIEventType::PointerDown, [this](UI::UIEvent& event) {
+        m_draggingSplitter = true;
+        event.requestPointerCapture = true;
+    });
+    splitter.AddEventListener(UI::UIEventType::PointerMove, [this, y, available](UI::UIEvent& event) {
+        if (m_draggingSplitter)
+            m_options.detailRatio = (std::clamp)(1.0f - (event.position.y - y) / available, 0.15f, 0.75f);
+    });
+    const auto finishSplit = [this](UI::UIEvent&) {
+        if (!std::exchange(m_draggingSplitter, false)) return;
+        OptionsChanged();
+    };
+    splitter.AddEventListener(UI::UIEventType::PointerUp, finishSplit);
+    splitter.AddEventListener(UI::UIEventType::PointerCancel, finishSplit);
+
+    auto details = Region("log-details", 0, y + listHeight + divider, width, detailHeight);
+    if (const auto* entry = m_model.Find(m_selectedId))
+    {
+        details->AddEventListener(UI::UIEventType::ContextMenu, [this, id = entry->id](UI::UIEvent& event) {
+            OpenRowMenu(id, event.position);
+            event.StopPropagation();
+        });
+        float detailY = gap;
+        const auto addDetail = [&](const std::string& id, const std::string& text, float h) {
+            Label(*details, id, text, gap, detailY, width - 2 * gap, h);
+            detailY += h + gap;
+        };
+        addDetail("source-time", std::string(SourceName(entry->source)) + " " + entry->timestamp, 20);
+        const auto messageSize = UI::TextLayoutEngine().Layout(entry->message, width - 2 * gap);
+        addDetail("description", entry->message, (std::max)(20.0f, messageSize.height));
         if (!entry->sourcePath.empty())
         {
-            std::string location = entry->sourcePath;
-            if (entry->line > 0) location += ":" + std::to_string(entry->line);
-            if (entry->column > 0) location += ":" + std::to_string(entry->column);
-            if (ImGui::SmallButton(location.c_str())) OpenEntry(*entry);
+            const auto id = entry->id;
+            Button(*details, "source", entry->sourcePath + ":" + std::to_string(entry->line), gap, detailY,
+                width - 2 * gap, buttonHeight, [this, id] { if (const auto* current = m_model.Find(id)) OpenEntry(*current); });
+            detailY += buttonHeight + gap;
         }
-        if (!entry->stackTrace.empty())
+        for (size_t start = 0; start < entry->stackTrace.size();)
         {
-            ImGui::Separator();
-            size_t start = 0;
-            int lineIndex = 0;
-            while (start < entry->stackTrace.size())
+            const auto finish = entry->stackTrace.find('\n', start);
+            const auto line = entry->stackTrace.substr(start, finish - start);
+            const auto location = ParseConsoleStackLocation(line);
+            const auto id = "stack/" + std::to_string(start);
+            if (CanOpenSource(location.path))
             {
-                const auto end = entry->stackTrace.find('\n', start);
-                const auto line = entry->stackTrace.substr(start, end - start);
-                const auto location = ParseConsoleStackLocation(line);
-                ImGui::PushID(lineIndex++);
-                if (!location.path.empty())
-                {
-                    if (ImGui::Selectable(line.c_str(), false)) OpenSource(location.path, location.line, 0);
-                }
-                else ImGui::TextUnformatted(line.c_str());
-                ImGui::PopID();
-                if (end == std::string::npos) break;
-                start = end + 1;
+                Button(*details, id, line, gap, detailY, width - 2 * gap, buttonHeight,
+                    [this, location] { OpenSource(location.path, location.line, 0); });
+                detailY += buttonHeight + gap;
             }
+            else addDetail(id, line, 18);
+            if (finish == std::string::npos) break;
+            start = finish + 1;
         }
-        if (ImGui::BeginPopupContextWindow("##details-context", ImGuiPopupFlags_MouseButtonRight))
-        {
-            if (ImGui::MenuItem("Copy Message")) ImGui::SetClipboardText(entry->message.c_str());
-            if (ImGui::MenuItem("Copy Full Record")) { const auto text = FullText(*entry); ImGui::SetClipboardText(text.c_str()); }
-            ImGui::EndPopup();
-        }
+        const float detailLimit = (std::max)(0.0f, detailY - detailHeight);
+        m_detailScroll = (std::clamp)(m_detailScroll, 0.0f, detailLimit);
+        details->SetScrollOffset({0, m_detailScroll});
+        details->AddEventListener(UI::UIEventType::Scroll, [this, detailLimit](UI::UIEvent& event) {
+            m_detailScroll = (std::clamp)(m_detailScroll + event.wheel * 22, 0.0f, detailLimit);
+            event.currentTarget->SetScrollOffset({0, m_detailScroll});
+            event.StopPropagation();
+        });
     }
-    ImGui::EndChild();
+    else AddPanelMessage(*details, "no-selection", "Select a message to see details.", gap, gap, width - 2 * gap);
+    root->AddChild(std::move(details));
+
+    if (const auto* entry = m_model.Find(m_menuRowId))
+    {
+        const float menuWidth = (std::min)(168.0f, width);
+        const float menuHeight = 3 * buttonHeight;
+        const float menuX = (std::clamp)(m_menuAnchor.x, 0.0f, (std::max)(0.0f, width - menuWidth));
+        const float menuY = (std::clamp)(m_menuAnchor.y, 0.0f, (std::max)(0.0f, height - menuHeight));
+        const auto id = entry->id;
+        auto copy = [this, id](bool full) {
+            if (const auto* current = m_model.Find(id); current && m_writeClipboard)
+                m_writeClipboard(full ? FullText(*current) : current->message);
+            m_menuRowId = 0;
+        };
+        Button(*root, "copy-message", "Copy Message", menuX, menuY, menuWidth, buttonHeight, [copy] { copy(false); });
+        Button(*root, "copy-record", "Copy Full Record", menuX, menuY + buttonHeight, menuWidth, buttonHeight, [copy] { copy(true); });
+        std::function<void()> open;
+        if (CanOpenSource(entry->sourcePath)) open = [this, id] {
+            if (const auto* current = m_model.Find(id)) OpenEntry(*current);
+            m_menuRowId = 0;
+        };
+        Button(*root, "open-source", "Open Source", menuX, menuY + 2 * buttonHeight, menuWidth, buttonHeight, std::move(open));
+        m_menuEntryCount = 3;
+    }
+    return root;
 }
 
-void Console::OnBeforeDrawWidgets()
+void Console::OpenRowMenu(uint64_t id, Maths::Vector2 position)
 {
-    UpdateLogState();
-    DrawToolbar();
-    const float available = std::max(0.0f, ImGui::GetContentRegionAvail().y);
-    const float scale = ImGui::GetFontSize() / 13.0f;
-    const float divider = 5.0f * scale;
-    const float minimum = std::min(50.0f * scale, available * .3f);
-    const float detailHeight = std::clamp(available * m_options.detailRatio, minimum, std::max(minimum, available - minimum - divider));
-    DrawList(std::max(1.0f, available - detailHeight - divider));
-    const auto splitter = ImGui::GetCursorScreenPos();
-    ImGui::InvisibleButton("##console-splitter", ImVec2(std::max(1.0f, ImGui::GetContentRegionAvail().x), divider));
-    if (ImGui::IsItemHovered() || ImGui::IsItemActive()) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
-    if (ImGui::IsItemActive() && available > 1.0f)
-    {
-        m_options.detailRatio = std::clamp(m_options.detailRatio - ImGui::GetIO().MouseDelta.y / available, .15f, .75f);
-    }
-    if (ImGui::IsItemDeactivated()) OptionsChanged();
-    ImGui::GetWindowDrawList()->AddLine(ImVec2(splitter.x, splitter.y + divider * .5f),
-        ImVec2(splitter.x + ImGui::GetContentRegionAvail().x, splitter.y + divider * .5f), ImGui::GetColorU32(ImGuiCol_Separator));
-    DrawDetails(std::max(1.0f, detailHeight));
+    if (!m_model.Find(id)) return;
+    m_menuRowId = id;
+    m_menuAnchor = position;
+    m_selectedId = id;
+    m_detailScroll = 0;
+    m_rowsDirty = true;
+}
+
+bool Console::TryGetFirstRowCentre(Maths::Vector2& out) const
+{
+    if (!IsOpened() || !m_firstVisibleRow) return false;
+    out = {GetRect().x + m_firstVisibleRowCentre.x, GetRect().y + m_firstVisibleRowCentre.y};
+    return true;
+}
+
+bool Console::SelfTestOpenFirstRowMenu()
+{
+    if (!IsOpened() || !m_model.Find(m_firstVisibleRow)) return false;
+    OpenRowMenu(m_firstVisibleRow, m_firstVisibleRowCentre);
+    return true;
 }

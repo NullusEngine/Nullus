@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <sstream>
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     namespace
     {

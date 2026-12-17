@@ -2,7 +2,6 @@
 
 #include <cmath>
 #include <cstdint>
-#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -10,7 +9,7 @@
 #include "Vector3.h"
 #include "Rendering/Context/FrameSubmissionTelemetry.h"
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
     enum class ViewportOverlayLifecyclePhase
     {
@@ -34,7 +33,7 @@ namespace NLS::Editor::Panels
         const std::pair<uint16_t, uint16_t>& requestedSize,
         const std::pair<uint16_t, uint16_t>& activeSize,
         const bool requiresImmediateReadback,
-        const Render::Context::ThreadedFrameTelemetry& telemetry)
+        const Render::ThreadedFrameTelemetry& telemetry)
     {
         return requiresImmediateReadback &&
             requestedSize != activeSize &&
@@ -45,7 +44,7 @@ namespace NLS::Editor::Panels
         const std::pair<uint16_t, uint16_t>& requestedSize,
         const std::pair<uint16_t, uint16_t>& activeSize,
         const bool requiresImmediateReadback,
-        const Render::Context::ThreadedFrameTelemetry& telemetry)
+        const Render::ThreadedFrameTelemetry& telemetry)
     {
         return ShouldDeferRetirementAwareViewResize(
             requestedSize,
@@ -77,18 +76,6 @@ namespace NLS::Editor::Panels
         (void)hadInFlightFrameBeforeRender;
         return requiresRetiredFrameConsumption &&
             (requiresImmediateReadback || requiresSynchronizedPresentation);
-    }
-
-    inline bool DidThreadedFramePublishAdvance(
-        const std::optional<Render::Context::ThreadedFrameTelemetry>& beforeFrameTelemetry,
-        const std::optional<uint64_t>& previousAvailablePublishedFrameCount,
-        const Render::Context::ThreadedFrameTelemetry& afterFrameTelemetry)
-    {
-        const std::optional<uint64_t> baselinePublishedFrameCount = beforeFrameTelemetry.has_value()
-            ? std::optional<uint64_t>(beforeFrameTelemetry->publishedFrameCount)
-            : previousAvailablePublishedFrameCount;
-        return baselinePublishedFrameCount.has_value() &&
-            afterFrameTelemetry.publishedFrameCount > baselinePublishedFrameCount.value();
     }
 
     inline bool HasSceneViewCameraMotionForPresentation(

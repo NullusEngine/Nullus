@@ -29,4 +29,4 @@ Use `AnimationSample.scene` as a Player start scene. The graph starts with Speed
 
 The first implementation uses four bone influences, floating-point TRS, and serial evaluation. Dynamic bounds use CPU reference deformation. GPU geometry and palettes remain retained through submission. Character budgets, compression, Root Motion, Montage, IK, retargeting, and Morph Targets require further work.
 
-See [Animation Validation](validation.md) for automated, GPU, package, and interactive checks. Test targets and compiled backend packages do not establish validation on every device or render path.
+Animation tests live in `NullusUnitTests` and `NullusGpuTests`; use `--gtest_filter="Animation*.*"` for a focused run. A compiled target or packaged backend does not establish validation on every device or render path.

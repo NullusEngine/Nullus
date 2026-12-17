@@ -1,7 +1,9 @@
 #include "Core/EditorCameraPerformanceBenchmark.h"
+#include "Core/Filesystem/FileSystem.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <numeric>
@@ -10,7 +12,7 @@
 
 #include <Json/json.hpp>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 namespace
 {
@@ -50,15 +52,15 @@ namespace
         maxFrameMs = *std::max_element(samples.begin(), samples.end());
     }
 
-    NLS::Render::Data::LargeSceneTelemetry CalculateLargeSceneTelemetryDelta(
-        const NLS::Render::Data::LargeSceneTelemetry& before,
-        const NLS::Render::Data::LargeSceneTelemetry& after)
+    NLS::Render::LargeSceneTelemetry CalculateLargeSceneTelemetryDelta(
+        const NLS::Render::LargeSceneTelemetry& before,
+        const NLS::Render::LargeSceneTelemetry& after)
     {
-        using LargeSceneTelemetry = NLS::Render::Data::LargeSceneTelemetry;
+        using LargeSceneTelemetry = NLS::Render::LargeSceneTelemetry;
         constexpr size_t scalarCount =
-            NLS::Render::Data::kLargeSceneTelemetryScalarFieldCount +
-            NLS::Render::Data::kLargeSceneCullReasonCount +
-            NLS::Render::Data::kLargeSceneLodSelectionBucketCount;
+            NLS::Render::kLargeSceneTelemetryScalarFieldCount +
+            NLS::Render::kLargeSceneCullReasonCount +
+            NLS::Render::kLargeSceneLodSelectionBucketCount;
         using ScalarFields = std::array<uint64_t, scalarCount>;
 
         static_assert(std::is_trivially_copyable_v<LargeSceneTelemetry>);
@@ -84,7 +86,7 @@ namespace
         return delta;
     }
 
-    nlohmann::json SerializeLargeSceneTelemetry(const NLS::Render::Data::LargeSceneTelemetry& telemetry)
+    nlohmann::json SerializeLargeSceneTelemetry(const NLS::Render::LargeSceneTelemetry& telemetry)
     {
         return {
             { "registeredPrimitiveCount", telemetry.registeredPrimitiveCount },
@@ -98,6 +100,7 @@ namespace
             { "culledByReason", telemetry.culledByReason },
             { "lodSelectionCount", telemetry.lodSelectionCount },
             { "activeHLODClusterCount", telemetry.activeHLODClusterCount },
+            { "lodCrossFadeDrawCount", telemetry.lodCrossFadeDrawCount },
             { "occlusionTestCount", telemetry.occlusionTestCount },
             { "occlusionCulledCount", telemetry.occlusionCulledCount },
             { "streamingRequestCount", telemetry.streamingRequestCount },
@@ -190,6 +193,27 @@ namespace
             { "largeScene", SerializeLargeSceneTelemetry(telemetry.largeScene) }
         };
     }
+}
+
+double ParseEditorCameraPerformanceForwardStep(const char* value)
+{
+	constexpr double defaultStep = 0.1;
+	if (value == nullptr || *value == '\0') return defaultStep;
+	char* end = nullptr;
+	const auto step = std::strtod(value, &end);
+	return end != value && *end == '\0' && std::isfinite(step) && step >= 0.0001 && step <= 1.0
+		? step : defaultStep;
+}
+
+double GetEditorCameraPerformanceForwardStep()
+{
+#if defined(NLS_ENABLE_TEST_HOOKS)
+	static const double step = ParseEditorCameraPerformanceForwardStep(
+		std::getenv("NLS_EDITOR_CAMERA_BENCHMARK_FORWARD_STEP"));
+	return step;
+#else
+	return 0.1;
+#endif
 }
 
 EditorCameraPerformanceTelemetry CalculateEditorCameraPerformanceTelemetryDelta(
@@ -342,9 +366,11 @@ bool WriteEditorCameraPerformanceSummaryJson(
     std::error_code filesystemError;
     if (!outputPath.parent_path().empty())
     {
-        std::filesystem::create_directories(outputPath.parent_path(), filesystemError);
-        if (filesystemError)
-            return fail("Failed to create benchmark output directory: " + filesystemError.message());
+        // The message now carries the facade's own reason; it used to print the OS text from the error_code.
+        std::string directoryDiagnostics;
+        if (!NLS::Core::GetFileSystem().CreatePath(outputPath.parent_path().string(),
+                &directoryDiagnostics))
+            return fail("Failed to create benchmark output directory: " + directoryDiagnostics);
     }
 
     nlohmann::json root {
@@ -362,6 +388,9 @@ bool WriteEditorCameraPerformanceSummaryJson(
         { "viewportWidth", summary.metadata.viewportWidth },
         { "viewportHeight", summary.metadata.viewportHeight },
         { "cameraForwardStep", summary.metadata.cameraForwardStep },
+        { "viewMode", summary.metadata.viewMode },
+        { "editorState", summary.metadata.editorState },
+        { "initialSceneCamera", summary.metadata.initialSceneCamera },
         { "measuredFrameCount", static_cast<uint64_t>(summary.measuredFrameMs.size()) },
         { "measuredFrameMs", summary.measuredFrameMs },
         { "settleFrameCount", static_cast<uint64_t>(summary.settleFrameMs.size()) },
@@ -393,13 +422,14 @@ bool WriteEditorCameraPerformanceSummaryJson(
             return fail("Failed to write benchmark output: " + temporaryPath.string());
     }
 
-    std::filesystem::remove(outputPath, filesystemError);
-    filesystemError.clear();
-    std::filesystem::rename(temporaryPath, outputPath, filesystemError);
-    if (filesystemError)
+    (void)NLS::Core::GetFileSystem().Delete(outputPath.string(), /*recurse=*/false);
+    // The message keeps its shape and now carries the facade's reason instead of the OS text.
+    std::string publishDiagnostics;
+    if (!NLS::Core::GetFileSystem().AtomicMove(temporaryPath.string(), outputPath.string(),
+            &publishDiagnostics))
     {
         std::filesystem::remove(temporaryPath);
-        return fail("Failed to publish benchmark output: " + filesystemError.message());
+        return fail("Failed to publish benchmark output: " + publishDiagnostics);
     }
 
     if (error != nullptr)

@@ -4,13 +4,12 @@
 #include <cmath>
 #include <limits>
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
     namespace
     {
-        constexpr uint32_t kLightGridInjectionGroupSize = 4u;
+        constexpr uint32_t kLightGridGroupSize = 4u;
         constexpr uint32_t kNumCulledLightsGridStride = 2u;
-        constexpr uint32_t kLightLinkStride = 2u;
 
         struct ClusterRange
         {
@@ -53,9 +52,9 @@ namespace NLS::Engine::Rendering
             return maxElementCount == 0u || value <= maxElementCount;
         }
 
-        inline bool IsGlobalLight(const NLS::Render::Entities::Light& light)
+        inline bool IsGlobalLight(const NLS::Render::Light& light)
         {
-            using LightType = NLS::Render::Settings::ELightType;
+            using LightType = NLS::Render::ELightType;
             return light.type == LightType::DIRECTIONAL || light.type == LightType::AMBIENT_BOX;
         }
 
@@ -66,7 +65,7 @@ namespace NLS::Engine::Rendering
 
         ClusterRange CalculateLightRange(
             const ClusteredShadingSettings& settings,
-            const NLS::Render::Entities::Light& light,
+            const NLS::Render::Light& light,
             const Maths::Matrix4& view,
             const Maths::Matrix4& projection,
             float nearPlane,
@@ -138,19 +137,14 @@ namespace NLS::Engine::Rendering
         }
     } // namespace
 
-    uint32_t GetLightGridInjectionGroupSize()
+    uint32_t GetLightGridGroupSize()
     {
-        return kLightGridInjectionGroupSize;
+        return kLightGridGroupSize;
     }
 
     uint32_t GetNumCulledLightsGridStride()
     {
         return kNumCulledLightsGridStride;
-    }
-
-    uint32_t GetLightLinkStride()
-    {
-        return kLightLinkStride;
     }
 
     LightGridDimensions CalculateLightGridDimensions(
@@ -169,16 +163,13 @@ namespace NLS::Engine::Rendering
     bool TryCalculateLightGridBufferElementCounts(
         const ClusteredShadingSettings& settings,
         const LightGridDimensions& dimensions,
-        const uint32_t lightLinkStride,
         const uint32_t numCulledLightsGridStride,
         const uint64_t maxElementCount,
         uint64_t& outClusterCount,
-        uint64_t& outCulledLightLinksCount,
         uint64_t& outNumCulledLightsGridCount,
         uint64_t& outCulledLightDataGridCount)
     {
         outClusterCount = 0u;
-        outCulledLightLinksCount = 0u;
         outNumCulledLightsGridCount = 0u;
         outCulledLightDataGridCount = 0u;
 
@@ -191,13 +182,10 @@ namespace NLS::Engine::Rendering
             return false;
         }
 
-        uint64_t culledLightLinksCount = 0u;
         uint64_t culledLightDataGridCount = 0u;
         uint64_t numCulledLightsGridCount = 0u;
         if (!TryMultiply(clusterCount, settings.maxLightsPerCluster, culledLightDataGridCount) ||
-            !TryMultiply(culledLightDataGridCount, lightLinkStride, culledLightLinksCount) ||
             !TryMultiply(clusterCount, numCulledLightsGridStride, numCulledLightsGridCount) ||
-            !IsWithinElementBudget(culledLightLinksCount, maxElementCount) ||
             !IsWithinElementBudget(numCulledLightsGridCount, maxElementCount) ||
             !IsWithinElementBudget(culledLightDataGridCount, maxElementCount))
         {
@@ -205,7 +193,6 @@ namespace NLS::Engine::Rendering
         }
 
         outClusterCount = clusterCount;
-        outCulledLightLinksCount = culledLightLinksCount;
         outNumCulledLightsGridCount = numCulledLightsGridCount;
         outCulledLightDataGridCount = culledLightDataGridCount;
         return true;
@@ -214,7 +201,7 @@ namespace NLS::Engine::Rendering
     LightGridDimensions CalculateLightGridDispatchGroups(
         const LightGridDimensions& gridDimensions)
     {
-        const auto groupSize = GetLightGridInjectionGroupSize();
+        const auto groupSize = GetLightGridGroupSize();
         return {
             (gridDimensions.x + groupSize - 1u) / groupSize,
             (gridDimensions.y + groupSize - 1u) / groupSize,
@@ -227,7 +214,8 @@ namespace NLS::Engine::Rendering
         const float farPlane,
         const uint32_t gridSizeZ)
     {
-        const double nearOffset = 0.095 * 100.0;
+        // Nullus world coordinates use metres.
+        const double nearOffset = 0.095;
         const double scale = 4.05;
         const double nearValue = static_cast<double>(nearPlane) + nearOffset;
         const double farValue = std::max(
@@ -247,8 +235,8 @@ namespace NLS::Engine::Rendering
 
     ClusteredLightGrid BuildClusteredLightGrid(
         const ClusteredShadingSettings& settings,
-        const std::vector<std::reference_wrapper<const NLS::Render::Entities::Light>>& lights,
-        const NLS::Render::Entities::Camera&,
+        const std::vector<std::reference_wrapper<const NLS::Render::Light>>& lights,
+        const NLS::Render::Camera&,
         const Maths::Matrix4& view,
         const Maths::Matrix4& projection,
         uint32_t renderWidth,

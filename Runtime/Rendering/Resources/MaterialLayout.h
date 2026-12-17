@@ -2,7 +2,7 @@
 
 #include "Rendering/Resources/ResourceBinding.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	class NLS_RENDER_API MaterialLayout
 	{

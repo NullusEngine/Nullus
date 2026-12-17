@@ -1,6 +1,6 @@
 #pragma once
 
-namespace NLS::Render::Geometry
+namespace NLS::Render
 {
 	/**
 	* Data structure that defines the geometry of a vertex

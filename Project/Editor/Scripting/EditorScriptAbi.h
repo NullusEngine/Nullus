@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace NLS::Editor::Scripting
+namespace NLS::Editor
 {
 // Project editor scripts (Assets/**/Editor/**/*.cs) live in their own
 // assembly and are the only managed code allowed to author editor UI.  The
@@ -97,6 +97,10 @@ struct EditorScriptHostApiTable
     void (*closeWindow)(const char* editorTypeName) = nullptr;
     // Stable method identity, separate from its display menu path.
     uint8_t (*registerMenuCommand)(const char* menuPath, const char* editorTypeName, const char* commandId) = nullptr;
+    // Static preview providers (managed -> native registration).
+    uint8_t (*registerStaticPreviewProvider)(
+        const char* providerTypeName,
+        const char* extensionsCsv) = nullptr;
 };
 
 // Managed -> native.  Native resolves this table through the editor-scripts
@@ -126,7 +130,23 @@ struct ManagedEditorScriptApiTable
     // Menu activation.  Native resolves the registered menu path back to the
     // managed entry point that opened the window or ran the command.
     uint8_t (*invokeMenuItem)(const char* menuPath) = nullptr;
+
+    // Static preview rendering (native -> managed). Returns bytes written
+    // into buffer, or -1 on failure. outWidth/outHeight receive the image
+    // dimensions; diagnostic receives a UTF-8 message.
+    int32_t (*renderStaticPreview)(
+        const char* providerTypeName,
+        const char* sourceAssetPath,
+        const char* subAssetKey,
+        const char* artifactPath,
+        int32_t requestedSize,
+        uint8_t* buffer,
+        int32_t bufferCapacity,
+        int32_t* outWidth,
+        int32_t* outHeight,
+        char* diagnostic,
+        int32_t diagnosticCapacity) = nullptr;
 };
 
 [[nodiscard]] const EditorScriptHostApiTable& GetEditorScriptHostApiTable();
-} // namespace NLS::Editor::Scripting
+} // namespace NLS::Editor

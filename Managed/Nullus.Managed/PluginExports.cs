@@ -18,6 +18,7 @@ public sealed unsafe class PluginContext
     internal HostApi Host;
     internal volatile bool Active = true;
     internal readonly Dictionary<ulong, Func<uint, double, ulong, ulong>> Callbacks = new();
+    internal readonly Dictionary<ulong, Func<uint, string, string>> Requests = new();
     private readonly List<Action> _cleanup = new();
     private readonly List<Task> _tasks = new();
     private readonly List<Thread> _threads = new();
@@ -30,11 +31,21 @@ public sealed unsafe class PluginContext
     {
         RequireLifecycleThread();
         if (!Active || Host.Register == null) throw new InvalidOperationException("Plugin session is stopping.");
-        var key = (ulong)Callbacks.Count + 1; Callbacks.Add(key, callback);
+        var key = (ulong)(Callbacks.Count + Requests.Count) + 1; Callbacks.Add(key, callback);
         var idBytes = Encoding.UTF8.GetBytes(id); var kindBytes = Encoding.UTF8.GetBytes(kind);
         fixed (byte* a = idBytes) fixed (byte* b = kindBytes)
             if (Host.Register(Host.Context, a, (uint)idBytes.Length, b, (uint)kindBytes.Length, priority, key) != 0)
             { Callbacks.Remove(key); throw new InvalidOperationException("Host rejected extension registration."); }
+    }
+    public void RegisterRequestExtension(string id, string kind, Func<uint, string, string> callback, int priority = 0)
+    {
+        RequireLifecycleThread();
+        if (!Active || Host.Register == null) throw new InvalidOperationException("Plugin session is stopping.");
+        var key = (ulong)(Callbacks.Count + Requests.Count) + 1; Requests.Add(key, callback);
+        var idBytes = Encoding.UTF8.GetBytes(id); var kindBytes = Encoding.UTF8.GetBytes(kind);
+        fixed (byte* a = idBytes) fixed (byte* b = kindBytes)
+            if (Host.Register(Host.Context, a, (uint)idBytes.Length, b, (uint)kindBytes.Length, priority, key) != 0)
+            { Requests.Remove(key); throw new InvalidOperationException("Host rejected request extension registration."); }
     }
     public void Log(string text)
     {
@@ -53,7 +64,7 @@ public sealed unsafe class PluginContext
     internal void Clean()
     {
         for (var i = _cleanup.Count - 1; i >= 0; --i) { _cleanup[i](); _cleanup.RemoveAt(i); }
-        Callbacks.Clear(); _tasks.Clear(); _threads.Clear(); Host = default; _cancellation.Dispose();
+        Callbacks.Clear(); Requests.Clear(); _tasks.Clear(); _threads.Clear(); Host = default; _cancellation.Dispose();
     }
 }
 
@@ -78,6 +89,8 @@ public static unsafe class PluginExports
         internal delegate* unmanaged[Cdecl]<ulong, int> Poll;
         internal delegate* unmanaged[Cdecl]<ulong, void> Release;
         internal delegate* unmanaged[Cdecl]<ulong, byte*, uint, uint> Diagnostic;
+        internal delegate* unmanaged[Cdecl]<ulong, ulong, uint, byte*, uint, void**, uint*, int> InvokeRequest;
+        internal delegate* unmanaged[Cdecl]<void*, void> FreeBuffer;
     }
     private sealed class Instance
     {
@@ -94,7 +107,8 @@ public static unsafe class PluginExports
     private static Api* CreateTable()
     {
         var table = (Api*)NativeMemory.AllocZeroed((nuint)sizeof(Api));
-        *table = new Api { Size = (uint)sizeof(Api), Version = 1, Load = &Load, Invoke = &Invoke, Stop = &Stop, Poll = &Poll, Release = &Release, Diagnostic = &Diagnostic };
+        *table = new Api { Size = (uint)sizeof(Api), Version = 1, Load = &Load, Invoke = &Invoke, Stop = &Stop, Poll = &Poll, Release = &Release, Diagnostic = &Diagnostic,
+            InvokeRequest = &InvokeRequest, FreeBuffer = &FreeBuffer };
         return table;
     }
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
@@ -123,6 +137,25 @@ public static unsafe class PluginExports
         catch (Exception error) { instance.Error = error.ToString(); return -1; }
     }
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static int InvokeRequest(ulong token, ulong callback, uint kind, byte* input, uint size, void** output, uint* outputSize)
+    {
+        if (!Instances.TryGetValue(token, out var instance) || instance.Stopping || output == null || outputSize == null ||
+            size > 1024 * 1024 || (size != 0 && input == null)) return -1;
+        *output = null; *outputSize = 0;
+        try
+        {
+            var text = Encoding.UTF8.GetString(new ReadOnlySpan<byte>(input, (int)size));
+            var bytes = Encoding.UTF8.GetBytes(instance.Context!.Requests[callback](kind, text));
+            if (bytes.Length > 1024 * 1024) throw new InvalidOperationException("Plugin response exceeds 1 MiB.");
+            var memory = NativeMemory.Alloc((nuint)Math.Max(bytes.Length, 1));
+            bytes.AsSpan().CopyTo(new Span<byte>(memory, bytes.Length));
+            *output = memory; *outputSize = (uint)bytes.Length; return 0;
+        }
+        catch (Exception error) { instance.Error = error.ToString(); return -1; }
+    }
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
+    private static void FreeBuffer(void* memory) => NativeMemory.Free(memory);
+    [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static void Stop(ulong token)
     {
         if (!Instances.TryGetValue(token, out var instance) || instance.Stopping) return;
@@ -150,7 +183,7 @@ public static unsafe class PluginExports
             if (blockers.Length != 0) { instance.Error = "Cooperative unload waiting for " + blockers; return 0; }
             if (instance.LoadContext is not null) BeginUnload(instance);
             GC.Collect();
-            if (instance.Unloading?.IsAlive == true) { instance.Error = "Collectible AssemblyLoadContext remains alive; check static events, delegates, GCHandles and worker stacks."; return 0; }
+            if (instance.Unloading?.IsAlive == true) { instance.Error = "Collectible AssemblyLoadContext remains alive; check static events, delegates, GCHandles, serializer type caches and worker stacks."; return 0; }
             return 1;
         }
         catch (Exception error) { instance.Error = "Cleanup failed; restart required: " + error; instance.Failed = true; return -1; }

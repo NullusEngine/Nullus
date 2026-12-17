@@ -5,7 +5,7 @@
 #include "Assets/AssetMeta.h"
 #include "Rendering/Assets/DistanceFieldBuildService.h"
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 struct DistanceFieldBuildRequest
 {
@@ -24,14 +24,14 @@ struct DistanceFieldBuildResult
     uint64_t legacySourceReads = 0, publications = 0;
     double firstCoarseMs = 0, totalMs = 0;
     double publicationMs = 0;
-    Render::DistanceField::DistanceFieldModelBuildResult model;
+    Render::DistanceFieldModelBuildResult model;
     std::string error;
 };
 struct DistanceFieldBuildJob
 {
     std::atomic_bool cancelled{false}, running{true};
     std::mutex mutex;
-    Render::DistanceField::DistanceFieldModelBuildProgress progress;
+    Render::DistanceFieldModelBuildProgress progress;
     DistanceFieldBuildResult result;
     std::string signature;
 };
@@ -42,7 +42,7 @@ public:
     static bool CanSchedule();
     static DistanceFieldBuildResult Build(const DistanceFieldBuildRequest& request,
         const std::atomic_bool* cancellation = nullptr,
-        std::function<void(const Render::DistanceField::DistanceFieldModelBuildProgress&)> progress = {});
+        std::function<void(const Render::DistanceFieldModelBuildProgress&)> progress = {});
     static std::shared_ptr<DistanceFieldBuildJob> Queue(DistanceFieldBuildRequest request,
         std::function<void(bool, std::string)> completion = {});
     static bool IsBuilding(const std::filesystem::path& projectRoot, const std::string& assetPath);

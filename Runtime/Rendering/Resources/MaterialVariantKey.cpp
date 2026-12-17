@@ -4,7 +4,7 @@
 
 #include "Rendering/Resources/Shader.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     namespace
     {
@@ -36,7 +36,7 @@ namespace NLS::Render::Resources
         void AppendOptionalCullFace(
             std::string& key,
             std::string_view name,
-            const std::optional<NLS::Render::Settings::ECullFace>& value)
+            const std::optional<NLS::Render::ECullFace>& value)
         {
             key += "|";
             key += name;
@@ -49,7 +49,7 @@ namespace NLS::Render::Resources
         void AppendOptionalCompare(
             std::string& key,
             std::string_view name,
-            const std::optional<NLS::Render::Settings::EComparaisonAlgorithm>& value)
+            const std::optional<NLS::Render::EComparaisonAlgorithm>& value)
         {
             key += "|";
             key += name;
@@ -62,7 +62,7 @@ namespace NLS::Render::Resources
         void AppendOptionalTextureFormat(
             std::string& key,
             std::string_view name,
-            const std::optional<NLS::Render::RHI::TextureFormat>& value)
+            const std::optional<NLS::Render::TextureFormat>& value)
         {
             key += "|";
             key += name;
@@ -75,7 +75,7 @@ namespace NLS::Render::Resources
         void AppendOptionalColorFormats(
             std::string& key,
             const bool hasOverride,
-            const std::span<const NLS::Render::RHI::TextureFormat> formats)
+            const std::span<const NLS::Render::TextureFormat> formats)
         {
             key += "|overrideColorFormats:";
             if (!hasOverride)
@@ -95,7 +95,7 @@ namespace NLS::Render::Resources
         void AppendOptionalColorSpaces(
             std::string& key,
             const bool hasOverride,
-            const std::span<const NLS::Render::RHI::TextureColorSpace> spaces)
+            const std::span<const NLS::Render::TextureColorSpace> spaces)
         {
             key += "|overrideColorSpaces:";
             if (!hasOverride)
@@ -115,7 +115,7 @@ namespace NLS::Render::Resources
         void AppendOptionalRenderTargetBlendStates(
             std::string& key,
             const bool hasOverride,
-            const std::span<const NLS::Render::RHI::RHIRenderTargetBlendStateDesc> states)
+            const std::span<const NLS::Render::RHIRenderTargetBlendStateDesc> states)
         {
             key += "|overrideRenderTargetBlendStates:";
             if (!hasOverride)
@@ -146,7 +146,7 @@ namespace NLS::Render::Resources
             }
         }
 
-        std::string BuildPipelineStateKey(const Data::PipelineState& pipelineState)
+        std::string BuildPipelineStateKey(const PipelineState& pipelineState)
         {
             std::string key = "pipeline:";
             key += "depthFunc:" + std::to_string(static_cast<uint32_t>(pipelineState.depthFunc));
@@ -245,7 +245,7 @@ namespace NLS::Render::Resources
     MaterialPassVariantKey BuildMaterialPassVariantKey(
         const Material& material,
         std::string_view passName,
-        const Data::PipelineState& pipelineState,
+        const PipelineState& pipelineState,
         const MaterialPipelineStateOverrides& overrides)
     {
         MaterialPassVariantKey key;

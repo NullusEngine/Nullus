@@ -5,7 +5,7 @@
 #include "Reflection/Macros.h"
 #include "Geometry/BoundingSphere.generated.h"
 
-namespace NLS::Render::Geometry
+namespace NLS::Render
 {
 	/**
 	* Data structure that defines a bounding sphere (Position + radius)

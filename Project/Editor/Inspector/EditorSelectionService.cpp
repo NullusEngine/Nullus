@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 InspectorTargetSet ComposeSelection(
     const InspectorTargetSet& before, InspectorTargetSet candidates,
@@ -98,4 +98,4 @@ void EditorSelectionService::Clear()
 {
     SetSelection({});
 }
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

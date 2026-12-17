@@ -214,13 +214,13 @@ struct VfxHandlerState { uint values[)";
     };
     std::vector<std::unordered_set<std::string>> writes(emitter.eventHandlers.size());
     const auto generate = [&](const Graph& graph,std::span<const Attribute> attributes,
-        const std::string& function,Typed::HlslGenerationOptions options)
+        const std::string& function,HlslGenerationOptions options)
     {
-        Typed::TypeRegistry types; Typed::Graph typed; Typed::OptimizationResult layout; Typed::OptimizationStats stats;
+        TypeRegistry types; TypedGraph typed; OptimizationResult layout; OptimizationStats stats;
         std::string text;
-        if ((!graph.nodes.empty() && (!Typed::TranslateGraph(graph,types,attributes,typed,error) ||
-            !Typed::OptimizeGraph(typed,types,layout,stats,error))) ||
-            !Typed::GenerateTypedHlsl(typed,layout,types,attributes,text,error,parameters,function,options)) return false;
+        if ((!graph.nodes.empty() && (!TranslateGraph(graph,types,attributes,typed,error) ||
+            !OptimizeGraph(typed,types,layout,stats,error))) ||
+            !GenerateTypedHlsl(typed,layout,types,attributes,text,error,parameters,function,options)) return false;
         hlsl << text; return true;
     };
     for (size_t index = 0; index < emitter.eventHandlers.size(); ++index)
@@ -238,7 +238,7 @@ struct VfxHandlerState { uint values[)";
             if (node.operation == Operation::WriteAttribute && node.name.starts_with("Emitter."))
             { writes[index].insert(node.name); visit(node.id); }
         for (const auto& node : graph.nodes) if (needed.contains(node.id)) policy.nodes.push_back(node);
-        Typed::HlslGenerationOptions options;
+        HlslGenerationOptions options;
         options.declarations = false; options.attributeBuffer = "state.values"; options.attributeStride = "1u";
         options.functionParameters = ", inout VfxHandlerState state, VfxEventPayload payload";
         options.parameterExpressions = payloadExpressions();
@@ -565,7 +565,7 @@ bool CompileSystem(const SystemAsset& asset, CompiledSystem& output, std::vector
                     addParameter(spawnGraph,name,ValueType::Float3);
                 for (const auto& event : eventParticles)
                     for (const auto& parameter : event.compiled.program.parameters.entries)
-                        addParameter(spawnGraph, parameter.name, Typed::ToValueType(parameter.type), parameter.defaultValue.scalar);
+                        addParameter(spawnGraph, parameter.name, ToValueType(parameter.type), parameter.defaultValue.scalar);
                 for (const auto& node : emitter.update.nodes)
                     if (node.operation == Operation::Parameter) addParameter(spawnGraph,node.name,node.type,node.value);
                 for (const auto& handler : emitter.eventHandlers)
@@ -629,11 +629,11 @@ bool CompileSystem(const SystemAsset& asset, CompiledSystem& output, std::vector
                 else programs.spawnHlsl += "\nvoid VfxAdvance(uint index,float deltaTime);\n"+events;
                 // ReceiveEvents uses both typed evaluators; give the update
                 // function a distinct name and bind its parameters by name.
-                Typed::TypeRegistry types; Typed::Graph typed; Typed::OptimizationResult layout; Typed::OptimizationStats stats;
-                Typed::HlslGenerationOptions options; options.declarations = false; options.tickExpression = "VfxPadding";
-                if ((!emitter.update.nodes.empty() && (!Typed::TranslateGraph(emitter.update,types,emitter.attributes,typed,typedError) ||
-                    !Typed::OptimizeGraph(typed,types,layout,stats,typedError))) ||
-                    !Typed::GenerateTypedHlsl(typed,layout,types,emitter.attributes,typedSource,typedError,spawn.compiled.parameters,"VfxEventAgeUpdate",options))
+                TypeRegistry types; TypedGraph typed; OptimizationResult layout; OptimizationStats stats;
+                HlslGenerationOptions options; options.declarations = false; options.tickExpression = "VfxPadding";
+                if ((!emitter.update.nodes.empty() && (!TranslateGraph(emitter.update,types,emitter.attributes,typed,typedError) ||
+                    !OptimizeGraph(typed,types,layout,stats,typedError))) ||
+                    !GenerateTypedHlsl(typed,layout,types,emitter.attributes,typedSource,typedError,spawn.compiled.parameters,"VfxEventAgeUpdate",options))
                     diagnostics.push_back({typedError,emitter.update.id,0});
                 else
                 {
@@ -665,24 +665,24 @@ bool CompileSystem(const SystemAsset& asset, CompiledSystem& output, std::vector
     if (!diagnostics.empty()) return false;
     candidate.systemSpawn = systemSpawn.compiled.program;
     candidate.systemUpdate = systemUpdate.compiled.program;
-    Detail::ParameterTypes types; std::string parameterError;
-    if (!Detail::AddParameterTypes(types,asset.parameters,parameterError)) diagnostics.push_back({parameterError,{},0});
-    if (!Detail::AddParameterTypes(types,candidate.systemSpawn,parameterError) ||
-        !Detail::AddParameterTypes(types,candidate.systemUpdate,parameterError))
+    ParameterTypes types; std::string parameterError;
+    if (!AddParameterTypes(types,asset.parameters,parameterError)) diagnostics.push_back({parameterError,{},0});
+    if (!AddParameterTypes(types,candidate.systemSpawn,parameterError) ||
+        !AddParameterTypes(types,candidate.systemUpdate,parameterError))
         diagnostics.push_back({parameterError,{},{}});
     for (size_t i = 0; i < candidate.emitters.size(); ++i)
     {
         const auto& program = candidate.emitters[i];
         bool parametersOk =
-            Detail::AddParameterTypes(types,program.spawn,parameterError) && Detail::AddParameterTypes(types,program.update,parameterError) &&
-            Detail::AddParameterTypes(types,program.emitterSpawn,parameterError) && Detail::AddParameterTypes(types,program.emitterUpdate,parameterError) &&
-            Detail::AddParameterTypes(types,program.emitterCollision,parameterError);
-        for (const auto& event : program.eventHandlers) parametersOk &= Detail::AddParameterTypes(types,event,parameterError);
-        for (const auto& event : program.eventParticles) parametersOk &= Detail::AddParameterTypes(types,event,parameterError);
+            AddParameterTypes(types,program.spawn,parameterError) && AddParameterTypes(types,program.update,parameterError) &&
+            AddParameterTypes(types,program.emitterSpawn,parameterError) && AddParameterTypes(types,program.emitterUpdate,parameterError) &&
+            AddParameterTypes(types,program.emitterCollision,parameterError);
+        for (const auto& event : program.eventHandlers) parametersOk &= AddParameterTypes(types,event,parameterError);
+        for (const auto& event : program.eventParticles) parametersOk &= AddParameterTypes(types,event,parameterError);
         if (!parametersOk)
             diagnostics.push_back({parameterError,asset.emitters[i].update.id,0});
-        for (const auto& stage : program.stages) if (!Detail::AddParameterTypes(types,stage.program,parameterError)) diagnostics.push_back({parameterError,{},0});
-        for (const auto& stage : asset.emitters[i].simulationStages) if (!Detail::AddStageControlTypes(types,stage.bindings,parameterError)) diagnostics.push_back({parameterError,stage.graph.id,0});
+        for (const auto& stage : program.stages) if (!AddParameterTypes(types,stage.program,parameterError)) diagnostics.push_back({parameterError,{},0});
+        for (const auto& stage : asset.emitters[i].simulationStages) if (!AddStageControlTypes(types,stage.bindings,parameterError)) diagnostics.push_back({parameterError,stage.graph.id,0});
     }
     if (!diagnostics.empty()) return false;
     candidate.systemSpawn = std::move(systemSpawn.compiled.program);
@@ -1293,12 +1293,12 @@ float4 SpritePS(SpriteVertex input) : SV_Target0
 CompileResult CompileGraph(const Graph& source, const std::vector<Attribute>& attributes)
 {
     CompileResult result;
-    Typed::TypeRegistry types;
-    Typed::Graph graph;
-    Typed::OptimizationResult layout;
-    Typed::OptimizationStats stats;
+    TypeRegistry types;
+    TypedGraph graph;
+    OptimizationResult layout;
+    OptimizationStats stats;
     std::string error;
-    if (!Typed::TranslateGraph(source, types, attributes, graph, error) || !Typed::OptimizeGraph(graph, types, layout, stats, error) || !Typed::CompileToBytecode(graph, types, layout, result.compiled.program, error))
+    if (!TranslateGraph(source, types, attributes, graph, error) || !OptimizeGraph(graph, types, layout, stats, error) || !CompileToBytecode(graph, types, layout, result.compiled.program, error))
     {
         result.diagnostics.push_back({error.empty() ? "Typed compiler rejected a graph" : error, source.id, 0});
         return result;
@@ -1309,7 +1309,7 @@ CompileResult CompileGraph(const Graph& source, const std::vector<Attribute>& at
         result.compiled.parameterDefaults.push_back(parameter.defaultValue.scalar);
     }
     const bool particle = source.stage == ScriptStage::ParticleSpawn || source.stage == ScriptStage::ParticleUpdate || source.stage == ScriptStage::SimulationStage;
-    const auto generated = particle ? Typed::GenerateTypedComputeHlsl(graph, layout, types, attributes, source.stage, result.compiled.hlsl, error, result.compiled.parameters) : Typed::GenerateTypedHlsl(graph, layout, types, attributes, result.compiled.hlsl, error, result.compiled.parameters);
+    const auto generated = particle ? GenerateTypedComputeHlsl(graph, layout, types, attributes, source.stage, result.compiled.hlsl, error, result.compiled.parameters) : GenerateTypedHlsl(graph, layout, types, attributes, result.compiled.hlsl, error, result.compiled.parameters);
     if (!generated)
     {
         result.compiled = {};

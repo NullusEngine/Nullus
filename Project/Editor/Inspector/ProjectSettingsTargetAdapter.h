@@ -2,12 +2,12 @@
 
 #include "Inspector/InspectorTypes.h"
 
-namespace NLS::Editor::Settings
+namespace NLS::Editor
 {
 class EditorSettingsRegistry;
 }
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 /**
  * Bridges the settings modal into the common Inspector pipeline.  Selection
@@ -18,11 +18,11 @@ namespace NLS::Editor::Inspector
 class ProjectSettingsTargetAdapter final : public IInspectorTargetAdapter
 {
 public:
-    static void BindRegistry(Settings::EditorSettingsRegistry& registry);
-    static void UnbindRegistry(const Settings::EditorSettingsRegistry& registry);
+    static void BindRegistry(EditorSettingsRegistry& registry);
+    static void UnbindRegistry(const EditorSettingsRegistry& registry);
 
     [[nodiscard]] bool CanBuild(const InspectorTargetSet& targets) const override;
     [[nodiscard]] uint64_t GetStructureVersion(const InspectorTargetSet& targets) const override;
     InspectorPresentation BuildPresentation(const InspectorTargetSet& targets, const InspectorBuildContext& context) const override;
 };
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

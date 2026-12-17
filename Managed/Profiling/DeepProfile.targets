@@ -1,0 +1,22 @@
+<Project>
+  <PropertyGroup>
+    <_CecilPackage>$(MSBuildThisFileDirectory)../../Tools/MetaParser/ThirdParty/LocalNuget/mono.cecil.0.11.6.nupkg</_CecilPackage>
+    <_CecilRoot>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(BaseIntermediateOutputPath)', 'deep-profile/0.11.6'))</_CecilRoot>
+    <_CecilLib>$(_CecilRoot)/lib/netstandard2.0</_CecilLib>
+  </PropertyGroup>
+  <UsingTask TaskName="InstrumentNullusMethods" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <Task>
+      <Reference Include="$(_CecilLib)/Mono.Cecil.dll" />
+      <Reference Include="$(_CecilLib)/Mono.Cecil.Rocks.dll" />
+      <Code Type="Class" Language="cs" Source="$(MSBuildThisFileDirectory)InstrumentNullusMethods.cs" />
+    </Task>
+  </UsingTask>
+  <Target Name="PrepareNullusInstrumentation" Inputs="$(_CecilPackage)" Outputs="$(_CecilLib)/Mono.Cecil.dll">
+    <Unzip SourceFiles="$(_CecilPackage)" DestinationFolder="$(_CecilRoot)" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="InstrumentNullusScripts" AfterTargets="CoreCompile"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(SkipCompilerExecution)' != 'true' and Exists('@(IntermediateAssembly)')"
+          DependsOnTargets="PrepareNullusInstrumentation">
+    <InstrumentNullusMethods AssemblyPath="@(IntermediateAssembly)" References="@(ReferencePath)" />
+  </Target>
+</Project>

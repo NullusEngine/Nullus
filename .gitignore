@@ -61,6 +61,20 @@ Tools/Tool/
 TestProject/
 Library/
 
+# Local editor project files, runtime state, and generated caches produced by
+# running Editor/Game against this checkout. They describe one machine's state,
+# not the repository.
+App.nullus
+TestProject.nullus
+ProjectSettings/
+UserSettings/
+Packages/
+ShaderCache.tsv
+osw41-logs/
+Logs/
+# Root-level ad-hoc compiler outputs (the tracked .obj model assets live deeper).
+/*.obj
+
 # Local AI workflow scratch
 .codex/
 .claude/
@@ -77,9 +91,29 @@ imgui.ini
 specs/.tmp/
 .worktrees/
 
+# Local planning, acceptance-record, and design working material. The handbook
+# ships only zh-CN/, en/, nav.json, README.md, and Screenshots/; plans, reports,
+# design sheets, and their evidence stay on the author's machine and must never
+# be published or committed.
+Docs/Plans/
+Docs/Reports/
+Docs/Design/
+DesignNotes/
+
+# Shared project instructions for agents
+!/AGENTS.md
+
 # Autodesk FBX SDK local payloads. Keep ThirdParty/FBX/README.md tracked.
 ThirdParty/FBX/packages/
 ThirdParty/FBX/sdk/
+
+# Vulkan SDK local payloads (installer output and downloaded packages). The
+# SDK is a vendor toolchain and is never redistributable, so nothing here is
+# tracked: ThirdParty/VulkanSDK only exists after SetupDependencies installs it.
+ThirdParty/VulkanSDK/packages/
+ThirdParty/VulkanSDK/windows/
+ThirdParty/VulkanSDK/linux/
+ThirdParty/VulkanSDK/macos/
 
 # Repository-local Tracy profiling tool payloads (installed by the
 # nullus-tracy-performance skill, deployed next to Editor by the build).
@@ -93,6 +127,7 @@ Tools/Dotnet/linux/
 Tools/Dotnet/macos/
 Tools/Dotnet/dotnet
 Tools/Dotnet/dotnet.cmd
+Tools/Dotnet/sdk8/
 
 # Local validation scratch and generated package feeds.
 .tmp-dotnet-home/
@@ -106,3 +141,9 @@ Managed/**/*.csproj.user
 # Native tool build outputs
 Tools/StackDump/StackDump.exe
 Tools/StackDump/*.obj
+
+# Engine runs write a timestamped log next to the repository root.
+/*.log
+
+# Third-party download cache (populated from ThirdParty/dependencies.json).
+ThirdParty/.cache/

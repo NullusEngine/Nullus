@@ -3,7 +3,7 @@
 
 #include "Icons/IconService.h"
 
-namespace NLS::Editor::Icons
+namespace NLS::Editor
 {
 const std::vector<IconAtlasEntry>& GeneratedIconAtlasEntries();
 }

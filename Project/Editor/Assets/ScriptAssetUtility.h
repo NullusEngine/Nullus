@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 bool IsScriptAssetPath(const std::filesystem::path& path);
 

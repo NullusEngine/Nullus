@@ -21,6 +21,7 @@ internal sealed class PrecompileParams
     public int ParseJobs { get; set; }
     public bool UseCache { get; set; } = true;
     public string CacheDirectory { get; set; } = string.Empty;
+    public string RuntimeCatalog { get; set; } = string.Empty;
     public List<string> VisibilityDefines { get; set; } = [];
     public int TotalParseJobs { get; set; }
 

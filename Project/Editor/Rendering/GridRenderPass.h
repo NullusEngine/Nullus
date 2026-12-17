@@ -17,14 +17,14 @@
 #include "Rendering/DebugModelRenderer.h"
 #include "Rendering/EditorGridRenderer.h"
 
-namespace NLS::Render::Debug { class DebugDrawService; }
+namespace NLS::Render { class DebugDrawService; }
 
-namespace NLS::Editor::Rendering
+namespace NLS::Editor
 {
 	/**
 	* Draw a grid
 	*/
-	class GridRenderPass : public NLS::Render::Core::ARenderPass
+	class GridRenderPass : public NLS::Render::ARenderPass
 	{
 	public:
 		struct GridDescriptor
@@ -32,6 +32,7 @@ namespace NLS::Editor::Rendering
             Maths::Vector3 gridColor;
             Maths::Vector3 viewPosition;
             std::optional<bool> enabled;
+            SceneGrid grid;
             bool planarXY = false;
 		};
 
@@ -39,9 +40,9 @@ namespace NLS::Editor::Rendering
 		* Constructor
 		* @param p_renderer
 		*/
-		GridRenderPass(NLS::Render::Core::CompositeRenderer& p_renderer);
-        const std::optional<NLS::Render::Context::RenderPassCommandInput>& GetPreparedThreadedPassInput() const;
-        std::optional<NLS::Render::Context::RenderPassCommandInput> ConsumePreparedThreadedPassInput();
+		GridRenderPass(NLS::Render::CompositeRenderer& p_renderer);
+        const std::optional<NLS::Render::RenderPassCommandInput>& GetPreparedThreadedPassInput() const;
+        std::optional<NLS::Render::RenderPassCommandInput> ConsumePreparedThreadedPassInput();
 
         static bool ShouldIncludeInThreadedFrame(
             bool passEnabled,
@@ -56,29 +57,30 @@ namespace NLS::Editor::Rendering
         }
 
 	protected:
-        void OnBeginFrame(const NLS::Render::Data::FrameDescriptor& p_frameDescriptor) override;
-        virtual void Draw(NLS::Render::Data::PipelineState p_pso) override;
+        void OnBeginFrame(const NLS::Render::FrameDescriptor& p_frameDescriptor) override;
+        virtual void Draw(NLS::Render::PipelineState p_pso) override;
 
 	private:
 		void UpdateGridAxes(
-			NLS::Render::Debug::DebugDrawService& debugDrawService,
+			NLS::Render::DebugDrawService& debugDrawService,
 			const GridDescriptor& gridDescriptor,
 			float gridSize);
 		// Writes the grid color only when it actually changed. Material parameter
 		// writes bump the global material mutation epoch, which is part of the
 		// Scene View static frame cache key.
 		void ApplyGridColor(const Maths::Vector3& gridColor);
-        void ApplyGridPlane(bool planarXY);
-		std::optional<NLS::Render::Context::RenderPassCommandInput> BuildThreadedPassInput(
-			NLS::Render::Data::PipelineState p_pso);
+        void ApplyGridPlane(const SceneGrid& grid);
+        std::optional<NLS::Render::RenderPassCommandInput> BuildThreadedPassInput(
+            NLS::Render::PipelineState p_pso);
         DebugModelRenderer m_debugModelRenderer;
         EditorGridRenderer m_gridRenderer;
         std::shared_ptr<const EditorGridShaders> m_gridShaders;
         std::shared_ptr<const EditorGridShaders> m_axesShaders;
-		NLS::Render::Resources::Material m_gridMaterial;
-		std::optional<NLS::Render::Context::RenderPassCommandInput> m_preparedThreadedPassInput;
+		NLS::Render::Material m_gridMaterial;
+		std::optional<NLS::Render::RenderPassCommandInput> m_preparedThreadedPassInput;
 		Maths::Vector3 m_cachedGridAxesPosition{};
 		bool m_hasCachedGridAxes = false;
+        Maths::Vector3 m_cachedGridOrigin{};
         bool m_cachedGridAxesPlanarXY = false;
 	};
 }

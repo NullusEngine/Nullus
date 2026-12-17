@@ -180,8 +180,8 @@ function Read-ThumbnailSummaryMetrics([string]$summaryPath) {
     $readback = Sum-StageMetrics $text @(
         'ThumbnailGpuPreviewReadback',
         'ThumbnailGpuPreviewPollReadback')
-    $artifactFileRead = Get-StageMetric $text 'NativeArtifactFileRead'
-    $artifactFileMap = Get-StageMetric $text 'NativeArtifactFileMap'
+    $artifactFileRead = Get-StageMetric $text 'SerializedFileFileRead'
+    $artifactFileMap = Get-StageMetric $text 'SerializedFileFileMap'
     $gpuSubmit = Sum-StageMetrics $text @(
         'ThumbnailGpuPreviewSubmit',
         'ThumbnailGpuPreviewRender')

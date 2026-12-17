@@ -17,6 +17,7 @@ MANIFEST = ICON_ROOT / "icons.manifest.json"
 SOURCE_ROOT = ICON_ROOT / "Source"
 ASSET_ROOT = ROOT / "App" / "Assets" / "Editor" / "Icons"
 GENERATED = ROOT / "Project" / "Editor" / "Icons" / "Generated"
+LAUNCHER_GENERATED = ROOT / "Project" / "Launcher" / "Gen"
 
 
 def fail(message: str) -> None:
@@ -32,8 +33,16 @@ def read_png_size(path: Path) -> tuple[int, int]:
     return width, height
 
 
-def icon_stem(icon_id: str) -> str:
-    return icon_id[len("editor.icon."):].replace(".", "-")
+def icon_stem(icon_id: str, module: str) -> str:
+    if module == "editor":
+        return icon_id[len("editor.icon."):].replace(".", "-")
+    return "launcher-" + icon_id[len("launcher.icon."):].replace(".", "-")
+
+
+def launcher_identifier(icon_id: str) -> str:
+    suffix = icon_id[len("launcher.icon."):]
+    return "kLauncherIcon" + "".join(
+        part[:1].upper() + part[1:] for part in re.split(r"[.\-]", suffix) if part)
 
 
 def main() -> int:
@@ -49,15 +58,24 @@ def main() -> int:
         fail("manifest schemaVersion must be 2")
 
     ids: set[str] = set()
+    editor_ids: set[str] = set()
+    launcher_icons: list[dict] = []
     names: set[str] = set()
     expected_pngs: set[str] = set()
     for icon in manifest.get("icons", []):
         icon_id = icon.get("id", "")
-        if not icon_id.startswith("editor.icon."):
-            fail(f"invalid id {icon_id!r}")
+        module = icon.get("module", "editor")
+        prefixes = {"editor": "editor.icon.", "launcher": "launcher.icon."}
+        prefix = prefixes.get(module)
+        if prefix is None or not icon_id.startswith(prefix):
+            fail(f"invalid id {icon_id!r} for module {module!r}")
         if icon_id in ids:
             fail(f"duplicate id {icon_id}")
         ids.add(icon_id)
+        if module == "editor":
+            editor_ids.add(icon_id)
+        else:
+            launcher_icons.append(icon)
         names.add(icon_id)
         for alias in icon.get("aliases", []):
             if alias in names:
@@ -78,7 +96,7 @@ def main() -> int:
             if not sizes:
                 fail(f"missing sizes for {icon_id}")
             for size in sizes:
-                name = f"{icon_stem(icon_id)}@{size}.png"
+                name = f"{icon_stem(icon_id, module)}@{size}.png"
                 path = ASSET_ROOT / name
                 if not path.is_file():
                     fail(f"missing generated PNG {path}")
@@ -115,14 +133,28 @@ def main() -> int:
         fail("orphan PNGs without manifest entry: " + ", ".join(orphans))
 
     ids_header = (GENERATED / "IconIds.generated.h").read_text(encoding="utf-8")
-    for icon_id in ids:
+    for icon_id in editor_ids:
         if f'"{icon_id}"' not in ids_header:
             fail(f"{icon_id} missing from IconIds.generated.h")
 
     catalog_source = (GENERATED / "IconCatalog.generated.cpp").read_text(encoding="utf-8")
-    for icon_id in ids:
+    for icon_id in editor_ids:
         if f'"{icon_id}"' not in catalog_source:
             fail(f"{icon_id} missing from IconCatalog.generated.cpp")
+
+    launcher_ids_header_path = LAUNCHER_GENERATED / "LauncherIconIds.generated.h"
+    if not launcher_ids_header_path.is_file():
+        fail(f"missing generated Launcher icon IDs {launcher_ids_header_path}")
+    launcher_ids_header = launcher_ids_header_path.read_text(encoding="utf-8")
+    for icon in launcher_icons:
+        icon_id = icon["id"]
+        size = max(int(value) for value in icon["sizes"])
+        expected_file = f"{icon_stem(icon_id, 'launcher')}@{size}.png"
+        symbol = launcher_identifier(icon_id)
+        if f"// {icon_id}" not in launcher_ids_header:
+            fail(f"{icon_id} missing from LauncherIconIds.generated.h")
+        if f'{symbol} = "{expected_file}"' not in launcher_ids_header:
+            fail(f"{symbol} does not reference {expected_file}")
 
     if args.baseline_ref:
         try:

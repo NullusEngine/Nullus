@@ -1,9 +1,9 @@
 file(GLOB_RECURSE NULLUS_PERFORMANCE_TEST_FILES CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/*.c"
-    "${CMAKE_CURRENT_SOURCE_DIR}/*.h"
-    "${CMAKE_CURRENT_SOURCE_DIR}/*.hpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/*.inl"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Engine/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Engine/*.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Engine/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Engine/*.hpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Engine/*.inl"
 )
 
 # Exclude DX12 tests on non-Windows platforms
@@ -18,11 +18,11 @@ if(NULLUS_PERFORMANCE_TEST_C_FILES)
 endif()
 
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${NULLUS_PERFORMANCE_TEST_FILES})
-source_group("Test Infrastructure" FILES "${CMAKE_SOURCE_DIR}/Tests/NullusTestMain.cpp")
+source_group("Test Infrastructure" FILES "${CMAKE_SOURCE_DIR}/Tests/Support/NullusTestMain.cpp")
 
 add_executable(NullusPerformanceTests
     ${NULLUS_PERFORMANCE_TEST_FILES}
-    "${CMAKE_SOURCE_DIR}/Tests/NullusTestMain.cpp"
+    "${CMAKE_SOURCE_DIR}/Tests/Support/NullusTestMain.cpp"
 )
 
 nls_configure_test_target(NullusPerformanceTests)
@@ -34,7 +34,7 @@ set_tests_properties(NullusPerformanceTests PROPERTIES
 )
 
 # Built only when NLS_BUILD_PERFORMANCE_TESTS is enabled.
-add_executable(NullusPhysicsBenchmark "${CMAKE_SOURCE_DIR}/Tests/Physics/PhysicsBenchmark.cpp")
+add_executable(NullusPhysicsBenchmark "${CMAKE_SOURCE_DIR}/Tests/Performance/Physics/PhysicsBenchmark.cpp")
 target_compile_features(NullusPhysicsBenchmark PRIVATE cxx_std_20)
 target_include_directories(NullusPhysicsBenchmark PRIVATE "${CMAKE_SOURCE_DIR}/Runtime")
 target_link_libraries(NullusPhysicsBenchmark PRIVATE NLS_Physics)

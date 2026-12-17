@@ -13,7 +13,7 @@
 
 #include "Inspector/PropertyTypeTraits.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
     struct EditorFieldRegistration
     {
@@ -25,6 +25,7 @@ namespace NLS::Editor::Inspector
         std::optional<float> max;
         std::optional<float> rangeMin;
         std::optional<float> rangeMax;
+        bool delayed = false;
     };
 
     inline void RegisterEditorStructMetadata(
@@ -42,6 +43,7 @@ namespace NLS::Editor::Inspector
             metadata.max = field.max;
             metadata.rangeMin = field.rangeMin;
             metadata.rangeMax = field.rangeMax;
+            metadata.delayed = field.delayed;
             registry.Register(type.GetName(), field.field, std::move(metadata));
         }
     }

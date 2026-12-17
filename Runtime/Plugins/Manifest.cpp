@@ -163,11 +163,11 @@ PluginManifest PluginManifest::Parse(const std::string& text, const std::filesys
     {
         PluginModule module; module.name = Required(m, "name");
         warnUnknown(m,{"name","type","loadingPhase","hosts","safeUnload","dependencies","binary","sourceTarget",
-            "scriptBackend","script","entry","runtimeDependencies","sourceBuildHash"},"modules."+module.name+".");
+            "scriptBackend","script","entry","runtimeDependencies","sourceBuildHash","projectReinitialization"},"modules."+module.name+".");
         if (!std::regex_match(module.name, std::regex("^[A-Za-z_][A-Za-z0-9_]*$")) || !names.insert(module.name).second) throw std::invalid_argument("invalid/duplicate module name");
         module.descriptor.id = p.id + "." + module.name;
         const auto type = Required(m, "type"), phase = Required(m, "loadingPhase");
-        using namespace Core::Modules;
+        using namespace Core;
         if (type == "Runtime") module.descriptor.type = ModuleType::Runtime;
         else if (type == "Editor") module.descriptor.type = ModuleType::Editor;
         else if (type == "Developer") module.descriptor.type = ModuleType::Developer;
@@ -186,6 +186,7 @@ PluginManifest PluginManifest::Parse(const std::string& text, const std::filesys
                 if (host == "Editor") module.descriptor.hosts |= 1; else if (host == "Game") module.descriptor.hosts |= 2; else if (host == "NullusBuild") module.descriptor.hosts |= 4; else throw std::invalid_argument("unknown host: " + host);
         }
         module.descriptor.supportsUnload = m.value("safeUnload", false);
+        module.descriptor.supportsProjectReinitialization = m.value("projectReinitialization",false);
         for (const auto& dep : m.value("dependencies", std::vector<std::string>{})) module.descriptor.dependencies.push_back(dep.find('.') == std::string::npos ? p.id + "." + dep : dep);
         module.binary = m.value("binary", ""); module.sourceTarget = m.value("sourceTarget", "");
         module.scriptBackend = m.value("scriptBackend", ""); module.script = m.value("script", ""); module.entry = m.value("entry", "");
@@ -220,7 +221,7 @@ PluginManifest PluginManifest::Parse(const std::string& text, const std::filesys
         if (!ValidPluginId(mount.name) || !mounts.insert(mount.name).second) throw std::invalid_argument("invalid/duplicate mount");
         ResolvePluginPath(p.root, mount.path); mount.editorOnly = c.value("editorOnly", false);
         mount.runtimeKeep = c.value("runtimeKeep", std::vector<std::string>{});
-        for (auto& keep : mount.runtimeKeep) { keep = Core::Assets::NormalizePluginAssetPath(keep); ResolvePluginPath(p.root / mount.path, keep); }
+        for (auto& keep : mount.runtimeKeep) { keep = Core::NormalizePluginAssetPath(keep); ResolvePluginPath(p.root / mount.path, keep); }
         p.content.push_back(std::move(mount));
     }
     return p;

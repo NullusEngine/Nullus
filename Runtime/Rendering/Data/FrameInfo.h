@@ -4,11 +4,11 @@
 #include <cstdint>
 #include <string>
 #include "RenderDef.h"
-namespace NLS::Render::Data
+namespace NLS::Render
 {
 	static constexpr size_t kLargeSceneCullReasonCount = 16u;
 	static constexpr size_t kLargeSceneLodSelectionBucketCount = 8u;
-	static constexpr size_t kLargeSceneTelemetryScalarFieldCount = 58u;
+	static constexpr size_t kLargeSceneTelemetryScalarFieldCount = 59u;
 	static constexpr size_t kLargeSceneTelemetryExpectedSize =
 		(kLargeSceneTelemetryScalarFieldCount +
 			kLargeSceneCullReasonCount +
@@ -54,6 +54,7 @@ namespace NLS::Render::Data
 		std::array<uint64_t, kLargeSceneCullReasonCount> culledByReason {};
 		std::array<uint64_t, kLargeSceneLodSelectionBucketCount> lodSelectionCount {};
 		uint64_t activeHLODClusterCount = 0;
+		uint64_t lodCrossFadeDrawCount = 0;
 		uint64_t occlusionTestCount = 0;
 		uint64_t occlusionCulledCount = 0;
 		uint64_t streamingRequestCount = 0;
@@ -204,5 +205,54 @@ namespace NLS::Render::Data
         std::string unsafeGpuWorkQuarantineReason;
 		PickingDiagnostics picking;
 		LargeSceneTelemetry largeScene;
+
+		/**
+		 * FrameGraph transient pool telemetry.
+		 *
+		 * Distinguishes logical object counts from pooled memory so a consumer
+		 * never adds the same allocation twice: `cachedTextureBytes` is only
+		 * memory retained by the pool, not live GPU memory in use.
+		 */
+		struct TransientPoolTelemetry
+		{
+			uint64_t availableTextureCount = 0u;
+			uint64_t pendingRetirementTextureCount = 0u;
+			uint64_t availableBufferCount = 0u;
+			uint64_t pendingRetirementBufferCount = 0u;
+			uint64_t quarantinedCount = 0u;
+			uint64_t cachedTextureBytes = 0u;
+			uint64_t cachedBufferBytes = 0u;
+			uint64_t createdTextureCount = 0u;
+			uint64_t createdBufferCount = 0u;
+			uint64_t reuseTextureCount = 0u;
+			uint64_t reuseBufferCount = 0u;
+			uint64_t retiredTextureCount = 0u;
+			uint64_t retiredBufferCount = 0u;
+			bool quarantined = false;
+			std::string quarantineDiagnostic;
+		};
+		TransientPoolTelemetry transientPool;
+
+		/**
+		 * RDG execution-selection health for this frame.
+		 *
+		 * A non-zero `rejectedSelectionCount` means RDG and the legacy plan
+		 * disagreed about which passes run, and the frame silently fell back to
+		 * the legacy plan. That fallback draws the right image but hides a real
+		 * divergence, so it must be visible rather than only logged.
+		 */
+		struct RdgSelectionTelemetry
+		{
+			bool authoritative = false;
+			// Cumulative across the renderer's lifetime, matching how the pool
+			// reports its counters.
+			uint64_t rejectedSelectionCount = 0u;
+			// Most recent rejection reason, empty when the last compile agreed.
+			std::string lastRejectionReason;
+			// Passes the last compile submitted, and what RDG kept.
+			uint64_t submittedPassCount = 0u;
+			uint64_t rdgSelectedPassCount = 0u;
+		};
+		RdgSelectionTelemetry rdgSelection;
 	};
 }

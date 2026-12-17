@@ -5,12 +5,12 @@
 #include <string_view>
 #include <unordered_map>
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
 class ScriptedEditorWindow;
 }
 
-namespace NLS::Editor::Scripting
+namespace NLS::Editor
 {
 // Owns the runtime-created editor windows for the session.  Windows are keyed
 // by their managed editor type name so a second Open() focuses the existing
@@ -35,11 +35,11 @@ public:
     // Test/diagnostic access to the panel for a registered editor type.
     // Named "ScriptWindow" so it can never collide with the Win32 FindWindow
     // macro that <windows.h> defines.
-    [[nodiscard]] Panels::ScriptedEditorWindow* FindScriptWindow(std::string_view editorTypeName) const;
+    [[nodiscard]] ScriptedEditorWindow* FindScriptWindow(std::string_view editorTypeName) const;
 
 private:
     EditorScriptWindowService() = default;
 
-    std::unordered_map<std::string, Panels::ScriptedEditorWindow*> m_windows;
+    std::unordered_map<std::string, ScriptedEditorWindow*> m_windows;
 };
-} // namespace NLS::Editor::Scripting
+} // namespace NLS::Editor

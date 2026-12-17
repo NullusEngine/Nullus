@@ -2,7 +2,7 @@
 
 This exercise connects building, scenes, assets, scripts, and Prefabs into one reviewable workflow. The result is a saved scene, a rotating object, and a reusable Prefab. No downloaded sample assets are required.
 
-**Status: uses existing capabilities.** The steps require the Windows editor with C# enabled. Source review, snippet compilation, runtime tests, and full desktop interaction have separate evidence in [Debugging and Testing](../quality/debugging.md#documentation-acceptance-scope).
+**Status: uses existing capabilities.** The steps require the Windows editor with C# enabled.
 
 ## Prepare the project and scene
 

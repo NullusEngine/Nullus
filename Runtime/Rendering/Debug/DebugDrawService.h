@@ -6,7 +6,7 @@
 
 #include "Rendering/Debug/DebugDrawTypes.h"
 
-namespace NLS::Render::Debug
+namespace NLS::Render
 {
     class NLS_RENDER_API DebugDrawService
     {
@@ -49,7 +49,7 @@ namespace NLS::Render::Debug
             const DebugDrawSubmitOptions& options = {});
 
         bool SubmitLine(
-            const Data::PipelineState& pipelineState,
+            const PipelineState& pipelineState,
             const Maths::Vector3& start,
             const Maths::Vector3& end,
             const Maths::Vector3& color,
@@ -57,7 +57,7 @@ namespace NLS::Render::Debug
             const DebugDrawSubmitOptions& options = {});
 
         bool SubmitBox(
-            const Data::PipelineState& pipelineState,
+            const PipelineState& pipelineState,
             const Maths::Vector3& position,
             const Maths::Quaternion& rotation,
             const Maths::Vector3& size,
@@ -66,7 +66,7 @@ namespace NLS::Render::Debug
             const DebugDrawSubmitOptions& options = {});
 
         bool SubmitSphere(
-            const Data::PipelineState& pipelineState,
+            const PipelineState& pipelineState,
             const Maths::Vector3& position,
             const Maths::Quaternion& rotation,
             float radius,
@@ -75,7 +75,7 @@ namespace NLS::Render::Debug
             const DebugDrawSubmitOptions& options = {});
 
         bool SubmitCapsule(
-            const Data::PipelineState& pipelineState,
+            const PipelineState& pipelineState,
             const Maths::Vector3& position,
             const Maths::Quaternion& rotation,
             float radius,

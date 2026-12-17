@@ -21,6 +21,7 @@ using Clock = std::chrono::steady_clock;
 }
 QueryPlan::QueryPlan(World& world, QueryDescription description)
     : m_world(world), m_lifetime(world.GetLifetime()), m_description(std::move(description)) { Validate(); }
+QueryPlan::~QueryPlan() = default;
 World& QueryPlan::GetWorld() const
 {
     if (m_lifetime.expired()) throw std::logic_error("ECS query World was destroyed");
@@ -66,7 +67,7 @@ void QueryPlan::Validate()
     for (const auto entity : m_description.entities)
         if (entity.world != m_world.GetId()) throw std::invalid_argument("Cross-World ECS entity query filter");
 }
-bool QueryPlan::Matches(const Detail::Archetype& archetype) const
+bool QueryPlan::Matches(const Archetype& archetype) const
 {
     for (const auto id : m_description.all) if (!archetype.Has(id)) return false;
     for (const auto id : m_description.none) if (archetype.Has(id)) return false;
@@ -85,7 +86,7 @@ void QueryPlan::Refresh()
         if (Matches(*archetype)) m_matches.push_back(archetype);
     }
 }
-bool QueryPlan::Matches(const Detail::Chunk& chunk) const
+bool QueryPlan::Matches(const Chunk& chunk) const
 {
     if (!chunk.count) return false;
     for (const auto& [id, token] : m_description.changed)
@@ -93,7 +94,7 @@ bool QueryPlan::Matches(const Detail::Chunk& chunk) const
     for (size_t row = 0; row < chunk.count; ++row) if (Matches(chunk, row)) return true;
     return false;
 }
-bool QueryPlan::Matches(const Detail::Chunk& chunk, size_t row) const
+bool QueryPlan::Matches(const Chunk& chunk, size_t row) const
 {
     if (row >= chunk.count) throw std::out_of_range("ECS chunk row out of range");
     if (!m_description.entities.empty() && std::find(m_description.entities.begin(), m_description.entities.end(), chunk.Entities()[row]) == m_description.entities.end()) return false;
@@ -113,7 +114,7 @@ bool QueryPlan::Allows(ComponentId type, bool write) const
     return std::any_of(m_description.access.begin(), m_description.access.end(),
         [&](const Access& access) { return access.type == type && (!write || access.write); });
 }
-void QueryPlan::PrepareWrites(Detail::Chunk& chunk)
+void QueryPlan::PrepareWrites(Chunk& chunk)
 {
     uint64_t version = 0;
     for (const auto& access : m_description.access)
@@ -153,10 +154,10 @@ void QueryPlan::ParallelForEachChunk(const std::function<void(ChunkView&)>& visi
     const auto started = m_world.m_config.enableStatistics ? Clock::now() : Clock::time_point{};
     auto lease = m_world.AcquireAccess(m_description.access);
     Refresh();
-    std::vector<Detail::Chunk*> chunks;
+    std::vector<Chunk*> chunks;
     for (auto* archetype : m_matches) for (auto& chunk : archetype->chunks) if (Matches(*chunk)) chunks.push_back(chunk.get());
     const size_t grain = m_world.GetConfig().chunksPerJob;
-    Detail::JobBatch jobs;
+    JobBatch jobs;
     jobs.AddParallelFor(chunks.size(), grain, [&, lease](size_t index)
     {
         World::AccessScope scope(lease);

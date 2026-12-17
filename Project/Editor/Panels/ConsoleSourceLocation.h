@@ -6,7 +6,7 @@
 #include <string>
 #include <utility>
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
 struct ConsoleSourceLocation
 {

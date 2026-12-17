@@ -148,6 +148,12 @@ Save and Apply are separate: saving does not mean the scene uses that version, a
 
 Parameter rows come from the target variant's reflected layout. ShaderGraph, ShaderLab, texture, and material dependencies are frozen in compilation snapshots. The cooked Player consumes published artifacts; temporary editor results do not replace target compilation and validation.
 
+## Material lifetime in queued scene draws
+
+Scene proxies retain a render copy of the material inputs. Editing a parameter, sampler, keyword or shader affects subsequent captures. Draws already queued retain the captured values even when the editor replaces the source material.
+
+For custom C++ scene submission, call `auto snapshot = material.CaptureRenderSnapshot();` while the source is alive. Retain the returned `std::shared_ptr<Material>` for as long as the draw uses `snapshot.get()`. Unchanged inputs can share a copy. Only the render thread may update its resolved resources. Keep externally owned shaders and textures alive for the duration of their use.
+
 ## ShaderLab reload
 
 Reloading a shader first validates the requested variants. On success it updates the associated materials and invalidates the affected pipeline generations. A validation failure keeps the previous state so the scene never ends up half updated.

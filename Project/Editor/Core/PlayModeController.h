@@ -8,7 +8,7 @@
 #include <mutex>
 #include <atomic>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 enum class PlaySessionState : uint8_t { Edit, Entering, Playing, Paused, Stepping, Exiting, Faulted };
 

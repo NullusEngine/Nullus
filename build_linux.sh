@@ -19,23 +19,23 @@ fi
 
 if [ "$#" -eq 1 ] ;then
     if command -v ninja &> /dev/null; then
-        CMAKE_ARG_BUILD_TOOL_TYPE_CONFIG="-G Ninja"
+        BUILD_GENERATOR="Ninja"
     else
-        CMAKE_ARG_BUILD_TOOL_TYPE_CONFIG="-G Unix Makefiles"
+        BUILD_GENERATOR="Unix Makefiles"
     fi
 elif [ "${2:-}" = "make" ];then
-    CMAKE_ARG_BUILD_TOOL_TYPE_CONFIG="-G Unix Makefiles"
+    BUILD_GENERATOR="Unix Makefiles"
 elif [ "${2:-}" = "ninja" ];then
-    CMAKE_ARG_BUILD_TOOL_TYPE_CONFIG="-G Ninja"
+    BUILD_GENERATOR="Ninja"
 else
     echo "The build-tool \"${2:-}\" is not supported!"
     exit 1
 fi
 
 if [ "${1:-}" = "debug" ];then
-    CMAKE_ARG_BUILD_TYPE_CONFIG="-DCMAKE_BUILD_TYPE=Debug"
+    BUILD_CONFIG="Debug"
 elif [ "${1:-}" = "release" ];then
-    CMAKE_ARG_BUILD_TYPE_CONFIG="-DCMAKE_BUILD_TYPE=Release"
+    BUILD_CONFIG="Release"
 else
     echo "The config \"${1:-}\" is not supported!"
     echo ""
@@ -57,7 +57,36 @@ if [ -z "${CXX}" ] && command -v g++ >/dev/null 2>&1; then
     export CXX=g++
 fi
 
-cmake -S . -B "${BUILD_DIR}" "${CMAKE_ARG_BUILD_TYPE_CONFIG}" "${CMAKE_ARG_BUILD_TOOL_TYPE_CONFIG}" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON ${NLS_CMAKE_OPTIONS:-}
+CMAKE_CACHE="${BUILD_DIR}/CMakeCache.txt"
+NLS_CMAKE_OPTIONS_STAMP="${BUILD_DIR}/.nls-cmake-options"
+NEED_CMAKE_CONFIGURE=0
+if [ ! -f "${CMAKE_CACHE}" ]; then
+    NEED_CMAKE_CONFIGURE=1
+elif ! grep -Fqx -- "CMAKE_GENERATOR:INTERNAL=${BUILD_GENERATOR}" "${CMAKE_CACHE}"; then
+    echo "The existing ${BUILD_DIR} cache uses another generator. Choose a separate build directory to switch generators." >&2
+    exit 1
+elif ! grep -Fqx -- "CMAKE_BUILD_TYPE:STRING=${BUILD_CONFIG}" "${CMAKE_CACHE}"; then
+    NEED_CMAKE_CONFIGURE=1
+elif ! grep -Fqx -- "CMAKE_EXPORT_COMPILE_COMMANDS:BOOL=ON" "${CMAKE_CACHE}"; then
+    NEED_CMAKE_CONFIGURE=1
+elif [ ! -f "${NLS_CMAKE_OPTIONS_STAMP}" ] || ! cmp -s "${NLS_CMAKE_OPTIONS_STAMP}" <(printf '%s' "${NLS_CMAKE_OPTIONS:-}"); then
+    NEED_CMAKE_CONFIGURE=1
+fi
+if [ "${NLS_FORCE_CMAKE_CONFIGURE:-}" = "1" ]; then
+    NEED_CMAKE_CONFIGURE=1
+fi
+
+if [ "${NEED_CMAKE_CONFIGURE}" = "1" ]; then
+    echo "[Build] Configuring CMake in ${BUILD_DIR}."
+    cmake -S . -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE="${BUILD_CONFIG}" -G "${BUILD_GENERATOR}" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON ${NLS_CMAKE_OPTIONS:-}
+    CMAKE_RESULT=$?
+    if [ "${CMAKE_RESULT}" -ne 0 ]; then
+        exit "${CMAKE_RESULT}"
+    fi
+    printf '%s' "${NLS_CMAKE_OPTIONS:-}" > "${NLS_CMAKE_OPTIONS_STAMP}"
+else
+    echo "[Build] Reusing CMake cache in ${BUILD_DIR}."
+fi
 BUILD_JOBS="${NLS_BUILD_JOBS:-$(nproc)}"
 if [ -n "${NLS_BUILD_TARGETS}" ]; then
     cmake --build "${BUILD_DIR}" --target ${NLS_BUILD_TARGETS} -j"${BUILD_JOBS}"

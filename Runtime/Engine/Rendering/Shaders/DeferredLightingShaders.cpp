@@ -1,9 +1,9 @@
 #include "Rendering/Shaders/DeferredLightingShaders.h"
 
-namespace NLS::Render::Engine::Shaders
+namespace NLS::Render
 {
-    const Resources::ShaderType& DeferredLightingPS::GetStaticShaderType()
+    const ShaderType& DeferredLightingPS::GetStaticShaderType()
     {
-        return *Resources::GetShaderTypeRegistry().FindByName("DeferredLightingPS");
+        return *GetShaderTypeRegistry().FindByName("DeferredLightingPS");
     }
 }

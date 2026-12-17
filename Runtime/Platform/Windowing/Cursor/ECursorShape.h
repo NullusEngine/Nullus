@@ -17,6 +17,10 @@ namespace NLS::Cursor
         FPS_VIEW,
         PAN_VIEW,
         ORBIT_VIEW,
-        SLIDE_ARROW
+        SLIDE_ARROW,
+        ZOOM,
+        COPY,
+        LINK,
+        NOT_ALLOWED
 	};
 }

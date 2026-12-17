@@ -2,7 +2,7 @@
 
 #include <algorithm>
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 bool InspectorTargetHandle::IsValid() const
 {
@@ -37,7 +37,7 @@ InspectorTargetHandle InspectorTargetHandle::FromObject(const Object& object, co
     InspectorTargetHandle result;
     result.kind = kind;
     result.instanceId = object.GetInstanceID();
-    auto& persistentManager = Engine::Serialize::PersistentManager::Instance();
+    auto& persistentManager = Engine::PersistentManager::Instance();
     if (!persistentManager.InstanceIDToObjectIdentifier(result.instanceId, result.objectIdentifier))
     {
         // Selection may observe a runtime-only object before it has been
@@ -192,4 +192,4 @@ bool IsNumericPropertyKind(const InspectorPropertyKind kind)
 {
     return IsIntegerPropertyKind(kind) || IsFloatingPointPropertyKind(kind);
 }
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

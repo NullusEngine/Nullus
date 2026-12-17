@@ -1,15 +1,15 @@
 #include "Properties/CurveValue.h"
 #include <UI/Controls/CurveControl.h>
 
-namespace NLS::Editor::Properties
+namespace NLS::Editor
 {
-UI::Controls::CurveData ToControlCurve(const CurveValue& value)
+UI::CurveData ToControlCurve(const CurveValue& value)
 {
-    UI::Controls::CurveData result;
+    UI::CurveData result;
     result.channels = value.channels;
     for (const auto& key : value.keys)
     {
-        UI::Controls::CurveKey k;
+        UI::CurveKey k;
         k.time = key.time;
         k.value = {key.value.x, key.value.y, key.value.z, key.value.w};
         k.inTangent = {key.inTangent.x, key.inTangent.y, key.inTangent.z, key.inTangent.w};
@@ -20,7 +20,7 @@ UI::Controls::CurveData ToControlCurve(const CurveValue& value)
     return result;
 }
 
-CurveValue FromControlCurve(const UI::Controls::CurveData& data)
+CurveValue FromControlCurve(const UI::CurveData& data)
 {
     CurveValue value;
     value.channels = static_cast<uint32_t>(data.channels);

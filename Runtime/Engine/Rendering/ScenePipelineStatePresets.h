@@ -6,67 +6,67 @@
 #include "Rendering/Resources/Material.h"
 #include "Rendering/Settings/EComparaisonAlgorithm.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
     template<typename T>
     concept PipelineStateProvider = requires(const T& value)
     {
-        { value.CreatePipelineState() } -> std::same_as<NLS::Render::Data::PipelineState>;
+        { value.CreatePipelineState() } -> std::same_as<NLS::Render::PipelineState>;
     };
 
-    inline NLS::Render::Data::PipelineState CreateSceneDefaultPipelineState(
-        NLS::Render::Data::PipelineState baseState)
+    inline NLS::Render::PipelineState CreateSceneDefaultPipelineState(
+        NLS::Render::PipelineState baseState)
     {
         return baseState;
     }
 
     template<PipelineStateProvider T>
-    inline NLS::Render::Data::PipelineState CreateSceneDefaultPipelineState(
+    inline NLS::Render::PipelineState CreateSceneDefaultPipelineState(
         const T& renderer)
     {
         return CreateSceneDefaultPipelineState(renderer.CreatePipelineState());
     }
 
-    inline NLS::Render::Data::PipelineState CreateSceneGBufferPipelineState(
-        NLS::Render::Data::PipelineState baseState,
-        const NLS::Render::Resources::Material& sourceMaterial)
+    inline NLS::Render::PipelineState CreateSceneGBufferPipelineState(
+        NLS::Render::PipelineState baseState,
+        const NLS::Render::Material& sourceMaterial)
     {
         baseState.depthTest = sourceMaterial.HasDepthTest();
         baseState.depthWriting = sourceMaterial.HasDepthWriting();
         baseState.colorWriting.mask = 0xFF;
         baseState.culling = sourceMaterial.HasBackfaceCulling() || sourceMaterial.HasFrontfaceCulling();
         baseState.cullFace = sourceMaterial.HasBackfaceCulling() && sourceMaterial.HasFrontfaceCulling()
-            ? NLS::Render::Settings::ECullFace::FRONT_AND_BACK
+            ? NLS::Render::ECullFace::FRONT_AND_BACK
             : sourceMaterial.HasFrontfaceCulling()
-                ? NLS::Render::Settings::ECullFace::FRONT
-                : NLS::Render::Settings::ECullFace::BACK;
+                ? NLS::Render::ECullFace::FRONT
+                : NLS::Render::ECullFace::BACK;
         return baseState;
     }
 
     template<PipelineStateProvider T>
-    inline NLS::Render::Data::PipelineState CreateSceneGBufferPipelineState(
+    inline NLS::Render::PipelineState CreateSceneGBufferPipelineState(
         const T& renderer,
-        const NLS::Render::Resources::Material& sourceMaterial)
+        const NLS::Render::Material& sourceMaterial)
     {
         return CreateSceneGBufferPipelineState(CreateSceneDefaultPipelineState(renderer), sourceMaterial);
     }
 
-    inline NLS::Render::Data::PipelineState CreateSceneSkyboxPipelineState(
-        NLS::Render::Data::PipelineState baseState)
+    inline NLS::Render::PipelineState CreateSceneSkyboxPipelineState(
+        NLS::Render::PipelineState baseState)
     {
-        baseState.depthFunc = NLS::Render::Settings::EComparaisonAlgorithm::LESS_EQUAL;
+        baseState.depthFunc = NLS::Render::EComparaisonAlgorithm::LESS_EQUAL;
         return baseState;
     }
 
     template<PipelineStateProvider T>
-    inline NLS::Render::Data::PipelineState CreateSceneSkyboxPipelineState(
+    inline NLS::Render::PipelineState CreateSceneSkyboxPipelineState(
         const T& renderer)
     {
         return CreateSceneSkyboxPipelineState(CreateSceneDefaultPipelineState(renderer));
     }
 
-    inline NLS::Render::Data::PipelineState CreateSceneFullscreenCompositePipelineState(
-        NLS::Render::Data::PipelineState baseState)
+    inline NLS::Render::PipelineState CreateSceneFullscreenCompositePipelineState(
+        NLS::Render::PipelineState baseState)
     {
         baseState.depthTest = false;
         baseState.depthWriting = false;
@@ -76,7 +76,7 @@ namespace NLS::Engine::Rendering
     }
 
     template<PipelineStateProvider T>
-    inline NLS::Render::Data::PipelineState CreateSceneFullscreenCompositePipelineState(
+    inline NLS::Render::PipelineState CreateSceneFullscreenCompositePipelineState(
         const T& renderer)
     {
         return CreateSceneFullscreenCompositePipelineState(CreateSceneDefaultPipelineState(renderer));

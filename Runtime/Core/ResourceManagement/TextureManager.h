@@ -12,16 +12,16 @@
 #include <unordered_set>
 #include <vector>
 
-namespace NLS::Core::ResourceManagement
+namespace NLS::Core
 {
 	/**
 	* ResourceManager of textures
 	*/
-	class NLS_RESOURCE_MANAGEMENT_API TextureManager : public AResourceManager<Render::Resources::Texture2D>
+	class NLS_RESOURCE_MANAGEMENT_API TextureManager : public AResourceManager<Render::Texture2D>
 	{
 	public:
-        using Texture2D = Render::Resources::Texture2D;
-        using TextureCube = Render::Resources::TextureCube;
+        using Texture2D = Render::Texture2D;
+        using TextureCube = Render::TextureCube;
 
 			~TextureManager();
 
@@ -47,14 +47,23 @@ namespace NLS::Core::ResourceManagement
 		virtual void ReloadResource(Texture2D* p_resource, const std::string& p_path) override;
 
 		Texture2D* RegisterResource(const std::string& p_path, Texture2D* p_instance);
+			Texture2D* RegisterArtifactIfAbsent(const std::string& p_path, Texture2D*& p_instance);
+			std::shared_ptr<Texture2D> RegisterSharedArtifactIfAbsent(
+				const std::string& p_path, std::shared_ptr<Texture2D> p_instance);
 		void UnloadResource(const std::string& p_path);
 		bool MoveResource(const std::string& p_previousPath, const std::string& p_newPath);
 		void UnloadResources();
 		void UnregisterResource(const std::string& p_path);
 
 		Texture2D* GetArtifactResource(const std::string& p_path, bool p_tryToLoadIfNotFound = true);
+			ResourcePin<Texture2D> PinArtifactResource(const std::string& p_path);
 		void PrewarmArtifactsBatched(const std::vector<std::string>& paths);
 		Texture2D* RequestAsyncArtifact(const std::string& p_path, bool p_cancelableInterest = false);
+			// Queue an already validated and decoded Artifact for the existing GPU upload pump.
+			// On failure the caller retains the prepared data and can retry.
+			bool SubmitPreparedArtifact(const std::string& p_path,
+				const Render::TextureArtifactData& p_artifact, bool p_cancelableInterest = true,
+				bool* p_queuedInterest = nullptr);
 		Texture2D* RequestAsyncArtifactForPreview(const std::string& p_path, bool p_cancelableInterest = false);
 		std::optional<Texture2D*> TryGetArtifactResource(const std::string& p_path);
 		struct AsyncPreviewRequestResult
@@ -149,9 +158,15 @@ namespace NLS::Core::ResourceManagement
 					static size_t GetTotalAsyncArtifactRequestCountForTesting();
 					static size_t GetFailedAsyncArtifactRequestCountForTesting();
 					static void SetBeforeAsyncArtifactCompletionForTesting(std::function<void()> p_callback);
+						static void SetAfterTextureUploadRequestedForTesting(std::function<void()> p_callback);
 				void ClearArtifactLookupIndexForTesting() const;
 			size_t GetArtifactLookupIndexRebuildCountForTesting() const;
 #endif
+
+	protected:
+		void OnResourceRegistered(const std::string& p_path, Texture2D* p_resource) override;
+		void OnResourceUnregistered(const std::string& p_path, Texture2D* p_resource) override;
+		void OnResourceMoved(const std::string& p_previousPath, const std::string& p_newPath, Texture2D* p_resource) override;
 
 	private:
 		Texture2D* RequestAsyncArtifactInternal(
@@ -162,11 +177,11 @@ namespace NLS::Core::ResourceManagement
 			const std::string& p_path,
 			bool p_cancelableInterest,
 			bool p_previewPriority);
-		Texture2D* FindCachedArtifactResourceByResolvedPath(const std::string& p_realPath) const;
+			Texture2D* FindCachedArtifactResourceByResolvedPath(const std::string& p_realPath) const;
 		std::optional<Texture2D*> TryFindCachedArtifactResourceByResolvedPath(
 			const std::string& p_realPath) const;
 		void InvalidateArtifactLookupIndex() const;
-		void EnsureArtifactLookupIndex() const;
+			void EnsureArtifactLookupIndex() const;
 		void IndexTextureArtifactPath(const std::string& p_path, Texture2D* p_texture) const;
 
 		mutable std::mutex m_artifactLookupIndexMutex;

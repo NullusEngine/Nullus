@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cstdint>
-#include <string>
+#include "Containers/Vector.h"
 
 #include "Components/Component.h"
 #include "EngineDef.h"
@@ -15,7 +15,7 @@
 #include "Components/PhysicsColliderComponent.generated.h"
 #include <memory>
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
 /**
  * A shape attached to the nearest 3D rigidbody, or an owned static query body.
@@ -50,7 +50,7 @@ public:
     // the current frame's geometry.
     void Synchronize();
     void Release();
-    void ReleaseToScene(SceneSystem::Scene& scene);
+    void ReleaseToScene(Scene& scene);
 
     // Inspector-facing typed accessors; the script manifest only carries the
     // portable value pair below, matching UICanvasComponent's enum binding.
@@ -90,22 +90,22 @@ public:
     FUNCTION(Scriptable) void SetFriction(float value);
     FUNCTION(Scriptable) float GetRestitution() const { return restitution; }
     FUNCTION(Scriptable) void SetRestitution(float value);
-    FUNCTION() Serialize::PPtr<Assets::PhysicsMaterial> GetPhysicsMaterial() const { return physicsMaterial; }
-    FUNCTION() void SetPhysicsMaterial(Serialize::PPtr<Assets::PhysicsMaterial> value);
-    FUNCTION() Serialize::PPtr<Assets::CollisionMeshAsset> GetCollisionMesh() const { return collisionMesh; }
-    FUNCTION() void SetCollisionMesh(Serialize::PPtr<Assets::CollisionMeshAsset> value);
-    FUNCTION() Serialize::PPtr<Assets::PhysicsShapeAsset> GetShapeResource() const { return shapeResource; }
-    FUNCTION() void SetShapeResource(Serialize::PPtr<Assets::PhysicsShapeAsset> value);
+    FUNCTION() ObjectRef<PhysicsMaterial> GetPhysicsMaterial() const { return physicsMaterial; }
+    FUNCTION() void SetPhysicsMaterial(ObjectRef<PhysicsMaterial> value);
+    FUNCTION() ObjectRef<CollisionMeshAsset> GetCollisionMesh() const { return collisionMesh; }
+    FUNCTION() void SetCollisionMesh(ObjectRef<CollisionMeshAsset> value);
+    FUNCTION() ObjectRef<PhysicsShapeAsset> GetShapeResource() const { return shapeResource; }
+    FUNCTION() void SetShapeResource(ObjectRef<PhysicsShapeAsset> value);
     [[nodiscard]] bool IsQueryReady() const;
     [[nodiscard]] Physics::BodyHandle GetBodyHandle() const { return m_body; }
     [[nodiscard]] Physics::ShapeHandle GetShapeHandle() const { return m_shape; }
-    [[nodiscard]] const std::vector<Physics::ShapeHandle>& GetShapeHandles() const { return m_shapes; }
+    [[nodiscard]] const NLS::Vector<Physics::ShapeHandle, NLS::Base::AllocationCategory::Physics>& GetShapeHandles() const { return m_shapes; }
     const std::string& LastError() const { return m_error; }
     void ReadSimulationPose();
     bool HasSimulatedBody() const { return m_simulatedBody; }
 
 private:
-    void ReleaseWithContext(SceneSystem::Scene* scene);
+    void ReleaseWithContext(Scene* scene);
     void MarkDirty();
     [[nodiscard]] Physics::CollisionGeometry3D InlineGeometry(Maths::Vector3 scale) const;
 
@@ -125,22 +125,22 @@ private:
     PROPERTY(Getter(GetCollisionMask), Setter(SetCollisionMask)) uint32_t collisionMask = ~0u;
     PROPERTY(Getter(GetFriction), Setter(SetFriction)) float friction = 0.5f;
     PROPERTY(Getter(GetRestitution), Setter(SetRestitution)) float restitution = 0.5f;
-    PROPERTY(Getter(GetPhysicsMaterial), Setter(SetPhysicsMaterial)) Serialize::PPtr<Assets::PhysicsMaterial> physicsMaterial;
-    PROPERTY(Getter(GetCollisionMesh), Setter(SetCollisionMesh)) Serialize::PPtr<Assets::CollisionMeshAsset> collisionMesh;
-    PROPERTY(Getter(GetShapeResource), Setter(SetShapeResource)) Serialize::PPtr<Assets::PhysicsShapeAsset> shapeResource;
+    PROPERTY(Getter(GetPhysicsMaterial), Setter(SetPhysicsMaterial)) ObjectRef<PhysicsMaterial> physicsMaterial;
+    PROPERTY(Getter(GetCollisionMesh), Setter(SetCollisionMesh)) ObjectRef<CollisionMeshAsset> collisionMesh;
+    PROPERTY(Getter(GetShapeResource), Setter(SetShapeResource)) ObjectRef<PhysicsShapeAsset> shapeResource;
 
-    std::shared_ptr<Assets::PhysicsMaterial> m_materialOwner;
-    std::shared_ptr<Assets::CollisionMeshAsset> m_meshOwner;
-    std::shared_ptr<const Assets::PhysicsMaterialData> m_materialData;
+    std::shared_ptr<PhysicsMaterial> m_materialOwner;
+    std::shared_ptr<CollisionMeshAsset> m_meshOwner;
+    std::shared_ptr<const PhysicsMaterialData> m_materialData;
     std::shared_ptr<const Physics::CookedCollisionMesh> m_meshData;
-    std::shared_ptr<Assets::PhysicsShapeAsset> m_shapeOwner;
-    std::shared_ptr<const Assets::PhysicsShapeData> m_shapeData;
-    std::vector<std::shared_ptr<Object>> m_partResidents;
-    std::vector<std::shared_ptr<const void>> m_partSnapshots;
+    std::shared_ptr<PhysicsShapeAsset> m_shapeOwner;
+    std::shared_ptr<const PhysicsShapeData> m_shapeData;
+    NLS::Vector<std::shared_ptr<Object>, NLS::Base::AllocationCategory::Physics> m_partResidents;
+    NLS::Vector<std::shared_ptr<const void>, NLS::Base::AllocationCategory::Physics> m_partSnapshots;
 
     Physics::BodyHandle m_body;
     Physics::ShapeHandle m_shape;
-    std::vector<Physics::ShapeHandle> m_shapes;
+    NLS::Vector<Physics::ShapeHandle, NLS::Base::AllocationCategory::Physics> m_shapes;
     std::weak_ptr<Physics::PhysicsWorld> m_world;
     Maths::Vector3 m_syncedPosition;
     Maths::Quaternion m_syncedRotation = Maths::Quaternion::Identity;

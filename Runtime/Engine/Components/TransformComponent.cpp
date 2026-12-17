@@ -1,6 +1,6 @@
 #include "Components/TransformComponent.h"
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
 TransformComponent::TransformComponent()
 {
@@ -204,4 +204,4 @@ Maths::Vector3 TransformComponent::GetLocalRight() const
 {
 	return m_transform.GetLocalRight();
 }
-} // namespace NLS::Engine::Components
+} // namespace NLS::Engine

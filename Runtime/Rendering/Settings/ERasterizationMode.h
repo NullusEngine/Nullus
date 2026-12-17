@@ -2,7 +2,7 @@
 
 #include <cstdint>
 #include "RenderDef.h"
-namespace NLS::Render::Settings
+namespace NLS::Render
 {
 	/**
 	* Rasterization mode enum wrapper

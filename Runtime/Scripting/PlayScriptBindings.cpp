@@ -13,7 +13,7 @@
 
 namespace NLS::Scripting
 {
-bool ResolvePlayComponent(Engine::GameObject& owner,uint64_t type,bool create,Engine::Components::Component*& result)
+bool ResolvePlayComponent(Engine::GameObject& owner,uint64_t type,bool create,Engine::Component*& result)
 {
     result=nullptr;
     if(create&&!ScriptEngineApi::IsAcceptingPlayRequests())return true;
@@ -22,11 +22,11 @@ bool ResolvePlayComponent(Engine::GameObject& owner,uint64_t type,bool create,En
         if(type!=MakeStableScriptId(shortName)&&type!=MakeStableScriptId(managedName)&&type!=MakeStableScriptId(nativeName))return false;
         result=owner.GetComponent<T>();if(!result&&create)result=owner.AddComponent<T>();return true;
     };
-    return resolve.operator()<Engine::Components::RigidbodyComponent>("Rigidbody","Nullus.Rigidbody","NLS::Engine::Components::RigidbodyComponent") ||
-        resolve.operator()<Engine::Components::PhysicsColliderComponent>("Collider","Nullus.Collider","NLS::Engine::Components::PhysicsColliderComponent") ||
-        resolve.operator()<Engine::Components::AudioSourceComponent>("AudioSource","Nullus.AudioSource","NLS::Engine::Components::AudioSourceComponent") ||
-        resolve.operator()<Engine::Components::PlayerInputComponent>("PlayerInput","Nullus.PlayerInput","NLS::Engine::Components::PlayerInputComponent") ||
-        resolve.operator()<Engine::Components::PlayerInputComponent>("PlayerInputComponent","Nullus.PlayerInputComponent","NLS::Engine::Components::PlayerInputComponent");
+    return resolve.operator()<Engine::RigidbodyComponent>("Rigidbody","Nullus.Rigidbody","NLS::Engine::RigidbodyComponent") ||
+        resolve.operator()<Engine::PhysicsColliderComponent>("Collider","Nullus.Collider","NLS::Engine::PhysicsColliderComponent") ||
+        resolve.operator()<Engine::AudioSourceComponent>("AudioSource","Nullus.AudioSource","NLS::Engine::AudioSourceComponent") ||
+        resolve.operator()<Engine::PlayerInputComponent>("PlayerInput","Nullus.PlayerInput","NLS::Engine::PlayerInputComponent") ||
+        resolve.operator()<Engine::PlayerInputComponent>("PlayerInputComponent","Nullus.PlayerInputComponent","NLS::Engine::PlayerInputComponent");
 }
 ScriptAbiResult InvokePlayMember(uint64_t owner,uint64_t member,const ScriptAbiValue* arguments,uint32_t count,ScriptAbiValue* result)
 {
@@ -50,7 +50,7 @@ ScriptAbiResult InvokePlayMember(uint64_t owner,uint64_t member,const ScriptAbiV
         if(matches("Screen.height"))return scalar(ScriptEngineApi::GetScreenHeight());
         auto* native=Object::IDToPointerNoThreadCheck(static_cast<InstanceID>(owner&0xffffffffu));
         if(!native)return fail(ScriptStatusCode::InvalidHandle,"The Play component is no longer alive.");
-        if(auto* body=dynamic_cast<Engine::Components::RigidbodyComponent*>(native))
+        if(auto* body=dynamic_cast<Engine::RigidbodyComponent*>(native))
         {
             if(matches("Rigidbody.mass.get"))return scalar(body->GetMass());
             if(matches("Rigidbody.mass.set")){body->SetMass(number());return {};}
@@ -62,7 +62,7 @@ ScriptAbiResult InvokePlayMember(uint64_t owner,uint64_t member,const ScriptAbiV
             if(matches("Rigidbody.velocity.set")){body->SetVelocity(vec3());return {};}
             if(matches("Rigidbody.AddForce")){body->AddForce(vec3());return {};}
         }
-        if(auto* collider=dynamic_cast<Engine::Components::PhysicsColliderComponent*>(native))
+        if(auto* collider=dynamic_cast<Engine::PhysicsColliderComponent*>(native))
         {
             if(matches("Collider.isTrigger.get"))return scalar(collider->IsTrigger());
             if(matches("Collider.isTrigger.set")){collider->SetTrigger(number()!=0);return {};}
@@ -73,7 +73,7 @@ ScriptAbiResult InvokePlayMember(uint64_t owner,uint64_t member,const ScriptAbiV
             if(matches("Collider.shape.get"))return scalar(collider->GetShapeValue());
             if(matches("Collider.shape.set")){collider->SetShapeValue(uint32_t(std::clamp(number(),0.0f,2.0f)));return {};}
         }
-        if(auto* audio=dynamic_cast<Engine::Components::AudioSourceComponent*>(native))
+        if(auto* audio=dynamic_cast<Engine::AudioSourceComponent*>(native))
         {
             if(matches("AudioSource.Play")){audio->Play();return {};}
             if(matches("AudioSource.Pause")){audio->Pause();return {};}
@@ -89,12 +89,12 @@ ScriptAbiResult InvokePlayMember(uint64_t owner,uint64_t member,const ScriptAbiV
             if(matches("AudioSource.clip.set"))
             {
                 if(!count)throw std::invalid_argument("AudioSource.clip requires a reference.");
-                auto* clip=dynamic_cast<Engine::Assets::AudioClip*>(Object::IDToPointerNoThreadCheck(static_cast<InstanceID>(arguments[0].objectValue&0xffffffffu)));
+                auto* clip=dynamic_cast<Engine::AudioClip*>(Object::IDToPointerNoThreadCheck(static_cast<InstanceID>(arguments[0].objectValue&0xffffffffu)));
                 if(arguments[0].objectValue&&!clip)return fail(ScriptStatusCode::InvalidHandle,"AudioClip is no longer alive.");
-                audio->SetClip(Engine::Serialize::PPtr<Engine::Assets::AudioClip>(clip));return {};
+                audio->SetClip(Engine::ObjectRef<Engine::AudioClip>(clip));return {};
             }
         }
-        if(auto* camera=dynamic_cast<Engine::Components::CameraComponent*>(native))
+        if(auto* camera=dynamic_cast<Engine::CameraComponent*>(native))
         {
             if(matches("Camera.targetDisplay.get"))return scalar(camera->GetTargetDisplay());
             if(matches("Camera.targetDisplay.set")){camera->SetTargetDisplay(int(number()));return {};}
@@ -103,7 +103,7 @@ ScriptAbiResult InvokePlayMember(uint64_t owner,uint64_t member,const ScriptAbiV
             if(matches("Camera.rect.get"))return vectorResult(camera->GetViewportRect(),4);
             if(matches("Camera.rect.set")){camera->SetViewportRect({number(0),number(1),number(2),number(3)});return {};}
             if(matches("Camera.clearFlags.get"))return scalar(static_cast<int>(camera->GetClearMode()));
-            if(matches("Camera.clearFlags.set")){camera->SetClearMode(static_cast<Engine::Components::CameraComponent::ECameraClearMode>(std::clamp(int(number()),0,3)));return {};}
+            if(matches("Camera.clearFlags.set")){camera->SetClearMode(static_cast<Engine::CameraComponent::ECameraClearMode>(std::clamp(int(number()),0,3)));return {};}
         }
         return fail(ScriptStatusCode::Unsupported,"The requested Play member is not registered for this component.");
     }

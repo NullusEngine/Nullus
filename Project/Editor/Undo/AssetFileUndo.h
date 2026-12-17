@@ -9,7 +9,7 @@
 
 #include "Undo/EditorUndoService.h"
 
-namespace NLS::Editor::Undo::AssetFile
+namespace NLS::Editor
 {
 // A project mutation owns the complete source tree and every serialized
 // reference file it changes. An empty destination denotes a delete; otherwise
@@ -35,11 +35,11 @@ namespace NLS::Editor::Undo::AssetFile
     std::string contents,
     std::string assetIdentifier = {},
     std::string label = "Create Asset",
-    NLS::Core::Assets::AssetId assetId = {});
+    NLS::Core::AssetId assetId = {});
 
 [[nodiscard]] UndoCommandPtr MakeCreateMaterialCommand(
     const std::filesystem::path& projectRoot,const std::filesystem::path& destinationPath,
-    NLS::Render::Assets::MaterialAsset asset,std::string label = "Create Material");
+    const NLS::Render::MaterialAsset& asset,std::string label = "Create Material");
 
 // Creates one directory. Undo succeeds only while it is still empty, avoiding
 // an unsafe recursive delete of content created outside the Undo timeline.
@@ -74,4 +74,4 @@ namespace NLS::Editor::Undo::AssetFile
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& sourcePath,
     std::string assetIdentifier = {});
-} // namespace NLS::Editor::Undo::AssetFile
+} // namespace NLS::Editor

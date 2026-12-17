@@ -1,24 +1,24 @@
 #include "UIRuntimeService.h"
 
 #include "Components/UICanvasComponent.h"
-#include "Rendering/UI/UIDrawSnapshot.h"
+#include "UI/Rendering/UIDrawSnapshot.h"
 
 #include <algorithm>
 
-namespace NLS::Engine::UI
+namespace NLS::Engine
 {
-    void UIRuntimeService::RegisterCanvas(Components::UICanvasComponent& canvas)
+    void UIRuntimeService::RegisterCanvas(UICanvasComponent& canvas)
     {
         if (std::find(m_canvases.begin(), m_canvases.end(), &canvas) == m_canvases.end())
             m_canvases.push_back(&canvas);
     }
 
-    void UIRuntimeService::UnregisterCanvas(Components::UICanvasComponent& canvas)
+    void UIRuntimeService::UnregisterCanvas(UICanvasComponent& canvas)
     {
         m_canvases.erase(std::remove(m_canvases.begin(), m_canvases.end(), &canvas), m_canvases.end());
     }
 
-    void UIRuntimeService::SyncCanvases(const std::vector<Components::UICanvasComponent*>& canvases)
+    void UIRuntimeService::SyncCanvases(const std::vector<UICanvasComponent*>& canvases)
     {
         m_canvases.clear();
         for (auto* canvas : canvases)
@@ -40,7 +40,7 @@ namespace NLS::Engine::UI
 
     void UIRuntimeService::Tick(
         const float deltaSeconds,
-        const UIVector2 viewportSize,
+        const Vector2 viewportSize,
         const float dpiScale,
         const uint64_t frameId)
     {
@@ -81,7 +81,7 @@ namespace NLS::Engine::UI
         m_inputDisplay=display;
     }
 
-    void UIRuntimeService::ConfigureOutput(uint32_t display,UIVector2 size,float dpi)
+    void UIRuntimeService::ConfigureOutput(uint32_t display,Vector2 size,float dpi)
     {
         m_outputs[std::min(display,7u)]={size,dpi>0?dpi:1,true};
     }
@@ -102,12 +102,19 @@ namespace NLS::Engine::UI
             (canvas->GetInputRouter().HasPointerCapture() || canvas->GetInputRouter().GetHoveredElement())) return true;
         return false;
     }
-    std::optional<UIRect> UIRuntimeService::GetTextInputRect() const
+    std::optional<Rect> UIRuntimeService::GetTextInputRect() const
     {
         for (auto* canvas : m_canvases) if (canvas && canvas->IsRenderable() && canvas->GetTargetDisplay() == m_inputDisplay)
             if (auto* focused = canvas->GetInputRouter().GetFocusedElement(); focused && focused->GetElementType() == UIElementType::TextField)
                 return focused->GetLayoutRect();
         return {};
+    }
+    uint64_t UIRuntimeService::GetTextInputOwnerToken() const
+    {
+        for (auto* canvas : m_canvases) if (canvas && canvas->IsRenderable() && canvas->GetTargetDisplay() == m_inputDisplay)
+            if (auto* focused = canvas->GetInputRouter().GetFocusedElement(); focused && focused->GetElementType() == UIElementType::TextField)
+                return reinterpret_cast<uintptr_t>(focused);
+        return 0;
     }
 
     uint32_t UIRuntimeService::DispatchInputQueue(InputEventQueue& queue)
@@ -124,13 +131,13 @@ namespace NLS::Engine::UI
         return consumedCount;
     }
 
-    std::shared_ptr<const NLS::Render::UI::UIDrawSnapshot> UIRuntimeService::BuildScreenSnapshot(
+    std::shared_ptr<const NLS::UI::UIDrawSnapshot> UIRuntimeService::BuildScreenSnapshot(
         const uint32_t viewportWidth,
         const uint32_t viewportHeight,
         const float dpiScale,
         const uint64_t frameId,const uint32_t display) const
     {
-        auto result = std::make_shared<NLS::Render::UI::UIDrawSnapshot>();
+        auto result = std::make_shared<NLS::UI::UIDrawSnapshot>();
         result->frameId = frameId;
         result->viewportWidth = viewportWidth;
         result->viewportHeight = viewportHeight;
@@ -139,7 +146,7 @@ namespace NLS::Engine::UI
         {
             if (!canvas || !canvas->IsRenderable() || !canvas->GetInstance() || canvas->GetTargetDisplay()!=display)
                 continue;
-            if (canvas->GetRenderMode() == Components::UICanvasComponent::RenderMode::World)
+            if (canvas->GetRenderMode() == UICanvasComponent::RenderMode::World)
                 continue;
             const auto snapshot = canvas->BuildDrawSnapshot(frameId, viewportWidth, viewportHeight, dpiScale);
             if (!snapshot)
@@ -154,6 +161,7 @@ namespace NLS::Engine::UI
             // vertex base twice and shifted every quad.
             result->indices.insert(result->indices.end(), snapshot->indices.begin(), snapshot->indices.end());
             result->clips.insert(result->clips.end(), snapshot->clips.begin(), snapshot->clips.end());
+            const auto maskBases = NLS::UI::AppendMaskData(*result, *snapshot);
             result->diagnostics.nodeCount += snapshot->diagnostics.nodeCount;
             result->diagnostics.visibleNodeCount += snapshot->diagnostics.visibleNodeCount;
             result->textRuns.reserve(result->textRuns.size() + snapshot->textRuns.size());
@@ -162,7 +170,9 @@ namespace NLS::Engine::UI
                 if (textRun.clipIndex < snapshot->clips.size())
                     textRun.clipIndex += clipOffset;
                 else
-                    textRun.clipIndex = NLS::Render::UI::UIClipIndexNone;
+                    textRun.clipIndex = NLS::UI::UIClipIndexNone;
+                textRun.maskStackIndex =
+                    NLS::UI::RemapMaskStackIndex(textRun.maskStackIndex, maskBases.stackBase);
                 textRun.sortKey +=
                     (static_cast<uint64_t>(static_cast<uint32_t>(canvas->GetSortLayer())) << 48u) |
                     (static_cast<uint64_t>(static_cast<uint32_t>(canvas->GetSortOrder())) << 32u);
@@ -175,7 +185,9 @@ namespace NLS::Engine::UI
                 if (batch.clipIndex < snapshot->clips.size())
                     batch.clipIndex += clipOffset;
                 else
-                    batch.clipIndex = NLS::Render::UI::UIClipIndexNone;
+                    batch.clipIndex = NLS::UI::UIClipIndexNone;
+                batch.maskStackIndex =
+                    NLS::UI::RemapMaskStackIndex(batch.maskStackIndex, maskBases.stackBase);
                 batch.sortKey +=
                     (static_cast<uint64_t>(static_cast<uint32_t>(canvas->GetSortLayer())) << 48u) |
                     (static_cast<uint64_t>(static_cast<uint32_t>(canvas->GetSortOrder())) << 32u);
@@ -184,7 +196,9 @@ namespace NLS::Engine::UI
         }
         result->diagnostics.batchCount = static_cast<uint32_t>(result->batches.size());
         result->diagnostics.clipCount = static_cast<uint32_t>(result->clips.size());
-        result->diagnostics.uploadedVertexBytes = result->vertices.size() * sizeof(NLS::Render::UI::UIDrawVertex);
+        result->diagnostics.maskLayerCount = static_cast<uint32_t>(result->maskLayers.size());
+        result->diagnostics.maskStackCount = static_cast<uint32_t>(result->maskStacks.size());
+        result->diagnostics.uploadedVertexBytes = result->vertices.size() * sizeof(NLS::UI::UIDrawVertex);
         result->diagnostics.uploadedIndexBytes = result->indices.size() * sizeof(uint32_t);
         result->diagnostics.textRunCount = static_cast<uint32_t>(result->textRuns.size());
         return result;
@@ -200,7 +214,7 @@ namespace NLS::Engine::UI
         for (const auto* canvas : m_canvases)
         {
             if (!canvas || !canvas->IsRenderable() || !canvas->GetInstance() ||
-                canvas->GetRenderMode() != Components::UICanvasComponent::RenderMode::World)
+                canvas->GetRenderMode() != UICanvasComponent::RenderMode::World)
                 continue;
 
             UIWorldDrawSnapshot world;
@@ -210,7 +224,7 @@ namespace NLS::Engine::UI
                 continue;
             world.sortOrder = canvas->GetSortOrder();
             world.path = canvas->GetResolvedWorldRenderPath() ==
-                Components::UICanvasComponent::WorldRenderPath::RenderTarget
+                UICanvasComponent::WorldRenderPath::RenderTarget
                 ? UIWorldSnapshotPath::RenderTarget
                 : UIWorldSnapshotPath::Direct;
             world.depthTest = canvas->GetDepthTest();

@@ -1,9 +1,10 @@
 #include "Rendering/Assets/MeshArtifact.h"
+#include "Assets/ArtifactReader.h"
 #include "Rendering/Assets/ArtifactFileReader.h"
 #include "Rendering/Geometry/BoundingSphereUtils.h"
 #include "Assets/ArtifactManifest.h"
 #include "Assets/ArtifactLoadTelemetry.h"
-#include "Assets/NativeArtifactContainer.h"
+#include "Assets/SerializedFile.h"
 
 #include <cstring>
 #include <algorithm>
@@ -15,7 +16,7 @@
 #include <limits>
 #include <string>
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
 namespace
 {
@@ -42,7 +43,7 @@ struct PackedMeshVertex
 };
 
 static_assert(sizeof(PackedMeshVertex) == 32u);
-static_assert(sizeof(Geometry::Vertex) == 56u);
+static_assert(sizeof(Vertex) == 56u);
 
 struct MeshArtifactHeader
 {
@@ -60,7 +61,7 @@ constexpr uint32_t MeshVertexStride(const uint32_t version)
 {
     return version >= kMeshArtifactVersionPacked
         ? sizeof(PackedMeshVertex)
-        : sizeof(Geometry::Vertex);
+        : sizeof(Vertex);
 }
 
 constexpr uint32_t MeshIndexStride(const uint32_t version, const uint32_t vertexCount)
@@ -82,26 +83,6 @@ float DequantizeNormalComponent(const int8_t value)
 {
     return static_cast<float>(value) / 127.0f;
 }
-
-constexpr uint32_t kNativeArtifactMagic = 0x41534C4Eu;
-constexpr uint32_t kNativeArtifactContainerVersion = 1u;
-constexpr uint32_t kNativeArtifactHeaderSize = 64u;
-constexpr uint32_t kNativeArtifactFlagsLittleEndian = 1u;
-
-struct NativeArtifactHeaderPreview
-{
-    uint32_t magic = 0u;
-    uint32_t containerVersion = 0u;
-    uint32_t headerSize = 0u;
-    uint32_t flags = 0u;
-    uint32_t artifactType = 0u;
-    uint32_t schemaVersion = 0u;
-    uint64_t metadataSize = 0u;
-    uint64_t payloadSize = 0u;
-    uint64_t payloadOffset = 0u;
-    uint64_t reserved0 = 0u;
-    uint64_t reserved1 = 0u;
-};
 
 struct ByteView
 {
@@ -135,7 +116,7 @@ void AppendFloat32(std::vector<uint8_t>& bytes, const float value)
     AppendUInt32(bytes, bits);
 }
 
-void AppendBoundingSphere(std::vector<uint8_t>& bytes, const Geometry::BoundingSphere& boundingSphere)
+void AppendBoundingSphere(std::vector<uint8_t>& bytes, const BoundingSphere& boundingSphere)
 {
     AppendFloat32(bytes, boundingSphere.position.x);
     AppendFloat32(bytes, boundingSphere.position.y);
@@ -190,46 +171,6 @@ bool ReadHeader(const ByteView bytes, MeshArtifactHeader& header)
         header.vertexStride == MeshVertexStride(header.version);
 }
 
-bool ReadNativeArtifactHeaderPreview(
-    const std::array<uint8_t, kNativeArtifactHeaderSize>& bytes,
-    NativeArtifactHeaderPreview& header)
-{
-    const ByteView view {bytes.data(), bytes.size()};
-    size_t offset = 0u;
-    if (!ReadUInt32(view, offset, header.magic) ||
-        !ReadUInt32(view, offset, header.containerVersion) ||
-        !ReadUInt32(view, offset, header.headerSize) ||
-        !ReadUInt32(view, offset, header.flags) ||
-        !ReadUInt32(view, offset, header.artifactType) ||
-        !ReadUInt32(view, offset, header.schemaVersion))
-    {
-        return false;
-    }
-
-    auto read64 = [&view, &offset](uint64_t& value)
-    {
-        if (offset + sizeof(uint64_t) > view.size)
-            return false;
-        value = 0u;
-        for (uint32_t byteIndex = 0u; byteIndex < 8u; ++byteIndex)
-            value |= static_cast<uint64_t>(view.data[offset + byteIndex]) << (byteIndex * 8u);
-        offset += sizeof(uint64_t);
-        return true;
-    };
-
-    return read64(header.metadataSize) &&
-        read64(header.payloadSize) &&
-        read64(header.payloadOffset) &&
-        read64(header.reserved0) &&
-        read64(header.reserved1) &&
-        header.magic == kNativeArtifactMagic &&
-        header.containerVersion == kNativeArtifactContainerVersion &&
-        header.headerSize == kNativeArtifactHeaderSize &&
-        header.flags == kNativeArtifactFlagsLittleEndian &&
-        header.artifactType == static_cast<uint32_t>(NLS::Core::Assets::ArtifactType::Mesh) &&
-        header.schemaVersion == kMeshArtifactContainerSchemaVersion;
-}
-
 bool ReadFloat(const ByteView bytes, size_t& offset, float& value)
 {
     uint32_t bits = 0u;
@@ -241,7 +182,7 @@ bool ReadFloat(const ByteView bytes, size_t& offset, float& value)
     return true;
 }
 
-bool ReadBoundingSphere(const ByteView bytes, size_t& offset, Geometry::BoundingSphere& boundingSphere)
+bool ReadBoundingSphere(const ByteView bytes, size_t& offset, BoundingSphere& boundingSphere)
 {
     return ReadFloat(bytes, offset, boundingSphere.position.x) &&
         ReadFloat(bytes, offset, boundingSphere.position.y) &&
@@ -265,7 +206,7 @@ std::vector<uint8_t> SerializeMeshArtifactPayload(const MeshArtifactData& mesh)
     header.materialIndex = mesh.materialIndex;
     const auto boundingSphere = mesh.hasBoundingSphere
         ? mesh.boundingSphere
-        : Geometry::ComputeBoundingSphere(mesh.vertices);
+        : ComputeBoundingSphere(mesh.vertices);
 
     const bool use16BitIndices =
         MeshIndexStride(header.version, header.vertexCount) == sizeof(uint16_t);
@@ -320,11 +261,11 @@ std::vector<uint8_t> SerializeMeshArtifact(const MeshArtifactData& mesh)
     if (payload.empty())
         return {};
 
-    NLS::Core::Assets::NativeArtifactMetadata metadata;
-    metadata.artifactType = NLS::Core::Assets::ArtifactType::Mesh;
+    NLS::Core::SerializedFileMetadata metadata;
+    metadata.artifactType = NLS::Core::ArtifactType::Mesh;
     metadata.schemaName = "mesh";
     metadata.schemaVersion = kMeshArtifactContainerSchemaVersion;
-    return NLS::Core::Assets::WriteNativeArtifactContainer(std::move(metadata), payload);
+    return NLS::Core::WriteSerializedFile(std::move(metadata), payload);
 }
 
 namespace
@@ -332,7 +273,7 @@ namespace
 struct MeshArtifactPayloadLayout
 {
     MeshArtifactHeader header;
-    Geometry::BoundingSphere boundingSphere;
+    BoundingSphere boundingSphere;
     uint64_t vertexBytes = 0u;
     uint64_t indexBytes = 0u;
     size_t dataOffset = 0u;
@@ -382,7 +323,7 @@ std::optional<MeshArtifactPayloadLayout> ParseMeshArtifactPayloadLayout(
 void DecodePackedVertices(
     const uint8_t* data,
     const size_t vertexCount,
-    std::vector<Geometry::Vertex>& vertices)
+    std::vector<Vertex>& vertices)
 {
     vertices.resize(vertexCount);
     for (size_t vertexIndex = 0u; vertexIndex < vertexCount; ++vertexIndex)
@@ -393,8 +334,8 @@ void DecodePackedVertices(
             data + vertexIndex * sizeof(PackedMeshVertex),
             sizeof(PackedMeshVertex));
         auto& vertex = vertices[vertexIndex];
-        std::copy(std::begin(packed.position), std::end(packed.position), vertex.position);
-        std::copy(std::begin(packed.texCoords), std::end(packed.texCoords), vertex.texCoords);
+        std::memcpy(vertex.position, packed.position, sizeof(packed.position));
+        std::memcpy(vertex.texCoords, packed.texCoords, sizeof(packed.texCoords));
         for (uint32_t component = 0u; component < 3u; ++component)
         {
             vertex.normals[component] = DequantizeNormalComponent(packed.normals[component]);
@@ -432,9 +373,7 @@ void DecodePackedIndices(
     }
 }
 
-std::optional<MeshArtifactData> DeserializeMeshArtifactInternal(
-    const std::vector<uint8_t>& bytes,
-    const NLS::Core::Assets::NativeArtifactPayloadValidation payloadValidation)
+std::optional<MeshArtifactData> DecodeMeshPayload(const ByteView payload)
 {
     const auto deserializeBegin = std::chrono::steady_clock::now();
     struct ScopedDeserializeTelemetry
@@ -444,23 +383,14 @@ std::optional<MeshArtifactData> DeserializeMeshArtifactInternal(
 
         ~ScopedDeserializeTelemetry()
         {
-            NLS::Core::Assets::RecordArtifactLoadTelemetry({
-                NLS::Core::Assets::ArtifactLoadTelemetryStage::CpuDeserialize,
+            NLS::Core::RecordArtifactLoadTelemetry({
+                NLS::Core::ArtifactLoadTelemetryStage::CpuDeserialize,
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - begin),
                 byteCount});
         }
-    } telemetry {deserializeBegin, bytes.size()};
+    } telemetry {deserializeBegin, payload.size};
 
-    auto container = NLS::Core::Assets::ReadNativeArtifactContainerView(
-        bytes,
-        NLS::Core::Assets::ArtifactType::Mesh,
-        kMeshArtifactContainerSchemaVersion,
-        payloadValidation);
-    if (!container.has_value())
-        return std::nullopt;
-
-    const ByteView payload {container->payloadData, container->payloadSize};
     const auto layout = ParseMeshArtifactPayloadLayout(payload, payload.size);
     if (!layout.has_value() ||
         layout->vertexBytes > (std::numeric_limits<size_t>::max)() ||
@@ -509,18 +439,30 @@ std::optional<MeshArtifactData> DeserializeMeshArtifactInternal(
                 static_cast<size_t>(layout->indexBytes));
         }
     }
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::NativeArtifactPayloadCopy,
+    NLS::Core::RecordArtifactLoadTelemetry({
+        NLS::Core::ArtifactLoadTelemetryStage::SerializedFilePayloadCopy,
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - payloadCopyBegin),
         static_cast<size_t>(layout->vertexBytes + layout->indexBytes)});
     if (layout->header.version < kMeshArtifactVersionWithBoundingSphere)
     {
-        mesh.boundingSphere = Geometry::ComputeBoundingSphere(mesh.vertices);
+        mesh.boundingSphere = ComputeBoundingSphere(mesh.vertices);
         mesh.hasBoundingSphere = true;
     }
 
     return mesh;
+}
+
+std::optional<MeshArtifactData> DeserializeMeshArtifactInternal(
+    const std::span<const uint8_t> bytes,
+    const Core::SerializedFilePayloadValidation payloadValidation)
+{
+    const auto container = Core::ReadSerializedFileView(
+        bytes, Core::ArtifactType::Mesh, kMeshArtifactContainerSchemaVersion, payloadValidation);
+    if (!container)
+        return std::nullopt;
+
+    return DecodeMeshPayload({container->payloadData, container->payloadSize});
 }
 
 std::optional<MeshArtifactData> LoadContentAddressedMeshArtifactDirect(
@@ -538,25 +480,25 @@ std::optional<MeshArtifactData> LoadContentAddressedMeshArtifactDirect(
     constexpr size_t kPayloadPrefixBytes =
         sizeof(MeshArtifactHeader) + sizeof(float) * 4u;
     const auto prefixReadBegin = std::chrono::steady_clock::now();
-    auto prefix = NLS::Core::Assets::ReadNativeArtifactPayloadPrefixFromFile(
-        path,
-        NLS::Core::Assets::ArtifactType::Mesh,
+    // One open handle serves header, metadata, prefix, and payload ranges
+    // (the previous path reopened the file per stage).
+    NLS::Core::SerializedFileFileStream stream(path);
+    auto prefix = stream.ReadPrefix(
+        NLS::Core::ArtifactType::Mesh,
         kMeshArtifactContainerSchemaVersion,
         kPayloadPrefixBytes);
     const auto prefixReadElapsed = std::chrono::steady_clock::now() - prefixReadBegin;
     if (isCancelled() ||
         !prefix.has_value() ||
         prefix->metadata.dependencyHash !=
-            NLS::Core::Assets::ComputeNativeArtifactDependencyHash(prefix->metadata.dependencies))
+            NLS::Core::ComputeSerializedFileDependencyHash(prefix->metadata.dependencies))
     {
         return std::nullopt;
     }
 
-    std::error_code fileSizeError;
-    const auto fileSize = Detail::GetArtifactFileSize(path);
-    if (!fileSize.has_value() ||
-        prefix->payloadOffset > *fileSize ||
-        prefix->payloadSize != *fileSize - prefix->payloadOffset)
+    const uint64_t fileSize = stream.Size();
+    if (prefix->payloadOffset > fileSize ||
+        prefix->payloadSize != fileSize - prefix->payloadOffset)
     {
         return std::nullopt;
     }
@@ -589,13 +531,13 @@ std::optional<MeshArtifactData> LoadContentAddressedMeshArtifactDirect(
         mesh.indices.resize(layout->header.indexCount);
     }
     const auto allocationEnd = std::chrono::steady_clock::now();
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::NativeArtifactPayloadCopy,
+    NLS::Core::RecordArtifactLoadTelemetry({
+        NLS::Core::ArtifactLoadTelemetryStage::SerializedFilePayloadCopy,
         std::chrono::duration_cast<std::chrono::microseconds>(allocationEnd - allocationBegin),
         static_cast<size_t>(layout->vertexBytes + layout->indexBytes)});
     auto cpuDeserializeElapsed = allocationEnd - cpuDeserializeBegin;
 
-    const std::array<Detail::ArtifactFileReadRange, 2u> ranges {{
+    const std::array<NLS::Core::SerializedFileReadRange, 2u> ranges {{
         {layout->packed
                 ? static_cast<void*>(packedVertices.data())
                 : static_cast<void*>(mesh.vertices.data()),
@@ -606,8 +548,7 @@ std::optional<MeshArtifactData> LoadContentAddressedMeshArtifactDirect(
             static_cast<size_t>(layout->indexBytes)}
     }};
     const auto payloadReadBegin = std::chrono::steady_clock::now();
-    if (!Detail::ReadArtifactFileRanges(
-        path,
+    if (!stream.ReadRanges(
         prefix->payloadOffset + layout->dataOffset,
         ranges,
         cancellationFlag))
@@ -629,23 +570,25 @@ std::optional<MeshArtifactData> LoadContentAddressedMeshArtifactDirect(
             layout->indexStride,
             mesh.indices);
         cpuDeserializeElapsed += std::chrono::steady_clock::now() - decodeBegin;
+        std::vector<uint8_t>().swap(packedVertices);
+        std::vector<uint8_t>().swap(packedIndices);
     }
 
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::NativeArtifactFileRead,
+    NLS::Core::RecordArtifactLoadTelemetry({
+        NLS::Core::ArtifactLoadTelemetryStage::SerializedFileFileRead,
         std::chrono::duration_cast<std::chrono::microseconds>(
             prefixReadElapsed + payloadReadElapsed),
-        static_cast<size_t>(*fileSize),
+        static_cast<size_t>(fileSize),
         path.generic_string()});
     if (layout->header.version < kMeshArtifactVersionWithBoundingSphere)
     {
         const auto boundsBegin = std::chrono::steady_clock::now();
-        mesh.boundingSphere = Geometry::ComputeBoundingSphere(mesh.vertices);
+        mesh.boundingSphere = ComputeBoundingSphere(mesh.vertices);
         mesh.hasBoundingSphere = true;
         cpuDeserializeElapsed += std::chrono::steady_clock::now() - boundsBegin;
     }
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::CpuDeserialize,
+    NLS::Core::RecordArtifactLoadTelemetry({
+        NLS::Core::ArtifactLoadTelemetryStage::CpuDeserialize,
         std::chrono::duration_cast<std::chrono::microseconds>(cpuDeserializeElapsed),
         static_cast<size_t>(prefix->payloadSize)});
     return mesh;
@@ -656,7 +599,7 @@ std::optional<MeshArtifactData> DeserializeMeshArtifact(const std::vector<uint8_
 {
     return DeserializeMeshArtifactInternal(
         bytes,
-        NLS::Core::Assets::NativeArtifactPayloadValidation::VerifyHash);
+        NLS::Core::SerializedFilePayloadValidation::VerifyHash);
 }
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
@@ -665,7 +608,7 @@ std::optional<MeshArtifactData> DeserializeMeshArtifactTrustedForTesting(
 {
     return DeserializeMeshArtifactInternal(
         bytes,
-        NLS::Core::Assets::NativeArtifactPayloadValidation::TrustContentAddressedStorage);
+        NLS::Core::SerializedFilePayloadValidation::TrustContentAddressedStorage);
 }
 #endif
 
@@ -678,7 +621,7 @@ std::optional<MeshArtifactHeaderPreview> ReadMeshArtifactHeaderPreview(
     // imported native bundles take the lightweight path below.
     {
         uint32_t magic = 0u;
-        if (Detail::ReadArtifactFilePrefix(path, &magic, sizeof(magic)) &&
+        if (ReadArtifactFilePrefix(path, &magic, sizeof(magic)) &&
             magic == kMeshArtifactBundleMagic)
         {
             const auto bundle = LoadMeshArtifactBundle(path);
@@ -697,9 +640,9 @@ std::optional<MeshArtifactHeaderPreview> ReadMeshArtifactHeaderPreview(
         }
     }
 
-    const auto prefix = NLS::Core::Assets::ReadNativeArtifactPayloadPrefixFromFile(
+    const auto prefix = NLS::Core::ReadSerializedFilePayloadPrefixFromFile(
         path,
-        NLS::Core::Assets::ArtifactType::Mesh,
+        NLS::Core::ArtifactType::Mesh,
         kMeshArtifactContainerSchemaVersion,
         sizeof(MeshArtifactHeader) + sizeof(float) * 4u,
         maxMetadataBytes);
@@ -726,9 +669,9 @@ std::optional<MeshArtifactHeaderPreview> ReadMeshArtifactHeaderPreview(
         auto bundlePrefix = prefix;
         if (bundlePrefixSize > bundlePrefix->bytes.size())
         {
-            bundlePrefix = NLS::Core::Assets::ReadNativeArtifactPayloadPrefixFromFile(
+            bundlePrefix = NLS::Core::ReadSerializedFilePayloadPrefixFromFile(
                 path,
-                NLS::Core::Assets::ArtifactType::Mesh,
+                NLS::Core::ArtifactType::Mesh,
                 kMeshArtifactContainerSchemaVersion,
                 bundlePrefixSize,
                 maxMetadataBytes);
@@ -760,43 +703,19 @@ std::optional<MeshArtifactHeaderPreview> ReadMeshArtifactHeaderPreview(
 
         float screenSize = 0.0f;
         uint32_t meshByteCount = 0u;
-        if (!ReadFloat(bundlePayload, bundleOffset, screenSize) ||
-            !ReadUInt32(bundlePayload, bundleOffset, meshByteCount) ||
-            meshByteCount < kNativeArtifactHeaderSize ||
-            meshByteCount > bundlePayload.size - bundleOffset)
+        if (!ReadFloat(bundlePayload, bundleOffset, screenSize) || !ReadUInt32(bundlePayload, bundleOffset, meshByteCount) || meshByteCount < Core::SerializedFileHeaderSize() || meshByteCount > bundlePayload.size - bundleOffset)
         {
             return std::nullopt;
         }
 
-        if (bundleOffset + kNativeArtifactHeaderSize > bundlePayload.size)
+        const auto inner = Core::ReadSerializedFileView(
+            std::span<const uint8_t>(bundlePayload.data + bundleOffset, meshByteCount),
+            Core::ArtifactType::Mesh,
+            kMeshArtifactContainerSchemaVersion,
+            Core::SerializedFilePayloadValidation::TrustContentAddressedStorage);
+        if (!inner || inner->payloadSize < sizeof(MeshArtifactHeader))
             return std::nullopt;
-        std::array<uint8_t, kNativeArtifactHeaderSize> innerHeaderBytes {};
-        std::copy_n(
-            bundlePayload.data + bundleOffset,
-            innerHeaderBytes.size(),
-            innerHeaderBytes.data());
-        NativeArtifactHeaderPreview innerHeader;
-        if (!ReadNativeArtifactHeaderPreview(innerHeaderBytes, innerHeader) ||
-            innerHeader.artifactType != static_cast<uint32_t>(NLS::Core::Assets::ArtifactType::Mesh) ||
-            innerHeader.schemaVersion != kMeshArtifactContainerSchemaVersion ||
-            innerHeader.payloadOffset > meshByteCount ||
-            innerHeader.payloadSize > meshByteCount - innerHeader.payloadOffset ||
-            innerHeader.payloadOffset + innerHeader.payloadSize != meshByteCount)
-        {
-            return std::nullopt;
-        }
-
-        const auto innerPayloadOffset = bundleOffset + innerHeader.payloadOffset;
-        if (innerPayloadOffset > bundlePayload.size ||
-            innerHeader.payloadSize < sizeof(MeshArtifactHeader) ||
-            innerPayloadOffset + sizeof(MeshArtifactHeader) > bundlePayload.size)
-        {
-            return std::nullopt;
-        }
-
-        const ByteView innerPayload {
-            bundlePayload.data + innerPayloadOffset,
-            static_cast<size_t>(innerHeader.payloadSize)};
+        const ByteView innerPayload{inner->payloadData, inner->payloadSize};
         MeshArtifactHeader header;
         if (!ReadHeader(innerPayload, header))
             return std::nullopt;
@@ -837,7 +756,7 @@ std::optional<MeshArtifactHeaderPreview> ReadMeshArtifactHeaderPreview(
 bool IsMeshArtifactFile(const std::filesystem::path& path)
 {
     uint32_t prefixMagic = 0u;
-    if (!Detail::ReadArtifactFilePrefix(path, &prefixMagic, sizeof(prefixMagic)))
+    if (!ReadArtifactFilePrefix(path, &prefixMagic, sizeof(prefixMagic)))
         return false;
 
     if (prefixMagic == kMeshArtifactBundleMagic)
@@ -845,22 +764,8 @@ bool IsMeshArtifactFile(const std::filesystem::path& path)
         return LoadMeshArtifactBundle(path).has_value();
     }
 
-    std::array<uint8_t, kNativeArtifactHeaderSize> headerBytes {};
-    if (!Detail::ReadArtifactFilePrefix(path, headerBytes.data(), headerBytes.size()))
-        return false;
-
-    NativeArtifactHeaderPreview header;
-    if (!ReadNativeArtifactHeaderPreview(headerBytes, header) ||
-        header.metadataSize > std::numeric_limits<uint64_t>::max() - kNativeArtifactHeaderSize ||
-        header.payloadOffset != kNativeArtifactHeaderSize + header.metadataSize)
-    {
-        return false;
-    }
-
-    const auto fileSize = Detail::GetArtifactFileSize(path);
-    return fileSize.has_value() &&
-        header.payloadOffset <= *fileSize &&
-        header.payloadSize == *fileSize - header.payloadOffset;
+    Core::SerializedFileFileStream stream(path);
+    return stream.ReadPrefix(Core::ArtifactType::Mesh, kMeshArtifactContainerSchemaVersion, 0u).has_value();
 }
 
 std::optional<MeshArtifactData> LoadMeshArtifact(const std::filesystem::path& path)
@@ -873,15 +778,15 @@ std::optional<MeshArtifactData> LoadMeshArtifact(
     const std::atomic_bool* cancellationFlag)
 {
     const auto portableArtifactPath =
-        NLS::Core::Assets::TryMakePortableContentArtifactPath(path.generic_string());
+        NLS::Core::TryMakePortableContentArtifactPath(path.generic_string());
     if (!portableArtifactPath.empty() &&
-        !NLS::Core::Assets::IsRuntimeArtifactPathAuthorized(portableArtifactPath))
+        !NLS::Core::IsRuntimeArtifactPathAuthorized(portableArtifactPath))
     {
         return std::nullopt;
     }
     const auto payloadValidation = portableArtifactPath.empty()
-        ? NLS::Core::Assets::NativeArtifactPayloadValidation::VerifyHash
-        : NLS::Core::Assets::NativeArtifactPayloadValidation::TrustContentAddressedStorage;
+        ? NLS::Core::SerializedFilePayloadValidation::VerifyHash
+        : NLS::Core::SerializedFilePayloadValidation::TrustContentAddressedStorage;
 
     auto isCancelled = [cancellationFlag]
     {
@@ -891,20 +796,22 @@ std::optional<MeshArtifactData> LoadMeshArtifact(
         return std::nullopt;
 
     if (payloadValidation ==
-        NLS::Core::Assets::NativeArtifactPayloadValidation::TrustContentAddressedStorage)
+        NLS::Core::SerializedFilePayloadValidation::TrustContentAddressedStorage)
     {
         auto directArtifact = LoadContentAddressedMeshArtifactDirect(path, cancellationFlag);
         if (directArtifact.has_value() || isCancelled())
             return directArtifact;
     }
 
-    std::vector<uint8_t> bytes;
     const auto fileReadBegin = std::chrono::steady_clock::now();
-    if (!Detail::ReadArtifactFileBytes(path, bytes, cancellationFlag))
+    std::string readError;
+    auto readBytes = NLS::Core::ReadArtifactBytes(path, UINT64_MAX, !portableArtifactPath.empty(), &readError);
+    if (!readBytes.has_value())
         return std::nullopt;
+    auto bytes = std::move(*readBytes);
 
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::NativeArtifactFileRead,
+    NLS::Core::RecordArtifactLoadTelemetry({
+        NLS::Core::ArtifactLoadTelemetryStage::SerializedFileFileRead,
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - fileReadBegin),
         bytes.size(),
@@ -950,29 +857,19 @@ std::vector<uint8_t> SerializeMeshArtifactBundle(const MeshArtifactBundle& bundl
     return bytes;
 }
 
-std::optional<MeshArtifactBundle> DeserializeMeshArtifactBundle(
-    const std::vector<uint8_t>& bytes)
+namespace
 {
-    ByteView view {bytes.data(), bytes.size()};
-    if (const auto container = NLS::Core::Assets::ReadNativeArtifactContainerView(
-            bytes,
-            NLS::Core::Assets::ArtifactType::Mesh,
-            kMeshArtifactContainerSchemaVersion,
-            NLS::Core::Assets::NativeArtifactPayloadValidation::VerifyHash))
-    {
-        view = {container->payloadData, container->payloadSize};
-    }
-
+std::optional<MeshArtifactBundle> DecodeMeshLodBundle(const ByteView view)
+{
     size_t offset = 0u;
     uint32_t magic = 0u;
     uint32_t version = 0u;
     uint32_t lodCount = 0u;
-    if (!ReadUInt32(view, offset, magic) ||
+    if (!ReadUInt32(view, offset, magic) || magic != kMeshArtifactBundleMagic ||
         !ReadUInt32(view, offset, version) ||
         !ReadUInt32(view, offset, lodCount) ||
-        magic != kMeshArtifactBundleMagic ||
         (version != 1u && version != kMeshArtifactBundleVersion) ||
-        lodCount == 0u)
+        lodCount == 0u || lodCount > (view.size - offset) / (sizeof(float) + sizeof(uint32_t)))
     {
         return std::nullopt;
     }
@@ -992,11 +889,10 @@ std::optional<MeshArtifactBundle> DeserializeMeshArtifactBundle(
         {
             return std::nullopt;
         }
-        std::vector<uint8_t> meshBytes(
-            view.data + offset,
-            view.data + offset + meshByteCount);
+        // The serialized LOD bundle stores a native mesh container for each LOD.
+        const std::span<const uint8_t> meshBytes(view.data + offset, meshByteCount);
         offset += meshByteCount;
-        auto mesh = DeserializeMeshArtifact(meshBytes);
+        auto mesh = DeserializeMeshArtifactInternal(meshBytes, Core::SerializedFilePayloadValidation::VerifyHash);
         if (!mesh.has_value())
             return std::nullopt;
         bundle.lodResources.push_back({std::move(*mesh), screenSize});
@@ -1006,6 +902,43 @@ std::optional<MeshArtifactBundle> DeserializeMeshArtifactBundle(
     if (offset != view.size)
         return std::nullopt;
     return bundle;
+}
+
+std::optional<MeshArtifactBundle> DecodeMeshBundlePayload(const ByteView payload)
+{
+    size_t offset = 0u;
+    uint32_t magic = 0u;
+    if (!ReadUInt32(payload, offset, magic))
+        return std::nullopt;
+    if (magic != kMeshArtifactMagic)
+        return DecodeMeshLodBundle(payload);
+
+    auto mesh = DecodeMeshPayload(payload);
+    if (!mesh)
+        return std::nullopt;
+
+    MeshArtifactBundle bundle;
+    bundle.lodResources.push_back({std::move(*mesh), 1.0f});
+    return bundle;
+}
+}
+
+std::optional<MeshArtifactBundle> DeserializeMeshArtifactBundle(const std::vector<uint8_t>& bytes)
+{
+    if (const auto container = Core::ReadSerializedFileView(
+            bytes, Core::ArtifactType::Mesh, kMeshArtifactContainerSchemaVersion))
+        return DecodeMeshBundlePayload({container->payloadData, container->payloadSize});
+
+    return DecodeMeshLodBundle({bytes.data(), bytes.size()});
+}
+
+std::optional<MeshArtifactBundle> DecodeMeshArtifactBundle(const Core::SerializedFile& artifact)
+{
+    if (artifact.metadata.artifactType != Core::ArtifactType::Mesh ||
+        artifact.metadata.schemaVersion != kMeshArtifactContainerSchemaVersion)
+        return std::nullopt;
+
+    return DecodeMeshBundlePayload({artifact.payload.data(), artifact.payload.size()});
 }
 
 uint32_t SelectMeshArtifactLOD(
@@ -1036,33 +969,26 @@ uint32_t SelectMeshArtifactLOD(
 std::optional<MeshArtifactBundle> LoadMeshArtifactBundle(const std::filesystem::path& path)
 {
     const auto portableArtifactPath =
-        NLS::Core::Assets::TryMakePortableContentArtifactPath(path.generic_string());
+        NLS::Core::TryMakePortableContentArtifactPath(path.generic_string());
     if (!portableArtifactPath.empty() &&
-        !NLS::Core::Assets::IsRuntimeArtifactPathAuthorized(portableArtifactPath))
+        !NLS::Core::IsRuntimeArtifactPathAuthorized(portableArtifactPath))
     {
         return std::nullopt;
     }
 
-    std::vector<uint8_t> bytes;
     const auto fileReadBegin = std::chrono::steady_clock::now();
-    if (!Detail::ReadArtifactFileBytes(path, bytes, nullptr))
+    std::string readError;
+    auto bytes = NLS::Core::ReadArtifactBytes(path, UINT64_MAX, !portableArtifactPath.empty(), &readError);
+    if (!bytes.has_value())
         return std::nullopt;
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::NativeArtifactFileRead,
+    NLS::Core::RecordArtifactLoadTelemetry({
+        NLS::Core::ArtifactLoadTelemetryStage::SerializedFileFileRead,
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - fileReadBegin),
-        bytes.size(),
+        bytes->size(),
         path.generic_string()
     });
-    if (auto bundle = DeserializeMeshArtifactBundle(bytes))
-        return bundle;
-    if (auto mesh = DeserializeMeshArtifact(bytes))
-    {
-        MeshArtifactBundle bundle;
-        bundle.lodResources.push_back({std::move(*mesh), 1.0f});
-        return bundle;
-    }
-    return std::nullopt;
+    return DeserializeMeshArtifactBundle(*bytes);
 }
 
 std::optional<MeshArtifactData> LoadMeshArtifactLOD(

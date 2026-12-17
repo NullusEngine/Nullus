@@ -4,16 +4,24 @@
 #include <string>
 
 #include <Json/json.hpp>
+#include <Reflection/Type.h>
 
 #include "Serialize/ObjectGraphDocument.h"
+#include "Serialize/ObjectGraphBinaryCache.h"
 
-namespace NLS::Engine::Serialize
+namespace NLS::Engine
 {
     class ObjectGraphReader
     {
     public:
-        static std::optional<ObjectGraphDocument> Read(const std::string& text)
+        /// @brief Reads a text document or binary object graph without copying its input.
+        /// @param text Source or artifact payload, including embedded zero bytes.
+        /// @return Parsed document when the representation is valid.
+        static std::optional<ObjectGraphDocument> Read(std::string_view text)
         {
+            const auto* data = reinterpret_cast<const uint8_t*>(text.data());
+            if (ObjectGraphBinaryCache::IsBinary({data, text.size()}))
+                return ObjectGraphBinaryCache::Read(data, text.size());
             const auto root = nlohmann::json::parse(text, nullptr, false);
             if (root.is_discarded() || !root.is_object())
                 return std::nullopt;
@@ -102,6 +110,17 @@ namespace NLS::Engine::Serialize
             record.id = ObjectId(*id);
             record.localIdentifierInFile = fileID->get<int64_t>();
             record.typeName = json.value("type", std::string {});
+            // Scene v1/v2 files may predate the Engine namespace flattening.
+            // Preserve unknown plugin types for the missing-component workflow.
+            if (record.typeName == "NLS::Engine::SceneSystem::Scene")
+                record.typeName = "NLS::Engine::Scene";
+            constexpr std::string_view oldComponents = "NLS::Engine::Components::";
+            if (record.typeName.starts_with(oldComponents))
+            {
+                auto canonical = "NLS::Engine::" + record.typeName.substr(oldComponents.size());
+                if (!meta::Type::GetFromName(record.typeName).IsValid() && meta::Type::GetFromName(canonical).IsValid())
+                    record.typeName = std::move(canonical);
+            }
             record.debugName = json.value("debugName", std::string {});
             record.debugPath = json.value("debugPath", std::string {});
             const auto state = json.value("state", std::string {"Alive"});
@@ -413,6 +432,20 @@ namespace NLS::Engine::Serialize
                     if (!mapping.has_value())
                         return std::nullopt;
                     prefabInstance.correspondence.push_back(std::move(*mapping));
+                }
+            }
+
+            if (const auto correspondence = json.find("addedCorrespondence"); correspondence != json.end())
+            {
+                if (!correspondence->is_array())
+                    return std::nullopt;
+
+                for (const auto& correspondenceJson : *correspondence)
+                {
+                    auto mapping = ReadPrefabInstanceCorrespondence(correspondenceJson);
+                    if (!mapping.has_value())
+                        return std::nullopt;
+                    prefabInstance.addedCorrespondence.push_back(std::move(*mapping));
                 }
             }
 

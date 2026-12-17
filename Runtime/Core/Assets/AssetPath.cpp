@@ -19,7 +19,7 @@ std::string ToLower(std::string value)
 }
 }
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 std::filesystem::path NormalizeAssetPath(const std::filesystem::path& path)
 {

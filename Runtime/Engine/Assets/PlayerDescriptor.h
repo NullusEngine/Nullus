@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Engine::Assets
+namespace NLS::Engine
 {
 // Descriptor written next to the executable of a packaged player. The runtime
 // reads it before mounting content so it can verify that the player binary and
@@ -76,4 +76,4 @@ NLS_ENGINE_API std::vector<PlayerCompatibilityIssue> CheckPlayerCompatibility(
     const std::string& engineVersion,
     const std::string& runtimeTargetId,
     uint32_t packageFormatVersion);
-} // namespace NLS::Engine::Assets
+} // namespace NLS::Engine

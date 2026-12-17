@@ -1,4 +1,5 @@
 #include "LuaScriptBackend.h"
+#include "EcsLuaBindings.h"
 #include "InputScriptApi.h"
 #include "PlayScriptBindings.h"
 #include <Engine/Components/RigidbodyComponent.h>
@@ -11,7 +12,7 @@
 #include "Engine/Components/Component.h"
 #include "Engine/Components/CameraComponent.h"
 #include "Engine/Components/LightComponent.h"
-#include "Engine/Components/UICanvasComponent.h"
+#include "Components/UICanvasComponent.h"
 #include "Engine/GameObject.h"
 #include "Engine/SceneSystem/Scene.h"
 #include "Engine/SceneSystem/SceneManager.h"
@@ -365,7 +366,7 @@ int NativeGetName(lua_State* state)
 {
     auto* object = NativeObjectPointer(state, 1);
     if (auto* gameObject = dynamic_cast<NLS::Engine::GameObject*>(object)) lua_pushstring(state, gameObject->GetName().c_str());
-    else if (auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object); component && component->gameobject()) lua_pushstring(state, component->gameobject()->GetName().c_str());
+    else if (auto* component = dynamic_cast<NLS::Engine::Component*>(object); component && component->gameobject()) lua_pushstring(state, component->gameobject()->GetName().c_str());
     else return luaL_error(state, "name requires a live Object.");
     return 1;
 }
@@ -375,7 +376,7 @@ int NativeGetTag(lua_State* state)
     auto* object = NativeObjectPointer(state, 1);
     auto* gameObject = dynamic_cast<NLS::Engine::GameObject*>(object);
     if (!gameObject)
-        if (auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object)) gameObject = component->gameobject();
+        if (auto* component = dynamic_cast<NLS::Engine::Component*>(object)) gameObject = component->gameobject();
     if (!gameObject) return luaL_error(state, "tag requires a live Component or GameObject.");
     lua_pushstring(state, gameObject->GetTag().c_str());
     return 1;
@@ -386,7 +387,7 @@ int NativeGetLayer(lua_State* state)
     auto* object = NativeObjectPointer(state, 1);
     auto* gameObject = dynamic_cast<NLS::Engine::GameObject*>(object);
     if (!gameObject)
-        if (auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object)) gameObject = component->gameobject();
+        if (auto* component = dynamic_cast<NLS::Engine::Component*>(object)) gameObject = component->gameobject();
     if (!gameObject) return luaL_error(state, "layer requires a live Component or GameObject.");
     lua_pushinteger(state, gameObject->GetLayer());
     return 1;
@@ -397,7 +398,7 @@ int NativeSetLayer(lua_State* state)
     auto* object = NativeObjectPointer(state, 1);
     auto* gameObject = dynamic_cast<NLS::Engine::GameObject*>(object);
     if (!gameObject)
-        if (auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object)) gameObject = component->gameobject();
+        if (auto* component = dynamic_cast<NLS::Engine::Component*>(object)) gameObject = component->gameobject();
     if (!gameObject || !lua_isinteger(state, 2)) return luaL_error(state, "layer assignment requires an integer.");
     gameObject->SetLayer(static_cast<int>(lua_tointeger(state, 2)));
     return 0;
@@ -408,7 +409,7 @@ int NativeSetName(lua_State* state)
     auto* object = NativeObjectPointer(state, 1);
     auto* gameObject = dynamic_cast<NLS::Engine::GameObject*>(object);
     if (!gameObject)
-        if (auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object)) gameObject = component->gameobject();
+        if (auto* component = dynamic_cast<NLS::Engine::Component*>(object)) gameObject = component->gameobject();
     if (!gameObject || !lua_isstring(state, 2)) return luaL_error(state, "name assignment requires a string.");
     gameObject->SetName(lua_tostring(state, 2));
     return 0;
@@ -419,7 +420,7 @@ int NativeSetTag(lua_State* state)
     auto* object = NativeObjectPointer(state, 1);
     auto* gameObject = dynamic_cast<NLS::Engine::GameObject*>(object);
     if (!gameObject)
-        if (auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object)) gameObject = component->gameobject();
+        if (auto* component = dynamic_cast<NLS::Engine::Component*>(object)) gameObject = component->gameobject();
     if (!gameObject || !lua_isstring(state, 2)) return luaL_error(state, "tag assignment requires a string.");
     gameObject->SetTag(lua_tostring(state, 2));
     return 0;
@@ -436,7 +437,7 @@ int NativeGetInstanceId(lua_State* state)
 
 int NativeGetEnabled(lua_State* state)
 {
-    auto* component = dynamic_cast<NLS::Engine::Components::Component*>(NativeObjectPointer(state, 1));
+    auto* component = dynamic_cast<NLS::Engine::Component*>(NativeObjectPointer(state, 1));
     if (!component)
         return luaL_error(state, "enabled requires a live Component.");
     lua_pushboolean(state, component->IsSelfEnabled());
@@ -445,7 +446,7 @@ int NativeGetEnabled(lua_State* state)
 
 int NativeSetEnabled(lua_State* state)
 {
-    auto* component = dynamic_cast<NLS::Engine::Components::Component*>(NativeObjectPointer(state, 1));
+    auto* component = dynamic_cast<NLS::Engine::Component*>(NativeObjectPointer(state, 1));
     if (!component || !lua_isboolean(state, 2))
         return luaL_error(state, "enabled assignment requires a live Component and boolean value.");
     component->SetEnabled(lua_toboolean(state, 2) != 0);
@@ -454,7 +455,7 @@ int NativeSetEnabled(lua_State* state)
 
 int NativeGetIsActiveAndEnabled(lua_State* state)
 {
-    auto* component = dynamic_cast<NLS::Engine::Components::Component*>(NativeObjectPointer(state, 1));
+    auto* component = dynamic_cast<NLS::Engine::Component*>(NativeObjectPointer(state, 1));
     if (!component)
         return luaL_error(state, "isActiveAndEnabled requires a live Component.");
     lua_pushboolean(state, component->IsActiveAndEnabled());
@@ -466,7 +467,7 @@ int NativeCompareTag(lua_State* state)
     auto* object = NativeObjectPointer(state, 1);
     auto* gameObject = dynamic_cast<NLS::Engine::GameObject*>(object);
     if (!gameObject)
-        if (auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object)) gameObject = component->gameobject();
+        if (auto* component = dynamic_cast<NLS::Engine::Component*>(object)) gameObject = component->gameobject();
     if (!gameObject || !lua_isstring(state, 2))
         return luaL_error(state, "CompareTag requires a live Component or GameObject and string tag.");
     lua_pushboolean(state, gameObject->GetTag() == lua_tostring(state, 2));
@@ -491,7 +492,7 @@ NLS::Engine::GameObject* NativeGameObject(lua_State* state, int index)
     auto* object = NativeObjectPointer(state, index);
     if (auto* gameObject = dynamic_cast<NLS::Engine::GameObject*>(object))
         return gameObject;
-    if (auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object))
+    if (auto* component = dynamic_cast<NLS::Engine::Component*>(object))
         return component->gameobject();
     return nullptr;
 }
@@ -503,14 +504,14 @@ uint64_t LuaComponentTypeId(lua_State* state, int index)
     if (!lua_isstring(state, index))
         return 0;
     const std::string_view name(lua_tostring(state, index));
-    if (name == "Transform" || name == "Nullus.Transform" || name == "NLS::Engine::Components::TransformComponent")
+    if (name == "Transform" || name == "Nullus.Transform" || name == "NLS::Engine::TransformComponent")
         return StableScriptId("Nullus.Transform");
-    if (name == "Camera" || name == "Nullus.Camera" || name == "NLS::Engine::Components::CameraComponent")
+    if (name == "Camera" || name == "Nullus.Camera" || name == "NLS::Engine::CameraComponent")
         return StableScriptId("Nullus.Camera");
-    if (name == "Light" || name == "Nullus.Light" || name == "NLS::Engine::Components::LightComponent")
+    if (name == "Light" || name == "Nullus.Light" || name == "NLS::Engine::LightComponent")
         return StableScriptId("Nullus.Light");
     if (name == "UICanvas" || name == "Nullus.UICanvas" ||
-        name == "NLS::Engine::Components::UICanvasComponent")
+        name == "NLS::Engine::UICanvasComponent")
         return StableScriptId("Nullus.UICanvas");
     if (const auto* runtime = GetActiveScriptRuntime())
     {
@@ -529,13 +530,13 @@ int NativeGetComponent(lua_State* state)
     const auto typeId = LuaComponentTypeId(state, 2);
     if (!gameObject || typeId == 0)
         return luaL_error(state, "GetComponent requires a live GameObject and registered component type.");
-    NLS::Engine::Components::Component* component = nullptr;
+    NLS::Engine::Component* component = nullptr;
     if(ResolvePlayComponent(*gameObject,typeId,false,component))
     {if(component)PushNativeObject(state,NativeObjectHandle::FromInstanceId(component->GetInstanceID()));else lua_pushnil(state);return 1;}
     if (typeId == StableScriptId("Nullus.Transform")) component = gameObject->GetTransform();
-    else if (typeId == StableScriptId("Nullus.Camera")) component = gameObject->GetComponent<NLS::Engine::Components::CameraComponent>();
-    else if (typeId == StableScriptId("Nullus.Light")) component = gameObject->GetComponent<NLS::Engine::Components::LightComponent>();
-    else if (typeId == StableScriptId("Nullus.UICanvas")) component = gameObject->GetComponent<NLS::Engine::Components::UICanvasComponent>();
+    else if (typeId == StableScriptId("Nullus.Camera")) component = gameObject->GetComponent<NLS::Engine::CameraComponent>();
+    else if (typeId == StableScriptId("Nullus.Light")) component = gameObject->GetComponent<NLS::Engine::LightComponent>();
+    else if (typeId == StableScriptId("Nullus.UICanvas")) component = gameObject->GetComponent<NLS::Engine::UICanvasComponent>();
     else
     {
         for (const auto& candidate : gameObject->GetComponents())
@@ -560,19 +561,19 @@ int NativeAddComponent(lua_State* state)
     const auto typeId = LuaComponentTypeId(state, 2);
     if (!gameObject || typeId == 0)
         return luaL_error(state, "AddComponent requires a live GameObject and registered component type.");
-    NLS::Engine::Components::Component* component = nullptr;
+    NLS::Engine::Component* component = nullptr;
     if(ResolvePlayComponent(*gameObject,typeId,true,component))
     {if(component)PushNativeObject(state,NativeObjectHandle::FromInstanceId(component->GetInstanceID()));else lua_pushnil(state);return 1;}
     if (typeId == StableScriptId("Nullus.Transform")) component = gameObject->GetTransform();
     else if (typeId == StableScriptId("Nullus.Camera"))
     {
-        component = gameObject->GetComponent<NLS::Engine::Components::CameraComponent>();
-        if (!component) component = gameObject->AddComponent<NLS::Engine::Components::CameraComponent>();
+        component = gameObject->GetComponent<NLS::Engine::CameraComponent>();
+        if (!component) component = gameObject->AddComponent<NLS::Engine::CameraComponent>();
     }
     else if (typeId == StableScriptId("Nullus.Light"))
     {
-        component = gameObject->GetComponent<NLS::Engine::Components::LightComponent>();
-        if (!component) component = gameObject->AddComponent<NLS::Engine::Components::LightComponent>();
+        component = gameObject->GetComponent<NLS::Engine::LightComponent>();
+        if (!component) component = gameObject->AddComponent<NLS::Engine::LightComponent>();
     }
     else if (const auto* asset = FindRegisteredScriptAsset(typeId))
     {
@@ -592,7 +593,7 @@ int NativeAddComponent(lua_State* state)
 
 int NativeGetParent(lua_State* state)
 {
-    auto* transform = dynamic_cast<NLS::Engine::Components::TransformComponent*>(NativeObjectPointer(state, 1));
+    auto* transform = dynamic_cast<NLS::Engine::TransformComponent*>(NativeObjectPointer(state, 1));
     if (!transform) return luaL_error(state, "parent requires a live Transform.");
     auto* parent = transform->gameobject() ? transform->gameobject()->GetParent() : nullptr;
     if (parent && parent->GetTransform()) PushNativeObject(state, NativeObjectHandle::FromInstanceId(parent->GetTransform()->GetInstanceID()));
@@ -602,10 +603,10 @@ int NativeGetParent(lua_State* state)
 
 int NativeSetParent(lua_State* state)
 {
-    auto* transform = dynamic_cast<NLS::Engine::Components::TransformComponent*>(NativeObjectPointer(state, 1));
+    auto* transform = dynamic_cast<NLS::Engine::TransformComponent*>(NativeObjectPointer(state, 1));
     if (!transform) return luaL_error(state, "parent assignment requires a live Transform.");
     if (lua_isnil(state, 2)) { transform->RemoveParent(); return 0; }
-    auto* parent = dynamic_cast<NLS::Engine::Components::TransformComponent*>(NativeObjectPointer(state, 2));
+    auto* parent = dynamic_cast<NLS::Engine::TransformComponent*>(NativeObjectPointer(state, 2));
     if (!parent) return luaL_error(state, "parent assignment requires a Transform or nil.");
     transform->SetParent(*parent);
     return 0;
@@ -616,7 +617,7 @@ int NativeDestroyObject(lua_State* state)
     auto* userdata=TestNativeObject(state,1);
     auto* object=NativeObjectPointer(state,1);
     if(!userdata||!object)return luaL_error(state,"Destroy requires a live Object.");
-    if(dynamic_cast<NLS::Engine::Components::TransformComponent*>(object))return luaL_error(state,"Transform cannot be destroyed.");
+    if(dynamic_cast<NLS::Engine::TransformComponent*>(object))return luaL_error(state,"Transform cannot be destroyed.");
     const float delay=lua_isnumber(state,2)?float(lua_tonumber(state,2)):0;
     if(!ScriptEngineApi::QueueDestroy({userdata->handle},delay))return luaL_error(state,"The Play session does not accept destruction requests.");
     return 0;
@@ -671,7 +672,7 @@ int LuaLoadScene(lua_State* state)
 
 NLS::Engine::GameObject* LuaCloneGameObjectTree(
     NLS::Engine::GameObject& source,
-    NLS::Engine::SceneSystem::Scene& scene,
+    NLS::Engine::Scene& scene,
     NLS::Engine::GameObject* parent)
 {
     auto& clone = scene.CreateGameObject(source.GetName(), source.GetTag());
@@ -800,7 +801,7 @@ int NativeSetLocalPosition(lua_State* state)
 {
     auto* userdata = TestNativeObject(state, 1);
     auto* object = userdata ? NLS::Object::IDToPointerNoThreadCheck(static_cast<NLS::InstanceID>(userdata->handle & 0xFFFFFFFFu)) : nullptr;
-    auto* transform = dynamic_cast<NLS::Engine::Components::TransformComponent*>(object);
+    auto* transform = dynamic_cast<NLS::Engine::TransformComponent*>(object);
     NLS::Maths::Vector3 value;
     if (!transform || !ReadVector3(state, 2, value))
         return luaL_error(state, "SetLocalPosition requires a live Transform and {x,y,z} table.");
@@ -812,7 +813,7 @@ int NativeGetLocalPosition(lua_State* state)
 {
     auto* userdata = TestNativeObject(state, 1);
     auto* object = userdata ? NLS::Object::IDToPointerNoThreadCheck(static_cast<NLS::InstanceID>(userdata->handle & 0xFFFFFFFFu)) : nullptr;
-    auto* transform = dynamic_cast<NLS::Engine::Components::TransformComponent*>(object);
+    auto* transform = dynamic_cast<NLS::Engine::TransformComponent*>(object);
     if (!transform)
         return luaL_error(state, "GetLocalPosition requires a live Transform.");
     PushVector3(state, transform->GetLocalPosition());
@@ -843,7 +844,7 @@ int NativeGetLocalRotation(lua_State* state)
     auto* object = userdata
         ? NLS::Object::IDToPointerNoThreadCheck(static_cast<NLS::InstanceID>(userdata->handle & 0xFFFFFFFFu))
         : nullptr;
-    auto* transform = dynamic_cast<NLS::Engine::Components::TransformComponent*>(object);
+    auto* transform = dynamic_cast<NLS::Engine::TransformComponent*>(object);
     if (!transform)
         return luaL_error(state, "GetLocalRotation requires a live Transform.");
     PushQuaternion(state, transform->GetLocalRotation());
@@ -855,7 +856,7 @@ int NativeGetLocalRotation(lua_State* state)
 // surface therefore addresses elements by name and lets the component resolve
 // the generation-tagged handle internally.
 uint64_t NativeCanvasElementHandle(
-    NLS::Engine::Components::UICanvasComponent& canvas,
+    NLS::Engine::UICanvasComponent& canvas,
     const char* name)
 {
     return name != nullptr ? canvas.GetElementHandle(name) : 0u;
@@ -863,7 +864,7 @@ uint64_t NativeCanvasElementHandle(
 
 int NativeCanvasSetText(lua_State* state)
 {
-    auto* canvas = dynamic_cast<NLS::Engine::Components::UICanvasComponent*>(NativeObjectPointer(state, 1));
+    auto* canvas = dynamic_cast<NLS::Engine::UICanvasComponent*>(NativeObjectPointer(state, 1));
     if (!canvas)
         return luaL_error(state, "SetText requires a live UI Canvas.");
     const auto* text = lua_tostring(state, 3);
@@ -874,7 +875,7 @@ int NativeCanvasSetText(lua_State* state)
 
 int NativeCanvasGetText(lua_State* state)
 {
-    auto* canvas = dynamic_cast<NLS::Engine::Components::UICanvasComponent*>(NativeObjectPointer(state, 1));
+    auto* canvas = dynamic_cast<NLS::Engine::UICanvasComponent*>(NativeObjectPointer(state, 1));
     if (!canvas)
         return luaL_error(state, "GetText requires a live UI Canvas.");
     lua_pushstring(state, canvas->GetElementText(NativeCanvasElementHandle(*canvas, lua_tostring(state, 2))).c_str());
@@ -883,7 +884,7 @@ int NativeCanvasGetText(lua_State* state)
 
 int NativeCanvasSetValue(lua_State* state)
 {
-    auto* canvas = dynamic_cast<NLS::Engine::Components::UICanvasComponent*>(NativeObjectPointer(state, 1));
+    auto* canvas = dynamic_cast<NLS::Engine::UICanvasComponent*>(NativeObjectPointer(state, 1));
     if (!canvas)
         return luaL_error(state, "SetValue requires a live UI Canvas.");
     const auto handle = NativeCanvasElementHandle(*canvas, lua_tostring(state, 2));
@@ -894,7 +895,7 @@ int NativeCanvasSetValue(lua_State* state)
 
 int NativeCanvasGetValue(lua_State* state)
 {
-    auto* canvas = dynamic_cast<NLS::Engine::Components::UICanvasComponent*>(NativeObjectPointer(state, 1));
+    auto* canvas = dynamic_cast<NLS::Engine::UICanvasComponent*>(NativeObjectPointer(state, 1));
     if (!canvas)
         return luaL_error(state, "GetValue requires a live UI Canvas.");
     lua_pushnumber(state, canvas->GetElementValue(NativeCanvasElementHandle(*canvas, lua_tostring(state, 2))));
@@ -903,7 +904,7 @@ int NativeCanvasGetValue(lua_State* state)
 
 int NativeCanvasSetChecked(lua_State* state)
 {
-    auto* canvas = dynamic_cast<NLS::Engine::Components::UICanvasComponent*>(NativeObjectPointer(state, 1));
+    auto* canvas = dynamic_cast<NLS::Engine::UICanvasComponent*>(NativeObjectPointer(state, 1));
     if (!canvas)
         return luaL_error(state, "SetChecked requires a live UI Canvas.");
     const auto handle = NativeCanvasElementHandle(*canvas, lua_tostring(state, 2));
@@ -914,7 +915,7 @@ int NativeCanvasSetChecked(lua_State* state)
 
 int NativeCanvasGetChecked(lua_State* state)
 {
-    auto* canvas = dynamic_cast<NLS::Engine::Components::UICanvasComponent*>(NativeObjectPointer(state, 1));
+    auto* canvas = dynamic_cast<NLS::Engine::UICanvasComponent*>(NativeObjectPointer(state, 1));
     if (!canvas)
         return luaL_error(state, "GetChecked requires a live UI Canvas.");
     lua_pushboolean(state, canvas->GetElementChecked(NativeCanvasElementHandle(*canvas, lua_tostring(state, 2))) ? 1 : 0);
@@ -923,7 +924,7 @@ int NativeCanvasGetChecked(lua_State* state)
 
 int NativeCanvasFocus(lua_State* state)
 {
-    auto* canvas = dynamic_cast<NLS::Engine::Components::UICanvasComponent*>(NativeObjectPointer(state, 1));
+    auto* canvas = dynamic_cast<NLS::Engine::UICanvasComponent*>(NativeObjectPointer(state, 1));
     if (!canvas)
         return luaL_error(state, "Focus requires a live UI Canvas.");
     const auto handle = NativeCanvasElementHandle(*canvas, lua_tostring(state, 2));
@@ -933,7 +934,7 @@ int NativeCanvasFocus(lua_State* state)
 
 int NativeCanvasGetDocumentGeneration(lua_State* state)
 {
-    auto* canvas = dynamic_cast<NLS::Engine::Components::UICanvasComponent*>(NativeObjectPointer(state, 1));
+    auto* canvas = dynamic_cast<NLS::Engine::UICanvasComponent*>(NativeObjectPointer(state, 1));
     if (!canvas)
         return luaL_error(state, "GetDocumentGeneration requires a live UI Canvas.");
     lua_pushinteger(state, static_cast<lua_Integer>(canvas->GetDocumentGeneration()));
@@ -955,7 +956,7 @@ int NativeObjectIndex(lua_State* state)
     if(TryGetLuaPlayProperty(state,object,key))return 1;
     // address elements by name; see NativeCanvasSetText for why the 64-bit
     // element handle never crosses into Lua.
-    if (auto* canvas = dynamic_cast<NLS::Engine::Components::UICanvasComponent*>(object))
+    if (auto* canvas = dynamic_cast<NLS::Engine::UICanvasComponent*>(object))
     {
         if (std::strcmp(key, "SetText") == 0)
         {
@@ -1133,7 +1134,7 @@ int NativeObjectIndex(lua_State* state)
         }
         return 0;
     }
-    if (auto* camera = dynamic_cast<NLS::Engine::Components::CameraComponent*>(object))
+    if (auto* camera = dynamic_cast<NLS::Engine::CameraComponent*>(object))
     {
         if (std::strcmp(key, "fieldOfView") == 0)
         {
@@ -1162,11 +1163,11 @@ int NativeObjectIndex(lua_State* state)
         }
         if (std::strcmp(key, "orthographic") == 0)
         {
-            lua_pushboolean(state, camera->GetProjectionMode() == NLS::Render::Settings::EProjectionMode::ORTHOGRAPHIC);
+            lua_pushboolean(state, camera->GetProjectionMode() == NLS::Render::EProjectionMode::ORTHOGRAPHIC);
             return 1;
         }
     }
-    if (auto* light = dynamic_cast<NLS::Engine::Components::LightComponent*>(object))
+    if (auto* light = dynamic_cast<NLS::Engine::LightComponent*>(object))
     {
         if (std::strcmp(key, "color") == 0)
         {
@@ -1220,7 +1221,7 @@ int NativeObjectIndex(lua_State* state)
     }
     if (std::strcmp(key, "localPosition") == 0 || std::strcmp(key, "position") == 0)
     {
-        if (auto* transform = dynamic_cast<NLS::Engine::Components::TransformComponent*>(object))
+        if (auto* transform = dynamic_cast<NLS::Engine::TransformComponent*>(object))
         {
             PushVector3(state, std::strcmp(key, "position") == 0 ? transform->GetWorldPosition() : transform->GetLocalPosition());
             return 1;
@@ -1229,7 +1230,7 @@ int NativeObjectIndex(lua_State* state)
     }
     if (std::strcmp(key, "localScale") == 0 || std::strcmp(key, "lossyScale") == 0)
     {
-        if (auto* transform = dynamic_cast<NLS::Engine::Components::TransformComponent*>(object))
+        if (auto* transform = dynamic_cast<NLS::Engine::TransformComponent*>(object))
         {
             PushVector3(state, std::strcmp(key, "lossyScale") == 0 ? transform->GetWorldScale() : transform->GetLocalScale());
             return 1;
@@ -1238,7 +1239,7 @@ int NativeObjectIndex(lua_State* state)
     }
     if (std::strcmp(key, "localRotation") == 0 || std::strcmp(key, "rotation") == 0)
     {
-        auto* transform = dynamic_cast<NLS::Engine::Components::TransformComponent*>(object);
+        auto* transform = dynamic_cast<NLS::Engine::TransformComponent*>(object);
         if (transform)
         {
             PushQuaternion(state, std::strcmp(key, "rotation") == 0 ? transform->GetWorldRotation() : transform->GetLocalRotation());
@@ -1248,12 +1249,12 @@ int NativeObjectIndex(lua_State* state)
     }
     if (std::strcmp(key, "gameObject") == 0)
     {
-        if (auto* transform = dynamic_cast<NLS::Engine::Components::TransformComponent*>(object); transform && transform->gameobject())
+        if (auto* transform = dynamic_cast<NLS::Engine::TransformComponent*>(object); transform && transform->gameobject())
         {
             PushNativeObject(state, NativeObjectHandle::FromInstanceId(transform->gameobject()->GetInstanceID()));
             return 1;
         }
-        if (auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object); component && component->gameobject())
+        if (auto* component = dynamic_cast<NLS::Engine::Component*>(object); component && component->gameobject())
         {
             PushNativeObject(state, NativeObjectHandle::FromInstanceId(component->gameobject()->GetInstanceID()));
             return 1;
@@ -1281,7 +1282,7 @@ int NativeObjectNewIndex(lua_State* state)
         gameObject->SetActive(lua_toboolean(state, 3) != 0);
         return 0;
     }
-    if (auto* camera = dynamic_cast<NLS::Engine::Components::CameraComponent*>(object))
+    if (auto* camera = dynamic_cast<NLS::Engine::CameraComponent*>(object))
     {
         if (std::strcmp(key, "fieldOfView") == 0)
         {
@@ -1318,12 +1319,12 @@ int NativeObjectNewIndex(lua_State* state)
         {
             if (!lua_isboolean(state, 3)) return luaL_error(state, "orthographic assignment requires a boolean.");
             camera->SetProjectionMode(lua_toboolean(state, 3) != 0
-                ? NLS::Render::Settings::EProjectionMode::ORTHOGRAPHIC
-                : NLS::Render::Settings::EProjectionMode::PERSPECTIVE);
+                ? NLS::Render::EProjectionMode::ORTHOGRAPHIC
+                : NLS::Render::EProjectionMode::PERSPECTIVE);
             return 0;
         }
     }
-    if (auto* light = dynamic_cast<NLS::Engine::Components::LightComponent*>(object))
+    if (auto* light = dynamic_cast<NLS::Engine::LightComponent*>(object))
     {
         if (std::strcmp(key, "color") == 0)
         {
@@ -1355,7 +1356,7 @@ int NativeObjectNewIndex(lua_State* state)
             if (!lua_isinteger(state, 3)) return luaL_error(state, "type assignment requires an integer.");
             const auto value = lua_tointeger(state, 3);
             if (value < 0 || value > 4) return luaL_error(state, "type must be a LightType value from 0 to 4.");
-            light->SetLightType(static_cast<NLS::Render::Settings::ELightType>(value));
+            light->SetLightType(static_cast<NLS::Render::ELightType>(value));
             return 0;
         }
     }
@@ -1363,7 +1364,7 @@ int NativeObjectNewIndex(lua_State* state)
     {
         auto* gameObject = dynamic_cast<NLS::Engine::GameObject*>(object);
         if (!gameObject)
-            if (auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object)) gameObject = component->gameobject();
+            if (auto* component = dynamic_cast<NLS::Engine::Component*>(object)) gameObject = component->gameobject();
         if (!gameObject || !lua_isstring(state, 3))
             return luaL_error(state, "name assignment requires a live Object and string value.");
         gameObject->SetName(lua_tostring(state, 3));
@@ -1373,7 +1374,7 @@ int NativeObjectNewIndex(lua_State* state)
     {
         auto* gameObject = dynamic_cast<NLS::Engine::GameObject*>(object);
         if (!gameObject)
-            if (auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object)) gameObject = component->gameobject();
+            if (auto* component = dynamic_cast<NLS::Engine::Component*>(object)) gameObject = component->gameobject();
         if (!gameObject || !lua_isstring(state, 3))
             return luaL_error(state, "tag assignment requires a live Object and string value.");
         gameObject->SetTag(lua_tostring(state, 3));
@@ -1383,7 +1384,7 @@ int NativeObjectNewIndex(lua_State* state)
     {
         auto* gameObject = dynamic_cast<NLS::Engine::GameObject*>(object);
         if (!gameObject)
-            if (auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object)) gameObject = component->gameobject();
+            if (auto* component = dynamic_cast<NLS::Engine::Component*>(object)) gameObject = component->gameobject();
         if (!gameObject || !lua_isinteger(state, 3))
             return luaL_error(state, "layer assignment requires a live Object and integer value.");
         gameObject->SetLayer(static_cast<int>(lua_tointeger(state, 3)));
@@ -1391,7 +1392,7 @@ int NativeObjectNewIndex(lua_State* state)
     }
     if (std::strcmp(key, "enabled") == 0)
     {
-        auto* component = dynamic_cast<NLS::Engine::Components::Component*>(object);
+        auto* component = dynamic_cast<NLS::Engine::Component*>(object);
         if (!component || !lua_isboolean(state, 3))
             return luaL_error(state, "enabled assignment requires a live Component and boolean value.");
         component->SetEnabled(lua_toboolean(state, 3) != 0);
@@ -1399,7 +1400,7 @@ int NativeObjectNewIndex(lua_State* state)
     }
     if (std::strcmp(key, "parent") == 0)
     {
-        auto* transform = dynamic_cast<NLS::Engine::Components::TransformComponent*>(object);
+        auto* transform = dynamic_cast<NLS::Engine::TransformComponent*>(object);
         if (!transform)
             return luaL_error(state, "parent assignment requires a live Transform.");
         if (lua_isnil(state, 3))
@@ -1407,7 +1408,7 @@ int NativeObjectNewIndex(lua_State* state)
             transform->RemoveParent();
             return 0;
         }
-        auto* parent = dynamic_cast<NLS::Engine::Components::TransformComponent*>(NativeObjectPointer(state, 3));
+        auto* parent = dynamic_cast<NLS::Engine::TransformComponent*>(NativeObjectPointer(state, 3));
         if (!parent)
             return luaL_error(state, "parent assignment requires a Transform or nil.");
         transform->SetParent(*parent);
@@ -1415,7 +1416,7 @@ int NativeObjectNewIndex(lua_State* state)
     }
     if (std::strcmp(key, "localPosition") == 0 || std::strcmp(key, "position") == 0)
     {
-        auto* transform = dynamic_cast<NLS::Engine::Components::TransformComponent*>(object);
+        auto* transform = dynamic_cast<NLS::Engine::TransformComponent*>(object);
         NLS::Maths::Vector3 value;
         if (!transform || !ReadVector3(state, 3, value))
             return luaL_error(state, "Native localPosition assignment requires a Transform and {x,y,z} table.");
@@ -1427,7 +1428,7 @@ int NativeObjectNewIndex(lua_State* state)
     }
     if (std::strcmp(key, "localRotation") == 0 || std::strcmp(key, "rotation") == 0)
     {
-        auto* transform = dynamic_cast<NLS::Engine::Components::TransformComponent*>(object);
+        auto* transform = dynamic_cast<NLS::Engine::TransformComponent*>(object);
         NLS::Maths::Quaternion value;
         if (!transform || !ReadQuaternion(state, 3, value))
             return luaL_error(state, "Native localRotation assignment requires a Transform and {x,y,z,w} table.");
@@ -1581,6 +1582,7 @@ ScriptStatus LuaScriptBackend::Initialize(const ScriptApiDatabase& api)
     lua_pushcfunction(m_state, &NativeAddComponent);
     lua_setfield(m_state, -2, "AddComponent");
     lua_setglobal(m_state, "Nullus");
+    InstallEcsLuaBindings(m_state);
     if (luaL_dostring(m_state, R"lua(
 local I = Nullus.Input
 I.ActionPhase = {Started=0,Pressed=1,Released=2,Performed=3,Canceled=4,ValueChanged=5}
@@ -2150,7 +2152,27 @@ ScriptStatus LuaScriptBackend::LoadModule(const ScriptAsset& asset, Artifact& ou
         lua_settop(m_state, 0);
         return ScriptStatus::Error(ScriptStatusCode::CompilationFailed, "A Lua ScriptAsset must return a module table.");
     }
-    output = {asset, asset.contentHash != 0 ? asset.contentHash : MakeScriptContentHash(asset.sourceText), luaL_ref(m_state, LUA_REGISTRYINDEX)};
+    ScriptTypeDescriptor descriptor;
+    if (const auto* schema = m_api.FindType(asset.scriptType))
+        descriptor = *schema;
+    descriptor.id = asset.scriptType;
+    if (descriptor.name.empty())
+        descriptor.name = std::filesystem::path(asset.sourcePath).stem().string();
+    // Module metadata stays on the active artifact, so rejected reloads retain
+    // the old icon along with the old script prototype.
+    lua_pushliteral(m_state, "__icon");
+    lua_rawget(m_state, -2);
+    if (!lua_isnil(m_state, -1) && lua_type(m_state, -1) != LUA_TSTRING)
+    {
+        lua_pop(m_state, 2);
+        return ScriptStatus::Error(ScriptStatusCode::CompilationFailed,
+            "Lua __icon metadata must be a registered editor icon id string.");
+    }
+    if (lua_type(m_state, -1) == LUA_TSTRING)
+        descriptor.iconId = lua_tostring(m_state, -1);
+    lua_pop(m_state, 1);
+    output = {asset, asset.contentHash != 0 ? asset.contentHash : MakeScriptContentHash(asset.sourceText),
+        luaL_ref(m_state, LUA_REGISTRYINDEX), std::move(descriptor)};
     return ScriptStatus::Ok();
 #endif
 }
@@ -2204,7 +2226,17 @@ ScriptStatus LuaScriptBackend::LoadScript(const ScriptAsset& asset)
     return ScriptStatus::Ok();
 }
 
-ScriptStatus LuaScriptBackend::UnloadScript(const NLS::Core::Assets::AssetId& assetId)
+const ScriptTypeDescriptor* LuaScriptBackend::FindScriptType(const ScriptTypeId id) const
+{
+    if (id == 0)
+        return nullptr;
+    for (const auto& [assetId, artifact] : m_artifacts)
+        if (artifact.descriptor.id == id)
+            return &artifact.descriptor;
+    return nullptr;
+}
+
+ScriptStatus LuaScriptBackend::UnloadScript(const NLS::Core::AssetId& assetId)
 {
     const auto pending = m_pendingArtifacts.find(assetId);
     if (pending != m_pendingArtifacts.end())
@@ -2251,7 +2283,7 @@ ScriptStatus LuaScriptBackend::CreateInstance(const ScriptAsset& asset, NativeOb
         auto* gameObject = dynamic_cast<NLS::Engine::GameObject*>(native);
         if (!gameObject)
         {
-            if (auto* component = dynamic_cast<NLS::Engine::Components::Component*>(native))
+            if (auto* component = dynamic_cast<NLS::Engine::Component*>(native))
                 gameObject = component->gameobject();
         }
         if (gameObject)
@@ -2383,7 +2415,7 @@ ScriptStatus LuaScriptBackend::InvokeLua(ScriptInstanceHandle instance, ScriptCa
         if(callback<=ScriptCallback::OnCollisionExit)
         {
             lua_createtable(m_state,0,2);PushNativeObject(m_state,other);lua_setfield(m_state,-2,"collider");
-            auto* component=dynamic_cast<NLS::Engine::Components::Component*>(NLS::Object::IDToPointerNoThreadCheck(other.GetInstanceId()));
+            auto* component=dynamic_cast<NLS::Engine::Component*>(NLS::Object::IDToPointerNoThreadCheck(other.GetInstanceId()));
             if(component&&component->gameobject()){PushNativeObject(m_state,NativeObjectHandle::FromInstanceId(component->gameobject()->GetInstanceID()));lua_setfield(m_state,-2,"gameObject");}
         }
         else PushNativeObject(m_state,other);
@@ -2402,7 +2434,7 @@ ScriptStatus LuaScriptBackend::InvokeLua(ScriptInstanceHandle instance, ScriptCa
 #endif
 }
 
-ScriptStatus LuaScriptBackend::Reload(const NLS::Core::Assets::AssetId& assetId, const ScriptApiDatabase& api)
+ScriptStatus LuaScriptBackend::Reload(const NLS::Core::AssetId& assetId, const ScriptApiDatabase& api)
 {
     if (!m_initialized)
         return ScriptStatus::Error(ScriptStatusCode::BackendClosed, "Lua state is not initialized.");
@@ -2524,8 +2556,9 @@ bool LuaScriptBackend::ReadValue(lua_State* state, int index, const ScriptType& 
         if (!lua_isinteger(state, index)) return false;
         switch (expected.kind) { case ScriptValueKind::Int8: output = static_cast<int8_t>(lua_tointeger(state,index)); break; case ScriptValueKind::Int16: output = static_cast<int16_t>(lua_tointeger(state,index)); break; case ScriptValueKind::Int32: output = static_cast<int32_t>(lua_tointeger(state,index)); break; default: output = static_cast<int64_t>(lua_tointeger(state,index)); break; } return true;
     case ScriptValueKind::UInt8: case ScriptValueKind::UInt16: case ScriptValueKind::UInt32: case ScriptValueKind::UInt64:
+    case ScriptValueKind::Character:
         if (!lua_isinteger(state, index) || lua_tointeger(state,index) < 0) return false;
-        switch (expected.kind) { case ScriptValueKind::UInt8: output = static_cast<uint8_t>(lua_tointeger(state,index)); break; case ScriptValueKind::UInt16: output = static_cast<uint16_t>(lua_tointeger(state,index)); break; case ScriptValueKind::UInt32: output = static_cast<uint32_t>(lua_tointeger(state,index)); break; default: output = static_cast<uint64_t>(lua_tointeger(state,index)); break; } return true;
+        switch (expected.kind) { case ScriptValueKind::UInt8: output = static_cast<uint8_t>(lua_tointeger(state,index)); break; case ScriptValueKind::UInt16: case ScriptValueKind::Character: output = static_cast<uint16_t>(lua_tointeger(state,index)); break; case ScriptValueKind::UInt32: output = static_cast<uint32_t>(lua_tointeger(state,index)); break; default: output = static_cast<uint64_t>(lua_tointeger(state,index)); break; } return true;
     case ScriptValueKind::Float: output = static_cast<float>(luaL_checknumber(state, index)); return true;
     case ScriptValueKind::Double: output = static_cast<double>(luaL_checknumber(state, index)); return true;
     case ScriptValueKind::ObjectReference:

@@ -74,22 +74,26 @@ public sealed class Gradient
     public GradientColorKey[] ColorKeys { get; set; } = Array.Empty<GradientColorKey>();
     public GradientAlphaKey[] AlphaKeys { get; set; } = Array.Empty<GradientAlphaKey>();
     public int Mode { get; set; }
+    public int ColorSpace { get; set; }
 
     public Gradient() { }
 
     public Gradient(
         IEnumerable<GradientColorKey> colorKeys,
         IEnumerable<GradientAlphaKey> alphaKeys,
-        int mode = 0)
+        int mode = 0,
+        int colorSpace = 0)
     {
         ColorKeys = colorKeys?.ToArray() ?? throw new ArgumentNullException(nameof(colorKeys));
         AlphaKeys = alphaKeys?.ToArray() ?? throw new ArgumentNullException(nameof(alphaKeys));
         Mode = mode;
+        ColorSpace = colorSpace;
     }
 
     public GradientColorKey[] colorKeys { get => ColorKeys; set => ColorKeys = value ?? Array.Empty<GradientColorKey>(); }
     public GradientAlphaKey[] alphaKeys { get => AlphaKeys; set => AlphaKeys = value ?? Array.Empty<GradientAlphaKey>(); }
     public int mode { get => Mode; set => Mode = value; }
+    public int colorSpace { get => ColorSpace; set => ColorSpace = value; }
 }
 
 public sealed class ExposedReference<T> where T : NativeObject
@@ -166,7 +170,7 @@ public static class SerializedSpecialValueCodec
         ArgumentNullException.ThrowIfNull(value);
         var colors = value.ColorKeys ?? Array.Empty<GradientColorKey>();
         var alphas = value.AlphaKeys ?? Array.Empty<GradientAlphaKey>();
-        var bytes = new byte[checked(4 + colors.Length * 20 + 4 + alphas.Length * 8 + 4)];
+        var bytes = new byte[checked(4 + colors.Length * 20 + 4 + alphas.Length * 8 + 8)];
         var offset = 0;
         BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(offset, 4), checked((uint)colors.Length));
         offset += 4;
@@ -186,6 +190,8 @@ public static class SerializedSpecialValueCodec
             WriteSingle(bytes, ref offset, key.Time);
         }
         BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(offset, 4), value.Mode);
+        offset += 4;
+        BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(offset, 4), value.ColorSpace);
         return bytes;
     }
 
@@ -218,9 +224,15 @@ public static class SerializedSpecialValueCodec
                 return false;
             alphas[index] = new GradientAlphaKey(alpha, time);
         }
-        if (!TryReadInt32(bytes, ref offset, out var mode) || offset != bytes.Length)
+        if (!TryReadInt32(bytes, ref offset, out var mode))
             return false;
-        value = new Gradient(colors, alphas, mode);
+        var colorSpace = 0;
+        if (offset < bytes.Length &&
+            (!TryReadInt32(bytes, ref offset, out colorSpace) || offset != bytes.Length))
+            return false;
+        if (offset != bytes.Length)
+            return false;
+        value = new Gradient(colors, alphas, mode, colorSpace);
         return true;
     }
 

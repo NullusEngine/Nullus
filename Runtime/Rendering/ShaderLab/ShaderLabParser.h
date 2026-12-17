@@ -6,7 +6,7 @@
 
 #include "Rendering/ShaderLab/ShaderLabTypes.h"
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     struct ShaderLabPassRuntime;
 

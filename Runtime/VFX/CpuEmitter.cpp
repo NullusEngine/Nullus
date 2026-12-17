@@ -54,13 +54,13 @@ bool CpuEmitter::Initialize(const EmitterAsset& asset, Program spawn, Program up
     { error = "CPU emitter requires scalar Age and Lifetime attributes"; return false; }
     EmissionScheduler emission;
     if (!emission.Initialize(asset,error)) return false;
-    Detail::ParameterTypes types;
-    if (!Detail::AddParameterTypes(types, parameters, error) || !Detail::AddParameterTypes(types, spawn, error) || !Detail::AddParameterTypes(types, update, error) || !Detail::AddParameterTypes(types, emitterUpdate, error) || !Detail::AddParameterTypes(types, emitterCollision, error) || !Detail::AddParameterTypes(types, emitterSpawn, error))
+    ParameterTypes types;
+    if (!AddParameterTypes(types, parameters, error) || !AddParameterTypes(types, spawn, error) || !AddParameterTypes(types, update, error) || !AddParameterTypes(types, emitterUpdate, error) || !AddParameterTypes(types, emitterCollision, error) || !AddParameterTypes(types, emitterSpawn, error))
         return false;
     for (const auto& event : emitterEvents)
-        if (!Detail::AddParameterTypes(types,event,error)) return false;
+        if (!AddParameterTypes(types,event,error)) return false;
     for (const auto& event : emitterEventParticles)
-        if (!Detail::AddParameterTypes(types,event,error)) return false;
+        if (!AddParameterTypes(types,event,error)) return false;
     m_parameterTypes = std::move(types); m_parameters.clear();
     for (const auto& parameter : parameters) m_parameters[parameter.name] = parameter.value;
     if (!m_emitterScript.Initialize(asset.emitterAttributes, emitterUpdate, emitterSpawn))
@@ -88,11 +88,11 @@ bool CpuEmitter::Initialize(const EmitterAsset& asset, Program spawn, Program up
     m_update = std::move(update);
     m_data = std::move(candidate);
     m_emission = std::move(emission);
-    if (!Typed::ValidateBytecodeProgram(m_spawn, m_typedTypes, error) || !Typed::ValidateBytecodeProgram(m_update, m_typedTypes, error) || !Typed::BindBytecodeAttributes(m_spawn, m_data, m_spawnBindings, error) || !Typed::BindBytecodeAttributes(m_update, m_data, m_updateBindings, error))
+    if (!ValidateBytecodeProgram(m_spawn, m_typedTypes, error) || !ValidateBytecodeProgram(m_update, m_typedTypes, error) || !BindBytecodeAttributes(m_spawn, m_data, m_spawnBindings, error) || !BindBytecodeAttributes(m_update, m_data, m_updateBindings, error))
         return false;
     m_eventParticleBindings.assign(m_eventParticlePrograms.size(), {});
     for (size_t index = 0; index < m_eventParticlePrograms.size(); ++index)
-        if (!Typed::ValidateBytecodeProgram(m_eventParticlePrograms[index], m_typedTypes, error) || !Typed::BindBytecodeAttributes(m_eventParticlePrograms[index], m_data, m_eventParticleBindings[index], error))
+        if (!ValidateBytecodeProgram(m_eventParticlePrograms[index], m_typedTypes, error) || !BindBytecodeAttributes(m_eventParticlePrograms[index], m_data, m_eventParticleBindings[index], error))
             return false;
 
     m_ageAttribute = age;
@@ -159,7 +159,7 @@ void CpuEmitter::SetCameraContext(const CameraContext& camera)
 
 bool CpuEmitter::SetParameter(std::string name, Value value)
 {
-    if (!Detail::ValidParameter(m_parameterTypes,name,value)) return false;
+    if (!ValidParameter(m_parameterTypes,name,value)) return false;
     m_parameters.insert_or_assign(std::move(name),value);
     return true;
 }
@@ -205,8 +205,8 @@ bool CpuEmitter::AdvanceParticles(uint32_t first, uint32_t count, float deltaTim
         uint32_t lanes = 1u;
         // Only the general Jobs pool may serve CPU particle fan-out: reusing the
         // rendering TaskGraph would put simulation work on the render lanes.
-        if (NLS::Base::Jobs::IsJobSystemInitialized())
-            lanes = (std::max)(1u,NLS::Base::Jobs::GetJobWorkerCount()+1u);
+        if (NLS::Base::IsJobSystemInitialized())
+            lanes = (std::max)(1u,NLS::Base::GetJobWorkerCount()+1u);
         const auto tasks = ResolveParallelTaskCount(count,lanes);
         const auto outcome = tasks > 1u ? AdvanceParticlesParallel(count,deltaTime,tasks) : ParallelAdvanceOutcome::Unavailable;
         if (outcome == ParallelAdvanceOutcome::Completed)
@@ -222,10 +222,10 @@ bool CpuEmitter::AdvanceParticles(uint32_t first, uint32_t count, float deltaTim
     return true;
 }
 
-bool CpuEmitter::ExecuteTyped(const Typed::BytecodeProgram& program,uint32_t first,uint32_t count,
+bool CpuEmitter::ExecuteTyped(const BytecodeProgram& program,uint32_t first,uint32_t count,
     float deltaTime,uint32_t spawnIndex,std::span<const int32_t> bindings)
 {
-    Typed::BytecodeExecutionContext context;
+    BytecodeExecutionContext context;
     context.types = &m_typedTypes;
     context.boundParameters = &m_parameters;
     context.attributeBindings.assign(bindings.begin(),bindings.end());
@@ -234,7 +234,7 @@ bool CpuEmitter::ExecuteTyped(const Typed::BytecodeProgram& program,uint32_t fir
     context.tick = m_statistics.simulationSteps;
     context.spawnIndex = spawnIndex;
     std::string error;
-    return Typed::ExecuteBytecodeParticles(program,m_data,first,count,context,error);
+    return ExecuteBytecodeParticles(program,m_data,first,count,context,error);
 }
 
 bool CpuEmitter::AdvanceParticleRange(uint32_t first, uint32_t count, float deltaTime,
@@ -265,7 +265,7 @@ CpuEmitter::ParallelAdvanceOutcome CpuEmitter::AdvanceParticlesParallel(uint32_t
 {
     ParallelRangeState state;
     const auto rangeSize = (count+taskCount-1u)/taskCount;
-    struct RangeJob final : NLS::Base::Jobs::IJobParallelFor
+    struct RangeJob final : NLS::Base::IJobParallelFor
     {
         CpuEmitter* emitter = nullptr;
         uint32_t count = 0u, rangeSize = 0u;
@@ -279,18 +279,18 @@ CpuEmitter::ParallelAdvanceOutcome CpuEmitter::AdvanceParticlesParallel(uint32_t
             (void)emitter->AdvanceParticleRange(begin, end - begin, deltaTime, state);
         }
     };
-    if (!NLS::Base::Jobs::IsJobSystemInitialized() || NLS::Base::Jobs::GetJobWorkerCount() == 0u)
+    if (!NLS::Base::IsJobSystemInitialized() || NLS::Base::GetJobWorkerCount() == 0u)
         return ParallelAdvanceOutcome::Unavailable;
 
     RangeJob job;
     job.emitter = this; job.count = count; job.rangeSize = rangeSize; job.deltaTime = deltaTime; job.state = &state;
-    NLS::Base::Jobs::JobParallelForScheduleOptions options;
+    NLS::Base::JobParallelForScheduleOptions options;
     options.batchSize = 1u; options.debugName = "VfxCpuParticleUpdate";
-    auto handle = NLS::Base::Jobs::ScheduleParallelFor(job,taskCount,options);
+    auto handle = NLS::Base::ScheduleParallelFor(job,taskCount,options);
     if (handle.id == 0u)
         return ParallelAdvanceOutcome::Unavailable;
 
-    NLS::Base::Jobs::Complete(handle);
+    NLS::Base::Complete(handle);
     m_lastParallelScheduler = ParallelScheduler::Jobs;
     m_lastParallelTaskCount = taskCount;
     return state.failed.load(std::memory_order_acquire) ? ParallelAdvanceOutcome::Failed : ParallelAdvanceOutcome::Completed;
@@ -432,7 +432,7 @@ bool CpuEmitter::ReceiveEvents(size_t handler, std::span<const ParticleEvent> ev
         context.tick = event.particleId;
         context.parameters = &parameters;
         std::string error;
-        return Typed::ExecuteParticleProgram(program, m_data, particle, 1, context, error, m_eventParticleBindings[handler]);
+        return ExecuteParticleProgram(program, m_data, particle, 1, context, error, m_eventParticleBindings[handler]);
     };
     const auto evaluateHandler = [&](const ParticleEvent& event, uint32_t& count, float& age, Value& position, Value& velocity) -> bool
     {

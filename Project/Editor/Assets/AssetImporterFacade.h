@@ -6,7 +6,7 @@
 #include "Assets/AssetMeta.h"
 #include "Assets/AssetImporterSettings.h"
 #include "Assets/ImportProgressTracker.h"
-#include "Assets/SourceAssetDatabase.h"
+#include "Assets/SourceAssetDB.h"
 
 #include <filesystem>
 #include <functional>
@@ -18,12 +18,12 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 struct LargeSceneSettings;
 }
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 class ResidentPrefabPreviewRegistry;
 
@@ -31,17 +31,17 @@ struct ExternalObjectRemap
 {
     std::string sourceObjectKey;
     std::string sourceObjectType;
-    NLS::Core::Assets::AssetId targetAssetId;
+    NLS::Core::AssetId targetAssetId;
     std::string targetSubAssetKey;
 };
 
 struct ImporterRecord
 {
     std::string assetPath;
-    NLS::Core::Assets::AssetId assetId;
+    NLS::Core::AssetId assetId;
     std::string importerId;
     uint32_t importerVersion = 1u;
-    NLS::Core::Assets::AssetType assetType = NLS::Core::Assets::AssetType::Unknown;
+    NLS::Core::AssetType assetType = NLS::Core::AssetType::Unknown;
     std::map<std::string, std::string> serializedSettings;
     bool dirty = false;
 };
@@ -55,10 +55,10 @@ struct AssetPostprocessDiagnostic
 struct AssetPostprocessContext
 {
     std::string assetPath;
-    std::vector<NLS::Core::Assets::AssetDependencyRecord> dependencies;
+    std::vector<NLS::Core::AssetDependencyRecord> dependencies;
     std::vector<AssetPostprocessDiagnostic> diagnostics;
 
-    void DeclareDependency(NLS::Core::Assets::AssetDependencyRecord dependency);
+    void DeclareDependency(NLS::Core::AssetDependencyRecord dependency);
     void EmitDiagnostic(std::string code, std::string message);
 };
 
@@ -74,7 +74,7 @@ struct AssetPostprocessor
 struct AssetPostprocessResult
 {
     std::string versionToken;
-    std::vector<NLS::Core::Assets::AssetDependencyRecord> dependencies;
+    std::vector<NLS::Core::AssetDependencyRecord> dependencies;
     std::vector<AssetPostprocessDiagnostic> diagnostics;
 };
 
@@ -150,7 +150,7 @@ public:
     bool SaveAndReimport(const std::string& assetPath, const EditorImportBudgetRequest& budgetRequest);
 
     static EditorImportBudgetSnapshot MakeEditorImportBudget(
-        const NLS::Engine::Rendering::LargeSceneSettings& settings);
+        const NLS::Engine::LargeSceneSettings& settings);
     void SetEditorImportBudget(EditorImportBudgetSnapshot budget);
     [[nodiscard]] EditorImportBudgetSnapshot GetEditorImportBudgetSnapshot() const;
     [[nodiscard]] EditorImportBudgetAdmission TryReserveEditorImportBudget(
@@ -165,7 +165,7 @@ public:
     std::optional<TextureImporterSettings> GetTextureImporterSettings(const std::string& assetPath) const;
 
     size_t GetQueuedReimportCount() const;
-    const NLS::Core::Assets::AssetDiagnostics& GetDiagnostics() const;
+    const NLS::Core::AssetDiagnostics& GetDiagnostics() const;
     static bool IsReimportInProgress(const std::string& assetPath);
     static std::unique_ptr<ScopedReimportInProgress> MarkReimportInProgressForTesting(const std::string& assetPath);
 
@@ -176,10 +176,10 @@ private:
 
     std::filesystem::path ResolveAssetPath(const std::string& assetPath) const;
     std::string ToEditorAssetPath(const std::filesystem::path& absolutePath) const;
-    const NLS::Core::Assets::SourceAssetRecord* FindRecordByEditorAssetPath(const std::string& assetPath) const;
-    bool IsWritableAssetRecord(const NLS::Core::Assets::SourceAssetRecord& record) const;
-    std::optional<NLS::Core::Assets::AssetMeta> LoadMetaForPath(const std::string& assetPath) const;
-    bool SaveMetaForPath(const std::string& assetPath, NLS::Core::Assets::AssetMeta meta);
+    const NLS::Core::SourceAssetRecord* FindRecordByEditorAssetPath(const std::string& assetPath) const;
+    bool IsWritableAssetRecord(const NLS::Core::SourceAssetRecord& record) const;
+    std::optional<NLS::Core::AssetMeta> LoadMetaForPath(const std::string& assetPath) const;
+    bool SaveMetaForPath(const std::string& assetPath, NLS::Core::AssetMeta meta);
     bool SaveAndReimport(const std::string& assetPath, ImportProgressTracker* progressTracker);
     [[nodiscard]] EditorImportBudgetAdmission TryReserveEditorImportBudgetInternal(
         const EditorImportBudgetRequest& request,
@@ -188,9 +188,9 @@ private:
     void RebuildPathIndex();
 
     std::vector<EditorAssetRoot> m_roots;
-    NLS::Core::Assets::SourceAssetDatabase m_sourceDatabase;
-    NLS::Core::Assets::AssetDiagnostics m_diagnostics;
-    std::map<std::string, NLS::Core::Assets::AssetId> m_idByEditorPath;
+    NLS::Core::SourceAssetDBRefreshResult m_sourceDatabase;
+    NLS::Core::AssetDiagnostics m_diagnostics;
+    std::map<std::string, NLS::Core::AssetId> m_idByEditorPath;
     std::vector<std::string> m_dirtyAssets;
     std::vector<std::string> m_queuedReimports;
     std::shared_ptr<ResidentPrefabPreviewRegistry> m_residentPrefabPreviewRegistry;

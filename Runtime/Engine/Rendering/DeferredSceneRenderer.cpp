@@ -1,5 +1,6 @@
 #include "Rendering/DeferredSceneRenderer.h"
 #include "Rendering/EngineFrameObjectBindingProvider.h"
+#include "Rendering/EngineDrawableDescriptor.h"
 #include "Rendering/SceneLightingProvider.h"
 
 #include <fg/Blackboard.hpp>
@@ -9,6 +10,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <span>
 #include <stdexcept>
@@ -24,6 +27,7 @@
 #include <Rendering/FrameGraph/ExternalResourceBridge.h>
 #include <Rendering/FrameGraph/FrameGraphExecutionContext.h>
 #include <Rendering/FrameGraph/FrameGraphExecutionPlan.h>
+#include <Rendering/FrameGraph/RdgParityCheck.h>
 #include <Rendering/FrameGraph/SceneRenderGraphBuilder.h>
 #include <Rendering/Geometry/Vertex.h>
 #include <Rendering/RHI/BindingPointMap.h>
@@ -50,7 +54,7 @@
 
 namespace
 {
-	using LightingDescriptor = NLS::Render::Data::LightingDescriptor;
+	using LightingDescriptor = NLS::Render::LightingDescriptor;
 	constexpr size_t kMaterialResolveCacheMaxEntries = 1024u;
 
 	template <typename Cache>
@@ -62,10 +66,10 @@ namespace
 
 		struct CaptureFrameSlotScope
 		{
-			NLS::Render::Core::FrameObjectBindingProvider* provider = nullptr;
+			NLS::Render::FrameObjectBindingProvider* provider = nullptr;
 
 			CaptureFrameSlotScope(
-				NLS::Render::Core::FrameObjectBindingProvider* p_provider,
+				NLS::Render::FrameObjectBindingProvider* p_provider,
 					const size_t slotIndex, const std::function<void(size_t)>& bind)
 				: provider(p_provider)
 			{
@@ -83,14 +87,14 @@ namespace
 			CaptureFrameSlotScope& operator=(const CaptureFrameSlotScope&) = delete;
 		};
 
-	std::span<const NLS::Render::RHI::TextureFormat> GetDeferredGBufferColorFormats()
+	std::span<const NLS::Render::TextureFormat> GetDeferredGBufferColorFormats()
 	{
-		return NLS::Render::FrameGraph::kDeferredGBufferColorFormats;
+		return NLS::Render::kDeferredGBufferColorFormats;
 	}
 
-	NLS::Render::Geometry::Vertex MakeFullscreenVertex(float x, float y, float u, float v)
+	NLS::Render::Vertex MakeFullscreenVertex(float x, float y, float u, float v)
 	{
-		NLS::Render::Geometry::Vertex vertex{};
+		NLS::Render::Vertex vertex{};
 		vertex.position[0] = x;
 		vertex.position[1] = y;
 		vertex.position[2] = 0.0f;
@@ -144,7 +148,7 @@ namespace
 	std::string ResolveEngineShaderPath(const std::string& fileName)
 	{
 		const auto trustedPath =
-			NLS::Render::Resources::Loaders::ShaderLoader::ResolveTrustedBuiltInEngineShaderPath(fileName);
+			NLS::Render::ShaderLoader::ResolveTrustedBuiltInEngineShaderPath(fileName);
 		if (!trustedPath.empty())
 			return trustedPath;
 
@@ -152,14 +156,14 @@ namespace
 	}
 
 	const std::any* FindMaterialParameter(
-		const NLS::Render::Resources::Material& material,
+		const NLS::Render::Material& material,
 		const char* name)
 	{
 		return material.GetParameterBlock().TryGet(name);
 	}
 
 	void SetMaterialParameter(
-		NLS::Render::Resources::Material& target,
+		NLS::Render::Material& target,
 		const char* targetName,
 		const std::any& value)
 	{
@@ -167,9 +171,9 @@ namespace
 	}
 
 	void CopyMaterialParameterIfPresent(
-		NLS::Render::Resources::Material& target,
+		NLS::Render::Material& target,
 		const char* targetName,
-		const NLS::Render::Resources::Material& source,
+		const NLS::Render::Material& source,
 		const char* sourceName)
 	{
 		if (const auto* value = FindMaterialParameter(source, sourceName); value != nullptr)
@@ -177,9 +181,9 @@ namespace
 	}
 
 	void CopyMaterialParameterAndTexturePathIfPresent(
-		NLS::Render::Resources::Material& target,
+		NLS::Render::Material& target,
 		const char* targetName,
-		const NLS::Render::Resources::Material& source,
+		const NLS::Render::Material& source,
 		const char* sourceName)
 	{
 		const auto* value = FindMaterialParameter(source, sourceName);
@@ -196,8 +200,8 @@ namespace
 	}
 
 	void EnsureDeferredLightingSkyParameters(
-		NLS::Render::Resources::Material& lightingMaterial,
-		const NLS::Render::Resources::Material* skyboxMaterial)
+		NLS::Render::Material& lightingMaterial,
+		const NLS::Render::Material* skyboxMaterial)
 	{
 		if (skyboxMaterial != nullptr)
 		{
@@ -238,12 +242,12 @@ namespace
 			color.w == 0.0f;
 	}
 
-	bool IsDeviceLostReadbackFailure(const NLS::Render::RHI::RHIReadbackResult& result)
+	bool IsDeviceLostReadbackFailure(const NLS::Render::RHIReadbackResult& result)
 	{
 		if (result.Succeeded())
 			return false;
 
-		return result.code == NLS::Render::RHI::RHIReadbackStatusCode::DeviceLost ||
+		return result.code == NLS::Render::RHIReadbackStatusCode::DeviceLost ||
 			result.message.find("device removed") != std::string::npos ||
 			result.message.find("device removed/lost") != std::string::npos ||
 			result.message.find("device is lost") != std::string::npos;
@@ -254,7 +258,7 @@ namespace
 		return message.find("previous async readback has not been completed") != std::string::npos;
 	}
 
-	void EnsureDeferredGBufferFallbackParameters(NLS::Render::Resources::Material& target)
+	void EnsureDeferredGBufferFallbackParameters(NLS::Render::Material& target)
 	{
 		const auto& parameters = target.GetParameterBlock();
 		auto* albedo = parameters.TryGet("u_Albedo");
@@ -304,11 +308,11 @@ namespace
 		})
 		{
 			if (!parameters.Contains(textureName))
-				target.SetRawParameter(textureName, static_cast<NLS::Render::Resources::Texture2D*>(nullptr));
+				target.SetRawParameter(textureName, static_cast<NLS::Render::Texture2D*>(nullptr));
 		}
 	}
 
-	void EnsureDeferredDecalFallbackParameters(NLS::Render::Resources::Material& target)
+	void EnsureDeferredDecalFallbackParameters(NLS::Render::Material& target)
 	{
 		const auto& parameters = target.GetParameterBlock();
 		const auto* albedo = parameters.TryGet("u_Albedo");
@@ -320,23 +324,23 @@ namespace
 		for (const char* textureName : {"u_AlbedoMap", "u_OpacityMap"})
 		{
 			if (!parameters.Contains(textureName))
-				target.SetRawParameter(textureName, static_cast<NLS::Render::Resources::Texture2D*>(nullptr));
+				target.SetRawParameter(textureName, static_cast<NLS::Render::Texture2D*>(nullptr));
 		}
 	}
 
 	bool MaterialHasTextureParameter(
-		const NLS::Render::Resources::Material& material,
+		const NLS::Render::Material& material,
 		const char* textureName)
 	{
 		const auto* value = material.GetParameterBlock().TryGet(textureName);
 		return value != nullptr &&
-			value->type() == typeid(NLS::Render::Resources::Texture2D*) &&
-			std::any_cast<NLS::Render::Resources::Texture2D*>(*value) != nullptr;
+			value->type() == typeid(NLS::Render::Texture2D*) &&
+			std::any_cast<NLS::Render::Texture2D*>(*value) != nullptr;
 	}
 
 	void SubmitMeshDraw(
-		const std::shared_ptr<NLS::Render::RHI::RHICommandBuffer>& commandBuffer,
-		const std::shared_ptr<NLS::Render::RHI::RHIMesh>& rhiMesh,
+		const std::shared_ptr<NLS::Render::RHICommandBuffer>& commandBuffer,
+		const std::shared_ptr<NLS::Render::RHIMesh>& rhiMesh,
 		const uint32_t instanceCount)
 	{
 		if (commandBuffer == nullptr || rhiMesh == nullptr || rhiMesh->GetVertexBuffer() == nullptr)
@@ -358,44 +362,44 @@ namespace
 			commandBuffer->Draw(vertexCount, instanceCount, 0, 0);
 	}
 
-	NLS::Render::Resources::MaterialPipelineStateOverrides BuildGBufferMaterialOverrides(
-		const NLS::Render::Resources::Material& sourceMaterial)
+	NLS::Render::MaterialPipelineStateOverrides BuildGBufferMaterialOverrides(
+		const NLS::Render::Material& sourceMaterial)
 	{
-		NLS::Render::Resources::MaterialPipelineStateOverrides overrides;
+		NLS::Render::MaterialPipelineStateOverrides overrides;
 		overrides.depthTest = sourceMaterial.HasDepthTest();
 		overrides.depthWrite = sourceMaterial.HasDepthWriting();
 		overrides.colorWrite = true;
 		overrides.SetColorFormats(GetDeferredGBufferColorFormats());
 		overrides.hasDepthAttachment = true;
-		overrides.depthFormat = NLS::Render::FrameGraph::kDeferredGBufferDepthFormat;
+		overrides.depthFormat = NLS::Render::kDeferredGBufferDepthFormat;
 		overrides.sampleCount = 1u;
 		overrides.culling = sourceMaterial.HasBackfaceCulling() || sourceMaterial.HasFrontfaceCulling();
 		overrides.cullFace = sourceMaterial.HasBackfaceCulling() && sourceMaterial.HasFrontfaceCulling()
-			? NLS::Render::Settings::ECullFace::FRONT_AND_BACK
+			? NLS::Render::ECullFace::FRONT_AND_BACK
 			: sourceMaterial.HasFrontfaceCulling()
-				? NLS::Render::Settings::ECullFace::FRONT
-				: NLS::Render::Settings::ECullFace::BACK;
+				? NLS::Render::ECullFace::FRONT
+				: NLS::Render::ECullFace::BACK;
 		return overrides;
 	}
 
-	NLS::Render::Resources::MaterialPipelineStateOverrides BuildDeferredDecalMaterialOverrides(
-		const NLS::Render::Resources::Material& sourceMaterial)
+	NLS::Render::MaterialPipelineStateOverrides BuildDeferredDecalMaterialOverrides(
+		const NLS::Render::Material& sourceMaterial)
 	{
 		auto overrides = BuildGBufferMaterialOverrides(sourceMaterial);
-		constexpr auto kDeferredDecalColorWriteMask = NLS::Render::RHI::RHIColorWriteMask::Red |
-			NLS::Render::RHI::RHIColorWriteMask::Green |
-			NLS::Render::RHI::RHIColorWriteMask::Blue;
-		NLS::Render::RHI::RHIRenderTargetBlendStateDesc blendedTarget;
+		constexpr auto kDeferredDecalColorWriteMask = NLS::Render::RHIColorWriteMask::Red |
+			NLS::Render::RHIColorWriteMask::Green |
+			NLS::Render::RHIColorWriteMask::Blue;
+		NLS::Render::RHIRenderTargetBlendStateDesc blendedTarget;
 		blendedTarget.blendEnable = true;
 		blendedTarget.colorWriteMask = kDeferredDecalColorWriteMask;
-		NLS::Render::RHI::RHIRenderTargetBlendStateDesc suppressedTarget;
+		NLS::Render::RHIRenderTargetBlendStateDesc suppressedTarget;
 		suppressedTarget.blendEnable = false;
-		suppressedTarget.colorWriteMask = NLS::Render::RHI::RHIColorWriteMask::None;
+		suppressedTarget.colorWriteMask = NLS::Render::RHIColorWriteMask::None;
 		std::array<
-			NLS::Render::RHI::RHIRenderTargetBlendStateDesc,
-			NLS::Render::FrameGraph::kDeferredGBufferColorAttachmentCount> decalTargets {};
+			NLS::Render::RHIRenderTargetBlendStateDesc,
+			NLS::Render::kDeferredGBufferColorAttachmentCount> decalTargets {};
 		decalTargets.fill(suppressedTarget);
-		decalTargets[NLS::Render::FrameGraph::kDeferredGBufferAlbedoColorAttachmentIndex] = blendedTarget;
+		decalTargets[NLS::Render::kDeferredGBufferAlbedoColorAttachmentIndex] = blendedTarget;
 		overrides.depthTest = true;
 		overrides.depthWrite = false;
 		overrides.blending = true;
@@ -406,13 +410,13 @@ namespace
 		return overrides;
 	}
 
-	NLS::Render::Settings::EComparaisonAlgorithm GetDeferredDecalDepthCompare()
+	NLS::Render::EComparaisonAlgorithm GetDeferredDecalDepthCompare()
 	{
-		return NLS::Render::Settings::EComparaisonAlgorithm::LESS_EQUAL;
+		return NLS::Render::EComparaisonAlgorithm::LESS_EQUAL;
 	}
 
-	NLS::Engine::Rendering::DeferredSceneRenderer::GBufferMaterialSyncStamp BuildGBufferMaterialSyncStamp(
-		const NLS::Render::Resources::Material& sourceMaterial)
+	NLS::Engine::DeferredSceneRenderer::GBufferMaterialSyncStamp BuildGBufferMaterialSyncStamp(
+		const NLS::Render::Material& sourceMaterial)
 	{
 		const auto* shader = sourceMaterial.GetShader();
 		return {
@@ -425,28 +429,9 @@ namespace
 		};
 	}
 
-	bool operator==(
-		const NLS::Engine::Rendering::DeferredSceneRenderer::GBufferMaterialSyncStamp& lhs,
-		const NLS::Engine::Rendering::DeferredSceneRenderer::GBufferMaterialSyncStamp& rhs)
-	{
-		return lhs.sourceMaterialInstanceId == rhs.sourceMaterialInstanceId &&
-			lhs.parameterRevision == rhs.parameterRevision &&
-			lhs.renderStateRevision == rhs.renderStateRevision &&
-			lhs.bindingRevision == rhs.bindingRevision &&
-			lhs.shaderInstanceId == rhs.shaderInstanceId &&
-			lhs.shaderGeneration == rhs.shaderGeneration;
-	}
-
-	bool operator!=(
-		const NLS::Engine::Rendering::DeferredSceneRenderer::GBufferMaterialSyncStamp& lhs,
-		const NLS::Engine::Rendering::DeferredSceneRenderer::GBufferMaterialSyncStamp& rhs)
-	{
-		return !(lhs == rhs);
-	}
-
 	bool WrappedTextureMatches(
-		const std::unique_ptr<NLS::Render::Resources::Texture2D>& wrapper,
-		const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
+		const std::unique_ptr<NLS::Render::Texture2D>& wrapper,
+		const std::shared_ptr<NLS::Render::RHITexture>& texture,
 		const uint16_t width,
 		const uint16_t height)
 	{
@@ -458,7 +443,7 @@ namespace
 	}
 
 	bool TextureResourceMatchesSize(
-		const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
+		const std::shared_ptr<NLS::Render::RHITexture>& texture,
 		const uint16_t width,
 		const uint16_t height)
 	{
@@ -470,10 +455,10 @@ namespace
 	}
 
 	std::string BuildGBufferMaterialCacheKey(
-		const NLS::Render::Resources::Material& sourceMaterial,
-		const NLS::Render::Data::PipelineState& pipelineState)
+		const NLS::Render::Material& sourceMaterial,
+		const NLS::Render::PipelineState& pipelineState)
 	{
-		auto key = NLS::Render::Resources::BuildMaterialPassVariantKey(
+		auto key = NLS::Render::BuildMaterialPassVariantKey(
 			sourceMaterial,
 			"DeferredGBuffer",
 			pipelineState,
@@ -484,8 +469,8 @@ namespace
 			parameters.end(),
 			[](const auto& entry)
 			{
-				return entry.second.type() == typeid(NLS::Render::Resources::Texture2D*) &&
-					std::any_cast<NLS::Render::Resources::Texture2D*>(entry.second) != nullptr;
+				return entry.second.type() == typeid(NLS::Render::Texture2D*) &&
+					std::any_cast<NLS::Render::Texture2D*>(entry.second) != nullptr;
 			});
 		if (sourceMaterial.path.empty() || hasRuntimeTextureBinding)
 		{
@@ -496,10 +481,10 @@ namespace
 	}
 
 	std::string BuildDeferredDecalMaterialCacheKey(
-		const NLS::Render::Resources::Material& sourceMaterial,
-		const NLS::Render::Data::PipelineState& pipelineState)
+		const NLS::Render::Material& sourceMaterial,
+		const NLS::Render::PipelineState& pipelineState)
 	{
-		auto key = NLS::Render::Resources::BuildMaterialPassVariantKey(
+		auto key = NLS::Render::BuildMaterialPassVariantKey(
 			sourceMaterial,
 			"DeferredDecal",
 			pipelineState,
@@ -510,9 +495,9 @@ namespace
 	}
 
 	const char* ToHZBFallbackReasonName(
-		const NLS::Engine::Rendering::SceneOcclusionFallbackReason reason)
+		const NLS::Engine::SceneOcclusionFallbackReason reason)
 	{
-		using NLS::Engine::Rendering::SceneOcclusionFallbackReason;
+		using NLS::Engine::SceneOcclusionFallbackReason;
 		switch (reason)
 		{
 		case SceneOcclusionFallbackReason::None: return "None";
@@ -536,15 +521,110 @@ namespace
 
 }
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
-	DeferredSceneRenderer::DeferredSceneRenderer(NLS::Render::Context::Driver& p_driver)
+	struct DeferredSceneRenderer::GBufferBatchCache
+	{
+		struct SourceKey
+		{
+			NLS::Render::StaticDrawSceneIdentity identity;
+			uint64_t commandSerial = 0u;
+			std::array<uint64_t, 8u> resources{};
+			NLS::Render::EPrimitiveMode primitiveMode{};
+			uint32_t vertexStart = 0u, vertexCount = 0u, instanceCount = 0u;
+			uint8_t stateMask = 0u;
+			bool operator==(const SourceKey&) const = default;
+		};
+        struct SourceHash
+        {
+            size_t operator()(const SourceKey& key) const noexcept
+            {
+                return static_cast<size_t>(key.identity.primitiveIndex) * 16777619u ^ static_cast<size_t>(key.resources[0]) ^ key.vertexStart;
+            }
+        };
+
+        struct Entry
+        {
+            std::array<uint64_t, 6u> stamp{};
+            PreparedRecordedDraw draw;
+            uint64_t lastFrame = 0u;
+        };
+        static std::optional<SourceKey> BuildSourceKey(const Drawable& drawable)
+		{
+			const auto* descriptor = drawable.TryGetDescriptor<EngineDrawableDescriptor>();
+			const auto* mesh = drawable.mesh;
+			const auto* material = drawable.material;
+			const auto* shader = material != nullptr ? material->GetShader() : nullptr;
+			if (descriptor == nullptr || !descriptor->hasTrustedStaticDrawRevision ||
+				!descriptor->stableSceneIdentity.IsValid() || descriptor->cachedCommandBuildSerial == 0u ||
+				mesh == nullptr || mesh->GetSkinningFrame() != nullptr || shader == nullptr)
+				return std::nullopt;
+			return SourceKey{ descriptor->stableSceneIdentity, descriptor->cachedCommandBuildSerial,
+				{ mesh->GetInstanceId(), mesh->GetContentRevision(), material->GetInstanceId(),
+				  material->GetParameterRevision(), material->GetRenderStateRevision(),
+				  material->GetBindingRevision(), shader->GetInstanceId(), shader->GetGeneration() },
+				drawable.primitiveMode, drawable.vertexStart, drawable.vertexCount,
+				drawable.instanceCount, drawable.stateMask.mask };
+		}
+		static std::array<uint64_t, 6u> MaterialStamp(
+			const NLS::Render::Material& material, const NLS::Render::Shader& shader)
+		{
+			return { material.GetInstanceId(), material.GetParameterRevision(), material.GetRenderStateRevision(),
+				material.GetBindingRevision(), shader.GetInstanceId(), shader.GetGeneration() };
+		}
+		uint64_t deviceIdentity = 0u;
+		uint64_t pipelineBits = 0u;
+		uint16_t width = 0u, height = 0u;
+		SceneRenderOptions viewOptions;
+		std::shared_ptr<NLS::Render::RHITextureView> outputColorView, outputDepthView;
+        std::unordered_map<SourceKey, Entry, SourceHash> entries;
+        uint64_t frame = 0u;
+        size_t used = 0u;
+
+        void BeginFrame(uint64_t device, uint64_t pipeline, const NLS::Render::FrameDescriptor& target,
+                        const SceneRenderOptions& options, size_t count)
+        {
+            if (deviceIdentity != device || pipelineBits != pipeline || width != target.renderWidth || height != target.renderHeight || outputColorView != target.outputColorView || outputDepthView != target.outputDepthStencilView || viewOptions != options)
+            {
+                entries.clear();
+                deviceIdentity = device;
+                pipelineBits = pipeline;
+                width = target.renderWidth;
+                height = target.renderHeight;
+                outputColorView = target.outputColorView;
+                outputDepthView = target.outputDepthStencilView;
+                viewOptions = options;
+            }
+            if (entries.bucket_count() < count)
+                entries.reserve(count);
+            ++frame;
+            used = 0u;
+        }
+
+        void Touch(Entry& entry)
+        {
+            if (entry.lastFrame != frame)
+            {
+                entry.lastFrame = frame;
+                ++used;
+            }
+        }
+
+        void EndFrame()
+        {
+            if (used != entries.size())
+                std::erase_if(entries, [this](const auto& item)
+                              { return item.second.lastFrame != frame; });
+        }
+    };
+
+	DeferredSceneRenderer::DeferredSceneRenderer(NLS::Render::Driver& p_driver)
 		: DeferredSceneRenderer(p_driver, {})
 	{
 	}
 
 		DeferredSceneRenderer::DeferredSceneRenderer(
-			NLS::Render::Context::Driver& p_driver,
+			NLS::Render::Driver& p_driver,
 			ConstructionOptions options)
 			: BaseSceneRenderer(p_driver)
 		{
@@ -562,7 +642,7 @@ namespace NLS::Engine::Rendering
 		}
 
 	void DeferredSceneRenderer::SynchronizeThreadedDeferredSnapshot(
-		NLS::Render::Context::RenderSceneBuildData& snapshot,
+		NLS::Render::RenderSceneBuildData& snapshot,
 		const uint64_t queuedGBufferDrawCount,
 		const uint64_t queuedDecalDrawCount,
 		const uint64_t queuedLightingDrawCount,
@@ -593,7 +673,7 @@ namespace NLS::Engine::Rendering
 	}
 
 	bool ShouldSkipThreadedDeferredFramePublish(
-		const NLS::Render::Context::RenderSceneBuildData& snapshot,
+		const NLS::Render::RenderSceneBuildData& snapshot,
 		const uint64_t queuedGBufferDrawCount,
 		const uint64_t queuedDecalDrawCount,
 		const uint64_t queuedLightingDrawCount,
@@ -638,14 +718,14 @@ namespace NLS::Engine::Rendering
 		m_hzbTexture.reset();
 		m_lightingMaterial.reset();
 		m_fullscreenQuad.reset();
-		NLS::Render::Resources::Loaders::ShaderLoader::Destroy(m_hzbOcclusionShader);
-		NLS::Render::Resources::Loaders::ShaderLoader::Destroy(m_hzbBuildShader);
+		NLS::Render::ShaderLoader::Destroy(m_hzbOcclusionShader);
+		NLS::Render::ShaderLoader::Destroy(m_hzbBuildShader);
 		m_sceneWireframeMaterial.reset();
-        NLS::Render::Resources::Loaders::ShaderLoader::Destroy(m_sceneWireframeShader);
-        NLS::Render::Resources::Loaders::ShaderLoader::Destroy(m_sceneDebugShader);
-        NLS::Render::Resources::Loaders::ShaderLoader::Destroy(m_sceneDebugResolveShader);
-        NLS::Render::Resources::Loaders::ShaderLoader::Destroy(m_lightingShader);
-		NLS::Render::Resources::Loaders::ShaderLoader::Destroy(m_gBufferShader);
+        NLS::Render::ShaderLoader::Destroy(m_sceneWireframeShader);
+        NLS::Render::ShaderLoader::Destroy(m_sceneDebugShader);
+        NLS::Render::ShaderLoader::Destroy(m_sceneDebugResolveShader);
+        NLS::Render::ShaderLoader::Destroy(m_lightingShader);
+		NLS::Render::ShaderLoader::Destroy(m_gBufferShader);
 	}
 
 DeferredSceneRenderer::DeferredThreadedDrawCounts
@@ -694,7 +774,7 @@ DeferredSceneRenderer::EstimateThreadedDeferredDrawCounts(const AllDrawables& dr
 	return counts;
 }
 
-	NLS::Render::FrameGraph::DeferredPreparedSceneResourceRequest DeferredSceneRenderer::BuildDeferredPreparedSceneResourceRequest() const
+	NLS::Render::DeferredPreparedSceneResourceRequest DeferredSceneRenderer::BuildDeferredPreparedSceneResourceRequest() const
 		{
 			return {
 				&m_gBuffer,
@@ -708,10 +788,11 @@ DeferredSceneRenderer::EstimateThreadedDeferredDrawCounts(const AllDrawables& dr
 	DeferredSceneRenderer::DeferredThreadedCaptureResult
 	DeferredSceneRenderer::CaptureThreadedDeferredDraws(
 		const AllDrawables& drawables,
-		NLS::Render::Resources::TextureCube* skyboxTexture,
-		NLS::Render::Resources::Material* skyboxMaterial,
+		NLS::Render::TextureCube* skyboxTexture,
+		NLS::Render::Material* skyboxMaterial,
 		const bool logPreparedDrawResults,
-		std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outCommands)
+			std::vector<NLS::Render::RecordedDrawCommandInput>& outCommands,
+			const NLS::Render::FrameDescriptor* capturedFrame)
 	{
 		NLS_PROFILE_SCOPE();
 		DeferredThreadedCaptureResult result;
@@ -746,53 +827,108 @@ DeferredSceneRenderer::EstimateThreadedDeferredDrawCounts(const AllDrawables& dr
 			};
 
 		const auto gbufferPso = CreateSceneDefaultPipelineState(*this);
-            const auto isForwardOpaque=[](const NLS::Render::Resources::Material& material)
-            {const auto* shader=material.GetShader();return shader && shader->GetMaterialInterface()->forwardOpaque && !material.IsBlendable();};
-            const bool hasForwardOpaque=std::any_of(drawables.opaques.begin(),drawables.opaques.end(),
-                [&](const auto& entry){return entry.second.material && isForwardOpaque(*entry.second.material);});
-		for (const auto& entry : drawables.opaques)
-		{
+        const auto isForwardOpaque = [](const NLS::Render::Material& material)
+        {
+            const auto* shader = material.GetShader();
+            return shader && shader->GetMaterialInterface()->forwardOpaque && !material.IsBlendable();
+        };
+        const auto device = GetExplicitDevice();
+        const auto deviceIdentity = device != nullptr ? device->GetCacheIdentity() : 0u;
+        const bool allowBatch = capturedFrame != nullptr && !logPreparedDrawResults && deviceIdentity != 0u && !drawables.opaques.empty() && drawables.viewOptions.geometryMode == SceneGeometryDrawMode::Shaded && drawables.viewOptions.debugMode == SceneDisplayDebugMode::None;
+        if (allowBatch)
+        {
+            if (!m_gBufferBatchCache)
+                m_gBufferBatchCache = std::make_unique<GBufferBatchCache>();
+            m_gBufferBatchCache->BeginFrame(deviceIdentity, gbufferPso.bits.to_ullong(), *capturedFrame, drawables.viewOptions, drawables.opaques.size());
+        }
+        else
+            m_gBufferBatchCache.reset();
+
+        auto* batch = m_gBufferBatchCache.get();
+        size_t reusedDraws = 0u;
+        Material* lastSource = nullptr;
+        Material* resolvedMaterial = nullptr;
+        NLS::Render::Shader* resolvedShader = nullptr;
+        std::array<uint64_t, 6u> resolvedStamp{};
+        outCommands.reserve(outCommands.size() + drawables.opaques.size() + drawables.decals.size() + drawables.transparents.size() + 1u);
+        for (const auto& entry : drawables.opaques)
+        {
 			const auto& drawable = entry.second;
 			if (!drawable.material)
 				continue;
-                if(isForwardOpaque(*drawable.material))
+            if (isForwardOpaque(*drawable.material))
+            {
+                using namespace NLS::Render;
+                if (!drawable.material->ResolveShaderForLightMode("DepthOnly"))
+                    throw std::runtime_error("ForwardOpaque material requires a matching DepthOnly pass");
+                MaterialPipelineStateOverrides overrides;
+                overrides.SetColorFormats(std::span<const TextureFormat>{});
+                overrides.SetColorSpaces(std::span<const TextureColorSpace>{});
+                overrides.colorWrite = false;
+                overrides.blending = false;
+                overrides.depthTest = true;
+                overrides.depthWrite = true;
+                overrides.hasDepthAttachment = true;
+                overrides.depthFormat = kDeferredGBufferDepthFormat;
+                ApplySceneGeometryOverrides(drawables.viewOptions, overrides);
+                overrides.stencilTest = true;
+                overrides.stencilWriteMask = kForwardOpaqueStencilBit;
+                overrides.stencilReadMask = kForwardOpaqueStencilBit;
+                overrides.stencilReference = kForwardOpaqueStencilBit;
+                overrides.stencilCompare = EComparaisonAlgorithm::ALWAYS;
+                overrides.stencilPassOp = EOperation::REPLACE;
+                PreparedRecordedDraw depth;
+                if (!CaptureThreadedPreparedDraw(drawable, overrides, gbufferPso.depthFunc, "DepthOnly", depth) || !QueueThreadedRecordedDraw(std::move(depth), result.forwardOpaqueDepth))
+                    throw std::runtime_error("Cannot capture ForwardOpaque DepthOnly pass");
+                continue;
+            }
+
+            CaptureDrawPhaseTimings phaseTimings;
+			CaptureDrawPhaseTimings* phaseTimingsOut = logPreparedDrawResults ? &phaseTimings : nullptr;
+            if (lastSource != drawable.material || batch == nullptr)
+            {
+                lastSource = drawable.material;
+                resolvedMaterial = &ResolveGBufferDrawableMaterial(*lastSource);
+                if (batch != nullptr)
                 {
-                    using namespace NLS::Render;
-                    if(!drawable.material->ResolveShaderForLightMode("DepthOnly"))
-                        throw std::runtime_error("ForwardOpaque material requires a matching DepthOnly pass");
-                    Resources::MaterialPipelineStateOverrides overrides;
-                    overrides.SetColorFormats(std::span<const RHI::TextureFormat>{});
-                    overrides.SetColorSpaces(std::span<const RHI::TextureColorSpace>{});
-                    overrides.colorWrite=false;overrides.blending=false;overrides.depthTest=true;overrides.depthWrite=true;
-                    overrides.hasDepthAttachment=true;overrides.depthFormat=FrameGraph::kDeferredGBufferDepthFormat;
-                    ApplySceneGeometryOverrides(drawables.viewOptions, overrides);
-                    overrides.stencilTest=true;overrides.stencilWriteMask=FrameGraph::kForwardOpaqueStencilBit;
-                    overrides.stencilReadMask=FrameGraph::kForwardOpaqueStencilBit;overrides.stencilReference=FrameGraph::kForwardOpaqueStencilBit;
-                    overrides.stencilCompare=Settings::EComparaisonAlgorithm::ALWAYS;overrides.stencilPassOp=Settings::EOperation::REPLACE;
-                    PreparedRecordedDraw depth;
-                    if(!CaptureThreadedPreparedDraw(drawable,overrides,gbufferPso.depthFunc,"DepthOnly",depth) ||
-                        !QueueThreadedRecordedDraw(std::move(depth),result.forwardOpaqueDepth))
-                        throw std::runtime_error("Cannot capture ForwardOpaque DepthOnly pass");
+                    resolvedShader = resolvedMaterial->ResolveShaderForLightMode("GBuffer");
+                    if (resolvedShader != nullptr)
+                        resolvedStamp = GBufferBatchCache::MaterialStamp(*resolvedMaterial, *resolvedShader);
+                }
+            }
+            const auto sourceKey = batch != nullptr && resolvedShader != nullptr ? GBufferBatchCache::BuildSourceKey(drawable) : std::nullopt;
+            PreparedRecordedDraw preparedDraw;
+            if (sourceKey)
+            {
+                auto found = batch->entries.find(*sourceKey);
+                if (found != batch->entries.end() && found->second.stamp == resolvedStamp && CaptureThreadedPreparedDraw(drawable, *resolvedMaterial, {}, gbufferPso.depthFunc, "GBuffer", preparedDraw, nullptr, &found->second.draw, resolvedShader) && queueCapturedDraw("GBuffer", preparedDraw))
+                {
+                    batch->Touch(found->second);
+                    ++reusedDraws;
+                    ++result.drawCounts.gBufferDrawCount;
                     continue;
                 }
+            }
 
-			CaptureDrawPhaseTimings phaseTimings;
-			CaptureDrawPhaseTimings* phaseTimingsOut = logPreparedDrawResults ? &phaseTimings : nullptr;
-			auto& gbufferMaterial = ResolveGBufferDrawableMaterial(*drawable.material);
-			auto gBufferOverrides = BuildGBufferMaterialOverrides(*drawable.material);
+            auto gBufferOverrides = BuildGBufferMaterialOverrides(*drawable.material);
             ApplySceneGeometryOverrides(drawables.viewOptions, gBufferOverrides);
-			PreparedRecordedDraw preparedDraw;
-			const auto captureStart = logPreparedDrawResults
-				? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-			const bool captured = CaptureThreadedPreparedDraw(
-				drawable,
-				gbufferMaterial,
-				gBufferOverrides,
-				gbufferPso.depthFunc,
-				"GBuffer",
-				preparedDraw,
-				phaseTimingsOut);
-			if (logPreparedDrawResults)
+            const auto captureStart = logPreparedDrawResults ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const bool captured = CaptureThreadedPreparedDraw(
+                drawable, *resolvedMaterial, gBufferOverrides, gbufferPso.depthFunc, "GBuffer", preparedDraw, phaseTimingsOut);
+            if (sourceKey && captured && !preparedDraw.objectBindingImmutable && (preparedDraw.passBindingSet == nullptr || preparedDraw.passBindingSet == GetPreparedPassBindingSetPlaceholder()))
+            {
+                auto& cached = batch->entries[*sourceKey];
+                cached.stamp = resolvedStamp;
+                cached.draw = preparedDraw;
+                // Only immutable draw state survives. Frame and object data belong to the current frame slot.
+                cached.draw.commandBuffer.reset();
+                cached.draw.frameBindingSet.reset();
+                cached.draw.objectBindingSet.reset();
+                cached.draw.objectConstants = {};
+                cached.draw.usesObjectIndex = false;
+                batch->Touch(cached);
+            }
+            if (logPreparedDrawResults)
 			{
 				const auto captureTotalNs = static_cast<uint64_t>(
 					std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -818,9 +954,16 @@ DeferredSceneRenderer::EstimateThreadedDeferredDrawCounts(const AllDrawables& dr
 			if (logPreparedDrawResults && (result.drawCounts.gBufferDrawCount % 32u) == 0u && result.drawCounts.gBufferDrawCount != 0u)
 				NLS_LOG_INFO("[DeferredSceneRenderer] CaptureThreadedDeferredDraws gbuffer queued=" + std::to_string(result.drawCounts.gBufferDrawCount));
 		}
-		if (logPreparedDrawResults)
-			NLS_LOG_INFO("[DeferredSceneRenderer] CaptureThreadedDeferredDraws gbuffer complete queued=" + std::to_string(result.drawCounts.gBufferDrawCount));
-		if (logPreparedDrawResults)
+        if (batch != nullptr)
+        {
+            batch->EndFrame();
+            if (reusedDraws == drawables.opaques.size())
+                ++m_gBufferBatchCacheHitCount;
+        }
+        const bool hasForwardOpaque = !result.forwardOpaqueDepth.empty();
+        if (logPreparedDrawResults)
+            NLS_LOG_INFO("[DeferredSceneRenderer] CaptureThreadedDeferredDraws gbuffer complete queued=" + std::to_string(result.drawCounts.gBufferDrawCount));
+        if (logPreparedDrawResults)
 		{
 			// One line per frame: the per-drawable split of the capture cost, in
 			// microseconds, so the draw preparation can be attributed without
@@ -850,8 +993,8 @@ DeferredSceneRenderer::EstimateThreadedDeferredDrawCounts(const AllDrawables& dr
 
 				auto materialOverrides = BuildDeferredDecalMaterialOverrides(*drawable.material);
                 if(hasForwardOpaque){materialOverrides.stencilTest=true;materialOverrides.stencilWriteMask=0;
-                    materialOverrides.stencilReadMask=NLS::Render::FrameGraph::kForwardOpaqueStencilBit;materialOverrides.stencilReference=0;
-                    materialOverrides.stencilCompare=NLS::Render::Settings::EComparaisonAlgorithm::EQUAL;}
+                    materialOverrides.stencilReadMask=NLS::Render::kForwardOpaqueStencilBit;materialOverrides.stencilReference=0;
+                    materialOverrides.stencilCompare=NLS::Render::EComparaisonAlgorithm::EQUAL;}
 			PreparedRecordedDraw preparedDraw;
 			const bool captured = CaptureThreadedPreparedDraw(
 				drawable,
@@ -880,40 +1023,40 @@ DeferredSceneRenderer::EstimateThreadedDeferredDrawCounts(const AllDrawables& dr
 		if (logPreparedDrawResults)
 			NLS_LOG_INFO("[DeferredSceneRenderer] CaptureThreadedDeferredDraws lighting resources ready");
 
-		m_lightingMaterial->Set<NLS::Render::Resources::Texture2D*>(
+		m_lightingMaterial->Set<NLS::Render::Texture2D*>(
 			"u_GBufferAlbedo",
 			m_gBufferAlbedoTexture.get());
-		m_lightingMaterial->Set<NLS::Render::Resources::Texture2D*>(
+		m_lightingMaterial->Set<NLS::Render::Texture2D*>(
 			"u_GBufferNormal",
 			m_gBufferNormalTexture.get());
-		m_lightingMaterial->Set<NLS::Render::Resources::Texture2D*>(
+		m_lightingMaterial->Set<NLS::Render::Texture2D*>(
 			"u_GBufferMaterial",
 			m_gBufferMaterialTexture.get());
 		if (m_gBufferDepthTexture)
-			m_lightingMaterial->Set<NLS::Render::Resources::Texture2D*>(
+			m_lightingMaterial->Set<NLS::Render::Texture2D*>(
 				"u_GBufferDepth",
 				m_gBufferDepthTexture.get());
 		if (m_lightingMaterial->GetParameterBlock().Contains("u_SkyboxCube"))
-			m_lightingMaterial->Set<NLS::Render::Resources::TextureCube*>("u_SkyboxCube", skyboxTexture);
+			m_lightingMaterial->Set<NLS::Render::TextureCube*>("u_SkyboxCube", skyboxTexture);
 		EnsureDeferredLightingSkyParameters(*m_lightingMaterial, skyboxMaterial);
         m_lightingMaterial->SetRawParameter("u_BackgroundColor", drawables.viewOptions.backgroundColor);
         m_lightingMaterial->SetRawParameter("u_SceneDebugMode", static_cast<int>(drawables.viewOptions.debugMode));
-		NLS::Render::Entities::Drawable lightingDrawable;
+		NLS::Render::Drawable lightingDrawable;
 		lightingDrawable.mesh = m_fullscreenQuad.get();
 		lightingDrawable.material = m_lightingMaterial.get();
-		lightingDrawable.primitiveMode = NLS::Render::Settings::EPrimitiveMode::TRIANGLES;
+		lightingDrawable.primitiveMode = NLS::Render::EPrimitiveMode::TRIANGLES;
 
-		NLS::Render::Resources::MaterialPipelineStateOverrides compositeOverrides;
+		NLS::Render::MaterialPipelineStateOverrides compositeOverrides;
 		// Fullscreen lighting must cover the output even when scene geometry is wireframe.
 		compositeOverrides.wireframe = false;
 		compositeOverrides.depthTest = false;
 		compositeOverrides.depthWrite = false;
 		compositeOverrides.hasDepthAttachment = false;
             if(hasForwardOpaque)
-            {compositeOverrides.hasDepthAttachment=true;compositeOverrides.depthFormat=NLS::Render::FrameGraph::kDeferredGBufferDepthFormat;
+            {compositeOverrides.hasDepthAttachment=true;compositeOverrides.depthFormat=NLS::Render::kDeferredGBufferDepthFormat;
                 compositeOverrides.stencilTest=true;compositeOverrides.stencilWriteMask=0;
-                compositeOverrides.stencilReadMask=NLS::Render::FrameGraph::kForwardOpaqueStencilBit;compositeOverrides.stencilReference=0;
-                compositeOverrides.stencilCompare=NLS::Render::Settings::EComparaisonAlgorithm::EQUAL;}
+                compositeOverrides.stencilReadMask=NLS::Render::kForwardOpaqueStencilBit;compositeOverrides.stencilReference=0;
+                compositeOverrides.stencilCompare=NLS::Render::EComparaisonAlgorithm::EQUAL;}
 		compositeOverrides.culling = false;
 		compositeOverrides.colorWrite = true;
 
@@ -937,21 +1080,21 @@ DeferredSceneRenderer::EstimateThreadedDeferredDrawCounts(const AllDrawables& dr
             for(const auto& entry:drawables.opaques)
             {
                 const auto& drawable=entry.second;if(!drawable.material || !isForwardOpaque(*drawable.material))continue;
-                NLS::Render::Resources::MaterialPipelineStateOverrides overrides;
+                NLS::Render::MaterialPipelineStateOverrides overrides;
                 overrides.depthWrite=false;overrides.depthTest=true;overrides.blending=false;
-                overrides.depthCompare=NLS::Render::Settings::EComparaisonAlgorithm::EQUAL;
+                overrides.depthCompare=NLS::Render::EComparaisonAlgorithm::EQUAL;
                 ApplySceneGeometryOverrides(drawables.viewOptions, overrides);
-                overrides.hasDepthAttachment=true;overrides.depthFormat=NLS::Render::FrameGraph::kDeferredGBufferDepthFormat;
+                overrides.hasDepthAttachment=true;overrides.depthFormat=NLS::Render::kDeferredGBufferDepthFormat;
                 PreparedRecordedDraw color;
-                const bool bufferDebug = Render::Debug::IsGBufferDebugMode(drawables.viewOptions.debugMode);
+                const bool bufferDebug = Render::IsGBufferDebugMode(drawables.viewOptions.debugMode);
                 auto* debugMaterial = bufferDebug ? &ResolveSceneDebugMaterial(*drawable.material, drawables.viewOptions, true, false) : nullptr;
                 const bool capturedColor = debugMaterial ?
-                    CaptureThreadedPreparedDraw(drawable, *debugMaterial, overrides, NLS::Render::Settings::EComparaisonAlgorithm::EQUAL, GetSceneDebugLightMode(*debugMaterial), color) :
-                    CaptureThreadedPreparedDraw(drawable, overrides, NLS::Render::Settings::EComparaisonAlgorithm::EQUAL, "Forward", color);
+                    CaptureThreadedPreparedDraw(drawable, *debugMaterial, overrides, NLS::Render::EComparaisonAlgorithm::EQUAL, GetSceneDebugLightMode(*debugMaterial), color) :
+                    CaptureThreadedPreparedDraw(drawable, overrides, NLS::Render::EComparaisonAlgorithm::EQUAL, "Forward", color);
                 if(!capturedColor || !QueueThreadedRecordedDraw(std::move(color),result.forwardOpaqueColor))
                     throw std::runtime_error("Cannot capture ForwardOpaque color pass");
             }
-			NLS::Render::Resources::MaterialPipelineStateOverrides transparentOverrides;
+			NLS::Render::MaterialPipelineStateOverrides transparentOverrides;
 		transparentOverrides.depthWrite = false;
         ApplySceneGeometryOverrides(drawables.viewOptions, transparentOverrides);
 		const auto transparentPso = CreateSceneDefaultPipelineState(*this);
@@ -962,7 +1105,7 @@ DeferredSceneRenderer::EstimateThreadedDeferredDrawCounts(const AllDrawables& dr
 				continue;
 
 			PreparedRecordedDraw preparedDraw;
-            const bool bufferDebug = Render::Debug::IsGBufferDebugMode(drawables.viewOptions.debugMode);
+            const bool bufferDebug = Render::IsGBufferDebugMode(drawables.viewOptions.debugMode);
             auto* debugMaterial = bufferDebug ? &ResolveSceneDebugMaterial(*drawable.material, drawables.viewOptions, true, true) : nullptr;
             if (bufferDebug) transparentOverrides.blending = false;
             const bool captured = debugMaterial ?
@@ -976,7 +1119,7 @@ DeferredSceneRenderer::EstimateThreadedDeferredDrawCounts(const AllDrawables& dr
 				if (queued)
                 {
                     outCommands.back().transparentSortKey = CaptureTransparentSortKey(drawable,
-                        Render::FrameGraph::FreezeFrameDescriptor(GetFrameDescriptor()), drawables.defaultSortingLayerRank);
+                        Render::FreezeFrameDescriptor(GetFrameDescriptor()), drawables.defaultSortingLayerRank);
 					++result.drawCounts.transparentDrawCount;
                 }
 		}
@@ -1000,7 +1143,7 @@ DeferredSceneRenderer::EstimateThreadedDeferredDrawCounts(const AllDrawables& dr
                         selected ? Maths::Vector4(1.0f, 0.6f, 0.0f, 1.0f) : Maths::Vector4(0.06f, 0.06f, 0.06f, 1.0f));
                     PreparedRecordedDraw prepared;
                     if (!CaptureThreadedPreparedDraw(drawable, *wireMaterial, overrides,
-                        NLS::Render::Settings::EComparaisonAlgorithm::LESS_EQUAL, GetSceneDebugLightMode(*wireMaterial), prepared))
+                        NLS::Render::EComparaisonAlgorithm::LESS_EQUAL, GetSceneDebugLightMode(*wireMaterial), prepared))
                         throw std::runtime_error("Cannot capture a scene wireframe overlay");
                     if (!queueCapturedDraw("SceneWireframeOverlay", prepared))
                         throw std::runtime_error("Cannot queue a scene wireframe overlay");
@@ -1021,7 +1164,7 @@ DeferredSceneRenderer::EstimateThreadedDeferredDrawCounts(const AllDrawables& dr
 		const bool queued,
 		const PreparedRecordedDraw& preparedDraw) const
 	{
-		if (!NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
+		if (!NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
 			return;
 		if (m_framePreparedDrawDiagnosticLogCount >= 8u)
 			return;
@@ -1044,26 +1187,27 @@ DeferredSceneRenderer::EstimateThreadedDeferredDrawCounts(const AllDrawables& dr
 			" instances=" + std::to_string(preparedDraw.instanceCount));
 	}
 
-NLS::Render::Context::RenderSceneBuildCommand DeferredSceneRenderer::BuildDeferredRenderSceneCommand(
-    NLS::Render::Context::RenderFramePacket packet,
-    std::vector<NLS::Render::Context::RecordedDrawCommandInput> helperDrawCommands,
+NLS::Render::RenderSceneBuildCommand DeferredSceneRenderer::BuildDeferredRenderSceneCommand(
+    NLS::Render::RenderFramePacket packet,
+    std::vector<NLS::Render::RecordedDrawCommandInput> helperDrawCommands,
     const uint64_t helperPassCount,
     const bool hasSkyboxTexture,
     DeferredThreadedCaptureInput captureInput,
-    std::vector<NLS::Render::Context::RenderPassCommandInput> appendedPassInputs,
-    std::vector<NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata> appendedPassMetadata,
-    std::shared_ptr<NLS::Render::RHI::RHITexture> preferredReadbackTexture,
+    std::vector<NLS::Render::RenderPassCommandInput> appendedPassInputs,
+    std::vector<NLS::Render::ThreadedRenderScenePassMetadata> appendedPassMetadata,
+    std::shared_ptr<NLS::Render::RHITexture> preferredReadbackTexture,
     const uint64_t preferredReadbackTextureGeneration,
     const uint64_t additionalRenderTargetUseCount,
     const bool includeDeferredSceneExecution)
 {
     auto frozenFrame = packet.view != nullptr
         ? packet.view
-        : std::make_shared<const NLS::Render::FrameGraph::FrozenFrameDescriptor>(
-            NLS::Render::FrameGraph::FreezeFrameDescriptor(GetFrameDescriptor()));
+        : std::make_shared<const NLS::Render::FrozenFrameDescriptor>(
+            NLS::Render::FreezeFrameDescriptor(GetFrameDescriptor()));
     return [this, packet = std::move(packet), helperDrawCommands = std::move(helperDrawCommands),
         helperPassCount, frozenFrame = std::move(frozenFrame),
         distanceFieldDebug = GetDistanceFieldDebugSettings(),
+        distanceFieldSamplingRequired = IsDistanceFieldSamplingRequired(),
         basePipelineState = CreatePipelineState(),
         bindCaptureFrame = GetFrameObjectBindingProvider()->FreezeCaptureFrame(),
         captureInput = std::move(captureInput), hasSkyboxTexture, includeDeferredSceneExecution,
@@ -1072,28 +1216,32 @@ NLS::Render::Context::RenderSceneBuildCommand DeferredSceneRenderer::BuildDeferr
         preferredReadbackTexture = std::move(preferredReadbackTexture),
         preferredReadbackTextureGeneration, additionalRenderTargetUseCount](const size_t lifecycleSlotIndex) mutable
     {
-        NLS::Render::Context::RenderSceneBuildData snapshot;
+        NLS::Render::RenderSceneBuildData snapshot;
         snapshot.visibleHelperDrawCount = helperPassCount;
         snapshot.recordedDrawCommands = std::move(helperDrawCommands);
         const auto& frameDescriptorForBuilder = frozenFrame->descriptor;
         PreparedFrameScope preparedFrameScope(*this, frameDescriptorForBuilder, basePipelineState);
-        std::optional<NLS::Render::Context::ScopedFrameResourceContext> frameResources;
-        if (NLS::Render::Context::DriverRendererAccess::GetFrameContextSlotCount(m_driver) != 0u)
+        std::optional<NLS::Render::ScopedFrameResourceContext> frameResources;
+        if (NLS::Render::DriverRendererAccess::GetFrameContextSlotCount(m_driver) != 0u)
             frameResources.emplace(m_driver, lifecycleSlotIndex);
         CaptureFrameSlotScope captureFrameSlotScope(
             GetFrameObjectBindingProvider(), lifecycleSlotIndex, bindCaptureFrame);
         const auto externalSceneOutputAttachments =
-            NLS::Render::FrameGraph::ResolveExternalSceneOutputAttachments(
+            NLS::Render::ResolveExternalSceneOutputAttachments(
                 frameDescriptorForBuilder, "DeferredEditorOverlayColorView", "DeferredEditorOverlayDepthView");
-        auto finishPackage = [&](NLS::Render::Context::RenderScenePackage package)
+        auto finishPackage = [&](NLS::Render::RenderScenePackage package)
         {
             if (preferredReadbackTexture != nullptr)
-                NLS::Render::FrameGraph::RegisterPreferredReadbackTexture(
+                NLS::Render::RegisterPreferredReadbackTexture(
                     package, preferredReadbackTexture, preferredReadbackTextureGeneration);
             package.renderTargetUseCount += additionalRenderTargetUseCount;
             if (captureInput.drawables) AppendSceneDebugPasses(package, *frozenFrame, *captureInput.drawables);
-            AppendDistanceFieldScenePass(package, *frozenFrame, distanceFieldDebug, packet.frameId);
-            NLS::Render::FrameGraph::FinalizePreparedDeferredScenePackage(package, frameDescriptorForBuilder);
+            AppendDistanceFieldScenePass(package, *frozenFrame, distanceFieldDebug, packet.frameId, distanceFieldSamplingRequired);
+            NLS::Render::FinalizePreparedDeferredScenePackage(package, frameDescriptorForBuilder);
+            // RDG parity probe: every deferred package funnels through here, so
+            // this is the single point that sees the completed pass plan. It
+            // allocates nothing and never changes the frame.
+            NLS::Render::ReportRdgParityForPackage(package);
             return package;
         };
         if (!snapshot.recordedDrawCommands.empty() && std::none_of(
@@ -1103,13 +1251,13 @@ NLS::Render::Context::RenderSceneBuildCommand DeferredSceneRenderer::BuildDeferr
                     std::string_view(metadata.graphPassName) == "EditorHelperPass";
             }))
         {
-            NLS::Render::FrameGraph::ThreadedRenderScenePassMetadata helperMetadata;
-            helperMetadata.commandKind = NLS::Render::Context::RenderPassCommandKind::Helper;
-            helperMetadata.role = NLS::Render::FrameGraph::ThreadedRenderScenePassRole::Helper;
-            helperMetadata.queueType = NLS::Render::RHI::QueueType::Graphics;
-            helperMetadata.queueDependencyPolicy = NLS::Render::Context::QueueDependencyPolicy::Previous;
+            NLS::Render::ThreadedRenderScenePassMetadata helperMetadata;
+            helperMetadata.commandKind = NLS::Render::RenderPassCommandKind::Helper;
+            helperMetadata.role = NLS::Render::ThreadedRenderScenePassRole::Helper;
+            helperMetadata.queueType = NLS::Render::QueueType::Graphics;
+            helperMetadata.queueDependencyPolicy = NLS::Render::QueueDependencyPolicy::Previous;
             helperMetadata.visibleDrawCountContribution = static_cast<uint64_t>(snapshot.recordedDrawCommands.size());
-            NLS::Render::FrameGraph::SetThreadedRenderScenePassGraphPassName(helperMetadata, "EditorHelperPass");
+            NLS::Render::SetThreadedRenderScenePassGraphPassName(helperMetadata, "EditorHelperPass");
             appendedPassMetadata.push_back(std::move(helperMetadata));
             snapshot.visibleHelperDrawCount = (std::max)(snapshot.visibleHelperDrawCount,
                 static_cast<uint64_t>(snapshot.recordedDrawCommands.size()));
@@ -1149,16 +1297,16 @@ NLS::Render::Context::RenderSceneBuildCommand DeferredSceneRenderer::BuildDeferr
                     captureInput.hzbReadbackHandoff->request.reset();
                     captureInput.hzbReadbackHandoff->ready = true;
                 }
-                auto package = NLS::Render::Context::BuildRenderScenePackage(
-                    packet, std::move(snapshot), NLS::Render::Context::RenderScenePackageBuildMode::SkipDefaultPassInputs);
-                if (auto helperInput = NLS::Render::FrameGraph::BuildDeferredAggregateHelperPassInput(package);
+                auto package = NLS::Render::BuildRenderScenePackage(
+                    packet, std::move(snapshot), NLS::Render::RenderScenePackageBuildMode::SkipDefaultPassInputs);
+                if (auto helperInput = NLS::Render::BuildDeferredAggregateHelperPassInput(package);
                     helperInput.has_value())
                     appendedPassInputs.push_back(std::move(*helperInput));
                 if (!package.targetsSwapchain)
-                    NLS::Render::FrameGraph::ApplyExternalSceneOutputAttachments(
+                    NLS::Render::ApplyExternalSceneOutputAttachments(
                         appendedPassInputs, externalSceneOutputAttachments,
-                        {NLS::Render::Context::RenderPassCommandKind::Helper});
-                NLS::Render::FrameGraph::CompileAndApplyThreadedRenderSceneExecution(
+                        {NLS::Render::RenderPassCommandKind::Helper});
+                NLS::Render::CompileAndApplyThreadedRenderSceneExecution(
                     package, frameDescriptorForBuilder, -1, -1, appendedPassMetadata,
                     [appendedPassInputs = std::move(appendedPassInputs)](const auto&) mutable
                     {
@@ -1177,11 +1325,11 @@ NLS::Render::Context::RenderSceneBuildCommand DeferredSceneRenderer::BuildDeferr
             const auto deferredResourceRequest = BuildDeferredPreparedSceneResourceRequest();
             const bool hzbResourcesPrepared =
                 captureInput.hzbFrameInputEnabled && PrepareHZBFrameResources(deferredResourceRequest);
-            const auto deferredResources = NLS::Render::FrameGraph::CaptureDeferredPreparedSceneResources(
+            const auto deferredResources = NLS::Render::CaptureDeferredPreparedSceneResources(
                 deferredResourceRequest);
             const auto hzbSource = hzbResourcesPrepared
-                ? NLS::Render::FrameGraph::BuildHZBPreparedComputeDispatchSource(BuildHZBFrameResourceRequest())
-                : NLS::Render::FrameGraph::PreparedComputeDispatchSource{};
+                ? NLS::Render::BuildHZBPreparedComputeDispatchSource(BuildHZBFrameResourceRequest())
+                : NLS::Render::PreparedComputeDispatchSource{};
             const bool frameHasSkyboxTexture = captureInput.sceneParseInput != nullptr
                 ? captureInput.skyboxTexture != nullptr
                 : hasSkyboxTexture;
@@ -1189,8 +1337,8 @@ NLS::Render::Context::RenderSceneBuildCommand DeferredSceneRenderer::BuildDeferr
                 *frozenFrame, CaptureLightGridFrameInputs(frameHasSkyboxTexture),
                 captureInput.suppressLightGridCompute);
 
-            NLS::Render::FrameGraph::DeferredPreparedQueuedDrawCounts queuedDrawCounts;
-            std::vector<NLS::Render::Context::RecordedDrawCommandInput> forwardOpaqueDepth,forwardOpaqueColor;
+            NLS::Render::DeferredPreparedQueuedDrawCounts queuedDrawCounts;
+            std::vector<NLS::Render::RecordedDrawCommandInput> forwardOpaqueDepth,forwardOpaqueColor;
             if (captureInput.drawables != nullptr && captureInput.recordedDrawCommands != nullptr)
             {
                 auto helperDrawCommands = std::move(snapshot.recordedDrawCommands);
@@ -1199,7 +1347,7 @@ NLS::Render::Context::RenderSceneBuildCommand DeferredSceneRenderer::BuildDeferr
                 snapshot.recordedDrawCommands.clear();
 				auto captureResult = CaptureThreadedDeferredDraws(
                     *captureInput.drawables, captureInput.skyboxTexture, captureInput.skyboxMaterial,
-                    captureInput.logPreparedDrawResults, snapshot.recordedDrawCommands);
+                    captureInput.logPreparedDrawResults, snapshot.recordedDrawCommands, &frameDescriptorForBuilder);
                 snapshot.visibleDecalDrawCount -= (std::min)(
                     snapshot.visibleDecalDrawCount, captureResult.unresolvedDecalDrawCount);
                 // Overlays share the transparent output pass, but are additional
@@ -1208,7 +1356,22 @@ NLS::Render::Context::RenderSceneBuildCommand DeferredSceneRenderer::BuildDeferr
                     captureResult.drawCounts.gBufferDrawCount+captureResult.forwardOpaqueDepth.size(), captureResult.drawCounts.decalDrawCount,
                     captureResult.drawCounts.lightingDrawCount,
                     captureResult.drawCounts.transparentDrawCount - captureResult.wireOverlayDrawCount))
-                    throw std::runtime_error("Deferred Render Command captured an incomplete scene draw queue");
+                {
+                    const auto countPair = [](uint64_t queued, uint64_t visible)
+                    {
+                        return std::to_string(queued) + "/" + std::to_string(visible);
+                    };
+                    const auto& counts = captureResult.drawCounts;
+                    throw std::runtime_error(
+                        "Deferred Render Command captured an incomplete scene draw queue (queued/visible)"
+                        " opaque="
+                        + countPair(counts.gBufferDrawCount + captureResult.forwardOpaqueDepth.size(), snapshot.visibleOpaqueDrawCount)
+                        + " decal=" + countPair(counts.decalDrawCount, snapshot.visibleDecalDrawCount)
+                        + " transparent=" + countPair(counts.transparentDrawCount - captureResult.wireOverlayDrawCount, snapshot.visibleTransparentDrawCount)
+                        + " lighting=" + std::to_string(counts.lightingDrawCount)
+                        + " skybox=" + std::to_string(snapshot.visibleSkyboxDrawCount)
+                        + " target=" + std::to_string(frameDescriptorForBuilder.renderWidth) + "x" + std::to_string(frameDescriptorForBuilder.renderHeight));
+                }
                 queuedDrawCounts.lightingDrawCount = captureResult.drawCounts.lightingDrawCount;
                 queuedDrawCounts.decalDrawCount = captureResult.drawCounts.decalDrawCount;
                 queuedDrawCounts.transparentDrawCount = captureResult.drawCounts.transparentDrawCount;
@@ -1220,7 +1383,7 @@ NLS::Render::Context::RenderSceneBuildCommand DeferredSceneRenderer::BuildDeferr
                     snapshot.recordedDrawCommands.push_back(std::move(command));
             }
 
-            std::optional<NLS::Render::Context::PostSubmitBufferReadbackRequest> hzbPostSubmitReadback;
+            std::optional<NLS::Render::PostSubmitBufferReadbackRequest> hzbPostSubmitReadback;
             if (hzbResourcesPrepared)
                 hzbPostSubmitReadback = BuildHZBPostSubmitReadbackRequest();
             if (captureInput.hzbReadbackHandoff != nullptr)
@@ -1234,22 +1397,22 @@ NLS::Render::Context::RenderSceneBuildCommand DeferredSceneRenderer::BuildDeferr
             }
 
             RecordDrawCommandMove(static_cast<uint64_t>(snapshot.recordedDrawCommands.size()));
-            auto package = NLS::Render::Context::BuildRenderScenePackage(
-                packet, std::move(snapshot), NLS::Render::Context::RenderScenePackageBuildMode::SkipDefaultPassInputs);
+            auto package = NLS::Render::BuildRenderScenePackage(
+                packet, std::move(snapshot), NLS::Render::RenderScenePackageBuildMode::SkipDefaultPassInputs);
             if(!forwardOpaqueDepth.empty())
             {
-                NLS::Render::Context::RenderPassCommandInput depth,color;
-                depth.kind=NLS::Render::Context::RenderPassCommandKind::ForwardOpaqueDepth;
+                NLS::Render::RenderPassCommandInput depth,color;
+                depth.kind=NLS::Render::RenderPassCommandKind::ForwardOpaqueDepth;
                 depth.recordedDrawCommands=std::move(forwardOpaqueDepth);depth.drawCount=depth.recordedDrawCommands.size();
-                color.kind=NLS::Render::Context::RenderPassCommandKind::ForwardOpaqueColor;
+                color.kind=NLS::Render::RenderPassCommandKind::ForwardOpaqueColor;
                 color.recordedDrawCommands=std::move(forwardOpaqueColor);color.drawCount=color.recordedDrawCommands.size();
                 package.passCommandInputs.push_back(std::move(depth));package.passCommandInputs.push_back(std::move(color));
             }
             if (!package.targetsSwapchain)
-                NLS::Render::FrameGraph::ApplyExternalSceneOutputAttachments(
+                NLS::Render::ApplyExternalSceneOutputAttachments(
                     appendedPassInputs, externalSceneOutputAttachments,
-                    {NLS::Render::Context::RenderPassCommandKind::Helper});
-            NLS::Render::FrameGraph::CompileAndApplyPreparedDeferredLightGridSceneExecution(
+                    {NLS::Render::RenderPassCommandKind::Helper});
+            NLS::Render::CompileAndApplyPreparedDeferredLightGridSceneExecution(
                 package, lightGridContext, deferredResources, std::move(appendedPassInputs),
                 appendedPassMetadata, queuedDrawCounts, hzbSource, &externalSceneOutputAttachments);
             if (captureInput.drawables && captureInput.drawables->viewOptions.includeParticles) AppendParticleScenePass(package,*frozenFrame,captureInput.drawables->particles,captureInput.drawables->viewOptions);
@@ -1273,8 +1436,8 @@ NLS::Render::Context::RenderSceneBuildCommand DeferredSceneRenderer::BuildDeferr
     };
 }
 
-	NLS::Render::Context::RenderSceneBuildCommand DeferredSceneRenderer::BuildRenderSceneCommand(
-		const NLS::Render::Context::RenderFramePacket& packet)
+	NLS::Render::RenderSceneBuildCommand DeferredSceneRenderer::BuildRenderSceneCommand(
+		const NLS::Render::RenderFramePacket& packet)
 	{
 		if (m_pendingRenderSceneCommand)
 			return m_pendingRenderSceneCommand;
@@ -1298,7 +1461,7 @@ NLS::Render::Context::RenderSceneBuildCommand DeferredSceneRenderer::BuildDeferr
 		captureInput.sceneParseInput = m_pendingThreadedSceneParse;
 		captureInput.sceneParseDropper = m_pendingThreadedSceneParseDropper;
 		captureInput.logPreparedDrawResults =
-			NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath;
+			NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath;
 		captureInput.suppressLightGridCompute = HasDescriptor<SceneDescriptor>() &&
 			GetDescriptor<SceneDescriptor>().suppressLightGridCompute;
 		if (!HasDescriptor<DeferredSceneDescriptor>())
@@ -1318,24 +1481,24 @@ NLS::Render::Context::RenderSceneBuildCommand DeferredSceneRenderer::BuildDeferr
 				const auto* skyboxParameter =
 					drawable.material->GetParameterBlock().TryGet("cubeTex");
 				if (skyboxParameter != nullptr &&
-					skyboxParameter->type() == typeid(NLS::Render::Resources::TextureCube*))
+					skyboxParameter->type() == typeid(NLS::Render::TextureCube*))
 				{
 					captureInput.skyboxTexture =
-						std::any_cast<NLS::Render::Resources::TextureCube*>(*skyboxParameter);
+						std::any_cast<NLS::Render::TextureCube*>(*skyboxParameter);
 				}
 				break;
 			}
 		}
 		captureInput.recordedDrawCommands =
-			std::make_shared<std::vector<NLS::Render::Context::RecordedDrawCommandInput>>();
+			std::make_shared<std::vector<NLS::Render::RecordedDrawCommandInput>>();
 		captureInput.hzbReadbackHandoff = m_currentThreadedHZBReadbackHandoff;
 		return captureInput;
 	}
 
 bool DeferredSceneRenderer::ResolveThreadedSceneCapture(
-    NLS::Render::Context::RenderSceneBuildData& snapshot,
+    NLS::Render::RenderSceneBuildData& snapshot,
     DeferredThreadedCaptureInput& captureInput,
-    const NLS::Render::FrameGraph::FrozenFrameDescriptor& frame)
+    const NLS::Render::FrozenFrameDescriptor& frame)
 {
     NLS_PROFILE_SCOPE();
     m_frameGBufferMaterialSyncCount = 0u;
@@ -1359,16 +1522,17 @@ bool DeferredSceneRenderer::ResolveThreadedSceneCapture(
             if (captureInput.skyboxMaterial == nullptr)
                 captureInput.skyboxMaterial = entry.second.material;
             const auto* parameter = material->GetParameterBlock().TryGet("cubeTex");
-            if (parameter != nullptr && parameter->type() == typeid(NLS::Render::Resources::TextureCube*))
+            if (parameter != nullptr && parameter->type() == typeid(NLS::Render::TextureCube*))
             {
-                captureInput.skyboxTexture = std::any_cast<NLS::Render::Resources::TextureCube*>(*parameter);
+                captureInput.skyboxTexture = std::any_cast<NLS::Render::TextureCube*>(*parameter);
                 break;
             }
         }
         const auto hzbFrameInput = GetLastHZBOcclusionFrameInput();
-        captureInput.hzbFrameInputEnabled = hzbFrameInput.enabled;
+        captureInput.hzbFrameInputEnabled = hzbFrameInput.enabled && hzbFrameInput.requestObservation;
         const auto packets = GetLastHZBOcclusionPrimitivePacketBuildResult();
-        if (hzbFrameInput.enabled && hzbFrameInput.backendSupported && hzbFrameInput.historyTextureValid &&
+        if (hzbFrameInput.enabled && hzbFrameInput.requestObservation &&
+            hzbFrameInput.backendSupported && hzbFrameInput.historyTextureValid &&
             !HasPendingHZBOcclusionObservationFrame() && m_hzbOcclusionResultReadbackCompletion == nullptr &&
             m_hzbOcclusionResultReadbackState == nullptr && packets != nullptr &&
             !packets->primitiveInputs.empty() && PrepareHZBOcclusionPrimitiveBuffers(packets->primitivePackets))
@@ -1400,7 +1564,7 @@ bool DeferredSceneRenderer::ResolveThreadedSceneCapture(
 				continue;
 			}
 
-			std::optional<NLS::Render::Context::PostSubmitBufferReadbackRequest> request;
+			std::optional<NLS::Render::PostSubmitBufferReadbackRequest> request;
 			bool discardObservation = false;
 			bool removeHandoff = false;
 			{
@@ -1470,7 +1634,7 @@ bool DeferredSceneRenderer::ResolveThreadedSceneCapture(
 		return m_skipThreadedFramePublish;
 	}
 
-	std::shared_ptr<NLS::Render::RHI::RHITextureView>
+	std::shared_ptr<NLS::Render::RHITextureView>
 	DeferredSceneRenderer::LoadPublishedGBufferDepthView() const
 	{
 		std::lock_guard lock(m_publishedGBufferDepthViewMutex);
@@ -1478,13 +1642,13 @@ bool DeferredSceneRenderer::ResolveThreadedSceneCapture(
 	}
 
 	void DeferredSceneRenderer::StorePublishedGBufferDepthView(
-		std::shared_ptr<NLS::Render::RHI::RHITextureView> view)
+		std::shared_ptr<NLS::Render::RHITextureView> view)
 	{
 		std::lock_guard lock(m_publishedGBufferDepthViewMutex);
 		m_publishedGBufferDepthView = std::move(view);
 	}
 
-	std::shared_ptr<NLS::Render::RHI::RHITextureView>
+	std::shared_ptr<NLS::Render::RHITextureView>
 	DeferredSceneRenderer::GetDeferredPreparedSceneDepthViewForEditorHelpers() const
 	{
 			const auto& frame = GetFrameDescriptor();
@@ -1497,15 +1661,15 @@ bool DeferredSceneRenderer::ResolveThreadedSceneCapture(
 			// First use and resize need a current depth target before helper bindings
 			// are captured. Steady frames use the published immutable resource handle.
 			auto* renderer = const_cast<DeferredSceneRenderer*>(this);
-			if (NLS::Render::Context::RenderingThreadSystem::IsInRenderingThread())
+			if (NLS::Render::RenderingThreadSystem::IsInRenderingThread())
 				renderer->EnsureGBufferTargets(width, height);
 			else
 			{
-				const auto completion = NLS::Render::Context::EnqueueRenderCommand<struct PrepareDeferredHelperDepthCommand>(
+				const auto completion = NLS::Render::EnqueueRenderCommand<struct PrepareDeferredHelperDepthCommand>(
 					[renderer, width, height] { renderer->EnsureGBufferTargets(width, height); });
 #if defined(NLS_ENABLE_TEST_HOOKS)
-				if (!NLS::Render::Context::RenderingThreadSystem::HasActiveRenderThread())
-					(void)NLS::Render::Context::RenderCommandDispatcher::Dispatch();
+				if (!NLS::Render::RenderingThreadSystem::HasActiveRenderThread())
+					(void)NLS::Render::RenderCommandDispatcher::Dispatch();
 #endif
 				completion.Wait();
 				if (!completion.Succeeded())
@@ -1514,7 +1678,7 @@ bool DeferredSceneRenderer::ResolveThreadedSceneCapture(
 			return LoadPublishedGBufferDepthView();
 	}
 
-void DeferredSceneRenderer::BeginFrame(const NLS::Render::Data::FrameDescriptor& p_frameDescriptor)
+void DeferredSceneRenderer::BeginFrame(const NLS::Render::FrameDescriptor& p_frameDescriptor)
 {
     NLS_PROFILE_SCOPE();
     NLS_ASSERT(HasFrameObjectBindingProvider(),
@@ -1537,7 +1701,7 @@ void DeferredSceneRenderer::BeginFrame(const NLS::Render::Data::FrameDescriptor&
         return;
     }
 
-    std::optional<NLS::Render::Context::RenderFramePacket> snapshot;
+    std::optional<NLS::Render::RenderFramePacket> snapshot;
     {
         NLS_PROFILE_NAMED_SCOPE("DeferredSceneRenderer::BeginFrame::BuildFramePacket");
         // BaseSceneRenderer has applied the per-view display options.
@@ -1578,13 +1742,13 @@ void DeferredSceneRenderer::DrawFrame()
 		void DeferredSceneRenderer::LoadPipelineResources()
 		{
 			NLS_PROFILE_SCOPE();
-		using ShaderLoader = NLS::Render::Resources::Loaders::ShaderLoader;
-	const auto& projectAssetsRoot = NLS::Core::ResourceManagement::ShaderManager::ProjectAssetsRoot();
+		using ShaderLoader = NLS::Render::ShaderLoader;
+	const auto& projectAssetsRoot = NLS::Core::ShaderManager::ProjectAssetsRoot();
 
 		const auto loadShader = [&projectAssetsRoot](const char* shaderName)
 		{
 			const auto shaderBegin = std::chrono::steady_clock::now();
-			auto* shader = ShaderLoader::CreateBuiltInHlsl(
+			auto* shader = NLS::Render::ShaderLoader::CreateBuiltInHlsl(
 				ResolveEngineShaderPath(shaderName), projectAssetsRoot);
 			NLS_LOG_INFO(
 				std::string("[Startup] DeferredSceneRenderer shader ") + shaderName + " elapsedMs=" +
@@ -1601,17 +1765,17 @@ void DeferredSceneRenderer::DrawFrame()
 
 		if (m_lightingShader)
 		{
-			m_lightingMaterial = std::make_unique<NLS::Render::Resources::Material>(m_lightingShader);
+			m_lightingMaterial = std::make_unique<NLS::Render::Material>(m_lightingShader);
 		}
 
-		std::vector<NLS::Render::Geometry::Vertex> vertices{
+		std::vector<NLS::Render::Vertex> vertices{
 			MakeFullscreenVertex(-1.0f, -1.0f, 0.0f, 1.0f),
 			MakeFullscreenVertex(-1.0f,  1.0f, 0.0f, 0.0f),
 			MakeFullscreenVertex( 1.0f,  1.0f, 1.0f, 0.0f),
 			MakeFullscreenVertex( 1.0f, -1.0f, 1.0f, 1.0f)
 		};
 		std::vector<uint32_t> indices{ 0, 1, 2, 0, 2, 3 };
-		m_fullscreenQuad = std::make_unique<NLS::Render::Resources::Mesh>(vertices, indices, 0);
+		m_fullscreenQuad = std::make_unique<NLS::Render::Mesh>(vertices, indices, 0);
 		}
 
 	bool DeferredSceneRenderer::SelectDeferredLightingVariant()
@@ -1619,9 +1783,9 @@ void DeferredSceneRenderer::DrawFrame()
 		if (m_lightingMaterial == nullptr || m_lightingShader == nullptr)
 			return false;
 
-		const auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_driver);
+		const auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_driver);
 		const bool usesVulkan = device != nullptr &&
-			device->GetNativeDeviceInfo().backend == NLS::Render::RHI::NativeBackendType::Vulkan;
+			device->GetNativeDeviceInfo().backend == NLS::Render::NativeBackendType::Vulkan;
 		if (!usesVulkan)
 		{
 			if (!m_deferredLightingVariantKeyword.empty())
@@ -1645,14 +1809,14 @@ void DeferredSceneRenderer::DrawFrame()
 			if (!m_deferredLightingVariantKeyword.empty())
 				desiredKeywords.Disable(m_deferredLightingVariantKeyword);
 			desiredKeywords.Enable(desiredKeyword);
-			const std::vector<NLS::Render::ShaderCompiler::ShaderMacroDefinition> macros{
+			const std::vector<NLS::Render::ShaderMacroDefinition> macros{
 				{"NLS_DEFERRED_LIGHT_COUNT", std::to_string(lightCount)}};
-			const auto& projectAssetsRoot = NLS::Core::ResourceManagement::ShaderManager::ProjectAssetsRoot();
-			if (!NLS::Render::Resources::Loaders::ShaderLoader::EnsureBuiltInHlslVariant(
+			const auto& projectAssetsRoot = NLS::Core::ShaderManager::ProjectAssetsRoot();
+			if (!NLS::Render::ShaderLoader::EnsureBuiltInHlslVariant(
 					*m_lightingShader,
 					m_lightingShader->path,
 					projectAssetsRoot,
-					NLS::Render::ShaderCompiler::ShaderTargetPlatform::SPIRV,
+					NLS::Render::ShaderTargetPlatform::SPIRV,
 					desiredKeywords.Hash(),
 					macros))
 			{
@@ -1688,7 +1852,7 @@ void DeferredSceneRenderer::DrawFrame()
 				m_beforeDeferredDecalShaderDestroyForTesting();
 			m_beforeDeferredDecalShaderDestroyForTesting = {};
 #endif
-			NLS::Render::Resources::Loaders::ShaderLoader::Destroy(m_deferredDecalShader);
+			NLS::Render::ShaderLoader::Destroy(m_deferredDecalShader);
 		}
 
 	void DeferredSceneRenderer::EnsureGBufferTargets(uint16_t width, uint16_t height)
@@ -1696,15 +1860,15 @@ void DeferredSceneRenderer::DrawFrame()
 		NLS_PROFILE_SCOPE();
 		static const auto kAttachments = []()
 		{
-			std::vector<NLS::Render::Buffers::MultiFramebuffer::AttachmentDesc> attachments;
-			attachments.reserve(NLS::Render::FrameGraph::kDeferredGBufferColorAttachmentCount);
-			for (const auto& slot : NLS::Render::FrameGraph::kDeferredGBufferColorSlots)
+			std::vector<NLS::Render::MultiFramebuffer::AttachmentDesc> attachments;
+			attachments.reserve(NLS::Render::kDeferredGBufferColorAttachmentCount);
+			for (const auto& slot : NLS::Render::kDeferredGBufferColorSlots)
 				attachments.push_back({ slot.format, slot.usage });
 			return attachments;
 		}();
-		static constexpr NLS::Render::Buffers::MultiFramebuffer::DepthAttachmentDesc kDepthAttachment{
-			NLS::Render::FrameGraph::kDeferredGBufferDepthFormat,
-			NLS::Render::FrameGraph::kDeferredGBufferDepthUsage
+		static constexpr NLS::Render::MultiFramebuffer::DepthAttachmentDesc kDepthAttachment{
+			NLS::Render::kDeferredGBufferDepthFormat,
+			NLS::Render::kDeferredGBufferDepthUsage
 		};
 
 		if (!m_gBuffer.IsInitialized())
@@ -1715,9 +1879,9 @@ void DeferredSceneRenderer::DrawFrame()
 		const auto& colorResources = m_gBuffer.GetExplicitColorTextureHandles();
 		const auto& depthResource = m_gBuffer.GetExplicitDepthTextureHandle();
 		bool targetsValid =
-			colorResources.size() >= NLS::Render::FrameGraph::kDeferredGBufferColorAttachmentCount &&
+			colorResources.size() >= NLS::Render::kDeferredGBufferColorAttachmentCount &&
 			TextureResourceMatchesSize(depthResource, width, height);
-		for (size_t i = 0u; targetsValid && i < NLS::Render::FrameGraph::kDeferredGBufferColorAttachmentCount; ++i)
+		for (size_t i = 0u; targetsValid && i < NLS::Render::kDeferredGBufferColorAttachmentCount; ++i)
 			targetsValid = TextureResourceMatchesSize(colorResources[i], width, height);
 		if (!targetsValid)
 		{
@@ -1729,7 +1893,7 @@ void DeferredSceneRenderer::DrawFrame()
 			return;
 		}
 
-		std::array<std::unique_ptr<NLS::Render::Resources::Texture2D>*, NLS::Render::FrameGraph::kDeferredGBufferColorAttachmentCount> colorWrappers = {
+		std::array<std::unique_ptr<NLS::Render::Texture2D>*, NLS::Render::kDeferredGBufferColorAttachmentCount> colorWrappers = {
 			&m_gBufferAlbedoTexture,
 			&m_gBufferNormalTexture,
 			&m_gBufferMaterialTexture
@@ -1742,18 +1906,18 @@ void DeferredSceneRenderer::DrawFrame()
 			return;
 		}
 
-		auto wrapTexture = [width, height](const std::shared_ptr<NLS::Render::RHI::RHITexture>& textureResource) -> std::unique_ptr<NLS::Render::Resources::Texture2D>
+		auto wrapTexture = [width, height](const std::shared_ptr<NLS::Render::RHITexture>& textureResource) -> std::unique_ptr<NLS::Render::Texture2D>
 		{
 			if (!textureResource)
 				return nullptr;
-			return NLS::Render::Resources::Texture2D::WrapExternal(textureResource, width, height);
+			return NLS::Render::Texture2D::WrapExternal(textureResource, width, height);
 		};
 
 		for (size_t i = 0u; i < colorWrappers.size(); ++i)
 			*colorWrappers[i] = wrapTexture(colorResources[i]);
 		m_gBufferDepthTexture = wrapTexture(depthResource);
 			StorePublishedGBufferDepthView(
-				NLS::Render::FrameGraph::CaptureDeferredPreparedSceneResources(
+				NLS::Render::CaptureDeferredPreparedSceneResources(
 					BuildDeferredPreparedSceneResourceRequest()).gbufferDepthView);
 	}
 
@@ -1775,12 +1939,12 @@ void DeferredSceneRenderer::DrawFrame()
 	bool DeferredSceneRenderer::EnsureHZBTargets(uint16_t width, uint16_t height)
 	{
 		NLS_PROFILE_SCOPE();
-		auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_driver);
+		auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_driver);
 		if (device == nullptr || width == 0u || height == 0u)
 			return false;
 
 		const auto expectedHZBMipCount = CalculateHZBMipCount(width, height);
-		const auto matchesSize = [width, height, expectedHZBMipCount](const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture)
+		const auto matchesSize = [width, height, expectedHZBMipCount](const std::shared_ptr<NLS::Render::RHITexture>& texture)
 		{
 			return TextureResourceMatchesSize(texture, width, height) &&
 				texture->GetDesc().mipLevels == expectedHZBMipCount;
@@ -1788,11 +1952,11 @@ void DeferredSceneRenderer::DrawFrame()
 
 		if (!matchesSize(m_hzbTexture))
 		{
-			NLS::Render::RHI::RHITextureDesc desc;
+			NLS::Render::RHITextureDesc desc;
 			desc.extent = { width, height, 1u };
-			desc.format = NLS::Render::RHI::TextureFormat::R32F;
-			desc.usage = NLS::Render::RHI::TextureUsageFlags::Sampled |
-				NLS::Render::RHI::TextureUsageFlags::Storage;
+			desc.format = NLS::Render::TextureFormat::R32F;
+			desc.usage = NLS::Render::TextureUsageFlags::Sampled |
+				NLS::Render::TextureUsageFlags::Storage;
 			desc.mipLevels = expectedHZBMipCount;
 			desc.arrayLayers = 1u;
 			desc.debugName = "SceneHZB";
@@ -1810,13 +1974,13 @@ void DeferredSceneRenderer::DrawFrame()
 		{
 			const SceneOcclusionPrimitivePacket emptyPrimitiveInput{};
 
-			NLS::Render::RHI::RHIBufferDesc desc;
-			desc.size = NLS::Render::Data::kSceneOcclusionPrimitivePacketStride;
-			desc.usage = NLS::Render::RHI::BufferUsageFlags::ShaderRead;
-			desc.memoryUsage = NLS::Render::RHI::MemoryUsage::CPUToGPU;
+			NLS::Render::RHIBufferDesc desc;
+			desc.size = NLS::Render::kSceneOcclusionPrimitivePacketStride;
+			desc.usage = NLS::Render::BufferUsageFlags::ShaderRead;
+			desc.memoryUsage = NLS::Render::MemoryUsage::CPUToGPU;
 			desc.debugName = "SceneHZBOcclusionPrimitiveInputs";
 
-			NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+			NLS::Render::RHIBufferUploadDesc uploadDesc;
 			uploadDesc.data = &emptyPrimitiveInput;
 			uploadDesc.dataSize = sizeof(emptyPrimitiveInput);
 			uploadDesc.debugName = "SceneHZBOcclusionPrimitiveInputsInitialUpload";
@@ -1830,14 +1994,14 @@ void DeferredSceneRenderer::DrawFrame()
 		{
 			const uint32_t emptyPrimitiveResult = 0u;
 
-			NLS::Render::RHI::RHIBufferDesc desc;
+			NLS::Render::RHIBufferDesc desc;
 			desc.size = sizeof(uint32_t);
-			desc.usage = NLS::Render::RHI::BufferUsageFlags::Storage |
-				NLS::Render::RHI::BufferUsageFlags::CopySrc;
-			desc.memoryUsage = NLS::Render::RHI::MemoryUsage::GPUOnly;
+			desc.usage = NLS::Render::BufferUsageFlags::Storage |
+				NLS::Render::BufferUsageFlags::CopySrc;
+			desc.memoryUsage = NLS::Render::MemoryUsage::GPUOnly;
 			desc.debugName = "SceneHZBOcclusionPrimitiveResults";
 
-			NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+			NLS::Render::RHIBufferUploadDesc uploadDesc;
 			uploadDesc.data = &emptyPrimitiveResult;
 			uploadDesc.dataSize = sizeof(emptyPrimitiveResult);
 			uploadDesc.debugName = "SceneHZBOcclusionPrimitiveResultsInitialUpload";
@@ -1851,13 +2015,13 @@ void DeferredSceneRenderer::DrawFrame()
 		{
 			const HZBOcclusionConstants constants{};
 
-			NLS::Render::RHI::RHIBufferDesc desc;
+			NLS::Render::RHIBufferDesc desc;
 			desc.size = sizeof(HZBOcclusionConstants);
-			desc.usage = NLS::Render::RHI::BufferUsageFlags::Uniform;
-			desc.memoryUsage = NLS::Render::RHI::MemoryUsage::CPUToGPU;
+			desc.usage = NLS::Render::BufferUsageFlags::Uniform;
+			desc.memoryUsage = NLS::Render::MemoryUsage::CPUToGPU;
 			desc.debugName = "SceneHZBOcclusionConstants";
 
-			NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+			NLS::Render::RHIBufferUploadDesc uploadDesc;
 			uploadDesc.data = &constants;
 			uploadDesc.dataSize = sizeof(constants);
 			uploadDesc.debugName = "SceneHZBOcclusionConstantsInitialUpload";
@@ -1875,10 +2039,10 @@ void DeferredSceneRenderer::DrawFrame()
 			return false;
 		}
 
-		auto makeViewDesc = [](std::string debugName, const NLS::Render::RHI::TextureFormat format)
+		auto makeViewDesc = [](std::string debugName, const NLS::Render::TextureFormat format)
 		{
-			NLS::Render::RHI::RHITextureViewDesc viewDesc;
-			viewDesc.viewType = NLS::Render::RHI::TextureViewType::Texture2D;
+			NLS::Render::RHITextureViewDesc viewDesc;
+			viewDesc.viewType = NLS::Render::TextureViewType::Texture2D;
 			viewDesc.format = format;
 			viewDesc.subresourceRange.baseMipLevel = 0u;
 			viewDesc.subresourceRange.mipLevelCount = 1u;
@@ -1899,11 +2063,11 @@ void DeferredSceneRenderer::DrawFrame()
 			{
 				auto writeDesc = makeViewDesc(
 					"SceneHZBMip" + std::to_string(mip) + "UAV",
-					NLS::Render::RHI::TextureFormat::R32F);
+					NLS::Render::TextureFormat::R32F);
 				writeDesc.subresourceRange.baseMipLevel = mip;
 				auto readDesc = makeViewDesc(
 					"SceneHZBMip" + std::to_string(mip) + "SRV",
-					NLS::Render::RHI::TextureFormat::R32F);
+					NLS::Render::TextureFormat::R32F);
 				readDesc.subresourceRange.baseMipLevel = mip;
 				m_hzbMipWriteViews.push_back(device->CreateTextureView(m_hzbTexture, writeDesc));
 				m_hzbMipReadViews.push_back(device->CreateTextureView(m_hzbTexture, readDesc));
@@ -1917,7 +2081,7 @@ void DeferredSceneRenderer::DrawFrame()
 		{
 			auto readAllDesc = makeViewDesc(
 				"SceneHZBAllMipsSRV",
-				NLS::Render::RHI::TextureFormat::R32F);
+				NLS::Render::TextureFormat::R32F);
 			readAllDesc.subresourceRange.mipLevelCount = hzbMipCount;
 			m_hzbReadView = device->CreateTextureView(
 				m_hzbTexture,
@@ -1933,7 +2097,7 @@ void DeferredSceneRenderer::DrawFrame()
 	bool DeferredSceneRenderer::PrepareHZBOcclusionPrimitiveBuffers(
 		std::span<const SceneOcclusionPrimitivePacket> packets)
 	{
-		auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_driver);
+		auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_driver);
 		if (device == nullptr)
 			return false;
 
@@ -1947,16 +2111,16 @@ void DeferredSceneRenderer::DrawFrame()
 		std::vector<uint32_t> primitiveResultClear(storagePacketCount, 0u);
 		const void* resultData = primitiveResultClear.data();
 
-		const auto canReuseCapacityBuffer = [](const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& buffer, const size_t requiredSize)
+		const auto canReuseCapacityBuffer = [](const std::shared_ptr<NLS::Render::RHIBuffer>& buffer, const size_t requiredSize)
 		{
 			return buffer != nullptr && buffer->GetDesc().size >= requiredSize;
 		};
-		const auto updateBuffer = [](const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& buffer,
+		const auto updateBuffer = [](const std::shared_ptr<NLS::Render::RHIBuffer>& buffer,
 			const void* data,
 			const size_t dataSize,
 			std::string debugName)
 		{
-			NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+			NLS::Render::RHIBufferUploadDesc uploadDesc;
 			uploadDesc.data = data;
 			uploadDesc.dataSize = dataSize;
 			uploadDesc.debugName = std::move(debugName);
@@ -1965,13 +2129,13 @@ void DeferredSceneRenderer::DrawFrame()
 
 		if (!canReuseCapacityBuffer(m_hzbOcclusionPrimitiveInputBuffer, inputSize))
 		{
-			NLS::Render::RHI::RHIBufferDesc desc;
+			NLS::Render::RHIBufferDesc desc;
 			desc.size = inputSize;
-			desc.usage = NLS::Render::RHI::BufferUsageFlags::ShaderRead;
-			desc.memoryUsage = NLS::Render::RHI::MemoryUsage::CPUToGPU;
+			desc.usage = NLS::Render::BufferUsageFlags::ShaderRead;
+			desc.memoryUsage = NLS::Render::MemoryUsage::CPUToGPU;
 			desc.debugName = "SceneHZBOcclusionPrimitiveInputs";
 
-			NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+			NLS::Render::RHIBufferUploadDesc uploadDesc;
 			uploadDesc.data = inputData;
 			uploadDesc.dataSize = inputSize;
 			uploadDesc.debugName = packets.empty()
@@ -1995,14 +2159,14 @@ void DeferredSceneRenderer::DrawFrame()
 
 		if (!canReuseCapacityBuffer(m_hzbOcclusionPrimitiveResultBuffer, resultSize))
 		{
-			NLS::Render::RHI::RHIBufferDesc desc;
+			NLS::Render::RHIBufferDesc desc;
 			desc.size = resultSize;
-			desc.usage = NLS::Render::RHI::BufferUsageFlags::Storage |
-				NLS::Render::RHI::BufferUsageFlags::CopySrc;
-			desc.memoryUsage = NLS::Render::RHI::MemoryUsage::GPUOnly;
+			desc.usage = NLS::Render::BufferUsageFlags::Storage |
+				NLS::Render::BufferUsageFlags::CopySrc;
+			desc.memoryUsage = NLS::Render::MemoryUsage::GPUOnly;
 			desc.debugName = "SceneHZBOcclusionPrimitiveResults";
 
-			NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+			NLS::Render::RHIBufferUploadDesc uploadDesc;
 			uploadDesc.data = resultData;
 			uploadDesc.dataSize = resultSize;
 			uploadDesc.debugName = packets.empty()
@@ -2017,13 +2181,13 @@ void DeferredSceneRenderer::DrawFrame()
 		const HZBOcclusionConstants constants{ activePacketCount, {} };
 		if (m_hzbOcclusionConstantsBuffer == nullptr)
 		{
-			NLS::Render::RHI::RHIBufferDesc desc;
+			NLS::Render::RHIBufferDesc desc;
 			desc.size = sizeof(HZBOcclusionConstants);
-			desc.usage = NLS::Render::RHI::BufferUsageFlags::Uniform;
-			desc.memoryUsage = NLS::Render::RHI::MemoryUsage::CPUToGPU;
+			desc.usage = NLS::Render::BufferUsageFlags::Uniform;
+			desc.memoryUsage = NLS::Render::MemoryUsage::CPUToGPU;
 			desc.debugName = "SceneHZBOcclusionConstants";
 
-			NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+			NLS::Render::RHIBufferUploadDesc uploadDesc;
 			uploadDesc.data = &constants;
 			uploadDesc.dataSize = sizeof(constants);
 			uploadDesc.debugName = "SceneHZBOcclusionConstantsInitialUpload";
@@ -2050,7 +2214,7 @@ void DeferredSceneRenderer::DrawFrame()
 	bool DeferredSceneRenderer::PollHZBOcclusionResultReadback()
 	{
 		const bool logRenderDrawPath =
-			NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath;
+			NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath;
 		if (m_hzbOcclusionResultReadbackCompletion == nullptr &&
 			m_hzbOcclusionResultReadbackState != nullptr)
 		{
@@ -2088,7 +2252,10 @@ void DeferredSceneRenderer::DrawFrame()
 						readbackState->resultMessage +
 						"\"");
 				}
-				ClearHZBPendingResultReadback(false);
+					// Demand scheduling does not rebuild the query while an observation
+					// is pending. Release the failed attempt so a stable frame can retry.
+					DiscardPendingHZBOcclusionObservationFrame();
+					ClearHZBPendingResultReadback();
 				return false;
 			}
 			if (discardReadback)
@@ -2141,7 +2308,7 @@ void DeferredSceneRenderer::DrawFrame()
 
 	bool DeferredSceneRenderer::BeginHZBOcclusionResultReadback()
 	{
-		auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_driver);
+		auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_driver);
 		if (device == nullptr ||
 			!IsHZBOcclusionSupported() ||
 			m_hzbOcclusionPrimitiveResultBuffer == nullptr ||
@@ -2160,11 +2327,11 @@ void DeferredSceneRenderer::DrawFrame()
 		const auto result = device->BeginReadBuffer(readbackRequest->desc);
 		if (!result.Succeeded() || result.completion == nullptr)
 		{
-			if (NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
+			if (NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
 				NLS_LOG_INFO("[DeferredSceneRenderer][HZBReadback] BeginReadBuffer failed: " + result.message);
 			if (IsDeviceLostReadbackFailure(result))
 			{
-				NLS::Render::Context::DriverUIAccess::MarkDeviceLost(
+				NLS::Render::DriverUIAccess::MarkDeviceLost(
 					m_driver,
 					result.message.empty()
 						? "DeferredSceneRenderer::BeginHZBOcclusionResultReadback failed because the RHI device is lost"
@@ -2181,7 +2348,7 @@ void DeferredSceneRenderer::DrawFrame()
 		}
 
 		m_hzbOcclusionResultReadbackCompletion = result.completion;
-		if (NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
+		if (NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
 			NLS_LOG_INFO("[DeferredSceneRenderer][HZBReadback] BeginReadBuffer succeeded");
 		if (m_hzbOcclusionResultReadbackState != nullptr)
 		{
@@ -2195,7 +2362,7 @@ void DeferredSceneRenderer::DrawFrame()
 		return true;
 	}
 
-	std::optional<NLS::Render::Context::PostSubmitBufferReadbackRequest>
+	std::optional<NLS::Render::PostSubmitBufferReadbackRequest>
 	DeferredSceneRenderer::BuildHZBPostSubmitReadbackRequest(
 		const bool waitForLastComputeQueueCompletion)
 	{
@@ -2206,7 +2373,7 @@ void DeferredSceneRenderer::DrawFrame()
 		m_hzbOcclusionResultReadbackCompletion != nullptr ||
 		m_hzbOcclusionResultReadbackState != nullptr)
 		{
-			if (NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
+			if (NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
 			{
 				NLS_LOG_INFO(
 					"[DeferredSceneRenderer][HZBReadback] request skipped supported=" +
@@ -2226,11 +2393,11 @@ void DeferredSceneRenderer::DrawFrame()
 		auto readbackFlags = std::make_shared<std::vector<uint32_t>>(
 			m_hzbOcclusionObservationPrimitiveCount,
 			0u);
-		auto readbackState = std::make_shared<NLS::Render::Context::PostSubmitBufferReadbackState>();
+		auto readbackState = std::make_shared<NLS::Render::PostSubmitBufferReadbackState>();
 
-		NLS::Render::Context::PostSubmitBufferReadbackRequest request;
+		NLS::Render::PostSubmitBufferReadbackRequest request;
 		request.desc.source = m_hzbOcclusionPrimitiveResultBuffer;
-		request.desc.sourceState = NLS::Render::RHI::ResourceState::ShaderWrite;
+		request.desc.sourceState = NLS::Render::ResourceState::ShaderWrite;
 		request.desc.sourceOffset = 0u;
 		request.desc.size =
 			static_cast<uint64_t>(readbackFlags->size()) *
@@ -2240,7 +2407,7 @@ void DeferredSceneRenderer::DrawFrame()
 		request.state = std::move(readbackState);
 		request.destinationKeepAlive = std::move(readbackFlags);
 		request.waitForLastComputeQueueCompletion = waitForLastComputeQueueCompletion;
-		if (NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
+		if (NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
 		{
 			NLS_LOG_INFO(
 				"[DeferredSceneRenderer][HZBReadback] request built flags=" +
@@ -2252,7 +2419,7 @@ void DeferredSceneRenderer::DrawFrame()
 	}
 
 	void DeferredSceneRenderer::AdoptHZBPostSubmitReadbackRequest(
-		const NLS::Render::Context::PostSubmitBufferReadbackRequest& request)
+		const NLS::Render::PostSubmitBufferReadbackRequest& request)
 	{
 		if (request.state == nullptr || request.destinationKeepAlive == nullptr)
 			return;
@@ -2260,7 +2427,7 @@ void DeferredSceneRenderer::DrawFrame()
 		m_hzbOcclusionResultReadbackState = request.state;
 		m_hzbOcclusionResultReadbackFlags =
 			std::static_pointer_cast<std::vector<uint32_t>>(request.destinationKeepAlive);
-		if (NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
+		if (NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
 		{
 			NLS_LOG_INFO(
 				"[DeferredSceneRenderer][HZBReadback] request adopted flags=" +
@@ -2284,7 +2451,7 @@ void DeferredSceneRenderer::DrawFrame()
 			return;
 		}
 
-		if (NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath &&
+		if (NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath &&
 			HasPendingHZBOcclusionObservationFrame())
 		{
 			NLS_LOG_INFO("[DeferredSceneRenderer][HZBReadback] discarded pending observation because no readback was published");
@@ -2295,12 +2462,12 @@ void DeferredSceneRenderer::DrawFrame()
 
 	bool DeferredSceneRenderer::IsHZBOcclusionSupported() const
 	{
-		auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_driver);
+		auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_driver);
 		if (device == nullptr)
 			return false;
 
 		SceneOcclusionCapabilityRequest request;
-		request.opaqueDepthFormat = NLS::Render::FrameGraph::kDeferredGBufferDepthFormat;
+		request.opaqueDepthFormat = NLS::Render::kDeferredGBufferDepthFormat;
 		return SceneOcclusionSystem::ResolveCapabilities(*device, request).backendSupported;
 	}
 
@@ -2321,49 +2488,49 @@ void DeferredSceneRenderer::DrawFrame()
 	bool DeferredSceneRenderer::EnsureHZBPipelines()
 	{
 		NLS_PROFILE_SCOPE();
-		auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_driver);
-		auto pipelineCache = NLS::Render::Context::DriverRendererAccess::GetPipelineCache(m_driver);
+		auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_driver);
+		auto pipelineCache = NLS::Render::DriverRendererAccess::GetPipelineCache(m_driver);
 		if (device == nullptr || pipelineCache == nullptr || m_hzbBuildShader == nullptr || m_hzbOcclusionShader == nullptr)
 			return false;
 
-		NLS::Render::Resources::GlobalShader hzbBuildGlobalShader{
+		NLS::Render::GlobalShader hzbBuildGlobalShader{
 			"HZBBuildCS",
-			NLS::Render::ShaderCompiler::ShaderStage::Compute,
+			NLS::Render::ShaderCompilationStage::Compute,
 			m_hzbBuildShader,
-			NLS::Render::Engine::Shaders::HZBBuildCS::GetStaticShaderType().GetRootParameterStructs().front()
+			NLS::Render::HZBBuildCS::GetStaticShaderType().GetRootParameterStructs().front()
 		};
-		NLS::Render::Resources::GlobalShader hzbOcclusionGlobalShader{
+		NLS::Render::GlobalShader hzbOcclusionGlobalShader{
 			"HZBOcclusionCS",
-			NLS::Render::ShaderCompiler::ShaderStage::Compute,
+			NLS::Render::ShaderCompilationStage::Compute,
 			m_hzbOcclusionShader,
-			NLS::Render::Engine::Shaders::HZBOcclusionCS::GetStaticShaderType().GetRootParameterStructs().front()
+			NLS::Render::HZBOcclusionCS::GetStaticShaderType().GetRootParameterStructs().front()
 		};
 
 		if (m_hzbBuildBindingLayout == nullptr)
-			m_hzbBuildBindingLayout = NLS::Render::Resources::ComputeShaderUtils::CreatePassBindingLayout(
+			m_hzbBuildBindingLayout = NLS::Render::ComputeShaderUtils::CreatePassBindingLayout(
 				device,
 				hzbBuildGlobalShader.parameters);
 		if (m_hzbOcclusionBindingLayout == nullptr)
-			m_hzbOcclusionBindingLayout = NLS::Render::Resources::ComputeShaderUtils::CreatePassBindingLayout(
+			m_hzbOcclusionBindingLayout = NLS::Render::ComputeShaderUtils::CreatePassBindingLayout(
 				device,
 				hzbOcclusionGlobalShader.parameters);
 		if (m_hzbBuildBindingLayout == nullptr || m_hzbOcclusionBindingLayout == nullptr)
 			return false;
 
 		if (m_hzbBuildPipelineLayout == nullptr)
-			m_hzbBuildPipelineLayout = NLS::Render::Resources::ComputeShaderUtils::CreatePipelineLayout(
+			m_hzbBuildPipelineLayout = NLS::Render::ComputeShaderUtils::CreatePipelineLayout(
 				device,
 				m_hzbBuildBindingLayout,
 				"HZBBuildPipelineLayout");
 		if (m_hzbOcclusionPipelineLayout == nullptr)
-			m_hzbOcclusionPipelineLayout = NLS::Render::Resources::ComputeShaderUtils::CreatePipelineLayout(
+			m_hzbOcclusionPipelineLayout = NLS::Render::ComputeShaderUtils::CreatePipelineLayout(
 				device,
 				m_hzbOcclusionBindingLayout,
 				"HZBOcclusionPipelineLayout");
 		if (m_hzbBuildPipelineLayout == nullptr || m_hzbOcclusionPipelineLayout == nullptr)
 			return false;
 
-		m_hzbBuildPipeline = NLS::Render::Resources::ComputeShaderUtils::CreateComputePipeline(
+		m_hzbBuildPipeline = NLS::Render::ComputeShaderUtils::CreateComputePipeline(
 			device,
 			pipelineCache,
 			hzbBuildGlobalShader,
@@ -2371,7 +2538,7 @@ void DeferredSceneRenderer::DrawFrame()
 			m_hzbBuildPipeline,
 			m_hzbBuildPipelineKey,
 			"HZBBuildPipeline");
-		m_hzbOcclusionPipeline = NLS::Render::Resources::ComputeShaderUtils::CreateComputePipeline(
+		m_hzbOcclusionPipeline = NLS::Render::ComputeShaderUtils::CreateComputePipeline(
 			device,
 			pipelineCache,
 			hzbOcclusionGlobalShader,
@@ -2384,7 +2551,7 @@ void DeferredSceneRenderer::DrawFrame()
 	}
 
 	bool DeferredSceneRenderer::PrepareHZBFrameResources(
-		const NLS::Render::FrameGraph::DeferredPreparedSceneResourceRequest& deferredResources)
+		const NLS::Render::DeferredPreparedSceneResourceRequest& deferredResources)
 	{
 		NLS_PROFILE_SCOPE();
 		const auto logSkip = [this](
@@ -2392,7 +2559,7 @@ void DeferredSceneRenderer::DrawFrame()
 			SceneOcclusionFallbackReason fallbackReason = SceneOcclusionFallbackReason::None,
 			const std::string& diagnosticReason = {})
 		{
-			if (NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
+			if (NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
 			{
 				std::string message = std::string("[DeferredSceneRenderer][HZB] Prepare skipped: ") + reason;
 				if (fallbackReason != SceneOcclusionFallbackReason::None)
@@ -2409,13 +2576,13 @@ void DeferredSceneRenderer::DrawFrame()
 				NLS_LOG_INFO(message);
 			}
 		};
-		auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_driver);
+		auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_driver);
 		if (device == nullptr)
 		{
 			logSkip("explicit RHI device missing");
 			return false;
 		}
-		if (NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(m_driver).
+		if (NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(m_driver).
 			editorValidationDisableHZBOcclusion)
 		{
 			logSkip("disabled by editor validation override");
@@ -2446,7 +2613,7 @@ void DeferredSceneRenderer::DrawFrame()
 				support.diagnosticReason);
 			return false;
 		}
-		if (!NLS::Render::RHI::HasTextureUsage(depthDesc.usage, NLS::Render::RHI::TextureUsageFlags::Sampled))
+		if (!NLS::Render::HasTextureUsage(depthDesc.usage, NLS::Render::TextureUsageFlags::Sampled))
 		{
 			logSkip("GBuffer depth texture is not sampleable");
 			return false;
@@ -2491,8 +2658,8 @@ void DeferredSceneRenderer::DrawFrame()
 		if (device == nullptr)
 			return false;
 
-		NLS::Render::RHI::RHITextureViewDesc depthViewDesc;
-		depthViewDesc.viewType = NLS::Render::RHI::TextureViewType::Texture2D;
+		NLS::Render::RHITextureViewDesc depthViewDesc;
+		depthViewDesc.viewType = NLS::Render::TextureViewType::Texture2D;
 		depthViewDesc.format = depthDesc.format;
 		depthViewDesc.subresourceRange.baseMipLevel = 0u;
 		depthViewDesc.subresourceRange.mipLevelCount = 1u;
@@ -2506,50 +2673,50 @@ void DeferredSceneRenderer::DrawFrame()
 			return false;
 		}
 
-		const auto descriptorLifetime = NLS::Render::RHI::DescriptorAllocationLifetime::Persistent;
+		const auto descriptorLifetime = NLS::Render::DescriptorAllocationLifetime::Persistent;
 		const auto hzbBuildParameters =
-			NLS::Render::Engine::Shaders::HZBBuildCS::GetStaticShaderType().GetRootParameterStructs().front();
+			NLS::Render::HZBBuildCS::GetStaticShaderType().GetRootParameterStructs().front();
 		m_hzbBuildBindingSets.clear();
 		m_hzbBuildBindingSets.reserve(hzbMipCount);
 		for (uint32_t mip = 0u; mip < hzbMipCount; ++mip)
 		{
 			const auto& previousMipView = mip == 0u ? m_hzbDepthReadView : m_hzbMipReadViews[mip - 1u];
-			auto hzbBuildSetDesc = NLS::Render::Resources::BuildBindingSetDescFromShaderParameters(
+			auto hzbBuildSetDesc = NLS::Render::BuildBindingSetDescFromShaderParameters(
 				hzbBuildParameters,
 				m_hzbBuildBindingLayout,
 				{
-					NLS::Render::Resources::ShaderParameterBindingValue::Texture("u_HZBPreviousMip", previousMipView),
-					NLS::Render::Resources::ShaderParameterBindingValue::RWTexture("u_HZBOutputMip", m_hzbMipWriteViews[mip])
+					NLS::Render::ShaderParameterBindingValue::Texture("u_HZBPreviousMip", previousMipView),
+					NLS::Render::ShaderParameterBindingValue::RWTexture("u_HZBOutputMip", m_hzbMipWriteViews[mip])
 				},
 				"HZBBuildMip" + std::to_string(mip) + "BindingSet");
-			m_hzbBuildBindingSets.push_back(NLS::Render::Context::DriverRendererAccess::CreateExplicitBindingSet(
+			m_hzbBuildBindingSets.push_back(NLS::Render::DriverRendererAccess::CreateExplicitBindingSet(
 				m_driver,
 				hzbBuildSetDesc,
 				descriptorLifetime));
 		}
 
 		const auto hzbOcclusionParameters =
-			NLS::Render::Engine::Shaders::HZBOcclusionCS::GetStaticShaderType().GetRootParameterStructs().front();
+			NLS::Render::HZBOcclusionCS::GetStaticShaderType().GetRootParameterStructs().front();
 		const auto primitiveInputBufferRange = static_cast<uint64_t>(
 			m_hzbOcclusionPrimitiveInputBuffer->GetDesc().size);
 		const auto primitiveResultBufferRange = static_cast<uint64_t>(
 			m_hzbOcclusionPrimitiveResultBuffer->GetDesc().size);
-		auto hzbOcclusionSetDesc = NLS::Render::Resources::BuildBindingSetDescFromShaderParameters(
+		auto hzbOcclusionSetDesc = NLS::Render::BuildBindingSetDescFromShaderParameters(
 			hzbOcclusionParameters,
 			m_hzbOcclusionBindingLayout,
 			{
-				NLS::Render::Resources::ShaderParameterBindingValue::Texture("u_HZB", m_hzbReadView),
-				NLS::Render::Resources::ShaderParameterBindingValue::UniformBuffer(
+				NLS::Render::ShaderParameterBindingValue::Texture("u_HZB", m_hzbReadView),
+				NLS::Render::ShaderParameterBindingValue::UniformBuffer(
 					"HZBOcclusionConstants",
 					m_hzbOcclusionConstantsBuffer,
 					sizeof(HZBOcclusionConstants)),
-				NLS::Render::Resources::ShaderParameterBindingValue::StructuredBuffer(
+				NLS::Render::ShaderParameterBindingValue::StructuredBuffer(
 					"u_OcclusionPrimitiveInputs",
 					m_hzbOcclusionPrimitiveInputBuffer,
 					primitiveInputBufferRange,
 					0u,
-					static_cast<uint32_t>(NLS::Render::Data::kSceneOcclusionPrimitivePacketStride)),
-				NLS::Render::Resources::ShaderParameterBindingValue::StorageBuffer(
+					static_cast<uint32_t>(NLS::Render::kSceneOcclusionPrimitivePacketStride)),
+				NLS::Render::ShaderParameterBindingValue::StorageBuffer(
 					"u_OcclusionPrimitiveResults",
 					m_hzbOcclusionPrimitiveResultBuffer,
 					primitiveResultBufferRange,
@@ -2557,7 +2724,7 @@ void DeferredSceneRenderer::DrawFrame()
 					sizeof(uint32_t))
 			},
 			"HZBOcclusionBindingSet");
-		m_hzbOcclusionBindingSet = NLS::Render::Context::DriverRendererAccess::CreateExplicitBindingSet(
+		m_hzbOcclusionBindingSet = NLS::Render::DriverRendererAccess::CreateExplicitBindingSet(
 			m_driver,
 			hzbOcclusionSetDesc,
 			descriptorLifetime);
@@ -2583,9 +2750,9 @@ void DeferredSceneRenderer::DrawFrame()
 		return true;
 	}
 
-	NLS::Render::FrameGraph::HZBFrameResourceRequest DeferredSceneRenderer::BuildHZBFrameResourceRequest() const
+	NLS::Render::HZBFrameResourceRequest DeferredSceneRenderer::BuildHZBFrameResourceRequest() const
 	{
-		NLS::Render::FrameGraph::HZBFrameResourceRequest request;
+		NLS::Render::HZBFrameResourceRequest request;
 		if (!IsHZBOcclusionSupported())
 			return request;
 		request.opaqueDepthTexture = m_gBuffer.GetExplicitDepthTextureHandle();
@@ -2612,18 +2779,18 @@ void DeferredSceneRenderer::DrawFrame()
 		return request;
 	}
 
-	std::unique_ptr<NLS::Render::Resources::Material> DeferredSceneRenderer::CreateGBufferMaterial() const
+	std::unique_ptr<NLS::Render::Material> DeferredSceneRenderer::CreateGBufferMaterial() const
 	{
-		auto material = std::make_unique<NLS::Render::Resources::Material>(m_gBufferShader);
+		auto material = std::make_unique<NLS::Render::Material>(m_gBufferShader);
 		material->SetBlendable(false);
 		material->SetColorWriting(true);
 		return material;
 	}
 
-	NLS::Render::Resources::Material& DeferredSceneRenderer::GetOrCreateGBufferMaterial(NLS::Render::Resources::Material& sourceMaterial)
+	NLS::Render::Material& DeferredSceneRenderer::GetOrCreateGBufferMaterial(NLS::Render::Material& sourceMaterial)
 	{
 		NLS_PROFILE_SCOPE();
-		const NLS::Render::Data::PipelineState pipelineState;
+		const NLS::Render::PipelineState pipelineState;
 		const auto cacheKey = BuildGBufferMaterialCacheKey(sourceMaterial, pipelineState);
 		auto found = m_gBufferMaterialCache.find(cacheKey);
 		if (found == m_gBufferMaterialCache.end())
@@ -2647,8 +2814,8 @@ void DeferredSceneRenderer::DrawFrame()
 		return *entry.material;
 	}
 
-	NLS::Render::Resources::Material& DeferredSceneRenderer::ResolveFrameGBufferMaterial(
-		NLS::Render::Resources::Material& sourceMaterial)
+	NLS::Render::Material& DeferredSceneRenderer::ResolveFrameGBufferMaterial(
+		NLS::Render::Material& sourceMaterial)
 	{
 		NLS_PROFILE_SCOPE();
 		const auto sourceStamp = BuildGBufferMaterialSyncStamp(sourceMaterial);
@@ -2674,8 +2841,8 @@ void DeferredSceneRenderer::DrawFrame()
 		return material;
 	}
 
-	NLS::Render::Resources::Material& DeferredSceneRenderer::ResolveGBufferDrawableMaterial(
-		NLS::Render::Resources::Material& sourceMaterial)
+	NLS::Render::Material& DeferredSceneRenderer::ResolveGBufferDrawableMaterial(
+		NLS::Render::Material& sourceMaterial)
 	{
 		if (sourceMaterial.ResolveShaderForLightMode("GBuffer") != nullptr)
 			return sourceMaterial;
@@ -2694,7 +2861,7 @@ void DeferredSceneRenderer::DrawFrame()
 		m_frameGBufferMaterialResolveMissCount = 0u;
 	}
 
-	void DeferredSceneRenderer::SyncGBufferMaterial(NLS::Render::Resources::Material& target, const NLS::Render::Resources::Material& sourceMaterial) const
+	void DeferredSceneRenderer::SyncGBufferMaterial(NLS::Render::Material& target, const NLS::Render::Material& sourceMaterial) const
 	{
 		target.SetGPUInstances(sourceMaterial.GetGPUInstances());
 
@@ -2730,23 +2897,23 @@ void DeferredSceneRenderer::DrawFrame()
 		EnsureDeferredGBufferFallbackParameters(target);
 	}
 
-	std::unique_ptr<NLS::Render::Resources::Material> DeferredSceneRenderer::CreateDeferredDecalMaterial() const
+	std::unique_ptr<NLS::Render::Material> DeferredSceneRenderer::CreateDeferredDecalMaterial() const
 	{
 		if (m_deferredDecalShader == nullptr)
 			return nullptr;
-		auto material = std::make_unique<NLS::Render::Resources::Material>(m_deferredDecalShader);
+		auto material = std::make_unique<NLS::Render::Material>(m_deferredDecalShader);
 		material->SetBlendable(true);
 		material->SetColorWriting(true);
 		return material;
 	}
 
-	NLS::Render::Resources::Material* DeferredSceneRenderer::GetOrCreateDeferredDecalMaterial(
-		NLS::Render::Resources::Material& sourceMaterial)
+	NLS::Render::Material* DeferredSceneRenderer::GetOrCreateDeferredDecalMaterial(
+		NLS::Render::Material& sourceMaterial)
 	{
 		NLS_PROFILE_SCOPE();
 		if (m_deferredDecalShader == nullptr)
 			return nullptr;
-		const NLS::Render::Data::PipelineState pipelineState;
+		const NLS::Render::PipelineState pipelineState;
 		const auto cacheKey = BuildDeferredDecalMaterialCacheKey(sourceMaterial, pipelineState);
 		auto found = m_deferredDecalMaterialCache.find(cacheKey);
 		if (found == m_deferredDecalMaterialCache.end())
@@ -2770,8 +2937,8 @@ void DeferredSceneRenderer::DrawFrame()
 		return entry.material.get();
 	}
 
-	NLS::Render::Resources::Material* DeferredSceneRenderer::ResolveFrameDeferredDecalMaterial(
-		NLS::Render::Resources::Material& sourceMaterial)
+	NLS::Render::Material* DeferredSceneRenderer::ResolveFrameDeferredDecalMaterial(
+		NLS::Render::Material& sourceMaterial)
 	{
 		NLS_PROFILE_SCOPE();
 		if (m_deferredDecalShader == nullptr)
@@ -2799,8 +2966,8 @@ void DeferredSceneRenderer::DrawFrame()
 		return material;
 	}
 
-	NLS::Render::Resources::Material* DeferredSceneRenderer::ResolveDeferredDecalDrawableMaterial(
-		NLS::Render::Resources::Material& sourceMaterial)
+	NLS::Render::Material* DeferredSceneRenderer::ResolveDeferredDecalDrawableMaterial(
+		NLS::Render::Material& sourceMaterial)
 	{
 		if (sourceMaterial.ResolveShaderForLightMode("DeferredDecal") != nullptr)
 			return &sourceMaterial;
@@ -2820,8 +2987,8 @@ void DeferredSceneRenderer::DrawFrame()
 	}
 
 	void DeferredSceneRenderer::SyncDeferredDecalMaterial(
-		NLS::Render::Resources::Material& target,
-		const NLS::Render::Resources::Material& sourceMaterial) const
+		NLS::Render::Material& target,
+		const NLS::Render::Material& sourceMaterial) const
 	{
 		target.SetGPUInstances(sourceMaterial.GetGPUInstances());
 		target.FillUniform();
@@ -2842,7 +3009,7 @@ void DeferredSceneRenderer::DrawFrame()
 		EnsureDeferredDecalFallbackParameters(target);
 	}
 
-	void DeferredSceneRenderer::DrawGBufferOpaques(NLS::Render::Data::PipelineState pso)
+	void DeferredSceneRenderer::DrawGBufferOpaques(NLS::Render::PipelineState pso)
 	{
 		NLS_PROFILE_SCOPE();
 		if (!m_gBufferShader)
@@ -2868,7 +3035,7 @@ void DeferredSceneRenderer::DrawFrame()
 		}
 	}
 
-	void DeferredSceneRenderer::DrawDecals(NLS::Render::Data::PipelineState pso)
+	void DeferredSceneRenderer::DrawDecals(NLS::Render::PipelineState pso)
 	{
 		NLS_PROFILE_SCOPE();
 		const auto& scene = GetDescriptor<DeferredSceneDescriptor>();
@@ -2892,7 +3059,7 @@ void DeferredSceneRenderer::DrawFrame()
 		}
 	}
 
-	void DeferredSceneRenderer::DrawLightingPass(NLS::Render::Data::PipelineState pso)
+	void DeferredSceneRenderer::DrawLightingPass(NLS::Render::PipelineState pso)
 	{
 		NLS_PROFILE_SCOPE();
 		if (!m_lightingMaterial || !m_fullscreenQuad || !m_gBufferAlbedoTexture || !m_gBufferNormalTexture || !m_gBufferMaterialTexture)
@@ -2900,8 +3067,8 @@ void DeferredSceneRenderer::DrawFrame()
 		if (!SelectDeferredLightingVariant())
 			return;
 
-		NLS::Render::Resources::TextureCube* skyboxTexture = nullptr;
-		NLS::Render::Resources::Material* skyboxMaterial = nullptr;
+		NLS::Render::TextureCube* skyboxTexture = nullptr;
+		NLS::Render::Material* skyboxMaterial = nullptr;
 		const auto& scene = GetDescriptor<DeferredSceneDescriptor>();
 		if (scene.drawables == nullptr)
 			return;
@@ -2914,29 +3081,29 @@ void DeferredSceneRenderer::DrawFrame()
 				skyboxMaterial = drawable.material;
 
 			const auto* skyboxParameter = drawable.material->GetParameterBlock().TryGet("cubeTex");
-			if (skyboxParameter != nullptr && skyboxParameter->type() == typeid(NLS::Render::Resources::TextureCube*))
+			if (skyboxParameter != nullptr && skyboxParameter->type() == typeid(NLS::Render::TextureCube*))
 			{
-				skyboxTexture = std::any_cast<NLS::Render::Resources::TextureCube*>(*skyboxParameter);
+				skyboxTexture = std::any_cast<NLS::Render::TextureCube*>(*skyboxParameter);
 				break;
 			}
 		}
 
-		m_lightingMaterial->Set<NLS::Render::Resources::Texture2D*>("u_GBufferAlbedo", m_gBufferAlbedoTexture.get());
-		m_lightingMaterial->Set<NLS::Render::Resources::Texture2D*>("u_GBufferNormal", m_gBufferNormalTexture.get());
-		m_lightingMaterial->Set<NLS::Render::Resources::Texture2D*>("u_GBufferMaterial", m_gBufferMaterialTexture.get());
+		m_lightingMaterial->Set<NLS::Render::Texture2D*>("u_GBufferAlbedo", m_gBufferAlbedoTexture.get());
+		m_lightingMaterial->Set<NLS::Render::Texture2D*>("u_GBufferNormal", m_gBufferNormalTexture.get());
+		m_lightingMaterial->Set<NLS::Render::Texture2D*>("u_GBufferMaterial", m_gBufferMaterialTexture.get());
 		if (m_gBufferDepthTexture)
-			m_lightingMaterial->Set<NLS::Render::Resources::Texture2D*>("u_GBufferDepth", m_gBufferDepthTexture.get());
+			m_lightingMaterial->Set<NLS::Render::Texture2D*>("u_GBufferDepth", m_gBufferDepthTexture.get());
 		if (m_lightingMaterial->GetParameterBlock().Contains("u_SkyboxCube"))
-			m_lightingMaterial->Set<NLS::Render::Resources::TextureCube*>("u_SkyboxCube", skyboxTexture);
+			m_lightingMaterial->Set<NLS::Render::TextureCube*>("u_SkyboxCube", skyboxTexture);
 		EnsureDeferredLightingSkyParameters(*m_lightingMaterial, skyboxMaterial);
         m_lightingMaterial->SetRawParameter("u_BackgroundColor", scene.drawables->viewOptions.backgroundColor);
         m_lightingMaterial->SetRawParameter("u_SceneDebugMode", static_cast<int>(scene.drawables->viewOptions.debugMode));
-		NLS::Render::Entities::Drawable lightingDrawable;
+		NLS::Render::Drawable lightingDrawable;
 		lightingDrawable.mesh = m_fullscreenQuad.get();
 		lightingDrawable.material = m_lightingMaterial.get();
-		lightingDrawable.primitiveMode = NLS::Render::Settings::EPrimitiveMode::TRIANGLES;
+		lightingDrawable.primitiveMode = NLS::Render::EPrimitiveMode::TRIANGLES;
 
-		NLS::Render::Resources::MaterialPipelineStateOverrides compositeOverrides;
+		NLS::Render::MaterialPipelineStateOverrides compositeOverrides;
 		compositeOverrides.wireframe = false;
 		compositeOverrides.depthTest = false;
 		compositeOverrides.depthWrite = false;
@@ -2954,32 +3121,32 @@ void DeferredSceneRenderer::DrawFrame()
 			preparedDraw.passBindingSet != GetLightGridGraphicsPassBindingSet())
 		{
 			preparedDraw.commandBuffer->BindBindingSet(
-				NLS::Render::RHI::BindingPointMap::kPassDescriptorSet,
+				NLS::Render::BindingPointMap::kPassDescriptorSet,
 				GetLightGridGraphicsPassBindingSet());
 		}
 		BindPreparedMaterialBindingSet(preparedDraw);
 		SubmitPreparedDraw(preparedDraw);
 	}
 
-	NLS::Render::Resources::Material& DeferredSceneRenderer::GetSceneWireframeMaterial()
+	NLS::Render::Material& DeferredSceneRenderer::GetSceneWireframeMaterial()
     {
         if (!m_sceneWireframeMaterial)
         {
-            m_sceneWireframeShader = NLS::Render::Resources::Loaders::ShaderLoader::CreateBuiltInHlsl(
+            m_sceneWireframeShader = NLS::Render::ShaderLoader::CreateBuiltInHlsl(
                 ResolveEngineShaderPath("SceneWireframe.hlsl"),
-                NLS::Core::ResourceManagement::ShaderManager::ProjectAssetsRoot());
+                NLS::Core::ShaderManager::ProjectAssetsRoot());
             if (!m_sceneWireframeShader) throw std::runtime_error("Scene wireframe shader is unavailable");
-            m_sceneWireframeMaterial = std::make_unique<NLS::Render::Resources::Material>(m_sceneWireframeShader);
+            m_sceneWireframeMaterial = std::make_unique<NLS::Render::Material>(m_sceneWireframeShader);
         }
         return *m_sceneWireframeMaterial;
     }
 
-    void DeferredSceneRenderer::DrawTransparents(NLS::Render::Data::PipelineState pso)
+    void DeferredSceneRenderer::DrawTransparents(NLS::Render::PipelineState pso)
 	{
 		NLS_PROFILE_SCOPE();
 		const auto& scene = GetDescriptor<DeferredSceneDescriptor>();
 
-		NLS::Render::Resources::MaterialPipelineStateOverrides transparentOverrides;
+		NLS::Render::MaterialPipelineStateOverrides transparentOverrides;
 		transparentOverrides.depthWrite = false;
 
 		if (scene.drawables == nullptr)
@@ -3011,7 +3178,7 @@ void DeferredSceneRenderer::DrawFrame()
                     const bool selected = wire && wire->selected;
                     if (scene.drawables->viewOptions.geometryMode != SceneGeometryDrawMode::ShadedWireframe && !selected) continue;
                     material.SetRawParameter("u_WireColor", selected ? Maths::Vector4(1, 0.6f, 0, 1) : Maths::Vector4(0.06f, 0.06f, 0.06f, 1));
-                    DrawEntity(entry.second, material, overrides, NLS::Render::Settings::EComparaisonAlgorithm::LESS_EQUAL, "Forward");
+                    DrawEntity(entry.second, material, overrides, NLS::Render::EComparaisonAlgorithm::LESS_EQUAL, "Forward");
                 }
             };
             drawOverlay(scene.drawables->opaques);
@@ -3020,23 +3187,23 @@ void DeferredSceneRenderer::DrawFrame()
 
 	}
 
-	NLS::Render::Resources::Material& DeferredSceneRendererTestAccess::GetOrCreateGBufferMaterial(
+	NLS::Render::Material& DeferredSceneRendererTestAccess::GetOrCreateGBufferMaterial(
 		DeferredSceneRenderer& renderer,
-		NLS::Render::Resources::Material& sourceMaterial)
+		NLS::Render::Material& sourceMaterial)
 	{
 		return renderer.GetOrCreateGBufferMaterial(sourceMaterial);
 	}
 
-	NLS::Render::Resources::Material& DeferredSceneRendererTestAccess::ResolveFrameGBufferMaterial(
+	NLS::Render::Material& DeferredSceneRendererTestAccess::ResolveFrameGBufferMaterial(
 		DeferredSceneRenderer& renderer,
-		NLS::Render::Resources::Material& sourceMaterial)
+		NLS::Render::Material& sourceMaterial)
 	{
 		return renderer.ResolveFrameGBufferMaterial(sourceMaterial);
 	}
 
-	NLS::Render::Resources::Material& DeferredSceneRendererTestAccess::ResolveGBufferDrawableMaterialForTesting(
+	NLS::Render::Material& DeferredSceneRendererTestAccess::ResolveGBufferDrawableMaterialForTesting(
 		DeferredSceneRenderer& renderer,
-		NLS::Render::Resources::Material& sourceMaterial)
+		NLS::Render::Material& sourceMaterial)
 	{
 		return renderer.ResolveGBufferDrawableMaterial(sourceMaterial);
 	}
@@ -3055,12 +3222,12 @@ void DeferredSceneRenderer::DrawFrame()
 
 	void DeferredSceneRendererTestAccess::SetGBufferShader(
 		DeferredSceneRenderer& renderer,
-		NLS::Render::Resources::Shader* shader)
+		NLS::Render::Shader* shader)
 	{
 		renderer.m_gBufferShader = shader;
 	}
 
-	NLS::Render::Resources::Shader* DeferredSceneRendererTestAccess::GetGBufferShader(
+	NLS::Render::Shader* DeferredSceneRendererTestAccess::GetGBufferShader(
 		const DeferredSceneRenderer& renderer)
 	{
 		return renderer.m_gBufferShader;
@@ -3097,6 +3264,11 @@ void DeferredSceneRenderer::DrawFrame()
 		return renderer.m_frameGBufferMaterialSyncCount;
 	}
 
+	uint64_t DeferredSceneRendererTestAccess::GetGBufferBatchCacheHitCount(const DeferredSceneRenderer& renderer)
+	{
+		return renderer.m_gBufferBatchCacheHitCount;
+	}
+
 	void DeferredSceneRendererTestAccess::ClearFrameGBufferMaterialResolveCache(
 		DeferredSceneRenderer& renderer)
 	{
@@ -3127,9 +3299,9 @@ void DeferredSceneRenderer::DrawFrame()
 		return renderer.m_frameGBufferMaterialResolveMissCount;
 	}
 
-	NLS::Render::Resources::Material* DeferredSceneRendererTestAccess::ResolveDeferredDecalDrawableMaterialForTesting(
+	NLS::Render::Material* DeferredSceneRendererTestAccess::ResolveDeferredDecalDrawableMaterialForTesting(
 		DeferredSceneRenderer& renderer,
-		NLS::Render::Resources::Material& sourceMaterial)
+		NLS::Render::Material& sourceMaterial)
 	{
 		return renderer.ResolveDeferredDecalDrawableMaterial(sourceMaterial);
 	}
@@ -3148,7 +3320,7 @@ void DeferredSceneRenderer::DrawFrame()
 
 	void DeferredSceneRendererTestAccess::SetDeferredDecalShader(
 		DeferredSceneRenderer& renderer,
-		NLS::Render::Resources::Shader* shader)
+		NLS::Render::Shader* shader)
 	{
 		if (renderer.m_deferredDecalShader == shader)
 			return;
@@ -3157,7 +3329,7 @@ void DeferredSceneRenderer::DrawFrame()
 		renderer.m_deferredDecalShader = shader;
 	}
 
-	NLS::Render::Resources::Shader* DeferredSceneRendererTestAccess::GetDeferredDecalShader(
+	NLS::Render::Shader* DeferredSceneRendererTestAccess::GetDeferredDecalShader(
 		const DeferredSceneRenderer& renderer)
 	{
 		return renderer.m_deferredDecalShader;
@@ -3219,25 +3391,25 @@ void DeferredSceneRenderer::DrawFrame()
 	}
 #endif
 
-	NLS::Render::Resources::MaterialPipelineStateOverrides DeferredSceneRendererTestAccess::BuildDeferredDecalMaterialOverridesForTesting(
-		const NLS::Render::Resources::Material& sourceMaterial)
+	NLS::Render::MaterialPipelineStateOverrides DeferredSceneRendererTestAccess::BuildDeferredDecalMaterialOverridesForTesting(
+		const NLS::Render::Material& sourceMaterial)
 	{
 		return BuildDeferredDecalMaterialOverrides(sourceMaterial);
 	}
 
-	NLS::Render::Resources::MaterialPipelineStateOverrides DeferredSceneRendererTestAccess::BuildGBufferMaterialOverridesForTesting(
-		const NLS::Render::Resources::Material& sourceMaterial)
+	NLS::Render::MaterialPipelineStateOverrides DeferredSceneRendererTestAccess::BuildGBufferMaterialOverridesForTesting(
+		const NLS::Render::Material& sourceMaterial)
 	{
 		return BuildGBufferMaterialOverrides(sourceMaterial);
 	}
 
-	NLS::Render::Settings::EComparaisonAlgorithm DeferredSceneRendererTestAccess::GetDeferredDecalDepthCompareForTesting()
+	NLS::Render::EComparaisonAlgorithm DeferredSceneRendererTestAccess::GetDeferredDecalDepthCompareForTesting()
 	{
 		return GetDeferredDecalDepthCompare();
 	}
 
 	bool DeferredSceneRendererTestAccess::ShouldSkipThreadedDeferredFramePublishForTesting(
-		const NLS::Render::Context::RenderSceneBuildData& snapshot,
+		const NLS::Render::RenderSceneBuildData& snapshot,
 		const uint64_t queuedGBufferDrawCount,
 		const uint64_t queuedDecalDrawCount,
 		const uint64_t queuedLightingDrawCount,
@@ -3252,7 +3424,7 @@ void DeferredSceneRenderer::DrawFrame()
 	}
 
 	void DeferredSceneRendererTestAccess::SynchronizeThreadedDeferredSnapshotForTesting(
-		NLS::Render::Context::RenderSceneBuildData& snapshot,
+		NLS::Render::RenderSceneBuildData& snapshot,
 		const uint64_t queuedGBufferDrawCount,
 		const uint64_t queuedDecalDrawCount,
 		const uint64_t queuedLightingDrawCount,
@@ -3332,31 +3504,31 @@ void DeferredSceneRenderer::DrawFrame()
 		return renderer.GetHZBOcclusionHistoryForTesting();
 	}
 
-	NLS::Render::FrameGraph::HZBFrameResourceRequest DeferredSceneRendererTestAccess::BuildHZBFrameResourceRequest(
+	NLS::Render::HZBFrameResourceRequest DeferredSceneRendererTestAccess::BuildHZBFrameResourceRequest(
 		const DeferredSceneRenderer& renderer)
 	{
 		return renderer.BuildHZBFrameResourceRequest();
 	}
 
-	const NLS::Render::Resources::Texture2D* DeferredSceneRendererTestAccess::GetGBufferAlbedoTexture(
+	const NLS::Render::Texture2D* DeferredSceneRendererTestAccess::GetGBufferAlbedoTexture(
 		const DeferredSceneRenderer& renderer)
 	{
 		return renderer.m_gBufferAlbedoTexture.get();
 	}
 
-	const NLS::Render::Resources::Texture2D* DeferredSceneRendererTestAccess::GetGBufferNormalTexture(
+	const NLS::Render::Texture2D* DeferredSceneRendererTestAccess::GetGBufferNormalTexture(
 		const DeferredSceneRenderer& renderer)
 	{
 		return renderer.m_gBufferNormalTexture.get();
 	}
 
-	const NLS::Render::Resources::Texture2D* DeferredSceneRendererTestAccess::GetGBufferMaterialTexture(
+	const NLS::Render::Texture2D* DeferredSceneRendererTestAccess::GetGBufferMaterialTexture(
 		const DeferredSceneRenderer& renderer)
 	{
 		return renderer.m_gBufferMaterialTexture.get();
 	}
 
-	const NLS::Render::Resources::Texture2D* DeferredSceneRendererTestAccess::GetGBufferDepthTexture(
+	const NLS::Render::Texture2D* DeferredSceneRendererTestAccess::GetGBufferDepthTexture(
 		const DeferredSceneRenderer& renderer)
 	{
 		return renderer.m_gBufferDepthTexture.get();

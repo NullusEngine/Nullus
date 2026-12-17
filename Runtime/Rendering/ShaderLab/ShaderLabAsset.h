@@ -9,7 +9,7 @@
 #include "Guid.h"
 #include "Rendering/ShaderLab/ShaderLabTypes.h"
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     struct NLS_RENDER_API ShaderLabPassRuntime
     {

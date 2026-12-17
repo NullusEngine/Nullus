@@ -9,7 +9,7 @@
 #include <limits>
 #include <vector>
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
 namespace
 {
@@ -91,7 +91,7 @@ std::optional<MeshArtifactData> CompactMesh(
     if (result.indices.empty())
         return std::nullopt;
 
-    result.boundingSphere = Geometry::ComputeBoundingSphere(result.vertices);
+    result.boundingSphere = ComputeBoundingSphere(result.vertices);
     result.hasBoundingSphere = true;
     return result;
 }
@@ -126,9 +126,11 @@ std::optional<MeshArtifactData> BuildDeterministicSubset(
 }
 }
 
-std::optional<MeshArtifactData> ReduceMeshArtifact(
+std::optional<MeshArtifactData> ReduceMeshArtifactInternal(
     const MeshArtifactData& source,
-    const uint32_t targetTriangleCount)
+    const uint32_t targetTriangleCount,
+    const float maximumRelativeError,
+    const bool allowDecimationFallback)
 {
     if (targetTriangleCount == 0u || !IsValidInput(source))
         return std::nullopt;
@@ -150,9 +152,9 @@ std::optional<MeshArtifactData> ReduceMeshArtifact(
             source.indices.size(),
             source.vertices.front().position,
             source.vertices.size(),
-            sizeof(Geometry::Vertex),
+            sizeof(Vertex),
             attemptTarget,
-            kMaximumRelativeError,
+            maximumRelativeError,
             meshopt_SimplifyLockBorder | meshopt_SimplifyRegularize,
             nullptr);
         if (simplifiedCount >= 3u && simplifiedCount <= targetIndexCount)
@@ -172,6 +174,33 @@ std::optional<MeshArtifactData> ReduceMeshArtifact(
         attemptTarget -= attemptTarget % 3u;
     }
 
+    if (!allowDecimationFallback)
+        return std::nullopt;
+
     return BuildDeterministicSubset(source, targetTriangleCount);
+}
+
+// Kept internal: BuildDeterministicSubset stays private to the reduction unit.
+
+std::optional<MeshArtifactData> ReduceMeshArtifact(
+    const MeshArtifactData& source,
+    const uint32_t targetTriangleCount)
+{
+    return ReduceMeshArtifactInternal(
+        source,
+        targetTriangleCount,
+        kMaximumRelativeError,
+        true);
+}
+
+std::optional<MeshArtifactData> ReduceMeshArtifactWithinError(
+    const MeshArtifactData& source,
+    const uint32_t targetTriangleCount,
+    const float maxRelativeError)
+{
+    // Below one triangle the rewrite cannot make progress; a positive but tiny
+    // budget would also let meshopt collapse an open surface to slivers.
+    const float budget = std::clamp(maxRelativeError, 1e-4f, kMaximumRelativeError);
+    return ReduceMeshArtifactInternal(source, targetTriangleCount, budget, false);
 }
 }

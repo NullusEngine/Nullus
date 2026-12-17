@@ -26,17 +26,17 @@
 #include "Profiling/Profiler.h"
 #include "Rendering/Resources/Mesh.h"
 
-namespace NLS::Render::Resources::Parsers
+namespace NLS::Render
 {
 #if NLS_HAS_AUTODESK_FBX_SDK
 namespace
 {
-using NLS::Render::Assets::ImportedScene;
-using NLS::Render::Assets::ImportedSceneMaterialChannel;
-using NLS::Render::Assets::ImportedSceneNamedRecord;
-using NLS::Render::Assets::ImportedSceneNode;
-using NLS::Render::Assets::ImportedScenePrimitive;
-using NLS::Render::Assets::SceneModelSourceFormat;
+using NLS::Render::ImportedScene;
+using NLS::Render::ImportedSceneMaterialChannel;
+using NLS::Render::ImportedSceneNamedRecord;
+using NLS::Render::ImportedSceneNode;
+using NLS::Render::ImportedScenePrimitive;
+using NLS::Render::SceneModelSourceFormat;
 
 constexpr int64_t kFbxSdkImportTimingLogThresholdMilliseconds = 100;
 constexpr double kGeometryEpsilon = 1e-8;
@@ -154,14 +154,14 @@ void ApplyGlobalScale(FbxVector4& position, const double globalScale)
 	position[2] *= globalScale;
 }
 
-Geometry::Vertex MakeVertex(
+Vertex MakeVertex(
 	const FbxVector4& position,
 	const FbxVector2& uv,
 	const FbxVector4& normal,
 	const FbxVector4& tangent,
 	const FbxVector4& bitangent)
 {
-	Geometry::Vertex vertex {};
+	Vertex vertex {};
 	vertex.position[0] = static_cast<float>(position[0]);
 	vertex.position[1] = static_cast<float>(position[1]);
 	vertex.position[2] = static_cast<float>(position[2]);
@@ -951,7 +951,7 @@ size_t CountTriangulatedPolygonVertices(FbxMesh* mesh)
 	return vertexCount;
 }
 
-Geometry::Vertex ReadPolygonVertex(
+Vertex ReadPolygonVertex(
 	FbxMesh* mesh,
 	const FbxVector4* controlPoints,
 	const int polygonIndex,
@@ -1519,7 +1519,7 @@ bool FbxSdkParser::LoadModel(
 	p_materials.clear();
 	m_lastImportedScene = {};
 	m_hasImportedSceneData = false;
-	NLS_LOG_ERROR("[AssetImport][FbxSdk] Autodesk FBX SDK is unavailable in this build.");
+	NLS_LOG_INFO("[AssetImport][FbxSdk] Autodesk FBX SDK is unavailable in this build; caller may fall back to another parser.");
 	return false;
 }
 
@@ -1539,14 +1539,14 @@ bool FbxSdkParser::LoadModelData(
 	if (p_externalDependencies)
 		p_externalDependencies->clear();
 
-	NLS_LOG_ERROR("[AssetImport][FbxSdk] Autodesk FBX SDK is unavailable in this build.");
+	NLS_LOG_INFO("[AssetImport][FbxSdk] Autodesk FBX SDK is unavailable in this build; caller may fall back to another parser.");
 	return false;
 }
 
 bool FbxSdkParser::PopulateImportedSceneData(
 	const std::filesystem::path&,
-	NLS::Render::Assets::SceneModelSourceFormat,
-	NLS::Render::Assets::ImportedScene&)
+	NLS::Render::SceneModelSourceFormat,
+	NLS::Render::ImportedScene&)
 {
 	return false;
 }

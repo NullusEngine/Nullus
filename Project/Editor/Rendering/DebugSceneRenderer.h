@@ -16,16 +16,16 @@
 #include "Core/Context.h"
 #include "Settings/EditorSettings.h"
 
-namespace NLS::Editor::Panels { class AView; }
-namespace NLS::Render::Debug { class DebugDrawService; }
+namespace NLS::Editor { class AView; }
+namespace NLS::Render { class DebugDrawService; }
 
-namespace NLS::Editor::Rendering
+namespace NLS::Editor
 {
 	/**
 	* Provide a debug layer on top of the default scene renderer to see "invisible" entities such as
 	* lights, cameras, 
 	*/
-class DebugSceneRenderer : public Engine::Rendering::DeferredSceneRenderer
+class DebugSceneRenderer : public Engine::DeferredSceneRenderer
 	{
 		public:
             struct PrefabDragProxyDescriptor
@@ -39,12 +39,12 @@ class DebugSceneRenderer : public Engine::Rendering::DeferredSceneRenderer
 				Engine::GameObject* highlightedGameObject;
 	            Engine::GameObject* selectedGameObject;
 	            bool requestPickingFrame = false;
-	            Engine::SceneSystem::Scene* previewScene = nullptr;
+	            Engine::Scene* previewScene = nullptr;
 	            bool requestPickingFrameForClick = false;
 	            uint64_t hoverPickingVisibleDrawBudget = 1024u;
 	            uint64_t clickMinimumPickingFrameSerial = 0u;
                 std::optional<PrefabDragProxyDescriptor> prefabDragProxy;
-                std::optional<Settings::EditorDebugDrawSettingsObject> debugDrawSettings;
+                std::optional<EditorDebugDrawSettingsObject> debugDrawSettings;
                 bool showSelectionOutline = true;
                 std::vector<Engine::GameObject*> selectedGameObjects;
 			};
@@ -69,16 +69,16 @@ class DebugSceneRenderer : public Engine::Rendering::DeferredSceneRenderer
 		* Constructor of the Renderer
 		* @param p_driver
 		*/
-		DebugSceneRenderer(NLS::Render::Context::Driver& p_driver);
+		DebugSceneRenderer(NLS::Render::Driver& p_driver);
 		void SetCullingOverlayOptions(const CullingOverlayOptions& options);
 		const CullingOverlayOptions& GetCullingOverlayOptions() const;
 		std::vector<CullingOverlayItem> BuildCullingOverlayItems(
-			const NLS::Render::Context::RenderSceneBuildData& scene) const;
+			const NLS::Render::RenderSceneBuildData& scene) const;
 
 	protected:
 	    uint64_t CountEditorHelperDraws() const;
-	    NLS::Render::Context::RenderSceneBuildCommand BuildRenderSceneCommand(
-	        const NLS::Render::Context::RenderFramePacket& packet) override;
+	    NLS::Render::RenderSceneBuildCommand BuildRenderSceneCommand(
+	        const NLS::Render::RenderFramePacket& packet) override;
 	    bool ShouldPublishCullReasonDebugSnapshots() const override;
 	    uint64_t GetCullReasonDebugSnapshotMaxEntries() const override;
 	    std::vector<NLS::InstanceID> GetEditorInspectionRoots() const override;
@@ -90,14 +90,14 @@ class DebugSceneRenderer : public Engine::Rendering::DeferredSceneRenderer
 	};
 
 	std::vector<DebugSceneRenderer::CullingOverlayItem> BuildDebugSceneCullingOverlayItems(
-		const NLS::Render::Context::RenderSceneBuildData& scene,
+		const NLS::Render::RenderSceneBuildData& scene,
 		const DebugSceneRenderer::CullingOverlayOptions& options);
     uint32_t SubmitPrefabDragProxyDebugPrimitives(
-        NLS::Render::Debug::DebugDrawService& debugDrawService,
+        NLS::Render::DebugDrawService& debugDrawService,
         const DebugSceneRenderer::PrefabDragProxyDescriptor& descriptor);
 	bool ShouldPublishDebugSceneCullReasonSnapshots(
 		const DebugSceneRenderer::CullingOverlayOptions& options);
-        bool IsSceneObjectHidden(const Render::Core::CompositeRenderer& renderer, NLS::InstanceID id);
-        const Settings::EditorDebugDrawSettingsObject& GetSceneViewDebugDrawSettings(
-            const Render::Core::CompositeRenderer& renderer);
+        bool IsSceneObjectHidden(const Render::CompositeRenderer& renderer, NLS::InstanceID id);
+        const EditorDebugDrawSettingsObject& GetSceneViewDebugDrawSettings(
+            const Render::CompositeRenderer& renderer);
 }

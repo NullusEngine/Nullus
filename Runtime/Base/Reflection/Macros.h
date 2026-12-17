@@ -19,6 +19,8 @@
     // methods. A property binds its accessors through Getter(Name)/Setter(Name)
     // arguments inside PROPERTY(...); the reflected property name is always the
     // real member name, and DisplayName(...) controls the inspector label.
+    // FUNCTION(Inherit, ...) propagates a static function and its metadata to
+    // derived reflected types unless a derived declaration hides that name.
 
     #define __META_JOIN_INNER(left, right) left##right
     #define __META_JOIN(left, right) __META_JOIN_INNER(left, right)

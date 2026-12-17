@@ -1,6 +1,6 @@
 # 开发、安装和发布 Nullus 插件
 
-先阅读 `Runtime/Plugins/SDK/README.md` 的 ABI、所有权和卸载契约。完整设计、已运行验证和限制分别在 `Docs/Plans/PluginSystemImplementation.md`、`PluginSystemValidation.md`。
+先阅读 `Runtime/Plugins/SDK/README.md` 的 ABI、所有权和卸载契约；本页在此基础上说明完整工作流。
 
 ## 运行原生示例
 
@@ -23,6 +23,25 @@ EditorTools 是同次构建的源码示例。把它和 RuntimeSample 放入项�
 ```
 
 生成的工厂源必须参与宿主构建；未编入目标或源码已改变时会拒绝启动。示例新增 Window 下的状态面板和 Tools 下的日志命令。Source Plugin 不使用全局静态构造登记。
+
+## 实际 Inspector、Importer 与 Build Processor
+
+`Examples/Plugins/AssetTools` 是 SDK-only 原生 DLL，提供数值属性吸附、`.nullusloc` 本地化导入和构建标记。构建 `NullusAssetToolsPackage`，安装 `build/plugin-examples/AssetTools/Debug` 并启用 `org.nullus.sample.assettools`。Inspector 通过现有 metadataKey 选择控件，当前支持 float/double/int32/uint32/int64/uint64；编辑结果经过原有 preview/序列化入口。
+
+Importer Describe 声明后缀、既有 assetType 和正整数 version；先返回依赖，再在宿主临时工作区产生一个或多个原生 Artifact。ArtifactDB 实际缓存绑定源内容、导入设置、目标、实现和依赖指纹，失败不会覆盖旧成功产物。Build Processor 可在 pre-freeze 增加 keepAssetPaths，在 post-assemble 生成 `BuildExtensions/<extension-id>/` 下的文本文件。
+
+工具默认仅处理元数据；明确加载插件代码时使用：
+
+```powershell
+NullusBuild bake --project D:/MyGame/MyGame.nullus --load-plugin-code
+NullusBuild build --project D:/MyGame/MyGame.nullus --player <template> --load-plugin-code
+```
+
+Lua/C# Importer 示例分别在 `LuaAssetTools`、`CSharpAssetTools`，仍接入同一 Registry。Editor 对 PostEngine/PostEditor C# 插件先完成托管构建与运行时激活。C# 使用默认 JsonSerializer 缓存插件自定义类型可能阻止 collectible ALC 卸载；示例使用 BCL JsonNode，请清理相关缓存并以 WeakReference 检查实际回收。
+
+## 项目切换
+
+Plugin Manager 的 Target project 输入接收目录或 `.nullus` 文件。切换先停止 Play 并经过保存提示；保存取消会取消切换。插件 ID、版本、来源、内容和模块能力相同，且旧项目已完全排空时，宿主保留并重新创建 Application/Context 及模块私有实例。旧菜单、回调、资源根和代次失效。冲突版本或不能安全重初始化时显示 Restart into project，由新进程应用目标配置。
 
 ## Manifest 与后端
 

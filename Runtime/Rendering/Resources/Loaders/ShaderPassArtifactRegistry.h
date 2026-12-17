@@ -6,7 +6,7 @@
 #include <string_view>
 #include <vector>
 
-namespace NLS::Render::Resources::Loaders
+namespace NLS::Render
 {
 // Packaged players do not ship ArtifactDB. RuntimeAssetDatabase feeds the
 // shader pass artifact paths from RuntimeAssetManifest.json into this small
@@ -17,4 +17,4 @@ NLS_RENDER_API void RegisterShaderPassArtifacts(
 NLS_RENDER_API void ClearShaderPassArtifactRegistry();
 NLS_RENDER_API std::vector<std::string> FindShaderPassArtifacts(
     std::string_view shaderSourcePath);
-} // namespace NLS::Render::Resources::Loaders
+} // namespace NLS::Render

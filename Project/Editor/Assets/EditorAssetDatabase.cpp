@@ -1,6 +1,9 @@
 #include "Assets/EditorAssetDatabase.h"
 #include "Assets/AssetImporterFacade.h"
-#include "Assets/NativeArtifactContainer.h"
+#include "Assets/AssetTypeRegistry.h"
+#include "Assets/SerializedFile.h"
+#include "Cook/CookTypes.h"
+#include "Engine/Serialize/PersistentManager.h"
 
 #include "Rendering/Assets/ShaderArtifact.h"
 #include "Rendering/Assets/TextureArtifact.h"
@@ -8,9 +11,10 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <unordered_set>
 #include <utility>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
@@ -86,39 +90,13 @@ bool GeneratedPrefabState::CanUnpackToSceneObjects() const
     return sourceAssetId.IsValid();
 }
 
-void EditorAssetDatabase::RegisterGeneratedPrefab(GeneratedPrefabState state)
-{
-    state.generatedReadOnly = state.editPolicy == GeneratedPrefabEditPolicy::ReadOnlyGenerated;
-    for (auto& existing : m_generatedPrefabs)
-    {
-        if (existing.sourceAssetId == state.sourceAssetId && existing.subAssetKey == state.subAssetKey)
-        {
-            existing = std::move(state);
-            return;
-        }
-    }
-
-    m_generatedPrefabs.push_back(std::move(state));
-}
-
-const GeneratedPrefabState* EditorAssetDatabase::FindGeneratedPrefabState(
-    NLS::Core::Assets::AssetId sourceAssetId,
-    const std::string& subAssetKey) const
-{
-    for (const auto& state : m_generatedPrefabs)
-    {
-        if (state.sourceAssetId == sourceAssetId && state.subAssetKey == subAssetKey)
-            return &state;
-    }
-    return nullptr;
-}
-
-std::vector<EditorAssetCommandDescriptor> EditorAssetDatabase::GetGeneratedPrefabCommands(
-    NLS::Core::Assets::AssetId sourceAssetId,
-    const std::string& subAssetKey) const
+std::vector<EditorAssetCommandDescriptor> AssetDatabase::GetGeneratedPrefabCommands(
+    std::span<const EditorAssetRoot> roots,
+    NLS::Core::AssetId sourceAssetId,
+    const std::string& subAssetKey)
 {
     std::vector<EditorAssetCommandDescriptor> commands;
-    const auto* state = FindGeneratedPrefabState(sourceAssetId, subAssetKey);
+    const auto state = FindGeneratedPrefabState(roots, sourceAssetId, subAssetKey);
     if (!state)
         return commands;
 
@@ -135,8 +113,8 @@ std::vector<EditorAssetCommandDescriptor> EditorAssetDatabase::GetGeneratedPrefa
     return commands;
 }
 
-std::vector<EditorAssetCommandDescriptor> EditorAssetDatabase::GetPrefabCommandSurface(
-    const PrefabCommandSurfaceRequest& request) const
+std::vector<EditorAssetCommandDescriptor> AssetDatabase::GetPrefabCommandSurface(
+    const PrefabCommandSurfaceRequest& request)
 {
     std::vector<EditorAssetCommandDescriptor> commands;
     AddCommand(
@@ -153,8 +131,8 @@ std::vector<EditorAssetCommandDescriptor> EditorAssetDatabase::GetPrefabCommandS
     return commands;
 }
 
-std::vector<EditorAssetCommandDescriptor> EditorAssetDatabase::GetAssetDragDropCommandSurface(
-    const AssetDragDropCommandSurfaceRequest& request) const
+std::vector<EditorAssetCommandDescriptor> AssetDatabase::GetAssetDragDropCommandSurface(
+    const AssetDragDropCommandSurfaceRequest& request)
 {
     std::vector<EditorAssetCommandDescriptor> commands;
     switch (request.subject)
@@ -227,8 +205,8 @@ std::vector<EditorAssetCommandDescriptor> EditorAssetDatabase::GetAssetDragDropC
     return commands;
 }
 
-std::vector<EditorAssetCommandDescriptor> EditorAssetDatabase::GetImportProgressCommandSurface(
-    const ImportBatchProgress& progress) const
+std::vector<EditorAssetCommandDescriptor> AssetDatabase::GetImportProgressCommandSurface(
+    const ImportBatchProgress& progress)
 {
     std::vector<EditorAssetCommandDescriptor> commands;
     const auto hasRunningImport = progress.activeJob.has_value();
@@ -243,8 +221,8 @@ std::vector<EditorAssetCommandDescriptor> EditorAssetDatabase::GetImportProgress
     return commands;
 }
 
-EditorImportProgressStatus EditorAssetDatabase::GetImportProgressStatus(
-    const std::optional<ImportProgressEvent>& activeEvent) const
+EditorImportProgressStatus AssetDatabase::GetImportProgressStatus(
+    const std::optional<ImportProgressEvent>& activeEvent)
 {
     EditorImportProgressStatus status;
     if (!activeEvent.has_value())
@@ -261,12 +239,12 @@ EditorImportProgressStatus EditorAssetDatabase::GetImportProgressStatus(
     return status;
 }
 
-std::vector<EditorMaterialViewportBinding> EditorAssetDatabase::GetMaterialPreviewBindings(
-    const NLS::Engine::Assets::PrefabArtifact& prefab,
-    const NLS::Engine::Assets::RuntimeAssetDatabase& runtimeAssets) const
+std::vector<EditorMaterialViewportBinding> AssetDatabase::GetMaterialPreviewBindings(
+    const NLS::Engine::PrefabArtifact& prefab,
+    const NLS::Engine::RuntimeAssetDatabase& runtimeAssets)
 {
     std::vector<EditorMaterialViewportBinding> bindings;
-    const auto sceneBindings = NLS::Engine::Rendering::ResolveSceneRendererMaterialBindings(
+    const auto sceneBindings = NLS::Engine::ResolveSceneRendererMaterialBindings(
         prefab,
         runtimeAssets);
     bindings.reserve(sceneBindings.size());
@@ -283,18 +261,13 @@ std::vector<EditorMaterialViewportBinding> EditorAssetDatabase::GetMaterialPrevi
     return bindings;
 }
 
-size_t EditorAssetDatabase::GetGeneratedPrefabStateCount() const
-{
-    return m_generatedPrefabs.size();
-}
-
 void AssetRefreshScheduler::RequestRefresh(std::filesystem::path path, AssetRefreshReason reason)
 {
     m_requests.push_back({std::move(path), reason});
 }
 
 void AssetRefreshScheduler::PollWatcher(
-    NLS::Editor::Core::AssetFileWatcher& watcher,
+    NLS::Editor::AssetFileWatcher& watcher,
     const std::filesystem::path& root)
 {
     if (!watcher.ConsumeChangedPaths().empty())
@@ -322,48 +295,7 @@ std::string DefaultGeneratedPrefabSubAssetKey(const std::string& assetPath)
 
 bool IsPreimportableAsset(const std::string& assetPath)
 {
-    const auto assetType = NLS::Core::Assets::InferAssetType(assetPath);
-    return assetType == NLS::Core::Assets::AssetType::ModelScene ||
-        assetType == NLS::Core::Assets::AssetType::Prefab ||
-        assetType == NLS::Core::Assets::AssetType::Material ||
-        assetType == NLS::Core::Assets::AssetType::Texture ||
-        assetType == NLS::Core::Assets::AssetType::Shader ||
-        // UI documents, styles and localization tables own importers too. They
-        // must reach the preimport plan or an authored .ui file never produces
-        // an artifact manifest, which also leaves the Inspector picker empty.
-        assetType == NLS::Core::Assets::AssetType::UIDocument ||
-        assetType == NLS::Core::Assets::AssetType::UIStyleSheet ||
-        assetType == NLS::Core::Assets::AssetType::LocalizationTable ||
-        assetType == NLS::Core::Assets::AssetType::AnimationClip ||
-        assetType == NLS::Core::Assets::AssetType::AnimationGraph ||
-        assetType == NLS::Core::Assets::AssetType::BlendSpace ||
-        assetType == NLS::Core::Assets::AssetType::BoneMask;
-}
-
-int PreimportAssetPriority(const std::string& assetPath)
-{
-    switch (NLS::Core::Assets::InferAssetType(assetPath))
-    {
-    case NLS::Core::Assets::AssetType::Shader:
-        return 0;
-    case NLS::Core::Assets::AssetType::Texture:
-        return 1;
-    case NLS::Core::Assets::AssetType::Material:
-        return 2;
-    case NLS::Core::Assets::AssetType::ModelScene:
-        return 3;
-    case NLS::Core::Assets::AssetType::Prefab:
-        return 4;
-    case NLS::Core::Assets::AssetType::AnimationClip:
-        return 5;
-    case NLS::Core::Assets::AssetType::BlendSpace:
-    case NLS::Core::Assets::AssetType::BoneMask:
-        return 6;
-    case NLS::Core::Assets::AssetType::AnimationGraph:
-        return 7;
-    default:
-        return 5;
-    }
+    return NLS::Cook::AssetCompiler::IsSupportedAssetType(NLS::Core::InferAssetTypeId(assetPath), assetPath);
 }
 
 void SortPreimportableAssetPaths(std::vector<std::string>& assets)
@@ -373,130 +305,71 @@ void SortPreimportableAssetPaths(std::vector<std::string>& assets)
         assets.end(),
         [](const std::string& lhs, const std::string& rhs)
         {
-            const auto lhsPriority = PreimportAssetPriority(lhs);
-            const auto rhsPriority = PreimportAssetPriority(rhs);
+            const auto lhsPriority = NLS::Cook::AssetCompiler::GetCookPriority(NLS::Core::InferAssetTypeId(lhs), lhs);
+            const auto rhsPriority = NLS::Cook::AssetCompiler::GetCookPriority(NLS::Core::InferAssetTypeId(rhs), rhs);
             if (lhsPriority != rhsPriority)
                 return lhsPriority < rhsPriority;
             return lhs < rhs;
         });
 }
 
-std::vector<std::string> CollectPreimportableAssets(AssetDatabaseFacade& database)
+std::vector<std::string> CollectPreimportableAssets(std::span<const NLS::Editor::EditorAssetRoot> databaseRoots)
 {
-    std::vector<std::string> assets = database.FindAssets("type:model-scene", {});
-    auto prefabs = database.FindAssets("type:prefab", {});
-    assets.insert(assets.end(), prefabs.begin(), prefabs.end());
-    auto materials = database.FindAssets("type:material", {});
-    assets.insert(assets.end(), materials.begin(), materials.end());
-    auto textures = database.FindAssets("type:texture", {});
-    assets.insert(assets.end(), textures.begin(), textures.end());
-    auto shaders = database.FindAssets("type:shader", {});
-    assets.insert(assets.end(), shaders.begin(), shaders.end());
-    auto uiDocuments = database.FindAssets("type:ui-document", {});
-    assets.insert(assets.end(), uiDocuments.begin(), uiDocuments.end());
-    auto uiStyleSheets = database.FindAssets("type:ui-style-sheet", {});
-    assets.insert(assets.end(), uiStyleSheets.begin(), uiStyleSheets.end());
-    auto localizationTables = database.FindAssets("type:localization", {});
-    assets.insert(assets.end(), localizationTables.begin(), localizationTables.end());
-    for(const char* filter:{"type:animation-clip","type:blend-space","type:bone-mask","type:animation-graph"})
-    {auto animationAssets=database.FindAssets(filter,{});assets.insert(assets.end(),animationAssets.begin(),animationAssets.end());}
-    assets.erase(
-        std::remove_if(
-            assets.begin(),
-            assets.end(),
-            [&database](const std::string& assetPath)
-            {
-                return database.IsReadOnlyAssetPath(assetPath);
-            }),
-        assets.end());
-    SortPreimportableAssetPaths(assets);
-    assets.erase(std::unique(assets.begin(), assets.end()), assets.end());
+    auto assets = NLS::Editor::AssetDatabase::FindAssets({}, {}, databaseRoots);
+    std::erase_if(assets, [&databaseRoots](const std::string& assetPath)
+                  { return !IsPreimportableAsset(assetPath) || NLS::Editor::AssetDatabase::IsReadOnlyAssetPath(assetPath, databaseRoots); });
     return assets;
 }
 
 bool IsWarmPreimportableAsset(
-    AssetDatabaseFacade& database,
+    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
     const std::string& assetPath,
     const bool artifactManifestCurrent)
 {
     if (!artifactManifestCurrent)
         return false;
 
-    const auto assetType = NLS::Core::Assets::InferAssetType(assetPath);
-    if (assetType == NLS::Core::Assets::AssetType::Prefab ||
-        assetType == NLS::Core::Assets::AssetType::ModelScene)
+    const auto assetType = NLS::Core::InferAssetType(assetPath);
+    if (assetType == NLS::Core::AssetType::Prefab ||
+        assetType == NLS::Core::AssetType::ModelScene)
     {
-        return database.LoadPrefabArtifactAtPath(
-            assetPath,
-            DefaultGeneratedPrefabSubAssetKey(assetPath)).has_value();
+        return NLS::Editor::AssetDatabase::LoadPrefabArtifactAtPath(
+                   assetPath,
+                   DefaultGeneratedPrefabSubAssetKey(assetPath),
+                   databaseRoots)
+            .has_value();
     }
 
-    const auto mainAsset = database.LoadMainAssetAtPath(assetPath);
-    if (!mainAsset.has_value() || mainAsset->artifactPath.empty())
+    const auto manifest = NLS::Editor::AssetDatabase::GetArtifactManifestForAssetPath(assetPath, databaseRoots);
+    const auto* mainAsset = manifest ? manifest->FindPrimaryArtifact() : nullptr;
+    if (!mainAsset || mainAsset->artifactPath.empty())
         return false;
 
-    const auto physicalArtifactPath = database.ResolveArtifactPathAtPath(assetPath, mainAsset->subAssetKey);
+    const auto physicalArtifactPath = NLS::Editor::AssetDatabase::ResolveArtifactPathAtPath(assetPath, mainAsset->subAssetKey, databaseRoots);
     if (physicalArtifactPath.empty())
         return false;
 
-    if (assetType == NLS::Core::Assets::AssetType::Material)
+    if (assetType == NLS::Core::AssetType::Texture)
     {
-        return NLS::Core::Assets::ReadNativeArtifactPayloadPrefixFromFile(
-            physicalArtifactPath,
-            NLS::Core::Assets::ArtifactType::Material,
-            1u,
-            0u,
-            64u * 1024u).has_value();
-    }
-
-    if (assetType == NLS::Core::Assets::AssetType::Texture)
-    {
-        return NLS::Render::Assets::ReadTextureArtifactHeaderPreview(
+        return NLS::Render::ReadTextureArtifactHeaderPreview(
             physicalArtifactPath,
             64u * 1024u).has_value();
     }
 
-    if (assetType == NLS::Core::Assets::AssetType::UIDocument ||
-        assetType == NLS::Core::Assets::AssetType::UIStyleSheet ||
-        assetType == NLS::Core::Assets::AssetType::LocalizationTable)
+    if (assetType == NLS::Core::AssetType::Shader)
     {
-        const auto artifactType = assetType == NLS::Core::Assets::AssetType::UIDocument
-            ? NLS::Core::Assets::ArtifactType::UIDocument
-            : assetType == NLS::Core::Assets::AssetType::UIStyleSheet
-                ? NLS::Core::Assets::ArtifactType::UIStyleSheet
-                : NLS::Core::Assets::ArtifactType::LocalizationTable;
-        // UI payloads are text documents, so a current manifest plus a readable
-        // container prefix is enough to treat them as already warm.
-        return NLS::Core::Assets::ReadNativeArtifactPayloadPrefixFromFile(
-            physicalArtifactPath,
-            artifactType,
-            1u,
-            0u,
-            512u * 1024u).has_value();
+        const auto artifact = NLS::Render::LoadShaderArtifact(physicalArtifactPath);
+        return artifact.has_value() &&
+            // Editor imports currently compile DXIL; other targets are built
+            // separately by the shared compiler for their own artifact variant.
+            NLS::Render::HasUsableShaderArtifactStage(*artifact, NLS::Render::ShaderTargetPlatform::DXIL);
     }
 
-    if(assetType==NLS::Core::Assets::AssetType::AnimationClip||assetType==NLS::Core::Assets::AssetType::AnimationGraph||
-       assetType==NLS::Core::Assets::AssetType::BlendSpace||assetType==NLS::Core::Assets::AssetType::BoneMask)
-    {
-        const auto type=assetType==NLS::Core::Assets::AssetType::AnimationClip?NLS::Core::Assets::ArtifactType::AnimationClip:
-            assetType==NLS::Core::Assets::AssetType::AnimationGraph?NLS::Core::Assets::ArtifactType::AnimationGraph:
-            assetType==NLS::Core::Assets::AssetType::BlendSpace?NLS::Core::Assets::ArtifactType::BlendSpace:NLS::Core::Assets::ArtifactType::BoneMask;
-        return NLS::Core::Assets::ReadNativeArtifactPayloadPrefixFromFile(physicalArtifactPath,type,1u,0u,64u*1024u).has_value();
-    }
-    if (assetType != NLS::Core::Assets::AssetType::Shader)
-        return false;
-
-    const auto artifact = NLS::Render::Assets::LoadShaderArtifact(physicalArtifactPath);
-    return artifact.has_value() &&
-        NLS::Render::Assets::HasUsableShaderArtifactStage(
-            *artifact,
-            NLS::Render::ShaderCompiler::ShaderTargetPlatform::DXIL) &&
-        NLS::Render::Assets::HasUsableShaderArtifactStage(
-            *artifact,
-            NLS::Render::ShaderCompiler::ShaderTargetPlatform::SPIRV) &&
-        NLS::Render::Assets::HasUsableShaderArtifactStage(
-            *artifact,
-            NLS::Render::ShaderCompiler::ShaderTargetPlatform::GLSL);
+    const auto prefix = NLS::Core::ReadSerializedFilePayloadPrefixFromFile(
+        physicalArtifactPath, mainAsset->artifactType,
+        NLS::Core::ArtifactSchemaVersion(mainAsset->artifactType), 0u, 512u * 1024u);
+    return prefix && prefix->metadata.sourceAssetId == mainAsset->sourceAssetId &&
+        prefix->metadata.subAssetKey == mainAsset->subAssetKey;
 }
 
 bool ShouldForcePreimport(const AssetPreimportReason reason)
@@ -531,37 +404,35 @@ bool PathIsOrContainsPath(const std::filesystem::path& changedPath, const std::f
 }
 
 std::vector<std::filesystem::path> BuildChangedPathCandidates(
-    AssetDatabaseFacade& database,
+    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
     const std::filesystem::path& changedPath,
     const std::string& ownerAssetPath = {})
 {
     std::vector<std::filesystem::path> candidates;
-    candidates.push_back(NormalizePreimportPath(changedPath));
-
-    auto editorAssetPath = database.TryGetEditorAssetPath(changedPath);
-    if (editorAssetPath.has_value())
+    const auto addCandidate = [&candidates](const std::filesystem::path& path)
     {
-        const auto editorRelative = NormalizePreimportPath(*editorAssetPath);
-        if (std::find(candidates.begin(), candidates.end(), editorRelative) == candidates.end())
-            candidates.push_back(editorRelative);
-    }
+        const auto normalized = NormalizePreimportPath(path);
+        if (std::find(candidates.begin(), candidates.end(), normalized) == candidates.end())
+            candidates.push_back(normalized);
+    };
+    addCandidate(changedPath);
+
+    if (const auto editorAssetPath = NLS::Editor::AssetDatabase::TryGetEditorAssetPath(changedPath, databaseRoots))
+        addCandidate(*editorAssetPath);
 
     if (!ownerAssetPath.empty())
     {
-        auto rootRelativePath = database.TryGetRootRelativeAssetPath(ownerAssetPath, changedPath);
-        if (rootRelativePath.has_value())
-        {
-            const auto rootRelative = NormalizePreimportPath(*rootRelativePath);
-            if (std::find(candidates.begin(), candidates.end(), rootRelative) == candidates.end())
-                candidates.push_back(rootRelative);
-        }
+        if (const auto rootRelative = NLS::Editor::AssetDatabase::TryGetRootRelativeAssetPath(ownerAssetPath, changedPath, databaseRoots))
+            addCandidate(*rootRelative);
+        if (const auto compilerRelative = NLS::Editor::AssetDatabase::TryGetCompilerRelativeAssetPath(ownerAssetPath, changedPath, databaseRoots))
+            addCandidate(*compilerRelative);
     }
 
     return candidates;
 }
 
 bool AssetMatchesChangedPaths(
-    AssetDatabaseFacade& database,
+    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
     const std::string& assetPath,
     const std::vector<std::filesystem::path>& changedPaths)
 {
@@ -572,7 +443,7 @@ bool AssetMatchesChangedPaths(
     const auto metaPath = NormalizePreimportPath(assetPath + ".meta");
     for (const auto& changedPath : changedPaths)
     {
-        for (const auto& candidate : BuildChangedPathCandidates(database, changedPath))
+        for (const auto& candidate : BuildChangedPathCandidates(databaseRoots, changedPath))
         {
             if (PathIsOrContainsPath(candidate, normalizedAssetPath) ||
                 PathIsOrContainsPath(candidate, metaPath))
@@ -585,15 +456,15 @@ bool AssetMatchesChangedPaths(
 }
 
 bool DependencyMatchesChangedPaths(
-    AssetDatabaseFacade& database,
+    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
     const std::string& ownerAssetPath,
-    const NLS::Core::Assets::AssetDependencyRecord& dependency,
+    const NLS::Core::AssetDependencyRecord& dependency,
     const std::vector<std::filesystem::path>& changedPaths)
 {
     if (changedPaths.empty())
         return true;
-    if (dependency.kind != NLS::Core::Assets::AssetDependencyKind::SourceFileHash &&
-        dependency.kind != NLS::Core::Assets::AssetDependencyKind::PathToGuidMapping)
+    if (dependency.kind != NLS::Core::AssetDependencyKind::SourceFileHash &&
+        dependency.kind != NLS::Core::AssetDependencyKind::PathToGuidMapping)
     {
         return false;
     }
@@ -601,7 +472,7 @@ bool DependencyMatchesChangedPaths(
     const auto dependencyPath = NormalizePreimportPath(dependency.value);
     for (const auto& changedPath : changedPaths)
     {
-        for (const auto& candidate : BuildChangedPathCandidates(database, changedPath, ownerAssetPath))
+        for (const auto& candidate : BuildChangedPathCandidates(databaseRoots, changedPath, ownerAssetPath))
         {
             if (PathIsOrContainsPath(candidate, dependencyPath))
                 return true;
@@ -611,48 +482,54 @@ bool DependencyMatchesChangedPaths(
 }
 
 bool ManifestMatchesChangedPaths(
-    AssetDatabaseFacade& database,
+    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
     const std::string& ownerAssetPath,
-    const NLS::Core::Assets::ArtifactManifest& manifest,
+    const NLS::Core::ArtifactManifest& manifest,
     const std::vector<std::filesystem::path>& changedPaths)
 {
     return std::any_of(
         manifest.dependencies.begin(),
         manifest.dependencies.end(),
-        [&database, &ownerAssetPath, &changedPaths](const NLS::Core::Assets::AssetDependencyRecord& dependency)
+        [&databaseRoots, &ownerAssetPath, &changedPaths](const NLS::Core::AssetDependencyRecord& dependency)
         {
-            return DependencyMatchesChangedPaths(database, ownerAssetPath, dependency, changedPaths);
+            return DependencyMatchesChangedPaths(databaseRoots, ownerAssetPath, dependency, changedPaths);
         });
 }
 }
 
-AssetPreimportPlan AssetPreimportScheduler::BuildPlan(AssetDatabaseFacade& database) const
+AssetPreimportPlan AssetPreimportScheduler::BuildPlan(std::span<const NLS::Editor::EditorAssetRoot> databaseRoots) const
 {
-    return BuildPlan(database, AssetPreimportReason::EditorStartup);
+    return BuildPlan(databaseRoots, AssetPreimportReason::EditorStartup);
 }
 
 AssetPreimportPlan AssetPreimportScheduler::BuildPlan(
-    AssetDatabaseFacade& database,
+    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
     const AssetPreimportReason reason) const
 {
-    return BuildPlan(database, {reason, {}});
+    return BuildPlan(databaseRoots, {reason, {}});
 }
 
 AssetPreimportPlan AssetPreimportScheduler::BuildPlan(
-    AssetDatabaseFacade& database,
+    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
     const AssetPreimportRequest& request) const
 {
     AssetPreimportPlan plan;
-    auto assets = request.candidateAssetPaths.empty()
-        ? CollectPreimportableAssets(database)
-        : request.candidateAssetPaths;
+    auto assets = request.candidateAssetPaths.empty() ? CollectPreimportableAssets(databaseRoots) : request.candidateAssetPaths;
+    if (!request.forceRebuildAll && AssetDatabase::GetImportMode(databaseRoots) == AssetDatabase::ImportMode::OnDemand)
+    {
+        std::unordered_set<std::string> loaded;
+        for (const auto& guid : NLS::Engine::PersistentManager::Acquire()->LoadedAssetGuids())
+            loaded.insert(guid.ToString());
+        std::erase_if(assets, [&](const auto& path)
+                      { return !loaded.contains(AssetDatabase::AssetPathToGUID(path, databaseRoots)); });
+    }
     SortPreimportableAssetPaths(assets);
     assets.erase(std::unique(assets.begin(), assets.end()), assets.end());
     for (const auto& assetPath : assets)
     {
         if (!IsPreimportableAsset(assetPath))
             continue;
-        if (database.IsReadOnlyAssetPath(assetPath))
+        if (NLS::Editor::AssetDatabase::IsReadOnlyAssetPath(assetPath, databaseRoots))
             continue;
 
         if (request.reason == AssetPreimportReason::FileWatcherChanged &&
@@ -664,28 +541,21 @@ AssetPreimportPlan AssetPreimportScheduler::BuildPlan(
         if (!request.forceRebuildAll && request.startupCacheValidatedManifestFreshness)
             continue;
 
-        if (!request.forceRebuildAll &&
-            !AssetMatchesChangedPaths(database, assetPath, request.changedPaths))
+        if (!request.forceRebuildAll && !AssetMatchesChangedPaths(databaseRoots, assetPath, request.changedPaths))
         {
-            const auto manifest = database.GetArtifactManifestForAssetPath(assetPath);
-            if (!manifest.has_value() ||
-                !ManifestMatchesChangedPaths(database, assetPath, *manifest, request.changedPaths))
+            const auto manifest = NLS::Editor::AssetDatabase::GetArtifactManifestForAssetPath(assetPath, databaseRoots);
+            if (!manifest.has_value() || !ManifestMatchesChangedPaths(databaseRoots, assetPath, *manifest, request.changedPaths))
             {
                 continue;
             }
         }
 
-        const bool artifactManifestCurrent = request.forceRebuildAll
-            ? false
-            : database.IsArtifactManifestCurrentForAssetPath(
-                assetPath,
-                request.startupCacheValidatedArtifactPayloads);
+        const bool artifactManifestCurrent = request.forceRebuildAll ? false : NLS::Editor::AssetDatabase::IsArtifactManifestCurrentForAssetPath(assetPath, request.startupCacheValidatedArtifactPayloads, databaseRoots);
         if (!request.forceRebuildAll &&
             request.startupCacheValidatedArtifactPayloads &&
             artifactManifestCurrent)
             continue;
-        if (!request.forceRebuildAll &&
-            IsWarmPreimportableAsset(database, assetPath, artifactManifestCurrent))
+        if (!request.forceRebuildAll && IsWarmPreimportableAsset(databaseRoots, assetPath, artifactManifestCurrent))
         {
             continue;
         }
@@ -696,40 +566,64 @@ AssetPreimportPlan AssetPreimportScheduler::BuildPlan(
 }
 
 bool AssetPreimportScheduler::Run(
-    AssetDatabaseFacade& database,
+    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
     ImportProgressTracker& progressTracker)
 {
-    return Run(database, progressTracker, AssetPreimportReason::EditorStartup);
+    return Run(databaseRoots, progressTracker, AssetPreimportReason::EditorStartup);
 }
 
 bool AssetPreimportScheduler::Run(
-    AssetDatabaseFacade& database,
+    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
     ImportProgressTracker& progressTracker,
     const AssetPreimportReason reason)
 {
-    return Run(database, progressTracker, {reason, {}});
+    return Run(databaseRoots, progressTracker, {reason, {}});
 }
 
 bool AssetPreimportScheduler::Run(
-    AssetDatabaseFacade& database,
+    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
     ImportProgressTracker& progressTracker,
     const AssetPreimportRequest& request)
 {
-    if (!database.Refresh())
-        return false;
+    auto attemptRequest = request;
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        if (!NLS::Editor::AssetDatabase::Refresh(databaseRoots))
+            return false;
+        const auto plan = BuildPlan(databaseRoots, attemptRequest);
+        if (RunAlreadyPlanned(databaseRoots, progressTracker, attemptRequest, plan))
+            return true;
 
-    const auto plan = BuildPlan(database, request);
-    return RunAlreadyPlanned(database, progressTracker, request, plan);
+        bool retryable = false;
+        for (const auto& diagnostic : NLS::Editor::AssetDatabase::GetDiagnostics(databaseRoots))
+        {
+            if (diagnostic.severity != NLS::Core::AssetDiagnosticSeverity::Error)
+                continue;
+            if (diagnostic.code != "assetdatabase-artifactdb-conflict" &&
+                diagnostic.code != "assetdatabase-import-stale" &&
+                diagnostic.code != "assetdatabase-import-snapshot-changed")
+                return false;
+            retryable = true;
+        }
+        if (!retryable || attempt != 0)
+            return false;
+        attemptRequest.startupCacheValidatedArtifactPayloads = false;
+        attemptRequest.startupCacheValidatedManifestFreshness = false;
+    }
+    return false;
 }
 
 bool AssetPreimportScheduler::RunAlreadyPlanned(
-    AssetDatabaseFacade& database,
+    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
     ImportProgressTracker& progressTracker,
     const AssetPreimportRequest& request,
     const AssetPreimportPlan& plan)
 {
     const bool forcePreimport = ShouldForcePreimport(request.reason) || request.forceRebuildAll;
-    if (forcePreimport && !database.Refresh())
+    // A startup plan can contain a current manifest whose artifact is corrupt.
+    // Rebuild planned entries so the compiler cannot reuse that broken blob.
+    const bool rebuildPlannedAssets = forcePreimport || request.reason == AssetPreimportReason::EditorStartup;
+    if (forcePreimport && !NLS::Editor::AssetDatabase::Refresh(databaseRoots))
         return false;
 
     std::vector<std::string> pendingAssetPaths;
@@ -743,43 +637,15 @@ bool AssetPreimportScheduler::RunAlreadyPlanned(
         }
         if (forcePreimport && !request.forceRebuildAll)
         {
-            const bool manifestCurrent = database.IsArtifactManifestCurrentForAssetPath(assetPath);
-            if (IsWarmPreimportableAsset(database, assetPath, manifestCurrent))
+            const bool manifestCurrent = NLS::Editor::AssetDatabase::IsArtifactManifestCurrentForAssetPath(assetPath, false, databaseRoots);
+            if (IsWarmPreimportableAsset(databaseRoots, assetPath, manifestCurrent))
                 continue;
         }
         pendingAssetPaths.push_back(assetPath);
     }
 
-    const auto batchTotalAssets = std::max<size_t>(pendingAssetPaths.size(), 1u);
-    const bool batchArtifactDatabaseFlush = pendingAssetPaths.size() > 1u;
-    if (batchArtifactDatabaseFlush)
-        database.BeginArtifactDatabaseFlushBatch();
-
-    bool allSucceeded = true;
-    if (pendingAssetPaths.size() > 1u)
-    {
-        allSucceeded = database.ImportAssetsWithParallelModelPreparation(
-            std::span<const std::string>(pendingAssetPaths.data(), pendingAssetPaths.size()),
-            progressTracker,
-            forcePreimport,
-            batchTotalAssets);
-    }
-    else
-    {
-        for (const auto& assetPath : pendingAssetPaths)
-        {
-            const auto imported = forcePreimport
-                ? database.ReimportAssetFromCurrentDatabase(assetPath, progressTracker, batchTotalAssets)
-                : database.ImportAssetFromCurrentDatabase(assetPath, progressTracker, batchTotalAssets);
-            if (!imported)
-                allSucceeded = false;
-        }
-    }
-
-    if (batchArtifactDatabaseFlush && !database.EndArtifactDatabaseFlushBatch())
-        allSucceeded = false;
-
-    return allSucceeded;
+    return NLS::Editor::AssetDatabase::ImportAssetsFromCurrentDatabase(
+        pendingAssetPaths, progressTracker, rebuildPlannedAssets, std::max<size_t>(pendingAssetPaths.size(), 1u), databaseRoots);
 }
 
 bool AssetPreimportScheduler::ShouldRunForReason(const AssetPreimportReason reason) const

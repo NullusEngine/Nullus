@@ -7,7 +7,7 @@
 #include "Rendering/RHI/Backends/DX12/DX12ReadbackUtils.h"
 #endif
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
 	NativeDX12Fence::NativeDX12Fence(ID3D12Device* device, const std::string& debugName)
 	{
@@ -71,7 +71,7 @@ namespace NLS::Render::Backend
 			CloseHandle(event);
 			return false;
 		}
-		const DWORD waitMs = NLS::Render::RHI::DX12::ConvertDX12WaitTimeoutNanosecondsToMilliseconds(timeoutNanoseconds);
+		const DWORD waitMs = NLS::Render::ConvertDX12WaitTimeoutNanosecondsToMilliseconds(timeoutNanoseconds);
 		const DWORD result = WaitForSingleObject(event, waitMs);
 		CloseHandle(event);
 		return result == WAIT_OBJECT_0 && IsSignaled();
@@ -81,10 +81,10 @@ namespace NLS::Render::Backend
 #endif
 	}
 
-	NLS::Render::RHI::NativeHandle NativeDX12Fence::GetNativeFenceHandle()
+	NLS::Render::NativeHandle NativeDX12Fence::GetNativeFenceHandle()
 	{
 #if defined(_WIN32)
-		return { NLS::Render::RHI::BackendType::DX12, m_fence.Get() };
+		return { NLS::Render::BackendType::DX12, m_fence.Get() };
 #else
 		return {};
 #endif
@@ -143,10 +143,10 @@ namespace NLS::Render::Backend
 #endif
 	}
 
-	NLS::Render::RHI::NativeHandle NativeDX12Semaphore::GetNativeSemaphoreHandle()
+	NLS::Render::NativeHandle NativeDX12Semaphore::GetNativeSemaphoreHandle()
 	{
 #if defined(_WIN32)
-		return { NLS::Render::RHI::BackendType::DX12, m_fence.Get(), m_waitValue };
+		return { NLS::Render::BackendType::DX12, m_fence.Get(), m_waitValue };
 #else
 		return {};
 #endif

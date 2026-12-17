@@ -1,0 +1,719 @@
+{
+  "schemaVersion": 3,
+  "cacheRoot": "ThirdParty/.cache",
+  "notes": [
+    "upstream=available: fetched as (url, sha256) into cacheRoot by SetupDependencies; MUST NOT be tracked in the tree.",
+    "upstream=installer: a vendor installer writes into installRoot; also untracked, and validated against the per-platform sdkRoot.",
+    "upstream=unavailable: no public archive; the adopted copy stays in-tree, pinned by treeHash.",
+    "upstream=engine-owned: adopted into engine source, tracked by the engine.",
+    "Every entry is prepared by Tools/SetupDependencies/setup_dependencies.py; a build script under ThirdParty/cmake/<id>.cmake defines how the prepared payload becomes a CMake target. Prebuilt entries (installer, or a binary archive) declare their link and runtime libraries under validation instead of compiling sources."
+  ],
+  "order": [
+    "miniaudio",
+    "lua",
+    "zstd",
+    "lmdb",
+    "meshoptimizer",
+    "nanosvg",
+    "monocypher",
+    "stb",
+    "json",
+    "vma",
+    "luasocket",
+    "luapanda",
+    "assimp",
+    "spirv-cross",
+    "tracy",
+    "yoga",
+    "physx",
+    "box2d",
+    "directxtex",
+    "dxc",
+    "framegraph",
+    "renderdoc",
+    "googletest",
+    "autodesk-fbx-sdk",
+    "dotnet-sdk",
+    "vulkan-sdk"
+  ],
+  "dependencies": {
+    "framegraph": {
+      "upstream": "engine-owned",
+      "version": "adopted",
+      "license": "MIT",
+      "distribute": true,
+      "path": "Runtime/Rendering/FrameGraph/Vendor",
+      "note": "Upstream repository was unreachable; adopted as engine code."
+    },
+    "miniaudio": {
+      "upstream": "available",
+      "version": "0.11.23",
+      "license": "0BSD",
+      "distribute": true,
+      "archive": {
+        "url": "https://codeload.github.com/mackron/miniaudio/tar.gz/refs/tags/0.11.23",
+        "fileName": "miniaudio-0.11.23.tar.gz",
+        "sha256": "1062155cc5882b55c48cb37f57a4dc783669e83ae0838535c62b206eeb1587a6",
+        "stripPrefix": "miniaudio-0.11.23"
+      },
+      "build": {
+        "script": "cmake/miniaudio.cmake",
+        "targets": [
+          "NLS_Miniaudio"
+        ]
+      }
+    },
+    "lua": {
+      "upstream": "available",
+      "version": "5.4.8",
+      "license": "MIT",
+      "distribute": true,
+      "archive": {
+        "url": "https://codeload.github.com/lua/lua/tar.gz/refs/tags/v5.4.8",
+        "fileName": "lua-5.4.8.tar.gz",
+        "sha256": "d85b70a65f43c5d2254944d58d625e822c8e2e10d9c6a3bd9b5b657e46376a19",
+        "stripPrefix": "lua-5.4.8"
+      },
+      "build": {
+        "script": "cmake/Lua.cmake",
+        "targets": [
+          "NLS_Lua"
+        ]
+      }
+    },
+    "zstd": {
+      "upstream": "available",
+      "version": "1.5.6",
+      "headerAlias": "zstd/lib",
+      "headerFile": "lib",
+      "license": "BSD-3-Clause",
+      "distribute": true,
+      "archive": {
+        "url": "https://codeload.github.com/facebook/zstd/tar.gz/refs/tags/v1.5.6",
+        "fileName": "zstd-1.5.6.tar.gz",
+        "sha256": "30f35f71c1203369dc979ecde0400ffea93c27391bfd2ac5a9715d2173d92ff7",
+        "stripPrefix": "zstd-1.5.6"
+      },
+      "build": {
+        "script": "cmake/zstd.cmake",
+        "targets": [
+          "zstd"
+        ]
+      }
+    },
+    "lmdb": {
+      "upstream": "available",
+      "version": "1.0.2",
+      "license": "OpenLDAP-2.8",
+      "distribute": true,
+      "archive": {
+        "url": "https://codeload.github.com/LMDB/lmdb/tar.gz/refs/tags/LMDB_1.0.2",
+        "fileName": "lmdb-1.0.2.tar.gz",
+        "sha256": "17e4cb8e80874fccc1ff6f7d5fdb62f029624967d001ff40c47c0fb7a5b42d7d",
+        "stripPrefix": "lmdb-LMDB_1.0.2",
+        "subdir": "libraries/liblmdb"
+      },
+      "build": {
+        "script": "cmake/LMDB.cmake",
+        "targets": [
+          "lmdb"
+        ]
+      }
+    },
+    "meshoptimizer": {
+      "upstream": "available",
+      "version": "0.25",
+      "license": "MIT",
+      "distribute": true,
+      "archive": {
+        "url": "https://codeload.github.com/zeux/meshoptimizer/tar.gz/6daea4695c48338363b08022d2fb15deaef6ac09",
+        "fileName": "meshoptimizer-6daea46.tar.gz",
+        "sha256": "2b82cd0a414cfe239ce59bfd1a5ec5769030ae736be8098f3a58c2b5ba6644ad",
+        "stripPrefix": "meshoptimizer-6daea4695c48338363b08022d2fb15deaef6ac09"
+      },
+      "build": {
+        "script": "cmake/meshoptimizer.cmake",
+        "targets": [
+          "meshoptimizer"
+        ]
+      }
+    },
+    "nanosvg": {
+      "upstream": "available",
+      "version": "239e102",
+      "headerAlias": "nanosvg",
+      "headerFile": "src",
+      "license": "Zlib",
+      "distribute": true,
+      "archive": {
+        "url": "https://codeload.github.com/memononen/nanosvg/tar.gz/239e102ec2c691f2902e20ace2ed36ee4a35cfe6",
+        "fileName": "nanosvg-239e102.tar.gz",
+        "sha256": "2bc68bdb518d7800252042e5cad50a0ab321596f0cbf49ef2a752926329063d2",
+        "stripPrefix": "nanosvg-239e102ec2c691f2902e20ace2ed36ee4a35cfe6"
+      },
+      "build": {
+        "script": "cmake/nanosvg.cmake",
+        "targets": [
+          "NLS_NanoSvg"
+        ]
+      }
+    },
+    "monocypher": {
+      "upstream": "available",
+      "version": "4.0.2",
+      "license": "BSD-2-Clause",
+      "distribute": true,
+      "archive": {
+        "url": "https://codeload.github.com/LoupVaillant/Monocypher/tar.gz/refs/tags/4.0.2",
+        "fileName": "monocypher-4.0.2.tar.gz",
+        "sha256": "bc1ca30b1b2654e4e7daf2492c0d204200e55137f23fda6b7142fd7d523bd6b4",
+        "stripPrefix": "Monocypher-4.0.2",
+        "subdir": "src"
+      },
+      "build": {
+        "script": "cmake/monocypher.cmake",
+        "targets": [
+          "NLS_Crypto"
+        ]
+      }
+    },
+    "assimp": {
+      "upstream": "available",
+      "version": "6.0.5",
+      "license": "BSD-3-Clause",
+      "distribute": true,
+      "archive": {
+        "url": "https://codeload.github.com/assimp/assimp/tar.gz/b10b8ab99a4ccaf3f5af184aa4f26a0dc783b1a0",
+        "fileName": "assimp-b10b8ab9.tar.gz",
+        "sha256": "0164b14be69f4cedd4710686a45c95954e102110aff42a8d8b964bafce93f145",
+        "stripPrefix": "assimp-b10b8ab99a4ccaf3f5af184aa4f26a0dc783b1a0"
+      },
+      "build": {
+        "script": "cmake/assimp.cmake",
+        "targets": [
+          "assimp"
+        ]
+      }
+    },
+    "physx": {
+      "upstream": "available",
+      "version": "5.6.1",
+      "license": "BSD-3-Clause",
+      "distribute": true,
+      "archive": {
+        "url": "https://codeload.github.com/NVIDIA-Omniverse/PhysX/zip/09ff24f3279b735e672ff27b155cbf49f6296f4d",
+        "fileName": "physx-5.6.1.zip",
+        "sha256": "d6d112ae8ed3de7c0478ef87d49e5423c8a364d72b2ba5d349115d57e863b6e2",
+        "stripPrefix": "PhysX-09ff24f3279b735e672ff27b155cbf49f6296f4d"
+      },
+      "build": {
+        "script": "cmake/physx.cmake",
+        "targets": [
+          "NLS_PhysX"
+        ]
+      }
+    },
+    "directxtex": {
+      "upstream": "available",
+      "version": "jul2025",
+      "license": "MIT",
+      "distribute": false,
+      "archive": {
+        "url": "https://codeload.github.com/microsoft/DirectXTex/tar.gz/32b2a8ef351ab08f822f6c0937fa37e07484714a",
+        "fileName": "directxtex-32b2a8e.tar.gz",
+        "sha256": "e50ddb5cfaf168529b885eca77017fbf572e3a69508531897393ff72acdf1b9c",
+        "stripPrefix": "DirectXTex-32b2a8ef351ab08f822f6c0937fa37e07484714a"
+      },
+      "build": {
+        "script": "cmake/directxtex.cmake",
+        "targets": [
+          "DirectXTex::DirectXTex"
+        ]
+      },
+      "note": "Optional Windows-only BC encoder; absent on other hosts."
+    },
+    "stb": {
+      "upstream": "available",
+      "version": "f0569113",
+      "headerAlias": "stb",
+      "headerFile": [
+        "stb_image.h",
+        "stb_image_write.h",
+        "stb_truetype.h"
+      ],
+      "license": "MIT",
+      "distribute": true,
+      "archive": {
+        "url": "https://codeload.github.com/nothings/stb/tar.gz/f0569113c93ad095470c54bf34a17b36646bbbb5",
+        "fileName": "stb-f0569113.tar.gz",
+        "sha256": "4d05c96640ae3a8cbdafdad8d344b50ce610802f78aee80154acdb8e266282e0",
+        "stripPrefix": "stb-f0569113c93ad095470c54bf34a17b36646bbbb5"
+      }
+    },
+    "json": {
+      "upstream": "available",
+      "version": "3.11.3",
+      "headerAlias": "Json",
+      "headerFile": "single_include/nlohmann/json.hpp",
+      "license": "MIT",
+      "distribute": true,
+      "archive": {
+        "url": "https://codeload.github.com/nlohmann/json/tar.gz/refs/tags/v3.11.3",
+        "fileName": "json-3.11.3.tar.gz",
+        "sha256": "0d8ef5af7f9794e3263480193c491549b2ba6cc74bb018906202ada498a79406",
+        "stripPrefix": "json-3.11.3"
+      }
+    },
+    "vma": {
+      "upstream": "available",
+      "version": "3.1.0",
+      "headerAlias": "VulkanMemoryAllocator/include",
+      "headerFile": "include",
+      "license": "MIT",
+      "distribute": true,
+      "archive": {
+        "url": "https://codeload.github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/tar.gz/refs/tags/v3.1.0",
+        "fileName": "vma-3.1.0.tar.gz",
+        "sha256": "ae134ecc37c55634f108e926f85d5d887b670360e77cd107affaf3a9539595f2",
+        "stripPrefix": "VulkanMemoryAllocator-3.1.0"
+      }
+    },
+    "luasocket": {
+      "upstream": "available",
+      "version": "3.1.0",
+      "license": "MIT",
+      "distribute": false,
+      "archive": {
+        "url": "https://codeload.github.com/lunarmodules/luasocket/tar.gz/refs/tags/v3.1.0",
+        "fileName": "luasocket-3.1.0.tar.gz",
+        "sha256": "bf033aeb9e62bcaa8d007df68c119c966418e8c9ef7e4f2d7e96bddeca9cca6e",
+        "stripPrefix": "luasocket-3.1.0"
+      },
+      "build": {
+        "script": "cmake/luasocket.cmake",
+        "targets": [
+          "NLS_LuaSocket"
+        ]
+      }
+    },
+    "luapanda": {
+      "upstream": "available",
+      "version": "3.3.1",
+      "license": "MIT",
+      "distribute": false,
+      "archive": {
+        "url": "https://raw.githubusercontent.com/Tencent/LuaPanda/master/Debugger/LuaPanda.lua",
+        "fileName": "LuaPanda.lua",
+        "sha256": "9d1e49bbb039bae7fcb691fc018b80c7560a24d0c6bf1dc683981ef6914ff633"
+      }
+    },
+    "spirv-cross": {
+      "upstream": "available",
+      "version": "1.4.341",
+      "license": "Apache-2.0",
+      "distribute": true,
+      "archive": {
+        "url": "https://codeload.github.com/KhronosGroup/SPIRV-Cross/tar.gz/4d4b79bd7b69b07fabdeb06f849334ba79ea7cee",
+        "fileName": "spirv-cross-4d4b79b.tar.gz",
+        "sha256": "63099a9078536770217f3a7a8dd7cfd7c276e2edb2f83383fc7011856dcb8e28",
+        "stripPrefix": "SPIRV-Cross-4d4b79bd7b69b07fabdeb06f849334ba79ea7cee"
+      },
+      "build": {
+        "script": "cmake/spirv-cross.cmake",
+        "targets": [
+          "spirv-cross-core"
+        ]
+      }
+    },
+    "tracy": {
+      "upstream": "available",
+      "version": "0.13.3",
+      "license": "BSD-3-Clause",
+      "distribute": false,
+      "archive": {
+        "url": "https://codeload.github.com/wolfpld/tracy/tar.gz/5bbafeabd7c38bcf7c264769a48e973173fd0430",
+        "fileName": "tracy-5bbafea.tar.gz",
+        "sha256": "99f6aaeb036f5e2d05ccf810a3b3e0d325687f3ed6ce11642a6b2ca405b61460",
+        "stripPrefix": "tracy-5bbafeabd7c38bcf7c264769a48e973173fd0430"
+      },
+      "build": {
+        "script": "cmake/tracy.cmake",
+        "targets": [
+          "TracyClient"
+        ]
+      }
+    },
+    "yoga": {
+      "upstream": "available",
+      "version": "3.2.1",
+      "license": "MIT",
+      "distribute": false,
+      "archive": {
+        "url": "https://codeload.github.com/facebook/yoga/tar.gz/refs/tags/v3.2.1",
+        "fileName": "yoga-3.2.1.tar.gz",
+        "sha256": "86b399ac31fd820d8ffa823c3fae31bb690b6fc45301b2a8a966c09b5a088b55",
+        "stripPrefix": "yoga-3.2.1"
+      },
+      "build": {
+        "script": "cmake/yoga.cmake",
+        "targets": [
+          "NLS_Yoga"
+        ]
+      }
+    },
+    "renderdoc": {
+      "upstream": "available",
+      "version": "master-20261114",
+      "license": "MIT",
+      "distribute": false,
+      "headerAlias": "RenderDoc",
+      "headerFile": "renderdoc_app.h",
+      "archive": {
+        "url": "https://raw.githubusercontent.com/baldurk/renderdoc/master/renderdoc/api/app/renderdoc_app.h",
+        "fileName": "renderdoc_app.h",
+        "sha256": "b7005e7dc34c3635046868bbd76d81b9b055aede0f56daa0bd39fedee0639ffb"
+      },
+      "note": "Only the public in-application API header is consumed."
+    },
+    "googletest": {
+      "upstream": "available",
+      "version": "1.15.2",
+      "license": "BSD-3-Clause",
+      "distribute": false,
+      "archive": {
+        "url": "https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2",
+        "fileName": "googletest-1.15.2.tar.gz",
+        "sha256": "7b42b4d6ed48810c5362c265a17faebe90dc2373c885e5216439d37927f02926",
+        "stripPrefix": "googletest-1.15.2"
+      },
+      "build": {
+        "script": "cmake/googletest.cmake",
+        "targets": [
+          "gtest",
+          "gtest_main",
+          "gmock",
+          "gmock_main"
+        ]
+      }
+    },
+    "box2d": {
+      "upstream": "available",
+      "version": "3.2.0",
+      "license": "MIT",
+      "distribute": true,
+      "archive": {
+        "url": "https://codeload.github.com/erincatto/box2d/tar.gz/refs/tags/v3.2.0",
+        "fileName": "box2d-3.2.0.tar.gz",
+        "sha256": "ffec747b27a2267016f8d0240d658c82d187fb2271fa0f69fcbe53fbc067180d",
+        "stripPrefix": "box2d-3.2.0"
+      },
+      "build": {
+        "script": "cmake/box2d.cmake",
+        "targets": [
+          "box2d"
+        ]
+      }
+    },
+    "dxc": {
+      "upstream": "available",
+      "version": "1.9.2602",
+      "license": "Apache-2.0",
+      "distribute": false,
+      "toolchain": true,
+      "platforms": {
+        "windows": {
+          "url": "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2602/dxc_2026_02_20.zip",
+          "fileName": "dxc_2026_02_20.zip",
+          "sha256": "a1e89031421cf3c1fca6627766ab3020ca4f962ac7e2caa7fab2b33a8436151e",
+          "archive": "zip",
+          "executable": "bin/x64/dxc.exe"
+        },
+        "linux": {
+          "url": "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2602/linux_dxc_2026_02_20.x86_64.tar.gz",
+          "fileName": "linux_dxc_2026_02_20.x86_64.tar.gz",
+          "sha256": "a1d3e3b5e1c5685b3eb27d5e8890e41d87df45def05112a2d6f1a63a931f7d60",
+          "archive": "tar.gz",
+          "executable": "bin/dxc"
+        }
+      },
+      "note": "HLSL compiler used by the shader pipeline; a host toolchain, not a link-time library."
+    },
+    "autodesk-fbx-sdk": {
+      "upstream": "installer",
+      "version": "2020.3.9",
+      "name": "Autodesk FBX SDK",
+      "license": "Autodesk-FBX-SDK-2020.3",
+      "distribute": false,
+      "installRoot": "ThirdParty/FBX",
+      "officialHost": "damassets.autodesk.net",
+      "sdkPathTemplate": "{installRoot}/sdk/{platform}",
+      "build": {
+        "script": "cmake/fbx.cmake",
+        "targets": [
+          "Autodesk::FbxSdk"
+        ]
+      },
+      "platforms": {
+        "windows": {
+          "url": "https://damassets.autodesk.net/content/dam/autodesk/www/files/fbx202039_fbxsdk_vs2022_win.exe",
+          "fileName": "fbx202039_fbxsdk_vs2022_win.exe",
+          "sha256": "B1DB4330D327C8983C237D8FEA605FD9447E28E9D0D6E08139D87D6A86C1C987",
+          "sdkRoot": "ThirdParty/FBX/sdk/windows",
+          "archiveType": "windows-installer",
+          "validation": {
+            "headers": [
+              "include/fbxsdk.h",
+              "include/fbxsdk/fbxsdk_version.h"
+            ],
+            "versionHeader": "include/fbxsdk/fbxsdk_version.h",
+            "version": {
+              "major": "2020",
+              "minor": "3",
+              "point": "9"
+            },
+            "linkLibraries": [
+              "lib/x64/release/libfbxsdk.lib",
+              "lib/arm64/release/libfbxsdk.lib"
+            ],
+            "runtimeLibraries": [
+              "lib/x64/release/libfbxsdk.dll",
+              "lib/arm64/release/libfbxsdk.dll"
+            ]
+          }
+        },
+        "linux": {
+          "url": "https://damassets.autodesk.net/content/dam/autodesk/www/files/fbx202039_fbxsdk_gcc_linux.tar.gz",
+          "fileName": "fbx202039_fbxsdk_gcc_linux.tar.gz",
+          "sha256": "25D3CFD72A8A02070630A8F939BC2A41D48B9A8D87905488C352E949FA5C8635",
+          "sdkRoot": "ThirdParty/FBX/sdk/linux",
+          "archiveType": "linux-installer-tar",
+          "installerEntry": "fbx202039_fbxsdk_linux",
+          "validation": {
+            "headers": [
+              "include/fbxsdk.h",
+              "include/fbxsdk/fbxsdk_version.h"
+            ],
+            "versionHeader": "include/fbxsdk/fbxsdk_version.h",
+            "version": {
+              "major": "2020",
+              "minor": "3",
+              "point": "9"
+            },
+            "linkLibraries": [
+              "lib/gcc/x64/release/libfbxsdk.so",
+              "lib/gcc/x86_64/release/libfbxsdk.so",
+              "lib/release/libfbxsdk.so",
+              "lib/libfbxsdk.so"
+            ],
+            "runtimeLibraries": [
+              "lib/gcc/x64/release/libfbxsdk.so",
+              "lib/gcc/x86_64/release/libfbxsdk.so",
+              "lib/release/libfbxsdk.so",
+              "lib/libfbxsdk.so"
+            ]
+          }
+        },
+        "macos": {
+          "url": "https://damassets.autodesk.net/content/dam/autodesk/www/files/fbx202039_fbxsdk_clang_mac.pkg.tgz",
+          "fileName": "fbx202039_fbxsdk_clang_mac.pkg.tgz",
+          "sha256": "C2BD9E9882C87368691E546A6EE8676646C81192C178150AC53F7BB3AC04262A",
+          "sdkRoot": "ThirdParty/FBX/sdk/macos",
+          "archiveType": "macos-pkg-tar",
+          "installerEntry": "fbx202039_fbxsdk_clang_macos.pkg",
+          "validation": {
+            "headers": [
+              "include/fbxsdk.h",
+              "include/fbxsdk/fbxsdk_version.h"
+            ],
+            "versionHeader": "include/fbxsdk/fbxsdk_version.h",
+            "version": {
+              "major": "2020",
+              "minor": "3",
+              "point": "9"
+            },
+            "linkLibraries": [
+              "lib/clang/release/libfbxsdk.dylib",
+              "lib/libfbxsdk.dylib",
+              "lib/clang/libfbxsdk.dylib"
+            ],
+            "runtimeLibraries": [
+              "lib/clang/release/libfbxsdk.dylib",
+              "lib/libfbxsdk.dylib",
+              "lib/clang/libfbxsdk.dylib"
+            ]
+          }
+        }
+      },
+      "eula": {
+        "name": "Autodesk FBX SDK End User License Agreement",
+        "acceptanceArgument": "--accept-autodesk-eula",
+        "acceptanceEnvironment": "NLS_ACCEPT_AUTODESK_FBX_EULA",
+        "url": "https://aps.autodesk.com/developer/overview/fbx-sdk"
+      },
+      "note": "Installed by SetupDependencies; consumed by the build but never compiled from source. Not redistributable: the SDK EULA forbids distributing any portion of the materials and forbids separating components, so the payload can never be checked in."
+    },
+    "dotnet-sdk": {
+      "upstream": "installer",
+      "version": "8.0.408",
+      "name": ".NET SDK",
+      "license": "Microsoft-.NET-Library",
+      "distribute": false,
+      "installRoot": "Tools/Dotnet",
+      "platforms": {
+        "windows": {
+          "x64": {
+            "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.408/dotnet-sdk-8.0.408-win-x64.zip",
+            "fileName": "dotnet-sdk-8.0.408-win-x64.zip",
+            "sha512": "49ff4363663d28b8f55b7af4cad4cb469cf9ff1bc6e826117b2381180a7c5e7c8d5aaefd02c7b5ae06c87609816858bbf554c68a8308ac6260d3d5b432123272",
+            "sdkRoot": "Tools/Dotnet/windows/x64",
+            "archiveType": "zip",
+            "validation": {
+              "executable": "dotnet.exe"
+            }
+          },
+          "arm64": {
+            "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.408/dotnet-sdk-8.0.408-win-arm64.zip",
+            "fileName": "dotnet-sdk-8.0.408-win-arm64.zip",
+            "sha512": "d20039dbc61d684a5fccc081d9112c59fe36024831f32ed521b9bba0198e19a2d698a8fc113825f46ceb0d3c96e7de663eb8005ebdcaa48fbf2cd09467428762",
+            "sdkRoot": "Tools/Dotnet/windows/arm64",
+            "archiveType": "zip",
+            "validation": {
+              "executable": "dotnet.exe"
+            }
+          }
+        },
+        "linux": {
+          "x64": {
+            "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.408/dotnet-sdk-8.0.408-linux-x64.tar.gz",
+            "fileName": "dotnet-sdk-8.0.408-linux-x64.tar.gz",
+            "sha512": "a9a1e54d10a37f91e1bd9b2e9e8ce6ed31917559898e4d6d36296bd5324f67cc7a13a9106703003cbebc5a7ee50188747ba816f5d828c0cb3a4a9f9920ebac4a",
+            "sdkRoot": "Tools/Dotnet/linux/x64",
+            "archiveType": "tar.gz",
+            "validation": {
+              "executable": "dotnet"
+            }
+          },
+          "arm64": {
+            "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.408/dotnet-sdk-8.0.408-linux-arm64.tar.gz",
+            "fileName": "dotnet-sdk-8.0.408-linux-arm64.tar.gz",
+            "sha512": "99a03d7105c14614a1a8d69673a9278315ec762096b302c7632745b3890a6d2d801df7c1f185257c9af0374ae840b942a8b60dde0eace68abec0b6962fd9213c",
+            "sdkRoot": "Tools/Dotnet/linux/arm64",
+            "archiveType": "tar.gz",
+            "validation": {
+              "executable": "dotnet"
+            }
+          }
+        },
+        "macos": {
+          "x64": {
+            "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.408/dotnet-sdk-8.0.408-osx-x64.tar.gz",
+            "fileName": "dotnet-sdk-8.0.408-osx-x64.tar.gz",
+            "sha512": "77f536f65f5dff250e903abe560505955bbe4d6a7e5aa101c9711289d19b68ca318b7a03e536a396c912c6e75659205800ec916160fac4bf2007677f2e3ed36f",
+            "sdkRoot": "Tools/Dotnet/macos/x64",
+            "archiveType": "tar.gz",
+            "validation": {
+              "executable": "dotnet"
+            }
+          },
+          "arm64": {
+            "url": "https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.408/dotnet-sdk-8.0.408-osx-arm64.tar.gz",
+            "fileName": "dotnet-sdk-8.0.408-osx-arm64.tar.gz",
+            "sha512": "cec76e2598460fd0367a6d810cfad31dce7e64f52cb6471e05d9a69725827920c446015efaf4d11cd934884a6ba6bd90b8a872b4407cf518dee291d8006b2106",
+            "sdkRoot": "Tools/Dotnet/macos/arm64",
+            "archiveType": "tar.gz",
+            "validation": {
+              "executable": "dotnet"
+            }
+          }
+        }
+      },
+      "note": "Installed by SetupDependencies; the SDK ships its own LICENSE.txt and ThirdPartyNotices.txt, both carried into the notice bundle."
+    },
+    "vulkan-sdk": {
+      "upstream": "installer",
+      "version": "1.4.341.0",
+      "optional": true,
+      "name": "Vulkan SDK",
+      "license": "Apache-2.0",
+      "distribute": false,
+      "installRoot": "ThirdParty/VulkanSDK",
+      "officialHost": "sdk.lunarg.com",
+      "sdkPathTemplate": "{installRoot}/{platform}",
+      "platforms": {
+        "windows": {
+          "url": "https://sdk.lunarg.com/sdk/download/1.4.341.0/windows/vulkansdk-windows-X64-1.4.341.0.exe",
+          "fileName": "vulkansdk-windows-X64-1.4.341.0.exe",
+          "sha256": "5072ac63f0b00bc8c132bc0052bac0456f61983bd9d5dd50f614e190472db875",
+          "sdkRoot": "ThirdParty/VulkanSDK/windows",
+          "archiveType": "windows-installer",
+          "validation": {
+            "headers": [
+              "Include/vulkan/vulkan.h",
+              "Include/vulkan/vulkan_core.h"
+            ],
+            "linkLibraries": [
+              "Lib/vulkan-1.lib"
+            ],
+            "runtimeLibraries": [],
+            "executables": [
+              "Bin/glslc.exe",
+              "Bin/glslangValidator.exe"
+            ]
+          }
+        },
+        "linux": {
+          "url": "https://sdk.lunarg.com/sdk/download/1.4.341.0/linux/vulkansdk-linux-x86_64-1.4.341.0.tar.xz",
+          "fileName": "vulkansdk-linux-x86_64-1.4.341.0.tar.xz",
+          "sha256": "ed66477d587a5587dc3601b1c2cdcc1fab5529c505f53a00171876cecd9b4fbe",
+          "sdkRoot": "ThirdParty/VulkanSDK/linux",
+          "archiveType": "linux-installer-tar",
+          "installerEntry": "vulkansdk-linux-x86_64-1.4.341.0/setup_vulkan_sdk.sh",
+          "validation": {
+            "headers": [
+              "x86_64/include/vulkan/vulkan.h"
+            ],
+            "linkLibraries": [
+              "x86_64/lib/libvulkan.so"
+            ],
+            "runtimeLibraries": [
+              "x86_64/lib/libvulkan.so.1"
+            ],
+            "executables": [
+              "x86_64/bin/glslc",
+              "x86_64/bin/glslangValidator"
+            ]
+          }
+        },
+        "macos": {
+          "url": "https://sdk.lunarg.com/sdk/download/1.4.341.0/mac/vulkansdk-macos-1.4.341.0.zip",
+          "fileName": "vulkansdk-macos-1.4.341.0.zip",
+          "sha256": "3b8af7f7db74b4bda02dc91503cec288ab70aebfe273ff98bb8cebabf04b196e",
+          "sdkRoot": "ThirdParty/VulkanSDK/macos",
+          "archiveType": "zip",
+          "validation": {
+            "headers": [
+              "include/vulkan/vulkan.h"
+            ],
+            "linkLibraries": [
+              "lib/libvulkan.dylib"
+            ],
+            "runtimeLibraries": [
+              "lib/libvulkan.1.dylib"
+            ],
+            "executables": [
+              "bin/glslc",
+              "bin/glslangValidator"
+            ]
+          }
+        }
+      },
+      "build": {
+        "script": "cmake/vulkan-sdk.cmake",
+        "targets": [
+          "Vulkan::Vulkan"
+        ]
+      },
+      "note": "Toolchain rather than a linkable library: loader, headers, shader tools and layers. Installed by SetupDependencies; the layer and ICD search paths still resolve through the host loader, so the payload is never checked in."
+    }
+  }
+}

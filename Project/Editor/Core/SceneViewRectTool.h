@@ -3,11 +3,12 @@
 #include <array>
 #include <optional>
 
-#include "Core/SceneViewImGuizmo.h"
+#include "Core/SceneViewGizmo.h"
+#include "Core/SceneGrid.h"
 
-struct ImDrawList;
+namespace NLS::UI { class Shape; }
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 enum class RectToolPlane { XY, XZ, YZ };
 enum class RectToolHandle
@@ -75,6 +76,8 @@ struct RectToolSnap
     float translation = 1.0f;
     float rotationDegrees = 15.0f;
     float scale = 0.1f;
+    std::optional<Maths::Vector3> move;
+    std::optional<SceneGrid> grid;
 };
 
 struct RectToolDrag
@@ -95,6 +98,6 @@ std::optional<RectToolDrag> BeginRectToolDrag(const RectToolFrame& frame, RectTo
     const Maths::Vector2& mouse);
 std::optional<RectToolTransform> UpdateRectToolDrag(RectToolDrag& drag, const Maths::Vector2& mouse,
     const RectToolSnap& snap);
-void DrawRectToolOverlay(ImDrawList& drawList, const RectToolFrame& frame, RectToolHandle hovered,
-    RectToolHandle active, float uiScale);
+void AppendRectToolOverlay(UI::Shape& shape, const RectToolFrame& frame, RectToolHandle hovered,
+    RectToolHandle active, Maths::Vector2 mouse, float uiScale);
 }

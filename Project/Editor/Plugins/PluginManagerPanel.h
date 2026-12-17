@@ -1,20 +1,22 @@
 #pragma once
-#include "UI/Panels/PanelWindow.h"
+#include "UI/Panels/Panel.h"
 #include "Plugins/PluginManager.h"
 #include "Packages/PackageManager.h"
-#include <atomic>
-#include <mutex>
+#include <optional>
 
-namespace NLS::Editor::PluginSupport
+namespace NLS::Editor
 {
-class PluginManagerPanel final : public UI::PanelWindow
+class PluginManagerPanel final : public UI::Panel
 {
 public:
     PluginManagerPanel(NLS::Plugins::PluginManager& manager, NLS::Plugins::PluginHost& host);
     ~PluginManagerPanel() override;
     void CancelPending();
+    /// @brief Detects completed package operations and changes in the running plugin set.
+    void PrepareContent() override;
+    std::unique_ptr<UI::UIElement> BuildContent(float width, float height) override;
 protected:
-    void OnAfterDrawWidgets() override;
+    void OnOpenChanged(bool opened) override;
 private:
     struct State;
     void Start(const std::string& title, std::function<NLS::Packages::PackageResult()> operation);
@@ -24,9 +26,10 @@ private:
     std::shared_ptr<NLS::Packages::PackageManager> m_packages;
     std::shared_ptr<State> m_state;
     std::string m_selected;
-    char m_query[256]{};
-    char m_source[2048]{};
-    char m_packageId[256]{}, m_version[128]{"*"}, m_revision[65]{};
-    int m_sourceKind = 0;
+    std::string m_query, m_source, m_packageId, m_version = "*", m_revision, m_project;
+    NLS::Packages::PackageSourceKind m_sourceKind = NLS::Packages::PackageSourceKind::Directory;
+    std::optional<NLS::Packages::PackageRequest> m_pendingInstall;
+    std::optional<std::pair<std::string, std::string>> m_pendingApproval;
+    bool m_projectRestartRequired = false;
 };
 }

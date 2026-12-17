@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
 struct ConsoleTextMatch
 {

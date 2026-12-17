@@ -15,11 +15,9 @@
 
 ![License Source Available](https://img.shields.io/badge/License-Source%20Available-blue.svg)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C)
-![CMake >=3.18](https://img.shields.io/badge/CMake-%E2%89%A53.18-064F8C)
+![CMake >=3.22](https://img.shields.io/badge/CMake-%E2%89%A53.22-064F8C)
 ![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4)
-![Build Windows](https://github.com/NullusEngine/Nullus/workflows/Build%20Windows/badge.svg)
-![Build Linux](https://github.com/NullusEngine/Nullus/workflows/Build%20Linux/badge.svg)
-![Build macOS](https://github.com/NullusEngine/Nullus/workflows/Build%20MacOS/badge.svg)
+![Build](https://github.com/NullusEngine/Nullus/workflows/Build/badge.svg)
 
 ![Nullus Editor: Sponza scene, hierarchy, inspector, transform gizmo, and Asset Browser](Docs/Screenshots/editor.png)
 
@@ -101,7 +99,7 @@ Create or open a project in the Launcher, then enter the Editor workspace shown 
 ### Requirements
 
 - Git
-- CMake 3.18 or newer
+- CMake 3.22 or newer
 - A C++20-capable compiler
 - Python 3.8 or newer for the dependency preparation script
 - .NET SDK 8.0.408: CMake installs the pinned SDK inside the repository when needed and does not modify the system `PATH`
@@ -111,16 +109,17 @@ Create or open a project in the Launcher, then enter the Editor workspace shown 
 ```bash
 git clone https://github.com/NullusEngine/Nullus.git
 cd Nullus
-git submodule update --init --recursive
 ```
 
 On Windows:
 
 ```powershell
 .\SetupDependencies.bat
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Debug --target Editor
+$env:NLS_BUILD_TARGETS = "Editor"
+.\build_windows.bat Debug
 ```
+
+Command-line builds use Ninja Multi-Config and MSVC by default. The script loads the VS tool environment and shares `Build-ninja` between Debug and Release. See [building on Windows](Docs/en/getting-started/build.md) to generate a Visual Studio solution.
 
 On Linux:
 

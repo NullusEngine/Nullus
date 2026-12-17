@@ -26,6 +26,7 @@ public static unsafe class EditorScriptingRuntime
     private static readonly Dictionary<ulong, EditorWindow> s_windows = new();
     private static readonly List<(string MenuPath, Type WindowType)> s_windowMenuItems = new();
     private static readonly List<(string MenuPath, MethodInfo Method)> s_commandMenuItems = new();
+    private static readonly Dictionary<string, StaticPreviewProvider> s_staticPreviewProviders = new(StringComparer.Ordinal);
 
     private static Assembly? s_editorAssembly;
     private static EditorScriptsLoadContext? s_loadContext;
@@ -92,6 +93,7 @@ public static unsafe class EditorScriptingRuntime
         s_windows.Clear();
         s_windowMenuItems.Clear();
         s_commandMenuItems.Clear();
+        s_staticPreviewProviders.Clear();
         s_editorAssembly = null;
         if (s_editorAssemblyPath != 0)
         {
@@ -135,6 +137,7 @@ public static unsafe class EditorScriptingRuntime
             table->OnWindowDisable = &OnWindowDisableEntry;
             table->OnWindowGUI = &OnWindowGUIEntry;
             table->InvokeMenuItem = &InvokeMenuItemEntry;
+            table->RenderStaticPreview = &RenderStaticPreviewEntry;
             s_managedTable = table;
         }
 
@@ -459,6 +462,7 @@ public static unsafe class EditorScriptingRuntime
         s_lastError = string.Empty;
         s_windowMenuItems.Clear();
         s_commandMenuItems.Clear();
+        s_staticPreviewProviders.Clear();
 
         var host = s_host;
         var assembly = s_editorAssembly;
@@ -484,6 +488,7 @@ public static unsafe class EditorScriptingRuntime
                 continue;
 
             RegisterComponentEditorFor(host, type);
+            RegisterStaticPreviewProviderFor(host, type);
         }
 
         foreach (var type in types)
@@ -904,6 +909,139 @@ public static unsafe class EditorScriptingRuntime
             }
         }
         return 0;
+    }
+
+    private static void RegisterStaticPreviewProviderFor(EditorHostApiTable* host, Type providerType)
+    {
+        if (!typeof(StaticPreviewProvider).IsAssignableFrom(providerType))
+            return;
+
+        StaticPreviewProvider provider;
+        string[] extensions;
+        string[] artifactTypes;
+        try
+        {
+            provider = (StaticPreviewProvider)(Activator.CreateInstance(providerType)
+                ?? throw new InvalidOperationException("provider could not be created"));
+            extensions = provider.SupportedExtensions;
+            artifactTypes = provider.SupportedArtifactTypes;
+        }
+        catch (Exception exception)
+        {
+            ReportError(host, $"Static preview provider '{providerType.FullName}' could not be created: {exception.Message}");
+            return;
+        }
+
+        var normalized = new List<string>();
+        foreach (var extension in extensions ?? Array.Empty<string>())
+        {
+            if (string.IsNullOrWhiteSpace(extension))
+                continue;
+            var value = extension.Trim().ToLowerInvariant();
+            if (!value.StartsWith("."))
+                value = "." + value;
+            if (!normalized.Contains(value))
+                normalized.Add(value);
+        }
+        foreach (var artifactType in artifactTypes ?? Array.Empty<string>())
+        {
+            if (string.IsNullOrWhiteSpace(artifactType))
+                continue;
+            var name = artifactType.Trim();
+            if (name.Contains(','))
+            {
+                ReportError(host, $"Invalid preview artifact type '{name}'.");
+                return;
+            }
+            var selector = "type:" + name;
+            if (!normalized.Contains(selector))
+                normalized.Add(selector);
+        }
+        if (normalized.Count == 0)
+        {
+            ReportError(host, $"Static preview provider '{providerType.FullName}' declares no extensions or artifact types.");
+            return;
+        }
+
+        s_staticPreviewProviders[providerType.FullName ?? providerType.Name] = provider;
+        if (host->RegisterStaticPreviewProvider == null)
+            return;
+        var typePointer = ToUtf8(providerType.FullName ?? providerType.Name);
+        var extensionsPointer = ToUtf8(string.Join(",", normalized));
+        try
+        {
+            host->RegisterStaticPreviewProvider((byte*)typePointer, (byte*)extensionsPointer);
+        }
+        finally
+        {
+            FreeUtf8(typePointer, extensionsPointer);
+        }
+    }
+
+    [UnmanagedCallersOnly]
+    private static int RenderStaticPreviewEntry(
+        byte* providerTypeName,
+        byte* sourceAssetPath,
+        byte* subAssetKey,
+        byte* artifactPath,
+        int requestedSize,
+        byte* buffer,
+        int bufferCapacity,
+        int* outWidth,
+        int* outHeight,
+        byte* diagnostic,
+        int diagnosticCapacity)
+    {
+        void WriteDiagnostic(string message)
+        {
+            if (diagnostic == null || diagnosticCapacity <= 0)
+                return;
+            var bytes = Encoding.UTF8.GetBytes(message);
+            var count = Math.Min(bytes.Length, diagnosticCapacity - 1);
+            for (var i = 0; i < count; ++i)
+                diagnostic[i] = bytes[i];
+            diagnostic[count] = 0;
+        }
+
+        try
+        {
+            var typeName = Marshal.PtrToStringUTF8((nint)providerTypeName);
+            if (string.IsNullOrEmpty(typeName) ||
+                !s_staticPreviewProviders.TryGetValue(typeName, out var provider))
+            {
+                WriteDiagnostic("unknown static preview provider");
+                return -1;
+            }
+
+            var request = new StaticPreviewRequest(
+                Marshal.PtrToStringUTF8((nint)sourceAssetPath) ?? string.Empty,
+                Marshal.PtrToStringUTF8((nint)subAssetKey) ?? string.Empty,
+                Marshal.PtrToStringUTF8((nint)artifactPath) ?? string.Empty,
+                requestedSize);
+            if (!provider.RenderStaticPreview(request, out var image) || image is null || image.Rgba is null ||
+                image.Width <= 0 || image.Height <= 0)
+            {
+                WriteDiagnostic(image?.Diagnostic ?? "static preview provider returned no image");
+                return -1;
+            }
+
+            var needed = (long)image.Width * image.Height * 4L;
+            if (needed > bufferCapacity || image.Rgba.Length < needed)
+            {
+                WriteDiagnostic("static preview image exceeds requested size");
+                return -1;
+            }
+
+            Marshal.Copy(image.Rgba, 0, (nint)buffer, (int)needed);
+            *outWidth = image.Width;
+            *outHeight = image.Height;
+            return (int)needed;
+        }
+        catch (Exception exception)
+        {
+            WriteDiagnostic(exception.Message);
+            return -1;
+        }
     }
 
     // --- helpers -------------------------------------------------------------

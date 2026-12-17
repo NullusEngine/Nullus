@@ -1,0 +1,70 @@
+{
+  "documentId": "e8d398ef-a825-4fc0-9e43-3db333c116dc",
+  "format": "Nullus.ObjectGraph.Scene",
+  "version": 2,
+  "root": "e8d398ef-a825-4fc0-9e43-3db333c116dc",
+  "objects": [
+    {
+      "id": "e8d398ef-a825-4fc0-9e43-3db333c116dc",
+      "fileID": 9004133566904981174,
+      "type": "NLS::Engine::SceneSystem::Scene",
+      "state": "Alive",
+      "debugName": "Plugin Camera Scene",
+      "properties": {
+        "gameObjects": [{"$owned": "0857b236-9db5-49df-ab67-52df88f12190"}]
+      }
+    },
+    {
+      "id": "0857b236-9db5-49df-ab67-52df88f12190",
+      "fileID": 2507990990675765287,
+      "type": "NLS::Engine::GameObject",
+      "state": "Alive",
+      "debugName": "Plugin Validation Camera",
+      "properties": {
+        "name": "Plugin Validation Camera",
+        "active": true,
+        "layer": 0,
+        "tag": "Untagged",
+        "parent": null,
+        "components": [
+          {"$owned": "2eae1627-ce68-4d98-9496-1c255abe2372"},
+          {"$owned": "11b6630c-30bb-4e64-8f6b-053747862211"}
+        ]
+      }
+    },
+    {
+      "id": "2eae1627-ce68-4d98-9496-1c255abe2372",
+      "fileID": 4337497870576692255,
+      "type": "NLS::Engine::Components::TransformComponent",
+      "state": "Alive",
+      "properties": {
+        "enabled": true,
+        "localPosition": {"x": 0.0, "y": 0.0, "z": 2.0},
+        "localRotation": {"w": 0.0, "x": 0.0, "y": 1.0, "z": 0.0},
+        "localScale": {"x": 1.0, "y": 1.0, "z": 1.0}
+      }
+    },
+    {
+      "id": "11b6630c-30bb-4e64-8f6b-053747862211",
+      "fileID": 6272921873532257090,
+      "type": "NLS::Engine::Components::CameraComponent",
+      "state": "Alive",
+      "properties": {
+        "enabled": true,
+        "clearMode": "SOLID_COLOR",
+        "clearColor": {"x": 0.08, "y": 0.12, "z": 0.2},
+        "depth": 0.0,
+        "farClip": 100.0,
+        "nearClip": 0.1,
+        "projectionMode": "ORTHOGRAPHIC",
+        "size": 1.25,
+        "fov": 45.0,
+        "frustumGeometryCulling": false,
+        "frustumLightCulling": false,
+        "targetDisplay": 0,
+        "viewportRect": {"x": 0.0, "y": 0.0, "z": 1.0, "w": 1.0},
+        "visibleLayers": {"mask": 4294967295}
+      }
+    }
+  ]
+}

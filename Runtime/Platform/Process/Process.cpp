@@ -39,7 +39,7 @@ std::filesystem::path StripTrailingEmptyFilename(std::filesystem::path path)
 }
 }
 
-namespace NLS::Platform::Process
+namespace NLS::Platform
 {
 
 #ifdef _WIN32
@@ -288,4 +288,4 @@ std::string CurrentArtifactPlatformTag()
 #endif
 }
 
-} // namespace NLS::Platform::Process
+} // namespace NLS::Platform

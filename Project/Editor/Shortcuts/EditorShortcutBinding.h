@@ -10,7 +10,7 @@
 #include "Project/Editor/Shortcuts/EditorShortcutBinding.generated.h"
 #endif
 
-namespace NLS::Editor::Shortcuts
+namespace NLS::Editor
 {
     ENUM(EShortcutModifier) : uint8_t
     {
@@ -30,13 +30,13 @@ namespace NLS::Editor::Shortcuts
         PROPERTY()
         bool assigned = false;
         PROPERTY()
-        Windowing::Inputs::EKey primaryKey = Windowing::Inputs::EKey::KEY_UNKNOWN;
+        Windowing::EKey primaryKey = Windowing::EKey::KEY_UNKNOWN;
         PROPERTY()
         uint8_t modifiers = 0;
 
         static ShortcutBinding Unassigned();
-        static ShortcutBinding FromKey(Windowing::Inputs::EKey p_key, ShortcutModifiers p_modifiers = 0);
-        static ShortcutBinding FromKey(Windowing::Inputs::EKey p_key, EShortcutModifier p_modifier);
+        static ShortcutBinding FromKey(Windowing::EKey p_key, ShortcutModifiers p_modifiers = 0);
+        static ShortcutBinding FromKey(Windowing::EKey p_key, EShortcutModifier p_modifier);
 
         bool IsValid() const;
         bool operator==(const ShortcutBinding& p_other) const;
@@ -97,7 +97,7 @@ namespace NLS::Editor::Shortcuts
     }
 
     inline ShortcutBinding ShortcutBinding::FromKey(
-        const Windowing::Inputs::EKey p_key,
+        const Windowing::EKey p_key,
         const ShortcutModifiers p_modifiers)
     {
         ShortcutBinding result;
@@ -108,15 +108,15 @@ namespace NLS::Editor::Shortcuts
     }
 
     inline ShortcutBinding ShortcutBinding::FromKey(
-        const Windowing::Inputs::EKey p_key,
+        const Windowing::EKey p_key,
         const EShortcutModifier p_modifier)
     {
         return FromKey(p_key, ToModifierMask(p_modifier));
     }
 
-    inline bool IsModifierKey(const Windowing::Inputs::EKey p_key)
+    inline bool IsModifierKey(const Windowing::EKey p_key)
     {
-        using Windowing::Inputs::EKey;
+        using Windowing::EKey;
         switch (p_key)
         {
         case EKey::KEY_LEFT_CONTROL:
@@ -136,7 +136,7 @@ namespace NLS::Editor::Shortcuts
     inline bool ShortcutBinding::IsValid() const
     {
         return assigned &&
-            primaryKey != Windowing::Inputs::EKey::KEY_UNKNOWN &&
+            primaryKey != Windowing::EKey::KEY_UNKNOWN &&
             !IsModifierKey(primaryKey);
     }
 
@@ -168,9 +168,9 @@ namespace NLS::Editor::Shortcuts
             std::tie(p_other.assigned, p_other.primaryKey, p_other.modifiers);
     }
 
-    inline std::string KeyToDisplayString(const Windowing::Inputs::EKey p_key)
+    inline std::string KeyToDisplayString(const Windowing::EKey p_key)
     {
-        using Windowing::Inputs::EKey;
+        using Windowing::EKey;
         const auto value = static_cast<int>(p_key);
         if (value >= static_cast<int>(EKey::KEY_A) && value <= static_cast<int>(EKey::KEY_Z))
             return std::string(1, static_cast<char>('A' + value - static_cast<int>(EKey::KEY_A)));

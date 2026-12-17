@@ -21,22 +21,22 @@ int main()
 {
     using namespace NLS;
     using namespace NLS::ECS;
-    using namespace NLS::Engine::ECSIntegration;
-    namespace CA = NLS::Core::Assets;
-    namespace EA = NLS::Engine::Assets;
+    using namespace NLS::Engine;
+    namespace CA = NLS::Core;
+    namespace EA = NLS::Engine;
     try
     {
-        Base::Jobs::JobSystemConfig jobConfig; jobConfig.workerCount = 4;
-        if (!Base::Jobs::TryInitializeJobSystem(jobConfig)) return 1;
-        struct Jobs { ~Jobs() { Base::Jobs::ShutdownJobSystem(); } } jobs;
+        Base::JobSystemConfig jobConfig; jobConfig.workerCount = 4;
+        if (!Base::TryInitializeJobSystem(jobConfig)) return 1;
+        struct Jobs { ~Jobs() { Base::ShutdownJobSystem(); } } jobs;
         const auto project = std::filesystem::absolute(std::filesystem::path("tmp") / ("ecs-asset-example-" + Guid::New().ToString()));
         const auto assets = project / "Assets"; std::filesystem::create_directories(assets);
         const auto scenePath = assets / "World.ecsscene", prefabPath = assets / "Prop.ecsprefab";
-        const Engine::Serialize::ObjectId rootId{Guid::NewDeterministic("ECS.AssetExample.Root")};
-        const Engine::Serialize::ObjectId childId{Guid::NewDeterministic("ECS.AssetExample.Child")};
+        const Engine::ObjectId rootId{Guid::NewDeterministic("ECS.AssetExample.Root")};
+        const Engine::ObjectId childId{Guid::NewDeterministic("ECS.AssetExample.Child")};
         World schemas; RegisterTransformComponents(schemas); BakingPipeline baking(schemas.GetRegistryLifetime()); RegisterTransformBaker(baking);
         {
-            Engine::SceneSystem::Scene authoring;
+            Engine::Scene authoring;
             auto& root = authoring.CreateGameObject("root"); auto& child = authoring.CreateGameObject("child");
             root.GetTransform()->SetLocalPosition({9, 0, 0}); child.SetParent(root); child.GetTransform()->SetLocalPosition({4, 0, 0});
             const std::array sources{BakingSource{rootId, root.GetInstanceID()}, BakingSource{childId, child.GetInstanceID()}};
@@ -49,9 +49,11 @@ int main()
             throw std::runtime_error("Cannot create native ECS asset metadata");
         Cook::CookOptions cook; cook.projectRoot = project; cook.assetsRoot = assets; cook.artifactDatabasePath = project / "Library/ArtifactDB";
         cook.target.artifactPlatform = "win64";
-        const auto cooked = Cook::AssetCooker::CookAssets(cook, {scenePath, prefabPath});
+        const auto cooked = Cook::AssetCompiler::CookAssets(cook, {scenePath, prefabPath});
         if (!cooked.Succeeded()) throw std::runtime_error(cooked.FormatSummary());
-        CA::ArtifactDatabase database; if (!database.Load(cook.artifactDatabasePath)) throw std::runtime_error(database.GetLastError());
+        CA::ImportedAssetDB database;
+        if (!database.Load(cook.artifactDatabasePath))
+            throw std::runtime_error(database.GetLastError());
         EA::RuntimeManifestBuilder builder;
         for (const auto id : {sceneMeta.id, prefabMeta.id}) builder.AddArtifactManifest(database.BuildManifestForSource(id, "win64").value());
         auto built = builder.Build({{sceneMeta.id, "ecs-scene:main"}, {prefabMeta.id, "ecs-prefab:main"}}, "win64");

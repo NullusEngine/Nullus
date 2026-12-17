@@ -268,6 +268,7 @@ internal static class NativeBindingStore
     {
         PlayBindingStore.Configure(table);
         InputActionBindings.Install(table);
+        ECS.EcsNative.Install(table);
         if (table.GetObject != null)
         {
             GetObject = (owner, member) =>

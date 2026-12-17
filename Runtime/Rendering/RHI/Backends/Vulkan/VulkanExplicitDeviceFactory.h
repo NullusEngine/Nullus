@@ -17,12 +17,12 @@ struct VkImage_T;
 struct VkImageView_T;
 struct VkSampler_T;
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 	class RHIDevice;
 }
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
 	// Typed NativeHandle variants for Vulkan backend
 	// These provide type safety by preventing implicit conversions between different handle types
@@ -46,7 +46,7 @@ namespace NLS::Render::Backend
 		VkSampler_T* sampler = nullptr;
 	};
 
-	NLS_RENDER_API std::shared_ptr<NLS::Render::RHI::RHIDevice> CreateNativeVulkanExplicitDevice(
+	NLS_RENDER_API std::shared_ptr<NLS::Render::RHIDevice> CreateNativeVulkanExplicitDevice(
 		VkInstance_T* instance,
 		VkPhysicalDevice_T* physicalDevice,
 		VkDevice_T* device,
@@ -54,13 +54,19 @@ namespace NLS::Render::Backend
 		VkSurfaceKHR_T* surface,
 		VkSwapchainKHR_T* swapchain,
 		uint32_t graphicsQueueFamilyIndex,
-		const NLS::Render::RHI::RHIDeviceCapabilities& capabilities,
+		const NLS::Render::RHIDeviceCapabilities& capabilities,
 		const std::string& vendor,
 		const std::string& hardware,
 		bool dynamicRenderingEnabled = false);
 
 	// Direct creation - creates Vulkan Tier A device without IRenderDevice
-	NLS_RENDER_API std::shared_ptr<NLS::Render::RHI::RHIDevice> CreateVulkanRhiDevice(void* platformWindow);
+	//
+	// Both handles are passed because a caller may still fill either: `platformWindow` is the legacy
+	// used for WSI on Linux/macOS, `nativeWindowHandle` is the HWND used on Windows. Exactly one is
+	// meaningful for a given platform; the other is null. Passing both keeps the caller platform
+	// agnostic and lets the WSI helper pick the right VkSurfaceKHR constructor.
+	NLS_RENDER_API std::shared_ptr<NLS::Render::RHIDevice> CreateVulkanRhiDevice(
+		void* platformWindow, void* nativeWindowHandle = nullptr);
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
 	NLS_RENDER_API uint64_t GetVulkanValidationErrorCountForTesting();

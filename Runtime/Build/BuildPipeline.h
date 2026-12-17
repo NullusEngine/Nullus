@@ -41,6 +41,7 @@ struct BuildContext
     std::atomic_bool* cancel = nullptr;
 
     std::function<void(const std::string& phase, const std::string& message)> progress;
+    std::string pluginProcessorFingerprint;
 };
 
 struct BuildRequest

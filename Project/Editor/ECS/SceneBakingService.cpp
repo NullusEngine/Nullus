@@ -1,19 +1,25 @@
 #include "SceneBakingService.h"
 #include <Engine/ECS/TransformHierarchy.h>
+#include <Engine/ECS/RenderComponents.h>
+#include <Engine/ECS/PhysicsComponents.h>
+#include <Engine/Assets/RuntimeAssetDatabase.h>
+#include <Core/ServiceLocator.h>
 #include <Engine/SceneSystem/Scene.h>
 
-namespace NLS::Editor::ECSAuthoring
+namespace NLS::Editor
 {
-using namespace Engine::ECSIntegration;
+using namespace NLS::Engine;
 
-SceneBakingService::SceneBakingService(Undo::EditorUndoService& undo,
+SceneBakingService::SceneBakingService(EditorUndoService& undo,
     std::shared_ptr<NLS::ECS::ComponentRegistry> registry)
     : m_undo(undo), m_registry(registry ? std::move(registry) : std::make_shared<NLS::ECS::ComponentRegistry>()),
       m_pipeline(m_registry)
 {
     ResetPreview();
     RegisterTransformBaker(m_pipeline);
-    m_listener = m_undo.SubscribeHistoryChanged([this](const Undo::UndoHistoryEvent&)
+    RegisterRenderBakers(m_pipeline);
+    RegisterPhysicsBakers(m_pipeline);
+    m_listener = m_undo.SubscribeHistoryChanged([this](const UndoHistoryEvent&)
     {
         // Coalesce Execute, Undo/Redo, asynchronous completion and edit-session
         // notifications. Tick never captures partially applied commands.
@@ -30,6 +36,8 @@ void SceneBakingService::ResetPreview()
 {
     m_preview = std::make_unique<BakingPreview>(m_registry);
     RegisterTransformComponents(m_preview->GetWorld());
+    RegisterRenderComponents(m_preview->GetWorld());
+    RegisterPhysicsComponents(m_preview->GetWorld());
     RegisterTransformSystem(m_preview->GetWorld());
     m_pipeline.InvalidateCache();
     m_result = {};
@@ -38,9 +46,9 @@ void SceneBakingService::ResetPreview()
     m_nextPoll = {};
 }
 
-Engine::SceneSystem::Scene* SceneBakingService::ResolveScene() const
+Engine::Scene* SceneBakingService::ResolveScene() const
 {
-    return dynamic_cast<Engine::SceneSystem::Scene*>(NLS::Object::IDToPointer(m_scene));
+    return dynamic_cast<Engine::Scene*>(NLS::Object::IDToPointer(m_scene));
 }
 
 std::string SceneBakingService::GetUnavailableReason() const
@@ -74,11 +82,18 @@ void SceneBakingService::SetResourceRevisionProvider(
     m_dirty = true;
 }
 
-bool SceneBakingService::Tick(Engine::SceneSystem::Scene* scene, bool editing, Clock::time_point now)
+void SceneBakingService::SetResourceReferenceRevisionProvider(
+    std::function<std::optional<std::string>(const NLS::Guid&, std::string_view)> provider)
+{
+    m_resourceReferenceRevision = std::move(provider);
+    m_dirty = true;
+}
+
+bool SceneBakingService::Tick(Engine::Scene* scene, bool editing, Clock::time_point now)
 {
     m_editing = editing;
     if (!editing || m_undo.GetPlayDomainId() != 0) return false;
-    const auto id = scene ? scene->GetInstanceID() : InstanceID_None;
+    const auto id = scene ? scene->GetInstanceID() : NLS::InstanceID_None;
     if (m_scene != id)
     {
         m_scene = id;
@@ -114,15 +129,25 @@ bool SceneBakingService::BakeNow(BakingMode mode)
         BakingOptions options;
         options.mode = mode;
         options.resourceRevision = m_resourceRevision;
+        options.resourceReferenceRevision = [this](const Guid& guid, std::string_view key) -> std::optional<std::string>
+        {
+            if (m_resourceReferenceRevision) return m_resourceReferenceRevision(guid,key);
+            if (m_resourceRevision) return m_resourceRevision(guid);
+            if (!NLS::Core::ServiceLocator::Contains<Engine::RuntimeAssetDatabase>()) return std::nullopt;
+            const auto& database = NLS::Core::ServiceLocator::Get<Engine::RuntimeAssetDatabase>();
+            const auto* entry = key.empty() ? database.ResolvePrimary(NLS::Core::AssetId(guid))
+                : database.Resolve(NLS::Core::AssetId(guid),std::string(key));
+            return entry && !entry->contentHash.empty() ? std::optional(entry->contentHash) : std::nullopt;
+        };
         m_result = m_pipeline.Bake(sources, options);
         if (!m_result.succeeded) return false;
         NLS::ECS::ArchiveLoadOptions load;
-        load.resolveResource = [this](const NLS::ECS::ResourceDependency& dependency)
+        load.resolveResource = [revisionProvider = options.resourceReferenceRevision](const NLS::ECS::ResourceDependency& dependency)
         {
             const auto guid = NLS::Guid::TryParse(dependency.guid);
-            if (!guid || !m_resourceRevision) return false;
-            const auto revision = m_resourceRevision(*guid);
-            return revision && *revision == dependency.hashOrVersion;
+            if (!guid) return false;
+            const auto revision = revisionProvider(*guid, dependency.subAssetKey);
+            return revision && (dependency.hashOrVersion.empty() || *revision == dependency.hashOrVersion);
         };
         m_preview->Apply(m_result, load);
         m_preview->GetWorld().Systems().RunPhase(NLS::ECS::SystemPhase::LateUpdate, {});
@@ -149,7 +174,12 @@ bool SceneBakingService::ExportScene(const std::filesystem::path& path,
     if (!BakeNow(BakingMode::Full)) return false;
     try
     {
-        NLS::ECS::WorldArchive::WriteFile(path, *m_result.artifact);
+        // The live cache pins the current Editor artifacts. A source ECS Scene
+        // is target independent; Cook resolves and records each native target's
+        // versions and dependency closure.
+        auto portable = *m_result.artifact;
+        for (auto& resource : portable.resources) resource.hashOrVersion.clear();
+        NLS::ECS::WorldArchive::WriteFile(path, portable);
         if (import && !import(path))
             throw std::runtime_error("The ECS Scene was written, but asset import failed. See the import diagnostics.");
         return true;

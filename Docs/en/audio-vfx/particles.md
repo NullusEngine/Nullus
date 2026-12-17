@@ -25,7 +25,7 @@ NullusVfxCompile compile MySystem.vfx MySystem.compiled.json --backend all
 
 ## Scene playback and queries
 
-Particle System components expose activation, stop, restart, pause, and typed parameter controls. Scene playback runs the system's emitters and binds the owning scene's query world for particle collision queries. [Static colliders](../physics/roadmap.md) provide scene geometry.
+Particle System components expose activation, stop, restart, pause, and typed parameter controls. Scene playback runs the system's emitters and binds the owning scene's query world for particle collision queries. [Static colliders](../physics/overview.md) provide scene geometry.
 
 Sprite and Mesh paths provide visibility, instancing, bounds, and transparent ordering. GPU bounds update through asynchronous readback and use a conservative fallback until the first result. Delayed debug statistics are not the current image's results. Separate Mesh slot draws do not preserve one global order for every transparent particle.
 
@@ -33,4 +33,4 @@ Sprite and Mesh paths provide visibility, instancing, bounds, and transparent or
 
 Check module ordering, User inputs, curves, Undo/Redo, error recovery, multi-emitter preview, save/reopen, scene playback, and a cooked standalone Player separately. Record GPU compilation, focused device tests, Editor interaction, and packaged rendering as distinct results.
 
-Full Niagara parity, complete data interfaces, additional renderers, and asset upgrade tooling remain incomplete. See [Audio and VFX Status and Plans](roadmap.md) for audio, video, and post-processing.
+Full Niagara parity, complete data interfaces, additional renderers, and asset upgrade tooling remain incomplete. See the [Feature Status Matrix](../roadmap/index.md) for audio, video, and post-processing.

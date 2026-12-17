@@ -8,9 +8,9 @@
 namespace NLS::Engine
 {
     template<typename T>
-    T* GameObject::AddComponent(const std::function<void(Components::Component*)>& func)
+    T* GameObject::AddComponent(const std::function<void(Component*)>& func)
     {
-        static_assert(std::is_base_of_v<Components::Component, T>, "T must derive from Component");
+        static_assert(std::is_base_of_v<Component, T>, "T must derive from Component");
 
         auto component = std::make_unique<T>();
         auto* typedComponent = component.get();
@@ -19,10 +19,11 @@ namespace NLS::Engine
             return nullptr;
 
         if (func)
-            func(static_cast<Components::Component*>(typedComponent));
+            func(static_cast<Component*>(typedComponent));
 
         m_vComponents.push_back(std::move(component));
-        if constexpr (!std::is_same_v<T, Components::TransformComponent>)
+        MarkComponentsChanged();
+        if constexpr (!std::is_same_v<T, TransformComponent>)
         {
             typedComponent->CreateBy(this);
         }
@@ -34,7 +35,7 @@ namespace NLS::Engine
     template<typename T>
     T* GameObject::GetComponent(bool includeSubType) const
     {
-        static_assert(std::is_base_of_v<Components::Component, T>, "T must derive from Component");
+        static_assert(std::is_base_of_v<Component, T>, "T must derive from Component");
 
         auto* component = GetComponent(NLS_TYPEOF(T), includeSubType);
         return component ? static_cast<T*>(component) : nullptr;

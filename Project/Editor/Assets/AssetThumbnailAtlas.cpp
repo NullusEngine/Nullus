@@ -5,7 +5,7 @@
 #include <limits>
 #include <utility>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {

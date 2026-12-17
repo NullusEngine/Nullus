@@ -22,7 +22,7 @@
 #pragma comment(lib, "bcrypt.lib")
 #endif
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 namespace
 {
@@ -288,6 +288,58 @@ std::string InternalToHex(const std::array<uint8_t, 32u>& bytes)
 }
 }
 
+const char* ArtifactSchemaName(const ArtifactType artifactType)
+{
+    switch (artifactType)
+    {
+    case ArtifactType::Mesh: return "mesh";
+    case ArtifactType::Material: return "material";
+    case ArtifactType::Texture: return "texture";
+    case ArtifactType::Prefab: return "prefab";
+    case ArtifactType::Scene: return "scene";
+    case ArtifactType::Shader: return "shader";
+    case ArtifactType::Audio: return "audio";
+    case ArtifactType::Skeleton: return "skeleton";
+    case ArtifactType::Skin: return "skin";
+    case ArtifactType::AnimationClip: return "animation";
+    case ArtifactType::MorphTarget: return "morph";
+    case ArtifactType::Model: return "model";
+    case ArtifactType::VisualTreeAsset: return "visual-tree-asset";
+    case ArtifactType::VfxSystem: return "vfx-system";
+    case ArtifactType::VfxScript: return "vfx-script";
+    case ArtifactType::VfxEmitter: return "vfx-emitter";
+    case ArtifactType::MeshDistanceField: return "mesh-distance-field";
+    case ArtifactType::MeshDistanceFieldSource: return "mesh-distance-field-source";
+    case ArtifactType::SkeletalMesh: return "skinned-mesh";
+    case ArtifactType::AnimationGraph: return "animation-graph";
+    case ArtifactType::BlendSpace: return "blend-space";
+    case ArtifactType::BoneMask: return "bone-mask";
+    case ArtifactType::InputActions: return "input-actions";
+    case ArtifactType::InputProfile: return "input-profile";
+    case ArtifactType::Sprite: return "sprite";
+    case ArtifactType::ECSScene: return "ecs-scene";
+    case ArtifactType::ECSPrefab: return "ecs-prefab";
+    case ArtifactType::PhysicsMaterial: return "physics-material";
+    case ArtifactType::CollisionMesh: return "collision-mesh";
+    case ArtifactType::PhysicsShape: return "physics-shape";
+    case ArtifactType::Structured: return "structured";
+    case ArtifactType::UIStyleSheet: return "ui-style-sheet";
+    case ArtifactType::Font: return "font";
+    case ArtifactType::LocalizationTable: return "localization";
+    case ArtifactType::Unknown:
+    case ArtifactType::Count:
+        return "";
+    }
+    return "";
+}
+
+uint32_t ArtifactSchemaVersion(const ArtifactType artifactType)
+{
+    return artifactType == ArtifactType::Structured ? 2u :
+        artifactType == ArtifactType::Mesh ? 3u :
+        artifactType == ArtifactType::Texture ? 4u : 1u;
+}
+
 const ImportedArtifact* ArtifactManifest::FindPrimaryArtifact() const
 {
     return FindSubAsset(primarySubAssetKey);
@@ -303,64 +355,111 @@ const ImportedArtifact* ArtifactManifest::FindSubAsset(const std::string& subAss
     return nullptr;
 }
 
+bool ArtifactManifest::IsRemovedSubAsset(const std::string& subAssetKey) const
+{
+    return std::find(removedSubAssets.begin(), removedSubAssets.end(), subAssetKey) != removedSubAssets.end();
+}
+
+bool IsAssetDependencyReferenceKind(const AssetDependencyKind kind)
+{
+    switch (kind)
+    {
+    case AssetDependencyKind::SourceAssetGuid:
+    case AssetDependencyKind::ImportedArtifact:
+    case AssetDependencyKind::LocalArtifactReference:
+    case AssetDependencyKind::PrefabBase:
+    case AssetDependencyKind::NestedPrefab:
+    case AssetDependencyKind::PrefabOverrideTarget:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool ArtifactManifest::HasCompleteArtifactDependencies() const
+{
+    return std::all_of(subAssets.begin(), subAssets.end(),
+        [](const ImportedArtifact& artifact) { return artifact.dependencies.has_value(); });
+}
+
 bool IsContentStorageArtifactPath(const std::string& artifactPath)
 {
-    if (artifactPath.empty())
+    const std::string_view path(artifactPath);
+    if (path.empty() || path.front() == '/' || path.front() == '\\')
+        return false;
+    if (path.size() >= 2u && path[1u] == ':' &&
+        ((path[0u] >= 'A' && path[0u] <= 'Z') || (path[0u] >= 'a' && path[0u] <= 'z')))
         return false;
 
-    const auto path = std::filesystem::path(artifactPath);
-    if (path.is_absolute() || path.has_root_name() || path.has_root_directory())
-        return false;
-
-    for (const auto& part : path)
+    std::string_view parts[8];
+    size_t partCount = 0u;
+    size_t begin = 0u;
+    while (begin < path.size())
     {
-        if (part == "..")
+        const size_t separator = path.find_first_of("/\\", begin);
+        const size_t end = separator == std::string_view::npos ? path.size() : separator;
+        if (end > begin)
+        {
+            if (partCount >= std::size(parts))
+                return false;
+            parts[partCount++] = path.substr(begin, end - begin);
+        }
+        if (separator == std::string_view::npos)
+            break;
+        begin = separator + 1u;
+    }
+
+    for (size_t index = 0u; index < partCount; ++index)
+    {
+        if (parts[index] == "..")
             return false;
     }
 
-    std::vector<std::string> parts;
-    for (const auto& part : path)
-        parts.push_back(part.generic_string());
-
     size_t firstPayloadPart = 0u;
     const bool hasEditorArtifactRoot =
-        parts.size() >= 4u &&
-        parts[0] == "Library" &&
-        parts[1] == "Artifacts";
+        partCount >= 4u && parts[0] == "Library" && parts[1] == "Artifacts";
     if (hasEditorArtifactRoot)
         firstPayloadPart = 2u;
 
     const bool hasRuntimeArtifactRoot =
-        parts.size() >= 3u &&
-        parts[0] == "Artifacts";
+        partCount >= 3u && parts[0] == "Artifacts";
     if (hasRuntimeArtifactRoot)
         firstPayloadPart = 1u;
 
     if (!hasEditorArtifactRoot && !hasRuntimeArtifactRoot)
         return false;
 
-    if (parts.size() != firstPayloadPart + 2u)
+    if (partCount != firstPayloadPart + 2u)
         return false;
 
     const auto shard = parts[firstPayloadPart];
-    const auto fileName = path.filename().generic_string();
     if (shard.size() != 2u ||
-        !std::all_of(shard.begin(), shard.end(), [](const unsigned char character)
-        {
-            return std::isxdigit(character) != 0;
-        }))
+        std::isxdigit(static_cast<unsigned char>(shard[0])) == 0 ||
+        std::isxdigit(static_cast<unsigned char>(shard[1])) == 0)
     {
         return false;
     }
 
-    return IsArtifactStorageFileName(fileName) &&
-        fileName.rfind(shard, 0u) == 0u;
+    const auto fileName = parts[partCount - 1u];
+    return IsArtifactStorageFileName(std::string(fileName)) &&
+        fileName.starts_with(shard);
 }
 
 std::string TryMakePortableContentArtifactPath(const std::string& artifactPath)
 {
     if (artifactPath.empty())
         return {};
+
+    // Already-normalized generic storage paths (the common case from the
+    // artifact database) skip filesystem normalization entirely.
+    const std::string_view pathView(artifactPath);
+    const bool alreadyNormalized =
+        pathView.find('\\') == std::string_view::npos &&
+        pathView.find("//") == std::string_view::npos &&
+        pathView.find("/./") == std::string_view::npos &&
+        !pathView.starts_with("./") && !pathView.ends_with("/.");
+    if (alreadyNormalized && IsContentStorageArtifactPath(artifactPath))
+        return artifactPath;
 
     const auto normalized = std::filesystem::path(artifactPath).lexically_normal();
     if (IsContentStorageArtifactPath(normalized.generic_string()))

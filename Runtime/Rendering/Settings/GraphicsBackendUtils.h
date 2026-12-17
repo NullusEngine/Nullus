@@ -35,7 +35,7 @@
 #define NLS_HAS_VULKAN 0
 #endif
 
-namespace NLS::Render::Settings
+namespace NLS::Render
 {
 	struct RuntimeBackendReadinessDecision
 	{
@@ -203,31 +203,31 @@ namespace NLS::Render::Settings
 		}
 	}
 
-	inline const char* ToString(const NLS::Render::RHI::NativeBackendType backend)
+	inline const char* ToString(const NLS::Render::NativeBackendType backend)
 	{
 		switch (backend)
 		{
-		case NLS::Render::RHI::NativeBackendType::Vulkan: return "Vulkan";
-		case NLS::Render::RHI::NativeBackendType::DX12: return "DX12";
-		case NLS::Render::RHI::NativeBackendType::DX11: return "DX11";
-		case NLS::Render::RHI::NativeBackendType::Metal: return "Metal";
-		case NLS::Render::RHI::NativeBackendType::OpenGL: return "OpenGL";
-		case NLS::Render::RHI::NativeBackendType::None:
+		case NLS::Render::NativeBackendType::Vulkan: return "Vulkan";
+		case NLS::Render::NativeBackendType::DX12: return "DX12";
+		case NLS::Render::NativeBackendType::DX11: return "DX11";
+		case NLS::Render::NativeBackendType::Metal: return "Metal";
+		case NLS::Render::NativeBackendType::OpenGL: return "OpenGL";
+		case NLS::Render::NativeBackendType::None:
 		default:
 			return "Unknown";
 		}
 	}
 
-	inline EGraphicsBackend ToGraphicsBackend(const NLS::Render::RHI::NativeBackendType backend)
+	inline EGraphicsBackend ToGraphicsBackend(const NLS::Render::NativeBackendType backend)
 	{
 		switch (backend)
 		{
-		case NLS::Render::RHI::NativeBackendType::DX11: return EGraphicsBackend::DX11;
-		case NLS::Render::RHI::NativeBackendType::DX12: return EGraphicsBackend::DX12;
-		case NLS::Render::RHI::NativeBackendType::Vulkan: return EGraphicsBackend::VULKAN;
-		case NLS::Render::RHI::NativeBackendType::OpenGL: return EGraphicsBackend::OPENGL;
-		case NLS::Render::RHI::NativeBackendType::Metal: return EGraphicsBackend::METAL;
-		case NLS::Render::RHI::NativeBackendType::None:
+		case NLS::Render::NativeBackendType::DX11: return EGraphicsBackend::DX11;
+		case NLS::Render::NativeBackendType::DX12: return EGraphicsBackend::DX12;
+		case NLS::Render::NativeBackendType::Vulkan: return EGraphicsBackend::VULKAN;
+		case NLS::Render::NativeBackendType::OpenGL: return EGraphicsBackend::OPENGL;
+		case NLS::Render::NativeBackendType::Metal: return EGraphicsBackend::METAL;
+		case NLS::Render::NativeBackendType::None:
 		default:
 			return EGraphicsBackend::NONE;
 		}
@@ -313,7 +313,7 @@ namespace NLS::Render::Settings
 		return IsBackendSelectableForPhase1(backend);
 	}
 
-	inline bool HasCompiledOfficialImGuiBackend(EGraphicsBackend backend)
+	inline bool HasCompiledOfficialUiBackend(EGraphicsBackend backend)
 	{
 		switch (backend)
 		{
@@ -349,7 +349,7 @@ namespace NLS::Render::Settings
 		}
 	}
 
-	inline bool SupportsImGuiRendererBackend(EGraphicsBackend backend)
+	inline bool SupportsUiRendererBackend(EGraphicsBackend backend)
 	{
 		if (!IsBackendEnabledForCurrentBuild(backend))
 			return false;
@@ -419,11 +419,11 @@ namespace NLS::Render::Settings
 		}
 	}
 
-	inline bool SupportsEditorMainRuntime(const NLS::Render::RHI::RHIDeviceCapabilities& capabilities)
+	inline bool SupportsEditorMainRuntime(const NLS::Render::RHIDeviceCapabilities& capabilities)
 	{
 		// Query the set directly: each SupportsFeature call derives the one flag it
 		// needs, so no copy of the whole capability set is materialised here.
-		using NLS::Render::RHI::RHIDeviceFeature;
+		using NLS::Render::RHIDeviceFeature;
 		return capabilities.SupportsFeature(RHIDeviceFeature::BackendReady) &&
 			capabilities.SupportsFeature(RHIDeviceFeature::CurrentSceneRenderer) &&
 			capabilities.SupportsFeature(RHIDeviceFeature::OffscreenFramebuffers) &&
@@ -432,17 +432,17 @@ namespace NLS::Render::Settings
 			capabilities.SupportsFeature(RHIDeviceFeature::Cubemaps);
 	}
 
-	inline bool SupportsGameMainRuntime(const NLS::Render::RHI::RHIDeviceCapabilities& capabilities)
+	inline bool SupportsGameMainRuntime(const NLS::Render::RHIDeviceCapabilities& capabilities)
 	{
-		using NLS::Render::RHI::RHIDeviceFeature;
+		using NLS::Render::RHIDeviceFeature;
 		return capabilities.SupportsFeature(RHIDeviceFeature::BackendReady) &&
 			capabilities.SupportsFeature(RHIDeviceFeature::CurrentSceneRenderer) &&
 			capabilities.SupportsFeature(RHIDeviceFeature::Swapchain);
 	}
 
-	inline bool SupportsTierARenderFoundation(const NLS::Render::RHI::RHIDeviceCapabilities& capabilities)
+	inline bool SupportsTierARenderFoundation(const NLS::Render::RHIDeviceCapabilities& capabilities)
 	{
-		using NLS::Render::RHI::RHIDeviceFeature;
+		using NLS::Render::RHIDeviceFeature;
 		return capabilities.SupportsFeature(RHIDeviceFeature::BackendReady) &&
 			capabilities.SupportsFeature(RHIDeviceFeature::Graphics) &&
 			capabilities.SupportsFeature(RHIDeviceFeature::Compute) &&
@@ -455,11 +455,11 @@ namespace NLS::Render::Settings
 			capabilities.SupportsFeature(RHIDeviceFeature::PipelineStateCache);
 	}
 
-	inline bool SupportsRenderGraphTransientResources(const NLS::Render::RHI::RHIDeviceCapabilities& capabilities)
+	inline bool SupportsRenderGraphTransientResources(const NLS::Render::RHIDeviceCapabilities& capabilities)
 	{
 		return SupportsTierARenderFoundation(capabilities) &&
 			capabilities.SupportsFeature(
-				NLS::Render::RHI::RHIDeviceFeature::TransientResourceAllocator);
+				NLS::Render::RHIDeviceFeature::TransientResourceAllocator);
 	}
 
 	// Thread-local diagnostics settings - set when Driver is created, read by subsystems without driver access.
@@ -467,54 +467,54 @@ namespace NLS::Render::Settings
 	NLS_RENDER_API void SetThreadDiagnosticsSettings(const EngineDiagnosticsSettings& settings);
 
 
-	inline bool SupportsAsyncComputeFoundation(const NLS::Render::RHI::RHIDeviceCapabilities& capabilities)
+	inline bool SupportsAsyncComputeFoundation(const NLS::Render::RHIDeviceCapabilities& capabilities)
 	{
 		auto synced = capabilities;
 		synced.SynchronizeLegacyFields();
 		return SupportsTierARenderFoundation(synced) &&
-			synced.GetFeature(NLS::Render::RHI::RHIDeviceFeature::AsyncCompute).supported &&
-			synced.GetFeature(NLS::Render::RHI::RHIDeviceFeature::DedicatedComputeQueue).supported;
+			synced.GetFeature(NLS::Render::RHIDeviceFeature::AsyncCompute).supported &&
+			synced.GetFeature(NLS::Render::RHIDeviceFeature::DedicatedComputeQueue).supported;
 	}
 
-	inline bool SupportsParallelCommandFoundation(const NLS::Render::RHI::RHIDeviceCapabilities& capabilities)
+	inline bool SupportsParallelCommandFoundation(const NLS::Render::RHIDeviceCapabilities& capabilities)
 	{
 		auto synced = capabilities;
 		synced.SynchronizeLegacyFields();
 		return SupportsTierARenderFoundation(synced) &&
-			synced.GetFeature(NLS::Render::RHI::RHIDeviceFeature::ParallelCommandRecording).supported &&
-			synced.GetFeature(NLS::Render::RHI::RHIDeviceFeature::ParallelCommandTranslation).supported;
+			synced.GetFeature(NLS::Render::RHIDeviceFeature::ParallelCommandRecording).supported &&
+			synced.GetFeature(NLS::Render::RHIDeviceFeature::ParallelCommandTranslation).supported;
 	}
 
 	inline bool SupportsOrderedParallelCommandSubmissionPath(
-		const NLS::Render::RHI::NativeBackendType backend,
-		const NLS::Render::RHI::RHIDeviceCapabilities& capabilities)
+		const NLS::Render::NativeBackendType backend,
+		const NLS::Render::RHIDeviceCapabilities& capabilities)
 	{
 		switch (backend)
 		{
-		case NLS::Render::RHI::NativeBackendType::DX12:
-		case NLS::Render::RHI::NativeBackendType::Metal:
+		case NLS::Render::NativeBackendType::DX12:
+		case NLS::Render::NativeBackendType::Metal:
 			return SupportsTierARenderFoundation(capabilities);
-		case NLS::Render::RHI::NativeBackendType::Vulkan:
+		case NLS::Render::NativeBackendType::Vulkan:
 			return SupportsTierARenderFoundation(capabilities);
-		case NLS::Render::RHI::NativeBackendType::None:
-		case NLS::Render::RHI::NativeBackendType::DX11:
-		case NLS::Render::RHI::NativeBackendType::OpenGL:
+		case NLS::Render::NativeBackendType::None:
+		case NLS::Render::NativeBackendType::DX11:
+		case NLS::Render::NativeBackendType::OpenGL:
 		default:
 			return false;
 		}
 	}
 
 	inline bool SupportsParallelCommandReadyPath(
-		const NLS::Render::RHI::NativeBackendType backend,
-		const NLS::Render::RHI::RHIDeviceCapabilities& capabilities)
+		const NLS::Render::NativeBackendType backend,
+		const NLS::Render::RHIDeviceCapabilities& capabilities)
 	{
 		return SupportsOrderedParallelCommandSubmissionPath(backend, capabilities) &&
 			SupportsParallelCommandFoundation(capabilities);
 	}
 
 	inline std::optional<std::string> GetFirstMissingCapabilityReason(
-		const NLS::Render::RHI::RHIDeviceCapabilities& capabilities,
-		std::initializer_list<NLS::Render::RHI::RHIDeviceFeature> requiredFeatures)
+		const NLS::Render::RHIDeviceCapabilities& capabilities,
+		std::initializer_list<NLS::Render::RHIDeviceFeature> requiredFeatures)
 	{
 		auto synced = capabilities;
 		synced.SynchronizeLegacyFields();
@@ -528,19 +528,19 @@ namespace NLS::Render::Settings
 	}
 
 	inline bool SupportsThreadedRenderFoundationPath(
-		const NLS::Render::RHI::NativeBackendType backend,
-		const NLS::Render::RHI::RHIDeviceCapabilities& capabilities)
+		const NLS::Render::NativeBackendType backend,
+		const NLS::Render::RHIDeviceCapabilities& capabilities)
 	{
 		switch (backend)
 		{
-		case NLS::Render::RHI::NativeBackendType::DX12:
-		case NLS::Render::RHI::NativeBackendType::Metal:
+		case NLS::Render::NativeBackendType::DX12:
+		case NLS::Render::NativeBackendType::Metal:
 			return SupportsTierARenderFoundation(capabilities);
-		case NLS::Render::RHI::NativeBackendType::Vulkan:
+		case NLS::Render::NativeBackendType::Vulkan:
 			return SupportsTierARenderFoundation(capabilities);
-		case NLS::Render::RHI::NativeBackendType::None:
-		case NLS::Render::RHI::NativeBackendType::DX11:
-		case NLS::Render::RHI::NativeBackendType::OpenGL:
+		case NLS::Render::NativeBackendType::None:
+		case NLS::Render::NativeBackendType::DX11:
+		case NLS::Render::NativeBackendType::OpenGL:
 		default:
 			return false;
 		}
@@ -566,7 +566,7 @@ namespace NLS::Render::Settings
 	inline BackendPhaseGateReport EvaluateBackendPhaseGate(
 		const EGraphicsBackend requestedBackend,
 		const RuntimeConsumer consumer,
-		const NLS::Render::RHI::RHIDeviceCapabilities& capabilities)
+		const NLS::Render::RHIDeviceCapabilities& capabilities)
 	{
 		BackendPhaseGateReport report;
 		report.requestedBackend = requestedBackend;
@@ -601,9 +601,9 @@ namespace NLS::Render::Settings
 
 		auto synced = capabilities;
 		synced.SynchronizeLegacyFields();
-		if (!synced.GetFeature(NLS::Render::RHI::RHIDeviceFeature::BackendReady).supported)
+		if (!synced.GetFeature(NLS::Render::RHIDeviceFeature::BackendReady).supported)
 		{
-			auto reason = synced.GetFeature(NLS::Render::RHI::RHIDeviceFeature::BackendReady).reason;
+			auto reason = synced.GetFeature(NLS::Render::RHIDeviceFeature::BackendReady).reason;
 			if (reason.empty())
 				reason = "Backend device was not created or is not ready.";
 			report.gates.push_back({
@@ -627,11 +627,11 @@ namespace NLS::Render::Settings
 				reason = GetFirstMissingCapabilityReason(
 					synced,
 					{
-						NLS::Render::RHI::RHIDeviceFeature::CurrentSceneRenderer,
-						NLS::Render::RHI::RHIDeviceFeature::OffscreenFramebuffers,
-						NLS::Render::RHI::RHIDeviceFeature::UITextureHandles,
-						NLS::Render::RHI::RHIDeviceFeature::DepthBlit,
-						NLS::Render::RHI::RHIDeviceFeature::Cubemaps
+						NLS::Render::RHIDeviceFeature::CurrentSceneRenderer,
+						NLS::Render::RHIDeviceFeature::OffscreenFramebuffers,
+						NLS::Render::RHIDeviceFeature::UITextureHandles,
+						NLS::Render::RHIDeviceFeature::DepthBlit,
+						NLS::Render::RHIDeviceFeature::Cubemaps
 					});
 			}
 			else
@@ -639,8 +639,8 @@ namespace NLS::Render::Settings
 				reason = GetFirstMissingCapabilityReason(
 					synced,
 					{
-						NLS::Render::RHI::RHIDeviceFeature::CurrentSceneRenderer,
-						NLS::Render::RHI::RHIDeviceFeature::Swapchain
+						NLS::Render::RHIDeviceFeature::CurrentSceneRenderer,
+						NLS::Render::RHIDeviceFeature::Swapchain
 					});
 			}
 			report.gates.push_back({
@@ -659,7 +659,7 @@ namespace NLS::Render::Settings
 
 	inline RuntimeBackendReadinessDecision EvaluateEditorMainRuntimeReadiness(
 		const EGraphicsBackend requestedBackend,
-		const NLS::Render::RHI::RHIDeviceCapabilities& capabilities)
+		const NLS::Render::RHIDeviceCapabilities& capabilities)
 	{
 		if (const auto restriction = GetPhase1BackendSelectionRestrictionMessage(requestedBackend, "Editor runtime");
 			restriction.has_value())
@@ -685,7 +685,7 @@ namespace NLS::Render::Settings
 			return {};
 
 		RuntimeBackendReadinessDecision decision;
-		if (!capabilities.GetFeature(NLS::Render::RHI::RHIDeviceFeature::BackendReady).supported)
+		if (!capabilities.GetFeature(NLS::Render::RHIDeviceFeature::BackendReady).supported)
 		{
 			decision.primaryWarning =
 				"Selected editor backend " +
@@ -702,11 +702,11 @@ namespace NLS::Render::Settings
 		if (const auto reason = GetFirstMissingCapabilityReason(
 				capabilities,
 				{
-					NLS::Render::RHI::RHIDeviceFeature::CurrentSceneRenderer,
-					NLS::Render::RHI::RHIDeviceFeature::OffscreenFramebuffers,
-					NLS::Render::RHI::RHIDeviceFeature::UITextureHandles,
-					NLS::Render::RHI::RHIDeviceFeature::DepthBlit,
-					NLS::Render::RHI::RHIDeviceFeature::Cubemaps
+					NLS::Render::RHIDeviceFeature::CurrentSceneRenderer,
+					NLS::Render::RHIDeviceFeature::OffscreenFramebuffers,
+					NLS::Render::RHIDeviceFeature::UITextureHandles,
+					NLS::Render::RHIDeviceFeature::DepthBlit,
+					NLS::Render::RHIDeviceFeature::Cubemaps
 				});
 			reason.has_value())
 		{
@@ -720,7 +720,7 @@ namespace NLS::Render::Settings
 
 	inline RuntimeBackendReadinessDecision EvaluateGameMainRuntimeReadiness(
 		const EGraphicsBackend requestedBackend,
-		const NLS::Render::RHI::RHIDeviceCapabilities& capabilities)
+		const NLS::Render::RHIDeviceCapabilities& capabilities)
 	{
 		if (const auto restriction = GetPhase1BackendSelectionRestrictionMessage(requestedBackend, "Game runtime");
 			restriction.has_value())
@@ -746,7 +746,7 @@ namespace NLS::Render::Settings
 			return {};
 
 		RuntimeBackendReadinessDecision decision;
-		if (!capabilities.GetFeature(NLS::Render::RHI::RHIDeviceFeature::BackendReady).supported)
+		if (!capabilities.GetFeature(NLS::Render::RHIDeviceFeature::BackendReady).supported)
 		{
 			decision.primaryWarning =
 				"Requested game backend " +
@@ -763,8 +763,8 @@ namespace NLS::Render::Settings
 		if (const auto reason = GetFirstMissingCapabilityReason(
 				capabilities,
 				{
-					NLS::Render::RHI::RHIDeviceFeature::CurrentSceneRenderer,
-					NLS::Render::RHI::RHIDeviceFeature::Swapchain
+					NLS::Render::RHIDeviceFeature::CurrentSceneRenderer,
+					NLS::Render::RHIDeviceFeature::Swapchain
 				});
 			reason.has_value())
 		{
@@ -776,14 +776,14 @@ namespace NLS::Render::Settings
 		return decision;
 	}
 
-	inline bool SupportsEditorPickingReadback(const NLS::Render::RHI::RHIDeviceCapabilities& capabilities)
+	inline bool SupportsEditorPickingReadback(const NLS::Render::RHIDeviceCapabilities& capabilities)
 	{
 		auto synced = capabilities;
 		synced.SynchronizeLegacyFields();
-		return synced.GetFeature(NLS::Render::RHI::RHIDeviceFeature::EditorPickingReadback).supported;
+		return synced.GetFeature(NLS::Render::RHIDeviceFeature::EditorPickingReadback).supported;
 	}
 
-	inline std::optional<std::string> GetEditorPickingReadbackWarning(const NLS::Render::RHI::RHIDeviceCapabilities& capabilities)
+	inline std::optional<std::string> GetEditorPickingReadbackWarning(const NLS::Render::RHIDeviceCapabilities& capabilities)
 	{
 		if (SupportsEditorPickingReadback(capabilities))
 			return std::nullopt;
@@ -793,7 +793,7 @@ namespace NLS::Render::Settings
 			"Scene view hover picking, click selection, and gizmo hit testing will be disabled.");
 		if (const auto reason = GetFirstMissingCapabilityReason(
 				capabilities,
-				{ NLS::Render::RHI::RHIDeviceFeature::EditorPickingReadback });
+				{ NLS::Render::RHIDeviceFeature::EditorPickingReadback });
 			reason.has_value())
 		{
 			warning += " Reason: ";

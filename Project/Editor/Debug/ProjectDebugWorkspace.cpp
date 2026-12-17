@@ -1,4 +1,6 @@
 #include "ProjectDebugWorkspace.h"
+#include "Core/Filesystem/FileSystem.h"
+
 
 #include "VSCodeConfigurationGenerator.h"
 #include "VisualStudioConfigurationGenerator.h"
@@ -15,8 +17,9 @@
 #include <system_error>
 #include <utility>
 #include <vector>
+#include "Core/Filesystem/FileSystemQuery.h"
 
-namespace NLS::Editor::Debug
+namespace NLS::Editor
 {
 namespace
 {
@@ -55,7 +58,7 @@ std::filesystem::path ResolveProjectFile(const std::filesystem::path& projectPat
     const auto normalized = CanonicalOrNormalized(projectPath);
     if (std::filesystem::is_regular_file(normalized, error) && normalized.extension() == ".nullus")
         return normalized;
-    if (!std::filesystem::is_directory(normalized, error))
+    if (!NLS::Core::FilesystemQuery::IsDirectory(normalized).value)
         return {};
     return FindProjectFile(normalized);
 }
@@ -107,7 +110,7 @@ std::filesystem::path FindEngineWorkspaceDescriptor(const std::filesystem::path&
 
 bool HasNativeSource(const std::filesystem::path& root)
 {
-    if (!std::filesystem::is_directory(root))
+    if (!NLS::Core::FilesystemQuery::IsDirectory(root).value)
         return false;
     std::error_code error;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(root, error))
@@ -146,18 +149,27 @@ std::string ReadProjectGuid(const std::filesystem::path& projectPath)
 
 std::string FileIdentity(const std::filesystem::path& path)
 {
+    // Three-way answer, kept from the original because a partial identity is a legitimate result:
+    //   ""             the path is not an identifiable regular file
+    //   "<size>"       the size is known but the timestamp could not be read
+    //   "<size>:<ns>"  both known
+    // Collapsing the two failures into one empty string would make a readable-size-but-unreadable-timestamp
+    // file indistinguishable from a missing one.
+    const NLS::Core::QueryResult<uint64_t> sizeResult =
+        NLS::Core::FilesystemQuery::FileSize(path);
+    if (!sizeResult.Ok())
+        return {};
+
+    // last_write_time deliberately stays a std::filesystem call: its value is rendered through
+    // time_since_epoch() below and its DIGITS are part of the identity other code compares. Converting it
+    // would change those digits, which is a representation change rather than a call-site change.
     std::error_code error;
-    if (!std::filesystem::is_regular_file(path, error))
-        return {};
-    const auto size = std::filesystem::file_size(path, error);
-    if (error)
-        return {};
     const auto timestamp = std::filesystem::last_write_time(path, error);
     if (error)
-        return std::to_string(size);
+        return std::to_string(sizeResult.value);
     const auto timestampCount = std::chrono::duration_cast<std::chrono::nanoseconds>(
         timestamp.time_since_epoch()).count();
-    return std::to_string(size) + ":" + std::to_string(timestampCount);
+    return std::to_string(sizeResult.value) + ":" + std::to_string(timestampCount);
 }
 
 std::string NormalizeProjectIdentity(std::filesystem::path path)
@@ -205,7 +217,7 @@ uint64_t ComputeWorkspaceRevision(
         }
     }
     const auto schema = repositoryRoot / "Library" / "ScriptApi" / "ScriptApi.json";
-    if (std::filesystem::is_regular_file(schema, error))
+    if (NLS::Core::FilesystemQuery::IsRegularFile(schema).value)
         files.push_back(schema);
     std::sort(files.begin(), files.end());
     for (const auto& file : files)
@@ -221,11 +233,11 @@ uint64_t ComputeWorkspaceRevision(
 std::filesystem::path FindBundledVisualStudioExtension(const std::filesystem::path& repositoryRoot)
 {
     const auto source = repositoryRoot / "Tools" / "Debug" / "VisualStudioExtension" / "Nullus.ScriptDebugger.vsix";
-    if (std::filesystem::is_regular_file(source))
+    if (NLS::Core::FilesystemQuery::IsRegularFile(source).value)
         return CanonicalOrNormalized(source);
     const auto release = repositoryRoot / "Tools" / "Debug" / "VisualStudioExtension" /
         "bin" / "Release" / "net48" / "Nullus.ScriptDebugger.vsix";
-    return std::filesystem::is_regular_file(release) ? CanonicalOrNormalized(release) : std::filesystem::path{};
+    return NLS::Core::FilesystemQuery::IsRegularFile(release).value ? CanonicalOrNormalized(release) : std::filesystem::path{};
 }
 
 std::string MakeGuid(std::string_view value)
@@ -351,10 +363,10 @@ bool WriteProjectFile(const ProjectDebugManifest& manifest, const std::filesyste
     // CPS ProjectReference entries, so Visual Studio does not load the shared
     // managed build graph into GameScripts.
     auto managedAssembly = repositoryRoot / "build" / "Managed" / "Debug" / "Nullus.Managed.dll";
-    if (!std::filesystem::is_regular_file(managedAssembly))
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(managedAssembly).value)
         managedAssembly = repositoryRoot / "Managed" / "Nullus.Managed" / "bin" / "Debug" / "net8.0" / "Nullus.Managed.dll";
     auto analysisAssembly = repositoryRoot / "build" / "Managed" / "Debug" / "Nullus.ScriptAnalysis.dll";
-    if (!std::filesystem::is_regular_file(analysisAssembly))
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(analysisAssembly).value)
         analysisAssembly = repositoryRoot / "Managed" / "Nullus.ScriptAnalysis" / "bin" / "Debug" / "net8.0" / "Nullus.ScriptAnalysis.dll";
     // Project editor scripts compile into their own assembly, so the runtime
     // project must not pull them in.
@@ -387,7 +399,7 @@ bool WriteProjectFile(const ProjectDebugManifest& manifest, const std::filesyste
     project += "      <HintPath>" + XmlEscape(managedAssembly.string()) + "</HintPath>\n";
     project += "      <Private>false</Private>\n";
     project += "    </Reference>\n";
-    if (std::filesystem::is_regular_file(analysisAssembly))
+    if (NLS::Core::FilesystemQuery::IsRegularFile(analysisAssembly).value)
     {
         project += "    <Analyzer Include=\"" + XmlEscape(analysisAssembly.string()) + "\" />\n";
     }
@@ -407,10 +419,10 @@ bool WriteEditorProjectFile(
     // [CustomEditor(typeof(MyBehaviour))], plus the managed editor assembly that
     // provides ComponentEditor/EditorWindow/SerializedObject.
     auto managedAssembly = repositoryRoot / "build" / "Managed" / "Debug" / "Nullus.Managed.dll";
-    if (!std::filesystem::is_regular_file(managedAssembly))
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(managedAssembly).value)
         managedAssembly = repositoryRoot / "Managed" / "Nullus.Managed" / "bin" / "Debug" / "net8.0" / "Nullus.Managed.dll";
     auto editorAssembly = repositoryRoot / "build" / "Managed" / "Debug" / "Nullus.Editor.dll";
-    if (!std::filesystem::is_regular_file(editorAssembly))
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(editorAssembly).value)
         editorAssembly = repositoryRoot / "Managed" / "Nullus.Editor" / "bin" / "Debug" / "net8.0" / "Nullus.Editor.dll";
 
     std::string project;
@@ -436,7 +448,7 @@ bool WriteEditorProjectFile(
     project += "      <HintPath>" + XmlEscape(managedAssembly.string()) + "</HintPath>\n";
     project += "      <Private>false</Private>\n";
     project += "    </Reference>\n";
-    if (std::filesystem::is_regular_file(editorAssembly))
+    if (NLS::Core::FilesystemQuery::IsRegularFile(editorAssembly).value)
     {
         project += "    <Reference Include=\"Nullus.Editor\">\n";
         project += "      <HintPath>" + XmlEscape(editorAssembly.string()) + "</HintPath>\n";
@@ -487,7 +499,7 @@ bool WriteSolution(const ProjectDebugManifest& manifest, const std::filesystem::
     {
         const auto projectPath = manifest.engineBuildRoot / engineProject.path;
         const auto projectGuid = ReadProjectGuid(projectPath);
-        if (projectGuid.empty() || !std::filesystem::is_regular_file(projectPath))
+        if (projectGuid.empty() || !NLS::Core::FilesystemQuery::IsRegularFile(projectPath).value)
             continue;
         projects.push_back({
             engineProject.name,
@@ -656,8 +668,8 @@ bool ValidateEngineWorkspace(
             *errorMessage = "The configured native build was not generated by a Visual Studio generator.";
         return false;
     }
-    if (!std::filesystem::is_directory(descriptor.sourceRoot) ||
-        !std::filesystem::is_directory(descriptor.buildRoot))
+    if (!NLS::Core::FilesystemQuery::IsDirectory(descriptor.sourceRoot).value ||
+        !NLS::Core::FilesystemQuery::IsDirectory(descriptor.buildRoot).value)
     {
         if (errorMessage)
             *errorMessage = "The EngineWorkspace descriptor points to missing source or build roots.";
@@ -673,7 +685,7 @@ bool ValidateEngineWorkspace(
     {
         const auto projectFile = descriptor.buildRoot / project.path;
         const auto sourceRoot = descriptor.sourceRoot / project.sourceRoot;
-        if (!std::filesystem::is_regular_file(projectFile) || !HasNativeSource(sourceRoot))
+        if (!NLS::Core::FilesystemQuery::IsRegularFile(projectFile).value || !HasNativeSource(sourceRoot))
         {
             if (errorMessage)
                 *errorMessage = "The EngineWorkspace project is missing its vcxproj or source files: " + project.name;
@@ -692,7 +704,7 @@ std::filesystem::path ResolveProjectRoot(const std::filesystem::path& projectPat
     auto path = CanonicalOrNormalized(projectPath);
     if (std::filesystem::is_regular_file(path, error) && path.extension() == ".nullus")
         return path.parent_path();
-    if (!std::filesystem::is_directory(path, error))
+    if (!NLS::Core::FilesystemQuery::IsDirectory(path).value)
         return {};
     if (const auto projectFile = FindProjectFile(path); !projectFile.empty())
         return path;
@@ -703,7 +715,7 @@ std::string ComputeProjectId(const std::filesystem::path& projectPath)
 {
     const auto projectFile = ResolveProjectFile(projectPath);
     const auto root = ResolveProjectRoot(projectPath);
-    return NLS::Core::Assets::BuildArtifactStorageFileName(
+    return NLS::Core::BuildArtifactStorageFileName(
         NormalizeProjectIdentity(projectFile.empty() ? root : projectFile));
 }
 
@@ -782,11 +794,14 @@ ProjectDebugWorkspaceResult GenerateProjectDebugWorkspace(
         !result.manifest.editorExecutable.empty();
 
     std::error_code error;
-    std::filesystem::create_directories(result.manifest.visualStudioSolution.parent_path(), error);
-    std::filesystem::create_directories(result.manifest.visualStudioCodeWorkspace.parent_path(), error);
-    if (error)
+    // Its result was already discarded in the original: the create below overwrote the same error_code.
+    (void)NLS::Core::GetFileSystem().CreatePath(
+        result.manifest.visualStudioSolution.parent_path().string(), nullptr);
+    std::string directoryDiagnostics;
+    if (!result.manifest.visualStudioCodeWorkspace.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(result.manifest.visualStudioCodeWorkspace.parent_path().string(), &directoryDiagnostics))
+
     {
-        result.errorMessage = "Unable to create project IDE workspace: " + error.message();
+        result.errorMessage = "Unable to create project IDE workspace: " + directoryDiagnostics;
         return result;
     }
 

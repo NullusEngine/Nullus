@@ -51,7 +51,7 @@ uint64_t ResidentDiagnosticHash(const std::string& value)
 }
 
 bool PreviewSnapshotTopologyComplete(
-    const std::shared_ptr<const NLS::Editor::Assets::PreviewRenderableSnapshot>& snapshot)
+    const std::shared_ptr<const NLS::Editor::PreviewRenderableSnapshot>& snapshot)
 {
     return snapshot != nullptr && !snapshot->drawItems.empty() &&
         snapshot->expectedDrawItemCount != 0u &&
@@ -59,7 +59,7 @@ bool PreviewSnapshotTopologyComplete(
 }
 
 bool PreviewResourcesComplete(
-    const std::shared_ptr<const NLS::Editor::Assets::ResidentPrefabPreviewResources>& resources)
+    const std::shared_ptr<const NLS::Editor::ResidentPrefabPreviewResources>& resources)
 {
     return resources != nullptr && resources->IsCompleteForSource();
 }
@@ -77,49 +77,49 @@ std::string FindRegisteredResourcePath(const Manager& manager, const T* resource
     return {};
 }
 
-NLS::Render::Resources::Mesh* FindResidentMesh(
-    NLS::Core::ResourceManagement::MeshManager& manager,
+NLS::Render::Mesh* FindResidentMesh(
+    NLS::Core::MeshManager& manager,
     const std::string& path)
 {
     if (path.empty())
         return nullptr;
-    NLS::Render::Resources::Mesh* resource = nullptr;
+    NLS::Render::Mesh* resource = nullptr;
     if (!manager.TryGetResource(path, resource))
         return nullptr;
     if (resource != nullptr)
         return resource;
-    const auto resolvedPath = NLS::Core::ResourceManagement::MeshManager::ResolveArtifactResourcePath(path);
+    const auto resolvedPath = NLS::Core::MeshManager::ResolveArtifactResourcePath(path);
     return resolvedPath.empty()
         ? nullptr
         : manager.FindRegisteredMeshByResolvedArtifactPath(resolvedPath);
 }
 
-NLS::Render::Resources::Material* FindResidentMaterial(
-    NLS::Core::ResourceManagement::MaterialManager& manager,
+NLS::Render::Material* FindResidentMaterial(
+    NLS::Core::MaterialManager& manager,
     const std::string& path)
 {
     if (path.empty())
         return nullptr;
-    NLS::Render::Resources::Material* resource = nullptr;
+    NLS::Render::Material* resource = nullptr;
     if (!manager.TryGetResource(path, resource))
         return nullptr;
     if (resource != nullptr)
         return resource;
     if ((resource = manager.FindRegisteredMaterialByResolvedArtifactPath(path)) != nullptr)
         return resource;
-    const auto resolvedPath = NLS::Core::ResourceManagement::MaterialManager::ResolveResourcePath(path);
+    const auto resolvedPath = NLS::Core::MaterialManager::ResolveResourcePath(path);
     return resolvedPath.empty()
         ? nullptr
         : manager.FindRegisteredMaterialByResolvedArtifactPath(resolvedPath);
 }
 
-NLS::Render::Resources::Texture2D* FindResidentTexture(
-    NLS::Core::ResourceManagement::TextureManager& manager,
+NLS::Render::Texture2D* FindResidentTexture(
+    NLS::Core::TextureManager& manager,
     const std::string& path)
 {
     if (path.empty())
         return nullptr;
-    NLS::Render::Resources::Texture2D* resource = nullptr;
+    NLS::Render::Texture2D* resource = nullptr;
     if (!manager.TryGetResource(path, resource))
         return nullptr;
     if (resource != nullptr && resource->GetTextureHandle() != nullptr)
@@ -133,33 +133,33 @@ NLS::Render::Resources::Texture2D* FindResidentTexture(
     return *artifact;
 }
 
-NLS::Render::Resources::Texture2D* FindBoundMaterialTexture(
-    const NLS::Render::Resources::Material& material,
+NLS::Render::Texture2D* FindBoundMaterialTexture(
+    const NLS::Render::Material& material,
     const std::string& uniformName)
 {
     const auto* parameter = material.GetParameterBlock().TryGet(uniformName);
     if (parameter == nullptr ||
-        parameter->type() != typeid(NLS::Render::Resources::Texture2D*))
+        parameter->type() != typeid(NLS::Render::Texture2D*))
     {
         return nullptr;
     }
 
-    auto* texture = std::any_cast<NLS::Render::Resources::Texture2D*>(*parameter);
+    auto* texture = std::any_cast<NLS::Render::Texture2D*>(*parameter);
     return texture != nullptr && texture->GetTextureHandle() != nullptr
         ? texture
         : nullptr;
 }
 
-NLS::Editor::Assets::ResidentPrefabPreviewResources::TextureHandle AcquireResidentTextureHandle(
-    NLS::Core::ResourceManagement::TextureManager& textureManager,
-    NLS::Core::ResourceManagement::ResourceLifetimeRegistry& resourceLifetimeRegistry,
+NLS::Editor::ResidentPrefabPreviewResources::TextureHandle AcquireResidentTextureHandle(
+    NLS::Core::TextureManager& textureManager,
+    NLS::Core::ResourceLifetimeRegistry& resourceLifetimeRegistry,
     const std::string& ownerToken,
-    NLS::Render::Resources::Texture2D* texture,
+    NLS::Render::Texture2D* texture,
     const std::string& registeredPath,
     const std::string& requestedPath)
 {
-    using ResourceType = NLS::Core::ResourceManagement::ResourceLifetimeResourceType;
-    using OwnerKind = NLS::Core::ResourceManagement::ResourceLifetimeOwnerKind;
+    using ResourceType = NLS::Core::ResourceLifetimeResourceType;
+    using OwnerKind = NLS::Core::ResourceLifetimeOwnerKind;
 
     if (texture == nullptr || texture->GetTextureHandle() == nullptr)
         return {};
@@ -185,20 +185,20 @@ NLS::Editor::Assets::ResidentPrefabPreviewResources::TextureHandle AcquireReside
     if (resourceId.normalizedPath.empty())
         return {};
 
-    return NLS::Editor::Assets::ResidentPrefabPreviewResources::TextureHandle(
+    return NLS::Editor::ResidentPrefabPreviewResources::TextureHandle(
         resourceLifetimeRegistry,
         resourceId,
         ownerToken,
-        [texture](const NLS::Core::ResourceManagement::ResourceId&) ->
-            NLS::Render::Resources::Texture2D*
+        [texture](const NLS::Core::ResourceId&) ->
+            NLS::Render::Texture2D*
         {
             return texture;
         });
 }
 
 bool SamePreviewSnapshot(
-    const NLS::Editor::Assets::PreviewRenderableSnapshot& left,
-    const NLS::Editor::Assets::PreviewRenderableSnapshot& right)
+    const NLS::Editor::PreviewRenderableSnapshot& left,
+    const NLS::Editor::PreviewRenderableSnapshot& right)
 {
     if (left.expectedDrawItemCount != right.expectedDrawItemCount ||
         left.drawItems.size() != right.drawItems.size())
@@ -222,7 +222,7 @@ bool SamePreviewSnapshot(
 }
 
 size_t EstimatePreviewSnapshotBytes(
-    const NLS::Editor::Assets::PreviewRenderableSnapshot& snapshot)
+    const NLS::Editor::PreviewRenderableSnapshot& snapshot)
 {
     size_t bytes = sizeof(snapshot);
     for (const auto& drawItem : snapshot.drawItems)
@@ -257,8 +257,8 @@ std::string NormalizePreparedPreviewPayloadPath(std::string path)
 }
 
 bool SameResidentResources(
-    const std::shared_ptr<const NLS::Editor::Assets::ResidentPrefabPreviewResources>& left,
-    const std::shared_ptr<const NLS::Editor::Assets::ResidentPrefabPreviewResources>& right)
+    const std::shared_ptr<const NLS::Editor::ResidentPrefabPreviewResources>& left,
+    const std::shared_ptr<const NLS::Editor::ResidentPrefabPreviewResources>& right)
 {
     if (left == right)
         return true;
@@ -320,18 +320,18 @@ bool SameResidentResources(
     return true;
 }
 
-std::shared_ptr<const NLS::Editor::Assets::ResidentPrefabPreviewResources> BuildResidentResources(
-    const NLS::Core::Assets::AssetId& assetId,
-    const NLS::Editor::Assets::PreviewRenderableSnapshot& snapshot,
-    NLS::Core::ResourceManagement::MeshManager& meshManager,
-    NLS::Core::ResourceManagement::MaterialManager& materialManager,
-    NLS::Core::ResourceManagement::TextureManager* textureManager,
-    NLS::Core::ResourceManagement::ResourceLifetimeRegistry& resourceLifetimeRegistry)
+std::shared_ptr<const NLS::Editor::ResidentPrefabPreviewResources> BuildResidentResources(
+    const NLS::Core::AssetId& assetId,
+    const NLS::Editor::PreviewRenderableSnapshot& snapshot,
+    NLS::Core::MeshManager& meshManager,
+    NLS::Core::MaterialManager& materialManager,
+    NLS::Core::TextureManager* textureManager,
+    NLS::Core::ResourceLifetimeRegistry& resourceLifetimeRegistry)
 {
     if (!assetId.IsValid() || snapshot.drawItems.empty())
         return {};
 
-    auto resources = std::make_shared<NLS::Editor::Assets::ResidentPrefabPreviewResources>();
+    auto resources = std::make_shared<NLS::Editor::ResidentPrefabPreviewResources>();
     resources->meshManagerInstanceId = meshManager.GetInstanceId();
     resources->materialManagerInstanceId = materialManager.GetInstanceId();
     resources->textureManagerInstanceId = textureManager != nullptr
@@ -345,7 +345,7 @@ std::shared_ptr<const NLS::Editor::Assets::ResidentPrefabPreviewResources> Build
 
     for (const auto& drawItem : snapshot.drawItems)
     {
-        NLS::Editor::Assets::ResidentPrefabPreviewResources::DrawItem residentDrawItem;
+        NLS::Editor::ResidentPrefabPreviewResources::DrawItem residentDrawItem;
         const auto* mesh = FindResidentMesh(meshManager, drawItem.meshPath);
         if (mesh == nullptr)
             return {};
@@ -360,7 +360,7 @@ std::shared_ptr<const NLS::Editor::Assets::ResidentPrefabPreviewResources> Build
                 resourceLifetimeRegistry,
                 ownerToken,
                 meshPath,
-                NLS::Core::ResourceManagement::ResourceLifetimeOwnerKind::Preview);
+                NLS::Core::ResourceLifetimeOwnerKind::Preview);
             if (!handle)
                 return {};
             resources->meshes.push_back(std::move(handle));
@@ -399,7 +399,7 @@ std::shared_ptr<const NLS::Editor::Assets::ResidentPrefabPreviewResources> Build
                     resourceLifetimeRegistry,
                     ownerToken,
                     registeredMaterialPath,
-                    NLS::Core::ResourceManagement::ResourceLifetimeOwnerKind::Preview);
+                    NLS::Core::ResourceLifetimeOwnerKind::Preview);
                 if (!handle)
                     return {};
                 resources->materials.push_back(std::move(handle));
@@ -434,7 +434,7 @@ std::shared_ptr<const NLS::Editor::Assets::ResidentPrefabPreviewResources> Build
                             resourceLifetimeRegistry,
                             ownerToken,
                             registeredTexturePath,
-                            NLS::Core::ResourceManagement::ResourceLifetimeOwnerKind::Preview);
+                            NLS::Core::ResourceLifetimeOwnerKind::Preview);
                         if (!textureHandle)
                             return {};
                         resources->textures.push_back(std::move(textureHandle));
@@ -456,24 +456,24 @@ std::shared_ptr<const NLS::Editor::Assets::ResidentPrefabPreviewResources> Build
     return resources;
 }
 
-std::shared_ptr<const NLS::Editor::Assets::ResidentPrefabPreviewResources>
+std::shared_ptr<const NLS::Editor::ResidentPrefabPreviewResources>
 BuildResidentResourcesFromLiveObjects(
-    const NLS::Core::Assets::AssetId& assetId,
-    const NLS::Editor::Assets::PreviewRenderableSnapshot& snapshot,
+    const NLS::Core::AssetId& assetId,
+    const NLS::Editor::PreviewRenderableSnapshot& snapshot,
     const std::unordered_map<
-        NLS::Engine::Serialize::ObjectId,
+        NLS::Engine::ObjectId,
         const NLS::Engine::GameObject*>& liveObjectsBySourceId,
-    NLS::Core::ResourceManagement::MeshManager& meshManager,
-    NLS::Core::ResourceManagement::MaterialManager& materialManager,
-    NLS::Core::ResourceManagement::TextureManager* textureManager,
-    NLS::Core::ResourceManagement::ResourceLifetimeRegistry& resourceLifetimeRegistry,
-    std::shared_ptr<const NLS::Editor::Assets::PreviewRenderableSnapshot>* resolvedSnapshot)
+    NLS::Core::MeshManager& meshManager,
+    NLS::Core::MaterialManager& materialManager,
+    NLS::Core::TextureManager* textureManager,
+    NLS::Core::ResourceLifetimeRegistry& resourceLifetimeRegistry,
+    std::shared_ptr<const NLS::Editor::PreviewRenderableSnapshot>* resolvedSnapshot)
 {
     if (!assetId.IsValid() || snapshot.drawItems.empty())
         return {};
 
     auto resources = std::make_shared<
-        NLS::Editor::Assets::ResidentPrefabPreviewResources>();
+        NLS::Editor::ResidentPrefabPreviewResources>();
     resources->meshManagerInstanceId = meshManager.GetInstanceId();
     resources->materialManagerInstanceId = materialManager.GetInstanceId();
     resources->textureManagerInstanceId = textureManager != nullptr
@@ -486,24 +486,8 @@ BuildResidentResourcesFromLiveObjects(
         std::to_string(ResidentDiagnosticHash(std::to_string(snapshot.drawItems.size())));
 
     auto filteredSnapshot = std::make_shared<
-        NLS::Editor::Assets::PreviewRenderableSnapshot>();
+        NLS::Editor::PreviewRenderableSnapshot>();
     filteredSnapshot->drawItems.reserve(snapshot.drawItems.size());
-    size_t missingLiveObjectCount = 0u;
-    size_t missingMeshComponentCount = 0u;
-    size_t unresolvedMeshCount = 0u;
-    size_t unresolvedMaterialCount = 0u;
-    size_t unresolvedTextureCount = 0u;
-    size_t declaredTextureCount = 0u;
-    size_t boundReadyTextureCount = 0u;
-    size_t managerReadyTextureCount = 0u;
-    size_t boundReadyNotIndexedTextureCount = 0u;
-    size_t managerReadyUnboundTextureCount = 0u;
-    size_t boundManagerPointerMismatchCount = 0u;
-    size_t readyMeshCount = 0u;
-    std::string firstUnresolvedModelPath;
-    std::string firstUnresolvedSnapshotMeshPath;
-    std::string firstUnresolvedTexturePath;
-    std::string firstUnresolvedMaterialPath;
 
     for (const auto& drawItem : snapshot.drawItems)
     {
@@ -511,22 +495,20 @@ BuildResidentResourcesFromLiveObjects(
         if (liveObject == liveObjectsBySourceId.end() ||
             liveObject->second == nullptr || !liveObject->second->IsAlive())
         {
-            ++missingLiveObjectCount;
             continue;
         }
 
         auto* meshFilter = liveObject->second->GetComponent<
-            NLS::Engine::Components::MeshFilter>();
+            NLS::Engine::MeshFilter>();
         auto* meshRenderer = liveObject->second->GetComponent<
-            NLS::Engine::Components::MeshRenderer>();
+            NLS::Engine::MeshRenderer>();
         if (meshFilter == nullptr || meshRenderer == nullptr)
         {
-            ++missingMeshComponentCount;
             continue;
         }
 
         // Prefer the live component's bound pointer. During scene restore the
-        // PPtr can lag behind the manager table, so fall back to the immutable
+        // ObjectRef can lag behind the manager table, so fall back to the immutable
         // snapshot path. FindResidentMesh only inspects already-registered
         // resources and never starts an artifact request.
         const auto transientMesh = meshFilter->GetResolvedTransientMesh();
@@ -536,15 +518,7 @@ BuildResidentResourcesFromLiveObjects(
         if (mesh == nullptr)
             mesh = FindResidentMesh(meshManager, drawItem.meshPath);
         if (mesh == nullptr)
-        {
-            ++unresolvedMeshCount;
-            if (firstUnresolvedModelPath.empty())
-            {
-                firstUnresolvedModelPath = meshFilter->GetModelPath();
-                firstUnresolvedSnapshotMeshPath = drawItem.meshPath;
-            }
             continue;
-        }
         auto meshPath = FindRegisteredResourcePath(meshManager, mesh);
         if (meshPath.empty() && transientMesh != nullptr && mesh == transientMesh.get())
         {
@@ -556,24 +530,22 @@ BuildResidentResourcesFromLiveObjects(
         }
         if (meshPath.empty())
         {
-            ++unresolvedMeshCount;
             continue;
         }
-        ++readyMeshCount;
 
-        NLS::Editor::Assets::ResidentPrefabPreviewResources::DrawItem residentDrawItem;
+        NLS::Editor::ResidentPrefabPreviewResources::DrawItem residentDrawItem;
         struct MaterialResolution
         {
             struct TextureResolution
             {
                 std::string requestedPath;
                 std::string registeredPath;
-                NLS::Render::Resources::Texture2D* texture = nullptr;
+                NLS::Render::Texture2D* texture = nullptr;
             };
 
             std::string requestedPath;
             std::string registeredPath;
-            NLS::Render::Resources::Material* material = nullptr;
+            NLS::Render::Material* material = nullptr;
             std::vector<TextureResolution> textures;
         };
         std::vector<MaterialResolution> materialResolutions;
@@ -600,7 +572,6 @@ BuildResidentResourcesFromLiveObjects(
                 material);
             if (material == nullptr || registeredMaterialPath.empty())
             {
-                ++unresolvedMaterialCount;
                 resources->hasUnresolvedMaterialBindings = true;
                 // Keep the geometry in the provisional package. The renderer
                 // fills this slot with its default material and can upgrade it
@@ -617,28 +588,13 @@ BuildResidentResourcesFromLiveObjects(
             {
                 if (texturePath.empty())
                     continue;
-                ++declaredTextureCount;
                 if (textureManager == nullptr)
                 {
-                    ++unresolvedTextureCount;
                     resources->hasUnresolvedTextureBindings = true;
                     continue;
                 }
                 auto* boundTexture = FindBoundMaterialTexture(*material, uniformName);
-                if (boundTexture != nullptr)
-                    ++boundReadyTextureCount;
                 auto* managerTexture = FindResidentTexture(*textureManager, texturePath);
-                if (managerTexture != nullptr)
-                    ++managerReadyTextureCount;
-                if (boundTexture != nullptr && managerTexture == nullptr)
-                    ++boundReadyNotIndexedTextureCount;
-                if (boundTexture == nullptr && managerTexture != nullptr)
-                    ++managerReadyUnboundTextureCount;
-                if (boundTexture != nullptr && managerTexture != nullptr &&
-                    boundTexture != managerTexture)
-                {
-                    ++boundManagerPointerMismatchCount;
-                }
                 auto* texture = boundTexture != nullptr ? boundTexture : managerTexture;
                 const auto registeredTexturePath = FindRegisteredResourcePath(
                     *textureManager,
@@ -646,13 +602,7 @@ BuildResidentResourcesFromLiveObjects(
                 if (texture == nullptr ||
                     (registeredTexturePath.empty() && texture->path.empty() && texturePath.empty()))
                 {
-                    ++unresolvedTextureCount;
                     resources->hasUnresolvedTextureBindings = true;
-                    if (firstUnresolvedTexturePath.empty())
-                    {
-                        firstUnresolvedTexturePath = texturePath;
-                        firstUnresolvedMaterialPath = material->path;
-                    }
                     continue;
                 }
                 resolution.textures.push_back({ texturePath, registeredTexturePath, texture });
@@ -678,7 +628,7 @@ BuildResidentResourcesFromLiveObjects(
                     resourceLifetimeRegistry,
                     ownerToken,
                     meshPath,
-                    NLS::Core::ResourceManagement::ResourceLifetimeOwnerKind::Preview);
+                    NLS::Core::ResourceLifetimeOwnerKind::Preview);
                 if (!handle)
                     continue;
                 resources->meshes.push_back(std::move(handle));
@@ -757,7 +707,7 @@ BuildResidentResourcesFromLiveObjects(
                     resourceLifetimeRegistry,
                     ownerToken,
                     resolution.registeredPath,
-                    NLS::Core::ResourceManagement::ResourceLifetimeOwnerKind::Preview);
+                    NLS::Core::ResourceLifetimeOwnerKind::Preview);
                 if (!handle)
                 {
                     drawItemReady = false;
@@ -791,74 +741,16 @@ BuildResidentResourcesFromLiveObjects(
     // thumbnail.
     if (resources->drawItems.empty())
     {
-        std::string registeredMeshSamples;
-        for (const auto& [path, resource] : meshManager.GetResources())
-        {
-            if (resource == nullptr)
-                continue;
-            if (!registeredMeshSamples.empty())
-                registeredMeshSamples += ',';
-            registeredMeshSamples += path;
-            if (registeredMeshSamples.size() > 640u)
-                break;
-        }
-        NLS_LOG_INFO(
-            "resident-prefab-live-probe|asset=" + assetId.ToString() +
-            "|sourceDrawItems=" + std::to_string(snapshot.drawItems.size()) +
-            "|liveObjects=" + std::to_string(liveObjectsBySourceId.size()) +
-            "|missingLiveObjects=" + std::to_string(missingLiveObjectCount) +
-            "|missingMeshComponents=" + std::to_string(missingMeshComponentCount) +
-            "|unresolvedMeshes=" + std::to_string(unresolvedMeshCount) +
-            "|unresolvedMaterials=" + std::to_string(unresolvedMaterialCount) +
-             "|unresolvedTextures=" + std::to_string(unresolvedTextureCount) +
-             "|declaredTextures=" + std::to_string(declaredTextureCount) +
-             "|boundReadyTextures=" + std::to_string(boundReadyTextureCount) +
-             "|managerReadyTextures=" + std::to_string(managerReadyTextureCount) +
-             "|boundReadyNotIndexed=" + std::to_string(boundReadyNotIndexedTextureCount) +
-             "|managerReadyUnbound=" + std::to_string(managerReadyUnboundTextureCount) +
-             "|boundManagerPointerMismatch=" + std::to_string(boundManagerPointerMismatchCount) +
-             "|readyMeshes=" + std::to_string(readyMeshCount) +
-            "|registeredMeshes=" + std::to_string(meshManager.GetResources().size()) +
-            "|texturesPartial=" + std::to_string(
-                resources->hasUnresolvedTextureBindings ? 1u : 0u) +
-            "|firstModelPath=" + firstUnresolvedModelPath +
-             "|firstSnapshotMeshPath=" + firstUnresolvedSnapshotMeshPath +
-             "|firstUnresolvedMaterialPath=" + firstUnresolvedMaterialPath +
-             "|firstUnresolvedTexturePath=" + firstUnresolvedTexturePath +
-             "|registeredMeshSamples=" + registeredMeshSamples +
-            "|readyDrawItems=0");
         return {};
     }
     filteredSnapshot->expectedDrawItemCount = filteredSnapshot->drawItems.size();
-    NLS_LOG_INFO(
-        "resident-prefab-live-probe|asset=" + assetId.ToString() +
-        "|sourceDrawItems=" + std::to_string(snapshot.drawItems.size()) +
-        "|liveObjects=" + std::to_string(liveObjectsBySourceId.size()) +
-        "|missingLiveObjects=" + std::to_string(missingLiveObjectCount) +
-        "|missingMeshComponents=" + std::to_string(missingMeshComponentCount) +
-        "|unresolvedMeshes=" + std::to_string(unresolvedMeshCount) +
-        "|unresolvedMaterials=" + std::to_string(unresolvedMaterialCount) +
-         "|unresolvedTextures=" + std::to_string(unresolvedTextureCount) +
-         "|declaredTextures=" + std::to_string(declaredTextureCount) +
-         "|boundReadyTextures=" + std::to_string(boundReadyTextureCount) +
-         "|managerReadyTextures=" + std::to_string(managerReadyTextureCount) +
-         "|boundReadyNotIndexed=" + std::to_string(boundReadyNotIndexedTextureCount) +
-         "|managerReadyUnbound=" + std::to_string(managerReadyUnboundTextureCount) +
-         "|boundManagerPointerMismatch=" + std::to_string(boundManagerPointerMismatchCount) +
-         "|readyMeshes=" + std::to_string(readyMeshCount) +
-        "|registeredMeshes=" + std::to_string(meshManager.GetResources().size()) +
-         "|texturesPartial=" + std::to_string(
-             resources->hasUnresolvedTextureBindings ? 1u : 0u) +
-         "|firstUnresolvedMaterialPath=" + firstUnresolvedMaterialPath +
-         "|firstUnresolvedTexturePath=" + firstUnresolvedTexturePath +
-         "|readyDrawItems=" + std::to_string(resources->drawItems.size()));
     if (resolvedSnapshot != nullptr)
         *resolvedSnapshot = std::move(filteredSnapshot);
     return resources;
 }
 }
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 ResidentPrefabPreviewRegistry::Lease::Lease(
     std::shared_ptr<const PreviewRenderableSnapshot> snapshot,
@@ -909,9 +801,9 @@ void ResidentPrefabPreviewRegistry::Lease::Reset()
 }
 
 bool ResidentPrefabPreviewResources::IsValidFor(
-    const NLS::Core::ResourceManagement::MeshManager& meshManager,
-    const NLS::Core::ResourceManagement::MaterialManager& materialManager,
-    const NLS::Core::ResourceManagement::TextureManager* textureManager) const
+    const NLS::Core::MeshManager& meshManager,
+    const NLS::Core::MaterialManager& materialManager,
+    const NLS::Core::TextureManager* textureManager) const
 {
     if (meshManager.GetInstanceId() != meshManagerInstanceId ||
         materialManager.GetInstanceId() != materialManagerInstanceId ||
@@ -1000,7 +892,7 @@ std::string ResidentPrefabPreviewRegistry::MakeKey(
 
 std::string ResidentPrefabPreviewRegistry::MakeImportedThumbnailContinuationKey(
     const std::filesystem::path& projectRoot,
-    const NLS::Core::Assets::AssetId& assetId)
+    const NLS::Core::AssetId& assetId)
 {
     return projectRoot.lexically_normal().generic_string() + "\x1f" + assetId.ToString();
 }
@@ -1176,7 +1068,7 @@ void ResidentPrefabPreviewRegistry::RegisterSnapshot(
 
 bool ResidentPrefabPreviewRegistry::RegisterImportedPrefabSnapshot(
     const std::filesystem::path& projectRoot,
-    const NLS::Core::Assets::AssetId& assetId,
+    const NLS::Core::AssetId& assetId,
     const std::string& sourceAssetPath,
     const std::string& prefabSubAssetKey,
     const std::string& artifactPath,
@@ -1273,18 +1165,12 @@ bool ResidentPrefabPreviewRegistry::RegisterImportedPrefabSnapshot(
         canonicalSubAssetKey,
         artifactPath);
 
-    NLS_LOG_INFO(
-        "resident-prefab-import-snapshot-register|asset=" + assetId.ToString() +
-        "|source=" + sourceAssetPath +
-        "|subAsset=" + canonicalSubAssetKey +
-        "|drawItems=" + std::to_string(snapshot->drawItems.size()) +
-        "|expectedDrawItems=" + std::to_string(snapshot->expectedDrawItemCount));
     return true;
 }
 
 bool ResidentPrefabPreviewRegistry::RegisterImportedPrefabThumbnailContinuation(
     const std::filesystem::path& projectRoot,
-    const NLS::Core::Assets::AssetId& assetId,
+    const NLS::Core::AssetId& assetId,
     const std::string& sourceAssetPath,
     const std::string& prefabSubAssetKey,
     const std::string& artifactPath)
@@ -1320,11 +1206,6 @@ bool ResidentPrefabPreviewRegistry::RegisterImportedPrefabThumbnailContinuation(
             continuation);
     }
     m_thumbnailWakeRevision.fetch_add(1u, std::memory_order_release);
-    NLS_LOG_INFO(
-        "resident-prefab-import-thumbnail-continuation-register|asset=" + assetId.ToString() +
-        "|source=" + sourceAssetPath +
-        "|subAsset=" + canonicalSubAssetKey +
-        "|artifact=" + continuation.artifactPath);
     return true;
 }
 
@@ -1355,7 +1236,7 @@ ResidentPrefabPreviewRegistry::GetImportedPrefabThumbnailContinuations(
 
 bool ResidentPrefabPreviewRegistry::HasImportedPrefabThumbnailContinuation(
     const std::filesystem::path& projectRoot,
-    const NLS::Core::Assets::AssetId& assetId,
+    const NLS::Core::AssetId& assetId,
     const std::string& sourceAssetPath) const
 {
     if (projectRoot.empty() || !assetId.IsValid() || sourceAssetPath.empty())
@@ -1373,7 +1254,7 @@ bool ResidentPrefabPreviewRegistry::HasImportedPrefabThumbnailContinuation(
 
 uint64_t ResidentPrefabPreviewRegistry::GetImportedPrefabThumbnailContinuationRevision(
     const std::filesystem::path& projectRoot,
-    const NLS::Core::Assets::AssetId& assetId,
+    const NLS::Core::AssetId& assetId,
     const std::string& sourceAssetPath) const
 {
     if (projectRoot.empty() || !assetId.IsValid() || sourceAssetPath.empty())
@@ -1393,7 +1274,7 @@ uint64_t ResidentPrefabPreviewRegistry::GetImportedPrefabThumbnailContinuationRe
 
 void ResidentPrefabPreviewRegistry::CompleteImportedPrefabThumbnailContinuation(
     const std::filesystem::path& projectRoot,
-    const NLS::Core::Assets::AssetId& assetId)
+    const NLS::Core::AssetId& assetId)
 {
     if (projectRoot.empty() || !assetId.IsValid())
         return;
@@ -1421,12 +1302,12 @@ void ResidentPrefabPreviewRegistry::CompleteImportedPrefabThumbnailContinuation(
 std::optional<ResidentPrefabPreviewRegistry::Lease>
 ResidentPrefabPreviewRegistry::RegisterPrefabSnapshotForScene(
     const std::filesystem::path& projectRoot,
-    const NLS::Core::Assets::AssetId& assetId,
+    const NLS::Core::AssetId& assetId,
     const std::string& sourceAssetPath,
     const std::string& subAssetKey,
     const std::string& artifactPath,
     const std::string& runtimeCacheIdentity,
-    const NLS::Engine::Assets::PrefabArtifact& prefab,
+    const NLS::Engine::PrefabArtifact& prefab,
     const std::vector<ImportedPrefabRendererDependencyTemplate>* dependencyTemplates)
 {
     if (runtimeCacheIdentity.empty() || !assetId.IsValid())
@@ -1491,13 +1372,6 @@ ResidentPrefabPreviewRegistry::RegisterPrefabSnapshotForScene(
         sourceAssetPath,
         subAssetKey.empty() ? canonicalSubAssetKey : subAssetKey,
         {});
-    NLS_LOG_INFO(
-        "resident-prefab-snapshot-register|lookupIdentity=" + lookupIdentity +
-        "|freshnessHash=" + std::to_string(ResidentDiagnosticHash(freshnessFingerprint)) +
-        "|unresolvedFreshnessHash=" +
-        std::to_string(ResidentDiagnosticHash(unresolvedFreshnessFingerprint)) +
-        "|drawItems=" + std::to_string(snapshot->drawItems.size()) +
-        "|expectedDrawItems=" + std::to_string(snapshot->expectedDrawItemCount));
     const auto snapshotForImporterAlias = snapshot;
     RegisterSnapshot(
         runtimeCacheIdentity,
@@ -1547,19 +1421,19 @@ ResidentPrefabPreviewRegistry::RegisterPrefabSnapshotForScene(
 std::optional<ResidentPrefabPreviewRegistry::Lease>
 ResidentPrefabPreviewRegistry::EnsureLivePrefabSnapshotForScene(
     const std::filesystem::path& projectRoot,
-    const NLS::Core::Assets::AssetId& assetId,
+    const NLS::Core::AssetId& assetId,
     const std::string& sourceAssetPath,
     const std::string& subAssetKey,
     const std::string& artifactPath,
     const std::string& runtimeCacheIdentity,
-    const NLS::Engine::Assets::PrefabArtifact& prefab,
+    const NLS::Engine::PrefabArtifact& prefab,
     const std::unordered_map<
         const NLS::Engine::GameObject*,
-        NLS::Engine::Serialize::ObjectId>& sourceByInstanceObject,
-    NLS::Core::ResourceManagement::MeshManager& meshManager,
-    NLS::Core::ResourceManagement::MaterialManager& materialManager,
-    NLS::Core::ResourceManagement::TextureManager* textureManager,
-    NLS::Core::ResourceManagement::ResourceLifetimeRegistry& resourceLifetimeRegistry)
+        NLS::Engine::ObjectId>& sourceByInstanceObject,
+    NLS::Core::MeshManager& meshManager,
+    NLS::Core::MaterialManager& materialManager,
+    NLS::Core::TextureManager* textureManager,
+    NLS::Core::ResourceLifetimeRegistry& resourceLifetimeRegistry)
 {
     if (!assetId.IsValid() || sourceByInstanceObject.empty())
         return std::nullopt;
@@ -1621,11 +1495,11 @@ ResidentPrefabPreviewRegistry::EnsureLivePrefabSnapshotForScene(
 }
 
 bool ResidentPrefabPreviewRegistry::CanSkipPrefabResourceFallback(
-    const NLS::Core::Assets::AssetId& assetId,
+    const NLS::Core::AssetId& assetId,
     const std::string& lookupIdentity,
-    const NLS::Core::ResourceManagement::MeshManager& meshManager,
-    const NLS::Core::ResourceManagement::MaterialManager& materialManager,
-    const NLS::Core::ResourceManagement::TextureManager* textureManager) const
+    const NLS::Core::MeshManager& meshManager,
+    const NLS::Core::MaterialManager& materialManager,
+    const NLS::Core::TextureManager* textureManager) const
 {
     const auto identityPrefix = "prefab:" + assetId.ToString() + ":";
     const auto lookupPrefix = lookupIdentity + "\x1f";
@@ -1755,10 +1629,6 @@ std::optional<ResidentPrefabPreviewRegistry::Lease> ResidentPrefabPreviewRegistr
             ++m_thumbnailMissCount;
             if (!knownIdentity)
                 ++m_thumbnailIdentityMissCount;
-            NLS_LOG_INFO(
-                "resident-prefab-thumbnail-miss|identity=" + runtimeCacheIdentity +
-                "|freshnessHash=" + std::to_string(ResidentDiagnosticHash(freshnessFingerprint)) +
-                "|knownIdentity=" + std::to_string(knownIdentity ? 1u : 0u));
         }
         return std::nullopt;
     }
@@ -1790,12 +1660,12 @@ std::optional<ResidentPrefabPreviewRegistry::Lease> ResidentPrefabPreviewRegistr
 }
 
 bool ResidentPrefabPreviewRegistry::AttachRegisteredResourcesForPrefab(
-    const NLS::Core::Assets::AssetId& assetId,
-    const NLS::Engine::Assets::PrefabArtifact& prefab,
-    NLS::Core::ResourceManagement::MeshManager& meshManager,
-    NLS::Core::ResourceManagement::MaterialManager& materialManager,
-    NLS::Core::ResourceManagement::TextureManager* textureManager,
-    NLS::Core::ResourceManagement::ResourceLifetimeRegistry& resourceLifetimeRegistry)
+    const NLS::Core::AssetId& assetId,
+    const NLS::Engine::PrefabArtifact& prefab,
+    NLS::Core::MeshManager& meshManager,
+    NLS::Core::MaterialManager& materialManager,
+    NLS::Core::TextureManager* textureManager,
+    NLS::Core::ResourceLifetimeRegistry& resourceLifetimeRegistry)
 {
     if (!assetId.IsValid())
         return false;
@@ -1871,12 +1741,6 @@ bool ResidentPrefabPreviewRegistry::AttachRegisteredResourcesForPrefab(
         {
             found->second.lastUsedTick = ++m_tick;
             attached = true;
-            NLS_LOG_INFO(
-                "resident-prefab-resources-regression-skip|mode=prefab|existing=" +
-                std::to_string(existingReadyDrawItemCount) +
-                "|candidate=" + std::to_string(snapshot->drawItems.size()) +
-                "|existingComplete=" + std::to_string(existingComplete ? 1u : 0u) +
-                "|candidateComplete=" + std::to_string(candidateComplete ? 1u : 0u));
             continue;
         }
 
@@ -1907,28 +1771,25 @@ bool ResidentPrefabPreviewRegistry::AttachRegisteredResourcesForPrefab(
 }
 
 bool ResidentPrefabPreviewRegistry::AttachRegisteredResourcesForLivePrefab(
-    const NLS::Core::Assets::AssetId& assetId,
+    const NLS::Core::AssetId& assetId,
     const std::unordered_map<
         const NLS::Engine::GameObject*,
-        NLS::Engine::Serialize::ObjectId>& sourceByInstanceObject,
-    NLS::Core::ResourceManagement::MeshManager& meshManager,
-    NLS::Core::ResourceManagement::MaterialManager& materialManager,
-    NLS::Core::ResourceManagement::TextureManager* textureManager,
-    NLS::Core::ResourceManagement::ResourceLifetimeRegistry& resourceLifetimeRegistry,
+        NLS::Engine::ObjectId>& sourceByInstanceObject,
+    NLS::Core::MeshManager& meshManager,
+    NLS::Core::MaterialManager& materialManager,
+    NLS::Core::TextureManager* textureManager,
+    NLS::Core::ResourceLifetimeRegistry& resourceLifetimeRegistry,
     bool* completeLiveCandidate)
 {
     if (completeLiveCandidate != nullptr)
         *completeLiveCandidate = false;
     if (!assetId.IsValid() || sourceByInstanceObject.empty())
     {
-        NLS_LOG_INFO(
-            "resident-prefab-live-attach-skip|asset=" + assetId.ToString() +
-            "|sourceMap=" + std::to_string(sourceByInstanceObject.size()));
         return false;
     }
 
     std::unordered_map<
-        NLS::Engine::Serialize::ObjectId,
+        NLS::Engine::ObjectId,
         const NLS::Engine::GameObject*> liveObjectsBySourceId;
     liveObjectsBySourceId.reserve(sourceByInstanceObject.size());
     for (const auto& [object, sourceObject] : sourceByInstanceObject)
@@ -1970,11 +1831,6 @@ bool ResidentPrefabPreviewRegistry::AttachRegisteredResourcesForLivePrefab(
             }
         }
     }
-
-    NLS_LOG_INFO(
-        "resident-prefab-live-attach-targets|asset=" + assetId.ToString() +
-        "|sourceMap=" + std::to_string(sourceByInstanceObject.size()) +
-        "|targets=" + std::to_string(targets.size()));
 
     bool attached = false;
     for (const auto& target : targets)
@@ -2030,12 +1886,6 @@ bool ResidentPrefabPreviewRegistry::AttachRegisteredResourcesForLivePrefab(
         {
             found->second.lastUsedTick = ++m_tick;
             attached = true;
-            NLS_LOG_INFO(
-                "resident-prefab-resources-regression-skip|mode=live|existing=" +
-                std::to_string(existingReadyDrawItemCount) +
-                "|candidate=" + std::to_string(resolvedSnapshot->drawItems.size()) +
-                "|existingComplete=" + std::to_string(existingComplete ? 1u : 0u) +
-                "|candidateComplete=" + std::to_string(candidateComplete ? 1u : 0u));
             continue;
         }
 
@@ -2063,12 +1913,6 @@ bool ResidentPrefabPreviewRegistry::AttachRegisteredResourcesForLivePrefab(
             m_thumbnailWakeRevision.fetch_add(1u, std::memory_order_release);
         }
         attached = true;
-        NLS_LOG_INFO(
-            "resident-prefab-resources-attached-live|asset=" + assetId.ToString() +
-            "|drawItems=" + std::to_string(resources->drawItems.size()) +
-            "|meshes=" + std::to_string(resources->meshes.size()) +
-            "|materials=" + std::to_string(resources->materials.size()) +
-            "|textures=" + std::to_string(resources->textures.size()));
     }
     return attached;
 }

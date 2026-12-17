@@ -15,18 +15,18 @@ namespace NLS
     class Image;
 }
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	class Texture2D;
 	class TextureCube;
 }
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 	class RHITexture;
 }
 
-namespace NLS::Render::Resources::Loaders
+namespace NLS::Render
 {
 	/**
 	* Handle the Texture creation and destruction
@@ -46,10 +46,12 @@ namespace NLS::Render::Resources::Loaders
 		* @param p_secondFilter
 		* @param p_generateMipmap
 		*/
-		static Texture2D* Create(const std::string& p_filepath, NLS::Render::Settings::ETextureFilteringMode p_firstFilter, NLS::Render::Settings::ETextureFilteringMode p_secondFilter, bool p_generateMipmap);
-		static Texture2D* CreateFromImageFile(const std::string& p_filepath, NLS::Render::Settings::ETextureFilteringMode p_firstFilter, NLS::Render::Settings::ETextureFilteringMode p_secondFilter, bool p_generateMipmap);
+		static Texture2D* Create(const std::string& p_filepath, NLS::Render::ETextureFilteringMode p_firstFilter, NLS::Render::ETextureFilteringMode p_secondFilter, bool p_generateMipmap);
+		static Texture2D* CreateFromImageFile(const std::string& p_filepath, NLS::Render::ETextureFilteringMode p_firstFilter, NLS::Render::ETextureFilteringMode p_secondFilter, bool p_generateMipmap);
 
 		static TextureCube* CreateCubeMap(const std::vector<std::string>& filePaths);
+		static std::shared_ptr<TextureCube> CreateCubeFromArtifact(
+			const TextureArtifactData& artifact, std::string* error = nullptr);
 
 		/**
 		* Create a texture from a single pixel color
@@ -69,17 +71,17 @@ namespace NLS::Render::Resources::Loaders
 		* @param p_secondFilter
 		* @param p_generateMipmap
 			*/
-			static Texture2D* CreateFromMemory(uint8_t* p_data, uint32_t p_width, uint32_t p_height, NLS::Render::Settings::ETextureFilteringMode p_firstFilter, NLS::Render::Settings::ETextureFilteringMode p_secondFilter, bool p_generateMipmap);
-			static Texture2D* CreateFromRgba8Memory(const void* p_data, size_t p_dataSize, uint32_t p_width, uint32_t p_height, NLS::Render::Settings::ETextureFilteringMode p_firstFilter, NLS::Render::Settings::ETextureFilteringMode p_secondFilter, bool p_generateMipmap);
+			static Texture2D* CreateFromMemory(uint8_t* p_data, uint32_t p_width, uint32_t p_height, NLS::Render::ETextureFilteringMode p_firstFilter, NLS::Render::ETextureFilteringMode p_secondFilter, bool p_generateMipmap);
+			static Texture2D* CreateFromRgba8Memory(const void* p_data, size_t p_dataSize, uint32_t p_width, uint32_t p_height, NLS::Render::ETextureFilteringMode p_firstFilter, NLS::Render::ETextureFilteringMode p_secondFilter, bool p_generateMipmap);
 
-			static Texture2D* CreateFromImage(const Image* iamge, NLS::Render::Settings::ETextureFilteringMode p_firstFilter, NLS::Render::Settings::ETextureFilteringMode p_secondFilter, bool p_generateMipmap);
-		static Texture2D* CreateFromArtifact(const NLS::Render::Assets::TextureArtifactData& artifact, NLS::Render::Settings::ETextureFilteringMode p_firstFilter, NLS::Render::Settings::ETextureFilteringMode p_secondFilter, bool p_generateMipmap);
+			static Texture2D* CreateFromImage(const Image* iamge, NLS::Render::ETextureFilteringMode p_firstFilter, NLS::Render::ETextureFilteringMode p_secondFilter, bool p_generateMipmap);
+		static Texture2D* CreateFromArtifact(const NLS::Render::TextureArtifactData& artifact, NLS::Render::ETextureFilteringMode p_firstFilter, NLS::Render::ETextureFilteringMode p_secondFilter, bool p_generateMipmap);
 		static Texture2D* CreateFromRHIArtifact(
-			std::shared_ptr<RHI::RHITexture> texture,
-			const NLS::Render::Assets::TextureArtifactData& artifact,
+			std::shared_ptr<RHITexture> texture,
+			const NLS::Render::TextureArtifactData& artifact,
 			uint32_t mipCount,
-			NLS::Render::Settings::ETextureFilteringMode p_firstFilter,
-			NLS::Render::Settings::ETextureFilteringMode p_secondFilter,
+			NLS::Render::ETextureFilteringMode p_firstFilter,
+			NLS::Render::ETextureFilteringMode p_secondFilter,
 			bool p_generateMipmap);
 
 		/**
@@ -90,7 +92,7 @@ namespace NLS::Render::Resources::Loaders
 		* @param p_secondFilter
 		* @param p_generateMipmap
 		*/
-		static void Reload(Texture2D* p_texture, const std::string& p_filePath, NLS::Render::Settings::ETextureFilteringMode p_firstFilter, NLS::Render::Settings::ETextureFilteringMode p_secondFilter, bool p_generateMipmap);
+		static void Reload(Texture2D* p_texture, const std::string& p_filePath, NLS::Render::ETextureFilteringMode p_firstFilter, NLS::Render::ETextureFilteringMode p_secondFilter, bool p_generateMipmap);
 
 		/**
 		* Destroy a texture

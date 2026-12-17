@@ -1,4 +1,7 @@
 #include "BuildFileUtils.h"
+#include "Core/Filesystem/FileSystem.h"
+
+#include "Filesystem/FileSystemQuery.h"
 
 #include <algorithm>
 #include <fstream>
@@ -11,8 +14,10 @@ namespace NLS::Build
 std::vector<std::filesystem::path> EnumerateFiles(const std::filesystem::path& root, const bool recursive)
 {
     std::vector<std::filesystem::path> files;
+    // Control flow only: an absent or unreadable root yields no files, exactly as before. The
+    // reason is not reported because no caller of EnumerateFiles has a way to act on it.
     std::error_code error;
-    if (!std::filesystem::is_directory(root, error))
+    if (!NLS::Core::FilesystemQuery::IsDirectory(root).value)
         return files;
     if (recursive)
     {
@@ -43,10 +48,13 @@ std::vector<DirectoryFileInfo> EnumerateFilesWithSize(const std::filesystem::pat
     std::vector<DirectoryFileInfo> files;
     for (const auto& path : EnumerateFiles(root, recursive))
     {
-        std::error_code error;
-        const auto size = std::filesystem::file_size(path, error);
-        if (error)
+        // Ok() decides, not the value: a zero-byte file is a successful query with size 0, and
+        // `if (size == 0) continue;` would silently drop every empty file from the result.
+        const NLS::Core::QueryResult<uint64_t> sizeResult =
+            NLS::Core::FilesystemQuery::FileSize(path);
+        if (!sizeResult.Ok())
             continue;
+        const auto size = sizeResult.value;
         files.push_back({path, size});
     }
     return files;
@@ -55,8 +63,9 @@ std::vector<DirectoryFileInfo> EnumerateFilesWithSize(const std::filesystem::pat
 bool EnsureDirectory(const std::filesystem::path& directory, std::string* error)
 {
     std::error_code directoryError;
-    std::filesystem::create_directories(directory, directoryError);
-    if (directoryError)
+std::string directoryDiagnostics;
+    if (!NLS::Core::GetFileSystem().CreatePath(directory.string(), &directoryDiagnostics))
+
     {
         if (error != nullptr)
             *error = "cannot create directory '" + directory.string() + "'";
@@ -67,8 +76,8 @@ bool EnsureDirectory(const std::filesystem::path& directory, std::string* error)
 
 void RemoveDirectoryIfExists(const std::filesystem::path& directory)
 {
-    std::error_code error;
-    std::filesystem::remove_all(directory, error);
+    // "If exists" is the whole contract: failure to remove is not something this helper can act on.
+    (void)NLS::Core::GetFileSystem().Delete(directory.string(), /*recurse=*/true);
 }
 
 bool CopyFileEnsuringDirectory(
@@ -78,13 +87,10 @@ bool CopyFileEnsuringDirectory(
 {
     if (!EnsureDirectory(destination.parent_path(), error))
         return false;
-    std::error_code copyError;
-    std::filesystem::copy_file(
-        source,
-        destination,
-        std::filesystem::copy_options::overwrite_existing,
-        copyError);
-    if (copyError)
+    // The failure message never included the OS text, so nothing user-visible changes here; the diagnostics
+    // pointer is left null rather than inventing wording.
+    if (!NLS::Core::GetFileSystem().Copy(source.string(), destination.string(),
+            NLS::Core::CopyOverwritePolicy::kOverwrite, nullptr))
     {
         if (error != nullptr)
             *error = "cannot copy '" + source.string() + "' to '" + destination.string() + "'";
@@ -101,21 +107,34 @@ bool CopyFileIfChanged(
 {
     if (copied != nullptr)
         *copied = false;
-    std::error_code sourceError;
-    const auto sourceSize = std::filesystem::file_size(source, sourceError);
-    if (sourceError)
+    // A typed query so the message can tell absent from unreadable. The previous text said "missing"
+    // for every failure, which sends the reader looking for a source file that is where they left it.
+    std::string sourceDiagnostics;
+    const NLS::Core::QueryResult<uint64_t> sourceSizeResult =
+        NLS::Core::FilesystemQuery::FileSize(source, &sourceDiagnostics);
+    if (!sourceSizeResult.Ok())
     {
         if (error != nullptr)
-            *error = "source file missing '" + source.string() + "'";
+            *error = sourceSizeResult.error == NLS::Core::kFileSystemErrorNotFound
+                ? "source file missing '" + source.string() + "'"
+                : "source file unreadable '" + source.string() + "' (" +
+                    NLS::Core::FilesystemQuery::DescribeError(sourceSizeResult.error) + ")";
         return false;
     }
-    std::error_code destinationError;
-    const auto destinationSize = std::filesystem::file_size(destination, destinationError);
-    if (!destinationError && destinationSize == sourceSize)
+    const auto sourceSize = sourceSizeResult.value;
+    // An unqueryable destination falls through to a full copy. That is the correct response and must
+    // NOT become an error, so the failure is deliberately not propagated here.
+    const NLS::Core::QueryResult<uint64_t> destinationSize =
+        NLS::Core::FilesystemQuery::FileSize(destination);
+    if (destinationSize.Ok() && destinationSize.value == sourceSize)
     {
-        const auto sourceTime = std::filesystem::last_write_time(source, sourceError);
-        const auto destinationTime = std::filesystem::last_write_time(destination, destinationError);
-        if (!sourceError && !destinationError && sourceTime == destinationTime)
+        // Only a destination whose size already matches is worth a timestamp comparison, since a
+        // differing size means a copy is inevitable.
+        const NLS::Core::QueryResult<NLS::Time::DateTime> sourceTime =
+            NLS::Core::FilesystemQuery::LastWriteTime(source);
+        const NLS::Core::QueryResult<NLS::Time::DateTime> destinationTime =
+            NLS::Core::FilesystemQuery::LastWriteTime(destination);
+        if (sourceTime.Ok() && destinationTime.Ok() && sourceTime.value == destinationTime.value)
             return true;
     }
     if (!CopyFileEnsuringDirectory(source, destination, error))

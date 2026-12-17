@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <mutex>
 
-namespace NLS::Base::Jobs::Internal
+namespace NLS::Base
 {
     // Park idle workers in LIFO order so a serial stream of small tasks can
     // reuse the most recently active worker. This selects a sleeper only;

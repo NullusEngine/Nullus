@@ -7,9 +7,9 @@
 #include "Components/RigidbodyComponent.generated.h"
 #include <memory>
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
-CLASS(NLS_ENGINE_API RigidbodyComponent, Scriptable, ComponentMenu("Physics/Rigidbody"), DisallowMultipleComponent) : public Component
+CLASS(NLS_ENGINE_API RigidbodyComponent, Scriptable, ComponentMenu("Physics/Rigidbody"), Tag("DisallowMultipleComponent")) : public Component
 {
 public:
     GENERATED_BODY()
@@ -22,7 +22,7 @@ public:
     void ApplyPendingCommands();
     void Release();
     // Scene bridge cleanup remains valid after generic owner detachment.
-    void ReleaseToScene(SceneSystem::Scene& scene);
+    void ReleaseToScene(Scene& scene);
     void ResetSimulation();
     void ResetInterpolation();
     void RefreshInterpolation();
@@ -75,7 +75,7 @@ public:
     void AddForceAtPosition(Maths::Vector3 force, Maths::Vector3 position, Physics::ForceMode mode = Physics::ForceMode::Force);
     void RefreshCollider();
 private:
-    void ReleaseWithContext(SceneSystem::Scene* scene);
+    void ReleaseWithContext(Scene* scene);
     void CacheLocalPose();
     enum class CommandKind { Force, Torque, Velocity, AngularVelocity, Teleport, ForceAtPosition, Awake };
     struct Command

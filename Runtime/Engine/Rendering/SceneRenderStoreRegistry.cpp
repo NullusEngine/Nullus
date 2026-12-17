@@ -8,7 +8,7 @@
 #include <mutex>
 #include <unordered_map>
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
     namespace
     {
@@ -18,15 +18,15 @@ namespace NLS::Engine::Rendering
                 : sourceRegistry(std::make_shared<SceneProxySourceRegistry>())
                 , store(new SceneRenderStore(sceneId), [](SceneRenderStore* retired)
                   {
-                      if (NLS::Render::Context::RenderingThreadSystem::IsInRenderingThread() ||
-                          !NLS::Render::Context::RenderingThreadSystem::HasActiveRenderThread())
+                      if (NLS::Render::RenderingThreadSystem::IsInRenderingThread() ||
+                          !NLS::Render::RenderingThreadSystem::HasActiveRenderThread())
                       {
                           delete retired;
                           return;
                       }
                       // A last game-side handle may disappear ahead of queued
                       // frames. Keep destruction ordered with those frames.
-                      NLS::Render::Context::EnqueueRenderCommand<struct ReleaseSceneRenderStoreCommand>(
+                      NLS::Render::EnqueueRenderCommand<struct ReleaseSceneRenderStoreCommand>(
                           [owner = std::shared_ptr<SceneRenderStore>(retired)] {});
                   })
             {
@@ -88,15 +88,15 @@ namespace NLS::Engine::Rendering
     {
         if (store == nullptr)
             return;
-        if (NLS::Render::Context::RenderingThreadSystem::IsInRenderingThread())
+        if (NLS::Render::RenderingThreadSystem::IsInRenderingThread())
         {
             store->Clear();
         }
-        else if (NLS::Render::Context::RenderingThreadSystem::HasActiveRenderThread())
+        else if (NLS::Render::RenderingThreadSystem::HasActiveRenderThread())
         {
             // Cached RenderScene owners can survive the Scene. Clear their leases
             // after earlier frame builds, even when those owners keep the store alive.
-            NLS::Render::Context::EnqueueRenderCommand<struct ClearSceneRenderStoreCommand>(
+            NLS::Render::EnqueueRenderCommand<struct ClearSceneRenderStoreCommand>(
                 [store = std::move(store)] { store->Clear(); });
         }
         else

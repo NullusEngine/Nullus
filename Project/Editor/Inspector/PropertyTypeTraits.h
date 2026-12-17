@@ -12,7 +12,7 @@ namespace NLS::Scripting
 struct ScriptFieldDescriptor;
 }
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 [[nodiscard]] InspectorPropertyKind GetInspectorPropertyKind(const meta::Type& type);
 [[nodiscard]] EditorPropertyMetadata BuildEditorPropertyMetadata(const meta::Field& field);
@@ -57,4 +57,4 @@ private:
     std::vector<Entry> m_entries;
     uint64_t m_version = 1u;
 };
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

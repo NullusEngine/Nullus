@@ -1,10 +1,19 @@
 #include "InputAction.h"
+#if !defined(NLS_INPUT_NO_REFLECTION)
+#include "MetaGenerated.h"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <unordered_set>
 
 namespace NLS::Input
 {
+void InitializeReflection()
+{
+#if !defined(NLS_INPUT_NO_REFLECTION)
+    NLS_META_GENERATED_LINK_FUNCTION();
+#endif
+}
 namespace
 {
 bool ValidInteraction(const Interaction& value)
@@ -24,7 +33,7 @@ bool ValidPath(const ControlPath& path)
 {
     return static_cast<uint8_t>(path.device) <= static_cast<uint8_t>(DeviceKind::Gamepad) &&
         static_cast<uint8_t>(path.kind) <= static_cast<uint8_t>(ControlKind::LogicalKey) &&
-        (path.kind != ControlKind::Button || path.control < 512) && (path.kind != ControlKind::Axis || path.control < 16);
+        (path.kind != ControlKind::Button || path.control < ButtonControlCount) && (path.kind != ControlKind::Axis || path.control < AxisControlCount);
 }
 bool ValidChord(const Chord& chord)
 {
@@ -34,6 +43,33 @@ bool ValidChord(const Chord& chord)
 }
 bool InputValue::AsButton(float threshold) const { return MagnitudeSquared() >= threshold * threshold; }
 float InputValue::MagnitudeSquared() const { return vector.x * vector.x + vector.y * vector.y + vector.z * vector.z; }
+
+bool ValidateInputProfile(const InputProfile& profile, std::vector<std::string>& diagnostics)
+{
+    const auto errors = diagnostics.size();
+    if (profile.version != 1u || !std::isfinite(profile.pointerSensitivity) || profile.pointerSensitivity <= 0 ||
+        !std::isfinite(profile.gamepadSensitivity) || profile.gamepadSensitivity <= 0)
+        diagnostics.emplace_back("Invalid input profile version or sensitivity");
+    std::unordered_set<BindingId> ids;
+    const auto validate = [&](const BindingOverride& entry)
+    {
+        if (!entry.binding.IsValid() || static_cast<uint8_t>(entry.state) > 2 ||
+            (entry.chord && !ValidChord(*entry.chord)) ||
+            !std::all_of(entry.parts.begin(), entry.parts.end(), [](const ControlPart& part)
+            {
+                const auto& value = part.contribution.vector;
+                return ValidPath(part.path) && std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
+            }))
+            diagnostics.emplace_back("Invalid input profile binding override");
+    };
+    for (const auto& entry : profile.overrides)
+    {
+        validate(entry);
+        if (!ids.insert(entry.binding).second) diagnostics.emplace_back("Duplicate profile BindingId");
+    }
+    for (const auto& entry : profile.unresolved) validate(entry);
+    return diagnostics.size() == errors;
+}
 
 InputValue ProcessValue(InputValue value, std::span<const Processor> processors, ValueType type)
 {

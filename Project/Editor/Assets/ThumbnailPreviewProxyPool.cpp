@@ -6,7 +6,7 @@
 #include "Engine/SceneSystem/Scene.h"
 #include "Math/Quaternion.h"
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 ThumbnailPreviewProxyPool::Lease::Lease(
     std::shared_ptr<State> state,
@@ -73,7 +73,7 @@ void ThumbnailPreviewProxyPool::Lease::Reset()
 }
 
 ThumbnailPreviewProxyPool::ThumbnailPreviewProxyPool(
-    NLS::Engine::SceneSystem::Scene& scene,
+    NLS::Engine::Scene& scene,
     const size_t maxObjects) :
     m_state(std::make_shared<State>())
 {
@@ -93,6 +93,12 @@ std::optional<ThumbnailPreviewProxyPool::Lease> ThumbnailPreviewProxyPool::Acqui
 {
     if (!m_state || m_state->scene == nullptr || m_state->maxObjects == 0u)
         return std::nullopt;
+
+    if (m_state->collectionPending)
+    {
+        m_state->scene->CollectGarbages();
+        m_state->collectionPending = false;
+    }
 
     for (size_t index = 0u; index < m_state->slots.size(); ++index)
     {
@@ -126,8 +132,8 @@ std::optional<ThumbnailPreviewProxyPool::Lease> ThumbnailPreviewProxyPool::Acqui
         }
         slot.object = nullptr;
         auto& object = m_state->scene->CreateEditorTransientGameObject(std::string(debugName));
-        object.AddComponent<NLS::Engine::Components::MeshFilter>();
-        object.AddComponent<NLS::Engine::Components::MeshRenderer>();
+        object.AddComponent<NLS::Engine::MeshFilter>();
+        object.AddComponent<NLS::Engine::MeshRenderer>();
         object.SetActive(true);
         slot.object = &object;
         slot.leased = true;
@@ -144,8 +150,8 @@ std::optional<ThumbnailPreviewProxyPool::Lease> ThumbnailPreviewProxyPool::Acqui
         return std::nullopt;
 
     auto& object = m_state->scene->CreateEditorTransientGameObject(std::string(debugName));
-    object.AddComponent<NLS::Engine::Components::MeshFilter>();
-    object.AddComponent<NLS::Engine::Components::MeshRenderer>();
+    object.AddComponent<NLS::Engine::MeshFilter>();
+    object.AddComponent<NLS::Engine::MeshRenderer>();
     object.SetActive(true);
 
     Slot slot;
@@ -241,8 +247,8 @@ void ThumbnailPreviewProxyPool::State::Release(
         ResetSlot(slot);
         if (!slot.pooled && slot.object != nullptr && slot.object->IsAlive())
         {
-            (void)scene->DestroyGameObject(*slot.object);
-            scene->CollectGarbages();
+            slot.object->MarkAsDestroy();
+            collectionPending = true;
             slot.object = nullptr;
         }
     }
@@ -251,6 +257,11 @@ void ThumbnailPreviewProxyPool::State::Release(
     slot.leased = false;
     if (activeLeaseCount > 0u)
         --activeLeaseCount;
+    if (scene != nullptr && collectionPending && activeLeaseCount == 0u)
+    {
+        scene->CollectGarbages();
+        collectionPending = false;
+    }
 }
 
 void ThumbnailPreviewProxyPool::State::ResetSlot(Slot& slot)
@@ -265,9 +276,9 @@ void ThumbnailPreviewProxyPool::State::ResetSlot(Slot& slot)
         transform->SetLocalRotation(NLS::Maths::Quaternion::Identity);
         transform->SetLocalScale({1.0f, 1.0f, 1.0f});
     }
-    if (auto* filter = slot.object->GetComponent<NLS::Engine::Components::MeshFilter>())
+    if (auto* filter = slot.object->GetComponent<NLS::Engine::MeshFilter>())
         filter->SetMesh(nullptr);
-    if (auto* renderer = slot.object->GetComponent<NLS::Engine::Components::MeshRenderer>())
+    if (auto* renderer = slot.object->GetComponent<NLS::Engine::MeshRenderer>())
     {
         renderer->RemoveAllMaterials();
         renderer->SetTransientRenderingSuppressed(false);

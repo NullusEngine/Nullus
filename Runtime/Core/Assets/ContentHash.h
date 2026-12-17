@@ -3,7 +3,7 @@
 #include <filesystem>
 #include <string>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 NLS_CORE_API std::string HashContentFile(const std::filesystem::path& path);
 NLS_CORE_API std::string HashContentDirectory(const std::filesystem::path& root,

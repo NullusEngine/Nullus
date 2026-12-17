@@ -28,12 +28,11 @@ template<class Fn> void VisitComponents(GameObject& owner, Fn fn)
         if (component) storage[count++] = component->GetInstanceID();
     const auto ids = storage.first(count);
     for (auto id : ids)
-        if (auto* component = dynamic_cast<Components::Component*>(NLS::Object::IDToPointerNoThreadCheck(id));
+        if (auto* component = dynamic_cast<Component*>(NLS::Object::IDToPointerNoThreadCheck(id));
             component && component->gameobject() == &owner) fn(*component);
 }
 }
 
-using namespace Components;
 
 Event<GameObject&> GameObject::DestroyedEvent;
 Event<GameObject&> GameObject::MarkedDestroyEvent;
@@ -47,7 +46,7 @@ tag(p_tag.empty() ? "Untagged" : p_tag),
 active(true),
 m_transform(nullptr)
 {
-    m_transform = AddComponent<Components::TransformComponent>();
+    m_transform = AddComponent<TransformComponent>();
     if (m_transform)
     {
         m_transform->CreateBy(this);
@@ -61,7 +60,7 @@ tag(p_tag.empty() ? "Untagged" : p_tag),
 active(true),
 m_transform(nullptr)
 {
-    m_transform = AddComponent<Components::TransformComponent>();
+    m_transform = AddComponent<TransformComponent>();
     if (m_transform)
     {
         m_transform->CreateBy(this);
@@ -76,12 +75,13 @@ GameObject::~GameObject()
             component->DestroyFromOwner();
     }
     m_vComponents.clear();
+    m_componentIndexDirty = true;
     m_transform = nullptr;
 }
 
 Component* GameObject::AddComponent(meta::Type type, const std::function<void(Component*)>& func)
 {
-    if (!type.IsValid() || !(type == NLS_TYPEOF(Component) || type.DerivesFrom(NLS_TYPEOF(Component))))
+    if (!type.IsValid() || !type.IsA(NLS_TYPEOF(Component)))
         return nullptr;
 
     if (type == NLS_TYPEOF(TransformComponent) && m_transform)
@@ -99,6 +99,7 @@ Component* GameObject::AddComponent(meta::Type type, const std::function<void(Co
         func(component);
 
     m_vComponents.emplace_back(component);
+    MarkComponentsChanged();
 
     if (type == NLS_TYPEOF(TransformComponent))
     {
@@ -114,14 +115,39 @@ Component* GameObject::AddComponent(meta::Type type, const std::function<void(Co
 }
 
 
+void GameObject::SetName(const std::string& p_name)
+{
+    if (name == p_name)
+        return;
+    name = p_name;
+    MarkPropertiesChanged();
+    // The scene keeps a name index; a rename has to invalidate it or a lookup
+    // would keep returning the object under its previous name.
+    if (m_scene != nullptr)
+        m_scene->MarkNameIndexDirty();
+}
+
 Component* GameObject::GetComponent(meta::Type type, bool includeSubType) const
 {
     if (!type.IsValid())
         return nullptr;
 
     const auto componentBaseType = NLS_TYPEOF(Component);
-    if (type != componentBaseType && !type.DerivesFrom(componentBaseType))
+    if (!type.IsA(componentBaseType))
         return nullptr;
+
+    // Exact-type queries hit the index. Sub-type queries must still walk the
+    // vector because every derived component has to be considered.
+    if (!includeSubType)
+    {
+        RebuildComponentIndexIfDirty();
+        const auto found = m_componentIndex.find(type.GetID());
+        if (found == m_componentIndex.end())
+            return nullptr;
+
+        const auto& component = m_vComponents[found->second];
+        return component ? component.get() : nullptr;
+    }
 
     for (const auto& component : m_vComponents)
     {
@@ -142,6 +168,30 @@ Component* GameObject::GetComponent(meta::Type type, bool includeSubType) const
     return nullptr;
 }
 
+void GameObject::RebuildComponentIndexIfDirty() const
+{
+    if (!m_componentIndexDirty)
+        return;
+
+    m_componentIndex.clear();
+    m_componentIndex.reserve(m_vComponents.size());
+    for (size_t index = 0; index < m_vComponents.size(); ++index)
+    {
+        const auto& component = m_vComponents[index];
+        if (!component)
+            continue;
+
+        const auto componentType = component->GetType();
+        if (!componentType.IsValid())
+            continue;
+
+        // First occurrence wins, matching the linear scan's earliest match.
+        m_componentIndex.emplace(componentType.GetID(), index);
+    }
+
+    m_componentIndexDirty = false;
+}
+
 bool GameObject::RemoveComponent(Component* component)
 {
     if (!component || component == m_transform)
@@ -153,6 +203,7 @@ bool GameObject::RemoveComponent(Component* component)
         {
             auto removedComponent = std::move(*it);
             m_vComponents.erase(it);
+            MarkComponentsChanged();
             component->DestroyFromOwner();
             ComponentRemovedEvent.Invoke(component);
             return true;
@@ -174,9 +225,12 @@ bool GameObject::MoveComponent(Component* component, size_t index)
     if (found == m_vComponents.end())
         return false;
 
+    if (static_cast<size_t>(found - m_vComponents.begin()) == index)
+        return true;
     auto owned = std::move(*found);
     m_vComponents.erase(found);
     m_vComponents.insert(m_vComponents.begin() + static_cast<std::ptrdiff_t>(index), std::move(owned));
+    MarkComponentsChanged();
     return true;
 }
 
@@ -186,11 +240,26 @@ void GameObject::SetActive(bool p_active)
 	{
 		RecursiveWasActiveUpdate();
 		active = p_active;
+        MarkPropertiesChanged();
         MarkRenderStateChanged();
 		RecursiveActiveUpdate();
 	}
 }
 
+void GameObject::MarkPropertiesChanged()
+{
+    ++m_propertyRevision;
+    if (m_scene)
+        m_scene->MarkHierarchyChanged();
+}
+
+void GameObject::MarkComponentsChanged()
+{
+    m_componentIndexDirty = true;
+    ++m_componentRevision;
+    if (m_scene)
+        m_scene->MarkHierarchyChanged();
+}
 void GameObject::MarkRenderStateChanged()
 {
     ++m_renderStateRevision;
@@ -262,19 +331,24 @@ void GameObject::MarkAsDestroy()
         return;
 
     m_destroyed = true;
+    MarkPropertiesChanged();
     MarkRenderStateChanged();
     MarkedDestroyEvent.Invoke(*this);
+    // A destroyed object must stop being discoverable by name immediately, not
+    // when the scene next collects it.
+    if (m_scene != nullptr)
+        m_scene->MarkNameIndexDirty();
 
     for (auto child : m_children)
         child->MarkAsDestroy();
 }
 
-std::vector<GameObject*>& GameObject::GetChildren()
+NLS::Vector<GameObject*, NLS::Base::AllocationCategory::Engine>& GameObject::GetChildren()
 {
     return m_children;
 }
 
-const std::vector<GameObject*>& GameObject::GetChildren() const
+const NLS::Vector<GameObject*, NLS::Base::AllocationCategory::Engine>& GameObject::GetChildren() const
 {
     return m_children;
 }
@@ -317,6 +391,8 @@ void GameObject::DetachFromParent()
             m_parent->m_children.end());
     }
 
+    if (m_parent && m_scene)
+        m_scene->MarkHierarchyChanged();
     m_parent = nullptr;
 
     m_transform->RemoveParent();
@@ -329,6 +405,8 @@ void GameObject::SetParent(GameObject& p_parent)
 
     /* Define the given parent as the new parent */
     m_parent = &p_parent;
+    if (m_scene)
+        m_scene->MarkHierarchyChanged();
     m_transform->SetParent(*p_parent.m_transform);
     MarkRenderStateChanged();
 

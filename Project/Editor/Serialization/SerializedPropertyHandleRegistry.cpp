@@ -1,6 +1,6 @@
 #include "Serialization/SerializedPropertyHandleRegistry.h"
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 SerializedPropertyHandle SerializedPropertyHandleRegistry::Register(
     const SerializedObjectHandle object,
@@ -104,4 +104,4 @@ void SerializedPropertyHandleRegistry::InvalidateAll()
             entry.generation = 1u;
     }
 }
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

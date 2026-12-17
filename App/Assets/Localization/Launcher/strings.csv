@@ -1,7 +1,43 @@
 ﻿key,en-US,zh-CN
 launcher.title,Nullus Hub,Nullus Hub
+settings.title,Settings,设置
+templates.title,Templates,模板
+templates.subtitle,Browse project templates and start a new project.,浏览项目模板并开始创建项目。
+templates.empty,No project templates are available.,没有可用的项目模板。
+settings.subtitle,Launcher preferences and local data.,启动器偏好设置与本地数据。
+settings.hub_version,Hub version,Hub 版本
+settings.data_location,Data location,数据位置
+settings.default_editor,Default editor,默认编辑器
+common.status,Status,状态
+wizard.template_editor_info,This template will use the selected editor version.,此模板将使用所选编辑器版本。
+installs.files_remain,Removing a record keeps the editor files on disk.,移除记录不会删除磁盘上的编辑器文件。
+settings.open_data_folder,Open data folder,打开数据目录
 projects.title,Projects,项目
-projects.search_hint,Search...,搜索...
+projects.subtitle,"Browse, create, and manage your Nullus projects.",浏览、创建和管理你的 Nullus 项目。
+projects.recent,Recent,最近
+projects.all,All Projects,全部项目
+projects.starred,Starred,已收藏
+projects.sort.name,Sort by name,按名称排序
+projects.sort.modified,Sort by modified,按修改时间排序
+projects.sort.editor,Sort by editor version,按编辑器版本排序
+projects.search_hint,Search projects...,搜索项目...
+projects.view_list,List view,列表视图
+projects.view_grid,Grid view,网格视图
+projects.path,Path,路径
+projects.status.valid,Ready,可用
+projects.status.missing_directory,Folder missing,项目目录不存在
+projects.status.missing_configuration,Project file missing,项目配置文件缺失
+projects.status.invalid_configuration,Project file invalid,项目配置文件无效
+projects.favorite,Add to starred,收藏项目
+projects.unfavorite,Remove from starred,取消收藏
+projects.choose_editor,Choose editor version,选择编辑器版本
+projects.locate,Locate project file,重新定位项目
+projects.remove_from_hub,Remove from Hub,从 Hub 移除
+projects.launch_failed,Unable to open this project.,无法打开此项目。
+projects.editor_missing,The project's editor version is not installed. Choose another version in the project actions.,项目所需的编辑器版本未安装，请在项目操作中选择其他版本。
+projects.editor_updated,Project editor version updated,已更新项目编辑器版本
+projects.empty_description,Create a project or add an existing Nullus project to get started.,创建项目或添加已有 Nullus 项目以开始使用。
+projects.open_existing,Open existing project,打开已有项目
 projects.open,Open,打开
 projects.new,New Project,新建项目
 projects.name,Name,名称
@@ -17,6 +53,12 @@ projects.not_found.title,Project not found,项目未找到
 projects.not_found.body,The selected project does not exist,所选项目不存在
 projects.open_file,Open project,打开项目
 installs.title,Installs,安装
+installs.subtitle,Manage registered editor versions.,管理已登记的编辑器版本。
+installs.version_unavailable,Version unavailable,版本信息不可用
+installs.set_default,Set as default,设为默认
+installs.open_folder,Open install folder,打开安装目录
+installs.relocate,Relocate executable,重新定位可执行文件
+installs.remove_record,Remove record only,仅移除记录
 installs.select_executable,Select executable,选择可执行文件
 installs.add_executable,Add version,添加版本
 installs.remove_executable,Remove,移除
@@ -26,16 +68,20 @@ installs.executable_hint,Choose one or more existing Editor or engine executable
 installs.invalid_executable,The selected executable does not exist.,所选可执行文件不存在。
 installs.empty,No engine executable selected.,尚未选择引擎可执行文件。
 installs.no_versions,No installed editor versions.,暂无已安装编辑器版本。
+installs.installed,Editor installed,已安装编辑器
 installs.version_modified,Modified,修改时间
 installs.invalid_version,Missing executable,可执行文件缺失
 common.cancel,Cancel,取消
 common.browse,Browse...,浏览...
-wizard.title,New project,新建项目
+common.more_actions,More actions,更多操作
+common.open_folder,Open folder,打开文件夹
+common.copy_path,Copy path,复制路径
+wizard.title,New Project,新建项目
 wizard.create,Create project,创建项目
 wizard.templates.all,All templates,所有模板
 wizard.templates.search,Search templates...,搜索模板...
 wizard.templates.no_match,No matching templates found,没有找到匹配的模板
-wizard.templates.select,Select a template to view details,选择一个模板以查看详情
+wizard.templates.select,Select a template and configure your project.,选择模板并配置项目。
 wizard.project_settings,Project settings,项目设置
 launch_options.title,Launch Options...,启动选项...
 launch_options.description,These options are applied when the editor or game starts. They need a restart, so they live here instead of the editor settings.,这些选项在编辑器或游戏启动时生效，需要重启才能更改，因此放在启动器而不是编辑器设置里。
@@ -48,10 +94,15 @@ launch_options.rhi_tasks,Tasks,工作线程任务
 launch_options.renderdoc_capture_frames,RenderDoc Startup Capture Frames,RenderDoc 启动抓帧帧数
 launch_options.save,Save,保存
 launch_options.save_failed,Could not write the project launch options.,无法写入项目启动选项。
-wizard.project_name,Project name,项目名称
+wizard.project_name,Project Name,项目名称
 wizard.location,Location,位置
-wizard.editor_version,Editor version,编辑器版本
+wizard.editor_version,Editor Version,编辑器版本
 wizard.select_location,Select project location,选择项目位置
+wizard.location_parent,Location is the parent folder; the project will be created in a new subfolder.,位置是父目录；项目将在其下创建独立文件夹。
+wizard.location_hint,The project folder will be created at this location.,项目文件夹将在此位置创建。
+wizard.final_path,Project folder,项目完整路径
+wizard.go_to_installs,Go to Installs,前往安装页
+wizard.creating,Creating project...,正在创建项目...
 wizard.advanced,Advanced settings,高级设置
 wizard.backend,Backend,后端
 wizard.resolution,Resolution,分辨率
@@ -67,6 +118,10 @@ wizard.error.dir_exists_suffix,' already exists in the selected location,' 已�
 wizard.error.resolution_invalid,Resolution must be between 640x480 and 7680x4320,分辨率必须在 640x480 到 7680x4320 之间
 wizard.error.create_dir_failed,Unable to create project directory:,无法创建项目目录:
 wizard.error.create_file_failed,Unable to create project file,无法创建项目文件
+wizard.create_failed,Project creation failed,创建项目失败
+wizard.error.location_not_writable,The selected location is not writable.,所选位置不可写。
+wizard.error.template_unavailable,The selected project template is unavailable.,所选项目模板不可用。
+wizard.error.template_copy_failed,Unable to copy the selected template content:,无法复制所选模板内容：
 wizard.error.editor_version_required,Select an editor version before creating the project,创建项目之前请选择一个编辑器版本
 wizard.error.no_editor_versions.title,No editor versions available,没有可用的编辑器版本
 wizard.error.no_editor_versions.body,Add a valid editor version in Installs before creating a project.,请先在安装页添加一个有效的编辑器版本再创建项目。
@@ -76,3 +131,10 @@ time.minutes_ago,minutes ago,分钟前
 time.hours_ago,hours ago,小时前
 time.days_ago,days ago,天前
 time.years_ago,years ago,年前
+common.on,On,开
+common.off,Off,关
+common.none,None,无
+projects.add_existing,Add Existing Project,添加现有项目
+wizard.template,Template,模板
+wizard.multisampling,Multisampling,多重采样
+wizard.created,Project created,项目已创建

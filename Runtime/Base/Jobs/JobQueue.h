@@ -1,7 +1,8 @@
-#pragma once
+﻿#pragma once
 
 #include "Jobs/JobTypes.h"
 #include "Jobs/WorkerWakeSignal.h"
+#include "Containers/Vector.h"
 
 #include <condition_variable>
 #include <array>
@@ -17,7 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace NLS::Base::Jobs
+namespace NLS::Base
 {
     class JobQueue
     {
@@ -94,9 +95,10 @@ namespace NLS::Base::Jobs
         uint64_t GetAcceptedWorkBoundary() const;
         bool IsAcceptedWorkComplete(uint64_t boundary) const;
         bool IsWorkerThread() const;
+        static JobQueue* GetCurrentSingleWorkerQueue() noexcept;
 #if defined(NLS_ENABLE_TEST_HOOKS)
         size_t GetWaitingWorkerCountForTesting() { return m_workAvailable.GetWaitingCountForTesting(); }
-        Internal::DispatchReuseStats GetDispatchReuseStatsForTesting() const
+        DispatchReuseStats GetDispatchReuseStatsForTesting() const
         {
             std::lock_guard lock(m_mutex);
             return {m_dispatchAllocations, m_dispatchReuses, m_dispatchCacheSize};
@@ -121,16 +123,19 @@ namespace NLS::Base::Jobs
         struct JobGroup
         {
             uint64_t id = 0u;
+            // Anonymous dispatches keep this internal map/ready token while
+            // id remains a fresh diagnostic and accepted-work sequence number.
+            uint64_t readyKey = 0u;
             uint32_t generation = 1u;
             JobPriority priority = JobPriority::Normal;
             JobSafetyPolicy safetyPolicy = JobSafetyPolicy::MaySyncWait;
             std::string debugName;
             JobHandle dependency;
-            std::vector<JobHandle> dependencies;
-            std::vector<uint64_t> dependents;
-            std::vector<JobScheduleDesc> jobs;
-            std::vector<std::string> jobDebugNames;
-            std::vector<JobSafetyPolicy> jobSafetyPolicies;
+            NLS::Vector<JobHandle, AllocationCategory::Jobs> dependencies;
+            NLS::Vector<uint64_t, AllocationCategory::Jobs> dependents;
+            NLS::Vector<JobScheduleDesc, AllocationCategory::Jobs> jobs;
+            NLS::Vector<std::string, AllocationCategory::Jobs> jobDebugNames;
+            NLS::Vector<JobSafetyPolicy, AllocationCategory::Jobs> jobSafetyPolicies;
             JobFunction completeFunction = nullptr;
             void* completeUserData = nullptr;
             JobFunction cancelFunction = nullptr;
@@ -142,6 +147,7 @@ namespace NLS::Base::Jobs
             bool cancellationRequested = false;
             bool hasExternalDependency = false;
             bool ownerTracked = false;
+            bool dispatchCached = false;
             bool terminalCleanupConsumed = false;
             bool completeCallbackRunning = false;
             bool retirementQueued = false;
@@ -151,12 +157,19 @@ namespace NLS::Base::Jobs
             size_t runningJobCount = 0u;
             size_t completedJobCount = 0u;
             GroupState state = GroupState::WaitingForDependencies;
+            // Profiler thread name that ran the completing transition; read by
+            // dependent groups' first jobs to emit cross-thread flow events.
+            std::string completedByThread;
+            // (flow name, producing thread) captured from each dependency at
+            // its completion. Captured eagerly because the producing group may
+            // be retired from m_groups before this group's first job runs.
+            NLS::Vector<std::pair<std::string, std::string>, AllocationCategory::Jobs> pendingDependencyFlows;
         };
 
         using GroupPtr = std::shared_ptr<JobGroup>;
         using GroupMap = std::unordered_map<uint64_t, GroupPtr>;
 
-        GroupMap::node_type TakeReusableDispatchLocked();
+        GroupPtr TakeReusableDispatchLocked();
         void RecycleCompletedDispatchLocked(const GroupPtr& group);
 
         GroupPtr FindGroupLocked(JobHandle handle) const;
@@ -235,7 +248,8 @@ namespace NLS::Base::Jobs
             std::atomic<size_t> size{0u};
             std::array<std::deque<uint64_t>, 3u> priorities;
         };
-        uint64_t TakeReadyGroup();
+        // Single-worker selection is serialized with claiming by m_mutex.
+        uint64_t TakeReadyGroup(bool singleWorker);
         void PushReadyGroupLocked(const GroupPtr& group);
         bool CanAcceptJobsLocked(size_t jobCount) const;
         struct JobExecution
@@ -283,7 +297,7 @@ namespace NLS::Base::Jobs
             bool& notifyCrossQueueDependency);
 
         mutable std::mutex m_mutex;
-        Internal::WorkerWakeSignal m_workAvailable;
+        WorkerWakeSignal m_workAvailable;
         // Completion observers must not wake every idle worker on each tiny job.
         std::condition_variable m_completionAvailable;
         GroupMap m_groups;
@@ -307,9 +321,10 @@ namespace NLS::Base::Jobs
         bool m_shutdownRequested = false;
         bool m_externalDependencyChanged = false;
 
-        // Keep the bounded completed-record cache after the normal queue state.
-        // Reuse requires the map node to own the group's sole strong reference.
-        std::array<GroupMap::node_type, 64u> m_dispatchCache;
+        // unordered_map rehash preserves mapped-value pointers. Cached entries
+        // are never erased until taken from this array or cleared at shutdown.
+        // Pointers hold no strong references; reuse still requires sole ownership.
+        std::array<const GroupPtr*, 64u> m_dispatchCache{};
         size_t m_dispatchCacheSize = 0u;
 #if defined(NLS_ENABLE_TEST_HOOKS)
         size_t m_dispatchAllocations = 0u;

@@ -3,7 +3,7 @@
 #include <sstream>
 #include <utility>
 
-namespace NLS::Render::ShaderCompiler
+namespace NLS::Render
 {
 	ShaderAsset::ShaderAsset(std::string sourcePath)
 		: m_sourcePath(std::move(sourcePath))
@@ -20,23 +20,23 @@ namespace NLS::Render::ShaderCompiler
 		return m_sourcePath;
 	}
 
-	void ShaderAsset::SetEntryPoint(ShaderStage stage, std::string entryPoint)
+	void ShaderAsset::SetEntryPoint(ShaderCompilationStage stage, std::string entryPoint)
 	{
 		m_entryPoints[stage] = std::move(entryPoint);
 	}
 
-	std::string ShaderAsset::GetEntryPoint(ShaderStage stage) const
+	std::string ShaderAsset::GetEntryPoint(ShaderCompilationStage stage) const
 	{
 		const auto found = m_entryPoints.find(stage);
 		return found != m_entryPoints.end() ? found->second : std::string();
 	}
 
-	void ShaderAsset::SetTargetProfile(ShaderStage stage, std::string targetProfile)
+	void ShaderAsset::SetTargetProfile(ShaderCompilationStage stage, std::string targetProfile)
 	{
 		m_targetProfiles[stage] = std::move(targetProfile);
 	}
 
-	std::string ShaderAsset::GetTargetProfile(ShaderStage stage) const
+	std::string ShaderAsset::GetTargetProfile(ShaderCompilationStage stage) const
 	{
 		const auto found = m_targetProfiles.find(stage);
 		return found != m_targetProfiles.end() ? found->second : std::string();

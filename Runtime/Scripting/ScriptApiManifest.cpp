@@ -1,4 +1,6 @@
 #include "ScriptApiManifest.h"
+#include "Core/Filesystem/FileSystem.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
 #include "Json/json.hpp"
 
@@ -30,6 +32,7 @@ Json ValueToJson(const ScriptValue& value)
         else if constexpr (std::is_same_v<Value, NLS::Maths::Vector4>) return {{"kind", "vector4"}, {"x", item.x}, {"y", item.y}, {"z", item.z}, {"w", item.w}};
         else if constexpr (std::is_same_v<Value, NLS::Maths::Quaternion>) return {{"kind", "quaternion"}, {"x", item.x}, {"y", item.y}, {"z", item.z}, {"w", item.w}};
         else if constexpr (std::is_same_v<Value, NLS::Maths::Color>) return {{"kind", "color"}, {"r", item.r}, {"g", item.g}, {"b", item.b}, {"a", item.a}};
+        else if constexpr (std::is_same_v<Value, ScriptManagedReference>) return {{"kind", "managedReference"}, {"typeName", item.typeName}, {"json", item.json}};
         else return {{"kind", "scalar"}, {"value", item}};
     }, value);
 }
@@ -62,6 +65,7 @@ bool ValueFromJson(const Json& json, ScriptValue& output, ScriptValueKind expect
     case ScriptValueKind::UInt8: output = static_cast<uint8_t>(scalar.get<uint64_t>()); return true;
     case ScriptValueKind::Int16: output = static_cast<int16_t>(scalar.get<int64_t>()); return true;
     case ScriptValueKind::UInt16: output = static_cast<uint16_t>(scalar.get<uint64_t>()); return true;
+    case ScriptValueKind::Character: output = static_cast<uint16_t>(scalar.get<uint64_t>()); return true;
     case ScriptValueKind::Int32: output = static_cast<int32_t>(scalar.get<int64_t>()); return true;
     case ScriptValueKind::UInt32: output = static_cast<uint32_t>(scalar.get<uint64_t>()); return true;
     case ScriptValueKind::Int64: output = scalar.get<int64_t>(); return true;
@@ -133,10 +137,20 @@ Json FieldMetadataToJson(const ScriptFieldMetadata& metadata)
         {"min", optionalFloat(metadata.min)},
         {"max", optionalFloat(metadata.max)},
         {"multiline", metadata.multiline},
+        {"delayed", metadata.delayed},
         {"readOnly", metadata.readOnly},
         {"hideInInspector", metadata.hideInInspector},
         {"flags", metadata.flags},
+        {"nonReorderable", metadata.nonReorderable},
+        {"enumButtons", metadata.enumButtons},
+        {"enumIncludeObsolete", metadata.enumIncludeObsolete},
+        {"enumObsoleteNames", metadata.enumObsoleteNames},
         {"colorUsage", metadata.colorUsage},
+        {"colorShowAlpha", metadata.colorShowAlpha},
+        {"colorHdr", metadata.colorHdr},
+        {"gradientUsage", metadata.gradientUsage},
+        {"gradientHdr", metadata.gradientHdr},
+        {"gradientColorSpace", metadata.gradientColorSpace},
         {"referenceTypeConstraint", metadata.referenceTypeConstraint}};
 }
 
@@ -165,6 +179,35 @@ bool FieldMetadataFromJson(const Json& json, ScriptFieldMetadata& output)
         value = entry->get<bool>();
         return true;
     };
+    const auto readGradientColorSpace = [&json](const char* key, int32_t& value)
+    {
+        const auto entry = json.find(key);
+        if (entry == json.end() || entry->is_null())
+            return true;
+        if (!entry->is_number_integer())
+            return false;
+        const auto parsed = entry->get<int64_t>();
+        if (parsed < -1 || parsed > 1)
+            return false;
+        value = static_cast<int32_t>(parsed);
+        return true;
+    };
+    const auto readStringArray = [&json](const char* key, std::vector<std::string>& values)
+    {
+        const auto entry = json.find(key);
+        if (entry == json.end() || entry->is_null())
+            return true;
+        if (!entry->is_array())
+            return false;
+        values.clear();
+        for (const auto& item : *entry)
+        {
+            if (!item.is_string())
+                return false;
+            values.push_back(item.get<std::string>());
+        }
+        return true;
+    };
     const auto readOptionalFloat = [&json](const char* key, std::optional<float>& value)
     {
         const auto entry = json.find(key);
@@ -190,10 +233,20 @@ bool FieldMetadataFromJson(const Json& json, ScriptFieldMetadata& output)
         !readOptionalFloat("min", output.min) ||
         !readOptionalFloat("max", output.max) ||
         !readBoolean("multiline", output.multiline) ||
+        !readBoolean("delayed", output.delayed) ||
         !readBoolean("readOnly", output.readOnly) ||
         !readBoolean("hideInInspector", output.hideInInspector) ||
         !readBoolean("flags", output.flags) ||
-        !readBoolean("colorUsage", output.colorUsage))
+        !readBoolean("nonReorderable", output.nonReorderable) ||
+        !readBoolean("enumButtons", output.enumButtons) ||
+        !readBoolean("enumIncludeObsolete", output.enumIncludeObsolete) ||
+        !readStringArray("enumObsoleteNames", output.enumObsoleteNames) ||
+        !readBoolean("colorUsage", output.colorUsage) ||
+        !readBoolean("colorShowAlpha", output.colorShowAlpha) ||
+        !readBoolean("colorHdr", output.colorHdr) ||
+        !readBoolean("gradientUsage", output.gradientUsage) ||
+        !readBoolean("gradientHdr", output.gradientHdr) ||
+        !readGradientColorSpace("gradientColorSpace", output.gradientColorSpace))
     {
         return false;
     }
@@ -226,6 +279,7 @@ std::string ScriptApiManifest::ToJson(const ScriptApiDatabase& database)
         Json typeJson = {
             {"id", type->id},
             {"name", type->name},
+            {"iconId", type->iconId},
             {"methods", Json::array()},
             {"properties", Json::array()},
             {"fields", Json::array()}};
@@ -338,6 +392,7 @@ ScriptStatus ScriptApiManifest::FromJson(std::string_view jsonText, ScriptApiDat
             ScriptTypeDescriptor type;
             type.id = typeJson.value("id", 0ull);
             type.name = typeJson.value("name", std::string{});
+            type.iconId = typeJson.value("iconId", std::string{});
             for (const auto& methodJson : typeJson.value("methods", Json::array()))
             {
                 ScriptMethodDescriptor method;
@@ -438,7 +493,7 @@ ScriptStatus ScriptApiManifest::Write(const ScriptApiDatabase& database, const s
 {
     try
     {
-        std::filesystem::create_directories(directory);
+        NLS::Core::GetFileSystem().CreatePath(directory.generic_string());
         std::ofstream jsonFile(directory / "ScriptApi.json", std::ios::binary | std::ios::trunc);
         std::ofstream binaryFile(directory / "ScriptApi.bin", std::ios::binary | std::ios::trunc);
         if (!jsonFile || !binaryFile)

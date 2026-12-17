@@ -11,7 +11,7 @@
 
 namespace NLS::ECS
 {
-namespace Jobs = Base::Jobs;
+namespace Jobs = Base;
 namespace
 {
 class FileWorldDocumentSource final : public IWorldDocumentSource
@@ -51,7 +51,7 @@ struct SceneStreaming::Impl
             std::unique_ptr<ParseJob> job(static_cast<ParseJob*>(pointer));
             auto& state = *job->state;
             const auto start = std::chrono::steady_clock::now();
-            state.onBackgroundWorker = Jobs::Internal::IsExecutingBackgroundJobWorkerThread();
+            state.onBackgroundWorker = NLS::Base::IsExecutingBackgroundJobWorkerThread();
             try
             {
                 if (!state.cancelled.load(std::memory_order_acquire))
@@ -77,7 +77,7 @@ struct SceneStreaming::Impl
     {
         SceneLoadInfo info;
         std::shared_ptr<ParseState> parse;
-        Jobs::JobHandle job;
+        Base::JobHandle job;
         ArchiveLoadOptions options; // Owner-thread callbacks never enter ParseJob.
     };
     struct Chunk { SceneLoadHandle pending; std::optional<ArchiveInstance> instance; };
@@ -195,7 +195,7 @@ SceneLoadHandle SceneStreaming::RequestLoadSource(uint64_t chunkId, std::shared_
 {
     auto& state = *m_impl; state.CheckEditable();
     if (!chunkId || !source) throw std::invalid_argument("ECS scene load needs a nonzero chunk key and an owned document source");
-    if (!Jobs::IsJobSystemInitialized()) throw std::logic_error("Initialize the shared JobSystem before streaming ECS scenes");
+    if (!Base::IsJobSystemInitialized()) throw std::logic_error("Initialize the shared JobSystem before streaming ECS scenes");
     if (state.requests.size() >= state.maximum) throw std::length_error("Forget terminal ECS scene requests before loading more chunks");
     if (!state.nextRequest) throw std::overflow_error("ECS scene load request IDs exhausted");
     auto& chunk = state.chunks.try_emplace(chunkId).first->second;
@@ -204,9 +204,9 @@ SceneLoadHandle SceneStreaming::RequestLoadSource(uint64_t chunkId, std::shared_
     auto payload = std::make_unique<Impl::ParseJob>(Impl::ParseJob{parse, std::move(source), options.limits});
     auto& request = state.requests.try_emplace(handle.id).first->second;
     request.info.handle = handle; request.info.chunk = chunkId; request.parse = std::move(parse); request.options = std::move(options);
-    Jobs::BackgroundJobDesc desc; desc.function = &Impl::ParseJob::Run; desc.userData = payload.get();
+    Base::BackgroundJobDesc desc; desc.function = &Impl::ParseJob::Run; desc.userData = payload.get();
     desc.cancelFunction = &Impl::ParseJob::Cancel; desc.cancelUserData = payload.get(); desc.debugName = "ECS scene file parse";
-    try { request.job = Jobs::ScheduleBackgroundJob(desc); }
+    try { request.job = Base::ScheduleBackgroundJob(desc); }
     catch (...) { state.requests.erase(handle.id); throw; }
     if (!request.job.id) { state.requests.erase(handle.id); throw std::runtime_error("JobSystem rejected an ECS background scene load"); }
     (void)payload.release();
@@ -237,8 +237,8 @@ SceneLoadInfo SceneStreaming::Wait(SceneLoadHandle handle)
     if (state.world.IsCancellationRequested()) state.Cancel(request);
     if (request.info.status == SceneLoadStatus::Loading)
     {
-        if (Jobs::IsJobSyncWaitDisallowedForCurrentThread()) throw std::logic_error("Synchronous ECS scene loading is disallowed in this Jobs scope");
-        if (!request.parse->finished.load(std::memory_order_acquire)) Jobs::CompleteNoClear(request.job);
+        if (Base::IsJobSyncWaitDisallowedForCurrentThread()) throw std::logic_error("Synchronous ECS scene loading is disallowed in this Jobs scope");
+        if (!request.parse->finished.load(std::memory_order_acquire)) Base::CompleteNoClear(request.job);
         Impl::PumpScope scope(state.pumping); state.Commit(request);
     }
     return request.info;

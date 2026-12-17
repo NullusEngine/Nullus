@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <span>
 
 namespace NLS::Physics
@@ -13,8 +14,13 @@ struct QueryBufferResult
     bool truncated = false;
 };
 
-namespace Detail
+enum class ShapeQueryStatus : uint8_t { Success, InvalidInput, InvalidShape, UnsupportedGeometry };
+struct ShapeQueryBufferResult
 {
+    QueryBufferResult buffer;
+    ShapeQueryStatus status = ShapeQueryStatus::Success;
+};
+
 // A caller-owned, bounded max heap retains the nearest hits without allocating.
 // Empty output is also useful for counting required capacity.
 template<class Hit>
@@ -50,5 +56,4 @@ private:
     std::span<Hit> m_output;
     QueryBufferResult m_result;
 };
-}
 }

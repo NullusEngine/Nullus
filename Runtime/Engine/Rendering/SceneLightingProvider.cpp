@@ -6,7 +6,7 @@
 #include "Rendering/SceneRenderStore.h"
 #include <Rendering/Entities/Camera.h>
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 void SceneLightingProvider::BeginCollection()
 {
@@ -14,7 +14,7 @@ void SceneLightingProvider::BeginCollection()
     m_snapshotCount = 0u;
 }
 
-void SceneLightingProvider::AppendSnapshot(const NLS::Render::Entities::Light& source)
+void SceneLightingProvider::AppendSnapshot(const NLS::Render::Light& source)
 {
     const size_t index = m_snapshotCount;
     if (index >= m_snapshotTransforms.size())
@@ -22,12 +22,12 @@ void SceneLightingProvider::AppendSnapshot(const NLS::Render::Entities::Light& s
         m_snapshotTransforms.push_back(std::make_shared<NLS::Maths::Transform>());
         // The owned light must point at the owned transform, never at the
         // source's, so the snapshot survives the source's destruction.
-        m_snapshotLights.push_back(std::make_shared<NLS::Render::Entities::Light>(
+        m_snapshotLights.push_back(std::make_shared<NLS::Render::Light>(
             m_snapshotTransforms.back().get()));
     }
 
     NLS::Maths::Transform& ownedTransform = *m_snapshotTransforms[index];
-    NLS::Render::Entities::Light& ownedLight = *m_snapshotLights[index];
+    NLS::Render::Light& ownedLight = *m_snapshotLights[index];
 
     if (source.transform != nullptr)
     {
@@ -51,7 +51,7 @@ void SceneLightingProvider::AppendSnapshot(const NLS::Render::Entities::Light& s
     ++m_snapshotCount;
 }
 
-void SceneLightingProvider::Collect(const SceneSystem::Scene& scene, std::span<const int32_t> hiddenObjectIds)
+void SceneLightingProvider::Collect(const Scene& scene, std::span<const int32_t> hiddenObjectIds)
 {
     BeginCollection();
 
@@ -81,7 +81,7 @@ void SceneLightingProvider::CollectFromStore(const SceneRenderStore& store, std:
     // would let a removal in one view dangle another view's published set.
     BeginCollection();
     store.ForEachLight(
-        [this](const NLS::Render::Entities::Light& light)
+        [this](const NLS::Render::Light& light)
         {
             AppendSnapshot(light);
         }, hiddenObjectIds);
@@ -90,25 +90,25 @@ void SceneLightingProvider::CollectFromStore(const SceneRenderStore& store, std:
 }
 
 void SceneLightingProvider::PrepareRenderScenePackage(
-    const NLS::Render::Context::RenderSceneBuildData& scene,
-    NLS::Render::Context::RenderScenePackage& package) const
+    const NLS::Render::RenderSceneBuildData& scene,
+    NLS::Render::RenderScenePackage& package) const
 {
     package.hasLightingData = scene.sceneLightCount > 0u;
     package.lightingDataReady = true;
 }
 
-void SceneLightingProvider::CollectPreview(const NLS::Render::Entities::Camera& camera)
+void SceneLightingProvider::CollectPreview(const NLS::Render::Camera& camera)
 {
     BeginCollection();
     NLS::Maths::Transform transform;
     transform.SetWorldPosition(camera.GetPosition());
     transform.SetWorldRotation(camera.GetRotation());
-    NLS::Render::Entities::Light directional(&transform);
-    directional.type = NLS::Render::Settings::ELightType::DIRECTIONAL;
+    NLS::Render::Light directional(&transform);
+    directional.type = NLS::Render::ELightType::DIRECTIONAL;
     directional.intensity = 0.75f;
     AppendSnapshot(directional);
-    NLS::Render::Entities::Light ambient(&transform);
-    ambient.type = NLS::Render::Settings::ELightType::AMBIENT_SPHERE;
+    NLS::Render::Light ambient(&transform);
+    ambient.type = NLS::Render::ELightType::AMBIENT_SPHERE;
     ambient.range = 10000.0f;
     ambient.intensity = 0.1f;
     AppendSnapshot(ambient);

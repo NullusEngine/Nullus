@@ -9,7 +9,7 @@
 #include "Rendering/ShaderCompiler/ShaderCompilationTypes.h"
 #include "Rendering/ShaderCompiler/ShaderVariantKey.h"
 
-namespace NLS::Render::ShaderCompiler
+namespace NLS::Render
 {
 	class NLS_RENDER_API ShaderAsset
 	{
@@ -19,11 +19,11 @@ namespace NLS::Render::ShaderCompiler
 		void SetSourcePath(std::string sourcePath);
 		const std::string& GetSourcePath() const;
 
-		void SetEntryPoint(ShaderStage stage, std::string entryPoint);
-		std::string GetEntryPoint(ShaderStage stage) const;
+		void SetEntryPoint(ShaderCompilationStage stage, std::string entryPoint);
+		std::string GetEntryPoint(ShaderCompilationStage stage) const;
 
-		void SetTargetProfile(ShaderStage stage, std::string targetProfile);
-		std::string GetTargetProfile(ShaderStage stage) const;
+		void SetTargetProfile(ShaderCompilationStage stage, std::string targetProfile);
+		std::string GetTargetProfile(ShaderCompilationStage stage) const;
 
 		void SetCompiledVariant(const ShaderVariantKey& key, ShaderCompilationOutput output);
 		const ShaderCompilationOutput* FindCompiledVariant(const ShaderVariantKey& key) const;
@@ -33,8 +33,8 @@ namespace NLS::Render::ShaderCompiler
 
 	private:
 		std::string m_sourcePath;
-		std::unordered_map<ShaderStage, std::string> m_entryPoints;
-		std::unordered_map<ShaderStage, std::string> m_targetProfiles;
+		std::unordered_map<ShaderCompilationStage, std::string> m_entryPoints;
+		std::unordered_map<ShaderCompilationStage, std::string> m_targetProfiles;
 		std::unordered_map<std::string, ShaderCompilationOutput> m_compiledVariants;
 	};
 }

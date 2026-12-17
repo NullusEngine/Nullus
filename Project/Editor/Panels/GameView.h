@@ -1,71 +1,88 @@
 #pragma once
+#include "UI/Rendering/UIDrawSnapshot.h"
 
 #include <SceneSystem/SceneManager.h>
 
 #include "Panels/AView.h"
 #include "Core/GameViewInputRouter.h"
 #include <Engine/UI/UIRuntimeService.h>
+#include <UI/Core/VisualPanel.h>
+#include <UI/Controls/PanelTreeBuilders.h>
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
-	class GameView : public Editor::Panels::AView
+	class GameView : public AView
 	{
 	public:
         using AView::Render;
         void BeginPlayPreview();
+        void Update(float deltaSeconds) override;
         void EndPlayPreview();
         NLS::Scripting::GameInputFrame CaptureGameInput();
         bool OwnsGameInput() const { return m_input.IsFocused(); }
         void ReleaseGameInput();
-        const Core::GameViewPresentation& GetPresentation() const { return m_presentation; }
+        const GameViewPresentation& GetPresentation() const { return m_presentation; }
 		/**
 		* Constructor
 		* @param p_title
 		* @param p_opened
 		* @param p_windowSettings
 		*/
-		GameView(
-			const std::string& p_title,
-			bool p_opened,
-			const UI::PanelWindowSettings& p_windowSettings
-		);
+		GameView(const std::string& title, bool opened);
 
 		/**
 		* Returns the main camera used by the attached scene
 		*/
-		virtual Render::Entities::Camera* GetCamera();
+		virtual Render::Camera* GetCamera();
         void EnsureRenderer() override;
 
 		/**
 		* Returns the scene used by this view
 		*/
-		virtual Engine::SceneSystem::Scene* GetScene();
+		virtual Engine::Scene* GetScene();
 
 	protected:
-        void _Draw_Impl() override;
-        void OnBeforeDrawWidgets() override;
-        void OnAfterDrawWidgets() override;
+        Maths::Rect ResolveViewportRect(float width, float height) const override;
+        Maths::Rect ResolvePresentedImage(Maths::Rect viewportRect) override;
+        /// @brief Track controls that change the viewport layout and toolbar.
+        void PrepareContent() override;
+        /// @brief Refresh the game image or regenerate the active overlay layers.
+        /// @param root New image surface.
+        /// @param viewport Local viewport bounds.
+        /// @param live Current tree if available.
+        /// @return Whether the current controls were reused.
+        bool UpdateViewportLayers(UI::UIElement& root, Maths::Rect viewport, UI::UIElement* live) override;
+        void OnFocusChanged(bool focused) override;
+        void OnOpenChanged(bool opened) override;
         std::pair<uint16_t, uint16_t> ResolveRenderSize(Maths::Vector2 available) const override;
-        void DrawControls();
-        void DrawGizmos();
+        void AppendControls(UI::UIElement& root, float width);
+        void AppendGizmos(UI::UIElement& root, Maths::Rect viewport);
+        void SaveViewSettings();
         void Render(uint16_t width,uint16_t height) override;
-        void ConfigureFrameDescriptor(Render::Data::FrameDescriptor& descriptor) override;
-		Engine::Rendering::BaseSceneRenderer::SceneDescriptor CreateSceneDescriptor() override;
-		Engine::SceneSystem::SceneManager& m_sceneManager;
+        void ConfigureFrameDescriptor(Render::FrameDescriptor& descriptor) override;
+		Engine::BaseSceneRenderer::SceneDescriptor CreateSceneDescriptor() override;
+		Engine::SceneManager& m_sceneManager;
         bool m_wasOpenedBeforePlay = true;
-        bool m_canvasStarted = false;
         bool m_maximized = false;
-        Core::GameViewPresentation m_presentation;
-        Core::GameViewInputRouter m_input;
+        GameViewPresentation m_presentation;
+        GameViewInputRouter m_input;
         Maths::Vector2 m_pan;
+        uint64_t m_lastPointerInputFrame = 0;
         bool m_renderingOutput=false, m_backgroundPass=false, m_lastCameraPass=false;
         bool m_includeSkybox=true, m_outputNeedsClear=true;
-        Render::Entities::Camera m_outputCamera;
+        Render::Camera m_outputCamera;
         Maths::Vector4 m_outputViewport;
-        std::vector<std::unique_ptr<Engine::Rendering::BaseSceneRenderer>> m_cameraRenderers;
-        Engine::UI::UIRuntimeService m_previewUI;
-        std::shared_ptr<const Render::UI::UiDrawDataSnapshot> m_previewSnapshot;
-        std::optional<Render::Data::FrameInfo> m_outputStats;
+        std::vector<std::unique_ptr<Engine::BaseSceneRenderer>> m_cameraRenderers;
+        Engine::UIRuntimeService m_previewUI;
+        std::shared_ptr<const NLS::UI::UiDrawDataSnapshot> m_previewSnapshot;
+        // The shared core's demo panel and its last snapshot, kept between frames so the tree
+        // survives instead of being rebuilt per frame.
+        std::unique_ptr<NLS::UI::VisualPanel> m_uiCorePanel;
+        std::shared_ptr<const NLS::UI::UiDrawDataSnapshot> m_uiCoreSnapshot;
+        bool m_showOptions = false;
+        UI::EPanelDock m_previousDock = UI::EPanelDock::Center;
+        Maths::Rect m_previousRect{};
+        std::optional<Render::FrameInfo> m_outputStats;
         double m_lastRenderMilliseconds=0;
         uint64_t m_outputSession=0,m_outputFrame=0;
         uint64_t m_outputSceneEpoch=0;

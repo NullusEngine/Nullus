@@ -9,7 +9,7 @@
 #include "Rendering/Resources/ShaderPermutation.h"
 #include "Rendering/Resources/ShaderType.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     class NLS_RENDER_API ShaderMap
     {

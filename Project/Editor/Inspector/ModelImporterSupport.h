@@ -8,7 +8,7 @@
 #include "Assets/AssetImporterSettings.h"
 #include "Assets/AssetMeta.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 // Importer-specific state belongs to the unified Inspector rather than the
 // retired Asset Properties panel. These are intentionally UI-neutral views so
@@ -19,7 +19,12 @@ struct ModelLODInspectorView
     int selectedLODGroup = 0;
     bool importMeshLODs = false;
     int minLOD = 0;
+    // 0 = no cap. UI can expose this so projects stop before aggressive levels.
+    int maxLOD = 0;
     bool autoComputeLODScreenSize = true;
+    // Generate offline `hlod-proxy:` artifacts for static opaque clusters so
+    // enableHLOD reduces draws instead of only adding cost.
+    bool generateHlodProxies = true;
 };
 
 [[nodiscard]] ModelLODInspectorView BuildModelLODInspectorView(
@@ -44,7 +49,7 @@ struct ModelTextureInspectorRow
 
 struct ModelTextureInspectorView
 {
-    NLS::Editor::Assets::ModelTextureResolutionSettings settings;
+    NLS::Editor::ModelTextureResolutionSettings settings;
     bool hasCurrentReport = false;
     bool reportMalformed = false;
     bool reportStale = false;
@@ -53,19 +58,19 @@ struct ModelTextureInspectorView
 };
 
 [[nodiscard]] ModelTextureInspectorView BuildModelTextureInspectorView(
-    const NLS::Core::Assets::AssetMeta& modelMeta,
+    const NLS::Core::AssetMeta& modelMeta,
     const std::string& targetPlatform,
     const std::optional<std::string>& reportText);
 void StoreModelTextureInspectorSettings(
-    NLS::Core::Assets::AssetMeta& modelMeta,
-    const NLS::Editor::Assets::ModelTextureResolutionSettings& settings);
+    NLS::Core::AssetMeta& modelMeta,
+    const NLS::Editor::ModelTextureResolutionSettings& settings);
 void StoreModelTextureInspectorRemap(
-    NLS::Core::Assets::AssetMeta& modelMeta,
+    NLS::Core::AssetMeta& modelMeta,
     const std::string& stableSourceKey,
-    const NLS::Core::Assets::AssetId& targetAssetId,
+    const NLS::Core::AssetId& targetAssetId,
     const std::string& targetSubAssetKey,
     const std::string& targetEditorPath);
 void ClearModelTextureInspectorRemap(
-    NLS::Core::Assets::AssetMeta& modelMeta,
+    NLS::Core::AssetMeta& modelMeta,
     const std::string& stableSourceKey);
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

@@ -1,5 +1,6 @@
 #include "Components/PhysicsColliderComponent.h"
 #include "Components/RigidbodyComponent.h"
+#include "Components/CharacterControllerComponent.h"
 #include "Physics3DTransform.h"
 #include "PhysicsShapeBuilder.h"
 #include "GameObject.h"
@@ -8,9 +9,8 @@
 #include <algorithm>
 #include <cmath>
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
-using namespace Physics3DDetail;
 namespace
 {
 const Maths::Quaternion kCapsuleAxisAlignment{0,0,0.70710678f,0.70710678f};
@@ -34,14 +34,20 @@ void PhysicsColliderComponent::Synchronize()
     auto* owner=gameobject(); auto* scene=owner ? owner->GetScene() : nullptr;
     if (!scene || !IsActiveAndEnabled()) { Release(); return; }
     if (scene->IsPhysicsMutationDeferred() || (scene->IsPlaying() && !scene->IsPhysicsSynchronizing())) return;
-    Frame frame; if (!Capture(*owner->GetTransform(),frame,m_error)) return;
-    std::shared_ptr<const Assets::PhysicsMaterialData> materialData;
+    if(!trigger) for(auto* object=owner;object;object=object->GetParent())
+    {
+        if(const auto* character=object->GetComponent<CharacterControllerComponent>();character && character->IsActiveAndEnabled())
+        { Release(); m_error="The Character Controller owns its solid capsule; additional solid colliders require a separate Rigidbody."; return; }
+        if(object->GetComponent<RigidbodyComponent>()) break;
+    }
+    PhysicsFrame3D frame; if (!PhysicsCapture3D(*owner->GetTransform(),frame,m_error)) return;
+    std::shared_ptr<const PhysicsMaterialData> materialData;
     if (!physicsMaterial.IsNull())
     {
-        Serialize::ObjectIdentifier reference;
-        if (Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(physicsMaterial.GetInstanceID(),reference) && reference.IsAsset())
+        ObjectIdentifier reference;
+        if (PersistentManager::Instance().InstanceIDToObjectIdentifier(physicsMaterial.GetInstanceID(),reference) && reference.IsAsset())
         {
-            auto asset=Assets::LoadPhysicsMaterial(reference,m_error); if (!asset) return;
+            auto asset=LoadPhysicsMaterial(reference,m_error); if (!asset) return;
             m_materialOwner=std::move(asset); materialData=m_materialOwner->Capture();
         }
         else if (const auto* asset=physicsMaterial.Get()) materialData=asset->Capture();
@@ -53,10 +59,10 @@ void PhysicsColliderComponent::Synchronize()
     if (shape==EColliderShape::COLLISION_MESH)
     {
         if (frame.reflected) { m_error="Cooked mesh colliders require reflection baked into the collision asset's bakeScale."; return; }
-        Serialize::ObjectIdentifier reference;
-        if (Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(collisionMesh.GetInstanceID(),reference) && reference.IsAsset())
+        ObjectIdentifier reference;
+        if (PersistentManager::Instance().InstanceIDToObjectIdentifier(collisionMesh.GetInstanceID(),reference) && reference.IsAsset())
         {
-            auto asset=Assets::LoadCollisionMeshAsset(reference,m_error); if (!asset) return;
+            auto asset=LoadCollisionMeshAsset(reference,m_error); if (!asset) return;
             m_meshOwner=std::move(asset); meshData=m_meshOwner->Capture();
         }
         else if (const auto* asset=collisionMesh.Get()) meshData=asset->Capture();
@@ -64,13 +70,13 @@ void PhysicsColliderComponent::Synchronize()
     }
     if (meshData!=m_meshData) { m_meshData=std::move(meshData); m_dirty=true; }
     if (shape!=EColliderShape::COLLISION_MESH) m_meshOwner.reset();
-    std::shared_ptr<const Assets::PhysicsShapeData> shapeData;
+    std::shared_ptr<const PhysicsShapeData> shapeData;
     if(shape==EColliderShape::SHAPE_ASSET)
     {
-        Serialize::ObjectIdentifier reference;
-        if(Serialize::PersistentManager::Instance().InstanceIDToObjectIdentifier(shapeResource.GetInstanceID(),reference) && reference.IsAsset())
+        ObjectIdentifier reference;
+        if(PersistentManager::Instance().InstanceIDToObjectIdentifier(shapeResource.GetInstanceID(),reference) && reference.IsAsset())
         {
-            auto asset=Assets::LoadPhysicsShapeAsset(reference,m_error); if(!asset) return;
+            auto asset=LoadPhysicsShapeAsset(reference,m_error); if(!asset) return;
             m_shapeOwner=std::move(asset); shapeData=m_shapeOwner->Capture();
         }
         else if(const auto* asset=shapeResource.Get()) shapeData=asset->Capture();
@@ -84,12 +90,12 @@ void PhysicsColliderComponent::Synchronize()
     const auto& world=scene->GetPhysicsWorld(); if (!world) { Release(); return; }
     const auto mutation=world->BeginMutationBatch();
     Physics::BodyHandle body;
-    Frame root=frame;
+    PhysicsFrame3D root =frame;
     if (rigidbody)
     {
         rigidbody->Synchronize(); body=rigidbody->GetBodyHandle();
-        if (!body.IsValid() || !Capture(*rigidbody->gameobject()->GetTransform(),root,m_error) ||
-            !Capture(*owner->GetTransform(),frame,m_error))
+        if (!body.IsValid() || !PhysicsCapture3D(*rigidbody->gameobject()->GetTransform(),root,m_error) ||
+            !PhysicsCapture3D(*owner->GetTransform(),frame,m_error))
         { Release(); if (m_error.empty()) m_error=rigidbody->LastError(); return; }
     }
     else
@@ -125,19 +131,19 @@ void PhysicsColliderComponent::Synchronize()
         if(!BuildShapeResource(*m_shapeData,frame,root,center,settings,rigidbody && scene->IsPlaying(),built,m_error)) return;
     }
     else built.shapes.push_back({InlineGeometry(frame.scale),settings});
-    if(built.snapshots!=m_partSnapshots) m_dirty=true;
+    if(built.snapshots.size()!=m_partSnapshots.size() || !std::equal(built.snapshots.begin(),built.snapshots.end(),m_partSnapshots.begin())) m_dirty=true;
     const auto updateStaticPose=[&]
     {
         if(!rigidbody)
         {
             Maths::Vector3 position; Maths::Quaternion rotation;
-            if(world->GetTransform(body,position,rotation) && (!Same(position,frame.position) || !Same(rotation,frame.rotation)))
+            if(world->GetTransform(body,position,rotation) && (!PhysicsSame3D(position,frame.position) || !PhysicsSame3D(rotation,frame.rotation)))
             { world->SetTransform(body,frame.position,frame.rotation); scene->NotifyPhysicsChanged(); }
         }
     };
     if (!m_shapes.empty() && m_world.lock()==world && m_body==body && IsQueryReady() && !m_dirty &&
-        Same(settings.localPosition,m_syncedPosition) && Same(settings.localRotation,m_syncedRotation) &&
-        Same(localXAxis,m_syncedXAxis) && Same(localYAxis,m_syncedYAxis) && Same(localZAxis,m_syncedZAxis))
+        PhysicsSame3D(settings.localPosition,m_syncedPosition) && PhysicsSame3D(settings.localRotation,m_syncedRotation) &&
+        PhysicsSame3D(localXAxis,m_syncedXAxis) && PhysicsSame3D(localYAxis,m_syncedYAxis) && PhysicsSame3D(localZAxis,m_syncedZAxis))
     { updateStaticPose(); m_error.clear(); m_simulatedBody=rigidbody && scene->IsPlaying(); return; }
     const bool sameBody=m_world.lock()==world && m_body==body;
     std::vector<Physics::PhysicsShapeReference> previousShapes;
@@ -152,8 +158,8 @@ void PhysicsColliderComponent::Synchronize()
         if(m_ownsBody) scene->QueuePhysicsRemoval(previous,m_body);
         else for(const auto handle:m_shapes) scene->QueuePhysicsRemoval(previous,handle);
     }
-    m_body=body; m_shapes=std::move(result.shapes); m_shape=m_shapes.empty()?Physics::ShapeHandle{}:m_shapes.front();
-    m_partSnapshots=std::move(built.snapshots); m_partResidents=std::move(built.residents);
+    m_body=body; m_shapes.assign(std::make_move_iterator(result.shapes.begin()),std::make_move_iterator(result.shapes.end())); m_shape=m_shapes.empty()?Physics::ShapeHandle{}:m_shapes.front();
+    m_partSnapshots.assign(std::make_move_iterator(built.snapshots.begin()),std::make_move_iterator(built.snapshots.end())); m_partResidents.assign(std::make_move_iterator(built.residents.begin()),std::make_move_iterator(built.residents.end()));
     m_world=world; m_ownsBody=rigidbody==nullptr; updateStaticPose();
     m_simulatedBody=rigidbody && scene->IsPlaying(); m_dirty=false; m_hasSyncedPose=true;
     m_syncedPosition=settings.localPosition; m_syncedRotation=settings.localRotation; m_syncedScale=frame.scale;
@@ -162,9 +168,9 @@ void PhysicsColliderComponent::Synchronize()
 }
 void PhysicsColliderComponent::Release()
 { ReleaseWithContext(nullptr); }
-void PhysicsColliderComponent::ReleaseToScene(SceneSystem::Scene& scene)
+void PhysicsColliderComponent::ReleaseToScene(Scene& scene)
 { ReleaseWithContext(&scene); }
-void PhysicsColliderComponent::ReleaseWithContext(SceneSystem::Scene* context)
+void PhysicsColliderComponent::ReleaseWithContext(Scene* context)
 {
     if (auto world=m_world.lock())
     {
@@ -199,17 +205,17 @@ Physics::CollisionGeometry3D PhysicsColliderComponent::InlineGeometry(Maths::Vec
     }
     return geometry;
 }
-void PhysicsColliderComponent::SetCenter(Maths::Vector3 value) { if(Finite(value)) { center=value; MarkDirty(); } }
+void PhysicsColliderComponent::SetCenter(Maths::Vector3 value) { if(PhysicsFinite3D(value)) { center=value; MarkDirty(); } }
 void PhysicsColliderComponent::SetCollisionMask(uint32_t value) { if(collisionMask!=value) { collisionMask=value; MarkDirty(); } }
 void PhysicsColliderComponent::SetFriction(float value)
 { if(std::isfinite(value) && value>=0 && friction!=value) { friction=value; MarkDirty(); } }
 void PhysicsColliderComponent::SetRestitution(float value)
 { if(std::isfinite(value) && value>=0 && value<=1 && restitution!=value) { restitution=value; MarkDirty(); } }
-void PhysicsColliderComponent::SetPhysicsMaterial(Serialize::PPtr<Assets::PhysicsMaterial> value)
+void PhysicsColliderComponent::SetPhysicsMaterial(ObjectRef<PhysicsMaterial> value)
 { if(physicsMaterial!=value) { physicsMaterial=value; MarkDirty(); } }
-void PhysicsColliderComponent::SetCollisionMesh(Serialize::PPtr<Assets::CollisionMeshAsset> value)
+void PhysicsColliderComponent::SetCollisionMesh(ObjectRef<CollisionMeshAsset> value)
 { if(collisionMesh!=value) { collisionMesh=value; MarkDirty(); } }
-void PhysicsColliderComponent::SetShapeResource(Serialize::PPtr<Assets::PhysicsShapeAsset> value)
+void PhysicsColliderComponent::SetShapeResource(ObjectRef<PhysicsShapeAsset> value)
 { if(shapeResource!=value) { shapeResource=value; MarkDirty(); } }
 
 PhysicsColliderComponent::EColliderShape PhysicsColliderComponent::GetShape() const

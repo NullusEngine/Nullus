@@ -4,23 +4,24 @@
 #include <fstream>
 #include <unordered_map>
 #include <unordered_set>
-#include "Assets/AssetDatabaseFacade.h"
-#include "Assets/ArtifactDatabaseManifestUtils.h"
+#include "Assets/AssetDatabase.h"
+#include "Assets/ArtifactDatabasePatch.h"
 #include "Assets/AssetPath.h"
-#include "Assets/NativeArtifactContainer.h"
+#include "Assets/SerializedFile.h"
 #include "Core/EditorActions.h"
 #include "Core/EditorTaskProgressService.h"
 #include "Debug/Logger.h"
 #include "Rendering/Assets/DistanceFieldArtifact.h"
 #include "Rendering/Assets/SceneModelReader.h"
 #include "Rendering/Resources/Parsers/EModelParserFlags.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
-namespace df=NLS::Render::DistanceField;
-namespace ca=NLS::Core::Assets;
+namespace df = NLS::Render;
+namespace ca=NLS::Core;
 using Clock=std::chrono::steady_clock;
 std::mutex jobsMutex;
 std::unordered_map<std::string,std::shared_ptr<DistanceFieldBuildJob>> jobs;
@@ -59,10 +60,11 @@ DistanceFieldBuildResult DistanceFieldBuildService::Build(const DistanceFieldBui
     const auto meta=ca::AssetMeta::Load(ca::GetAssetMetaPath(sourcePath));
     if(!meta || meta->assetType!=ca::AssetType::ModelScene)return fail("Distance field builds require an imported source model");
     const auto roots=MakeProjectEditorAssetRoots(request.projectRoot);
-    AssetDatabaseFacade database(roots);
+    const auto databaseRoots = roots;
     const std::array<std::filesystem::path,1> known{sourcePath};
-    if(!database.RefreshKnownSourceAssets(known))return fail("Distance field source registration failed");
-    auto manifest=LoadArtifactManifestFromProjectArtifactDB(request.projectRoot,meta->id);
+    if (!NLS::Editor::AssetDatabase::RefreshKnownSourceAssets(known, databaseRoots))
+        return fail("Distance field source registration failed");
+    auto manifest=NLS::Core::ReadProjectArtifactManifest(request.projectRoot,meta->id);
     if(!manifest)return fail("Import this model once before building distance fields");
     const auto fingerprint=ca::ComputeModelImportSettingsFingerprint(*meta);
     const auto metaPath=ca::GetAssetMetaPath(sourcePath);
@@ -98,29 +100,31 @@ DistanceFieldBuildResult DistanceFieldBuildService::Build(const DistanceFieldBui
         for(const auto& dependency:manifest->dependencies)
             if(dependency.kind==ca::AssetDependencyKind::SourceFileHash &&
                 std::filesystem::path(dependency.value).lexically_normal().generic_string()==request.assetPath)
-                sourceMatches=dependency.hashOrVersion==ca::ComputeNativeArtifactPayloadHash(bytes);
+                sourceMatches=dependency.hashOrVersion==(dependency.hashOrVersion.starts_with("fnv1a64:")
+                    ? ca::ComputeSerializedFilePayloadHash(bytes)
+                    : ca::BuildArtifactStorageFileName(bytes.data(),bytes.size()));
         if(!sourceMatches)return fail("The source model changed. Import its geometry before migrating distance field metadata.");
-        Render::Assets::ImportedScene scene;
+        Render::ImportedScene scene;
         const auto extension=sourcePath.extension().string();++result.legacySourceReads;
         if(extension==".gltf" || extension==".glb")
-            scene=Render::Assets::ImportGltfSceneBytes(bytes,meta->id,sourcePath.stem().string(),Render::Assets::ReadSceneImportSettings(meta->settings));
+            scene=Render::ImportGltfSceneBytes(bytes,meta->id,sourcePath.stem().string(),Render::ReadSceneImportSettings(meta->settings));
         else
         {
-            std::vector<Render::Resources::Parsers::ParsedMeshData> parsed;std::vector<std::string> materials,dependencies;std::string error;
-            if(!Render::Assets::ReadModelSource(sourcePath,*meta,Render::Resources::Parsers::EModelParserFlags::TRIANGULATE,parsed,materials,dependencies,scene,error))return fail(error);
+            std::vector<NLS::Render::ParsedMeshData> parsed;std::vector<std::string> materials,dependencies;std::string error;
+            if(!Render::ReadModelSource(sourcePath,*meta,NLS::Render::EModelParserFlags::TRIANGULATE,parsed,materials,dependencies,scene,error))return fail(error);
         }
-        std::map<std::string,Render::Assets::MeshArtifactData> meshes;
+        std::map<std::string,Render::MeshArtifactData> meshes;
         for(const auto& artifact:manifest->subAssets)if(artifact.artifactType==ca::ArtifactType::Mesh)
         {
             if(cancel.IsCancellationRequested())return fail("Distance field build cancelled");
-            auto bundle=Render::Assets::LoadMeshArtifactBundle(resolve(artifact));
+            auto bundle=Render::LoadMeshArtifactBundle(resolve(artifact));
             if(!bundle || bundle->lodResources.empty())return fail("The model's published LOD0 could not be loaded");
             meshes.emplace(artifact.subAssetKey,std::move(bundle->lodResources.front().mesh));
         }
         input=df::DescribeDistanceFieldSource(scene,meshes);
         const std::vector<ca::ArtifactPayload> description{df::DistanceFieldSourcePayload(*input)};
         const auto publicationStart=Clock::now();
-        auto patched=database.PublishDistanceFieldArtifactPatch(request.assetPath,expectedSource,fingerprint,expectedSettings,description,{},&cancel);
+        auto patched = NLS::Editor::AssetDatabase::PublishDistanceFieldArtifactPatch(request.assetPath, expectedSource, fingerprint, expectedSettings, description, {}, &cancel, databaseRoots);
         result.publicationMs+=std::chrono::duration<double,std::milli>(Clock::now()-publicationStart).count();
         if(!patched)return fail("Distance field source changed while its metadata was being migrated");
         manifest=std::move(patched);expectedSource=df::DistanceFieldSourceManifestIdentity(*manifest);++result.publications;
@@ -129,7 +133,7 @@ DistanceFieldBuildResult DistanceFieldBuildService::Build(const DistanceFieldBui
     {
         std::vector<std::string> removed;
         for(const auto& artifact:manifest->subAssets)if(artifact.artifactType==ca::ArtifactType::MeshDistanceField)removed.push_back(artifact.subAssetKey);
-        if(!removed.empty() && !database.PublishDistanceFieldArtifactPatch(request.assetPath,expectedSource,fingerprint,expectedSettings,{},removed,&cancel))
+        if (!removed.empty() && !NLS::Editor::AssetDatabase::PublishDistanceFieldArtifactPatch(request.assetPath, expectedSource, fingerprint, expectedSettings, {}, removed, &cancel, databaseRoots))
             return fail("Distance field disable was superseded by another source update");
         result.success=true;result.totalMs=elapsed();return result;
     }
@@ -137,14 +141,15 @@ DistanceFieldBuildResult DistanceFieldBuildService::Build(const DistanceFieldBui
     options.kernel.cacheRoot=request.projectRoot/"Library/DistanceFieldCache";options.kernel.forceRebuild=request.forceRebuild;
     options.kernel.mipMask=request.mipMask;options.includeFallbacks=request.includeFallbacks;options.previousManifest=&*manifest;
     const auto meshEntries=*manifest;
-    options.loadMesh=[&](const std::string& key)->std::optional<Render::Assets::MeshArtifactData>
+    options.loadMesh=[&](const std::string& key)->std::optional<Render::MeshArtifactData>
     {
         const auto* entry=meshEntries.FindSubAsset(key);if(!entry || entry->artifactType!=ca::ArtifactType::Mesh)return {};
-        auto bundle=Render::Assets::LoadMeshArtifactBundle(resolve(*entry));
+        auto bundle=Render::LoadMeshArtifactBundle(resolve(*entry));
         if(!bundle || bundle->lodResources.empty())return {};return std::move(bundle->lodResources.front().mesh);
     };
     options.readArtifact=[&](const ca::ImportedArtifact& artifact){return Read(resolve(artifact));};
-    options.artifactExists=[&](const ca::ImportedArtifact& artifact){std::error_code error;return std::filesystem::is_regular_file(resolve(artifact),error);};
+    // The error_code was declared inside the lambda and discarded: it only bought the non-throwing form.
+    options.artifactExists=[&](const ca::ImportedArtifact& artifact){return NLS::Core::FilesystemQuery::IsRegularFile(resolve(artifact)).value;};
     options.progress=std::move(progress);
     std::map<std::string,ca::ArtifactPayload> pending;
     std::unordered_set<std::string> pendingRemovals;
@@ -159,7 +164,7 @@ DistanceFieldBuildResult DistanceFieldBuildService::Build(const DistanceFieldBui
         for(auto& [key,payload]:pending)payloads.push_back(std::move(payload));
         const std::vector<std::string> removed(pendingRemovals.begin(),pendingRemovals.end());
         const auto publicationStart=Clock::now();
-        auto patched=database.PublishDistanceFieldArtifactPatch(request.assetPath,expectedSource,fingerprint,expectedSettings,payloads,removed,&cancel);
+        auto patched = NLS::Editor::AssetDatabase::PublishDistanceFieldArtifactPatch(request.assetPath, expectedSource, fingerprint, expectedSettings, payloads, removed, &cancel, databaseRoots);
         result.publicationMs+=std::chrono::duration<double,std::milli>(Clock::now()-publicationStart).count();
         if(!patched)return false;
         manifest=std::move(patched);expectedSource=df::DistanceFieldSourceManifestIdentity(*manifest);++result.publications;
@@ -192,7 +197,7 @@ DistanceFieldBuildResult DistanceFieldBuildService::Build(const DistanceFieldBui
 std::shared_ptr<DistanceFieldBuildJob> DistanceFieldBuildService::Queue(DistanceFieldBuildRequest request,
     std::function<void(bool,std::string)> completion)
 {
-    if(!NLS::Core::ServiceLocator::Contains<Core::EditorActions>())return {};
+    if(!NLS::Core::ServiceLocator::Contains<EditorActions>())return {};
     const auto meta=ca::AssetMeta::Load(ca::GetAssetMetaPath(request.projectRoot/request.assetPath));if(!meta)return {};
     const auto settings=df::ReadDistanceFieldBuildSettings(meta->settings,request.projectRoot);
     const auto signature=request.sourceIdentityHint+"/"+meta->id.ToString()+"/"+std::to_string(df::BuilderVersion)+"/"+
@@ -206,8 +211,8 @@ std::shared_ptr<DistanceFieldBuildJob> DistanceFieldBuildService::Queue(Distance
         if(current && current->running.load())current->cancelled=true;
         current=job;
     }
-    auto task=Core::TryBeginEditorTask("Build distance fields",request.assetPath,0.f,[weak=std::weak_ptr(job)]{if(auto job=weak.lock())job->cancelled=true;});
-    const bool queued=NLS::Core::ServiceLocator::Get<Core::EditorActions>().TrackBackgroundTask([request=std::move(request),job,task,completion=std::move(completion)]()mutable
+    auto task=TryBeginEditorTask("Build distance fields",request.assetPath,0.f,[weak=std::weak_ptr(job)]{if(auto job=weak.lock())job->cancelled=true;});
+    const bool queued=NLS::Core::ServiceLocator::Get<EditorActions>().TrackBackgroundTask([request=std::move(request),job,task,completion=std::move(completion)]()mutable
     {
         DistanceFieldBuildResult result;
         try
@@ -225,17 +230,17 @@ std::shared_ptr<DistanceFieldBuildJob> DistanceFieldBuildService::Queue(Distance
         NLS_LOG_INFO("[DistanceFieldBuild] asset="+request.assetPath+" success="+std::to_string(success)+" sourceReads="+std::to_string(result.legacySourceReads)+
             " builtMips="+std::to_string(result.model.stats.builtMips)+" cachedMips="+std::to_string(result.model.stats.cachedMips)+
             " currentMips="+std::to_string(result.model.skippedMips)+" firstCoarseMs="+std::to_string(result.firstCoarseMs)+" totalMs="+std::to_string(result.totalMs)+" "+error);
-        task.Finish(success?Core::EditorTaskState::Succeeded:job->cancelled.load()?Core::EditorTaskState::Cancelled:Core::EditorTaskState::Failed,error);
+        task.Finish(success?EditorTaskState::Succeeded:job->cancelled.load()?EditorTaskState::Cancelled:EditorTaskState::Failed,error);
         {std::lock_guard lock(job->mutex);job->result=std::move(result);}job->running.store(false,std::memory_order_release);
-        if(NLS::Core::ServiceLocator::Contains<Core::EditorActions>())
-            NLS::Core::ServiceLocator::Get<Core::EditorActions>().DelayAction([completion=std::move(completion),success,error]()mutable{if(completion)completion(success,error);});
+        if(NLS::Core::ServiceLocator::Contains<EditorActions>())
+            NLS::Core::ServiceLocator::Get<EditorActions>().DelayAction([completion=std::move(completion),success,error]()mutable{if(completion)completion(success,error);});
     });
     if(!queued)
-    {job->cancelled=true;job->running=false;task.Finish(Core::EditorTaskState::Failed,"The background task queue is full");return {};}
+    {job->cancelled=true;job->running=false;task.Finish(EditorTaskState::Failed,"The background task queue is full");return {};}
     return job;
 }
 bool DistanceFieldBuildService::CanSchedule()
-{return NLS::Core::ServiceLocator::Contains<Core::EditorActions>();}
+{return NLS::Core::ServiceLocator::Contains<EditorActions>();}
 bool DistanceFieldBuildService::IsBuilding(const std::filesystem::path& root,const std::string& path)
 {
     std::lock_guard lock(jobsMutex);const auto it=jobs.find(JobKey(root,path));return it!=jobs.end() && it->second->running.load(std::memory_order_acquire);

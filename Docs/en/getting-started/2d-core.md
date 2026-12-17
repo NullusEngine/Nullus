@@ -1,6 +1,6 @@
 # 2D Core Authoring Entry Point
 
-This page covers the implemented entry points of Phase 1. The actual acceptance status of building, automated tests, visible editor operations, and standalone publishing is recorded in `Docs/Plans/2D/Progress.md`; the later authoring tools still follow the feature matrix.
+This page covers the 2D Core authoring entry points. Build, automated tests, visible editor operations, and standalone publishing must be run separately; the later authoring tools are described by the [feature status matrix](../roadmap/index.md).
 
 ## Creating a Project and a Scene
 
@@ -51,6 +51,8 @@ For an unmodified 2D Core template build, run:
 Tools\2D\ValidateTemplatePlayer.ps1 -ProductDirectory "<product directory>" -EvidenceDirectory "<a new evidence directory>" -HideSpriteAuthoringSources
 ```
 
+The script checks the Sprite, texture and shader entries using `loaderId` in a v1 runtime manifest or the packaged file, local ID and sub-asset key in v2. For a renamed executable, pass its packaged file name with `-PlayerExecutable "SpriteDemo.exe"`.
+
 This Windows/DX12 check stores the actually rendered PNGs, the logs, and an `evidence.json`. It checks one visible Sprite draw, the script host initialization, the native module paths, and that source images are not published with the content package, and it hides the Sprite shader authoring files during the check. It does not replace the real mouse acceptance of the editor or the verification on other platforms.
 
 Existing scenes can pass `-ExpectedSubmittedSprites`, `-ExpectedVisibleSprites`, and `-ExpectedStartScene` to avoid rewriting the scene for acceptance. Visible Sprites still have to share one batch.
@@ -77,4 +79,4 @@ Tools\2D\ValidateSpriteBenchmark.ps1 -ProductDirectory "<product directory>" -Be
 
 This script copies the product into a temporary directory, replaces the start scene of the copy, and checks 10,000 Sprites, one batch, one draw, and the actual GPU readback. It keeps the original product and the project. The recorded total time covers startup, loading, drawing, readback, and exit, and it does not represent a stable frame time or a performance percentile.
 
-The entry points and the acceptance of the Sprite Editor, Atlas, Pixel Perfect, Physics2D, Tilemap, frame-by-frame animation, 2D lighting, and the advanced authoring capabilities are completed in the later phases; see the full feature matrix in `Docs/Plans/2D/FeatureMatrix.md`.
+The entry points for the Sprite Editor, Atlas, Pixel Perfect, Physics2D, Tilemap, frame-by-frame animation, 2D lighting, and the advanced authoring capabilities are completed in later phases; see the [feature status matrix](../roadmap/index.md).

@@ -4,7 +4,7 @@ nls_add_runtime_target(
   LIBS
     TracyClient
   APPEND_INCLUDE_DIR
-    ${NLS_ThirdParty_DIR}
+    ${NLS_ThirdParty_INCLUDE_DIR}
 )
 
 if(WIN32)

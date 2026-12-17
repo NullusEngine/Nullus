@@ -1,11 +1,12 @@
 #include "Engine/Assets/PlayerDescriptor.h"
+#include "Core/Filesystem/FileSystem.h"
 
 #include <Json/json.hpp>
 
 #include <fstream>
 #include <sstream>
 
-namespace NLS::Engine::Assets
+namespace NLS::Engine
 {
 namespace
 {
@@ -112,7 +113,7 @@ bool PlayerDescriptor::Save(const std::filesystem::path& path, std::string* erro
 {
     std::error_code directoryError;
     if (!path.parent_path().empty())
-        std::filesystem::create_directories(path.parent_path(), directoryError);
+        (void)NLS::Core::GetFileSystem().CreatePath(path.parent_path().string(), nullptr);
     std::ofstream output(path, std::ios::binary | std::ios::trunc);
     if (!output)
     {
@@ -188,4 +189,4 @@ std::vector<PlayerCompatibilityIssue> CheckPlayerCompatibility(
     }
     return issues;
 }
-} // namespace NLS::Engine::Assets
+} // namespace NLS::Engine

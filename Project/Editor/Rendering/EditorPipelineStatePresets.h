@@ -5,32 +5,32 @@
 #include "Rendering/Data/PipelineState.h"
 #include "Rendering/Utils/Conversions.h"
 
-namespace NLS::Editor::Rendering
+namespace NLS::Editor
 {
     template<typename T>
     concept PipelineStateProvider = requires(const T& value)
     {
-        { value.CreatePipelineState() } -> std::same_as<NLS::Render::Data::PipelineState>;
+        { value.CreatePipelineState() } -> std::same_as<NLS::Render::PipelineState>;
     };
 
-    inline NLS::Render::Data::PipelineState CreateEditorUnculledPipelineState(
-        NLS::Render::Data::PipelineState baseState)
+    inline NLS::Render::PipelineState CreateEditorUnculledPipelineState(
+        NLS::Render::PipelineState baseState)
     {
         baseState.culling = false;
         return baseState;
     }
 
     template<PipelineStateProvider T>
-    inline NLS::Render::Data::PipelineState CreateEditorUnculledPipelineState(
+    inline NLS::Render::PipelineState CreateEditorUnculledPipelineState(
         const T& renderer)
     {
         return CreateEditorUnculledPipelineState(renderer.CreatePipelineState());
     }
 
-    inline NLS::Render::Data::PipelineState CreateEditorOverlayPipelineState(
-        NLS::Render::Data::PipelineState baseState)
+    inline NLS::Render::PipelineState CreateEditorOverlayPipelineState(
+        NLS::Render::PipelineState baseState)
     {
-        baseState.rasterizationMode = NLS::Render::Settings::ERasterizationMode::FILL;
+        baseState.rasterizationMode = NLS::Render::ERasterizationMode::FILL;
         baseState.depthWriting = false;
         baseState.depthTest = false;
         baseState.culling = false;
@@ -38,42 +38,42 @@ namespace NLS::Editor::Rendering
     }
 
     template<PipelineStateProvider T>
-    inline NLS::Render::Data::PipelineState CreateEditorOverlayPipelineState(
+    inline NLS::Render::PipelineState CreateEditorOverlayPipelineState(
         const T& renderer)
     {
         return CreateEditorOverlayPipelineState(renderer.CreatePipelineState());
     }
 
-    inline NLS::Render::Data::PipelineState CreateEditorTransparentOverlayPipelineState(
-        NLS::Render::Data::PipelineState baseState)
+    inline NLS::Render::PipelineState CreateEditorTransparentOverlayPipelineState(
+        NLS::Render::PipelineState baseState)
     {
         baseState = CreateEditorOverlayPipelineState(baseState);
         baseState.blending = true;
         return baseState;
     }
 
-    inline NLS::Render::Data::PipelineState CreateEditorCameraIconPipelineState(
-        NLS::Render::Data::PipelineState baseState)
+    inline NLS::Render::PipelineState CreateEditorCameraIconPipelineState(
+        NLS::Render::PipelineState baseState)
     {
         baseState = CreateEditorOverlayPipelineState(baseState);
         baseState.depthTest = true;
         baseState.depthWriting = true;
-        baseState.depthFunc = NLS::Render::Settings::EComparaisonAlgorithm::LESS;
+        baseState.depthFunc = NLS::Render::EComparaisonAlgorithm::LESS;
         baseState.blending = false;
         baseState.culling = true;
-        baseState.cullFace = NLS::Render::Settings::ECullFace::BACK;
+        baseState.cullFace = NLS::Render::ECullFace::BACK;
         return baseState;
     }
 
     template<PipelineStateProvider T>
-    inline NLS::Render::Data::PipelineState CreateEditorTransparentOverlayPipelineState(
+    inline NLS::Render::PipelineState CreateEditorTransparentOverlayPipelineState(
         const T& renderer)
     {
         return CreateEditorTransparentOverlayPipelineState(renderer.CreatePipelineState());
     }
 
-    inline NLS::Render::Data::PipelineState CreateEditorGridPipelineState(
-        NLS::Render::Data::PipelineState baseState)
+    inline NLS::Render::PipelineState CreateEditorGridPipelineState(
+        NLS::Render::PipelineState baseState)
     {
         baseState = CreateEditorUnculledPipelineState(baseState);
         baseState.depthWriting = false;
@@ -82,14 +82,14 @@ namespace NLS::Editor::Rendering
     }
 
     template<PipelineStateProvider T>
-    inline NLS::Render::Data::PipelineState CreateEditorGridPipelineState(
+    inline NLS::Render::PipelineState CreateEditorGridPipelineState(
         const T& renderer)
     {
         return CreateEditorGridPipelineState(renderer.CreatePipelineState());
     }
 
-    inline NLS::Render::Data::PipelineState CreateEditorDebugLinePipelineState(
-        NLS::Render::Data::PipelineState baseState)
+    inline NLS::Render::PipelineState CreateEditorDebugLinePipelineState(
+        NLS::Render::PipelineState baseState)
     {
         baseState = CreateEditorUnculledPipelineState(baseState);
         baseState.depthWriting = false;
@@ -97,49 +97,49 @@ namespace NLS::Editor::Rendering
     }
 
     template<PipelineStateProvider T>
-    inline NLS::Render::Data::PipelineState CreateEditorDebugLinePipelineState(
+    inline NLS::Render::PipelineState CreateEditorDebugLinePipelineState(
         const T& renderer)
     {
         return CreateEditorDebugLinePipelineState(renderer.CreatePipelineState());
     }
 
-    inline NLS::Render::Data::PipelineState CreateEditorNoDepthPipelineState(
-        NLS::Render::Data::PipelineState baseState)
+    inline NLS::Render::PipelineState CreateEditorNoDepthPipelineState(
+        NLS::Render::PipelineState baseState)
     {
         baseState.depthTest = false;
         return baseState;
     }
 
     template<PipelineStateProvider T>
-    inline NLS::Render::Data::PipelineState CreateEditorNoDepthPipelineState(
+    inline NLS::Render::PipelineState CreateEditorNoDepthPipelineState(
         const T& renderer)
     {
         return CreateEditorNoDepthPipelineState(renderer.CreatePipelineState());
     }
 
-    inline NLS::Render::Data::PipelineState CreateEditorOutlineStencilPipelineState(
-        NLS::Render::Data::PipelineState baseState,
+    inline NLS::Render::PipelineState CreateEditorOutlineStencilPipelineState(
+        NLS::Render::PipelineState baseState,
         uint32_t stencilMask,
         int32_t stencilReference)
     {
-        baseState.rasterizationMode = NLS::Render::Settings::ERasterizationMode::FILL;
+        baseState.rasterizationMode = NLS::Render::ERasterizationMode::FILL;
         baseState.stencilTest = true;
         baseState.stencilWriteMask = stencilMask;
         baseState.stencilFuncRef = stencilReference;
         baseState.stencilFuncMask = stencilMask;
-        baseState.stencilOpFail = NLS::Render::Settings::EOperation::REPLACE;
-        baseState.depthOpFail = NLS::Render::Settings::EOperation::REPLACE;
-        baseState.bothOpFail = NLS::Render::Settings::EOperation::REPLACE;
+        baseState.stencilOpFail = NLS::Render::EOperation::REPLACE;
+        baseState.depthOpFail = NLS::Render::EOperation::REPLACE;
+        baseState.bothOpFail = NLS::Render::EOperation::REPLACE;
         baseState.colorWriting.mask = 0x00;
         baseState.depthTest = false;
         baseState.depthWriting = false;
         baseState.culling = true;
-        baseState.cullFace = NLS::Render::Settings::ECullFace::BACK;
+        baseState.cullFace = NLS::Render::ECullFace::BACK;
         return baseState;
     }
 
     template<PipelineStateProvider T>
-    inline NLS::Render::Data::PipelineState CreateEditorOutlineStencilPipelineState(
+    inline NLS::Render::PipelineState CreateEditorOutlineStencilPipelineState(
         const T& renderer,
         uint32_t stencilMask,
         int32_t stencilReference)
@@ -147,29 +147,29 @@ namespace NLS::Editor::Rendering
         return CreateEditorOutlineStencilPipelineState(renderer.CreatePipelineState(), stencilMask, stencilReference);
     }
 
-    inline NLS::Render::Data::PipelineState CreateEditorOutlineStrokePipelineState(
-        NLS::Render::Data::PipelineState baseState,
+    inline NLS::Render::PipelineState CreateEditorOutlineStrokePipelineState(
+        NLS::Render::PipelineState baseState,
         int32_t stencilReference,
         uint32_t stencilMask,
         float thickness)
     {
         baseState.stencilTest = true;
-        baseState.stencilOpFail = NLS::Render::Settings::EOperation::KEEP;
-        baseState.depthOpFail = NLS::Render::Settings::EOperation::KEEP;
-        baseState.bothOpFail = NLS::Render::Settings::EOperation::REPLACE;
-        baseState.stencilFuncOp = NLS::Render::Settings::EComparaisonAlgorithm::NOTEQUAL;
+        baseState.stencilOpFail = NLS::Render::EOperation::KEEP;
+        baseState.depthOpFail = NLS::Render::EOperation::KEEP;
+        baseState.bothOpFail = NLS::Render::EOperation::REPLACE;
+        baseState.stencilFuncOp = NLS::Render::EComparaisonAlgorithm::NOTEQUAL;
         baseState.stencilFuncRef = stencilReference;
         baseState.stencilFuncMask = stencilMask;
         baseState.stencilWriteMask = 0x00;
-        baseState.rasterizationMode = NLS::Render::Settings::ERasterizationMode::LINE;
-        baseState.lineWidthPow2 = NLS::Render::Utils::Conversions::FloatToPow2(thickness);
+        baseState.rasterizationMode = NLS::Render::ERasterizationMode::LINE;
+        baseState.lineWidthPow2 = NLS::Render::FloatToPow2(thickness);
         baseState.depthTest = false;
         baseState.depthWriting = false;
         return baseState;
     }
 
     template<PipelineStateProvider T>
-    inline NLS::Render::Data::PipelineState CreateEditorOutlineStrokePipelineState(
+    inline NLS::Render::PipelineState CreateEditorOutlineStrokePipelineState(
         const T& renderer,
         int32_t stencilReference,
         uint32_t stencilMask,
@@ -178,29 +178,29 @@ namespace NLS::Editor::Rendering
         return CreateEditorOutlineStrokePipelineState(renderer.CreatePipelineState(), stencilReference, stencilMask, thickness);
     }
 
-    inline NLS::Render::Data::PipelineState CreateEditorOutlineShellPipelineState(
-        NLS::Render::Data::PipelineState baseState,
+    inline NLS::Render::PipelineState CreateEditorOutlineShellPipelineState(
+        NLS::Render::PipelineState baseState,
         int32_t stencilReference,
         uint32_t stencilMask)
     {
         baseState.stencilTest = true;
-        baseState.stencilOpFail = NLS::Render::Settings::EOperation::KEEP;
-        baseState.depthOpFail = NLS::Render::Settings::EOperation::KEEP;
-        baseState.bothOpFail = NLS::Render::Settings::EOperation::REPLACE;
-        baseState.stencilFuncOp = NLS::Render::Settings::EComparaisonAlgorithm::NOTEQUAL;
+        baseState.stencilOpFail = NLS::Render::EOperation::KEEP;
+        baseState.depthOpFail = NLS::Render::EOperation::KEEP;
+        baseState.bothOpFail = NLS::Render::EOperation::REPLACE;
+        baseState.stencilFuncOp = NLS::Render::EComparaisonAlgorithm::NOTEQUAL;
         baseState.stencilFuncRef = stencilReference;
         baseState.stencilFuncMask = stencilMask;
         baseState.stencilWriteMask = 0x00;
-        baseState.rasterizationMode = NLS::Render::Settings::ERasterizationMode::FILL;
+        baseState.rasterizationMode = NLS::Render::ERasterizationMode::FILL;
         baseState.depthTest = true;
         baseState.depthWriting = false;
         baseState.culling = true;
-        baseState.cullFace = NLS::Render::Settings::ECullFace::FRONT;
+        baseState.cullFace = NLS::Render::ECullFace::FRONT;
         return baseState;
     }
 
     template<PipelineStateProvider T>
-    inline NLS::Render::Data::PipelineState CreateEditorOutlineShellPipelineState(
+    inline NLS::Render::PipelineState CreateEditorOutlineShellPipelineState(
         const T& renderer,
         int32_t stencilReference,
         uint32_t stencilMask)

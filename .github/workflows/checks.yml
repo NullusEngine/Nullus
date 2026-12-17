@@ -1,0 +1,129 @@
+name: Checks
+
+# Lightweight policy and asset checks that need no compiler. They used to be
+# three separate workflows (namespace policy, icons, input validation); they are
+# one workflow with independent jobs so a failure in one does not hide the
+# others.
+#
+# These are fast gates only. Performance and allocation benchmarks are not part
+# of CI; run them locally.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  namespaces:
+    name: Namespace policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Check for deep namespace declarations
+        run: python Tools/Verify/namespaces.py --baseline --list
+
+      - name: Report migration status
+        if: always()
+        run: |
+          {
+            echo "### Namespace policy"
+            echo ""
+            echo "- Rule: at most two segments, \`NLS::<Module>\`"
+            echo "- Accepted baseline violations: $(grep -vc '^#' Tools/Verify/namespace_baseline.txt || echo 0) (must stay 0)"
+            echo "- New violations: see the check above"
+            echo ""
+            echo "Rule: \`Docs/en/architecture/modules.md#namespaces\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  icons:
+    name: Icons
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Validate manifest and generated files
+        run: python Tools/Icons/validate_icons.py --baseline-ref origin/main
+
+      - name: Check generated assets and code are reproducible
+        run: python Tools/Icons/iconbaker.py --check
+
+  input:
+    name: Input behavior (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux window backend dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libwayland-dev libwayland-bin wayland-protocols \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+            libxext-dev libxkbcommon-dev libgl1-mesa-dev
+
+      - name: Configure input behavior checks
+        run: |
+          set -euo pipefail
+          options=(-DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON)
+          if [[ "$RUNNER_OS" == 'Windows' ]]; then
+            options+=(-G 'Visual Studio 17 2022' -A x64)
+          fi
+          cmake -S Tests/Performance/Input -B build/input-ci "${options[@]}"
+
+      - name: Build behavior test targets
+        run: |
+          set -euo pipefail
+          cmake --build build/input-ci --config Release --parallel 2 --target NullusInputReleaseTests 2>&1 | tee build/input-ci/build.log
+
+      - name: Run behavior checks
+        run: |
+          set -euo pipefail
+          ctest --test-dir build/input-ci -C Release -V -L input -LE performance --output-junit "$PWD/build/input-ci/results.xml" 2>&1 | tee build/input-ci/tests.log
+
+      - name: Upload input validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: input-validation-${{ matrix.os }}
+          path: |
+            build/input-ci/build.log
+            build/input-ci/tests.log
+            build/input-ci/results.xml
+            build/input-ci/Testing/Temporary/LastTest.log
+          if-no-files-found: warn

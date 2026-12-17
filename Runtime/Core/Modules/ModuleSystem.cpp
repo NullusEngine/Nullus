@@ -4,8 +4,10 @@
 #include <stdexcept>
 #include <utility>
 #include <cstdio>
+#include <deque>
+#include <future>
 
-namespace NLS::Core::Modules
+namespace NLS::Core
 {
 ExecutionGuard::ExecutionGuard(std::shared_ptr<ModuleScope> scope) : m_scope(std::move(scope)) {}
 ExecutionGuard::ExecutionGuard(ExecutionGuard&& other) noexcept : m_scope(std::move(other.m_scope)) {}
@@ -15,7 +17,14 @@ ExecutionGuard& ExecutionGuard::operator=(ExecutionGuard&& other) noexcept
     return *this;
 }
 ExecutionGuard::~ExecutionGuard() { if (m_scope) m_scope->Leave(); }
-ModuleScope::ModuleScope(std::string id) : m_id(std::move(id)) {}
+ModuleScope::ModuleScope(std::string id,std::string fingerprint) : m_id(std::move(id)), m_implementationFingerprint(std::move(fingerprint)) {}
+ModuleScope::~ModuleScope() = default;
+void ModuleScope::ExtendImplementationFingerprint(std::string_view fingerprint)
+{
+    std::lock_guard lock(m_mutex);
+    if (m_committed || !m_accepting) throw std::logic_error("implementation identity must be bound before startup commits");
+    m_implementationFingerprint+=':'; m_implementationFingerprint+=fingerprint;
+}
 ExecutionGuard ModuleScope::Enter(bool startupWork)
 {
     std::lock_guard lock(m_mutex);
@@ -64,7 +73,7 @@ void ModuleScope::Quiesce()
 }
 void ModuleScope::Revoke()
 {
-    std::vector<std::function<void()>> actions;
+    NLS::Vector<std::function<void()>, NLS::Base::AllocationCategory::Engine> actions;
     {
         std::lock_guard lock(m_mutex);
         if (m_revoked) return;
@@ -88,7 +97,7 @@ bool ModuleScope::IsDrained() const
 }
 bool ModuleScope::Cleanup()
 {
-    std::vector<std::function<void()>> actions;
+    NLS::Vector<std::function<void()>, NLS::Base::AllocationCategory::Engine> actions;
     {
         std::lock_guard lock(m_mutex);
         if (!m_cleaned) { m_cleaned = true; actions.swap(m_cleanups); }
@@ -109,6 +118,15 @@ struct ExtensionEntry
     std::function<void(ExtensionCall&)> callback;
     std::atomic<bool> visible{true};
     std::atomic_bool reportedError{false};
+    std::thread::id thread=std::this_thread::get_id();
+};
+struct ExtensionRequest
+{
+    ExtensionLease lease;
+    std::string input;
+    ExtensionCall call;
+    std::promise<bool> completion;
+    std::atomic_bool cancelled{false}, started{false};
 };
 struct RegistryState
 {
@@ -116,6 +134,11 @@ struct RegistryState
     uint64_t next = 1;
     std::atomic<uint64_t> revision{0};
     std::map<uint64_t, std::shared_ptr<ExtensionEntry>> entries;
+    std::thread::id thread=std::this_thread::get_id();
+    std::mutex requestMutex;
+    bool acceptingRequests=true;
+    std::deque<std::shared_ptr<ExtensionRequest>> requests;
+    std::function<bool(std::function<void()>)> schedule;
     void Remove(uint64_t key)
     {
         std::shared_ptr<ExtensionEntry> removed;
@@ -130,6 +153,19 @@ struct RegistryState
         // Destructors can call back into the host; never run them under its lock.
     }
 };
+void PumpRequests(const std::shared_ptr<RegistryState>& state)
+{
+    if (std::this_thread::get_id()!=state->thread) return;
+    std::deque<std::shared_ptr<ExtensionRequest>> requests;
+    { std::lock_guard lock(state->requestMutex); requests.swap(state->requests); }
+    for (auto& request : requests)
+    {
+        request->started=true;
+        const bool current=!request->call.expectedRegistryRevision || request->call.expectedRegistryRevision==state->revision.load();
+        const bool success=current && !request->cancelled.load() && request->lease.Invoke(request->call);
+        request->lease={}; request->completion.set_value(success);
+    }
+}
 }
 RegistrationToken::RegistrationToken(RegistrationToken&& other) noexcept
     : m_registry(std::move(other.m_registry)), m_key(std::exchange(other.m_key, 0)) {}
@@ -151,11 +187,11 @@ ExtensionLease& ExtensionLease::operator=(ExtensionLease&& other) noexcept
     if (this != &other) { Reset(); m_entry = std::move(other.m_entry); } return *this;
 }
 ExtensionLease::~ExtensionLease() { Reset(); }
-void ExtensionLease::Reset() { if (m_entry) { m_entry->owner->ReleaseLease(); m_entry.reset(); } }
+void ExtensionLease::Reset() { if (m_entry) { auto owner=m_entry->owner; m_entry.reset(); owner->ReleaseLease(); } }
 const ExtensionDescriptor* ExtensionLease::Descriptor() const { return m_entry ? &m_entry->descriptor : nullptr; }
 bool ExtensionLease::Invoke(ExtensionCall& call) const
 {
-    if (!m_entry || !m_entry->visible) return false;
+    if (!m_entry || !m_entry->visible || std::this_thread::get_id()!=m_entry->thread) return false;
     auto guard = m_entry->owner->Enter();
     if (!guard || !m_entry->visible) return false;
     try { m_entry->callback(call); return true; }
@@ -170,11 +206,13 @@ ExtensionRegistry::ExtensionRegistry() : m_state(std::make_shared<Detail::Regist
 RegistrationToken ExtensionRegistry::Register(const std::shared_ptr<ModuleScope>& owner,
     ExtensionDescriptor descriptor, std::function<void(ExtensionCall&)> callback)
 {
-    if (!owner || descriptor.id.empty() || descriptor.kind.empty() || !callback)
+    if (!owner || descriptor.id.empty() || descriptor.kind.empty() || !callback || std::this_thread::get_id()!=m_state->thread)
         throw std::invalid_argument("invalid extension registration");
     RegistrationToken token;
     auto entry = std::make_shared<Detail::ExtensionEntry>();
     entry->owner = owner; entry->descriptor = std::move(descriptor); entry->callback = std::move(callback);
+    entry->descriptor.implementationFingerprint=owner->ImplementationFingerprint();
+    entry->descriptor.ownerModule=owner->Id();
     {
         std::lock_guard lock(m_state->mutex);
         for (const auto& [key, existing] : m_state->entries)
@@ -215,6 +253,54 @@ std::vector<ExtensionLease> ExtensionRegistry::FindKind(const std::string& kind)
 }
 size_t ExtensionRegistry::Count() const { std::lock_guard lock(m_state->mutex); return m_state->entries.size(); }
 uint64_t ExtensionRegistry::Revision() const { return m_state->revision.load(); }
+bool ExtensionRegistry::Dispatch(const std::string& id,ExtensionCall& call,const std::atomic_bool* cancel)
+{
+    if (call.input.size()>1024*1024 || (cancel && cancel->load()) ||
+        (call.expectedRegistryRevision && call.expectedRegistryRevision!=m_state->revision.load())) return false;
+    if (std::this_thread::get_id()==m_state->thread)
+    { auto lease=Find(id); return lease.Invoke(call); }
+    auto request=std::make_shared<Detail::ExtensionRequest>();
+    request->lease=Find(id); if (!request->lease) return false;
+    request->input=call.input; request->call={call.event,call.deltaSeconds,call.value,request->input,{}};
+    request->call.expectedRegistryRevision=call.expectedRegistryRevision;
+    auto result=request->completion.get_future();
+    std::function<bool(std::function<void()>)> schedule;
+    { std::lock_guard lock(m_state->requestMutex); if (!m_state->acceptingRequests || m_state->requests.size()>=1024) return false;
+      m_state->requests.push_back(request); schedule=m_state->schedule; }
+    if (schedule)
+    {
+        const auto weak=std::weak_ptr<Detail::RegistryState>(m_state);
+        try { (void)schedule([weak] { if (auto state=weak.lock()) Detail::PumpRequests(state); }); } catch (...) {}
+    }
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+    while (result.wait_for(std::chrono::milliseconds(10))!=std::future_status::ready)
+    {
+        if ((cancel && cancel->load()) || std::chrono::steady_clock::now()>=deadline)
+        {
+            request->cancelled=true;
+            // Once a callback starts, its borrowed build/import inputs must
+            // remain alive until it returns, including cancellation paths.
+            if (!request->started.load()) return false;
+        }
+    }
+    const auto success=result.get();
+    if (success) { call.value=request->call.value; call.output=std::move(request->call.output); }
+    return success;
+}
+void ExtensionRegistry::PumpRequests()
+{
+    Detail::PumpRequests(m_state);
+}
+void ExtensionRegistry::SetRequestScheduler(std::function<bool(std::function<void()>)> schedule)
+{ std::lock_guard lock(m_state->requestMutex); m_state->schedule=std::move(schedule); }
+void ExtensionRegistry::CancelPendingRequests()
+{
+    std::deque<std::shared_ptr<Detail::ExtensionRequest>> requests;
+    { std::lock_guard lock(m_state->requestMutex); m_state->acceptingRequests=false; requests.swap(m_state->requests); }
+    for (auto& request : requests) { request->cancelled=true; request->lease={}; request->completion.set_value(false); }
+}
+void ExtensionRegistry::OpenRequests()
+{ std::lock_guard lock(m_state->requestMutex); m_state->acceptingRequests=true; }
 
 struct ModuleManager::Record
 {
@@ -228,7 +314,7 @@ struct ModuleManager::Record
     std::chrono::steady_clock::time_point deadline{};
 };
 ModuleManager::ModuleManager(ExtensionRegistry& extensions, HostKind host)
-    : m_extensions(extensions), m_host(host), m_thread(std::this_thread::get_id()) {}
+    : m_extensions(extensions), m_host(host), m_thread(std::this_thread::get_id()) { m_extensions.OpenRequests(); }
 ModuleManager::~ModuleManager()
 {
     ShutdownAll();
@@ -287,7 +373,7 @@ bool ModuleManager::StartRecursive(const std::string& id, std::vector<std::strin
     if (r.state != ModuleState::Discovered && r.state != ModuleState::SafeToUnload)
     { m_error = "module cannot start in current state: " + id; return false; }
     for (const auto& dep : r.descriptor.dependencies) if (!StartRecursive(dep, started)) return false;
-    r.state = ModuleState::Starting; r.scope = std::make_shared<ModuleScope>(id);
+    r.state = ModuleState::Starting; r.scope = std::make_shared<ModuleScope>(id,r.descriptor.implementationFingerprint);
     r.failed = r.requested = r.stopped = r.blocked = r.explicitUnload = false;
     try
     {
@@ -385,6 +471,7 @@ void ModuleManager::Pump()
 }
 void ModuleManager::ShutdownAll()
 {
+    m_extensions.CancelPendingRequests();
     for (auto& [id, r] : m_records) if (r->scope && !r->blocked)
     {
         r->requested = true; r->scope->Quiesce();
@@ -407,5 +494,28 @@ std::vector<std::string> ModuleManager::Ids() const
 bool ModuleManager::HasPinnedModules() const
 {
     for (const auto& [id, r] : m_records) if (r->scope) return true; return false;
+}
+bool ModuleManager::CanReinitializeProject() const
+{
+    if (std::this_thread::get_id()!=m_thread) return false;
+    for (const auto& [id,r] : m_records)
+    {
+        if (r->state!=ModuleState::Running && r->state!=ModuleState::Discovered && r->state!=ModuleState::SafeToUnload) return false;
+        if (r->scope && !r->descriptor.supportsUnload && !r->descriptor.supportsProjectReinitialization) return false;
+    }
+    return true;
+}
+bool ModuleManager::ResetProjectInstances()
+{
+    if (std::this_thread::get_id()!=m_thread) return false;
+    for (const auto& [id,r] : m_records)
+        if (r->scope || (r->state!=ModuleState::SafeToUnload && r->state!=ModuleState::Discovered))
+        { m_error="old project module is not fully cleaned; restart required: "+id; return false; }
+    for (auto& [id,r] : m_records)
+    {
+        r->state=ModuleState::Discovered;
+        r->root=r->requested=r->failed=r->stopped=r->blocked=r->explicitUnload=false;
+    }
+    m_extensions.OpenRequests(); m_error.clear(); return true;
 }
 }

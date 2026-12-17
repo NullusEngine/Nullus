@@ -33,4 +33,5 @@
               Condition="'$(NullusUsePrebuiltScriptGenerator)' == 'true' and ('$(BuildingInsideVisualStudio)' != 'true' or '$(NullusForceScriptGenerator)' == 'true')" />
     <AdditionalFiles Include="$(NullusScriptApiManifest)" Condition="Exists('$(NullusScriptApiManifest)')" />
   </ItemGroup>
+  <Import Project="../Profiling/DeepProfile.targets" />
 </Project>

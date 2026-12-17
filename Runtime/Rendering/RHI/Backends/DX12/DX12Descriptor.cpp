@@ -1,4 +1,5 @@
 #include "Rendering/RHI/Backends/DX12/DX12Descriptor.h"
+#include "Containers/Vector.h"
 
 #include <algorithm>
 #include <bit>
@@ -28,7 +29,7 @@
 #undef CreateSemaphore
 #endif
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
 #if defined(_WIN32)
 	namespace
@@ -63,28 +64,28 @@ namespace NLS::Render::Backend
 			AppendNativeSamplerFloatKeyValue(key, desc.MaxLOD);
 		}
 
-		NLS::Render::RHI::DX12::DX12DescriptorRangeCategory ToDX12DescriptorRangeCategory(
-			NLS::Render::RHI::BindingType type)
+		NLS::Render::DX12DescriptorRangeCategory ToDX12DescriptorRangeCategory(
+			NLS::Render::BindingType type)
 		{
 			switch (type)
 			{
-			case NLS::Render::RHI::BindingType::UniformBuffer:
-				return NLS::Render::RHI::DX12::DX12DescriptorRangeCategory::ConstantBuffer;
-			case NLS::Render::RHI::BindingType::StructuredBuffer:
-			case NLS::Render::RHI::BindingType::Texture:
-				return NLS::Render::RHI::DX12::DX12DescriptorRangeCategory::ShaderResource;
-			case NLS::Render::RHI::BindingType::StorageBuffer:
-			case NLS::Render::RHI::BindingType::RWTexture:
-				return NLS::Render::RHI::DX12::DX12DescriptorRangeCategory::UnorderedAccess;
-			case NLS::Render::RHI::BindingType::Sampler:
+			case NLS::Render::BindingType::UniformBuffer:
+				return NLS::Render::DX12DescriptorRangeCategory::ConstantBuffer;
+			case NLS::Render::BindingType::StructuredBuffer:
+			case NLS::Render::BindingType::Texture:
+				return NLS::Render::DX12DescriptorRangeCategory::ShaderResource;
+			case NLS::Render::BindingType::StorageBuffer:
+			case NLS::Render::BindingType::RWTexture:
+				return NLS::Render::DX12DescriptorRangeCategory::UnorderedAccess;
+			case NLS::Render::BindingType::Sampler:
 			default:
-				return NLS::Render::RHI::DX12::DX12DescriptorRangeCategory::Sampler;
+				return NLS::Render::DX12DescriptorRangeCategory::Sampler;
 			}
 		}
 
-		const NLS::Render::RHI::RHIBindingLayoutEntry* FindDX12BindingLayoutEntry(
-			const NLS::Render::RHI::RHIBindingSetDesc& desc,
-			const NLS::Render::RHI::DX12::DX12DescriptorTableRangeDesc& range)
+		const NLS::Render::RHIBindingLayoutEntry* FindDX12BindingLayoutEntry(
+			const NLS::Render::RHIBindingSetDesc& desc,
+			const NLS::Render::DX12DescriptorTableRangeDesc& range)
 		{
 			if (desc.layout == nullptr)
 				return nullptr;
@@ -93,7 +94,7 @@ namespace NLS::Render::Backend
 			const auto entryIt = std::find_if(
 				entries.begin(),
 				entries.end(),
-				[&range](const NLS::Render::RHI::RHIBindingLayoutEntry& entry)
+				[&range](const NLS::Render::RHIBindingLayoutEntry& entry)
 				{
 					return entry.binding == range.binding &&
 						entry.registerSpace == range.registerSpace &&
@@ -103,14 +104,14 @@ namespace NLS::Render::Backend
 			return entryIt != entries.end() ? &(*entryIt) : nullptr;
 		}
 
-		const NLS::Render::RHI::RHIBindingSetEntry* FindDX12BindingSetEntry(
-			const NLS::Render::RHI::RHIBindingSetDesc& desc,
-			const NLS::Render::RHI::RHIBindingLayoutEntry& layoutEntry)
+		const NLS::Render::RHIBindingSetEntry* FindDX12BindingSetEntry(
+			const NLS::Render::RHIBindingSetDesc& desc,
+			const NLS::Render::RHIBindingLayoutEntry& layoutEntry)
 		{
 			const auto entryIt = std::find_if(
 				desc.entries.begin(),
 				desc.entries.end(),
-				[&layoutEntry](const NLS::Render::RHI::RHIBindingSetEntry& entry)
+				[&layoutEntry](const NLS::Render::RHIBindingSetEntry& entry)
 				{
 					return entry.binding == layoutEntry.binding && entry.type == layoutEntry.type;
 				});
@@ -118,24 +119,24 @@ namespace NLS::Render::Backend
 		}
 
 		std::string BuildDX12SamplerDescriptorTableKey(
-			const NLS::Render::RHI::RHIBindingSetDesc& desc,
-			const std::vector<NLS::Render::RHI::DX12::DX12DescriptorTableDesc>& tables)
+			const NLS::Render::RHIBindingSetDesc& desc,
+			const std::vector<NLS::Render::DX12DescriptorTableDesc>& tables)
 		{
 			std::string key;
 			key.reserve(256u);
 			const auto samplerTableCount = static_cast<uint32_t>(std::count_if(
 				tables.begin(),
 				tables.end(),
-				[](const NLS::Render::RHI::DX12::DX12DescriptorTableDesc& table)
+				[](const NLS::Render::DX12DescriptorTableDesc& table)
 				{
-					return table.heapKind == NLS::Render::RHI::DX12::DX12DescriptorHeapKind::Sampler;
+					return table.heapKind == NLS::Render::DX12DescriptorHeapKind::Sampler;
 				}));
 			AppendKeyValue<uint32_t>(key, samplerTableCount);
 
-			const NLS::Render::RHI::SamplerDesc defaultSamplerDesc{};
+			const NLS::Render::SamplerDesc defaultSamplerDesc{};
 			for (const auto& table : tables)
 			{
-				if (table.heapKind != NLS::Render::RHI::DX12::DX12DescriptorHeapKind::Sampler)
+				if (table.heapKind != NLS::Render::DX12DescriptorHeapKind::Sampler)
 					continue;
 
 				AppendKeyValue<uint32_t>(key, static_cast<uint32_t>(table.heapKind));
@@ -159,7 +160,7 @@ namespace NLS::Render::Backend
 					const auto& samplerDesc = boundEntry != nullptr && boundEntry->sampler != nullptr
 						? boundEntry->sampler->GetDesc()
 						: defaultSamplerDesc;
-					const auto nativeSamplerDesc = NLS::Render::RHI::DX12::BuildDX12SamplerDesc(samplerDesc);
+					const auto nativeSamplerDesc = NLS::Render::BuildDX12SamplerDesc(samplerDesc);
 					for (uint32_t descriptorIndex = 0u; descriptorIndex < range.descriptorCount; ++descriptorIndex)
 						AppendNativeSamplerDescKey(key, nativeSamplerDesc);
 				}
@@ -203,7 +204,7 @@ namespace NLS::Render::Backend
 			}
 
 			const DWORD waitTimeoutMs =
-				NLS::Render::RHI::DX12::ConvertDX12WaitTimeoutNanosecondsToMilliseconds(
+				NLS::Render::ConvertDX12WaitTimeoutNanosecondsToMilliseconds(
 					kDX12DescriptorFenceWaitTimeoutNanoseconds);
 			const DWORD waitResult = WaitForSingleObject(fenceEvent, waitTimeoutMs);
 			if (waitResult != WAIT_OBJECT_0)
@@ -235,9 +236,9 @@ namespace NLS::Render::Backend
 			return mutex;
 		}
 
-		std::vector<DX12DescriptorInitializationQuarantinedSubmission>& DX12DescriptorInitializationQuarantine()
+		NLS::Vector<DX12DescriptorInitializationQuarantinedSubmission, NLS::Base::AllocationCategory::Rendering>& DX12DescriptorInitializationQuarantine()
 		{
-			static std::vector<DX12DescriptorInitializationQuarantinedSubmission> submissions;
+			static NLS::Vector<DX12DescriptorInitializationQuarantinedSubmission, NLS::Base::AllocationCategory::Rendering> submissions;
 			return submissions;
 		}
 
@@ -260,12 +261,12 @@ namespace NLS::Render::Backend
 
 			std::lock_guard<std::mutex> lock(DX12DescriptorInitializationQuarantineMutex());
 			DX12DescriptorInitializationQuarantine().push_back(std::move(submission));
-			NLS::Render::Context::MarkLocatedDriverUnsafeGpuWorkQuarantined(
+			NLS::Render::MarkLocatedDriverUnsafeGpuWorkQuarantined(
 				"DX12 descriptor heap initialization queued GPU work without a reliable fence; quarantined submitted resources hr=" +
 				std::to_string(signalResult));
 			if (FAILED(deviceStatus))
 			{
-				NLS::Render::Context::MarkLocatedDriverDeviceLost(
+				NLS::Render::MarkLocatedDriverDeviceLost(
 					"DX12 descriptor heap initialization detected device lost after ExecuteCommandLists; quarantined submitted resources hr=" +
 					std::to_string(deviceStatus));
 			}
@@ -284,7 +285,7 @@ namespace NLS::Render::Backend
 		, m_heapType(heapType)
 		, m_descriptorCapacity(descriptorCapacity)
 	{
-		NLS::Render::RHI::DescriptorRangeAllocatorDesc rangeDesc;
+		NLS::Render::DescriptorRangeAllocatorDesc rangeDesc;
 		rangeDesc.transientCapacity = m_descriptorCapacity > 0u ? m_descriptorCapacity : 1u;
 		rangeDesc.persistentCapacity = m_descriptorCapacity;
 		rangeDesc.boundPersistentCapacity = true;
@@ -348,7 +349,7 @@ namespace NLS::Render::Backend
 								bool mayHaveQueuedGpuWork = false;
 							{
 								ID3D12CommandList* cmdLists[] = { tempCmdList.Get() };
-								const auto submission = NLS::Render::RHI::DX12::SubmitDX12CommandLists(
+								const auto submission = NLS::Render::SubmitDX12CommandLists(
 									m_commandQueue, cmdLists, fence.Get(), fenceValue, m_heapDebugName + " initialization");
 									mayHaveQueuedGpuWork = submission.operation.mayHaveQueuedGpuWork;
 								signalResult = submission.Succeeded() ? S_OK :
@@ -464,9 +465,9 @@ namespace NLS::Render::Backend
 			NLS_LOG_ERROR(m_heapDebugName + ": descriptor heap allocator is quarantined");
 			return UINT_MAX;
 		}
-		NLS::Render::RHI::DescriptorAllocationRequest request;
+		NLS::Render::DescriptorAllocationRequest request;
 		request.count = count;
-		request.lifetime = NLS::Render::RHI::DescriptorAllocationLifetime::Persistent;
+		request.lifetime = NLS::Render::DescriptorAllocationLifetime::Persistent;
 		request.debugName = m_heapDebugName;
 		const auto allocation = m_rangeAllocator.Allocate(request);
 		if (allocation.IsValid())
@@ -486,15 +487,15 @@ namespace NLS::Render::Backend
 
 	void DX12ShaderVisibleDescriptorHeapAllocator::Free(UINT offset, UINT count)
 	{
-		NLS::Render::RHI::DescriptorAllocation allocation;
+		NLS::Render::DescriptorAllocation allocation;
 		allocation.offset = offset;
 		allocation.count = count;
-		allocation.lifetime = NLS::Render::RHI::DescriptorAllocationLifetime::Persistent;
+		allocation.lifetime = NLS::Render::DescriptorAllocationLifetime::Persistent;
 		allocation.debugName = m_heapDebugName;
 		m_rangeAllocator.Release(allocation);
 	}
 
-	NLS::Render::RHI::DescriptorAllocatorStats DX12ShaderVisibleDescriptorHeapAllocator::GetStats() const
+	NLS::Render::DescriptorAllocatorStats DX12ShaderVisibleDescriptorHeapAllocator::GetStats() const
 	{
 		return m_rangeAllocator.GetStats();
 	}
@@ -572,8 +573,8 @@ namespace NLS::Render::Backend
 	DX12SamplerDescriptorTableCache::~DX12SamplerDescriptorTableCache() = default;
 
 	std::shared_ptr<DX12SamplerDescriptorTableCache::Allocation> DX12SamplerDescriptorTableCache::Acquire(
-		const NLS::Render::RHI::RHIBindingSetDesc& desc,
-		const std::vector<NLS::Render::RHI::DX12::DX12DescriptorTableDesc>& tables,
+		const NLS::Render::RHIBindingSetDesc& desc,
+		const std::vector<NLS::Render::DX12DescriptorTableDesc>& tables,
 		UINT descriptorCount,
 		const std::function<void(D3D12_CPU_DESCRIPTOR_HANDLE, UINT)>& writeDescriptors)
 	{
@@ -636,7 +637,7 @@ namespace NLS::Render::Backend
 
 	NativeDX12BindingSet::NativeDX12BindingSet(
 		ID3D12Device* device,
-		NLS::Render::RHI::RHIBindingSetDesc desc,
+		NLS::Render::RHIBindingSetDesc desc,
 		std::shared_ptr<DX12ShaderVisibleDescriptorHeapAllocator> resourceHeapAllocator,
 		std::shared_ptr<DX12ShaderVisibleDescriptorHeapAllocator> samplerHeapAllocator,
 		std::shared_ptr<DX12SamplerDescriptorTableCache> samplerDescriptorTableCache)
@@ -652,9 +653,9 @@ namespace NLS::Render::Backend
 			return;
 		}
 
-		NLS::Render::RHI::RHIPipelineLayoutDesc pipelineLayoutDesc;
+		NLS::Render::RHIPipelineLayoutDesc pipelineLayoutDesc;
 		pipelineLayoutDesc.bindingLayouts.push_back(m_desc.layout);
-		const auto tables = NLS::Render::RHI::DX12::BuildDX12DescriptorTableDescs(pipelineLayoutDesc);
+		const auto tables = NLS::Render::BuildDX12DescriptorTableDescs(pipelineLayoutDesc);
 		m_descriptorTableDescs = tables;
 
 		m_resourceDescriptorCount = 0;
@@ -663,7 +664,7 @@ namespace NLS::Render::Backend
 		{
 			for (const auto& range : table.ranges)
 			{
-				if (table.heapKind == NLS::Render::RHI::DX12::DX12DescriptorHeapKind::Sampler)
+				if (table.heapKind == NLS::Render::DX12DescriptorHeapKind::Sampler)
 					m_samplerDescriptorCount += range.descriptorCount;
 				else
 					m_resourceDescriptorCount += range.descriptorCount;
@@ -739,7 +740,7 @@ namespace NLS::Render::Backend
 				continue;
 
 			const bool usesSamplerHeap =
-				table.heapKind == NLS::Render::RHI::DX12::DX12DescriptorHeapKind::Sampler;
+				table.heapKind == NLS::Render::DX12DescriptorHeapKind::Sampler;
 			const D3D12_GPU_DESCRIPTOR_HANDLE tableGpuHandle = usesSamplerHeap
 				? ComputeSamplerGpuHandle(samplerCursor)
 				: ComputeResourceGpuHandle(resourceCursor);
@@ -806,12 +807,12 @@ namespace NLS::Render::Backend
 		return m_desc.debugName;
 	}
 
-	const NLS::Render::RHI::RHIBindingSetDesc& NativeDX12BindingSet::GetDesc() const
+	const NLS::Render::RHIBindingSetDesc& NativeDX12BindingSet::GetDesc() const
 	{
 		return m_desc;
 	}
 
-	NLS::Render::RHI::NativeHandle NativeDX12BindingSet::GetNativeBindingSetHandle() const
+	NLS::Render::NativeHandle NativeDX12BindingSet::GetNativeBindingSetHandle() const
 	{
 #if defined(_WIN32)
 		if (!m_valid)
@@ -819,7 +820,7 @@ namespace NLS::Render::Backend
 
 		auto* self = const_cast<NativeDX12BindingSet*>(this);
 		return {
-			NLS::Render::RHI::BackendType::DX12,
+			NLS::Render::BackendType::DX12,
 			static_cast<IDX12BindingSetAccess*>(self)
 		};
 #else
@@ -827,7 +828,7 @@ namespace NLS::Render::Backend
 #endif
 	}
 
-	NLS::Render::RHI::NativeHandle NativeDX12BindingSet::GetNativeDescriptorHeapCompatibilityHandle(
+	NLS::Render::NativeHandle NativeDX12BindingSet::GetNativeDescriptorHeapCompatibilityHandle(
 		const uint32_t heapClass) const
 	{
 #if defined(_WIN32)
@@ -835,10 +836,10 @@ namespace NLS::Render::Backend
 			return {};
 
 		const auto heapKind = heapClass == 1u
-			? NLS::Render::RHI::DX12::DX12DescriptorHeapKind::Sampler
-			: NLS::Render::RHI::DX12::DX12DescriptorHeapKind::Resource;
+			? NLS::Render::DX12DescriptorHeapKind::Sampler
+			: NLS::Render::DX12DescriptorHeapKind::Resource;
 		return {
-			NLS::Render::RHI::BackendType::DX12,
+			NLS::Render::BackendType::DX12,
 			GetDescriptorHeap(heapKind)
 		};
 #else
@@ -855,7 +856,7 @@ namespace NLS::Render::Backend
 #if defined(_WIN32)
 	D3D12_GPU_DESCRIPTOR_HANDLE NativeDX12BindingSet::GetGPUHandle(
 		uint32_t set,
-		NLS::Render::RHI::DX12::DX12DescriptorHeapKind heapKind) const
+		NLS::Render::DX12DescriptorHeapKind heapKind) const
 	{
 		if (!m_valid)
 			return {};
@@ -871,12 +872,12 @@ namespace NLS::Render::Backend
 	}
 
 	ID3D12DescriptorHeap* NativeDX12BindingSet::GetDescriptorHeap(
-		NLS::Render::RHI::DX12::DX12DescriptorHeapKind heapKind) const
+		NLS::Render::DX12DescriptorHeapKind heapKind) const
 	{
 		if (!m_valid)
 			return nullptr;
 
-		if (heapKind == NLS::Render::RHI::DX12::DX12DescriptorHeapKind::Sampler)
+		if (heapKind == NLS::Render::DX12DescriptorHeapKind::Sampler)
 		{
 			if (m_samplerDescriptorTableCache != nullptr && m_samplerDescriptorTableAllocation != nullptr)
 				return m_samplerDescriptorTableCache->GetHeap();
@@ -888,7 +889,7 @@ namespace NLS::Render::Backend
 #endif
 
 	bool NativeDX12BindingSet::IsCompatibleWithDescriptorTable(
-		const NLS::Render::RHI::DX12::DX12DescriptorTableDesc& table) const
+		const NLS::Render::DX12DescriptorTableDesc& table) const
 	{
 		if (!m_valid)
 			return false;
@@ -902,18 +903,18 @@ namespace NLS::Render::Backend
 					candidate.heapKind == table.heapKind;
 			});
 		return found != m_descriptorTableDescs.end() &&
-			NLS::Render::RHI::DX12::AreDX12DescriptorTablesCompatible(table, *found);
+			NLS::Render::AreDX12DescriptorTablesCompatible(table, *found);
 	}
 
 #if defined(_WIN32)
-	const NLS::Render::RHI::RHIBindingLayoutEntry* NativeDX12BindingSet::FindLayoutEntry(
-		const NLS::Render::RHI::DX12::DX12DescriptorTableRangeDesc& range) const
+	const NLS::Render::RHIBindingLayoutEntry* NativeDX12BindingSet::FindLayoutEntry(
+		const NLS::Render::DX12DescriptorTableRangeDesc& range) const
 	{
 		return FindDX12BindingLayoutEntry(m_desc, range);
 	}
 
-	const NLS::Render::RHI::RHIBindingSetEntry* NativeDX12BindingSet::FindBoundEntry(
-		const NLS::Render::RHI::RHIBindingLayoutEntry& layoutEntry) const
+	const NLS::Render::RHIBindingSetEntry* NativeDX12BindingSet::FindBoundEntry(
+		const NLS::Render::RHIBindingLayoutEntry& layoutEntry) const
 	{
 		return FindDX12BindingSetEntry(m_desc, layoutEntry);
 	}
@@ -954,19 +955,19 @@ namespace NLS::Render::Backend
 	}
 
 	void NativeDX12BindingSet::WriteSamplerDescriptor(
-		const NLS::Render::RHI::RHIBindingSetEntry* boundEntry,
+		const NLS::Render::RHIBindingSetEntry* boundEntry,
 		D3D12_CPU_DESCRIPTOR_HANDLE destination) const
 	{
-		const auto defaultSamplerDesc = NLS::Render::RHI::SamplerDesc{};
+		const auto defaultSamplerDesc = NLS::Render::SamplerDesc{};
 		const auto& samplerDesc = boundEntry != nullptr && boundEntry->sampler != nullptr
 			? boundEntry->sampler->GetDesc()
 			: defaultSamplerDesc;
-		const auto nativeSamplerDesc = NLS::Render::RHI::DX12::BuildDX12SamplerDesc(samplerDesc);
+		const auto nativeSamplerDesc = NLS::Render::BuildDX12SamplerDesc(samplerDesc);
 		m_device->CreateSampler(&nativeSamplerDesc, destination);
 	}
 
 	void NativeDX12BindingSet::WriteSamplerDescriptorTables(
-		const std::vector<NLS::Render::RHI::DX12::DX12DescriptorTableDesc>& tables,
+		const std::vector<NLS::Render::DX12DescriptorTableDesc>& tables,
 		D3D12_CPU_DESCRIPTOR_HANDLE baseCpuHandle,
 		UINT descriptorSize) const
 	{
@@ -977,7 +978,7 @@ namespace NLS::Render::Backend
 			for (const auto& range : table.ranges)
 				tableDescriptorCount += range.descriptorCount;
 
-			if (table.heapKind != NLS::Render::RHI::DX12::DX12DescriptorHeapKind::Sampler)
+			if (table.heapKind != NLS::Render::DX12DescriptorHeapKind::Sampler)
 				continue;
 
 			D3D12_CPU_DESCRIPTOR_HANDLE destHandle = baseCpuHandle;
@@ -1027,8 +1028,8 @@ namespace NLS::Render::Backend
 	}
 
 	void NativeDX12BindingSet::WriteResourceDescriptor(
-		const NLS::Render::RHI::RHIBindingLayoutEntry* layoutEntry,
-		const NLS::Render::RHI::RHIBindingSetEntry* boundEntry,
+		const NLS::Render::RHIBindingLayoutEntry* layoutEntry,
+		const NLS::Render::RHIBindingSetEntry* boundEntry,
 		D3D12_CPU_DESCRIPTOR_HANDLE destination) const
 	{
 		if (layoutEntry == nullptr)
@@ -1036,7 +1037,7 @@ namespace NLS::Render::Backend
 
 		switch (layoutEntry->type)
 		{
-		case NLS::Render::RHI::BindingType::UniformBuffer:
+		case NLS::Render::BindingType::UniformBuffer:
 		{
 			if (boundEntry == nullptr || boundEntry->buffer == nullptr)
 			{
@@ -1045,7 +1046,7 @@ namespace NLS::Render::Backend
 			}
 
 			const auto bufferHandle = boundEntry->buffer->GetNativeBufferHandle();
-			auto* resource = bufferHandle.backend == NLS::Render::RHI::BackendType::DX12
+			auto* resource = bufferHandle.backend == NLS::Render::BackendType::DX12
 				? static_cast<ID3D12Resource*>(bufferHandle.handle)
 				: nullptr;
 			if (resource == nullptr)
@@ -1071,12 +1072,12 @@ namespace NLS::Render::Backend
 			m_device->CreateConstantBufferView(&cbvDesc, destination);
 			return;
 		}
-		case NLS::Render::RHI::BindingType::StructuredBuffer:
-		case NLS::Render::RHI::BindingType::StorageBuffer:
+		case NLS::Render::BindingType::StructuredBuffer:
+		case NLS::Render::BindingType::StorageBuffer:
 		{
 			const auto writeNullDescriptor = [&]()
 			{
-				if (layoutEntry->type == NLS::Render::RHI::BindingType::StructuredBuffer)
+				if (layoutEntry->type == NLS::Render::BindingType::StructuredBuffer)
 					WriteNullStructuredBufferDescriptor(destination, layoutEntry->elementStride);
 				else
 					WriteNullStorageBufferDescriptor(destination, layoutEntry->elementStride);
@@ -1089,7 +1090,7 @@ namespace NLS::Render::Backend
 			}
 
 			const auto bufferHandle = boundEntry->buffer->GetNativeBufferHandle();
-			auto* resource = bufferHandle.backend == NLS::Render::RHI::BackendType::DX12
+			auto* resource = bufferHandle.backend == NLS::Render::BackendType::DX12
 				? static_cast<ID3D12Resource*>(bufferHandle.handle)
 				: nullptr;
 			if (resource == nullptr)
@@ -1136,7 +1137,7 @@ namespace NLS::Render::Backend
 				return;
 			}
 
-			if (layoutEntry->type == NLS::Render::RHI::BindingType::StructuredBuffer)
+			if (layoutEntry->type == NLS::Render::BindingType::StructuredBuffer)
 			{
 				D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
 				srvDesc.Format = DXGI_FORMAT_UNKNOWN;
@@ -1160,8 +1161,8 @@ namespace NLS::Render::Backend
 			m_device->CreateUnorderedAccessView(resource, nullptr, &uavDesc, destination);
 			return;
 		}
-		case NLS::Render::RHI::BindingType::Texture:
-		case NLS::Render::RHI::BindingType::RWTexture:
+		case NLS::Render::BindingType::Texture:
+		case NLS::Render::BindingType::RWTexture:
 		{
 			ID3D12Resource* resource = nullptr;
 			const auto* viewDesc = boundEntry != nullptr && boundEntry->textureView != nullptr
@@ -1174,7 +1175,7 @@ namespace NLS::Render::Backend
 			if (viewDesc != nullptr && texture != nullptr)
 			{
 				const auto textureHandle = texture->GetNativeImageHandle();
-				resource = textureHandle.backend == NLS::Render::RHI::BackendType::DX12
+				resource = textureHandle.backend == NLS::Render::BackendType::DX12
 					? static_cast<ID3D12Resource*>(textureHandle.handle)
 					: nullptr;
 			}
@@ -1183,14 +1184,14 @@ namespace NLS::Render::Backend
 				viewDesc != nullptr &&
 				texture != nullptr)
 			{
-				if (layoutEntry->type == NLS::Render::RHI::BindingType::RWTexture)
+				if (layoutEntry->type == NLS::Render::BindingType::RWTexture)
 				{
-					const auto descriptors = NLS::Render::RHI::DX12::BuildDX12TextureViewDescriptorSet(texture->GetDesc(), *viewDesc);
+					const auto descriptors = NLS::Render::BuildDX12TextureViewDescriptorSet(texture->GetDesc(), *viewDesc);
 					D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
 					uavDesc.Format = descriptors.hasSrv ? descriptors.srvDesc.Format : DXGI_FORMAT_R8G8B8A8_UNORM;
 					uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
 					uavDesc.Texture2D.MipSlice = viewDesc->subresourceRange.baseMipLevel;
-                    if (texture->GetDesc().dimension == NLS::Render::RHI::TextureDimension::Texture3D)
+                    if (texture->GetDesc().dimension == NLS::Render::TextureDimension::Texture3D)
                     {
                         uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
                         uavDesc.Texture3D.MipSlice = viewDesc->subresourceRange.baseMipLevel;
@@ -1201,7 +1202,7 @@ namespace NLS::Render::Backend
 					return;
 				}
 
-				const auto descriptors = NLS::Render::RHI::DX12::BuildDX12TextureViewDescriptorSet(texture->GetDesc(), *viewDesc);
+				const auto descriptors = NLS::Render::BuildDX12TextureViewDescriptorSet(texture->GetDesc(), *viewDesc);
 				if (descriptors.hasSrv)
 				{
 					m_device->CreateShaderResourceView(resource, &descriptors.srvDesc, destination);
@@ -1209,7 +1210,7 @@ namespace NLS::Render::Backend
 				}
 			}
 
-			if (layoutEntry->type == NLS::Render::RHI::BindingType::RWTexture)
+			if (layoutEntry->type == NLS::Render::BindingType::RWTexture)
 			{
 				D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
 				uavDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1226,14 +1227,14 @@ namespace NLS::Render::Backend
 			m_device->CreateShaderResourceView(nullptr, &srvDesc, destination);
 			return;
 		}
-		case NLS::Render::RHI::BindingType::Sampler:
+		case NLS::Render::BindingType::Sampler:
 		default:
 			return;
 		}
 	}
 #endif
 
-	NativeDX12BindingLayout::NativeDX12BindingLayout(NLS::Render::RHI::RHIBindingLayoutDesc desc)
+	NativeDX12BindingLayout::NativeDX12BindingLayout(NLS::Render::RHIBindingLayoutDesc desc)
 		: m_desc(std::move(desc))
 	{
 	}
@@ -1243,7 +1244,7 @@ namespace NLS::Render::Backend
 		return m_desc.debugName;
 	}
 
-	const NLS::Render::RHI::RHIBindingLayoutDesc& NativeDX12BindingLayout::GetDesc() const
+	const NLS::Render::RHIBindingLayoutDesc& NativeDX12BindingLayout::GetDesc() const
 	{
 		return m_desc;
 	}

@@ -8,13 +8,13 @@
 #include <unordered_map>
 #include <vector>
 
-namespace NLS::Render::ShaderCompiler
+namespace NLS::Render
 {
 struct ShaderCacheRecord
 {
     std::string cacheKey;
     std::string assetPath;
-    ShaderStage stage = ShaderStage::Vertex;
+    ShaderCompilationStage stage = ShaderCompilationStage::Vertex;
     ShaderTargetPlatform targetPlatform = ShaderTargetPlatform::Unknown;
     std::string entryPoint;
     std::string targetProfile;
@@ -50,7 +50,7 @@ public:
 
     const ShaderCacheRecord* Find(
         const std::string& cacheKey,
-        ShaderStage stage,
+        ShaderCompilationStage stage,
         ShaderTargetPlatform targetPlatform) const;
     ShaderCacheDatabaseStats GetStats() const;
 
@@ -61,7 +61,7 @@ private:
     void RebuildIndex();
     static std::string MakeKey(
         const std::string& cacheKey,
-        ShaderStage stage,
+        ShaderCompilationStage stage,
         ShaderTargetPlatform targetPlatform);
 
     std::vector<ShaderCacheRecord> m_records;

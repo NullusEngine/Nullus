@@ -1,4 +1,5 @@
 #include "Assets/BuiltInScriptRegistry.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
 #include "Assets/ScriptAssetUtility.h"
 
@@ -9,7 +10,7 @@
 #include <system_error>
 #include <unordered_set>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
@@ -89,7 +90,7 @@ void RegisterScriptFile(
     const auto sourcePath = BuiltInSourcePath(file, scriptRoot, sourcePrefix);
 
     BuiltInScriptDescriptor descriptor;
-    descriptor.asset.assetId = NLS::Core::Assets::AssetId(
+    descriptor.asset.assetId = NLS::Core::AssetId(
         NLS::Guid::NewDeterministic("Nullus.BuiltInScript:" + sourcePath));
     descriptor.asset.language = language;
     descriptor.asset.sourcePath = sourcePath;
@@ -110,7 +111,8 @@ void ScanScriptRoot(
     std::unordered_set<std::string>& visitedFiles)
 {
     std::error_code error;
-    if (!std::filesystem::is_directory(scriptRoot, error))
+    // Split from `error`, which the iterator below keeps using; a successful is_directory left it empty anyway.
+    if (!NLS::Core::FilesystemQuery::IsDirectory(scriptRoot).value)
         return;
 
     std::filesystem::recursive_directory_iterator iterator(
@@ -196,7 +198,7 @@ const std::vector<BuiltInScriptDescriptor>& BuiltInScriptRegistry::GetAll()
 }
 
 const BuiltInScriptDescriptor* BuiltInScriptRegistry::FindByAssetId(
-    const NLS::Core::Assets::AssetId& assetId)
+    const NLS::Core::AssetId& assetId)
 {
     const auto& descriptors = State().descriptors;
     const auto found = std::find_if(

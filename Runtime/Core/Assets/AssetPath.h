@@ -4,7 +4,7 @@
 
 #include <filesystem>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 NLS_CORE_API std::filesystem::path NormalizeAssetPath(const std::filesystem::path& path);
 NLS_CORE_API bool IsMetaFilePath(const std::filesystem::path& path);

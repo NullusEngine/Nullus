@@ -1,6 +1,6 @@
 #include "Assets/ModelTextureTextCodec.h"
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {

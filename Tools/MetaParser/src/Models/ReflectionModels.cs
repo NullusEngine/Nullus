@@ -14,9 +14,10 @@ internal sealed record ReflectMethodInfo(
     bool IsPrivate,
     string? ReturnTypeName = null,
     List<string>? ParameterTypeNames = null,
-    bool IsScriptable = false);
+    bool IsScriptable = false,
+    List<ReflectTypeMetaInfo>? MethodMetas = null);
 
-internal sealed record ReflectBaseInfo(string TypeName);
+internal sealed record ReflectBaseInfo(string TypeName, string? SourceFilePath);
 
 internal sealed record ReflectEnumValueInfo(string Name);
 
@@ -31,7 +32,9 @@ internal sealed record MethodCandidateInfo(
     bool IsPrivate,
     bool IsConst,
     bool IsFunction,
-    bool IsScriptable = false);
+    bool IsScriptable = false,
+    List<ReflectTypeMetaInfo>? MethodMetas = null,
+    bool IsInheritable = false);
 
 internal sealed record ReflectTypeInfo(
     string ClassName,
@@ -46,7 +49,8 @@ internal sealed record ReflectTypeInfo(
     int? GeneratedBodyLine = null,
     bool IsEnum = false,
     List<ReflectEnumValueInfo>? EnumValues = null,
-    bool IsScriptable = false)
+    bool IsScriptable = false,
+    bool IsEngineObject = false)
 {
     public string QualifiedName => FullTypeName;
 }

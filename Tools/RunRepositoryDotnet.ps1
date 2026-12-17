@@ -13,9 +13,17 @@ if ($invocationArguments.Count -gt 1) {
     $dotnetArguments = @($invocationArguments[1..($invocationArguments.Count - 1)])
 }
 
-if (-not [System.IO.Path]::IsPathRooted($dotnetPath) -or
-    -not (Test-Path -LiteralPath $dotnetPath -PathType Leaf)) {
-    throw "Repository dotnet executable was not found: $dotnetPath"
+if ([System.IO.Path]::IsPathRooted($dotnetPath)) {
+    if (-not (Test-Path -LiteralPath $dotnetPath -PathType Leaf)) {
+        throw "Repository dotnet executable was not found: $dotnetPath"
+    }
+} else {
+    $resolvedCommand = Get-Command -Name $dotnetPath -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($null -eq $resolvedCommand) {
+        throw "Dotnet command was not found: $dotnetPath"
+    }
+    $dotnetPath = $resolvedCommand.Source
 }
 
 $effectivePath = [System.Environment]::GetEnvironmentVariable("Path", "Process")
@@ -34,13 +42,33 @@ Get-ChildItem Env: |
 $env:PATH = $effectivePath
 
 $dotnetRoot = Split-Path -Parent $dotnetPath
+$repositoryRoot = Split-Path -Parent $PSScriptRoot
+$dotnetStateRoot = $env:NLS_DOTNET_STATE_ROOT
+if ([string]::IsNullOrWhiteSpace($dotnetStateRoot)) {
+    $dotnetStateRoot = Join-Path $repositoryRoot "build\dotnet-state"
+} else {
+    $dotnetStateRoot = [System.IO.Path]::GetFullPath($dotnetStateRoot)
+}
+$dotnetCliHome = Join-Path $dotnetStateRoot "home"
+$scratchRoot = Join-Path $dotnetStateRoot "temp"
 $env:DOTNET_ROOT = $dotnetRoot
 $env:DOTNET_ROOT_X64 = $dotnetRoot
 $env:DOTNET_MULTILEVEL_LOOKUP = "0"
-$env:DOTNET_CLI_HOME = Join-Path $dotnetRoot ".cli-home"
+$env:DOTNET_CLI_HOME = $dotnetCliHome
 $env:DOTNET_SKIP_FIRST_TIME_EXPERIENCE = "1"
 $env:DOTNET_NOLOGO = "1"
 $env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = "0"
+
+# The SDK host is not always allowed to write under the machine temp directory:
+# a sandboxed or locked-down session can deny it, which surfaces as CoreCLR failing
+# to initialize or Roslyn failing to open a response file. Keep SDK state under the
+# ignored build directory, separate from the SDK install path so system SDKs and
+# repository SDKs use the same writable location.
+[System.IO.Directory]::CreateDirectory($dotnetCliHome) | Out-Null
+[System.IO.Directory]::CreateDirectory($scratchRoot) | Out-Null
+$env:NUGET_SCRATCH = $scratchRoot
+$env:TEMP = $scratchRoot
+$env:TMP = $scratchRoot
 
 # dotnet build starts its own MSBuild workers independently of the native
 # CMake /m:1 setting. Reused workers can carry the host's duplicate Path/PATH

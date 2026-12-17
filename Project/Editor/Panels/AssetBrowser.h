@@ -1,5 +1,5 @@
 #pragma once
-#include <UI/Controls/ResourcePreviewControl.h>
+#include <UI/Controls/GenericMenu.h>
 
 #include <array>
 #include <chrono>
@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <list>
 #include <memory>
 #include <future>
 #include <mutex>
@@ -16,11 +17,11 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <queue>
+#include <utility>
 #include <vector>
 
 #include <Core/AssetFileWatcher.h>
-#include <UI/Panels/PanelWindow.h>
-#include <UI/Widgets/Layout/TreeNode.h>
+#include <UI/Panels/Panel.h>
 #include <Rendering/Resources/Loaders/TextureLoader.h>
 #include <Rendering/RHI/RHITypes.h>
 #include "Assets/AssetBrowserPresentation.h"
@@ -30,15 +31,15 @@
 #include "Assets/AssetThumbnailRenderScheduler.h"
 #include "Assets/AssetThumbnailService.h"
 #include "Assets/ThumbnailRendererRegistry.h"
+#include "Scripting/StaticPreviewThumbnailRenderer.h"
 #include "Assets/EditorAssetDatabase.h"
 #include "Assets/EditorStartupAssetPreimport.h"
 #include "Assets/ResidentPrefabPreviewRegistry.h"
-struct ImVec2;
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 class Texture2D;
 }
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 class RHITexture;
 class RHITextureView;
@@ -47,16 +48,18 @@ namespace NLS::Engine
 {
 class GameObject;
 }
-namespace NLS::UI::Widgets
+namespace NLS::UI
 {
 class Group;
+class Image;
 }
-namespace NLS::UI::Widgets
+namespace NLS::UI
 {
 class TextClickable;
 }
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
+class MenuBar;
 enum class AssetBrowserThumbnailDrawOutcome : uint8_t
 {
     Thumbnail,
@@ -111,8 +114,8 @@ void BeginAssetBrowserThumbnailVisibleSetTelemetry(size_t thumbnailCount);
 void RecordAssetBrowserThumbnailCanonicalDrawTelemetry(std::string_view itemIdentity);
     void RecordAssetBrowserThumbnailPresentationStateTelemetry(
         std::string_view itemIdentity,
-        NLS::Editor::Assets::ThumbnailPresentationState presentationState,
-        const NLS::Editor::Assets::AssetThumbnailServiceResult* result = nullptr);
+        NLS::Editor::ThumbnailPresentationState presentationState,
+        const NLS::Editor::AssetThumbnailServiceResult* result = nullptr);
     void RecordAssetBrowserThumbnailTypeFallbackTelemetry(std::string_view itemIdentity);
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
@@ -122,11 +125,11 @@ void ExpireAssetBrowserThumbnailVisibleSetTelemetryForTesting();
 namespace TestHooks
 {
 void NotifyAssetBrowserReimportedForTesting(
-    const NLS::Editor::Assets::AssetBrowserItem& item);
+    const NLS::Editor::AssetBrowserItem& item);
 void NotifyAssetBrowserReloadedForTesting(
-    const NLS::Editor::Assets::AssetBrowserItem& item);
+    const NLS::Editor::AssetBrowserItem& item);
 void NotifyAssetBrowserExternalModificationForTesting(
-    const NLS::Editor::Assets::AssetBrowserItem& item);
+    const NLS::Editor::AssetBrowserItem& item);
 }
 #endif
 
@@ -154,34 +157,66 @@ bool MatchesAssetBrowserWatcherStateForTesting(const AssetBrowserWatcherSuppress
 /**
  * A panel that handle asset management
  */
-class AssetBrowser : public UI::PanelWindow
+class AssetBrowser : public UI::Panel
 {
 public:
     /**
      * Constructor
      * @param p_title
      * @parma p_opened
-     * @param p_windowSettings
      * @param p_engineAssetFolder
      * @param p_projectAssetFolder
      */
     AssetBrowser(
         const std::string& p_title,
         bool p_opened,
-        const UI::PanelWindowSettings& p_windowSettings,
         const std::string& p_engineAssetFolder = "",
         const std::string& p_projectAssetFolder = "",
         const std::string& p_editorAssetFolder = "",
-        NLS::Editor::Assets::AssetThumbnailFeatureConfig thumbnailFeatureConfig = {});
-    ~AssetBrowser();
+        NLS::Editor::AssetThumbnailFeatureConfig thumbnailFeatureConfig = {});
+    ~AssetBrowser() override;
+    bool HasCurrentKeyboardFocus() const { return IsOpened() && IsFocused(); }
+    std::unique_ptr<UI::UIElement> BuildContent(float width, float height) override;
+    void OnDisplayWindowMenu(UI::GenericMenu& menu) override;
+    [[nodiscard]] bool IsContextMenuOpen() const { return m_contextMenuControl->IsOpen(); }
+    /**
+     * @brief Presents a pending context menu in the shared popup after panel input.
+     * @param popup Editor popup that receives input above docked panels.
+     * @param surface Main window client size in logical points.
+     * @param focused Panel currently holding keyboard focus, or null if none.
+     */
+    void SyncContextMenu(MenuBar& popup, Maths::Vector2 surface, const UI::Panel* focused);
+    [[nodiscard]] std::vector<WindowActionButton> GetWindowActions() const override;
+    void OnFocusChanged(bool focused) override;
+
+    /// @brief Most recently focused live Asset Browser instance, if any.
+    /// @return Active instance, or the primary instance as fallback.
+    [[nodiscard]] static AssetBrowser* GetActiveInstance();
+
+    /// @brief Live Asset Browser instance that currently has keyboard
+    /// focus, if any.
+    /// @return Focused instance, or nullptr.
+    [[nodiscard]] static AssetBrowser* GetFocusedInstance();
     // Close producers before the application's shared scheduler is drained.
     void StopBackgroundWork();
     bool ExecuteCommand(const std::string& id, const std::string& targetPath = {});
+
+    // BeginDrag: the browser hands a pressed item's payload to the editor's global drag
+    // service. The service owns the movement threshold and the drop routing, so the drag can
+    // leave this panel.
+    using AssetDragStarter = std::function<void(const std::vector<NLS::Editor::EditorAssetDragPayload>&)>;
+    void SetAssetDragStarter(AssetDragStarter starter) { m_assetDragStarter = std::move(starter); }
+    // Reveals an asset in the browser (select and ping): switches to its folder, selects it and
+    // flashes a highlight. `projectRelativePath` is "Assets/...".
+    void RevealAsset(std::string projectRelativePath) { RequestAssetPing(std::move(projectRelativePath)); }
 
     /**
      * Fill the asset browser panels with widgets corresponding to elements in the asset folder
      */
     void Fill();
+
+    /// @brief Pumps asynchronous work and tracks changes to the visible asset presentation.
+    void PrepareContent() override;
 
     /**
      * Clear the asset browser widgets
@@ -195,27 +230,61 @@ public:
     bool QueueProjectAssetReimport(const std::string& assetPath);
     void PrepareStartupWatchers();
     void AdoptStartupWatchers(
-        Core::AssetFileWatcher engineAssetsWatcher,
-        Core::AssetFileWatcher projectAssetsWatcher);
+        AssetFileWatcher engineAssetsWatcher,
+        AssetFileWatcher projectAssetsWatcher);
     // Pump file watchers from the Editor frame, independent of whether the
     // Asset Browser window is currently visible.
     void PumpFileWatchers();
-    NLS::Editor::Assets::StartupWatcherPreimportResult RunStartupWatcherPreimport(
-        const NLS::Editor::Assets::StartupAssetPreimportProgressSink& progressSink = {});
-	    NLS::Editor::Assets::StartupWatcherPreimportResult CompleteStartupWatcherPreimportGate(
-	        const NLS::Editor::Assets::StartupAssetPreimportProgressSink& progressSink = {});
+    NLS::Editor::StartupWatcherPreimportResult RunStartupWatcherPreimport(
+        const NLS::Editor::StartupAssetPreimportProgressSink& progressSink = {});
+	    NLS::Editor::StartupWatcherPreimportResult CompleteStartupWatcherPreimportGate(
+	        const NLS::Editor::StartupAssetPreimportProgressSink& progressSink = {});
+    void OpenStartupWatcherPreimportGateDeferred();
 	    void SelectProjectFolderForValidation(const std::string& projectRelativePath);
     [[nodiscard]] bool IsThumbnailPreviewRenderWarmupComplete() const;
     // Already published on the UI thread; consumers must not rescan source roots
     // just to resolve an imported asset while opening another editor.
-    [[nodiscard]] std::shared_ptr<const NLS::Editor::Assets::AssetDatabaseFacade> GetAssetDatabaseSnapshot() const
+    [[nodiscard]] std::shared_ptr<const NLS::Editor::AssetDatabasePublishedState> GetAssetDatabaseSnapshot() const
     { return m_projectAssetDatabaseSnapshot; }
-    // Reuses the browser's bounded async thumbnail queue and GPU pool.
-    NLS::UI::Controls::PreviewImage RequestPropertyPreview(
-        const std::string& assetId,const std::string& resourcePath,
-        const NLS::UI::Controls::PreviewRequest& request);
+    /**
+     * @brief Builds a noninteractive image from the browser's shared file icon queue.
+     * @param name Row or field element name.
+     * @param reference Source and optional sub-asset identity.
+     * @param revision View-owned counter to notify when an image changes.
+     * @return An image with the assigned UVs, or null while no icon is available.
+     */
+    [[nodiscard]] std::unique_ptr<UI::Image> MakeReferenceImage(
+        const std::string& name, const Core::AssetReference& reference, const std::shared_ptr<uint64_t>& revision);
 
-	private:
+    /**
+     * @brief Resolves an icon for a catalog entry without loading the source object.
+     * @param name Row image element name.
+     * @param payload Exact reference from the catalog.
+     * @param revision View-owned counter to notify on change.
+     * @return A shared image, or null while unavailable.
+     */
+    [[nodiscard]] std::unique_ptr<UI::Image> MakeReferenceImage(
+        const std::string& name, const EditorAssetDragPayload& payload, const std::shared_ptr<uint64_t>& revision);
+
+    /**
+     * @brief Requests the same canonical preview used by a project grid item.
+     * @param payload Exact catalog entry selected by the search result.
+     * @param selected Whether the row owns keyboard selection.
+     * @return A shared response updated on the editor thread, or null for an unsupported entry.
+     */
+    [[nodiscard]] std::shared_ptr<const AssetThumbnailServiceResult> RequestSearchPreview(const EditorAssetDragPayload& payload, bool selected);
+
+    /**
+     * @brief Resolves a search result against the current GPU pool or image upload queue.
+     * @param name Name of the search result image.
+     * @param result Retained result for the current catalog entry.
+     * @param revision Viewport counter invalidated when the image is uploaded.
+     * @return A live image or null until a texture is available.
+     */
+    [[nodiscard]] std::unique_ptr<UI::Image> MakeSearchPreviewImage(
+        const std::string& name, const AssetThumbnailServiceResult& result, const std::shared_ptr<uint64_t>& revision);
+
+private:
     enum class ProjectBrowserTextDialogKind
     {
         None,
@@ -237,7 +306,10 @@ public:
         CreateStandardMaterial,
         CreateStandardPBRMaterial,
         CreateUnlitMaterial,
-        CreateDefaultSurfaceMaterial
+        CreateDefaultSurfaceMaterial,
+        CreateSavedSearch,
+        CreateLabel,
+        RenameSavedSearch
     };
 
     struct ProjectBrowserTextDialogState
@@ -248,6 +320,7 @@ public:
         std::string targetProjectRelativeFolder;
         std::filesystem::path sourceAbsolutePath;
         std::string sourceSubAssetKey;
+        int savedSearchIndex = -1;
         std::array<char, 256u> buffer{};
         bool requestOpen = false;
     };
@@ -258,7 +331,7 @@ public:
         bool focusRequested = false;
         bool pending = false;
         double pendingSince = 0.0;
-        NLS::Editor::Assets::AssetBrowserItemKind kind = NLS::Editor::Assets::AssetBrowserItemKind::SourceAsset;
+        NLS::Editor::AssetBrowserItemKind kind = NLS::Editor::AssetBrowserItemKind::SourceAsset;
         std::string sourceProjectRelativePath;
         std::filesystem::path sourceAbsolutePath;
 
@@ -271,42 +344,55 @@ public:
 	    struct AssetDatabaseRefreshResult;
 	    struct AssetDatabaseRetirementState;
 
-    void OnBeforeDrawWidgets() override;
-    void OnAfterDrawWidgets() override;
+    void PumpPresentation();
     void StartWatchersAsync();
     void StartWatchersSynchronously();
     void CompleteWatcherStartupIfReady();
     void ConsumeWatcherChangesAndSchedulePreimport();
     void RequestRefresh();
     void ScheduleProjectAssetPreimport(
-        NLS::Editor::Assets::AssetPreimportRequest request,
+        NLS::Editor::AssetPreimportRequest request,
         std::vector<std::string> externalWatcherScopeKeys = {});
     void RefreshPreservingExpandedFolders();
     void RebuildProjectFolderTreePresentation();
-    void RebuildProjectAssetPresentation(NLS::Editor::Assets::AssetBrowserRefreshPlan refreshPlan);
+    void RebuildProjectAssetPresentation(NLS::Editor::AssetBrowserRefreshPlan refreshPlan);
 	void SelectProjectFolder(const std::string& projectRelativePath);
 	// Reveals an asset selected elsewhere (for example by the Inspector object
 	// reference Ping button): switches to its folder, selects it and flashes a
 	// highlight. The request is retried until the folder listing is available.
 	void RequestAssetPing(std::string projectRelativePath);
 	void ProcessPendingAssetPing();
-	void HandleEditorSelectionChanged(const NLS::Editor::Inspector::InspectorTargetSet& targets);
-    void DrawProjectAssetBrowser();
-    bool DrawProjectFolderTree(const NLS::Editor::Assets::AssetBrowserFolderNode& node);
+	void RestoreBrowseLocationAfterSearchClear();
+	struct SidebarRow
+	{
+		enum class Kind { FavoriteFolder, SavedSearch, TreeFolder };
+		Kind kind = Kind::TreeFolder;
+		std::string path;
+		int savedIndex = -1;
+	};
+	[[nodiscard]] std::vector<SidebarRow> BuildSidebarVisibleRows() const;
+	bool HandleSidebarKey(UI::UIEvent& event);
+	void SetProjectFolderExpanded(const std::string& path, bool expanded);
+	void SetSubAssetParentExpanded(const NLS::Editor::AssetBrowserItem& item, bool expanded);
+	void StartVcsStatusRefresh();
+	void PumpVcsStatusRefresh();
+	std::unordered_set<std::string> ComputeReferencingSources();
+	void HandleEditorSelectionChanged(const NLS::Editor::InspectorTargetSet& targets);
     bool IsAssetBrowserInteractive() const;
     void PrioritizeAssetBrowserUiFeedback();
     bool IsAssetBrowserUiFeedbackPriorityActive() const;
     void MarkProjectAssetDisplayItemsDirty();
     bool ApplyProjectAssetDisclosureImmediately(
-        const NLS::Editor::Assets::AssetBrowserItem& sourceItem);
+        const NLS::Editor::AssetBrowserItem& sourceItem);
     void RebuildProjectAssetDisplayItemsIfNeeded();
-    void SetVisibleThumbnailItems(std::vector<NLS::Editor::Assets::AssetBrowserItem> visibleItems);
-    void DrawProjectBreadcrumb();
-    void DrawProjectFilterBar();
-    void DrawCurrentFolderGrid();
-    void DrawCurrentFolderList(
-        const std::vector<NLS::Editor::Assets::AssetBrowserDisplayItem>& displayItems);
-    void DrawAssetBrowserFooter();
+    void SetVisibleThumbnailItems(std::vector<NLS::Editor::AssetBrowserItem> visibleItems);
+    void RefreshVisibleThumbnailImagePaths();
+    /**
+     * @brief Tests whether a browser row or a reference field needs a decoded image.
+     * @param path Normalized image key.
+     * @return Whether to spend upload time on this key.
+     */
+    [[nodiscard]] bool IsThumbnailImageRequested(const std::string& path) const;
     void RequestProjectBrowserTextDialog(
         ProjectBrowserTextDialogKind kind,
         std::string title,
@@ -314,93 +400,133 @@ public:
         std::string targetProjectRelativeFolder,
         const std::filesystem::path& sourceAbsolutePath,
         std::string defaultName);
-    void DrawProjectBrowserTextDialog();
     bool CommitProjectBrowserTextDialog();
-    void DrawProjectCurrentFolderContextMenu(
-        const std::string& popupId,
-        const std::string& projectRelativeFolder,
-        const std::filesystem::path& absoluteFolder);
-    void DrawProjectFolderContextMenu(
-        const std::string& popupId,
-        const std::string& projectRelativeFolder,
-        const std::filesystem::path& absoluteFolder);
-    void DrawProjectGridItemContextMenu(const NLS::Editor::Assets::AssetBrowserItem& item);
-    void DrawProjectGridItemInlineRename(
-        const NLS::Editor::Assets::AssetBrowserItem& item,
-        const ImVec2& labelMin,
-        const ImVec2& labelMax);
-    void DrawProjectGridItemThumbnail(
-        const NLS::Editor::Assets::AssetBrowserItem& item,
-        const ImVec2& iconMin,
-        const ImVec2& iconMax,
-        float thumbnailSize,
-        bool hovered,
-        bool compact = false);
-    void DrawProjectGridItemDragSource(const NLS::Editor::Assets::AssetBrowserItem& item);
-    void SchedulePrefabHotCachePreloadForHoveredItem(
-        const NLS::Editor::Assets::AssetBrowserItem& item,
-        bool hovered);
-    void SchedulePrefabHotCachePreloadForVisibleItems(
-        const std::vector<NLS::Editor::Assets::AssetBrowserItem>& visibleItems);
-    void FlushPendingVisiblePrefabHotCachePreload();
+    void LoadSavedSearchesFromSettings();
+    void SaveSavedSearchesToSettings();
+    void RefreshParsedSearch();
     bool IsResidentPrefabPreviewAvailableForItem(
-        const NLS::Editor::Assets::AssetBrowserItem& item) const;
+        const NLS::Editor::AssetBrowserItem& item) const;
     [[nodiscard]] bool ShouldHoldResidentPrefabThumbnailFallback(
-        const NLS::Editor::Assets::AssetBrowserItem& item,
-        const NLS::Editor::Assets::AssetThumbnailServiceResult* result) const;
+        const NLS::Editor::AssetBrowserItem& item,
+        const NLS::Editor::AssetThumbnailServiceResult* result) const;
     void PumpStandardPbrShaderPassPrewarm();
     void PumpThumbnailPreviewRenderWarmup();
-    void SchedulePrefabHotCachePreloadForDragPayload(
-        const NLS::Editor::Assets::EditorAssetDragPayload& payload);
-    void DrawProjectFolderDropTarget(
-        const std::string& projectRelativeFolder,
-        const std::filesystem::path& absoluteFolder);
-    void SelectProjectGridItem(const NLS::Editor::Assets::AssetBrowserItem& item, bool useModifiers = false);
-    bool IsProjectGridItemSelected(const NLS::Editor::Assets::AssetBrowserItem& item) const;
-    void PrepareCSharpScriptDebugProject(const NLS::Editor::Assets::AssetBrowserItem& item);
-    void PrepareLuaScriptDebugWorkspace(const NLS::Editor::Assets::AssetBrowserItem& item);
-    void OpenProjectGridItem(const NLS::Editor::Assets::AssetBrowserItem& item);
-    void OpenProjectGridItemProperties(const NLS::Editor::Assets::AssetBrowserItem& item);
-    void PreviewProjectGridItem(const NLS::Editor::Assets::AssetBrowserItem& item);
+    void SelectProjectGridItem(const NLS::Editor::AssetBrowserItem& item, bool useModifiers = false);
+    void HandleAssetBrowserKey(NLS::UI::UIEvent& event);
+    std::string ResolveAssetBrowserDropFolderPath(float x, float y);
+    bool IsProjectGridItemSelected(const NLS::Editor::AssetBrowserItem& item) const;
+    void PrepareCSharpScriptDebugProject(const NLS::Editor::AssetBrowserItem& item);
+    void PrepareLuaScriptDebugWorkspace(const NLS::Editor::AssetBrowserItem& item);
+    void OpenProjectGridItem(const NLS::Editor::AssetBrowserItem& item);
+    void OpenProjectGridItemProperties(const NLS::Editor::AssetBrowserItem& item);
+    void PreviewProjectGridItem(const NLS::Editor::AssetBrowserItem& item);
     void RebuildProjectAssetPresentationAfterWorkflow();
     void ScheduleProjectAssetPreimportForPath(std::string projectRelativePath);
     void ScheduleProjectAssetPreimportForPath(const std::filesystem::path& projectRelativePath);
     void HandleProjectAssetBrowserDroppedFiles(const std::vector<std::string>& paths);
-    void BeginInlineRenameProjectItem(const NLS::Editor::Assets::AssetBrowserItem& item);
+    void BeginInlineRenameProjectItem(const NLS::Editor::AssetBrowserItem& item);
     void CancelInlineRenameProjectItem();
     bool CommitInlineRenameProjectItem();
     void ClearProjectAssetClipboard();
     void CopySelectedProjectItemToClipboard();
+    void CopyProjectItemToClipboard(const NLS::Editor::AssetBrowserItem& item);
     bool PasteClipboardIntoCurrentFolder();
-    bool DuplicateProjectItem(const NLS::Editor::Assets::AssetBrowserItem& item);
-    bool DeleteProjectItem(const NLS::Editor::Assets::AssetBrowserItem& item);
-    bool RenameProjectItem(const NLS::Editor::Assets::AssetBrowserItem& item, const std::string& newName);
+    bool DuplicateProjectItem(const NLS::Editor::AssetBrowserItem& item);
+    bool DeleteProjectItem(const NLS::Editor::AssetBrowserItem& item);
+    bool RenameProjectItem(const NLS::Editor::AssetBrowserItem& item, const std::string& newName);
+    bool ModifyAssetLabel(const NLS::Editor::AssetBrowserItem& item, const std::string& label, bool add);
     bool RenameProjectFileThroughUndo(
         const std::filesystem::path& source,
         const std::filesystem::path& destination,
         std::string assetIdentifier = {});
     bool ImportExternalFilesIntoCurrentFolder(const std::vector<std::filesystem::path>& sourcePaths);
+    bool ImportExternalFilesIntoFolder(
+        const std::vector<std::filesystem::path>& sourcePaths,
+        const std::filesystem::path& destinationFolder);
+    void ImportNewAssetsIntoFolder(const std::filesystem::path& destinationFolder);
+    // One Assets menu for every surface, mirroring the editor popup menu: the
+    // clicked item, folder, or empty area only chooses the context the same
+    // command list operates on.
+    enum class ContextMenuKind
+    {
+        None,
+        Item,
+        Background,
+        SavedSearch,
+        Create
+    };
+    void CloseContextMenu();
+    void OpenItemContextMenu(
+        const NLS::Editor::AssetBrowserItem& item,
+        AssetBrowserPoint anchor,
+        bool fromFolderTree);
+    void OpenBackgroundContextMenu(AssetBrowserPoint anchor);
+    void OpenSavedSearchContextMenu(int savedSearchIndex, AssetBrowserPoint anchor);
+    void OpenCreateContextMenu(AssetBrowserPoint anchor);
+    void BuildOpenContextMenu(const Maths::Vector2 origin, const Maths::Vector2 surface);
+    void BuildContextMenuItems();
+    [[nodiscard]] std::vector<UI::GenericMenuItem> BuildCreateMenuItems(
+        const std::string& targetProjectRelativeFolder,
+        const std::filesystem::path& targetAbsoluteFolder);
     bool MoveOrCopyProjectBrowserFolderIntoFolder(
         const std::string& receivedProjectRelativeFolder,
         const std::filesystem::path& targetAbsoluteFolder);
     bool MoveOrCopyProjectBrowserFileIntoFolder(
         const std::string& receivedResourcePath,
         const std::filesystem::path& targetAbsoluteFolder);
+    bool CopyProjectBrowserItemToFolder(
+        const NLS::Editor::AssetBrowserItem& item,
+        const std::filesystem::path& targetAbsoluteFolder);
     bool SaveHierarchyObjectAsPrefabIntoFolder(
         Engine::GameObject* gameObject,
         const std::string& targetProjectRelativeFolder,
         const std::filesystem::path& targetAbsoluteFolder);
     struct ThumbnailTextureHandle;
+
+    /// @brief Forwards a completed preview only to the matching live search request.
+    /// @param result Result published on the editor thread.
+    void DeliverSearchPreview(const AssetThumbnailServiceResult& result);
+
+    /// @brief Requests a native texture view without waiting for disk reads or GPU upload.
+    /// @param item Published primary texture.
+    /// @return Ready or pending delivery, or null to use the static preview.
+    [[nodiscard]] std::shared_ptr<const AssetThumbnailServiceResult> RequestSearchTexture(const AssetBrowserItem& item);
+
+    /// @brief Advances visible texture requests and releases abandoned interests.
+    /// @param reset Cancel all loads when the catalog or device changes.
+    void PumpSearchTextures(bool reset);
+
+    /// @brief Creates a noninteractive image using a resolved view and its atlas coordinates.
+    /// @param name Image element name.
+    /// @param texture View resolved from the current device.
+    /// @return A fitted image or null for an invalid view.
+    [[nodiscard]] static std::unique_ptr<UI::Image> MakeThumbnailImage(
+        const std::string& name, const ThumbnailTextureHandle& texture);
+    /// @brief Finds the file icon still needed by a browser row or picker viewport.
+    /// @param key Icon cache key.
+    /// @return A borrowed source while a client displays the icon.
+    const AssetFileIconSource* FindVisibleFileIcon(const std::string& key) const;
+    /// @brief Withdraws queued work after the last visible client releases an icon.
+    /// @param key Icon cache key.
+    void ReleaseUnusedFileIcon(const std::string& key);
+    /// @brief Releases retired viewport requests before the next decode selection.
+    /// @param keys File icons that lost their last picker subscriber.
+    void ReleasePickerIcons(const std::vector<std::string>& keys);
+    /**
+     * @brief Resolves the published GPU image for an exact packed thumbnail.
+     * @param normalizedPath Normalized path including the cache key after the final hash.
+     * @return A drawable texture while that generation is resident, otherwise an empty handle.
+     */
+    ThumbnailTextureHandle ResolvePublishedThumbnail(const std::string& normalizedPath) const;
     ThumbnailTextureHandle ResolveCachedThumbnailTextureHandle(
         const std::filesystem::path& imagePath,
         bool queueIfMissing,
-        NLS::Render::RHI::TextureColorSpace colorSpace);
+        NLS::Render::TextureColorSpace colorSpace);
     bool LoadCachedThumbnailTexture(const std::string& normalizedPath);
     bool LoadDecodedCachedThumbnailTexture(ThumbnailTextureDecodeResult result);
     void MarkCachedThumbnailTextureUploadRetryableFailure(const std::string& normalizedPath);
     void ApplyThumbnailServiceResult(
-        const NLS::Editor::Assets::AssetThumbnailServiceResult& generated);
-	void PumpImportedPrefabThumbnailContinuations();
+        const NLS::Editor::AssetThumbnailServiceResult& generated);
 	[[nodiscard]] size_t RecoverVisiblePendingThumbnailPresentations(double nowSeconds);
 	void PumpThumbnailGeneration(
 		bool allowGpuPreviewStart,
@@ -414,10 +540,10 @@ public:
 	bool IsStandardPbrShaderPassPrewarmPending() const;
     static ThumbnailTextureDecodeResult DecodeCachedThumbnailTexture(
         std::string normalizedPath,
-        NLS::Render::RHI::TextureColorSpace colorSpace);
+        NLS::Render::TextureColorSpace colorSpace);
     void QueueCachedThumbnailTextureLoad(
         const std::filesystem::path& imagePath,
-        NLS::Render::RHI::TextureColorSpace colorSpace);
+        NLS::Render::TextureColorSpace colorSpace);
     void PumpQueuedCachedThumbnailTextureLoads(size_t maxDecodeStartsPerFrame);
     void StartQueuedCachedThumbnailTextureDecodes(size_t maxDecodeStartsPerFrame);
     void ConsumeCompletedCachedThumbnailTextureDecodes();
@@ -427,11 +553,11 @@ public:
     void StartCurrentFolderItemsRefresh(
         const std::filesystem::path& projectRoot,
         std::string selectedFolder,
-        NLS::Editor::Assets::AssetBrowserBuildOptions buildOptions);
+        NLS::Editor::AssetBrowserBuildOptions buildOptions);
     void StartNextCurrentFolderItemsRefresh();
     void StartProjectFolderTreeRefresh(
         const std::filesystem::path& projectRoot,
-        NLS::Editor::Assets::AssetBrowserFolderTreeBuildOptions treeOptions);
+        NLS::Editor::AssetBrowserFolderTreeBuildOptions treeOptions);
     void DiscardProjectFolderTreeRefresh();
     void PumpRetiredProjectAssetDatabaseRefreshes();
     static std::shared_ptr<AssetDatabaseRetirementState> SharedProjectAssetDatabaseRetirementState();
@@ -457,65 +583,170 @@ private:
     std::string m_projectAssetFolder;
     std::string m_editorAssetFolder;
     std::string m_selectedProjectFolder = "Assets";
-    std::optional<NLS::Editor::Assets::AssetBrowserActionIdentity> m_selectedProjectItem;
+    std::optional<NLS::Editor::AssetBrowserActionIdentity> m_selectedProjectItem;
     NLS::ListenerID m_editorSelectionListener = NLS::InvalidListenerID;
     std::optional<std::string> m_pendingPingProjectPath;
     std::string m_pingedProjectPath;
     double m_pingHighlightExpiresAt = 0.0;
     std::string m_projectSearchQuery;
-    NLS::Editor::Assets::AssetBrowserItemType m_projectTypeFilter = NLS::Editor::Assets::AssetBrowserItemType::All;
-    float m_thumbnailSize = 96.0f;
-    NLS::Editor::Assets::AssetBrowserFolderNode m_projectFolderTree;
-    std::vector<NLS::Editor::Assets::AssetBrowserItem> m_unfilteredCurrentFolderItems;
-    std::vector<NLS::Editor::Assets::AssetBrowserItem> m_currentFolderItems;
-    std::shared_ptr<const NLS::Editor::Assets::EditorAssetSnapshotIndex> m_projectAssetSubAssetSnapshotIndex;
-    std::vector<NLS::Editor::Assets::AssetBrowserDisplayItem> m_projectDisplayItems;
-    std::vector<NLS::Editor::Assets::AssetBrowserBreadcrumbSegment> m_currentBreadcrumb;
-    NLS::Editor::Assets::AssetThumbnailFeatureConfig m_thumbnailFeatureConfig;
-    NLS::Editor::Assets::AssetThumbnailService m_thumbnailService;
-	    std::shared_ptr<NLS::Editor::Assets::ResidentPrefabPreviewRegistry> m_residentPrefabPreviewRegistry;
+    NLS::Editor::AssetBrowserSearchScope m_searchScope = NLS::Editor::AssetBrowserSearchScope::CurrentFolder;
+    std::string m_labelFilter;
+    int m_importLogFilter = 0;
+    std::string m_effectiveNameQuery;
+    NLS::Editor::AssetBrowserItemType m_effectiveTypeFilter = NLS::Editor::AssetBrowserItemType::All;
+    std::vector<std::string> m_effectiveLabels;
+    std::vector<std::string> m_effectivePackNames;
+    std::unordered_set<std::string> m_hiddenPackages;
+    bool m_showHiddenPackages = false;
+    bool m_foldersFirst = true;
+    std::vector<std::string> m_packageIds;
+    std::string m_packageIdsProjectRoot;
+    std::vector<std::string> m_effectiveReferencedBy;
+    double m_searchApplyDeadline = 0.0;
+    bool m_searchWasSearching = false;
+    bool m_focusSearchRequested = false;
+    std::string m_effectivePathGlob;
+    int m_effectiveImportLogFilter = 0;
+    NLS::Editor::AssetBrowserSearchScope m_effectiveSearchScope =
+        NLS::Editor::AssetBrowserSearchScope::CurrentFolder;
+    // True while this panel publishes its own selection so the selection
+    // listener does not treat the event as external and re-ping itself.
+    bool m_internalSelectionChange = false;
+    bool m_twoColumnLayout = true;
+    // Popup for breadcrumb segment/overflow menus; must outlive the click that opens it.
+    UI::GenericMenu m_breadcrumbMenu;
+    bool m_sidebarFocused = false;
+    int m_sidebarFocusIndex = 0;
+    int m_sidebarPageRows = 10;
+    // Recently expanded group keys -> expand time, for fade-in.
+    std::unordered_map<std::string, double> m_groupFadeStart;
+    double m_lastThumbnailPruneAt = 0.0;
+    // Latest `git status` overlay state (project-relative path -> XY).
+    std::map<std::string, std::string> m_vcsStatus;
+    std::future<std::map<std::string, std::string>> m_vcsStatusFuture;
+    bool m_vcsStatusFutureValid = false;
+    bool m_vcsStatusLoaded = false;
+    uint64_t m_vcsStatusGeneration = 0u;
+    uint64_t m_vcsStatusFutureGeneration = 0u;
+    bool m_selectedDuringSearch = false;
+    std::string m_lastBrowseFolder = "Assets";
+    NLS::Editor::AssetBrowserItemType m_projectTypeFilter = NLS::Editor::AssetBrowserItemType::All;
+    ContextMenuKind m_contextMenuKind = ContextMenuKind::None;
+    bool m_contextMenuFromFolderTree = false;
+    bool m_contextMenuHosted = false;
+    std::shared_ptr<UI::GenericMenu> m_contextMenuControl = std::make_shared<UI::GenericMenu>();
+    mutable bool m_browserLocked = false;
+    bool m_prefsLoaded = false;
+    std::vector<std::string> m_favoriteFolders;
+    bool m_favoritesLoaded = false;
+    struct SavedSearchFilter
+    {
+        std::string name;
+        std::string folder;
+        std::string query;
+        NLS::Editor::AssetBrowserItemType type = NLS::Editor::AssetBrowserItemType::All;
+        float thumbnailSize = 0.0f;
+        int searchScope = 0;
+        // Stable identity assigned on creation/migration; lets rows and
+        // reordering survive renames and duplicate display names.
+        std::string id;
+    };
+    std::vector<SavedSearchFilter> m_savedSearches;
+    bool m_savedSearchesLoaded = false;
+    int m_contextSavedSearchIndex = -1;
+    std::optional<NLS::Editor::AssetBrowserActionIdentity> m_selectionAnchor;
+    double m_lastContextMenuAt = 0.0;
+    float m_sidebarWidthOverride = 0.0f;
+    bool m_splitterDragging = false;
+    float m_splitterStartX = 0.0f;
+    float m_splitterStartWidth = 0.0f;
+    NLS::Editor::AssetBrowserPoint m_contextMenuAnchor;
+    std::optional<NLS::Editor::AssetBrowserItem> m_pressedDragItem;
+    std::vector<NLS::Editor::AssetBrowserItem> m_dragSourceItems;
+    std::string m_dropTargetFolderPath;
+    std::string m_dropTargetHoverPath;
+    double m_dropTargetHoverSince = 0.0;
+    NLS::Editor::AssetBrowserPoint m_pressPosition;
+    NLS::Editor::AssetBrowserPoint m_dragPosition;
+    bool m_assetBrowserDragging = false;
+    bool m_dragCopyMode = false;
+    AssetDragStarter m_assetDragStarter;
+    std::unordered_map<uint64_t, std::string> m_folderDropTargets;
+    size_t m_gridColumns = 1;
+    size_t m_gridPageItemCount = 1;
+    float m_gridTileHeight = 0.0f;
+    float m_gridViewportHeight = 0.0f;
+    float m_thumbnailSize = 64.0f;
+    float m_gridOffset = 0.0f;
+    float m_previousFrameSeconds = 0.0f;
+    double m_previousFrameAt = 0.0;
+    std::optional<AssetBrowserItem> m_contextItem;
+    std::string m_lastActivatedItem;
+    double m_lastActivatedAt = 0.0;
+    NLS::Editor::AssetBrowserFolderNode m_projectFolderTree;
+    std::vector<NLS::Editor::AssetBrowserItem> m_unfilteredCurrentFolderItems;
+    std::vector<NLS::Editor::AssetBrowserItem> m_currentFolderItems;
+    std::shared_ptr<const NLS::Editor::EditorAssetSnapshotIndex> m_projectAssetSubAssetSnapshotIndex;
+    std::vector<NLS::Editor::AssetBrowserDisplayItem> m_projectDisplayItems;
+    std::vector<NLS::Editor::AssetBrowserBreadcrumbSegment> m_currentBreadcrumb;
+    NLS::Editor::AssetThumbnailFeatureConfig m_thumbnailFeatureConfig;
+    NLS::Editor::AssetThumbnailService m_thumbnailService;
+    double m_lastMaterialThumbnailDirtyPollAt = 0.0;
+    std::unordered_map<std::string, uint64_t> m_materialThumbnailEditRevisions;
+	    std::shared_ptr<NLS::Editor::ResidentPrefabPreviewRegistry> m_residentPrefabPreviewRegistry;
 	    uint64_t m_lastResidentPrefabThumbnailWakeRevision = 0u;
-	    NLS::Editor::Assets::AssetThumbnailRenderScheduler m_thumbnailRenderScheduler;
-	    std::shared_ptr<NLS::Editor::Assets::AssetThumbnailPool> m_assetThumbnailPool;
-	    std::unordered_map<std::string, NLS::Editor::Assets::AssetThumbnail> m_assetThumbnailsByCacheKey;
-	    std::shared_ptr<NLS::Editor::Assets::EditorThumbnailPreviewRenderer> m_thumbnailPreviewRenderer;
-    std::shared_ptr<NLS::Editor::Assets::ThumbnailRendererRegistry> m_thumbnailRendererRegistry;
+	    NLS::Editor::AssetThumbnailRenderScheduler m_thumbnailRenderScheduler;
+	    std::shared_ptr<NLS::Editor::AssetThumbnailPool> m_assetThumbnailPool;
+	    std::unordered_map<std::string, NLS::Editor::AssetThumbnail> m_assetThumbnailsByCacheKey;
+	    std::shared_ptr<NLS::Editor::EditorThumbnailPreviewRenderer> m_thumbnailPreviewRenderer;
+    std::shared_ptr<NLS::Editor::StaticPreviewThumbnailRenderer> m_scriptedStaticPreviewRenderer;
+    std::shared_ptr<NLS::Editor::ThumbnailRendererRegistry> m_thumbnailRendererRegistry;
     bool m_thumbnailPipelineShutdown = false;
     double m_heavyGpuThumbnailGenerationDeferredUntil = 0.0;
     double m_sceneLoadThumbnailGateStartedAt = 0.0;
     double m_assetBrowserInteractiveUntil = 0.0;
     std::optional<int> m_assetBrowserUiFeedbackPriorityThroughFrame;
-    std::vector<NLS::Editor::Assets::AssetBrowserItem> m_visibleThumbnailItems;
+    std::vector<NLS::Editor::AssetBrowserItem> m_visibleThumbnailItems;
     bool m_visibleThumbnailItemsKnown = false;
-    bool m_visiblePrefabHotCachePreloadPending = false;
-    std::string m_visibleThumbnailScopeKey;
+    // Item keys and image paths the cached content actually draws. Thumbnail results and textures outside this set can
+    // change without invalidating the content, which keeps off-screen prefetch from rebuilding the whole grid.
+    std::unordered_set<std::string> m_visibleThumbnailItemKeys;
+    std::unordered_set<std::string> m_visibleThumbnailImagePaths;
+    std::unordered_map<std::string, NLS::Editor::AssetFileIconSource> m_visibleFileIcons;
+    AssetFileIconSubscriptions m_pickerIcons;
+    struct SearchTextureLoad
+    {
+        AssetThumbnailRequest request;
+        std::weak_ptr<AssetThumbnailServiceResult> delivery;
+        bool submitted = false;
+    };
+    std::future<void> m_searchIndexPreparation;
+    std::unordered_map<std::string, SearchTextureLoad> m_searchTextureLoads;
+    std::unordered_map<std::string, uint64_t> m_searchGpuViews;
+    std::unordered_map<std::string, std::weak_ptr<AssetThumbnailServiceResult>> m_searchDeliveries;
     uint64_t m_visibleThumbnailFingerprint = 0u;
     size_t m_visibleThumbnailCount = 0u;
     uint32_t m_visibleThumbnailRequestSize = 0u;
-    std::vector<NLS::Editor::Assets::AssetBrowserItem> m_pendingThumbnailScopeItems;
+    std::vector<NLS::Editor::AssetBrowserItem> m_pendingThumbnailScopeItems;
     size_t m_pendingThumbnailScopeOffset = 0u;
-    NLS::Editor::Assets::AssetThumbnailRequestBuildContext m_pendingThumbnailRequestContext;
+    NLS::Editor::AssetThumbnailRequestBuildContext m_pendingThumbnailRequestContext;
     bool m_thumbnailScopeBuildInProgress = false;
     bool m_projectDisplayItemsDirty = true;
-    std::unordered_map<std::string, NLS::Editor::Assets::AssetThumbnailServiceResult> m_thumbnailResultsByItemKey;
+    std::unordered_map<std::string, NLS::Editor::AssetThumbnailServiceResult> m_thumbnailResultsByItemKey;
 	std::unordered_map<std::string, std::vector<std::string>> m_thumbnailItemKeyByCacheKey;
 	std::unordered_map<std::string, std::vector<std::string>> m_thumbnailItemKeyByPresentationKey;
-	size_t m_importedPrefabThumbnailContinuationOffset = 0u;
-	uint64_t m_lastImportedPrefabThumbnailContinuationPumpRevision = 0u;
-	std::unordered_map<std::string, uint64_t>
-		m_importedPrefabThumbnailContinuationSubmittedRevisions;
     struct ThumbnailTextureCacheEntry
     {
-        NLS::Render::Resources::Texture2D* texture = nullptr;
-        std::shared_ptr<NLS::Render::RHI::RHITextureView> textureView;
+        NLS::Render::Texture2D* texture = nullptr;
+        std::shared_ptr<NLS::Render::RHITextureView> textureView;
         void* textureId = nullptr;
         uint32_t width = 0u;
         uint32_t height = 0u;
-        uint64_t lastUsedFrame = 0u;
+        std::list<std::string>::iterator lruPosition;
         bool atlas = false;
         std::string atlasPageKey;
         uint32_t atlasPageGeneration = 0u;
-        NLS::Editor::Assets::AssetThumbnailAtlas::UvRect uv;
+        NLS::Editor::AssetThumbnailAtlas::UvRect uv;
     };
     enum class ThumbnailTextureSource
     {
@@ -528,7 +759,7 @@ private:
         uint32_t width = 0u;
         uint32_t height = 0u;
         ThumbnailTextureSource source = ThumbnailTextureSource::Standalone;
-        NLS::Editor::Assets::AssetThumbnailAtlas::UvRect uv;
+        NLS::Editor::AssetThumbnailAtlas::UvRect uv;
         uint32_t pageGeneration = 0u;
     };
     struct ThumbnailTextureDecodeResult
@@ -537,20 +768,20 @@ private:
         std::vector<uint8_t> rgbaPixels;
         uint32_t width = 0u;
         uint32_t height = 0u;
-        NLS::Render::RHI::TextureColorSpace colorSpace =
-            NLS::Render::RHI::TextureColorSpace::Linear;
+        NLS::Render::TextureColorSpace colorSpace =
+            NLS::Render::TextureColorSpace::Linear;
     };
     struct PendingThumbnailTextureUpload
     {
         uint64_t requestId = 0u;
         uint32_t width = 0u;
         uint32_t height = 0u;
-        std::optional<NLS::Editor::Assets::AssetThumbnailAtlas::Allocation> atlasAllocation;
+        std::optional<NLS::Editor::AssetThumbnailAtlas::Allocation> atlasAllocation;
     };
     struct ThumbnailAtlasPageHandle
     {
-        std::shared_ptr<NLS::Render::RHI::RHITexture> texture;
-        std::shared_ptr<NLS::Render::RHI::RHITextureView> textureView;
+        std::shared_ptr<NLS::Render::RHITexture> texture;
+        std::shared_ptr<NLS::Render::RHITextureView> textureView;
         void* textureId = nullptr;
         uint32_t pageSize = 0u;
         uint32_t pageGeneration = 0u;
@@ -558,13 +789,13 @@ private:
     struct InFlightThumbnailTextureDecode
     {
         std::string normalizedPath;
-        NLS::Render::RHI::TextureColorSpace colorSpace =
-            NLS::Render::RHI::TextureColorSpace::Linear;
+        NLS::Render::TextureColorSpace colorSpace =
+            NLS::Render::TextureColorSpace::Linear;
         std::future<ThumbnailTextureDecodeResult> future;
     };
     struct ObjectReferencePickerRefreshKey
     {
-        const NLS::Editor::Assets::EditorAssetSnapshotIndex* snapshotIndexIdentity = nullptr;
+        const NLS::Editor::EditorAssetSnapshotIndex* snapshotIndexIdentity = nullptr;
         const void* lifetimeIdentity = nullptr;
 
         bool operator==(const ObjectReferencePickerRefreshKey&) const = default;
@@ -572,14 +803,14 @@ private:
     struct ObjectReferencePickerRefreshRequest
     {
         ObjectReferencePickerRefreshKey key;
-        std::shared_ptr<const NLS::Editor::Assets::EditorAssetSnapshotIndex> snapshotIndex;
+        std::shared_ptr<const NLS::Editor::EditorAssetSnapshotIndex> snapshotIndex;
     };
     struct ObjectReferencePickerRefresh
     {
         ObjectReferencePickerRefreshKey key;
         struct Result
         {
-            std::vector<NLS::Editor::Assets::ObjectReferencePickerEntry> entries;
+            std::vector<NLS::Editor::ObjectReferencePickerEntry> entries;
             std::string diagnostic;
         };
         std::future<Result> future;
@@ -587,8 +818,7 @@ private:
 
     struct AssetDatabaseRefreshResult
     {
-        std::unique_ptr<NLS::Editor::Assets::AssetDatabaseFacade> database;
-        std::shared_ptr<const NLS::Editor::Assets::AssetDatabaseFacade> snapshot;
+        std::shared_ptr<const NLS::Editor::AssetDatabasePublishedState> snapshot;
         std::string diagnostic;
     };
     struct AssetDatabaseRetirementState
@@ -607,24 +837,24 @@ private:
     {
         std::filesystem::path projectRoot;
         std::string selectedFolder;
-        const NLS::Editor::Assets::AssetDatabaseFacade* databaseSnapshotIdentity = nullptr;
-        const NLS::Editor::Assets::EditorAssetSnapshotIndex* snapshotIndexIdentity = nullptr;
+        const NLS::Editor::AssetDatabasePublishedState* databaseSnapshotIdentity = nullptr;
+        const NLS::Editor::EditorAssetSnapshotIndex* snapshotIndexIdentity = nullptr;
         std::shared_ptr<const uint8_t> sourceStateIdentity;
-        NLS::Editor::Assets::AssetBrowserBuildOptions buildOptions;
+        NLS::Editor::AssetBrowserBuildOptions buildOptions;
 
         bool operator==(const CurrentFolderItemsRefreshKey&) const = default;
     };
     struct CurrentFolderItemsRefreshRequest
     {
         CurrentFolderItemsRefreshKey key;
-        std::shared_ptr<const NLS::Editor::Assets::AssetDatabaseFacade> databaseSnapshot;
-        std::shared_ptr<const NLS::Editor::Assets::EditorAssetSnapshotIndex> snapshotIndex;
+        std::shared_ptr<const NLS::Editor::AssetDatabasePublishedState> databaseSnapshot;
+        std::shared_ptr<const NLS::Editor::EditorAssetSnapshotIndex> snapshotIndex;
     };
     struct CurrentFolderItemsRefresh
     {
         struct Result
         {
-            NLS::Editor::Assets::AssetBrowserPresentationBundle bundle;
+            NLS::Editor::AssetBrowserPresentationBundle bundle;
             std::string diagnostic;
         };
         CurrentFolderItemsRefreshKey key;
@@ -635,54 +865,25 @@ private:
         uint64_t generation = 0u;
         std::filesystem::path projectRoot;
         std::string selectedFolder;
-        std::future<NLS::Editor::Assets::AssetBrowserFolderNode> future;
-    };
-    struct HoveredPrefabHotCachePreloadIdentity
-    {
-        std::string dragResourcePath;
-        NLS::Core::Assets::AssetId assetId;
-        std::string subAssetKey;
-        NLS::Editor::Assets::AssetBrowserItemKind kind = NLS::Editor::Assets::AssetBrowserItemKind::Folder;
-        NLS::Editor::Assets::AssetBrowserItemType type = NLS::Editor::Assets::AssetBrowserItemType::Other;
-        NLS::Core::Assets::ArtifactType artifactType = NLS::Core::Assets::ArtifactType::Unknown;
-
-        bool Matches(const NLS::Editor::Assets::AssetBrowserItem& item) const
-        {
-            return item.dragResourcePath == dragResourcePath &&
-                item.assetId == assetId &&
-                item.subAssetKey == subAssetKey &&
-                item.kind == kind &&
-                item.type == type &&
-                item.artifactType == artifactType;
-        }
-
-        void Store(const NLS::Editor::Assets::AssetBrowserItem& item)
-        {
-            dragResourcePath = item.dragResourcePath;
-            assetId = item.assetId;
-            subAssetKey = item.subAssetKey;
-            kind = item.kind;
-            type = item.type;
-            artifactType = item.artifactType;
-        }
+        std::future<NLS::Editor::AssetBrowserFolderNode> future;
     };
     struct WatcherStartupResult
     {
-        Core::AssetFileWatcher engineAssetsWatcher;
-        Core::AssetFileWatcher projectAssetsWatcher;
-        NLS::Core::Assets::AssetDiagnostics diagnostics;
+        AssetFileWatcher engineAssetsWatcher;
+        AssetFileWatcher projectAssetsWatcher;
+        NLS::Core::AssetDiagnostics diagnostics;
     };
     std::unordered_map<std::string, ThumbnailTextureCacheEntry> m_thumbnailTexturesByPath;
-    NLS::Editor::Assets::AssetThumbnailAtlas m_thumbnailAtlas;
+    NLS::Editor::AssetThumbnailAtlas m_thumbnailAtlas;
     std::unordered_map<std::string, ThumbnailAtlasPageHandle> m_thumbnailAtlasPagesByKey;
     std::unordered_map<std::string, PendingThumbnailTextureUpload> m_pendingThumbnailTextureUploadsByPath;
     std::string m_nextPendingThumbnailTextureUploadPollPath;
     std::unordered_map<std::string, uint64_t> m_thumbnailTextureRetryAfterFrameByPath;
-    std::vector<std::string> m_thumbnailTextureLru;
+    std::list<std::string> m_thumbnailTextureLru;
     std::unordered_set<std::string> m_thumbnailTexturesUsedThisFrame;
     std::unordered_set<std::string> m_thumbnailTexturesPendingRelease;
     std::vector<std::string> m_thumbnailTextureLoadQueue;
-    std::unordered_map<std::string, NLS::Render::RHI::TextureColorSpace>
+    std::unordered_map<std::string, NLS::Render::TextureColorSpace>
         m_thumbnailTextureColorSpacesByPath;
     std::unordered_set<std::string> m_thumbnailTexturesQueuedForLoad;
     std::unordered_set<std::string> m_thumbnailTexturesFailedToLoad;
@@ -700,49 +901,43 @@ private:
     uint64_t m_thumbnailTextureDeviceIdentity = 0u;
     std::optional<ObjectReferencePickerRefresh> m_objectReferencePickerRefresh;
     std::optional<ObjectReferencePickerRefreshRequest> m_pendingObjectReferencePickerRefresh;
-    NLS::Editor::Assets::AssetBrowserLatestRequestCoordinator<ObjectReferencePickerRefreshKey>
+    NLS::Editor::AssetBrowserLatestRequestCoordinator<ObjectReferencePickerRefreshKey>
         m_objectReferencePickerRefreshCoordinator;
     std::shared_ptr<const uint8_t> m_objectReferencePickerLifetimeIdentity = std::make_shared<const uint8_t>(0u);
-    NLS::Editor::Assets::AssetBrowserAsyncRefreshState m_objectReferencePickerRefreshState;
+    NLS::Editor::AssetBrowserAsyncRefreshState m_objectReferencePickerRefreshState;
     bool m_objectReferencePickerRefreshRequested = false;
-    uint32_t m_lastThumbnailRequestSize = 0u;
     std::string m_lastThumbnailGenerationScopeKey;
-    bool m_lastThumbnailGenerationScopeInteractive = false;
-    HoveredPrefabHotCachePreloadIdentity m_lastHoveredPrefabHotCachePreloadIdentity;
-    double m_lastHoveredPrefabHotCachePreloadTime = 0.0;
     bool m_thumbnailGenerationScopeDirty = true;
-    std::unique_ptr<NLS::Editor::Assets::AssetDatabaseFacade> m_projectAssetDatabase;
-    std::shared_ptr<const NLS::Editor::Assets::AssetDatabaseFacade> m_projectAssetDatabaseSnapshot;
+    std::shared_ptr<const NLS::Editor::AssetDatabasePublishedState> m_projectAssetDatabaseSnapshot;
     std::filesystem::path m_projectAssetDatabaseRoot;
     bool m_projectAssetDatabaseReady = false;
     std::optional<AssetDatabaseRefresh> m_projectAssetDatabaseRefresh;
     std::vector<AssetDatabaseRefresh> m_retiredProjectAssetDatabaseRefreshes;
-    NLS::Editor::Assets::AssetBrowserAsyncRefreshState m_projectAssetDatabaseRefreshState;
+    NLS::Editor::AssetBrowserAsyncRefreshState m_projectAssetDatabaseRefreshState;
     std::shared_ptr<AssetDatabaseRetirementState> m_projectAssetDatabaseRetirementState =
         SharedProjectAssetDatabaseRetirementState();
     bool m_projectAssetDatabaseRefreshQueuedAfterInFlight = false;
     std::optional<CurrentFolderItemsRefresh> m_currentFolderItemsRefresh;
     std::optional<CurrentFolderItemsRefreshRequest> m_pendingCurrentFolderItemsRefresh;
-    NLS::Editor::Assets::AssetBrowserLatestRequestCoordinator<CurrentFolderItemsRefreshKey>
+    NLS::Editor::AssetBrowserLatestRequestCoordinator<CurrentFolderItemsRefreshKey>
         m_currentFolderItemsRefreshCoordinator;
-    NLS::Editor::Assets::AssetBrowserAsyncRefreshState m_currentFolderItemsRefreshState;
+    NLS::Editor::AssetBrowserAsyncRefreshState m_currentFolderItemsRefreshState;
     std::optional<ProjectFolderTreeRefresh> m_projectFolderTreeRefresh;
     std::vector<ProjectFolderTreeRefresh> m_retiredProjectFolderTreeRefreshes;
     ProjectBrowserTextDialogState m_projectBrowserTextDialog;
-    std::pair<std::string, UI::Widgets::Group*> m_projectGridDragPairPayload;
     std::vector<std::filesystem::path> m_projectAssetClipboardPaths;
     bool m_projectAssetClipboardCut = false;
     ProjectBrowserInlineRenameState m_projectBrowserInlineRename;
     bool m_projectDeleteShortcutAwaitingRelease = false;
     bool m_projectDeleteActionAwaitingRelease = false;
     double m_projectDeleteActionSuppressedUntil = 0.0;
-    NLS::Editor::Assets::AssetBrowserExternalDroppedFileQueue m_pendingExternalDroppedFiles;
+    NLS::Editor::AssetBrowserExternalDroppedFileQueue m_pendingExternalDroppedFiles;
     uint64_t m_windowDroppedFilesListener = 0u;
     uint64_t m_assetUndoHistoryListener = 0u;
     std::unordered_set<std::string> m_expandedProjectFolders;
     std::unordered_set<std::string> m_expandedProjectAssetItems;
-    Core::AssetFileWatcher m_engineAssetsWatcher;
-    Core::AssetFileWatcher m_projectAssetsWatcher;
+    AssetFileWatcher m_engineAssetsWatcher;
+    AssetFileWatcher m_projectAssetsWatcher;
     std::vector<std::filesystem::path> m_deferredEngineWatcherChanges;
     std::vector<std::filesystem::path> m_deferredProjectWatcherChanges;
     std::future<WatcherStartupResult> m_watcherStartup;
@@ -755,9 +950,9 @@ private:
     bool m_projectAssetPreimportRunning = false;
     uint64_t m_projectAssetPresentationGeneration = 0u;
     uint64_t m_projectFolderTreeRefreshGeneration = 0u;
-    std::optional<NLS::Editor::Assets::AssetPreimportRequest> m_pendingProjectAssetPreimportRequest;
+    std::optional<NLS::Editor::AssetPreimportRequest> m_pendingProjectAssetPreimportRequest;
     std::vector<std::string> m_pendingProjectAssetPreimportExternalWatcherScopeKeys;
     std::unordered_map<std::string, AssetBrowserWatcherSuppressionRecord>
         m_assetBrowserUndoWatcherSuppressions;
 };
-} // namespace NLS::Editor::Panels
+} // namespace NLS::Editor

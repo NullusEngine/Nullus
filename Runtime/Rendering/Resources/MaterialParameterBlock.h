@@ -7,7 +7,7 @@
 
 #include "RenderDef.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	class NLS_RENDER_API MaterialParameterBlock
 	{

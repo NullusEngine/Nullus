@@ -5,7 +5,7 @@
 #include "Rendering/RHI/Backends/DX12/DX12FormatUtils.h"
 #include "Rendering/RHI/Core/RHISubresourceRangeUtils.h"
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
 #if defined(_WIN32)
     namespace
@@ -335,14 +335,14 @@ namespace NLS::Render::RHI::DX12
             ? subresourceRange.arrayLayerCount
             : (layerCount - subresourceRange.baseArrayLayer);
         const uint64_t mipEnd64 = (std::min)(
-            NLS::Render::RHI::SubresourceRangeEnd(subresourceRange.baseMipLevel, requestedMipCount),
+            NLS::Render::SubresourceRangeEnd(subresourceRange.baseMipLevel, requestedMipCount),
             static_cast<uint64_t>(mipLevels));
         const uint32_t mipEnd = static_cast<uint32_t>(mipEnd64);
         const uint32_t layerBegin = is3DTexture ? 0u : subresourceRange.baseArrayLayer;
         const uint64_t layerEnd64 = is3DTexture
             ? 1u
             : (std::min)(
-                NLS::Render::RHI::SubresourceRangeEnd(subresourceRange.baseArrayLayer, requestedLayerCount),
+                NLS::Render::SubresourceRangeEnd(subresourceRange.baseArrayLayer, requestedLayerCount),
                 static_cast<uint64_t>(layerCount));
         const uint32_t layerEnd = static_cast<uint32_t>(layerEnd64);
         const uint32_t planeCount = ResolveBarrierPlaneCount(textureDesc.format);

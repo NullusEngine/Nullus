@@ -15,8 +15,8 @@ namespace NLS::Scripting
 {
 namespace
 {
-const NLS::Engine::Serialize::PropertyValue* FindProperty(
-    const std::vector<NLS::Engine::Serialize::PropertyRecord>& properties,
+const NLS::Engine::PropertyValue* FindProperty(
+    const std::vector<NLS::Engine::PropertyRecord>& properties,
     std::string_view name)
 {
     for (const auto& property : properties)
@@ -26,28 +26,28 @@ const NLS::Engine::Serialize::PropertyValue* FindProperty(
 }
 
 bool HasProperty(
-    const std::vector<NLS::Engine::Serialize::PropertyRecord>& properties,
+    const std::vector<NLS::Engine::PropertyRecord>& properties,
     std::string_view name)
 {
     return FindProperty(properties, name) != nullptr;
 }
 
 std::optional<std::string> ReadString(
-    const std::vector<NLS::Engine::Serialize::PropertyRecord>& properties,
+    const std::vector<NLS::Engine::PropertyRecord>& properties,
     std::string_view name)
 {
     const auto* value = FindProperty(properties, name);
-    if (!value || value->GetKind() != NLS::Engine::Serialize::PropertyValue::Kind::String)
+    if (!value || value->GetKind() != NLS::Engine::PropertyValue::Kind::String)
         return std::nullopt;
     return value->GetString();
 }
 
 std::optional<int64_t> ReadInteger(
-    const std::vector<NLS::Engine::Serialize::PropertyRecord>& properties,
+    const std::vector<NLS::Engine::PropertyRecord>& properties,
     std::string_view name)
 {
     const auto* value = FindProperty(properties, name);
-    if (!value || value->GetKind() != NLS::Engine::Serialize::PropertyValue::Kind::Integer)
+    if (!value || value->GetKind() != NLS::Engine::PropertyValue::Kind::Integer)
         return std::nullopt;
     return value->GetInteger();
 }
@@ -267,36 +267,36 @@ void ScriptComponent::Invoke(ScriptCallback callback, float deltaTime)
 }
 
 bool ScriptComponent::SerializeObjectGraphProperties(
-    std::vector<NLS::Engine::Serialize::PropertyRecord>& properties) const
+    std::vector<NLS::Engine::PropertyRecord>& properties) const
 {
     std::string serializedFields;
     const auto status = ScriptFieldSerialization::Serialize(m_fields, m_orphanFields, serializedFields);
     if (!status.Succeeded())
         throw std::invalid_argument(status.message);
 
-    properties.push_back({"assetId", NLS::Engine::Serialize::PropertyValue::String(m_asset.assetId.ToString())});
-    properties.push_back({"language", NLS::Engine::Serialize::PropertyValue::Integer(
+    properties.push_back({"assetId", NLS::Engine::PropertyValue::String(m_asset.assetId.ToString())});
+    properties.push_back({"language", NLS::Engine::PropertyValue::Integer(
         static_cast<int64_t>(m_asset.language))});
-    properties.push_back({"scriptTypeId", NLS::Engine::Serialize::PropertyValue::String(
+    properties.push_back({"scriptTypeId", NLS::Engine::PropertyValue::String(
         std::to_string(m_asset.scriptType))});
-    properties.push_back({"fields", NLS::Engine::Serialize::PropertyValue::String(std::move(serializedFields))});
+    properties.push_back({"fields", NLS::Engine::PropertyValue::String(std::move(serializedFields))});
     return true;
 }
 
 bool ScriptComponent::DeserializeObjectGraphProperties(
-    const std::vector<NLS::Engine::Serialize::PropertyRecord>& properties)
+    const std::vector<NLS::Engine::PropertyRecord>& properties)
 {
     const auto* assetValue = FindProperty(properties, "assetId");
     const auto* languageValue = FindProperty(properties, "language");
     const auto* scriptTypeValue = FindProperty(properties, "scriptTypeId");
     const auto* fieldsValue = FindProperty(properties, "fields");
-    if (assetValue && assetValue->GetKind() != NLS::Engine::Serialize::PropertyValue::Kind::String)
+    if (assetValue && assetValue->GetKind() != NLS::Engine::PropertyValue::Kind::String)
         throw std::invalid_argument("ScriptComponent assetId must be a string.");
-    if (languageValue && languageValue->GetKind() != NLS::Engine::Serialize::PropertyValue::Kind::Integer)
+    if (languageValue && languageValue->GetKind() != NLS::Engine::PropertyValue::Kind::Integer)
         throw std::invalid_argument("ScriptComponent language must be an integer.");
-    if (scriptTypeValue && scriptTypeValue->GetKind() != NLS::Engine::Serialize::PropertyValue::Kind::String)
+    if (scriptTypeValue && scriptTypeValue->GetKind() != NLS::Engine::PropertyValue::Kind::String)
         throw std::invalid_argument("ScriptComponent scriptTypeId must be a string.");
-    if (fieldsValue && fieldsValue->GetKind() != NLS::Engine::Serialize::PropertyValue::Kind::String)
+    if (fieldsValue && fieldsValue->GetKind() != NLS::Engine::PropertyValue::Kind::String)
         throw std::invalid_argument("ScriptComponent fields must be a serialized JSON string.");
 
     const auto assetText = ReadString(properties, "assetId");
@@ -315,7 +315,7 @@ bool ScriptComponent::DeserializeObjectGraphProperties(
         const auto guid = NLS::Guid::TryParse(*assetText);
         if (!guid.has_value())
             throw std::invalid_argument("ScriptComponent assetId is not a valid Guid.");
-        asset.assetId = NLS::Core::Assets::AssetId(*guid);
+        asset.assetId = NLS::Core::AssetId(*guid);
     }
     if (language)
     {

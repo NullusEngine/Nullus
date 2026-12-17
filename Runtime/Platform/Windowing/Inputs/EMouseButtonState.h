@@ -1,6 +1,6 @@
 #pragma once
 
-namespace NLS::Windowing::Inputs
+namespace NLS::Windowing
 {
 	/**
 	* Defines some states that can be applied to mouse buttons

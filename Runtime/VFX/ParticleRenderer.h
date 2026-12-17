@@ -11,38 +11,38 @@ struct ParticleDrawResources
 {
     struct MaterialBinding
     {
-        std::shared_ptr<Render::RHI::RHIGraphicsPipeline> pipeline;
-        std::shared_ptr<Render::RHI::RHIBindingSet> bindings;
-        std::vector<std::shared_ptr<Render::RHI::RHITextureView>> textures;
-        std::vector<std::shared_ptr<Render::RHI::RHIBuffer>> constants;
-        std::vector<std::shared_ptr<Render::RHI::RHISampler>> samplers;
+        std::shared_ptr<Render::RHIGraphicsPipeline> pipeline;
+        std::shared_ptr<Render::RHIBindingSet> bindings;
+        std::vector<std::shared_ptr<Render::RHITextureView>> textures;
+        std::vector<std::shared_ptr<Render::RHIBuffer>> constants;
+        std::vector<std::shared_ptr<Render::RHISampler>> samplers;
     };
     struct MeshSlot
     {
         std::shared_ptr<const MeshRenderGeometry> geometry;
-        std::shared_ptr<Render::RHI::RHIMesh> mesh;
+        std::shared_ptr<Render::RHIMesh> mesh;
         uint32_t indexCount = 0;
         uint64_t argumentOffset = 0;
-        std::shared_ptr<Render::RHI::RHIBuffer> constants;
-        std::shared_ptr<Render::RHI::RHIBindingSet> bindings;
-        std::shared_ptr<Render::RHI::RHITextureView> texture;
-        std::shared_ptr<Render::RHI::RHISampler> sampler;
+        std::shared_ptr<Render::RHIBuffer> constants;
+        std::shared_ptr<Render::RHIBindingSet> bindings;
+        std::shared_ptr<Render::RHITextureView> texture;
+        std::shared_ptr<Render::RHISampler> sampler;
         MaterialBinding material;
     };
-    std::shared_ptr<Render::RHI::RHIDevice> device;
-    std::shared_ptr<Render::RHI::RHIBuffer> constants, attributes, arguments;
-    std::shared_ptr<Render::RHI::RHIBindingSet> bindings;
-    std::shared_ptr<Render::RHI::RHIGraphicsPipeline> pipeline;
+    std::shared_ptr<Render::RHIDevice> device;
+    std::shared_ptr<Render::RHIBuffer> constants, attributes, arguments;
+    std::shared_ptr<Render::RHIBindingSet> bindings;
+    std::shared_ptr<Render::RHIGraphicsPipeline> pipeline;
     std::shared_ptr<const ParticleSortResources> sorting;
     std::shared_ptr<const GpuBoundsResources> calculatedBounds;
     std::shared_ptr<const ParticleVisibilityResources> visibility;
-    std::vector<Render::Context::RecordedComputeDispatchInput> dispatches;
-    std::shared_ptr<Render::RHI::RHITextureView> texture, sceneDepth;
-    std::shared_ptr<Render::RHI::RHISampler> sampler;
-    std::shared_ptr<Render::RHI::RHIBindingSet> materialBindings;
-    std::vector<std::shared_ptr<Render::RHI::RHITextureView>> materialTextures;
-    std::vector<std::shared_ptr<Render::RHI::RHIBuffer>> materialConstants;
-    std::vector<std::shared_ptr<Render::RHI::RHISampler>> materialSamplers;
+    std::vector<Render::RecordedComputeDispatchInput> dispatches;
+    std::shared_ptr<Render::RHITextureView> texture, sceneDepth;
+    std::shared_ptr<Render::RHISampler> sampler;
+    std::shared_ptr<Render::RHIBindingSet> materialBindings;
+    std::vector<std::shared_ptr<Render::RHITextureView>> materialTextures;
+    std::vector<std::shared_ptr<Render::RHIBuffer>> materialConstants;
+    std::vector<std::shared_ptr<Render::RHISampler>> materialSamplers;
     bool usesSceneDepth = false;
     std::vector<MeshSlot> meshSlots;
 };
@@ -53,18 +53,18 @@ class NLS_VFX_API ParticleRenderer
 {
 public:
     [[nodiscard]] bool WritesDepth() const { return m_debugMode != 7 && (m_settings.blend == SpriteBlendMode::Masked || m_settings.blend == SpriteBlendMode::Opaque); }
-    bool Initialize(std::shared_ptr<Render::RHI::RHIDevice> device, const std::vector<Attribute>& attributes,
-        const Render::RHI::RHIShaderModuleDesc& vertex, const Render::RHI::RHIShaderModuleDesc& fragment,
-        const Render::RHI::RHIRenderTargetLayoutDesc& targets, std::string& error, const GpuSortShaders* sorting = nullptr,
+    bool Initialize(std::shared_ptr<Render::RHIDevice> device, const std::vector<Attribute>& attributes,
+        const Render::RHIShaderModuleDesc& vertex, const Render::RHIShaderModuleDesc& fragment,
+        const Render::RHIRenderTargetLayoutDesc& targets, std::string& error, const GpuSortShaders* sorting = nullptr,
         const GpuVisibilityShaders* visibility = nullptr, const GpuBoundsShaders* bounds = nullptr,
         const SpriteSettings& settings = {}, const MeshSettings* mesh = nullptr, uint32_t debugMode = 0);
     [[nodiscard]] std::shared_ptr<const SpriteDrawResources> Prepare(
         const ParticleRenderData& data, const SpriteView& view, std::string& error, const SpriteDrawContext& context = {}) const;
-    [[nodiscard]] std::shared_ptr<const SpriteDrawResources> Record(Render::RHI::RHICommandBuffer& commands,
-        const GpuDataSet& data, const SpriteView& view, const Render::RHI::RHIRenderPassDesc& pass, std::string& error,
+    [[nodiscard]] std::shared_ptr<const SpriteDrawResources> Record(Render::RHICommandBuffer& commands,
+        const GpuDataSet& data, const SpriteView& view, const Render::RHIRenderPassDesc& pass, std::string& error,
         const SpriteDrawContext& context = {}) const;
-    [[nodiscard]] std::shared_ptr<const SpriteDrawResources> Record(Render::RHI::RHICommandBuffer& commands,
-        const ParticleRenderData& data, const SpriteView& view, const Render::RHI::RHIRenderPassDesc& pass, std::string& error,
+    [[nodiscard]] std::shared_ptr<const SpriteDrawResources> Record(Render::RHICommandBuffer& commands,
+        const ParticleRenderData& data, const SpriteView& view, const Render::RHIRenderPassDesc& pass, std::string& error,
         const SpriteDrawContext& context = {}) const;
 
 private:
@@ -72,19 +72,19 @@ private:
     struct MaterialPipeline
     {
         std::shared_ptr<const SpriteMaterialProgram> program;
-        std::shared_ptr<Render::RHI::RHIBindingLayout> layout;
-        std::shared_ptr<Render::RHI::RHIGraphicsPipeline> pipeline;
+        std::shared_ptr<Render::RHIBindingLayout> layout;
+        std::shared_ptr<Render::RHIGraphicsPipeline> pipeline;
     };
     mutable std::vector<MaterialPipeline> m_materialPipelines;
-    std::shared_ptr<Render::RHI::RHIDevice> m_device;
-    std::shared_ptr<Render::RHI::RHIBindingLayout> m_layout;
-    std::shared_ptr<Render::RHI::RHIGraphicsPipeline> m_pipeline;
+    std::shared_ptr<Render::RHIDevice> m_device;
+    std::shared_ptr<Render::RHIBindingLayout> m_layout;
+    std::shared_ptr<Render::RHIGraphicsPipeline> m_pipeline;
     std::vector<Attribute> m_attributes;
     std::shared_ptr<ParticleSorter> m_sorter;
     std::shared_ptr<ParticleBoundsCalculator> m_bounds;
     std::shared_ptr<ParticleVisibility> m_visibility;
-    std::shared_ptr<Render::RHI::RHIBuffer> m_unsortedKey;
-    std::shared_ptr<Render::RHI::RHITextureView> m_white, m_farDepth;
+    std::shared_ptr<Render::RHIBuffer> m_unsortedKey;
+    std::shared_ptr<Render::RHITextureView> m_white, m_farDepth;
     SpriteSettings m_settings;
     bool m_meshRenderer = false;
     uint32_t m_debugMode = 0;

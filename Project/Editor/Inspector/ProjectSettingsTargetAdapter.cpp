@@ -10,7 +10,7 @@
 #include "Serialization/ProjectSettingsSerializedBackend.h"
 #include "Settings/EditorSettingObject.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 namespace
 {
@@ -46,14 +46,14 @@ void SetNodeTargetSet(PropertyNode& node, const InspectorTargetHandle& target)
 }
 } // namespace
 
-void ProjectSettingsTargetAdapter::BindRegistry(Settings::EditorSettingsRegistry& registry)
+void ProjectSettingsTargetAdapter::BindRegistry(EditorSettingsRegistry& registry)
 {
-    Serialization::ProjectSettingsSerializedBackend::BindRegistry(registry);
+    ProjectSettingsSerializedBackend::BindRegistry(registry);
 }
 
-void ProjectSettingsTargetAdapter::UnbindRegistry(const Settings::EditorSettingsRegistry& registry)
+void ProjectSettingsTargetAdapter::UnbindRegistry(const EditorSettingsRegistry& registry)
 {
-    Serialization::ProjectSettingsSerializedBackend::UnbindRegistry(registry);
+    ProjectSettingsSerializedBackend::UnbindRegistry(registry);
 }
 
 bool ProjectSettingsTargetAdapter::CanBuild(const InspectorTargetSet& targets) const
@@ -70,8 +70,8 @@ uint64_t ProjectSettingsTargetAdapter::GetStructureVersion(const InspectorTarget
 
     uint64_t version = std::hash<std::string> {}(target->resourcePath);
     version = HashCombine(version, std::hash<std::string> {}(target->typeName));
-    version = HashCombine(version, Serialization::ProjectSettingsSerializedBackend::GetRegistryRevision());
-    if (const auto* setting = Serialization::ProjectSettingsSerializedBackend::ResolveSetting(*target))
+    version = HashCombine(version, ProjectSettingsSerializedBackend::GetRegistryRevision());
+    if (const auto* setting = ProjectSettingsSerializedBackend::ResolveSetting(*target))
     {
         for (const auto& field : setting->type.GetFields())
         {
@@ -94,12 +94,13 @@ InspectorPresentation ProjectSettingsTargetAdapter::BuildPresentation(
     presentation.structureVersion = GetStructureVersion(presentation.targets);
     const auto* target = presentation.targets.Primary();
     const auto* setting = target != nullptr
-        ? Serialization::ProjectSettingsSerializedBackend::ResolveSetting(*target)
+        ? ProjectSettingsSerializedBackend::ResolveSetting(*target)
         : nullptr;
     if (target == nullptr || setting == nullptr)
         return presentation;
 
     PropertyNode root;
+    root.path = PropertyPath("ProjectSettings").Field(target->typeName.empty() ? setting->type.GetName() : target->typeName);
     root.displayName = setting->displayName;
     root.kind = InspectorPropertyKind::Struct;
     root.valueType = setting->type;
@@ -108,4 +109,4 @@ InspectorPresentation ProjectSettingsTargetAdapter::BuildPresentation(
     presentation.roots.push_back(std::move(root));
     return presentation;
 }
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

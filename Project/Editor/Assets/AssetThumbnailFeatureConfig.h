@@ -2,7 +2,7 @@
 
 #include <filesystem>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 /// Runtime switches for the editor thumbnail pipeline.
 ///

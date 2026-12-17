@@ -25,11 +25,11 @@
 #include "Core/EditorActions.h"
 #include "Panels/ComponentSearchPanel.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 namespace
 {
-using ObjectIdentifier = Engine::Serialize::ObjectIdentifier;
+using ObjectIdentifier = Engine::ObjectIdentifier;
 
 struct ObjectIdentifierHash
 {
@@ -50,62 +50,63 @@ std::string MakeSnapshotIdentityKey(const ObjectIdentifier& identifier)
         std::to_string(static_cast<int32_t>(identifier.fileType));
 }
 
-Engine::Serialize::ObjectId MakeSnapshotObjectId(
-    const Engine::Components::Component& component,
+Engine::ObjectId MakeSnapshotObjectId(
+    const Engine::Component& component,
     const ObjectIdentifier& identifier,
     const size_t index)
 {
     const auto type = component.GetType();
     const std::string typeName = type.IsValid() ? type.GetName() : component.GetObjectTypeName();
-    return Engine::Serialize::ObjectId(Guid::NewDeterministic(
+    return Engine::ObjectId(Guid::NewDeterministic(
         "Inspector.ComponentSnapshot:" + typeName + ":" +
         MakeSnapshotIdentityKey(identifier) + ":" + std::to_string(index)));
 }
 
-Engine::Serialize::LoadPolicy MakeSnapshotLoadPolicy()
+Engine::LoadPolicy MakeSnapshotLoadPolicy()
 {
-    Engine::Serialize::LoadPolicy policy;
-    policy.missingAssetPolicy = Engine::Serialize::MissingAssetPolicy::Preserve;
-    policy.invalidReferencePolicy = Engine::Serialize::InvalidReferencePolicy::Preserve;
+    Engine::LoadPolicy policy;
+    policy.missingAssetPolicy = Engine::MissingAssetPolicy::Preserve;
+    policy.invalidReferencePolicy = Engine::InvalidReferencePolicy::Preserve;
     policy.deferAssetReferenceResolution = true;
     policy.skipDeferredAssetReferenceCacheLookup = true;
     return policy;
 }
 
 bool IsCompatibleComponentRecord(
-    const Engine::Components::Component& component,
-    const Engine::Serialize::ObjectRecord& record)
+    const Engine::Component& component,
+    const Engine::ObjectRecord& record)
 {
     const auto type = component.GetType();
-    return type.IsValid() && !record.typeName.empty() && type.GetName() == record.typeName;
+    return type.IsValid() && !record.typeName.empty() &&
+        type.GetKey() == meta::MakeTypeKey(record.typeName.c_str());
 }
 
-std::optional<Undo::UndoScopeId> FindComponentStructureOwnerScope(const Undo::UndoCommandInfo& info)
+std::optional<UndoScopeId> FindComponentStructureOwnerScope(const UndoCommandInfo& info)
 {
     const auto found = std::find_if(
         info.scopes.begin(),
         info.scopes.end(),
-        [](const Undo::UndoScopeId& scope)
+        [](const UndoScopeId& scope)
         {
             return scope.IsValid() &&
-                (scope.kind == Undo::UndoScopeKind::Scene ||
-                    scope.kind == Undo::UndoScopeKind::PrefabStage);
+                (scope.kind == UndoScopeKind::Scene ||
+                    scope.kind == UndoScopeKind::PrefabStage);
         });
-    return found != info.scopes.end() ? std::optional<Undo::UndoScopeId>(*found) : std::nullopt;
+    return found != info.scopes.end() ? std::optional<UndoScopeId>(*found) : std::nullopt;
 }
 
-Engine::GameObject* ResolveStructureOwner(const Undo::ObjectUndoTarget& target)
+Engine::GameObject* ResolveStructureOwner(const ObjectUndoTarget& target)
 {
     return target.ResolveAs<Engine::GameObject>();
 }
 
 void MarkComponentStructureOwnerDirty(Engine::GameObject& owner)
 {
-    if (NLS::Core::ServiceLocator::Contains<Core::EditorActions>())
-        NLS::Core::ServiceLocator::Get<Core::EditorActions>().MarkOwningSceneDirty(owner);
+    if (NLS::Core::ServiceLocator::Contains<EditorActions>())
+        NLS::Core::ServiceLocator::Get<EditorActions>().MarkOwningSceneDirty(owner);
 }
 
-Engine::Components::Component* ResolveOwnerComponent(
+Engine::Component* ResolveOwnerComponent(
     Engine::GameObject& gameObject,
     const ObjectIdentifier& componentIdentifier)
 {
@@ -113,11 +114,11 @@ Engine::Components::Component* ResolveOwnerComponent(
         return nullptr;
 
     InstanceID instanceId = InstanceID_None;
-    auto& persistentManager = Engine::Serialize::PersistentManager::Instance();
+    auto& persistentManager = Engine::PersistentManager::Instance();
     if (!persistentManager.TryGetInstanceID(componentIdentifier, instanceId))
         return nullptr;
 
-    auto* component = dynamic_cast<Engine::Components::Component*>(NLS::Object::IDToPointer(instanceId));
+    auto* component = dynamic_cast<Engine::Component*>(NLS::Object::IDToPointer(instanceId));
     return component != nullptr && component->gameobject() == &gameObject
         ? component
         : nullptr;
@@ -135,11 +136,11 @@ bool ApplyStructureEditOperation(
         if (!type.IsValid())
             return false;
 
-        Panels::ComponentSearchEntry entry;
+        ComponentSearchEntry entry;
         entry.componentType = type;
         entry.scriptAsset = operation.scriptAsset;
         entry.isAddable = true;
-        return Panels::ComponentSearchPanel::TryAddComponentFromEntry(&owner, entry);
+        return ComponentSearchPanel::TryAddComponentFromEntry(&owner, entry);
     }
     case ComponentStructureEditKind::Reset:
     {
@@ -178,7 +179,7 @@ struct RestoreResult
 
 using ComponentsByObjectIdentifier = std::unordered_map<
     ObjectIdentifier,
-    Engine::Components::Component*,
+    Engine::Component*,
     ObjectIdentifierHash>;
 
 bool BuildComponentsByObjectIdentifier(
@@ -203,7 +204,7 @@ bool ValidateComponentStructureSnapshot(
     const Engine::GameObject& gameObject,
     const ComponentStructureSnapshot& snapshot)
 {
-    const auto transformType = NLS_TYPEOF(Engine::Components::TransformComponent);
+    const auto transformType = NLS_TYPEOF(Engine::TransformComponent);
     const auto* transform = gameObject.GetTransform();
     const auto transformIdentifier = transform != nullptr
         ? CaptureComponentObjectIdentifier(*transform)
@@ -226,7 +227,7 @@ bool ValidateComponentStructureSnapshot(
 
     std::unordered_set<ObjectIdentifier, ObjectIdentifierHash> snapshotIdentifiers;
     snapshotIdentifiers.reserve(snapshot.components.size());
-    auto& persistentManager = Engine::Serialize::PersistentManager::Instance();
+    auto& persistentManager = Engine::PersistentManager::Instance();
     for (size_t index = 0u; index < snapshot.components.size(); ++index)
     {
         const auto& componentSnapshot = snapshot.components[index];
@@ -237,7 +238,7 @@ bool ValidateComponentStructureSnapshot(
         }
 
         const auto type = meta::Type::GetFromName(componentSnapshot.record.typeName);
-        if (!type.IsValid() || !type.DerivesFrom(NLS_TYPEOF(Engine::Components::Component)))
+        if (!type.IsValid() || !type.DerivesFrom(NLS_TYPEOF(Engine::Component)))
             return false;
         if (index == 0u && type != transformType)
             return false;
@@ -281,7 +282,7 @@ bool ApplyComponentStructureDelta(
     ComponentsByObjectIdentifier currentComponents;
     if (!BuildComponentsByObjectIdentifier(gameObject, currentComponents))
         return false;
-    auto& persistentManager = Engine::Serialize::PersistentManager::Instance();
+    auto& persistentManager = Engine::PersistentManager::Instance();
 
     mutationStarted = true;
     if (!ApplyComponentSnapshot(*transform, snapshot.components.front()))
@@ -327,7 +328,7 @@ bool ApplyComponentStructureDelta(
 
     // Property state is applied before removing surplus components so a failed
     // snapshot leaves enough live state for the outer rollback to restore.
-    std::vector<Engine::Components::Component*> componentsToRemove;
+    std::vector<Engine::Component*> componentsToRemove;
     for (const auto& [identifier, component] : currentComponents)
     {
         if (component != nullptr && component != transform &&
@@ -393,12 +394,12 @@ RestoreResult RestoreComponentStructureWithRollback(
     return {false, !rollbackSucceeded};
 }
 
-class ComponentStructureUndoCommand final : public Undo::IEditorUndoCommand
+class ComponentStructureUndoCommand final : public IEditorUndoCommand
 {
 public:
     ComponentStructureUndoCommand(
-        Undo::UndoCommandInfo info,
-        Undo::ObjectUndoTarget owner,
+        UndoCommandInfo info,
+        ObjectUndoTarget owner,
         ComponentStructureSnapshot before,
         ComponentStructureSnapshot after)
         : m_info(std::move(info))
@@ -408,59 +409,59 @@ public:
     {
     }
 
-    [[nodiscard]] Undo::UndoCommandInfo GetInfo() const override
+    [[nodiscard]] UndoCommandInfo GetInfo() const override
     {
         return m_info;
     }
 
-    [[nodiscard]] Undo::UndoValidationResult Validate(
-        Undo::UndoDirection,
-        const Undo::UndoExecutionContext&) const override
+    [[nodiscard]] UndoValidationResult Validate(
+        UndoDirection,
+        const UndoExecutionContext&) const override
     {
         return ResolveStructureOwner(m_owner) != nullptr
-            ? Undo::UndoValidationResult::Ready()
-            : Undo::UndoValidationResult::Stale("The component owner no longer exists.");
+            ? UndoValidationResult::Ready()
+            : UndoValidationResult::Stale("The component owner no longer exists.");
     }
 
-    Undo::UndoStartResult Apply(
-        const Undo::UndoDirection direction,
-        const Undo::UndoExecutionContext&,
-        Undo::UndoCompletion) override
+    UndoStartResult Apply(
+        const UndoDirection direction,
+        const UndoExecutionContext&,
+        UndoCompletion) override
     {
         auto* owner = ResolveStructureOwner(m_owner);
         if (owner == nullptr)
-            return Undo::UndoStartResult::Failed("The component owner no longer exists.");
+            return UndoStartResult::Failed("The component owner no longer exists.");
 
-        const auto& snapshot = direction == Undo::UndoDirection::Undo ? m_before : m_after;
+        const auto& snapshot = direction == UndoDirection::Undo ? m_before : m_after;
         const auto result = RestoreComponentStructureWithRollback(*owner, snapshot);
         if (result.succeeded)
         {
             MarkComponentStructureOwnerDirty(*owner);
-            return Undo::UndoStartResult::Completed();
+            return UndoStartResult::Completed();
         }
-        return Undo::UndoStartResult::Failed(
+        return UndoStartResult::Failed(
             "The component structure could not be restored.",
             result.rollbackFailed);
     }
 
-    bool TryMergeFrom(const Undo::IEditorUndoCommand&) override
+    bool TryMergeFrom(const IEditorUndoCommand&) override
     {
         return false;
     }
 
 private:
-    Undo::UndoCommandInfo m_info;
-    Undo::ObjectUndoTarget m_owner;
+    UndoCommandInfo m_info;
+    ObjectUndoTarget m_owner;
     ComponentStructureSnapshot m_before;
     ComponentStructureSnapshot m_after;
 };
 
-class ComponentStructureUndoEdit final : public Undo::IEditorUndoEdit
+class ComponentStructureUndoEdit final : public IEditorUndoEdit
 {
 public:
     ComponentStructureUndoEdit(
-        Undo::UndoCommandInfo info,
-        Undo::ObjectUndoTarget owner,
+        UndoCommandInfo info,
+        ObjectUndoTarget owner,
         ComponentStructureSnapshot before,
         ComponentStructureEditOperation operation)
         : m_info(std::move(info))
@@ -470,38 +471,38 @@ public:
     {
     }
 
-    [[nodiscard]] Undo::UndoValidationResult Validate(const Undo::UndoExecutionContext&) const override
+    [[nodiscard]] UndoValidationResult Validate(const UndoExecutionContext&) const override
     {
         auto* owner = ResolveStructureOwner(m_owner);
         if (owner == nullptr)
-            return Undo::UndoValidationResult::Stale("The component owner no longer exists.");
+            return UndoValidationResult::Stale("The component owner no longer exists.");
 
         return AreComponentStructureSnapshotsEqual(CaptureComponentStructure(*owner), m_before)
-            ? Undo::UndoValidationResult::Ready()
-            : Undo::UndoValidationResult::Conflict(
+            ? UndoValidationResult::Ready()
+            : UndoValidationResult::Conflict(
                 "The component list changed before this Inspector action could be applied.");
     }
 
-    Undo::UndoStartResult Preview(
-        const Undo::UndoExecutionContext&,
-        Undo::UndoCompletion) override
+    UndoStartResult Preview(
+        const UndoExecutionContext&,
+        UndoCompletion) override
     {
         auto* owner = ResolveStructureOwner(m_owner);
         if (owner == nullptr)
-            return Undo::UndoStartResult::Failed("The component owner no longer exists.");
+            return UndoStartResult::Failed("The component owner no longer exists.");
         if (!AreComponentStructureSnapshotsEqual(CaptureComponentStructure(*owner), m_before))
         {
-            return Undo::UndoStartResult::Failed(
+            return UndoStartResult::Failed(
                 "The component list changed before this Inspector action could be applied.");
         }
 
         if (!ApplyStructureEditOperation(*owner, m_operation))
         {
             if (AreComponentStructureSnapshotsEqual(CaptureComponentStructure(*owner), m_before))
-                return Undo::UndoStartResult::Failed("The component operation could not be applied.");
+                return UndoStartResult::Failed("The component operation could not be applied.");
 
             const auto rollback = RestoreComponentStructureWithRollback(*owner, m_before);
-            return Undo::UndoStartResult::Failed(
+            return UndoStartResult::Failed(
                 "The component operation failed and its partial changes could not be restored.",
                 !rollback.succeeded || rollback.rollbackFailed);
         }
@@ -509,23 +510,23 @@ public:
         m_after = CaptureComponentStructure(*owner);
         if (!AreComponentStructureSnapshotsEqual(m_before, *m_after))
             MarkComponentStructureOwnerDirty(*owner);
-        return Undo::UndoStartResult::Completed();
+        return UndoStartResult::Completed();
     }
 
-    Undo::UndoStartResult Cancel(
-        const Undo::UndoExecutionContext&,
-        Undo::UndoCompletion) override
+    UndoStartResult Cancel(
+        const UndoExecutionContext&,
+        UndoCompletion) override
     {
         auto* owner = ResolveStructureOwner(m_owner);
         if (owner == nullptr)
-            return Undo::UndoStartResult::Failed("The component owner no longer exists.");
+            return UndoStartResult::Failed("The component owner no longer exists.");
         if (AreComponentStructureSnapshotsEqual(CaptureComponentStructure(*owner), m_before))
-            return Undo::UndoStartResult::Completed();
+            return UndoStartResult::Completed();
 
         const auto rollback = RestoreComponentStructureWithRollback(*owner, m_before);
         return rollback.succeeded
-            ? Undo::UndoStartResult::Completed()
-            : Undo::UndoStartResult::Failed(
+            ? UndoStartResult::Completed()
+            : UndoStartResult::Failed(
                 "The component operation could not be cancelled.",
                 rollback.rollbackFailed);
     }
@@ -535,7 +536,7 @@ public:
         return m_after.has_value() && !AreComponentStructureSnapshotsEqual(m_before, *m_after);
     }
 
-    [[nodiscard]] Undo::UndoCommandPtr BuildCommand() override
+    [[nodiscard]] UndoCommandPtr BuildCommand() override
     {
         if (!HasChanges())
             return {};
@@ -548,49 +549,49 @@ public:
     }
 
 private:
-    Undo::UndoCommandInfo m_info;
-    Undo::ObjectUndoTarget m_owner;
+    UndoCommandInfo m_info;
+    ObjectUndoTarget m_owner;
     ComponentStructureSnapshot m_before;
     ComponentStructureEditOperation m_operation;
     std::optional<ComponentStructureSnapshot> m_after;
 };
 } // namespace
 
-std::optional<Engine::Serialize::ObjectIdentifier> CaptureComponentObjectIdentifier(
-    const Engine::Components::Component& component)
+std::optional<Engine::ObjectIdentifier> CaptureComponentObjectIdentifier(
+    const Engine::Component& component)
 {
     if (component.GetInstanceID() == InstanceID_None)
         return std::nullopt;
 
-    auto& persistentManager = Engine::Serialize::PersistentManager::Instance();
+    auto& persistentManager = Engine::PersistentManager::Instance();
     ObjectIdentifier identifier;
     if (persistentManager.InstanceIDToObjectIdentifier(component.GetInstanceID(), identifier))
         return identifier.IsValid() ? std::optional<ObjectIdentifier>(std::move(identifier)) : std::nullopt;
 
     identifier = persistentManager.GetOrCreateLocalObjectIdentifier(
-        const_cast<Engine::Components::Component&>(component));
+        const_cast<Engine::Component&>(component));
     return identifier.IsValid() ? std::optional<ObjectIdentifier>(std::move(identifier)) : std::nullopt;
 }
 
-std::optional<Undo::ObjectUndoTarget> CaptureComponentStructureOwner(
+std::optional<ObjectUndoTarget> CaptureComponentStructureOwner(
     Engine::GameObject& gameObject,
-    const Undo::UndoCommandInfo& info)
+    const UndoCommandInfo& info)
 {
     const auto scope = FindComponentStructureOwnerScope(info);
     if (!scope.has_value())
         return std::nullopt;
-    return Undo::ObjectUndoTarget::Capture(gameObject, *scope);
+    return ObjectUndoTarget::Capture(gameObject, *scope);
 }
 
 ComponentSnapshot CaptureComponentSnapshot(
-    const Engine::Components::Component& component,
+    const Engine::Component& component,
     const size_t originalIndex)
 {
     ComponentSnapshot snapshot;
     snapshot.originalIndex = originalIndex;
     if (const auto identifier = CaptureComponentObjectIdentifier(component); identifier.has_value())
         snapshot.objectIdentifier = *identifier;
-    snapshot.record = Engine::Serialize::ObjectGraphSerializer::SerializeObjectRecord(
+    snapshot.record = Engine::ObjectGraphSerializer::SerializeObjectRecord(
         component,
         MakeSnapshotObjectId(component, snapshot.objectIdentifier, originalIndex));
     return snapshot;
@@ -610,12 +611,12 @@ ComponentStructureSnapshot CaptureComponentStructure(const Engine::GameObject& g
 }
 
 bool ApplyComponentSnapshot(
-    Engine::Components::Component& component,
+    Engine::Component& component,
     const ComponentSnapshot& snapshot)
 {
     if (!IsCompatibleComponentRecord(component, snapshot.record))
         return false;
-    return Engine::Serialize::ObjectGraphInstantiator::ApplyComponentSnapshot(
+    return Engine::ObjectGraphInstantiator::ApplyComponentSnapshot(
         component,
         snapshot.record,
         MakeSnapshotLoadPolicy());
@@ -635,8 +636,8 @@ bool AreComponentStructureSnapshotsEqual(
     if (left.components.size() != right.components.size())
         return false;
 
-    Engine::Serialize::ObjectGraphDocument leftDocument;
-    Engine::Serialize::ObjectGraphDocument rightDocument;
+    Engine::ObjectGraphDocument leftDocument;
+    Engine::ObjectGraphDocument rightDocument;
     const auto documentId = Guid::NewDeterministic("Inspector.ComponentStructureSnapshot");
     leftDocument.documentId = documentId;
     rightDocument.documentId = documentId;
@@ -658,13 +659,13 @@ bool AreComponentStructureSnapshotsEqual(
         leftDocument.root = left.components.front().record.id;
         rightDocument.root = right.components.front().record.id;
     }
-    return Engine::Serialize::ObjectGraphWriter::WriteCompact(leftDocument) ==
-        Engine::Serialize::ObjectGraphWriter::WriteCompact(rightDocument);
+    return Engine::ObjectGraphWriter::WriteCompact(leftDocument) ==
+        Engine::ObjectGraphWriter::WriteCompact(rightDocument);
 }
 
-Undo::UndoCommandPtr MakeComponentStructureUndoCommand(
-    Undo::UndoCommandInfo info,
-    Undo::ObjectUndoTarget owner,
+UndoCommandPtr MakeComponentStructureUndoCommand(
+    UndoCommandInfo info,
+    ObjectUndoTarget owner,
     ComponentStructureSnapshot before,
     ComponentStructureSnapshot after)
 {
@@ -675,9 +676,9 @@ Undo::UndoCommandPtr MakeComponentStructureUndoCommand(
         std::move(after));
 }
 
-Undo::UndoEditPtr MakeComponentStructureUndoEdit(
-    Undo::UndoCommandInfo info,
-    Undo::ObjectUndoTarget owner,
+UndoEditPtr MakeComponentStructureUndoEdit(
+    UndoCommandInfo info,
+    ObjectUndoTarget owner,
     ComponentStructureSnapshot before,
     ComponentStructureEditOperation operation)
 {
@@ -688,10 +689,10 @@ Undo::UndoEditPtr MakeComponentStructureUndoEdit(
         std::move(operation));
 }
 
-Undo::UndoRequestResult ExecuteComponentStructureEdit(
-    Undo::EditorUndoService& undo,
-    Undo::UndoCommandInfo info,
-    Undo::ObjectUndoTarget owner,
+UndoRequestResult ExecuteComponentStructureEdit(
+    EditorUndoService& undo,
+    UndoCommandInfo info,
+    ObjectUndoTarget owner,
     ComponentStructureSnapshot before,
     ComponentStructureEditOperation operation)
 {
@@ -724,4 +725,4 @@ Undo::UndoRequestResult ExecuteComponentStructureEdit(
     }
     return committed;
 }
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

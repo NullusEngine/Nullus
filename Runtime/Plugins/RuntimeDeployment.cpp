@@ -1,4 +1,7 @@
 #include "RuntimeDeployment.h"
+#include "Core/Filesystem/FileSystem.h"
+
+#include "Core/Filesystem/FileSystemQuery.h"
 #include "ApplicationPlugins.h"
 #include "Core/Assets/ArtifactManifest.h"
 #include "Core/Assets/ContentHash.h"
@@ -6,6 +9,7 @@
 #include "ProjectPluginState.h"
 #include "Platform/Process/InterprocessFileLock.h"
 #include "Platform/Modules/NativeLibrary.h"
+#include "Platform/Process/Process.h"
 #include <Json/json.hpp>
 #include <algorithm>
 #include <array>
@@ -24,7 +28,7 @@ std::string Read(const std::filesystem::path& path)
 }
 void Write(const std::filesystem::path& path, const std::string& text)
 {
-    std::filesystem::create_directories(path.parent_path());
+    NLS::Core::GetFileSystem().CreatePath(path.parent_path().generic_string());
     std::ofstream file(path, std::ios::binary | std::ios::trunc); file.write(text.data(), text.size()); file.close();
     if (!file) throw std::runtime_error("cannot write runtime plugin file: " + path.generic_string());
 }
@@ -35,7 +39,7 @@ std::string Utf8(const std::filesystem::path& path)
 }
 std::string HashPluginFile(const std::filesystem::path& path)
 {
-    return Core::Assets::HashContentFile(path);
+    return Core::HashContentFile(path);
 }
 std::string HashPluginBuildInputs(const std::filesystem::path& root)
 {
@@ -58,19 +62,20 @@ std::string HashPluginBuildApprovalInputs(const std::filesystem::path& root)
     }
     std::string input;
     for (const auto& [relative,path] : files) input+=relative+":"+HashPluginFile(path)+"\n";
-    return Core::Assets::ToHexString(Core::Assets::ComputeSha256(reinterpret_cast<const uint8_t*>(input.data()),input.size()));
+    return Core::ToHexString(Core::ComputeSha256(reinterpret_cast<const uint8_t*>(input.data()),input.size()));
 }
 bool StageRuntimePlugins(const std::filesystem::path& project, const std::filesystem::path& installRoot,
-    const std::string& platform, const std::string& architecture, std::string* error,const std::string& configuration)
+    const std::string& platform, const std::string& architecture, std::string* error,const std::string& configuration,const std::filesystem::path& enginePlugins)
 {
     try
     {
         const auto runtimePath = installRoot / "Plugins/runtime-plugins.json";
-        if (std::filesystem::exists(runtimePath)) throw std::runtime_error("runtime plugin deployment requires fresh staging");
-        const auto config = PluginManager::ReadConfiguration(project);
+        // The throw is the contract: an existing deployment must be refused rather than overwritten.`r`nif (NLS::Core::FilesystemQuery::Exists(runtimePath).value) throw std::runtime_error("runtime plugin deployment requires fresh staging");
+        const auto engineRoot=enginePlugins.empty() ? Platform::ResolveInstallResourceRoots().installRoot/"Plugins" : enginePlugins;
+        const auto config = PluginManager::ReadConfiguration(project,engineRoot);
         const auto configBefore = config.fingerprint;
-        PluginCatalog catalog; catalog.Discover(project / "Plugins");
-        std::vector<std::shared_ptr<Platform::Process::InterprocessFileLock>> cacheLeases;
+        PluginCatalog catalog; catalog.Discover(engineRoot); catalog.Discover(project / "Plugins");
+        std::vector<std::shared_ptr<Platform::InterprocessFileLock>> cacheLeases;
         AddLockedProjectPackages(catalog,project,config,cacheLeases);
         auto requests = config.dependencies;
         requests.erase(std::remove_if(requests.begin(), requests.end(), [&](const auto& r) {
@@ -82,7 +87,7 @@ bool StageRuntimePlugins(const std::filesystem::path& project, const std::filesy
         if (!resolved.succeeded) throw std::runtime_error(resolved.error);
         std::map<std::filesystem::path,std::string> sourceFingerprints;
         for (const auto& plugin : resolved.ordered) sourceFingerprints.emplace(plugin.root,
-            Core::Assets::HashContentDirectory(plugin.root,100000,UINT64_C(4)*1024*1024*1024,true));
+            Core::HashContentDirectory(plugin.root,100000,UINT64_C(4)*1024*1024*1024,true));
         Json runtime{{"schemaVersion",1},{"platform",platform},{"architecture",architecture},{"engineVersion",NLS_ENGINE_VERSION_STRING},
             {"plugins",Json::array()},{"files",Json::object()}};
         std::set<std::string> runtimeIds;
@@ -90,14 +95,20 @@ bool StageRuntimePlugins(const std::filesystem::path& project, const std::filesy
         {
             if (std::any_of(plugin.content.begin(),plugin.content.end(),[](const auto& c) { return !c.editorOnly; })) runtimeIds.insert(plugin.id);
             for (const auto& module : plugin.modules)
-                if ((module.descriptor.type == Core::Modules::ModuleType::Runtime || module.descriptor.type == Core::Modules::ModuleType::ThirdParty) &&
-                    (module.descriptor.hosts & static_cast<uint32_t>(Core::Modules::HostKind::Game))) runtimeIds.insert(plugin.id);
+                if ((module.descriptor.type == Core::ModuleType::Runtime || module.descriptor.type == Core::ModuleType::ThirdParty) &&
+                    (module.descriptor.hosts & static_cast<uint32_t>(Core::HostKind::Game))) runtimeIds.insert(plugin.id);
         }
         auto copy = [&](const std::filesystem::path& source, const std::filesystem::path& relative) {
             const auto before = HashPluginFile(source); const auto destination = installRoot / relative;
             if (std::filesystem::is_symlink(source)) throw std::runtime_error("plugin deployment refuses symbolic links");
-            std::filesystem::create_directories(destination.parent_path());
-            std::filesystem::copy_file(source,destination,std::filesystem::copy_options::overwrite_existing);
+            NLS::Core::GetFileSystem().CreatePath(destination.parent_path().generic_string());
+            // Fail-fast preserved: the throwing copy_file used to abort the deployment here, and it still does --
+            // only the message now carries what the facade recorded.
+            std::string copyDiagnostics;
+            if (!NLS::Core::GetFileSystem().Copy(source.string(), destination.string(),
+                    NLS::Core::CopyOverwritePolicy::kOverwrite, &copyDiagnostics))
+                throw std::runtime_error("plugin deployment could not copy '" + source.string() + "': " +
+                    copyDiagnostics);
             if (HashPluginFile(destination) != before || HashPluginFile(source) != before) throw std::runtime_error("plugin changed while freezing deployment");
             runtime["files"][Utf8(relative)] = before;
         };
@@ -127,8 +138,8 @@ bool StageRuntimePlugins(const std::filesystem::path& project, const std::filesy
             for (size_t i = 0; i < plugin.modules.size(); ++i)
             {
                 const auto& module = plugin.modules[i];
-                if (module.descriptor.type != Core::Modules::ModuleType::Runtime && module.descriptor.type != Core::Modules::ModuleType::ThirdParty) continue;
-                if (!(module.descriptor.hosts & static_cast<uint32_t>(Core::Modules::HostKind::Game))) continue;
+                if (module.descriptor.type != Core::ModuleType::Runtime && module.descriptor.type != Core::ModuleType::ThirdParty) continue;
+                if (!(module.descriptor.hosts & static_cast<uint32_t>(Core::HostKind::Game))) continue;
                 std::set<std::string> declaredDependencies;
                 for (const auto& dependency : module.runtimeDependencies)
                 {
@@ -145,7 +156,7 @@ bool StageRuntimePlugins(const std::filesystem::path& project, const std::filesy
                 if (module.binary.empty())
                 {
                     const auto recordPath = installRoot / "Game.source-plugins.json";
-                    if (!std::filesystem::is_regular_file(recordPath)) throw std::runtime_error("runtime Source Plugin needs a target-toolchain Game build record: " + module.descriptor.id);
+                    if (!NLS::Core::FilesystemQuery::IsRegularFile(recordPath).value) throw std::runtime_error("runtime Source Plugin needs a target-toolchain Game build record: " + module.descriptor.id);
                     const auto record = Json::parse(Read(recordPath));
                     const auto& built = record.at("plugins").at(plugin.id);
                     if (record.at("platform") != platform || record.at("architecture") != architecture ||
@@ -167,6 +178,10 @@ bool StageRuntimePlugins(const std::filesystem::path& project, const std::filesy
                 auto relative = module.binary;
                 if (std::filesystem::path(relative).extension().empty()) relative += platform == "Windows" ? ".dll" : platform == "macOS" ? ".dylib" : ".so";
                 Platform::NativeLibrary::ValidateTarget(ResolvePluginPath(plugin.root,relative),platform,architecture);
+                std::vector<std::filesystem::path> nativeDependencies;
+                for (const auto& dependency : module.runtimeDependencies) nativeDependencies.push_back(ResolvePluginPath(plugin.root,dependency));
+                (void)Platform::NativeLibrary::AuditDependencies(ResolvePluginPath(plugin.root,relative),platform,architecture,
+                    nativeDependencies,plugin.root,configuration=="Release");
                 inspectDependencies(ResolvePluginPath(plugin.root,relative),declaredDependencies);
                 for (const auto& dependency : module.runtimeDependencies)
                     if (std::filesystem::path(dependency).extension() == ".dll")
@@ -190,13 +205,13 @@ bool StageRuntimePlugins(const std::filesystem::path& project, const std::filesy
                 runtime["files"][Utf8(marker)] = HashPluginFile(installRoot / marker);
                 std::set<std::string> contentNames;
                 for (const auto& entry : std::filesystem::recursive_directory_iterator(content))
-                    contentNames.insert(Core::Assets::NormalizePluginAssetPath(Utf8(entry.path().lexically_relative(content))));
+                    contentNames.insert(Core::NormalizePluginAssetPath(Utf8(entry.path().lexically_relative(content))));
                 for (const auto& keep : mount.runtimeKeep)
                     if (!contentNames.count(keep)) throw std::runtime_error("runtime keep path is missing: " + keep);
                 for (const auto& entry : std::filesystem::recursive_directory_iterator(content))
                     if (entry.is_regular_file())
                     {
-                        const auto relative = Core::Assets::NormalizePluginAssetPath(Utf8(entry.path().lexically_relative(content)));
+                        const auto relative = Core::NormalizePluginAssetPath(Utf8(entry.path().lexically_relative(content)));
                         if (std::any_of(mount.runtimeKeep.begin(),mount.runtimeKeep.end(),[&](const auto& keep) { return relative == keep || relative.rfind(keep + "/",0) == 0; }))
                             copy(entry.path(),prefix / mount.path / std::filesystem::u8path(relative));
                     }
@@ -208,12 +223,15 @@ bool StageRuntimePlugins(const std::filesystem::path& project, const std::filesy
             runtime["plugins"].push_back({{"id",plugin.id},{"version",plugin.version.String()},{"manifest",relativeManifest.generic_string()}});
         }
         {
-            Platform::Process::InterprocessFileLock lock(project / "Packages/.write.lock");
+            Platform::InterprocessFileLock lock(project / "Packages/.write.lock");
             RecoverProjectPluginStateLocked(project);
             if (configBefore != ProjectPluginStateFingerprintLocked(project)) throw std::runtime_error("project plugin inputs changed during deployment freeze");
+            const auto defaults=engineRoot/"defaults.json";
+            if ((NLS::Core::FilesystemQuery::IsRegularFile(defaults).value ? HashPluginFile(defaults) : std::string{})!=config.engineDefaultsFingerprint)
+                throw std::runtime_error("engine plugin defaults changed during deployment freeze");
         }
         for (const auto& [root,fingerprint] : sourceFingerprints)
-            if (Core::Assets::HashContentDirectory(root,100000,UINT64_C(4)*1024*1024*1024,true) != fingerprint)
+            if (Core::HashContentDirectory(root,100000,UINT64_C(4)*1024*1024*1024,true) != fingerprint)
                 throw std::runtime_error("plugin source/content changed during deployment freeze");
         Write(runtimePath,runtime.dump(2)); return true;
     }
@@ -223,9 +241,9 @@ int RunRuntimePluginSelfTest(const std::filesystem::path& root,std::function<voi
 {
     try
     {
-        ApplicationPlugins plugins(Core::Modules::HostKind::Game,root,{},true,std::move(registerSources));
+        ApplicationPlugins plugins(Core::HostKind::Game,root,{},true,std::move(registerSources));
         auto& manager = plugins.Manager();
-        Core::Modules::AdvanceHostPhase(Core::Modules::LoadingPhase::PostEngine);
+        Core::AdvanceHostPhase(Core::LoadingPhase::PostEngine);
         manager.DispatchRuntime(NLS_PLUGIN_EVENT_BEGIN);
         for (int i = 0; i < 3; ++i) manager.DispatchRuntime(NLS_PLUGIN_EVENT_TICK,1.0/60.0);
         auto extensions = plugins.Host().Extensions().FindKind("runtime.play");
@@ -233,7 +251,7 @@ int RunRuntimePluginSelfTest(const std::filesystem::path& root,std::function<voi
         auto sample = plugins.Host().Extensions().Find("org.nullus.sample.runtime.counter");
         if (sample)
         {
-            Core::Modules::ExtensionCall query{0};
+            Core::ExtensionCall query{0};
             if (!sample.Invoke(query) || query.value != 3) throw std::runtime_error("runtime sample did not receive ticks");
             query = {97}; if (!sample.Invoke(query) || !query.value) throw std::runtime_error("runtime sample content could not be read");
         }

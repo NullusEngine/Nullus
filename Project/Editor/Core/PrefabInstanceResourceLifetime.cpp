@@ -13,15 +13,15 @@
 #include <unordered_set>
 #include <vector>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
     namespace
     {
-        std::optional<NLS::Core::ResourceManagement::ResourceLifetimeResourceType>
+        std::optional<NLS::Core::ResourceLifetimeResourceType>
         ResourceLifetimeTypeFromPrefabResolvedAsset(
-            const NLS::Engine::Assets::PrefabResolvedAsset& resolved)
+            const NLS::Engine::PrefabResolvedAsset& resolved)
         {
-            using NLS::Core::ResourceManagement::ResourceLifetimeResourceType;
+            using NLS::Core::ResourceLifetimeResourceType;
             if (resolved.expectedType == "Mesh")
                 return ResourceLifetimeResourceType::Mesh;
             if (resolved.expectedType == "Material")
@@ -32,20 +32,20 @@ namespace NLS::Editor::Core
         }
 
         bool ResolvedAssetPathMatchesType(
-            const NLS::Core::ResourceManagement::ResourceLifetimeResourceType type,
+            const NLS::Core::ResourceLifetimeResourceType type,
             const std::string& path)
         {
             (void)type;
             if (path.empty())
                 return false;
 
-            return NLS::Core::Assets::IsContentStorageArtifactPath(path);
+            return NLS::Core::IsContentStorageArtifactPath(path);
         }
 
         struct ResourceOwnerPath
         {
-            NLS::Core::ResourceManagement::ResourceLifetimeResourceType type =
-                NLS::Core::ResourceManagement::ResourceLifetimeResourceType::Mesh;
+            NLS::Core::ResourceLifetimeResourceType type =
+                NLS::Core::ResourceLifetimeResourceType::Mesh;
             std::string path;
         };
 
@@ -78,13 +78,13 @@ namespace NLS::Editor::Core
         LiveRendererArtifactOwnerScan ScanLiveRendererArtifactResourceOwnerPaths(
             NLS::Engine::GameObject& root)
         {
-            using NLS::Core::ResourceManagement::ResourceLifetimeResourceType;
+            using NLS::Core::ResourceLifetimeResourceType;
             LiveRendererArtifactOwnerScan scan;
             ForEachGameObjectInSubtree(
                 root,
                 [&scan](NLS::Engine::GameObject& object)
                 {
-                    if (auto* meshFilter = object.GetComponent<NLS::Engine::Components::MeshFilter>())
+                    if (auto* meshFilter = object.GetComponent<NLS::Engine::MeshFilter>())
                     {
                         const auto meshPath = meshFilter->GetModelPath();
                         if (ResolvedAssetPathMatchesType(ResourceLifetimeResourceType::Mesh, meshPath))
@@ -97,7 +97,7 @@ namespace NLS::Editor::Core
                         }
                     }
 
-                    auto* meshRenderer = object.GetComponent<NLS::Engine::Components::MeshRenderer>();
+                    auto* meshRenderer = object.GetComponent<NLS::Engine::MeshRenderer>();
                     if (meshRenderer == nullptr)
                         return;
 
@@ -156,7 +156,7 @@ namespace NLS::Editor::Core
         }
 
         bool PreservedResolvedAssetCoversUnresolvedLiveRendererPath(
-            const NLS::Engine::Assets::PrefabResolvedAsset& resolved,
+            const NLS::Engine::PrefabResolvedAsset& resolved,
             const ResourceOwnerPath& unresolved)
         {
             const auto type = ResourceLifetimeTypeFromPrefabResolvedAsset(resolved);
@@ -168,16 +168,16 @@ namespace NLS::Editor::Core
                 return true;
 
             const auto normalizedArtifactPath =
-                NLS::Core::ResourceManagement::ResourceLifetimeRegistry::NormalizeResourcePath(
+                NLS::Core::ResourceLifetimeRegistry::NormalizeResourcePath(
                     resolved.artifactPath);
             const auto normalizedUnresolvedPath =
-                NLS::Core::ResourceManagement::ResourceLifetimeRegistry::NormalizeResourcePath(
+                NLS::Core::ResourceLifetimeRegistry::NormalizeResourcePath(
                     unresolved.path);
             return normalizedArtifactPath == normalizedUnresolvedPath;
         }
 
         bool PreservedResolvedAssetsCoverUnresolvedLiveRendererPaths(
-            const std::vector<NLS::Engine::Assets::PrefabResolvedAsset>& preservedResolvedAssets,
+            const std::vector<NLS::Engine::PrefabResolvedAsset>& preservedResolvedAssets,
             const LiveRendererArtifactOwnerScan& liveScan)
         {
             for (const auto& unresolved : liveScan.unresolvedExpectedPaths)
@@ -185,7 +185,7 @@ namespace NLS::Editor::Core
                 const auto covered = std::any_of(
                     preservedResolvedAssets.begin(),
                     preservedResolvedAssets.end(),
-                    [&unresolved](const NLS::Engine::Assets::PrefabResolvedAsset& resolved)
+                    [&unresolved](const NLS::Engine::PrefabResolvedAsset& resolved)
                     {
                         return PreservedResolvedAssetCoversUnresolvedLiveRendererPath(
                             resolved,
@@ -198,7 +198,7 @@ namespace NLS::Editor::Core
         }
 
         std::vector<ResourceOwnerPath> CollectPreservedArtifactResourceOwnerPaths(
-            const std::vector<NLS::Engine::Assets::PrefabResolvedAsset>& resolvedAssets)
+            const std::vector<NLS::Engine::PrefabResolvedAsset>& resolvedAssets)
         {
             std::vector<ResourceOwnerPath> paths;
             std::unordered_set<std::string> seen;
@@ -213,7 +213,7 @@ namespace NLS::Editor::Core
                 const auto key =
                     std::to_string(static_cast<uint8_t>(*type)) +
                     "\n" +
-                    NLS::Core::ResourceManagement::ResourceLifetimeRegistry::NormalizeResourcePath(
+                    NLS::Core::ResourceLifetimeRegistry::NormalizeResourcePath(
                         resolved.artifactPath);
                 if (!seen.insert(key).second)
                     continue;
@@ -233,7 +233,7 @@ namespace NLS::Editor::Core
                 existing.insert(
                     std::to_string(static_cast<uint8_t>(path.type)) +
                     "\n" +
-                    NLS::Core::ResourceManagement::ResourceLifetimeRegistry::NormalizeResourcePath(path.path));
+                    NLS::Core::ResourceLifetimeRegistry::NormalizeResourcePath(path.path));
             }
 
             for (const auto& path : source)
@@ -241,14 +241,14 @@ namespace NLS::Editor::Core
                 const auto key =
                     std::to_string(static_cast<uint8_t>(path.type)) +
                     "\n" +
-                    NLS::Core::ResourceManagement::ResourceLifetimeRegistry::NormalizeResourcePath(path.path);
+                    NLS::Core::ResourceLifetimeRegistry::NormalizeResourcePath(path.path);
                 if (existing.insert(key).second)
                     target.push_back(path);
             }
         }
 
         bool RebuildPrefabInstanceLiveRendererResourceOwnersForTrim(
-            NLS::Core::ResourceManagement::ResourceLifetimeRegistry& registry,
+            NLS::Core::ResourceLifetimeRegistry& registry,
             const std::string& ownerToken,
             const std::vector<ResourceOwnerPath>& paths)
         {
@@ -263,14 +263,14 @@ namespace NLS::Editor::Core
                     path.type,
                     path.path,
                     0u,
-                    NLS::Core::ResourceManagement::ResourceLifetimeOwnerKind::SceneInstance });
+                    NLS::Core::ResourceLifetimeOwnerKind::SceneInstance });
             }
             return true;
         }
     }
 
     std::string BuildPrefabInstanceResourceOwnerToken(
-        const NLS::Editor::Assets::PrefabInstanceRecord& instance)
+        const NLS::Editor::PrefabInstanceRecord& instance)
     {
         if (instance.instanceRoot == nullptr)
             return {};
@@ -279,7 +279,7 @@ namespace NLS::Editor::Core
     }
 
     bool ReleasePrefabInstanceResourceOwners(
-        NLS::Core::ResourceManagement::ResourceLifetimeRegistry& registry,
+        NLS::Core::ResourceLifetimeRegistry& registry,
         const std::string& ownerToken)
     {
         if (ownerToken.empty())
@@ -290,9 +290,9 @@ namespace NLS::Editor::Core
     }
 
     bool AcquirePrefabResolvedAssetResourceOwners(
-        NLS::Core::ResourceManagement::ResourceLifetimeRegistry& registry,
+        NLS::Core::ResourceLifetimeRegistry& registry,
         const std::string& ownerToken,
-        const std::vector<NLS::Engine::Assets::PrefabResolvedAsset>& resolvedAssets)
+        const std::vector<NLS::Engine::PrefabResolvedAsset>& resolvedAssets)
     {
         if (ownerToken.empty())
             return false;
@@ -309,7 +309,7 @@ namespace NLS::Editor::Core
             const auto key =
                 std::to_string(static_cast<uint8_t>(*type)) +
                 "\n" +
-                NLS::Core::ResourceManagement::ResourceLifetimeRegistry::NormalizeResourcePath(
+                NLS::Core::ResourceLifetimeRegistry::NormalizeResourcePath(
                     resolved.artifactPath);
             if (!seen.insert(key).second)
                 continue;
@@ -319,14 +319,14 @@ namespace NLS::Editor::Core
                 *type,
                 resolved.artifactPath,
                 0u,
-                NLS::Core::ResourceManagement::ResourceLifetimeOwnerKind::SceneInstance});
+                NLS::Core::ResourceLifetimeOwnerKind::SceneInstance});
             acquired = true;
         }
         return acquired;
     }
 
     bool HasPrefabResolvedArtifactResourceOwners(
-        const std::vector<NLS::Engine::Assets::PrefabResolvedAsset>& resolvedAssets)
+        const std::vector<NLS::Engine::PrefabResolvedAsset>& resolvedAssets)
     {
         for (const auto& resolved : resolvedAssets)
         {
@@ -338,9 +338,9 @@ namespace NLS::Editor::Core
     }
 
     bool RebuildPrefabInstancePreservedResourceOwnersForTrim(
-        NLS::Core::ResourceManagement::ResourceLifetimeRegistry& registry,
+        NLS::Core::ResourceLifetimeRegistry& registry,
         const std::string& ownerToken,
-        const NLS::Editor::Assets::PrefabInstanceRecord& instance)
+        const NLS::Editor::PrefabInstanceRecord& instance)
     {
         if (!HasPrefabResolvedArtifactResourceOwners(instance.preservedResolvedAssets))
             return false;
@@ -353,8 +353,8 @@ namespace NLS::Editor::Core
     }
 
     PrefabInstanceResourceOwnerRefreshResult RefreshPrefabInstanceResourceOwnersForTrim(
-        NLS::Core::ResourceManagement::ResourceLifetimeRegistry& lifetimeRegistry,
-        const NLS::Editor::Assets::PrefabInstanceRegistry& registry)
+        NLS::Core::ResourceLifetimeRegistry& lifetimeRegistry,
+        const NLS::Editor::PrefabInstanceRegistry& registry)
     {
         PrefabInstanceResourceOwnerRefreshResult result;
         for (const auto& instance : registry.GetInstances())
@@ -397,7 +397,7 @@ namespace NLS::Editor::Core
     }
 
     bool ShouldDeferImportedResourceTrimForPrefabInstances(
-        const NLS::Editor::Assets::PrefabInstanceRegistry& registry)
+        const NLS::Editor::PrefabInstanceRegistry& registry)
     {
         for (const auto& instance : registry.GetInstances())
         {
@@ -421,8 +421,8 @@ namespace NLS::Editor::Core
     }
 
     PrefabInstanceMarkedDestroyCleanupResult CleanupPrefabInstanceMarkedDestroy(
-        NLS::Editor::Assets::PrefabInstanceRegistry& registry,
-        NLS::Core::ResourceManagement::ResourceLifetimeRegistry& lifetimeRegistry,
+        NLS::Editor::PrefabInstanceRegistry& registry,
+        NLS::Core::ResourceLifetimeRegistry& lifetimeRegistry,
         NLS::Engine::GameObject& object)
     {
         PrefabInstanceMarkedDestroyCleanupResult result;

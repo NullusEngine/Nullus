@@ -2,6 +2,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -21,6 +22,7 @@
 #include "Profiling/Profiler.h"
 #include "Rendering/Context/Driver.h"
 #include "Rendering/Context/DriverInternal.h"
+#include "Rendering/Context/FrameDebugCapture.h"
 #include "Rendering/Context/RenderThreadCoordinator.h"
 #include "Rendering/Context/RhiCommandListExecutor.h"
 #include "Rendering/Context/RhiCommandListRecorder.h"
@@ -35,9 +37,9 @@
 #include "Rendering/RHI/Utils/ResourceStateTracker/ResourceStateTracker.h"
 #include "Rendering/RHI/Utils/UploadContext/UploadContext.h"
 #include "Rendering/Settings/GraphicsBackendUtils.h"
-#include "Rendering/UI/RHIImGuiOverlayRenderer.h"
+#include "Rendering/UI/RHIUiOverlayRenderer.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     namespace
     {
@@ -45,11 +47,11 @@ namespace NLS::Render::Context
         constexpr uint32_t kMinimumInRenderPassChildSlicesForParallelWorkers = 4u;
         constexpr uint32_t kDx12TextureRowPitchAlignment = 256u;
 
-        class RetainedTextureReadbackCompletion final : public RHI::RHICompletionToken
+        class RetainedTextureReadbackCompletion final : public RHICompletionToken
         {
         public:
-            RetainedTextureReadbackCompletion(std::shared_ptr<RHI::RHICompletionToken> completion,
-                std::shared_ptr<RHI::RHITexture> texture, std::shared_ptr<void> destination)
+            RetainedTextureReadbackCompletion(std::shared_ptr<RHICompletionToken> completion,
+                std::shared_ptr<RHITexture> texture, std::shared_ptr<void> destination)
                 : m_completion(std::move(completion)), m_texture(std::move(texture)),
                   m_destination(std::move(destination))
             {
@@ -57,20 +59,20 @@ namespace NLS::Render::Context
 
             std::string_view GetDebugName() const override { return "FrameTextureReadbackCompletion"; }
 
-            RHI::RHICompletionStatus Poll() override
+            RHICompletionStatus Poll() override
             {
                 std::lock_guard lock(m_mutex);
                 return Finish(m_completion->Poll());
             }
 
-            RHI::RHICompletionStatus Wait(uint64_t timeoutNanoseconds = 0u) override
+            RHICompletionStatus Wait(uint64_t timeoutNanoseconds = 0u) override
             {
                 std::lock_guard lock(m_mutex);
                 return Finish(m_completion->Wait(timeoutNanoseconds));
             }
 
         private:
-            RHI::RHICompletionStatus Finish(RHI::RHICompletionStatus status)
+            RHICompletionStatus Finish(RHICompletionStatus status)
             {
                 // GPU completion alone does not perform a deferred CPU pixel copy.
                 if (status.Succeeded())
@@ -82,21 +84,21 @@ namespace NLS::Render::Context
             }
 
             std::mutex m_mutex;
-            std::shared_ptr<RHI::RHICompletionToken> m_completion;
-            std::shared_ptr<RHI::RHITexture> m_texture;
+            std::shared_ptr<RHICompletionToken> m_completion;
+            std::shared_ptr<RHITexture> m_texture;
             std::shared_ptr<void> m_destination;
         };
 
-        RHI::RHIReadbackResult RunRenderOrderedReadback(
-            DriverImpl& impl, std::function<RHI::RHIReadbackResult()> beginReadback)
+        RHIReadbackResult RunRenderOrderedReadback(
+            DriverImpl& impl, std::function<RHIReadbackResult()> beginReadback)
         {
             // A render command already owns its FIFO position. The RHI lane must
             // not wait for a render command that may itself be waiting on that lane.
             if (RenderingThreadSystem::IsInRenderingThread() || RenderingThreadSystem::IsInRhiThread())
                 return beginReadback();
 
-            RHI::RHIReadbackResult result {
-                RHI::RHIReadbackStatusCode::BackendFailure, "readback render command was not executed"
+            RHIReadbackResult result {
+                RHIReadbackStatusCode::BackendFailure, "readback render command was not executed"
             };
             RenderCommandEvent completion;
             EnqueueRenderCommand<struct BeginTextureReadbackCommand>(
@@ -111,7 +113,7 @@ namespace NLS::Render::Context
                     (void)impl.taskGraph->PumpCurrentThread(1u);
             }
             if (!completion.Succeeded())
-                return { RHI::RHIReadbackStatusCode::BackendFailure, completion.GetDiagnostic() };
+                return { RHIReadbackStatusCode::BackendFailure, completion.GetDiagnostic() };
             return result;
         }
 
@@ -123,14 +125,14 @@ namespace NLS::Render::Context
 
         struct ScopedArtifactTelemetry
         {
-            ::NLS::Core::Assets::ArtifactLoadTelemetryStage stage;
+            ::NLS::Core::ArtifactLoadTelemetryStage stage;
             std::chrono::steady_clock::time_point begin = std::chrono::steady_clock::now();
             size_t byteCount = 0u;
             std::string path;
 
             ~ScopedArtifactTelemetry()
             {
-                ::NLS::Core::Assets::RecordArtifactLoadTelemetry({
+                ::NLS::Core::RecordArtifactLoadTelemetry({
                     stage,
                     std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - begin),
@@ -142,7 +144,7 @@ namespace NLS::Render::Context
 
 
         bool IsSwapchainDepthStencilCompatible(
-            const Render::RHI::RHIFrameContext& frameContext,
+            const Render::RHIFrameContext& frameContext,
             const uint32_t width,
             const uint32_t height)
         {
@@ -156,12 +158,12 @@ namespace NLS::Render::Context
             return desc.extent.width == width &&
                 desc.extent.height == height &&
                 desc.extent.depth == 1u &&
-                desc.format == Render::RHI::TextureFormat::Depth24Stencil8;
+                desc.format == Render::TextureFormat::Depth24Stencil8;
         }
 
         void EnsureSwapchainDepthStencilAttachment(
             DriverImpl& impl,
-            Render::RHI::RHIFrameContext& frameContext,
+            Render::RHIFrameContext& frameContext,
             const uint32_t width,
             const uint32_t height)
         {
@@ -171,12 +173,12 @@ namespace NLS::Render::Context
             if (IsSwapchainDepthStencilCompatible(frameContext, width, height))
                 return;
 
-            Render::RHI::RHITextureDesc textureDesc{};
+            Render::RHITextureDesc textureDesc{};
             textureDesc.extent = { width, height, 1u };
-            textureDesc.dimension = Render::RHI::TextureDimension::Texture2D;
-            textureDesc.format = Render::RHI::TextureFormat::Depth24Stencil8;
-            textureDesc.usage = Render::RHI::TextureUsageFlags::DepthStencilAttachment;
-            textureDesc.memoryUsage = Render::RHI::MemoryUsage::GPUOnly;
+            textureDesc.dimension = Render::TextureDimension::Texture2D;
+            textureDesc.format = Render::TextureFormat::Depth24Stencil8;
+            textureDesc.usage = Render::TextureUsageFlags::DepthStencilAttachment;
+            textureDesc.memoryUsage = Render::MemoryUsage::GPUOnly;
             textureDesc.optimizedClearValue.enabled = true;
             textureDesc.optimizedClearValue.depth = 1.0f;
             textureDesc.optimizedClearValue.stencil = 0u;
@@ -184,9 +186,9 @@ namespace NLS::Render::Context
 
             frameContext.swapchainDepthStencilTexture = impl.explicitDevice->CreateTexture(textureDesc);
 
-            Render::RHI::RHITextureViewDesc viewDesc{};
-            viewDesc.viewType = Render::RHI::TextureViewType::Texture2D;
-            viewDesc.format = Render::RHI::TextureFormat::Depth24Stencil8;
+            Render::RHITextureViewDesc viewDesc{};
+            viewDesc.viewType = Render::TextureViewType::Texture2D;
+            viewDesc.format = Render::TextureFormat::Depth24Stencil8;
             viewDesc.subresourceRange.baseMipLevel = 0u;
             viewDesc.subresourceRange.mipLevelCount = 1u;
             viewDesc.subresourceRange.baseArrayLayer = 0u;
@@ -196,9 +198,10 @@ namespace NLS::Render::Context
                 impl.explicitDevice->CreateTextureView(frameContext.swapchainDepthStencilTexture, viewDesc);
         }
 
-        RenderPassCommandInput ResolveSwapchainDepthPassInput(
+        const RenderPassCommandInput& ResolveSwapchainDepthPassInput(
             const RenderPassCommandInput& passInput,
-            const Render::RHI::RHIFrameContext& frameContext)
+            const Render::RHIFrameContext& frameContext,
+            std::optional<RenderPassCommandInput>& resolvedInput)
         {
             if (!passInput.targetsSwapchain ||
                 !passInput.usesDepthStencilAttachment ||
@@ -208,14 +211,14 @@ namespace NLS::Render::Context
                 return passInput;
             }
 
-            auto resolvedInput = passInput;
-            resolvedInput.depthStencilAttachmentView = frameContext.swapchainDepthStencilView;
-            return resolvedInput;
+            auto& resolved = resolvedInput.emplace(passInput);
+            resolved.depthStencilAttachmentView = frameContext.swapchainDepthStencilView;
+            return resolved;
         }
 
         bool AreRenderTargetLayoutsCompatible(
-            const Render::RHI::RHIRenderTargetLayoutDesc& lhs,
-            const Render::RHI::RHIRenderTargetLayoutDesc& rhs)
+            const Render::RHIRenderTargetLayoutDesc& lhs,
+            const Render::RHIRenderTargetLayoutDesc& rhs)
         {
             if (lhs.colorFormats != rhs.colorFormats)
                 return false;
@@ -230,7 +233,7 @@ namespace NLS::Render::Context
                 lhs.sampleCount == rhs.sampleCount;
         }
 
-        std::optional<Render::RHI::RHIRenderTargetLayoutDesc> ResolveAttachmentRenderTargetLayout(
+        std::optional<Render::RHIRenderTargetLayoutDesc> ResolveAttachmentRenderTargetLayout(
             const RenderPassCommandInput& passInput)
         {
             if (passInput.colorAttachmentViews.empty() &&
@@ -239,7 +242,7 @@ namespace NLS::Render::Context
                 return std::nullopt;
             }
 
-            Render::RHI::RHIRenderTargetLayoutDesc layout;
+            Render::RHIRenderTargetLayoutDesc layout;
             uint32_t sampleCount = 0u;
             layout.colorFormats.reserve(passInput.colorAttachmentViews.size());
             layout.colorSpaces.reserve(passInput.colorAttachmentViews.size());
@@ -305,7 +308,7 @@ namespace NLS::Render::Context
             return true;
         }
 
-        void SeedAcquiredSwapchainBackbufferState(Render::RHI::RHIFrameContext& frameContext)
+        void SeedAcquiredSwapchainBackbufferState(Render::RHIFrameContext& frameContext)
         {
             if (frameContext.resourceStateTracker == nullptr ||
                 frameContext.swapchainBackbufferView == nullptr ||
@@ -314,33 +317,57 @@ namespace NLS::Render::Context
                 return;
             }
 
-            Render::RHI::RHIBarrierDesc barrierDesc;
+            Render::RHIBarrierDesc barrierDesc;
             barrierDesc.textureBarriers.push_back({
                 frameContext.swapchainBackbufferView->GetTexture(),
-                Render::RHI::ResourceState::Unknown,
-                Render::RHI::ResourceState::Present,
+                Render::ResourceState::Unknown,
+                Render::ResourceState::Present,
                 frameContext.swapchainBackbufferView->GetDesc().subresourceRange,
-                Render::RHI::PipelineStageMask::Present,
-                Render::RHI::PipelineStageMask::Present,
-                Render::RHI::AccessMask::Present,
-                Render::RHI::AccessMask::Present
+                Render::PipelineStageMask::Present,
+                Render::PipelineStageMask::Present,
+                Render::AccessMask::Present,
+                Render::AccessMask::Present
             });
             frameContext.resourceStateTracker->Commit(barrierDesc);
         }
 
+        // Frame Debugger step preview: when a capture is armed, copy the
+        // finished pass target into a retained snapshot texture so stepping
+        // to an event shows the pass output as of that pass (instead of the
+        // live target's later contents). Swapchain targets are skipped:
+        // their final contents are already previewable from the pass event.
+        void TryCaptureFrameDebugPassSnapshot(
+            Render::RHICommandBuffer& commandBuffer,
+            const RenderPassCommandInput& passInput,
+            const std::shared_ptr<Render::RHIDevice>& device)
+        {
+            auto& store = Render::FrameDebugCaptureStore::Instance();
+            if (!store.IsCapturing() || store.IsCollectingSubmission() || device == nullptr || passInput.targetsSwapchain || passInput.colorAttachmentViews.empty())
+                return;
+            const auto& sourceView = passInput.colorAttachmentViews.front();
+            if (sourceView == nullptr || sourceView->GetTexture() == nullptr)
+                return;
+            const auto source = sourceView->GetTexture();
+
+            std::shared_ptr<Render::RHITexture> snapshot;
+            std::shared_ptr<Render::RHITextureView> snapshotView;
+            if (!Render::CaptureFrameDebugSnapshotCopy(commandBuffer, source, *device, snapshot, snapshotView))
+                return;
+            store.AttachPassSnapshot(std::move(snapshot), std::move(snapshotView));
+        }
 
         bool ShouldDeferFrameScopedRetirementAfterSubmit(
-            const Render::RHI::RHIQueueOperationResult& submitResult,
+            const Render::RHIQueueOperationResult& submitResult,
             bool submitAttempted);
 
         bool SubmitMayHaveQueuedGpuWorkWithoutRetirementFence(
-            const Render::RHI::RHIQueueOperationResult& submitResult,
+            const Render::RHIQueueOperationResult& submitResult,
             bool submitAttempted);
 
         void MarkQueuedGpuWorkWithoutRetirementFence(
             DriverImpl& impl,
             const std::string& context,
-            const Render::RHI::RHIQueueOperationResult& submitResult,
+            const Render::RHIQueueOperationResult& submitResult,
             const std::shared_ptr<Detail::RhiFrameQueueOperationTelemetry>& queueTelemetry = nullptr);
 
 
@@ -357,17 +384,17 @@ namespace NLS::Render::Context
         }
 
 
-        void PublishSceneToUiWaitSemaphore(DriverImpl& impl, const Render::RHI::RHIFrameContext& frameContext)
+        void PublishSceneToUiWaitSemaphore(DriverImpl& impl, const Render::RHIFrameContext& frameContext)
         {
             std::lock_guard lock(impl.sceneToUiWaitMutex);
             impl.sceneToUiWaitSemaphore = frameContext.renderFinishedSemaphore != nullptr
                 ? frameContext.renderFinishedSemaphore->GetNativeSemaphoreHandle()
-                : Render::RHI::NativeHandle{};
+                : Render::NativeHandle{};
         }
 
         void ClearSceneToUiWaitSemaphoreForFrame(
             DriverImpl& impl,
-            const Render::RHI::RHIFrameContext& frameContext)
+            const Render::RHIFrameContext& frameContext)
         {
             if (frameContext.renderFinishedSemaphore == nullptr)
                 return;
@@ -446,7 +473,7 @@ namespace NLS::Render::Context
 
         bool WaitFrameFenceWithDriverPolicy(
             DriverImpl& impl,
-            const std::shared_ptr<Render::RHI::RHIFence>& frameFence,
+            const std::shared_ptr<Render::RHIFence>& frameFence,
             const std::string& context,
             const std::shared_ptr<Detail::RhiFrameQueueOperationTelemetry>& queueTelemetry = nullptr)
         {
@@ -484,7 +511,7 @@ namespace NLS::Render::Context
 
         bool RecordQueueOperationResult(
             DriverImpl& impl,
-            const Render::RHI::RHIQueueOperationResult& result,
+            const Render::RHIQueueOperationResult& result,
             const std::string& context,
             const std::shared_ptr<Detail::RhiFrameQueueOperationTelemetry>& queueTelemetry = nullptr,
             const bool recoverableSwapchainOutOfDate = false)
@@ -536,25 +563,25 @@ namespace NLS::Render::Context
                 impl.currentFrameLastQueueOperationFailure = message;
                 if (queueTelemetry != nullptr)
                     queueTelemetry->Record(message);
-                if (result.code == Render::RHI::RHIQueueOperationStatusCode::DeviceLost)
+                if (result.code == Render::RHIQueueOperationStatusCode::DeviceLost)
                 {
                     impl.deviceLostDetected.store(true, std::memory_order_release);
                     impl.deviceLostReason = message;
                 }
             }
 
-            if (result.code == Render::RHI::RHIQueueOperationStatusCode::DeviceLost && impl.frameLatency != nullptr)
+            if (result.code == Render::RHIQueueOperationStatusCode::DeviceLost && impl.frameLatency != nullptr)
                 impl.frameLatency->Stop();
             NLS_LOG_ERROR(message);
             return false;
         }
 
-        bool IsDeviceLostReadbackFailure(const Render::RHI::RHIReadbackResult& result)
+        bool IsDeviceLostReadbackFailure(const Render::RHIReadbackResult& result)
         {
             if (result.Succeeded())
                 return false;
 
-            return result.code == Render::RHI::RHIReadbackStatusCode::DeviceLost ||
+            return result.code == Render::RHIReadbackStatusCode::DeviceLost ||
                 result.message.find("device removed") != std::string::npos ||
                 result.message.find("device removed/lost") != std::string::npos ||
                 result.message.find("device is lost") != std::string::npos;
@@ -562,7 +589,7 @@ namespace NLS::Render::Context
 
         void MarkReadbackDeviceLostIfNeeded(
             DriverImpl& impl,
-            const Render::RHI::RHIReadbackResult& result,
+            const Render::RHIReadbackResult& result,
             const std::string& context,
             const std::shared_ptr<Detail::RhiFrameQueueOperationTelemetry>& queueTelemetry = nullptr);
 
@@ -570,7 +597,7 @@ namespace NLS::Render::Context
             DriverImpl& impl,
             const RenderScenePackage& renderScenePackage,
             const bool submittedSuccessfully,
-            const std::shared_ptr<Render::RHI::RHISemaphore>& lastComputeQueueCompletionSemaphore,
+            const std::shared_ptr<Render::RHISemaphore>& lastComputeQueueCompletionSemaphore,
             const bool dedicatedComputeSubmissionUsed,
             const std::shared_ptr<Detail::RhiFrameQueueOperationTelemetry>& queueTelemetry = nullptr)
         {
@@ -591,7 +618,7 @@ namespace NLS::Render::Context
                     {
                         request.state->beginAttempted = true;
                         request.state->beginSucceeded = false;
-                        request.state->resultCode = Render::RHI::RHIReadbackStatusCode::BackendFailure;
+                        request.state->resultCode = Render::RHIReadbackStatusCode::BackendFailure;
                         request.state->resultMessage = "threaded frame was not submitted successfully";
                         continue;
                     }
@@ -600,7 +627,7 @@ namespace NLS::Render::Context
 					{
 						request.state->beginAttempted = true;
 						request.state->beginSucceeded = false;
-						request.state->resultCode = Render::RHI::RHIReadbackStatusCode::BackendFailure;
+						request.state->resultCode = Render::RHIReadbackStatusCode::BackendFailure;
 						request.state->resultMessage = "explicit device is unavailable";
 						continue;
 					}
@@ -610,7 +637,7 @@ namespace NLS::Render::Context
 					{
 						request.state->beginAttempted = true;
 						request.state->beginSucceeded = false;
-						request.state->resultCode = Render::RHI::RHIReadbackStatusCode::BackendFailure;
+						request.state->resultCode = Render::RHIReadbackStatusCode::BackendFailure;
 						request.state->resultMessage =
 							"post-submit buffer readback rejected because RHI device is lost or GPU work is quarantined";
 						continue;
@@ -622,7 +649,7 @@ namespace NLS::Render::Context
                     {
                         request.state->beginAttempted = true;
                         request.state->beginSucceeded = false;
-                        request.state->resultCode = Render::RHI::RHIReadbackStatusCode::BackendFailure;
+                        request.state->resultCode = Render::RHIReadbackStatusCode::BackendFailure;
                         request.state->resultMessage = "post-submit readback requires a compute queue completion semaphore";
                         continue;
                     }
@@ -641,7 +668,7 @@ namespace NLS::Render::Context
                 {
                     readbackDesc.waitSemaphores.push_back(lastComputeQueueCompletionSemaphore);
                 }
-                Render::RHI::RHIReadbackResult result;
+                Render::RHIReadbackResult result;
                 std::string exceptionDiagnostic;
                 const auto laneResult = RhiCommandListExecutor::Get().RunOnSubmitLane(
                     "RenderFrame::BeginBufferReadback",
@@ -658,10 +685,10 @@ namespace NLS::Render::Context
                         }
                         // Readback errors belong to their request; device loss
                         // is surfaced below and does not strand other waiters.
-                        return Render::RHI::RHIQueueOperationResult {};
+                        return Render::RHIQueueOperationResult {};
                     });
                 if (!laneResult.Succeeded())
-                    result = {Render::RHI::RHIReadbackStatusCode::BackendFailure,
+                    result = {Render::RHIReadbackStatusCode::BackendFailure,
                         exceptionDiagnostic.empty() ? laneResult.message : exceptionDiagnostic};
                 {
                     std::lock_guard lock(request.state->mutex);
@@ -685,7 +712,7 @@ namespace NLS::Render::Context
         void BeginPostSubmitTextureReadbacks(
             DriverImpl& impl,
             const RenderScenePackage& renderScenePackage,
-            const Render::RHI::RHIFrameContext& frameContext,
+            const Render::RHIFrameContext& frameContext,
             const bool submittedSuccessfully,
             const std::shared_ptr<Detail::RhiFrameQueueOperationTelemetry>& queueTelemetry = nullptr)
         {
@@ -710,7 +737,7 @@ namespace NLS::Render::Context
                     {
                         request.state->beginAttempted = true;
                         request.state->beginSucceeded = false;
-                        request.state->resultCode = Render::RHI::RHIReadbackStatusCode::BackendFailure;
+                        request.state->resultCode = Render::RHIReadbackStatusCode::BackendFailure;
                         request.state->resultMessage = !submittedSuccessfully
                             ? "threaded frame was not submitted successfully"
                             : "post-submit texture readback input is unavailable";
@@ -721,7 +748,7 @@ namespace NLS::Render::Context
                     {
                         request.state->beginAttempted = true;
                         request.state->beginSucceeded = false;
-                        request.state->resultCode = Render::RHI::RHIReadbackStatusCode::BackendFailure;
+                        request.state->resultCode = Render::RHIReadbackStatusCode::BackendFailure;
                         request.state->resultMessage =
                             "post-submit texture readback rejected because RHI device is lost or GPU work is quarantined";
                         continue;
@@ -729,7 +756,7 @@ namespace NLS::Render::Context
                     request.state->beginInProgress = true;
                 }
 
-                Render::RHI::RHIReadbackResult result;
+                Render::RHIReadbackResult result;
                 std::string exceptionDiagnostic;
                 const auto laneResult = RhiCommandListExecutor::Get().RunBackendOperation(
                     "RenderFrame::BeginTextureReadback",
@@ -746,10 +773,10 @@ namespace NLS::Render::Context
                             exceptionDiagnostic = error.what();
                             throw;
                         }
-                        return Render::RHI::RHIQueueOperationResult {};
+                        return Render::RHIQueueOperationResult {};
                     });
                 if (!laneResult.Succeeded())
-                    result = {Render::RHI::RHIReadbackStatusCode::BackendFailure,
+                    result = {Render::RHIReadbackStatusCode::BackendFailure,
                         exceptionDiagnostic.empty() ? laneResult.message : exceptionDiagnostic};
                 {
                     std::lock_guard lock(request.state->mutex);
@@ -795,7 +822,7 @@ namespace NLS::Render::Context
                     request.state->beginAttempted = true;
                     request.state->beginInProgress = false;
                     request.state->beginSucceeded = false;
-                    request.state->resultCode = Render::RHI::RHIReadbackStatusCode::BackendFailure;
+                    request.state->resultCode = Render::RHIReadbackStatusCode::BackendFailure;
                     request.state->resultMessage = message;
                     request.state->completion.reset();
                 }
@@ -806,7 +833,7 @@ namespace NLS::Render::Context
 
         void MarkReadbackDeviceLostIfNeeded(
             DriverImpl& impl,
-            const Render::RHI::RHIReadbackResult& result,
+            const Render::RHIReadbackResult& result,
             const std::string& context,
             const std::shared_ptr<Detail::RhiFrameQueueOperationTelemetry>& queueTelemetry)
         {
@@ -841,7 +868,7 @@ namespace NLS::Render::Context
 
         void FinalizeThreadedRhiFrameContext(
             DriverImpl& impl,
-            Render::RHI::RHIFrameContext& frameContext,
+            Render::RHIFrameContext& frameContext,
             Detail::AsyncComputeSubmitPlan& submitPlan,
             const bool deferFrameScopedRetirement = false)
         {
@@ -902,14 +929,14 @@ namespace NLS::Render::Context
         }
 
         bool ShouldDeferFrameScopedRetirementAfterSubmit(
-            const Render::RHI::RHIQueueOperationResult& submitResult,
+            const Render::RHIQueueOperationResult& submitResult,
             const bool submitAttempted)
         {
             return submitAttempted && submitResult.frameFenceSignalQueued;
         }
 
         bool SubmitMayHaveQueuedGpuWorkWithoutRetirementFence(
-            const Render::RHI::RHIQueueOperationResult& submitResult,
+            const Render::RHIQueueOperationResult& submitResult,
             const bool submitAttempted)
         {
             return submitAttempted &&
@@ -920,7 +947,7 @@ namespace NLS::Render::Context
         void MarkQueuedGpuWorkWithoutRetirementFence(
             DriverImpl& impl,
             const std::string& context,
-            const Render::RHI::RHIQueueOperationResult& submitResult,
+            const Render::RHIQueueOperationResult& submitResult,
             const std::shared_ptr<Detail::RhiFrameQueueOperationTelemetry>& queueTelemetry)
         {
             const std::string message =
@@ -960,9 +987,9 @@ namespace NLS::Render::Context
             return policy != QueueDependencyPolicy::None;
         }
 
-        std::optional<Render::RHI::QueueType> ResolveQueueDependencySourceQueue(
+        std::optional<Render::QueueType> ResolveQueueDependencySourceQueue(
             const QueueDependencyPolicy policy,
-            const std::optional<Render::RHI::QueueType> previousQueueType)
+            const std::optional<Render::QueueType> previousQueueType)
         {
             switch (policy)
             {
@@ -971,23 +998,23 @@ namespace NLS::Render::Context
             case QueueDependencyPolicy::Previous:
                 return previousQueueType;
             case QueueDependencyPolicy::LastGraphics:
-                return Render::RHI::QueueType::Graphics;
+                return Render::QueueType::Graphics;
             case QueueDependencyPolicy::LastCompute:
-                return Render::RHI::QueueType::Compute;
+                return Render::QueueType::Compute;
             default:
                 return std::nullopt;
             }
         }
 
-        bool HasWriteAccess(const Render::RHI::AccessMask accessMask)
+        bool HasWriteAccess(const Render::AccessMask accessMask)
         {
             constexpr uint32_t kWriteAccessMask =
-                static_cast<uint32_t>(Render::RHI::AccessMask::CopyWrite) |
-                static_cast<uint32_t>(Render::RHI::AccessMask::ShaderWrite) |
-                static_cast<uint32_t>(Render::RHI::AccessMask::ColorAttachmentWrite) |
-                static_cast<uint32_t>(Render::RHI::AccessMask::DepthStencilWrite) |
-                static_cast<uint32_t>(Render::RHI::AccessMask::HostWrite) |
-                static_cast<uint32_t>(Render::RHI::AccessMask::MemoryWrite);
+                static_cast<uint32_t>(Render::AccessMask::CopyWrite) |
+                static_cast<uint32_t>(Render::AccessMask::ShaderWrite) |
+                static_cast<uint32_t>(Render::AccessMask::ColorAttachmentWrite) |
+                static_cast<uint32_t>(Render::AccessMask::DepthStencilWrite) |
+                static_cast<uint32_t>(Render::AccessMask::HostWrite) |
+                static_cast<uint32_t>(Render::AccessMask::MemoryWrite);
             return (static_cast<uint32_t>(accessMask) & kWriteAccessMask) != 0u;
         }
 
@@ -1032,7 +1059,7 @@ namespace NLS::Render::Context
 
             TextureVisibilityTransition transition;
             transition.texture = edge.targetTextureAccess->texture;
-            transition.subresourceRange = !Render::RHI::IsEmptySubresourceRange(edge.targetTextureAccess->subresourceRange)
+            transition.subresourceRange = !Render::IsEmptySubresourceRange(edge.targetTextureAccess->subresourceRange)
                 ? edge.targetTextureAccess->subresourceRange
                 : edge.sourceTextureAccess->subresourceRange;
             transition.before = edge.sourceTextureAccess->state;
@@ -1052,7 +1079,7 @@ namespace NLS::Render::Context
 
         bool HasBufferVisibilityTransitionForResource(
             const RenderPassCommandInput& input,
-            const std::shared_ptr<Render::RHI::RHIBuffer>& buffer)
+            const std::shared_ptr<Render::RHIBuffer>& buffer)
         {
             return std::any_of(
                 input.bufferVisibilityTransitions.begin(),
@@ -1065,8 +1092,8 @@ namespace NLS::Render::Context
 
         bool HasTextureVisibilityTransitionForResource(
             const RenderPassCommandInput& input,
-            const std::shared_ptr<Render::RHI::RHITexture>& texture,
-            const Render::RHI::RHISubresourceRange& subresourceRange)
+            const std::shared_ptr<Render::RHITexture>& texture,
+            const Render::RHISubresourceRange& subresourceRange)
         {
             return std::any_of(
                 input.textureVisibilityTransitions.begin(),
@@ -1076,33 +1103,33 @@ namespace NLS::Render::Context
                     if (transition.texture != texture || texture == nullptr)
                         return false;
 
-                    const auto transitionRange = Render::RHI::NormalizeTextureSubresourceRange(
+                    const auto transitionRange = Render::NormalizeTextureSubresourceRange(
                         texture->GetDesc(),
                         transition.subresourceRange);
-                    const auto requestedRange = Render::RHI::NormalizeTextureSubresourceRange(
+                    const auto requestedRange = Render::NormalizeTextureSubresourceRange(
                         texture->GetDesc(),
                         subresourceRange);
                     return transitionRange.has_value() &&
                         requestedRange.has_value() &&
-                        Render::RHI::DoesSubresourceRangeCover(*transitionRange, *requestedRange);
+                        Render::DoesSubresourceRangeCover(*transitionRange, *requestedRange);
                 });
         }
 
         BufferResourceAccess MakeUiOverlayBufferReadAccess(
-            const std::shared_ptr<Render::RHI::RHIBuffer>& buffer,
-            const Render::RHI::AccessMask accessMask)
+            const std::shared_ptr<Render::RHIBuffer>& buffer,
+            const Render::AccessMask accessMask)
         {
             BufferResourceAccess access;
             access.buffer = buffer;
             access.mode = ResourceAccessMode::Read;
-            access.state = Render::RHI::ResourceState::GenericRead;
-            access.stages = Render::RHI::PipelineStageMask::VertexInput;
+            access.state = Render::ResourceState::GenericRead;
+            access.stages = Render::PipelineStageMask::VertexInput;
             access.access = accessMask;
             return access;
         }
 
         TextureResourceAccess MakeUiOverlaySampledTextureAccess(
-            const std::shared_ptr<Render::RHI::RHITextureView>& textureView)
+            const std::shared_ptr<Render::RHITextureView>& textureView)
         {
             TextureResourceAccess access;
             if (textureView == nullptr)
@@ -1111,14 +1138,14 @@ namespace NLS::Render::Context
             access.texture = textureView->GetTexture();
             access.subresourceRange = textureView->GetDesc().subresourceRange;
             access.mode = ResourceAccessMode::Read;
-            access.state = Render::RHI::ResourceState::ShaderRead;
-            access.stages = Render::RHI::PipelineStageMask::FragmentShader;
-            access.access = Render::RHI::AccessMask::ShaderRead;
+            access.state = Render::ResourceState::ShaderRead;
+            access.stages = Render::PipelineStageMask::FragmentShader;
+            access.access = Render::AccessMask::ShaderRead;
             return access;
         }
 
         TextureVisibilityTransition MakeUiOverlayFontAtlasUploadToReadTransition(
-            const std::shared_ptr<Render::RHI::RHITextureView>& textureView)
+            const std::shared_ptr<Render::RHITextureView>& textureView)
         {
             TextureVisibilityTransition transition;
             if (textureView == nullptr)
@@ -1126,17 +1153,17 @@ namespace NLS::Render::Context
 
             transition.texture = textureView->GetTexture();
             transition.subresourceRange = textureView->GetDesc().subresourceRange;
-            transition.before = Render::RHI::ResourceState::CopyDst;
-            transition.after = Render::RHI::ResourceState::ShaderRead;
-            transition.sourceStages = Render::RHI::PipelineStageMask::Copy;
-            transition.destinationStages = Render::RHI::PipelineStageMask::FragmentShader;
-            transition.sourceAccess = Render::RHI::AccessMask::CopyWrite;
-            transition.destinationAccess = Render::RHI::AccessMask::ShaderRead;
+            transition.before = Render::ResourceState::CopyDst;
+            transition.after = Render::ResourceState::ShaderRead;
+            transition.sourceStages = Render::PipelineStageMask::Copy;
+            transition.destinationStages = Render::PipelineStageMask::FragmentShader;
+            transition.sourceAccess = Render::AccessMask::CopyWrite;
+            transition.destinationAccess = Render::AccessMask::ShaderRead;
             return transition;
         }
 
         TextureVisibilityTransition MakeUiOverlayTextureReadTransition(
-            const std::shared_ptr<Render::RHI::RHITextureView>& textureView)
+            const std::shared_ptr<Render::RHITextureView>& textureView)
         {
             TextureVisibilityTransition transition;
             if (textureView == nullptr)
@@ -1144,36 +1171,36 @@ namespace NLS::Render::Context
 
             transition.texture = textureView->GetTexture();
             transition.subresourceRange = textureView->GetDesc().subresourceRange;
-            transition.before = Render::RHI::ResourceState::Unknown;
-            transition.after = Render::RHI::ResourceState::ShaderRead;
-            transition.sourceStages = Render::RHI::PipelineStageMask::None;
-            transition.destinationStages = Render::RHI::PipelineStageMask::FragmentShader;
-            transition.sourceAccess = Render::RHI::AccessMask::None;
-            transition.destinationAccess = Render::RHI::AccessMask::ShaderRead;
+            transition.before = Render::ResourceState::Unknown;
+            transition.after = Render::ResourceState::ShaderRead;
+            transition.sourceStages = Render::PipelineStageMask::None;
+            transition.destinationStages = Render::PipelineStageMask::FragmentShader;
+            transition.sourceAccess = Render::AccessMask::None;
+            transition.destinationAccess = Render::AccessMask::ShaderRead;
             return transition;
         }
 
         bool IsUiOverlaySwapchainRenderTargetAccess(const TextureResourceAccess& access)
         {
             return access.mode == ResourceAccessMode::Write &&
-                access.state == Render::RHI::ResourceState::RenderTarget &&
-                access.stages == Render::RHI::PipelineStageMask::RenderTarget &&
-                access.access == Render::RHI::AccessMask::ColorAttachmentWrite;
+                access.state == Render::ResourceState::RenderTarget &&
+                access.stages == Render::PipelineStageMask::RenderTarget &&
+                access.access == Render::AccessMask::ColorAttachmentWrite;
         }
 
         bool IsUiOverlaySwapchainPresentTransition(const TextureVisibilityTransition& transition)
         {
-            return transition.before == Render::RHI::ResourceState::RenderTarget &&
-                transition.after == Render::RHI::ResourceState::Present &&
-                transition.sourceStages == Render::RHI::PipelineStageMask::RenderTarget &&
-                transition.destinationStages == Render::RHI::PipelineStageMask::Present &&
-                transition.sourceAccess == Render::RHI::AccessMask::ColorAttachmentWrite &&
-                transition.destinationAccess == Render::RHI::AccessMask::Present;
+            return transition.before == Render::ResourceState::RenderTarget &&
+                transition.after == Render::ResourceState::Present &&
+                transition.sourceStages == Render::PipelineStageMask::RenderTarget &&
+                transition.destinationStages == Render::PipelineStageMask::Present &&
+                transition.sourceAccess == Render::AccessMask::ColorAttachmentWrite &&
+                transition.destinationAccess == Render::AccessMask::Present;
         }
 
         bool MaterializeUiOverlaySwapchainResourceAccesses(
             RenderPassCommandInput& input,
-            const std::shared_ptr<Render::RHI::RHITextureView>& swapchainBackbufferView,
+            const std::shared_ptr<Render::RHITextureView>& swapchainBackbufferView,
             std::string& errorMessage)
         {
             if (input.kind != RenderPassCommandKind::UIOverlay || !input.targetsSwapchain)
@@ -1204,9 +1231,9 @@ namespace NLS::Render::Context
                 access.texture = backbufferTexture;
                 access.subresourceRange = backbufferRange;
                 access.mode = ResourceAccessMode::Write;
-                access.state = Render::RHI::ResourceState::RenderTarget;
-                access.stages = Render::RHI::PipelineStageMask::RenderTarget;
-                access.access = Render::RHI::AccessMask::ColorAttachmentWrite;
+                access.state = Render::ResourceState::RenderTarget;
+                access.stages = Render::PipelineStageMask::RenderTarget;
+                access.access = Render::AccessMask::ColorAttachmentWrite;
                 input.textureResourceAccesses.push_back(access);
             }
 
@@ -1226,12 +1253,12 @@ namespace NLS::Render::Context
                 TextureVisibilityTransition transition;
                 transition.texture = backbufferTexture;
                 transition.subresourceRange = backbufferRange;
-                transition.before = Render::RHI::ResourceState::RenderTarget;
-                transition.after = Render::RHI::ResourceState::Present;
-                transition.sourceStages = Render::RHI::PipelineStageMask::RenderTarget;
-                transition.destinationStages = Render::RHI::PipelineStageMask::Present;
-                transition.sourceAccess = Render::RHI::AccessMask::ColorAttachmentWrite;
-                transition.destinationAccess = Render::RHI::AccessMask::Present;
+                transition.before = Render::ResourceState::RenderTarget;
+                transition.after = Render::ResourceState::Present;
+                transition.sourceStages = Render::PipelineStageMask::RenderTarget;
+                transition.destinationStages = Render::PipelineStageMask::Present;
+                transition.sourceAccess = Render::AccessMask::ColorAttachmentWrite;
+                transition.destinationAccess = Render::AccessMask::Present;
                 input.exportedTextureVisibilityTransitions.push_back(transition);
             }
 
@@ -1279,33 +1306,36 @@ namespace NLS::Render::Context
 
         void AppendUiOverlayPreparedResourceAccesses(
             RenderPassCommandInput& input,
-            const Render::UI::RHIImGuiOverlayPreparedResourceSnapshot& resources)
+            const Render::RHIUiOverlayPreparedResourceSnapshot& resources)
         {
             if (resources.vertexBuffer != nullptr)
             {
                 input.bufferResourceAccesses.push_back(MakeUiOverlayBufferReadAccess(
                     resources.vertexBuffer,
-                    Render::RHI::AccessMask::VertexRead));
+                    Render::AccessMask::VertexRead));
             }
             if (resources.indexBuffer != nullptr)
             {
                 input.bufferResourceAccesses.push_back(MakeUiOverlayBufferReadAccess(
                     resources.indexBuffer,
-                    Render::RHI::AccessMask::IndexRead));
+                    Render::AccessMask::IndexRead));
             }
 
-            if (resources.fontAtlasTextureView != nullptr)
+            for (const auto& fontAtlasView : resources.fontAtlasTextureViews)
             {
-                const auto fontAccess = MakeUiOverlaySampledTextureAccess(resources.fontAtlasTextureView);
-                if (fontAccess.texture != nullptr)
-                {
-                    input.textureResourceAccesses.push_back(fontAccess);
-                    if (resources.fontAtlasUploadTransitionRequired)
-                    {
-                        input.textureVisibilityTransitions.push_back(
-                            MakeUiOverlayFontAtlasUploadToReadTransition(resources.fontAtlasTextureView));
-                    }
-                }
+                const auto fontAccess = MakeUiOverlaySampledTextureAccess(fontAtlasView);
+                if (fontAccess.texture == nullptr)
+                    continue;
+                input.textureResourceAccesses.push_back(fontAccess);
+            }
+            // Only pages uploaded this frame are left in CopyDst; untouched pages
+            // are already ShaderRead and must not get a stale-before transition.
+            for (const auto& uploadedView : resources.fontAtlasUploadedTextureViews)
+            {
+                if (uploadedView == nullptr)
+                    continue;
+                input.textureVisibilityTransitions.push_back(
+                    MakeUiOverlayFontAtlasUploadToReadTransition(uploadedView));
             }
 
             for (const auto& textureView : resources.registeredTextureViews)
@@ -1337,8 +1367,8 @@ namespace NLS::Render::Context
 
         std::optional<RenderPassCommandInput> PrepareUiOverlayPassInput(
             DriverImpl& impl,
-            Render::RHI::RHIFrameContext& frameContext,
-            Render::RHI::RHICommandBuffer& commandBuffer,
+            Render::RHIFrameContext& frameContext,
+            Render::RHICommandBuffer& commandBuffer,
             RenderPassCommandInput passInput,
             const size_t frameContextIndex,
             std::string& errorMessage)
@@ -1352,7 +1382,59 @@ namespace NLS::Render::Context
                 return std::nullopt;
             }
 
-            if (!MaterializeUiOverlaySwapchainResourceAccesses(
+            const auto* overlayCommandStream = static_cast<const RHIUiCommandStreamSnapshot*>(
+                passInput.uiDrawDataSnapshot->commandStream.get());
+            bool needsOffscreenEffect = false;
+            if (overlayCommandStream != nullptr)
+            {
+                for (const auto& command : overlayCommandStream->commands.GetCommands())
+                {
+                    if (command.effect.type != NLS::UI::UIRenderEffectType::None)
+                    {
+                        needsOffscreenEffect = true;
+                        break;
+                    }
+                }
+            }
+            if (needsOffscreenEffect && frameContext.swapchainBackbufferView != nullptr)
+            {
+                const auto backbufferDesc = frameContext.swapchainBackbufferView->GetDesc();
+                const auto offscreenView = impl.uiOverlayRenderer.EnsureOffscreenColorTarget(
+                    *impl.explicitDevice,
+                    passInput.renderWidth,
+                    passInput.renderHeight,
+                    backbufferDesc.format,
+                    backbufferDesc.colorSpace);
+                if (offscreenView == nullptr)
+                {
+                    errorMessage = "UI overlay pass could not create the offscreen colour target";
+                    return std::nullopt;
+                }
+                if (impl.uiOverlayRenderer.EnsureOffscreenEffectLayerTarget(
+                        *impl.explicitDevice,
+                        passInput.renderWidth,
+                        passInput.renderHeight,
+                        backbufferDesc.format,
+                        backbufferDesc.colorSpace) == nullptr)
+                {
+                    errorMessage = "UI overlay pass could not create the effect layer target";
+                    return std::nullopt;
+                }
+                passInput.targetsSwapchain = false;
+                passInput.colorAttachmentViews = { offscreenView };
+                passInput.exportedTextureVisibilityTransitions.clear();
+                for (auto& access : passInput.textureResourceAccesses)
+                {
+                    if (IsUiOverlaySwapchainRenderTargetAccess(access))
+                    {
+                        access.texture = offscreenView->GetTexture();
+                        access.subresourceRange = offscreenView->GetDesc().subresourceRange;
+                    }
+                }
+                if (frameContext.uiOverlayOffscreenView == nullptr)
+                    frameContext.uiOverlayOffscreenView = offscreenView;
+            }
+            else if (!MaterializeUiOverlaySwapchainResourceAccesses(
                     passInput,
                     frameContext.swapchainBackbufferView,
                     errorMessage))
@@ -1371,16 +1453,28 @@ namespace NLS::Render::Context
                 errorMessage = "UI overlay pass cannot resolve the acquired swapchain backbuffer";
                 return std::nullopt;
             }
-            RHI::RHIRenderTargetLayoutDesc renderTargetLayout;
+            RHIRenderTargetLayoutDesc renderTargetLayout;
             renderTargetLayout.colorFormats = { backbufferView->GetDesc().format };
             renderTargetLayout.colorSpaces = { backbufferView->GetDesc().colorSpace };
             renderTargetLayout.sampleCount = std::max(1u, backbufferView->GetTexture()->GetDesc().sampleCount);
-            const auto prepareResult = impl.uiOverlayRenderer.PrepareFrameResources(
-                *impl.explicitDevice,
-                commandBuffer,
-                *passInput.uiDrawDataSnapshot,
-                frameContextIndex,
-                renderTargetLayout);
+            if (passInput.depthStencilAttachmentView != nullptr)
+            {
+                renderTargetLayout.hasDepth = true;
+                renderTargetLayout.depthFormat = passInput.depthStencilAttachmentView->GetDesc().format;
+                if (passInput.depthStencilAttachmentView->GetTexture() != nullptr)
+                {
+                    renderTargetLayout.sampleCount = std::max(renderTargetLayout.sampleCount,
+                        passInput.depthStencilAttachmentView->GetTexture()->GetDesc().sampleCount);
+                }
+            }
+            const auto* commandStream = static_cast<const RHIUiCommandStreamSnapshot*>(
+                passInput.uiDrawDataSnapshot->commandStream.get());
+            const auto prepareResult = commandStream != nullptr
+                ? impl.uiOverlayRenderer.PrepareCommandStreamResources(
+                    *impl.explicitDevice, commandBuffer, *commandStream, frameContextIndex, renderTargetLayout)
+                : impl.uiOverlayRenderer.PrepareFrameResources(
+                    *impl.explicitDevice, commandBuffer, *passInput.uiDrawDataSnapshot, frameContextIndex,
+                    renderTargetLayout);
             if (!prepareResult.success)
             {
                 errorMessage = prepareResult.message.empty()
@@ -1389,11 +1483,14 @@ namespace NLS::Render::Context
                 return std::nullopt;
             }
 
-            AppendUiOverlayPreparedResourceAccesses(
-                passInput,
-                impl.uiOverlayRenderer.GetPreparedResourceSnapshot(
-                    *passInput.uiDrawDataSnapshot,
-                    frameContextIndex));
+            if (commandStream == nullptr)
+            {
+                AppendUiOverlayPreparedResourceAccesses(
+                    passInput,
+                    impl.uiOverlayRenderer.GetPreparedResourceSnapshot(
+                        *passInput.uiDrawDataSnapshot,
+                        frameContextIndex));
+            }
             return passInput;
         }
 
@@ -1430,12 +1527,12 @@ namespace NLS::Render::Context
             }
         }
 
-        Render::RHI::QueueType ResolveEffectiveQueueTypeForPass(const RenderPassCommandInput& input)
+        Render::QueueType ResolveEffectiveQueueTypeForPass(const RenderPassCommandInput& input)
         {
             if (input.kind == RenderPassCommandKind::Compute &&
-                input.queueType == Render::RHI::QueueType::Graphics)
+                input.queueType == Render::QueueType::Graphics)
             {
-                return Render::RHI::QueueType::Compute;
+                return Render::QueueType::Compute;
             }
 
             return input.queueType;
@@ -1448,7 +1545,7 @@ namespace NLS::Render::Context
     {
         const auto isComputeQueuePass = [](const RenderPassCommandInput& input)
         {
-            return input.queueType == Render::RHI::QueueType::Compute ||
+            return input.queueType == Render::QueueType::Compute ||
                 input.kind == RenderPassCommandKind::Compute;
         };
 
@@ -1473,7 +1570,7 @@ namespace NLS::Render::Context
             return false;
 
         const auto nativeDeviceInfo = impl.explicitDevice->GetNativeDeviceInfo();
-        return Render::Settings::SupportsOrderedParallelCommandSubmissionPath(
+        return Render::SupportsOrderedParallelCommandSubmissionPath(
             nativeDeviceInfo.backend,
             impl.explicitDevice->GetCapabilities());
     }
@@ -1505,11 +1602,11 @@ namespace NLS::Render::Context
             return AsyncComputeDisposition::DisabledNoCapability;
 
         const auto capabilities = impl.explicitDevice->GetCapabilities();
-        if (!Render::Settings::SupportsAsyncComputeFoundation(capabilities))
+        if (!Render::SupportsAsyncComputeFoundation(capabilities))
             return AsyncComputeDisposition::DisabledNoCapability;
 
-        auto graphicsQueue = impl.explicitDevice->GetQueue(Render::RHI::QueueType::Graphics);
-        auto computeQueue = impl.explicitDevice->GetQueue(Render::RHI::QueueType::Compute);
+        auto graphicsQueue = impl.explicitDevice->GetQueue(Render::QueueType::Graphics);
+        auto computeQueue = impl.explicitDevice->GetQueue(Render::QueueType::Compute);
         if (computeQueue == nullptr || graphicsQueue == nullptr || computeQueue.get() == graphicsQueue.get())
             return AsyncComputeDisposition::DisabledNoComputeQueue;
 
@@ -1518,10 +1615,10 @@ namespace NLS::Render::Context
 
     void Detail::LogThreadedFrameResourceDiagnostics(
         const DriverImpl& impl,
-        const Render::RHI::RHIFrameContext& frameContext,
+        const Render::RHIFrameContext& frameContext,
         const RhiSubmissionFrame& submissionFrame)
     {
-        if (!Render::Settings::GetThreadDiagnosticsSettings().logRenderDrawPath)
+        if (!Render::GetThreadDiagnosticsSettings().logRenderDrawPath)
             return;
 
         std::string message = "[Driver] Frame resource stats frameId=" + std::to_string(submissionFrame.frameId) +
@@ -1582,7 +1679,7 @@ namespace NLS::Render::Context
 
     Detail::AsyncComputeSubmitPlan Detail::BuildAsyncComputeSubmitPlan(
         DriverImpl& impl,
-        Render::RHI::RHIFrameContext& frameContext,
+        Render::RHIFrameContext& frameContext,
         const std::vector<Detail::ThreadedCommandSubmissionUnit>& submissionUnits)
     {
         AsyncComputeSubmitPlan submitPlan;
@@ -1590,29 +1687,29 @@ namespace NLS::Render::Context
             return submitPlan;
 
         const auto capabilities = impl.explicitDevice->GetCapabilities();
-        auto graphicsQueue = impl.explicitDevice->GetQueue(Render::RHI::QueueType::Graphics);
-        auto computeQueue = impl.explicitDevice->GetQueue(Render::RHI::QueueType::Compute);
+        auto graphicsQueue = impl.explicitDevice->GetQueue(Render::QueueType::Graphics);
+        auto computeQueue = impl.explicitDevice->GetQueue(Render::QueueType::Compute);
         const bool canUseDedicatedAsyncCompute =
-            Render::Settings::SupportsAsyncComputeFoundation(capabilities) &&
+            Render::SupportsAsyncComputeFoundation(capabilities) &&
             graphicsQueue != nullptr &&
             computeQueue != nullptr &&
             graphicsQueue.get() != computeQueue.get();
 
-        std::unordered_map<uint64_t, Render::RHI::QueueType> executionQueueTypeBySubmissionOrder;
+        std::unordered_map<uint64_t, Render::QueueType> executionQueueTypeBySubmissionOrder;
         executionQueueTypeBySubmissionOrder.reserve(submissionUnits.size());
         for (const auto& submissionUnit : submissionUnits)
         {
             const auto executionQueueType =
-                canUseDedicatedAsyncCompute && submissionUnit.queueType == Render::RHI::QueueType::Compute
-                    ? Render::RHI::QueueType::Compute
-                    : Render::RHI::QueueType::Graphics;
+                canUseDedicatedAsyncCompute && submissionUnit.queueType == Render::QueueType::Compute
+                    ? Render::QueueType::Compute
+                    : Render::QueueType::Graphics;
             executionQueueTypeBySubmissionOrder.insert_or_assign(
                 submissionUnit.submissionOrder,
                 executionQueueType);
         }
 
         const auto resolveCrossQueueDependencySourceSubmissionOrders =
-            [&](const Detail::ThreadedCommandSubmissionUnit& submissionUnit, const Render::RHI::QueueType executionQueueType)
+            [&](const Detail::ThreadedCommandSubmissionUnit& submissionUnit, const Render::QueueType executionQueueType)
         {
             std::vector<uint64_t> sourceOrders;
             const auto appendIfCrossQueue = [&](const uint64_t sourceSubmissionOrder)
@@ -1651,7 +1748,7 @@ namespace NLS::Render::Context
 
         bool sawComputeBatch = false;
         auto appendBatchIfNeeded = [&](
-            const Render::RHI::QueueType queueType,
+            const Render::QueueType queueType,
             const QueueDependencyPolicy queueDependencyPolicy,
             const std::optional<uint64_t>& dependencySourceSubmissionOrder,
             const std::vector<uint64_t>& queueDependencySourceSubmissionOrders,
@@ -1685,9 +1782,9 @@ namespace NLS::Render::Context
                 continue;
 
             const auto executionQueueType =
-                canUseDedicatedAsyncCompute && submissionUnit.queueType == Render::RHI::QueueType::Compute
-                    ? Render::RHI::QueueType::Compute
-                    : Render::RHI::QueueType::Graphics;
+                canUseDedicatedAsyncCompute && submissionUnit.queueType == Render::QueueType::Compute
+                    ? Render::QueueType::Compute
+                    : Render::QueueType::Graphics;
             const auto crossQueueDependencySourceSubmissionOrders =
                 resolveCrossQueueDependencySourceSubmissionOrders(
                     submissionUnit,
@@ -1707,7 +1804,7 @@ namespace NLS::Render::Context
             batch.commandBuffers.push_back(submissionUnit.commandBuffer);
             batchIndexBySubmissionOrder[submissionUnit.submissionOrder] =
                 submitPlan.batches.size() - 1u;
-            sawComputeBatch = sawComputeBatch || executionQueueType == Render::RHI::QueueType::Compute;
+            sawComputeBatch = sawComputeBatch || executionQueueType == Render::QueueType::Compute;
         }
 
         std::array<std::optional<size_t>, 3> lastBatchByQueueType{};
@@ -1716,9 +1813,9 @@ namespace NLS::Render::Context
         {
             auto& currentBatch = submitPlan.batches[batchIndex];
             const auto currentQueueIndex = static_cast<size_t>(currentBatch.queueType);
-            const std::optional<Render::RHI::QueueType> previousQueueType =
+            const std::optional<Render::QueueType> previousQueueType =
                 batchIndex > 0u
-                    ? std::optional<Render::RHI::QueueType>(submitPlan.batches[batchIndex - 1u].queueType)
+                    ? std::optional<Render::QueueType>(submitPlan.batches[batchIndex - 1u].queueType)
                     : std::nullopt;
             std::vector<size_t> dependencySourceIndices;
             if (!currentBatch.queueDependencySourceSubmissionOrders.empty())
@@ -1778,9 +1875,9 @@ namespace NLS::Render::Context
                 if (sourceBatch.queueType == currentBatch.queueType)
                     continue;
 
-                std::shared_ptr<Render::RHI::RHISemaphore> handoffSemaphore;
+                std::shared_ptr<Render::RHISemaphore> handoffSemaphore;
                 if (handoffSemaphoreIndex == 0u &&
-                    sourceBatch.queueType == Render::RHI::QueueType::Compute &&
+                    sourceBatch.queueType == Render::QueueType::Compute &&
                     frameContext.computeFinishedSemaphore != nullptr)
                 {
                     handoffSemaphore = frameContext.computeFinishedSemaphore;
@@ -1814,9 +1911,9 @@ namespace NLS::Render::Context
         return submitPlan;
     }
 
-    std::shared_ptr<Render::RHI::RHISemaphore> Detail::EnsureLastComputeQueueCompletionSemaphore(
+    std::shared_ptr<Render::RHISemaphore> Detail::EnsureLastComputeQueueCompletionSemaphore(
         DriverImpl& impl,
-        Render::RHI::RHIFrameContext& frameContext,
+        Render::RHIFrameContext& frameContext,
         AsyncComputeSubmitPlan& submitPlan)
     {
         if (!submitPlan.usedDedicatedComputeQueueSubmission)
@@ -1824,10 +1921,10 @@ namespace NLS::Render::Context
 
         for (auto batchIt = submitPlan.batches.rbegin(); batchIt != submitPlan.batches.rend(); ++batchIt)
         {
-            if (batchIt->queueType != Render::RHI::QueueType::Compute)
+            if (batchIt->queueType != Render::QueueType::Compute)
                 continue;
 
-            std::shared_ptr<Render::RHI::RHISemaphore> handoffSemaphore =
+            std::shared_ptr<Render::RHISemaphore> handoffSemaphore =
                 frameContext.computeFinishedSemaphore;
             if (handoffSemaphore == nullptr && impl.explicitDevice != nullptr)
             {
@@ -1878,6 +1975,7 @@ namespace NLS::Render::Context
         const bool allowOrderedSlicedSubmission,
         const bool allowInRenderPassChildCommandRecording)
     {
+        NLS_PROFILE_NAMED_SCOPE("RHIRecord::BuildWorkUnits");
         std::vector<ParallelCommandWorkUnit> workUnits;
         const auto canKeepOrderedSourceWorkUnit =
             [allowOrderedSlicedSubmission, allowInRenderPassChildCommandRecording](
@@ -1927,7 +2025,7 @@ namespace NLS::Render::Context
                 workUnit.workUnitIndex = static_cast<uint64_t>(destination.size());
                 workUnit.submissionOrder = workUnit.workUnitIndex;
                 workUnit.commandInput.kind = RenderPassCommandKind::Compute;
-                workUnit.commandInput.queueType = Render::RHI::QueueType::Compute;
+                workUnit.commandInput.queueType = Render::QueueType::Compute;
                 workUnit.commandInput.queueDependencyPolicy = QueueDependencyPolicy::None;
                 workUnit.commandInput.debugName = !dispatchInput.debugName.empty()
                     ? dispatchInput.debugName
@@ -2236,8 +2334,8 @@ namespace NLS::Render::Context
         struct RecordedParallelCommandWorkUnit
         {
             ParallelCommandWorkUnit workUnit;
-            std::shared_ptr<Render::RHI::RHICommandPool> commandPool;
-            std::shared_ptr<Render::RHI::RHICommandBuffer> commandBuffer;
+            std::shared_ptr<Render::RHICommandPool> commandPool;
+            std::shared_ptr<Render::RHICommandBuffer> commandBuffer;
             std::shared_ptr<RhiCommandList> commands;
             std::unique_ptr<RecordedParallelCommandWorkUnit> queueRelease;
             std::thread::id translationThreadId;
@@ -2271,13 +2369,35 @@ namespace NLS::Render::Context
                 : "Parallel command recording failed";
         }
 
+        size_t RetainedCommandResourceSlotCount(size_t required, size_t current)
+        {
+            return (std::max)(required, (std::min)(current, RHIFrameContext::MaxRetainedCommandResourceSlots));
+        }
+
+        RHIFrameContext::AuxiliaryCommandResources AcquireAuxiliaryCommandResources(
+            DriverImpl& impl, RHIFrameContext& frameContext, size_t index, const std::string& name)
+        {
+            NLS_PROFILE_NAMED_SCOPE("RHIRecord::PrepareAuxiliaryResources");
+            if (frameContext.auxiliaryCommandResources.size() <= index)
+                frameContext.auxiliaryCommandResources.resize(index + 1u);
+            auto& resources = frameContext.auxiliaryCommandResources[index];
+            if (!resources.pool)
+                resources.pool = impl.explicitDevice->CreateCommandPool(QueueType::Graphics, name + "Pool");
+            if (resources.pool && !resources.buffer)
+                resources.buffer = resources.pool->CreateCommandBuffer(name);
+            else if (resources.buffer)
+                resources.buffer->Reset();
+            return resources;
+        }
+
         bool PrepareParallelCommandResources(
             DriverImpl& impl,
-            Render::RHI::RHIFrameContext& frameContext,
+            Render::RHIFrameContext& frameContext,
             const RenderScenePackage& renderScenePackage,
             const std::vector<ParallelCommandWorkUnit>& workUnits,
             const std::vector<size_t>& parallelEligibleIndices)
         {
+            NLS_PROFILE_NAMED_SCOPE("RHIRecord::PrepareCommandResources");
             if (impl.explicitDevice == nullptr)
                 return false;
 
@@ -2287,8 +2407,15 @@ namespace NLS::Render::Context
                     requiredSlotCount,
                     static_cast<size_t>(workUnits[workUnitIndex].workUnitIndex) + 1u);
 
-            frameContext.parallelCommandPools.resize(requiredSlotCount);
-            frameContext.parallelCommandBuffers.resize(requiredSlotCount);
+            const auto retained = RetainedCommandResourceSlotCount(requiredSlotCount, frameContext.parallelCommandPools.size());
+            frameContext.parallelCommandPools.resize(retained);
+            frameContext.parallelCommandBuffers.resize(retained);
+            // Idle cached lists must not pin textures/bindings from a scene that
+            // no longer uses them. The frame-slot GPU fence has already retired.
+            for (size_t index = requiredSlotCount; index < retained; ++index)
+                if (frameContext.parallelCommandBuffers[index]) frameContext.parallelCommandBuffers[index]->Reset();
+                frameContext.auxiliaryCommandResources.resize((std::max)(requiredSlotCount + 1u,
+                    (std::min)(frameContext.auxiliaryCommandResources.size(), RHIFrameContext::MaxRetainedCommandResourceSlots + 1u)));
 
             for (const auto workUnitIndex : parallelEligibleIndices)
             {
@@ -2332,7 +2459,7 @@ namespace NLS::Render::Context
 
         bool PrepareInRenderPassChildCommandResources(
             DriverImpl& impl,
-            Render::RHI::RHIFrameContext& frameContext,
+            Render::RHIFrameContext& frameContext,
             const RenderScenePackage& renderScenePackage,
             const std::vector<ParallelCommandWorkUnit>& workUnits)
         {
@@ -2353,7 +2480,7 @@ namespace NLS::Render::Context
                 if (commandPool == nullptr)
                 {
                     commandPool = impl.explicitDevice->CreateCommandPool(
-                        Render::RHI::QueueType::Graphics,
+                        Render::QueueType::Graphics,
                         "InRenderPassChildCommandPool" + std::to_string(renderScenePackage.frameId) + "_" +
                             std::to_string(workUnit.workUnitIndex));
                     if (commandPool == nullptr)
@@ -2413,7 +2540,7 @@ namespace NLS::Render::Context
         struct ThreadedSwapchainAcquisition final
         {
             RhiSubmitLaneOperation laneOperation;
-            std::shared_ptr<Render::RHI::RHITextureView> backbufferView;
+            std::shared_ptr<Render::RHITextureView> backbufferView;
             uint32_t imageIndex = 0u;
             bool hasImage = false;
             bool enqueued = false;
@@ -2437,13 +2564,19 @@ namespace NLS::Render::Context
             std::shared_ptr<RhiFrameQueueOperationTelemetry> queueTelemetry =
                 std::make_shared<RhiFrameQueueOperationTelemetry>();
             RenderScenePackage renderScenePackage;
+            uint64_t debugCapture = 0;
+            ~ThreadedRhiSubmissionExecution()
+            {
+                if (debugCapture)
+                    FrameDebugCaptureStore::Instance().EndSubmission(debugCapture, false);
+            }
             RhiSubmissionFrame submissionFrame;
-            Render::RHI::RHIFrameContext* frameContext = nullptr;
-            Render::RHI::ResourceStateTrackerStats preResetTrackerStats {};
-            Render::RHI::DescriptorAllocatorStats descriptorStats {};
+            Render::RHIFrameContext* frameContext = nullptr;
+            Render::ResourceStateTrackerStats preResetTrackerStats {};
+            Render::DescriptorAllocatorStats descriptorStats {};
             AsyncComputeSubmitPlan submitPlan;
             RecordedParallelCommandBufferBatch recordedParallelBatch;
-            NLS::Base::TaskGraph::TaskCompletion completion;
+            NLS::Base::TaskCompletion completion;
             RhiSubmitEvent rhiCompletion;
             bool rhiDispatched = false;
             bool usesRecordedParallelBatch = false;
@@ -2466,7 +2599,7 @@ namespace NLS::Render::Context
             bool submitResourcesRetained = false;
             bool presentRequested = false;
             bool presentSignalsFrameFence = false;
-            Render::RHI::NativeHandle uiCompositionSignalSemaphore;
+            Render::NativeHandle uiCompositionSignalSemaphore;
             uint64_t uiCompositionSignalValue = 0u;
             size_t presentGraphicsBatchIndex = 0u;
             std::string failureReason;
@@ -2553,9 +2686,9 @@ namespace NLS::Render::Context
         }
 
         RhiCommandListRecorder::PreviousStateResolver ResolvePreviousFrameResourceStates(
-            DriverImpl& impl, const RHI::RHIFrameContext& frame)
+            DriverImpl& impl, const RHIFrameContext& frame)
         {
-            std::vector<std::pair<uint64_t, std::shared_ptr<RHI::ResourceStateTracker>>> previousFrames;
+            std::vector<std::pair<uint64_t, std::shared_ptr<ResourceStateTracker>>> previousFrames;
             {
                 for (const auto& execution : Detail::RhiFrameExecutionQueue::Copy(impl))
                 {
@@ -2569,11 +2702,11 @@ namespace NLS::Render::Context
                 [](const auto& lhs, const auto& rhs) { return lhs.first > rhs.first; });
             // Native state only describes submitted work. Recording the next frame
             // must also account for earlier lists waiting for ordered submission.
-            return [previousFrames = std::move(previousFrames)](RHI::RHIBarrierDesc& barriers)
+            return [previousFrames = std::move(previousFrames)](RHIBarrierDesc& barriers)
             {
                 for (auto& barrier : barriers.bufferBarriers)
                 {
-                    if (barrier.before != RHI::ResourceState::Unknown)
+                    if (barrier.before != ResourceState::Unknown)
                         continue;
                     for (const auto& previous : previousFrames)
                         if (const auto state = previous.second->GetBufferState(barrier.buffer))
@@ -2586,7 +2719,7 @@ namespace NLS::Render::Context
                 }
                 for (auto& barrier : barriers.textureBarriers)
                 {
-                    if (barrier.before != RHI::ResourceState::Unknown)
+                    if (barrier.before != ResourceState::Unknown)
                         continue;
                     for (const auto& previous : previousFrames)
                         if (const auto state = previous.second->GetTextureState(barrier.texture, barrier.subresourceRange))
@@ -2602,13 +2735,14 @@ namespace NLS::Render::Context
 
         RecordedParallelCommandWorkUnit RecordSingleParallelCommandWorkUnit(
             DriverImpl& impl,
-            Render::RHI::RHIFrameContext& frameContext,
+            Render::RHIFrameContext& frameContext,
             const RenderScenePackage& renderScenePackage,
-            const ParallelCommandWorkUnit& workUnit,
+            ParallelCommandWorkUnit&& sourceWorkUnit,
             const size_t frameContextIndex)
         {
             RecordedParallelCommandWorkUnit recordedWorkUnit;
-            recordedWorkUnit.workUnit = workUnit;
+            recordedWorkUnit.workUnit = std::move(sourceWorkUnit);
+            const auto& workUnit = recordedWorkUnit.workUnit;
 
             if (impl.explicitDevice == nullptr)
                 return recordedWorkUnit;
@@ -2656,19 +2790,19 @@ namespace NLS::Render::Context
             std::unique_ptr<RhiCommandListRecorder> releaseRecorder;
             auto commandBuffer = std::make_shared<RhiCommandListRecorder>(
                 *commands, *nativeCommandBuffer, frameContext.resourceStateTracker,
-                [&](const RHI::RHIBarrierDesc& barriers) -> RHI::RHICommandRecordingResult
+                [&](const RHIBarrierDesc& barriers) -> RHICommandRecordingResult
                 {
                     if (releaseRecorder == nullptr)
                     {
                         recordedWorkUnit.queueRelease = std::make_unique<RecordedParallelCommandWorkUnit>();
                         auto& release = *recordedWorkUnit.queueRelease;
-                        release.workUnit.commandInput.queueType = RHI::QueueType::Graphics;
-                        release.commandPool = impl.explicitDevice->CreateCommandPool(
-                            RHI::QueueType::Graphics, workUnit.debugName + "::QueueReleasePool");
-                        release.commandBuffer = release.commandPool != nullptr
-                            ? release.commandPool->CreateCommandBuffer(workUnit.debugName + "::QueueRelease") : nullptr;
+                        release.workUnit.commandInput.queueType = QueueType::Graphics;
+                        auto resources = AcquireAuxiliaryCommandResources(impl, frameContext,
+                            resourceIndex + 1u, workUnit.debugName + "::QueueRelease");
+                        release.commandPool = std::move(resources.pool);
+                        release.commandBuffer = std::move(resources.buffer);
                         if (release.commandBuffer == nullptr)
-                            return { RHI::RHICommandRecordingStatusCode::BackendFailure,
+                            return { RHICommandRecordingStatusCode::BackendFailure,
                                 "Graphics queue release command resource creation failed" };
                         release.commands = std::make_shared<RhiCommandList>();
                         release.commands->SetDebugName(workUnit.debugName + "::QueueRelease");
@@ -2739,7 +2873,8 @@ namespace NLS::Render::Context
                 return recordedWorkUnit;
             }
 
-            const auto effectivePassInput = ResolveSwapchainDepthPassInput(passInput, frameContext);
+            std::optional<RenderPassCommandInput> resolvedDepthInput;
+            const auto& effectivePassInput = ResolveSwapchainDepthPassInput(passInput, frameContext, resolvedDepthInput);
             std::optional<RenderPassCommandInput> preparedUiOverlayPassInput;
             if (isUiOverlayPass)
             {
@@ -2826,10 +2961,13 @@ namespace NLS::Render::Context
                 workUnit.sourcePassIndex < renderScenePackage.passCommandInputs.size();
             if (isUiOverlayPass)
             {
-                const auto uiResult = impl.uiOverlayRenderer.RecordPrepared(
-                    *commandBuffer,
-                    *recordablePassInput.uiDrawDataSnapshot,
-                    frameContextIndex);
+                const auto* uiCommandStream = static_cast<const RHIUiCommandStreamSnapshot*>(
+                    recordablePassInput.uiDrawDataSnapshot->commandStream.get());
+                const auto uiResult = uiCommandStream != nullptr
+                    ? impl.uiOverlayRenderer.RecordCommandStream(
+                        *commandBuffer, *uiCommandStream, frameContextIndex, RHIUiCommandFilter::BaseOnly)
+                    : impl.uiOverlayRenderer.RecordPrepared(*commandBuffer, *recordablePassInput.uiDrawDataSnapshot,
+                        frameContextIndex);
                 if (!uiResult.success)
                 {
                     commandBuffer->EndGpuProfileScope();
@@ -2864,6 +3002,116 @@ namespace NLS::Render::Context
             }
             commandBuffer->EndGpuProfileScope();
             Detail::EndPassCommandPlan(*commandBuffer, &recordablePassInput, &frameContext);
+            TryCaptureFrameDebugPassSnapshot(*commandBuffer, recordablePassInput, impl.explicitDevice);
+            if (isUiOverlayPass && frameContext.uiOverlayOffscreenView != nullptr)
+            {
+                // Effect elements are rendered once more into their own target. The
+                // composite pass can then derive a shape-accurate shadow from that
+                // layer's alpha instead of the flattened base overlay.
+                const auto layerView = impl.uiOverlayRenderer.GetOffscreenEffectLayerView();
+                const auto* uiStreamForLayer = static_cast<const RHIUiCommandStreamSnapshot*>(
+                    recordablePassInput.uiDrawDataSnapshot->commandStream.get());
+                if (layerView != nullptr && uiStreamForLayer != nullptr)
+                {
+                    RenderPassCommandInput layerInput = recordablePassInput;
+                    layerInput.debugName = recordablePassInput.debugName + "/EffectLayer";
+                    layerInput.colorAttachmentViews = { layerView };
+                    layerInput.targetsSwapchain = false;
+                    // Keep the depth-stencil attachment so the prepared UI pipeline (which now carries the stencil
+                    // state) matches this pass. Load the stencil instead of clearing it: the base pass just wrote the
+                    // mask references and the effect layer must test against the same values.
+                    layerInput.usesDepthStencilAttachment =
+                        recordablePassInput.depthStencilAttachmentView != nullptr;
+                    layerInput.clearStencil = false;
+                    layerInput.usesColorAttachment = true;
+                    layerInput.clearColor = true;
+                    layerInput.clearColorValue = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    layerInput.textureResourceAccesses.clear();
+                    layerInput.textureVisibilityTransitions.clear();
+                    layerInput.exportedTextureVisibilityTransitions.clear();
+                    const bool beganLayer = Detail::BeginPassCommandPlan(
+                        *commandBuffer,
+                        layerView,
+                        nullptr,
+                        layerInput,
+                        &frameContext);
+                    if (beganLayer)
+                    {
+                        (void)impl.uiOverlayRenderer.RecordCommandStream(
+                            *commandBuffer, *uiStreamForLayer, frameContextIndex,
+                            RHIUiCommandFilter::EffectsOnly);
+                        Detail::EndPassCommandPlan(*commandBuffer, &layerInput, &frameContext);
+                    }
+                }
+            }
+            if (isUiOverlayPass && frameContext.uiOverlayOffscreenView != nullptr)
+            {
+                const auto effectIt = std::find_if(
+                    renderScenePackage.passCommandInputs.begin(),
+                    renderScenePackage.passCommandInputs.end(),
+                    [](const RenderPassCommandInput& pass)
+                    {
+                        return pass.kind == RenderPassCommandKind::UIEffect;
+                    });
+                if (effectIt != renderScenePackage.passCommandInputs.end())
+                {
+                    RenderPassCommandInput effectInput = *effectIt;
+                    // The composite uses the same prepared UI pipeline, so it must present the same attachment
+                    // layout: the depth-stencil view is loaded, never cleared, and the fullscreen draw tests no
+                    // stencil state.
+                    if (frameContext.swapchainDepthStencilView != nullptr)
+                    {
+                        effectInput.usesDepthStencilAttachment = true;
+                        effectInput.depthStencilAttachmentView = frameContext.swapchainDepthStencilView;
+                        effectInput.clearStencil = false;
+                    }
+                    const bool beganEffectPass = Detail::BeginPassCommandPlan(
+                        *commandBuffer,
+                        frameContext.swapchainBackbufferView,
+                        frameContext.swapchainDepthStencilView,
+                        effectInput,
+                        &frameContext);
+                    if (beganEffectPass)
+                    {
+                        RHIRenderTargetLayoutDesc effectTargetLayout;
+                        if (frameContext.swapchainBackbufferView != nullptr)
+                        {
+                            const auto backbufferDesc = frameContext.swapchainBackbufferView->GetDesc();
+                            effectTargetLayout.colorFormats = { backbufferDesc.format };
+                            effectTargetLayout.colorSpaces = { backbufferDesc.colorSpace };
+                            effectTargetLayout.sampleCount = 1u;
+                        }
+                        if (effectInput.depthStencilAttachmentView != nullptr)
+                        {
+                            effectTargetLayout.hasDepth = true;
+                            effectTargetLayout.depthFormat =
+                                effectInput.depthStencilAttachmentView->GetDesc().format;
+                            if (effectInput.depthStencilAttachmentView->GetTexture() != nullptr)
+                            {
+                                effectTargetLayout.sampleCount = std::max(effectTargetLayout.sampleCount,
+                                    effectInput.depthStencilAttachmentView->GetTexture()->GetDesc().sampleCount);
+                            }
+                        }
+                        const auto effectResult = impl.uiOverlayRenderer.RecordOffscreenEffect(
+                            *impl.explicitDevice,
+                            *commandBuffer,
+                            frameContext.uiOverlayOffscreenView,
+                            impl.uiOverlayRenderer.GetOffscreenEffectLayerView(),
+                            frameContextIndex,
+                            effectTargetLayout,
+                            impl.uiOverlayRenderer.GetLastEffect(),
+                            effectInput.renderWidth,
+                            effectInput.renderHeight);
+                        if (!effectResult.success)
+                        {
+                            MarkRecordedParallelCommandWorkUnitFailure(recordedWorkUnit, effectResult.message.c_str());
+                        }
+                        Detail::EndPassCommandPlan(*commandBuffer, &effectInput, &frameContext);
+                        recordedDrawCount += 1u;
+                    }
+                    frameContext.uiOverlayOffscreenView.reset();
+                }
+            }
             if (!isUiOverlayPass &&
                 recordedDrawCount == 0u &&
                 (!recordablePassInput.recordedDrawCommands.empty() ||
@@ -2893,8 +3141,8 @@ namespace NLS::Render::Context
         }
 
         bool NativeHandlesMatch(
-            const Render::RHI::NativeHandle& lhs,
-            const Render::RHI::NativeHandle& rhs)
+            const Render::NativeHandle& lhs,
+            const Render::NativeHandle& rhs)
         {
             return lhs.backend == rhs.backend &&
                 lhs.handle == rhs.handle &&
@@ -2903,14 +3151,14 @@ namespace NLS::Render::Context
 
         struct DescriptorHeapCompatibilitySignature
         {
-            std::array<Render::RHI::NativeHandle, 2u> heaps {};
+            std::array<Render::NativeHandle, 2u> heaps {};
             bool hasKnownHeap = false;
             bool internallyCompatible = true;
         };
 
         void AccumulateDescriptorHeapCompatibilityHandle(
             DescriptorHeapCompatibilitySignature& signature,
-            const std::shared_ptr<Render::RHI::RHIBindingSet>& bindingSet,
+            const std::shared_ptr<Render::RHIBindingSet>& bindingSet,
             const uint32_t heapClass)
         {
             if (bindingSet == nullptr || heapClass >= signature.heaps.size())
@@ -2938,7 +3186,7 @@ namespace NLS::Render::Context
             DescriptorHeapCompatibilitySignature signature;
             constexpr uint32_t kResourceHeapClass = 0u;
             constexpr uint32_t kSamplerHeapClass = 1u;
-            const std::array<std::shared_ptr<Render::RHI::RHIBindingSet>, 4u> bindingSets = {
+            const std::array<std::shared_ptr<Render::RHIBindingSet>, 4u> bindingSets = {
                 drawCommand.frameBindingSet,
                 drawCommand.objectBindingSet,
                 drawCommand.passBindingSet,
@@ -3017,7 +3265,7 @@ namespace NLS::Render::Context
 
         RecordedParallelCommandWorkUnit RecordSingleInRenderPassChildWorkUnit(
             DriverImpl& impl,
-            Render::RHI::RHIFrameContext& frameContext,
+            Render::RHIFrameContext& frameContext,
             const RenderScenePackage& renderScenePackage,
             const ParallelCommandWorkUnit& workUnit,
             const RenderPassCommandInput& parentPassInput)
@@ -3125,7 +3373,7 @@ namespace NLS::Render::Context
         bool RecordInRenderPassChildWorkUnitsWithTaskGraph(
             RecordedParallelCommandBufferBatch& batch,
             DriverImpl& impl,
-            Render::RHI::RHIFrameContext& frameContext,
+            Render::RHIFrameContext& frameContext,
             const RenderScenePackage& renderScenePackage,
             const std::vector<ParallelCommandWorkUnit>& workUnits,
             const RenderPassCommandInput& parentPassInput)
@@ -3139,11 +3387,11 @@ namespace NLS::Render::Context
             for (auto& completed : workUnitCompleted)
                 completed.store(false, std::memory_order_relaxed);
 
-            std::vector<NLS::Base::TaskGraph::TaskHandle> handles;
+            std::vector<NLS::Base::TaskHandle> handles;
             handles.reserve(workUnits.size());
             for (size_t workUnitIndex = 0u; workUnitIndex < workUnits.size(); ++workUnitIndex)
             {
-                NLS::Base::TaskGraph::TaskDesc desc;
+                NLS::Base::TaskDesc desc;
                 desc.function = [&batch,
                                  &impl,
                                  &frameContext,
@@ -3162,8 +3410,8 @@ namespace NLS::Render::Context
                         parentPassInput);
                     workUnitCompleted[workUnitIndex].store(true, std::memory_order_release);
                 };
-                desc.targetThread = NLS::Base::TaskGraph::NamedThread::Any;
-                desc.priority = NLS::Base::TaskGraph::TaskPriority::High;
+                desc.targetThread = NLS::Base::NamedThread::Any;
+                desc.priority = NLS::Base::TaskPriority::High;
                 desc.debugName = "RhiCommandListExecutor::RecordInRenderPassChildCommandWorkUnits";
                 handles.push_back(impl.taskGraph->Submit(std::move(desc)));
                 if (!handles.back().IsValid())
@@ -3182,7 +3430,7 @@ namespace NLS::Render::Context
             {
                 const auto status = impl.taskGraph->Wait(handle);
                 allSucceeded = allSucceeded &&
-                    status == NLS::Base::TaskGraph::TaskStatus::Succeeded;
+                    status == NLS::Base::TaskStatus::Succeeded;
             }
             const bool allWorkUnitsCompleted = std::all_of(
                 workUnitCompleted.begin(),
@@ -3196,9 +3444,9 @@ namespace NLS::Render::Context
 
         RecordedParallelCommandBufferBatch RecordParallelCommandWorkUnits(
             DriverImpl& impl,
-            Render::RHI::RHIFrameContext& frameContext,
+            Render::RHIFrameContext& frameContext,
             const RenderScenePackage& renderScenePackage,
-            const std::vector<ParallelCommandWorkUnit>& workUnits,
+            std::vector<ParallelCommandWorkUnit>&& workUnits,
             const size_t frameContextIndex,
             const ThreadedRhiSubmissionExecutionPtr& execution)
         {
@@ -3207,7 +3455,7 @@ namespace NLS::Render::Context
                 return batch;
 
             if (frameContext.resourceStateTracker == nullptr)
-                frameContext.resourceStateTracker = Render::RHI::CreateDefaultResourceStateTracker();
+                frameContext.resourceStateTracker = Render::CreateDefaultResourceStateTracker();
 
             batch.recordedWorkUnits.resize(workUnits.size());
             std::vector<size_t> workUnitResourceIndices;
@@ -3257,7 +3505,7 @@ namespace NLS::Render::Context
                     impl,
                     frameContext,
                     renderScenePackage,
-                    workUnits[index],
+                    std::move(workUnits[index]),
                     frameContextIndex);
             };
             for (size_t orderedIndex = 0u; orderedIndex < swapchainBatchBegin; ++orderedIndex)
@@ -3286,15 +3534,14 @@ namespace NLS::Render::Context
                 recordParallelWorkUnit(workUnitResourceIndices[orderedIndex]);
             }
 
-            const auto extraction = Render::FrameGraph::BuildExtractionVisibilityPassInput(renderScenePackage);
+            const auto extraction = Render::BuildExtractionVisibilityPassInput(renderScenePackage);
             if (Detail::HasResourceVisibilityTransitions(extraction))
             {
                 batch.postPassTransitions.emplace();
                 auto& post = *batch.postPassTransitions;
-                post.commandPool = impl.explicitDevice->CreateCommandPool(
-                    Render::RHI::QueueType::Graphics, "FrameExtractionPool");
-                post.commandBuffer = post.commandPool != nullptr
-                    ? post.commandPool->CreateCommandBuffer("FrameExtraction") : nullptr;
+                auto resources = AcquireAuxiliaryCommandResources(impl, frameContext, 0u, "FrameExtraction");
+                post.commandPool = std::move(resources.pool);
+                post.commandBuffer = std::move(resources.buffer);
                 if (post.commandBuffer == nullptr)
                 {
                     MarkRecordedParallelCommandWorkUnitFailure(post, "Post-pass command resource creation failed");
@@ -3330,7 +3577,7 @@ namespace NLS::Render::Context
 
         RecordedParallelCommandBufferBatch RecordInRenderPassChildCommandWorkUnits(
             DriverImpl& impl,
-            Render::RHI::RHIFrameContext& frameContext,
+            Render::RHIFrameContext& frameContext,
             const RenderScenePackage& renderScenePackage,
             const std::vector<ParallelCommandWorkUnit>& workUnits,
             const RenderPassCommandInput& parentPassInput)
@@ -3411,8 +3658,8 @@ namespace NLS::Render::Context
             bool recorded = false;
             bool failedBeforeParentPassOpened = false;
             bool failedAfterParentPassOpened = false;
-            std::vector<std::shared_ptr<Render::RHI::RHICommandPool>> childCommandPools;
-            std::vector<std::shared_ptr<Render::RHI::RHICommandBuffer>> childCommandBuffers;
+            std::vector<std::shared_ptr<Render::RHICommandPool>> childCommandPools;
+            std::vector<std::shared_ptr<Render::RHICommandBuffer>> childCommandBuffers;
             uint64_t recordedDrawCount = 0u;
             uint64_t recordedWorkUnitCount = 0u;
             uint32_t parallelWorkerCountUsed = 0u;
@@ -3466,7 +3713,7 @@ namespace NLS::Render::Context
 
         InRenderPassChildCommandGroupResult RecordInRenderPassChildCommandGroup(
             DriverImpl& impl,
-            Render::RHI::RHIFrameContext& frameContext,
+            Render::RHIFrameContext& frameContext,
             const RenderScenePackage& renderScenePackage,
             const std::vector<ParallelCommandWorkUnit>& workUnits,
             RhiSubmissionFrame* submissionFrame)
@@ -3550,7 +3797,8 @@ namespace NLS::Render::Context
             if (!frameContext.commandBuffer->IsRecording())
                 frameContext.commandBuffer->Begin();
 
-            const auto effectivePassInput = ResolveSwapchainDepthPassInput(parentPassInput, frameContext);
+            std::optional<RenderPassCommandInput> resolvedDepthInput;
+            const auto& effectivePassInput = ResolveSwapchainDepthPassInput(parentPassInput, frameContext, resolvedDepthInput);
             if (!Detail::BeginPassCommandPlan(
                 *frameContext.commandBuffer,
                 frameContext.swapchainBackbufferView,
@@ -3578,6 +3826,10 @@ namespace NLS::Render::Context
                 result.childCommandBuffers.push_back(recordedWorkUnit.commandBuffer);
                 const auto executeResult = frameContext.commandBuffer->ExecuteChildCommandBuffer(
                     recordedWorkUnit.commandBuffer);
+                if (executeResult.Succeeded() && FrameDebugCaptureStore::Instance().IsCollectingSubmission())
+                    FrameDebugCaptureStore::Instance().ExecuteChild(
+                        frameContext.commandBuffer->GetNativeCommandBuffer().handle,
+                        recordedWorkUnit.commandBuffer->GetNativeCommandBuffer().handle);
                 if (!executeResult.Succeeded())
                 {
                     executedAllChildren = false;
@@ -3638,7 +3890,7 @@ namespace NLS::Render::Context
             bool failed = false;
         };
 
-        bool BeginMainCommandBufferIfNeeded(Render::RHI::RHIFrameContext& frameContext)
+        bool BeginMainCommandBufferIfNeeded(Render::RHIFrameContext& frameContext)
         {
             if (frameContext.commandBuffer == nullptr)
                 return false;
@@ -3650,7 +3902,7 @@ namespace NLS::Render::Context
 
         MainCommandBufferSerialRecordResult RecordWorkUnitOnMainCommandBuffer(
             DriverImpl& impl,
-            Render::RHI::RHIFrameContext& frameContext,
+            Render::RHIFrameContext& frameContext,
             const RenderScenePackage& renderScenePackage,
             const ParallelCommandWorkUnit& workUnit,
             RhiSubmissionFrame* submissionFrame,
@@ -3748,7 +4000,8 @@ namespace NLS::Render::Context
             if (!BeginMainCommandBufferIfNeeded(frameContext))
                 return result;
 
-            const auto effectivePassInput = ResolveSwapchainDepthPassInput(passInput, frameContext);
+            std::optional<RenderPassCommandInput> resolvedDepthInput;
+            const auto& effectivePassInput = ResolveSwapchainDepthPassInput(passInput, frameContext, resolvedDepthInput);
             std::optional<RenderPassCommandInput> preparedUiOverlayPassInput;
             if (isUiOverlayPass)
             {
@@ -3832,6 +4085,8 @@ namespace NLS::Render::Context
             uint64_t recordedDrawCount = 0u;
             const bool recordsUiOverlay =
                 recordablePassInput.kind == RenderPassCommandKind::UIOverlay;
+            const bool recordsUiEffect =
+                recordablePassInput.kind == RenderPassCommandKind::UIEffect;
             const bool recordsSlicedSourceRange =
                 !recordsUiOverlay &&
                 !overridePassInput.has_value() &&
@@ -3839,10 +4094,13 @@ namespace NLS::Render::Context
                 workUnit.sourcePassIndex < renderScenePackage.passCommandInputs.size();
             if (recordsUiOverlay)
             {
-                const auto uiResult = impl.uiOverlayRenderer.RecordPrepared(
-                    *frameContext.commandBuffer,
-                    *recordablePassInput.uiDrawDataSnapshot,
-                    frameContextIndex);
+                const auto* uiCommandStream = static_cast<const RHIUiCommandStreamSnapshot*>(
+                    recordablePassInput.uiDrawDataSnapshot->commandStream.get());
+                const auto uiResult = uiCommandStream != nullptr
+                    ? impl.uiOverlayRenderer.RecordCommandStream(
+                        *frameContext.commandBuffer, *uiCommandStream, frameContextIndex)
+                    : impl.uiOverlayRenderer.RecordPrepared(
+                        *frameContext.commandBuffer, *recordablePassInput.uiDrawDataSnapshot, frameContextIndex);
                 if (!uiResult.success)
                 {
                     frameContext.commandBuffer->EndGpuProfileScope();
@@ -3865,6 +4123,48 @@ namespace NLS::Render::Context
                     ? effectivePassInput.drawCount
                     : 0u;
             }
+            else if (recordsUiEffect)
+            {
+                const auto sourceView = frameContext.uiOverlayOffscreenView;
+                RHIRenderTargetLayoutDesc effectTargetLayout;
+                if (frameContext.swapchainBackbufferView != nullptr)
+                {
+                    const auto backbufferDesc = frameContext.swapchainBackbufferView->GetDesc();
+                    effectTargetLayout.colorFormats = { backbufferDesc.format };
+                    effectTargetLayout.colorSpaces = { backbufferDesc.colorSpace };
+                    effectTargetLayout.sampleCount = 1u;
+                }
+                const auto effectResult = impl.uiOverlayRenderer.RecordOffscreenEffect(
+                    *impl.explicitDevice,
+                    *frameContext.commandBuffer,
+                    sourceView,
+                    impl.uiOverlayRenderer.GetOffscreenEffectLayerView(),
+                    frameContextIndex,
+                    effectTargetLayout,
+                    impl.uiOverlayRenderer.GetLastEffect(),
+                    recordablePassInput.renderWidth,
+                    recordablePassInput.renderHeight);
+                if (!effectResult.success)
+                {
+                    frameContext.commandBuffer->EndGpuProfileScope();
+                    Detail::EndPassCommandPlan(*frameContext.commandBuffer, &recordablePassInput, &frameContext);
+                    Detail::LogSkippedPass(
+                        renderScenePackage,
+                        recordablePassInput,
+                        effectResult.message.empty()
+                            ? "UI effect recording failed"
+                            : effectResult.message.c_str());
+                    MarkCommandRecordingFailure(
+                        submissionFrame,
+                        effectResult.message.empty()
+                            ? "UI effect recording failed"
+                            : effectResult.message.c_str());
+                    result.failed = true;
+                    return result;
+                }
+                recordedDrawCount = 1u;
+                frameContext.uiOverlayOffscreenView.reset();
+            }
             else
             {
                 recordedDrawCount = recordsSlicedSourceRange
@@ -3881,6 +4181,7 @@ namespace NLS::Render::Context
             }
             frameContext.commandBuffer->EndGpuProfileScope();
             Detail::EndPassCommandPlan(*frameContext.commandBuffer, &recordablePassInput, &frameContext);
+            TryCaptureFrameDebugPassSnapshot(*frameContext.commandBuffer, recordablePassInput, impl.explicitDevice);
             if (!recordsUiOverlay &&
                 recordedDrawCount == 0u &&
                 (!recordablePassInput.recordedDrawCommands.empty() ||
@@ -3917,7 +4218,7 @@ namespace NLS::Render::Context
 
         bool RecordOrderedInRenderPassChildAndSerialWorkUnits(
             DriverImpl& impl,
-            Render::RHI::RHIFrameContext& frameContext,
+            Render::RHIFrameContext& frameContext,
             const RenderScenePackage& renderScenePackage,
             const std::vector<ParallelCommandWorkUnit>& workUnits,
             Detail::AsyncComputeSubmitPlan* submitPlan,
@@ -3947,8 +4248,8 @@ namespace NLS::Render::Context
                     swapchainAcquisitionResolved = true;
                     return Detail::ResolveThreadedSwapchainAcquisition(execution);
                 };
-            std::vector<std::shared_ptr<Render::RHI::RHICommandPool>> childCommandPoolKeepAlive;
-            std::vector<std::shared_ptr<Render::RHI::RHICommandBuffer>> childCommandBufferKeepAlive;
+            std::vector<std::shared_ptr<Render::RHICommandPool>> childCommandPoolKeepAlive;
+            std::vector<std::shared_ptr<Render::RHICommandBuffer>> childCommandBufferKeepAlive;
             for (size_t workUnitIndex = 0u; workUnitIndex < workUnits.size();)
             {
                 const auto& workUnit = workUnits[workUnitIndex];
@@ -4050,7 +4351,7 @@ namespace NLS::Render::Context
             }
 
             const auto extractionVisibilityInput =
-                Render::FrameGraph::BuildExtractionVisibilityPassInput(renderScenePackage);
+                Render::BuildExtractionVisibilityPassInput(renderScenePackage);
             if (Detail::HasResourceVisibilityTransitions(extractionVisibilityInput))
             {
                 if (!BeginMainCommandBufferIfNeeded(frameContext))
@@ -4082,7 +4383,7 @@ namespace NLS::Render::Context
                     frameContext.commandBuffer->End();
 
                 Detail::ThreadedQueueSubmissionBatch batch;
-                batch.queueType = Render::RHI::QueueType::Graphics;
+                batch.queueType = Render::QueueType::Graphics;
                 batch.consumesSwapchainImage = renderScenePackage.targetsSwapchain;
                 if (frameContext.commandPool != nullptr)
                     batch.commandPools.push_back(frameContext.commandPool);
@@ -4272,7 +4573,7 @@ namespace NLS::Render::Context
                 {
                     Detail::ThreadedCommandSubmissionUnit submission;
                     submission.submissionOrder = std::numeric_limits<uint64_t>::max();
-                    submission.queueType = Render::RHI::QueueType::Graphics;
+                    submission.queueType = Render::QueueType::Graphics;
                     submission.queueDependencyPolicy = QueueDependencyPolicy::Previous;
                     submission.commandPool = post.commandPool;
                     submission.commandBuffer = post.commandBuffer;
@@ -4285,7 +4586,7 @@ namespace NLS::Render::Context
                 std::vector<Detail::ThreadedCommandSubmissionUnit> submissions;
                 std::unordered_map<uint64_t, uint64_t> remappedOrders;
                 std::unordered_map<uint64_t, uint64_t> releaseOrders;
-                std::unordered_set<RHI::RHICommandBuffer*> releaseBuffers;
+                std::unordered_set<RHICommandBuffer*> releaseBuffers;
                 for (auto& submission : translatedBatch.submissions)
                 {
                     const auto unit = std::find_if(orderedRecordedWorkUnits.begin(), orderedRecordedWorkUnits.end(),
@@ -4296,7 +4597,7 @@ namespace NLS::Render::Context
                         const auto& release = *(*unit)->queueRelease;
                         Detail::ThreadedCommandSubmissionUnit prerequisite;
                         prerequisite.submissionOrder = submissions.size();
-                        prerequisite.queueType = RHI::QueueType::Graphics;
+                        prerequisite.queueType = QueueType::Graphics;
                         prerequisite.queueDependencyPolicy = QueueDependencyPolicy::LastCompute;
                         prerequisite.commandPool = release.commandPool;
                         prerequisite.commandBuffer = release.commandBuffer;
@@ -4337,18 +4638,23 @@ namespace NLS::Render::Context
         }
     }
 
-    Render::RHI::RHIFrameContext* Detail::BeginThreadedRhiFrame(
+    Render::RHIFrameContext* Detail::BeginThreadedRhiFrame(
         DriverImpl& impl,
         const RenderScenePackage& renderScenePackage,
         const size_t frameContextIndex,
         RhiSubmissionFrame* submissionFrame,
-        Render::RHI::ResourceStateTrackerStats* preResetTrackerStats,
-        Render::RHI::DescriptorAllocatorStats* descriptorStats,
+        Render::ResourceStateTrackerStats* preResetTrackerStats,
+        Render::DescriptorAllocatorStats* descriptorStats,
         uint64_t* resourceLeaseGeneration,
         const std::shared_ptr<Detail::RhiFrameQueueOperationTelemetry>& queueTelemetry,
         const std::shared_ptr<Detail::ThreadedSwapchainAcquisition>& swapchainAcquisition)
     {
         NLS_PROFILE_SCOPE();
+        // The target swapchain travels with the frame: consulting a mutable active window here
+        // would let a second native window claim a frame that is still in flight.
+        const auto frameSwapchain = renderScenePackage.targetSwapchain != nullptr
+            ? renderScenePackage.targetSwapchain
+            : ActivePlatformSwapchain(impl);
         if (impl.explicitDevice == nullptr || impl.GetFrameContextCount() == 0u)
         {
             // Silent rejection here makes a blanket "every later frame failed"
@@ -4388,15 +4694,15 @@ namespace NLS::Render::Context
             submissionFrame->asyncComputeCandidateWorkloadCount =
                 ResolveAsyncComputeCandidateWorkloadCount(renderScenePackage);
 
-            auto graphicsQueue = impl.explicitDevice->GetQueue(Render::RHI::QueueType::Graphics);
-            auto computeQueue = impl.explicitDevice->GetQueue(Render::RHI::QueueType::Compute);
+            auto graphicsQueue = impl.explicitDevice->GetQueue(Render::QueueType::Graphics);
+            auto computeQueue = impl.explicitDevice->GetQueue(Render::QueueType::Compute);
             submissionFrame->asyncComputeQueueAvailable =
                 graphicsQueue != nullptr &&
                 computeQueue != nullptr &&
                 graphicsQueue.get() != computeQueue.get();
         }
 
-        std::shared_ptr<Render::RHI::RHIFence> retirementFence;
+        std::shared_ptr<Render::RHIFence> retirementFence;
         {
             std::lock_guard retirementLock(impl.frameResourceRetirementMutex);
             const auto* slot = impl.frameResourceSlots->PeekSlot(frameContextIndex);
@@ -4461,6 +4767,14 @@ namespace NLS::Render::Context
                 }
             }
             {
+                NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::ResetAuxiliaryCommandPools");
+                for (const auto& resources : frameContext.auxiliaryCommandResources)
+                {
+                    if (resources.pool) resources.pool->Reset();
+                    if (resources.buffer) resources.buffer->Reset();
+                }
+            }
+            {
                 NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::ResetChildCommandPools");
                 for (const auto& childCommandPool : frameContext.childCommandPools)
                 {
@@ -4475,7 +4789,7 @@ namespace NLS::Render::Context
         }
 
         if (preResetTrackerStats != nullptr)
-            *preResetTrackerStats = Render::RHI::ResourceStateTrackerStats{};
+            *preResetTrackerStats = Render::ResourceStateTrackerStats{};
         if (frameContext.resourceStateTracker != nullptr)
         {
             NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::ResetResourceStateTracker");
@@ -4489,7 +4803,7 @@ namespace NLS::Render::Context
         }
 
         if (descriptorStats != nullptr)
-            *descriptorStats = Render::RHI::DescriptorAllocatorStats{};
+            *descriptorStats = Render::DescriptorAllocatorStats{};
         if (frameContext.descriptorAllocator != nullptr)
         {
             NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::BeginDescriptorAllocatorFrame");
@@ -4509,7 +4823,7 @@ namespace NLS::Render::Context
         frameContext.swapchainBackbufferView = nullptr;
         frameContext.explicitReadbackTexture = nullptr;
         frameContext.explicitReadbackTextureGeneration = 0u;
-        if (renderScenePackage.targetsSwapchain && impl.explicitSwapchain != nullptr)
+        if (renderScenePackage.targetsSwapchain && frameSwapchain != nullptr)
         {
             if (swapchainAcquisition != nullptr)
             {
@@ -4520,7 +4834,7 @@ namespace NLS::Render::Context
                 auto acquisition = swapchainAcquisition;
                 acquisition->laneOperation = RhiCommandListExecutor::Get().EnqueueOnSubmitLane(
                     "RHIFrame::AcquireSwapchainImage",
-                    [acquisition, frameContextPtr = &frameContext, implPtr = &impl]
+                    [acquisition, frameContextPtr = &frameContext, implPtr = &impl, frameSwapchain]
                     {
                         NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::AcquireNextImage");
                         // The swapchain can be rebuilt between enqueue and execution: a
@@ -4528,11 +4842,11 @@ namespace NLS::Render::Context
                         // VK_ERROR_OUT_OF_DATE_KHR) destroys the handle this frame was
                         // published against. Acquire from whatever the driver owns now so
                         // the lane never touches a destroyed swapchain.
-                        const auto swapchain = implPtr->explicitSwapchain;
+                        const auto swapchain = frameSwapchain;
                         if (swapchain == nullptr)
                         {
-                            RHI::RHIQueueOperationResult result;
-                            result.code = RHI::RHIQueueOperationStatusCode::InvalidArgument;
+                            RHIQueueOperationResult result;
+                            result.code = RHIQueueOperationStatusCode::InvalidArgument;
                             result.message = "swapchain is unavailable for image acquisition";
                             return result;
                         }
@@ -4545,38 +4859,38 @@ namespace NLS::Render::Context
                             acquisition->backbufferView =
                                 swapchain->GetBackbufferView(acquiredImage->imageIndex);
                             acquisition->hasImage = true;
-                            return RHI::RHIQueueOperationResult {};
+                            return RHIQueueOperationResult {};
                         }
                         // No image means the swapchain the acquire ran against no longer
                         // matched the surface. Reporting success here silently produced a
                         // null backbuffer view later, so fail the frame with the real
                         // reason and let the resize path rebuild the swapchain.
-                        RHI::RHIQueueOperationResult result;
-                        result.code = RHI::RHIQueueOperationStatusCode::SwapchainOutOfDate;
+                        RHIQueueOperationResult result;
+                        result.code = RHIQueueOperationStatusCode::SwapchainOutOfDate;
                         result.message = "swapchain image acquisition returned no image";
                         return result;
                     });
                 acquisition->enqueued = true;
                 frameContext.explicitReadbackTexture =
-                    Render::FrameGraph::ResolveFrameReadbackTexture(&renderScenePackage, &frameContext);
+                    Render::ResolveFrameReadbackTexture(&renderScenePackage, &frameContext);
                 frameContext.explicitReadbackTextureGeneration =
-                    Render::FrameGraph::ResolveFrameReadbackTextureGeneration(&renderScenePackage, &frameContext);
+                    Render::ResolveFrameReadbackTextureGeneration(&renderScenePackage, &frameContext);
                 if (impl.renderDocCaptureController != nullptr)
                 {
                     impl.renderDocCaptureController->OnPreFrame(
                         renderScenePackage.targetsSwapchain,
-                        Render::FrameGraph::HasExternalSceneOutput(renderScenePackage));
+                        Render::HasExternalSceneOutput(renderScenePackage));
                 }
                 return &frameContext;
             }
 
-            std::optional<Render::RHI::RHIAcquiredImage> acquiredImage;
-            std::shared_ptr<Render::RHI::RHITextureView> backbufferView;
+            std::optional<Render::RHIAcquiredImage> acquiredImage;
+            std::shared_ptr<Render::RHITextureView> backbufferView;
             // DX12's current image advances at Present. Acquire shares the FIFO
             // with earlier submissions and presents before workers use its view.
             const auto acquireResult = RhiCommandListExecutor::Get().RunOnSubmitLane(
                 "RHIFrame::AcquireSwapchainImage",
-                [&, swapchain = impl.explicitSwapchain]
+                [&, swapchain = frameSwapchain]
                 {
                     NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::AcquireNextImage");
                     acquiredImage = swapchain->AcquireNextImage(
@@ -4584,7 +4898,7 @@ namespace NLS::Render::Context
                         frameContext.frameFence);
                     if (acquiredImage.has_value())
                         backbufferView = swapchain->GetBackbufferView(acquiredImage->imageIndex);
-                    return Render::RHI::RHIQueueOperationResult {};
+                    return Render::RHIQueueOperationResult {};
                 });
             if (!RecordQueueOperationResult(
                 impl, acquireResult, "RHIFrame::AcquireSwapchainImage", queueTelemetry))
@@ -4614,15 +4928,15 @@ namespace NLS::Render::Context
             }
         }
         frameContext.explicitReadbackTexture =
-            Render::FrameGraph::ResolveFrameReadbackTexture(&renderScenePackage, &frameContext);
+            Render::ResolveFrameReadbackTexture(&renderScenePackage, &frameContext);
         frameContext.explicitReadbackTextureGeneration =
-            Render::FrameGraph::ResolveFrameReadbackTextureGeneration(&renderScenePackage, &frameContext);
+            Render::ResolveFrameReadbackTextureGeneration(&renderScenePackage, &frameContext);
 
         if (impl.renderDocCaptureController != nullptr)
         {
             impl.renderDocCaptureController->OnPreFrame(
                 renderScenePackage.targetsSwapchain,
-                Render::FrameGraph::HasExternalSceneOutput(renderScenePackage));
+                Render::HasExternalSceneOutput(renderScenePackage));
         }
 
         return &frameContext;
@@ -4645,7 +4959,7 @@ namespace NLS::Render::Context
             return true;
 
         DriverImpl& impl = *execution->impl;
-        Render::RHI::RHIFrameContext& frameContext = *execution->frameContext;
+        Render::RHIFrameContext& frameContext = *execution->frameContext;
         NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::ResolveSwapchainAcquisition");
         const auto laneResult = RhiCommandListExecutor::Get().WaitForSubmitLaneOperation(
             acquisition.laneOperation, "RHIFrame::AcquireSwapchainImage");
@@ -4714,7 +5028,10 @@ namespace NLS::Render::Context
 
         frameContext.hasAcquiredSwapchainImage = acquisition.hasImage;
         frameContext.swapchainImageIndex = acquisition.hasImage ? acquisition.imageIndex : 0u;
-        frameContext.swapchainBackbufferView = acquisition.backbufferView;
+        // Transfer the acquired view to the frame context. Keeping a second
+        // shared reference in the async acquisition object can outlive the frame
+        // through the submit-lane completion state and block DXGI ResizeBuffers.
+        frameContext.swapchainBackbufferView = std::move(acquisition.backbufferView);
         if (frameContext.swapchainBackbufferView != nullptr)
         {
             SeedAcquiredSwapchainBackbufferState(frameContext);
@@ -4724,9 +5041,9 @@ namespace NLS::Render::Context
                 execution->renderScenePackage.renderWidth,
                 execution->renderScenePackage.renderHeight);
         }
-        frameContext.explicitReadbackTexture = Render::FrameGraph::ResolveFrameReadbackTexture(
+        frameContext.explicitReadbackTexture = Render::ResolveFrameReadbackTexture(
             &execution->renderScenePackage, &frameContext);
-        frameContext.explicitReadbackTextureGeneration = Render::FrameGraph::ResolveFrameReadbackTextureGeneration(
+        frameContext.explicitReadbackTextureGeneration = Render::ResolveFrameReadbackTextureGeneration(
             &execution->renderScenePackage, &frameContext);
         return true;
     }
@@ -4744,8 +5061,8 @@ namespace NLS::Render::Context
 
     size_t Detail::RecordPendingUiRgba8TextureUploads(
         DriverImpl& impl,
-        Render::RHI::RHIFrameContext& frameContext,
-        Render::RHI::RHICommandBuffer& commandBuffer)
+        Render::RHIFrameContext& frameContext,
+        Render::RHICommandBuffer& commandBuffer)
     {
         auto publishResult = [&impl](
             uint64_t requestId,
@@ -4754,7 +5071,7 @@ namespace NLS::Render::Context
             DriverImpl::CompletedUiRgba8TextureUpload result)
         {
             ScopedArtifactTelemetry publishTelemetry {
-                ::NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailTextureUploadPublish,
+                ::NLS::Core::ArtifactLoadTelemetryStage::ThumbnailTextureUploadPublish,
                 std::chrono::steady_clock::now(),
                 byteCount,
                 debugName
@@ -4793,8 +5110,8 @@ namespace NLS::Render::Context
 
             const auto status = recorded.completion != nullptr
                 ? recorded.completion->Poll()
-                : Render::RHI::RHICompletionStatus{ Render::RHI::RHICompletionStatusCode::Success, {} };
-            if (status.code == Render::RHI::RHICompletionStatusCode::Pending)
+                : Render::RHICompletionStatus{ Render::RHICompletionStatusCode::Success, {} };
+            if (status.code == Render::RHICompletionStatusCode::Pending)
             {
                 stillPendingUploads.push_back(std::move(recorded));
                 continue;
@@ -4859,11 +5176,11 @@ namespace NLS::Render::Context
         size_t recordedCount = 0u;
         for (auto& request : pendingUploads)
         {
-            const auto* formatDescriptor = Render::RHI::GetTextureFormatDescriptor(request.format);
-            const uint32_t formatRowPitch = Render::RHI::CalculateTextureRowPitch(
+            const auto* formatDescriptor = Render::GetTextureFormatDescriptor(request.format);
+            const uint32_t formatRowPitch = Render::CalculateTextureRowPitch(
                 request.format,
                 request.width);
-            const uint32_t formatSlicePitch = Render::RHI::CalculateTextureSlicePitch(
+            const uint32_t formatSlicePitch = Render::CalculateTextureSlicePitch(
                 request.format,
                 request.width,
                 request.height,
@@ -4905,10 +5222,10 @@ namespace NLS::Render::Context
                 continue;
             }
             if (atlasUpload &&
-                (request.format != Render::RHI::TextureFormat::RGBA8 ||
+                (request.format != Render::TextureFormat::RGBA8 ||
                  request.rowPitch != 0u && request.rowPitch < request.width * 4u ||
                  request.slicePitch != 0u && request.slicePitch < request.width * request.height * 4u ||
-                 request.atlasPageSize != 2048u ||
+                 request.atlasPageSize == 0u ||
                  request.atlasX > request.atlasPageSize ||
                  request.atlasY > request.atlasPageSize ||
                  request.width > request.atlasPageSize - request.atlasX ||
@@ -4926,14 +5243,30 @@ namespace NLS::Render::Context
             }
 
             ScopedArtifactTelemetry uploadTelemetry {
-                ::NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailTextureUpload,
+                ::NLS::Core::ArtifactLoadTelemetryStage::ThumbnailTextureUpload,
                 std::chrono::steady_clock::now(),
                 expectedBytes,
                 debugName
             };
 
-            std::shared_ptr<Render::RHI::RHITexture> texture;
-            std::shared_ptr<Render::RHI::RHITextureView> textureView;
+            std::shared_ptr<Render::RHITexture> texture;
+            std::shared_ptr<Render::RHITextureView> textureView;
+            if (request.targetTexture != nullptr)
+            {
+                texture = request.targetTexture;
+                textureView = request.targetTextureView;
+                const auto extent = texture->GetDesc().extent;
+                if (request.targetX > extent.width || request.targetY > extent.height ||
+                    request.width > extent.width - request.targetX ||
+                    request.height > extent.height - request.targetY)
+                {
+                    publishResult(request.requestId, expectedBytes, debugName, {
+                        false, nullptr, nullptr, request.width, request.height,
+                        "UI atlas update region is outside the target texture"
+                    });
+                    continue;
+                }
+            }
             if (atlasUpload)
             {
                 const uint64_t deviceIdentity = impl.explicitDevice->GetCacheIdentity();
@@ -4964,23 +5297,23 @@ namespace NLS::Render::Context
                 }
                 else
                 {
-                    Render::RHI::RHITextureDesc textureDesc{};
+                    Render::RHITextureDesc textureDesc{};
                     textureDesc.extent.width = textureWidth;
                     textureDesc.extent.height = textureHeight;
                     textureDesc.extent.depth = 1u;
-                    textureDesc.dimension = Render::RHI::TextureDimension::Texture2D;
+                    textureDesc.dimension = Render::TextureDimension::Texture2D;
                     textureDesc.format = request.format;
                     textureDesc.colorSpace = request.colorSpace;
                     textureDesc.usage =
-                        Render::RHI::TextureUsageFlags::Sampled |
-                        Render::RHI::TextureUsageFlags::CopyDst;
-                    textureDesc.memoryUsage = Render::RHI::MemoryUsage::GPUOnly;
+                        Render::TextureUsageFlags::Sampled |
+                        Render::TextureUsageFlags::CopyDst;
+                    textureDesc.memoryUsage = Render::MemoryUsage::GPUOnly;
                     textureDesc.debugName = request.atlasPageKey;
                     texture = impl.explicitDevice->CreateTexture(textureDesc);
                     if (texture != nullptr)
                     {
-                        Render::RHI::RHITextureViewDesc viewDesc;
-                        viewDesc.viewType = Render::RHI::TextureViewType::Texture2D;
+                        Render::RHITextureViewDesc viewDesc;
+                        viewDesc.viewType = Render::TextureViewType::Texture2D;
                         viewDesc.format = request.format;
                         viewDesc.colorSpace = request.colorSpace;
                         viewDesc.subresourceRange = { 0u, 1u, 0u, 1u };
@@ -5005,23 +5338,23 @@ namespace NLS::Render::Context
             if (texture == nullptr)
             {
                 ScopedArtifactTelemetry createTelemetry {
-                    ::NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailTextureUploadCreate,
+                    ::NLS::Core::ArtifactLoadTelemetryStage::ThumbnailTextureUploadCreate,
                     std::chrono::steady_clock::now(),
                     expectedBytes,
                     debugName
                 };
 
-                Render::RHI::RHITextureDesc textureDesc{};
+                Render::RHITextureDesc textureDesc{};
                 textureDesc.extent.width = textureWidth;
                 textureDesc.extent.height = textureHeight;
                 textureDesc.extent.depth = 1u;
-                textureDesc.dimension = Render::RHI::TextureDimension::Texture2D;
+                textureDesc.dimension = Render::TextureDimension::Texture2D;
                 textureDesc.format = request.format;
                 textureDesc.colorSpace = request.colorSpace;
                 textureDesc.usage =
-                    Render::RHI::TextureUsageFlags::Sampled |
-                    Render::RHI::TextureUsageFlags::CopyDst;
-                textureDesc.memoryUsage = Render::RHI::MemoryUsage::GPUOnly;
+                    Render::TextureUsageFlags::Sampled |
+                    Render::TextureUsageFlags::CopyDst;
+                textureDesc.memoryUsage = Render::MemoryUsage::GPUOnly;
                 textureDesc.debugName = debugName;
                 texture = impl.explicitDevice->CreateTexture(textureDesc);
             }
@@ -5042,7 +5375,7 @@ namespace NLS::Render::Context
             std::vector<uint8_t> uploadPixels;
             {
                 ScopedArtifactTelemetry preparePixelsTelemetry {
-                    ::NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailTextureUploadPreparePixels,
+                    ::NLS::Core::ArtifactLoadTelemetryStage::ThumbnailTextureUploadPreparePixels,
                     std::chrono::steady_clock::now(),
                     expectedBytes,
                     debugName
@@ -5060,17 +5393,17 @@ namespace NLS::Render::Context
                 }
             }
 
-            if (!atlasUpload)
+            if (!atlasUpload && textureView == nullptr)
             {
                 ScopedArtifactTelemetry viewTelemetry {
-                    ::NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailTextureUploadCreateView,
+                    ::NLS::Core::ArtifactLoadTelemetryStage::ThumbnailTextureUploadCreateView,
                     std::chrono::steady_clock::now(),
                     expectedBytes,
                     debugName
                 };
 
-                Render::RHI::RHITextureViewDesc viewDesc;
-                viewDesc.viewType = Render::RHI::TextureViewType::Texture2D;
+                Render::RHITextureViewDesc viewDesc;
+                viewDesc.viewType = Render::TextureViewType::Texture2D;
                 viewDesc.format = request.format;
                 viewDesc.colorSpace = request.colorSpace;
                 viewDesc.subresourceRange = { 0u, 1u, 0u, 1u };
@@ -5090,7 +5423,7 @@ namespace NLS::Render::Context
                 continue;
             }
 
-            Render::RHI::UploadTextureRequest uploadRequest;
+            Render::UploadTextureRequest uploadRequest;
             uploadRequest.destination = texture;
             uploadRequest.data = uploadPixels.data();
             uploadRequest.dataSize = uploadPixels.size();
@@ -5099,22 +5432,26 @@ namespace NLS::Render::Context
             uploadRequest.rowPitch = uploadRowPitch;
             uploadRequest.slicePitch = uploadRowPitch * sourceRowCount;
             uploadRequest.textureOffset = atlasUpload
-                ? Render::RHI::RHIOffset3D {
+                ? Render::RHIOffset3D {
                     static_cast<int32_t>(request.atlasX),
                     static_cast<int32_t>(request.atlasY),
                     0 }
-                : Render::RHI::RHIOffset3D {};
+                : (request.targetTexture != nullptr
+                    ? Render::RHIOffset3D {
+                        static_cast<int32_t>(request.targetX),
+                        static_cast<int32_t>(request.targetY), 0 }
+                    : Render::RHIOffset3D {});
             uploadRequest.extent = { request.width, request.height, 1u };
             uploadRequest.debugName = debugName;
-            Render::RHI::UploadBatchRequest uploadBatchRequest;
+            Render::UploadBatchRequest uploadBatchRequest;
             uploadBatchRequest.textureUploads.push_back(uploadRequest);
             uploadBatchRequest.completionFence = frameContext.frameFence;
             uploadBatchRequest.requireRecordedBackendWork = true;
             uploadBatchRequest.debugName = debugName;
-            Render::RHI::UploadBatchSubmission uploadResult;
+            Render::UploadBatchSubmission uploadResult;
             {
                 ScopedArtifactTelemetry submitTelemetry {
-                    ::NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailTextureUploadSubmit,
+                    ::NLS::Core::ArtifactLoadTelemetryStage::ThumbnailTextureUploadSubmit,
                     std::chrono::steady_clock::now(),
                     uploadBytes,
                     debugName
@@ -5159,8 +5496,8 @@ namespace NLS::Render::Context
 
     size_t Detail::RecordPendingTextureRuntimeUploads(
         DriverImpl& impl,
-        Render::RHI::RHIFrameContext& frameContext,
-        Render::RHI::RHICommandBuffer& commandBuffer)
+        Render::RHIFrameContext& frameContext,
+        Render::RHICommandBuffer& commandBuffer)
     {
         constexpr size_t kMaxTextureUploadsPerBatch = 8u;
         constexpr size_t kMaxTextureUploadBytesPerBatch = 32u * 1024u * 1024u;
@@ -5193,8 +5530,8 @@ namespace NLS::Render::Context
 
             const auto status = recorded.completion != nullptr
                 ? recorded.completion->Poll()
-                : Render::RHI::RHICompletionStatus { Render::RHI::RHICompletionStatusCode::Success, {} };
-            if (status.code == Render::RHI::RHICompletionStatusCode::Pending)
+                : Render::RHICompletionStatus { Render::RHICompletionStatusCode::Success, {} };
+            if (status.code == Render::RHICompletionStatusCode::Pending)
             {
                 stillPending.push_back(std::move(recorded));
                 continue;
@@ -5238,11 +5575,11 @@ namespace NLS::Render::Context
             return 0u;
 
         std::vector<DriverImpl::PendingTextureRuntimeUpload> deferredUploads;
-        Render::RHI::UploadBatchRequest batchRequest;
+        Render::UploadBatchRequest batchRequest;
         batchRequest.completionFence = frameContext.frameFence;
         batchRequest.requireRecordedBackendWork = true;
         batchRequest.debugName = "TextureRuntimeUploadBatch";
-        std::vector<std::shared_ptr<Render::RHI::RHITexture>> batchTextures;
+        std::vector<std::shared_ptr<Render::RHITexture>> batchTextures;
         std::vector<size_t> batchRequestIds;
         std::vector<size_t> batchByteCounts;
         size_t batchBytes = 0u;
@@ -5270,7 +5607,7 @@ namespace NLS::Render::Context
 
             for (const auto& mip : pending.request.mips)
             {
-                Render::RHI::UploadTextureRequest upload;
+                Render::UploadTextureRequest upload;
                 upload.destination = texture;
                 upload.data = mip.pixels.data();
                 upload.dataSize = mip.pixels.size();
@@ -5392,22 +5729,22 @@ namespace NLS::Render::Context
             {
                 try
                 {
-                    completed.mesh = std::make_unique<Render::Resources::Mesh>(
+                    completed.mesh = std::make_unique<Render::Mesh>(
                         pending.request.vertices,
                         pending.request.indices,
                         pending.request.materialIndex,
-                        Render::Resources::MeshBufferUploadMode::GpuOnly,
+                        Render::MeshBufferUploadMode::GpuOnly,
                         pending.request.boundingSphere);
                     if (completed.mesh != nullptr && !pending.request.lodResources.empty())
                     {
-                        std::vector<std::unique_ptr<Render::Resources::Mesh>> lodMeshes;
+                        std::vector<std::unique_ptr<Render::Mesh>> lodMeshes;
                         std::vector<float> screenSizes {1.0f};
                         lodMeshes.reserve(pending.request.lodResources.size());
                         for (const auto& lod : pending.request.lodResources)
                         {
-                            lodMeshes.push_back(std::make_unique<Render::Resources::Mesh>(
+                            lodMeshes.push_back(std::make_unique<Render::Mesh>(
                                 lod.vertices, lod.indices, lod.materialIndex,
-                                Render::Resources::MeshBufferUploadMode::GpuOnly, lod.boundingSphere));
+                                Render::MeshBufferUploadMode::GpuOnly, lod.boundingSphere));
                             screenSizes.push_back(lod.screenSize);
                         }
                         completed.mesh->SetLODResources(
@@ -5468,7 +5805,7 @@ namespace NLS::Render::Context
             return;
 
         DriverImpl& impl = *execution->impl;
-        Render::RHI::RHIFrameContext& frameContext = *execution->frameContext;
+        Render::RHIFrameContext& frameContext = *execution->frameContext;
         const RenderScenePackage& renderScenePackage = execution->renderScenePackage;
         const size_t frameContextIndex = execution->frameContextIndex;
         Detail::AsyncComputeSubmitPlan* submitPlan = &execution->submitPlan;
@@ -5478,8 +5815,14 @@ namespace NLS::Render::Context
 
         if (frameContext.commandBuffer != nullptr)
         {
+            if (execution->swapchainAcquisition && execution->swapchainAcquisition->enqueued && renderScenePackage.uiDrawDataSnapshot && renderScenePackage.uiDrawDataSnapshot->commandStream)
+            {
+                impl.uiOverlayRenderer.StageCommandStream(
+                    std::static_pointer_cast<const RHIUiCommandStreamSnapshot>(renderScenePackage.uiDrawDataSnapshot->commandStream),
+                    frameContextIndex);
+            }
             const bool hasExternalSceneOutput =
-                Render::FrameGraph::HasExternalSceneOutput(renderScenePackage);
+                Render::HasExternalSceneOutput(renderScenePackage);
             const bool supportsOrderedWorkUnitSubmission =
                 execution->supportsOrderedWorkUnitSubmission;
             const auto noteParallelFallback = [submissionFrame](const char* reason)
@@ -5493,10 +5836,10 @@ namespace NLS::Render::Context
                 supportsOrderedWorkUnitSubmission &&
                 impl.explicitDevice != nullptr &&
                 impl.explicitDevice->GetCapabilities()
-                    .GetFeature(Render::RHI::RHIDeviceFeature::ParallelCommandRecording)
+                    .GetFeature(Render::RHIDeviceFeature::ParallelCommandRecording)
                     .supported &&
                 impl.explicitDevice->GetCapabilities()
-                    .GetFeature(Render::RHI::RHIDeviceFeature::InRenderPassChildCommandBuffers)
+                    .GetFeature(Render::RHIDeviceFeature::InRenderPassChildCommandBuffers)
                     .supported &&
                 frameContext.commandBuffer->CanExecuteChildCommandBuffers();
             const bool packageContainsOrderedSlicedWorkUnits = std::any_of(
@@ -5557,16 +5900,19 @@ namespace NLS::Render::Context
                 inRenderPassChildCommandRecordingReady);
             // Native list types are fixed when pools are created. Resolve the
             // queue once before recording, including when async compute is gated.
-            auto graphicsQueue = impl.explicitDevice->GetQueue(RHI::QueueType::Graphics);
-            auto computeQueue = impl.explicitDevice->GetQueue(RHI::QueueType::Compute);
-            const bool useComputeQueue = Render::Settings::SupportsAsyncComputeFoundation(
+            auto graphicsQueue = impl.explicitDevice->GetQueue(QueueType::Graphics);
+            auto computeQueue = impl.explicitDevice->GetQueue(QueueType::Compute);
+            const bool useComputeQueue = Render::SupportsAsyncComputeFoundation(
                 impl.explicitDevice->GetCapabilities()) &&
                 graphicsQueue != nullptr && computeQueue != nullptr && graphicsQueue != computeQueue;
             if (!useComputeQueue)
                 for (auto& unit : workUnits)
-                    if (unit.commandInput.queueType == RHI::QueueType::Compute)
-                        unit.commandInput.queueType = RHI::QueueType::Graphics;
-            submissionFrame->parallelDrawCommandBatches = BuildParallelDrawCommandBatchMetadata(workUnits);
+                    if (unit.commandInput.queueType == QueueType::Compute)
+                        unit.commandInput.queueType = QueueType::Graphics;
+            {
+                NLS_PROFILE_NAMED_SCOPE("RHIRecord::BuildBatchMetadata");
+                submissionFrame->parallelDrawCommandBatches = BuildParallelDrawCommandBatchMetadata(workUnits);
+            }
             const bool workUnitsContainInRenderPassChildRecording =
                 std::any_of(
                     workUnits.begin(),
@@ -5605,7 +5951,7 @@ namespace NLS::Render::Context
                     impl,
                     frameContext,
                     renderScenePackage,
-                    workUnits,
+                    std::move(workUnits),
                     frameContextIndex,
                     execution);
                 // Workers replay the closed lists after ordered state preparation.
@@ -5730,7 +6076,8 @@ namespace NLS::Render::Context
                     if (!beginMainCommandBufferIfNeeded())
                         continue;
 
-                    const auto effectivePassInput = ResolveSwapchainDepthPassInput(passInput, frameContext);
+                    std::optional<RenderPassCommandInput> resolvedDepthInput;
+                    const auto& effectivePassInput = ResolveSwapchainDepthPassInput(passInput, frameContext, resolvedDepthInput);
                     std::optional<RenderPassCommandInput> preparedUiOverlayPassInput;
                     if (isUiOverlayPass)
                     {
@@ -5814,10 +6161,13 @@ namespace NLS::Render::Context
                     uint64_t recordedDrawCount = 0u;
                     if (isUiOverlayPass)
                     {
-                        const auto uiResult = impl.uiOverlayRenderer.RecordPrepared(
-                            *frameContext.commandBuffer,
-                            *recordablePassInput.uiDrawDataSnapshot,
-                            frameContextIndex);
+                        const auto* uiCommandStream = static_cast<const RHIUiCommandStreamSnapshot*>(
+                            recordablePassInput.uiDrawDataSnapshot->commandStream.get());
+                        const auto uiResult = uiCommandStream != nullptr
+                            ? impl.uiOverlayRenderer.RecordCommandStream(
+                                *frameContext.commandBuffer, *uiCommandStream, frameContextIndex)
+                            : impl.uiOverlayRenderer.RecordPrepared(
+                                *frameContext.commandBuffer, *recordablePassInput.uiDrawDataSnapshot, frameContextIndex);
                         if (!uiResult.success)
                         {
                             frameContext.commandBuffer->EndGpuProfileScope();
@@ -5875,7 +6225,7 @@ namespace NLS::Render::Context
                 submissionFrame->usedTranslationMerge = false;
                 submissionFrame->usedSerialCommandPath = !workUnits.empty();
                 const auto extractionVisibilityInput =
-                    Render::FrameGraph::BuildExtractionVisibilityPassInput(renderScenePackage);
+                    Render::BuildExtractionVisibilityPassInput(renderScenePackage);
                 if (Detail::HasResourceVisibilityTransitions(extractionVisibilityInput) &&
                     beginMainCommandBufferIfNeeded())
                 {
@@ -5897,7 +6247,7 @@ namespace NLS::Render::Context
                     if (frameContext.commandBuffer->IsRecording())
                         frameContext.commandBuffer->End();
                     Detail::ThreadedQueueSubmissionBatch batch;
-                    batch.queueType = Render::RHI::QueueType::Graphics;
+                    batch.queueType = Render::QueueType::Graphics;
                     batch.commandBuffers.push_back(frameContext.commandBuffer);
                     submitPlan->batches.push_back(std::move(batch));
                 }
@@ -5935,7 +6285,7 @@ namespace NLS::Render::Context
             }
             frameContext.commandBuffer->End();
             Detail::ThreadedQueueSubmissionBatch batch;
-            batch.queueType = Render::RHI::QueueType::Graphics;
+            batch.queueType = Render::QueueType::Graphics;
             batch.consumesSwapchainImage = renderScenePackage.targetsSwapchain;
             batch.commandBuffers.push_back(frameContext.commandBuffer);
             submitPlan->batches.push_back(std::move(batch));
@@ -5953,7 +6303,7 @@ namespace NLS::Render::Context
         }
 
         DriverImpl& impl = *execution->impl;
-        Render::RHI::RHIFrameContext& frameContext = *execution->frameContext;
+        Render::RHIFrameContext& frameContext = *execution->frameContext;
         Detail::AsyncComputeSubmitPlan& submitPlan = execution->submitPlan;
         RhiSubmissionFrame& submissionFrame = execution->submissionFrame;
 
@@ -5994,7 +6344,7 @@ namespace NLS::Render::Context
             return;
 
         DriverImpl& impl = *execution->impl;
-        Render::RHI::RHIFrameContext& frameContext = *execution->frameContext;
+        Render::RHIFrameContext& frameContext = *execution->frameContext;
         const RenderScenePackage& renderScenePackage = execution->renderScenePackage;
         Detail::AsyncComputeSubmitPlan& submitPlan = execution->submitPlan;
         RhiSubmissionFrame* submissionFrame = &execution->submissionFrame;
@@ -6033,10 +6383,10 @@ namespace NLS::Render::Context
 
         execution->submissionAttempted = true;
         auto graphicsQueue = impl.explicitDevice != nullptr
-            ? impl.explicitDevice->GetQueue(Render::RHI::QueueType::Graphics)
+            ? impl.explicitDevice->GetQueue(Render::QueueType::Graphics)
             : nullptr;
         auto computeQueue = impl.explicitDevice != nullptr
-            ? impl.explicitDevice->GetQueue(Render::RHI::QueueType::Compute)
+            ? impl.explicitDevice->GetQueue(Render::QueueType::Compute)
             : nullptr;
         bool submissionSucceeded = true;
         bool submittedGpuWorkMayNeedFenceConfirmation = false;
@@ -6061,7 +6411,7 @@ namespace NLS::Render::Context
         size_t firstSwapchainConsumingBatchIndex = submitPlan.batches.size();
         for (size_t batchIndex = 0u; batchIndex < submitPlan.batches.size(); ++batchIndex)
         {
-            if (submitPlan.batches[batchIndex].queueType != Render::RHI::QueueType::Graphics)
+            if (submitPlan.batches[batchIndex].queueType != Render::QueueType::Graphics)
                 continue;
 
             if (firstGraphicsBatchIndex == submitPlan.batches.size())
@@ -6083,13 +6433,13 @@ namespace NLS::Render::Context
         {
             NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::SubmitBatch");
             auto& batch = submitPlan.batches[batchIndex];
-            auto queue = batch.queueType == Render::RHI::QueueType::Compute
+            auto queue = batch.queueType == Render::QueueType::Compute
                 ? computeQueue
                 : graphicsQueue;
             if (queue == nullptr)
                 continue;
 
-            Render::RHI::RHISubmitDesc submitDesc;
+            Render::RHISubmitDesc submitDesc;
             submitDesc.commandBuffers = batch.commandBuffers;
             submitDesc.waitSemaphores = batch.waitSemaphores;
             submitDesc.signalSemaphores = batch.signalSemaphores;
@@ -6102,9 +6452,17 @@ namespace NLS::Render::Context
             }
 
             const bool hasExternalSceneOutput =
-                Render::FrameGraph::HasExternalSceneOutput(renderScenePackage);
+                Render::HasExternalSceneOutput(renderScenePackage);
             const bool isLastBatch = batchIndex + 1u == submitPlan.batches.size();
             const bool isLastGraphicsBatch = batchIndex == lastGraphicsBatchIndex;
+            if (isLastGraphicsBatch)
+            {
+                for (const auto& request : renderScenePackage.postSubmitTextureReadbacks)
+                {
+                    if (request.resolveCommands)
+                        submitDesc.commandBuffers.push_back(request.resolveCommands);
+                }
+            }
             const bool signalRenderFinished =
                 (renderScenePackage.targetsSwapchain || hasExternalSceneOutput) &&
                 isLastGraphicsBatch &&
@@ -6117,8 +6475,8 @@ namespace NLS::Render::Context
                 renderScenePackage.targetsSwapchain &&
                 isLastGraphicsBatch &&
                 frameContext.hasAcquiredSwapchainImage &&
-                impl.explicitSwapchain != nullptr &&
-                batch.queueType == Render::RHI::QueueType::Graphics;
+                (renderScenePackage.targetSwapchain != nullptr || ActivePlatformSwapchain(impl) != nullptr) &&
+                batch.queueType == Render::QueueType::Graphics;
             const bool signalFrameFenceOnPresent =
                 shouldPresentAfterThisBatch &&
                 isLastBatch;
@@ -6131,6 +6489,14 @@ namespace NLS::Render::Context
                 submitDesc.signalFence != nullptr;
             {
                 const auto submitResult = RhiCommandListExecutor::Get().SubmitNative(queue, submitDesc);
+                if (execution->debugCapture && submitResult.Succeeded())
+                {
+                    for (const auto& buffer : submitDesc.commandBuffers)
+                    {
+                        if (buffer)
+                            FrameDebugCaptureStore::Instance().SubmitRecording(execution->debugCapture, buffer->GetNativeCommandBuffer().handle, batch.queueType);
+                    }
+                }
                 if (submitResult.Succeeded() && execution->usesRecordedParallelBatch)
                 {
                     const auto& recorded = execution->recordedParallelBatch;
@@ -6154,7 +6520,7 @@ namespace NLS::Render::Context
                     execution->frameFenceSignalMayHaveBeenQueued = true;
                 }
                 execution->deviceLostDuringSubmit |=
-                    submitResult.code == Render::RHI::RHIQueueOperationStatusCode::DeviceLost;
+                    submitResult.code == Render::RHIQueueOperationStatusCode::DeviceLost;
                 execution->submittedGpuWorkMayNeedFenceConfirmation |= submitResult.Succeeded() ||
                     submitResult.mayHaveQueuedGpuWork;
                 const bool submitted = RecordQueueOperationResult(
@@ -6185,6 +6551,11 @@ namespace NLS::Render::Context
             }
         }
 
+        if (execution->debugCapture)
+        {
+            FrameDebugCaptureStore::Instance().EndSubmission(execution->debugCapture, execution->submissionSucceeded);
+            execution->debugCapture = 0;
+        }
         if (submissionFrame != nullptr)
             submissionFrame->retirementFenceWaited = false;
     }
@@ -6197,7 +6568,7 @@ namespace NLS::Render::Context
             return;
 
         DriverImpl& impl = *execution->impl;
-        Render::RHI::RHIFrameContext& frameContext = *execution->frameContext;
+        Render::RHIFrameContext& frameContext = *execution->frameContext;
 
         // The acquired image belongs to this frame until Present transfers ownership.
         BeginPostSubmitTextureReadbacks(impl, execution->renderScenePackage, frameContext,
@@ -6215,8 +6586,8 @@ namespace NLS::Render::Context
         if (impl.renderDocCaptureController != nullptr)
             impl.renderDocCaptureController->OnPrePresent();
 
-        Render::RHI::RHIPresentDesc presentDesc;
-        presentDesc.swapchain = impl.explicitSwapchain;
+        Render::RHIPresentDesc presentDesc;
+        presentDesc.swapchain = execution->renderScenePackage.targetSwapchain != nullptr ? execution->renderScenePackage.targetSwapchain : ActivePlatformSwapchain(impl);
         const int previewVsync=impl.previewPresentVsync.load(std::memory_order_acquire);
         if(previewVsync>=0)presentDesc.vsyncOverride=previewVsync!=0;
         if(presentDesc.swapchain)impl.effectivePresentVsync.store(
@@ -6235,15 +6606,17 @@ namespace NLS::Render::Context
         bool presented = false;
         {
             auto graphicsQueue = impl.explicitDevice != nullptr
-                ? impl.explicitDevice->GetQueue(Render::RHI::QueueType::Graphics)
+                ? impl.explicitDevice->GetQueue(Render::QueueType::Graphics)
                 : nullptr;
             if (graphicsQueue == nullptr)
                 return;
             const auto presentResult = RhiCommandListExecutor::Get().PresentNative(graphicsQueue, presentDesc);
+            if (presentResult.Succeeded())
+                impl.successfulPresentationCount.fetch_add(1u, std::memory_order_relaxed);
             if (presentDesc.signalFence != nullptr && presentResult.frameFenceSignalQueued)
                 execution->frameFenceSignalMayHaveBeenQueued = true;
             execution->deviceLostDuringSubmit |=
-                presentResult.code == Render::RHI::RHIQueueOperationStatusCode::DeviceLost;
+                presentResult.code == Render::RHIQueueOperationStatusCode::DeviceLost;
             execution->submittedGpuWorkMayNeedFenceConfirmation |= presentResult.Succeeded() ||
                 presentResult.mayHaveQueuedGpuWork;
                 presented = RecordQueueOperationResult(
@@ -6303,6 +6676,8 @@ namespace NLS::Render::Context
                     keepAlive.push_back(post->commands);
                 for (const auto& request : execution->renderScenePackage.postSubmitTextureReadbacks)
                 {
+                    if (request.resolveCommands)
+                        keepAlive.push_back(request.resolveCommands);
                     if (request.texture != nullptr)
                         keepAlive.push_back(request.texture);
                     if (request.destinationKeepAlive != nullptr)
@@ -6315,7 +6690,7 @@ namespace NLS::Render::Context
         }
         if (mustQuarantineResources && !execution->mustQuarantineFrameScopedResources)
         {
-            Render::RHI::RHIQueueOperationResult quarantineResult;
+            Render::RHIQueueOperationResult quarantineResult;
             quarantineResult.mayHaveQueuedGpuWork = true;
             quarantineResult.message = "threaded submit has no reliable frame retirement fence";
             MarkQueuedGpuWorkWithoutRetirementFence(
@@ -6468,7 +6843,7 @@ namespace NLS::Render::Context
             telemetry.deviceLostReason = frame.deviceLostReason;
             telemetry.unsafeGpuWorkQuarantined = frame.unsafeGpuWorkQuarantined;
             telemetry.unsafeGpuWorkQuarantineReason = frame.unsafeGpuWorkQuarantineReason;
-            telemetry.retirementState = Data::FrameRetirementState::Ready;
+            telemetry.retirementState = FrameRetirementState::Ready;
         }
 
         if (impl.frameLatency != nullptr)
@@ -6509,12 +6884,12 @@ namespace NLS::Render::Context
         // to finalize. This preserves the pre-graph behaviour for begin-frame failures.
         if (execution->frameContext != nullptr)
         {
-            Render::RHI::RHIFrameContext& frameContext = *execution->frameContext;
+            Render::RHIFrameContext& frameContext = *execution->frameContext;
             if (impl.renderDocCaptureController != nullptr)
             {
                 impl.renderDocCaptureController->OnPostFrame(
                     execution->renderScenePackage.targetsSwapchain,
-                    Render::FrameGraph::HasExternalSceneOutput(execution->renderScenePackage));
+                    Render::HasExternalSceneOutput(execution->renderScenePackage));
             }
 
             if (execution->framePrepared)
@@ -6623,6 +6998,7 @@ namespace NLS::Render::Context
 
     bool DispatchPreparedRhiBatch(const ThreadedRhiSubmissionExecutionPtr& execution)
     {
+        NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::DispatchPreparedBatch");
         DriverImpl& impl = *execution->impl;
 
         // Normally the recording step already bound the backbuffer. This covers the
@@ -6669,11 +7045,13 @@ namespace NLS::Render::Context
         batch.submitSignalsFences = false;
         batch.retirementFence = execution->frameContext->frameFence;
         batch.onComplete = [execution] { Detail::NotifyThreadedWorkers(*execution->impl); };
+        batch.publishSubmitProgressBeforePresent = true;
+        batch.onSubmitProgress = [execution] { Detail::NotifyThreadedWorkers(*execution->impl); };
         batch.requestsPresent = execution->renderScenePackage.targetsSwapchain &&
             execution->frameContext != nullptr && execution->frameContext->hasAcquiredSwapchainImage;
         for (const auto* unit : units)
             batch.commandLists.push_back(unit->commands);
-        batch.acquireCommandBuffer = [execution, units](const size_t index, RHI::QueueType, uint64_t)
+        batch.acquireCommandBuffer = [execution, units](const size_t index, QueueType, uint64_t)
         {
             auto* unit = units.at(index);
             if ((unit->workUnit.eligibleForParallelRecording || unit->workUnit.eligibleForParallelTranslation) &&
@@ -6695,11 +7073,11 @@ namespace NLS::Render::Context
                 frame.usedSerialCommandPath = !frame.usedParallelCommandPath;
             }
             QueueSubmitThreadedRhiSubmission(execution);
-            RHI::RHIQueueOperationResult result;
+            RHIQueueOperationResult result;
             if (!execution->submissionSucceeded)
             {
                 result.code = execution->deviceLostDuringSubmit
-                    ? RHI::RHIQueueOperationStatusCode::DeviceLost : RHI::RHIQueueOperationStatusCode::BackendFailure;
+                    ? RHIQueueOperationStatusCode::DeviceLost : RHIQueueOperationStatusCode::BackendFailure;
                 result.message = execution->failureReason.empty()
                     ? execution->submissionFrame.currentFrameLastQueueOperationFailure : execution->failureReason;
             }
@@ -6710,11 +7088,11 @@ namespace NLS::Render::Context
         batch.present = [execution](const auto&)
         {
             PresentThreadedRhiSubmission(execution);
-            RHI::RHIQueueOperationResult result;
+            RHIQueueOperationResult result;
             if (!execution->submissionSucceeded)
             {
                 result.code = execution->deviceLostDuringSubmit
-                    ? RHI::RHIQueueOperationStatusCode::DeviceLost : RHI::RHIQueueOperationStatusCode::BackendFailure;
+                    ? RHIQueueOperationStatusCode::DeviceLost : RHIQueueOperationStatusCode::BackendFailure;
                 result.message = execution->failureReason;
             }
             result.mayHaveQueuedGpuWork = execution->submittedGpuWorkMayNeedFenceConfirmation;
@@ -6741,6 +7119,7 @@ namespace NLS::Render::Context
 
     void CompletePreparedRhiFrame(const ThreadedRhiSubmissionExecutionPtr& execution)
     {
+        NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::CompletePreparedFrame");
         if (!execution->rhiDispatched || !execution->rhiCompletion.Succeeded())
         {
             if (execution->failureReason.empty() && execution->rhiDispatched)
@@ -6769,7 +7148,7 @@ namespace NLS::Render::Context
 
     void Detail::ExecuteThreadedSubmitPlan(
         DriverImpl& impl,
-        Render::RHI::RHIFrameContext& frameContext,
+        Render::RHIFrameContext& frameContext,
         const RenderScenePackage& renderScenePackage,
         AsyncComputeSubmitPlan& submitPlan,
         RhiSubmissionFrame* submissionFrame,
@@ -6835,7 +7214,7 @@ namespace NLS::Render::Context
                 impl.uiRenderFinishedValue = 0u;
             }
             const auto externalOutputSummary =
-                Render::FrameGraph::BuildExternalSceneOutputSummary(renderScenePackage);
+                Render::BuildExternalSceneOutputSummary(renderScenePackage);
             RhiSubmissionFrame& submissionFrame = execution->submissionFrame;
             submissionFrame.frameId = renderScenePackage.frameId;
             submissionFrame.uiOverlaySnapshotFrameId =
@@ -6843,17 +7222,17 @@ namespace NLS::Render::Context
             submissionFrame.offscreenOnly = renderScenePackage.targetsSwapchain == false;
             submissionFrame.usedExternalOutputBridge = externalOutputSummary.hasExternalOutput;
             submissionFrame.externalOutputTextureCount =
-                Render::FrameGraph::CountExternalSceneOutputSampledTextures(renderScenePackage);
+                Render::CountExternalSceneOutputSampledTextures(renderScenePackage);
 
             const bool parallelCommandRecordingSupported =
                 impl.explicitDevice != nullptr &&
                 impl.explicitDevice->GetCapabilities()
-                    .GetFeature(Render::RHI::RHIDeviceFeature::ParallelCommandRecording)
+                    .GetFeature(Render::RHIDeviceFeature::ParallelCommandRecording)
                     .supported;
             const bool parallelCommandTranslationSupported =
                 impl.explicitDevice != nullptr &&
                 impl.explicitDevice->GetCapabilities()
-                    .GetFeature(Render::RHI::RHIDeviceFeature::ParallelCommandTranslation)
+                    .GetFeature(Render::RHIDeviceFeature::ParallelCommandTranslation)
                     .supported;
             execution->supportsOrderedWorkUnitSubmission =
                 ShouldUseOrderedParallelCommandSubmissionForPackage(impl, renderScenePackage);
@@ -6868,6 +7247,7 @@ namespace NLS::Render::Context
         bool ExecutePreparedRhiFrame(
             const ThreadedRhiSubmissionExecutionPtr& execution)
         {
+            NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::ExecutePreparedFrame");
             const char* phase = "Prepare";
             try
             {
@@ -6898,6 +7278,7 @@ namespace NLS::Render::Context
                 {
                     execution->frameContext = frameContext;
                     execution->framePrepared = true;
+                    execution->debugCapture = FrameDebugCaptureStore::Instance().BeginSubmission(execution->renderScenePackage.frameId);
                     RecordThreadedRhiSubmissionWork(execution);
                 }
                 PrepareThreadedRhiSubmitPlan(execution);
@@ -6948,12 +7329,12 @@ namespace NLS::Render::Context
                     if (!ExecutePreparedRhiFrame(execution))
                         throw ThreadedRhiSubmissionStageAbort {};
                 },
-                NLS::Base::TaskGraph::NamedThread::Render,
-                NLS::Base::TaskGraph::TaskPriority::High,
+                NLS::Base::NamedThread::Render,
+                NLS::Base::TaskPriority::High,
                 "RenderThread::DispatchRhiFrame");
             execution->completion = impl.taskGraph->GetCompletion(handle);
             result.scheduled = handle.IsValid() && execution->completion.IsValid();
-            impl.taskGraph->WakeNamedThread(NLS::Base::TaskGraph::NamedThread::Render);
+            impl.taskGraph->WakeNamedThread(NLS::Base::NamedThread::Render);
             return result;
         }
     }
@@ -6990,7 +7371,7 @@ namespace NLS::Render::Context
         }
 
         if (execution->completion.Wait() !=
-            NLS::Base::TaskGraph::TaskStatus::Succeeded)
+            NLS::Base::TaskStatus::Succeeded)
         {
             AbortThreadedRhiSubmission(execution);
         }
@@ -7004,10 +7385,10 @@ namespace NLS::Render::Context
 
     bool Detail::CompleteThreadedRhiSubmissionTelemetry(
         DriverImpl& impl,
-        Render::RHI::RHIFrameContext& frameContext,
+        Render::RHIFrameContext& frameContext,
         const RenderScenePackage& renderScenePackage,
-        const Render::RHI::ResourceStateTrackerStats& preResetTrackerStats,
-        Render::RHI::DescriptorAllocatorStats* descriptorStats,
+        const Render::ResourceStateTrackerStats& preResetTrackerStats,
+        Render::DescriptorAllocatorStats* descriptorStats,
         const AsyncComputeSubmitPlan& submitPlan,
         RhiSubmissionFrame* submissionFrame,
         const std::shared_ptr<Detail::RhiFrameQueueOperationTelemetry>& queueTelemetry)
@@ -7057,10 +7438,10 @@ namespace NLS::Render::Context
 
         if (frameContext.descriptorAllocator != nullptr)
         {
-            Render::RHI::DescriptorAllocatorStats resolvedDescriptorStats =
+            Render::DescriptorAllocatorStats resolvedDescriptorStats =
                 descriptorStats != nullptr
                     ? *descriptorStats
-                    : Render::RHI::DescriptorAllocatorStats{};
+                    : Render::DescriptorAllocatorStats{};
             resolvedDescriptorStats = frameContext.descriptorAllocator->GetStats();
             if (descriptorStats != nullptr)
                 *descriptorStats = resolvedDescriptorStats;
@@ -7074,7 +7455,7 @@ namespace NLS::Render::Context
 
         if (submissionFrame->recordedPassCount == 0u &&
             renderScenePackage.visibleDrawCount > 0u &&
-            Render::Settings::GetThreadDiagnosticsSettings().logRenderDrawPath)
+            Render::GetThreadDiagnosticsSettings().logRenderDrawPath)
         {
             const auto message = std::string("[Driver] Frame ") + std::to_string(renderScenePackage.frameId)
                 + " has " + std::to_string(renderScenePackage.visibleDrawCount) + " visible draws but recorded no work";
@@ -7110,7 +7491,7 @@ namespace NLS::Render::Context
 
     bool Detail::ReleaseDeferredThreadedFrameScopedResourcesAfterFence(
         DriverImpl& impl,
-        Render::RHI::RHIFrameContext& frameContext,
+        Render::RHIFrameContext& frameContext,
         const size_t frameContextIndex)
     {
         std::lock_guard lock(impl.frameResourceRetirementMutex);
@@ -7141,6 +7522,14 @@ namespace NLS::Render::Context
                     NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::ReleaseDeferredTransientResources");
                     frameContext.resourceStateTracker->RetireTransientResources(std::numeric_limits<uint64_t>::max());
                 }
+                // This slot's GPU fence just signalled, so pooled transients that
+                // waited on it can re-enter Available. No timeout heuristic: the
+                // pool itself re-checks each entry's fence.
+                if (impl.transientResourcePool != nullptr)
+                {
+                    NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::CollectTransientResourcePool");
+                    impl.transientResourcePool->CollectCompleted();
+                }
                 if (slot.uiTextureRetirementFrameId != 0u)
                     ReleaseRetiredUiTextureViewsForCompletedFrame(impl, slot.uiTextureRetirementFrameId);
             });
@@ -7159,7 +7548,7 @@ namespace NLS::Render::Context
 
     void Detail::LogCompletedThreadedRhiSubmission(
         DriverImpl& impl,
-        Render::RHI::RHIFrameContext& frameContext,
+        Render::RHIFrameContext& frameContext,
         const RhiSubmissionFrame& submissionFrame)
     {
         LogThreadedFrameResourceDiagnostics(
@@ -7264,6 +7653,7 @@ namespace NLS::Render::Context
         /** Retires every ready execution from the head of the in-flight queue. */
         size_t RetireCompletedThreadedSubmissions(DriverImpl& impl)
         {
+            NLS_PROFILE_NAMED_SCOPE("ThreadedRhiFrame::RetireCompletedSubmissions");
             std::lock_guard retirementLock(Detail::RhiFrameExecutionQueue::RetirementMutex());
             size_t retired = 0u;
             for (;;)
@@ -7274,7 +7664,7 @@ namespace NLS::Render::Context
 
                 const bool failedPreparation =
                     execution->completion.IsValid() &&
-                    execution->completion.GetStatus() != NLS::Base::TaskGraph::TaskStatus::Succeeded;
+                    execution->completion.GetStatus() != NLS::Base::TaskStatus::Succeeded;
                 if (failedPreparation)
                 {
                     // A cancelled dispatch still owns the frame context, so the
@@ -7419,11 +7809,11 @@ namespace NLS::Render::Context
         if (!HasPendingMeshRuntimeUploads(impl))
             return false;
 
-        const auto uploadLane = impl.rhiThreadMode == Render::Settings::RhiThreadMode::DedicatedThread
-            ? NLS::Base::TaskGraph::NamedThread::Rhi
-            : (impl.rhiThreadMode == Render::Settings::RhiThreadMode::Tasks
-                ? NLS::Base::TaskGraph::NamedThread::Any
-                : NLS::Base::TaskGraph::NamedThread::Render);
+        const auto uploadLane = impl.rhiThreadMode == Render::RhiThreadMode::DedicatedThread
+            ? NLS::Base::NamedThread::Rhi
+            : (impl.rhiThreadMode == Render::RhiThreadMode::Tasks
+                ? NLS::Base::NamedThread::Any
+                : NLS::Base::NamedThread::Render);
         DriverImpl* const implPtr = &impl;
         // The idle upload only moves parsed CPU payloads between the driver's own
         // queues; it never touches the device or a frame context, so it needs no
@@ -7436,14 +7826,14 @@ namespace NLS::Render::Context
                 (void)Detail::RecordPendingMeshRuntimeUploads(*implPtr, false);
             },
             uploadLane,
-            NLS::Base::TaskGraph::TaskPriority::High,
+            NLS::Base::TaskPriority::High,
             "RhiCommandListExecutor::RecordIdleMeshRuntimeUploads");
         if (!handle.IsValid())
             return false;
 
         impl.pendingIdleMeshUploadTask = handle;
         impl.pendingIdleMeshUploadCompletion = impl.taskGraph->GetCompletion(handle);
-        if (uploadLane != NLS::Base::TaskGraph::NamedThread::Any)
+        if (uploadLane != NLS::Base::NamedThread::Any)
             impl.taskGraph->WakeNamedThread(uploadLane);
         Detail::NotifyThreadedWorkers(impl);
         return true;
@@ -7482,14 +7872,14 @@ namespace NLS::Render::Context
     {
         DriverImpl& impl = *driver.m_impl;
 
-        const auto waitForCompletion = [&impl](NLS::Base::TaskGraph::TaskCompletion completion)
+        const auto waitForCompletion = [&impl](NLS::Base::TaskCompletion completion)
         {
             while (completion.IsValid() && !completion.IsComplete())
             {
                 if (impl.taskGraph != nullptr)
                 {
                     (void)impl.taskGraph->PumpCurrentThread();
-                    (void)impl.taskGraph->Pump(NLS::Base::TaskGraph::NamedThread::Rhi);
+                    (void)impl.taskGraph->Pump(NLS::Base::NamedThread::Rhi);
                 }
                 if (completion.IsComplete())
                     break;
@@ -7535,8 +7925,8 @@ namespace NLS::Render::Context
         const uint32_t y,
         const uint32_t width,
         const uint32_t height,
-        const Settings::EPixelDataFormat format,
-        const Settings::EPixelDataType type,
+        const EPixelDataFormat format,
+        const EPixelDataType type,
         void* data)
     {
         NLS_PROFILE_SCOPE();
@@ -7547,13 +7937,13 @@ namespace NLS::Render::Context
 
     void RhiCommandListExecutor::ReadPixels(
         const Driver& driver,
-        const std::shared_ptr<Render::RHI::RHITexture>& texture,
+        const std::shared_ptr<Render::RHITexture>& texture,
         const uint32_t x,
         const uint32_t y,
         const uint32_t width,
         const uint32_t height,
-        const Settings::EPixelDataFormat format,
-        const Settings::EPixelDataType type,
+        const EPixelDataFormat format,
+        const EPixelDataType type,
         void* data)
     {
         NLS_PROFILE_SCOPE();
@@ -7562,14 +7952,14 @@ namespace NLS::Render::Context
             NLS_LOG_WARNING("RhiCommandListExecutor::ReadPixels failed: " + result.message);
     }
 
-    Render::RHI::RHIReadbackResult RhiCommandListExecutor::ReadPixelsChecked(
+    Render::RHIReadbackResult RhiCommandListExecutor::ReadPixelsChecked(
         const Driver& driver,
         const uint32_t x,
         const uint32_t y,
         const uint32_t width,
         const uint32_t height,
-        const Settings::EPixelDataFormat format,
-        const Settings::EPixelDataType type,
+        const EPixelDataFormat format,
+        const EPixelDataType type,
         void* data)
     {
         NLS_PROFILE_SCOPE();
@@ -7578,19 +7968,19 @@ namespace NLS::Render::Context
             return result;
 
         auto completedResult = result;
-        NLS::Base::Profiling::PerformanceStageScope waitScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Thumbnail,
+        NLS::Base::PerformanceStageScope waitScope(
+            NLS::Base::PerformanceStageDomain::Thumbnail,
             "WaitPreviewFence",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
+            NLS::Base::PerformanceStageThread::Main);
         const auto completionStatus = result.completion->Wait();
         completedResult.message = completionStatus.message;
         if (completionStatus.Succeeded())
         {
-            completedResult.code = Render::RHI::RHIReadbackStatusCode::Success;
+            completedResult.code = Render::RHIReadbackStatusCode::Success;
         }
-        else if (completionStatus.code == Render::RHI::RHICompletionStatusCode::DeviceLost)
+        else if (completionStatus.code == Render::RHICompletionStatusCode::DeviceLost)
         {
-            completedResult.code = Render::RHI::RHIReadbackStatusCode::DeviceLost;
+            completedResult.code = Render::RHIReadbackStatusCode::DeviceLost;
             MarkReadbackDeviceLostIfNeeded(
                 *driver.m_impl,
                 completedResult,
@@ -7598,20 +7988,20 @@ namespace NLS::Render::Context
         }
         else
         {
-            completedResult.code = Render::RHI::RHIReadbackStatusCode::BackendFailure;
+            completedResult.code = Render::RHIReadbackStatusCode::BackendFailure;
         }
         return completedResult;
     }
 
-    Render::RHI::RHIReadbackResult RhiCommandListExecutor::ReadPixelsChecked(
+    Render::RHIReadbackResult RhiCommandListExecutor::ReadPixelsChecked(
         const Driver& driver,
-        const std::shared_ptr<Render::RHI::RHITexture>& texture,
+        const std::shared_ptr<Render::RHITexture>& texture,
         const uint32_t x,
         const uint32_t y,
         const uint32_t width,
         const uint32_t height,
-        const Settings::EPixelDataFormat format,
-        const Settings::EPixelDataType type,
+        const EPixelDataFormat format,
+        const EPixelDataType type,
         void* data)
     {
         NLS_PROFILE_SCOPE();
@@ -7620,19 +8010,19 @@ namespace NLS::Render::Context
             return result;
 
         auto completedResult = result;
-        NLS::Base::Profiling::PerformanceStageScope waitScope(
-            NLS::Base::Profiling::PerformanceStageDomain::Thumbnail,
+        NLS::Base::PerformanceStageScope waitScope(
+            NLS::Base::PerformanceStageDomain::Thumbnail,
             "WaitPreviewFence",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
+            NLS::Base::PerformanceStageThread::Main);
         const auto completionStatus = result.completion->Wait();
         completedResult.message = completionStatus.message;
         if (completionStatus.Succeeded())
         {
-            completedResult.code = Render::RHI::RHIReadbackStatusCode::Success;
+            completedResult.code = Render::RHIReadbackStatusCode::Success;
         }
-        else if (completionStatus.code == Render::RHI::RHICompletionStatusCode::DeviceLost)
+        else if (completionStatus.code == Render::RHICompletionStatusCode::DeviceLost)
         {
-            completedResult.code = Render::RHI::RHIReadbackStatusCode::DeviceLost;
+            completedResult.code = Render::RHIReadbackStatusCode::DeviceLost;
             MarkReadbackDeviceLostIfNeeded(
                 *driver.m_impl,
                 completedResult,
@@ -7640,29 +8030,29 @@ namespace NLS::Render::Context
         }
         else
         {
-            completedResult.code = Render::RHI::RHIReadbackStatusCode::BackendFailure;
+            completedResult.code = Render::RHIReadbackStatusCode::BackendFailure;
         }
         return completedResult;
     }
 
-    Render::RHI::RHIReadbackResult RhiCommandListExecutor::BeginReadPixels(
+    Render::RHIReadbackResult RhiCommandListExecutor::BeginReadPixels(
         const Driver& driver,
         const uint32_t x,
         const uint32_t y,
         const uint32_t width,
         const uint32_t height,
-        const Settings::EPixelDataFormat format,
-        const Settings::EPixelDataType type,
+        const EPixelDataFormat format,
+        const EPixelDataType type,
         void* data)
     {
         NLS_PROFILE_SCOPE();
         if (driver.m_impl == nullptr || driver.m_impl->explicitDevice == nullptr)
-            return { Render::RHI::RHIReadbackStatusCode::BackendFailure, "explicit device is unavailable" };
+            return { Render::RHIReadbackStatusCode::BackendFailure, "explicit device is unavailable" };
         if (driver.m_impl->deviceLostDetected.load(std::memory_order_acquire) ||
             driver.m_impl->unsafeGpuWorkQuarantined.load(std::memory_order_acquire))
         {
             return {
-                Render::RHI::RHIReadbackStatusCode::BackendFailure,
+                Render::RHIReadbackStatusCode::BackendFailure,
                 "explicit readback rejected because RHI device is lost or GPU work is quarantined"
             };
         }
@@ -7671,47 +8061,47 @@ namespace NLS::Render::Context
         {
             const auto texture = DriverRendererAccess::ResolveReadbackTexture(driver);
             if (texture == nullptr)
-                return RHI::RHIReadbackResult {
-                    RHI::RHIReadbackStatusCode::InvalidArgument,
+                return RHIReadbackResult {
+                    RHIReadbackStatusCode::InvalidArgument,
                     "no active explicit readback source is available"
                 };
             return BeginReadPixels(driver, texture, x, y, width, height, format, type, data);
         });
     }
 
-    Render::RHI::RHIReadbackResult RhiCommandListExecutor::BeginReadPixels(
+    Render::RHIReadbackResult RhiCommandListExecutor::BeginReadPixels(
         const Driver& driver,
-        const std::shared_ptr<Render::RHI::RHITexture>& texture,
+        const std::shared_ptr<Render::RHITexture>& texture,
         const uint32_t x,
         const uint32_t y,
         const uint32_t width,
         const uint32_t height,
-        const Settings::EPixelDataFormat format,
-        const Settings::EPixelDataType type,
+        const EPixelDataFormat format,
+        const EPixelDataType type,
         void* data)
     {
         NLS_PROFILE_SCOPE();
         if (driver.m_impl == nullptr || driver.m_impl->explicitDevice == nullptr)
-            return { Render::RHI::RHIReadbackStatusCode::BackendFailure, "explicit device is unavailable" };
+            return { Render::RHIReadbackStatusCode::BackendFailure, "explicit device is unavailable" };
         if (driver.m_impl->deviceLostDetected.load(std::memory_order_acquire) ||
             driver.m_impl->unsafeGpuWorkQuarantined.load(std::memory_order_acquire))
         {
             return {
-                Render::RHI::RHIReadbackStatusCode::BackendFailure,
+                Render::RHIReadbackStatusCode::BackendFailure,
                 "explicit readback rejected because RHI device is lost or GPU work is quarantined"
             };
         }
 
         if (texture == nullptr)
-            return { Render::RHI::RHIReadbackStatusCode::InvalidArgument, "explicit readback source is unavailable" };
+            return { Render::RHIReadbackStatusCode::InvalidArgument, "explicit readback source is unavailable" };
 
         if (!RenderingThreadSystem::IsInRenderingThread() && !RenderingThreadSystem::IsInRhiThread())
             return RunRenderOrderedReadback(*driver.m_impl,
                 [&driver, texture, x, y, width, height, format, type, data]
                 { return BeginReadPixels(driver, texture, x, y, width, height, format, type, data); });
 
-        Render::RHI::RHIReadbackResult result {
-            Render::RHI::RHIReadbackStatusCode::BackendFailure,
+        Render::RHIReadbackResult result {
+            Render::RHIReadbackStatusCode::BackendFailure,
             "texture readback was not dispatched"
         };
         const auto device = driver.m_impl->explicitDevice;
@@ -7723,15 +8113,15 @@ namespace NLS::Render::Context
                 // Format/input errors terminate only this request. Device loss
                 // also cancels every later submission in the executor.
                 if (IsDeviceLostReadbackFailure(result))
-                    return Render::RHI::RHIQueueOperationResult {
-                        Render::RHI::RHIQueueOperationStatusCode::DeviceLost, result.message
+                    return Render::RHIQueueOperationResult {
+                        Render::RHIQueueOperationStatusCode::DeviceLost, result.message
                     };
-                return Render::RHI::RHIQueueOperationResult {};
+                return Render::RHIQueueOperationResult {};
             });
         if (!laneResult.Succeeded())
         {
             if (!IsDeviceLostReadbackFailure(result))
-                result = { Render::RHI::RHIReadbackStatusCode::BackendFailure, laneResult.message };
+                result = { Render::RHIReadbackStatusCode::BackendFailure, laneResult.message };
             if (laneResult.mayHaveQueuedGpuWork && !laneResult.frameFenceSignalQueued)
             {
                 {
@@ -7749,14 +8139,14 @@ namespace NLS::Render::Context
         return result;
     }
 
-    Render::RHI::RHIReadbackResult RhiCommandListExecutor::PollReadbackCompletion(
+    Render::RHIReadbackResult RhiCommandListExecutor::PollReadbackCompletion(
         const Driver& driver,
-        const Render::RHI::RHIReadbackResult& readback)
+        const Render::RHIReadbackResult& readback)
     {
         NLS_PROFILE_SCOPE();
         if (driver.m_impl == nullptr)
             return {
-                Render::RHI::RHIReadbackStatusCode::BackendFailure,
+                Render::RHIReadbackStatusCode::BackendFailure,
                 "driver implementation is unavailable"
             };
         if (!readback.Succeeded() || readback.completion == nullptr)
@@ -7765,17 +8155,17 @@ namespace NLS::Render::Context
         auto completedResult = readback;
         const auto completionStatus = readback.completion->Poll();
         completedResult.message = completionStatus.message;
-        if (completionStatus.code == Render::RHI::RHICompletionStatusCode::Pending)
+        if (completionStatus.code == Render::RHICompletionStatusCode::Pending)
             return completedResult;
 
         completedResult.completion = nullptr;
         if (completionStatus.Succeeded())
         {
-            completedResult.code = Render::RHI::RHIReadbackStatusCode::Success;
+            completedResult.code = Render::RHIReadbackStatusCode::Success;
         }
-        else if (completionStatus.code == Render::RHI::RHICompletionStatusCode::DeviceLost)
+        else if (completionStatus.code == Render::RHICompletionStatusCode::DeviceLost)
         {
-            completedResult.code = Render::RHI::RHIReadbackStatusCode::DeviceLost;
+            completedResult.code = Render::RHIReadbackStatusCode::DeviceLost;
             MarkReadbackDeviceLostIfNeeded(
                 *driver.m_impl,
                 completedResult,
@@ -7783,7 +8173,7 @@ namespace NLS::Render::Context
         }
         else
         {
-            completedResult.code = Render::RHI::RHIReadbackStatusCode::BackendFailure;
+            completedResult.code = Render::RHIReadbackStatusCode::BackendFailure;
         }
         return completedResult;
     }
@@ -7794,13 +8184,13 @@ namespace NLS::Render::Context
         NLS_PROFILE_SCOPE();
         auto& impl = *driver.m_impl;
 
-        if (impl.explicitDevice != nullptr && impl.explicitSwapchain != nullptr)
+        if (impl.explicitDevice != nullptr && ActivePlatformSwapchain(impl) != nullptr)
         {
             const auto overlayFeature =
-                Render::RHI::GetUIOverlayFrameGraphFeature(impl.explicitDevice.get());
+                Render::GetUIOverlayFrameGraphFeature(impl.explicitDevice.get());
             if (overlayFeature.supported && impl.frameResourceSlots != nullptr)
             {
-                const auto& swapchainDesc = impl.explicitSwapchain->GetDesc();
+                const auto& swapchainDesc = ActivePlatformSwapchain(impl)->GetDesc();
                 // A queued scene command still consumes the pending UI snapshot.
                 // Earlier captured UI frames use the ordered lane independently.
                 if (impl.pendingUiSnapshotConsumerCommands.load(std::memory_order_acquire) == 0u)

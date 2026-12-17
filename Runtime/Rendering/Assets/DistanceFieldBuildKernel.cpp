@@ -1,4 +1,5 @@
 #include "Rendering/Assets/DistanceFieldBuilder.h"
+#include "Core/Filesystem/FileSystem.h"
 
 #include <algorithm>
 #include <array>
@@ -25,7 +26,7 @@
 #include <Windows.h>
 #endif
 
-namespace NLS::Render::DistanceField
+namespace NLS::Render
 {
 namespace
 {
@@ -346,7 +347,7 @@ GeometryCache& Geometries() { static GeometryCache cache;return cache; }
 // One active allocation of sampling scratch; concurrent requests still share
 // completed geometry and disk results, and cancellation remains pollable.
 std::timed_mutex& Admission() {static std::timed_mutex mutex;return mutex;}
-std::shared_ptr<const Geometry> Prepare(std::span<const Assets::MeshArtifactData> sections,const std::string& identity,
+std::shared_ptr<const Geometry> Prepare(std::span<const MeshArtifactData> sections,const std::string& identity,
     bool embree,DistanceFieldBuildStats& stats,const std::function<bool()>& cancelled)
 {
     auto& cache=Geometries();const auto key=identity+(embree?"/embree":"/builtin");
@@ -402,17 +403,24 @@ std::vector<uint8_t> Read(const std::filesystem::path& path)
 }
 void CacheWrite(const std::filesystem::path& path,const std::vector<uint8_t>& bytes)
 {
-    if(bytes.empty())return;std::error_code error;std::filesystem::create_directories(path.parent_path(),error);if(error)return;
+    if(bytes.empty())return;
+    // The empty guard matters: `create_directories("")` succeeds silently while `CreatePath("")` refuses, so a bare
+    // filename with no parent must skip the create rather than fail on it.
+    if(!path.parent_path().empty() &&
+        !NLS::Core::GetFileSystem().CreatePath(path.parent_path().string(), nullptr))
+        return;
     const auto temporary=path.string()+"."+NLS::Guid::New().ToString()+".tmp";
-    {std::ofstream file(temporary,std::ios::binary|std::ios::trunc);file.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());if(!file){file.close();std::filesystem::remove(temporary,error);return;}}
-    std::filesystem::rename(temporary,path,error);if(error)std::filesystem::remove(temporary,error);
+    {std::ofstream file(temporary,std::ios::binary|std::ios::trunc);file.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());if(!file){file.close();(void)NLS::Core::GetFileSystem().Delete(temporary, /*recurse=*/false);return;}}
+    { std::string renameDiagnostics;
+      if (!NLS::Core::GetFileSystem().AtomicMove(temporary, path.string(), &renameDiagnostics))
+          (void)NLS::Core::GetFileSystem().Delete(temporary, /*recurse=*/false); }
 }
 }
 
 std::string DistanceFieldQueryBackendName(DistanceFieldQueryBackend backend) {return UseEmbree(backend)?"embree4":"builtin-sah";}
-std::string ComputeDistanceFieldGeometryIdentity(std::span<const Assets::MeshArtifactData> sections)
+std::string ComputeDistanceFieldGeometryIdentity(std::span<const MeshArtifactData> sections)
 {
-    NLS::Core::Assets::Sha256Hasher all;
+    NLS::Core::Sha256Hasher all;
     std::array<uint8_t,16384> bytes{};size_t used=0;
     for(const auto& mesh:sections)
     {
@@ -430,18 +438,18 @@ std::string ComputeDistanceFieldGeometryIdentity(std::span<const Assets::MeshArt
         }
     }
     if(used)all.Update(bytes.data(),used);
-    return NLS::Core::Assets::ToHexString(all.Finalize());
+    return NLS::Core::ToHexString(all.Finalize());
 }
 std::string ComputeDistanceFieldBuildIdentity(const std::string& geometry,const DistanceFieldBuildSettings& settings,DistanceFieldQueryBackend backend)
 {
     const std::string key=std::to_string(BuilderVersion)+"/"+geometry+"/"+std::to_string(std::bit_cast<uint32_t>(settings.resolutionScale))+"/"+
         std::to_string(settings.maxResolution)+"/"+std::to_string(settings.twoSided)+"/"+DistanceFieldQueryBackendName(backend);
-    return NLS::Core::Assets::ToHexString(NLS::Core::Assets::ComputeSha256(reinterpret_cast<const uint8_t*>(key.data()),key.size()));
+    return NLS::Core::ToHexString(NLS::Core::ComputeSha256(reinterpret_cast<const uint8_t*>(key.data()),key.size()));
 }
 
-DistanceFieldBuildResult BuildMeshDistanceField(std::span<const Assets::MeshArtifactData> sections,
+DistanceFieldBuildResult BuildMeshDistanceField(std::span<const MeshArtifactData> sections,
     const DistanceFieldBuildSettings& settings,const std::atomic_bool* cancellation,
-    const NLS::Core::Assets::IArtifactWriteCancellation* importCancellation,const DistanceFieldBuildOptions* request)
+    const NLS::Core::IArtifactWriteCancellation* importCancellation,const DistanceFieldBuildOptions* request)
 {
     const DistanceFieldBuildOptions defaults;const auto& options=request?*request:defaults;
     DistanceFieldBuildStats stats;stats.backend=DistanceFieldQueryBackendName(options.backend);

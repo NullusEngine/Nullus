@@ -10,13 +10,13 @@
 #include "Resources/Texture.generated.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 	class RHITexture;
 	class RHITextureView;
 }
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	/**
 	* Backend-neutral texture wrapper over the formal RHI surface.
@@ -26,7 +26,7 @@ namespace NLS::Render::Resources
 	public:
 		GENERATED_BODY()
 
-		explicit Texture(RHI::TextureDimension dimension = RHI::TextureDimension::Texture2D);
+		explicit Texture(TextureDimension dimension = TextureDimension::Texture2D);
 		~Texture();
 
 		Texture(const Texture&) = delete;
@@ -36,31 +36,31 @@ namespace NLS::Render::Resources
 
 		void CreateRHITexture();
 		void ReleaseRHITexture();
-		void SetRHITexture(std::shared_ptr<RHI::RHITexture> texture);
+		void SetRHITexture(std::shared_ptr<RHITexture> texture);
 
-		const std::shared_ptr<RHI::RHITexture>& GetTextureHandle() const { return m_explicitTexture; }
-		const std::shared_ptr<RHI::RHITexture>& GetExplicitRHITextureHandle() const { return GetTextureHandle(); }
-		std::shared_ptr<RHI::RHITextureView> GetOrCreateExplicitTextureView(const std::string& debugName = {}) const;
+		const std::shared_ptr<RHITexture>& GetTextureHandle() const { return m_explicitTexture; }
+		const std::shared_ptr<RHITexture>& GetExplicitRHITextureHandle() const { return GetTextureHandle(); }
+		std::shared_ptr<RHITextureView> GetOrCreateExplicitTextureView(const std::string& debugName = {}) const;
 
 	protected:
 		struct SkipInitialTextureTag {};
 
-		Texture(RHI::TextureDimension dimension, SkipInitialTextureTag);
+		Texture(TextureDimension dimension, SkipInitialTextureTag);
 
 		bool RecreateRHITextureIfNeeded(
 		    uint32_t width,
 		    uint32_t height,
-		    RHI::TextureFormat format,
-		    RHI::TextureFilter minFilter,
-		    RHI::TextureFilter magFilter,
-		    RHI::TextureWrap wrapS,
-		    RHI::TextureWrap wrapT,
+		    TextureFormat format,
+		    TextureFilter minFilter,
+		    TextureFilter magFilter,
+		    TextureWrap wrapS,
+		    TextureWrap wrapT,
 		    bool generateMimaps,
 		    const void* initialData,
 		    size_t initialDataSize);
 
-		RHI::TextureDimension m_dimension = RHI::TextureDimension::Texture2D;
-		std::shared_ptr<RHI::RHITexture> m_explicitTexture;
-		mutable std::shared_ptr<RHI::RHITextureView> m_explicitTextureView;
+		TextureDimension m_dimension = TextureDimension::Texture2D;
+		std::shared_ptr<RHITexture> m_explicitTexture;
+		mutable std::shared_ptr<RHITextureView> m_explicitTextureView;
 	};
 }

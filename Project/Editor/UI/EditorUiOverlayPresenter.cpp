@@ -1,498 +1,229 @@
 #include "UI/EditorUiOverlayPresenter.h"
 
-#include <algorithm>
-#include <cmath>
-#include <vector>
+#include "UI/EditorFloatingWindowChrome.h"
 
-#include <Components/UICanvasComponent.h>
-#include <Engine/UI/UIDocumentSourceResolver.h>
-#include <Engine/UI/UIElement.h>
-#include <Engine/SceneSystem/Scene.h>
-#include <ImGui/imgui.h>
-#include <Rendering/UI/UIDrawSnapshotAdapter.h>
-#include <Rendering/UI/UIFontAtlas.h>
-#include <Rendering/UI/UIFontTextShaper.h>
-#include <Debug/Logger.h>
+#include <Profiling/Profiler.h>
+#include <Rendering/Context/DriverAccess.h>
+#include <Rendering/UI/RHIUiOverlayRenderer.h>
+#include <UI/Rendering/UIDrawSnapshotAdapter.h>
+#include <UI/Panels/Panel.h>
+#include <UI/Text/UIFontAtlas.h>
+#include <UI/Text/UIFontTextShaper.h>
+#include "UI/EditorViewHost.h"
 
-#include "Core/EditorActions.h"
-#include "Panels/GameView.h"
-
-namespace NLS::Editor::UiOverlay
+namespace NLS::Editor
 {
-namespace
+std::shared_ptr<UI::UiDrawDataSnapshot> EditorUiOverlayPresenter::BuildFrame(EditorViewHost& host,
+    Maths::Vector2 windowSize, Maths::Vector2 framebufferSize, uint64_t frameId,
+    UI::UIDrawSnapshot* commandSource)
 {
-// Rasterizes every glyph a document can currently draw. Doing this before the
-// atlas is uploaded means the first texture already contains the document's
-// glyphs, so rendering never depends on a follow-up upload landing.
-void PrewarmElementGlyphs(
-    const NLS::Engine::UI::UIElement& element,
-    NLS::Render::UI::UIFontAtlas& atlas,
-    const uint64_t frameId)
-{
-    if (!element.GetText().empty())
+    UI::UIDrawSnapshot frame;
+    frame.frameId = frameId;
+    if (windowSize.x <= 0 || windowSize.y <= 0 || framebufferSize.x <= 0 || framebufferSize.y <= 0)
     {
-        const auto fontAssetId = element.GetFontAssetId() != 0u ? element.GetFontAssetId() : 1u;
-        const auto pixelSize = element.GetFontPixelSize() != 0u ? element.GetFontPixelSize() : 16u;
-        (void)atlas.EnsureText(fontAssetId, element.GetText(), pixelSize, frameId, true);
+        // A zero-size surface is transient (startup before the window is shown, minimize):
+        // reset pane input state but do not kill an in-progress dock drag, which the next
+        // sized frame resumes.
+        host.CancelInput(false);
+        return {};
     }
-    for (const auto& child : element.GetChildren())
+    host.BuildFrame(frame, frameId);
+    if (commandSource != nullptr)
+        *commandSource = frame;
+    UI::UIDrawSnapshotUvOptions uv;
+    if (UI::HasUiFontAtlasTextureId())
     {
-        if (child != nullptr)
-            PrewarmElementGlyphs(*child, atlas, frameId);
+        uv.whitePixelUv = UI::GetSharedUIFontAtlas().GetWhitePixelUv();
+        uv.untexturedTextureId = UI::GetUiFontAtlasTextureId();
+        uv.untexturedTextureGeneration = UI::GetUiFontAtlasTextureGeneration();
     }
+    auto snapshot = UI::AdaptUIDrawSnapshot(frame, uv);
+    snapshot->framebufferScale[0] = framebufferSize.x / windowSize.x;
+    snapshot->framebufferScale[1] = framebufferSize.y / windowSize.y;
+    snapshot->contentSignature = UI::ComputeUiDrawDataContentSignature(*snapshot);
+    return snapshot;
 }
+
+void EditorUiOverlayPresenter::Render(Render::Driver& driver, EditorViewHost& host,
+    Maths::Vector2 windowSize, Maths::Vector2 framebufferSize, uint64_t frameId)
+{
+    UI::UIDrawSnapshot commandSource;
+    commandSource.frameId = frameId;
+    if (windowSize.x > 0.0f && windowSize.y > 0.0f && framebufferSize.x > 0.0f && framebufferSize.y > 0.0f)
+        host.BuildFrame(commandSource, frameId);
+    PublishFrame(driver, std::move(commandSource), windowSize, framebufferSize, frameId);
 }
 
-void EditorUiOverlayPresenter::PumpFontAtlas(NLS::Render::Context::Driver& driver)
+void EditorUiOverlayPresenter::RenderPanelWithChrome(Render::Driver& driver, UI::Panel& panel,
+    const std::string& title, Maths::Vector2 windowSize, Maths::Vector2 framebufferSize,
+    uint64_t frameId, const float chromeHeight, const bool menuOpen,
+    const Maths::Vector2 menuPosition, const int menuHighlighted, const bool windowMaximized)
 {
-    auto& atlas = NLS::Render::UI::GetSharedUIFontAtlas();
-    for (auto* canvas : m_uiRuntimeService.GetCanvases())
+    UI::UIDrawSnapshot frame;
+    frame.frameId = frameId;
+    const float contentHeight = (std::max)(1.0f, windowSize.y - chromeHeight);
+    if (windowSize.x > 0.0f && contentHeight > 0.0f)
+        (void)panel.RepaintAt(windowSize.x, contentHeight, frameId, frame);
+    // Shift the panel's retained geometry below the tab strip. Vertices, clips and text runs all live
+    // in the same top-left space, so they move together.
+    for (auto& vertex : frame.vertices)
+        vertex.position[1] += chromeHeight;
+    for (auto& clip : frame.clips)
     {
-        auto* instance = canvas != nullptr ? canvas->GetInstance() : nullptr;
-        auto* root = instance != nullptr ? instance->GetRoot() : nullptr;
-        if (root == nullptr)
-            continue;
-        PrewarmElementGlyphs(*root, atlas, m_frameId + 1u);
+        clip.top += chromeHeight;
+        clip.bottom += chromeHeight;
     }
+    for (auto& run : frame.textRuns)
+        run.y += chromeHeight;
 
-    const bool ready = m_fontAtlasUploader.Pump(driver, atlas);
-    if (!ready)
-        return;
+    // Dock chrome: full strip background, then the single active tab for this panel.
+    frame.AddQuad(0.0f, 0.0f, windowSize.x, chromeHeight, { 0.145f, 0.15f, 0.17f, 1.0f },
+        UI::UIClipIndexNone, 0u, 0u);
+    frame.AddQuad(0.0f, chromeHeight - 1.0f, windowSize.x, chromeHeight,
+        { 0.06f, 0.06f, 0.07f, 1.0f }, UI::UIClipIndexNone, 0u, 1u);
+    const float tabWidth = (std::min)((std::max)(90.0f, 10.0f + static_cast<float>(title.size()) * 7.0f),
+        (std::max)(90.0f, windowSize.x - 8.0f - kFloatingWindowButtonsWidth));
+    frame.AddQuad(2.0f, 1.0f, 2.0f + tabWidth, chromeHeight - 1.0f,
+        { 0.20f, 0.205f, 0.235f, 1.0f }, UI::UIClipIndexNone, 0u, 2u);
+    frame.AddQuad(2.0f, chromeHeight - 2.0f, 2.0f + tabWidth, chromeHeight - 1.0f,
+        { 0.36f, 0.62f, 0.96f, 1.0f }, UI::UIClipIndexNone, 0u, 3u);
 
-    // Document snapshots are cached by layout/paint dirtiness, so glyph geometry
-    // is only correct for the atlas content it was built against. Rebuild after
-    // the atlas becomes sampleable and whenever its content generation moves on
-    // (new glyph, page eviction, font change); otherwise cached quads keep
-    // sampling cells the uploaded texture does not contain yet.
-    // Cached glyph quads embed both the atlas layout and the texture identity, so
-    // a completed upload (new texture id) is just as invalidating as new glyphs.
-    const auto atlasGeneration = NLS::Render::UI::GetSharedUIFontAtlas().GetContentGeneration();
-    const auto textureId = NLS::Render::UI::GetUiFontAtlasTextureId();
-    const auto textureGeneration = NLS::Render::UI::GetUiFontAtlasTextureGeneration();
-    if (atlasGeneration != m_textAtlasGeneration ||
-        textureId != m_textTextureId ||
-        textureGeneration != m_textTextureGeneration)
+    UI::UIDrawTextRun run;
+    run.text = title;
+    run.x = 10.0f;
+    run.y = 3.0f;
+    run.width = (std::max)(1.0f, tabWidth - 16.0f);
+    run.height = (std::min)(18.0f, chromeHeight);
+    run.fontSize = 12.0f;
+    run.fontPixelSize = 12u;
+    run.color = { 0.93f, 0.93f, 0.95f, 1.0f };
+    run.clipIndex = UI::UIClipIndexNone;
+    run.sortKey = 4u;
+    run.batchAnchor = static_cast<uint32_t>(frame.batches.size());
+    frame.AddTextRun(std::move(run));
+
+    // Self-drawn caption buttons: minimize, maximize/restore, close. The native window is borderless,
+    // so these are the only window controls a floating panel has.
     {
-        m_textAtlasGeneration = atlasGeneration;
-        m_textTextureId = textureId;
-        m_textTextureGeneration = textureGeneration;
-        InvalidateCanvasPaintCaches();
-        NLS_LOG_INFO(
-            "[UIOverlay] UI font atlas ready: textureId=" + std::to_string(textureId) +
-            " textureGeneration=" + std::to_string(textureGeneration) +
-            " contentGeneration=" + std::to_string(atlasGeneration));
-    }
-
-    // A texture that lags the atlas keeps sampling cells that do not exist yet,
-    // which shows up as individual glyphs vanishing. Report it once it persists.
-    if (m_fontAtlasUploader.GetReadyGeneration() != atlasGeneration)
-    {
-        ++m_atlasStaleFrames;
-        if (m_atlasStaleFrames == 120u)
+        const std::array<float, 4> icon{ 0.80f, 0.81f, 0.83f, 1.0f };
+        for (int index = 0; index < 3; ++index)
         {
-            NLS_LOG_WARNING(
-                "[UIOverlay] font atlas texture is stale: uploadedContentGeneration=" +
-                std::to_string(m_fontAtlasUploader.GetReadyGeneration()) +
-                " atlasContentGeneration=" + std::to_string(atlasGeneration) +
-                " uploadPending=" +
-                std::string(m_fontAtlasUploader.IsUploadPending() ? "yes" : "no"));
-        }
-    }
-    else
-    {
-        m_atlasStaleFrames = 0u;
-    }
-}
-
-void EditorUiOverlayPresenter::SyncSceneCanvases()
-{
-    std::vector<NLS::Engine::Components::UICanvasComponent*> canvases;
-    if (auto* scene = EDITOR_CONTEXT(sceneManager).GetCurrentScene())
-        canvases = scene->GetFastAccessComponents().uiCanvases;
-    m_uiRuntimeService.SyncCanvases(canvases);
-}
-
-void EditorUiOverlayPresenter::ResolvePendingDocuments()
-{
-    bool warned = false;
-    for (auto* canvas : m_uiRuntimeService.GetCanvases())
-    {
-        if (canvas == nullptr || canvas->GetDocument() != nullptr)
-            continue;
-
-        std::string owner;
-        if (auto* gameObject = canvas->gameobject())
-            owner = " on '" + gameObject->GetName() + "'";
-
-        const auto& reference = canvas->GetDocumentReference();
-        const auto& storedPath = reference.GetResourcePath();
-        if (storedPath.empty())
-        {
-            warned = true;
-            ReportDocumentWarning(
-                "[UIOverlay] UICanvas" + owner +
-                " has no UI document assigned; set the Document field in the Inspector to a .ui "
-                "asset to render it in the Game View.");
-            continue;
-        }
-
-        // The serialized reference stays untouched; only the live document is
-        // restored from the resolved source path.
-        const auto sourcePath = NLS::Engine::UI::ResolveUIDocumentSourcePath(reference);
-        if (sourcePath.empty())
-        {
-            warned = true;
-            ReportDocumentWarning(
-                "[UIOverlay] UICanvas" + owner + " references UI document '" + storedPath +
-                "', which could not be resolved to an existing source file under Assets.");
-            continue;
-        }
-
-        std::vector<NLS::Engine::UI::UIDocumentDiagnostic> diagnostics;
-        if (!canvas->LoadDocumentResolvedPath(sourcePath, &diagnostics))
-        {
-            warned = true;
-            std::string message =
-                "[UIOverlay] UI document '" + sourcePath + "'" + owner + " failed to load";
-            if (!diagnostics.empty())
-                message += ": " + diagnostics.front().path + " " + diagnostics.front().message;
-            ReportDocumentWarning(message);
-        }
-    }
-
-    if (!warned)
-        m_lastDocumentWarning.clear();
-}
-
-void EditorUiOverlayPresenter::ReportDocumentWarning(const std::string& message)
-{
-    if (message == m_lastDocumentWarning)
-        return;
-    m_lastDocumentWarning = message;
-    NLS_LOG_WARNING(message);
-}
-
-void EditorUiOverlayPresenter::ReportPresentationNotice(const std::string& message)
-{
-    if (message == m_lastPresentationNotice)
-        return;
-    m_lastPresentationNotice = message;
-    NLS_LOG_INFO(message);
-}
-
-void EditorUiOverlayPresenter::ReportTextRunFonts(
-    const NLS::Render::UI::UIDrawSnapshot& snapshot)
-{
-    std::string descriptor;
-    for (const auto& run : snapshot.textRuns)
-    {
-        if (descriptor.empty() == false)
-            descriptor += "; ";
-        descriptor += "'" + run.text + "' pixelSize=" + std::to_string(run.fontPixelSize) +
-            " fontAssetId=" + std::to_string(run.fontAssetId) +
-            " clip=" + std::to_string(run.clipIndex);
-    }
-    if (descriptor.empty() || descriptor == m_lastTextRunFonts)
-        return;
-
-    m_lastTextRunFonts = descriptor;
-    NLS_LOG_INFO(
-        "[UIOverlay] text runs: " + descriptor +
-        " | atlasTextureId=" + std::to_string(NLS::Render::UI::GetUiFontAtlasTextureId()) +
-        " atlasContentGeneration=" +
-        std::to_string(NLS::Render::UI::GetSharedUIFontAtlas().GetContentGeneration()));
-}
-
-void EditorUiOverlayPresenter::AuditTextRunAtlasInk(
-    const NLS::Render::UI::UIDrawSnapshot& snapshot)
-{
-    if (snapshot.textRuns.empty())
-        return;
-
-    std::string signature;
-    for (const auto& run : snapshot.textRuns)
-    {
-        signature += run.text;
-        signature += '#';
-        signature += std::to_string(run.fontPixelSize);
-    }
-    if (signature == m_lastTextInkAudit)
-        return;
-    m_lastTextInkAudit = signature;
-
-    auto& atlas = NLS::Render::UI::GetSharedUIFontAtlas();
-    const auto image = NLS::Render::UI::BuildUIFontAtlasImage(atlas);
-    if (image.width == 0u || image.height == 0u)
-    {
-        NLS_LOG_WARNING("[UIOverlay] text ink audit: the font atlas image is empty");
-        return;
-    }
-
-    std::string emptyCodepoints;
-    uint32_t checked = 0u;
-    for (const auto& run : snapshot.textRuns)
-    {
-        const auto pixelSize = run.fontPixelSize != 0u
-            ? run.fontPixelSize
-            : static_cast<uint16_t>(run.fontSize);
-        const auto fontAssetId = run.fontAssetId != 0u ? run.fontAssetId : 1u;
-        for (const char raw : run.text)
-        {
-            const auto codepoint = static_cast<uint32_t>(static_cast<unsigned char>(raw));
-            if (codepoint == ' ' || codepoint == '\n' || codepoint == '\r')
+            const auto rect = FloatingWindowButtonRect(windowSize.x,
+                static_cast<FloatingWindowButton>(index));
+            if (rect.x < 0.0f || rect.x + rect.width > windowSize.x + 0.5f)
                 continue;
-
-            const auto glyph = atlas.Find({ fontAssetId, codepoint, pixelSize });
-            if (!glyph.has_value())
+            const float centreX = rect.x + rect.width * 0.5f;
+            const float centreY = rect.y + rect.height * 0.5f;
+            if (index == static_cast<int>(FloatingWindowButton::Minimize))
             {
-                emptyCodepoints += " U+" + std::to_string(codepoint) + "(no-glyph)";
-                continue;
+                frame.AddQuad(centreX - 4.0f, centreY, centreX + 4.0f, centreY + 1.0f,
+                    icon, UI::UIClipIndexNone, 0u, 5u);
             }
-
-            const auto left = static_cast<int32_t>(glyph->uv[0] * static_cast<float>(image.width));
-            const auto top = static_cast<int32_t>(glyph->uv[1] * static_cast<float>(image.height));
-            const auto right = static_cast<int32_t>(glyph->uv[2] * static_cast<float>(image.width));
-            const auto bottom = static_cast<int32_t>(glyph->uv[3] * static_cast<float>(image.height));
-            uint32_t ink = 0u;
-            for (int32_t y = top; y < bottom; ++y)
+            else if (index == static_cast<int>(FloatingWindowButton::Maximize))
             {
-                for (int32_t x = left; x < right; ++x)
-                {
-                    if (x < 0 || y < 0 || x >= static_cast<int32_t>(image.width) ||
-                        y >= static_cast<int32_t>(image.height))
-                        continue;
-                    if (image.rgba[(static_cast<size_t>(y) * image.width +
-                                    static_cast<uint32_t>(x)) * 4u + 3u] != 0u)
-                        ++ink;
-                }
+                frame.AddQuad(centreX - 4.0f, centreY - 4.0f, centreX + 4.0f, centreY - 3.0f,
+                    icon, UI::UIClipIndexNone, 0u, 5u);
+                frame.AddQuad(centreX - 4.0f, centreY + 3.0f, centreX + 4.0f, centreY + 4.0f,
+                    icon, UI::UIClipIndexNone, 0u, 5u);
+                frame.AddQuad(centreX - 4.0f, centreY - 4.0f, centreX - 3.0f, centreY + 4.0f,
+                    icon, UI::UIClipIndexNone, 0u, 5u);
+                frame.AddQuad(centreX + 3.0f, centreY - 4.0f, centreX + 4.0f, centreY + 4.0f,
+                    icon, UI::UIClipIndexNone, 0u, 5u);
             }
-            ++checked;
-            if (ink == 0u)
-                emptyCodepoints += " U+" + std::to_string(codepoint) + "(" +
-                    std::to_string(left) + "," + std::to_string(top) + ")";
-        }
-    }
-
-    if (emptyCodepoints.empty())
-    {
-        NLS_LOG_INFO(
-            "[UIOverlay] text ink audit: all " + std::to_string(checked) +
-            " glyph(s) carry ink in the freshly built atlas image");
-    }
-    else
-    {
-        NLS_LOG_WARNING(
-            "[UIOverlay] text ink audit: empty atlas cells for" + emptyCodepoints +
-            " (checked " + std::to_string(checked) + ")");
-    }
-}
-
-void EditorUiOverlayPresenter::AuditGlyphQuadCoverage(
-    const NLS::Render::UI::UIDrawSnapshot& snapshot)
-{
-    if (!m_fontAtlasUploader.HasUploadedCoverage())
-        return;
-
-    const auto width = static_cast<float>(m_fontAtlasUploader.GetUploadedCoverageWidth());
-    const auto height = static_cast<float>(m_fontAtlasUploader.GetUploadedCoverageHeight());
-    if (width <= 0.0f || height <= 0.0f)
-        return;
-
-    const size_t quadCount = snapshot.vertices.size() / 4u;
-    if (quadCount == 0u || quadCount == m_lastQuadCoverageQuads)
-        return;
-    m_lastQuadCoverageQuads = quadCount;
-
-    size_t quadsWithInk = 0u;
-    std::string emptyQuads;
-    std::string quadDetails;
-    for (size_t quad = 0u; quad + 4u <= snapshot.vertices.size(); quad += 4u)
-    {
-        const auto& first = snapshot.vertices[quad];
-        const auto& opposite = snapshot.vertices[quad + 2u];
-        // Quads are stored four vertices at a time (TL, TR, BR, BL). Taking the
-        // min/max of the two ends keeps the rect correct regardless of winding.
-        const auto left = static_cast<int32_t>((std::min)(first.uv[0], opposite.uv[0]) * width);
-        const auto top = static_cast<int32_t>((std::min)(first.uv[1], opposite.uv[1]) * height);
-        const auto right = static_cast<int32_t>((std::max)(first.uv[0], opposite.uv[0]) * width);
-        const auto bottom = static_cast<int32_t>((std::max)(first.uv[1], opposite.uv[1]) * height);
-
-        size_t ink = 0u;
-        for (int32_t y = top; y < bottom; ++y)
-        {
-            for (int32_t x = left; x < right; ++x)
+            else
             {
-                if (x < 0 || y < 0 || x >= static_cast<int32_t>(width) ||
-                    y >= static_cast<int32_t>(height))
-                    continue;
-                if (m_fontAtlasUploader.SampleUploadedCoverage(
-                        static_cast<uint32_t>(x), static_cast<uint32_t>(y)) != 0u)
-                    ++ink;
+                UI::UIDrawTextRun close;
+                close.text = "x";
+                close.x = centreX - 3.0f;
+                close.y = rect.y + 3.0f;
+                close.width = 8.0f;
+                close.height = chromeHeight;
+                close.fontSize = 12.0f;
+                close.fontPixelSize = 12u;
+                close.color = { 0.90f, 0.90f, 0.92f, 1.0f };
+                close.clipIndex = UI::UIClipIndexNone;
+                close.sortKey = 5u;
+                close.batchAnchor = static_cast<uint32_t>(frame.batches.size());
+                frame.AddTextRun(std::move(close));
             }
         }
-        if (ink != 0u)
-        {
-            ++quadsWithInk;
-        }
-        else
-        {
-            emptyQuads += " [" + std::to_string(left) + "," + std::to_string(top) + ".." +
-                std::to_string(right) + "," + std::to_string(bottom) + "]";
-        }
-        quadDetails += " q" + std::to_string(quad / 4u) + "=" + std::to_string(left) + "," +
-            std::to_string(top) + ".." + std::to_string(right) + "," + std::to_string(bottom) +
-            " ink=" + std::to_string(ink);
     }
 
-    // Decisive check: does the baked geometry still describe the atlas the
-    // texture holds? A stale snapshot keeps sampling the cells its glyphs used to
-    // occupy, so compare each quad against the atlas' current glyph rect.
-    std::string mismatchDetails;
-    size_t expectedGlyphCount = 0u;
+    if (menuOpen && windowSize.x > 0.0f && windowSize.y > chromeHeight && menuPosition.x >= 0.0f)
     {
-        std::vector<std::array<float, 4>> expected;
-        auto& atlas = NLS::Render::UI::GetSharedUIFontAtlas();
-        for (const auto& run : snapshot.textRuns)
+        // Tab context menu: two rows (maximize/restore and close) anchored at the click point.
+        constexpr float itemHeight = 24.0f;
+        const float menuWidth = (std::min)(160.0f, windowSize.x - 8.0f);
+        const float menuHeight = itemHeight * 2.0f + 4.0f;
+        const float menuX = (std::clamp)(menuPosition.x, 4.0f,
+            (std::max)(4.0f, windowSize.x - menuWidth - 4.0f));
+        const float menuY = (std::clamp)(menuPosition.y, chromeHeight + 2.0f,
+            (std::max)(chromeHeight + 2.0f, windowSize.y - menuHeight - 2.0f));
+        frame.AddQuad(menuX - 2.0f, menuY - 2.0f, menuX + menuWidth + 2.0f, menuY + menuHeight + 2.0f,
+            { 0.06f, 0.06f, 0.07f, 0.98f }, UI::UIClipIndexNone, 0u, 1000u);
+        frame.AddQuad(menuX, menuY, menuX + menuWidth, menuY + menuHeight,
+            { 0.14f, 0.145f, 0.17f, 0.98f }, UI::UIClipIndexNone, 0u, 1001u);
+        const std::array<const char*, 2> items{ windowMaximized ? "Restore" : "Maximize", "Close" };
+        for (uint32_t index = 0u; index < items.size(); ++index)
         {
-            const auto pixelSize = run.fontPixelSize != 0u
-                ? run.fontPixelSize
-                : static_cast<uint16_t>(run.fontSize);
-            const auto fontAssetId = run.fontAssetId != 0u ? run.fontAssetId : 1u;
-            for (const char raw : run.text)
-            {
-                const auto codepoint = static_cast<uint32_t>(static_cast<unsigned char>(raw));
-                if (codepoint == ' ' || codepoint == '\n' || codepoint == '\r' || codepoint == '\t')
-                    continue;
-                const auto glyph = atlas.Find({ fontAssetId, codepoint, pixelSize });
-                if (!glyph.has_value())
-                    continue;
-                const auto topLeft = NLS::Render::UI::MapUIFontAtlasPageUv(
-                    atlas, glyph->pageIndex, glyph->uv[0], glyph->uv[1]);
-                const auto bottomRight = NLS::Render::UI::MapUIFontAtlasPageUv(
-                    atlas, glyph->pageIndex, glyph->uv[2], glyph->uv[3]);
-                expected.push_back({ topLeft[0], topLeft[1], bottomRight[0], bottomRight[1] });
-            }
-        }
-
-        const size_t compared = (std::min)(expected.size(), snapshot.vertices.size() / 4u);
-        expectedGlyphCount = expected.size();
-        for (size_t quad = 0u; quad < compared; ++quad)
-        {
-            const auto& first = snapshot.vertices[quad * 4u];
-            const auto& opposite = snapshot.vertices[quad * 4u + 2u];
-            const auto bakedU = (std::min)(first.uv[0], opposite.uv[0]);
-            const auto bakedV = (std::min)(first.uv[1], opposite.uv[1]);
-            const bool matches =
-                std::abs(bakedU - expected[quad][0]) <= 0.0005f &&
-                std::abs(bakedV - expected[quad][1]) <= 0.0005f;
-            if (matches)
-                continue;
-            mismatchDetails += " q" + std::to_string(quad) +
-                " baked=" + std::to_string(bakedU) + "," + std::to_string(bakedV) +
-                " atlas=" + std::to_string(expected[quad][0]) + "," +
-                std::to_string(expected[quad][1]);
+            const float itemTop = menuY + 2.0f + itemHeight * static_cast<float>(index);
+            if (menuHighlighted == static_cast<int>(index))
+                frame.AddQuad(menuX + 1.0f, itemTop, menuX + menuWidth - 1.0f, itemTop + itemHeight,
+                    { 0.26f, 0.35f, 0.55f, 1.0f }, UI::UIClipIndexNone, 0u, 1002u);
+            UI::UIDrawTextRun itemRun;
+            itemRun.text = items[index];
+            itemRun.x = menuX + 10.0f;
+            itemRun.y = itemTop + 4.0f;
+            itemRun.width = menuWidth - 20.0f;
+            itemRun.height = itemHeight - 6.0f;
+            itemRun.fontSize = 12.0f;
+            itemRun.fontPixelSize = 12u;
+            itemRun.color = { 0.93f, 0.93f, 0.95f, 1.0f };
+            itemRun.clipIndex = UI::UIClipIndexNone;
+            itemRun.sortKey = 1003u + index;
+            itemRun.batchAnchor = static_cast<uint32_t>(frame.batches.size());
+            frame.AddTextRun(std::move(itemRun));
         }
     }
 
-    std::string rawUvs;
-    for (size_t index = 0u; index < (std::min)(snapshot.vertices.size(), size_t {8u}); ++index)
-    {
-        const auto& vertex = snapshot.vertices[index];
-        rawUvs += " v" + std::to_string(index) + "=" + std::to_string(vertex.uv[0]) + "," +
-            std::to_string(vertex.uv[1]);
-    }
-    NLS_LOG_INFO(
-        "[UIOverlay] glyph quads: vertices=" + std::to_string(snapshot.vertices.size()) +
-        " indices=" + std::to_string(snapshot.indices.size()) +
-        " runs=" + std::to_string(snapshot.textRuns.size()) +
-        " expectedGlyphs=" + std::to_string(expectedGlyphCount) + rawUvs);
-    NLS_LOG_INFO("[UIOverlay] glyph quads rects:" + quadDetails);
-    if (!mismatchDetails.empty())
-    {
-        NLS_LOG_WARNING(
-            "[UIOverlay] glyph quads do not match the current atlas:" + mismatchDetails);
-    }
-
-    if (emptyQuads.empty())
-    {
-        m_quadCoverageRetries = 0u;
-        NLS_LOG_INFO(
-            "[UIOverlay] glyph sample audit: " + std::to_string(quadsWithInk) + "/" +
-            std::to_string(quadCount) +
-            " quad(s) sample ink in the uploaded texture");
-    }
-    else
-    {
-        NLS_LOG_WARNING(
-            "[UIOverlay] glyph sample audit: " + std::to_string(quadsWithInk) + "/" +
-            std::to_string(quadCount) +
-            " quad(s) sample ink; empty at uploaded-texel rects" + emptyQuads);
-        // The sampled texture provably does not contain what the geometry reads,
-        // so its content is behind the atlas. Upload it again instead of leaving
-        // the document with missing glyphs until some unrelated work happens to
-        // refresh the texture.
-        if (m_quadCoverageRetries < 3u)
-        {
-            ++m_quadCoverageRetries;
-            m_fontAtlasUploader.InvalidateUploadedGeneration();
-            m_lastQuadCoverageQuads = 0u;
-            NLS_LOG_WARNING(
-                "[UIOverlay] glyph sample audit: re-uploading the font atlas (attempt " +
-                std::to_string(m_quadCoverageRetries) + " of 3)");
-        }
-    }
+    PublishFrame(driver, std::move(frame), windowSize, framebufferSize, frameId);
 }
 
-void EditorUiOverlayPresenter::InvalidateCanvasPaintCaches()
+void EditorUiOverlayPresenter::RenderSnapshot(Render::Driver& driver, UI::UIDrawSnapshot frame,
+    Maths::Vector2 windowSize, Maths::Vector2 framebufferSize, uint64_t frameId)
 {
-    for (auto* canvas : m_uiRuntimeService.GetCanvases())
-    {
-        if (canvas == nullptr)
-            continue;
-        auto* instance = canvas->GetInstance();
-        if (instance == nullptr)
-            continue;
-        if (auto* root = instance->GetRoot())
-            root->MarkPaintDirty();
-    }
+    PublishFrame(driver, std::move(frame), windowSize, framebufferSize, frameId);
 }
 
-void EditorUiOverlayPresenter::AppendToOverlaySnapshot(NLS::Render::UI::UiDrawDataSnapshot&)
+void EditorUiOverlayPresenter::PublishFrame(Render::Driver& driver, UI::UIDrawSnapshot frame,
+    Maths::Vector2 windowSize, Maths::Vector2 framebufferSize, uint64_t frameId)
 {
-    // Game UI is part of GameOutput. Appending it after ImGui bypasses popup occlusion.
+    if (!frame.textRuns.empty())
+    {
+        NLS_PROFILE_NAMED_SCOPE("EditorUI::ExpandText");
+        NLS::UI::AppendTextQuadGeometry(frame, frameId);
+    }
+    // Panels that finalized their own paint order already did this; a frame assembled here (a dock tab strip, a
+    // floating window, a merged overlay) may not have, and an open dropdown list in it still has to land above the
+    // rows it covers.
+    frame.FinalizePaintOrder();
+    const UI::UiTextureId fontTexture = UI::HasUiFontAtlasTextureId()
+        ? UI::UiTextureId{ UI::GetUiFontAtlasTextureId(), UI::GetUiFontAtlasTextureGeneration() }
+        : UI::UiTextureId{};
+    const auto whitePixelUv = fontTexture.IsValid() ? UI::GetSharedUIFontAtlas().GetWhitePixelUv() : std::array<float, 2>{};
+    const auto frameMetadataForWindow = [&]
+    {
+        NLS_PROFILE_NAMED_SCOPE("EditorUI::BuildWindowStream");
+        return m_frameCache.Build(std::move(frame), windowSize, framebufferSize, frameId, fontTexture, whitePixelUv);
+    };
+    auto frameMetadata = frameMetadataForWindow();
+    Render::DriverUIAccess::PublishUiRenderCommands(driver,
+                                                    std::static_pointer_cast<const Render::RHIUiCommandStreamSnapshot>(frameMetadata->commandStream));
+    Render::DriverUIAccess::PublishUiDrawDataSnapshot(driver, std::move(frameMetadata));
 }
 
-void EditorUiOverlayPresenter::LogDiagnostics(
-    const size_t canvasCount,
-    const size_t documentCount,
-    const bool hasViewBounds,
-    const size_t appendedDrawLists,
-    const size_t appendedVertices)
+void EditorUiOverlayPresenter::Release(Render::Driver& driver)
 {
-    size_t loadedDocuments = documentCount;
-    for (const auto* canvas : m_uiRuntimeService.GetCanvases())
-    {
-        if (canvas != nullptr && canvas->GetDocument() != nullptr)
-            ++loadedDocuments;
-    }
-
-    const uint64_t signature =
-        (static_cast<uint64_t>(canvasCount) << 32u) ^
-        (static_cast<uint64_t>(loadedDocuments) << 16u) ^
-        static_cast<uint64_t>(hasViewBounds ? 1u : 0u) ^
-        (static_cast<uint64_t>(appendedDrawLists) << 8u) ^
-        (static_cast<uint64_t>(appendedVertices) << 24u);
-    if (signature == m_lastDiagnosticSignature)
-        return;
-    m_lastDiagnosticSignature = signature;
-
-    NLS_LOG_INFO(
-        "[UIOverlay] canvases=" + std::to_string(canvasCount) +
-        " loadedDocuments=" + std::to_string(loadedDocuments) +
-        " viewBounds=" + std::string(hasViewBounds ? "yes" : "no") +
-        " fontAtlasTexture=" + std::string(
-            NLS::Render::UI::HasUiFontAtlasTextureId() ? "yes" : "no") +
-        " drawLists=" + std::to_string(appendedDrawLists) +
-        " vertices=" + std::to_string(appendedVertices));
+    Render::DriverUIAccess::PublishUiDrawDataSnapshot(driver, nullptr);
 }
 }

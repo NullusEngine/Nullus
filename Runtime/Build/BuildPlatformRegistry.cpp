@@ -1,5 +1,7 @@
 #include "IBuildPlatform.h"
 
+#include "Filesystem/FileSystemQuery.h"
+
 #include "BuildReport.h"
 
 #include <algorithm>
@@ -21,8 +23,7 @@ std::string AndroidCapabilityReason()
         const char* value = std::getenv(variable);
         if (value == nullptr || value[0] == '\0')
             continue;
-        std::error_code error;
-        if (std::filesystem::is_directory(value, error))
+        if (NLS::Core::FilesystemQuery::IsDirectory(value).value)
         {
             reason += std::string(" Detected ") + variable + " at " + value +
                 "; the APK/AAB packaging backend is still missing.";
@@ -39,7 +40,7 @@ std::string IOSCapabilityReason()
         "iOS requires Xcode archives, Metal, AOT scripting, and provisioning profiles.";
 #if defined(__APPLE__)
     std::error_code error;
-    if (std::filesystem::is_regular_file("/usr/bin/xcodebuild", error))
+    if (NLS::Core::FilesystemQuery::IsRegularFile("/usr/bin/xcodebuild").value && error))
     {
         reason += " Xcode was detected, but the archive/asset-injection backend is still missing.";
         return reason;

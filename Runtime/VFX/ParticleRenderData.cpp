@@ -5,9 +5,9 @@
 namespace NLS::VFX
 {
 std::shared_ptr<const ParticleRenderData> UploadCpuRenderData(
-    const std::shared_ptr<Render::RHI::RHIDevice>& device, const ParticleDataSet& data, std::string& error, const ParticleBounds* bounds)
+    const std::shared_ptr<Render::RHIDevice>& device, const ParticleDataSet& data, std::string& error, const ParticleBounds* bounds)
 {
-    using namespace Render::RHI;
+    using namespace NLS::Render;
     if (!device || !device->IsBackendReady() || data.Attributes().empty())
     { error = "CPU particle rendering requires a device and attribute schema"; return {}; }
     auto result = std::make_shared<ParticleRenderData>();

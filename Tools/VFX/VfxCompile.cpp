@@ -37,7 +37,7 @@ int main(int argc, char** argv)
             return value;
         };
         size_t written = 0, failures = 0, graphModules = 0, policyModules = 0;
-        for (const auto& definition : Authoring::ModuleLibrary())
+        for (const auto& definition : ModuleLibrary())
         {
             const auto directory = root/sanitize(definition.category.empty() ? "Uncategorized" : definition.category);
             std::error_code ignored; std::filesystem::create_directories(directory,ignored);
@@ -57,20 +57,20 @@ int main(int argc, char** argv)
                 return true;
             };
             Graph graph; std::string graphError;
-            bool captured = Authoring::BuildModuleGraph(Authoring::CreateModule(definition.id),graph,graphError,definition.stage);
-            std::vector<Authoring::StageGraph> stageGraphs;
+            bool captured = BuildModuleGraph(CreateModule(definition.id),graph,graphError,definition.stage);
+            std::vector<StageGraph> stageGraphs;
             if (captured)
             {
-                std::vector<Authoring::Stage> capturedStages{definition.stage};
+                std::vector<AuthoringStage> capturedStages{definition.stage};
                 for (const auto stage : definition.additionalStages)
                 {
                     // Only particle stacks can select a stage-specific graph;
                     // simulation stages use the primary graph.
-                    if (stage != Authoring::Stage::ParticleSpawn && stage != Authoring::Stage::ParticleUpdate) continue;
+                    if (stage != AuthoringStage::ParticleSpawn && stage != AuthoringStage::ParticleUpdate) continue;
                     if (std::find(capturedStages.begin(),capturedStages.end(),stage) != capturedStages.end()) continue;
                     capturedStages.push_back(stage);
                     Graph staged; std::string stagedError;
-                    if (!Authoring::BuildModuleGraph(Authoring::CreateModule(definition.id),staged,stagedError,stage))
+                    if (!BuildModuleGraph(CreateModule(definition.id),staged,stagedError,stage))
                     { captured = false; graphError = stagedError; break; }
                     // Only store graphs that differ from the primary one.
                     if (!sameGraph(graph,staged)) stageGraphs.push_back({stage,std::move(staged)});
@@ -82,9 +82,9 @@ int main(int argc, char** argv)
                 ++policyModules;
                 std::cerr << "Native-only module " << definition.id << ": " << graphError << "\n";
             }
-            auto asset = captured ? Authoring::CreateEngineModuleAsset(definition,graph) : Authoring::CreateEngineModuleAsset(definition);
-            if (captured && !stageGraphs.empty()) asset.versions.front().stageGraphs = std::move(stageGraphs);
-            if (!Authoring::SaveScript(path,asset,error))
+            auto asset = captured ? CreateEngineModuleAsset(definition,graph) : CreateEngineModuleAsset(definition);
+            if (captured && !stageGraphs.empty()) asset->versions.front().stageGraphs = std::move(stageGraphs);
+            if (!SaveScript(path,*asset,error))
             { std::cerr << path.string() << ": " << error << "\n"; ++failures; continue; }
             ++written;
         }
@@ -96,14 +96,14 @@ int main(int argc, char** argv)
     if (libraryNew)
     {
         if (argc != 4) return 2;
-        const auto kind = command == "new-function" ? Authoring::AssetKind::Function : command == "new-dynamic-input" ? Authoring::AssetKind::DynamicInput : Authoring::AssetKind::Module;
-        const bool saved = command == "new-emitter" ? Authoring::SaveEmitterSource(argv[2],Authoring::CreateEmitterSource(argv[3]),error) : Authoring::SaveScript(argv[2],Authoring::CreateScript(kind,argv[3]),error);
+        const auto kind = command == "new-function" ? AssetKind::Function : command == "new-dynamic-input" ? AssetKind::DynamicInput : AssetKind::Module;
+        const bool saved = command == "new-emitter" ? SaveEmitterSource(argv[2],*CreateEmitterSource(argv[3]),error) : SaveScript(argv[2],*CreateScript(kind,argv[3]),error);
         if (!saved) { std::cerr << error << "\n"; return 1; } return 0;
     }
     if (command == "new")
     {
         if (argc != 4) return 2;
-        if (Authoring::Save(argv[2],Authoring::CreateSystem(argv[3]),error)) return 0;
+        if (Save(argv[2],*CreateSystem(argv[3]),error)) return 0;
         std::cerr << error << "\n"; return 1;
     }
     if (std::filesystem::absolute(argv[2]).lexically_normal() == std::filesystem::absolute(argv[3]).lexically_normal())
@@ -111,12 +111,12 @@ int main(int argc, char** argv)
     CompiledSystem compiled;
     std::vector<Diagnostic> diagnostics;
     {
-        Authoring::System source; std::vector<Authoring::Issue> issues;
-        if (!Authoring::Load(argv[2],source,error)) { std::cerr << error << "\n"; return 1; }
-        Authoring::SourceLibrary library; const std::array roots{std::filesystem::absolute(argv[2]).parent_path()};
+        System source; std::vector<Issue> issues;
+        if (!Load(argv[2],source,error)) { std::cerr << error << "\n"; return 1; }
+        SourceLibrary library; const std::array roots{std::filesystem::absolute(argv[2]).parent_path()};
         if (!library.Refresh(roots,error)) { std::cerr << error << "\n"; return 1; }
-        std::vector<Authoring::SourceDependency> dependencies;
-        if (!Authoring::Compile(source,library,compiled,dependencies,issues))
+        std::vector<SourceDependency> dependencies;
+        if (!Compile(source,library,compiled,dependencies,issues))
         {
             for (const auto& issue : issues) std::cerr << issue.emitter << ":" << issue.stack << ":" << issue.module << ":" << issue.input << ": " << issue.message << "\n";
             return 1;
@@ -124,7 +124,7 @@ int main(int argc, char** argv)
     }
     if (argc == 6)
     {
-        namespace rhi = NLS::Render::RHI;
+        namespace rhi = NLS::Render;
         const std::string target = argv[5];
         if (std::string(argv[4]) != "--backend" || (target != "dx12" && target != "vulkan" && target != "metal" && target != "all"))
         { std::cerr << "Invalid particle backend option\n"; return 2; }

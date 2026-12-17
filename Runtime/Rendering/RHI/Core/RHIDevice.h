@@ -1,6 +1,6 @@
 #pragma once
 
-namespace NLS::Render::RHI { class UploadBackend; class RHITimestampQuery; }
+namespace NLS::Render { class UploadBackend; class RHITimestampQuery; }
 
 #include <atomic>
 #include <cstdint>
@@ -12,7 +12,7 @@ namespace NLS::Render::RHI { class UploadBackend; class RHITimestampQuery; }
 #include "Rendering/Settings/EPixelDataFormat.h"
 #include "Rendering/Settings/EPixelDataType.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     enum class RHIReadbackStatusCode : uint8_t
     {
@@ -130,8 +130,8 @@ namespace NLS::Render::RHI
             uint32_t y,
             uint32_t width,
             uint32_t height,
-            Settings::EPixelDataFormat format,
-            Settings::EPixelDataType type,
+            EPixelDataFormat format,
+            EPixelDataType type,
             void* data) = 0;
         virtual RHIReadbackResult ReadPixelsChecked(
             const std::shared_ptr<RHITexture>& texture,
@@ -139,8 +139,8 @@ namespace NLS::Render::RHI
             uint32_t y,
             uint32_t width,
             uint32_t height,
-            Settings::EPixelDataFormat format,
-            Settings::EPixelDataType type,
+            EPixelDataFormat format,
+            EPixelDataType type,
             void* data)
         {
             (void)texture;
@@ -162,8 +162,8 @@ namespace NLS::Render::RHI
             uint32_t y,
             uint32_t width,
             uint32_t height,
-            Settings::EPixelDataFormat format,
-            Settings::EPixelDataType type,
+            EPixelDataFormat format,
+            EPixelDataType type,
             void* data)
         {
             return ReadPixelsChecked(texture, x, y, width, height, format, type, data);

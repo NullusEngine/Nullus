@@ -2,7 +2,7 @@
 
 #include <utility>
 
-namespace NLS::Base::Profiling
+namespace NLS::Base
 {
 ProfilerScope::ProfilerScope(const std::string_view name, const std::string_view sourceFunction)
     : m_event(Profiler::BeginScope(name, sourceFunction))

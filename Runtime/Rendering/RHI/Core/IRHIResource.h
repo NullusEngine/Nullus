@@ -8,7 +8,7 @@
 
 #include <cstdint>
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     /**
      * Unified resource type enum for all RHI resources.
@@ -236,4 +236,4 @@ namespace NLS::Render::RHI
     {
         return dynamic_cast<const IRHITexture*>(resource) != nullptr;
     }
-} // namespace NLS::Render::RHI
+} // namespace NLS::Render

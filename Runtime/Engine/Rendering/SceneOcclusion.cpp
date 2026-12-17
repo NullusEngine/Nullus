@@ -13,13 +13,13 @@
 #include "Rendering/Geometry/BoundingSphereUtils.h"
 #include "Rendering/RHI/Core/RHIDevice.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 	namespace
 	{
-		using NLS::Render::RHI::RHIDeviceCapabilities;
-		using NLS::Render::RHI::RHIDeviceFeature;
-		using NLS::Render::RHI::TextureFormatCapability;
+		using NLS::Render::RHIDeviceCapabilities;
+		using NLS::Render::RHIDeviceFeature;
+		using NLS::Render::TextureFormatCapability;
 
 		constexpr size_t kMaxHistoryKeysPerPrimitive = 32u;
 		constexpr float kProjectionEpsilon = 0.00001f;
@@ -95,7 +95,8 @@ namespace NLS::Engine::Rendering
 				key.jitterHash == candidate.jitterHash &&
 				key.depthFormatKey == candidate.depthFormatKey &&
 				key.viewportWidth == candidate.viewportWidth &&
-				key.viewportHeight == candidate.viewportHeight;
+					key.viewportHeight == candidate.viewportHeight &&
+					key.depthSceneRevision == candidate.depthSceneRevision;
 		}
 
 		bool SamePrimitiveIdentity(const SceneOcclusionHistoryKey& key, const SceneOcclusionHistoryKey& candidate)
@@ -117,7 +118,7 @@ namespace NLS::Engine::Rendering
 			const auto historyAge = frame.frameSerial >= *existingOccludedFrame
 				? frame.frameSerial - *existingOccludedFrame
 				: (std::numeric_limits<uint64_t>::max)();
-			return historyAge > frame.maxHistoryAge;
+				return frame.reuseStaticHistory || historyAge > frame.maxHistoryAge;
 		}
 
 		bool ProjectToPacketSample(
@@ -153,10 +154,10 @@ namespace NLS::Engine::Rendering
                 auto bounds=source.modelBounds;
                 auto matrix=source.worldMatrix;
                 if(source.maximumWorldDisplacement>0)
-                {bounds=NLS::Render::Geometry::TransformBounds(bounds,matrix);
+                {bounds=NLS::Render::TransformBounds(bounds,matrix);
                     const auto padding=source.maximumWorldDisplacement*2.f;bounds.size+=Maths::Vector3(padding,padding,padding);
                     matrix=Maths::Matrix4::Identity;}
-                const auto modelCorners = NLS::Render::Geometry::BuildBoundsCorners(bounds);
+                const auto modelCorners = NLS::Render::BuildBoundsCorners(bounds);
 
 			SceneOcclusionPrimitivePacket packet;
 			packet.screenMinX = std::numeric_limits<float>::max();
@@ -168,7 +169,7 @@ namespace NLS::Engine::Rendering
 
 			for (const auto& modelCorner : modelCorners)
 			{
-                    const auto sample = NLS::Render::Geometry::TransformPoint(matrix, modelCorner);
+                    const auto sample = NLS::Render::TransformPoint(matrix, modelCorner);
 				float screenX = 0.0f;
 				float screenY = 0.0f;
 				float depth = 1.0f;
@@ -325,10 +326,55 @@ namespace NLS::Engine::Rendering
 		HashCombine(seed, static_cast<size_t>(key.transformGeneration));
 		HashCombine(seed, static_cast<size_t>(key.representationId));
 		HashCombine(seed, static_cast<size_t>(key.depthWriteEligibilityGeneration));
+			HashCombine(seed, static_cast<size_t>(key.depthSceneRevision));
 		return seed;
 	}
 
-	SceneOcclusionHistory::SceneOcclusionHistory() = default;
+		bool SceneOcclusionQueryState::BeginFrame(SceneOcclusionFrameInput& frame,
+			const bool depthChanged, const bool staticGeometry, const bool observationPending)
+		{
+			if (depthChanged) ++m_depthRevision;
+			frame.depthSceneRevision = m_depthRevision;
+			if (!frame.enabled)
+			{
+				const bool invalidate = m_initialized;
+				m_initialized = m_completed = m_anyOccluded = false;
+				m_stableFrames = 0u;
+				frame.requestObservation = frame.reuseStaticHistory = false;
+				return invalidate;
+			}
+			const bool first = !m_initialized;
+			const bool changed = first || !SameViewIdentity(
+				SceneOcclusionSystem::BuildHistoryKey(frame, {}),
+				SceneOcclusionSystem::BuildHistoryKey(m_view, {}));
+			if (changed)
+			{
+				m_completed = m_anyOccluded = false;
+				m_stableFrames = 0u;
+			}
+			else if (m_stableFrames < 2u) ++m_stableFrames;
+			const bool active = staticGeometry && (first || m_stableFrames != 0u);
+			frame.requestObservation = active && !m_completed && !observationPending;
+			frame.reuseStaticHistory = active;
+			frame.enabled = active && (!m_completed || m_anyOccluded);
+			m_view = frame;
+			m_initialized = true;
+			return changed;
+		}
+
+		void SceneOcclusionQueryState::CompleteObservation(const SceneOcclusionFrameInput& frame,
+			const bool anyOccluded)
+		{
+			if (m_initialized && frame.enabled && SameViewIdentity(
+				SceneOcclusionSystem::BuildHistoryKey(frame, {}),
+				SceneOcclusionSystem::BuildHistoryKey(m_view, {})))
+			{
+				m_completed = true;
+				m_anyOccluded = anyOccluded;
+			}
+		}
+
+		SceneOcclusionHistory::SceneOcclusionHistory() = default;
 
 	SceneOcclusionHistory::~SceneOcclusionHistory() = default;
 
@@ -443,11 +489,12 @@ namespace NLS::Engine::Rendering
 		key.transformGeneration = primitive.transformGeneration;
 		key.representationId = primitive.representationId;
 		key.depthWriteEligibilityGeneration = primitive.depthWriteEligibilityGeneration;
+			key.depthSceneRevision = frame.depthSceneRevision;
 		return key;
 	}
 
 	SceneOcclusionCapabilitySupport SceneOcclusionSystem::ResolveCapabilities(
-		const NLS::Render::RHI::RHIDeviceCapabilities& capabilities,
+		const NLS::Render::RHIDeviceCapabilities& capabilities,
 		const SceneOcclusionCapabilityRequest& request)
 	{
 		if (auto support = CheckFeature(
@@ -539,7 +586,7 @@ namespace NLS::Engine::Rendering
 	}
 
 	SceneOcclusionCapabilitySupport SceneOcclusionSystem::ResolveCapabilities(
-		const NLS::Render::RHI::RHIDevice& device,
+		const NLS::Render::RHIDevice& device,
 		const SceneOcclusionCapabilityRequest& request)
 	{
 		return ResolveCapabilities(device.GetCapabilities(), request);
@@ -584,7 +631,8 @@ namespace NLS::Engine::Rendering
 					const auto historyAge = frame.frameSerial >= *occludedFrame
 						? frame.frameSerial - *occludedFrame
 						: (std::numeric_limits<uint64_t>::max)();
-					if (historyAge <= frame.maxHistoryAge)
+						if (historyAge <= frame.maxHistoryAge ||
+							(frame.reuseStaticHistory && frame.frameSerial >= *occludedFrame))
 					{
 						primitiveResult.culledByOcclusion = true;
 						primitiveResult.fallbackReason = SceneOcclusionFallbackReason::None;
@@ -818,6 +866,7 @@ namespace NLS::Engine::Rendering
 		expectedView.depthFormatKey = frame.depthFormatKey;
 		expectedView.viewportWidth = frame.viewportWidth;
 		expectedView.viewportHeight = frame.viewportHeight;
+			expectedView.depthSceneRevision = frame.depthSceneRevision;
 
 		for (const auto& observation : observations)
 		{

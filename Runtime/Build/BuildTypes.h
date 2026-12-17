@@ -128,7 +128,7 @@ struct BuildProfile
     std::vector<std::string> keepAssetPaths;
     // Raw asset extensions copied loose for phase-1 runtime readers.
     std::vector<std::string> rawAssetExtensions {
-        ".lua", ".ui", ".style", ".loc", ".csv", ".fnt", ".ttf", ".otf", ".json"};
+        ".lua", ".csv", ".fnt", ".json"};
 
     std::string iconPath;
     std::string executableName;

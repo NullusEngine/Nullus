@@ -3,34 +3,58 @@
 #include <algorithm>
 
 #include "RenderDef.h"
+#include "Rendering/FrameGraph/TransientResourcePool.h"
 #include "Rendering/RHI/Core/RHICommand.h"
 #include "Rendering/RHI/Core/RHIDevice.h"
 #include "Rendering/RHI/Utils/ResourceStateTracker/ResourceStateTracker.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
 	class Driver;
 }
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 	class RHIDevice;
 	class RHICommandBuffer;
 }
 
-namespace NLS::Render::FrameGraph
+namespace NLS::Render
 {
-	struct NLS_RENDER_API FrameGraphExecutionContext
-	{
-		NLS::Render::Context::Driver& driver;
-		NLS::Render::RHI::RHIDevice* device = nullptr;
-		NLS::Render::RHI::RHICommandBuffer* commandBuffer = nullptr;
-		NLS::Render::RHI::RHIFrameContext* frameContext = nullptr;
+struct NLS_RENDER_API FrameGraphExecutionContext
+	{		NLS::Render::Driver& driver;
+		NLS::Render::RHIDevice* device = nullptr;
+		NLS::Render::RHICommandBuffer* commandBuffer = nullptr;
+		NLS::Render::RHIFrameContext* frameContext = nullptr;
+		/**
+		 * Optional transient object recycler. Null keeps the original
+		 * create/destroy behaviour, so contexts without a driver-bound pool are
+		 * unaffected.
+		 */
+		TransientResourcePool* transientPool = nullptr;
 
 		bool HasExplicitContext() const
 		{
 			return device != nullptr && commandBuffer != nullptr && frameContext != nullptr;
 		}
+
+		/** True when FrameGraph-owned transients may be recycled by the pool. */
+		bool CanPoolTransientResources() const
+		{
+			return transientPool != nullptr && device != nullptr;
+		}
+
+		/** Fence proving the owning frame slot's GPU work finished; may be null. */
+		std::shared_ptr<NLS::Render::RHIFence> GetFrameRetirementFence() const
+		{
+			return frameContext != nullptr ? frameContext->frameFence : nullptr;
+		}
+
+		/**
+		 * Promotes pooled transients whose GPU fence signalled. Safe to call with
+		 * a null pool; used once per frame at a known-safe point.
+		 */
+		void CollectCompletedTransients() const;
 
 		bool CanTrackExplicitResourceState() const
 		{
@@ -40,7 +64,7 @@ namespace NLS::Render::FrameGraph
 		}
 
 		void RegisterTransientBuffer(
-			const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& buffer,
+			const std::shared_ptr<NLS::Render::RHIBuffer>& buffer,
 			uint64_t retireAfterFrameIndex) const
 		{
 			if (!CanTrackExplicitResourceState())
@@ -50,8 +74,8 @@ namespace NLS::Render::FrameGraph
 		}
 
 		void RegisterTransientTexture(
-			const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
-			const NLS::Render::RHI::RHISubresourceRange& subresourceRange,
+			const std::shared_ptr<NLS::Render::RHITexture>& texture,
+			const NLS::Render::RHISubresourceRange& subresourceRange,
 			uint64_t retireAfterFrameIndex) const
 		{
 			if (!CanTrackExplicitResourceState())
@@ -64,7 +88,7 @@ namespace NLS::Render::FrameGraph
 		}
 
 		void RegisterTransientTextureView(
-			const std::shared_ptr<NLS::Render::RHI::RHITextureView>& textureView,
+			const std::shared_ptr<NLS::Render::RHITextureView>& textureView,
 			uint64_t retireAfterFrameIndex) const
 		{
 			if (!CanTrackExplicitResourceState())
@@ -73,8 +97,8 @@ namespace NLS::Render::FrameGraph
 			frameContext->resourceStateTracker->RegisterTransientTextureView(textureView, retireAfterFrameIndex);
 		}
 
-		NLS::Render::RHI::RHICommandRecordingResult RecordResourceBarriers(
-			const NLS::Render::RHI::RHIBarrierDesc& requestedBarriers) const
+		NLS::Render::RHICommandRecordingResult RecordResourceBarriers(
+			const NLS::Render::RHIBarrierDesc& requestedBarriers) const
 		{
 			if (!CanTrackExplicitResourceState())
 				return {};
@@ -82,23 +106,23 @@ namespace NLS::Render::FrameGraph
 			return RecordResourceBarriers(*commandBuffer, *frameContext, requestedBarriers);
 		}
 
-		static NLS::Render::RHI::RHICommandRecordingResult RecordResourceBarriers(
-			NLS::Render::RHI::RHICommandBuffer& commandBuffer,
-			NLS::Render::RHI::RHIFrameContext& frameContext,
-			const NLS::Render::RHI::RHIBarrierDesc& requestedBarriers)
+		static NLS::Render::RHICommandRecordingResult RecordResourceBarriers(
+			NLS::Render::RHICommandBuffer& commandBuffer,
+			NLS::Render::RHIFrameContext& frameContext,
+			const NLS::Render::RHIBarrierDesc& requestedBarriers)
 		{
 			if (frameContext.resourceStateTracker == nullptr)
 				return {};
 
-			const auto hasWriteAccess = [](const NLS::Render::RHI::AccessMask accessMask)
+			const auto hasWriteAccess = [](const NLS::Render::AccessMask accessMask)
 			{
 				constexpr uint32_t kWriteAccessMask =
-					static_cast<uint32_t>(NLS::Render::RHI::AccessMask::CopyWrite) |
-					static_cast<uint32_t>(NLS::Render::RHI::AccessMask::ShaderWrite) |
-					static_cast<uint32_t>(NLS::Render::RHI::AccessMask::ColorAttachmentWrite) |
-					static_cast<uint32_t>(NLS::Render::RHI::AccessMask::DepthStencilWrite) |
-					static_cast<uint32_t>(NLS::Render::RHI::AccessMask::HostWrite) |
-					static_cast<uint32_t>(NLS::Render::RHI::AccessMask::MemoryWrite);
+					static_cast<uint32_t>(NLS::Render::AccessMask::CopyWrite) |
+					static_cast<uint32_t>(NLS::Render::AccessMask::ShaderWrite) |
+					static_cast<uint32_t>(NLS::Render::AccessMask::ColorAttachmentWrite) |
+					static_cast<uint32_t>(NLS::Render::AccessMask::DepthStencilWrite) |
+					static_cast<uint32_t>(NLS::Render::AccessMask::HostWrite) |
+					static_cast<uint32_t>(NLS::Render::AccessMask::MemoryWrite);
 				return (static_cast<uint32_t>(accessMask) & kWriteAccessMask) != 0u;
 			};
 
@@ -107,7 +131,7 @@ namespace NLS::Render::FrameGraph
 				requestedBarriers.textureBarriers);
 			std::erase_if(
 				resolvedBarriers.bufferBarriers,
-				[&](const NLS::Render::RHI::RHIBufferBarrier& barrier)
+				[&](const NLS::Render::RHIBufferBarrier& barrier)
 				{
 					return barrier.buffer == nullptr ||
 						(barrier.before == barrier.after &&
@@ -116,7 +140,7 @@ namespace NLS::Render::FrameGraph
 				});
 			std::erase_if(
 				resolvedBarriers.textureBarriers,
-				[&](const NLS::Render::RHI::RHITextureBarrier& barrier)
+				[&](const NLS::Render::RHITextureBarrier& barrier)
 				{
 					return barrier.texture == nullptr ||
 						(barrier.before == barrier.after &&
@@ -137,4 +161,10 @@ namespace NLS::Render::FrameGraph
 			return {};
 		}
 	};
+
+	inline void FrameGraphExecutionContext::CollectCompletedTransients() const
+	{
+		if (transientPool != nullptr)
+			transientPool->CollectCompleted();
+	}
 }

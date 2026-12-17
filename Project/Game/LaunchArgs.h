@@ -6,7 +6,7 @@
 #include "Rendering/Settings/DriverSettings.h"
 #include "Rendering/Settings/EGraphicsBackend.h"
 
-namespace NLS::Game::Launch
+namespace NLS::Game
 {
 	struct MaterialValidationLaunchSettings
 	{
@@ -22,8 +22,8 @@ namespace NLS::Game::Launch
 
 	struct ParsedGameLaunchArgs
 	{
-		Render::Settings::RenderDocSettings renderDocSettings;
-		std::optional<Render::Settings::EGraphicsBackend> backendOverride;
+		Render::RenderDocSettings renderDocSettings;
+		std::optional<Render::EGraphicsBackend> backendOverride;
 		std::optional<std::string> projectPathOverride;
 		std::optional<MaterialValidationLaunchSettings> materialValidation;
 		bool hasRenderDocOverride = false;

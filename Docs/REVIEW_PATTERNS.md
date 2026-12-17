@@ -28,7 +28,7 @@ rg -n "CallbackException|terminalCleanup|completeCallbackRunning|CompleteNoClear
 - HZB/occlusion must be conservative: invalid, stale, moved, representation-changed, ineligible-depth, or capability-gated history keeps primitives visible. Ordinary occlusion frames must not introduce synchronous readback, blocking maps, or CPU/GPU fence waits.
 - RHI/FrameGraph HZB changes must declare texture access, exported transitions, dependency edges, and per-subresource ranges. Do not assume DX12 behavior proves Vulkan/Metal/OpenGL/DX11 correctness.
 - Streaming residency must separate interest from residency, deduplicate tickets, enforce CPU/GPU memory and upload budgets, preserve frame-retirement pins, and expose request/commit/evict telemetry.
-- Editor debug overlays and FrameInfo must consume renderer snapshots only; disabled overlays must not traverse live scenes, synchronize render scenes, or drain resource queues.
+- Editor debug overlays must consume renderer snapshots only; disabled overlays must not traverse live scenes, synchronize render scenes, or drain resource queues.
 
 Useful grep:
 

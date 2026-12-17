@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
@@ -31,9 +32,9 @@ internal static partial class MetaParserTool
         {
             if (Mode == "serial")
                 return 1;
-            // Modules may themselves be built in parallel by CMake/MSBuild.
-            // Keep the automatic per-module budget conservative.
-            var automaticJobs = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+            // The shared parse-slot budget caps aggregate native parses across
+            // targets, so one target can use up to the full default budget.
+            var automaticJobs = Math.Clamp(Environment.ProcessorCount / 2, 1, 8);
             return Math.Clamp(Jobs == 0 ? automaticJobs : Jobs, 1, Math.Max(1, headerCount));
         }
     }
@@ -43,9 +44,65 @@ internal static partial class MetaParserTool
     private sealed record ParseWorkerResponse(
         List<HeaderParseResult> Headers, ParseCacheStatistics Cache, List<CppSourceFile> Sources);
 
+    private sealed class TargetParseCaches
+    {
+        private readonly Dictionary<string, HeaderParseCache> _byHeader = new(PathComparer);
+        private readonly List<HeaderParseCache> _caches = [];
+
+        public TargetParseCaches(PrecompileParams target, IReadOnlyList<string> headers, SharedParseInputs inputs)
+        {
+            var local = target.Headers.Select(Path.GetFullPath).ToHashSet(PathComparer);
+            var runtime = Path.Combine(target.RootDir, "Runtime");
+            var owners = new Dictionary<string, PrecompileParams>(PathComparer);
+            if (!string.IsNullOrWhiteSpace(target.RuntimeCatalog))
+            {
+                var modules = JsonSerializer.Deserialize<List<PrecompileParams>>(File.ReadAllText(target.RuntimeCatalog))
+                    ?? throw new InvalidDataException($"Invalid runtime catalog: {target.RuntimeCatalog}");
+                foreach (var module in modules)
+                {
+                    if (!module.IsValid() || !PathComparer.Equals(Path.GetFullPath(module.RootDir), Path.GetFullPath(target.RootDir))
+                        || !IsPathInside(module.SourceDir, runtime))
+                        throw new InvalidDataException($"Invalid runtime module in {target.RuntimeCatalog}: {module.SourceDir}");
+
+                    // The owner determines the C++ environment. The invoking build owns the cache and slot budget.
+                    module.CacheDirectory = target.CacheDirectory;
+                    module.UseCache = target.UseCache;
+                    module.TotalParseJobs = target.TotalParseJobs;
+                    owners.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(module.SourceDir)), module);
+                }
+            }
+
+            PrecompileParams Owner(string header)
+            {
+                if (owners.Count == 0 || local.Contains(header))
+                    return target;
+                for (var path = Path.GetDirectoryName(header); path is not null; path = Path.GetDirectoryName(path))
+                {
+                    if (owners.TryGetValue(path, out var module))
+                        return module;
+                }
+                return target;
+            }
+
+            foreach (var group in headers.GroupBy(Owner))
+            {
+                var cache = new HeaderParseCache(group.Key, inputs);
+                _caches.Add(cache);
+                foreach (var header in group)
+                    _byHeader.Add(header, cache);
+            }
+        }
+
+        public HeaderParseCache this[string header] => _byHeader[header];
+        public List<CppSourceFile> Sources => _caches.SelectMany(cache => cache.Sources).ToList();
+        public ParseCacheStatistics Statistics => new(_caches.Sum(cache => cache.Statistics.Hits),
+            _caches.Sum(cache => cache.Statistics.Misses), _caches.Sum(cache => cache.Statistics.SharedHits),
+            _caches[0].Statistics.TotalJobs);
+    }
+
     private static ParseBatch ParseHeaders(
         string rootDir, IReadOnlyList<string> headers, PrecompileParams config, ParseExecutionSettings execution,
-        SharedParseInputs? inputs = null)
+        SharedParseInputs inputs)
     {
         if (headers.Count == 0)
             return new ParseBatch(new Dictionary<string, List<ReflectTypeInfo>>(PathComparer), new(), []);
@@ -53,12 +110,14 @@ internal static partial class MetaParserTool
         if (execution.Mode == "processes")
             return ParseHeadersInProcesses(headers, config, execution.ResolveJobs(headers.Count));
 
-        var cache = new HeaderParseCache(config, inputs);
+        var caches = new TargetParseCaches(config, headers, inputs);
         var results = new List<ReflectTypeInfo>[headers.Count];
-        Parallel.For(0, headers.Count, new ParallelOptions { MaxDegreeOfParallelism = execution.ResolveJobs(headers.Count) },
-            index => results[index] = ParseSingleHeader(rootDir, headers[index], cache));
+        // Target-local misses often form a single run ahead of cached Runtime headers.
+        var indices = Partitioner.Create(Enumerable.Range(0, headers.Count), EnumerablePartitionerOptions.NoBuffering);
+        Parallel.ForEach(indices, new ParallelOptions { MaxDegreeOfParallelism = execution.ResolveJobs(headers.Count) },
+            index => results[index] = ParseSingleHeader(rootDir, headers[index], caches[headers[index]]));
         return new ParseBatch(Enumerable.Range(0, headers.Count).ToDictionary(index => headers[index], index => results[index], PathComparer),
-            cache.Statistics, cache.Sources);
+            caches.Statistics, caches.Sources);
     }
 
     private static List<ReflectTypeInfo> ParseSingleHeader(string rootDir, string header, HeaderParseCache cache)
@@ -82,15 +141,17 @@ internal static partial class MetaParserTool
             var request = JsonSerializer.Deserialize<ParseWorkerRequest>(File.ReadAllText(requestPath))
                 ?? throw new InvalidOperationException("Empty parser worker request.");
             var rootDir = Path.GetFullPath(request.Config.RootDir);
-            var cache = new HeaderParseCache(request.Config);
+            var caches = new TargetParseCaches(request.Config, request.Headers, new SharedParseInputs());
             var results = new List<HeaderParseResult>();
             foreach (var header in request.Headers)
             {
                 Console.WriteLine($"[MetaParser] Worker parsing {header}");
-                results.Add(new HeaderParseResult(header, ParseSingleHeader(rootDir, header, cache)));
+                results.Add(new HeaderParseResult(header, ParseSingleHeader(rootDir, header, caches[header])));
             }
-            VerifyCachedSourceFiles(cache.Sources);
-            File.WriteAllText(responsePath, JsonSerializer.Serialize(new ParseWorkerResponse(results, cache.Statistics, cache.Sources)));
+            var sources = caches.Sources;
+            VerifyCachedSourceFiles(sources);
+            WriteParseStageProfile();
+            File.WriteAllText(responsePath, JsonSerializer.Serialize(new ParseWorkerResponse(results, caches.Statistics, sources)));
             return 0;
         }
         catch (Exception ex)
@@ -181,6 +242,8 @@ internal static partial class MetaParserTool
             var errors = await errorTask;
             if (process.ExitCode != 0)
                 throw new InvalidOperationException($"Parser worker exited with code {process.ExitCode}:{Environment.NewLine}{output}{errors}");
+            if (ParseStageProfilingEnabled && !string.IsNullOrEmpty(output))
+                Console.Write(output);
             if (!string.IsNullOrEmpty(errors))
                 Console.Error.Write(errors);
 

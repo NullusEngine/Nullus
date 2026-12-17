@@ -9,7 +9,7 @@
 #include "Rendering/Geometry/BoundingSphere.h"
 #include "Rendering/Resources/Mesh.h"
 #include "Rendering/Settings/ECullingOptions.h"
-namespace NLS::Render::Data
+namespace NLS::Render
 {
 	/**
 	* Mathematic representation of a 3D frustum
@@ -17,9 +17,9 @@ namespace NLS::Render::Data
 	class NLS_RENDER_API Frustum
 	{
 	public:
-        using Mesh = Resources::Mesh;
-        using Bounds = Render::Geometry::Bounds;
-        using BoundingSphere = Render::Geometry::BoundingSphere;
+        using Mesh = Mesh;
+        using Bounds = Render::Bounds;
+        using BoundingSphere = Render::BoundingSphere;
 
 		/**
 		* Update frustum values

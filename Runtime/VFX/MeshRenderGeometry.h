@@ -12,7 +12,7 @@ struct MeshRenderGeometry
 {
     struct Level
     {
-        std::shared_ptr<Render::RHI::RHIMesh> mesh;
+        std::shared_ptr<Render::RHIMesh> mesh;
         // Minimum projected viewport-height fraction for this level.
         float screenSize = 1.0f;
     };

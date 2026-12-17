@@ -4,6 +4,7 @@
 #include <Math/Matrix4.h>
 #include <Math/Quaternion.h>
 #include <Math/Vector3.h>
+#include <Reflection/Macros.h>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -12,6 +13,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include "Animation.generated.h"
 
 namespace NLS::Animation
 {
@@ -43,7 +45,7 @@ struct Skeleton
     NLS_ANIMATION_API std::string Signature() const;
 };
 
-enum class Interpolation : uint8_t {Step, Linear, CubicSpline};
+ENUM(Interpolation) : uint8_t {Step, Linear, CubicSpline};
 using Value = std::array<float,4>;
 struct Channel
 {
@@ -59,13 +61,21 @@ struct BoneTrack
     std::string bone;
     Channel translation, rotation, scale;
 };
-struct Curve {std::string name; Channel channel;};
-struct Notify
+STRUCT(Curve)
 {
-    uint64_t id = 0;
-    std::string name, payload;
-    double start = 0, end = 0;
-    float threshold = .01f;
+    GENERATED_BODY()
+    PROPERTY() std::string name;
+    Channel channel;
+};
+STRUCT(Notify)
+{
+    GENERATED_BODY()
+    PROPERTY() uint64_t id = 0;
+    PROPERTY() std::string name;
+    PROPERTY() std::string payload;
+    PROPERTY() double start = 0;
+    PROPERTY() double end = 0;
+    PROPERTY() float threshold = .01f;
 };
 struct Clip
 {

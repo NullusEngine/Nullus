@@ -1,0 +1,3 @@
+# Namespace-depth violations accepted at adoption time.
+# Remove an entry by fixing the declaration; the file shrinks over time.
+

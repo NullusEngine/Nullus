@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
 LightComponent::LightComponent()
 {
@@ -14,7 +14,7 @@ LightComponent::LightComponent()
 
 void LightComponent::OnCreate()
 {
-		m_data = new Render::Entities::Light(&m_owner->GetTransform()->GetTransform());
+		m_data = new Render::Light(&m_owner->GetTransform()->GetTransform());
 		SetLightType(lightType);
 		SetColor(color);
 		SetIntensity(intensity);
@@ -24,7 +24,7 @@ void LightComponent::OnCreate()
 		SetSize(size);
 }
 
-void LightComponent::SetLightType(Render::Settings::ELightType type)
+void LightComponent::SetLightType(Render::ELightType type)
 {
 		lightType = type;
 		if (m_data)
@@ -32,7 +32,7 @@ void LightComponent::SetLightType(Render::Settings::ELightType type)
 	MarkRenderStateChanged();
 }
 
-const Render::Entities::Light* LightComponent::GetData() const
+const Render::Light* LightComponent::GetData() const
 {
 	return m_data;
 }
@@ -115,8 +115,8 @@ void LightComponent::SetSize(const Maths::Vector3& p_size)
 	MarkRenderStateChanged();
 }
 
-Render::Settings::ELightType LightComponent::GetLightType() const
+Render::ELightType LightComponent::GetLightType() const
 {
 		return lightType;
 }
-} // namespace NLS::Engine::Components
+} // namespace NLS::Engine

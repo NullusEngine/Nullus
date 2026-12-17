@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <unordered_map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -8,16 +9,18 @@
 
 #include "Inspector/ComponentEditor.h"
 #include "Inspector/InspectorTypes.h"
-#include <UI/Controls/Control.h>
-#include "Properties/PropertyControlState.h"
+#include "Inspector/InspectorValueField.h"
+#include <UI/Controls/ControlResult.h>
 #include <stdexcept>
+#include <typeindex>
 
-namespace NLS::Engine::Components { class Component; }
+namespace NLS::Engine { class Component; }
+namespace NLS::UI { struct UIDrawSnapshot; }
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 struct InspectorObjectReferencePickerState;
-namespace Serialization = NLS::Editor::Serialization;
+namespace Serialization = NLS::Editor;
 
 enum class InspectorDrawerScope : uint8_t
 {
@@ -27,12 +30,6 @@ enum class InspectorDrawerScope : uint8_t
     TypeFamily,
     ReadOnlyFallback,
     Builtin
-};
-
-struct TargetEditorRegistration
-{
-    InspectorTargetKind targetKind = InspectorTargetKind::None;
-    std::string identifier;
 };
 
 struct ComponentEditorRegistration
@@ -58,6 +55,21 @@ struct ComponentEditorRegistration
     std::string scriptTypeName;
 };
 
+class PropertyDrawerState
+{
+public:
+    template<class T>
+    T& Get()
+    {
+        auto& value = m_extensions[std::type_index(typeid(T))];
+        if (!value) value = std::make_shared<T>();
+        return *static_cast<T*>(value.get());
+    }
+
+private:
+    std::unordered_map<std::type_index, std::shared_ptr<void>> m_extensions;
+};
+
 // Property drawers never receive a raw target pointer. They operate on the
 // staged SerializedProperty and commit through its SerializedObject boundary.
 struct InspectorPropertyDrawerContext
@@ -72,26 +84,29 @@ struct InspectorPropertyDrawerContext
     InspectorObjectReferencePickerState* objectReferencePickerState = nullptr;
     // Canonical property cursor for drawers that need to read/write staged
     // values directly. PropertyNode is presentation metadata only.
-    Serialization::SerializedProperty* serializedProperty = nullptr;
-    UI::Controls::ControlResult interaction;
+    SerializedProperty* serializedProperty = nullptr;
+    UI::ControlResult interaction;
     bool structureChanged = false;
     // Compatibility hook; forwards to the registered shared collection drawer.
-    std::function<UI::Controls::ControlResult()> drawCollection;
-    Serialization::SerializedObject* serializedObject = nullptr;
+    std::function<UI::ControlResult()> drawCollection;
+    SerializedObject* serializedObject = nullptr;
     bool readOnly = false;
     float labelColumnWidth = 0;
-    std::function<UI::Controls::ControlResult(const PropertyNode&)> drawChild;
+    std::function<UI::ControlResult(const PropertyNode&)> drawChild;
     std::function<void(const PropertyNode&)> notifyChanged;
     std::function<void()> drawMenu;
+    // Canvas supplied by the IMGUIContainer bridge for immediate-mode drawers.
+    // Retained drawers receive their target element instead and leave this null.
+    NLS::UI::UIDrawSnapshot* canvas = nullptr;
     std::function<void(std::string_view,bool)> setExpanded;
     std::optional<bool> expandedOverride;
-    std::function<UI::Controls::ControlResult()> drawStructure;
-    std::function<UI::Controls::ControlResult()> drawReference;
-    void* state = nullptr;
+    std::function<UI::ControlResult()> drawStructure;
+    std::function<UI::ControlResult()> drawReference;
+    PropertyDrawerState* state = nullptr;
     template<class T> T& GetState() const
     {
         if(!state) throw std::logic_error("Property drawer state is only available during Draw");
-        return static_cast<Properties::PropertyControlState*>(state)->Get<T>();
+        return state->Get<T>();
     }
 
 };
@@ -112,6 +127,7 @@ struct PropertyDrawerRegistration
     // Return true after drawing, including when the control was not changed.
     // A false return asks InspectorPropertyEditor to continue with its shared drawer.
     std::function<bool(InspectorPropertyDrawerContext&)> draw;
+    std::function<std::unique_ptr<UI::UIElement>(const PropertyNode&, const meta::Variant&, bool, PropertyValueCommit)> build;
     // Field paths are only meaningful inside their declaring type. Empty keeps
     // the legacy wildcard contract for existing generated registrations.
     std::string ownerTypeName;
@@ -137,8 +153,19 @@ public:
     void RegisterTargetAdapter(std::shared_ptr<IInspectorTargetAdapter> adapter);
     [[nodiscard]] const IInspectorTargetAdapter* ResolveTargetAdapter(const InspectorTargetSet& targets) const;
 
-    void RegisterTargetEditor(TargetEditorRegistration registration);
     void RegisterComponentEditor(ComponentEditorRegistration registration);
+    // Registers the predicate that decides whether a metadata key applies to a
+    // property row. A drawer registered with that metadataKey is then selected
+    // for rows the predicate matches. This is what lets a third party attach a
+    // drawer to its own reflected metadata without editing this table.
+    //
+    // The built-in keys (Flags, Range, Multiline, ...) go through the same path
+    // from the constructor. Re-registering any key, built-in or not, throws.
+    using MetadataKeyResolver = std::function<bool(const PropertyNode&)>;
+    void RegisterMetadataKey(std::string key, MetadataKeyResolver resolver);
+    // True when `key` applies to this row: either the row names its drawer
+    // explicitly with that key, or the registered predicate matches.
+    [[nodiscard]] bool MatchesMetadataKey(const PropertyNode& node, const std::string& key) const;
     // Removes every component editor whose identifier starts with the given
     // prefix.  The scripted editor registry owns identifiers prefixed with
     // "script:" and re-registers them after a domain reload, so it must be
@@ -167,10 +194,13 @@ private:
     [[nodiscard]] bool IsDuplicate(const PropertyDrawerRegistration& registration) const;
 
     std::vector<std::shared_ptr<IInspectorTargetAdapter>> m_adapters;
-    std::vector<TargetEditorRegistration> m_targetEditors;
     std::vector<ComponentEditorRegistration> m_componentEditors;
     std::vector<PropertyDrawerRegistration> m_propertyDrawers;
     std::vector<DecoratorDrawerRegistration> m_decoratorDrawers;
+    // Metadata key to predicate. The built-in keys are installed here by the
+    // constructor rather than living in a hardcoded if-chain, so a registered
+    // key and a built-in one are the same kind of thing.
+    std::unordered_map<std::string, MetadataKeyResolver> m_metadataKeys;
     uint64_t m_version = 1u;
     uint64_t m_lifecycleId = 0u;
     std::shared_ptr<const void> m_lifetime = std::make_shared<int>();
@@ -178,4 +208,4 @@ private:
     std::unordered_map<uint64_t,std::function<void()>> m_drawerListeners;
 
 };
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

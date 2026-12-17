@@ -1,9 +1,9 @@
 #include "Rendering/Resources/ShaderParameterBinder.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     ShaderParameterBindResult ShaderParameterBinder::SetShaderParameters(
-        RHI::RHICommandBuffer&,
+        RHICommandBuffer&,
         const ShaderType& shaderType,
         const std::vector<ShaderParameterStruct>& parameters)
     {

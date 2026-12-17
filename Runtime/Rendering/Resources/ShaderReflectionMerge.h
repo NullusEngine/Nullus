@@ -4,7 +4,7 @@
 
 #include "Rendering/Resources/ShaderReflection.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     NLS_RENDER_API bool TryMergeShaderReflection(
         ShaderReflection& destination,

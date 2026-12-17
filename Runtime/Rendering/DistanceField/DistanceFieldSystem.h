@@ -5,7 +5,7 @@
 #include "Rendering/Context/RenderScenePackage.h"
 #include "Rendering/DistanceField/DistanceFieldSceneData.h"
 
-namespace NLS::Render::DistanceField
+namespace NLS::Render
 {
     enum class DistanceFieldVisualization : uint32_t { Off, Mesh, Global };
     enum class DistanceFieldDebugChannel : uint32_t { Surface, Steps, SignedSlice, Normals, Clipmaps, Pages, Residency };
@@ -26,6 +26,7 @@ namespace NLS::Render::DistanceField
         double updateCpuMs = 0;
         std::optional<double> gpuUpdateMs;
         std::string diagnostic;
+        bool maintenanceActive = false;
         [[nodiscard]] bool CanReuseVisualization() const
         { return !pendingLoads && !dirtyPages && gpuUpdateMs.has_value() && diagnostic.empty(); }
     };
@@ -34,9 +35,10 @@ namespace NLS::Render::DistanceField
         uint64_t viewId = 0, frameSerial = 0;
         std::shared_ptr<const void> viewLifetime;
         std::vector<DistanceFieldObjectInput> objects;
+        std::shared_ptr<const std::vector<DistanceFieldObjectInput>> objectSnapshot;
         Maths::Vector3 cameraPosition;
         Maths::Matrix4 inverseViewProjection = Maths::Matrix4::Identity;
-        std::shared_ptr<RHI::RHITexture> outputTexture;
+        std::shared_ptr<RHITexture> outputTexture;
         uint32_t width = 0, height = 0;
         float traceDistance = 2048;
         DistanceFieldDebugSettings debug;
@@ -44,26 +46,26 @@ namespace NLS::Render::DistanceField
     };
     struct DistanceFieldGpuResources
     {
-        std::shared_ptr<RHI::RHIBuffer> objects, meshIndirection, pageTable, samplingConstants;
-        std::shared_ptr<RHI::RHITextureView> meshAtlas, globalAtlas;
-        std::shared_ptr<RHI::RHISampler> sampler;
+        std::shared_ptr<RHIBuffer> objects, meshIndirection, pageTable, samplingConstants;
+        std::shared_ptr<RHITextureView> meshAtlas, globalAtlas;
+        std::shared_ptr<RHISampler> sampler;
         uint32_t objectCount = 0;
         uint64_t revision = 0;
         std::shared_ptr<const void> lifetime;
     };
     struct DistanceFieldFrameResources
     {
-        std::vector<Context::RenderPassCommandInput> passes;
-        std::shared_ptr<RHI::RHIBuffer> probeResults;
+        std::vector<RenderPassCommandInput> passes;
+        std::shared_ptr<RHIBuffer> probeResults;
         std::shared_ptr<const DistanceFieldGpuResources> gpuResources;
-        std::optional<Context::PostSubmitBufferReadbackRequest> timingReadback;
+        std::optional<PostSubmitBufferReadbackRequest> timingReadback;
         DistanceFieldStats stats;
     };
     class NLS_RENDER_API DistanceFieldSystem
     {
     public:
-        static std::shared_ptr<DistanceFieldSystem> Get(const std::shared_ptr<RHI::RHIDevice>& device);
-        explicit DistanceFieldSystem(std::shared_ptr<RHI::RHIDevice> device);
+        static std::shared_ptr<DistanceFieldSystem> Get(const std::shared_ptr<RHIDevice>& device);
+        explicit DistanceFieldSystem(std::shared_ptr<RHIDevice> device);
         ~DistanceFieldSystem();
         DistanceFieldFrameResources BuildFrame(DistanceFieldFrameInput input);
         [[nodiscard]] DistanceFieldStats GetStats() const;

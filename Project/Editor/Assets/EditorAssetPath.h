@@ -12,7 +12,7 @@
 #include <system_error>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 struct EditorAssetRoot
 {
@@ -94,13 +94,13 @@ inline void AppendBuiltInShaderAssetRoot(
     std::vector<EditorAssetRoot>& roots,
     const std::filesystem::path& projectRoot)
 {
-    const auto normalizedProjectRoot = NLS::Core::Assets::NormalizeAssetPath(projectRoot);
+    const auto normalizedProjectRoot = NLS::Core::NormalizeAssetPath(projectRoot);
     if (normalizedProjectRoot.empty() || normalizedProjectRoot == normalizedProjectRoot.root_path())
         return;
 
     std::vector<std::filesystem::path> candidateRoots;
     const auto installShaderRoot =
-        (NLS::Platform::Process::ResolveInstallResourceRoots().engineAssetsRoot /
+        (NLS::Platform::ResolveInstallResourceRoots().engineAssetsRoot /
             "Shaders").lexically_normal();
     if (!installShaderRoot.empty())
         candidateRoots.push_back(installShaderRoot);
@@ -126,7 +126,8 @@ inline void AppendBuiltInShaderAssetRoot(
             builtInShaderRoot,
             true,
             std::filesystem::path("Assets") / "Engine" / "Shaders",
-            normalizedProjectRoot / "Library"
+            normalizedProjectRoot / "Library",
+            "nullus-engine-asset:Assets/Engine/Shaders/"
         });
         return;
     }
@@ -143,7 +144,7 @@ inline std::vector<EditorAssetRoot> MakeEditorAssetRoots(
         if (root.empty())
             continue;
 
-        const auto normalized = NLS::Core::Assets::NormalizeAssetPath(root);
+        const auto normalized = NLS::Core::NormalizeAssetPath(root);
         if (normalized.empty() || normalized == normalized.root_path())
             continue;
 
@@ -167,7 +168,7 @@ inline std::vector<EditorAssetRoot> MakeEditorAssetRoots(
 
 inline std::vector<EditorAssetRoot> MakeProjectEditorAssetRoots(const std::filesystem::path& projectRoot)
 {
-    const auto normalized = NLS::Core::Assets::NormalizeAssetPath(projectRoot);
+    const auto normalized = NLS::Core::NormalizeAssetPath(projectRoot);
     if (normalized.empty() || normalized == normalized.root_path())
         return {};
 
@@ -179,8 +180,8 @@ inline std::vector<EditorAssetRoot> MakeProjectEditorAssetRoots(const std::files
     }};
 
     AppendBuiltInShaderAssetRoot(roots, normalized);
-    if (NLS::Core::ServiceLocator::Contains<NLS::Core::Assets::PluginContentRoots>())
-        for (const auto& plugin : NLS::Core::ServiceLocator::Get<NLS::Core::Assets::PluginContentRoots>().roots)
+    if (NLS::Core::ServiceLocator::Contains<NLS::Core::PluginContentRoots>())
+        for (const auto& plugin : NLS::Core::ServiceLocator::Get<NLS::Core::PluginContentRoots>().roots)
             roots.push_back({plugin.physicalPath, true, plugin.logicalPath.lexically_relative(normalized), plugin.libraryPath, plugin.identityNamespace});
 
     return roots;
@@ -306,7 +307,7 @@ inline const EditorAssetRoot* FindEditorAssetRootForAbsolutePath(
     const std::vector<EditorAssetRoot>& roots,
     const std::filesystem::path& absolutePath)
 {
-    const auto candidate = NLS::Core::Assets::NormalizeAssetPath(absolutePath);
+    const auto candidate = NLS::Core::NormalizeAssetPath(absolutePath);
     const EditorAssetRoot* bestRoot = nullptr;
     size_t bestSpecificity = 0u;
 
@@ -342,10 +343,10 @@ inline std::optional<std::filesystem::path> CandidateForEditorAssetRoot(
                 return std::nullopt;
         }
 
-        return NLS::Core::Assets::NormalizeAssetPath(root.path / relative);
+        return NLS::Core::NormalizeAssetPath(root.path / relative);
     }
 
-    return NLS::Core::Assets::NormalizeAssetPath(root.path / normalizedAssetPath);
+    return NLS::Core::NormalizeAssetPath(root.path / normalizedAssetPath);
 }
 
 inline std::filesystem::path ResolveEditorAssetPath(
@@ -364,7 +365,7 @@ inline std::filesystem::path ResolveEditorAssetPath(
 
     if (normalized.is_absolute())
     {
-        const auto candidate = NLS::Core::Assets::NormalizeAssetPath(normalized);
+        const auto candidate = NLS::Core::NormalizeAssetPath(normalized);
         const auto* root = FindEditorAssetRootForAbsolutePath(roots, candidate);
         if (!root || !IsPhysicalPathInsideEditorAssetRoot(candidate, root->path))
             return {};
@@ -426,7 +427,7 @@ inline std::string ToEditorAssetPath(
     const std::vector<EditorAssetRoot>& roots,
     const std::filesystem::path& absolutePath)
 {
-    const auto normalized = NLS::Core::Assets::NormalizeAssetPath(absolutePath);
+    const auto normalized = NLS::Core::NormalizeAssetPath(absolutePath);
     const auto* root = FindEditorAssetRootForAbsolutePath(roots, normalized);
     if (!root)
         return NormalizeEditorAssetPath(normalized);

@@ -7,7 +7,7 @@
 #include <GameObject.h>
 #include "Undo/ObjectUndoTarget.h"
 
-namespace NLS::Editor::Undo
+namespace NLS::Editor
 {
 // Typed scene-object facade over ObjectUndoTarget. It keeps Scene View's
 // scene-membership and editor-transient checks local while sharing the stable
@@ -42,7 +42,7 @@ public:
         return m_target.GetScope();
     }
 
-    [[nodiscard]] const Engine::Serialize::ObjectIdentifier& GetObjectIdentifier() const noexcept
+    [[nodiscard]] const Engine::ObjectIdentifier& GetObjectIdentifier() const noexcept
     {
         return m_target.GetObjectIdentifier();
     }
@@ -78,4 +78,4 @@ private:
 
     ObjectUndoTarget m_target;
 };
-} // namespace NLS::Editor::Undo
+} // namespace NLS::Editor

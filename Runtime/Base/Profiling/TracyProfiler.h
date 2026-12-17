@@ -8,7 +8,7 @@
 #define NLS_ENABLE_TRACY 0
 #endif
 
-namespace NLS::Base::Profiling
+namespace NLS::Base
 {
 class NLS_BASE_API TracyProfiler final : public IProfilerDestination
 {

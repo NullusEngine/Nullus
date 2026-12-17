@@ -1,13 +1,12 @@
 #include "VfxGraphSchemaSerialization.h"
 #include "CompiledSystem.h"
+#include "VfxSystemSerialization.h"
 #include "VfxValueSerialization.h"
 #include "VfxTypeRules.h"
 
 #include <algorithm>
 #include <cmath>
 #include <Json/json.hpp>
-#include <Core/Assets/NativeArtifactContainer.h>
-#include <Core/Assets/ArtifactManifest.h>
 #include <array>
 #include <limits>
 #include <type_traits>
@@ -17,7 +16,7 @@ namespace NLS::VFX
 namespace
 {
 using Json = nlohmann::json;
-namespace rhi = Render::RHI;
+namespace rhi = NLS::Render;
 constexpr size_t kMaximumShaderBytes = 16u*1024u*1024u;
 
 template<class T> auto Kernels(T& shaders)
@@ -101,12 +100,12 @@ Json Encode(const Program& program)
     result["parameterSize"] = program.parameters.size;
     result["parameterAlignment"] = program.parameters.alignment;
     for (const auto& parameter : program.parameters.entries)
-        result["parameters"].push_back({{"name", parameter.name}, {"type", parameter.type}, {"offset", parameter.offset}, {"default", Detail::EncodeValue(parameter.defaultValue.scalar, Typed::ToValueType(parameter.type))}});
+        result["parameters"].push_back({{"name", parameter.name}, {"type", parameter.type}, {"offset", parameter.offset}, {"default", EncodeValue(parameter.defaultValue.scalar, ToValueType(parameter.type))}});
     for (const auto& attribute : program.attributes)
         result["attributes"].push_back({{"name", attribute.name}, {"type", attribute.type}, {"read", attribute.read}, {"write", attribute.write}});
-    if(!program.dataInterfaces.empty())result["dataInterfaces"]=Schema::EncodeDataInterfaces(program.dataInterfaces);
+    if(!program.dataInterfaces.empty())result["dataInterfaces"]=EncodeDataInterfaces(program.dataInterfaces);
     for (const auto& instruction : program.instructions)
-        result["instructions"].push_back({{"operation", static_cast<uint32_t>(instruction.operation)}, {"type", instruction.type}, {"inputs", instruction.inputs}, {"inputTypes", instruction.inputTypes}, {"fieldIndices", instruction.fieldIndices}, {"destination", instruction.destination}, {"attribute", instruction.attribute}, {"parameter", instruction.parameter}, {"randomStream", instruction.randomStream}, {"name", instruction.name}, {"literal", Detail::EncodeValue(instruction.literal.scalar, Typed::ToValueType(instruction.type))}});
+        result["instructions"].push_back({{"operation", static_cast<uint32_t>(instruction.operation)}, {"type", instruction.type}, {"inputs", instruction.inputs}, {"inputTypes", instruction.inputTypes}, {"fieldIndices", instruction.fieldIndices}, {"destination", instruction.destination}, {"attribute", instruction.attribute}, {"parameter", instruction.parameter}, {"randomStream", instruction.randomStream}, {"name", instruction.name}, {"literal", EncodeValue(instruction.literal.scalar, ToValueType(instruction.type))}});
     return result;
 }
 
@@ -122,23 +121,23 @@ Program Decode(const Json& source, ScriptStage expected, const std::vector<Attri
     const auto type = [](const Json& input)
     {
         const auto id = input.get<uint32_t>();
-        if (id < Typed::kBool || id > Typed::kFloat4)
+        if (id < kBool || id > kFloat4)
             throw std::runtime_error("Unknown runtime bytecode value type");
         return id;
     };
     for (const auto& entry : source.at("parameters"))
     {
-        Typed::ParameterMapEntry parameter;
+        ParameterMapEntry parameter;
         parameter.name = entry.at("name").get<std::string>();
         parameter.type = type(entry.at("type"));
         parameter.offset = entry.at("offset").get<uint32_t>();
         parameter.defaultValue.type = parameter.type;
-        parameter.defaultValue.scalar = Detail::DecodeValue(entry.at("default"), Typed::ToValueType(parameter.type));
+        parameter.defaultValue.scalar = DecodeValue(entry.at("default"), ToValueType(parameter.type));
         program.parameters.entries.push_back(std::move(parameter));
     }
     for (const auto& entry : source.at("attributes"))
         program.attributes.push_back({entry.at("name").get<std::string>(), type(entry.at("type")), entry.at("read").get<bool>(), entry.at("write").get<bool>()});
-    program.dataInterfaces=Schema::DecodeDataInterfaces(source.value("dataInterfaces",Json::array()));
+    program.dataInterfaces=DecodeDataInterfaces(source.value("dataInterfaces",Json::array()));
     for (const auto& entry : source.at("instructions"))
     {
         Instruction instruction;
@@ -162,29 +161,29 @@ Program Decode(const Json& source, ScriptStage expected, const std::vector<Attri
         if (!instruction.fieldIndices.empty())
             throw std::runtime_error("Unexpected aggregate runtime field metadata");
         instruction.literal.type = instruction.type;
-        instruction.literal.scalar = Detail::DecodeValue(entry.at("literal"), Typed::ToValueType(instruction.type));
+        instruction.literal.scalar = DecodeValue(entry.at("literal"), ToValueType(instruction.type));
         program.instructions.push_back(std::move(instruction));
     }
-    Typed::TypeRegistry types;
+    TypeRegistry types;
     std::string error;
     std::vector<int32_t> bindings;
-    if (!Typed::ValidateBytecodeProgram(program, types, error))
+    if (!ValidateBytecodeProgram(program, types, error))
         throw std::runtime_error(error);
     ParticleDataSet schema;
     schema.Initialize(attributes, 1);
-    if (!Typed::BindBytecodeAttributes(program, schema, bindings, error))
+    if (!BindBytecodeAttributes(program, schema, bindings, error))
         throw std::runtime_error(error);
     return program;
 }
 }
 
-const PlatformShaderPrograms* CompiledSystem::FindPlatform(Render::RHI::NativeBackendType backend) const
+const PlatformShaderPrograms* CompiledSystem::FindPlatform(Render::NativeBackendType backend) const
 {
     const auto found = std::find_if(platforms.begin(),platforms.end(),[&](const auto& platform) { return platform.backend == backend; });
     return found == platforms.end() ? nullptr : &*found;
 }
 
-bool ValidatePlatformPrograms(const CompiledSystem& system, Render::RHI::NativeBackendType backend, std::string& error)
+bool ValidatePlatformPrograms(const CompiledSystem& system, Render::NativeBackendType backend, std::string& error)
 {
     const auto* platform = system.FindPlatform(backend);
     if (!platform || platform->emitters.size() != system.asset.emitters.size() || system.emitters.size() != system.asset.emitters.size())
@@ -216,7 +215,7 @@ std::string SerializeCompiledSystem(const CompiledSystem& system, bool includeSh
         for (auto& stage : emitter.simulationStages) stage.graph.nodes.clear();
     }
     settings.systemSpawn.nodes.clear(); settings.systemUpdate.nodes.clear();
-    Json result = {{"format", "NullusVFXProgram"}, {"version", 7}, {"shaderLayoutVersion", kVfxShaderLayoutVersion}, {"settings", Json::parse(SerializeSystem(settings, false))}, {"emitters", Json::array()}, {"platforms", Json::array()}};
+    Json result = {{"format", "NullusVFXProgram"}, {"version", system.packaged ? 8 : 7}, {"shaderLayoutVersion", kVfxShaderLayoutVersion}, {"settings", EncodeSystemSettings(settings, false)}, {"emitters", Json::array()}, {"platforms", Json::array()}};
     if (!system.systemSpawn.instructions.empty()) result["systemSpawn"] = Encode(system.systemSpawn);
     if (!system.systemUpdate.instructions.empty()) result["systemUpdate"] = Encode(system.systemUpdate);
     for (const auto& emitter : system.emitters)
@@ -255,12 +254,14 @@ bool DeserializeCompiledSystem(std::string_view source, CompiledSystem& system, 
     {
         const auto data = Json::parse(source);
         const auto version = data.at("version").get<uint32_t>();
-        if (data.at("format") != "NullusVFXProgram" || version != 7)
+        if (data.at("format") != "NullusVFXProgram" || (version != 7 && version != 8))
             throw std::runtime_error("Unsupported VFX program format");
         if (data.at("shaderLayoutVersion").get<uint32_t>() != kVfxShaderLayoutVersion)
             throw std::runtime_error("Unsupported VFX shader resource layout");
         CompiledSystem candidate;
-        if (!DeserializeSystem(data.at("settings").dump(),candidate.asset,error)) return false;
+        candidate.packaged = version == 8;
+        if (!DecodeSystemSettings(data.at("settings"), candidate.asset, error, candidate.packaged))
+            return false;
         if (data.contains("systemSpawn"))
             candidate.systemSpawn = Decode(data.at("systemSpawn"),ScriptStage::SystemSpawn,candidate.asset.systemAttributes);
         if (data.contains("systemUpdate"))
@@ -316,7 +317,6 @@ bool DeserializeCompiledSystem(std::string_view source, CompiledSystem& system, 
                 programs.stages.push_back({Decode(stage.at("program"),ScriptStage::SimulationStage,attributes),stage.at("hlsl").get<std::string>()});
             candidate.emitters.push_back(std::move(programs));
         }
-        if (version >= 2)
         {
             const auto& platforms = data.at("platforms");
             if (!platforms.is_array() || platforms.size() > 3) throw std::runtime_error("Invalid VFX platform shader packages");
@@ -335,7 +335,6 @@ bool DeserializeCompiledSystem(std::string_view source, CompiledSystem& system, 
                 candidate.platforms.push_back(std::move(platform));
             }
         }
-        if (version < 4 && Json::parse(SerializeCompiledSystem(candidate))["version"] == 4) throw std::runtime_error("Typed data requires VFX program format 4");
         std::vector<DataInterfaceDefinition> bindings;
         if(!CollectCompiledDataInterfaces(candidate,bindings,error))return false;
         system = std::move(candidate);
@@ -345,16 +344,4 @@ bool DeserializeCompiledSystem(std::string_view source, CompiledSystem& system, 
     catch (const std::exception& exception) { error = exception.what(); return false; }
 }
 
-bool LoadCompiledSystemArtifact(const std::filesystem::path& path, CompiledSystem& system, std::string& error)
-{
-    const auto portable = Core::Assets::TryMakePortableContentArtifactPath(path.generic_string());
-    if (portable.empty() || !Core::Assets::IsRuntimeArtifactPathAuthorized(portable))
-    { error = "Particle systems must load from an authorized native artifact"; return false; }
-    std::error_code fileError;
-    if (const auto size = std::filesystem::file_size(path,fileError); fileError || size > 128u*1024u*1024u)
-    { error = "Particle artifact is missing or exceeds 128 MiB"; return false; }
-    const auto payload = Core::Assets::ReadNativeArtifactPayloadTextFromFile(path,Core::Assets::ArtifactType::VfxSystem,1);
-    if (!payload) { error = "Invalid particle native artifact"; return false; }
-    return DeserializeCompiledSystem(payload->payload,system,error);
-}
 }

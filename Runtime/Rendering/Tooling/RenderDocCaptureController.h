@@ -8,7 +8,7 @@
 #include "Rendering/Settings/DriverSettings.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::Tooling
+namespace NLS::Render
 {
 	enum class RenderDocQueuedCaptureAction
 	{
@@ -17,9 +17,9 @@ namespace NLS::Render::Tooling
 		StartExplicitFrameCapture,
 	};
 
-	NLS_RENDER_API ::NLS::Render::RHI::NativeRenderDeviceHandle ResolveRenderDocCaptureDeviceHandle(
-		const ::NLS::Render::RHI::NativeRenderDeviceInfo& nativeInfo);
-	NLS_RENDER_API void* ResolveRenderDocCaptureDevice(const ::NLS::Render::RHI::NativeRenderDeviceInfo& nativeInfo);
+	NLS_RENDER_API ::NLS::Render::NativeRenderDeviceHandle ResolveRenderDocCaptureDeviceHandle(
+		const ::NLS::Render::NativeRenderDeviceInfo& nativeInfo);
+	NLS_RENDER_API void* ResolveRenderDocCaptureDevice(const ::NLS::Render::NativeRenderDeviceInfo& nativeInfo);
 	NLS_RENDER_API bool CanQueueRenderDocCapture(
 		bool available,
 		bool captureQueued,
@@ -49,7 +49,7 @@ namespace NLS::Render::Tooling
 	class NLS_RENDER_API RenderDocCaptureController final
 	{
 	public:
-		explicit RenderDocCaptureController(Settings::RenderDocSettings settings);
+		explicit RenderDocCaptureController(RenderDocSettings settings);
 		~RenderDocCaptureController();
 
 		bool IsAvailable() const;
@@ -70,7 +70,7 @@ namespace NLS::Render::Tooling
 		bool GetAutoOpenReplayUI() const;
 		void SetAutoOpenReplayUI(bool enabled);
 		void SetResolvedBackendName(const std::string& backendName);
-		void SetCaptureTarget(const ::NLS::Render::RHI::NativeRenderDeviceInfo& nativeInfo);
+		void SetCaptureTarget(const ::NLS::Render::NativeRenderDeviceInfo& nativeInfo);
 
 		// Dynamic enable/disable RenderDoc at runtime
 		void SetEnabled(bool enabled);

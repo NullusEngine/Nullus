@@ -4,7 +4,7 @@
 #include <Math/Quaternion.h>
 #include <Math/Vector3.h>
 
-namespace NLS::Engine::SceneSystem
+namespace NLS::Engine
 {
 // Copied into immutable render proxies. Never serialized or applied to Transform.
 struct PhysicsPresentationTransform

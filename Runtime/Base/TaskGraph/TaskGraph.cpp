@@ -15,7 +15,13 @@
 #include <unordered_set>
 #include <utility>
 
-namespace NLS::Base::TaskGraph
+#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
+#include <immintrin.h>
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+#include <intrin.h>
+#endif
+
+namespace NLS::Base
 {
     namespace
     {
@@ -23,6 +29,19 @@ namespace NLS::Base::TaskGraph
         constexpr uint8_t kLifecycleClaimed = 1u;
         constexpr uint8_t kLifecycleTerminal = 2u;
         std::atomic<uint32_t> g_nextGraphGeneration {1u};
+
+        void PauseForCompletion() noexcept
+        {
+#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
+            _mm_pause();
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+            __yield();
+#elif defined(__aarch64__)
+            __asm__ __volatile__("yield");
+#else
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+        }
 
         bool IsNamedThread(const NamedThread thread)
         {
@@ -46,13 +65,15 @@ namespace NLS::Base::TaskGraph
     {
         mutable std::mutex mutex;
         std::condition_variable condition;
-        TaskStatus status = TaskStatus::Pending;
+        // Terminal publication also releases body and capture-destructor writes
+        // to polling observers. Writers still lock mutex for the CV handshake.
+        std::atomic<TaskStatus> status {TaskStatus::Pending};
         std::weak_ptr<TaskGraph::Impl> graph;
         TaskHandle handle;
 
-        [[nodiscard]] bool IsCompleteLocked() const noexcept
+        [[nodiscard]] bool IsComplete() const noexcept
         {
-            return status != TaskStatus::Pending;
+            return status.load(std::memory_order_acquire) != TaskStatus::Pending;
         }
 
         [[nodiscard]] TaskStatus WaitFor(std::chrono::milliseconds timeout);
@@ -70,6 +91,9 @@ namespace NLS::Base::TaskGraph
             std::atomic_bool cancelRequested {false};
             std::vector<std::weak_ptr<Node>> dependents;
             std::shared_ptr<TaskCompletionState> completion;
+            // Profiler thread that executed (or is executing) this node; read by
+            // dependents at their start to emit cross-thread flow events.
+            std::string executedByThread;
             // Accepted Jobs callbacks retain their payload in the existing node,
             // avoiding a separate heap allocation per graph dispatch.
             std::shared_ptr<Impl> executionOwner;
@@ -87,7 +111,7 @@ namespace NLS::Base::TaskGraph
             // its shutdown join owner waits for that worker to finish. Accepted
             // dispatches retain Impl until their bodies and finalization return.
             if (schedulerAcquired.exchange(false))
-                Jobs::Internal::ReleaseJobSystem();
+                Base::ReleaseJobSystem();
         }
 
         TaskGraphConfig config;
@@ -134,10 +158,10 @@ namespace NLS::Base::TaskGraph
          */
         bool EnsureSchedulerLease()
         {
-            if (Jobs::Internal::GetSchedulerLeaseCount() != 0u)
+            if (Base::GetSchedulerLeaseCount() != 0u)
                 return true;
             std::lock_guard leaseLock(schedulerMutex);
-            if (Jobs::Internal::GetSchedulerLeaseCount() != 0u)
+            if (Base::GetSchedulerLeaseCount() != 0u)
                 return true;
             return AcquireSchedulerLease();
         }
@@ -145,15 +169,15 @@ namespace NLS::Base::TaskGraph
         /** Takes a new lease on the shared pool for this graph. */
         bool AcquireSchedulerLease()
         {
-            Jobs::JobSystemConfig jobs;
+            JobSystemConfig jobs;
             jobs.workerCount = (std::max)(1u, config.workerCount);
             // Job diagnostics are an application-level Jobs setting. The legacy
             // graph flag must not silently enable global per-job tracing.
             jobs.enableDiagnostics = false;
-            if (!Jobs::Internal::AcquireJobSystem(jobs))
+            if (!Base::AcquireJobSystem(jobs))
                 return false;
             schedulerAcquired.store(true, std::memory_order_release);
-            workerCount.store(Jobs::GetJobWorkerCount(), std::memory_order_release);
+            workerCount.store(GetJobWorkerCount(), std::memory_order_release);
             return true;
         }
 
@@ -192,7 +216,7 @@ namespace NLS::Base::TaskGraph
                 return;
 
             std::lock_guard lock(node->completion->mutex);
-            node->completion->status = status;
+            node->completion->status.store(status, std::memory_order_release);
             node->completion->condition.notify_all();
         }
 
@@ -200,9 +224,11 @@ namespace NLS::Base::TaskGraph
         {
             std::lock_guard lock(mutex);
             --inFlightDispatchCount;
-            changed.notify_all();
+            if (shuttingDown)
+                changed.notify_all();
         }
 
+        template<bool NotifyRunningExit = true>
         void ExecuteNode(const std::shared_ptr<Node>& node)
         {
             uint8_t expected = kLifecycleQueued;
@@ -212,7 +238,8 @@ namespace NLS::Base::TaskGraph
             runningTaskCount.fetch_add(1u, std::memory_order_acq_rel);
             ExecuteTaskBody(node);
             runningTaskCount.fetch_sub(1u, std::memory_order_acq_rel);
-            changed.notify_all();
+            if constexpr (NotifyRunningExit)
+                changed.notify_all();
         }
 
         // Never submit to Jobs while holding the graph mutex: cancellation or a
@@ -247,11 +274,13 @@ namespace NLS::Base::TaskGraph
                 ++inFlightDispatchCount;
             }
 
-            Jobs::JobScheduleDesc job;
+            JobScheduleDesc job;
             job.function = [](void* data)
             {
                 DispatchScope dispatch(static_cast<Node*>(data));
-                dispatch.graph->ExecuteNode(dispatch.node);
+                // FinishDispatch notifies shutdown after ExecuteNode has
+                // decremented the running count.
+                dispatch.graph->ExecuteNode<false>(dispatch.node);
             };
             job.cancelFunction = [](void* data)
             {
@@ -260,13 +289,13 @@ namespace NLS::Base::TaskGraph
             };
             job.userData = node.get();
             job.cancelUserData = node.get();
-            job.priority = node->desc.priority == TaskPriority::High ? Jobs::JobPriority::High
-                : node->desc.priority == TaskPriority::Low ? Jobs::JobPriority::Low
-                : Jobs::JobPriority::Normal;
+            job.priority = node->desc.priority == TaskPriority::High ? JobPriority::High
+                : node->desc.priority == TaskPriority::Low ? JobPriority::Low
+                : JobPriority::Normal;
             job.debugName = "TaskGraph::Dispatch";
             try
             {
-                if (Jobs::Internal::DispatchJob(job, tailContinuation))
+                if (Base::DispatchJob(job, tailContinuation))
                     return;
             }
             catch (...)
@@ -278,7 +307,7 @@ namespace NLS::Base::TaskGraph
             // A rejected dispatch means the shared pool is gone. The graph can
             // still be started, so restore the pool and retry before the task
             // is cancelled.
-            if (EnsureSchedulerLease() && Jobs::Internal::DispatchJob(job, tailContinuation))
+            if (EnsureSchedulerLease() && Base::DispatchJob(job, tailContinuation))
                 return;
             // A saturated or stopped scheduler never takes ownership on rejection.
             DispatchScope dispatch(node.get());
@@ -329,7 +358,8 @@ namespace NLS::Base::TaskGraph
                     return;
                 std::lock_guard lock(graph.mutex);
                 --graph.finalizingTaskCount;
-                graph.changed.notify_all();
+                if (graph.shuttingDown)
+                    graph.changed.notify_all();
             }
         };
 
@@ -343,7 +373,10 @@ namespace NLS::Base::TaskGraph
                 // This inner lock is destroyed before payload/strong references
                 // on every exit, including allocation failure while recording history.
                 std::unique_lock critical(std::move(lock));
-                finalization.BeginLocked();
+                // This success path only comes from ExecuteNode: its running
+                // count covers all finalization and temporary-object destruction.
+                if (workerCount.load(std::memory_order_acquire) != 1u)
+                    finalization.BeginLocked();
                 if (!IsTerminal(root->status))
                 {
                     // Reserve the only potentially allocating record before
@@ -379,7 +412,6 @@ namespace NLS::Base::TaskGraph
                 if (successor != nullptr)
                     EnqueueReady(successor, true);
             }
-            changed.notify_all();
         }
 
         /**
@@ -504,7 +536,6 @@ namespace NLS::Base::TaskGraph
                 SetCompletionStatus(node, nodeStatus);
             for (const auto& ready : readyNodes)
                 EnqueueReady(ready, root->desc.targetThread == NamedThread::Any);
-            changed.notify_all();
         }
 
         std::shared_ptr<Node> PopNamedNodeLocked(const NamedThread thread)
@@ -527,6 +558,33 @@ namespace NLS::Base::TaskGraph
         void ExecuteTaskBody(const std::shared_ptr<Node>& node)
         {
             ExecutionScope execution(this, node->handle.id);
+            const std::string currentThread = Base::Profiler::CurrentThreadName();
+            node->executedByThread = currentThread;
+            if (!node->desc.prerequisites.empty())
+            {
+                std::vector<std::shared_ptr<Node>> prerequisites;
+                {
+                    std::lock_guard lock(mutex);
+                    prerequisites.reserve(node->desc.prerequisites.size());
+                    for (const TaskHandle prerequisite : node->desc.prerequisites)
+                    {
+                        const auto found = nodes.find(prerequisite.id);
+                        if (found != nodes.end())
+                            prerequisites.push_back(found->second);
+                    }
+                }
+                for (const auto& prerequisite : prerequisites)
+                {
+                    if (!prerequisite->executedByThread.empty() &&
+                        prerequisite->executedByThread != currentThread)
+                    {
+                        Base::Profiler::SubmitFlowEvent(
+                            prerequisite->desc.debugName.empty() ? "TaskGraph::Task" : prerequisite->desc.debugName,
+                            prerequisite->executedByThread,
+                            currentThread);
+                    }
+                }
+            }
             TaskStatus status = TaskStatus::Succeeded;
             if (node->cancelRequested.load(std::memory_order_acquire))
             {
@@ -640,12 +698,27 @@ namespace NLS::Base::TaskGraph
                 ? std::chrono::steady_clock::time_point::max()
                 : std::chrono::steady_clock::now() + timeout;
 
+            // A short single-worker handoff often finishes before a kernel park.
+            // Bound this once per wait; named-lane pumping and nested worker
+            // assistance still use the ordinary cooperative path below.
+            if (workerCount.load(std::memory_order_acquire) == 1u &&
+                g_execution == nullptr && timeout > std::chrono::milliseconds::zero())
+            {
+                for (uint32_t attempt = 0u; attempt < 64u; ++attempt)
+                {
+                    const auto status = state.status.load(std::memory_order_acquire);
+                    if (status != TaskStatus::Pending)
+                        return status;
+                    PauseForCompletion();
+                }
+            }
+
             while (true)
             {
                 {
                     std::lock_guard lock(state.mutex);
-                    if (state.IsCompleteLocked())
-                        return state.status;
+                    if (state.IsComplete())
+                        return state.status.load(std::memory_order_acquire);
                 }
 
                 if (!infiniteWait && std::chrono::steady_clock::now() >= deadline)
@@ -664,8 +737,8 @@ namespace NLS::Base::TaskGraph
                     assisted = AssistWhileWaiting();
 
                 std::unique_lock lock(state.mutex);
-                if (state.IsCompleteLocked())
-                    return state.status;
+                if (state.IsComplete())
+                    return state.status.load(std::memory_order_acquire);
 
                 if (assisted)
                     continue;
@@ -678,7 +751,7 @@ namespace NLS::Base::TaskGraph
 
                 const auto now = std::chrono::steady_clock::now();
                 if (now >= deadline)
-                    return state.status;
+                    return state.status.load(std::memory_order_acquire);
 
                 const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
                 state.condition.wait_for(lock, (std::min)(remaining, std::chrono::milliseconds(1)));
@@ -687,15 +760,15 @@ namespace NLS::Base::TaskGraph
 
         bool IsCurrentThreadGraphWorker() const
         {
-            return Jobs::Internal::IsForegroundWorkerThread();
+            return Base::IsForegroundWorkerThread();
         }
 
         bool AssistWhileWaiting()
         {
             // Jobs explicitly supports a zero-worker cooperative configuration.
             if (workerCount == 0u)
-                return Jobs::ExecuteOneJobQueueJob();
-            return Jobs::Internal::ExecuteOneForegroundJobForWorker();
+                return ExecuteOneJobQueueJob();
+            return Base::ExecuteOneForegroundJobForWorker();
         }
 
         bool WaitWouldCycle(const TaskHandle target)
@@ -735,12 +808,15 @@ namespace NLS::Base::TaskGraph
 
     TaskStatus TaskCompletionState::WaitFor(const std::chrono::milliseconds timeout)
     {
+        const auto completed = status.load(std::memory_order_acquire);
+        if (completed != TaskStatus::Pending)
+            return completed;
         if (const auto owner = graph.lock())
             return owner->WaitForCompletion(*this, timeout);
 
         std::unique_lock lock(mutex);
-        condition.wait_for(lock, timeout, [this] { return IsCompleteLocked(); });
-        return status;
+        condition.wait_for(lock, timeout, [this] { return IsComplete(); });
+        return status.load(std::memory_order_acquire);
     }
 
     TaskCompletion::TaskCompletion(std::shared_ptr<TaskCompletionState> state)
@@ -757,16 +833,14 @@ namespace NLS::Base::TaskGraph
     {
         if (m_state == nullptr)
             return true;
-        std::lock_guard lock(m_state->mutex);
-        return m_state->IsCompleteLocked();
+        return m_state->IsComplete();
     }
 
     TaskStatus TaskCompletion::GetStatus() const noexcept
     {
         if (m_state == nullptr)
             return TaskStatus::Cancelled;
-        std::lock_guard lock(m_state->mutex);
-        return m_state->status;
+        return m_state->status.load(std::memory_order_acquire);
     }
 
     TaskStatus TaskCompletion::Wait()
@@ -833,9 +907,9 @@ namespace NLS::Base::TaskGraph
             if (!m_impl->AcquireSchedulerLease())
                 return false;
         }
-        m_impl->initialLocalCount = Jobs::Internal::GetJobWorkerLocalExecutionCount();
-        m_impl->initialStealCount = Jobs::Internal::GetJobWorkerStealCount();
-        m_impl->initialInjectionCount = Jobs::Internal::GetJobWorkerInjectionExecutionCount();
+        m_impl->initialLocalCount = Base::GetJobWorkerLocalExecutionCount();
+        m_impl->initialStealCount = Base::GetJobWorkerStealCount();
+        m_impl->initialInjectionCount = Base::GetJobWorkerInjectionExecutionCount();
         m_impl->nextGeneration = g_nextGraphGeneration.fetch_add(1u, std::memory_order_relaxed);
         if (m_impl->nextGeneration == 0u)
             m_impl->nextGeneration = g_nextGraphGeneration.fetch_add(1u, std::memory_order_relaxed);
@@ -892,7 +966,7 @@ namespace NLS::Base::TaskGraph
             m_impl->workerCount = 0u;
         }
         if (m_impl->schedulerAcquired.exchange(false))
-            Jobs::Internal::ReleaseJobSystem();
+            Base::ReleaseJobSystem();
     }
 
     bool TaskGraph::IsStarted() const noexcept
@@ -913,7 +987,7 @@ namespace NLS::Base::TaskGraph
         const auto current = std::this_thread::get_id();
         // Logical RHI Tasks mode explicitly registers pool workers. Main and
         // Render are dedicated lanes and must not migrate into the compute pool.
-        if (thread != NamedThread::Rhi && Jobs::Internal::IsForegroundWorkerThread())
+        if (thread != NamedThread::Rhi && Base::IsForegroundWorkerThread())
             return false;
         if (thread != NamedThread::Rhi && !m_impl->namedThreadIds[index].empty() &&
             !m_impl->namedThreadIds[index].contains(current))
@@ -1419,6 +1493,7 @@ namespace NLS::Base::TaskGraph
 
     size_t TaskGraph::ReleaseTerminalTaskPayloads()
     {
+        NLS_PROFILE_NAMED_SCOPE("TaskGraph::ReleaseTerminalTaskPayloads");
         if (m_impl == nullptr)
             return 0u;
 
@@ -1487,7 +1562,7 @@ namespace NLS::Base::TaskGraph
 
     bool TaskGraph::IsWorkerThread() const noexcept
     {
-        return m_impl != nullptr && Jobs::Internal::IsForegroundWorkerThread();
+        return m_impl != nullptr && Base::IsForegroundWorkerThread();
     }
 
     size_t TaskGraph::GetWorkerStealCount() const
@@ -1497,7 +1572,7 @@ namespace NLS::Base::TaskGraph
         std::lock_guard lock(m_impl->mutex);
         if (!m_impl->started)
             return 0u;
-        const auto count = Jobs::Internal::GetJobWorkerStealCount();
+        const auto count = Base::GetJobWorkerStealCount();
         return count - (std::min)(count, m_impl->initialStealCount);
     }
 
@@ -1508,7 +1583,7 @@ namespace NLS::Base::TaskGraph
         std::lock_guard lock(m_impl->mutex);
         if (!m_impl->started)
             return 0u;
-        const auto count = Jobs::Internal::GetJobWorkerLocalExecutionCount();
+        const auto count = Base::GetJobWorkerLocalExecutionCount();
         return count - (std::min)(count, m_impl->initialLocalCount);
     }
 
@@ -1519,7 +1594,7 @@ namespace NLS::Base::TaskGraph
         std::lock_guard lock(m_impl->mutex);
         if (!m_impl->started)
             return 0u;
-        const auto count = Jobs::Internal::GetJobWorkerInjectionExecutionCount();
+        const auto count = Base::GetJobWorkerInjectionExecutionCount();
         return count - (std::min)(count, m_impl->initialInjectionCount);
     }
 }

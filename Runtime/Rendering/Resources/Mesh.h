@@ -16,14 +16,16 @@
 #include "Rendering/Geometry/BoundingSphere.h"
 #include "Resources/Mesh.generated.h"
 #include "RenderDef.h"
-namespace NLS::Render::AnimationRendering {struct SkinningFrame;}
-namespace NLS::Render::Resources
+namespace NLS::Render { struct SkinningFrame; }
+namespace NLS::Render
 {
+	struct MeshArtifactBundle;
+
 	struct NLS_RENDER_API MeshVertexUploadView
 	{
-		const Geometry::Vertex* data = nullptr;
+		const Vertex* data = nullptr;
 		size_t byteSize = 0u;
-		size_t stride = sizeof(Geometry::Vertex);
+		size_t stride = sizeof(Vertex);
 		size_t positionOffset = 0u;
 		size_t texCoordOffset = sizeof(float) * 3u;
 		size_t normalOffset = sizeof(float) * 5u;
@@ -31,7 +33,7 @@ namespace NLS::Render::Resources
 		size_t bitangentOffset = sizeof(float) * 11u;
 	};
 
-	NLS_RENDER_API MeshVertexUploadView BuildMeshVertexUploadView(const std::vector<Geometry::Vertex>& vertices);
+	NLS_RENDER_API MeshVertexUploadView BuildMeshVertexUploadView(const std::vector<Vertex>& vertices);
 
 	enum class MeshBufferUploadMode
 	{
@@ -47,6 +49,8 @@ namespace NLS::Render::Resources
 	public:
 		GENERATED_BODY()
 
+		static std::unique_ptr<Mesh> CreateFromArtifact(const MeshArtifactBundle& bundle, uint32_t maxLODCount = UINT32_MAX);
+
 		/**
 		* Create a mesh with the given vertices, indices and material index
 		* @param p_vertices
@@ -54,29 +58,29 @@ namespace NLS::Render::Resources
 		* @param p_materialIndex
 		*/
 		Mesh(
-			const std::vector<Geometry::Vertex>& p_vertices,
+			const std::vector<Vertex>& p_vertices,
 			const std::vector<uint32_t>& p_indices,
 			uint32_t p_materialIndex);
 		Mesh(
-			const std::vector<Geometry::Vertex>& p_vertices,
+			const std::vector<Vertex>& p_vertices,
 			const std::vector<uint32_t>& p_indices,
 			uint32_t p_materialIndex,
 			MeshBufferUploadMode uploadMode);
 		Mesh(
-			const std::vector<Geometry::Vertex>& p_vertices,
+			const std::vector<Vertex>& p_vertices,
 			const std::vector<uint32_t>& p_indices,
 			uint32_t p_materialIndex,
 			MeshBufferUploadMode uploadMode,
-			const Geometry::BoundingSphere& boundingSphere);
+			const BoundingSphere& boundingSphere);
 		Mesh(const Mesh&) = delete;
 		Mesh& operator=(const Mesh&) = delete;
 		Mesh(Mesh&&) = delete;
 		Mesh& operator=(Mesh&&) = delete;
 		~Mesh() override;
-        Mesh(std::shared_ptr<RHI::RHIMesh> geometry,uint32_t materialIndex,
-            const Geometry::Bounds& bounds,const Geometry::BoundingSphere& sphere,
-            std::shared_ptr<const AnimationRendering::SkinningFrame> skinning);
-        const std::shared_ptr<const AnimationRendering::SkinningFrame>& GetSkinningFrame()const{return m_skinning;}
+        Mesh(std::shared_ptr<RHIMesh> geometry,uint32_t materialIndex,
+            const Bounds& bounds,const BoundingSphere& sphere,
+            std::shared_ptr<const SkinningFrame> skinning);
+        const std::shared_ptr<const SkinningFrame>& GetSkinningFrame()const{return m_skinning;}
 
 		/**
 		* Returns the number of vertices
@@ -97,7 +101,7 @@ namespace NLS::Render::Resources
 		* Returns the native index buffer binding information if indexed.
 		*/
 		virtual std::optional<MeshBufferView> GetIndexBufferView() const override;
-		virtual std::shared_ptr<NLS::Render::RHI::RHIMesh> GetRHIMesh() const override;
+		virtual std::shared_ptr<NLS::Render::RHIMesh> GetRHIMesh() const override;
 
 		/**
 		* Returns the material index of the mesh
@@ -107,12 +111,13 @@ namespace NLS::Render::Resources
 		/**
 		* Returns the bounding sphere of the mesh
 		*/
-		const Render::Geometry::BoundingSphere& GetBoundingSphere() const;
-		const Render::Geometry::Bounds& GetBounds() const;
+		const Render::BoundingSphere& GetBoundingSphere() const;
+		const Render::Bounds& GetBounds() const;
 		uint64_t GetInstanceId() const;
 		uint64_t GetContentRevision() const;
 		static uint64_t GetGlobalMutationEpoch() noexcept;
-            void SetSourceArtifactPath(std::string path) { std::atomic_store(&m_sourceArtifactPath, std::make_shared<const std::string>(std::move(path))); }
+            void SetSourceArtifactPath(std::string path);
+            static uint64_t GetGlobalSourceArtifactEpoch() noexcept;
             std::string GetSourceArtifactPath() const { auto path = std::atomic_load(&m_sourceArtifactPath); return path ? *path : std::string{}; }
 		uint32_t GetLODCount() const;
 		Mesh* GetLODMesh(uint32_t lodIndex);
@@ -121,49 +126,49 @@ namespace NLS::Render::Resources
 		void SetLODResources(std::vector<std::unique_ptr<Mesh>> lodResources, std::vector<float> screenSizes, uint32_t minLOD = 0u);
 		uint32_t GetMinLOD() const;
 		void Reload(
-			const std::vector<Geometry::Vertex>& p_vertices,
+			const std::vector<Vertex>& p_vertices,
 			const std::vector<uint32_t>& p_indices,
 			uint32_t p_materialIndex,
 			MeshBufferUploadMode uploadMode,
-			const Geometry::BoundingSphere& boundingSphere);
+			const BoundingSphere& boundingSphere);
 		bool UpdateVertices(
-			const std::vector<Geometry::Vertex>& p_vertices,
-			const Geometry::BoundingSphere& boundingSphere,
+			const std::vector<Vertex>& p_vertices,
+			const BoundingSphere& boundingSphere,
 			uint32_t destinationVertexOffset = 0u);
 		bool UpdateVerticesTransient(
-			const std::vector<Geometry::Vertex>& p_vertices,
-			const Geometry::BoundingSphere& boundingSphere,
+			const std::vector<Vertex>& p_vertices,
+			const BoundingSphere& boundingSphere,
 			uint32_t destinationVertexOffset = 0u);
 
 	private:
 		void TouchContentRevision();
 		bool UpdateVerticesInternal(
-			const std::vector<Geometry::Vertex>& p_vertices,
-			const Geometry::BoundingSphere& boundingSphere,
+			const std::vector<Vertex>& p_vertices,
+			const BoundingSphere& boundingSphere,
 			uint32_t destinationVertexOffset,
 			bool invalidateSceneResources);
 		void CreateBuffers(
-			const std::vector<Geometry::Vertex>& p_vertices,
+			const std::vector<Vertex>& p_vertices,
 			const std::vector<uint32_t>& p_indices,
 			MeshBufferUploadMode uploadMode);
-		void ComputeBoundingSphere(const std::vector<Geometry::Vertex>& p_vertices);
-		void ComputeBounds(const std::vector<Geometry::Vertex>& p_vertices);
-		void ExpandBoundsForUpdatedVertices(const std::vector<Geometry::Vertex>& p_vertices);
+		void ComputeBoundingSphere(const std::vector<Vertex>& p_vertices);
+		void ComputeBounds(const std::vector<Vertex>& p_vertices);
+		void ExpandBoundsForUpdatedVertices(const std::vector<Vertex>& p_vertices);
 
 	private:
 		uint32_t m_vertexCount;
 		uint32_t m_indicesCount;
 		uint32_t m_materialIndex;
-		const size_t m_vertexStride = sizeof(Geometry::Vertex);
-		std::shared_ptr<NLS::Render::RHI::RHIMesh> m_rhiMesh;
-        std::shared_ptr<const AnimationRendering::SkinningFrame> m_skinning;
+		const size_t m_vertexStride = sizeof(Vertex);
+		std::shared_ptr<NLS::Render::RHIMesh> m_rhiMesh;
+        std::shared_ptr<const SkinningFrame> m_skinning;
 
-		Buffers::VertexArray							m_vertexArray;
-		std::unique_ptr<Buffers::VertexBuffer<Geometry::Vertex>>	m_vertexBuffer;
-		std::unique_ptr<Buffers::IndexBuffer>			m_indexBuffer;
+		VertexArray							m_vertexArray;
+		std::unique_ptr<VertexBuffer<Vertex>>	m_vertexBuffer;
+		std::unique_ptr<IndexBuffer>			m_indexBuffer;
 
-		Geometry::BoundingSphere m_boundingSphere;
-		Geometry::Bounds m_bounds;
+		BoundingSphere m_boundingSphere;
+		Bounds m_bounds;
 		uint64_t m_instanceId = 0u;
 		uint64_t m_contentRevision = 1u;
         // Use shared_ptr atomic operations for libc++ implementations without atomic<shared_ptr>.

@@ -1,20 +1,36 @@
+#include "UI/Rendering/UIDrawSnapshot.h"
 #include "Components/UICanvasComponent.h"
 
-#include "Engine/UI/UIDocumentSourceResolver.h"
+#include "Assets/AssetLoadService.h"
+#include "Serialize/PathNamePersistentManager.h"
+#include "Assets/RuntimeAssetDatabase.h"
+#include "Core/ResourceManagement/ShaderManager.h"
+#include "Core/ServiceLocator.h"
+#include "UI/Documents/UIDocumentSourceResolver.h"
+#include "UI/Styling/UIStyleSheet.h"
 
 #include <cmath>
+#include <algorithm>
+#include <memory>
 #include <utility>
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
     namespace
     {
-        uint64_t MakeElementHandle(const UI::UIElement& element)
+        struct LoadedRuntimeUIDocument
         {
-            const auto instanceId = static_cast<uint32_t>(element.GetInstanceID());
-            if (instanceId == 0u)
-                return 0u;
-            return instanceId;
+            Core::ResourceHandle<UI::UIDocument> source;
+            UI::UIDocument styled;
+        };
+
+        // A UI element is identified by its document node GUID, not by an
+        // engine InstanceID. The 64-bit handle packs the low word of that
+        // GUID's hash with the document generation so a stale handle from a
+        // previous document load is rejected.
+        uint32_t ElementNodeKey(const NLS::UI::UIElement& element)
+        {
+            return static_cast<uint32_t>(std::hash<NLS::Guid>{}(element.GetNodeGuid()));
         }
     }
 
@@ -50,33 +66,43 @@ namespace NLS::Engine::Components
         const auto* element = m_instance ? m_instance->GetElementByName(name) : nullptr;
         if (!element || !m_instance)
             return 0u;
-        return (static_cast<uint64_t>(m_instance->GetGeneration()) << 32u) |
-            MakeElementHandle(*element);
+
+        const auto nodeKey = ElementNodeKey(*element);
+        if (nodeKey == 0u)
+            return 0u;
+        return (static_cast<uint64_t>(m_instance->GetGeneration()) << 32u) | nodeKey;
     }
 
-    UI::UIElement* UICanvasComponent::ResolveElementHandle(const uint64_t handle) const
+    NLS::UI::UIElement* UICanvasComponent::ResolveElementHandle(const uint64_t handle) const
     {
         if (!m_instance || handle == 0u)
             return nullptr;
 
-        const auto instanceId = static_cast<NLS::InstanceID>(static_cast<uint32_t>(handle & 0xffffffffu));
+        const auto nodeKey = static_cast<uint32_t>(handle & 0xffffffffu);
         const auto generation = static_cast<uint32_t>(handle >> 32u);
-        if (instanceId == NLS::InstanceID_None || generation == 0u ||
-            generation != m_instance->GetGeneration())
+        if (nodeKey == 0u || generation == 0u || generation != m_instance->GetGeneration())
             return nullptr;
 
-        auto* element = NLS::Object::IDToPointer<UI::UIElement>(instanceId);
-        // The high word is the document-instance generation.  UIElement has
-        // its own subtree lifetime generation, so comparing the two would
-        // reject every freshly resolved handle after a document reload.
-        if (!element)
+        // Walk the tree matching the GUID hash. The document generation already
+        // proved this handle belongs to the current load, so only the node key
+        // has to be matched here.
+        return FindElementByNodeKey(m_instance->GetRoot(), nodeKey);
+    }
+
+    NLS::UI::UIElement* UICanvasComponent::FindElementByNodeKey(NLS::UI::UIElement* element, const uint32_t nodeKey)
+    {
+        if (element == nullptr)
             return nullptr;
 
-        for (auto* current = element; current != nullptr; current = current->GetParent())
+        if (ElementNodeKey(*element) == nodeKey)
+            return element;
+
+        for (const auto& child : element->GetChildren())
         {
-            if (current == m_instance->GetRoot())
-                return element;
+            if (auto* found = FindElementByNodeKey(child.get(), nodeKey))
+                return found;
         }
+
         return nullptr;
     }
 
@@ -101,8 +127,7 @@ namespace NLS::Engine::Components
     {
         if (auto* element = ResolveElementHandle(handle))
         {
-            element->SetValue(value);
-            return true;
+            return element->SetValue(value);
         }
         return false;
     }
@@ -118,8 +143,7 @@ namespace NLS::Engine::Components
     {
         if (auto* element = ResolveElementHandle(handle))
         {
-            element->SetChecked(checked);
-            return true;
+            return element->SetChecked(checked);
         }
         return false;
     }
@@ -141,29 +165,29 @@ namespace NLS::Engine::Components
         return false;
     }
 
-    NLS::Engine::UI::UISignalSubscriptionHandle UICanvasComponent::ConnectSignal(
+    NLS::UI::UISignalSubscriptionHandle UICanvasComponent::ConnectSignal(
         std::string name,
-        NLS::Engine::UI::UISignalBus::Handler handler)
+        NLS::UI::UISignalBus::Handler handler)
     {
         return m_instance ? m_instance->Signals().Connect(std::move(name), std::move(handler)) :
-            NLS::Engine::UI::UISignalSubscriptionHandle {};
+            NLS::UI::UISignalSubscriptionHandle {};
     }
 
     bool UICanvasComponent::DisconnectSignal(
-        const NLS::Engine::UI::UISignalSubscriptionHandle handle)
+        const NLS::UI::UISignalSubscriptionHandle handle)
     {
         return m_instance && m_instance->Signals().Disconnect(handle);
     }
 
     uint32_t UICanvasComponent::EmitSignal(
         const std::string& name,
-        const std::vector<UI::UIValue>& arguments)
+        const std::vector<NLS::UI::UIValue>& arguments)
     {
         return m_instance ? m_instance->Signals().Emit(name, arguments) : 0u;
     }
 
     float UICanvasComponent::ComputeEffectiveScale(
-        const UI::UIVector2 viewportSize,
+        const NLS::Maths::Vector2 viewportSize,
         const float dpiScale) const
     {
         const float baseScale = dpiScale > 0.0f ? dpiScale : 1.0f;
@@ -183,8 +207,8 @@ namespace NLS::Engine::Components
 
     void UICanvasComponent::OnCreate()
     {
-        if (!m_document && !document.GetResourcePath().empty())
-            (void)LoadDocument(document.GetResourcePath(), nullptr);
+        if (!m_document && !document.IsNull())
+            (void)LoadDocumentReference(document, nullptr);
         m_inputRouter.SetRoot(m_instance ? m_instance->GetRoot() : nullptr);
     }
 
@@ -197,22 +221,26 @@ namespace NLS::Engine::Components
 
     bool UICanvasComponent::LoadDocument(
         const std::string& path,
-        std::vector<UI::UIDocumentDiagnostic>* diagnostics)
+        std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics)
     {
         return LoadDocumentFile(path, true, diagnostics);
     }
 
     bool UICanvasComponent::LoadDocumentResolvedPath(
         const std::string& path,
-        std::vector<UI::UIDocumentDiagnostic>* diagnostics)
+        std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics)
     {
-        return LoadDocumentFile(path, false, diagnostics);
+        auto loadedDocument = NLS::UI::UIDocument::LoadFromFile(path, diagnostics);
+        if (!loadedDocument)
+            return false;
+        SetDocument(std::make_shared<NLS::UI::UIDocument>(std::move(*loadedDocument)));
+        return true;
     }
 
     bool UICanvasComponent::LoadDocumentResolvedPathAsReference(
         const std::string& resolvedPath,
-        UI::UIDocumentReference reference,
-        std::vector<UI::UIDocumentDiagnostic>* diagnostics)
+        NLS::UI::UIDocumentReference reference,
+        std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics)
     {
         if (reference.IsNull())
             return false;
@@ -220,7 +248,7 @@ namespace NLS::Engine::Components
         // LoadDocumentFile updates the live document only after parsing has
         // succeeded. Commit the serialized reference afterwards so a failed
         // picker assignment leaves both the old document and old path intact.
-        if (!LoadDocumentFile(resolvedPath, false, diagnostics))
+        if (!LoadDocumentResolvedPath(resolvedPath, diagnostics))
             return false;
 
         document = std::move(reference);
@@ -230,24 +258,136 @@ namespace NLS::Engine::Components
     bool UICanvasComponent::LoadDocumentResolvedPathAsReference(
         const std::string& resolvedPath,
         const std::string& logicalPath,
-        std::vector<UI::UIDocumentDiagnostic>* diagnostics)
+        std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics)
     {
         return LoadDocumentResolvedPathAsReference(
             resolvedPath,
-            UI::UIDocumentReference({}, logicalPath),
+            NLS::UI::UIDocumentReference({}, logicalPath),
             diagnostics);
     }
 
     bool UICanvasComponent::LoadDocumentReference(
-        const UI::UIDocumentReference& reference,
-        std::vector<UI::UIDocumentDiagnostic>* diagnostics)
+        const NLS::UI::UIDocumentReference& reference,
+        std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics,
+        NLS::UI::UIDocumentReference* resolvedReference)
     {
-        const auto sourcePath = UI::ResolveUIDocumentSourcePath(reference);
+        if (resolvedReference != nullptr)
+            *resolvedReference = reference;
+
+        if (NLS::Core::ServiceLocator::Contains<RuntimeAssetDatabase>())
+        {
+            AssetLoadError error;
+            const auto* player = PathNamePersistentManager::Active();
+            auto* assets = Core::ServiceLocator::Contains<AssetLoadService>() ? &Core::ServiceLocator::Get<AssetLoadService>() : nullptr;
+            if (!player && !assets)
+            {
+                if (diagnostics) diagnostics->push_back({reference.GetResourcePath(), "UI asset loading session is unavailable", true});
+                return false;
+            }
+
+            const auto current = [&]
+            { return player ? player->CurrentManifestSnapshot() : assets->CurrentManifestSnapshot(); };
+            const auto manifest = current();
+            if (!manifest)
+            {
+                if (diagnostics) diagnostics->push_back({reference.GetResourcePath(), "Runtime asset manifest is unavailable", true});
+                return false;
+            }
+
+            const auto* entry = !player && reference.GetAssetId().IsValid() ? manifest->ResolvePrimary(reference.GetAssetId()) : manifest->ResolveSourcePath(reference.GetResourcePath(), Core::ArtifactType::VisualTreeAsset);
+            if (entry == nullptr || entry->artifactType != Core::ArtifactType::VisualTreeAsset)
+            {
+                if (diagnostics) diagnostics->push_back({reference.GetResourcePath(),
+                    "Published UI document does not resolve uniquely in the runtime manifest", true});
+                return false;
+            }
+
+            auto handle = player ? player->Load<UI::UIDocument>(entry->Reference(), {}, error) :
+                                   assets->Load<UI::UIDocument>(entry->Reference(), {}, error);
+            if (!handle)
+            {
+                if (diagnostics) diagnostics->push_back({reference.GetResourcePath(), error.message, true});
+                return false;
+            }
+            auto* loaded = handle.Get();
+            if (current() != manifest)
+            {
+                if (diagnostics) diagnostics->push_back({reference.GetResourcePath(),
+                    "Runtime asset manifest changed while the UI document was loading", true});
+                return false;
+            }
+            if (loaded == nullptr || loaded->GetAsset() == nullptr)
+            {
+                if (diagnostics) diagnostics->push_back({reference.GetResourcePath(),
+                    "Published UI document has no visual tree", true});
+                return false;
+            }
+
+            std::vector<std::shared_ptr<const UI::UIStyleSheet>> styleSheets;
+            std::vector<std::string> resolvedStyleReferences;
+            for (const auto& styleSource : loaded->GetAsset()->GetStyleSheets())
+            {
+                if (std::find(resolvedStyleReferences.begin(), resolvedStyleReferences.end(), styleSource) !=
+                    resolvedStyleReferences.end())
+                    continue;
+                resolvedStyleReferences.push_back(styleSource);
+
+                const auto styleGuid = NLS::Guid::TryParse(styleSource);
+                const auto* styleEntry = styleGuid
+                    ? manifest->ResolvePrimary(Core::AssetId(*styleGuid))
+                    : manifest->ResolveSourcePath(styleSource, Core::ArtifactType::UIStyleSheet);
+                if (styleEntry == nullptr || styleEntry->artifactType != Core::ArtifactType::UIStyleSheet)
+                {
+                    if (diagnostics) diagnostics->push_back({styleSource,
+                        "UI style sheet does not resolve to a published NSS asset", true});
+                    return false;
+                }
+
+                const auto owner = "ui-document-style:" + entry->artifactPath + ":" + styleEntry->artifactPath;
+                auto styleHandle = player ? player->Load<UI::UIStyleSheet>(styleEntry->Reference(), owner, error) :
+                                            assets->Load<UI::UIStyleSheet>(styleEntry->Reference(), owner, error);
+                if (!styleHandle)
+                {
+                    if (diagnostics) diagnostics->push_back({styleSource, error.message, true});
+                    return false;
+                }
+                auto styleOwner = std::make_shared<Core::ResourceHandle<UI::UIStyleSheet>>(std::move(styleHandle));
+                const auto* style = styleOwner->Get();
+                if (style == nullptr)
+                {
+                    if (diagnostics) diagnostics->push_back({styleSource,
+                        "Loaded UI style sheet has no runtime resource", true});
+                    return false;
+                }
+                styleSheets.emplace_back(std::move(styleOwner), style);
+                if (current() != manifest)
+                {
+                    if (diagnostics) diagnostics->push_back({reference.GetResourcePath(),
+                        "Runtime asset manifest changed while UI style sheets were loading", true});
+                    return false;
+                }
+            }
+
+            auto documentOwner = std::make_shared<LoadedRuntimeUIDocument>();
+            documentOwner->source = std::move(handle);
+            documentOwner->styled = documentOwner->source->CloneWithStyleSheets(std::move(styleSheets));
+            auto* styledDocument = &documentOwner->styled;
+            SetDocument(std::shared_ptr<const UI::UIDocument>(std::move(documentOwner), styledDocument));
+            if (resolvedReference != nullptr)
+            {
+                const auto resolvedPath = reference.GetResourcePath().empty()
+                    ? entry->sourcePath : reference.GetResourcePath();
+                *resolvedReference = NLS::UI::UIDocumentReference(entry->assetId, resolvedPath);
+            }
+            return true;
+        }
+
+        const auto sourcePath = NLS::UI::ResolveUIDocumentSourcePath(reference);
         if (sourcePath.empty())
         {
             if (diagnostics != nullptr)
             {
-                UI::UIDocumentDiagnostic diagnostic;
+                NLS::UI::UIDocumentDiagnostic diagnostic;
                 diagnostic.path = reference.GetResourcePath();
                 diagnostic.message =
                     "UI document source could not be resolved; the reference is kept for a later reload";
@@ -256,31 +396,32 @@ namespace NLS::Engine::Components
             return false;
         }
 
-        auto loadedDocument = UI::UIDocument::LoadFromFile(sourcePath, diagnostics);
+        auto loadedDocument = NLS::UI::UIDocument::LoadFromFile(sourcePath, diagnostics);
         if (!loadedDocument.has_value())
             return false;
-        SetDocument(std::make_shared<UI::UIDocument>(std::move(*loadedDocument)));
+        SetDocument(std::make_shared<NLS::UI::UIDocument>(std::move(*loadedDocument)));
         return true;
     }
 
     bool UICanvasComponent::LoadDocumentFile(
         const std::string& path,
         const bool updateSerializedPath,
-        std::vector<UI::UIDocumentDiagnostic>* diagnostics)
+        std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics)
     {
-        if (!LoadDocumentReference(UI::UIDocumentReference({}, path), diagnostics))
+        NLS::UI::UIDocumentReference resolvedReference;
+        if (!LoadDocumentReference(NLS::UI::UIDocumentReference({}, path), diagnostics, &resolvedReference))
             return false;
         if (updateSerializedPath)
-            document = UI::UIDocumentReference({}, path);
+            document = std::move(resolvedReference);
         return true;
     }
 
     void UICanvasComponent::SetDocumentPath(std::string path)
     {
-        SetDocumentReference(UI::UIDocumentReference({}, std::move(path)));
+        SetDocumentReference(NLS::UI::UIDocumentReference({}, std::move(path)));
     }
 
-    void UICanvasComponent::SetDocumentReference(UI::UIDocumentReference reference)
+    void UICanvasComponent::SetDocumentReference(NLS::UI::UIDocumentReference reference)
     {
         if (reference.IsNull())
         {
@@ -307,34 +448,43 @@ namespace NLS::Engine::Components
 
     bool UICanvasComponent::LoadDocumentArtifact(
         const std::string& path,
-        std::vector<UI::UIDocumentDiagnostic>* diagnostics)
+        std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics)
     {
-        auto loadedDocument = UI::UIDocument::LoadFromArtifactFile(path, diagnostics);
+        if (NLS::Core::ServiceLocator::Contains<RuntimeAssetDatabase>())
+        {
+            if (diagnostics)
+            {
+                const auto* message = PathNamePersistentManager::Active() ? "Published UI documents must resolve through the active runtime manifest" : "Published UI documents must be loaded through AssetLoadService";
+                diagnostics->push_back({path, message, true});
+            }
+            return false;
+        }
+        auto loadedDocument = NLS::UI::UIDocument::LoadFromArtifactFile(path, diagnostics);
         if (!loadedDocument.has_value())
             return false;
-        document = UI::UIDocumentReference({}, path);
-        SetDocument(std::make_shared<UI::UIDocument>(std::move(*loadedDocument)));
+        document = NLS::UI::UIDocumentReference({}, path);
+        SetDocument(std::make_shared<NLS::UI::UIDocument>(std::move(*loadedDocument)));
         return true;
     }
 
-    bool UICanvasComponent::LoadDocumentJson(
-        const std::string_view json,
-        std::vector<UI::UIDocumentDiagnostic>* diagnostics)
+    bool UICanvasComponent::LoadDocumentMarkup(
+        const std::string_view markup,
+        std::vector<NLS::UI::UIDocumentDiagnostic>* diagnostics)
     {
-        auto loadedDocument = UI::UIDocument::LoadFromJson(json, diagnostics);
+        auto loadedDocument = NLS::UI::UIDocument::LoadFromSource(markup, diagnostics);
         if (!loadedDocument.has_value())
             return false;
         document.Reset();
-        SetDocument(std::make_shared<UI::UIDocument>(std::move(*loadedDocument)));
+        SetDocument(std::make_shared<NLS::UI::UIDocument>(std::move(*loadedDocument)));
         return true;
     }
 
-    void UICanvasComponent::SetDocument(std::shared_ptr<const UI::UIDocument> document)
+    void UICanvasComponent::SetDocument(std::shared_ptr<const NLS::UI::UIDocument> document)
     {
         if (m_instance && m_document && document &&
             m_document->GetDocumentId() == document->GetDocumentId())
         {
-            std::optional<UI::UINodeGuid> focusedGuid;
+            std::optional<NLS::Guid> focusedGuid;
             if (const auto* focused = m_inputRouter.GetFocusedElement())
                 focusedGuid = focused->GetNodeGuid();
             // Reload replaces the element tree. Clear all pointer/focus
@@ -381,7 +531,7 @@ namespace NLS::Engine::Components
 
     void UICanvasComponent::Tick(
         const float deltaSeconds,
-        const UI::UIVector2 viewportSize,
+        const NLS::Maths::Vector2 viewportSize,
         const float dpiScale,
         const uint64_t frameId)
     {
@@ -398,7 +548,7 @@ namespace NLS::Engine::Components
             m_instance->RefreshResources();
     }
 
-    std::shared_ptr<NLS::Render::UI::UIDrawSnapshot> UICanvasComponent::BuildDrawSnapshot(
+    std::shared_ptr<NLS::UI::UIDrawSnapshot> UICanvasComponent::BuildDrawSnapshot(
         const uint64_t frameId,
         const uint32_t viewportWidth,
         const uint32_t viewportHeight,

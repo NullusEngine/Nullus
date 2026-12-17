@@ -1,0 +1,35 @@
+<?visual-tree-asset version="1"?>
+<NXML xmlns:ui="nullus:ui">
+  <style src="../Launcher.nss" />
+  <ui:VisualElement name="settings-page" class="launcher-root settings-page">
+    <ui:VisualElement name="settings-page-header" class="page-header">
+      <ui:VisualElement class="page-heading">
+        <ui:Label name="settings-page-title" class="page-title" />
+        <ui:Label name="settings-page-subtitle" class="page-subtitle" />
+      </ui:VisualElement>
+    </ui:VisualElement>
+    <ui:ScrollView name="settings-content" class="settings-content">
+      <ui:VisualElement class="settings-sections">
+        <ui:VisualElement name="settings-default-editor" class="settings-section">
+          <ui:Label name="settings-default-editor-title" class="settings-section-title" />
+          <ui:Label name="settings-no-editor" class="settings-warning" />
+          <ui:Dropdown name="settings-default-editor-dropdown" class="hub-dropdown settings-editor-dropdown" />
+          <ui:Button name="settings-go-installs" class="hub-button secondary settings-go-installs">
+            <ui:Label name="settings-go-installs-label" class="hub-button-label" />
+          </ui:Button>
+        </ui:VisualElement>
+        <ui:VisualElement name="settings-data-location" class="settings-section">
+          <ui:Label name="settings-data-title" class="settings-section-title" />
+          <ui:Label name="settings-data-path" class="settings-data-path" />
+          <ui:Button name="settings-open-data" class="hub-button secondary settings-open-data">
+            <ui:Label name="settings-open-data-label" class="hub-button-label" />
+          </ui:Button>
+        </ui:VisualElement>
+        <ui:VisualElement name="settings-hub-version" class="settings-section">
+          <ui:Label name="settings-hub-version-title" class="settings-section-title" />
+          <ui:Label name="settings-hub-version-value" class="settings-version-value" />
+        </ui:VisualElement>
+      </ui:VisualElement>
+    </ui:ScrollView>
+  </ui:VisualElement>
+</NXML>

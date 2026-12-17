@@ -2,28 +2,36 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <iterator>
 #include <unordered_set>
 
 #include <Core/ServiceLocator.h>
+#include <Profiling/Profiler.h>
+#include <Base/Guid.h>
+#include <Base/Time/Hash128.h>
+#include <LayerMask.h>
+#include <Math/Matrix4.h>
+#include <Rendering/Geometry/BoundingSphere.h>
 #include <Reflection/Argument.h>
 #include <Reflection/ArrayWrapper.h>
 #include <Reflection/Enum.h>
+#include <Serialize/SerializedEditorTypes.h>
 
 #include "Undo/EditorUndoMutationContext.h"
+#include "Core/EditorActions.h"
+#include "Inspector/NativeReflectionAdapter.h"
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 namespace
 {
-using Inspector::InspectorTargetHandle;
-using Inspector::PropertyPath;
-using Inspector::PropertyValueState;
 
 struct ArrayElementAddress
 {
@@ -79,9 +87,9 @@ const meta::Type& EmptyType()
     return value;
 }
 
-const Inspector::EditorPropertyMetadata& EmptyMetadata()
+const EditorPropertyMetadata& EmptyMetadata()
 {
-    static const Inspector::EditorPropertyMetadata value;
+    static const EditorPropertyMetadata value;
     return value;
 }
 
@@ -111,7 +119,7 @@ bool IsCompatibleType(const meta::Type& expected, const meta::Type& actual)
 {
     if (!expected.IsValid() || !actual.IsValid())
         return false;
-    if (actual == expected || actual.GetName() == expected.GetName())
+    if (actual == expected || (actual.GetKey() == expected.GetKey() && actual.IsArray() == expected.IsArray()))
         return true;
     if (expected.IsArray() && actual.IsArray())
         return IsCompatibleType(expected.GetArrayType(), actual.GetArrayType());
@@ -138,14 +146,86 @@ std::string MakeTargetKey(const InspectorTargetHandle& target)
     return {};
 }
 
-Undo::UndoScopeId MakeScope(const InspectorTargetHandle& target)
+// Bindings share a revision, not a callback into a panel that may already have closed.
+class SerializedTargetChanges
 {
-    const auto kind = target.kind == Inspector::InspectorTargetKind::ProjectSettings
-        ? Undo::UndoScopeKind::ProjectSettings
-        : (target.kind == Inspector::InspectorTargetKind::AssetImporter ||
-           target.kind == Inspector::InspectorTargetKind::Material)
-            ? Undo::UndoScopeKind::Asset
-            : Undo::UndoScopeKind::Scene;
+public:
+    using Revision = std::atomic<uint64_t>;
+
+    static SerializedTargetChanges& Get()
+    {
+        static SerializedTargetChanges changes;
+        return changes;
+    }
+
+    std::shared_ptr<Revision> Observe(const SerializedTargetHandle& target)
+    {
+        const auto key = Key(target);
+        std::lock_guard lock(m_mutex);
+        if (m_sources.size() >= m_nextPrune)
+        {
+            std::erase_if(m_sources, [](const auto& item)
+                          { return item.second.expired(); });
+            m_nextPrune = m_sources.size() * 2u + 32u;
+        }
+        auto& weak = m_sources[key];
+        auto source = weak.lock();
+        if (!source)
+        {
+            source = std::make_shared<Revision>(0u);
+            weak = source;
+        }
+        return source;
+    }
+
+    void Publish(std::span<const SerializedTargetHandle> targets)
+    {
+        std::lock_guard lock(m_mutex);
+        for (const auto& target : targets)
+        {
+            const auto found = m_sources.find(Key(target));
+            if (found == m_sources.end())
+                continue;
+            if (const auto source = found->second.lock())
+                source->fetch_add(1u, std::memory_order_release);
+        }
+    }
+
+private:
+    static std::string Key(const SerializedTargetHandle& target)
+    {
+        auto key = MakeTargetKey(target);
+        if (key.empty() && target.IsObjectTarget())
+            return "instance:" + std::to_string(target.instanceId);
+        if (!target.IsObjectTarget())
+            return std::to_string(static_cast<unsigned>(target.kind)) + ":" + (key.empty() ? target.typeName : key);
+        return key;
+    }
+
+    std::mutex m_mutex;
+    std::unordered_map<std::string, std::weak_ptr<Revision>> m_sources;
+    size_t m_nextPrune = 32u;
+};
+UndoScopeId MakeScope(const InspectorTargetHandle& target)
+{
+    if (target.IsObjectTarget() && NLS::Core::ServiceLocator::Contains<EditorActions>())
+    {
+        auto* object = NativeReflectionAdapter::ResolveObject(target);
+        auto* owner = dynamic_cast<Engine::GameObject*>(object);
+        if (const auto* component = dynamic_cast<Engine::Component*>(object))
+            owner = component->gameobject();
+        if (owner && owner->GetScene())
+        {
+            const auto scope = NLS::Core::ServiceLocator::Get<EditorActions>().GetUndoScopeForScene(*owner->GetScene());
+            if (scope.IsValid()) return scope;
+        }
+    }
+    const auto kind = target.kind == InspectorTargetKind::ProjectSettings
+        ? UndoScopeKind::ProjectSettings
+        : (target.kind == InspectorTargetKind::AssetImporter ||
+           target.kind == InspectorTargetKind::Material)
+            ? UndoScopeKind::Asset
+            : UndoScopeKind::Scene;
     return {kind, MakeTargetKey(target), 0u};
 }
 
@@ -263,7 +343,7 @@ EditorExposedReferenceResolver& GetEditorExposedReferenceResolver()
 struct SerializedLiveEditState
 {
     std::shared_ptr<ISerializedTargetBackend> backend;
-    Undo::UndoCommandInfo info;
+    UndoCommandInfo info;
     SerializedStreamChangeSet pending;
     SerializedStreamChangeSet applied;
     bool finished = false;
@@ -276,18 +356,20 @@ struct SerializedObject::State
     std::shared_ptr<ISerializedTargetBackend> backend;
     std::shared_ptr<const IExposedReferenceResolver> exposedReferenceResolver;
     SerializedSchema schema;
-    std::shared_ptr<Engine::Serialize::SerializedByteStream> stagedStream;
-    std::vector<std::shared_ptr<Engine::Serialize::SerializedByteStream>> targetStreams;
+    std::shared_ptr<Engine::SerializedByteStream> stagedStream;
+    std::vector<std::shared_ptr<Engine::SerializedByteStream>> targetStreams;
+    std::vector<std::shared_ptr<SerializedTargetChanges::Revision>> changeSources;
     SerializedVersionStamp version;
     uint64_t generation = 0u;
     uint64_t updateEpoch = 0u;
+    uint64_t contentRevision = 1u;
     uint64_t localStructureGeneration = 0u;
     SerializedInspectorMode inspectorMode = SerializedInspectorMode::Normal;
     size_t maxArraySizeForMultiEditing = 64u;
     bool valid = false;
     bool modified = false;
     std::unordered_set<std::string> modifiedPaths;
-    std::unordered_map<std::string,std::vector<std::shared_ptr<Engine::Serialize::SerializedByteStream>>> componentStreams;
+    std::unordered_map<std::string,std::vector<std::shared_ptr<Engine::SerializedByteStream>>> componentStreams;
     std::unordered_map<std::string, bool> expanded;
     // Structural array edits keep the array property itself usable while the
     // element handles that existed before the edit become stale. Full schema
@@ -295,20 +377,20 @@ struct SerializedObject::State
     std::unordered_set<std::string> stalePropertyPaths;
     std::string lastError;
     std::shared_ptr<SerializedLiveEditState> liveEdit;
-    std::optional<Undo::UndoEditSession> liveSession;
+    std::optional<UndoEditSession> liveSession;
 };
 
 namespace
 {
 
 
-using Engine::Serialize::NativeSerializedStreamCodec;
-using Engine::Serialize::SerializedByteStream;
-using Engine::Serialize::SerializedNodeId;
-using Engine::Serialize::SerializedNodeFlags;
-using Engine::Serialize::SerializedTypeTree;
-using Engine::Serialize::SerializedTypeTreeNode;
-using Engine::Serialize::SerializedNodeKind;
+using Engine::NativeSerializedStreamCodec;
+using Engine::SerializedByteStream;
+using Engine::SerializedNodeId;
+using Engine::SerializedNodeFlags;
+using Engine::SerializedTypeTree;
+using Engine::SerializedTypeTreeNode;
+using Engine::SerializedNodeKind;
 
 SerializedVersionStamp ComputeVersion(SerializedObject::State& state)
 {
@@ -316,19 +398,21 @@ SerializedVersionStamp ComputeVersion(SerializedObject::State& state)
     if (state.backend != nullptr)
     {
         uint64_t combined = 1469598103934665603ULL;
-        bool first = true;
-        for (const auto& target : state.targets.targets)
+        const auto mix = [&combined](uint64_t value)
         {
-            const auto targetVersion = state.backend->GetVersion(target);
-            if (first)
-            {
-                result = targetVersion;
-                first = false;
-            }
-            combined ^= targetVersion.dataGeneration +
-                0x9e3779b97f4a7c15ULL + (combined << 6u) + (combined >> 2u);
+            combined ^= value + 0x9e3779b97f4a7c15ULL + (combined << 6u) + (combined >> 2u);
+        };
+        for (size_t index = 0; index < state.targets.targets.size(); ++index)
+        {
+            const auto current = state.backend->GetVersion(state.targets.targets[index]);
+            if (index == 0u)
+                result.structureGeneration = current.structureGeneration;
+            mix(current.dataGeneration);
+            mix(current.schemaGeneration);
+            mix(current.structureGeneration);
+            mix(state.changeSources[index]->load(std::memory_order_acquire));
         }
-        if (!first)
+        if (!state.targets.Empty())
             result.dataGeneration = combined;
     }
     result.schemaGeneration = state.generation;
@@ -338,8 +422,8 @@ SerializedVersionStamp ComputeVersion(SerializedObject::State& state)
 
 
 bool EquivalentStreams(
-    const std::shared_ptr<NLS::Engine::Serialize::SerializedByteStream>& left,
-    const std::shared_ptr<NLS::Engine::Serialize::SerializedByteStream>& right)
+    const std::shared_ptr<NLS::Engine::SerializedByteStream>& left,
+    const std::shared_ptr<NLS::Engine::SerializedByteStream>& right)
 {
     if (left == nullptr || right == nullptr)
         return left == right;
@@ -363,11 +447,257 @@ std::shared_ptr<SerializedByteStream> CloneStream(
     auto result = std::make_shared<SerializedByteStream>(*source);
     if (const auto& references = source->GetReferences(); references != nullptr)
     {
-        auto copiedReferences = std::make_shared<Engine::Serialize::SerializedReferenceTable>();
+        auto copiedReferences = std::make_shared<Engine::SerializedReferenceTable>();
         copiedReferences->ReplaceEntries(references->CopyEntries());
         result->SetReferences(std::move(copiedReferences));
     }
     return result;
+}
+
+// Result of one multi-target write. The values are deliberately distinct so a
+// caller can tell "nothing was written" from "written and restored" from
+// "possibly half-written", which need different user-facing handling.
+enum class BatchStatus : uint8_t
+{
+    Completed,
+    ConflictBeforeWrite,
+    FailedRolledBack,
+    RollbackFailed,
+    Unsupported
+};
+
+struct BatchOutcome
+{
+    BatchStatus status = BatchStatus::Completed;
+    std::string error;
+    // Every target a write was attempted on, including one that failed and may
+    // therefore be partially modified.
+    size_t attemptedTargets = 0u;
+    // Counted separately so a failed or unverified restore is never folded into
+    // a "restored" tally that would read as a clean rollback.
+    size_t restoredTargets = 0u;
+    size_t failedRestores = 0u;
+};
+
+// Guards against re-entering the batch executor from inside a backend write.
+// A backend that synchronously triggers another SerializedObject edit would
+// otherwise interleave two writes with no ordering between their restore paths.
+thread_local bool g_batchWriteInProgress = false;
+
+// Restores and verifies targets [0, upto) in reverse order. Returns true only
+// when every restore both reported success and proved it by rereading.
+bool RestoreAndVerify(
+    const std::shared_ptr<ISerializedTargetBackend>& backend,
+    const std::vector<std::shared_ptr<SerializedByteStream>>& restores,
+    const std::vector<SerializedTargetHandle>& targets,
+    const size_t upto,
+    const UndoExecutionContext& context,
+    BatchOutcome& outcome)
+{
+    bool verified = true;
+    for (size_t index = upto; index > 0u; --index)
+    {
+        const auto& restore = restores[index - 1u];
+        if (restore == nullptr)
+            continue;
+
+        const auto result = [&]() -> ApplyResult
+        {
+            try
+            {
+                return backend->DeserializeTarget(targets[index - 1u], *restore, context);
+            }
+            catch (const std::exception& exception)
+            {
+                return ApplyResult::Failure(exception.what(), true);
+            }
+            catch (...)
+            {
+                return ApplyResult::Failure("The backend threw during restore.", true);
+            }
+        }();
+        if (!result.succeeded)
+        {
+            // A backend that cannot restore is a poisoned barrier: the state may
+            // now be mixed and later commands cannot build on it. This target is
+            // deliberately not counted as restored.
+            verified = false;
+            ++outcome.failedRestores;
+            if (outcome.error.empty() && !result.error.empty())
+                outcome.error = result.error;
+            continue;
+        }
+
+        // Check the restore by rereading, not by trusting its return value.
+        Engine::SerializedReferenceTable references;
+        if (const auto& source = restore->GetReferences(); source != nullptr)
+            references.ReplaceEntries(source->CopyEntries());
+        const auto reread = backend->SerializeTarget(
+            targets[index - 1u], restore->GetSchema(), references);
+        if (!reread.stream || !EquivalentStreams(reread.stream, restore))
+        {
+            // The backend reported success but the value did not come back. That
+            // is an unverified restore, not a restored target.
+            verified = false;
+            ++outcome.failedRestores;
+            continue;
+        }
+        ++outcome.restoredTargets;
+    }
+    return verified;
+}
+
+// Executes one all-or-nothing multi-target write through the canonical
+// SerializedObject stream path.
+//
+// Scope of the guarantee: it covers writes made through this executor on a
+// backend that declared SynchronousRecoverable. It does NOT promise global
+// atomic visibility of arbitrary setters, writes from other threads, or direct
+// memory mutation through paths that bypass the backend.
+BatchOutcome ExecuteBatch(
+    const std::shared_ptr<ISerializedTargetBackend>& backend,
+    const SerializedStreamChangeSet& changes,
+    const UndoDirection direction,
+    const UndoExecutionContext& context)
+{
+    BatchOutcome outcome;
+
+    if (backend == nullptr)
+    {
+        outcome.status = BatchStatus::Unsupported;
+        outcome.error = "Serialized backend is unavailable.";
+        return outcome;
+    }
+
+    // Capability gate. A single-target edit is one write: there is no cross-target
+    // consistency to guarantee, and the backend's own field-level restore already
+    // covers it, so the historical single-target behaviour is preserved. The
+    // all-or-nothing requirement only exists once two or more targets must agree.
+    if (changes.targets.size() > 1u)
+    {
+        switch (backend->GetBatchCapability())
+        {
+        case SerializedBatchCapability::SynchronousRecoverable:
+            break;
+        case SerializedBatchCapability::Asynchronous:
+        case SerializedBatchCapability::Irreversible:
+        case SerializedBatchCapability::Unknown:
+        default:
+            outcome.status = BatchStatus::Unsupported;
+            outcome.error = "This backend cannot guarantee an all-or-nothing multi-target edit.";
+            return outcome;
+        }
+    }
+
+    if (changes.targets.empty())
+        return outcome;
+
+    if (g_batchWriteInProgress)
+    {
+        outcome.status = BatchStatus::Unsupported;
+        outcome.error = "A multi-target edit is already being applied on this thread.";
+        return outcome;
+    }
+
+    // Step 1: prepare every target's decoded stream and restore data. Nothing
+    // has been written yet, so any failure here wrote nothing.
+    std::vector<std::shared_ptr<SerializedByteStream>> writes;
+    std::vector<std::shared_ptr<SerializedByteStream>> restores;
+    std::vector<SerializedTargetHandle> targets;
+    writes.reserve(changes.targets.size());
+    restores.reserve(changes.targets.size());
+    targets.reserve(changes.targets.size());
+    for (const auto& change : changes.targets)
+    {
+        const auto& source = direction == UndoDirection::Redo ? change.after : change.before;
+        const auto& restoreSource = direction == UndoDirection::Redo ? change.before : change.after;
+        if (source == nullptr)
+        {
+            outcome.status = BatchStatus::ConflictBeforeWrite;
+            outcome.error = "Serialized stream snapshot is unavailable.";
+            return outcome;
+        }
+        auto write = CloneStream(source);
+        if (write == nullptr)
+        {
+            outcome.status = BatchStatus::ConflictBeforeWrite;
+            outcome.error = "Serialized stream snapshot could not be cloned.";
+            return outcome;
+        }
+        writes.push_back(std::move(write));
+        restores.push_back(CloneStream(restoreSource));
+        targets.push_back(change.target);
+    }
+
+    // Step 2: validate every target before the first write.
+    for (size_t index = 0u; index < targets.size(); ++index)
+    {
+        const auto validation = backend->ValidateAndNormalize(
+            targets[index], changes.modifiedPaths, *writes[index]);
+        if (!validation.valid)
+        {
+            outcome.status = BatchStatus::ConflictBeforeWrite;
+            outcome.error = validation.error;
+            return outcome;
+        }
+    }
+
+    // Steps 3-5: synchronous writes under a reentrancy guard, one unified
+    // failure path for refusals, exceptions and async completions.
+    struct ReentrancyGuard
+    {
+        ReentrancyGuard() { g_batchWriteInProgress = true; }
+        ~ReentrancyGuard() { g_batchWriteInProgress = false; }
+    } guard;
+
+    for (size_t index = 0u; index < targets.size(); ++index)
+    {
+        ++outcome.attemptedTargets;
+        const auto result = [&]() -> ApplyResult
+        {
+            try
+            {
+                return backend->DeserializeTarget(targets[index], *writes[index], context);
+            }
+            catch (const std::exception& exception)
+            {
+                return ApplyResult::Failure(exception.what(), true);
+            }
+            catch (...)
+            {
+                return ApplyResult::Failure("The backend threw during the batch write.", true);
+            }
+        }();
+
+        if (result.succeeded && !result.asynchronous)
+            continue;
+
+        // A failure after a write started means targets [0, index] may have
+        // changed, including this one.
+        outcome.error = result.error.empty() ? "A batch target rejected the write." : result.error;
+        if (result.asynchronous)
+            outcome.error = "A batch target reported an asynchronous completion.";
+
+        const bool restored = RestoreAndVerify(
+            backend, restores, targets, index + 1u, context, outcome);
+        // A backend-reported rollback failure, an unverified reread, or a restore
+        // that simply failed are all the poisoned case: the state may be mixed.
+        if (!restored || result.rollbackFailed || outcome.failedRestores > 0u)
+        {
+            SerializedTargetChanges::Get().Publish(std::span(targets).first(index + 1u));
+            outcome.status = BatchStatus::RollbackFailed;
+            if (!outcome.error.empty())
+                outcome.error += " ";
+            outcome.error += "The batch could not be fully restored and verified.";
+            return outcome;
+        }
+        outcome.status = BatchStatus::FailedRolledBack;
+        return outcome;
+    }
+
+    SerializedTargetChanges::Get().Publish(targets);
+    outcome.status = BatchStatus::Completed;
+    return outcome;
 }
 
 std::vector<SerializedPropertyPath> GetMinimalModifiedPaths(const SerializedObject::State& state)
@@ -429,7 +759,7 @@ bool CopyStreamPath(
         return false;
     }
     if (destination->GetReferences() == nullptr)
-        destination->SetReferences(std::make_shared<Engine::Serialize::SerializedReferenceTable>());
+        destination->SetReferences(std::make_shared<Engine::SerializedReferenceTable>());
     auto bytes = slice->bytes;
     auto& destinationReferences = *destination->GetReferences();
     for (const auto& relocation : slice->referenceRelocations)
@@ -453,11 +783,11 @@ bool CopyStreamPath(
 }
 
 bool AppendDefaultStreamValue(
-    const Engine::Serialize::SerializedTypeTree& tree,
-    const Engine::Serialize::SerializedTypeTreeNode& node,
+    const Engine::SerializedTypeTree& tree,
+    const Engine::SerializedTypeTreeNode& node,
     std::vector<uint8_t>& output)
 {
-    if (Engine::Serialize::HasSerializedNodeFlag(node.flags, SerializedNodeFlags::Array))
+    if (Engine::HasSerializedNodeFlag(node.flags, SerializedNodeFlags::Array))
     {
         const uint32_t count = 0u;
         const auto* bytes = reinterpret_cast<const uint8_t*>(&count);
@@ -483,7 +813,7 @@ bool AppendDefaultStreamValue(
                 return false;
         }
     }
-    if (Engine::Serialize::HasSerializedNodeFlag(node.flags, SerializedNodeFlags::Align4After))
+    if (Engine::HasSerializedNodeFlag(node.flags, SerializedNodeFlags::Align4After))
     {
         output.resize((output.size()+3u)&~size_t{3u},0u);
     }
@@ -523,8 +853,8 @@ bool MutateArrayStream(std::shared_ptr<SerializedByteStream>& stream,const Seria
     if(!arrayCursor) return false;
     const auto* array=tree.FindNode(arrayCursor->GetNodeId());
     const auto* element=array?tree.GetFirstChild(array->id):nullptr;
-    if(!array || !element || !Engine::Serialize::HasSerializedNodeFlag(array->flags,SerializedNodeFlags::Array) ||
-        Engine::Serialize::HasSerializedNodeFlag(array->flags,SerializedNodeFlags::FixedBuffer)) return false;
+    if(!array || !element || !Engine::HasSerializedNodeFlag(array->flags,SerializedNodeFlags::Array) ||
+        Engine::HasSerializedNodeFlag(array->flags,SerializedNodeFlags::FixedBuffer)) return false;
     uint32_t count=0;if(!arrayCursor->Read(&count,sizeof(count))) return false;
     oldCount=count;
     std::vector<ArrayElementBytes> elements;elements.reserve(count);
@@ -552,7 +882,7 @@ bool MutateArrayStream(std::shared_ptr<SerializedByteStream>& stream,const Seria
             replacement.insert(replacement.end(),repacked.begin(),repacked.end());
         }
     }
-    if(Engine::Serialize::HasSerializedNodeFlag(array->flags,SerializedNodeFlags::Align4After))
+    if(Engine::HasSerializedNodeFlag(array->flags,SerializedNodeFlags::Align4After))
         replacement.resize(((arrayCursor->GetByteOffset()+replacement.size()+3u)&~size_t{3u})-arrayCursor->GetByteOffset(),0);
     return stream->Replace(arrayCursor->GetByteOffset(),arrayCursor->GetByteSize(),replacement);
 }
@@ -606,7 +936,7 @@ SerializedStreamChangeSet BuildStreamChangeSet(SerializedObject::State& state, c
     {
         const auto before = index < state.targetStreams.size()
             ? state.targetStreams[index]
-            : std::shared_ptr<NLS::Engine::Serialize::SerializedByteStream> {};
+            : std::shared_ptr<NLS::Engine::SerializedByteStream> {};
         auto after = BuildStagedTargetStream(state,index);
         if(!after) return {};
         if (!includeUnchanged && EquivalentStreams(before, after))
@@ -621,11 +951,11 @@ SerializedStreamChangeSet BuildStreamChangeSet(SerializedObject::State& state, c
     return result;
 }
 
-class SerializedStreamChangeCommand final : public Undo::IEditorUndoCommand
+class SerializedStreamChangeCommand final : public IEditorUndoCommand
 {
 public:
     SerializedStreamChangeCommand(
-        Undo::UndoCommandInfo info,
+        UndoCommandInfo info,
         std::shared_ptr<ISerializedTargetBackend> backend,
         SerializedStreamChangeSet changes)
         : m_info(std::move(info))
@@ -635,87 +965,71 @@ public:
         m_info.estimatedBytes = std::max(m_info.estimatedBytes, m_changes.EstimatedBytes());
     }
 
-    Undo::UndoCommandInfo GetInfo() const override
+    UndoCommandInfo GetInfo() const override
     {
         return m_info;
     }
 
-    Undo::UndoValidationResult Validate(
-        const Undo::UndoDirection direction,
-        const Undo::UndoExecutionContext& context) const override
+    UndoValidationResult Validate(
+        const UndoDirection direction,
+        const UndoExecutionContext& context) const override
     {
         if (!context.IsOperationCurrent())
-            return Undo::UndoValidationResult::Stale("Serialized operation is no longer current.");
+            return UndoValidationResult::Stale("Serialized operation is no longer current.");
         if (m_backend == nullptr)
-            return Undo::UndoValidationResult::Failed("Serialized backend is unavailable.");
+            return UndoValidationResult::Failed("Serialized backend is unavailable.");
         for (const auto& change : m_changes.targets)
         {
             if (!change.target.IsValid())
-                return Undo::UndoValidationResult::Stale("A serialized target is no longer valid.");
+                return UndoValidationResult::Stale("A serialized target is no longer valid.");
             if (change.target.IsObjectTarget() && !change.target.objectIdentifier.IsValid())
-                return Undo::UndoValidationResult::Stale("Serialized object target has no persistent identity.");
-            const auto& source = direction == Undo::UndoDirection::Redo
+                return UndoValidationResult::Stale("Serialized object target has no persistent identity.");
+            const auto& source = direction == UndoDirection::Redo
                 ? change.after
                 : change.before;
             if (source == nullptr)
-                return Undo::UndoValidationResult::Failed("Serialized stream snapshot is unavailable.");
+                return UndoValidationResult::Failed("Serialized stream snapshot is unavailable.");
             auto candidate = CloneStream(source);
             const auto validation = m_backend->ValidateAndNormalize(
                 change.target,
                 m_changes.modifiedPaths,
                 *candidate);
             if (!validation.valid)
-                return Undo::UndoValidationResult::Failed(validation.error);
+                return UndoValidationResult::Failed(validation.error);
         }
-        return Undo::UndoValidationResult::Ready();
+        return UndoValidationResult::Ready();
     }
 
-    Undo::UndoStartResult Apply(
-        const Undo::UndoDirection direction,
-        const Undo::UndoExecutionContext& context,
-        Undo::UndoCompletion) override
+    UndoStartResult Apply(
+        const UndoDirection direction,
+        const UndoExecutionContext& context,
+        UndoCompletion) override
     {
         if (m_backend == nullptr)
-            return Undo::UndoStartResult::Failed("Serialized backend is unavailable.");
-        std::vector<const SerializedTargetStreamChange*> applied;
-        const auto mutation = Undo::ScopedEditorUndoMutationContext(context);
-        for (const auto& change : m_changes.targets)
+            return UndoStartResult::Failed("Serialized backend is unavailable.");
+        const auto mutation = ScopedEditorUndoMutationContext(context);
+        const auto outcome = ExecuteBatch(m_backend, m_changes, direction, context);
+        switch (outcome.status)
         {
-            const auto& source = direction == Undo::UndoDirection::Redo
-                ? change.after
-                : change.before;
-            if (source == nullptr)
-                return Undo::UndoStartResult::Failed("Serialized stream snapshot is unavailable.");
-            auto candidate = CloneStream(source);
-            const auto validation = m_backend->ValidateAndNormalize(
-                change.target,
-                m_changes.modifiedPaths,
-                *candidate);
-            if (!validation.valid)
-                return Undo::UndoStartResult::Failed(validation.error);
-            const auto result = m_backend->DeserializeTarget(change.target, *candidate, context);
-            if (result.succeeded)
-            {
-                applied.push_back(&change);
-                continue;
-            }
-            for (auto rollback = applied.rbegin(); rollback != applied.rend(); ++rollback)
-            {
-                const auto& rollbackSource = direction == Undo::UndoDirection::Redo
-                    ? (*rollback)->before
-                    : (*rollback)->after;
-                if (rollbackSource != nullptr)
-                    (void)m_backend->DeserializeTarget(
-                        (*rollback)->target,
-                        *rollbackSource,
-                        context);
-            }
-            return Undo::UndoStartResult::Failed(result.error);
+        case BatchStatus::Completed:
+            return UndoStartResult::Completed();
+        case BatchStatus::ConflictBeforeWrite:
+            // Nothing was written: a retryable conflict, not a poisoned history.
+            return UndoStartResult::Failed(outcome.error, false);
+        case BatchStatus::FailedRolledBack:
+            // Every attempted target was restored and verified.
+            return UndoStartResult::Failed(outcome.error, false);
+        case BatchStatus::RollbackFailed:
+            // The state may be mixed; propagate the failed barrier so the undo
+            // service poisons its history instead of reporting a clean failure.
+            return UndoStartResult::Failed(outcome.error, true);
+        case BatchStatus::Unsupported:
+        default:
+            return UndoStartResult::Failed(outcome.error, false);
         }
-        return Undo::UndoStartResult::Completed();
     }
 
-    bool TryMergeFrom(const Undo::IEditorUndoCommand& newer) override
+    bool TryMergeFrom(const IEditorUndoCommand& newer) override
     {
         const auto* other = dynamic_cast<const SerializedStreamChangeCommand*>(&newer);
         if (other == nullptr || m_info.mergeKey != other->m_info.mergeKey ||
@@ -723,27 +1037,51 @@ public:
         {
             return false;
         }
-        m_changes = other->m_changes;
+        // Both commands describe the same property on the same targets. Keep the
+        // older `before` snapshot and take the newer `after` one: the merged
+        // entry has to restore the value the whole interaction started from.
+        // Replacing the change set wholesale would make Undo jump back to the
+        // intermediate value the earlier command already wrote, which is the
+        // value the user never sees in history.
+        if (m_changes.targets.size() != other->m_changes.targets.size())
+            return false;
+        for (size_t index = 0u; index < m_changes.targets.size(); ++index)
+        {
+            auto& mine = m_changes.targets[index];
+            const auto& theirs = other->m_changes.targets[index];
+            if (!(mine.target == theirs.target))
+                return false;
+            mine.after = theirs.after;
+        }
+        m_changes.modifiedPaths = other->m_changes.modifiedPaths;
         m_info.estimatedBytes = m_changes.EstimatedBytes();
         return true;
     }
 
 private:
-    Undo::UndoCommandInfo m_info;
+    UndoCommandInfo m_info;
     std::shared_ptr<ISerializedTargetBackend> m_backend;
     SerializedStreamChangeSet m_changes;
 };
 
-Undo::UndoCommandInfo BuildCommandInfo(
+UndoCommandInfo BuildCommandInfo(
     const SerializedObject::State& state,
     const SerializedStreamChangeSet& changes)
 {
-    Undo::UndoCommandInfo info;
+    UndoCommandInfo info;
     info.label = changes.modifiedPaths.size() == 1u
         ? "Edit " + changes.modifiedPaths.front().ToString()
         : "Edit Serialized Properties";
     info.sourceModule = "SerializedObject";
-    info.allowMerge = false;
+    // Consecutive edits of the same property merge into one history entry while
+    // the merge window is open. SerializedStreamChangeCommand::TryMergeFrom
+    // replaces the stored change set with the newer one, which is the correct
+    // Undo semantics: the merged entry still restores the value the session
+    // started from, not an intermediate one. The merge only happens when the
+    // property path, the scope set and the affected targets are all identical,
+    // so an edit that touches a different property or a different selection
+    // stays a separate entry.
+    info.allowMerge = true;
     if (!changes.modifiedPaths.empty())
         info.mergeKey = changes.modifiedPaths.front().ToString();
 
@@ -759,20 +1097,20 @@ Undo::UndoCommandInfo BuildCommandInfo(
     return info;
 }
 
-class SerializedStreamLiveEdit final : public Undo::IEditorUndoEdit
+class SerializedStreamLiveEdit final : public IEditorUndoEdit
 {
 public:
     explicit SerializedStreamLiveEdit(std::shared_ptr<SerializedLiveEditState> state)
         : m_state(std::move(state)) {}
 
-    Undo::UndoValidationResult Validate(const Undo::UndoExecutionContext& context) const override
+    UndoValidationResult Validate(const UndoExecutionContext& context) const override
     {
-        const bool restoring = context.direction == Undo::UndoDirection::Undo;
+        const bool restoring = context.direction == UndoDirection::Undo;
         return SerializedStreamChangeCommand(m_state->info, m_state->backend,
             restoring ? m_state->applied : m_state->pending).Validate(context.direction, context);
     }
 
-    Undo::UndoStartResult Preview(const Undo::UndoExecutionContext& context, Undo::UndoCompletion) override
+    UndoStartResult Preview(const UndoExecutionContext& context, UndoCompletion) override
     {
         auto changes = m_state->pending;
         // If one target fails, restore the previous preview, not the drag's
@@ -780,17 +1118,17 @@ public:
         for (size_t i = 0; i < changes.targets.size() && i < m_state->applied.targets.size(); ++i)
             changes.targets[i].before = m_state->applied.targets[i].after;
         auto command = SerializedStreamChangeCommand(m_state->info, m_state->backend, std::move(changes));
-        const auto result = command.Apply(Undo::UndoDirection::Redo, context, {});
-        if (result.state == Undo::UndoStartState::Completed)
+        const auto result = command.Apply(UndoDirection::Redo, context, {});
+        if (result.state == UndoStartState::Completed)
             m_state->applied = m_state->pending;
         return result;
     }
 
-    Undo::UndoStartResult Cancel(const Undo::UndoExecutionContext& context, Undo::UndoCompletion) override
+    UndoStartResult Cancel(const UndoExecutionContext& context, UndoCompletion) override
     {
         auto command = SerializedStreamChangeCommand(m_state->info, m_state->backend, m_state->applied);
-        const auto result = command.Apply(Undo::UndoDirection::Undo, context, {});
-        if (result.state == Undo::UndoStartState::Completed)
+        const auto result = command.Apply(UndoDirection::Undo, context, {});
+        if (result.state == UndoStartState::Completed)
             m_state->finished = true;
         return result;
     }
@@ -801,7 +1139,7 @@ public:
             [](const auto& target) { return !EquivalentStreams(target.before, target.after); });
     }
 
-    Undo::UndoCommandPtr BuildCommand() override
+    UndoCommandPtr BuildCommand() override
     {
         m_state->finished = true;
         auto changes = m_state->applied;
@@ -819,58 +1157,36 @@ bool ApplyDirect(
     const std::shared_ptr<ISerializedTargetBackend>& backend,
     const SerializedStreamChangeSet& changes,
     const bool withoutUndo,
-    std::string& error)
+    std::string& error,
+    bool& rollbackFailed)
 {
+    rollbackFailed = false;
     if (backend == nullptr)
     {
         error = "Serialized backend is unavailable.";
         return false;
     }
-    std::vector<const SerializedTargetStreamChange*> applied;
-    for (const auto& change : changes.targets)
-    {
-        if (change.after == nullptr)
-        {
-            error = "Serialized stream snapshot is unavailable.";
-            return false;
-        }
-        const auto scope = MakeScope(change.target);
-        Undo::ScopedEditorUndoTransientMutationContext context(scope);
-        const Undo::UndoExecutionContext executionContext {
-            0u,
-            Undo::UndoDirection::Redo,
-            0u,
-            scope.IsValid() ? std::vector<Undo::UndoScopeId> {scope} : std::vector<Undo::UndoScopeId> {},
-            {}};
-        auto candidate = CloneStream(change.after);
-        const auto validation = backend->ValidateAndNormalize(
-            change.target,
-            changes.modifiedPaths,
-            *candidate);
-        if (!validation.valid)
-        {
-            error = validation.error;
-            return false;
-        }
-        const auto result = backend->DeserializeTarget(change.target, *candidate, executionContext);
-        if (result.succeeded)
-        {
-            applied.push_back(&change);
-            continue;
-        }
-        error = result.error;
-        for (auto rollback = applied.rbegin(); rollback != applied.rend(); ++rollback)
-        {
-            if ((*rollback)->before != nullptr)
-            {
-                Undo::ScopedEditorUndoTransientMutationContext rollbackContext(MakeScope((*rollback)->target));
-                (void)backend->DeserializeTarget((*rollback)->target, *(*rollback)->before, executionContext);
-            }
-        }
-        return false;
-    }
+    // The direct path (no UndoService present) uses the same executor as the
+    // command path so preview/commit/cancel and undoing cannot diverge in how a
+    // partial failure is compensated.
+    const auto scope = changes.targets.empty()
+        ? UndoScopeId {}
+        : MakeScope(changes.targets.front().target);
+    const UndoExecutionContext executionContext {
+        0u,
+        UndoDirection::Redo,
+        0u,
+        scope.IsValid() ? std::vector<UndoScopeId> {scope} : std::vector<UndoScopeId> {},
+        {}};
+
+    const auto outcome = ExecuteBatch(backend, changes, UndoDirection::Redo, executionContext);
     static_cast<void>(withoutUndo);
-    return true;
+    if (outcome.status == BatchStatus::Completed)
+        return true;
+
+    error = outcome.error;
+    rollbackFailed = outcome.status == BatchStatus::RollbackFailed;
+    return false;
 }
 
 
@@ -891,13 +1207,13 @@ std::optional<SerializedValue> SerializedValue::Capture(const meta::Variant& val
     if (!value.IsValid() || !value.GetType().IsValid())
         return std::nullopt;
 
-    const auto schema = NLS::Engine::Serialize::NativeSerializedStreamCodec::BuildTypeTree(value.GetType());
+    const auto schema = NLS::Engine::NativeSerializedStreamCodec::BuildTypeTree(value.GetType());
     if (schema == nullptr)
         return std::nullopt;
 
-    NLS::Engine::Serialize::SerializedReferenceTable references;
+    NLS::Engine::SerializedReferenceTable references;
     std::string streamError;
-    if (!NLS::Engine::Serialize::NativeSerializedStreamCodec::EncodeVariant(
+    if (!NLS::Engine::NativeSerializedStreamCodec::EncodeVariant(
             value,
             *schema,
             references,
@@ -930,15 +1246,15 @@ std::optional<meta::Variant> SerializedValue::Resolve(const meta::Type& type) co
         return std::nullopt;
     if (!type.IsValid())
         return std::nullopt;
-    if (type.GetName() != typeName)
+    if (type.GetKey() != meta::MakeTypeKey(typeName.c_str()))
         return std::nullopt;
-    const auto schema = NLS::Engine::Serialize::NativeSerializedStreamCodec::BuildTypeTree(type);
+    const auto schema = NLS::Engine::NativeSerializedStreamCodec::BuildTypeTree(type);
     if (schema == nullptr || (typeSignature != 0u && schema->GetSchemaHash() != typeSignature))
         return std::nullopt;
-    NLS::Engine::Serialize::SerializedReferenceTable referenceTable;
+    NLS::Engine::SerializedReferenceTable referenceTable;
     referenceTable.ReplaceEntries(byteReferences);
     std::string streamError;
-    return NLS::Engine::Serialize::NativeSerializedStreamCodec::DecodeVariant(
+    return NLS::Engine::NativeSerializedStreamCodec::DecodeVariant(
         bytes,
         *schema,
         type,
@@ -952,7 +1268,7 @@ size_t SerializedStreamChangeSet::EstimatedBytes() const
     for (const auto& path : modifiedPaths)
         total += path.ToString().size();
     const auto estimateStream = [&total](
-        const std::shared_ptr<NLS::Engine::Serialize::SerializedByteStream>& stream)
+        const std::shared_ptr<NLS::Engine::SerializedByteStream>& stream)
     {
         if (stream == nullptr)
             return;
@@ -1015,6 +1331,10 @@ void SerializedObject::Reset(
     m_state->generation = 1u;
     if (!m_state->valid)
         return;
+    NLS_PROFILE_NAMED_SCOPE("SerializedObject::BindTargets");
+    m_state->changeSources.reserve(m_state->targets.targets.size());
+    for (const auto& target : m_state->targets.targets)
+        m_state->changeSources.push_back(SerializedTargetChanges::Get().Observe(target));
     const auto treeResult = m_state->backend->BuildTypeTree(m_state->targets, mode);
     if (!treeResult.Succeeded())
     {
@@ -1022,7 +1342,7 @@ void SerializedObject::Reset(
         m_state->lastError = treeResult.error;
         return;
     }
-    auto references = std::make_shared<Engine::Serialize::SerializedReferenceTable>();
+    auto references = std::make_shared<Engine::SerializedReferenceTable>();
     for (const auto& target : m_state->targets.targets)
     {
         const auto streamResult = m_state->backend->SerializeTarget(target, treeResult.tree, *references);
@@ -1051,6 +1371,7 @@ void SerializedObject::Update()
         return;
     if (m_state->backend != nullptr)
     {
+        NLS_PROFILE_NAMED_SCOPE("SerializedObject::RefreshStreams");
         const auto previousSchemaHash = m_state->stagedStream != nullptr &&
                 m_state->stagedStream->GetSchema() != nullptr
             ? m_state->stagedStream->GetSchema()->GetSchemaHash()
@@ -1062,8 +1383,8 @@ void SerializedObject::Update()
             m_state->lastError = typeTree.error;
             return;
         }
-        auto references = std::make_shared<Engine::Serialize::SerializedReferenceTable>();
-        std::vector<std::shared_ptr<Engine::Serialize::SerializedByteStream>> streams;
+        auto references = std::make_shared<Engine::SerializedReferenceTable>();
+        std::vector<std::shared_ptr<Engine::SerializedByteStream>> streams;
         streams.reserve(m_state->targets.targets.size());
         for (const auto& target : m_state->targets.targets)
         {
@@ -1077,6 +1398,8 @@ void SerializedObject::Update()
         }
         if (previousSchemaHash != 0u && previousSchemaHash != typeTree.tree->GetSchemaHash())
             ++m_state->generation;
+        if (!std::equal(streams.begin(), streams.end(), m_state->targetStreams.begin(), m_state->targetStreams.end(), EquivalentStreams))
+            ++m_state->contentRevision;
         m_state->targetStreams = std::move(streams);
         m_state->stagedStream = m_state->targetStreams.empty() ? nullptr
             : CloneStream(m_state->targetStreams.front());
@@ -1090,13 +1413,13 @@ void SerializedObject::Update()
 
 bool SerializedObject::UpdateIfRequiredOrScript()
 {
-    if (!m_state || !m_state->valid || m_state->backend == nullptr)
+    if (!m_state || !m_state->valid || !m_state->backend || m_state->liveEdit || HasModifiedProperties())
         return false;
     const auto current = ComputeVersion(*m_state);
     if (current == m_state->version)
         return false;
     Update();
-    return true;
+    return m_state->valid && m_state->version.dataGeneration == current.dataGeneration;
 }
 
 bool SerializedObject::UpdateIfDirtyOrScript()
@@ -1124,7 +1447,11 @@ SerializedVersionStamp SerializedObject::GetVersion() const
     return m_state ? m_state->version : SerializedVersionStamp {};
 }
 
-const NLS::Engine::Serialize::SerializedByteStream* SerializedObject::GetPrimaryByteStream() const
+uint64_t SerializedObject::GetContentRevision() const
+{
+    return m_state && m_state->valid ? m_state->contentRevision : 0u;
+}
+const NLS::Engine::SerializedByteStream* SerializedObject::GetPrimaryByteStream() const
 {
     return m_state != nullptr && m_state->stagedStream != nullptr
         ? m_state->stagedStream.get()
@@ -1188,9 +1515,9 @@ std::optional<SerializedTargetHandle> SerializedObject::ResolveExposedReference(
     // serialized default. Do not retain the pointer beyond this call.
     if (auto* fallback = value.defaultValue.Get(); fallback != nullptr)
     {
-        return Inspector::InspectorTargetHandle::FromObject(
+        return InspectorTargetHandle::FromObject(
             *fallback,
-            Inspector::InspectorTargetKind::GameObject);
+            InspectorTargetKind::GameObject);
     }
     return std::nullopt;
 }
@@ -1215,17 +1542,17 @@ bool SerializedObject::SetResolvedExposedReference(
     }
 
     // Without a context table external editor writes the ExposedReference default. The
-    // native carrier is GameObject PPtr, so a non-null target must be resolvable
+    // native carrier is GameObject ObjectRef, so a non-null target must be resolvable
     // to the same kind before staging its stable instance identity.
     InstanceID instanceId = InstanceID_None;
     if (target.has_value())
     {
-        if (!target->IsValid() || target->kind != Inspector::InspectorTargetKind::GameObject)
+        if (!target->IsValid() || target->kind != InspectorTargetKind::GameObject)
             return false;
         instanceId = target->instanceId;
         if (instanceId == InstanceID_None && target->objectIdentifier.IsValid())
         {
-            (void)Engine::Serialize::PersistentManager::Instance().TryGetInstanceID(
+            (void)Engine::PersistentManager::Instance().TryGetInstanceID(
                 target->objectIdentifier,
                 instanceId);
         }
@@ -1252,8 +1579,8 @@ SerializedProperty SerializedObject::FindProperty(const std::string_view path) c
             if (!parent.has_value() || m_state->stagedStream->GetSchema() == nullptr)
                 return {};
             const auto* parentNode = m_state->stagedStream->GetSchema()->FindNode(parent->GetNodeId());
-            if (parentNode == nullptr || !Engine::Serialize::HasSerializedNodeFlag(
-                    parentNode->flags, Engine::Serialize::SerializedNodeFlags::Array))
+            if (parentNode == nullptr || !Engine::HasSerializedNodeFlag(
+                    parentNode->flags, Engine::SerializedNodeFlags::Array))
             {
                 return {};
             }
@@ -1340,8 +1667,8 @@ bool SerializedObject::PreviewModifiedProperties()
     auto changes = BuildStreamChangeSet(*m_state, true);
     if (changes.Empty())
         return false;
-    auto* undo = NLS::Core::ServiceLocator::Contains<Undo::EditorUndoService>()
-        ? &NLS::Core::ServiceLocator::Get<Undo::EditorUndoService>() : nullptr;
+    auto* undo = NLS::Core::ServiceLocator::Contains<EditorUndoService>()
+        ? &NLS::Core::ServiceLocator::Get<EditorUndoService>() : nullptr;
     if (!m_state->liveEdit)
     {
         auto edit = std::make_shared<SerializedLiveEditState>();
@@ -1376,15 +1703,15 @@ bool SerializedObject::PreviewModifiedProperties()
     else
     {
         SerializedStreamLiveEdit edit(m_state->liveEdit);
-        const Undo::UndoExecutionContext context {0u, Undo::UndoDirection::Redo, 0u, m_state->liveEdit->info.scopes};
+        const UndoExecutionContext context {0u, UndoDirection::Redo, 0u, m_state->liveEdit->info.scopes};
         const auto validation = edit.Validate(context);
-        if (validation.state != Undo::UndoValidationState::Ready)
+        if (validation.state != UndoValidationState::Ready)
         {
             m_state->lastError = validation.message;
             return false;
         }
         const auto result = edit.Preview(context, {});
-        success = result.state == Undo::UndoStartState::Completed;
+        success = result.state == UndoStartState::Completed;
         if (!success) m_state->lastError = result.message;
     }
     // Keep the original before streams and property handles throughout the
@@ -1393,16 +1720,16 @@ bool SerializedObject::PreviewModifiedProperties()
     return success;
 }
 
-bool SerializedObject::ApplyModifiedProperties()
+bool SerializedObject::ApplyModifiedProperties(const std::string_view undoStep)
 {
     if (!m_state || !m_state->valid || m_state->modifiedPaths.empty())
         return false;
     if (m_state->liveEdit)
     {
         if (!PreviewModifiedProperties()) return false;
-        if (m_state->liveSession && NLS::Core::ServiceLocator::Contains<Undo::EditorUndoService>())
+        if (m_state->liveSession && NLS::Core::ServiceLocator::Contains<EditorUndoService>())
         {
-            const auto result = NLS::Core::ServiceLocator::Get<Undo::EditorUndoService>()
+            const auto result = NLS::Core::ServiceLocator::Get<EditorUndoService>()
                 .CommitEditSession(*m_state->liveSession);
             if (!result.Succeeded())
             {
@@ -1430,14 +1757,19 @@ bool SerializedObject::ApplyModifiedProperties()
         return false;
     }
     auto info = BuildCommandInfo(*m_state, changes);
+    if (!undoStep.empty())
+    {
+        info.label = undoStep;
+        info.allowMerge = false;
+    }
     auto command = std::make_unique<SerializedStreamChangeCommand>(
         info,
         m_state->backend,
         changes);
 
     bool success = false;
-    auto* undo = NLS::Core::ServiceLocator::Contains<Undo::EditorUndoService>()
-        ? &NLS::Core::ServiceLocator::Get<Undo::EditorUndoService>()
+    auto* undo = NLS::Core::ServiceLocator::Contains<EditorUndoService>()
+        ? &NLS::Core::ServiceLocator::Get<EditorUndoService>()
         : nullptr;
     if (undo != nullptr)
     {
@@ -1449,9 +1781,15 @@ bool SerializedObject::ApplyModifiedProperties()
     else
     {
         std::string error;
-        success = ApplyDirect(m_state->backend, changes, false, error);
+        bool rollbackFailed = false;
+        success = ApplyDirect(m_state->backend, changes, false, error, rollbackFailed);
         if (!success)
             m_state->lastError = std::move(error);
+        // A rollback failure means the targets may be partially modified. Leave
+        // the staged state intact so the caller can inspect or retry instead of
+        // silently presenting the object as clean.
+        if (rollbackFailed)
+            return false;
     }
 
     if (!success)
@@ -1471,7 +1809,9 @@ bool SerializedObject::ApplyModifiedPropertiesWithoutUndo()
         const auto changes = BuildStreamChangeSet(*m_state, true);
         if (changes.Empty()) return false;
         DiscardModifiedProperties();
-        if (!ApplyDirect(m_state->backend, changes, true, m_state->lastError)) return false;
+        bool rollbackFailed = false;
+        if (!ApplyDirect(m_state->backend, changes, true, m_state->lastError, rollbackFailed))
+            return false;
         Update();
         return true;
     }
@@ -1487,7 +1827,8 @@ bool SerializedObject::ApplyModifiedPropertiesWithoutUndo()
         return false;
     }
     std::string error;
-    if (!ApplyDirect(m_state->backend, changes, true, error))
+    bool rollbackFailed = false;
+    if (!ApplyDirect(m_state->backend, changes, true, error, rollbackFailed))
     {
         m_state->lastError = std::move(error);
         return false;
@@ -1506,11 +1847,11 @@ void SerializedObject::DiscardModifiedProperties()
     {
         if (!m_state->liveEdit->finished)
         {
-            if (m_state->liveSession && NLS::Core::ServiceLocator::Contains<Undo::EditorUndoService>())
-                (void)NLS::Core::ServiceLocator::Get<Undo::EditorUndoService>().CancelEditSession(*m_state->liveSession);
+            if (m_state->liveSession && NLS::Core::ServiceLocator::Contains<EditorUndoService>())
+                (void)NLS::Core::ServiceLocator::Get<EditorUndoService>().CancelEditSession(*m_state->liveSession);
             else
             {
-                const Undo::UndoExecutionContext context {0u, Undo::UndoDirection::Undo, 0u, m_state->liveEdit->info.scopes};
+                const UndoExecutionContext context {0u, UndoDirection::Undo, 0u, m_state->liveEdit->info.scopes};
                 (void)SerializedStreamLiveEdit(m_state->liveEdit).Cancel(context, {});
             }
         }
@@ -1577,9 +1918,9 @@ std::string SerializedObject::GetLastError() const
 {
     return m_state ? m_state->lastError : std::string {};
 }
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 namespace
 {
@@ -1613,9 +1954,9 @@ bool VisitRuntimeTraversalNode(
     if (node == nullptr)
         return false;
 
-    const bool visible = !Engine::Serialize::HasSerializedNodeFlag(
+    const bool visible = !Engine::HasSerializedNodeFlag(
         node->flags,
-        Engine::Serialize::SerializedNodeFlags::HideInInspector);
+        Engine::SerializedNodeFlags::HideInInspector);
     auto dispatch = [&visitor, &stopped](RuntimeTraversalEntry entry)
     {
         switch (visitor(std::move(entry)))
@@ -1637,7 +1978,7 @@ bool VisitRuntimeTraversalNode(
             return true;
     }
 
-    if (Engine::Serialize::HasSerializedNodeFlag(node->flags, SerializedNodeFlags::Array))
+    if (Engine::HasSerializedNodeFlag(node->flags, SerializedNodeFlags::Array))
     {
         if (path.empty())
             return false;
@@ -1783,14 +2124,14 @@ std::optional<meta::Variant> DecodeStreamValue(
     if (node == nullptr)
         return std::nullopt;
 
-    if(node->kind==Engine::Serialize::SerializedNodeKind::Boolean)
+    if(node->kind==Engine::SerializedNodeKind::Boolean)
     {
         uint8_t value=0;
         return cursor->Read(&value,sizeof(value))?std::optional<meta::Variant>(meta::Variant(value!=0)):std::nullopt;
     }
-    if(node->kind==Engine::Serialize::SerializedNodeKind::Enum && node->typeId!=meta::InvalidTypeID)
+    if(node->kind==Engine::SerializedNodeKind::Enum && node->typeId!=meta::InvalidTypeID)
     {
-        const meta::Type type(node->typeId,Engine::Serialize::HasSerializedNodeFlag(node->flags,SerializedNodeFlags::Array));uint64_t bits=0;
+        const meta::Type type(node->typeId,Engine::HasSerializedNodeFlag(node->flags,SerializedNodeFlags::Array));uint64_t bits=0;
         if(type.IsEnum() && cursor->GetByteSize()<=sizeof(bits) && cursor->Read(&bits,cursor->GetByteSize()))
             return type.GetEnum().FromBits(bits);
     }
@@ -1809,20 +2150,20 @@ std::optional<meta::Variant> DecodeStreamValue(
     };
     switch (node->numericKind)
     {
-    case Engine::Serialize::SerializedNumericKind::Int8: return readScalar.operator()<int8_t>();
-    case Engine::Serialize::SerializedNumericKind::UInt8: return readScalar.operator()<uint8_t>();
-    case Engine::Serialize::SerializedNumericKind::Int16: return readScalar.operator()<int16_t>();
-    case Engine::Serialize::SerializedNumericKind::UInt16: return readScalar.operator()<uint16_t>();
-    case Engine::Serialize::SerializedNumericKind::Int32: return readScalar.operator()<int32_t>();
-    case Engine::Serialize::SerializedNumericKind::UInt32: return readScalar.operator()<uint32_t>();
-    case Engine::Serialize::SerializedNumericKind::Int64: return readScalar.operator()<int64_t>();
-    case Engine::Serialize::SerializedNumericKind::UInt64: return readScalar.operator()<uint64_t>();
-    case Engine::Serialize::SerializedNumericKind::Float32: return readScalar.operator()<float>();
-    case Engine::Serialize::SerializedNumericKind::Float64: return readScalar.operator()<double>();
-    case Engine::Serialize::SerializedNumericKind::Character: return readScalar.operator()<uint32_t>();
-    case Engine::Serialize::SerializedNumericKind::Unknown: break;
+    case Engine::SerializedNumericKind::Int8: return readScalar.operator()<int8_t>();
+    case Engine::SerializedNumericKind::UInt8: return readScalar.operator()<uint8_t>();
+    case Engine::SerializedNumericKind::Int16: return readScalar.operator()<int16_t>();
+    case Engine::SerializedNumericKind::UInt16: return readScalar.operator()<uint16_t>();
+    case Engine::SerializedNumericKind::Int32: return readScalar.operator()<int32_t>();
+    case Engine::SerializedNumericKind::UInt32: return readScalar.operator()<uint32_t>();
+    case Engine::SerializedNumericKind::Int64: return readScalar.operator()<int64_t>();
+    case Engine::SerializedNumericKind::UInt64: return readScalar.operator()<uint64_t>();
+    case Engine::SerializedNumericKind::Float32: return readScalar.operator()<float>();
+    case Engine::SerializedNumericKind::Float64: return readScalar.operator()<double>();
+    case Engine::SerializedNumericKind::Character: return readScalar.operator()<uint16_t>();
+    case Engine::SerializedNumericKind::Unknown: break;
     }
-    if (node->kind == Engine::Serialize::SerializedNodeKind::Boolean)
+    if (node->kind == Engine::SerializedNodeKind::Boolean)
     {
         uint8_t value = 0u;
         return cursor->Read(&value, sizeof(value))
@@ -1831,7 +2172,7 @@ std::optional<meta::Variant> DecodeStreamValue(
     }
     if (node->typeId == meta::InvalidTypeID)
         return std::nullopt;
-    const meta::Type type(node->typeId,Engine::Serialize::HasSerializedNodeFlag(node->flags,SerializedNodeFlags::Array));
+    const meta::Type type(node->typeId,Engine::HasSerializedNodeFlag(node->flags,SerializedNodeFlags::Array));
     const auto schema = NativeSerializedStreamCodec::BuildTypeTree(type, {"value", false});
     if (schema == nullptr)
         return std::nullopt;
@@ -1839,7 +2180,7 @@ std::optional<meta::Variant> DecodeStreamValue(
     if (!cursor->Read(bytes.data(), bytes.size()))
         return std::nullopt;
     const auto references = owner.stagedStream->GetReferences() != nullptr
-        ? *owner.stagedStream->GetReferences() : Engine::Serialize::SerializedReferenceTable {};
+        ? *owner.stagedStream->GetReferences() : Engine::SerializedReferenceTable {};
     std::string error;
     return NativeSerializedStreamCodec::DecodeVariant(
         bytes, *schema, type, references, &error, cursor->GetByteOffset());
@@ -1862,7 +2203,7 @@ bool ReplaceStreamValue(
         return false;
     }
 
-    if(node->kind == Engine::Serialize::SerializedNodeKind::Enum && value.GetType().IsEnum())
+    if(node->kind == Engine::SerializedNodeKind::Enum && value.GetType().IsEnum())
     {
         if(value.GetType() != meta::Type(node->typeId)) return false;
         const auto bits=value.GetType().GetEnum().GetBits(value);
@@ -1877,8 +2218,8 @@ bool ReplaceStreamValue(
     // hand-authored array elements). The typed setters already select the
     // declared scalar Variant, and the exact compatibility check below keeps
     // this boundary type-safe.
-    if (node->numericKind != Engine::Serialize::SerializedNumericKind::Unknown ||
-        node->kind == Engine::Serialize::SerializedNodeKind::Boolean)
+    if (node->numericKind != Engine::SerializedNumericKind::Unknown ||
+        node->kind == Engine::SerializedNodeKind::Boolean)
     {
         const auto writeScalar = [&]<typename TValue>()
         {
@@ -1889,38 +2230,38 @@ bool ReplaceStreamValue(
         };
         // Booleans use an UInt8 physical layout, but their public Variant type
         // is bool. Handle that semantic type before the raw numeric kind.
-        if (node->kind == Engine::Serialize::SerializedNodeKind::Boolean)
+        if (node->kind == Engine::SerializedNodeKind::Boolean)
             return writeScalar.operator()<bool>();
         switch (node->numericKind)
         {
-        case Engine::Serialize::SerializedNumericKind::Int8: return writeScalar.operator()<int8_t>();
-        case Engine::Serialize::SerializedNumericKind::UInt8: return writeScalar.operator()<uint8_t>();
-        case Engine::Serialize::SerializedNumericKind::Int16: return writeScalar.operator()<int16_t>();
-        case Engine::Serialize::SerializedNumericKind::UInt16: return writeScalar.operator()<uint16_t>();
-        case Engine::Serialize::SerializedNumericKind::Int32: return writeScalar.operator()<int32_t>();
-        case Engine::Serialize::SerializedNumericKind::UInt32: return writeScalar.operator()<uint32_t>();
-        case Engine::Serialize::SerializedNumericKind::Int64: return writeScalar.operator()<int64_t>();
-        case Engine::Serialize::SerializedNumericKind::UInt64: return writeScalar.operator()<uint64_t>();
-        case Engine::Serialize::SerializedNumericKind::Float32: return writeScalar.operator()<float>();
-        case Engine::Serialize::SerializedNumericKind::Float64: return writeScalar.operator()<double>();
-        case Engine::Serialize::SerializedNumericKind::Character: return writeScalar.operator()<uint32_t>();
-        case Engine::Serialize::SerializedNumericKind::Unknown: break;
+        case Engine::SerializedNumericKind::Int8: return writeScalar.operator()<int8_t>();
+        case Engine::SerializedNumericKind::UInt8: return writeScalar.operator()<uint8_t>();
+        case Engine::SerializedNumericKind::Int16: return writeScalar.operator()<int16_t>();
+        case Engine::SerializedNumericKind::UInt16: return writeScalar.operator()<uint16_t>();
+        case Engine::SerializedNumericKind::Int32: return writeScalar.operator()<int32_t>();
+        case Engine::SerializedNumericKind::UInt32: return writeScalar.operator()<uint32_t>();
+        case Engine::SerializedNumericKind::Int64: return writeScalar.operator()<int64_t>();
+        case Engine::SerializedNumericKind::UInt64: return writeScalar.operator()<uint64_t>();
+        case Engine::SerializedNumericKind::Float32: return writeScalar.operator()<float>();
+        case Engine::SerializedNumericKind::Float64: return writeScalar.operator()<double>();
+        case Engine::SerializedNumericKind::Character: return writeScalar.operator()<uint16_t>();
+        case Engine::SerializedNumericKind::Unknown: break;
         }
         return false;
     }
-    if (!IsCompatibleType(meta::Type(node->typeId,Engine::Serialize::HasSerializedNodeFlag(node->flags,SerializedNodeFlags::Array)), value.GetType()))
+    if (!IsCompatibleType(meta::Type(node->typeId,Engine::HasSerializedNodeFlag(node->flags,SerializedNodeFlags::Array)), value.GetType()))
         return false;
     const auto schema = NativeSerializedStreamCodec::BuildTypeTree(value.GetType(), {"value", false});
     if (schema == nullptr)
         return false;
-    Engine::Serialize::SerializedReferenceTable references;
+    Engine::SerializedReferenceTable references;
     std::vector<uint8_t> bytes;
     std::string error;
     if (!NativeSerializedStreamCodec::EncodeVariant(
             value, *schema, references, bytes, &error, cursor->GetByteOffset()))
         return false;
     if (owner.stagedStream->GetReferences() == nullptr)
-        owner.stagedStream->SetReferences(std::make_shared<Engine::Serialize::SerializedReferenceTable>());
+        owner.stagedStream->SetReferences(std::make_shared<Engine::SerializedReferenceTable>());
     if (!references.GetEntries().empty() && !NativeSerializedStreamCodec::RelocateReferenceSlots(
             bytes, *schema, references, *owner.stagedStream->GetReferences(), &error))
     {
@@ -1965,8 +2306,8 @@ bool SerializedProperty::SyncStreamCursor() const
         if (!cursor.has_value() || m_owner->stagedStream->GetSchema() == nullptr)
             return false;
         const auto* parent = m_owner->stagedStream->GetSchema()->FindNode(cursor->GetNodeId());
-        if (parent == nullptr || !Engine::Serialize::HasSerializedNodeFlag(
-                parent->flags, Engine::Serialize::SerializedNodeFlags::Array))
+        if (parent == nullptr || !Engine::HasSerializedNodeFlag(
+                parent->flags, Engine::SerializedNodeFlags::Array))
         {
             return false;
         }
@@ -1989,9 +2330,9 @@ bool SerializedProperty::SyncStreamCursor() const
 
 namespace
 {
-SerializedPropertyType ToSerializedPropertyType(const Engine::Serialize::SerializedTypeTreeNode& node)
+SerializedPropertyType ToSerializedPropertyType(const Engine::SerializedTypeTreeNode& node)
 {
-    using Kind = Engine::Serialize::SerializedNodeKind;
+    using Kind = Engine::SerializedNodeKind;
     switch (node.kind)
     {
     case Kind::Boolean: return SerializedPropertyType::Boolean;
@@ -2017,13 +2358,20 @@ SerializedPropertyType ToSerializedPropertyType(const Engine::Serialize::Seriali
     case Kind::Vector3Int: return SerializedPropertyType::Vector3Int;
     case Kind::RectInt: return SerializedPropertyType::RectInt;
     case Kind::BoundsInt: return SerializedPropertyType::BoundsInt;
+    case Kind::ManagedReference: return SerializedPropertyType::ManagedReference;
+    case Kind::Hash128: return SerializedPropertyType::Hash128;
+    case Kind::RenderingLayerMask: return SerializedPropertyType::RenderingLayerMask;
+    case Kind::EntityId: return SerializedPropertyType::EntityId;
+    case Kind::Guid: return SerializedPropertyType::GUID;
+    case Kind::LoadableObjectId: return SerializedPropertyType::LoadableObjectId;
+    case Kind::LoadableSceneId: return SerializedPropertyType::LoadableSceneId;
     default: return SerializedPropertyType::Generic;
     }
 }
 
-SerializedNumericType ToSerializedNumericType(const Engine::Serialize::SerializedNumericKind numeric)
+SerializedNumericType ToSerializedNumericType(const Engine::SerializedNumericKind numeric)
 {
-    using Source = Engine::Serialize::SerializedNumericKind;
+    using Source = Engine::SerializedNumericKind;
     switch (numeric)
     {
     case Source::Int8: return SerializedNumericType::Int8;
@@ -2091,11 +2439,25 @@ std::string_view SerializedProperty::GetDisplayName() const
         return "Element";
     if (PropertyPath(m_path).IsArraySize())
         return "Size";
+    if (m_owner != nullptr && SyncStreamCursor() &&
+        m_owner->stagedStream != nullptr && m_owner->stagedStream->GetSchema() != nullptr)
+    {
+        const auto* node = m_owner->stagedStream->GetSchema()->FindNode(m_streamNodeId);
+        if (node != nullptr && !node->displayName.empty())
+            return node->displayName;
+    }
     return GetName();
 }
 
 std::string_view SerializedProperty::GetTooltip() const
 {
+    if (m_owner != nullptr && SyncStreamCursor() &&
+        m_owner->stagedStream != nullptr && m_owner->stagedStream->GetSchema() != nullptr)
+    {
+        const auto* node = m_owner->stagedStream->GetSchema()->FindNode(m_streamNodeId);
+        if (node != nullptr && !node->tooltip.empty())
+            return node->tooltip;
+    }
     return {};
 }
 
@@ -2182,8 +2544,8 @@ bool SerializedProperty::IsEditable() const
         m_owner->stagedStream != nullptr && m_owner->stagedStream->GetSchema() != nullptr)
     {
         const auto* streamNode = m_owner->stagedStream->GetSchema()->FindNode(m_streamNodeId);
-        return streamNode != nullptr && !Engine::Serialize::HasSerializedNodeFlag(
-            streamNode->flags, Engine::Serialize::SerializedNodeFlags::ReadOnly);
+        return streamNode != nullptr && !Engine::HasSerializedNodeFlag(
+            streamNode->flags, Engine::SerializedNodeFlags::ReadOnly);
     }
     return false;
 }
@@ -2210,8 +2572,8 @@ bool SerializedProperty::HasVisibleChildren() const
         for (auto child = m_owner->stagedStream->GetSchema()->GetFirstChild(streamNode->id);
              child != nullptr; child = m_owner->stagedStream->GetSchema()->GetNextSibling(child->id))
         {
-            if (!Engine::Serialize::HasSerializedNodeFlag(
-                    child->flags, Engine::Serialize::SerializedNodeFlags::HideInInspector))
+            if (!Engine::HasSerializedNodeFlag(
+                    child->flags, Engine::SerializedNodeFlags::HideInInspector))
                 return true;
         }
         return false;
@@ -2227,8 +2589,8 @@ bool SerializedProperty::IsArray() const
         m_owner->stagedStream != nullptr && m_owner->stagedStream->GetSchema() != nullptr)
     {
         const auto* streamNode = m_owner->stagedStream->GetSchema()->FindNode(m_streamNodeId);
-        return streamNode != nullptr && Engine::Serialize::HasSerializedNodeFlag(
-            streamNode->flags, Engine::Serialize::SerializedNodeFlags::Array);
+        return streamNode != nullptr && Engine::HasSerializedNodeFlag(
+            streamNode->flags, Engine::SerializedNodeFlags::Array);
     }
     return false;
 }
@@ -2293,8 +2655,8 @@ bool SerializedProperty::IsFixedBuffer() const
         m_owner->stagedStream->GetSchema() == nullptr)
         return false;
     const auto* node = m_owner->stagedStream->GetSchema()->FindNode(m_streamNodeId);
-    return node != nullptr && Engine::Serialize::HasSerializedNodeFlag(
-        node->flags, Engine::Serialize::SerializedNodeFlags::FixedBuffer);
+    return node != nullptr && Engine::HasSerializedNodeFlag(
+        node->flags, Engine::SerializedNodeFlags::FixedBuffer);
 }
 
 SerializedProperty SerializedProperty::GetFixedBufferElementAtIndex(const size_t index) const
@@ -2365,7 +2727,7 @@ bool SerializedProperty::HasMultipleDifferentValues() const
     for (size_t index = 1u; index < m_owner->targetStreams.size(); ++index)
     {
         const auto cursor = NativeSerializedStreamCodec::ResolveCursor(m_owner->targetStreams[index], m_path);
-        const auto next = cursor.has_value() ? cursor->Capture(signature) : std::optional<Engine::Serialize::SerializedByteSlice> {};
+        const auto next = cursor.has_value() ? cursor->Capture(signature) : std::optional<Engine::SerializedByteSlice> {};
         if (!next.has_value() || !first->Equivalent(*next))
             return true;
     }
@@ -2378,9 +2740,9 @@ bool SerializedProperty::IsAnimated() const
         m_owner->stagedStream != nullptr && m_owner->stagedStream->GetSchema() != nullptr)
     {
         const auto* streamNode = m_owner->stagedStream->GetSchema()->FindNode(m_streamNodeId);
-        return streamNode != nullptr && Engine::Serialize::HasSerializedNodeFlag(
+        return streamNode != nullptr && Engine::HasSerializedNodeFlag(
             streamNode->flags,
-            Engine::Serialize::SerializedNodeFlags::Animated);
+            Engine::SerializedNodeFlags::Animated);
     }
     return false;
 }
@@ -2393,7 +2755,7 @@ bool SerializedProperty::IsPrefabOverride() const
         return false;
     }
     return m_owner->backend->QueryPrefabState(
-        m_owner->targets.targets.front(), PropertyPath(m_path)).state != Inspector::PrefabOverrideState::None;
+        m_owner->targets.targets.front(), PropertyPath(m_path)).state != PrefabOverrideState::None;
 }
 
 bool SerializedProperty::IsDefaultOverride() const
@@ -2451,6 +2813,35 @@ std::vector<meta::Variant> SerializedProperty::GetTargetValues() const
     return values;
 }
 
+bool SerializedProperty::SetIntBits(const int32_t mask, const bool enabled) const
+{
+    if (!IsValid() || !IsEditable() || !mask)
+        return false;
+    std::vector<std::shared_ptr<SerializedByteStream>> streams;
+    streams.reserve(m_owner->targetStreams.size());
+    bool changed = false;
+    for (size_t index = 0; index < m_owner->targetStreams.size(); ++index)
+    {
+        SerializedObject::State view;
+        view.stagedStream = BuildStagedTargetStream(*m_owner, index);
+        const auto value = DecodeStreamValue(view, m_path);
+        if (!value || value->GetType() != NLS_TYPEOF(int32_t))
+            return false;
+        const auto before = value->GetValue<int32_t>();
+        const auto after = enabled ? before | mask : before & ~mask;
+        if (before != after)
+        {
+            if (!ReplaceStreamValue(view, m_path, meta::Variant(after)))
+                return false;
+            changed = true;
+        }
+        streams.push_back(std::move(view.stagedStream));
+    }
+    if (changed)
+        StageTargetStreams(*m_owner, PropertyPath(m_path), std::move(streams));
+    return changed;
+}
+
 bool SerializedProperty::SetValueComponents(const meta::Variant& value,uint64_t components) const
 {
     if(!IsValid() || !IsEditable() || !value.IsValid() || !components) return false;
@@ -2462,7 +2853,102 @@ bool SerializedProperty::SetValueComponents(const meta::Variant& value,uint64_t 
         auto before=DecodeStreamValue(view,m_path);
         if(!before || before->GetType()!=value.GetType()) return false;
         auto candidate=*before;
-        if(value.GetType()==NLS_TYPEOF(Maths::Quaternion))
+        if (value.GetType().IsEnum())
+        {
+            const auto enumeration = value.GetType().GetEnum();
+            const auto bits = (enumeration.GetBits(*before) & ~components) | (enumeration.GetBits(value) & components);
+            candidate = enumeration.FromBits(bits);
+        }
+        else if (value.GetType() == NLS_TYPEOF(Maths::Rect))
+        {
+            auto destination=candidate.GetValue<Maths::Rect>();
+            const auto source=value.GetValue<Maths::Rect>();
+            if(components&1ull) destination.x=source.x;
+            if(components&2ull) destination.y=source.y;
+            if(components&4ull) destination.width=source.width;
+            if(components&8ull) destination.height=source.height;
+            candidate=meta::Variant(destination);
+        }
+        else if(value.GetType()==NLS_TYPEOF(Maths::RectInt))
+        {
+            auto destination=candidate.GetValue<Maths::RectInt>();
+            const auto source=value.GetValue<Maths::RectInt>();
+            if(components&1ull) destination.x=source.x;
+            if(components&2ull) destination.y=source.y;
+            if(components&4ull) destination.width=source.width;
+            if(components&8ull) destination.height=source.height;
+            candidate=meta::Variant(destination);
+        }
+        else if(value.GetType()==NLS_TYPEOF(Maths::Bounds))
+        {
+            auto destination=candidate.GetValue<Maths::Bounds>();
+            const auto source=value.GetValue<Maths::Bounds>();
+            if(components&1ull) destination.center.x=source.center.x;
+            if(components&2ull) destination.center.y=source.center.y;
+            if(components&4ull) destination.center.z=source.center.z;
+            if(components&8ull) destination.size.x=source.size.x;
+            if(components&16ull) destination.size.y=source.size.y;
+            if(components&32ull) destination.size.z=source.size.z;
+            candidate=meta::Variant(destination);
+        }
+        else if(value.GetType()==NLS_TYPEOF(Maths::BoundsInt))
+        {
+            auto destination=candidate.GetValue<Maths::BoundsInt>();
+            const auto source=value.GetValue<Maths::BoundsInt>();
+            if(components&1ull) destination.position.x=source.position.x;
+            if(components&2ull) destination.position.y=source.position.y;
+            if(components&4ull) destination.position.z=source.position.z;
+            if(components&8ull) destination.size.x=source.size.x;
+            if(components&16ull) destination.size.y=source.size.y;
+            if(components&32ull) destination.size.z=source.size.z;
+            candidate=meta::Variant(destination);
+        }
+        else if(value.GetType()==NLS_TYPEOF(Render::BoundingSphere))
+        {
+            auto destination=candidate.GetValue<Render::BoundingSphere>();
+            const auto source=value.GetValue<Render::BoundingSphere>();
+            if(components&1ull) destination.position.x=source.position.x;
+            if(components&2ull) destination.position.y=source.position.y;
+            if(components&4ull) destination.position.z=source.position.z;
+            if(components&8ull) destination.radius=source.radius;
+            candidate=meta::Variant(destination);
+        }
+        else if(value.GetType()==NLS_TYPEOF(Maths::Matrix4))
+        {
+            auto destination=candidate.GetValue<Maths::Matrix4>();
+            const auto source=value.GetValue<Maths::Matrix4>();
+            for(size_t index=0;index<16u;++index)
+                if(components&(1ull<<index)) destination.data[index]=source.data[index];
+            candidate=meta::Variant(destination);
+        }
+        else if(value.GetType()==NLS_TYPEOF(Engine::LayerMask))
+        {
+            auto destination=candidate.GetValue<Engine::LayerMask>();
+            const auto source=value.GetValue<Engine::LayerMask>();
+            uint32_t bits=destination.GetMask();
+            const auto sourceBits=source.GetMask();
+            for(uint32_t index=0u;index<32u;++index)
+                if(components&(1ull<<index))
+                {
+                    const auto bit=uint32_t{1u}<<index;
+                    bits=(sourceBits&bit)!=0u ? bits|bit : bits&~bit;
+                }
+            destination.SetMask(bits);
+            candidate=meta::Variant(destination);
+        }
+        else if(value.GetType()==NLS_TYPEOF(Engine::RenderingLayerMask))
+        {
+            auto destination=candidate.GetValue<Engine::RenderingLayerMask>();
+            const auto source=value.GetValue<Engine::RenderingLayerMask>();
+            for(uint32_t index=0u;index<32u;++index)
+            {
+                const auto bit=uint32_t{1u}<<index;
+                if(components&(1ull<<index))
+                    destination.value=(source.value&bit)!=0u ? destination.value|bit : destination.value&~bit;
+            }
+            candidate=meta::Variant(destination);
+        }
+        else if(value.GetType()==NLS_TYPEOF(Maths::Quaternion))
         {
             auto euler=Maths::Quaternion::EulerAngles(candidate.GetValue<Maths::Quaternion>());
             const auto updated=Maths::Quaternion::EulerAngles(value.GetValue<Maths::Quaternion>());
@@ -2588,6 +3074,8 @@ uint64_t SerializedProperty::GetUnsignedLongValue() const
     const auto value = GetValue();
     if (!value.IsValid())
         return 0u;
+    if (GetPropertyType() == SerializedPropertyType::RenderingLayerMask)
+        return value.GetValue<Engine::RenderingLayerMask>().value;
     switch (GetNumericType())
     {
     case SerializedNumericType::UInt8: return value.GetValue<uint8_t>();
@@ -2612,7 +3100,17 @@ float SerializedProperty::GetFloatValue() const
 std::string SerializedProperty::GetStringValue() const
 {
     const auto value = GetValue();
-    return value.IsValid() ? value.ToString() : std::string {};
+    if (!value.IsValid())
+        return {};
+    switch (GetPropertyType())
+    {
+    case SerializedPropertyType::Hash128: return value.GetValue<NLS::Hash128>().ToString();
+    case SerializedPropertyType::GUID: return value.GetValue<NLS::Guid>().ToString();
+    case SerializedPropertyType::EntityId: return value.GetValue<Engine::EntityId>().ToString();
+    case SerializedPropertyType::LoadableObjectId: return value.GetValue<Engine::LoadableObjectId>().ToString();
+    case SerializedPropertyType::LoadableSceneId: return value.GetValue<Engine::LoadableSceneId>().ToString();
+    default: return value.ToString();
+    }
 }
 
 Maths::Vector2 SerializedProperty::GetVector2Value() const
@@ -2681,28 +3179,28 @@ Maths::BoundsInt SerializedProperty::GetBoundsIntValue() const
     return value.IsValid() ? value.GetValue<Maths::BoundsInt>() : Maths::BoundsInt {};
 }
 
-Engine::Serialize::AnimationCurve SerializedProperty::GetAnimationCurveValue() const
+Engine::AnimationCurve SerializedProperty::GetAnimationCurveValue() const
 {
     const auto value = GetValue();
-    return value.IsValid() && value.GetType() == NLS_TYPEOF(Engine::Serialize::AnimationCurve)
-        ? value.GetValue<Engine::Serialize::AnimationCurve>()
-        : Engine::Serialize::AnimationCurve {};
+    return value.IsValid() && value.GetType() == NLS_TYPEOF(Engine::AnimationCurve)
+        ? value.GetValue<Engine::AnimationCurve>()
+        : Engine::AnimationCurve {};
 }
 
-Engine::Serialize::Gradient SerializedProperty::GetGradientValue() const
+Engine::Gradient SerializedProperty::GetGradientValue() const
 {
     const auto value = GetValue();
-    return value.IsValid() && value.GetType() == NLS_TYPEOF(Engine::Serialize::Gradient)
-        ? value.GetValue<Engine::Serialize::Gradient>()
-        : Engine::Serialize::Gradient {};
+    return value.IsValid() && value.GetType() == NLS_TYPEOF(Engine::Gradient)
+        ? value.GetValue<Engine::Gradient>()
+        : Engine::Gradient {};
 }
 
-Engine::Serialize::ExposedReference SerializedProperty::GetExposedReferenceValue() const
+Engine::ExposedReference SerializedProperty::GetExposedReferenceValue() const
 {
     const auto value = GetValue();
-    return value.IsValid() && value.GetType() == NLS_TYPEOF(Engine::Serialize::ExposedReference)
-        ? value.GetValue<Engine::Serialize::ExposedReference>()
-        : Engine::Serialize::ExposedReference {};
+    return value.IsValid() && value.GetType() == NLS_TYPEOF(Engine::ExposedReference)
+        ? value.GetValue<Engine::ExposedReference>()
+        : Engine::ExposedReference {};
 }
 
 int SerializedProperty::GetEnumValueIndex() const
@@ -2751,6 +3249,8 @@ bool SerializedProperty::SetLongValue(const int64_t value) const
 
 bool SerializedProperty::SetUnsignedLongValue(const uint64_t value) const
 {
+    if (GetPropertyType() == SerializedPropertyType::RenderingLayerMask)
+        return SetValue(meta::Variant(Engine::RenderingLayerMask(static_cast<uint32_t>(value))));
     switch (GetNumericType())
     {
     case SerializedNumericType::UInt8: return SetValue(meta::Variant(static_cast<uint8_t>(value)));
@@ -2775,7 +3275,26 @@ bool SerializedProperty::SetFloatValue(const float value) const
 
 bool SerializedProperty::SetStringValue(const std::string_view value) const
 {
-    return SetValue(meta::Variant(std::string(value)));
+    switch (GetPropertyType())
+    {
+    case SerializedPropertyType::Hash128:
+        if (const auto parsed = NLS::Hash128::TryParse(value)) return SetValue(meta::Variant(*parsed));
+        return false;
+    case SerializedPropertyType::GUID:
+        if (const auto parsed = NLS::Guid::TryParse(value)) return SetValue(meta::Variant(*parsed));
+        return false;
+    case SerializedPropertyType::EntityId:
+        if (const auto parsed = Engine::EntityId::TryParse(value)) return SetValue(meta::Variant(*parsed));
+        return false;
+    case SerializedPropertyType::LoadableObjectId:
+        if (const auto parsed = Engine::LoadableObjectId::TryParse(value)) return SetValue(meta::Variant(*parsed));
+        return false;
+    case SerializedPropertyType::LoadableSceneId:
+        if (const auto parsed = Engine::LoadableSceneId::TryParse(value)) return SetValue(meta::Variant(*parsed));
+        return false;
+    default:
+        return SetValue(meta::Variant(std::string(value)));
+    }
 }
 
 bool SerializedProperty::SetVector2Value(const Maths::Vector2& value) const
@@ -2833,17 +3352,17 @@ bool SerializedProperty::SetBoundsIntValue(const Maths::BoundsInt& value) const
     return SetValue(meta::Variant(value));
 }
 
-bool SerializedProperty::SetAnimationCurveValue(const Engine::Serialize::AnimationCurve& value) const
+bool SerializedProperty::SetAnimationCurveValue(const Engine::AnimationCurve& value) const
 {
     return SetValue(meta::Variant(value));
 }
 
-bool SerializedProperty::SetGradientValue(const Engine::Serialize::Gradient& value) const
+bool SerializedProperty::SetGradientValue(const Engine::Gradient& value) const
 {
     return SetValue(meta::Variant(value));
 }
 
-bool SerializedProperty::SetExposedReferenceValue(const Engine::Serialize::ExposedReference& value) const
+bool SerializedProperty::SetExposedReferenceValue(const Engine::ExposedReference& value) const
 {
     return SetValue(meta::Variant(value));
 }
@@ -2880,8 +3399,8 @@ SerializedProperty SerializedProperty::FindPropertyRelative(const std::string_vi
             if (!parent.has_value() || m_owner->stagedStream->GetSchema() == nullptr)
                 return {};
             const auto* parentNode = m_owner->stagedStream->GetSchema()->FindNode(parent->GetNodeId());
-            if (parentNode == nullptr || !Engine::Serialize::HasSerializedNodeFlag(
-                    parentNode->flags, Engine::Serialize::SerializedNodeFlags::Array))
+            if (parentNode == nullptr || !Engine::HasSerializedNodeFlag(
+                    parentNode->flags, Engine::SerializedNodeFlags::Array))
             {
                 return {};
             }
@@ -3288,7 +3807,7 @@ bool SerializedProperty::EqualContents(
         left.m_path == right.m_path && left.m_iteratorIndex == right.m_iteratorIndex;
 }
 
-const Inspector::EditorPropertyMetadata& SerializedProperty::GetMetadata() const
+const EditorPropertyMetadata& SerializedProperty::GetMetadata() const
 {
     // Draw metadata is a projection-side concern. The canonical TypeTree only
     // carries serialization semantics, so a SerializedProperty never reaches
@@ -3296,7 +3815,7 @@ const Inspector::EditorPropertyMetadata& SerializedProperty::GetMetadata() const
     return EmptyMetadata();
 }
 
-Inspector::PropertyValueState SerializedProperty::GetValueState() const
+PropertyValueState SerializedProperty::GetValueState() const
 {
     if (!IsValid() || m_owner == nullptr || m_owner->targetStreams.empty())
         return PropertyValueState::Invalid;
@@ -3381,4 +3900,4 @@ bool SerializedEditSession::Cancel()
     m_active = false;
     return hadChanges;
 }
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

@@ -10,9 +10,9 @@
 #include "GameObject.h"
 #include "Math/Vector4.h"
 #include "Rendering/Resources/Mesh.h"
-#include "ImGui/imgui.h"
+#include <UI/Controls/Shape.h>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 namespace
 {
@@ -155,8 +155,8 @@ Maths::Quaternion AxisAngle(const Maths::Vector3& axis, const float angle)
 void AccumulateBounds(const Engine::GameObject& object, const Maths::Matrix4& inverseRoot,
     Maths::Vector3& min, Maths::Vector3& max, bool& found)
 {
-    if (object.GetTransform() && object.GetComponent<Engine::Components::MeshRenderer>())
-        if (auto* filter = object.GetComponent<Engine::Components::MeshFilter>())
+    if (object.GetTransform() && object.GetComponent<Engine::MeshRenderer>())
+        if (auto* filter = object.GetComponent<Engine::MeshFilter>())
             if (auto* mesh = filter->ResolveMesh())
             {
                 const auto& bounds = mesh->GetBounds();
@@ -367,13 +367,15 @@ std::optional<RectToolTransform> UpdateRectToolDrag(RectToolDrag& drag, const Ma
     if (operation == EGizmoOperation::TRANSLATE)
     {
         auto delta = *point - drag.startPoint;
-        if (snap.enabled)
+        if (snap.enabled || snap.grid)
         {
             const auto u = frame.view.is2D ? Maths::Vector3::Right : Maths::Vector3::Normalize(frame.basisU);
             const auto v = frame.view.is2D ? Maths::Vector3::Up : Maths::Vector3::Normalize(frame.basisV);
             const auto coordinates = Coordinates(delta, u, v);
             if (!coordinates) return std::nullopt;
-            delta = u * Snap(coordinates->x, snap.translation) + v * Snap(coordinates->y, snap.translation);
+            const auto grid = snap.grid.value_or(SceneGrid{});
+            const auto steps = snap.move.value_or(Maths::Vector3{snap.translation, snap.translation, snap.translation});
+            delta = u * grid.SnapMotion(frame.pivotWorld, u, coordinates->x, steps[frame.axisU], snap.grid.has_value()) + v * grid.SnapMotion(frame.pivotWorld, v, coordinates->y, steps[frame.axisV], snap.grid.has_value());
         }
         if (frame.view.is2D) delta.z = 0.0f;
         result.localPosition += Direction(frame.inverseParent, delta);
@@ -434,54 +436,35 @@ std::optional<RectToolTransform> UpdateRectToolDrag(RectToolDrag& drag, const Ma
     return result;
 }
 
-void DrawRectToolOverlay(ImDrawList& drawList, const RectToolFrame& frame, const RectToolHandle hovered,
-    const RectToolHandle active, const float uiScale)
+void AppendRectToolOverlay(UI::Shape& shape, const RectToolFrame& frame, RectToolHandle hovered,
+    RectToolHandle active, Maths::Vector2 mouse, float uiScale)
 {
-    const ImU32 normal = IM_COL32(90, 175, 255, 255), hot = IM_COL32(255, 205, 80, 255);
-    const auto position = [](const Maths::Vector2& p) { return ImVec2(p.x, p.y); };
-    drawList.PushClipRect(position(frame.view.min), position(frame.view.max), true);
-    for (int i = 0; i < 4; ++i)
+    const Maths::Color normal{0.35f, 0.69f, 1.0f, 1.0f};
+    const Maths::Color hot{1.0f, 0.80f, 0.31f, 1.0f};
+    const auto origin = frame.view.min;
+    for (size_t i = 0; i < frame.corners.size(); ++i)
     {
-        const auto a = frame.corners[i], b = frame.corners[(i + 1) % 4];
-        drawList.AddLine(position(a), position(b), hovered == kEdges[i] || active == kEdges[i] ? hot : normal, 1.5f * uiScale);
-        for (int type = 0; type < 2; ++type)
+        const auto a = frame.corners[i] - origin;
+        const auto b = frame.corners[(i + 1) % frame.corners.size()] - origin;
+        shape.AddShapeLine(a, b, 1.5f * uiScale, hovered == kEdges[i] || active == kEdges[i] ? hot : normal);
+        for (bool corner : {true, false})
         {
-            const auto p = type == 0 ? a : (a + b) * 0.5f;
-            const auto handle = type == 0 ? kCorners[i] : kEdges[i];
+            const auto position = corner ? a : (a + b) * 0.5f;
+            const auto handle = corner ? kCorners[i] : kEdges[i];
             const float radius = 3.0f * uiScale;
-            drawList.AddRectFilled(ImVec2(p.x - radius, p.y - radius), ImVec2(p.x + radius, p.y + radius),
-                handle == hovered || handle == active ? hot : normal);
+            shape.AddShapePolygon({
+                {position.x - radius, position.y - radius}, {position.x + radius, position.y - radius},
+                {position.x + radius, position.y + radius}, {position.x - radius, position.y + radius},
+            }, handle == hovered || handle == active ? hot : normal);
         }
     }
-    drawList.PopClipRect();
     const auto handle = active != RectToolHandle::None ? active : hovered;
-    if (handle == RectToolHandle::None) return;
     if (GetRectToolHandleOperation(handle) == EGizmoOperation::ROTATE)
     {
-        ImGui::SetMouseCursor(ImGuiMouseCursor_None);
-        auto* foreground = ImGui::GetForegroundDrawList();
-        const auto mouse = ImGui::GetIO().MousePos;
-        const ImVec2 center(mouse.x + 10.0f * uiScale, mouse.y + 10.0f * uiScale);
-        foreground->PathArcTo(center, 7.0f * uiScale, -0.5f * kPi, kPi, 20);
-        foreground->PathStroke(hot, 0, 2.0f * uiScale);
-        foreground->AddTriangleFilled(ImVec2(center.x - 11 * uiScale, center.y - 2 * uiScale),
-            ImVec2(center.x - 3 * uiScale, center.y - 2 * uiScale), ImVec2(center.x - 7 * uiScale, center.y + 5 * uiScale), hot);
-    }
-    else if (handle == RectToolHandle::Move) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
-    else
-    {
-        Maths::Vector2 center {}, handlePosition {};
-        for (const auto& corner : frame.corners) center += corner * 0.25f;
-        for (int i = 0; i < 4; ++i)
-        {
-            if (handle == kCorners[i]) handlePosition = frame.corners[i];
-            if (handle == kEdges[i]) handlePosition = (frame.corners[i] + frame.corners[(i + 1) % 4]) * 0.5f;
-        }
-        const auto direction = handlePosition - center;
-        const int sector = static_cast<int>(std::round(std::atan2(direction.y, direction.x) / (kPi * 0.25f)) + 8) % 4;
-        constexpr std::array cursors {ImGuiMouseCursor_ResizeEW, ImGuiMouseCursor_ResizeNWSE,
-            ImGuiMouseCursor_ResizeNS, ImGuiMouseCursor_ResizeNESW};
-        ImGui::SetMouseCursor(cursors[sector]);
+        const auto center = mouse - origin + Maths::Vector2{10.0f * uiScale, 10.0f * uiScale};
+        shape.AddShapeRing(center, 5.0f * uiScale, 7.0f * uiScale, -0.5f * kPi, 1.5f * kPi, hot, 20);
+        shape.AddShapeTriangle(center + Maths::Vector2{-11 * uiScale, -2 * uiScale},
+            center + Maths::Vector2{-3 * uiScale, -2 * uiScale}, center + Maths::Vector2{-7 * uiScale, 5 * uiScale}, hot);
     }
 }
 }

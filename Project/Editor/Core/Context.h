@@ -3,10 +3,15 @@
 #include <Windowing/Context/Device.h>
 #include <Windowing/Inputs/InputManager.h>
 #include <Windowing/Window.h>
-#include "UI/UIManager.h"
+#include "UI/Text/UIClipboard.h"
+#include "UI/Text/UIImeBridge.h"
+#include "Windowing/Inputs/Text/ImeCandidateWindow.h"
 #include "Context/Driver.h"
 #include <memory>
+#include <atomic>
+#include <chrono>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -33,17 +38,18 @@
 #include "Assets/ResidentPrefabPreviewRegistry.h"
 #include "Assets/AssetThumbnailFeatureConfig.h"
 #include "Engine/Assets/RuntimeAssetDatabase.h"
+#include "Engine/Assets/AssetLoadService.h"
 #include <filesystem>
 #include <Eventing/Event.h>
 #include <Scripting/ScriptRuntime.h>
 #include <Engine/Audio/AudioDevice.h>
 #include <Scripting/ScriptDebug.h>
 
-namespace NLS::Editor::Scripting { class ManagedScriptDebugSession; }
-namespace NLS::Editor::Debugging { class EditorDebugEndpoint; }
+namespace NLS::Editor { class ManagedScriptDebugSession; }
+namespace NLS::Editor { class EditorDebugEndpoint; }
 namespace NLS
 {
-namespace Editor::Core
+namespace Editor
 {
 class NativeProgressDialog;
 
@@ -51,6 +57,12 @@ struct EditorRuntimeAssetDatabaseLoadStats
 {
     size_t sourceManifestBuildCount = 0u;
     size_t runtimeDependencyBuildCount = 0u;
+};
+
+struct EditorRuntimeManifestSnapshot
+{
+    NLS::Engine::RuntimeAssetManifest manifest;
+    std::vector<NLS::Core::ArtifactManifest> distanceFieldManifests;
 };
 
 enum class StartupResourcePrewarmMode
@@ -61,7 +73,7 @@ enum class StartupResourcePrewarmMode
 };
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
-std::optional<NLS::Engine::Assets::RuntimeAssetDatabase> LoadEditorRuntimeAssetDatabaseForTesting(
+std::optional<NLS::Engine::RuntimeAssetDatabase> LoadEditorRuntimeAssetDatabaseForTesting(
     const std::filesystem::path& projectRoot,
     bool cacheRuntimeDependencies,
     EditorRuntimeAssetDatabaseLoadStats* stats = nullptr);
@@ -92,9 +104,9 @@ class Context
      * @param p_renderDocOverride optional one-shot RenderDoc override from command line
      */
     Context(const std::string& p_projectPath, const std::string& p_projectName,
-            std::optional<Render::Settings::EGraphicsBackend> p_backendOverride = std::nullopt,
-            std::optional<Render::Settings::RenderDocSettings> p_renderDocOverride = std::nullopt,
-            std::optional<Render::Settings::EngineDiagnosticsSettings> p_diagnosticsOverride = std::nullopt,
+            std::optional<Render::EGraphicsBackend> p_backendOverride = std::nullopt,
+            std::optional<Render::RenderDocSettings> p_renderDocOverride = std::nullopt,
+            std::optional<Render::EngineDiagnosticsSettings> p_diagnosticsOverride = std::nullopt,
             bool p_dx12DebugLayer = false);
 
     /**
@@ -121,10 +133,28 @@ class Context
      */
     void ApplyProjectSettings();
     bool RefreshRuntimeAssetDatabaseFromArtifactDB();
-    Assets::StartupAssetPreimportCacheAnalysisTask& GetStartupAssetPreimportCacheAnalysisTask();
+    // Called on the editor thread; actual database reads run in the background.
+    void RequestRuntimeAssetDatabaseRefresh();
+    void PumpRuntimeAssetDatabaseRefresh();
+    StartupAssetPreimportCacheAnalysisTask& GetStartupAssetPreimportCacheAnalysisTask();
     std::pair<AssetFileWatcher, AssetFileWatcher> TakeStartupAssetWatchers();
-    void PresentStartupProgressFrame(const std::string& label, float normalizedProgress);
+    void PresentStartupProgressFrame(
+        const std::string& label,
+        float normalizedProgress,
+        const std::string& detail = {});
+    void SetWaitForStartupAssets(std::function<void()> waiter);
+    void WaitForStartupAssets();
     void CompleteStartupProgress();
+    /// @brief Returns whether the editor shell is already visible.
+    [[nodiscard]] bool IsStartupShellReady() const { return m_startupShellReady; }
+    /// @brief Defers startup prefab renderer resources to the startup frame pump.
+    /// @param p_value True while a progressive startup restore runs.
+    void SetStartupProgressivePrefabResources(bool p_value) { m_startupProgressivePrefabResources = p_value; }
+    /// @brief Returns whether startup prefab renderer resources resolve progressively.
+    [[nodiscard]] bool IsStartupProgressivePrefabResources() const
+    {
+        return m_startupProgressivePrefabResources;
+    }
     bool IsNativeStartupProgressAvailable() const;
     void PresentTaskProgress(
         uint64_t taskKey,
@@ -138,25 +168,25 @@ class Context
     void ClearSceneResidentPrefabPreviewLeases();
     void ApplyEditorSettings()
     {
-        m_diagnosticsSettings = Settings::EditorSettings::BuildDiagnosticsSettings();
+        m_diagnosticsSettings = EditorSettings::BuildDiagnosticsSettings();
         ApplyDiagnosticsOverride(m_diagnosticsSettings);
-        Render::Settings::SetThreadDiagnosticsSettings(m_diagnosticsSettings);
+        Render::SetThreadDiagnosticsSettings(m_diagnosticsSettings);
 
         if (driver != nullptr)
         {
-            Render::Context::DriverRendererAccess::SetDiagnosticsSettings(*driver, m_diagnosticsSettings);
+            Render::DriverRendererAccess::SetDiagnosticsSettings(*driver, m_diagnosticsSettings);
 
-            const auto renderDocSettings = Settings::EditorSettings::BuildRenderDocSettings();
-            Render::Context::DriverUIAccess::SetRenderDocEnabled(*driver, renderDocSettings.enabled);
-            Render::Context::DriverUIAccess::SetRenderDocAutoOpenEnabled(*driver, renderDocSettings.autoOpenReplayUI);
+            const auto renderDocSettings = EditorSettings::BuildRenderDocSettings();
+            Render::DriverUIAccess::SetRenderDocEnabled(*driver, renderDocSettings.enabled);
+            Render::DriverUIAccess::SetRenderDocAutoOpenEnabled(*driver, renderDocSettings.autoOpenReplayUI);
         }
     }
 
-    const Render::Settings::EngineDiagnosticsSettings& GetDiagnosticsSettings() const;
+    const Render::EngineDiagnosticsSettings& GetDiagnosticsSettings() const;
     bool IsSceneRenderingAvailable() const { return m_sceneRenderingAvailable; }
     void SetStartupResourcePrewarmMode(const StartupResourcePrewarmMode mode) { m_startupResourcePrewarmMode = mode; }
     [[nodiscard]] StartupResourcePrewarmMode GetStartupResourcePrewarmMode() const { return m_startupResourcePrewarmMode; }
-    [[nodiscard]] NLS::Editor::Assets::AssetThumbnailFeatureConfig GetAssetThumbnailFeatureConfig() const;
+    [[nodiscard]] NLS::Editor::AssetThumbnailFeatureConfig GetAssetThumbnailFeatureConfig() const;
     void MarkEditorWindowShown() { m_editorWindowShown = true; }
     [[nodiscard]] bool IsEditorWindowShown() const { return m_editorWindowShown; }
 
@@ -182,24 +212,26 @@ class Context
     // Resource handles retain a raw pointer to this registry. Keep it ahead of
     // every Context-owned handle/manager so reverse member destruction leaves
     // the registry alive until all consumers have released their leases.
-    NLS::Core::ResourceManagement::ResourceLifetimeRegistry resourceLifetimeRegistry;
+    NLS::Core::ResourceLifetimeRegistry resourceLifetimeRegistry;
     // Declared before producers so progress state outlives their shutdown.
     EditorTaskProgressService taskProgress;
 
     std::unique_ptr<NLS::Context::Device> device;
     std::unique_ptr<NLS::Windowing::Window> window;
-    std::unique_ptr<NLS::Windowing::Inputs::InputManager> inputManager;
-    std::unique_ptr<NLS::Render::Context::Driver> driver;
-    std::unique_ptr<NLS::UI::UIManager> uiManager;
-    std::unique_ptr<Editor::Core::EditorResources> editorResources;
+    std::unique_ptr<NLS::UI::UIClipboard> uiClipboard;
+    std::unique_ptr<NLS::Platform::ImeCandidateWindow> imeCandidateWindow;
+    std::unique_ptr<NLS::UI::UIImeBridge> uiImeBridge;
+    std::unique_ptr<NLS::Windowing::InputManager> inputManager;
+    std::unique_ptr<NLS::Render::Driver> driver;
+    std::unique_ptr<EditorResources> editorResources;
     // Keep the Context runtime alive until after Scene destroys its script
     // components; the member is declared before sceneManager for that order.
     NLS::Scripting::ScriptRuntime scriptRuntime;
-    std::shared_ptr<NLS::Engine::Audio::AudioDevice> audioDevice = NLS::Engine::Audio::AudioDevice::AcquireHost();
+    std::shared_ptr<NLS::Engine::AudioDevice> audioDevice = NLS::Engine::AudioDevice::AcquireHost();
     // The build/ALC coordinator is main-thread polled and owns no process-wide
     // debugger state.  Keep it ahead of the runtime's dependent UI services.
-    std::unique_ptr<NLS::Editor::Scripting::ManagedScriptDebugSession> managedScriptDebugSession;
-    std::unique_ptr<NLS::Editor::Debugging::EditorDebugEndpoint> editorDebugEndpoint;
+    std::unique_ptr<NLS::Editor::ManagedScriptDebugSession> managedScriptDebugSession;
+    std::unique_ptr<NLS::Editor::EditorDebugEndpoint> editorDebugEndpoint;
     // The debugger bridge is context-owned and is destroyed before the
     // runtime so its error sink is detached while the runtime is still valid.
     std::unique_ptr<NLS::Scripting::ScriptDebugService> scriptDebugService;
@@ -216,27 +248,30 @@ class Context
     std::string debugLastManagedMessage;
     std::string debugLastPlayState;
     size_t debugLastDiagnosticCount = 0u;
-    NLS::Engine::SceneSystem::SceneManager sceneManager;
-    NLS::Editor::Assets::PrefabInstanceRegistry prefabInstanceRegistry;
-    std::shared_ptr<NLS::Editor::Assets::ResidentPrefabPreviewRegistry> residentPrefabPreviewRegistry;
-    std::vector<NLS::Editor::Assets::ResidentPrefabPreviewRegistry::Lease>
+    NLS::Engine::SceneManager sceneManager;
+    NLS::Editor::PrefabInstanceRegistry prefabInstanceRegistry;
+    std::shared_ptr<NLS::Editor::ResidentPrefabPreviewRegistry> residentPrefabPreviewRegistry;
+    std::vector<NLS::Editor::ResidentPrefabPreviewRegistry::Lease>
         sceneResidentPrefabPreviewLeases;
-    NLS::Editor::Assets::ImportProgressTracker importProgressTracker;
+    NLS::Editor::ImportProgressTracker importProgressTracker;
     std::unique_ptr<EditorImportTaskProgress> importTaskProgress;
-    std::optional<NLS::Editor::Assets::PrefabStageState> activePrefabStage;
+    std::optional<NLS::Editor::PrefabStageState> activePrefabStage;
 
-    NLS::Core::ResourceManagement::MeshManager meshManager;
-    NLS::Core::ResourceManagement::TextureManager textureManager;
-    NLS::Core::ResourceManagement::ShaderManager shaderManager;
-    NLS::Core::ResourceManagement::MaterialManager materialManager;
-    std::optional<NLS::Engine::Assets::RuntimeAssetDatabase> runtimeAssetDatabase;
+    NLS::Core::MeshManager meshManager;
+    NLS::Core::TextureManager textureManager;
+    NLS::Core::ShaderManager shaderManager;
+    NLS::Core::MaterialManager materialManager;
+    std::shared_ptr<NLS::Engine::RuntimeAssetDatabase> runtimeAssetDatabase;
+    std::shared_ptr<NLS::Engine::AssetLoadService> assetLoadService;
 
-    NLS::Windowing::Settings::WindowSettings windowSettings;
+    NLS::Windowing::WindowSettings windowSettings;
 
     NLS::Filesystem::IniFile projectSettings;
 
 private:
-    void ApplyDiagnosticsOverride(Render::Settings::EngineDiagnosticsSettings& settings) const
+    void PublishRuntimeAssetDatabase(NLS::Engine::RuntimeAssetDatabase database);
+    void AdoptPendingRuntimeAssetDatabase();
+    void ApplyDiagnosticsOverride(Render::EngineDiagnosticsSettings& settings) const
     {
         if (!m_diagnosticsOverride.has_value())
             return;
@@ -247,10 +282,12 @@ private:
             settings.editorValidationFocusView = m_diagnosticsOverride->editorValidationFocusView;
         if (!m_diagnosticsOverride->editorValidationExclusiveView.empty())
             settings.editorValidationExclusiveView = m_diagnosticsOverride->editorValidationExclusiveView;
-        if (m_diagnosticsOverride->editorValidationOpenFrameInfo)
-            settings.editorValidationOpenFrameInfo = true;
         if (m_diagnosticsOverride->editorValidationOpenProfiler)
             settings.editorValidationOpenProfiler = true;
+        if (m_diagnosticsOverride->editorValidationOpenECSBaking)
+            settings.editorValidationOpenECSBaking = true;
+        if (m_diagnosticsOverride->editorValidationOpenIconBrowser)
+            settings.editorValidationOpenIconBrowser = true;
         if (m_diagnosticsOverride->editorValidationTimelineTraceFrames != 0u)
             settings.editorValidationTimelineTraceFrames = m_diagnosticsOverride->editorValidationTimelineTraceFrames;
         if (m_diagnosticsOverride->editorValidationDisableHZBOcclusion)
@@ -259,8 +296,14 @@ private:
             settings.editorValidationOcclusionStackCount = m_diagnosticsOverride->editorValidationOcclusionStackCount;
         if (!m_diagnosticsOverride->editorValidationSelectGameObject.empty())
             settings.editorValidationSelectGameObject = m_diagnosticsOverride->editorValidationSelectGameObject;
+        if (m_diagnosticsOverride->editorValidationGizmoDragReplay)
+            settings.editorValidationGizmoDragReplay = true;
+        if (!m_diagnosticsOverride->editorValidationSelectAsset.empty())
+            settings.editorValidationSelectAsset = m_diagnosticsOverride->editorValidationSelectAsset;
         if (m_diagnosticsOverride->editorValidationCameraForwardFrames != 0u)
             settings.editorValidationCameraForwardFrames = m_diagnosticsOverride->editorValidationCameraForwardFrames;
+        if (m_diagnosticsOverride->editorValidationCameraOscillate)
+            settings.editorValidationCameraOscillate = true;
         if (!m_diagnosticsOverride->editorCameraPerformanceOutput.empty())
         {
             settings.editorCameraPerformanceOutput = m_diagnosticsOverride->editorCameraPerformanceOutput;
@@ -274,6 +317,8 @@ private:
             settings.editorValidationAssetBrowserFolder = m_diagnosticsOverride->editorValidationAssetBrowserFolder;
         if (!m_diagnosticsOverride->editorValidationSceneReadbackOutput.empty())
             settings.editorValidationSceneReadbackOutput = m_diagnosticsOverride->editorValidationSceneReadbackOutput;
+        if (!m_diagnosticsOverride->editorValidationScreenshotOutput.empty())
+            settings.editorValidationScreenshotOutput = m_diagnosticsOverride->editorValidationScreenshotOutput;
         if (!m_diagnosticsOverride->editorValidationSceneReadbackSummary.empty())
             settings.editorValidationSceneReadbackSummary = m_diagnosticsOverride->editorValidationSceneReadbackSummary;
         if (!m_diagnosticsOverride->editorValidationPrefabDragProxySummaryOutput.empty())
@@ -296,12 +341,23 @@ private:
             settings.editorLogSceneCameraInput = true;
     }
 
-    std::optional<Render::Settings::EGraphicsBackend> m_backendOverride;
-    std::optional<Render::Settings::RenderDocSettings> m_renderDocOverride;
-    std::optional<Render::Settings::EngineDiagnosticsSettings> m_diagnosticsOverride;
-    Render::Settings::EngineDiagnosticsSettings m_diagnosticsSettings;
+    std::optional<Render::EGraphicsBackend> m_backendOverride;
+    std::shared_ptr<const std::atomic<uint64_t>> m_artifactCommitRevision;
+    std::future<std::optional<EditorRuntimeManifestSnapshot>> m_runtimeAssetRefreshTask;
+    std::shared_ptr<NLS::Engine::RuntimeAssetDatabase> m_pendingRuntimeAssetDatabase;
+    uint64_t m_manualRuntimeAssetRefreshRevision = 0u;
+    std::pair<uint64_t, uint64_t> m_seenRuntimeAssetRevision {};
+    std::pair<uint64_t, uint64_t> m_appliedRuntimeAssetRevision {};
+    std::pair<uint64_t, uint64_t> m_inFlightRuntimeAssetRevision {};
+    std::chrono::steady_clock::time_point m_runtimeAssetRefreshDue {};
+    std::optional<Render::RenderDocSettings> m_renderDocOverride;
+    std::optional<Render::EngineDiagnosticsSettings> m_diagnosticsOverride;
+    Render::EngineDiagnosticsSettings m_diagnosticsSettings;
     std::unique_ptr<NativeProgressDialog> m_nativeProgressDialog;
-    Assets::StartupAssetPreimportCacheAnalysisTask m_startupAssetPreimportCacheAnalysisTask;
+    // Set while a background startup asset import is running; Play paths
+    // invoke it to block until imported assets are ready.
+    std::function<void()> waitForStartupAssets;
+    StartupAssetPreimportCacheAnalysisTask m_startupAssetPreimportCacheAnalysisTask;
     AssetFileWatcher m_startupEngineAssetsWatcher;
     AssetFileWatcher m_startupProjectAssetsWatcher;
     mutable std::mutex m_progressDialogMutex;
@@ -313,9 +369,13 @@ private:
     std::unordered_map<uint64_t, EditorTaskHandle> m_taskProgressByKey;
     bool m_sceneRenderingAvailable = false;
     bool m_editorWindowShown = false;
+    bool m_startupShellReady = false;
+    bool m_startupProgressivePrefabResources = false;
     StartupResourcePrewarmMode m_startupResourcePrewarmMode = StartupResourcePrewarmMode::Async;
     NLS::ListenerID m_sceneLoadListener = NLS::InvalidListenerID;
-    NLS::ListenerID m_sceneComponentAddedListener = NLS::InvalidListenerID;
+    NLS::ListenerID m_sceneAddedListener = NLS::InvalidListenerID;
+    NLS::ListenerID m_sceneRemovingListener = NLS::InvalidListenerID;
+    std::unordered_map<NLS::Engine::Scene*, NLS::ListenerID> m_sceneComponentAddedListeners;
 };
-} // namespace Editor::Core
+} // namespace Editor
 } // namespace NLS

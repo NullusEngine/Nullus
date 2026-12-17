@@ -5,20 +5,17 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace NLS::Base::Jobs
+namespace NLS::Base
 {
     inline constexpr uint32_t kAutoJobWorkerCount = 0xffffffffu;
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
-    namespace Internal
-    {
         struct DispatchReuseStats
         {
             size_t allocations = 0u;
             size_t reuses = 0u;
             size_t cached = 0u;
         };
-    }
 #endif
 
     struct NLS_BASE_API JobHandle

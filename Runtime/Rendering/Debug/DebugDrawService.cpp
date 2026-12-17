@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <utility>
 
-namespace NLS::Render::Debug
+namespace NLS::Render
 {
 DebugDrawService::DebugDrawService(const size_t maxVisiblePrimitives)
     : m_maxVisiblePrimitives(maxVisiblePrimitives)
@@ -84,7 +84,7 @@ bool DebugDrawService::SubmitTriangle(
 }
 
 bool DebugDrawService::SubmitLine(
-    const Data::PipelineState&,
+    const PipelineState&,
     const Maths::Vector3& start,
     const Maths::Vector3& end,
     const Maths::Vector3& color,
@@ -95,7 +95,7 @@ bool DebugDrawService::SubmitLine(
 }
 
 bool DebugDrawService::SubmitBox(
-    const Data::PipelineState&,
+    const PipelineState&,
     const Maths::Vector3& position,
     const Maths::Quaternion& rotation,
     const Maths::Vector3& size,
@@ -103,11 +103,11 @@ bool DebugDrawService::SubmitBox(
     const float lineWidth,
     const DebugDrawSubmitOptions& options)
 {
-    return NLS::Render::Debug::SubmitBox(*this, position, rotation, size, WithColorAndLineWidth(options, color, lineWidth));
+    return NLS::Render::SubmitBox(*this, position, rotation, size, WithColorAndLineWidth(options, color, lineWidth));
 }
 
 bool DebugDrawService::SubmitSphere(
-    const Data::PipelineState&,
+    const PipelineState&,
     const Maths::Vector3& position,
     const Maths::Quaternion& rotation,
     const float radius,
@@ -115,11 +115,11 @@ bool DebugDrawService::SubmitSphere(
     const float lineWidth,
     const DebugDrawSubmitOptions& options)
 {
-    return NLS::Render::Debug::SubmitSphere(*this, position, rotation, radius, WithColorAndLineWidth(options, color, lineWidth));
+    return NLS::Render::SubmitSphere(*this, position, rotation, radius, WithColorAndLineWidth(options, color, lineWidth));
 }
 
 bool DebugDrawService::SubmitCapsule(
-    const Data::PipelineState&,
+    const PipelineState&,
     const Maths::Vector3& position,
     const Maths::Quaternion& rotation,
     const float radius,
@@ -128,7 +128,7 @@ bool DebugDrawService::SubmitCapsule(
     const float lineWidth,
     const DebugDrawSubmitOptions& options)
 {
-    return NLS::Render::Debug::SubmitCapsule(*this, position, rotation, radius, height, WithColorAndLineWidth(options, color, lineWidth));
+    return NLS::Render::SubmitCapsule(*this, position, rotation, radius, height, WithColorAndLineWidth(options, color, lineWidth));
 }
 
 void DebugDrawService::SetCategoryEnabled(const DebugDrawCategory category, const bool enabled)

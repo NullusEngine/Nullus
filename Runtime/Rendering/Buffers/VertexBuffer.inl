@@ -7,34 +7,34 @@
 
 namespace
 {
-	std::shared_ptr<NLS::Render::RHI::RHIDevice> GetExplicitDevice()
+	std::shared_ptr<NLS::Render::RHIDevice> GetExplicitDevice()
 	{
-		auto& driver = NLS::Render::Context::RequireLocatedDriver("VertexBuffer");
-		return NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(driver);
+		auto& driver = NLS::Render::RequireLocatedDriver("VertexBuffer");
+		return NLS::Render::DriverRendererAccess::GetExplicitDevice(driver);
 	}
 }
 
-namespace NLS::Render::Buffers
+namespace NLS::Render
 {
 	template <class T>
 	inline VertexBuffer<T>::VertexBuffer(
 		const T* p_data,
 		size_t p_elements,
-		const NLS::Render::RHI::MemoryUsage memoryUsage)
+		const NLS::Render::MemoryUsage memoryUsage)
 	{
 		if (p_data == nullptr || p_elements == 0u)
 			return;
 
-		NLS::Render::RHI::RHIBufferDesc desc;
+		NLS::Render::RHIBufferDesc desc;
 		desc.size = p_elements * sizeof(T);
-		desc.usage = NLS::Render::RHI::BufferUsageFlags::Vertex;
+		desc.usage = NLS::Render::BufferUsageFlags::Vertex;
 		desc.memoryUsage = memoryUsage;
 		desc.debugName = "VertexBuffer";
 
 		auto device = GetExplicitDevice();
 		if (device != nullptr)
 		{
-			NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+			NLS::Render::RHIBufferUploadDesc uploadDesc;
 			uploadDesc.data = p_data;
 			uploadDesc.dataSize = desc.size;
 			uploadDesc.debugName = "VertexBufferInitialUpload";
@@ -45,7 +45,7 @@ namespace NLS::Render::Buffers
 	template<class T>
 	inline VertexBuffer<T>::VertexBuffer(
 		const std::vector<T>& p_data,
-		const NLS::Render::RHI::MemoryUsage memoryUsage) : VertexBuffer(p_data.data(), p_data.size(), memoryUsage)
+		const NLS::Render::MemoryUsage memoryUsage) : VertexBuffer(p_data.data(), p_data.size(), memoryUsage)
 	{
 	}
 
@@ -58,7 +58,7 @@ namespace NLS::Render::Buffers
 		if (m_explicitBuffer == nullptr || p_data == nullptr || p_elements == 0u)
 			return false;
 
-		NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+		NLS::Render::RHIBufferUploadDesc uploadDesc;
 		uploadDesc.data = p_data;
 		uploadDesc.dataSize = p_elements * sizeof(T);
 		uploadDesc.destinationOffset = p_destinationElementOffset * sizeof(T);

@@ -37,7 +37,7 @@ class NLS_VFX_API GpuEmitter final
 {
 public:
     ~GpuEmitter();
-    bool Initialize(std::shared_ptr<Render::RHI::RHIDevice> device, const EmitterAsset& asset,
+    bool Initialize(std::shared_ptr<Render::RHIDevice> device, const EmitterAsset& asset,
         const EmitterPrograms& programs, const GpuEmitterShaders& shaders, std::string& error,std::span<const ParameterDefinition> parameters = {},
         const std::shared_ptr<GpuEventBuffer>& events = {});
     // GPU event receivers. The source index addresses the shared event buffer
@@ -55,9 +55,9 @@ public:
     };
     void SetEventReceivers(std::span<const EventReceiver> receivers) { m_eventReceivers.assign(receivers.begin(),receivers.end()); }
     [[nodiscard]] std::shared_ptr<const GpuFramePacket> RecordFrame(
-        Render::RHI::RHICommandBuffer& commands, uint64_t frameId, double deltaTime, std::string& error);
+        Render::RHICommandBuffer& commands, uint64_t frameId, double deltaTime, std::string& error);
     [[nodiscard]] std::shared_ptr<const GpuFramePacket> RecordSteps(
-        Render::RHI::RHICommandBuffer& commands,uint64_t frameId,std::span<const double> steps,std::string& error,
+        Render::RHICommandBuffer& commands,uint64_t frameId,std::span<const double> steps,std::string& error,
         const std::shared_ptr<const GpuFramePacket>& previous = {},bool finalize = true);
     // A recording failure requires discarding the whole command list. Never submit partial frames.
     // Commit only when the entire command list has been accepted for ordered execution.
@@ -91,8 +91,8 @@ private:
     GpuDataSet m_data;
     EmissionScheduler m_emission;
     EmitterScript m_emitterScript;
-    std::shared_ptr<Render::RHI::RHIComputePipeline> m_beginSpawn, m_spawn, m_update, m_advanceSpawn, m_compact, m_finish, m_reset;
-    std::shared_ptr<Render::RHI::RHIComputePipeline> m_resetEvents, m_receiveEvents;
+    std::shared_ptr<Render::RHIComputePipeline> m_beginSpawn, m_spawn, m_update, m_advanceSpawn, m_compact, m_finish, m_reset;
+    std::shared_ptr<Render::RHIComputePipeline> m_resetEvents, m_receiveEvents;
     std::shared_ptr<ParticleBoundsCalculator> m_bounds;
     Parameters m_spawnParameters, m_updateParameters;
     struct Stage
@@ -100,7 +100,7 @@ private:
         bool enabled = true;
         uint32_t iterations = 1;
         Parameters parameters;
-        std::shared_ptr<Render::RHI::RHIComputePipeline> pipeline;
+        std::shared_ptr<Render::RHIComputePipeline> pipeline;
         SimulationStageBindings bindings;
     };
     std::vector<Stage> m_stages;

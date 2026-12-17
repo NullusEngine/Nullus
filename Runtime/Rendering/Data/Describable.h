@@ -2,11 +2,14 @@
 
 #include <typeindex>
 #include <any>
+#include <optional>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 
 #include "Rendering/Buffers/Framebuffer.h"
 #include "Rendering/Entities/Camera.h"
-namespace NLS::Render::Data
+namespace NLS::Render
 {
 /**
  * An object that can be described using additional data structures (descriptors)
@@ -15,8 +18,8 @@ class Describable
 {
 public:
     /**
-     * Add a descriptor
-     * @param p_args (Parameter pack forwared to the extension constructor)
+     * @brief Associates a value with its descriptor type.
+     * @param p_descriptor Value to store. Each type can be added once.
      */
     template<typename T>
     void AddDescriptor(T&& p_descriptor);
@@ -28,9 +31,9 @@ public:
     void RemoveDescriptor();
 
     /**
-     * Remove all associated descriptors
+     * @brief Removes every descriptor from the object.
      */
-    void ClearDescriptors();
+    NLS_RENDER_API void ClearDescriptors();
 
     /**
      * Return true if the a descriptor matching the given type has been found
@@ -68,8 +71,10 @@ public:
     T* TryGetDescriptor();
 
 private:
-    std::unordered_map<std::type_index, std::any> m_descriptors;
+    // Most drawables have only an object descriptor. Additional types need stable references across insertions.
+    std::any m_primary;
+    std::optional<std::unordered_map<std::type_index, std::any>> m_additional;
 };
-} // namespace NLS::Render::Data
+} // namespace NLS::Render
 
 #include "Rendering/Data/Describable.inl"

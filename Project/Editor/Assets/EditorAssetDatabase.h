@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Assets/AssetDatabaseFacade.h"
+#include "Assets/AssetDatabase.h"
 #include "Assets/AssetId.h"
 #include "Assets/ImportProgressTracker.h"
 #include "Core/AssetFileWatcher.h"
@@ -13,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 enum class GeneratedPrefabEditPolicy
 {
@@ -23,7 +23,7 @@ enum class GeneratedPrefabEditPolicy
 
 struct GeneratedPrefabState
 {
-    NLS::Core::Assets::AssetId sourceAssetId;
+    NLS::Core::AssetId sourceAssetId;
     std::string subAssetKey;
     GeneratedPrefabEditPolicy editPolicy = GeneratedPrefabEditPolicy::ReadOnlyGenerated;
     bool generatedReadOnly = true;
@@ -52,7 +52,7 @@ struct EditorMaterialViewportBinding
 {
     std::string rendererDebugName;
     uint32_t slotIndex = 0u;
-    NLS::Engine::Assets::RuntimeAssetRef reference;
+    NLS::Engine::RuntimeAssetRef reference;
     std::string artifactPath;
     bool resolved = false;
 };
@@ -77,7 +77,7 @@ struct PrefabCommandSurfaceRequest
 {
     PrefabCommandSurface surface = PrefabCommandSurface::AssetBrowser;
     PrefabCommandSubject subject = PrefabCommandSubject::None;
-    NLS::Core::Assets::AssetId prefabAssetId;
+    NLS::Core::AssetId prefabAssetId;
     std::string prefabSubAssetKey;
     bool assetExists = false;
     bool generatedReadOnly = false;
@@ -108,32 +108,61 @@ struct AssetDragDropCommandSurfaceRequest
     bool generatedReadOnly = false;
 };
 
-class EditorAssetDatabase
+namespace AssetDatabase
 {
-public:
-    void RegisterGeneratedPrefab(GeneratedPrefabState state);
-    const GeneratedPrefabState* FindGeneratedPrefabState(
-        NLS::Core::Assets::AssetId sourceAssetId,
-        const std::string& subAssetKey) const;
-    std::vector<EditorAssetCommandDescriptor> GetGeneratedPrefabCommands(
-        NLS::Core::Assets::AssetId sourceAssetId,
-        const std::string& subAssetKey) const;
-    std::vector<EditorAssetCommandDescriptor> GetPrefabCommandSurface(
-        const PrefabCommandSurfaceRequest& request) const;
-    std::vector<EditorAssetCommandDescriptor> GetAssetDragDropCommandSurface(
-        const AssetDragDropCommandSurfaceRequest& request) const;
-    std::vector<EditorAssetCommandDescriptor> GetImportProgressCommandSurface(
-        const ImportBatchProgress& progress) const;
-    EditorImportProgressStatus GetImportProgressStatus(
-        const std::optional<ImportProgressEvent>& activeEvent) const;
-    std::vector<EditorMaterialViewportBinding> GetMaterialPreviewBindings(
-        const NLS::Engine::Assets::PrefabArtifact& prefab,
-        const NLS::Engine::Assets::RuntimeAssetDatabase& runtimeAssets) const;
-    size_t GetGeneratedPrefabStateCount() const;
+/// @brief Updates one generated prefab's edit policy for a set of mounts.
+/// @param roots Project mounts owning the generated prefab.
+/// @param state Generated source identity and policy.
+void RegisterGeneratedPrefab(std::span<const EditorAssetRoot> roots, GeneratedPrefabState state);
 
-private:
-    std::vector<GeneratedPrefabState> m_generatedPrefabs;
-};
+/// @brief Finds a generated prefab in the requested project.
+/// @param roots Owning mounts.
+/// @param sourceAssetId Source asset identity.
+/// @param subAssetKey Generated prefab key.
+/// @return A copy of the policy if registered.
+std::optional<GeneratedPrefabState> FindGeneratedPrefabState(
+    std::span<const EditorAssetRoot> roots, NLS::Core::AssetId sourceAssetId, const std::string& subAssetKey);
+
+/// @brief Gets available actions on a generated prefab.
+/// @param roots Owning mounts.
+/// @param sourceAssetId Source asset identity.
+/// @param subAssetKey Generated prefab key.
+/// @return Enabled and disabled commands for this prefab.
+std::vector<EditorAssetCommandDescriptor> GetGeneratedPrefabCommands(
+    std::span<const EditorAssetRoot> roots, NLS::Core::AssetId sourceAssetId, const std::string& subAssetKey);
+
+/// @brief Lists authoring operations for the current selection.
+/// @param request Prefab selection and editing context.
+/// @return Prefab actions with their enabled states.
+std::vector<EditorAssetCommandDescriptor> GetPrefabCommandSurface(const PrefabCommandSurfaceRequest& request);
+
+/// @brief Resolves the commands available for a drop.
+/// @param request Drag source and destination capabilities.
+/// @return Applicable drop commands.
+std::vector<EditorAssetCommandDescriptor> GetAssetDragDropCommandSurface(const AssetDragDropCommandSurfaceRequest& request);
+
+/// @brief Resolves import status commands.
+/// @param progress Batch counters and active job.
+/// @return Commands for the current import status.
+std::vector<EditorAssetCommandDescriptor> GetImportProgressCommandSurface(const ImportBatchProgress& progress);
+
+/// @brief Formats visible progress for a running import.
+/// @param activeEvent Active job, if any.
+/// @return Status bar presentation.
+EditorImportProgressStatus GetImportProgressStatus(const std::optional<ImportProgressEvent>& activeEvent);
+
+/// @brief Resolves material slots for the editor viewport.
+/// @param prefab Prefab being previewed.
+/// @param runtimeAssets Published runtime assets.
+/// @return Renderer slots and their resolved artifacts.
+std::vector<EditorMaterialViewportBinding> GetMaterialPreviewBindings(
+    const NLS::Engine::PrefabArtifact& prefab, const NLS::Engine::RuntimeAssetDatabase& runtimeAssets);
+
+/// @brief Counts registered generated prefabs for one project.
+/// @param roots Owning mounts.
+/// @return Unique source and sub-asset pairs.
+size_t GetGeneratedPrefabStateCount(std::span<const EditorAssetRoot> roots);
+} // namespace AssetDatabase
 
 enum class AssetRefreshReason
 {
@@ -152,7 +181,7 @@ class AssetRefreshScheduler
 {
 public:
     void RequestRefresh(std::filesystem::path path, AssetRefreshReason reason);
-    void PollWatcher(NLS::Editor::Core::AssetFileWatcher& watcher, const std::filesystem::path& root);
+    void PollWatcher(NLS::Editor::AssetFileWatcher& watcher, const std::filesystem::path& root);
     bool HasPendingRefresh() const;
     std::vector<AssetRefreshRequest> ConsumeRefreshRequests();
 
@@ -198,20 +227,20 @@ struct AssetPreimportRequest
 class AssetPreimportScheduler
 {
 public:
-    AssetPreimportPlan BuildPlan(AssetDatabaseFacade& database) const;
-    AssetPreimportPlan BuildPlan(AssetDatabaseFacade& database, AssetPreimportReason reason) const;
-    AssetPreimportPlan BuildPlan(AssetDatabaseFacade& database, const AssetPreimportRequest& request) const;
-    bool Run(AssetDatabaseFacade& database, ImportProgressTracker& progressTracker);
+    AssetPreimportPlan BuildPlan(std::span<const NLS::Editor::EditorAssetRoot> databaseRoots) const;
+    AssetPreimportPlan BuildPlan(std::span<const NLS::Editor::EditorAssetRoot> databaseRoots, AssetPreimportReason reason) const;
+    AssetPreimportPlan BuildPlan(std::span<const NLS::Editor::EditorAssetRoot> databaseRoots, const AssetPreimportRequest& request) const;
+    bool Run(std::span<const NLS::Editor::EditorAssetRoot> databaseRoots, ImportProgressTracker& progressTracker);
     bool Run(
-        AssetDatabaseFacade& database,
+        std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
         ImportProgressTracker& progressTracker,
         AssetPreimportReason reason);
     bool Run(
-        AssetDatabaseFacade& database,
+        std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
         ImportProgressTracker& progressTracker,
         const AssetPreimportRequest& request);
     bool RunAlreadyPlanned(
-        AssetDatabaseFacade& database,
+        std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
         ImportProgressTracker& progressTracker,
         const AssetPreimportRequest& request,
         const AssetPreimportPlan& plan);

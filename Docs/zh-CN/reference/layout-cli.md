@@ -114,7 +114,6 @@ Editor [options] [project_path]
 | --- | --- |
 | `--editor-validation-focus-view <scene\|game>` | 启动校验时聚焦某个视图 |
 | `--editor-validation-exclusive-view <scene\|game>` | 启动校验时关闭另一个视图 |
-| `--editor-validation-open-frame-info` | 打开 Frame Info |
 | `--editor-validation-open-profiler` | 打开 Profiler |
 | `--editor-validation-trace-frames <N>` | 导出 N 帧的 TimelineProfiler 追踪 |
 | `--editor-validation-select-gameobject <name>` | 选中指定 GameObject |
@@ -170,7 +169,7 @@ Editor.exe --backend dx12 --editor-dx12-debug-layer MyProject.nullus
 | 变量 | 作用 |
 | --- | --- |
 | `NLS_BUILD_JOBS` | 覆盖构建并行度 |
-| `NLS_MSVC_MP_JOBS` | 限制目标内 MSVC `/MP` 进程数 |
+| `NLS_FORCE_CMAKE_CONFIGURE` | 设置为 `1` 可在构建前强制重新配置 |
 | `NLS_BUILD_TARGETS` | 只构建指定目标 |
 | `NLS_CMAKE_OPTIONS` | 传入额外 CMake 配置参数 |
 | `NLS_RENDERDOC_ENABLE` / `NLS_RENDERDOC_CAPTURE` / `NLS_RENDERDOC_CAPTURE_AFTER_FRAMES` | RenderDoc 启动抓取 |

@@ -4,11 +4,11 @@
 #include <queue>
 #include <set>
 
-namespace NLS::Cook::Detail
+namespace NLS::Cook
 {
 bool OrderECSInputs(std::vector<std::filesystem::path>& paths, CookSummary& summary, const CookOptions& options)
 {
-    using namespace Core::Assets;
+    using namespace Core;
     struct Input { std::filesystem::path path; std::string guid; std::vector<std::string> resources; };
     std::vector<Input> inputs;
     std::vector<std::filesystem::path> other;

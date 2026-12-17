@@ -28,6 +28,12 @@ Maths::Transform::Transform(Vector3 p_localPosition, Quaternion p_localRotation,
 
 Maths::Transform::~Transform()
 {
+    // Unhook from the parent first. Its notifier holds a callback bound to this
+    // object, and a chain destroyed from the leaf up otherwise leaves that
+    // callback in place, so the next parent destroyed would call it after free.
+    if (m_parent != nullptr)
+        m_parent->Notifier.RemoveNotificationHandler(m_notificationHandlerID);
+
     Notifier.NotifyChildren(TransformNotifier::ENotification::TRANSFORM_DESTROYED);
 }
 
@@ -36,7 +42,10 @@ void Maths::Transform::NotificationHandler(TransformNotifier::ENotification p_no
     switch (p_notification)
     {
         case TransformNotifier::ENotification::TRANSFORM_CHANGED:
-            UpdateWorldMatrix();
+            // The parent moved. Flag the subtree instead of recomputing it now:
+            // a drag that touches an ancestor would otherwise pay one full matrix
+            // walk per frame, and a read flushes only the path it needs.
+            MarkWorldStaleAndPropagate();
             break;
 
         case TransformNotifier::ENotification::TRANSFORM_DESTROYED:
@@ -86,7 +95,8 @@ void Maths::Transform::GenerateMatricesLocal(Vector3 p_position, Quaternion p_ro
     m_localRotation = p_rotation;
     m_localScale = p_scale;
 
-    UpdateWorldMatrix();
+    // Local changed: this transform and everything under it is stale until read.
+    MarkWorldStaleAndPropagate();
 }
 
 void Maths::Transform::GenerateMatricesWorld(Vector3 p_position, Quaternion p_rotation, Vector3 p_scale)
@@ -96,19 +106,46 @@ void Maths::Transform::GenerateMatricesWorld(Vector3 p_position, Quaternion p_ro
     m_worldRotation = p_rotation;
     m_worldScale = p_scale;
 
+    // The world matrix was set directly, so it is current; the local matrix and
+    // the children have to follow.
+    m_worldStale = false;
     UpdateLocalMatrix();
 }
 
 void Maths::Transform::UpdateWorldMatrix()
 {
-    m_worldMatrix = HasParent() ? m_parent->m_worldMatrix * m_localMatrix : m_localMatrix;
+    // Reading the parent first flushes any stale ancestor, so the chain is
+    // brought current in the order it actually depends on.
+    m_worldMatrix = HasParent() ? m_parent->GetWorldMatrix() * m_localMatrix : m_localMatrix;
     PreDecomposeWorldMatrix();
+    m_worldStale = false;
 
+    Notifier.NotifyChildren(TransformNotifier::ENotification::TRANSFORM_CHANGED);
+}
+
+void Maths::Transform::EnsureWorldCurrent()
+{
+    if (!m_worldStale)
+        return;
+
+    m_worldMatrix = HasParent() ? m_parent->GetWorldMatrix() * m_localMatrix : m_localMatrix;
+    PreDecomposeWorldMatrix();
+    m_worldStale = false;
+}
+
+void Maths::Transform::MarkWorldStaleAndPropagate()
+{
+    m_worldStale = true;
     Notifier.NotifyChildren(TransformNotifier::ENotification::TRANSFORM_CHANGED);
 }
 
 void Maths::Transform::UpdateLocalMatrix()
 {
+    // The inverse needs the parent current, or the derived local matrix is
+    // computed against a stale parent.
+    if (HasParent())
+        m_parent->EnsureWorldCurrent();
+
     m_localMatrix = HasParent() ? Matrix4::Inverse(m_parent->m_worldMatrix) * m_worldMatrix : m_worldMatrix;
     PreDecomposeLocalMatrix();
 
@@ -180,16 +217,19 @@ const Maths::Vector3& Maths::Transform::GetLocalScale() const
 
 const Maths::Vector3& Maths::Transform::GetWorldPosition() const
 {
+    const_cast<Transform*>(this)->EnsureWorldCurrent();
     return m_worldPosition;
 }
 
 const Maths::Quaternion& Maths::Transform::GetWorldRotation() const
 {
+    const_cast<Transform*>(this)->EnsureWorldCurrent();
     return m_worldRotation;
 }
 
 const Maths::Vector3& Maths::Transform::GetWorldScale() const
 {
+    const_cast<Transform*>(this)->EnsureWorldCurrent();
     return m_worldScale;
 }
 
@@ -200,21 +240,25 @@ const Maths::Matrix4& Maths::Transform::GetLocalMatrix() const
 
 const Maths::Matrix4& Maths::Transform::GetWorldMatrix() const
 {
+    const_cast<Transform*>(this)->EnsureWorldCurrent();
     return m_worldMatrix;
 }
 
 Maths::Vector3 Maths::Transform::GetWorldForward() const
 {
+    const_cast<Transform*>(this)->EnsureWorldCurrent();
     return m_worldRotation * Vector3::Forward;
 }
 
 Maths::Vector3 Maths::Transform::GetWorldUp() const
 {
+    const_cast<Transform*>(this)->EnsureWorldCurrent();
     return m_worldRotation * Vector3::Up;
 }
 
 Maths::Vector3 Maths::Transform::GetWorldRight() const
 {
+    const_cast<Transform*>(this)->EnsureWorldCurrent();
     return m_worldRotation * Vector3::Right;
 }
 

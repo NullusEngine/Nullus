@@ -2,7 +2,7 @@
 
 #include "ShaderReflection.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 inline constexpr uint32_t kParticleSpriteMaterialAbi = 8;
 inline constexpr uint32_t kParticleSpriteViewBytes = 336;

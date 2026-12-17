@@ -20,7 +20,7 @@ public:
     virtual void Shutdown() = 0;
     virtual ScriptStatus CaptureFrame(const ScriptFrameContext&) { return ScriptStatus::Ok(); }
     virtual ScriptStatus LoadScript(const ScriptAsset& asset) = 0;
-    virtual ScriptStatus UnloadScript(const NLS::Core::Assets::AssetId& assetId) = 0;
+    virtual ScriptStatus UnloadScript(const NLS::Core::AssetId& assetId) = 0;
     virtual ScriptStatus CreateInstance(
         const ScriptAsset& asset,
         NativeObjectHandle owner,
@@ -82,7 +82,7 @@ public:
         (void)subscription;
     }
     virtual ScriptStatus Reload(
-        const NLS::Core::Assets::AssetId& assetId,
+        const NLS::Core::AssetId& assetId,
         const ScriptApiDatabase& api) = 0;
     // Script assets can expose a descriptor that is not part of the portable
     // Native API manifest (for example a generated C# Behaviour type).  The

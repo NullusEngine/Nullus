@@ -1,5 +1,7 @@
 #include "BuildPipelineInternal.h"
 
+#include "Filesystem/FileSystemQuery.h"
+
 #include "BuildFileUtils.h"
 
 #include <algorithm>
@@ -9,7 +11,7 @@
 #include <sstream>
 
 #include "Assets/ArtifactManifest.h"
-namespace NLS::Build::Detail
+namespace NLS::Build
 {
 PlatformFamily DetectHostPlatform()
 {
@@ -139,12 +141,13 @@ std::string SetIniValue(std::string iniText, const std::string& key, const std::
 std::string HashDirectoryListing(const std::filesystem::path& root, const bool recursive,
     const std::string_view excludedRelativePath)
 {
-    NLS::Core::Assets::Sha256Hasher hasher;
-    std::error_code error;
-    if (!std::filesystem::is_directory(root, error))
+    NLS::Core::Sha256Hasher hasher;
+    // Control flow only: the result feeds a cache key, and both an absent and an unreadable
+    // directory mean "nothing to hash", so the reason is deliberately not distinguished.
+    if (!NLS::Core::FilesystemQuery::IsDirectory(root).value)
     {
         const auto digest = hasher.Finalize();
-        return NLS::Core::Assets::ToHexString(digest);
+        return NLS::Core::ToHexString(digest);
     }
 
     for (const auto& info : EnumerateFilesWithSize(root, recursive))
@@ -153,23 +156,18 @@ std::string HashDirectoryListing(const std::filesystem::path& root, const bool r
         const auto relative = std::filesystem::relative(info.path, root, relativeError);
         if (relativeError || relative.generic_string() == excludedRelativePath)
             continue;
-        std::error_code timeError;
-        const auto writeTime = std::filesystem::last_write_time(info.path, timeError);
-        const auto stamp = timeError ? 0ll : static_cast<long long>(writeTime.time_since_epoch().count());
+        // The timestamp feeds a cache key, so a query failure falls back to 0 rather than
+        // distinguishing absent from unreadable -- either way the key must reflect "unknown time".
+        const NLS::Core::QueryResult<NLS::Time::DateTime> writeTimeResult =
+            NLS::Core::FilesystemQuery::LastWriteTime(info.path);
+        const auto stamp = writeTimeResult.Ok()
+            ? static_cast<long long>(writeTimeResult.value.ticks)
+            : 0ll;
         const auto line = relative.generic_string() + "|" + std::to_string(info.size) + "|" +
             std::to_string(stamp) + "\n";
         hasher.Update(reinterpret_cast<const uint8_t*>(line.data()), line.size());
     }
-    return NLS::Core::Assets::ToHexString(hasher.Finalize());
+    return NLS::Core::ToHexString(hasher.Finalize());
 }
 
-std::string ReadTextFileOrEmpty(const std::filesystem::path& path)
-{
-    std::ifstream input(path, std::ios::binary);
-    if (!input)
-        return {};
-    std::stringstream buffer;
-    buffer << input.rdbuf();
-    return buffer.str();
-}
-} // namespace NLS::Build::Detail
+} // namespace NLS::Build

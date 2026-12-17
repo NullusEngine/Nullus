@@ -5,10 +5,11 @@
 #include "Rendering/RHI/Core/RHIDevice.h"
 #include "Rendering/Settings/DriverSettings.h"
 
-#include "Assets/NativeArtifactContainer.h"
+#include "Assets/SerializedFile.h"
 #include "Rendering/Assets/TextureArtifact.h"
 #include <Jobs/BackgroundJobQueue.h>
 #include <Jobs/JobSystem.h>
+#include <Profiling/AllocationTracker.h>
 #include <Profiling/PerformanceStageStats.h>
 #include <Rendering/Resources/Loaders/TextureLoader.h>
 
@@ -37,34 +38,40 @@
 
 namespace
 {
-using ETextureFilteringMode = NLS::Render::Settings::ETextureFilteringMode;
-using Texture2D = NLS::Render::Resources::Texture2D;
-using TextureCube = NLS::Render::Resources::TextureCube;
-using TextureLoader = NLS::Render::Resources::Loaders::TextureLoader;
+using ETextureFilteringMode = NLS::Render::ETextureFilteringMode;
+using Texture2D = NLS::Render::Texture2D;
+using TextureCube = NLS::Render::TextureCube;
+using TextureLoader = NLS::Render::TextureLoader;
 
 struct AsyncTextureArtifactRequest
 {
-    const NLS::Core::ResourceManagement::TextureManager* owner = nullptr;
+    const NLS::Core::TextureManager* owner = nullptr;
     std::string path;
     std::string realPath;
-	ETextureFilteringMode minFilter = ETextureFilteringMode::NEAREST;
-	ETextureFilteringMode magFilter = ETextureFilteringMode::NEAREST;
-		bool mipmap = false;
-		std::optional<std::filesystem::file_time_type> writeTime;
-				std::shared_ptr<std::atomic_bool> cancelled = std::make_shared<std::atomic_bool>(false);
-				size_t cancelableInterestCount = 0u;
-				size_t sharedInterestCount = 0u;
-				bool previewPriority = false;
-				bool retryCancelledCompletion = false;
-				NLS::Base::Jobs::JobHandle jobHandle;
-			std::future<std::optional<NLS::Render::Assets::TextureArtifactData>> future;
-			uint64_t runtimeUploadRequestId = 0u;
-			std::optional<NLS::Render::Assets::TextureArtifactData> runtimeUploadMetadata;
-	};
+    ETextureFilteringMode minFilter = ETextureFilteringMode::NEAREST;
+    ETextureFilteringMode magFilter = ETextureFilteringMode::NEAREST;
+    bool mipmap = false;
+    std::optional<std::filesystem::file_time_type> writeTime;
+    std::shared_ptr<std::atomic_bool> cancelled = std::make_shared<std::atomic_bool>(false);
+    size_t cancelableInterestCount = 0u;
+    size_t sharedInterestCount = 0u;
+    bool previewPriority = false;
+    bool retryCancelledCompletion = false;
+    NLS::Base::JobHandle jobHandle;
+    std::future<std::optional<NLS::Render::TextureArtifactData>> future;
+    uint64_t runtimeUploadRequestId = 0u;
+    bool uploadProbeInProgress = false;
+    std::optional<NLS::Render::TextureArtifactData> runtimeUploadMetadata;
+
+    bool HasStarted() const
+    {
+        return runtimeUploadRequestId != 0u || future.valid();
+    }
+};
 
 struct FailedTextureArtifactLoad
 {
-	const NLS::Core::ResourceManagement::TextureManager* owner = nullptr;
+	const NLS::Core::TextureManager* owner = nullptr;
 	std::string realPath;
 	std::optional<std::filesystem::file_time_type> writeTime;
 	std::string runtimeSignature;
@@ -72,7 +79,7 @@ struct FailedTextureArtifactLoad
 
 struct AsyncTextureArtifactStateKey
 {
-	const NLS::Core::ResourceManagement::TextureManager* owner = nullptr;
+	const NLS::Core::TextureManager* owner = nullptr;
 	std::string path;
 	std::string realPath;
 
@@ -86,7 +93,7 @@ struct AsyncTextureArtifactStateKeyHash
 {
 	[[nodiscard]] size_t operator()(const AsyncTextureArtifactStateKey& key) const
 	{
-		return std::hash<const NLS::Core::ResourceManagement::TextureManager*>{}(key.owner) ^
+		return std::hash<const NLS::Core::TextureManager*>{}(key.owner) ^
 			(std::hash<std::string>{}(key.path) << 1u);
 	}
 };
@@ -95,11 +102,13 @@ std::mutex g_asyncTextureMutex;
 std::condition_variable g_asyncTextureCondition;
 std::unordered_map<AsyncTextureArtifactStateKey, AsyncTextureArtifactRequest, AsyncTextureArtifactStateKeyHash> g_asyncTextureRequests;
 std::unordered_map<AsyncTextureArtifactStateKey, AsyncTextureArtifactRequest*, AsyncTextureArtifactStateKeyHash> g_completingAsyncTextureRequests;
+std::unordered_map<const NLS::Core::TextureManager*, size_t> g_activeTextureUploadProbes;
 std::unordered_map<AsyncTextureArtifactStateKey, FailedTextureArtifactLoad, AsyncTextureArtifactStateKeyHash> g_failedAsyncTextureArtifacts;
 std::unordered_set<AsyncTextureArtifactStateKey, AsyncTextureArtifactStateKeyHash> g_cancelledAsyncTextureArtifacts;
 std::atomic_size_t g_activeTextureArtifactWorkers {0u};
 #if defined(NLS_ENABLE_TEST_HOOKS)
 std::function<void()> g_beforeAsyncTextureCompletionForTesting;
+std::function<void()> g_afterTextureUploadRequestedForTesting;
 #endif
 	constexpr size_t kMaxPendingAsyncTextureArtifactRequests = 32u;
 	// Keep a small bounded reserve for visible thumbnail preview dependencies.
@@ -140,9 +149,9 @@ std::tuple<ETextureFilteringMode, ETextureFilteringMode, bool> GetTextureMetadat
 
 bool IsTextureArtifactPath(const std::string& path)
 {
-	return NLS::Core::Assets::ReadNativeArtifactPayloadPrefixFromFile(
+	return NLS::Core::ReadSerializedFilePayloadPrefixFromFile(
 		path,
-		NLS::Core::Assets::ArtifactType::Texture,
+		NLS::Core::ArtifactType::Texture,
 		4u,
 		0u).has_value();
 }
@@ -158,11 +167,11 @@ std::optional<std::filesystem::file_time_type> TryGetLastWriteTime(const std::st
 
 std::string CurrentTextureRuntimeSignature()
 {
-	auto* driver = NLS::Render::Context::TryGetLocatedDriver();
+	auto* driver = NLS::Render::TryGetLocatedDriver();
 	if (driver == nullptr)
 		return "driver:none";
 
-	auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(*driver);
+	auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(*driver);
 	if (device == nullptr)
 		return "device:none";
 
@@ -172,10 +181,10 @@ std::string CurrentTextureRuntimeSignature()
 		"backend=" + std::to_string(static_cast<uint32_t>(nativeInfo.backend)) +
 		"|ready=" + std::to_string(device->IsBackendReady() ? 1u : 0u);
 	for (const auto format : {
-		NLS::Render::RHI::TextureFormat::BC1,
-		NLS::Render::RHI::TextureFormat::BC3,
-		NLS::Render::RHI::TextureFormat::BC5,
-		NLS::Render::RHI::TextureFormat::BC7 })
+		NLS::Render::TextureFormat::BC1,
+		NLS::Render::TextureFormat::BC3,
+		NLS::Render::TextureFormat::BC5,
+		NLS::Render::TextureFormat::BC7 })
 	{
 		const auto& capability = capabilities.GetTextureFormatCapability(format);
 		signature +=
@@ -215,7 +224,7 @@ bool ArtifactPathMatchesResolvedPath(
 }
 }
 
-namespace NLS::Core::ResourceManagement
+namespace NLS::Core
 {
 std::string TextureManager::ResolveResourcePath(const std::string& path)
 {
@@ -365,6 +374,26 @@ private:
 	AsyncTextureArtifactRequest* m_request = nullptr;
 };
 
+class TextureUploadProbeScope
+{
+public:
+	explicit TextureUploadProbeScope(const NLS::Core::TextureManager& manager) : m_manager(&manager) {}
+	~TextureUploadProbeScope()
+	{
+		{
+			std::lock_guard lock(g_asyncTextureMutex);
+			const auto found = g_activeTextureUploadProbes.find(m_manager);
+			if (found != g_activeTextureUploadProbes.end() && --found->second == 0u)
+				g_activeTextureUploadProbes.erase(found);
+		}
+		g_asyncTextureCondition.notify_all();
+	}
+	TextureUploadProbeScope(const TextureUploadProbeScope&) = delete;
+	TextureUploadProbeScope& operator=(const TextureUploadProbeScope&) = delete;
+private:
+	const NLS::Core::TextureManager* m_manager;
+};
+
 class TextureArtifactWorkerScope
 {
 public:
@@ -376,13 +405,13 @@ struct TextureArtifactJobPayload
 {
 	std::string realPath;
 	std::shared_ptr<std::atomic_bool> cancellationFlag;
-	std::promise<std::optional<NLS::Render::Assets::TextureArtifactData>> promise;
+	std::promise<std::optional<NLS::Render::TextureArtifactData>> promise;
 };
 
 struct TextureArtifactLoadSubmission
 {
-	NLS::Base::Jobs::JobHandle handle;
-	std::future<std::optional<NLS::Render::Assets::TextureArtifactData>> future;
+	NLS::Base::JobHandle handle;
+	std::future<std::optional<NLS::Render::TextureArtifactData>> future;
 };
 
 void RunTextureArtifactJob(void* userData)
@@ -391,7 +420,7 @@ void RunTextureArtifactJob(void* userData)
 	TextureArtifactWorkerScope workerScope;
 	try
 	{
-		payload->promise.set_value(NLS::Render::Assets::LoadTextureArtifact(
+		payload->promise.set_value(NLS::Render::LoadTextureArtifact(
 			payload->realPath,
 			payload->cancellationFlag.get()));
 	}
@@ -429,17 +458,17 @@ TextureArtifactLoadSubmission StartTextureArtifactLoad(
 	payload->cancellationFlag = request.cancelled;
 	auto future = payload->promise.get_future();
 
-	NLS::Base::Jobs::BackgroundJobDesc desc;
+	NLS::Base::BackgroundJobDesc desc;
 	desc.function = RunTextureArtifactJob;
 	desc.userData = payload.get();
 	desc.cancelFunction = CancelTextureArtifactJob;
 	desc.cancelUserData = payload.get();
 	desc.priority = request.previewPriority
-		? NLS::Base::Jobs::JobPriority::High
-		: NLS::Base::Jobs::JobPriority::Normal;
+		? NLS::Base::JobPriority::High
+		: NLS::Base::JobPriority::Normal;
 	desc.debugName = "TextureManager::AsyncArtifactLoad";
 
-	const auto handle = NLS::Base::Jobs::ScheduleBackgroundJob(desc);
+	const auto handle = NLS::Base::ScheduleBackgroundJob(desc);
 	if (handle.id == 0u)
 		return {};
 
@@ -447,10 +476,10 @@ TextureArtifactLoadSubmission StartTextureArtifactLoad(
 	return {handle, std::move(future)};
 }
 
-std::optional<NLS::Render::Context::TextureRuntimeUploadRequest>
+std::optional<NLS::Render::TextureRuntimeUploadRequest>
 BuildRuntimeTextureUploadRequest(
 	const AsyncTextureArtifactRequest& request,
-	NLS::Render::Assets::TextureArtifactData& artifact)
+	NLS::Render::TextureArtifactData& artifact)
 {
 	if (std::getenv("NLS_DISABLE_RUNTIME_TEXTURE_UPLOAD") != nullptr)
 		return std::nullopt;
@@ -458,17 +487,17 @@ BuildRuntimeTextureUploadRequest(
 	if (artifact.width == 0u || artifact.height == 0u || artifact.mips.empty())
 		return std::nullopt;
 
-	NLS::Render::Context::TextureRuntimeUploadRequest upload;
+	NLS::Render::TextureRuntimeUploadRequest upload;
 	upload.desc.extent.width = artifact.width;
 	upload.desc.extent.height = artifact.height;
 	upload.desc.extent.depth = artifact.depth;
 	upload.desc.dimension = artifact.dimension;
 	upload.desc.format = artifact.format;
-	upload.desc.colorSpace = artifact.colorSpace == NLS::Render::Assets::TextureArtifactColorSpace::Srgb
-		? NLS::Render::RHI::TextureColorSpace::SRGB
-		: NLS::Render::RHI::TextureColorSpace::Linear;
+	upload.desc.colorSpace = artifact.colorSpace == NLS::Render::TextureArtifactColorSpace::Srgb
+		? NLS::Render::TextureColorSpace::SRGB
+		: NLS::Render::TextureColorSpace::Linear;
 	upload.desc.mipLevels = static_cast<uint32_t>(artifact.mips.size());
-	upload.desc.usage = NLS::Render::RHI::TextureUsageFlags::Sampled;
+	upload.desc.usage = NLS::Render::TextureUsageFlags::Sampled;
 	upload.desc.debugName = request.path;
 	upload.debugName = request.path;
 	upload.mips.reserve(artifact.mips.size());
@@ -476,7 +505,7 @@ BuildRuntimeTextureUploadRequest(
 	{
 		if (!mip.HasPixels())
 			return std::nullopt;
-		NLS::Render::Context::TextureRuntimeUploadMip uploadMip;
+		NLS::Render::TextureRuntimeUploadMip uploadMip;
 		uploadMip.level = mip.level;
 		uploadMip.width = mip.width;
 		uploadMip.height = mip.height;
@@ -518,30 +547,41 @@ BuildRuntimeTextureUploadRequest(
 	return upload;
 }
 
+// The upload handoff clears the decode future but retains the request slot.
+size_t CountLiveTextureRequests()
+{
+    return static_cast<size_t>(std::count_if(
+        g_asyncTextureRequests.begin(),
+        g_asyncTextureRequests.end(),
+        [](const auto& entry)
+        { return entry.second.HasStarted(); }));
+}
+
 size_t CountActiveTextureRequests()
 {
-	return static_cast<size_t>(std::count_if(
-		g_asyncTextureRequests.begin(),
-		g_asyncTextureRequests.end(),
-			[](const auto& entry)
-			{
-				if (!entry.second.future.valid())
-					return false;
-				if (entry.second.jobHandle.id != 0u &&
-					NLS::Base::Jobs::IsCompleted(entry.second.jobHandle))
-				{
-					return false;
-				}
-				return entry.second.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
-		}));
+    return static_cast<size_t>(std::count_if(
+        g_asyncTextureRequests.begin(),
+        g_asyncTextureRequests.end(),
+        [](const auto& entry)
+        {
+            if (entry.second.runtimeUploadRequestId != 0u)
+                return true;
+            if (!entry.second.future.valid())
+                return false;
+            if (entry.second.jobHandle.id != 0u && NLS::Base::IsCompleted(entry.second.jobHandle))
+            {
+                return false;
+            }
+            return entry.second.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+        }));
 }
 
 bool HasTextureArtifactStartCapacity(const bool previewPriority)
 {
-	const auto activeCount = CountActiveTextureRequests();
+	const auto liveCount = CountLiveTextureRequests();
 	const auto limit = kMaxPendingAsyncTextureArtifactRequests +
 		(previewPriority ? kMaxPreviewReservedAsyncTextureArtifactRequests : 0u);
-	return activeCount < limit;
+	return liveCount < limit;
 }
 
 size_t CountQueuedTextureRequestsForOwner(const TextureManager& manager)
@@ -575,30 +615,30 @@ void PromoteQueuedTextureArtifactLoads(
 			kMaxPreviewReservedAsyncTextureArtifactRequests)
 			return;
 
-		auto found = std::find_if(
-			g_asyncTextureRequests.begin(),
-			g_asyncTextureRequests.end(),
-			[&manager, paths](auto& entry)
-			{
-				if (entry.second.owner != &manager || entry.second.future.valid())
-					return false;
+        auto found = std::find_if(
+            g_asyncTextureRequests.begin(),
+            g_asyncTextureRequests.end(),
+            [&manager, paths](auto& entry)
+            {
+                if (entry.second.owner != &manager || entry.second.HasStarted())
+                    return false;
 				return entry.second.previewPriority &&
 					(paths == nullptr || TextureRequestMatchesAnyTrackedPath(entry.second, *paths));
-			});
-		if (found == g_asyncTextureRequests.end())
+            });
+        if (found == g_asyncTextureRequests.end())
 		{
 			if (!regularCapacity)
 				return;
-			found = std::find_if(
-				g_asyncTextureRequests.begin(),
-				g_asyncTextureRequests.end(),
-				[&manager, paths](auto& entry)
-				{
-					if (entry.second.owner != &manager || entry.second.future.valid())
-						return false;
+            found = std::find_if(
+                g_asyncTextureRequests.begin(),
+                g_asyncTextureRequests.end(),
+                [&manager, paths](auto& entry)
+                {
+                    if (entry.second.owner != &manager || entry.second.HasStarted())
+                        return false;
 					return paths == nullptr || TextureRequestMatchesAnyTrackedPath(entry.second, *paths);
-				});
-		}
+                });
+        }
 		if (found == g_asyncTextureRequests.end())
 			return;
 
@@ -607,7 +647,7 @@ void PromoteQueuedTextureArtifactLoads(
 					auto load = StartTextureArtifactLoad(found->second);
 					if (!load.future.valid())
 					{
-						if (NLS::Base::Jobs::IsJobSystemInitialized())
+						if (NLS::Base::IsJobSystemInitialized())
 						{
 							g_failedAsyncTextureArtifacts[found->first] =
 								{ found->second.owner, found->second.realPath, found->second.writeTime, CurrentTextureRuntimeSignature() };
@@ -637,11 +677,11 @@ void ClearAsyncTextureArtifactStateForOwner(const TextureManager& manager)
 		{
 			if (it->second.owner == &manager)
 			{
-				if (it->second.runtimeUploadRequestId != 0u)
+				if (it->second.runtimeUploadRequestId != 0u && !it->second.uploadProbeInProgress)
 				{
-					if (auto* driver = NLS::Render::Context::TryGetLocatedDriver(); driver != nullptr)
+					if (auto* driver = NLS::Render::TryGetLocatedDriver(); driver != nullptr)
 					{
-						NLS::Render::Context::DriverResourceAccess::CancelTextureRuntimeUpload(
+						NLS::Render::DriverResourceAccess::CancelTextureRuntimeUpload(
 							*driver,
 							it->second.runtimeUploadRequestId);
 					}
@@ -666,7 +706,7 @@ void ClearAsyncTextureArtifactStateForOwner(const TextureManager& manager)
 		}
 		g_asyncTextureCondition.wait(lock, [&manager]()
 		{
-			return std::none_of(
+			return !g_activeTextureUploadProbes.contains(&manager) && std::none_of(
 				g_completingAsyncTextureRequests.begin(),
 				g_completingAsyncTextureRequests.end(),
 				[&manager](const auto& entry)
@@ -692,7 +732,7 @@ void ClearAsyncTextureArtifactStateForOwner(const TextureManager& manager)
 	for (auto& request : removedRequests)
 	{
 		if (request.jobHandle.id != 0u)
-			NLS::Base::Jobs::Complete(request.jobHandle);
+			NLS::Base::Complete(request.jobHandle);
 	}
 }
 }
@@ -700,14 +740,22 @@ void ClearAsyncTextureArtifactStateForOwner(const TextureManager& manager)
 TextureManager::~TextureManager()
 {
 	ClearAsyncTextureArtifactStateForOwner(*this);
+	// Release every version while the derived destroy hook is still valid.
+	UnloadResources();
+	CloseOwnerLifetime();
+}
+
+namespace
+{
+void RegisterTrackedTextureObject(const std::string& path, Render::Texture2D* resource);
 }
 
 Texture2D* TextureManager::CreateResource(const std::string& path)
 {
 	const auto portablePath = std::filesystem::path(path).generic_string();
-	const auto portableArtifactPath = NLS::Core::Assets::TryMakePortableContentArtifactPath(portablePath);
+	const auto portableArtifactPath = NLS::Core::TryMakePortableContentArtifactPath(portablePath);
 	if (!portableArtifactPath.empty() &&
-		!NLS::Core::Assets::IsRuntimeArtifactPathAuthorized(portableArtifactPath))
+		!NLS::Core::IsRuntimeArtifactPathAuthorized(portableArtifactPath))
 	{
 		return nullptr;
 	}
@@ -716,10 +764,12 @@ Texture2D* TextureManager::CreateResource(const std::string& path)
 
 	auto [min, mag, mipmap] = GetTextureMetadata(realPath);
 
-	Texture2D* texture = TextureLoader::Create(realPath, min, mag, mipmap);
+	Texture2D* texture = NLS::Render::TextureLoader::Create(realPath, min, mag, mipmap);
 	if (texture)
 	{
 		texture->path = path;
+		// Explicit tracking registration for the load path (see RegisterResource).
+		RegisterTrackedTextureObject(path, texture);
 	}
 
 	return texture;
@@ -727,13 +777,79 @@ Texture2D* TextureManager::CreateResource(const std::string& path)
 
 void TextureManager::DestroyResource(Texture2D* resource)
 {
-	TextureLoader::Destroy(resource);
+	NLS::Render::TextureLoader::Destroy(resource);
+}
+
+namespace
+{
+void RegisterTrackedTextureObject(const std::string& path, Render::Texture2D* resource)
+{
+	if (resource == nullptr)
+		return;
+	const size_t bitsPerPixel = resource->bitsPerPixel != 0u ? resource->bitsPerPixel : 32u;
+	const size_t estimatedBytes = static_cast<size_t>(resource->width) * resource->height *
+		((bitsPerPixel + 7u) / 8u);
+	std::vector<void*> references;
+	if (const auto& handle = resource->GetTextureHandle())
+		references.push_back(const_cast<void*>(static_cast<const void*>(handle.get())));
+	NLS::Base::AllocationTracker::RegisterTrackedObject(
+		resource,
+		"Texture2D",
+		path,
+		estimatedBytes,
+		NLS::Base::AllocationCategory::Rendering,
+		std::span<void*>(references.data(), references.size()));
+}
+}
+
+void TextureManager::OnResourceRegistered(const std::string& p_path, Texture2D* p_resource)
+{
+	RegisterTrackedTextureObject(p_path, p_resource);
+}
+
+void TextureManager::OnResourceUnregistered(const std::string& p_path, Texture2D* p_resource)
+{
+	(void)p_path;
+	if (p_resource != nullptr)
+		NLS::Base::AllocationTracker::UnregisterTrackedObject(p_resource);
+}
+
+void TextureManager::OnResourceMoved(
+	const std::string& p_previousPath,
+	const std::string& p_newPath,
+	Texture2D* p_resource)
+{
+	(void)p_previousPath;
+	RegisterTrackedTextureObject(p_newPath, p_resource);
 }
 
 Texture2D* TextureManager::RegisterResource(const std::string& path, Texture2D* instance)
 {
 	InvalidateArtifactLookupIndex();
 	auto* registered = AResourceManager<Texture2D>::RegisterResource(path, instance);
+	// Explicit tracking registration: the OnResourceRegistered override above
+	// is the primary path, but explicit calls here keep tracking correct even
+	// if vtable COMDAT selection picked a stale copy in partial rebuilds.
+	// Re-registering the same pointer replaces the record, so the hook firing
+	// as well is harmless.
+	RegisterTrackedTextureObject(path, registered);
+	InvalidateArtifactLookupIndex();
+	return registered;
+}
+
+Texture2D* TextureManager::RegisterArtifactIfAbsent(const std::string& path, Texture2D*& instance)
+{
+	InvalidateArtifactLookupIndex();
+	auto* registered = AResourceManager<Texture2D>::RegisterResourceIfAbsent(path, instance);
+	InvalidateArtifactLookupIndex();
+	return registered;
+}
+
+std::shared_ptr<Texture2D> TextureManager::RegisterSharedArtifactIfAbsent(
+	const std::string& path, std::shared_ptr<Texture2D> instance)
+{
+	InvalidateArtifactLookupIndex();
+	auto registered = AResourceManager<Texture2D>::RegisterSharedResourceIfAbsent(path, std::move(instance));
 	InvalidateArtifactLookupIndex();
 	return registered;
 }
@@ -750,21 +866,34 @@ bool TextureManager::MoveResource(const std::string& previousPath, const std::st
 	InvalidateArtifactLookupIndex();
 	const bool moved = AResourceManager<Texture2D>::MoveResource(previousPath, newPath);
 	if (moved)
+	{
+		RegisterTrackedTextureObject(newPath, GetResource(newPath, false));
 		InvalidateArtifactLookupIndex();
+	}
 	return moved;
 }
 
 void TextureManager::UnloadResources()
 {
 	InvalidateArtifactLookupIndex();
+	const auto loaded = GetResources();
 	AResourceManager<Texture2D>::UnloadResources();
+	for (const auto& [loadedPath, resource] : loaded)
+	{
+		(void)loadedPath;
+		if (resource != nullptr)
+			NLS::Base::AllocationTracker::UnregisterTrackedObject(resource);
+	}
 	InvalidateArtifactLookupIndex();
 }
 
 void TextureManager::UnregisterResource(const std::string& path)
 {
 	InvalidateArtifactLookupIndex();
+	Texture2D* resource = GetResource(path, false);
 	AResourceManager<Texture2D>::UnregisterResource(path);
+	if (resource != nullptr)
+		NLS::Base::AllocationTracker::UnregisterTrackedObject(resource);
 	InvalidateArtifactLookupIndex();
 }
 
@@ -828,7 +957,7 @@ void TextureManager::EnsureArtifactLookupIndex() const
 			generationBefore = m_artifactLookupGeneration;
 		}
 
-		const auto resources = GetResources();
+		const auto resources = PinRegisteredResources();
 		std::lock_guard lock(m_artifactLookupIndexMutex);
 		if (!m_artifactLookupIndexDirty &&
 			m_artifactLookupIndexedResourceCount == resources.size() &&
@@ -841,10 +970,9 @@ void TextureManager::EnsureArtifactLookupIndex() const
 
 		m_texturesByNormalizedArtifactPath.clear();
 		m_texturesByNormalizedArtifactPath.reserve(resources.size() * 2u);
-		for (const auto& [resourcePath, texture] : resources)
+		for (const auto& [resourcePath, pin] : resources)
 		{
-			if (texture == nullptr)
-				continue;
+			auto* texture = pin.Get();
 			IndexTextureArtifactPath(resourcePath, texture);
 			IndexTextureArtifactPath(texture->path, texture);
 		}
@@ -892,15 +1020,15 @@ void TextureManager::ReloadResource(Texture2D* resource, const std::string& path
 
 	auto [min, mag, mipmap] = GetTextureMetadata(realPath);
 
-	TextureLoader::Reload(resource, realPath, min, mag, mipmap);
+	NLS::Render::TextureLoader::Reload(resource, realPath, min, mag, mipmap);
 }
 
 Texture2D* TextureManager::GetArtifactResource(const std::string& path, const bool tryToLoadIfNotFound)
 {
-	NLS::Base::Profiling::PerformanceStageScope resolveScope(
-		NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+	NLS::Base::PerformanceStageScope resolveScope(
+		NLS::Base::PerformanceStageDomain::Prefab,
 		"PrewarmTextureArtifactResolve",
-		NLS::Base::Profiling::PerformanceStageThread::Main);
+		NLS::Base::PerformanceStageThread::Main);
 	resolveScope.AddCounter("requestCount");
 
 	if (auto* cached = GetResource(path, false))
@@ -928,25 +1056,41 @@ Texture2D* TextureManager::GetArtifactResource(const std::string& path, const bo
 	return resource;
 }
 
+ResourcePin<Texture2D> TextureManager::PinArtifactResource(const std::string& path)
+{
+	if (auto pin = PinResource(path, false))
+		return pin;
+	const auto realPath = GetRealPath(path);
+	auto pin = PinResourceInstance(FindCachedArtifactResourceByResolvedPath(realPath));
+	if (!pin)
+		return {};
+	if (!pin->path.empty() && ArtifactPathMatchesResolvedPath(GetRealPath(pin->path), realPath))
+		return pin;
+	for (const auto& [registeredPath, registeredPin] : PinRegisteredResources())
+		if (registeredPin.Get() == pin.Get() && ArtifactPathMatchesResolvedPath(GetRealPath(registeredPath), realPath))
+			return pin;
+	return {};
+}
+
 void TextureManager::PrewarmArtifactsBatched(const std::vector<std::string>& paths)
 {
 	if (paths.empty())
 		return;
-	std::shared_ptr<NLS::Render::RHI::RHIDevice> device;
-	if (auto* driver = NLS::Render::Context::TryGetLocatedDriver())
-		device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(*driver);
+	std::shared_ptr<NLS::Render::RHIDevice> device;
+	if (auto* driver = NLS::Render::TryGetLocatedDriver())
+		device = NLS::Render::DriverRendererAccess::GetExplicitDevice(*driver);
 	if (device == nullptr)
 		return;
 
-	NLS::Base::Profiling::PerformanceStageScope scope(
-		NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+	NLS::Base::PerformanceStageScope scope(
+		NLS::Base::PerformanceStageDomain::Prefab,
 		"PrewarmTextureBatched",
-		NLS::Base::Profiling::PerformanceStageThread::Main);
+		NLS::Base::PerformanceStageThread::Main);
 	const auto begin = std::chrono::steady_clock::now();
 	struct Ready
 	{
 		std::string path;
-		NLS::Render::Assets::TextureArtifactData artifact;
+		NLS::Render::TextureArtifactData artifact;
 		size_t pixelBytes = 0u;
 	};
 	constexpr size_t kMaxTexturesPerBatch = 16u;
@@ -984,11 +1128,11 @@ void TextureManager::PrewarmArtifactsBatched(const std::vector<std::string>& pat
 			for (const auto& item : ready)
 			{
 				auto [min, mag, mipmap] = GetTextureMetadata(GetRealPath(item.path));
-				NLS::Base::Profiling::PerformanceStageScope createScope(
-					NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+				NLS::Base::PerformanceStageScope createScope(
+					NLS::Base::PerformanceStageDomain::Prefab,
 					"PrewarmTextureGpuCreate",
-					NLS::Base::Profiling::PerformanceStageThread::Main);
-				textures.emplace_back(TextureLoader::CreateFromArtifact(item.artifact, min, mag, mipmap));
+					NLS::Base::PerformanceStageThread::Main);
+				textures.emplace_back(NLS::Render::TextureLoader::CreateFromArtifact(item.artifact, min, mag, mipmap));
 			}
 		}
 		const bool uploaded = !batching || device->EndInitialTextureUploadBatch();
@@ -1014,7 +1158,7 @@ void TextureManager::PrewarmArtifactsBatched(const std::vector<std::string>& pat
 			{
 				auto [min, mag, mipmap] = GetTextureMetadata(GetRealPath(path));
 				std::unique_ptr<Texture2D> fallback(
-					TextureLoader::CreateFromArtifact(item.artifact, min, mag, mipmap));
+					NLS::Render::TextureLoader::CreateFromArtifact(item.artifact, min, mag, mipmap));
 				if (fallback && fallback->GetTextureHandle() != nullptr)
 				{
 					fallback->path = path;
@@ -1043,14 +1187,14 @@ void TextureManager::PrewarmArtifactsBatched(const std::vector<std::string>& pat
 	{
 		if (path.empty() || GetArtifactResource(path, false) != nullptr)
 			continue;
-		const auto portable = NLS::Core::Assets::TryMakePortableContentArtifactPath(
+		const auto portable = NLS::Core::TryMakePortableContentArtifactPath(
 			std::filesystem::path(path).generic_string());
-		if (!portable.empty() && !NLS::Core::Assets::IsRuntimeArtifactPathAuthorized(portable))
+		if (!portable.empty() && !NLS::Core::IsRuntimeArtifactPathAuthorized(portable))
 			continue;
 		const auto realPath = GetRealPath(path);
 		if (!IsTextureArtifactPath(realPath) || !seen.insert(realPath).second)
 			continue;
-		auto artifact = NLS::Render::Assets::LoadTextureArtifact(realPath);
+		auto artifact = NLS::Render::LoadTextureArtifact(realPath);
 		if (!artifact.has_value())
 			continue;
 		size_t pixelBytes = 0u;
@@ -1086,14 +1230,14 @@ void TextureManager::PrewarmArtifactsBatched(const std::vector<std::string>& pat
 
 				UnloadResource(path);
 				auto [min, mag, mipmap] = GetTextureMetadata(GetRealPath(path));
-				auto artifact = NLS::Render::Assets::LoadTextureArtifact(GetRealPath(path));
+				auto artifact = NLS::Render::LoadTextureArtifact(GetRealPath(path));
 				if (!artifact.has_value())
 				{
 					++failed;
 					continue;
 				}
 				std::unique_ptr<Texture2D> fallback(
-					TextureLoader::CreateFromArtifact(*artifact, min, mag, mipmap));
+					NLS::Render::TextureLoader::CreateFromArtifact(*artifact, min, mag, mipmap));
 				Texture2D* registered = nullptr;
 				if (fallback && fallback->GetTextureHandle() != nullptr)
 				{
@@ -1128,6 +1272,63 @@ Texture2D* TextureManager::RequestAsyncArtifact(
 	const bool cancelableInterest)
 {
 	return RequestAsyncArtifactInternal(path, cancelableInterest, false);
+}
+
+bool TextureManager::SubmitPreparedArtifact(
+	const std::string& path, const Render::TextureArtifactData& artifact, const bool cancelableInterest,
+	bool* queuedInterest)
+{
+	if (queuedInterest) *queuedInterest = false;
+	if (path.empty())
+		return false;
+	if (GetArtifactResource(path, false))
+		return true;
+
+	const auto realPath = GetRealPath(path);
+	std::lock_guard lock(g_asyncTextureMutex);
+	if (auto existing = FindAsyncTextureRequestByEquivalentArtifactPath(g_asyncTextureRequests, *this, path, realPath);
+		existing != g_asyncTextureRequests.end())
+	{
+		if (existing->second.cancelled && existing->second.cancelled->load(std::memory_order_acquire))
+			return false;
+		if (cancelableInterest) ++existing->second.cancelableInterestCount;
+		else ++existing->second.sharedInterestCount;
+		if (queuedInterest) *queuedInterest = true;
+		return true;
+	}
+	if (auto completing = FindCompletingTextureRequestByEquivalentArtifactPath(g_completingAsyncTextureRequests, *this, path, realPath);
+		completing != g_completingAsyncTextureRequests.end())
+	{
+		if (completing->second->cancelled && completing->second->cancelled->load(std::memory_order_acquire))
+			return false;
+		if (cancelableInterest) ++completing->second->cancelableInterestCount;
+		else ++completing->second->sharedInterestCount;
+		if (queuedInterest) *queuedInterest = true;
+		return true;
+	}
+	if (CountQueuedTextureRequestsForOwner(*this) >= kMaxQueuedAsyncTextureArtifactRequests)
+		return false;
+
+	AsyncTextureArtifactRequest request;
+	request.owner = this;
+	request.path = path;
+	request.realPath = realPath;
+	request.minFilter = ETextureFilteringMode::LINEAR;
+	request.magFilter = ETextureFilteringMode::LINEAR;
+	request.mipmap = true;
+	request.writeTime = TryGetLastWriteTime(realPath);
+	request.cancelableInterestCount = cancelableInterest ? 1u : 0u;
+	request.sharedInterestCount = cancelableInterest ? 0u : 1u;
+	std::promise<std::optional<Render::TextureArtifactData>> promise;
+	request.future = promise.get_future();
+	promise.set_value(artifact);
+	EraseCancelledTextureArtifactByEquivalentPath(g_cancelledAsyncTextureArtifacts, *this, path, realPath);
+	if (auto failed = FindFailedTextureLoadByEquivalentArtifactPath(g_failedAsyncTextureArtifacts, *this, path, realPath);
+		failed != g_failedAsyncTextureArtifacts.end())
+		g_failedAsyncTextureArtifacts.erase(failed);
+	g_asyncTextureRequests.emplace(AsyncTextureArtifactStateKey{this, path, realPath}, std::move(request));
+	if (queuedInterest) *queuedInterest = true;
+	return true;
 }
 
 Texture2D* TextureManager::RequestAsyncArtifactForPreview(
@@ -1198,7 +1399,7 @@ TextureManager::TryRequestAsyncArtifactInternal(
 
 	const auto realPath = GetRealPath(path);
 	const bool trustedPreviewArtifactPath =
-		previewPriority && NLS::Core::Assets::IsContentStorageArtifactPath(path);
+		previewPriority && NLS::Core::IsContentStorageArtifactPath(path);
 	if (!trustedPreviewArtifactPath && !IsTextureArtifactPath(realPath))
 		return result;
 
@@ -1298,7 +1499,7 @@ TextureManager::TryRequestAsyncArtifactInternal(
 				request.jobHandle = load.handle;
 				request.future = std::move(load.future);
 			}
-			else if (NLS::Base::Jobs::IsJobSystemInitialized())
+			else if (NLS::Base::IsJobSystemInitialized())
 			{
 				g_failedAsyncTextureArtifacts[{ this, path }] = {
 					this,
@@ -1395,7 +1596,7 @@ Texture2D* TextureManager::RequestAsyncArtifactInternal(
 	// Avoid a duplicate payload-header read on the UI thread; the asynchronous
 	// decoder still validates the artifact before publishing the texture.
 	const bool trustedPreviewArtifactPath = previewPriority &&
-		NLS::Core::Assets::IsContentStorageArtifactPath(path);
+		NLS::Core::IsContentStorageArtifactPath(path);
 	if (!trustedPreviewArtifactPath && !IsTextureArtifactPath(realPath))
 		return nullptr;
 
@@ -1483,7 +1684,7 @@ Texture2D* TextureManager::RequestAsyncArtifactInternal(
 						request.jobHandle = load.handle;
 						request.future = std::move(load.future);
 					}
-					else if (NLS::Base::Jobs::IsJobSystemInitialized())
+					else if (NLS::Base::IsJobSystemInitialized())
 					{
 						g_failedAsyncTextureArtifacts[{ this, path }] = { this, realPath, writeTime, runtimeSignature };
 						return nullptr;
@@ -1517,11 +1718,11 @@ void TextureManager::CancelAsyncArtifact(const std::string& path, const bool can
 			--found->second.sharedInterestCount;
 		if (found->second.cancelableInterestCount == 0u && found->second.sharedInterestCount == 0u)
 		{
-			if (found->second.runtimeUploadRequestId != 0u)
+			if (found->second.runtimeUploadRequestId != 0u && !found->second.uploadProbeInProgress)
 			{
-				if (auto* driver = NLS::Render::Context::TryGetLocatedDriver(); driver != nullptr)
+				if (auto* driver = NLS::Render::TryGetLocatedDriver(); driver != nullptr)
 				{
-					NLS::Render::Context::DriverResourceAccess::CancelTextureRuntimeUpload(
+					NLS::Render::DriverResourceAccess::CancelTextureRuntimeUpload(
 						*driver,
 						found->second.runtimeUploadRequestId);
 				}
@@ -1652,8 +1853,8 @@ void PumpAsyncTextureArtifactLoads(
 		PromoteQueuedTextureArtifactLoads(manager, paths);
 	}
 
-	if (auto* driver = NLS::Render::Context::TryGetLocatedDriver();
-		driver != nullptr && NLS::Render::Context::DriverRendererAccess::HasExplicitRHI(*driver))
+	if (auto* driver = NLS::Render::TryGetLocatedDriver();
+		driver != nullptr && NLS::Render::DriverRendererAccess::HasExplicitRHI(*driver))
 	{
 		std::vector<AsyncTextureArtifactStateKey> runtimeUploadKeys;
 		{
@@ -1672,7 +1873,7 @@ void PumpAsyncTextureArtifactLoads(
 				std::lock_guard lock(g_asyncTextureMutex);
 				const auto found = g_asyncTextureRequests.find(key);
 				if (found == g_asyncTextureRequests.end() ||
-					found->second.runtimeUploadRequestId == 0u)
+					found->second.runtimeUploadRequestId == 0u || found->second.uploadProbeInProgress)
 				{
 					continue;
 				}
@@ -1685,28 +1886,58 @@ void PumpAsyncTextureArtifactLoads(
 				activeRequest.writeTime = found->second.writeTime;
 				activeRequest.runtimeUploadRequestId = found->second.runtimeUploadRequestId;
 				activeRequest.runtimeUploadMetadata = found->second.runtimeUploadMetadata;
+				found->second.uploadProbeInProgress = true;
+				++g_activeTextureUploadProbes[&manager];
 			}
+			TextureUploadProbeScope probeScope(manager);
 
-			auto uploadResult = NLS::Render::Context::DriverResourceAccess::ConsumeTextureRuntimeUploadResult(
+			auto uploadResult = NLS::Render::DriverResourceAccess::ConsumeTextureRuntimeUploadResult(
 				*driver,
 				activeRequest.runtimeUploadRequestId);
 			if (!uploadResult.ready)
+			{
+				bool cancelOrphanedUpload = false;
+				{
+					std::lock_guard lock(g_asyncTextureMutex);
+					const auto found = g_asyncTextureRequests.find(key);
+					if (found != g_asyncTextureRequests.end() &&
+						found->second.runtimeUploadRequestId == activeRequest.runtimeUploadRequestId)
+						found->second.uploadProbeInProgress = false;
+					else
+						cancelOrphanedUpload = true;
+				}
+				if (cancelOrphanedUpload)
+					NLS::Render::DriverResourceAccess::CancelTextureRuntimeUpload(*driver, activeRequest.runtimeUploadRequestId);
 				continue;
+			}
+
+			const auto recordUploadFailure = [&]
+			{
+				std::lock_guard lock(g_asyncTextureMutex);
+				const auto found = g_asyncTextureRequests.find(key);
+				if (found == g_asyncTextureRequests.end() ||
+					found->second.runtimeUploadRequestId != activeRequest.runtimeUploadRequestId)
+					return;
+					const bool cancelled = found->second.cancelled &&
+						found->second.cancelled->load(std::memory_order_acquire);
+				g_asyncTextureRequests.erase(found);
+					const bool cancellationRecorded = ConsumeCancelledTextureArtifactByEquivalentPath(activeRequest);
+					if (!cancelled && !cancellationRecorded)
+						g_failedAsyncTextureArtifacts[{activeRequest.owner, activeRequest.path}] =
+							{activeRequest.owner, activeRequest.realPath, activeRequest.writeTime, CurrentTextureRuntimeSignature()};
+			};
 
 			if (!activeRequest.runtimeUploadMetadata.has_value() ||
 				!uploadResult.success ||
 				uploadResult.texture == nullptr)
 			{
-				std::lock_guard lock(g_asyncTextureMutex);
-				g_asyncTextureRequests.erase(key);
-				g_failedAsyncTextureArtifacts[{ activeRequest.owner, activeRequest.path }] =
-					{ activeRequest.owner, activeRequest.realPath, activeRequest.writeTime, CurrentTextureRuntimeSignature() };
+				recordUploadFailure();
 				++completedCount;
 				continue;
 			}
 
 			const auto& metadata = *activeRequest.runtimeUploadMetadata;
-			Texture2D* texture = TextureLoader::CreateFromRHIArtifact(
+			Texture2D* texture = NLS::Render::TextureLoader::CreateFromRHIArtifact(
 				std::move(uploadResult.texture),
 				metadata,
 				activeRequest.runtimeUploadMetadata->mips.empty()
@@ -1717,10 +1948,7 @@ void PumpAsyncTextureArtifactLoads(
 				activeRequest.mipmap);
 			if (texture == nullptr)
 			{
-				std::lock_guard lock(g_asyncTextureMutex);
-				g_asyncTextureRequests.erase(key);
-				g_failedAsyncTextureArtifacts[{ activeRequest.owner, activeRequest.path }] =
-					{ activeRequest.owner, activeRequest.realPath, activeRequest.writeTime, CurrentTextureRuntimeSignature() };
+				recordUploadFailure();
 				++completedCount;
 				continue;
 			}
@@ -1728,10 +1956,21 @@ void PumpAsyncTextureArtifactLoads(
 			texture->path = activeRequest.path;
 			{
 				std::lock_guard lock(g_asyncTextureMutex);
-				manager.RegisterResource(activeRequest.path, texture);
-				g_asyncTextureRequests.erase(key);
-				g_failedAsyncTextureArtifacts.erase({ activeRequest.owner, activeRequest.path });
+				const auto found = g_asyncTextureRequests.find(key);
+					if (found != g_asyncTextureRequests.end() &&
+						found->second.runtimeUploadRequestId == activeRequest.runtimeUploadRequestId)
+				{
+						const bool cancelled = found->second.cancelled &&
+							found->second.cancelled->load(std::memory_order_acquire);
+						const bool cancellationRecorded = ConsumeCancelledTextureArtifactByEquivalentPath(activeRequest);
+						if (!cancelled && !cancellationRecorded)
+							manager.RegisterArtifactIfAbsent(activeRequest.path, texture);
+					g_asyncTextureRequests.erase(found);
+					g_failedAsyncTextureArtifacts.erase({activeRequest.owner, activeRequest.path});
+				}
 			}
+				if (texture)
+					NLS::Render::TextureLoader::Destroy(texture);
 			++completedCount;
 			if (completedCount >= maxCompletions)
 				return;
@@ -1759,8 +1998,7 @@ void PumpAsyncTextureArtifactLoads(
                             return false;
                         if (paths != nullptr && !TextureRequestMatchesAnyTrackedPath(entry.second, *paths))
                             return false;
-					return entry.second.future.valid() &&
-						entry.second.future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+                        return entry.second.runtimeUploadRequestId == 0u && entry.second.future.valid() && entry.second.future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
 				});
 			if (found == g_asyncTextureRequests.end())
 			{
@@ -1782,7 +2020,7 @@ void PumpAsyncTextureArtifactLoads(
 				beforeCompletionForTesting();
 #endif
 
-			std::optional<NLS::Render::Assets::TextureArtifactData> artifact;
+			std::optional<NLS::Render::TextureArtifactData> artifact;
 		try
 		{
 			artifact = request.future.get();
@@ -1818,20 +2056,29 @@ void PumpAsyncTextureArtifactLoads(
 		}
 		if (artifact.has_value())
 		{
-			if (auto* driver = NLS::Render::Context::TryGetLocatedDriver();
+			if (auto* driver = NLS::Render::TryGetLocatedDriver();
 				driver != nullptr &&
-				NLS::Render::Context::DriverRendererAccess::HasExplicitRHI(*driver) &&
-				NLS::Render::Context::DriverRendererAccess::IsThreadedRenderingEnabled(*driver))
+				NLS::Render::DriverRendererAccess::HasExplicitRHI(*driver) &&
+				NLS::Render::DriverRendererAccess::IsThreadedRenderingEnabled(*driver))
 			{
 				auto uploadRequest = BuildRuntimeTextureUploadRequest(request, *artifact);
 				if (uploadRequest.has_value())
 				{
 					const uint64_t uploadId =
-						NLS::Render::Context::DriverResourceAccess::RequestTextureRuntimeUpload(
+						NLS::Render::DriverResourceAccess::RequestTextureRuntimeUpload(
 							*driver,
 							std::move(*uploadRequest));
 					if (uploadId != 0u)
 					{
+#if defined(NLS_ENABLE_TEST_HOOKS)
+							std::function<void()> afterUploadRequested;
+							{
+								std::lock_guard lock(g_asyncTextureMutex);
+								afterUploadRequested = g_afterTextureUploadRequestedForTesting;
+							}
+							if (afterUploadRequested)
+								afterUploadRequested();
+#endif
 						request.runtimeUploadMetadata = *artifact;
 						request.runtimeUploadMetadata->backingBytes.reset();
 						request.runtimeUploadMetadata->backingStorage.reset();
@@ -1839,11 +2086,20 @@ void PumpAsyncTextureArtifactLoads(
 						request.runtimeUploadRequestId = uploadId;
 						request.jobHandle = {};
 						request.future = {};
-						std::lock_guard lock(g_asyncTextureMutex);
-						EraseCompletingTextureRequestLocked(request);
-						g_asyncTextureRequests.emplace(
-							AsyncTextureArtifactStateKey { request.owner, request.path, request.realPath },
-							std::move(request));
+							bool cancelledBeforeHandoff = false;
+							{
+								std::lock_guard lock(g_asyncTextureMutex);
+								EraseCompletingTextureRequestLocked(request);
+								const bool cancellationRecorded = ConsumeCancelledTextureArtifactByEquivalentPath(request);
+								cancelledBeforeHandoff = cancellationRecorded ||
+									(request.cancelled && request.cancelled->load(std::memory_order_acquire));
+								if (!cancelledBeforeHandoff)
+									g_asyncTextureRequests.emplace(
+										AsyncTextureArtifactStateKey { request.owner, request.path, request.realPath },
+										std::move(request));
+							}
+							if (cancelledBeforeHandoff)
+								NLS::Render::DriverResourceAccess::CancelTextureRuntimeUpload(*driver, uploadId);
 						++completedCount;
 						continue;
 					}
@@ -1864,7 +2120,7 @@ void PumpAsyncTextureArtifactLoads(
 			Texture2D* texture = nullptr;
 			try
 			{
-				texture = TextureLoader::CreateFromArtifact(
+				texture = NLS::Render::TextureLoader::CreateFromArtifact(
 					*artifact,
 					request.minFilter,
 					request.magFilter,
@@ -1879,14 +2135,13 @@ void PumpAsyncTextureArtifactLoads(
 							EraseCompletingTextureRequestLocked(request);
 							if (!cancelledBeforeRegistration)
 							{
-								manager.RegisterResource(request.path, texture);
-								texture = nullptr;
+									manager.RegisterArtifactIfAbsent(request.path, texture);
 								g_failedAsyncTextureArtifacts.erase({ request.owner, request.path });
 							}
 						}
-						if (cancelledBeforeRegistration && texture)
+							if (texture)
 						{
-							TextureLoader::Destroy(texture);
+							NLS::Render::TextureLoader::Destroy(texture);
 							texture = nullptr;
 						}
 					}
@@ -1895,7 +2150,7 @@ void PumpAsyncTextureArtifactLoads(
 					const bool missingGpuHandle = texture != nullptr;
 					if (texture)
 					{
-						TextureLoader::Destroy(texture);
+						NLS::Render::TextureLoader::Destroy(texture);
 						texture = nullptr;
 					}
 						std::lock_guard lock(g_asyncTextureMutex);
@@ -1927,7 +2182,7 @@ void PumpAsyncTextureArtifactLoads(
 			catch (const std::exception& exception)
 			{
 				if (texture)
-					TextureLoader::Destroy(texture);
+					NLS::Render::TextureLoader::Destroy(texture);
 				NLS_LOG_ERROR(
 					std::string("Async texture runtime creation failed: ") +
 					request.realPath +
@@ -1939,7 +2194,7 @@ void PumpAsyncTextureArtifactLoads(
 			catch (...)
 			{
 				if (texture)
-					TextureLoader::Destroy(texture);
+					NLS::Render::TextureLoader::Destroy(texture);
 				NLS_LOG_ERROR("Async texture runtime creation failed: " + request.realPath + " error=unknown");
 				std::lock_guard lock(g_asyncTextureMutex);
 				RecordTextureCompletionFailureUnlessCancelled(request);
@@ -2010,15 +2265,24 @@ AsyncArtifactRequestDiagnostics TextureManager::GetAsyncArtifactRequestDiagnosti
 		kMaxPendingAsyncTextureArtifactRequests + kMaxPreviewReservedAsyncTextureArtifactRequests;
 	for (const auto& [_, request] : g_asyncTextureRequests)
 	{
-		if (request.previewPriority)
-		{
-			++diagnostics.previewRequests;
-			if (!request.future.valid())
+        if (request.runtimeUploadRequestId != 0u)
+        {
+            if (request.previewPriority)
+            {
+                ++diagnostics.previewRequests;
+                ++diagnostics.previewActiveRequests;
+            }
+            continue;
+        }
+        if (request.previewPriority)
+        {
+            ++diagnostics.previewRequests;
+            if (!request.future.valid())
 				++diagnostics.previewQueuedRequests;
 			else if (request.future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
 				++diagnostics.previewActiveRequests;
-		}
-		if (!request.future.valid())
+        }
+        if (!request.future.valid())
 		{
 			++diagnostics.queuedRequests;
 			continue;
@@ -2061,11 +2325,12 @@ void TextureManager::ClearAsyncArtifactRequestStateForTesting()
 			g_failedAsyncTextureArtifacts.clear();
 			g_cancelledAsyncTextureArtifacts.clear();
 			g_beforeAsyncTextureCompletionForTesting = {};
+				g_afterTextureUploadRequestedForTesting = {};
 	}
 	for (auto& request : removedRequests)
 	{
 		if (request.jobHandle.id != 0u)
-			NLS::Base::Jobs::Complete(request.jobHandle);
+			NLS::Base::Complete(request.jobHandle);
 	}
 }
 
@@ -2083,14 +2348,8 @@ bool TextureManager::WaitForAsyncArtifactWorkersForTesting(const uint32_t timeou
 
 size_t TextureManager::GetPendingAsyncArtifactRequestCountForTesting()
 {
-	std::lock_guard lock(g_asyncTextureMutex);
-	return static_cast<size_t>(std::count_if(
-			g_asyncTextureRequests.begin(),
-		g_asyncTextureRequests.end(),
-		[](const auto& entry)
-		{
-				return entry.second.future.valid();
-				})) + g_completingAsyncTextureRequests.size();
+    std::lock_guard lock(g_asyncTextureMutex);
+    return CountLiveTextureRequests() + g_completingAsyncTextureRequests.size();
 }
 
 size_t TextureManager::GetMaxPendingAsyncArtifactRequestCountForTesting()
@@ -2115,6 +2374,12 @@ void TextureManager::SetBeforeAsyncArtifactCompletionForTesting(std::function<vo
 	std::lock_guard lock(g_asyncTextureMutex);
 	g_beforeAsyncTextureCompletionForTesting = std::move(callback);
 }
+
+void TextureManager::SetAfterTextureUploadRequestedForTesting(std::function<void()> callback)
+{
+	std::lock_guard lock(g_asyncTextureMutex);
+	g_afterTextureUploadRequestedForTesting = std::move(callback);
+}
 #endif
 
 TextureCube* TextureManager::CreateCubeMap(const std::vector<std::string>& filePaths)
@@ -2134,6 +2399,6 @@ TextureCube* TextureManager::CreateCubeMap(const std::vector<std::string>& fileP
 		GetRealPath(filePaths[5])
 	};
 
-	return TextureLoader::CreateCubeMap(realPaths);
+	return NLS::Render::TextureLoader::CreateCubeMap(realPaths);
 }
 }

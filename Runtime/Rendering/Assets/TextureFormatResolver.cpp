@@ -3,14 +3,14 @@
 #include <algorithm>
 #include <utility>
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
 namespace
 {
 bool IsFormatAvailable(
     const TextureBackendCapabilities& capabilities,
-    const RHI::TextureFormat format,
-    const RHI::TextureColorSpace colorSpace)
+    const TextureFormat format,
+    const TextureColorSpace colorSpace)
 {
     const auto found = capabilities.supportedFormats.find(format);
     if (found == capabilities.supportedFormats.end())
@@ -20,8 +20,8 @@ bool IsFormatAvailable(
     if (!support.sampled || !support.upload)
         return false;
 
-    const auto* descriptor = RHI::GetTextureFormatDescriptor(format);
-    if (colorSpace == RHI::TextureColorSpace::SRGB &&
+    const auto* descriptor = GetTextureFormatDescriptor(format);
+    if (colorSpace == TextureColorSpace::SRGB &&
         descriptor != nullptr &&
         descriptor->supportsSrgbView &&
         !support.supportsSrgbView)
@@ -32,20 +32,20 @@ bool IsFormatAvailable(
     return true;
 }
 
-bool IsEncoderCompatibleWithFormat(const std::string& encoderId, const RHI::TextureFormat format)
+bool IsEncoderCompatibleWithFormat(const std::string& encoderId, const TextureFormat format)
 {
     if (encoderId == "rgba8-passthrough")
     {
-        return format == RHI::TextureFormat::RGBA8 ||
-            format == RHI::TextureFormat::RGBA16F;
+        return format == TextureFormat::RGBA8 ||
+            format == TextureFormat::RGBA16F;
     }
 
     if (encoderId == "directxtex-bc")
     {
-        return format == RHI::TextureFormat::BC1 ||
-            format == RHI::TextureFormat::BC3 ||
-            format == RHI::TextureFormat::BC5 ||
-            format == RHI::TextureFormat::BC7;
+        return format == TextureFormat::BC1 ||
+            format == TextureFormat::BC3 ||
+            format == TextureFormat::BC5 ||
+            format == TextureFormat::BC7;
     }
 
     return false;
@@ -53,8 +53,8 @@ bool IsEncoderCompatibleWithFormat(const std::string& encoderId, const RHI::Text
 
 void ResolveCompatibleEncoder(TextureBuildSettings& resolved)
 {
-    if (resolved.resolvedFormat == RHI::TextureFormat::RGBA8 ||
-        resolved.resolvedFormat == RHI::TextureFormat::RGBA16F)
+    if (resolved.resolvedFormat == TextureFormat::RGBA8 ||
+        resolved.resolvedFormat == TextureFormat::RGBA16F)
     {
         resolved.encoderId = "rgba8-passthrough";
         resolved.encoderVersion = 1u;
@@ -63,10 +63,10 @@ void ResolveCompatibleEncoder(TextureBuildSettings& resolved)
 
 bool RequiresTinyFallback(
     const TextureBackendCapabilities& capabilities,
-    const RHI::TextureFormat format,
+    const TextureFormat format,
     const TextureSourceDescriptor& source)
 {
-    if (!RHI::IsTextureFormatCompressed(format))
+    if (!IsTextureFormatCompressed(format))
         return false;
 
     if (source.width >= 4u && source.height >= 4u)
@@ -79,9 +79,9 @@ bool RequiresTinyFallback(
     return !found->second.supportsUnalignedBlockTextures;
 }
 
-RHI::TextureFormat ResolveExplicitFormat(const std::string& value)
+TextureFormat ResolveExplicitFormat(const std::string& value)
 {
-    return RHI::ParseTextureFormatName(value);
+    return ParseTextureFormatName(value);
 }
 
 std::string EffectiveTextureIntent(const TextureImportSettingsSnapshot& settings)
@@ -102,8 +102,8 @@ void AddDiagnostic(
     TextureBuildResolveResult& result,
     const TextureSourceDescriptor& source,
     const TextureBackendCapabilities& capabilities,
-    const RHI::TextureFormat requestedFormat,
-    const RHI::TextureFormat resolvedFormat,
+    const TextureFormat requestedFormat,
+    const TextureFormat resolvedFormat,
     std::string reason)
 {
     TextureBuildDiagnostic diagnostic;
@@ -120,8 +120,8 @@ bool ResolveFallbackFormat(
     TextureBuildSettings& resolved,
     const TextureSourceDescriptor& source,
     const TextureBackendCapabilities& capabilities,
-    const RHI::TextureFormat preferredFormat,
-    const RHI::TextureColorSpace preferredColorSpace,
+    const TextureFormat preferredFormat,
+    const TextureColorSpace preferredColorSpace,
     const char* intentName)
 {
     if (IsFormatAvailable(capabilities, preferredFormat, preferredColorSpace) &&
@@ -131,19 +131,19 @@ bool ResolveFallbackFormat(
         return true;
     }
 
-    if (!IsFormatAvailable(capabilities, RHI::TextureFormat::RGBA8, resolved.colorSpace))
+    if (!IsFormatAvailable(capabilities, TextureFormat::RGBA8, resolved.colorSpace))
     {
         AddDiagnostic(
             result,
             source,
             capabilities,
             preferredFormat,
-            RHI::TextureFormat::Count,
+            TextureFormat::Count,
             std::string(intentName) + " preferred format unavailable and RGBA8 fallback unavailable");
         return false;
     }
 
-    resolved.resolvedFormat = RHI::TextureFormat::RGBA8;
+    resolved.resolvedFormat = TextureFormat::RGBA8;
     AddDiagnostic(
         result,
         source,
@@ -162,14 +162,14 @@ void ForceLinearColorSpaceWhenFormatRequiresIt(
     const TextureSourceDescriptor& source,
     const TextureBackendCapabilities& capabilities)
 {
-    if (resolved.colorSpace != RHI::TextureColorSpace::SRGB)
+    if (resolved.colorSpace != TextureColorSpace::SRGB)
         return;
 
-    const auto* descriptor = RHI::GetTextureFormatDescriptor(resolved.resolvedFormat);
+    const auto* descriptor = GetTextureFormatDescriptor(resolved.resolvedFormat);
     if (descriptor == nullptr || descriptor->supportsSrgbView)
         return;
 
-    resolved.colorSpace = RHI::TextureColorSpace::Linear;
+    resolved.colorSpace = TextureColorSpace::Linear;
     AddDiagnostic(
         result,
         source,
@@ -193,7 +193,7 @@ bool CompleteResolve(
             result,
             source,
             capabilities,
-            RHI::TextureFormat::Count,
+            TextureFormat::Count,
             resolved.resolvedFormat,
             "unknown explicit texture format \"" + explicitFormatText + "\"; resolved by texture intent");
     }
@@ -207,7 +207,7 @@ bool CompleteResolve(
             source,
             capabilities,
             resolved.resolvedFormat,
-            RHI::TextureFormat::Count,
+            TextureFormat::Count,
             "texture encoder \"" + resolved.encoderId + "\" does not support resolved texture format");
         return false;
     }
@@ -232,8 +232,8 @@ TextureBuildResolveResult ResolveTextureBuildSettingsWithDiagnostics(
             result,
             source,
             capabilities,
-            RHI::TextureFormat::Count,
-            RHI::TextureFormat::Count,
+            TextureFormat::Count,
+            TextureFormat::Count,
             "invalid texture source dimensions or empty target platform");
         return result;
     }
@@ -243,8 +243,8 @@ TextureBuildResolveResult ResolveTextureBuildSettingsWithDiagnostics(
             result,
             source,
             capabilities,
-            RHI::TextureFormat::Count,
-            RHI::TextureFormat::Count,
+            TextureFormat::Count,
+            TextureFormat::Count,
             "texture encoder is unavailable for target platform");
         return result;
     }
@@ -263,25 +263,30 @@ TextureBuildResolveResult ResolveTextureBuildSettingsWithDiagnostics(
         ? platformOverride->resizePolicy
         : settings.resizePolicy;
     resolved.colorSpace = settings.srgbTexture
-        ? RHI::TextureColorSpace::SRGB
-        : RHI::TextureColorSpace::Linear;
+        ? TextureColorSpace::SRGB
+        : TextureColorSpace::Linear;
     resolved.encoderId = std::move(encoderId);
     resolved.encoderVersion = encoderVersion;
     resolved.artifactSchemaVersion = 4u;
+    resolved.encoderOptionsHash = platformOverride.has_value()
+        ? platformOverride->compressionQuality
+        : settings.compressionIntent == "quick"
+            ? "quick"
+            : std::string{};
 
     const std::string explicitFormatText = platformOverride.has_value() && !platformOverride->format.empty()
         ? platformOverride->format
         : settings.explicitFormat;
-    const RHI::TextureFormat explicitFormat = ResolveExplicitFormat(explicitFormatText);
-    const bool hasUnknownExplicitFormat = !explicitFormatText.empty() && explicitFormat == RHI::TextureFormat::Count;
-    if (explicitFormat != RHI::TextureFormat::Count)
+    const TextureFormat explicitFormat = ResolveExplicitFormat(explicitFormatText);
+    const bool hasUnknownExplicitFormat = !explicitFormatText.empty() && explicitFormat == TextureFormat::Count;
+    if (explicitFormat != TextureFormat::Count)
     {
-        const auto* descriptor = RHI::GetTextureFormatDescriptor(explicitFormat);
-        const RHI::TextureColorSpace explicitColorSpace =
-            resolved.colorSpace == RHI::TextureColorSpace::SRGB &&
+        const auto* descriptor = GetTextureFormatDescriptor(explicitFormat);
+        const TextureColorSpace explicitColorSpace =
+            resolved.colorSpace == TextureColorSpace::SRGB &&
             descriptor != nullptr &&
             !descriptor->supportsSrgbView
-                ? RHI::TextureColorSpace::Linear
+                ? TextureColorSpace::Linear
                 : resolved.colorSpace;
         if (!IsFormatAvailable(capabilities, explicitFormat, explicitColorSpace))
         {
@@ -290,21 +295,21 @@ TextureBuildResolveResult ResolveTextureBuildSettingsWithDiagnostics(
                 source,
                 capabilities,
                 explicitFormat,
-                RHI::TextureFormat::Count,
+                TextureFormat::Count,
                 "explicit texture format is unavailable for target platform");
             return result;
         }
         resolved.resolvedFormat = explicitFormat;
         if (RequiresTinyFallback(capabilities, resolved.resolvedFormat, source))
         {
-            if (!IsFormatAvailable(capabilities, RHI::TextureFormat::RGBA8, resolved.colorSpace))
+            if (!IsFormatAvailable(capabilities, TextureFormat::RGBA8, resolved.colorSpace))
             {
                 AddDiagnostic(
                     result,
                     source,
                     capabilities,
                     explicitFormat,
-                    RHI::TextureFormat::Count,
+                    TextureFormat::Count,
                     "explicit texture format rejected by top-level block alignment policy and RGBA8 fallback unavailable");
                 return result;
             }
@@ -313,9 +318,9 @@ TextureBuildResolveResult ResolveTextureBuildSettingsWithDiagnostics(
                 source,
                 capabilities,
                 explicitFormat,
-                RHI::TextureFormat::RGBA8,
+                TextureFormat::RGBA8,
                 "explicit texture format rejected by top-level block alignment policy; falling back to RGBA8");
-            resolved.resolvedFormat = RHI::TextureFormat::RGBA8;
+            resolved.resolvedFormat = TextureFormat::RGBA8;
         }
         CompleteResolve(result, resolved, source, capabilities, false, explicitFormatText);
         return result;
@@ -323,51 +328,51 @@ TextureBuildResolveResult ResolveTextureBuildSettingsWithDiagnostics(
 
     if (source.isHDR || resolved.textureIntent == "hdr")
     {
-        resolved.colorSpace = RHI::TextureColorSpace::Linear;
-        if (!IsFormatAvailable(capabilities, RHI::TextureFormat::RGBA16F, resolved.colorSpace))
+        resolved.colorSpace = TextureColorSpace::Linear;
+        if (!IsFormatAvailable(capabilities, TextureFormat::RGBA16F, resolved.colorSpace))
         {
             AddDiagnostic(
                 result,
                 source,
                 capabilities,
-                RHI::TextureFormat::RGBA16F,
-                RHI::TextureFormat::Count,
+                TextureFormat::RGBA16F,
+                TextureFormat::Count,
                 "HDR texture requires RGBA16F fallback, but RGBA16F is unavailable");
             return result;
         }
-        resolved.resolvedFormat = RHI::TextureFormat::RGBA16F;
+        resolved.resolvedFormat = TextureFormat::RGBA16F;
         CompleteResolve(result, resolved, source, capabilities, hasUnknownExplicitFormat, explicitFormatText);
         return result;
     }
 
     if (settings.compressionIntent == "uncompressed")
     {
-        if (!IsFormatAvailable(capabilities, RHI::TextureFormat::RGBA8, resolved.colorSpace))
+        if (!IsFormatAvailable(capabilities, TextureFormat::RGBA8, resolved.colorSpace))
         {
             AddDiagnostic(
                 result,
                 source,
                 capabilities,
-                RHI::TextureFormat::RGBA8,
-                RHI::TextureFormat::Count,
+                TextureFormat::RGBA8,
+                TextureFormat::Count,
                 "uncompressed RGBA8 texture format is unavailable for target platform");
             return result;
         }
-        resolved.resolvedFormat = RHI::TextureFormat::RGBA8;
+        resolved.resolvedFormat = TextureFormat::RGBA8;
         CompleteResolve(result, resolved, source, capabilities, hasUnknownExplicitFormat, explicitFormatText);
         return result;
     }
 
     if (resolved.textureIntent == "normal")
     {
-        resolved.colorSpace = RHI::TextureColorSpace::Linear;
+        resolved.colorSpace = TextureColorSpace::Linear;
         if (!ResolveFallbackFormat(
                 result,
                 resolved,
                 source,
                 capabilities,
-                RHI::TextureFormat::BC5,
-                RHI::TextureColorSpace::Linear,
+                TextureFormat::BC5,
+                TextureColorSpace::Linear,
                 "normal"))
         {
             return result;
@@ -378,14 +383,14 @@ TextureBuildResolveResult ResolveTextureBuildSettingsWithDiagnostics(
 
     if (resolved.textureIntent == "mask")
     {
-        resolved.colorSpace = RHI::TextureColorSpace::Linear;
+        resolved.colorSpace = TextureColorSpace::Linear;
         if (!ResolveFallbackFormat(
                 result,
                 resolved,
                 source,
                 capabilities,
-                RHI::TextureFormat::BC1,
-                RHI::TextureColorSpace::Linear,
+                TextureFormat::BC1,
+                TextureColorSpace::Linear,
                 "mask"))
         {
             return result;
@@ -396,18 +401,18 @@ TextureBuildResolveResult ResolveTextureBuildSettingsWithDiagnostics(
 
     if (resolved.textureIntent == "ui")
     {
-        if (!IsFormatAvailable(capabilities, RHI::TextureFormat::RGBA8, resolved.colorSpace))
+        if (!IsFormatAvailable(capabilities, TextureFormat::RGBA8, resolved.colorSpace))
         {
             AddDiagnostic(
                 result,
                 source,
                 capabilities,
-                RHI::TextureFormat::RGBA8,
-                RHI::TextureFormat::Count,
+                TextureFormat::RGBA8,
+                TextureFormat::Count,
                 "UI texture requires RGBA8, but RGBA8 is unavailable for target platform");
             return result;
         }
-        resolved.resolvedFormat = RHI::TextureFormat::RGBA8;
+        resolved.resolvedFormat = TextureFormat::RGBA8;
         resolved.mipmapEnabled = false;
         CompleteResolve(result, resolved, source, capabilities, hasUnknownExplicitFormat, explicitFormatText);
         return result;
@@ -421,7 +426,7 @@ TextureBuildResolveResult ResolveTextureBuildSettingsWithDiagnostics(
                 resolved,
                 source,
                 capabilities,
-                RHI::TextureFormat::BC3,
+                TextureFormat::BC7,
                 resolved.colorSpace,
                 "alpha color"))
         {
@@ -436,7 +441,7 @@ TextureBuildResolveResult ResolveTextureBuildSettingsWithDiagnostics(
             resolved,
             source,
             capabilities,
-            RHI::TextureFormat::BC1,
+            TextureFormat::BC1,
             resolved.colorSpace,
             "color"))
     {

@@ -3,7 +3,7 @@
 #include "SpriteArtifact.h"
 #include <vector>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 struct SpritePatch
 {
@@ -27,6 +27,9 @@ struct SpriteTiledGeometry
     std::array<float,4> bounds{};
 };
 inline constexpr uint32_t MaxTiledSpritePatches=65536;
+// Simple draw mode uses the exact opaque-region tessellation when present.
+NLS_CORE_API std::optional<SpriteTiledGeometry> BuildSimpleSpriteGeometry(
+    const SpriteArtifact& sprite,std::string& error);
 // Repeats centers/edge strips at native PPU size and clips the final tile's UVs.
 NLS_CORE_API std::optional<SpriteTiledGeometry> BuildTiledSpriteGeometry(
     const SpriteArtifact& sprite,float width,float height,std::string& error);

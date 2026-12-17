@@ -6,27 +6,27 @@
 
 #include "Rendering/BaseSceneRenderer.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 	class NLS_ENGINE_API ForwardSceneRenderer : public BaseSceneRenderer
 	{
 	public:
-		explicit ForwardSceneRenderer(NLS::Render::Context::Driver& p_driver);
+		explicit ForwardSceneRenderer(NLS::Render::Driver& p_driver);
 
-		void BeginFrame(const NLS::Render::Data::FrameDescriptor& p_frameDescriptor) override;
-		void BeginFrameForBackgroundPreview(const NLS::Render::Data::FrameDescriptor& p_frameDescriptor) override;
+		void BeginFrame(const NLS::Render::FrameDescriptor& p_frameDescriptor) override;
+		void BeginFrameForBackgroundPreview(const NLS::Render::FrameDescriptor& p_frameDescriptor) override;
 		BackgroundPreviewDrawPrewarmResult PrewarmBackgroundPreviewDraws(
-			const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+			const NLS::Render::FrameDescriptor& frameDescriptor,
 			size_t firstDrawIndex,
 			size_t maxDraws,
 			std::chrono::microseconds timeBudget = std::chrono::milliseconds(1)) override;
 		void DrawFrame() override;
 
 	protected:
-		virtual void DrawOpaques(NLS::Render::Data::PipelineState pso);
-		virtual void DrawDecals(NLS::Render::Data::PipelineState pso);
-		virtual void DrawSkyboxes(NLS::Render::Data::PipelineState pso);
-		virtual void DrawTransparents(NLS::Render::Data::PipelineState pso);
+		virtual void DrawOpaques(NLS::Render::PipelineState pso);
+		virtual void DrawDecals(NLS::Render::PipelineState pso);
+		virtual void DrawSkyboxes(NLS::Render::PipelineState pso);
+		virtual void DrawTransparents(NLS::Render::PipelineState pso);
 
 	private:
 		/**
@@ -36,14 +36,14 @@ namespace NLS::Engine::Rendering
 		 * publishing it would present an empty frame instead of the previous one.
 		 */
 		bool TryPublishThreadedFrame() override;
-			NLS::Render::Context::RenderSceneBuildCommand BuildRenderSceneCommand(
-                const NLS::Render::Context::RenderFramePacket& packet) override;
+			NLS::Render::RenderSceneBuildCommand BuildRenderSceneCommand(
+                const NLS::Render::RenderFramePacket& packet) override;
 
-		void BeginSceneFrame(const NLS::Render::Data::FrameDescriptor& p_frameDescriptor, bool backgroundPreview);
+		void BeginSceneFrame(const NLS::Render::FrameDescriptor& p_frameDescriptor, bool backgroundPreview);
 
 		void ExecuteCompiledGraphPass(
-			NLS::Render::Context::RenderPassCommandKind kind,
-			NLS::Render::Data::PipelineState pipelineState);
+			NLS::Render::RenderPassCommandKind kind,
+			NLS::Render::PipelineState pipelineState);
 
 			struct ForwardSceneDescriptor
 			{
@@ -63,7 +63,7 @@ namespace NLS::Engine::Rendering
 		// Set while the current frame's scene capture was refused. Cleared at the
 		// start of every BeginFrame so one refusal cannot suppress later frames.
 		bool m_skipThreadedFramePublish = false;
-            std::shared_ptr<NLS::Render::Context::RenderFramePacket> m_pendingSceneFrameInput;
-            std::shared_ptr<std::vector<NLS::Render::Context::RecordedDrawCommandInput>> m_pendingHelperDrawCommands;
+            std::shared_ptr<NLS::Render::RenderFramePacket> m_pendingSceneFrameInput;
+            std::shared_ptr<std::vector<NLS::Render::RecordedDrawCommandInput>> m_pendingHelperDrawCommands;
 	};
 }

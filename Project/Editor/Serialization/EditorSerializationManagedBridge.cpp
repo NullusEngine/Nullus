@@ -1,10 +1,11 @@
 #include "Serialization/EditorSerializationManagedBridge.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
 #include <cstdint>
 
 #include <Scripting/CoreClrScriptBackend.h>
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 namespace
 {
@@ -31,7 +32,7 @@ std::filesystem::path ResolveManagedEditorAssembly(const std::filesystem::path& 
     // scripting assembly; a miss just means this build has no managed editor.
     std::error_code error;
     const auto candidate = directory / kManagedEditorAssemblyName;
-    if (std::filesystem::is_regular_file(candidate, error))
+    if (NLS::Core::FilesystemQuery::IsRegularFile(candidate).value)
         return candidate;
     return {};
 }
@@ -110,4 +111,4 @@ void UninstallManagedSerializationBridge(
     }
     reinterpret_cast<UninstallTableFn>(entryPoint)();
 }
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

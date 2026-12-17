@@ -4,7 +4,7 @@
 #include <utility>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 AssetThumbnailPool::AssetThumbnailPool(const size_t maxResidentTextures)
     : m_maxResidentTextures((std::max)(maxResidentTextures, size_t {1u}))
@@ -14,6 +14,11 @@ AssetThumbnailPool::AssetThumbnailPool(const size_t maxResidentTextures)
 AssetThumbnailPool::~AssetThumbnailPool()
 {
     Clear(true);
+}
+
+void AssetThumbnailPool::SetMaxResidentTextures(const size_t maxResidentTextures)
+{
+    m_maxResidentTextures = (std::max)(maxResidentTextures, size_t {1u});
 }
 
 void AssetThumbnailPool::SetTextureCallbacks(

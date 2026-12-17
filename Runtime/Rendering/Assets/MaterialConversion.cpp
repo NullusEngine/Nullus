@@ -4,16 +4,15 @@
 #include <cctype>
 #include <cmath>
 #include <filesystem>
-#include <iomanip>
 #include <optional>
-#include <sstream>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "Rendering/Resources/MaterialSerialization.h"
+#include "Assets/AssetMeta.h"
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
 namespace
 {
@@ -459,29 +458,6 @@ std::string SurfaceModeForMaterial(const ConvertedMaterialArtifact& material)
     return SurfaceModeForAlphaMode(material.alphaMode);
 }
 
-std::string ColorSpaceName(const MaterialTextureColorSpace colorSpace)
-{
-    return colorSpace == MaterialTextureColorSpace::SRgb ? "sRGB" : "Linear";
-}
-
-std::string FormatDouble(const double value)
-{
-    std::ostringstream stream;
-    stream << std::fixed << std::setprecision(6) << value;
-    return stream.str();
-}
-
-std::string FormatVec4(const std::vector<double>& values)
-{
-    std::ostringstream stream;
-    stream << std::fixed << std::setprecision(6)
-        << (values.size() > 0u ? values[0] : 1.0) << ' '
-        << (values.size() > 1u ? values[1] : 1.0) << ' '
-        << (values.size() > 2u ? values[2] : 1.0) << ' '
-        << (values.size() > 3u ? values[3] : 1.0);
-    return stream.str();
-}
-
 std::vector<double> ToVec4(std::vector<double> values, const std::vector<double>& fallback)
 {
     if (values.empty())
@@ -556,169 +532,92 @@ std::string ResolveMaterialShaderResourcePath(const MaterialConversionContext& c
         : context.shaderResourcePath;
 }
 
-std::string SerializeMaterial(
-    const ConvertedMaterialArtifact& material,
-    const MaterialConversionContext& context)
+void BuildMaterialDefinition(
+    const ConvertedMaterialArtifact& material, const MaterialConversionContext& context, MaterialAsset& definition)
 {
-    std::ostringstream stream;
-    stream << "shaderLabMaterialVersion=1\n";
-    stream << "shader=" << NLS::Render::Resources::EscapeMaterialField(ResolveMaterialShaderResourcePath(context)) << "\n";
-    stream << "name=" << NLS::Render::Resources::EscapeMaterialField(material.displayName) << "\n";
-    stream << "sourceSubAsset=" << NLS::Render::Resources::EscapeMaterialField(material.subAssetKey) << "\n";
-    stream << "workflow=" << NLS::Render::Resources::EscapeMaterialField(material.workflow) << "\n";
-    stream << "surfaceMode=" << SurfaceModeForMaterial(material) << "\n";
-    stream << "alphaMode=" << AlphaModeName(material.alphaMode) << "\n";
-    stream << "doubleSided=" << (material.doubleSided ? "true" : "false") << "\n";
-    stream << "depthWrite=" << (material.alphaMode == MaterialAlphaMode::Blend ? "false" : "true") << "\n";
-    stream << "renderQueueOverride=-1\n";
+    definition.SetName(material.displayName);
+    definition.shader.path = ResolveMaterialShaderResourcePath(context);
+    definition.renderStateOverrides["surfaceMode"] = SurfaceModeForMaterial(material);
+    definition.renderStateOverrides["alphaMode"] = AlphaModeName(material.alphaMode);
+    definition.renderStateOverrides["doubleSided"] = material.doubleSided ? "true" : "false";
+    definition.renderStateOverrides["depthWrite"] = material.alphaMode == MaterialAlphaMode::Blend ? "false" : "true";
 
+    const auto addScalar = [&](const char* name, double value)
+    {
+        definition.parameters.push_back({0, name, UniformType::UNIFORM_FLOAT, static_cast<float>(value)});
+    };
+    const auto addVector = [&](const char* name, std::vector<double> value)
+    {
+        value.resize(4u, 1.0);
+        definition.parameters.push_back({0, name, UniformType::UNIFORM_FLOAT_VEC4,
+            std::array<float, 4>{static_cast<float>(value[0]), static_cast<float>(value[1]),
+                static_cast<float>(value[2]), static_cast<float>(value[3])}});
+    };
     auto baseColor = GetVectorFactor(material, "BaseColor", {1.0, 1.0, 1.0, 1.0});
-    if (baseColor.size() < 4u)
-        baseColor.resize(4u, 1.0);
+    baseColor.resize(4u, 1.0);
     baseColor[3] = GetScalarFactor(material, "Alpha", baseColor[3]);
+    addVector("_BaseColor", std::move(baseColor));
+    addScalar("_Metallic", GetScalarFactor(material, "Metallic", 0.0));
+    addScalar("_Roughness", GetScalarFactor(material, "Roughness", 1.0));
+    addScalar("_AmbientOcclusion", GetScalarFactor(material, "OcclusionStrength", 1.0));
+    const bool packed = FindTextureSlot(material, "MetallicRoughness") != nullptr;
+    addVector("_MetallicMapChannel", packed ? std::vector<double>{0, 0, 1, 0} : std::vector<double>{1, 0, 0, 0});
+    addVector("_RoughnessMapChannel", packed ? std::vector<double>{0, 1, 0, 0} : std::vector<double>{1, 0, 0, 0});
+    addVector("_EmissiveColor", ToVec4(GetVectorFactor(material, "Emissive", {0, 0, 0, 1}), {0, 0, 0, 1}));
+    addVector("_SpecularColor", ToVec4(GetVectorFactor(material, "Specular", {0, 0, 0, 1}), {0, 0, 0, 1}));
+    addScalar("_NormalScale", GetScalarFactor(material, "NormalScale", 1.0));
+    addScalar("_Cutoff", material.alphaCutoff);
 
-    stream << "property _BaseColor Color " << FormatVec4(baseColor) << "\n";
-    stream << "property _Metallic Float " << FormatDouble(GetScalarFactor(material, "Metallic", 0.0)) << "\n";
-    stream << "property _Roughness Float " << FormatDouble(GetScalarFactor(material, "Roughness", 1.0)) << "\n";
-    stream << "property _AmbientOcclusion Float " << FormatDouble(GetScalarFactor(material, "OcclusionStrength", 1.0)) << "\n";
-    const bool usesPackedMetallicRoughness = FindTextureSlot(material, "MetallicRoughness") != nullptr;
-    stream << "property _MetallicMapChannel Vector "
-        << (usesPackedMetallicRoughness
-            ? "0.000000 0.000000 1.000000 0.000000"
-            : "1.000000 0.000000 0.000000 0.000000")
-        << "\n";
-    stream << "property _RoughnessMapChannel Vector "
-        << (usesPackedMetallicRoughness
-            ? "0.000000 1.000000 0.000000 0.000000"
-            : "1.000000 0.000000 0.000000 0.000000")
-        << "\n";
-    stream << "property _EmissiveColor Color "
-        << FormatVec4(ToVec4(GetVectorFactor(material, "Emissive", {0.0, 0.0, 0.0, 1.0}), {0.0, 0.0, 0.0, 1.0})) << "\n";
-    stream << "property _SpecularColor Color "
-        << FormatVec4(ToVec4(GetVectorFactor(material, "Specular", {0.0, 0.0, 0.0, 1.0}), {0.0, 0.0, 0.0, 1.0})) << "\n";
-    stream << "property _NormalScale Float " << FormatDouble(GetScalarFactor(material, "NormalScale", 1.0)) << "\n";
-    stream << "property _Cutoff Float " << FormatDouble(material.alphaCutoff) << "\n";
-
-    const auto writeTextureProperty = [&stream, &material](const std::string& name, const std::string& slot)
+    const auto addTexture = [&](const char* property, const char* slot, const char* fallback = "")
     {
-        if (const auto path = TextureUniformPath(material, slot); !path.empty())
-            stream << "property " << name << " Texture2D " << NLS::Render::Resources::EscapeMaterialField(path) << "\n";
+        auto path = TextureUniformPath(material, slot);
+        if (path.empty() && *fallback)
+            path = TextureUniformPath(material, fallback);
+        if (!path.empty())
+            definition.parameters.push_back({0, property, UniformType::UNIFORM_SAMPLER_2D, std::move(path)});
     };
-    const auto writeTexturePropertyWithFallback =
-        [&stream, &material](const std::string& name, const std::string& preferredSlot, const std::string& fallbackSlot)
-    {
-        if (const auto path = TextureUniformPath(material, preferredSlot); !path.empty())
-        {
-            stream << "property " << name << " Texture2D " << NLS::Render::Resources::EscapeMaterialField(path) << "\n";
-            return;
-        }
-        if (const auto path = TextureUniformPath(material, fallbackSlot); !path.empty())
-            stream << "property " << name << " Texture2D " << NLS::Render::Resources::EscapeMaterialField(path) << "\n";
-    };
-
-    writeTextureProperty("_BaseMap", "BaseColor");
-    writeTexturePropertyWithFallback("_MetallicMap", "Metallic", "MetallicRoughness");
-    writeTexturePropertyWithFallback("_RoughnessMap", "Roughness", "MetallicRoughness");
-    writeTextureProperty("_OcclusionMap", "Occlusion");
-    writeTextureProperty("_NormalMap", "Normal");
-    writeTextureProperty("_OpacityMap", "Opacity");
-    writeTextureProperty("_EmissiveMap", "Emissive");
-    writeTextureProperty("_SpecularMap", "Specular");
-
+    addTexture("_BaseMap", "BaseColor");
+    addTexture("_MetallicMap", "Metallic", "MetallicRoughness");
+    addTexture("_RoughnessMap", "Roughness", "MetallicRoughness");
+    addTexture("_OcclusionMap", "Occlusion");
+    addTexture("_NormalMap", "Normal");
+    addTexture("_OpacityMap", "Opacity");
+    addTexture("_EmissiveMap", "Emissive");
+    addTexture("_SpecularMap", "Specular");
     if (material.alphaMode == MaterialAlphaMode::Mask)
-        stream << "keyword _ALPHATEST_ON\n";
-    if (FindTextureSlot(material, "Normal") != nullptr)
-        stream << "keyword _NORMALMAP\n";
+        definition.staticParameters["_ALPHATEST_ON"] = true;
+    if (FindTextureSlot(material, "Normal"))
+        definition.staticParameters["_NORMALMAP"] = true;
 
-    auto writeTextureSlotOverride = [&stream](const ConvertedMaterialTextureSlot& slot, const std::string& shaderPropertyName)
+    const auto addSampler = [&](const char* sourceSlot, const char* property)
     {
-        stream << "textureSlot " << shaderPropertyName
-            << " texture=" << NLS::Render::Resources::EscapeMaterialField(slot.textureKey)
-            << " resourcePath=" << NLS::Render::Resources::EscapeMaterialField(slot.textureResourcePath)
-            << " colorSpace=" << ColorSpaceName(slot.colorSpace)
-            << " wrapS=" << slot.sampler.wrapS
-            << " wrapT=" << slot.sampler.wrapT
-            << " minFilter=" << slot.sampler.minFilter
-            << " magFilter=" << slot.sampler.magFilter
-            << "\n";
-    };
-    auto writeTextureSlotOverrideForSourceSlot = [&](const std::string& sourceSlot, const std::string& shaderPropertyName)
-    {
-        if (const auto* slot = FindTextureSlot(material, sourceSlot))
-            writeTextureSlotOverride(*slot, shaderPropertyName);
-    };
-
-    writeTextureSlotOverrideForSourceSlot("BaseColor", "_BaseMap");
-    writeTextureSlotOverrideForSourceSlot("Metallic", "_MetallicMap");
-    writeTextureSlotOverrideForSourceSlot("Roughness", "_RoughnessMap");
-    writeTextureSlotOverrideForSourceSlot("MetallicRoughness", "_MetallicMap");
-    writeTextureSlotOverrideForSourceSlot("MetallicRoughness", "_RoughnessMap");
-    writeTextureSlotOverrideForSourceSlot("Occlusion", "_OcclusionMap");
-    writeTextureSlotOverrideForSourceSlot("Normal", "_NormalMap");
-    writeTextureSlotOverrideForSourceSlot("Opacity", "_OpacityMap");
-    writeTextureSlotOverrideForSourceSlot("Emissive", "_EmissiveMap");
-    writeTextureSlotOverrideForSourceSlot("Specular", "_SpecularMap");
-
-    for (const auto& slot : material.textureSlots)
-    {
-        const bool mappedToShaderProperty =
-            slot.slot == "BaseColor" ||
-            slot.slot == "Metallic" ||
-            slot.slot == "Roughness" ||
-            slot.slot == "MetallicRoughness" ||
-            slot.slot == "Occlusion" ||
-            slot.slot == "Normal" ||
-            slot.slot == "Opacity" ||
-            slot.slot == "Emissive" ||
-            slot.slot == "Specular";
-        if (!mappedToShaderProperty)
-            writeTextureSlotOverride(slot, slot.slot);
-    }
-    for (const auto& factor : material.factors)
-    {
-        stream << "factor " << factor.name << " ";
-        if (factor.hasScalar)
+        const auto* slot = FindTextureSlot(material, sourceSlot);
+        if (!slot)
+            return;
+        const auto wrap = [](std::string_view value)
         {
-            stream << FormatDouble(factor.scalar);
-        }
-        else
-        {
-            for (size_t index = 0u; index < factor.values.size(); ++index)
-            {
-                if (index > 0u)
-                    stream << ' ';
-                stream << FormatDouble(factor.values[index]);
-            }
-        }
-        stream << "\n";
-    }
-    return stream.str();
-}
-
-std::string MakeMaterialArtifactHashName(const ConvertedMaterialArtifact& material)
-{
-    constexpr uint64_t offset = 1469598103934665603ull;
-    constexpr uint64_t prime = 1099511628211ull;
-
-    uint64_t hash = offset;
-    const auto append = [&hash](const std::string_view value)
-    {
-        for (const auto character : value)
-        {
-            hash ^= static_cast<unsigned char>(character);
-            hash *= prime;
-        }
-        hash ^= 0xffu;
-        hash *= prime;
+            if (value == "ClampToEdge") return TextureWrap::ClampToEdge;
+            if (value == "MirrorRepeat") return TextureWrap::MirrorRepeat;
+            if (value == "ClampToBorder") return TextureWrap::ClampToBorder;
+            return TextureWrap::Repeat;
+        };
+        SamplerDesc sampler;
+        sampler.wrapU = wrap(slot->sampler.wrapS);
+        sampler.wrapV = sampler.wrapW = wrap(slot->sampler.wrapT);
+        sampler.minFilter = slot->sampler.minFilter == "Nearest" ? TextureFilter::Nearest : TextureFilter::Linear;
+        sampler.magFilter = slot->sampler.magFilter == "Nearest" ? TextureFilter::Nearest : TextureFilter::Linear;
+        definition.samplerOverrides[std::string("sampler") + property] = sampler;
     };
-
-    append(material.subAssetKey);
-    append(material.displayName);
-    append(material.serializedPayload);
-
-    std::ostringstream stream;
-    stream << std::hex << std::setfill('0') << std::setw(16) << hash;
-    return stream.str();
+    addSampler("BaseColor", "_BaseMap");
+    addSampler("Metallic", "_MetallicMap");
+    addSampler("Roughness", "_RoughnessMap");
+    addSampler("MetallicRoughness", "_MetallicMap");
+    addSampler("MetallicRoughness", "_RoughnessMap");
+    addSampler("Occlusion", "_OcclusionMap");
+    addSampler("Normal", "_NormalMap");
+    addSampler("Opacity", "_OpacityMap");
+    addSampler("Emissive", "_EmissiveMap");
+    addSampler("Specular", "_SpecularMap");
 }
 
 void ConvertGltf(
@@ -948,27 +847,40 @@ ConvertedMaterialArtifact ConvertImportedSceneMaterial(
         break;
     }
 
-    result.serializedPayload = SerializeMaterial(result, context);
+    BuildMaterialDefinition(result, context, *result.definition);
     return result;
 }
 
-std::vector<NLS::Core::Assets::ArtifactPayload> BuildMaterialArtifactPayloads(
-    const std::vector<ConvertedMaterialArtifact>& materials)
+bool BuildMaterialArtifactPayloads(
+    const std::vector<ConvertedMaterialArtifact>& materials, Core::AssetId sourceAssetId,
+    std::vector<Core::ArtifactPayload>& payloads, std::string& error)
 {
-    std::vector<NLS::Core::Assets::ArtifactPayload> payloads;
-    payloads.reserve(materials.size());
+    std::vector<Core::ArtifactPayload> compiled;
+    compiled.reserve(materials.size());
     for (const auto& material : materials)
     {
-        std::vector<uint8_t> bytes(material.serializedPayload.begin(), material.serializedPayload.end());
-        payloads.push_back({
-            material.subAssetKey,
-            NLS::Core::Assets::ArtifactType::Material,
-            "material",
-            material.displayName,
-            std::filesystem::path("materials") / MakeMaterialArtifactHashName(material),
-            std::move(bytes)
-        });
+        if (!material.definition)
+        {
+            error = "Converted material has no asset definition";
+            return false;
+        }
+        MaterialAsset definition;
+        definition.CopyAuthoringStateFrom(*material.definition);
+        definition.identity.guid = sourceAssetId.ToString();
+        definition.identity.subAssetKey = material.subAssetKey;
+        Core::ArtifactPayload payload;
+        if (!EncodeMaterialDefinitionArtifact(definition, sourceAssetId,
+                Core::MakeAssetTypeId("material"), "material", MaterialAsset::DefinitionSchemaVersion,
+                payload, error))
+            return false;
+        payload.subAssetKey = material.subAssetKey;
+        payload.displayName = material.displayName;
+        payload.relativePath = std::filesystem::path("materials") /
+            Core::BuildArtifactStorageFileName(payload.payload.data(), payload.payload.size());
+        compiled.push_back(std::move(payload));
     }
-    return payloads;
+    payloads = std::move(compiled);
+    error.clear();
+    return true;
 }
 }

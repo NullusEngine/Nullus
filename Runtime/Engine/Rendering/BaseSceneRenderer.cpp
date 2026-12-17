@@ -1,7 +1,10 @@
+﻿#include "Rendering/SortingGroupCapture.h"
+#include "Containers/Map.h"
 #include <Rendering/Data/LightingDescriptor.h>
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <cstdlib>
 #include <chrono>
 #include <exception>
 #include <filesystem>
@@ -18,11 +21,14 @@
 #include "Math/Vector4.h"
 #include "Debug/Logger.h"
 #include "Rendering/BaseSceneRenderer.h"
+#include "Rendering/FrameGraph/RdgParityCheck.h"
+
 #include <Rendering/Context/TransparentSubmission.h>
 #include "Assets/SpriteProjectSettings.h"
 #include "Rendering/SceneRenderStoreRegistry.h"
 #include "Rendering/SceneProxySourceRegistry.h"
 #include "Rendering/Assets/DistanceFieldArtifact.h"
+#include "Rendering/Assets/DistanceFieldSourceAccess.h"
 #include "Rendering/EngineDrawableDescriptor.h"
 #include "Rendering/EngineFrameObjectBindingProvider.h"
 #include "Rendering/LargeSceneSettings.h"
@@ -31,11 +37,13 @@
 #include "Rendering/SceneOcclusion.h"
 #include "Rendering/ParticleSpriteMaterial.h"
 #include "Rendering/SceneVisibilityPipeline.h"
+#include "Rendering/SceneObjectIndexAllocator.h"
 #include "Core/ResourceManagement/MaterialManager.h"
 #include "Core/ResourceManagement/ShaderManager.h"
 #include "Core/ResourceManagement/TextureManager.h"
 #include "Core/ServiceLocator.h"
-#include "Assets/ArtifactDatabase.h"
+#include "Assets/ImportedAssetDB.h"
+#include "Serialize/PathNamePersistentManager.h"
 #include "Assets/ArtifactManifest.h"
 #include "Rendering/Context/DriverAccess.h"
 #include "Rendering/Context/RenderScenePackageBuilder.h"
@@ -47,6 +55,7 @@
 #include "Rendering/Data/ObjectDataLimits.h"
 #include "Rendering/Settings/EngineDiagnosticsSettings.h"
 #include "Rendering/Resources/Material.h"
+#include "Rendering/Assets/MaterialAsset.h"
 #include "Rendering/Resources/Mesh.h"
 #include "Rendering/Resources/Shader.h"
 #include "Profiling/Profiler.h"
@@ -54,7 +63,7 @@
 #include "Components/TransformComponent.h"
 #include "SceneSystem/Scene.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 namespace
 {
@@ -72,7 +81,7 @@ namespace
 
 		struct LoadedSceneFallbackShader
 		{
-			NLS::Render::Resources::Shader* shader = nullptr;
+			NLS::Render::Shader* shader = nullptr;
 			std::string resourcePath;
 		};
 
@@ -96,9 +105,9 @@ namespace
 			return mutex;
 		}
 
-		std::unordered_map<const BaseSceneRenderer*, VisibleMaterialTexturePumpState>& VisibleMaterialTexturePumpStates()
+		NLS::Map<const BaseSceneRenderer*, VisibleMaterialTexturePumpState, NLS::Base::AllocationCategory::Rendering>& VisibleMaterialTexturePumpStates()
 		{
-			static std::unordered_map<const BaseSceneRenderer*, VisibleMaterialTexturePumpState> states;
+			static NLS::Map<const BaseSceneRenderer*, VisibleMaterialTexturePumpState, NLS::Base::AllocationCategory::Rendering> states;
 			return states;
 		}
 
@@ -158,7 +167,7 @@ namespace
 			key.rfind("shader:standardpbr/forward#", 0u) == 0u;
 	}
 
-	bool IsDefaultSceneFallbackShader(const NLS::Render::Resources::Shader& shader)
+	bool IsDefaultSceneFallbackShader(const NLS::Render::Shader& shader)
 	{
 		if (!shader.GetShaderLabPassState().has_value())
 			return false;
@@ -171,10 +180,10 @@ namespace
 
 	LoadedSceneFallbackShader ResolveLoadedSceneFallbackShader()
 	{
-		if (!NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::ShaderManager>())
+		if (!NLS::Core::ServiceLocator::Contains<NLS::Core::ShaderManager>())
 			return {};
 
-		auto& shaderManager = NLS_SERVICE(NLS::Core::ResourceManagement::ShaderManager);
+		auto& shaderManager = NLS_SERVICE(NLS::Core::ShaderManager);
 		for (const auto& [resourcePath, shader] : shaderManager.GetResources())
 		{
 			if (shader != nullptr && IsDefaultSceneFallbackShader(*shader))
@@ -184,10 +193,10 @@ namespace
 		return {};
 	}
 
-		bool IsStandardPbrForwardArtifactRecord(const NLS::Core::Assets::ArtifactDatabaseRecord& record)
+		bool IsStandardPbrForwardArtifactRecord(const NLS::Core::ArtifactDatabaseRecord& record)
 		{
-			if (record.status != NLS::Core::Assets::ArtifactRecordStatus::UpToDate ||
-				record.artifactType != NLS::Core::Assets::ArtifactType::Shader ||
+			if (record.status != NLS::Core::ArtifactRecordStatus::UpToDate ||
+				record.artifactType != NLS::Core::ArtifactType::Shader ||
 				record.targetPlatform != "editor" ||
 				record.artifactPath.empty())
 			{
@@ -201,7 +210,7 @@ namespace
 	}
 
 	std::filesystem::path ResolveProjectRootFromShaderManager(
-		const NLS::Core::ResourceManagement::ShaderManager& shaderManager)
+		const NLS::Core::ShaderManager& shaderManager)
 	{
 		const auto& projectAssetsPath = shaderManager.ProjectAssetsRoot();
 		if (projectAssetsPath.empty())
@@ -215,29 +224,69 @@ namespace
 		return {};
 	}
 
-	bool TryLoadDefaultSceneFallbackShaderFromArtifactDatabase(
-		NLS::Core::ResourceManagement::ShaderManager& shaderManager)
+	bool TryLoadDefaultSceneFallbackShader(
+		NLS::Core::ShaderManager& shaderManager)
 	{
-		const auto projectRoot = ResolveProjectRootFromShaderManager(shaderManager);
-		if (projectRoot.empty())
-			return false;
-
-		NLS::Core::Assets::ArtifactDatabase database;
-		if (!database.Load(projectRoot / "Library" / "ArtifactDB"))
-			return false;
-
 		std::vector<std::string> candidateArtifactPaths;
-		database.VisitRecords([&](const NLS::Core::Assets::ArtifactDatabaseRecord& record)
+        const auto* player = PathNamePersistentManager::Active();
+        bool allowDevelopmentArtifactDatabaseFallback = !player;
+        if (player || NLS::Core::ServiceLocator::Contains<AssetLoadService>())
+        {
+            const auto snapshot = player ? player->CurrentManifestSnapshot() :
+                                           NLS::Core::ServiceLocator::Get<AssetLoadService>().CurrentManifestSnapshot();
+            if (snapshot)
+            {
+                allowDevelopmentArtifactDatabaseFallback = !player && snapshot->GetManifest().targetPlatform == "editor";
+                for (const auto& entry : snapshot->GetManifest().entries)
+                {
+                    if (entry.artifactType == NLS::Core::ArtifactType::Shader && IsStandardPbrSourcePath(entry.sourcePath) && IsStandardPbrForwardSubAssetKey(entry.subAssetKey) && !entry.artifactPath.empty())
+                    {
+                        candidateArtifactPaths.push_back(
+                            std::filesystem::path(entry.artifactPath).lexically_normal().generic_string());
+                    }
+                }
+            }
+        }
+
+		// The ArtifactDB scan only supplies a development fallback when the active
+		// runtime manifest does not publish the engine fallback shader. Resource
+		// creation still goes through the bound manager loader when a session exists.
+		if (candidateArtifactPaths.empty() && allowDevelopmentArtifactDatabaseFallback)
 		{
-			if (IsStandardPbrForwardArtifactRecord(record))
-				candidateArtifactPaths.push_back(std::filesystem::path(record.artifactPath).lexically_normal().generic_string());
-		});
+			const auto projectRoot = ResolveProjectRootFromShaderManager(shaderManager);
+			if (projectRoot.empty())
+				return false;
+
+            NLS::Core::ImportedAssetDB database;
+            if (!database.Load(projectRoot / "Library" / "ArtifactDB"))
+				return false;
+
+			database.VisitRecords([&](const NLS::Core::ArtifactDatabaseRecord& record)
+			{
+				if (IsStandardPbrForwardArtifactRecord(record))
+					candidateArtifactPaths.push_back(
+						std::filesystem::path(record.artifactPath).lexically_normal().generic_string());
+			});
+		}
 
 		for (const auto& artifactPath : candidateArtifactPaths)
 		{
 			if (auto* shader = shaderManager.GetResource(artifactPath, true);
 				shader != nullptr && IsDefaultSceneFallbackShader(*shader))
 			{
+					// Startup can preload the old artifact before reimport updates the
+					// database. Refresh live fallbacks in place so existing materials
+					// keep valid pointers and observe the new shader generation.
+					const auto dependencySnapshot = shader->GetDependencySnapshotId();
+					for (const auto& [loadedPath, loadedShader] : shaderManager.GetResources())
+					{
+						if (loadedShader != nullptr && loadedShader != shader &&
+							IsDefaultSceneFallbackShader(*loadedShader) &&
+							(dependencySnapshot.empty() || loadedShader->GetDependencySnapshotId() != dependencySnapshot))
+						{
+							shaderManager.ReloadResource(loadedShader, artifactPath);
+						}
+					}
 				return true;
 			}
 		}
@@ -252,10 +301,10 @@ namespace
 		return static_cast<uint64_t>(std::max<int64_t>(elapsed, 1));
 	}
 
-	Render::Context::LargeSceneCullReasonDebugSnapshot ToFrameCullReasonDebugSnapshot(
+	Render::LargeSceneCullReasonDebugSnapshot ToFrameCullReasonDebugSnapshot(
 		const SceneCullReasonDebugSnapshot& source)
 	{
-		Render::Context::LargeSceneCullReasonDebugSnapshot target;
+		Render::LargeSceneCullReasonDebugSnapshot target;
 		target.frameSerial = source.frameSerial;
 		target.sceneId = source.sceneId;
 		target.primitiveCount = source.primitiveCount;
@@ -278,32 +327,32 @@ namespace
 		return target;
 	}
 
-    class PreparedPassBindingPlaceholder final : public NLS::Render::RHI::RHIBindingSet
+    class PreparedPassBindingPlaceholder final : public NLS::Render::RHIBindingSet
     {
     public:
         std::string_view GetDebugName() const override { return "PreparedPassBindingPlaceholder"; }
-        const NLS::Render::RHI::RHIBindingSetDesc& GetDesc() const override { return m_desc; }
+        const NLS::Render::RHIBindingSetDesc& GetDesc() const override { return m_desc; }
 
     private:
-        NLS::Render::RHI::RHIBindingSetDesc m_desc{};
+        NLS::Render::RHIBindingSetDesc m_desc{};
     };
 
-    const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& GetPreparedPassBindingPlaceholderInstance()
+    const std::shared_ptr<NLS::Render::RHIBindingSet>& GetPreparedPassBindingPlaceholderInstance()
     {
-        static const std::shared_ptr<NLS::Render::RHI::RHIBindingSet> kPlaceholder =
+        static const std::shared_ptr<NLS::Render::RHIBindingSet> kPlaceholder =
             std::make_shared<PreparedPassBindingPlaceholder>();
         return kPlaceholder;
     }
 
     bool IsPreparedPassBindingPlaceholder(
-        const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& bindingSet)
+        const std::shared_ptr<NLS::Render::RHIBindingSet>& bindingSet)
     {
         return bindingSet == GetPreparedPassBindingPlaceholderInstance();
     }
 
     void ResolvePreparedPassBindingPlaceholders(
-        std::vector<NLS::Render::Context::RecordedDrawCommandInput>& drawCommands,
-        const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& resolvedBindingSet)
+        std::vector<NLS::Render::RecordedDrawCommandInput>& drawCommands,
+        const std::shared_ptr<NLS::Render::RHIBindingSet>& resolvedBindingSet)
     {
         for (auto& drawCommand : drawCommands)
         {
@@ -313,8 +362,8 @@ namespace
     }
 
 	void ResolvePreparedPassBindingPlaceholders(
-		std::vector<NLS::Render::Context::RecordedDrawCommandInput>& drawCommands,
-		const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& resolvedBindingSet,
+		std::vector<NLS::Render::RecordedDrawCommandInput>& drawCommands,
+		const std::shared_ptr<NLS::Render::RHIBindingSet>& resolvedBindingSet,
 		const size_t firstDrawIndex,
         const size_t lastDrawIndex)
     {
@@ -331,50 +380,13 @@ namespace
     }
 
     void ClearPreparedPassBindingPlaceholders(
-        std::vector<NLS::Render::Context::RecordedDrawCommandInput>& drawCommands)
+        std::vector<NLS::Render::RecordedDrawCommandInput>& drawCommands)
     {
         for (auto& drawCommand : drawCommands)
         {
 			if (IsPreparedPassBindingPlaceholder(drawCommand.passBindingSet))
 				drawCommand.passBindingSet.reset();
 		}
-	}
-
-	bool TryLoadOneMissingMaterialTexture(NLS::Render::Resources::Material& material)
-	{
-		if (!NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>())
-			return false;
-
-		for (const auto& [uniformName, texturePath] : material.GetTextureResourcePaths())
-		{
-			if (texturePath.empty())
-				continue;
-
-			const auto* parameter = material.GetParameterBlock().TryGet(uniformName);
-			if (parameter != nullptr &&
-				parameter->type() == typeid(NLS::Render::Resources::Texture2D*) &&
-				std::any_cast<NLS::Render::Resources::Texture2D*>(*parameter) != nullptr)
-			{
-				continue;
-			}
-
-			auto& textureManager = NLS_SERVICE(NLS::Core::ResourceManagement::TextureManager);
-			if (auto* texture = textureManager.GetResource(texturePath, false))
-			{
-				material.Set<NLS::Render::Resources::Texture2D*>(uniformName, texture);
-				return true;
-			}
-
-			if (auto* texture = textureManager.RequestAsyncArtifact(texturePath))
-			{
-				material.Set<NLS::Render::Resources::Texture2D*>(uniformName, texture);
-				return true;
-			}
-
-			return false;
-		}
-
-		return false;
 	}
 
 		struct VisibleMaterialTexturePumpBudget
@@ -400,15 +412,17 @@ namespace
 		VisibleMaterialTexturePumpStepResult PumpOneVisibleMaterialTexture(
 			BaseSceneRenderer::SceneDrawables& drawables,
 			size_t& cursor,
-			VisibleMaterialTexturePumpBudget& budget)
+			VisibleMaterialTexturePumpBudget& budget,
+			const std::function<bool(NLS::Render::Material&)>& tryLoadTexture)
 		{
 			if (drawables.empty() || VisibleMaterialTexturePumpBudgetExpired(budget))
 				return { false, drawables.empty(), 0u };
 
 			cursor %= drawables.size();
 			const size_t startingCursor = cursor;
-			size_t inspectedThisStep = 0u;
-			do
+            size_t inspectedThisStep = 0u;
+            const NLS::Render::Material* lastInspected = nullptr;
+            do
 			{
 				if (VisibleMaterialTexturePumpBudgetExpired(budget))
 					return { false, false, inspectedThisStep };
@@ -417,9 +431,13 @@ namespace
 				cursor = (cursor + 1u) % drawables.size();
 				++budget.inspectedMaterials;
 				++inspectedThisStep;
-				if (drawable.material != nullptr && TryLoadOneMissingMaterialTexture(*drawable.material))
-					return { true, false, inspectedThisStep };
-			} while (cursor != startingCursor);
+                if (drawable.material && drawable.material != lastInspected)
+                {
+                    lastInspected = drawable.material;
+                    if (tryLoadTexture(*drawable.material))
+                        return {true, false, inspectedThisStep};
+                }
+            } while (cursor != startingCursor);
 
 			return { false, true, inspectedThisStep };
 		}
@@ -476,7 +494,7 @@ namespace
 		return hash != 0u ? hash : 1u;
 	}
 
-	uint64_t HashCameraViewCompatibility(const NLS::Render::Entities::Camera& camera)
+	uint64_t HashCameraViewCompatibility(const NLS::Render::Camera& camera)
 	{
 		size_t seed = 0u;
 		HashFloat(seed, camera.GetNear());
@@ -488,14 +506,14 @@ namespace
 		return hash != 0u ? hash : 1u;
 	}
 
-	uint64_t ResolveDepthFormatKey(const NLS::Render::Data::FrameDescriptor& frameDescriptor)
+	uint64_t ResolveDepthFormatKey(const NLS::Render::FrameDescriptor& frameDescriptor)
 	{
 		if (frameDescriptor.outputDepthStencilTexture != nullptr)
 			return static_cast<uint64_t>(frameDescriptor.outputDepthStencilTexture->GetDesc().format);
-		return static_cast<uint64_t>(NLS::Render::FrameGraph::kDeferredGBufferDepthFormat);
+		return static_cast<uint64_t>(NLS::Render::kDeferredGBufferDepthFormat);
 	}
 
-	uint64_t BuildHZBViewKey(const NLS::Render::Data::FrameDescriptor& frameDescriptor)
+	uint64_t BuildHZBViewKey(const NLS::Render::FrameDescriptor& frameDescriptor)
 	{
 		size_t seed = 0u;
 		HashCombine(seed, static_cast<size_t>(frameDescriptor.renderWidth));
@@ -610,7 +628,7 @@ namespace
 	}
 
 	void MergeStreamingTelemetry(
-		NLS::Render::Data::LargeSceneTelemetry& target,
+		NLS::Render::LargeSceneTelemetry& target,
 		const StreamingResidencyPlan& plan,
 		const StreamingCommitResult& commit)
 	{
@@ -625,77 +643,26 @@ namespace
 		target.residentGpuBytes = commit.telemetry.residentGpuBytes;
 	}
 
-	RepresentationResidencySnapshot BuildRepresentationResidencySnapshotFromStreamingCommit(
-		const StreamingResidencyPlan& plan,
-		const StreamingCommitResult& commit)
-	{
-		RepresentationResidencySnapshot snapshot;
-		std::unordered_map<uint64_t, const StreamingResourceDependency*> dependencyById;
-		dependencyById.reserve(plan.dependencyClosure.size());
-		for (const auto& dependency : plan.dependencyClosure)
-			dependencyById[dependency.dependencyId] = &dependency;
-
-		std::unordered_map<uint64_t, ResidencyTicketState> stateByDependency;
-		stateByDependency.reserve(commit.tickets.size());
-		for (const auto& ticket : commit.tickets)
-			stateByDependency[ticket.dependencyId] = ticket.state;
-
-		for (const auto& binding : plan.primitiveDependencyBindings)
-		{
-			const auto stateIt = stateByDependency.find(binding.dependencyId);
-			const auto dependencyIt = dependencyById.find(binding.dependencyId);
-			if (stateIt == stateByDependency.end() || dependencyIt == dependencyById.end())
-				continue;
-
-			const bool resident =
-				stateIt->second == ResidencyTicketState::Resident ||
-				stateIt->second == ResidencyTicketState::VisibleResident;
-			const bool hlodProxy =
-				dependencyIt->second->source == StreamingDependencySource::HLOD ||
-				dependencyIt->second->resourceType == StreamingResourceType::HLODProxy;
-			if (!resident)
-			{
-				snapshot.MarkNotResident(binding.primitive);
-				continue;
-			}
-
-			if (hlodProxy)
-				snapshot.MarkHLODProxyReady(binding.primitive);
-			else
-				snapshot.MarkReady(binding.primitive);
-		}
-
-		return snapshot;
-	}
-
-	void MergeRepresentationResidencySnapshot(
-		RepresentationResidencySnapshot& target,
-		const RepresentationResidencySnapshot& source)
-	{
-		for (const auto handle : source.fallbackPrimitiveResources)
-			target.MarkFallback(handle);
-		for (const auto handle : source.readyPrimitiveResources)
-			target.MarkReady(handle);
-		for (const auto handle : source.readyHLODProxyResources)
-			target.MarkHLODProxyReady(handle);
-		for (const auto handle : source.notResidentResources)
-			target.MarkNotResident(handle);
-	}
 
 }
 
-using namespace Components;
-using RenderMaterial = Render::Resources::Material;
-using RenderMesh = Render::Resources::Mesh;
-using LightingDescriptor = Render::Data::LightingDescriptor;
+using RenderMaterial = Render::Material;
+using RenderMesh = Render::Mesh;
+using LightingDescriptor = Render::LightingDescriptor;
 
-BaseSceneRenderer::BaseSceneRenderer(Render::Context::Driver& p_driver)
-	: Render::Core::CompositeRenderer(p_driver)
+BaseSceneRenderer::BaseSceneRenderer(Render::Driver& p_driver)
+	: Render::CompositeRenderer(p_driver)
 {
 	SetFrameObjectBindingProvider(std::make_unique<EngineFrameObjectBindingProvider>(*this));
 	m_lightGridPrepass = std::make_shared<LightGridPrepass>(p_driver);
 	m_sceneLightingProvider = std::make_unique<SceneLightingProvider>();
 	m_renderSceneLightingProvider = std::make_unique<SceneLightingProvider>();
+
+	// Opt-in RDG execution ownership, driven by NLS_RDG_EXECUTION_AUTHORITATIVE.
+	// Called here because every scene renderer derives from this base, so both the
+	// deferred and forward paths see the same switch without duplicating it. An
+	// unset variable leaves the legacy plan in full control, which is the default.
+	Render::ApplyRdgExecutionAuthoritativeFromEnvironment();
 }
 
 BaseSceneRenderer::~BaseSceneRenderer()
@@ -710,6 +677,138 @@ BaseSceneRenderer::~BaseSceneRenderer()
 	// lock a mutex inside freed memory.
 	m_sceneParseCaptureLifetime.reset();
 	ForgetVisibleMaterialTexturePumpState(*this);
+	if (Core::ServiceLocator::Contains<AssetLoadService>())
+	{
+		auto& assets = Core::ServiceLocator::Get<AssetLoadService>();
+		for (auto& [key, pending] : m_pendingMaterialTextureLoads)
+		{
+			(void)key;
+			assets.CancelAsync(pending.request);
+		}
+	}
+	m_pendingMaterialTextureLoads.clear();
+}
+
+bool BaseSceneRenderer::TryLoadOneMissingMaterialTexture(Material& material)
+{
+	for (const auto& [uniformName, texturePath] : material.GetTextureResourcePaths())
+	{
+		if (texturePath.empty() || texturePath == "white" || texturePath == "black" || texturePath == "bump")
+			continue;
+		const auto* parameter = material.GetParameterBlock().TryGet(uniformName);
+		if (parameter == nullptr || parameter->type() != typeid(Render::Texture2D*))
+			continue;
+		if (std::any_cast<Render::Texture2D*>(*parameter) != nullptr)
+			continue;
+
+        if (!Core::ServiceLocator::Contains<Core::TextureManager>())
+            return false;
+        auto& textureManager = Core::ServiceLocator::Get<Core::TextureManager>();
+        if (auto pin = textureManager.PinArtifactResource(texturePath))
+        {
+			material.SetOwnedTexture2D(uniformName, pin.Share());
+			return true;
+		}
+        if (!Core::ServiceLocator::Contains<AssetLoadService>())
+            return false;
+        auto* assets = &Core::ServiceLocator::Get<AssetLoadService>();
+        const auto snapshot = assets->CurrentManifestSnapshot();
+		if (!snapshot)
+			return false;
+
+		Core::AssetReference reference;
+		if (const auto& definition = material.GetAssetData())
+		{
+			const auto found = std::find_if(definition->parameters.begin(), definition->parameters.end(),
+				[&](const auto& candidate) { return candidate.name == uniformName; });
+			if (found != definition->parameters.end())
+				reference = found->textureReference;
+		}
+		if (reference.Empty())
+			reference = Core::AssetReference::Parse(texturePath);
+
+		std::string key = material.GetAssetData()
+			? material.GetAssetData()->identity.Key()
+			: std::to_string(reinterpret_cast<uintptr_t>(&material));
+		key += "#" + uniformName + "=" + texturePath;
+		auto& pending = m_pendingMaterialTextureLoads[key];
+		if (pending.snapshot != snapshot)
+		{
+			assets->CancelAsync(pending.request);
+			pending = {};
+			pending.snapshot = snapshot;
+		}
+		if (pending.failed)
+			return false;
+
+		if (!pending.request)
+		{
+			const RuntimeAssetManifestEntry* entry = nullptr;
+			if (!reference.guid.empty())
+			{
+				if (const auto guid = Guid::TryParse(reference.guid); guid && guid->IsValid())
+				{
+					const Core::AssetId id(*guid);
+					entry = reference.subAssetKey.empty()
+						? snapshot->ResolvePrimary(id)
+						: snapshot->Resolve({id, reference.subAssetKey});
+				}
+			}
+			else if (!reference.path.empty())
+			{
+				entry = snapshot->ResolveSourcePath(reference.path, Core::ArtifactType::Texture);
+				if (!entry && reference.path.starts_with("Assets/"))
+					entry = snapshot->ResolveSourcePath(std::string_view(reference.path).substr(7u), Core::ArtifactType::Texture);
+				if (!entry)
+					entry = snapshot->ResolveArtifactPath(reference.path);
+			}
+			else
+			{
+				entry = snapshot->ResolveSourcePath(texturePath, Core::ArtifactType::Texture);
+				if (!entry && texturePath.starts_with("Assets/"))
+					entry = snapshot->ResolveSourcePath(std::string_view(texturePath).substr(7u), Core::ArtifactType::Texture);
+				if (!entry)
+					entry = snapshot->ResolveArtifactPath(texturePath);
+			}
+			if (!entry || entry->artifactType != Core::ArtifactType::Texture)
+			{
+				pending.failed = true;
+				return false;
+			}
+
+			AssetLoadError error;
+			pending.request = assets->LoadAsync<Render::Texture2D>({entry->assetId, entry->subAssetKey}, error,
+				"scene-material-texture:" + key, snapshot);
+			if (!pending.request)
+			{
+				pending.failed = error.code != AssetLoadErrorCode::AsyncUnavailable;
+				return false;
+			}
+		}
+
+		Core::ResourceHandle<Render::Texture2D> texture;
+		AssetLoadError error;
+		const auto status = assets->PollAsync(pending.request, texture, error);
+		if (status == AssetAsyncStatus::Failed)
+		{
+			if (error.code == AssetLoadErrorCode::SnapshotChanged ||
+				error.code == AssetLoadErrorCode::AsyncUnavailable)
+				m_pendingMaterialTextureLoads.erase(key);
+			else
+				pending.failed = true;
+			return false;
+		}
+		if (status != AssetAsyncStatus::Ready)
+			return false;
+
+		auto pin = texture.Pin();
+		if (!pin)
+			return false;
+		material.SetOwnedTexture2D(uniformName, pin.Share());
+		m_pendingMaterialTextureLoads.erase(key);
+		return true;
+	}
+	return false;
 }
 
 BaseSceneRenderer::SceneParseCaptureDropper BaseSceneRenderer::MakeSceneParseCaptureDropper(
@@ -724,24 +823,23 @@ BaseSceneRenderer::SceneParseCaptureDropper BaseSceneRenderer::MakeSceneParseCap
 }
 
 bool BaseSceneRenderer::PreloadSceneFallbackShader(
-	NLS::Core::ResourceManagement::ShaderManager& shaderManager,
+	NLS::Core::ShaderManager& shaderManager,
 	const bool logWarningOnFailure)
 {
+	if (TryLoadDefaultSceneFallbackShader(shaderManager))
+		return true;
 	for (const auto& [resourcePath, shader] : shaderManager.GetResources())
 	{
 		if (shader != nullptr && IsDefaultSceneFallbackShader(*shader))
 			return true;
 	}
 
-	if (TryLoadDefaultSceneFallbackShaderFromArtifactDatabase(shaderManager))
-		return true;
-
 	if (logWarningOnFailure)
 		NLS_LOG_WARNING("BaseSceneRenderer has no loaded StandardPBR Forward ShaderLab artifact fallback shader; scene objects without explicit materials may be skipped until a default material or imported shader artifact is loaded.");
 	return false;
 }
 
-void BaseSceneRenderer::BeginFrame(const Render::Data::FrameDescriptor& p_frameDescriptor)
+void BaseSceneRenderer::BeginFrame(const Render::FrameDescriptor& p_frameDescriptor)
 {
 	NLS_PROFILE_SCOPE();
 	NLS_ASSERT(HasDescriptor<SceneDescriptor>(), "Cannot find SceneDescriptor attached to this renderer");
@@ -764,7 +862,7 @@ void BaseSceneRenderer::BeginFrame(const Render::Data::FrameDescriptor& p_frameD
 
 	auto viewFrame = p_frameDescriptor;
     viewFrame.applyToneMapping = sceneDescriptor.viewOptions.postProcessing;
-	Render::Core::CompositeRenderer::BeginFrame(viewFrame);
+	Render::CompositeRenderer::BeginFrame(viewFrame);
 	if (!IsFrameActive())
 		return;
 
@@ -772,7 +870,7 @@ void BaseSceneRenderer::BeginFrame(const Render::Data::FrameDescriptor& p_frameD
 		SetPendingRenderFramePacket(packet.value());
 }
 
-void BaseSceneRenderer::BeginFrameForBackgroundPreview(const Render::Data::FrameDescriptor& p_frameDescriptor)
+void BaseSceneRenderer::BeginFrameForBackgroundPreview(const Render::FrameDescriptor& p_frameDescriptor)
 {
 	NLS_PROFILE_SCOPE();
 	NLS_ASSERT(HasDescriptor<SceneDescriptor>(), "Cannot find SceneDescriptor attached to this renderer");
@@ -784,7 +882,7 @@ void BaseSceneRenderer::BeginFrameForBackgroundPreview(const Render::Data::Frame
 
 	auto viewFrame = p_frameDescriptor;
     viewFrame.applyToneMapping = sceneDescriptor.viewOptions.postProcessing;
-	Render::Core::CompositeRenderer::BeginFrameForBackgroundPreview(viewFrame);
+	Render::CompositeRenderer::BeginFrameForBackgroundPreview(viewFrame);
 	if (!IsFrameActive())
 		return;
 
@@ -792,9 +890,9 @@ void BaseSceneRenderer::BeginFrameForBackgroundPreview(const Render::Data::Frame
 		SetPendingRenderFramePacket(packet.value());
 }
 
-void BaseSceneRenderer::RefreshFrameBuildMetadata(Render::Context::RenderSceneBuildData& scene) const
+void BaseSceneRenderer::RefreshFrameBuildMetadata(Render::RenderSceneBuildData& scene) const
 {
-	if (!NLS::Render::Context::RenderingThreadSystem::IsInRenderingThread())
+	if (!NLS::Render::RenderingThreadSystem::IsInRenderingThread())
 		throw std::logic_error("Scene build metadata requires the Render Thread");
 	scene.sceneGameObjectCount = m_renderSceneGameObjectCount;
 	const auto lighting = m_renderSceneLightingProvider->ReadPublishedLightingDescriptor();
@@ -807,7 +905,7 @@ void BaseSceneRenderer::RefreshFrameBuildMetadata(Render::Context::RenderSceneBu
 }
 
 void BaseSceneRenderer::RefreshSceneBuildVisibility(
-	Render::Context::RenderSceneBuildData& snapshot,
+	Render::RenderSceneBuildData& snapshot,
 	const AllDrawables& drawables)
 {
 	snapshot.visibleOpaqueDrawCount = static_cast<uint64_t>(drawables.opaques.size());
@@ -855,21 +953,21 @@ std::vector<NLS::InstanceID> BaseSceneRenderer::GetEditorInspectionRoots() const
 	return {};
 }
 
-const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& BaseSceneRenderer::GetLightGridGraphicsPassBindingSet() const
+const std::shared_ptr<NLS::Render::RHIBindingSet>& BaseSceneRenderer::GetLightGridGraphicsPassBindingSet() const
 {
-	static const std::shared_ptr<NLS::Render::RHI::RHIBindingSet> kNullBindingSet{};
+	static const std::shared_ptr<NLS::Render::RHIBindingSet> kNullBindingSet{};
 	return m_lightGridPrepass != nullptr
 		? m_lightGridPrepass->GetGraphicsPassBindingSet()
 		: kNullBindingSet;
 }
 
-NLS::Render::FrameGraph::LightGridCompileContext BaseSceneRenderer::BuildLightGridCompileContext(
+NLS::Render::LightGridCompileContext BaseSceneRenderer::BuildLightGridCompileContext(
 	const bool hasSkyboxTexture) const
 {
 	return BuildLightGridCompileContext(hasSkyboxTexture, false);
 }
 
-NLS::Render::FrameGraph::LightGridCompileContext BaseSceneRenderer::BuildLightGridCompileContext(
+NLS::Render::LightGridCompileContext BaseSceneRenderer::BuildLightGridCompileContext(
 	const bool hasSkyboxTexture,
 	const bool suppressCompute) const
 {
@@ -877,7 +975,7 @@ NLS::Render::FrameGraph::LightGridCompileContext BaseSceneRenderer::BuildLightGr
 	// Live path: the caller runs on the game thread, so m_frameDescriptor is stable
 	// for the duration of this copy.
 	const auto frameSnapshot =
-		NLS::Render::FrameGraph::CaptureExternalSceneOutputSnapshot(GetFrameDescriptor());
+		NLS::Render::CaptureExternalSceneOutputSnapshot(GetFrameDescriptor());
 	return BuildLightGridCompileContextFromFrame(
 		frameSnapshot,
 		CaptureLightGridFrameInputs(hasSkyboxTexture),
@@ -885,8 +983,8 @@ NLS::Render::FrameGraph::LightGridCompileContext BaseSceneRenderer::BuildLightGr
 		true);
 }
 
-NLS::Render::FrameGraph::LightGridCompileContext BaseSceneRenderer::BuildLightGridCompileContext(
-	const NLS::Render::FrameGraph::FrozenFrameDescriptor& frozenFrame,
+NLS::Render::LightGridCompileContext BaseSceneRenderer::BuildLightGridCompileContext(
+	const NLS::Render::FrozenFrameDescriptor& frozenFrame,
 	const bool hasSkyboxTexture,
 	const bool suppressCompute) const
 {
@@ -898,8 +996,8 @@ NLS::Render::FrameGraph::LightGridCompileContext BaseSceneRenderer::BuildLightGr
 		suppressCompute);
 }
 
-NLS::Render::FrameGraph::LightGridCompileContext BaseSceneRenderer::BuildLightGridCompileContext(
-	const NLS::Render::FrameGraph::FrozenFrameDescriptor& frozenFrame,
+NLS::Render::LightGridCompileContext BaseSceneRenderer::BuildLightGridCompileContext(
+	const NLS::Render::FrozenFrameDescriptor& frozenFrame,
 	const LightGridFrameCapture& capture,
 	const bool suppressCompute) const
 {
@@ -921,18 +1019,22 @@ NLS::Render::FrameGraph::LightGridCompileContext BaseSceneRenderer::BuildLightGr
 	return context;
 }
 
-NLS::Render::FrameGraph::LightGridCompileContext BaseSceneRenderer::BuildLightGridCompileContextFromFrame(
-	const NLS::Render::Data::FrameDescriptor& frameSnapshot,
+NLS::Render::LightGridCompileContext BaseSceneRenderer::BuildLightGridCompileContextFromFrame(
+	const NLS::Render::FrameDescriptor& frameSnapshot,
 	const LightGridFrameCapture& capture,
 	const bool suppressCompute,
 	const bool keyedByLiveCamera) const
 {
 	const bool hasSkyboxTexture = capture.hasSkyboxTexture;
-	if (!NLS::Render::Context::DriverRendererAccess::IsLightGridEnabled(m_driver) || suppressCompute)
+	LightGridPrepass::PreparedFrameInputs fallbackInputs;
+	fallbackInputs.hasSkyboxTexture = hasSkyboxTexture;
+	const auto& lightInputs = capture.frameInputs.has_value() ? *capture.frameInputs : fallbackInputs;
+	if (!NLS::Render::DriverRendererAccess::IsLightGridEnabled(m_driver) || suppressCompute ||
+		!LightGridPrepass::ShouldUseClusteredLighting(frameSnapshot, lightInputs))
 	{
 		if (m_lightGridPrepass != nullptr)
-			m_lightGridPrepass->EnsureFallbackGraphicsPassBindingSet(frameSnapshot, hasSkyboxTexture);
-		return NLS::Render::FrameGraph::BuildLightGridCompileContext(
+			m_lightGridPrepass->EnsureFallbackGraphicsPassBindingSet(frameSnapshot, lightInputs);
+		return NLS::Render::BuildLightGridCompileContext(
 			frameSnapshot,
 			{},
 			GetLightGridGraphicsPassBindingSet());
@@ -942,7 +1044,7 @@ NLS::Render::FrameGraph::LightGridCompileContext BaseSceneRenderer::BuildLightGr
 	if (IsLightGridCompileContextCacheHit(frameSnapshot, hasSkyboxTexture, keyedByLiveCamera))
 		return m_lightGridCompileContextCache.context;
 
-	NLS::Render::FrameGraph::PreparedComputeDispatchSource preparedComputeSource;
+	NLS::Render::PreparedComputeDispatchSource preparedComputeSource;
 	try
 	{
 		const auto preparedComputeRequest = LightGridPrepass::BuildPreparedComputeRequest(
@@ -953,7 +1055,7 @@ NLS::Render::FrameGraph::LightGridCompileContext BaseSceneRenderer::BuildLightGr
 	}
 	catch (const std::exception& exception)
 	{
-		if (NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
+		if (NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
 		{
 			NLS_LOG_WARNING(
 				std::string("[BaseSceneRenderer] Light grid compile context falling back after exception: ") +
@@ -962,13 +1064,13 @@ NLS::Render::FrameGraph::LightGridCompileContext BaseSceneRenderer::BuildLightGr
 	}
 	catch (...)
 	{
-		if (NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
+		if (NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
 			NLS_LOG_WARNING("[BaseSceneRenderer] Light grid compile context falling back after unknown exception.");
 	}
 	if (GetLightGridGraphicsPassBindingSet() == nullptr && m_lightGridPrepass != nullptr)
-		m_lightGridPrepass->EnsureFallbackGraphicsPassBindingSet(frameSnapshot, hasSkyboxTexture);
+		m_lightGridPrepass->EnsureFallbackGraphicsPassBindingSet(frameSnapshot, lightInputs);
 	auto graphicsPassBindingSet = GetLightGridGraphicsPassBindingSet();
-	auto context = NLS::Render::FrameGraph::BuildLightGridCompileContext(
+	auto context = NLS::Render::BuildLightGridCompileContext(
 		frameSnapshot,
 		std::move(preparedComputeSource),
 		std::move(graphicsPassBindingSet));
@@ -1052,7 +1154,7 @@ BaseSceneRenderer::Material* BaseSceneRenderer::ResolveDefaultSceneMaterial()
 		m_sceneFallbackShaderGeneration != shaderGeneration ||
 		m_sceneFallbackShaderResourcePath != fallbackShader.resourcePath)
 		{
-			m_sceneFallbackMaterial = std::make_unique<Render::Resources::Material>();
+			m_sceneFallbackMaterial = std::make_unique<Render::Material>();
 			m_sceneFallbackMaterial->SetShaderLabSourcePath(fallbackShader.shader->GetImportedArtifactSourcePath());
 			m_sceneFallbackMaterial->RegisterShaderLabPassShader(fallbackShader.shader);
 			const_cast<std::string&>(m_sceneFallbackMaterial->path) = ":Generated/SceneFallbackMaterial";
@@ -1096,7 +1198,7 @@ void BaseSceneRenderer::InvalidateLightGridCompileContextCache() const
 }
 
 bool BaseSceneRenderer::IsLightGridCompileContextCacheHit(
-	const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+	const NLS::Render::FrameDescriptor& frameDescriptor,
 	const bool hasSkyboxTexture,
 	const bool keyedByLiveCamera) const
 {
@@ -1114,7 +1216,7 @@ bool BaseSceneRenderer::IsLightGridCompileContextCacheHit(
 
 bool BaseSceneRenderer::AreSameLightGridFrameInputs(
 	const LightGridCompileContextCache& cached,
-	const NLS::Render::Data::FrameDescriptor& current,
+	const NLS::Render::FrameDescriptor& current,
 	const bool requireSameCameraAddress) const
 {
 	const auto& cachedFrame = cached.frameDescriptor;
@@ -1139,14 +1241,14 @@ bool BaseSceneRenderer::AreSameLightGridFrameInputs(
 		cachedFrame.outputDepthStencilView == current.outputDepthStencilView;
 }
 
-const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& BaseSceneRenderer::GetPreparedPassBindingSetPlaceholder()
+const std::shared_ptr<NLS::Render::RHIBindingSet>& BaseSceneRenderer::GetPreparedPassBindingSetPlaceholder()
 {
 	return GetPreparedPassBindingPlaceholderInstance();
 }
 
 void BaseSceneRenderer::ResolvePreparedPassBindingSetPlaceholders(
-	Render::Context::RenderScenePackage& package,
-	const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& resolvedBindingSet)
+	Render::RenderScenePackage& package,
+	const std::shared_ptr<NLS::Render::RHIBindingSet>& resolvedBindingSet)
 {
 	ResolvePreparedPassBindingPlaceholders(package.recordedDrawCommands, resolvedBindingSet);
 	for (auto& passInput : package.passCommandInputs)
@@ -1154,8 +1256,8 @@ void BaseSceneRenderer::ResolvePreparedPassBindingSetPlaceholders(
 }
 
 void BaseSceneRenderer::ResolvePreparedScenePassBindingSetPlaceholders(
-	Render::Context::RenderScenePackage& package,
-	const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& resolvedBindingSet,
+	Render::RenderScenePackage& package,
+	const std::shared_ptr<NLS::Render::RHIBindingSet>& resolvedBindingSet,
 	const uint64_t sceneDrawCount)
 {
 	const auto sceneDrawEnd = static_cast<size_t>(
@@ -1174,12 +1276,12 @@ void BaseSceneRenderer::ResolvePreparedScenePassBindingSetPlaceholders(
 	{
 		switch (passInput.kind)
 		{
-		case NLS::Render::Context::RenderPassCommandKind::Opaque:
-		case NLS::Render::Context::RenderPassCommandKind::Decal:
-		case NLS::Render::Context::RenderPassCommandKind::Skybox:
-		case NLS::Render::Context::RenderPassCommandKind::Transparent:
-		case NLS::Render::Context::RenderPassCommandKind::GBuffer:
-		case NLS::Render::Context::RenderPassCommandKind::Lighting:
+		case NLS::Render::RenderPassCommandKind::Opaque:
+		case NLS::Render::RenderPassCommandKind::Decal:
+		case NLS::Render::RenderPassCommandKind::Skybox:
+		case NLS::Render::RenderPassCommandKind::Transparent:
+		case NLS::Render::RenderPassCommandKind::GBuffer:
+		case NLS::Render::RenderPassCommandKind::Lighting:
 			ResolvePreparedPassBindingPlaceholders(passInput.recordedDrawCommands, resolvedBindingSet);
 			break;
 		default:
@@ -1191,7 +1293,7 @@ void BaseSceneRenderer::ResolvePreparedScenePassBindingSetPlaceholders(
 
 BaseSceneRenderer::BackgroundPreviewDrawPrewarmResult
 BaseSceneRenderer::PrewarmBackgroundPreviewDraws(
-	const Render::Data::FrameDescriptor&,
+	const Render::FrameDescriptor&,
 	const size_t,
 	const size_t,
 	const std::chrono::microseconds)
@@ -1225,7 +1327,7 @@ bool BaseSceneRenderer::CaptureThreadedPreparedDraw(
 
 	if (outDraw.commandBuffer == nullptr && bindingProvider != nullptr)
 	{
-		Render::Core::FrameObjectBindingProvider::PreparedBindingSets bindingSets;
+		Render::FrameObjectBindingProvider::PreparedBindingSets bindingSets;
 		if (!bindingProvider->CapturePreparedBindingSets(pso, drawable, bindingSets))
 		{
 			if (!bindingProvider->IsFramePrepared() ||
@@ -1253,8 +1355,8 @@ bool BaseSceneRenderer::CaptureThreadedPreparedDraw(
 
 bool BaseSceneRenderer::CaptureThreadedPreparedDraw(
 	const Drawable& drawable,
-	Render::Resources::MaterialPipelineStateOverrides pipelineOverrides,
-	Render::Settings::EComparaisonAlgorithm depthCompareOverride,
+	Render::MaterialPipelineStateOverrides pipelineOverrides,
+	Render::EComparaisonAlgorithm depthCompareOverride,
 	std::string_view lightMode,
 	PreparedRecordedDraw& outDraw)
 {
@@ -1273,8 +1375,8 @@ bool BaseSceneRenderer::CaptureThreadedPreparedDraw(
 bool BaseSceneRenderer::CaptureThreadedPreparedDraw(
 	const Drawable& drawable,
 	Material& effectiveMaterial,
-	Render::Resources::MaterialPipelineStateOverrides pipelineOverrides,
-	Render::Settings::EComparaisonAlgorithm depthCompareOverride,
+	Render::MaterialPipelineStateOverrides pipelineOverrides,
+	Render::EComparaisonAlgorithm depthCompareOverride,
 	std::string_view lightMode,
 	PreparedRecordedDraw& outDraw)
 {
@@ -1291,13 +1393,19 @@ bool BaseSceneRenderer::CaptureThreadedPreparedDraw(
 bool BaseSceneRenderer::CaptureThreadedPreparedDraw(
 	const Drawable& drawable,
 	Material& effectiveMaterial,
-	Render::Resources::MaterialPipelineStateOverrides pipelineOverrides,
-	Render::Settings::EComparaisonAlgorithm depthCompareOverride,
+	Render::MaterialPipelineStateOverrides pipelineOverrides,
+	Render::EComparaisonAlgorithm depthCompareOverride,
 	std::string_view lightMode,
 	PreparedRecordedDraw& outDraw,
-	CaptureDrawPhaseTimings* outTimings)
+	CaptureDrawPhaseTimings* outTimings,
+	const PreparedRecordedDraw* preparedTemplate,
+	Render::Shader* preparedShader)
 {
-	const bool measurePhases = outTimings != nullptr;
+	if (preparedTemplate != nullptr && (preparedTemplate->commandBuffer != nullptr ||
+		preparedTemplate->frameBindingSet != nullptr || preparedTemplate->objectBindingSet != nullptr ||
+		preparedTemplate->objectBindingImmutable))
+        return false;
+    const bool measurePhases = outTimings != nullptr;
 	if (measurePhases)
 		*outTimings = {};
 	const auto elapsedNsSince = [](const std::chrono::steady_clock::time_point start)
@@ -1311,7 +1419,7 @@ bool BaseSceneRenderer::CaptureThreadedPreparedDraw(
 	const auto prepareDrawStart = measurePhases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 	if (bindingProvider != nullptr)
 	{
-		auto* effectiveShader = lightMode.empty()
+		auto* effectiveShader = preparedShader != nullptr ? preparedShader : lightMode.empty()
 			? effectiveMaterial.GetShader()
 			: effectiveMaterial.ResolveShaderForLightMode(lightMode);
 		const bool prepared = effectiveShader != nullptr
@@ -1319,8 +1427,8 @@ bool BaseSceneRenderer::CaptureThreadedPreparedDraw(
 			: bindingProvider->PrepareDraw(effectivePso, drawable, effectiveMaterial);
 		if (!prepared)
 		{
-			return false;
-		}
+            return false;
+        }
 	}
 	if (measurePhases)
 		outTimings->prepareDrawNs += elapsedNsSince(prepareDrawStart);
@@ -1329,15 +1437,21 @@ bool BaseSceneRenderer::CaptureThreadedPreparedDraw(
 		GetExplicitUniformSnapshotBufferCreationCount();
 	const auto prepareRecordedDrawStart =
 		measurePhases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-	if (!PrepareRecordedDraw(
+	if (preparedTemplate != nullptr)
+	{
+		outDraw = *preparedTemplate;
+		outDraw.objectConstants = {};
+		outDraw.usesObjectIndex = false;
+	}
+	else if (!PrepareRecordedDraw(
 		drawable,
 		effectiveMaterial,
 		pipelineOverrides,
 		depthCompareOverride,
 		lightMode,
 		outDraw))
-		return false;
-	if (measurePhases)
+        return false;
+    if (measurePhases)
 		outTimings->prepareRecordedDrawNs += elapsedNsSince(prepareRecordedDrawStart);
 	const auto snapshotBufferCreationCountAfter =
 		GetExplicitUniformSnapshotBufferCreationCount();
@@ -1354,15 +1468,15 @@ bool BaseSceneRenderer::CaptureThreadedPreparedDraw(
 	{
 		const auto captureBindingSetsStart =
 			measurePhases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-		Render::Core::FrameObjectBindingProvider::PreparedBindingSets bindingSets;
+		Render::FrameObjectBindingProvider::PreparedBindingSets bindingSets;
 		{
 			if (!bindingProvider->CapturePreparedBindingSets(effectivePso, drawable, bindingSets))
 			{
 				if (!bindingProvider->IsFramePrepared() ||
 					!bindingProvider->CapturePreparedObjectBindingSet(effectivePso, drawable, bindingSets))
 				{
-					return false;
-				}
+                    return false;
+                }
 			}
 		}
 
@@ -1387,13 +1501,13 @@ bool BaseSceneRenderer::CaptureThreadedPreparedDraw(
 
 SceneLightingProvider& BaseSceneRenderer::GetSceneLightingProvider()
 {
-    return NLS::Render::Context::RenderingThreadSystem::IsInRenderingThread()
+    return NLS::Render::RenderingThreadSystem::IsInRenderingThread()
         ? *m_renderSceneLightingProvider : *m_sceneLightingProvider;
 }
 
 const SceneLightingProvider& BaseSceneRenderer::GetSceneLightingProvider() const
 {
-    return NLS::Render::Context::RenderingThreadSystem::IsInRenderingThread()
+    return NLS::Render::RenderingThreadSystem::IsInRenderingThread()
         ? *m_renderSceneLightingProvider : *m_sceneLightingProvider;
 }
 
@@ -1438,24 +1552,24 @@ bool BaseSceneRenderer::HasCompletedVisibleMaterialTexturePumpForReadback() cons
 	if (!texturePumpState.lastPumpCompletedFullScan)
 		return false;
 
-	if (!NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>())
+	if (!NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
 		return true;
 
 	const auto diagnostics =
-		NLS::Core::ResourceManagement::TextureManager::GetAsyncArtifactRequestDiagnostics();
+		NLS::Core::TextureManager::GetAsyncArtifactRequestDiagnostics();
 	return diagnostics.totalRequests == 0u &&
 		diagnostics.activeRequests == 0u &&
 		diagnostics.readyRequests == 0u &&
 		diagnostics.queuedRequests == 0u;
 }
 
-const Render::Data::DrawCallOptimizationStats& BaseSceneRenderer::GetLastDrawCallOptimizationStats() const
+const Render::DrawCallOptimizationStats& BaseSceneRenderer::GetLastDrawCallOptimizationStats() const
 {
 	return m_renderScene.GetLastDrawCallOptimizationStats();
 }
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
-const Render::Data::DrawCallOptimizationStats& BaseSceneRenderer::GetLastDrawCallOptimizationStatsForTesting() const
+const Render::DrawCallOptimizationStats& BaseSceneRenderer::GetLastDrawCallOptimizationStatsForTesting() const
 {
 	return GetLastDrawCallOptimizationStats();
 }
@@ -1502,7 +1616,12 @@ SceneOcclusionObservationStats BaseSceneRenderer::CompleteHZBOcclusionObservatio
 		m_hzbOcclusionHistory,
 		readyBatch.frame,
 		readyBatch);
-	if (NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
+	if (stats.discardedPrimitiveCount == 0u && stats.observedPrimitiveCount == readyBatch.primitiveInputs.size())
+		m_hzbQueryState.CompleteObservation(readyBatch.frame,
+			std::any_of(readyBatch.observations.begin(), readyBatch.observations.end(),
+				[](const auto& observation) { return observation.occluded; }));
+
+	if (NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
 	{
 		const auto flaggedOccludedCount = static_cast<uint64_t>(std::count_if(
 			flags.begin(),
@@ -1533,7 +1652,7 @@ SceneOcclusionObservationStats BaseSceneRenderer::CompleteHZBOcclusionObservatio
 	return stats;
 }
 
-void BaseSceneRenderer::RefreshSceneLightingDescriptor(SceneSystem::Scene& scene)
+void BaseSceneRenderer::RefreshSceneLightingDescriptor(Scene& scene)
 {
 	NLS_PROFILE_SCOPE();
 	m_sceneLightingProvider->Collect(scene);
@@ -1544,10 +1663,10 @@ void BaseSceneRenderer::SetSceneLightingDescriptor()
 {
 		// The descriptor map and scene-component lights belong to the Game Thread.
 	const auto published = GetSceneLightingProvider().ReadPublishedLightingDescriptor();
-	const std::vector<std::reference_wrapper<const NLS::Render::Entities::Light>> lights =
+	const std::vector<std::reference_wrapper<const NLS::Render::Light>> lights =
 		published != nullptr
 			? published->lights
-			: std::vector<std::reference_wrapper<const NLS::Render::Entities::Light>> {};
+			: std::vector<std::reference_wrapper<const NLS::Render::Light>> {};
 
 	if (HasDescriptor<LightingDescriptor>())
 		RemoveDescriptor<LightingDescriptor>();
@@ -1557,7 +1676,7 @@ void BaseSceneRenderer::SetSceneLightingDescriptor()
 void BaseSceneRenderer::ConfigureRenderSceneSynchronizationDepth()
 {
 	std::lock_guard additiveScenesLock(m_additiveRenderScenesMutex);
-	if (!NLS::Render::Context::DriverRendererAccess::IsThreadedRenderingEnabled(m_driver))
+	if (!NLS::Render::DriverRendererAccess::IsThreadedRenderingEnabled(m_driver))
 	{
 		// Inline path: capture and resolve still alternate, so one is correct and
 		// keeps the "unresolved capture is refused" guard meaningful.
@@ -1572,7 +1691,7 @@ void BaseSceneRenderer::ConfigureRenderSceneSynchronizationDepth()
 	// dropped. Two is the floor: with the game thread strictly ahead of the render
 	// thread, one outstanding capture is already occupied by the frame being
 	// resolved.
-	size_t depth = NLS::Render::Context::DriverRendererAccess::GetFrameResourceSlotCount(m_driver);
+	size_t depth = NLS::Render::DriverRendererAccess::GetFrameResourceSlotCount(m_driver);
 	depth = (std::max)(size_t { 2u }, depth);
 
 	if (m_renderScene.GetMaxOutstandingSynchronizations() != depth)
@@ -1585,7 +1704,7 @@ void BaseSceneRenderer::ConfigureRenderSceneSynchronizationDepth()
 }
 
 void BaseSceneRenderer::DrawModelWithSingleMaterial(
-	Render::Data::PipelineState p_pso,
+	Render::PipelineState p_pso,
 	RenderMesh& p_mesh,
 	RenderMaterial& p_material,
 	const Maths::Matrix4& p_modelMatrix
@@ -1599,7 +1718,7 @@ void BaseSceneRenderer::DrawModelWithSingleMaterial(
 		userMatrix
 	};
 
-	Render::Entities::Drawable element;
+	Render::Drawable element;
 	element.mesh = &p_mesh;
 	element.material = &p_material;
 	element.stateMask = stateMask;
@@ -1624,7 +1743,7 @@ void BaseSceneRenderer::ReleaseUnresolvedSceneParseCapture(SceneParseInput& inpu
 		if (!capture.renderScene->HasOutstandingSynchronization(capture.syncRequest.captureSerial))
 			continue;
 
-		NLS::Render::Context::EnqueueRenderCommand<struct DroppedSceneProxyUpdateCommand>(
+		NLS::Render::EnqueueRenderCommand<struct DroppedSceneProxyUpdateCommand>(
 			[lifetime = std::weak_ptr(m_sceneParseCaptureLifetime),
 			 renderScene = capture.renderScene, request = capture.syncRequest,
 			 owner = capture.renderSceneOwner]
@@ -1639,7 +1758,7 @@ void BaseSceneRenderer::ReleaseUnresolvedSceneParseCapture(SceneParseInput& inpu
 
 BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 	SceneParseInput& input,
-	const NLS::Render::FrameGraph::FrozenFrameDescriptor& frame)
+	const NLS::Render::FrozenFrameDescriptor& frame)
 	{
 		NLS_PROFILE_SCOPE();
 		m_renderSceneGameObjectCount = 0u;
@@ -1670,13 +1789,32 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 				startupParseSceneStageBegin = now;
 			};
 
-		if (NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>())
-			NLS_SERVICE(NLS::Core::ResourceManagement::TextureManager).PumpAsyncLoads(1u);
+		if (NLS::Core::ServiceLocator::Contains<AssetLoadService>())
+		{
+			auto& assets = NLS::Core::ServiceLocator::Get<AssetLoadService>();
+			const auto snapshot = assets.CurrentManifestSnapshot();
+			for (auto iterator = m_pendingMaterialTextureLoads.begin(); iterator != m_pendingMaterialTextureLoads.end();)
+			{
+				if (iterator->second.snapshot == snapshot)
+				{
+					++iterator;
+					continue;
+				}
+				assets.CancelAsync(iterator->second.request);
+				iterator = m_pendingMaterialTextureLoads.erase(iterator);
+			}
+			assets.PumpAsyncLoads(1u);
+		}
 		logStartupParseSceneStage("PumpAsyncTextureLoads");
 
 		m_lastCullReasonDebugSnapshot = {};
-	auto previousHZBOcclusionPrimitiveInputs =
-		std::move(m_lastHZBOcclusionPrimitivePacketBuildResult.primitiveInputs);
+	// Publication moves the working result into an immutable snapshot. Retain
+	// that owner while this frame consumes its inputs; the working vector is
+	// empty after publication and cannot carry temporal visibility to this frame.
+	const auto previousHZBOcclusionPackets = GetLastHZBOcclusionPrimitivePacketBuildResult();
+	const std::vector<SceneOcclusionPrimitiveInput> emptyPreviousHZBOcclusionPrimitiveInputs;
+	const auto& previousHZBOcclusionPrimitiveInputs = previousHZBOcclusionPackets != nullptr
+		? previousHZBOcclusionPackets->primitiveInputs : emptyPreviousHZBOcclusionPrimitiveInputs;
 	m_lastHZBOcclusionPrimitivePacketBuildResult = {};
 
 	OpaqueDrawables opaques;
@@ -1688,7 +1826,7 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 	// Every descriptor read the resolve half needs was frozen by BeginSceneParse:
 	// the descriptor itself is game-thread state.
 	const auto overrideMaterial = input.overrideMaterial;
-	std::optional<Render::Data::Frustum> frustum = std::nullopt;
+	std::optional<Render::Frustum> frustum = std::nullopt;
 
 	if (camera.HasFrustumGeometryCulling())
 	{
@@ -1697,68 +1835,19 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 	}
 
 	// Resolved once by BeginSceneParse so both halves agree on the same settings.
-	const auto& occlusionSettings = input.occlusionSettings;
-
-	SceneOcclusionFrameInput occlusionFrameInput;
-	occlusionFrameInput.enabled = occlusionSettings.enableHZBOcclusion;
-	occlusionFrameInput.backendSupported = occlusionSettings.enableHZBOcclusion;
-	occlusionFrameInput.historyTextureValid = occlusionSettings.enableHZBOcclusion;
-	occlusionFrameInput.frameSerial = ++m_hzbOcclusionFrameSerial;
-	occlusionFrameInput.maxHistoryAge = occlusionSettings.maxOcclusionHistoryAge;
-	occlusionFrameInput.viewKey = BuildHZBViewKey(frame.descriptor);
-	occlusionFrameInput.viewCompatibilityHash = HashCameraViewCompatibility(camera);
-	occlusionFrameInput.projectionHash = HashMatrix(camera.GetProjectionMatrix());
-	occlusionFrameInput.jitterHash = 0u;
-		occlusionFrameInput.depthFormatKey = ResolveDepthFormatKey(frame.descriptor);
-			occlusionFrameInput.viewportWidth = static_cast<uint32_t>(frame.descriptor.renderWidth);
-			occlusionFrameInput.viewportHeight = static_cast<uint32_t>(frame.descriptor.renderHeight);
-		m_lastHZBOcclusionFrameInput = occlusionFrameInput;
-		logStartupParseSceneStage("BuildOcclusionFrameInput");
-
-	std::unordered_map<uint64_t, std::vector<SceneOcclusionPrimitiveInput>> previousHZBOcclusionPrimitiveInputsByScene;
-	if (occlusionSettings.enableHZBOcclusion && !previousHZBOcclusionPrimitiveInputs.empty())
+	auto occlusionSettings = input.occlusionSettings;
+	// Resolve all scenes before culling: an additive occluder can reveal
+	// targets in the primary scene without changing those targets themselves.
+	std::vector<RenderSceneSyncStats> resolvedSyncStats;
+	std::vector<uint64_t> depthSceneIds;
+	resolvedSyncStats.reserve(input.scenes.size());
+	depthSceneIds.reserve(input.scenes.size());
+	bool depthChanged = false;
+	uint64_t depthPrimitiveCount = 0u;
+	for (const auto& capture : input.scenes)
 	{
-		NLS_PROFILE_NAMED_SCOPE("BaseSceneRenderer::ParseScene::PartitionPreviousHZBInputs");
-		previousHZBOcclusionPrimitiveInputsByScene.reserve(previousHZBOcclusionPrimitiveInputs.size());
-		for (auto& input : previousHZBOcclusionPrimitiveInputs)
-		{
-			const auto sceneId = input.handle.sceneId;
-			previousHZBOcclusionPrimitiveInputsByScene[sceneId].push_back(std::move(input));
-		}
-	}
-	const std::vector<SceneOcclusionPrimitiveInput> emptyPreviousHZBOcclusionPrimitiveInputs;
-
-	uint64_t rebuiltCachedCommandCount = 0u;
-	uint64_t rawVisibleObjectCount = 0u;
-	uint64_t submittedSceneDrawCount = 0u;
-	uint64_t dynamicInstanceGroupCount = 0u;
-	uint64_t largestInstanceGroupSize = 0u;
-	uint64_t opaqueSortTokenHitCount = 0u;
-	uint64_t opaqueSortTokenRebuildCount = 0u;
-	uint64_t objectDataOverflowDroppedObjectCount = 0u;
-	const uint64_t streamingFrameSerial = ++m_streamingResidencyFrameSerial;
-	std::vector<uint64_t> currentFrameStreamingDependencyPins;
-	std::unordered_set<uint64_t> currentFrameStreamingDependencyPinSet;
-	RepresentationResidencySnapshot currentFrameRepresentationResidency;
-	StreamingResidencyPlanInput allSceneStreamingInput;
-	allSceneStreamingInput.frameSerial = streamingFrameSerial;
-	NLS::Render::Data::LargeSceneTelemetry occlusionPruneTelemetry;
-
-	auto recordOcclusionPrune = [&occlusionPruneTelemetry](
-		const SceneOcclusionHistoryPruneStats& stats,
-		const uint64_t elapsedNs)
-	{
-		occlusionPruneTelemetry.hzbHistoryPruneTouchedHandleCount += stats.touchedHandleCount;
-		occlusionPruneTelemetry.hzbHistoryPruneRemovedHandleCount += stats.removedHandleCount;
-		occlusionPruneTelemetry.hzbHistoryPruneRemovedKeyCount += stats.removedKeyCount;
-		occlusionPruneTelemetry.hzbHistoryPruneTimeNs += elapsedNs;
-	};
-
-		auto appendSceneDrawables = [&](
-			const SceneSynchronizeCapture& capture)
-		{
-			RenderScene& renderScene = *capture.renderScene;
-			RenderSceneSyncStats syncStats;
+		auto& renderScene = *capture.renderScene;
+		RenderSceneSyncStats syncStats;
 			{
 				NLS_PROFILE_NAMED_SCOPE("BaseSceneRenderer::ParseScene::SynchronizeRenderScene");
 				// The proxy batch was collected during BeginSceneParse; this half
@@ -1781,6 +1870,96 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 						capture.trustSceneRenderContentRevision
 					});
 			}
+
+		resolvedSyncStats.push_back(syncStats);
+		depthSceneIds.push_back(renderScene.GetSceneId());
+		depthPrimitiveCount += renderScene.GetPrimitiveCount();
+		depthChanged = depthChanged || !renderScene.GetLastDirtyPrimitiveHandles().empty() ||
+			!renderScene.GetLastRemovedPrimitiveHandles().empty() || syncStats.rebuiltCachedCommandCount != 0u;
+		if (syncStats.detectedRenderContentChange)
+			m_sceneRenderContentRevision.fetch_add(1u, std::memory_order_relaxed);
+	}
+	if (depthSceneIds != m_hzbDepthSceneIds)
+	{
+		depthChanged = true;
+		m_hzbDepthSceneIds = std::move(depthSceneIds);
+	}
+	if (depthChanged)
+		m_hzbStaticGeometry = std::all_of(input.scenes.begin(), input.scenes.end(),
+			[](const auto& capture) { return capture.renderScene->HasStaticOcclusionGeometry(); });
+
+	SceneOcclusionFrameInput occlusionFrameInput;
+	occlusionFrameInput.enabled = occlusionSettings.enableHZBOcclusion;
+	occlusionFrameInput.backendSupported = occlusionSettings.enableHZBOcclusion;
+	occlusionFrameInput.historyTextureValid = occlusionSettings.enableHZBOcclusion;
+	occlusionFrameInput.frameSerial = ++m_hzbOcclusionFrameSerial;
+	occlusionFrameInput.maxHistoryAge = occlusionSettings.maxOcclusionHistoryAge;
+	occlusionFrameInput.viewKey = BuildHZBViewKey(frame.descriptor);
+	occlusionFrameInput.viewCompatibilityHash = HashCameraViewCompatibility(camera);
+	occlusionFrameInput.projectionHash = HashMatrix(camera.GetProjectionMatrix());
+	occlusionFrameInput.jitterHash = 0u;
+	occlusionFrameInput.depthFormatKey = ResolveDepthFormatKey(frame.descriptor);
+	occlusionFrameInput.viewportWidth = static_cast<uint32_t>(frame.descriptor.renderWidth);
+	occlusionFrameInput.viewportHeight = static_cast<uint32_t>(frame.descriptor.renderHeight);
+	size_t visibilityHash = static_cast<size_t>(occlusionFrameInput.viewCompatibilityHash);
+	HashCombine(visibilityHash, static_cast<size_t>(camera.GetVisibleLayerMask()));
+	HashCombine(visibilityHash, static_cast<size_t>(input.viewOptions.geometryMode));
+	for (const auto id : input.viewOptions.hiddenObjectIds)
+		HashCombine(visibilityHash, static_cast<size_t>(id));
+	for (const auto id : input.viewOptions.selectionWireIds)
+		HashCombine(visibilityHash, static_cast<size_t>(id));
+	occlusionFrameInput.viewCompatibilityHash = visibilityHash != 0u ? visibilityHash : 1u;
+	const bool staticDepth = m_hzbStaticGeometry && depthPrimitiveCount != 0u &&
+		!occlusionSettings.enableLOD && !occlusionSettings.enableHLOD &&
+		input.particles.empty() && input.sprites.empty() && !input.frustumOverride.has_value() &&
+		input.overrideMaterial == nullptr && input.viewOptions.geometryMode == SceneGeometryDrawMode::Shaded;
+	if (m_hzbQueryState.BeginFrame(occlusionFrameInput, depthChanged, staticDepth,
+		HasPendingHZBOcclusionObservationFrame()))
+		m_hzbOcclusionHistory.Clear();
+	const bool rebuildHZBPackets = occlusionFrameInput.requestObservation;
+	occlusionSettings.enableHZBOcclusion = occlusionFrameInput.enabled;
+	m_lastHZBOcclusionFrameInput = occlusionFrameInput;
+		logStartupParseSceneStage("BuildOcclusionFrameInput");
+
+	if (occlusionSettings.enableHZBOcclusion && previousHZBOcclusionPackets != m_hzbPartitionedPackets)
+	{
+		NLS_PROFILE_NAMED_SCOPE("BaseSceneRenderer::ParseScene::PartitionPreviousHZBInputs");
+		m_hzbInputsByScene.clear();
+		for (const auto& primitive : previousHZBOcclusionPrimitiveInputs)
+			m_hzbInputsByScene[primitive.handle.sceneId].push_back(primitive);
+		m_hzbPartitionedPackets = previousHZBOcclusionPackets;
+	}
+	const auto& previousHZBOcclusionPrimitiveInputsByScene = m_hzbInputsByScene;
+
+	uint64_t rebuiltCachedCommandCount = 0u;
+	uint64_t rawVisibleObjectCount = 0u;
+	uint64_t submittedSceneDrawCount = 0u;
+	uint64_t dynamicInstanceGroupCount = 0u;
+	uint64_t largestInstanceGroupSize = 0u;
+	uint64_t opaqueSortTokenHitCount = 0u;
+	uint64_t opaqueSortTokenRebuildCount = 0u;
+	uint64_t objectDataOverflowDroppedObjectCount = 0u;
+	const uint64_t streamingFrameSerial = ++m_streamingResidencyFrameSerial;
+	std::vector<uint64_t> currentFrameStreamingDependencyPins;
+	std::unordered_set<uint64_t> currentFrameStreamingDependencyPinSet;
+	StreamingResidencyPlanInput allSceneStreamingInput;
+	allSceneStreamingInput.frameSerial = streamingFrameSerial;
+	NLS::Render::LargeSceneTelemetry occlusionPruneTelemetry;
+
+	auto recordOcclusionPrune = [&occlusionPruneTelemetry](
+		const SceneOcclusionHistoryPruneStats& stats,
+		const uint64_t elapsedNs)
+	{
+		occlusionPruneTelemetry.hzbHistoryPruneTouchedHandleCount += stats.touchedHandleCount;
+		occlusionPruneTelemetry.hzbHistoryPruneRemovedHandleCount += stats.removedHandleCount;
+		occlusionPruneTelemetry.hzbHistoryPruneRemovedKeyCount += stats.removedKeyCount;
+		occlusionPruneTelemetry.hzbHistoryPruneTimeNs += elapsedNs;
+	};
+
+		auto appendSceneDrawables = [&](
+			const SceneSynchronizeCapture& capture, const RenderSceneSyncStats& syncStats)
+		{
+			RenderScene& renderScene = *capture.renderScene;
 			if (&renderScene == &m_renderScene)
 			{
 				// Hold the handle for the whole read: the store may be replaced by a
@@ -1794,21 +1973,7 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 				}
 			}
 			logStartupParseSceneStage("SynchronizeRenderScene");
-			// Advance the scene-scoped content revision only when the synchronization
-			// actually observed a render-affecting change. Treating "did not use the
-			// fast path" as a change would advance the revision every frame for any
-			// caller that does not opt into the revision fast path, permanently
-			// invalidating view frame caches. The fast path already reports no change.
-			if (syncStats.detectedRenderContentChange)
-				m_sceneRenderContentRevision.fetch_add(1u, std::memory_order_relaxed);
 			rebuiltCachedCommandCount += syncStats.rebuiltCachedCommandCount;
-		if (occlusionSettings.enableHZBOcclusion && !renderScene.GetLastRemovedPrimitiveHandles().empty())
-		{
-			const auto pruneStart = std::chrono::steady_clock::now();
-			const auto pruneStats =
-				m_hzbOcclusionHistory.PruneHandles(renderScene.GetLastRemovedPrimitiveHandles());
-			recordOcclusionPrune(pruneStats, ElapsedNanoseconds(pruneStart));
-		}
 		const auto previousInputsIt = previousHZBOcclusionPrimitiveInputsByScene.find(renderScene.GetSceneId());
 		const auto& previousSceneHZBOcclusionPrimitiveInputs =
 			previousInputsIt != previousHZBOcclusionPrimitiveInputsByScene.end()
@@ -1831,9 +1996,12 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
                 visibilityOptions.selectionWireIds = input.viewOptions.selectionWireIds;
                 if (!visibilityOptions.hiddenObjectIds.empty()) visibilityOptions.allowHLOD = false;
 			visibilityOptions.largeSceneSettings = &occlusionSettings;
-			visibilityOptions.lodBias = 1.0f;
+			visibilityOptions.lodBias = occlusionSettings.lodBias;
 			visibilityOptions.verticalFovRadians = Maths::DegreesToRadians(camera.GetFov());
 			visibilityOptions.lodHistoryViewKey = 0u;
+			// Each view gathers once per frame, so advance the LOD fade clock here.
+			visibilityOptions.enableLODTransitionClock = true;
+			visibilityOptions.lodTransitionDeltaSeconds = input.lodTransitionDeltaSeconds;
 			visibilityOptions.allowHLOD = input.viewOptions.hiddenObjectIds.empty();
 			// Frozen by BeginSceneParse: the editor override reads the game-thread
 			// descriptor map, which this half must not touch.
@@ -1864,7 +2032,7 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 		objectDataOverflowDroppedObjectCount += sceneStats.objectDataOverflowDroppedObjectCount;
 		auto largeSceneTelemetry = renderScene.GetLastLargeSceneTelemetry();
 		SetLastCullReasonDebugSnapshot(renderScene.GetLastCullReasonDebugSnapshot());
-		if (occlusionSettings.enableHZBOcclusion)
+		if (rebuildHZBPackets)
 		{
 			NLS_PROFILE_NAMED_SCOPE("BaseSceneRenderer::ParseScene::BuildHZBObservationPackets");
 			const auto candidateStart = std::chrono::steady_clock::now();
@@ -1928,7 +2096,43 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 			logStartupParseSceneStage("RegisterStreamingDependencies");
 			largeSceneTelemetry.hzbBuildTimeNs += hzbBuildTimeNs;
 		m_rendererStats.RecordLargeSceneTelemetry(largeSceneTelemetry);
-		if (NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
+		// Publish pooled-transient counters next to the existing renderer
+		// telemetry so editors read one frame-info snapshot instead of querying
+		// the driver separately.
+		{
+			const auto poolDiagnostics =
+				NLS::Render::DriverResourceAccess::GetTransientPoolDiagnostics(m_driver);
+			NLS::Render::FrameInfo::TransientPoolTelemetry poolTelemetry;
+			poolTelemetry.availableTextureCount = poolDiagnostics.stats.availableTextureCount;
+			poolTelemetry.pendingRetirementTextureCount = poolDiagnostics.stats.pendingRetirementTextureCount;
+			poolTelemetry.availableBufferCount = poolDiagnostics.stats.availableBufferCount;
+			poolTelemetry.pendingRetirementBufferCount = poolDiagnostics.stats.pendingRetirementBufferCount;
+			poolTelemetry.quarantinedCount = poolDiagnostics.stats.quarantinedCount;
+			poolTelemetry.cachedTextureBytes = poolDiagnostics.stats.cachedTextureBytes;
+			poolTelemetry.cachedBufferBytes = poolDiagnostics.stats.cachedBufferBytes;
+			poolTelemetry.createdTextureCount = poolDiagnostics.stats.createdTextureCount;
+			poolTelemetry.createdBufferCount = poolDiagnostics.stats.createdBufferCount;
+			poolTelemetry.reuseTextureCount = poolDiagnostics.stats.reuseTextureCount;
+			poolTelemetry.reuseBufferCount = poolDiagnostics.stats.reuseBufferCount;
+			poolTelemetry.retiredTextureCount = poolDiagnostics.stats.retiredTextureCount;
+			poolTelemetry.retiredBufferCount = poolDiagnostics.stats.retiredBufferCount;
+			poolTelemetry.quarantined = poolDiagnostics.quarantined;
+			poolTelemetry.quarantineDiagnostic = poolDiagnostics.quarantineDiagnostic;
+			// RDG selection health: a rejection means the frame silently fell
+			// back to the legacy plan, which draws correctly but hides a divergence.
+			{
+				const auto rdgDiagnostics = NLS::Render::GetRdgSelectionDiagnostics();
+				NLS::Render::FrameInfo::RdgSelectionTelemetry rdgTelemetry;
+				rdgTelemetry.authoritative = rdgDiagnostics.authoritative;
+				rdgTelemetry.rejectedSelectionCount = rdgDiagnostics.rejectedSelectionCount;
+				rdgTelemetry.lastRejectionReason = rdgDiagnostics.lastRejectionReason;
+				rdgTelemetry.submittedPassCount = rdgDiagnostics.submittedPassCount;
+				rdgTelemetry.rdgSelectedPassCount = rdgDiagnostics.rdgSelectedPassCount;
+				m_rendererStats.RecordRdgSelectionTelemetry(rdgTelemetry);
+			}
+			m_rendererStats.RecordTransientPoolTelemetry(poolTelemetry);
+		}
+		if (NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(m_driver).logRenderDrawPath)
 		{
 			NLS_LOG_INFO(
 				"[BaseSceneRenderer][LargeScene] registered=" +
@@ -1985,12 +2189,14 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 					return;
 				}
 
-				Render::Entities::Drawable drawable;
+				Render::Drawable drawable;
 				drawable.mesh = payload.resources.mesh;
 				drawable.material = payload.resources.material;
 				drawable.stateMask = payload.resources.material->GenerateStateMask();
-				drawable.AddDescriptor<EngineDrawableDescriptor>({ transform.worldMatrix });
-				skyboxes.emplace_back(0.0f, std::move(drawable));
+                EngineDrawableDescriptor descriptor{transform.worldMatrix};
+                descriptor.materialSnapshot = payload.resources.materialSnapshot;
+                drawable.AddDescriptor<EngineDrawableDescriptor>(std::move(descriptor));
+                skyboxes.emplace_back(0.0f, std::move(drawable));
 			});
 		};
 
@@ -1998,7 +2204,8 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 		{
 			NLS_PROFILE_NAMED_SCOPE("BaseSceneRenderer::ParseScene::SkipSceneDrawables");
 			m_lastStreamingDependencyPins.clear();
-			m_lastRepresentationResidency = {};
+            m_lastRepresentationResidency = {};
+            m_lastRepresentationRevision = 0u;
 			m_rendererStats.RecordSceneParse(0u, 0u, 0u);
 			m_rendererStats.RecordDrawCallOptimizationStats({});
 			logStartupParseSceneStage("SkipSceneDrawables");
@@ -2007,8 +2214,14 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 
 	// The captures arrive in main-scene-first order from BeginSceneParse, so the
 	// main-scene-only lighting refresh below keeps its meaning.
-	for (const auto& capture : input.scenes)
-		appendSceneDrawables(capture);
+	for (size_t sceneIndex = 0u; sceneIndex < input.scenes.size(); ++sceneIndex)
+		appendSceneDrawables(input.scenes[sceneIndex], resolvedSyncStats[sceneIndex]);
+	if (rebuildHZBPackets && m_lastHZBOcclusionPrimitivePacketBuildResult.primitiveInputs.empty())
+	{
+		m_hzbQueryState.CompleteObservation(occlusionFrameInput, false);
+		occlusionFrameInput.requestObservation = false;
+		m_lastHZBOcclusionFrameInput = occlusionFrameInput;
+	}
 
 	{
 	std::lock_guard additiveScenesLock(m_additiveRenderScenesMutex);
@@ -2030,6 +2243,7 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 				const auto pruneStats = m_hzbOcclusionHistory.PruneHandles(droppedSceneHandles);
 				recordOcclusionPrune(pruneStats, ElapsedNanoseconds(pruneStart));
 			}
+
 			it = m_additiveRenderScenes.erase(it);
 		}
 	}
@@ -2055,7 +2269,7 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 		{
 			NLS_PROFILE_NAMED_SCOPE("BaseSceneRenderer::ParseScene::CollectStreamingDependencyPins");
 			framePins.pinnedDependencyIds =
-				NLS::Render::Context::DriverRendererAccess::CollectStreamingDependencyPins(m_driver);
+				NLS::Render::DriverRendererAccess::CollectStreamingDependencyPins(m_driver);
 		}
 		const StreamingCommitResult* allSceneStreamingCommitPtr = nullptr;
 		{
@@ -2066,15 +2280,14 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 				framePins);
 		}
 		const StreamingCommitResult& allSceneStreamingCommit = *allSceneStreamingCommitPtr;
-		{
-			NLS_PROFILE_NAMED_SCOPE("BaseSceneRenderer::ParseScene::BuildRepresentationResidencySnapshot");
-			MergeRepresentationResidencySnapshot(
-				currentFrameRepresentationResidency,
-				BuildRepresentationResidencySnapshotFromStreamingCommit(
-					allSceneStreamingPlan,
-					allSceneStreamingCommit));
-		}
-		NLS::Render::Data::LargeSceneTelemetry streamingTelemetry;
+        const auto representationRevision = m_streamingResidency.GetRepresentationRevision();
+        if (m_lastRepresentationRevision != representationRevision)
+        {
+            NLS_PROFILE_NAMED_SCOPE("BaseSceneRenderer::ParseScene::BuildRepresentationResidencySnapshot");
+            m_lastRepresentationResidency = m_streamingResidency.BuildRepresentationSnapshot();
+            m_lastRepresentationRevision = representationRevision;
+        }
+		NLS::Render::LargeSceneTelemetry streamingTelemetry;
 		{
 			NLS_PROFILE_NAMED_SCOPE("BaseSceneRenderer::ParseScene::MergeStreamingTelemetry");
 			MergeStreamingTelemetry(streamingTelemetry, allSceneStreamingPlan, allSceneStreamingCommit);
@@ -2082,7 +2295,6 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 		streamingTelemetry.streamingCommitTimeNs += ElapsedNanoseconds(streamingCommitStart);
 		m_rendererStats.RecordLargeSceneTelemetry(streamingTelemetry);
 			m_lastStreamingDependencyPins = std::move(currentFrameStreamingDependencyPins);
-			m_lastRepresentationResidency = std::move(currentFrameRepresentationResidency);
 			logStartupParseSceneStage("StreamingResidencyCommit");
 
 			{
@@ -2092,7 +2304,6 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 			}
 			logStartupParseSceneStage("SortSceneDrawables");
 
-	const auto maxObjectDataCount = NLS::Render::Data::GetMaxObjectDataCount();
 	const auto resolveStableObjectIndex = [](const EngineDrawableDescriptor& descriptor)
 	{
 		return descriptor.stableObjectIndex != EngineDrawableDescriptor::kInvalidStableObjectIndex
@@ -2108,101 +2319,43 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 			descriptor.groupIdentity == EngineDrawableDescriptor::kInvalidStaticDrawGroupIdentity &&
 			descriptor.objectCount == 1u;
 	};
-	std::vector<uint32_t> reservedStableObjectIndices;
-	for (const auto* queue : { &opaques, &decals, &skyboxes, &transparents })
+    SceneObjectIndexAllocator objectIndices(opaques.size() + decals.size() + skyboxes.size() + transparents.size());
+    for (const auto* queue : { &opaques, &decals, &skyboxes, &transparents })
 	{
 		for (const auto& entry : *queue)
 		{
-			EngineDrawableDescriptor descriptor;
-			if (!entry.second.template TryGetDescriptor<EngineDrawableDescriptor>(descriptor) ||
-				!hasTrustedStableSingleObjectIdentity(descriptor))
+			const auto* descriptor = entry.second.template TryGetDescriptor<EngineDrawableDescriptor>();
+			if (descriptor == nullptr || !hasTrustedStableSingleObjectIdentity(*descriptor))
 			{
 				continue;
 			}
 
-			const auto stableObjectIndex = resolveStableObjectIndex(descriptor);
-			if (stableObjectIndex < maxObjectDataCount)
-				reservedStableObjectIndices.push_back(stableObjectIndex);
-		}
+            objectIndices.Reserve(resolveStableObjectIndex(*descriptor));
+        }
 	}
-	std::sort(reservedStableObjectIndices.begin(), reservedStableObjectIndices.end());
-	reservedStableObjectIndices.erase(
-		std::unique(reservedStableObjectIndices.begin(), reservedStableObjectIndices.end()),
-		reservedStableObjectIndices.end());
 
-	const auto tryAllocateDynamicRange =
-		[&reservedStableObjectIndices, maxObjectDataCount](
-			uint32_t& nextObjectIndex,
-			const uint32_t objectCount,
-			uint32_t& outObjectIndex)
-		{
-			if (objectCount == 0u)
-				return false;
-
-			while (true)
-			{
-				uint32_t lastObjectIndex = 0u;
-				if (!NLS::Render::Data::TryResolveObjectDataRangeEnd(
-					nextObjectIndex,
-					objectCount,
-					lastObjectIndex))
-				{
-					return false;
-				}
-
-				const auto conflictingStableIndex = std::lower_bound(
-					reservedStableObjectIndices.begin(),
-					reservedStableObjectIndices.end(),
-					nextObjectIndex);
-				if (conflictingStableIndex == reservedStableObjectIndices.end() ||
-					*conflictingStableIndex > lastObjectIndex)
-				{
-					outObjectIndex = nextObjectIndex;
-					nextObjectIndex = lastObjectIndex + 1u;
-					return true;
-				}
-
-				if (*conflictingStableIndex == (std::numeric_limits<uint32_t>::max)())
-					return false;
-				nextObjectIndex = *conflictingStableIndex + 1u;
-				if (nextObjectIndex >= maxObjectDataCount)
-					return false;
-			}
-		};
-
-	uint32_t nextObjectIndex = 0u;
-	std::unordered_set<uint32_t> claimedStableObjectIndices;
-	auto reassignObjectIndices = [
-		&nextObjectIndex,
-		&claimedStableObjectIndices,
-		&reservedStableObjectIndices,
-		&resolveStableObjectIndex,
+    auto reassignObjectIndices = [&objectIndices,
+                                  &resolveStableObjectIndex,
 		&hasTrustedStableSingleObjectIdentity,
-		&tryAllocateDynamicRange,
 		&objectDataOverflowDroppedObjectCount](auto& queue)
 	{
 		for (auto& entry : queue)
 		{
-			EngineDrawableDescriptor descriptor;
-			if (!entry.second.template TryGetDescriptor<EngineDrawableDescriptor>(descriptor))
+			auto* descriptorPointer = entry.second.template TryGetDescriptor<EngineDrawableDescriptor>();
+			if (descriptorPointer == nullptr)
 				continue;
+			auto& descriptor = *descriptorPointer;
 
 			const uint32_t objectCount = std::max<uint32_t>(1u, descriptor.objectCount);
 			const auto stableObjectIndex = resolveStableObjectIndex(descriptor);
-			const bool preservesStableObjectIndex =
-				hasTrustedStableSingleObjectIdentity(descriptor) &&
-				std::binary_search(
-					reservedStableObjectIndices.begin(),
-					reservedStableObjectIndices.end(),
-					stableObjectIndex) &&
-				claimedStableObjectIndices.insert(stableObjectIndex).second;
-			uint32_t objectIndex = stableObjectIndex;
+            const bool preservesStableObjectIndex = hasTrustedStableSingleObjectIdentity(descriptor) && objectIndices.TryClaim(stableObjectIndex);
+            uint32_t objectIndex = stableObjectIndex;
 			if (preservesStableObjectIndex)
 			{
 				descriptor.objectIndex = objectIndex;
 			}
-			else if (!tryAllocateDynamicRange(nextObjectIndex, objectCount, objectIndex))
-			{
+            else if (!objectIndices.TryAllocate(objectCount, objectIndex))
+            {
 				descriptor.objectIndex = EngineDrawableDescriptor::kInvalidObjectIndex;
 				descriptor.allowsSingleObjectDataReuse = false;
 				objectDataOverflowDroppedObjectCount += objectCount;
@@ -2212,8 +2365,6 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 				descriptor.objectIndex = objectIndex;
 				descriptor.allowsSingleObjectDataReuse = false;
 			}
-			entry.second.template RemoveDescriptor<EngineDrawableDescriptor>();
-			entry.second.template AddDescriptor<EngineDrawableDescriptor>(std::move(descriptor));
 		}
 	};
 		{
@@ -2236,20 +2387,25 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 						auto texturePumpState = GetVisibleMaterialTexturePumpState(*this);
 						VisibleMaterialTexturePumpStepResult decalPump { false, decals.empty(), 0u };
 						VisibleMaterialTexturePumpStepResult transparentPump { false, transparents.empty(), 0u };
+						const auto tryLoadMaterialTexture = [this](NLS::Render::Material& material)
+						{ return TryLoadOneMissingMaterialTexture(material); };
 						while (!VisibleMaterialTexturePumpBudgetExpired(texturePumpBudget))
 						{
 							const auto opaquePump = PumpOneVisibleMaterialTexture(
 								opaques,
 								texturePumpState.opaqueCursor,
-								texturePumpBudget);
+								texturePumpBudget,
+								tryLoadMaterialTexture);
 							decalPump = PumpOneVisibleMaterialTexture(
 								decals,
 								texturePumpState.decalCursor,
-								texturePumpBudget);
+								texturePumpBudget,
+								tryLoadMaterialTexture);
 							transparentPump = PumpOneVisibleMaterialTexture(
 								transparents,
 								texturePumpState.transparentCursor,
-								texturePumpBudget);
+								texturePumpBudget,
+								tryLoadMaterialTexture);
 							AccumulateVisibleMaterialTexturePumpScan(
 								opaques.size(),
 								opaquePump,
@@ -2313,31 +2469,79 @@ BaseSceneRenderer::AllDrawables BaseSceneRenderer::ResolveSceneParse(
 			std::make_shared<const std::vector<uint64_t>>(
 				std::move(m_lastStreamingDependencyPins));
 		m_publishedCullReasonDebugSnapshot =
-			std::make_shared<const NLS::Render::Context::LargeSceneCullReasonDebugSnapshot>(
+			std::make_shared<const NLS::Render::LargeSceneCullReasonDebugSnapshot>(
 				std::move(m_lastCullReasonDebugSnapshot));
-		m_publishedHZBOcclusionPrimitivePacketBuildResult =
-			std::make_shared<const SceneOcclusionPrimitivePacketBuildResult>(
-				std::move(m_lastHZBOcclusionPrimitivePacketBuildResult));
+		if (rebuildHZBPackets || previousHZBOcclusionPackets == nullptr)
+			m_publishedHZBOcclusionPrimitivePacketBuildResult =
+				std::make_shared<const SceneOcclusionPrimitivePacketBuildResult>(
+					std::move(m_lastHZBOcclusionPrimitivePacketBuildResult));
+		else
+			m_publishedHZBOcclusionPrimitivePacketBuildResult = previousHZBOcclusionPackets;
 		m_publishedHZBOcclusionFrameInput = m_lastHZBOcclusionFrameInput;
 		m_publishedHasVisiblePickablePrimitiveDrawSources =
 			m_hasLastVisiblePickablePrimitiveDrawSources;
 	}
-	    return { opaques, decals, transparents, skyboxes, input.particles, input.viewOptions, input.sprites, input.defaultSortingLayerRank };
+	    return { std::move(opaques), std::move(decals), std::move(transparents), std::move(skyboxes),
+	        input.particles, input.viewOptions, input.sprites, input.defaultSortingLayerRank };
 }
 
-void BaseSceneRenderer::AppendDistanceFieldScenePass(Render::Context::RenderScenePackage& package,
-    const Render::FrameGraph::FrozenFrameDescriptor& frame,
-    const Render::DistanceField::DistanceFieldDebugSettings& settings, uint64_t frameId)
+void BaseSceneRenderer::AppendDistanceFieldScenePass(Render::RenderScenePackage& package,
+    const Render::FrozenFrameDescriptor& frame,
+    const Render::DistanceFieldDebugSettings& settings, uint64_t frameId, bool samplingRequired)
 {
-    namespace df = Render::DistanceField;
-    namespace context = Render::Context;
-    if (settings.visualization == df::DistanceFieldVisualization::Off && !df::HasDistanceFieldSources())
+    namespace df = NLS::Render;
+    namespace context = NLS::Render;
+#if defined(NLS_ENABLE_TEST_HOOKS)
+    static const bool forceSampling = []
+    {
+        const auto* force = std::getenv("NLS_FORCE_DF_SAMPLING_DEMAND");
+        return force != nullptr && std::strcmp(force, "1") == 0;
+    }();
+    samplingRequired = samplingRequired || forceSampling;
+#endif
+    const bool needed = samplingRequired || settings.visualization != df::DistanceFieldVisualization::Off || settings.forceRebuild;
+    if (!needed)
+    {
+        NLS_PROFILE_NAMED_SCOPE("DistanceFieldScene::Inactive");
+        if (m_distanceFieldViewLifetime != nullptr)
+        {
+            // Old frame owners retain their lifetime until GPU consumers retire.
+            // Shared resident caches remain available for a subsequent request.
+            m_distanceFieldViewLifetime.reset();
+            std::atomic_store(&m_distanceFieldGpuResources, std::shared_ptr<const df::DistanceFieldGpuResources>{});
+            auto paused = GetDistanceFieldStats();
+            paused.maintenanceActive = false;
+            paused.uploadedBytes = paused.dirtyPages = 0u;
+            paused.updateCpuMs = 0.0;
+            std::atomic_store(&m_distanceFieldStats, std::make_shared<const df::DistanceFieldStats>(std::move(paused)));
+            m_distanceFieldGroupedObjects.reset();
+            m_distanceFieldObjectSources.clear();
+            m_renderScene.ClearDistanceFieldObjectCache();
+            std::lock_guard lock(m_additiveRenderScenesMutex);
+            for (const auto& [scene, renderScene] : m_additiveRenderScenes)
+                if (renderScene) renderScene->ClearDistanceFieldObjectCache();
+        }
         return;
+    }
+    NLS_PROFILE_NAMED_SCOPE("DistanceFieldScene::Prepare");
     const auto device = context::DriverRendererAccess::GetExplicitDevice(m_driver);
-    if (!device || !device->GetCapabilities().SupportsFeature(Render::RHI::RHIDeviceFeature::DistanceFields))
+    if (!device || !device->GetCapabilities().SupportsFeature(Render::RHIDeviceFeature::DistanceFields))
+    {
+        m_distanceFieldViewLifetime.reset();
+        std::atomic_store(&m_distanceFieldGpuResources, std::shared_ptr<const df::DistanceFieldGpuResources>{});
+        auto inactive = GetDistanceFieldStats();
+        inactive.maintenanceActive = false;
+        inactive.uploadedBytes = inactive.dirtyPages = 0u;
+        inactive.updateCpuMs = 0.0;
+        std::atomic_store(&m_distanceFieldStats, std::make_shared<const df::DistanceFieldStats>(std::move(inactive)));
         return;
+    }
     auto system = df::DistanceFieldSystem::Get(device);
     std::atomic_store(&m_distanceFieldSystem, system);
+    if (m_distanceFieldViewLifetime == nullptr)
+        m_distanceFieldViewLifetime = df::DistanceFieldSystem::CreateViewLifetime();
+    if (!samplingRequired)
+        std::atomic_store(&m_distanceFieldGpuResources, std::shared_ptr<const df::DistanceFieldGpuResources>{});
     df::DistanceFieldFrameInput input;
     input.viewId = *m_distanceFieldViewLifetime;
     input.viewLifetime = m_distanceFieldViewLifetime;
@@ -2357,7 +2561,7 @@ void BaseSceneRenderer::AppendDistanceFieldScenePass(Render::Context::RenderScen
         input.outputTexture = frame.descriptor.outputColorView->GetTexture();
     if (!input.outputTexture)
     {
-        const auto attachments = Render::FrameGraph::ResolveExternalSceneOutputAttachments(
+        const auto attachments = Render::ResolveExternalSceneOutputAttachments(
             frame.descriptor, "DistanceFieldOutputColor", "DistanceFieldOutputDepth");
         if (attachments.colorView) input.outputTexture = attachments.colorView->GetTexture();
     }
@@ -2366,34 +2570,36 @@ void BaseSceneRenderer::AppendDistanceFieldScenePass(Render::Context::RenderScen
             if ((it->kind == context::RenderPassCommandKind::Lighting || it->kind == context::RenderPassCommandKind::ForwardOpaqueColor ||
                 it->kind == context::RenderPassCommandKind::Transparent) && !it->colorAttachmentViews.empty() && it->colorAttachmentViews.front())
             { input.outputTexture = it->colorAttachmentViews.front()->GetTexture(); break; }
-    const auto appendScene = [&](const RenderScene& scene)
+
     {
-        const auto snapshot = scene.CreatePrimitiveSnapshot(frameId);
-        for (const auto& primitive : snapshot.primitiveRecords)
+        NLS_PROFILE_NAMED_SCOPE("DistanceFieldScene::CollectObjects");
         {
-            if (!primitive.occupied || primitive.tombstoned || !primitive.ownerAlive || !primitive.ownerActive || !primitive.mesh || !primitive.affectDistanceField || primitive.maximumWorldDisplacement > 0)
-                continue;
-            auto path = primitive.mesh->GetSourceArtifactPath();
-            if (path.empty() || !df::FindMeshDistanceFieldSource(path)) continue;
-            df::DistanceFieldObjectInput object;
-            object.sceneId = primitive.handle.sceneId;
-            object.index = primitive.handle.index;
-            object.generation = primitive.handle.generation;
-            object.meshArtifactPath = std::move(path);
-            object.localToWorld = primitive.worldMatrix * primitive.userMatrix;
-            object.mostlyStatic = primitive.distanceFieldMostlyStatic;
-            input.objects.push_back(std::move(object));
+            std::vector<RenderScene::DistanceFieldObjectSnapshot> sources;
+            sources.push_back(m_renderScene.GetDistanceFieldObjectSnapshot());
+            {
+                std::lock_guard lock(m_additiveRenderScenesMutex);
+                for (const auto& [scene, renderScene] : m_additiveRenderScenes)
+                    if (renderScene) sources.push_back(renderScene->GetDistanceFieldObjectSnapshot());
+            }
+            if (m_distanceFieldGroupedObjects == nullptr || sources != m_distanceFieldObjectSources)
+            {
+                std::vector<df::DistanceFieldObjectInput> objects;
+                size_t count = 0u;
+                for (const auto& source : sources) count += source->size();
+                objects.reserve(count);
+                for (const auto& source : sources) objects.insert(objects.end(), source->begin(), source->end());
+                m_distanceFieldGroupedObjects = std::make_shared<const std::vector<df::DistanceFieldObjectInput>>(
+                    df::GroupDistanceFieldObjects(std::move(objects)));
+                m_distanceFieldObjectSources = std::move(sources);
+            }
+            input.objectSnapshot = m_distanceFieldGroupedObjects;
         }
-    };
-    appendScene(m_renderScene);
-    {
-        std::lock_guard lock(m_additiveRenderScenesMutex);
-        for (const auto& [scene, renderScene] : m_additiveRenderScenes)
-            if (renderScene) appendScene(*renderScene);
     }
-    input.objects = df::GroupDistanceFieldObjects(std::move(input.objects));
     auto built = system->BuildFrame(std::move(input));
+    NLS_PROFILE_NAMED_SCOPE("DistanceFieldScene::IntegratePasses");
     std::atomic_store(&m_distanceFieldStats, std::make_shared<const df::DistanceFieldStats>(built.stats));
+    if (samplingRequired)
+        std::atomic_store(&m_distanceFieldGpuResources, built.gpuResources);
     if (built.timingReadback) package.postSubmitBufferReadbacks.push_back(*built.timingReadback);
     for (auto& pass : built.passes)
     {
@@ -2455,45 +2661,46 @@ void BaseSceneRenderer::AppendDistanceFieldScenePass(Render::Context::RenderScen
     package.containsComputeDispatchInputs = package.containsComputeDispatchInputs || !built.passes.empty();
 }
 
-void BaseSceneRenderer::AppendParticleScenePass(Render::Context::RenderScenePackage& package,
-    const Render::FrameGraph::FrozenFrameDescriptor& frame, const std::vector<ParticleViewInput>& particles, const SceneRenderOptions& options)
+void BaseSceneRenderer::AppendParticleScenePass(Render::RenderScenePackage& package,
+    const Render::FrozenFrameDescriptor& frame, const std::vector<ParticleViewInput>& particles, const SceneRenderOptions& options)
 {
     std::string error;
-    if (!m_particleRenderer.AppendPass(Render::Context::DriverRendererAccess::GetExplicitDevice(m_driver),package,frame,particles,error,options))
+    if (!m_particleRenderer.AppendPass(Render::DriverRendererAccess::GetExplicitDevice(m_driver),package,frame,particles,error,options))
         throw std::runtime_error("Particle scene pass: "+error);
 }
 
-void BaseSceneRenderer::AppendSpriteScenePass(Render::Context::RenderScenePackage& package,
-    const Render::FrameGraph::FrozenFrameDescriptor& frame,
+void BaseSceneRenderer::AppendSpriteScenePass(Render::RenderScenePackage& package,
+    const Render::FrozenFrameDescriptor& frame,
     const std::vector<std::shared_ptr<const SpriteRenderProxy>>& sprites)
 {
     std::string error;
-    if (!m_spriteRenderer.AppendPass(Render::Context::DriverRendererAccess::GetExplicitDevice(m_driver), package, frame, sprites, error,m_spriteCpuExpanded.load()))
+    if (!m_spriteRenderer.AppendPass(Render::DriverRendererAccess::GetExplicitDevice(m_driver), package, frame, sprites, error,m_spriteCpuExpanded.load()))
         NLS_LOG_ERROR("Sprite rendering: " + error);
-    Render::Context::FinalizeTransparentSubmission(package);
+    Render::FinalizeTransparentSubmission(package);
 }
 
-Render::Sprites::SpriteSortKey BaseSceneRenderer::CaptureTransparentSortKey(const Drawable& drawable,
-    const Render::FrameGraph::FrozenFrameDescriptor& frame, int32_t sortingLayerRank)
+Render::SpriteSortKey BaseSceneRenderer::CaptureTransparentSortKey(const Drawable& drawable,
+    const Render::FrozenFrameDescriptor& frame, int32_t sortingLayerRank)
 {
     const auto* object = drawable.TryGetDescriptor<EngineDrawableDescriptor>();
     if (!object || !frame.descriptor.camera) return {};
     const auto position = object->modelMatrix * Maths::Vector4(0,0,0,1);
-    const auto view = frame.descriptor.camera->GetViewMatrix() * position;
-    return {sortingLayerRank,0,
-        std::isfinite(view.z) ? -view.z : 0.f, object->stableSortKey};
+    const auto depth=frame.descriptor.camera->GetTransparencySortDistance({position.x,position.y,position.z});
+    return Render::BuildSpriteSortKey({sortingLayerRank,0,
+        std::isfinite(depth)?depth:0.f,object->stableSortKey},object->sortingGroups,*frame.descriptor.camera);
 }
 
 BaseSceneRenderer::SceneParseInput BaseSceneRenderer::BeginSceneParse(
-	const NLS::Render::FrameGraph::FrozenFrameDescriptor& frame)
+	const NLS::Render::FrozenFrameDescriptor& frame)
 {
 	NLS_PROFILE_SCOPE();
 	SceneParseInput input;
-	input.defaultSortingLayerRank = Assets::CaptureSpriteSortingLayers()->ResolveRank(Core::Assets::SpriteSortingLayers::DefaultId);
+	input.defaultSortingLayerRank = CaptureSpriteSortingLayers()->ResolveRank(Core::SpriteSortingLayers::DefaultId);
 
 	auto& sceneDescriptor = GetDescriptor<SceneDescriptor>();
 	input.overrideMaterial = sceneDescriptor.overrideMaterial;
 	input.viewOptions = sceneDescriptor.viewOptions;
+	input.lodTransitionDeltaSeconds = sceneDescriptor.lodTransitionDeltaSeconds;
 	input.frustumOverride = sceneDescriptor.frustumOverride;
 	input.skipSceneDrawables = sceneDescriptor.skipSceneDrawables;
 		input.suppressVisibleMaterialTextureRequests =
@@ -2506,14 +2713,14 @@ BaseSceneRenderer::SceneParseInput BaseSceneRenderer::BeginSceneParse(
 	{
 		auto settings = m_largeSceneSettings;
 		const auto diagnostics =
-			NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(m_driver);
+			NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(m_driver);
 		if (diagnostics.editorValidationOcclusionStackCount != 0u)
 			settings.enableHZBOcclusion = true;
 		SceneOcclusionCapabilityRequest capabilityRequest;
 		capabilityRequest.opaqueDepthFormat =
-			static_cast<NLS::Render::RHI::TextureFormat>(ResolveDepthFormatKey(frame.descriptor));
+			static_cast<NLS::Render::TextureFormat>(ResolveDepthFormatKey(frame.descriptor));
 		const auto device =
-			NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_driver);
+			NLS::Render::DriverRendererAccess::GetExplicitDevice(m_driver);
 		const auto support = device != nullptr
 			? SceneOcclusionSystem::ResolveCapabilities(*device, capabilityRequest)
 			: SceneOcclusionCapabilitySupport{};
@@ -2538,7 +2745,7 @@ BaseSceneRenderer::SceneParseInput BaseSceneRenderer::BeginSceneParse(
 	input.cullReasonDebugSnapshotMaxEntries = GetCullReasonDebugSnapshotMaxEntries();
 
 		const auto makeCapture = [this, &input, &frame](
-		SceneSystem::Scene& scene,
+		Scene& scene,
 		RenderScene& renderScene,
 		const bool includeSkyboxes,
 		const bool requireExplicitMaterialTextures,
@@ -2548,6 +2755,7 @@ BaseSceneRenderer::SceneParseInput BaseSceneRenderer::BeginSceneParse(
 		std::shared_ptr<RenderScene> renderSceneOwner = {})
 	{
 		SceneSynchronizeCapture capture;
+            SortingGroupCaptureContext sortingGroups;
 		capture.sceneIdentity = &scene;
 		capture.renderScene = &renderScene;
 		capture.renderSceneOwner = renderSceneOwner;
@@ -2572,6 +2780,7 @@ BaseSceneRenderer::SceneParseInput BaseSceneRenderer::BeginSceneParse(
                         particle.localToWorld = scene.CapturePhysicsPresentationTransform(*owner).worldMatrix;
                     particle.ownerId = uint64_t(owner->GetInstanceID());
                     particle.sortingLayerRank = input.defaultSortingLayerRank;
+                    particle.sortingGroups=sortingGroups.Capture(*owner);
                     for (const auto& emitter : particleFrame->system->asset.emitters)
                     {
                         std::vector<VFX::SpriteMaterial> materials;
@@ -2642,10 +2851,10 @@ BaseSceneRenderer::SceneParseInput BaseSceneRenderer::BeginSceneParse(
 					result->stats = renderScenePtr->CompleteSynchronize(std::move(request), syncOptions);
 						result->completed = true;
 					};
-				if (NLS::Render::Context::RenderingThreadSystem::IsInRenderingThread())
+				if (NLS::Render::RenderingThreadSystem::IsInRenderingThread())
 					apply();
 				else
-					NLS::Render::Context::EnqueueRenderCommand<struct SceneProxyUpdateCommand>(std::move(apply));
+					NLS::Render::EnqueueRenderCommand<struct SceneProxyUpdateCommand>(std::move(apply));
 		}
 		return capture;
 	};
@@ -2702,26 +2911,26 @@ BaseSceneRenderer::SceneParseInput BaseSceneRenderer::BeginSceneParse(
 }
 
 BaseSceneRenderer::AllDrawables BaseSceneRenderer::ParseScene(
-	const NLS::Render::FrameGraph::FrozenFrameDescriptor& frame)
+	const NLS::Render::FrozenFrameDescriptor& frame)
 {
 	auto input = BeginSceneParse(frame);
-	if (!NLS::Render::Context::RenderingThreadSystem::IsInRenderingThread())
+	if (!NLS::Render::RenderingThreadSystem::IsInRenderingThread())
 	{
 		auto drawables = std::make_shared<AllDrawables>();
-		const auto completion = NLS::Render::Context::EnqueueRenderCommand<struct ResolveSceneViewCommand>(
+		const auto completion = NLS::Render::EnqueueRenderCommand<struct ResolveSceneViewCommand>(
 			[this, input = std::move(input), frame, drawables]() mutable
 			{
 				*drawables = ResolveSceneParse(input, frame);
 			});
 #if defined(NLS_ENABLE_TEST_HOOKS)
-		if (!NLS::Render::Context::RenderingThreadSystem::HasActiveRenderThread())
-			(void)NLS::Render::Context::RenderCommandDispatcher::Dispatch();
+		if (!NLS::Render::RenderingThreadSystem::HasActiveRenderThread())
+			(void)NLS::Render::RenderCommandDispatcher::Dispatch();
 #endif
 		completion.Wait();
 		if (!completion.Succeeded())
 			throw std::runtime_error(completion.GetDiagnostic());
-		if (NLS::Render::Context::HasRenderFatalError())
-			throw std::runtime_error(NLS::Render::Context::GetRenderFatalError());
+		if (NLS::Render::HasRenderFatalError())
+			throw std::runtime_error(NLS::Render::GetRenderFatalError());
 		return std::move(*drawables);
 	}
 	return ResolveSceneParse(input, frame);

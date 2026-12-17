@@ -1,7 +1,7 @@
 #pragma once
 #include "CookTypes.h"
 
-namespace NLS::Cook::Detail
+namespace NLS::Cook
 {
 // Leaves the existing asset ordering intact, then orders ECS inputs so a cold
 // cook publishes referenced ECS artifacts before their consumers.

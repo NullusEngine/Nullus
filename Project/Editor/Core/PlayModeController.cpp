@@ -3,7 +3,7 @@
 #include <atomic>
 #include <exception>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 namespace { std::atomic<uint64_t> nextSession { 1 }; }
 void PlayModeController::Enqueue(Request request) { std::lock_guard lock(m_requestsMutex);m_requests.push_back(request); }

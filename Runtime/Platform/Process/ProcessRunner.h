@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Platform::Process
+namespace NLS::Platform
 {
 struct ProcessRunOptions
 {

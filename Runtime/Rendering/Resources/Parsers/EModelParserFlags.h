@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace NLS::Render::Resources::Parsers
+namespace NLS::Render
 {
 	/**
 	* Some flags that can be used for model parsing

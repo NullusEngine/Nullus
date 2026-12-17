@@ -7,24 +7,24 @@
 #include "Rendering/Entities/Drawable.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     struct ThreadedFrameTelemetry;
 }
 
-namespace NLS::Render::Data
+namespace NLS::Render
 {
     struct DrawCallOptimizationStats;
 }
 
-namespace NLS::Render::Core
+namespace NLS::Render
 {
 class NLS_RENDER_API RendererStats
 {
 public:
     void BeginFrame();
     void EndFrame();
-    void RecordSubmittedDraw(const Entities::Drawable& drawable, uint32_t instanceCount);
+    void RecordSubmittedDraw(const Drawable& drawable, uint32_t instanceCount);
     void RecordSceneParse(uint64_t opaqueCount, uint64_t transparentCount, uint64_t skyboxCount);
     void RecordGBufferMaterialSync();
     void RecordGBufferMaterialResolve(bool hit);
@@ -32,20 +32,25 @@ public:
     void RecordPreparedRecordedDrawStaticBaseFastPath(bool hit);
     void RecordObjectDataRevisionReuse(bool hit);
     void RecordObjectDataRevisionFallback(
-        NLS::Render::Data::ObjectDataRevisionFallbackReason reason);
+        NLS::Render::ObjectDataRevisionFallbackReason reason);
     void RecordObjectDataFastPath(bool hit);
     void RecordDrawCommandCopy(uint64_t count);
     void RecordDrawCommandMove(uint64_t count);
     void RecordRenderBindingSetCreation(uint64_t count = 1u);
     void RecordRenderSnapshotBufferCreation(uint64_t count = 1u);
-    void RecordDrawCallOptimizationStats(const NLS::Render::Data::DrawCallOptimizationStats& stats);
-    void RecordLargeSceneTelemetry(const NLS::Render::Data::LargeSceneTelemetry& telemetry);
-    void RecordPickingDiagnostics(const NLS::Render::Data::PickingDiagnostics& diagnostics);
-    void SetThreadedFrameTelemetry(const NLS::Render::Context::ThreadedFrameTelemetry& telemetry);
+    void RecordDrawCallOptimizationStats(const NLS::Render::DrawCallOptimizationStats& stats);
+    void RecordLargeSceneTelemetry(const NLS::Render::LargeSceneTelemetry& telemetry);
+    void RecordPickingDiagnostics(const NLS::Render::PickingDiagnostics& diagnostics);
+    void RecordTransientPoolTelemetry(
+        const NLS::Render::FrameInfo::TransientPoolTelemetry& telemetry);
+    /** Records RDG execution-selection health; a rejection means a silent fallback. */
+    void RecordRdgSelectionTelemetry(
+        const NLS::Render::FrameInfo::RdgSelectionTelemetry& telemetry);
+    void SetThreadedFrameTelemetry(const NLS::Render::ThreadedFrameTelemetry& telemetry);
     bool ReuseLastThreadedFrameTelemetry();
     static void ApplyThreadedFrameTelemetry(
-        const NLS::Render::Context::ThreadedFrameTelemetry& telemetry,
-        Data::FrameInfo& frameInfo);
+        const NLS::Render::ThreadedFrameTelemetry& telemetry,
+        FrameInfo& frameInfo);
 
     /**
      * Returns a copy rather than a reference.
@@ -56,8 +61,8 @@ public:
      * A reference into mutex-protected storage cannot be handed out safely, so the
      * accessors copy under the lock instead.
      */
-    [[nodiscard]] Data::FrameInfo GetFrameInfo() const;
-    [[nodiscard]] Data::FrameInfo GetCumulativeFrameInfo() const;
+    [[nodiscard]] FrameInfo GetFrameInfo() const;
+    [[nodiscard]] FrameInfo GetCumulativeFrameInfo() const;
     bool IsFrameInfoValid() const;
 
 private:
@@ -66,8 +71,8 @@ private:
     // is sufficient.
     mutable std::mutex m_statsMutex;
     bool m_isFrameInfoValid = true;
-    Data::FrameInfo m_frameInfo;
-    Data::FrameInfo m_cumulativeFrameInfo;
-    std::optional<Data::FrameInfo> m_lastThreadedFrameInfoTelemetry;
+    FrameInfo m_frameInfo;
+    FrameInfo m_cumulativeFrameInfo;
+    std::optional<FrameInfo> m_lastThreadedFrameInfoTelemetry;
 };
 }

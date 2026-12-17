@@ -10,14 +10,14 @@
 #include <utility>
 #include <vector>
 
-namespace NLS::Engine::Serialize
+namespace NLS::Engine
 {
 struct PropertyRecord;
 }
 
 namespace NLS::Scripting
 {
-CLASS(NLS_SCRIPTING_API ScriptComponent) : public NLS::Engine::Components::Component
+CLASS(NLS_SCRIPTING_API ScriptComponent, Icon("editor.icon.asset.script")) : public NLS::Engine::Component
 {
 public:
     GENERATED_BODY()
@@ -63,9 +63,9 @@ public:
     void OnDestroy() override;
 
     bool SerializeObjectGraphProperties(
-        std::vector<NLS::Engine::Serialize::PropertyRecord>& properties) const override;
+        std::vector<NLS::Engine::PropertyRecord>& properties) const override;
     bool DeserializeObjectGraphProperties(
-        const std::vector<NLS::Engine::Serialize::PropertyRecord>& properties) override;
+        const std::vector<NLS::Engine::PropertyRecord>& properties) override;
 
 private:
     void Invoke(ScriptCallback callback, float deltaTime);

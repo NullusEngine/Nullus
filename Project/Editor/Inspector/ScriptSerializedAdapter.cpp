@@ -13,7 +13,7 @@
 
 #include "Inspector/PropertyTypeTraits.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 namespace
 {
@@ -45,10 +45,21 @@ uint64_t HashScriptMetadata(const NLS::Scripting::ScriptFieldMetadata& metadata)
     appendOptionalFloat(metadata.min);
     appendOptionalFloat(metadata.max);
     version = HashCombine(version, metadata.multiline ? 1u : 0u);
+    version = HashCombine(version, metadata.delayed ? 1u : 0u);
     version = HashCombine(version, metadata.readOnly ? 1u : 0u);
     version = HashCombine(version, metadata.hideInInspector ? 1u : 0u);
     version = HashCombine(version, metadata.flags ? 1u : 0u);
+    version = HashCombine(version, metadata.nonReorderable ? 1u : 0u);
+    version = HashCombine(version, metadata.enumButtons ? 1u : 0u);
+    version = HashCombine(version, metadata.enumIncludeObsolete ? 1u : 0u);
+    for (const auto& name : metadata.enumObsoleteNames)
+        version = HashCombine(version, HashString(name));
     version = HashCombine(version, metadata.colorUsage ? 1u : 0u);
+    version = HashCombine(version, metadata.colorShowAlpha ? 1u : 0u);
+    version = HashCombine(version, metadata.colorHdr ? 1u : 0u);
+    version = HashCombine(version, metadata.gradientUsage ? 1u : 0u);
+    version = HashCombine(version, metadata.gradientHdr ? 1u : 0u);
+    version = HashCombine(version, static_cast<uint64_t>(metadata.gradientColorSpace + 1));
     return HashCombine(version, HashString(metadata.referenceTypeConstraint));
 }
 
@@ -335,4 +346,4 @@ void ScriptSerializedAdapter::ApplyPropertyPresentation(
     if (node.kind == InspectorPropertyKind::Enum && node.metadata.flags)
         node.kind = InspectorPropertyKind::Flags;
 }
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

@@ -20,7 +20,7 @@
 
 #include "Undo/UndoBlobStore.h"
 
-namespace NLS::Editor::Undo
+namespace NLS::Editor
 {
 using CommandId = uint64_t;
 using UndoPendingToken = uint64_t;
@@ -476,7 +476,7 @@ public:
         UndoPendingToken token,
         UndoCompletionResult completion);
     // Command callbacks may arrive from worker threads. The service owns the
-    // queue and drains it from Editor::PreUpdate so cursor/history/listeners
+    // queue and drains it from PreUpdate so cursor/history/listeners
     // are only touched by the editor thread.
     [[nodiscard]] size_t DrainPendingCompletions();
 
@@ -617,4 +617,4 @@ private:
     bool m_poisoned = false;
     std::string m_poisonMessage;
 };
-} // namespace NLS::Editor::Undo
+} // namespace NLS::Editor

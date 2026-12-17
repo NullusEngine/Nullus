@@ -3,6 +3,7 @@
 #include "JsonFwd.h"
 #include "Reflection/Variant.h"
 #include "Reflection/Type.h"
+#include "Serialize/ObjectArchive.h"
 #include <limits>
 namespace NLS
 {
@@ -17,7 +18,11 @@ public:
     virtual ~IJsonHandler() = default;
 
 
-    virtual void SerializeImpl(const meta::Variant& data, json& output) const = 0;
+    /// @brief Writes the selected fields to the JSON value tree.
+    /// @param data Reflected input.
+    /// @param output Destination value.
+    /// @param purpose Document or player release transfer.
+    virtual void SerializeImpl(const meta::Variant& data, json& output, Core::TransferPurpose purpose) const = 0;
 
     // 反序列化有两种情况：
     // 一是在input中包含了对象类型，例如该对象是Json中的顶层对象。

@@ -11,7 +11,7 @@
 #include "Rendering/ShaderLab/ShaderLabAsset.h"
 #include "Rendering/ShaderLab/ShaderLabVariant.h"
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     using ShaderLabPropertyId = uint64_t;
 

@@ -21,7 +21,7 @@
 #include <Rendering/Resources/Shader.h>
 #include <Rendering/Geometry/BoundingSphereUtils.h>
 
-namespace NLS::Editor::Rendering
+namespace NLS::Editor
 {
     constexpr float kSelectionOutlineParentClassification = 0.0f;
     constexpr float kSelectionOutlineChildClassification = 1.0f;
@@ -30,9 +30,9 @@ namespace NLS::Editor::Rendering
     {
         struct SelectionMeshItem
         {
-            Engine::Components::MeshRenderer* meshRenderer = nullptr;
-            NLS::Render::Resources::Material* sourceMaterial = nullptr;
-            NLS::Render::Resources::Mesh* mesh = nullptr;
+            Engine::MeshRenderer* meshRenderer = nullptr;
+            NLS::Render::Material* sourceMaterial = nullptr;
+            NLS::Render::Mesh* mesh = nullptr;
             Maths::Matrix4 worldMatrix = Maths::Matrix4::Identity;
             Maths::Vector3 worldScale = Maths::Vector3::One;
             Maths::Quaternion worldRotation = Maths::Quaternion::Identity;
@@ -43,7 +43,7 @@ namespace NLS::Editor::Rendering
 
         struct SelectionCameraItem
         {
-            Engine::Components::CameraComponent* cameraComponent = nullptr;
+            Engine::CameraComponent* cameraComponent = nullptr;
             Maths::Vector3 worldPosition = Maths::Vector3::Zero;
             Maths::Quaternion worldRotation = Maths::Quaternion::Identity;
             float selectionGroupId = 1.0f;
@@ -52,7 +52,7 @@ namespace NLS::Editor::Rendering
 
         std::vector<SelectionMeshItem> selectionMeshItems;
         std::vector<SelectionCameraItem> cameras;
-        std::vector<Engine::Components::LightComponent*> lights;
+        std::vector<Engine::LightComponent*> lights;
         uint64_t visitedGameObjects = 0u;
 
         void Clear()
@@ -67,7 +67,7 @@ namespace NLS::Editor::Rendering
     struct DebugGameObjectSelectionFilter
     {
         Engine::LayerMask visibleLayers { 0xFFFFFFFFu };
-        const NLS::Render::Data::Frustum* frustum = nullptr;
+        const NLS::Render::Frustum* frustum = nullptr;
         bool excludeEditorOnlyObjects = true;
         std::vector<int32_t> hiddenObjectIds;
     };
@@ -91,13 +91,13 @@ namespace NLS::Editor::Rendering
             return true;
         if (item.meshRenderer == nullptr || item.mesh == nullptr)
             return false;
-        if (item.meshRenderer->GetFrustumBehaviour() == Engine::Components::MeshRenderer::EFrustumBehaviour::DISABLED)
+        if (item.meshRenderer->GetFrustumBehaviour() == Engine::MeshRenderer::EFrustumBehaviour::DISABLED)
             return true;
 
         const auto* shader=item.sourceMaterial?item.sourceMaterial->GetShader():nullptr;
         const auto contract=shader?shader->GetMaterialInterface():nullptr;
         if(contract && contract->usesWorldPositionOffset)
-        {auto bounds=NLS::Render::Geometry::TransformBounds(item.mesh->GetBounds(),item.worldMatrix);
+        {auto bounds=NLS::Render::TransformBounds(item.mesh->GetBounds(),item.worldMatrix);
             const auto padding=contract->maximumWorldDisplacement*2.f;bounds.size+=Maths::Vector3(padding,padding,padding);
             return filter.frustum->BoundsInFrustum(bounds,Maths::Matrix4::Identity);}
         return filter.frustum->BoundsInFrustum(item.mesh->GetBounds(),item.worldMatrix);
@@ -135,10 +135,10 @@ namespace NLS::Editor::Rendering
             // GetComponent<T>() re-enters the reflection registry for each
             // requested type, and doing that up to four times per GameObject
             // dominated large selection collections.
-            Engine::Components::MeshRenderer* meshRenderer = nullptr;
-            Engine::Components::MeshFilter* meshFilter = nullptr;
-            Engine::Components::CameraComponent* cameraComponent = nullptr;
-            Engine::Components::LightComponent* lightComponent = nullptr;
+            Engine::MeshRenderer* meshRenderer = nullptr;
+            Engine::MeshFilter* meshFilter = nullptr;
+            Engine::CameraComponent* cameraComponent = nullptr;
+            Engine::LightComponent* lightComponent = nullptr;
             if (actorVisibleToSceneView)
             {
                 for (const auto& component : actor.GetComponents())
@@ -148,13 +148,13 @@ namespace NLS::Editor::Rendering
 
                     auto* rawComponent = component.get();
                     if (meshRenderer == nullptr)
-                        meshRenderer = dynamic_cast<Engine::Components::MeshRenderer*>(rawComponent);
+                        meshRenderer = dynamic_cast<Engine::MeshRenderer*>(rawComponent);
                     if (meshFilter == nullptr)
-                        meshFilter = dynamic_cast<Engine::Components::MeshFilter*>(rawComponent);
+                        meshFilter = dynamic_cast<Engine::MeshFilter*>(rawComponent);
                     if (collectCameras && cameraComponent == nullptr)
-                        cameraComponent = dynamic_cast<Engine::Components::CameraComponent*>(rawComponent);
+                        cameraComponent = dynamic_cast<Engine::CameraComponent*>(rawComponent);
                     if (collectLights && lightComponent == nullptr)
-                        lightComponent = dynamic_cast<Engine::Components::LightComponent*>(rawComponent);
+                        lightComponent = dynamic_cast<Engine::LightComponent*>(rawComponent);
 
                     if (meshRenderer != nullptr && meshFilter != nullptr &&
                         (!collectCameras || cameraComponent != nullptr) &&
@@ -170,7 +170,7 @@ namespace NLS::Editor::Rendering
                 auto* mesh = meshFilter != nullptr ? meshFilter->ResolveMesh() : nullptr;
                 if (mesh != nullptr)
                 {
-                    NLS::Render::Resources::Material* sourceMaterial = nullptr;
+                    NLS::Render::Material* sourceMaterial = nullptr;
                     const auto materialIndex = mesh->GetMaterialIndex();
                     if (materialIndex < meshRenderer->GetMaterials().size())
                         sourceMaterial = meshRenderer->ResolveMaterialAtIndex(materialIndex);

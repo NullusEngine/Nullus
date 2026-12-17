@@ -45,6 +45,7 @@ public:
     static constexpr ::NLS::meta::TypeKey StaticMetaTypeKey() { return ::NLS::meta::HashTypeKey("<#= type.QualifiedName #>"); } \
 <# if (enableObjectBridge) { #>
     const char* GetObjectTypeName(void) const override { return "<#= type.QualifiedName #>"; } \
+    ::NLS::meta::TypeKey GetObjectTypeKey(void) const override { return StaticMetaTypeKey(); } \
 <# } #>
     friend void ::NLS::meta_generated::<#= registerFunctionName #>(::NLS::meta::ReflectionDatabase& db, ::NLS::meta::ReflectionRegistrationPhase phase); \
     friend class ::NLS::meta_generated::<#= registrarClassName #>;
@@ -86,6 +87,7 @@ struct <#= accessStructName #>
     static constexpr ::NLS::meta::TypeKey StaticMetaTypeKey() { return ::NLS::meta::HashTypeKey("<#= type.QualifiedName #>"); } \
 <# if (enableObjectBridge) { #>
     const char* GetObjectTypeName(void) const override { return "<#= type.QualifiedName #>"; } \
+    ::NLS::meta::TypeKey GetObjectTypeKey(void) const override { return StaticMetaTypeKey(); } \
 <# } #>
     friend void ::NLS::meta_generated::<#= registerFunctionName #>(::NLS::meta::ReflectionDatabase& db, ::NLS::meta::ReflectionRegistrationPhase phase); \
     friend class ::NLS::meta_generated::<#= registrarClassName #>; \

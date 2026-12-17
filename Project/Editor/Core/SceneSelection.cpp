@@ -14,16 +14,16 @@
 #include <Math/Vector4.h>
 #include "Inspector/NativeReflectionAdapter.h"
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
-Inspector::InspectorTargetSet FilterSceneSelection(const Inspector::InspectorTargetSet& selection,
-    const Engine::SceneSystem::Scene& scene)
+InspectorTargetSet FilterSceneSelection(const InspectorTargetSet& selection,
+    const Engine::Scene& scene)
 {
     auto result = selection;
     std::erase_if(result.targets, [&scene](const auto& target)
     {
-        if (target.kind != Inspector::InspectorTargetKind::GameObject) return true;
-        auto* object = dynamic_cast<Engine::GameObject*>(Inspector::NativeReflectionAdapter::ResolveObject(target));
+        if (target.kind != InspectorTargetKind::GameObject) return true;
+        auto* object = dynamic_cast<Engine::GameObject*>(NativeReflectionAdapter::ResolveObject(target));
         return !object || object->GetScene() != &scene || object->IsEditorTransient();
     });
     result.Normalize();
@@ -91,7 +91,11 @@ SceneSelectionTransform TransformSceneSelection(const SceneSelectionTransform& b
     {
         Maths::Vector3 ratio;
         for (int axis = 0; axis < 3; ++axis)
-            ratio[axis] = VectorLength(Column(currentHandle, axis)) / (std::max)(1.e-6f, VectorLength(Column(startHandle, axis)));
+        {
+            const auto original = Column(startHandle, axis);
+            ratio[axis] = Maths::Vector3::Dot(Column(currentHandle, axis), original) /
+                (std::max)(1.e-6f, Maths::Vector3::Dot(original, original));
+        }
         if (pivot == SceneViewGizmoPivot::Center)
             result.worldPosition = center + basis * Product(ratio, Maths::Quaternion::Inverse(basis) * (before.worldPosition - center));
         if (pivot == SceneViewGizmoPivot::Pivot && space == SceneViewGizmoSpace::Local)
@@ -101,7 +105,9 @@ SceneSelectionTransform TransformSceneSelection(const SceneSelectionTransform& b
             {
                 Maths::Vector3 unit{}; unit[axis] = 1;
                 const auto local = Maths::Quaternion::Inverse(basis) * (before.worldRotation * unit);
-                result.localScale[axis] = before.localScale[axis] * VectorLength(Product(ratio, local));
+                const auto scaled = Product(ratio, local);
+                result.localScale[axis] = before.localScale[axis] *
+                    std::copysign(VectorLength(scaled), Maths::Vector3::Dot(scaled, local));
             }
     }
     return result;
@@ -162,8 +168,8 @@ std::optional<SceneSelectionBounds> GetSceneSelectionBounds(
         if (!visited.insert(object).second) return geometryByObject[object];
         bool hasGeometry = false;
         if (auto* transform = object->GetTransform())
-            if (auto* renderer = object->GetComponent<Engine::Components::MeshRenderer>(); renderer && renderer->IsSelfEnabled())
-                if (auto* filter = object->GetComponent<Engine::Components::MeshFilter>())
+            if (auto* renderer = object->GetComponent<Engine::MeshRenderer>(); renderer && renderer->IsSelfEnabled())
+                if (auto* filter = object->GetComponent<Engine::MeshFilter>())
                     if (auto* mesh = filter->ResolveMesh())
                     {
                         hasGeometry = true;

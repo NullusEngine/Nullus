@@ -1,26 +1,37 @@
 #include "Undo/UndoBlobStore.h"
+#include "Core/Filesystem/FileSystem.h"
+
+#include "Guid.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
+#include <charconv>
 #include <exception>
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <string>
 #include <system_error>
 #include <unordered_set>
 #include <utility>
 
 #include "Assets/ArtifactManifest.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
-namespace NLS::Editor::Undo
+namespace NLS::Editor
 {
 namespace
 {
 constexpr size_t kStorageKeyLength = 64u;
 constexpr size_t kStorageShardLength = 2u;
 constexpr size_t kWriteChunkBytes = 256u * 1024u;
+// A staging name shares a directory with a 64-character content hash, so its suffix has to stay
+// short: a verbose timestamp-based suffix pushed the publish path past Windows' legacy
+// 260-character limit on deep project roots. Eight random hex digits identify the process and
+// eight more identify the publish inside it, which is what keeps two editors' staging
+// directories distinct without spending the path budget on them.
+constexpr size_t kStagingProcessTokenLength = 8u;
 
 std::atomic_uint64_t g_temporarySequence = 1u;
 
@@ -215,13 +226,26 @@ template <typename Visitor>
 {
     error.clear();
     const auto parent = blobPath.parent_path();
+    // One random base per process: a sequence alone is only unique inside one process, and two
+    // editors publishing to the same project root must not choose the same staging name. The
+    // base stays short because it shares the path with a 64-character content hash.
+    static const std::string processToken = []
+    {
+        auto guid = NLS::Guid::New().ToString();
+        guid.erase(std::remove(guid.begin(), guid.end(), '-'), guid.end());
+        if (guid.size() > kStagingProcessTokenLength)
+            guid.resize(kStagingProcessTokenLength);
+        return guid;
+    }();
     for (size_t attempt = 0u; attempt < 32u; ++attempt)
     {
         error.clear();
         const auto sequence = g_temporarySequence.fetch_add(1u, std::memory_order_relaxed);
-        const auto timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        const auto name = "." + blobPath.filename().string() + ".pending." +
-            std::to_string(timestamp) + "." + std::to_string(sequence);
+        std::array<char, 16> suffix{};
+        const auto formatted = std::to_chars(suffix.data(), suffix.data() + suffix.size(),
+            static_cast<uint64_t>(sequence) * 32u + attempt, 16);
+        const std::string token(suffix.data(), formatted.ptr);
+        const auto name = "." + blobPath.filename().string() + ".p." + processToken + token;
         const auto staging = parent / name;
         if (std::filesystem::create_directory(staging, error))
             return staging;
@@ -239,10 +263,9 @@ void RemoveStagingDirectory(const std::filesystem::path& staging)
     if (staging.empty())
         return;
 
-    std::error_code error;
-    std::filesystem::remove(staging / "payload", error);
-    error.clear();
-    std::filesystem::remove(staging, error);
+    // Neither result was ever read, and the variable existed only to select the non-throwing overload.
+    (void)NLS::Core::GetFileSystem().Delete((staging / "payload").string(), /*recurse=*/false);
+    (void)NLS::Core::GetFileSystem().Delete(staging.string(), /*recurse=*/false);
 }
 
 [[nodiscard]] UndoBlobStoreResult WriteFileFully(
@@ -329,7 +352,7 @@ UndoBlobStoreWriteResult UndoBlobStore::Store(const std::span<const uint8_t> byt
         return result;
     }
 
-    const auto storageKey = NLS::Core::Assets::BuildArtifactStorageFileName(bytes.data(), bytes.size());
+    const auto storageKey = NLS::Core::BuildArtifactStorageFileName(bytes.data(), bytes.size());
     if (!IsLowerHexStorageKey(storageKey))
     {
         result.status = UndoBlobStoreStatus::IoError;
@@ -364,22 +387,27 @@ UndoBlobStoreWriteResult UndoBlobStore::Store(const std::span<const uint8_t> byt
 
     const auto blobPath = BlobPathForKey(storageKey);
     std::error_code error;
-    std::filesystem::create_directories(blobPath.parent_path(), error);
-    if (error)
+std::string directoryDiagnostics;
+    if (!blobPath.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(blobPath.parent_path().string(), &directoryDiagnostics))
+
     {
         result.status = UndoBlobStoreStatus::IoError;
         result.message = "Could not create undo blob directory: " + error.message();
         return result;
     }
 
-    const bool targetExists = std::filesystem::exists(blobPath, error);
-    if (error)
+    // `error` above belongs to create_directories; this query keeps its OWN reason so the two failures cannot
+    // overwrite each other. `diagnostics` preserves the OS message the old code reported.
+    std::string inspectDiagnostics;
+    const NLS::Core::StatusResult targetExists =
+        NLS::Core::FilesystemQuery::Exists(blobPath, &inspectDiagnostics);
+    if (!targetExists.Ok() && targetExists.error != NLS::Core::kFileSystemErrorNotFound)
     {
         result.status = UndoBlobStoreStatus::IoError;
-        result.message = "Could not inspect undo blob destination: " + error.message();
+        result.message = "Could not inspect undo blob destination: " + inspectDiagnostics;
         return result;
     }
-    if (targetExists)
+    if (targetExists.value)
     {
         const auto valid = ValidateBlobFileLocked(storageKey, byteCount);
         if (!valid.Succeeded())
@@ -759,10 +787,11 @@ UndoBlobStoreResult UndoBlobStore::EnsureInitializedLocked()
         return MakeResult(UndoBlobStoreStatus::InvalidArgument, "Undo blob store root is empty.");
 
     std::error_code error;
-    std::filesystem::create_directories(m_options.root, error);
-    if (error)
-        return MakeResult(UndoBlobStoreStatus::IoError, "Could not create undo blob root: " + error.message());
-    if (!std::filesystem::is_directory(m_options.root, error) || error)
+    std::string directoryDiagnostics;
+    if (!NLS::Core::GetFileSystem().CreatePath(m_options.root.string(), &directoryDiagnostics))
+        return MakeResult(UndoBlobStoreStatus::IoError,
+            "Could not create undo blob root: " + directoryDiagnostics);
+    if (!NLS::Core::FilesystemQuery::IsDirectory(m_options.root).value)
     {
         const auto message = error ? error.message() : "Configured undo blob root is not a directory.";
         return MakeResult(UndoBlobStoreStatus::IoError, "Could not use undo blob root: " + message);
@@ -783,7 +812,7 @@ UndoBlobStoreResult UndoBlobStore::EnsureInitializedLocked()
 
             // A malformed or externally corrupted file remains unreferenced.
             // CleanupUnreferenced can remove it; Retain/Load never trust it.
-            const auto actualKey = NLS::Core::Assets::BuildArtifactStorageFileNameFromFile(path);
+            const auto actualKey = NLS::Core::BuildArtifactStorageFileNameFromFile(path);
             if (actualKey == storageKey)
                 discovered.emplace_back(std::move(storageKey), BlobEntry {static_cast<uint64_t>(byteCount), 0u});
             return MakeResult(UndoBlobStoreStatus::Success);
@@ -834,7 +863,7 @@ UndoBlobStoreResult UndoBlobStore::ValidateBlobFileLocked(
     if (byteCount != expectedByteCount)
         return MakeResult(UndoBlobStoreStatus::Corrupt, "Undo blob byte count no longer matches its reference.");
 
-    const auto actualKey = NLS::Core::Assets::BuildArtifactStorageFileNameFromFile(path);
+    const auto actualKey = NLS::Core::BuildArtifactStorageFileNameFromFile(path);
     if (actualKey != storageKey)
         return MakeResult(UndoBlobStoreStatus::Corrupt, "Undo blob content hash no longer matches its reference.");
     return MakeResult(UndoBlobStoreStatus::Success);
@@ -844,4 +873,4 @@ std::filesystem::path UndoBlobStore::BlobPathForKey(const std::string& storageKe
 {
     return m_options.root / storageKey.substr(0u, kStorageShardLength) / storageKey;
 }
-} // namespace NLS::Editor::Undo
+} // namespace NLS::Editor

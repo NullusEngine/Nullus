@@ -1,6 +1,6 @@
 #include "Rendering/ShaderLab/ShaderLabTypes.h"
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     const char* ToString(const ShaderLabPropertyType type)
     {
@@ -28,21 +28,21 @@ namespace NLS::Render::ShaderLab
         }
     }
 
-    NLS::Render::Settings::ECullFace ToRhiCullFace(const ShaderLabCullMode mode)
+    NLS::Render::ECullFace ToRhiCullFace(const ShaderLabCullMode mode)
     {
         switch (mode)
         {
-        case ShaderLabCullMode::Front: return NLS::Render::Settings::ECullFace::FRONT;
-        case ShaderLabCullMode::Back: return NLS::Render::Settings::ECullFace::BACK;
+        case ShaderLabCullMode::Front: return NLS::Render::ECullFace::FRONT;
+        case ShaderLabCullMode::Back: return NLS::Render::ECullFace::BACK;
         case ShaderLabCullMode::Off:
         default:
-            return NLS::Render::Settings::ECullFace::BACK;
+            return NLS::Render::ECullFace::BACK;
         }
     }
 
-    NLS::Render::RHI::RHIRasterStateDesc ToRhiRasterState(const ShaderLabCullMode mode)
+    NLS::Render::RHIRasterStateDesc ToRhiRasterState(const ShaderLabCullMode mode)
     {
-        NLS::Render::RHI::RHIRasterStateDesc raster;
+        NLS::Render::RHIRasterStateDesc raster;
         raster.cullEnabled = mode != ShaderLabCullMode::Off;
         raster.cullFace = ToRhiCullFace(mode);
         return raster;

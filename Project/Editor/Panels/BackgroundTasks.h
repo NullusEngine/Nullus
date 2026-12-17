@@ -1,18 +1,28 @@
 #pragma once
 
-#include <UI/Panels/PanelWindow.h>
+#include <UI/Panels/Panel.h>
 #include "Core/EditorTaskProgressService.h"
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
-class BackgroundTasks : public UI::PanelWindow
+class BackgroundTasks : public NLS::UI::Panel
 {
 public:
-    BackgroundTasks(const std::string& title, bool opened, const UI::PanelWindowSettings& settings,
-        Core::EditorTaskProgressService& tasks);
-protected:
-    void OnBeforeDrawWidgets() override;
+    BackgroundTasks(const std::string& title, bool opened, EditorTaskProgressService& tasks);
+
+    /// @brief Observe the visible task state published by the editor service.
+    void PrepareContent() override;
+
+    /**
+     * @brief Build task rows and the clear action.
+     * @param width Surface width in points.
+     * @param height Surface height in points.
+     * @return Panel content for the current task snapshot.
+     */
+    std::unique_ptr<UI::UIElement> BuildContent(float width, float height) override;
+
 private:
-    Core::EditorTaskProgressService& m_tasks;
+    EditorTaskProgressService& m_tasks;
+    std::vector<EditorTaskSnapshot> m_snapshot;
 };
 }

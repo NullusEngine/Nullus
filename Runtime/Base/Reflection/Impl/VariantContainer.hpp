@@ -112,6 +112,24 @@ namespace NLS::meta
             return getString( );
         }
 
+        template<typename T>
+        bool VariantContainer<T>::AssignFrom(const VariantBase& value)
+        {
+            if (GetType() != value.GetType())
+                return false;
+
+            using ValueType = std::remove_cv_t<NonRefType>;
+            if constexpr (std::is_assignable_v<decltype((m_value)), const ValueType&>)
+            {
+                const auto* source = static_cast<const ValueType*>(value.GetPtr());
+                if (source == nullptr)
+                    return false;
+                m_value = *source;
+                return true;
+            }
+            return false;
+        }
+
         ///////////////////////////////////////////////////////////////////////
 
         template<typename T>
@@ -124,6 +142,17 @@ namespace NLS::meta
             );
         }
 
+        template<typename T>
+        NLS::Object *VariantContainer<T>::GetObjectPointer(void) const
+        {
+            using ValueType = std::remove_cv_t<std::remove_reference_t<T>>;
+            if constexpr (std::is_pointer_v<ValueType> && std::is_convertible_v<ValueType, NLS::Object*>)
+                return static_cast<NLS::Object*>(m_value);
+            else if constexpr (std::is_convertible_v<ValueType*, NLS::Object*>)
+                return static_cast<NLS::Object*>(const_cast<ValueType*>(std::addressof(m_value)));
+            return nullptr;
+        }
+
         ///////////////////////////////////////////////////////////////////////
 
         template<typename T>
@@ -131,7 +160,8 @@ namespace NLS::meta
         {
             if constexpr (
                 std::is_reference<T>::value &&
-                std::is_base_of<NLS::Object, typename std::remove_cv<NonRefType>::type>::value)
+                (std::is_base_of<NLS::Object, typename std::remove_cv<NonRefType>::type>::value ||
+                 !std::is_copy_constructible<NonRefType>::value))
             {
                 return new VariantContainer<T>(m_value);
             }
@@ -169,6 +199,8 @@ namespace NLS::meta
             >::type*
         ) const
         {
+            if constexpr (std::is_same_v<std::remove_cv_t<std::remove_reference_t<U>>, std::string>)
+                return m_value;
             return std::string( );
         }
 

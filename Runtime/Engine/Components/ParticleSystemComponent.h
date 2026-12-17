@@ -8,9 +8,9 @@
 #include "Components/ParticleSystemComponent.generated.h"
 #include <memory>
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
-CLASS(NLS_ENGINE_API ParticleSystemComponent, Scriptable, ComponentMenu("Effects/Particle System"), DisallowMultipleComponent) : public Component
+CLASS(NLS_ENGINE_API ParticleSystemComponent, Scriptable, ComponentMenu("Effects/Particle System"), Tag("DisallowMultipleComponent"), Icon("editor.icon.asset.vfx-system")) : public Component
 {
 public:
     GENERATED_BODY()
@@ -21,9 +21,9 @@ public:
     void OnUpdate(float deltaTime) override;
     void OnDestroy() override;
     FUNCTION()
-    Serialize::PPtr<Assets::ParticleSystemAsset> GetSystemReference() const;
+    ObjectRef<ParticleSystemAsset> GetSystemReference() const;
     FUNCTION()
-    void SetSystemReference(Serialize::PPtr<Assets::ParticleSystemAsset> reference);
+    void SetSystemReference(ObjectRef<ParticleSystemAsset> reference);
     bool SetCompiledSystem(std::shared_ptr<const VFX::CompiledSystem> system, std::string& error);
     FUNCTION(Scriptable)
     bool ReloadSystem();
@@ -58,7 +58,7 @@ private:
     void Publish();
     void ResolveSceneCollisionWorld();
     PROPERTY(DisplayName("System"), Getter(GetSystemReference), Setter(SetSystemReference))
-    Serialize::PPtr<Assets::ParticleSystemAsset> system;
+    ObjectRef<ParticleSystemAsset> system;
     PROPERTY(DisplayName("Play On Awake"))
     bool playOnAwake = true;
     struct State;

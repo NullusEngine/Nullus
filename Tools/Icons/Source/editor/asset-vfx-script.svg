@@ -1,3 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">
-<path d="M6.5 2.5 H15 L19.5 7 V18 C19.5 19.4 18.4 20.5 17 20.5 H6.5 C5.1 20.5 4 19.4 4 18 V5 C4 3.6 5.1 2.5 6.5 2.5 Z" fill="#A7AFBA" /><polygon points="15.00,2.50 19.50,7.00 15.00,7.00" fill="#7C8591"/><polygon points="16.00,10.90 16.92,14.58 20.60,15.50 16.92,16.42 16.00,20.10 15.08,16.42 11.40,15.50 15.08,14.58" fill="#F08A4B"/><circle cx="18.80" cy="19.00" r="1.00" fill="#F2C94C"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <path d="M4 11h16l-2 5.2H6L4 11Z" fill="#FFC928"/>
+  <path d="M6 16.2h12l-1.5 3H7.5l-1.5-3Z" fill="#E7A90D"/>
+  <path d="M13 2 C9.2 5.2 13.2 7 10.4 9.8 C9.2 11 8.5 12 8.7 13 C13.6 13 16.8 10.7 15.9 7.7 C15.4 5.8 13.6 4.7 13 2 Z" fill="#53D5F3"/>
+  <path d="M18.3 3.2 C16.7 4.7 18.8 5.9 17.4 7.4" fill="none" stroke="#53D5F3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="5" cy="8.2" r="1.1" fill="#FFC928"/>
 </svg>

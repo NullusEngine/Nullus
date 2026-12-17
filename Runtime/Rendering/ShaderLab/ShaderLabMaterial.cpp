@@ -5,7 +5,7 @@
 #include <mutex>
 #include <vector>
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     namespace
     {

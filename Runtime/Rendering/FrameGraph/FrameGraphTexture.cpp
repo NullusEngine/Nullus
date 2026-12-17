@@ -3,8 +3,9 @@
 #include <Debug/Assertion.h>
 
 #include "Rendering/FrameGraph/FrameGraphExecutionContext.h"
+#include "Rendering/FrameGraph/TransientResourcePool.h"
 
-namespace NLS::Render::FrameGraph
+namespace NLS::Render
 {
 	namespace
 	{
@@ -17,39 +18,39 @@ namespace NLS::Render::FrameGraph
 
 		struct ExplicitTextureState
 		{
-			NLS::Render::RHI::ResourceState state = NLS::Render::RHI::ResourceState::Unknown;
-			NLS::Render::RHI::PipelineStageMask stageMask = NLS::Render::RHI::PipelineStageMask::AllCommands;
-			NLS::Render::RHI::AccessMask accessMask = NLS::Render::RHI::AccessMask::MemoryRead;
+			NLS::Render::ResourceState state = NLS::Render::ResourceState::Unknown;
+			NLS::Render::PipelineStageMask stageMask = NLS::Render::PipelineStageMask::AllCommands;
+			NLS::Render::AccessMask accessMask = NLS::Render::AccessMask::MemoryRead;
 		};
 
-		NLS::Render::RHI::TextureUsageFlags ToExplicitTextureUsage(const NLS::Render::RHI::TextureUsageFlags usage)
+		NLS::Render::TextureUsageFlags ToExplicitTextureUsage(const NLS::Render::TextureUsageFlags usage)
 		{
 			return usage;
 		}
 
-		NLS::Render::RHI::RHITextureDesc ToExplicitTextureDesc(const FrameGraphTexture::Desc& desc)
+		NLS::Render::RHITextureDesc ToExplicitTextureDesc(const FrameGraphTexture::Desc& desc)
 		{
-			NLS::Render::RHI::RHITextureDesc explicitDesc = desc;
-			explicitDesc.arrayLayers = NLS::Render::RHI::GetTextureLayerCount(desc.dimension, desc.arrayLayers);
+			NLS::Render::RHITextureDesc explicitDesc = desc;
+			explicitDesc.arrayLayers = NLS::Render::GetTextureLayerCount(desc.dimension, desc.arrayLayers);
 			explicitDesc.debugName = !desc.debugName.empty()
 				? desc.debugName
 				: "FrameGraphTexture";
 			if (!explicitDesc.optimizedClearValue.enabled &&
-				NLS::Render::RHI::HasTextureUsage(desc.usage, NLS::Render::RHI::TextureUsageFlags::ColorAttachment))
+				NLS::Render::HasTextureUsage(desc.usage, NLS::Render::TextureUsageFlags::ColorAttachment))
 			{
-				explicitDesc.optimizedClearValue = NLS::Render::RHI::RHITextureDesc::OptimizedClearValue::Color();
+				explicitDesc.optimizedClearValue = NLS::Render::RHITextureDesc::OptimizedClearValue::Color();
 			}
 			else if (!explicitDesc.optimizedClearValue.enabled &&
-				NLS::Render::RHI::HasTextureUsage(desc.usage, NLS::Render::RHI::TextureUsageFlags::DepthStencilAttachment))
+				NLS::Render::HasTextureUsage(desc.usage, NLS::Render::TextureUsageFlags::DepthStencilAttachment))
 			{
-				explicitDesc.optimizedClearValue = NLS::Render::RHI::RHITextureDesc::OptimizedClearValue::DepthStencil();
+				explicitDesc.optimizedClearValue = NLS::Render::RHITextureDesc::OptimizedClearValue::DepthStencil();
 			}
 			return explicitDesc;
 		}
 
-		NLS::Render::RHI::RHISubresourceRange GetFullSubresourceRange(const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture)
+		NLS::Render::RHISubresourceRange GetFullSubresourceRange(const std::shared_ptr<NLS::Render::RHITexture>& texture)
 		{
-			NLS::Render::RHI::RHISubresourceRange range;
+			NLS::Render::RHISubresourceRange range;
 			if (texture == nullptr)
 				return range;
 
@@ -62,50 +63,50 @@ namespace NLS::Render::FrameGraph
 
 		ExplicitTextureState GetExplicitTextureReadState(const FrameGraphTexture::Desc& desc)
 		{
-			if (NLS::Render::RHI::HasTextureUsage(desc.usage, NLS::Render::RHI::TextureUsageFlags::DepthStencilAttachment) &&
-				!NLS::Render::RHI::HasTextureUsage(desc.usage, NLS::Render::RHI::TextureUsageFlags::Sampled) &&
-				!NLS::Render::RHI::HasTextureUsage(desc.usage, NLS::Render::RHI::TextureUsageFlags::Storage))
+			if (NLS::Render::HasTextureUsage(desc.usage, NLS::Render::TextureUsageFlags::DepthStencilAttachment) &&
+				!NLS::Render::HasTextureUsage(desc.usage, NLS::Render::TextureUsageFlags::Sampled) &&
+				!NLS::Render::HasTextureUsage(desc.usage, NLS::Render::TextureUsageFlags::Storage))
 			{
 				return {
-					NLS::Render::RHI::ResourceState::DepthRead,
-					NLS::Render::RHI::PipelineStageMask::DepthStencil,
-					NLS::Render::RHI::AccessMask::DepthStencilRead
+					NLS::Render::ResourceState::DepthRead,
+					NLS::Render::PipelineStageMask::DepthStencil,
+					NLS::Render::AccessMask::DepthStencilRead
 				};
 			}
 
 			return {
-				NLS::Render::RHI::ResourceState::ShaderRead,
-				NLS::Render::RHI::PipelineStageMask::AllGraphics | NLS::Render::RHI::PipelineStageMask::ComputeShader,
-				NLS::Render::RHI::AccessMask::ShaderRead
+				NLS::Render::ResourceState::ShaderRead,
+				NLS::Render::PipelineStageMask::AllGraphics | NLS::Render::PipelineStageMask::ComputeShader,
+				NLS::Render::AccessMask::ShaderRead
 			};
 		}
 
 		ExplicitTextureState GetExplicitTextureWriteState(const FrameGraphTexture::Desc& desc)
 		{
-			if (NLS::Render::RHI::HasTextureUsage(desc.usage, NLS::Render::RHI::TextureUsageFlags::DepthStencilAttachment))
+			if (NLS::Render::HasTextureUsage(desc.usage, NLS::Render::TextureUsageFlags::DepthStencilAttachment))
 			{
 				return {
-					NLS::Render::RHI::ResourceState::DepthWrite,
-					NLS::Render::RHI::PipelineStageMask::DepthStencil,
-					NLS::Render::RHI::AccessMask::DepthStencilWrite
+					NLS::Render::ResourceState::DepthWrite,
+					NLS::Render::PipelineStageMask::DepthStencil,
+					NLS::Render::AccessMask::DepthStencilWrite
 				};
 			}
 
-			if (NLS::Render::RHI::HasTextureUsage(desc.usage, NLS::Render::RHI::TextureUsageFlags::ColorAttachment))
+			if (NLS::Render::HasTextureUsage(desc.usage, NLS::Render::TextureUsageFlags::ColorAttachment))
 			{
 				return {
-					NLS::Render::RHI::ResourceState::RenderTarget,
-					NLS::Render::RHI::PipelineStageMask::RenderTarget,
-					NLS::Render::RHI::AccessMask::ColorAttachmentWrite
+					NLS::Render::ResourceState::RenderTarget,
+					NLS::Render::PipelineStageMask::RenderTarget,
+					NLS::Render::AccessMask::ColorAttachmentWrite
 				};
 			}
 
-			if (NLS::Render::RHI::HasTextureUsage(desc.usage, NLS::Render::RHI::TextureUsageFlags::Storage))
+			if (NLS::Render::HasTextureUsage(desc.usage, NLS::Render::TextureUsageFlags::Storage))
 			{
 				return {
-					NLS::Render::RHI::ResourceState::ShaderWrite,
-					NLS::Render::RHI::PipelineStageMask::AllGraphics | NLS::Render::RHI::PipelineStageMask::ComputeShader,
-					NLS::Render::RHI::AccessMask::ShaderWrite
+					NLS::Render::ResourceState::ShaderWrite,
+					NLS::Render::PipelineStageMask::AllGraphics | NLS::Render::PipelineStageMask::ComputeShader,
+					NLS::Render::AccessMask::ShaderWrite
 				};
 			}
 
@@ -124,7 +125,7 @@ namespace NLS::Render::FrameGraph
 		{
 			if (explicitView == nullptr)
 			{
-				NLS::Render::RHI::RHITextureViewDesc viewDesc;
+				NLS::Render::RHITextureViewDesc viewDesc;
 				viewDesc.format = explicitTexture->GetDesc().format;
 				viewDesc.debugName = !desc.debugName.empty()
 					? desc.debugName + "View"
@@ -137,7 +138,17 @@ namespace NLS::Render::FrameGraph
 			return;
 		}
 
-		explicitTexture = device->CreateTexture(ToExplicitTextureDesc(desc));
+		// Transients from earlier frames can only be reused once their GPU
+		// fence signalled; FrameGraph never assumes a frame-count timeout.
+		if (executionContext->CanPoolTransientResources())
+			executionContext->transientPool->CollectCompleted();
+
+		const auto explicitDesc = ToExplicitTextureDesc(desc);
+		pooledTransient = executionContext->CanPoolTransientResources();
+		if (pooledTransient)
+			explicitTexture = executionContext->transientPool->AcquireTexture(*device, explicitDesc);
+		else
+			explicitTexture = device->CreateTexture(explicitDesc);
 		NLS_ASSERT(explicitTexture != nullptr, "FrameGraphTexture failed to create explicit texture.");
 		ownsResource = true;
 		executionContext->RegisterTransientTexture(
@@ -145,7 +156,7 @@ namespace NLS::Render::FrameGraph
 			GetFullSubresourceRange(explicitTexture),
 			GetTransientRetireFrameIndex(*executionContext));
 
-		NLS::Render::RHI::RHITextureViewDesc viewDesc;
+		NLS::Render::RHITextureViewDesc viewDesc;
 		viewDesc.format = explicitTexture->GetDesc().format;
 		viewDesc.debugName = !desc.debugName.empty()
 			? desc.debugName + "View"
@@ -164,9 +175,26 @@ namespace NLS::Render::FrameGraph
 		if (explicitTexture == nullptr && explicitView == nullptr)
 			return;
 
+		// The view is per-graph and never pooled; only the texture object is.
 		explicitView.reset();
+		const auto retirementFence = executionContext->GetFrameRetirementFence();
+		if (pooledTransient && explicitTexture != nullptr &&
+			retirementFence != nullptr &&
+			executionContext->CanPoolTransientResources())
+		{
+			// FrameGraph's own end-of-pass destroy is a logical retirement, not
+			// proof that the GPU finished. Hand the object to the pool with the
+			// frame's retirement fence so it stays PendingRetirement until then.
+			// With no fence there is no proof point, so the object is destroyed
+			// normally instead of being aliased within the same frame.
+			executionContext->transientPool->ReleaseTexture(
+				*executionContext->device,
+				explicitTexture,
+				retirementFence);
+		}
 		explicitTexture.reset();
 		ownsResource = false;
+		pooledTransient = false;
 	}
 
 	void FrameGraphTexture::preRead(const Desc& desc, uint32_t flags, void* context)
@@ -179,15 +207,15 @@ namespace NLS::Render::FrameGraph
 			return;
 
 		const auto targetState = GetExplicitTextureReadState(desc);
-		NLS::Render::RHI::RHIBarrierDesc barrierDesc;
+		NLS::Render::RHIBarrierDesc barrierDesc;
 		barrierDesc.textureBarriers.push_back({
 			explicitTexture,
-			NLS::Render::RHI::ResourceState::Unknown,
+			NLS::Render::ResourceState::Unknown,
 			targetState.state,
 			GetFullSubresourceRange(explicitTexture),
-			NLS::Render::RHI::PipelineStageMask::AllCommands,
+			NLS::Render::PipelineStageMask::AllCommands,
 			targetState.stageMask,
-			NLS::Render::RHI::AccessMask::MemoryRead | NLS::Render::RHI::AccessMask::MemoryWrite,
+			NLS::Render::AccessMask::MemoryRead | NLS::Render::AccessMask::MemoryWrite,
 			targetState.accessMask
 		});
 		executionContext->RecordResourceBarriers(barrierDesc);
@@ -201,15 +229,15 @@ namespace NLS::Render::FrameGraph
 		if (explicitTexture != nullptr && executionContext->CanTrackExplicitResourceState())
 		{
 			const auto targetState = GetExplicitTextureWriteState(desc);
-			NLS::Render::RHI::RHIBarrierDesc barrierDesc;
+			NLS::Render::RHIBarrierDesc barrierDesc;
 			barrierDesc.textureBarriers.push_back({
 				explicitTexture,
-				NLS::Render::RHI::ResourceState::Unknown,
+				NLS::Render::ResourceState::Unknown,
 				targetState.state,
 				GetFullSubresourceRange(explicitTexture),
-				NLS::Render::RHI::PipelineStageMask::AllCommands,
+				NLS::Render::PipelineStageMask::AllCommands,
 				targetState.stageMask,
-				NLS::Render::RHI::AccessMask::MemoryRead | NLS::Render::RHI::AccessMask::MemoryWrite,
+				NLS::Render::AccessMask::MemoryRead | NLS::Render::AccessMask::MemoryWrite,
 				targetState.accessMask
 			});
 			executionContext->RecordResourceBarriers(barrierDesc);

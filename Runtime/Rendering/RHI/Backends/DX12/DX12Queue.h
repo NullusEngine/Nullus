@@ -8,36 +8,36 @@
 struct ID3D12CommandQueue;
 struct ID3D12Device;
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
-	class NativeDX12Queue final : public NLS::Render::RHI::RHIQueue
+	class NativeDX12Queue final : public NLS::Render::RHIQueue
 	{
 	public:
 		NativeDX12Queue(
 			ID3D12Device* device,
 			ID3D12CommandQueue* queue,
-			NLS::Render::RHI::QueueType queueType,
+			NLS::Render::QueueType queueType,
 			const std::string& debugName);
 		~NativeDX12Queue() override;
 
 		std::string_view GetDebugName() const override;
-		NLS::Render::RHI::QueueType GetType() const override;
-		void Submit(const NLS::Render::RHI::RHISubmitDesc& submitDesc) override;
-		void Present(const NLS::Render::RHI::RHIPresentDesc& presentDesc) override;
-		NLS::Render::RHI::RHIQueueOperationResult SubmitChecked(
-			const NLS::Render::RHI::RHISubmitDesc& submitDesc) override;
-		NLS::Render::RHI::RHIQueueOperationResult PresentChecked(
-			const NLS::Render::RHI::RHIPresentDesc& presentDesc) override;
+		NLS::Render::QueueType GetType() const override;
+		void Submit(const NLS::Render::RHISubmitDesc& submitDesc) override;
+		void Present(const NLS::Render::RHIPresentDesc& presentDesc) override;
+		NLS::Render::RHIQueueOperationResult SubmitChecked(
+			const NLS::Render::RHISubmitDesc& submitDesc) override;
+		NLS::Render::RHIQueueOperationResult PresentChecked(
+			const NLS::Render::RHIPresentDesc& presentDesc) override;
 
 	private:
-			NLS::Render::RHI::RHIQueueOperationResult SubmitOnSubmitLane(
-				const NLS::Render::RHI::RHISubmitDesc& submitDesc);
-			NLS::Render::RHI::RHIQueueOperationResult PresentOnSubmitLane(
-				const NLS::Render::RHI::RHIPresentDesc& presentDesc);
+			NLS::Render::RHIQueueOperationResult SubmitOnSubmitLane(
+				const NLS::Render::RHISubmitDesc& submitDesc);
+			NLS::Render::RHIQueueOperationResult PresentOnSubmitLane(
+				const NLS::Render::RHIPresentDesc& presentDesc);
 
 		ID3D12Device* m_device = nullptr;
 		ID3D12CommandQueue* m_queue = nullptr;
-		NLS::Render::RHI::QueueType m_queueType = NLS::Render::RHI::QueueType::Graphics;
+		NLS::Render::QueueType m_queueType = NLS::Render::QueueType::Graphics;
 		std::string m_debugName;
 	};
 }

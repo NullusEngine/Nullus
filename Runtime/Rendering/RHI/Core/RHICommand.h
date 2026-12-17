@@ -9,7 +9,7 @@
 #include "Rendering/RHI/Core/RHIResource.h"
 #include "Rendering/RHI/Core/RHISync.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     struct RHIIndexBufferView;
     struct RHIVertexBufferView;
@@ -307,6 +307,11 @@ namespace NLS::Render::RHI
         virtual void Begin() = 0;
         virtual void End() = 0;
         virtual void Reset() = 0;
+        /**
+         * Discards recorded work and releases backend references retained by the command buffer.
+         * Call only after submitted work using this buffer has completed.
+         */
+        virtual void ResetAndReleaseReferences() { Reset(); }
         virtual bool IsRecording() const = 0;
         // Returns the native command buffer handle (e.g., ID3D12GraphicsCommandList for DX12)
         virtual NativeHandle GetNativeCommandBuffer() const = 0;

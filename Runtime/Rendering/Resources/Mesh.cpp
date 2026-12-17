@@ -1,22 +1,60 @@
 #include "Rendering/Resources/Mesh.h"
+#include "Rendering/Assets/MeshArtifact.h"
 #include "Rendering/Geometry/BoundingSphereUtils.h"
 #include "Rendering/RHI/Core/RHIMeshAdapter.h"
 
 #include <atomic>
 #include <Profiling/PerformanceStageStats.h>
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
-MeshVertexUploadView BuildMeshVertexUploadView(const std::vector<Geometry::Vertex>& vertices)
+std::unique_ptr<Mesh> Mesh::CreateFromArtifact(
+    const MeshArtifactBundle& bundle,
+    const uint32_t maxLODCount)
+{
+    if (bundle.lodResources.empty())
+        return nullptr;
+    const auto& lod0 = bundle.lodResources.front().mesh;
+    auto root = std::make_unique<Mesh>(lod0.vertices, lod0.indices, lod0.materialIndex,
+        MeshBufferUploadMode::GpuOnly, lod0.boundingSphere);
+    const uint32_t uploadLODCount = static_cast<uint32_t>((std::min)(
+        bundle.lodResources.size(),
+        static_cast<size_t>(maxLODCount)));
+    if (uploadLODCount <= 1u)
+        return root;
+
+    std::vector<std::unique_ptr<Mesh>> lods;
+    std::vector<float> screenSizes;
+    screenSizes.reserve(uploadLODCount);
+    screenSizes.push_back(bundle.lodResources.front().screenSize);
+    for (uint32_t index = 1u; index < uploadLODCount; ++index)
+    {
+        const auto& level = bundle.lodResources[index];
+        lods.push_back(std::make_unique<Mesh>(level.mesh.vertices, level.mesh.indices,
+            level.mesh.materialIndex, MeshBufferUploadMode::GpuOnly,
+            level.mesh.boundingSphere));
+        screenSizes.push_back(level.screenSize);
+    }
+    root->SetLODResources(std::move(lods), std::move(screenSizes), bundle.minLOD);
+    return root;
+}
+
+MeshVertexUploadView BuildMeshVertexUploadView(const std::vector<Vertex>& vertices)
 {
 	MeshVertexUploadView view;
 	view.data = vertices.empty() ? nullptr : vertices.data();
-	view.byteSize = vertices.size() * sizeof(Geometry::Vertex);
+	view.byteSize = vertices.size() * sizeof(Vertex);
 	return view;
 }
 
 namespace
 {
+std::atomic<uint64_t>& MeshSourceArtifactEpoch()
+{
+    static std::atomic<uint64_t> epoch { 1u };
+    return epoch;
+}
+
 uint64_t NextMeshInstanceId()
 {
 	static std::atomic<uint64_t> nextInstanceId { 1u };
@@ -37,16 +75,16 @@ void TouchMeshMutationEpoch()
 	MeshMutationEpoch().fetch_add(1u, std::memory_order_relaxed);
 }
 
-NLS::Render::RHI::MemoryUsage ToBufferMemoryUsage(const MeshBufferUploadMode uploadMode)
+NLS::Render::MemoryUsage ToBufferMemoryUsage(const MeshBufferUploadMode uploadMode)
 {
 	return uploadMode == MeshBufferUploadMode::CpuToGpu
-		? NLS::Render::RHI::MemoryUsage::CPUToGPU
-		: NLS::Render::RHI::MemoryUsage::GPUOnly;
+		? NLS::Render::MemoryUsage::CPUToGPU
+		: NLS::Render::MemoryUsage::GPUOnly;
 }
 }
 
 Mesh::Mesh(
-	const std::vector<Geometry::Vertex>& vertices,
+	const std::vector<Vertex>& vertices,
 	const std::vector<uint32_t>& indices,
 	uint32_t materialIndex)
 	: Mesh(vertices, indices, materialIndex, MeshBufferUploadMode::GpuOnly)
@@ -54,7 +92,7 @@ Mesh::Mesh(
 }
 
 Mesh::Mesh(
-	const std::vector<Geometry::Vertex>& vertices,
+	const std::vector<Vertex>& vertices,
 	const std::vector<uint32_t>& indices,
 	uint32_t materialIndex,
 	const MeshBufferUploadMode uploadMode)
@@ -66,25 +104,25 @@ Mesh::Mesh(
 	CreateBuffers(vertices, indices, uploadMode);
 	ComputeBoundingSphere(vertices);
 	ComputeBounds(vertices);
-	m_rhiMesh = std::make_shared<RHI::RHIMeshAdapter>(*this);
+	m_rhiMesh = std::make_shared<RHIMeshAdapter>(*this);
 	TouchMeshMutationEpoch();
 }
 
 Mesh::Mesh(
-	const std::vector<Geometry::Vertex>& vertices,
+	const std::vector<Vertex>& vertices,
 	const std::vector<uint32_t>& indices,
 	uint32_t materialIndex,
 	const MeshBufferUploadMode uploadMode,
-	const Geometry::BoundingSphere& boundingSphere)
+	const BoundingSphere& boundingSphere)
 	: m_vertexCount(static_cast<uint32_t>(vertices.size()))
 	, m_indicesCount(static_cast<uint32_t>(indices.size()))
 	, m_materialIndex(materialIndex)
 	, m_boundingSphere(boundingSphere)
-	, m_bounds(Geometry::ComputeBounds(vertices))
+	, m_bounds(Render::ComputeBounds(vertices))
 	, m_instanceId(NextMeshInstanceId())
 {
 	CreateBuffers(vertices, indices, uploadMode);
-	m_rhiMesh = std::make_shared<RHI::RHIMeshAdapter>(*this);
+	m_rhiMesh = std::make_shared<RHIMeshAdapter>(*this);
 	TouchMeshMutationEpoch();
 }
 
@@ -93,9 +131,9 @@ Mesh::~Mesh()
 	TouchMeshMutationEpoch();
 }
 
-Mesh::Mesh(std::shared_ptr<RHI::RHIMesh> geometry,uint32_t materialIndex,
-    const Geometry::Bounds& bounds,const Geometry::BoundingSphere& sphere,
-    std::shared_ptr<const AnimationRendering::SkinningFrame> skinning)
+Mesh::Mesh(std::shared_ptr<RHIMesh> geometry,uint32_t materialIndex,
+    const Bounds& bounds,const BoundingSphere& sphere,
+    std::shared_ptr<const SkinningFrame> skinning)
     :m_vertexCount(geometry?geometry->GetVertexCount():0),m_indicesCount(geometry?geometry->GetIndexCount():0),
     m_materialIndex(materialIndex),m_rhiMesh(std::move(geometry)),m_skinning(std::move(skinning)),
     m_boundingSphere(sphere),m_bounds(bounds),m_instanceId(NextMeshInstanceId())
@@ -137,12 +175,12 @@ uint32_t Mesh::GetMaterialIndex() const
 	return m_materialIndex;
 }
 
-const Render::Geometry::BoundingSphere& Mesh::GetBoundingSphere() const
+const Render::BoundingSphere& Mesh::GetBoundingSphere() const
 {
 	return m_boundingSphere;
 }
 
-const Render::Geometry::Bounds& Mesh::GetBounds() const
+const Render::Bounds& Mesh::GetBounds() const
 {
 	return m_bounds;
 }
@@ -160,6 +198,20 @@ uint64_t Mesh::GetContentRevision() const
 uint64_t Mesh::GetGlobalMutationEpoch() noexcept
 {
 	return MeshMutationEpoch().load(std::memory_order_relaxed);
+}
+
+void Mesh::SetSourceArtifactPath(std::string path)
+{
+    const auto previous = std::atomic_load(&m_sourceArtifactPath);
+    if (previous != nullptr && *previous == path)
+        return;
+    std::atomic_store(&m_sourceArtifactPath, std::make_shared<const std::string>(std::move(path)));
+    MeshSourceArtifactEpoch().fetch_add(1u, std::memory_order_release);
+}
+
+uint64_t Mesh::GetGlobalSourceArtifactEpoch() noexcept
+{
+    return MeshSourceArtifactEpoch().load(std::memory_order_acquire);
 }
 
 uint32_t Mesh::GetLODCount() const
@@ -206,42 +258,42 @@ uint32_t Mesh::GetMinLOD() const
 }
 
 void Mesh::Reload(
-	const std::vector<Geometry::Vertex>& vertices,
+	const std::vector<Vertex>& vertices,
 	const std::vector<uint32_t>& indices,
 	const uint32_t materialIndex,
 	const MeshBufferUploadMode uploadMode,
-	const Geometry::BoundingSphere& boundingSphere)
+	const BoundingSphere& boundingSphere)
 {
 	m_vertexCount = static_cast<uint32_t>(vertices.size());
 	m_indicesCount = static_cast<uint32_t>(indices.size());
 	m_materialIndex = materialIndex;
 	m_boundingSphere = boundingSphere;
-	m_bounds = Geometry::ComputeBounds(vertices);
+	m_bounds = Render::ComputeBounds(vertices);
 	CreateBuffers(vertices, indices, uploadMode);
-	m_rhiMesh = std::make_shared<RHI::RHIMeshAdapter>(*this);
+	m_rhiMesh = std::make_shared<RHIMeshAdapter>(*this);
 	TouchContentRevision();
 	TouchMeshMutationEpoch();
 }
 
 bool Mesh::UpdateVertices(
-	const std::vector<Geometry::Vertex>& vertices,
-	const Geometry::BoundingSphere& boundingSphere,
+	const std::vector<Vertex>& vertices,
+	const BoundingSphere& boundingSphere,
 	const uint32_t destinationVertexOffset)
 {
 	return UpdateVerticesInternal(vertices, boundingSphere, destinationVertexOffset, true);
 }
 
 bool Mesh::UpdateVerticesTransient(
-	const std::vector<Geometry::Vertex>& vertices,
-	const Geometry::BoundingSphere& boundingSphere,
+	const std::vector<Vertex>& vertices,
+	const BoundingSphere& boundingSphere,
 	const uint32_t destinationVertexOffset)
 {
 	return UpdateVerticesInternal(vertices, boundingSphere, destinationVertexOffset, false);
 }
 
 bool Mesh::UpdateVerticesInternal(
-	const std::vector<Geometry::Vertex>& vertices,
-	const Geometry::BoundingSphere& boundingSphere,
+	const std::vector<Vertex>& vertices,
+	const BoundingSphere& boundingSphere,
 	const uint32_t destinationVertexOffset,
 	const bool invalidateSceneResources)
 {
@@ -254,7 +306,7 @@ bool Mesh::UpdateVerticesInternal(
 
 	m_boundingSphere = boundingSphere;
 	if (destinationVertexOffset == 0u && vertices.size() == m_vertexCount)
-		m_bounds = Geometry::ComputeBounds(vertices);
+		m_bounds = Render::ComputeBounds(vertices);
 	else
 		ExpandBoundsForUpdatedVertices(vertices);
 	TouchContentRevision();
@@ -271,62 +323,62 @@ void Mesh::TouchContentRevision()
 }
 
 void Mesh::CreateBuffers(
-	const std::vector<Geometry::Vertex>& vertices,
+	const std::vector<Vertex>& vertices,
 	const std::vector<uint32_t>& indices,
 	const MeshBufferUploadMode uploadMode)
 {
 	const auto memoryUsage = ToBufferMemoryUsage(uploadMode);
 	{
-		NLS::Base::Profiling::PerformanceStageScope vertexBufferScope(
-			NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+		NLS::Base::PerformanceStageScope vertexBufferScope(
+			NLS::Base::PerformanceStageDomain::Prefab,
 			"PrewarmMeshVertexBufferCreate",
-			NLS::Base::Profiling::PerformanceStageThread::Main);
-		m_vertexBuffer = std::make_unique<Buffers::VertexBuffer<Geometry::Vertex>>(
+			NLS::Base::PerformanceStageThread::Main);
+		m_vertexBuffer = std::make_unique<VertexBuffer<Vertex>>(
 			BuildMeshVertexUploadView(vertices).data,
 			vertices.size(),
 			memoryUsage);
 	}
 	if (!indices.empty())
 	{
-		NLS::Base::Profiling::PerformanceStageScope indexBufferScope(
-			NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+		NLS::Base::PerformanceStageScope indexBufferScope(
+			NLS::Base::PerformanceStageDomain::Prefab,
 			"PrewarmMeshIndexBufferCreate",
-			NLS::Base::Profiling::PerformanceStageThread::Main);
-		m_indexBuffer = std::make_unique<Buffers::IndexBuffer>(
+			NLS::Base::PerformanceStageThread::Main);
+		m_indexBuffer = std::make_unique<IndexBuffer>(
 			const_cast<uint32_t*>(indices.data()),
 			indices.size(),
 			memoryUsage);
 	}
 
-	uint64_t vertexSize = sizeof(Geometry::Vertex);
+	uint64_t vertexSize = sizeof(Vertex);
 
-	NLS::Base::Profiling::PerformanceStageScope vertexArrayScope(
-		NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+	NLS::Base::PerformanceStageScope vertexArrayScope(
+		NLS::Base::PerformanceStageDomain::Prefab,
 		"PrewarmMeshVertexArrayBind",
-		NLS::Base::Profiling::PerformanceStageThread::Main);
-	m_vertexArray.BindAttribute(0, *m_vertexBuffer, Settings::EDataType::FLOAT, 3, vertexSize, 0);
-	m_vertexArray.BindAttribute(1, *m_vertexBuffer, Settings::EDataType::FLOAT, 2, vertexSize, sizeof(float) * 3);
-	m_vertexArray.BindAttribute(2, *m_vertexBuffer, Settings::EDataType::FLOAT, 3, vertexSize, sizeof(float) * 5);
-	m_vertexArray.BindAttribute(3, *m_vertexBuffer, Settings::EDataType::FLOAT, 3, vertexSize, sizeof(float) * 8);
-	m_vertexArray.BindAttribute(4, *m_vertexBuffer, Settings::EDataType::FLOAT, 3, vertexSize, sizeof(float) * 11);
+		NLS::Base::PerformanceStageThread::Main);
+	m_vertexArray.BindAttribute(0, *m_vertexBuffer, EDataType::FLOAT, 3, vertexSize, 0);
+	m_vertexArray.BindAttribute(1, *m_vertexBuffer, EDataType::FLOAT, 2, vertexSize, sizeof(float) * 3);
+	m_vertexArray.BindAttribute(2, *m_vertexBuffer, EDataType::FLOAT, 3, vertexSize, sizeof(float) * 5);
+	m_vertexArray.BindAttribute(3, *m_vertexBuffer, EDataType::FLOAT, 3, vertexSize, sizeof(float) * 8);
+	m_vertexArray.BindAttribute(4, *m_vertexBuffer, EDataType::FLOAT, 3, vertexSize, sizeof(float) * 11);
 }
 
-void Mesh::ComputeBoundingSphere(const std::vector<Geometry::Vertex>& vertices)
+void Mesh::ComputeBoundingSphere(const std::vector<Vertex>& vertices)
 {
-	m_boundingSphere = Geometry::ComputeBoundingSphere(vertices);
+	m_boundingSphere = Render::ComputeBoundingSphere(vertices);
 }
 
-void Mesh::ComputeBounds(const std::vector<Geometry::Vertex>& vertices)
+void Mesh::ComputeBounds(const std::vector<Vertex>& vertices)
 {
-	m_bounds = Geometry::ComputeBounds(vertices);
+	m_bounds = Render::ComputeBounds(vertices);
 }
 
-void Mesh::ExpandBoundsForUpdatedVertices(const std::vector<Geometry::Vertex>& vertices)
+void Mesh::ExpandBoundsForUpdatedVertices(const std::vector<Vertex>& vertices)
 {
-	m_bounds = Geometry::UnionBounds(m_bounds, Geometry::ComputeBounds(vertices));
+	m_bounds = Render::UnionBounds(m_bounds, Render::ComputeBounds(vertices));
 }
 
-std::shared_ptr<NLS::Render::RHI::RHIMesh> Mesh::GetRHIMesh() const
+std::shared_ptr<NLS::Render::RHIMesh> Mesh::GetRHIMesh() const
 {
 	return m_rhiMesh;
 }

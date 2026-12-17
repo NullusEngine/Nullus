@@ -8,7 +8,7 @@
 
 #include "Reflection/TypeConfig.h"
 
-namespace NLS::Editor::Inspector
+namespace NLS::Editor
 {
 namespace
 {
@@ -108,4 +108,4 @@ void RegisterEditorExtensionDescriptors(
         applied.insert(fingerprint);
     }
 }
-} // namespace NLS::Editor::Inspector
+} // namespace NLS::Editor

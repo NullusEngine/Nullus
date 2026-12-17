@@ -11,12 +11,12 @@ namespace NLS::VFX
 // Frozen per-world-frame render storage. Views keep it alive independently of the simulator.
 struct ParticleRenderData
 {
-    std::shared_ptr<Render::RHI::RHIDevice> device;
+    std::shared_ptr<Render::RHIDevice> device;
     std::vector<Attribute> attributes;
     uint32_t capacity = 0;
     uint32_t countUpperBound = 0;
-    std::shared_ptr<Render::RHI::RHIBuffer> values, ids, counters;
-    std::shared_ptr<Render::RHI::RHIBuffer> bounds;
+    std::shared_ptr<Render::RHIBuffer> values, ids, counters;
+    std::shared_ptr<Render::RHIBuffer> bounds;
     std::optional<ParticleBounds> cpuBounds;
     // CPU-visible conservative bounds for scene-level ordering. CPU emitters
     // publish their frame bounds; GPU emitters publish the latest completed
@@ -26,6 +26,6 @@ struct ParticleRenderData
 };
 
 NLS_VFX_API std::shared_ptr<const ParticleRenderData> UploadCpuRenderData(
-    const std::shared_ptr<Render::RHI::RHIDevice>& device, const ParticleDataSet& data, std::string& error,
+    const std::shared_ptr<Render::RHIDevice>& device, const ParticleDataSet& data, std::string& error,
     const ParticleBounds* bounds = nullptr);
 }

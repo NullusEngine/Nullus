@@ -7,15 +7,15 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 struct ImportedPrefabRendererDependencyTemplate
 {
-    NLS::Engine::Serialize::ObjectId sourceObject;
+    NLS::Engine::ObjectId sourceObject;
     std::string meshPath;
     std::vector<std::string> materialPaths;
 };
 
 std::vector<ImportedPrefabRendererDependencyTemplate> BuildImportedPrefabRendererDependencyTemplates(
-    const NLS::Engine::Assets::PrefabArtifact& prefab);
+    const NLS::Engine::PrefabArtifact& prefab);
 }

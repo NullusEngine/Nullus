@@ -1,15 +1,19 @@
 #include "Assets/AssetBrowserPresentation.h"
+#include "Scripting/EditorScriptHost.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 
 #include "Assets/AssetIconResolver.h"
 #include "Assets/AssetMeta.h"
 #include "Assets/EditorAssetPath.h"
-#include "Assets/NativeArtifactContainer.h"
+#include "Assets/SerializedFile.h"
 #include "Assets/ScriptAssetUtility.h"
 #include "Profiling/Profiler.h"
+#include "Serialize/ObjectRefResourceTypes.h"
 
 #include <algorithm>
 #include <charconv>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -22,7 +26,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
@@ -36,9 +40,8 @@ std::vector<EditorAssetRoot> g_objectReferencePickerAssetRoots;
 std::vector<ObjectReferencePickerEntry> g_objectReferencePickerEntries;
 ObjectReferencePickerEntriesProvider g_objectReferencePickerEntriesProvider;
 bool g_objectReferencePickerEntriesDirty = false;
+uint64_t g_objectReferencePickerEntriesRevision = 0;
 constexpr uint64_t kMaxDisplayNameArtifactProbeBytes = 1024ull * 1024ull;
-constexpr uint64_t kAssetBrowserScopeFingerprintOffset = 1469598103934665603ull;
-constexpr uint64_t kAssetBrowserScopeFingerprintPrime = 1099511628211ull;
 
 void AppendAssetBrowserKeyUint64(std::string& key, const uint64_t value)
 {
@@ -53,48 +56,25 @@ void AppendAssetBrowserKeyUint64(std::string& key, const uint64_t value)
     key += std::to_string(value);
 }
 
-void AppendAssetBrowserScopeFingerprintByte(uint64_t& hash, const uint8_t value)
+bool IsInspectorReferenceableSubAsset(const NLS::Core::ArtifactType type)
 {
-    hash ^= value;
-    hash *= kAssetBrowserScopeFingerprintPrime;
+    using NLS::Core::ArtifactType;
+#define NLS_REFERENCE_ARTIFACT(target, label, artifact, prefix) artifact,
+    static constexpr ArtifactType referenceTypes[] = {
+        NLS_ENGINE_SERIALIZE_OBJECT_REF_RESOURCE_TARGETS(NLS_REFERENCE_ARTIFACT)
+            ArtifactType::Font,
+        ArtifactType::VisualTreeAsset};
+#undef NLS_REFERENCE_ARTIFACT
+    return std::find(std::begin(referenceTypes), std::end(referenceTypes), type) != std::end(referenceTypes);
 }
 
-void AppendAssetBrowserScopeFingerprintUint64(uint64_t& hash, const uint64_t value)
+bool IsInspectorSceneAsset(const NLS::Core::ArtifactType p_type)
 {
-    for (uint32_t byteIndex = 0u; byteIndex < 8u; ++byteIndex)
-    {
-        AppendAssetBrowserScopeFingerprintByte(
-            hash,
-            static_cast<uint8_t>((value >> (byteIndex * 8u)) & 0xffu));
-    }
+    return p_type == NLS::Core::ArtifactType::Scene ||
+        p_type == NLS::Core::ArtifactType::ECSScene;
 }
 
-void AppendAssetBrowserScopeFingerprintString(uint64_t& hash, const std::string_view value)
-{
-    AppendAssetBrowserScopeFingerprintUint64(hash, static_cast<uint64_t>(value.size()));
-    for (const char character : value)
-        AppendAssetBrowserScopeFingerprintByte(hash, static_cast<uint8_t>(character));
-}
-
-void AppendAssetBrowserScopeFingerprintAssetId(uint64_t& hash, const NLS::Core::Assets::AssetId& assetId)
-{
-    for (const uint8_t byte : assetId.GetGuid().GetBytes())
-        AppendAssetBrowserScopeFingerprintByte(hash, byte);
-}
-
-bool IsInspectorReferenceableSubAsset(const NLS::Core::Assets::ArtifactType p_type)
-{
-    using NLS::Core::Assets::ArtifactType;
-    return p_type == ArtifactType::Mesh ||
-           p_type == ArtifactType::Material ||
-           p_type == ArtifactType::Texture ||
-           p_type == ArtifactType::Sprite ||
-           p_type == ArtifactType::Font ||
-           p_type == ArtifactType::Shader ||
-           p_type == ArtifactType::UIDocument;
-}
-
-bool IsGridVisibleGeneratedSubAsset(const NLS::Core::Assets::ArtifactType p_type)
+bool IsGridVisibleGeneratedSubAsset(const NLS::Core::ArtifactType p_type)
 {
     return AssetBrowserGeneratedArtifactItemType(p_type).has_value();
 }
@@ -106,10 +86,10 @@ bool AssetTypeCanHaveGeneratedSubAssets(const AssetBrowserItemType type)
            type == AssetBrowserItemType::Prefab;
 }
 
-NLS::Core::Assets::ArtifactType DefaultDragArtifactTypeForSourceAssetType(
+NLS::Core::ArtifactType DefaultDragArtifactTypeForSourceAssetType(
     const AssetBrowserItemType type)
 {
-    using NLS::Core::Assets::ArtifactType;
+    using NLS::Core::ArtifactType;
     switch (type)
     {
     case AssetBrowserItemType::Model:
@@ -179,9 +159,9 @@ std::string MakeSubAssetDisplayName(const std::string& p_subAssetKey)
     return name;
 }
 
-std::string PrettyTypeName(const NLS::Core::Assets::ArtifactType type)
+std::string PrettyTypeName(const NLS::Core::ArtifactType type)
 {
-    using NLS::Core::Assets::ArtifactType;
+    using NLS::Core::ArtifactType;
     switch (type)
     {
     case ArtifactType::Prefab: return "Prefab";
@@ -258,26 +238,26 @@ std::optional<std::string> ExtractMaterialName(const std::string& text)
     return text.substr(valueBegin, end - valueBegin);
 }
 
-uint32_t PreviewMetadataSchemaVersionForArtifactType(const NLS::Core::Assets::ArtifactType artifactType)
+uint32_t PreviewMetadataSchemaVersionForArtifactType(const NLS::Core::ArtifactType artifactType)
 {
     switch (artifactType)
     {
-    case NLS::Core::Assets::ArtifactType::Mesh:
+    case NLS::Core::ArtifactType::Mesh:
         return 3u;
-    case NLS::Core::Assets::ArtifactType::Texture:
+    case NLS::Core::ArtifactType::Texture:
         return 4u;
-    case NLS::Core::Assets::ArtifactType::Material:
-    case NLS::Core::Assets::ArtifactType::Prefab:
-    case NLS::Core::Assets::ArtifactType::Shader:
-    case NLS::Core::Assets::ArtifactType::Scene:
-    case NLS::Core::Assets::ArtifactType::Audio:
-    case NLS::Core::Assets::ArtifactType::Skeleton:
-    case NLS::Core::Assets::ArtifactType::Skin:
-    case NLS::Core::Assets::ArtifactType::AnimationClip:
-    case NLS::Core::Assets::ArtifactType::MorphTarget:
-    case NLS::Core::Assets::ArtifactType::Model:
-    case NLS::Core::Assets::ArtifactType::Unknown:
-    case NLS::Core::Assets::ArtifactType::Count:
+    case NLS::Core::ArtifactType::Material:
+    case NLS::Core::ArtifactType::Prefab:
+    case NLS::Core::ArtifactType::Shader:
+    case NLS::Core::ArtifactType::Scene:
+    case NLS::Core::ArtifactType::Audio:
+    case NLS::Core::ArtifactType::Skeleton:
+    case NLS::Core::ArtifactType::Skin:
+    case NLS::Core::ArtifactType::AnimationClip:
+    case NLS::Core::ArtifactType::MorphTarget:
+    case NLS::Core::ArtifactType::Model:
+    case NLS::Core::ArtifactType::Unknown:
+    case NLS::Core::ArtifactType::Count:
         return 1u;
     }
     return 1u;
@@ -287,15 +267,15 @@ std::optional<std::string> ReadArtifactDisplayName(const AssetDatabaseRecord& re
 {
     if (record.artifactPath.empty())
         return std::nullopt;
-    if (record.artifactType != NLS::Core::Assets::ArtifactType::Mesh &&
-        record.artifactType != NLS::Core::Assets::ArtifactType::Material &&
-        record.artifactType != NLS::Core::Assets::ArtifactType::Prefab &&
-        record.artifactType != NLS::Core::Assets::ArtifactType::Shader &&
-        record.artifactType != NLS::Core::Assets::ArtifactType::Unknown)
+    if (record.artifactType != NLS::Core::ArtifactType::Mesh &&
+        record.artifactType != NLS::Core::ArtifactType::Material &&
+        record.artifactType != NLS::Core::ArtifactType::Prefab &&
+        record.artifactType != NLS::Core::ArtifactType::Shader &&
+        record.artifactType != NLS::Core::ArtifactType::Unknown)
     {
         return std::nullopt;
     }
-    if (auto prefix = NLS::Core::Assets::ReadNativeArtifactPayloadPrefixFromFile(
+    if (auto prefix = NLS::Core::ReadSerializedFilePayloadPrefixFromFile(
             record.artifactPath,
             record.artifactType,
             PreviewMetadataSchemaVersionForArtifactType(record.artifactType),
@@ -327,7 +307,7 @@ std::optional<std::string> ReadArtifactDisplayName(const AssetDatabaseRecord& re
         return displayName;
     }
 
-    if (record.artifactType == NLS::Core::Assets::ArtifactType::Material)
+    if (record.artifactType == NLS::Core::ArtifactType::Material)
         return ExtractMaterialName(bytes);
 
     return std::nullopt;
@@ -342,10 +322,10 @@ std::string ExtractTextureSourceKeyFromSubAssetKey(const std::string& subAssetKe
 }
 
 std::optional<std::string> ExtractTextureSourcePathFromDependency(
-    const NLS::Core::Assets::AssetDependencyRecord& dependency,
+    const NLS::Core::AssetDependencyRecord& dependency,
     const std::string& textureSourceKey)
 {
-    if (dependency.kind != NLS::Core::Assets::AssetDependencyKind::PostprocessorVersion ||
+    if (dependency.kind != NLS::Core::AssetDependencyKind::PostprocessorVersion ||
         textureSourceKey.empty())
     {
         return std::nullopt;
@@ -374,14 +354,14 @@ std::optional<std::string> ExtractTextureSourcePathFromDependency(
 
 std::unordered_map<std::string, std::string> BuildGeneratedSubAssetDisplayNameOverrides(
     const std::vector<AssetDatabaseRecord>& records,
-    const AssetDatabaseFacade* database,
+    const AssetDatabasePublishedState* database,
     const std::string& sourceAssetPath)
 {
     std::unordered_map<std::string, std::string> overrides;
     if (database == nullptr || sourceAssetPath.empty())
         return overrides;
 
-    const auto manifest = database->GetArtifactManifestForAssetPath(sourceAssetPath);
+    const auto manifest = AssetDatabase::GetPublishedManifest(*database, sourceAssetPath, {});
     if (!manifest.has_value())
         return overrides;
 
@@ -392,7 +372,7 @@ std::unordered_map<std::string, std::string> BuildGeneratedSubAssetDisplayNameOv
             overrides[record.subAssetKey] = record.displayName;
             continue;
         }
-        if (record.artifactType != NLS::Core::Assets::ArtifactType::Texture)
+        if (record.artifactType != NLS::Core::ArtifactType::Texture)
             continue;
 
         const auto textureSourceKey = ExtractTextureSourceKeyFromSubAssetKey(record.subAssetKey);
@@ -453,13 +433,13 @@ std::filesystem::path ResolveAssetsRoot(const std::filesystem::path& projectRoot
     while (!root.empty() && !root.has_filename())
         root = root.parent_path();
 
-    std::error_code error;
-    if (root.filename() == "Assets" && std::filesystem::is_directory(root, error))
+    // The error_code was never read - line 461 only CLEARED it - so `.value` is the same boolean the call
+    // returned, and the variable goes away with it.
+    if (root.filename() == "Assets" && NLS::Core::FilesystemQuery::IsDirectory(root).value)
         return root;
 
-    error.clear();
     const auto assets = root / "Assets";
-    if (std::filesystem::is_directory(assets, error))
+    if (NLS::Core::FilesystemQuery::IsDirectory(assets).value)
         return assets.lexically_normal();
 
     return root.filename() == "Assets" ? root : assets.lexically_normal();
@@ -740,6 +720,57 @@ bool MatchesAssetBrowserBuildOptions(
         return false;
     }
 
+    if (!AssetBrowserItemMatchesImportLogFilter(item, options.importLogFilter))
+        return false;
+
+    if (!options.packNames.empty())
+    {
+        bool hasPack = false;
+        for (const auto& wanted : options.packNames)
+            if (Lower(wanted) == Lower(item.packName))
+            {
+                hasPack = true;
+                break;
+            }
+        if (!hasPack)
+            return false;
+    }
+
+    if (!options.pathGlob.empty() &&
+        !AssetBrowserPathMatchesGlob(item.projectRelativePath, options.pathGlob))
+        return false;
+
+    if (options.hasReferenceFilter)
+    {
+        const auto sourcePath = item.sourceAssetPath.empty()
+            ? item.projectRelativePath
+            : item.sourceAssetPath;
+        const auto normalized = NormalizeEditorProjectAssetPath(
+            NormalizeAssetBrowserProjectRelativePath(sourcePath));
+        if (!normalized.empty() &&
+            options.referencingSources.find(normalized) == options.referencingSources.end())
+            return false;
+    }
+
+    if (!options.labels.empty())
+    {
+        bool hasMatchingLabel = false;
+        for (const auto& wanted : options.labels)
+        {
+            const auto wantedLower = Lower(wanted);
+            for (const auto& label : item.labels)
+                if (Lower(label) == wantedLower)
+                {
+                    hasMatchingLabel = true;
+                    break;
+                }
+            if (hasMatchingLabel)
+                break;
+        }
+        if (!hasMatchingLabel)
+            return false;
+    }
+
     const auto query = Lower(Trim(options.searchQuery));
     if (query.empty())
         return true;
@@ -753,9 +784,9 @@ AssetBrowserItemType TypeFromExtension(const std::filesystem::path& path)
         NLS::Utils::PathParser::GetFileType(path.generic_string()));
 }
 
-AssetBrowserItemType TypeFromArtifactType(const NLS::Core::Assets::ArtifactType artifactType)
+AssetBrowserItemType TypeFromArtifactType(const NLS::Core::ArtifactType artifactType)
 {
-    using NLS::Core::Assets::ArtifactType;
+    using NLS::Core::ArtifactType;
     switch (artifactType)
     {
     case ArtifactType::Model:
@@ -773,11 +804,12 @@ AssetBrowserItemType TypeFromArtifactType(const NLS::Core::Assets::ArtifactType 
         return AssetBrowserItemType::Shader;
     case ArtifactType::Scene:
         return AssetBrowserItemType::Scene;
+    case ArtifactType::Audio:
+        return AssetBrowserItemType::Audio;
     case ArtifactType::Skeleton:
     case ArtifactType::Skin:
     case ArtifactType::AnimationClip:
     case ArtifactType::MorphTarget:
-    case ArtifactType::Audio:
     case ArtifactType::Unknown:
     case ArtifactType::Count:
         return AssetBrowserItemType::Other;
@@ -803,7 +835,7 @@ AssetBrowserItem MakeFolderItem(
 AssetBrowserItem MakeSourceAssetItem(
     const std::filesystem::path& assetsRoot,
     const std::filesystem::path& absolutePath,
-    const AssetDatabaseFacade* database,
+    const AssetDatabasePublishedState* database,
     const bool loadMetadataWithoutDatabase)
 {
     AssetBrowserItem item;
@@ -823,7 +855,7 @@ AssetBrowserItem MakeSourceAssetItem(
 
     if (database != nullptr)
     {
-        if (const auto record = database->LoadMainAssetAtPath(item.sourceAssetPath);
+        if (const auto record = NLS::Editor::AssetDatabase::LoadMainAssetAtPath(*database, item.sourceAssetPath);
             record.has_value())
         {
             item.assetId = record->assetId;
@@ -832,14 +864,16 @@ AssetBrowserItem MakeSourceAssetItem(
             item.artifactType = record->artifactType;
         }
     }
-    if (!item.assetId.IsValid() && loadMetadataWithoutDatabase)
+    if (const auto meta = NLS::Core::AssetMeta::Load(
+            NLS::Core::GetAssetMetaPath(item.absolutePath));
+        meta.has_value())
     {
-        if (const auto meta = NLS::Core::Assets::AssetMeta::Load(
-                NLS::Core::Assets::GetAssetMetaPath(item.absolutePath));
-            meta.has_value() && meta->id.IsValid())
-        {
+        if (!item.assetId.IsValid() && loadMetadataWithoutDatabase && meta->id.IsValid())
             item.assetId = meta->id;
-        }
+        item.labels = ReadAssetBrowserLabels(meta->settings);
+        if (const auto packIt = meta->settings.find("ASSET_PACK_NAME");
+            packIt != meta->settings.end())
+            item.packName = packIt->second;
     }
     return item;
 }
@@ -883,7 +917,7 @@ AssetBrowserItem MakeGeneratedSubAssetItem(
 
 std::vector<AssetBrowserItem> BuildGeneratedSubAssetItems(
     const AssetBrowserItem& sourceItem,
-    const AssetDatabaseFacade* database,
+    const AssetDatabasePublishedState* database,
     const bool verifyManifestFreshness,
     const bool fastPath)
 {
@@ -896,15 +930,13 @@ std::vector<AssetBrowserItem> BuildGeneratedSubAssetItems(
         return generatedItems;
     }
 
-    const bool manifestCurrent = verifyManifestFreshness
-        ? database->IsArtifactManifestCurrentForAssetPath(sourceItem.sourceAssetPath)
-        : database->IsArtifactManifestKnownCurrentForAssetPath(sourceItem.sourceAssetPath);
+    const bool manifestCurrent = verifyManifestFreshness ? NLS::Editor::AssetDatabase::IsArtifactManifestCurrentForAssetPath(*database, sourceItem.sourceAssetPath) : NLS::Editor::AssetDatabase::IsArtifactManifestKnownCurrentForAssetPath(*database, sourceItem.sourceAssetPath);
     if (!manifestCurrent)
     {
         return generatedItems;
     }
 
-    const auto records = database->LoadAllAssetsAtPath(sourceItem.sourceAssetPath);
+    const auto records = NLS::Editor::AssetDatabase::LoadAllAssetsAtPath(*database, sourceItem.sourceAssetPath);
     const auto displayNameOverrides = fastPath
         ? std::unordered_map<std::string, std::string> {}
         : BuildGeneratedSubAssetDisplayNameOverrides(
@@ -967,7 +999,8 @@ constexpr std::array<AssetBrowserItemTypeDescriptor, kAssetBrowserItemTypeCount>
     { AssetBrowserItemType::Shader, "Shader", { 125u, 158u, 190u, 255u } },
     { AssetBrowserItemType::Scene, "Scene", { 100u, 170u, 160u, 255u } },
     { AssetBrowserItemType::Script, "Script", { 170u, 170u, 170u, 255u } },
-    { AssetBrowserItemType::Other, "Other", { 135u, 142u, 150u, 255u } }
+    { AssetBrowserItemType::Other, "Other", { 135u, 142u, 150u, 255u } },
+    { AssetBrowserItemType::Audio, "Audio", { 214u, 140u, 90u, 255u } }
 }};
 
 constexpr bool AssetBrowserItemTypeDescriptorsAreExhaustive()
@@ -1234,11 +1267,74 @@ std::string_view ResolveAssetBrowserDisplayFallbackIconId(
     return thumbnailFallbackIcon;
 }
 
+float ResolveAssetBrowserThumbnailDisplaySize(const float thumbnailSize)
+{
+    if (thumbnailSize < 20.0f)
+        return 16.0f;
+    if (thumbnailSize < 32.0f)
+        return 32.0f;
+    return (std::clamp)(thumbnailSize, 32.0f, 96.0f);
+}
+
 AssetBrowserContentViewMode ResolveAssetBrowserContentViewMode(const float thumbnailSize)
 {
-    return thumbnailSize <= 64.0f
+    return ResolveAssetBrowserThumbnailDisplaySize(thumbnailSize) <= 16.0f
         ? AssetBrowserContentViewMode::List
         : AssetBrowserContentViewMode::Grid;
+}
+
+float AssetBrowserGridLabelHeight(const float bodyFontSize)
+{
+    // The reference band is one line of an 11-point face; a single line is laid
+    // out at 1.25x the pixel size, so a larger editor font needs a taller band
+    // or its descenders fall below the card and are clipped.
+    constexpr float kReferenceLabelHeight = 14.0f;
+    return (std::max)(kReferenceLabelHeight, std::ceil(bodyFontSize * 1.25f));
+}
+
+AssetBrowserGridLayout ComputeAssetBrowserGridLayout(
+    const float contentWidth,
+    const float iconSize,
+    const size_t itemCount,
+    const float labelHeight)
+{
+    AssetBrowserGridLayout layout;
+    // Cells are wider than the icon so the label below it has room to breathe
+    // instead of truncating every long name at the icon's width.
+    layout.cellWidth = iconSize + 32.0f;
+    layout.cellHeight = iconSize + labelHeight;
+    const float usable = (std::max)(0.0f, contentWidth - 2.0f * layout.margin);
+    const auto columns = static_cast<size_t>(usable / (layout.cellWidth + 12.0f));
+    layout.columns = (std::max)(size_t{1}, columns);
+    layout.rows = itemCount == 0u
+        ? 0u
+        : (itemCount + layout.columns - 1u) / layout.columns;
+    layout.horizontalSpacing = layout.rows <= 1u
+        ? 12.0f
+        : (std::max)(0.0f, (contentWidth - (static_cast<float>(layout.columns) * layout.cellWidth + 2.0f * layout.margin)) /
+            static_cast<float>(layout.columns));
+    layout.contentHeight = layout.rows == 0u
+        ? 2.0f * layout.margin
+        : static_cast<float>(layout.rows) * (layout.cellHeight + layout.verticalSpacing) -
+            layout.verticalSpacing + 2.0f * layout.margin;
+    return layout;
+}
+
+AssetBrowserRect AssetBrowserGridLayoutCellRect(
+    const AssetBrowserGridLayout& layout,
+    const size_t index,
+    const float scrollOffset)
+{
+    const auto row = index / layout.columns;
+    const auto column = index - row * layout.columns;
+    AssetBrowserRect rect;
+    rect.min.x = layout.margin + layout.horizontalSpacing * 0.5f +
+        static_cast<float>(column) * (layout.cellWidth + layout.horizontalSpacing);
+    rect.min.y = static_cast<float>(row) * (layout.cellHeight + layout.verticalSpacing) +
+        layout.margin - scrollOffset;
+    rect.max.x = rect.min.x + layout.cellWidth;
+    rect.max.y = rect.min.y + layout.cellHeight;
+    return rect;
 }
 
 AssetBrowserRect ComputeAssetBrowserThumbnailRect(
@@ -1335,6 +1431,8 @@ std::vector<AssetBrowserDisplayItem> BuildAssetBrowserDisplayItems(
 		displayItem.childCount = subAssets == subAssetsBySource.end()
 			? 0u
 			: subAssets->second.itemIndices.size();
+        if (subAssets != subAssetsBySource.end())
+            displayItem.groupId = subAssets->second.groupId;
 
         displayItems.push_back(std::move(displayItem));
 
@@ -1358,9 +1456,12 @@ std::vector<AssetBrowserDisplayItem> BuildAssetBrowserDisplayItems(
 
 bool ShouldShowAssetBrowserSubAssetDisclosure(const AssetBrowserDisplayItem& displayItem)
 {
+    // Only actual browsable children count. Extension-based guesses would show
+    // a foldout for plain textures, whose artifact records are dependencies
+    // rather than children (AssetBrowserGeneratedArtifactItemType).
     return !displayItem.subAsset &&
         displayItem.item.kind == AssetBrowserItemKind::SourceAsset &&
-        (displayItem.childCount > 0u || displayItem.item.hasGeneratedSubAssets);
+        displayItem.childCount > 0u;
 }
 
 std::vector<AssetBrowserDisplayItem> BuildAssetBrowserImmediateDisclosureFeedback(
@@ -1368,39 +1469,18 @@ std::vector<AssetBrowserDisplayItem> BuildAssetBrowserImmediateDisclosureFeedbac
     const bool expanded)
 {
     std::vector<AssetBrowserDisplayItem> group;
-    group.reserve(expanded ? 2u : 1u);
     group.push_back(sourceDisplayItem);
     group.front().expanded = expanded;
-    if (!expanded || !ShouldShowAssetBrowserSubAssetDisclosure(group.front()))
-        return group;
-
-    const auto& sourceItem = sourceDisplayItem.item;
-    const auto sourcePath = sourceItem.sourceAssetPath.empty()
-        ? sourceItem.projectRelativePath
-        : sourceItem.sourceAssetPath;
-    if (sourcePath.empty())
-        return group;
-    AssetBrowserDisplayItem placeholder;
-    placeholder.item.projectRelativePath = sourcePath + "::pending";
-    placeholder.item.sourceAssetPath = sourcePath;
-    placeholder.item.kind = AssetBrowserItemKind::GeneratedSubAsset;
-    placeholder.groupId = sourceDisplayItem.groupId;
-    placeholder.subAsset = true;
-    placeholder.loadingPlaceholder = true;
-    group.push_back(std::move(placeholder));
     return group;
 }
 
 std::vector<AssetBrowserDisplayItem> BuildFilteredAssetBrowserDisplayItems(
     const std::vector<AssetBrowserItem>& items,
     const std::unordered_set<std::string>& expandedSourceAssets,
-    const std::string& searchQuery,
-    const AssetBrowserItemType typeFilter)
+    const AssetBrowserBuildOptions& options)
 {
-    AssetBrowserBuildOptions filterOptions;
+    AssetBrowserBuildOptions filterOptions = options;
     filterOptions.includeGeneratedSubAssets = true;
-    filterOptions.searchQuery = searchQuery;
-    filterOptions.typeFilter = typeFilter;
 
     std::unordered_map<std::string, std::vector<const AssetBrowserItem*>> childrenBySource;
     childrenBySource.reserve(items.size());
@@ -1418,6 +1498,7 @@ std::vector<AssetBrowserDisplayItem> BuildFilteredAssetBrowserDisplayItems(
 
     std::vector<AssetBrowserItem> filteredGroups;
     filteredGroups.reserve(items.size());
+    std::unordered_set<std::string> effectiveExpanded = expandedSourceAssets;
     for (const auto& item : items)
     {
         if (item.kind == AssetBrowserItemKind::GeneratedSubAsset)
@@ -1445,13 +1526,15 @@ std::vector<AssetBrowserDisplayItem> BuildFilteredAssetBrowserDisplayItems(
 
         if (!MatchesAssetBrowserBuildOptions(item, filterOptions) && matchingChildren.empty())
             continue;
+        if (!matchingChildren.empty() && AssetBrowserSearchQueryIsActive(filterOptions))
+            effectiveExpanded.insert(sourceKey);
 
         filteredGroups.push_back(item);
         for (const auto* child : matchingChildren)
             filteredGroups.push_back(*child);
     }
 
-    return BuildAssetBrowserDisplayItems(filteredGroups, expandedSourceAssets);
+    return BuildAssetBrowserDisplayItems(filteredGroups, effectiveExpanded);
 }
 
 AssetBrowserPresentationBundle BuildAssetBrowserPresentationBundle(
@@ -1516,17 +1599,26 @@ AssetBrowserPresentationBundle BuildAssetBrowserPresentationBundle(
             child.selectionResourcePath = sourceKey + "#" + subAsset.subAssetKey;
             child.artifactType = subAsset.artifactType;
             child.generatedReadOnly = true;
+            child.labels = item.labels;
+            child.importSeverity = item.importSeverity;
+            child.importHasWarning = item.importHasWarning;
+            child.importHasError = item.importHasError;
             presentationItems.push_back(std::move(child));
         }
     }
 
     AssetBrowserPresentationBundle bundle;
     bundle.rootItems = std::move(rootItems);
+    if (!options.twoColumnLayout && !options.selectedFolder.empty() &&
+        !AssetBrowserSearchQueryIsActive(options))
+    {
+        presentationItems = FilterAssetBrowserItemsByExpandedFolders(
+            std::move(presentationItems), options.selectedFolder, options.expandedFolders);
+    }
     bundle.displayItems = BuildFilteredAssetBrowserDisplayItems(
         presentationItems,
         options.expandedSourceAssets,
-        options.searchQuery,
-        options.typeFilter);
+        options);
     bundle.visibleItems.reserve(bundle.displayItems.size());
     for (const auto& displayItem : bundle.displayItems)
         bundle.visibleItems.push_back(displayItem.item);
@@ -1749,12 +1841,12 @@ AssetBrowserWorkflowCapabilities BuildAssetBrowserWorkflowCapabilities(
     if (item.kind == AssetBrowserItemKind::Folder)
     {
         capabilities.canShowInExplorer = !item.absolutePath.empty();
-        capabilities.canImportHere = !item.absolutePath.empty();
-        capabilities.canCreateChildren = !item.absolutePath.empty();
-        capabilities.canRename = !item.absolutePath.empty();
-        capabilities.canDelete = !item.absolutePath.empty();
-        capabilities.canAcceptAssetDrops = true;
-        capabilities.canAcceptHierarchyDrops = true;
+        capabilities.canImportHere = !item.absolutePath.empty() && !item.generatedReadOnly;
+        capabilities.canCreateChildren = !item.absolutePath.empty() && !item.generatedReadOnly;
+        capabilities.canRename = !item.absolutePath.empty() && !item.generatedReadOnly;
+        capabilities.canDelete = !item.absolutePath.empty() && !item.generatedReadOnly;
+        capabilities.canAcceptAssetDrops = !item.generatedReadOnly;
+        capabilities.canAcceptHierarchyDrops = !item.generatedReadOnly;
         return capabilities;
     }
 
@@ -1768,25 +1860,26 @@ AssetBrowserWorkflowCapabilities BuildAssetBrowserWorkflowCapabilities(
     }
 
     const bool hasPhysicalFile = !item.absolutePath.empty();
+    const bool readOnly = item.generatedReadOnly;
     capabilities.canOpenExternal = hasPhysicalFile;
-    capabilities.canRename = hasPhysicalFile;
-    capabilities.canDelete = hasPhysicalFile;
-    capabilities.canDuplicate = hasPhysicalFile;
+    capabilities.canRename = hasPhysicalFile && !readOnly;
+    capabilities.canDelete = hasPhysicalFile && !readOnly;
+    capabilities.canDuplicate = hasPhysicalFile && !readOnly;
     capabilities.canOpenProperties = !item.selectionResourcePath.empty();
     capabilities.canPreview = item.previewableInAssetView;
-    capabilities.canReimport = hasPhysicalFile && item.type == AssetBrowserItemType::Model;
-    capabilities.canReload = hasPhysicalFile &&
+    capabilities.canReimport = hasPhysicalFile && !readOnly && item.type == AssetBrowserItemType::Model;
+    capabilities.canReload = hasPhysicalFile && !readOnly &&
         (item.type == AssetBrowserItemType::Texture ||
          item.type == AssetBrowserItemType::Material);
-    capabilities.canCompile = hasPhysicalFile && item.type == AssetBrowserItemType::Shader;
-    capabilities.canEdit =
+    capabilities.canCompile = hasPhysicalFile && !readOnly && item.type == AssetBrowserItemType::Shader;
+    capabilities.canEdit = !readOnly && (
         item.type == AssetBrowserItemType::Prefab ||
         item.type == AssetBrowserItemType::Scene ||
         item.type == AssetBrowserItemType::Material ||
-        NLS::Core::Assets::InferAssetType(item.dragResourcePath) ==
-            NLS::Core::Assets::AssetType::VfxSystem ||
-        NLS::Core::Assets::InferAssetType(item.dragResourcePath) == NLS::Core::Assets::AssetType::VfxScript ||
-        NLS::Core::Assets::InferAssetType(item.dragResourcePath) == NLS::Core::Assets::AssetType::VfxEmitter;
+        NLS::Core::InferAssetType(item.dragResourcePath) ==
+            NLS::Core::AssetType::VfxSystem ||
+        NLS::Core::InferAssetType(item.dragResourcePath) == NLS::Core::AssetType::VfxScript ||
+        NLS::Core::InferAssetType(item.dragResourcePath) == NLS::Core::AssetType::VfxEmitter);
     return capabilities;
 }
 
@@ -1810,6 +1903,7 @@ AssetBrowserItemType AssetBrowserItemTypeFromPathParserFileType(
     case NLS::Utils::PathParser::EFileType::SCRIPT:
         return AssetBrowserItemType::Script;
     case NLS::Utils::PathParser::EFileType::SOUND:
+        return AssetBrowserItemType::Audio;
     case NLS::Utils::PathParser::EFileType::FONT:
     case NLS::Utils::PathParser::EFileType::UI_DOCUMENT:
     case NLS::Utils::PathParser::EFileType::UI_STYLE:
@@ -1830,9 +1924,9 @@ bool AssetBrowserSourceAssetCanHaveGeneratedSubAssets(const std::string& sourceA
 }
 
 std::optional<AssetBrowserItemType> AssetBrowserGeneratedArtifactItemType(
-    const NLS::Core::Assets::ArtifactType artifactType)
+    const NLS::Core::ArtifactType artifactType)
 {
-    using NLS::Core::Assets::ArtifactType;
+    using NLS::Core::ArtifactType;
     switch (artifactType)
     {
     case ArtifactType::Prefab: return AssetBrowserItemType::Prefab;
@@ -1851,9 +1945,10 @@ std::optional<AssetBrowserItemType> AssetBrowserGeneratedArtifactItemType(
     case ArtifactType::AnimationClip:
     case ArtifactType::MorphTarget:
     case ArtifactType::Scene:
-    case ArtifactType::Audio:
     case ArtifactType::Count:
         return std::nullopt;
+    case ArtifactType::Audio:
+        return AssetBrowserItemType::Audio;
     }
     return std::nullopt;
 }
@@ -1870,36 +1965,12 @@ const std::array<AssetBrowserItemType, kAssetBrowserItemTypeCount>& AssetBrowser
     return options;
 }
 
-std::string BuildAssetBrowserThumbnailGenerationScopeKey(
-    const std::string& selectedFolder,
-    const uint32_t requestedSize,
-    const std::vector<AssetBrowserItem>& visibleItems)
+std::string BuildAssetBrowserThumbnailGenerationScopeKey(const std::string& selectedFolder, const uint32_t requestedSize)
 {
-    uint64_t fingerprint = kAssetBrowserScopeFingerprintOffset;
-    AppendAssetBrowserScopeFingerprintString(
-        fingerprint,
-        NormalizeAssetBrowserProjectRelativePath(selectedFolder));
-    AppendAssetBrowserScopeFingerprintUint64(fingerprint, requestedSize);
-    AppendAssetBrowserScopeFingerprintUint64(fingerprint, static_cast<uint64_t>(visibleItems.size()));
-    for (const auto& item : visibleItems)
-    {
-        AppendAssetBrowserScopeFingerprintUint64(fingerprint, static_cast<uint64_t>(item.kind));
-        AppendAssetBrowserScopeFingerprintUint64(fingerprint, static_cast<uint64_t>(item.type));
-        AppendAssetBrowserScopeFingerprintUint64(fingerprint, static_cast<uint64_t>(item.artifactType));
-        AppendAssetBrowserScopeFingerprintString(fingerprint, item.projectRelativePath);
-        AppendAssetBrowserScopeFingerprintString(fingerprint, item.sourceAssetPath);
-        AppendAssetBrowserScopeFingerprintString(fingerprint, item.subAssetKey);
-        AppendAssetBrowserScopeFingerprintAssetId(fingerprint, item.assetId);
-    }
-
-    std::string key;
-    key.reserve(96u);
-    key += "thumbscope:v2:size=";
-    key += std::to_string(requestedSize);
-    key += ":count=";
-    key += std::to_string(visibleItems.size());
-    key += ":hash=";
-    key += std::to_string(fingerprint);
+    std::string key = "thumbscope:v3:";
+    AppendAssetBrowserKeyUint64(key, requestedSize);
+    key += '/';
+    key += NormalizeAssetBrowserProjectRelativePath(selectedFolder);
     return key;
 }
 
@@ -1995,25 +2066,6 @@ bool AssetBrowserThumbnailItemMatchesResultIdentity(
     default:
         return false;
     }
-}
-
-AssetBrowserThumbnailGenerationScopeDecision EvaluateAssetBrowserThumbnailGenerationScope(
-    const std::string& previousScopeKey,
-    const uint32_t previousRequestedSize,
-    const bool scopeDirty,
-    const std::string& nextScopeKey,
-    const uint32_t nextRequestedSize)
-{
-    AssetBrowserThumbnailGenerationScopeDecision decision;
-    decision.scopeChanged =
-        previousScopeKey != nextScopeKey ||
-        previousRequestedSize != nextRequestedSize;
-    decision.canSkip =
-        !scopeDirty &&
-        previousRequestedSize == nextRequestedSize &&
-        !decision.scopeChanged;
-    decision.requerySameScope = scopeDirty && !decision.scopeChanged;
-    return decision;
 }
 
 AssetBrowserPostDrawThumbnailPumpPermissions PlanAssetBrowserPostDrawThumbnailPump(
@@ -2139,9 +2191,7 @@ AssetBrowserLightGpuThumbnailPumpDecision PlanAssetBrowserLightGpuThumbnailPump(
         return decision;
     }
 
-    decision.shouldPump =
-        input.nowSeconds >= input.deferredUntilSeconds &&
-        input.nowSeconds >= input.nextAllowedSeconds;
+    decision.shouldPump = input.nowSeconds >= input.deferredUntilSeconds;
     return decision;
 }
 
@@ -2226,7 +2276,7 @@ AssetBrowserFolderNode BuildProjectAssetFolderTree(
     NLS_PROFILE_NAMED_SCOPE("AssetBrowserPresentation::BuildProjectAssetFolderTree");
     const auto assetsRoot = ResolveAssetsRoot(projectRootOrAssetsRoot);
     std::error_code error;
-    if (!std::filesystem::is_directory(assetsRoot, error) ||
+    if (!NLS::Core::FilesystemQuery::IsDirectory(assetsRoot).value ||
         !IsUsableAssetsRoot(assetsRoot))
     {
         return {
@@ -2246,7 +2296,7 @@ AssetBrowserFolderNode BuildProjectAssetFolderTree(
 std::vector<AssetBrowserItem> BuildCurrentFolderAssetItems(
     const std::filesystem::path& projectRootOrAssetsRoot,
     const std::string& selectedFolder,
-    const AssetDatabaseFacade* database)
+    const AssetDatabasePublishedState* database)
 {
     return BuildCurrentFolderAssetItems(
         projectRootOrAssetsRoot,
@@ -2258,7 +2308,7 @@ std::vector<AssetBrowserItem> BuildCurrentFolderAssetItems(
 std::vector<AssetBrowserItem> BuildCurrentFolderAssetItems(
     const std::filesystem::path& projectRootOrAssetsRoot,
     const std::string& selectedFolder,
-    const AssetDatabaseFacade* database,
+    const AssetDatabasePublishedState* database,
     const AssetBrowserBuildOptions options)
 {
     NLS_PROFILE_NAMED_SCOPE("AssetBrowserPresentation::BuildCurrentFolderAssetItems");
@@ -2277,23 +2327,76 @@ std::vector<AssetBrowserItem> BuildCurrentFolderAssetItems(
 
     std::vector<CurrentFolderEntry> entries;
     std::error_code error;
-    for (std::filesystem::directory_iterator iterator(selectedPath, error), end; iterator != end; iterator.increment(error))
-    {
-        if (error)
-            break;
-
-        const bool isDirectory = IsPhysicalDirectoryEntry(*iterator);
-        const bool isRegularFile = !isDirectory && IsPhysicalRegularFileEntry(*iterator);
+    const auto considerEntry = [&](const std::filesystem::directory_entry& entry) {
+        const bool isDirectory = IsPhysicalDirectoryEntry(entry);
+        const bool isRegularFile = !isDirectory && IsPhysicalRegularFileEntry(entry);
         if (isDirectory || isRegularFile)
         {
             entries.push_back({
-                *iterator,
+                entry,
                 isDirectory,
                 isRegularFile,
-                iterator->path().filename().generic_string()
+                entry.path().filename().generic_string()
             });
         }
-        error.clear();
+    };
+    if (options.searchScope == AssetBrowserSearchScope::AllAssets)
+    {
+        for (std::filesystem::recursive_directory_iterator iterator(
+                 selectedPath,
+                 std::filesystem::directory_options::skip_permission_denied,
+                 error),
+             end;
+             !error && iterator != end;
+             iterator.increment(error))
+        {
+            std::error_code entryError;
+            if (iterator->is_directory(entryError))
+            {
+                const auto folderName = iterator->path().filename().generic_string();
+                if (folderName == "Library" || (!folderName.empty() && folderName.front() == '.'))
+                {
+                    iterator.disable_recursion_pending();
+                    continue;
+                }
+            }
+            if (!entryError)
+                considerEntry(*iterator);
+            error.clear();
+        }
+    }
+    else
+    {
+        for (std::filesystem::directory_iterator iterator(selectedPath, error), end; iterator != end; iterator.increment(error))
+        {
+            if (error)
+                break;
+            considerEntry(*iterator);
+            error.clear();
+        }
+    }
+
+    std::unordered_map<std::string, int> severityByPath;
+    std::unordered_map<std::string, int> severityByAssetId;
+    if (database != nullptr)
+    {
+        for (const auto& diagnostic : database->diagnostics)
+        {
+            const int severity = diagnostic.severity == NLS::Core::AssetDiagnosticSeverity::Error ? 2
+                : diagnostic.severity == NLS::Core::AssetDiagnosticSeverity::Warning ? 1 : 0;
+            if (severity == 0)
+                continue;
+            const auto raise = [severity](std::unordered_map<std::string, int>& target, const std::string& key) {
+                if (key.empty())
+                    return;
+                auto& slot = target[key];
+                slot |= severity;
+            };
+            raise(severityByPath, diagnostic.path.generic_string());
+            raise(severityByPath, diagnostic.path.lexically_normal().generic_string());
+            if (diagnostic.assetId.IsValid())
+                raise(severityByAssetId, diagnostic.assetId.ToString());
+        }
     }
 
     std::sort(
@@ -2325,6 +2428,26 @@ std::vector<AssetBrowserItem> BuildCurrentFolderAssetItems(
             entry.entry.path(),
             database,
             options.loadSourceAssetMetadataWithoutDatabase);
+        {
+            int diagnosticBits = 0;
+            if (sourceItem.assetId.IsValid())
+            {
+                if (const auto found = severityByAssetId.find(sourceItem.assetId.ToString());
+                    found != severityByAssetId.end())
+                    diagnosticBits |= found->second;
+            }
+            for (const auto& key : { sourceItem.absolutePath.generic_string(),
+                     sourceItem.absolutePath.lexically_normal().generic_string(),
+                     sourceItem.sourceAssetPath })
+            {
+                if (const auto found = severityByPath.find(key); found != severityByPath.end())
+                    diagnosticBits |= found->second;
+            }
+            sourceItem.importHasWarning = (diagnosticBits & 1) != 0;
+            sourceItem.importHasError = (diagnosticBits & 2) != 0;
+            sourceItem.importSeverity = sourceItem.importHasError ? 2
+                : (sourceItem.importHasWarning ? 1 : 0);
+        }
         items.push_back(sourceItem);
         if (options.includeGeneratedSubAssets &&
             options.expandedSourceAssets.find(sourceItem.sourceAssetPath) != options.expandedSourceAssets.end())
@@ -2334,6 +2457,13 @@ std::vector<AssetBrowserItem> BuildCurrentFolderAssetItems(
                 database,
                 options.verifyGeneratedSubAssetManifests,
                 false);
+            for (auto& generatedItem : generatedItems)
+            {
+                generatedItem.labels = sourceItem.labels;
+                generatedItem.importSeverity = sourceItem.importSeverity;
+                generatedItem.importHasWarning = sourceItem.importHasWarning;
+                generatedItem.importHasError = sourceItem.importHasError;
+            }
             items.insert(
                 items.end(),
                 std::make_move_iterator(generatedItems.begin()),
@@ -2341,6 +2471,336 @@ std::vector<AssetBrowserItem> BuildCurrentFolderAssetItems(
         }
     }
 
+    return FilterAssetBrowserItems(items, options);
+}
+
+bool AssetBrowserSearchQueryIsActive(const AssetBrowserBuildOptions& options)
+{
+    bool hasName = false;
+    for (const char c : options.searchQuery)
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+        {
+            hasName = true;
+            break;
+        }
+    return hasName || options.typeFilter != AssetBrowserItemType::All || !options.labels.empty() ||
+        !options.pathGlob.empty() || !options.packNames.empty() || options.hasReferenceFilter ||
+        options.importLogFilter != 0;
+}
+
+std::vector<std::string> DedupeAssetBrowserSearchRoots(std::vector<std::string> roots)
+{
+    std::vector<std::string> deduped;
+    for (auto& root : roots)
+    {
+        root = NormalizeAssetBrowserProjectRelativePath(std::move(root));
+        if (root.empty() || root == ".")
+            continue;
+        bool covered = false;
+        for (const auto& kept : deduped)
+        {
+            if (root == kept || (root.size() > kept.size() && root.compare(0, kept.size(), kept) == 0 && root[kept.size()] == '/'))
+            {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered)
+            deduped.push_back(std::move(root));
+    }
+    return deduped;
+}
+
+bool AssetBrowserNaturalLess(std::string_view left, std::string_view right)
+{
+    size_t li = 0;
+    size_t ri = 0;
+    const auto digit = [](char c)
+    { return c >= '0' && c <= '9'; };
+    while (li < left.size() && ri < right.size())
+    {
+        if (digit(left[li]) && digit(right[ri]))
+        {
+            size_t lEnd = li;
+            while (lEnd < left.size() && digit(left[lEnd]))
+                ++lEnd;
+            size_t rEnd = ri;
+            while (rEnd < right.size() && digit(right[rEnd]))
+                ++rEnd;
+            std::string_view lNum = left.substr(li, lEnd - li);
+            std::string_view rNum = right.substr(ri, rEnd - ri);
+            while (lNum.size() > 1 && lNum.front() == '0')
+                lNum.remove_prefix(1);
+            while (rNum.size() > 1 && rNum.front() == '0')
+                rNum.remove_prefix(1);
+            if (lNum.size() != rNum.size())
+                return lNum.size() < rNum.size();
+            if (lNum != rNum)
+                return lNum < rNum;
+            li = lEnd;
+            ri = rEnd;
+            continue;
+        }
+        const auto lc = static_cast<char>(std::tolower(static_cast<unsigned char>(left[li])));
+        const auto rc = static_cast<char>(std::tolower(static_cast<unsigned char>(right[ri])));
+        if (lc != rc)
+            return lc < rc;
+        ++li;
+        ++ri;
+    }
+    if (left.size() - li != right.size() - ri)
+        return (left.size() - li) < (right.size() - ri);
+    return left < right;
+}
+
+std::vector<AssetBrowserItem> BuildRecursiveFolderAssetItems(
+    const std::filesystem::path& projectRootOrAssetsRoot,
+    const std::vector<std::string>& folders,
+    const AssetDatabasePublishedState* database,
+    const AssetBrowserBuildOptions& options)
+{
+    auto roots = DedupeAssetBrowserSearchRoots(
+        folders.empty() ? std::vector<std::string>{"Assets"} : folders);
+
+    AssetBrowserBuildOptions collectOptions = options;
+    collectOptions.includeGeneratedSubAssets = false;
+    collectOptions.expandedSourceAssets.clear();
+    collectOptions.searchQuery.clear();
+    collectOptions.typeFilter = AssetBrowserItemType::All;
+    collectOptions.labels.clear();
+    collectOptions.importLogFilter = 0;
+
+    std::vector<AssetBrowserItem> items;
+    const auto assetsRoot = ResolveAssetsRoot(projectRootOrAssetsRoot);
+    std::error_code error;
+    for (const auto& root : roots)
+    {
+        const auto rootPath = assetsRoot / std::filesystem::path(root).lexically_relative("Assets");
+        std::vector<std::filesystem::path> directories{rootPath};
+        for (std::filesystem::recursive_directory_iterator it(rootPath, std::filesystem::directory_options::skip_permission_denied, error), end;
+             !error && it != end;
+             it.increment(error))
+        {
+            if (it->is_directory(error))
+                directories.push_back(it->path());
+            error.clear();
+        }
+        error.clear();
+
+        for (const auto& directory : directories)
+        {
+            const auto relative = ToProjectRelativePath(assetsRoot, directory);
+            if (relative.empty())
+                continue;
+            for (auto& item : BuildCurrentFolderAssetItems(
+                     projectRootOrAssetsRoot, relative, database, collectOptions))
+            {
+                items.push_back(std::move(item));
+            }
+        }
+    }
+
+    std::sort(items.begin(), items.end(), [](const AssetBrowserItem& left, const AssetBrowserItem& right)
+              {
+        if (left.projectRelativePath != right.projectRelativePath)
+            return AssetBrowserNaturalLess(left.projectRelativePath, right.projectRelativePath);
+        if (left.subAssetKey != right.subAssetKey)
+            return left.subAssetKey < right.subAssetKey;
+        return left.assetId.ToString() < right.assetId.ToString(); });
+    items.erase(
+        std::unique(items.begin(), items.end(), [](const AssetBrowserItem& left, const AssetBrowserItem& right)
+                    { return left.kind == right.kind && left.projectRelativePath == right.projectRelativePath && left.subAssetKey == right.subAssetKey; }),
+        items.end());
+
+    auto filtered = FilterAssetBrowserItems(items, options);
+    if (options.foldersFirst)
+    {
+        std::stable_partition(filtered.begin(), filtered.end(),
+            [](const AssetBrowserItem& item) { return item.kind == AssetBrowserItemKind::Folder; });
+    }
+    if (options.searchResultCap > 0u && options.searchScope != AssetBrowserSearchScope::CurrentFolder &&
+        filtered.size() > options.searchResultCap)
+    {
+        filtered.resize(options.searchResultCap);
+    }
+    return filtered;
+}
+
+std::vector<AssetBrowserItem> FilterAssetBrowserItemsByExpandedFolders(
+    std::vector<AssetBrowserItem> items,
+    const std::string& baseFolder,
+    const std::unordered_set<std::string>& expandedFolders)
+{
+    const auto base = NormalizeEditorProjectAssetPath(
+        NormalizeAssetBrowserProjectRelativePath(baseFolder));
+    if (base.empty())
+        return items;
+
+    const auto isVisible = [&base, &expandedFolders](const AssetBrowserItem& item) {
+        const auto rawPath = item.kind == AssetBrowserItemKind::GeneratedSubAsset &&
+                !item.sourceAssetPath.empty()
+            ? item.sourceAssetPath
+            : item.projectRelativePath;
+        const auto path = NormalizeEditorProjectAssetPath(
+            NormalizeAssetBrowserProjectRelativePath(rawPath));
+        if (path.empty() || path == base)
+            return true;
+        std::string ancestor = base;
+        while (true)
+        {
+            const auto remainder = path.size() > ancestor.size() &&
+                    path.compare(0, ancestor.size(), ancestor) == 0 &&
+                    path[ancestor.size()] == '/'
+                ? path.substr(ancestor.size() + 1u)
+                : std::string{};
+            if (remainder.empty())
+                return false;
+            const auto slash = remainder.find('/');
+            if (slash == std::string::npos)
+                return true;
+            ancestor += "/" + remainder.substr(0, slash);
+            if (expandedFolders.find(ancestor) == expandedFolders.end())
+                return false;
+        }
+    };
+
+    std::vector<AssetBrowserItem> visible;
+    visible.reserve(items.size());
+    for (auto& item : items)
+        if (isVisible(item))
+            visible.push_back(std::move(item));
+    return visible;
+}
+
+namespace
+{
+std::string NormalizeAssetBrowserMountPath(const std::filesystem::path& path)
+{
+    auto text = path.generic_string();
+    std::replace(text.begin(), text.end(), '\\', '/');
+    return std::filesystem::path(text).lexically_normal().generic_string();
+}
+}
+
+bool IsAssetBrowserPackageRoot(const EditorAssetRoot& root)
+{
+    if (!root.readOnly || root.mountPath.empty())
+        return false;
+    const auto mount = NormalizeAssetBrowserMountPath(root.mountPath);
+    if (mount == "Assets/Engine/Shaders")
+        return false;
+    return root.identityNamespace.rfind("nullus-engine-asset:", 0) != 0;
+}
+
+std::vector<EditorAssetRoot> FilterAssetBrowserPackageRoots(
+    const std::vector<EditorAssetRoot>& roots,
+    const std::unordered_set<std::string>& hiddenPackages)
+{
+    std::vector<EditorAssetRoot> visible;
+    for (const auto& root : roots)
+    {
+        if (!IsAssetBrowserPackageRoot(root))
+            continue;
+        const auto mount = NormalizeAssetBrowserMountPath(root.mountPath);
+        if (hiddenPackages.find(mount) != hiddenPackages.end())
+            continue;
+        visible.push_back(root);
+    }
+    return visible;
+}
+
+std::vector<std::string> ListAssetBrowserPackageIds(
+    const std::filesystem::path& projectRoot)
+{
+    std::vector<std::string> ids;
+    for (const auto& root : MakeProjectEditorAssetRoots(projectRoot))
+    {
+        if (!IsAssetBrowserPackageRoot(root))
+            continue;
+        const auto mount = NormalizeAssetBrowserMountPath(root.mountPath);
+        if (!mount.empty() && std::find(ids.begin(), ids.end(), mount) == ids.end())
+            ids.push_back(mount);
+    }
+    return ids;
+}
+
+std::vector<AssetBrowserItem> BuildPackageAssetItems(
+    const std::filesystem::path& projectRoot,
+    const AssetBrowserBuildOptions& options)
+{
+    NLS_PROFILE_NAMED_SCOPE("AssetBrowserPresentation::BuildPackageAssetItems");
+    std::vector<AssetBrowserItem> items;
+    for (const auto& root : FilterAssetBrowserPackageRoots(
+             MakeProjectEditorAssetRoots(projectRoot), options.hiddenPackages))
+    {
+        if (root.path.empty() ||
+            !NLS::Core::FilesystemQuery::IsDirectory(root.path).value)
+        {
+            continue;
+        }
+
+        const auto mountItem = [&](AssetBrowserItem& item, const std::filesystem::path& absolutePath) {
+            std::error_code relativeError;
+            const auto relative = std::filesystem::relative(absolutePath, root.path, relativeError);
+            if (relativeError)
+                return;
+            const auto mounted = NormalizeEditorAssetPath(
+                root.mountPath.empty() ? relative : (root.mountPath / relative).lexically_normal());
+            if (mounted.empty())
+                return;
+            item.projectRelativePath = mounted;
+            item.sourceAssetPath = mounted;
+            item.dragResourcePath = mounted;
+            item.selectionResourcePath = mounted;
+            item.generatedReadOnly = true;
+            items.push_back(std::move(item));
+        };
+
+        std::error_code iterationError;
+        for (std::filesystem::recursive_directory_iterator iterator(
+                 root.path,
+                 std::filesystem::directory_options::skip_permission_denied,
+                 iterationError),
+             end;
+             !iterationError && iterator != end;
+             iterator.increment(iterationError))
+        {
+            const auto path = iterator->path();
+            std::error_code entryError;
+            if (iterator->is_directory(entryError))
+            {
+                const auto folderName = path.filename().generic_string();
+                if (folderName == "Library" || (!folderName.empty() && folderName.front() == '.'))
+                {
+                    iterator.disable_recursion_pending();
+                    continue;
+                }
+                if (!entryError)
+                {
+                    auto folderItem = MakeFolderItem(root.path, path);
+                    mountItem(folderItem, path);
+                }
+                continue;
+            }
+            if (entryError || IsHiddenAssetBrowserFile(path))
+                continue;
+            auto item = MakeSourceAssetItem(
+                root.path,
+                path,
+                nullptr,
+                options.loadSourceAssetMetadataWithoutDatabase);
+            mountItem(item, path);
+        }
+    }
+
+    std::sort(
+        items.begin(),
+        items.end(),
+        [](const AssetBrowserItem& left, const AssetBrowserItem& right) {
+            if (left.kind != right.kind)
+                return left.kind == AssetBrowserItemKind::Folder;
+            return left.projectRelativePath < right.projectRelativePath;
+        });
     return FilterAssetBrowserItems(items, options);
 }
 
@@ -2360,6 +2820,12 @@ std::vector<AssetBrowserItem> FilterAssetBrowserItems(
 
         if (MatchesAssetBrowserBuildOptions(item, options))
             filtered.push_back(item);
+    }
+    if (!options.twoColumnLayout && !options.selectedFolder.empty() &&
+        !AssetBrowserSearchQueryIsActive(options))
+    {
+        return FilterAssetBrowserItemsByExpandedFolders(
+            std::move(filtered), options.selectedFolder, options.expandedFolders);
     }
     return filtered;
 }
@@ -2387,47 +2853,19 @@ std::vector<std::string> SelectAssetBrowserThumbnailTextureEvictionCandidates(
     return evictions;
 }
 
-std::vector<std::string> SelectAssetBrowserThumbnailTextureLoadCandidates(
-    const std::vector<std::string>& queuedKeys,
-    const std::unordered_set<std::string>& residentKeys,
-    const size_t maxLoads)
+void PruneAssetBrowserThumbnailTextureQueue(
+    std::vector<std::string>& queue, std::unordered_set<std::string>& queued,
+    const std::unordered_set<std::string>& decoding,
+    const std::function<bool(const std::string&)>& requested)
 {
-    std::vector<std::string> candidates;
-    if (maxLoads == 0u)
-        return candidates;
-
-    std::unordered_set<std::string> selected;
-    for (const auto& key : queuedKeys)
-    {
-        if (key.empty() ||
-            residentKeys.find(key) != residentKeys.end() ||
-            selected.find(key) != selected.end())
-        {
-            continue;
-        }
-
-        candidates.push_back(key);
-        selected.insert(key);
-        if (candidates.size() >= maxLoads)
-            break;
-    }
-    return candidates;
-}
-
-std::vector<std::string> SelectAssetBrowserThumbnailTextureDecodeCandidates(
-    const std::vector<std::string>& queuedKeys,
-    const std::unordered_set<std::string>& residentKeys,
-    const std::unordered_set<std::string>& decodingKeys,
-    const size_t maxDecodes)
-{
-    return SelectAssetBrowserThumbnailTextureDecodeCandidates(
-        queuedKeys,
-        [&residentKeys](const std::string& key)
-        {
-            return residentKeys.find(key) != residentKeys.end();
-        },
-        decodingKeys,
-        maxDecodes);
+    std::erase_if(queue, [&](const auto& key)
+                  {
+        if (decoding.contains(key) || !queued.contains(key))
+            return true;
+        if (requested(key))
+            return false;
+        queued.erase(key);
+        return true; });
 }
 
 std::vector<std::string> SelectAssetBrowserThumbnailTextureDecodeCandidates(
@@ -2480,15 +2918,24 @@ bool IsAssetBrowserCachedThumbnailTextureSizeAllowed(
         height <= maxDimension;
 }
 
-AssetBrowserThumbnailTextureFrameReleasePlan BeginAssetBrowserThumbnailTextureFrame(
-    std::unordered_set<std::string> usedThisFrame,
-    std::unordered_set<std::string> pendingRelease)
+std::vector<std::string> PlanAssetBrowserThumbnailEvictions(
+    const std::list<std::string>& standalone, const size_t capacity, const size_t budget,
+    const std::function<bool(const std::string&)>& pinned)
 {
-    (void)usedThisFrame;
-    AssetBrowserThumbnailTextureFrameReleasePlan plan;
-    plan.releaseNow.assign(pendingRelease.begin(), pendingRelease.end());
-    std::sort(plan.releaseNow.begin(), plan.releaseNow.end());
-    return plan;
+    if (!budget || standalone.size() <= capacity)
+        return {};
+    const auto count = (std::min)(budget, standalone.size() - capacity);
+    std::vector<std::string> keys;
+    keys.reserve(count);
+    for (const auto& key : standalone)
+    {
+        if (pinned(key))
+            continue;
+        keys.push_back(key);
+        if (keys.size() == count)
+            break;
+    }
+    return keys;
 }
 
 AssetBrowserThumbnailTextureFrameReleasePlan PlanAssetBrowserThumbnailTextureFullClear(
@@ -2515,7 +2962,6 @@ AssetBrowserThumbnailTextureFrameReleasePlan PlanAssetBrowserThumbnailTextureFul
 }
 
 std::vector<AssetBrowserItem> SelectAssetBrowserThumbnailGenerationItems(
-    const std::vector<AssetBrowserItem>& currentFolderItems,
     const std::vector<AssetBrowserItem>& visibleItems,
     const bool visibleItemsKnown)
 {
@@ -2523,25 +2969,23 @@ std::vector<AssetBrowserItem> SelectAssetBrowserThumbnailGenerationItems(
         return {};
 
     std::vector<AssetBrowserItem> items;
-    items.reserve(visibleItems.size() + currentFolderItems.size());
+    items.reserve(visibleItems.size());
     std::unordered_set<std::string> selectedKeys;
-    auto addItem = [&items, &selectedKeys](const AssetBrowserItem& item)
+    for (const auto& item : visibleItems)
     {
-        if (!CanGenerateAssetBrowserThumbnail(item))
-            return;
-        if (selectedKeys.insert(BuildAssetBrowserThumbnailItemKey(item, 0u)).second)
+        if (CanGenerateAssetBrowserThumbnail(item) && selectedKeys.insert(BuildAssetBrowserThumbnailItemKey(item, 0u)).second)
             items.push_back(item);
-    };
-
-    for (const auto& visible : visibleItems)
-        addItem(visible);
-    for (const auto& item : currentFolderItems)
-    {
-        if (item.kind == AssetBrowserItemKind::GeneratedSubAsset)
-            continue;
-        addItem(item);
     }
     return items;
+}
+
+AssetBrowserItemType AssetBrowserItemTypeForArtifact(
+    const NLS::Core::ArtifactType artifactType,
+    const std::string& sourceAssetPath)
+{
+    if (artifactType != NLS::Core::ArtifactType::Unknown)
+        return TypeFromArtifactType(artifactType);
+    return TypeFromExtension(std::filesystem::path(sourceAssetPath));
 }
 
 bool CanGenerateAssetBrowserThumbnail(const AssetBrowserItem& item)
@@ -2549,17 +2993,30 @@ bool CanGenerateAssetBrowserThumbnail(const AssetBrowserItem& item)
     if (item.kind == AssetBrowserItemKind::Folder || item.projectRelativePath.empty())
         return false;
 
+    const auto extension = Lower(std::filesystem::path(item.sourceAssetPath).extension().generic_string());
+    if (extension == ".index" || extension == ".vfx")
+        return false;
+    using NLS::Core::ArtifactType;
+    if (item.artifactType == ArtifactType::AnimationClip || item.artifactType == ArtifactType::AnimationGraph || item.artifactType == ArtifactType::Shader || item.artifactType == ArtifactType::Scene)
+        return false;
+
     switch (item.type)
     {
-    case AssetBrowserItemType::Texture:
-    case AssetBrowserItemType::Material:
-    case AssetBrowserItemType::Model:
-    case AssetBrowserItemType::Mesh:
-    case AssetBrowserItemType::Prefab:
-        return true;
-    default:
-        return false;
+        case AssetBrowserItemType::Scene:
+        case AssetBrowserItemType::Script:
+        case AssetBrowserItemType::Shader:
+            return false;
+        case AssetBrowserItemType::Texture:
+        case AssetBrowserItemType::Material:
+        case AssetBrowserItemType::Model:
+        case AssetBrowserItemType::Mesh:
+        case AssetBrowserItemType::Prefab:
+        case AssetBrowserItemType::Audio:
+            return true;
+        default:
+            break;
     }
+    return EditorScriptHost::Get().FindStaticPreviewProvider(item.sourceAssetPath, item.artifactType) != nullptr;
 }
 
 std::vector<AssetBrowserBreadcrumbSegment> BuildAssetBrowserBreadcrumb(const std::string& selectedFolder)
@@ -2647,9 +3104,9 @@ bool CanMovePhysicalProjectAssetFileIntoFolder(
     const std::filesystem::path& sourceFile,
     const std::filesystem::path& targetFolder)
 {
-    const auto normalizedAssetsRoot = NLS::Core::Assets::NormalizeAssetPath(assetsRoot);
-    const auto normalizedSource = NLS::Core::Assets::NormalizeAssetPath(sourceFile);
-    const auto normalizedTarget = NLS::Core::Assets::NormalizeAssetPath(targetFolder);
+    const auto normalizedAssetsRoot = NLS::Core::NormalizeAssetPath(assetsRoot);
+    const auto normalizedSource = NLS::Core::NormalizeAssetPath(sourceFile);
+    const auto normalizedTarget = NLS::Core::NormalizeAssetPath(targetFolder);
     return !normalizedAssetsRoot.empty() &&
         IsUsableAssetsRoot(normalizedAssetsRoot) &&
         IsPhysicalRegularFilePath(normalizedSource) &&
@@ -2663,9 +3120,9 @@ bool CanMovePhysicalProjectAssetFolderIntoFolder(
     const std::filesystem::path& sourceFolder,
     const std::filesystem::path& targetFolder)
 {
-    const auto normalizedAssetsRoot = NLS::Core::Assets::NormalizeAssetPath(assetsRoot);
-    const auto normalizedSource = NLS::Core::Assets::NormalizeAssetPath(sourceFolder);
-    const auto normalizedTarget = NLS::Core::Assets::NormalizeAssetPath(targetFolder);
+    const auto normalizedAssetsRoot = NLS::Core::NormalizeAssetPath(assetsRoot);
+    const auto normalizedSource = NLS::Core::NormalizeAssetPath(sourceFolder);
+    const auto normalizedTarget = NLS::Core::NormalizeAssetPath(targetFolder);
     if (normalizedAssetsRoot.empty() ||
         !IsUsableAssetsRoot(normalizedAssetsRoot) ||
         !IsPhysicalDirectoryPath(normalizedSource) ||
@@ -2707,7 +3164,7 @@ bool CanMoveProjectBrowserResourcePathIntoFolder(
 
 std::optional<EditorAssetDragPayload> MakeAssetBrowserItemDragPayload(
     const AssetBrowserItem& item,
-    const AssetDatabaseFacade* database)
+    const AssetDatabasePublishedState* database)
 {
     if (item.kind == AssetBrowserItemKind::Folder ||
         item.dragResourcePath.empty())
@@ -2723,14 +3180,12 @@ std::optional<EditorAssetDragPayload> MakeAssetBrowserItemDragPayload(
     // sub-asset or a resource that needs database identity.
     const bool isUiDocumentSource =
         item.kind == AssetBrowserItemKind::SourceAsset &&
-        NLS::Core::Assets::InferAssetType(item.dragResourcePath) ==
-            NLS::Core::Assets::AssetType::UIDocument;
+        NLS::Core::InferAssetType(item.dragResourcePath) ==
+            NLS::Core::AssetType::VisualTreeAsset;
     if (!item.assetId.IsValid() && !isUiDocumentSource)
         return std::nullopt;
 
-    if (database != nullptr &&
-        item.kind == AssetBrowserItemKind::GeneratedSubAsset &&
-        !database->IsArtifactManifestCurrentForAssetPath(item.dragResourcePath))
+    if (database != nullptr && item.kind == AssetBrowserItemKind::GeneratedSubAsset && !NLS::Editor::AssetDatabase::IsArtifactManifestCurrentForAssetPath(*database, item.dragResourcePath))
     {
         return std::nullopt;
     }
@@ -2740,11 +3195,11 @@ std::optional<EditorAssetDragPayload> MakeAssetBrowserItemDragPayload(
     if (item.kind == AssetBrowserItemKind::SourceAsset)
     {
         const bool isUiDocument =
-            NLS::Core::Assets::InferAssetType(item.dragResourcePath) ==
-            NLS::Core::Assets::AssetType::UIDocument;
+            NLS::Core::InferAssetType(item.dragResourcePath) ==
+            NLS::Core::AssetType::VisualTreeAsset;
         const bool isFont =
-            NLS::Core::Assets::InferAssetType(item.dragResourcePath) ==
-            NLS::Core::Assets::AssetType::Font;
+            NLS::Core::InferAssetType(item.dragResourcePath) ==
+            NLS::Core::AssetType::Font;
         if (subAssetKey.empty())
         {
             const auto stem = std::filesystem::path(item.dragResourcePath).stem().generic_string();
@@ -2755,24 +3210,24 @@ std::optional<EditorAssetDragPayload> MakeAssetBrowserItemDragPayload(
             else
                 subAssetKey = DefaultDragSubAssetKeyForSourceAsset(item.type, item.dragResourcePath);
         }
-        if (artifactType == NLS::Core::Assets::ArtifactType::Unknown)
+        if (artifactType == NLS::Core::ArtifactType::Unknown)
         {
             artifactType = isUiDocument
-                ? NLS::Core::Assets::ArtifactType::UIDocument
+                ? NLS::Core::ArtifactType::VisualTreeAsset
                 : (isFont
-                    ? NLS::Core::Assets::ArtifactType::Font
+                    ? NLS::Core::ArtifactType::Font
                     : DefaultDragArtifactTypeForSourceAssetType(item.type));
         }
     }
     const bool scriptAsset = IsScriptAssetPath(item.dragResourcePath);
-    if (subAssetKey.empty() || (!scriptAsset && artifactType == NLS::Core::Assets::ArtifactType::Unknown))
+    if (subAssetKey.empty() || (!scriptAsset && artifactType == NLS::Core::ArtifactType::Unknown))
         return std::nullopt;
     if (!CanStoreEditorAssetDragPayload(item.dragResourcePath, item.assetId, subAssetKey))
         return std::nullopt;
 
     const bool generatedModelPrefab =
         item.kind == AssetBrowserItemKind::GeneratedSubAsset &&
-        artifactType == NLS::Core::Assets::ArtifactType::Prefab;
+        artifactType == NLS::Core::ArtifactType::Prefab;
     const bool imported = item.kind == AssetBrowserItemKind::GeneratedSubAsset ||
         !item.subAssetKey.empty();
     return MakeEditorAssetDragPayload(
@@ -2805,8 +3260,8 @@ bool ShouldUseEditorAssetDragPayload(const AssetBrowserItem& item)
         return true;
     }
 
-    return NLS::Core::Assets::InferAssetType(item.dragResourcePath) ==
-        NLS::Core::Assets::AssetType::UIDocument;
+    return NLS::Core::InferAssetType(item.dragResourcePath) ==
+        NLS::Core::AssetType::VisualTreeAsset;
 }
 
 void SetObjectReferencePickerAssetRoots(std::vector<EditorAssetRoot> roots)
@@ -2823,18 +3278,26 @@ void SetObjectReferencePickerEntries(std::vector<ObjectReferencePickerEntry> ent
 {
     g_objectReferencePickerEntries = std::move(entries);
     g_objectReferencePickerEntriesDirty = false;
+    ++g_objectReferencePickerEntriesRevision;
 }
 
 void SetObjectReferencePickerEntriesProvider(ObjectReferencePickerEntriesProvider provider)
 {
     g_objectReferencePickerEntriesProvider = std::move(provider);
     g_objectReferencePickerEntriesDirty = static_cast<bool>(g_objectReferencePickerEntriesProvider);
+    ++g_objectReferencePickerEntriesRevision;
 }
 
 void MarkObjectReferencePickerEntriesDirty()
 {
     g_objectReferencePickerEntriesDirty = true;
     g_objectReferencePickerEntries.clear();
+    ++g_objectReferencePickerEntriesRevision;
+}
+
+uint64_t GetObjectReferencePickerEntriesRevision()
+{
+    return g_objectReferencePickerEntriesRevision;
 }
 
 bool ShouldDeferObjectReferencePickerEntriesRefresh()
@@ -2880,6 +3343,7 @@ void AppendObjectReferencePickerAuthoringDocuments()
 {
     g_objectReferencePickerEntries =
         AppendObjectReferencePickerEntriesFromAssetRoots(std::move(g_objectReferencePickerEntries));
+    ++g_objectReferencePickerEntriesRevision;
 }
 
 bool RefreshObjectReferencePickerEntries()
@@ -2895,31 +3359,28 @@ bool RefreshObjectReferencePickerEntries()
         auto entries = AppendObjectReferencePickerEntriesFromAssetRoots({});
         if (entries.empty())
             return false;
-        g_objectReferencePickerEntries = std::move(entries);
-        g_objectReferencePickerEntriesDirty = false;
+        SetObjectReferencePickerEntries(std::move(entries));
         return true;
     }
 
-    g_objectReferencePickerEntries =
-        AppendObjectReferencePickerEntriesFromAssetRoots(g_objectReferencePickerEntriesProvider());
-    g_objectReferencePickerEntriesDirty = false;
+    SetObjectReferencePickerEntries(AppendObjectReferencePickerEntriesFromAssetRoots(g_objectReferencePickerEntriesProvider()));
     return true;
 }
 
-std::vector<ObjectReferencePickerEntry> GetObjectReferencePickerEntries()
+const std::vector<ObjectReferencePickerEntry>& GetObjectReferencePickerEntries()
 {
     return g_objectReferencePickerEntries;
 }
 
 std::vector<AssetBrowserSubAssetEntry> BuildAssetBrowserSubAssetEntries(
-    const AssetDatabaseFacade& database,
+    const AssetDatabasePublishedState& database,
     const std::string& sourceAssetPath)
 {
     std::vector<AssetBrowserSubAssetEntry> entries;
-    if (!database.IsArtifactManifestCurrentForAssetPath(sourceAssetPath))
+    if (!NLS::Editor::AssetDatabase::IsArtifactManifestCurrentForAssetPath(database, sourceAssetPath))
         return entries;
 
-    const auto records = database.LoadAllAssetsAtPath(sourceAssetPath);
+    const auto records = NLS::Editor::AssetDatabase::LoadAllAssetsAtPath(database, sourceAssetPath);
     for (const auto& record : records)
     {
         if (!IsInspectorReferenceableSubAsset(record.artifactType) || record.subAssetKey.empty())
@@ -2959,7 +3420,8 @@ std::vector<ObjectReferencePickerEntry> BuildObjectReferencePickerEntriesFromSna
     {
         for (const auto& subAsset : snapshot.subAssets)
         {
-            if (!IsInspectorReferenceableSubAsset(subAsset.artifactType) ||
+            if ((!IsInspectorReferenceableSubAsset(subAsset.artifactType) &&
+                    !IsInspectorSceneAsset(subAsset.artifactType)) ||
                 subAsset.subAssetKey.empty())
             {
                 continue;
@@ -2998,72 +3460,28 @@ std::vector<ObjectReferencePickerEntry> BuildObjectReferencePickerEntriesFromSna
         {
             return p_left.displayName < p_right.displayName;
         });
-    entries.erase(
-        std::unique(
-            entries.begin(),
-            entries.end(),
-            [](const ObjectReferencePickerEntry& p_left, const ObjectReferencePickerEntry& p_right)
-            {
-                return p_left.displayName == p_right.displayName;
-            }),
-        entries.end());
+    std::unordered_set<std::string> identities;
+    identities.reserve(entries.size());
+    std::erase_if(entries, [&](const auto& entry)
+                  { return !identities.insert(MakeObjectReferencePickerEntryKey(entry)).second; });
     return entries;
 }
 
 std::vector<ObjectReferencePickerEntry> BuildObjectReferencePickerEntries(
-    const AssetDatabaseFacade& database)
+    const AssetDatabasePublishedState& database)
 {
-    std::vector<ObjectReferencePickerEntry> entries;
-    database.ForEachFreshObjectReferencePickerAssetSnapshot(
-        [&entries](const ObjectReferencePickerAssetSnapshot& snapshot)
-        {
-            for (const auto& subAsset : snapshot.subAssets)
-            {
-                if (!IsInspectorReferenceableSubAsset(subAsset.artifactType) ||
-                    subAsset.subAssetKey.empty())
-                {
-                    continue;
-                }
+    if (!database.snapshotIndex)
+        return {};
 
-                if (!CanStoreEditorAssetDragPayload(
-                        snapshot.sourceAssetPath,
-                        snapshot.assetId,
-                        subAsset.subAssetKey))
-                {
-                    continue;
-                }
-
-                entries.push_back({
-                    snapshot.sourceAssetPath + " / " +
-                    (!subAsset.displayName.empty() ? subAsset.displayName : subAsset.subAssetKey),
-                    MakeEditorAssetDragPayload(
-                        snapshot.sourceAssetPath,
-                        snapshot.assetId,
-                        subAsset.subAssetKey,
-                        subAsset.artifactType,
-                        false,
-                        true,
-                        true)
-                });
-            }
-        });
-
-    std::stable_sort(
-        entries.begin(),
-        entries.end(),
-        [](const ObjectReferencePickerEntry& p_left, const ObjectReferencePickerEntry& p_right)
-        {
-            return p_left.displayName < p_right.displayName;
-        });
-    entries.erase(
-        std::unique(
-            entries.begin(),
-            entries.end(),
-            [](const ObjectReferencePickerEntry& p_left, const ObjectReferencePickerEntry& p_right)
-            {
-                return p_left.displayName == p_right.displayName;
-            }),
-        entries.end());
+    auto entries = BuildObjectReferencePickerEntriesFromSnapshots(database.snapshotIndex->assets);
+    std::unordered_set<std::string> stale;
+    for (const auto& snapshot : database.snapshotIndex->assets)
+    {
+        if (!AssetDatabase::IsArtifactManifestCurrentForAssetPath(database, snapshot.sourceAssetPath))
+            stale.insert(snapshot.sourceAssetPath);
+    }
+    std::erase_if(entries, [&](const auto& entry)
+                  { return stale.contains(entry.payload.assetPath); });
     return entries;
 }
 
@@ -3077,7 +3495,7 @@ std::vector<ObjectReferencePickerEntry> BuildObjectReferencePickerEntriesFromAss
             continue;
 
         std::error_code rootError;
-        if (!std::filesystem::is_directory(root.path, rootError) || rootError)
+        if (!NLS::Core::FilesystemQuery::IsDirectory(root.path).value)
             continue;
 
         std::error_code iterationError;
@@ -3102,7 +3520,7 @@ std::vector<ObjectReferencePickerEntry> BuildObjectReferencePickerEntriesFromAss
             }
             if (entryError)
                 continue;
-            if (NLS::Core::Assets::InferAssetType(path) != NLS::Core::Assets::AssetType::UIDocument)
+            if (NLS::Core::InferAssetType(path) != NLS::Core::AssetType::VisualTreeAsset)
                 continue;
 
             std::error_code relativeError;
@@ -3119,7 +3537,7 @@ std::vector<ObjectReferencePickerEntry> BuildObjectReferencePickerEntriesFromAss
             const auto subAssetKey = "ui-document:" + stem;
             if (!CanStoreEditorAssetDragPayload(
                     mountedPath,
-                    NLS::Core::Assets::AssetId {},
+                    NLS::Core::AssetId {},
                     subAssetKey))
             {
                 continue;
@@ -3128,9 +3546,9 @@ std::vector<ObjectReferencePickerEntry> BuildObjectReferencePickerEntriesFromAss
             // The .meta identity is optional: a document that has never been
             // imported still assigns by resource path, and the reference
             // upgrades to the stable AssetId as soon as import publishes one.
-            NLS::Core::Assets::AssetId assetId {};
-            if (const auto meta = NLS::Core::Assets::AssetMeta::Load(
-                    NLS::Core::Assets::GetAssetMetaPath(path)))
+            NLS::Core::AssetId assetId {};
+            if (const auto meta = NLS::Core::AssetMeta::Load(
+                    NLS::Core::GetAssetMetaPath(path)))
             {
                 assetId = meta->id;
             }
@@ -3141,7 +3559,7 @@ std::vector<ObjectReferencePickerEntry> BuildObjectReferencePickerEntriesFromAss
                     mountedPath,
                     assetId,
                     subAssetKey,
-                    NLS::Core::Assets::ArtifactType::UIDocument,
+                    NLS::Core::ArtifactType::VisualTreeAsset,
                     false,
                     false,
                     false)
@@ -3178,7 +3596,7 @@ AssetWatcherStartupReport BuildAssetWatcherStartupReport(
     if (!engineWatcherStarted)
     {
         report.diagnostics.push_back({
-            NLS::Core::Assets::AssetDiagnosticSeverity::Error,
+            NLS::Core::AssetDiagnosticSeverity::Error,
             "asset-watcher-start-failed",
             {},
             engineAssetsPath,
@@ -3188,7 +3606,7 @@ AssetWatcherStartupReport BuildAssetWatcherStartupReport(
     if (!projectWatcherStarted)
     {
         report.diagnostics.push_back({
-            NLS::Core::Assets::AssetDiagnosticSeverity::Error,
+            NLS::Core::AssetDiagnosticSeverity::Error,
             "asset-watcher-start-failed",
             {},
             projectAssetsPath,
@@ -3198,4 +3616,336 @@ AssetWatcherStartupReport BuildAssetWatcherStartupReport(
     report.succeeded = report.diagnostics.empty();
     return report;
 }
+std::vector<std::string> ParseAssetBrowserLabels(std::string_view joined)
+{
+    std::vector<std::string> labels;
+    const auto addToken = [&labels](std::string_view token) {
+        const auto first = token.find_first_not_of(" \t\r\n");
+        if (first == std::string_view::npos)
+            return;
+        const auto last = token.find_last_not_of(" \t\r\n");
+        const std::string label(token.substr(first, last - first + 1));
+        for (const auto& existing : labels)
+        {
+            if (existing.size() != label.size())
+                continue;
+            bool equal = true;
+            for (size_t i = 0; i < label.size(); ++i)
+            {
+                if (std::tolower(static_cast<unsigned char>(existing[i])) !=
+                    std::tolower(static_cast<unsigned char>(label[i])))
+                {
+                    equal = false;
+                    break;
+                }
+            }
+            if (equal)
+                return;
+        }
+        labels.push_back(label);
+    };
+
+    size_t begin = 0;
+    while (begin <= joined.size())
+    {
+        const auto separator = joined.find(';', begin);
+        addToken(joined.substr(begin, separator == std::string_view::npos
+            ? std::string_view::npos
+            : separator - begin));
+        if (separator == std::string_view::npos)
+            break;
+        begin = separator + 1;
+    }
+    return labels;
+}
+
+std::string JoinAssetBrowserLabels(const std::vector<std::string>& labels)
+{
+    std::string joined;
+    for (const auto& label : labels)
+    {
+        if (!joined.empty())
+            joined += ';';
+        joined += label;
+    }
+    return joined;
+}
+
+std::vector<std::string> ReadAssetBrowserLabels(
+    const std::map<std::string, std::string>& settings)
+{
+    std::vector<std::string> labels;
+    const auto appendFrom = [&labels](const std::map<std::string, std::string>& source, std::string_view key) {
+        const auto found = source.find(std::string(key));
+        if (found == source.end())
+            return;
+        for (const auto& label : ParseAssetBrowserLabels(found->second))
+        {
+            bool duplicate = false;
+            for (const auto& existing : labels)
+            {
+                if (existing.size() != label.size())
+                    continue;
+                bool equal = true;
+                for (size_t i = 0; i < label.size(); ++i)
+                {
+                    if (std::tolower(static_cast<unsigned char>(existing[i])) !=
+                        std::tolower(static_cast<unsigned char>(label[i])))
+                    {
+                        equal = false;
+                        break;
+                    }
+                }
+                if (equal)
+                {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate)
+                labels.push_back(label);
+        }
+    };
+    appendFrom(settings, kAssetBrowserLabelsKey);
+    appendFrom(settings, kAssetBrowserLegacyLabelsKey);
+    return labels;
+}
+
+bool AssetBrowserItemMatchesImportLogFilter(const AssetBrowserItem& item, int importLogFilter)
+{
+    if (importLogFilter == 0)
+        return true;
+    bool hasWarning = item.importHasWarning;
+    bool hasError = item.importHasError;
+    if (!hasWarning && !hasError)
+    {
+        hasWarning = item.importSeverity == 1;
+        hasError = item.importSeverity >= 2;
+    }
+    switch (importLogFilter)
+    {
+    case 1:
+        return hasWarning;
+    case 2:
+        return hasError;
+    case 3:
+        return hasWarning || hasError;
+    default:
+        return true;
+    }
+}
+
+bool AssetBrowserPathMatchesGlob(std::string_view path, std::string_view pattern)
+{
+    const auto lowerChar = [](char c) {
+        return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    };
+    const auto splitSegments = [](std::string_view text) {
+        std::vector<std::string_view> segments;
+        size_t begin = 0;
+        while (begin <= text.size())
+        {
+            const auto separator = text.find('/', begin);
+            segments.push_back(text.substr(begin, separator == std::string_view::npos
+                ? std::string_view::npos
+                : separator - begin));
+            if (separator == std::string_view::npos)
+                break;
+            begin = separator + 1;
+        }
+        return segments;
+    };
+    const auto segmentMatches = [&lowerChar](std::string_view value, std::string_view patternPart) {
+        size_t vi = 0;
+        size_t pi = 0;
+        size_t star = std::string_view::npos;
+        size_t starValue = 0;
+        while (vi < value.size())
+        {
+            if (pi < patternPart.size() &&
+                (patternPart[pi] == '?' || lowerChar(patternPart[pi]) == lowerChar(value[vi])))
+            {
+                ++vi;
+                ++pi;
+            }
+            else if (pi < patternPart.size() && patternPart[pi] == '*')
+            {
+                star = pi++;
+                starValue = vi;
+            }
+            else if (star != std::string_view::npos)
+            {
+                pi = star + 1;
+                vi = ++starValue;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        while (pi < patternPart.size() && patternPart[pi] == '*')
+            ++pi;
+        return pi == patternPart.size();
+    };
+
+    const auto pathSegments = splitSegments(path);
+    const auto patternSegments = splitSegments(pattern);
+    const std::function<bool(size_t, size_t)> matchesFrom =
+        [&](size_t pathIndex, size_t patternIndex) -> bool {
+        while (patternIndex < patternSegments.size())
+        {
+            const auto part = patternSegments[patternIndex];
+            if (part == "**")
+            {
+                for (size_t skip = pathIndex; skip <= pathSegments.size(); ++skip)
+                    if (matchesFrom(skip, patternIndex + 1))
+                        return true;
+                return false;
+            }
+            if (pathIndex >= pathSegments.size() ||
+                !segmentMatches(pathSegments[pathIndex], part))
+                return false;
+            ++pathIndex;
+            ++patternIndex;
+        }
+        return pathIndex == pathSegments.size();
+    };
+    return matchesFrom(0, 0);
+}
+
+std::unordered_set<std::string> BuildAssetBrowserReferencingSources(
+    const AssetDatabasePublishedState& database,
+    const std::string& target)
+{
+    std::unordered_set<std::string> referencing;
+    if (!database.importedAssets)
+        return referencing;
+
+    const auto normalizeSource = [](const std::string& path) {
+        return NormalizeEditorProjectAssetPath(
+            NormalizeAssetBrowserProjectRelativePath(path));
+    };
+
+    std::string targetPath = target.substr(0, target.find('#'));
+    NLS::Core::AssetId targetId;
+    if (const auto parsedTarget = NLS::Guid::TryParse(targetPath))
+        targetId = NLS::Core::AssetId(*parsedTarget);
+    if (!targetId.IsValid())
+    {
+        const auto normalizedTarget = normalizeSource(targetPath);
+        for (const auto& [assetId, published] : *database.importedAssets)
+        {
+            if (normalizeSource(published.manifest.sourcePath) == normalizedTarget)
+            {
+                targetId = assetId;
+                break;
+            }
+        }
+    }
+    if (!targetId.IsValid())
+        return referencing;
+
+    const auto recordsReferenceTarget =
+        [&targetId](const std::vector<NLS::Core::AssetDependencyRecord>& records) {
+            for (const auto& record : records)
+            {
+                if (!NLS::Core::IsAssetDependencyReferenceKind(record.kind))
+                    continue;
+                const auto parsedDependency = NLS::Guid::TryParse(record.value);
+                if (parsedDependency.has_value() &&
+                    NLS::Core::AssetId(*parsedDependency) == targetId)
+                    return true;
+            }
+            return false;
+        };
+
+    for (const auto& [sourceId, published] : *database.importedAssets)
+    {
+        if (sourceId == targetId)
+            continue;
+        bool references = recordsReferenceTarget(published.manifest.dependencies);
+        for (const auto& subAsset : published.manifest.subAssets)
+        {
+            if (references)
+                break;
+            if (subAsset.dependencies.has_value())
+                references = recordsReferenceTarget(*subAsset.dependencies);
+        }
+        if (references)
+        {
+            const auto normalized = normalizeSource(published.manifest.sourcePath);
+            if (!normalized.empty())
+                referencing.insert(normalized);
+        }
+    }
+    return referencing;
+}
+
+std::map<std::string, std::string> ParseAssetBrowserGitStatus(std::string_view porcelain)
+{
+    std::map<std::string, std::string> statusByPath;
+    const auto unquotePath = [](std::string_view raw) {
+        std::string path(raw);
+        if (path.size() >= 2u && path.front() == '"' && path.back() == '"')
+        {
+            std::string unquoted;
+            for (size_t i = 1; i + 1u < path.size(); ++i)
+            {
+                if (path[i] == '\\' && i + 2u < path.size())
+                {
+                    unquoted += path[i + 1u];
+                    ++i;
+                    continue;
+                }
+                unquoted += path[i];
+            }
+            path = std::move(unquoted);
+        }
+        std::replace(path.begin(), path.end(), '\\', '/');
+        if (path.starts_with("./"))
+            path.erase(0, 2u);
+        return path;
+    };
+
+    size_t begin = 0;
+    while (begin < porcelain.size())
+    {
+        const auto lineEnd = porcelain.find('\n', begin);
+        const auto line = porcelain.substr(
+            begin,
+            lineEnd == std::string_view::npos ? std::string_view::npos : lineEnd - begin);
+        begin = lineEnd == std::string_view::npos ? porcelain.size() : lineEnd + 1u;
+        if (line.size() < 4u || line[2] != ' ')
+            continue;
+        const std::string xy(line.substr(0, 2));
+        std::string_view pathText = line.substr(3);
+        // Rename/copy entries report "orig -> new"; the new path is current.
+        const auto arrow = pathText.find(" -> ");
+        if (arrow != std::string_view::npos)
+            pathText = pathText.substr(arrow + 4u);
+        auto path = unquotePath(pathText);
+        if (!path.empty())
+            statusByPath[std::move(path)] = xy;
+    }
+    return statusByPath;
+}
+
+std::string AssetBrowserVcsBadge(const std::string_view xy)
+{
+    const auto has = [&xy](char code) { return xy.find(code) != std::string_view::npos; };
+    if (has('?'))
+        return "?";
+    if (has('U') || has('!'))
+        return "!";
+    if (has('D'))
+        return "D";
+    if (has('R'))
+        return "R";
+    if (has('A'))
+        return "A";
+    if (has('M'))
+        return "M";
+    return {};
+}
+
 }

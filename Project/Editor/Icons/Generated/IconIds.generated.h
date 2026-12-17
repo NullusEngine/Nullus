@@ -3,7 +3,7 @@
 
 #include "Icons/EditorIconCatalog.h"
 
-namespace NLS::Editor::Icons::EditorIcons
+namespace NLS::Editor
 {
     inline constexpr IconId AssetFolder { "editor.icon.asset.folder" };
     inline constexpr IconId AssetTexture { "editor.icon.asset.texture" };
@@ -26,6 +26,15 @@ namespace NLS::Editor::Icons::EditorIcons
     inline constexpr IconId AssetVfxEmitter { "editor.icon.asset.vfx-emitter" };
     inline constexpr IconId AssetShaderGraph { "editor.icon.asset.shader-graph" };
     inline constexpr IconId AssetShaderFunction { "editor.icon.asset.shader-function" };
+    inline constexpr IconId AssetAnimationClip { "editor.icon.asset.animation-clip" };
+    inline constexpr IconId AssetAnimationGraph { "editor.icon.asset.animation-graph" };
+    inline constexpr IconId AssetBlendSpace { "editor.icon.asset.blend-space" };
+    inline constexpr IconId AssetBoneMask { "editor.icon.asset.bone-mask" };
+    inline constexpr IconId AssetInputActions { "editor.icon.asset.input-actions" };
+    inline constexpr IconId AssetInputProfile { "editor.icon.asset.input-profile" };
+    inline constexpr IconId AssetPhysicsMaterial { "editor.icon.asset.physics-material" };
+    inline constexpr IconId AssetCollisionMesh { "editor.icon.asset.collision-mesh" };
+    inline constexpr IconId AssetPhysicsShape { "editor.icon.asset.physics-shape" };
     inline constexpr IconId ToolPlay { "editor.icon.tool.play" };
     inline constexpr IconId ToolPause { "editor.icon.tool.pause" };
     inline constexpr IconId ToolStop { "editor.icon.tool.stop" };
@@ -36,6 +45,13 @@ namespace NLS::Editor::Icons::EditorIcons
     inline constexpr IconId SceneLightDirectional { "editor.icon.scene.light.directional" };
     inline constexpr IconId SceneLightAmbientBox { "editor.icon.scene.light.ambient.box" };
     inline constexpr IconId SceneLightAmbientSphere { "editor.icon.scene.light.ambient.sphere" };
+    inline constexpr IconId ToolbarView { "editor.icon.toolbar.view" };
+    inline constexpr IconId ToolbarTransform { "editor.icon.toolbar.transform" };
+    inline constexpr IconId CursorFpsView { "editor.icon.cursor.fps-view" };
+    inline constexpr IconId CursorOrbitView { "editor.icon.cursor.orbit-view" };
+    inline constexpr IconId CursorPanView { "editor.icon.cursor.pan-view" };
+    inline constexpr IconId CursorSlideArrow { "editor.icon.cursor.slide-arrow" };
+    inline constexpr IconId CursorZoom { "editor.icon.cursor.zoom" };
     inline constexpr IconId ToolbarMove { "editor.icon.toolbar.move" };
     inline constexpr IconId ToolbarRotate { "editor.icon.toolbar.rotate" };
     inline constexpr IconId ToolbarScale { "editor.icon.toolbar.scale" };
@@ -49,6 +65,8 @@ namespace NLS::Editor::Icons::EditorIcons
     inline constexpr IconId GlyphClose { "editor.icon.glyph.close" };
     inline constexpr IconId GlyphSearch { "editor.icon.glyph.search" };
     inline constexpr IconId GlyphMore { "editor.icon.glyph.more" };
+    inline constexpr IconId GlyphPlus { "editor.icon.glyph.plus" };
+    inline constexpr IconId GlyphBookmark { "editor.icon.glyph.bookmark" };
     inline constexpr IconId GeneratedMissing { "editor.icon.generated.missing" };
     inline constexpr IconId ToolbarGrid { "editor.icon.toolbar.grid" };
     inline constexpr IconId ToolbarSnap { "editor.icon.toolbar.snap" };
@@ -59,8 +77,30 @@ namespace NLS::Editor::Icons::EditorIcons
     inline constexpr IconId ToolbarEffects { "editor.icon.toolbar.effects" };
     inline constexpr IconId ToolbarVisibility { "editor.icon.toolbar.visibility" };
     inline constexpr IconId ToolbarVisibilityOff { "editor.icon.toolbar.visibility.off" };
+    inline constexpr IconId ToolbarPicking { "editor.icon.toolbar.picking" };
+    inline constexpr IconId ToolbarPickingOff { "editor.icon.toolbar.picking.off" };
     inline constexpr IconId ToolbarCamera { "editor.icon.toolbar.camera" };
     inline constexpr IconId ToolbarGizmos { "editor.icon.toolbar.gizmos" };
     inline constexpr IconId ToolbarBuffer { "editor.icon.toolbar.buffer" };
     inline constexpr IconId ToolbarOverdraw { "editor.icon.toolbar.overdraw" };
+    inline constexpr IconId ToolbarLighting { "editor.icon.toolbar.lighting" };
+    inline constexpr IconId ToolbarAudio { "editor.icon.toolbar.audio" };
+    inline constexpr IconId Toolbar2dOn { "editor.icon.toolbar.2d.on" };
+    inline constexpr IconId ToolbarEffectsOn { "editor.icon.toolbar.effects.on" };
+    inline constexpr IconId ToolbarLightingOn { "editor.icon.toolbar.lighting.on" };
+    inline constexpr IconId ToolbarAudioOn { "editor.icon.toolbar.audio.on" };
+    inline constexpr IconId ToolbarOrthographic { "editor.icon.toolbar.orthographic" };
+    inline constexpr IconId ToolbarRgb { "editor.icon.toolbar.rgb" };
+    inline constexpr IconId ToolbarAlpha { "editor.icon.toolbar.alpha" };
+    inline constexpr IconId InspectorLock { "editor.icon.inspector.lock" };
+    inline constexpr IconId InspectorUnlock { "editor.icon.inspector.unlock" };
+    inline constexpr IconId InspectorTag { "editor.icon.inspector.tag" };
+    inline constexpr IconId InspectorLayer { "editor.icon.inspector.layer" };
+    inline constexpr IconId InspectorConstrainScale { "editor.icon.inspector.constrain-scale" };
+    inline constexpr IconId GlyphFilterType { "editor.icon.glyph.filter-type" };
+    inline constexpr IconId GlyphFilterLabel { "editor.icon.glyph.filter-label" };
+    inline constexpr IconId AssetFolderFavorite { "editor.icon.asset.folder-favorite" };
+    inline constexpr IconId AssetFolderEmpty { "editor.icon.asset.folder-empty" };
+    inline constexpr IconId GlyphFoldoutCollapsed { "editor.icon.glyph.foldout-collapsed" };
+    inline constexpr IconId GlyphFoldoutExpanded { "editor.icon.glyph.foldout-expanded" };
 }

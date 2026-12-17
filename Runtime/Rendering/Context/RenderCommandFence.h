@@ -7,7 +7,7 @@
 #include "RenderDef.h"
 #include "Rendering/Context/RenderCommandPipe.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     /**
      * Fence over the render command pipe.
@@ -39,6 +39,8 @@ namespace NLS::Render::Context
         [[nodiscard]] bool IsFenced() const;
         [[nodiscard]] bool Succeeded() const;
         [[nodiscard]] std::string GetDiagnostic() const;
+        void NotifyOnRenderCompletion(std::function<void()> notifier) const
+        { m_marker.NotifyOnCompletion(std::move(notifier)); }
 
         [[nodiscard]] bool IsValid() const noexcept { return m_marker.IsValid(); }
 

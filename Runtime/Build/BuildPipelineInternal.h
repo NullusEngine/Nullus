@@ -8,8 +8,6 @@
 
 namespace NLS::Build
 {
-namespace Detail
-{
 // The editor's build-profile panel consumes the host detection through the
 // NLS_Build shared library, so these three helpers cross the module boundary.
 NLS_BUILD_API PlatformFamily DetectHostPlatform();
@@ -25,6 +23,4 @@ std::string SetIniValue(std::string iniText, const std::string& key, const std::
 // Deterministic listings: relative path, size, and last-write time.
 std::string HashDirectoryListing(const std::filesystem::path& root, bool recursive,
     std::string_view excludedRelativePath = {});
-std::string ReadTextFileOrEmpty(const std::filesystem::path& path);
-} // namespace Detail
 } // namespace NLS::Build

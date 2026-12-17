@@ -13,6 +13,7 @@
   "ParseJobs": @NLS_META_PARSER_JOBS@,
   "UseCache": @NLS_META_CACHE_ENABLED@,
   "CacheDirectory": @NLS_META_CACHE_DIRECTORY@,
+  "RuntimeCatalog": @NLS_META_RUNTIME_CATALOG@,
   "VisibilityDefines": [@NLS_META_VISIBILITY_DEFINES_JSON@],
   "TotalParseJobs": @NLS_META_PARSER_TOTAL_JOBS@,
   "Headers": [@NLS_META_HEADERS_JSON@],

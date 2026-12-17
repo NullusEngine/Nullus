@@ -6,7 +6,7 @@
 #include "Rendering/Entities/Light.h"
 #include "Rendering/Settings/ELightType.h"
 
-namespace NLS::Render::Debug
+namespace NLS::Render
 {
 namespace
 {
@@ -212,7 +212,7 @@ bool SubmitFrustum(
 
 bool SubmitLightVolume(
     DebugDrawService& service,
-    const Entities::Light& light,
+    const Light& light,
     const DebugDrawSubmitOptions& options)
 {
     auto lightOptions = options;
@@ -223,19 +223,19 @@ bool SubmitLightVolume(
 
     switch (light.type)
     {
-    case Settings::ELightType::POINT:
+    case ELightType::POINT:
         return SubmitSphere(service, position, rotation, light.GetSafeRange(), lightOptions);
 
-    case Settings::ELightType::DIRECTIONAL:
+    case ELightType::DIRECTIONAL:
         return service.SubmitLine(position, position + light.transform->GetWorldForward() * kDirectionalLightHelperLength, lightOptions);
 
-    case Settings::ELightType::SPOT:
+    case ELightType::SPOT:
         return SubmitCone(service, position, rotation, light.GetSafeRange(), light.GetSafeRange(), lightOptions);
 
-    case Settings::ELightType::AMBIENT_BOX:
+    case ELightType::AMBIENT_BOX:
         return SubmitBox(service, position, rotation, light.size, lightOptions);
 
-    case Settings::ELightType::AMBIENT_SPHERE:
+    case ELightType::AMBIENT_SPHERE:
         return SubmitSphere(service, position, rotation, light.GetSafeRange(), lightOptions);
     }
 

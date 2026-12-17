@@ -6,9 +6,8 @@
 
 #include <spirv_msl.hpp>
 
-#include <GLFW/glfw3.h>
-#define GLFW_EXPOSE_NATIVE_COCOA
-#include <GLFW/glfw3native.h>
+// No windowing-library header here: macOS creates its window through the engine's Cocoa backend,
+// which hands back an NSView. The fallback that used to bridge a library window to an NSWindow is gone.
 
 #include <array>
 #include <atomic>
@@ -27,6 +26,8 @@
 #include <vector>
 
 #include "Debug/Logger.h"
+#include "Profiling/Profiler.h"
+#include "Rendering/Context/FrameDebugCapture.h"
 #include "Rendering/Context/RhiCommandListExecutor.h"
 #include "Rendering/RHI/BindingPointMap.h"
 #include "Rendering/RHI/Core/RHIBinding.h"
@@ -1942,12 +1943,16 @@ namespace NLS::Render::Backend
                     m_commandBuffer.label = [NSString stringWithUTF8String:m_debugName.c_str()];
                 m_recording = true;
                 m_closed = false;
+                NLS::Render::FrameDebugCaptureStore::Instance().BeginFrameCapture((__bridge void*)m_commandBuffer);
             }
 
             void End() override
             {
                 if (!m_recording)
                     return;
+                while (!m_gpuProfileScopeStack.empty())
+                    EndGpuProfileScope();
+                NLS::Render::FrameDebugCaptureStore::Instance().EndFrameCapture((__bridge void*)m_commandBuffer);
                 EndActiveEncoders();
                 m_recording = false;
                 m_closed = m_commandBuffer != nil;
@@ -1955,6 +1960,9 @@ namespace NLS::Render::Backend
 
             void Reset() override
             {
+                NLS::Render::FrameDebugCaptureStore::Instance().DiscardCapture((__bridge void*)m_commandBuffer);
+                while (!m_gpuProfileScopeStack.empty())
+                    EndGpuProfileScope();
                 EndActiveEncoders();
                 [m_commandBuffer release];
                 m_commandBuffer = nil;
@@ -1980,6 +1988,26 @@ namespace NLS::Render::Backend
                 return { kMetalBackendType, (__bridge void*)m_commandBuffer };
             }
 
+            void BeginGpuProfileScope(std::string_view name, std::string_view sourceFunction) override
+            {
+                auto event = NLS::Base::Profiler::BeginGpuScope(
+                    (__bridge void*)m_commandBuffer,
+                    (__bridge void*)m_queue,
+                    name,
+                    sourceFunction);
+                if (event.active)
+                    m_gpuProfileScopeStack.push_back(std::move(event));
+            }
+
+            void EndGpuProfileScope() override
+            {
+                if (m_gpuProfileScopeStack.empty())
+                    return;
+                auto event = std::move(m_gpuProfileScopeStack.back());
+                m_gpuProfileScopeStack.pop_back();
+                NLS::Base::Profiler::EndGpuScope(event);
+            }
+
             void BeginRenderPass(const NLS::Render::RHI::RHIRenderPassDesc& desc) override
             {
                 if (!m_recording || m_commandBuffer == nil)
@@ -1995,6 +2023,24 @@ namespace NLS::Render::Backend
 
                 MTLRenderPassDescriptor* renderPass = [MTLRenderPassDescriptor renderPassDescriptor];
                 m_activeRenderPassDebugName = desc.debugName;
+                if (NLS::Render::FrameDebugCaptureStore::Instance().IsCapturing())
+                {
+                    NLS::Render::FrameDebugEvent passEvent;
+                    passEvent.type = NLS::Render::FrameDebugEventType::BeginRenderPass;
+                    passEvent.name = desc.debugName;
+                    if (!desc.colorAttachments.empty() && desc.colorAttachments[0].view != nullptr)
+                    {
+                        passEvent.renderTargetView = desc.colorAttachments[0].view;
+                        passEvent.renderTarget = desc.colorAttachments[0].view->GetTexture();
+                        if (passEvent.renderTarget != nullptr)
+                        {
+                            passEvent.renderTargetName = passEvent.renderTarget->GetDesc().debugName;
+                            passEvent.renderTargetWidth = passEvent.renderTarget->GetDesc().extent.width;
+                            passEvent.renderTargetHeight = passEvent.renderTarget->GetDesc().extent.height;
+                        }
+                    }
+                    NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(passEvent));
+                }
                 m_activeRenderPassDepthFormat = MTLPixelFormatInvalid;
                 const size_t colorAttachmentCount = desc.colorAttachments.size();
                 for (size_t index = 0u; index < colorAttachmentCount; ++index)
@@ -2109,6 +2155,12 @@ namespace NLS::Render::Backend
 
             void EndRenderPass() override
             {
+                {
+                    NLS::Render::FrameDebugEvent passEvent;
+                    passEvent.type = NLS::Render::FrameDebugEventType::EndRenderPass;
+                    passEvent.name = m_activeRenderPassDebugName;
+                    NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(passEvent));
+                }
                 EndRenderEncoder();
             }
 
@@ -2116,6 +2168,13 @@ namespace NLS::Render::Backend
             {
                 if (m_renderEncoder == nil)
                     return;
+                {
+                    NLS::Render::FrameDebugEvent viewportEvent;
+                    viewportEvent.type = NLS::Render::FrameDebugEventType::SetViewport;
+                    viewportEvent.countA = static_cast<uint32_t>(viewport.width);
+                    viewportEvent.countB = static_cast<uint32_t>(viewport.height);
+                    NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(viewportEvent));
+                }
                 [m_renderEncoder setViewport:MTLViewport {
                     viewport.x,
                     viewport.y,
@@ -2130,6 +2189,13 @@ namespace NLS::Render::Backend
             {
                 if (m_renderEncoder == nil || rect.x < 0 || rect.y < 0)
                     return;
+                {
+                    NLS::Render::FrameDebugEvent scissorEvent;
+                    scissorEvent.type = NLS::Render::FrameDebugEventType::SetScissor;
+                    scissorEvent.countA = rect.width;
+                    scissorEvent.countB = rect.height;
+                    NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(scissorEvent));
+                }
                 [m_renderEncoder setScissorRect:MTLScissorRect {
                     static_cast<NSUInteger>(rect.x),
                     static_cast<NSUInteger>(rect.y),
@@ -2487,6 +2553,16 @@ namespace NLS::Render::Backend
             {
                 if (!CanDraw())
                     return;
+                {
+                    NLS::Render::FrameDebugEvent drawEvent;
+                    drawEvent.type = NLS::Render::FrameDebugEventType::Draw;
+                    drawEvent.pipelineName = m_currentGraphicsPipeline->GetDesc().debugName;
+                    drawEvent.countA = vertexCount;
+                    drawEvent.countB = instanceCount;
+                    drawEvent.countC = firstVertex;
+                    drawEvent.countD = static_cast<int32_t>(firstInstance);
+                    NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(drawEvent));
+                }
                 [m_renderEncoder drawPrimitives:ToMetalPrimitiveType(m_currentGraphicsPipeline->GetDesc().primitiveTopology)
                                      vertexStart:firstVertex
                                      vertexCount:vertexCount
@@ -2503,6 +2579,16 @@ namespace NLS::Render::Backend
             {
                 if (!CanDraw() || m_indexBuffer == nil)
                     return;
+                {
+                    NLS::Render::FrameDebugEvent drawEvent;
+                    drawEvent.type = NLS::Render::FrameDebugEventType::DrawIndexed;
+                    drawEvent.pipelineName = m_currentGraphicsPipeline->GetDesc().debugName;
+                    drawEvent.countA = indexCount;
+                    drawEvent.countB = instanceCount;
+                    drawEvent.countC = firstIndex;
+                    drawEvent.countD = vertexOffset;
+                    NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(drawEvent));
+                }
                 const NSUInteger indexSize = m_indexType == NLS::Render::RHI::IndexType::UInt16 ? 2u : 4u;
                 [m_renderEncoder drawIndexedPrimitives:ToMetalPrimitiveType(m_currentGraphicsPipeline->GetDesc().primitiveTopology)
                                          indexCount:indexCount
@@ -2560,6 +2646,15 @@ namespace NLS::Render::Backend
                     m_currentComputePipeline->GetPipelineState() == nil)
                     return;
 
+                {
+                    NLS::Render::FrameDebugEvent dispatchEvent;
+                    dispatchEvent.type = NLS::Render::FrameDebugEventType::Dispatch;
+                    dispatchEvent.pipelineName = m_currentComputePipeline->GetDesc().debugName;
+                    dispatchEvent.countA = groupCountX;
+                    dispatchEvent.countB = groupCountY;
+                    dispatchEvent.countC = groupCountZ;
+                    NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(dispatchEvent));
+                }
                 const MTLSize threadgroups = MTLSizeMake(groupCountX, groupCountY, groupCountZ);
                 [m_computeEncoder dispatchThreadgroups:threadgroups
                                   threadsPerThreadgroup:m_currentComputePipeline->GetThreadgroupSize()];
@@ -2574,6 +2669,13 @@ namespace NLS::Render::Backend
                 const auto buffer = std::dynamic_pointer_cast<MetalBuffer>(arguments);
                 if (!m_recording || !CanDraw() || !buffer || buffer->GetBuffer() == nil)
                     return {RHICommandRecordingStatusCode::InvalidArgument,"Metal indirect draw requires an active graphics pass and Metal arguments"};
+                {
+                    NLS::Render::FrameDebugEvent indirectEvent;
+                    indirectEvent.type = NLS::Render::FrameDebugEventType::DrawIndirect;
+                    indirectEvent.countA = static_cast<uint32_t>(offset);
+                    indirectEvent.resourceName = arguments->GetDesc().debugName;
+                    NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(indirectEvent));
+                }
                 [m_renderEncoder drawPrimitives:ToMetalPrimitiveType(m_currentGraphicsPipeline->GetDesc().primitiveTopology)
                                 indirectBuffer:buffer->GetBuffer() indirectBufferOffset:offset];
                 return {};
@@ -2588,6 +2690,13 @@ namespace NLS::Render::Backend
                 const auto buffer = std::dynamic_pointer_cast<MetalBuffer>(arguments);
                 if (!m_recording || !CanDraw() || m_indexBuffer == nil || !buffer || buffer->GetBuffer() == nil)
                     return {RHICommandRecordingStatusCode::InvalidArgument,"Metal indexed indirect draw requires graphics, index and argument buffers"};
+                {
+                    NLS::Render::FrameDebugEvent indirectEvent;
+                    indirectEvent.type = NLS::Render::FrameDebugEventType::DrawIndexedIndirect;
+                    indirectEvent.countA = static_cast<uint32_t>(offset);
+                    indirectEvent.resourceName = arguments->GetDesc().debugName;
+                    NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(indirectEvent));
+                }
                 [m_renderEncoder drawIndexedPrimitives:ToMetalPrimitiveType(m_currentGraphicsPipeline->GetDesc().primitiveTopology)
                         indexType:m_indexType == IndexType::UInt16 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32
                         indexBuffer:m_indexBuffer indexBufferOffset:m_indexBufferOffset
@@ -2605,6 +2714,13 @@ namespace NLS::Render::Backend
                 if (!m_recording || m_computeEncoder == nil || !m_currentComputePipeline ||
                     m_currentComputePipeline->GetPipelineState() == nil || !buffer || buffer->GetBuffer() == nil)
                     return {RHICommandRecordingStatusCode::InvalidArgument,"Metal indirect dispatch requires a compute encoder and Metal arguments"};
+                {
+                    NLS::Render::FrameDebugEvent indirectEvent;
+                    indirectEvent.type = NLS::Render::FrameDebugEventType::DispatchIndirect;
+                    indirectEvent.countA = static_cast<uint32_t>(offset);
+                    indirectEvent.resourceName = arguments->GetDesc().debugName;
+                    NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(indirectEvent));
+                }
                 [m_computeEncoder dispatchThreadgroupsWithIndirectBuffer:buffer->GetBuffer() indirectBufferOffset:offset
                     threadsPerThreadgroup:m_currentComputePipeline->GetThreadgroupSize()];
                 return {};
@@ -2640,6 +2756,12 @@ namespace NLS::Render::Backend
                 {
                     NLS_LOG_ERROR("MetalCommandBuffer::CopyBuffer requires a recording command buffer outside a render pass.");
                     return;
+                }
+                {
+                    NLS::Render::FrameDebugEvent copyEvent;
+                    copyEvent.type = NLS::Render::FrameDebugEventType::CopyBuffer;
+                    copyEvent.byteCount = region.size;
+                    NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(copyEvent));
                 }
                 [encoder copyFromBuffer:sourceBuffer->GetBuffer()
                            sourceOffset:region.srcOffset
@@ -2681,6 +2803,15 @@ namespace NLS::Render::Backend
                     NLS_LOG_ERROR("MetalCommandBuffer::CopyBufferToTexture requires a recording command buffer outside a render pass.");
                     return;
                 }
+                {
+                    NLS::Render::FrameDebugEvent copyEvent;
+                    copyEvent.type = NLS::Render::FrameDebugEventType::CopyBufferToTexture;
+                    copyEvent.renderTarget = desc.destination;
+                    copyEvent.renderTargetName = desc.destination->GetDesc().debugName;
+                    copyEvent.renderTargetWidth = desc.destination->GetDesc().extent.width;
+                    copyEvent.renderTargetHeight = desc.destination->GetDesc().extent.height;
+                    NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(copyEvent));
+                }
                 [encoder copyFromBuffer:source->GetBuffer()
                            sourceOffset:desc.bufferOffset
                       sourceBytesPerRow:rowPitch
@@ -2719,6 +2850,15 @@ namespace NLS::Render::Backend
                 {
                     NLS_LOG_ERROR("MetalCommandBuffer::CopyTexture requires a recording command buffer outside a render pass.");
                     return;
+                }
+                {
+                    NLS::Render::FrameDebugEvent copyEvent;
+                    copyEvent.type = NLS::Render::FrameDebugEventType::CopyTexture;
+                    copyEvent.renderTarget = desc.destination;
+                    copyEvent.renderTargetName = desc.destination->GetDesc().debugName;
+                    copyEvent.renderTargetWidth = desc.destination->GetDesc().extent.width;
+                    copyEvent.renderTargetHeight = desc.destination->GetDesc().extent.height;
+                    NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(copyEvent));
                 }
                 [encoder copyFromTexture:source->GetTexture()
                              sourceSlice:desc.sourceRange.baseArrayLayer
@@ -2860,6 +3000,11 @@ namespace NLS::Render::Backend
 
             void Barrier(const NLS::Render::RHI::RHIBarrierDesc& desc) override
             {
+                {
+                    NLS::Render::FrameDebugEvent barrierEvent;
+                    barrierEvent.type = NLS::Render::FrameDebugEventType::Barrier;
+                    NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(barrierEvent));
+                }
                 (void)BarrierChecked(desc);
             }
             bool IsClosedForSubmission() const override { return m_closed && !m_submitted; }
@@ -2948,6 +3093,7 @@ namespace NLS::Render::Backend
             MTLPixelFormat m_activeRenderPassDepthFormat = MTLPixelFormatInvalid;
             std::shared_ptr<MetalGraphicsPipeline> m_currentGraphicsPipeline;
             std::shared_ptr<MetalComputePipeline> m_currentComputePipeline;
+            std::vector<NLS::Base::ProfilerGpuScopeEvent> m_gpuProfileScopeStack;
             std::shared_ptr<MetalPipelineLayout> m_currentPipelineLayout;
             std::vector<NLS::Render::RHI::RHIPushConstantRange> m_boundPushConstantRanges;
             std::array<uint8_t, NLS::Render::RHI::kRHIMaxPushConstantBytes> m_pushConstantData{};
@@ -3003,12 +3149,24 @@ namespace NLS::Render::Backend
                 m_desc.imageCount = m_imageCount;
                 m_desc.allowTearing = false;
 
-                auto* glfwWindow = static_cast<GLFWwindow*>(m_desc.platformWindow);
-                NSWindow* window = glfwWindow != nullptr ? glfwGetCocoaWindow(glfwWindow) : nil;
-                if (window == nil || window.contentView == nil)
+                // The renderer needs an NSView to attach CAMetalLayer to. Two sources are accepted:
+                //   nativeWindowHandle -- the engine's own Cocoa backend hands back an NSView*, which
+                //     is what macOS uses now that it has a native window backend;
+                //   platformWindow -- a legacy window pointer, kept for any caller that still
+                //     passes one.
+                // The renderer needs an NSView to attach CAMetalLayer to, and the engine's own Cocoa
+                // backend supplies exactly that through nativeWindowHandle. The fallback that
+                // used to sit here is gone: macOS no longer creates windows through a library, so a
+                // legacy pointer arriving in platformWindow would be a caller error, not a case worth
+                // carrying a dependency for.
+                NSView* platformView = nil;
+                if (m_desc.nativeWindowHandle != nullptr)
+                    platformView = (__bridge NSView*)m_desc.nativeWindowHandle;
+
+                if (platformView == nil)
                     return;
 
-                m_nativeWindowHandle = (__bridge void*)window;
+                m_nativeWindowHandle = (__bridge void*)platformView;
                 m_layer = [[CAMetalLayer alloc] init];
                 m_layer.device = m_device;
                 m_layer.pixelFormat = MTLPixelFormatRGBA8Unorm;
@@ -3016,9 +3174,8 @@ namespace NLS::Render::Backend
                 m_layer.displaySyncEnabled = m_desc.vsync;
                 m_layer.maximumDrawableCount = m_imageCount;
 
-                NSView* view = window.contentView;
-                view.wantsLayer = YES;
-                view.layer = m_layer;
+                platformView.wantsLayer = YES;
+                platformView.layer = m_layer;
                 UpdateDrawableSize(m_desc.width, m_desc.height);
             }
 
@@ -3162,17 +3319,28 @@ namespace NLS::Render::Backend
 
                 uint32_t width = fallbackWidth;
                 uint32_t height = fallbackHeight;
-                if (auto* glfwWindow = static_cast<GLFWwindow*>(m_desc.platformWindow); glfwWindow != nullptr)
+
+                // Prefer the view the layer is attached to: a resized window is authoritative, and
+                // its backing scale is what makes a Retina drawable the right size.
+                NSView* platformView = m_nativeWindowHandle != nullptr
+                    ? (__bridge NSView*)m_nativeWindowHandle
+                    : nil;
+                if (platformView != nil)
                 {
-                    int framebufferWidth = 0;
-                    int framebufferHeight = 0;
-                    glfwGetFramebufferSize(glfwWindow, &framebufferWidth, &framebufferHeight);
-                    if (framebufferWidth > 0 && framebufferHeight > 0)
+                    const CGFloat scale = platformView.window != nil
+                        ? platformView.window.backingScaleFactor
+                        : 1.0;
+                    const NSRect bounds = platformView.bounds;
+                    const uint32_t viewWidth = static_cast<uint32_t>((std::max)(0.0, bounds.size.width) * scale);
+                    const uint32_t viewHeight = static_cast<uint32_t>((std::max)(0.0, bounds.size.height) * scale);
+                    if (viewWidth > 0u && viewHeight > 0u)
                     {
-                        width = static_cast<uint32_t>(framebufferWidth);
-                        height = static_cast<uint32_t>(framebufferHeight);
+                        width = viewWidth;
+                        height = viewHeight;
                     }
                 }
+                // No fallback: the view is the only source of drawable size on this platform now,
+                // and the fallback arguments cover the case where the view has not laid out yet.
 
                 if (width > 0u && height > 0u)
                     m_layer.drawableSize = CGSizeMake(width, height);
@@ -3515,7 +3683,7 @@ namespace NLS::Render::Backend
                 const auto handle = swapchain->GetNativeSwapchainHandle();
                 if (!handle.IsValid())
                 {
-                    NLS_LOG_ERROR("CreateMetalSwapchain: GLFW did not provide a Cocoa window or CAMetalLayer creation failed.");
+                    NLS_LOG_ERROR("CreateMetalSwapchain: no Cocoa NSView was supplied, or CAMetalLayer creation failed.");
                     return nullptr;
                 }
                 m_swapchainLayer = handle.handle;

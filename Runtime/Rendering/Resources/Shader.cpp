@@ -15,10 +15,10 @@
 
 namespace
 {
-	using ShaderResourceKind = NLS::Render::Resources::ShaderResourceKind;
-	using UniformType = NLS::Render::Resources::UniformType;
+	using ShaderResourceKind = NLS::Render::ShaderResourceKind;
+	using UniformType = NLS::Render::UniformType;
 
-    void NormalizeObjectDrawReflection(NLS::Render::Resources::ShaderReflection& reflection)
+    void NormalizeObjectDrawReflection(NLS::Render::ShaderReflection& reflection)
     {
         constexpr const char* sourceName="g_NLSObjectDrawConstants";
         auto memberName=[](std::string& name)
@@ -34,15 +34,15 @@ namespace
         {property.parentConstantBuffer="ObjectIndexConstants";memberName(property.name);}
     }
 
-	NLS::Render::ShaderCompiler::ShaderTargetPlatform ToTargetPlatform(const NLS::Render::RHI::NativeBackendType backend)
+	NLS::Render::ShaderTargetPlatform ToTargetPlatform(const NLS::Render::NativeBackendType backend)
 	{
 		switch (backend)
 		{
-		case NLS::Render::RHI::NativeBackendType::DX12: return NLS::Render::ShaderCompiler::ShaderTargetPlatform::DXIL;
-		case NLS::Render::RHI::NativeBackendType::Vulkan: return NLS::Render::ShaderCompiler::ShaderTargetPlatform::SPIRV;
-		case NLS::Render::RHI::NativeBackendType::Metal: return NLS::Render::ShaderCompiler::ShaderTargetPlatform::SPIRV;
-		case NLS::Render::RHI::NativeBackendType::OpenGL: return NLS::Render::ShaderCompiler::ShaderTargetPlatform::GLSL;
-		default: return NLS::Render::ShaderCompiler::ShaderTargetPlatform::Unknown;
+		case NLS::Render::NativeBackendType::DX12: return NLS::Render::ShaderTargetPlatform::DXIL;
+		case NLS::Render::NativeBackendType::Vulkan: return NLS::Render::ShaderTargetPlatform::SPIRV;
+		case NLS::Render::NativeBackendType::Metal: return NLS::Render::ShaderTargetPlatform::SPIRV;
+		case NLS::Render::NativeBackendType::OpenGL: return NLS::Render::ShaderTargetPlatform::GLSL;
+		default: return NLS::Render::ShaderTargetPlatform::Unknown;
 		}
 	}
 
@@ -55,26 +55,26 @@ namespace
 		return instanceId;
 	}
 
-	NLS::Render::RHI::ShaderStage ToRHIStage(const NLS::Render::ShaderCompiler::ShaderStage stage)
+	NLS::Render::ShaderStage ToRHIStage(const NLS::Render::ShaderCompilationStage stage)
 	{
 		switch (stage)
 		{
-		case NLS::Render::ShaderCompiler::ShaderStage::Vertex: return NLS::Render::RHI::ShaderStage::Vertex;
-		case NLS::Render::ShaderCompiler::ShaderStage::Compute: return NLS::Render::RHI::ShaderStage::Compute;
-		case NLS::Render::ShaderCompiler::ShaderStage::Pixel:
+		case NLS::Render::ShaderCompilationStage::Vertex: return NLS::Render::ShaderStage::Vertex;
+		case NLS::Render::ShaderCompilationStage::Compute: return NLS::Render::ShaderStage::Compute;
+		case NLS::Render::ShaderCompilationStage::Pixel:
 		default:
-			return NLS::Render::RHI::ShaderStage::Fragment;
+			return NLS::Render::ShaderStage::Fragment;
 		}
 	}
 
-	std::string ToFingerprintLabel(const NLS::Render::ShaderCompiler::ShaderTargetPlatform targetPlatform)
+	std::string ToFingerprintLabel(const NLS::Render::ShaderTargetPlatform targetPlatform)
 	{
 		switch (targetPlatform)
 		{
-		case NLS::Render::ShaderCompiler::ShaderTargetPlatform::DXIL: return "DXIL";
-		case NLS::Render::ShaderCompiler::ShaderTargetPlatform::SPIRV: return "SPIRV";
-		case NLS::Render::ShaderCompiler::ShaderTargetPlatform::GLSL: return "GLSL";
-		case NLS::Render::ShaderCompiler::ShaderTargetPlatform::Unknown:
+		case NLS::Render::ShaderTargetPlatform::DXIL: return "DXIL";
+		case NLS::Render::ShaderTargetPlatform::SPIRV: return "SPIRV";
+		case NLS::Render::ShaderTargetPlatform::GLSL: return "GLSL";
+		case NLS::Render::ShaderTargetPlatform::Unknown:
 		default:
 			return "Unknown";
 		}
@@ -91,42 +91,42 @@ namespace
 		case UniformType::UNIFORM_FLOAT_VEC3: return std::make_any<NLS::Maths::Vector3>(NLS::Maths::Vector3::Zero);
 		case UniformType::UNIFORM_FLOAT_VEC4: return std::make_any<NLS::Maths::Vector4>(NLS::Maths::Vector4::Zero);
 		case UniformType::UNIFORM_FLOAT_MAT4: return std::make_any<NLS::Maths::Matrix4>(NLS::Maths::Matrix4::Identity);
-		case UniformType::UNIFORM_SAMPLER_2D: return std::make_any<NLS::Render::Resources::Texture2D*>(nullptr);
-		case UniformType::UNIFORM_SAMPLER_CUBE: return std::make_any<NLS::Render::Resources::TextureCube*>(nullptr);
+		case UniformType::UNIFORM_SAMPLER_2D: return std::make_any<NLS::Render::Texture2D*>(nullptr);
+		case UniformType::UNIFORM_SAMPLER_CUBE: return std::make_any<NLS::Render::TextureCube*>(nullptr);
 		default: return {};
 		}
 	}
 
-    NLS::Render::RHI::NativeBackendType ResolveDeviceBackendType(
-        const std::shared_ptr<NLS::Render::RHI::RHIDevice>& device)
+    NLS::Render::NativeBackendType ResolveDeviceBackendType(
+        const std::shared_ptr<NLS::Render::RHIDevice>& device)
     {
         if (device == nullptr)
-            return NLS::Render::RHI::NativeBackendType::None;
+            return NLS::Render::NativeBackendType::None;
 
         const auto nativeBackend = device->GetNativeDeviceInfo().backend;
-        if (nativeBackend != NLS::Render::RHI::NativeBackendType::None)
+        if (nativeBackend != NLS::Render::NativeBackendType::None)
             return nativeBackend;
 
         const auto& adapter = device->GetAdapter();
         return adapter != nullptr
             ? adapter->GetBackendType()
-            : NLS::Render::RHI::NativeBackendType::None;
+            : NLS::Render::NativeBackendType::None;
     }
 
     uint64_t ResolveDeviceCacheIdentity(
-        const std::shared_ptr<NLS::Render::RHI::RHIDevice>& device)
+        const std::shared_ptr<NLS::Render::RHIDevice>& device)
     {
         return device != nullptr ? device->GetCacheIdentity() : 0u;
     }
 }
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 	std::string BuildShaderArtifactToolchainFingerprint(
-		ShaderCompiler::ShaderTargetPlatform targetPlatform,
+		ShaderTargetPlatform targetPlatform,
 		std::string_view targetProfile,
 		std::string_view entryPoint,
-		const ShaderCompiler::ShaderCompilationOutput& output)
+		const ShaderCompilationOutput& output)
 	{
 		std::string fingerprint = ToFingerprintLabel(targetPlatform);
 		fingerprint += "|";
@@ -140,7 +140,7 @@ namespace NLS::Render::Resources
 		return fingerprint;
 	}
 
-	Shader::Shader(const std::string p_path, ShaderCompiler::ShaderSourceLanguage p_sourceLanguage)
+	Shader::Shader(const std::string p_path, ShaderSourceLanguage p_sourceLanguage)
 		: path(p_path)
 		, m_sourceLanguage(p_sourceLanguage)
 		, m_instanceId(NextShaderInstanceId())
@@ -184,12 +184,12 @@ namespace NLS::Render::Resources
 		return !GetRuntimeData()->parameterStructs.empty();
 	}
 
-	ShaderCompiler::ShaderSourceLanguage Shader::GetSourceLanguage() const
+	ShaderSourceLanguage Shader::GetSourceLanguage() const
 	{
 		return m_sourceLanguage;
 	}
 
-	std::optional<NLS::Render::ShaderLab::ShaderLabPassState> Shader::GetShaderLabPassState() const
+	std::optional<NLS::Render::ShaderLabPassState> Shader::GetShaderLabPassState() const
 	{
 		return GetRuntimeData()->shaderLabPassState;
 	}
@@ -200,7 +200,7 @@ namespace NLS::Render::Resources
 		}
 
         std::shared_ptr<const ShaderReflection> Shader::GetReflectionSnapshot(
-            ShaderCompiler::ShaderTargetPlatform target, uint64_t keywordHash) const
+            ShaderTargetPlatform target, uint64_t keywordHash) const
         {
             const auto data = GetRuntimeData();
             if (data->variantReflections.empty())
@@ -252,9 +252,9 @@ namespace NLS::Render::Resources
 		return m_instanceId;
 	}
 
-	std::shared_ptr<RHI::RHIShaderModule> Shader::GetOrCreateExplicitShaderModule(
-		const std::shared_ptr<RHI::RHIDevice>& device,
-		ShaderCompiler::ShaderStage stage,
+	std::shared_ptr<RHIShaderModule> Shader::GetOrCreateExplicitShaderModule(
+		const std::shared_ptr<RHIDevice>& device,
+		ShaderCompilationStage stage,
 		uint64_t keywordHash) const
 	{
 		if (device == nullptr)
@@ -270,7 +270,7 @@ namespace NLS::Render::Resources
 		}
 
 		const auto targetPlatform = ToTargetPlatform(backend);
-		if (targetPlatform == ShaderCompiler::ShaderTargetPlatform::Unknown)
+		if (targetPlatform == ShaderTargetPlatform::Unknown)
 			return nullptr;
 
 		const auto artifact = std::find_if(data->compiledArtifacts.begin(), data->compiledArtifacts.end(), [stage, targetPlatform, keywordHash](const ShaderCompiledArtifact& candidate)
@@ -281,7 +281,7 @@ namespace NLS::Render::Resources
 		});
 		if (artifact == data->compiledArtifacts.end())
 		{
-			if (stage == ShaderCompiler::ShaderStage::Compute)
+			if (stage == ShaderCompilationStage::Compute)
 			{
 				std::string availableArtifacts;
 				for (const auto& candidate : data->compiledArtifacts)
@@ -297,7 +297,7 @@ namespace NLS::Render::Resources
 			return nullptr;
 		}
 
-		RHI::RHIShaderModuleDesc desc;
+		RHIShaderModuleDesc desc;
 		desc.stage = ToRHIStage(stage);
 		desc.targetBackend = backend;
 		desc.entryPoint = artifact->entryPoint;
@@ -383,7 +383,7 @@ namespace NLS::Render::Resources
 		std::string importedArtifactSourcePath,
 		std::string importedArtifactSubAssetKey,
 		std::string shaderLabLightMode,
-			std::optional<ShaderLab::ShaderLabPassState> shaderLabPassState,
+			std::optional<ShaderLabPassState> shaderLabPassState,
             std::vector<ShaderVariantReflection> variantReflections,
             MaterialParameterSchema parameterSchema,MaterialShaderInterface materialInterface,std::string dependencySnapshotId)
 	{
@@ -480,7 +480,7 @@ namespace NLS::Render::Resources
 		ReplaceRuntimeData(std::move(snapshot));
 	}
 
-	void Shader::SetShaderLabPassState(ShaderLab::ShaderLabPassState state)
+	void Shader::SetShaderLabPassState(ShaderLabPassState state)
 	{
 		auto snapshot = GetRuntimeDataSnapshot();
 		snapshot.shaderLabPassState = std::move(state);
@@ -499,8 +499,8 @@ namespace NLS::Render::Resources
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
 	const ShaderCompiledArtifact* Shader::FindCompiledArtifact(
-		ShaderCompiler::ShaderStage stage,
-		ShaderCompiler::ShaderTargetPlatform targetPlatform,
+		ShaderCompilationStage stage,
+		ShaderTargetPlatform targetPlatform,
 		uint64_t keywordHash) const
 	{
 		const auto data = GetRuntimeData();
@@ -519,7 +519,7 @@ namespace NLS::Render::Resources
 
 	Shader* Shader::CreateForTesting(
 		const std::string& path,
-		ShaderCompiler::ShaderSourceLanguage sourceLanguage)
+		ShaderSourceLanguage sourceLanguage)
 	{
 		return new Shader(path, sourceLanguage);
 	}
@@ -530,7 +530,7 @@ namespace NLS::Render::Resources
 		shader = nullptr;
 	}
 
-	void Shader::SetShaderLabPassStateForTesting(ShaderLab::ShaderLabPassState state)
+	void Shader::SetShaderLabPassStateForTesting(ShaderLabPassState state)
 	{
 		SetShaderLabPassState(std::move(state));
 	}
@@ -539,7 +539,7 @@ namespace NLS::Render::Resources
 		std::string sourcePath,
 		std::string subAssetKey,
 		std::string lightMode,
-		ShaderLab::ShaderLabPassState state)
+		ShaderLabPassState state)
 	{
 		auto snapshot = GetRuntimeDataSnapshot();
 		snapshot.importedArtifactSourcePath = std::move(sourcePath);

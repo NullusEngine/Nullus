@@ -23,6 +23,11 @@ endif()
 set(NLS_MANAGED_SCHEMA_JSON "${CMAKE_SOURCE_DIR}/Library/ScriptApi/ScriptApi.json")
 set(NLS_MANAGED_SCHEMA_BIN "${CMAKE_SOURCE_DIR}/Library/ScriptApi/ScriptApi.bin")
 
+set(NLS_MANAGED_INSTRUMENTATION_FILES
+    "${NLS_MANAGED_ROOT}/Profiling/DeepProfile.targets"
+    "${NLS_MANAGED_ROOT}/Profiling/InstrumentNullusMethods.cs"
+    "${CMAKE_SOURCE_DIR}/Tools/MetaParser/ThirdParty/LocalNuget/mono.cecil.0.11.6.nupkg")
+
 file(GLOB_RECURSE NLS_MANAGED_RUNTIME_SOURCE_FILES CONFIGURE_DEPENDS
     "${NLS_MANAGED_ROOT}/Nullus.Managed/*.cs"
     "${NLS_MANAGED_ROOT}/Nullus.Editor/*.cs"
@@ -176,6 +181,7 @@ add_custom_command(
         "${NLS_MANAGED_SCHEMA_BIN}"
         "${NLS_MANAGED_ROOT}/Nullus.EngineScripts/Nullus.EngineScripts.csproj"
         ${NLS_MANAGED_RUNTIME_SOURCE_FILES}
+        ${NLS_MANAGED_INSTRUMENTATION_FILES}
         ${NLS_ENGINESCRIPTS_SOURCE_FILES}
     COMMENT "Building Nullus built-in EngineScripts assembly"
     VERBATIM)
@@ -219,6 +225,7 @@ add_custom_command(
         "${NLS_MANAGED_SCHEMA_BIN}"
         "${NLS_MANAGED_ROOT}/Nullus.GameScripts/Nullus.GameScripts.csproj"
         ${NLS_MANAGED_RUNTIME_SOURCE_FILES}
+        ${NLS_MANAGED_INSTRUMENTATION_FILES}
         ${NLS_GAMESCRIPTS_SOURCE_FILES}
         ${NLS_PROJECT_SCRIPT_SOURCE_FILES}
     COMMENT "Building bootstrap GameScripts assembly"
@@ -259,6 +266,7 @@ add_custom_command(
         "${NLS_MANAGED_STAMP}"
         "${NLS_MANAGED_ROOT}/Nullus.GameScriptsEditor/Nullus.GameScriptsEditor.csproj"
         "${NLS_MANAGED_ROOT}/Nullus.GameScriptsEditor/EditorScriptsMarker.cs"
+        ${NLS_MANAGED_INSTRUMENTATION_FILES}
         ${NLS_EDITOR_SCRIPT_SOURCE_FILES}
     COMMENT "Building project editor-scripts assembly"
     VERBATIM)

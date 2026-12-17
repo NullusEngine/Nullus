@@ -9,7 +9,7 @@
 #include <optional>
 #include <string_view>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 enum class AssetThumbnailRenderWorkKind
 {
@@ -83,6 +83,9 @@ public:
 
     bool TryBeginCompletedResult();
     bool TryBeginPreviewWarmup(bool allowed);
+    /// @brief Reserves at most one light GPU turn within the current idle frame.
+    /// @param input Queued work, renderer readiness and interaction gates.
+    /// @return Whether a preview can advance in this frame.
     bool TryBeginLightGpuPreview(const AssetBrowserLightGpuThumbnailPumpInput& input);
     bool TryBeginHeavyGpuPreview(const AssetBrowserHeavyGpuThumbnailPumpInput& input);
     bool TryBeginBackgroundGeneration(const AssetBrowserThumbnailPumpInput& input);
@@ -96,10 +99,6 @@ public:
         uint64_t elapsedMicroseconds,
         bool madeProgress = true);
 
-    void RecordLightGpuPreviewResult(
-        bool producedResult,
-        double nowSeconds,
-        double defaultDelaySeconds);
     void RecordHeavyGpuPreviewResult(
         bool producedResult,
         bool pending,
@@ -113,7 +112,6 @@ public:
     [[nodiscard]] uint64_t GetConsumedEwmaMicroseconds() const;
     [[nodiscard]] uint64_t GetEstimatedWorkMicroseconds(
         AssetThumbnailRenderWorkKind kind) const;
-    [[nodiscard]] double GetNextLightGpuPreviewTime() const;
     [[nodiscard]] double GetNextHeavyGpuPreviewTime() const;
     [[nodiscard]] double GetNextHeavyGpuPreviewContinuationTime() const;
     [[nodiscard]] AssetThumbnailRenderScheduleRejection GetLastRejection() const;
@@ -155,7 +153,7 @@ private:
     bool m_interactive = false;
     bool m_frameInitialized = false;
     bool m_adaptiveBudgetEnabled = true;
-    double m_nextLightGpuPreviewTime = 0.0;
+    bool m_lightGpuPreviewStartedThisFrame = false;
     double m_nextHeavyGpuPreviewTime = 0.0;
     double m_nextHeavyGpuPreviewContinuationTime = 0.0;
     AssetThumbnailRenderScheduleRejection m_lastRejection =

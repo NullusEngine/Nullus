@@ -5,6 +5,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <type_traits>
 
 #include <Object/Object.h>
 #include <GameObject.h>
@@ -16,7 +17,7 @@
 #include "Serialize/NativeSerializedStream.h"
 #include "Serialize/SerializedSpecialTypes.h"
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 namespace
 {
@@ -56,13 +57,13 @@ SerializedProperty ResolveProperty(
 template <typename T>
 std::optional<std::vector<uint8_t>> EncodeSpecialValue(const T& value)
 {
-    const auto schema = NLS::Engine::Serialize::NativeSerializedStreamCodec::BuildTypeTree(NLS_TYPEOF(T), {"value", false});
+    const auto schema = NLS::Engine::NativeSerializedStreamCodec::BuildTypeTree(NLS_TYPEOF(T), {"value", false});
     if (schema == nullptr)
         return std::nullopt;
-    NLS::Engine::Serialize::SerializedReferenceTable references;
+    NLS::Engine::SerializedReferenceTable references;
     std::vector<uint8_t> bytes;
     std::string error;
-    if (!NLS::Engine::Serialize::NativeSerializedStreamCodec::EncodeVariant(
+    if (!NLS::Engine::NativeSerializedStreamCodec::EncodeVariant(
             meta::Variant(value),
             *schema,
             references,
@@ -82,45 +83,71 @@ std::optional<T> DecodeSpecialValue(const uint8_t* input, const uint32_t size)
 {
     if (input == nullptr && size != 0u)
         return std::nullopt;
-    const auto schema = NLS::Engine::Serialize::NativeSerializedStreamCodec::BuildTypeTree(NLS_TYPEOF(T), {"value", false});
+    const auto schema = NLS::Engine::NativeSerializedStreamCodec::BuildTypeTree(NLS_TYPEOF(T), {"value", false});
     if (schema == nullptr)
         return std::nullopt;
     std::vector<uint8_t> bytes;
     if (size != 0u)
         bytes.assign(input, input + size);
-    NLS::Engine::Serialize::SerializedReferenceTable references;
+    NLS::Engine::SerializedReferenceTable references;
     std::string error;
-    const auto decoded = NLS::Engine::Serialize::NativeSerializedStreamCodec::DecodeVariant(
+    auto decoded = NLS::Engine::NativeSerializedStreamCodec::DecodeVariant(
         bytes,
         *schema,
         NLS_TYPEOF(T),
         references,
         &error);
+    if constexpr (std::is_same_v<T, Engine::Gradient>)
+    {
+        // Version 1 Gradient payloads end after `mode`. Keep accepting them by
+        // decoding against the previous schema; the reflected default leaves the
+        // newly added colorSpace at Gamma (0).
+        if (!decoded.has_value() || !decoded->IsValid())
+        {
+            auto legacySchema = std::make_shared<NLS::Engine::SerializedTypeTree>(*schema);
+            auto& nodes = legacySchema->GetNodes();
+            const auto field = std::find_if(nodes.begin(), nodes.end(), [](const auto& node)
+            {
+                return node.serializedName == "colorSpace";
+            });
+            if (field != nodes.end() && field->firstChild == 0u)
+            {
+                const auto removedId = field->id;
+                nodes.erase(field);
+                for (auto& node : nodes)
+                    if (node.parent > removedId)
+                        --node.parent;
+                legacySchema->RebuildIndexes();
+                decoded = NLS::Engine::NativeSerializedStreamCodec::DecodeVariant(
+                    bytes, *legacySchema, NLS_TYPEOF(T), references, &error);
+            }
+        }
+    }
     if (!decoded.has_value() || !decoded->IsValid())
         return std::nullopt;
     return decoded->template GetValue<T>();
 }
 
-std::vector<uint8_t> EncodeExposedReferenceValue(const Engine::Serialize::ExposedReference& value)
+std::vector<uint8_t> EncodeExposedReferenceValue(const Engine::ExposedReference& value)
 {
-    NLS::Engine::Serialize::BinaryBufferWriter writer;
+    NLS::Core::BinaryBufferWriter writer;
     writer.WriteI32(static_cast<int32_t>(value.defaultValue.GetInstanceID()));
     writer.WriteAlignedString(value.exposedName);
     return std::move(writer.bytes);
 }
 
-std::optional<Engine::Serialize::ExposedReference> DecodeExposedReferenceValue(
+std::optional<Engine::ExposedReference> DecodeExposedReferenceValue(
     const uint8_t* input,
     const uint32_t size)
 {
     if (input == nullptr && size != 0u)
         return std::nullopt;
-    NLS::Engine::Serialize::BinaryBufferReader reader(input, size);
-    int32_t instanceId = NLS::Engine::Serialize::InstanceID_None;
+    NLS::Core::BinaryBufferReader reader(input, size);
+    int32_t instanceId = NLS::Engine::InstanceID_None;
     std::string exposedName;
     if (!reader.ReadI32(instanceId) || !reader.ReadAlignedString(exposedName) || !reader.IsComplete())
         return std::nullopt;
-    Engine::Serialize::ExposedReference value;
+    Engine::ExposedReference value;
     value.defaultValue.SetInstanceID(instanceId);
     value.exposedName = std::move(exposedName);
     return value;
@@ -1115,7 +1142,7 @@ uint8_t SetPropertyAnimationCurve(
     const auto property = ResolveProperty(handle, object);
     if (!property || property.GetPropertyType() != SerializedPropertyType::AnimationCurve)
         return 0u;
-    const auto value = DecodeSpecialValue<Engine::Serialize::AnimationCurve>(input, size);
+    const auto value = DecodeSpecialValue<Engine::AnimationCurve>(input, size);
     return value.has_value() && property.SetAnimationCurveValue(*value) ? 1u : 0u;
 }
 
@@ -1141,7 +1168,7 @@ uint8_t SetPropertyGradient(
     const auto property = ResolveProperty(handle, object);
     if (!property || property.GetPropertyType() != SerializedPropertyType::Gradient)
         return 0u;
-    const auto value = DecodeSpecialValue<Engine::Serialize::Gradient>(input, size);
+    const auto value = DecodeSpecialValue<Engine::Gradient>(input, size);
     return value.has_value() && property.SetGradientValue(*value) ? 1u : 0u;
 }
 
@@ -1273,14 +1300,14 @@ uint8_t GetPropertyReadOnly(const SerializedPropertyHandle handle)
     return property && property.IsReadOnly() ? 1u : 0u;
 }
 
-int32_t ResolveTargetInstanceId(const Inspector::InspectorTargetHandle& target)
+int32_t ResolveTargetInstanceId(const InspectorTargetHandle& target)
 {
     if (target.instanceId != InstanceID_None)
         return target.instanceId;
     if (target.objectIdentifier.IsValid())
     {
         InstanceID resolved = InstanceID_None;
-        if (NLS::Engine::Serialize::PersistentManager::Instance().TryGetInstanceID(
+        if (NLS::Engine::PersistentManager::Instance().TryGetInstanceID(
                 target.objectIdentifier,
                 resolved))
         {
@@ -1332,15 +1359,15 @@ uint8_t SetResolvedExposedReferenceInstanceId(
         return 0u;
     }
 
-    std::optional<Inspector::InspectorTargetHandle> target;
+    std::optional<InspectorTargetHandle> target;
     if (instanceId != InstanceID_None)
     {
         auto* gameObject = Object::IDToPointer<NLS::Engine::GameObject>(instanceId);
         if (gameObject == nullptr)
             return 0u;
-        target = Inspector::InspectorTargetHandle::FromObject(
+        target = InspectorTargetHandle::FromObject(
             *gameObject,
-            Inspector::InspectorTargetKind::GameObject);
+            InspectorTargetKind::GameObject);
     }
     return object->SetResolvedExposedReference(property, std::move(target)) ? 1u : 0u;
 }
@@ -1363,7 +1390,7 @@ SerializedObjectHandle CreateObjectFromInstanceIds(
 {
     if (instanceIds == nullptr || count == 0u)
         return 0u;
-    Inspector::InspectorTargetSet targets;
+    InspectorTargetSet targets;
     targets.targets.reserve(count);
     for (uint32_t index = 0u; index < count; ++index)
     {
@@ -1371,9 +1398,9 @@ SerializedObjectHandle CreateObjectFromInstanceIds(
         if (object == nullptr)
             return 0u;
         const auto kind = dynamic_cast<NLS::Engine::GameObject*>(object) != nullptr
-            ? Inspector::InspectorTargetKind::GameObject
-            : Inspector::InspectorTargetKind::NativeObject;
-        targets.targets.push_back(Inspector::InspectorTargetHandle::FromObject(*object, kind));
+            ? InspectorTargetKind::GameObject
+            : InspectorTargetKind::NativeObject;
+        targets.targets.push_back(InspectorTargetHandle::FromObject(*object, kind));
     }
     targets.Normalize();
     auto serialized = std::make_shared<SerializedObject>(
@@ -1395,9 +1422,9 @@ SerializedObjectHandle CreateObjectFromInstanceIdsWithContext(
     if (object == nullptr || contextObject == nullptr)
         return handle;
     const auto kind = dynamic_cast<NLS::Engine::GameObject*>(contextObject) != nullptr
-        ? Inspector::InspectorTargetKind::GameObject
-        : Inspector::InspectorTargetKind::NativeObject;
-    object->SetContext(Inspector::InspectorTargetHandle::FromObject(*contextObject, kind));
+        ? InspectorTargetKind::GameObject
+        : InspectorTargetKind::NativeObject;
+    object->SetContext(InspectorTargetHandle::FromObject(*contextObject, kind));
     return handle;
 }
 
@@ -1530,4 +1557,4 @@ SerializedObjectHandle RegisterEditorSerializedObject(
 {
     return ObjectRegistry().Register(std::move(object));
 }
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

@@ -23,7 +23,7 @@
 #include <wrl/client.h>
 #endif
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
 #if defined(_WIN32)
 	namespace
@@ -55,15 +55,15 @@ namespace NLS::Render::Backend
 
 		bool ShouldLogDx12ValidationMessages()
 		{
-			return NLS::Render::Settings::GetThreadDiagnosticsSettings().dx12LogMessages;
+			return NLS::Render::GetThreadDiagnosticsSettings().dx12LogMessages;
 		}
 
 		bool ShouldLogDx12FrameFlow()
 		{
-			return NLS::Render::Settings::GetThreadDiagnosticsSettings().dx12LogFrameFlow;
+			return NLS::Render::GetThreadDiagnosticsSettings().dx12LogFrameFlow;
 		}
 
-		NLS::Render::RHI::RHIQueueOperationResult ClassifyDx12QueuedWorkFailure(
+		NLS::Render::RHIQueueOperationResult ClassifyDx12QueuedWorkFailure(
 			ID3D12Device* device,
 			const std::string& message,
 			const bool mayHaveQueuedGpuWork,
@@ -75,7 +75,7 @@ namespace NLS::Render::Backend
 				if (FAILED(deviceStatus))
 				{
 					return {
-						NLS::Render::RHI::RHIQueueOperationStatusCode::DeviceLost,
+						NLS::Render::RHIQueueOperationStatusCode::DeviceLost,
 						message + " deviceRemovedHr=" + std::to_string(deviceStatus),
 						mayHaveQueuedGpuWork,
 						frameFenceSignalQueued
@@ -84,7 +84,7 @@ namespace NLS::Render::Backend
 			}
 
 			return {
-				NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure,
+				NLS::Render::RHIQueueOperationStatusCode::BackendFailure,
 				message,
 				mayHaveQueuedGpuWork,
 				frameFenceSignalQueued
@@ -219,7 +219,22 @@ namespace NLS::Render::Backend
 			}
 		}
 
-		void LogDx12DredBreadcrumbs(ID3D12Device* device, const std::string& context)
+			std::string DredDebugName(const char* narrow, const wchar_t* wide)
+			{
+				if (narrow != nullptr)
+					return narrow;
+				if (wide == nullptr)
+					return {};
+				const int size = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+				if (size <= 1)
+					return {};
+				std::string result(static_cast<size_t>(size), '\0');
+				WideCharToMultiByte(CP_UTF8, 0, wide, -1, result.data(), size, nullptr, nullptr);
+				result.pop_back();
+				return result;
+			}
+
+			void LogDx12DredBreadcrumbs(ID3D12Device* device, const std::string& context)
 		{
 			if (device == nullptr)
 				return;
@@ -244,11 +259,26 @@ namespace NLS::Render::Backend
 						NLS_LOG_ERROR(
 							context +
 							": DRED breadcrumb node=" + std::to_string(nodeIndex) +
-							" commandList=\"" + (node->pCommandListDebugNameA != nullptr ? node->pCommandListDebugNameA : "") + "\"" +
-							" commandQueue=\"" + (node->pCommandQueueDebugNameA != nullptr ? node->pCommandQueueDebugNameA : "") + "\"" +
+								" commandList=\"" + DredDebugName(node->pCommandListDebugNameA, node->pCommandListDebugNameW) + "\"" +
+								" commandQueue=\"" + DredDebugName(node->pCommandQueueDebugNameA, node->pCommandQueueDebugNameW) + "\"" +
 							" executed=" + std::to_string(executed) +
 							"/" + std::to_string(operationCount) +
-							" lastOp=" + operation);
+								" lastOp=" + operation);
+							if (executed < operationCount && node->pCommandHistory != nullptr)
+							{
+								const UINT begin = executed > 4u ? executed - 4u : 0u;
+								const UINT end = (std::min)(operationCount, executed + 5u);
+								for (UINT index = begin; index < end; ++index)
+									NLS_LOG_ERROR(context + ": DRED pending node=" + std::to_string(nodeIndex) +
+										" op[" + std::to_string(index) + "]=" + DredOperationName(node->pCommandHistory[index]));
+								for (UINT index = 0u; node->pBreadcrumbContexts != nullptr && index < node->BreadcrumbContextsCount; ++index)
+								{
+									const auto& breadcrumb = node->pBreadcrumbContexts[index];
+									NLS_LOG_ERROR(context + ": DRED context node=" + std::to_string(nodeIndex) +
+										" op[" + std::to_string(breadcrumb.BreadcrumbIndex) + "]=" +
+										DredDebugName(nullptr, breadcrumb.pContextString));
+								}
+							}
 						++nodeIndex;
 					}
 				}
@@ -294,7 +324,7 @@ namespace NLS::Render::Backend
 			}
 		}
 
-		NLS::Render::RHI::RHIQueueOperationResult ValidateDX12SemaphoreWaitValue(
+		NLS::Render::RHIQueueOperationResult ValidateDX12SemaphoreWaitValue(
 			const NativeDX12Semaphore& semaphore,
 			const std::string& context)
 		{
@@ -306,7 +336,7 @@ namespace NLS::Render::Backend
 				context +
 				": refusing to wait on an unsignaled DX12 semaphore value=0";
 			NLS_LOG_ERROR(message);
-			return { NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument, message };
+			return { NLS::Render::RHIQueueOperationStatusCode::InvalidArgument, message };
 		}
 	}
 #endif
@@ -314,7 +344,7 @@ namespace NLS::Render::Backend
 	NativeDX12Queue::NativeDX12Queue(
 		ID3D12Device* device,
 		ID3D12CommandQueue* queue,
-		NLS::Render::RHI::QueueType queueType,
+		NLS::Render::QueueType queueType,
 		const std::string& debugName)
 		: m_device(device)
 		, m_queue(queue)
@@ -338,7 +368,7 @@ namespace NLS::Render::Backend
 	NativeDX12Queue::~NativeDX12Queue()
 	{
 #if defined(_WIN32)
-		NLS::Render::RHI::DX12::Detail::ReleaseQueueMutex(m_queue);
+		NLS::Render::ReleaseQueueMutex(m_queue);
 #endif
 	}
 
@@ -347,31 +377,31 @@ namespace NLS::Render::Backend
 		return m_debugName;
 	}
 
-	NLS::Render::RHI::QueueType NativeDX12Queue::GetType() const
+	NLS::Render::QueueType NativeDX12Queue::GetType() const
 	{
 		return m_queueType;
 	}
 
-	void NativeDX12Queue::Submit(const NLS::Render::RHI::RHISubmitDesc& submitDesc)
+	void NativeDX12Queue::Submit(const NLS::Render::RHISubmitDesc& submitDesc)
 	{
 		(void)SubmitChecked(submitDesc);
 	}
 
-	NLS::Render::RHI::RHIQueueOperationResult NativeDX12Queue::SubmitChecked(
-		const NLS::Render::RHI::RHISubmitDesc& submitDesc)
+	NLS::Render::RHIQueueOperationResult NativeDX12Queue::SubmitChecked(
+		const NLS::Render::RHISubmitDesc& submitDesc)
 	{
-		return NLS::Render::Context::RhiCommandListExecutor::Get().RunBackendOperation(
+		return NLS::Render::RhiCommandListExecutor::Get().RunBackendOperation(
 			"NativeDX12Queue::Submit", [this, &submitDesc] { return SubmitOnSubmitLane(submitDesc); });
 	}
 
-	NLS::Render::RHI::RHIQueueOperationResult NativeDX12Queue::SubmitOnSubmitLane(
-		const NLS::Render::RHI::RHISubmitDesc& submitDesc)
+	NLS::Render::RHIQueueOperationResult NativeDX12Queue::SubmitOnSubmitLane(
+		const NLS::Render::RHISubmitDesc& submitDesc)
 	{
 		NLS_PROFILE_SCOPE();
 #if defined(_WIN32)
 		if (m_queue == nullptr)
 			return {
-				NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument,
+				NLS::Render::RHIQueueOperationStatusCode::InvalidArgument,
 				"NativeDX12Queue::Submit: queue is null"
 			};
 
@@ -388,7 +418,7 @@ namespace NLS::Render::Backend
 						"NativeDX12Queue::Submit: DX12 child bundle command buffers must be executed by a parent command list";
 					NLS_LOG_ERROR(message);
 					return {
-						NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument,
+						NLS::Render::RHIQueueOperationStatusCode::InvalidArgument,
 						message
 					};
 				}
@@ -398,20 +428,20 @@ namespace NLS::Render::Backend
 						"NativeDX12Queue::Submit: DX12 command buffer must be closed successfully before submission";
 					NLS_LOG_ERROR(message);
 					return {
-						NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument,
+						NLS::Render::RHIQueueOperationStatusCode::InvalidArgument,
 						message
 					};
 				}
 
 				const auto nativeCommandBuffer = cmdBuffer->GetNativeCommandBuffer();
-				auto* nativeCommandList = nativeCommandBuffer.backend == NLS::Render::RHI::BackendType::DX12
+				auto* nativeCommandList = nativeCommandBuffer.backend == NLS::Render::BackendType::DX12
 					? static_cast<ID3D12CommandList*>(nativeCommandBuffer.handle)
 					: nullptr;
                 if (nativeCommandList != nullptr)
                 {
                     if (nativeCommandList->GetType() != m_queue->GetDesc().Type)
                         return {
-                            NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument,
+                            NLS::Render::RHIQueueOperationStatusCode::InvalidArgument,
                             "NativeDX12Queue::Submit: command list type does not match queue: " +
                                 std::string(cmdBuffer->GetDebugName())
                         };
@@ -424,9 +454,9 @@ namespace NLS::Render::Backend
 		bool commandListsQueued = false;
 		bool submitShouldReturn = false;
 		const bool shouldPublishProfilerMetadata =
-			!commandLists.empty() && NLS::Base::Profiling::Profiler::IsEnabled();
+			!commandLists.empty() && NLS::Base::Profiler::IsEnabled();
 		std::uint64_t profilerSubmitSequence = 0u;
-		NLS::Render::RHI::RHIQueueOperationResult result;
+		NLS::Render::RHIQueueOperationResult result;
 		{
 			NLS_PROFILE_NAMED_SCOPE("NativeDX12Queue::ValidateSubmitSemaphoreWaits");
 			for (const auto& semaphore : submitDesc.waitSemaphores)
@@ -443,7 +473,7 @@ namespace NLS::Render::Backend
 			}
 		}
 		{
-			NLS::Render::RHI::DX12::ScopedDX12QueueLock queueLock(m_queue);
+			NLS::Render::ScopedDX12QueueLock queueLock(m_queue);
 			{
 				NLS_PROFILE_NAMED_SCOPE("NativeDX12Queue::WaitSubmitSemaphores");
 				for (const auto& semaphore : submitDesc.waitSemaphores)
@@ -485,7 +515,7 @@ namespace NLS::Render::Backend
 				if (shouldPublishProfilerMetadata)
 				{
 					profilerSubmitSequence =
-						NLS::Render::RHI::DX12::Detail::ReserveQueueProfilerSubmitSequence(m_queue);
+						NLS::Render::ReserveQueueProfilerSubmitSequence(m_queue);
 				}
 				if (ShouldLogDx12FrameFlow())
 				{
@@ -509,7 +539,7 @@ namespace NLS::Render::Backend
 						LogDx12DebugMessages(m_device, "NativeDX12Queue::Submit");
 						LogDx12DredBreadcrumbs(m_device, "NativeDX12Queue::Submit");
 						result = {
-							NLS::Render::RHI::RHIQueueOperationStatusCode::DeviceLost,
+							NLS::Render::RHIQueueOperationStatusCode::DeviceLost,
 							message,
 							true
 						};
@@ -598,38 +628,38 @@ namespace NLS::Render::Backend
 		}
 		if (commandListsQueued && shouldPublishProfilerMetadata)
 		{
-			NLS::Render::RHI::DX12::ScopedDX12QueueProfilerSubmissionOrder profilerSubmitOrder(
+			NLS::Render::ScopedDX12QueueProfilerSubmissionOrder profilerSubmitOrder(
 				m_queue,
 				profilerSubmitSequence);
-			NLS::Base::Profiling::ProfilerGpuCommandListSubmitEvent profilerSubmit;
+			NLS::Base::ProfilerGpuCommandListSubmitEvent profilerSubmit;
 			profilerSubmit.nativeCommandQueue = m_queue;
 			profilerSubmit.nativeCommandLists.reserve(commandLists.size());
 			for (auto* commandList : commandLists)
 				profilerSubmit.nativeCommandLists.push_back(commandList);
-			NLS::Base::Profiling::Profiler::SubmitGpuCommandLists(profilerSubmit);
+			NLS::Base::Profiler::SubmitGpuCommandLists(profilerSubmit);
 		}
 		result.mayHaveQueuedGpuWork = mayHaveQueuedGpuWork;
 		return result;
 #else
 		(void)submitDesc;
-		return { NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure, "DX12 queue submit is only available on Windows" };
+		return { NLS::Render::RHIQueueOperationStatusCode::BackendFailure, "DX12 queue submit is only available on Windows" };
 #endif
 	}
 
-	void NativeDX12Queue::Present(const NLS::Render::RHI::RHIPresentDesc& presentDesc)
+	void NativeDX12Queue::Present(const NLS::Render::RHIPresentDesc& presentDesc)
 	{
 		(void)PresentChecked(presentDesc);
 	}
 
-	NLS::Render::RHI::RHIQueueOperationResult NativeDX12Queue::PresentChecked(
-		const NLS::Render::RHI::RHIPresentDesc& presentDesc)
+	NLS::Render::RHIQueueOperationResult NativeDX12Queue::PresentChecked(
+		const NLS::Render::RHIPresentDesc& presentDesc)
 	{
-		return NLS::Render::Context::RhiCommandListExecutor::Get().RunBackendOperation(
+		return NLS::Render::RhiCommandListExecutor::Get().RunBackendOperation(
 			"NativeDX12Queue::Present", [this, &presentDesc] { return PresentOnSubmitLane(presentDesc); }, true);
 	}
 
-	NLS::Render::RHI::RHIQueueOperationResult NativeDX12Queue::PresentOnSubmitLane(
-		const NLS::Render::RHI::RHIPresentDesc& presentDesc)
+	NLS::Render::RHIQueueOperationResult NativeDX12Queue::PresentOnSubmitLane(
+		const NLS::Render::RHIPresentDesc& presentDesc)
 	{
 		NLS_PROFILE_SCOPE();
 #if defined(_WIN32)
@@ -646,18 +676,18 @@ namespace NLS::Render::Backend
 		{
 			const std::string message = "NativeDX12Queue::Present: queue or swapchain is null";
 			NLS_LOG_ERROR(message);
-			return { NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument, message };
+			return { NLS::Render::RHIQueueOperationStatusCode::InvalidArgument, message };
 		}
 
 		const auto swapchainHandle = presentDesc.swapchain->GetNativeSwapchainHandle();
-		auto* swapchain = swapchainHandle.backend == NLS::Render::RHI::BackendType::DX12
+		auto* swapchain = swapchainHandle.backend == NLS::Render::BackendType::DX12
 			? reinterpret_cast<IDXGISwapChain3*>(swapchainHandle.handle)
 			: nullptr;
 		if (swapchain == nullptr)
 		{
 			const std::string message = "NativeDX12Queue::Present: GetNativeSwapchainHandle returned null";
 			NLS_LOG_ERROR(message);
-			return { NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument, message };
+			return { NLS::Render::RHIQueueOperationStatusCode::InvalidArgument, message };
 		}
 
 		if (ShouldLogDx12FrameFlow())
@@ -671,14 +701,14 @@ namespace NLS::Render::Backend
 				std::to_string(presentDesc.uiSignalValue));
 		}
 
-		if (presentDesc.uiSignalSemaphore.backend == NLS::Render::RHI::BackendType::DX12 &&
+		if (presentDesc.uiSignalSemaphore.backend == NLS::Render::BackendType::DX12 &&
 			presentDesc.uiSignalSemaphore.handle != nullptr &&
 			presentDesc.uiSignalValue == 0u)
 		{
 			const std::string message =
 				"NativeDX12Queue::Present: refusing to wait on UI fence value=0";
 			NLS_LOG_ERROR(message);
-			return { NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument, message };
+			return { NLS::Render::RHIQueueOperationStatusCode::InvalidArgument, message };
 		}
 
 		bool mayHaveQueuedGpuWork = false;
@@ -697,7 +727,7 @@ namespace NLS::Render::Backend
 					return waitValueValidation;
 			}
 		}
-		NLS::Render::RHI::DX12::ScopedDX12QueueLock queueLock(m_queue);
+		NLS::Render::ScopedDX12QueueLock queueLock(m_queue);
 		{
 			NLS_PROFILE_NAMED_SCOPE("NativeDX12Queue::WaitPresentSemaphores");
 			for (const auto& semaphore : presentDesc.waitSemaphores)
@@ -724,7 +754,7 @@ namespace NLS::Render::Backend
 			}
 		}
 
-		if (presentDesc.uiSignalSemaphore.backend == NLS::Render::RHI::BackendType::DX12 &&
+		if (presentDesc.uiSignalSemaphore.backend == NLS::Render::BackendType::DX12 &&
 			presentDesc.uiSignalSemaphore.handle != nullptr)
 		{
 			NLS_PROFILE_NAMED_SCOPE("NativeDX12Queue::WaitUiFenceBeforePresent");
@@ -751,12 +781,11 @@ namespace NLS::Render::Backend
 		{
 			NLS_LOG_INFO("NativeDX12Queue::Present: calling swapchain->Present");
 		}
-			const bool vsync=presentDesc.vsyncOverride.value_or(presentDesc.swapchain->GetDesc().vsync);
-			const UINT syncInterval = ResolveDX12PresentSyncInterval(vsync);
-		const UINT presentFlags = ResolveDX12PresentFlags(
-				vsync,
-			presentDesc.swapchain->GetDesc().allowTearing);
-		HRESULT hr = S_OK;
+        const auto& swapchainDesc = presentDesc.swapchain->GetDesc();
+        const bool vsync = presentDesc.vsyncOverride.value_or(swapchainDesc.vsync);
+        const UINT syncInterval = ResolveDX12PresentSyncInterval(vsync);
+        const UINT presentFlags = ResolveDX12PresentFlags(vsync, swapchainDesc.allowTearing, swapchainDesc.exclusiveFullscreen);
+        HRESULT hr = S_OK;
 		{
 			NLS_PROFILE_NAMED_SCOPE("IDXGISwapChain::Present");
 			mayHaveQueuedGpuWork = true;
@@ -786,11 +815,11 @@ namespace NLS::Render::Backend
 			}
 			const auto statusCode =
 				(hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
-					? NLS::Render::RHI::RHIQueueOperationStatusCode::DeviceLost
-					: NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure;
+					? NLS::Render::RHIQueueOperationStatusCode::DeviceLost
+					: NLS::Render::RHIQueueOperationStatusCode::BackendFailure;
 			return { statusCode, message, mayHaveQueuedGpuWork };
 		}
-		NLS::Render::RHI::RHIQueueOperationResult result;
+		NLS::Render::RHIQueueOperationResult result;
 		result.mayHaveQueuedGpuWork = mayHaveQueuedGpuWork;
 		if (presentDesc.signalFence != nullptr)
 		{
@@ -816,7 +845,7 @@ namespace NLS::Render::Backend
 		return result;
 #else
 		(void)presentDesc;
-		return { NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure, "DX12 present is only available on Windows" };
+		return { NLS::Render::RHIQueueOperationStatusCode::BackendFailure, "DX12 present is only available on Windows" };
 #endif
 	}
 }

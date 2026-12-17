@@ -8,17 +8,17 @@
 #include "Rendering/Settings/ELightType.h"
 #include "Components/LightComponent.generated.h"
 
-namespace NLS::Render::Entities
+namespace NLS::Render
 {
     class Light;
 }
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
 /**
  * Base class for any light
  */
-CLASS(NLS_ENGINE_API LightComponent, Scriptable, ComponentMenu("Rendering/Light"), DisallowMultipleComponent) : public Component
+CLASS(NLS_ENGINE_API LightComponent, Scriptable, ComponentMenu("Rendering/Light"), Tag("DisallowMultipleComponent"), Icon("editor.icon.scene.light.point")) : public Component
 {
 public:
     GENERATED_BODY()
@@ -31,15 +31,15 @@ public:
     void OnCreate()override;
 
     FUNCTION(Scriptable)
-    void SetLightType(Render::Settings::ELightType type);
+    void SetLightType(Render::ELightType type);
 
     FUNCTION(Scriptable)
-    Render::Settings::ELightType GetLightType() const;
+    Render::ELightType GetLightType() const;
     /**
      * Returns light data
      */
     FUNCTION()
-    const NLS::Render::Entities::Light* GetData() const;
+    const NLS::Render::Light* GetData() const;
 
     /**
      * Returns light color
@@ -116,7 +116,7 @@ public:
 
 private:
     PROPERTY(DisplayName("Light Type"), Getter(GetLightType), Setter(SetLightType))
-    Render::Settings::ELightType lightType = Render::Settings::ELightType::POINT;
+    Render::ELightType lightType = Render::ELightType::POINT;
     PROPERTY(DisplayName("Color"), Getter(GetColor), Setter(SetColor))
     Maths::Vector3 color{1.0f, 1.0f, 1.0f};
     PROPERTY(DisplayName("Intensity"), Getter(GetIntensity), Setter(SetIntensity))
@@ -131,6 +131,6 @@ private:
     Maths::Vector3 size{1.0f, 1.0f, 1.0f};
 
 protected:
-    Render::Entities::Light* m_data = nullptr;
+    Render::Light* m_data = nullptr;
 };
-} // namespace NLS::Engine::Components
+} // namespace NLS::Engine

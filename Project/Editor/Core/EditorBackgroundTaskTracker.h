@@ -7,7 +7,7 @@
 
 #include <Jobs/JobTypes.h>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
     class EditorBackgroundTaskTracker
     {
@@ -21,22 +21,22 @@ namespace NLS::Editor::Core
 
         bool Track(
             std::function<void()> task,
-            NLS::Base::Jobs::JobPriority priority = NLS::Base::Jobs::JobPriority::Normal);
+            NLS::Base::JobPriority priority = NLS::Base::JobPriority::Normal);
         bool TrackOpportunistic(
             std::function<void()> task,
-            NLS::Base::Jobs::JobPriority priority = NLS::Base::Jobs::JobPriority::Normal);
+            NLS::Base::JobPriority priority = NLS::Base::JobPriority::Normal);
         void StopAndComplete();
 
     private:
         bool Track(
             std::function<void()> task,
             bool warnWhenCapacityReached,
-            NLS::Base::Jobs::JobPriority priority);
+            NLS::Base::JobPriority priority);
         void PruneCompletedLocked();
 
         const size_t m_capacity = 0u;
         const size_t m_hardCapacity = 0u;
-        std::vector<NLS::Base::Jobs::JobHandle> m_trackedTasks;
+        std::vector<NLS::Base::JobHandle> m_trackedTasks;
         std::mutex m_mutex;
         bool m_acceptingTasks = true;
     };

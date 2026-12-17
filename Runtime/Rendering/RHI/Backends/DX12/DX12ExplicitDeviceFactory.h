@@ -12,12 +12,12 @@ struct IDXGIFactory6;
 struct IDXGIAdapter1;
 struct ID3D12Resource;
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 	class RHIDevice;
 }
 
-namespace NLS::Render::Backend
+namespace NLS::Render
 {
 	// Typed NativeHandle variants for DX12 backend
 	// These provide type safety by preventing implicit conversions between different handle types
@@ -41,16 +41,16 @@ namespace NLS::Render::Backend
 		uint64_t ptr = 0;  // GPU descriptor handle
 	};
 
-	NLS_RENDER_API std::shared_ptr<NLS::Render::RHI::RHIDevice> CreateNativeDX12ExplicitDevice(
+	NLS_RENDER_API std::shared_ptr<NLS::Render::RHIDevice> CreateNativeDX12ExplicitDevice(
 		ID3D12Device* device,
 		ID3D12CommandQueue* graphicsQueue,
 		ID3D12CommandQueue* computeQueue,
 		IDXGIFactory6* factory,
 		IDXGIAdapter1* adapter,
-		const NLS::Render::RHI::RHIDeviceCapabilities& capabilities,
+		const NLS::Render::RHIDeviceCapabilities& capabilities,
 		const std::string& vendor,
 		const std::string& hardware);
 
 	// Direct creation - creates DX12 Tier A device without IRenderDevice
-	NLS_RENDER_API std::shared_ptr<NLS::Render::RHI::RHIDevice> CreateDX12RhiDevice(bool debugMode = false);
+	NLS_RENDER_API std::shared_ptr<NLS::Render::RHIDevice> CreateDX12RhiDevice(bool debugMode = false);
 }

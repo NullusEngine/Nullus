@@ -13,6 +13,7 @@
 
 #include "Math/Vector4.h"
 #include "Rendering/Context/RenderFramePacket.h"
+#include "UI/Rendering/UiDrawDataSnapshot.h"
 #include "Rendering/Core/RenderClearValues.h"
 #include "Rendering/Data/DrawableObjectDescriptor.h"
 #include "Rendering/Data/FrameInfo.h"
@@ -23,7 +24,7 @@
 #include "Rendering/RHI/Utils/UploadContext/UploadContext.h"
 #include "RenderDef.h"
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     class RHIBuffer;
     class RHIGraphicsPipeline;
@@ -34,12 +35,11 @@ namespace NLS::Render::RHI
     class RHITextureView;
 }
 
-namespace NLS::Render::UI
+namespace NLS::Render
 {
-    struct UiDrawDataSnapshot;
 }
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
     enum class RenderPassCommandKind : uint8_t
     {
@@ -52,63 +52,65 @@ namespace NLS::Render::Context
         Compute,
         Decal,
         UIOverlay,
+        UIEffect,
         SwapchainOutput,
         ForwardOpaqueDepth,
         ForwardOpaqueColor
     };
 
     inline constexpr const char kUIOverlayRenderPassDebugName[] = "RHIFrameGraph::UIOverlay";
+    inline constexpr const char kUIEffectRenderPassDebugName[] = "RHIFrameGraph::UIEffect";
     inline constexpr const char kSwapchainOutputRenderPassDebugName[] = "RHIFrameGraph::SwapchainOutput";
 
     struct NLS_RENDER_API RecordedDrawCommandInput
     {
-        std::shared_ptr<RHI::RHIGraphicsPipeline> pipeline;
-        std::shared_ptr<RHI::RHIBindingSet> frameBindingSet;
-        std::shared_ptr<RHI::RHIBindingSet> objectBindingSet;
-        std::shared_ptr<RHI::RHIBindingSet> passBindingSet;
-        std::shared_ptr<RHI::RHIBindingSet> materialBindingSet;
-        std::shared_ptr<RHI::RHIMesh> mesh;
+        std::shared_ptr<RHIGraphicsPipeline> pipeline;
+        std::shared_ptr<RHIBindingSet> frameBindingSet;
+        std::shared_ptr<RHIBindingSet> objectBindingSet;
+        std::shared_ptr<RHIBindingSet> passBindingSet;
+        std::shared_ptr<RHIBindingSet> materialBindingSet;
+        std::shared_ptr<RHIMesh> mesh;
         uint32_t instanceCount = 0u;
         uint32_t vertexStart = 0u;
         uint32_t vertexCount = 0u;
-        Data::ObjectDrawConstants objectConstants;
+        ObjectDrawConstants objectConstants;
         bool usesObjectIndex = false;
         bool objectBindingImmutable = false;
-        std::shared_ptr<RHI::RHIBuffer> indirectArguments;
+        std::shared_ptr<RHIBuffer> indirectArguments;
         uint64_t indirectArgumentOffset = 0;
         // Strong owners include immutable particle frames and their device lifetime.
         std::shared_ptr<const void> resourceOwner;
         // Shared submission order for transparent mesh, Sprite and VFX streams.
-        std::optional<Sprites::SpriteSortKey> transparentSortKey;
+        std::optional<SpriteSortKey> transparentSortKey;
     };
 
     struct NLS_RENDER_API RecordedComputeBindingSetInput
     {
         uint32_t setIndex = 0u;
-        std::shared_ptr<RHI::RHIBindingSet> bindingSet;
+        std::shared_ptr<RHIBindingSet> bindingSet;
     };
 
     struct NLS_RENDER_API BufferVisibilityTransition
     {
-        std::shared_ptr<RHI::RHIBuffer> buffer;
-        RHI::ResourceState before = RHI::ResourceState::Unknown;
-        RHI::ResourceState after = RHI::ResourceState::Unknown;
-        RHI::PipelineStageMask sourceStages = RHI::PipelineStageMask::None;
-        RHI::PipelineStageMask destinationStages = RHI::PipelineStageMask::None;
-        RHI::AccessMask sourceAccess = RHI::AccessMask::None;
-        RHI::AccessMask destinationAccess = RHI::AccessMask::None;
+        std::shared_ptr<RHIBuffer> buffer;
+        ResourceState before = ResourceState::Unknown;
+        ResourceState after = ResourceState::Unknown;
+        PipelineStageMask sourceStages = PipelineStageMask::None;
+        PipelineStageMask destinationStages = PipelineStageMask::None;
+        AccessMask sourceAccess = AccessMask::None;
+        AccessMask destinationAccess = AccessMask::None;
     };
 
     struct NLS_RENDER_API TextureVisibilityTransition
     {
-        std::shared_ptr<RHI::RHITexture> texture;
-        RHI::RHISubresourceRange subresourceRange{};
-        RHI::ResourceState before = RHI::ResourceState::Unknown;
-        RHI::ResourceState after = RHI::ResourceState::Unknown;
-        RHI::PipelineStageMask sourceStages = RHI::PipelineStageMask::None;
-        RHI::PipelineStageMask destinationStages = RHI::PipelineStageMask::None;
-        RHI::AccessMask sourceAccess = RHI::AccessMask::None;
-        RHI::AccessMask destinationAccess = RHI::AccessMask::None;
+        std::shared_ptr<RHITexture> texture;
+        RHISubresourceRange subresourceRange{};
+        ResourceState before = ResourceState::Unknown;
+        ResourceState after = ResourceState::Unknown;
+        PipelineStageMask sourceStages = PipelineStageMask::None;
+        PipelineStageMask destinationStages = PipelineStageMask::None;
+        AccessMask sourceAccess = AccessMask::None;
+        AccessMask destinationAccess = AccessMask::None;
         bool useTrackedBeforeState = false;
     };
 
@@ -120,52 +122,52 @@ namespace NLS::Render::Context
 
     struct NLS_RENDER_API BufferResourceAccess
     {
-        std::shared_ptr<RHI::RHIBuffer> buffer;
+        std::shared_ptr<RHIBuffer> buffer;
         ResourceAccessMode mode = ResourceAccessMode::Read;
-        RHI::ResourceState state = RHI::ResourceState::Unknown;
-        RHI::PipelineStageMask stages = RHI::PipelineStageMask::None;
-        RHI::AccessMask access = RHI::AccessMask::None;
+        ResourceState state = ResourceState::Unknown;
+        PipelineStageMask stages = PipelineStageMask::None;
+        AccessMask access = AccessMask::None;
     };
 
     struct NLS_RENDER_API TextureResourceAccess
     {
-        std::shared_ptr<RHI::RHITexture> texture;
-        RHI::RHISubresourceRange subresourceRange{};
+        std::shared_ptr<RHITexture> texture;
+        RHISubresourceRange subresourceRange{};
         ResourceAccessMode mode = ResourceAccessMode::Read;
-        RHI::ResourceState state = RHI::ResourceState::Unknown;
-        RHI::PipelineStageMask stages = RHI::PipelineStageMask::None;
-        RHI::AccessMask access = RHI::AccessMask::None;
+        ResourceState state = ResourceState::Unknown;
+        PipelineStageMask stages = PipelineStageMask::None;
+        AccessMask access = AccessMask::None;
     };
 
     struct NLS_RENDER_API RecordedComputeDispatchInput
     {
         std::string debugName;
-        std::shared_ptr<RHI::RHIComputePipeline> pipeline;
+        std::shared_ptr<RHIComputePipeline> pipeline;
         std::vector<RecordedComputeBindingSetInput> bindingSets;
         uint32_t groupCountX = 1u;
         uint32_t groupCountY = 1u;
         uint32_t groupCountZ = 1u;
-        std::vector<std::shared_ptr<RHI::RHIBuffer>> shaderReadBuffersBefore;
-        std::vector<std::shared_ptr<RHI::RHIBuffer>> shaderWriteBuffersBefore;
-        std::vector<std::shared_ptr<RHI::RHIBuffer>> uavBarrierBuffersBefore;
-        std::vector<std::shared_ptr<RHI::RHIBuffer>> uavBarrierBuffersAfter;
-        std::vector<std::shared_ptr<RHI::RHIBuffer>> shaderReadBuffersAfter;
+        std::vector<std::shared_ptr<RHIBuffer>> shaderReadBuffersBefore;
+        std::vector<std::shared_ptr<RHIBuffer>> shaderWriteBuffersBefore;
+        std::vector<std::shared_ptr<RHIBuffer>> uavBarrierBuffersBefore;
+        std::vector<std::shared_ptr<RHIBuffer>> uavBarrierBuffersAfter;
+        std::vector<std::shared_ptr<RHIBuffer>> shaderReadBuffersAfter;
         std::vector<BufferVisibilityTransition> exportedBufferVisibilityTransitions;
         std::vector<BufferResourceAccess> bufferResourceAccesses;
         std::vector<TextureResourceAccess> textureResourceAccesses;
         std::vector<TextureVisibilityTransition> textureVisibilityTransitionsBefore;
         std::vector<TextureVisibilityTransition> exportedTextureVisibilityTransitions;
-        std::shared_ptr<RHI::UploadContext> uploadContext;
-        std::vector<RHI::UploadTextureRequest> textureUploadsBefore;
-        std::shared_ptr<RHI::RHIBuffer> indirectArguments;
+        std::shared_ptr<UploadContext> uploadContext;
+        std::vector<UploadTextureRequest> textureUploadsBefore;
+        std::shared_ptr<RHIBuffer> indirectArguments;
         uint64_t indirectArgumentOffset = 0;
         std::shared_ptr<const void> resourceOwner;
         std::vector<TextureVisibilityTransition> textureCopyTransitionsBefore;
-        std::vector<RHI::RHITextureCopyDesc> textureCopiesAfter;
-        std::shared_ptr<RHI::RHITimestampQuery> timestampBegin, timestampEnd;
+        std::vector<RHITextureCopyDesc> textureCopiesAfter;
+        std::shared_ptr<RHITimestampQuery> timestampBegin, timestampEnd;
     };
 
-    NLS_RENDER_API uint64_t RecordComputeDispatchInputs(RHI::RHICommandBuffer& commandBuffer,
+    NLS_RENDER_API uint64_t RecordComputeDispatchInputs(RHICommandBuffer& commandBuffer,
         const std::vector<RecordedComputeDispatchInput>& dispatchInputs, bool recordShaderReadBarriers = true);
 
     enum class QueueDependencyPolicy : uint8_t
@@ -204,15 +206,15 @@ namespace NLS::Render::Context
     struct NLS_RENDER_API RenderPassCommandInput
     {
         RenderPassCommandKind kind = RenderPassCommandKind::Opaque;
-        RHI::QueueType queueType = RHI::QueueType::Graphics;
+        QueueType queueType = QueueType::Graphics;
         QueueDependencyPolicy queueDependencyPolicy = QueueDependencyPolicy::Previous;
         std::optional<uint64_t> dependencySourceWorkUnitIndex;
         bool requiresDependencyVisibility = false;
         std::string debugName;
         uint64_t drawCount = 0u;
-        std::shared_ptr<const UI::UiDrawDataSnapshot> uiDrawDataSnapshot;
-        std::shared_ptr<RHI::RHIGraphicsPipeline> outputPipeline;
-        std::shared_ptr<RHI::RHIBindingSet> outputBindingSet;
+        std::shared_ptr<const NLS::UI::UiDrawDataSnapshot> uiDrawDataSnapshot;
+        std::shared_ptr<RHIGraphicsPipeline> outputPipeline;
+        std::shared_ptr<RHIBindingSet> outputBindingSet;
         std::vector<RecordedDrawCommandInput> recordedDrawCommands;
         // On a graphics pass these execute on its graphics command buffer before BeginRenderPass.
         // Such passes are kept whole; child command recording and draw slicing are disabled.
@@ -224,7 +226,7 @@ namespace NLS::Render::Context
         uint32_t renderWidth = 0u;
         uint32_t renderHeight = 0u;
         std::optional<Maths::Vector4> outputViewport;
-        Maths::Vector4 clearColorValue = Core::DefaultOpaqueClearColor();
+        Maths::Vector4 clearColorValue = DefaultOpaqueClearColor();
         bool clearColor = false;
         bool clearDepth = false;
         bool clearStencil = false;
@@ -237,9 +239,9 @@ namespace NLS::Render::Context
         std::vector<TextureVisibilityTransition> textureVisibilityTransitions;
         std::vector<BufferVisibilityTransition> exportedBufferVisibilityTransitions;
         std::vector<TextureVisibilityTransition> exportedTextureVisibilityTransitions;
-        std::vector<std::shared_ptr<RHI::RHITexture>> gbufferTextures;
-        std::vector<std::shared_ptr<RHI::RHITextureView>> colorAttachmentViews;
-        std::shared_ptr<RHI::RHITextureView> depthStencilAttachmentView;
+        std::vector<std::shared_ptr<RHITexture>> gbufferTextures;
+        std::vector<std::shared_ptr<RHITextureView>> colorAttachmentViews;
+        std::shared_ptr<RHITextureView> depthStencilAttachmentView;
         uint64_t readbackTextureGeneration = 0u;
     };
 
@@ -282,7 +284,7 @@ namespace NLS::Render::Context
         uint64_t workUnitIndex = 0u;
         uint64_t submissionOrder = 0u;
         std::string debugName;
-        RHI::QueueType queueType = RHI::QueueType::Graphics;
+        QueueType queueType = QueueType::Graphics;
         uint64_t drawCommandCount = 0u;
         uint64_t recordedDrawCommandCount = 0u;
         bool eligibleForParallelRecording = false;
@@ -334,7 +336,7 @@ namespace NLS::Render::Context
         uint64_t sceneId = 0u;
         uint64_t primitiveCount = 0u;
         uint64_t visiblePrimitiveCount = 0u;
-        std::array<uint64_t, Data::kLargeSceneCullReasonCount> reasonCounts {};
+        std::array<uint64_t, kLargeSceneCullReasonCount> reasonCounts {};
         std::vector<LargeSceneCullReasonDebugEntry> entries;
     };
 
@@ -356,8 +358,8 @@ namespace NLS::Render::Context
     struct NLS_RENDER_API PostSubmitBufferReadbackState
     {
         mutable std::mutex mutex;
-        std::shared_ptr<RHI::RHICompletionToken> completion;
-        RHI::RHIReadbackStatusCode resultCode = RHI::RHIReadbackStatusCode::InvalidArgument;
+        std::shared_ptr<RHICompletionToken> completion;
+        RHIReadbackStatusCode resultCode = RHIReadbackStatusCode::InvalidArgument;
         std::string resultMessage;
         bool beginAttempted = false;
         bool beginInProgress = false;
@@ -367,7 +369,7 @@ namespace NLS::Render::Context
     struct NLS_RENDER_API PostSubmitBufferReadbackRequest
     {
         // Caller owns source-state correctness and must keep destination storage alive until Poll() completes.
-        RHI::RHIBufferReadbackDesc desc;
+        RHIBufferReadbackDesc desc;
         std::shared_ptr<PostSubmitBufferReadbackState> state;
         std::shared_ptr<void> destinationKeepAlive;
         bool waitForLastComputeQueueCompletion = false;
@@ -377,12 +379,15 @@ namespace NLS::Render::Context
     {
         uint64_t frameId = 0u;
         bool targetsSwapchain = true;
+        // The swapchain this frame renders and presents to, carried from the queued frame packet so
+        // the render thread never has to consult a mutable "active window" while it executes.
+        std::shared_ptr<RHISwapchain> targetSwapchain;
         bool hasVisibleDraws = false;
         bool hasLightingData = false;
         bool frameDataReady = false;
         bool objectDataReady = false;
         bool lightingDataReady = false;
-        Maths::Vector4 clearColorValue = Core::DefaultOpaqueClearColor();
+        Maths::Vector4 clearColorValue = DefaultOpaqueClearColor();
         bool clearColorBuffer = true;
         bool clearDepthBuffer = true;
         bool clearStencilBuffer = true;
@@ -419,11 +424,11 @@ namespace NLS::Render::Context
         bool containsComputeDispatchInputs = false;
         std::vector<RecordedComputeDispatchInput> computeDispatchInputs;
         std::vector<RecordedDrawCommandInput> recordedDrawCommands;
-        std::shared_ptr<const UI::UiDrawDataSnapshot> uiDrawDataSnapshot;
+        std::shared_ptr<const NLS::UI::UiDrawDataSnapshot> uiDrawDataSnapshot;
         std::vector<uint64_t> uiReferencedTextureIdentities;
         uint64_t uiOverlayPresentationInvalidationGeneration = 0u;
-        std::vector<std::shared_ptr<RHI::RHITexture>> extractedTextures;
-        std::shared_ptr<RHI::RHITexture> preferredReadbackTexture;
+        std::vector<std::shared_ptr<RHITexture>> extractedTextures;
+        std::shared_ptr<RHITexture> preferredReadbackTexture;
         uint64_t preferredReadbackTextureGeneration = 0u;
         std::vector<PostSubmitBufferReadbackRequest> postSubmitBufferReadbacks;
         std::vector<PostSubmitTextureReadbackRequest> postSubmitTextureReadbacks;
@@ -431,8 +436,8 @@ namespace NLS::Render::Context
         uint64_t externalSceneOutputIdentity = 0u;
         std::vector<uint64_t> externalSceneOutputIdentities;
         uint32_t externalSceneOutputTextureCount = 0u;
-        std::shared_ptr<RHI::RHITextureView> externalSceneOutputColorView;
-        std::shared_ptr<RHI::RHITextureView> externalSceneOutputDepthView;
+        std::shared_ptr<RHITextureView> externalSceneOutputColorView;
+        std::shared_ptr<RHITextureView> externalSceneOutputDepthView;
     };
 
     using RenderSceneBuildCommand = std::function<RenderScenePackage(size_t)>;

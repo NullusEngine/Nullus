@@ -18,32 +18,32 @@
 
 #include "EngineDef.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 class Shader;
 }
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 class RHIDevice;
 }
 
-namespace NLS::Render::Data
+namespace NLS::Render
 {
 struct DrawableObjectDescriptor;
 }
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
-class NLS_ENGINE_API EngineFrameObjectBindingProvider final : public NLS::Render::Core::FrameObjectBindingProvider
+class NLS_ENGINE_API EngineFrameObjectBindingProvider final : public NLS::Render::FrameObjectBindingProvider
 {
 public:
-    explicit EngineFrameObjectBindingProvider(NLS::Render::Core::CompositeRenderer& renderer);
+    explicit EngineFrameObjectBindingProvider(NLS::Render::CompositeRenderer& renderer);
     bool TryReservePreparedFrameResourcesUntil(
         std::chrono::steady_clock::time_point retirementDeadline);
     void PrepareRenderScenePackage(
-        const NLS::Render::Context::RenderFramePacket& packet,
-        NLS::Render::Context::RenderScenePackage& package) const;
+        const NLS::Render::RenderFramePacket& packet,
+        NLS::Render::RenderScenePackage& package) const;
 
     /**
      * Binds every provider capture entry point to one frame slot. Delayed paths
@@ -76,25 +76,25 @@ public:
 
 protected:
     PreparationState& ActivePreparationState() const override;
-    void OnBeginFrame(const NLS::Render::Data::FrameDescriptor& frameDescriptor) override;
+    void OnBeginFrame(const NLS::Render::FrameDescriptor& frameDescriptor) override;
     void OnEndFrame() override;
     bool OnTryReservePreparedFrameResources() override;
     void OnReleaseReservedPreparedFrameResources() override;
     bool OnHasReservedPreparedFrameResources() const override;
-    bool OnPrepareDraw(PipelineState& pso, const NLS::Render::Entities::Drawable& drawable) override;
+    bool OnPrepareDraw(PipelineState& pso, const NLS::Render::Drawable& drawable) override;
     void OnPrepareExplicitDraw(
-        NLS::Render::RHI::RHICommandBuffer& commandBuffer,
+        NLS::Render::RHICommandBuffer& commandBuffer,
         PipelineState& pso,
-        const NLS::Render::Entities::Drawable& drawable) override;
+        const NLS::Render::Drawable& drawable) override;
     bool OnCaptureFrameBindingSet(
-        std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& outBindingSet) override;
+        std::shared_ptr<NLS::Render::RHIBindingSet>& outBindingSet) override;
     bool OnCapturePreparedObjectBindingSet(
         PipelineState& pso,
-        const NLS::Render::Entities::Drawable& drawable,
+        const NLS::Render::Drawable& drawable,
         PreparedBindingSets& outBindings) override;
     bool OnCapturePreparedBindingSets(
         PipelineState& pso,
-        const NLS::Render::Entities::Drawable& drawable,
+        const NLS::Render::Drawable& drawable,
         PreparedBindingSets& outBindings) override;
 
 private:
@@ -109,15 +109,23 @@ private:
      */
     struct FrameCaptureState
     {
+        struct CachedFrameBinding
+        {
+            std::shared_ptr<NLS::Render::RHIBindingSet> binding;
+            std::shared_ptr<NLS::Render::RHIBuffer> buffer;
+            uint64_t deviceIdentity = 0u;
+        };
         PreparationState preparation;
-        std::unique_ptr<NLS::Render::Buffers::UniformBuffer> frameConstants;
-        std::unique_ptr<NLS::Render::Buffers::UniformBuffer> objectConstantsBuffer;
-        std::unique_ptr<NLS::Render::Buffers::UniformBuffer> objectConstantsAltBuffer;
-        std::shared_ptr<NLS::Render::RHI::RHIBindingSet> frameBindingSet;
-        std::shared_ptr<NLS::Render::RHI::RHIBindingSet> legacyObjectBindingSet;
-        std::shared_ptr<NLS::Render::RHI::RHIBindingSet> deferredFrameBindingSet;
-        std::shared_ptr<NLS::Render::RHI::RHIBindingSet> deferredLegacyObjectBindingSet;
-        NLS::Render::Data::ObjectDrawConstants currentDrawObjectConstants;
+        std::unique_ptr<NLS::Render::UniformBuffer> frameConstants;
+        std::unique_ptr<NLS::Render::UniformBuffer> objectConstantsBuffer;
+        std::unique_ptr<NLS::Render::UniformBuffer> objectConstantsAltBuffer;
+        std::shared_ptr<NLS::Render::RHIBindingSet> frameBindingSet;
+        std::shared_ptr<NLS::Render::RHIBindingSet> legacyObjectBindingSet;
+        std::shared_ptr<NLS::Render::RHIBindingSet> deferredFrameBindingSet;
+        std::shared_ptr<NLS::Render::RHIBindingSet> deferredLegacyObjectBindingSet;
+        std::vector<CachedFrameBinding> frameBindingCache;
+        uint64_t frameBindingDeviceIdentity = 0u;
+        NLS::Render::ObjectDrawConstants currentDrawObjectConstants;
         uint64_t lastFrameGeneration = 0u;
         bool frameBindingSetDirty = true;
         bool legacyObjectBindingSetDirty = true;
@@ -129,9 +137,19 @@ private:
         bool useAltObjectBuffer = false;
     };
 
+    /** @brief Maps the calling thread to stable capture storage for the bound frame. */
+    struct BoundCaptureSlot;
+
     static void ResetCaptureStateBindings(FrameCaptureState& captureState);
     void ActivateCaptureStateForCurrentFrame(FrameCaptureState& captureState);
-    FrameCaptureState& CaptureStateForSlot(size_t slotIndex);
+
+    /**
+     * @brief Resolves per-slot storage without replacing frozen state during a delayed capture.
+     * @param slotIndex Frame resource slot.
+     * @param binding True when binding an already captured frame.
+     * @return Stable storage owned by this provider.
+     */
+    FrameCaptureState& CaptureStateForSlot(size_t slotIndex, bool binding = false);
     FrameCaptureState* TryResolveActiveCaptureState(
         std::optional<std::chrono::steady_clock::time_point> retirementDeadline = std::nullopt);
     FrameCaptureState& ActiveCaptureState();
@@ -150,20 +168,20 @@ private:
     bool EnsureObjectDataBufferCapacity(ObjectDataFrameSlot& slot, uint32_t objectIndex);
     bool EnsureIndirectionBufferCapacity(ObjectDataFrameSlot& slot, uint32_t lastIndex);
     bool EnsureLegacyObjectConstantsCapacity(ObjectDataFrameSlot& slot, size_t requiredBlockCount);
-    std::shared_ptr<NLS::Render::RHI::RHIBindingLayout> ResolveObjectDataBindingLayout(
+    std::shared_ptr<NLS::Render::RHIBindingLayout> ResolveObjectDataBindingLayout(
         const bool usesInstanceIndirection,
         uint64_t deviceIdentity);
-    std::shared_ptr<NLS::Render::RHI::RHIBindingSet> RefreshExplicitIndexedObjectBindingSet(ObjectDataFrameSlot& slot);
+    std::shared_ptr<NLS::Render::RHIBindingSet> RefreshExplicitIndexedObjectBindingSet(ObjectDataFrameSlot& slot);
     void OnDeferredReset();
     bool TryPrepareIndexedObjectData(
-        const NLS::Render::Entities::Drawable& drawable,
-        const NLS::Render::Data::DrawableObjectDescriptor& descriptor,
+        const NLS::Render::Drawable& drawable,
+        const NLS::Render::DrawableObjectDescriptor& descriptor,
         FrameCaptureState& captureState,
         uint32_t* preparedObjectIndex = nullptr);
     bool PreparedShaderRequiresIndexedObjectData() const;
-    bool ShaderRequiresIndexedObjectData(const NLS::Render::Resources::Shader& shader) const;
+    bool ShaderRequiresIndexedObjectData(const NLS::Render::Shader& shader) const;
     bool PreparedShaderUsesInstanceObjectIndirection() const;
-    bool ShaderUsesInstanceObjectIndirection(const NLS::Render::Resources::Shader& shader) const;
+    bool ShaderUsesInstanceObjectIndirection(const NLS::Render::Shader& shader) const;
     /** How many legacy object bindings were served by the per-frame constants ring. */
     uint64_t GetLegacyObjectConstantsRingHitCount() const override
     {
@@ -176,14 +194,14 @@ private:
     }
 
     std::chrono::high_resolution_clock::time_point m_startTime;
-    std::unique_ptr<NLS::Render::Buffers::UniformBuffer> m_engineBuffer;
-    std::unique_ptr<NLS::Render::Buffers::UniformBuffer> m_hlslFrameBuffer;
-    std::unique_ptr<NLS::Render::Buffers::UniformBuffer> m_hlslObjectBuffer;
-    std::unique_ptr<NLS::Render::Buffers::UniformBuffer> m_hlslObjectBufferAlt;
-    std::shared_ptr<NLS::Render::RHI::RHIDevice> m_explicitDevice;
-    std::shared_ptr<NLS::Render::RHI::RHIBindingLayout> m_objectDataBindingLayout;
+    std::unique_ptr<NLS::Render::UniformBuffer> m_engineBuffer;
+    std::unique_ptr<NLS::Render::UniformBuffer> m_hlslFrameBuffer;
+    std::unique_ptr<NLS::Render::UniformBuffer> m_hlslObjectBuffer;
+    std::unique_ptr<NLS::Render::UniformBuffer> m_hlslObjectBufferAlt;
+    std::shared_ptr<NLS::Render::RHIDevice> m_explicitDevice;
+    std::shared_ptr<NLS::Render::RHIBindingLayout> m_objectDataBindingLayout;
     uint64_t m_objectDataBindingLayoutDeviceIdentity = 0u;
-    std::shared_ptr<NLS::Render::RHI::RHIBindingLayout> m_legacyObjectDataBindingLayout;
+    std::shared_ptr<NLS::Render::RHIBindingLayout> m_legacyObjectDataBindingLayout;
     uint64_t m_legacyObjectDataBindingLayoutDeviceIdentity = 0u;
     uint64_t m_cachedObjectDataDeviceIdentity = 0u;
     bool m_preparedFrameObjectDataSlotUnavailable = false;
@@ -205,17 +223,17 @@ private:
     {
         struct RevisionMetadata
         {
-            NLS::Render::Data::StaticDrawSceneIdentity stableSceneIdentity;
+            NLS::Render::StaticDrawSceneIdentity stableSceneIdentity;
             uint64_t transformRevision = 0u;
-            uint32_t objectIndex = NLS::Render::Data::DrawableObjectDescriptor::kInvalidObjectIndex;
+            uint32_t objectIndex = NLS::Render::DrawableObjectDescriptor::kInvalidObjectIndex;
             uint32_t objectCount = 0u;
             bool valid = false;
         };
 
-        std::shared_ptr<NLS::Render::RHI::RHIBuffer> buffer;
-        std::shared_ptr<NLS::Render::RHI::RHIBuffer> indirectBuffer;
-        std::shared_ptr<NLS::Render::RHI::RHIBindingSet> bindingSet;
-        std::shared_ptr<NLS::Render::RHI::RHIBindingSet> deferredBindingSet;
+        std::shared_ptr<NLS::Render::RHIBuffer> buffer;
+        std::shared_ptr<NLS::Render::RHIBuffer> indirectBuffer;
+        std::shared_ptr<NLS::Render::RHIBindingSet> bindingSet;
+        std::shared_ptr<NLS::Render::RHIBindingSet> deferredBindingSet;
         /**
          * Per-frame ring holding one object-constant block per captured draw.
          *
@@ -227,8 +245,8 @@ private:
          * own offset. The ring is owned by the frame slot, so the fence that
          * retires the slot is also what makes the contents reusable.
          */
-        std::shared_ptr<NLS::Render::RHI::RHIBuffer> legacyObjectConstantsBuffer;
-        std::vector<std::shared_ptr<NLS::Render::RHI::RHIBindingSet>> legacyObjectConstantsBindings;
+        std::shared_ptr<NLS::Render::RHIBuffer> legacyObjectConstantsBuffer;
+        std::vector<std::shared_ptr<NLS::Render::RHIBindingSet>> legacyObjectConstantsBindings;
         uint64_t legacyObjectConstantsDeviceIdentity = 0u;
         size_t legacyObjectConstantsCapacity = 0u;
         size_t legacyObjectConstantsCursor = 0u;

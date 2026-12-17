@@ -1,4 +1,7 @@
 #include "VSCodeConfigurationGenerator.h"
+#include "Core/Filesystem/FileSystem.h"
+
+#include "Core/Filesystem/FileSystemQuery.h"
 
 #include <Json/json.hpp>
 
@@ -7,7 +10,7 @@
 #include <iterator>
 #include <system_error>
 
-namespace NLS::Editor::Debug
+namespace NLS::Editor
 {
 namespace
 {
@@ -203,16 +206,17 @@ VSCodeConfigurationResult GenerateVSCodeConfiguration(
     }
     const auto vscodeDirectory = normalizedRoot / ".vscode";
     std::error_code error;
-    std::filesystem::create_directories(vscodeDirectory, error);
-    if (error)
+    std::string directoryDiagnostics;
+    if (!NLS::Core::GetFileSystem().CreatePath(vscodeDirectory.string(), &directoryDiagnostics))
+
     {
-        result.errorMessage = "Unable to create " + vscodeDirectory.string() + ": " + error.message();
+        result.errorMessage = "Unable to create " + vscodeDirectory.string() + ": " + directoryDiagnostics;
         return result;
     }
 
     const auto launchPath = vscodeDirectory / "launch.json";
     Json launch = Json::object();
-    if (std::filesystem::exists(launchPath))
+    if (NLS::Core::FilesystemQuery::Exists(launchPath).value)
     {
         if (!ReadJsonc(launchPath, launch) || !launch.is_object())
         {
@@ -252,7 +256,7 @@ VSCodeConfigurationResult GenerateVSCodeConfiguration(
 
     const auto extensionsPath = vscodeDirectory / "extensions.json";
     Json extensions = Json::object();
-    if (std::filesystem::exists(extensionsPath))
+    if (NLS::Core::FilesystemQuery::Exists(extensionsPath).value)
     {
         if (!ReadJsonc(extensionsPath, extensions) || !extensions.is_object())
         {
@@ -290,3 +294,5 @@ VSCodeConfigurationResult GenerateVSCodeConfiguration(
     return result;
 }
 }
+
+

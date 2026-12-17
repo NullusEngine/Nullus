@@ -1,3 +1,4 @@
+#include "UI/Rendering/UiDrawDataSnapshot.h"
 #include <Debug/Assertion.h>
 #include <Debug/Logger.h>
 #include <Core/ServiceLocator.h>
@@ -29,6 +30,7 @@
 #include "Rendering/RHI/Core/RHIResource.h"
 #include "Rendering/RHI/Core/RHISubresourceRangeUtils.h"
 #include "Rendering/RHI/Core/RHISwapchain.h"
+#include "Windowing/Window.h"
 #include "Rendering/RHI/BindingPointMap.h"
 #include "Rendering/RHI/RHITypes.h"
 #include "Rendering/RHI/Utils/DescriptorAllocator/DescriptorAllocator.h"
@@ -36,6 +38,8 @@
 #include "Rendering/RHI/Utils/ResourceStateTracker/ResourceStateTracker.h"
 #include "Rendering/RHI/Utils/UploadContext/UploadContext.h"
 #include "Rendering/FrameGraph/ExternalResourceBridge.h"
+#include "Rendering/Context/FrameDebugCapture.h"
+#include "Rendering/Context/RhiCommandListRecorder.h"
 #include "Rendering/FrameGraph/FrameGraphExecutionContext.h"
 #include "Rendering/Context/DriverAccess.h"
 #include "Rendering/Context/Driver.h"
@@ -51,18 +55,18 @@
 #include "Rendering/Settings/GraphicsBackendUtils.h"
 #include "Rendering/Tooling/RenderDocCaptureController.h"
 
-NLS::Render::Context::MeshRuntimeUploadResult::MeshRuntimeUploadResult() = default;
-NLS::Render::Context::MeshRuntimeUploadResult::~MeshRuntimeUploadResult() = default;
-NLS::Render::Context::MeshRuntimeUploadResult::MeshRuntimeUploadResult(
+NLS::Render::MeshRuntimeUploadResult::MeshRuntimeUploadResult() = default;
+NLS::Render::MeshRuntimeUploadResult::~MeshRuntimeUploadResult() = default;
+NLS::Render::MeshRuntimeUploadResult::MeshRuntimeUploadResult(
     MeshRuntimeUploadResult&&) noexcept = default;
-NLS::Render::Context::MeshRuntimeUploadResult&
-NLS::Render::Context::MeshRuntimeUploadResult::operator=(MeshRuntimeUploadResult&&) noexcept = default;
+NLS::Render::MeshRuntimeUploadResult&
+NLS::Render::MeshRuntimeUploadResult::operator=(MeshRuntimeUploadResult&&) noexcept = default;
 #include "Rendering/Resources/IMesh.h"
 #include "Rendering/Resources/IndexedObjectDataShaderSupport.h"
 #include "Rendering/Resources/Material.h"
 #include "Rendering/Utils/Conversions.h"
 
-namespace NLS::Render::Settings
+namespace NLS::Render
 {
 namespace
 {
@@ -80,14 +84,14 @@ NLS_RENDER_API void SetThreadDiagnosticsSettings(const EngineDiagnosticsSettings
 }
 }
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
 namespace
 {
     constexpr const char* kDriverTelemetryDelimiter = " | driver: ";
 
     bool PipelineRequiresBindingSet(
-        const RHI::RHIGraphicsPipelineDesc& pipelineDesc,
+        const RHIGraphicsPipelineDesc& pipelineDesc,
         const uint32_t setIndex)
     {
         if (pipelineDesc.pipelineLayout == nullptr)
@@ -271,7 +275,7 @@ namespace
 
     void RememberCompletedReadbackTexture(
         DriverImpl& impl,
-        const std::shared_ptr<Render::RHI::RHITexture>& texture,
+        const std::shared_ptr<Render::RHITexture>& texture,
         uint64_t generation = 0u)
     {
         std::lock_guard lock(impl.completedReadbackTextureMutex);
@@ -335,7 +339,7 @@ namespace
 
     bool HasRememberedReadbackTexture(
         const DriverImpl& impl,
-        const std::shared_ptr<Render::RHI::RHITexture>& texture)
+        const std::shared_ptr<Render::RHITexture>& texture)
     {
         std::lock_guard lock(impl.completedReadbackTextureMutex);
         if (impl.completedReadbackTexture == texture)
@@ -352,7 +356,7 @@ namespace
 
     bool HasRememberedReadbackTexture(
         const DriverImpl& impl,
-        const std::shared_ptr<Render::RHI::RHITexture>& texture,
+        const std::shared_ptr<Render::RHITexture>& texture,
         const uint64_t generation)
     {
         if (generation == 0u)
@@ -376,14 +380,17 @@ namespace
 
     void ForgetRememberedReadbackTexture(
         DriverImpl& impl,
-        const std::shared_ptr<Render::RHI::RHITexture>& texture)
+        const std::shared_ptr<Render::RHITexture>& texture)
     {
         if (texture == nullptr)
             return;
 
         std::lock_guard lock(impl.completedReadbackTextureMutex);
         if (impl.completedReadbackTexture == texture)
+        {
             impl.completedReadbackTexture.reset();
+            impl.completedReadbackTextureGeneration = 0u;
+        }
 
         impl.completedReadbackTextureHistory.erase(
             std::remove_if(
@@ -584,11 +591,11 @@ namespace
 
     bool ShouldLogThreadedRenderingDiagnostics()
     {
-        return Render::Settings::GetThreadDiagnosticsSettings().logRenderDrawPath;
+        return Render::GetThreadDiagnosticsSettings().logRenderDrawPath;
     }
 
     void AppendTextureVisibilityTransitionBarrier(
-        Render::RHI::RHIBarrierDesc& barriers,
+        Render::RHIBarrierDesc& barriers,
         const TextureVisibilityTransition& transition)
     {
         if (transition.texture == nullptr)
@@ -620,12 +627,29 @@ namespace
         NLS_LOG_WARNING(message.c_str());
     }
 
+    void AttachFrameDebugMetadata(RHICommandBuffer& buffer, std::function<void()> annotate)
+    {
+        if (auto* recorder = dynamic_cast<RhiCommandListRecorder*>(&buffer))
+            recorder->RecordFrameDebugAnnotation(std::move(annotate));
+        else
+            annotate();
+    }
+
+    void AppendFrameDebugCommand(RHICommandBuffer& buffer, FrameReplayCommand command)
+    {
+        if (FrameDebugCaptureStore::Instance().IsCapturing())
+        {
+            AttachFrameDebugMetadata(buffer, [command = std::move(command)]() mutable
+                                     { FrameDebugCaptureStore::Instance().AppendReplayCommand(std::move(command)); });
+        }
+    }
+
     bool BeginPassCommandPlan(
-        Render::RHI::RHICommandBuffer& commandBuffer,
-        const std::shared_ptr<Render::RHI::RHITextureView>& swapchainBackbufferView,
-        const std::shared_ptr<Render::RHI::RHITextureView>& swapchainDepthStencilView,
+        Render::RHICommandBuffer& commandBuffer,
+        const std::shared_ptr<Render::RHITextureView>& swapchainBackbufferView,
+        const std::shared_ptr<Render::RHITextureView>& swapchainDepthStencilView,
         const RenderPassCommandInput& input,
-        Render::RHI::RHIFrameContext* frameContext = nullptr)
+        Render::RHIFrameContext* frameContext = nullptr)
     {
         if (!commandBuffer.IsRecording())
         {
@@ -641,7 +665,7 @@ namespace
             frameContext != nullptr &&
             frameContext->resourceStateTracker != nullptr;
 
-        Render::RHI::RHIRenderPassDesc renderPassDesc;
+        Render::RHIRenderPassDesc renderPassDesc;
         renderPassDesc.renderArea = { 0, 0, input.renderWidth, input.renderHeight };
         if (input.outputViewport)
         {
@@ -659,9 +683,9 @@ namespace
             {
                 for (const auto& view : input.colorAttachmentViews)
                 {
-                    Render::RHI::RHIRenderPassColorAttachmentDesc colorAttachment;
-                    colorAttachment.loadOp = input.clearColor ? Render::RHI::LoadOp::Clear : Render::RHI::LoadOp::Load;
-                    colorAttachment.storeOp = Render::RHI::StoreOp::Store;
+                    Render::RHIRenderPassColorAttachmentDesc colorAttachment;
+                    colorAttachment.loadOp = input.clearColor ? Render::LoadOp::Clear : Render::LoadOp::Load;
+                    colorAttachment.storeOp = Render::StoreOp::Store;
                     colorAttachment.clearValue = {
                         input.clearColorValue.x,
                         input.clearColorValue.y,
@@ -684,9 +708,9 @@ namespace
                     return false;
                 }
 
-                Render::RHI::RHIRenderPassColorAttachmentDesc colorAttachment;
-                colorAttachment.loadOp = input.clearColor ? Render::RHI::LoadOp::Clear : Render::RHI::LoadOp::Load;
-                colorAttachment.storeOp = Render::RHI::StoreOp::Store;
+                Render::RHIRenderPassColorAttachmentDesc colorAttachment;
+                colorAttachment.loadOp = input.clearColor ? Render::LoadOp::Clear : Render::LoadOp::Load;
+                colorAttachment.storeOp = Render::StoreOp::Store;
                 colorAttachment.clearValue = {
                     input.clearColorValue.x,
                     input.clearColorValue.y,
@@ -704,11 +728,11 @@ namespace
                 : (input.targetsSwapchain ? swapchainDepthStencilView : nullptr);
         if (input.usesDepthStencilAttachment && depthStencilAttachmentView != nullptr)
         {
-            Render::RHI::RHIRenderPassDepthStencilAttachmentDesc depthAttachment;
-            depthAttachment.depthLoadOp = input.clearDepth ? Render::RHI::LoadOp::Clear : Render::RHI::LoadOp::Load;
-            depthAttachment.depthStoreOp = Render::RHI::StoreOp::Store;
-            depthAttachment.stencilLoadOp = input.clearStencil ? Render::RHI::LoadOp::Clear : Render::RHI::LoadOp::Load;
-            depthAttachment.stencilStoreOp = Render::RHI::StoreOp::Store;
+            Render::RHIRenderPassDepthStencilAttachmentDesc depthAttachment;
+            depthAttachment.depthLoadOp = input.clearDepth ? Render::LoadOp::Clear : Render::LoadOp::Load;
+            depthAttachment.depthStoreOp = Render::StoreOp::Store;
+            depthAttachment.stencilLoadOp = input.clearStencil ? Render::LoadOp::Clear : Render::LoadOp::Load;
+            depthAttachment.stencilStoreOp = Render::StoreOp::Store;
             depthAttachment.clearValue.depth = 1.0f;
             depthAttachment.clearValue.stencil = 0u;
             depthAttachment.view = depthStencilAttachmentView;
@@ -718,7 +742,7 @@ namespace
 
         if (useResourceStateTracker)
         {
-            Render::RHI::RHIBarrierDesc attachmentBarriers;
+            Render::RHIBarrierDesc attachmentBarriers;
             attachmentBarriers.textureBarriers.reserve(
                 renderPassDesc.colorAttachments.size() +
                 (renderPassDesc.depthStencilAttachment.has_value() ? 1u : 0u));
@@ -730,13 +754,13 @@ namespace
 
                 attachmentBarriers.textureBarriers.push_back({
                     colorAttachment.view->GetTexture(),
-                    Render::RHI::ResourceState::Unknown,
-                    Render::RHI::ResourceState::RenderTarget,
+                    Render::ResourceState::Unknown,
+                    Render::ResourceState::RenderTarget,
                     colorAttachment.view->GetDesc().subresourceRange,
-                    Render::RHI::PipelineStageMask::AllCommands,
-                    Render::RHI::PipelineStageMask::RenderTarget,
-                    Render::RHI::AccessMask::MemoryRead | Render::RHI::AccessMask::MemoryWrite,
-                    Render::RHI::AccessMask::ColorAttachmentRead | Render::RHI::AccessMask::ColorAttachmentWrite
+                    Render::PipelineStageMask::AllCommands,
+                    Render::PipelineStageMask::RenderTarget,
+                    Render::AccessMask::MemoryRead | Render::AccessMask::MemoryWrite,
+                    Render::AccessMask::ColorAttachmentRead | Render::AccessMask::ColorAttachmentWrite
                 });
             }
 
@@ -745,37 +769,37 @@ namespace
                 renderPassDesc.depthStencilAttachment->view->GetTexture() != nullptr)
             {
                 auto depthStencilState = input.writesDepthStencilAttachment
-                    ? Render::RHI::ResourceState::DepthWrite
-                    : Render::RHI::ResourceState::DepthRead;
+                    ? Render::ResourceState::DepthWrite
+                    : Render::ResourceState::DepthRead;
                 auto depthStencilDestinationAccess = input.writesDepthStencilAttachment
-                    ? (Render::RHI::AccessMask::DepthStencilRead |
-                        Render::RHI::AccessMask::DepthStencilWrite)
-                    : Render::RHI::AccessMask::DepthStencilRead;
-                auto depthStencilStages = Render::RHI::PipelineStageMask::DepthStencil;
+                    ? (Render::AccessMask::DepthStencilRead |
+                        Render::AccessMask::DepthStencilWrite)
+                    : Render::AccessMask::DepthStencilRead;
+                auto depthStencilStages = Render::PipelineStageMask::DepthStencil;
                 if (!input.writesDepthStencilAttachment)
                     for (const auto& access : input.textureResourceAccesses)
                         if (access.texture == renderPassDesc.depthStencilAttachment->view->GetTexture() &&
-                            (static_cast<uint32_t>(access.state) & static_cast<uint32_t>(Render::RHI::ResourceState::ShaderRead)) != 0)
+                            (static_cast<uint32_t>(access.state) & static_cast<uint32_t>(Render::ResourceState::ShaderRead)) != 0)
                         {
-                            depthStencilState = depthStencilState | Render::RHI::ResourceState::ShaderRead;
+                            depthStencilState = depthStencilState | Render::ResourceState::ShaderRead;
                             depthStencilDestinationAccess = depthStencilDestinationAccess | access.access;
                             depthStencilStages = depthStencilStages | access.stages;
                         }
                 attachmentBarriers.textureBarriers.push_back({
                     renderPassDesc.depthStencilAttachment->view->GetTexture(),
-                    Render::RHI::ResourceState::Unknown,
+                    Render::ResourceState::Unknown,
                     depthStencilState,
                     renderPassDesc.depthStencilAttachment->view->GetDesc().subresourceRange,
-                    Render::RHI::PipelineStageMask::AllCommands,
+                    Render::PipelineStageMask::AllCommands,
                     depthStencilStages,
-                    Render::RHI::AccessMask::MemoryRead | Render::RHI::AccessMask::MemoryWrite,
+                    Render::AccessMask::MemoryRead | Render::AccessMask::MemoryWrite,
                     depthStencilDestinationAccess
                 });
             }
 
             if (!attachmentBarriers.textureBarriers.empty())
             {
-                FrameGraph::FrameGraphExecutionContext::RecordResourceBarriers(
+                FrameGraphExecutionContext::RecordResourceBarriers(
                     commandBuffer, *frameContext, attachmentBarriers);
             }
         }
@@ -789,16 +813,35 @@ namespace
             0.0f,
             1.0f
         });
+        {
+            FrameReplayCommand replay;
+            replay.kind = FrameReplayKind::PassBegin;
+            replay.passDesc = renderPassDesc;
+            replay.viewport = {
+                static_cast<float>(renderPassDesc.renderArea.x),
+                static_cast<float>(renderPassDesc.renderArea.y),
+                static_cast<float>(renderPassDesc.renderArea.width),
+                static_cast<float>(renderPassDesc.renderArea.height),
+                0.0f,
+                1.0f};
+            replay.hasViewport = true;
+            AppendFrameDebugCommand(commandBuffer, std::move(replay));
+        }
         return true;
     }
 
     void EndPassCommandPlan(
-        Render::RHI::RHICommandBuffer& commandBuffer,
+        Render::RHICommandBuffer& commandBuffer,
         const RenderPassCommandInput* input = nullptr,
-        Render::RHI::RHIFrameContext* frameContext = nullptr)
+        Render::RHIFrameContext* frameContext = nullptr)
     {
         if (commandBuffer.IsRecording())
+        {
             commandBuffer.EndRenderPass();
+            FrameReplayCommand replay;
+            replay.kind = FrameReplayKind::PassEnd;
+            AppendFrameDebugCommand(commandBuffer, std::move(replay));
+        }
 
         if (input == nullptr ||
             frameContext == nullptr ||
@@ -807,7 +850,7 @@ namespace
             return;
         }
 
-        Render::RHI::RHIBarrierDesc attachmentBarriers;
+        Render::RHIBarrierDesc attachmentBarriers;
 
         if (input->targetsSwapchain)
         {
@@ -816,13 +859,13 @@ namespace
             {
                 attachmentBarriers.textureBarriers.push_back({
                     view->GetTexture(),
-                    Render::RHI::ResourceState::Unknown,
-                    Render::RHI::ResourceState::Present,
+                    Render::ResourceState::Unknown,
+                    Render::ResourceState::Present,
                     view->GetDesc().subresourceRange,
-                    Render::RHI::PipelineStageMask::RenderTarget,
-                    Render::RHI::PipelineStageMask::Present,
-                    Render::RHI::AccessMask::ColorAttachmentRead | Render::RHI::AccessMask::ColorAttachmentWrite,
-                    Render::RHI::AccessMask::Present
+                    Render::PipelineStageMask::RenderTarget,
+                    Render::PipelineStageMask::Present,
+                    Render::AccessMask::ColorAttachmentRead | Render::AccessMask::ColorAttachmentWrite,
+                    Render::AccessMask::Present
                 });
             }
         }
@@ -830,18 +873,18 @@ namespace
         {
             for (const auto& colorView : input->colorAttachmentViews)
             {
-                const auto transition = FrameGraph::BuildSampledAttachmentEndTransition(colorView, false);
+                const auto transition = BuildSampledAttachmentEndTransition(colorView, false);
                 if (transition.has_value())
                     AppendTextureVisibilityTransitionBarrier(attachmentBarriers, *transition);
             }
 
-            const auto transition = FrameGraph::BuildSampledAttachmentEndTransition(input->depthStencilAttachmentView, true);
+            const auto transition = BuildSampledAttachmentEndTransition(input->depthStencilAttachmentView, true);
             if (transition.has_value())
                 AppendTextureVisibilityTransitionBarrier(attachmentBarriers, *transition);
         }
         if (!attachmentBarriers.textureBarriers.empty())
         {
-            FrameGraph::FrameGraphExecutionContext::RecordResourceBarriers(
+            FrameGraphExecutionContext::RecordResourceBarriers(
                 commandBuffer, *frameContext, attachmentBarriers);
         }
     }
@@ -863,33 +906,33 @@ namespace
             });
     }
 
-    bool HasWriteAccess(const Render::RHI::AccessMask accessMask)
+    bool HasWriteAccess(const Render::AccessMask accessMask)
     {
         constexpr uint32_t kWriteAccessMask =
-            static_cast<uint32_t>(Render::RHI::AccessMask::CopyWrite) |
-            static_cast<uint32_t>(Render::RHI::AccessMask::ShaderWrite) |
-            static_cast<uint32_t>(Render::RHI::AccessMask::ColorAttachmentWrite) |
-            static_cast<uint32_t>(Render::RHI::AccessMask::DepthStencilWrite) |
-            static_cast<uint32_t>(Render::RHI::AccessMask::HostWrite) |
-            static_cast<uint32_t>(Render::RHI::AccessMask::MemoryWrite);
+            static_cast<uint32_t>(Render::AccessMask::CopyWrite) |
+            static_cast<uint32_t>(Render::AccessMask::ShaderWrite) |
+            static_cast<uint32_t>(Render::AccessMask::ColorAttachmentWrite) |
+            static_cast<uint32_t>(Render::AccessMask::DepthStencilWrite) |
+            static_cast<uint32_t>(Render::AccessMask::HostWrite) |
+            static_cast<uint32_t>(Render::AccessMask::MemoryWrite);
         return (static_cast<uint32_t>(accessMask) & kWriteAccessMask) != 0u;
     }
 
-    Render::RHI::ResourceState AddReadStatesImpliedByAccess(
-        Render::RHI::ResourceState state,
-        const Render::RHI::AccessMask accessMask)
+    Render::ResourceState AddReadStatesImpliedByAccess(
+        Render::ResourceState state,
+        const Render::AccessMask accessMask)
     {
         const auto access = static_cast<uint32_t>(accessMask);
-        if ((access & static_cast<uint32_t>(Render::RHI::AccessMask::ShaderRead)) != 0u)
-            state = state | Render::RHI::ResourceState::ShaderRead;
-        if ((access & static_cast<uint32_t>(Render::RHI::AccessMask::DepthStencilRead)) != 0u)
-            state = state | Render::RHI::ResourceState::DepthRead;
+        if ((access & static_cast<uint32_t>(Render::AccessMask::ShaderRead)) != 0u)
+            state = state | Render::ResourceState::ShaderRead;
+        if ((access & static_cast<uint32_t>(Render::AccessMask::DepthStencilRead)) != 0u)
+            state = state | Render::ResourceState::DepthRead;
         return state;
     }
 
     const BufferResourceAccess* FindSourceBufferWriteAccess(
         const RenderPassCommandInput& input,
-        const std::shared_ptr<Render::RHI::RHIBuffer>& buffer)
+        const std::shared_ptr<Render::RHIBuffer>& buffer)
     {
         const auto it = std::find_if(
             input.bufferResourceAccesses.rbegin(),
@@ -904,8 +947,8 @@ namespace
 
     const TextureResourceAccess* FindSourceTextureWriteAccess(
         const RenderPassCommandInput& input,
-        const std::shared_ptr<Render::RHI::RHITexture>& texture,
-        const Render::RHI::RHISubresourceRange& subresourceRange)
+        const std::shared_ptr<Render::RHITexture>& texture,
+        const Render::RHISubresourceRange& subresourceRange)
     {
         const auto it = std::find_if(
             input.textureResourceAccesses.rbegin(),
@@ -919,22 +962,22 @@ namespace
                     return false;
                 }
 
-                const auto sourceRange = Render::RHI::NormalizeTextureSubresourceRange(
+                const auto sourceRange = Render::NormalizeTextureSubresourceRange(
                     texture->GetDesc(),
                     access.subresourceRange);
-                const auto requestedRange = Render::RHI::NormalizeTextureSubresourceRange(
+                const auto requestedRange = Render::NormalizeTextureSubresourceRange(
                     texture->GetDesc(),
                     subresourceRange);
                 return sourceRange.has_value() &&
                     requestedRange.has_value() &&
-                    Render::RHI::DoesSubresourceRangeCover(*sourceRange, *requestedRange);
+                    Render::DoesSubresourceRangeCover(*sourceRange, *requestedRange);
             });
         return it != input.textureResourceAccesses.rend() ? &(*it) : nullptr;
     }
 
     const BufferVisibilityTransition* FindExportedBufferVisibilityTransition(
         const RenderPassCommandInput& input,
-        const std::shared_ptr<Render::RHI::RHIBuffer>& buffer)
+        const std::shared_ptr<Render::RHIBuffer>& buffer)
     {
         const auto it = std::find_if(
             input.exportedBufferVisibilityTransitions.begin(),
@@ -948,8 +991,8 @@ namespace
 
     const TextureVisibilityTransition* FindExportedTextureVisibilityTransition(
         const RenderPassCommandInput& input,
-        const std::shared_ptr<Render::RHI::RHITexture>& texture,
-        const Render::RHI::RHISubresourceRange& subresourceRange)
+        const std::shared_ptr<Render::RHITexture>& texture,
+        const Render::RHISubresourceRange& subresourceRange)
     {
         const auto it = std::find_if(
             input.exportedTextureVisibilityTransitions.begin(),
@@ -959,33 +1002,33 @@ namespace
                 if (transition.texture != texture || texture == nullptr)
                     return false;
 
-                const auto sourceRange = Render::RHI::NormalizeTextureSubresourceRange(
+                const auto sourceRange = Render::NormalizeTextureSubresourceRange(
                     texture->GetDesc(),
                     transition.subresourceRange);
-                const auto requestedRange = Render::RHI::NormalizeTextureSubresourceRange(
+                const auto requestedRange = Render::NormalizeTextureSubresourceRange(
                     texture->GetDesc(),
                     subresourceRange);
                 return sourceRange.has_value() &&
                     requestedRange.has_value() &&
-                    Render::RHI::DoesSubresourceRangeCover(*sourceRange, *requestedRange);
+                    Render::DoesSubresourceRangeCover(*sourceRange, *requestedRange);
             });
         return it != input.exportedTextureVisibilityTransitions.end() ? &(*it) : nullptr;
     }
 
     std::optional<TextureVisibilityTransition> BuildAttachmentEndVisibilityTransition(
         const RenderPassCommandInput& input,
-        const std::shared_ptr<Render::RHI::RHITexture>& texture,
-        const Render::RHI::RHISubresourceRange& subresourceRange)
+        const std::shared_ptr<Render::RHITexture>& texture,
+        const Render::RHISubresourceRange& subresourceRange)
     {
         if (texture == nullptr || input.targetsSwapchain)
             return std::nullopt;
 
         const auto matchesViewTexture =
-            [&texture, &subresourceRange](const std::shared_ptr<Render::RHI::RHITextureView>& view)
+            [&texture, &subresourceRange](const std::shared_ptr<Render::RHITextureView>& view)
         {
             return view != nullptr &&
                 view->GetTexture() == texture &&
-                Render::RHI::DoesSubresourceRangeOverlap(view->GetDesc().subresourceRange, subresourceRange);
+                Render::DoesSubresourceRangeOverlap(view->GetDesc().subresourceRange, subresourceRange);
         };
 
         for (const auto& colorView : input.colorAttachmentViews)
@@ -993,11 +1036,11 @@ namespace
             if (!matchesViewTexture(colorView))
                 continue;
 
-            auto transition = FrameGraph::BuildSampledAttachmentEndTransition(colorView, false);
+            auto transition = BuildSampledAttachmentEndTransition(colorView, false);
             if (!transition.has_value())
                 continue;
 
-            transition->subresourceRange = !Render::RHI::IsEmptySubresourceRange(subresourceRange)
+            transition->subresourceRange = !Render::IsEmptySubresourceRange(subresourceRange)
                 ? subresourceRange
                 : colorView->GetDesc().subresourceRange;
             return transition;
@@ -1005,11 +1048,11 @@ namespace
 
         if (matchesViewTexture(input.depthStencilAttachmentView))
         {
-            auto transition = FrameGraph::BuildSampledAttachmentEndTransition(input.depthStencilAttachmentView, true);
+            auto transition = BuildSampledAttachmentEndTransition(input.depthStencilAttachmentView, true);
             if (!transition.has_value())
                 return std::nullopt;
 
-            transition->subresourceRange = !Render::RHI::IsEmptySubresourceRange(subresourceRange)
+            transition->subresourceRange = !Render::IsEmptySubresourceRange(subresourceRange)
                 ? subresourceRange
                 : input.depthStencilAttachmentView->GetDesc().subresourceRange;
             return transition;
@@ -1020,7 +1063,7 @@ namespace
 
     bool HasBufferVisibilityTransitionForResource(
         const RenderPassCommandInput& input,
-        const std::shared_ptr<Render::RHI::RHIBuffer>& buffer)
+        const std::shared_ptr<Render::RHIBuffer>& buffer)
     {
         return std::any_of(
             input.bufferVisibilityTransitions.begin(),
@@ -1033,8 +1076,8 @@ namespace
 
     bool HasTextureVisibilityTransitionForResource(
         const RenderPassCommandInput& input,
-        const std::shared_ptr<Render::RHI::RHITexture>& texture,
-        const Render::RHI::RHISubresourceRange& subresourceRange)
+        const std::shared_ptr<Render::RHITexture>& texture,
+        const Render::RHISubresourceRange& subresourceRange)
     {
         return std::any_of(
             input.textureVisibilityTransitions.begin(),
@@ -1044,15 +1087,15 @@ namespace
                 if (transition.texture != texture || texture == nullptr)
                     return false;
 
-                const auto transitionRange = Render::RHI::NormalizeTextureSubresourceRange(
+                const auto transitionRange = Render::NormalizeTextureSubresourceRange(
                     texture->GetDesc(),
                     transition.subresourceRange);
-                const auto requestedRange = Render::RHI::NormalizeTextureSubresourceRange(
+                const auto requestedRange = Render::NormalizeTextureSubresourceRange(
                     texture->GetDesc(),
                     subresourceRange);
                 return transitionRange.has_value() &&
                     requestedRange.has_value() &&
-                    Render::RHI::DoesSubresourceRangeCover(*transitionRange, *requestedRange);
+                    Render::DoesSubresourceRangeCover(*transitionRange, *requestedRange);
             });
     }
 
@@ -1073,21 +1116,21 @@ namespace
         transition.before = sourceWriteAccess != nullptr
             ? sourceWriteAccess->state
             : exportedTransition->before;
-        transition.after = targetAccess.state != Render::RHI::ResourceState::Unknown
+        transition.after = targetAccess.state != Render::ResourceState::Unknown
             ? targetAccess.state
-            : (exportedTransition != nullptr ? exportedTransition->after : Render::RHI::ResourceState::Unknown);
+            : (exportedTransition != nullptr ? exportedTransition->after : Render::ResourceState::Unknown);
         transition.sourceStages = sourceWriteAccess != nullptr
             ? sourceWriteAccess->stages
             : exportedTransition->sourceStages;
-        transition.destinationStages = targetAccess.stages != Render::RHI::PipelineStageMask::None
+        transition.destinationStages = targetAccess.stages != Render::PipelineStageMask::None
             ? targetAccess.stages
-            : (exportedTransition != nullptr ? exportedTransition->destinationStages : Render::RHI::PipelineStageMask::None);
+            : (exportedTransition != nullptr ? exportedTransition->destinationStages : Render::PipelineStageMask::None);
         transition.sourceAccess = sourceWriteAccess != nullptr
             ? sourceWriteAccess->access
             : exportedTransition->sourceAccess;
-        transition.destinationAccess = targetAccess.access != Render::RHI::AccessMask::None
+        transition.destinationAccess = targetAccess.access != Render::AccessMask::None
             ? targetAccess.access
-            : (exportedTransition != nullptr ? exportedTransition->destinationAccess : Render::RHI::AccessMask::None);
+            : (exportedTransition != nullptr ? exportedTransition->destinationAccess : Render::AccessMask::None);
         return transition;
     }
 
@@ -1124,30 +1167,30 @@ namespace
 
         TextureVisibilityTransition transition;
         transition.texture = targetAccess.texture;
-        transition.subresourceRange = !Render::RHI::IsEmptySubresourceRange(targetAccess.subresourceRange)
+        transition.subresourceRange = !Render::IsEmptySubresourceRange(targetAccess.subresourceRange)
             ? targetAccess.subresourceRange
-            : (completedSourceTransition != nullptr ? completedSourceTransition->subresourceRange : Render::RHI::RHISubresourceRange{});
+            : (completedSourceTransition != nullptr ? completedSourceTransition->subresourceRange : Render::RHISubresourceRange{});
         // Preserve inferred sampled attachment end state when no explicit export exists.
         transition.before = attachmentCompletedTransition != nullptr
             ? attachmentCompletedTransition->after
             : (completedSourceTransition != nullptr
                 ? AddReadStatesImpliedByAccess(completedSourceTransition->after, completedSourceTransition->destinationAccess)
-                : (sourceWriteAccess != nullptr ? sourceWriteAccess->state : Render::RHI::ResourceState::Unknown));
-        transition.after = targetAccess.state != Render::RHI::ResourceState::Unknown
+                : (sourceWriteAccess != nullptr ? sourceWriteAccess->state : Render::ResourceState::Unknown));
+        transition.after = targetAccess.state != Render::ResourceState::Unknown
             ? targetAccess.state
-            : (completedSourceTransition != nullptr ? completedSourceTransition->after : Render::RHI::ResourceState::Unknown);
+            : (completedSourceTransition != nullptr ? completedSourceTransition->after : Render::ResourceState::Unknown);
         transition.sourceStages = completedSourceTransition != nullptr
             ? completedSourceTransition->destinationStages
             : sourceWriteAccess->stages;
-        transition.destinationStages = targetAccess.stages != Render::RHI::PipelineStageMask::None
+        transition.destinationStages = targetAccess.stages != Render::PipelineStageMask::None
             ? targetAccess.stages
-            : (completedSourceTransition != nullptr ? completedSourceTransition->destinationStages : Render::RHI::PipelineStageMask::None);
+            : (completedSourceTransition != nullptr ? completedSourceTransition->destinationStages : Render::PipelineStageMask::None);
         transition.sourceAccess = completedSourceTransition != nullptr
             ? completedSourceTransition->destinationAccess
             : sourceWriteAccess->access;
-        transition.destinationAccess = targetAccess.access != Render::RHI::AccessMask::None
+        transition.destinationAccess = targetAccess.access != Render::AccessMask::None
             ? targetAccess.access
-            : (completedSourceTransition != nullptr ? completedSourceTransition->destinationAccess : Render::RHI::AccessMask::None);
+            : (completedSourceTransition != nullptr ? completedSourceTransition->destinationAccess : Render::AccessMask::None);
         if (transition.before == transition.after &&
             !HasWriteAccess(transition.sourceAccess) &&
             !HasWriteAccess(transition.destinationAccess))
@@ -1212,14 +1255,14 @@ namespace
     }
 
     bool RecordResourceVisibilityTransitions(
-        Render::RHI::RHICommandBuffer& commandBuffer,
+        Render::RHICommandBuffer& commandBuffer,
         const RenderPassCommandInput& input,
-        Render::RHI::RHIFrameContext* frameContext = nullptr)
+        Render::RHIFrameContext* frameContext = nullptr)
     {
         const bool useResourceStateTracker =
             frameContext != nullptr &&
             frameContext->resourceStateTracker != nullptr;
-        Render::RHI::RHIBarrierDesc barriers;
+        Render::RHIBarrierDesc barriers;
         barriers.bufferBarriers.reserve(input.bufferVisibilityTransitions.size());
         barriers.textureBarriers.reserve(input.textureVisibilityTransitions.size());
 
@@ -1229,7 +1272,7 @@ namespace
                 continue;
 
             auto before = transition.before;
-            if (!useResourceStateTracker && before == Render::RHI::ResourceState::Unknown)
+            if (!useResourceStateTracker && before == Render::ResourceState::Unknown)
                 before = transition.buffer->GetState();
             barriers.bufferBarriers.push_back({
                 transition.buffer,
@@ -1248,7 +1291,7 @@ namespace
                 continue;
 
             auto before = transition.before;
-            if (!useResourceStateTracker && before == Render::RHI::ResourceState::Unknown)
+            if (!useResourceStateTracker && before == Render::ResourceState::Unknown)
                 before = transition.texture->GetState();
             barriers.textureBarriers.push_back({
                 transition.texture,
@@ -1267,17 +1310,107 @@ namespace
 
         if (useResourceStateTracker)
         {
-            return FrameGraph::FrameGraphExecutionContext::RecordResourceBarriers(
+            return FrameGraphExecutionContext::RecordResourceBarriers(
                 commandBuffer, *frameContext, barriers).Succeeded();
         }
 
         return commandBuffer.BarrierChecked(barriers).Succeeded();
     }
 
+    struct PreparedDrawBindingState
+    {
+        explicit PreparedDrawBindingState(Render::RHICommandBuffer* buffer)
+            : recorder(dynamic_cast<RhiCommandListRecorder*>(buffer))
+        {
+        }
+
+        RhiCommandListRecorder* recorder;
+        const Render::RHIGraphicsPipeline* pipeline = nullptr;
+        std::array<const Render::RHIBindingSet*, 4u> bindingSets{};
+
+        void Bind(Render::RHICommandBuffer& buffer, const RecordedDrawCommandInput& draw)
+        {
+            if (pipeline != draw.pipeline.get())
+            {
+                buffer.BindGraphicsPipeline(draw.pipeline);
+                pipeline = draw.pipeline.get();
+                // A new pipeline may replace its root signature. All sets must
+                // be rebound even when their resource objects are unchanged.
+                bindingSets.fill(nullptr);
+            }
+            const auto bindSet = [&](const uint32_t index, const auto& set)
+            {
+                if (set != nullptr && bindingSets[index] != set.get())
+                {
+                    buffer.BindBindingSet(index, set);
+                    bindingSets[index] = set.get();
+                }
+            };
+            bindSet(BindingPointMap::kFrameDescriptorSet, draw.frameBindingSet);
+            bindSet(BindingPointMap::kObjectDescriptorSet, draw.objectBindingSet);
+            bindSet(BindingPointMap::kPassDescriptorSet, draw.passBindingSet);
+            bindSet(BindingPointMap::kMaterialDescriptorSet, draw.materialBindingSet);
+        }
+    };
+
+    // Frame Debugger exact replay: serializes one successfully recorded
+    // draw (pipeline, binding sets, buffers, push constants, counts) into
+    // the capture store. No-op unless capturing.
+    void AppendFrameDebugReplayDraw(
+        Render::RHICommandBuffer& buffer,
+        const RecordedDrawCommandInput& drawCommand,
+        const FrameReplayDrawVariant variant,
+        const uint32_t countA,
+        const uint32_t countB,
+        const uint32_t countC,
+        const int32_t countD,
+        const std::shared_ptr<Render::RHIBuffer>& vertexBuffer,
+        const uint64_t vertexOffset,
+        const uint32_t vertexStride,
+        const std::shared_ptr<Render::RHIBuffer>& indexBuffer,
+        const uint64_t indexOffset,
+        const Render::IndexType indexType,
+        const bool hasObjectConstants)
+    {
+        auto& store = FrameDebugCaptureStore::Instance();
+        if (!store.IsCapturing())
+            return;
+        FrameReplayCommand command;
+        command.kind = FrameReplayKind::Draw;
+        command.drawVariant = variant;
+        command.pipeline = drawCommand.pipeline;
+        command.frameSet = drawCommand.frameBindingSet;
+        command.objectSet = drawCommand.objectBindingSet;
+        command.passSet = drawCommand.passBindingSet;
+        command.materialSet = drawCommand.materialBindingSet;
+        command.vertexBuffer = vertexBuffer;
+        command.vertexBufferOffset = vertexOffset;
+        command.vertexStride = vertexStride;
+        command.indexBuffer = indexBuffer;
+        command.indexOffset = indexOffset;
+        command.indexType = indexType;
+        command.indirectArguments = drawCommand.indirectArguments;
+        command.indirectOffset = drawCommand.indirectArgumentOffset;
+        if (hasObjectConstants)
+        {
+            std::memcpy(command.pushConstantBytes.data(), &drawCommand.objectConstants,
+                sizeof(drawCommand.objectConstants));
+            command.pushConstantBytesUsed = static_cast<uint32_t>(sizeof(drawCommand.objectConstants));
+            command.pushConstantStageMask =
+                static_cast<uint32_t>(::NLS::Render::kIndexedObjectDataPushConstantStageMask);
+        }
+        command.countA = countA;
+        command.countB = countB;
+        command.countC = countC;
+        command.countD = countD;
+        AppendFrameDebugCommand(buffer, std::move(command));
+    }
+
     bool RecordPreparedDrawCommand(
-        Render::RHI::RHICommandBuffer& commandBuffer,
+        Render::RHICommandBuffer& commandBuffer,
         const RenderPassCommandInput& passInput,
-        const RecordedDrawCommandInput& drawCommand)
+        const RecordedDrawCommandInput& drawCommand,
+        PreparedDrawBindingState& bindings)
     {
         const bool proceduralIndirect = drawCommand.indirectArguments != nullptr && drawCommand.mesh == nullptr;
         const bool indexedIndirect = drawCommand.indirectArguments != nullptr && drawCommand.mesh != nullptr;
@@ -1291,16 +1424,13 @@ namespace
         }
 
         const auto& pipelineDesc = drawCommand.pipeline->GetDesc();
-        if ((proceduralIndirect || indexedIndirect || proceduralDirect) && PipelineRequiresBindingSet(pipelineDesc,::NLS::Render::RHI::BindingPointMap::kMaterialDescriptorSet) &&
-            !drawCommand.materialBindingSet) return false;
-        const bool requiresObjectBindingSet = PipelineRequiresBindingSet(
-            pipelineDesc,
-            ::NLS::Render::RHI::BindingPointMap::kObjectDescriptorSet);
-        if (requiresObjectBindingSet && drawCommand.objectBindingSet == nullptr)
+        if ((proceduralIndirect || indexedIndirect || proceduralDirect) && !drawCommand.materialBindingSet && PipelineRequiresBindingSet(pipelineDesc, BindingPointMap::kMaterialDescriptorSet))
+            return false;
+        if (drawCommand.objectBindingSet == nullptr && PipelineRequiresBindingSet(pipelineDesc, BindingPointMap::kObjectDescriptorSet))
         {
             NLS_LOG_ERROR(
                 "[Driver] recorded draw rejected: pipeline requires object descriptor set " +
-                std::to_string(::NLS::Render::RHI::BindingPointMap::kObjectDescriptorSet) +
+                std::to_string(::NLS::Render::BindingPointMap::kObjectDescriptorSet) +
                 " but no object binding set was captured; pipeline=" + pipelineDesc.debugName +
                 " usesObjectIndex=" + std::to_string(drawCommand.usesObjectIndex ? 1u : 0u));
             return false;
@@ -1320,19 +1450,13 @@ namespace
                 " recordedDraws=" + std::to_string(passInput.recordedDrawCommands.size()));
         }
 
-        commandBuffer.BindGraphicsPipeline(drawCommand.pipeline);
-        if (drawCommand.frameBindingSet != nullptr)
-            commandBuffer.BindBindingSet(::NLS::Render::RHI::BindingPointMap::kFrameDescriptorSet, drawCommand.frameBindingSet);
-        if (drawCommand.objectBindingSet != nullptr)
-            commandBuffer.BindBindingSet(::NLS::Render::RHI::BindingPointMap::kObjectDescriptorSet, drawCommand.objectBindingSet);
-        if (drawCommand.passBindingSet != nullptr)
-            commandBuffer.BindBindingSet(::NLS::Render::RHI::BindingPointMap::kPassDescriptorSet, drawCommand.passBindingSet);
-        if (drawCommand.materialBindingSet)
-            commandBuffer.BindBindingSet(::NLS::Render::RHI::BindingPointMap::kMaterialDescriptorSet, drawCommand.materialBindingSet);
+        bindings.Bind(commandBuffer, drawCommand);
         if (proceduralIndirect)
         {
             const auto result = commandBuffer.DrawIndirect(drawCommand.indirectArguments,drawCommand.indirectArgumentOffset);
             if (!result.Succeeded()) NLS_LOG_ERROR(result.message);
+            if (result.Succeeded())
+                AppendFrameDebugReplayDraw(commandBuffer, drawCommand, FrameReplayDrawVariant::ProceduralIndirect, 0u, 0u, 0u, 0, nullptr, 0u, 0u, nullptr, 0u, Render::IndexType::UInt32, false);
             return result.Succeeded();
         }
         if (indexedIndirect)
@@ -1343,6 +1467,8 @@ namespace
             commandBuffer.BindIndexBuffer({indices,0,drawCommand.mesh->GetIndexType()});
             const auto result = commandBuffer.DrawIndexedIndirect(drawCommand.indirectArguments,drawCommand.indirectArgumentOffset);
             if (!result.Succeeded()) NLS_LOG_ERROR(result.message);
+            if (result.Succeeded())
+                AppendFrameDebugReplayDraw(commandBuffer, drawCommand, FrameReplayDrawVariant::IndexedIndirect, 0u, 0u, 0u, 0, vertex, 0u, drawCommand.mesh->GetVertexStride(), indices, 0u, drawCommand.mesh->GetIndexType(), false);
             return result.Succeeded();
         }
         if (proceduralDirect)
@@ -1350,49 +1476,141 @@ namespace
             const auto result = commandBuffer.DrawChecked(
                 drawCommand.vertexCount, drawCommand.instanceCount, drawCommand.vertexStart, 0u);
             if (!result.Succeeded() && !result.message.empty()) NLS_LOG_ERROR(result.message);
+            if (result.Succeeded())
+                AppendFrameDebugReplayDraw(commandBuffer, drawCommand, FrameReplayDrawVariant::DirectNonIndexed, drawCommand.vertexCount, drawCommand.instanceCount, drawCommand.vertexStart, 0, nullptr, 0u, 0u, nullptr, 0u, Render::IndexType::UInt32, false);
             return result.Succeeded();
         }
-        commandBuffer.PushConstants(
-            ::NLS::Render::Resources::kIndexedObjectDataPushConstantStageMask,
-            0u,
-            ::NLS::Render::Resources::kIndexedObjectDataPushConstantSize,
-            &drawCommand.objectConstants);
-
-        const auto vertexBuffer = drawCommand.mesh->GetVertexBuffer();
-        if (vertexBuffer == nullptr)
+        RhiMeshDraw meshDraw;
+        meshDraw.vertices.buffer = drawCommand.mesh->GetVertexBuffer();
+        if (!meshDraw.vertices.buffer)
             return false;
-
-        commandBuffer.BindVertexBuffer(0, { vertexBuffer, 0, drawCommand.mesh->GetVertexStride() });
-
-        const auto indexBuffer = drawCommand.mesh->GetIndexBuffer();
+        meshDraw.vertices.stride = drawCommand.mesh->GetVertexStride();
+        meshDraw.constants = drawCommand.objectConstants;
+        meshDraw.instanceCount = drawCommand.instanceCount;
+        meshDraw.indices.buffer = drawCommand.mesh->GetIndexBuffer();
         const auto indexCount = drawCommand.mesh->GetIndexCount();
-        if (indexBuffer != nullptr && indexCount > 0u)
+        if (meshDraw.indices.buffer && indexCount > 0u)
         {
-            commandBuffer.BindIndexBuffer({ indexBuffer, 0, drawCommand.mesh->GetIndexType() });
-            const auto drawResult = commandBuffer.DrawIndexedChecked(indexCount, drawCommand.instanceCount, 0, 0, 0);
-            if (!drawResult.Succeeded() && !drawResult.message.empty())
-                NLS_LOG_ERROR(drawResult.message);
-            return drawResult.Succeeded();
+            meshDraw.indices.indexType = drawCommand.mesh->GetIndexType();
+            meshDraw.elementCount = indexCount;
+        }
+        else
+        {
+            meshDraw.indices.buffer.reset();
+            const auto meshVertexCount = drawCommand.mesh->GetVertexCount();
+            meshDraw.firstVertex = std::min(drawCommand.vertexStart, meshVertexCount);
+            const auto remaining = meshVertexCount - meshDraw.firstVertex;
+            meshDraw.elementCount = drawCommand.vertexCount ? std::min(drawCommand.vertexCount, remaining) : remaining;
+            if (meshDraw.elementCount == 0u)
+                return false;
         }
 
-        const auto meshVertexCount = drawCommand.mesh->GetVertexCount();
-        const auto vertexStart = std::min(drawCommand.vertexStart, meshVertexCount);
-        const auto vertexCount = drawCommand.vertexCount != 0u
-            ? std::min(drawCommand.vertexCount, meshVertexCount - vertexStart)
-            : meshVertexCount - vertexStart;
-        if (vertexCount > 0u)
+        if (bindings.recorder)
+            bindings.recorder->RecordMeshDraw(meshDraw);
+        else if (const auto result = meshDraw.Execute(commandBuffer); !result.Succeeded())
         {
-            const auto drawResult = commandBuffer.DrawChecked(vertexCount, drawCommand.instanceCount, vertexStart, 0);
-            if (!drawResult.Succeeded() && !drawResult.message.empty())
-                NLS_LOG_ERROR(drawResult.message);
-            return drawResult.Succeeded();
+            if (!result.message.empty())
+                NLS_LOG_ERROR(result.message);
+            return false;
         }
+        AppendFrameDebugReplayDraw(
+            commandBuffer, drawCommand, meshDraw.indices.buffer ? FrameReplayDrawVariant::DirectIndexed : FrameReplayDrawVariant::DirectNonIndexed, meshDraw.elementCount, meshDraw.instanceCount, meshDraw.firstVertex, 0, meshDraw.vertices.buffer, meshDraw.vertices.offset, meshDraw.vertices.stride, meshDraw.indices.buffer, meshDraw.indices.offset, meshDraw.indices.indexType, true);
+        return true;
+    }
 
-        return false;
+    // Frame Debugger: annotates the just-recorded draw event with resource
+    // info from the draw command, and (budget permitting) snapshots the
+    // pass target right after the draw so stepping to this event shows the
+    // exact mid-pass state. No-ops unless a capture is in progress.
+    void CaptureFrameDebugDrawAnnotation(
+        Render::RHICommandBuffer& commandBuffer,
+        const RenderPassCommandInput& input,
+        const RecordedDrawCommandInput& drawCommand)
+    {
+        auto& store = FrameDebugCaptureStore::Instance();
+        if (!store.IsCapturing())
+            return;
+
+        FrameDebugResourceInfo info;
+        if (drawCommand.pipeline != nullptr)
+        {
+            const auto& pipelineDesc = drawCommand.pipeline->GetDesc();
+            if (pipelineDesc.vertexShader != nullptr)
+            {
+                info.vertexShaderName = pipelineDesc.vertexShader->GetDesc().debugName;
+                info.vertexShaderEntryPoint = pipelineDesc.vertexShader->GetDesc().entryPoint;
+                info.vertexShaderBytecodeBytes = pipelineDesc.vertexShader->GetDesc().bytecode.size();
+            }
+            if (pipelineDesc.fragmentShader != nullptr)
+            {
+                info.fragmentShaderName = pipelineDesc.fragmentShader->GetDesc().debugName;
+                info.fragmentShaderEntryPoint = pipelineDesc.fragmentShader->GetDesc().entryPoint;
+                info.fragmentShaderBytecodeBytes = pipelineDesc.fragmentShader->GetDesc().bytecode.size();
+            }
+            switch (pipelineDesc.primitiveTopology)
+            {
+            case PrimitiveTopology::TriangleList: info.primitiveTopologyName = "TriangleList"; break;
+            case PrimitiveTopology::LineList: info.primitiveTopologyName = "LineList"; break;
+            case PrimitiveTopology::PointList: info.primitiveTopologyName = "PointList"; break;
+            }
+        }
+        if (drawCommand.materialBindingSet != nullptr)
+            info.materialName = drawCommand.materialBindingSet->GetDesc().debugName;
+        info.objectIndex = static_cast<int64_t>(drawCommand.objectConstants.objectIndex);
+        if (drawCommand.mesh != nullptr)
+        {
+            if (const auto vertexBuffer = drawCommand.mesh->GetVertexBuffer())
+                info.vertexBufferName = vertexBuffer->GetDesc().debugName;
+            if (const auto indexBuffer = drawCommand.mesh->GetIndexBuffer())
+                info.indexBufferName = indexBuffer->GetDesc().debugName;
+        }
+        const auto collectFromSet = [&info](const std::shared_ptr<RHIBindingSet>& bindingSet) {
+            if (bindingSet == nullptr)
+                return;
+            for (const auto& entry : bindingSet->GetDesc().entries)
+            {
+                if (entry.textureView != nullptr && entry.textureView->GetTexture() != nullptr)
+                {
+                    if (info.boundTextureNames.size() < 8u)
+                        info.boundTextureNames.push_back(entry.textureView->GetTexture()->GetDesc().debugName);
+                    if (info.boundTextureViews.size() < 4u)
+                        info.boundTextureViews.push_back(entry.textureView);
+                }
+                else if (entry.buffer != nullptr && info.boundBufferNames.size() < 8u)
+                    info.boundBufferNames.push_back(entry.buffer->GetDesc().debugName);
+            }
+        };
+        collectFromSet(drawCommand.frameBindingSet);
+        collectFromSet(drawCommand.objectBindingSet);
+        collectFromSet(drawCommand.passBindingSet);
+        collectFromSet(drawCommand.materialBindingSet);
+        AttachFrameDebugMetadata(commandBuffer, [info = std::move(info)]() mutable
+                                 { FrameDebugCaptureStore::Instance().AnnotateLastEvent(std::move(info)); });
+
+        if (store.IsCollectingSubmission() || input.targetsSwapchain || input.colorAttachmentViews.empty() || input.colorAttachmentViews.front() == nullptr)
+            return;
+        const auto source = input.colorAttachmentViews.front()->GetTexture();
+        if (source == nullptr)
+            return;
+        const auto sourceDesc = source->GetDesc();
+        const uint64_t estimatedSnapshotBytes =
+            static_cast<uint64_t>(sourceDesc.extent.width) * sourceDesc.extent.height * 8ull;
+        if (!store.TryConsumeEventSnapshotBudget(estimatedSnapshotBytes))
+            return;
+        auto* driver = TryGetLocatedDriver();
+        if (driver == nullptr)
+            return;
+        const auto device = DriverRendererAccess::GetExplicitDevice(*driver);
+        if (device == nullptr)
+            return;
+        std::shared_ptr<RHITexture> snapshot;
+        std::shared_ptr<RHITextureView> snapshotView;
+        if (CaptureFrameDebugSnapshotCopy(commandBuffer, source, *device, snapshot, snapshotView))
+            store.AttachSnapshotToLastEvent(std::move(snapshot), std::move(snapshotView));
     }
 
     uint64_t RecordPreparedDrawCommandsForPass(
-        Render::RHI::RHICommandBuffer* commandBuffer,
+        Render::RHICommandBuffer* commandBuffer,
         const RenderPassCommandInput& input)
     {
         NLS_PROFILE_NAMED_SCOPE(ResolvePassProfileScopeName(input));
@@ -1420,10 +1638,13 @@ namespace
             return input.drawCount;
 
         uint64_t recordedDrawCount = 0u;
+        PreparedDrawBindingState bindings(commandBuffer);
         for (const auto& recordedDrawCommand : input.recordedDrawCommands)
         {
-            if (RecordPreparedDrawCommand(*commandBuffer, input, recordedDrawCommand))
+            if (RecordPreparedDrawCommand(*commandBuffer, input, recordedDrawCommand,
+                bindings))
             {
+                CaptureFrameDebugDrawAnnotation(*commandBuffer, input, recordedDrawCommand);
                 ++recordedDrawCount;
             }
             else
@@ -1435,7 +1656,7 @@ namespace
     }
 
     uint64_t RecordPreparedDrawCommandsForPassRange(
-        Render::RHI::RHICommandBuffer* commandBuffer,
+        Render::RHICommandBuffer* commandBuffer,
         const RenderPassCommandInput& input,
         const std::vector<RecordedDrawCommandInput>& recordedDrawCommands,
         const uint64_t recordedDrawBegin,
@@ -1461,13 +1682,17 @@ namespace
         const auto recordedDrawEnd = recordedDrawBegin + recordedDrawCount;
 
         uint64_t recordedCount = 0u;
+        PreparedDrawBindingState bindings(commandBuffer);
         for (uint64_t drawIndex = recordedDrawBegin; drawIndex < recordedDrawEnd; ++drawIndex)
         {
             if (RecordPreparedDrawCommand(
                 *commandBuffer,
                 input,
-                recordedDrawCommands[static_cast<size_t>(drawIndex)]))
+                recordedDrawCommands[static_cast<size_t>(drawIndex)],
+                bindings))
             {
+                CaptureFrameDebugDrawAnnotation(
+                    *commandBuffer, input, recordedDrawCommands[static_cast<size_t>(drawIndex)]);
                 ++recordedCount;
             }
             else
@@ -1478,13 +1703,13 @@ namespace
         return recordedCount;
     }
 
-    class TrackedBindingSet final : public Render::RHI::RHIBindingSet
+    class TrackedBindingSet final : public Render::RHIBindingSet
     {
     public:
         TrackedBindingSet(
-            std::shared_ptr<Render::RHI::RHIBindingSet> innerBindingSet,
-            std::shared_ptr<Render::RHI::DescriptorAllocator> descriptorAllocator,
-            Render::RHI::DescriptorAllocation allocation)
+            std::shared_ptr<Render::RHIBindingSet> innerBindingSet,
+            std::shared_ptr<Render::DescriptorAllocator> descriptorAllocator,
+            Render::DescriptorAllocation allocation)
             : m_innerBindingSet(std::move(innerBindingSet))
             , m_descriptorAllocator(std::move(descriptorAllocator))
             , m_allocation(std::move(allocation))
@@ -1495,7 +1720,7 @@ namespace
         {
             if (m_descriptorAllocator != nullptr &&
                 m_allocation.IsValid() &&
-                m_allocation.lifetime == Render::RHI::DescriptorAllocationLifetime::Persistent)
+                m_allocation.lifetime == Render::DescriptorAllocationLifetime::Persistent)
             {
                 m_descriptorAllocator->Release(m_allocation);
             }
@@ -1508,43 +1733,43 @@ namespace
                 : std::string_view{};
         }
 
-        const Render::RHI::RHIBindingSetDesc& GetDesc() const override
+        const Render::RHIBindingSetDesc& GetDesc() const override
         {
-            static const Render::RHI::RHIBindingSetDesc kEmptyDesc{};
+            static const Render::RHIBindingSetDesc kEmptyDesc{};
             return m_innerBindingSet != nullptr
                 ? m_innerBindingSet->GetDesc()
                 : kEmptyDesc;
         }
 
-        Render::RHI::NativeHandle GetNativeBindingSetHandle() const override
+        Render::NativeHandle GetNativeBindingSetHandle() const override
         {
             return m_innerBindingSet != nullptr
                 ? m_innerBindingSet->GetNativeBindingSetHandle()
-                : Render::RHI::NativeHandle{};
+                : Render::NativeHandle{};
         }
 
-        std::shared_ptr<Render::RHI::RHIBindingSet> GetWrappedBindingSetShared() override
+        std::shared_ptr<Render::RHIBindingSet> GetWrappedBindingSetShared() override
         {
             return m_innerBindingSet;
         }
 
-        std::shared_ptr<const Render::RHI::RHIBindingSet> GetWrappedBindingSetShared() const override
+        std::shared_ptr<const Render::RHIBindingSet> GetWrappedBindingSetShared() const override
         {
             return m_innerBindingSet;
         }
 
     private:
-        std::shared_ptr<Render::RHI::RHIBindingSet> m_innerBindingSet;
-        std::shared_ptr<Render::RHI::DescriptorAllocator> m_descriptorAllocator;
-        Render::RHI::DescriptorAllocation m_allocation{};
+        std::shared_ptr<Render::RHIBindingSet> m_innerBindingSet;
+        std::shared_ptr<Render::DescriptorAllocator> m_descriptorAllocator;
+        Render::DescriptorAllocation m_allocation{};
     };
 
-    std::shared_ptr<Render::RHI::RHIBindingSet> CreateTrackedBindingSet(
-        const std::shared_ptr<Render::RHI::RHIDevice>& explicitDevice,
-        const std::shared_ptr<Render::RHI::DescriptorAllocator>& descriptorAllocator,
+    std::shared_ptr<Render::RHIBindingSet> CreateTrackedBindingSet(
+        const std::shared_ptr<Render::RHIDevice>& explicitDevice,
+        const std::shared_ptr<Render::DescriptorAllocator>& descriptorAllocator,
         const uint64_t frameIndex,
-        const Render::RHI::RHIBindingSetDesc& desc,
-        const Render::RHI::DescriptorAllocationLifetime allocationLifetime)
+        const Render::RHIBindingSetDesc& desc,
+        const Render::DescriptorAllocationLifetime allocationLifetime)
     {
         if (explicitDevice == nullptr)
             return nullptr;
@@ -1562,8 +1787,8 @@ namespace
             return nullptr;
         }
 
-        Render::RHI::DescriptorAllocationRequest allocationRequest;
-        allocationRequest.count = Render::RHI::CountBindingSetDescriptorSlots(desc);
+        Render::DescriptorAllocationRequest allocationRequest;
+        allocationRequest.count = Render::CountBindingSetDescriptorSlots(desc);
         allocationRequest.lifetime = allocationLifetime;
         allocationRequest.frameIndex = frameIndex;
         allocationRequest.layout = desc.layout;
@@ -1587,13 +1812,13 @@ namespace
     }
 
     void RecordUavBarriersForBuffers(
-        Render::RHI::RHICommandBuffer& commandBuffer,
-        const std::vector<std::shared_ptr<Render::RHI::RHIBuffer>>& buffers)
+        Render::RHICommandBuffer& commandBuffer,
+        const std::vector<std::shared_ptr<Render::RHIBuffer>>& buffers)
     {
         if (buffers.empty())
             return;
 
-        Render::RHI::RHIBarrierDesc barriers;
+        Render::RHIBarrierDesc barriers;
         barriers.bufferBarriers.reserve(buffers.size());
 
         for (const auto& buffer : buffers)
@@ -1603,12 +1828,12 @@ namespace
 
             barriers.bufferBarriers.push_back({
                 buffer,
-                Render::RHI::ResourceState::ShaderWrite,
-                Render::RHI::ResourceState::ShaderWrite,
-                Render::RHI::PipelineStageMask::ComputeShader,
-                Render::RHI::PipelineStageMask::ComputeShader,
-                Render::RHI::AccessMask::ShaderWrite,
-                Render::RHI::AccessMask::ShaderRead | Render::RHI::AccessMask::ShaderWrite
+                Render::ResourceState::ShaderWrite,
+                Render::ResourceState::ShaderWrite,
+                Render::PipelineStageMask::ComputeShader,
+                Render::PipelineStageMask::ComputeShader,
+                Render::AccessMask::ShaderWrite,
+                Render::AccessMask::ShaderRead | Render::AccessMask::ShaderWrite
             });
         }
 
@@ -1617,13 +1842,13 @@ namespace
     }
 
     void RecordShaderReadBarriersForBuffers(
-        Render::RHI::RHICommandBuffer& commandBuffer,
-        const std::vector<std::shared_ptr<Render::RHI::RHIBuffer>>& buffers)
+        Render::RHICommandBuffer& commandBuffer,
+        const std::vector<std::shared_ptr<Render::RHIBuffer>>& buffers)
     {
         if (buffers.empty())
             return;
 
-        Render::RHI::RHIBarrierDesc barriers;
+        Render::RHIBarrierDesc barriers;
         barriers.bufferBarriers.reserve(buffers.size());
 
         for (const auto& buffer : buffers)
@@ -1633,12 +1858,12 @@ namespace
 
             barriers.bufferBarriers.push_back({
                 buffer,
-                Render::RHI::ResourceState::Unknown,
-                Render::RHI::ResourceState::ShaderRead,
-                Render::RHI::PipelineStageMask::AllCommands,
-                Render::RHI::PipelineStageMask::ComputeShader,
-                Render::RHI::AccessMask::MemoryRead | Render::RHI::AccessMask::MemoryWrite,
-                Render::RHI::AccessMask::ShaderRead
+                Render::ResourceState::Unknown,
+                Render::ResourceState::ShaderRead,
+                Render::PipelineStageMask::AllCommands,
+                Render::PipelineStageMask::ComputeShader,
+                Render::AccessMask::MemoryRead | Render::AccessMask::MemoryWrite,
+                Render::AccessMask::ShaderRead
             });
         }
 
@@ -1647,13 +1872,13 @@ namespace
     }
 
     void RecordShaderWriteBarriersForBuffers(
-        Render::RHI::RHICommandBuffer& commandBuffer,
-        const std::vector<std::shared_ptr<Render::RHI::RHIBuffer>>& buffers)
+        Render::RHICommandBuffer& commandBuffer,
+        const std::vector<std::shared_ptr<Render::RHIBuffer>>& buffers)
     {
         if (buffers.empty())
             return;
 
-        Render::RHI::RHIBarrierDesc barriers;
+        Render::RHIBarrierDesc barriers;
         barriers.bufferBarriers.reserve(buffers.size());
 
         for (const auto& buffer : buffers)
@@ -1663,12 +1888,12 @@ namespace
 
             barriers.bufferBarriers.push_back({
                 buffer,
-                Render::RHI::ResourceState::Unknown,
-                Render::RHI::ResourceState::ShaderWrite,
-                Render::RHI::PipelineStageMask::AllCommands,
-                Render::RHI::PipelineStageMask::ComputeShader,
-                Render::RHI::AccessMask::MemoryRead | Render::RHI::AccessMask::MemoryWrite,
-                Render::RHI::AccessMask::ShaderWrite
+                Render::ResourceState::Unknown,
+                Render::ResourceState::ShaderWrite,
+                Render::PipelineStageMask::AllCommands,
+                Render::PipelineStageMask::ComputeShader,
+                Render::AccessMask::MemoryRead | Render::AccessMask::MemoryWrite,
+                Render::AccessMask::ShaderWrite
             });
         }
 
@@ -1677,13 +1902,13 @@ namespace
     }
 
     void RecordShaderReadAfterWriteBarriersForBuffers(
-        Render::RHI::RHICommandBuffer& commandBuffer,
-        const std::vector<std::shared_ptr<Render::RHI::RHIBuffer>>& buffers)
+        Render::RHICommandBuffer& commandBuffer,
+        const std::vector<std::shared_ptr<Render::RHIBuffer>>& buffers)
     {
         if (buffers.empty())
             return;
 
-        Render::RHI::RHIBarrierDesc barriers;
+        Render::RHIBarrierDesc barriers;
         barriers.bufferBarriers.reserve(buffers.size());
 
         for (const auto& buffer : buffers)
@@ -1693,12 +1918,12 @@ namespace
 
             barriers.bufferBarriers.push_back({
                 buffer,
-                Render::RHI::ResourceState::ShaderWrite,
-                Render::RHI::ResourceState::ShaderRead,
-                Render::RHI::PipelineStageMask::ComputeShader,
-                Render::RHI::PipelineStageMask::AllGraphics | Render::RHI::PipelineStageMask::ComputeShader,
-                Render::RHI::AccessMask::ShaderWrite,
-                Render::RHI::AccessMask::ShaderRead
+                Render::ResourceState::ShaderWrite,
+                Render::ResourceState::ShaderRead,
+                Render::PipelineStageMask::ComputeShader,
+                Render::PipelineStageMask::AllGraphics | Render::PipelineStageMask::ComputeShader,
+                Render::AccessMask::ShaderWrite,
+                Render::AccessMask::ShaderRead
             });
         }
 
@@ -1707,13 +1932,13 @@ namespace
     }
 
     void RecordTextureVisibilityTransitions(
-        Render::RHI::RHICommandBuffer& commandBuffer,
+        Render::RHICommandBuffer& commandBuffer,
         const std::vector<TextureVisibilityTransition>& transitions)
     {
         if (transitions.empty())
             return;
 
-        Render::RHI::RHIBarrierDesc barriers;
+        Render::RHIBarrierDesc barriers;
         barriers.textureBarriers.reserve(transitions.size());
 
         for (const auto& transition : transitions)
@@ -1738,7 +1963,7 @@ namespace
     }
 
     uint64_t RecordComputeDispatches(
-        Render::RHI::RHICommandBuffer& commandBuffer,
+        Render::RHICommandBuffer& commandBuffer,
         const std::vector<RecordedComputeDispatchInput>& dispatchInputs,
         const bool recordShaderReadBarriers)
     {
@@ -1776,11 +2001,55 @@ namespace
             }
             else
                 commandBuffer.Dispatch(dispatchInput.groupCountX, dispatchInput.groupCountY, dispatchInput.groupCountZ);
+            if (auto& frameDebugStore = FrameDebugCaptureStore::Instance(); frameDebugStore.IsCapturing())
+            {
+                FrameDebugResourceInfo info;
+                if (dispatchInput.pipeline != nullptr && dispatchInput.pipeline->GetDesc().computeShader != nullptr)
+                {
+                    info.computeShaderName = dispatchInput.pipeline->GetDesc().computeShader->GetDesc().debugName;
+                    info.computeShaderEntryPoint = dispatchInput.pipeline->GetDesc().computeShader->GetDesc().entryPoint;
+                    info.computeShaderBytecodeBytes = dispatchInput.pipeline->GetDesc().computeShader->GetDesc().bytecode.size();
+                }
+                for (const auto& bindingSetInput : dispatchInput.bindingSets)
+                {
+                    if (bindingSetInput.bindingSet == nullptr)
+                        continue;
+                    for (const auto& entry : bindingSetInput.bindingSet->GetDesc().entries)
+                    {
+                        if (entry.textureView != nullptr && entry.textureView->GetTexture() != nullptr)
+                        {
+                            if (info.boundTextureNames.size() < 8u)
+                                info.boundTextureNames.push_back(entry.textureView->GetTexture()->GetDesc().debugName);
+                            if (info.boundTextureViews.size() < 4u)
+                                info.boundTextureViews.push_back(entry.textureView);
+                        }
+                        else if (entry.buffer != nullptr && info.boundBufferNames.size() < 8u)
+                            info.boundBufferNames.push_back(entry.buffer->GetDesc().debugName);
+                    }
+                }
+                AttachFrameDebugMetadata(commandBuffer, [info = std::move(info)]() mutable
+                                         { FrameDebugCaptureStore::Instance().AnnotateLastEvent(std::move(info)); });
+                FrameReplayCommand replay;
+                replay.kind = FrameReplayKind::Dispatch;
+                replay.computePipeline = dispatchInput.pipeline;
+                for (const auto& bindingSetInput : dispatchInput.bindingSets)
+                {
+                    if (bindingSetInput.bindingSet != nullptr)
+                        replay.computeSets.emplace_back(bindingSetInput.setIndex, bindingSetInput.bindingSet);
+                }
+                replay.dispatchIndirect = dispatchInput.indirectArguments != nullptr;
+                replay.indirectArguments = dispatchInput.indirectArguments;
+                replay.indirectOffset = dispatchInput.indirectArgumentOffset;
+                replay.countA = dispatchInput.groupCountX;
+                replay.countB = dispatchInput.groupCountY;
+                replay.countC = dispatchInput.groupCountZ;
+                AppendFrameDebugCommand(commandBuffer, std::move(replay));
+            }
             RecordUavBarriersForBuffers(commandBuffer, dispatchInput.uavBarrierBuffersAfter);
             RecordShaderReadAfterWriteBarriersForBuffers(commandBuffer, dispatchInput.shaderReadBuffersAfter);
             if (!dispatchInput.exportedBufferVisibilityTransitions.empty())
             {
-                Render::RHI::RHIBarrierDesc barriers;
+                Render::RHIBarrierDesc barriers;
                 for (const auto& transition : dispatchInput.exportedBufferVisibilityTransitions)
                     barriers.bufferBarriers.push_back({transition.buffer,transition.before,transition.after,
                         transition.sourceStages,transition.destinationStages,transition.sourceAccess,transition.destinationAccess});
@@ -1788,14 +2057,20 @@ namespace
             }
             RecordTextureVisibilityTransitions(commandBuffer, dispatchInput.textureCopyTransitionsBefore);
             for (const auto& copy : dispatchInput.textureCopiesAfter)
+            {
                 commandBuffer.CopyTexture(copy);
+                FrameReplayCommand replay;
+                replay.kind = FrameReplayKind::CopyTexture;
+                replay.copyDesc = copy;
+                AppendFrameDebugCommand(commandBuffer, std::move(replay));
+            }
             RecordTextureVisibilityTransitions(commandBuffer, dispatchInput.exportedTextureVisibilityTransitions);
             if (dispatchInput.timestampEnd)
             {
-                Render::RHI::RHIBarrierDesc barrier;
-                barrier.bufferBarriers.push_back({dispatchInput.timestampEnd->Results(), Render::RHI::ResourceState::Unknown,
-                    Render::RHI::ResourceState::CopyDst, Render::RHI::PipelineStageMask::AllCommands,
-                    Render::RHI::PipelineStageMask::Copy, Render::RHI::AccessMask::MemoryWrite, Render::RHI::AccessMask::CopyWrite});
+                Render::RHIBarrierDesc barrier;
+                barrier.bufferBarriers.push_back({dispatchInput.timestampEnd->Results(), Render::ResourceState::Unknown,
+                    Render::ResourceState::CopyDst, Render::PipelineStageMask::AllCommands,
+                    Render::PipelineStageMask::Copy, Render::AccessMask::MemoryWrite, Render::AccessMask::CopyWrite});
                 commandBuffer.Barrier(barrier);
                 if (!commandBuffer.WriteTimestamp(dispatchInput.timestampEnd, 1).Succeeded())
                     throw std::runtime_error("Cannot resolve GPU timestamps");
@@ -1808,7 +2083,7 @@ namespace
 
     bool ShouldLogExplicitDrawDiagnostics()
     {
-        return Render::Settings::GetThreadDiagnosticsSettings().logRenderDrawPath;
+        return Render::GetThreadDiagnosticsSettings().logRenderDrawPath;
     }
 
     bool SupportsThreadedFoundationExecution(const DriverImpl& impl)
@@ -1817,7 +2092,7 @@ namespace
             return true;
 
         const auto nativeDeviceInfo = impl.explicitDevice->GetNativeDeviceInfo();
-        return Render::Settings::SupportsThreadedRenderFoundationPath(
+        return Render::SupportsThreadedRenderFoundationPath(
             nativeDeviceInfo.backend,
             impl.explicitDevice->GetCapabilities());
     }
@@ -1840,24 +2115,6 @@ namespace
         std::weak_ptr<DriverImpl::RenderCommandFlushLifetime> lifetime;
     };
 
-
-    void AdvanceUiOverlayPresentationInvalidationLocked(DriverImpl& impl)
-    {
-        ++impl.uiOverlayPresentationInvalidationGeneration;
-        if (impl.uiOverlayPresentationInvalidationGeneration == 0u)
-            impl.uiOverlayPresentationInvalidationGeneration = 1u;
-    }
-
-    void MarkSwapchainUiContentPublishedLocked(
-        DriverImpl& impl,
-        const Render::UI::UiDrawDataSnapshot& snapshot,
-        const uint64_t observedPresentationInvalidationGeneration)
-    {
-        impl.lastPublishedSwapchainUiContentSignature =
-            Render::UI::ResolveUiDrawDataContentSignature(snapshot);
-        impl.lastPublishedSwapchainUiInvalidationGeneration =
-            observedPresentationInvalidationGeneration;
-    }
 
     void NotifyThreadedWorkers(DriverImpl& impl);
     bool WaitForThreadedWorkerWake(
@@ -1899,6 +2156,19 @@ namespace
             throw std::runtime_error("Driver: ordered render command failed: " + completion.GetDiagnostic());
         if (!executed->load(std::memory_order_acquire))
             throw std::runtime_error("Driver: ordered render command was abandoned: " + GetRenderFatalError());
+    }
+
+    void EnqueueDriverRenderCommand(DriverImpl& impl, std::function<void()> command)
+    {
+        const std::weak_ptr<DriverImpl::RenderCommandFlushLifetime> lifetime = impl.renderCommandFlushLifetime;
+        (void)EnqueueRenderCommand<struct DriverOrderedCommand>(
+            [lifetime, command = std::move(command)]
+            {
+                if (lifetime.expired())
+                    return;
+                command();
+            });
+        NotifyThreadedWorkers(impl);
     }
 
     bool DrainRenderFrameCommands(
@@ -1983,11 +2253,27 @@ namespace
     void NotifyThreadedWorkers(DriverImpl& impl)
     {
         NLS_PROFILE_SCOPE();
+        if (impl.frameLatency != nullptr)
+            impl.frameLatency->NotifyFenceProgress();
         impl.threadedWorkerWake.Trigger();
         if (impl.taskGraph != nullptr)
-            impl.taskGraph->WakeNamedThread(NLS::Base::TaskGraph::NamedThread::Render);
+            impl.taskGraph->WakeNamedThread(NLS::Base::NamedThread::Render);
         if (impl.taskGraph != nullptr)
-            impl.taskGraph->WakeNamedThread(NLS::Base::TaskGraph::NamedThread::Rhi);
+            impl.taskGraph->WakeNamedThread(NLS::Base::NamedThread::Rhi);
+    }
+
+    void InstallNativeSubmissionProgressNotifier(Driver& driver, DriverImpl& impl)
+    {
+        std::function<void()> notifier;
+
+        {
+            const std::weak_ptr<DriverImpl::RenderCommandFlushLifetime> lifetime = impl.renderCommandFlushLifetime;
+            notifier = [lifetime, implPtr = &impl]
+            {
+                if (!lifetime.expired()) NotifyThreadedWorkers(*implPtr);
+            };
+        }
+        (void)RhiCommandListExecutor::Get().SetNativeSubmissionProgressNotifier(&driver, std::move(notifier));
     }
 
     bool WaitForThreadedWorkerWake(
@@ -2008,7 +2294,7 @@ namespace
         DriverImpl& impl,
         const size_t frameContextIndex)
     {
-        std::shared_ptr<Render::RHI::RHIFence> retirementFence;
+        std::shared_ptr<Render::RHIFence> retirementFence;
         {
             std::lock_guard retirementLock(impl.frameResourceRetirementMutex);
             if (impl.frameResourceSlots == nullptr)
@@ -2054,6 +2340,93 @@ namespace
         return true;
     }
 
+    void ReleaseSwapchainRecordingReferences(Render::RHIFrameContext& frameContext)
+    {
+        if (frameContext.commandBuffer != nullptr)
+            frameContext.commandBuffer->ResetAndReleaseReferences();
+        if (frameContext.commandPool != nullptr)
+            frameContext.commandPool->Reset();
+        for (const auto& childCommandBuffer : frameContext.childCommandBuffers)
+        {
+            if (childCommandBuffer != nullptr)
+                childCommandBuffer->ResetAndReleaseReferences();
+        }
+        for (const auto& childCommandPool : frameContext.childCommandPools)
+        {
+            if (childCommandPool != nullptr)
+                childCommandPool->Reset();
+        }
+        for (const auto& parallelCommandBuffer : frameContext.parallelCommandBuffers)
+        {
+            if (parallelCommandBuffer != nullptr)
+                parallelCommandBuffer->ResetAndReleaseReferences();
+        }
+        for (const auto& parallelCommandPool : frameContext.parallelCommandPools)
+        {
+            if (parallelCommandPool != nullptr)
+                parallelCommandPool->Reset();
+        }
+        for (const auto& resources : frameContext.auxiliaryCommandResources)
+        {
+            if (resources.buffer)
+                resources.buffer->ResetAndReleaseReferences();
+            if (resources.pool)
+                resources.pool->Reset();
+        }
+        if (frameContext.resourceStateTracker != nullptr)
+            frameContext.resourceStateTracker->Reset();
+    }
+
+    // DXGI requires every reference to the old buffers to be released, including readback
+    // textures retained beyond the frame that acquired the image.
+    bool ReleaseSecondarySwapchainFrameReferences(
+        DriverImpl& impl,
+        Driver& driver,
+        const std::shared_ptr<Render::RHISwapchain>& swapchain)
+    {
+        if (swapchain == nullptr)
+            return true;
+
+        auto& executor = RhiCommandListExecutor::Get();
+        const bool onRenderThread = RenderingThreadSystem::IsInRhiThread() || RenderingThreadSystem::IsInRenderingThread();
+        if (!onRenderThread && executor.GetOwner() == &driver && executor.IsInitialized())
+        {
+            // The render thread may still own a frame that has not reached the executor's submit sequence.
+            if (!DriverRendererAccess::TryDrainThreadedRendering(driver, false) || !executor.Flush(RhiFlushFlags::Swapchain))
+                return false;
+        }
+        if (!DrainFrameFencesForResize(impl))
+            return false;
+        (void)executor.ReleaseRetiredBatches();
+        Detail::ReleaseDeferredThreadedFrameScopedResourcesAfterFence(impl);
+
+        const uint32_t imageCount = swapchain->GetImageCount();
+        for (uint32_t imageIndex = 0u; imageIndex < imageCount; ++imageIndex)
+        {
+            const auto view = swapchain->GetBackbufferView(imageIndex);
+            if (view == nullptr)
+                continue;
+            const auto& texture = view->GetTexture();
+            ForgetRememberedReadbackTexture(impl, texture);
+            for (size_t index = 0u; index < impl.GetFrameContextCount(); ++index)
+            {
+                auto& frame = impl.GetFrameContext(index);
+                if (texture != nullptr && frame.explicitReadbackTexture == texture)
+                {
+                    frame.explicitReadbackTexture.reset();
+                    frame.explicitReadbackTextureGeneration = 0u;
+                }
+                if (frame.swapchainBackbufferView != view)
+                    continue;
+                ReleaseSwapchainRecordingReferences(frame);
+                frame.hasAcquiredSwapchainImage = false;
+                frame.swapchainImageIndex = 0u;
+                frame.swapchainBackbufferView.reset();
+            }
+        }
+        return true;
+    }
+
     bool ReleaseFrameContextResources(
         DriverImpl& impl,
         const size_t frameContextIndex,
@@ -2089,6 +2462,7 @@ namespace
         frameContext.childCommandPools.clear();
         frameContext.parallelCommandBuffers.clear();
         frameContext.parallelCommandPools.clear();
+        frameContext.auxiliaryCommandResources.clear();
         frameContext.commandBuffer.reset();
         frameContext.commandPool.reset();
         frameContext.hasAcquiredSwapchainImage = false;
@@ -2097,7 +2471,7 @@ namespace
         return true;
     }
 
-    uint32_t ResolveExplicitFrameContextCount(const Render::Settings::DriverSettings& settings)
+    uint32_t ResolveExplicitFrameContextCount(const Render::DriverSettings& settings)
     {
         return std::max<uint32_t>(1u, settings.framesInFlight);
     }
@@ -2126,7 +2500,7 @@ namespace
             auto& frameContext = impl.GetFrameContext(frameIndex);
             frameContext.frameIndex = frameIndex;
             frameContext.commandPool = impl.explicitDevice->CreateCommandPool(
-                Render::RHI::QueueType::Graphics,
+                Render::QueueType::Graphics,
                 "FrameCommandPool" + std::to_string(frameIndex));
             NLS_ASSERT(frameContext.commandPool != nullptr, "Failed to create command pool for explicit RHI");
             frameContext.commandBuffer = frameContext.commandPool->CreateCommandBuffer(
@@ -2143,11 +2517,11 @@ namespace
             frameContext.computeFinishedSemaphore =
                 impl.explicitDevice->CreateSemaphore("FrameCompute" + std::to_string(frameIndex));
             NLS_ASSERT(frameContext.computeFinishedSemaphore != nullptr, "Failed to create compute semaphore for explicit RHI");
-            frameContext.resourceStateTracker = Render::RHI::CreateDefaultResourceStateTracker();
-            frameContext.descriptorAllocator = Render::RHI::CreateDefaultDescriptorAllocator(
+            frameContext.resourceStateTracker = Render::CreateDefaultResourceStateTracker();
+            frameContext.descriptorAllocator = Render::CreateDefaultDescriptorAllocator(
                 65536u,
                 impl.descriptorAllocationFailureCount);
-            frameContext.uploadContext = Render::Backend::CreateUploadContextForRhiDevice(impl.explicitDevice);
+            frameContext.uploadContext = Render::CreateUploadContextForRhiDevice(impl.explicitDevice);
         }
         // Resource capacity does not determine the permitted CPU queue depth.
         impl.frameLatency = std::make_unique<FrameLatencyController>(
@@ -2274,27 +2648,27 @@ namespace
 
 void Detail::RememberCompletedReadbackTexture(
     DriverImpl& impl,
-    const std::shared_ptr<Render::RHI::RHITexture>& texture,
+    const std::shared_ptr<Render::RHITexture>& texture,
     const uint64_t generation)
 {
-    NLS::Render::Context::RememberCompletedReadbackTexture(impl, texture, generation);
+    NLS::Render::RememberCompletedReadbackTexture(impl, texture, generation);
 }
 
 const char* Detail::ToPassDebugName(const RenderPassCommandKind kind)
 {
-    return NLS::Render::Context::ToPassDebugName(kind);
+    return NLS::Render::ToPassDebugName(kind);
 }
 
 const char* Detail::ResolvePassProfileScopeName(const RenderPassCommandInput& input)
 {
-    return NLS::Render::Context::ResolvePassProfileScopeName(input);
+    return NLS::Render::ResolvePassProfileScopeName(input);
 }
 
 bool Detail::IsPassRecordable(
     const RenderScenePackage& package,
     const RenderPassCommandInput& input)
 {
-    return NLS::Render::Context::IsPassRecordable(package, input);
+    return NLS::Render::IsPassRecordable(package, input);
 }
 
 void Detail::LogSkippedPass(
@@ -2302,17 +2676,17 @@ void Detail::LogSkippedPass(
     const RenderPassCommandInput& passInput,
     const char* reason)
 {
-    NLS::Render::Context::LogSkippedPass(package, passInput, reason);
+    NLS::Render::LogSkippedPass(package, passInput, reason);
 }
 
 bool Detail::BeginPassCommandPlan(
-    Render::RHI::RHICommandBuffer& commandBuffer,
-    const std::shared_ptr<Render::RHI::RHITextureView>& swapchainBackbufferView,
-    const std::shared_ptr<Render::RHI::RHITextureView>& swapchainDepthStencilView,
+    Render::RHICommandBuffer& commandBuffer,
+    const std::shared_ptr<Render::RHITextureView>& swapchainBackbufferView,
+    const std::shared_ptr<Render::RHITextureView>& swapchainDepthStencilView,
     const RenderPassCommandInput& input,
-    Render::RHI::RHIFrameContext* frameContext)
+    Render::RHIFrameContext* frameContext)
 {
-    return NLS::Render::Context::BeginPassCommandPlan(
+    return NLS::Render::BeginPassCommandPlan(
         commandBuffer,
         swapchainBackbufferView,
         swapchainDepthStencilView,
@@ -2321,44 +2695,44 @@ bool Detail::BeginPassCommandPlan(
 }
 
 void Detail::EndPassCommandPlan(
-    Render::RHI::RHICommandBuffer& commandBuffer,
+    Render::RHICommandBuffer& commandBuffer,
     const RenderPassCommandInput* input,
-    Render::RHI::RHIFrameContext* frameContext)
+    Render::RHIFrameContext* frameContext)
 {
-    NLS::Render::Context::EndPassCommandPlan(commandBuffer, input, frameContext);
+    NLS::Render::EndPassCommandPlan(commandBuffer, input, frameContext);
 }
 
 bool Detail::HasResourceVisibilityTransitions(const RenderPassCommandInput& input)
 {
-    return NLS::Render::Context::HasResourceVisibilityTransitions(input);
+    return NLS::Render::HasResourceVisibilityTransitions(input);
 }
 
 bool Detail::RecordResourceVisibilityTransitions(
-    Render::RHI::RHICommandBuffer& commandBuffer,
+    Render::RHICommandBuffer& commandBuffer,
     const RenderPassCommandInput& input,
-    Render::RHI::RHIFrameContext* frameContext)
+    Render::RHIFrameContext* frameContext)
 {
-    return NLS::Render::Context::RecordResourceVisibilityTransitions(
+    return NLS::Render::RecordResourceVisibilityTransitions(
         commandBuffer,
         input,
         frameContext);
 }
 
 uint64_t Detail::RecordPreparedDrawCommandsForPass(
-    Render::RHI::RHICommandBuffer* commandBuffer,
+    Render::RHICommandBuffer* commandBuffer,
     const RenderPassCommandInput& input)
 {
-    return NLS::Render::Context::RecordPreparedDrawCommandsForPass(commandBuffer, input);
+    return NLS::Render::RecordPreparedDrawCommandsForPass(commandBuffer, input);
 }
 
 uint64_t Detail::RecordPreparedDrawCommandsForPassRange(
-    Render::RHI::RHICommandBuffer* commandBuffer,
+    Render::RHICommandBuffer* commandBuffer,
     const RenderPassCommandInput& input,
     const std::vector<RecordedDrawCommandInput>& recordedDrawCommands,
     const uint64_t recordedDrawBegin,
     const uint64_t recordedDrawCount)
 {
-    return NLS::Render::Context::RecordPreparedDrawCommandsForPassRange(
+    return NLS::Render::RecordPreparedDrawCommandsForPassRange(
         commandBuffer,
         input,
         recordedDrawCommands,
@@ -2367,18 +2741,18 @@ uint64_t Detail::RecordPreparedDrawCommandsForPassRange(
 }
 
 uint64_t Detail::RecordComputeDispatches(
-    Render::RHI::RHICommandBuffer& commandBuffer,
+    Render::RHICommandBuffer& commandBuffer,
     const std::vector<RecordedComputeDispatchInput>& dispatchInputs,
     const bool recordShaderReadBarriers)
 {
-    return NLS::Render::Context::RecordComputeDispatches(
+    return NLS::Render::RecordComputeDispatches(
         commandBuffer,
         dispatchInputs,
         recordShaderReadBarriers);
 }
 
 uint64_t RecordComputeDispatchInputs(
-    Render::RHI::RHICommandBuffer& commandBuffer,
+    Render::RHICommandBuffer& commandBuffer,
     const std::vector<RecordedComputeDispatchInput>& dispatchInputs,
     const bool recordShaderReadBarriers)
 {
@@ -2387,24 +2761,24 @@ uint64_t RecordComputeDispatchInputs(
 
 bool Detail::SupportsThreadedFoundationExecution(const DriverImpl& impl)
 {
-    return NLS::Render::Context::SupportsThreadedFoundationExecution(impl);
+    return NLS::Render::SupportsThreadedFoundationExecution(impl);
 }
 
 
 void Detail::NotifyThreadedWorkers(DriverImpl& impl)
 {
-    NLS::Render::Context::NotifyThreadedWorkers(impl);
+    NLS::Render::NotifyThreadedWorkers(impl);
 }
 
 bool Detail::WaitForThreadedWorkerWake(DriverImpl& impl, const uint64_t observedGeneration)
 {
-    return NLS::Render::Context::WaitForThreadedWorkerWake(impl, observedGeneration);
+    return NLS::Render::WaitForThreadedWorkerWake(impl, observedGeneration);
 }
 
 void Detail::PopulateVisibilityTransitionsFromResourceUsage(
     std::vector<ParallelCommandWorkUnit>& workUnits)
 {
-    NLS::Render::Context::PopulateVisibilityTransitionsFromResourceUsage(workUnits);
+    NLS::Render::PopulateVisibilityTransitionsFromResourceUsage(workUnits);
 }
 
 Driver* TryGetLocatedDriver()
@@ -2438,7 +2812,7 @@ Driver& RequireLocatedDriver(const std::string_view ownerName)
     return *static_cast<Driver*>(nullptr);
 }
 
-std::optional<Render::Settings::EGraphicsBackend> TryGetLocatedActiveGraphicsBackend()
+std::optional<Render::EGraphicsBackend> TryGetLocatedActiveGraphicsBackend()
 {
     if (const auto* driver = TryGetLocatedDriver(); driver != nullptr)
         return driver->GetActiveGraphicsBackend();
@@ -2461,14 +2835,19 @@ bool DriverRendererAccess::IsLightGridEnabled(const Driver& driver)
     return driver.m_impl != nullptr && driver.m_impl->lightGridEnabled;
 }
 
-std::shared_ptr<Render::RHI::RHIDevice> DriverRendererAccess::GetExplicitDevice(const Driver& driver)
+std::shared_ptr<Render::RHIDevice> DriverRendererAccess::GetExplicitDevice(const Driver& driver)
 {
 	return driver.m_impl->explicitDevice;
 }
 
+std::shared_ptr<RHISwapchain> DriverRendererAccess::CaptureSwapchain(const Driver& driver)
+{
+    return driver.m_impl ? ActivePlatformSwapchain(*driver.m_impl) : nullptr;
+}
+
 void DriverRendererAccess::PrepareSwapchainSceneOutput(Driver& driver, RenderScenePackage& package)
 {
-    if (!package.targetsSwapchain || !HasExplicitRHI(driver) || driver.m_impl->explicitSwapchain == nullptr)
+    if (!package.targetsSwapchain || !HasExplicitRHI(driver) || package.targetSwapchain == nullptr)
         return;
     if (!RenderingThreadSystem::IsInRenderingThread())
         throw std::logic_error("Swapchain scene output must be prepared on the render thread");
@@ -2482,7 +2861,7 @@ void DriverRendererAccess::PrepareSwapchainSceneOutput(Driver& driver, RenderSce
             throw std::logic_error("Swapchain scene output cannot mutate a GPU-owned resource slot");
     }
     driver.m_impl->swapchainSceneOutput.Prepare(driver, driver.m_impl->GetFrameContext(*slotIndex), package,
-        driver.m_impl->explicitSwapchain->GetDesc().backbufferFormat);
+        package.targetSwapchain->GetDesc().backbufferFormat);
 }
 
 bool DriverRendererAccess::TryEnqueueRenderFrame(
@@ -2504,11 +2883,14 @@ bool DriverRendererAccess::TryEnqueueRenderFrame(
         auto pendingUiConsumer = snapshot.targetsSwapchain
             ? std::make_shared<PendingUiSnapshotConsumer>(*driver.m_impl) : nullptr;
         auto originalRenderSceneBuilder = std::move(renderSceneBuilder);
+        const auto frameTargetSwapchain = snapshot.targetSwapchain != nullptr ? snapshot.targetSwapchain : CaptureSwapchain(driver);
         renderSceneBuilder = [&driver, originalRenderSceneBuilder = std::move(originalRenderSceneBuilder),
-                                 pendingUiConsumer = std::move(pendingUiConsumer)](
+                                 pendingUiConsumer = std::move(pendingUiConsumer),
+                                 frameTargetSwapchain](
                                  const size_t lifecycleSlotIndex) mutable
         {
             auto package = originalRenderSceneBuilder(lifecycleSlotIndex);
+            package.targetSwapchain = frameTargetSwapchain;
             if (package.targetsSwapchain)
             {
                 uint64_t consumedUiSnapshotGeneration = 0u;
@@ -2516,7 +2898,8 @@ bool DriverRendererAccess::TryEnqueueRenderFrame(
                 auto uiSnapshot = DriverUIAccess::ConsumePendingUiDrawDataSnapshot(
                     driver,
                     &consumedUiSnapshotGeneration,
-                    &observedPresentationInvalidationGeneration);
+                    &observedPresentationInvalidationGeneration,
+                    &package);
                 if (uiSnapshot != nullptr && uiSnapshot->hasVisibleDraws)
                 {
                     if (!AttachUiOverlaySnapshotToRenderScenePackage(package, uiSnapshot))
@@ -2528,9 +2911,6 @@ bool DriverRendererAccess::TryEnqueueRenderFrame(
                     }
                     else
                     {
-                        package.uiReferencedTextureIdentities =
-                            driver.m_impl->uiTextureRegistry.CollectReferencedTextureIdentities(
-                                *uiSnapshot);
                         package.uiOverlayPresentationInvalidationGeneration =
                             observedPresentationInvalidationGeneration;
                     }
@@ -2692,7 +3072,7 @@ std::vector<uint64_t> DriverRendererAccess::CollectStreamingDependencyPins(const
 
 bool DriverRendererAccess::SetPreviewVsyncOverride(Driver& driver,std::optional<bool> value)
 {
-    const bool supported=driver.GetActiveGraphicsBackend()==Settings::EGraphicsBackend::DX12;
+    const bool supported=driver.GetActiveGraphicsBackend()==EGraphicsBackend::DX12;
     driver.m_impl->previewPresentVsync.store(supported&&value.has_value()?(*value?1:0):-1,std::memory_order_release);
     return supported;
 }
@@ -2714,7 +3094,7 @@ void DriverRendererAccess::SetViewport(
 	NLS_ASSERT(driver.m_impl->explicitDevice != nullptr, "Driver requires explicitDevice for all backends");
 }
 
-Render::Data::PipelineState DriverRendererAccess::CreatePipelineState(const Driver& driver)
+Render::PipelineState DriverRendererAccess::CreatePipelineState(const Driver& driver)
 {
 	return driver.m_impl->defaultPipelineState;
 }
@@ -2722,17 +3102,18 @@ Render::Data::PipelineState DriverRendererAccess::CreatePipelineState(const Driv
 bool DriverRendererAccess::SupportsEditorPickingReadback(const Driver& driver)
 {
 	NLS_ASSERT(driver.m_impl->explicitDevice != nullptr, "Driver requires explicitDevice for all backends");
-	return Render::Settings::SupportsEditorPickingReadback(driver.m_impl->explicitDevice->GetCapabilities());
+	return Render::SupportsEditorPickingReadback(driver.m_impl->explicitDevice->GetCapabilities());
 }
 
-Render::FrameGraph::FrameGraphExecutionContext DriverRendererAccess::CreateFrameGraphExecutionContext(const Driver& driver)
+Render::FrameGraphExecutionContext DriverRendererAccess::CreateFrameGraphExecutionContext(const Driver& driver)
 {
 	const auto* frameContext = Detail::GetActiveFrameContext(*driver.m_impl);
 	return {
 		const_cast<Driver&>(driver),
 		driver.m_impl->explicitDevice.get(),
 		frameContext != nullptr ? frameContext->commandBuffer.get() : nullptr,
-		const_cast<Render::RHI::RHIFrameContext*>(frameContext)
+		const_cast<Render::RHIFrameContext*>(frameContext),
+		driver.m_impl->transientResourcePool.get()
 	};
 }
 
@@ -2781,6 +3162,53 @@ size_t DriverRendererAccess::GetFrameContextSlotCount(const Driver& driver)
         return driver.m_impl->GetFrameContextCount();
 
     return 0u;
+}
+
+std::shared_ptr<RHIFence> DriverRendererAccess::GetActiveFrameRetirementFence(const Driver& driver)
+{
+    if (driver.m_impl == nullptr)
+        return {};
+    const auto* frameContext = Detail::GetActiveFrameContext(*driver.m_impl);
+    return frameContext != nullptr ? frameContext->frameFence : nullptr;
+}
+
+std::shared_ptr<RHITexture> DriverRendererAccess::AcquireTransientTexture(
+    const Driver& driver,
+    const RHITextureDesc& desc)
+{
+    if (driver.m_impl == nullptr || driver.m_impl->transientResourcePool == nullptr ||
+        driver.m_impl->explicitDevice == nullptr)
+    {
+        return {};
+    }
+
+    // Only reuse when this frame has a retirement fence. Without one there is no
+    // proof point, so the caller keeps creating and destroying directly rather
+    // than aliasing a texture the GPU may still be reading.
+    if (GetActiveFrameRetirementFence(driver) == nullptr)
+        return {};
+
+    return driver.m_impl->transientResourcePool->AcquireTexture(*driver.m_impl->explicitDevice, desc);
+}
+
+void DriverRendererAccess::ReleaseTransientTexture(
+    const Driver& driver,
+    const std::shared_ptr<RHITexture>& texture)
+{
+    if (texture == nullptr || driver.m_impl == nullptr ||
+        driver.m_impl->transientResourcePool == nullptr ||
+        driver.m_impl->explicitDevice == nullptr)
+    {
+        return;
+    }
+
+    // Bind the return to the active frame's fence: the object stays
+    // PendingRetirement until that slot's GPU work completes, so a later frame
+    // cannot receive it while this one still reads it.
+    driver.m_impl->transientResourcePool->ReleaseTexture(
+        *driver.m_impl->explicitDevice,
+        texture,
+        GetActiveFrameRetirementFence(driver));
 }
 
 size_t DriverRendererAccess::GetFrameResourceSlotCount(const Driver& driver)
@@ -2846,7 +3274,7 @@ namespace
                 return impl.reservedFrameResourceLease->slotIndex;
         }
         if (impl.explicitDevice != nullptr && impl.GetFrameContextCount() == 0u &&
-            impl.explicitDevice->GetQueue(Render::RHI::QueueType::Graphics) != nullptr)
+            impl.explicitDevice->GetQueue(Render::QueueType::Graphics) != nullptr)
             RebuildExplicitFrameContextRing(impl,
                 static_cast<uint32_t>(impl.frameResourceSlots->GetSlotCount()));
 
@@ -2876,8 +3304,8 @@ namespace
             }
         };
         const bool reservePresentationSlot = impl.frameResourceSlots->GetSlotCount() > 1u &&
-            impl.explicitSwapchain != nullptr && impl.explicitDevice != nullptr &&
-            RHI::GetUIOverlayFrameGraphFeature(impl.explicitDevice.get()).supported;
+            ActivePlatformSwapchain(impl) != nullptr && impl.explicitDevice != nullptr &&
+            GetUIOverlayFrameGraphFeature(impl.explicitDevice.get()).supported;
 
         for (;;)
         {
@@ -2885,7 +3313,7 @@ namespace
                 return std::nullopt;
             const auto wakeGeneration = impl.threadedWorkerWake.Generation();
             std::optional<size_t> candidate;
-            std::shared_ptr<Render::RHI::RHIFence> retirementFence;
+            std::shared_ptr<Render::RHIFence> retirementFence;
             {
                 std::lock_guard retirementLock(impl.frameResourceRetirementMutex);
                 const size_t presentationSlot = impl.frameResourceSlots->GetSlotCount() - 1u;
@@ -2918,10 +3346,15 @@ namespace
                         : retirementDeadline == std::chrono::steady_clock::time_point::max()
                             ? std::chrono::nanoseconds::max()
                             : std::chrono::nanoseconds(ResolveRemainingWaitNanoseconds(retirementDeadline));
-                    const uint32_t presentationBudget = reservePresentationSlot && !targetsSwapchain &&
-                            impl.frameLatency->GetMaxFramesInFlight() > 1u
-                        ? 1u : 0u;
-                    const auto frameId = impl.frameLatency->ReserveFrame(wait, presentationBudget);
+                    // A queued presentation already occupies its CPU budget. A non-blocking preview can
+                    // use the remaining capacity without borrowing the swapchain's reserved GPU slot.
+                    const bool reserveCpuForPresentation = reservePresentationSlot && !targetsSwapchain && impl.frameLatency->GetMaxFramesInFlight() > 1u && (waitForRetirement || !Detail::HasPendingSwapchainFrame(impl));
+                    const uint32_t presentationBudget = reserveCpuForPresentation ? 1u : 0u;
+                    std::optional<uint64_t> frameId;
+                    {
+                        NLS_PROFILE_NAMED_SCOPE("FrameAdmission::ReserveCpuBudget");
+                        frameId = impl.frameLatency->ReserveFrame(wait, presentationBudget);
+                    }
                     if (!frameId.has_value())
                     {
                         NLS_PROFILE_NAMED_SCOPE("FrameAdmission::CpuBudgetUnavailable");
@@ -2931,8 +3364,11 @@ namespace
                     budget.frameId = *frameId;
                 }
                 if (*candidate < impl.GetFrameContextCount())
+                {
+                    NLS_PROFILE_NAMED_SCOPE("FrameAdmission::RetireResources");
                     (void)Detail::ReleaseDeferredThreadedFrameScopedResourcesAfterFence(
                         impl, impl.GetFrameContext(*candidate), *candidate);
+                }
                 if (admissionCancelled())
                     return std::nullopt;
                 std::lock_guard retirementLock(impl.frameResourceRetirementMutex);
@@ -3064,13 +3500,13 @@ std::optional<size_t> DriverRendererAccess::GetReservedFrameContextSlotIndex(con
     return lease.has_value() ? std::optional<size_t>(lease->slotIndex) : std::nullopt;
 }
 
-std::shared_ptr<Render::RHI::RHICommandBuffer> DriverRendererAccess::GetActiveExplicitCommandBuffer(const Driver& driver)
+std::shared_ptr<Render::RHICommandBuffer> DriverRendererAccess::GetActiveExplicitCommandBuffer(const Driver& driver)
 {
 	const auto* frameContext = Detail::GetActiveFrameContext(*driver.m_impl);
 	return frameContext != nullptr ? frameContext->commandBuffer : nullptr;
 }
 
-std::shared_ptr<Render::RHI::RHITextureView> DriverRendererAccess::GetSwapchainBackbufferView(const Driver& driver)
+std::shared_ptr<Render::RHITextureView> DriverRendererAccess::GetSwapchainBackbufferView(const Driver& driver)
 {
 	const auto* frameContext = Detail::GetActiveFrameContext(*driver.m_impl);
 	if (frameContext == nullptr)
@@ -3078,7 +3514,7 @@ std::shared_ptr<Render::RHI::RHITextureView> DriverRendererAccess::GetSwapchainB
 	return frameContext->swapchainBackbufferView;
 }
 
-std::shared_ptr<Render::RHI::RHITextureView> DriverRendererAccess::GetSwapchainDepthStencilView(const Driver& driver)
+std::shared_ptr<Render::RHITextureView> DriverRendererAccess::GetSwapchainDepthStencilView(const Driver& driver)
 {
 	const auto* frameContext = Detail::GetActiveFrameContext(*driver.m_impl);
 	if (frameContext == nullptr)
@@ -3086,11 +3522,11 @@ std::shared_ptr<Render::RHI::RHITextureView> DriverRendererAccess::GetSwapchainD
 	return frameContext->swapchainDepthStencilView;
 }
 
-std::shared_ptr<Render::RHI::RHITexture> DriverRendererAccess::ResolveReadbackTexture(const Driver& driver)
+std::shared_ptr<Render::RHITexture> DriverRendererAccess::ResolveReadbackTexture(const Driver& driver)
 {
     if (const auto* frameContext = Detail::GetActiveFrameContext(*driver.m_impl); frameContext != nullptr)
     {
-        if (const auto texture = Render::FrameGraph::ResolveActiveExplicitReadbackTexture(frameContext);
+        if (const auto texture = Render::ResolveActiveExplicitReadbackTexture(frameContext);
             texture != nullptr)
         {
             return texture;
@@ -3103,7 +3539,7 @@ std::shared_ptr<Render::RHI::RHITexture> DriverRendererAccess::ResolveReadbackTe
 
 bool DriverRendererAccess::HasCompletedReadbackTexture(
     const Driver& driver,
-    const std::shared_ptr<Render::RHI::RHITexture>& texture)
+    const std::shared_ptr<Render::RHITexture>& texture)
 {
     if (driver.m_impl == nullptr || texture == nullptr)
         return false;
@@ -3113,7 +3549,7 @@ bool DriverRendererAccess::HasCompletedReadbackTexture(
 
 bool DriverRendererAccess::HasCompletedReadbackTexture(
     const Driver& driver,
-    const std::shared_ptr<Render::RHI::RHITexture>& texture,
+    const std::shared_ptr<Render::RHITexture>& texture,
     const uint64_t generation)
 {
     if (driver.m_impl == nullptr || texture == nullptr)
@@ -3124,7 +3560,7 @@ bool DriverRendererAccess::HasCompletedReadbackTexture(
 
 uint64_t DriverRendererAccess::BeginReadbackTextureSubmission(
     const Driver& driver,
-    const std::shared_ptr<Render::RHI::RHITexture>& texture)
+    const std::shared_ptr<Render::RHITexture>& texture)
 {
     if (driver.m_impl == nullptr || texture == nullptr)
         return 0u;
@@ -3152,7 +3588,7 @@ uint64_t DriverRendererAccess::BeginReadbackTextureSubmission(
 
 bool DriverRendererAccess::SetActiveReadbackTexture(
     const Driver& driver,
-    const std::shared_ptr<Render::RHI::RHITexture>& texture,
+    const std::shared_ptr<Render::RHITexture>& texture,
     const uint64_t generation)
 {
     if (driver.m_impl == nullptr || texture == nullptr)
@@ -3169,7 +3605,7 @@ bool DriverRendererAccess::SetActiveReadbackTexture(
 
 void DriverRendererAccess::InvalidateCompletedReadbackTexture(
     const Driver& driver,
-    const std::shared_ptr<Render::RHI::RHITexture>& texture)
+    const std::shared_ptr<Render::RHITexture>& texture)
 {
     if (driver.m_impl == nullptr || texture == nullptr)
         return;
@@ -3177,12 +3613,12 @@ void DriverRendererAccess::InvalidateCompletedReadbackTexture(
     ForgetRememberedReadbackTexture(*driver.m_impl, texture);
 }
 
-std::shared_ptr<Render::RHI::PipelineCache> DriverRendererAccess::GetPipelineCache(const Driver& driver)
+std::shared_ptr<Render::PipelineCache> DriverRendererAccess::GetPipelineCache(const Driver& driver)
 {
     return driver.m_impl->pipelineCache;
 }
 
-std::shared_ptr<Render::RHI::DescriptorAllocator> DriverRendererAccess::GetActiveDescriptorAllocator(const Driver& driver)
+std::shared_ptr<Render::DescriptorAllocator> DriverRendererAccess::GetActiveDescriptorAllocator(const Driver& driver)
 {
     auto slotIndex = GetActiveFrameContextSlotIndex(driver);
     if (!slotIndex.has_value() && RenderingThreadSystem::IsInGameThread())
@@ -3192,17 +3628,17 @@ std::shared_ptr<Render::RHI::DescriptorAllocator> DriverRendererAccess::GetActiv
     return driver.m_impl->GetFrameContext(*slotIndex).descriptorAllocator;
 }
 
-std::shared_ptr<Render::RHI::RHIBindingLayout> DriverRendererAccess::CreateExplicitBindingLayout(
+std::shared_ptr<Render::RHIBindingLayout> DriverRendererAccess::CreateExplicitBindingLayout(
 	const Driver& driver,
-	const Render::RHI::RHIBindingLayoutDesc& desc)
+	const Render::RHIBindingLayoutDesc& desc)
 {
 	return driver.m_impl->explicitDevice != nullptr ? driver.m_impl->explicitDevice->CreateBindingLayout(desc) : nullptr;
 }
 
-std::shared_ptr<Render::RHI::RHIBindingSet> DriverRendererAccess::CreateExplicitBindingSet(
+std::shared_ptr<Render::RHIBindingSet> DriverRendererAccess::CreateExplicitBindingSet(
 	const Driver& driver,
-	const Render::RHI::RHIBindingSetDesc& desc,
-    const Render::RHI::DescriptorAllocationLifetime allocationLifetime)
+	const Render::RHIBindingSetDesc& desc,
+    const Render::DescriptorAllocationLifetime allocationLifetime)
 {
     const auto descriptorAllocator = GetActiveDescriptorAllocator(driver);
     uint64_t frameIndex = 0u;
@@ -3231,8 +3667,8 @@ void DriverRendererAccess::ReadPixels(
 	const uint32_t y,
 	const uint32_t width,
 	const uint32_t height,
-	const Settings::EPixelDataFormat format,
-	const Settings::EPixelDataType type,
+	const EPixelDataFormat format,
+	const EPixelDataType type,
 	void* data)
 {
 	const auto result = ReadPixelsChecked(
@@ -3250,13 +3686,13 @@ void DriverRendererAccess::ReadPixels(
 
 void DriverRendererAccess::ReadPixels(
     const Driver& driver,
-    const std::shared_ptr<Render::RHI::RHITexture>& texture,
+    const std::shared_ptr<Render::RHITexture>& texture,
     const uint32_t x,
     const uint32_t y,
     const uint32_t width,
     const uint32_t height,
-    const Settings::EPixelDataFormat format,
-    const Settings::EPixelDataType type,
+    const EPixelDataFormat format,
+    const EPixelDataType type,
     void* data)
 {
     const auto result = ReadPixelsChecked(
@@ -3273,14 +3709,14 @@ void DriverRendererAccess::ReadPixels(
         NLS_LOG_WARNING("DriverRendererAccess::ReadPixels failed: " + result.message);
 }
 
-Render::RHI::RHIReadbackResult DriverRendererAccess::ReadPixelsChecked(
+Render::RHIReadbackResult DriverRendererAccess::ReadPixelsChecked(
     const Driver& driver,
     const uint32_t x,
     const uint32_t y,
     const uint32_t width,
     const uint32_t height,
-    const Settings::EPixelDataFormat format,
-    const Settings::EPixelDataType type,
+    const EPixelDataFormat format,
+    const EPixelDataType type,
     void* data)
 {
     return RhiCommandListExecutor::ReadPixelsChecked(
@@ -3294,15 +3730,15 @@ Render::RHI::RHIReadbackResult DriverRendererAccess::ReadPixelsChecked(
         data);
 }
 
-Render::RHI::RHIReadbackResult DriverRendererAccess::ReadPixelsChecked(
+Render::RHIReadbackResult DriverRendererAccess::ReadPixelsChecked(
     const Driver& driver,
-    const std::shared_ptr<Render::RHI::RHITexture>& texture,
+    const std::shared_ptr<Render::RHITexture>& texture,
     const uint32_t x,
     const uint32_t y,
     const uint32_t width,
     const uint32_t height,
-    const Settings::EPixelDataFormat format,
-    const Settings::EPixelDataType type,
+    const EPixelDataFormat format,
+    const EPixelDataType type,
     void* data)
 {
     return RhiCommandListExecutor::ReadPixelsChecked(
@@ -3317,14 +3753,14 @@ Render::RHI::RHIReadbackResult DriverRendererAccess::ReadPixelsChecked(
         data);
 }
 
-Render::RHI::RHIReadbackResult DriverRendererAccess::BeginReadPixels(
+Render::RHIReadbackResult DriverRendererAccess::BeginReadPixels(
     const Driver& driver,
     const uint32_t x,
     const uint32_t y,
     const uint32_t width,
     const uint32_t height,
-    const Settings::EPixelDataFormat format,
-    const Settings::EPixelDataType type,
+    const EPixelDataFormat format,
+    const EPixelDataType type,
     void* data)
 {
     return RhiCommandListExecutor::BeginReadPixels(
@@ -3338,15 +3774,15 @@ Render::RHI::RHIReadbackResult DriverRendererAccess::BeginReadPixels(
         data);
 }
 
-Render::RHI::RHIReadbackResult DriverRendererAccess::BeginReadPixels(
+Render::RHIReadbackResult DriverRendererAccess::BeginReadPixels(
     const Driver& driver,
-    const std::shared_ptr<Render::RHI::RHITexture>& texture,
+    const std::shared_ptr<Render::RHITexture>& texture,
     const uint32_t x,
     const uint32_t y,
     const uint32_t width,
     const uint32_t height,
-    const Settings::EPixelDataFormat format,
-    const Settings::EPixelDataType type,
+    const EPixelDataFormat format,
+    const EPixelDataType type,
     void* data)
 {
     return RhiCommandListExecutor::BeginReadPixels(
@@ -3361,9 +3797,9 @@ Render::RHI::RHIReadbackResult DriverRendererAccess::BeginReadPixels(
         data);
 }
 
-Render::RHI::RHIReadbackResult DriverRendererAccess::PollReadbackCompletion(
+Render::RHIReadbackResult DriverRendererAccess::PollReadbackCompletion(
     const Driver& driver,
-    const Render::RHI::RHIReadbackResult& readback)
+    const Render::RHIReadbackResult& readback)
 {
     return RhiCommandListExecutor::PollReadbackCompletion(driver, readback);
 }
@@ -3381,18 +3817,18 @@ void DriverRendererAccess::Clear(
 	NLS_ASSERT(false, "Clear should not be called with explicitDevice - use BeginRenderPass with LoadOp::Clear");
 }
 
-const Settings::EngineDiagnosticsSettings& DriverRendererAccess::GetDiagnosticsSettings(const Driver& driver)
+const EngineDiagnosticsSettings& DriverRendererAccess::GetDiagnosticsSettings(const Driver& driver)
 {
 	return driver.m_impl->diagnostics;
 }
 
-void DriverRendererAccess::SetDiagnosticsSettings(Driver& driver, const Settings::EngineDiagnosticsSettings& settings)
+void DriverRendererAccess::SetDiagnosticsSettings(Driver& driver, const EngineDiagnosticsSettings& settings)
 {
 	driver.m_impl->diagnostics = settings;
-	Settings::SetThreadDiagnosticsSettings(settings);
+	SetThreadDiagnosticsSettings(settings);
 }
 
-Render::RHI::NativeRenderDeviceInfo DriverUIAccess::GetNativeDeviceInfo(const Driver& driver)
+Render::NativeRenderDeviceInfo DriverUIAccess::GetNativeDeviceInfo(const Driver& driver)
 {
 	// Use explicit device - it has its own UI resources (renderPass, descriptorPool)
 	// created via CreateUIResources() in the constructor
@@ -3457,7 +3893,12 @@ void DriverUIAccess::PresentSwapchain(Driver& driver)
 	RhiCommandListExecutor::PresentSwapchain(driver);
 }
 
-void DriverUIAccess::SetPolygonMode(Driver& driver, const Settings::ERasterizationMode mode)
+uint64_t DriverUIAccess::GetSuccessfulPresentationCount(const Driver& driver)
+{
+    return driver.m_impl->successfulPresentationCount.load(std::memory_order_relaxed);
+}
+
+void DriverUIAccess::SetPolygonMode(Driver& driver, const ERasterizationMode mode)
 {
 	driver.SetPolygonMode(mode);
 }
@@ -3535,22 +3976,56 @@ bool DriverUIAccess::IsRenderDocEnabled(const Driver& driver)
 		driver.m_impl->renderDocCaptureController->IsEnabled();
 }
 
+void DriverUIAccess::PublishUiRenderCommands(
+    Driver& driver,
+    std::shared_ptr<const RHIUiCommandStreamSnapshot> commands)
+{
+    if (driver.m_impl == nullptr)
+        return;
+    const uint64_t frameId = commands != nullptr ? commands->params.frameId : 0u;
+    const uint64_t contentSignature = commands != nullptr ? commands->contentSignature : 0u;
+    std::lock_guard lock(driver.m_impl->pendingUiOverlaySnapshotMutex);
+    driver.m_impl->pendingUiRenderCommands = std::move(commands);
+    driver.m_impl->pendingUiOverlaySnapshotFrameId = frameId;
+    driver.m_impl->latestUiOverlayContentSignature = contentSignature;
+    ++driver.m_impl->pendingUiOverlaySnapshotGeneration;
+}
+
+std::shared_ptr<const RHIUiCommandStreamSnapshot> DriverUIAccess::ConsumePendingUiRenderCommands(
+    Driver& driver)
+{
+    if (driver.m_impl == nullptr)
+        return {};
+    std::lock_guard lock(driver.m_impl->pendingUiOverlaySnapshotMutex);
+    return std::move(driver.m_impl->pendingUiRenderCommands);
+}
+
 void DriverUIAccess::PublishUiDrawDataSnapshot(
     Driver& driver,
-    std::shared_ptr<const UI::UiDrawDataSnapshot> snapshot)
+    std::shared_ptr<const NLS::UI::UiDrawDataSnapshot> snapshot)
 {
     if (driver.m_impl == nullptr)
         return;
 
     const uint64_t frameId = snapshot != nullptr ? snapshot->frameId : 0u;
+    if (snapshot && Base::Profiler::IsEnabled())
+    {
+        Base::Profiler::SubmitCounter("Vertices", "UI", snapshot->totalVertexCount);
+        Base::Profiler::SubmitCounter("Indices", "UI", snapshot->totalIndexCount);
+        Base::Profiler::SubmitCounter("Draw lists", "UI", snapshot->drawListCount);
+        Base::Profiler::SubmitCounter("Draw commands", "UI Details", snapshot->copyDiagnostics.copiedCommandCount);
+        Base::Profiler::SubmitCounter("Text runs", "UI Details", static_cast<double>(snapshot->textRuns.size()));
+        Base::Profiler::SubmitCounter("Mask layers", "UI Details", static_cast<double>(snapshot->maskLayers.size()));
+    }
     const uint64_t contentSignature = snapshot != nullptr
-        ? UI::ResolveUiDrawDataContentSignature(*snapshot)
+        ? NLS::UI::ResolveUiDrawDataContentSignature(*snapshot)
         : 0u;
     bool presentationChanged = false;
     {
         std::lock_guard lock(driver.m_impl->pendingUiOverlaySnapshotMutex);
         presentationChanged =
             driver.m_impl->latestUiOverlayContentSignature != contentSignature;
+        driver.m_impl->pendingUiTarget = ActivePlatformSwapchain(*driver.m_impl);
         driver.m_impl->pendingUiOverlaySnapshot = std::move(snapshot);
         driver.m_impl->pendingUiOverlaySnapshotFrameId = frameId;
         if (frameId != 0u)
@@ -3578,7 +4053,7 @@ bool DriverUIAccess::PublishUiOnlyFrame(
 
     if (driver.m_impl == nullptr ||
         driver.m_impl->explicitDevice == nullptr ||
-        driver.m_impl->explicitSwapchain == nullptr ||
+        ActivePlatformSwapchain(*driver.m_impl) == nullptr ||
         driver.m_impl->frameResourceSlots == nullptr ||
         renderWidth == 0u ||
         renderHeight == 0u)
@@ -3587,50 +4062,57 @@ bool DriverUIAccess::PublishUiOnlyFrame(
     }
 
     const auto overlayFeature =
-        RHI::GetUIOverlayFrameGraphFeature(driver.m_impl->explicitDevice.get());
+        GetUIOverlayFrameGraphFeature(driver.m_impl->explicitDevice.get());
     if (!overlayFeature.supported)
         return false;
 
-    std::shared_ptr<const UI::UiDrawDataSnapshot> snapshot;
+    std::shared_ptr<const NLS::UI::UiDrawDataSnapshot> snapshot;
     uint64_t observedPresentationInvalidationGeneration = 0u;
-    uint64_t contentSignature = 0u;
+    const auto target = ActivePlatformSwapchain(*driver.m_impl);
+    // A static launcher UI can present the same content signature every frame, but an upload request queued by the
+    // font atlas still needs one UI-only frame to reach RecordPendingUiRgba8TextureUploads. Skipping that frame
+    // would starve the request until its timeout, leaving every glyph without an atlas texture.
+    bool hasPendingUiTextureUploads = false;
+    {
+        std::lock_guard lock(driver.m_impl->pendingUiRgba8TextureUploadMutex);
+        hasPendingUiTextureUploads = !driver.m_impl->pendingUiRgba8TextureUploads.empty() ||
+            !driver.m_impl->recordedUiRgba8TextureUploads.empty();
+    }
     {
         std::lock_guard lock(driver.m_impl->pendingUiOverlaySnapshotMutex);
+        // A child that missed admission must never be retried on the main swapchain.
+        if (driver.m_impl->pendingUiTarget.lock() != target)
+            return false;
         snapshot = driver.m_impl->pendingUiOverlaySnapshot;
-        observedPresentationInvalidationGeneration =
-            driver.m_impl->uiOverlayPresentationInvalidationGeneration;
-        if (snapshot != nullptr && snapshot->hasVisibleDraws)
-        {
-            contentSignature = UI::ResolveUiDrawDataContentSignature(*snapshot);
-            const bool alreadyPresented = contentSignature ==
-                    driver.m_impl->lastPublishedSwapchainUiContentSignature &&
-                observedPresentationInvalidationGeneration ==
-                    driver.m_impl->lastPublishedSwapchainUiInvalidationGeneration;
-            const bool hasQueuedUi = Detail::HasPendingSwapchainFrame(*driver.m_impl) &&
-                driver.m_impl->lastQueuedSwapchainUiInvalidationGeneration != 0u;
-            const bool alreadyQueued = contentSignature ==
-                    driver.m_impl->lastQueuedSwapchainUiContentSignature &&
-                observedPresentationInvalidationGeneration ==
-                    driver.m_impl->lastQueuedSwapchainUiInvalidationGeneration;
-            if (hasQueuedUi ? alreadyQueued : alreadyPresented)
-            {
-                NLS_PROFILE_NAMED_SCOPE("UIOnlyFrame::Unchanged");
-                ++driver.m_impl->skippedUnchangedUiOnlyFrameCount;
-                return false;
-            }
-        }
     }
     if (snapshot == nullptr || !snapshot->hasVisibleDraws || CountVisibleUiDrawCommands(*snapshot) == 0u)
         return false;
 
     const auto referencedTextureIdentities =
         driver.m_impl->uiTextureRegistry.CollectReferencedTextureIdentities(*snapshot);
+    const auto signature = NLS::UI::ResolveUiDrawDataContentSignature(*snapshot);
+    {
+        std::lock_guard lock(driver.m_impl->pendingUiOverlaySnapshotMutex);
+        if (driver.m_impl->pendingUiOverlaySnapshot != snapshot || driver.m_impl->pendingUiTarget.lock() != target)
+            return false;
+        auto& revision = driver.m_impl->uiHistory.Observe(target, signature, referencedTextureIdentities);
+        if (!hasPendingUiTextureUploads && (revision.presented || (!revision.queued.expired() && Detail::HasPendingSwapchainFrame(*driver.m_impl))))
+        {
+            NLS_PROFILE_NAMED_SCOPE("UIOnlyFrame::Unchanged");
+            ++driver.m_impl->skippedUnchangedUiOnlyFrameCount;
+            return false;
+        }
+        observedPresentationInvalidationGeneration = revision.generation;
+    }
 
     RenderFramePacket frameSnapshot;
     frameSnapshot.frameId = snapshot->frameId != 0u
         ? snapshot->frameId
         : driver.m_impl->nextThreadedFrameId++;
     frameSnapshot.targetsSwapchain = true;
+    // Pin the presenting window now: the frame executes on the render thread later, and by then the
+    // editor may already have made a floating window the active target.
+    frameSnapshot.targetSwapchain = target;
     frameSnapshot.renderWidth = renderWidth;
     frameSnapshot.renderHeight = renderHeight;
     frameSnapshot.clearColorBuffer = false;
@@ -3643,6 +4125,7 @@ bool DriverUIAccess::PublishUiOnlyFrame(
         [frameSnapshot, snapshot, referencedTextureIdentities, observedPresentationInvalidationGeneration](const size_t)
         {
             auto package = BuildRenderFramePackage(frameSnapshot);
+            package.targetSwapchain = frameSnapshot.targetSwapchain;
             if (!AttachUiOverlaySnapshotToRenderScenePackage(package, snapshot))
                 throw std::runtime_error("UI-only Render Command could not attach its captured overlay");
             package.frameDataReady = true;
@@ -3665,8 +4148,8 @@ bool DriverUIAccess::PublishUiOnlyFrame(
 
     {
         std::lock_guard lock(driver.m_impl->pendingUiOverlaySnapshotMutex);
-        driver.m_impl->lastQueuedSwapchainUiContentSignature = contentSignature;
-        driver.m_impl->lastQueuedSwapchainUiInvalidationGeneration = observedPresentationInvalidationGeneration;
+        if (auto* revision = driver.m_impl->uiHistory.Find(observedPresentationInvalidationGeneration))
+            revision->queued = snapshot;
         if (driver.m_impl->pendingUiOverlaySnapshot == snapshot)
         {
             driver.m_impl->pendingUiOverlaySnapshot.reset();
@@ -3677,10 +4160,11 @@ bool DriverUIAccess::PublishUiOnlyFrame(
     return true;
 }
 
-std::shared_ptr<const UI::UiDrawDataSnapshot> DriverUIAccess::ConsumePendingUiDrawDataSnapshot(
+std::shared_ptr<const NLS::UI::UiDrawDataSnapshot> DriverUIAccess::ConsumePendingUiDrawDataSnapshot(
     Driver& driver,
     uint64_t* consumedGeneration,
-    uint64_t* observedPresentationInvalidationGeneration)
+    uint64_t* observedPresentationInvalidationGeneration,
+    RenderScenePackage* destination)
 {
     if (consumedGeneration != nullptr)
         *consumedGeneration = 0u;
@@ -3691,21 +4175,30 @@ std::shared_ptr<const UI::UiDrawDataSnapshot> DriverUIAccess::ConsumePendingUiDr
         return nullptr;
 
     std::lock_guard lock(driver.m_impl->pendingUiOverlaySnapshotMutex);
+    const auto target = driver.m_impl->pendingUiTarget.lock();
+    if (destination && (!target || target != destination->targetSwapchain))
+        return nullptr;
     auto snapshot = std::move(driver.m_impl->pendingUiOverlaySnapshot);
     driver.m_impl->pendingUiOverlaySnapshotFrameId = 0u;
     if (consumedGeneration != nullptr)
         *consumedGeneration = driver.m_impl->pendingUiOverlaySnapshotGeneration;
-    if (observedPresentationInvalidationGeneration != nullptr)
+    if (snapshot && target && (observedPresentationInvalidationGeneration || destination))
     {
-        *observedPresentationInvalidationGeneration =
-            driver.m_impl->uiOverlayPresentationInvalidationGeneration;
+        auto textures = driver.m_impl->uiTextureRegistry.CollectReferencedTextureIdentities(*snapshot);
+        if (observedPresentationInvalidationGeneration)
+        {
+            const auto signature = NLS::UI::ResolveUiDrawDataContentSignature(*snapshot);
+            *observedPresentationInvalidationGeneration = driver.m_impl->uiHistory.Observe(target, signature, textures).generation;
+        }
+        if (destination)
+            destination->uiReferencedTextureIdentities = std::move(textures);
     }
     return snapshot;
 }
 
 bool DriverUIAccess::RestoreConsumedUiDrawDataSnapshotIfUnchanged(
     Driver& driver,
-    std::shared_ptr<const UI::UiDrawDataSnapshot> snapshot,
+    std::shared_ptr<const NLS::UI::UiDrawDataSnapshot> snapshot,
     const uint64_t consumedGeneration)
 {
     if (driver.m_impl == nullptr || snapshot == nullptr)
@@ -3733,10 +4226,10 @@ bool DriverUIAccess::RestoreConsumedUiDrawDataSnapshotIfUnchanged(
     return true;
 }
 
-UI::UiTextureId DriverUIAccess::RegisterUiTextureView(
+NLS::UI::UiTextureId DriverUIAccess::RegisterUiTextureView(
     Driver& driver,
-    const std::shared_ptr<RHI::RHITextureView>& textureView,
-    const UI::UiTextureSynchronizationScope synchronizationScope)
+    const std::shared_ptr<RHITextureView>& textureView,
+    const NLS::UI::UiTextureSynchronizationScope synchronizationScope)
 {
     if (driver.m_impl == nullptr)
         return {};
@@ -3783,12 +4276,16 @@ uint64_t DriverUIAccess::RequestUiRgba8TextureUpload(
             std::move(request.atlasPageKey),
             request.atlasPageSize,
             request.atlasX,
-            request.atlasY
+            request.atlasY,
+            std::move(request.targetTexture),
+            std::move(request.targetTextureView),
+            request.targetX,
+            request.targetY
         });
     }
     {
         std::lock_guard lock(driver.m_impl->pendingUiOverlaySnapshotMutex);
-        AdvanceUiOverlayPresentationInvalidationLocked(*driver.m_impl);
+        driver.m_impl->uiHistory.Invalidate();
     }
     Detail::NotifyThreadedWorkers(*driver.m_impl);
     return requestId;
@@ -3799,7 +4296,7 @@ bool DriverUIAccess::SupportsUiRgba8TextureAtlasRegionUploads(const Driver& driv
     if (driver.m_impl == nullptr || driver.m_impl->explicitDevice == nullptr)
         return false;
     return driver.m_impl->explicitDevice->GetCapabilities()
-        .GetFeature(Render::RHI::RHIDeviceFeature::UITextureAtlasRegionUpload)
+        .GetFeature(Render::RHIDeviceFeature::UITextureAtlasRegionUpload)
         .supported;
 }
 
@@ -4052,9 +4549,22 @@ DriverResourceAccess::GetTextureRuntimeUploadDiagnostics(const Driver& driver)
     return diagnostics;
 }
 
+DriverResourceAccess::TransientPoolDiagnostics
+DriverResourceAccess::GetTransientPoolDiagnostics(const Driver& driver)
+{
+    TransientPoolDiagnostics diagnostics;
+    if (driver.m_impl == nullptr || driver.m_impl->transientResourcePool == nullptr)
+        return diagnostics;
+
+    diagnostics.stats = driver.m_impl->transientResourcePool->GetStats();
+    diagnostics.quarantined = driver.m_impl->transientResourcePool->IsQuarantined();
+    diagnostics.quarantineDiagnostic = driver.m_impl->transientResourcePool->GetQuarantineDiagnostic();
+    return diagnostics;
+}
+
 void DriverUIAccess::ReleaseUiTextureView(
     Driver& driver,
-    const std::shared_ptr<RHI::RHITextureView>& textureView)
+    const std::shared_ptr<RHITextureView>& textureView)
 {
     if (driver.m_impl == nullptr)
         return;
@@ -4072,7 +4582,7 @@ void DriverUIAccess::ReleaseUiTextureView(
 
 void DriverUIAccess::NotifyUiTextureContentChanged(
     Driver& driver,
-    const std::shared_ptr<RHI::RHITextureView>& textureView)
+    const std::shared_ptr<RHITextureView>& textureView)
 {
     if (driver.m_impl == nullptr ||
         textureView == nullptr ||
@@ -4115,14 +4625,14 @@ void DriverUIAccess::NotifyUiTextureContentChanged(
 
     {
         std::lock_guard lock(driver.m_impl->pendingUiOverlaySnapshotMutex);
-        AdvanceUiOverlayPresentationInvalidationLocked(*driver.m_impl);
+        driver.m_impl->uiHistory.InvalidateTextures(textureIdentities);
     }
     Detail::NotifyThreadedWorkers(*driver.m_impl);
 }
 
 void DriverUIAccess::RecordUiOverlayPresentationSucceeded(
     Driver& driver,
-    const std::shared_ptr<const UI::UiDrawDataSnapshot>& snapshot,
+    const std::shared_ptr<const NLS::UI::UiDrawDataSnapshot>& snapshot,
     const uint64_t observedPresentationInvalidationGeneration)
 {
     if (driver.m_impl == nullptr ||
@@ -4134,10 +4644,11 @@ void DriverUIAccess::RecordUiOverlayPresentationSucceeded(
     }
 
     std::lock_guard lock(driver.m_impl->pendingUiOverlaySnapshotMutex);
-    MarkSwapchainUiContentPublishedLocked(
-        *driver.m_impl,
-        *snapshot,
-        observedPresentationInvalidationGeneration);
+    if (auto* revision = driver.m_impl->uiHistory.Find(observedPresentationInvalidationGeneration))
+    {
+        revision->presented = true;
+        revision->queued.reset();
+    }
 }
 
 void DriverUIAccess::NotifyUiOverlayFontAtlasChanged(Driver& driver)
@@ -4151,7 +4662,7 @@ void DriverUIAccess::NotifyUiOverlayFontAtlasChanged(Driver& driver)
         retireFrameId = driver.m_impl->pendingUiOverlaySnapshotFrameId != 0u
             ? driver.m_impl->pendingUiOverlaySnapshotFrameId
             : driver.m_impl->latestUiOverlaySnapshotFrameId;
-        AdvanceUiOverlayPresentationInvalidationLocked(*driver.m_impl);
+        driver.m_impl->uiHistory.Invalidate();
     }
 
     driver.m_impl->uiOverlayRenderer.InvalidateFontAtlas(retireFrameId);
@@ -4165,12 +4676,12 @@ void DriverUIAccess::NotifyUiOverlaySwapchainWillResize(Driver& driver)
 
     {
         std::lock_guard lock(driver.m_impl->pendingUiOverlaySnapshotMutex);
-        AdvanceUiOverlayPresentationInvalidationLocked(*driver.m_impl);
+        driver.m_impl->uiHistory.Invalidate();
     }
     Detail::NotifyThreadedWorkers(*driver.m_impl);
 }
 
-Render::RHI::NativeHandle DriverUIAccess::GetRenderFinishedSemaphore(Driver& driver)
+Render::NativeHandle DriverUIAccess::GetRenderFinishedSemaphore(Driver& driver)
 {
     std::lock_guard lock(driver.m_impl->sceneToUiWaitMutex);
     auto semaphore = driver.m_impl->sceneToUiWaitSemaphore;
@@ -4190,7 +4701,7 @@ DriverUIAccess::UICompositionSyncBoundary DriverUIAccess::BuildUICompositionSync
 
 void DriverUIAccess::SetUICompositionSignal(
 	Driver& driver,
-	Render::RHI::NativeHandle semaphore,
+	Render::NativeHandle semaphore,
 	const uint64_t value)
 {
 	std::lock_guard lock(driver.m_impl->uiCompositionSignalMutex);
@@ -4207,14 +4718,14 @@ void DriverUIAccess::SetUICompositionSignal(
 
 void DriverUIAccess::SetUISignalSemaphore(
 	Driver& driver,
-	Render::RHI::NativeHandle semaphore,
+	Render::NativeHandle semaphore,
 	const uint64_t value)
 {
 	SetUICompositionSignal(driver, semaphore, value);
 }
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
-void DriverTestAccess::SetExplicitDevice(Driver& driver, std::shared_ptr<Render::RHI::RHIDevice> explicitDevice)
+void DriverTestAccess::SetExplicitDevice(Driver& driver, std::shared_ptr<Render::RHIDevice> explicitDevice)
 {
     if (driver.m_impl == nullptr)
         return;
@@ -4230,7 +4741,7 @@ void DriverTestAccess::SetExplicitDevice(Driver& driver, std::shared_ptr<Render:
     }
 
     if ((replacingDevice || clearingDevice) && driver.m_impl->explicitDevice != nullptr)
-        Resources::Material::ReleaseDefaultTexturesForDevice(driver.m_impl->explicitDevice->GetCacheIdentity());
+        Material::ReleaseDefaultTexturesForDevice(driver.m_impl->explicitDevice->GetCacheIdentity());
 
 	driver.m_impl->explicitDevice = std::move(explicitDevice);
     if (!driver.m_impl->threadedWorkersRunning || driver.m_impl->renderingThreads.IsSuspended())
@@ -4239,13 +4750,26 @@ void DriverTestAccess::SetExplicitDevice(Driver& driver, std::shared_ptr<Render:
         // there is no dedicated lane to service them while the harness is paused.
         RhiCommandListExecutor::Get().Initialize(RhiThreadMode::None,
             RhiCommandListExecutor::CreateDeviceTargets(driver.m_impl->explicitDevice), driver.m_impl->taskGraph, &driver);
+        InstallNativeSubmissionProgressNotifier(driver, *driver.m_impl);
     }
     else if (RhiCommandListExecutor::Get().GetOwner() == &driver)
         RhiCommandListExecutor::Get().SetTargets(RhiCommandListExecutor::CreateDeviceTargets(driver.m_impl->explicitDevice));
     if (driver.m_impl->explicitDevice != nullptr)
     {
         if (driver.m_impl->pipelineCache == nullptr || replacingDevice)
-            driver.m_impl->pipelineCache = Render::RHI::CreateDefaultPipelineCache();
+            driver.m_impl->pipelineCache = Render::CreateDefaultPipelineCache();
+        // The transient pool belongs to the device, not to the frame ring: pooled
+        // objects are tied to the identity of the device that allocated them, and
+        // a fixture device without a Graphics queue still owns a pool.
+        // A device swap invalidates every pooled object, so drain the old pool
+        // before the previous device goes away and start a fresh one.
+        if (driver.m_impl->transientResourcePool != nullptr && replacingDevice)
+        {
+            driver.m_impl->transientResourcePool->Reset();
+            driver.m_impl->transientResourcePool.reset();
+        }
+        if (driver.m_impl->transientResourcePool == nullptr)
+            driver.m_impl->transientResourcePool = std::make_unique<TransientResourcePool>();
         const auto threadedFrameContextCount = driver.m_impl->frameResourceSlots != nullptr
             ? static_cast<uint32_t>(driver.m_impl->frameResourceSlots->GetSlotCount())
             : 0u;
@@ -4254,7 +4778,7 @@ void DriverTestAccess::SetExplicitDevice(Driver& driver, std::shared_ptr<Render:
         // so do not force one and assert on a command pool they never intended to
         // provide.
         const bool supportsFrameContexts =
-            driver.m_impl->explicitDevice->GetQueue(Render::RHI::QueueType::Graphics) != nullptr;
+            driver.m_impl->explicitDevice->GetQueue(Render::QueueType::Graphics) != nullptr;
         if (!replacingDevice &&
             driver.m_impl->GetFrameContextCount() == 0u &&
             threadedFrameContextCount > 0u &&
@@ -4268,6 +4792,13 @@ void DriverTestAccess::SetExplicitDevice(Driver& driver, std::shared_ptr<Render:
     else
     {
         driver.m_impl->pipelineCache.reset();
+        // No device means nothing can back a pooled object; drop the pool so a
+        // later device cannot receive objects allocated by the previous one.
+        if (driver.m_impl->transientResourcePool != nullptr)
+        {
+            driver.m_impl->transientResourcePool->Reset();
+            driver.m_impl->transientResourcePool.reset();
+        }
     }
 }
 
@@ -4281,12 +4812,12 @@ void DriverTestAccess::RebuildExplicitFrameContexts(Driver& driver, const size_t
         static_cast<uint32_t>(std::max<size_t>(1u, frameContextCount)));
 }
 
-void DriverTestAccess::SetExplicitSwapchain(Driver& driver, std::shared_ptr<Render::RHI::RHISwapchain> explicitSwapchain)
+void DriverTestAccess::SetExplicitSwapchain(Driver& driver, std::shared_ptr<Render::RHISwapchain> explicitSwapchain)
 {
 	driver.m_impl->explicitSwapchain = std::move(explicitSwapchain);
 }
 
-Render::RHI::RHIFrameContext& DriverTestAccess::EnsureFrameContext(Driver& driver, const size_t index)
+Render::RHIFrameContext& DriverTestAccess::EnsureFrameContext(Driver& driver, const size_t index)
 {
     std::lock_guard lock(driver.m_impl->frameResourceRetirementMutex);
     driver.m_impl->EnsureFrameContexts(index + 1u);
@@ -4296,7 +4827,7 @@ Render::RHI::RHIFrameContext& DriverTestAccess::EnsureFrameContext(Driver& drive
 void DriverTestAccess::SetFrameContextDescriptorAllocator(
     Driver& driver,
     const size_t index,
-    std::shared_ptr<Render::RHI::DescriptorAllocator> descriptorAllocator)
+    std::shared_ptr<Render::DescriptorAllocator> descriptorAllocator)
 {
     if (descriptorAllocator != nullptr)
     {
@@ -4306,21 +4837,21 @@ void DriverTestAccess::SetFrameContextDescriptorAllocator(
     EnsureFrameContext(driver, index).descriptorAllocator = std::move(descriptorAllocator);
 }
 
-const Render::RHI::RHIFrameContext* DriverTestAccess::PeekFrameContext(const Driver& driver, const size_t index)
+const Render::RHIFrameContext* DriverTestAccess::PeekFrameContext(const Driver& driver, const size_t index)
 {
 	return index < driver.m_impl->GetFrameContextCount() ? &driver.m_impl->GetFrameContext(index) : nullptr;
 }
 
 void DriverTestAccess::SetCompletedReadbackTexture(
     Driver& driver,
-    std::shared_ptr<Render::RHI::RHITexture> texture)
+    std::shared_ptr<Render::RHITexture> texture)
 {
     Detail::RememberCompletedReadbackTexture(*driver.m_impl, texture);
 }
 
 void DriverTestAccess::SetCompletedReadbackTexture(
     Driver& driver,
-    std::shared_ptr<Render::RHI::RHITexture> texture,
+    std::shared_ptr<Render::RHITexture> texture,
     const uint64_t generation)
 {
     Detail::RememberCompletedReadbackTexture(*driver.m_impl, texture, generation);
@@ -4442,6 +4973,7 @@ void DriverTestAccess::PauseThreadedRenderingWorkers(Driver& driver)
     driver.m_impl->threadedStopRequested.store(false);
     RhiCommandListExecutor::Get().Initialize(RhiThreadMode::None,
         RhiCommandListExecutor::CreateDeviceTargets(driver.m_impl->explicitDevice), driver.m_impl->taskGraph, &driver);
+    InstallNativeSubmissionProgressNotifier(driver, *driver.m_impl);
 }
 
 bool DriverTestAccess::TryDrainThreadedRendering(Driver& driver, const bool applyPendingSwapchainResize)
@@ -4461,30 +4993,30 @@ void DriverTestAccess::DrainThreadedRendering(Driver& driver)
 
 #endif
 
-Driver::Driver(const Render::Settings::DriverSettings& p_driverSettings)
+Driver::Driver(const Render::DriverSettings& p_driverSettings)
     : m_impl(std::make_unique<DriverImpl>())
 {
     m_impl->requestedGraphicsBackend = p_driverSettings.graphicsBackend;
     m_impl->cpuFrameLatencyLimit = p_driverSettings.cpuFrameLatencyLimit;
     m_impl->lightGridEnabled = p_driverSettings.enableLightGrid;
     m_impl->requestedRhiThreadMode = p_driverSettings.rhiThreadMode;
-    if (m_impl->requestedGraphicsBackend != Render::Settings::EGraphicsBackend::NONE &&
-        !Render::Settings::IsBackendSelectableForPhase1(m_impl->requestedGraphicsBackend))
+    if (m_impl->requestedGraphicsBackend != Render::EGraphicsBackend::NONE &&
+        !Render::IsBackendSelectableForPhase1(m_impl->requestedGraphicsBackend))
     {
-        const auto phaseGateReport = Render::Settings::EvaluateBackendPhaseGate(
+        const auto phaseGateReport = Render::EvaluateBackendPhaseGate(
             m_impl->requestedGraphicsBackend,
-            Render::Settings::RuntimeConsumer::Editor,
-            Render::RHI::RHIDeviceCapabilities{});
+            Render::RuntimeConsumer::Editor,
+            Render::RHIDeviceCapabilities{});
         NLS_LOG_WARNING(
             "Driver: rejecting runtime backend outside the platform phase-1 selection: " +
-            std::string(Render::Settings::ToString(m_impl->requestedGraphicsBackend)) +
+            std::string(Render::ToString(m_impl->requestedGraphicsBackend)) +
             " phaseGate=" + phaseGateReport.summary);
     }
-	m_impl->renderDocCaptureController = std::make_unique<Render::Tooling::RenderDocCaptureController>(p_driverSettings.renderDoc);
+	m_impl->renderDocCaptureController = std::make_unique<Render::RenderDocCaptureController>(p_driverSettings.renderDoc);
 
     // Device initialization uploads precede the worker lanes but still use the
     // executor FIFO. Thread startup later binds this same executor to its mode.
-    if (m_impl->requestedGraphicsBackend != Render::Settings::EGraphicsBackend::NONE &&
+    if (m_impl->requestedGraphicsBackend != Render::EGraphicsBackend::NONE &&
         RhiCommandListExecutor::Get().GetOwner() == nullptr)
     {
         RhiCommandListExecutor::Get().Initialize(RhiThreadMode::None, {}, nullptr, this);
@@ -4492,24 +5024,24 @@ Driver::Driver(const Render::Settings::DriverSettings& p_driverSettings)
 
 	// All backends use CreateRhiDevice for direct Tier A device creation
 	// This creates the Formal RHI device without any IRenderDevice dependency
-	m_impl->explicitDevice = Render::Backend::CreateRhiDevice(p_driverSettings);
+	m_impl->explicitDevice = Render::CreateRhiDevice(p_driverSettings);
         // GPU validation patches shaders at first use and can spend minutes on
         // cold PSOs. Capture its bounded drain budget before starting the lanes.
         if (m_impl->explicitDevice != nullptr &&
-            p_driverSettings.graphicsBackend == Render::Settings::EGraphicsBackend::DX12 &&
-            Render::Settings::IsEnvironmentFlagEnabled("NLS_DX12_GPU_VALIDATION"))
+            p_driverSettings.graphicsBackend == Render::EGraphicsBackend::DX12 &&
+            Render::IsEnvironmentFlagEnabled("NLS_DX12_GPU_VALIDATION"))
         {
             m_impl->renderDrainTimeout = std::chrono::minutes(5);
         }
 	if (m_impl->explicitDevice == nullptr)
 	{
-		const auto phaseGateReport = Render::Settings::EvaluateBackendPhaseGate(
+		const auto phaseGateReport = Render::EvaluateBackendPhaseGate(
 			p_driverSettings.graphicsBackend,
-			Render::Settings::RuntimeConsumer::Editor,
-			Render::RHI::RHIDeviceCapabilities{});
+			Render::RuntimeConsumer::Editor,
+			Render::RHIDeviceCapabilities{});
 		NLS_LOG_WARNING(
 			std::string("Driver: failed to create explicit RHI device for backend: ") +
-			Render::Settings::ToString(p_driverSettings.graphicsBackend) +
+			Render::ToString(p_driverSettings.graphicsBackend) +
 			", continuing without device. phaseGate=" +
 			phaseGateReport.summary);
 	}
@@ -4526,20 +5058,20 @@ Driver::Driver(const Render::Settings::DriverSettings& p_driverSettings)
 	{
 		const auto nativeInfo = GetNativeDeviceInfo();
 		m_impl->renderDocCaptureController->SetResolvedBackendName(
-			Render::Settings::ToString(nativeInfo.backend));
+			Render::ToString(nativeInfo.backend));
 		m_impl->renderDocCaptureController->SetCaptureTarget(nativeInfo);
 	}
 
 	if (m_impl->explicitDevice != nullptr)
 	{
-		m_impl->pipelineCache = Render::RHI::CreateDefaultPipelineCache();
+		m_impl->pipelineCache = Render::CreateDefaultPipelineCache();
 		RebuildExplicitFrameContextRing(
             *m_impl,
             ResolveExplicitFrameContextCount(p_driverSettings));
 	}
 
     m_impl->diagnostics = p_driverSettings.diagnostics;
-    Render::Settings::SetThreadDiagnosticsSettings(p_driverSettings.diagnostics);
+    Render::SetThreadDiagnosticsSettings(p_driverSettings.diagnostics);
 
     const auto slotCount = ResolveExplicitFrameContextCount(p_driverSettings);
     if (m_impl->frameResourceSlots == nullptr)
@@ -4625,56 +5157,61 @@ void Driver::ShutdownRhiResources()
     }
 
     m_impl->pipelineCache.reset();
+    // Pooled transients must be dropped before the device that allocated them;
+    // frame fences have already drained above, so nothing is in flight.
+    if (m_impl->transientResourcePool != nullptr)
+        m_impl->transientResourcePool->Reset();
+    m_impl->transientResourcePool.reset();
     m_impl->explicitSwapchain.reset();
     m_impl->renderDocCaptureController.reset();
     if (m_impl->explicitDevice != nullptr)
-        Resources::Material::ReleaseDefaultTexturesForDevice(m_impl->explicitDevice->GetCacheIdentity());
+        Material::ReleaseDefaultTexturesForDevice(m_impl->explicitDevice->GetCacheIdentity());
     m_impl->explicitDevice.reset();
 }
 
-void Driver::SetPipelineState(Render::Data::PipelineState p_state)
+void Driver::SetPipelineState(Render::PipelineState p_state)
 {
 	// Formal RHI path uses RHIGraphicsPipeline bound directly via commandBuffer->BindGraphicsPipeline()
 	// This method is deprecated - only updates internal state tracking
 	m_impl->pipelineState = p_state;
 }
 
-Render::Settings::RuntimeBackendReadinessDecision Driver::EvaluateEditorMainRuntimeReadiness(
-	const Render::Settings::EGraphicsBackend requestedBackend) const
+Render::RuntimeBackendReadinessDecision Driver::EvaluateEditorMainRuntimeReadiness(
+	const Render::EGraphicsBackend requestedBackend) const
 {
-	const Render::RHI::RHIDeviceCapabilities capabilities = m_impl->explicitDevice != nullptr
+	const Render::RHIDeviceCapabilities capabilities = m_impl->explicitDevice != nullptr
 		? m_impl->explicitDevice->GetCapabilities()
-		: Render::RHI::RHIDeviceCapabilities{};
-	return Render::Settings::EvaluateEditorMainRuntimeReadiness(requestedBackend, capabilities);
+		: Render::RHIDeviceCapabilities{};
+	return Render::EvaluateEditorMainRuntimeReadiness(requestedBackend, capabilities);
 }
 
-Render::Settings::RuntimeBackendReadinessDecision Driver::EvaluateGameMainRuntimeReadiness(
-	const Render::Settings::EGraphicsBackend requestedBackend) const
+Render::RuntimeBackendReadinessDecision Driver::EvaluateGameMainRuntimeReadiness(
+	const Render::EGraphicsBackend requestedBackend) const
 {
-	const Render::RHI::RHIDeviceCapabilities capabilities = m_impl->explicitDevice != nullptr
+	const Render::RHIDeviceCapabilities capabilities = m_impl->explicitDevice != nullptr
 		? m_impl->explicitDevice->GetCapabilities()
-		: Render::RHI::RHIDeviceCapabilities{};
-	return Render::Settings::EvaluateGameMainRuntimeReadiness(requestedBackend, capabilities);
+		: Render::RHIDeviceCapabilities{};
+	return Render::EvaluateGameMainRuntimeReadiness(requestedBackend, capabilities);
 }
 
 std::optional<std::string> Driver::GetEditorPickingReadbackWarning() const
 {
-	const Render::RHI::RHIDeviceCapabilities capabilities = m_impl->explicitDevice != nullptr
+	const Render::RHIDeviceCapabilities capabilities = m_impl->explicitDevice != nullptr
 		? m_impl->explicitDevice->GetCapabilities()
-		: Render::RHI::RHIDeviceCapabilities{};
-	return Render::Settings::GetEditorPickingReadbackWarning(capabilities);
+		: Render::RHIDeviceCapabilities{};
+	return Render::GetEditorPickingReadbackWarning(capabilities);
 }
 
-Render::Settings::EGraphicsBackend Driver::GetActiveGraphicsBackend() const
+Render::EGraphicsBackend Driver::GetActiveGraphicsBackend() const
 {
 	if (m_impl->explicitDevice == nullptr)
-		return Render::Settings::EGraphicsBackend::NONE;
+		return Render::EGraphicsBackend::NONE;
 
-	return Render::Settings::ToGraphicsBackend(
+	return Render::ToGraphicsBackend(
 		m_impl->explicitDevice->GetNativeDeviceInfo().backend);
 }
 
-Render::RHI::NativeRenderDeviceInfo Driver::GetNativeDeviceInfo() const
+Render::NativeRenderDeviceInfo Driver::GetNativeDeviceInfo() const
 {
 	if (m_impl->explicitDevice != nullptr)
 	{
@@ -4684,16 +5221,15 @@ Render::RHI::NativeRenderDeviceInfo Driver::GetNativeDeviceInfo() const
 }
 
 bool Driver::CreatePlatformSwapchain(
-	void* platformWindow,
-	void* nativeWindowHandle,
+	NLS::Windowing::Window& window,
 	const uint32_t width,
 	const uint32_t height,
 	const bool vsync,
 	const uint32_t imageCount)
 {
-	Render::RHI::SwapchainDesc desc;
-	desc.platformWindow = platformWindow;
-	desc.nativeWindowHandle = nativeWindowHandle;
+	Render::SwapchainDesc desc;
+	desc.platformWindow = nullptr;
+	desc.nativeWindowHandle = window.GetNativeWindowHandle();
 	desc.width = width;
 	desc.height = height;
 	desc.vsync = vsync;
@@ -4701,16 +5237,235 @@ bool Driver::CreatePlatformSwapchain(
 	return CreateSwapchain(desc);
 }
 
+bool Driver::CreateSecondaryPlatformSwapchain(
+	NLS::Windowing::Window& window,
+	const uint32_t width,
+	const uint32_t height,
+	const bool vsync,
+	const uint32_t imageCount)
+{
+	if (m_impl->explicitDevice == nullptr || width == 0u || height == 0u)
+		return false;
+	const auto key = reinterpret_cast<uintptr_t>(window.GetNativeWindowHandle());
+	if (key == 0u)
+		return false;
+
+	Render::SwapchainDesc desc;
+	desc.platformWindow = nullptr;
+	desc.nativeWindowHandle = window.GetNativeWindowHandle();
+	desc.width = width;
+	desc.height = height;
+	desc.vsync = vsync;
+	desc.imageCount = imageCount;
+	auto swapchain = m_impl->explicitDevice->CreateSwapchain(desc);
+	if (swapchain == nullptr)
+	{
+		NLS_LOG_WARNING("Driver: could not create a swapchain for a secondary native window");
+		return false;
+	}
+
+	auto& slot = m_impl->secondarySwapchains[key];
+	slot.swapchain = std::move(swapchain);
+	slot.width = width;
+	slot.height = height;
+	return true;
+}
+
+void Driver::DestroySecondaryPlatformSwapchain(const NLS::Windowing::Window& window)
+{
+	const auto key = reinterpret_cast<uintptr_t>(window.GetNativeWindowHandle());
+	const auto found = m_impl->secondarySwapchains.find(key);
+	if (found == m_impl->secondarySwapchains.end())
+		return;
+	// Keep the swapchain alive until queued frames have let go of its backbuffers; erasing the
+	// slot alone still leaves DXGI owning the HWND and refuses the next swapchain creation.
+	auto swapchain = found->second.swapchain;
+	if (swapchain == m_impl->activeSwapchain)
+		m_impl->activeSwapchain.reset();
+	m_impl->secondarySwapchains.erase(found);
+    if (!ReleaseSecondarySwapchainFrameReferences(*m_impl, *this, swapchain))
+    {
+        NLS_LOG_WARNING("Driver: a secondary swapchain's frames did not fully drain before "
+                        "destruction; recreating its HWND swapchain may be refused until they retire.");
+    }
+}
+
+bool Driver::ActivateSecondaryPlatformSwapchain(const NLS::Windowing::Window* window)
+{
+	if (window == nullptr)
+	{
+		m_impl->activeSwapchain.reset();
+		return true;
+	}
+	const auto key = reinterpret_cast<uintptr_t>(window->GetNativeWindowHandle());
+	const auto found = m_impl->secondarySwapchains.find(key);
+	if (found == m_impl->secondarySwapchains.end())
+		return false;
+	m_impl->activeSwapchain = found->second.swapchain;
+	return true;
+}
+
+bool Driver::ResizeSecondaryPlatformSwapchain(NLS::Windowing::Window& window,
+	const uint32_t width, const uint32_t height)
+{
+	if (width == 0u || height == 0u)
+		return false;
+	const auto key = reinterpret_cast<uintptr_t>(window.GetNativeWindowHandle());
+	const auto found = m_impl->secondarySwapchains.find(key);
+	if (found == m_impl->secondarySwapchains.end() || found->second.swapchain == nullptr)
+		return false;
+	if (found->second.swapchain == m_impl->activeSwapchain)
+		m_impl->activeSwapchain.reset();
+    // ResizeBuffers is refused while frame contexts or queued lane work still reference the
+    // current backbuffers, so drain those references the same way destruction does.
+    if (!ReleaseSecondarySwapchainFrameReferences(*m_impl, *this, found->second.swapchain))
+        return false;
+    const bool resized = found->second.swapchain->Resize(width, height);
+    if (resized)
+    {
+        found->second.width = width;
+        found->second.height = height;
+        std::lock_guard lock(m_impl->pendingUiOverlaySnapshotMutex);
+        m_impl->uiHistory.Invalidate(found->second.swapchain);
+    }
+    return resized;
+}
+
+bool Driver::HasSecondaryPlatformSwapchain(const NLS::Windowing::Window& window) const
+{
+	const auto key = reinterpret_cast<uintptr_t>(window.GetNativeWindowHandle());
+	return m_impl->secondarySwapchains.find(key) != m_impl->secondarySwapchains.end();
+}
+
 void Driver::ResizePlatformSwapchain(const uint32_t width, const uint32_t height)
 {
 	if (width == 0u || height == 0u)
 		return;
-    ExecuteDriverRenderCommand(*m_impl, [this, width, height]
+
+    // The request has to reach the swapchain before the next present. Queuing it
+    // and returning lets a present reach the old buffers first, which DXGI shows
+    // as a stretched frame; the caller also cannot tell whether the resize was
+    // applied. The render command below coalesces any later request that arrives
+    // while it runs, so a drag still costs one rebuild per arrival.
+    const uint64_t extent = (static_cast<uint64_t>(width) << 32u) | height;
+    m_impl->requestedPlatformSwapchainExtent.store(extent, std::memory_order_release);
+    const bool canRunInline = !RenderingThreadSystem::IsInRhiThread() &&
+        (!m_impl->renderingThreads.IsInitialized() || m_impl->renderingThreads.IsSuspended() ||
+         !RenderingThreadSystem::HasActiveRenderThread() || RenderingThreadSystem::IsInRenderingThread());
+    if (canRunInline)
     {
         ResizeSwapchain(width, height);
+        // Registering the request is not the resize. Apply it now, on this thread, so the
+        // swapchain already has the new size before the caller's next present. A caller
+        // that is inside a frame's resource scope defers: rebuilding the buffers under an
+        // active frame would release the backbuffer the frame is recording into, so that
+        // case waits for the present to apply the pending request.
         if (!ScopedFrameResourceContext::GetSlotIndex(*m_impl).has_value())
             ApplyPendingSwapchainResize();
+        return;
+    }
+
+    ExecuteDriverRenderCommand(*m_impl, [this]
+    {
+        for (;;)
+        {
+            const uint64_t requestedExtent =
+                m_impl->requestedPlatformSwapchainExtent.load(std::memory_order_acquire);
+            const uint32_t requestedWidth = static_cast<uint32_t>(requestedExtent >> 32u);
+            const uint32_t requestedHeight = static_cast<uint32_t>(requestedExtent & 0xffffffffu);
+            if (requestedWidth > 0u && requestedHeight > 0u)
+            {
+                ResizeSwapchain(requestedWidth, requestedHeight);
+                // ResizeSwapchain only records the request; this is the call that rebuilds
+                // the buffers. Doing it here keeps the rebuild ordered before the present
+                // that follows the caller's request.
+                ApplyPendingSwapchainResize();
+            }
+
+            m_impl->platformSwapchainResizeCommandQueued.store(false, std::memory_order_release);
+            if (m_impl->requestedPlatformSwapchainExtent.load(std::memory_order_acquire) == requestedExtent ||
+                m_impl->platformSwapchainResizeCommandQueued.exchange(true, std::memory_order_acq_rel))
+            {
+                break;
+            }
+        }
     });
+}
+
+bool Driver::SetPlatformSwapchainExclusiveFullscreen(const bool enabled, const uint32_t refreshRateHz)
+{
+	// No explicit swapchain means there is no surface that could own the display mode -- a device
+	// that came up without one. Report the failure now rather than recording a request that can
+	// never be applied, so the caller can fall back to the borderless form immediately.
+	if (m_impl->explicitSwapchain == nullptr)
+		return false;
+
+	// Already in the requested mode: nothing to do. Comparing against the swapchain's own desc is
+	// what keeps a repeated request (a settings screen re-applying the same mode) from forcing a
+	// needless fullscreen toggle, which would flash the display.
+	if (m_impl->explicitSwapchain->GetDesc().exclusiveFullscreen == enabled)
+		return true;
+
+	// Switch here, on the caller's thread, when that thread owns the window.
+	//
+	// SetFullscreenState makes DXGI deliver the mode change as WM_SIZE / WM_WINDOWPOSCHANGING to
+	// the window, and those are pumped on the window's own thread. Performing the switch on the
+	// render thread deadlocked exactly that way: the render thread waited for messages only the
+	// game thread could dispatch, and the game thread waited for the render thread to finish,
+	// surfacing as "timed out waiting for an ordered render command" after 17 frames. The same
+	// path without the switch ran 7383 frames cleanly.
+	const bool onWindowOwningThread = !RenderingThreadSystem::IsInRhiThread() &&
+		!RenderingThreadSystem::IsInRenderingThread();
+
+	if (onWindowOwningThread)
+	{
+		const bool applied = m_impl->explicitSwapchain->SetExclusiveFullscreen(enabled, refreshRateHz);
+		if (applied)
+		{
+			NLS_LOG_INFO(std::string("Driver: exclusive fullscreen ") +
+				(enabled ? "entered" : "left") +
+				(refreshRateHz != 0u ? " at " + std::to_string(refreshRateHz) + " Hz" : ""));
+		}
+		else
+		{
+			// Not an error: a software adapter, or one that cannot switch display modes, keeps the
+			// borderless form the window already arranged.
+			NLS_LOG_WARNING(std::string("Driver: exclusive fullscreen was refused by the backend; ") +
+				(enabled ? "staying borderless" : "staying exclusive"));
+		}
+
+		// The mode change alters the client area, so the buffers still have to be rebuilt for it.
+		// Publishing a resize at the current size is what drives that rebuild on the render thread.
+		if (!m_impl->hasPendingSwapchainResize)
+		{
+			const auto& current = m_impl->explicitSwapchain->GetDesc();
+			m_impl->pendingSwapchainWidth = current.width;
+			m_impl->pendingSwapchainHeight = current.height;
+			m_impl->hasPendingSwapchainResize = true;
+			m_impl->lastSwapchainResizeRequestTime = std::chrono::steady_clock::now();
+		}
+		return applied;
+	}
+
+	// Deferred fallback for a caller on the render thread: record the request and let the frame
+	// path apply it. The apply step refuses to perform the switch there (see
+	// ApplyPendingSwapchainResize) because doing so is what deadlocked.
+	m_impl->pendingExclusiveFullscreen = enabled;
+	m_impl->pendingExclusiveRefreshRateHz = refreshRateHz;
+	m_impl->hasPendingExclusiveFullscreen.store(true, std::memory_order_release);
+
+	// A mode switch changes the client area, so the swapchain has to be rebuilt afterwards even
+	// when the caller asked for no new size. Publishing a resize at the current size is what makes
+	// the existing apply step run and rebuild the buffers.
+	if (!m_impl->hasPendingSwapchainResize && m_impl->explicitSwapchain != nullptr)
+	{
+		const auto& current = m_impl->explicitSwapchain->GetDesc();
+		m_impl->pendingSwapchainWidth = current.width;
+		m_impl->pendingSwapchainHeight = current.height;
+		m_impl->hasPendingSwapchainResize = true;
+		m_impl->lastSwapchainResizeRequestTime = std::chrono::steady_clock::now();
+	}
+	return true;
 }
 
 void Driver::SetSwapchainWillResizeCallback(SwapchainWillResizeCallback callback)
@@ -4719,7 +5474,7 @@ void Driver::SetSwapchainWillResizeCallback(SwapchainWillResizeCallback callback
 	m_impl->swapchainWillResizeCallback = std::move(callback);
 }
 
-bool Driver::CreateSwapchain(const Render::RHI::SwapchainDesc& desc)
+bool Driver::CreateSwapchain(const Render::SwapchainDesc& desc)
 {
 	m_impl->explicitSwapchain = m_impl->explicitDevice->CreateSwapchain(desc);
 	NLS_ASSERT(m_impl->explicitSwapchain != nullptr, "Failed to create swapchain for explicit RHI");
@@ -4786,13 +5541,22 @@ void Driver::ApplyPendingSwapchainResize()
         (m_impl->renderingThreads.IsInitialized() && !m_impl->renderingThreads.IsSuspended() &&
          RenderingThreadSystem::HasActiveRenderThread() && !RenderingThreadSystem::IsInRenderingThread()))
     {
+        // The caller asked for the resize to be applied now, and "now" is the
+        // render thread. Waiting for it is what keeps the swapchain rebuild
+        // ahead of the next present: returning after only queuing the command
+        // lets a present reach the old buffers first, which shows as a
+        // stretched frame. ExecuteDriverRenderCommand already returns without
+        // waiting when it is itself called from the RHI lane.
         ExecuteDriverRenderCommand(*m_impl, [this] { ApplyPendingSwapchainResize(); });
         return;
     }
 
-	if (!ShouldApplyPendingSwapchainResize(
-		std::chrono::steady_clock::now() - m_impl->lastSwapchainResizeRequestTime))
+	const auto resizeAttemptTime = std::chrono::steady_clock::now();
+	if (!ShouldApplyPendingSwapchainResizeWithThrottle(
+		resizeAttemptTime - m_impl->lastSwapchainResizeRequestTime,
+		resizeAttemptTime - m_impl->lastSwapchainResizeAttemptTime))
 		return;
+	m_impl->lastSwapchainResizeAttemptTime = resizeAttemptTime;
 
     if (Detail::GetPendingCpuFrameCount(*m_impl) > 0u)
         return;
@@ -4854,36 +5618,8 @@ void Driver::ApplyPendingSwapchainResize()
             callback();
     }
 
-	for (size_t frameContextIndex = 0u; frameContextIndex < m_impl->GetFrameContextCount(); ++frameContextIndex)
-	{
-		auto& frameContext = m_impl->GetFrameContext(frameContextIndex);
-		if (frameContext.commandBuffer != nullptr)
-			frameContext.commandBuffer->Reset();
-		if (frameContext.commandPool != nullptr)
-			frameContext.commandPool->Reset();
-        for (const auto& childCommandBuffer : frameContext.childCommandBuffers)
-        {
-            if (childCommandBuffer != nullptr)
-                childCommandBuffer->Reset();
-        }
-        for (const auto& childCommandPool : frameContext.childCommandPools)
-        {
-            if (childCommandPool != nullptr)
-                childCommandPool->Reset();
-        }
-        for (const auto& parallelCommandBuffer : frameContext.parallelCommandBuffers)
-        {
-            if (parallelCommandBuffer != nullptr)
-                parallelCommandBuffer->Reset();
-        }
-        for (const auto& parallelCommandPool : frameContext.parallelCommandPools)
-        {
-            if (parallelCommandPool != nullptr)
-                parallelCommandPool->Reset();
-        }
-		if (frameContext.resourceStateTracker != nullptr)
-			frameContext.resourceStateTracker->Reset();
-	}
+    for (size_t frameContextIndex = 0u; frameContextIndex < m_impl->GetFrameContextCount(); ++frameContextIndex)
+        ReleaseSwapchainRecordingReferences(m_impl->GetFrameContext(frameContextIndex));
 
     {
         std::lock_guard lock(m_impl->completedReadbackTextureMutex);
@@ -4908,6 +5644,23 @@ void Driver::ApplyPendingSwapchainResize()
         m_impl->sceneToUiWaitSemaphore = {};
     }
 
+	// The mode switch itself is performed by ApplyExclusiveFullscreenSwitchOnOwningThread, before
+	// the render thread is involved: SetFullscreenState makes DXGI deliver the mode change as window
+	// messages, which are pumped on the window's own thread, so switching here (on the render
+	// thread) deadlocked -- measured as "timed out waiting for an ordered render command" after 17
+	// frames, while the same path without the switch ran 7383 frames cleanly.
+	//
+	// What remains for this thread is the buffer rebuild for the new mode, which the same-size resize
+	// published by the request path already drives. A still-pending request here therefore means the
+	// switch never ran, and applying it on this thread would deadlock again -- so it is reported and
+	// dropped rather than retried.
+	if (m_impl->hasPendingExclusiveFullscreen.load(std::memory_order_acquire))
+	{
+		m_impl->hasPendingExclusiveFullscreen.store(false, std::memory_order_release);
+		NLS_LOG_WARNING("Driver: exclusive fullscreen was still pending on the render thread; dropping "
+			"the request rather than switching the display mode off the window's own thread.");
+	}
+
 	if (m_impl->explicitSwapchain != nullptr)
 	{
 		if (!m_impl->explicitSwapchain->Resize(width, height))
@@ -4917,11 +5670,15 @@ void Driver::ApplyPendingSwapchainResize()
 		}
 	}
 
-	m_impl->hasPendingSwapchainResize = false;
-	m_impl->pendingSwapchainResizeKeepsCurrentSize.store(false, std::memory_order_release);
+    {
+        std::lock_guard lock(m_impl->pendingUiOverlaySnapshotMutex);
+        m_impl->uiHistory.Invalidate(m_impl->explicitSwapchain);
+    }
+    m_impl->hasPendingSwapchainResize = false;
+    m_impl->pendingSwapchainResizeKeepsCurrentSize.store(false, std::memory_order_release);
 }
 
-void Driver::SetPolygonMode(Settings::ERasterizationMode mode)
+void Driver::SetPolygonMode(ERasterizationMode mode)
 {
 	m_impl->defaultPipelineState.rasterizationMode = mode;
 }
@@ -4972,7 +5729,10 @@ void Driver::SetPolygonMode(Settings::ERasterizationMode mode)
                 NLS_PROFILE_NAMED_SCOPE("RenderThread::WaitForWake");
                 WaitForThreadedWorkerWake(m_impl, observedWakeGeneration);
             }
-            return false;
+            // This tick already performed an interruptible wait. A false return
+            // makes RenderingThreadSystem add an uninterruptible sleep, delaying
+            // commands that arrive during or immediately after that wait.
+            return true;
         }
 
         bool TickRhiLane() override
@@ -4981,15 +5741,14 @@ void Driver::SetPolygonMode(Settings::ERasterizationMode mode)
             ApplyThreadDiagnostics(m_rhiThreadId);
             NLS_PROFILE_NAMED_SCOPE("RHI Thread Tick");
 
-            // RenderingThreadSystem pumps the executor's serial submit queue before
-            // this tick. Wait for more lane work without spinning.
-            if (m_impl.taskGraph == nullptr)
+            // The final shutdown tick has already pumped the queue and consumed the stop wake.
+            if (m_impl.taskGraph == nullptr || m_impl.threadedStopRequested.load(std::memory_order_acquire))
                 return false;
 
-            const bool worked = m_impl.taskGraph->WaitForWork(
-                NLS::Base::TaskGraph::NamedThread::Rhi,
+            (void)m_impl.taskGraph->WaitForWork(
+                NLS::Base::NamedThread::Rhi,
                 kThreadedWorkerWakeTimeout);
-            return worked;
+            return true;
         }
 
         void OnRenderThreadStopping() override
@@ -5019,7 +5778,7 @@ void Driver::SetPolygonMode(Settings::ERasterizationMode mode)
             if (observedThreadId == current)
                 return;
             observedThreadId = current;
-            Render::Settings::SetThreadDiagnosticsSettings(m_impl.diagnostics);
+            Render::SetThreadDiagnosticsSettings(m_impl.diagnostics);
         }
 
         Driver& m_driver;
@@ -5041,12 +5800,12 @@ void Driver::StartThreadedRenderingWorkers()
     // mode fails loudly instead of silently degrading to another scheduler.
     const auto capabilities = m_impl->explicitDevice != nullptr
         ? m_impl->explicitDevice->GetCapabilities()
-        : Render::RHI::RHIDeviceCapabilities {};
+        : Render::RHIDeviceCapabilities {};
     const auto backendType = m_impl->explicitDevice != nullptr
         ? m_impl->explicitDevice->GetAdapter()->GetBackendType()
-        : Render::RHI::NativeBackendType::None;
+        : Render::NativeBackendType::None;
     const auto requestedMode = m_impl->requestedRhiThreadMode;
-    const auto modeResolution = Render::Settings::ResolveRhiThreadMode(
+    const auto modeResolution = Render::ResolveRhiThreadMode(
         backendType,
         capabilities,
         requestedMode);
@@ -5057,12 +5816,12 @@ void Driver::StartThreadedRenderingWorkers()
     }
     m_impl->rhiThreadMode = modeResolution.mode;
 
-    NLS::Base::TaskGraph::TaskGraphConfig taskGraphConfig;
+    NLS::Base::TaskGraphConfig taskGraphConfig;
     // Tasks and None modes run the logical RHI lane on the pool, so the dedicated
     // RHI lane must not be reserved out of the worker budget.
     const bool reserveDedicatedRhiLane =
-        modeResolution.mode == Render::Settings::RhiThreadMode::DedicatedThread;
-    const auto threadBudget = NLS::Base::Threading::ResolveExecutionPoolBudget(
+        modeResolution.mode == Render::RhiThreadMode::DedicatedThread;
+    const auto threadBudget = NLS::Base::ResolveExecutionPoolBudget(
         std::thread::hardware_concurrency(),
         0u,
         reserveDedicatedRhiLane);
@@ -5070,16 +5829,16 @@ void Driver::StartThreadedRenderingWorkers()
     m_impl->jobsForegroundWorkerCount = threadBudget.jobsForegroundWorkerCount;
     m_impl->jobsBackgroundWorkerCount = threadBudget.jobsBackgroundWorkerCount;
     taskGraphConfig.enableDiagnostics = true;
-    if (!NLS::Base::TaskGraph::InitializeGlobalTaskGraph(taskGraphConfig))
+    if (!NLS::Base::InitializeGlobalTaskGraph(taskGraphConfig))
     {
         NLS_LOG_ERROR("Driver: failed to start the rendering TaskGraph");
         return;
     }
-    m_impl->taskGraph = &NLS::Base::TaskGraph::GetGlobalTaskGraph();
+    m_impl->taskGraph = &NLS::Base::GetGlobalTaskGraph();
     // An application may establish the shared scheduler (including an explicit
     // background-worker override) before creating its first Driver.
-    m_impl->jobsForegroundWorkerCount = NLS::Base::Jobs::GetJobWorkerCount();
-    m_impl->jobsBackgroundWorkerCount = NLS::Base::Jobs::GetBackgroundJobWorkerCount();
+    m_impl->jobsForegroundWorkerCount = NLS::Base::GetJobWorkerCount();
+    m_impl->jobsBackgroundWorkerCount = NLS::Base::GetBackgroundJobWorkerCount();
     // Bind the pool that the async render command pipe executes on so resource
     // preparation overlaps the serial main pipe instead of running inline.
     RenderCommandDispatcher::SetTaskGraph(m_impl->taskGraph);
@@ -5167,6 +5926,7 @@ void Driver::StartThreadedRenderingWorkers()
         m_impl->taskGraph,
         this,
         (std::max)(m_impl->renderDrainTimeout, std::chrono::milliseconds(std::chrono::seconds(10))));
+    InstallNativeSubmissionProgressNotifier(*this, *m_impl);
     if (!m_impl->renderingThreads.InitRenderingThreads(threadParams))
     {
         NLS_LOG_ERROR("Driver: failed to start the rendering threads");
@@ -5174,6 +5934,7 @@ void Driver::StartThreadedRenderingWorkers()
         m_impl->threadedWorkersRunning = false;
         return;
     }
+    RenderCommandDispatcher::GetMainPipe().BindWakeEvent(m_impl->threadedWorkerWake);
 }
 
 void Driver::StopThreadedRenderingWorkers()
@@ -5208,13 +5969,14 @@ void Driver::StopThreadedRenderingWorkers()
         // Profiler query queues need the submit lane to release their GPU resources.
         const auto nativeDevice = m_impl->explicitDevice->GetNativeDeviceInfo().device;
         if (nativeDevice != nullptr)
-            NLS::Base::Profiling::Profiler::ClearGpuContext(nativeDevice);
+            NLS::Base::Profiler::ClearGpuContext(nativeDevice);
     }
     m_impl->threadedStopRequested.store(true);
     NotifyThreadedWorkers(*m_impl);
     // Joins the render/RHI threads; the tick's stop hook releases the producer lane
     // before the threads unregister from the TaskGraph.
     m_impl->renderingThreads.ShutdownRenderingThreads();
+    RenderCommandDispatcher::GetMainPipe().UnbindWakeEvent(m_impl->threadedWorkerWake);
     // Tear the submit lane down only after the render/RHI threads are joined:
     // outstanding queue operations drain, and later submissions are rejected
     // instead of touching a device that is about to go away.
@@ -5257,4 +6019,4 @@ uint32_t Driver::GetBudgetedJobsBackgroundWorkerCount() const
     return m_impl != nullptr ? m_impl->jobsBackgroundWorkerCount : 0u;
 }
 
-}
+} // namespace NLS::Render

@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <set>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 int SpriteSortingLayers::ResolveRank(std::string_view id) const
 {

@@ -17,7 +17,7 @@
 #include "Jobs/JobDiagnostics.h"
 #include "Profiling/Profiler.h"
 
-namespace NLS::Base::Jobs
+namespace NLS::Base
 {
 namespace
 {
@@ -51,7 +51,7 @@ namespace
         }
         catch (...)
         {
-            Internal::RecordJobViolation(
+            RecordJobViolation(
                 JobViolationKind::CallbackException,
                 jobId,
                 message);
@@ -63,12 +63,12 @@ namespace
     public:
         explicit JobWorkerExecutionScope(const JobHandle handle)
         {
-            Internal::EnterJobWorkerExecution(handle);
+            EnterJobWorkerExecution(handle);
         }
 
         ~JobWorkerExecutionScope()
         {
-            Internal::ExitJobWorkerExecution();
+            ExitJobWorkerExecution();
         }
 
         JobWorkerExecutionScope(const JobWorkerExecutionScope&) = delete;
@@ -329,14 +329,14 @@ namespace
         static void NotifyForegroundDependencyChangedIfNeeded(const bool needed)
         {
             if (needed)
-                Internal::NotifyForegroundDependencyChanged();
+                NotifyForegroundDependencyChanged();
         }
 
         JobHandle Schedule(const BackgroundJobDesc& desc)
         {
             if (desc.function == nullptr)
             {
-                Internal::RecordJobViolation(
+                RecordJobViolation(
                     JobViolationKind::NullCallback,
                     0u,
                     "Background job scheduling received a null callback.");
@@ -345,7 +345,7 @@ namespace
 
             if (!IsSchedulableDependency(desc.dependency))
             {
-                Internal::RecordJobViolation(
+                RecordJobViolation(
                     JobViolationKind::InvalidHandle,
                     desc.dependency.id,
                     "Background job scheduling received an unknown dependency handle.");
@@ -355,11 +355,11 @@ namespace
             const bool externalDependency = desc.dependency.id != 0u && !OwnsHandle(desc.dependency);
             bool retainedExternalDependency = false;
             const auto externalDependencyStatus = externalDependency
-                ? Internal::RetainJobCompletionStatus(desc.dependency, retainedExternalDependency)
+                ? RetainJobCompletionStatus(desc.dependency, retainedExternalDependency)
                 : JobCompletionStatus::Unknown;
             if (externalDependency && externalDependencyStatus == JobCompletionStatus::Unknown)
             {
-                Internal::RecordJobViolation(
+                RecordJobViolation(
                     JobViolationKind::InvalidHandle,
                     desc.dependency.id,
                     "Background job scheduling received an external dependency that could not be retained.");
@@ -375,8 +375,8 @@ namespace
                 if (!m_acceptingWork || m_shutdownRequested || !HasAdmissionCapacityLocked())
                 {
                     if (retainedExternalDependency)
-                        Internal::ReleaseJobCompletionStatus(desc.dependency);
-                    Internal::RecordJobViolation(
+                        ReleaseJobCompletionStatus(desc.dependency);
+                    RecordJobViolation(
                         m_acceptingWork && !m_shutdownRequested ? JobViolationKind::QueueCapacityExceeded : JobViolationKind::ShutdownSchedulingRejected,
                         0u,
                         "Background job scheduling was rejected: the scheduler is stopping or its accepted callback capacity is exhausted.");
@@ -391,7 +391,7 @@ namespace
                 job->desc.debugName = job->debugName.empty() ? nullptr : job->debugName.c_str();
                 handle = {kBackgroundHandleBit | job->id, job->generation};
                 m_jobs.emplace(job->id, job);
-                Internal::RecordJobDiagnostic(
+                RecordJobDiagnostic(
                     handle.id,
                     job->generation,
                     JobLifecycleState::Created,
@@ -405,7 +405,7 @@ namespace
                 if (dependencyStatus == JobCompletionStatus::Succeeded)
                 {
                     job->state = BackgroundJobState::Queued;
-                    Internal::RecordJobDiagnostic(
+                    RecordJobDiagnostic(
                         handle.id,
                         job->generation,
                         JobLifecycleState::Queued,
@@ -419,7 +419,7 @@ namespace
                     dependencyStatus == JobCompletionStatus::Failed)
                 {
                     job->state = BackgroundJobState::Cancelled;
-                    Internal::RecordJobDiagnostic(
+                    RecordJobDiagnostic(
                         handle.id,
                         job->generation,
                         JobLifecycleState::Cancelled,
@@ -431,7 +431,7 @@ namespace
                 else
                 {
                     job->state = BackgroundJobState::WaitingForDependency;
-                    Internal::RecordJobDiagnostic(
+                    RecordJobDiagnostic(
                         handle.id,
                         job->generation,
                         JobLifecycleState::WaitingForDependencies,
@@ -464,7 +464,7 @@ namespace
         {
             if (desc.function == nullptr)
             {
-                Internal::RecordJobViolation(
+                RecordJobViolation(
                     JobViolationKind::NullCallback,
                     0u,
                     "Main-thread continuation scheduling received a null callback.");
@@ -473,7 +473,7 @@ namespace
 
             if (!IsSchedulableDependency(desc.dependency))
             {
-                Internal::RecordJobViolation(
+                RecordJobViolation(
                     JobViolationKind::InvalidHandle,
                     desc.dependency.id,
                     "Main-thread continuation scheduling received an unknown dependency handle.");
@@ -483,11 +483,11 @@ namespace
             const bool externalDependency = desc.dependency.id != 0u && !OwnsHandle(desc.dependency);
             bool retainedExternalDependency = false;
             const auto externalDependencyStatus = externalDependency
-                ? Internal::RetainJobCompletionStatus(desc.dependency, retainedExternalDependency)
+                ? RetainJobCompletionStatus(desc.dependency, retainedExternalDependency)
                 : JobCompletionStatus::Unknown;
             if (externalDependency && externalDependencyStatus == JobCompletionStatus::Unknown)
             {
-                Internal::RecordJobViolation(
+                RecordJobViolation(
                     JobViolationKind::InvalidHandle,
                     desc.dependency.id,
                     "Main-thread continuation scheduling received an external dependency that could not be retained.");
@@ -498,8 +498,8 @@ namespace
             if (!m_acceptingWork || m_shutdownRequested || !HasAdmissionCapacityLocked())
             {
                 if (retainedExternalDependency)
-                    Internal::ReleaseJobCompletionStatus(desc.dependency);
-                Internal::RecordJobViolation(
+                    ReleaseJobCompletionStatus(desc.dependency);
+                RecordJobViolation(
                     m_acceptingWork && !m_shutdownRequested ? JobViolationKind::QueueCapacityExceeded : JobViolationKind::ShutdownSchedulingRejected,
                     0u,
                     "Main-thread continuation scheduling was rejected: the scheduler is stopping or its accepted callback capacity is exhausted.");
@@ -513,7 +513,7 @@ namespace
             if (dependencyStatus == JobCompletionStatus::Succeeded)
             {
                 if (continuation.retainedExternalDependency)
-                    Internal::ReleaseJobCompletionStatus(continuation.desc.dependency);
+                    ReleaseJobCompletionStatus(continuation.desc.dependency);
                 continuation.retainedExternalDependency = false;
                 m_readyContinuations.push_back(continuation);
             }
@@ -531,9 +531,9 @@ namespace
 
         uint32_t DrainContinuations(const uint32_t maxContinuations)
         {
-            if (!IsContinuationOwner() || Internal::IsExecutingJobWorkerThread())
+            if (!IsContinuationOwner() || IsExecutingJobWorkerThread())
             {
-                Internal::RecordJobViolation(JobViolationKind::SyncWaitDisallowed, 0u,
+                RecordJobViolation(JobViolationKind::SyncWaitDisallowed, 0u,
                     "Main-thread continuations can only be drained by their registered owner outside job callbacks.");
                 return 0u;
             }
@@ -563,8 +563,8 @@ namespace
             resolvedExternalDependencies.reserve(externalDependenciesToCheck.size());
             for (const JobHandle dependency : externalDependenciesToCheck)
             {
-                Internal::KickPendingJobForBatch(dependency);
-                const auto status = Internal::GetJobCompletionStatus(dependency);
+                KickPendingJobForBatch(dependency);
+                const auto status = GetJobCompletionStatus(dependency);
                 if (status == JobCompletionStatus::Succeeded ||
                     status == JobCompletionStatus::Cancelled ||
                     status == JobCompletionStatus::Failed)
@@ -632,7 +632,7 @@ namespace
                     dependencyStatus == JobCompletionStatus::Failed)
                 {
                     if (iter->retainedExternalDependency)
-                        Internal::ReleaseJobCompletionStatus(iter->desc.dependency);
+                        ReleaseJobCompletionStatus(iter->desc.dependency);
                     iter = m_continuations.erase(iter);
                     continue;
                 }
@@ -645,7 +645,7 @@ namespace
 
                 Continuation continuation = *iter;
                 if (continuation.retainedExternalDependency)
-                    Internal::ReleaseJobCompletionStatus(continuation.desc.dependency);
+                    ReleaseJobCompletionStatus(continuation.desc.dependency);
                 continuation.retainedExternalDependency = false;
                 iter = m_continuations.erase(iter);
                 m_readyContinuations.push_back(continuation);
@@ -663,7 +663,7 @@ namespace
                 return true;
 
             if (!OwnsHandle(dependency))
-                return NLS::Base::Jobs::Internal::IsKnownJobHandle(dependency);
+                return NLS::Base::IsKnownJobHandle(dependency);
 
             std::lock_guard lock(m_mutex);
             return FindJobLocked(dependency) != nullptr || IsRetiredHandleLocked(dependency);
@@ -681,7 +681,7 @@ namespace
             auto job = FindJobLocked(handle);
             if (job == nullptr)
             {
-                Internal::RecordJobViolation(
+                RecordJobViolation(
                     JobViolationKind::StaleHandle,
                     handle.id,
                     "Completion query received an unknown or stale background job handle.");
@@ -724,8 +724,8 @@ namespace
             if (dependency.id == 0u)
                 return;
 
-            Internal::KickPendingJobForBatch(dependency);
-            (void)Internal::ExecuteForegroundJobForWait(dependency, false);
+            KickPendingJobForBatch(dependency);
+            (void)ExecuteForegroundJobForWait(dependency, false);
         }
 
         void CollectForegroundDependenciesForBackgroundChainLocked(
@@ -864,10 +864,10 @@ namespace
             if (!OwnsHandle(handle))
                 return;
 
-            if (Internal::IsExecutingBackgroundJobWorkerThread() &&
+            if (IsExecutingBackgroundJobWorkerThread() &&
                 !Completed(handle))
             {
-                Internal::RecordJobViolation(
+                RecordJobViolation(
                     JobViolationKind::SyncWaitDisallowed,
                     handle.id,
                     "A background job callback cannot synchronously wait for another background job.");
@@ -876,9 +876,9 @@ namespace
 
             while (!Completed(handle))
             {
-                if (Internal::DoesJobDependencyChainContainCurrentWorker(handle))
+                if (DoesJobDependencyChainContainCurrentWorker(handle))
                 {
-                    Internal::RecordJobViolation(
+                    RecordJobViolation(
                         JobViolationKind::SyncWaitDisallowed,
                         handle.id,
                         "A job callback cannot synchronously wait for a background dependency chain that includes the currently executing job.");
@@ -894,9 +894,9 @@ namespace
                     dependency = job->desc.dependency;
                 }
 
-                if (Internal::IsCurrentJobWorkerHandle(dependency))
+                if (IsCurrentJobWorkerHandle(dependency))
                 {
-                    Internal::RecordJobViolation(
+                    RecordJobViolation(
                         JobViolationKind::SyncWaitDisallowed,
                         handle.id,
                         "A job callback cannot synchronously wait for a background job that depends on the currently executing job.");
@@ -931,12 +931,12 @@ namespace
             for (const auto& continuation : m_continuations)
             {
                 if (continuation.retainedExternalDependency)
-                    Internal::ReleaseJobCompletionStatus(continuation.desc.dependency);
+                    ReleaseJobCompletionStatus(continuation.desc.dependency);
             }
             for (const auto& continuation : m_readyContinuations)
             {
                 if (continuation.retainedExternalDependency)
-                    Internal::ReleaseJobCompletionStatus(continuation.desc.dependency);
+                    ReleaseJobCompletionStatus(continuation.desc.dependency);
             }
             m_continuations.clear();
             m_readyContinuations.clear();
@@ -1047,12 +1047,12 @@ namespace
             m_dependencyChanged = true;
             const JobHandle dependency = job->desc.dependency;
             if (dependency.id != 0u && !OwnsHandle(dependency))
-                Internal::ReleaseJobCompletionStatus(dependency);
+                ReleaseJobCompletionStatus(dependency);
             const JobCompletionStatus status = GetJobStatusLocked(job);
             m_retiredGenerations[job->id] = job->generation;
             m_retiredStatuses[job->id] = status;
             const bool notifyForegroundDependency =
-                Internal::RecordJobTerminalStatus({kBackgroundHandleBit | job->id, job->generation}, status);
+                RecordJobTerminalStatus({kBackgroundHandleBit | job->id, job->generation}, status);
             m_retiredOrder.push_back(job->id);
             m_jobs.erase(job->id);
             PruneRetiredHandlesLocked();
@@ -1180,8 +1180,8 @@ namespace
 
             for (const auto dependency : externalDependenciesToCheck)
             {
-                Internal::KickPendingJobForBatch(dependency);
-                const auto status = Internal::GetJobCompletionStatus(dependency);
+                KickPendingJobForBatch(dependency);
+                const auto status = GetJobCompletionStatus(dependency);
                 if (status == JobCompletionStatus::Succeeded ||
                     status == JobCompletionStatus::Cancelled ||
                     status == JobCompletionStatus::Failed)
@@ -1230,7 +1230,7 @@ namespace
                     if (dependencyStatus == JobCompletionStatus::Succeeded)
                     {
                         job->state = BackgroundJobState::Queued;
-                        Internal::RecordJobDiagnostic(
+                        RecordJobDiagnostic(
                             kBackgroundHandleBit | job->id,
                             job->generation,
                             JobLifecycleState::Queued,
@@ -1244,7 +1244,7 @@ namespace
                         dependencyStatus == JobCompletionStatus::Failed)
                     {
                         job->state = BackgroundJobState::Cancelled;
-                        Internal::RecordJobDiagnostic(
+                        RecordJobDiagnostic(
                             kBackgroundHandleBit | job->id,
                             job->generation,
                             JobLifecycleState::Cancelled,
@@ -1315,8 +1315,8 @@ namespace
 
             for (const JobHandle dependency : externalDependenciesToCheck)
             {
-                Internal::KickPendingJobForBatch(dependency);
-                const auto status = Internal::GetJobCompletionStatus(dependency);
+                KickPendingJobForBatch(dependency);
+                const auto status = GetJobCompletionStatus(dependency);
                 if (status == JobCompletionStatus::Succeeded ||
                     status == JobCompletionStatus::Cancelled ||
                     status == JobCompletionStatus::Failed)
@@ -1356,7 +1356,7 @@ namespace
                     if (dependencyStatus == JobCompletionStatus::Succeeded)
                     {
                         job->state = BackgroundJobState::Queued;
-                        Internal::RecordJobDiagnostic(
+                        RecordJobDiagnostic(
                             kBackgroundHandleBit | job->id,
                             job->generation,
                             JobLifecycleState::Queued,
@@ -1370,7 +1370,7 @@ namespace
                         dependencyStatus == JobCompletionStatus::Failed)
                     {
                         job->state = BackgroundJobState::Cancelled;
-                        Internal::RecordJobDiagnostic(
+                        RecordJobDiagnostic(
                             kBackgroundHandleBit | job->id,
                             job->generation,
                             JobLifecycleState::Cancelled,
@@ -1445,7 +1445,7 @@ namespace
         void WorkerLoop(const uint32_t workerIndex)
         {
             const std::string threadName = "Background Job Worker " + std::to_string(workerIndex);
-            NLS_PROFILE_REGISTER_THREAD(threadName.c_str());
+            NLS_PROFILE_REGISTER_THREAD_ROLE(threadName.c_str(), Job);
 
             while (true)
             {
@@ -1486,7 +1486,7 @@ namespace
                 }
 
                 bool failed = false;
-                Internal::RecordJobDiagnostic(
+                RecordJobDiagnostic(
                     kBackgroundHandleBit | job->id,
                     job->generation,
                     JobLifecycleState::Running,
@@ -1501,7 +1501,7 @@ namespace
                 }
                 catch (...)
                 {
-                    Internal::RecordJobViolation(
+                    RecordJobViolation(
                         JobViolationKind::CallbackException,
                         kBackgroundHandleBit | job->id,
                         "Background job callback threw an exception.");
@@ -1514,7 +1514,7 @@ namespace
                     std::lock_guard lock(m_mutex);
                     if (job->state != BackgroundJobState::Cancelled)
                         job->state = failed ? BackgroundJobState::Failed : BackgroundJobState::Completed;
-                    Internal::RecordJobDiagnostic(
+                    RecordJobDiagnostic(
                         kBackgroundHandleBit | job->id,
                         job->generation,
                         job->state == BackgroundJobState::Cancelled
@@ -1596,7 +1596,7 @@ JobHandle ScheduleBackgroundJob(const BackgroundJobDesc& desc)
 {
     if (!IsJobSystemInitialized())
     {
-        Internal::RecordJobViolation(
+        RecordJobViolation(
             JobViolationKind::ShutdownSchedulingRejected,
             0u,
             "Background job scheduling was rejected because the JobSystem is not accepting work.");
@@ -1614,7 +1614,7 @@ bool ScheduleMainThreadContinuation(const MainThreadContinuationDesc& desc)
 {
     if (!IsJobSystemInitialized())
     {
-        Internal::RecordJobViolation(
+        RecordJobViolation(
             JobViolationKind::ShutdownSchedulingRejected,
             0u,
             "Main-thread continuation scheduling was rejected because the JobSystem is not accepting work.");
@@ -1634,8 +1634,6 @@ uint32_t DrainMainThreadContinuations(const uint32_t maxContinuations)
     return queue->DrainContinuations(maxContinuations);
 }
 
-namespace Internal
-{
     bool StartBackgroundJobQueue(const uint32_t workerCount, const size_t maxPendingJobCount)
     {
         {
@@ -1658,7 +1656,7 @@ namespace Internal
         return true;
     }
 
-    uint32_t GetBackgroundJobWorkerCount()
+    uint32_t GetBackgroundQueueWorkerCount()
     {
         auto queue = GetBackgroundQueue();
         return queue != nullptr ? queue->GetWorkerCount() : 0u;
@@ -1732,7 +1730,7 @@ namespace Internal
         if (queue != nullptr)
             return queue->Completed(handle);
 
-        const auto status = NLS::Base::Jobs::Internal::GetJobCompletionStatus(handle);
+        const auto status = NLS::Base::GetJobCompletionStatus(handle);
         return status == JobCompletionStatus::Succeeded ||
             status == JobCompletionStatus::Cancelled ||
             status == JobCompletionStatus::Failed;
@@ -1815,5 +1813,4 @@ namespace Internal
             queue->Shutdown(JobSystemShutdownMode::Immediate);
     }
 #endif
-}
 }

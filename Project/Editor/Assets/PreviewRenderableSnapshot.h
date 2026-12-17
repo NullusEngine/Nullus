@@ -11,16 +11,16 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 struct ImportedPrefabRendererDependencyTemplate;
 
 struct PreviewDrawItem
 {
-    NLS::Engine::Serialize::ObjectId sourceObject;
-    NLS::Core::Assets::AssetId meshAssetId;
+    NLS::Engine::ObjectId sourceObject;
+    NLS::Core::AssetId meshAssetId;
     std::string meshPath;
-    std::vector<NLS::Core::Assets::AssetId> materialAssetIds;
+    std::vector<NLS::Core::AssetId> materialAssetIds;
     std::vector<std::string> materialPaths;
     NLS::Maths::Vector3 localPosition {0.0f, 0.0f, 0.0f};
     NLS::Maths::Quaternion localRotation {NLS::Maths::Quaternion::Identity};
@@ -43,8 +43,8 @@ struct PreparedPrefabPreviewMeshPayload
 };
 
 PreviewRenderableSnapshot BuildPreviewRenderableSnapshot(
-    const NLS::Engine::Assets::PrefabArtifact& prefab);
+    const NLS::Engine::PrefabArtifact& prefab);
 PreviewRenderableSnapshot BuildPreviewRenderableSnapshot(
-    const NLS::Engine::Assets::PrefabArtifact& prefab,
+    const NLS::Engine::PrefabArtifact& prefab,
     const std::vector<ImportedPrefabRendererDependencyTemplate>& templates);
 }

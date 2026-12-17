@@ -8,7 +8,7 @@
 #include "Rendering/Entities/Entity.h"
 #include "Rendering/Settings/ELightType.h"
 #include "RenderDef.h"
-namespace NLS::Render::Entities
+namespace NLS::Render
 {
 /**
  * Data structure that can represent any type of light
@@ -26,7 +26,7 @@ public :
     Maths::Vector3 size{1.0f, 1.0f, 1.0f};
     float cutoff = 12.f;
     float outerCutoff = 15.f;
-    Settings::ELightType type = Settings::ELightType::POINT;
+    ELightType type = ELightType::POINT;
 
     /** Returns a finite, nonnegative range for rendering consumers. */
     float GetSafeRange() const
@@ -34,4 +34,4 @@ public :
         return std::isfinite(range) && range > 0.0f ? range : 0.0f;
     }
 };
-} // namespace NLS::Render::Entities
+} // namespace NLS::Render

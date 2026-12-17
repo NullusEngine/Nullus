@@ -38,6 +38,114 @@ class SharedCacheTests(unittest.TestCase):
     def target_defines(self, macro):
         return self.fixture.config["Defines"] + [macro]
 
+    def test_type_declarations_only_load_json_when_requested(self):
+        header = Path(self.fixture.headers[0])
+        config = dict(Headers=[str(header)])
+        original = '#include "Reflection/Type.h"\n' + header.read_text(encoding="utf-8")
+        write_text(header, original)
+        self.run_parser("declarations", extra=config)
+        expected = self.fixture.snapshot()
+
+        def dependencies():
+            for path in Path(self.fixture.config["CacheDirectory"]).rglob("*.json"):
+                envelope = json.loads(path.read_text(encoding="utf-8"))
+                entry = json.loads(envelope["Payload"])
+                if Path(entry["Header"]) == header:
+                    return {Path(source["Path"]).as_posix() for source in entry["Sources"]}
+            self.fail(f"Missing cache entry for {header}")
+
+        inputs = dependencies()
+        self.assertTrue(any(path.endswith("/Reflection/Type.h") for path in inputs))
+        self.assertFalse(any(path.endswith(("/Json/json.hpp", "/Reflection/Impl/Type.hpp")) for path in inputs))
+        write_text(header, original + '#include "Reflection/JsonConfig.h"\nstruct Payload { NLS::Json data; };\n')
+        self.run_parser("explicit-json", extra=config)
+        self.assertTrue(any(path.endswith("/Json/json.hpp") for path in dependencies()))
+        self.assertEqual(expected, self.fixture.snapshot())
+
+    def test_runtime_catalog_is_shared_but_selected_headers_keep_target_context(self):
+        owner = dict(self.fixture.config, Defines=self.target_defines("OWNER=1"))
+        catalog = self.fixture.root / "RuntimeCatalog.json"
+        write_text(catalog, json.dumps([owner]))
+        header = Path(self.fixture.headers[0])
+        write_text(header, header.read_text(encoding="utf-8").replace("    GENERATED_BODY()", """    GENERATED_BODY()
+#ifdef CONSUMER
+    PROPERTY() int localOnly;
+#endif"""))
+        consumer = dict(RuntimeCatalog=str(catalog), Headers=[str(header)],
+                        Defines=self.target_defines("CONSUMER=1"))
+        self.run_parser("owner", extra=owner)
+        stats, _ = self.run_parser("consumer", extra=consumer)
+        self.assertEqual(stats[:2], (1, 1))
+        expected = self.fixture.snapshot()
+        self.assertIn(b'"localOnly"', expected["Item00.generated.cpp"])
+        includes = self.fixture.config["IncludeDirs"] + [str(self.fixture.root / "extra")]
+        stats, _ = self.run_parser("another", mode="processes", extra=dict(consumer, IncludeDirs=includes))
+        self.assertEqual(stats[:2], (1, 1))
+        self.assertEqual(expected, self.fixture.snapshot())
+        owner["Defines"] = self.target_defines("OWNER=2")
+        write_text(catalog, json.dumps([owner]))
+        stats, _ = self.run_parser("owner-changed", extra=consumer)
+        self.assertEqual(stats[:2], (1, 1))
+        self.assertEqual(expected, self.fixture.snapshot())
+        stats, _ = self.run_parser("uncached", extra=dict(consumer, UseCache=False))
+        self.assertEqual(stats[:2], (0, 5))
+        self.assertEqual(expected, self.fixture.snapshot())
+
+    def test_catalog_follows_base_declarations_and_skips_unrelated_headers(self):
+        source = Path(self.fixture.config["SourceDir"])
+        catalog = self.fixture.root / "RuntimeCatalog.json"
+        write_text(catalog, json.dumps([self.fixture.config]))
+        for name, base in (("Root", ""), ("Middle", "Root"), ("Child", "Middle")):
+            include = f'#include "{base}.h"' if base else ""
+            clause = f" : public {base}" if base else ""
+            write_text(source / f"{name}.h", f'''#pragma once
+#include "Reflection/Macros.h"
+{include}
+namespace NLS::Fixture {{
+STRUCT({name}){clause} {{ GENERATED_BODY() }};
+}}
+''')
+        broken = source / "Unrelated.h"
+        write_text(broken, '#include "Reflection/Macros.h"\nSTRUCT(Unrelated) { invalid syntax; };\n')
+        config = dict(RuntimeCatalog=str(catalog), Headers=[str(source / "Child.h")])
+        stats, _ = self.run_parser("hierarchy", extra=config)
+        self.assertEqual(stats[:2], (0, 3))
+        expected = self.fixture.snapshot()
+        self.assertIn(b'"NLS::Fixture::Middle"', expected["Child.generated.cpp"])
+        failure, _ = self.fixture.run(name="broken-owner", extra=dict(config, Headers=[str(broken)]))
+        self.assertNotEqual(failure.returncode, 0)
+        self.assertIn("Unrelated.h", failure.stderr)
+        self.assertEqual(expected, self.fixture.snapshot())
+
+    def test_catalog_resolves_editor_registration_without_include(self):
+        source = Path(self.fixture.config["SourceDir"])
+        catalog = self.fixture.root / "RuntimeCatalog.json"
+        write_text(catalog, json.dumps([self.fixture.config]))
+        editor = source / "Editor.h"
+        write_text(editor, '''#pragma once
+#include "Reflection/Macros.h"
+#define NLS_EDITOR_CUSTOM_EDITOR_WITH_OPTIONS(...)
+namespace NLS::Fixture {
+STRUCT(Inspector) { GENERATED_BODY() };
+}
+NLS_EDITOR_CUSTOM_EDITOR_WITH_OPTIONS(NLS::Fixture::Item02, NLS::Fixture::Inspector, true, false, true, 7)
+''')
+        config = dict(RuntimeCatalog=str(catalog), Headers=[str(editor)])
+        stats, _ = self.run_parser("editor", extra=config)
+        self.assertEqual(stats[:2], (0, 2))
+        expected = self.fixture.snapshot()
+        descriptor = expected["EditorExtensionDescriptors.generated.cpp"]
+        self.assertIn(b'"NLS::Fixture::Item02"', descriptor)
+        self.assertIn(b'"NLS::Fixture::Inspector"', descriptor)
+        self.run_parser("editor-full", extra=dict(config, UseCache=False))
+        self.assertEqual(expected, self.fixture.snapshot())
+
+        item = Path(self.fixture.headers[2])
+        write_text(item, item.read_text(encoding="utf-8").replace(
+            "STRUCT(Item02)", "#define JOIN(a, b) a##b\nSTRUCT(JOIN(Item, 02))"))
+        self.run_parser("macro-name", extra=config)
+        self.assertEqual(expected, self.fixture.snapshot())
+
     def test_cold_warm_and_cross_target_reuse(self):
         first = dict(Defines=self.target_defines("NLS_ALPHA_EXPORT"), VisibilityDefines=["NLS_ALPHA_EXPORT"])
         stats, _ = self.run_parser("cold", extra=first)

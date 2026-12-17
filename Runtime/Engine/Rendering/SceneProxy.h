@@ -15,10 +15,11 @@
 #include <Rendering/Resources/Mesh.h>
 #include <Rendering/Settings/ELightType.h>
 #include <Core/ResourceManagement/ResourceHandle.h>
+#include <Rendering/Sprites/SpriteSorting.h>
 
 #include "EngineDef.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
     struct LargeSceneSettings;
 
@@ -63,14 +64,15 @@ namespace NLS::Engine::Rendering
 
     struct SceneProxyResourceBinding
     {
-        using MeshHandle = NLS::Core::ResourceManagement::ResourceHandle<NLS::Render::Resources::Mesh>;
-        using MaterialHandle = NLS::Core::ResourceManagement::ResourceHandle<NLS::Render::Resources::Material>;
+        using MeshHandle = NLS::Core::ResourceHandle<NLS::Render::Mesh>;
+        using MaterialHandle = NLS::Core::ResourceHandle<NLS::Render::Material>;
 
         std::shared_ptr<MeshHandle> meshHandle;
-        std::shared_ptr<NLS::Render::Resources::Mesh> transientMeshOwner;
+        std::shared_ptr<NLS::Render::Mesh> transientMeshOwner;
         std::shared_ptr<MaterialHandle> materialHandle;
-        NLS::Render::Resources::Mesh* mesh = nullptr;
-        NLS::Render::Resources::Material* material = nullptr;
+        std::shared_ptr<NLS::Render::Material> materialSnapshot;
+        NLS::Render::Mesh* mesh = nullptr;
+        NLS::Render::Material* material = nullptr;
         std::string meshPath;
         std::string materialPath;
         std::string requestedMaterialPath;
@@ -79,12 +81,15 @@ namespace NLS::Engine::Rendering
         uint64_t requestedMaterialInstanceId = 0u;
         uint64_t materialParameterRevision = 0u;
         uint64_t materialRenderStateRevision = 0u;
+        uint64_t materialBindingRevision = 0u;
         bool valid = false;
         bool hasExplicitMaterialPath = false;
         bool materialResolved = false;
 
         [[nodiscard]] bool operator==(const SceneProxyResourceBinding& other) const noexcept
         {
+            if (materialBindingRevision != other.materialBindingRevision)
+                return false;
             return mesh == other.mesh &&
                 material == other.material &&
                 meshContentRevision == other.meshContentRevision &&
@@ -96,7 +101,7 @@ namespace NLS::Engine::Rendering
 
     struct SceneProxyLightData
     {
-        NLS::Render::Settings::ELightType type = NLS::Render::Settings::ELightType::POINT;
+        NLS::Render::ELightType type = NLS::Render::ELightType::POINT;
         Maths::Vector3 color {1.0f, 1.0f, 1.0f};
         float intensity = 1.0f;
         float range = 10.0f;
@@ -111,12 +116,13 @@ namespace NLS::Engine::Rendering
         uint64_t ownerInstanceId = 0u;
         uint64_t parentInstanceId = 0u;
         std::string sourceObjectKey;
+        Render::SpriteSortingScopesPtr sortingGroups;
         std::string largeSceneHLODMetadata;
         SceneProxyResourceBinding resources;
         std::optional<SceneProxyLightData> light;
-        NLS::Render::Geometry::BoundingSphere modelBoundingSphere;
-        NLS::Render::Geometry::BoundingSphere customBoundingSphere;
-        NLS::Render::Geometry::Bounds modelBounds;
+        NLS::Render::BoundingSphere modelBoundingSphere;
+        NLS::Render::BoundingSphere customBoundingSphere;
+        NLS::Render::Bounds modelBounds;
         Maths::Matrix4 userMatrix = Maths::Matrix4::Identity;
         bool affectDistanceField = true;
         bool distanceFieldMostlyStatic = true;
@@ -154,8 +160,8 @@ namespace NLS::Engine::Rendering
 
     struct SceneProxyExtractionOptions
     {
-        NLS::Render::Resources::Material* defaultMaterial = nullptr;
-        NLS::Render::Resources::Material* overrideMaterial = nullptr;
+        NLS::Render::Material* defaultMaterial = nullptr;
+        NLS::Render::Material* overrideMaterial = nullptr;
         bool requireExplicitMaterialTextures = false;
         bool allowDefaultMaterialForUnresolvedExplicitMaterials = false;
         const LargeSceneSettings* largeSceneSettings = nullptr;

@@ -1,5 +1,7 @@
 #include "Assets/ContentSource.h"
 
+#include "Filesystem/FileSystemQuery.h"
+
 #include "Assets/ArtifactManifest.h"
 #include "Assets/NpakArchive.h"
 
@@ -8,7 +10,7 @@
 #include <fstream>
 #include <system_error>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 namespace
 {
@@ -102,8 +104,9 @@ bool DirectoryContentSource::Exists(const std::string_view path) const
     const auto hostPath = ResolveHostPath(path);
     if (hostPath.empty())
         return false;
-    std::error_code error;
-    return std::filesystem::is_regular_file(hostPath, error);
+    // A raw bool matches this interface's contract: Exists() answers yes or no, and the diagnostic
+    // plane is ReadAt's out-parameter, not this query.
+    return NLS::Core::FilesystemQuery::IsRegularFile(hostPath).value;
 }
 
 std::optional<uint64_t> DirectoryContentSource::GetSize(const std::string_view path) const
@@ -111,11 +114,13 @@ std::optional<uint64_t> DirectoryContentSource::GetSize(const std::string_view p
     const auto hostPath = ResolveHostPath(path);
     if (hostPath.empty())
         return std::nullopt;
-    std::error_code error;
-    const auto size = std::filesystem::file_size(hostPath, error);
-    if (error)
+    // The optional contract is unchanged, but the judgement comes from a typed result so a lambda
+    // caller checking a reason can tell "absent" from "unreadable" through Exists/ReadAt.
+    const NLS::Core::QueryResult<uint64_t> sizeResult =
+        NLS::Core::FilesystemQuery::FileSize(hostPath);
+    if (!sizeResult.Ok())
         return std::nullopt;
-    return size;
+    return sizeResult.value;
 }
 
 bool DirectoryContentSource::ReadAt(
@@ -192,6 +197,8 @@ bool PackageContentSource::ReadAt(
     return m_archive->ReadAt(path, offset, destination, byteCount, diagnostics);
 }
 
+ContentSourceTable::~ContentSourceTable() = default;
+
 ContentSourceTable& ContentSourceTable::Get()
 {
     static ContentSourceTable table;
@@ -220,8 +227,12 @@ bool ContentSourceTable::Unmount(const std::filesystem::path& hostRoot, const IC
     std::shared_ptr<const IContentSource> retired;
     {
         std::lock_guard lock(m_mutex);
+        // `expectedSource == nullptr` means "do not constrain the source" -- the facade's UnmountHandler passes
+        // nullptr, and requiring mount.second.get() == nullptr would make it match nothing at all, so a mount made
+        // through the facade could never be removed through it.
         auto it = std::find_if(m_mounts.begin(), m_mounts.end(), [&](const auto& mount) {
-            return mount.first == key && mount.second.get() == expectedSource;
+            return mount.first == key &&
+                (expectedSource == nullptr || mount.second.get() == expectedSource);
         });
         if (it == m_mounts.end()) return false;
         retired = std::move(it->second); m_mounts.erase(it);
@@ -406,11 +417,17 @@ bool MountContentDirectory(
     const std::filesystem::path& hostRoot,
     std::string* diagnostics)
 {
-    std::error_code error;
-    if (!std::filesystem::is_directory(directory, error))
+    // "missing" was previously said for every failure, including a permission error on a directory
+    // that is present. The reason now decides the wording.
+    const NLS::Core::StatusResult directoryStatus =
+        NLS::Core::FilesystemQuery::IsDirectory(directory);
+    if (!directoryStatus.Ok() || !directoryStatus.value)
     {
         if (diagnostics != nullptr)
-            *diagnostics = "content: directory missing '" + directory.string() + "'";
+            *diagnostics = directoryStatus.error == NLS::Core::kFileSystemErrorNotFound
+                ? "content: directory missing '" + directory.string() + "'"
+                : "content: directory unreadable '" + directory.string() + "' (" +
+                    NLS::Core::FilesystemQuery::DescribeError(directoryStatus.error) + ")";
         return false;
     }
     ContentSourceTable::Get().Mount(
@@ -433,4 +450,4 @@ std::string NormalizeContentPath(const std::filesystem::path& path)
 {
     return NormalizePathText(path);
 }
-} // namespace NLS::Core::Assets
+} // namespace NLS::Core

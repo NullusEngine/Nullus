@@ -18,7 +18,7 @@
 #include "Serialize/NativeSerializedStream.h"
 #include "Undo/EditorUndoService.h"
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 class SerializedProperty;
 class SerializedEditSession;
@@ -31,8 +31,8 @@ class IExposedReferenceResolver
 public:
     virtual ~IExposedReferenceResolver() = default;
 
-    [[nodiscard]] virtual std::optional<Inspector::InspectorTargetHandle> Resolve(
-        const Inspector::InspectorTargetHandle& context,
+    [[nodiscard]] virtual std::optional<InspectorTargetHandle> Resolve(
+        const InspectorTargetHandle& context,
         std::string_view exposedName) const = 0;
 
     // Mirrors the external editor's IExposedPropertyTable write path.  A resolver owns the
@@ -40,9 +40,9 @@ public:
     // the serialized default value instead.  The method is const so resolvers
     // can remain shared immutable services while mutating their protected table.
     virtual bool Set(
-        const Inspector::InspectorTargetHandle&,
+        const InspectorTargetHandle&,
         std::string_view,
-        std::optional<Inspector::InspectorTargetHandle>) const
+        std::optional<InspectorTargetHandle>) const
     {
         return false;
     }
@@ -56,27 +56,27 @@ class EditorExposedReferenceResolver final : public IExposedReferenceResolver
 {
 public:
     void Bind(
-        const Inspector::InspectorTargetHandle& context,
+        const InspectorTargetHandle& context,
         std::string exposedName,
-        Inspector::InspectorTargetHandle target);
-    void Unbind(const Inspector::InspectorTargetHandle& context, std::string_view exposedName);
-    void ClearContext(const Inspector::InspectorTargetHandle& context);
+        InspectorTargetHandle target);
+    void Unbind(const InspectorTargetHandle& context, std::string_view exposedName);
+    void ClearContext(const InspectorTargetHandle& context);
 
-    [[nodiscard]] std::optional<Inspector::InspectorTargetHandle> Resolve(
-        const Inspector::InspectorTargetHandle& context,
+    [[nodiscard]] std::optional<InspectorTargetHandle> Resolve(
+        const InspectorTargetHandle& context,
         std::string_view exposedName) const override;
     bool Set(
-        const Inspector::InspectorTargetHandle& context,
+        const InspectorTargetHandle& context,
         std::string_view exposedName,
-        std::optional<Inspector::InspectorTargetHandle> target) const override;
+        std::optional<InspectorTargetHandle> target) const override;
 
 private:
     [[nodiscard]] static std::string MakeKey(
-        const Inspector::InspectorTargetHandle& context,
+        const InspectorTargetHandle& context,
         std::string_view exposedName);
 
     mutable std::mutex m_mutex;
-    mutable std::unordered_map<std::string, Inspector::InspectorTargetHandle> m_entries;
+    mutable std::unordered_map<std::string, InspectorTargetHandle> m_entries;
 };
 
 [[nodiscard]] EditorExposedReferenceResolver& GetEditorExposedReferenceResolver();
@@ -92,9 +92,9 @@ enum class SerializedInspectorMode : uint8_t
     DebugInternal
 };
 
-using SerializedTargetHandle = Inspector::InspectorTargetHandle;
-using SerializedTargetSet = Inspector::InspectorTargetSet;
-using SerializedPropertyPath = Inspector::PropertyPath;
+using SerializedTargetHandle = InspectorTargetHandle;
+using SerializedTargetSet = InspectorTargetSet;
+using SerializedPropertyPath = PropertyPath;
 
 struct SerializedVersionStamp
 {
@@ -113,7 +113,7 @@ struct SerializedVersionStamp
 struct SerializedObjectReference
 {
     std::string valuePath;
-    Engine::Serialize::ObjectIdentifier identifier;
+    Engine::ObjectIdentifier identifier;
     std::string resourcePath;
     std::string typeName;
     bool isNull = false;
@@ -137,7 +137,7 @@ struct SerializedValue
     // Exact slot order used by the native byte stream.  `references` is kept as
     // optional diagnostic metadata for UI/tests; it is never used to decode or
     // apply a value.
-    std::vector<Engine::Serialize::SerializedReferenceEntry> byteReferences;
+    std::vector<Engine::SerializedReferenceEntry> byteReferences;
     std::vector<SerializedObjectReference> references;
     std::string typeName;
     uint64_t typeSignature = 0u;
@@ -159,7 +159,7 @@ struct SerializedSchemaNode
     std::string tooltip;
     std::string exactTypeName;
     uint64_t exactTypeId = 0u;
-    Inspector::EditorPropertyMetadata metadata;
+    EditorPropertyMetadata metadata;
     int32_t propertyType = -1;
     uint8_t numericType = 0u;
     bool readOnly = false;
@@ -181,8 +181,8 @@ struct SerializedSchema
 struct SerializedTargetStreamChange
 {
     SerializedTargetHandle target;
-    std::shared_ptr<Engine::Serialize::SerializedByteStream> before;
-    std::shared_ptr<Engine::Serialize::SerializedByteStream> after;
+    std::shared_ptr<Engine::SerializedByteStream> before;
+    std::shared_ptr<Engine::SerializedByteStream> after;
 };
 
 struct SerializedStreamChangeSet
@@ -210,16 +210,35 @@ struct ApplyResult
     bool succeeded = true;
     std::string error;
     bool asynchronous = false;
+    // Set when the backend failed *and* could not prove its own field-level
+    // compensation restored the previous value. A plain failure is retryable;
+    // this one means the target may be partially modified, so the caller must
+    // propagate a failed barrier to undo instead of reporting a clean failure.
+    bool rollbackFailed = false;
     [[nodiscard]] static ApplyResult Success() { return {}; }
-    [[nodiscard]] static ApplyResult Failure(std::string message)
+    [[nodiscard]] static ApplyResult Failure(std::string message, bool rollbackFailed = false)
     {
-        return {false, std::move(message), false};
+        return {false, std::move(message), false, rollbackFailed};
     }
+};
+
+// How a backend behaves when several targets are written in one edit.
+//
+// Multi-target Inspector edits need all-or-nothing semantics. A backend that
+// cannot restore reliably (async commit, irreversible write, unknown recovery)
+// must be refused at the multi-target entry point rather than discovered
+// half-way through a write, which is why this is declared rather than inferred.
+enum class SerializedBatchCapability : uint8_t
+{
+    Unknown,
+    SynchronousRecoverable,
+    Asynchronous,
+    Irreversible
 };
 
 struct PrefabPropertyState
 {
-    Inspector::PrefabOverrideState state = Inspector::PrefabOverrideState::None;
+    PrefabOverrideState state = PrefabOverrideState::None;
     bool defaultOverride = false;
     bool instantiatedPrefab = false;
 };
@@ -232,24 +251,24 @@ class ISerializedTargetBackend
 public:
     virtual ~ISerializedTargetBackend() = default;
 
-    virtual NLS::Engine::Serialize::TypeTreeResult BuildTypeTree(
+    virtual NLS::Engine::TypeTreeResult BuildTypeTree(
         const SerializedTargetSet&,
         SerializedInspectorMode) const = 0;
 
-    virtual NLS::Engine::Serialize::StreamResult SerializeTarget(
+    virtual NLS::Engine::StreamResult SerializeTarget(
         const SerializedTargetHandle&,
-        std::shared_ptr<const NLS::Engine::Serialize::SerializedTypeTree>,
-        NLS::Engine::Serialize::SerializedReferenceTable&) const = 0;
+        std::shared_ptr<const NLS::Engine::SerializedTypeTree>,
+        NLS::Engine::SerializedReferenceTable&) const = 0;
 
     virtual ValidationResult ValidateAndNormalize(
         const SerializedTargetHandle&,
         std::span<const SerializedPropertyPath>,
-        NLS::Engine::Serialize::SerializedByteStream&) const = 0;
+        NLS::Engine::SerializedByteStream&) const = 0;
 
     virtual ApplyResult DeserializeTarget(
         const SerializedTargetHandle&,
-        const NLS::Engine::Serialize::SerializedByteStream&,
-        const Undo::UndoExecutionContext&) const = 0;
+        const NLS::Engine::SerializedByteStream&,
+        const UndoExecutionContext&) const = 0;
     virtual SerializedVersionStamp GetVersion(
         const SerializedTargetHandle&) const = 0;
     virtual PrefabPropertyState QueryPrefabState(
@@ -257,6 +276,13 @@ public:
         const SerializedPropertyPath&) const
     {
         return {};
+    }
+    // Declares whether this backend can participate in an all-or-nothing
+    // multi-target write. The default is Unknown, so a backend must opt in
+    // explicitly; the multi-target path refuses anything it cannot vouch for.
+    [[nodiscard]] virtual SerializedBatchCapability GetBatchCapability() const
+    {
+        return SerializedBatchCapability::Unknown;
     }
 };
 
@@ -288,6 +314,10 @@ public:
         std::shared_ptr<const IExposedReferenceResolver> exposedReferenceResolver = {});
 
     void Update();
+    /**
+     * @brief Refreshes changed targets once while preserving pending edits and live previews.
+     * @return Whether the new target state was synchronized successfully.
+     */
     [[nodiscard]] bool UpdateIfRequiredOrScript();
     // Retained under the historical name for callers ported from the external
     // editor; the external API marks this spelling obsolete in favour of
@@ -297,7 +327,12 @@ public:
     [[nodiscard]] bool IsValid() const;
     [[nodiscard]] uint64_t GetGeneration() const;
     [[nodiscard]] SerializedVersionStamp GetVersion() const;
-    [[nodiscard]] const NLS::Engine::Serialize::SerializedByteStream* GetPrimaryByteStream() const;
+    /**
+     * @brief Tracks changes to the serialized values, schema and object references across updates.
+     * @return A revision local to the current binding, or zero for an invalid object.
+     */
+    [[nodiscard]] uint64_t GetContentRevision() const;
+    [[nodiscard]] const NLS::Engine::SerializedByteStream* GetPrimaryByteStream() const;
     [[nodiscard]] std::vector<SerializedTargetHandle> GetTargetHandles() const;
     [[nodiscard]] std::vector<SerializedTargetHandle> GetTargetObjects() const { return GetTargetHandles(); }
     [[nodiscard]] const SerializedTargetSet& GetTargetSet() const;
@@ -324,7 +359,13 @@ public:
     // Opt-in live editing for Inspector controls. Keeps the original streams
     // until Apply commits one undo entry or Discard restores the preview.
     [[nodiscard]] bool PreviewModifiedProperties();
-    [[nodiscard]] bool ApplyModifiedProperties();
+    /**
+     * @brief Commit staged edits as one undoable operation.
+     * @param undoStep Optional label for a discrete step that must not merge with adjacent edits.
+     * @return True if the changes were committed.
+     * @note A live edit keeps the undo step established by its preview session.
+     */
+    [[nodiscard]] bool ApplyModifiedProperties(std::string_view undoStep = {});
     [[nodiscard]] bool ApplyModifiedPropertiesWithoutUndo();
     void DiscardModifiedProperties();
     void SetIsDifferentCacheDirty() const;
@@ -344,11 +385,11 @@ private:
     std::shared_ptr<const void> m_lifetime=std::make_shared<int>();
 };
 
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor
 
 #include "Serialization/SerializedProperty.h"
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 // A continuous Inspector edit (slider, drag, gizmo) owns one before snapshot
 // and commits through the same SerializedObject Apply boundary. Preview may be
@@ -375,4 +416,4 @@ private:
 
     friend class SerializedObject;
 };
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

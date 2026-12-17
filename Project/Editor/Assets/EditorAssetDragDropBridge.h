@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Assets/AssetDatabaseFacade.h"
+#include "Assets/AssetDatabase.h"
 #include "Assets/AssetDragDropWorkflow.h"
 #include "Assets/EditorAssetDragPayload.h"
 #include "Assets/ImportedPrefabRendererDependencyTemplates.h"
@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 struct EditorAssetDragDropBridgeResult
 {
@@ -27,7 +27,7 @@ struct EditorAssetDragDropBridgeResult
 
 struct EditorAssetDragDropAsyncRequest
 {
-    NLS::Core::Assets::AssetId sceneAssetId;
+    NLS::Core::AssetId sceneAssetId;
     PrefabInstanceRegistry* prefabInstanceRegistry = nullptr;
     NLS::Engine::GameObject* parent = nullptr;
     ImportProgressTracker* progressTracker = nullptr;
@@ -119,7 +119,7 @@ struct UnifiedPrefabLoadKey
 
 struct UnifiedPrefabLoadResult
 {
-    std::optional<NLS::Engine::Assets::PrefabArtifact> prefab;
+    std::optional<NLS::Engine::PrefabArtifact> prefab;
     std::optional<UnifiedPrefabLoadKey> key;
     bool pending = false;
     bool rendererDependencyMissing = false;
@@ -129,7 +129,7 @@ struct UnifiedPrefabLoadResult
 
 struct UnifiedPrefabSharedLoadResult
 {
-    std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact> prefab;
+    std::shared_ptr<const NLS::Engine::PrefabArtifact> prefab;
     std::optional<UnifiedPrefabLoadKey> key;
     bool pending = false;
     bool rendererDependencyMissing = false;
@@ -140,7 +140,7 @@ struct UnifiedPrefabSharedLoadResult
 std::shared_ptr<const std::vector<ImportedPrefabRendererDependencyTemplate>>
 TryGetImportedPrefabRendererDependencyTemplates(const UnifiedPrefabLoadKey& key);
 std::optional<UnifiedPrefabLoadKey> TryGetImportedPrefabLoadKeyForArtifact(
-    const NLS::Engine::Assets::PrefabArtifact& prefab);
+    const NLS::Engine::PrefabArtifact& prefab);
 #if defined(NLS_ENABLE_TEST_HOOKS)
 void ClearModelTextureMappingDependencyFingerprintCacheForTesting();
 size_t GetModelTextureMappingDependencyFingerprintScanCountForTesting();
@@ -164,86 +164,86 @@ public:
     bool ImportModelIfNeeded(const std::string& resourcePath) const;
     EditorAssetDragDropBridgeResult DropModelAssetIntoHierarchy(
         const std::string& resourcePath,
-        NLS::Engine::SceneSystem::Scene& scene,
-        NLS::Core::Assets::AssetId sceneAssetId = {},
+        NLS::Engine::Scene& scene,
+        NLS::Core::AssetId sceneAssetId = {},
         PrefabInstanceRegistry* prefabInstanceRegistry = nullptr,
         NLS::Engine::GameObject* parent = nullptr,
         ImportProgressTracker* progressTracker = nullptr) const;
     EditorAssetDragDropBridgeResult DropModelAssetIntoHierarchyAsync(
         const std::string& resourcePath,
-        NLS::Engine::SceneSystem::Scene& scene,
+        NLS::Engine::Scene& scene,
         EditorAssetDragDropAsyncRequest request) const;
     EditorAssetDragDropBridgeResult DropImportedAssetHandleIntoHierarchy(
         const EditorAssetDragPayload& payload,
-        NLS::Engine::SceneSystem::Scene& scene,
-        NLS::Core::Assets::AssetId sceneAssetId = {},
+        NLS::Engine::Scene& scene,
+        NLS::Core::AssetId sceneAssetId = {},
         PrefabInstanceRegistry* prefabInstanceRegistry = nullptr,
         NLS::Engine::GameObject* parent = nullptr,
         ImportProgressTracker* progressTracker = nullptr) const;
     EditorAssetDragDropBridgeResult TryDropImportedAssetHandleFromHotCacheIntoHierarchy(
         const std::string& assetPath,
         const std::string& prefabSubAssetKey,
-        NLS::Core::Assets::AssetId assetId,
-        NLS::Core::Assets::AssetType assetType,
+        NLS::Core::AssetId assetId,
+        NLS::Core::AssetType assetType,
         const UnifiedPrefabLoadKey& hotCacheKey,
-        NLS::Engine::SceneSystem::Scene& scene,
-        NLS::Core::Assets::AssetId sceneAssetId = {},
+        NLS::Engine::Scene& scene,
+        NLS::Core::AssetId sceneAssetId = {},
         PrefabInstanceRegistry* prefabInstanceRegistry = nullptr,
         NLS::Engine::GameObject* parent = nullptr,
         ImportProgressTracker* progressTracker = nullptr,
         bool allowGraphOnlyPreview = false) const;
     EditorAssetDragDropBridgeResult DropImportedAssetHandleIntoHierarchyBlocking(
         const EditorAssetDragPayload& payload,
-        NLS::Engine::SceneSystem::Scene& scene,
-        NLS::Core::Assets::AssetId sceneAssetId = {},
+        NLS::Engine::Scene& scene,
+        NLS::Core::AssetId sceneAssetId = {},
         PrefabInstanceRegistry* prefabInstanceRegistry = nullptr,
         NLS::Engine::GameObject* parent = nullptr,
         ImportProgressTracker* progressTracker = nullptr) const;
     EditorAssetDragDropBridgeResult DropImportedPrefabArtifactIntoHierarchy(
         const EditorAssetDragPayload& payload,
-        NLS::Engine::Assets::PrefabArtifact& prefab,
-        NLS::Engine::SceneSystem::Scene& scene,
-        NLS::Core::Assets::AssetId sceneAssetId = {},
+        NLS::Engine::PrefabArtifact& prefab,
+        NLS::Engine::Scene& scene,
+        NLS::Core::AssetId sceneAssetId = {},
         PrefabInstanceRegistry* prefabInstanceRegistry = nullptr,
         NLS::Engine::GameObject* parent = nullptr,
         ImportProgressTracker* progressTracker = nullptr) const;
     EditorAssetDragDropBridgeResult DropImportedPrefabArtifactIntoHierarchy(
         const EditorAssetDragPayload& payload,
-        const NLS::Engine::Assets::PrefabArtifact& prefab,
-        NLS::Engine::SceneSystem::Scene& scene,
-        NLS::Core::Assets::AssetId sceneAssetId = {},
+        const NLS::Engine::PrefabArtifact& prefab,
+        NLS::Engine::Scene& scene,
+        NLS::Core::AssetId sceneAssetId = {},
         PrefabInstanceRegistry* prefabInstanceRegistry = nullptr,
         NLS::Engine::GameObject* parent = nullptr,
         ImportProgressTracker* progressTracker = nullptr) const;
-    std::optional<NLS::Engine::Assets::PrefabArtifact> TryLoadImportedPrefabArtifact(
+    std::optional<NLS::Engine::PrefabArtifact> TryLoadImportedPrefabArtifact(
         const std::string& assetPath,
         const std::string& prefabSubAssetKey) const;
-    std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact> TryLoadImportedPrefabArtifactShared(
+    std::shared_ptr<const NLS::Engine::PrefabArtifact> TryLoadImportedPrefabArtifactShared(
         const std::string& assetPath,
         const std::string& prefabSubAssetKey) const;
     UnifiedPrefabLoadResult LoadUnifiedPrefab(
         const UnifiedPrefabLoadRequest& request) const;
     UnifiedPrefabSharedLoadResult LoadUnifiedPrefabShared(
         const UnifiedPrefabLoadRequest& request) const;
-	    bool PreloadImportedAssetHandlePrefabHotCache(
-	        const EditorAssetDragPayload& payload) const;
-	    std::optional<UnifiedPrefabLoadKey> BuildUnifiedPrefabLoadKey(
-	        const UnifiedPrefabLoadRequest& request) const;
-	    std::optional<UnifiedPrefabLoadKey> TryFindImportedPrefabHotCacheKey(
-	        const std::string& assetPath,
-	        const std::string& prefabSubAssetKey,
-	        NLS::Core::Assets::AssetId assetId,
-	        NLS::Core::Assets::AssetType assetType,
-	        UnifiedPrefabReadiness requiredReadiness = UnifiedPrefabReadiness::MeshMaterialTextureReady) const;
-	    bool IsImportedPrefabHotCacheKeyCurrent(
-	        const std::string& assetPath,
-	        const std::string& prefabSubAssetKey,
-	        NLS::Core::Assets::AssetId assetId,
-	        NLS::Core::Assets::AssetType assetType,
-	        const UnifiedPrefabLoadKey& hotCacheKey) const;
-	    // Cache-only prewarm for startup: loads L1/L2 prepared prefab cache without generating cold entries.
-	    bool TryPreloadExistingPreparedPrefabHotCache(
-	        const UnifiedPrefabLoadRequest& request) const;
+    bool PreloadImportedAssetHandlePrefabHotCache(
+        const EditorAssetDragPayload& payload) const;
+    std::optional<UnifiedPrefabLoadKey> BuildUnifiedPrefabLoadKey(
+        const UnifiedPrefabLoadRequest& request) const;
+    std::optional<UnifiedPrefabLoadKey> TryFindImportedPrefabHotCacheKey(
+        const std::string& assetPath,
+        const std::string& prefabSubAssetKey,
+        NLS::Core::AssetId assetId,
+        NLS::Core::AssetType assetType,
+        UnifiedPrefabReadiness requiredReadiness = UnifiedPrefabReadiness::MeshMaterialTextureReady) const;
+    bool IsImportedPrefabHotCacheKeyCurrent(
+        const std::string& assetPath,
+        const std::string& prefabSubAssetKey,
+        NLS::Core::AssetId assetId,
+        NLS::Core::AssetType assetType,
+        const UnifiedPrefabLoadKey& hotCacheKey) const;
+    // Cache-only prewarm for startup: loads L1/L2 prepared prefab cache without generating cold entries.
+    bool TryPreloadExistingPreparedPrefabHotCache(
+        const UnifiedPrefabLoadRequest& request) const;
     bool PreloadPreparedPrefabHotCache(
         const UnifiedPrefabLoadRequest& request) const;
 
@@ -253,33 +253,33 @@ private:
     std::string DefaultGeneratedPrefabSubAssetKey(const std::string& assetPath) const;
     std::pair<std::string, std::string> NormalizePrefabResourcePath(const std::string& resourcePath) const;
     EditorAssetDragDropBridgeResult InstantiateImportedAsset(
-        NLS::Engine::Assets::PrefabArtifact& prefab,
+        NLS::Engine::PrefabArtifact& prefab,
         const std::string& prefabSubAssetKey,
-        NLS::Core::Assets::AssetType assetType,
-        NLS::Engine::SceneSystem::Scene& scene,
-        NLS::Core::Assets::AssetId sceneAssetId,
+        NLS::Core::AssetType assetType,
+        NLS::Engine::Scene& scene,
+        NLS::Core::AssetId sceneAssetId,
         PrefabInstanceRegistry* prefabInstanceRegistry,
         NLS::Engine::GameObject* parent,
         ImportProgressTracker* progressTracker = nullptr,
         const std::string& progressLabel = {}) const;
     EditorAssetDragDropBridgeResult InstantiateImportedAsset(
-        const NLS::Engine::Assets::PrefabArtifact& prefab,
+        const NLS::Engine::PrefabArtifact& prefab,
         const std::string& prefabSubAssetKey,
-        NLS::Core::Assets::AssetType assetType,
-        NLS::Engine::SceneSystem::Scene& scene,
-        NLS::Core::Assets::AssetId sceneAssetId,
+        NLS::Core::AssetType assetType,
+        NLS::Engine::Scene& scene,
+        NLS::Core::AssetId sceneAssetId,
         PrefabInstanceRegistry* prefabInstanceRegistry,
         NLS::Engine::GameObject* parent,
         ImportProgressTracker* progressTracker = nullptr,
         const std::string& progressLabel = {},
-        std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact> sharedPrefab = nullptr) const;
+        std::shared_ptr<const NLS::Engine::PrefabArtifact> sharedPrefab = nullptr) const;
     EditorAssetDragDropBridgeResult InstantiateImportedAsset(
-        AssetDatabaseFacade& database,
+        std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
         const std::string& assetPath,
         const std::string& prefabSubAssetKey,
-        NLS::Core::Assets::AssetType assetType,
-        NLS::Engine::SceneSystem::Scene& scene,
-        NLS::Core::Assets::AssetId sceneAssetId,
+        NLS::Core::AssetType assetType,
+        NLS::Engine::Scene& scene,
+        NLS::Core::AssetId sceneAssetId,
         PrefabInstanceRegistry* prefabInstanceRegistry,
         NLS::Engine::GameObject* parent,
         ImportProgressTracker* progressTracker = nullptr,
@@ -291,7 +291,14 @@ private:
 std::string NormalizeGeneratedPrefabSubAssetKeyForAssetPath(
     const std::string& assetPath,
     std::string subAssetKey,
-    NLS::Core::Assets::AssetType assetType);
+    NLS::Core::AssetType assetType);
+
+/**
+ * @brief Starts the session ImportedAssetDB load in the background so the
+ * first prefab load does not pay the full materialization on the main thread.
+ * @param projectRoot Root of the project whose ArtifactDB should be warmed.
+ */
+void WarmSessionPrefabArtifactDatabase(const std::filesystem::path& projectRoot);
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
 void ClearImportedPrefabHotCacheForTesting();
@@ -301,8 +308,8 @@ size_t GetImportedPrefabInFlightSharedSubscriberCountForTesting();
 void SetImportedPrefabInFlightLoadGateForTesting(bool paused);
 bool WaitForImportedPrefabInFlightLoadOwnerForTesting(uint32_t timeoutMilliseconds);
 bool ManifestDependenciesAreCurrentForTesting(
-    const NLS::Core::Assets::ArtifactManifest& manifest,
-    const NLS::Core::Assets::AssetMeta& meta,
+    const NLS::Core::ArtifactManifest& manifest,
+    const NLS::Core::AssetMeta& meta,
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& absoluteAssetPath);
 PreparedPrefabCacheFreshnessRecord BuildPreparedPrefabCacheFreshnessRecordForTesting(

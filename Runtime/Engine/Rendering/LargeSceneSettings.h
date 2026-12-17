@@ -5,7 +5,7 @@
 
 #include "EngineDef.h"
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 	enum class LargeSceneSettingId : uint8_t
 	{
@@ -14,6 +14,8 @@ namespace NLS::Engine::Rendering
 		EnableLOD,
 		EnableHLOD,
 		EnableHZBOcclusion,
+		LodBias,
+		LodHysteresis,
 		MaxVisibilityJobs,
 		ParallelVisibilityPrimitiveThreshold,
 		ParallelVisibilityPrimitivesPerTask,
@@ -34,6 +36,14 @@ namespace NLS::Engine::Rendering
 		bool enableLOD = true;
 		bool enableHLOD = false;
 		bool enableHZBOcclusion = false;
+		// Scales the computed screen-relative size before LOD threshold comparison.
+		// >1 keeps higher detail for longer (meshes switch to coarser levels farther
+		// away); <1 switches earlier. 1 is the neutral default.
+		float lodBias = 1.0f;
+		// Screen-relative band around a threshold inside which the previous level is
+		// kept, preventing rapid flipping when the camera sits near a boundary.
+		// 0 disables hysteresis.
+		float lodHysteresis = 0.0f;
 		uint32_t maxVisibilityJobs = 0u;
 		size_t parallelVisibilityPrimitiveThreshold = 1024u;
 		size_t parallelVisibilityPrimitivesPerTask = 128u;

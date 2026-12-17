@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Editor::Debug
+namespace NLS::Editor
 {
 // Search inputs for the Tracy profiler executable. The editor sets its working
 // directory to the folder that contains Editor.exe before this runs, so an empty

@@ -28,16 +28,16 @@ namespace NLS::meta_generated
 namespace
 {
 <# foreach (dynamic descriptor in descriptors) { #>
-std::unique_ptr<::NLS::Editor::Inspector::ComponentEditor> <#= descriptor.FactoryFunctionName #>()
+std::unique_ptr<::NLS::Editor::ComponentEditor> <#= descriptor.FactoryFunctionName #>()
 {
     return std::make_unique<<#= descriptor.EditorTypeName #>>();
 }
 
 <# } #>
-constexpr std::array<::NLS::Editor::Inspector::EditorExtensionDescriptor, <#= descriptors.Count #>> kEditorExtensionDescriptors {{
+constexpr std::array<::NLS::Editor::EditorExtensionDescriptor, <#= descriptors.Count #>> kEditorExtensionDescriptors {{
 <# foreach (dynamic descriptor in descriptors) { #>
-    ::NLS::Editor::Inspector::EditorExtensionDescriptor {
-        ::NLS::Editor::Inspector::EditorExtensionKind::ComponentEditor,
+    ::NLS::Editor::EditorExtensionDescriptor {
+        ::NLS::Editor::EditorExtensionKind::ComponentEditor,
         ::NLS::meta::HashTypeKey("<#= descriptor.TargetTypeName #>"),
         "<#= descriptor.TargetTypeName #>",
         ::NLS::meta::HashTypeKey("<#= descriptor.EditorTypeName #>"),
@@ -52,8 +52,8 @@ constexpr std::array<::NLS::Editor::Inspector::EditorExtensionDescriptor, <#= de
 }};
 } // namespace
 
-void <#= registrationFunctionName #>(::NLS::Editor::Inspector::InspectorRegistry& registry)
+void <#= registrationFunctionName #>(::NLS::Editor::InspectorRegistry& registry)
 {
-    ::NLS::Editor::Inspector::RegisterEditorExtensionDescriptors(registry, kEditorExtensionDescriptors);
+    ::NLS::Editor::RegisterEditorExtensionDescriptors(registry, kEditorExtensionDescriptors);
 }
 } // namespace NLS::meta_generated

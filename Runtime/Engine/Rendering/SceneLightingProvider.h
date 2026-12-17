@@ -10,22 +10,22 @@
 
 #include "EngineDef.h"
 
-namespace NLS::Render::Entities { class Camera; }
+namespace NLS::Render { class Camera; }
 
-namespace NLS::Engine::SceneSystem
+namespace NLS::Engine
 {
     class Scene;
 }
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
 class SceneRenderStore;
 
 class NLS_ENGINE_API SceneLightingProvider
 {
 public:
-    using LightingDescriptor = NLS::Render::Data::LightingDescriptor;
-    using LightSet = NLS::Render::Data::LightSet;
+    using LightingDescriptor = NLS::Render::LightingDescriptor;
+    using LightSet = NLS::Render::LightSet;
 
     /**
      * Rebuilds the published light set.
@@ -44,12 +44,12 @@ public:
      * In both cases the published references stay valid until the next Collect
      * call, and the descriptor must not be read from another thread.
      */
-    void Collect(const SceneSystem::Scene& scene, std::span<const int32_t> hiddenObjectIds = {});
+    void Collect(const Scene& scene, std::span<const int32_t> hiddenObjectIds = {});
     void CollectFromStore(const SceneRenderStore& store, std::span<const int32_t> hiddenObjectIds = {});
-    void CollectPreview(const NLS::Render::Entities::Camera& camera);
+    void CollectPreview(const NLS::Render::Camera& camera);
     void PrepareRenderScenePackage(
-        const NLS::Render::Context::RenderSceneBuildData& scene,
-        NLS::Render::Context::RenderScenePackage& package) const;
+        const NLS::Render::RenderSceneBuildData& scene,
+        NLS::Render::RenderScenePackage& package) const;
     const LightingDescriptor& GetLightingDescriptor() const;
     /**
      * Immutable view of the last collection, safe to read from another thread.
@@ -68,7 +68,7 @@ private:
     /** Resets the published set; the snapshot pool is retained for reuse. */
     void BeginCollection();
     /** Copies one light (and its world transform) into the snapshot pool. */
-    void AppendSnapshot(const NLS::Render::Entities::Light& source);
+    void AppendSnapshot(const NLS::Render::Light& source);
     /** Publishes the finished collection as an immutable snapshot. */
     void PublishLightingDescriptor();
 
@@ -81,7 +81,7 @@ private:
     // previous behaviour, and a copied provider aliases the same published lights
     // exactly as it used to alias the source lights.
     std::vector<std::shared_ptr<NLS::Maths::Transform>> m_snapshotTransforms;
-    std::vector<std::shared_ptr<NLS::Render::Entities::Light>> m_snapshotLights;
+    std::vector<std::shared_ptr<NLS::Render::Light>> m_snapshotLights;
     size_t m_snapshotCount = 0u;
     LightingDescriptor m_lightingDescriptor;
     mutable std::mutex m_publishedLightingMutex;

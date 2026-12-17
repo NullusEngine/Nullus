@@ -8,7 +8,7 @@
 #include "EditorShortcutContext.h"
 #include <Base/Guid.h>
 
-namespace NLS::Editor::Shortcuts
+namespace NLS::Editor
 {
     enum class CommandSource { Shortcut, Menu, Toolbar, Script, Automation };
     enum class CommandResult { Completed, Pending, Disabled, TargetExpired, Failed, UnknownCommand };

@@ -11,7 +11,7 @@
 #include <sstream>
 #include <utility>
 
-namespace NLS::Editor::Scripting
+namespace NLS::Editor
 {
 namespace
 {
@@ -104,7 +104,7 @@ bool ManagedScriptDebugSession::StartBuild()
         m_buildStarted();
     }
     if (m_buildFuture.valid())
-        m_buildTask = Core::TryBeginEditorTask("Compile C# scripts", "Building " + m_projectRoot.filename().string());
+        m_buildTask = TryBeginEditorTask("Compile C# scripts", "Building " + m_projectRoot.filename().string());
     m_preparation.state = ManagedDebugPreparationState::Building;
     return m_buildFuture.valid();
 }
@@ -199,7 +199,7 @@ void ManagedScriptDebugSession::Poll()
         m_lastStatus = NLS::Scripting::ScriptStatus::Error(
             NLS::Scripting::ScriptStatusCode::Exception,
             m_lastBuild.output);
-        task.Finish(Core::EditorTaskState::Failed, m_lastBuild.output);
+        task.Finish(EditorTaskState::Failed, m_lastBuild.output);
         return;
     }
     catch (...)
@@ -211,10 +211,14 @@ void ManagedScriptDebugSession::Poll()
         m_lastStatus = NLS::Scripting::ScriptStatus::Error(
             NLS::Scripting::ScriptStatusCode::Exception,
             m_lastBuild.output);
-        task.Finish(Core::EditorTaskState::Failed, m_lastBuild.output);
+        task.Finish(EditorTaskState::Failed, m_lastBuild.output);
         return;
     }
     if (m_buildCompleted) m_buildCompleted(m_lastBuild);
+    if (m_lastBuild.succeeded && m_lastBuild.skippedUpToDate)
+    {
+        NLS_LOG_INFO("Managed C# build skipped: inputs unchanged since the last successful build.");
+    }
     if (!m_lastBuild.succeeded)
     {
         NLS_LOG_ERROR("Managed C# Debug build failed: " + m_lastBuild.output);
@@ -231,12 +235,18 @@ void ManagedScriptDebugSession::Poll()
     {
         if (m_prepareRequested)
             m_preparation.state = ManagedDebugPreparationState::LoadingRuntime;
-        task.Update("Loading compiled C# scripts");
-        m_lastStatus = ApplyBuild(m_lastBuild);
-        if (m_lastStatus.Succeeded())
+        // An up-to-date skip reuses the already loaded revision. Reloading the
+        // collectible ALC for identical bytes would drop live script state and
+        // pay the load cost on every startup.
+        const bool alreadyActive = m_lastBuild.skippedUpToDate &&
+            !m_lastBuild.assembly.empty() &&
+            m_preparation.assembly == m_lastBuild.assembly &&
+            m_lastStatus.Succeeded();
+        if (alreadyActive)
         {
-            NLS_LOG_INFO("Managed C# Debug build activated: " + m_lastBuild.assembly.string());
-            m_preparation.assembly = m_lastBuild.assembly;
+            NLS_LOG_INFO("Managed C# build skipped; reusing active scripts: " +
+                m_lastBuild.assembly.string());
+            task.Update("C# scripts already current");
             m_preparation.symbols = m_lastBuild.symbols;
             m_preparation.status = m_lastStatus;
             m_preparation.state = m_prepareRequested
@@ -245,16 +255,31 @@ void ManagedScriptDebugSession::Poll()
         }
         else
         {
-            NLS_LOG_ERROR("Managed C# Debug build could not activate: " + m_lastStatus.message);
-            if (m_prepareRequested)
+            task.Update("Loading compiled C# scripts");
+            m_lastStatus = ApplyBuild(m_lastBuild);
+            if (m_lastStatus.Succeeded())
             {
-                m_preparation.state = ManagedDebugPreparationState::Failed;
+                NLS_LOG_INFO("Managed C# Debug build activated: " + m_lastBuild.assembly.string());
+                m_preparation.assembly = m_lastBuild.assembly;
+                m_preparation.symbols = m_lastBuild.symbols;
                 m_preparation.status = m_lastStatus;
+                m_preparation.state = m_prepareRequested
+                    ? ManagedDebugPreparationState::Ready
+                    : ManagedDebugPreparationState::Idle;
+            }
+            else
+            {
+                NLS_LOG_ERROR("Managed C# Debug build could not activate: " + m_lastStatus.message);
+                if (m_prepareRequested)
+                {
+                    m_preparation.state = ManagedDebugPreparationState::Failed;
+                    m_preparation.status = m_lastStatus;
+                }
             }
         }
     }
 
-    task.Finish(m_lastStatus.Succeeded() ? Core::EditorTaskState::Succeeded : Core::EditorTaskState::Failed,
+    task.Finish(m_lastStatus.Succeeded() ? EditorTaskState::Succeeded : EditorTaskState::Failed,
         m_lastStatus.Succeeded() ? "C# scripts activated" : m_lastStatus.message);
 
     // A save that arrived while dotnet was compiling must not be dropped. The
@@ -345,18 +370,18 @@ void ManagedScriptDebugSession::ReloadEditorScripts(
     // assembly, and re-register its editors. Without this step an edited,
     // added, or deleted script would keep contributing its old Inspector and
     // windows for the rest of the session.
-    const auto managedEditorAssembly = NLS::Editor::Serialization::ResolveManagedEditorAssembly(scriptingAssembly);
+    const auto managedEditorAssembly = NLS::Editor::ResolveManagedEditorAssembly(scriptingAssembly);
     if (managedEditorAssembly.empty())
         return;
 
-    const auto serialization = NLS::Editor::Serialization::InstallManagedSerializationBridge(
+    const auto serialization = NLS::Editor::InstallManagedSerializationBridge(
         backend.GetHost(), managedEditorAssembly);
     if (!serialization.installed)
         NLS_LOG_WARNING("Managed editor serialization bridge was not installed: " + serialization.message);
 
     const auto editorScriptsAssembly =
-        NLS::Editor::Scripting::ResolveEditorScriptsAssembly(managedEditorAssembly.parent_path());
-    const auto result = NLS::Editor::Scripting::InstallEditorScriptBridge(
+        NLS::Editor::ResolveEditorScriptsAssembly(managedEditorAssembly.parent_path());
+    const auto result = NLS::Editor::InstallEditorScriptBridge(
         backend.GetHost(),
         managedEditorAssembly,
         editorScriptsAssembly);

@@ -7,7 +7,7 @@
 #include <windows.h>
 #endif
 
-namespace NLS::Editor::Inputs
+namespace NLS::Editor
 {
 namespace
 {

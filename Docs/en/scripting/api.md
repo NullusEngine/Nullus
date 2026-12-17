@@ -54,6 +54,18 @@ Base class for script components.
 | `enabled` | Component's own enabled state |
 | `isActiveAndEnabled` | Enabled and the host is active in the hierarchy |
 
+## Inspector field attributes
+
+Serialized fields on C# script components can use `[Delayed]` to defer numeric or string edits. The typed text stays in the field until Enter is pressed or focus leaves; unmarked numeric and string fields commit valid values as they are typed.
+
+`[Delayed]` supports integer, floating-point, and string fields. The Inspector shows a type hint when it is used on another field type.
+
+Array fields can use `[NonReorderable]` to hide element move controls while keeping add, duplicate, and remove actions available.
+
+Enum fields can use `[EnumButtons]` to render as a toggle button group. Enums marked `[System.Flags]` support multiple selection. Members marked `[Obsolete]` are hidden by default; use `[EnumButtons(includeObsolete: true)]` to show them.
+
+Gradient fields can use `[GradientUsage(true)]` to allow HDR color-key channels above `1`. Pass `ColorSpace.Linear` as the second argument to display the gradient preview in Linear color space; the default is Gamma.
+
 ## GameObject
 
 | Member | Notes |
@@ -124,7 +136,7 @@ UI elements are addressed by name. Current script members:
 
 | Member | Notes |
 | --- | --- |
-| `LoadDocumentScript(string)` | Load a UI document |
+| `LoadDocumentScript(string)` | Load a UI document; runtime resolves its unique manifest source path and uses AssetLoadService |
 | `GetDocumentGeneration()` | Document generation |
 | `GetElementHandle(string)` | Resolve an element handle by name |
 | `GetElementText(h)` / `SetElementText(h, string)` | Read and write text |

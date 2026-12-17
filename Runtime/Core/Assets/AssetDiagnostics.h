@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 enum class AssetDiagnosticSeverity
 {
@@ -23,6 +23,7 @@ struct NLS_CORE_API AssetDiagnostic
     AssetId assetId;
     std::filesystem::path path;
     std::string message;
+    friend bool operator==(const AssetDiagnostic&, const AssetDiagnostic&) = default;
 };
 
 using AssetDiagnostics = std::vector<AssetDiagnostic>;

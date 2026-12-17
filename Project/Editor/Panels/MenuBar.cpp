@@ -1,466 +1,270 @@
-#include <Utils/SystemCalls.h>
-
-#include <UI/Widgets/Visual/Separator.h>
-
 #include "Panels/MenuBar.h"
-#include "Panels/ProjectSettings.h"
-#include "Panels/BuildProfilesPanel.h"
-#include "Core/EditorActions.h"
-#include "Debug/TracyProfilerLauncher.h"
-#include <Debug/Logger.h>
-#include <Profiling/TracyProfiler.h>
-#include "Settings/EditorSettings.h"
-#include "Utils/GameObjectCreationMenu.h"
-#include "Rendering/Context/DriverAccess.h"
-#include "Shortcuts/EditorShortcutService.h"
-#include "Shortcuts/EditorCommandInvocation.h"
-#include "Undo/EditorUndoService.h"
-#include "UI/Widgets/Texts/Text.h"
-using namespace NLS;
-using namespace NLS::UI;
-using namespace NLS::Engine::Components;
+#include "Core/EditorStyle.h"
+#include "UI/EditorWindowRoot.h"
 
-Editor::Panels::MenuBar::MenuBar()
+#include <UI/Controls/GenericMenuElement.h>
+#include <UI/Core/IdentityScope.h>
+
+#include <algorithm>
+#include <utility>
+
+namespace NLS::Editor
 {
-	CreateFileMenu();
-    CreateEditMenu();
-	CreateBuildMenu();
-	CreateWindowMenu();
-	createGameObjectsMenu();
-	CreateResourcesMenu();
-	CreateLayoutMenu();
-	CreateToolsMenu();
-	CreateDebuggingMenu();
-	CreateHelpMenu();
+namespace
+{
+constexpr float kMenuHorizontalMargin = 2.0f;
+
+void Place(UI::UIElement& element, float x, float y, float width, float height)
+{
+    UI::UILayoutParams layout;
+    layout.mode = UI::UILayoutMode::Absolute;
+    layout.offsetMin = {x, y};
+    layout.size = {width, height};
+    layout.clipChildren = true;
+    element.SetLayout(layout);
+}
 }
 
-void Editor::Panels::MenuBar::DrawMenuEntries()
+MenuBar::MenuBar(EditorWindowRoot* windowRoot)
+    : UI::Panel({.name = "Editor Menu", .identity = "editor-menu", .dock = UI::EPanelDock::Floating,
+        .opened = false, .persistLayout = false, .showTitleStrip = false}),
+      m_windowRoot(windowRoot)
 {
-	UpdateShortcutLabels();
-    DrawWidgets();
 }
 
-void Editor::Panels::MenuBar::DrawDialogs()
+void MenuBar::Show(std::vector<Entry> entries, Maths::Vector2 anchor, Maths::Vector2 surface)
 {
-    if (m_projectSettingsPanel)
-        m_projectSettingsPanel->DrawModal();
-    m_shortcutSettingsPanel.Draw();
-}
+    if (IsContextMenu())
+        SetOpened(false);
+    m_contextMenu.reset();
+    const auto& metrics = GetEditorMetrics();
+    m_menu.Clear();
+    m_menu.SetFontSize(static_cast<uint16_t>((std::max)(1.0f, metrics.popupFontSize)));
+    m_menu.SetMetrics(metrics.popupRowHeight, metrics.popupSeparatorHeight, metrics.popupPadding);
+    m_menu.SetHighlightColors(GetEditorMenuHighlightColor(), GetEditorMenuTextHoverColor());
+    m_pendingAction = {};
+    m_closeAfterInput = false;
 
-void Editor::Panels::MenuBar::CreateFileMenu()
-{
-	auto& fileMenu = CreateWidget<Widgets::MenuList>("File");
-	m_newSceneItem = &fileMenu.CreateWidget<Widgets::MenuItem>("New Scene", "CTRL + N");
-		m_newSceneItem->ClickedEvent += [] { Shortcuts::InvokeEditorCommand("file.new-scene", Shortcuts::CommandSource::Menu); };
-	m_saveSceneItem = &fileMenu.CreateWidget<Widgets::MenuItem>("Save Scene", "CTRL + S");
-		m_saveSceneItem->ClickedEvent += [] { Shortcuts::InvokeEditorCommand("file.save-scene", Shortcuts::CommandSource::Menu); };
-	m_saveSceneAsItem = &fileMenu.CreateWidget<Widgets::MenuItem>("Save Scene As...", "CTRL + SHIFT + S");
-		m_saveSceneAsItem->ClickedEvent += [] { Shortcuts::InvokeEditorCommand("file.save-scene-as", Shortcuts::CommandSource::Menu); };
-	fileMenu.CreateWidget<Widgets::MenuItem>("Exit", "ALT + F4").ClickedEvent						+= [] { EDITOR_CONTEXT(window)->SetShouldClose(true); };
-}
-
-void Editor::Panels::MenuBar::CreateEditMenu()
-{
-    m_editMenu = &CreateWidget<Widgets::MenuList>("Edit");
-	m_undoItem = &m_editMenu->CreateWidget<Widgets::MenuItem>("Undo", "");
-	m_undoItem->ClickedEvent += []
-	{
-			Shortcuts::InvokeEditorCommand("edit.undo", Shortcuts::CommandSource::Menu);
-	};
-	m_redoItem = &m_editMenu->CreateWidget<Widgets::MenuItem>("Redo", "");
-	m_redoItem->ClickedEvent += []
-	{
-			Shortcuts::InvokeEditorCommand("edit.redo", Shortcuts::CommandSource::Menu);
-	};
-	m_editMenu->CreateWidget<Widgets::Separator>();
-    m_editMenu->CreateWidget<Widgets::MenuItem>("Settings...").ClickedEvent += [this]
+    for (auto& entry : entries)
     {
-        OpenProjectSettings();
-    };
-    m_editMenu->CreateWidget<Widgets::MenuItem>("Shortcuts...").ClickedEvent += [this]
-    {
-        m_shortcutSettingsPanel.Open();
-    };
-}
-
-void Editor::Panels::MenuBar::CreateBuildMenu()
-{
-	auto& buildMenu = CreateWidget<Widgets::MenuList>("Build");
-	buildMenu.CreateWidget<Widgets::MenuItem>("Build game").ClickedEvent += [this]
-	{
-		EDITOR_EXEC(Build(false, false));
-	};
-	buildMenu.CreateWidget<Widgets::MenuItem>("Build game and run").ClickedEvent += [this]
-	{
-		EDITOR_EXEC(Build(true, false));
-	};
-	buildMenu.CreateWidget<Widgets::Separator>();
-	buildMenu.CreateWidget<Widgets::MenuItem>("Temporary build").ClickedEvent += [this]
-	{
-		EDITOR_EXEC(Build(true, true));
-	};
-	buildMenu.CreateWidget<Widgets::Separator>();
-	buildMenu.CreateWidget<Widgets::MenuItem>("Build Profiles...").ClickedEvent += [this]
-	{
-		auto& panel = EDITOR_PANEL(Panels::BuildProfilesPanel, "Build Profiles");
-		panel.Open();
-	};
-}
-
-void Editor::Panels::MenuBar::CreateWindowMenu()
-{
-	m_windowMenu = &CreateWidget<Widgets::MenuList>("Window");
-
-	/* When the menu is opened, we update which window is marked as "Opened" or "Closed" */
-	m_windowMenu->ClickedEvent += std::bind(&MenuBar::UpdateToggleableItems, this);
-}
-
-void Editor::Panels::MenuBar::createGameObjectsMenu()
-{
-	auto& gameObjectsMenu = CreateWidget<Widgets::MenuList>("GameObjects");
-    Utils::GameObjectCreationMenu::GenerateGameObjectCreationMenu(gameObjectsMenu);
-}
-
-void Editor::Panels::MenuBar::CreateResourcesMenu()
-{
-	auto& resourcesMenu = CreateWidget<Widgets::MenuList>("Resources");
-	resourcesMenu.CreateWidget<Widgets::MenuItem>("Compile shaders").ClickedEvent += EDITOR_BIND(CompileShaders);
-	resourcesMenu.CreateWidget<Widgets::MenuItem>("Save materials").ClickedEvent += EDITOR_BIND(SaveMaterials);
-}
-
-void Editor::Panels::MenuBar::CreateLayoutMenu() 
-{
-	auto& layoutMenu = CreateWidget<Widgets::MenuList>("Layout");
-	layoutMenu.CreateWidget<Widgets::MenuItem>("Default").ClickedEvent += EDITOR_BIND(ResetLayout);
-	layoutMenu.CreateWidget<Widgets::Separator>();
-	layoutMenu.CreateWidget<Widgets::MenuItem>("Tall").ClickedEvent += EDITOR_BIND(ApplyLayoutPreset, "tall");
-	layoutMenu.CreateWidget<Widgets::MenuItem>("Wide").ClickedEvent += EDITOR_BIND(ApplyLayoutPreset, "wide");
-	layoutMenu.CreateWidget<Widgets::MenuItem>("2 by 3").ClickedEvent += EDITOR_BIND(ApplyLayoutPreset, "2_by_3");
-	layoutMenu.CreateWidget<Widgets::MenuItem>("4 Split").ClickedEvent += EDITOR_BIND(ApplyLayoutPreset, "4_split");
-}
-
-void Editor::Panels::MenuBar::CreateToolsMenu()
-{
-	m_toolsMenu = &CreateWidget<Widgets::MenuList>("Tools");
-	// Scripted editors add entries through RegisterCommand("Tools/..."); seeding
-	// the lookup keeps those commands inside this built-in menu.
-	m_commandMenus.emplace("Tools", m_toolsMenu);
-	m_toolsMenu->ClickedEvent += std::bind(&MenuBar::RefreshTracyProfilerStatus, this);
-
-	auto& tracyMenu = m_toolsMenu->CreateWidget<Widgets::MenuList>("Tracy Profiler");
-	m_tracyClientStatusText = &tracyMenu.CreateWidget<Widgets::Text>("Client: Unknown");
-	m_tracyToolStatusText = &tracyMenu.CreateWidget<Widgets::Text>("Tool: Unknown");
-	tracyMenu.CreateWidget<Widgets::Separator>();
-	m_tracyOpenProfilerItem = &tracyMenu.CreateWidget<Widgets::MenuItem>("Open Tracy Profiler");
-	m_tracyOpenProfilerItem->ClickedEvent += [this] { OpenTracyProfiler(); };
-	m_tracyOpenCaptureFolderItem = &tracyMenu.CreateWidget<Widgets::MenuItem>("Open Capture Folder");
-	m_tracyOpenCaptureFolderItem->ClickedEvent += [this] { OpenTracyCaptureFolder(); };
-
-	RefreshTracyProfilerStatus();
-}
-
-void Editor::Panels::MenuBar::RefreshTracyProfilerStatus()
-{
-	const auto resolution = Debug::ResolveTracyProfilerFromEditorProcess();
-
-	if (m_tracyToolStatusText)
-	{
-		m_tracyToolStatusText->content = resolution.IsValid()
-			? "Tool: " + resolution.executablePath.string()
-			: std::string("Tool: not found - set NLS_TRACY_PROFILER or run ")
-				+ ".agents/skills/nullus-tracy-performance/scripts/Prepare-NullusTracy.ps1";
-	}
-
-	if (m_tracyOpenProfilerItem)
-	{
-		m_tracyOpenProfilerItem->enabled = resolution.IsValid();
-		m_tracyOpenProfilerItem->tooltip = resolution.IsValid()
-			? resolution.executablePath.string()
-			: "Tracy tools were not found. Run Prepare-NullusTracy.ps1 or set NLS_TRACY_PROFILER.";
-	}
-
-	if (m_tracyOpenCaptureFolderItem)
-	{
-		const auto captureDirectory = Debug::ResolveTracyCaptureDirectory(resolution);
-		m_tracyOpenCaptureFolderItem->enabled = !captureDirectory.empty();
-		m_tracyOpenCaptureFolderItem->tooltip = captureDirectory.empty()
-			? "Run the editor from a repository checkout to locate Build/Tracy."
-			: captureDirectory.string();
-	}
-
-	if (m_tracyClientStatusText)
-	{
-#if NLS_ENABLE_TRACY
-		m_tracyClientStatusText->content = NLS::Base::Profiling::TracyProfiler::IsConnected()
-			? "Client: connected"
-			: "Client: ready (waiting for a profiler connection)";
-#else
-		m_tracyClientStatusText->content = "Client: not built (rebuild with NLS_ENABLE_TRACY=ON)";
-#endif
-	}
-}
-
-void Editor::Panels::MenuBar::OpenTracyProfiler()
-{
-	const auto resolution = Debug::ResolveTracyProfilerFromEditorProcess();
-	std::string error;
-	if (!Debug::LaunchTracyProfiler(resolution.executablePath, error))
-	{
-		NLS_LOG_WARNING("Tracy profiler could not be opened: " + error);
-		RefreshTracyProfilerStatus();
-		return;
-	}
-
-	NLS_LOG_INFO("Tracy profiler launched: " + resolution.executablePath.string());
-}
-
-void Editor::Panels::MenuBar::OpenTracyCaptureFolder()
-{
-	const auto resolution = Debug::ResolveTracyProfilerFromEditorProcess();
-	const auto captureDirectory = Debug::ResolveTracyCaptureDirectory(resolution);
-	if (captureDirectory.empty())
-	{
-		NLS_LOG_WARNING("Tracy capture directory is unavailable outside a repository checkout.");
-		return;
-	}
-
-	std::error_code error;
-	std::filesystem::create_directories(captureDirectory, error);
-	Platform::SystemCalls::ShowInExplorer(captureDirectory.string());
-}
-
-void Editor::Panels::MenuBar::CreateDebuggingMenu()
-{
-	m_debuggingMenu = &CreateWidget<Widgets::MenuList>("Debugging");
-	// RenderDoc availability and the toggles can change while the editor runs,
-	// so the presentation is refreshed every time the menu is opened.
-	m_debuggingMenu->ClickedEvent += std::bind(&MenuBar::RefreshDebuggingMenuStatus, this);
-
-	auto& renderDocMenu = m_debuggingMenu->CreateWidget<Widgets::MenuList>("RenderDoc");
-	m_renderDocStatusText = &renderDocMenu.CreateWidget<Widgets::Text>("Status: Unknown");
-	m_renderDocEnabledItem = &renderDocMenu.CreateWidget<Widgets::MenuItem>("Enabled", "", true, false);
-	m_renderDocEnabledItem->ValueChangedEvent += [this](bool p_enabled)
-	{
-		if (auto* driver = EDITOR_CONTEXT(driver).get())
-			Render::Context::DriverUIAccess::SetRenderDocEnabled(*driver, p_enabled);
-		RefreshDebuggingMenuStatus();
-	};
-	m_renderDocCaptureItem = &renderDocMenu.CreateWidget<Widgets::MenuItem>("Capture Next Frame", "F11");
-	m_renderDocCaptureItem->ClickedEvent += []
-	{
-			Shortcuts::InvokeEditorCommand("debug.renderdoc.capture-next-frame", Shortcuts::CommandSource::Menu);
-	};
-	m_renderDocOpenLatestItem = &renderDocMenu.CreateWidget<Widgets::MenuItem>("Open Latest Capture", "CTRL + F11");
-	m_renderDocOpenLatestItem->ClickedEvent += []
-	{
-			Shortcuts::InvokeEditorCommand("debug.renderdoc.open-latest-capture", Shortcuts::CommandSource::Menu);
-	};
-	renderDocMenu.CreateWidget<Widgets::MenuItem>("Open Capture Folder").ClickedEvent += []
-	{
-		if (auto* driver = EDITOR_CONTEXT(driver).get())
-		{
-			const auto captureDirectory = Render::Context::DriverUIAccess::GetRenderDocCaptureDirectory(*driver);
-			if (!captureDirectory.empty())
-				Platform::SystemCalls::ShowInExplorer(captureDirectory);
-		}
-	};
-	m_renderDocAutoOpenItem = &renderDocMenu.CreateWidget<Widgets::MenuItem>("Auto Open Replay UI", "", true, false);
-	m_renderDocAutoOpenItem->ValueChangedEvent += [this](bool p_enabled)
-	{
-		if (auto* driver = EDITOR_CONTEXT(driver).get())
-			Render::Context::DriverUIAccess::SetRenderDocAutoOpenEnabled(*driver, p_enabled);
-	};
-
-	RefreshDebuggingMenuStatus();
-}
-
-void Editor::Panels::MenuBar::RefreshDebuggingMenuStatus()
-{
-	auto* driver = EDITOR_CONTEXT(driver).get();
-	if (driver == nullptr)
-		return;
-
-	const bool renderDocAvailable = Render::Context::DriverUIAccess::IsRenderDocAvailable(*driver);
-	const bool renderDocEnabled = renderDocAvailable && Render::Context::DriverUIAccess::IsRenderDocEnabled(*driver);
-
-	if (m_renderDocStatusText)
-	{
-		m_renderDocStatusText->content = renderDocAvailable
-			? (renderDocEnabled ? "Status: Enabled" : "Status: Available (disabled)")
-			: "Status: Not installed or not loaded";
-	}
-
-	if (m_renderDocEnabledItem)
-	{
-		m_renderDocEnabledItem->checked = renderDocEnabled;
-		m_renderDocEnabledItem->enabled = renderDocAvailable;
-		m_renderDocEnabledItem->tooltip = renderDocAvailable
-			? std::string {}
-			: "RenderDoc was not detected. Install it or set RENDERDOC_PATH, then restart the editor.";
-	}
-
-	if (m_renderDocAutoOpenItem)
-		m_renderDocAutoOpenItem->checked = Render::Context::DriverUIAccess::GetRenderDocAutoOpenEnabled(*driver);
-
-	if (m_renderDocCaptureItem)
-		m_renderDocCaptureItem->enabled = renderDocAvailable;
-
-	if (m_renderDocOpenLatestItem)
-		m_renderDocOpenLatestItem->enabled = renderDocAvailable;
-}
-
-void Editor::Panels::MenuBar::CreateHelpMenu()
-{
-    auto& helpMenu = CreateWidget<Widgets::MenuList>("Help");
-    helpMenu.CreateWidget<Widgets::MenuItem>("GitHub").ClickedEvent += [] {Platform::SystemCalls::OpenURL("https://github.com/NullusEngine/Nullus"); };
-    helpMenu.CreateWidget<Widgets::Separator>();
-    helpMenu.CreateWidget<Widgets::MenuItem>("Bug Report").ClickedEvent += [] {Platform::SystemCalls::OpenURL("https://github.com/NullusEngine/Nullus/issues/new?assignees=&labels=Bug&template=bug_report.md&title="); };
-    helpMenu.CreateWidget<Widgets::MenuItem>("Feature Request").ClickedEvent += [] {Platform::SystemCalls::OpenURL("https://github.com/NullusEngine/Nullus/issues/new?assignees=&labels=Feature&template=feature_request.md&title="); };
-    helpMenu.CreateWidget<Widgets::Separator>();
-    helpMenu.CreateWidget<Widgets::Text>("Version: 1.0.0");
-}
-
-void Editor::Panels::MenuBar::RegisterPanel(const std::string& p_name, UI::PanelWindow& p_panel)
-{
-	auto& menuItem = m_windowMenu->CreateWidget<Widgets::MenuItem>(p_name, "", true, true);
-	menuItem.ValueChangedEvent += [&p_panel](const bool opened)
-	{
-		p_panel.SetOpened(opened);
-		if (opened)
-			p_panel.Focus();
-	};
-
-	m_panels.emplace(p_name, std::make_pair(std::ref(p_panel), std::ref(menuItem)));
-}
-
-void Editor::Panels::MenuBar::RegisterProjectSettingsPanel(ProjectSettings& p_panel)
-{
-    m_projectSettingsPanel = &p_panel;
-}
-
-bool Editor::Panels::MenuBar::RegisterCommand(const std::string& p_menuPath, std::function<void()> p_execute)
-{
-    if (p_menuPath.empty() || !p_execute)
-        return false;
-    if (m_scriptCommandItems.contains(p_menuPath)) return false;
-
-    // Only the last separator is structural, so a leaf label may itself contain
-    // a slash without silently creating another menu level.
-    const auto separator = p_menuPath.find_last_of('/');
-    const auto topLevel = separator == std::string::npos ? p_menuPath : p_menuPath.substr(0u, separator);
-    const auto leaf = separator == std::string::npos ? p_menuPath : p_menuPath.substr(separator + 1u);
-    if (topLevel.empty() || leaf.empty())
-        return false;
-
-    UI::Widgets::MenuList* menu = nullptr;
-    if (topLevel == "Window")
-    {
-        menu = m_windowMenu;
-    }
-    else
-    {
-        // Scripted editors may only extend the Window menu with their command
-        // entries or use the Tools menu; anything else would let a script
-        // shadow built-in menus such as File or Build.
-        if (topLevel != "Tools")
-            return false;
-
-        const auto existing = m_commandMenus.find(topLevel);
-        if (existing != m_commandMenus.end())
+        if (entry.separator)
         {
-            menu = existing->second;
+            m_menu.AddSeparator();
+            continue;
         }
-        else
+        if (!entry.submenu.empty())
         {
-            menu = &CreateWidget<UI::Widgets::MenuList>(topLevel);
-            m_commandMenus.emplace(topLevel, menu);
+            std::function<bool(const std::vector<Entry>&)> hasAction =
+                [&hasAction](const std::vector<Entry>& source) -> bool
+            {
+                for (const auto& child : source)
+                {
+                    if (child.separator)
+                        continue;
+                    if (!child.submenu.empty())
+                    {
+                        if (hasAction(child.submenu))
+                            return true;
+                        continue;
+                    }
+                    if (child.enabled && child.execute)
+                        return true;
+                }
+                return false;
+            };
+            std::function<UI::GenericMenuItem(const Entry&)> convert =
+                [this, &convert](const Entry& source) -> UI::GenericMenuItem
+            {
+                UI::GenericMenuItem item;
+                item.label = source.label;
+                item.shortcut = source.shortcut;
+                item.separator = source.separator;
+                item.enabled = source.enabled;
+                item.checked = source.selected;
+                if (source.separator)
+                {
+                    item.enabled = false;
+                    return item;
+                }
+                if (!source.submenu.empty())
+                {
+                    for (const auto& child : source.submenu)
+                        item.submenu.push_back(convert(child));
+                    item.enabled = source.enabled && !item.submenu.empty();
+                    return item;
+                }
+                if (source.enabled && source.execute)
+                {
+                    auto execute = source.execute;
+                    item.action = [this, execute = std::move(execute)]
+                    {
+                        m_pendingAction = execute;
+                        m_closeAfterInput = true;
+                    };
+                }
+                else
+                {
+                    item.enabled = false;
+                }
+                return item;
+            };
+
+            std::vector<UI::GenericMenuItem> children;
+            children.reserve(entry.submenu.size());
+            for (const auto& child : entry.submenu)
+                children.push_back(convert(child));
+            m_menu.AddSubmenu(entry.label, std::move(children),
+                entry.enabled && hasAction(entry.submenu));
+            continue;
         }
+
+        auto execute = entry.execute;
+        const bool selectable = entry.enabled && static_cast<bool>(execute);
+        std::function<void()> action;
+        if (execute)
+        {
+            action = [this, execute = std::move(execute)]
+            {
+                m_pendingAction = execute;
+                m_closeAfterInput = true;
+            };
+        }
+        m_menu.AddItem(entry.label, std::move(action), entry.selected, selectable, entry.shortcut);
     }
 
-    if (menu == nullptr)
-        return false;
+    if (entries.empty())
+    {
+        SetOpened(false);
+        return;
+    }
 
-    auto& item = menu->CreateWidget<UI::Widgets::MenuItem>(leaf);
-    item.ClickedEvent += std::move(p_execute);
-    m_scriptCommandItems.emplace(p_menuPath, &item);
-    return true;
+    const float top = (std::clamp)(anchor.y, 0.0f, (std::max)(0.0f, surface.y - 1.0f));
+    const float width = (std::max)(1.0f, surface.x - kMenuHorizontalMargin * 2.0f);
+    const float height = (std::max)(1.0f, surface.y - top);
+    m_menu.ShowAt(anchor, {kMenuHorizontalMargin, top, width, height});
+    OpenMenu();
 }
 
-void Editor::Panels::MenuBar::UnregisterCommand(const std::string& path)
+void MenuBar::ShowContextMenu(std::shared_ptr<UI::GenericMenu> menu)
 {
-    const auto it = m_scriptCommandItems.find(path);
-    if (it == m_scriptCommandItems.end()) return;
-    it->second->Destroy();
-    m_scriptCommandItems.erase(it);
+    if (!menu || !menu->IsOpen() || (IsContextMenu() && m_contextMenu == menu))
+        return;
+    if (IsOpened())
+        SetOpened(false);
+    m_pendingAction = {};
+    m_closeAfterInput = false;
+    m_contextMenu = std::move(menu);
+    // The row metrics stay with the owning panel; the hover fill is the menu's own state, so the
+    // shared editor tokens apply here too.
+    m_contextMenu->SetHighlightColors(GetEditorMenuHighlightColor(), GetEditorMenuTextHoverColor());
+    OpenMenu();
 }
 
-void Editor::Panels::MenuBar::UpdateToggleableItems()
+void MenuBar::OpenMenu()
 {
-	for (auto&[name, panel] : m_panels)
-		panel.second.get().checked = panel.first.get().IsOpened();
+    MarkContentDirty();
+    UpdatePopupBounds(true);
+    Open();
+    Focus();
+    // Keyboard navigation needs a content target, not only the panel. The menu element takes it so
+    // the arrow keys reach the shared GenericMenu.
+    {
+        UI::IdentityScopeGuard identity(GetContentIdentity());
+        RequestContentFocus(UI::IdentityScope::CombineName("menu-list"));
+    }
+    if (m_popupPresenter)
+    {
+        m_popupPresenter(*this, GetRect(), [this]
+        {
+            SetOpened(false);
+            if (m_windowRoot != nullptr)
+                m_windowRoot->DismissPopup("editor-menu");
+        });
+    }
 }
 
-void Editor::Panels::MenuBar::UpdateShortcutLabels()
+void MenuBar::UpdatePopupBounds(const bool opening)
 {
-	if (!NLS::Core::ServiceLocator::Contains<Shortcuts::EditorShortcutService>())
-		return;
-
-	auto& shortcuts = NLS::Core::ServiceLocator::Get<Shortcuts::EditorShortcutService>();
-	if (m_newSceneItem)
-		m_newSceneItem->shortcut = shortcuts.GetBindingDisplayText("file.new-scene");
-	if (m_saveSceneItem)
-		m_saveSceneItem->shortcut = shortcuts.GetBindingDisplayText("file.save-scene");
-	if (m_saveSceneAsItem)
-		m_saveSceneAsItem->shortcut = shortcuts.GetBindingDisplayText("file.save-scene-as");
-	if (m_undoItem)
-		m_undoItem->shortcut = shortcuts.GetBindingDisplayText("edit.undo");
-	if (m_redoItem)
-		m_redoItem->shortcut = shortcuts.GetBindingDisplayText("edit.redo");
-	if (m_renderDocCaptureItem)
-		m_renderDocCaptureItem->shortcut = shortcuts.GetBindingDisplayText("debug.renderdoc.capture-next-frame");
-	if (m_renderDocOpenLatestItem)
-		m_renderDocOpenLatestItem->shortcut = shortcuts.GetBindingDisplayText("debug.renderdoc.open-latest-capture");
-
-	if (!NLS::Core::ServiceLocator::Contains<Undo::EditorUndoService>())
-	{
-		if (m_undoItem)
-		{
-			m_undoItem->enabled = false;
-			m_undoItem->tooltip = "The global Undo service is unavailable.";
-		}
-		if (m_redoItem)
-		{
-			m_redoItem->enabled = false;
-			m_redoItem->tooltip = "The global Undo service is unavailable.";
-		}
-		return;
-	}
-
-	const auto history = NLS::Core::ServiceLocator::Get<Undo::EditorUndoService>().GetHistoryState();
-	if (m_undoItem)
-	{
-		m_undoItem->name = history.undoLabel.empty() ? "Undo" : "Undo " + history.undoLabel;
-		m_undoItem->enabled = history.canUndo;
-		m_undoItem->tooltip = history.canUndo ? std::string {} :
-			NLS::Core::ServiceLocator::Get<Undo::EditorUndoService>().GetUndoUnavailableReason();
-	}
-	if (m_redoItem)
-	{
-		m_redoItem->name = history.redoLabel.empty() ? "Redo" : "Redo " + history.redoLabel;
-		m_redoItem->enabled = history.canRedo;
-		m_redoItem->tooltip = history.canRedo ? std::string {} :
-			NLS::Core::ServiceLocator::Get<Undo::EditorUndoService>().GetRedoUnavailableReason();
-	}
+    m_popupRects = ActiveMenu().GetLevelRects();
+    // The native popup clips the surface to the open levels. Resizing its HWND during
+    // navigation would stretch the last presented image until the next GPU present.
+    auto bounds = m_popupRects.front();
+    if (m_popupPresenter)
+        bounds = opening ? ActiveMenu().MeasurePopupBounds() : GetRect();
+    for (const auto& rect : m_popupRects)
+    {
+        const float right = (std::max)(bounds.x + bounds.width, rect.x + rect.width);
+        const float bottom = (std::max)(bounds.y + bounds.height, rect.y + rect.height);
+        bounds.x = (std::min)(bounds.x, rect.x);
+        bounds.y = (std::min)(bounds.y, rect.y);
+        bounds.width = right - bounds.x;
+        bounds.height = bottom - bounds.y;
+    }
+    const auto& current = GetRect();
+    if (!opening && current.x == bounds.x && current.y == bounds.y
+        && current.width == bounds.width && current.height == bounds.height)
+        return;
+    SetRect(bounds);
+    if (m_windowRoot != nullptr)
+        m_windowRoot->OpenPopup("editor-menu", bounds, true, [this]
+                                { SetOpened(false); });
 }
 
-void Editor::Panels::MenuBar::OpenEveryWindows(bool p_state)
+void MenuBar::DrainActions()
 {
-	for (auto&[name, panel] : m_panels)
-		panel.first.get().SetOpened(p_state);
+    if (IsContextMenu() && !ActiveMenu().IsOpen())
+        m_closeAfterInput = true;
+    if (!std::exchange(m_closeAfterInput, false))
+    {
+        if (IsOpened() && ActiveMenu().IsOpen())
+        {
+            // Resolve hover before the native popup synchronizes and paints this frame.
+            auto& menu = ActiveMenu();
+            const auto depth = menu.GetOpenSubmenuCount();
+            menu.Tick();
+            UpdatePopupBounds(false);
+            if (auto* surface = GetVisualPanel())
+            {
+                if (auto* element = dynamic_cast<UI::GenericMenuElement*>(surface->GetRoot()))
+                {
+                    element->SetSurfaceOrigin({GetRect().x, GetRect().y});
+                    if (menu.GetOpenSubmenuCount() != depth)
+                        element->MarkPaintDirty();
+                }
+            }
+        }
+        return;
+    }
+    auto execute = std::exchange(m_pendingAction, {});
+    SetOpened(false);
+    if (m_windowRoot != nullptr)
+        m_windowRoot->DismissPopup("editor-menu");
+    if (execute) execute();
 }
 
-void Editor::Panels::MenuBar::OpenProjectSettings()
+void MenuBar::OnOpenChanged(const bool opened)
 {
-    if (m_projectSettingsPanel)
-        m_projectSettingsPanel->Open();
+    if (!opened && m_contextMenu)
+        m_contextMenu->Close();
 }
+
+void MenuBar::OnFocusChanged(bool focused)
+{
+    if (!focused)
+    {
+        SetOpened(false);
+        if (m_windowRoot != nullptr)
+            m_windowRoot->DismissPopup("editor-menu");
+    }
+}
+
+std::unique_ptr<UI::UIElement> MenuBar::BuildContent(float width, float height)
+{
+    UI::IdentityScopeGuard identity(GetContentIdentity());
+    auto element = std::make_unique<UI::GenericMenuElement>(ActiveMenu(), "menu-list");
+    Place(*element, 0.0f, 0.0f, width, height);
+    element->SetClosedHandler([this] { m_closeAfterInput = true; });
+    element->SetSurfaceOrigin({GetRect().x, GetRect().y});
+    return element;
+}
+} // namespace NLS::Editor

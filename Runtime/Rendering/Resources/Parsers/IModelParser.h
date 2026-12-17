@@ -9,11 +9,11 @@
 #include "Rendering/Resources/Mesh.h"
 #include "Rendering/Resources/Parsers/EModelParserFlags.h"
 
-namespace NLS::Render::Resources::Parsers
+namespace NLS::Render
 {
 	struct ParsedMeshData
 	{
-		std::vector<Geometry::Vertex> vertices;
+		std::vector<Vertex> vertices;
 		std::vector<uint32_t> indices;
 		uint32_t materialIndex = 0u;
 		uint32_t sourceMeshIndex = std::numeric_limits<uint32_t>::max();

@@ -7,25 +7,38 @@ if(NOT NLS_ROOT_DIR)
     set(NLS_ROOT_DIR "${CMAKE_SOURCE_DIR}")
 endif()
 
-function(_nls_dotnet_check_candidate CANDIDATE OUT_EXECUTABLE OUT_VERSION)
+function(_nls_dotnet_check_candidate CANDIDATE OUT_EXECUTABLE OUT_VERSION OUT_LAUNCH_ERROR)
     set(${OUT_EXECUTABLE} "" PARENT_SCOPE)
     set(${OUT_VERSION} "" PARENT_SCOPE)
+    set(${OUT_LAUNCH_ERROR} "" PARENT_SCOPE)
     if(NOT CANDIDATE OR NOT EXISTS "${CANDIDATE}")
         return()
     endif()
 
+    if(WIN32)
+        set(_nls_dotnet_runner "${NLS_ROOT_DIR}/Tools/RunRepositoryDotnet.cmd")
+    else()
+        set(_nls_dotnet_runner "${NLS_ROOT_DIR}/Tools/RunRepositoryDotnet.sh")
+    endif()
     execute_process(
-        COMMAND "${CANDIDATE}" --version
+        COMMAND "${_nls_dotnet_runner}" "${CANDIDATE}" --version
         RESULT_VARIABLE _nls_dotnet_result
         OUTPUT_VARIABLE _nls_dotnet_version
         ERROR_VARIABLE _nls_dotnet_error
         OUTPUT_STRIP_TRAILING_WHITESPACE
         ERROR_STRIP_TRAILING_WHITESPACE
-        TIMEOUT 30)
+        # The shared Windows runner starts PowerShell before the SDK. On
+        # restricted hosts that cold start can be unusually slow.
+        TIMEOUT 180)
     string(REGEX REPLACE "\\." "\\\\." _nls_expected_version_regex "${NLS_DOTNET_VERSION}")
-    if(_nls_dotnet_result EQUAL 0 AND _nls_dotnet_version MATCHES "^${_nls_expected_version_regex}$")
+    if(_nls_dotnet_result STREQUAL "0" AND _nls_dotnet_version MATCHES "^${_nls_expected_version_regex}$")
         set(${OUT_EXECUTABLE} "${CANDIDATE}" PARENT_SCOPE)
         set(${OUT_VERSION} "${_nls_dotnet_version}" PARENT_SCOPE)
+    elseif(NOT _nls_dotnet_result STREQUAL "0")
+        string(STRIP "${_nls_dotnet_error}" _nls_dotnet_error)
+        set(${OUT_LAUNCH_ERROR}
+            "The SDK process exited with '${_nls_dotnet_result}'. ${_nls_dotnet_error}"
+            PARENT_SCOPE)
     endif()
 endfunction()
 
@@ -46,6 +59,31 @@ function(nls_resolve_dotnet)
         set(_nls_dotnet_platform "linux")
         set(_nls_dotnet_name "dotnet")
     endif()
+    set(_nls_local_dotnet
+        "${NLS_ROOT_DIR}/Tools/Dotnet/${_nls_dotnet_platform}/${_nls_dotnet_arch}/${_nls_dotnet_name}")
+    get_filename_component(_nls_local_dotnet_root "${_nls_local_dotnet}" DIRECTORY)
+
+    # CMake reconfigures often during normal builds. Once the pinned local SDK
+    # was validated, trust that cache while the executable and pinned version
+    # remain unchanged instead of launching the slow PowerShell runner again.
+    if(NLS_DOTNET_EXECUTABLE STREQUAL _nls_local_dotnet AND
+        EXISTS "${_nls_local_dotnet}" AND
+        NLS_DOTNET_VERSION_RESOLVED STREQUAL NLS_DOTNET_VERSION AND
+        (NOT NLS_DOTNET_ROOT OR NLS_DOTNET_ROOT STREQUAL _nls_local_dotnet_root) AND
+        "$ENV{NLS_DOTNET_EXECUTABLE}" STREQUAL "" AND
+        "$ENV{NLS_DOTNET_ROOT}" STREQUAL "")
+        # The cached-SDK fast path still has to publish the runner, or a caller that
+        # configured before this variable existed keeps expanding it to nothing.
+        if(WIN32)
+            set(NLS_DOTNET_RUNNER "${NLS_ROOT_DIR}/Tools/RunRepositoryDotnet.cmd"
+                CACHE FILEPATH "Repository .NET launcher" FORCE)
+        else()
+            set(NLS_DOTNET_RUNNER "${NLS_ROOT_DIR}/Tools/RunRepositoryDotnet.sh"
+                CACHE FILEPATH "Repository .NET launcher" FORCE)
+        endif()
+        message(STATUS "Nullus .NET SDK: cached ${NLS_DOTNET_VERSION_RESOLVED} (${NLS_DOTNET_EXECUTABLE})")
+        return()
+    endif()
 
     set(_nls_candidates)
     if(NLS_DOTNET_EXECUTABLE)
@@ -60,8 +98,7 @@ function(nls_resolve_dotnet)
     if(DEFINED ENV{NLS_DOTNET_ROOT} AND NOT "$ENV{NLS_DOTNET_ROOT}" STREQUAL "")
         list(APPEND _nls_candidates "$ENV{NLS_DOTNET_ROOT}/${_nls_dotnet_name}")
     endif()
-    list(APPEND _nls_candidates
-        "${NLS_ROOT_DIR}/Tools/Dotnet/${_nls_dotnet_platform}/${_nls_dotnet_arch}/${_nls_dotnet_name}")
+    list(APPEND _nls_candidates "${_nls_local_dotnet}")
 
     find_program(_nls_system_dotnet dotnet)
     if(_nls_system_dotnet)
@@ -71,15 +108,29 @@ function(nls_resolve_dotnet)
 
     set(_nls_dotnet_resolved "")
     set(_nls_dotnet_resolved_version "")
+    set(_nls_local_dotnet_launch_error "")
     foreach(_nls_candidate IN LISTS _nls_candidates)
         _nls_dotnet_check_candidate(
-            "${_nls_candidate}" _nls_candidate_executable _nls_candidate_version)
+            "${_nls_candidate}" _nls_candidate_executable _nls_candidate_version _nls_candidate_launch_error)
+        if(_nls_candidate_launch_error AND _nls_candidate STREQUAL _nls_local_dotnet)
+            set(_nls_local_dotnet_launch_error "${_nls_candidate_launch_error}")
+        endif()
         if(_nls_candidate_executable)
             set(_nls_dotnet_resolved "${_nls_candidate_executable}")
             set(_nls_dotnet_resolved_version "${_nls_candidate_version}")
             break()
         endif()
     endforeach()
+
+    if(NOT _nls_dotnet_resolved AND _nls_local_dotnet_launch_error)
+        message(FATAL_ERROR
+            "The repository .NET SDK exists but could not be launched:\n"
+            "  ${_nls_local_dotnet}\n"
+            "  ${_nls_local_dotnet_launch_error}\n"
+            "CMake skipped automatic SDK installation because the SDK is present. "
+            "Run configuration in an environment that permits launching this executable, "
+            "or set NLS_DOTNET_EXECUTABLE to a working .NET 8 SDK.")
+    endif()
 
     if(NOT _nls_dotnet_resolved AND NLS_AUTO_INSTALL_DOTNET)
         find_package(Python3 COMPONENTS Interpreter QUIET)
@@ -106,10 +157,8 @@ function(nls_resolve_dotnet)
             message(WARNING "NLS_AUTO_INSTALL_DOTNET is ON but Python 3.8+ was not found.")
         endif()
 
-        set(_nls_local_dotnet
-            "${NLS_ROOT_DIR}/Tools/Dotnet/${_nls_dotnet_platform}/${_nls_dotnet_arch}/${_nls_dotnet_name}")
         _nls_dotnet_check_candidate(
-            "${_nls_local_dotnet}" _nls_dotnet_resolved _nls_dotnet_resolved_version)
+            "${_nls_local_dotnet}" _nls_dotnet_resolved _nls_dotnet_resolved_version _nls_local_dotnet_launch_error)
     endif()
 
     if(NOT _nls_dotnet_resolved)
@@ -125,5 +174,16 @@ function(nls_resolve_dotnet)
     get_filename_component(_nls_dotnet_root "${_nls_dotnet_resolved}" DIRECTORY)
     set(NLS_DOTNET_ROOT "${_nls_dotnet_root}" CACHE PATH "Resolved .NET 8 SDK root" FORCE)
     set(NLS_DOTNET_VERSION_RESOLVED "${_nls_dotnet_resolved_version}" CACHE INTERNAL "Resolved .NET SDK version" FORCE)
+    # Every target that launches the SDK must go through the repository runner so the
+    # CLI state and temp directories stay inside the repository. Publish it once here
+    # rather than letting each subdirectory re-derive its own relative path: a target
+    # that never set it expanded to an empty command line and silently built nothing.
+    if(WIN32)
+        set(NLS_DOTNET_RUNNER "${NLS_ROOT_DIR}/Tools/RunRepositoryDotnet.cmd"
+            CACHE FILEPATH "Repository .NET launcher" FORCE)
+    else()
+        set(NLS_DOTNET_RUNNER "${NLS_ROOT_DIR}/Tools/RunRepositoryDotnet.sh"
+            CACHE FILEPATH "Repository .NET launcher" FORCE)
+    endif()
     message(STATUS "Nullus .NET SDK: ${NLS_DOTNET_VERSION_RESOLVED} (${NLS_DOTNET_EXECUTABLE})")
 endfunction()

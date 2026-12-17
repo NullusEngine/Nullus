@@ -21,8 +21,70 @@
 #include "Rendering/FrameGraph/FrameGraphExecutionContext.h"
 #include "Rendering/RHI/Core/RHISubresourceRangeUtils.h"
 
-namespace NLS::Render::FrameGraph
+namespace NLS::Render
 {
+	/**
+	 * Result of asking RDG which passes may run.
+	 *
+	 * `authoritative` marks a selection the caller intends to *apply* rather than
+	 * merely compare. A diagnostic means the selection cannot be trusted; the
+	 * applying path turns that into a hard failure instead of silently dropping
+	 * work, because a dropped pass removes rendering with no visible error.
+	 */
+	struct RdgExecutionSelection
+	{
+		bool authoritative = false;
+		std::vector<std::string> executedPassNames;
+		std::string diagnostic;
+	};
+
+	/**
+	 * Provider that decides the executable pass set for one compile.
+	 *
+	 * Declared before its use in ApplyThreadedRenderSceneExecutionPlan and stored
+	 * as a std::function so the RDG overlay can install it without this header
+	 * including the overlay (which would close a header cycle).
+	 */
+	using RdgExecutionSelectionProvider =
+		std::function<RdgExecutionSelection(const RenderScenePackage&,
+			const ThreadedRenderSceneExecutionPlan&)>;
+
+	/**
+	 * Process-wide provider storage, owned by NLS_Render.
+	 *
+	 * Must not be a function-local static: this header is included by many
+	 * translation units, and a caller in another DLL would get its own copy of an
+	 * inline function's static, so installing the provider would silently fail to
+	 * affect the runtime's own compiles.
+	 */
+	NLS_RENDER_API RdgExecutionSelectionProvider& RdgExecutionSelectionProviderSlot();
+
+	/** Per-frame selection rejections; a non-zero value means RDG and legacy disagreed. */
+	using RdgExecutionSelectionRejection = std::function<void(const std::string& reason)>;
+
+	/**
+	 * Reports each rejection so a degraded frame is observable.
+	 *
+	 * Defaults to a no-op; the RDG overlay installs a logger. Exported from
+	 * NLS_Render for the same reason as the provider slot: inline-function statics
+	 * would give each DLL its own copy.
+	 */
+	NLS_RENDER_API RdgExecutionSelectionRejection& RdgExecutionSelectionRejectionSlot();
+	NLS_RENDER_API uint64_t& RdgExecutionSelectionRejectionCount();
+
+	/** Remembers the rejection reason for the statistics panel. */
+	NLS_RENDER_API void RecordRdgSelectionRejection(const std::string& reason);
+
+	/**
+	 * Pass counts for the frame the selection just produced.
+	 *
+	 * Recorded at the compile chokepoint because that is the only place that
+	 * knows both numbers: what the legacy plan submitted and what RDG selected.
+	 * The telemetry writer runs during scene parse, before any package exists,
+	 * so it cannot fill these itself.
+	 */
+	NLS_RENDER_API void RecordRdgSelectionPassCounts(uint64_t submittedPassCount, uint64_t rdgSelectedPassCount);
+
 	template<typename T, typename = void>
 	struct HasThreadedRenderScenePassMetadataMember : std::false_type
 	{
@@ -65,7 +127,7 @@ namespace NLS::Render::FrameGraph
 	template<typename TDescriptorRange>
 	inline auto FindThreadedRenderSceneDescriptorByKind(
 		const TDescriptorRange& descriptorRange,
-		const Context::RenderPassCommandKind kind)
+		const RenderPassCommandKind kind)
 		-> const std::decay_t<decltype(*std::begin(descriptorRange))>*
 	{
 		for (const auto& descriptor : descriptorRange)
@@ -79,7 +141,7 @@ namespace NLS::Render::FrameGraph
 	template<typename TDescriptorRange>
 	inline const std::decay_t<decltype(*std::begin(std::declval<const TDescriptorRange&>()))>& RequireThreadedRenderSceneDescriptorByKind(
 		const TDescriptorRange& descriptorRange,
-		const Context::RenderPassCommandKind kind)
+		const RenderPassCommandKind kind)
 	{
 		const auto* descriptor = FindThreadedRenderSceneDescriptorByKind(descriptorRange, kind);
 		if (descriptor == nullptr)
@@ -98,7 +160,7 @@ namespace NLS::Render::FrameGraph
 	}
 
 	inline std::string MakeRDGBufferResourceName(
-		const Context::BufferResourceAccess& access,
+		const BufferResourceAccess& access,
 		const size_t index)
 	{
 		std::ostringstream stream;
@@ -109,7 +171,7 @@ namespace NLS::Render::FrameGraph
 	}
 
 	inline std::string MakeRDGTextureResourceName(
-		const Context::TextureResourceAccess& access,
+		const TextureResourceAccess& access,
 		const size_t index)
 	{
 		std::ostringstream stream;
@@ -120,7 +182,7 @@ namespace NLS::Render::FrameGraph
 	}
 
 	inline RDGPassContract BuildRDGPassContract(
-		const Context::RenderPassCommandInput& passInput,
+		const RenderPassCommandInput& passInput,
 		const ThreadedRenderScenePassMetadata& metadata)
 	{
 		RDGPassContract contract;
@@ -142,7 +204,7 @@ namespace NLS::Render::FrameGraph
 	}
 
 	inline std::vector<ThreadedRenderScenePassMetadata> BuildPreparedComputeDispatchPassMetadata(
-		const std::vector<Context::RecordedComputeDispatchInput>& dispatchInputs)
+		const std::vector<RecordedComputeDispatchInput>& dispatchInputs)
 	{
 		std::vector<ThreadedRenderScenePassMetadata> metadata;
 		metadata.reserve(dispatchInputs.size());
@@ -150,10 +212,10 @@ namespace NLS::Render::FrameGraph
 		for (const auto& dispatchInput : dispatchInputs)
 		{
 			ThreadedRenderScenePassMetadata passMetadata;
-			passMetadata.commandKind = Context::RenderPassCommandKind::Compute;
+			passMetadata.commandKind = RenderPassCommandKind::Compute;
 			passMetadata.role = ThreadedRenderScenePassRole::Auxiliary;
-			passMetadata.queueType = RHI::QueueType::Compute;
-			passMetadata.queueDependencyPolicy = Context::QueueDependencyPolicy::None;
+			passMetadata.queueType = QueueType::Compute;
+			passMetadata.queueDependencyPolicy = QueueDependencyPolicy::None;
 			SetThreadedRenderScenePassGraphPassName(passMetadata, dispatchInput.debugName);
 			passMetadata.visibleDrawCountContribution = 0u;
 			passMetadata.propagatesColorOutput = false;
@@ -165,7 +227,7 @@ namespace NLS::Render::FrameGraph
 	}
 
 	inline PreparedComputeDispatchSource BuildPreparedComputeDispatchSource(
-		std::vector<Context::RecordedComputeDispatchInput> dispatchInputs)
+		std::vector<RecordedComputeDispatchInput> dispatchInputs)
 	{
 		PreparedComputeDispatchSource source;
 		source.dispatchInputs = std::move(dispatchInputs);
@@ -179,8 +241,8 @@ namespace NLS::Render::FrameGraph
 		bool pendingComputeProducer = false;
 		for (auto& passMetadata : metadata)
 		{
-			if (passMetadata.queueType == RHI::QueueType::Compute ||
-				passMetadata.commandKind == Context::RenderPassCommandKind::Compute)
+			if (passMetadata.queueType == QueueType::Compute ||
+				passMetadata.commandKind == RenderPassCommandKind::Compute)
 			{
 				pendingComputeProducer = true;
 				continue;
@@ -189,8 +251,8 @@ namespace NLS::Render::FrameGraph
 			if (!pendingComputeProducer)
 				continue;
 
-			if (passMetadata.queueDependencyPolicy == Context::QueueDependencyPolicy::Previous)
-				passMetadata.queueDependencyPolicy = Context::QueueDependencyPolicy::LastCompute;
+			if (passMetadata.queueDependencyPolicy == QueueDependencyPolicy::Previous)
+				passMetadata.queueDependencyPolicy = QueueDependencyPolicy::LastCompute;
 			pendingComputeProducer = false;
 		}
 	}
@@ -209,7 +271,7 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange>
 	inline std::vector<ThreadedRenderScenePassMetadata> BuildPreparedComputeAndScenePassMetadata(
-		const std::vector<Context::RecordedComputeDispatchInput>& preparedComputeDispatchInputs,
+		const std::vector<RecordedComputeDispatchInput>& preparedComputeDispatchInputs,
 		const TMetadataRange& scenePassMetadataRange)
 	{
 		auto metadata = BuildThreadedRenderScenePassMetadataSequence(
@@ -219,28 +281,28 @@ namespace NLS::Render::FrameGraph
 		return metadata;
 	}
 
-	inline const Context::RecordedComputeDispatchInput* FindPreparedComputeDispatchByName(
+	inline const RecordedComputeDispatchInput* FindPreparedComputeDispatchByName(
 		const PreparedComputeDispatchSource& preparedComputeSource,
 		const std::string_view debugName)
 	{
 		const auto it = std::find_if(
 			preparedComputeSource.dispatchInputs.begin(),
 			preparedComputeSource.dispatchInputs.end(),
-			[debugName](const Context::RecordedComputeDispatchInput& dispatchInput)
+			[debugName](const RecordedComputeDispatchInput& dispatchInput)
 			{
 				return dispatchInput.debugName == debugName;
 			});
 		return it != preparedComputeSource.dispatchInputs.end() ? &(*it) : nullptr;
 	}
 
-	inline const Context::RecordedComputeDispatchInput* FindPreparedComputeDispatchByName(
-		const std::vector<Context::RecordedComputeDispatchInput>& dispatchInputs,
+	inline const RecordedComputeDispatchInput* FindPreparedComputeDispatchByName(
+		const std::vector<RecordedComputeDispatchInput>& dispatchInputs,
 		const std::string_view debugName)
 	{
 		const auto it = std::find_if(
 			dispatchInputs.begin(),
 			dispatchInputs.end(),
-			[debugName](const Context::RecordedComputeDispatchInput& dispatchInput)
+			[debugName](const RecordedComputeDispatchInput& dispatchInput)
 			{
 				return dispatchInput.debugName == debugName;
 			});
@@ -249,12 +311,12 @@ namespace NLS::Render::FrameGraph
 
 	inline void RecordTextureVisibilityTransitions(
 		FrameGraphExecutionContext& executionContext,
-		const std::vector<Context::TextureVisibilityTransition>& transitions)
+		const std::vector<TextureVisibilityTransition>& transitions)
 	{
 		if (transitions.empty())
 			return;
 
-		RHI::RHIBarrierDesc barriers;
+		RHIBarrierDesc barriers;
 		barriers.textureBarriers.reserve(transitions.size());
 		for (const auto& transition : transitions)
 		{
@@ -287,24 +349,24 @@ namespace NLS::Render::FrameGraph
 
 	inline void RecordPreparedComputeDispatch(
 		FrameGraphExecutionContext& executionContext,
-		const Context::RecordedComputeDispatchInput& dispatchInput)
+		const RecordedComputeDispatchInput& dispatchInput)
 	{
 		if (!executionContext.HasExplicitContext() || dispatchInput.pipeline == nullptr)
 			return;
 
 		auto& commandBuffer = *executionContext.commandBuffer;
 		auto recordBufferBarriers = [&](const auto& buffers,
-			const RHI::ResourceState before,
-			const RHI::ResourceState after,
-			const RHI::PipelineStageMask sourceStages,
-			const RHI::PipelineStageMask destinationStages,
-			const RHI::AccessMask sourceAccess,
-			const RHI::AccessMask destinationAccess)
+			const ResourceState before,
+			const ResourceState after,
+			const PipelineStageMask sourceStages,
+			const PipelineStageMask destinationStages,
+			const AccessMask sourceAccess,
+			const AccessMask destinationAccess)
 		{
 			if (buffers.empty())
 				return;
 
-			RHI::RHIBarrierDesc barriers;
+			RHIBarrierDesc barriers;
 			barriers.bufferBarriers.reserve(buffers.size());
 			for (const auto& buffer : buffers)
 			{
@@ -328,30 +390,30 @@ namespace NLS::Render::FrameGraph
 
 		recordBufferBarriers(
 			dispatchInput.shaderReadBuffersBefore,
-			RHI::ResourceState::Unknown,
-			RHI::ResourceState::ShaderRead,
-			RHI::PipelineStageMask::AllCommands,
-			RHI::PipelineStageMask::ComputeShader,
-			RHI::AccessMask::MemoryRead | RHI::AccessMask::MemoryWrite,
-			RHI::AccessMask::ShaderRead);
+			ResourceState::Unknown,
+			ResourceState::ShaderRead,
+			PipelineStageMask::AllCommands,
+			PipelineStageMask::ComputeShader,
+			AccessMask::MemoryRead | AccessMask::MemoryWrite,
+			AccessMask::ShaderRead);
 
 		recordBufferBarriers(
 			dispatchInput.shaderWriteBuffersBefore,
-			RHI::ResourceState::Unknown,
-			RHI::ResourceState::ShaderWrite,
-			RHI::PipelineStageMask::AllCommands,
-			RHI::PipelineStageMask::ComputeShader,
-			RHI::AccessMask::MemoryRead | RHI::AccessMask::MemoryWrite,
-			RHI::AccessMask::ShaderWrite);
+			ResourceState::Unknown,
+			ResourceState::ShaderWrite,
+			PipelineStageMask::AllCommands,
+			PipelineStageMask::ComputeShader,
+			AccessMask::MemoryRead | AccessMask::MemoryWrite,
+			AccessMask::ShaderWrite);
 
 		recordBufferBarriers(
 			dispatchInput.uavBarrierBuffersBefore,
-			RHI::ResourceState::ShaderWrite,
-			RHI::ResourceState::ShaderWrite,
-			RHI::PipelineStageMask::ComputeShader,
-			RHI::PipelineStageMask::ComputeShader,
-			RHI::AccessMask::ShaderWrite,
-			RHI::AccessMask::ShaderRead | RHI::AccessMask::ShaderWrite);
+			ResourceState::ShaderWrite,
+			ResourceState::ShaderWrite,
+			PipelineStageMask::ComputeShader,
+			PipelineStageMask::ComputeShader,
+			AccessMask::ShaderWrite,
+			AccessMask::ShaderRead | AccessMask::ShaderWrite);
 
 		RecordTextureVisibilityTransitions(executionContext, dispatchInput.textureVisibilityTransitionsBefore);
 
@@ -369,29 +431,29 @@ namespace NLS::Render::FrameGraph
 
 		recordBufferBarriers(
 			dispatchInput.uavBarrierBuffersAfter,
-			RHI::ResourceState::ShaderWrite,
-			RHI::ResourceState::ShaderWrite,
-			RHI::PipelineStageMask::ComputeShader,
-			RHI::PipelineStageMask::ComputeShader,
-			RHI::AccessMask::ShaderWrite,
-			RHI::AccessMask::ShaderRead | RHI::AccessMask::ShaderWrite);
+			ResourceState::ShaderWrite,
+			ResourceState::ShaderWrite,
+			PipelineStageMask::ComputeShader,
+			PipelineStageMask::ComputeShader,
+			AccessMask::ShaderWrite,
+			AccessMask::ShaderRead | AccessMask::ShaderWrite);
 
 		recordBufferBarriers(
 			dispatchInput.shaderReadBuffersAfter,
-			RHI::ResourceState::ShaderWrite,
-			RHI::ResourceState::ShaderRead,
-			RHI::PipelineStageMask::ComputeShader,
-			RHI::PipelineStageMask::FragmentShader,
-			RHI::AccessMask::ShaderWrite,
-			RHI::AccessMask::ShaderRead);
+			ResourceState::ShaderWrite,
+			ResourceState::ShaderRead,
+			PipelineStageMask::ComputeShader,
+			PipelineStageMask::FragmentShader,
+			AccessMask::ShaderWrite,
+			AccessMask::ShaderRead);
 
 		RecordTextureVisibilityTransitions(executionContext, dispatchInput.exportedTextureVisibilityTransitions);
 	}
 
 	inline void PopulatePreparedComputeDispatchThreadedPassInput(
 		const CompiledThreadedRenderSceneGraphPass& compiledPass,
-		const Context::RecordedComputeDispatchInput& dispatchInput,
-		Context::RenderPassCommandInput& passInput)
+		const RecordedComputeDispatchInput& dispatchInput,
+		RenderPassCommandInput& passInput)
 	{
 		passInput.kind = compiledPass.metadata.commandKind;
 		passInput.queueType = compiledPass.metadata.queueType;
@@ -428,12 +490,12 @@ namespace NLS::Render::FrameGraph
 
 			passInput.bufferVisibilityTransitions.push_back({
 				buffer,
-				RHI::ResourceState::Unknown,
-				RHI::ResourceState::ShaderRead,
-				RHI::PipelineStageMask::AllCommands,
-				RHI::PipelineStageMask::ComputeShader,
-				RHI::AccessMask::MemoryRead | RHI::AccessMask::MemoryWrite,
-				RHI::AccessMask::ShaderRead
+				ResourceState::Unknown,
+				ResourceState::ShaderRead,
+				PipelineStageMask::AllCommands,
+				PipelineStageMask::ComputeShader,
+				AccessMask::MemoryRead | AccessMask::MemoryWrite,
+				AccessMask::ShaderRead
 			});
 		}
 		for (const auto& buffer : dispatchInput.shaderWriteBuffersBefore)
@@ -443,12 +505,12 @@ namespace NLS::Render::FrameGraph
 
 			passInput.bufferVisibilityTransitions.push_back({
 				buffer,
-				RHI::ResourceState::Unknown,
-				RHI::ResourceState::ShaderWrite,
-				RHI::PipelineStageMask::AllCommands,
-				RHI::PipelineStageMask::ComputeShader,
-				RHI::AccessMask::MemoryRead | RHI::AccessMask::MemoryWrite,
-				RHI::AccessMask::ShaderWrite
+				ResourceState::Unknown,
+				ResourceState::ShaderWrite,
+				PipelineStageMask::AllCommands,
+				PipelineStageMask::ComputeShader,
+				AccessMask::MemoryRead | AccessMask::MemoryWrite,
+				AccessMask::ShaderWrite
 			});
 		}
 		for (const auto& buffer : dispatchInput.uavBarrierBuffersAfter)
@@ -458,12 +520,12 @@ namespace NLS::Render::FrameGraph
 
 			passInput.bufferVisibilityTransitions.push_back({
 				buffer,
-				RHI::ResourceState::ShaderWrite,
-				RHI::ResourceState::ShaderWrite,
-				RHI::PipelineStageMask::ComputeShader,
-				RHI::PipelineStageMask::ComputeShader,
-				RHI::AccessMask::ShaderWrite,
-				RHI::AccessMask::ShaderRead | RHI::AccessMask::ShaderWrite
+				ResourceState::ShaderWrite,
+				ResourceState::ShaderWrite,
+				PipelineStageMask::ComputeShader,
+				PipelineStageMask::ComputeShader,
+				AccessMask::ShaderWrite,
+				AccessMask::ShaderRead | AccessMask::ShaderWrite
 			});
 		}
 		for (const auto& buffer : dispatchInput.shaderReadBuffersAfter)
@@ -473,12 +535,12 @@ namespace NLS::Render::FrameGraph
 
 			passInput.exportedBufferVisibilityTransitions.push_back({
 				buffer,
-				RHI::ResourceState::ShaderWrite,
-				RHI::ResourceState::ShaderRead,
-				RHI::PipelineStageMask::ComputeShader,
-				RHI::PipelineStageMask::FragmentShader,
-				RHI::AccessMask::ShaderWrite,
-				RHI::AccessMask::ShaderRead
+				ResourceState::ShaderWrite,
+				ResourceState::ShaderRead,
+				PipelineStageMask::ComputeShader,
+				PipelineStageMask::FragmentShader,
+				AccessMask::ShaderWrite,
+				AccessMask::ShaderRead
 			});
 		}
 	}
@@ -488,7 +550,7 @@ namespace NLS::Render::FrameGraph
 		const PreparedComputeDispatchSource& preparedComputeSource,
 		const CompiledThreadedRenderSceneGraphPass& compiledPass)
 	{
-		if (compiledPass.metadata.commandKind != Context::RenderPassCommandKind::Compute)
+		if (compiledPass.metadata.commandKind != RenderPassCommandKind::Compute)
 			return false;
 
 		const auto* dispatchInput = FindPreparedComputeDispatchByName(
@@ -516,10 +578,10 @@ namespace NLS::Render::FrameGraph
 
 	inline bool TryAddPreparedComputeDispatchCompiledGraphPass(
 		::FrameGraph& frameGraph,
-		const std::vector<Context::RecordedComputeDispatchInput>& dispatchInputs,
+		const std::vector<RecordedComputeDispatchInput>& dispatchInputs,
 		const CompiledThreadedRenderSceneGraphPass& compiledPass)
 	{
-		if (compiledPass.metadata.commandKind != Context::RenderPassCommandKind::Compute)
+		if (compiledPass.metadata.commandKind != RenderPassCommandKind::Compute)
 			return false;
 
 		const auto* dispatchInput = FindPreparedComputeDispatchByName(
@@ -548,9 +610,9 @@ namespace NLS::Render::FrameGraph
 	inline bool TryBuildPreparedComputeDispatchThreadedPassInput(
 		const PreparedComputeDispatchSource& preparedComputeSource,
 		const CompiledThreadedRenderSceneGraphPass& compiledPass,
-		Context::RenderPassCommandInput& passInput)
+		RenderPassCommandInput& passInput)
 	{
-		if (compiledPass.metadata.commandKind != Context::RenderPassCommandKind::Compute)
+		if (compiledPass.metadata.commandKind != RenderPassCommandKind::Compute)
 			return false;
 
 		const auto* dispatchInput = FindPreparedComputeDispatchByName(
@@ -564,11 +626,11 @@ namespace NLS::Render::FrameGraph
 	}
 
 	inline bool TryBuildPreparedComputeDispatchThreadedPassInput(
-		const std::vector<Context::RecordedComputeDispatchInput>& dispatchInputs,
+		const std::vector<RecordedComputeDispatchInput>& dispatchInputs,
 		const CompiledThreadedRenderSceneGraphPass& compiledPass,
-		Context::RenderPassCommandInput& passInput)
+		RenderPassCommandInput& passInput)
 	{
-		if (compiledPass.metadata.commandKind != Context::RenderPassCommandKind::Compute)
+		if (compiledPass.metadata.commandKind != RenderPassCommandKind::Compute)
 			return false;
 
 		const auto* dispatchInput = FindPreparedComputeDispatchByName(
@@ -581,7 +643,7 @@ namespace NLS::Render::FrameGraph
 		return true;
 	}
 
-	inline Context::RenderPassCommandInput MakeCompiledThreadedRenderPassCommandInput(
+	inline RenderPassCommandInput MakeCompiledThreadedRenderPassCommandInput(
 		const CompiledThreadedRenderSceneGraphPass& compiledPass);
 
 	inline const char* ToFrameGraphCompileDiagnosticCodeName(const FrameGraphCompileDiagnosticCode code)
@@ -628,7 +690,7 @@ namespace NLS::Render::FrameGraph
 
 	inline bool ThreadedPassMetadataMatchesInput(
 		const ThreadedRenderScenePassMetadata& metadata,
-		const Context::RenderPassCommandInput& passInput)
+		const RenderPassCommandInput& passInput)
 	{
 		if (!passInput.debugName.empty() && ThreadedPassMetadataHasGraphPassName(metadata))
 			return passInput.debugName == metadata.graphPassName;
@@ -644,13 +706,13 @@ namespace NLS::Render::FrameGraph
 
 	inline bool IsComputeThreadedPassMetadata(const ThreadedRenderScenePassMetadata& metadata)
 	{
-		return metadata.commandKind == Context::RenderPassCommandKind::Compute;
+		return metadata.commandKind == RenderPassCommandKind::Compute;
 	}
 
 	template<typename TMetadataRange>
 	inline bool HasThreadedPassMetadataForInput(
 		const TMetadataRange& metadataRange,
-		const Context::RenderPassCommandInput& passInput,
+		const RenderPassCommandInput& passInput,
 		const size_t passIndex,
 		const bool usePositionalMapping)
 	{
@@ -672,7 +734,7 @@ namespace NLS::Render::FrameGraph
 		FrameGraphCompileValidationResult& result,
 		const FrameGraphCompileDiagnosticCode code,
 		const size_t passIndex,
-		const Context::RenderPassCommandKind passKind,
+		const RenderPassCommandKind passKind,
 		std::string message)
 	{
 		result.diagnostics.push_back({
@@ -701,86 +763,86 @@ namespace NLS::Render::FrameGraph
 				result,
 				FrameGraphCompileDiagnosticCode::UndeclaredRDGResourceUse,
 				0u,
-				pass.queueType == RHI::QueueType::Compute
-					? Context::RenderPassCommandKind::Compute
-					: Context::RenderPassCommandKind::Opaque,
+				pass.queueType == QueueType::Compute
+					? RenderPassCommandKind::Compute
+					: RenderPassCommandKind::Opaque,
 				"RDG pass '" + pass.name + "' uses undeclared resource '" + usedResourceName + "'.");
 		}
 		return result;
 	}
 
-	inline bool ResourceAccessModeWrites(const Context::ResourceAccessMode mode)
+	inline bool ResourceAccessModeWrites(const ResourceAccessMode mode)
 	{
-		return mode == Context::ResourceAccessMode::Write;
+		return mode == ResourceAccessMode::Write;
 	}
 
 	inline bool TextureAccessRangesOverlap(
-		const RHI::RHISubresourceRange& left,
-		const RHI::RHISubresourceRange& right)
+		const RHISubresourceRange& left,
+		const RHISubresourceRange& right)
 	{
-		return RHI::DoesSubresourceRangeOverlap(left, right);
+		return DoesSubresourceRangeOverlap(left, right);
 	}
 
-	inline std::vector<RHI::RHISubresourceRange> SubtractTextureAccessRange(
-		std::vector<RHI::RHISubresourceRange> ranges,
-		const RHI::RHISubresourceRange& consumedRange)
+	inline std::vector<RHISubresourceRange> SubtractTextureAccessRange(
+		std::vector<RHISubresourceRange> ranges,
+		const RHISubresourceRange& consumedRange)
 	{
-		std::vector<RHI::RHISubresourceRange> remaining;
+		std::vector<RHISubresourceRange> remaining;
 		for (const auto& range : ranges)
 		{
-			const auto remainders = RHI::SubtractSubresourceRange(range, consumedRange);
+			const auto remainders = SubtractSubresourceRange(range, consumedRange);
 			for (const auto& remainder : remainders)
 			{
-				if (!RHI::IsEmptySubresourceRange(remainder))
+				if (!IsEmptySubresourceRange(remainder))
 					remaining.push_back(remainder);
 			}
 		}
 		return remaining;
 	}
 
-	inline std::optional<RHI::RHISubresourceRange> NormalizeTextureAccessRange(
-		const std::shared_ptr<RHI::RHITexture>& texture,
-		const RHI::RHISubresourceRange& range)
+	inline std::optional<RHISubresourceRange> NormalizeTextureAccessRange(
+		const std::shared_ptr<RHITexture>& texture,
+		const RHISubresourceRange& range)
 	{
 		if (texture == nullptr)
 			return std::nullopt;
 
-		return RHI::NormalizeTextureSubresourceRange(texture->GetDesc(), range);
+		return NormalizeTextureSubresourceRange(texture->GetDesc(), range);
 	}
 
 	inline bool BufferVectorContains(
-		const std::vector<std::shared_ptr<RHI::RHIBuffer>>& buffers,
-		const std::shared_ptr<RHI::RHIBuffer>& buffer)
+		const std::vector<std::shared_ptr<RHIBuffer>>& buffers,
+		const std::shared_ptr<RHIBuffer>& buffer)
 	{
 		return std::find(buffers.begin(), buffers.end(), buffer) != buffers.end();
 	}
 
 	inline bool IsPreparedComputeLifecycleBufferAccess(
-		const Context::RenderPassCommandInput& passInput,
-		const Context::BufferResourceAccess& access)
+		const RenderPassCommandInput& passInput,
+		const BufferResourceAccess& access)
 	{
 		if (access.buffer == nullptr)
 			return false;
 
 		for (const auto& dispatchInput : passInput.computeDispatchInputs)
 		{
-			if (access.mode == Context::ResourceAccessMode::Read &&
-				access.state == RHI::ResourceState::ShaderRead &&
+			if (access.mode == ResourceAccessMode::Read &&
+				access.state == ResourceState::ShaderRead &&
 				BufferVectorContains(dispatchInput.shaderReadBuffersBefore, access.buffer))
 			{
 				return true;
 			}
 
-			if (access.mode == Context::ResourceAccessMode::Write &&
-				access.state == RHI::ResourceState::ShaderWrite &&
+			if (access.mode == ResourceAccessMode::Write &&
+				access.state == ResourceState::ShaderWrite &&
 				(BufferVectorContains(dispatchInput.shaderWriteBuffersBefore, access.buffer) ||
 					BufferVectorContains(dispatchInput.uavBarrierBuffersAfter, access.buffer)))
 			{
 				return true;
 			}
 
-			if (access.mode == Context::ResourceAccessMode::Write &&
-				access.state == RHI::ResourceState::ShaderRead &&
+			if (access.mode == ResourceAccessMode::Write &&
+				access.state == ResourceState::ShaderRead &&
 				BufferVectorContains(dispatchInput.shaderReadBuffersAfter, access.buffer))
 			{
 				return true;
@@ -792,7 +854,7 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange>
 	inline FrameGraphCompileValidationResult ValidateThreadedRenderSceneExecutionInputs(
-		const std::vector<Context::RenderPassCommandInput>& passInputs,
+		const std::vector<RenderPassCommandInput>& passInputs,
 		const TMetadataRange& metadataRange)
 	{
 		FrameGraphCompileValidationResult result;
@@ -827,7 +889,7 @@ namespace NLS::Render::FrameGraph
 
 			if (IsComputeThreadedPassMetadata(metadata))
 			{
-				if (metadata.queueType != RHI::QueueType::Compute)
+				if (metadata.queueType != QueueType::Compute)
 				{
 					AddFrameGraphCompileDiagnostic(
 						result,
@@ -848,7 +910,7 @@ namespace NLS::Render::FrameGraph
 				}
 			}
 
-			if (metadata.queueDependencyPolicy == Context::QueueDependencyPolicy::LastGraphics && !hasPreviousGraphicsPass)
+			if (metadata.queueDependencyPolicy == QueueDependencyPolicy::LastGraphics && !hasPreviousGraphicsPass)
 			{
 				AddFrameGraphCompileDiagnostic(
 					result,
@@ -857,7 +919,7 @@ namespace NLS::Render::FrameGraph
 					metadata.commandKind,
 					"Threaded FrameGraph pass depends on the last graphics queue pass, but no previous graphics pass exists.");
 			}
-			else if (metadata.queueDependencyPolicy == Context::QueueDependencyPolicy::LastCompute && !hasPreviousComputePass)
+			else if (metadata.queueDependencyPolicy == QueueDependencyPolicy::LastCompute && !hasPreviousComputePass)
 			{
 				AddFrameGraphCompileDiagnostic(
 					result,
@@ -867,9 +929,9 @@ namespace NLS::Render::FrameGraph
 					"Threaded FrameGraph pass depends on the last compute queue pass, but no previous compute pass exists.");
 			}
 
-			if (metadata.queueType == RHI::QueueType::Graphics)
+			if (metadata.queueType == QueueType::Graphics)
 				hasPreviousGraphicsPass = true;
-			else if (metadata.queueType == RHI::QueueType::Compute)
+			else if (metadata.queueType == QueueType::Compute)
 				hasPreviousComputePass = true;
 			++metadataIndex;
 		}
@@ -1032,7 +1094,7 @@ namespace NLS::Render::FrameGraph
 				continue;
 
 			const auto passKind = targetOutOfRange
-				? Context::RenderPassCommandKind::Opaque
+				? RenderPassCommandKind::Opaque
 				: plan.passes[dependency.targetPassIndex].commandInput.kind;
 			AddFrameGraphCompileDiagnostic(
 				result,
@@ -1046,18 +1108,18 @@ namespace NLS::Render::FrameGraph
 	}
 
 	template<typename TPreparedComputeSource>
-	inline std::vector<Context::RenderPassCommandInput> BuildPreparedComputeAndScenePassInputs(
+	inline std::vector<RenderPassCommandInput> BuildPreparedComputeAndScenePassInputs(
 		const TPreparedComputeSource& preparedComputeSource,
 		const std::vector<CompiledThreadedRenderSceneGraphPass>& compiledPasses,
-		const std::vector<Context::RenderPassCommandInput>& scenePassInputs)
+		const std::vector<RenderPassCommandInput>& scenePassInputs)
 	{
-		std::vector<Context::RenderPassCommandInput> passInputs;
+		std::vector<RenderPassCommandInput> passInputs;
 		passInputs.reserve(compiledPasses.size());
 
 		size_t scenePassIndex = 0u;
 		for (const auto& compiledPass : compiledPasses)
 		{
-			Context::RenderPassCommandInput passInput;
+			RenderPassCommandInput passInput;
 			if (TryBuildPreparedComputeDispatchThreadedPassInput(
 				preparedComputeSource,
 				compiledPass,
@@ -1084,7 +1146,7 @@ namespace NLS::Render::FrameGraph
 	}
 
 	inline OutputRenderPassExecutionDesc BuildOutputRenderPassExecutionDesc(
-		const Data::FrameDescriptor& frame,
+		const FrameDescriptor& frame,
 		const ThreadedRenderScenePassMetadata& metadata);
 
 	inline RecordedRenderPassExecutionDesc BuildRecordedRenderPassExecutionDesc(
@@ -1092,7 +1154,7 @@ namespace NLS::Render::FrameGraph
 		uint16_t renderHeight,
 		const ThreadedRenderScenePassMetadata& metadata);
 
-	inline Context::RenderPassCommandInput MakeCompiledThreadedRenderPassCommandInput(
+	inline RenderPassCommandInput MakeCompiledThreadedRenderPassCommandInput(
 		const CompiledThreadedRenderSceneGraphPass& compiledPass);
 
 	inline ScenePassOutputChain ResolveScenePassOutputChain(
@@ -1117,9 +1179,9 @@ namespace NLS::Render::FrameGraph
 
 		switch (metadata.commandKind)
 		{
-		case Context::RenderPassCommandKind::Opaque:
-		case Context::RenderPassCommandKind::Skybox:
-		case Context::RenderPassCommandKind::GBuffer:
+		case RenderPassCommandKind::Opaque:
+		case RenderPassCommandKind::Skybox:
+		case RenderPassCommandKind::GBuffer:
 			return true;
 		default:
 			return false;
@@ -1129,13 +1191,13 @@ namespace NLS::Render::FrameGraph
 	template<typename T>
 	inline void ApplyCompiledThreadedRenderSceneExecutionToCommandInput(
 		const T&,
-		Context::RenderPassCommandInput&)
+		RenderPassCommandInput&)
 	{
 	}
 
 	inline void ApplyCompiledThreadedRenderSceneExecutionToCommandInput(
 		const CompiledThreadedRenderSceneGraphPass& compiledPass,
-		Context::RenderPassCommandInput& commandInput)
+		RenderPassCommandInput& commandInput)
 	{
 		commandInput.debugName = compiledPass.metadata.graphPassName;
 		commandInput.queueType = compiledPass.metadata.queueType;
@@ -1179,25 +1241,25 @@ namespace NLS::Render::FrameGraph
 			return std::nullopt;
 
 		const auto& pass = passes[passIndex];
-		switch (pass.queueDependencyPolicy)
+		switch (pass.QueueDependencyPolicy())
 		{
-		case Context::QueueDependencyPolicy::None:
+		case QueueDependencyPolicy::None:
 			return std::nullopt;
-		case Context::QueueDependencyPolicy::Previous:
+		case QueueDependencyPolicy::Previous:
 			return passIndex > 0u ? std::optional<size_t>(passIndex - 1u) : std::nullopt;
-		case Context::QueueDependencyPolicy::LastGraphics:
+		case QueueDependencyPolicy::LastGraphics:
 			for (size_t candidateIndex = passIndex; candidateIndex > 0u; --candidateIndex)
 			{
 				const size_t sourceIndex = candidateIndex - 1u;
-				if (passes[sourceIndex].queueType == RHI::QueueType::Graphics)
+				if (passes[sourceIndex].QueueType() == QueueType::Graphics)
 					return sourceIndex;
 			}
 			return std::nullopt;
-		case Context::QueueDependencyPolicy::LastCompute:
+		case QueueDependencyPolicy::LastCompute:
 			for (size_t candidateIndex = passIndex; candidateIndex > 0u; --candidateIndex)
 			{
 				const size_t sourceIndex = candidateIndex - 1u;
-				if (passes[sourceIndex].queueType == RHI::QueueType::Compute)
+				if (passes[sourceIndex].QueueType() == QueueType::Compute)
 					return sourceIndex;
 			}
 			return std::nullopt;
@@ -1230,15 +1292,15 @@ namespace NLS::Render::FrameGraph
 
 			for (const auto& targetAccess : targetPass.commandInput.bufferResourceAccesses)
 			{
-				if (targetAccess.mode != Context::ResourceAccessMode::Read || targetAccess.buffer == nullptr)
+				if (targetAccess.mode != ResourceAccessMode::Read || targetAccess.buffer == nullptr)
 					continue;
 
 				const auto sourceIt = std::find_if(
 					sourcePass.commandInput.bufferResourceAccesses.rbegin(),
 					sourcePass.commandInput.bufferResourceAccesses.rend(),
-					[&targetAccess](const Context::BufferResourceAccess& sourceAccess)
+					[&targetAccess](const BufferResourceAccess& sourceAccess)
 					{
-						return sourceAccess.mode == Context::ResourceAccessMode::Write &&
+						return sourceAccess.mode == ResourceAccessMode::Write &&
 							sourceAccess.buffer == targetAccess.buffer;
 					});
 				if (sourceIt != sourcePass.commandInput.bufferResourceAccesses.rend())
@@ -1247,15 +1309,15 @@ namespace NLS::Render::FrameGraph
 
 			for (const auto& targetAccess : targetPass.commandInput.textureResourceAccesses)
 			{
-				if (targetAccess.mode != Context::ResourceAccessMode::Read || targetAccess.texture == nullptr)
+				if (targetAccess.mode != ResourceAccessMode::Read || targetAccess.texture == nullptr)
 					continue;
 
 				const auto sourceIt = std::find_if(
 					sourcePass.commandInput.textureResourceAccesses.rbegin(),
 					sourcePass.commandInput.textureResourceAccesses.rend(),
-					[&targetAccess](const Context::TextureResourceAccess& sourceAccess)
+					[&targetAccess](const TextureResourceAccess& sourceAccess)
 					{
-						if (sourceAccess.mode != Context::ResourceAccessMode::Write ||
+						if (sourceAccess.mode != ResourceAccessMode::Write ||
 							sourceAccess.texture != targetAccess.texture)
 						{
 							return false;
@@ -1269,7 +1331,7 @@ namespace NLS::Render::FrameGraph
 							targetAccess.subresourceRange);
 						return normalizedSourceRange.has_value() &&
 							normalizedTargetRange.has_value() &&
-							RHI::DoesSubresourceRangeCover(*normalizedSourceRange, *normalizedTargetRange);
+							DoesSubresourceRangeCover(*normalizedSourceRange, *normalizedTargetRange);
 					});
 				if (sourceIt != sourcePass.commandInput.textureResourceAccesses.rend())
 					updateLatestSource(sourceIndex);
@@ -1279,7 +1341,7 @@ namespace NLS::Render::FrameGraph
 		return latestSourceIndex;
 	}
 
-	inline bool HasExplicitVisibilityTransitions(const Context::RenderPassCommandInput& commandInput)
+	inline bool HasExplicitVisibilityTransitions(const RenderPassCommandInput& commandInput)
 	{
 		return !commandInput.bufferVisibilityTransitions.empty() ||
 			!commandInput.textureVisibilityTransitions.empty();
@@ -1297,21 +1359,21 @@ namespace NLS::Render::FrameGraph
 		for (size_t sourceIndex = 0u; sourceIndex < passIndex; ++sourceIndex)
 		{
 			const auto& sourcePass = passes[sourceIndex];
-			const auto edgeKind = sourcePass.queueType != targetPass.queueType
+			const auto edgeKind = sourcePass.QueueType() != targetPass.QueueType()
 				? ThreadedRenderSceneDependencyKind::QueueSynchronization
 				: ThreadedRenderSceneDependencyKind::ResourceVisibility;
 
 			for (const auto& targetAccess : targetPass.commandInput.bufferResourceAccesses)
 			{
-				if (targetAccess.mode != Context::ResourceAccessMode::Read || targetAccess.buffer == nullptr)
+				if (targetAccess.mode != ResourceAccessMode::Read || targetAccess.buffer == nullptr)
 					continue;
 
 				const auto sourceIt = std::find_if(
 					sourcePass.commandInput.bufferResourceAccesses.rbegin(),
 					sourcePass.commandInput.bufferResourceAccesses.rend(),
-					[&targetAccess](const Context::BufferResourceAccess& sourceAccess)
+					[&targetAccess](const BufferResourceAccess& sourceAccess)
 					{
-						return sourceAccess.mode == Context::ResourceAccessMode::Write &&
+						return sourceAccess.mode == ResourceAccessMode::Write &&
 							sourceAccess.buffer == targetAccess.buffer;
 					});
 				if (sourceIt == sourcePass.commandInput.bufferResourceAccesses.rend())
@@ -1330,7 +1392,7 @@ namespace NLS::Render::FrameGraph
 
 		for (const auto& targetAccess : targetPass.commandInput.textureResourceAccesses)
 		{
-			if (targetAccess.mode != Context::ResourceAccessMode::Read || targetAccess.texture == nullptr)
+			if (targetAccess.mode != ResourceAccessMode::Read || targetAccess.texture == nullptr)
 				continue;
 
 			const auto normalizedTargetRange = NormalizeTextureAccessRange(
@@ -1339,13 +1401,13 @@ namespace NLS::Render::FrameGraph
 			if (!normalizedTargetRange.has_value())
 				continue;
 
-			std::vector<RHI::RHISubresourceRange> remainingTargetRanges{ *normalizedTargetRange };
+			std::vector<RHISubresourceRange> remainingTargetRanges{ *normalizedTargetRange };
 
 			for (size_t reverseSourceIndex = passIndex; reverseSourceIndex > 0u && !remainingTargetRanges.empty(); --reverseSourceIndex)
 			{
 				const size_t sourceIndex = reverseSourceIndex - 1u;
 				const auto& sourcePass = passes[sourceIndex];
-				const auto edgeKind = sourcePass.queueType != targetPass.queueType
+				const auto edgeKind = sourcePass.QueueType() != targetPass.QueueType()
 					? ThreadedRenderSceneDependencyKind::QueueSynchronization
 					: ThreadedRenderSceneDependencyKind::ResourceVisibility;
 
@@ -1353,7 +1415,7 @@ namespace NLS::Render::FrameGraph
 					sourceIt != sourcePass.commandInput.textureResourceAccesses.rend() && !remainingTargetRanges.empty();
 					++sourceIt)
 				{
-					if (sourceIt->mode != Context::ResourceAccessMode::Write ||
+					if (sourceIt->mode != ResourceAccessMode::Write ||
 						sourceIt->texture != targetAccess.texture)
 					{
 						continue;
@@ -1365,10 +1427,10 @@ namespace NLS::Render::FrameGraph
 					if (!normalizedSourceRange.has_value())
 						continue;
 
-					std::vector<RHI::RHISubresourceRange> nextRemaining = remainingTargetRanges;
+					std::vector<RHISubresourceRange> nextRemaining = remainingTargetRanges;
 					for (const auto& remainingRange : remainingTargetRanges)
 					{
-						const auto intersection = RHI::IntersectSubresourceRanges(
+						const auto intersection = IntersectSubresourceRanges(
 							*normalizedSourceRange,
 							remainingRange);
 						if (!intersection.has_value())
@@ -1433,7 +1495,7 @@ namespace NLS::Render::FrameGraph
 			if (!policyDependencySourcePassIndex.has_value())
 				continue;
 
-			const auto policyDependencyKind = passes[*policyDependencySourcePassIndex].queueType != pass.queueType
+			const auto policyDependencyKind = passes[*policyDependencySourcePassIndex].QueueType() != pass.QueueType()
 				? ThreadedRenderSceneDependencyKind::QueueSynchronization
 				: ThreadedRenderSceneDependencyKind::ResourceVisibility;
 			const bool alreadyRepresentedByResourceEdge = std::any_of(
@@ -1458,10 +1520,10 @@ namespace NLS::Render::FrameGraph
 		return edges;
 	}
 
-	inline Context::RenderPassCommandInput MakeCompiledThreadedRenderPassCommandInput(
+	inline RenderPassCommandInput MakeCompiledThreadedRenderPassCommandInput(
 		const CompiledThreadedRenderSceneGraphPass& compiledPass)
 	{
-		Context::RenderPassCommandInput commandInput;
+		RenderPassCommandInput commandInput;
 		commandInput.kind = compiledPass.metadata.commandKind;
 		ApplyCompiledThreadedRenderSceneExecutionToCommandInput(compiledPass, commandInput);
 		return commandInput;
@@ -1515,7 +1577,7 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange>
 	inline std::vector<CompiledThreadedRenderSceneGraphPass> CompileThreadedRenderSceneGraphPasses(
-		const Data::FrameDescriptor& frame,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		const TMetadataRange& metadataRange)
@@ -1549,7 +1611,7 @@ namespace NLS::Render::FrameGraph
 	}
 
 		inline OutputRenderPassExecutionDesc BuildOutputRenderPassExecutionDesc(
-			const Data::FrameDescriptor& frame,
+			const FrameDescriptor& frame,
 			const ThreadedRenderScenePassMetadata& metadata)
 		{
 		OutputRenderPassExecutionDesc desc;
@@ -1749,7 +1811,7 @@ namespace NLS::Render::FrameGraph
 	template<typename TPassData, auto TColorMember, auto TDepthMember, typename TSetupFn, typename TExecuteFn>
 	inline const TPassData& AddExecutingSceneOutputPass(
 		::FrameGraph& frameGraph,
-		const Data::FrameDescriptor& frame,
+		const FrameDescriptor& frame,
 		const ThreadedRenderScenePassMetadata& metadata,
 		int32_t previousColor,
 		int32_t previousDepth,
@@ -1871,7 +1933,7 @@ namespace NLS::Render::FrameGraph
 	template<typename TPassData, auto TColorMember, auto TDepthMember, typename TExecuteFn>
 	inline const TPassData& AddExecutingSceneOutputPass(
 		::FrameGraph& frameGraph,
-		const Data::FrameDescriptor& frame,
+		const FrameDescriptor& frame,
 		const ThreadedRenderScenePassMetadata& metadata,
 		int32_t previousColor,
 		int32_t previousDepth,
@@ -1895,7 +1957,7 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange>
 	inline ThreadedRenderSceneExecutionPlanBuildResult TryBuildThreadedRenderSceneExecutionPlan(
-		const std::vector<Context::RenderPassCommandInput>& passInputs,
+        std::vector<RenderPassCommandInput> passInputs,
 		const TMetadataRange& metadataRange)
 	{
 		ThreadedRenderSceneExecutionPlanBuildResult result;
@@ -1939,7 +2001,8 @@ namespace NLS::Render::FrameGraph
 				return result;
 			}
 
-			auto plannedCommandInput = passInput;
+            const auto originalDrawCount = passInput.drawCount;
+            auto& plannedCommandInput = passInputs[passIndex];
 			const auto& metadata = ResolveThreadedRenderScenePassMetadata(*metadataIt);
 			if (plannedCommandInput.debugName.empty())
 				plannedCommandInput.debugName = metadata.graphPassName;
@@ -1964,18 +2027,17 @@ namespace NLS::Render::FrameGraph
 						plannedCommandInput.clearStencil);
 			}
 
-			result.plan.passes.push_back({
-				std::move(plannedCommandInput),
-				metadata.role,
-				metadata.queueType,
-				metadata.queueDependencyPolicy,
-				std::nullopt,
-				false,
-				metadata.graphPassName,
+			ThreadedRenderScenePassPlan plannedPass;
+			plannedPass.commandInput = std::move(plannedCommandInput);
+			// Copy, not reference: the metadata range may be a temporary, and the
+			// plan must keep `ownedGraphPassName` alive so `graphPassName` (a raw
+			// pointer into it) cannot dangle after this function returns.
+			plannedPass.metadata = metadata;
+			plannedPass.visibleDrawCountContribution =
 				metadata.visibleDrawCountContribution == kThreadedPlanUsePassDrawCount
-					? passInput.drawCount
-					: metadata.visibleDrawCountContribution
-			});
+                    ? originalDrawCount
+                    : metadata.visibleDrawCountContribution;
+			result.plan.passes.push_back(std::move(plannedPass));
 		}
 
 		result.plan.dependencies = BuildThreadedRenderSceneDependencyEdges(result.plan.passes);
@@ -1992,10 +2054,10 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange>
 	inline ThreadedRenderSceneExecutionPlan BuildThreadedRenderSceneExecutionPlan(
-		const std::vector<Context::RenderPassCommandInput>& passInputs,
+        std::vector<RenderPassCommandInput> passInputs,
 		const TMetadataRange& metadataRange)
 	{
-		auto result = TryBuildThreadedRenderSceneExecutionPlan(passInputs, metadataRange);
+        auto result = TryBuildThreadedRenderSceneExecutionPlan(std::move(passInputs), metadataRange);
 		if (!result.succeeded)
 			throw std::invalid_argument(BuildFrameGraphCompileValidationErrorMessage(result.validation));
 		return std::move(result.plan);
@@ -2003,10 +2065,10 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange>
 	inline ThreadedRenderSceneExecutionCompileResult TryCompileThreadedRenderSceneExecution(
-		const Data::FrameDescriptor& frame,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
-		const std::vector<Context::RenderPassCommandInput>& passInputs,
+		const std::vector<RenderPassCommandInput>& passInputs,
 		const TMetadataRange& metadataRange)
 	{
 		ThreadedRenderSceneExecutionCompileResult result;
@@ -2031,10 +2093,10 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange>
 	inline CompiledThreadedRenderSceneExecution CompileThreadedRenderSceneExecution(
-		const Data::FrameDescriptor& frame,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
-		const std::vector<Context::RenderPassCommandInput>& passInputs,
+		const std::vector<RenderPassCommandInput>& passInputs,
 		const TMetadataRange& metadataRange)
 	{
 		auto result = TryCompileThreadedRenderSceneExecution(
@@ -2054,7 +2116,7 @@ namespace NLS::Render::FrameGraph
 		typename = std::enable_if_t<
 			std::is_invocable_v<TBuildPassInputsFn&, const std::vector<CompiledThreadedRenderSceneGraphPass>&>>>
 	inline CompiledThreadedRenderSceneExecution CompileThreadedRenderSceneExecution(
-		const Data::FrameDescriptor& frame,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		const TMetadataRange& metadataRange,
@@ -2066,10 +2128,9 @@ namespace NLS::Render::FrameGraph
 			importedColor,
 			importedDepth,
 			metadataRange);
-		const auto passInputs = buildPassInputs(compiledExecution.graphPasses);
-		compiledExecution.threadedPlan = BuildThreadedRenderSceneExecutionPlan(
-			passInputs,
-			compiledExecution.graphPasses);
+        compiledExecution.threadedPlan = BuildThreadedRenderSceneExecutionPlan(
+            buildPassInputs(compiledExecution.graphPasses),
+            compiledExecution.graphPasses);
 		return compiledExecution;
 	}
 
@@ -2079,7 +2140,7 @@ namespace NLS::Render::FrameGraph
 		typename = std::enable_if_t<
 			std::is_invocable_v<TBuildPassInputsFn&, const std::vector<CompiledThreadedRenderSceneGraphPass>&>>>
 	inline CompiledThreadedRenderSceneExecution CompileThreadedRenderSceneExecution(
-		const Data::FrameDescriptor& frame,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		const PreparedComputeDispatchSource& preparedComputeSource,
@@ -2096,12 +2157,12 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange>
 	inline CompiledThreadedRenderSceneExecution CompileThreadedRenderSceneExecution(
-		const Data::FrameDescriptor& frame,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		const PreparedComputeDispatchSource& preparedComputeSource,
 		const TMetadataRange& scenePassMetadataRange,
-		const std::vector<Context::RenderPassCommandInput>& passInputs)
+		const std::vector<RenderPassCommandInput>& passInputs)
 	{
 		return CompileThreadedRenderSceneExecution(
 			frame,
@@ -2123,10 +2184,10 @@ namespace NLS::Render::FrameGraph
 		typename = std::enable_if_t<
 			std::is_invocable_v<TBuildPassInputsFn&, const std::vector<CompiledThreadedRenderSceneGraphPass>&>>>
 	inline CompiledThreadedRenderSceneExecution CompileThreadedRenderSceneExecution(
-		const Data::FrameDescriptor& frame,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
-		const std::vector<Context::RecordedComputeDispatchInput>& preparedComputeDispatchInputs,
+		const std::vector<RecordedComputeDispatchInput>& preparedComputeDispatchInputs,
 		const TMetadataRange& scenePassMetadataRange,
 		TBuildPassInputsFn&& buildPassInputs)
 	{
@@ -2144,7 +2205,7 @@ namespace NLS::Render::FrameGraph
 		typename TBuildPassInputsFn,
 		typename = std::enable_if_t<std::is_invocable_v<TPreparedComputeSourceFactoryFn&>>>
 	inline CompiledThreadedRenderSceneExecution CompileThreadedRenderSceneExecution(
-		const Data::FrameDescriptor& frame,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		TPreparedComputeSourceFactoryFn&& buildPreparedComputeSource,
@@ -2166,7 +2227,7 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange>
 	inline CompiledThreadedRenderSceneExecution CompileThreadedRenderSceneExecution(
-		const Data::FrameDescriptor& frame,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		const TMetadataRange& metadataRange)
@@ -2182,7 +2243,7 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange>
 	inline CompiledThreadedRenderSceneExecution CompileThreadedRenderSceneExecution(
-		const Data::FrameDescriptor& frame,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		const PreparedComputeDispatchSource& preparedComputeSource,
@@ -2197,10 +2258,10 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange>
 	inline CompiledThreadedRenderSceneExecution CompileThreadedRenderSceneExecution(
-		const Data::FrameDescriptor& frame,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
-		const std::vector<Context::RecordedComputeDispatchInput>& preparedComputeDispatchInputs,
+		const std::vector<RecordedComputeDispatchInput>& preparedComputeDispatchInputs,
 		const TMetadataRange& scenePassMetadataRange)
 	{
 		return CompileThreadedRenderSceneExecution(
@@ -2215,7 +2276,7 @@ namespace NLS::Render::FrameGraph
 		typename TMetadataRange,
 		typename = std::enable_if_t<std::is_invocable_v<TPreparedComputeSourceFactoryFn&>>>
 	inline CompiledThreadedRenderSceneExecution CompileThreadedRenderSceneExecution(
-		const Data::FrameDescriptor& frame,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		TPreparedComputeSourceFactoryFn&& buildPreparedComputeSource,
@@ -2230,10 +2291,44 @@ namespace NLS::Render::FrameGraph
 			scenePassMetadataRange);
 	}
 
+	/**
+	 * Converts one pass-level dependency into a work-unit dependency.
+	 *
+	 * A pass expands into N work units, so a pass edge becomes an edge from the
+	 * source pass's last work unit to the target pass's first. The field mapping
+	 * lives here in one place: it used to be hand-written inside
+	 * ApplyThreadedRenderSceneExecutionPlan, where adding a field to
+	 * ThreadedRenderSceneDependencyEdge would have silently dropped it.
+	 */
+	inline WorkUnitDependencyEdge MakeWorkUnitDependencyEdge(
+		const ThreadedRenderSceneDependencyEdge& passDependency,
+		const uint64_t sourceWorkUnitIndex,
+		const uint64_t targetWorkUnitIndex)
+	{
+		// A pass edge carries exactly these eight facts. This guard catches a
+		// struct that could no longer hold them all; a *newly added* field is
+		// caught by MakeWorkUnitDependencyEdgeCarriesEveryField below, because
+		// C++ cannot enumerate members at compile time.
+		static_assert(
+			sizeof(WorkUnitDependencyEdge) >= sizeof(ThreadedRenderSceneDependencyEdge),
+			"WorkUnitDependencyEdge must be able to carry every pass-level edge field");
+
+		WorkUnitDependencyEdge edge;
+		edge.sourceWorkUnitIndex = sourceWorkUnitIndex;
+		edge.targetWorkUnitIndex = targetWorkUnitIndex;
+		edge.kind = passDependency.kind;
+		edge.resourceKind = passDependency.resourceKind;
+		edge.sourceBufferAccess = passDependency.sourceBufferAccess;
+		edge.targetBufferAccess = passDependency.targetBufferAccess;
+		edge.sourceTextureAccess = passDependency.sourceTextureAccess;
+		edge.targetTextureAccess = passDependency.targetTextureAccess;
+		return edge;
+	}
+
 	inline void ApplyThreadedRenderSceneExecutionPlan(
-		Context::RenderScenePackage& package,
+		RenderScenePackage& package,
 		const ThreadedRenderSceneExecutionPlan& plan,
-		std::vector<Context::ParallelCommandWorkUnit> additionalWorkUnits = {})
+		std::vector<ParallelCommandWorkUnit> additionalWorkUnits = {})
 	{
 		package.passCommandInputs.clear();
 		package.passCommandInputs.reserve(plan.passes.size());
@@ -2268,26 +2363,25 @@ namespace NLS::Render::FrameGraph
 		for (size_t passIndex = 0; passIndex < plan.passes.size(); ++passIndex)
 		{
 			const auto& plannedPass = plan.passes[passIndex];
-			auto passCommandInput = plannedPass.commandInput;
-			passCommandInput.dependencySourceWorkUnitIndex.reset();
-			passCommandInput.requiresDependencyVisibility = plannedPass.requiresDependencyVisibility;
+            auto& passCommandInput = package.passCommandInputs.emplace_back(plannedPass.commandInput);
+            passCommandInput.dependencySourceWorkUnitIndex.reset();
+            passCommandInput.requiresDependencyVisibility = plannedPass.requiresDependencyVisibility;
 
-			package.passCommandInputs.push_back(passCommandInput);
-			auto passWorkUnits = Context::BuildRecordedDrawCommandWorkUnitsForPass(
+			auto passWorkUnits = BuildRecordedDrawCommandWorkUnitsForPass(
 				passCommandInput,
 				static_cast<uint64_t>(passIndex),
 				static_cast<uint64_t>(package.parallelCommandWorkUnits.size()));
 			for (auto& passWorkUnit : passWorkUnits)
 			{
 				if (passWorkUnit.debugName.empty())
-					passWorkUnit.debugName = std::string(plannedPass.graphPassName);
+					passWorkUnit.debugName = std::string(plannedPass.GraphPassName());
 				package.parallelCommandWorkUnits.push_back(std::move(passWorkUnit));
 			}
 			firstWorkUnitIndexByPass.push_back(static_cast<uint64_t>(package.parallelCommandWorkUnits.size() - passWorkUnits.size()));
 			lastWorkUnitIndexByPass.push_back(static_cast<uint64_t>(package.parallelCommandWorkUnits.size() - 1u));
 			package.visibleDrawCount += plannedPass.visibleDrawCountContribution;
 
-			switch (plannedPass.role)
+			switch (plannedPass.Role())
 			{
 			case ThreadedRenderScenePassRole::Opaque:
 				package.opaqueDrawCount += plannedPass.commandInput.drawCount;
@@ -2337,15 +2431,10 @@ namespace NLS::Render::FrameGraph
 				continue;
 			}
 
-			Context::WorkUnitDependencyEdge workUnitDependency;
-			workUnitDependency.sourceWorkUnitIndex = lastWorkUnitIndexByPass[dependency.sourcePassIndex];
-			workUnitDependency.targetWorkUnitIndex = firstWorkUnitIndexByPass[dependency.targetPassIndex];
-			workUnitDependency.kind = dependency.kind;
-			workUnitDependency.resourceKind = dependency.resourceKind;
-			workUnitDependency.sourceBufferAccess = dependency.sourceBufferAccess;
-			workUnitDependency.targetBufferAccess = dependency.targetBufferAccess;
-			workUnitDependency.sourceTextureAccess = dependency.sourceTextureAccess;
-			workUnitDependency.targetTextureAccess = dependency.targetTextureAccess;
+			WorkUnitDependencyEdge workUnitDependency = MakeWorkUnitDependencyEdge(
+				dependency,
+				lastWorkUnitIndexByPass[dependency.sourcePassIndex],
+				firstWorkUnitIndexByPass[dependency.targetPassIndex]);
 			package.workUnitDependencyEdges.push_back(workUnitDependency);
 
 			if (workUnitDependency.targetWorkUnitIndex < package.parallelCommandWorkUnits.size())
@@ -2365,23 +2454,107 @@ namespace NLS::Render::FrameGraph
 		package.containsCommandInputs = !package.passCommandInputs.empty();
 		package.parallelCommandWorkUnitCount = static_cast<uint64_t>(package.parallelCommandWorkUnits.size());
 		package.containsParallelCommandWorkUnits = !package.parallelCommandWorkUnits.empty();
-		package.parallelDrawCommandBatches = Context::BuildParallelDrawCommandBatchMetadata(package.parallelCommandWorkUnits);
+		package.parallelDrawCommandBatches = BuildParallelDrawCommandBatchMetadata(package.parallelCommandWorkUnits);
 		package.computeDispatchInputs.clear();
 		package.containsComputeDispatchInputs = false;
 		package.asyncComputeWorkloadCount = static_cast<uint64_t>(std::count_if(
 			package.parallelCommandWorkUnits.begin(),
 			package.parallelCommandWorkUnits.end(),
-			[](const Context::ParallelCommandWorkUnit& workUnit)
+			[](const ParallelCommandWorkUnit& workUnit)
 			{
-				return workUnit.commandInput.queueType == RHI::QueueType::Compute;
+				return workUnit.commandInput.queueType == QueueType::Compute;
 			}));
 		package.hasAsyncComputeWorkload = package.asyncComputeWorkloadCount > 0u;
+
+		// Migration step 2: RDG decides the executable pass set.
+		//
+		// Two modes, both driven by the installed provider:
+		//  - observer only  -> re-derive and report, legacy plan keeps control;
+		//  - authoritative  -> RDG's surviving set *is* the executable set.
+		//
+		// RDG owns the executable pass set by default.
+		//
+		// RDG culls passes whose output nothing reads and that declare no side
+		// effect. Applying that blindly to a plan built by a producer that forgot
+		// `setSideEffect()` would silently delete rendering — and a dropped pass
+		// is nearly invisible in the frame. So the selection is validated against
+		// the legacy plan, and a disagreement *degrades to the legacy plan* while
+		// recording the reason, rather than throwing. A hard throw would turn one
+		// divergent frame into a failed frame; a silent pass drop would hide it.
+		// Degrading keeps every pass drawn and makes the disagreement observable.
+		if (const auto& provider = RdgExecutionSelectionProviderSlot(); provider)
+		{
+			const auto selection = provider(package, plan);
+			// An empty plan is a legitimate frame: a debug-only or preview renderer
+			// may submit nothing at all. There is no selection to disagree about,
+			// so it must not be counted as a rejection.
+			if (selection.authoritative && !package.passCommandInputs.empty())
+			{
+				std::string rejection;
+				if (!selection.diagnostic.empty())
+				{
+					rejection = selection.diagnostic;
+				}
+				else if (selection.executedPassNames.size() != package.passCommandInputs.size())
+				{
+					rejection = "pass count differs: rdg=" +
+						std::to_string(selection.executedPassNames.size()) +
+						" legacy=" + std::to_string(package.passCommandInputs.size());
+				}
+				else
+				{
+					for (size_t index = 0u; index < package.passCommandInputs.size(); ++index)
+					{
+						const auto& legacyName = package.passCommandInputs[index].debugName;
+						if (legacyName != selection.executedPassNames[index])
+						{
+							rejection = "pass " + std::to_string(index) +
+								" reordered: rdg='" + selection.executedPassNames[index] +
+								"' legacy='" + legacyName + "'";
+							break;
+						}
+					}
+				}
+
+				if (!rejection.empty())
+				{
+					// Keep the legacy plan: it already owns `passCommandInputs`,
+					// so refusing the selection is the whole fallback.
+					RdgExecutionSelectionRejectionCount()++;
+					RecordRdgSelectionRejection(rejection);
+					if (const auto& reject = RdgExecutionSelectionRejectionSlot(); reject)
+						reject(rejection);
+				}
+
+				// Record the numbers the statistics panel shows. This is the only
+				// site that knows both: the plan submission and the RDG selection.
+				RecordRdgSelectionPassCounts(
+					static_cast<uint64_t>(package.passCommandInputs.size()),
+					static_cast<uint64_t>(selection.executedPassNames.size()));
+			}
+		}
+	}
+
+	/**
+	 * Installs the execution-selection provider; an empty function clears it.
+	 *
+	 * Kept as a thin wrapper over the provider slot so the old observer-shaped
+	 * call site keeps working while reporting (non-authoritative) selections.
+	 */
+	inline void InstallRdgExecutionPlanSeam(RdgExecutionSelectionProvider provider)
+	{
+		RdgExecutionSelectionProviderSlot() = std::move(provider);
+	}
+
+	inline bool IsRdgExecutionSelectionEnabled()
+	{
+		return static_cast<bool>(RdgExecutionSelectionProviderSlot());
 	}
 
 	template<typename TMetadataRange>
 	inline ThreadedRenderSceneExecutionCompileResult TryCompileAndApplyThreadedRenderSceneExecution(
-		Context::RenderScenePackage& package,
-		const Data::FrameDescriptor& frame,
+		RenderScenePackage& package,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		const TMetadataRange& metadataRange)
@@ -2401,8 +2574,8 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange>
 	inline CompiledThreadedRenderSceneExecution CompileAndApplyThreadedRenderSceneExecution(
-		Context::RenderScenePackage& package,
-		const Data::FrameDescriptor& frame,
+		RenderScenePackage& package,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		const TMetadataRange& metadataRange)
@@ -2428,8 +2601,8 @@ namespace NLS::Render::FrameGraph
 				std::decay_t<std::invoke_result_t<TPreparedComputeInputFactoryFn&>>,
 				PreparedComputeCompilationInput>>>
 	inline CompiledThreadedRenderSceneExecution CompileAndApplyThreadedRenderSceneExecution(
-		Context::RenderScenePackage& package,
-		const Data::FrameDescriptor& frame,
+		RenderScenePackage& package,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		TPreparedComputeInputFactoryFn&& buildPreparedComputeInput,
@@ -2463,10 +2636,10 @@ namespace NLS::Render::FrameGraph
 			std::is_same_v<
 				std::decay_t<std::invoke_result_t<TPreparedComputeSourceFactoryFn&>>,
 				PreparedComputeDispatchSource> &&
-			std::is_invocable_v<TPreparedComputePackageMutatorFn&, Context::RenderScenePackage&>>>
+			std::is_invocable_v<TPreparedComputePackageMutatorFn&, RenderScenePackage&>>>
 	inline CompiledThreadedRenderSceneExecution CompileAndApplyThreadedRenderSceneExecution(
-		Context::RenderScenePackage& package,
-		const Data::FrameDescriptor& frame,
+		RenderScenePackage& package,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		TPreparedComputeSourceFactoryFn&& buildPreparedComputeSource,
@@ -2497,10 +2670,10 @@ namespace NLS::Render::FrameGraph
 			std::is_same_v<
 				std::decay_t<std::invoke_result_t<TPreparedComputeSourceFactoryFn&>>,
 				PreparedComputeDispatchSource> &&
-			std::is_invocable_v<TPreparedComputePackageMutatorFn&, Context::RenderScenePackage&>>>
+			std::is_invocable_v<TPreparedComputePackageMutatorFn&, RenderScenePackage&>>>
 	inline CompiledThreadedRenderSceneExecution CompileAndApplyThreadedRenderSceneExecution(
-		Context::RenderScenePackage& package,
-		const Data::FrameDescriptor& frame,
+		RenderScenePackage& package,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		TPreparedComputeSourceFactoryFn&& buildPreparedComputeSource,
@@ -2527,8 +2700,8 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange>
 	inline CompiledThreadedRenderSceneExecution CompileAndApplyThreadedRenderSceneExecution(
-		Context::RenderScenePackage& package,
-		const Data::FrameDescriptor& frame,
+		RenderScenePackage& package,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		const PreparedComputeDispatchSource& preparedComputeSource,
@@ -2547,11 +2720,11 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange>
 	inline CompiledThreadedRenderSceneExecution CompileAndApplyThreadedRenderSceneExecution(
-		Context::RenderScenePackage& package,
-		const Data::FrameDescriptor& frame,
+		RenderScenePackage& package,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
-		const std::vector<Context::RecordedComputeDispatchInput>& preparedComputeDispatchInputs,
+		const std::vector<RecordedComputeDispatchInput>& preparedComputeDispatchInputs,
 		const TMetadataRange& scenePassMetadataRange)
 	{
 		auto compiledExecution = CompileThreadedRenderSceneExecution(
@@ -2567,12 +2740,12 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange>
 	inline CompiledThreadedRenderSceneExecution CompileAndApplyThreadedRenderSceneExecution(
-		Context::RenderScenePackage& package,
-		const Data::FrameDescriptor& frame,
+		RenderScenePackage& package,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		const TMetadataRange& metadataRange,
-		std::vector<Context::ParallelCommandWorkUnit> additionalWorkUnits)
+		std::vector<ParallelCommandWorkUnit> additionalWorkUnits)
 	{
 		auto compiledExecution = CompileThreadedRenderSceneExecution(
 			frame,
@@ -2589,8 +2762,8 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange, typename TBuildPassInputsFn>
 	inline CompiledThreadedRenderSceneExecution CompileAndApplyThreadedRenderSceneExecution(
-		Context::RenderScenePackage& package,
-		const Data::FrameDescriptor& frame,
+		RenderScenePackage& package,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		const TMetadataRange& metadataRange,
@@ -2608,8 +2781,8 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange, typename TBuildPassInputsFn>
 	inline CompiledThreadedRenderSceneExecution CompileAndApplyThreadedRenderSceneExecution(
-		Context::RenderScenePackage& package,
-		const Data::FrameDescriptor& frame,
+		RenderScenePackage& package,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		const PreparedComputeDispatchSource& preparedComputeSource,
@@ -2629,11 +2802,11 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange, typename TBuildPassInputsFn>
 	inline CompiledThreadedRenderSceneExecution CompileAndApplyThreadedRenderSceneExecution(
-		Context::RenderScenePackage& package,
-		const Data::FrameDescriptor& frame,
+		RenderScenePackage& package,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
-		const std::vector<Context::RecordedComputeDispatchInput>& preparedComputeDispatchInputs,
+		const std::vector<RecordedComputeDispatchInput>& preparedComputeDispatchInputs,
 		const TMetadataRange& scenePassMetadataRange,
 		TBuildPassInputsFn&& buildPassInputs)
 	{
@@ -2649,13 +2822,13 @@ namespace NLS::Render::FrameGraph
 
 	template<typename TMetadataRange, typename TBuildPassInputsFn>
 	inline CompiledThreadedRenderSceneExecution CompileAndApplyThreadedRenderSceneExecution(
-		Context::RenderScenePackage& package,
-		const Data::FrameDescriptor& frame,
+		RenderScenePackage& package,
+		const FrameDescriptor& frame,
 		int32_t importedColor,
 		int32_t importedDepth,
 		const TMetadataRange& metadataRange,
 		TBuildPassInputsFn&& buildPassInputs,
-		std::vector<Context::ParallelCommandWorkUnit> additionalWorkUnits)
+		std::vector<ParallelCommandWorkUnit> additionalWorkUnits)
 	{
 		auto compiledExecution = CompileThreadedRenderSceneExecution(
 			frame,

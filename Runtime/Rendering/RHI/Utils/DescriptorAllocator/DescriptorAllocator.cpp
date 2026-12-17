@@ -1,10 +1,12 @@
 #include "Rendering/RHI/Utils/DescriptorAllocator/DescriptorAllocator.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <iterator>
 #include <mutex>
 #include <vector>
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
     namespace
     {
@@ -234,30 +236,36 @@ namespace NLS::Render::RHI
 
     void DescriptorRangeAllocator::ReleasePersistentLocked(const DescriptorAllocation& allocation)
     {
-        m_persistentFreeRanges.push_back({ allocation.offset, allocation.count });
         m_stats.persistentUsed = m_stats.persistentUsed >= allocation.count
             ? m_stats.persistentUsed - allocation.count
             : 0u;
         m_stats.persistentReleased += allocation.count;
-        std::sort(m_persistentFreeRanges.begin(), m_persistentFreeRanges.end(), [](const FreeRange& lhs, const FreeRange& rhs)
-        {
-            return lhs.offset < rhs.offset;
-        });
 
-        for (size_t i = 1u; i < m_persistentFreeRanges.size();)
+        // Allocation preserves offset order. Insert the returned range in that
+        // order and coalesce only its neighbors while holding the existing lock.
+        auto next = std::lower_bound(m_persistentFreeRanges.begin(), m_persistentFreeRanges.end(), allocation.offset,
+            [](const FreeRange& range, uint64_t offset) { return range.offset < offset; });
+        FreeRange released{ allocation.offset, allocation.count };
+        if (next != m_persistentFreeRanges.begin())
         {
-            auto& previous = m_persistentFreeRanges[i - 1u];
-            auto& current = m_persistentFreeRanges[i];
-            if (previous.offset + previous.count == current.offset)
+            auto previous = std::prev(next);
+            if (previous->offset + previous->count == released.offset)
             {
-                previous.count += current.count;
-                m_persistentFreeRanges.erase(m_persistentFreeRanges.begin() + static_cast<std::ptrdiff_t>(i));
-            }
-            else
-            {
-                ++i;
+                previous->count += released.count;
+                if (next != m_persistentFreeRanges.end() && previous->offset + previous->count == next->offset)
+                {
+                    previous->count += next->count;
+                    m_persistentFreeRanges.erase(next);
+                }
+                return;
             }
         }
+        if (next != m_persistentFreeRanges.end() && released.offset + released.count == next->offset)
+        {
+            next->offset = released.offset;
+            next->count += released.count;
+        }
+        else m_persistentFreeRanges.insert(next, released);
     }
 
     void DescriptorRangeAllocator::RecordAllocationFailureLocked()

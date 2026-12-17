@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include <Rendering/FrameGraph/FrameGraphExecutionContext.h>
+#include <Rendering/FrameGraph/RdgParityCheck.h>
 #include <Rendering/FrameGraph/FrameGraphExecutionPlan.h>
 #include <Rendering/FrameGraph/SceneRenderGraphBuilder.h>
 #include <Rendering/FrameGraph/FrameGraphTexture.h>
@@ -25,10 +26,10 @@ namespace
 {
 	struct CaptureFrameSlotScope
 	{
-		NLS::Render::Core::FrameObjectBindingProvider* provider = nullptr;
+		NLS::Render::FrameObjectBindingProvider* provider = nullptr;
 
 		CaptureFrameSlotScope(
-			NLS::Render::Core::FrameObjectBindingProvider* p_provider,
+			NLS::Render::FrameObjectBindingProvider* p_provider,
 			const size_t slotIndex, const std::function<void(size_t)>& bind)
 			: provider(p_provider)
 		{
@@ -46,47 +47,47 @@ namespace
 		CaptureFrameSlotScope& operator=(const CaptureFrameSlotScope&) = delete;
 	};
 
-	bool ShouldLogSceneRendererDiagnostics(const NLS::Render::Context::Driver& driver)
+	bool ShouldLogSceneRendererDiagnostics(const NLS::Render::Driver& driver)
 	{
-		return NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(driver).logRenderDrawPath;
+		return NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(driver).logRenderDrawPath;
 	}
 
-	bool ShouldSkipSkyboxDrawForDiagnostics(const NLS::Render::Context::Driver& driver)
+	bool ShouldSkipSkyboxDrawForDiagnostics(const NLS::Render::Driver& driver)
 	{
-		return NLS::Render::Context::DriverRendererAccess::GetDiagnosticsSettings(driver).diagSkipSkyboxDraw;
+		return NLS::Render::DriverRendererAccess::GetDiagnosticsSettings(driver).diagSkipSkyboxDraw;
 	}
 
-	NLS::Render::Settings::EComparaisonAlgorithm GetForwardDecalDepthCompare()
+	NLS::Render::EComparaisonAlgorithm GetForwardDecalDepthCompare()
 	{
-		return NLS::Render::Settings::EComparaisonAlgorithm::LESS_EQUAL;
+		return NLS::Render::EComparaisonAlgorithm::LESS_EQUAL;
 	}
 
 }
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
-	ForwardSceneRenderer::ForwardSceneRenderer(NLS::Render::Context::Driver& p_driver)
+	ForwardSceneRenderer::ForwardSceneRenderer(NLS::Render::Driver& p_driver)
 		: BaseSceneRenderer(p_driver)
 	{
 	}
 
 	void ForwardSceneRenderer::ExecuteCompiledGraphPass(
-		NLS::Render::Context::RenderPassCommandKind kind,
-		NLS::Render::Data::PipelineState pipelineState)
+		NLS::Render::RenderPassCommandKind kind,
+		NLS::Render::PipelineState pipelineState)
 	{
 		NLS_PROFILE_SCOPE();
-		switch (NLS::Render::FrameGraph::GetForwardScenePassExecutionKind(kind))
+		switch (NLS::Render::GetForwardScenePassExecutionKind(kind))
 		{
-		case NLS::Render::FrameGraph::ForwardScenePassExecutionKind::Opaque:
+		case NLS::Render::ForwardScenePassExecutionKind::Opaque:
 			DrawOpaques(pipelineState);
 			break;
-		case NLS::Render::FrameGraph::ForwardScenePassExecutionKind::Decal:
+		case NLS::Render::ForwardScenePassExecutionKind::Decal:
 			DrawDecals(pipelineState);
 			break;
-		case NLS::Render::FrameGraph::ForwardScenePassExecutionKind::Skybox:
+		case NLS::Render::ForwardScenePassExecutionKind::Skybox:
 			DrawSkyboxes(pipelineState);
 			break;
-		case NLS::Render::FrameGraph::ForwardScenePassExecutionKind::Transparent:
+		case NLS::Render::ForwardScenePassExecutionKind::Transparent:
 			DrawTransparents(pipelineState);
 			break;
 		default:
@@ -94,19 +95,19 @@ namespace NLS::Engine::Rendering
 		}
 	}
 
-	void ForwardSceneRenderer::BeginFrame(const NLS::Render::Data::FrameDescriptor& p_frameDescriptor)
+	void ForwardSceneRenderer::BeginFrame(const NLS::Render::FrameDescriptor& p_frameDescriptor)
 	{
 		BeginSceneFrame(p_frameDescriptor, false);
 	}
 
-	void ForwardSceneRenderer::BeginFrameForBackgroundPreview(const NLS::Render::Data::FrameDescriptor& p_frameDescriptor)
+	void ForwardSceneRenderer::BeginFrameForBackgroundPreview(const NLS::Render::FrameDescriptor& p_frameDescriptor)
 	{
 		BeginSceneFrame(p_frameDescriptor, true);
 	}
 
 	BaseSceneRenderer::BackgroundPreviewDrawPrewarmResult
 	ForwardSceneRenderer::PrewarmBackgroundPreviewDraws(
-		const NLS::Render::Data::FrameDescriptor& frameDescriptor,
+		const NLS::Render::FrameDescriptor& frameDescriptor,
 		const size_t firstDrawIndex,
 		const size_t maxDraws,
 		const std::chrono::microseconds timeBudget)
@@ -118,7 +119,7 @@ namespace NLS::Engine::Rendering
 			return result;
 
 		auto drawables = ParseScene(
-			NLS::Render::FrameGraph::FreezeFrameDescriptor(frameDescriptor));
+			NLS::Render::FreezeFrameDescriptor(frameDescriptor));
 		result.totalDrawCount =
 			drawables.opaques.size() +
 			drawables.decals.size() +
@@ -153,7 +154,7 @@ namespace NLS::Engine::Rendering
 			(void)CaptureThreadedPreparedDraw(opaquePso, entry.second, preparedDraw);
 		}
 
-		auto decalOverrides = NLS::Render::Resources::MaterialPipelineStateOverrides {};
+		auto decalOverrides = NLS::Render::MaterialPipelineStateOverrides {};
 		decalOverrides.depthWrite = false;
 		for (const auto& entry : drawables.decals)
 		{
@@ -176,7 +177,7 @@ namespace NLS::Engine::Rendering
 			(void)CaptureThreadedPreparedDraw(skyboxPso, entry.second, preparedDraw);
 		}
 
-		auto transparentOverrides = NLS::Render::Resources::MaterialPipelineStateOverrides {};
+		auto transparentOverrides = NLS::Render::MaterialPipelineStateOverrides {};
 		transparentOverrides.depthWrite = false;
 		for (const auto& entry : drawables.transparents)
 		{
@@ -213,8 +214,8 @@ namespace NLS::Engine::Rendering
 		return BaseSceneRenderer::TryPublishThreadedFrame();
 	}
 
-		NLS::Render::Context::RenderSceneBuildCommand ForwardSceneRenderer::BuildRenderSceneCommand(
-			const NLS::Render::Context::RenderFramePacket& packet)
+		NLS::Render::RenderSceneBuildCommand ForwardSceneRenderer::BuildRenderSceneCommand(
+			const NLS::Render::RenderFramePacket& packet)
 		{
 			if (m_pendingSceneFrameInput != nullptr)
 			{
@@ -230,9 +231,9 @@ namespace NLS::Engine::Rendering
                     const auto& frame=view->descriptor;
                     if (frame.outputViewport)
                     {
-                        auto apply=[&](NLS::Render::Context::RenderPassCommandInput& pass)
+                        auto apply=[&](NLS::Render::RenderPassCommandInput& pass)
                         {
-                            if (pass.kind!=NLS::Render::Context::RenderPassCommandKind::Compute &&
+                            if (pass.kind!=NLS::Render::RenderPassCommandKind::Compute &&
                                 (pass.usesColorAttachment || pass.usesDepthStencilAttachment)) pass.outputViewport=frame.outputViewport;
                         };
                         for(auto& pass:package.passCommandInputs) apply(pass);
@@ -246,14 +247,14 @@ namespace NLS::Engine::Rendering
                             const auto size=package.externalSceneOutputColorView->GetTexture()->GetDesc().extent;
                             package.renderWidth=size.width;package.renderHeight=size.height;
                         }
-                        NLS::Render::Context::AttachUiOverlaySnapshotToRenderScenePackage(package,frame.gameUiSnapshot);
+                        NLS::Render::AttachUiOverlaySnapshotToRenderScenePackage(package,frame.gameUiSnapshot);
                     }
                     return package;
                 };
 		}
 
 	void ForwardSceneRenderer::BeginSceneFrame(
-		const NLS::Render::Data::FrameDescriptor& p_frameDescriptor,
+		const NLS::Render::FrameDescriptor& p_frameDescriptor,
 		bool backgroundPreview)
 	{
 		NLS_PROFILE_SCOPE();
@@ -269,13 +270,13 @@ namespace NLS::Engine::Rendering
 			m_pendingSceneFrameInput.reset();
 		m_pendingHelperDrawCommands.reset();
 		auto threadedCaptureOutput =
-			std::make_shared<std::vector<NLS::Render::Context::RecordedDrawCommandInput>>();
+			std::make_shared<std::vector<NLS::Render::RecordedDrawCommandInput>>();
 
 		// Owns its camera. CaptureExternalSceneOutputSnapshot keeps the live camera
 		// pointer, which work running on the render thread would then read while the
 		// game thread advances the next frame.
 		auto frozenFrame =
-				NLS::Render::FrameGraph::FreezeFrameDescriptor(GetFrameDescriptor());
+				NLS::Render::FreezeFrameDescriptor(GetFrameDescriptor());
 
 		// Game-thread half of the parse: it captures which scenes this frame renders
 		// and collects each one's proxy update batch. The resolve half - apply,
@@ -317,12 +318,14 @@ namespace NLS::Engine::Rendering
 
 		if (pendingPacket.has_value())
 		{
-				m_pendingSceneFrameInput = std::make_shared<NLS::Render::Context::RenderFramePacket>(
+				m_pendingSceneFrameInput = std::make_shared<NLS::Render::RenderFramePacket>(
 					pendingPacket.value());
-			m_pendingHelperDrawCommands = std::make_shared<std::vector<NLS::Render::Context::RecordedDrawCommandInput>>();
+			m_pendingHelperDrawCommands = std::make_shared<std::vector<NLS::Render::RecordedDrawCommandInput>>();
 			SetPendingRenderSceneCommand(
 				[this,
 				 basePipelineState = CreatePipelineState(),
+                     distanceFieldDebug = GetDistanceFieldDebugSettings(),
+                     distanceFieldSamplingRequired = IsDistanceFieldSamplingRequired(),
 				 bindCaptureFrame = GetFrameObjectBindingProvider()->FreezeCaptureFrame(),
 					 frameInput = m_pendingSceneFrameInput,
 				 helperCommands = m_pendingHelperDrawCommands,
@@ -332,12 +335,12 @@ namespace NLS::Engine::Rendering
 			 frozenFrame = std::move(frozenFrame)](const size_t lifecycleSlotIndex) mutable
 				{
 					const auto& packet = *frameInput;
-					NLS::Render::Context::RenderSceneBuildData snapshot;
+					NLS::Render::RenderSceneBuildData snapshot;
 					snapshot.visibleHelperDrawCount = static_cast<uint64_t>(helperCommands->size());
 					snapshot.recordedDrawCommands = std::move(*helperCommands);
 					PreparedFrameScope preparedFrameScope(*this, frozenFrame.descriptor, basePipelineState);
-						std::optional<NLS::Render::Context::ScopedFrameResourceContext> frameResources;
-						if (NLS::Render::Context::DriverRendererAccess::GetFrameContextSlotCount(m_driver) != 0u)
+						std::optional<NLS::Render::ScopedFrameResourceContext> frameResources;
+						if (NLS::Render::DriverRendererAccess::GetFrameContextSlotCount(m_driver) != 0u)
 							frameResources.emplace(m_driver, lifecycleSlotIndex);
 					CaptureFrameSlotScope captureFrameSlotScope(GetFrameObjectBindingProvider(), lifecycleSlotIndex, bindCaptureFrame);
 					SetActivePreparedPassBindingSet(BaseSceneRenderer::GetPreparedPassBindingSetPlaceholder());
@@ -372,7 +375,13 @@ namespace NLS::Engine::Rendering
 						", skybox=" + std::to_string(drawables->skyboxes.size()));
 				}
 
-					const auto opaquePso = CreateSceneDefaultPipelineState(*this);
+                auto opaquePso = CreateSceneDefaultPipelineState(*this);
+                if (const auto cull = drawables->viewOptions.forwardCullFace)
+                {
+                    opaquePso.culling = true;
+                    opaquePso.cullFace = *cull;
+                }
+
 					const auto skyboxPso = CreateSceneSkyboxPipelineState(*this);
 					uint64_t opaqueDrawCount = 0u;
 					uint64_t decalDrawCount = 0u;
@@ -387,7 +396,7 @@ namespace NLS::Engine::Rendering
 							++opaqueDrawCount;
 					}
 
-					auto decalOverrides = NLS::Render::Resources::MaterialPipelineStateOverrides{};
+					auto decalOverrides = NLS::Render::MaterialPipelineStateOverrides{};
 					decalOverrides.depthWrite = false;
 					for (const auto& entry : drawables->decals)
 					{
@@ -410,7 +419,7 @@ namespace NLS::Engine::Rendering
 							++skyboxDrawCount;
 					}
 
-					auto transparentOverrides = NLS::Render::Resources::MaterialPipelineStateOverrides{};
+					auto transparentOverrides = NLS::Render::MaterialPipelineStateOverrides{};
 					transparentOverrides.depthWrite = false;
 					for (const auto& entry : drawables->transparents)
 					{
@@ -427,12 +436,40 @@ namespace NLS::Engine::Rendering
 								++transparentDrawCount;
                             }
 					}
+
+                    if (const auto& wire = drawables->viewOptions.forwardWireMaterial)
+                    {
+                        auto overrides = BuildSceneWireframeOverlayOverrides();
+                        overrides.culling = false;
+                        overrides.blending = wire->IsBlendable();
+                        for (const auto& entry : drawables->opaques)
+                        {
+                            PreparedRecordedDraw overlay;
+                            const auto depth = Render::EComparaisonAlgorithm::LESS_EQUAL;
+                            if (!CaptureThreadedPreparedDraw(entry.second, *wire, overrides, depth, "Forward", overlay))
+                                continue;
+                            if (QueueThreadedRecordedDraw(std::move(overlay), *recordedDrawCommands))
+                                ++transparentDrawCount;
+                        }
+                    }
+
 					SetActivePreparedPassBindingSet(nullptr);
 
 					snapshot.visibleOpaqueDrawCount = opaqueDrawCount;
 					snapshot.visibleDecalDrawCount = decalDrawCount;
 					snapshot.visibleSkyboxDrawCount = skyboxDrawCount;
 					snapshot.visibleTransparentDrawCount = transparentDrawCount;
+                for (const auto& readback : packet.postSubmitTextureReadbacks)
+                {
+                    if (!readback.state)
+                        continue;
+                    std::lock_guard lock(readback.state->mutex);
+                    if (auto& stats = readback.state->sceneDrawStats)
+                    {
+                        *stats = GetLastDrawCallOptimizationStats();
+                        stats->submittedSceneDrawCount = opaqueDrawCount + decalDrawCount + skyboxDrawCount + transparentDrawCount;
+                    }
+                }
 					// The rendered draw list is this frame's largest payload and the
 					// builder holds its only remaining owner, so both hops move instead
 					// of copying the whole command vector twice.
@@ -442,20 +479,25 @@ namespace NLS::Engine::Rendering
 							snapshot.recordedDrawCommands.push_back(std::move(command));
 					recordedDrawCommands->clear();
 
-					auto package = NLS::Render::Context::BuildRenderScenePackage(
+					auto package = NLS::Render::BuildRenderScenePackage(
 						packet,
 						std::move(snapshot),
-						NLS::Render::Context::RenderScenePackageBuildMode::SkipDefaultPassInputs);
-					NLS::Render::FrameGraph::CompileAndApplyPreparedForwardLightGridSceneExecution(
+						NLS::Render::RenderScenePackageBuildMode::SkipDefaultPassInputs);
+					NLS::Render::CompileAndApplyPreparedForwardLightGridSceneExecution(
 						package,
 						lightGridContext);
-					NLS::Render::FrameGraph::FinalizePreparedForwardScenePackage(
+					NLS::Render::FinalizePreparedForwardScenePackage(
 						package,
 						frozenFrame.descriptor);
 						AppendParticleScenePass(package,frozenFrame,drawables->particles);
 						AppendSpriteScenePass(package,frozenFrame,drawables->sprites);
-                        AppendDistanceFieldScenePass(package,frozenFrame,GetDistanceFieldDebugSettings(),packet.frameId);
-						NLS::Render::Context::DriverRendererAccess::PrepareSwapchainSceneOutput(m_driver, package);
+                        AppendDistanceFieldScenePass(package,frozenFrame,distanceFieldDebug,packet.frameId,distanceFieldSamplingRequired);
+						NLS::Render::DriverRendererAccess::PrepareSwapchainSceneOutput(m_driver, package);
+					// RDG parity probe: same seam as the deferred path. The
+					// forward plan is complete here, so this is the only point
+					// that sees the finished pass list. It allocates nothing and
+					// never changes the frame.
+					NLS::Render::ReportRdgParityForPackage(package);
 					return package;
 				});
 		}
@@ -467,7 +509,7 @@ namespace NLS::Engine::Rendering
 		DrawRegisteredPasses();
 	}
 
-	void ForwardSceneRenderer::DrawOpaques(NLS::Render::Data::PipelineState pso)
+	void ForwardSceneRenderer::DrawOpaques(NLS::Render::PipelineState pso)
 	{
 		NLS_PROFILE_SCOPE();
 		const auto& scene = GetDescriptor<ForwardSceneDescriptor>();
@@ -481,7 +523,7 @@ namespace NLS::Engine::Rendering
 		}
 	}
 
-	void ForwardSceneRenderer::DrawSkyboxes(NLS::Render::Data::PipelineState pso)
+	void ForwardSceneRenderer::DrawSkyboxes(NLS::Render::PipelineState pso)
 	{
 		NLS_PROFILE_SCOPE();
 		const auto& scene = GetDescriptor<ForwardSceneDescriptor>();
@@ -506,12 +548,12 @@ namespace NLS::Engine::Rendering
 		}
 	}
 
-	void ForwardSceneRenderer::DrawDecals(NLS::Render::Data::PipelineState pso)
+	void ForwardSceneRenderer::DrawDecals(NLS::Render::PipelineState pso)
 	{
 		NLS_PROFILE_SCOPE();
 		const auto& scene = GetDescriptor<ForwardSceneDescriptor>();
 
-		NLS::Render::Resources::MaterialPipelineStateOverrides decalOverrides;
+		NLS::Render::MaterialPipelineStateOverrides decalOverrides;
 		decalOverrides.depthWrite = false;
 
 		for (const auto& entry : scene.drawables->decals)
@@ -523,12 +565,12 @@ namespace NLS::Engine::Rendering
 		}
 	}
 
-	void ForwardSceneRenderer::DrawTransparents(NLS::Render::Data::PipelineState pso)
+	void ForwardSceneRenderer::DrawTransparents(NLS::Render::PipelineState pso)
 	{
 		NLS_PROFILE_SCOPE();
 		const auto& scene = GetDescriptor<ForwardSceneDescriptor>();
 
-		NLS::Render::Resources::MaterialPipelineStateOverrides transparentOverrides;
+		NLS::Render::MaterialPipelineStateOverrides transparentOverrides;
 		transparentOverrides.depthWrite = false;
 
 		for (const auto& entry : scene.drawables->transparents)

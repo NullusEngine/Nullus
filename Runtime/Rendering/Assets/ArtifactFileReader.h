@@ -20,7 +20,7 @@
 #include <Windows.h>
 #endif
 
-namespace NLS::Render::Assets::Detail
+namespace NLS::Render
 {
 struct ArtifactFileReadRange
 {
@@ -61,9 +61,9 @@ class ArtifactFileReader
 public:
     explicit ArtifactFileReader(const std::filesystem::path& path)
     {
-        if (NLS::Core::Assets::HasContentMounts())
+        if (NLS::Core::HasContentMounts())
         {
-            if (auto resolved = NLS::Core::Assets::ContentSourceTable::Get().ResolveContentPath(path);
+            if (auto resolved = NLS::Core::ContentSourceTable::Get().ResolveContentPath(path);
                 resolved.has_value())
             {
                 if (const auto size = resolved->source->GetSize(resolved->relativePath);
@@ -207,7 +207,7 @@ public:
     }
 
 private:
-    std::shared_ptr<const NLS::Core::Assets::IContentSource> m_source;
+    std::shared_ptr<const NLS::Core::IContentSource> m_source;
     std::string m_sourceKey;
 #if defined(_WIN32)
     ScopedFileHandle m_file;
@@ -233,9 +233,9 @@ private:
 
     inline std::optional<uint64_t> GetArtifactFileSize(const std::filesystem::path& path)
     {
-        if (NLS::Core::Assets::HasContentMounts())
+        if (NLS::Core::HasContentMounts())
         {
-            if (const auto size = NLS::Core::Assets::ContentSourceTable::Get().GetSize(path);
+            if (const auto size = NLS::Core::ContentSourceTable::Get().GetSize(path);
                 size.has_value())
             {
                 return size;
@@ -287,8 +287,8 @@ inline std::optional<ArtifactFileMapping> MapArtifactFileReadOnly(
 
     // Packaged content has no filesystem path to map. Fall back to a bounded
     // read so callers that only need a read-only view still work.
-    if (NLS::Core::Assets::HasContentMounts() &&
-        NLS::Core::Assets::ContentSourceTable::Get().Exists(path))
+    if (NLS::Core::HasContentMounts() &&
+        NLS::Core::ContentSourceTable::Get().Exists(path))
     {
         auto bytes = std::make_shared<std::vector<uint8_t>>();
         if (!ReadArtifactFileBytes(path, *bytes, cancellationFlag) ||

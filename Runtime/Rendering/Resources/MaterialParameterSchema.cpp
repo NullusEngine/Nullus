@@ -5,7 +5,7 @@
 #include <set>
 #include <Json/json.hpp>
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
 std::string SerializeMaterialShaderInterface(const MaterialShaderInterface& shaderInterface)
 {

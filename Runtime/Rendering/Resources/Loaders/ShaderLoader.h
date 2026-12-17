@@ -4,14 +4,16 @@
 
 #include <string>
 
-namespace NLS::Render::Resources::Loaders
+namespace NLS::Render
 {
+    struct ShaderArtifact;
 	/**
 	* Handle the Shader creation and destruction
 	*/
 	class NLS_RENDER_API ShaderLoader
 	{
 	public:
+        static Shader* CreateFromArtifact(const ShaderArtifact& artifact, const std::string& path);
 		/**
 		* Disabled constructor
 		*/
@@ -30,9 +32,9 @@ namespace NLS::Render::Resources::Loaders
 				Shader& shader,
 				const std::string& filePath,
 				const std::string& projectAssetsPath,
-				ShaderCompiler::ShaderTargetPlatform targetPlatform,
+				ShaderTargetPlatform targetPlatform,
 				uint64_t keywordHash,
-				const std::vector<ShaderCompiler::ShaderMacroDefinition>& macros);
+				const std::vector<ShaderMacroDefinition>& macros);
 			static void SetDefaultProjectAssetsPath(const std::string& p_projectAssetsPath);
 		static void SetTrustedBuiltInShaderEngineAssetsPath(const std::string& p_engineAssetsPath);
 		static std::string ResolveTrustedBuiltInEngineShaderPath(const std::string& p_fileName);
@@ -64,7 +66,5 @@ namespace NLS::Render::Resources::Loaders
 		static Shader* CreateHLSLShaderAsset(
 			const std::string& p_filePath,
 			const std::string& p_projectAssetsPath = {});
-
-		static std::string __FILE_TRACE;
 	};
 }

@@ -1,16 +1,21 @@
 #pragma once
 
+#include "UI/UIDef.h"
+#include "UI/Layout/UICommon.h"
+
 #include <cstddef>
-#include <functional>
-#include <limits>
+#include <cstdint>
 #include <span>
 #include <string>
 #include <vector>
 
-#include "UI/Controls/Control.h"
-
-namespace NLS::UI::Controls
+namespace NLS::UI
 {
+// What a collection's toolbar or context menu asks it to do.
+//
+// An enum rather than a set of separate entry points because a host has to be able to queue the action before
+// it has the data to carry it out: a menu item is chosen, then a dialog fills in what it needs, then it runs. The
+// command struct below is the queue's element.
 enum class CollectionAction
 {
     Add,
@@ -27,16 +32,22 @@ enum class CollectionAction
     CollapseAll
 };
 
+// One queued command.
 struct CollectionCommand
 {
     CollectionAction action = CollectionAction::Add;
     std::vector<size_t> indices;
-    // A gap in the original ordering, in [0, count]. Selected elements are
-    // removed before inserting at that gap. This also supports block moves.
+    // A gap in the original ordering, in [0, count]. Selected elements are removed before inserting at that gap,
+    // which is also what makes a block move expressible as one command.
     size_t insertion = 0;
     size_t size = 0;
 };
 
+// What running a command did.
+//
+// `revision` is bumped on a change so a caller can tell whether the collection it drew last frame is the one it
+// has now, and skip re-reading it. Without it every host would compare the contents itself, which is the work
+// this type exists to save.
 struct CollectionCommandResult
 {
     bool changed = false;
@@ -46,76 +57,80 @@ struct CollectionCommandResult
     std::string error;
 };
 
+// The interaction state of a collection view: what is selected, what is being dragged, and how tall each row
+// currently is.
+//
+// The row heights are kept here rather than recomputed by the view because a drag has to animate: a row that was
+// just picked up is taller than the one above it for a few frames, and a view that recomputed heights each frame
+// could not express that.
 struct CollectionState
 {
     bool expanded = false;
     bool focused = false;
     std::vector<size_t> selection;
-    size_t anchor = 0, current = 0;
-    bool pressedHandle = false, dragging = false;
-    ImVec2 pressPosition{};
+    size_t anchor = 0;
+    size_t current = 0;
+    bool pressedHandle = false;
+    bool dragging = false;
+    // Where the press that started the drag landed, in the collection's own coordinates. Kept so a drag can be
+    // told from a click by distance rather than by whether the pointer moved at all -- a press that jitters by a
+    // pixel is still a click.
+    NLS::Maths::Vector2 pressPosition {};
     std::vector<size_t> dragged;
     size_t insertion = 0;
-    uint64_t revision = 0, dataRevision = 0;
+    uint64_t revision = 0;
+    uint64_t dataRevision = 0;
     size_t count = 0;
-    float width = 0, scale = 0;
-    std::vector<float> heights, offsets, animatedOffsets;
+    std::vector<float> heights;
+    std::vector<float> offsets;
+    std::vector<float> animatedOffsets;
     int requestedSize = 0;
     bool editingSize = false;
     std::string error;
 };
 
+// What a collection view is told to show, separate from what it is doing.
 struct CollectionOptions
 {
     std::string label;
     std::string tooltip;
     size_t count = 0;
     size_t primaryCount = 0;
-    uint64_t revision = 0;
-    uint64_t dataRevision = 0;
     bool mixedSize = false;
     bool readOnly = false;
     bool fixedSize = false;
-    bool reorderable = true;
-    bool multiSelect = true;
-    bool overMultiEditLimit = false;
-    size_t multiEditLimit = 0;
-    size_t maximumSize = static_cast<size_t>((std::numeric_limits<int>::max)());
-    float scale = 1;
-    float width = 0;
-    float elementLabelWidth = 90;
 };
 
-struct CollectionCallbacks
-{
-    // Row callbacks draw values only. Composite rows draw their own foldout
-    // label; scalar rows receive a standard "Element N" label from the host.
-    std::function<bool(size_t)> composite;
-    std::function<ControlResult(size_t, float)> drawElement;
-    std::function<CollectionCommandResult(const CollectionCommand&)> execute;
-    // Optional domain drop adapter. It is called on the list header/body item
-    // and owns payload validation. It never survives the current draw.
-    std::function<CollectionCommandResult()> drop;
-    std::function<bool(CollectionAction)> available;
-    std::function<void()> drawMenu;
-};
+// Applies one click or shift-click to the selection.
+//
+// The rules are the ordinary list rules, and each is a case that a list without it gets wrong:
+//
+//   `toggle` adds the index to the selection or removes it, and moves the anchor to it. Ctrl-clicking a second
+//   row must not clear the first.
+//   `range` selects from the anchor to the index. With neither modifier it clears first, so a range never
+//   extends a previous unrelated selection.
+//   Neither means a plain click: one row, and the anchor moves there.
+//
+// The selection is kept sorted and deduplicated whatever path produced it, because a view that hit-tests and a
+// host that reads the selection both assume an ordered set. A range that overlaps an existing selection would
+// otherwise push the same index twice.
+//
+// An index past `count` is ignored rather than clamped: a click below the last row is not a click on the last
+// row.
+NLS_UI_API void SelectCollectionRow(
+    CollectionState& state,
+    size_t index,
+    size_t count,
+    bool toggle,
+    bool range);
 
-struct CollectionPalette
-{
-    ImU32 background, header, footer, border, selection, selectionInactive, handle, insertion;
-};
-
-struct CollectionGeometry
-{
-    float header = 18, headerGap = 3, row = 21, footer = 20;
-    float handle = 20, padding = 6, sizeWidth = 48, top = 4, bottom = 4;
-};
-
-NLS_UI_API CollectionPalette GetCollectionPalette(bool dark);
-NLS_UI_API CollectionGeometry GetCollectionGeometry(float scale, float fontHeight);
-NLS_UI_API void SelectCollectionRow(CollectionState& state, size_t index, size_t count, bool toggle, bool range);
-NLS_UI_API std::vector<size_t> CollectionMoveOrder(size_t count, std::span<const size_t> selected, size_t insertion);
-NLS_UI_API void SynchronizeCollection(CollectionState& state, const CollectionOptions& options);
-NLS_UI_API ControlResult Collection(const char* id, CollectionState& state, const CollectionOptions& options,
-                                    const CollectionCallbacks& callbacks);
-} // namespace NLS::UI::Controls
+// The order the collection's elements end up in after moving `selected` to the gap `insertion`.
+//
+// Returns the new index for each position, or an empty vector when the move is impossible -- an insertion past
+// the end, or a selection that names the same index twice. Empty rather than a best guess because a caller
+// handed a new order it cannot verify would reorder the user's data on a malformed command.
+[[nodiscard]] NLS_UI_API std::vector<size_t> CollectionMoveOrder(
+    size_t count,
+    std::span<const size_t> selected,
+    size_t insertion);
+} // namespace NLS::UI

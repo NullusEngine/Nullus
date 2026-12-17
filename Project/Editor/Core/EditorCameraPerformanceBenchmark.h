@@ -9,8 +9,12 @@
 
 #include <Rendering/Data/FrameInfo.h>
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
+	// Test captures can choose a short camera route that keeps the scene visible.
+	double ParseEditorCameraPerformanceForwardStep(const char* value);
+	double GetEditorCameraPerformanceForwardStep();
+
     struct EditorCameraPerformanceMetadata
     {
         std::string configuration;
@@ -26,6 +30,9 @@ namespace NLS::Editor::Core
         uint32_t viewportWidth = 0u;
         uint32_t viewportHeight = 0u;
         double cameraForwardStep = 0.1;
+        std::string viewMode = "isolated";
+        std::string editorState;
+        std::string initialSceneCamera;
     };
 
     struct EditorCameraPerformanceTelemetry
@@ -64,7 +71,7 @@ namespace NLS::Editor::Core
         uint64_t objectDataOverflowCount = 0u;
         uint64_t deviceLostCount = 0u;
         uint64_t unsafeGpuQuarantineCount = 0u;
-        Render::Data::LargeSceneTelemetry largeScene;
+        Render::LargeSceneTelemetry largeScene;
     };
 
     struct EditorCameraPerformanceSummary

@@ -1,7 +1,7 @@
 #pragma once
 #include "EditorShortcutContext.h"
 
-namespace NLS::Editor::Shortcuts
+namespace NLS::Editor
 {
 struct EditorInputRoute
 {

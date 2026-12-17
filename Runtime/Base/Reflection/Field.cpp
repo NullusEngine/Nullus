@@ -8,6 +8,7 @@
 
 #include "Field.h"
 #include "Method.h"
+#include "RuntimeMetaProperties.h"
 
 namespace NLS::meta
 {
@@ -92,8 +93,11 @@ namespace NLS::meta
 
     bool Field::SetValue(Variant &instance, const Variant &value) const
     {
-        // read only?
-        if (IsValid( ) && m_setter && !instance.IsConst( ))
+        // A setter reads the Variant through the field's own type, so a
+        // mismatched Variant would be reinterpreted rather than converted.
+        // Reject it here instead of reporting a successful write.
+        if (IsValid( ) && m_setter && !instance.IsConst( ) && value.IsValid( ) &&
+            value.GetType( ) == GetType( ))
         {
             m_setter->SetValue( instance, value );
 
@@ -101,5 +105,12 @@ namespace NLS::meta
         }
 
         return false;
+    }
+
+    std::string_view Field::GetDisplayName(void) const
+    {
+        if (const auto *display = GetMeta( ).GetProperty<DisplayName>( ))
+            return display->value;
+        return m_name;
     }
 }

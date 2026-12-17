@@ -50,6 +50,7 @@ Windows 模板使用 `App/Win64_RelWithDebInfo_Runtime_Shared`，需要 `Game.ex
 | `startScene` | 项目相对路径，作为依赖收集根和 Player 启动场景 |
 | `keepAssetPaths` | 为运行时动态加载的资源显式保留路径、目录前缀或 GUID |
 | `assetPackSelections` | 在基础包之外选择资源包及变体 |
+| `rawAssetExtensions` | 为旧式读取器松散复制文件；已注册运行时 Artifact 路径的资产始终作为 Artifact 打包 |
 | `target.maxTextureSize` | 纹理尺寸上限；0 保留源尺寸，Cook 按二次幂策略处理 |
 | `target.textureFormatPolicy` | Shipping 使用 `target-native`；`passthrough` 仅用于验证配置 |
 | `playerTemplatePath` / `--player` | 预构建 Player 模板目录 |
@@ -68,6 +69,8 @@ build/bin/RelWithDebInfo/NullusBuild.exe validate --package Dist/MyGame
 将 `Dist/MyGame` 替换为构建报告给出的实际成品目录或 ZIP。退出码为 0 表示该命令成功，1 表示构建或校验失败，2 表示参数错误。成功报告写入 `BuildReport.json`；失败报告记录阶段和诊断，不应把残留目录作为成功交付。
 
 成品包含产品可执行文件、运行库、`Player.info`、运行时清单和 `base.npak` 等内容包。C# 脚本从项目 `Assets/**/*.cs` 编译项目专用程序集；不会把模板中的样本游戏脚本当作项目代码。`Player.info` 记录目标、引擎版本、内容包和输入哈希，运行时检查兼容性后挂载资源。
+
+NXML 和 NSS 会被导入并 Cook 成 Artifact，再由运行时清单解析加载。即使在 `rawAssetExtensions` 中列出 `.nxml` 或 `.nss`，这些带运行时加载能力的资产也不会作为松散源文件复制到 Player；编辑和重新构建仍需在项目源目录保留它们。
 
 在成品目录运行产品程序的 `--package-self-test` 可校验资源包、清单、启动场景和脚本载荷。该检查不替代可见画面、真实输入、脚本行为或 GPU 功能验收。按目标平台分别测试，并确认成品脱离项目 `Library/` 后仍可启动。
 

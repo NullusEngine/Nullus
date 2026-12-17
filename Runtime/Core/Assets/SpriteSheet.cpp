@@ -9,7 +9,7 @@
 #include <map>
 #include <unordered_set>
 
-namespace NLS::Core::Assets
+namespace NLS::Core
 {
 namespace
 {
@@ -36,6 +36,7 @@ bool ValidateSlices(std::span<const SpriteSliceDefinition> slices, std::string& 
             !std::isfinite(slice.pivot[0]) || !std::isfinite(slice.pivot[1]) ||
             slice.pivot[0] < 0 || slice.pivot[0] > 1 || slice.pivot[1] < 0 || slice.pivot[1] > 1)
             error = "Sprite slice requires positive PPU and a normalized pivot";
+        else if (!ValidateSpriteOutlineSettings(slice.physics,slice.width,slice.height,error)) {}
         else continue;
         error = "Slice " + std::to_string(index) + ": " + error;
         return false;
@@ -65,17 +66,25 @@ std::string SerializeSpriteSlices(std::span<const SpriteSliceDefinition> slices,
 {
     if (!ValidateSlices(slices,error)) return {};
     const bool bordered=std::any_of(slices.begin(),slices.end(),[](const auto& slice){return slice.border!=std::array<uint32_t,4>{};});
+    const bool extended=std::any_of(slices.begin(),slices.end(),[](const auto& slice){return slice.alpha!=SpriteAlphaSettings{};});
+    const bool physics=std::any_of(slices.begin(),slices.end(),[](const auto& slice){return slice.physics!=SpriteOutlineSettings{};});
     auto values = nlohmann::json::array();
     for (const auto& slice : slices)
     {
         values.push_back({{"id",Guid::TryParse(slice.id)->ToString()},{"name",slice.name},
             {"x",slice.x},{"y",slice.y},{"width",slice.width},{"height",slice.height},
             {"pivot",slice.pivot},{"pixelsPerUnit",slice.pixelsPerUnit}});
-        if(bordered)values.back()["border"]=slice.border;
+        if(bordered||extended||physics)values.back()["border"]=slice.border;
+        if(extended||physics)values.back()["alpha"]={{"trim",slice.alpha.trim},{"tight",slice.alpha.tight},{"threshold",slice.alpha.threshold}};
+        if(physics)
+        {
+            const auto settings=SerializeSpriteOutlineSettings(slice.physics,error);if(settings.empty())return {};
+            values.back()["physics"]=nlohmann::json::parse(settings);
+        }
     }
     try
     {
-        auto text = nlohmann::json{{"version",bordered?SpriteSliceMetadataVersion:1},{"sprites",std::move(values)}}.dump();
+        auto text = nlohmann::json{{"version",physics?SpriteSliceMetadataVersion:extended?3:bordered?2:1},{"sprites",std::move(values)}}.dump();
         if (text.size() > MaxMetadataBytes) { error = "Sprite slice metadata exceeds 16 MiB"; return {}; }
         error.clear(); return text;
     }
@@ -87,7 +96,7 @@ std::optional<std::vector<SpriteSliceDefinition>> DeserializeSpriteSlices(std::s
     if (text.size() > MaxMetadataBytes) { error = "Sprite slice metadata exceeds 16 MiB"; return {}; }
     const auto json = nlohmann::json::parse(text.begin(),text.end(),nullptr,false);
     uint32_t version = 0;
-    if (!json.is_object() || !ReadU32(json,"version",version) || (version!=1&&version!=SpriteSliceMetadataVersion) ||
+    if (!json.is_object() || !ReadU32(json,"version",version) || version<1 || version>SpriteSliceMetadataVersion ||
         !json.contains("sprites") || !json["sprites"].is_array() || json["sprites"].size() > MaxSpriteSlices)
     { error = "Invalid Sprite slice metadata or unsupported version"; return {}; }
     std::vector<SpriteSliceDefinition> result;
@@ -117,6 +126,23 @@ std::optional<std::vector<SpriteSliceDefinition>> DeserializeSpriteSlices(std::s
                 {error="Sprite borders must be nonnegative integer pixels";return {};}
                 slice.border[i]=value.get<uint32_t>();
             }
+        }
+        if(version>=3)
+        {
+            if(!item.contains("alpha")||!item["alpha"].is_object())
+            {error="Sprite v3 slices require alpha geometry settings";return {};}
+            const auto& alpha=item["alpha"];uint32_t threshold=0;
+            if(!alpha.contains("trim")||!alpha["trim"].is_boolean()||
+                !alpha.contains("tight")||!alpha["tight"].is_boolean()||!ReadU32(alpha,"threshold",threshold)||threshold>255)
+            {error="Sprite alpha geometry requires trim/tight booleans and a threshold from 0 to 255";return {};}
+            slice.alpha={alpha["trim"].get<bool>(),alpha["tight"].get<bool>(),uint8_t(threshold)};
+        }
+        if(version>=4)
+        {
+            if(!item.contains("physics")){error="Sprite v4 slices require physics outline settings";return {};}
+            const auto settings=DeserializeSpriteOutlineSettings(item["physics"].dump(),error);
+            if(!settings)return {};
+            slice.physics=*settings;
         }
         result.push_back(std::move(slice));
     }
@@ -231,7 +257,7 @@ std::optional<std::vector<SpriteSliceDefinition>> GenerateAlphaSpriteSlices(
 
 std::optional<std::vector<SpriteArtifact>> BuildSpriteArtifacts(const AssetMeta& meta,
     uint32_t sourceWidth,uint32_t sourceHeight,const std::string& textureSubAssetKey,
-    const std::string& name,std::string& error)
+    const std::string& name,std::string& error,std::span<const uint8_t> sourceRgba)
 {
     error.clear();
     if (!IsSpriteTexture(meta)) return std::vector<SpriteArtifact>{};
@@ -240,7 +266,7 @@ std::optional<std::vector<SpriteArtifact>> BuildSpriteArtifacts(const AssetMeta&
     std::transform(mode.begin(),mode.end(),mode.begin(),[](unsigned char c){return char(std::tolower(c));});
     if (mode == "single")
     {
-        const auto sprite = BuildSingleSpriteArtifact(meta,sourceWidth,sourceHeight,textureSubAssetKey,name,error);
+        auto sprite = BuildSingleSpriteArtifact(meta,sourceWidth,sourceHeight,textureSubAssetKey,name,error,sourceRgba);
         if (!sprite) return {};
         return std::vector<SpriteArtifact>{*sprite};
     }
@@ -262,6 +288,8 @@ std::optional<std::vector<SpriteArtifact>> BuildSpriteArtifacts(const AssetMeta&
         sprite.pivot = slice.pivot; sprite.pixelsPerUnit = slice.pixelsPerUnit;
         sprite.border=slice.border;
         if (!sprite.Validate(error)) { error = "Sprite " + slice.name + ": " + error; return {}; }
+        if (!BuildSpriteAlphaGeometry(sprite,slice.alpha,sourceRgba,error)) { error = "Sprite " + slice.name + ": " + error; return {}; }
+        if (!BuildSpritePhysicsOutline(sprite,slice.physics,sourceRgba,error)) { error = "Sprite " + slice.name + ": " + error; return {}; }
         sprites.push_back(std::move(sprite));
     }
     return sprites;
@@ -269,9 +297,9 @@ std::optional<std::vector<SpriteArtifact>> BuildSpriteArtifacts(const AssetMeta&
 
 bool AppendSpriteArtifacts(ArtifactWriteRequest& request,const AssetMeta& meta,
     uint32_t sourceWidth,uint32_t sourceHeight,const std::string& textureSubAssetKey,
-    const std::string& name,std::string& error)
+    const std::string& name,std::string& error,std::span<const uint8_t> sourceRgba)
 {
-    const auto sprites = BuildSpriteArtifacts(meta,sourceWidth,sourceHeight,textureSubAssetKey,name,error);
+    const auto sprites = BuildSpriteArtifacts(meta,sourceWidth,sourceHeight,textureSubAssetKey,name,error,sourceRgba);
     if (!sprites) return false;
     std::unordered_set<std::string> keys;
     for (const auto& artifact : request.artifacts) keys.insert(artifact.subAssetKey);
@@ -288,5 +316,72 @@ bool AppendSpriteArtifacts(ArtifactWriteRequest& request,const AssetMeta& meta,
     request.artifacts.insert(request.artifacts.end(),std::make_move_iterator(pending.begin()),std::make_move_iterator(pending.end()));
     if(IsSpriteTexture(meta))request.dependencies.push_back({AssetDependencyKind::PostprocessorVersion,SpriteCompilerDependency,SpriteCompilerVersion});
     error.clear(); return true;
+}
+
+bool ReadSingleSpriteAlphaSettings(const AssetMeta& meta,SpriteAlphaSettings& settings,std::string& error)
+{
+    settings={};error.clear();
+    for(const auto& [key,value]:std::initializer_list<std::pair<const char*,bool*>>{
+        {"SPRITE_TRIM_TRANSPARENT",&settings.trim},{"SPRITE_TIGHT_MESH",&settings.tight}})
+    {
+        const auto found=meta.settings.find(key);if(found==meta.settings.end())continue;
+        if(found->second=="true"||found->second=="1")*value=true;
+        else if(found->second!="false"&&found->second!="0")
+        {error=std::string("Invalid Sprite alpha setting: ")+key;return false;}
+    }
+    if(const auto found=meta.settings.find("SPRITE_ALPHA_THRESHOLD");found!=meta.settings.end())
+    {
+        try
+        {
+            size_t count=0;const auto value=std::stoul(found->second,&count);
+            if(count!=found->second.size()||value>255)throw std::invalid_argument("threshold");
+            settings.threshold=uint8_t(value);
+        }
+        catch(const std::exception&){error="Sprite alpha threshold must be an integer from 0 to 255";return false;}
+    }
+    return true;
+}
+
+bool BuildSpriteAlphaGeometry(SpriteArtifact& sprite,const SpriteAlphaSettings& settings,
+    std::span<const uint8_t> sourceRgba,std::string& error)
+{
+    if(!sprite.Validate(error))return false;
+    if(!settings.trim&&!settings.tight)
+    {sprite.trim.reset();sprite.hasTightMesh=false;sprite.meshPatches.clear();return true;}
+    const auto pixels=uint64_t(sprite.sourceWidth)*sprite.sourceHeight;
+    if(pixels>64ull*1024*1024||sourceRgba.size()!=pixels*4)
+    {error="Sprite alpha geometry requires the complete original RGBA image (at most 64 million pixels)";return false;}
+    uint32_t left=sprite.width,top=sprite.height,right=0,bottom=0;
+    std::vector<SpritePixelRect> mesh;
+    // Merge identical runs on consecutive rows. This exact tessellation keeps
+    // holes and disconnected regions, without a convex hull filling them in.
+    std::map<std::pair<uint32_t,uint32_t>,size_t> previous;
+    for(uint32_t row=0;row<sprite.height;++row)
+    {
+        std::map<std::pair<uint32_t,uint32_t>,size_t> current;
+        const auto opaque=[&](uint32_t column)
+        {return sourceRgba[(size_t(sprite.y+row)*sprite.sourceWidth+sprite.x+column)*4+3]>settings.threshold;};
+        for(uint32_t column=0;column<sprite.width;)
+        {
+            if(!opaque(column)){++column;continue;}
+            const auto start=column;
+            while(column<sprite.width&&opaque(column))++column;
+            left=std::min(left,start);right=std::max(right,column);top=std::min(top,row);bottom=row+1;
+            if(!settings.tight)continue;
+            const auto key=std::make_pair(start,column-start);
+            if(const auto found=previous.find(key);found!=previous.end())
+            {++mesh[found->second][3];current.emplace(key,found->second);}
+            else
+            {
+                if(mesh.size()==MaxSpriteMeshPatches)
+                {error="Sprite tight mesh exceeds 65,536 quads; use Full Rect or simplify the source alpha";return false;}
+                current.emplace(key,mesh.size());mesh.push_back({start,row,column-start,1});
+            }
+        }
+        previous=std::move(current);
+    }
+    sprite.trim=settings.trim?std::optional<SpritePixelRect>(right?SpritePixelRect{left,top,right-left,bottom-top}:SpritePixelRect{}):std::nullopt;
+    sprite.hasTightMesh=settings.tight;sprite.meshPatches=std::move(mesh);
+    return sprite.Validate(error);
 }
 }

@@ -18,7 +18,7 @@
 
 namespace NLS::meta { class Type; class Variant; }
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 inline constexpr const char* kModelFbxIgnoreTexturedNeutralDiffuseTintSetting =
     "MODEL_FBX_IGNORE_TEXTURED_NEUTRAL_DIFFUSE_TINT";
@@ -45,7 +45,12 @@ struct ModelImporterSettings
     std::string lodGroup = "None";
     bool importMeshLODs = false;
     uint32_t minLOD = 0u;
+    // Highest LOD level the runtime may pick. 0 = no cap; lets a project stop
+    // before the aggressive lowest levels that strip real geometry.
+    uint32_t maxLOD = 0u;
     bool autoComputeLODScreenSize = true;
+    // Generate offline `hlod-proxy:` artifacts for static opaque clusters.
+    bool generateHlodProxies = true;
     double animationSampleRate = 0;
     std::vector<std::string> animationTakes;
     std::string animationTargetSkeleton;
@@ -54,18 +59,30 @@ struct ModelImporterSettings
 ENUM(TextureImporterType) { Default, Sprite, NormalMap, Mask };
 ENUM(SpriteImporterMode) { Single, Multiple };
 
-// Types of the enum fields in the metadata-backed importer draft.
+// Types of the enum fields in the metadata-backed importer draft. The model LOD
+// fields give the Inspector a typed, display-named control instead of the raw
+// serialized key; values still round-trip through the serialized map.
 STRUCT(ImporterSettingsSchema)
 {
     GENERATED_BODY()
     PROPERTY(DisplayName("Distance Field Generation"))
-    NLS::Render::DistanceField::GenerationMode DISTANCE_FIELD_GENERATION = NLS::Render::DistanceField::GenerationMode::Inherit;
+    NLS::Render::GenerationMode DISTANCE_FIELD_GENERATION = NLS::Render::GenerationMode::Inherit;
     PROPERTY(DisplayName("FBX Reader"))
     NLS::Animation::FbxReaderSelection MODEL_FBX_READER = NLS::Animation::FbxReaderSelection::AutodeskWithAssimpFallback;
     PROPERTY(DisplayName("Texture Type"))
     TextureImporterType TEXTURE_TYPE = TextureImporterType::Default;
     PROPERTY(DisplayName("Sprite Mode"))
     SpriteImporterMode SPRITE_MODE = SpriteImporterMode::Single;
+    PROPERTY(DisplayName("Import Mesh LODs"))
+    bool IMPORT_MESH_LODS = false;
+    PROPERTY(DisplayName("Min LOD"))
+    int32_t MIN_LOD = 0;
+    PROPERTY(DisplayName("Max LOD"))
+    int32_t MAX_LOD = 0;
+    PROPERTY(DisplayName("Auto Compute LOD Screen Size"))
+    bool AUTO_COMPUTE_LOD_SCREEN_SIZE = true;
+    PROPERTY(DisplayName("Generate HLOD Proxies"))
+    bool GENERATE_HLOD_PROXIES = true;
 };
 
 struct TexturePlatformOverride
@@ -88,7 +105,7 @@ struct TextureImporterSettings
     std::string filterMode = "bilinear";
     uint32_t maxTextureSize = 2048u;
     std::string resizePolicy = "keep";
-    std::string compressionIntent = "default";
+    std::string compressionIntent = "quick";
     std::string explicitFormat;
     std::vector<TexturePlatformOverride> platformOverrides;
 };
@@ -110,7 +127,7 @@ struct ModelTextureResolutionSettings
 struct ModelTextureExplicitRemapSetting
 {
     std::string sourceStableKey;
-    NLS::Core::Assets::AssetId targetAssetId;
+    NLS::Core::AssetId targetAssetId;
     std::string targetSubAssetKey;
     std::string targetEditorPath;
 };
@@ -137,27 +154,27 @@ std::string StringFromImporterSettings(
     const char* key,
     std::string fallback = {});
 ModelTextureResolutionSettings LoadModelTextureResolutionSettings(
-    const NLS::Core::Assets::AssetMeta& meta);
+    const NLS::Core::AssetMeta& meta);
 void StoreModelTextureResolutionSettings(
-    NLS::Core::Assets::AssetMeta& meta,
+    NLS::Core::AssetMeta& meta,
     const ModelTextureResolutionSettings& settings);
 std::string MakeModelTextureRemapSettingKey(const std::string& stableSourceKey);
 std::vector<ModelTextureExplicitRemapSetting> LoadModelTextureRemapSettings(
-    const NLS::Core::Assets::AssetMeta& meta,
-    NLS::Core::Assets::AssetDiagnostics* diagnostics = nullptr);
+    const NLS::Core::AssetMeta& meta,
+    NLS::Core::AssetDiagnostics* diagnostics = nullptr);
 void StoreModelTextureRemapSetting(
-    NLS::Core::Assets::AssetMeta& meta,
+    NLS::Core::AssetMeta& meta,
     const ModelTextureExplicitRemapSetting& remap);
 void ClearModelTextureRemapSetting(
-    NLS::Core::Assets::AssetMeta& meta,
+    NLS::Core::AssetMeta& meta,
     const std::string& stableSourceKey);
-std::string ComputeModelTextureSettingsFingerprint(const NLS::Core::Assets::AssetMeta& meta);
+std::string ComputeModelTextureSettingsFingerprint(const NLS::Core::AssetMeta& meta);
 ModelImporterSettings ModelImporterSettingsFromSerialized(
     const std::map<std::string, std::string>& settings);
 NLS::meta::Type GetImporterSettingType(const std::string& name);
 std::string ImporterEnumToSettingString(const NLS::meta::Variant& value);
 NLS::meta::Variant ImporterEnumFromSettingString(const NLS::meta::Type& type, std::string_view value);
-NLS::Render::Assets::SceneImportSettings ToSceneImportSettings(const ModelImporterSettings& settings);
-NLS::Render::Assets::SceneImportSettings ToSceneImportSettings(
+NLS::Render::SceneImportSettings ToSceneImportSettings(const ModelImporterSettings& settings);
+NLS::Render::SceneImportSettings ToSceneImportSettings(
     const std::map<std::string, std::string>& settings);
 }

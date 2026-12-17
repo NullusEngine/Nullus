@@ -1,0 +1,49 @@
+# EditorConfig for Nullus. See AGENTS.md (代码排版与格式).
+# C/C++ layout details that EditorConfig cannot express (braces, pointer
+# alignment, include grouping) are governed by .clang-format.
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+indent_style = space
+indent_size = 4
+tab_width = 4
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{c,cpp,cxx,cc,h,hpp,inl,mm}]
+max_line_length = off
+
+[*.{json,jsonc,yaml,yml,xml,csproj,nxml,vfxscript}]
+indent_size = 2
+
+[*.{ts,js,mjs,cjs}]
+indent_size = 2
+
+[*.md]
+indent_size = 2
+trim_trailing_whitespace = false
+
+[*.bat]
+end_of_line = crlf
+
+[ThirdParty/**]
+charset = unset
+end_of_line = unset
+indent_style = unset
+indent_size = unset
+tab_width = unset
+insert_final_newline = unset
+trim_trailing_whitespace = unset
+max_line_length = unset
+
+[**/Gen/**]
+charset = unset
+end_of_line = unset
+indent_style = unset
+indent_size = unset
+tab_width = unset
+insert_final_newline = unset
+trim_trailing_whitespace = unset
+max_line_length = unset

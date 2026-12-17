@@ -5,7 +5,7 @@
 #include <mutex>
 #include <vector>
 
-namespace NLS::Editor::Serialization
+namespace NLS::Editor
 {
 class SerializedObject;
 using SerializedObjectHandle = uint64_t;
@@ -54,4 +54,4 @@ private:
     mutable std::mutex m_mutex;
     std::vector<Entry> m_entries;
 };
-} // namespace NLS::Editor::Serialization
+} // namespace NLS::Editor

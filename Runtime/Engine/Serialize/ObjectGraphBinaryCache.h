@@ -1,24 +1,43 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "Assets/SerializedFile.h"
 #include "Serialize/BinaryBuffer.h"
 #include "Serialize/ObjectGraphDocument.h"
 
-namespace NLS::Engine::Serialize
+namespace NLS::Engine
 {
     class ObjectGraphBinaryCache
     {
     public:
-        static std::vector<uint8_t> Write(const ObjectGraphDocument& document)
+        /// @brief Writes the graph, optionally reporting top-level record extents for a serialized file.
+        /// @param document Object graph in document order.
+        /// @param index Receives file-local object numbers and byte ranges relative to the graph payload.
+        /// @param remap Optional player reference mapping performed as objects are written.
+        /// @param remapAsset Optional mapping for asset strings and reflected resource fields.
+        /// @return Complete graph bytes.
+        static std::vector<uint8_t> Write(
+            const ObjectGraphDocument& document,
+            std::vector<Core::SerializedObjectInfo>* index = nullptr,
+            const std::function<ObjectIdentifier(const ObjectIdentifier&)>& remap = {},
+            const std::function<Core::AssetReference(const Core::AssetReference&)>& remapAsset = {})
         {
-            Writer writer;
+            if (index)
+            {
+                index->clear();
+                index->reserve(document.objects.size());
+            }
+            Writer writer(remap, remapAsset);
             writer.WriteBytes(kMagic, sizeof(kMagic));
             writer.WriteU32(kVersion);
             writer.WriteString(document.format);
@@ -29,10 +48,14 @@ namespace NLS::Engine::Serialize
             if (document.basePrefab.has_value())
                 writer.WriteObjectIdentifier(*document.basePrefab);
 
-            writer.WriteVector(document.objects, [](Writer& output, const ObjectRecord& object)
+            const auto writeObject = [index](Writer& output, const ObjectRecord& object)
             {
+                const auto offset = output.bytes.size();
                 output.WriteObjectRecord(object);
-            });
+                if (index)
+                    index->push_back({object.localIdentifierInFile, 0u, offset, output.bytes.size() - offset});
+            };
+            writer.WriteVector(document.objects, writeObject);
             writer.WriteVector(document.overrides, [](Writer& output, const PatchOperation& operation)
             {
                 output.WritePatchOperation(operation);
@@ -44,6 +67,30 @@ namespace NLS::Engine::Serialize
             return std::move(writer.bytes);
         }
 
+        /// @brief Detects the binary representation of a scene or prefab.
+        /// @param bytes Complete payload or its prefix.
+        /// @return True when the binary graph signature is present.
+        static bool IsBinary(std::span<const uint8_t> bytes)
+        {
+            return bytes.size() >= sizeof(kMagic) && std::memcmp(bytes.data(), kMagic, sizeof(kMagic)) == 0;
+        }
+
+        /// @brief Decodes one range returned by SerializedFileFileStream::ReadObject.
+        /// @param bytes Exact bytes of one top-level record.
+        /// @return Complete record, or no value if the range is invalid.
+        static std::optional<ObjectRecord> ReadRecord(std::span<const uint8_t> bytes)
+        {
+            Reader reader(bytes.data(), bytes.size());
+            ObjectRecord object;
+            if (!reader.ReadObjectRecord(object) || !reader.IsComplete())
+                return std::nullopt;
+            return object;
+        }
+
+        /// @brief Decodes a graph and checks legacy inline entries against the actual records.
+        /// @param data First byte of the graph payload.
+        /// @param size Length of the complete graph in bytes.
+        /// @return Decoded document, or no value for unsupported or malformed input.
         static std::optional<ObjectGraphDocument> Read(const uint8_t* data, const size_t size)
         {
             if (data == nullptr && size != 0u)
@@ -54,7 +101,7 @@ namespace NLS::Engine::Serialize
                 return std::nullopt;
 
             uint32_t version = 0u;
-            if (!reader.ReadU32(version) || version < kMinVersion || version > kVersion)
+            if (!reader.ReadU32(version) || version < kMinVersion || version > kLegacyIndexedVersion)
                 return std::nullopt;
 
             ObjectGraphDocument document;
@@ -72,29 +119,52 @@ namespace NLS::Engine::Serialize
             if (hasBasePrefab)
             {
                 ObjectIdentifier basePrefab;
-                if (!reader.ReadObjectIdentifier(basePrefab) ||
-                    !basePrefab.guid.IsValid())
+                if (!reader.ReadObjectIdentifier(basePrefab) || !basePrefab.IsAsset())
                 {
                     return std::nullopt;
                 }
                 document.basePrefab = std::move(basePrefab);
             }
 
-            if (!reader.ReadVector(document.objects, [](Reader& input, ObjectRecord& object)
-                {
-                    return input.ReadObjectRecord(object);
-                }) ||
-                !reader.ReadVector(document.overrides, [](Reader& input, PatchOperation& operation)
-                {
-                    return input.ReadPatchOperation(operation);
-                }) ||
-                !reader.ReadVector(document.prefabInstances, [](Reader& input, PrefabInstanceRecord& instance)
-                {
-                    return input.ReadPrefabInstance(instance);
-                }))
+            // Only legacy v3 payloads carry an inline index. Validate it while decoding the records.
+            std::span<const uint8_t> entries;
+            if (version == kLegacyIndexedVersion)
             {
-                return std::nullopt;
+                constexpr size_t entrySize = 16u + sizeof(uint64_t) + sizeof(uint32_t);
+                uint32_t count = 0u;
+                if (!reader.ReadU32(count) || count > reader.Remaining() / entrySize || !reader.ReadSpan(count * entrySize, entries))
+                    return std::nullopt;
             }
+
+            Reader legacyIndex(entries.data(), entries.size());
+            const auto readObject = [version, &legacyIndex](Reader& input, ObjectRecord& object)
+            {
+                const auto start = input.Position();
+                if (!input.ReadObjectRecord(object))
+                    return false;
+                if (version != kLegacyIndexedVersion)
+                    return true;
+
+                ObjectId id;
+                uint64_t offset = 0u;
+                uint32_t length = 0u;
+                if (!legacyIndex.ReadObjectId(id) || !legacyIndex.ReadU64(offset) || !legacyIndex.ReadU32(length))
+                    return false;
+                return id == object.id && offset == start && length == input.Position() - start;
+            };
+            if (!reader.ReadVector(document.objects, readObject) || !legacyIndex.IsComplete())
+                return std::nullopt;
+
+            const auto readOverride = [](Reader& input, PatchOperation& operation)
+            {
+                return input.ReadPatchOperation(operation);
+            };
+            const auto readInstance = [version](Reader& input, PrefabInstanceRecord& instance)
+            {
+                return input.ReadPrefabInstance(instance, version);
+            };
+            if (!reader.ReadVector(document.overrides, readOverride) || !reader.ReadVector(document.prefabInstances, readInstance))
+                return std::nullopt;
 
             if (!reader.IsComplete())
                 return std::nullopt;
@@ -102,6 +172,9 @@ namespace NLS::Engine::Serialize
             return document;
         }
 
+        /// @brief Decodes a complete graph payload.
+        /// @param bytes Serialized graph bytes.
+        /// @return Decoded document, or no value for unsupported or malformed input.
         static std::optional<ObjectGraphDocument> Read(const std::vector<uint8_t>& bytes)
         {
             return Read(bytes.data(), bytes.size());
@@ -110,14 +183,22 @@ namespace NLS::Engine::Serialize
     private:
         static constexpr uint8_t kMagic[] = {'N', 'O', 'G', 'C'};
         static constexpr uint32_t kMinVersion = 1u;
-        static constexpr uint32_t kVersion = 1u;
+        static constexpr uint32_t kVersion = 2u;
+        static constexpr uint32_t kLegacyIndexedVersion = 3u;
 
-        class Writer final : public BinaryBufferWriter
+        class Writer final : public Core::BinaryBufferWriter
         {
         public:
+            Writer(const std::function<ObjectIdentifier(const ObjectIdentifier&)>& remap,
+                   const std::function<Core::AssetReference(const Core::AssetReference&)>& remapAsset)
+                : remap(remap)
+                , remapAsset(remapAsset)
+            {
+            }
+
             void WriteString(const std::string& value)
             {
-                BinaryBufferWriter::WriteString(value);
+                Core::BinaryBufferWriter::WriteString(value);
             }
 
             void WriteGuid(const NLS::Guid& guid)
@@ -130,8 +211,9 @@ namespace NLS::Engine::Serialize
                 WriteGuid(object.GetGuid());
             }
 
-            void WriteObjectIdentifier(const ObjectIdentifier& identifier)
+            void WriteObjectIdentifier(const ObjectIdentifier& source)
             {
+                const auto identifier = remap && source.IsAsset() ? remap(source) : source;
                 WriteGuid(identifier.guid);
                 WriteI64(identifier.localIdentifierInFile);
                 WriteI32(static_cast<int32_t>(identifier.fileType));
@@ -146,8 +228,17 @@ namespace NLS::Engine::Serialize
                     callback(*this, value);
             }
 
-            void WritePropertyValue(const PropertyValue& value)
+            void WritePropertyValue(const PropertyValue& value, meta::Type type = {}, const meta::AssetReference* layout = nullptr)
             {
+                if (const auto* fields = remapAsset ? value.ReferenceLayout(type, layout) : nullptr)
+                {
+                    const auto source = value.ReadAssetReference(*fields);
+                    if (!source.Empty())
+                    {
+                        WriteMappedReference(value, *fields, remapAsset(source));
+                        return;
+                    }
+                }
                 WriteU8(static_cast<uint8_t>(value.GetKind()));
                 switch (value.GetKind())
                 {
@@ -175,26 +266,55 @@ namespace NLS::Engine::Serialize
                     WriteObjectIdentifier(value.GetObjectReference());
                     break;
                 case PropertyValue::Kind::Array:
-                    WriteVector(value.GetArray(), [](Writer& output, const PropertyValue& item)
-                    {
-                        output.WritePropertyValue(item);
-                    });
+                    WriteVector(value.GetArray(), [&](Writer& output, const PropertyValue& item)
+                                { output.WritePropertyValue(item, type.GetArrayType(), layout); });
                     break;
                 case PropertyValue::Kind::Object:
                     WriteU32(static_cast<uint32_t>(value.GetObject().size()));
                     for (const auto& [name, item] : value.GetObject())
                     {
                         WriteString(name);
-                        WritePropertyValue(item);
+                        const auto& field = type.GetField(name);
+                        WritePropertyValue(item, field.GetType(), field.GetMeta().GetProperty<meta::AssetReference>());
                     }
                     break;
                 }
             }
 
-            void WritePropertyRecord(const PropertyRecord& property)
+            void WriteMappedReference(const PropertyValue& value, const meta::AssetReference& fields, const Core::AssetReference& target)
             {
-                WriteString(property.name);
-                WritePropertyValue(property.value);
+                if (target.path.empty() || !target.guid.empty())
+                    throw std::invalid_argument("A Player reference requires a serialized file path");
+                WriteU8(static_cast<uint8_t>(value.GetKind()));
+                if (value.GetKind() == PropertyValue::Kind::String)
+                {
+                    WriteString(target.subAssetKey.empty() ? target.path : target.Key());
+                    return;
+                }
+                if (fields.pathField.empty())
+                    throw std::invalid_argument("Reflected reference has no Player path field");
+                const bool hasPath = std::any_of(value.GetObject().begin(), value.GetObject().end(), [&](const auto& field)
+                                                 { return field.first == fields.pathField; });
+                WriteU32(static_cast<uint32_t>(value.GetObject().size() + !hasPath));
+                for (const auto& [name, item] : value.GetObject())
+                {
+                    WriteString(name);
+                    if (name == fields.guidField)
+                        WritePropertyValue(PropertyValue::String({}));
+                    else if (name == fields.pathField)
+                        WritePropertyValue(PropertyValue::String(target.path));
+                    else if (name == fields.subAssetField)
+                        WritePropertyValue(item.GetKind() == PropertyValue::Kind::Integer ?
+                                               PropertyValue::Integer(target.localId) :
+                                               PropertyValue::String(target.subAssetKey));
+                    else
+                        WritePropertyValue(item);
+                }
+                if (!hasPath)
+                {
+                    WriteString(fields.pathField);
+                    WritePropertyValue(PropertyValue::String(target.path));
+                }
             }
 
             void WriteObjectRecord(const ObjectRecord& object)
@@ -205,10 +325,12 @@ namespace NLS::Engine::Serialize
                 WriteString(object.debugPath);
                 WriteU8(static_cast<uint8_t>(object.state));
                 WriteI64(object.localIdentifierInFile);
-                WriteVector(object.properties, [](Writer& output, const PropertyRecord& property)
-                {
-                    output.WritePropertyRecord(property);
-                });
+                const auto type = remapAsset ? meta::Type::GetFromName(object.typeName) : meta::Type{};
+                WriteVector(object.properties, [&](Writer& output, const PropertyRecord& property)
+                            {
+                    output.WriteString(property.name);
+                    const auto& field = type.GetField(property.name);
+                    output.WritePropertyValue(property.value, field.GetType(), field.GetMeta().GetProperty<meta::AssetReference>()); });
             }
 
             void WritePatchOperation(const PatchOperation& operation)
@@ -240,14 +362,23 @@ namespace NLS::Engine::Serialize
                     output.WriteObjectId(mapping.sourceObject);
                     output.WriteObjectId(mapping.instanceObject);
                 });
+                WriteVector(instance.addedCorrespondence, [](Writer& output, const PrefabInstanceObjectCorrespondence& mapping)
+                {
+                    output.WriteObjectId(mapping.sourceObject);
+                    output.WriteObjectId(mapping.instanceObject);
+                });
             }
+
+        private:
+            const std::function<ObjectIdentifier(const ObjectIdentifier&)>& remap;
+            const std::function<Core::AssetReference(const Core::AssetReference&)>& remapAsset;
         };
 
-        class Reader final : public BinaryBufferReader
+        class Reader final : public Core::BinaryBufferReader
         {
         public:
             Reader(const uint8_t* input, const size_t inputSize)
-                : BinaryBufferReader(input, inputSize)
+                : Core::BinaryBufferReader(input, inputSize)
             {
             }
 
@@ -472,43 +603,45 @@ namespace NLS::Engine::Serialize
                 return true;
             }
 
-            bool ReadPrefabInstance(PrefabInstanceRecord& instance)
+            bool ReadPrefabInstance(PrefabInstanceRecord& instance, const uint32_t cacheVersion)
             {
-                return ReadObjectId(instance.instanceRoot) &&
-                    ReadObjectIdentifier(instance.sourcePrefab) &&
-                    ReadBool(instance.generatedReadOnly) &&
-                    ReadVector(instance.modifications, [](Reader& input, PatchOperation& operation)
+                if (!ReadObjectId(instance.instanceRoot) ||
+                    !ReadObjectIdentifier(instance.sourcePrefab) ||
+                    !ReadBool(instance.generatedReadOnly) ||
+                    !ReadVector(instance.modifications, [](Reader& input, PatchOperation& operation)
                     {
                         return input.ReadPatchOperation(operation);
-                    }) &&
-                    ReadVector(instance.addedObjects, [](Reader& input, ObjectRecord& object)
+                    }) ||
+                    !ReadVector(instance.addedObjects, [](Reader& input, ObjectRecord& object)
                     {
                         return input.ReadObjectRecord(object);
-                    }) &&
-                    ReadVector(instance.correspondence, [](Reader& input, PrefabInstanceObjectCorrespondence& mapping)
+                    }) ||
+                    !ReadVector(instance.correspondence, [](Reader& input, PrefabInstanceObjectCorrespondence& mapping)
                     {
                         return input.ReadObjectId(mapping.sourceObject) &&
                             input.ReadObjectId(mapping.instanceObject);
-                    });
+                    }))
+                {
+                    return false;
+                }
+
+                if (cacheVersion >= 2u &&
+                    !ReadVector(instance.addedCorrespondence, [](Reader& input, PrefabInstanceObjectCorrespondence& mapping)
+                    {
+                        return input.ReadObjectId(mapping.sourceObject) &&
+                            input.ReadObjectId(mapping.instanceObject);
+                    }))
+                {
+                    return false;
+                }
+
+                return true;
             }
 
         private:
             static bool IsValidSerializedObjectReference(const ObjectIdentifier& reference)
             {
-                if (reference.guid.IsValid())
-                {
-                    return reference.localIdentifierInFile != 0 &&
-                        reference.fileType != FileType::NonAssetType;
-                }
-
-                if (reference.localIdentifierInFile == 0)
-                {
-                    return reference.fileType == FileType::NonAssetType &&
-                        reference.filePath.empty();
-                }
-
-                return reference.fileType == FileType::NonAssetType &&
-                    reference.filePath.empty();
+                return reference.IsValid() || (!reference.guid.IsValid() && !reference.localIdentifierInFile && reference.fileType == FileType::NonAssetType && reference.filePath.empty());
             }
             static constexpr uint32_t kMaxUncheckedCollectionElementCount = 4096u;
         };

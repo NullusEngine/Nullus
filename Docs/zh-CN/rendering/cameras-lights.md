@@ -17,7 +17,7 @@
 
 投影模式在透视与正交之间切换。切换时仍然使用同一套裁剪与可见性逻辑，`Size` 只在正交模式下生效。
 
-编辑器侧 Scene View 使用独立的编辑器相机，不读取场景中的 `CameraComponent`。进入 Play 后 Game View 使用场景相机，因此“编辑器里看到的角度”和“运行时的画面”是两件事。
+Scene View 自由浏览时使用独立的编辑器相机。打开工具栏的 **Scene Camera**，启用 **Dynamic Clipping** 可让编辑器根据视图范围调整裁剪面。关闭后可手动设置 **Near Clipping Plane** 和 **Far Clipping Plane**。例如，将两者设为 `0.1` 和 `5000` 时，相机正前方 `300` 个单位处的可见物体仍在裁剪范围内。进入 Play 后，Game View 使用场景相机的 `CameraComponent` 设置。
 
 ## 光源
 
@@ -67,7 +67,7 @@
 
 ## 调试辅助
 
-编辑器的 `Debugging > Debug Draw` 可以叠加显示相机与光源的可视化辅助图形，用于检查朝向、范围与锥角。这些绘制只存在于编辑器视口。
+编辑器的 `View Options > Gizmos` 及其 gizmo 列表可叠加显示相机与光源的可视化辅助图形，用于检查朝向、范围与锥角。这些绘制只存在于编辑器视口。
 
 ## Scene View 绘制模式
 

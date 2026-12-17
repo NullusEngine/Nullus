@@ -11,8 +11,8 @@ namespace NLS::VFX
 {
 namespace
 {
-using namespace Render::RHI;
-namespace context = Render::Context;
+using namespace NLS::Render;
+namespace context = NLS::Render;
 bool Validate(const ParticleRenderData& data, const std::vector<Attribute>& attributes, bool ids, std::string& error)
 {
     if (!data.values || !data.counters || !data.capacity || data.capacity > 10000000 || data.countUpperBound > data.capacity ||

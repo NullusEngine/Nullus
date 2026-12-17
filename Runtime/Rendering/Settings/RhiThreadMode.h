@@ -8,7 +8,7 @@
 #include "RenderDef.h"
 #include "Rendering/RHI/RHITypes.h"
 
-namespace NLS::Render::Settings
+namespace NLS::Render
 {
     /**
      * How the logical RHI lane is executed. Mirrors UE's ERHIThreadMode.
@@ -48,12 +48,12 @@ namespace NLS::Render::Settings
         std::string_view value);
 
     /** Backend default when the caller does not force a mode. */
-    NLS_RENDER_API RhiThreadMode GetDefaultRhiThreadMode(RHI::NativeBackendType backend);
+    NLS_RENDER_API RhiThreadMode GetDefaultRhiThreadMode(NativeBackendType backend);
 
     /** Whether the backend capabilities permit the requested mode. */
     NLS_RENDER_API bool SupportsRhiThreadMode(
-        RHI::NativeBackendType backend,
-        const RHI::RHIDeviceCapabilities& capabilities,
+        NativeBackendType backend,
+        const RHIDeviceCapabilities& capabilities,
         RhiThreadMode mode);
 
     struct NLS_RENDER_API RhiThreadModeResolution
@@ -74,7 +74,7 @@ namespace NLS::Render::Settings
      * startup failure can be diagnosed without a debugger.
      */
     NLS_RENDER_API RhiThreadModeResolution ResolveRhiThreadMode(
-        RHI::NativeBackendType backend,
-        const RHI::RHIDeviceCapabilities& capabilities,
+        NativeBackendType backend,
+        const RHIDeviceCapabilities& capabilities,
         RhiThreadModePreference preference);
 }

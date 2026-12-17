@@ -11,7 +11,7 @@
 #include "Rendering/Resources/ShaderPermutation.h"
 #include "Rendering/ShaderCompiler/ShaderCompilationTypes.h"
 
-namespace NLS::Render::Resources
+namespace NLS::Render
 {
     enum class NLS_RENDER_API ShaderTypeKind : uint8_t
     {
@@ -28,7 +28,7 @@ namespace NLS::Render::Resources
             std::string name,
             std::string sourcePath,
             std::string entryPoint,
-            ShaderCompiler::ShaderStage stage,
+            ShaderCompilationStage stage,
             ShaderTypeKind kind,
             ShaderRootParameterMetadata rootParameterMetadata,
             ShouldCompilePredicate shouldCompile = {});
@@ -36,7 +36,7 @@ namespace NLS::Render::Resources
         [[nodiscard]] std::string_view GetName() const;
         [[nodiscard]] std::string_view GetSourcePath() const;
         [[nodiscard]] std::string_view GetEntryPoint() const;
-        [[nodiscard]] ShaderCompiler::ShaderStage GetStage() const;
+        [[nodiscard]] ShaderCompilationStage GetStage() const;
         [[nodiscard]] ShaderTypeKind GetKind() const;
         [[nodiscard]] const std::vector<ShaderParameterStruct>& GetRootParameterStructs() const;
         [[nodiscard]] const ShaderRootParameterMetadata* GetRootParameterMetadata() const;
@@ -46,7 +46,7 @@ namespace NLS::Render::Resources
         std::string m_name;
         std::string m_sourcePath;
         std::string m_entryPoint;
-        ShaderCompiler::ShaderStage m_stage = ShaderCompiler::ShaderStage::Vertex;
+        ShaderCompilationStage m_stage = ShaderCompilationStage::Vertex;
         ShaderTypeKind m_kind = ShaderTypeKind::Global;
         ShaderRootParameterMetadata m_rootParameterMetadata;
         ShouldCompilePredicate m_shouldCompile;

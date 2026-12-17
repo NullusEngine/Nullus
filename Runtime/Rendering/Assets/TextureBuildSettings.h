@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace NLS::Render::Assets
+namespace NLS::Render
 {
 struct TexturePlatformOverrideSettings
 {
@@ -29,7 +29,7 @@ struct TextureImportSettingsSnapshot
     bool mipmapEnabled = true;
     uint32_t maxTextureSize = 2048u;
     std::string resizePolicy = "keep";
-    std::string compressionIntent = "default";
+    std::string compressionIntent = "quick";
     std::string explicitFormat;
     std::vector<TexturePlatformOverrideSettings> platformOverrides;
 };
@@ -46,7 +46,7 @@ struct TextureSourceDescriptor
 struct TextureBackendCapabilities
 {
     std::string targetPlatform;
-    std::map<RHI::TextureFormat, RHI::TextureFormatCapability> supportedFormats;
+    std::map<TextureFormat, TextureFormatCapability> supportedFormats;
 };
 
 struct TextureBuildSettings
@@ -61,11 +61,11 @@ struct TextureBuildSettings
     std::string dependencyHash;
     std::string targetPlatform;
     std::string textureIntent;
-    RHI::TextureFormat resolvedFormat = RHI::TextureFormat::RGBA8;
+    TextureFormat resolvedFormat = TextureFormat::RGBA8;
     bool mipmapEnabled = true;
     uint32_t maxTextureSize = 0u;
     std::string resizePolicy;
-    RHI::TextureColorSpace colorSpace = RHI::TextureColorSpace::Linear;
+    TextureColorSpace colorSpace = TextureColorSpace::Linear;
     std::string encoderId;
     uint32_t encoderVersion = 0u;
     std::string encoderOptionsHash;
@@ -77,8 +77,8 @@ struct TextureBuildDiagnostic
 {
     std::string assetPath;
     std::string targetPlatform;
-    RHI::TextureFormat requestedFormat = RHI::TextureFormat::Count;
-    RHI::TextureFormat resolvedFormat = RHI::TextureFormat::Count;
+    TextureFormat requestedFormat = TextureFormat::Count;
+    TextureFormat resolvedFormat = TextureFormat::Count;
     std::string reason;
 };
 
@@ -89,4 +89,12 @@ struct TextureBuildResolveResult
 };
 
 NLS_RENDER_API std::string BuildTextureBuildIdentity(const TextureBuildSettings& settings);
+NLS_RENDER_API std::string BuildTextureImportSettingsIdentity(const TextureImportSettingsSnapshot& settings);
+NLS_RENDER_API TextureImportSettingsSnapshot ReadTextureImportSettingsSnapshot(
+    const std::map<std::string, std::string>& serializedSettings,
+    TextureImportSettingsSnapshot defaults = {});
+NLS_RENDER_API std::string SerializeTexturePlatformOverride(const TexturePlatformOverrideSettings& settings);
+NLS_RENDER_API std::optional<TexturePlatformOverrideSettings> DeserializeTexturePlatformOverride(
+    const std::string& platform,
+    const std::string& serialized);
 }

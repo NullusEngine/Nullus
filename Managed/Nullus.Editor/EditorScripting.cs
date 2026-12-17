@@ -126,6 +126,50 @@ public abstract class ComponentEditor
 }
 
 /// <summary>
+/// Describes one asset to render a static preview for. Paths are
+/// project-relative editor asset paths.
+/// </summary>
+public sealed class StaticPreviewRequest
+{
+    public StaticPreviewRequest(string sourcePath, string subAssetKey, string artifactPath, int requestedSize)
+    {
+        SourcePath = sourcePath ?? string.Empty;
+        SubAssetKey = subAssetKey ?? string.Empty;
+        ArtifactPath = artifactPath ?? string.Empty;
+        RequestedSize = requestedSize;
+    }
+
+    public string SourcePath { get; }
+    public string SubAssetKey { get; }
+    public string ArtifactPath { get; }
+    public int RequestedSize { get; }
+}
+
+/// <summary>RGBA pixels produced by a <see cref="StaticPreviewProvider"/>.</summary>
+public sealed class StaticPreviewImage
+{
+    public byte[]? Rgba { get; init; }
+    public int Width { get; init; }
+    public int Height { get; init; }
+    public string? Diagnostic { get; init; }
+}
+
+/// <summary>
+/// Creates static previews on the editor main thread. Artifact types take
+/// precedence over file extensions. Instances are shared across requests.
+/// </summary>
+public abstract class StaticPreviewProvider
+{
+    /// <summary>File extensions handled when no object type provider matches.</summary>
+    public virtual string[] SupportedExtensions => Array.Empty<string>();
+
+    /// <summary>Serialized artifact schema names for main objects or sub-assets.</summary>
+    public virtual string[] SupportedArtifactTypes => Array.Empty<string>();
+
+    public abstract bool RenderStaticPreview(StaticPreviewRequest request, out StaticPreviewImage? image);
+}
+
+/// <summary>
 /// Base class for a scripted tool window.  The native host owns the dockable
 /// panel; this object only draws its content.
 /// </summary>
@@ -273,6 +317,7 @@ internal unsafe struct EditorHostApiTable
     public delegate* unmanaged<byte*, void> OpenWindow;
     public delegate* unmanaged<byte*, void> CloseWindow;
     public delegate* unmanaged<byte*, byte*, byte*, byte> RegisterMenuCommand;
+    public delegate* unmanaged<byte*, byte*, byte> RegisterStaticPreviewProvider;
 }
 
 /// <summary>Mirror of the managed table native reads back.</summary>
@@ -292,4 +337,5 @@ internal unsafe struct ManagedEditorScriptApiTableMirror
     public delegate* unmanaged<ulong, void> OnWindowDisable;
     public delegate* unmanaged<ulong, byte> OnWindowGUI;
     public delegate* unmanaged<byte*, byte> InvokeMenuItem;
+    public delegate* unmanaged<byte*, byte*, byte*, byte*, int, byte*, int, int*, int*, byte*, int, int> RenderStaticPreview;
 }

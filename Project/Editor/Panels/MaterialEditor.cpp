@@ -1,393 +1,493 @@
 #include "MaterialEditor.h"
-#include <UI/Controls/TextControl.h>
-#include <algorithm>
-#include <imgui.h>
-#include <imgui_stdlib.h>
+
+#include "Assets/AssetDocumentEditor.h"
 #include "Core/EditorActions.h"
-#include "Core/ServiceLocator.h"
+#include "Materials/MaterialGraphView.h"
 #include "Panels/AssetView.h"
 #include "Rendering/Resources/Shader.h"
-#include "Inspector/ReflectedEditHost.h"
-#include "Math/ExternalReflection.h"
-#include <Math/Matrix4.h>
+#include "Assets/EditorAssetDragPayload.h"
+#include "UI/RetainedEditorForm.h"
+#include "Inspector/PropertyTypeTraits.h"
+#include <Math/Color.h>
+#include <Math/Vector4.h>
+#include <UI/Core/IdentityScope.h>
 
-namespace NLS::Editor::Panels
+#include <array>
+#include <chrono>
+#include <type_traits>
+#include <utility>
+
+namespace NLS::Editor
 {
 namespace
 {
-Undo::EditorUndoService* UndoService()
-{return NLS::Core::ServiceLocator::Contains<Undo::EditorUndoService>()?&NLS::Core::ServiceLocator::Get<Undo::EditorUndoService>():nullptr;}
-class MaterialPropertyEditHost final : public NLS::Editor::Inspector::IReflectedEditHost
+EditorUndoService* UndoService()
 {
-public:
-    MaterialPropertyEditHost(Materials::MaterialEditingService& service, Materials::MaterialEditSession& session)
-        : m_service(service), m_session(session) {}
-    std::function<bool()> preview;
-    bool BeginPropertyEdit(std::string_view label) override { return m_session.document.BeginEdit(std::string(label)); }
-    bool PreviewPropertyEdit() override { return preview ? preview() : true; }
-    bool CommitPropertyEdit() override { return m_session.document.EndEdit(); }
-    bool CancelPropertyEdit() override
+    return NLS::Core::ServiceLocator::Contains<EditorUndoService>() ? &NLS_SERVICE(EditorUndoService) : nullptr;
+}
+
+double Now()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void ShowPreview(const std::shared_ptr<Render::Material>& preview)
+{
+    if (auto* view = EDITOR_EXEC(GetPanelsManager()).TryGetPanelAs<AssetView>("Asset View"))
     {
-        const bool restored = m_session.document.EndEdit(false);
-        m_session.previewUpdates.clear();
-        (void)m_service.RequestPreview(m_session);
-        return restored;
-    }
-    bool IsPropertyEditOpen() const override { return m_session.document.IsEditing(); }
-
-private:
-    Materials::MaterialEditingService& m_service;
-    Materials::MaterialEditSession& m_session;
-};
-}
-MaterialEditor::MaterialEditor(const std::string& title,bool opened,const NLS::UI::PanelWindowSettings& settings,
-    std::filesystem::path projectRoot,std::filesystem::path engineRoot)
-    :PanelWindow(title,opened,settings),m_service(std::move(projectRoot),std::move(engineRoot),UndoService()) {}
-
-MaterialEditor::~MaterialEditor()
-{
-}
-
-bool MaterialEditor::OpenDocument(const std::filesystem::path& path)
-{
-    if(path.extension()==".mat") {if(!m_service.Open(path,m_error))return false;}
-    else if(!m_service.OpenSource(path,m_error))return false;
-    m_active=std::filesystem::absolute(path).lexically_normal().generic_string();
-    Open();Focus();return true;
-}
-
-void MaterialEditor::OnBeforeDrawWidgets()
-{
-    if (!m_error.empty()) ImGui::TextWrapped("%s",m_error.c_str());
-    if (m_service.Sessions().empty() && m_service.SourceSessions().empty())
-    {ImGui::TextUnformatted("Create a material in the Asset Browser, or open a .mat asset.");return;}
-    if (ImGui::BeginTabBar("MaterialDocuments"))
-    {
-        for (const auto& [key,session] : m_service.Sessions())
-        {
-            if(session->sourcePreview)continue;
-            auto label=session->document.Path().filename().string();
-            if (session->document.IsDirty()) label+=" *";
-            label+="###"+key;
-            const auto flags=key==m_active?ImGuiTabItemFlags_SetSelected:ImGuiTabItemFlags_None;
-            if (ImGui::BeginTabItem(label.c_str(),nullptr,flags))
-            {m_active.clear();DrawMaterial(*session);ImGui::EndTabItem();}
-        }
-        for(const auto& [key,session]:m_service.SourceSessions())
-        {
-            const auto label=session->document.Path().filename().string()+(session->document.IsDirty()?" *":"")+"###source:"+key;
-            if(ImGui::BeginTabItem(label.c_str(),nullptr,key==m_active?ImGuiTabItemFlags_SetSelected:ImGuiTabItemFlags_None))
-            {m_active.clear();DrawSource(*session);ImGui::EndTabItem();}
-        }
-        ImGui::EndTabBar();
+        view->SetOwnedMaterial(preview);
+        view->Open();
+        view->Focus();
     }
 }
 
-void MaterialEditor::DrawSource(Materials::MaterialSourceEditSession& session)
+void History(RetainedEditorForm& form)
 {
-    auto& document=session.document;
-    const auto key=document.Path().generic_string();
-    if(ImGui::Button("Save source"))
-    {if(!document.Save())session.error=document.Error();else session.error.clear();}
-    ImGui::SameLine();if(ImGui::Button("Compile / Preview"))m_service.PreviewSource(session);
-    ImGui::SameLine();if(ImGui::Button("Apply to Scene"))m_service.ApplySource(session);
-    ImGui::SameLine();if(ImGui::Button("Save and Apply") && document.Save())m_service.ApplySource(session);
-    ImGui::SameLine();if(ImGui::Button("Revert Working"))
-    {(void)document.EndEdit();(void)document.Apply(document.SavedSource(),"Revert material source");}
-    ImGui::SameLine();if(auto* undo=UndoService())
-    {if(ImGui::Button("Undo"))(void)undo->RequestUndo();ImGui::SameLine();if(ImGui::Button("Redo"))(void)undo->RequestRedo();}
-    const auto now=ImGui::GetTime();
-    if(m_revisions[key]!=document.Revision()){m_revisions[key]=document.Revision();m_lastChange[key]=now;}
-    if(session.preview && !document.IsEditing() && now-m_lastChange[key]>0.5)m_service.PreviewSource(session);
-    ImGui::Text("%s | %s",document.IsDirty()?"Unsaved":"Saved",document.Asset()==session.appliedSource?"Applied":"Unapplied");
-    if(!session.error.empty())ImGui::TextWrapped("%s",session.error.c_str());
-    if(session.preview)
-    {
-        if(!session.preview->error.empty())ImGui::TextWrapped("%s",session.preview->error.c_str());
-        if(session.preview->preview && ImGui::Button("Show Live Preview"))
-        {auto& view=EDITOR_PANEL(NLS::Editor::Panels::AssetView,"Asset View");view.SetOwnedMaterial(session.preview->preview);view.Open();}
-    }
-    if(ImGui::BeginTabBar("Source editors"))
-    {
-        if(document.Path().extension()!=".shader" && ImGui::BeginTabItem("Nodes"))
-        {auto& view=m_graphViews[key];if(!view)view=std::make_unique<Materials::MaterialGraphView>();view->Draw(document);ImGui::EndTabItem();}
-        if(ImGui::BeginTabItem(document.Path().extension()==".shader"?"ShaderLab / HLSL":"Source JSON"))
-        {
-            auto text=document.Asset();
-            const bool changed=UI::Controls::Text("##Source",text,true,{},ImGui::GetContentRegionAvail(),ImGuiInputTextFlags_AllowTabInput).changed;
-            if(ImGui::IsItemActivated())(void)document.BeginEdit("Edit material source");
-            if(changed){if(!document.IsEditing())(void)document.BeginEdit("Edit material source");(void)document.PreviewEdit(std::move(text));}
-            if(ImGui::IsItemDeactivatedAfterEdit())(void)document.EndEdit();
-            ImGui::EndTabItem();
-        }
-        ImGui::EndTabBar();
-    }
+    auto* undo = UndoService();
+    form.Button("undo", "Undo", undo && undo->CanUndo() ? std::function<void()>{[undo] { (void)undo->RequestUndo(); }} : nullptr);
+    form.Button("redo", "Redo", undo && undo->CanRedo() ? std::function<void()>{[undo] { (void)undo->RequestRedo(); }} : nullptr);
 }
 
-void MaterialEditor::DrawMaterial(Materials::MaterialEditSession& session)
+void BuildParameters(RetainedEditorForm& form, MaterialEditingService& service,
+    const std::shared_ptr<MaterialEditSession>& session, const std::string& filter)
 {
-    const auto key=session.document.Path().generic_string();
-    const auto now=ImGui::GetTime();
-    if (m_revisions[key]!=session.document.Revision())
-    {m_revisions[key]=session.document.Revision();m_lastChange[key]=now;session.failedSource.clear();}
-    if (!session.document.IsEditing() && now-m_lastChange[key]>=0.3) m_service.RequestPreview(session);
-    if (ImGui::Button("Save")) m_service.Save(session);
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!session.compiled || session.pending.valid());
-    if (ImGui::Button("Apply to Scene")) m_service.ApplyToScene(session);
-    ImGui::SameLine();
-    if (ImGui::Button("Save and Apply") && m_service.Save(session)) m_service.ApplyToScene(session);
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (ImGui::Button("Compile")) {session.failedSource.clear();session.compiled.reset();m_service.RequestPreview(session);}
-    ImGui::SameLine();
-    auto* undo=UndoService();
-    ImGui::BeginDisabled(!undo || !undo->CanUndo());if (ImGui::Button("Undo") && undo) (void)undo->RequestUndo();ImGui::EndDisabled();
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!undo || !undo->CanRedo());if (ImGui::Button("Redo") && undo) (void)undo->RequestRedo();ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (ImGui::Button("Revert Working")) (void)session.document.DiscardWorking();
-    ImGui::SameLine();ImGui::BeginDisabled(session.pendingCook.valid() || !session.document.IsApplied());
-    if(ImGui::Button("Publish resources"))m_service.PublishResources(session);ImGui::EndDisabled();
-    if(!session.lastRelease.empty())ImGui::TextWrapped("Published: %s",session.lastRelease.string().c_str());
-    ImGui::Text("%s | %s | %s",session.document.IsDirty()?"Unsaved":"Saved",
-        session.document.IsApplied()?"Applied":"Unapplied",session.pending.valid()?"Compiling":"Ready");
-    if (!session.error.empty()) ImGui::TextWrapped("%s",session.error.c_str());
-    if (session.preview && ImGui::Button("Show Live Preview"))
-    {auto& view=EDITOR_PANEL(NLS::Editor::Panels::AssetView,"Asset View");view.SetOwnedMaterial(session.preview);view.Open();}
-    ImGui::Separator();
-    m_parameterEditor.SetLifetime(session.document.Lifetime());
-    const auto editField = [&](const std::string& id, const std::string& label, auto& value, auto&& publish, const NLS::Editor::Inspector::ReflectedPropertyOptions& options = NLS::Editor::Inspector::ReflectedPropertyOptions{})
+    if (!session->preview || !session->preview->GetShader())
     {
-        const auto edit = m_parameterEditor.Draw(id, label, value, options);
-        MaterialPropertyEditHost host(m_service, session);
-        host.preview = publish;
-        if (!NLS::Editor::Inspector::ApplyReflectedEdit(host, edit, "Edit " + label))
-            m_error = session.document.Error();
-    };
-    const auto& asset=session.document.Asset();
-    ImGui::TextWrapped("Shader: %s",session.compiled?session.compiled->resolved.shader.path.c_str():asset.shader.path.c_str());
-    if(session.compiled && ImGui::Button("Edit shader / graph"))OpenDocument(m_service.ResolvePath(session.compiled->resolved.shader.path));
-    if(!session.compiled && !asset.shader.Empty() && ImGui::Button("Use current shader dependency"))
-    {const auto source="file:"+std::filesystem::absolute(m_service.ResolvePath(asset.shader.path)).lexically_normal().generic_string();
-        session.workingDependencies.insert(source);session.failedSource.clear();m_service.RequestPreview(session);}
-    if (!asset.parent.Empty()) ImGui::TextWrapped("Parent: %s",asset.parent.path.c_str());
-    if (ImGui::CollapsingHeader("Material source"))
-    {
-        auto [shader,inserted]=m_shaderPaths.try_emplace(key,asset.shader.path);
-        auto [parent,parentInserted]=m_parentPaths.try_emplace(key,asset.parent.path);
-        const auto shaderEdit = m_parameterEditor.Draw("ShaderSource", "Shader asset", shader->second);
-        if (shaderEdit.canceled)
-            shader->second = asset.shader.path;
-        if (shaderEdit.completed && !shaderEdit.canceled && shader->second != asset.shader.path)
-        {
-            auto candidate=asset;candidate.parent={};candidate.shader=m_service.ResolveReference(shader->second);
-            (void)session.document.Apply(std::move(candidate),"Change material shader");
-        }
-        const auto parentEdit = m_parameterEditor.Draw("ParentSource", "Parent material", parent->second);
-        if (parentEdit.canceled)
-            parent->second = asset.parent.path;
-        if (parentEdit.completed && !parentEdit.canceled && parent->second != asset.parent.path && !parent->second.empty())
-        {
-            auto candidate=asset;candidate.shader={};candidate.parent=m_service.ResolveReference(parent->second,"material:main");
-            (void)session.document.Apply(std::move(candidate),"Change parent material");
-        }
-        ImGui::TextUnformatted("Enter an asset path and finish editing to select a shader or parent.");
+        form.Label("parameters-pending", "Material parameters are waiting for a compiled shader.");
+        return;
     }
-    (void)m_parameterEditor.Draw("ParameterSearch", "Search parameters", m_filter);
-    DrawParameters(session);
-    if (ImGui::CollapsingHeader("Static switches"))
-    {
-        auto candidate=session.document.Asset();
-        for (auto& [name,enabled] : candidate.staticParameters)
-            editField("Static:" + name, name, enabled, [&]
-                      { return session.document.Apply(candidate, "Set static switch"); });
-        static std::string keyword;
-        (void)m_parameterEditor.Draw("NewKeyword", "Keyword", keyword);
-        if (ImGui::Button("Add switch") && !keyword.empty())
-        {candidate.staticParameters[keyword]=true;(void)session.document.Apply(candidate,"Add static switch");keyword.clear();}
-    }
-    if (session.compiled && ImGui::CollapsingHeader("Dependencies"))
-        for (const auto& [identity,source] : session.compiled->dependencies.sources)
-        {
-            if (identity=="material:"+asset.identity.Key() || identity.find("Generated")!=std::string::npos) continue;
-            bool selected=session.workingDependencies.contains(identity);
-            if (m_parameterEditor.Draw("Dependency:" + identity, "Use current version", selected).changed)
-            {if(selected)session.workingDependencies.insert(identity);else session.workingDependencies.erase(identity);
-                session.compiled.reset();session.failedSource.clear();break;}
-            ImGui::SameLine();ImGui::TextUnformatted(identity.c_str());
-        }
-    if(ImGui::CollapsingHeader("Variant budget"))
-    {
-        int32_t budget = static_cast<int32_t>(session.variantBudget);
-        NLS::Editor::Inspector::ReflectedPropertyOptions options;
-        options.metadata.emplace();
-        options.metadata->min = 1;
-        options.metadata->max = 4096;
-        if (m_parameterEditor.Draw("VariantBudget", "Maximum requested variants", budget, options).changed)
-            session.variantBudget = static_cast<size_t>(budget);
-    }
-    if(ImGui::CollapsingHeader("Render state"))
-    {
-        auto candidate=session.document.Asset();
-        bool doubleSided = candidate.renderStateOverrides.contains("doubleSided") && candidate.renderStateOverrides.at("doubleSided") == "true";
-        bool depthWrite=!candidate.renderStateOverrides.contains("depthWrite") || candidate.renderStateOverrides.at("depthWrite")=="true";
-        editField("DoubleSided", "Double sided", doubleSided, [&]
-                  {candidate.renderStateOverrides["doubleSided"]=doubleSided?"true":"false";return session.document.Apply(candidate,"Edit material render state"); });
-        editField("DepthWrite", "Write depth", depthWrite, [&]
-                  {candidate.renderStateOverrides["depthWrite"]=depthWrite?"true":"false";return session.document.Apply(candidate,"Edit material render state"); });
-        if (ImGui::Button("Inherit render state"))
-        {
-            candidate.renderStateOverrides.clear();
-            (void)session.document.Apply(candidate, "Inherit render state");
-        }
-    }
-    if(session.preview && session.preview->GetShader() && ImGui::CollapsingHeader("Samplers"))
-    {
-        auto candidate = session.document.Asset();
-        for(const auto& property:session.preview->GetShader()->GetReflection().properties)
-        {
-            if(property.kind!=NLS::Render::Resources::ShaderResourceKind::Sampler || property.bindingSpace!=2)continue;
-            ImGui::PushID(property.name.c_str());
-            if(ImGui::TreeNode(property.name.c_str()))
-            {
-                auto sampler=session.preview->GetSamplerOverride(property.name)?*session.preview->GetSamplerOverride(property.name):NLS::Render::RHI::SamplerDesc{};
-                if(const auto local=candidate.samplerOverrides.find(property.name);local!=candidate.samplerOverrides.end())sampler=local->second;
-                const auto drawChoice = [&](const char* label, auto& selected, std::initializer_list<const char*> labels)
-                {
-                    int32_t value = static_cast<int32_t>(selected);
-                    NLS::Editor::Inspector::ReflectedPropertyOptions options;
-                    int32_t index = 0;
-                    for (const auto* text : labels)
-                    {
-                        NLS::Editor::Inspector::InspectorPropertyChoice choice{std::to_string(index), text};
-                        choice.typedValue = index++;
-                        options.choices.push_back(std::move(choice));
-                    }
-                    editField(property.name + ":" + label, label, value, [&]
-                              {selected=static_cast<std::remove_reference_t<decltype(selected)>>(value);candidate.samplerOverrides[property.name]=sampler;return session.document.Apply(candidate,"Edit material sampler"); },
-                              options);
-                };
-                drawChoice("Wrap U", sampler.wrapU, {"Clamp", "Repeat", "Mirror", "Border"});
-                drawChoice("Wrap V", sampler.wrapV, {"Clamp", "Repeat", "Mirror", "Border"});
-                drawChoice("Wrap W", sampler.wrapW, {"Clamp", "Repeat", "Mirror", "Border"});
-                drawChoice("Min", sampler.minFilter, {"Nearest", "Linear"});
-                drawChoice("Mag", sampler.magFilter, {"Nearest", "Linear"});
-                drawChoice("Mip", sampler.mipFilter, {"Nearest", "Linear"});
-                NLS::Editor::Inspector::ReflectedPropertyOptions anisotropy;
-                anisotropy.metadata.emplace();
-                anisotropy.metadata->min = 1;
-                anisotropy.metadata->max = 16;
-                const auto publish = [&]
-                {candidate.samplerOverrides[property.name]=sampler;return session.document.Apply(candidate,"Edit material sampler"); };
-                editField(property.name + ":Anisotropy", "Anisotropy", sampler.maxAnisotropy, publish, anisotropy);
-                NLS::Editor::Inspector::ReflectedPropertyOptions bias;
-                bias.metadata.emplace();
-                bias.metadata->step = 0.1f;
-                editField(property.name + ":Bias", "Mip bias", sampler.mipLodBias, publish, bias);
-                if (ImGui::Button("Inherit sampler"))
-                {
-                    candidate.samplerOverrides.erase(property.name);
-                    (void)session.document.Apply(candidate, "Inherit sampler");
-                }
-                ImGui::TreePop();
-            }ImGui::PopID();
-        }
-    }
-    MaterialPropertyEditHost finishHost(m_service, session);
-    (void)NLS::Editor::Inspector::FinishReflectedEdits(m_parameterEditor, finishHost);
-}
-
-void MaterialEditor::DrawParameters(Materials::MaterialEditSession& session)
-{
-    if (!session.preview || !session.preview->GetShader()) {ImGui::TextUnformatted("Compiling material parameters...");return;}
-    const auto schema=session.preview->GetShader()->GetMaterialParameterSchema();
-    m_parameterEditor.SetLifetime(session.document.Lifetime());
-    MaterialPropertyEditHost host(m_service, session);
+    const auto schema = session->preview->GetShader()->GetMaterialParameterSchema();
+    if (!schema) return;
     for (const auto& parameter : schema->parameters)
     {
-        if (!m_filter.empty() && parameter.name.find(m_filter)==std::string::npos && parameter.displayName.find(m_filter)==std::string::npos) continue;
-        ImGui::PushID(parameter.name.c_str());
-        auto value=parameter.defaultValue;
-        if (session.compiled)
-            if (const auto resolved=session.compiled->resolved.parameters.find(parameter.name);resolved!=session.compiled->resolved.parameters.end()) value=resolved->second.value;
-        if(parameter.isStatic)
+        if (!filter.empty() && parameter.name.find(filter) == std::string::npos &&
+            parameter.displayName.find(filter) == std::string::npos) continue;
+        auto value = parameter.defaultValue;
+        if (session->compiled)
         {
-            if(session.compiled)if(const auto found=session.compiled->resolved.staticParameters.find(parameter.name);
-                found!=session.compiled->resolved.staticParameters.end())value=found->second;
-            if(const auto found=session.document.Asset().staticParameters.find(parameter.name);
-                found!=session.document.Asset().staticParameters.end())value=found->second;
+            const auto& resolved = session->compiled->resolved;
+            if (const auto item = resolved.parameters.find(parameter.name); item != resolved.parameters.end()) value = item->second.GetValue();
+            if (parameter.isStatic)
+                if (const auto item = resolved.staticParameters.find(parameter.name); item != resolved.staticParameters.end()) value = item->second;
         }
-        for (const auto& local : session.document.Asset().parameters)
-            if (local.id==parameter.id || local.name==parameter.name) value=local.value;
+        if (parameter.isStatic)
+        {
+            const auto& switches = session->document.Asset().staticParameters;
+            if (const auto item = switches.find(parameter.name); item != switches.end()) value = item->second;
+        }
+        for (const auto& item : session->document.Asset().parameters)
+            if (item.id == parameter.id || item.name == parameter.name) value = item.GetValue();
+
+        const auto id = "parameter/" + parameter.name;
         const auto label = parameter.displayName.empty() ? parameter.name : parameter.displayName;
-        NLS::Editor::Inspector::ReflectedPropertyOptions options;
-        options.metadata.emplace();
-        if (parameter.range)
-        {
-            options.metadata->rangeMin = (*parameter.range)[0];
-            options.metadata->rangeMax = (*parameter.range)[1];
-        }
-        const auto nativeDefault=std::visit([&](const auto& item)->meta::Variant
-        {
-            using T=std::decay_t<decltype(item)>;
-            if constexpr(std::is_same_v<T,std::array<float,4>>)
-            {if(parameter.color) return Maths::Color(item[0],item[1],item[2],item[3]);return Maths::Vector4(item[0],item[1],item[2],item[3]);}
-            else if constexpr(std::is_same_v<T,std::array<float,16>>)
-            {Maths::Matrix4 matrix;std::copy(item.begin(),item.end(),matrix.data);return matrix;}
-            else return meta::Variant(item);
-        },parameter.defaultValue);
-        options.defaultValue=[nativeDefault](std::string_view)->std::optional<meta::Variant>{return nativeDefault;};
-        options.restoreInherited=[&,id=parameter.id,name=parameter.name]
-        {
-            if(host.IsPropertyEditOpen() && !host.CancelPropertyEdit()) return false;
-            return m_service.ClearParameter(session,id,name);
+        const auto commit = [&service, session, parameter](Render::MaterialParameterValue next) {
+            auto& document = session->document;
+            if (!document.BeginEdit("Edit " + parameter.name)) return;
+            const bool applied = service.SetParameter(*session, parameter, std::move(next));
+            if (!document.EndEdit(applied) || !applied)
+            {
+                session->previewUpdates.clear();
+                (void)service.RequestPreview(*session);
+                session->error = document.Error();
+            }
         };
-        NLS::Editor::Inspector::ReflectedPropertyEdit edit;
-        const auto draw = [&]<class T>(T& native, const std::string& id, const std::string& fieldLabel)
-        {
-            const auto result = m_parameterEditor.Draw(id, fieldLabel, native, options);
-            edit.changed |= result.changed;
-            edit.completed |= result.completed;
-            edit.canceled |= result.canceled;
-            edit.paths.insert(edit.paths.end(), result.paths.begin(), result.paths.end());
+        auto property = [&](std::string key, std::string title, InspectorPropertyKind kind) {
+            auto node = FormProperty(std::move(key), std::move(title), kind);
+            if (parameter.range)
+            {
+                node.metadata.rangeMin = (*parameter.range)[0];
+                node.metadata.rangeMax = (*parameter.range)[1];
+            }
+            return node;
         };
-        std::visit([&](auto& item)
-        {
-            using T=std::decay_t<decltype(item)>;
-            if constexpr (std::is_same_v<T, std::array<float, 4>>)
+        std::visit([&]<class T>(const T& item) {
+            if constexpr (std::is_same_v<T, std::monostate>)
+                form.Label(id, label + " (unavailable)");
+            else if constexpr (std::is_same_v<T, std::array<float, 4>>)
             {
                 if (parameter.color)
+                    form.Field(property(id, label, InspectorPropertyKind::Color), Maths::Color(item[0], item[1], item[2], item[3]),
+                        [commit](meta::Variant edited, uint64_t) {
+                            const auto color = edited.GetValue<Maths::Color>();
+                            commit(std::array{color.r, color.g, color.b, color.a});
+                        });
+                else
+                    form.Field(property(id, label, InspectorPropertyKind::Vector4), Maths::Vector4(item[0], item[1], item[2], item[3]),
+                        [commit](meta::Variant edited, uint64_t) {
+                            const auto vector = edited.GetValue<Maths::Vector4>();
+                            commit(std::array{vector.x, vector.y, vector.z, vector.w});
+                        });
+            }
+            else if constexpr (std::is_same_v<T, std::array<float, 16>>)
+            {
+                for (size_t row = 0; row < 4; ++row)
                 {
-                    Maths::Color color(item[0], item[1], item[2], item[3]);
-                    draw(color, parameter.name, label);
-                    item = {color.r, color.g, color.b, color.a};
+                    const size_t offset = row * 4;
+                    form.Field(property(id + '/' + std::to_string(row), label + " row " + std::to_string(row + 1), InspectorPropertyKind::Vector4),
+                        Maths::Vector4(item[offset], item[offset + 1], item[offset + 2], item[offset + 3]),
+                        [commit, matrix = item, offset](meta::Variant edited, uint64_t) mutable {
+                            const auto vector = edited.GetValue<Maths::Vector4>();
+                            matrix[offset] = vector.x;
+                            matrix[offset + 1] = vector.y;
+                            matrix[offset + 2] = vector.z;
+                            matrix[offset + 3] = vector.w;
+                            commit(matrix);
+                        });
+                }
+            }
+            else
+            {
+                constexpr auto kind = std::is_same_v<T, bool> ? InspectorPropertyKind::Boolean :
+                    std::is_same_v<T, int32_t> ? InspectorPropertyKind::SignedInteger32 :
+                    std::is_same_v<T, float> ? InspectorPropertyKind::Float : InspectorPropertyKind::String;
+                const auto stringCommit = [commit](meta::Variant edited, uint64_t) {
+                    commit(edited.GetValue<T>());
+                };
+                if (parameter.type == Render::UniformType::UNIFORM_SAMPLER_2D ||
+                    parameter.type == Render::UniformType::UNIFORM_SAMPLER_CUBE)
+                {
+                    form.FieldWithDrop(property(id, label, kind), meta::Variant(item), stringCommit,
+                        [](const EditorAssetDragPayload& payload) {
+                            const auto artifact = GetEditorAssetDragPayloadArtifactType(payload);
+                            return artifact == NLS::Core::ArtifactType::Texture ||
+                                artifact == NLS::Core::ArtifactType::Sprite;
+                        },
+                        [commit](const EditorAssetDragPayload& payload) {
+                            commit(GetEditorAssetDragPayloadPath(payload));
+                        });
                 }
                 else
                 {
-                    Maths::Vector4 vector(item[0], item[1], item[2], item[3]);
-                    draw(vector, parameter.name, label);
-                    item = {vector.x, vector.y, vector.z, vector.w};
+                    form.Field(property(id, label, kind), meta::Variant(item), stringCommit);
                 }
             }
-            else if constexpr(std::is_same_v<T,std::array<float,16>>)
-            {
-                Maths::Matrix4 matrix;std::copy(item.begin(),item.end(),matrix.data);draw(matrix,parameter.name,label);
-                std::copy(std::begin(matrix.data),std::end(matrix.data),item.begin());
-            }
-            else
-                draw(item, parameter.name, label);
-        },value);
-        host.preview = [&]
-        { return m_service.SetParameter(session, parameter, value); };
-        if (!NLS::Editor::Inspector::ApplyReflectedEdit(host, edit, "Edit " + label))
-            m_error = session.document.Error();
-        ImGui::PopID();
+        }, value);
+        const auto& asset = session->document.Asset();
+        if (asset.staticParameters.contains(parameter.name) || std::any_of(asset.parameters.begin(), asset.parameters.end(),
+            [&](const auto& entry) { return entry.id == parameter.id || entry.name == parameter.name; }))
+            form.Button(id + "/inherit", "Inherit " + label, [&service, session, parameter] {
+                (void)service.ClearParameter(*session, parameter.id, parameter.name);
+            });
     }
-    (void)NLS::Editor::Inspector::FinishReflectedEdits(m_parameterEditor, host);
-    if(ImGui::CollapsingHeader("Retained parameters"))
-        for(const auto& parameter:session.document.Asset().parameters)
-            if(!(parameter.id?schema->Find(parameter.id):schema->Find(parameter.name)))
-                ImGui::TextWrapped("%s: no matching shader parameter; source value retained",parameter.name.c_str());
+}
+}
+
+MaterialEditor::MaterialEditor(const std::string& title, bool opened, std::filesystem::path projectRoot,
+    std::filesystem::path engineRoot)
+    : UI::Panel({.name = title, .identity = "material-editor", .dock = UI::EPanelDock::Center, .opened = opened}),
+      m_service(std::move(projectRoot), std::move(engineRoot), UndoService())
+{
+}
+
+MaterialEditor::~MaterialEditor() = default;
+
+bool MaterialEditor::OpenDocument(const std::filesystem::path& path)
+{
+    const bool opened = path.extension() == ".mat" ? static_cast<bool>(m_service.Open(path, m_error)) :
+        static_cast<bool>(m_service.OpenSource(path, m_error));
+    if (!opened) return false;
+    m_active = std::filesystem::absolute(path).lexically_normal().generic_string();
+    Open();
+    Focus();
+    return true;
+}
+
+DragVisualMode MaterialEditor::HandleExternalAssetDrag(const EditorAssetDragPayload* payload,
+                                                       const Maths::Vector2 localPosition, const bool delivered)
+{
+    if (payload == nullptr)
+    {
+        m_dropHoverId.clear();
+        return DragVisualMode::None;
+    }
+
+    const auto* surface = GetVisualPanel();
+    const auto* root = surface ? surface->GetRoot() : nullptr;
+    const float contentY = localPosition.y + (root ? root->GetScrollOffset().y : 0.0f);
+    const RetainedEditorForm::DropZone* hovered = nullptr;
+    for (const auto& zone : m_dropZones)
+    {
+        if (localPosition.x >= zone.rect.x && localPosition.x < zone.rect.x + zone.rect.width && contentY >= zone.rect.y && contentY < zone.rect.y + zone.rect.height && zone.accepts && zone.accepts(*payload))
+        {
+            hovered = &zone;
+            break;
+        }
+    }
+
+    m_dropHoverId = hovered != nullptr ? hovered->id : std::string{};
+    if (!delivered || hovered == nullptr)
+        return hovered != nullptr ? DragVisualMode::Copy : DragVisualMode::None;
+
+    hovered->assign(*payload);
+    m_dropHoverId.clear();
+    return DragVisualMode::Copy;
+}
+
+void MaterialEditor::PrepareContent()
+{
+    ObserveContent(m_active, m_error, m_filter, m_keyword, m_showGraph, m_dropHoverId);
+    if (const auto graph = m_graphViews.find(m_active); m_showGraph && graph != m_graphViews.end())
+        ObserveContent(graph->second->SelectedNode(), graph->second->Error());
+    if (auto* undo = UndoService())
+        ObserveContent(undo->CanUndo(), undo->CanRedo());
+
+    const auto now = Now();
+    const auto previewDue = [&](const auto& document, double delay)
+    {
+        if (m_revisions[m_active] != document.Revision())
+        {
+            m_revisions[m_active] = document.Revision();
+            m_lastChange[m_active] = now;
+        }
+        return !document.IsEditing() && now - m_lastChange[m_active] >= delay;
+    };
+    for (const auto& [key, session] : m_service.SourceSessions())
+    {
+        const auto& document = session->document;
+        if (key == m_active && session->preview && previewDue(document, 0.5))
+            (void)m_service.PreviewSource(*session);
+        ObserveContent(key, document.Revision(), document.IsDirty(), session->error);
+    }
+    for (const auto& [key, session] : m_service.Sessions())
+    {
+        const auto& document = session->document;
+        if (key == m_active)
+        {
+            if (m_revisions[m_active] != document.Revision())
+                session->failedSource.clear();
+            if (previewDue(document, 0.3))
+                (void)m_service.RequestPreview(*session);
+        }
+        ObserveContent(key, document.Revision(), document.IsDirty(), document.IsApplied(), session->error);
+        ObserveContent(session->pending.valid(), session->pendingCook.valid(), session->compiled.has_value());
+        ObserveContent(session->preview.get(), session->appliedGeneration, session->lastRelease);
+    }
+}
+
+std::unique_ptr<UI::UIElement> MaterialEditor::BuildContent(float width, float height)
+{
+    UI::IdentityScopeGuard identity(GetContentIdentity());
+    RetainedEditorForm form("material-content/" + m_active, width, height);
+    if (!m_error.empty())
+        form.Label("editor-error", m_error);
+    for (const auto& [key, session] : m_service.Sessions())
+    {
+        if (session->sourcePreview) continue;
+        auto title = session->document.Path().filename().string();
+        if (session->document.IsDirty()) title += " *";
+        form.Button("document/" + key, std::move(title), [this, key] { m_active = key; }, m_active == key);
+    }
+    for (const auto& [key, session] : m_service.SourceSessions())
+        form.Button("source/" + key, session->document.Path().filename().string() + (session->document.IsDirty() ? " *" : ""),
+            [this, key] { m_active = key; }, m_active == key);
+
+    if (const auto source = m_service.SourceSessions().find(m_active); source != m_service.SourceSessions().end())
+    {
+        const auto session = source->second;
+        auto& document = session->document;
+        form.Button("save-source", "Save Source", [session] { session->error = session->document.Save() ? std::string{} : session->document.Error(); });
+        form.Button("compile-source", "Compile / Preview", [this, session] { m_service.PreviewSource(*session); });
+        form.Button("apply-source", "Apply to Scene", [this, session] { m_service.ApplySource(*session); });
+        form.Button("save-apply-source", "Save and Apply", [this, session] {
+            if (session->document.Save()) m_service.ApplySource(*session);
+            else session->error = session->document.Error();
+        });
+        form.Button("revert-source", "Revert Working", [session] {
+            (void)session->document.Apply(session->document.SavedSource(), "Revert material source");
+        });
+        History(form);
+        if (!session->error.empty()) form.Label("source-error", session->error);
+        if (session->preview)
+        {
+            if (!session->preview->error.empty()) form.Label("preview-error", session->preview->error);
+            if (session->preview->preview)
+                form.Button("view-preview", "Show Live Preview", [preview = session->preview->preview] { ShowPreview(preview); });
+        }
+        const bool graph = document.Path().extension() != ".shader";
+        if (graph)
+            form.Button("view-mode", m_showGraph ? "Edit Source JSON" : "Edit Graph", [this] { m_showGraph = !m_showGraph; });
+        if (graph && m_showGraph)
+        {
+            auto& view = m_graphViews[m_active];
+            if (!view) view = std::make_unique<MaterialGraphView>();
+            form.Add(view->Build(std::shared_ptr<SourcePropertyDocument>(session, &session->document), width - 8, 540), 540);
+        }
+        else
+        {
+            auto property = FormProperty("source-text", graph ? "Source JSON" : "ShaderLab / HLSL", InspectorPropertyKind::String);
+            property.metadata.multiline = true;
+            form.Field(std::move(property), meta::Variant(document.Asset()), [session](meta::Variant value, uint64_t) {
+                if (!session->document.Apply(value.GetValue<std::string>(), "Edit material source")) session->error = session->document.Error();
+            });
+        }
+        m_dropZones.clear();
+        m_dropHoverId.clear();
+        return form.Finish();
+    }
+
+    const auto material = m_service.Sessions().find(m_active);
+    if (material == m_service.Sessions().end())
+    {
+        form.Label("material-empty", "Open a material or shader asset from the Asset Browser.");
+        m_dropZones.clear();
+        m_dropHoverId.clear();
+        return form.Finish();
+    }
+    const auto session = material->second;
+    auto& document = session->document;
+    const bool compiled = session->compiled && !session->pending.valid();
+    form.Button("save", "Save", [this, session] { m_service.Save(*session); });
+    form.Button("apply", "Apply to Scene", compiled ? std::function<void()>{[this, session] { m_service.ApplyToScene(*session); }} : nullptr);
+    form.Button("save-apply", "Save and Apply", compiled ? std::function<void()>{[this, session] {
+        if (m_service.Save(*session)) m_service.ApplyToScene(*session);
+    }} : nullptr);
+    form.Button("compile", "Compile", [this, session] {
+        session->failedSource.clear();
+        session->compiled.reset();
+        m_service.RequestPreview(*session);
+    });
+    History(form);
+    form.Button("revert", "Revert Working", [session] { (void)session->document.DiscardWorking(); });
+    form.Button("publish", "Publish Resources", !session->pendingCook.valid() && document.IsApplied()
+        ? std::function<void()>{[this, session] { m_service.PublishResources(*session); }} : nullptr);
+    if (!session->lastRelease.empty()) form.Label("release", session->lastRelease.string());
+    if (session->preview) form.Button("view", "Show Live Preview", [preview = session->preview] { ShowPreview(preview); });
+    if (!session->error.empty()) form.Label("material-error", session->error);
+    form.Label("status", std::string(document.IsDirty() ? "Unsaved" : "Saved") + " | " +
+        (document.IsApplied() ? "Applied" : "Unapplied") + (session->pending.valid() ? " | Compiling" : ""));
+
+    const auto& asset = document.Asset();
+    const auto mutate = [session](std::string title, auto transform) -> PropertyValueCommit {
+        return [session, title = std::move(title), transform](meta::Variant value, uint64_t) mutable {
+            Render::MaterialAsset candidate;
+            candidate.CopyAuthoringStateFrom(session->document.Asset());
+            transform(candidate, value);
+            if (!session->document.Apply(candidate, title)) session->error = session->document.Error();
+        };
+    };
+    const auto shaderCommit = mutate("Change material shader", [this](auto& candidate, const meta::Variant& value) {
+        candidate.parent = {};
+        candidate.shader = m_service.ResolveReference(value.GetValue<std::string>());
+    });
+    form.FieldWithDrop(FormProperty("shader", "Shader asset", InspectorPropertyKind::String), meta::Variant(asset.shader.path),
+        shaderCommit,
+        [](const EditorAssetDragPayload& payload) {
+            return GetEditorAssetDragPayloadArtifactType(payload) == NLS::Core::ArtifactType::Shader;
+        },
+        [shaderCommit](const EditorAssetDragPayload& payload) {
+            shaderCommit(meta::Variant(GetEditorAssetDragPayloadPath(payload)), ~0ull);
+        });
+    const auto parentCommit = mutate("Change parent material", [this](auto& candidate, const meta::Variant& value) {
+        const auto path = value.GetValue<std::string>();
+        if (!path.empty()) candidate.shader = {};
+        candidate.parent = path.empty() ? Render::MaterialAssetReference{} : m_service.ResolveReference(path, "material:main");
+    });
+    form.FieldWithDrop(FormProperty("parent", "Parent material", InspectorPropertyKind::String), meta::Variant(asset.parent.path),
+        parentCommit,
+        [](const EditorAssetDragPayload& payload) {
+            return GetEditorAssetDragPayloadArtifactType(payload) == NLS::Core::ArtifactType::Material;
+        },
+        [parentCommit](const EditorAssetDragPayload& payload) {
+            parentCommit(meta::Variant(GetEditorAssetDragPayloadPath(payload)), ~0ull);
+        });
+    if (session->compiled)
+        form.Button("edit-shader", "Edit Shader / Graph", [this, path = session->compiled->resolved.shader.path] {
+            OpenDocument(m_service.ResolvePath(path));
+        });
+    else if (!asset.shader.Empty())
+        form.Button("use-shader", "Use Current Shader Dependency", [this, session, path = asset.shader.path] {
+            session->workingDependencies.insert("file:" + std::filesystem::absolute(m_service.ResolvePath(path)).lexically_normal().generic_string());
+            session->failedSource.clear();
+            m_service.RequestPreview(*session);
+        });
+    form.Field(FormProperty("filter", "Search parameters", InspectorPropertyKind::String), meta::Variant(m_filter),
+        [this](meta::Variant value, uint64_t) { m_filter = value.GetValue<std::string>(); });
+    BuildParameters(form, m_service, session, m_filter);
+    for (const auto& [name, enabled] : asset.staticParameters)
+        form.Field(FormProperty("static/" + name, name, InspectorPropertyKind::Boolean), meta::Variant(enabled),
+            mutate("Set static switch", [name](auto& candidate, const meta::Variant& value) { candidate.staticParameters[name] = value.GetValue<bool>(); }));
+    form.Field(FormProperty("keyword", "New keyword", InspectorPropertyKind::String), meta::Variant(m_keyword),
+        [this](meta::Variant value, uint64_t) { m_keyword = value.GetValue<std::string>(); });
+    if (!m_keyword.empty()) form.Button("add-keyword", "Add Switch", [this, session] {
+        Render::MaterialAsset candidate;
+        candidate.CopyAuthoringStateFrom(session->document.Asset());
+        candidate.staticParameters[m_keyword] = true;
+        if (session->document.Apply(candidate, "Add static switch")) m_keyword.clear();
+    });
+    if (session->compiled)
+        for (const auto& [id, source] : session->compiled->dependencies.sources)
+        {
+            if (id == "material:" + asset.identity.Key() || id.find("Generated") != std::string::npos) continue;
+            form.Field(FormProperty("dependency/" + id, id, InspectorPropertyKind::Boolean), meta::Variant(session->workingDependencies.contains(id)),
+                [session, id](meta::Variant value, uint64_t) {
+                    if (value.GetValue<bool>()) session->workingDependencies.insert(id);
+                    else session->workingDependencies.erase(id);
+                    session->compiled.reset();
+                    session->failedSource.clear();
+                });
+        }
+    auto budget = FormProperty("budget", "Variant budget", InspectorPropertyKind::SignedInteger32);
+    budget.metadata.min = 1;
+    budget.metadata.max = 4096;
+    form.Field(std::move(budget), meta::Variant(static_cast<int32_t>(session->variantBudget)),
+        [session](meta::Variant value, uint64_t) { session->variantBudget = static_cast<size_t>(value.GetValue<int32_t>()); });
+    for (const auto& [key, label, fallback] : std::array{
+        std::tuple{"doubleSided", "Double sided", false}, std::tuple{"depthWrite", "Write depth", true}})
+    {
+        const auto setting = asset.renderStateOverrides.find(key);
+        const bool value = setting == asset.renderStateOverrides.end() ? fallback : setting->second == "true";
+        form.Field(FormProperty(key, label, InspectorPropertyKind::Boolean), meta::Variant(value),
+            mutate("Edit material render state", [key](auto& candidate, const meta::Variant& edited) {
+                candidate.renderStateOverrides[key] = edited.GetValue<bool>() ? "true" : "false";
+            }));
+    }
+    form.Button("inherit-state", "Inherit Render State", [session] {
+        Render::MaterialAsset candidate;
+        candidate.CopyAuthoringStateFrom(session->document.Asset());
+        candidate.renderStateOverrides.clear();
+        (void)session->document.Apply(candidate, "Inherit render state");
+    });
+    if (session->preview && session->preview->GetShader())
+    {
+        for (const auto& property : session->preview->GetShader()->GetReflection().properties)
+        {
+            if (property.kind != Render::ShaderResourceKind::Sampler || property.bindingSpace != 2) continue;
+            const auto local = asset.samplerOverrides.find(property.name);
+            auto sampler = local == asset.samplerOverrides.end() ? Render::SamplerDesc{} : local->second;
+            if (local == asset.samplerOverrides.end())
+                if (const auto* inherited = session->preview->GetSamplerOverride(property.name)) sampler = *inherited;
+            const auto samplerField = [&]<class T>(const char* name, T Render::SamplerDesc::* member,
+                std::initializer_list<const char*> choices = {}) {
+                const auto id = "sampler/" + property.name + '/' + name;
+                const auto label = property.name + ' ' + name;
+                auto field = choices.size() ? FormChoice(id, label, choices) : FormProperty(id, label,
+                    std::is_floating_point_v<T> ? InspectorPropertyKind::Float : InspectorPropertyKind::UnsignedInteger32);
+                const auto value = choices.size() ? meta::Variant(static_cast<int32_t>(sampler.*member)) : meta::Variant(sampler.*member);
+                form.Field(std::move(field), value, mutate("Edit material sampler",
+                    [sampler, member, name = property.name](auto& candidate, const meta::Variant& edited) mutable {
+                        if constexpr (std::is_enum_v<T>) sampler.*member = static_cast<T>(edited.GetValue<int32_t>());
+                        else sampler.*member = edited.GetValue<T>();
+                        candidate.samplerOverrides[name] = sampler;
+                    }));
+            };
+            samplerField("Wrap U", &Render::SamplerDesc::wrapU, {"Clamp", "Repeat", "Mirror", "Border"});
+            samplerField("Wrap V", &Render::SamplerDesc::wrapV, {"Clamp", "Repeat", "Mirror", "Border"});
+            samplerField("Wrap W", &Render::SamplerDesc::wrapW, {"Clamp", "Repeat", "Mirror", "Border"});
+            samplerField("Min", &Render::SamplerDesc::minFilter, {"Nearest", "Linear"});
+            samplerField("Mag", &Render::SamplerDesc::magFilter, {"Nearest", "Linear"});
+            samplerField("Mip", &Render::SamplerDesc::mipFilter, {"Nearest", "Linear"});
+            samplerField("Anisotropy", &Render::SamplerDesc::maxAnisotropy);
+            samplerField("Mip bias", &Render::SamplerDesc::mipLodBias);
+            if (local != asset.samplerOverrides.end()) form.Button("inherit-sampler/" + property.name, "Inherit " + property.name,
+                [session, name = property.name] {
+                    Render::MaterialAsset candidate;
+                    candidate.CopyAuthoringStateFrom(session->document.Asset());
+                    candidate.samplerOverrides.erase(name);
+                    (void)session->document.Apply(candidate, "Inherit sampler");
+                });
+        }
+    }
+    m_dropZones = form.DropZones();
+    return form.Finish(m_dropHoverId);
 }
 }

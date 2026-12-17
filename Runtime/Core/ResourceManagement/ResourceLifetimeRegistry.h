@@ -9,13 +9,16 @@
 #include <unordered_map>
 #include <vector>
 
-namespace NLS::Core::ResourceManagement
+namespace NLS::Core
 {
 enum class ResourceLifetimeResourceType : uint8_t
 {
     Mesh,
     Material,
-    Texture
+    Texture,
+    // Generic cooked assets that do not participate in the renderer's
+    // mesh/material/texture trim policy still use the same lease registry.
+    GenericAsset
 };
 
 enum class ResourceLifetimeOwnerKind : uint8_t
@@ -60,6 +63,11 @@ struct ResourceLifetimeDiagnosticSnapshot
     size_t totalEstimatedBytes = 0u;
     size_t activeEstimatedBytes = 0u;
     size_t zeroOwnerEstimatedBytes = 0u;
+    // Version churn, so hot reload activity is observable without instrumenting
+    // the managers themselves.
+    uint64_t generationAdvanceCount = 0u;
+    uint64_t evictionCount = 0u;
+    uint64_t invalidationCount = 0u;
 };
 
 struct ResourceId
@@ -161,5 +169,9 @@ private:
     uint64_t m_useCounter = 0u;
     std::unordered_map<ResourceKey, ResourceEntry, ResourceKeyHash> m_resources;
     std::unordered_map<std::string, OwnerEntry> m_owners;
+    // Lifetime churn counters for the diagnostic snapshot.
+    uint64_t m_generationAdvanceCount = 0u;
+    uint64_t m_evictionCount = 0u;
+    uint64_t m_invalidationCount = 0u;
 };
 }

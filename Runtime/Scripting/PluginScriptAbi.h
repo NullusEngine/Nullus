@@ -18,5 +18,7 @@ struct ScriptPluginApi
     int32_t (*poll)(uint64_t) = nullptr;
     void (*release)(uint64_t) = nullptr;
     uint32_t (*diagnostic)(uint64_t,uint8_t*,uint32_t) = nullptr;
+    int32_t (*invokeRequest)(uint64_t,uint64_t,uint32_t,const uint8_t*,uint32_t,void**,uint32_t*) = nullptr;
+    void (*freeBuffer)(void*) = nullptr;
 };
 }

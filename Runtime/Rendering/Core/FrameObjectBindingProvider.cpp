@@ -3,7 +3,7 @@
 #include "Rendering/Core/CompositeRenderer.h"
 #include "Rendering/Resources/Material.h"
 
-namespace NLS::Render::Core
+namespace NLS::Render
 {
 FrameObjectBindingProvider::FrameObjectBindingProvider(CompositeRenderer& renderer)
     : m_renderer(renderer)
@@ -15,7 +15,7 @@ FrameObjectBindingProvider::PreparationState& FrameObjectBindingProvider::Active
     return m_preparationState;
 }
 
-void FrameObjectBindingProvider::BeginFrame(const Data::FrameDescriptor& frameDescriptor)
+void FrameObjectBindingProvider::BeginFrame(const FrameDescriptor& frameDescriptor)
 {
     std::lock_guard lock(m_stateMutex);
     m_preparationState = {};
@@ -27,11 +27,7 @@ void FrameObjectBindingProvider::EndFrame()
 {
     std::lock_guard lock(m_stateMutex);
     OnEndFrame();
-    ActivePreparationState().framePrepared = false;
-    ActivePreparationState().objectPrepared = false;
-    ActivePreparationState().preparedDrawCount = 0u;
-    ActivePreparationState().preparedMaterial = nullptr;
-    ActivePreparationState().preparedShader = nullptr;
+    ActivePreparationState() = {};
 }
 
 bool FrameObjectBindingProvider::TryReservePreparedFrameResources()
@@ -66,48 +62,51 @@ std::function<void(size_t)> FrameObjectBindingProvider::FreezeCaptureFrame()
     return [this](size_t slotIndex) { BindCaptureFrameSlot(slotIndex); };
 }
 
-bool FrameObjectBindingProvider::PrepareDraw(PipelineState& pso, const Entities::Drawable& drawable)
+bool FrameObjectBindingProvider::PrepareDraw(PipelineState& pso, const Drawable& drawable)
 {
     std::lock_guard lock(m_stateMutex);
     if (drawable.material != nullptr)
         return PrepareDraw(pso, drawable, *drawable.material);
 
-    ActivePreparationState().preparedMaterial = nullptr;
-    ActivePreparationState().preparedShader = nullptr;
-    ActivePreparationState().objectPrepared = OnPrepareDraw(pso, drawable);
-    return ActivePreparationState().objectPrepared;
+    auto& state = ActivePreparationState();
+    state.preparedMaterial = nullptr;
+    state.preparedShader = nullptr;
+    state.objectPrepared = OnPrepareDraw(pso, drawable);
+    return state.objectPrepared;
 }
 
 bool FrameObjectBindingProvider::PrepareDraw(
     PipelineState& pso,
-    const Entities::Drawable& drawable,
-    const Resources::Material& effectiveMaterial)
+    const Drawable& drawable,
+    const Material& effectiveMaterial)
 {
     std::lock_guard lock(m_stateMutex);
     const auto* effectiveShader = effectiveMaterial.GetShader();
-    ActivePreparationState().preparedMaterial = &effectiveMaterial;
-    ActivePreparationState().preparedShader = effectiveShader;
-    ActivePreparationState().objectPrepared = OnPrepareDraw(pso, drawable);
-    return ActivePreparationState().objectPrepared;
+    auto& state = ActivePreparationState();
+    state.preparedMaterial = &effectiveMaterial;
+    state.preparedShader = effectiveShader;
+    state.objectPrepared = OnPrepareDraw(pso, drawable);
+    return state.objectPrepared;
 }
 
 bool FrameObjectBindingProvider::PrepareDraw(
     PipelineState& pso,
-    const Entities::Drawable& drawable,
-    const Resources::Material& effectiveMaterial,
-    const Resources::Shader& effectiveShader)
+    const Drawable& drawable,
+    const Material& effectiveMaterial,
+    const Shader& effectiveShader)
 {
     std::lock_guard lock(m_stateMutex);
-    ActivePreparationState().preparedMaterial = &effectiveMaterial;
-    ActivePreparationState().preparedShader = &effectiveShader;
-    ActivePreparationState().objectPrepared = OnPrepareDraw(pso, drawable);
-    return ActivePreparationState().objectPrepared;
+    auto& state = ActivePreparationState();
+    state.preparedMaterial = &effectiveMaterial;
+    state.preparedShader = &effectiveShader;
+    state.objectPrepared = OnPrepareDraw(pso, drawable);
+    return state.objectPrepared;
 }
 
 void FrameObjectBindingProvider::PrepareExplicitDraw(
-    RHI::RHICommandBuffer& commandBuffer,
+    RHICommandBuffer& commandBuffer,
     PipelineState& pso,
-    const Entities::Drawable& drawable)
+    const Drawable& drawable)
 {
     std::lock_guard lock(m_stateMutex);
     OnPrepareExplicitDraw(commandBuffer, pso, drawable);
@@ -115,7 +114,7 @@ void FrameObjectBindingProvider::PrepareExplicitDraw(
 }
 
 bool FrameObjectBindingProvider::CaptureFrameBindingSet(
-    std::shared_ptr<RHI::RHIBindingSet>& outBindingSet)
+    std::shared_ptr<RHIBindingSet>& outBindingSet)
 {
     std::lock_guard lock(m_stateMutex);
     outBindingSet.reset();
@@ -127,7 +126,7 @@ bool FrameObjectBindingProvider::CaptureFrameBindingSet(
 
 bool FrameObjectBindingProvider::CapturePreparedBindingSets(
     PipelineState& pso,
-    const Entities::Drawable& drawable,
+    const Drawable& drawable,
     PreparedBindingSets& outBindings)
 {
     std::lock_guard lock(m_stateMutex);
@@ -136,7 +135,7 @@ bool FrameObjectBindingProvider::CapturePreparedBindingSets(
 
 bool FrameObjectBindingProvider::CapturePreparedObjectBindingSet(
     PipelineState& pso,
-    const Entities::Drawable& drawable,
+    const Drawable& drawable,
     PreparedBindingSets& outBindings)
 {
     std::lock_guard lock(m_stateMutex);
@@ -162,19 +161,19 @@ uint64_t FrameObjectBindingProvider::GetPreparedDrawCount() const
     return ActivePreparationState().preparedDrawCount;
 }
 
-const Resources::Material* FrameObjectBindingProvider::GetPreparedMaterial() const
+const Material* FrameObjectBindingProvider::GetPreparedMaterial() const
 {
     std::lock_guard lock(m_stateMutex);
     return ActivePreparationState().preparedMaterial;
 }
 
-const Resources::Shader* FrameObjectBindingProvider::GetPreparedShader() const
+const Shader* FrameObjectBindingProvider::GetPreparedShader() const
 {
     std::lock_guard lock(m_stateMutex);
     return ActivePreparationState().preparedShader;
 }
 
-void FrameObjectBindingProvider::OnBeginFrame(const Data::FrameDescriptor&)
+void FrameObjectBindingProvider::OnBeginFrame(const FrameDescriptor&)
 {
 }
 
@@ -196,23 +195,23 @@ bool FrameObjectBindingProvider::OnHasReservedPreparedFrameResources() const
     return false;
 }
 
-bool FrameObjectBindingProvider::OnPrepareDraw(PipelineState&, const Entities::Drawable&)
+bool FrameObjectBindingProvider::OnPrepareDraw(PipelineState&, const Drawable&)
 {
     return true;
 }
 
-void FrameObjectBindingProvider::OnPrepareExplicitDraw(RHI::RHICommandBuffer&, PipelineState&, const Entities::Drawable&)
+void FrameObjectBindingProvider::OnPrepareExplicitDraw(RHICommandBuffer&, PipelineState&, const Drawable&)
 {
 }
 
-bool FrameObjectBindingProvider::OnCaptureFrameBindingSet(std::shared_ptr<RHI::RHIBindingSet>&)
+bool FrameObjectBindingProvider::OnCaptureFrameBindingSet(std::shared_ptr<RHIBindingSet>&)
 {
     return false;
 }
 
 bool FrameObjectBindingProvider::OnCapturePreparedObjectBindingSet(
     PipelineState& pso,
-    const Entities::Drawable& drawable,
+    const Drawable& drawable,
     PreparedBindingSets& outBindings)
 {
     return OnCapturePreparedBindingSets(pso, drawable, outBindings);
@@ -220,7 +219,7 @@ bool FrameObjectBindingProvider::OnCapturePreparedObjectBindingSet(
 
 bool FrameObjectBindingProvider::OnCapturePreparedBindingSets(
     PipelineState&,
-    const Entities::Drawable&,
+    const Drawable&,
     PreparedBindingSets&)
 {
     return false;

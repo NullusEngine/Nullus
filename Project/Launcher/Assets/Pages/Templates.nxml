@@ -1,0 +1,25 @@
+<?visual-tree-asset version="1"?>
+<NXML xmlns:ui="nullus:ui">
+  <style src="../Launcher.nss" />
+  <ui:VisualElement name="templates-page" class="launcher-root templates-page">
+    <ui:VisualElement name="templates-page-header" class="page-header">
+      <ui:VisualElement class="page-heading">
+        <ui:Label name="templates-page-title" class="page-title" />
+        <ui:Label name="templates-page-subtitle" class="page-subtitle" />
+      </ui:VisualElement>
+      <ui:Button name="templates-new-project" class="hub-button primary hub-button-with-leading-icon templates-new-project">
+        <ui:VisualElement class="hub-button-leading-content hub-button-leading-new">
+          <ui:Image name="templates-new-project-icon" class="hub-button-icon hub-leading-icon" />
+          <ui:Label name="templates-new-project-label" class="hub-button-label hub-leading-label" />
+        </ui:VisualElement>
+      </ui:Button>
+    </ui:VisualElement>
+    <ui:VisualElement name="templates-empty-state" class="templates-empty-state">
+      <ui:Image name="templates-empty-icon" class="templates-empty-icon" />
+      <ui:Label name="templates-empty-label" class="empty-state-title" />
+    </ui:VisualElement>
+    <ui:ScrollView name="templates-list" class="templates-list">
+      <ui:VisualElement name="templates-items" class="templates-items" />
+    </ui:ScrollView>
+  </ui:VisualElement>
+</NXML>

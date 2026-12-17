@@ -1,0 +1,16 @@
+<?visual-tree-asset version="1"?>
+<NXML xmlns:ui="nullus:ui">
+  <style src="../Launcher.nss" />
+  <ui:VisualElement name="install-row-menu" class="install-row-menu">
+    <ui:Button name="install-set-default" class="hub-button secondary install-action-set-default">
+      <ui:Label name="install-set-default-label" class="hub-button-label" />
+    </ui:Button>
+    <ui:Button name="install-relocate" class="hub-button secondary install-action-relocate">
+      <ui:Label name="install-relocate-label" class="hub-button-label" />
+    </ui:Button>
+    <ui:Button name="install-remove-record" class="hub-button secondary install-action-remove">
+      <ui:Label name="install-remove-record-label" class="hub-button-label" />
+    </ui:Button>
+    <ui:Label name="install-remove-note" class="install-remove-note" />
+  </ui:VisualElement>
+</NXML>

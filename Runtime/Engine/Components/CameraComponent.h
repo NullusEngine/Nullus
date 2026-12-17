@@ -11,17 +11,17 @@
 #include "Components/CameraComponent.generated.h"
 #include <memory>
 
-namespace NLS::Render::Entities
+namespace NLS::Render
 {
 	class Camera;
 }
 
-namespace NLS::Engine::Components
+namespace NLS::Engine
 {
 	/**
 	* Represents a camera entity. Its position will determine its view matrix
 	*/
-	CLASS(NLS_ENGINE_API CameraComponent, Scriptable, ComponentMenu("Rendering/Camera"), DisallowMultipleComponent) : public Component
+	CLASS(NLS_ENGINE_API CameraComponent, Scriptable, ComponentMenu("Rendering/Camera"), Tag("DisallowMultipleComponent"), Icon("editor.icon.toolbar.camera")) : public Component
 	{
     public:
 		GENERATED_BODY()
@@ -45,6 +45,13 @@ namespace NLS::Engine::Components
         FUNCTION() void SetViewportRect(Maths::Vector4 value);
         FUNCTION() ECameraClearMode GetClearMode() const { return clearMode; }
         FUNCTION() void SetClearMode(ECameraClearMode value);
+        ENUM(ETransparencySortMode) { CameraDepth=0, CustomAxis=1 };
+        FUNCTION() ETransparencySortMode GetTransparencySortMode() const { return transparencySortMode; }
+        FUNCTION() void SetTransparencySortMode(ETransparencySortMode value);
+        FUNCTION(Scriptable) int GetTransparencySortModeValue() const { return int(transparencySortMode); }
+        FUNCTION(Scriptable) void SetTransparencySortModeValue(int value) { SetTransparencySortMode(static_cast<ETransparencySortMode>(value)); }
+        FUNCTION(Scriptable) Maths::Vector3 GetTransparencySortAxis() const { return transparencySortAxis; }
+        FUNCTION(Scriptable) void SetTransparencySortAxis(Maths::Vector3 value);
 		/**
 		* Sets the fov of the camera to the given value
 		* @param p_value
@@ -99,7 +106,7 @@ namespace NLS::Engine::Components
         * @param p_projectionMode
         */
         FUNCTION(Scriptable)
-        void SetProjectionMode(NLS::Render::Settings::EProjectionMode p_projectionMode);
+        void SetProjectionMode(NLS::Render::EProjectionMode p_projectionMode);
 
 		/**
 		* Defines which object layers this camera should render.
@@ -154,7 +161,7 @@ namespace NLS::Engine::Components
         * Returns the current projection mode
         */
         FUNCTION(Scriptable)
-        NLS::Render::Settings::EProjectionMode GetProjectionMode() const;
+        NLS::Render::EProjectionMode GetProjectionMode() const;
 
 		/**
 		* Returns which object layers this camera renders.
@@ -166,14 +173,18 @@ namespace NLS::Engine::Components
 		* Returns the Rendering camera instance attached to this component
 		*/
         FUNCTION()
-		Render::Entities::Camera* GetCamera();
+		Render::Camera* GetCamera();
 
         // Captured on the game thread for rendering. GetCamera retains its
         // authoring Transform and existing scripting/C++ mutation semantics.
-        Render::Entities::Camera* GetRenderCamera();
+        Render::Camera* GetRenderCamera();
 
 
 		private:
+                PROPERTY(DisplayName("Transparency Sort Mode"), Getter(GetTransparencySortMode), Setter(SetTransparencySortMode))
+                ETransparencySortMode transparencySortMode=ETransparencySortMode::CameraDepth;
+                PROPERTY(DisplayName("Transparency Sort Axis"), Getter(GetTransparencySortAxis), Setter(SetTransparencySortAxis))
+                Maths::Vector3 transparencySortAxis{0,1,0};
                 PROPERTY(DisplayName("Target Display"), Getter(GetTargetDisplay), Setter(SetTargetDisplay), Range(0, 7)) int targetDisplay = 0;
                 PROPERTY(DisplayName("Depth"), Getter(GetDepth), Setter(SetDepth)) float depth = 0;
                 PROPERTY(DisplayName("Viewport Rect"), Getter(GetViewportRect), Setter(SetViewportRect)) Maths::Vector4 viewportRect = {0,0,1,1};
@@ -188,17 +199,17 @@ namespace NLS::Engine::Components
 			float nearClip = 0.1f;
 			PROPERTY(DisplayName("Far Clip"), FormerlySerializedAs("far"), Getter(GetFar), Setter(SetFar))
 			float farClip = 100.0f;
-			PROPERTY(DisplayName("Clear Color"), Getter(GetClearColor), Setter(SetClearColor))
-			Maths::Vector3 clearColor = {0.1921569f, 0.3019608f, 0.4745098f};
+            PROPERTY(DisplayName("Clear Color"), Tag("ColorUsage"), Getter(GetClearColor), Setter(SetClearColor))
+            Maths::Vector3 clearColor = {0.1921569f, 0.3019608f, 0.4745098f};
 			PROPERTY(DisplayName("Frustum Geometry Culling"), Getter(HasFrustumGeometryCulling), Setter(SetFrustumGeometryCulling))
 			bool frustumGeometryCulling = false;
 			PROPERTY(DisplayName("Frustum Light Culling"), Getter(HasFrustumLightCulling), Setter(SetFrustumLightCulling))
 			bool frustumLightCulling = false;
 			PROPERTY(DisplayName("Projection Mode"), Getter(GetProjectionMode), Setter(SetProjectionMode))
-			NLS::Render::Settings::EProjectionMode projectionMode = NLS::Render::Settings::EProjectionMode::PERSPECTIVE;
+			NLS::Render::EProjectionMode projectionMode = NLS::Render::EProjectionMode::PERSPECTIVE;
 			PROPERTY(DisplayName("Visible Layers"), Getter(GetVisibleLayers), Setter(SetVisibleLayers))
 			NLS::Engine::LayerMask visibleLayers = NLS::Engine::LayerMask{0xFFFFFFFFu};
-			Render::Entities::Camera* m_camera = nullptr;
+			Render::Camera* m_camera = nullptr;
                 struct PresentationCamera;
                 std::shared_ptr<PresentationCamera> m_presentationCamera;
 	};

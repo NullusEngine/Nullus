@@ -4,7 +4,7 @@
 
 #include "RenderDef.h"
 
-namespace NLS::Render::Data
+namespace NLS::Render
 {
 	struct NLS_RENDER_API DrawCallOptimizationStats
 	{

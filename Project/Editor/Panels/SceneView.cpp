@@ -1,5 +1,11 @@
-#include "ImGui/imgui.h"
-#include "ImGui/imgui_internal.h"
+#include <Scripting/GameInputFrame.h>
+#include "UI/EditorUiScale.h"
+#include "Core/Filesystem/FileSystem.h"
+#include <UI/Controls/GenericMenu.h>
+#include <UI/Controls/Button.h>
+#include <UI/Controls/Shape.h>
+#include <UI/Controls/Label.h>
+#include <Rendering/RHI/Core/RHIRenderSurfaceConvention.h>
 
 #include "Rendering/DebugSceneRenderer.h"
 #include "Rendering/GridRenderPass.h"
@@ -7,7 +13,9 @@
 #include "Rendering/PickingRenderPass.h"
 #include "Rendering/SceneRendererFactory.h"
 #include "Core/EditorActions.h"
+#include "Panels/Hierarchy.h"
 #include "Core/PrefabInstanceResourceLifetime.h"
+#include "Assets/ArtifactLoadTelemetry.h"
 #include "Core/RecentBackgroundWorkGate.h"
 #include "Assets/EditorAssetDragDropBridge.h"
 #include "Assets/EditorAssetDragPayload.h"
@@ -16,8 +24,17 @@
 #include "Project/Editor/Assets/DistanceFieldBuildService.h"
 #include "Components/MeshFilter.h"
 #include "Components/MeshRenderer.h"
+#include "Components/PhysicsColliderComponent.h"
+#include <Math/Matrix4.h>
+#include <Windowing/Inputs/EKey.h>
 #include "Engine/Assets/PrefabAsset.h"
 #include "Panels/SceneView.h"
+#include "Panels/SceneViewRectSelection.h"
+
+#include <Debug/Logger.h>
+#include <UI/Controls/Image.h>
+#include "Panels/SceneViewCameraPreviewRenderer.h"
+
 #include "Panels/GameView.h"
 #include "Panels/HierarchyUndo.h"
 #include "Panels/SceneViewPickingPolicy.h"
@@ -27,7 +44,6 @@
 #include "Core/EditorInteractionBlocker.h"
 #include "Core/RendererResourceStreamingBudget.h"
 #include "Core/SceneCameraFocus.h"
-#include "Core/EditorGuiInput.h"
 #include "Shortcuts/EditorInputActions.h"
 #include "Inspector/EditorSelectionService.h"
 #include "Core/SceneSelection.h"
@@ -36,7 +52,6 @@
 #include "Undo/EditorUndoMutationContext.h"
 #include "Undo/EditorUndoService.h"
 #include "Undo/SceneObjectUndoTarget.h"
-#include "ImGuizmo.h"
 #include "Debug/Logger.h"
 #include "Rendering/Context/DriverAccess.h"
 #include "Rendering/Assets/MeshArtifact.h"
@@ -49,18 +64,17 @@
 #include "Core/ResourceManagement/ResourceLifetimeRegistry.h"
 #include "Core/ResourceManagement/TextureManager.h"
 #include "Rendering/Resources/Material.h"
+#include "Rendering/Resources/Mesh.h"
 #include "Jobs/JobSystem.h"
 #include <ServiceLocator.h>
-#include <UI/Plugins/DragDrop.h>
-#include <UI/Plugins/IPlugin.h>
-#include <UI/UIManager.h>
-#include <UI/Widgets/Layout/Group.h>
+#include <Math/Vector4.h>
 #include <algorithm>
 #include <any>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
@@ -73,25 +87,24 @@
 #include <utility>
 #include <vector>
 using namespace NLS;
+using namespace NLS::Editor;
 
-namespace NLS::Editor::Panels
+namespace NLS::Editor
 {
 struct SceneViewGizmoEditState
 {
-    std::optional<Core::SceneViewGizmoMatrix> pendingModelMatrix;
-    std::optional<Core::RectToolTransform> pendingLocalTransform;
-    Core::EGizmoOperation operation = Core::EGizmoOperation::TRANSLATE;
-    Core::SceneViewGizmoPivot pivot = Core::SceneViewGizmoPivot::Pivot;
-    Core::SceneViewGizmoSpace space = Core::SceneViewGizmoSpace::Global;
-    Core::SceneViewGizmoMatrix initialModelMatrix{};
+    std::optional<SceneViewGizmoMatrix> pendingModelMatrix;
+    std::optional<RectToolTransform> pendingLocalTransform;
+    EGizmoOperation operation = EGizmoOperation::TRANSLATE;
+    SceneViewGizmoPivot pivot = SceneViewGizmoPivot::Pivot;
+    SceneViewGizmoSpace space = SceneViewGizmoSpace::Global;
+    SceneViewGizmoMatrix initialModelMatrix{};
     uint64_t selectionRevision = 0;
-    bool multi = false;
 };
 }
 
 namespace
 {
-constexpr float kSceneViewGizmoCameraLength = 8.0f;
 constexpr float kSceneViewDefaultFocusDistance = 15.0f;
 constexpr float kSceneViewPrefabDragFallbackDistance = 12.0f;
 constexpr uint64_t kSceneViewHoverPickingVisibleDrawBudget = 1024u;
@@ -99,20 +112,20 @@ constexpr size_t kSceneViewImportedPrefabPreloadGateCapacity = 256u;
 constexpr size_t kSceneViewValidationMinimumVisibleSceneLoadObjects = 32u;
 constexpr auto kSceneViewImportedPrefabPreloadGateTtl = std::chrono::seconds(3);
 
-using SceneViewTransformSnapshot = Editor::Core::RectToolTransform;
+using SceneViewTransformSnapshot = RectToolTransform;
 
-Editor::Undo::UndoScopeId BuildSceneViewUndoScope(const Engine::GameObject& gameObject);
+UndoScopeId BuildSceneViewUndoScope(const Engine::GameObject& gameObject);
 
 struct SceneViewGizmoTarget
 {
-    Editor::Undo::SceneObjectUndoTarget object;
+    SceneObjectUndoTarget object;
 };
 
 std::optional<SceneViewGizmoTarget> CaptureSceneViewGizmoTarget(
     Engine::GameObject& gameObject,
-    const Editor::Undo::UndoScopeId& scope)
+    const UndoScopeId& scope)
 {
-    auto object = Editor::Undo::SceneObjectUndoTarget::Capture(gameObject, scope);
+    auto object = SceneObjectUndoTarget::Capture(gameObject, scope);
     if (!object.has_value())
         return std::nullopt;
 
@@ -121,10 +134,10 @@ std::optional<SceneViewGizmoTarget> CaptureSceneViewGizmoTarget(
 
 Engine::GameObject* ResolveSceneViewGizmoTarget(const SceneViewGizmoTarget& target)
 {
-    if (!NLS::Core::ServiceLocator::Contains<Editor::Core::EditorActions>())
+    if (!NLS::Core::ServiceLocator::Contains<EditorActions>())
         return nullptr;
 
-    auto& actions = NLS::Core::ServiceLocator::Get<Editor::Core::EditorActions>();
+    auto& actions = NLS::Core::ServiceLocator::Get<EditorActions>();
     auto* gameObject = target.object.Resolve();
     if (gameObject == nullptr || gameObject->GetScene() == nullptr)
         return nullptr;
@@ -170,16 +183,16 @@ bool ApplySceneViewTransform(const SceneViewGizmoTarget& target, const SceneView
         snapshot.localPosition,
         snapshot.localRotation,
         snapshot.localScale);
-    if (NLS::Core::ServiceLocator::Contains<Editor::Core::EditorActions>())
+    if (NLS::Core::ServiceLocator::Contains<EditorActions>())
         EDITOR_EXEC(MarkOwningSceneDirty(*gameObject));
     return true;
 }
 
-class SceneViewTransformUndoCommand final : public Editor::Undo::IEditorUndoCommand
+class SceneViewTransformUndoCommand final : public IEditorUndoCommand
 {
 public:
     SceneViewTransformUndoCommand(
-        Editor::Undo::UndoCommandInfo info,
+        UndoCommandInfo info,
         SceneViewGizmoTarget target,
         const SceneViewTransformSnapshot before,
         const SceneViewTransformSnapshot after)
@@ -190,50 +203,50 @@ public:
     {
     }
 
-    [[nodiscard]] Editor::Undo::UndoCommandInfo GetInfo() const override
+    [[nodiscard]] UndoCommandInfo GetInfo() const override
     {
         return m_info;
     }
 
-    [[nodiscard]] Editor::Undo::UndoValidationResult Validate(
-        const Editor::Undo::UndoDirection,
-        const Editor::Undo::UndoExecutionContext&) const override
+    [[nodiscard]] UndoValidationResult Validate(
+        const UndoDirection,
+        const UndoExecutionContext&) const override
     {
         return ReadSceneViewTransform(m_target).has_value()
-            ? Editor::Undo::UndoValidationResult::Ready()
-            : Editor::Undo::UndoValidationResult::Stale("The transformed GameObject is no longer valid in this Scene.");
+            ? UndoValidationResult::Ready()
+            : UndoValidationResult::Stale("The transformed GameObject is no longer valid in this Scene.");
     }
 
-    Editor::Undo::UndoStartResult Apply(
-        const Editor::Undo::UndoDirection direction,
-        const Editor::Undo::UndoExecutionContext&,
-        Editor::Undo::UndoCompletion) override
+    UndoStartResult Apply(
+        const UndoDirection direction,
+        const UndoExecutionContext&,
+        UndoCompletion) override
     {
-        return ApplySceneViewTransform(m_target, direction == Editor::Undo::UndoDirection::Undo ? m_before : m_after)
-            ? Editor::Undo::UndoStartResult::Completed()
-            : Editor::Undo::UndoStartResult::Failed("The transformed GameObject is no longer valid in this Scene.");
+        return ApplySceneViewTransform(m_target, direction == UndoDirection::Undo ? m_before : m_after)
+            ? UndoStartResult::Completed()
+            : UndoStartResult::Failed("The transformed GameObject is no longer valid in this Scene.");
     }
 
-    bool TryMergeFrom(const Editor::Undo::IEditorUndoCommand&) override
+    bool TryMergeFrom(const IEditorUndoCommand&) override
     {
         return false;
     }
 
 private:
-    Editor::Undo::UndoCommandInfo m_info;
+    UndoCommandInfo m_info;
     SceneViewGizmoTarget m_target;
     SceneViewTransformSnapshot m_before;
     SceneViewTransformSnapshot m_after;
 };
 
-class SceneViewTransformEdit final : public Editor::Undo::IEditorUndoEdit
+class SceneViewTransformEdit final : public IEditorUndoEdit
 {
 public:
     SceneViewTransformEdit(
-        Editor::Undo::UndoCommandInfo info,
+        UndoCommandInfo info,
         SceneViewGizmoTarget target,
         const SceneViewTransformSnapshot before,
-        std::shared_ptr<Editor::Panels::SceneViewGizmoEditState> state)
+        std::shared_ptr<SceneViewGizmoEditState> state)
         : m_info(std::move(info))
         , m_target(std::move(target))
         , m_before(before)
@@ -241,54 +254,54 @@ public:
     {
     }
 
-    [[nodiscard]] Editor::Undo::UndoValidationResult Validate(
-        const Editor::Undo::UndoExecutionContext&) const override
+    [[nodiscard]] UndoValidationResult Validate(
+        const UndoExecutionContext&) const override
     {
         return ReadSceneViewTransform(m_target).has_value()
-            ? Editor::Undo::UndoValidationResult::Ready()
-            : Editor::Undo::UndoValidationResult::Stale("The transformed GameObject is no longer valid in this Scene.");
+            ? UndoValidationResult::Ready()
+            : UndoValidationResult::Stale("The transformed GameObject is no longer valid in this Scene.");
     }
 
-    Editor::Undo::UndoStartResult Preview(
-        const Editor::Undo::UndoExecutionContext&,
-        Editor::Undo::UndoCompletion) override
+    UndoStartResult Preview(
+        const UndoExecutionContext&,
+        UndoCompletion) override
     {
         auto* gameObject = ResolveSceneViewGizmoTarget(m_target);
         if (gameObject == nullptr || gameObject->GetTransform() == nullptr)
-            return Editor::Undo::UndoStartResult::Failed("The transformed GameObject is no longer valid in this Scene.");
+            return UndoStartResult::Failed("The transformed GameObject is no longer valid in this Scene.");
         if (!m_state || (!m_state->pendingModelMatrix.has_value() && !m_state->pendingLocalTransform.has_value()))
-            return Editor::Undo::UndoStartResult::Failed("The Scene View gizmo has no pending transform.");
+            return UndoStartResult::Failed("The Scene View gizmo has no pending transform.");
         if (m_state->pendingModelMatrix && !std::all_of(m_state->pendingModelMatrix->begin(), m_state->pendingModelMatrix->end(),
             [](const float value) { return std::isfinite(value); }))
-            return Editor::Undo::UndoStartResult::Failed("The Scene View gizmo produced an invalid transform.");
+            return UndoStartResult::Failed("The Scene View gizmo produced an invalid transform.");
 
         // PreviewEditSession establishes the mutation context before this runs.
         // Both gizmos only calculate a candidate; the edit owns the actual write.
         if (m_state->pendingLocalTransform)
         {
             if (!ApplySceneViewTransform(m_target, *m_state->pendingLocalTransform))
-                return Editor::Undo::UndoStartResult::Failed("The Rect tool target is no longer valid.");
+                return UndoStartResult::Failed("The Rect tool target is no longer valid.");
         }
         else
-            NLS::Editor::Core::ApplyGameObjectWorldGizmoMatrix(
+            NLS::Editor::ApplyGameObjectWorldGizmoMatrix(
                 *gameObject,
                 *m_state->pendingModelMatrix,
                 m_state->operation,
                 m_state->pivot);
         const auto current = ReadSceneViewTransform(*gameObject);
         if (!current.has_value())
-            return Editor::Undo::UndoStartResult::Failed("The transformed GameObject is no longer valid in this Scene.");
+            return UndoStartResult::Failed("The transformed GameObject is no longer valid in this Scene.");
         m_after = *current;
-        return Editor::Undo::UndoStartResult::Completed();
+        return UndoStartResult::Completed();
     }
 
-    Editor::Undo::UndoStartResult Cancel(
-        const Editor::Undo::UndoExecutionContext&,
-        Editor::Undo::UndoCompletion) override
+    UndoStartResult Cancel(
+        const UndoExecutionContext&,
+        UndoCompletion) override
     {
         return ApplySceneViewTransform(m_target, m_before)
-            ? Editor::Undo::UndoStartResult::Completed()
-            : Editor::Undo::UndoStartResult::Failed("The transformed GameObject is no longer valid in this Scene.");
+            ? UndoStartResult::Completed()
+            : UndoStartResult::Failed("The transformed GameObject is no longer valid in this Scene.");
     }
 
     [[nodiscard]] bool HasChanges() const override
@@ -296,7 +309,7 @@ public:
         return m_after.has_value() && *m_after != m_before;
     }
 
-    [[nodiscard]] Editor::Undo::UndoCommandPtr BuildCommand() override
+    [[nodiscard]] UndoCommandPtr BuildCommand() override
     {
         if (!HasChanges())
             return {};
@@ -304,94 +317,94 @@ public:
     }
 
 private:
-    Editor::Undo::UndoCommandInfo m_info;
+    UndoCommandInfo m_info;
     SceneViewGizmoTarget m_target;
     SceneViewTransformSnapshot m_before;
     std::optional<SceneViewTransformSnapshot> m_after;
-    std::shared_ptr<Editor::Panels::SceneViewGizmoEditState> m_state;
+    std::shared_ptr<SceneViewGizmoEditState> m_state;
 };
 
 struct SceneViewGroupTransformEntry
 {
     SceneViewGizmoTarget target;
     SceneViewTransformSnapshot before, after;
-    Editor::Core::SceneSelectionTransform worldBefore;
+    SceneSelectionTransform worldBefore;
 };
 
-Editor::Undo::UndoValidationResult ValidateGroupTransforms(const std::vector<SceneViewGroupTransformEntry>& entries)
+UndoValidationResult ValidateGroupTransforms(const std::vector<SceneViewGroupTransformEntry>& entries)
 {
     for (const auto& entry : entries)
         if (!ReadSceneViewTransform(entry.target))
-            return Editor::Undo::UndoValidationResult::Stale("A transformed object no longer belongs to the working Scene.");
-    return Editor::Undo::UndoValidationResult::Ready();
+            return UndoValidationResult::Stale("A transformed object no longer belongs to the working Scene.");
+    return UndoValidationResult::Ready();
 }
 
-class SceneViewGroupTransformCommand final : public Editor::Undo::IEditorUndoCommand
+class SceneViewGroupTransformCommand final : public IEditorUndoCommand
 {
 public:
-    SceneViewGroupTransformCommand(Editor::Undo::UndoCommandInfo info, std::vector<SceneViewGroupTransformEntry> entries)
+    SceneViewGroupTransformCommand(UndoCommandInfo info, std::vector<SceneViewGroupTransformEntry> entries)
         : m_info(std::move(info)), m_entries(std::move(entries)) {}
-    Editor::Undo::UndoCommandInfo GetInfo() const override { return m_info; }
-    Editor::Undo::UndoValidationResult Validate(Editor::Undo::UndoDirection, const Editor::Undo::UndoExecutionContext&) const override
+    UndoCommandInfo GetInfo() const override { return m_info; }
+    UndoValidationResult Validate(UndoDirection, const UndoExecutionContext&) const override
     { return ValidateGroupTransforms(m_entries); }
-    Editor::Undo::UndoStartResult Apply(Editor::Undo::UndoDirection direction, const Editor::Undo::UndoExecutionContext&, Editor::Undo::UndoCompletion) override
+    UndoStartResult Apply(UndoDirection direction, const UndoExecutionContext&, UndoCompletion) override
     {
-        if (ValidateGroupTransforms(m_entries).state != Editor::Undo::UndoValidationState::Ready)
-            return Editor::Undo::UndoStartResult::Failed("A transformed object no longer exists.");
+        if (ValidateGroupTransforms(m_entries).state != UndoValidationState::Ready)
+            return UndoStartResult::Failed("A transformed object no longer exists.");
         size_t applied = 0;
         for (; applied < m_entries.size(); ++applied)
         {
             const auto& entry = m_entries[applied];
-            if (!ApplySceneViewTransform(entry.target, direction == Editor::Undo::UndoDirection::Undo ? entry.before : entry.after))
+            if (!ApplySceneViewTransform(entry.target, direction == UndoDirection::Undo ? entry.before : entry.after))
             {
                 bool rollbackFailed = false;
                 while (applied > 0)
                 {
                     const auto& previous = m_entries[--applied];
                     rollbackFailed |= !ApplySceneViewTransform(previous.target,
-                        direction == Editor::Undo::UndoDirection::Undo ? previous.after : previous.before);
+                        direction == UndoDirection::Undo ? previous.after : previous.before);
                 }
-                return Editor::Undo::UndoStartResult::Failed("The group transform could not be applied.", rollbackFailed);
+                return UndoStartResult::Failed("The group transform could not be applied.", rollbackFailed);
             }
         }
-        return Editor::Undo::UndoStartResult::Completed();
+        return UndoStartResult::Completed();
     }
-    bool TryMergeFrom(const Editor::Undo::IEditorUndoCommand&) override { return false; }
+    bool TryMergeFrom(const IEditorUndoCommand&) override { return false; }
 private:
-    Editor::Undo::UndoCommandInfo m_info;
+    UndoCommandInfo m_info;
     std::vector<SceneViewGroupTransformEntry> m_entries;
 };
 
-class SceneViewGroupTransformEdit final : public Editor::Undo::IEditorUndoEdit
+class SceneViewGroupTransformEdit final : public IEditorUndoEdit
 {
 public:
-    SceneViewGroupTransformEdit(Editor::Undo::UndoCommandInfo info, std::vector<SceneViewGroupTransformEntry> entries,
-        std::shared_ptr<Editor::Panels::SceneViewGizmoEditState> state)
+    SceneViewGroupTransformEdit(UndoCommandInfo info, std::vector<SceneViewGroupTransformEntry> entries,
+        std::shared_ptr<SceneViewGizmoEditState> state)
         : m_info(std::move(info)), m_entries(std::move(entries)), m_state(std::move(state)) {}
-    Editor::Undo::UndoValidationResult Validate(const Editor::Undo::UndoExecutionContext&) const override
+    UndoValidationResult Validate(const UndoExecutionContext&) const override
     { return ValidateGroupTransforms(m_entries); }
-    Editor::Undo::UndoStartResult Preview(const Editor::Undo::UndoExecutionContext&, Editor::Undo::UndoCompletion) override
+    UndoStartResult Preview(const UndoExecutionContext&, UndoCompletion) override
     {
-        if (!m_state || !m_state->pendingModelMatrix || ValidateGroupTransforms(m_entries).state != Editor::Undo::UndoValidationState::Ready)
-            return Editor::Undo::UndoStartResult::Failed("The group transform is no longer available.");
-        std::vector<Editor::Core::SceneSelectionTransform> candidates;
+        if (!m_state || !m_state->pendingModelMatrix || ValidateGroupTransforms(m_entries).state != UndoValidationState::Ready)
+            return UndoStartResult::Failed("The group transform is no longer available.");
+        std::vector<SceneSelectionTransform> candidates;
         for (const auto& entry : m_entries)
         {
-            auto candidate = Editor::Core::TransformSceneSelection(entry.worldBefore,
-                Editor::Core::FromImGuizmoMatrix(m_state->initialModelMatrix),
-                Editor::Core::FromImGuizmoMatrix(*m_state->pendingModelMatrix),
+            auto candidate = TransformSceneSelection(entry.worldBefore,
+                FromGizmoMatrix(m_state->initialModelMatrix),
+                FromGizmoMatrix(*m_state->pendingModelMatrix),
                 m_state->operation, m_state->pivot, m_state->space);
             for (const float value : {candidate.worldPosition.x, candidate.worldPosition.y, candidate.worldPosition.z,
                 candidate.localScale.x, candidate.localScale.y, candidate.localScale.z,
                 candidate.worldRotation.x, candidate.worldRotation.y, candidate.worldRotation.z, candidate.worldRotation.w})
-                if (!std::isfinite(value)) return Editor::Undo::UndoStartResult::Failed("The group transform is not finite.");
+                if (!std::isfinite(value)) return UndoStartResult::Failed("The group transform is not finite.");
             candidates.push_back(candidate);
         }
         for (size_t index = 0; index < m_entries.size(); ++index)
         {
             auto& entry = m_entries[index];
             auto* object = ResolveSceneViewGizmoTarget(entry.target);
-            if (!object) return Editor::Undo::UndoStartResult::Failed("A transformed object no longer exists.");
+            if (!object) return UndoStartResult::Failed("A transformed object no longer exists.");
             auto& transform = *object->GetTransform();
             transform.SetWorldPosition(candidates[index].worldPosition);
             transform.SetWorldRotation(candidates[index].worldRotation);
@@ -399,37 +412,37 @@ public:
             entry.after = *ReadSceneViewTransform(*object);
             EDITOR_EXEC(MarkOwningSceneDirty(*object));
         }
-        return Editor::Undo::UndoStartResult::Completed();
+        return UndoStartResult::Completed();
     }
-    Editor::Undo::UndoStartResult Cancel(const Editor::Undo::UndoExecutionContext&, Editor::Undo::UndoCompletion) override
+    UndoStartResult Cancel(const UndoExecutionContext&, UndoCompletion) override
     {
         for (const auto& entry : m_entries)
             if (ReadSceneViewTransform(entry.target)) static_cast<void>(ApplySceneViewTransform(entry.target, entry.before));
-        return Editor::Undo::UndoStartResult::Completed();
+        return UndoStartResult::Completed();
     }
     bool HasChanges() const override
     { return std::any_of(m_entries.begin(), m_entries.end(), [](const auto& entry) { return entry.before != entry.after; }); }
-    Editor::Undo::UndoCommandPtr BuildCommand() override
+    UndoCommandPtr BuildCommand() override
     {
         return HasChanges() ? std::make_unique<SceneViewGroupTransformCommand>(m_info, m_entries) : nullptr;
     }
 private:
-    Editor::Undo::UndoCommandInfo m_info;
+    UndoCommandInfo m_info;
     std::vector<SceneViewGroupTransformEntry> m_entries;
-    std::shared_ptr<Editor::Panels::SceneViewGizmoEditState> m_state;
+    std::shared_ptr<SceneViewGizmoEditState> m_state;
 };
 
-Editor::Undo::UndoScopeId BuildSceneViewUndoScope(const Engine::SceneSystem::Scene& scene)
+UndoScopeId BuildSceneViewUndoScope(const Engine::Scene& scene)
 {
-    if (!NLS::Core::ServiceLocator::Contains<Editor::Core::EditorActions>())
+    if (!NLS::Core::ServiceLocator::Contains<EditorActions>())
         return {};
-    return NLS::Core::ServiceLocator::Get<Editor::Core::EditorActions>().GetUndoScopeForScene(scene);
+    return NLS::Core::ServiceLocator::Get<EditorActions>().GetUndoScopeForScene(scene);
 }
 
-Editor::Undo::UndoScopeId BuildSceneViewUndoScope(const Engine::GameObject& gameObject)
+UndoScopeId BuildSceneViewUndoScope(const Engine::GameObject& gameObject)
 {
     const auto* scene = gameObject.GetScene();
-    return scene != nullptr ? BuildSceneViewUndoScope(*scene) : Editor::Undo::UndoScopeId {};
+    return scene != nullptr ? BuildSceneViewUndoScope(*scene) : UndoScopeId {};
 }
 
 std::mutex& SceneViewImportedPrefabPreloadMutex()
@@ -438,48 +451,48 @@ std::mutex& SceneViewImportedPrefabPreloadMutex()
     return mutex;
 }
 
-NLS::Editor::Core::RecentBackgroundWorkGate& SceneViewImportedPrefabPreloadGate()
+NLS::Editor::RecentBackgroundWorkGate& SceneViewImportedPrefabPreloadGate()
 {
-    static NLS::Editor::Core::RecentBackgroundWorkGate gate(
+    static NLS::Editor::RecentBackgroundWorkGate gate(
         kSceneViewImportedPrefabPreloadGateCapacity,
         kSceneViewImportedPrefabPreloadGateTtl);
     return gate;
 }
 
 std::string BuildSceneViewImportedPrefabPayloadKey(
-    const NLS::Editor::Assets::EditorAssetDragPayload& payload)
+    const NLS::Editor::EditorAssetDragPayload& payload)
 {
-    return NLS::Editor::Assets::GetEditorAssetDragPayloadPath(payload) + "|" +
-        NLS::Editor::Assets::GetEditorAssetDragPayloadGuid(payload) + "|" +
-        NLS::Editor::Assets::GetEditorAssetDragPayloadSubAssetKey(payload);
+    return NLS::Editor::GetEditorAssetDragPayloadPath(payload) + "|" +
+        NLS::Editor::GetEditorAssetDragPayloadGuid(payload) + "|" +
+        NLS::Editor::GetEditorAssetDragPayloadSubAssetKey(payload);
 }
 
 bool TryCacheSceneViewImportedPrefabPayload(
-    const NLS::Editor::Assets::EditorAssetDragPayload& payload,
+    const NLS::Editor::EditorAssetDragPayload& payload,
     std::string& assetPath,
     std::string& subAssetKey,
-    NLS::Core::Assets::AssetId& assetId,
-    NLS::Core::Assets::AssetType& assetType)
+    NLS::Core::AssetId& assetId,
+    NLS::Core::AssetType& assetType)
 {
-    assetPath = NLS::Editor::Assets::GetEditorAssetDragPayloadPath(payload);
+    assetPath = NLS::Editor::GetEditorAssetDragPayloadPath(payload);
     if (assetPath.empty())
         return false;
 
-    assetId = NLS::Editor::Assets::GetEditorAssetDragPayloadAssetId(payload);
+    assetId = NLS::Editor::GetEditorAssetDragPayloadAssetId(payload);
     if (!assetId.IsValid())
         return false;
 
     assetType = payload.generatedModelPrefab != 0u
-        ? NLS::Core::Assets::AssetType::ModelScene
-        : NLS::Core::Assets::InferAssetType(EDITOR_CONTEXT(projectAssetsPath) / std::filesystem::path(assetPath));
-    if (assetType != NLS::Core::Assets::AssetType::ModelScene &&
-        assetType != NLS::Core::Assets::AssetType::Prefab)
+        ? NLS::Core::AssetType::ModelScene
+        : NLS::Core::InferAssetType(EDITOR_CONTEXT(projectAssetsPath) / std::filesystem::path(assetPath));
+    if (assetType != NLS::Core::AssetType::ModelScene &&
+        assetType != NLS::Core::AssetType::Prefab)
     {
         return false;
     }
 
-    subAssetKey = NLS::Editor::Assets::GetEditorAssetDragPayloadSubAssetKey(payload);
-    subAssetKey = NLS::Editor::Assets::NormalizeGeneratedPrefabSubAssetKeyForAssetPath(
+    subAssetKey = NLS::Editor::GetEditorAssetDragPayloadSubAssetKey(payload);
+    subAssetKey = NLS::Editor::NormalizeGeneratedPrefabSubAssetKeyForAssetPath(
         assetPath,
         std::move(subAssetKey),
         assetType);
@@ -487,7 +500,7 @@ bool TryCacheSceneViewImportedPrefabPayload(
 }
 
 bool ScheduleSceneViewImportedPrefabPreloadOnce(
-    const NLS::Editor::Assets::EditorAssetDragPayload& payload)
+    const NLS::Editor::EditorAssetDragPayload& payload)
 {
     const auto key = BuildSceneViewImportedPrefabPayloadKey(payload);
     if (key.empty())
@@ -496,14 +509,14 @@ bool ScheduleSceneViewImportedPrefabPreloadOnce(
         std::lock_guard lock(SceneViewImportedPrefabPreloadMutex());
         if (!SceneViewImportedPrefabPreloadGate().TryBegin(
                 key,
-                NLS::Editor::Core::RecentBackgroundWorkGate::Clock::now()))
+                NLS::Editor::RecentBackgroundWorkGate::Clock::now()))
             return false;
     }
 
-    struct SceneViewPrefabDragPreloadJob final : NLS::Base::Jobs::IJob
+    struct SceneViewPrefabDragPreloadJob final : NLS::Base::IJob
     {
         SceneViewPrefabDragPreloadJob(
-            NLS::Editor::Assets::EditorAssetDragPayload payload,
+            NLS::Editor::EditorAssetDragPayload payload,
             std::filesystem::path projectAssetsPath,
             std::string key)
             : payload(std::move(payload))
@@ -517,8 +530,8 @@ bool ScheduleSceneViewImportedPrefabPreloadOnce(
             auto completion = SceneViewImportedPrefabPreloadGate().CompleteOnScopeExit(key);
             try
             {
-                NLS::Editor::Assets::EditorAssetDragDropBridge bridge(projectAssetsPath);
-                const auto path = NLS::Editor::Assets::GetEditorAssetDragPayloadPath(payload);
+                NLS::Editor::EditorAssetDragDropBridge bridge(projectAssetsPath);
+                const auto path = NLS::Editor::GetEditorAssetDragPayloadPath(payload);
                 const auto begin = std::chrono::steady_clock::now();
                 NLS_LOG_INFO("Scene View prefab drag hot-cache preload started: " + path);
                 const bool ready = bridge.PreloadImportedAssetHandlePrefabHotCache(payload);
@@ -541,18 +554,18 @@ bool ScheduleSceneViewImportedPrefabPreloadOnce(
             }
         }
 
-        NLS::Editor::Assets::EditorAssetDragPayload payload;
+        NLS::Editor::EditorAssetDragPayload payload;
         std::filesystem::path projectAssetsPath;
         std::string key;
     };
 
     const auto projectAssetsPath = std::filesystem::path(EDITOR_CONTEXT(projectAssetsPath));
-    const auto handle = NLS::Base::Jobs::Schedule(
+    const auto handle = NLS::Base::Schedule(
         SceneViewPrefabDragPreloadJob(payload, projectAssetsPath, key),
         {
             {},
-            NLS::Base::Jobs::JobPriority::High,
-            NLS::Base::Jobs::JobSafetyPolicy::MaySyncWait,
+            NLS::Base::JobPriority::High,
+            NLS::Base::JobSafetyPolicy::MaySyncWait,
             "SceneView::PrefabDragPreload"
         });
     const bool scheduled = handle.id != 0u;
@@ -563,7 +576,7 @@ bool ScheduleSceneViewImportedPrefabPreloadOnce(
     }
     else
     {
-        NLS_LOG_INFO("Scene View prefab drag hot-cache preload queued: " + NLS::Editor::Assets::GetEditorAssetDragPayloadPath(payload));
+        NLS_LOG_INFO("Scene View prefab drag hot-cache preload queued: " + NLS::Editor::GetEditorAssetDragPayloadPath(payload));
     }
     return scheduled;
 }
@@ -617,88 +630,20 @@ void TraceSceneViewCacheSegmentChange(
     NLS_PROFILE_NAMED_SCOPE(scopeName);
 }
 
-ImGuizmo::OPERATION ToNativeImGuizmoOperation(Editor::Core::EGizmoOperation operation)
-{
-    switch (Editor::Core::ToImGuizmoOperation(operation))
-    {
-    case Editor::Core::SceneViewGizmoOperation::Rotate:
-        return ImGuizmo::ROTATE;
-    case Editor::Core::SceneViewGizmoOperation::Scale:
-        return ImGuizmo::SCALE;
-    case Editor::Core::SceneViewGizmoOperation::Translate:
-    default:
-        return ImGuizmo::TRANSLATE;
-    }
-}
-
-ImGuizmo::MODE ToNativeImGuizmoMode(const Editor::Core::SceneViewGizmoSpace space)
-{
-    return space == Editor::Core::SceneViewGizmoSpace::Local
-        ? ImGuizmo::LOCAL
-        : ImGuizmo::WORLD;
-}
-
-Engine::GameObject* PickGameObjectAtRenderCoordinate(
-    Editor::Rendering::PickingRenderPass& pickingPass,
-    const float x,
-    const float y)
-{
-    auto pickingResult = pickingPass.PickAtRenderCoordinate(
-        static_cast<uint32_t>(x),
-        static_cast<uint32_t>(y));
-
-    if (pickingResult.has_value())
-    {
-        if (const auto pickedGameObject = std::get_if<Engine::GameObject*>(&pickingResult.value()))
-            return *pickedGameObject;
-    }
-
-    return nullptr;
-}
-
-Engine::GameObject* PickGameObjectNearRenderCoordinate(
-    Editor::Rendering::PickingRenderPass& pickingPass,
-    const Maths::Vector2& mousePos,
-    const float maxRenderX,
-    const float maxRenderY)
-{
-    constexpr float kClickPickRadius = 2.0f;
-    const std::array<Maths::Vector2, 9> offsets {{
-        {0.0f, 0.0f},
-        {-kClickPickRadius, 0.0f},
-        {kClickPickRadius, 0.0f},
-        {0.0f, -kClickPickRadius},
-        {0.0f, kClickPickRadius},
-        {-kClickPickRadius, -kClickPickRadius},
-        {kClickPickRadius, -kClickPickRadius},
-        {-kClickPickRadius, kClickPickRadius},
-        {kClickPickRadius, kClickPickRadius},
-    }};
-
-    for (const auto& offset : offsets)
-    {
-        const float sampleX = std::clamp(mousePos.x + offset.x, 0.0f, maxRenderX);
-        const float sampleY = std::clamp(mousePos.y + offset.y, 0.0f, maxRenderY);
-        if (auto* pickedGameObject = PickGameObjectAtRenderCoordinate(pickingPass, sampleX, sampleY))
-            return pickedGameObject;
-    }
-
-    return nullptr;
-}
 
 bool ShouldLogScenePickingDiagnostics()
 {
-    const auto& diagnostics = NLS::Render::Settings::GetThreadDiagnosticsSettings();
+    const auto& diagnostics = NLS::Render::GetThreadDiagnosticsSettings();
     return diagnostics.dx12LogFrameFlow || diagnostics.editorLogScenePicking;
 }
 
 bool ShouldLogSceneCameraInputDiagnostics()
 {
-    const auto& diagnostics = NLS::Render::Settings::GetThreadDiagnosticsSettings();
+    const auto& diagnostics = NLS::Render::GetThreadDiagnosticsSettings();
     if (diagnostics.dx12LogFrameFlow || diagnostics.editorLogSceneCameraInput)
         return true;
 
-    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::EditorActions>())
+    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorActions>())
     {
         const auto& editorDiagnostics = EDITOR_EXEC(GetContext()).GetDiagnosticsSettings();
         return editorDiagnostics.dx12LogFrameFlow || editorDiagnostics.editorLogSceneCameraInput;
@@ -721,8 +666,10 @@ void LogSceneCameraInputDiagnostics(const std::string& message)
 
 }
 
-std::optional<Editor::Rendering::DebugSceneRenderer::PrefabDragProxyDescriptor>
-Editor::Panels::BuildSceneViewPrefabDragProxyDescriptor(
+namespace NLS::Editor
+{
+std::optional<DebugSceneRenderer::PrefabDragProxyDescriptor>
+BuildSceneViewPrefabDragProxyDescriptor(
     const std::optional<Maths::Vector3>& placement,
     const bool hasActivePayload,
     const Engine::GameObject* activeRoot,
@@ -731,25 +678,25 @@ Editor::Panels::BuildSceneViewPrefabDragProxyDescriptor(
     if (!hasActivePayload || (activeRoot != nullptr && activeRootVisible) || !placement.has_value())
         return std::nullopt;
 
-    Editor::Rendering::DebugSceneRenderer::PrefabDragProxyDescriptor descriptor;
+    DebugSceneRenderer::PrefabDragProxyDescriptor descriptor;
     descriptor.position = *placement;
     return descriptor;
 }
 
-bool Editor::Panels::ShouldTrustSceneViewRenderContentRevision(
+bool ShouldTrustSceneViewRenderContentRevision(
     const bool hasActivePrefabDragPayload,
-    const bool activePrefabDragCommitPending)
+    const bool hasTransientPrefabRoot)
 {
-    return !hasActivePrefabDragPayload && !activePrefabDragCommitPending;
+    return !hasActivePrefabDragPayload && !hasTransientPrefabRoot;
 }
 
-bool Editor::Panels::ShouldDeferSceneViewRenderForPendingSceneLoadResources(const size_t pendingTaskCount)
+bool ShouldDeferSceneViewRenderForPendingSceneLoadResources(const size_t pendingTaskCount)
 {
     (void)pendingTaskCount;
     return false;
 }
 
-bool Editor::Panels::ShouldSkipSceneViewSceneDrawablesForPendingSceneLoadResources(
+bool ShouldSkipSceneViewSceneDrawablesForPendingSceneLoadResources(
     const size_t pendingTaskCount,
     const bool placeholderAlreadyRendered,
     const size_t visibleObjectCount)
@@ -763,14 +710,14 @@ bool Editor::Panels::ShouldSkipSceneViewSceneDrawablesForPendingSceneLoadResourc
     return true;
 }
 
-bool Editor::Panels::ShouldSuppressSceneViewLightGridComputeForPendingSceneLoadResources(
+bool ShouldSuppressSceneViewLightGridComputeForPendingSceneLoadResources(
     const size_t pendingTaskCount,
     const bool skipSceneDrawables)
 {
     return pendingTaskCount > 0u && skipSceneDrawables;
 }
 
-bool Editor::Panels::ShouldForceSceneViewRenderForPendingSceneLoadResources(
+bool ShouldForceSceneViewRenderForPendingSceneLoadResources(
     const size_t pendingTaskCount,
     const bool validationReadbackRequested)
 {
@@ -779,7 +726,7 @@ bool Editor::Panels::ShouldForceSceneViewRenderForPendingSceneLoadResources(
     return false;
 }
 
-bool Editor::Panels::ShouldWaitForSceneViewValidationReadbackSceneLoadResources(
+bool ShouldWaitForSceneViewValidationReadbackSceneLoadResources(
     const bool activeResolution,
     const size_t pendingTaskCount,
     const size_t visibleObjectCount)
@@ -790,7 +737,7 @@ bool Editor::Panels::ShouldWaitForSceneViewValidationReadbackSceneLoadResources(
     return true;
 }
 
-bool Editor::Panels::ShouldWaitForSceneViewValidationReadbackAfterSceneLoadResources(
+bool ShouldWaitForSceneViewValidationReadbackAfterSceneLoadResources(
     const bool observedSceneLoadResources,
     const uint32_t stableFramesAfterResourcesReady,
     const uint32_t requiredStableFrames)
@@ -798,7 +745,7 @@ bool Editor::Panels::ShouldWaitForSceneViewValidationReadbackAfterSceneLoadResou
     return observedSceneLoadResources && stableFramesAfterResourcesReady < requiredStableFrames;
 }
 
-std::string Editor::Panels::BuildSceneViewValidationReadbackStatus(
+std::string BuildSceneViewValidationReadbackStatus(
     const uint64_t nonBlackPixels,
     const uint32_t maxChannel,
     const size_t pendingSceneLoadTextureLoads)
@@ -810,7 +757,7 @@ std::string Editor::Panels::BuildSceneViewValidationReadbackStatus(
     return "success";
 }
 
-uint64_t Editor::Panels::BuildSceneViewSceneLoadResourceCacheVersion(
+uint64_t BuildSceneViewSceneLoadResourceCacheVersion(
     const size_t pendingTaskCount,
     const bool placeholderAlreadyRendered,
     const size_t visibleObjectCount)
@@ -825,35 +772,40 @@ uint64_t Editor::Panels::BuildSceneViewSceneLoadResourceCacheVersion(
     return version;
 }
 
-class Editor::Panels::SceneView::ViewportDragDropTarget final : public UI::IPlugin
+SceneView::SceneView(const std::string& title, bool opened)
+    : AViewControllable({.name = title, .identity = "scene-view", .dock = UI::EPanelDock::Center, .opened = opened}),
+      m_sceneManager(EDITOR_CONTEXT(sceneManager))
 {
-public:
-    explicit ViewportDragDropTarget(SceneView& owner)
-        : m_owner(owner)
+    // Overlay placement survives restarts; the canvas owns instances for this window.
+    m_overlayLayoutPath = std::filesystem::path(EDITOR_CONTEXT(projectPath)) / "UserSettings" / "scene-view-overlays.layout";
+    (void)m_overlayLayout.Load(m_overlayLayoutPath);
+    m_overlayCanvas.Attach(*this, [this](const bool committed)
     {
-    }
-
-    void Execute() override
-    {
-        m_owner.HandleViewportAssetDragDrop();
-    }
-
-private:
-    SceneView& m_owner;
-};
-
-Editor::Panels::SceneView::SceneView(
-    const std::string& p_title,
-    bool p_opened,
-    const UI::PanelWindowSettings& p_windowSettings)
-    : AViewControllable(p_title, p_opened, p_windowSettings), m_sceneManager(EDITOR_CONTEXT(sceneManager))
-{
+        if (committed) SaveSceneOverlayLayout();
+        InvalidateStaticFrameCache();
+    });
+    m_overlayCanvas.SetPresetHooks({.list = [this]
+                                    { return GetOverlayPresetNames(); },
+                                    .save = [this](const std::string& name)
+                                    { return SaveOverlayPreset(name); },
+                                    .apply = [this](const std::string& name)
+                                    { return ApplyOverlayPreset(name); },
+                                    .remove = [this](const std::string& name)
+                                    { return DeleteOverlayPreset(name); },
+                                    .current = [this]
+                                    { return m_currentOverlayPreset; },
+                                    .dirty = [this]
+                                    { return IsOverlayPresetDirty(); }});
+    m_overlayCanvas.SetMenuStateHooks({.load = [this]
+                                       { return LoadOverlayMenuState(); },
+                                       .save = [this](const OverlayCatalogGroupState& state)
+                                       { (void)SaveOverlayMenuState(state); }});
     if (IsSceneRendererAvailable())
     {
         // Create the overlay renderer during startup while the native progress window is visible.
         NLS_LOG_INFO("[Startup] Creating Scene View renderer");
         const auto rendererConstructionBegin = std::chrono::steady_clock::now();
-        m_renderer = std::make_unique<Editor::Rendering::DebugSceneRenderer>(*EDITOR_CONTEXT(driver));
+        m_renderer = std::make_unique<DebugSceneRenderer>(*EDITOR_CONTEXT(driver));
         NLS_LOG_INFO(
             "[Startup] Scene View renderer construction elapsedMs=" +
             std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -869,7 +821,6 @@ Editor::Panels::SceneView::SceneView(
 
     m_camera.SetFar(5000.0f);
     if (EDITOR_CONTEXT(projectSettings).GetOrDefault<bool>("scene_view_2d", false)) Set2D(true);
-    m_image->AddPlugin<ViewportDragDropTarget>(*this);
 
 	    m_destroyedListener = Engine::GameObject::DestroyedEvent += [this](const Engine::GameObject& actor)
 	    {
@@ -884,117 +835,100 @@ Editor::Panels::SceneView::SceneView(
 	    };
 }
 
-Editor::Panels::SceneView::~SceneView()
+SceneView::~SceneView()
 {
+    if (m_cameraPreviewRenderer && m_cameraPreviewTextureId.IsValid())
+        if (auto* driver = Render::TryGetLocatedDriver())
+            Render::DriverUIAccess::ReleaseUiTextureView(*driver, m_cameraPreviewRenderer->GetOutputView());
+    m_overlayCanvas.Detach();
     CancelSceneSelectionGesture(false);
-    if (m_toolbarSettingsDirty && NLS::Core::ServiceLocator::Contains<Editor::Core::EditorActions>())
+    if (m_toolbarSettingsDirty && NLS::Core::ServiceLocator::Contains<EditorActions>())
         SaveSceneToolbarSettings();
     CancelGizmoEditSession();
     CancelActivePrefabDragInstance();
     Engine::GameObject::DestroyedEvent -= m_destroyedListener;
 }
 
-void Editor::Panels::SceneView::HandleViewportAssetDragDrop()
+void SceneView::SetCustomParentForDraggedObjects(NLS::Engine::GameObject* parent)
 {
-    if (!UI::BeginDragDropTarget())
-    {
-        if (m_activeDraggedPrefabPayload.has_value() && !m_activeDraggedPrefabCommitPending)
-            CancelActivePrefabDragInstance();
-        return;
-    }
-
-    if (const UI::DragDropPayloadView payloadView = UI::AcceptDragDropPayload(
-            NLS::Editor::Assets::kEditorAssetDragPayloadType,
-            UI::DragDropTargetFlags::AcceptBeforeDelivery);
-        payloadView.data != nullptr)
-    {
-        const auto payload = *static_cast<const NLS::Editor::Assets::EditorAssetDragPayload*>(payloadView.data);
-        if (const auto spritePayload = NLS::Editor::Assets::ResolveSpriteDragPayload(payload))
-        {
-            CancelActivePrefabDragInstance();
-            if (payloadView.delivered && GetScene() && NLS::Core::ServiceLocator::Contains<Editor::Undo::EditorUndoService>())
-            {
-                const auto result = HierarchyUndo::CreateGameObjectFromAsset(
-                    NLS::Core::ServiceLocator::Get<Editor::Undo::EditorUndoService>(), *spritePayload, *GetScene(), nullptr,
-                    BuildSceneViewUndoScope(*GetScene()), ResolveActivePrefabDragPlacement(EDITOR_CONTEXT(inputManager)->GetMousePosition()));
-                if (!result.Succeeded()) NLS_LOG_WARNING("Sprite drop: " + result.message);
-            }
-            UI::EndDragDropTarget();
-            return;
-        }
-        UpdateActivePrefabDragInstance(payload);
-        if (payloadView.delivered)
-        {
-            m_activeDraggedPrefabDropSceneToken = CaptureActivePrefabDragSceneToken();
-            m_activeDraggedPrefabDropPlacement = ResolveActivePrefabDragPlacement(
-                EDITOR_CONTEXT(inputManager)->GetMousePosition());
-            m_activeDraggedPrefabCommitPending = true;
-            if (m_activeDraggedPrefabRootSceneToken.has_value() &&
-                !IsActivePrefabDragSceneTokenCurrent(*m_activeDraggedPrefabRootSceneToken))
-            {
-                CancelActivePrefabDragInstance();
-            }
-            else if (m_activeDraggedPrefabRoot != nullptr &&
-                m_activeDraggedPrefabRoot->IsAlive() &&
-                m_activeDraggedPrefabRoot->GetTransform() != nullptr)
-            {
-                (void)CommitActivePrefabDragInstance();
-            }
-        }
-        UI::EndDragDropTarget();
-        return;
-    }
-
-    if (m_activeDraggedPrefabPayload.has_value() && !m_activeDraggedPrefabCommitPending)
-        CancelActivePrefabDragInstance();
-
-    if (const UI::DragDropPayloadView payloadView = UI::AcceptDragDropPayload("File", UI::DragDropTargetFlags::None);
-        payloadView.data != nullptr)
-    {
-        const auto payload = *static_cast<const std::pair<std::string, UI::Widgets::Group*>*>(payloadView.data);
-        const std::string path = payload.first;
-
-        switch (Utils::PathParser::GetFileType(path))
-        {
-        case Utils::PathParser::EFileType::SCENE:
-            EDITOR_EXEC(LoadSceneFromDisk(path));
-            break;
-        default:
-            if (!NLS::Editor::Assets::IsBuiltInResourcePath(path))
-                break;
-            auto* scene = GetScene();
-            if (scene == nullptr)
-            {
-                NLS_LOG_WARNING("Skipped built-in asset drop because there is no active Scene.");
-                break;
-            }
-            if (!NLS::Core::ServiceLocator::Contains<Editor::Undo::EditorUndoService>())
-            {
-                NLS_LOG_WARNING("Skipped built-in asset drop because the global Undo service is unavailable.");
-                break;
-            }
-
-            const auto result = HierarchyUndo::CreateGameObjectFromAsset(
-                NLS::Core::ServiceLocator::Get<Editor::Undo::EditorUndoService>(),
-                path,
-                *scene,
-                nullptr,
-                BuildSceneViewUndoScope(*scene));
-            if (!result.Succeeded())
-            {
-                NLS_LOG_WARNING(
-                    "Scene View built-in asset drop was not applied through Undo: " +
-                    (result.message.empty() ? std::string("Undo service rejected the command.") : result.message));
-            }
-            break;
-        }
-    }
-
-    UI::EndDragDropTarget();
+    m_customParentForDraggedObjects = parent;
 }
 
-void Editor::Panels::SceneView::UpdateActivePrefabDragInstance(
-    const NLS::Editor::Assets::EditorAssetDragPayload& payload)
+NLS::Engine::GameObject* SceneView::GetCustomParentForDraggedObjects() const
+{
+    return m_customParentForDraggedObjects;
+}
+
+DragVisualMode SceneView::HandleExternalAssetDrag(const EditorAssetDragPayload* payload, const bool delivered,
+                                                  const std::optional<Maths::Vector2> localPointer)
+{
+    HandleViewportAssetDragDrop(payload, delivered, localPointer);
+    return payload != nullptr ? DragVisualMode::Copy : DragVisualMode::None;
+}
+
+void SceneView::OnDisplayWindowMenu(UI::GenericMenu& menu)
+{
+    menu.AddItem("2D", [this]
+                 { Set2D(!m_is2D); },
+                 m_is2D);
+}
+
+Maths::Vector2 SceneView::ActiveAssetDragPointer() const
+{
+    if (m_externalAssetDragLocalPointer.has_value())
+        return *m_externalAssetDragLocalPointer;
+    return EditorUiScale::FromWindow(*EDITOR_CONTEXT(window)).ToPoints(EDITOR_CONTEXT(inputManager)->GetMousePosition());
+}
+
+void SceneView::HandleViewportAssetDragDrop(const EditorAssetDragPayload* payload, bool delivered,
+    const std::optional<Maths::Vector2> localPointer)
+{
+    if (!payload)
+    {
+        m_externalAssetDragLocalPointer.reset();
+        if (m_activeDraggedPrefabPayload)
+            CancelActivePrefabDragInstance();
+        return;
+    }
+    if (localPointer.has_value())
+        m_externalAssetDragLocalPointer = localPointer;
+    if (const auto spritePayload = ResolveSpriteDragPayload(*payload))
+    {
+        CancelActivePrefabDragInstance();
+        if (delivered && GetScene() && NLS::Core::ServiceLocator::Contains<EditorUndoService>())
+        {
+            const auto result = NLS::Editor::CreateGameObjectFromAsset(NLS_SERVICE(EditorUndoService), *spritePayload,
+                *GetScene(), nullptr, BuildSceneViewUndoScope(*GetScene()),
+                ResolveActivePrefabDragPlacement(ActiveAssetDragPointer()));
+            if (!result.Succeeded()) NLS_LOG_WARNING("Sprite drop: " + result.message);
+        }
+        return;
+    }
+    const auto path = GetEditorAssetDragPayloadPath(*payload);
+    if (Utils::PathParser::GetFileType(path) == Utils::PathParser::EFileType::SCENE)
+    {
+        CancelActivePrefabDragInstance();
+        if (delivered) EDITOR_EXEC(LoadSceneFromDisk(path));
+        return;
+    }
+    if (IsBuiltInResourcePath(path))
+    {
+        CancelActivePrefabDragInstance();
+        if (delivered && GetScene() && NLS::Core::ServiceLocator::Contains<EditorUndoService>())
+        {
+            const auto result = NLS::Editor::CreateGameObjectFromAsset(NLS_SERVICE(EditorUndoService), path,
+                *GetScene(), nullptr, BuildSceneViewUndoScope(*GetScene()));
+            if (!result.Succeeded()) NLS_LOG_WARNING("Built-in asset drop: " + result.message);
+        }
+        return;
+    }
+    UpdateActivePrefabDragInstance(*payload);
+    if (delivered && m_activeDraggedPrefabPayload)
+        (void)CommitActivePrefabDragInstance();
+}
+
+void SceneView::UpdateActivePrefabDragInstance(
+    const NLS::Editor::EditorAssetDragPayload& payload)
 {
     const auto key = BuildSceneViewImportedPrefabPayloadKey(payload);
     if (key.empty())
@@ -1005,53 +939,48 @@ void Editor::Panels::SceneView::UpdateActivePrefabDragInstance(
         CancelActivePrefabDragInstance();
         m_activeDraggedPrefabPayload = payload;
         m_activeDraggedPrefabPayloadKey = key;
-        m_activeDraggedPrefabAssetPath.clear();
-        m_activeDraggedPrefabSubAssetKey.clear();
-        m_activeDraggedPrefabAssetId = {};
-        m_activeDraggedPrefabAssetType = NLS::Core::Assets::AssetType::Unknown;
-        m_activeDraggedPrefabHotCacheKey.reset();
-        m_activeDraggedPrefabHotCacheKeyBuildAttempted = false;
-        m_activeDraggedPrefabRootAwaitingRendererResources = false;
-        m_activeDraggedPrefabCommitPending = false;
-        (void)TryCacheSceneViewImportedPrefabPayload(
-            payload,
-            m_activeDraggedPrefabAssetPath,
-            m_activeDraggedPrefabSubAssetKey,
-            m_activeDraggedPrefabAssetId,
-            m_activeDraggedPrefabAssetType);
-        TryRefreshActivePrefabDragHotCacheKey();
+        m_activeDraggedPrefabRootSceneToken = CaptureActivePrefabDragSceneToken();
+        const bool canPreview = TryCacheSceneViewImportedPrefabPayload(
+            payload, m_activeDraggedPrefabAssetPath, m_activeDraggedPrefabSubAssetKey, m_activeDraggedPrefabAssetId, m_activeDraggedPrefabAssetType);
+        if (canPreview)
+        {
+            TryRefreshActivePrefabDragHotCacheKey();
+#if defined(NLS_ENABLE_TEST_HOOKS)
+            if (!m_disableActivePrefabDragPreloadForTesting)
+#endif
+            {
+                if (!m_activeDraggedPrefabHotCacheKey)
+                {
+                    const auto begin = std::chrono::steady_clock::now();
+                    const bool scheduled = ScheduleSceneViewImportedPrefabPreloadOnce(payload);
+                    NLS::Core::RecordArtifactLoadTelemetry({NLS::Core::ArtifactLoadTelemetryStage::PrefabDragPreloadSchedule,
+                                                            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - begin),
+                                                            scheduled ? 1u : 0u,
+                                                            m_activeDraggedPrefabAssetPath});
+                }
+            }
+        }
+    }
+    else if (m_activeDraggedPrefabRootSceneToken && !IsActivePrefabDragSceneTokenCurrent(*m_activeDraggedPrefabRootSceneToken))
+    {
+        CancelActivePrefabDragInstance();
+        return;
     }
 
-    const auto mousePosition = EDITOR_CONTEXT(inputManager)->GetMousePosition();
-    const auto placement = ResolveActivePrefabDragPlacement(mousePosition);
+    const auto placement = ResolveActivePrefabDragPlacement(ActiveAssetDragPointer());
     if (placement.has_value())
         m_activeDraggedPrefabProxyPlacement = placement;
-#if defined(NLS_ENABLE_TEST_HOOKS)
-    if (!m_disableActivePrefabDragPreloadForTesting)
-    {
-#endif
-        (void)ScheduleSceneViewImportedPrefabPreloadOnce(payload);
-#if defined(NLS_ENABLE_TEST_HOOKS)
-    }
-#endif
-    TryRefreshActivePrefabDragHotCacheKey();
+    if (!m_activeDraggedPrefabRoot && !m_activeDraggedPrefabHotCacheKey)
+        TryRefreshActivePrefabDragHotCacheKey();
 
     if (m_activeDraggedPrefabRoot == nullptr)
     {
         if (m_activeDraggedPrefabAssetPath.empty() ||
             m_activeDraggedPrefabSubAssetKey.empty() ||
             !m_activeDraggedPrefabAssetId.IsValid() ||
-            m_activeDraggedPrefabAssetType == NLS::Core::Assets::AssetType::Unknown ||
+            m_activeDraggedPrefabAssetType == NLS::Core::AssetType::Unknown ||
             !m_activeDraggedPrefabHotCacheKey.has_value())
         {
-            return;
-        }
-
-        if (m_activeDraggedPrefabCommitPending &&
-            m_activeDraggedPrefabDropSceneToken.has_value() &&
-            !IsActivePrefabDragSceneTokenCurrent(*m_activeDraggedPrefabDropSceneToken))
-        {
-            CancelActivePrefabDragInstance();
             return;
         }
 
@@ -1059,14 +988,14 @@ void Editor::Panels::SceneView::UpdateActivePrefabDragInstance(
         if (scene == nullptr)
             return;
 
-        NLS::Editor::Assets::EditorAssetDragDropBridge bridge(EDITOR_CONTEXT(projectAssetsPath));
-        NLS::Editor::Assets::EditorAssetDragDropBridgeResult result;
+        NLS::Editor::EditorAssetDragDropBridge bridge(EDITOR_CONTEXT(projectAssetsPath));
+        NLS::Editor::EditorAssetDragDropBridgeResult result;
         {
             // The drag proxy is live scene state, but it is intentionally not
             // a durable history entry. Keep its creation inside an explicit
             // transient mutation scope so debug builds still detect any
             // editor-side write that bypasses the mutation gateway.
-            const NLS::Editor::Undo::ScopedEditorUndoTransientMutationContext transientMutationContext(
+            const NLS::Editor::ScopedEditorUndoTransientMutationContext transientMutationContext(
                 BuildSceneViewUndoScope(*scene));
             result = bridge.TryDropImportedAssetHandleFromHotCacheIntoHierarchy(
                 m_activeDraggedPrefabAssetPath,
@@ -1082,7 +1011,7 @@ void Editor::Panels::SceneView::UpdateActivePrefabDragInstance(
                 true);
         }
         if (!result.handled ||
-            result.dragDrop.status != NLS::Editor::Assets::DragDropOperationStatus::Committed ||
+            result.dragDrop.status != NLS::Editor::DragDropOperationStatus::Committed ||
             !result.dragDrop.instance.has_value() ||
             result.dragDrop.instance->instanceRoot == nullptr)
         {
@@ -1092,24 +1021,27 @@ void Editor::Panels::SceneView::UpdateActivePrefabDragInstance(
         m_activeDraggedPrefabRoot = result.dragDrop.instance->instanceRoot;
         m_activeDraggedPrefabRootSceneToken = CaptureActivePrefabDragSceneToken();
         {
-            const NLS::Editor::Undo::ScopedEditorUndoTransientMutationContext transientMutationContext(
+            const NLS::Editor::ScopedEditorUndoTransientMutationContext transientMutationContext(
                 BuildSceneViewUndoScope(*m_activeDraggedPrefabRoot));
             m_activeDraggedPrefabRoot->SetEditorTransient(true);
+        }
+        if (auto* transform = m_activeDraggedPrefabRoot->GetTransform())
+        {
+            m_activeDraggedPrefabRootLocalOffset = transform->GetLocalPosition();
+            m_activeDraggedPrefabRootWorldPosition = transform->GetWorldPosition();
         }
         m_activeDraggedPrefabRootAwaitingRendererResources = false;
         if (result.dragDrop.deferredAssetReferenceResolutionRequested)
         {
-            NLS::Editor::Core::PrefabInstanceAssetResolutionOptions resolutionOptions;
-            resolutionOptions.hideRootUntilRendererResourcesReady = true;
+            NLS::Editor::PrefabInstanceAssetResolutionOptions resolutionOptions;
+            resolutionOptions.hideRootUntilRendererResourcesReady = false;
             resolutionOptions.keepRootRenderingSuppressedOnFailure = true;
             resolutionOptions.rendererDependencyTemplates = result.dragDrop.rendererDependencyTemplates;
             m_activeDraggedPrefabRootAwaitingRendererResources = true;
             EDITOR_EXEC(QueuePrefabInstanceAssetResolution(
                 result.dragDrop.instance ? &*result.dragDrop.instance : nullptr,
-                result.dragDrop.sharedArtifact
-                    ? result.dragDrop.sharedArtifact.get()
-                    : (result.dragDrop.artifact ? &*result.dragDrop.artifact : nullptr),
-                NLS::Editor::Assets::GetEditorAssetDragPayloadPath(payload),
+                result.dragDrop.sharedArtifact ? result.dragDrop.sharedArtifact.get() : (result.dragDrop.artifact ? &*result.dragDrop.artifact : nullptr),
+                NLS::Editor::GetEditorAssetDragPayloadPath(payload),
                 {},
                 resolutionOptions));
         }
@@ -1133,90 +1065,74 @@ void Editor::Panels::SceneView::UpdateActivePrefabDragInstance(
             m_activeDraggedPrefabProxyPlacement.reset();
     }
 
-    const auto targetPlacement = m_activeDraggedPrefabCommitPending && m_activeDraggedPrefabDropPlacement.has_value()
-        ? m_activeDraggedPrefabDropPlacement
-        : placement;
-    if (targetPlacement.has_value() &&
-        m_activeDraggedPrefabRoot != nullptr &&
-        m_activeDraggedPrefabRoot->IsAlive() &&
-        m_activeDraggedPrefabRoot->GetTransform() != nullptr)
+    if (placement.has_value() && m_activeDraggedPrefabRoot != nullptr && m_activeDraggedPrefabRoot->IsAlive() && m_activeDraggedPrefabRoot->GetTransform() != nullptr)
     {
         if (!m_activeDraggedPrefabRootAwaitingRendererResources)
             m_activeDraggedPrefabProxyPlacement.reset();
-        const NLS::Editor::Undo::ScopedEditorUndoTransientMutationContext transientMutationContext(
+        const NLS::Editor::ScopedEditorUndoTransientMutationContext transientMutationContext(
             BuildSceneViewUndoScope(*m_activeDraggedPrefabRoot));
-        m_activeDraggedPrefabRoot->GetTransform()->SetWorldPosition(*targetPlacement);
+        m_activeDraggedPrefabRoot->GetTransform()->SetWorldPosition(*placement);
     }
 }
 
-void Editor::Panels::SceneView::TryRefreshActivePrefabDragHotCacheKey()
+void SceneView::TryRefreshActivePrefabDragHotCacheKey()
 {
     if (m_activeDraggedPrefabHotCacheKey.has_value() ||
         m_activeDraggedPrefabAssetPath.empty() ||
         m_activeDraggedPrefabSubAssetKey.empty() ||
         !m_activeDraggedPrefabAssetId.IsValid() ||
-        m_activeDraggedPrefabAssetType == NLS::Core::Assets::AssetType::Unknown)
+        m_activeDraggedPrefabAssetType == NLS::Core::AssetType::Unknown)
     {
         return;
     }
 
-    NLS::Editor::Assets::EditorAssetDragDropBridge bridge(EDITOR_CONTEXT(projectAssetsPath));
-#if defined(NLS_ENABLE_TEST_HOOKS)
-    if (!m_forceGraphOnlyPrefabDragForTesting)
-#endif
+    NLS::Editor::EditorAssetDragDropBridge bridge(EDITOR_CONTEXT(projectAssetsPath));
     m_activeDraggedPrefabHotCacheKey = bridge.TryFindImportedPrefabHotCacheKey(
         m_activeDraggedPrefabAssetPath,
         m_activeDraggedPrefabSubAssetKey,
         m_activeDraggedPrefabAssetId,
         m_activeDraggedPrefabAssetType,
-        NLS::Editor::Assets::UnifiedPrefabReadiness::MeshMaterialTextureReady);
+        NLS::Editor::UnifiedPrefabReadiness::MeshMaterialTextureReady);
     if (m_activeDraggedPrefabHotCacheKey.has_value())
-    {
-        m_activeDraggedPrefabHotCacheKeyBuildAttempted = true;
         return;
-    }
-
     m_activeDraggedPrefabHotCacheKey = bridge.TryFindImportedPrefabHotCacheKey(
         m_activeDraggedPrefabAssetPath,
         m_activeDraggedPrefabSubAssetKey,
         m_activeDraggedPrefabAssetId,
         m_activeDraggedPrefabAssetType,
-        NLS::Editor::Assets::UnifiedPrefabReadiness::PrefabGraphOnly);
-    m_activeDraggedPrefabHotCacheKeyBuildAttempted = true;
+        NLS::Editor::UnifiedPrefabReadiness::PrefabGraphOnly);
 }
 
-void Editor::Panels::SceneView::ClearActivePrefabDragState()
+void SceneView::ClearActivePrefabDragState()
 {
     m_activeDraggedPrefabPayload.reset();
     m_activeDraggedPrefabPayloadKey.clear();
     m_activeDraggedPrefabAssetPath.clear();
     m_activeDraggedPrefabSubAssetKey.clear();
     m_activeDraggedPrefabAssetId = {};
-    m_activeDraggedPrefabAssetType = NLS::Core::Assets::AssetType::Unknown;
+    m_activeDraggedPrefabAssetType = NLS::Core::AssetType::Unknown;
     m_activeDraggedPrefabHotCacheKey.reset();
-    m_activeDraggedPrefabHotCacheKeyBuildAttempted = false;
+    m_activeDraggedPrefabRootLocalOffset.reset();
+    m_activeDraggedPrefabRootWorldPosition.reset();
     m_activeDraggedPrefabRoot = nullptr;
-    m_activeDraggedPrefabDropSceneToken.reset();
     m_activeDraggedPrefabRootSceneToken.reset();
-    m_activeDraggedPrefabDropPlacement.reset();
     m_activeDraggedPrefabProxyPlacement.reset();
     m_activeDraggedPrefabRootAwaitingRendererResources = false;
-    m_activeDraggedPrefabCommitPending = false;
 }
 
-void Editor::Panels::SceneView::CancelActivePrefabDragInstance()
+void SceneView::CancelActivePrefabDragInstance()
 {
     auto* root = m_activeDraggedPrefabRoot;
     const auto rootSceneToken = m_activeDraggedPrefabRootSceneToken;
     const auto transientScope = root != nullptr
         ? BuildSceneViewUndoScope(*root)
-        : Editor::Undo::UndoScopeId {};
+        : UndoScopeId {};
     ClearActivePrefabDragState();
     if (root == nullptr)
         return;
 
-    const NLS::Editor::Undo::ScopedEditorUndoTransientMutationContext transientMutationContext(transientScope);
-    NLS::Editor::Core::CleanupPrefabInstanceMarkedDestroy(
+    const NLS::Editor::ScopedEditorUndoTransientMutationContext transientMutationContext(transientScope);
+    NLS::Editor::CleanupPrefabInstanceMarkedDestroy(
         EDITOR_CONTEXT(prefabInstanceRegistry),
         EDITOR_CONTEXT(resourceLifetimeRegistry),
         *root);
@@ -1237,119 +1153,373 @@ void Editor::Panels::SceneView::CancelActivePrefabDragInstance()
         root->MarkAsDestroy();
     }
 }
-bool Editor::Panels::SceneView::CommitActivePrefabDragInstance()
+bool SceneView::CommitActivePrefabDragInstance()
 {
     auto* root = m_activeDraggedPrefabRoot;
-    if (m_activeDraggedPrefabRootSceneToken.has_value() &&
-        !IsActivePrefabDragSceneTokenCurrent(*m_activeDraggedPrefabRootSceneToken))
+    if (m_activeDraggedPrefabRootSceneToken.has_value() && !IsActivePrefabDragSceneTokenCurrent(*m_activeDraggedPrefabRootSceneToken))
     {
         ClearActivePrefabDragState();
         return false;
     }
-    if (root == nullptr || !root->IsAlive())
+    auto* scene = GetScene();
+    if (!scene || !m_activeDraggedPrefabPayload || (root && (!root->IsAlive() || root->GetScene() != scene)))
     {
-        ClearActivePrefabDragState();
+        CancelActivePrefabDragInstance();
         return false;
     }
-    if (m_activeDraggedPrefabRootAwaitingRendererResources)
-        return false;
-    if (m_activeDraggedPrefabHotCacheKey.has_value())
+    if (!NLS::Core::ServiceLocator::Contains<EditorUndoService>())
     {
-        NLS::Editor::Assets::EditorAssetDragDropBridge bridge(EDITOR_CONTEXT(projectAssetsPath));
-        if (!m_activeDraggedPrefabHotCacheKey->rendererArtifactReadinessRequired)
-        {
-            const auto rendererReadyKey =
-#if defined(NLS_ENABLE_TEST_HOOKS)
-                m_forceGraphOnlyPrefabDragForTesting ? std::optional<NLS::Editor::Assets::UnifiedPrefabLoadKey> {} :
-#endif
-                bridge.TryFindImportedPrefabHotCacheKey(
-                m_activeDraggedPrefabAssetPath,
-                m_activeDraggedPrefabSubAssetKey,
-                m_activeDraggedPrefabAssetId,
-                m_activeDraggedPrefabAssetType,
-                NLS::Editor::Assets::UnifiedPrefabReadiness::MeshMaterialTextureReady);
-            if (!rendererReadyKey.has_value())
-            {
-                // The visible graph preview can already use resources owned by
-                // another scene instance while the stricter disk cache is
-                // still being prepared. Delivery must keep that preview alive.
-                return false;
-            }
-            if (!bridge.IsImportedPrefabHotCacheKeyCurrent(
-                    m_activeDraggedPrefabAssetPath,
-                    m_activeDraggedPrefabSubAssetKey,
-                    m_activeDraggedPrefabAssetId,
-                    m_activeDraggedPrefabAssetType,
-                    *m_activeDraggedPrefabHotCacheKey))
-            {
-                CancelActivePrefabDragInstance();
-                return false;
-            }
-            m_activeDraggedPrefabHotCacheKey = rendererReadyKey;
-        }
-        if (!bridge.IsImportedPrefabHotCacheKeyCurrent(
-                m_activeDraggedPrefabAssetPath,
-                m_activeDraggedPrefabSubAssetKey,
-                m_activeDraggedPrefabAssetId,
-                m_activeDraggedPrefabAssetType,
-                *m_activeDraggedPrefabHotCacheKey))
-        {
-            CancelActivePrefabDragInstance();
-            return false;
-        }
-    }
-
-    const auto placement = m_activeDraggedPrefabDropPlacement.has_value()
-        ? m_activeDraggedPrefabDropPlacement
-        : ResolveActivePrefabDragPlacement(EDITOR_CONTEXT(inputManager)->GetMousePosition());
-    const auto payload = m_activeDraggedPrefabPayload;
-    const auto scope = BuildSceneViewUndoScope(*root);
-    auto* scene = root->GetScene();
-    CancelActivePrefabDragInstance();
-
-    if (!payload.has_value() || scene == nullptr)
-        return false;
-    if (!NLS::Core::ServiceLocator::Contains<Editor::Undo::EditorUndoService>())
-    {
+        CancelActivePrefabDragInstance();
         NLS_LOG_WARNING("Scene View prefab drop was cancelled because the global Undo service is unavailable.");
         return false;
     }
 
-    auto& undoService = NLS::Core::ServiceLocator::Get<Editor::Undo::EditorUndoService>();
-    const auto result = HierarchyUndo::CreateGameObjectFromAsset(
-        undoService,
-        *payload,
-        *scene,
-        nullptr,
-        scope,
-        placement);
+    const auto placement = ResolveActivePrefabDragPlacement(ActiveAssetDragPointer());
+    const auto payload = *m_activeDraggedPrefabPayload;
+    const auto scope = BuildSceneViewUndoScope(*scene);
+    NLS::Engine::GameObject* commitParent = nullptr;
+    if (auto* hierarchy = EDITOR_EXEC(GetPanelsManager()).TryGetPanelAs<Hierarchy>("Hierarchy"))
+        commitParent = hierarchy->GetDefaultParentObject();
+    if (commitParent != nullptr && (!commitParent->IsAlive() || commitParent->GetScene() != scene))
+        commitParent = nullptr;
+    if (commitParent == nullptr)
+    {
+        commitParent = m_customParentForDraggedObjects;
+        if (commitParent != nullptr && (!commitParent->IsAlive() || commitParent->GetScene() != scene))
+            commitParent = nullptr;
+    }
+
+    auto& undoService = NLS::Core::ServiceLocator::Get<EditorUndoService>();
+    const auto handle = root ? root->GetHandle() : Object::Handle{};
+    const auto result = root ? CommitPrefabDragPreview(undoService, *root, commitParent, scope, placement) : NLS::Editor::CreateGameObjectFromAsset(undoService, payload, *scene, commitParent, scope, placement);
     if (!result.Succeeded())
     {
+        m_activeDraggedPrefabRoot = root ? Object::HandleToPointer<Engine::GameObject>(handle) : nullptr;
+        CancelActivePrefabDragInstance();
         NLS_LOG_WARNING(
             "Scene View prefab drop was not applied through Undo: " +
             (result.message.empty() ? std::string("Undo service rejected the command.") : result.message));
         return false;
     }
-
-    EDITOR_PANEL(Editor::Panels::Hierarchy, "Hierarchy").RebuildFromCurrentScene();
+    ClearActivePrefabDragState();
+    if (auto* hierarchy = EDITOR_EXEC(GetPanelsManager()).TryGetPanelAs<Hierarchy>("Hierarchy"))
+        hierarchy->InvalidateBuild();
     return true;
 }
 
-Editor::Core::EditorActions::SceneMutationToken Editor::Panels::SceneView::CaptureActivePrefabDragSceneToken() const
+EditorActions::SceneMutationToken SceneView::CaptureActivePrefabDragSceneToken() const
 {
     return EDITOR_EXEC(CaptureSceneMutationToken());
 }
 
-bool Editor::Panels::SceneView::IsActivePrefabDragSceneTokenCurrent(
-    const Editor::Core::EditorActions::SceneMutationToken& token)
+bool SceneView::IsActivePrefabDragSceneTokenCurrent(
+    const EditorActions::SceneMutationToken& token)
 {
     const auto current = CaptureActivePrefabDragSceneToken();
-    return current.mainSceneGeneration == token.mainSceneGeneration &&
-        current.prefabStageGeneration == token.prefabStageGeneration &&
-        GetScene() != nullptr;
+    return current.mainSceneGeneration == token.mainSceneGeneration && current.prefabStageGeneration == token.prefabStageGeneration && GetScene() != nullptr;
 }
 
-std::optional<Maths::Vector3> Editor::Panels::SceneView::ResolveActivePrefabDragPlacement(
+namespace
+{
+struct ScenePlacementHit
+{
+    Maths::Vector3 point{};
+    Maths::Vector3 normal{};
+    float distance = 0.0f;
+};
+
+Maths::Vector3 TransformPlacementPoint(const Maths::Matrix4& matrix, const Maths::Vector3& point)
+{
+    const auto transformed = matrix * Maths::Vector4(point, 1.0f);
+    if (std::fabs(transformed.w) > Maths::SMALL_NUMBER)
+        return {transformed.x / transformed.w, transformed.y / transformed.w, transformed.z / transformed.w};
+    return {transformed.x, transformed.y, transformed.z};
+}
+
+Maths::Vector3 TransformPlacementDirection(const Maths::Matrix4& matrix, const Maths::Vector3& direction)
+{
+    const auto transformed = matrix * Maths::Vector4(direction, 0.0f);
+    return {transformed.x, transformed.y, transformed.z};
+}
+
+bool RayVsAxisBox(
+    const Maths::Vector3& origin,
+    const Maths::Vector3& direction,
+    const Maths::Vector3& halfExtents,
+    float& distance,
+    Maths::Vector3& localNormal)
+{
+    float tMin = -std::numeric_limits<float>::infinity();
+    float tMax = std::numeric_limits<float>::infinity();
+    int hitAxis = -1;
+    float hitSign = 0.0f;
+    const float origins[3] = {origin.x, origin.y, origin.z};
+    const float directions[3] = {direction.x, direction.y, direction.z};
+    const float extents[3] = {halfExtents.x, halfExtents.y, halfExtents.z};
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        if (std::fabs(directions[axis]) < Maths::SMALL_NUMBER)
+        {
+            if (origins[axis] < -extents[axis] || origins[axis] > extents[axis])
+                return false;
+            continue;
+        }
+        float t1 = (-extents[axis] - origins[axis]) / directions[axis];
+        float t2 = (extents[axis] - origins[axis]) / directions[axis];
+        if (t1 > t2)
+            std::swap(t1, t2);
+        if (t1 > tMin)
+        {
+            tMin = t1;
+            hitAxis = axis;
+            hitSign = directions[axis] > 0.0f ? -1.0f : 1.0f;
+        }
+        tMax = (std::min)(tMax, t2);
+        if (tMin > tMax)
+            return false;
+    }
+    if (tMax < 0.0f || hitAxis < 0)
+        return false;
+    distance = tMin >= 0.0f ? tMin : tMax;
+    if (tMin < 0.0f)
+        return false;
+    localNormal = Maths::Vector3{};
+    if (hitAxis == 0)
+        localNormal.x = hitSign;
+    else if (hitAxis == 1)
+        localNormal.y = hitSign;
+    else
+        localNormal.z = hitSign;
+    return true;
+}
+
+bool RayVsSphereExact(
+    const Maths::Vector3& origin,
+    const Maths::Vector3& direction,
+    const float radius,
+    float& distance,
+    Maths::Vector3& localNormal)
+{
+    const float a = Maths::Vector3::Dot(direction, direction);
+    if (a < Maths::SMALL_NUMBER)
+        return false;
+    const float b = 2.0f * Maths::Vector3::Dot(origin, direction);
+    const float c = Maths::Vector3::Dot(origin, origin) - radius * radius;
+    const float discriminant = b * b - 4.0f * a * c;
+    if (discriminant < 0.0f)
+        return false;
+    const float root = std::sqrt(discriminant);
+    const float t1 = (-b - root) / (2.0f * a);
+    const float t2 = (-b + root) / (2.0f * a);
+    if (t2 < 0.0f || t1 < 0.0f)
+        return false;
+    distance = t1;
+    const auto point = origin + direction * t1;
+    localNormal = radius > Maths::SMALL_NUMBER ? point * (1.0f / radius) : Maths::Vector3::Up;
+    return true;
+}
+
+bool RayVsFiniteCylinder(
+    const Maths::Vector3& origin,
+    const Maths::Vector3& direction,
+    const float radius,
+    const float halfHeight,
+    float& distance,
+    Maths::Vector3& localNormal)
+{
+    bool found = false;
+    float best = std::numeric_limits<float>::infinity();
+    Maths::Vector3 bestNormal{};
+
+    const float a = direction.x * direction.x + direction.z * direction.z;
+    if (a > Maths::SMALL_NUMBER)
+    {
+        const float b = 2.0f * (origin.x * direction.x + origin.z * direction.z);
+        const float c = origin.x * origin.x + origin.z * origin.z - radius * radius;
+        const float discriminant = b * b - 4.0f * a * c;
+        if (discriminant >= 0.0f)
+        {
+            const float root = std::sqrt(discriminant);
+            for (const float t : {(-b - root) / (2.0f * a), (-b + root) / (2.0f * a)})
+            {
+                if (t < 0.0f)
+                    continue;
+                const auto point = origin + direction * t;
+                if (std::fabs(point.y) > halfHeight)
+                    continue;
+                const auto normal = Maths::Vector3{point.x, 0.0f, point.z};
+                const float length = normal.Length();
+                if (length < Maths::SMALL_NUMBER)
+                    continue;
+                best = t;
+                bestNormal = normal * (1.0f / length);
+                found = true;
+                break;
+            }
+        }
+    }
+
+    if (std::fabs(direction.y) > Maths::SMALL_NUMBER)
+    {
+        for (const float capY : {-halfHeight, halfHeight})
+        {
+            const float t = (capY - origin.y) / direction.y;
+            if (t < 0.0f || t >= best)
+                continue;
+            const auto point = origin + direction * t;
+            if (point.x * point.x + point.z * point.z > radius * radius)
+                continue;
+            best = t;
+            bestNormal = Maths::Vector3{0.0f, capY > 0.0f ? 1.0f : -1.0f, 0.0f};
+            found = true;
+        }
+    }
+
+    if (!found)
+        return false;
+    distance = best;
+    localNormal = bestNormal;
+    return true;
+}
+
+bool RayVsCapsule(
+    const Maths::Vector3& origin,
+    const Maths::Vector3& direction,
+    const float radius,
+    const float halfHeight,
+    float& distance,
+    Maths::Vector3& localNormal)
+{
+    float best = std::numeric_limits<float>::infinity();
+    Maths::Vector3 bestNormal{};
+    float candidateDistance = 0.0f;
+    Maths::Vector3 candidateNormal{};
+
+    if (RayVsFiniteCylinder(origin, direction, radius, halfHeight, candidateDistance, candidateNormal) && candidateDistance < best)
+    {
+        best = candidateDistance;
+        bestNormal = candidateNormal;
+    }
+    for (const float capY : {-halfHeight, halfHeight})
+    {
+        const Maths::Vector3 center{0.0f, capY, 0.0f};
+        if (RayVsSphereExact(origin - center, direction, radius, candidateDistance, candidateNormal) && candidateDistance < best)
+        {
+            best = candidateDistance;
+            bestNormal = candidateNormal;
+        }
+    }
+
+    if (!std::isfinite(best))
+        return false;
+    distance = best;
+    localNormal = bestNormal;
+    return true;
+}
+
+bool PlacementObjectActiveInHierarchy(const NLS::Engine::GameObject& object)
+{
+    for (const NLS::Engine::GameObject* current = &object; current != nullptr; current = current->GetParent())
+    {
+        if (!current->IsSelfActive())
+            return false;
+    }
+    return true;
+}
+
+std::optional<ScenePlacementHit> RaycastSceneCollidersForPlacement(
+    const SceneViewPlacementRay& ray,
+    const NLS::Engine::Scene& scene,
+    const NLS::Engine::GameObject* ignoreRoot,
+    const float maxDistance)
+{
+    std::optional<ScenePlacementHit> best;
+    for (auto* object : scene.GetGameObjects())
+    {
+        if (!object || object->IsEditorTransient() || !PlacementObjectActiveInHierarchy(*object))
+            continue;
+        if (ignoreRoot && (object == ignoreRoot || object->IsDescendantOf(ignoreRoot)))
+            continue;
+        auto* transform = object->GetTransform();
+        if (!transform)
+            continue;
+
+        const auto worldMatrix = transform->GetWorldMatrix();
+        const auto inverse = Maths::Matrix4::Inverse(worldMatrix);
+        const auto normalMatrix = Maths::Matrix4::Transpose(inverse);
+        const auto localOrigin = TransformPlacementPoint(inverse, ray.origin);
+        const auto localDirection = TransformPlacementDirection(inverse, ray.direction);
+
+        for (const auto& componentEntry : object->GetComponents())
+        {
+            const auto* collider = dynamic_cast<const NLS::Engine::PhysicsColliderComponent*>(componentEntry.get());
+            if (!collider || collider->IsTrigger())
+                continue;
+
+            const auto center = collider->GetCenter();
+            const auto centeredOrigin = localOrigin - center;
+            float distance = 0.0f;
+            Maths::Vector3 localNormal{};
+            bool hit = false;
+            using Shape = NLS::Engine::PhysicsColliderComponent::EColliderShape;
+            switch (collider->GetShape())
+            {
+                case Shape::BOX:
+                    hit = RayVsAxisBox(centeredOrigin, localDirection, collider->GetSize(), distance, localNormal);
+                    break;
+                case Shape::SPHERE:
+                    hit = RayVsSphereExact(centeredOrigin, localDirection, collider->GetRadius(), distance, localNormal);
+                    break;
+                case Shape::CAPSULE:
+                    hit = RayVsCapsule(
+                        centeredOrigin, localDirection, collider->GetRadius(), collider->GetHalfHeight(), distance, localNormal);
+                    break;
+                case Shape::CYLINDER:
+                    hit = RayVsFiniteCylinder(
+                        centeredOrigin, localDirection, collider->GetRadius(), collider->GetHalfHeight(), distance, localNormal);
+                    break;
+                default:
+                    // Collision-mesh and shape-asset colliders are not raycast for placement;
+                    // the grid-plane fallback below covers them like the no-hit path.
+                    break;
+            }
+            if (!hit || distance <= 0.0f || distance >= maxDistance)
+                continue;
+            if (best.has_value() && distance >= best->distance)
+                continue;
+
+            const auto localPoint = centeredOrigin + localDirection * distance + center;
+            auto worldNormal = TransformPlacementDirection(normalMatrix, localNormal);
+            const float normalLength = worldNormal.Length();
+            if (normalLength < Maths::SMALL_NUMBER)
+                continue;
+            worldNormal = worldNormal * (1.0f / normalLength);
+            best = ScenePlacementHit{TransformPlacementPoint(worldMatrix, localPoint), worldNormal, distance};
+        }
+    }
+    return best;
+}
+
+float PlacementGeometryMinDot(const NLS::Engine::GameObject& root, const Maths::Vector3& normal)
+{
+    float minimum = std::numeric_limits<float>::infinity();
+    std::vector<const NLS::Engine::GameObject*> pending{&root};
+    while (!pending.empty())
+    {
+        const auto* object = pending.back();
+        pending.pop_back();
+        if (!object)
+            continue;
+        if (const auto* transform = object->GetTransform())
+            minimum = (std::min)(minimum, Maths::Vector3::Dot(transform->GetWorldPosition(), normal));
+        for (auto* child : object->GetChildren())
+            pending.push_back(child);
+    }
+    return minimum;
+}
+} // namespace
+
+std::optional<Maths::Vector3> SceneView::ResolveActivePrefabDragPlacement(
     const Maths::Vector2& mousePosition) const
 {
 #if defined(NLS_ENABLE_TEST_HOOKS)
@@ -1364,27 +1534,90 @@ std::optional<Maths::Vector3> Editor::Panels::SceneView::ResolveActivePrefabDrag
     if (!localPosition.has_value() || safeWidth == 0u || safeHeight == 0u)
         return m_camera.GetPosition() + m_camera.transform->GetWorldForward() * kSceneViewPrefabDragFallbackDistance;
 
-    const auto ray = Core::BuildSceneViewPlacementRay(m_camera, *localPosition,
-        {static_cast<float>(safeWidth), static_cast<float>(safeHeight)});
-    const auto normal = m_is2D ? Maths::Vector3::Forward : Maths::Vector3::Up;
-    const float denominator = Maths::Vector3::Dot(ray.direction, normal);
-    if (std::fabs(denominator) > Maths::SMALL_NUMBER)
+    const auto ray = BuildSceneViewPlacementRay(m_camera, *localPosition, {static_cast<float>(safeWidth), static_cast<float>(safeHeight)});
+
+    std::optional<Maths::Vector3> placed;
+    auto placementNormal = m_is2D ? Maths::Vector3::Forward : Maths::Vector3::Up;
+    const NLS::Engine::Scene* scene = GetScene();
+    if (!m_is2D && scene != nullptr)
     {
-        const float distanceToGround = -Maths::Vector3::Dot(ray.origin, normal) / denominator;
-        if (distanceToGround > 0.0f && distanceToGround < m_camera.GetFar())
-            return ray.origin + ray.direction * distanceToGround;
+        if (const auto hit = RaycastSceneCollidersForPlacement(ray, *scene, m_activeDraggedPrefabRoot, m_camera.GetFar()))
+        {
+            placed = hit->point;
+            placementNormal = hit->normal;
+        }
     }
 
-    const float fallbackDistance = m_cameraFocus.hasFocus
-        ? std::max(1.0f, m_cameraFocus.focusDistance)
-        : kSceneViewPrefabDragFallbackDistance;
-    return ray.origin + ray.direction * fallbackDistance;
+    if (!placed.has_value())
+    {
+        const float denominator = Maths::Vector3::Dot(ray.direction, placementNormal);
+        if (std::fabs(denominator) > Maths::SMALL_NUMBER)
+        {
+            const float distanceToGround = -Maths::Vector3::Dot(ray.origin, placementNormal) / denominator;
+            if (distanceToGround > 0.0f && distanceToGround < m_camera.GetFar())
+                placed = ray.origin + ray.direction * distanceToGround;
+        }
+    }
+
+    bool altDown = false;
+    if (EDITOR_CONTEXT(inputManager))
+    {
+        const auto keys = EDITOR_CONTEXT(inputManager)->GetInputSystem().GetDirectButtons(NLS::Input::DeviceKind::Keyboard);
+        const auto keyDown = [&keys](const NLS::Windowing::EKey key)
+        {
+            const auto index = static_cast<size_t>(key);
+            return index < keys.size() && keys[index];
+        };
+        altDown = keyDown(NLS::Windowing::EKey::KEY_LEFT_ALT) || keyDown(NLS::Windowing::EKey::KEY_RIGHT_ALT);
+    }
+
+    Maths::Vector3 result {};
+    bool geometryOffsetApplied = false;
+    if (placed.has_value())
+    {
+        result = *placed;
+        if (m_currentPivot != SceneViewGizmoPivot::Center || m_activeDraggedPrefabRoot == nullptr)
+        {
+            // Pivot mode (and no proxy yet): the point itself is the placement.
+        }
+        else if (auto* transform = m_activeDraggedPrefabRoot->GetTransform())
+        {
+            const float geometryMinDot = PlacementGeometryMinDot(*m_activeDraggedPrefabRoot, placementNormal);
+            if (std::isfinite(geometryMinDot))
+            {
+                const float offset = Maths::Vector3::Dot(transform->GetWorldPosition(), placementNormal) - geometryMinDot;
+                result = *placed + placementNormal * offset;
+                geometryOffsetApplied = offset != 0.0f;
+            }
+        }
+    }
+    else
+    {
+        // Fallback: distance grows as FOV narrows so the dragged object does not appear
+        // implausibly close at low field-of-view values.
+        const float clampedFov = (std::clamp)(m_camera.GetFov(), 4.0f, 60.0f);
+        const float fovFactor = (60.0f - clampedFov) / 56.0f;
+        const float distance = std::pow(fovFactor, 6.0f) * 110.0f + 10.0f;
+        result = ray.origin + ray.direction * distance;
+    }
+
+    if (altDown && m_activeDraggedPrefabRootLocalOffset.has_value())
+    {
+        if (geometryOffsetApplied && placed.has_value())
+            result = *placed;
+        result += *m_activeDraggedPrefabRootLocalOffset;
+    }
+
+    if (m_is2D && m_activeDraggedPrefabRootWorldPosition.has_value())
+        result.z = m_activeDraggedPrefabRootWorldPosition->z;
+
+    return result;
 }
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
-Editor::Panels::SceneView::PrefabDragProxySceneViewLoopValidation
-Editor::Panels::SceneView::ValidatePrefabDragProxySceneViewLoopForTesting(
-    const NLS::Editor::Assets::EditorAssetDragPayload& payload,
+SceneView::PrefabDragProxySceneViewLoopValidation
+SceneView::ValidatePrefabDragProxySceneViewLoopForTesting(
+    const NLS::Editor::EditorAssetDragPayload& payload,
     const std::vector<Maths::Vector3>& placements)
 {
     PrefabDragProxySceneViewLoopValidation validation;
@@ -1396,21 +1629,13 @@ Editor::Panels::SceneView::ValidatePrefabDragProxySceneViewLoopForTesting(
 
     for (const auto& placement : placements)
     {
-        UI::DragDropTargetPayloadForTesting targetPayload;
-        targetPayload.type = NLS::Editor::Assets::kEditorAssetDragPayloadType;
-        targetPayload.bytes.resize(sizeof(payload));
-        std::memcpy(targetPayload.bytes.data(), &payload, sizeof(payload));
-        targetPayload.targetActive = true;
-        targetPayload.delivered = false;
-        UI::SetDragDropTargetPayloadForTesting(targetPayload);
 
         m_activePrefabDragPlacementOverrideForTesting = placement;
-        HandleViewportAssetDragDrop();
+        HandleViewportAssetDragDrop(&payload, false);
 
         validation.dragLoopExercised = validation.dragLoopExercised ||
             m_activeDraggedPrefabPayload.has_value();
-        validation.payloadAcceptedBeforeDelivery = validation.payloadAcceptedBeforeDelivery ||
-            (m_activeDraggedPrefabPayload.has_value() && !m_activeDraggedPrefabCommitPending);
+        validation.payloadAcceptedBeforeDelivery = validation.payloadAcceptedBeforeDelivery || m_activeDraggedPrefabPayload.has_value();
 
         const auto descriptor = BuildSceneViewPrefabDragProxyDescriptor(
             m_activeDraggedPrefabProxyPlacement,
@@ -1431,70 +1656,14 @@ Editor::Panels::SceneView::ValidatePrefabDragProxySceneViewLoopForTesting(
     }
 
     validation.sceneRootCreatedByProxy = m_activeDraggedPrefabRoot != nullptr;
-    UI::ClearDragDropTargetPayloadForTesting();
     CancelActivePrefabDragInstance();
     m_activePrefabDragPlacementOverrideForTesting = previousPlacementOverride;
     m_disableActivePrefabDragPreloadForTesting = previousPreloadDisabled;
     return validation;
 }
-Editor::Panels::SceneView::PrefabDragDeliveryValidation
-Editor::Panels::SceneView::ValidatePrefabDragDeliveryForTesting(
-    const NLS::Editor::Assets::EditorAssetDragPayload& payload,
-    const Maths::Vector3& placement)
-{
-    PrefabDragDeliveryValidation validation;
-    CancelActivePrefabDragInstance();
-    const auto previousPlacement = m_activePrefabDragPlacementOverrideForTesting;
-    m_activePrefabDragPlacementOverrideForTesting = placement;
-    m_disableActivePrefabDragPreloadForTesting = true;
-    m_forceGraphOnlyPrefabDragForTesting = true;
-    NLS::Editor::Assets::EditorAssetDragDropBridge bridge(EDITOR_CONTEXT(projectAssetsPath));
-    auto request = NLS::Editor::Assets::MakeSceneRestoreUnifiedPrefabLoadRequest(
-        NLS::Editor::Assets::NormalizePrefabSourceIdentity(
-            EDITOR_CONTEXT(projectPath),
-            NLS::Editor::Assets::GetEditorAssetDragPayloadPath(payload),
-            NLS::Editor::Assets::GetEditorAssetDragPayloadSubAssetKey(payload),
-            NLS::Editor::Assets::GetEditorAssetDragPayloadAssetId(payload)),
-        "prefab-drag-delivery-validation");
-    request.requiredReadiness = NLS::Editor::Assets::UnifiedPrefabReadiness::PrefabGraphOnly;
-    (void)bridge.PreloadPreparedPrefabHotCache(request);
-
-    UI::DragDropTargetPayloadForTesting targetPayload;
-    targetPayload.type = NLS::Editor::Assets::kEditorAssetDragPayloadType;
-    targetPayload.bytes.resize(sizeof(payload));
-    std::memcpy(targetPayload.bytes.data(), &payload, sizeof(payload));
-    targetPayload.targetActive = true;
-    UI::SetDragDropTargetPayloadForTesting(targetPayload);
-    HandleViewportAssetDragDrop();
-    auto* previewRoot = m_activeDraggedPrefabRoot;
-    targetPayload.delivered = true;
-    UI::SetDragDropTargetPayloadForTesting(targetPayload);
-    HandleViewportAssetDragDrop();
-    validation.previewRetainedAfterDelivery = previewRoot != nullptr &&
-        m_activeDraggedPrefabRoot == previewRoot && m_activeDraggedPrefabCommitPending;
-    targetPayload.targetActive = false;
-    UI::SetDragDropTargetPayloadForTesting(targetPayload);
-    HandleViewportAssetDragDrop();
-    validation.previewRetainedOutsideTarget = validation.previewRetainedAfterDelivery &&
-        m_activeDraggedPrefabRoot == previewRoot && m_activeDraggedPrefabCommitPending;
-
-    m_forceGraphOnlyPrefabDragForTesting = false;
-    request.requiredReadiness = NLS::Editor::Assets::UnifiedPrefabReadiness::MeshMaterialTextureReady;
-    (void)bridge.PreloadPreparedPrefabHotCache(request);
-    if (m_activeDraggedPrefabPayload.has_value())
-    {
-        UpdateActivePrefabDragInstance(payload);
-        validation.committed = CommitActivePrefabDragInstance();
-    }
-    UI::ClearDragDropTargetPayloadForTesting();
-    CancelActivePrefabDragInstance();
-    m_disableActivePrefabDragPreloadForTesting = false;
-    m_activePrefabDragPlacementOverrideForTesting = previousPlacement;
-    return validation;
-}
 #endif
 
-void Editor::Panels::SceneView::EnsureRenderer()
+void SceneView::EnsureRenderer()
 {
     if (m_renderer != nullptr)
         return;
@@ -1502,21 +1671,22 @@ void Editor::Panels::SceneView::EnsureRenderer()
         return;
 
     NLS_LOG_INFO("[Startup] Creating Scene View renderer");
-    m_renderer = std::make_unique<Editor::Rendering::DebugSceneRenderer>(*EDITOR_CONTEXT(driver));
+    m_renderer = std::make_unique<DebugSceneRenderer>(*EDITOR_CONTEXT(driver));
 }
 
-void Editor::Panels::SceneView::ApplyViewSettings()
+void SceneView::ApplyViewSettings()
 {
-    const auto& viewSettings = Settings::EditorSettings::GetViewSettingsObject();
-    const auto& sceneSettings = Settings::EditorSettings::GetSceneViewSettingsObject();
+    const auto& viewSettings = EditorSettings::GetViewSettingsObject();
+    const auto& sceneSettings = EditorSettings::GetSceneViewSettingsObject();
     m_cameraController.SetNavigationOptions(sceneSettings.cameraEasing, sceneSettings.cameraAcceleration,
-        sceneSettings.cameraMinSpeed, sceneSettings.cameraMaxSpeed);
+        sceneSettings.cameraMinSpeed, sceneSettings.cameraMaxSpeed, sceneSettings.cameraEasingDuration,
+        sceneSettings.cameraAccelerationSpeed, sceneSettings.cameraSpeedModifier);
     m_cameraController.SetSpeed(viewSettings.sceneViewCameraSpeed);
     m_camera.SetFov(std::clamp(sceneSettings.cameraFov, 1.0f, 179.0f));
     if (sceneSettings.cameraDynamicClipping)
     {
         const float extent = std::max({1.0f, m_cameraFocus.focusDistance,
-            m_camera.GetProjectionMode() == Render::Settings::EProjectionMode::ORTHOGRAPHIC ? m_camera.GetSize() : 0.0f});
+            m_camera.GetProjectionMode() == Render::EProjectionMode::ORTHOGRAPHIC ? m_camera.GetSize() : 0.0f});
         m_camera.SetFar(std::max(1000.0f, extent * 100.0f));
         m_camera.SetNear(std::max(0.001f, m_camera.GetFar() / 100000.0f));
     }
@@ -1535,37 +1705,25 @@ void Editor::Panels::SceneView::ApplyViewSettings()
         viewSettings.sceneViewBackground.b));
 }
 
-void Editor::Panels::SceneView::UpdateCameraInputContext()
+void SceneView::UpdateCameraInputContext()
 {
-    using namespace Windowing::Inputs;
-    const Maths::Vector2 mousePosition = EDITOR_CONTEXT(inputManager)->GetMousePosition();
-    const bool shortcutsWindowOpen = Editor::Core::DoesShortcutSettingsWindowBlockSceneInput() || IsToolbarInteractionActive();
+    const Maths::Vector2 mousePosition = EditorUiScale::FromWindow(*EDITOR_CONTEXT(window)).ToPoints(EDITOR_CONTEXT(inputManager)->GetMousePosition());
+    const bool shortcutsWindowOpen = DoesShortcutSettingsWindowBlockSceneInput() || IsToolbarInteractionActive();
     const bool viewportInputAvailable = HasViewportImageInputBounds();
     auto& input = *EDITOR_CONTEXT(inputManager);
-    const auto& gui = *ImGui::GetCurrentContext();
-    const bool navigationPress = Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::CameraFly).pressed ||
-        Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::CameraPan).pressed ||
-        Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::CameraOrbit).pressed;
-    const bool pointerOwnerHeld = gui.ActiveId != 0 &&
-        (input.GetMouseButtonState(EMouseButton::MOUSE_BUTTON_LEFT) == EMouseButtonState::MOUSE_DOWN ||
-         (gui.ActiveIdSource == ImGuiInputSource_Mouse && gui.ActiveIdMouseButton >= 0 && gui.ActiveIdMouseButton < 8 &&
-          input.GetMouseButtonState(static_cast<EMouseButton>(gui.ActiveIdMouseButton)) == EMouseButtonState::MOUSE_DOWN));
-    if (!shortcutsWindowOpen && viewportInputAvailable && IsMouseWithinView(mousePosition))
-        Core::TryFocusViewportForNavigation(ImGui::FindWindowByName((name + GetPanelID()).c_str()),
-            {mousePosition.x, mousePosition.y}, navigationPress, pointerOwnerHeld);
+    const bool navigationPress = GetEditorInputState(EditorInputAction::CameraFly).pressed ||
+        GetEditorInputState(EditorInputAction::CameraPan).pressed || GetEditorInputState(EditorInputAction::CameraOrbit).pressed;
+    const auto* focusedPanel = EDITOR_EXEC(GetPanelsManager()).GetRegistry().GetFocused();
+    const bool anyWidgetActive = focusedPanel && focusedPanel->HasPointerCapture();
     const bool mouseOverSceneView = viewportInputAvailable && IsMouseHoveringView(mousePosition);
-    const bool sceneViewActive = !shortcutsWindowOpen && (IsFocused() || IsHovered() || mouseOverSceneView);
-    const bool isAnyItemActive = NLS_SERVICE(UI::UIManager).IsAnyItemActive();
-    if (m_rectDrag && (ImGui::GetIO().AppFocusLost || !IsOpened())) CancelGizmoEditSession();
-    if (m_selectionGesture && (ImGui::GetIO().AppFocusLost || !IsOpened())) CancelSceneSelectionGesture(true);
-    const bool blockCameraInput = m_rectDrag.has_value() || ShouldSceneViewBlockCameraInput(
-        shortcutsWindowOpen,
-        isAnyItemActive,
-        mouseOverSceneView,
-        Core::IsEditorTextInputActive());
-    const bool sceneViewInputContextActive = sceneViewActive && !(isAnyItemActive && !mouseOverSceneView);
-    m_cameraController.SetInputBlocked(!enabled || !IsOpened() || blockCameraInput ||
-        (m_selectionGesture && !m_selectionGesture->waitingForPick));
+    if (!shortcutsWindowOpen && mouseOverSceneView && navigationPress && !anyWidgetActive) Focus();
+    const bool sceneViewActive = !shortcutsWindowOpen && (IsFocused() || mouseOverSceneView);
+    if ((m_rectDrag || m_transformDrag) && (!input.HasFocusedWindow() || !IsOpened()))
+        CancelGizmoEditSession();
+    if (m_selectionGesture && (!input.HasFocusedWindow() || !IsOpened())) CancelSceneSelectionGesture(true);
+    const bool blockCameraInput = m_rectDrag || m_transformDrag || ShouldSceneViewBlockCameraInput(shortcutsWindowOpen, anyWidgetActive, mouseOverSceneView, focusedPanel && focusedPanel->WantsTextInput());
+    const bool sceneViewInputContextActive = sceneViewActive && !(anyWidgetActive && !mouseOverSceneView);
+    m_cameraController.SetInputBlocked(!IsOpened() || blockCameraInput || (m_selectionGesture && !m_selectionGesture->waitingForPick));
     if (shortcutsWindowOpen)
     {
         m_cameraController.ResetMouseInteractionState();
@@ -1587,15 +1745,15 @@ void Editor::Panels::SceneView::UpdateCameraInputContext()
     }
 }
 
-void Editor::Panels::SceneView::RefreshCameraInputAfterUi()
+void SceneView::RefreshCameraInputAfterUi()
 {
     UpdateCameraInputContext();
     m_cameraController.RefreshPointerCaptureAfterUi();
 }
 
-void Editor::Panels::SceneView::Update(float p_deltaTime)
+void SceneView::Update(float p_deltaTime)
 {
-    if (NLS::Editor::Core::GetPendingSceneLoadRendererResourceResolutionTaskCount() == 0u)
+    if (NLS::Editor::GetPendingSceneLoadRendererResourceResolutionTaskCount() == 0u)
         m_hasRenderedSceneLoadResourcePlaceholder = false;
     const auto previousCameraPosition = m_camera.GetPosition();
     const auto previousCameraRotation = m_camera.GetRotation();
@@ -1604,16 +1762,7 @@ void Editor::Panels::SceneView::Update(float p_deltaTime)
 
     AViewControllable::Update(p_deltaTime);
     if (m_activeDraggedPrefabPayload.has_value())
-    {
         UpdateActivePrefabDragInstance(*m_activeDraggedPrefabPayload);
-        if (m_activeDraggedPrefabCommitPending &&
-            m_activeDraggedPrefabRoot != nullptr &&
-            m_activeDraggedPrefabRoot->IsAlive() &&
-            m_activeDraggedPrefabRoot->GetTransform() != nullptr)
-        {
-            (void)CommitActivePrefabDragInstance();
-        }
-    }
     m_cameraMovedForPresentation = HasSceneViewCameraMotionForPresentation(
         previousCameraPosition,
         previousCameraRotation,
@@ -1622,8 +1771,8 @@ void Editor::Panels::SceneView::Update(float p_deltaTime)
     m_cameraMovedForPresentation |= previousCameraSize != m_camera.GetSize();
     if (ShouldLogSceneCameraInputDiagnostics())
     {
-        const auto mousePosition = EDITOR_CONTEXT(inputManager)->GetMousePosition();
-        const bool shortcutsWindowOpen = Editor::Core::DoesShortcutSettingsWindowBlockSceneInput() || IsToolbarInteractionActive();
+        const auto mousePosition = EditorUiScale::FromWindow(*EDITOR_CONTEXT(window)).ToPoints(EDITOR_CONTEXT(inputManager)->GetMousePosition());
+        const bool shortcutsWindowOpen = DoesShortcutSettingsWindowBlockSceneInput() || IsToolbarInteractionActive();
         const bool mouseOverSceneView = HasViewportImageInputBounds() && IsMouseHoveringView(mousePosition);
         const bool sceneViewActive = !shortcutsWindowOpen && (IsFocused() || IsHovered() || mouseOverSceneView);
         const bool blockCameraInput = m_cameraController.IsInputBlocked();
@@ -1645,12 +1794,12 @@ void Editor::Panels::SceneView::Update(float p_deltaTime)
     }
 }
 
-Editor::Core::EGizmoOperation Editor::Panels::SceneView::GetCurrentGizmoOperation() const
+EGizmoOperation SceneView::GetCurrentGizmoOperation() const
 {
     return m_currentOperation;
 }
 
-void Editor::Panels::SceneView::SetCurrentGizmoOperation(const Editor::Core::EGizmoOperation p_operation)
+void SceneView::SetCurrentGizmoOperation(const EGizmoOperation p_operation)
 {
     if (m_currentOperation == p_operation) return;
     CancelGizmoEditSession();
@@ -1659,60 +1808,126 @@ void Editor::Panels::SceneView::SetCurrentGizmoOperation(const Editor::Core::EGi
         m_currentSpace = *m_savedRectSpace;
         m_savedRectSpace.reset();
     }
-    if (p_operation == Core::EGizmoOperation::RECT)
+    if (p_operation == EGizmoOperation::RECT)
     {
         m_savedRectSpace = m_currentSpace;
-        m_currentSpace = Core::SceneViewGizmoSpace::Local;
+        m_currentSpace = SceneViewGizmoSpace::Local;
     }
     m_currentOperation = p_operation;
+    m_cameraController.SetSceneNavigationMode(p_operation == EGizmoOperation::VIEW, m_rotationLocked);
     InvalidateStaticFrameCache();
 }
 
-Editor::Core::SceneViewGizmoPivot Editor::Panels::SceneView::GetCurrentGizmoPivot() const
+SceneViewGizmoPivot SceneView::GetCurrentGizmoPivot() const
 {
     return m_currentPivot;
 }
 
-void Editor::Panels::SceneView::SetCurrentGizmoPivot(const Editor::Core::SceneViewGizmoPivot p_pivot)
+void SceneView::SetCurrentGizmoPivot(const SceneViewGizmoPivot p_pivot)
 {
     if (m_gizmoEditSession && m_currentPivot != p_pivot) CancelGizmoEditSession();
     m_currentPivot = p_pivot;
 }
 
-void Editor::Panels::SceneView::ToggleCurrentGizmoPivot()
+void SceneView::ToggleCurrentGizmoPivot()
 {
-    SetCurrentGizmoPivot(Core::ToggleGizmoPivot(m_currentPivot));
+    SetCurrentGizmoPivot(ToggleGizmoPivot(m_currentPivot));
 }
 
-Editor::Core::SceneViewGizmoSpace Editor::Panels::SceneView::GetCurrentGizmoSpace() const
+SceneViewGizmoSpace SceneView::GetCurrentGizmoSpace() const
 {
     return m_currentSpace;
 }
 
-void Editor::Panels::SceneView::SetCurrentGizmoSpace(const Editor::Core::SceneViewGizmoSpace p_space)
+void SceneView::SetCurrentGizmoSpace(const SceneViewGizmoSpace p_space)
 {
-    if (m_currentOperation == Core::EGizmoOperation::RECT) return;
+    if (m_currentOperation == EGizmoOperation::RECT) return;
     if (m_gizmoEditSession && m_currentSpace != p_space) CancelGizmoEditSession();
     m_currentSpace = p_space;
 }
 
-void Editor::Panels::SceneView::ToggleCurrentGizmoSpace()
+void SceneView::ToggleCurrentGizmoSpace()
 {
-    SetCurrentGizmoSpace(Core::ToggleGizmoSpace(m_currentSpace));
+    SetCurrentGizmoSpace(ToggleGizmoSpace(m_currentSpace));
 }
 
-void Editor::Panels::SceneView::InitFrame()
+void SceneView::MoveGridToHandle()
+{
+    auto* active = EDITOR_EXEC(GetSelectedGameObject());
+    if (!active || !active->GetTransform())
+        return;
+    const auto selected = EDITOR_EXEC(GetSelectedGameObjects());
+    const auto model = selected.size() > 1 ? BuildSceneSelectionGizmoMatrix(selected, *active, m_currentPivot, m_currentSpace) : FromGizmoMatrix(GetGameObjectWorldGizmoMatrix(*active, m_currentPivot));
+    const auto handle = Maths::Matrix4::GetColumn(model, 3);
+    EditorSettings::GetSceneToolSettingsObject().gridOrigin = {handle.x, handle.y, handle.z};
+    SaveSceneToolbarSettings();
+    InvalidateStaticFrameCache();
+}
+
+void SceneView::AlignSelectionToGrid(const uint8_t axes)
+{
+    if (!NLS::Core::ServiceLocator::Contains<EditorUndoService>() || m_gizmoEditSession)
+        return;
+    auto& undo = NLS::Core::ServiceLocator::Get<EditorUndoService>();
+    if (undo.HasActiveEditSession())
+        return;
+    const auto grid = SceneGrid::FromSettings(EditorSettings::GetSceneToolSettingsObject(), m_is2D);
+    const auto roots = GetSceneSelectionRoots(EDITOR_EXEC(GetSelectedGameObjects()));
+    UndoCommandInfo info;
+    info.label = "Align Selection to Grid";
+    info.sourceModule = "Scene View";
+    std::vector<SceneViewGroupTransformEntry> entries;
+    for (auto* object : roots)
+    {
+        const auto before = ReadSceneViewTransform(*object);
+        if (!before)
+            return;
+        const auto world = object->GetTransform()->GetWorldPosition();
+        const auto aligned = grid.Align(world, axes);
+        if (aligned == world)
+            continue;
+        auto after = *before;
+        auto* parent = object->GetParent();
+        after.localPosition = aligned;
+        if (parent && parent->GetTransform())
+        {
+            const auto inverseParent = Maths::Matrix4::Inverse(parent->GetTransform()->GetWorldMatrix());
+            const auto local = inverseParent * Maths::Vector4(aligned, 1.0f);
+            after.localPosition = {local.x, local.y, local.z};
+        }
+        if (!std::isfinite(after.localPosition.x) || !std::isfinite(after.localPosition.y) || !std::isfinite(after.localPosition.z))
+            return;
+        auto target = CaptureSceneViewGizmoTarget(*object, BuildSceneViewUndoScope(*object));
+        if (!target)
+            return;
+        if (entries.empty())
+            info.scopes = {target->object.GetScope()};
+        info.affected.push_back(target->object.GetAffectedKey());
+        entries.push_back({*target, *before, after, {}});
+    }
+    if (entries.empty())
+        return;
+    info.estimatedBytes = entries.size() * sizeof(SceneViewGroupTransformEntry);
+    (void)undo.Execute(std::make_unique<SceneViewGroupTransformCommand>(std::move(info), std::move(entries)));
+    InvalidateStaticFrameCache();
+}
+
+void SceneView::InitFrame()
 {
     AViewControllable::InitFrame();
 
-    auto grid = m_renderer->GetDescriptor<Rendering::GridRenderPass::GridDescriptor>();
-    const auto& sceneSettings = Settings::EditorSettings::GetSceneViewSettingsObject();
+    if (m_renderer->GetDistanceFieldDebugSettings().visualization != m_distanceFieldDebug.visualization)
+        m_renderer->SetDistanceFieldDebugSettings(m_distanceFieldDebug);
+
+    auto grid = m_renderer->GetDescriptor<GridRenderPass::GridDescriptor>();
+    const auto& sceneSettings = EditorSettings::GetSceneViewSettingsObject();
     grid.enabled = sceneSettings.showGrid;
     grid.planarXY = m_is2D;
-    m_renderer->RemoveDescriptor<Rendering::GridRenderPass::GridDescriptor>();
-    m_renderer->AddDescriptor<Rendering::GridRenderPass::GridDescriptor>(std::move(grid));
+    grid.grid = SceneGrid::FromSettings(EditorSettings::GetSceneToolSettingsObject(), m_is2D);
+    m_renderer->RemoveDescriptor<GridRenderPass::GridDescriptor>();
+    m_renderer->AddDescriptor<GridRenderPass::GridDescriptor>(std::move(grid));
 
-    auto* debugRenderer = dynamic_cast<Editor::Rendering::DebugSceneRenderer*>(m_renderer.get());
+    auto* debugRenderer = dynamic_cast<DebugSceneRenderer*>(m_renderer.get());
     if (debugRenderer == nullptr)
         return;
 
@@ -1724,13 +1939,13 @@ void Editor::Panels::SceneView::InitFrame()
     }
 
     m_requestPickingFrameForClick = ShouldRequestHitProxyPickingFrameForClick(
-        EDITOR_CONTEXT(inputManager)->IsMouseButtonPressed(Windowing::Inputs::EMouseButton::MOUSE_BUTTON_LEFT),
+        EDITOR_CONTEXT(inputManager)->IsMouseButtonPressed(Windowing::EMouseButton::MOUSE_BUTTON_LEFT),
         m_pendingClickPickRenderPos.has_value(),
         m_pendingClickPickingSignature.has_value());
     m_requestPickingFrame = ShouldRequestPickingFrame();
     if (!m_requestPickingFrame)
         m_requestPickingFrameForClick = false;
-    debugRenderer->AddDescriptor<Rendering::DebugSceneRenderer::DebugSceneDescriptor>({
+    debugRenderer->AddDescriptor<DebugSceneRenderer::DebugSceneDescriptor>({
         m_highlightedGameObject,
         selectedGameObject,
         m_requestPickingFrame,
@@ -1748,7 +1963,7 @@ void Editor::Panels::SceneView::InitFrame()
         EDITOR_EXEC(GetSelectedGameObjects())});
 }
 
-Engine::SceneSystem::Scene* Editor::Panels::SceneView::GetScene()
+Engine::Scene* SceneView::GetScene()
 {
     if (EDITOR_CONTEXT(activePrefabStage).has_value() && EDITOR_CONTEXT(activePrefabStage)->stageScene)
         return EDITOR_CONTEXT(activePrefabStage)->stageScene.get();
@@ -1756,21 +1971,30 @@ Engine::SceneSystem::Scene* Editor::Panels::SceneView::GetScene()
     return m_sceneManager.GetCurrentScene();
 }
 
-Engine::Rendering::BaseSceneRenderer::SceneDescriptor Editor::Panels::SceneView::CreateSceneDescriptor()
+Engine::BaseSceneRenderer::SceneDescriptor SceneView::CreateSceneDescriptor()
 {
     auto descriptor = AViewControllable::CreateSceneDescriptor();
-    const auto& viewSettings = Settings::EditorSettings::GetSceneViewSettingsObject();
+    const auto& viewSettings = EditorSettings::GetSceneViewSettingsObject();
     // Skybox visibility is its own Scene View setting.  Keep it independent of
     // the optional effects toggle so disabling particles/post effects does not
     // silently turn the shaded viewport background black.
     descriptor.includeSkyboxes = viewSettings.showSkybox;
-    m_sceneVisibility.BindScene(GetScene(), GetScene() ? GetScene()->GetInstanceID() : 0);
+    SceneVisibilityState* visibility = GetScene() ? &GetSceneVisibilityState(*GetScene()) : nullptr;
     std::vector<int32_t> objectIds;
     if (const auto* scene = GetScene())
         for (auto* object : scene->GetGameObjects()) if (object) objectIds.push_back(object->GetInstanceID());
-    descriptor.viewOptions.hiddenObjectIds = m_sceneVisibility.CaptureHiddenIds(objectIds, viewSettings.sceneVisibility);
+    if (visibility != nullptr)
+    {
+        descriptor.viewOptions.hiddenObjectIds = visibility->CaptureHiddenIds(objectIds, viewSettings.sceneVisibility);
+        // Search filtering is independent from the Visibility toggle: a query always narrows the
+        // viewport.
+        const auto searchHidden = visibility->CaptureSearchHiddenIds(objectIds);
+        descriptor.viewOptions.hiddenObjectIds.insert(descriptor.viewOptions.hiddenObjectIds.end(),
+                                                      searchHidden.begin(),
+                                                      searchHidden.end());
+    }
     if (viewSettings.showSelectionWire)
-        for (auto* selected : Core::GetSceneSelectionRoots(EDITOR_EXEC(GetSelectedGameObjects())))
+        for (auto* selected : GetSceneSelectionRoots(EDITOR_EXEC(GetSelectedGameObjects())))
         {
             const auto collect = [&](const auto& self, const Engine::GameObject& object) -> void
             {
@@ -1782,17 +2006,17 @@ Engine::Rendering::BaseSceneRenderer::SceneDescriptor Editor::Panels::SceneView:
             descriptor.viewOptions.selectionWireIds.erase(std::unique(descriptor.viewOptions.selectionWireIds.begin(), descriptor.viewOptions.selectionWireIds.end()), descriptor.viewOptions.selectionWireIds.end());
         }
     descriptor.viewOptions.postProcessing = viewSettings.effectsEnabled && viewSettings.postProcessing;
-    Core::ApplySceneViewDrawMode(Core::DecodeSceneViewDrawMode(viewSettings.drawMode), descriptor.viewOptions);
+    ApplySceneViewDrawMode(GetToolbarState().drawMode, descriptor.viewOptions);
     descriptor.viewOptions.debugParameters = m_drawModeParameters;
     descriptor.viewOptions.previewLighting = !viewSettings.sceneLighting;
     descriptor.viewOptions.includeParticles = viewSettings.effectsEnabled && viewSettings.showParticles;
-    const auto& viewColors = Settings::EditorSettings::GetViewSettingsObject();
+    const auto& viewColors = EditorSettings::GetViewSettingsObject();
     descriptor.viewOptions.backgroundColor = {viewColors.sceneViewBackground.r, viewColors.sceneViewBackground.g,
         viewColors.sceneViewBackground.b, 1.0f};
     const size_t pendingSceneLoadResourceTasks =
-        NLS::Editor::Core::GetPendingSceneLoadRendererResourceResolutionTaskCount();
+        NLS::Editor::GetPendingSceneLoadRendererResourceResolutionTaskCount();
     const size_t visibleSceneLoadResourceObjects =
-        NLS::Editor::Core::GetVisibleSceneLoadRendererResourceResolutionObjectCount();
+        NLS::Editor::GetVisibleSceneLoadRendererResourceResolutionObjectCount();
     if (pendingSceneLoadResourceTasks == 0u)
         m_hasRenderedSceneLoadResourcePlaceholder = false;
 
@@ -1803,9 +2027,9 @@ Engine::Rendering::BaseSceneRenderer::SceneDescriptor Editor::Panels::SceneView:
             visibleSceneLoadResourceObjects);
     descriptor.suppressVisibleMaterialTextureRequests =
         pendingSceneLoadResourceTasks > 0u;
-    descriptor.suppressHZBOcclusion =
-        pendingSceneLoadResourceTasks > 0u || viewSettings.drawMode == 1 ||
-        descriptor.viewOptions.debugMode == Engine::Rendering::SceneDisplayDebugMode::Overdraw || !viewSettings.cameraOcclusionCulling;
+    const bool wireframe = descriptor.viewOptions.geometryMode == Engine::SceneGeometryDrawMode::Wireframe;
+    const bool overdraw = descriptor.viewOptions.debugMode == Engine::SceneDisplayDebugMode::Overdraw;
+    descriptor.suppressHZBOcclusion = pendingSceneLoadResourceTasks > 0u || wireframe || overdraw || !viewSettings.cameraOcclusionCulling;
     descriptor.suppressLightGridCompute =
         ShouldSuppressSceneViewLightGridComputeForPendingSceneLoadResources(
             pendingSceneLoadResourceTasks,
@@ -1814,30 +2038,33 @@ Engine::Rendering::BaseSceneRenderer::SceneDescriptor Editor::Panels::SceneView:
         pendingSceneLoadResourceTasks > 0u;
     descriptor.trustSceneRenderContentRevision = ShouldTrustSceneViewRenderContentRevision(
         m_activeDraggedPrefabPayload.has_value(),
-        m_activeDraggedPrefabCommitPending);
+        m_activeDraggedPrefabRoot != nullptr);
     if (descriptor.skipSceneDrawables)
         m_hasRenderedSceneLoadResourcePlaceholder = true;
     return descriptor;
 }
 
-bool Editor::Panels::SceneView::ShouldUseStaticFrameCache() const
+bool SceneView::ShouldUseStaticFrameCache() const
 {
     // Scene render revisions are part of the cache key and are raised by
     // render-affecting component changes, including runtime script updates.
-    if (Render::DistanceField::DistanceFieldSystem::HasPendingWork()) return false;
-    if (m_distanceFieldDebug.visualization != Render::DistanceField::DistanceFieldVisualization::Off)
+    const bool distanceFieldRequired = m_distanceFieldDebug.forceRebuild ||
+        m_distanceFieldDebug.visualization != Render::DistanceFieldVisualization::Off ||
+        (m_renderer && m_renderer->IsDistanceFieldSamplingRequired());
+    if (distanceFieldRequired && Render::DistanceFieldSystem::HasPendingWork()) return false;
+    if (m_distanceFieldDebug.visualization != Render::DistanceFieldVisualization::Off)
     {
-        const auto* renderer = dynamic_cast<Engine::Rendering::BaseSceneRenderer*>(m_renderer.get());
+        const auto* renderer = dynamic_cast<Engine::BaseSceneRenderer*>(m_renderer.get());
         return renderer && renderer->GetDistanceFieldStats().CanReuseVisualization();
     }
-    return (Settings::EditorSettings::GetRenderingSettingsObject().enableSceneViewStaticFrameCache ||
-            !Settings::EditorSettings::GetSceneViewSettingsObject().effectsEnabled ||
-            !Settings::EditorSettings::GetSceneViewSettingsObject().alwaysRefresh);
+    return (EditorSettings::GetRenderingSettingsObject().enableSceneViewStaticFrameCache ||
+            !EditorSettings::GetSceneViewSettingsObject().effectsEnabled ||
+            !EditorSettings::GetSceneViewSettingsObject().alwaysRefresh);
 }
 
-uint64_t Editor::Panels::SceneView::BuildStaticFrameCacheKey(
-    const Render::Entities::Camera& camera,
-    const Engine::SceneSystem::Scene& scene,
+uint64_t SceneView::BuildStaticFrameCacheKey(
+    const Render::Camera& camera,
+    const Engine::Scene& scene,
     const uint16_t width,
     const uint16_t height) const
 {
@@ -1861,19 +2088,19 @@ uint64_t Editor::Panels::SceneView::BuildStaticFrameCacheKey(
     HashSceneViewCacheVector3(focusKey, m_cameraFocus.focusPoint);
 
     uint64_t selectionKey = BeginSceneViewCacheSegment(4u);
-    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::EditorActions>())
+    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorActions>())
     {
         HashSceneViewCacheValue(selectionKey, EDITOR_EXEC(IsAnyGameObjectSelected()) ? 1u : 0u);
-        HashSceneViewCacheValue(selectionKey, NLS::Editor::Inspector::EditorSelectionService::Get().GetSelection().revision);
+        HashSceneViewCacheValue(selectionKey, NLS::Editor::EditorSelectionService::Get().GetSelection().revision);
         HashSceneViewCacheValue(
             selectionKey,
             EDITOR_EXEC(GetContext()).activePrefabStage.has_value() ? 1u : 0u);
     }
 
     const size_t pendingSceneLoadResourceTasks =
-        NLS::Editor::Core::GetPendingSceneLoadRendererResourceResolutionTaskCount();
+        NLS::Editor::GetPendingSceneLoadRendererResourceResolutionTaskCount();
     const size_t visibleSceneLoadResourceObjects =
-        NLS::Editor::Core::GetVisibleSceneLoadRendererResourceResolutionObjectCount();
+        NLS::Editor::GetVisibleSceneLoadRendererResourceResolutionObjectCount();
     const bool skipSceneDrawables =
         ShouldSkipSceneViewSceneDrawablesForPendingSceneLoadResources(
             pendingSceneLoadResourceTasks,
@@ -1902,10 +2129,14 @@ uint64_t Editor::Panels::SceneView::BuildStaticFrameCacheKey(
     HashSceneViewCacheValue(seed, focusKey);
     HashSceneViewCacheValue(seed, selectionKey);
     HashSceneViewCacheValue(seed, sceneDrawableKey);
-    HashSceneViewCacheValue(seed, Render::DistanceField::DistanceFieldSystem::RuntimeRevision());
-    HashSceneViewCacheValue(seed, Render::DistanceField::GetDistanceFieldSourceRevision());
+    HashSceneViewCacheValue(seed, Render::DistanceFieldSystem::RuntimeRevision());
+    HashSceneViewCacheValue(seed, Render::GetDistanceFieldSourceRevision());
     HashSceneViewCacheValue(seed, m_distanceFieldDebugRevision);
-    const auto& toolbar = Settings::EditorSettings::GetSceneViewSettingsObject();
+    HashSceneViewCacheValue(seed, m_renderer && m_renderer->IsDistanceFieldSamplingRequired());
+    if (m_distanceFieldDebug.visualization != Render::DistanceFieldVisualization::Off ||
+        (m_renderer && m_renderer->IsDistanceFieldSamplingRequired()))
+        HashSceneViewCacheValue(seed, Render::Mesh::GetGlobalSourceArtifactEpoch());
+    const auto& toolbar = EditorSettings::GetSceneViewSettingsObject();
     HashSceneViewCacheValue(seed, static_cast<uint64_t>(toolbar.drawMode));
     HashSceneViewCacheFloat(seed, m_drawModeParameters.overdrawMax);
     for (const auto& range : {m_drawModeParameters.albedoRange, m_drawModeParameters.specularRange})
@@ -1914,9 +2145,17 @@ uint64_t Editor::Panels::SceneView::BuildStaticFrameCacheKey(
     HashSceneViewCacheValue(seed, toolbar.postProcessing);
     HashSceneViewCacheValue(seed, toolbar.alwaysRefresh);
     HashSceneViewCacheValue(seed, toolbar.sceneVisibility);
-    HashSceneViewCacheValue(seed, m_sceneVisibility.Revision());
+    HashSceneViewCacheValue(seed, m_sceneVisibilityRevision);
     HashSceneViewCacheValue(seed, toolbar.cameraOcclusionCulling);
     HashSceneViewCacheValue(seed, toolbar.showGrid);
+    const auto grid = SceneGrid::FromSettings(EditorSettings::GetSceneToolSettingsObject(), m_is2D);
+    HashSceneViewCacheValue(seed, grid.normal);
+    HashSceneViewCacheFloat(seed, grid.opacity);
+    for (int i = 0; i < 3; ++i)
+    {
+        HashSceneViewCacheFloat(seed, grid.spacing[i]);
+        HashSceneViewCacheFloat(seed, grid.origin[i]);
+    }
     HashSceneViewCacheValue(seed, toolbar.sceneLighting);
     HashSceneViewCacheValue(seed, toolbar.showSkybox);
     HashSceneViewCacheValue(seed, toolbar.showParticles);
@@ -1928,6 +2167,7 @@ uint64_t Editor::Panels::SceneView::BuildStaticFrameCacheKey(
     HashSceneViewCacheValue(seed, toolbar.showLightIcons);
     HashSceneViewCacheValue(seed, toolbar.icons3D);
     HashSceneViewCacheValue(seed, toolbar.fadeGizmos);
+    HashSceneViewCacheFloat(seed, toolbar.gizmoFadeSize);
     HashSceneViewCacheValue(seed, toolbar.showSelectionWire);
     HashSceneViewCacheValue(seed, toolbar.showSelectionOutline);
     HashSceneViewCacheFloat(seed, toolbar.lightBillboardScale);
@@ -1935,7 +2175,7 @@ uint64_t Editor::Panels::SceneView::BuildStaticFrameCacheKey(
     return seed;
 }
 
-void Editor::Panels::SceneView::TraceStaticFrameCacheKeyChanged(
+void SceneView::TraceStaticFrameCacheKeyChanged(
     const uint64_t previousKey,
     const uint64_t currentKey) const
 {
@@ -1968,7 +2208,7 @@ void Editor::Panels::SceneView::TraceStaticFrameCacheKeyChanged(
         m_lastComputedStaticCacheSceneLoadResourcesKey);
 }
 
-void Editor::Panels::SceneView::CommitStaticFrameCacheKey(const uint64_t staticFrameCacheKey)
+void SceneView::CommitStaticFrameCacheKey(const uint64_t staticFrameCacheKey)
 {
     AViewControllable::CommitStaticFrameCacheKey(staticFrameCacheKey);
     m_committedStaticCacheBaseKey = m_lastComputedStaticCacheBaseKey;
@@ -1979,32 +2219,30 @@ void Editor::Panels::SceneView::CommitStaticFrameCacheKey(const uint64_t staticF
     m_committedStaticCacheSceneLoadResourcesKey = m_lastComputedStaticCacheSceneLoadResourcesKey;
 }
 
-bool Editor::Panels::SceneView::ShouldForceStaticFrameRender() const
+bool SceneView::ShouldForceStaticFrameRender() const
 {
     if (m_cameraMovedForPresentation || IsCameraControlActive())
         return true;
     if (m_activeDraggedPrefabPayload.has_value())
-        return true;
-    if (m_activeDraggedPrefabCommitPending)
         return true;
     if (ShouldForceSceneViewStaticFrameRenderForPendingClick(m_pendingClickPickRenderPos.has_value()))
         return true;
     if (ShouldForceSceneViewStaticFrameRenderForPicking(
         ShouldRequestPickingFrame(),
         m_hasPickingSample,
-        EDITOR_CONTEXT(inputManager)->IsMouseButtonPressed(Windowing::Inputs::EMouseButton::MOUSE_BUTTON_LEFT) ||
+        EDITOR_CONTEXT(inputManager)->IsMouseButtonPressed(Windowing::EMouseButton::MOUSE_BUTTON_LEFT) ||
             m_pendingClickPickRenderPos.has_value()))
     {
         return true;
     }
-    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::EditorActions>())
+    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorActions>())
     {
         const auto& diagnostics = EDITOR_EXEC(GetContext()).GetDiagnosticsSettings();
         const bool validationReadbackRequested =
             !diagnostics.editorValidationSceneReadbackOutput.empty() ||
             !diagnostics.editorValidationSceneReadbackSummary.empty();
         if (ShouldForceSceneViewRenderForPendingSceneLoadResources(
-                NLS::Editor::Core::GetPendingSceneLoadRendererResourceResolutionTaskCount(),
+                NLS::Editor::GetPendingSceneLoadRendererResourceResolutionTaskCount(),
                 validationReadbackRequested))
         {
             return true;
@@ -2012,7 +2250,7 @@ bool Editor::Panels::SceneView::ShouldForceStaticFrameRender() const
 
         if (!m_validationReadbackWritten &&
             validationReadbackRequested &&
-            NLS::Editor::Core::GetPendingSceneLoadRendererResourceResolutionTaskCount() == 0u)
+            NLS::Editor::GetPendingSceneLoadRendererResourceResolutionTaskCount() == 0u)
         {
             return true;
         }
@@ -2020,10 +2258,19 @@ bool Editor::Panels::SceneView::ShouldForceStaticFrameRender() const
     return false;
 }
 
-bool Editor::Panels::SceneView::ShouldDeferRenderFrame() const
+std::pair<uint16_t, uint16_t> SceneView::ResolveRenderSize(Maths::Vector2 available) const
+{
+    const auto requested = AView::ResolveRenderSize(available);
+    auto* driver = Render::TryGetLocatedDriver();
+    if (driver == nullptr || driver->GetActiveGraphicsBackend() != Render::EGraphicsBackend::DX12 || RequiresImmediateRetiredFrameReadback())
+        return requested;
+    return m_resizePolicy.Resolve(m_lastResolvedViewSize, requested, std::chrono::steady_clock::now());
+}
+
+bool SceneView::ShouldDeferRenderFrame() const
 {
     const size_t pendingSceneLoadResourceTasks =
-        NLS::Editor::Core::GetPendingSceneLoadRendererResourceResolutionTaskCount();
+        NLS::Editor::GetPendingSceneLoadRendererResourceResolutionTaskCount();
     if (!ShouldDeferSceneViewRenderForPendingSceneLoadResources(pendingSceneLoadResourceTasks))
         return false;
 
@@ -2037,83 +2284,91 @@ bool Editor::Panels::SceneView::ShouldDeferRenderFrame() const
     return true;
 }
 
-bool Editor::Panels::SceneView::RequiresSynchronizedRetiredFramePresentation() const
+bool SceneView::RequiresSynchronizedRetiredFramePresentation() const
 {
     return ShouldSceneViewSynchronizeRetiredFramePresentation();
 }
 
-void Editor::Panels::SceneView::DrawPreRenderViewportOverlay()
+void SceneView::BeforeRenderViewport()
 {
-    if (ShouldApplySceneMutationFromViewportOverlay(ViewportOverlayLifecyclePhase::BeforeViewRender))
-        DrawViewportOverlay();
+    ApplyViewSettings();
+    UpdateActiveCameraView();
 }
 
-void Editor::Panels::SceneView::DrawDistanceFieldControls()
+bool SceneView::UpdateViewportLayers(UI::UIElement& root, Maths::Rect viewport, UI::UIElement* live)
 {
-    namespace df = Render::DistanceField;
-    auto* renderer = dynamic_cast<Engine::Rendering::BaseSceneRenderer*>(m_renderer.get());
-    if (!renderer) return;
-    bool changed = false;
+    if (GetEditorInputState(EditorInputAction::SceneCancel).pressed)
+        (void)m_overlayCanvas.DismissTransient();
+    HandleGameObjectPicking();
+
+    // The gizmo/box-selection host must be added before the overlay canvas: a full-viewport
+    // panel added last is hit-tested first and swallowed every overlay click and drag.
+    auto overlayHost = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "scene-overlays-host");
+    UI::UILayoutParams hostLayout;
+    hostLayout.mode = UI::UILayoutMode::Absolute;
+    // Zero offsets are not pinned by the layout engine, so the host must opt into absolute positioning explicitly.
+    hostLayout.positionType = UI::UIPositionType::Absolute;
+    hostLayout.offsetMin = {viewport.x, viewport.y};
+    hostLayout.size = {viewport.width, viewport.height};
+    hostLayout.clipChildren = true;
+    overlayHost->SetLayout(hostLayout);
+    overlayHost->SetInteractive(false);
+    overlayHost->SetFocusable(false);
+
+    auto shape = std::make_unique<UI::Shape>("scene-overlays");
+    UI::UILayoutParams layout;
+    layout.mode = UI::UILayoutMode::Absolute;
+    layout.positionType = UI::UIPositionType::Absolute;
+    layout.offsetMin = GetCurrentViewportImageMin() - Maths::Vector2{m_viewportWindowRect.x, m_viewportWindowRect.y};
+    layout.size = GetCurrentViewportImageMax() - GetCurrentViewportImageMin();
+    layout.clipChildren = true;
+    shape->SetLayout(layout);
+    shape->SetInteractive(false);
+    const Maths::Rect image{0, 0, layout.size.x, layout.size.y};
+    AppendSceneGizmo(*shape, image);
+    DrawSceneSelectionGesture(*shape, image);
+    const bool track = !HasActiveCameraView() && m_distanceFieldDebug.visualization == Render::DistanceFieldVisualization::Off;
+    const auto current = CaptureOverlayState();
+    if (track && live && m_drawnOverlayState == current && m_overlayCanvas.CanRetainContent())
     {
-        int channel = static_cast<int>(m_distanceFieldDebug.channel);
-        if (ImGui::Combo("Display", &channel, "Surface\0Trace Steps\0Signed Slice\0Normals\0Clipmaps\0Pages\0Residency\0"))
-        { m_distanceFieldDebug.channel = static_cast<df::DistanceFieldDebugChannel>(channel); changed = true; }
-        if (m_distanceFieldDebug.channel == df::DistanceFieldDebugChannel::Steps)
+        auto* previousImage = dynamic_cast<UI::Image*>(live->FindByName("framebuffer"));
+        auto* nextImage = dynamic_cast<UI::Image*>(root.FindByName("framebuffer"));
+        auto* previousShape = dynamic_cast<UI::Shape*>(live->FindByName("scene-overlays"));
+        if (previousImage && nextImage && previousShape && previousShape->GetAuthoredLayout().size == layout.size && previousShape->GetAuthoredLayout().offsetMin == layout.offsetMin && RefreshOrientationGizmo(*live))
         {
-            int maximum = m_distanceFieldDebug.traceStepsMax;
-            if (ImGui::SliderInt("Red at steps", &maximum, 8, 512))
-            { m_distanceFieldDebug.traceStepsMax = static_cast<uint16_t>(maximum); changed = true; }
-            ImGui::TextWrapped("Blue to red: fewer to more steps. Surface lighting preserves shape; missed rays stay dark.");
+            NLS_PROFILE_NAMED_SCOPE("SceneView::RefreshRetainedLayers");
+            (void)previousImage->Synchronize(nextImage->GetOptions());
+            if (shape->GetShapePrimitiveCount() || previousShape->GetShapePrimitiveCount())
+                previousShape->TakeGeometryFrom(*shape);
+            return true;
         }
-        if (m_distanceFieldDebug.channel == df::DistanceFieldDebugChannel::SignedSlice ||
-            (m_distanceFieldDebug.channel == df::DistanceFieldDebugChannel::Residency &&
-             m_distanceFieldDebug.visualization == df::DistanceFieldVisualization::Global))
-            changed = ImGui::DragFloat("Slice Height", &m_distanceFieldDebug.slicePosition, .05f) || changed;
-        changed = ImGui::Checkbox("Mostly Static Cache", &m_distanceFieldDebug.mostlyStaticOnly) || changed;
-        if (ImGui::Button("Rebuild Global Pages"))
-        { m_distanceFieldDebug.forceRebuild = true; changed = true; }
-        DrawDistanceFieldBuildControls();
-        const auto stats = renderer->GetDistanceFieldStats();
-        ImGui::Separator();
-        ImGui::Text("Objects: %llu  Bricks: %llu", static_cast<unsigned long long>(stats.objects), static_cast<unsigned long long>(stats.residentBricks));
-        ImGui::Text("Pages: %llu  Dirty: %llu", static_cast<unsigned long long>(stats.residentPages), static_cast<unsigned long long>(stats.dirtyPages));
-        ImGui::Text("Mesh / Pages: %.1f / %.1f MiB", stats.meshBytes / 1048576.0, stats.pageBytes / 1048576.0);
-        ImGui::Text("Upload: %.2f MiB  Metadata: %.2f MiB", stats.uploadedBytes / 1048576.0, stats.metadataBytes / 1048576.0);
-        ImGui::Text("Pending: %llu  Failed Loads: %llu  Allocation Failures: %llu", static_cast<unsigned long long>(stats.pendingLoads),
-            static_cast<unsigned long long>(stats.failedLoads), static_cast<unsigned long long>(stats.allocationFailures));
-        ImGui::Text("Allocation Retries: %llu", static_cast<unsigned long long>(stats.allocationRetries));
-        ImGui::Text("Prepare: %.2f ms", stats.updateCpuMs);
-        if (stats.gpuUpdateMs) ImGui::Text("GPU (last update): %.3f ms", *stats.gpuUpdateMs);
-        else ImGui::TextDisabled("GPU (last update): --");
-        ImGui::TextDisabled("View image: %s", GetLastStaticFrameCacheDecisionReason() == StaticFrameCacheDecisionReason::Hit
-            ? "cached" : "updating");
-        if (!stats.diagnostic.empty()) ImGui::TextWrapped("%s", stats.diagnostic.c_str());
     }
-    if (changed) ++m_distanceFieldDebugRevision;
-    renderer->SetDistanceFieldDebugSettings(m_distanceFieldDebug);
-}
 
-void Editor::Panels::SceneView::OnAfterDrawWidgets()
-{
-    DrawSceneSelectionGesture();
-    if (ShouldResolveViewportPicking(ViewportOverlayLifecyclePhase::AfterWidgetDraw))
-        HandleGameObjectPicking();
-    EndViewportOverlayDrawListChannels();
-    DrawDistanceFieldStatusOverlay();
-    MarkViewportImageInputBoundsForLastDraw();
-}
+    NLS_PROFILE_NAMED_SCOPE("SceneView::BuildOverlayLayers");
+    overlayHost->AddChild(std::move(shape));
+    root.AddChild(std::move(overlayHost));
 
-void Editor::Panels::SceneView::CancelGizmoEditSession()
-{
-    if (m_gizmoEditSession) { ImGuizmo::Enable(false); ImGuizmo::Enable(true); }
-    m_rectDrag.reset();
-    if (m_rectActiveId != 0 && ImGui::GetCurrentContext())
+    AppendDistanceFieldStatus(root, viewport);
+    AppendCameraViewOverlay(root, viewport);
+    // The overlay canvas is built last: orientation, camera preview and any other registered
+    // overlay are placed by the window-owned OverlayCanvas, which also keeps those frames on
+    // top of the scene-view interaction layers for input.
+    m_overlayCanvas.Build(root, viewport);
+    if (track)
     {
-        if (ImGui::GetKeyOwner(ImGuiKey_MouseLeft) == m_rectActiveId)
-            ImGui::SetKeyOwner(ImGuiKey_MouseLeft, ImGuiKeyOwner_NoOwner);
-        if (ImGui::GetActiveID() == m_rectActiveId) ImGui::ClearActiveID();
+        m_drawnOverlayState = current;
+        m_drawnOrientation = GetOrientationRotation();
+        m_drawnProjection = GetOrientationOrthographicAmount();
     }
-    m_rectActiveId = 0;
+    else
+        m_drawnOverlayState.reset();
+    return false;
+}
+
+void SceneView::CancelGizmoEditSession()
+{
+    m_rectDrag.reset();
+    m_transformDrag.reset();
     if (!m_gizmoEditSession.has_value())
     {
         m_gizmoEditTarget.reset();
@@ -2121,9 +2376,9 @@ void Editor::Panels::SceneView::CancelGizmoEditSession()
         return;
     }
 
-    if (NLS::Core::ServiceLocator::Contains<Editor::Undo::EditorUndoService>())
+    if (NLS::Core::ServiceLocator::Contains<EditorUndoService>())
     {
-        auto& undoService = NLS::Core::ServiceLocator::Get<Editor::Undo::EditorUndoService>();
+        auto& undoService = NLS::Core::ServiceLocator::Get<EditorUndoService>();
         static_cast<void>(undoService.CancelEditSession(*m_gizmoEditSession));
     }
 
@@ -2132,18 +2387,23 @@ void Editor::Panels::SceneView::CancelGizmoEditSession()
     m_gizmoEditState.reset();
 }
 
-bool Editor::Panels::SceneView::BeginGizmoEditSession(Engine::GameObject& object)
+bool SceneView::BeginGizmoEditSession(Engine::GameObject& object, EGizmoOperation operation)
 {
     if (m_gizmoEditSession) return true;
-    if (!NLS::Core::ServiceLocator::Contains<Editor::Undo::EditorUndoService>()) return false;
+    if (!NLS::Core::ServiceLocator::Contains<EditorUndoService>()) return false;
     const auto selected = EDITOR_EXEC(GetSelectedGameObjects());
-    if (selected.size() > 1 && m_currentOperation != Core::EGizmoOperation::RECT)
+    auto state = std::make_shared<SceneViewGizmoEditState>();
+    state->operation = operation;
+    state->pivot = m_currentPivot;
+    state->space = m_currentSpace;
+    state->selectionRevision = EditorSelectionService::Get().GetSelection().revision;
+    if (selected.size() > 1 && operation != EGizmoOperation::RECT)
     {
-        Editor::Undo::UndoCommandInfo info;
+        UndoCommandInfo info;
         info.label = "Transform GameObjects"; info.sourceModule = "Scene View";
         info.scopes = {BuildSceneViewUndoScope(object)};
         std::vector<SceneViewGroupTransformEntry> entries;
-        for (auto* root : Core::GetSceneSelectionRoots(selected))
+        for (auto* root : GetSceneSelectionRoots(selected))
         {
             auto target = CaptureSceneViewGizmoTarget(*root, info.scopes.front());
             auto before = ReadSceneViewTransform(*root);
@@ -2156,44 +2416,69 @@ bool Editor::Panels::SceneView::BeginGizmoEditSession(Engine::GameObject& object
         auto activeTarget = CaptureSceneViewGizmoTarget(object, info.scopes.front());
         if (!activeTarget || entries.empty()) return false;
         info.estimatedBytes = entries.size() * sizeof(SceneViewGroupTransformEntry);
-        auto state = std::make_shared<SceneViewGizmoEditState>();
-        state->multi = true; state->space = m_currentSpace; state->pivot = m_currentPivot; state->operation = m_currentOperation;
-        state->selectionRevision = NLS::Editor::Inspector::EditorSelectionService::Get().GetSelection().revision;
-        state->initialModelMatrix = Core::ToImGuizmoMatrix(Core::BuildSceneSelectionGizmoMatrix(selected, object, m_currentPivot, m_currentSpace));
-        auto begin = NLS::Core::ServiceLocator::Get<Editor::Undo::EditorUndoService>().BeginEditSession({info,
+        state->initialModelMatrix = ToGizmoMatrix(BuildSceneSelectionGizmoMatrix(selected, object, m_currentPivot, m_currentSpace));
+        auto begin = NLS::Core::ServiceLocator::Get<EditorUndoService>().BeginEditSession({info,
             std::make_unique<SceneViewGroupTransformEdit>(info, std::move(entries), state)});
-        if (begin.result.state != Editor::Undo::UndoRequestState::Completed || !begin.session.IsValid()) return false;
+        if (begin.result.state != UndoRequestState::Completed || !begin.session.IsValid()) return false;
         m_gizmoEditSession.emplace(std::move(begin.session)); m_gizmoEditTarget = activeTarget->object; m_gizmoEditState = std::move(state);
         return true;
     }
     const auto before = ReadSceneViewTransform(object);
     auto target = CaptureSceneViewGizmoTarget(object, BuildSceneViewUndoScope(object));
     if (!before || !target) return false;
-    Editor::Undo::UndoCommandInfo info;
-    info.label = m_currentOperation == Core::EGizmoOperation::RECT ? "Rect Transform" : "Transform";
+    UndoCommandInfo info;
+    info.label = operation == EGizmoOperation::RECT ? "Rect Transform" : "Transform";
     info.sourceModule = "Scene View";
     info.scopes = {target->object.GetScope()};
     info.affected = {target->object.GetAffectedKey()};
     info.estimatedBytes = sizeof(SceneViewTransformSnapshot) * 2u;
     const auto targetForPanel = target->object;
-    auto state = std::make_shared<SceneViewGizmoEditState>();
-    state->selectionRevision = NLS::Editor::Inspector::EditorSelectionService::Get().GetSelection().revision;
-    auto begin = NLS::Core::ServiceLocator::Get<Editor::Undo::EditorUndoService>().BeginEditSession({
+    auto begin = NLS::Core::ServiceLocator::Get<EditorUndoService>().BeginEditSession({
         info, std::make_unique<SceneViewTransformEdit>(info, std::move(*target), *before, state)});
-    if (begin.result.state != Editor::Undo::UndoRequestState::Completed || !begin.session.IsValid()) return false;
+    if (begin.result.state != UndoRequestState::Completed || !begin.session.IsValid()) return false;
     m_gizmoEditSession.emplace(std::move(begin.session));
     m_gizmoEditTarget = targetForPanel;
     m_gizmoEditState = std::move(state);
     return true;
 }
 
-void Editor::Panels::SceneView::AfterRenderFrame()
+void SceneView::AfterRenderFrame()
 {
     AViewControllable::AfterRenderFrame();
+    const bool showingPreview = m_overlayCanvas.IsPopupOpen("camera-preview") || (m_overlayCanvas.IsExpanded("camera-preview") && !m_overlayLayout.IsFolded("camera-preview"));
+    auto* target = showingPreview && m_cameraPreviewRenderer ? GetCameraPreviewTarget() : nullptr;
+    if (target && (target->GetInstanceID() != m_renderedPreviewCameraId || m_previewFrameCounter++ % 15u == 0u))
+    {
+        m_cameraPreviewRenderer->SetScene(GetScene());
+        m_cameraPreviewRenderer->SetTarget(target);
+        const auto previous = m_cameraPreviewRenderer->GetOutputView();
+        const auto width = static_cast<uint16_t>((std::min)((std::max)(m_cameraPreviewContentSize.x, 1.0f), 4096.0f));
+        const auto height = static_cast<uint16_t>((std::min)((std::max)(m_cameraPreviewContentSize.y, 1.0f), 4096.0f));
+        const bool trustSceneRevision = ShouldTrustSceneViewRenderContentRevision(
+            m_activeDraggedPrefabPayload.has_value(), m_activeDraggedPrefabRoot != nullptr);
+        if (m_cameraPreviewRenderer->RenderPreview(width, height, trustSceneRevision))
+        {
+            auto* driver = Render::TryGetLocatedDriver();
+            const auto view = m_cameraPreviewRenderer->GetOutputView();
+            if (driver != nullptr && view != nullptr)
+            {
+                if (previous != view && m_cameraPreviewTextureId.IsValid())
+                {
+                    Render::DriverUIAccess::ReleaseUiTextureView(*driver, previous);
+                    m_cameraPreviewTextureId = {};
+                }
+                m_renderedPreviewCameraId = target->GetInstanceID();
+                Render::DriverUIAccess::NotifyUiTextureContentChanged(*driver, view);
+                if (!m_cameraPreviewTextureId.IsValid())
+                    m_cameraPreviewTextureId = Render::DriverUIAccess::RegisterUiTextureView(*driver, view,
+                        UI::UiTextureSynchronizationScope::PreviousFrameOrStatic);
+            }
+        }
+    }
     TryWriteValidationReadback();
 }
 
-void Editor::Panels::SceneView::TryWriteValidationReadback()
+void SceneView::TryWriteValidationReadback()
 {
     if (m_validationReadbackWritten)
         return;
@@ -2212,11 +2497,11 @@ void Editor::Panels::SceneView::TryWriteValidationReadback()
         return;
     }
 
-    if (m_distanceFieldDebug.visualization != Render::DistanceField::DistanceFieldVisualization::Off &&
-        (Render::DistanceField::DistanceFieldSystem::HasPendingWork() ||
+    if (m_distanceFieldDebug.visualization != Render::DistanceFieldVisualization::Off &&
+        (Render::DistanceFieldSystem::HasPendingWork() ||
             EDITOR_CONTEXT(importProgressTracker).HasRunningJobs() ||
             std::any_of(m_distanceFieldBuildAssets.begin(), m_distanceFieldBuildAssets.end(),
-                [&](const auto& path) { return Editor::Assets::DistanceFieldBuildService::IsBuilding(EDITOR_CONTEXT(projectPath),path); })))
+                [&](const auto& path) { return DistanceFieldBuildService::IsBuilding(EDITOR_CONTEXT(projectPath),path); })))
         return;
 #if defined(NLS_ENABLE_TEST_HOOKS)
     if (const auto* action = std::getenv("NLS_EDITOR_TOOLBAR_VALIDATION_ACTION");
@@ -2225,11 +2510,11 @@ void Editor::Panels::SceneView::TryWriteValidationReadback()
 #endif
 
     const size_t pendingSceneLoadResourceTasks =
-        NLS::Editor::Core::GetPendingSceneLoadRendererResourceResolutionTaskCount();
+        NLS::Editor::GetPendingSceneLoadRendererResourceResolutionTaskCount();
     const size_t visibleSceneLoadResourceObjects =
-        NLS::Editor::Core::GetVisibleSceneLoadRendererResourceResolutionObjectCount();
+        NLS::Editor::GetVisibleSceneLoadRendererResourceResolutionObjectCount();
     const bool activeSceneLoadResourceResolution =
-        NLS::Editor::Core::HasActiveSceneLoadRendererResourceResolution();
+        NLS::Editor::HasActiveSceneLoadRendererResourceResolution();
     if (activeSceneLoadResourceResolution ||
         pendingSceneLoadResourceTasks > 0u ||
         visibleSceneLoadResourceObjects > 0u)
@@ -2256,7 +2541,7 @@ void Editor::Panels::SceneView::TryWriteValidationReadback()
     if (!diagnostics.editorValidationCreateAsset.empty())
     {
         auto* selectedGameObject = EDITOR_EXEC(GetSelectedGameObject());
-        if (selectedGameObject == nullptr || (Settings::EditorSettings::GetSceneViewSettingsObject().sceneVisibility && IsObjectHidden(*selectedGameObject)))
+        if (selectedGameObject == nullptr || (EditorSettings::GetSceneViewSettingsObject().sceneVisibility && IsObjectHidden(*selectedGameObject)))
         {
             m_validationReadbackReadyFrames = 0u;
             return;
@@ -2281,16 +2566,16 @@ void Editor::Panels::SceneView::TryWriteValidationReadback()
     if (width == 0u || height == 0u)
         return;
 
-    auto* driver = Render::Context::TryGetLocatedDriver();
+    auto* driver = Render::TryGetLocatedDriver();
     if (driver == nullptr)
         return;
 
-    std::shared_ptr<Render::RHI::RHITexture> texture;
+    std::shared_ptr<Render::RHITexture> texture;
     bool usingMetalViewportPreview = false;
 #if defined(__APPLE__)
-    if (!IsSceneRendererAvailable() && m_image != nullptr && m_image->textureView != nullptr)
+    if (!IsSceneRendererAvailable() && m_outputTextureView != nullptr)
     {
-        texture = m_image->textureView->GetTexture();
+        texture = m_outputTextureView->GetTexture();
         usingMetalViewportPreview = texture != nullptr;
     }
 #endif
@@ -2298,35 +2583,35 @@ void Editor::Panels::SceneView::TryWriteValidationReadback()
         texture = m_fbo.GetExplicitTextureHandle();
     if (texture == nullptr ||
         (!usingMetalViewportPreview &&
-            !Render::Context::DriverRendererAccess::HasCompletedReadbackTexture(*driver, texture)))
+            !Render::DriverRendererAccess::HasCompletedReadbackTexture(*driver, texture)))
     {
         m_validationReadbackReadyFrames = 0u;
         return;
     }
 
-    if (Render::Context::DriverRendererAccess::IsThreadedRenderingEnabled(*driver) &&
-        !Render::Context::DriverRendererAccess::TryDrainThreadedRendering(*driver))
+    if (Render::DriverRendererAccess::IsThreadedRenderingEnabled(*driver) &&
+        !Render::DriverRendererAccess::TryDrainThreadedRendering(*driver))
     {
         return;
     }
 
     std::vector<uint8_t> pixels(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u, 0u);
-    const auto readback = Render::Context::DriverRendererAccess::ReadPixelsChecked(
+    const auto readback = Render::DriverRendererAccess::ReadPixelsChecked(
         *driver,
         texture,
         0u,
         0u,
         width,
         height,
-        Render::Settings::EPixelDataFormat::RGBA,
-        Render::Settings::EPixelDataType::UNSIGNED_BYTE,
+        Render::EPixelDataFormat::RGBA,
+        Render::EPixelDataType::UNSIGNED_BYTE,
         pixels.data());
 
     if (!readback.Succeeded())
     {
         NLS_LOG_ERROR("Scene View validation readback failed: " + readback.message);
         m_validationReadbackWritten = true;
-        NLS::Editor::Core::CancelSceneLoadRendererResourceResolution();
+        NLS::Editor::CancelSceneLoadRendererResourceResolution();
         EDITOR_CONTEXT(window)->SetShouldClose(true);
         return;
     }
@@ -2354,23 +2639,23 @@ void Editor::Panels::SceneView::TryWriteValidationReadback()
         ? static_cast<double>(rgbSum) / static_cast<double>(pixelCount * 3u)
         : 0.0;
     const size_t pendingSceneLoadTextureLoads =
-        NLS::Editor::Core::GetPendingSceneLoadRendererResourceResolutionTextureLoadCount();
+        NLS::Editor::GetPendingSceneLoadRendererResourceResolutionTextureLoadCount();
     auto readbackStatus = BuildSceneViewValidationReadbackStatus(
         nonBlackPixels,
         static_cast<uint32_t>(maxChannel),
         pendingSceneLoadTextureLoads);
-    if (m_distanceFieldDebug.visualization != Render::DistanceField::DistanceFieldVisualization::Off &&
-        m_distanceFieldDebug.channel == Render::DistanceField::DistanceFieldDebugChannel::Surface && maxChannel <= 32u)
+    if (m_distanceFieldDebug.visualization != Render::DistanceFieldVisualization::Off &&
+        m_distanceFieldDebug.channel == Render::DistanceFieldDebugChannel::Surface && maxChannel <= 32u)
         readbackStatus = "empty-distance-field-visualization";
 
     std::string pngError;
     if (!diagnostics.editorValidationSceneReadbackOutput.empty())
     {
-        std::error_code error;
-        std::filesystem::create_directories(
-            std::filesystem::path(diagnostics.editorValidationSceneReadbackOutput).parent_path(),
-            error);
-        if (!Render::Tooling::WriteMaterialVisualEvidencePng(
+        // The result is not inspected: the PNG writer below reports whether the output could be produced.
+        (void)NLS::Core::GetFileSystem().CreatePath(
+            std::filesystem::path(diagnostics.editorValidationSceneReadbackOutput).parent_path().string(),
+            nullptr);
+        if (!Render::WriteMaterialVisualEvidencePng(
             diagnostics.editorValidationSceneReadbackOutput,
             pixels.data(),
             width,
@@ -2393,8 +2678,8 @@ void Editor::Panels::SceneView::TryWriteValidationReadback()
     summary << "maxChannel=" << static_cast<uint32_t>(maxChannel) << "\n";
     summary << "pendingSceneLoadTextureLoads=" << pendingSceneLoadTextureLoads << "\n";
     summary << "readbackStatus=" << readbackStatus << "\n";
-    if (m_distanceFieldDebug.visualization != Render::DistanceField::DistanceFieldVisualization::Off)
-        if (const auto* renderer = dynamic_cast<Engine::Rendering::BaseSceneRenderer*>(m_renderer.get()))
+    if (m_distanceFieldDebug.visualization != Render::DistanceFieldVisualization::Off)
+        if (const auto* renderer = dynamic_cast<Engine::BaseSceneRenderer*>(m_renderer.get()))
         {
             const auto stats = renderer->GetDistanceFieldStats();
             summary << "distanceFieldObjects=" << stats.objects << "\n";
@@ -2410,28 +2695,26 @@ void Editor::Panels::SceneView::TryWriteValidationReadback()
         NLS_LOG_ERROR("Scene View validation readback failed visual gate: " + summary.str());
     if (!diagnostics.editorValidationSceneReadbackSummary.empty())
     {
-        std::error_code error;
-        std::filesystem::create_directories(
-            std::filesystem::path(diagnostics.editorValidationSceneReadbackSummary).parent_path(),
-            error);
+        (void)NLS::Core::GetFileSystem().CreatePath(
+            std::filesystem::path(diagnostics.editorValidationSceneReadbackSummary).parent_path().string(),
+            nullptr);
         std::ofstream output(diagnostics.editorValidationSceneReadbackSummary, std::ios::trunc);
         if (output)
             output << summary.str();
     }
 
     m_validationReadbackWritten = true;
-    NLS::Editor::Core::CancelSceneLoadRendererResourceResolution();
+    NLS::Editor::CancelSceneLoadRendererResourceResolution();
     EDITOR_CONTEXT(window)->SetShouldClose(true);
 }
 
-void Editor::Panels::SceneView::DrawRectTool(Engine::GameObject& object, const Core::RectToolView& view,
+void SceneView::DrawRectTool(UI::Shape& shape, Engine::GameObject& object, const RectToolView& view,
     const bool snapEnabled)
 {
-    using Core::RectToolHandle;
-    auto& io = ImGui::GetIO();
-    const Maths::Vector2 mouse {io.MousePos.x, io.MousePos.y};
-    const float uiScale = NLS_SERVICE(UI::UIManager).GetScale();
-    std::optional<Core::RectToolFrame> frame;
+    const auto pointer = Scripting::GameInputFrame::Capture(*EDITOR_CONTEXT(inputManager));
+    const auto mouse = EditorUiScale::FromWindow(*EDITOR_CONTEXT(window)).ToPoints(pointer.position);
+    constexpr float uiScale = 1.0f;
+    std::optional<RectToolFrame> frame;
     RectToolHandle hovered = RectToolHandle::None;
 
     if (m_rectDrag)
@@ -2444,24 +2727,24 @@ void Editor::Panels::SceneView::DrawRectTool(Engine::GameObject& object, const C
         for (int i = 0; i < 16; ++i)
             environmentChanged |= parentWorld.data[i] != initial.target.parentWorld.data[i] ||
                 view.viewProjection.data[i] != initial.view.viewProjection.data[i];
-        if (environmentChanged || io.AppFocusLost || !ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) ||
-            ImGui::GetActiveID() != m_rectActiveId)
+        if (environmentChanged || !EDITOR_CONTEXT(inputManager)->HasFocusedWindow() || !IsFocused())
         {
             CancelGizmoEditSession();
             return;
         }
         // The scoped Command cancels after UI routing. External interruption
         // above still cancels immediately, even when Escape arrives with it.
-        if (Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::SceneCancel).pressed) return;
-        ImGui::KeepAliveID(m_rectActiveId);
+        if (GetEditorInputState(EditorInputAction::SceneCancel).pressed) return;
         m_gizmoInteraction.isUsing = true;
-        auto& undoService = NLS::Core::ServiceLocator::Get<Editor::Undo::EditorUndoService>();
-        if (io.MouseDown[0])
+        auto& undoService = NLS::Core::ServiceLocator::Get<EditorUndoService>();
+        if (pointer.mouse[0])
         {
-            const auto& settings = Settings::EditorSettings::GetSceneToolSettingsObject();
-            const Core::RectToolSnap snap {snapEnabled, settings.translationSnapUnit,
-                settings.rotationSnapUnit, settings.scalingSnapUnit};
-            const auto candidate = Core::UpdateRectToolDrag(*m_rectDrag, mouse, snap);
+            const auto& settings = EditorSettings::GetSceneToolSettingsObject();
+            RectToolSnap snap{snapEnabled, settings.translationSnapUnit, settings.rotationSnapUnit, settings.scalingSnapUnit};
+            snap.move = settings.MoveSteps();
+            if (settings.gridSnapping && !GetEditorInputState(EditorInputAction::SceneSnap).actuated)
+                snap.grid = SceneGrid::FromSettings(settings, m_is2D);
+            const auto candidate = UpdateRectToolDrag(*m_rectDrag, mouse, snap);
             if (!candidate || !m_gizmoEditState)
             {
                 CancelGizmoEditSession();
@@ -2472,7 +2755,7 @@ void Editor::Panels::SceneView::DrawRectTool(Engine::GameObject& object, const C
             {
                 m_gizmoEditState->pendingLocalTransform = *candidate;
                 const auto preview = undoService.PreviewEditSession(*m_gizmoEditSession);
-                if (preview.state != Editor::Undo::UndoRequestState::Completed)
+                if (preview.state != UndoRequestState::Completed)
                 {
                     CancelGizmoEditSession();
                     return;
@@ -2480,12 +2763,12 @@ void Editor::Panels::SceneView::DrawRectTool(Engine::GameObject& object, const C
             }
             auto visualTarget = initial.target;
             visualTarget.transform = *candidate;
-            frame = Core::BuildRectToolFrame(visualTarget, view, initial.pivot, initial.plane);
+            frame = BuildRectToolFrame(visualTarget, view, initial.pivot, initial.plane);
         }
         else
         {
             const auto commit = undoService.CommitEditSession(*m_gizmoEditSession);
-            if (commit.state == Editor::Undo::UndoRequestState::Completed || !undoService.HasActiveEditSession())
+            if (commit.state == UndoRequestState::Completed || !undoService.HasActiveEditSession())
             {
                 m_gizmoEditSession.reset();
                 CancelGizmoEditSession();
@@ -2495,28 +2778,24 @@ void Editor::Panels::SceneView::DrawRectTool(Engine::GameObject& object, const C
 
     if (!m_rectDrag)
     {
-        frame = Core::BuildRectToolFrame(Core::CaptureRectToolTarget(object), view, m_currentPivot);
-        const bool inputAvailable = !io.AppFocusLost && !Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::SceneSuspendSelection).actuated &&
-            !Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::CameraFly).actuated &&
-            !Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::CameraPan).actuated &&
-            !Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::CameraOrbit).actuated &&
+        frame = BuildRectToolFrame(CaptureRectToolTarget(object), view, m_currentPivot);
+        const bool inputAvailable = !!EDITOR_CONTEXT(inputManager)->HasFocusedWindow() && !GetEditorInputState(EditorInputAction::SceneSuspendSelection).actuated &&
+            !GetEditorInputState(EditorInputAction::CameraFly).actuated &&
+            !GetEditorInputState(EditorInputAction::CameraPan).actuated &&
+            !GetEditorInputState(EditorInputAction::CameraOrbit).actuated &&
             !m_gizmoInteraction.isViewHovered && !m_gizmoInteraction.isViewUsing &&
-            !ImGui::GetCurrentContext()->DragDropActive && ImGui::GetActiveID() == 0 && IsMouseHoveringView(mouse);
+            !m_activeDraggedPrefabPayload && IsMouseHoveringView(mouse);
         if (frame && inputAvailable)
         {
-            hovered = Core::HitTestRectTool(*frame, mouse, uiScale);
+            hovered = HitTestRectTool(*frame, mouse, uiScale);
             m_gizmoInteraction.isHovered = hovered != RectToolHandle::None;
-            if (m_gizmoInteraction.isHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+            if (m_gizmoInteraction.isHovered && pointer.mousePressed[0])
             {
-                auto drag = Core::BeginRectToolDrag(*frame, hovered, mouse);
-                if (drag && BeginGizmoEditSession(object))
+                auto drag = BeginRectToolDrag(*frame, hovered, mouse);
+                if (drag && BeginGizmoEditSession(object, m_currentOperation))
                 {
                     m_rectDrag = std::move(drag);
-                    m_rectActiveId = ImGui::GetID("##SceneRectTool");
-                    auto* window = ImGui::GetCurrentWindow();
-                    ImGui::FocusWindow(window);
-                    ImGui::SetActiveID(m_rectActiveId, window);
-                    ImGui::SetKeyOwner(ImGuiKey_MouseLeft, m_rectActiveId, ImGuiInputFlags_LockUntilRelease);
+                    Focus();
                     m_gizmoInteraction.isUsing = true;
                     m_pendingClickPickRenderPos.reset();
                     m_pendingClickPickingSignature.reset();
@@ -2524,210 +2803,108 @@ void Editor::Panels::SceneView::DrawRectTool(Engine::GameObject& object, const C
             }
         }
     }
-    if (frame) Core::DrawRectToolOverlay(*ImGui::GetWindowDrawList(), *frame, hovered,
-        m_rectDrag ? m_rectDrag->handle : RectToolHandle::None, uiScale);
+    if (frame) AppendRectToolOverlay(shape, *frame, hovered,
+        m_rectDrag ? m_rectDrag->handle : RectToolHandle::None, mouse, uiScale);
 }
 
-void Editor::Panels::SceneView::DrawViewportOverlay()
+void SceneView::AppendSceneGizmo(UI::Shape& shape, Maths::Rect viewport)
 {
     m_gizmoInteraction = {};
-	if (m_gizmoEditSession.has_value() &&
-		(!NLS::Core::ServiceLocator::Contains<Editor::Undo::EditorUndoService>() ||
-		 !NLS::Core::ServiceLocator::Get<Editor::Undo::EditorUndoService>().HasActiveEditSession()))
-	{
-		// A global Undo (or Escape) may have cancelled this continuous edit.
-		CancelGizmoEditSession();
-	}
-    if (Editor::Core::DoesShortcutSettingsWindowBlockSceneInput() || IsToolbarInteractionActive())
+    const auto input = Scripting::GameInputFrame::Capture(*EDITOR_CONTEXT(inputManager));
+    const auto pointer = EditorUiScale::FromWindow(*EDITOR_CONTEXT(window)).ToPoints(input.position);
+    m_gizmoInteraction.isViewHovered = IsPointerOverSceneOverlay(pointer);
+    m_gizmoInteraction.isViewUsing = IsCameraControlActive();
+    auto* selected = EDITOR_EXEC(GetActiveGameObject());
+    auto* undo = NLS::Core::ServiceLocator::Contains<EditorUndoService>() ? &NLS_SERVICE(EditorUndoService) : nullptr;
+    if (!selected || !selected->GetTransform() || !undo || DoesEditorModalBlockSceneInput() || IsToolbarInteractionActive())
     {
         CancelGizmoEditSession();
         return;
     }
-
-    const auto imageMin = HasViewportImageBounds()
-        ? GetViewportImageMin()
-        : GetCurrentViewportImageMin();
-    const auto imageMax = HasViewportImageBounds()
-        ? GetViewportImageMax()
-        : GetCurrentViewportImageMax();
-    const auto imageWidth = imageMax.x - imageMin.x;
-    const auto imageHeight = imageMax.y - imageMin.y;
-    if (imageWidth <= 0.0f || imageHeight <= 0.0f)
-    {
+    if (m_gizmoEditSession && (m_gizmoInteraction.isViewUsing || !undo->HasActiveEditSession() || (m_gizmoEditTarget && !m_gizmoEditTarget->Matches(*selected)) || (m_gizmoEditState && m_gizmoEditState->selectionRevision != EditorSelectionService::Get().GetSelection().revision)))
         CancelGizmoEditSession();
+
+    const auto viewProjection = m_camera.GetProjectionMatrix() * m_camera.GetViewMatrix();
+    const auto origin = GetCurrentViewportImageMin();
+    const auto end = GetCurrentViewportImageMax();
+    const auto mouse = pointer - origin;
+    const auto objects = EDITOR_EXEC(GetSelectedGameObjects());
+    const auto& tools = EditorSettings::GetSceneToolSettingsObject();
+    const bool modifier = GetEditorInputState(EditorInputAction::SceneSnap).actuated;
+    const bool snap = EditorSettings::GetSceneViewSettingsObject().snapEnabled || modifier;
+    if (m_currentOperation == EGizmoOperation::RECT)
+    {
+        if (objects.size() != 1) return;
+        const RectToolView view{viewProjection, m_camera.GetPosition(), m_camera.GetRotation() * Maths::Vector3::Forward, origin, end, m_camera.GetProjectionMode() == Render::EProjectionMode::ORTHOGRAPHIC, m_is2D};
+        DrawRectTool(shape, *selected, view, snap);
         return;
     }
 
-    const auto overlayMatrices = GetViewportOverlayCameraMatrices();
-    auto viewMatrix = Core::ToImGuizmoMatrix(overlayMatrices.view);
-    auto projectionMatrix = Core::ToImGuizmoMatrix(overlayMatrices.projection);
-    const bool cameraControlActive = IsCameraControlActive();
-    EnsureCameraFocus();
-
-    ImGuizmo::SetDrawlist(ImGui::GetWindowDrawList());
-    ImGuizmo::SetRect(imageMin.x, imageMin.y, imageWidth, imageHeight);
-    ImGuizmo::SetOrthographic(m_camera.GetProjectionMode() == Render::Settings::EProjectionMode::ORTHOGRAPHIC);
-
-    const auto viewGizmoRect = Core::GetSceneViewViewGizmoRect(imageMin, imageMax);
-    auto viewGizmoModelMatrix = Core::ToImGuizmoMatrix(Maths::Matrix4::Identity);
-    if (!m_is2D) ImGuizmo::ViewManipulate(
-        viewMatrix.data(),
-        projectionMatrix.data(),
-        ToNativeImGuizmoOperation(m_currentOperation == Core::EGizmoOperation::RECT
-            ? Core::EGizmoOperation::TRANSLATE : m_currentOperation),
-        ToNativeImGuizmoMode(m_currentSpace),
-        viewGizmoModelMatrix.data(),
-        kSceneViewGizmoCameraLength,
-        ImVec2(viewGizmoRect.position.x, viewGizmoRect.position.y),
-        ImVec2(viewGizmoRect.size.x, viewGizmoRect.size.y),
-        IM_COL32(0, 0, 0, 0));
-
-    m_gizmoInteraction.isViewHovered = !m_is2D && ImGuizmo::IsViewManipulateHovered();
-    m_gizmoInteraction.isViewUsing = !m_is2D && ImGuizmo::IsUsingViewManipulate();
-    if (Core::ShouldCancelViewGizmoCameraTransform(cameraControlActive, m_gizmoInteraction.isViewUsing))
+    const SceneHandleView view{viewProjection, {viewport.width, viewport.height}, m_camera.GetRotation(), m_camera.GetPosition(), m_camera.GetProjectionMode() == Render::EProjectionMode::ORTHOGRAPHIC};
+    if (m_transformDrag)
     {
-        ImGuizmo::CancelViewManipulate();
-        m_gizmoInteraction.isViewUsing = false;
-    }
-
-    const ImGuiIO& io = ImGui::GetIO();
-    const Maths::Vector2 mouseDelta {io.MouseDelta.x, io.MouseDelta.y};
-    if (!cameraControlActive && Core::ShouldApplyViewGizmoCameraTransform(
-        m_gizmoInteraction.isViewUsing,
-        io.MouseDown[0],
-        mouseDelta))
-    {
-        const auto cameraTransform = Core::GetCameraTransformFromViewMatrix(viewMatrix);
-        float viewGizmoTargetDirection[3] {};
-        const bool hasViewGizmoTargetDirection =
-            ImGuizmo::GetViewManipulateTargetDirection(viewGizmoTargetDirection);
-        const Maths::Vector3 targetForward {
-            viewGizmoTargetDirection[0],
-            viewGizmoTargetDirection[1],
-            viewGizmoTargetDirection[2]
-        };
-        const Maths::Vector3 targetCameraForward =
-            Core::GetCameraForwardFromImGuizmoViewTargetDirection(targetForward);
-        const auto stableCameraTransform = Core::StabilizeViewGizmoCameraTransform(
-            {m_camera.GetPosition(), m_camera.GetRotation()},
-            cameraTransform,
-            m_cameraFocus.focusDistance,
-            m_cameraFocus.focusPoint,
-            hasViewGizmoTargetDirection ? &targetCameraForward : nullptr);
-        m_camera.SetPosition(stableCameraTransform.position);
-        m_camera.SetRotation(stableCameraTransform.rotation);
-        m_cameraFocus.focusDistance = Maths::Vector3::Distance(m_camera.GetPosition(), m_cameraFocus.focusPoint);
-        m_cameraFocus.hasFocus = true;
-        m_camera.CacheViewMatrix();
-        m_cameraMovedForPresentation = true;
-    }
-
-    if (m_selectionGesture && !m_selectionGesture->waitingForPick)
-    {
-        // Keep the view cube visible while selection owns the mouse.
-        CancelGizmoEditSession();
-        return;
-    }
-
-    auto* undoService = NLS::Core::ServiceLocator::Contains<Editor::Undo::EditorUndoService>()
-        ? &NLS::Core::ServiceLocator::Get<Editor::Undo::EditorUndoService>()
-        : nullptr;
-
-    if (!EDITOR_EXEC(IsAnyGameObjectSelected()))
-    {
-        CancelGizmoEditSession();
-        return;
-    }
-
-    auto* selectedGameObject = EDITOR_EXEC(GetActiveGameObject());
-    if (selectedGameObject == nullptr || selectedGameObject->GetTransform() == nullptr)
-    {
-        CancelGizmoEditSession();
-        return;
-    }
-
-    if ((m_gizmoEditTarget.has_value() && !m_gizmoEditTarget->Matches(*selectedGameObject)) ||
-        (m_gizmoEditState && m_gizmoEditState->selectionRevision != NLS::Editor::Inspector::EditorSelectionService::Get().GetSelection().revision))
-    {
-        CancelGizmoEditSession();
-    }
-
-    const auto selectedObjects = EDITOR_EXEC(GetSelectedGameObjects());
-    auto modelMatrix = selectedObjects.size() > 1
-        ? (m_gizmoEditState && m_gizmoEditState->multi && m_gizmoEditState->pendingModelMatrix
-            ? *m_gizmoEditState->pendingModelMatrix
-            : Core::ToImGuizmoMatrix(Core::BuildSceneSelectionGizmoMatrix(selectedObjects, *selectedGameObject, m_currentPivot, m_currentSpace)))
-        : Core::GetGameObjectWorldGizmoMatrix(*selectedGameObject, m_currentPivot);
-
-    using namespace Windowing::Inputs;
-    const bool snapEnabled = Settings::EditorSettings::GetSceneViewSettingsObject().snapEnabled ||
-        Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::SceneSnap).actuated;
-    if (m_currentOperation == Core::EGizmoOperation::RECT)
-    {
-        if (cameraControlActive || selectedObjects.size() > 1)
+        if (!EDITOR_CONTEXT(inputManager)->HasFocusedWindow() || !IsFocused() || !m_gizmoEditSession || !m_gizmoEditState
+            || ShouldCancelSceneHandleDrag(input.mouse[0], input.mouseReleased[0], false, false))
         {
             CancelGizmoEditSession();
             return;
         }
-        Core::RectToolView view;
-        view.viewProjection = overlayMatrices.projection * overlayMatrices.view;
-        view.cameraPosition = m_camera.GetPosition();
-        view.cameraForward = m_camera.GetRotation() * Maths::Vector3::Forward;
-        view.min = imageMin;
-        view.max = imageMax;
-        view.orthographic = m_camera.GetProjectionMode() == Render::Settings::EProjectionMode::ORTHOGRAPHIC;
-        view.is2D = m_is2D;
-        DrawRectTool(*selectedGameObject, view, snapEnabled);
+        const auto& drag = *m_transformDrag;
+        const auto grid = SceneGrid::FromSettings(tools, m_is2D);
+        const auto move = tools.MoveSteps();
+        const bool absolute = tools.gridSnapping && !modifier;
+        const auto candidate = UpdateSceneHandleDrag(drag, mouse, snap ? GetSnapValue(drag.operation) : 0.0f, absolute ? &grid : nullptr, snap || absolute ? &move : nullptr);
+        if (candidate)
+        {
+            m_gizmoEditState->pendingModelMatrix = ToGizmoMatrix(*candidate);
+            if (undo->PreviewEditSession(*m_gizmoEditSession).state != UndoRequestState::Completed)
+            {
+                CancelGizmoEditSession();
+                return;
+            }
+        }
+        if (ShouldCommitSceneHandleDrag(input.mouseReleased[0], false, false))
+        {
+            const auto commit = undo->CommitEditSession(*m_gizmoEditSession);
+            if (commit.state == UndoRequestState::Completed || !undo->HasActiveEditSession())
+            {
+                m_gizmoEditSession.reset();
+                CancelGizmoEditSession();
+            }
+        }
+        m_gizmoInteraction.isUsing = m_transformDrag.has_value();
+    }
+
+    const auto model = objects.size() > 1
+        ? BuildSceneSelectionGizmoMatrix(objects, *selected, m_currentPivot, m_currentSpace)
+        : FromGizmoMatrix(GetGameObjectWorldGizmoMatrix(*selected, m_currentPivot));
+    const auto basis = m_currentSpace == SceneViewGizmoSpace::Local || m_currentOperation == EGizmoOperation::SCALE ? selected->GetTransform()->GetWorldRotation() : Maths::Quaternion::Identity;
+    const auto frame = BuildSceneHandleFrame(view, model, basis, m_currentOperation, false);
+    if (!frame)
         return;
-    }
-    const float snapValue = Core::GetSnapValue(m_currentOperation);
-    float snap[3] { snapValue, snapValue, snapValue };
 
-    const bool manipulated = ImGuizmo::Manipulate(
-        viewMatrix.data(),
-        projectionMatrix.data(),
-        ToNativeImGuizmoOperation(m_currentOperation),
-        ToNativeImGuizmoMode(m_currentSpace),
-        modelMatrix.data(),
-        nullptr,
-        snapEnabled ? snap : nullptr);
-
-    m_gizmoInteraction.isHovered = !cameraControlActive && ImGuizmo::IsOver();
-    m_gizmoInteraction.isUsing = !cameraControlActive && ImGuizmo::IsUsing();
-
-
-    if (!cameraControlActive && m_gizmoInteraction.isUsing && !BeginGizmoEditSession(*selectedGameObject)) return;
-
-    if (!cameraControlActive && manipulated && undoService != nullptr && m_gizmoEditSession.has_value())
+    std::optional<size_t> hovered;
+    if (!m_transformDrag && !m_gizmoInteraction.isViewUsing && !m_gizmoInteraction.isViewHovered && !m_activeDraggedPrefabPayload
+        && !GetEditorInputState(EditorInputAction::SceneSuspendSelection).actuated && IsMouseHoveringView(pointer))
     {
-		if (!m_gizmoEditState)
-		{
-			CancelGizmoEditSession();
-			return;
-		}
-		m_gizmoEditState->pendingModelMatrix = modelMatrix;
-		m_gizmoEditState->operation = m_currentOperation;
-		m_gizmoEditState->pivot = m_currentPivot;
-		const auto preview = undoService->PreviewEditSession(*m_gizmoEditSession);
-		if (preview.state != Editor::Undo::UndoRequestState::Completed)
-		{
-			CancelGizmoEditSession();
-		}
-	}
-
-	if (undoService != nullptr && m_gizmoEditSession.has_value() && !m_gizmoInteraction.isUsing)
-	{
-		const auto commit = undoService->CommitEditSession(*m_gizmoEditSession);
-		if (commit.state == Editor::Undo::UndoRequestState::Completed || !undoService->HasActiveEditSession())
-		{
-			m_gizmoEditSession.reset();
-			m_gizmoEditTarget.reset();
-			m_gizmoEditState.reset();
-		}
+        hovered = HitTestSceneHandles(*frame, mouse);
+        m_gizmoInteraction.isHovered = hovered.has_value();
+        if (hovered && input.mousePressed[0] && input.mouse[0])
+        {
+            const auto drag = BeginSceneHandleDrag(*frame, *hovered, mouse);
+            if (BeginGizmoEditSession(*selected, drag.operation))
+            {
+                Focus();
+                m_transformDrag = drag;
+                m_gizmoInteraction.isUsing = true;
+                CancelSceneSelectionGesture(false);
+            }
+        }
     }
+    DrawSceneHandles(shape, *frame, hovered, m_transformDrag ? &*m_transformDrag : nullptr);
 }
 
-void Editor::Panels::SceneView::ApplyValidationCameraForwardStep(const float step)
+void SceneView::ApplyValidationCameraForwardStep(const float step)
 {
     if (m_camera.transform == nullptr)
         return;
@@ -2740,24 +2917,24 @@ void Editor::Panels::SceneView::ApplyValidationCameraForwardStep(const float ste
     m_cameraMovedForPresentation = true;
 }
 
-void Editor::Panels::SceneView::SetValidationCameraMotionActive(const bool active)
+void SceneView::SetValidationCameraMotionActive(const bool active)
 {
     m_validationCameraMotionActive = active;
 }
 
-bool Editor::Panels::SceneView::IsCameraNavigationActive() const
+bool SceneView::IsCameraNavigationActive() const
 {
     return IsCameraControlActive();
 }
 
-bool Editor::Panels::SceneView::IsCameraControlActive() const
+bool SceneView::IsCameraControlActive() const
 {
     return m_validationCameraMotionActive || m_cameraController.IsCameraControlActive();
 }
 
-void Editor::Panels::SceneView::EnsureCameraFocus()
+void SceneView::EnsureCameraFocus()
 {
-    m_cameraFocus = Core::EnsureSceneCameraFocus(
+    m_cameraFocus = EnsureSceneCameraFocus(
         m_cameraFocus,
         m_camera.GetPosition(),
         m_camera.GetRotation() * Maths::Vector3::Forward,
@@ -2766,47 +2943,46 @@ void Editor::Panels::SceneView::EnsureCameraFocus()
 
 bool IsResizing()
 {
-    auto cursor = NLS_SERVICE(UI::UIManager).GetMouseCursor();
-
-    return cursor == ImGuiMouseCursor_ResizeEW || cursor == ImGuiMouseCursor_ResizeNS || cursor == ImGuiMouseCursor_ResizeNWSE || cursor == ImGuiMouseCursor_ResizeNESW || cursor == ImGuiMouseCursor_ResizeAll;
+    const auto cursor = EDITOR_CONTEXT(window)->GetCursorShape();
+    return cursor == Cursor::ECursorShape::HRESIZE || cursor == Cursor::ECursorShape::VRESIZE;
 }
 
-std::vector<Engine::GameObject*> Editor::Panels::SceneView::QueryMarqueeObjects(
-    const std::optional<Core::SceneSelectionRect>& rectangle)
+std::vector<Engine::GameObject*> SceneView::QueryMarqueeObjects(
+    const std::optional<SceneSelectionRect>& rectangle)
 {
     std::vector<Engine::GameObject*> result;
     auto* scene = GetScene();
     if (!scene) return result;
-    const auto matrices = GetViewportOverlayCameraMatrices();
+    auto matrices = GetViewportOverlayCameraMatrices();
+    matrices.view = m_camera.GetViewMatrix();
+    matrices.projection = m_camera.GetProjectionMatrix();
     const auto viewProjection = matrices.projection * matrices.view;
-    const Core::SceneSelectionRect viewport{GetViewportImageMin(), GetViewportImageMax()};
-    const auto& settings = Settings::EditorSettings::GetSceneViewSettingsObject();
+    const SceneSelectionRect viewport{GetViewportImageMin(), GetViewportImageMax()};
+    const auto& settings = EditorSettings::GetSceneViewSettingsObject();
     const auto collect = [&](auto&& self, Engine::GameObject& object) -> void
     {
         if (object.IsEditorTransient()) return;
         if (object.IsActive() && m_camera.IsLayerVisible(object.GetLayer()) && object.GetTag() != "EditorOnly" &&
-            (!settings.sceneVisibility || !IsObjectHidden(object)))
+            (!settings.sceneVisibility || !IsObjectHidden(object)) && !IsObjectPickingDisabled(object))
         {
             bool hit = false;
             std::array objects{&object};
-            if (auto bounds = Core::GetSceneSelectionBounds(objects, false))
+            if (auto bounds = GetSceneSelectionBounds(objects, false))
             {
                 if (!rectangle) hit = true;
-                else if (auto projected = Core::ProjectSceneSelectionBounds(*bounds, viewProjection, viewport))
+                else if (auto projected = ProjectSceneSelectionBounds(*bounds, viewProjection, viewport))
                     hit = projected->Intersects(*rectangle);
             }
-            const bool hasIcon = settings.showGizmos &&
-                ((settings.showCameraIcons && settings.showCameras && object.GetComponent<Engine::Components::CameraComponent>()) ||
-                 (settings.showLightIcons && settings.showLights && object.GetComponent<Engine::Components::LightComponent>()));
+            const bool hasIcon = settings.showGizmos && ((settings.showCameraIcons && object.GetComponent<Engine::CameraComponent>()) || (settings.showLightIcons && object.GetComponent<Engine::LightComponent>()));
             if (!hit && hasIcon && object.GetTransform())
             {
                 if (!rectangle) hit = true;
                 else
                 {
                     const auto position = object.GetTransform()->GetWorldPosition();
-                    if (auto projected = Core::ProjectSceneSelectionBounds({position, position}, viewProjection, viewport))
+                    if (auto projected = ProjectSceneSelectionBounds({position, position}, viewProjection, viewport))
                     {
-                        const float radius = ImGui::GetFrameHeight() * .75f * settings.lightBillboardScale;
+                        const float radius = 18.0f * settings.lightBillboardScale;
                         projected->min.x -= radius; projected->min.y -= radius;
                         projected->max.x += radius; projected->max.y += radius;
                         hit = projected->Intersects(*rectangle);
@@ -2821,24 +2997,24 @@ std::vector<Engine::GameObject*> Editor::Panels::SceneView::QueryMarqueeObjects(
     return result;
 }
 
-void Editor::Panels::SceneView::SelectAll()
+void SceneView::SelectAll()
 {
     CancelSceneSelectionGesture(false);
     EDITOR_EXEC(SelectGameObjects(QueryMarqueeObjects(std::nullopt)));
 }
 
-void Editor::Panels::SceneView::FocusSelection()
+void SceneView::FocusSelection()
 {
     const auto objects = EDITOR_EXEC(GetSelectedGameObjects());
     if (objects.empty()) return;
-    auto bounds = Core::GetSceneSelectionBounds(objects);
+    auto bounds = GetSceneSelectionBounds(objects);
     if (!bounds)
     {
         for (const auto* object : objects)
             if (object->GetTransform())
             {
                 const auto position = object->GetTransform()->GetWorldPosition();
-                if (!bounds) bounds = Core::SceneSelectionBounds{position, position};
+                if (!bounds) bounds = SceneSelectionBounds{position, position};
                 else for (int axis = 0; axis < 3; ++axis)
                 { bounds->min[axis] = (std::min)(bounds->min[axis], position[axis]); bounds->max[axis] = (std::max)(bounds->max[axis], position[axis]); }
             }
@@ -2848,113 +3024,71 @@ void Editor::Panels::SceneView::FocusSelection()
     const auto size = bounds->max - bounds->min;
     const float radius = (std::max)(1.f, std::sqrt(size.x * size.x + size.y * size.y + size.z * size.z) * .5f);
     const float distance = radius / (std::max)(.1f, std::sin(m_camera.GetFov() * .00872664626f));
-    if (m_camera.GetProjectionMode() == Render::Settings::EProjectionMode::ORTHOGRAPHIC) m_camera.SetSize(radius * 1.2f);
+    if (m_camera.GetProjectionMode() == Render::EProjectionMode::ORTHOGRAPHIC) m_camera.SetSize(radius * 1.2f);
     m_cameraController.MoveToPoint(center, distance * 1.2f);
 }
 
-bool Editor::Panels::SceneViewSelectionCapture::CanBegin() const
-{
-    return !m_id && ImGui::GetCurrentContext() && ImGui::GetActiveID() == 0 &&
-        ImGui::IsMouseClicked(ImGuiMouseButton_Left, ImGuiInputFlags_None, ImGuiKeyOwner_NoOwner);
-}
-
-void Editor::Panels::SceneViewSelectionCapture::Begin()
-{
-    m_id = ImGui::GetID("##SceneSelectionMarquee");
-    auto* window = ImGui::GetCurrentWindow();
-    ImGui::FocusWindow(window);
-    ImGui::SetActiveID(m_id, window);
-    ImGui::SetKeyOwner(ImGuiKey_MouseLeft, m_id, ImGuiInputFlags_LockUntilRelease);
-    ImGui::KeepAliveID(m_id);
-}
-
-Editor::Panels::SceneViewSelectionCaptureState Editor::Panels::SceneViewSelectionCapture::Poll() const
-{
-    if (!m_id || !ImGui::GetCurrentContext() ||
-        !ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) ||
-        ImGui::GetActiveID() != m_id || ImGui::GetKeyOwner(ImGuiKey_MouseLeft) != m_id)
-        return SceneViewSelectionCaptureState::Lost;
-    ImGui::KeepAliveID(m_id);
-    if (ImGui::IsMouseReleased(ImGuiMouseButton_Left, m_id))
-        return SceneViewSelectionCaptureState::Released;
-    return ImGui::GetIO().MouseDown[ImGuiMouseButton_Left]
-        ? SceneViewSelectionCaptureState::Held : SceneViewSelectionCaptureState::Lost;
-}
-
-void Editor::Panels::SceneViewSelectionCapture::Reset()
-{
-    if (m_id && ImGui::GetCurrentContext())
-    {
-        if (ImGui::GetActiveID() == m_id) ImGui::ClearActiveID();
-        if (ImGui::GetKeyOwner(ImGuiKey_MouseLeft) == m_id)
-            ImGui::SetKeyOwner(ImGuiKey_MouseLeft, ImGuiKeyOwner_NoOwner);
-    }
-    m_id = 0;
-}
-
-void Editor::Panels::SceneView::CancelSceneSelectionGesture(const bool restore)
+void SceneView::CancelSceneSelectionGesture(const bool restore)
 {
     if (restore && m_selectionGesture && GetScene() &&
         m_selectionGesture->scope == BuildSceneViewUndoScope(*GetScene()) &&
-        NLS::Editor::Inspector::EditorSelectionService::Get().GetSelection().revision == m_selectionGesture->expectedRevision)
-        NLS::Editor::Inspector::EditorSelectionService::Get().SetSelection(m_selectionGesture->before);
+        NLS::Editor::EditorSelectionService::Get().GetSelection().revision == m_selectionGesture->expectedRevision)
+        NLS::Editor::EditorSelectionService::Get().SetSelection(m_selectionGesture->before);
     m_selectionCapture.Reset();
     m_selectionGesture.reset();
     m_pendingClickPickRenderPos.reset(); m_pendingClickPickingSignature.reset(); m_pendingClickMinReadablePickingFrameSerial = 0;
 }
 
-bool Editor::Panels::SceneView::HasActiveInputGesture() const
+bool SceneView::HasActiveInputGesture() const
 {
     return m_rectDrag.has_value() || m_gizmoEditSession.has_value() || m_selectionGesture.has_value();
 }
 
-void Editor::Panels::SceneView::CancelInputGesture()
+void SceneView::CancelInputGesture()
 {
     CancelGizmoEditSession();
     CancelSceneSelectionGesture(true);
 }
 
-void Editor::Panels::SceneView::CompleteSceneClickSelection(Engine::GameObject* object)
+void SceneView::CompleteSceneClickSelection(Engine::GameObject* object)
 {
     if (!m_selectionGesture || !m_selectionGesture->waitingForPick) return;
-    auto& service = NLS::Editor::Inspector::EditorSelectionService::Get();
+    auto& service = NLS::Editor::EditorSelectionService::Get();
     const auto gesture = *m_selectionGesture;
     if (!GetScene() || gesture.scope != BuildSceneViewUndoScope(*GetScene()) || service.GetSelection().revision != gesture.expectedRevision)
     { CancelSceneSelectionGesture(false); return; }
-    NLS::Editor::Inspector::InspectorTargetSet picked;
+    NLS::Editor::InspectorTargetSet picked;
     if (object && object->GetScene() == GetScene() && !object->IsEditorTransient())
-        picked.targets.push_back(NLS::Editor::Inspector::InspectorTargetHandle::FromObject(*object, NLS::Editor::Inspector::InspectorTargetKind::GameObject));
-    auto operation = NLS::Editor::Inspector::SelectionOperation::Replace;
-    if (gesture.action) operation = NLS::Editor::Inspector::SelectionOperation::Toggle;
+        picked.targets.push_back(NLS::Editor::InspectorTargetHandle::FromObject(*object, NLS::Editor::InspectorTargetKind::GameObject));
+    auto operation = NLS::Editor::SelectionOperation::Replace;
+    if (gesture.action) operation = NLS::Editor::SelectionOperation::Toggle;
     else if (gesture.shift)
     {
-        operation = NLS::Editor::Inspector::SelectionOperation::Add;
+        operation = NLS::Editor::SelectionOperation::Add;
         if (!picked.Empty() && gesture.before.Active() && *gesture.before.Active() == picked.targets.front())
-            operation = NLS::Editor::Inspector::SelectionOperation::Remove;
+            operation = NLS::Editor::SelectionOperation::Remove;
     }
-    const auto before = Core::FilterSceneSelection(gesture.before, *GetScene());
-    service.SetSelection(NLS::Editor::Inspector::ComposeSelection(before, std::move(picked), operation));
+    const auto before = FilterSceneSelection(gesture.before, *GetScene());
+    service.SetSelection(NLS::Editor::ComposeSelection(before, std::move(picked), operation));
     CancelSceneSelectionGesture(false);
 }
 
-void Editor::Panels::SceneView::DrawSceneSelectionGesture()
+void SceneView::DrawSceneSelectionGesture(UI::Shape& shape, const Maths::Rect viewport)
 {
-    auto& service = NLS::Editor::Inspector::EditorSelectionService::Get();
-    const auto& io = ImGui::GetIO();
+    auto& service = NLS::Editor::EditorSelectionService::Get();
+    const auto inputFrame = Scripting::GameInputFrame::Capture(*EDITOR_CONTEXT(inputManager));
     auto* scene = GetScene();
-    if (m_selectionGesture && (!scene || io.AppFocusLost || !IsOpened() ||
+    if (m_selectionGesture && (!scene || !EDITOR_CONTEXT(inputManager)->HasFocusedWindow() || !IsOpened() ||
         m_selectionGesture->scope != BuildSceneViewUndoScope(*scene) ||
         service.GetSelection().revision != m_selectionGesture->expectedRevision ||
-        Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::SceneSuspendSelection).actuated ||
-        Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::CameraFly).actuated ||
-        Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::CameraPan).actuated ||
-        Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::CameraOrbit).actuated || IsCameraControlActive() || IsToolbarInteractionActive()))
+        GetEditorInputState(EditorInputAction::SceneSuspendSelection).actuated ||
+        GetEditorInputState(EditorInputAction::CameraFly).actuated ||
+        GetEditorInputState(EditorInputAction::CameraPan).actuated ||
+        GetEditorInputState(EditorInputAction::CameraOrbit).actuated || IsCameraControlActive() || IsToolbarInteractionActive()))
     { CancelSceneSelectionGesture(true); return; }
-    if (m_selectionGesture && Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::SceneCancel).pressed) return;
-    const Maths::Vector2 mouse{io.MousePos.x, io.MousePos.y};
-    if (m_selectionCapture.CanBegin() && scene && HasViewportImageBounds() && IsMouseHoveringView(mouse) &&
-        !Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::SceneSuspendSelection).actuated && !IsCameraControlActive() && !IsToolbarInteractionActive() &&
-        !Core::ShouldSuppressScenePicking(m_gizmoInteraction) && !ImGui::IsDragDropActive())
+    if (m_selectionGesture && GetEditorInputState(EditorInputAction::SceneCancel).pressed) return;
+    const auto mouse = EditorUiScale::FromWindow(*EDITOR_CONTEXT(window)).ToPoints(inputFrame.position);
+    if (m_selectionCapture.CanBegin(inputFrame.mousePressed[0]) && scene && HasViewportImageBounds() && IsMouseHoveringView(mouse) && !IsPointerOverSceneOverlay(mouse) && !GetEditorInputState(EditorInputAction::SceneSuspendSelection).actuated && !IsCameraControlActive() && !IsToolbarInteractionActive() && !ShouldSuppressScenePicking(m_gizmoInteraction) && !m_activeDraggedPrefabPayload)
     {
         CancelSceneSelectionGesture(false);
         SelectionGesture gesture;
@@ -2971,61 +3105,79 @@ void Editor::Panels::SceneView::DrawSceneSelectionGesture()
         if (!m_pendingClickPickRenderPos) CancelSceneSelectionGesture(false);
         return;
     }
-    const auto captureState = m_selectionCapture.Poll();
+    // The gesture stays alive through hot-control mouse ownership; requiring panel focus here
+    // aborted every click and drag before it could pick or draw a marquee.
+    const auto captureState = m_selectionCapture.Poll(inputFrame.mouse[0], inputFrame.mouseReleased[0]);
     if (captureState == SceneViewSelectionCaptureState::Lost)
     { CancelSceneSelectionGesture(true); return; }
-    gesture.drag.Update(mouse, io.MouseDragThreshold);
-    gesture.action = Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::SceneToggleSelection).actuated;
-    gesture.shift = Shortcuts::GetEditorInputState(Shortcuts::EditorInputAction::SceneAddSelection).actuated;
+    // Movement past a couple of pixels starts a box selection.
+    gesture.drag.Update(mouse, 2.0f);
+    gesture.action = GetEditorInputState(EditorInputAction::SceneToggleSelection).actuated;
+    gesture.shift = GetEditorInputState(EditorInputAction::SceneAddSelection).actuated;
     if (gesture.drag.marquee)
     {
         const auto min = GetViewportImageMin(), max = GetViewportImageMax();
         const Maths::Vector2 clipped{std::clamp(mouse.x, min.x, max.x), std::clamp(mouse.y, min.y, max.y)};
-        const auto rectangle = Core::MakeSceneSelectionRect(gesture.drag.start, clipped);
+        const auto rectangle = MakeSceneSelectionRect(gesture.drag.start, clipped);
         const auto objects = QueryMarqueeObjects(rectangle);
-        NLS::Editor::Inspector::InspectorTargetSet candidates;
-        for (auto* object : objects) candidates.targets.push_back(NLS::Editor::Inspector::InspectorTargetHandle::FromObject(*object, NLS::Editor::Inspector::InspectorTargetKind::GameObject));
-        const auto operation = gesture.action ? NLS::Editor::Inspector::SelectionOperation::Remove : gesture.shift ? NLS::Editor::Inspector::SelectionOperation::Add : NLS::Editor::Inspector::SelectionOperation::Replace;
-        service.SetSelection(NLS::Editor::Inspector::ComposeSelection(Core::FilterSceneSelection(gesture.before, *scene), std::move(candidates), operation, true));
+        NLS::Editor::InspectorTargetSet candidates;
+        for (auto* object : objects) candidates.targets.push_back(NLS::Editor::InspectorTargetHandle::FromObject(*object, NLS::Editor::InspectorTargetKind::GameObject));
+        // Control subtracts, Shift adds, otherwise replace.
+        const auto selectionType = SceneViewRectSelection::TypeForModifiers(gesture.shift, gesture.action);
+        const auto operation = selectionType == RectSelectionType::Subtractive ? NLS::Editor::SelectionOperation::Remove
+            : selectionType == RectSelectionType::Additive ? NLS::Editor::SelectionOperation::Add
+            : NLS::Editor::SelectionOperation::Replace;
+        service.SetSelection(NLS::Editor::ComposeSelection(FilterSceneSelection(gesture.before, *scene), std::move(candidates), operation, true));
         gesture.expectedRevision = service.GetSelection().revision;
-        auto* draw = ImGui::GetWindowDrawList();
-        draw->PushClipRect({min.x,min.y}, {max.x,max.y}, true);
-        draw->AddRectFilled({rectangle.min.x,rectangle.min.y}, {rectangle.max.x,rectangle.max.y}, IM_COL32(70,145,235,35));
-        draw->AddRect({rectangle.min.x,rectangle.min.y}, {rectangle.max.x,rectangle.max.y}, IM_COL32(90,170,255,230));
-        draw->PopClipRect();
+        // The selection rect is in window pixels; the overlay shape draws in viewport-local
+        // layout units. Convert directly from the presented image rect: clamping the drag to
+        // the image edge made GetLocalViewPosition return nullopt and skipped the draw.
+        const auto imageMin = GetCurrentViewportImageMin();
+        const auto imageMax = GetCurrentViewportImageMax();
+        const float imageWidth = (std::max)(1.0f, imageMax.x - imageMin.x);
+        const float imageHeight = (std::max)(1.0f, imageMax.y - imageMin.y);
+        const float sx = viewport.width / imageWidth;
+        const float sy = viewport.height / imageHeight;
+        const auto topLeft = Maths::Vector2{(rectangle.min.x - imageMin.x) * sx ,
+            (rectangle.min.y - imageMin.y) * sy };
+        const auto bottomRight = Maths::Vector2{(rectangle.max.x - imageMin.x) * sx ,
+            (rectangle.max.y - imageMin.y) * sy };
+        const std::vector<Maths::Vector2> corners{
+            topLeft, {bottomRight.x, topLeft.y}, bottomRight, {topLeft.x, bottomRight.y}, topLeft};
+        shape.AddShapePolygon(std::vector<Maths::Vector2>(corners.begin(), corners.end() - 1), {0.27f, 0.56f, 0.92f, 0.15f});
+        shape.AddShapePolyline(corners, 1.0f, {0.35f, 0.67f, 1.0f, 0.9f});
     }
     if (captureState != SceneViewSelectionCaptureState::Released) return;
     m_selectionCapture.Reset();
     if (gesture.drag.marquee) { m_selectionGesture.reset(); return; }
     const auto local = GetLocalViewPosition(gesture.drag.start);
-    auto* renderer = dynamic_cast<Rendering::DebugSceneRenderer*>(m_renderer.get());
+    auto* renderer = dynamic_cast<DebugSceneRenderer*>(m_renderer.get());
     if (!local || !renderer) { CancelSceneSelectionGesture(false); return; }
-    auto& picking = renderer->GetPass<Rendering::PickingRenderPass>("Picking");
+    auto& picking = renderer->GetPass<PickingRenderPass>("Picking");
     if (!picking.SupportsPickingReadback()) { CancelSceneSelectionGesture(false); return; }
     const auto [width,height] = GetSafeSize();
     m_pendingClickPickRenderPos = Maths::Vector2{std::clamp(local->x, 0.f, (std::max)(0.f, float(width) - 1)),
-        NLS_SERVICE(UI::UIManager).UsesBottomLeftRenderTargetOrigin()
+        Render::GetRenderSurfaceConvention(EDITOR_CONTEXT(driver)->GetNativeDeviceInfo().backend).UsesBottomLeftRenderTargetOrigin()
             ? std::clamp(float(height) - 1 - local->y, 0.f, (std::max)(0.f, float(height) - 1))
             : std::clamp(local->y, 0.f, (std::max)(0.f, float(height) - 1))};
     m_pendingClickPickingSignature.reset(); m_pendingClickMinReadablePickingFrameSerial = picking.GetSubmittedPickingFrameSerial() + 1;
     m_hasPickingSample = false; gesture.waitingForPick = true;
 }
 
-bool Editor::Panels::SceneView::ShouldRequestPickingFrame() const
+bool SceneView::ShouldRequestPickingFrame() const
 {
-    using namespace Windowing::Inputs;
-    if (Editor::Core::DoesShortcutSettingsWindowBlockSceneInput())
+    if (DoesShortcutSettingsWindowBlockSceneInput())
         return false;
 
-    const bool pickingSuppressedByGizmo = Core::ShouldSuppressScenePicking(m_gizmoInteraction);
+    const bool pickingSuppressedByGizmo = ShouldSuppressScenePicking(m_gizmoInteraction);
     if (pickingSuppressedByGizmo && !m_pendingClickPickRenderPos.has_value())
     {
-        if (EDITOR_CONTEXT(inputManager)->IsMouseButtonPressed(EMouseButton::MOUSE_BUTTON_LEFT) ||
+        if (EDITOR_CONTEXT(inputManager)->IsMouseButtonPressed(Windowing::EMouseButton::MOUSE_BUTTON_LEFT) ||
             m_pendingClickPickRenderPos.has_value())
         {
             std::ostringstream stream;
             stream << "request blocked by gizmo"
-                << " leftPressed=" << EDITOR_CONTEXT(inputManager)->IsMouseButtonPressed(EMouseButton::MOUSE_BUTTON_LEFT)
+                << " leftPressed=" << EDITOR_CONTEXT(inputManager)->IsMouseButtonPressed(Windowing::EMouseButton::MOUSE_BUTTON_LEFT)
                 << " pendingClick=" << m_pendingClickPickRenderPos.has_value()
                 << " hover=" << m_gizmoInteraction.isHovered
                 << " using=" << m_gizmoInteraction.isUsing
@@ -3037,11 +3189,11 @@ bool Editor::Panels::SceneView::ShouldRequestPickingFrame() const
     }
 
     auto& inputManager = *EDITOR_CONTEXT(inputManager);
-    const Maths::Vector2 screenMousePos = inputManager.GetMousePosition();
-    const bool mouseOverView = IsMouseHoveringView(screenMousePos);
+    const Maths::Vector2 screenMousePos = EditorUiScale::FromWindow(*EDITOR_CONTEXT(window)).ToPoints(inputManager.GetMousePosition());
+    const bool mouseOverView = IsMouseHoveringView(screenMousePos) && !IsPointerOverSceneOverlay(screenMousePos);
     if ((!mouseOverView && !m_pendingClickPickRenderPos.has_value()) || IsResizing())
     {
-        if (inputManager.IsMouseButtonPressed(EMouseButton::MOUSE_BUTTON_LEFT) ||
+        if (inputManager.IsMouseButtonPressed(Windowing::EMouseButton::MOUSE_BUTTON_LEFT) ||
             m_pendingClickPickRenderPos.has_value())
         {
             std::ostringstream stream;
@@ -3067,7 +3219,7 @@ bool Editor::Panels::SceneView::ShouldRequestPickingFrame() const
     if (!m_pendingClickPickRenderPos.has_value())
     {
         mousePos.x = std::clamp(mousePos.x, 0.0f, maxRenderX);
-        mousePos.y = NLS_SERVICE(UI::UIManager).UsesBottomLeftRenderTargetOrigin()
+        mousePos.y = Render::GetRenderSurfaceConvention(EDITOR_CONTEXT(driver)->GetNativeDeviceInfo().backend).UsesBottomLeftRenderTargetOrigin()
             ? std::clamp(static_cast<float>(safeHeight) - 1.0f - mousePos.y, 0.0f, maxRenderY)
             : std::clamp(mousePos.y, 0.0f, maxRenderY);
     }
@@ -3082,7 +3234,7 @@ bool Editor::Panels::SceneView::ShouldRequestPickingFrame() const
     const bool sampleExpired =
         !m_hasPickingSample ||
         elapsedMs >= kHoverPickingIntervalMs;
-    const bool leftClicked = inputManager.IsMouseButtonPressed(EMouseButton::MOUSE_BUTTON_LEFT);
+    const bool leftClicked = inputManager.IsMouseButtonPressed(Windowing::EMouseButton::MOUSE_BUTTON_LEFT);
     const bool cameraControlActive = IsCameraControlActive();
     if (!ShouldRequestHitProxyPickingFrameWhileClickReadbackPending(
         leftClicked,
@@ -3116,7 +3268,7 @@ bool Editor::Panels::SceneView::ShouldRequestPickingFrame() const
         m_pendingClickPickingSignature.has_value());
     if (request && !clickPickingFrame)
     {
-        const auto* sceneRenderer = dynamic_cast<const Engine::Rendering::BaseSceneRenderer*>(m_renderer.get());
+        const auto* sceneRenderer = dynamic_cast<const Engine::BaseSceneRenderer*>(m_renderer.get());
         const auto visiblePickableSources =
             sceneRenderer != nullptr
                 ? sceneRenderer->GetLastVisiblePickablePrimitiveDrawSources()
@@ -3150,16 +3302,16 @@ bool Editor::Panels::SceneView::ShouldRequestPickingFrame() const
     return request;
 }
 
-void Editor::Panels::SceneView::HandleGameObjectPicking()
+void SceneView::HandleGameObjectPicking()
 {
-    if (Editor::Core::DoesShortcutSettingsWindowBlockSceneInput() || IsToolbarInteractionActive())
+    if (DoesShortcutSettingsWindowBlockSceneInput() || IsToolbarInteractionActive())
     {
         m_highlightedGameObject = nullptr;
         m_hasPickingSample = false;
         return;
     }
 
-    auto* debugRenderer = dynamic_cast<Editor::Rendering::DebugSceneRenderer*>(m_renderer.get());
+    auto* debugRenderer = dynamic_cast<DebugSceneRenderer*>(m_renderer.get());
     if (debugRenderer == nullptr)
     {
         m_highlightedGameObject = nullptr;
@@ -3167,26 +3319,27 @@ void Editor::Panels::SceneView::HandleGameObjectPicking()
         return;
     }
 
-    using namespace Windowing::Inputs;
 
     auto& inputManager = *EDITOR_CONTEXT(inputManager);
-    const Maths::Vector2 screenMousePos = inputManager.GetMousePosition();
-    const bool mouseOverView = IsMouseHoveringView(screenMousePos);
+    const Maths::Vector2 screenMousePos = EditorUiScale::FromWindow(*EDITOR_CONTEXT(window)).ToPoints(inputManager.GetMousePosition());
+    // Hover picking must not treat an overlay as the viewport: the same press that lands on a
+    // toolbar would otherwise also queue a scene pick behind it.
+    const bool mouseOverView = IsMouseHoveringView(screenMousePos) && !IsPointerOverSceneOverlay(screenMousePos);
 
-    if (inputManager.IsMouseButtonReleased(EMouseButton::MOUSE_BUTTON_LEFT))
+    if (inputManager.IsMouseButtonReleased(Windowing::EMouseButton::MOUSE_BUTTON_LEFT))
     {
         m_gizmoInteraction.isUsing = false;
     }
 
-    if (Core::ShouldSuppressScenePicking(m_gizmoInteraction) && !m_pendingClickPickRenderPos.has_value())
+    if (ShouldSuppressScenePicking(m_gizmoInteraction) && !m_pendingClickPickRenderPos.has_value())
     {
-        if (inputManager.IsMouseButtonPressed(EMouseButton::MOUSE_BUTTON_LEFT) ||
+        if (inputManager.IsMouseButtonPressed(Windowing::EMouseButton::MOUSE_BUTTON_LEFT) ||
             m_pendingClickPickRenderPos.has_value())
         {
             std::ostringstream stream;
             stream << "handle blocked by gizmo"
-                << " leftPressed=" << inputManager.IsMouseButtonPressed(EMouseButton::MOUSE_BUTTON_LEFT)
-                << " leftReleased=" << inputManager.IsMouseButtonReleased(EMouseButton::MOUSE_BUTTON_LEFT)
+                << " leftPressed=" << inputManager.IsMouseButtonPressed(Windowing::EMouseButton::MOUSE_BUTTON_LEFT)
+                << " leftReleased=" << inputManager.IsMouseButtonReleased(Windowing::EMouseButton::MOUSE_BUTTON_LEFT)
                 << " pendingClick=" << m_pendingClickPickRenderPos.has_value()
                 << " hover=" << m_gizmoInteraction.isHovered
                 << " using=" << m_gizmoInteraction.isUsing
@@ -3199,7 +3352,7 @@ void Editor::Panels::SceneView::HandleGameObjectPicking()
 
     if ((mouseOverView || m_pendingClickPickRenderPos.has_value()) && !IsResizing())
     {
-        auto& gameObjectPickingFeature = debugRenderer->GetPass<Rendering::PickingRenderPass>("Picking");
+        auto& gameObjectPickingFeature = debugRenderer->GetPass<PickingRenderPass>("Picking");
         if (!gameObjectPickingFeature.SupportsPickingReadback())
         {
             m_highlightedGameObject = nullptr;
@@ -3230,7 +3383,7 @@ void Editor::Panels::SceneView::HandleGameObjectPicking()
         if (!m_pendingClickPickRenderPos.has_value())
         {
             mousePos.x = std::clamp(mousePos.x, 0.0f, maxRenderX);
-            mousePos.y = NLS_SERVICE(UI::UIManager).UsesBottomLeftRenderTargetOrigin()
+            mousePos.y = Render::GetRenderSurfaceConvention(EDITOR_CONTEXT(driver)->GetNativeDeviceInfo().backend).UsesBottomLeftRenderTargetOrigin()
                 ? std::clamp(static_cast<float>(safeHeight) - 1.0f - mousePos.y, 0.0f, maxRenderY)
                 : std::clamp(mousePos.y, 0.0f, maxRenderY);
         }
@@ -3245,7 +3398,7 @@ void Editor::Panels::SceneView::HandleGameObjectPicking()
         const bool sampleExpired =
             !m_hasPickingSample ||
             elapsedMs >= kHoverPickingIntervalMs;
-        const bool leftClicked = inputManager.IsMouseButtonPressed(EMouseButton::MOUSE_BUTTON_LEFT);
+        const bool leftClicked = inputManager.IsMouseButtonPressed(Windowing::EMouseButton::MOUSE_BUTTON_LEFT);
         const bool cameraControlActive = IsCameraControlActive();
         if (ShouldCancelScenePickingWhileCameraControlIsActive(
             cameraControlActive,
@@ -3255,24 +3408,6 @@ void Editor::Panels::SceneView::HandleGameObjectPicking()
             m_pendingClickPickRenderPos.reset();
             m_pendingClickPickingSignature.reset();
             m_pendingClickMinReadablePickingFrameSerial = 0u;
-        }
-        const bool queuedClickPickThisFrame = false; // Clicks are queued on release after drag classification.
-        if (queuedClickPickThisFrame)
-        {
-            m_pendingClickPickRenderPos = mousePos;
-            m_pendingClickMinReadablePickingFrameSerial = ComputePendingClickMinimumReadablePickingFrameSerial(
-                gameObjectPickingFeature.GetSubmittedPickingFrameSerial(),
-                m_requestPickingFrameForClick);
-            m_pendingClickPickingSignature = m_requestPickingFrameForClick
-                ? gameObjectPickingFeature.GetSubmittedPickingFrameSignature()
-                : std::nullopt;
-            std::ostringstream stream;
-            stream << "queued click"
-                << " local=(" << mousePos.x << "," << mousePos.y << ")"
-                << " minReadableSerial=" << m_pendingClickMinReadablePickingFrameSerial
-                << " currentReadableSerial=" << gameObjectPickingFeature.GetReadablePickingFrameSerial()
-                << " requestThisFrame=" << m_requestPickingFrame;
-            LogScenePickingDiagnostics(stream.str());
         }
         if (m_pendingClickPickRenderPos.has_value() &&
             !m_pendingClickPickingSignature.has_value() &&
@@ -3307,7 +3442,7 @@ void Editor::Panels::SceneView::HandleGameObjectPicking()
                     HitProxyPickingRequestKind::Click,
                     m_pendingClickMinReadablePickingFrameSerial,
                     m_pendingClickPickingSignature.value());
-            if (queuedClickPickThisFrame || m_pendingClickPickRenderPos.has_value())
+            if (m_pendingClickPickRenderPos.has_value())
             {
                 std::ostringstream stream;
                 stream << "repick"
@@ -3320,27 +3455,35 @@ void Editor::Panels::SceneView::HandleGameObjectPicking()
                     << " requestThisFrame=" << m_requestPickingFrame;
                 LogScenePickingDiagnostics(stream.str());
             }
-            if (!cameraControlActive && pickingFrameReadable &&
-                (!queuedClickPickThisFrame || resolvePendingClickPick))
+            if (!cameraControlActive && pickingFrameReadable)
             {
                 const bool resolveClickPick = resolvePendingClickPick;
-                if (resolveClickPick)
+                if (!m_pendingClickPickRenderPos || resolveClickPick)
                 {
-                    NLS_PROFILE_NAMED_SCOPE("EditorPicking::ResolveClick");
-                    const auto samplePos = m_pendingClickPickRenderPos.value();
-                    m_highlightedGameObject =
-                        PickGameObjectNearRenderCoordinate(gameObjectPickingFeature, samplePos, maxRenderX, maxRenderY);
-                }
-                else
-                {
-                    m_highlightedGameObject =
-                        PickGameObjectAtRenderCoordinate(gameObjectPickingFeature, mousePos.x, mousePos.y);
+                    const auto kind = resolveClickPick ? HitProxyPickingRequestKind::Click : HitProxyPickingRequestKind::Hover;
+                    const PickingPoint requested{static_cast<uint32_t>(mousePos.x), static_cast<uint32_t>(mousePos.y)};
+                    const auto sample = gameObjectPickingFeature.TryPickAtRenderCoordinate(requested, kind);
+                    if (!sample)
+                    {
+                        // A cached viewport must submit the queued copy before it can be polled.
+                        m_hasPickingSample = false;
+                        return;
+                    }
+                    if (sample->position.x == requested.x && sample->position.y == requested.y)
+                        m_highlightedGameObject = sample->object;
+                    else
+                        mousePos = {static_cast<float>(sample->position.x), static_cast<float>(sample->position.y)};
                 }
                 if (m_highlightedGameObject != nullptr &&
                     m_activeDraggedPrefabRoot != nullptr &&
                     (m_highlightedGameObject == m_activeDraggedPrefabRoot ||
                         m_highlightedGameObject->IsDescendantOf(m_activeDraggedPrefabRoot) ||
                         m_highlightedGameObject->IsEditorTransient()))
+                {
+                    m_highlightedGameObject = nullptr;
+                }
+                if (m_highlightedGameObject != nullptr &&
+                    IsObjectPickingDisabled(*m_highlightedGameObject))
                 {
                     m_highlightedGameObject = nullptr;
                 }
@@ -3399,7 +3542,7 @@ void Editor::Panels::SceneView::HandleGameObjectPicking()
     }
     else
     {
-        if (inputManager.IsMouseButtonPressed(EMouseButton::MOUSE_BUTTON_LEFT) ||
+        if (inputManager.IsMouseButtonPressed(Windowing::EMouseButton::MOUSE_BUTTON_LEFT) ||
             m_pendingClickPickRenderPos.has_value())
         {
             std::ostringstream stream;
@@ -3416,4 +3559,150 @@ void Editor::Panels::SceneView::HandleGameObjectPicking()
         m_pendingClickPickingSignature.reset();
         m_pendingClickMinReadablePickingFrameSerial = 0u;
     }
+}
+
+
+SceneVisibilityState& SceneView::GetSceneVisibilityState(Engine::Scene& scene)
+{
+    auto& state = m_sceneVisibilityByScene[scene.GetInstanceID()];
+    m_sceneVisibilityRevision = state.Revision();
+    return state;
+}
+
+const SceneVisibilityState* SceneView::FindSceneVisibilityState(const Engine::Scene& scene) const
+{
+    const auto iterator = m_sceneVisibilityByScene.find(scene.GetInstanceID());
+    return iterator == m_sceneVisibilityByScene.end() ? nullptr : &iterator->second;
+}
+
+const Engine::Scene* SceneView::GetScene() const
+{
+    return const_cast<SceneView*>(this)->GetScene();
+}
+
+bool SceneView::HasActiveCameraView() const
+{
+    return m_cameraView.Active();
+}
+
+bool SceneView::CanToggleCameraView() const
+{
+    return HasActiveCameraView() || (!m_is2D && GetCameraPreviewTarget() != nullptr);
+}
+
+void SceneView::ToggleCameraView()
+{
+    if (HasActiveCameraView())
+    {
+        m_cameraView.Exit(m_camera, m_cameraFocus);
+    }
+    else
+    {
+        auto* target = GetCameraPreviewTarget();
+        if (m_is2D || !target || !m_cameraView.Enter(*target, m_camera, m_cameraFocus))
+            return;
+    }
+    m_cameraController.ResetMouseInteractionState();
+    m_cameraMovedForPresentation = true;
+    InvalidateStaticFrameCache();
+}
+
+void SceneView::UpdateActiveCameraView()
+{
+    if (!HasActiveCameraView())
+        return;
+    m_cameraView.Update(GetScene(), m_camera, m_cameraFocus);
+    if (!HasActiveCameraView())
+        InvalidateStaticFrameCache();
+}
+
+void SceneView::UpdateCameraAfterUi(float deltaTime, bool uiConsumedPointer)
+{
+    if (HasActiveCameraView())
+        UpdateActiveCameraView();
+    else
+        m_cameraController.HandleInputs(deltaTime, !uiConsumedPointer);
+}
+
+void SceneView::StartValidationGizmoDragReplay()
+{
+    m_validationGizmoReplayRequested = true;
+    m_validationGizmoReplayStep = ValidationGizmoReplayStep::Idle;
+    m_validationGizmoReplayWaitFrames = 0u;
+}
+
+Engine::GameObject* SceneView::GetCameraPreviewTarget() const
+{
+    const auto* scene = GetScene();
+    if (!scene || HasActiveCameraView())
+        return nullptr;
+    const auto& cameras = scene->GetFastAccessComponents().cameras;
+    if (cameras.empty())
+        return nullptr;
+    Engine::GameObject* first = nullptr;
+    for (auto* camera : cameras)
+    {
+        auto* owner = camera ? camera->gameobject() : nullptr;
+        if (!owner || !owner->IsAlive() || owner->IsEditorTransient())
+            continue;
+        if (owner->GetInstanceID() == m_previewCameraId)
+            return owner;
+        if (!first || (!first->IsActive() && owner->IsActive()))
+            first = owner;
+    }
+    for (auto* selected : EDITOR_EXEC(GetSelectedGameObjects()))
+        if (selected && selected->GetScene() == scene && selected->IsAlive() && !selected->IsEditorTransient() && selected->GetComponent<Engine::CameraComponent>())
+            return selected;
+    return first;
+}
+
+std::unique_ptr<UI::UIElement> SceneView::BuildCameraPreviewContent(const Maths::Rect imageRect)
+{
+    auto* target = GetCameraPreviewTarget();
+    auto* scene = GetScene();
+    if (target == nullptr || scene == nullptr || imageRect.width < 1.0f || imageRect.height < 1.0f)
+        return nullptr;
+    if (!m_cameraPreviewRenderer)
+        m_cameraPreviewRenderer = std::make_unique<SceneViewCameraPreviewRenderer>();
+    if (m_cameraPreviewContentSize.x != imageRect.width || m_cameraPreviewContentSize.y != imageRect.height)
+        m_previewFrameCounter = 0;
+    m_cameraPreviewContentSize = {imageRect.width, imageRect.height};
+
+    // The texture is produced in AfterRenderFrame, so a build only ever shows a
+    // previously submitted preview frame instead of rendering inside the UI pass.
+    if (!m_cameraPreviewTextureId.IsValid() || m_renderedPreviewCameraId != target->GetInstanceID())
+        return nullptr;
+    auto* driver = Render::TryGetLocatedDriver();
+    if (driver == nullptr || m_cameraPreviewRenderer->GetOutputView() == nullptr) return nullptr;
+    auto image = std::make_unique<UI::Image>("camera-preview-image");
+    UI::ImageOptions options;
+    options.textureId = m_cameraPreviewTextureId.value;
+    options.textureGeneration = m_cameraPreviewTextureId.generation;
+    options.textureWidth = static_cast<uint16_t>((std::min)(imageRect.width, 4096.0f));
+    options.textureHeight = static_cast<uint16_t>((std::min)(imageRect.height, 4096.0f));
+    const auto convention = Render::GetRenderSurfaceConvention(driver->GetNativeDeviceInfo().backend);
+    if (convention.RequiresPresentedTextureVerticalFlip())
+    {
+        options.hasTextureUv = true;
+        options.uvTopLeft = {0, 1};
+        options.uvBottomRight = {1, 0};
+    }
+    (void)image->Synchronize(options);
+    return image;
+}
+
+void SceneView::OnFocusChanged(bool focused)
+{
+    if (!focused)
+    {
+        // Overlay drags and scene gestures are cancelled when the view loses focus; leaving a
+        // pressed overlay behind made OverlayCanvas report an active interaction forever and
+        // blocked every later scene click.
+        m_overlayCanvas.CancelInteraction();
+        CancelSceneSelectionGesture(false);
+    }
+    RefreshCameraInputAfterUi();
+    InvalidateStaticFrameCache();
+}
+
 }

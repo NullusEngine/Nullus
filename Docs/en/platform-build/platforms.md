@@ -29,9 +29,11 @@ Gated backends are never enabled as a fallback path. The full capability matrix 
 
 | Configuration | Notes |
 | --- | --- |
-| `Debug` | Unoptimized with assertions and debug info |
+| `Debug` | Keeps assertions, runtime checks and debug information. MSVC enables inlining for the engine and rendering libraries by default. |
 | `RelWithDebInfo` | Optimized with debug info; used for performance measurements |
 | `Release` | Optimized; used by CI and releases |
+
+On Windows with MSVC, `NLS_MSVC_DEBUG_RENDER_INLINING` defaults to `ON`. The debugger may step over inlined calls in `NLS_Engine` and `NLS_Render`. For detailed stepping in these libraries, add `-DNLS_MSVC_DEBUG_RENDER_INLINING=OFF` to the CMake configuration command and rebuild Debug.
 
 Windows and macOS CI keep only the Release configuration, so Debug coverage comes from the Linux workflow. Debug regressions on the other platforms must therefore be run locally; see [Debugging and Testing](../quality/debugging.md).
 

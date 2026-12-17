@@ -5,7 +5,7 @@
 
 #include <mutex>
 
-namespace NLS::Render::ShaderLab
+namespace NLS::Render
 {
     ShaderLabHotReloadService::ShaderLabHotReloadService(IShaderLabReloadValidator& validator)
         : m_validator(validator)

@@ -107,7 +107,7 @@ private:
         std::atomic_bool failed { false };
     };
     bool Step(double deltaTime);
-    bool ExecuteTyped(const Typed::BytecodeProgram& program,uint32_t first,uint32_t count,
+    bool ExecuteTyped(const BytecodeProgram& program,uint32_t first,uint32_t count,
         float deltaTime,uint32_t spawnIndex,std::span<const int32_t> bindings);
     void Spawn(const SpawnBatch& batch);
     bool AdvanceParticles(uint32_t first, uint32_t count, float deltaTime);
@@ -120,7 +120,7 @@ private:
     EmitterAsset m_asset;
     Program m_spawn;
     Program m_update;
-    Typed::TypeRegistry m_typedTypes;
+    TypeRegistry m_typedTypes;
     std::vector<int32_t> m_spawnBindings, m_updateBindings;
     EmitterScript m_emitterScript;
     struct EventHandlerRuntime

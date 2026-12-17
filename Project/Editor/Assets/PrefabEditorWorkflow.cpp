@@ -10,7 +10,7 @@
 #include "Reflection/Type.h"
 #include "Reflection/TypeCreator.h"
 #include "Serialize/ObjectGraphInstantiator.h"
-#include "Serialize/ObjectGraphPPtr.h"
+#include "Serialize/ObjectGraphObjectRef.h"
 #include "Serialize/ObjectReferenceResolver.h"
 #include "Serialize/ObjectGraphSerializer.h"
 #include "Serialize/ObjectGraphWriter.h"
@@ -21,25 +21,26 @@
 #include <filesystem>
 #include <optional>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
 using NLS::Engine::GameObject;
-using NLS::Engine::Assets::PrefabArtifact;
-using NLS::Engine::Assets::PrefabResolvedAsset;
-using NLS::Engine::Serialize::ObjectGraphDocument;
-using NLS::Engine::Serialize::ObjectId;
-using NLS::Engine::Serialize::ObjectIdentifier;
-using NLS::Engine::Serialize::ObjectRecord;
-using NLS::Engine::Serialize::PatchOperation;
-using NLS::Engine::Serialize::PatchOperationType;
-using NLS::Engine::Serialize::PropertyRecord;
-using NLS::Engine::Serialize::PropertyValue;
+using NLS::Engine::PrefabArtifact;
+using NLS::Engine::PrefabResolvedAsset;
+using NLS::Engine::ObjectGraphDocument;
+using NLS::Engine::ObjectId;
+using NLS::Engine::ObjectIdentifier;
+using NLS::Engine::ObjectRecord;
+using NLS::Engine::PatchOperation;
+using NLS::Engine::PatchOperationType;
+using NLS::Engine::PropertyRecord;
+using NLS::Engine::PropertyValue;
 
 const std::string& GameObjectTypeName()
 {
@@ -62,8 +63,8 @@ ObjectId MakePrefabInstanceObjectId(
 
 std::vector<PrefabInstanceRecord> BuildNestedInstanceRecords(
     const PrefabArtifact& artifact,
-    const std::vector<NLS::Engine::Serialize::ObjectIdentifier>& references,
-    NLS::Core::Assets::AssetId sceneAssetId,
+    const std::vector<NLS::Engine::ObjectIdentifier>& references,
+    NLS::Core::AssetId sceneAssetId,
     GameObject* parentRoot);
 
 void AddDiagnostic(
@@ -80,13 +81,13 @@ void PublishResidentPreviewForLiveInstance(
     const std::unordered_map<const GameObject*, ObjectId>& sourceByInstanceObject)
 {
     if (sourceByInstanceObject.empty() ||
-        !NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::EditorActions>())
+        !NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorActions>())
     {
         return;
     }
 
     auto& context = NLS::Core::ServiceLocator::Get<
-        NLS::Editor::Core::EditorActions>().GetContext();
+        NLS::Editor::EditorActions>().GetContext();
     if (context.residentPrefabPreviewRegistry == nullptr)
         return;
 
@@ -122,23 +123,23 @@ void PublishResidentPreviewForLiveInstance(
 
 void AddDependencyRefreshRequest(
     PrefabEditorOperationResult& result,
-    NLS::Core::Assets::AssetDependencyRecord dependency)
+    NLS::Core::AssetDependencyRecord dependency)
 {
     result.dependencyRefreshRequests.push_back(std::move(dependency));
 }
 
 void AddDependencyChange(
     PrefabEditorOperationResult& result,
-    NLS::Core::Assets::AssetDependencyChangeKind change,
-    NLS::Core::Assets::AssetId owner,
-    NLS::Core::Assets::AssetDependencyRecord dependency)
+    NLS::Core::AssetDependencyChangeKind change,
+    NLS::Core::AssetId owner,
+    NLS::Core::AssetDependencyRecord dependency)
 {
     result.dependencyChanges.push_back({change, owner, std::move(dependency)});
 }
 
 void AddSerializationDiagnostics(
     PrefabEditorOperationResult& result,
-    const NLS::Engine::Serialize::SerializationDiagnosticList& diagnostics)
+    const NLS::Engine::SerializationDiagnosticList& diagnostics)
 {
     for (const auto& diagnostic : diagnostics.GetItems())
         result.diagnostics.push_back({"prefab-serialization-diagnostic", diagnostic.GetMessage()});
@@ -183,7 +184,7 @@ std::optional<std::string> ReadStringProperty(
     for (const auto& property : record->properties)
     {
         if (property.name == propertyName &&
-            property.value.GetKind() == NLS::Engine::Serialize::PropertyValue::Kind::String)
+            property.value.GetKind() == NLS::Engine::PropertyValue::Kind::String)
         {
             return property.value.GetString();
         }
@@ -366,7 +367,7 @@ nlohmann::json ConvertPropertyValueToJson(const PropertyValue& value)
 }
 
 void ApplyLiveComponentRecordFields(
-    NLS::Engine::Components::Component& component,
+    NLS::Engine::Component& component,
     const ObjectRecord& record)
 {
     auto componentInstance = NLS::meta::Variant(&component, NLS::meta::variant_policy::WrapObject {});
@@ -513,11 +514,11 @@ void AddMovedOwnedOverrides(
 }
 
 ObjectRecord SerializeAddedComponent(
-    NLS::Engine::Components::Component& component,
+    NLS::Engine::Component& component,
     const ObjectId& objectId)
 {
-    auto record = NLS::Engine::Serialize::ObjectGraphSerializer::SerializeObjectRecord(component, objectId);
-    record.localIdentifierInFile = NLS::Engine::Serialize::MakeLocalIdentifierInFile(objectId);
+    auto record = NLS::Engine::ObjectGraphSerializer::SerializeObjectRecord(component, objectId);
+    record.localIdentifierInFile = NLS::Engine::MakeLocalIdentifierInFile(objectId);
     record.debugName = component.GetType().GetName();
     return record;
 }
@@ -525,10 +526,10 @@ ObjectRecord SerializeAddedComponent(
 void DiscoverMatchedComponentPropertyOverrides(
     const PrefabInstanceRecord& instance,
     const ObjectRecord& sourceComponent,
-    NLS::Engine::Components::Component& liveComponent,
+    NLS::Engine::Component& liveComponent,
     std::vector<PrefabOverrideRecord>& overrides)
 {
-    auto liveRecord = NLS::Engine::Serialize::ObjectGraphSerializer::SerializeObjectRecord(
+    auto liveRecord = NLS::Engine::ObjectGraphSerializer::SerializeObjectRecord(
         liveComponent,
         sourceComponent.id);
 
@@ -559,7 +560,7 @@ void DiscoverMatchedComponentPropertyOverrides(
 
 std::vector<ObjectRecord> SerializeAddedGameObjectSubtree(GameObject& root, const ObjectId& rootId)
 {
-    auto prefab = NLS::Engine::Serialize::ObjectGraphSerializer::SerializePrefab(root);
+    auto prefab = NLS::Engine::ObjectGraphSerializer::SerializePrefab(root);
     std::vector<ObjectRecord> records = std::move(prefab.graph.objects);
     for (auto& record : records)
     {
@@ -568,7 +569,7 @@ std::vector<ObjectRecord> SerializeAddedGameObjectSubtree(GameObject& root, cons
             const auto oldRootId = record.id;
             const auto oldRootLocalIdentifierInFile = record.localIdentifierInFile;
             record.id = rootId;
-            record.localIdentifierInFile = NLS::Engine::Serialize::MakeLocalIdentifierInFile(rootId);
+            record.localIdentifierInFile = NLS::Engine::MakeLocalIdentifierInFile(rootId);
             for (auto& other : records)
             {
                 for (auto& property : other.properties)
@@ -614,127 +615,7 @@ bool SetSerializedRootParent(
     return false;
 }
 
-void RewriteObjectIdValue(
-    PropertyValue& value,
-    int64_t fromFileID,
-    const ObjectIdentifier& toReference,
-    const ObjectId& from,
-    const ObjectId& to)
-{
-    switch (value.GetKind())
-    {
-    case PropertyValue::Kind::OwnedReference:
-        if (value.GetObjectId() == from)
-            value = PropertyValue::OwnedReference(to);
-        break;
-    case PropertyValue::Kind::ObjectReference:
-        if (!value.GetObjectReference().guid.IsValid() &&
-            value.GetObjectReference().localIdentifierInFile == fromFileID)
-        {
-            value = PropertyValue::ObjectReference(toReference);
-        }
-        break;
-    case PropertyValue::Kind::Array:
-    {
-        auto values = value.GetArray();
-        for (auto& item : values)
-            RewriteObjectIdValue(item, fromFileID, toReference, from, to);
-        value = PropertyValue::Array(std::move(values));
-        break;
-    }
-    case PropertyValue::Kind::Object:
-    {
-        auto values = value.GetObject();
-        for (auto& property : values)
-            RewriteObjectIdValue(property.second, fromFileID, toReference, from, to);
-        value = PropertyValue::Object(std::move(values));
-        break;
-    }
-    default:
-        break;
-    }
-}
-
-void RewriteObjectId(ObjectGraphDocument& graph, const ObjectId& from, const ObjectId& to)
-{
-    if (!from.IsValid() || !to.IsValid() || from == to)
-        return;
-
-    const int64_t fromFileID = graph.GetLocalIdentifierInFileForObject(from);
-    if (fromFileID == 0)
-        return;
-
-    const auto toReference = ObjectIdentifier::LocalObject(NLS::Engine::Serialize::MakeLocalIdentifierInFile(to));
-
-    for (auto& record : graph.objects)
-    {
-        if (record.id == from)
-        {
-            record.id = to;
-            record.localIdentifierInFile = toReference.localIdentifierInFile;
-        }
-
-        for (auto& property : record.properties)
-            RewriteObjectIdValue(property.value, fromFileID, toReference, from, to);
-    }
-
-    if (graph.root == from)
-        graph.root = to;
-
-    for (auto& patch : graph.overrides)
-    {
-        if (patch.target == from)
-            patch.target = to;
-        if (patch.object == from)
-            patch.object = to;
-        RewriteObjectIdValue(patch.value, fromFileID, toReference, from, to);
-    }
-}
-
-void CollectExistingObjectIdRewrites(
-    const ObjectGraphDocument& source,
-    const ObjectGraphDocument& saved,
-    const ObjectId& sourceId,
-    const ObjectId& savedId,
-    std::vector<std::pair<ObjectId, ObjectId>>& rewrites)
-{
-    const auto* sourceRecord = FindObjectRecord(source, sourceId);
-    const auto* savedRecord = FindObjectRecord(saved, savedId);
-    if (!sourceRecord || !savedRecord)
-        return;
-
-    rewrites.push_back({savedId, sourceId});
-
-    const auto sourceComponents = ReadOwnedArray(*sourceRecord, "components");
-    const auto savedComponents = ReadOwnedArray(*savedRecord, "components");
-    const auto componentCount = std::min(sourceComponents.size(), savedComponents.size());
-    for (size_t index = 0; index < componentCount; ++index)
-    {
-        const auto* sourceComponent = FindObjectRecord(source, sourceComponents[index]);
-        const auto* savedComponent = FindObjectRecord(saved, savedComponents[index]);
-        if (sourceComponent && savedComponent && sourceComponent->typeName == savedComponent->typeName)
-            rewrites.push_back({savedComponents[index], sourceComponents[index]});
-    }
-
-    const auto sourceChildren = ReadOwnedArray(*sourceRecord, "children");
-    const auto savedChildren = ReadOwnedArray(*savedRecord, "children");
-    const auto childCount = std::min(sourceChildren.size(), savedChildren.size());
-    for (size_t index = 0; index < childCount; ++index)
-        CollectExistingObjectIdRewrites(source, saved, sourceChildren[index], savedChildren[index], rewrites);
-}
-
-void PreserveExistingObjectIdsFromOpenedGraph(
-    ObjectGraphDocument& saved,
-    const ObjectGraphDocument& openedGraph)
-{
-    std::vector<std::pair<ObjectId, ObjectId>> rewrites;
-    CollectExistingObjectIdRewrites(openedGraph, saved, openedGraph.root, saved.root, rewrites);
-
-    for (const auto& rewrite : rewrites)
-        RewriteObjectId(saved, rewrite.first, rewrite.second);
-}
-
-std::string ComponentTypeName(const NLS::Engine::Components::Component& component)
+std::string ComponentTypeName(const NLS::Engine::Component& component)
 {
     return component.GetType().GetName();
 }
@@ -800,12 +681,12 @@ GameObject* CreateLiveGameObjectFromRecord(const ObjectRecord& record)
         ReadStringPropertyValue(record, "tag").value_or(std::string {}));
 }
 
-NLS::Engine::Components::Component* EnsureLiveComponentFromRecord(
+NLS::Engine::Component* EnsureLiveComponentFromRecord(
     GameObject& owner,
     const ObjectRecord& record)
 {
     const auto type = NLS::meta::Type::GetFromName(record.typeName);
-    if (!type.IsValid() || !type.DerivesFrom(NLS_TYPEOF(NLS::Engine::Components::Component)))
+    if (!type.IsValid() || !type.DerivesFrom(NLS_TYPEOF(NLS::Engine::Component)))
         return nullptr;
 
     for (const auto& component : owner.GetComponents())
@@ -817,14 +698,26 @@ NLS::Engine::Components::Component* EnsureLiveComponentFromRecord(
     return owner.AddComponent(type);
 }
 
-NLS::Engine::Components::Component* EnsureLiveComponentFromRecordAtIndex(
+// Reverting a removed component must add a fresh instance even when the owner already has another
+// component of the same type (for example a second Box Collider).
+NLS::Engine::Component* AddLiveComponentFromRecord(
+    GameObject& owner,
+    const ObjectRecord& record)
+{
+    const auto type = NLS::meta::Type::GetFromName(record.typeName);
+    if (!type.IsValid() || !type.DerivesFrom(NLS_TYPEOF(NLS::Engine::Component)))
+        return nullptr;
+    return owner.AddComponent(type);
+}
+
+NLS::Engine::Component* EnsureLiveComponentFromRecordAtIndex(
     GameObject& owner,
     const ObjectRecord& record,
     const size_t index,
-    const std::unordered_set<NLS::Engine::Components::Component*>& consumedComponents)
+    const std::unordered_set<NLS::Engine::Component*>& consumedComponents)
 {
     const auto type = NLS::meta::Type::GetFromName(record.typeName);
-    if (!type.IsValid() || !type.DerivesFrom(NLS_TYPEOF(NLS::Engine::Components::Component)))
+    if (!type.IsValid() || !type.DerivesFrom(NLS_TYPEOF(NLS::Engine::Component)))
         return nullptr;
 
     if (index < owner.GetComponents().size())
@@ -853,13 +746,14 @@ NLS::Engine::Components::Component* EnsureLiveComponentFromRecordAtIndex(
 }
 
 void ApplyDeferredAssetReferenceHintsIfMissing(
-    NLS::Engine::Components::Component& component,
+    NLS::Engine::Component& component,
     const ObjectRecord& record)
 {
-    if (record.typeName == NLS_TYPEOF(NLS::Engine::Components::MeshFilter).GetName() &&
-        component.GetType() == NLS_TYPEOF(NLS::Engine::Components::MeshFilter))
+    if (!record.typeName.empty() &&
+        meta::MakeTypeKey(record.typeName.c_str()) == NLS_TYPEOF(NLS::Engine::MeshFilter).GetKey() &&
+        component.GetType() == NLS_TYPEOF(NLS::Engine::MeshFilter))
     {
-        auto& meshFilter = static_cast<NLS::Engine::Components::MeshFilter&>(component);
+        auto& meshFilter = static_cast<NLS::Engine::MeshFilter&>(component);
         // SetMeshObjectIdentifier clears transient preview meshes; prefab graph tasks keep the canonical path.
         if (!meshFilter.GetModelPath().empty() || meshFilter.HasResolvedTransientMesh())
             return;
@@ -874,10 +768,11 @@ void ApplyDeferredAssetReferenceHintsIfMissing(
         return;
     }
 
-    if (record.typeName == NLS_TYPEOF(NLS::Engine::Components::MeshRenderer).GetName() &&
-        component.GetType() == NLS_TYPEOF(NLS::Engine::Components::MeshRenderer))
+    if (!record.typeName.empty() &&
+        meta::MakeTypeKey(record.typeName.c_str()) == NLS_TYPEOF(NLS::Engine::MeshRenderer).GetKey() &&
+        component.GetType() == NLS_TYPEOF(NLS::Engine::MeshRenderer))
     {
-        auto& meshRenderer = static_cast<NLS::Engine::Components::MeshRenderer&>(component);
+        auto& meshRenderer = static_cast<NLS::Engine::MeshRenderer&>(component);
         const auto materials = ReadPropertyValue(record, "materials");
         if (!materials.has_value() || materials->GetKind() != PropertyValue::Kind::Array)
             return;
@@ -893,7 +788,7 @@ void ApplyDeferredAssetReferenceHintsIfMissing(
             if (value.GetKind() == PropertyValue::Kind::ObjectReference &&
                 value.GetObjectReference().guid.IsValid())
             {
-                path = NLS::Engine::Serialize::ResolveAssetReferencePath(value.GetObjectReference());
+                path = NLS::Engine::ResolveAssetReferencePath(value.GetObjectReference());
             }
 
             if (path.empty() && index < existingPaths.size())
@@ -953,7 +848,7 @@ void CompleteLiveGameObjectSubtreeFromPrefab(
         MakePrefabInstanceObjectId(instanceSeed, sourceRecord.id));
 
     const auto sourceComponents = ReadOwnedArray(sourceRecord, "components");
-    std::unordered_set<NLS::Engine::Components::Component*> consumedComponents;
+    std::unordered_set<NLS::Engine::Component*> consumedComponents;
     for (size_t index = 0u; index < sourceComponents.size(); ++index)
     {
         const auto* componentRecord = FindObjectRecord(graph, sourceComponents[index]);
@@ -979,7 +874,7 @@ void CompleteLiveGameObjectSubtreeFromPrefab(
     // A refresh must reconcile the live instance with the source graph before
     // local overrides are replayed. Leaving unconsumed components here turns a
     // structural override from a temporary undo overlay into permanent state.
-    std::vector<NLS::Engine::Components::Component*> extraComponents;
+    std::vector<NLS::Engine::Component*> extraComponents;
     for (const auto& component : liveObject.GetComponents())
     {
         auto* candidate = component.get();
@@ -1086,7 +981,7 @@ GameObject* FindLiveObjectForSource(
     return nullptr;
 }
 
-NLS::Engine::Components::Component* FindLiveComponentForSource(
+NLS::Engine::Component* FindLiveComponentForSource(
     const PrefabInstanceRecord& instance,
     const ObjectId& sourceComponent)
 {
@@ -1120,7 +1015,7 @@ NLS::Engine::Components::Component* FindLiveComponentForSource(
     return nullptr;
 }
 
-std::vector<NLS::Engine::Components::Component*> FindAddedLiveComponents(
+std::vector<NLS::Engine::Component*> FindAddedLiveComponents(
     const ObjectGraphDocument& sourceGraph,
     const ObjectRecord& sourceOwner,
     GameObject& liveOwner)
@@ -1133,7 +1028,7 @@ std::vector<NLS::Engine::Components::Component*> FindAddedLiveComponents(
             ++remainingSourceComponentTypes[componentRecord->typeName];
     }
 
-    std::vector<NLS::Engine::Components::Component*> addedComponents;
+    std::vector<NLS::Engine::Component*> addedComponents;
     for (const auto& component : liveOwner.GetComponents())
     {
         auto* liveComponent = component.get();
@@ -1200,6 +1095,30 @@ bool RevertLiveStructuralPatch(
         if (!owner || !record)
             return false;
 
+        if (patch.property == "components")
+        {
+            auto* restored = AddLiveComponentFromRecord(*owner, *record);
+            if (!restored)
+                return false;
+            ApplyLiveComponentRecordFields(*restored, *record);
+            ApplyDeferredAssetReferenceHintsIfMissing(*restored, *record);
+            // Restore the component at its source order position; the removal patch has no index.
+            const auto* sourceOwner = FindObjectRecord(sourceGraph, patch.target);
+            if (sourceOwner != nullptr)
+            {
+                const auto sourceComponents = ReadOwnedArray(*sourceOwner, "components");
+                const auto found = std::find(sourceComponents.begin(), sourceComponents.end(), patch.object);
+                if (found != sourceComponents.end() && !owner->GetComponents().empty())
+                {
+                    const size_t destination = (std::min)(
+                        static_cast<size_t>(found - sourceComponents.begin()),
+                        owner->GetComponents().size() - 1u);
+                    owner->MoveComponent(restored, destination);
+                }
+            }
+            return true;
+        }
+
         if (patch.property == "children" && IsGameObjectRecord(*record))
         {
             auto* restored = CreateLiveGameObjectFromRecord(*record);
@@ -1217,7 +1136,7 @@ bool RevertLiveStructuralPatch(
 }
 
 bool ApplyLiveComponentProperty(
-    NLS::Engine::Components::Component& component,
+    NLS::Engine::Component& component,
     const std::string& property,
     const PropertyValue& value)
 {
@@ -1227,11 +1146,11 @@ bool ApplyLiveComponentProperty(
 
     auto componentInstance = NLS::meta::Variant(&component, NLS::meta::variant_policy::WrapObject {});
     const auto fieldType = field.GetType();
-    namespace References = NLS::Engine::Serialize::Internal;
-    if (fieldType.IsArray() && References::IsPPtrTypeName(fieldType.GetArrayType()))
-        return References::ApplyPPtrArrayOrThrow(componentInstance, field, value) == References::PPtrApplyResult::Applied;
-    if (References::IsPPtrTypeName(fieldType))
-        return References::ApplyPPtrValueOrThrow(componentInstance, field, value) == References::PPtrApplyResult::Applied;
+    namespace References = NLS::Engine::Internal;
+    if (fieldType.IsArray() && References::IsObjectRefTypeName(fieldType.GetArrayType()))
+        return References::ApplyObjectRefArrayOrThrow(componentInstance, field, value) == References::ObjectRefApplyResult::Applied;
+    if (References::IsObjectRefTypeName(fieldType))
+        return References::ApplyObjectRefValueOrThrow(componentInstance, field, value) == References::ObjectRefApplyResult::Applied;
 
     auto converted = fieldType.DeserializeJson(NLS::Json(ConvertPropertyValueToJson(value)));
     return converted.IsValid() && field.SetValue(componentInstance, converted);
@@ -1377,7 +1296,7 @@ bool RefreshConnectedInstanceFromPrefab(
     // Undo records use this mapping to distinguish connected instances.
     if (previousRootInstance.has_value() && previousSourceRoot == instance.sourceGraph.root)
         instance.sourceToInstance.emplace(instance.sourceGraph.root, *previousRootInstance);
-    instance.preservedAssetReferences = NLS::Engine::Assets::CollectPrefabAssetReferences(prefab.graph);
+    instance.preservedAssetReferences = NLS::Engine::CollectPrefabAssetReferences(prefab.graph);
     instance.preservedResolvedAssets = prefab.resolvedAssets;
     instance.nestedInstances = BuildNestedInstanceRecords(
         prefab,
@@ -1516,6 +1435,7 @@ void DiscoverChildOverrides(
             sourceOwner.id,
             "children",
             PatchOperation::InsertOwned(sourceOwner.id, "children", objectId, index));
+        record.liveAddedObject = child;
         record.objectRecords = SerializeAddedGameObjectSubtree(*child, objectId);
         if (!SetSerializedRootParent(record.objectRecords, objectId, sourceOwner.id, prefab.graph))
             continue;
@@ -1731,7 +1651,7 @@ bool ApplyRemoveObject(ObjectGraphDocument& graph, const PatchOperation& patch)
         return children;
     }();
 
-    record->state = NLS::Engine::Serialize::ObjectRecordState::Removed;
+    record->state = NLS::Engine::ObjectRecordState::Removed;
     for (const auto& child : ownedChildren)
     {
         PatchOperation childPatch;
@@ -1769,7 +1689,7 @@ bool ApplyOverrideToArtifact(PrefabArtifact& artifact, const PrefabOverrideRecor
         return false;
 
     artifact.graph.overrides.push_back(overrideRecord.patch);
-    artifact.graph.overrides = NLS::Engine::Assets::NormalizePrefabOverridePatches(artifact.graph.overrides);
+    artifact.graph.overrides = NLS::Engine::NormalizePrefabOverridePatches(artifact.graph.overrides);
     return true;
 }
 
@@ -1892,7 +1812,7 @@ void AddLocalPatchOverrides(
 
 void AddValidationDiagnostics(
     PrefabEditorOperationResult& result,
-    const NLS::Engine::Serialize::SerializationDiagnosticList& diagnostics)
+    const NLS::Engine::SerializationDiagnosticList& diagnostics)
 {
     for (const auto& diagnostic : diagnostics.GetItems())
         result.diagnostics.push_back({"prefab-apply-validation-failed", diagnostic.GetMessage()});
@@ -1900,12 +1820,12 @@ void AddValidationDiagnostics(
 
 bool IsNestedPrefabReference(
     const PrefabArtifact& artifact,
-    const NLS::Engine::Serialize::ObjectIdentifier& reference)
+    const NLS::Engine::ObjectIdentifier& reference)
 {
     if (!reference.guid.IsValid())
         return false;
 
-    const NLS::Core::Assets::AssetId assetId(reference.guid);
+    const NLS::Core::AssetId assetId(reference.guid);
     const auto referencePath = std::filesystem::path(reference.filePath).lexically_normal();
     return std::any_of(
         artifact.resolvedAssets.begin(),
@@ -1930,8 +1850,8 @@ bool IsNestedPrefabReference(
 
 std::vector<PrefabInstanceRecord> BuildNestedInstanceRecords(
     const PrefabArtifact& artifact,
-    const std::vector<NLS::Engine::Serialize::ObjectIdentifier>& references,
-    NLS::Core::Assets::AssetId sceneAssetId,
+    const std::vector<NLS::Engine::ObjectIdentifier>& references,
+    NLS::Core::AssetId sceneAssetId,
     GameObject* parentRoot = nullptr)
 {
     std::vector<PrefabInstanceRecord> nested;
@@ -1941,7 +1861,7 @@ std::vector<PrefabInstanceRecord> BuildNestedInstanceRecords(
             continue;
 
         PrefabInstanceRecord record;
-        record.prefabAssetId = NLS::Core::Assets::AssetId(reference.guid);
+        record.prefabAssetId = NLS::Core::AssetId(reference.guid);
         record.sceneAssetId = sceneAssetId;
         record.prefabSubAssetKey = reference.filePath;
         if (parentRoot)
@@ -1957,9 +1877,9 @@ std::vector<PrefabInstanceRecord> BuildNestedInstanceRecords(
 
 bool HasResolvedAssetReference(
     const PrefabArtifact& artifact,
-    const NLS::Engine::Serialize::ObjectIdentifier& reference)
+    const NLS::Engine::ObjectIdentifier& reference)
 {
-    const NLS::Core::Assets::AssetId assetId(reference.guid);
+    const NLS::Core::AssetId assetId(reference.guid);
     const auto referencePath = std::filesystem::path(reference.filePath).lexically_normal();
     for (const auto& resolved : artifact.resolvedAssets)
     {
@@ -2028,7 +1948,7 @@ void AddArtifactDiagnostics(
 }
 
 std::string MakePrefabSourceStateKey(
-    const NLS::Core::Assets::AssetId& assetId,
+    const NLS::Core::AssetId& assetId,
     const std::string& prefabSubAssetKey)
 {
     if (!assetId.IsValid())
@@ -2126,7 +2046,7 @@ bool PrefabInstanceRegistry::RemoveObjectMapping(const GameObject& object)
 }
 
 void PrefabInstanceRegistry::MarkAssetMissing(
-    NLS::Core::Assets::AssetId assetId,
+    NLS::Core::AssetId assetId,
     const bool missing)
 {
     if (!assetId.IsValid())
@@ -2149,7 +2069,7 @@ void PrefabInstanceRegistry::MarkAssetMissing(
 }
 
 void PrefabInstanceRegistry::MarkAssetMissing(
-    NLS::Core::Assets::AssetId assetId,
+    NLS::Core::AssetId assetId,
     const std::string& prefabSubAssetKey,
     const bool missing)
 {
@@ -2164,7 +2084,7 @@ void PrefabInstanceRegistry::MarkAssetMissing(
 }
 
 bool PrefabInstanceRegistry::IsAssetMissing(
-    NLS::Core::Assets::AssetId assetId,
+    NLS::Core::AssetId assetId,
     const std::string& prefabSubAssetKey) const
 {
     const auto key = MakePrefabSourceStateKey(assetId, prefabSubAssetKey);
@@ -2172,7 +2092,7 @@ bool PrefabInstanceRegistry::IsAssetMissing(
 }
 
 void PrefabInstanceRegistry::MarkAssetPendingResources(
-    NLS::Core::Assets::AssetId assetId,
+    NLS::Core::AssetId assetId,
     const bool pending)
 {
     if (!assetId.IsValid())
@@ -2195,7 +2115,7 @@ void PrefabInstanceRegistry::MarkAssetPendingResources(
 }
 
 void PrefabInstanceRegistry::MarkAssetPendingResources(
-    NLS::Core::Assets::AssetId assetId,
+    NLS::Core::AssetId assetId,
     const std::string& prefabSubAssetKey,
     const bool pending)
 {
@@ -2238,7 +2158,7 @@ void PrefabInstanceRegistry::MarkInstancePendingResources(
 }
 
 void PrefabInstanceRegistry::ClearInstancePendingResourcesForPrefab(
-    NLS::Core::Assets::AssetId assetId)
+    NLS::Core::AssetId assetId)
 {
     if (!assetId.IsValid())
         return;
@@ -2271,7 +2191,7 @@ const PrefabInstanceRecord* PrefabInstanceRegistry::FindInstance(const GameObjec
 }
 
 std::vector<PrefabInstanceRecord*> PrefabInstanceRegistry::FindInstancesForPrefab(
-    NLS::Core::Assets::AssetId prefabAssetId,
+    NLS::Core::AssetId prefabAssetId,
     const std::string& prefabSubAssetKey)
 {
     std::vector<PrefabInstanceRecord*> result;
@@ -2326,20 +2246,20 @@ PrefabHierarchyPresentation PrefabInstanceRegistry::GetPresentation(const GameOb
     return presentation;
 }
 
-const NLS::Engine::Serialize::ObjectGraphDocument& PrefabInstanceRecord::SourceGraph() const
+const NLS::Engine::ObjectGraphDocument& PrefabInstanceRecord::SourceGraph() const
 {
     if (sharedSourcePrefab && sharedSourcePrefab->graph.root.IsValid())
         return sharedSourcePrefab->graph;
     return sourceGraph;
 }
 
-const NLS::Engine::Assets::PrefabArtifact* PrefabInstanceRecord::SharedSourcePrefab() const
+const NLS::Engine::PrefabArtifact* PrefabInstanceRecord::SharedSourcePrefab() const
 {
     return sharedSourcePrefab.get();
 }
 
 void PrefabInstanceRecord::UseSharedSourcePrefab(
-    std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact> prefab)
+    std::shared_ptr<const NLS::Engine::PrefabArtifact> prefab)
 {
     sharedSourcePrefab = std::move(prefab);
     if (sharedSourcePrefab)
@@ -2377,11 +2297,11 @@ PrefabEditorOperationResult PrefabEditorWorkflow::CreatePrefabFromSelection(
         return result;
     }
 
-    const auto prefab = NLS::Engine::Serialize::ObjectGraphSerializer::SerializePrefab(*request.selectedRoot);
-    result.prefabSourceText = NLS::Engine::Serialize::ObjectGraphWriter::Write(prefab.graph);
-    auto resolvedAssets = NLS::Engine::Assets::BuildPrefabResolvedAssetsFromReferences(prefab.graph);
+    const auto prefab = NLS::Engine::ObjectGraphSerializer::SerializePrefab(*request.selectedRoot);
+    result.prefabSourceText = NLS::Engine::ObjectGraphWriter::Write(prefab.graph);
+    auto resolvedAssets = NLS::Engine::BuildPrefabResolvedAssetsFromReferences(prefab.graph);
 
-    const auto importResult = NLS::Engine::Assets::ImportPrefabArtifact(
+    const auto importResult = NLS::Engine::ImportPrefabArtifact(
         result.prefabSourceText,
         request.destinationAssetId,
         std::move(resolvedAssets));
@@ -2401,7 +2321,7 @@ PrefabEditorOperationResult PrefabEditorWorkflow::CreatePrefabFromSelection(
 
 PrefabEditorOperationResult PrefabEditorWorkflow::InstantiatePrefab(
     const InstantiatePrefabRequest& request,
-    NLS::Engine::SceneSystem::Scene& scene) const
+    NLS::Engine::Scene& scene) const
 {
     PrefabEditorOperationResult result;
     result.status = PrefabEditorOperationStatus::Rejected;
@@ -2421,11 +2341,11 @@ PrefabEditorOperationResult PrefabEditorWorkflow::InstantiatePrefab(
         return result;
     }
 
-    NLS::Engine::Serialize::LoadPolicy loadPolicy;
+    NLS::Engine::LoadPolicy loadPolicy;
     loadPolicy.deferAssetReferenceResolution = request.deferAssetReferenceResolution;
     loadPolicy.synchronousAssetReferencePrewarm = request.synchronousAssetReferencePrewarm;
     loadPolicy.skipDeferredAssetReferenceCacheLookup = request.skipDeferredAssetReferenceCacheLookup;
-    auto instantiateResult = NLS::Engine::Assets::InstantiatePrefabArtifact(*prefab, scene, loadPolicy);
+    auto instantiateResult = NLS::Engine::InstantiatePrefabArtifact(*prefab, scene, loadPolicy);
     if (instantiateResult.diagnostics.HasErrors())
     {
         result.status = PrefabEditorOperationStatus::Failed;
@@ -2444,7 +2364,7 @@ PrefabEditorOperationResult PrefabEditorWorkflow::InstantiatePrefab(
     instance.sourceByInstanceObject.clear();
     for (const auto& mapping : instantiateResult.sourceByInstanceObject)
         instance.sourceByInstanceObject.emplace(mapping.first, mapping.second);
-    instance.preservedAssetReferences = NLS::Engine::Assets::CollectPrefabAssetReferences(prefab->graph);
+    instance.preservedAssetReferences = NLS::Engine::CollectPrefabAssetReferences(prefab->graph);
     instance.preservedResolvedAssets = prefab->resolvedAssets;
     instance.nestedInstances = BuildNestedInstanceRecords(
         *prefab,
@@ -2467,9 +2387,9 @@ PrefabEditorOperationResult PrefabEditorWorkflow::InstantiatePrefab(
     {
         AddDependencyChange(
             result,
-            NLS::Core::Assets::AssetDependencyChangeKind::Add,
+            NLS::Core::AssetDependencyChangeKind::Add,
             request.sceneAssetId,
-            NLS::Core::Assets::MakePrefabOverrideTargetDependency(
+            NLS::Core::MakePrefabOverrideTargetDependency(
                 request.prefabAssetId,
                 request.prefabSubAssetKey));
     }
@@ -2514,7 +2434,7 @@ PrefabEditorOperationResult PrefabEditorWorkflow::ConnectExistingPrefabInstance(
     instance.generatedReadOnly = prefab->generatedModelPrefab;
     instance.instanceRoot = &root;
     instance.sourceGraph = prefab->graph;
-    instance.preservedAssetReferences = NLS::Engine::Assets::CollectPrefabAssetReferences(prefab->graph);
+    instance.preservedAssetReferences = NLS::Engine::CollectPrefabAssetReferences(prefab->graph);
     instance.preservedResolvedAssets = prefab->resolvedAssets;
     instance.nestedInstances = BuildNestedInstanceRecords(
         *prefab,
@@ -2542,9 +2462,9 @@ PrefabEditorOperationResult PrefabEditorWorkflow::ConnectExistingPrefabInstance(
     {
         AddDependencyChange(
             result,
-            NLS::Core::Assets::AssetDependencyChangeKind::Add,
+            NLS::Core::AssetDependencyChangeKind::Add,
             request.sceneAssetId,
-            NLS::Core::Assets::MakePrefabOverrideTargetDependency(
+            NLS::Core::MakePrefabOverrideTargetDependency(
                 request.prefabAssetId,
                 request.prefabSubAssetKey));
     }
@@ -2553,7 +2473,7 @@ PrefabEditorOperationResult PrefabEditorWorkflow::ConnectExistingPrefabInstance(
 }
 
 std::vector<PrefabOverrideRecord> PrefabEditorWorkflow::DiscoverOverrides(
-    const NLS::Engine::Assets::PrefabArtifact& prefab,
+    const NLS::Engine::PrefabArtifact& prefab,
     const PrefabInstanceRecord& instance) const
 {
     std::vector<PrefabOverrideRecord> overrides;
@@ -2570,7 +2490,7 @@ std::vector<PrefabOverrideRecord> PrefabEditorWorkflow::DiscoverOverrides(
 }
 
 std::vector<PrefabOverrideRecord> PrefabEditorWorkflow::DiscoverOverridesForObject(
-    const NLS::Engine::Assets::PrefabArtifact& prefab,
+    const NLS::Engine::PrefabArtifact& prefab,
     const PrefabInstanceRecord& instance,
     NLS::Engine::GameObject& liveObject,
     const bool includeStoredLocalPatches) const
@@ -2615,14 +2535,14 @@ std::vector<PrefabOverrideRecord> PrefabEditorWorkflow::DiscoverOverridesForObje
 }
 
 PrefabEditorOperationResult PrefabEditorWorkflow::ApplySelectedOverride(
-    NLS::Engine::Assets::PrefabArtifact& prefab,
+    NLS::Engine::PrefabArtifact& prefab,
     const PrefabOverrideRecord& overrideRecord) const
 {
     return ApplyAllOverrides(prefab, {overrideRecord});
 }
 
 PrefabEditorOperationResult PrefabEditorWorkflow::ApplyAllOverrides(
-    NLS::Engine::Assets::PrefabArtifact& prefab,
+    NLS::Engine::PrefabArtifact& prefab,
     const std::vector<PrefabOverrideRecord>& overrides) const
 {
     PrefabEditorOperationResult result;
@@ -2652,23 +2572,23 @@ PrefabEditorOperationResult PrefabEditorWorkflow::ApplyAllOverrides(
     result.artifact = prefab;
     AddDependencyRefreshRequest(
         result,
-        NLS::Core::Assets::MakePrefabBaseDependency(prefab.assetId, {}));
+        NLS::Core::MakePrefabBaseDependency(prefab.assetId, {}));
     AddDependencyRefreshRequest(
         result,
-        NLS::Core::Assets::MakeNestedPrefabDependency(prefab.assetId, {}));
+        NLS::Core::MakeNestedPrefabDependency(prefab.assetId, {}));
     AddDependencyRefreshRequest(
         result,
-        NLS::Core::Assets::MakePrefabOverrideTargetDependency(prefab.assetId, {}));
+        NLS::Core::MakePrefabOverrideTargetDependency(prefab.assetId, {}));
     AddDependencyRefreshRequest(
         result,
-        {NLS::Core::Assets::AssetDependencyKind::SourceAssetGuid, prefab.assetId.ToString(), {}});
+        {NLS::Core::AssetDependencyKind::SourceAssetGuid, prefab.assetId.ToString(), {}});
     result.status = PrefabEditorOperationStatus::Committed;
     return result;
 }
 
 PrefabEditorOperationResult PrefabEditorWorkflow::RevertSelectedOverride(
     PrefabInstanceRecord& instance,
-    const NLS::Engine::Serialize::PatchOperation& patch) const
+    const NLS::Engine::PatchOperation& patch) const
 {
     PrefabEditorOperationResult result;
     result.status = PrefabEditorOperationStatus::Rejected;
@@ -2722,7 +2642,7 @@ PrefabEditorOperationResult PrefabEditorWorkflow::RevertSelectedOverride(
     {
         AddDependencyRefreshRequest(
             result,
-            {NLS::Core::Assets::AssetDependencyKind::SourceAssetGuid, instance.sceneAssetId.ToString(), {}});
+            {NLS::Core::AssetDependencyKind::SourceAssetGuid, instance.sceneAssetId.ToString(), {}});
     }
     result.status = PrefabEditorOperationStatus::Committed;
     return result;
@@ -2761,7 +2681,7 @@ PrefabEditorOperationResult PrefabEditorWorkflow::RevertAllOverrides(PrefabInsta
     {
         AddDependencyRefreshRequest(
             result,
-            {NLS::Core::Assets::AssetDependencyKind::SourceAssetGuid, instance.sceneAssetId.ToString(), {}});
+            {NLS::Core::AssetDependencyKind::SourceAssetGuid, instance.sceneAssetId.ToString(), {}});
     }
     result.status = PrefabEditorOperationStatus::Committed;
     return result;
@@ -2769,7 +2689,7 @@ PrefabEditorOperationResult PrefabEditorWorkflow::RevertAllOverrides(PrefabInsta
 
 PrefabEditorOperationResult PrefabEditorWorkflow::RefreshConnectedInstance(
     PrefabInstanceRecord& instance,
-    const NLS::Engine::Assets::PrefabArtifact& prefab) const
+    const NLS::Engine::PrefabArtifact& prefab) const
 {
     PrefabEditorOperationResult result;
     result.status = PrefabEditorOperationStatus::Rejected;
@@ -2796,6 +2716,675 @@ PrefabEditorOperationResult PrefabEditorWorkflow::RefreshConnectedInstance(
     return result;
 }
 
+PrefabEditorOperationResult PrefabEditorWorkflow::RecordPrefabInstancePropertyModifications(
+    PrefabInstanceRecord& instance,
+    const NLS::Engine::PrefabArtifact& prefab) const
+{
+    PrefabEditorOperationResult result;
+    result.status = PrefabEditorOperationStatus::Rejected;
+    if (!instance.instanceRoot)
+    {
+        AddDiagnostic(
+            result,
+            "prefab-record-modifications-instance-root-missing",
+            "Recording prefab property modifications requires a live instance root object.");
+        return result;
+    }
+
+    const auto samePatchIdentity = [](const NLS::Engine::PatchOperation& left,
+                                      const NLS::Engine::PatchOperation& right)
+    {
+        return left.type == right.type && left.target == right.target && left.property == right.property && left.object == right.object && left.index == right.index && left.hasIndex == right.hasIndex;
+    };
+
+    // Discovery already merges the live diff with stored local patches, with
+    // the live diff first, so first-wins identity de-duplication keeps the
+    // current live value authoritative for a given target and property.
+    std::vector<NLS::Engine::PatchOperation> patches;
+    for (const auto& overrideRecord : DiscoverOverrides(prefab, instance))
+    {
+        bool duplicate = false;
+        for (const auto& existing : patches)
+        {
+            if (samePatchIdentity(existing, overrideRecord.patch))
+            {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate)
+            patches.push_back(overrideRecord.patch);
+    }
+
+    instance.localPatches = std::move(patches);
+    result.instance = instance;
+    result.status = PrefabEditorOperationStatus::Committed;
+    return result;
+}
+
+PrefabEditorOperationResult PrefabEditorWorkflow::SetPrefabInstancePropertyModifications(
+    PrefabInstanceRecord& instance,
+    const NLS::Engine::PrefabArtifact& prefab,
+    const std::vector<NLS::Engine::PrefabPropertyModification>& modifications) const
+{
+    instance.localPatches.clear();
+    instance.localPatches.reserve(modifications.size());
+    for (const auto& modification : modifications)
+    {
+        auto patch = modification.patch;
+        if (!patch.target.IsValid())
+            patch.target = modification.sourceObject;
+        if (patch.property.empty())
+            patch.property = modification.propertyPath;
+        instance.localPatches.push_back(std::move(patch));
+    }
+    return RefreshConnectedInstance(instance, prefab);
+}
+
+PrefabEditorOperationResult PrefabEditorWorkflow::RemoveUnusedOverrides(
+    PrefabInstanceRecord& instance,
+    const NLS::Engine::PrefabArtifact& currentPrefab) const
+{
+    PrefabEditorOperationResult result;
+    result.status = PrefabEditorOperationStatus::Rejected;
+    if (!instance.instanceRoot)
+    {
+        AddDiagnostic(
+            result,
+            "prefab-remove-unused-instance-root-missing",
+            "Removing unused prefab overrides requires a live instance root object.");
+        return result;
+    }
+
+    const auto beforeCount = instance.localPatches.size();
+    std::erase_if(
+        instance.localPatches,
+        [&currentPrefab](const NLS::Engine::PatchOperation& patch)
+        {
+            return !ContainsObjectRecord(currentPrefab.graph, patch.target);
+        });
+    const auto removedCount = beforeCount - instance.localPatches.size();
+    if (removedCount > 0)
+    {
+        AddDiagnostic(
+            result,
+            "prefab-unused-overrides-removed",
+            "Removed " + std::to_string(removedCount) + " prefab override(s) whose source object no longer exists in the source prefab.");
+    }
+
+    result.instance = instance;
+    result.status = PrefabEditorOperationStatus::Committed;
+    return result;
+}
+
+namespace
+{
+struct HierarchyTransferOptions
+{
+    bool recordPropertyOverrides = true;
+    bool keepAddedComponents = true;
+    bool keepRemovedComponents = true;
+    bool keepAddedGameObjects = true;
+    bool keepRemovedGameObjects = true;
+    bool changeRootNameToAssetName = true;
+};
+
+struct PrefabTransferPlan
+{
+    std::vector<std::pair<const NLS::Engine::ObjectRecord*, const NLS::Engine::ObjectRecord*>> gameObjectMatches;
+    std::vector<std::pair<const NLS::Engine::ObjectRecord*, const NLS::Engine::ObjectRecord*>> componentMatches;
+    std::vector<std::tuple<const NLS::Engine::ObjectRecord*, const NLS::Engine::ObjectRecord*, size_t>> extraGameObjects;
+    std::vector<std::tuple<const NLS::Engine::ObjectRecord*, const NLS::Engine::ObjectRecord*, size_t>> extraComponents;
+    std::vector<std::pair<const NLS::Engine::ObjectRecord*, const NLS::Engine::ObjectRecord*>> removedGameObjects;
+    std::vector<std::pair<const NLS::Engine::ObjectRecord*, const NLS::Engine::ObjectRecord*>> removedComponents;
+};
+
+std::string TransferRecordName(const NLS::Engine::ObjectRecord& record)
+{
+    return ReadStringPropertyValue(record, "name").value_or(record.debugName);
+}
+
+void CollectHierarchyTransferMatches(
+    const NLS::Engine::ObjectGraphDocument& snapshotGraph,
+    const NLS::Engine::ObjectGraphDocument& sourceGraph,
+    const NLS::Engine::ObjectRecord& snapshotRecord,
+    const NLS::Engine::ObjectRecord& sourceRecord,
+    PrefabTransferPlan& plan)
+{
+    plan.gameObjectMatches.emplace_back(&snapshotRecord, &sourceRecord);
+
+    const auto snapshotComponents = ReadOwnedArray(snapshotRecord, "components");
+    const auto sourceComponents = ReadOwnedArray(sourceRecord, "components");
+    std::unordered_set<NLS::Engine::ObjectId> consumedSnapshotComponents;
+    for (const auto& sourceComponentId : sourceComponents)
+    {
+        const auto* sourceComponent = FindObjectRecord(sourceGraph, sourceComponentId);
+        if (!sourceComponent)
+            continue;
+
+        const NLS::Engine::ObjectRecord* matchedSnapshot = nullptr;
+        for (const auto& snapshotComponentId : snapshotComponents)
+        {
+            if (consumedSnapshotComponents.contains(snapshotComponentId))
+                continue;
+            const auto* candidate = FindObjectRecord(snapshotGraph, snapshotComponentId);
+            if (candidate && candidate->typeName == sourceComponent->typeName)
+            {
+                matchedSnapshot = candidate;
+                consumedSnapshotComponents.insert(snapshotComponentId);
+                break;
+            }
+        }
+
+        if (matchedSnapshot)
+            plan.componentMatches.emplace_back(matchedSnapshot, sourceComponent);
+        else
+            plan.removedComponents.emplace_back(sourceComponent, &sourceRecord);
+    }
+    for (size_t index = 0; index < snapshotComponents.size(); ++index)
+    {
+        if (consumedSnapshotComponents.contains(snapshotComponents[index]))
+            continue;
+        if (const auto* snapshotComponent = FindObjectRecord(snapshotGraph, snapshotComponents[index]))
+            plan.extraComponents.emplace_back(snapshotComponent, &snapshotRecord, index);
+    }
+
+    const auto snapshotChildren = ReadOwnedArray(snapshotRecord, "children");
+    const auto sourceChildren = ReadOwnedArray(sourceRecord, "children");
+    std::unordered_set<NLS::Engine::ObjectId> consumedSnapshotChildren;
+    for (const auto& sourceChildId : sourceChildren)
+    {
+        const auto* sourceChild = FindObjectRecord(sourceGraph, sourceChildId);
+        if (!sourceChild || !IsGameObjectRecord(*sourceChild))
+            continue;
+
+        const auto sourceChildName = TransferRecordName(*sourceChild);
+        const auto sourceChildTag = ReadStringPropertyValue(*sourceChild, "tag").value_or(std::string{});
+        const NLS::Engine::ObjectRecord* matchedSnapshot = nullptr;
+        for (const auto& snapshotChildId : snapshotChildren)
+        {
+            if (consumedSnapshotChildren.contains(snapshotChildId))
+                continue;
+            const auto* candidate = FindObjectRecord(snapshotGraph, snapshotChildId);
+            if (!candidate || !IsGameObjectRecord(*candidate))
+                continue;
+            const auto candidateTag = ReadStringPropertyValue(*candidate, "tag").value_or(std::string{});
+            if (TransferRecordName(*candidate) == sourceChildName && (sourceChildTag.empty() || candidateTag == sourceChildTag))
+            {
+                matchedSnapshot = candidate;
+                consumedSnapshotChildren.insert(snapshotChildId);
+                break;
+            }
+        }
+
+        if (matchedSnapshot)
+            CollectHierarchyTransferMatches(snapshotGraph, sourceGraph, *matchedSnapshot, *sourceChild, plan);
+        else
+            plan.removedGameObjects.emplace_back(sourceChild, &sourceRecord);
+    }
+    for (size_t index = 0; index < snapshotChildren.size(); ++index)
+    {
+        if (consumedSnapshotChildren.contains(snapshotChildren[index]))
+            continue;
+        if (const auto* snapshotChild = FindObjectRecord(snapshotGraph, snapshotChildren[index]))
+            plan.extraGameObjects.emplace_back(snapshotChild, &snapshotRecord, index);
+    }
+}
+
+bool IsStructuralTransferProperty(const std::string& propertyName)
+{
+    return propertyName == "components" || propertyName == "children" || propertyName == "nestedPrefab" || propertyName == "basePrefab";
+}
+
+void CollectTransferredPropertyPatches(
+    const PrefabTransferPlan& plan,
+    std::vector<NLS::Engine::PatchOperation>& patches)
+{
+    const auto collectFromPair = [&patches](
+                                     const NLS::Engine::ObjectRecord& snapshotRecord,
+                                     const NLS::Engine::ObjectRecord& sourceRecord)
+    {
+        for (const auto& property : snapshotRecord.properties)
+        {
+            if (IsStructuralTransferProperty(property.name))
+                continue;
+            const auto* sourceProperty = FindProperty(sourceRecord, property.name);
+            if (sourceProperty && PropertyValuesEqual(sourceProperty->value, property.value))
+                continue;
+            patches.push_back(NLS::Engine::PatchOperation::ReplaceProperty(
+                sourceRecord.id, property.name, property.value));
+        }
+    };
+
+    for (const auto& [snapshotRecord, sourceRecord] : plan.gameObjectMatches)
+        collectFromPair(*snapshotRecord, *sourceRecord);
+    for (const auto& [snapshotRecord, sourceRecord] : plan.componentMatches)
+        collectFromPair(*snapshotRecord, *sourceRecord);
+}
+
+std::unordered_map<const NLS::Engine::ObjectRecord*, NLS::Engine::GameObject*> MatchLiveToSnapshotGraph(
+    NLS::Engine::GameObject& liveRoot,
+    const NLS::Engine::ObjectGraphDocument& snapshotGraph,
+    const NLS::Engine::ObjectRecord& snapshotRoot)
+{
+    std::unordered_map<const NLS::Engine::ObjectRecord*, NLS::Engine::GameObject*> matched;
+    std::vector<std::pair<const NLS::Engine::ObjectRecord*, NLS::Engine::GameObject*>> pending;
+    pending.emplace_back(&snapshotRoot, &liveRoot);
+    while (!pending.empty())
+    {
+        const auto [snapshotRecord, liveObject] = pending.back();
+        pending.pop_back();
+        matched.emplace(snapshotRecord, liveObject);
+
+        std::unordered_set<NLS::Engine::GameObject*> consumedChildren;
+        for (const auto& childId : ReadOwnedArray(*snapshotRecord, "children"))
+        {
+            const auto* childRecord = FindObjectRecord(snapshotGraph, childId);
+            if (!childRecord || !IsGameObjectRecord(*childRecord))
+                continue;
+            auto* liveChild = FindLiveChildForSourceRecord(*liveObject, *childRecord, consumedChildren);
+            if (!liveChild)
+                continue;
+            consumedChildren.insert(liveChild);
+            pending.emplace_back(childRecord, liveChild);
+        }
+    }
+    return matched;
+}
+
+void DestroyLiveObjectForTransfer(NLS::Engine::GameObject& object)
+{
+    if (auto* scene = object.GetScene())
+        scene->DestroyGameObject(object);
+    else
+        object.MarkAsDestroy();
+}
+
+const NLS::Engine::ObjectRecord* FindTransferSourceForSnapshot(
+    const PrefabTransferPlan& plan,
+    const NLS::Engine::ObjectRecord& snapshotRecord,
+    const bool component)
+{
+    const auto& matches = component ? plan.componentMatches : plan.gameObjectMatches;
+    for (const auto& [snapshot, source] : matches)
+    {
+        if (snapshot == &snapshotRecord)
+            return source;
+    }
+    return nullptr;
+}
+
+NLS::Engine::Component* AddComponentFromRecordForTransfer(
+    NLS::Engine::GameObject& owner,
+    const NLS::Engine::ObjectRecord& record)
+{
+    const auto type = NLS::meta::Type::GetFromName(record.typeName);
+    if (!type.IsValid() || !type.DerivesFrom(NLS_TYPEOF(NLS::Engine::Component)))
+        return nullptr;
+    return owner.AddComponent(type);
+}
+
+bool ConnectLiveSubtreeByHierarchyTransfer(
+    const NLS::Engine::PrefabArtifact& prefab,
+    NLS::Engine::GameObject& root,
+    PrefabInstanceRecord& instance,
+    const NLS::Engine::ObjectGraphDocument& snapshotGraph,
+    const HierarchyTransferOptions& options)
+{
+    const auto* sourceRoot = FindObjectRecord(prefab.graph, prefab.graph.root);
+    const auto* snapshotRoot = FindObjectRecord(snapshotGraph, snapshotGraph.root);
+    if (!sourceRoot || !snapshotRoot || !IsGameObjectRecord(*sourceRoot))
+        return false;
+
+    PrefabTransferPlan plan;
+    CollectHierarchyTransferMatches(snapshotGraph, prefab.graph, *snapshotRoot, *sourceRoot, plan);
+
+    const auto snapshotToLive = MatchLiveToSnapshotGraph(root, snapshotGraph, *snapshotRoot);
+    struct ExtraLiveRoot
+    {
+        NLS::Engine::GameObject* live = nullptr;
+        NLS::Engine::GameObject* parentLive = nullptr;
+        const NLS::Engine::ObjectRecord* snapshotRecord = nullptr;
+        const NLS::Engine::ObjectRecord* snapshotParent = nullptr;
+        size_t index = 0;
+    };
+    std::vector<ExtraLiveRoot> extraLiveRoots;
+    for (const auto& [snapshotRecord, snapshotParent, index] : plan.extraGameObjects)
+    {
+        const auto liveFound = snapshotToLive.find(snapshotRecord);
+        const auto parentFound = snapshotToLive.find(snapshotParent);
+        if (liveFound == snapshotToLive.end() || parentFound == snapshotToLive.end())
+            continue;
+        extraLiveRoots.push_back({liveFound->second, parentFound->second, snapshotRecord, snapshotParent, index});
+    }
+
+    std::vector<NLS::Engine::PatchOperation> patches;
+    if (options.recordPropertyOverrides)
+        CollectTransferredPropertyPatches(plan, patches);
+
+    instance.sourceGraph = prefab.graph;
+    instance.sourceToInstance.clear();
+    instance.sourceByInstanceObject.clear();
+    instance.preservedAssetReferences = NLS::Engine::CollectPrefabAssetReferences(prefab.graph);
+    instance.preservedResolvedAssets = prefab.resolvedAssets;
+
+    CompleteLiveGameObjectSubtreeFromPrefab(prefab.graph, *sourceRoot, root, instance);
+
+    if (options.changeRootNameToAssetName && !options.recordPropertyOverrides)
+        root.SetName(TransferRecordName(*sourceRoot));
+
+    for (const auto& patch : patches)
+    {
+        if (!ApplyLiveLocalPatch(instance, patch))
+            return false;
+    }
+
+    if (options.keepRemovedGameObjects)
+    {
+        for (const auto& [sourceRecord, sourceParent] : plan.removedGameObjects)
+        {
+            auto* live = FindLiveObjectForSource(instance, sourceRecord->id);
+            if (live && live != &root)
+                DestroyLiveObjectForTransfer(*live);
+            patches.push_back(NLS::Engine::PatchOperation::RemoveOwned(
+                sourceParent->id, "children", sourceRecord->id));
+        }
+    }
+    if (options.keepRemovedComponents)
+    {
+        for (const auto& [sourceRecord, sourceOwner] : plan.removedComponents)
+        {
+            auto* owner = FindLiveObjectForSource(instance, sourceOwner->id);
+            auto* component = FindLiveComponentForSource(instance, sourceRecord->id);
+            if (owner && component)
+                owner->RemoveComponent(component);
+            patches.push_back(NLS::Engine::PatchOperation::RemoveOwned(
+                sourceOwner->id, "components", sourceRecord->id));
+        }
+    }
+
+    if (options.keepAddedGameObjects)
+    {
+        for (const auto& extra : extraLiveRoots)
+        {
+            if (extra.live && extra.parentLive && extra.live->GetParent() != extra.parentLive)
+                extra.live->SetParent(*extra.parentLive);
+        }
+
+        // Restore snapshot sibling order on every parent that gained extras.
+        std::unordered_set<NLS::Engine::GameObject*> affectedParents;
+        for (const auto& extra : extraLiveRoots)
+        {
+            if (extra.parentLive)
+                affectedParents.insert(extra.parentLive);
+        }
+        for (auto* parentLive : affectedParents)
+        {
+            const auto* snapshotParent = instance.sourceByInstanceObject.contains(parentLive) ? FindObjectRecord(
+                                                                                                    snapshotGraph,
+                                                                                                    [&]
+                                                                                                    {
+                                                                                                        for (const auto& [snapshotRecord, live] : snapshotToLive)
+                                                                                                        {
+                                                                                                            if (live == parentLive)
+                                                                                                                return snapshotRecord->id;
+                                                                                                        }
+                                                                                                        return NLS::Engine::ObjectId{};
+                                                                                                    }()) :
+                                                                                                nullptr;
+            if (!snapshotParent)
+                continue;
+
+            std::vector<NLS::Engine::GameObject*> desired;
+            for (const auto& childId : ReadOwnedArray(*snapshotParent, "children"))
+            {
+                const auto* childRecord = FindObjectRecord(snapshotGraph, childId);
+                const auto found = childRecord ? snapshotToLive.find(childRecord) : snapshotToLive.end();
+                if (found != snapshotToLive.end() && found->second && found->second->GetParent() == parentLive)
+                {
+                    desired.push_back(found->second);
+                }
+            }
+            for (auto* child : parentLive->GetChildren())
+            {
+                if (child && std::find(desired.begin(), desired.end(), child) == desired.end())
+                    desired.push_back(child);
+            }
+            auto& liveChildren = parentLive->GetChildren();
+            liveChildren.clear();
+            liveChildren.insert(liveChildren.end(), desired.begin(), desired.end());
+        }
+
+        for (const auto& extra : extraLiveRoots)
+        {
+            const auto* sourceParent = FindTransferSourceForSnapshot(plan, *extra.snapshotParent, false);
+            if (!sourceParent)
+                continue;
+            patches.push_back(NLS::Engine::PatchOperation::InsertOwned(
+                sourceParent->id,
+                "children",
+                MakeAddedObjectId(
+                    instance, "children", extra.snapshotRecord->debugName, extra.snapshotRecord->debugName, extra.index),
+                extra.index));
+        }
+    }
+    else
+    {
+        for (const auto& extra : extraLiveRoots)
+        {
+            if (extra.live && extra.live != &root)
+                DestroyLiveObjectForTransfer(*extra.live);
+        }
+    }
+
+    if (options.keepAddedComponents)
+    {
+        for (const auto& [snapshotRecord, snapshotOwner, index] : plan.extraComponents)
+        {
+            const auto ownerFound = snapshotToLive.find(snapshotOwner);
+            if (ownerFound == snapshotToLive.end() || !ownerFound->second)
+                continue;
+            auto* component = AddComponentFromRecordForTransfer(*ownerFound->second, *snapshotRecord);
+            if (!component)
+                continue;
+            ApplyLiveComponentRecordFields(*component, *snapshotRecord);
+            if (!ownerFound->second->GetComponents().empty())
+            {
+                ownerFound->second->MoveComponent(
+                    component,
+                    (std::min)(index, ownerFound->second->GetComponents().size() - 1u));
+            }
+            if (const auto* sourceOwner = FindTransferSourceForSnapshot(plan, *snapshotOwner, false))
+            {
+                patches.push_back(NLS::Engine::PatchOperation::InsertOwned(
+                    sourceOwner->id,
+                    "components",
+                    MakeAddedObjectId(
+                        instance, "components", snapshotRecord->typeName, snapshotRecord->typeName, index),
+                    index));
+            }
+        }
+    }
+
+    instance.localPatches = std::move(patches);
+    return true;
+}
+} // namespace
+
+PrefabEditorOperationResult PrefabEditorWorkflow::ReplacePrefabInstance(
+    PrefabInstanceRecord& instance,
+    const ReplacePrefabInstanceRequest& request,
+    const PrefabReplaceSettings& settings) const
+{
+    PrefabEditorOperationResult result;
+    result.status = PrefabEditorOperationStatus::Rejected;
+
+    if (!instance.instanceRoot)
+    {
+        AddDiagnostic(result, "prefab-replace-instance-root-missing", "Replacing a prefab instance requires a live root object.");
+        return result;
+    }
+    if (!request.newPrefab)
+    {
+        AddDiagnostic(result, "prefab-replace-missing-artifact", "Replacing a prefab instance requires a replacement prefab artifact.");
+        return result;
+    }
+    if (!request.newPrefabAssetId.IsValid())
+    {
+        AddDiagnostic(result, "prefab-replace-invalid-asset-id", "Replacing a prefab instance requires a valid replacement asset id.");
+        return result;
+    }
+
+    const auto validation = request.newPrefab->Validate();
+    if (validation.HasErrors())
+    {
+        result.status = PrefabEditorOperationStatus::Failed;
+        AddSerializationDiagnostics(result, validation);
+        return result;
+    }
+
+    const auto snapshot = NLS::Engine::ObjectGraphSerializer::SerializePrefab(*instance.instanceRoot);
+    const auto previousAssetId = instance.prefabAssetId;
+    const auto previousSubAssetKey = instance.prefabSubAssetKey;
+
+    instance.UseSharedSourcePrefab(nullptr);
+    instance.prefabAssetId = request.newPrefabAssetId;
+    instance.prefabSubAssetKey = request.newPrefabSubAssetKey;
+    instance.generatedReadOnly = request.newPrefab->generatedModelPrefab;
+    instance.unpacked = false;
+
+    const HierarchyTransferOptions options{
+        settings.keepPropertyOverrides,
+        settings.keepAddedComponents,
+        settings.keepRemovedComponents,
+        settings.keepAddedGameObjects,
+        settings.keepRemovedGameObjects,
+        settings.changeRootNameToAssetName};
+    if (!ConnectLiveSubtreeByHierarchyTransfer(
+            *request.newPrefab, *instance.instanceRoot, instance, snapshot.graph, options))
+    {
+        result.status = PrefabEditorOperationStatus::Failed;
+        AddDiagnostic(
+            result,
+            "prefab-replace-connect-failed",
+            "The existing instance could not be reconnected to the replacement prefab by hierarchy.");
+        return result;
+    }
+
+    instance.nestedInstances = BuildNestedInstanceRecords(
+        *request.newPrefab,
+        instance.preservedAssetReferences,
+        instance.sceneAssetId,
+        instance.instanceRoot);
+
+    if (instance.sceneAssetId.IsValid())
+    {
+        if (previousAssetId.IsValid())
+        {
+            AddDependencyChange(
+                result,
+                NLS::Core::AssetDependencyChangeKind::Remove,
+                instance.sceneAssetId,
+                NLS::Core::MakePrefabOverrideTargetDependency(previousAssetId, previousSubAssetKey));
+        }
+        AddDependencyChange(
+            result,
+            NLS::Core::AssetDependencyChangeKind::Add,
+            instance.sceneAssetId,
+            NLS::Core::MakePrefabOverrideTargetDependency(
+                request.newPrefabAssetId, request.newPrefabSubAssetKey));
+    }
+
+    result.instance = instance;
+    result.status = PrefabEditorOperationStatus::Committed;
+    return result;
+}
+
+PrefabEditorOperationResult PrefabEditorWorkflow::ConvertToPrefabInstance(
+    const ConvertToPrefabInstanceRequest& request,
+    const PrefabConvertSettings& settings) const
+{
+    PrefabEditorOperationResult result;
+    result.status = PrefabEditorOperationStatus::Rejected;
+
+    if (!request.root)
+    {
+        AddDiagnostic(result, "prefab-convert-root-missing", "Converting a plain object to a prefab instance requires a live root object.");
+        return result;
+    }
+    if (!request.prefab)
+    {
+        AddDiagnostic(result, "prefab-convert-missing-artifact", "Converting a plain object to a prefab instance requires a prefab artifact.");
+        return result;
+    }
+    if (!request.prefabAssetId.IsValid())
+    {
+        AddDiagnostic(result, "prefab-convert-invalid-asset-id", "Converting a plain object to a prefab instance requires a valid prefab asset id.");
+        return result;
+    }
+
+    const auto validation = request.prefab->Validate();
+    if (validation.HasErrors())
+    {
+        result.status = PrefabEditorOperationStatus::Failed;
+        AddSerializationDiagnostics(result, validation);
+        return result;
+    }
+
+    const auto snapshot = NLS::Engine::ObjectGraphSerializer::SerializePrefab(*request.root);
+
+    PrefabInstanceRecord instance;
+    instance.prefabAssetId = request.prefabAssetId;
+    instance.sceneAssetId = request.sceneAssetId;
+    instance.prefabSubAssetKey = request.prefabSubAssetKey;
+    instance.generatedReadOnly = request.prefab->generatedModelPrefab;
+    instance.instanceRoot = request.root;
+
+    const HierarchyTransferOptions options{
+        settings.recordPropertyOverridesOfMatches,
+        settings.componentsNotMatchedBecomesOverride,
+        settings.recordPropertyOverridesOfMatches,
+        settings.gameObjectsNotMatchedBecomesOverride,
+        settings.recordPropertyOverridesOfMatches,
+        settings.changeRootNameToAssetName};
+    if (!ConnectLiveSubtreeByHierarchyTransfer(
+            *request.prefab, *request.root, instance, snapshot.graph, options))
+    {
+        result.status = PrefabEditorOperationStatus::Failed;
+        AddDiagnostic(
+            result,
+            "prefab-convert-connect-failed",
+            "The plain object could not be connected to the prefab by hierarchy.");
+        return result;
+    }
+
+    instance.nestedInstances = BuildNestedInstanceRecords(
+        *request.prefab,
+        instance.preservedAssetReferences,
+        request.sceneAssetId,
+        instance.instanceRoot);
+
+    InstantiatePrefabRequest publishRequest;
+    publishRequest.prefabAssetId = request.prefabAssetId;
+    publishRequest.prefabSubAssetKey = request.prefabSubAssetKey;
+    publishRequest.sceneAssetId = request.sceneAssetId;
+    publishRequest.prefabAssetPath = request.prefabAssetPath;
+    PublishResidentPreviewForLiveInstance(publishRequest, *request.prefab, instance.sourceByInstanceObject);
+
+    if (request.sceneAssetId.IsValid())
+    {
+        AddDependencyChange(
+            result,
+            NLS::Core::AssetDependencyChangeKind::Add,
+            request.sceneAssetId,
+            NLS::Core::MakePrefabOverrideTargetDependency(request.prefabAssetId, request.prefabSubAssetKey));
+    }
+
+    result.instance = std::move(instance);
+    result.status = PrefabEditorOperationStatus::Committed;
+    return result;
+}
+
 PrefabEditorOperationResult PrefabEditorWorkflow::OpenPrefabStage(const OpenPrefabStageRequest& request) const
 {
     PrefabEditorOperationResult result;
@@ -2813,19 +3402,19 @@ PrefabEditorOperationResult PrefabEditorWorkflow::OpenPrefabStage(const OpenPref
         return result;
     }
 
-    std::optional<NLS::Base::Profiling::PerformanceStageScope> openStageScope;
-    if (NLS::Base::Profiling::PerformanceStageScope::GetActiveStats() != nullptr)
+    std::optional<NLS::Base::PerformanceStageScope> openStageScope;
+    if (NLS::Base::PerformanceStageScope::GetActiveStats() != nullptr)
     {
         openStageScope.emplace(
-            NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+            NLS::Base::PerformanceStageDomain::Prefab,
             "OpenStage",
-            NLS::Base::Profiling::PerformanceStageThread::Main);
+            NLS::Base::PerformanceStageThread::Main);
         openStageScope->AddCounter("objectCount", request.prefab->graph.objects.size());
         openStageScope->AddCounter("instantiationGraphCopyCount", 0u);
     }
 
-    auto stageScene = std::make_unique<NLS::Engine::SceneSystem::Scene>();
-    const auto instantiated = NLS::Engine::Assets::InstantiatePrefabArtifact(
+    auto stageScene = std::make_unique<NLS::Engine::Scene>();
+    auto instantiated = NLS::Engine::InstantiatePrefabArtifact(
         std::as_const(*request.prefab),
         *stageScene);
     if (instantiated.diagnostics.HasErrors() || !instantiated.root)
@@ -2850,6 +3439,7 @@ PrefabEditorOperationResult PrefabEditorWorkflow::OpenPrefabStage(const OpenPref
     stage.generatedReadOnly = request.generatedReadOnly || request.prefab->generatedModelPrefab;
     stage.editable = !stage.generatedReadOnly;
     stage.openedGraph = request.prefab->graph;
+    stage.sourceToStageObject = std::move(instantiated.sourceToInstance);
     if (openStageScope)
         openStageScope->AddCounter("openedGraphSnapshotCopyCount", 1u);
     stage.stageRoot = instantiated.root;
@@ -2869,7 +3459,7 @@ void PrefabEditorWorkflow::MarkStageDirty(PrefabStageState& stage) const
 
 PrefabEditorOperationResult PrefabEditorWorkflow::SavePrefabStage(
     PrefabStageState& stage,
-    NLS::Engine::Assets::PrefabArtifact& prefab,
+    NLS::Engine::PrefabArtifact& prefab,
     PrefabInstanceRegistry* instanceRegistry) const
 {
     PrefabEditorOperationResult result;
@@ -2896,19 +3486,63 @@ PrefabEditorOperationResult PrefabEditorWorkflow::SavePrefabStage(
         return result;
     }
 
-    auto saved = NLS::Engine::Serialize::ObjectGraphSerializer::SerializePrefab(*stage.stageRoot).graph;
+    // Serialize through the stage Scene scope so the records carry the
+    // runtime IDs that were bound during instantiation.  Convert those IDs
+    // back to the Prefab source namespace in one pass below.  This keeps
+    // references correct when an author renames, reorders, inserts or removes
+    // objects while the stage is open.
+    auto saved = NLS::Engine::ObjectGraphSerializer::SerializeSceneSubtree(*stage.stageRoot).graph;
+    NLS::Engine::ObjectGraphReferenceRemap identityRemap;
+    std::unordered_map<NLS::Engine::ObjectId, NLS::Engine::ObjectId> nextSourceToStageObject;
+    nextSourceToStageObject.reserve(saved.objects.size());
+
+    const auto findRecord = [](const NLS::Engine::ObjectGraphDocument& graph,
+        const NLS::Engine::ObjectId& id) -> const NLS::Engine::ObjectRecord*
+    {
+        return FindObjectRecord(graph, id);
+    };
+
+    for (const auto& [sourceObject, stageObject] : stage.sourceToStageObject)
+    {
+        identityRemap.objectIds.emplace(stageObject, sourceObject);
+        const auto* sourceRecord = findRecord(stage.openedGraph, sourceObject);
+        const auto* stageRecord = findRecord(saved, stageObject);
+        if (sourceRecord != nullptr && stageRecord != nullptr &&
+            sourceRecord->localIdentifierInFile != 0 && stageRecord->localIdentifierInFile != 0)
+        {
+            identityRemap.localIdentifiers.emplace(
+                stageRecord->localIdentifierInFile,
+                sourceRecord->localIdentifierInFile);
+        }
+    }
+
+    // Capture the stage namespace before applying the remap.  Objects added
+    // during this edit have no source mapping yet; retaining their generated
+    // stage ID makes that ID the source identity on this first save and lets
+    // the next stage session preserve it normally.
+    std::vector<NLS::Engine::ObjectId> stageObjectIdsBeforeRemap;
+    stageObjectIdsBeforeRemap.reserve(saved.objects.size());
+    for (const auto& record : saved.objects)
+        stageObjectIdsBeforeRemap.push_back(record.id);
+    NLS::Engine::ObjectGraphReferenceRemapper::Apply(saved, identityRemap);
+    for (size_t index = 0; index < saved.objects.size() && index < stageObjectIdsBeforeRemap.size(); ++index)
+    {
+        nextSourceToStageObject.emplace(
+            saved.objects[index].id,
+            stageObjectIdsBeforeRemap[index]);
+    }
+
     saved.documentId = stage.openedGraph.documentId;
     saved.basePrefab = stage.openedGraph.basePrefab;
-    PreserveExistingObjectIdsFromOpenedGraph(saved, stage.openedGraph);
 
     auto candidate = prefab;
     candidate.graph = std::move(saved);
-    NLS::Engine::Assets::RefreshPrefabResolvedAssetsFromReferences(candidate);
+    NLS::Engine::RefreshPrefabResolvedAssetsFromReferences(candidate);
     if (candidate.graph.basePrefab.has_value())
     {
         candidate.baseChain.clear();
         candidate.baseChain.push_back(
-            NLS::Core::Assets::AssetId(candidate.graph.basePrefab->guid));
+            NLS::Core::AssetId(candidate.graph.basePrefab->guid));
     }
     const auto diagnostics = candidate.Validate();
     if (diagnostics.HasErrors())
@@ -2937,20 +3571,21 @@ PrefabEditorOperationResult PrefabEditorWorkflow::SavePrefabStage(
     }
 
     stage.openedGraph = prefab.graph;
+    stage.sourceToStageObject = std::move(nextSourceToStageObject);
     stage.dirty = false;
     result.artifact = prefab;
     AddDependencyRefreshRequest(
         result,
-        NLS::Core::Assets::MakePrefabBaseDependency(prefab.assetId, {}));
+        NLS::Core::MakePrefabBaseDependency(prefab.assetId, {}));
     AddDependencyRefreshRequest(
         result,
-        NLS::Core::Assets::MakeNestedPrefabDependency(prefab.assetId, {}));
+        NLS::Core::MakeNestedPrefabDependency(prefab.assetId, {}));
     AddDependencyRefreshRequest(
         result,
-        NLS::Core::Assets::MakePrefabOverrideTargetDependency(prefab.assetId, {}));
+        NLS::Core::MakePrefabOverrideTargetDependency(prefab.assetId, {}));
     AddDependencyRefreshRequest(
         result,
-        {NLS::Core::Assets::AssetDependencyKind::SourceAssetGuid, prefab.assetId.ToString(), {}});
+        {NLS::Core::AssetDependencyKind::SourceAssetGuid, prefab.assetId.ToString(), {}});
     result.status = PrefabEditorOperationStatus::Committed;
     return result;
 }
@@ -2965,11 +3600,11 @@ PrefabEditorOperationResult PrefabEditorWorkflow::DiscardPrefabStage(PrefabStage
         return result;
     }
 
-    auto stageScene = std::make_unique<NLS::Engine::SceneSystem::Scene>();
-    NLS::Engine::Assets::PrefabArtifact artifact;
+    auto stageScene = std::make_unique<NLS::Engine::Scene>();
+    NLS::Engine::PrefabArtifact artifact;
     artifact.assetId = stage.prefabAssetId;
     artifact.graph = stage.openedGraph;
-    const auto instantiated = NLS::Engine::Assets::InstantiatePrefabArtifact(artifact, *stageScene);
+    const auto instantiated = NLS::Engine::InstantiatePrefabArtifact(artifact, *stageScene);
     if (instantiated.diagnostics.HasErrors() || !instantiated.root)
     {
         result.status = PrefabEditorOperationStatus::Failed;
@@ -3012,16 +3647,16 @@ PrefabEditorOperationResult PrefabEditorWorkflow::CreateEditableVariant(
         return result;
     }
 
-    NLS::Engine::Assets::PrefabArtifact variant;
+    NLS::Engine::PrefabArtifact variant;
     variant.assetId = request.newVariantAssetId;
     variant.graph = request.basePrefab->graph;
     variant.graph.documentId = NLS::Guid::NewDeterministic(
         "Prefab.Variant.Document:" +
         request.newVariantAssetId.GetGuid().ToString() + ":" +
         request.destinationPath.generic_string());
-    variant.graph.basePrefab = NLS::Engine::Serialize::ObjectIdentifier::Asset(
-        NLS::Engine::Serialize::AssetId(request.basePrefabAssetId.GetGuid()),
-        NLS::Engine::Serialize::MakeLocalIdentifierInFile(
+    variant.graph.basePrefab = NLS::Engine::ObjectIdentifier::Asset(
+        NLS::Engine::AssetId(request.basePrefabAssetId.GetGuid()),
+        NLS::Engine::MakeLocalIdentifierInFile(
             request.basePrefabAssetId.GetGuid(),
             request.basePrefabSubAssetKey),
         request.basePrefabSubAssetKey);
@@ -3039,26 +3674,26 @@ PrefabEditorOperationResult PrefabEditorWorkflow::CreateEditableVariant(
     result.artifact = std::move(variant);
     result.createdPrefabAssetId = request.newVariantAssetId;
     result.createdPrefabPath = request.destinationPath;
-    result.prefabSourceText = NLS::Engine::Serialize::ObjectGraphWriter::Write(result.artifact->graph);
+    result.prefabSourceText = NLS::Engine::ObjectGraphWriter::Write(result.artifact->graph);
     AddDependencyChange(
         result,
-        NLS::Core::Assets::AssetDependencyChangeKind::Add,
+        NLS::Core::AssetDependencyChangeKind::Add,
         request.newVariantAssetId,
-        NLS::Core::Assets::MakePrefabBaseDependency(
+        NLS::Core::MakePrefabBaseDependency(
             request.basePrefabAssetId,
             request.basePrefabSubAssetKey));
     AddDependencyRefreshRequest(
         result,
-        NLS::Core::Assets::MakePrefabBaseDependency(request.basePrefabAssetId, request.basePrefabSubAssetKey));
+        NLS::Core::MakePrefabBaseDependency(request.basePrefabAssetId, request.basePrefabSubAssetKey));
     result.status = PrefabEditorOperationStatus::Committed;
     return result;
 }
 
 PrefabEditorOperationResult PrefabEditorWorkflow::ValidateNestedPrefabs(
-    const std::vector<NLS::Engine::Assets::PrefabArtifact>& prefabs) const
+    const std::vector<NLS::Engine::PrefabArtifact>& prefabs) const
 {
     PrefabEditorOperationResult result;
-    const auto diagnostics = NLS::Engine::Assets::ValidateNestedPrefabDependencies(prefabs);
+    const auto diagnostics = NLS::Engine::ValidateNestedPrefabDependencies(prefabs);
     if (diagnostics.HasErrors())
     {
         result.status = PrefabEditorOperationStatus::Failed;
@@ -3113,15 +3748,15 @@ PrefabEditorOperationResult PrefabEditorWorkflow::UnpackPrefabInstance(PrefabIns
     {
         AddDependencyRefreshRequest(
             result,
-            {NLS::Core::Assets::AssetDependencyKind::SourceAssetGuid, previousSceneAssetId.ToString(), {}});
+            {NLS::Core::AssetDependencyKind::SourceAssetGuid, previousSceneAssetId.ToString(), {}});
     }
     if (previousSceneAssetId.IsValid() && previousPrefabAssetId.IsValid())
     {
         AddDependencyChange(
             result,
-            NLS::Core::Assets::AssetDependencyChangeKind::Remove,
+            NLS::Core::AssetDependencyChangeKind::Remove,
             previousSceneAssetId,
-            NLS::Core::Assets::MakePrefabOverrideTargetDependency(
+            NLS::Core::MakePrefabOverrideTargetDependency(
                 previousPrefabAssetId,
                 previousPrefabSubAssetKey));
     }
@@ -3131,7 +3766,7 @@ PrefabEditorOperationResult PrefabEditorWorkflow::UnpackPrefabInstance(PrefabIns
 
 PrefabEditorOperationResult PrefabEditorWorkflow::AggregatePrefabEditorDiagnostics(
     std::initializer_list<std::reference_wrapper<const PrefabEditorOperationResult>> operationResults,
-    const std::vector<NLS::Engine::Assets::PrefabArtifact>& artifacts) const
+    const std::vector<NLS::Engine::PrefabArtifact>& artifacts) const
 {
     PrefabEditorOperationResult result;
     result.status = PrefabEditorOperationStatus::Committed;
@@ -3160,7 +3795,7 @@ PrefabEditorOperationResult PrefabEditorWorkflow::AggregatePrefabEditorDiagnosti
         AddArtifactDiagnostics(result, artifact);
     }
 
-    const auto nestedDiagnostics = NLS::Engine::Assets::ValidateNestedPrefabDependencies(artifacts);
+    const auto nestedDiagnostics = NLS::Engine::ValidateNestedPrefabDependencies(artifacts);
     if (nestedDiagnostics.HasErrors())
     {
         result.status = PrefabEditorOperationStatus::Failed;

@@ -10,7 +10,7 @@
 #include <fbxsdk.h>
 #endif
 
-namespace NLS::Render::Resources::Parsers
+namespace NLS::Render
 {
 #if NLS_HAS_AUTODESK_FBX_SDK
 namespace
@@ -27,7 +27,7 @@ Maths::Matrix4 MatrixFromFbx(const FbxAMatrix& matrix,double scale)
 }
 #endif
 std::shared_ptr<Animation::Model> BuildFbxSdkAnimation(void* sourceScene,
-    const Assets::ImportedScene& imported,const std::vector<ParsedMeshData>& meshes,
+    const ImportedScene& imported,const std::vector<ParsedMeshData>& meshes,
     const Animation::ImportSettings& settings,double meshUnitScale,std::string& error)
 {
 #if NLS_HAS_AUTODESK_FBX_SDK
@@ -80,7 +80,7 @@ std::shared_ptr<Animation::Model> BuildFbxSdkAnimation(void* sourceScene,
                 bool trimmed=false;
                 for(size_t v=0;v<parsed.vertices.size();++v)
                 {
-                    const auto& input=parsed.vertices[v];Vertex vertex;
+                    const auto& input=parsed.vertices[v];Animation::Vertex vertex;
                     auto p=geometryMatrix*Maths::Vector4(input.position[0]*float(settings.globalScale),input.position[1]*float(settings.globalScale),input.position[2]*float(settings.globalScale),1);
                     vertex.position[0]=p.x;vertex.position[1]=p.y;vertex.position[2]=p.z;std::copy_n(input.texCoords,2,vertex.texCoords);
                     const auto normalMatrix=Maths::Matrix4::Transpose(Maths::Matrix4::Inverse(geometryMatrix));

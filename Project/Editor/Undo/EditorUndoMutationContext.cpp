@@ -6,7 +6,7 @@
 #include <Debug/Assertion.h>
 #endif
 
-namespace NLS::Editor::Undo
+namespace NLS::Editor
 {
 namespace
 {
@@ -95,4 +95,4 @@ void AssertEditorUndoMutationContext(const std::string_view operation)
     static_cast<void>(operation);
 #endif
 }
-} // namespace NLS::Editor::Undo
+} // namespace NLS::Editor

@@ -10,7 +10,7 @@
 #include <d3d12.h>
 #endif
 
-namespace NLS::Render::RHI::DX12
+namespace NLS::Render
 {
     DX12QueueSubmissionResult SubmitDX12CommandLists(
         ID3D12CommandQueue* queue,
@@ -28,7 +28,7 @@ namespace NLS::Render::RHI::DX12
                 "DX12 submission requires a queue and a retirement fence"};
             return submission;
         }
-        submission.operation = Context::RhiCommandListExecutor::Get().RunBackendOperation(
+        submission.operation = RhiCommandListExecutor::Get().RunBackendOperation(
             debugName,
             [&]
             {
@@ -56,7 +56,7 @@ namespace NLS::Render::RHI::DX12
     }
 }
 
-namespace NLS::Render::RHI::DX12::Detail
+namespace NLS::Render
 {
     namespace
     {

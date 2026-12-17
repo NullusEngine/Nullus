@@ -6,7 +6,7 @@
 
 #include "RenderDef.h"
 
-namespace NLS::Render::Tooling
+namespace NLS::Render
 {
     enum class MaterialVisualChannel : uint8_t
     {

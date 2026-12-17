@@ -4,13 +4,13 @@
 #include <memory>
 #include <string>
 
-namespace NLS::Render::RHI
+namespace NLS::Render
 {
 class RHITexture;
 class RHITextureView;
 }
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 class AssetThumbnailPool;
 
@@ -24,8 +24,8 @@ enum class ThumbnailRenderStatus : uint8_t
 
 struct AssetThumbnailGpuTexture
 {
-    std::shared_ptr<NLS::Render::RHI::RHITexture> texture;
-    std::shared_ptr<NLS::Render::RHI::RHITextureView> textureView;
+    std::shared_ptr<NLS::Render::RHITexture> texture;
+    std::shared_ptr<NLS::Render::RHITextureView> textureView;
     std::shared_ptr<void> renderTargetLease;
     uint32_t width = 0u;
     uint32_t height = 0u;

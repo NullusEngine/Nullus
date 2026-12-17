@@ -1,11 +1,12 @@
 #pragma once
 
 #include <string>
+#include "Windowing/Settings/FullscreenMode.h"
 
 #include "Windowing/Cursor/ECursorShape.h"
 #include "Windowing/Cursor/ECursorMode.h"
 
-namespace NLS::Windowing::Settings
+namespace NLS::Windowing
 {
 	enum class WindowClientAPI : uint8_t
 	{
@@ -64,9 +65,17 @@ namespace NLS::Windowing::Settings
 		int16_t maximumHeight = DontCare;
 
 		/**
-		* Specifies if the window is by default in fullscreen or windowed mode
+		* Which display mode the window opens in.
+		*
+		* A FullscreenMode rather than a flag so the three fullscreen shapes are distinguishable: the reference
+		* exposes the same enum as PlayerSettings' d3d11FullscreenMode
+		* (Runtime/Misc/PlayerSettingsTypes.h:18-26, values match FullscreenMode.h:29-36) and lets a
+		* project choose ExclusiveFullscreen, which is the mode that changes the display resolution rather
+		* than just covering the monitor. A bool could only ever mean "cover the monitor".
+		*
+		* Invalid keeps the old opt-out: the program decides.
 		*/
-		bool fullscreen = false;
+		FullscreenMode fullscreenMode = FullscreenMode::Invalid;
 
 		/**
 		* Specifies whether the windowed mode window will have window decorations such as a border, a close widget, etc.
@@ -135,5 +144,24 @@ namespace NLS::Windowing::Settings
 		* Selects whether the window owns an OpenGL context or is created without a client graphics API.
 		*/
 		WindowClientAPI clientAPI = WindowClientAPI::OpenGL;
+
+		/**
+		* When non-null, the window is created as a child of this native window. Child windows use
+		* parent-client coordinates, never own a taskbar entry, and are clipped by the parent. The
+		* editor uses this for the per-DockArea GUIView surfaces.
+		*/
+		void* parentNativeHandle = nullptr;
+
+		/**
+		* When non-null, a top-level popup is owned by this native window: it stays above the owner,
+		* does not get a taskbar entry, and is not a WS_CHILD. Used by the editor popup layer.
+		*/
+		void* ownerNativeHandle = nullptr;
+
+		/**
+		* True for a child window. `parentNativeHandle` must be set. Decorations and fullscreen are
+		* ignored for children.
+		*/
+		bool child = false;
 	};
 }

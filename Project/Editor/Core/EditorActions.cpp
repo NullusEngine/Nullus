@@ -1,8 +1,11 @@
 #include <filesystem>
+#include "Core/Filesystem/FileSystem.h"
+
+#include "Filesystem/FileSystemQuery.h"
+#include "Filesystem/FileSystem.h"
 #include <algorithm>
-#include "ImGui/imgui.h"
-#include "ImGui/imgui_internal.h"
 #include <any>
+#include <cstdlib>
 #include <exception>
 #include <future>
 #include <iostream>
@@ -24,6 +27,7 @@
 #include <vector>
 
 #include <Debug/Logger.h>
+#include <Jobs/JobSystem.h>
 #include <Profiling/Profiler.h>
 #include <Profiling/PerformanceStageStats.h>
 
@@ -48,6 +52,8 @@
 #include <Platform/Process/Process.h>
 
 #include "Core/EditorActions.h"
+#include "Undo/SceneUndoScopeResolver.h"
+#include "Core/SceneDirtyPolicy.h"
 #include "Project/Editor/Assets/DistanceFieldBuildService.h"
 #include <Scripting/ProjectPhysicsTiming.h>
 #include "Inspector/NativeReflectionAdapter.h"
@@ -57,8 +63,8 @@
 #include "Undo/EditorUndoMutationContext.h"
 #include "Core/PrefabInstanceResourceLifetime.h"
 #include "Core/RendererResourceStreamingBudget.h"
-#include "Assets/ArtifactDatabase.h"
-#include "Assets/AssetDatabaseFacade.h"
+#include "Assets/ImportedAssetDB.h"
+#include "Assets/AssetDatabase.h"
 #include "Assets/AssetImporterFacade.h"
 #include "Assets/ArtifactLoadTelemetry.h"
 #include "Assets/EditorAssetDatabase.h"
@@ -83,11 +89,11 @@
 #include "ResourceManagement/ShaderManager.h"
 #include "ResourceManagement/MeshManager.h"
 #include "ResourceManagement/ResourceLifetimeRegistry.h"
+#include "Rendering/ResourceManagement/ResourceCacheBudget.h"
 #include "Panels/Console.h"
 #include "ServiceLocator.h"
 #include "Panels/AssetView.h"
 #include "Panels/GameView.h"
-#include "Panels/FrameInfo.h"
 #include "Panels/Hierarchy.h"
 #include "Panels/SceneView.h"
 #include "Reflection/Type.h"
@@ -114,19 +120,20 @@
 // #include "Panels/ProjectSettings.h"
 
 using namespace NLS;
+using namespace NLS::Editor;
 
 namespace
 {
-using NLS::Core::ResourceManagement::ResourceLifetimeOwnerKind;
-using NLS::Core::ResourceManagement::ResourceLifetimeResourceType;
-using NLS::Core::ResourceManagement::ResourceLifetimeRegistry;
+using NLS::Core::ResourceLifetimeOwnerKind;
+using NLS::Core::ResourceLifetimeResourceType;
+using NLS::Core::ResourceLifetimeRegistry;
 
 constexpr uint64_t kSceneLoadProgressTaskKey = 0x4E4C5343656E654Cull;
 constexpr size_t kImportedResourceTrimCandidatesPerSlice = 8u;
 constexpr size_t kImportedResourceTrimBytesPerSlice = 64u * 1024u * 1024u;
 
 std::string FormatDragDropDiagnosticsForLog(
-    const NLS::Editor::Assets::EditorAssetDragDropBridgeResult& result)
+    const NLS::Editor::EditorAssetDragDropBridgeResult& result)
 {
     if (result.dragDrop.diagnostics.empty())
         return {};
@@ -160,8 +167,9 @@ bool WriteTextFileAtomicallyAtPath(const std::filesystem::path& path, const std:
     const auto parentPath = path.parent_path();
     if (!parentPath.empty())
     {
-        std::filesystem::create_directories(parentPath, error);
-        if (error)
+        // A create failure is the only case `if (error)` could fire: an already-existing directory is a success on
+        // both sides, so the direct branch means the same thing.
+        if (!NLS::Core::GetFileSystem().CreatePath(parentPath.string(), nullptr))
             return false;
     }
 
@@ -175,40 +183,65 @@ bool WriteTextFileAtomicallyAtPath(const std::filesystem::path& path, const std:
             return false;
     }
 
-    std::filesystem::rename(tempPath, path, error);
-    if (!error)
+    // Two atomic attempts: rename, and if that fails clear the target and try once more. A copy fallback would
+    // leave the file at both paths in the middle of a save.
+    std::string renameDiagnostics;
+    if (NLS::Core::GetFileSystem().AtomicMove(tempPath, path.string(), &renameDiagnostics))
         return true;
 
-    std::filesystem::remove(path, error);
-    error.clear();
-    std::filesystem::rename(tempPath, path, error);
-    if (error)
+    (void)NLS::Core::GetFileSystem().Delete(path.string(), /*recurse=*/false);
+    if (!NLS::Core::GetFileSystem().AtomicMove(tempPath, path.string(), &renameDiagnostics))
     {
-        std::filesystem::remove(tempPath, error);
+        (void)NLS::Core::GetFileSystem().Delete(tempPath, /*recurse=*/false);
         return false;
     }
     return true;
 }
 
-std::unordered_map<NLS::Core::Assets::AssetId, std::string> BuildUpToDateArtifactSourcePathIndex(
+std::unordered_map<NLS::Core::AssetId, std::string> BuildUpToDateArtifactSourcePathIndex(
     const std::filesystem::path& projectRoot)
 {
-    std::unordered_map<NLS::Core::Assets::AssetId, std::string> sourcePathByAssetId;
-    NLS::Core::Assets::ArtifactDatabase artifactDatabase;
+    std::unordered_map<NLS::Core::AssetId, std::string> sourcePathByAssetId;
+    NLS::Core::ImportedAssetDB artifactDatabase;
     if (!artifactDatabase.Load(projectRoot / "Library" / "ArtifactDB"))
         return sourcePathByAssetId;
 
-    artifactDatabase.VisitRecords([&sourcePathByAssetId](const NLS::Core::Assets::ArtifactDatabaseRecord& record)
+    artifactDatabase.VisitRecords([&sourcePathByAssetId](const NLS::Core::ArtifactDatabaseRecord& record)
     {
-        if (record.status != NLS::Core::Assets::ArtifactRecordStatus::UpToDate ||
+        if (record.status != NLS::Core::ArtifactRecordStatus::UpToDate ||
             !record.sourceAssetId.IsValid() ||
             record.sourcePath.empty())
         {
             return;
         }
 
-        sourcePathByAssetId.emplace(record.sourceAssetId, NLS::Editor::Assets::NormalizeEditorAssetPath(record.sourcePath));
+        sourcePathByAssetId.emplace(record.sourceAssetId, NLS::Editor::NormalizeEditorAssetPath(record.sourcePath));
     });
+    return sourcePathByAssetId;
+}
+
+// The runtime manifest snapshot already materialized every UpToDate record's
+// sourcePath during the Context refresh. Deriving the index from it avoids a
+// second full LMDB open+scan on the scene-restore path.
+std::unordered_map<NLS::Core::AssetId, std::string> BuildArtifactSourcePathIndexFromManifest(
+    const NLS::Engine::RuntimeAssetManifest& manifest)
+{
+    std::unordered_map<NLS::Core::AssetId, std::string> sourcePathByAssetId;
+    const auto addEntry = [&sourcePathByAssetId](const NLS::Engine::RuntimeAssetManifestEntry& entry)
+    {
+        if (!entry.assetId.IsValid() || entry.sourcePath.empty())
+            return;
+        sourcePathByAssetId.emplace(
+            entry.assetId, NLS::Editor::NormalizeEditorAssetPath(entry.sourcePath));
+    };
+    // Primary entries carry the source asset identity; fill the rest afterwards
+    // so a sub-asset entry can never shadow the primary source path.
+    for (const auto& entry : manifest.entries)
+        if (entry.primary)
+            addEntry(entry);
+    for (const auto& entry : manifest.entries)
+        if (!entry.primary)
+            addEntry(entry);
     return sourcePathByAssetId;
 }
 
@@ -222,7 +255,7 @@ struct ArtifactSourcePathIndexStamp
 
 struct ArtifactSourcePathIndexLoadResult
 {
-    std::unordered_map<NLS::Core::Assets::AssetId, std::string> sourcePathByAssetId;
+    std::unordered_map<NLS::Core::AssetId, std::string> sourcePathByAssetId;
     bool loadedFromCache = false;
 };
 
@@ -236,24 +269,32 @@ std::filesystem::path ArtifactSourcePathIndexCachePath(const std::filesystem::pa
 std::optional<ArtifactSourcePathIndexStamp> GetArtifactDatabaseStamp(const std::filesystem::path& projectRoot)
 {
     const auto artifactDatabaseFile = projectRoot / "Library" / "ArtifactDB" / "data.mdb";
-    std::error_code error;
-    if (!std::filesystem::is_regular_file(artifactDatabaseFile, error))
+    // Three INDEPENDENT lookups, deliberately not collapsed: each failure returns nullopt for its
+    // own reason and the caller treats a partial stamp as untrustworthy, so folding them would let
+    // a half-known state be reported as a whole one.
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(artifactDatabaseFile).value)
         return std::nullopt;
 
-    const auto writeTime = std::filesystem::last_write_time(artifactDatabaseFile, error);
-    if (error)
+    // The stamp now stores DateTime ticks (100ns since 0001-01-01) rather than the platform
+    // file_clock's epoch, whose unit is implementation-defined. Both sides only compare a stamp
+    // against another from this same function, so the change is safe -- but an old log and a new
+    // one will show different numbers for the same instant.
+    const NLS::Core::QueryResult<NLS::Time::DateTime> writeTime =
+        NLS::Core::FilesystemQuery::LastWriteTime(artifactDatabaseFile);
+    if (!writeTime.Ok())
         return std::nullopt;
-    const auto size = std::filesystem::file_size(artifactDatabaseFile, error);
-    if (error)
+    const NLS::Core::QueryResult<uint64_t> size =
+        NLS::Core::FilesystemQuery::FileSize(artifactDatabaseFile);
+    if (!size.Ok())
         return std::nullopt;
 
     return ArtifactSourcePathIndexStamp {
-        static_cast<int64_t>(writeTime.time_since_epoch().count()),
-        size
+        writeTime.value.ticks,
+        size.value
     };
 }
 
-std::optional<std::unordered_map<NLS::Core::Assets::AssetId, std::string>>
+std::optional<std::unordered_map<NLS::Core::AssetId, std::string>>
 TryLoadArtifactSourcePathIndexCache(
     const std::filesystem::path& projectRoot,
     const ArtifactSourcePathIndexStamp& expectedStamp)
@@ -273,7 +314,7 @@ TryLoadArtifactSourcePathIndexCache(
         return std::nullopt;
     input.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
 
-    std::unordered_map<NLS::Core::Assets::AssetId, std::string> sourcePathByAssetId;
+    std::unordered_map<NLS::Core::AssetId, std::string> sourcePathByAssetId;
     std::string line;
     while (std::getline(input, line))
     {
@@ -290,7 +331,7 @@ TryLoadArtifactSourcePathIndexCache(
 
         const auto sourcePath = line.substr(separator + 1u);
         if (!sourcePath.empty())
-            sourcePathByAssetId.emplace(NLS::Core::Assets::AssetId(*guid), sourcePath);
+            sourcePathByAssetId.emplace(NLS::Core::AssetId(*guid), sourcePath);
     }
 
     if (!input.eof())
@@ -301,13 +342,14 @@ TryLoadArtifactSourcePathIndexCache(
 void StoreArtifactSourcePathIndexCache(
     const std::filesystem::path& projectRoot,
     const ArtifactSourcePathIndexStamp& stamp,
-    const std::unordered_map<NLS::Core::Assets::AssetId, std::string>& sourcePathByAssetId)
+    const std::unordered_map<NLS::Core::AssetId, std::string>& sourcePathByAssetId)
 {
     const auto cachePath = ArtifactSourcePathIndexCachePath(projectRoot);
     const auto tempPath = cachePath.string() + ".tmp";
 
     std::error_code error;
-    std::filesystem::create_directories(cachePath.parent_path(), error);
+    // Result discarded: the write below reports the failure, and `error` is reused for it.
+    (void)NLS::Core::GetFileSystem().CreatePath(cachePath.parent_path().string(), nullptr);
 
     {
         std::ofstream output(tempPath, std::ios::binary | std::ios::trunc);
@@ -320,16 +362,26 @@ void StoreArtifactSourcePathIndexCache(
             output << assetId.ToString() << '\t' << sourcePath << '\n';
     }
 
-    std::filesystem::remove(cachePath, error);
-    error.clear();
-    std::filesystem::rename(tempPath, cachePath, error);
-    if (error)
-        std::filesystem::remove(tempPath, error);
+    (void)NLS::Core::GetFileSystem().Delete(cachePath.string(), /*recurse=*/false);
+    // The result of the commit was not inspected by the caller; only the temp file's cleanup was, so that is all
+    // that survives here.
+    std::string renameDiagnostics;
+    if (!NLS::Core::GetFileSystem().AtomicMove(tempPath, cachePath.string(),
+            &renameDiagnostics))
+        (void)NLS::Core::GetFileSystem().Delete(tempPath, /*recurse=*/false);
 }
 
 ArtifactSourcePathIndexLoadResult LoadArtifactSourcePathIndex(
-    const std::filesystem::path& projectRoot)
+    const std::filesystem::path& projectRoot,
+    const NLS::Engine::RuntimeAssetDatabase* runtimeDatabase = nullptr)
 {
+    if (runtimeDatabase != nullptr)
+    {
+        auto fromManifest = BuildArtifactSourcePathIndexFromManifest(runtimeDatabase->GetManifest());
+        if (!fromManifest.empty())
+            return {std::move(fromManifest), true};
+    }
+
     const auto stamp = GetArtifactDatabaseStamp(projectRoot);
     if (stamp.has_value())
     {
@@ -363,9 +415,9 @@ enum class RendererResourceResolutionTaskKind
     Material
 };
 
-const char* DragDropOperationStatusLabel(const NLS::Editor::Assets::DragDropOperationStatus status)
+const char* DragDropOperationStatusLabel(const NLS::Editor::DragDropOperationStatus status)
 {
-    using NLS::Editor::Assets::DragDropOperationStatus;
+    using NLS::Editor::DragDropOperationStatus;
     switch (status)
     {
     case DragDropOperationStatus::Committed:
@@ -379,7 +431,7 @@ const char* DragDropOperationStatusLabel(const NLS::Editor::Assets::DragDropOper
     }
 }
 
-using MeshArtifactLoadState = NLS::Editor::Core::PrefabInstanceMeshArtifactLoadState;
+using MeshArtifactLoadState = NLS::Editor::PrefabInstanceMeshArtifactLoadState;
 
 std::chrono::steady_clock::time_point ComputeNextMeshArtifactRetryTime(const size_t retryCount)
 {
@@ -441,7 +493,7 @@ bool MeshArtifactLoadNeedsRetry(const std::shared_ptr<MeshArtifactLoadState>& st
 struct RendererResourceResolutionTask
 {
     RendererResourceResolutionTaskKind kind = RendererResourceResolutionTaskKind::Mesh;
-    NLS::Engine::Serialize::ObjectId sourceObject;
+    NLS::Engine::ObjectId sourceObject;
     std::string modelPath;
     NLS::Array<std::string> materialPaths;
     bool materialHintsApplied = false;
@@ -453,17 +505,17 @@ struct RendererResourceResolutionTask
 
 struct RendererResourceLiveObjectIndex
 {
-    const NLS::Editor::Assets::PrefabInstanceRecord* instance = nullptr;
+    const NLS::Editor::PrefabInstanceRecord* instance = nullptr;
     size_t mappingCount = 0u;
-    std::unordered_map<NLS::Engine::Serialize::ObjectId, NLS::Engine::GameObject*> objectsBySourceId;
+    std::unordered_map<NLS::Engine::ObjectId, NLS::Engine::GameObject*> objectsBySourceId;
 };
 
 struct RendererResourceResolutionState
 {
     std::string ownerToken;
-    NLS::Editor::Assets::ImportJobId job;
-    NLS::Engine::SceneSystem::Scene* scene = nullptr;
-    NLS::Core::Assets::AssetId prefabAssetId;
+    NLS::Editor::ImportJobId job;
+    NLS::Engine::Scene* scene = nullptr;
+    NLS::Core::AssetId prefabAssetId;
     std::string prefabSubAssetKey;
     std::deque<RendererResourceResolutionTask> remainingTasks;
     std::deque<RendererResourceResolutionTask> inFlightTasks;
@@ -477,7 +529,7 @@ struct RendererResourceResolutionState
     std::atomic_bool cancelled = false;
     bool failed = false;
     ListenerID destroyedListener = InvalidListenerID;
-    NLS::Editor::Core::EditorActions::SceneMutationToken sceneToken;
+    NLS::Editor::EditorActions::SceneMutationToken sceneToken;
     NLS::Engine::GameObject* instanceRoot = nullptr;
     RendererResourceLiveObjectIndex liveObjects;
     std::shared_ptr<struct RendererResourceResolutionStats> stats;
@@ -490,8 +542,8 @@ struct RendererResourceResolutionState
     bool shareSceneLoadFrameBudget = false;
     bool shareMeshArtifactLoads = false;
     bool prioritizeMeshArtifactLoadsUntilSaturated = false;
-    NLS::Editor::Core::PrefabRendererResourceStreamingBudget streamingBudget =
-        NLS::Editor::Core::GetSceneLoadPrefabRendererResourceStreamingBudget();
+    NLS::Editor::PrefabRendererResourceStreamingBudget streamingBudget =
+        NLS::Editor::GetSceneLoadPrefabRendererResourceStreamingBudget();
     bool renderContentChangedThisStep = false;
     std::atomic_bool completed = false;
     std::atomic_size_t revealedObjectCount = 0u;
@@ -500,6 +552,10 @@ struct RendererResourceResolutionState
     std::atomic_bool degradedOpen = false;
     bool lastSceneLoadFrameBudgetExpiredAtEntry = false;
     std::chrono::steady_clock::time_point lastSceneLoadDiagnosticLogTime {};
+    std::chrono::steady_clock::time_point lastLiveResourceReadyCheckTime {};
+    std::chrono::steady_clock::time_point lastProgressReportTime {};
+    size_t lastProgressReportCompletedTasks = static_cast<size_t>(-1);
+    std::chrono::steady_clock::time_point lastCachedRendererBindCheckTime {};
     size_t lastSceneLoadDiagnosticCompletedTasks = 0u;
     size_t lastSceneLoadDiagnosticRevealedObjects = 0u;
     std::string lastMeshBindPendingPath;
@@ -521,15 +577,15 @@ struct RendererResourceResolutionDiagnosticSnapshot
     size_t revealedObjectCount = 0u;
     size_t trackedMaterialPathCount = 0u;
     size_t trackedTexturePathCount = 0u;
-    NLS::Core::ResourceManagement::AsyncArtifactRequestDiagnostics materialRequests;
-    NLS::Core::ResourceManagement::AsyncArtifactRequestDiagnostics textureRequests;
+    NLS::Core::AsyncArtifactRequestDiagnostics materialRequests;
+    NLS::Core::AsyncArtifactRequestDiagnostics textureRequests;
     std::string inFlightMeshStateSummary;
     std::string lastMeshBindPendingPath;
     std::string lastMeshBindPendingReason;
 };
 
 bool StartMeshArtifactLoad(
-    NLS::Editor::Core::EditorActions& actions,
+    NLS::Editor::EditorActions& actions,
     RendererResourceResolutionTask& task,
     RendererResourceResolutionState& resolutionState);
 
@@ -635,15 +691,15 @@ RendererResourceResolutionDiagnosticSnapshot BuildRendererResourceResolutionDiag
         }
     }
 
-    if (NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::MaterialManager>())
+    if (NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>())
     {
         diagnostics.materialRequests =
-            NLS::Core::ResourceManagement::MaterialManager::GetAsyncArtifactRequestDiagnostics();
+            NLS::Core::MaterialManager::GetAsyncArtifactRequestDiagnostics();
     }
-    if (NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>())
+    if (NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
     {
         diagnostics.textureRequests =
-            NLS::Core::ResourceManagement::TextureManager::GetAsyncArtifactRequestDiagnostics();
+            NLS::Core::TextureManager::GetAsyncArtifactRequestDiagnostics();
     }
 
     return diagnostics;
@@ -666,7 +722,7 @@ RendererResourceResolutionDiagnosticSnapshot BuildRendererResourceResolutionProg
 void AppendAsyncArtifactRequestDiagnostics(
     std::ostringstream& message,
     const char* label,
-    const NLS::Core::ResourceManagement::AsyncArtifactRequestDiagnostics& diagnostics)
+    const NLS::Core::AsyncArtifactRequestDiagnostics& diagnostics)
 {
     message
         << ' ' << label << "Requests="
@@ -803,6 +859,14 @@ struct RendererResourceResolutionStats
     size_t failedMaterialSlots = 0u;
     size_t prewarmedMaterialPaths = 0u;
     size_t prewarmedTexturePaths = 0u;
+    size_t gpuUploadBinds = 0u;
+    size_t gpuUploadBytes = 0u;
+    size_t gpuUploadBudgetExhaustedSteps = 0u;
+    size_t gpuUploadBatches = 0u;
+    size_t gpuBatchedBuffers = 0u;
+    uint64_t meshBindMicros = 0u;
+    uint64_t materialBindMicros = 0u;
+    uint64_t preBindMicros = 0u;
 };
 
 struct RendererResourceResolutionTextureReadinessSnapshot
@@ -827,7 +891,7 @@ void BeginSceneLoadRendererResourceBudgetFrame()
 }
 
 bool SceneLoadRendererResourceFrameBudgetExpired(
-    const NLS::Editor::Core::PrefabRendererResourceStreamingBudget& budget)
+    const NLS::Editor::PrefabRendererResourceStreamingBudget& budget)
 {
     std::lock_guard lock(g_sceneLoadRendererResourceBudgetMutex);
     if (g_sceneLoadRendererResourceBudgetFrameStart == std::chrono::steady_clock::time_point {})
@@ -859,6 +923,9 @@ bool SharedSceneLoadMeshArtifactLoadCapacityAvailable(const size_t maxInflightLo
     std::vector<std::shared_ptr<MeshArtifactLoadState>> liveLoads;
     {
         std::lock_guard lock(g_sharedSceneLoadMeshLoadsMutex);
+        // The table includes expired and completed entries, so its size is an upper bound.
+        if (g_sharedSceneLoadMeshLoadsByPath.size() < maxInflightLoads)
+            return true;
         liveLoads.reserve(g_sharedSceneLoadMeshLoadsByPath.size());
         for (auto iterator = g_sharedSceneLoadMeshLoadsByPath.begin();
             iterator != g_sharedSceneLoadMeshLoadsByPath.end();)
@@ -881,7 +948,7 @@ bool SharedSceneLoadMeshArtifactLoadCapacityAvailable(const size_t maxInflightLo
         std::lock_guard lock(load->mutex);
         if (!load->completed)
             ++inflightLoads;
-        if (!NLS::Editor::Core::CanStartSceneLoadSharedMeshArtifactLoad(inflightLoads, maxInflightLoads))
+        if (!NLS::Editor::CanStartSceneLoadSharedMeshArtifactLoad(inflightLoads, maxInflightLoads))
             return false;
     }
     return true;
@@ -922,7 +989,7 @@ void RegisterSharedSceneLoadMeshArtifactLoad(
                 std::lock_guard stateLock(shared->mutex);
                 completed = shared->completed;
             }
-            if (NLS::Editor::Core::CanEvictSceneLoadSharedMeshArtifactLoad(completed))
+            if (NLS::Editor::CanEvictSceneLoadSharedMeshArtifactLoad(completed))
                 iterator = g_sharedSceneLoadMeshLoadsByPath.erase(iterator);
             else
                 ++iterator;
@@ -975,15 +1042,15 @@ void CancelRendererResourceMaterialAndTextureInterests(RendererResourceResolutio
         state.textureLoadsByPath.clear();
     }
 
-    if (NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::MaterialManager>())
+    if (NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>())
     {
-        auto& materialManager = NLS_SERVICE(NLS::Core::ResourceManagement::MaterialManager);
+        auto& materialManager = NLS_SERVICE(NLS::Core::MaterialManager);
         for (const auto& path : materialLoads)
             materialManager.CancelAsyncArtifact(path, false);
     }
-    if (NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>())
+    if (NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
     {
-        auto& textureManager = NLS_SERVICE(NLS::Core::ResourceManagement::TextureManager);
+        auto& textureManager = NLS_SERVICE(NLS::Core::TextureManager);
         for (const auto& path : textureLoads)
             textureManager.CancelAsyncArtifact(path, false);
     }
@@ -1001,7 +1068,7 @@ void AcquireRendererResourceOwner(
     }
 
     NLS_SERVICE(ResourceLifetimeRegistry).Acquire(
-        NLS::Core::ResourceManagement::ResourceLifetimeAcquireRequest {
+        NLS::Core::ResourceLifetimeAcquireRequest {
             ownerToken,
             type,
             path,
@@ -1011,12 +1078,12 @@ void AcquireRendererResourceOwner(
 
 void AcquirePrefabInstanceResourceOwners(
     const std::string& ownerToken,
-    const NLS::Engine::Assets::PrefabArtifact& prefab)
+    const NLS::Engine::PrefabArtifact& prefab)
 {
     if (!NLS::Core::ServiceLocator::Contains<ResourceLifetimeRegistry>())
         return;
 
-    NLS::Editor::Core::AcquirePrefabResolvedAssetResourceOwners(
+    NLS::Editor::AcquirePrefabResolvedAssetResourceOwners(
         NLS_SERVICE(ResourceLifetimeRegistry),
         ownerToken,
         prefab.resolvedAssets);
@@ -1029,12 +1096,12 @@ void ReleasePrefabInstanceResourceOwnersFromLocatedRegistry(const std::string& o
         return;
     }
 
-    NLS::Editor::Core::ReleasePrefabInstanceResourceOwners(
+    NLS::Editor::ReleasePrefabInstanceResourceOwners(
         NLS_SERVICE(ResourceLifetimeRegistry),
         ownerToken);
 }
 
-void CancelPreviewResourceHandoff(NLS::Editor::Core::PrefabInstancePreviewResourceHandoff& handoff)
+void CancelPreviewResourceHandoff(NLS::Editor::PrefabInstancePreviewResourceHandoff& handoff)
 {
     for (auto& entry : handoff.prewarm.meshLoadsByPath)
     {
@@ -1043,17 +1110,17 @@ void CancelPreviewResourceHandoff(NLS::Editor::Core::PrefabInstancePreviewResour
     }
     handoff.prewarm.meshLoadsByPath.clear();
 
-    if (NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::MaterialManager>())
+    if (NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>())
     {
-        auto& materialManager = NLS_SERVICE(NLS::Core::ResourceManagement::MaterialManager);
+        auto& materialManager = NLS_SERVICE(NLS::Core::MaterialManager);
         for (const auto& path : handoff.prewarm.materialLoadsByPath)
             materialManager.CancelAsyncArtifact(path);
     }
     handoff.prewarm.materialLoadsByPath.clear();
 
-    if (NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>())
+    if (NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
     {
-        auto& textureManager = NLS_SERVICE(NLS::Core::ResourceManagement::TextureManager);
+        auto& textureManager = NLS_SERVICE(NLS::Core::TextureManager);
         for (const auto& path : handoff.prewarm.textureLoadsByPath)
             textureManager.CancelAsyncArtifact(path);
     }
@@ -1068,7 +1135,7 @@ void CancelPreviewResourceHandoff(NLS::Editor::Core::PrefabInstancePreviewResour
 }
 
 void PromotePreviewResourceHandoffForCommit(
-    const NLS::Editor::Core::PrefabInstancePreviewResourceHandoff& handoff)
+    const NLS::Editor::PrefabInstancePreviewResourceHandoff& handoff)
 {
     for (const auto& entry : handoff.prewarm.meshLoadsByPath)
     {
@@ -1076,16 +1143,16 @@ void PromotePreviewResourceHandoffForCommit(
             entry.second->cancelled->store(false, std::memory_order_release);
     }
 
-    if (NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::MaterialManager>())
+    if (NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>())
     {
-        auto& materialManager = NLS_SERVICE(NLS::Core::ResourceManagement::MaterialManager);
+        auto& materialManager = NLS_SERVICE(NLS::Core::MaterialManager);
         for (const auto& path : handoff.prewarm.materialLoadsByPath)
             materialManager.RequestAsyncArtifact(path, false);
     }
 
-    if (NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>())
+    if (NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
     {
-        auto& textureManager = NLS_SERVICE(NLS::Core::ResourceManagement::TextureManager);
+        auto& textureManager = NLS_SERVICE(NLS::Core::TextureManager);
         for (const auto& path : handoff.prewarm.textureLoadsByPath)
             textureManager.RequestAsyncArtifact(path, false);
     }
@@ -1093,8 +1160,8 @@ void PromotePreviewResourceHandoffForCommit(
 
 }
 
-void NLS::Editor::Core::PromotePrefabInstancePreviewResourceHandoffForCommit(
-    const NLS::Editor::Core::PrefabInstancePreviewResourceHandoff& handoff)
+void NLS::Editor::PromotePrefabInstancePreviewResourceHandoffForCommit(
+    const NLS::Editor::PrefabInstancePreviewResourceHandoff& handoff)
 {
     PromotePreviewResourceHandoffForCommit(handoff);
 }
@@ -1105,7 +1172,7 @@ namespace
 class PreviewResourceHandoffCancelGuard
 {
 public:
-    explicit PreviewResourceHandoffCancelGuard(NLS::Editor::Core::PrefabInstancePreviewResourceHandoff& handoff)
+    explicit PreviewResourceHandoffCancelGuard(NLS::Editor::PrefabInstancePreviewResourceHandoff& handoff)
         : m_handoff(&handoff)
     {
     }
@@ -1125,7 +1192,7 @@ public:
     }
 
 private:
-    NLS::Editor::Core::PrefabInstancePreviewResourceHandoff* m_handoff = nullptr;
+    NLS::Editor::PrefabInstancePreviewResourceHandoff* m_handoff = nullptr;
     bool m_armed = true;
 };
 
@@ -1145,8 +1212,8 @@ void RegisterRendererResourceResolutionState(const std::shared_ptr<RendererResou
 }
 
 void RefreshPrefabPendingResourcePresentation(
-    NLS::Editor::Core::EditorActions& actions,
-    const NLS::Core::Assets::AssetId prefabAssetId)
+    NLS::Editor::EditorActions& actions,
+    const NLS::Core::AssetId prefabAssetId)
 {
     if (!prefabAssetId.IsValid())
         return;
@@ -1244,10 +1311,10 @@ std::filesystem::path ProjectRootFromAssetsPath(const std::string& projectAssets
 }
 
 std::string BuildPrefabResourcePathFromPayload(
-    const NLS::Editor::Assets::EditorAssetDragPayload& payload)
+    const NLS::Editor::EditorAssetDragPayload& payload)
 {
-    auto path = NLS::Editor::Assets::GetEditorAssetDragPayloadPath(payload);
-    const auto subAssetKey = NLS::Editor::Assets::GetEditorAssetDragPayloadSubAssetKey(payload);
+    auto path = NLS::Editor::GetEditorAssetDragPayloadPath(payload);
+    const auto subAssetKey = NLS::Editor::GetEditorAssetDragPayloadSubAssetKey(payload);
     if (!path.empty() && !subAssetKey.empty())
         path += "#" + subAssetKey;
     return path;
@@ -1268,28 +1335,24 @@ bool ImportCopiedAssetThroughDatabase(
             return true;
     }
 
-    auto& tracker = NLS::Core::ServiceLocator::Get<NLS::Editor::Core::EditorActions>().GetContext().importProgressTracker;
+    auto& tracker = NLS::Core::ServiceLocator::Get<NLS::Editor::EditorActions>().GetContext().importProgressTracker;
     const auto normalizedAssetPath = ToGenericPath(assetPath);
-    auto& actions = NLS::Core::ServiceLocator::Get<NLS::Editor::Core::EditorActions>();
+    auto& actions = NLS::Core::ServiceLocator::Get<NLS::Editor::EditorActions>();
     auto residentPrefabPreviewRegistry = actions.GetContext().residentPrefabPreviewRegistry;
     const bool accepted = actions.TrackBackgroundTask(
-        [
-            projectRoot,
-            normalizedAssetPath,
-            residentPrefabPreviewRegistry = std::move(residentPrefabPreviewRegistry),
-            &tracker]
+        [projectRoot,
+         normalizedAssetPath,
+         residentPrefabPreviewRegistry = std::move(residentPrefabPreviewRegistry),
+         &tracker]
         {
-            NLS::Editor::Assets::AssetDatabaseFacade database(
-                NLS::Editor::Assets::MakeProjectEditorAssetRoots(projectRoot));
-            database.SetResidentPrefabPreviewRegistry(residentPrefabPreviewRegistry);
-            NLS::Editor::Assets::AssetPreimportScheduler scheduler;
+            const auto databaseRoots = NLS::Editor::MakeProjectEditorAssetRoots(projectRoot);
+            NLS::Editor::AssetDatabase::SetResidentPrefabPreviewRegistry(residentPrefabPreviewRegistry, databaseRoots);
+            NLS::Editor::AssetPreimportScheduler scheduler;
             scheduler.Run(
-                database,
+                databaseRoots,
                 tracker,
-                {
-                    NLS::Editor::Assets::AssetPreimportReason::AssetCopiedOrMoved,
-                    {std::filesystem::path(normalizedAssetPath)}
-                });
+                {NLS::Editor::AssetPreimportReason::AssetCopiedOrMoved,
+                 {std::filesystem::path(normalizedAssetPath)}});
         });
     if (!accepted)
         NLS_LOG_WARNING("Asset database import task was dropped because the editor background queue is saturated or stopping: " + normalizedAssetPath);
@@ -1297,7 +1360,7 @@ bool ImportCopiedAssetThroughDatabase(
 }
 
 bool RewriteTextAssetPreservingMeta(
-    NLS::Editor::Assets::AssetDatabaseFacade& database,
+    std::span<const NLS::Editor::EditorAssetRoot> databaseRoots,
     const std::filesystem::path& projectRoot,
     const std::string& assetPath,
     const std::string& contents)
@@ -1324,8 +1387,9 @@ bool RewriteTextAssetPreservingMeta(
     }
 
     std::error_code error;
-    std::filesystem::create_directories(absolutePath.parent_path(), error);
-    if (error)
+std::string directoryDiagnostics;
+    if (!absolutePath.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(absolutePath.parent_path().string(), &directoryDiagnostics))
+
         return false;
 
     std::ofstream output(absolutePath, std::ios::binary | std::ios::trunc);
@@ -1334,10 +1398,10 @@ bool RewriteTextAssetPreservingMeta(
 
     output << contents;
     output.close();
-    return output && database.ImportAsset(ToGenericPath(relativePath));
+    return output && NLS::Editor::AssetDatabase::ImportAsset(ToGenericPath(relativePath), databaseRoots);
 }
 
-NLS::Render::Resources::Material* GetOrCreateEditorDefaultMaterial(NLS::Editor::Core::Context& context)
+NLS::Render::Material* GetOrCreateEditorDefaultMaterial(NLS::Editor::Context& context)
 {
     if (!context.editorResources)
         return nullptr;
@@ -1346,7 +1410,7 @@ NLS::Render::Resources::Material* GetOrCreateEditorDefaultMaterial(NLS::Editor::
     if (!shader)
         return nullptr;
 
-    static NLS::Render::Resources::Material fallback;
+    static NLS::Render::Material fallback;
     if (fallback.GetShader() != shader)
     {
         fallback.SetShader(shader);
@@ -1361,10 +1425,10 @@ NLS::Render::Resources::Material* GetOrCreateEditorDefaultMaterial(NLS::Editor::
     return &fallback;
 }
 
-std::unordered_map<NLS::Engine::Serialize::ObjectId, NLS::Engine::GameObject*> BuildPrefabInstanceObjectIndex(
-    const NLS::Editor::Assets::PrefabInstanceRecord& instance)
+std::unordered_map<NLS::Engine::ObjectId, NLS::Engine::GameObject*> BuildPrefabInstanceObjectIndex(
+    const NLS::Editor::PrefabInstanceRecord& instance)
 {
-    std::unordered_map<NLS::Engine::Serialize::ObjectId, NLS::Engine::GameObject*> objectsBySourceId;
+    std::unordered_map<NLS::Engine::ObjectId, NLS::Engine::GameObject*> objectsBySourceId;
     objectsBySourceId.reserve(instance.sourceByInstanceObject.size());
     for (const auto& mapping : instance.sourceByInstanceObject)
         objectsBySourceId.emplace(mapping.second, const_cast<NLS::Engine::GameObject*>(mapping.first));
@@ -1372,7 +1436,7 @@ std::unordered_map<NLS::Engine::Serialize::ObjectId, NLS::Engine::GameObject*> B
 }
 
 RendererResourceLiveObjectIndex BuildRendererResourceLiveObjectIndex(
-    const NLS::Editor::Assets::PrefabInstanceRecord& instance)
+    const NLS::Editor::PrefabInstanceRecord& instance)
 {
     RendererResourceLiveObjectIndex index;
     index.instance = &instance;
@@ -1382,7 +1446,7 @@ RendererResourceLiveObjectIndex BuildRendererResourceLiveObjectIndex(
 }
 
 bool IsObjectInSceneHierarchy(
-    const NLS::Engine::SceneSystem::Scene& scene,
+    const NLS::Engine::Scene& scene,
     const NLS::Engine::GameObject& object)
 {
     for (const auto* root : scene.GetGameObjects())
@@ -1396,28 +1460,27 @@ bool IsObjectInSceneHierarchy(
     return false;
 }
 
-std::optional<NLS::Engine::Assets::PrefabArtifact> TryLoadPrefabArtifactForRendererResourceResolution(
-    const NLS::Editor::Core::Context& context,
-    const NLS::Editor::Assets::PrefabInstanceRecord& instance)
+std::optional<NLS::Engine::PrefabArtifact> TryLoadPrefabArtifactForRendererResourceResolution(
+    const NLS::Editor::Context& context,
+    const NLS::Editor::PrefabInstanceRecord& instance)
 {
     if (!instance.prefabAssetId.IsValid())
         return std::nullopt;
 
     const auto projectRoot = ProjectRootFromAssetsPath(context.projectAssetsPath);
-    NLS::Editor::Assets::AssetDatabaseFacade database(
-        NLS::Editor::Assets::MakeProjectEditorAssetRoots(projectRoot));
-    if (!database.Refresh())
+    const auto databaseRoots = NLS::Editor::MakeProjectEditorAssetRoots(projectRoot);
+    if (!NLS::Editor::AssetDatabase::Refresh(databaseRoots))
         return std::nullopt;
 
-    const auto assetPath = database.GUIDToAssetPath(instance.prefabAssetId.ToString());
+    const auto assetPath = NLS::Editor::AssetDatabase::GUIDToAssetPath(instance.prefabAssetId.ToString(), databaseRoots);
     if (assetPath.empty())
         return std::nullopt;
 
-    return database.LoadPrefabArtifactAtPath(assetPath, instance.prefabSubAssetKey);
+    return NLS::Editor::AssetDatabase::LoadPrefabArtifactAtPath(assetPath, instance.prefabSubAssetKey, databaseRoots);
 }
 
-NLS::Engine::SceneSystem::Scene* ResolveGameObjectCreationScene(
-    NLS::Editor::Core::Context& m_context,
+NLS::Engine::Scene* ResolveGameObjectCreationScene(
+    NLS::Editor::Context& m_context,
     const NLS::Engine::GameObject* parent)
 {
     if (parent)
@@ -1448,10 +1511,10 @@ NLS::Engine::SceneSystem::Scene* ResolveGameObjectCreationScene(
 }
 
 bool IsGameObjectCreationSceneLive(
-    NLS::Editor::Core::Context& m_context,
-    const NLS::Engine::SceneSystem::Scene* scene,
-    const NLS::Editor::Core::EditorActions::SceneMutationToken& sceneToken,
-    const NLS::Editor::Core::EditorActions& actions)
+    NLS::Editor::Context& m_context,
+    const NLS::Engine::Scene* scene,
+    const NLS::Editor::EditorActions::SceneMutationToken& sceneToken,
+    const NLS::Editor::EditorActions& actions)
 {
     if (!scene)
         return false;
@@ -1474,8 +1537,8 @@ bool IsGameObjectCreationSceneLive(
 }
 
 bool IsGameObjectCreationSceneLive(
-    NLS::Editor::Core::Context& m_context,
-    const NLS::Engine::SceneSystem::Scene* scene)
+    NLS::Editor::Context& m_context,
+    const NLS::Engine::Scene* scene)
 {
     if (!scene)
         return false;
@@ -1491,8 +1554,8 @@ bool IsGameObjectCreationSceneLive(
 }
 
 void MarkGameObjectCreationSceneDirty(
-    NLS::Editor::Core::Context& m_context,
-    NLS::Engine::SceneSystem::Scene& scene)
+    NLS::Editor::Context& m_context,
+    NLS::Engine::Scene& scene)
 {
     if (m_context.activePrefabStage.has_value() &&
         m_context.activePrefabStage->stageScene &&
@@ -1503,12 +1566,12 @@ void MarkGameObjectCreationSceneDirty(
         return;
     }
 
-    if (m_context.sceneManager.GetCurrentScene() == &scene)
-        m_context.sceneManager.MarkCurrentSceneDirty();
+    if (m_context.sceneManager.IsLoadedScene(scene))
+        m_context.sceneManager.MarkSceneDirty(scene);
 }
 
-NLS::Engine::SceneSystem::Scene* ResolveSceneForLiveObject(
-    NLS::Editor::Core::Context& m_context,
+NLS::Engine::Scene* ResolveSceneForLiveObject(
+    NLS::Editor::Context& m_context,
     const NLS::Engine::GameObject& object)
 {
     if (m_context.activePrefabStage.has_value() &&
@@ -1518,11 +1581,8 @@ NLS::Engine::SceneSystem::Scene* ResolveSceneForLiveObject(
         return m_context.activePrefabStage->stageScene.get();
     }
 
-    auto* currentScene = m_context.sceneManager.GetCurrentScene();
-    if (currentScene && IsObjectInSceneHierarchy(*currentScene, object))
-        return currentScene;
-
-    return nullptr;
+    auto* scene = object.GetScene();
+    return scene && m_context.sceneManager.IsLoadedScene(*scene) ? scene : nullptr;
 }
 
 bool IsNormalMapTextureUniform(const std::string& uniformName)
@@ -1532,26 +1592,26 @@ bool IsNormalMapTextureUniform(const std::string& uniformName)
 }
 
 void BindRendererResourceMaterialTextureParameter(
-    NLS::Render::Resources::Material& material,
+    NLS::Render::Material& material,
     const std::string& uniformName,
-    NLS::Render::Resources::Texture2D* texture)
+    NLS::Render::Texture2D* texture)
 {
     if (texture == nullptr)
         return;
 
     const auto* existingParameter = material.GetParameterBlock().TryGet(uniformName);
     if (existingParameter != nullptr &&
-        existingParameter->type() == typeid(NLS::Render::Resources::Texture2D*))
+        existingParameter->type() == typeid(NLS::Render::Texture2D*))
     {
         material.SetRawParameter(uniformName, texture);
         return;
     }
 
-    material.Set<NLS::Render::Resources::Texture2D*>(uniformName, texture);
+    material.Set<NLS::Render::Texture2D*>(uniformName, texture);
     const auto* parameter = material.GetParameterBlock().TryGet(uniformName);
     if (parameter != nullptr &&
-        parameter->type() == typeid(NLS::Render::Resources::Texture2D*) &&
-        std::any_cast<NLS::Render::Resources::Texture2D*>(*parameter) == texture)
+        parameter->type() == typeid(NLS::Render::Texture2D*) &&
+        std::any_cast<NLS::Render::Texture2D*>(*parameter) == texture)
     {
         return;
     }
@@ -1570,14 +1630,14 @@ bool ResolvedMaterialPathMatches(
 
     auto normalizeMaterialPath = [](const std::string& path)
     {
-        auto normalized = NLS::Core::ResourceManagement::MaterialManager::ResolveResourcePath(path);
+        auto normalized = NLS::Core::MaterialManager::ResolveResourcePath(path);
         std::replace(normalized.begin(), normalized.end(), '\\', '/');
         return std::filesystem::path(normalized).lexically_normal().generic_string();
     };
     return normalizeMaterialPath(materialPath) == normalizeMaterialPath(expectedPath);
 }
 
-bool HasResolvedMaterialBindings(NLS::Engine::Components::MeshRenderer& meshRenderer)
+bool HasResolvedMaterialBindings(NLS::Engine::MeshRenderer& meshRenderer)
 {
     const auto paths = meshRenderer.GetMaterialPaths();
     if (paths.empty())
@@ -1609,8 +1669,8 @@ bool HasResolvedMaterialBindings(NLS::Engine::Components::MeshRenderer& meshRend
     return true;
 }
 
-const NLS::Editor::Assets::PrefabInstanceRecord* ResolveLivePrefabInstance(
-    NLS::Editor::Core::EditorActions& actions,
+const NLS::Editor::PrefabInstanceRecord* ResolveLivePrefabInstance(
+    NLS::Editor::EditorActions& actions,
     const RendererResourceResolutionState& state)
 {
     if (state.cancelled.load(std::memory_order_acquire))
@@ -1657,7 +1717,7 @@ void RendererResourceResolutionTargetDestroyed(
 }
 
 NLS::Engine::GameObject* ResolveLiveTaskObject(
-    const std::unordered_map<NLS::Engine::Serialize::ObjectId, NLS::Engine::GameObject*>& liveObjectsBySourceId,
+    const std::unordered_map<NLS::Engine::ObjectId, NLS::Engine::GameObject*>& liveObjectsBySourceId,
     const RendererResourceResolutionTask& task)
 {
     const auto found = liveObjectsBySourceId.find(task.sourceObject);
@@ -1667,9 +1727,9 @@ NLS::Engine::GameObject* ResolveLiveTaskObject(
     return object;
 }
 
-const std::unordered_map<NLS::Engine::Serialize::ObjectId, NLS::Engine::GameObject*>* EnsureRendererResourceLiveObjectIndex(
+const std::unordered_map<NLS::Engine::ObjectId, NLS::Engine::GameObject*>* EnsureRendererResourceLiveObjectIndex(
     RendererResourceResolutionState& state,
-    const NLS::Editor::Assets::PrefabInstanceRecord& liveInstance)
+    const NLS::Editor::PrefabInstanceRecord& liveInstance)
 {
     std::lock_guard lock(state.lifecycleMutex);
     if (state.liveObjects.instance != &liveInstance ||
@@ -1681,7 +1741,7 @@ const std::unordered_map<NLS::Engine::Serialize::ObjectId, NLS::Engine::GameObje
     return &state.liveObjects.objectsBySourceId;
 }
 
-bool MeshFilterHasBoundMeshWithoutResolving(const NLS::Engine::Components::MeshFilter& meshFilter)
+bool MeshFilterHasBoundMeshWithoutResolving(const NLS::Engine::MeshFilter& meshFilter)
 {
     return meshFilter.HasResolvedTransientMesh() || meshFilter.GetMeshReference().Get() != nullptr;
 }
@@ -1690,10 +1750,10 @@ void CountResolvedRendererResources(
     NLS::Engine::GameObject& object,
     RendererResourceInstanceStats& stats)
 {
-    if (auto* meshRenderer = object.GetComponent<NLS::Engine::Components::MeshRenderer>())
+    if (auto* meshRenderer = object.GetComponent<NLS::Engine::MeshRenderer>())
     {
         ++stats.meshRenderers;
-        if (auto* meshFilter = object.GetComponent<NLS::Engine::Components::MeshFilter>();
+        if (auto* meshFilter = object.GetComponent<NLS::Engine::MeshFilter>();
             meshFilter != nullptr && MeshFilterHasBoundMeshWithoutResolving(*meshFilter))
             ++stats.boundMeshes;
 
@@ -1716,10 +1776,10 @@ RendererResourceInstanceStats CountResolvedRendererResources(NLS::Engine::GameOb
     return stats;
 }
 
-NLS::Editor::Core::PrefabInstanceAssetResolutionOptions MakeDragDropPrefabInstanceAssetResolutionOptions(
-    const NLS::Editor::Assets::AssetDragDropResult& dragDrop)
+NLS::Editor::PrefabInstanceAssetResolutionOptions MakeDragDropPrefabInstanceAssetResolutionOptions(
+    const NLS::Editor::AssetDragDropResult& dragDrop)
 {
-    NLS::Editor::Core::PrefabInstanceAssetResolutionOptions options;
+    NLS::Editor::PrefabInstanceAssetResolutionOptions options;
     if (dragDrop.deferredAssetReferenceResolutionRequested)
     {
         options.hideRootUntilRendererResourcesReady = true;
@@ -1847,23 +1907,43 @@ auto FindCachedResourceByEquivalentPath(
     return nullptr;
 }
 
-NLS::Core::ResourceManagement::MaterialManager::Material* FindCachedMaterialByEquivalentPath(
-    NLS::Core::ResourceManagement::MaterialManager& materialManager,
+NLS::Core::MaterialManager::Material* FindCachedMaterialByEquivalentPath(
+    NLS::Core::MaterialManager& materialManager,
     const std::string& path)
 {
     if (auto* material = materialManager.FindRegisteredMaterialByEquivalentArtifactPath(path))
         return material;
 
-    return FindCachedResourceByEquivalentPath(
+    static std::mutex negativeMemoMutex;
+    static std::unordered_map<std::string, size_t> negativeMemo;
+    const size_t resourceCount = materialManager.GetResourceCount();
+    {
+        std::lock_guard lock(negativeMemoMutex);
+        if (const auto found = negativeMemo.find(path);
+            found != negativeMemo.end() && found->second == resourceCount)
+        {
+            return nullptr;
+        }
+    }
+
+    auto* cached = FindCachedResourceByEquivalentPath(
         materialManager,
         BuildEquivalentResourcePathCandidates(
             path,
-            NLS::Core::ResourceManagement::MaterialManager::ResolveResourcePath(path),
+            NLS::Core::MaterialManager::ResolveResourcePath(path),
             {}));
+    {
+        std::lock_guard lock(negativeMemoMutex);
+        if (cached != nullptr)
+            negativeMemo.erase(path);
+        else
+            negativeMemo[path] = resourceCount;
+    }
+    return cached;
 }
 
-NLS::Core::ResourceManagement::TextureManager::Texture2D* FindCachedTextureByEquivalentPath(
-    NLS::Core::ResourceManagement::TextureManager& textureManager,
+NLS::Core::TextureManager::Texture2D* FindCachedTextureByEquivalentPath(
+    NLS::Core::TextureManager& textureManager,
     const std::string& path)
 {
     if (auto* texture = textureManager.GetArtifactResource(path, false))
@@ -1872,19 +1952,19 @@ NLS::Core::ResourceManagement::TextureManager::Texture2D* FindCachedTextureByEqu
 }
 
 bool MaterialTextureParameterMatchesResourcePath(
-    const NLS::Render::Resources::Material& material,
+    const NLS::Render::Material& material,
     const std::string& uniformName,
     const std::string& texturePath,
-    NLS::Core::ResourceManagement::TextureManager& textureManager)
+    NLS::Core::TextureManager& textureManager)
 {
     const auto* parameter = material.GetParameterBlock().TryGet(uniformName);
     if (parameter == nullptr ||
-        parameter->type() != typeid(NLS::Render::Resources::Texture2D*))
+        parameter->type() != typeid(NLS::Render::Texture2D*))
     {
         return false;
     }
 
-    auto* boundTexture = std::any_cast<NLS::Render::Resources::Texture2D*>(*parameter);
+    auto* boundTexture = std::any_cast<NLS::Render::Texture2D*>(*parameter);
     // A scene-restored material can already own the exact texture pointer
     // while the texture manager index is still catching up. Treat that
     // pointer as authoritative for the live instance; the manager lookup is
@@ -1899,27 +1979,27 @@ bool MaterialTextureParameterMatchesResourcePath(
         boundTexture == currentTexture;
 }
 
-NLS::Render::Resources::Texture2D* FindBoundMaterialTexture(
-    const NLS::Render::Resources::Material& material,
+NLS::Render::Texture2D* FindBoundMaterialTexture(
+    const NLS::Render::Material& material,
     const std::string& uniformName)
 {
     const auto* parameter = material.GetParameterBlock().TryGet(uniformName);
     if (parameter == nullptr ||
-        parameter->type() != typeid(NLS::Render::Resources::Texture2D*))
+        parameter->type() != typeid(NLS::Render::Texture2D*))
         return nullptr;
-    auto* boundTexture = std::any_cast<NLS::Render::Resources::Texture2D*>(*parameter);
+    auto* boundTexture = std::any_cast<NLS::Render::Texture2D*>(*parameter);
     return boundTexture;
 }
 
 size_t CountPendingTrackedRendererResourceTextureLoads(RendererResourceResolutionState& state)
 {
     if (state.textureLoadsByPath.empty() ||
-        !NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>())
+        !NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
     {
         return 0u;
     }
 
-    auto& textureManager = NLS_SERVICE(NLS::Core::ResourceManagement::TextureManager);
+    auto& textureManager = NLS_SERVICE(NLS::Core::TextureManager);
     size_t pendingTextureLoadCount = 0u;
     for (const auto& texturePath : state.textureLoadsByPath)
     {
@@ -1945,20 +2025,44 @@ bool HasPendingTrackedRendererResourceTextureLoads(RendererResourceResolutionSta
     return CountPendingTrackedRendererResourceTextureLoads(state) > 0u;
 }
 
-NLS::Core::ResourceManagement::MeshManager::Mesh* FindCachedMeshByEquivalentPath(
-    NLS::Core::ResourceManagement::MeshManager& meshManager,
+NLS::Core::MeshManager::Mesh* FindCachedMeshByEquivalentPath(
+    NLS::Core::MeshManager& meshManager,
     const std::string& path)
 {
-    return FindCachedResourceByEquivalentPath(
+    // Resolution polls this on every step for each pending mesh task. A miss
+    // used to copy and normalize-scan the whole mesh cache every time; memoize
+    // misses keyed by registry size so repeated polls stay O(1) until a new
+    // mesh registers.
+    static std::mutex negativeMemoMutex;
+    static std::unordered_map<std::string, size_t> negativeMemo;
+    const size_t resourceCount = meshManager.GetResourceCount();
+    {
+        std::lock_guard lock(negativeMemoMutex);
+        if (const auto found = negativeMemo.find(path);
+            found != negativeMemo.end() && found->second == resourceCount)
+        {
+            return nullptr;
+        }
+    }
+
+    auto* cached = FindCachedResourceByEquivalentPath(
         meshManager,
         BuildEquivalentResourcePathCandidates(
             path,
-            NLS::Core::ResourceManagement::MeshManager::ResolveResourcePath(path),
-            NLS::Core::ResourceManagement::MeshManager::ProjectAssetsRoot()));
+            NLS::Core::MeshManager::ResolveResourcePath(path),
+            NLS::Core::MeshManager::ProjectAssetsRoot()));
+    {
+        std::lock_guard lock(negativeMemoMutex);
+        if (cached != nullptr)
+            negativeMemo.erase(path);
+        else
+            negativeMemo[path] = resourceCount;
+    }
+    return cached;
 }
 
 void ApplyRendererResourceMaterialPathHints(
-    const std::unordered_map<NLS::Engine::Serialize::ObjectId, NLS::Engine::GameObject*>& liveObjectsBySourceId,
+    const std::unordered_map<NLS::Engine::ObjectId, NLS::Engine::GameObject*>& liveObjectsBySourceId,
     const std::vector<RendererResourceResolutionTask>& materialTasks)
 {
     for (const auto& materialTask : materialTasks)
@@ -1971,16 +2075,16 @@ void ApplyRendererResourceMaterialPathHints(
         if (!object || !object->IsAlive())
             continue;
 
-        if (auto* meshRenderer = object->GetComponent<NLS::Engine::Components::MeshRenderer>())
+        if (auto* meshRenderer = object->GetComponent<NLS::Engine::MeshRenderer>())
             meshRenderer->SetMaterialPathHints(materialTask.materialPaths);
     }
 }
 
 void AdoptPreviewResourceHandoff(
-    const std::unordered_map<NLS::Engine::Serialize::ObjectId, NLS::Engine::GameObject*>& liveObjectsBySourceId,
+    const std::unordered_map<NLS::Engine::ObjectId, NLS::Engine::GameObject*>& liveObjectsBySourceId,
     const std::vector<RendererResourceResolutionTask>& meshTasks,
     const std::vector<RendererResourceResolutionTask>& materialTasks,
-    NLS::Editor::Core::PrefabInstancePreviewResourceHandoff& handoff,
+    NLS::Editor::PrefabInstancePreviewResourceHandoff& handoff,
     std::unordered_map<std::string, std::shared_ptr<MeshArtifactLoadState>>& meshLoadsByPath)
 {
     ApplyRendererResourceMaterialPathHints(liveObjectsBySourceId, materialTasks);
@@ -2013,8 +2117,8 @@ void AdoptPreviewResourceHandoff(
         if (!object || !object->IsAlive())
             continue;
 
-        auto* meshFilter = object->GetComponent<NLS::Engine::Components::MeshFilter>();
-        auto* meshRenderer = object->GetComponent<NLS::Engine::Components::MeshRenderer>();
+        auto* meshFilter = object->GetComponent<NLS::Engine::MeshFilter>();
+        auto* meshRenderer = object->GetComponent<NLS::Engine::MeshRenderer>();
         if (!meshFilter || !meshRenderer)
             continue;
 
@@ -2028,7 +2132,7 @@ void AdoptPreviewResourceHandoff(
             });
         if (foundMaterialTask != materialTasks.end())
             meshRenderer->SetMaterialPathHints(foundMaterialTask->materialPaths);
-        meshRenderer->SetFrustumBehaviour(NLS::Engine::Components::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
+        meshRenderer->SetFrustumBehaviour(NLS::Engine::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
     }
 
     // Keep the handoff armed until QueuePrefabInstanceAssetResolution successfully
@@ -2036,7 +2140,7 @@ void AdoptPreviewResourceHandoff(
 }
 
 NLS::Engine::GameObject* FindLiveGameObjectByAddress(
-    NLS::Engine::SceneSystem::Scene& scene,
+    NLS::Engine::Scene& scene,
     const NLS::Engine::GameObject* candidate)
 {
     if (!candidate)
@@ -2079,7 +2183,7 @@ void ForEachMeshRendererInSubtree(NLS::Engine::GameObject& root, const Callback&
         if (!object || !object->IsAlive())
             continue;
 
-        if (auto* meshRenderer = object->GetComponent<NLS::Engine::Components::MeshRenderer>())
+        if (auto* meshRenderer = object->GetComponent<NLS::Engine::MeshRenderer>())
             callback(*meshRenderer);
 
         for (auto* child : object->GetChildren())
@@ -2097,13 +2201,13 @@ RendererResourceResolutionTextureReadinessSnapshot BuildLiveRendererResourceText
     if (!root || !root->IsAlive())
         return snapshot;
 
-    auto* textureManager = NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>()
-        ? &NLS_SERVICE(NLS::Core::ResourceManagement::TextureManager)
+    auto* textureManager = NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>()
+        ? &NLS_SERVICE(NLS::Core::TextureManager)
         : nullptr;
 
     ForEachMeshRendererInSubtree(
         *root,
-        [&snapshot, textureManager](NLS::Engine::Components::MeshRenderer& meshRenderer)
+        [&snapshot, textureManager](NLS::Engine::MeshRenderer& meshRenderer)
         {
             const auto materialCount = meshRenderer.GetMaterials().size();
             for (size_t materialIndex = 0u; materialIndex < materialCount; ++materialIndex)
@@ -2145,11 +2249,11 @@ void AcquirePrefabInstanceRendererOwnersFromLiveRoot(
 {
     ForEachMeshRendererInSubtree(
         root,
-        [&ownerToken](NLS::Engine::Components::MeshRenderer& meshRenderer)
+        [&ownerToken](NLS::Engine::MeshRenderer& meshRenderer)
         {
             auto* owner = meshRenderer.gameobject();
             auto* meshFilter = owner != nullptr
-                ? owner->GetComponent<NLS::Engine::Components::MeshFilter>()
+                ? owner->GetComponent<NLS::Engine::MeshFilter>()
                 : nullptr;
             if (meshFilter != nullptr)
             {
@@ -2212,7 +2316,7 @@ void SuppressRendererResourceResolutionRootRendering(NLS::Engine::GameObject& ro
 {
     ForEachMeshRendererInSubtree(
         root,
-        [](NLS::Engine::Components::MeshRenderer& meshRenderer)
+        [](NLS::Engine::MeshRenderer& meshRenderer)
         {
             meshRenderer.SetTransientRenderingSuppressed(true);
         });
@@ -2222,26 +2326,30 @@ void RestoreRendererResourceResolutionRootRendering(NLS::Engine::GameObject& roo
 {
     ForEachMeshRendererInSubtree(
         root,
-        [](NLS::Engine::Components::MeshRenderer& meshRenderer)
+        [](NLS::Engine::MeshRenderer& meshRenderer)
         {
             meshRenderer.SetTransientRenderingSuppressed(false);
         });
 }
 
 void ReacquirePrefabInstanceRendererOwnersFromLiveScene(
-    const NLS::Editor::Assets::PrefabInstanceRegistry& prefabInstanceRegistry)
+    const NLS::Editor::PrefabInstanceRegistry& prefabInstanceRegistry)
 {
     if (!NLS::Core::ServiceLocator::Contains<ResourceLifetimeRegistry>())
         return;
 
-    (void)NLS::Editor::Core::RefreshPrefabInstanceResourceOwnersForTrim(
+    (void)NLS::Editor::RefreshPrefabInstanceResourceOwnersForTrim(
         NLS_SERVICE(ResourceLifetimeRegistry),
         prefabInstanceRegistry);
 }
 
-void RefreshHierarchyAfterPrefabInstanceRegistration(NLS::Editor::Core::PanelsManager& panelsManager)
+void RefreshHierarchyAfterPrefabInstanceRegistration(NLS::Editor::PanelsManager& panelsManager)
 {
-    panelsManager.GetPanelAs<NLS::Editor::Panels::Hierarchy>("Hierarchy").RebuildFromCurrentScene();
+    // Refresh whichever hierarchy panel is present, identified by type and id together.
+    if (auto* hierarchy = panelsManager.TryGetPanelAs<NLS::Editor::Hierarchy>("Hierarchy"))
+    {
+        hierarchy->InvalidateBuild();
+    }
 }
 
 void RestoreRendererResourceResolutionRootVisibility(RendererResourceResolutionState& state)
@@ -2258,8 +2366,8 @@ void RestoreRendererResourceResolutionRootVisibility(RendererResourceResolutionS
 }
 
 void PublishResidentPrefabPreviewFromLiveInstance(
-    NLS::Editor::Core::EditorActions& actions,
-    const NLS::Editor::Assets::PrefabInstanceRecord& instance)
+    NLS::Editor::EditorActions& actions,
+    const NLS::Editor::PrefabInstanceRecord& instance)
 {
     auto& context = actions.GetContext();
     const auto* sourcePrefab = instance.SharedSourcePrefab();
@@ -2270,7 +2378,7 @@ void PublishResidentPrefabPreviewFromLiveInstance(
     }
 
     const auto loadedKey =
-        NLS::Editor::Assets::TryGetImportedPrefabLoadKeyForArtifact(*sourcePrefab);
+        NLS::Editor::TryGetImportedPrefabLoadKeyForArtifact(*sourcePrefab);
     const auto sourceAssetPath = loadedKey.has_value()
         ? loadedKey->source.sourceAssetPath
         : std::string {};
@@ -2301,9 +2409,9 @@ void PublishResidentPrefabPreviewFromLiveInstance(
 }
 
 void MarkRendererResourceResolutionSucceeded(
-    NLS::Editor::Core::EditorActions& actions,
+    NLS::Editor::EditorActions& actions,
     NLS::Engine::GameObject& instanceRoot,
-    const NLS::Core::Assets::AssetId prefabAssetId)
+    const NLS::Core::AssetId prefabAssetId)
 {
     auto& context = actions.GetContext();
     if (context.residentPrefabPreviewRegistry != nullptr)
@@ -2320,7 +2428,7 @@ void MarkRendererResourceResolutionSucceeded(
 }
 
 void MarkRendererResourceResolutionFailedPlaceholder(
-    NLS::Editor::Core::EditorActions& actions,
+    NLS::Editor::EditorActions& actions,
     RendererResourceResolutionState& state)
 {
     auto* root = state.instanceRoot;
@@ -2329,19 +2437,12 @@ void MarkRendererResourceResolutionFailedPlaceholder(
         actions.GetContext().prefabInstanceRegistry.MarkInstanceResourceFailure(*root, true);
         actions.GetContext().prefabInstanceRegistry.MarkInstancePendingResources(*root, false);
     }
-    actions.GetPanelsManager().GetPanelAs<NLS::Editor::Panels::Hierarchy>("Hierarchy").RebuildFromCurrentScene();
-}
-
-bool ShouldRevealRendererResourceResolutionObjectBeforeAllReady(
-    const bool rootRenderingSuppressedUntilRendererResourcesReady,
-    const bool allowProgressiveRevealBeforeAllResourcesReady)
-{
-    return rootRenderingSuppressedUntilRendererResourcesReady &&
-        allowProgressiveRevealBeforeAllResourcesReady;
+    if (auto* hierarchy = actions.GetPanelsManager().TryGetPanelAs<NLS::Editor::Hierarchy>("Hierarchy"))
+        hierarchy->InvalidateBuild();
 }
 
 void RollbackSuppressedRendererResourceResolutionRoot(
-    NLS::Editor::Core::EditorActions& actions,
+    NLS::Editor::EditorActions& actions,
     RendererResourceResolutionState& state)
 {
     if (!state.rootRenderingSuppressedUntilRendererResourcesReady)
@@ -2354,7 +2455,7 @@ void RollbackSuppressedRendererResourceResolutionRoot(
 }
 
 void RollbackFailedRendererResourceResolutionRoot(
-    NLS::Editor::Core::EditorActions& actions,
+    NLS::Editor::EditorActions& actions,
     RendererResourceResolutionState& state)
 {
     if (state.rootRenderingSuppressedUntilRendererResourcesReady)
@@ -2371,13 +2472,13 @@ void TryRevealRendererResourceResolutionObject(
     RendererResourceResolutionState& state,
     NLS::Engine::GameObject& object)
 {
-    if (!NLS::Editor::Core::ShouldRevealRendererResourceResolutionObjectBeforeAllReady(
+    if (!NLS::Editor::ShouldRevealRendererResourceResolutionObjectBeforeAllReady(
             state.rootRenderingSuppressedUntilRendererResourcesReady,
             state.allowProgressiveRevealBeforeAllResourcesReady))
         return;
 
-    auto* meshFilter = object.GetComponent<NLS::Engine::Components::MeshFilter>();
-    auto* meshRenderer = object.GetComponent<NLS::Engine::Components::MeshRenderer>();
+    auto* meshFilter = object.GetComponent<NLS::Engine::MeshFilter>();
+    auto* meshRenderer = object.GetComponent<NLS::Engine::MeshRenderer>();
     if (!meshFilter || !meshRenderer)
         return;
 
@@ -2394,8 +2495,8 @@ void TryRevealRendererResourceResolutionObject(
 }
 
 bool BuildPrefabAssetResolutionTasksFromTemplates(
-    const std::vector<NLS::Editor::Assets::ImportedPrefabRendererDependencyTemplate>& templates,
-    const NLS::Editor::Assets::PrefabInstanceRecord& instance,
+    const std::vector<NLS::Editor::ImportedPrefabRendererDependencyTemplate>& templates,
+    const NLS::Editor::PrefabInstanceRecord& instance,
     std::vector<RendererResourceResolutionTask>& meshTasks,
     std::vector<RendererResourceResolutionTask>& materialTasks,
     const std::shared_ptr<RendererResourceResolutionStats>& stats,
@@ -2413,8 +2514,8 @@ bool BuildPrefabAssetResolutionTasksFromTemplates(
         if (!instanceObject || !instanceObject->IsAlive())
             continue;
 
-        auto* meshFilter = instanceObject->GetComponent<NLS::Engine::Components::MeshFilter>();
-        auto* meshRenderer = instanceObject->GetComponent<NLS::Engine::Components::MeshRenderer>();
+        auto* meshFilter = instanceObject->GetComponent<NLS::Engine::MeshFilter>();
+        auto* meshRenderer = instanceObject->GetComponent<NLS::Engine::MeshRenderer>();
         if (!meshRenderer && !meshFilter)
             continue;
 
@@ -2459,9 +2560,9 @@ bool BuildPrefabAssetResolutionTasksFromTemplates(
 }
 
 void CollectPrefabAssetResolutionTasks(
-    const NLS::Engine::Assets::PrefabArtifact& prefab,
-    const NLS::Editor::Assets::PrefabInstanceRecord& instance,
-    const std::shared_ptr<const std::vector<NLS::Editor::Assets::ImportedPrefabRendererDependencyTemplate>>&
+    const NLS::Engine::PrefabArtifact& prefab,
+    const NLS::Editor::PrefabInstanceRecord& instance,
+    const std::shared_ptr<const std::vector<NLS::Editor::ImportedPrefabRendererDependencyTemplate>>&
         cachedRendererDependencyTemplates,
     std::vector<RendererResourceResolutionTask>& meshTasks,
     std::vector<RendererResourceResolutionTask>& materialTasks,
@@ -2472,8 +2573,8 @@ void CollectPrefabAssetResolutionTasks(
 {
     const auto builtDependencyTemplates =
         (!cachedRendererDependencyTemplates || cachedRendererDependencyTemplates->empty())
-            ? NLS::Editor::Assets::BuildImportedPrefabRendererDependencyTemplates(prefab)
-            : std::vector<NLS::Editor::Assets::ImportedPrefabRendererDependencyTemplate> {};
+            ? NLS::Editor::BuildImportedPrefabRendererDependencyTemplates(prefab)
+            : std::vector<NLS::Editor::ImportedPrefabRendererDependencyTemplate> {};
     const auto& dependencyTemplates =
         (cachedRendererDependencyTemplates && !cachedRendererDependencyTemplates->empty())
             ? *cachedRendererDependencyTemplates
@@ -2583,7 +2684,7 @@ void InitializeRendererResourceMaterialPrewarmPaths(
 
 size_t CountPendingRendererResourceMaterialPrewarmPaths(
     const RendererResourceResolutionState& state,
-    NLS::Core::ResourceManagement::MaterialManager& materialManager)
+    NLS::Core::MaterialManager& materialManager)
 {
     return static_cast<size_t>(std::count_if(
         state.materialLoadsByPath.begin(),
@@ -2598,7 +2699,7 @@ void PrewarmRendererResourceMaterialArtifacts(RendererResourceResolutionState& s
 {
     if (!state.shareSceneLoadFrameBudget ||
         state.materialPrewarmPaths.empty() ||
-        !NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::MaterialManager>())
+        !NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>())
     {
         return;
     }
@@ -2606,8 +2707,10 @@ void PrewarmRendererResourceMaterialArtifacts(RendererResourceResolutionState& s
     const size_t maxPendingLoads = state.streamingBudget.materialPrewarmsPerFrame;
     if (maxPendingLoads == 0u)
         return;
+    if (state.nextMaterialPrewarmPath >= state.materialPrewarmPaths.size())
+        return;
 
-    auto& materialManager = NLS_SERVICE(NLS::Core::ResourceManagement::MaterialManager);
+    auto& materialManager = NLS_SERVICE(NLS::Core::MaterialManager);
     size_t remainingSlots = maxPendingLoads;
     const auto pendingLoads = CountPendingRendererResourceMaterialPrewarmPaths(state, materialManager);
     if (pendingLoads >= remainingSlots)
@@ -2624,7 +2727,7 @@ void PrewarmRendererResourceMaterialArtifacts(RendererResourceResolutionState& s
             continue;
         }
 
-        std::optional<NLS::Core::ResourceManagement::MaterialManager::AsyncPreviewRequestResult>
+        std::optional<NLS::Core::MaterialManager::AsyncPreviewRequestResult>
             requestResult;
         const bool requested = TrackRendererResourceAsyncInterest(
             state,
@@ -2672,7 +2775,7 @@ void PrewarmRendererResourceMaterialArtifacts(RendererResourceResolutionState& s
 }
 
 void PrewarmRendererResourceMeshArtifacts(
-    NLS::Editor::Core::EditorActions& actions,
+    NLS::Editor::EditorActions& actions,
     RendererResourceResolutionState& state)
 {
     if (!state.shareSceneLoadFrameBudget ||
@@ -2682,8 +2785,35 @@ void PrewarmRendererResourceMeshArtifacts(
         return;
     }
 
+    // Bound the prewarm by the per-frame mesh budget instead of the in-flight
+    // cap. Scheduling every mesh at once put hundreds of artifact reads on the
+    // startup path (Sponza measured ~6s inside the resource queue); the frame
+    // loop keeps draining the same set and the pop pass also starts loads, so a
+    // small head start preserves pipelining without blocking scene restore.
+    // NLS_STARTUP_MESH_PREWARM=all restores the previous unbounded behavior for
+    // A/B diagnosis of startup-only rendering regressions.
+    size_t maxScheduledLoads = state.streamingBudget.meshPrewarmsPerFrame;
+    if (const char* override = std::getenv("NLS_STARTUP_MESH_PREWARM");
+        override != nullptr && std::string_view(override) == "all")
+    {
+        maxScheduledLoads = state.streamingBudget.maxInflightMeshLoads;
+    }
+    if (maxScheduledLoads == 0u)
+        return;
+
+    const bool anyUnstartedMeshLoad = std::any_of(
+        state.remainingTasks.begin(),
+        state.remainingTasks.end(),
+        [](const RendererResourceResolutionTask& task)
+        {
+            return task.kind == RendererResourceResolutionTaskKind::Mesh && !task.meshLoad;
+        });
+    if (!anyUnstartedMeshLoad)
+        return;
+
     std::unordered_set<std::string> requestedPaths;
     size_t scheduledLoads = 0u;
+    size_t sharedLoads = 0u;
     for (auto& task : state.remainingTasks)
     {
         if (task.kind != RendererResourceResolutionTaskKind::Mesh)
@@ -2695,17 +2825,16 @@ void PrewarmRendererResourceMeshArtifacts(
 
         if (StartMeshArtifactLoad(actions, task, state))
             ++scheduledLoads;
-        if (scheduledLoads >= state.streamingBudget.maxInflightMeshLoads)
+        else if (task.meshLoad)
+            ++sharedLoads;
+        if (scheduledLoads >= maxScheduledLoads)
             break;
     }
 
-    if (scheduledLoads != 0u)
+    if (scheduledLoads != 0u || sharedLoads != 0u)
     {
         NLS_LOG_INFO(
-            "Prewarmed renderer mesh artifact loads for scene restore: scheduled=" +
-            std::to_string(scheduledLoads) +
-            " uniquePaths=" +
-            std::to_string(requestedPaths.size()));
+            "Prewarmed renderer mesh artifact loads for scene restore: scheduled=" + std::to_string(scheduledLoads) + " shared=" + std::to_string(sharedLoads) + " uniquePaths=" + std::to_string(requestedPaths.size()));
     }
 }
 
@@ -2713,8 +2842,8 @@ void PrewarmRendererResourceMaterialTextures(RendererResourceResolutionState& st
 {
     if (!state.shareSceneLoadFrameBudget ||
         state.materialLoadsByPath.empty() ||
-        !NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::MaterialManager>() ||
-        !NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>())
+        !NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>() ||
+        !NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
     {
         return;
     }
@@ -2723,13 +2852,13 @@ void PrewarmRendererResourceMaterialTextures(RendererResourceResolutionState& st
     if (maxPendingLoads == 0u)
         return;
 
-    auto& textureManager = NLS_SERVICE(NLS::Core::ResourceManagement::TextureManager);
+    auto& textureManager = NLS_SERVICE(NLS::Core::TextureManager);
     const auto pendingLoads = CountPendingTrackedRendererResourceTextureLoads(state);
     if (pendingLoads >= maxPendingLoads)
         return;
     size_t remainingSlots = maxPendingLoads - pendingLoads;
 
-    auto& materialManager = NLS_SERVICE(NLS::Core::ResourceManagement::MaterialManager);
+    auto& materialManager = NLS_SERVICE(NLS::Core::MaterialManager);
     for (const auto& materialPath : state.materialLoadsByPath)
     {
         if (remainingSlots == 0u)
@@ -2775,7 +2904,7 @@ void PrewarmRendererResourceMaterialTextures(RendererResourceResolutionState& st
 
 template<typename FrameBudgetExpired>
 bool BindDeferredMaterialTextures(
-    NLS::Render::Resources::Material& material,
+    NLS::Render::Material& material,
     RendererResourceResolutionTask& task,
     RendererResourceResolutionState& state,
     const std::shared_ptr<RendererResourceResolutionStats>& stats,
@@ -2784,7 +2913,7 @@ bool BindDeferredMaterialTextures(
     const bool blockOnPendingTextures)
 {
     NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::BindMaterialTextures");
-    if (!NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>())
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
         return true;
 
     const auto& texturePaths = material.GetTextureResourcePaths();
@@ -2792,7 +2921,7 @@ bool BindDeferredMaterialTextures(
         return true;
 
     (void)frameBudgetExpired;
-    auto& textureManager = NLS_SERVICE(NLS::Core::ResourceManagement::TextureManager);
+    auto& textureManager = NLS_SERVICE(NLS::Core::TextureManager);
     size_t textureIndex = 0u;
     for (const auto& [uniformName, texturePath] : texturePaths)
     {
@@ -2866,16 +2995,16 @@ bool BindTrackedRendererResourceTexturesFromLiveRoot(
 {
     if (!state.instanceRoot ||
         !state.instanceRoot->IsAlive() ||
-        !NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>())
+        !NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
     {
         return false;
     }
 
-    auto& textureManager = NLS_SERVICE(NLS::Core::ResourceManagement::TextureManager);
+    auto& textureManager = NLS_SERVICE(NLS::Core::TextureManager);
     bool hasPendingTexture = false;
     ForEachMeshRendererInSubtree(
         *state.instanceRoot,
-        [&state, &textureManager, &hasPendingTexture](NLS::Engine::Components::MeshRenderer& meshRenderer)
+        [&state, &textureManager, &hasPendingTexture](NLS::Engine::MeshRenderer& meshRenderer)
         {
             const auto materialCount = meshRenderer.GetMaterials().size();
             for (size_t materialIndex = 0u; materialIndex < materialCount; ++materialIndex)
@@ -2898,7 +3027,7 @@ bool BindTrackedRendererResourceTexturesFromLiveRoot(
                         continue;
                     }
 
-                    if (NLS::Editor::Core::BindCachedRendererResourceMaterialTexture(
+                    if (NLS::Editor::BindCachedRendererResourceMaterialTexture(
                         *material,
                         uniformName,
                         texturePath,
@@ -2907,7 +3036,7 @@ bool BindTrackedRendererResourceTexturesFromLiveRoot(
                         continue;
                     }
 
-                    NLS::Render::Resources::Texture2D* texture = nullptr;
+                    NLS::Render::Texture2D* texture = nullptr;
                     TrackRendererResourceAsyncInterest(
                         state,
                         state.textureLoadsByPath,
@@ -2943,8 +3072,8 @@ bool BindTrackedRendererResourceTexturesFromLiveRoot(
 
 template<typename FrameBudgetExpired>
 bool BindDeferredMaterialPaths(
-    NLS::Editor::Core::EditorActions& actions,
-    NLS::Engine::Components::MeshRenderer& meshRenderer,
+    NLS::Editor::EditorActions& actions,
+    NLS::Engine::MeshRenderer& meshRenderer,
     RendererResourceResolutionTask& task,
     RendererResourceResolutionState& state,
     const std::shared_ptr<RendererResourceResolutionStats>& stats,
@@ -2959,7 +3088,7 @@ bool BindDeferredMaterialPaths(
         meshRenderer.SetMaterialPathHints(task.materialPaths);
         task.materialHintsApplied = true;
     }
-    if (!NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::MaterialManager>())
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>())
     {
         if (stats)
             stats->failedMaterialSlots += std::count_if(
@@ -2972,7 +3101,7 @@ bool BindDeferredMaterialPaths(
         return true;
     }
 
-    auto& materialManager = NLS_SERVICE(NLS::Core::ResourceManagement::MaterialManager);
+    auto& materialManager = NLS_SERVICE(NLS::Core::MaterialManager);
     if (task.nextMaterialSlot >= task.materialPaths.size())
     {
         task.nextMaterialSlot = 0u;
@@ -2991,7 +3120,7 @@ bool BindDeferredMaterialPaths(
             continue;
         }
 
-        auto* material = static_cast<NLS::Render::Resources::Material*>(nullptr);
+        auto* material = static_cast<NLS::Render::Material*>(nullptr);
         const auto materialReferences = meshRenderer.GetMaterialReferences();
         if (index < materialReferences.size())
         {
@@ -3097,11 +3226,31 @@ bool BindDeferredMaterialPaths(
     return task.nextMaterialSlot >= task.materialPaths.size();
 }
 
+bool TransientMeshBuffersAreUploaded(const NLS::Render::Mesh& mesh)
+{
+    for (uint32_t lod = 0u; lod < mesh.GetLODCount(); ++lod)
+    {
+        const auto* level = mesh.GetLODMesh(lod);
+        if (level == nullptr)
+            return false;
+        const auto indexView = level->GetIndexBufferView();
+        if ((level->GetVertexCount() != 0u &&
+                level->GetVertexBufferView().explicitBuffer == nullptr) ||
+            (level->GetIndexCount() != 0u &&
+                (!indexView.has_value() || indexView->explicitBuffer == nullptr)))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool BindDeferredMeshPath(
-    NLS::Engine::Components::MeshFilter& meshFilter,
-    NLS::Engine::Components::MeshRenderer& meshRenderer,
+    NLS::Engine::MeshFilter& meshFilter,
+    NLS::Engine::MeshRenderer& meshRenderer,
     RendererResourceResolutionTask& task,
-    std::string* pendingReason = nullptr)
+    std::string* pendingReason = nullptr,
+    const bool useBatchedGpuOnlyUpload = false)
 {
     NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::BindMeshPath");
     const auto markPending = [pendingReason](const char* reason)
@@ -3116,25 +3265,25 @@ bool BindDeferredMeshPath(
 
     if (meshFilter.GetMeshReference().Get() != nullptr && !meshFilter.HasResolvedTransientMesh())
     {
-        meshRenderer.SetFrustumBehaviour(NLS::Engine::Components::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
+        meshRenderer.SetFrustumBehaviour(NLS::Engine::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
         return true;
     }
 
-    if (!NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::MeshManager>())
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Core::MeshManager>())
     {
         meshFilter.SetModelPathHint(task.modelPath);
-        meshRenderer.SetFrustumBehaviour(NLS::Engine::Components::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
+        meshRenderer.SetFrustumBehaviour(NLS::Engine::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
         return true;
     }
 
-    auto& meshManager = NLS_SERVICE(NLS::Core::ResourceManagement::MeshManager);
+    auto& meshManager = NLS_SERVICE(NLS::Core::MeshManager);
     if (!task.meshLoad)
     {
         NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::FindCachedMesh");
         if (auto* cached = FindCachedMeshByEquivalentPath(meshManager, task.modelPath))
         {
             meshFilter.SetResolvedMeshFromReference(cached);
-            meshRenderer.SetFrustumBehaviour(NLS::Engine::Components::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
+            meshRenderer.SetFrustumBehaviour(NLS::Engine::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
             return true;
         }
         markPending("mesh-load-null-and-cache-miss");
@@ -3146,13 +3295,13 @@ bool BindDeferredMeshPath(
         if (auto* cached = FindCachedMeshByEquivalentPath(meshManager, task.modelPath))
         {
             meshFilter.SetResolvedMeshFromReference(cached);
-            meshRenderer.SetFrustumBehaviour(NLS::Engine::Components::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
+            meshRenderer.SetFrustumBehaviour(NLS::Engine::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
             return true;
         }
     }
 
-    std::shared_ptr<NLS::Render::Resources::Mesh> transientMesh;
-    std::shared_ptr<const NLS::Render::Assets::MeshArtifactData> data;
+    std::shared_ptr<NLS::Render::Mesh> transientMesh;
+    std::shared_ptr<const NLS::Render::MeshArtifactData> data;
     bool loadAccepted = true;
     bool loadFailed = false;
     bool loadCompleted = false;
@@ -3180,7 +3329,7 @@ bool BindDeferredMeshPath(
     if (loadFailed)
     {
         meshFilter.SetModelPathHint(task.modelPath);
-        meshRenderer.SetFrustumBehaviour(NLS::Engine::Components::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
+        meshRenderer.SetFrustumBehaviour(NLS::Engine::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
         task.failed = true;
         return true;
     }
@@ -3209,12 +3358,14 @@ bool BindDeferredMeshPath(
         else
         {
             NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::CreateTransientMesh");
-            auto owner = std::shared_ptr<Render::Resources::Mesh>(
-                new Render::Resources::Mesh(
+            auto owner = std::shared_ptr<NLS::Render::Mesh>(
+                new NLS::Render::Mesh(
                     data->vertices,
                     data->indices,
                     data->materialIndex,
-                    Render::Resources::MeshBufferUploadMode::CpuToGpu,
+                    useBatchedGpuOnlyUpload
+                        ? NLS::Render::MeshBufferUploadMode::GpuOnly
+                        : NLS::Render::MeshBufferUploadMode::CpuToGpu,
                     data->boundingSphere));
             {
                 std::lock_guard lock(task.meshLoad->mutex);
@@ -3244,7 +3395,7 @@ bool BindDeferredMeshPath(
         meshFilter.SetModelPathHint(task.modelPath);
         task.failed = true;
     }
-    meshRenderer.SetFrustumBehaviour(NLS::Engine::Components::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
+    meshRenderer.SetFrustumBehaviour(NLS::Engine::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
     return true;
 }
 
@@ -3252,28 +3403,28 @@ struct CachedRuntimeMaterialBinding
 {
     size_t slot = 0u;
     std::string materialPath;
-    NLS::Render::Resources::Material* material = nullptr;
-    std::vector<std::tuple<std::string, std::string, NLS::Render::Resources::Texture2D*>> textures;
+    NLS::Render::Material* material = nullptr;
+    std::vector<std::tuple<std::string, std::string, NLS::Render::Texture2D*>> textures;
 };
 
 struct CachedRuntimeRendererBinding
 {
     NLS::Engine::GameObject* object = nullptr;
-    NLS::Engine::Components::MeshFilter* meshFilter = nullptr;
-    NLS::Engine::Components::MeshRenderer* meshRenderer = nullptr;
+    NLS::Engine::MeshFilter* meshFilter = nullptr;
+    NLS::Engine::MeshRenderer* meshRenderer = nullptr;
     std::string meshPath;
-    NLS::Core::ResourceManagement::MeshManager::Mesh* mesh = nullptr;
+    NLS::Core::MeshManager::Mesh* mesh = nullptr;
     NLS::Array<std::string> materialPaths;
     std::vector<CachedRuntimeMaterialBinding> materials;
 };
 
 bool TryCollectCachedRuntimeMaterialBinding(
-    const NLS::Engine::Components::MeshRenderer& meshRenderer,
+    const NLS::Engine::MeshRenderer& meshRenderer,
     const RendererResourceResolutionTask& task,
-    NLS::Core::ResourceManagement::MaterialManager& materialManager,
-    NLS::Core::ResourceManagement::TextureManager* textureManager,
-    std::unordered_map<std::string, NLS::Render::Resources::Material*>& cachedRuntimeMaterialsByPath,
-    std::unordered_map<std::string, NLS::Render::Resources::Texture2D*>& cachedRuntimeTexturesByPath,
+    NLS::Core::MaterialManager& materialManager,
+    NLS::Core::TextureManager* textureManager,
+    std::unordered_map<std::string, NLS::Render::Material*>& cachedRuntimeMaterialsByPath,
+    std::unordered_map<std::string, NLS::Render::Texture2D*>& cachedRuntimeTexturesByPath,
     CachedRuntimeRendererBinding& binding,
     std::string* failureReason = nullptr)
 {
@@ -3286,7 +3437,7 @@ bool TryCollectCachedRuntimeMaterialBinding(
         if (materialPath.empty())
             continue;
 
-        auto* material = static_cast<NLS::Render::Resources::Material*>(nullptr);
+        auto* material = static_cast<NLS::Render::Material*>(nullptr);
         if (index < materialReferences.size())
         {
             if (auto* referencedMaterial = materialReferences[index].Get();
@@ -3333,7 +3484,7 @@ bool TryCollectCachedRuntimeMaterialBinding(
             }
 
             const auto textureCacheKey = NormalizePreviewResourcePathKey(texturePath);
-            auto* texture = static_cast<NLS::Render::Resources::Texture2D*>(nullptr);
+            auto* texture = static_cast<NLS::Render::Texture2D*>(nullptr);
             const auto foundTexture = cachedRuntimeTexturesByPath.find(textureCacheKey);
             if (foundTexture != cachedRuntimeTexturesByPath.end())
             {
@@ -3388,24 +3539,24 @@ CachedRendererResourceBindingBatch TryBindAvailablePrefabInstanceCachedRendererR
     result.unboundMaterialTasks = materialTasks.size();
     if (meshTasks.empty() && materialTasks.empty())
         return result;
-    if (!NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::MeshManager>() ||
-        !NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::MaterialManager>())
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Core::MeshManager>() ||
+        !NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>())
     {
         result.firstFailureReason = "mesh or material manager unavailable";
         return result;
     }
 
-    auto& meshManager = NLS_SERVICE(NLS::Core::ResourceManagement::MeshManager);
-    auto& materialManager = NLS_SERVICE(NLS::Core::ResourceManagement::MaterialManager);
-    auto* textureManager = NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>()
-        ? &NLS_SERVICE(NLS::Core::ResourceManagement::TextureManager)
+    auto& meshManager = NLS_SERVICE(NLS::Core::MeshManager);
+    auto& materialManager = NLS_SERVICE(NLS::Core::MaterialManager);
+    auto* textureManager = NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>()
+        ? &NLS_SERVICE(NLS::Core::TextureManager)
         : nullptr;
 
-    std::unordered_map<NLS::Engine::Serialize::ObjectId, CachedRuntimeRendererBinding> bindingsBySourceObject;
+    std::unordered_map<NLS::Engine::ObjectId, CachedRuntimeRendererBinding> bindingsBySourceObject;
     bindingsBySourceObject.reserve(meshTasks.size() + materialTasks.size());
-    std::unordered_map<std::string, NLS::Core::ResourceManagement::MeshManager::Mesh*> cachedRuntimeMeshesByPath;
-    std::unordered_map<std::string, NLS::Render::Resources::Material*> cachedRuntimeMaterialsByPath;
-    std::unordered_map<std::string, NLS::Render::Resources::Texture2D*> cachedRuntimeTexturesByPath;
+    std::unordered_map<std::string, NLS::Core::MeshManager::Mesh*> cachedRuntimeMeshesByPath;
+    std::unordered_map<std::string, NLS::Render::Material*> cachedRuntimeMaterialsByPath;
+    std::unordered_map<std::string, NLS::Render::Texture2D*> cachedRuntimeTexturesByPath;
     cachedRuntimeMeshesByPath.reserve(meshTasks.size());
     cachedRuntimeMaterialsByPath.reserve(materialTasks.size());
 
@@ -3429,8 +3580,8 @@ CachedRendererResourceBindingBatch TryBindAvailablePrefabInstanceCachedRendererR
             continue;
         }
 
-        auto* meshFilter = object->GetComponent<NLS::Engine::Components::MeshFilter>();
-        auto* meshRenderer = object->GetComponent<NLS::Engine::Components::MeshRenderer>();
+        auto* meshFilter = object->GetComponent<NLS::Engine::MeshFilter>();
+        auto* meshRenderer = object->GetComponent<NLS::Engine::MeshRenderer>();
         if (!meshFilter || !meshRenderer)
         {
             if (result.firstFailureReason.empty())
@@ -3440,7 +3591,7 @@ CachedRendererResourceBindingBatch TryBindAvailablePrefabInstanceCachedRendererR
         }
 
         const auto meshCacheKey = NormalizePreviewResourcePathKey(task.modelPath);
-        auto* mesh = static_cast<NLS::Core::ResourceManagement::MeshManager::Mesh*>(nullptr);
+        auto* mesh = static_cast<NLS::Core::MeshManager::Mesh*>(nullptr);
         const auto foundMesh = cachedRuntimeMeshesByPath.find(meshCacheKey);
         if (foundMesh != cachedRuntimeMeshesByPath.end())
         {
@@ -3489,7 +3640,7 @@ CachedRendererResourceBindingBatch TryBindAvailablePrefabInstanceCachedRendererR
             continue;
         }
 
-        auto* meshRenderer = object->GetComponent<NLS::Engine::Components::MeshRenderer>();
+        auto* meshRenderer = object->GetComponent<NLS::Engine::MeshRenderer>();
         if (!meshRenderer)
         {
             if (result.firstFailureReason.empty())
@@ -3567,7 +3718,7 @@ CachedRendererResourceBindingBatch TryBindAvailablePrefabInstanceCachedRendererR
             for (auto& materialBinding : binding.materials)
             {
                 for (const auto& [uniformName, _, texture] : materialBinding.textures)
-                    materialBinding.material->Set<NLS::Render::Resources::Texture2D*>(uniformName, texture);
+                    materialBinding.material->Set<NLS::Render::Texture2D*>(uniformName, texture);
                 const auto materialSlot = static_cast<uint32_t>(materialBinding.slot);
                 if (binding.meshRenderer->GetMaterialAtIndex(materialSlot) != materialBinding.material)
                 {
@@ -3577,10 +3728,10 @@ CachedRendererResourceBindingBatch TryBindAvailablePrefabInstanceCachedRendererR
                 }
             }
             if (binding.meshRenderer->GetFrustumBehaviour() !=
-                NLS::Engine::Components::MeshRenderer::EFrustumBehaviour::CULL_MODEL)
+                NLS::Engine::MeshRenderer::EFrustumBehaviour::CULL_MODEL)
             {
                 binding.meshRenderer->SetFrustumBehaviour(
-                    NLS::Engine::Components::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
+                    NLS::Engine::MeshRenderer::EFrustumBehaviour::CULL_MODEL);
             }
             if (binding.meshRenderer->IsTransientRenderingSuppressed())
                 binding.meshRenderer->SetTransientRenderingSuppressed(false);
@@ -3623,22 +3774,23 @@ bool IsMeshTaskAlreadyCached(const RendererResourceResolutionTask& task)
     if (task.kind != RendererResourceResolutionTaskKind::Mesh || task.modelPath.empty())
         return false;
 
-    if (!NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::MeshManager>())
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Core::MeshManager>())
         return false;
 
-    auto& meshManager = NLS_SERVICE(NLS::Core::ResourceManagement::MeshManager);
+    auto& meshManager = NLS_SERVICE(NLS::Core::MeshManager);
     return FindCachedMeshByEquivalentPath(meshManager, task.modelPath) != nullptr;
 }
 
 template<typename FrameBudgetExpired>
 bool RunRendererResourceResolutionTask(
-    NLS::Editor::Core::EditorActions& actions,
-    const NLS::Editor::Assets::PrefabInstanceRecord& instance,
+    NLS::Editor::EditorActions& actions,
+    const NLS::Editor::PrefabInstanceRecord& instance,
     RendererResourceResolutionTask& task,
     RendererResourceResolutionState& state,
-    const std::unordered_map<NLS::Engine::Serialize::ObjectId, NLS::Engine::GameObject*>& liveObjectsBySourceId,
+    const std::unordered_map<NLS::Engine::ObjectId, NLS::Engine::GameObject*>& liveObjectsBySourceId,
     const std::shared_ptr<RendererResourceResolutionStats>& stats,
-    const FrameBudgetExpired& frameBudgetExpired)
+    const FrameBudgetExpired& frameBudgetExpired,
+    const bool useBatchedGpuOnlyUpload = false)
 {
     NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::Task");
     auto* object = ResolveLiveTaskObject(liveObjectsBySourceId, task);
@@ -3649,8 +3801,8 @@ bool RunRendererResourceResolutionTask(
     {
     case RendererResourceResolutionTaskKind::Mesh:
     {
-        auto* meshFilter = object->GetComponent<NLS::Engine::Components::MeshFilter>();
-        auto* meshRenderer = object->GetComponent<NLS::Engine::Components::MeshRenderer>();
+        auto* meshFilter = object->GetComponent<NLS::Engine::MeshFilter>();
+        auto* meshRenderer = object->GetComponent<NLS::Engine::MeshRenderer>();
         if (!meshFilter || !meshRenderer)
             return true;
 
@@ -3659,7 +3811,8 @@ bool RunRendererResourceResolutionTask(
             *meshFilter,
             *meshRenderer,
             task,
-            &pendingReason);
+            &pendingReason,
+            useBatchedGpuOnlyUpload);
         if (!completed)
         {
             state.lastMeshBindPendingPath = task.modelPath;
@@ -3678,7 +3831,7 @@ bool RunRendererResourceResolutionTask(
     }
     case RendererResourceResolutionTaskKind::Material:
     {
-        auto* meshRenderer = object->GetComponent<NLS::Engine::Components::MeshRenderer>();
+        auto* meshRenderer = object->GetComponent<NLS::Engine::MeshRenderer>();
         if (!meshRenderer)
             return true;
 
@@ -3693,8 +3846,58 @@ bool RunRendererResourceResolutionTask(
     }
 }
 
+namespace
+{
+    struct ForegroundMeshLoadPayload
+    {
+        std::function<void()> task;
+        std::atomic_bool claimed{false};
+    };
+
+    void RunForegroundMeshLoad(void* userData)
+    {
+        auto* payload = static_cast<ForegroundMeshLoadPayload*>(userData);
+        if (payload == nullptr || payload->claimed.exchange(true))
+            return;
+        auto task = std::move(payload->task);
+        delete payload;
+        task();
+    }
+
+    void CancelForegroundMeshLoad(void* userData)
+    {
+        auto* payload = static_cast<ForegroundMeshLoadPayload*>(userData);
+        if (payload != nullptr && !payload->claimed.exchange(true))
+            delete payload;
+    }
+
+    // Scene-load mesh artifacts are pure CPU/IO parse work; the foreground
+    // compute pool has far more workers than the isolated background queue,
+    // and its capacity (256 in-flight) is already bounded by the resolution
+    // step's own scheduling caps. Ownership follows the tracker pattern:
+    // on scheduling failure the caller still owns the payload.
+    bool TryScheduleForegroundMeshLoad(std::function<void()> task)
+    {
+        auto* payload = new ForegroundMeshLoadPayload{std::move(task)};
+        NLS::Base::JobScheduleDesc desc;
+        desc.function = &RunForegroundMeshLoad;
+        desc.userData = payload;
+        desc.cancelFunction = &CancelForegroundMeshLoad;
+        desc.cancelUserData = payload;
+        desc.priority = NLS::Base::JobPriority::High;
+        desc.debugName = "SceneLoadMeshArtifact";
+        const auto handle = NLS::Base::ScheduleJob(desc);
+        if (handle.id == 0u)
+        {
+            CancelForegroundMeshLoad(payload);
+            return false;
+        }
+        return true;
+    }
+}
+
 bool StartMeshArtifactLoad(
-    NLS::Editor::Core::EditorActions& actions,
+    NLS::Editor::EditorActions& actions,
     RendererResourceResolutionTask& task,
     RendererResourceResolutionState& resolutionState)
 {
@@ -3770,20 +3973,20 @@ bool StartMeshArtifactLoad(
     auto loadMeshArtifact =
         [state, path = std::move(path)]
         {
-            std::optional<NLS::Render::Assets::MeshArtifactData> data;
+            std::optional<NLS::Render::MeshArtifactData> data;
             bool artifactExists = false;
             try
             {
                 std::filesystem::path artifactPath = path;
                 if (!artifactPath.is_absolute() &&
-                    NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::MeshManager>())
+                    NLS::Core::ServiceLocator::Contains<NLS::Core::MeshManager>())
                 {
-                    artifactPath = NLS::Core::ResourceManagement::MeshManager::ResolveResourcePath(path);
+                    artifactPath = NLS::Core::MeshManager::ResolveResourcePath(path);
                 }
 
-                artifactExists = std::filesystem::is_regular_file(artifactPath);
+                artifactExists = NLS::Core::FilesystemQuery::IsRegularFile(artifactPath).value;
                 if (artifactExists)
-                    data = NLS::Render::Assets::LoadMeshArtifact(artifactPath, state->cancelled.get());
+                    data = NLS::Render::LoadMeshArtifact(artifactPath, state->cancelled.get());
             }
             catch (const std::exception& exception)
             {
@@ -3803,7 +4006,7 @@ bool StartMeshArtifactLoad(
             }
             else if (data.has_value())
             {
-                state->data = std::make_shared<NLS::Render::Assets::MeshArtifactData>(std::move(*data));
+                state->data = std::make_shared<NLS::Render::MeshArtifactData>(std::move(*data));
                 state->failed = false;
                 state->artifactMissing = false;
                 state->retryCount = 0u;
@@ -3833,20 +4036,27 @@ bool StartMeshArtifactLoad(
         // renderer-resource resolution. Falling back to the required queue
         // prevents a full opportunistic queue from stranding the task in
         // in-flight retry forever, which also keeps resident thumbnails from
-        // remaining permanently partial.
-        accepted = actions.TrackOpportunisticBackgroundTask(
-            loadMeshArtifact,
-            NLS::Base::Jobs::JobPriority::High);
+        // remaining permanently partial. The foreground compute pool is tried
+        // first: it has far more workers than the background I/O queue, and
+        // these loads are CPU parse work with no render-thread affinity.
+        accepted = TryScheduleForegroundMeshLoad(
+            std::function<void()>(loadMeshArtifact));
+        if (!accepted)
+        {
+            accepted = actions.TrackOpportunisticBackgroundTask(
+                loadMeshArtifact,
+                NLS::Base::JobPriority::High);
+        }
         if (!accepted)
             accepted = actions.TrackBackgroundTask(
                 std::move(loadMeshArtifact),
-                NLS::Base::Jobs::JobPriority::High);
+                NLS::Base::JobPriority::High);
     }
     else
     {
         accepted = actions.TrackBackgroundTask(
             std::move(loadMeshArtifact),
-            NLS::Base::Jobs::JobPriority::High);
+            NLS::Base::JobPriority::High);
     }
     if (!accepted)
     {
@@ -3948,14 +4158,14 @@ std::deque<RendererResourceResolutionTask> BuildRendererResourceResolutionTaskQu
     for (const auto& task : materialTasks)
         materialSourceKeys.push_back(RendererResourceResolutionSourceKey(task));
 
-    auto plan = NLS::Editor::Core::PlanRendererResourceResolutionQueue(
+    auto plan = NLS::Editor::PlanRendererResourceResolutionQueue(
         meshSourceKeys,
         materialSourceKeys);
 
     std::deque<RendererResourceResolutionTask> tasks;
     for (const auto& entry : plan)
     {
-        if (entry.kind == NLS::Editor::Core::RendererResourceResolutionQueueTaskKind::Mesh)
+        if (entry.kind == NLS::Editor::RendererResourceResolutionQueueTaskKind::Mesh)
         {
             if (entry.sourceIndex < meshTasks.size())
                 tasks.push_back(std::move(meshTasks[entry.sourceIndex]));
@@ -3969,7 +4179,7 @@ std::deque<RendererResourceResolutionTask> BuildRendererResourceResolutionTaskQu
 }
 
 void RunRendererResourceResolutionStep(
-    NLS::Editor::Core::EditorActions& actions,
+    NLS::Editor::EditorActions& actions,
     const std::shared_ptr<RendererResourceResolutionState>& state)
 {
     NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::Step");
@@ -3995,6 +4205,115 @@ void RunRendererResourceResolutionStep(
     size_t meshBindsThisFrame = 0u;
     size_t scheduledTasksThisFrame = 0u;
 
+    // GPU uploads (mesh binds below) run on an independent 2ms / ring-buffer slice,
+    // separate from the main-thread frame budget that gates task processing.
+    // Bind and byte counts are metered into the resolution stats and ready log.
+    const auto gpuUploadStart = std::chrono::steady_clock::now();
+    size_t gpuUploadBytesThisStep = 0u;
+    size_t gpuBindsThisStep = 0u;
+    bool batchGpuUploadActive = false;
+    struct BatchCreatedMeshRecord
+    {
+        NLS::Engine::MeshFilter* meshFilter = nullptr;
+        std::shared_ptr<NLS::Render::Mesh> mesh;
+        std::string modelPath;
+    };
+    std::vector<BatchCreatedMeshRecord> batchCreatedMeshes;
+    auto accountMeshGpuUpload = [&state, &gpuUploadBytesThisStep, &gpuBindsThisStep,
+        &batchGpuUploadActive, &batchCreatedMeshes](
+        const RendererResourceResolutionTask& task)
+    {
+        size_t uploadBytes = 0u;
+        std::shared_ptr<NLS::Render::Mesh> createdTransientMesh;
+        if (task.meshLoad != nullptr)
+        {
+            std::lock_guard loadLock(task.meshLoad->mutex);
+            if (task.meshLoad->data != nullptr)
+            {
+                uploadBytes = task.meshLoad->data->vertices.size() * sizeof(NLS::Render::Vertex) +
+                    task.meshLoad->data->indices.size() * sizeof(uint32_t);
+            }
+            else if (task.meshLoad->transientMesh != nullptr)
+            {
+                // Binding releases the decoded payload after transient creation;
+                // the resident mesh still carries the uploaded element counts.
+                uploadBytes = task.meshLoad->transientMesh->GetVertexCount() * sizeof(NLS::Render::Vertex) +
+                    task.meshLoad->transientMesh->GetIndexCount() * sizeof(uint32_t);
+            }
+            createdTransientMesh = task.meshLoad->transientMesh;
+        }
+        gpuUploadBytesThisStep += uploadBytes;
+        ++gpuBindsThisStep;
+        if (state->stats != nullptr)
+        {
+            ++state->stats->gpuUploadBinds;
+            state->stats->gpuUploadBytes += uploadBytes;
+        }
+        if (batchGpuUploadActive && createdTransientMesh != nullptr)
+        {
+            if (const auto foundObject = state->liveObjects.objectsBySourceId.find(task.sourceObject);
+                foundObject != state->liveObjects.objectsBySourceId.end() && foundObject->second != nullptr)
+            {
+                if (auto* meshFilter = foundObject->second->GetComponent<NLS::Engine::MeshFilter>())
+                {
+                    batchCreatedMeshes.push_back(
+                        BatchCreatedMeshRecord{meshFilter, std::move(createdTransientMesh), task.modelPath});
+                }
+            }
+        }
+    };
+    auto gpuUploadBudgetExhausted = [&actions, &state, &gpuUploadStart, &gpuUploadBytesThisStep, &gpuBindsThisStep]
+    {
+        if (gpuBindsThisStep == 0u)
+            return false;
+        // Before the editor window shows there is no rendered frame to protect;
+        // the shared frame budget still bounds the step, so the 2ms upload
+        // slice (sized for 60fps frames) would only throttle startup binds.
+        if (!actions.GetContext().IsEditorWindowShown())
+            return false;
+        return NLS::Editor::IsGpuUploadBudgetExhausted(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - gpuUploadStart),
+            state->streamingBudget.gpuUploadBudget,
+            gpuUploadBytesThisStep,
+            state->streamingBudget.gpuRingBufferBytes);
+    };
+
+    // Keep the splash label naming the item currently being resolved so long
+    // bind sequences never look stalled. No-op once the splash is hidden.
+    auto lastItemReportTime = std::chrono::steady_clock::time_point {};
+    auto reportCurrentResolutionItem = [&actions, &state, &lastItemReportTime](
+        const RendererResourceResolutionTask& task)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (lastItemReportTime != std::chrono::steady_clock::time_point {} &&
+            now - lastItemReportTime < std::chrono::milliseconds(100))
+        {
+            return;
+        }
+        lastItemReportTime = now;
+
+        std::string objectName;
+        if (const auto found = state->liveObjects.objectsBySourceId.find(task.sourceObject);
+            found != state->liveObjects.objectsBySourceId.end() && found->second != nullptr)
+        {
+            objectName = found->second->GetName();
+        }
+        const std::string counter =
+            " (" + std::to_string(state->completedTasks + 1u) +
+            "/" + std::to_string(state->totalTasks) + ")";
+        const std::string itemDetail = task.kind == RendererResourceResolutionTaskKind::Mesh
+            ? "Loading mesh " + (objectName.empty() ? std::string {"..."} : objectName) + counter
+            : "Loading material " + (objectName.empty() ? std::string {"..."} : objectName) + counter;
+        const float taskFraction = state->totalTasks > 0u
+            ? static_cast<float>(state->completedTasks) / static_cast<float>(state->totalTasks)
+            : 0.0f;
+        actions.GetContext().PresentStartupProgressFrame(
+            "Preparing startup scene resources",
+            0.90f + 0.09f * taskFraction,
+            itemDetail);
+    };
+
     auto finishCancelled = [&actions, &tracker, &state](const bool restoreRootVisibility)
     {
         state->cancelled.store(true, std::memory_order_release);
@@ -4012,7 +4331,7 @@ void RunRendererResourceResolutionStep(
         actions.ScheduleImportedResourceTrim();
         tracker.FinishJob(
             state->job,
-            NLS::Editor::Assets::ImportJobTerminalStatus::Cancelled,
+            NLS::Editor::ImportJobTerminalStatus::Cancelled,
             {});
     };
 
@@ -4030,10 +4349,10 @@ void RunRendererResourceResolutionStep(
         ReleasePrefabInstanceResourceOwnersFromLocatedRegistry(state->ownerToken);
         RefreshPrefabPendingResourcePresentation(actions, state->prefabAssetId);
         actions.ScheduleImportedResourceTrim();
-        tracker.ReportProgress(state->job, NLS::Editor::Assets::ImportPhase::Postprocess, 1.0, "Renderer resource resolution failed");
+        tracker.ReportProgress(state->job, NLS::Editor::ImportPhase::Postprocess, 1.0, "Renderer resource resolution failed");
         tracker.FinishJob(
             state->job,
-            NLS::Editor::Assets::ImportJobTerminalStatus::Failed,
+            NLS::Editor::ImportJobTerminalStatus::Failed,
             {});
     };
 
@@ -4058,6 +4377,12 @@ void RunRendererResourceResolutionStep(
         if (context.residentPrefabPreviewRegistry == nullptr)
             return;
 
+        // Publishing the live-prefab preview walks the whole instance, so keep it off the
+        // scene-load resolution path; publish once when everything is bound.
+        if (state->shareSceneLoadFrameBudget &&
+            state->completedTasks < state->totalTasks)
+            return;
+
         const auto now = std::chrono::steady_clock::now();
         if (state->lastResidentLiveResourcePublishAttempt !=
                 std::chrono::steady_clock::time_point {} &&
@@ -4074,10 +4399,21 @@ void RunRendererResourceResolutionStep(
     {
         if (state->totalTasks == 0u)
             return;
+        // Publishing allocates and notifies subscribers; steps run back-to-back
+        // during startup waits, so only publish on visible change or 250ms lag.
+        const auto now = std::chrono::steady_clock::now();
+        if (state->completedTasks == state->lastProgressReportCompletedTasks &&
+            state->lastProgressReportTime != std::chrono::steady_clock::time_point {} &&
+            now - state->lastProgressReportTime < std::chrono::milliseconds(250))
+        {
+            return;
+        }
+        state->lastProgressReportTime = now;
+        state->lastProgressReportCompletedTasks = state->completedTasks;
         NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::ReportProgress");
         tracker.ReportProgress(
             state->job,
-            NLS::Editor::Assets::ImportPhase::Postprocess,
+            NLS::Editor::ImportPhase::Postprocess,
             static_cast<double>(state->completedTasks) / static_cast<double>(state->totalTasks),
             "Resolving renderer resource " +
                 std::to_string(state->completedTasks + 1u) +
@@ -4148,9 +4484,9 @@ void RunRendererResourceResolutionStep(
         // texture parameters are still path-only. Pump the tracked textures
         // first so an unrelated ready material request cannot consume the
         // shared slice and starve the final binding pass.
-        if (NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::TextureManager>())
+        if (NLS::Core::ServiceLocator::Contains<NLS::Core::TextureManager>())
         {
-            auto& textureManager = NLS_SERVICE(NLS::Core::ResourceManagement::TextureManager);
+            auto& textureManager = NLS_SERVICE(NLS::Core::TextureManager);
             NLS_PROFILE_NAMED_SCOPE("RendererResourceResolution::PumpTextureLoads");
             textureManager.PumpAsyncLoadsForPaths(
                 state->textureLoadsByPath,
@@ -4158,9 +4494,9 @@ void RunRendererResourceResolutionStep(
                 frameBudgetExpired,
                 true);
         }
-        if (NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::MaterialManager>())
+        if (NLS::Core::ServiceLocator::Contains<NLS::Core::MaterialManager>())
         {
-            auto& materialManager = NLS_SERVICE(NLS::Core::ResourceManagement::MaterialManager);
+            auto& materialManager = NLS_SERVICE(NLS::Core::MaterialManager);
             materialManager.PumpAsyncLoadsForPaths(
                 state->materialLoadsByPath,
                 state->streamingBudget.materialPrewarmsPerFrame,
@@ -4176,7 +4512,13 @@ void RunRendererResourceResolutionStep(
     // are still queued. Once the live root is fully ready, the queue is
     // bookkeeping only: retain the live resources, refresh their owners, and
     // finish the state in one step instead of rebinding hundreds of objects.
-    if (state->shareSceneLoadFrameBudget &&
+    const auto fastPathCheckNow = std::chrono::steady_clock::now();
+    const bool liveReadyCheckDue =
+        state->lastLiveResourceReadyCheckTime == std::chrono::steady_clock::time_point {} ||
+        fastPathCheckNow - state->lastLiveResourceReadyCheckTime >= std::chrono::milliseconds(2000);
+    if (liveReadyCheckDue)
+        state->lastLiveResourceReadyCheckTime = fastPathCheckNow;
+    if (state->shareSceneLoadFrameBudget && liveReadyCheckDue &&
         (!state->remainingTasks.empty() || !state->inFlightTasks.empty()))
     {
         const auto liveResourceStats = CountResolvedRendererResources(*state->instanceRoot);
@@ -4238,7 +4580,12 @@ void RunRendererResourceResolutionStep(
     // requests after the resolution queue was created. Retry the existing
     // all-cached binding path at that point so resident previews do not spend
     // one editor turn per draw item once every dependency is already ready.
-    if (state->shareSceneLoadFrameBudget &&
+    const bool cachedBindCheckDue =
+        state->lastCachedRendererBindCheckTime == std::chrono::steady_clock::time_point {} ||
+        fastPathCheckNow - state->lastCachedRendererBindCheckTime >= std::chrono::milliseconds(2000);
+    if (cachedBindCheckDue)
+        state->lastCachedRendererBindCheckTime = fastPathCheckNow;
+    if (state->shareSceneLoadFrameBudget && cachedBindCheckDue &&
         (!state->remainingTasks.empty() || !state->inFlightTasks.empty()))
     {
         std::vector<RendererResourceResolutionTask> cachedMeshTasks;
@@ -4280,6 +4627,111 @@ void RunRendererResourceResolutionStep(
         }
     }
 
+    if (state->stats != nullptr)
+    {
+        state->stats->preBindMicros += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - stepStart).count());
+    }
+
+    // Scene-load binds submit through one initial-upload batch: per-buffer
+    // fence waits and committed allocations collapse into a single submit.
+    // The guard ends the batch on every step exit (including failure paths)
+    // and detaches any mesh whose buffers did not upload, mirroring the
+    // MeshManager pipelined-prewarm repair pattern.
+    struct InitialUploadBatchGuard
+    {
+        std::shared_ptr<NLS::Render::RHIDevice> device;
+        bool active = false;
+        RendererResourceResolutionState* state = nullptr;
+        std::vector<BatchCreatedMeshRecord>* createdMeshes = nullptr;
+
+        ~InitialUploadBatchGuard()
+        {
+            if (!active || device == nullptr)
+                return;
+            const bool uploaded = device->EndInitialBufferUploadBatch();
+            if (createdMeshes != nullptr)
+            {
+                for (auto& record : *createdMeshes)
+                {
+                    if (record.meshFilter == nullptr || record.mesh == nullptr)
+                        continue;
+                    if (!uploaded || !TransientMeshBuffersAreUploaded(*record.mesh))
+                    {
+                        record.meshFilter->SetResolvedTransientMeshFromReference(nullptr);
+                        record.meshFilter->SetModelPathHint(record.modelPath);
+                        if (state != nullptr)
+                            state->failed = true;
+                    }
+                }
+            }
+            if (!uploaded)
+            {
+                NLS_LOG_ERROR(
+                    "Batched initial mesh upload failed to submit; "
+                    "affected meshes were detached for retry.");
+            }
+        }
+    };
+    InitialUploadBatchGuard uploadBatchGuard;
+    std::set<std::pair<NLS::Engine::ObjectId, std::string>> batchedMeshKeys;
+    if (state->shareSceneLoadFrameBudget && actions.GetContext().driver != nullptr)
+    {
+        // Pre-declare the placed-heap batch from meshes whose payloads are
+        // already decoded, so this step's binds allocate from one heap with a
+        // single submit instead of per-buffer committed allocations. Meshes
+        // not collected here (loads finishing mid-step) keep the synchronous
+        // upload path below.
+        std::vector<uint64_t> batchBufferSizes;
+        uint64_t batchBytes = 0u;
+        const auto collectReadyMeshSizes = [&](const std::deque<RendererResourceResolutionTask>& tasks)
+        {
+            for (const auto& task : tasks)
+            {
+                if (task.kind != RendererResourceResolutionTaskKind::Mesh || !task.meshLoad)
+                    continue;
+                std::lock_guard loadLock(task.meshLoad->mutex);
+                if (!task.meshLoad->completed || task.meshLoad->failed || !task.meshLoad->data)
+                    continue;
+                const uint64_t vertexBytes =
+                    task.meshLoad->data->vertices.size() * sizeof(NLS::Render::Vertex);
+                if (vertexBytes == 0u)
+                    continue;
+                const uint64_t indexBytes =
+                    task.meshLoad->data->indices.size() * sizeof(uint32_t);
+                const uint64_t meshBufferCount = indexBytes > 0u ? 2u : 1u;
+                const uint64_t meshBytes = vertexBytes + indexBytes;
+                if (batchBufferSizes.size() + meshBufferCount > 256u ||
+                    meshBytes > (32u * 1024u * 1024u) - batchBytes)
+                {
+                    continue;
+                }
+                batchBufferSizes.push_back(vertexBytes);
+                if (indexBytes > 0u)
+                    batchBufferSizes.push_back(indexBytes);
+                batchBytes += meshBytes;
+                batchedMeshKeys.emplace(task.sourceObject, task.modelPath);
+            }
+        };
+        collectReadyMeshSizes(state->inFlightTasks);
+        collectReadyMeshSizes(state->remainingTasks);
+
+        uploadBatchGuard.device =
+            NLS::Render::DriverRendererAccess::GetExplicitDevice(*actions.GetContext().driver);
+        uploadBatchGuard.state = state.get();
+        uploadBatchGuard.createdMeshes = &batchCreatedMeshes;
+        uploadBatchGuard.active = uploadBatchGuard.device != nullptr &&
+            !batchBufferSizes.empty() &&
+            uploadBatchGuard.device->BeginInitialBufferUploadBatch(batchBufferSizes);
+        batchGpuUploadActive = uploadBatchGuard.active;
+        if (batchGpuUploadActive && state->stats != nullptr)
+        {
+            ++state->stats->gpuUploadBatches;
+            state->stats->gpuBatchedBuffers += batchBufferSizes.size();
+        }
+    }
+
     for (size_t index = 0u;
         index < state->inFlightTasks.size() &&
         processedTasksThisFrame < kRendererResourceResolutionBindTasksPerFrame &&
@@ -4294,6 +4746,9 @@ void RunRendererResourceResolutionStep(
             if (StartMeshArtifactLoad(actions, task, *state))
                 ++scheduledTasksThisFrame;
         }
+        const auto taskRunBegin = std::chrono::steady_clock::now();
+        const bool useBatchedUpload = batchGpuUploadActive &&
+            batchedMeshKeys.contains({task.sourceObject, task.modelPath});
         const bool completed = RunRendererResourceResolutionTask(
             actions,
             *liveInstance,
@@ -4301,7 +4756,18 @@ void RunRendererResourceResolutionStep(
             *state,
             *liveObjectsBySourceId,
             state->stats,
-            frameBudgetExpired);
+            frameBudgetExpired,
+            useBatchedUpload);
+        if (state->stats != nullptr)
+        {
+            const uint64_t taskRunMicros = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - taskRunBegin).count());
+            if (task.kind == RendererResourceResolutionTaskKind::Mesh)
+                state->stats->meshBindMicros += taskRunMicros;
+            else
+                state->stats->materialBindMicros += taskRunMicros;
+        }
         ++processedTasksThisFrame;
         if (completed)
         {
@@ -4310,8 +4776,11 @@ void RunRendererResourceResolutionStep(
                 ++meshBindsThisFrame;
                 if (task.failed)
                     state->failed = true;
+                else
+                    accountMeshGpuUpload(task);
             }
             ++state->completedTasks;
+            reportCurrentResolutionItem(task);
             ++boundTasksThisFrame;
             if (!task.failed)
                 markRenderContentChanged();
@@ -4323,6 +4792,12 @@ void RunRendererResourceResolutionStep(
         }
         ++polledInFlightTasksThisFrame;
 
+        if (state->failed)
+        {
+            LogSceneLoadRendererResourceResolutionDiagnostics(*state, "failed");
+            finishFailed();
+            return;
+        }
         if (frameBudgetExpired())
         {
             scheduleNextStep();
@@ -4330,6 +4805,13 @@ void RunRendererResourceResolutionStep(
         }
         if (meshBindsThisFrame >= state->streamingBudget.meshBindsPerFrame)
         {
+            scheduleNextStep();
+            return;
+        }
+        if (gpuUploadBudgetExhausted())
+        {
+            if (state->stats != nullptr)
+                ++state->stats->gpuUploadBudgetExhaustedSteps;
             scheduleNextStep();
             return;
         }
@@ -4370,6 +4852,9 @@ void RunRendererResourceResolutionStep(
                 ++scheduledTasksThisFrame;
         }
 
+        const auto taskRunBegin = std::chrono::steady_clock::now();
+        const bool useBatchedUpload = batchGpuUploadActive &&
+            batchedMeshKeys.contains({task.sourceObject, task.modelPath});
         const bool completed = RunRendererResourceResolutionTask(
             actions,
             *liveInstance,
@@ -4377,7 +4862,18 @@ void RunRendererResourceResolutionStep(
             *state,
             *liveObjectsBySourceId,
             state->stats,
-            frameBudgetExpired);
+            frameBudgetExpired,
+            useBatchedUpload);
+        if (state->stats != nullptr)
+        {
+            const uint64_t taskRunMicros = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - taskRunBegin).count());
+            if (task.kind == RendererResourceResolutionTaskKind::Mesh)
+                state->stats->meshBindMicros += taskRunMicros;
+            else
+                state->stats->materialBindMicros += taskRunMicros;
+        }
         ++processedTasksThisFrame;
         if (completed)
         {
@@ -4386,8 +4882,11 @@ void RunRendererResourceResolutionStep(
                 ++meshBindsThisFrame;
                 if (task.failed)
                     state->failed = true;
+                else
+                    accountMeshGpuUpload(task);
             }
             ++state->completedTasks;
+            reportCurrentResolutionItem(task);
             ++boundTasksThisFrame;
             if (!task.failed)
                 markRenderContentChanged();
@@ -4397,8 +4896,21 @@ void RunRendererResourceResolutionStep(
             state->inFlightTasks.push_back(std::move(task));
         }
 
+        if (state->failed)
+        {
+            LogSceneLoadRendererResourceResolutionDiagnostics(*state, "failed");
+            finishFailed();
+            return;
+        }
         if (frameBudgetExpired())
         {
+            scheduleNextStep();
+            return;
+        }
+        if (gpuUploadBudgetExhausted())
+        {
+            if (state->stats != nullptr)
+                ++state->stats->gpuUploadBudgetExhaustedSteps;
             scheduleNextStep();
             return;
         }
@@ -4408,15 +4920,15 @@ void RunRendererResourceResolutionStep(
     {
         const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - stepStart);
-        NLS::Core::Assets::RecordArtifactLoadTelemetry({
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::PrefabRendererResolutionStep,
+        NLS::Core::RecordArtifactLoadTelemetry({
+            NLS::Core::ArtifactLoadTelemetryStage::PrefabRendererResolutionStep,
             elapsed,
             boundTasksThisFrame +
                 (scheduledTasksThisFrame << 8u) +
                 ((state->remainingTasks.size() + state->inFlightTasks.size()) << 16u),
             state->prefabAssetId.ToString()});
-        NLS::Core::Assets::CheckArtifactLoadBudget(
-            NLS::Core::Assets::ArtifactLoadBudgetKind::PrefabRendererResolutionStep,
+        NLS::Core::CheckArtifactLoadBudget(
+            NLS::Core::ArtifactLoadBudgetKind::PrefabRendererResolutionStep,
             std::chrono::duration_cast<std::chrono::milliseconds>(elapsed),
             state->prefabAssetId.ToString());
         if (state->failed)
@@ -4443,16 +4955,18 @@ void RunRendererResourceResolutionStep(
 
     if (state->scene)
         state->scene->MarkRenderContentChanged();
+    // Preview publication is deferred during scene-load resolution; publish once here.
+    publishResidentLiveResources();
     LogSceneLoadRendererResourceResolutionDiagnostics(*state, "ready");
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - stepStart);
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::PrefabRendererResolutionStep,
+    NLS::Core::RecordArtifactLoadTelemetry({
+        NLS::Core::ArtifactLoadTelemetryStage::PrefabRendererResolutionStep,
         elapsed,
         boundTasksThisFrame + (scheduledTasksThisFrame << 8u),
         state->prefabAssetId.ToString()});
-    NLS::Core::Assets::CheckArtifactLoadBudget(
-        NLS::Core::Assets::ArtifactLoadBudgetKind::PrefabRendererResolutionStep,
+    NLS::Core::CheckArtifactLoadBudget(
+        NLS::Core::ArtifactLoadBudgetKind::PrefabRendererResolutionStep,
         std::chrono::duration_cast<std::chrono::milliseconds>(elapsed),
         state->prefabAssetId.ToString());
     const auto textureReadiness = BuildLiveRendererResourceTextureReadinessSnapshot(state->instanceRoot);
@@ -4491,7 +5005,23 @@ void RunRendererResourceResolutionStep(
             << " unresolvedMaterialSlots="
             << state->stats->unresolvedMaterialSlots
             << " failedMaterial="
-            << state->stats->failedMaterialSlots;
+            << state->stats->failedMaterialSlots
+            << " gpuUploadBinds="
+            << state->stats->gpuUploadBinds
+            << " gpuUploadBytes="
+            << state->stats->gpuUploadBytes
+            << " gpuUploadBudgetExhaustedSteps="
+            << state->stats->gpuUploadBudgetExhaustedSteps
+            << " gpuUploadBatches="
+            << state->stats->gpuUploadBatches
+            << " gpuBatchedBuffers="
+            << state->stats->gpuBatchedBuffers
+            << " meshBindMs="
+            << (state->stats->meshBindMicros / 1000u)
+            << " materialBindMs="
+            << (state->stats->materialBindMicros / 1000u)
+            << " preBindMs="
+            << (state->stats->preBindMicros / 1000u);
     }
     NLS_LOG_INFO(readyMessage.str());
     if (state->failed ||
@@ -4510,16 +5040,16 @@ void RunRendererResourceResolutionStep(
     if (auto* root = state->instanceRoot; root && root->IsAlive())
         MarkRendererResourceResolutionSucceeded(actions, *root, state->prefabAssetId);
     actions.ScheduleImportedResourceTrim();
-    tracker.ReportProgress(state->job, NLS::Editor::Assets::ImportPhase::Postprocess, 1.0, "Renderer resources ready");
-    tracker.FinishJob(state->job, NLS::Editor::Assets::ImportJobTerminalStatus::Succeeded, {});
+    tracker.ReportProgress(state->job, NLS::Editor::ImportPhase::Postprocess, 1.0, "Renderer resources ready");
+    tracker.FinishJob(state->job, NLS::Editor::ImportJobTerminalStatus::Succeeded, {});
 }
 }
 
-bool NLS::Editor::Core::BindCachedRendererResourceMaterialTexture(
-    NLS::Render::Resources::Material& material,
+bool NLS::Editor::BindCachedRendererResourceMaterialTexture(
+    NLS::Render::Material& material,
     const std::string& uniformName,
     const std::string& texturePath,
-    NLS::Core::ResourceManagement::TextureManager& textureManager)
+    NLS::Core::TextureManager& textureManager)
 {
     if (texturePath.empty())
         return true;
@@ -4534,8 +5064,8 @@ bool NLS::Editor::Core::BindCachedRendererResourceMaterialTexture(
     return MaterialTextureParameterMatchesResourcePath(material, uniformName, texturePath, textureManager);
 }
 
-std::vector<NLS::Editor::Core::RendererResourceResolutionQueuePlanEntry>
-NLS::Editor::Core::PlanRendererResourceResolutionQueue(
+std::vector<NLS::Editor::RendererResourceResolutionQueuePlanEntry>
+NLS::Editor::PlanRendererResourceResolutionQueue(
     const std::vector<std::string>& meshSourceKeys,
     const std::vector<std::string>& materialSourceKeys)
 {
@@ -4595,8 +5125,8 @@ NLS::Editor::Core::PlanRendererResourceResolutionQueue(
     return plan;
 }
 
-NLS::Editor::Core::PrefabInstanceAssetResolutionOptions
-NLS::Editor::Core::BuildSceneLoadPrefabResourceResolutionOptions(
+NLS::Editor::PrefabInstanceAssetResolutionOptions
+NLS::Editor::BuildSceneLoadPrefabResourceResolutionOptions(
     const bool prioritizeMeshArtifactLoadsUntilSaturated)
 {
     PrefabInstanceAssetResolutionOptions options;
@@ -4612,19 +5142,20 @@ NLS::Editor::Core::BuildSceneLoadPrefabResourceResolutionOptions(
     return options;
 }
 
-bool NLS::Editor::Core::ShouldRevealRendererResourceResolutionObjectBeforeAllReady(
+bool NLS::Editor::ShouldRevealRendererResourceResolutionObjectBeforeAllReady(
     const bool rootRenderingSuppressedUntilRendererResourcesReady,
     const bool allowProgressiveRevealBeforeAllResourcesReady)
 {
-    return ::ShouldRevealRendererResourceResolutionObjectBeforeAllReady(
-        rootRenderingSuppressedUntilRendererResourcesReady,
-        allowProgressiveRevealBeforeAllResourcesReady);
+    return rootRenderingSuppressedUntilRendererResourcesReady &&
+        allowProgressiveRevealBeforeAllResourcesReady;
 }
 
-NLS::Editor::Core::SceneLoadRendererResourceReadinessSnapshot
-NLS::Editor::Core::GetSceneLoadRendererResourceReadinessSnapshot()
+namespace
 {
-    SceneLoadRendererResourceReadinessSnapshot snapshot;
+NLS::Editor::SceneLoadRendererResourceReadinessSnapshot
+BuildRendererResourceResolutionReadinessSnapshot(const bool sceneLoadOnly)
+{
+    NLS::Editor::SceneLoadRendererResourceReadinessSnapshot snapshot;
     std::lock_guard statesLock(g_rendererResourceResolutionStatesMutex);
     for (auto it = g_rendererResourceResolutionStates.begin(); it != g_rendererResourceResolutionStates.end();)
     {
@@ -4636,7 +5167,7 @@ NLS::Editor::Core::GetSceneLoadRendererResourceReadinessSnapshot()
         }
 
         ++it;
-        if (!state->shareSceneLoadFrameBudget ||
+        if ((sceneLoadOnly && !state->shareSceneLoadFrameBudget) ||
             state->completed.load(std::memory_order_acquire) ||
             state->cancelled.load(std::memory_order_acquire) ||
             state->failed)
@@ -4656,18 +5187,64 @@ NLS::Editor::Core::GetSceneLoadRendererResourceReadinessSnapshot()
     }
     return snapshot;
 }
+}
 
-size_t NLS::Editor::Core::GetPendingSceneLoadRendererResourceResolutionTaskCount()
+NLS::Editor::SceneLoadRendererResourceReadinessSnapshot
+NLS::Editor::GetSceneLoadRendererResourceReadinessSnapshot()
+{
+    return BuildRendererResourceResolutionReadinessSnapshot(true);
+}
+
+NLS::Editor::SceneLoadRendererResourceReadinessSnapshot
+NLS::Editor::GetAllRendererResourceResolutionReadinessSnapshot()
+{
+    return BuildRendererResourceResolutionReadinessSnapshot(false);
+}
+
+void NLS::Editor::DumpRendererResourceResolutionRegistry(const char* reason)
+{
+    std::lock_guard statesLock(g_rendererResourceResolutionStatesMutex);
+    NLS_LOG_INFO(
+        "[Startup] Resolution registry dump reason=" + std::string(reason ? reason : "") +
+        " entries=" + std::to_string(g_rendererResourceResolutionStates.size()));
+    for (const auto& weakState : g_rendererResourceResolutionStates)
+    {
+        const auto state = weakState.lock();
+        if (!state)
+        {
+            NLS_LOG_INFO("[Startup] Resolution registry entry expired");
+            continue;
+        }
+        size_t remainingTasks = 0u;
+        size_t inFlightTasks = 0u;
+        {
+            std::lock_guard stateLock(state->lifecycleMutex);
+            remainingTasks = state->remainingTasks.size();
+            inFlightTasks = state->inFlightTasks.size();
+        }
+        NLS_LOG_INFO(
+            "[Startup] Resolution registry entry shareSceneLoad=" +
+            std::string(state->shareSceneLoadFrameBudget ? "true" : "false") +
+            " completed=" + (state->completed.load(std::memory_order_acquire) ? "true" : "false") +
+            " cancelled=" + (state->cancelled.load(std::memory_order_acquire) ? "true" : "false") +
+            " failed=" + (state->failed ? "true" : "false") +
+            " remainingTasks=" + std::to_string(remainingTasks) +
+            " inFlightTasks=" + std::to_string(inFlightTasks) +
+            " totalTasks=" + std::to_string(state->totalTasks));
+    }
+}
+
+size_t NLS::Editor::GetPendingSceneLoadRendererResourceResolutionTaskCount()
 {
     return GetSceneLoadRendererResourceReadinessSnapshot().pendingTaskCount;
 }
 
-size_t NLS::Editor::Core::GetPendingSceneLoadRendererResourceResolutionTextureLoadCount()
+size_t NLS::Editor::GetPendingSceneLoadRendererResourceResolutionTextureLoadCount()
 {
     return GetSceneLoadRendererResourceReadinessSnapshot().pendingTextureLoadCount;
 }
 
-size_t NLS::Editor::Core::GetVisibleSceneLoadRendererResourceResolutionObjectCount()
+size_t NLS::Editor::GetVisibleSceneLoadRendererResourceResolutionObjectCount()
 {
     size_t visibleObjectCount = 0u;
     std::lock_guard statesLock(g_rendererResourceResolutionStatesMutex);
@@ -4694,17 +5271,17 @@ size_t NLS::Editor::Core::GetVisibleSceneLoadRendererResourceResolutionObjectCou
     return visibleObjectCount;
 }
 
-bool NLS::Editor::Core::HasActiveSceneLoadRendererResourceResolution()
+bool NLS::Editor::HasActiveSceneLoadRendererResourceResolution()
 {
     return GetSceneLoadRendererResourceReadinessSnapshot().activeStateCount != 0u;
 }
 
-bool NLS::Editor::Core::HasBlockingSceneLoadRendererResourceResolution()
+bool NLS::Editor::HasBlockingSceneLoadRendererResourceResolution()
 {
     return GetSceneLoadRendererResourceReadinessSnapshot().HasBlockingResources();
 }
 
-void NLS::Editor::Core::MarkSceneLoadRendererResourceResolutionDegradedOpen()
+void NLS::Editor::MarkSceneLoadRendererResourceResolutionDegradedOpen()
 {
     std::lock_guard statesLock(g_rendererResourceResolutionStatesMutex);
     for (auto it = g_rendererResourceResolutionStates.begin();
@@ -4730,7 +5307,7 @@ void NLS::Editor::Core::MarkSceneLoadRendererResourceResolutionDegradedOpen()
     }
 }
 
-void NLS::Editor::Core::CancelSceneLoadRendererResourceResolution()
+void NLS::Editor::CancelSceneLoadRendererResourceResolution()
 {
     std::vector<std::shared_ptr<RendererResourceResolutionState>> statesToCancel;
     {
@@ -4771,16 +5348,16 @@ void NLS::Editor::Core::CancelSceneLoadRendererResourceResolution()
         CancelRendererResourceMeshLoads(*state, true);
         CancelRendererResourceMaterialAndTextureInterests(*state);
         RestoreRendererResourceResolutionRootVisibility(*state);
-        if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Core::EditorActions>())
+        if (NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorActions>())
         {
-            auto& actions = NLS_SERVICE(NLS::Editor::Core::EditorActions);
+            auto& actions = NLS_SERVICE(NLS::Editor::EditorActions);
             actions.ReleaseGameObjectDestroyedListener(state->destroyedListener);
             state->destroyedListener = InvalidListenerID;
             RefreshPrefabPendingResourcePresentation(actions, state->prefabAssetId);
             actions.ScheduleImportedResourceTrim();
             actions.GetContext().importProgressTracker.FinishJob(
                 state->job,
-                NLS::Editor::Assets::ImportJobTerminalStatus::Cancelled,
+                NLS::Editor::ImportJobTerminalStatus::Cancelled,
                 {});
         }
         ReleasePrefabInstanceResourceOwnersFromLocatedRegistry(state->ownerToken);
@@ -4791,12 +5368,16 @@ void NLS::Editor::Core::CancelSceneLoadRendererResourceResolution()
         std::to_string(statesToCancel.size()));
 }
 
-Editor::Core::EditorActions::EditorActions(Context& p_context, PanelsManager& p_panelsManager)
+NLS::Editor::EditorActions::EditorActions(Context& p_context, PanelsManager& p_panelsManager)
     : m_context(p_context)
     , m_panelsManager(p_panelsManager)
     , m_backgroundTasks(kEditorBackgroundTaskQueueCapacity)
 {
-    NLS::Core::ServiceLocator::Provide<Editor::Core::EditorActions>(*this);
+    NLS::Core::ServiceLocator::Provide<EditorActions>(*this);
+    SetSceneUndoScopeResolver(this, [this](const Engine::Scene& scene)
+    {
+        return GetUndoScopeForScene(scene);
+    });
     m_playController.SetCallbacks({
         [this](uint64_t id, std::string& error) { return EnterPlaySession(id, error); },
         [this](std::string& error) { return ExitPlaySession(error); },
@@ -4811,7 +5392,7 @@ Editor::Core::EditorActions::EditorActions(Context& p_context, PanelsManager& p_
         case PlaySessionState::Paused: SetEditorMode(EEditorMode::PAUSE); break;
         case PlaySessionState::Faulted:
             if(!m_playActivationFrozen)
-            {NLS::Core::ServiceLocator::Get<NLS::Editor::Undo::EditorUndoService>().Freeze(NLS::Editor::Undo::UndoFreezeReason::PlayMode);m_playActivationFrozen=true;}
+            {NLS::Core::ServiceLocator::Get<NLS::Editor::EditorUndoService>().Freeze(NLS::Editor::UndoFreezeReason::PlayMode);m_playActivationFrozen=true;}
             SetEditorMode(EEditorMode::PAUSE);break;
         case PlaySessionState::Stepping: SetEditorMode(EEditorMode::FRAME_BY_FRAME); break;
         default: break;
@@ -4857,7 +5438,7 @@ Editor::Core::EditorActions::EditorActions(Context& p_context, PanelsManager& p_
     {
         RemoveGameObjectFromSelection(object);
         CancelRendererResourceResolutionForMarkedObject(object);
-        const auto cleanup = NLS::Editor::Core::CleanupPrefabInstanceMarkedDestroy(
+        const auto cleanup = NLS::Editor::CleanupPrefabInstanceMarkedDestroy(
             m_context.prefabInstanceRegistry,
             m_context.resourceLifetimeRegistry,
             object);
@@ -4866,8 +5447,9 @@ Editor::Core::EditorActions::EditorActions(Context& p_context, PanelsManager& p_
     };
 }
 
-Editor::Core::EditorActions::~EditorActions()
+NLS::Editor::EditorActions::~EditorActions()
 {
+    ClearSceneUndoScopeResolver(this);
     if (m_sceneSourcePathChangedListener != InvalidListenerID)
         m_context.sceneManager.CurrentSceneSourcePathChangedEvent -= m_sceneSourcePathChangedListener;
     if (m_sceneDirtyStateChangedListener != InvalidListenerID)
@@ -4890,20 +5472,20 @@ Editor::Core::EditorActions::~EditorActions()
     ReleaseTrackedGameObjectDestroyedListeners();
 }
 
-void Editor::Core::EditorActions::StopBackgroundTasks()
+void NLS::Editor::EditorActions::StopBackgroundTasks()
 {
-    Editor::Assets::DistanceFieldBuildService::CancelAll(m_context.projectPath);
+    DistanceFieldBuildService::CancelAll(m_context.projectPath);
     m_backgroundTasks.StopAndComplete();
 }
 
-void Editor::Core::EditorActions::MarkOwningSceneDirty(Engine::GameObject& p_actor)
+void NLS::Editor::EditorActions::MarkOwningSceneDirty(Engine::GameObject& p_actor)
 {
     auto* scene = ResolveSceneForLiveObject(m_context, p_actor);
     if (scene)
         MarkGameObjectCreationSceneDirty(m_context, *scene);
 }
 
-void Editor::Core::EditorActions::LoadEmptyScene()
+void NLS::Editor::EditorActions::LoadEmptyScene()
 {
     if (GetCurrentEditorMode() != EEditorMode::EDIT)
         StopPlaying();
@@ -4916,59 +5498,132 @@ void Editor::Core::EditorActions::LoadEmptyScene()
     NLS_LOG_INFO("New scene created");
 }
 
-bool Editor::Core::EditorActions::SaveCurrentSceneTo(const std::string& p_path)
+bool NLS::Editor::EditorActions::SaveCurrentSceneTo(const std::string& p_path)
 {
-    if (m_playController.IsActive()) { NLS_LOG_WARNING("Scene saving is disabled during Play."); return false; }
+    auto* scene = m_context.sceneManager.GetCurrentScene();
+    return scene != nullptr && SaveSceneTo(*scene, p_path);
+}
+
+bool NLS::Editor::EditorActions::SaveSceneTo(Engine::Scene& scene, const std::string& p_path)
+{
+    if (m_playController.IsActive() || !m_context.sceneManager.IsLoadedScene(scene))
+        return false;
     std::filesystem::path scenePath(p_path);
     if (scenePath.extension() != ".scene")
         scenePath += ".scene";
 
-    const auto currentScene = m_context.sceneManager.GetCurrentScene();
-    if (!currentScene)
-        return false;
-    const auto previousUndoScope = GetUndoScopeForScene(*currentScene);
-
-    auto document = NLS::Engine::Serialize::ObjectGraphSerializer::SerializeScene(*currentScene);
-    NLS::Editor::Assets::PrefabUtilityFacade prefabFacade;
+    const auto previousUndoScope = GetUndoScopeForScene(scene);
+    auto document = NLS::Engine::ObjectGraphSerializer::SerializeScene(scene);
+    NLS::Editor::PrefabUtilityFacade prefabFacade;
     prefabFacade.AnnotateSceneDocumentWithPrefabInstances(
-        document,
-        *currentScene,
-        m_context.prefabInstanceRegistry);
+        document, scene, m_context.prefabInstanceRegistry);
     prefabFacade.NormalizeSceneDocumentPrefabAssetReferences(
-        document,
-        m_context.prefabInstanceRegistry);
+        document, m_context.prefabInstanceRegistry);
     if (!document.Validate().HasErrors() &&
-        WriteTextFileAtomicallyAtPath(scenePath, NLS::Engine::Serialize::ObjectGraphWriter::Write(document)))
+        WriteTextFileAtomicallyAtPath(scenePath, NLS::Engine::ObjectGraphWriter::Write(document)))
     {
-        m_context.sceneManager.StoreCurrentSceneSourcePath(scenePath.string());
-        m_context.sceneManager.MarkCurrentSceneClean();
-        if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Undo::EditorUndoService>())
+        m_context.sceneManager.MarkSceneSaved(scene, scenePath.string());
+        if (NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>())
         {
-            auto& undo = NLS::Core::ServiceLocator::Get<NLS::Editor::Undo::EditorUndoService>();
+            auto& undo = NLS::Core::ServiceLocator::Get<NLS::Editor::EditorUndoService>();
             undo.MarkSaved(previousUndoScope);
-            undo.MarkSaved(GetUndoScopeForScene(*currentScene));
+            undo.MarkSaved(GetUndoScopeForScene(scene));
         }
         DelayAction([this]
         {
-            m_panelsManager.GetPanelAs<Panels::AssetBrowser>("Asset Browser").Refresh();
+            m_panelsManager.GetPanelAs<AssetBrowser>("Asset Browser").Refresh();
         });
         return true;
     }
 
     if (!p_path.empty())
-        NLS_LOG_ERROR("Failed to save current scene to: " + scenePath.string());
+        NLS_LOG_ERROR("Failed to save scene to: " + scenePath.string());
     return false;
 }
 
-bool Editor::Core::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
+void NLS::Editor::EditorActions::SaveSceneAs(Engine::Scene& scene)
+{
+    if (m_playController.IsActive() || !m_context.sceneManager.IsLoadedScene(scene))
+        return;
+    const auto currentPath = m_context.sceneManager.GetSceneSourcePath(scene);
+    std::string sceneName = "Untitled Scene";
+    for (const auto& info : m_context.sceneManager.GetLoadedScenes())
+        if (info.scene == &scene)
+        {
+            sceneName = info.name;
+            break;
+        }
+    const auto initialPath = currentPath.empty()
+        ? (std::filesystem::path(m_context.projectAssetsPath) / (sceneName + ".scene")).string()
+        : currentPath;
+    Dialogs::SaveFileDialog dialog("Save Scene As", initialPath, {"Nullus Scene", "*.scene"}, true);
+    const auto path = dialog.Result();
+    if (!path.empty() && SaveSceneTo(scene, path))
+        NLS_LOG_INFO("Scene saved to: " + path);
+}
+
+bool NLS::Editor::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
     const bool prioritizeMeshArtifactLoadsUntilSaturated)
 {
+    auto* scene = m_context.sceneManager.GetCurrentScene();
+    if (!scene)
+        return false;
+    const auto* document = m_context.sceneManager.GetLastLoadedSceneDocument(*scene);
+    std::optional<NLS::Engine::ObjectGraphDocument> fallbackDocument;
+    const auto scenePath = m_context.sceneManager.GetSceneSourcePath(*scene);
+    if (!document)
+    {
+        const auto sceneText = ReadTextFileAtPath(scenePath);
+        if (!sceneText)
+            return false;
+        try
+        {
+            auto parseFuture = std::async(std::launch::async, [&sceneText]() -> std::optional<NLS::Engine::ObjectGraphDocument>
+            {
+                try
+                {
+                    return NLS::Engine::ObjectGraphReader::Read(*sceneText);
+                }
+                catch (...)
+                {
+                    return std::nullopt;
+                }
+            });
+            fallbackDocument = parseFuture.get();
+        }
+        catch (...)
+        {
+            try
+            {
+                fallbackDocument = NLS::Engine::ObjectGraphReader::Read(*sceneText);
+            }
+            catch (...)
+            {
+                fallbackDocument = std::nullopt;
+            }
+        }
+        if (!fallbackDocument)
+            return false;
+        document = &*fallbackDocument;
+    }
+    return RestorePrefabInstancesForSceneFromDisk(
+        *scene, *document, scenePath, true, prioritizeMeshArtifactLoadsUntilSaturated);
+}
+
+bool NLS::Editor::EditorActions::RestorePrefabInstancesForSceneFromDisk(
+    Engine::Scene& targetScene,
+    const NLS::Engine::ObjectGraphDocument& documentValue,
+    const std::string& scenePath,
+    const bool clearExistingRegistry,
+    const bool prioritizeMeshArtifactLoadsUntilSaturated)
+{
+    const auto* document = &documentValue;
     struct ResidentSceneRestoreScope
     {
-        std::shared_ptr<NLS::Editor::Assets::ResidentPrefabPreviewRegistry> registry;
+        std::shared_ptr<NLS::Editor::ResidentPrefabPreviewRegistry> registry;
 
         explicit ResidentSceneRestoreScope(
-            std::shared_ptr<NLS::Editor::Assets::ResidentPrefabPreviewRegistry> value)
+            std::shared_ptr<NLS::Editor::ResidentPrefabPreviewRegistry> value)
             : registry(std::move(value))
         {
             if (registry != nullptr)
@@ -4983,30 +5638,25 @@ bool Editor::Core::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
     } residentSceneRestoreScope(m_context.residentPrefabPreviewRegistry);
 
     const auto restoreBegin = std::chrono::steady_clock::now();
-    m_context.ClearSceneResidentPrefabPreviewLeases();
-    m_context.prefabInstanceRegistry.Clear();
-
-    const auto* document = m_context.sceneManager.GetLastLoadedSceneDocument();
-    std::optional<NLS::Engine::Serialize::ObjectGraphDocument> fallbackSceneDocument;
-    if (!document)
+    if (clearExistingRegistry)
     {
-        const auto sceneText = ReadTextFileAtPath(m_context.sceneManager.GetCurrentSceneSourcePath());
-        if (!sceneText.has_value())
-            return false;
-
-        fallbackSceneDocument = NLS::Engine::Serialize::ObjectGraphReader::Read(*sceneText);
-        if (!fallbackSceneDocument.has_value())
-            return false;
-        document = &*fallbackSceneDocument;
+        m_context.ClearSceneResidentPrefabPreviewLeases();
+        m_context.prefabInstanceRegistry.Clear();
     }
-
-    if (!document || !m_context.sceneManager.GetCurrentScene())
+    if (!document)
         return false;
 
-    NLS::Editor::Assets::EditorAssetDragDropBridge prefabArtifactLoader(m_context.projectAssetsPath);
+    NLS::Editor::EditorAssetDragDropBridge prefabArtifactLoader(m_context.projectAssetsPath);
     const auto projectRoot = std::filesystem::path(m_context.projectPath);
     const auto sourcePathIndexBegin = std::chrono::steady_clock::now();
-    const auto sourcePathIndex = LoadArtifactSourcePathIndex(projectRoot);
+    const std::shared_ptr<const NLS::Engine::RuntimeAssetDatabase> manifestSnapshot =
+        m_context.assetLoadService
+            ? m_context.assetLoadService->CurrentManifestSnapshot()
+            : std::shared_ptr<const NLS::Engine::RuntimeAssetDatabase> {};
+    const NLS::Engine::RuntimeAssetDatabase* snapshotForIndex = manifestSnapshot
+        ? manifestSnapshot.get()
+        : (m_context.runtimeAssetDatabase ? m_context.runtimeAssetDatabase.get() : nullptr);
+    const auto sourcePathIndex = LoadArtifactSourcePathIndex(projectRoot, snapshotForIndex);
     const auto& sourcePathByAssetId = sourcePathIndex.sourcePathByAssetId;
     NLS_LOG_INFO(
         "[Startup] RestorePrefabInstances ArtifactDB source index elapsedMs=" +
@@ -5014,73 +5664,78 @@ bool Editor::Core::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
             std::chrono::steady_clock::now() - sourcePathIndexBegin).count()) +
         " entries=" + std::to_string(sourcePathByAssetId.size()) +
         " cache=" + (sourcePathIndex.loadedFromCache ? "hit" : "miss"));
-    const auto sceneOwnerScope = m_context.sceneManager.GetCurrentSceneSourcePath();
-    std::unordered_map<std::string, std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact>> prefabArtifactCache;
-    using RendererDependencyTemplates = std::vector<NLS::Editor::Assets::ImportedPrefabRendererDependencyTemplate>;
+    const auto& sceneOwnerScope = scenePath;
+    std::unordered_map<std::string, std::shared_ptr<const NLS::Engine::PrefabArtifact>> prefabArtifactCache;
+    using RendererDependencyTemplates = std::vector<NLS::Editor::ImportedPrefabRendererDependencyTemplate>;
     std::unordered_map<std::string, std::shared_ptr<const RendererDependencyTemplates>> rendererTemplatesByPrefab;
     std::unordered_set<std::string> sourceMissingPrefabSources;
     std::unordered_set<std::string> sourceUnresolvedPrefabSources;
-    std::unique_ptr<NLS::Editor::Assets::AssetDatabaseFacade> sourcePathFallbackDatabase;
+    std::vector<NLS::Editor::EditorAssetRoot> sourcePathFallbackRoots;
     bool sourcePathFallbackRefreshAttempted = false;
     bool sourcePathFallbackReady = false;
     auto resolvePrefabSourcePath =
         [&sourcePathByAssetId,
-            &sourcePathFallbackDatabase,
-            &sourcePathFallbackRefreshAttempted,
-            &sourcePathFallbackReady,
-            projectRoot](
-            const NLS::Core::Assets::AssetId assetId) -> std::string
+         &sourcePathFallbackRoots,
+         &sourcePathFallbackRefreshAttempted,
+         &sourcePathFallbackReady,
+         projectRoot](
+            const NLS::Core::AssetId assetId) -> std::string
+    {
+        const auto sourcePath = sourcePathByAssetId.find(assetId);
+        if (sourcePath != sourcePathByAssetId.end() && !sourcePath->second.empty())
+            return sourcePath->second;
+
+        if (!sourcePathFallbackRefreshAttempted)
         {
-            const auto sourcePath = sourcePathByAssetId.find(assetId);
-            if (sourcePath != sourcePathByAssetId.end() && !sourcePath->second.empty())
-                return sourcePath->second;
+            sourcePathFallbackRefreshAttempted = true;
+            const auto fallbackBegin = std::chrono::steady_clock::now();
+            sourcePathFallbackRoots = NLS::Editor::MakeProjectEditorAssetRoots(projectRoot);
+            sourcePathFallbackReady = NLS::Editor::AssetDatabase::Refresh(sourcePathFallbackRoots);
+            NLS_LOG_INFO(
+                "[Startup] RestorePrefabInstances source database fallback elapsedMs=" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - fallbackBegin).count()) + " ready=" + (sourcePathFallbackReady ? "true" : "false"));
+        }
 
-            if (!sourcePathFallbackRefreshAttempted)
-            {
-                sourcePathFallbackRefreshAttempted = true;
-                const auto fallbackBegin = std::chrono::steady_clock::now();
-                sourcePathFallbackDatabase =
-                    std::make_unique<NLS::Editor::Assets::AssetDatabaseFacade>(
-                        NLS::Editor::Assets::MakeProjectEditorAssetRoots(projectRoot));
-                sourcePathFallbackReady = sourcePathFallbackDatabase->Refresh();
-                NLS_LOG_INFO(
-                    "[Startup] RestorePrefabInstances source database fallback elapsedMs=" +
-                    std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - fallbackBegin).count()) +
-                    " ready=" +
-                    (sourcePathFallbackReady ? "true" : "false"));
-            }
-
-            if (!sourcePathFallbackReady || !sourcePathFallbackDatabase)
-                return {};
-            return NLS::Editor::Assets::NormalizeEditorAssetPath(
-                sourcePathFallbackDatabase->GUIDToAssetPath(assetId.ToString()));
-        };
+        if (!sourcePathFallbackReady)
+            return {};
+        return NLS::Editor::NormalizeEditorAssetPath(
+            NLS::Editor::AssetDatabase::GUIDToAssetPath(assetId.ToString(), sourcePathFallbackRoots));
+    };
+    // Hold the shared reads until the live instances have attached to the same path keys.
+    RendererResourceResolutionState startupReads;
+    const bool prefetchMeshes = !m_context.IsEditorWindowShown() && m_context.IsStartupProgressivePrefabResources();
+    if (prefetchMeshes)
+    {
+        startupReads.shareSceneLoadFrameBudget = true;
+        startupReads.shareMeshArtifactLoads = true;
+        startupReads.streamingBudget = GetStartupPrefabRendererResourceStreamingBudget();
+    }
     size_t deferredGeneratedModelPrefabLoads = 0u;
 
     const auto prefabMetadataRestoreBegin = std::chrono::steady_clock::now();
-    NLS::Base::Profiling::PerformanceStageStats prefabRestoreStageStats;
-    NLS::Editor::Assets::PrefabOperationResult restoreResult;
+    NLS::Base::PerformanceStageStats prefabRestoreStageStats;
+    NLS::Editor::PrefabOperationResult restoreResult;
     {
-        NLS::Base::Profiling::PerformanceStageStatsCapture capture(prefabRestoreStageStats);
-        restoreResult = NLS::Editor::Assets::PrefabUtilityFacade().RestorePrefabInstancesFromSceneDocument(
+        NLS::Base::PerformanceStageStatsCapture capture(prefabRestoreStageStats);
+        restoreResult = NLS::Editor::PrefabUtilityFacade().RestorePrefabInstancesFromSceneDocument(
             *document,
-            *m_context.sceneManager.GetCurrentScene(),
+            targetScene,
             {},
             m_context.prefabInstanceRegistry,
             [&prefabArtifactLoader,
-                &resolvePrefabSourcePath,
-                &prefabArtifactCache,
-                &rendererTemplatesByPrefab,
-                &sourceMissingPrefabSources,
-                 &sourceUnresolvedPrefabSources,
-                 &deferredGeneratedModelPrefabLoads,
-                 this,
-                 projectRoot,
-                 sceneOwnerScope](
-                NLS::Core::Assets::AssetId assetId,
+             &resolvePrefabSourcePath,
+             &prefabArtifactCache,
+             &rendererTemplatesByPrefab,
+             &startupReads,
+             prefetchMeshes,
+             &sourceMissingPrefabSources,
+             &sourceUnresolvedPrefabSources,
+             &deferredGeneratedModelPrefabLoads,
+             this,
+             projectRoot,
+             sceneOwnerScope](
+                NLS::Core::AssetId assetId,
                 const std::string& subAssetKey)
-                -> std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact>
+                -> std::shared_ptr<const NLS::Engine::PrefabArtifact>
             {
                 const auto cacheKey = assetId.ToString() + "\n" + subAssetKey;
                 const auto cached = prefabArtifactCache.find(cacheKey);
@@ -5096,7 +5751,7 @@ bool Editor::Core::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
                 }
 
                 const auto absoluteSourcePath = (projectRoot / std::filesystem::path(assetPath)).lexically_normal();
-                const bool sourceAssetExists = std::filesystem::is_regular_file(absoluteSourcePath);
+                const bool sourceAssetExists = NLS::Core::FilesystemQuery::IsRegularFile(absoluteSourcePath).value;
                 if (!sourceAssetExists)
                 {
                     sourceMissingPrefabSources.insert(cacheKey);
@@ -5105,7 +5760,7 @@ bool Editor::Core::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
                 }
 
                 const bool generatedModelScene =
-                    NLS::Core::Assets::InferAssetType(absoluteSourcePath) == NLS::Core::Assets::AssetType::ModelScene;
+                    NLS::Core::InferAssetType(absoluteSourcePath) == NLS::Core::AssetType::ModelScene;
                 if (generatedModelScene)
                     ++deferredGeneratedModelPrefabLoads;
 
@@ -5117,8 +5772,8 @@ bool Editor::Core::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
                     subAssetKey);
                 std::string artifactLoadDiagnosticCode;
                 std::string artifactLoadDiagnosticMessage;
-                NLS::Editor::Assets::UnifiedPrefabLoadKey loadedPrefabKey;
-                auto artifact = NLS::Editor::Assets::LoadSceneRestorePrefabArtifactReady(
+                NLS::Editor::UnifiedPrefabLoadKey loadedPrefabKey;
+                auto artifact = NLS::Editor::LoadSceneRestorePrefabArtifactReady(
                     prefabArtifactLoader,
                     projectRoot,
                     assetPath,
@@ -5147,7 +5802,28 @@ bool Editor::Core::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
                     artifactLoadDiagnosticMessage);
 
                 std::shared_ptr<const RendererDependencyTemplates> rendererTemplates;
-                if (artifact && m_context.GetStartupResourcePrewarmMode() == StartupResourcePrewarmMode::Pipelined)
+                if (prefetchMeshes && generatedModelScene && artifact)
+                {
+                    rendererTemplates = NLS::Editor::TryGetImportedPrefabRendererDependencyTemplates(loadedPrefabKey);
+                    if (!rendererTemplates || rendererTemplates->empty())
+                        rendererTemplates = std::make_shared<const RendererDependencyTemplates>(
+                            NLS::Editor::BuildImportedPrefabRendererDependencyTemplates(*artifact));
+                    rendererTemplatesByPrefab.emplace(cacheKey, rendererTemplates);
+
+                    const auto limit = startupReads.streamingBudget.meshPrewarmsPerFrame;
+                    for (const auto& dependency : *rendererTemplates)
+                    {
+                        if (startupReads.meshLoadsByPath.size() >= limit)
+                            break;
+                        if (dependency.meshPath.empty() || startupReads.meshLoadsByPath.contains(dependency.meshPath))
+                            continue;
+                        RendererResourceResolutionTask task;
+                        task.modelPath = dependency.meshPath;
+                        if (!IsMeshTaskAlreadyCached(task))
+                            StartMeshArtifactLoad(*this, task, startupReads);
+                    }
+                }
+                else if (artifact && !m_context.IsStartupProgressivePrefabResources() && m_context.GetStartupResourcePrewarmMode() == StartupResourcePrewarmMode::Pipelined)
                 {
                     std::vector<std::string> meshPaths;
                     meshPaths.reserve(artifact->resolvedAssets.size());
@@ -5163,7 +5839,7 @@ bool Editor::Core::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
                         {
                             NLS_PROFILE_REGISTER_THREAD("Prefab Dependency Preparation");
                             return std::make_shared<const RendererDependencyTemplates>(
-                                NLS::Editor::Assets::BuildImportedPrefabRendererDependencyTemplates(*artifact));
+                                NLS::Editor::BuildImportedPrefabRendererDependencyTemplates(*artifact));
                         });
                         // Uploading every generated LOD at startup measured
                         // ~1.9s faster when limited to LOD0, but attaching the
@@ -5186,22 +5862,10 @@ bool Editor::Core::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
                     if (rendererTemplates)
                         rendererTemplatesByPrefab.emplace(cacheKey, rendererTemplates);
 
-                    std::vector<std::string> texturePaths;
-                    for (const auto& resolved : artifact->resolvedAssets)
-                    {
-                        if (resolved.expectedType != "Material" || resolved.artifactPath.empty())
-                            continue;
-                        auto* material = m_context.materialManager.LoadArtifactWithoutTextures(resolved.artifactPath);
-                        if (material == nullptr)
-                            continue;
-                        for (const auto& [uniform, texturePath] : material->GetTextureResourcePaths())
-                        {
-                            (void)uniform;
-                            if (!texturePath.empty())
-                                texturePaths.push_back(texturePath);
-                        }
-                    }
-                    m_context.textureManager.PrewarmArtifactsBatched(texturePaths);
+                    // Mesh prewarm is safe here; material/texture prewarm is not. Loading materials
+                    // through LoadArtifactWithoutTextures caches shaderless materials that the queue
+                    // cannot repair. The progressive queue owns material/texture resolution and
+                    // loads them with their shader passes intact.
                 }
 
                 if (artifact &&
@@ -5227,10 +5891,14 @@ bool Editor::Core::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
                 prefabArtifactCache.emplace(cacheKey, artifact);
                 return artifact;
             },
-            m_context.GetStartupResourcePrewarmMode() != StartupResourcePrewarmMode::Async);
+            // The pipelined startup path already prewarms the full mesh/LOD set in the resolver
+            // callback above. Running the synchronous prefab prewarm as well made it load the same
+            // 456 meshes a second time (the 7s UploadGpuResources stage in Sponza startup logs).
+            // Keep the synchronous pass only for the legacy startup pipeline.
+            m_context.GetStartupResourcePrewarmMode() == StartupResourcePrewarmMode::Legacy);
     }
     for (const auto& stage : prefabRestoreStageStats.TopBottlenecks(
-        NLS::Base::Profiling::PerformanceStageDomain::Prefab,
+        NLS::Base::PerformanceStageDomain::Prefab,
         20u))
     {
         NLS_LOG_INFO(
@@ -5260,12 +5928,12 @@ bool Editor::Core::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
         " sourceUnresolved=" + std::to_string(sourceUnresolvedPrefabSources.size()) +
         " sourceMissing=" + std::to_string(sourceMissingPrefabSources.size()));
     const bool prefabRestoreCommitted =
-        restoreResult.status == NLS::Editor::Assets::PrefabOperationStatus::Committed;
+        restoreResult.status == NLS::Editor::PrefabOperationStatus::Committed;
     if (!prefabRestoreCommitted)
     {
         NLS_LOG_WARNING(
             "Scene loaded with missing or unresolved prefab instance metadata: " +
-            m_context.sceneManager.GetCurrentSceneSourcePath());
+            scenePath);
         for (const auto& diagnostic : restoreResult.diagnostics)
         {
             NLS_LOG_WARNING(
@@ -5287,16 +5955,16 @@ bool Editor::Core::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
             continue;
 
         m_context.prefabInstanceRegistry.MarkAssetMissing(
-            NLS::Core::Assets::AssetId(prefabAssetGuid),
+            NLS::Core::AssetId(prefabAssetGuid),
             sourceKey.substr(separator + 1u),
             true);
     }
 
-    std::unordered_set<NLS::Editor::Assets::PrefabInstanceRecord*> queuedGeneratedInstances;
-    size_t skippedMissingGeneratedInstances = 0u;
+    std::unordered_set<NLS::Editor::PrefabInstanceRecord*> queuedInstances;
+    size_t skippedMissingInstances = 0u;
     auto FindCachedRestoredPrefabArtifact =
-        [&prefabArtifactCache](const NLS::Editor::Assets::PrefabInstanceRecord& instance)
-            -> const NLS::Engine::Assets::PrefabArtifact*
+        [&prefabArtifactCache](const NLS::Editor::PrefabInstanceRecord& instance)
+            -> const NLS::Engine::PrefabArtifact*
     {
         const auto cacheKey = instance.prefabAssetId.ToString() + "\n" + instance.prefabSubAssetKey;
         const auto cached = prefabArtifactCache.find(cacheKey);
@@ -5310,20 +5978,26 @@ bool Editor::Core::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
             return;
 
         auto* registeredInstance = m_context.prefabInstanceRegistry.FindInstance(*object);
-        if (registeredInstance &&
+        // Window-first startup skips the synchronous prewarm, so every restored root instance
+        // needs the progressive queue. Legacy startup already bound editable instances.
+        const bool queueInstanceResources = registeredInstance &&
             registeredInstance->instanceRoot == object &&
-            registeredInstance->generatedReadOnly &&
-            queuedGeneratedInstances.insert(registeredInstance).second)
+            (registeredInstance->generatedReadOnly ||
+                m_context.IsStartupProgressivePrefabResources());
+        if (queueInstanceResources &&
+            queuedInstances.insert(registeredInstance).second)
         {
             if (m_context.prefabInstanceRegistry.IsAssetMissing(
                 registeredInstance->prefabAssetId,
                 registeredInstance->prefabSubAssetKey))
             {
-                ++skippedMissingGeneratedInstances;
+                ++skippedMissingInstances;
                 return;
             }
             auto sceneLoadResolutionOptions = BuildSceneLoadPrefabResourceResolutionOptions(
                 prioritizeMeshArtifactLoadsUntilSaturated);
+            if (prefetchMeshes)
+                sceneLoadResolutionOptions.streamingBudget = startupReads.streamingBudget;
             const auto cacheKey = registeredInstance->prefabAssetId.ToString() +
                 "\n" + registeredInstance->prefabSubAssetKey;
             if (const auto cached = rendererTemplatesByPrefab.find(cacheKey);
@@ -5334,7 +6008,7 @@ bool Editor::Core::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
             QueuePrefabInstanceAssetResolution(
                 registeredInstance,
                 FindCachedRestoredPrefabArtifact(*registeredInstance),
-                m_context.sceneManager.GetCurrentSceneSourcePath(),
+                scenePath,
                 {},
                 sceneLoadResolutionOptions);
         }
@@ -5344,17 +6018,14 @@ bool Editor::Core::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
     };
 
     const auto resourceQueueBegin = std::chrono::steady_clock::now();
-    if (auto* currentScene = m_context.sceneManager.GetCurrentScene())
-    {
-        for (auto* root : currentScene->GetGameObjects())
-            queueGeneratedInstanceResources(queueGeneratedInstanceResources, root);
-    }
+    for (auto* root : targetScene.GetGameObjects())
+        queueGeneratedInstanceResources(queueGeneratedInstanceResources, root);
     NLS_LOG_INFO(
         "[Startup] RestorePrefabInstances resource queue elapsedMs=" +
         std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - resourceQueueBegin).count()) +
-        " generatedInstances=" + std::to_string(queuedGeneratedInstances.size()) +
-        " skippedMissingGeneratedInstances=" + std::to_string(skippedMissingGeneratedInstances));
+        " queuedInstances=" + std::to_string(queuedInstances.size()) +
+        " skippedMissingInstances=" + std::to_string(skippedMissingInstances));
 
     const auto hierarchyRefreshBegin = std::chrono::steady_clock::now();
     RefreshHierarchyAfterPrefabInstanceRegistration(m_panelsManager);
@@ -5369,7 +6040,28 @@ bool Editor::Core::EditorActions::RestorePrefabInstancesForCurrentSceneFromDisk(
     return prefabRestoreCommitted;
 }
 
-void Editor::Core::EditorActions::LoadSceneFromDisk(const std::string& p_path, bool p_absolute)
+bool NLS::Editor::EditorActions::LoadSceneAdditiveFromDisk(const std::string& p_path, const bool p_absolute)
+{
+    if (m_playController.IsActive() ||
+        !m_context.sceneManager.LoadSceneAdditive(p_path, p_absolute))
+        return false;
+
+    const auto loadedScenes = m_context.sceneManager.GetLoadedScenes();
+    if (loadedScenes.empty())
+        return false;
+    const auto& added = loadedScenes.back();
+    if (!added.scene)
+        return false;
+    const auto* document = m_context.sceneManager.GetLastLoadedSceneDocument(*added.scene);
+    if (document && !RestorePrefabInstancesForSceneFromDisk(
+        *added.scene, *document, added.sourcePath, false))
+    {
+        NLS_LOG_WARNING("Additive scene loaded with Prefab restore warnings: " + added.sourcePath);
+    }
+    return true;
+}
+
+void NLS::Editor::EditorActions::LoadSceneFromDisk(const std::string& p_path, bool p_absolute)
 {
     if (m_playController.IsActive())
     {
@@ -5396,7 +6088,7 @@ void Editor::Core::EditorActions::LoadSceneFromDisk(const std::string& p_path, b
     if (!m_context.sceneManager.LoadScene(
         p_path,
         p_absolute,
-        [this](const Engine::SceneSystem::SceneLoadProgress& progress)
+        [this](const Engine::SceneLoadProgress& progress)
         {
             m_context.PresentTaskProgress(
                 kSceneLoadProgressTaskKey,
@@ -5420,15 +6112,15 @@ void Editor::Core::EditorActions::LoadSceneFromDisk(const std::string& p_path, b
         prefabRestoreSucceeded ? "Scene loaded" : "Scene loaded with prefab restore warnings");
 
     NLS_LOG_INFO("Scene loaded from disk: " + m_context.sceneManager.GetCurrentSceneSourcePath());
-    m_panelsManager.GetPanelAs<Editor::Panels::SceneView>("Scene View").Focus();
+    m_panelsManager.GetPanelAs<SceneView>("Scene View").Focus();
 }
 
-bool Editor::Core::EditorActions::IsCurrentSceneLoadedFromDisk() const
+bool NLS::Editor::EditorActions::IsCurrentSceneLoadedFromDisk() const
 {
     return m_context.sceneManager.IsCurrentSceneLoadedFromDisk();
 }
 
-void Editor::Core::EditorActions::SaveSceneChanges()
+void NLS::Editor::EditorActions::SaveSceneChanges()
 {
     if (SaveActivePrefabStage())
         return;
@@ -5445,7 +6137,7 @@ void Editor::Core::EditorActions::SaveSceneChanges()
     }
 }
 
-bool Editor::Core::EditorActions::SaveActivePrefabStage()
+bool NLS::Editor::EditorActions::SaveActivePrefabStage()
 {
     if(m_playController.IsActive())return false;
     if (!m_context.activePrefabStage.has_value())
@@ -5454,14 +6146,14 @@ bool Editor::Core::EditorActions::SaveActivePrefabStage()
     auto& stage = *m_context.activePrefabStage;
     if (!stage.loaded)
     {
-        if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Undo::EditorUndoService>())
+        if (NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>())
         {
             const auto scope = GetActivePrefabStageUndoScope();
             if (scope.IsValid())
             {
-                NLS::Core::ServiceLocator::Get<NLS::Editor::Undo::EditorUndoService>().InvalidateScope(
+                NLS::Core::ServiceLocator::Get<NLS::Editor::EditorUndoService>().InvalidateScope(
                     scope,
-                    NLS::Editor::Undo::UndoInvalidationReason::ScopeClosed);
+                    NLS::Editor::UndoInvalidationReason::ScopeClosed);
             }
         }
         ++m_prefabStageGeneration;
@@ -5470,8 +6162,8 @@ bool Editor::Core::EditorActions::SaveActivePrefabStage()
     }
 
     const auto projectRoot = ProjectRootFromAssetsPath(m_context.projectAssetsPath);
-    Assets::AssetDatabaseFacade database(Assets::MakeProjectEditorAssetRoots(projectRoot));
-    if (!database.Refresh())
+    const auto databaseRoots = MakeProjectEditorAssetRoots(projectRoot);
+    if (!NLS::Editor::AssetDatabase::Refresh(databaseRoots))
     {
         NLS_LOG_ERROR("Failed to refresh asset database before saving prefab stage.");
         return true;
@@ -5479,11 +6171,9 @@ bool Editor::Core::EditorActions::SaveActivePrefabStage()
 
     auto assetPath = stage.prefabAssetPath;
     if (assetPath.empty())
-        assetPath = database.GUIDToAssetPath(stage.prefabAssetId.ToString());
+        assetPath = NLS::Editor::AssetDatabase::GUIDToAssetPath(stage.prefabAssetId.ToString(), databaseRoots);
 
-    auto prefab = assetPath.empty()
-        ? std::optional<Engine::Assets::PrefabArtifact>{}
-        : database.LoadPrefabArtifactAtPath(assetPath, stage.prefabSubAssetKey);
+    auto prefab = assetPath.empty() ? std::optional<Engine::PrefabArtifact>{} : NLS::Editor::AssetDatabase::LoadPrefabArtifactAtPath(assetPath, stage.prefabSubAssetKey, databaseRoots);
 
     if (!prefab.has_value())
     {
@@ -5491,11 +6181,11 @@ bool Editor::Core::EditorActions::SaveActivePrefabStage()
         return true;
     }
 
-    auto result = Assets::PrefabUtilityFacade().SavePrefabContents(
+    auto result = PrefabUtilityFacade().SavePrefabContents(
         stage,
         *prefab,
         &m_context.prefabInstanceRegistry);
-    if (result.status != Assets::PrefabOperationStatus::Committed)
+    if (result.status != PrefabOperationStatus::Committed)
     {
         for (const auto& diagnostic : result.diagnostics)
             NLS_LOG_ERROR(diagnostic.code + ": " + diagnostic.message);
@@ -5505,7 +6195,7 @@ bool Editor::Core::EditorActions::SaveActivePrefabStage()
     bool sourceWritten = true;
     if (!assetPath.empty() && !result.prefabSourceText.empty())
     {
-        sourceWritten = RewriteTextAssetPreservingMeta(database, projectRoot, assetPath, result.prefabSourceText);
+        sourceWritten = RewriteTextAssetPreservingMeta(databaseRoots, projectRoot, assetPath, result.prefabSourceText);
         if (!sourceWritten)
         {
             stage.dirty = true;
@@ -5519,9 +6209,9 @@ bool Editor::Core::EditorActions::SaveActivePrefabStage()
         return true;
     }
 
-    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Undo::EditorUndoService>())
+    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>())
     {
-        NLS::Core::ServiceLocator::Get<NLS::Editor::Undo::EditorUndoService>().MarkSaved(
+        NLS::Core::ServiceLocator::Get<NLS::Editor::EditorUndoService>().MarkSaved(
             GetActivePrefabStageUndoScope());
     }
 
@@ -5531,7 +6221,7 @@ bool Editor::Core::EditorActions::SaveActivePrefabStage()
     return true;
 }
 
-bool Editor::Core::EditorActions::CloseActivePrefabStage(bool saveBeforeClose)
+bool NLS::Editor::EditorActions::CloseActivePrefabStage(bool saveBeforeClose)
 {
     if (!m_context.activePrefabStage.has_value())
         return true;
@@ -5539,31 +6229,142 @@ bool Editor::Core::EditorActions::CloseActivePrefabStage(bool saveBeforeClose)
     if (saveBeforeClose && !SaveActivePrefabStage())
         return false;
 
-    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::Undo::EditorUndoService>())
+    if (NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>())
     {
         const auto scope = GetActivePrefabStageUndoScope();
         if (scope.IsValid())
         {
-            NLS::Core::ServiceLocator::Get<NLS::Editor::Undo::EditorUndoService>().InvalidateScope(
+            NLS::Core::ServiceLocator::Get<NLS::Editor::EditorUndoService>().InvalidateScope(
                 scope,
-                NLS::Editor::Undo::UndoInvalidationReason::ScopeClosed);
+                NLS::Editor::UndoInvalidationReason::ScopeClosed);
         }
     }
     ++m_prefabStageGeneration;
     m_context.activePrefabStage.reset();
-    m_panelsManager.GetPanelAs<Panels::Hierarchy>("Hierarchy").RebuildFromCurrentScene();
+    RefreshHierarchyAfterPrefabInstanceRegistration(m_panelsManager);
     NLS_LOG_INFO("Closed prefab stage.");
     return true;
 }
 
-void Editor::Core::EditorActions::SaveAs()
+bool NLS::Editor::EditorActions::OpenPrefabStageFromAsset(std::string assetPath,
+    std::string subAssetKey, std::string& error)
+{
+    if (assetPath.empty())
+    {
+        error = "The prefab asset path is empty.";
+        return false;
+    }
+    auto assetsPath = std::filesystem::path(m_context.projectAssetsPath);
+    if (assetsPath.filename().empty() && assetsPath.has_parent_path())
+        assetsPath = assetsPath.parent_path();
+    const auto projectRoot = assetsPath.parent_path();
+    if (projectRoot.empty())
+    {
+        error = "The project asset root is unavailable.";
+        return false;
+    }
+
+    const auto databaseRoots = NLS::Editor::MakeProjectEditorAssetRoots(projectRoot);
+    if (!NLS::Editor::AssetDatabase::Refresh(databaseRoots))
+    {
+        error = "The asset database could not be refreshed before opening the prefab.";
+        return false;
+    }
+    if (!NLS::Editor::AssetDatabase::IsArtifactManifestCurrentForAssetPath(assetPath, false, databaseRoots))
+    {
+        error = "The prefab artifact is stale; reimport the asset before opening it.";
+        return false;
+    }
+    // Resolve the sub-asset key against the imported manifest: nested prefab references may carry
+    // an artifact path instead of the manifest key, and a guessed key would fail to load.
+    const auto manifest = NLS::Editor::AssetDatabase::GetArtifactManifestForAssetPath(assetPath, databaseRoots);
+    if (!manifest.has_value())
+    {
+        error = "The prefab artifact manifest is unavailable.";
+        return false;
+    }
+    const auto isPrefabKey = [&manifest](const std::string& key)
+    {
+        return std::any_of(manifest->subAssets.begin(), manifest->subAssets.end(),
+            [&key](const NLS::Core::ImportedArtifact& artifact)
+            {
+                return artifact.artifactType == NLS::Core::ArtifactType::Prefab &&
+                    artifact.subAssetKey == key;
+            });
+    };
+    if (!isPrefabKey(subAssetKey))
+    {
+        subAssetKey.clear();
+        if (isPrefabKey(manifest->primarySubAssetKey))
+            subAssetKey = manifest->primarySubAssetKey;
+        else if (const auto prefabArtifact = std::find_if(manifest->subAssets.begin(),
+                     manifest->subAssets.end(), [](const NLS::Core::ImportedArtifact& artifact)
+                     {
+                         return artifact.artifactType == NLS::Core::ArtifactType::Prefab;
+                     });
+                 prefabArtifact != manifest->subAssets.end())
+            subAssetKey = prefabArtifact->subAssetKey;
+    }
+    if (subAssetKey.empty())
+        subAssetKey = "prefab:" + std::filesystem::path(assetPath).stem().generic_string();
+    auto prefab = NLS::Editor::AssetDatabase::LoadPrefabArtifactAtPath(assetPath, subAssetKey, databaseRoots);
+    if (!prefab.has_value())
+    {
+        error = "The prefab artifact could not be loaded.";
+        return false;
+    }
+
+    auto stage = NLS::Editor::PrefabUtilityFacade().LoadPrefabContents({
+        &*prefab,
+        prefab->assetId,
+        subAssetKey,
+        prefab->generatedModelPrefab,
+        assetPath});
+    if (stage.status != NLS::Editor::PrefabOperationStatus::Committed)
+    {
+        error = stage.diagnostics.empty()
+            ? "The prefab stage could not be created."
+            : stage.diagnostics.front().message;
+        return false;
+    }
+    if (m_context.activePrefabStage.has_value() && !CloseActivePrefabStage(false))
+    {
+        error = "The existing prefab stage could not be closed.";
+        return false;
+    }
+    m_context.activePrefabStage = std::move(stage.stage);
+    NotifyPrefabStageOpened();
+    if (auto* hierarchy = m_panelsManager.TryGetPanelAs<NLS::Editor::Hierarchy>("Hierarchy"))
+        hierarchy->InvalidateBuild();
+    if (auto* sceneView = m_panelsManager.TryGetPanelAs<NLS::Editor::SceneView>("Scene View"))
+        sceneView->Focus();
+    NLS_LOG_INFO("Opened prefab stage: " + assetPath);
+    return true;
+}
+
+bool NLS::Editor::EditorActions::PingAsset(std::string projectRelativePath)
+{
+    if (projectRelativePath.empty())
+        return false;
+    auto* browser = NLS::Editor::AssetBrowser::GetActiveInstance();
+    if (browser == nullptr)
+        browser = m_panelsManager.TryGetPanelAs<NLS::Editor::AssetBrowser>("Asset Browser");
+    if (browser != nullptr)
+    {
+        browser->RevealAsset(std::move(projectRelativePath));
+        return true;
+    }
+    return false;
+}
+
+void NLS::Editor::EditorActions::SaveAs()
 {
     if (m_playController.IsActive()) { NLS_LOG_WARNING("Scene saving is disabled during Play."); return; }
     Dialogs::SaveFileDialog dialog("New Scene", m_context.projectAssetsPath + "New Scene", {"Nullus Scene", "*.scene"});
 
     if (!dialog.Result().empty())
     {
-        if (std::filesystem::exists(dialog.Result()))
+        if (NLS::Core::FilesystemQuery::Exists(dialog.Result()).value)
         {
             Dialogs::MessageBox message("File already exists!", "The file \"" + dialog.Result() + "\" already exists.\n\nUsing this file as the new home for your scene will erase any content stored in this file.\n\nAre you ok with that?", Dialogs::MessageBox::EMessageType::WARNING, Dialogs::MessageBox::EButtonLayout::YES_NO);
             switch (message.GetUserAction())
@@ -5580,7 +6381,40 @@ void Editor::Core::EditorActions::SaveAs()
     }
 }
 
-bool Editor::Core::EditorActions::PromptSaveCurrentSceneIfDirty()
+void NLS::Editor::EditorActions::SynchronizeEditSceneDirtyMarker()
+{
+    // The Inspector, Scene View undo commands and hierarchy commands all commit
+    // edits through the global Undo service. Those paths record the edit against
+    // the same scene scope this function reads, and none of them can call
+    // MarkCurrentSceneDirty themselves: the service owns the timeline, and
+    // marking there would raise the marker before the write had been accepted.
+    //
+    // So the marker is derived from the timeline instead: an edit raises
+    // SceneManager's dirty flag, which is what PromptSaveCurrentSceneIfDirty
+    // reads and what the window title and the Hierarchy root already listen to.
+    //
+    // The marker is only ever raised here, never lowered. A save and a scene load
+    // lower it themselves; the timeline cannot be the sole authority because the
+    // scene also has dirty producers that never enter it (asset rename propagation
+    // clears a mesh or material reference in place).
+    if (!NLS::Core::ServiceLocator::Contains<NLS::Editor::EditorUndoService>())
+        return;
+
+    auto& undo = NLS::Core::ServiceLocator::Get<NLS::Editor::EditorUndoService>();
+    auto& manager = m_context.sceneManager;
+    for (const auto& sceneInfo : manager.GetLoadedScenes())
+    {
+        auto* scene = sceneInfo.scene;
+        if (!scene)
+            continue;
+        const bool scopeDirty = IsEditSceneScopeDirty(undo, GetUndoScopeForScene(*scene));
+        const bool playSandboxScene = manager.IsPlaySandboxActive() && manager.GetCurrentScene() == scene;
+        if (ShouldMarkEditSceneDirty(playSandboxScene, scopeDirty, manager.HasUnsavedSceneChanges(*scene)))
+            manager.MarkSceneDirty(*scene);
+    }
+}
+
+bool NLS::Editor::EditorActions::PromptSaveCurrentSceneIfDirty()
 {
     if(m_playController.IsActive())
     { StopPlaying();PumpPlayRequests();if(m_playController.IsActive())return false; }
@@ -5603,38 +6437,48 @@ bool Editor::Core::EditorActions::PromptSaveCurrentSceneIfDirty()
             default: return false;
         }
     }
-    if (!m_context.sceneManager.HasUnsavedSceneChanges())
-        return true;
-
-    Dialogs::MessageBox message(
-        "Unsaved Scene Changes",
-        "The current scene has unsaved changes.\n\nDo you want to save them before continuing?",
-        Dialogs::MessageBox::EMessageType::QUESTION,
-        Dialogs::MessageBox::EButtonLayout::YES_NO_CANCEL);
-
-    switch (message.GetUserAction())
+    for (const auto& sceneInfo : m_context.sceneManager.GetLoadedScenes())
     {
+        if (!sceneInfo.scene || !sceneInfo.dirty)
+            continue;
+
+        Dialogs::MessageBox message(
+            "Unsaved Scene Changes",
+            "Scene \"" + sceneInfo.name + "\" has unsaved changes.\n\nDo you want to save it before continuing?",
+            Dialogs::MessageBox::EMessageType::QUESTION,
+            Dialogs::MessageBox::EButtonLayout::YES_NO_CANCEL);
+        switch (message.GetUserAction())
+        {
         case Dialogs::MessageBox::EUserAction::YES:
-            if(IsCurrentSceneLoadedFromDisk())SaveCurrentSceneTo(m_context.sceneManager.GetCurrentSceneSourcePath());
-            else SaveAs();
-            return !m_context.sceneManager.HasUnsavedSceneChanges();
+        {
+            const auto path = m_context.sceneManager.GetSceneSourcePath(*sceneInfo.scene);
+            if (path.empty())
+                SaveSceneAs(*sceneInfo.scene);
+            else
+                static_cast<void>(SaveSceneTo(*sceneInfo.scene, path));
+            if (m_context.sceneManager.HasUnsavedSceneChanges(*sceneInfo.scene))
+                return false;
+            break;
+        }
         case Dialogs::MessageBox::EUserAction::NO:
-            return true;
+            break;
         case Dialogs::MessageBox::EUserAction::CANCEL:
         default:
             return false;
+        }
     }
+    return true;
 }
 
 
-std::optional<std::string> Editor::Core::EditorActions::SelectBuildFolder()
+std::optional<std::string> NLS::Editor::EditorActions::SelectBuildFolder()
 {
     Dialogs::SaveFileDialog dialog("Build location", "", {"Game Build", ".."});
     if (!dialog.Result().empty())
     {
         std::string result = dialog.Result();
         result = std::string(result.data(), result.data() + result.size() - std::string("..").size()) + "\\"; // remove auto extension
-        if (!std::filesystem::exists(result))
+        if (!NLS::Core::FilesystemQuery::Exists(result).value)
             return result;
         else
         {
@@ -5648,21 +6492,22 @@ std::optional<std::string> Editor::Core::EditorActions::SelectBuildFolder()
     }
 }
 
-void Editor::Core::EditorActions::Build(bool p_autoRun, bool p_tempFolder, const std::string& p_profileId)
+void NLS::Editor::EditorActions::Build(bool p_autoRun, bool p_tempFolder, const std::string& p_profileId)
 {
     std::string destinationFolder;
 
     if (p_tempFolder)
     {
         destinationFolder = "TempBuild";
-        try
+        // The try/catch became an explicit check: the facade reports through bool + diagnostics instead of
+        // throwing, so the catch could never fire. The user-visible dialog and the early return are unchanged.
         {
-            std::filesystem::remove_all(destinationFolder);
-        }
-        catch (std::filesystem::filesystem_error error)
-        {
-            Dialogs::MessageBox message("Temporary build failed", "The temporary folder is currently being used by another process", Dialogs::MessageBox::EMessageType::ERROR, Dialogs::MessageBox::EButtonLayout::OK);
-            return;
+            std::string cleanupDiagnostics;
+            if (!NLS::Core::GetFileSystem().Delete(destinationFolder, /*recurse=*/true, &cleanupDiagnostics))
+            {
+                Dialogs::MessageBox message("Temporary build failed", "The temporary folder is currently being used by another process", Dialogs::MessageBox::EMessageType::ERROR, Dialogs::MessageBox::EButtonLayout::OK);
+                return;
+            }
         }
     }
     else if (auto res = SelectBuildFolder(); res.has_value())
@@ -5673,7 +6518,7 @@ void Editor::Core::EditorActions::Build(bool p_autoRun, bool p_tempFolder, const
     BuildAtLocation("", destinationFolder, p_autoRun, p_profileId);
 }
 
-void Editor::Core::EditorActions::BuildAtLocation(
+void NLS::Editor::EditorActions::BuildAtLocation(
     const std::string& p_configuration,
     const std::string p_buildPath,
     bool p_autoRun,
@@ -5702,7 +6547,7 @@ void Editor::Core::EditorActions::BuildAtLocation(
         return;
     }
 
-    const auto nullusBuild = NLS::Platform::Process::FindExecutable("NullusBuild.exe");
+    const auto nullusBuild = NLS::Platform::FindExecutable("NullusBuild.exe");
     if (!nullusBuild.has_value())
     {
         logBuild(NLS::Debug::ELogLevel::LOG_ERROR, "NullusBuild.exe was not found next to the editor. Build the NullusBuild target first.");
@@ -5730,13 +6575,13 @@ void Editor::Core::EditorActions::BuildAtLocation(
 
     // Pass the editor executable's directory as the player template search
     // root: the editor ships next to the same Game.exe it was built with.
-    const auto editorDirectory = NLS::Platform::Process::GetCurrentExecutablePath().parent_path();
+    const auto editorDirectory = NLS::Platform::GetCurrentExecutablePath().parent_path();
     arguments.push_back("--player");
     arguments.push_back(editorDirectory.string());
 
     BuildEvent.Invoke();
     logBuild(NLS::Debug::ELogLevel::LOG_INFO, "Packaging with NullusBuild: " + nullusBuild->string());
-    const auto launch = NLS::Platform::Process::Launch(*nullusBuild, arguments);
+    const auto launch = NLS::Platform::Launch(*nullusBuild, arguments);
     if (!launch.success)
     {
         logBuild(NLS::Debug::ELogLevel::LOG_ERROR, "NullusBuild failed to start: " + launch.errorMessage);
@@ -5760,13 +6605,13 @@ void Editor::Core::EditorActions::BuildAtLocation(
     }
 }
 
-void Editor::Core::EditorActions::DelayAction(std::function<void()> p_action, uint32_t p_frames)
+void NLS::Editor::EditorActions::DelayAction(std::function<void()> p_action, uint32_t p_frames)
 {
     std::lock_guard lock(m_delayedActionsMutex);
     m_delayedActions.emplace_back(p_frames + 1, std::move(p_action));
 }
 
-void Editor::Core::EditorActions::ScheduleImportedResourceTrim()
+void NLS::Editor::EditorActions::ScheduleImportedResourceTrim()
 {
     if (m_importedResourceTrimScheduled)
         return;
@@ -5776,34 +6621,37 @@ void Editor::Core::EditorActions::ScheduleImportedResourceTrim()
         [this]
         {
             m_importedResourceTrimScheduled = false;
-            const auto refreshResult = NLS::Editor::Core::RefreshPrefabInstanceResourceOwnersForTrim(
+            const auto refreshResult = NLS::Editor::RefreshPrefabInstanceResourceOwnersForTrim(
                 m_context.resourceLifetimeRegistry,
                 m_context.prefabInstanceRegistry);
             if (refreshResult.hasDeferredGeneratedInstances)
             {
                 return;
             }
-            NLS::Core::ResourceManagement::ResourceLifetimeTrimOptions options;
-            options.maxCandidates = kImportedResourceTrimCandidatesPerSlice;
-            options.maxBytes = kImportedResourceTrimBytesPerSlice;
-            const auto unloaded =
-                m_context.meshManager.TrimUnusedMeshResources(m_context.resourceLifetimeRegistry, options) +
-                m_context.materialManager.TrimUnusedMaterialResources(m_context.resourceLifetimeRegistry, options) +
-                m_context.textureManager.TrimUnusedTextureResources(m_context.resourceLifetimeRegistry, options);
 
-            if (unloaded > 0u && !m_context.resourceLifetimeRegistry.CollectTrimCandidates(options).empty())
+            // Shared with the standalone runtime: one slice, one lease/eviction
+            // rule set, bounded per frame. The editor keeps its own cadence and
+            // reschedules while work remains instead of owning a second policy.
+            NLS::Core::ResourceCacheTrimBudget budget;
+            budget.maxCandidatesPerSlice = kImportedResourceTrimCandidatesPerSlice;
+            budget.maxBytesPerSlice = kImportedResourceTrimBytesPerSlice;
+            const auto result = NLS::Core::TrimRegisteredResourceCaches(
+                m_context.resourceLifetimeRegistry,
+                budget);
+
+            if (result.budgetExhausted)
                 ScheduleImportedResourceTrim();
         },
         1);
 }
 
-Editor::Core::EditorActions::SceneMutationToken Editor::Core::EditorActions::CaptureSceneMutationToken() const
+NLS::Editor::EditorActions::SceneMutationToken NLS::Editor::EditorActions::CaptureSceneMutationToken() const
 {
     return {m_mainSceneGeneration, m_prefabStageGeneration};
 }
 
-NLS::Editor::Undo::UndoScopeId Editor::Core::EditorActions::GetUndoScopeForScene(
-    const Engine::SceneSystem::Scene& scene) const
+NLS::Editor::UndoScopeId NLS::Editor::EditorActions::GetUndoScopeForScene(
+    const Engine::Scene& scene) const
 {
     if (m_context.activePrefabStage.has_value() &&
         m_context.activePrefabStage->stageScene.get() == &scene)
@@ -5811,20 +6659,21 @@ NLS::Editor::Undo::UndoScopeId Editor::Core::EditorActions::GetUndoScopeForScene
         return GetActivePrefabStageUndoScope();
     }
 
-    if (m_context.sceneManager.GetCurrentScene() != &scene)
-        return {};
-
-    if (m_context.sceneManager.IsPlaySandboxActive())
-        return { NLS::Editor::Undo::UndoScopeKind::Scene,
+    if (m_context.sceneManager.IsPlaySandboxActive() &&
+        m_context.sceneManager.GetCurrentScene() == &scene)
+        return { NLS::Editor::UndoScopeKind::Scene,
             "play-scene:" + std::to_string(m_playController.GetSessionId()), m_playController.GetSessionId() };
 
+    const auto sessionId = m_context.sceneManager.GetSceneSessionId(scene);
+    if (sessionId == 0u)
+        return {};
     return {
-        NLS::Editor::Undo::UndoScopeKind::Scene,
-        m_editSceneUndoDocumentKey,
-        m_editSceneUndoGeneration};
+        NLS::Editor::UndoScopeKind::Scene,
+        "scene-session:" + std::to_string(sessionId),
+        sessionId};
 }
 
-NLS::Editor::Undo::UndoScopeId Editor::Core::EditorActions::GetActivePrefabStageUndoScope() const
+NLS::Editor::UndoScopeId NLS::Editor::EditorActions::GetActivePrefabStageUndoScope() const
 {
     if (!m_context.activePrefabStage.has_value())
         return {};
@@ -5837,17 +6686,17 @@ NLS::Editor::Undo::UndoScopeId Editor::Core::EditorActions::GetActivePrefabStage
         return {};
 
     return {
-        NLS::Editor::Undo::UndoScopeKind::PrefabStage,
+        NLS::Editor::UndoScopeKind::PrefabStage,
         std::move(stableKey),
         m_prefabStageGeneration};
 }
 
-void Editor::Core::EditorActions::NotifyPrefabStageOpened()
+void NLS::Editor::EditorActions::NotifyPrefabStageOpened()
 {
     ++m_prefabStageGeneration;
 }
 
-ListenerID Editor::Core::EditorActions::TrackGameObjectDestroyedListener(
+ListenerID NLS::Editor::EditorActions::TrackGameObjectDestroyedListener(
     std::function<void(Engine::GameObject&)> callback)
 {
     if (!callback)
@@ -5861,7 +6710,7 @@ ListenerID Editor::Core::EditorActions::TrackGameObjectDestroyedListener(
     return listener;
 }
 
-void Editor::Core::EditorActions::ReleaseGameObjectDestroyedListener(ListenerID listener)
+void NLS::Editor::EditorActions::ReleaseGameObjectDestroyedListener(ListenerID listener)
 {
     if (listener == InvalidListenerID)
         return;
@@ -5884,7 +6733,7 @@ void Editor::Core::EditorActions::ReleaseGameObjectDestroyedListener(ListenerID 
         Engine::GameObject::DestroyedEvent -= listener;
 }
 
-void Editor::Core::EditorActions::ReleaseTrackedGameObjectDestroyedListeners()
+void NLS::Editor::EditorActions::ReleaseTrackedGameObjectDestroyedListeners()
 {
     std::vector<ListenerID> listeners;
     {
@@ -5900,21 +6749,21 @@ void Editor::Core::EditorActions::ReleaseTrackedGameObjectDestroyedListeners()
     }
 }
 
-bool Editor::Core::EditorActions::TrackBackgroundTask(
+bool NLS::Editor::EditorActions::TrackBackgroundTask(
     std::function<void()> task,
-    const NLS::Base::Jobs::JobPriority priority)
+    const NLS::Base::JobPriority priority)
 {
     return m_backgroundTasks.Track(std::move(task), priority);
 }
 
-bool Editor::Core::EditorActions::TrackOpportunisticBackgroundTask(
+bool NLS::Editor::EditorActions::TrackOpportunisticBackgroundTask(
     std::function<void()> task,
-    const NLS::Base::Jobs::JobPriority priority)
+    const NLS::Base::JobPriority priority)
 {
     return m_backgroundTasks.TrackOpportunistic(std::move(task), priority);
 }
 
-void Editor::Core::EditorActions::ExecuteDelayedActions()
+void NLS::Editor::EditorActions::ExecuteDelayedActions()
 {
     BeginSceneLoadRendererResourceBudgetFrame();
 
@@ -5947,78 +6796,131 @@ void Editor::Core::EditorActions::ExecuteDelayedActions()
     }
 }
 
-Editor::Core::Context& Editor::Core::EditorActions::GetContext()
+NLS::Editor::Context& NLS::Editor::EditorActions::GetContext()
 {
     return m_context;
 }
 
-Editor::Core::PanelsManager& Editor::Core::EditorActions::GetPanelsManager()
+NLS::Editor::PanelsManager& NLS::Editor::EditorActions::GetPanelsManager()
 {
     return m_panelsManager;
 }
 
-void Editor::Core::EditorActions::ResetLayout()
+void NLS::Editor::EditorActions::ResetLayout()
 {
-    DelayAction([this]()
-                { m_context.uiManager->ResetLayout(m_context.editorAssetsPath + "/Settings/layout.ini"); });
+    DelayAction([this] { m_panelsManager.ResetLayout(); });
 }
 
-void Editor::Core::EditorActions::ApplyLayoutPreset(const std::string& p_presetId)
+void NLS::Editor::EditorActions::ApplyLayoutPreset(const std::string& p_presetId)
 {
     DelayAction([this, p_presetId]()
     {
         const std::filesystem::path layoutPath =
-            std::filesystem::path(m_context.editorAssetsPath) / "Settings" / ("layout_" + p_presetId + ".ini");
-        if (!std::filesystem::exists(layoutPath))
+            std::filesystem::path(m_context.editorAssetsPath) / "Settings" / ("layout_" + p_presetId + ".docklayout");
+        PanelsManager::Layout preset;
+        if (!UI::DockLayoutPersistence::LoadFromFile(layoutPath.string(), preset) || preset.empty())
         {
-            NLS_LOG_WARNING("Editor layout preset not found: " + layoutPath.string());
+            NLS_LOG_WARNING("Editor layout preset could not be loaded: " + layoutPath.string());
             return;
         }
 
-        m_panelsManager.GetPanelAs<Panels::AssetBrowser>("Asset Browser").Open();
-        m_panelsManager.GetPanelAs<Panels::AssetView>("Asset View").Close();
-        m_panelsManager.GetPanelAs<Panels::Console>("Console").Close();
-        m_panelsManager.GetPanelAs<Panels::FrameInfo>("Frame Info").Close();
-        m_panelsManager.GetPanelAs<Panels::Hierarchy>("Hierarchy").Open();
-        m_panelsManager.GetPanelAs<Panels::Inspector>("Inspector").Open();
-        m_panelsManager.GetPanelAs<Panels::SceneView>("Scene View").Open();
-        m_panelsManager.GetPanelAs<Panels::GameView>("Game View").Open();
-
-        m_context.uiManager->ResetLayout(layoutPath.string());
+        m_panelsManager.ResetLayout();
+        m_panelsManager.RestoreLayout(preset);
+        std::filesystem::path treePath = layoutPath;
+        treePath.replace_extension(".docktree");
+        std::ifstream treeFile(treePath, std::ios::binary);
+        if (treeFile)
+        {
+            std::ostringstream contents;
+            contents << treeFile.rdbuf();
+            if (!contents.str().empty())
+                m_panelsManager.SetWorkspaceLayout(contents.str());
+        }
         NLS_LOG_INFO("Applied editor layout preset: " + p_presetId);
     });
 }
 
-Editor::Core::EditorActions::EEditorMode Editor::Core::EditorActions::GetCurrentEditorMode() const
+void NLS::Editor::EditorActions::SaveCustomLayout()
+{
+    DelayAction([this]
+    {
+        if (!m_panelsManager.SaveCustomLayout("Custom"))
+            NLS_LOG_WARNING("Could not save custom editor layout.");
+    });
+}
+
+void NLS::Editor::EditorActions::LoadCustomLayout(const std::string& name)
+{
+    DelayAction([this, name]
+    {
+        if (!m_panelsManager.LoadCustomLayout(name))
+            NLS_LOG_WARNING("Could not load custom editor layout: " + name);
+    });
+}
+
+void NLS::Editor::EditorActions::DeleteCustomLayout(const std::string& name)
+{
+    DelayAction([this, name]
+    {
+        if (!m_panelsManager.DeleteCustomLayout(name))
+            NLS_LOG_WARNING("Could not delete custom editor layout: " + name);
+    });
+}
+
+NLS::Editor::EditorActions::EEditorMode NLS::Editor::EditorActions::GetCurrentEditorMode() const
 {
     return m_editorMode;
 }
 
-void Editor::Core::EditorActions::SetEditorMode(EEditorMode p_newEditorMode)
+void NLS::Editor::EditorActions::SetEditorMode(EEditorMode p_newEditorMode)
 {
     m_editorMode = p_newEditorMode;
     EditorModeChangedEvent.Invoke(m_editorMode);
 }
 
-void Editor::Core::EditorActions::StartPlaying() { m_playController.RequestPlay(); }
-void Editor::Core::EditorActions::PauseGame() { m_playController.RequestPause(); }
-void Editor::Core::EditorActions::StopPlaying() { m_playController.RequestStop(); }
-void Editor::Core::EditorActions::NextFrame() { m_playController.RequestStep(); }
+void NLS::Editor::EditorActions::StartPlaying() { m_playController.RequestPlay(); }
+void NLS::Editor::EditorActions::PauseGame() { m_playController.RequestPause(); }
+void NLS::Editor::EditorActions::StopPlaying() { m_playController.RequestStop(); }
+void NLS::Editor::EditorActions::NextFrame() { m_playController.RequestStep(); }
 
-bool Editor::Core::EditorActions::EnterPlaySession(uint64_t sessionId, std::string& error)
+bool NLS::Editor::EditorActions::EnterPlaySession(uint64_t sessionId, std::string& error)
 {
+    m_context.WaitForStartupAssets();
     if(HasBlockingSceneLoadRendererResourceResolution())
     {error="Wait for the current scene's required resources before entering Play.";return false;}
     if (m_context.managedScriptDebugSession)
     {
-        const auto& build = *m_context.managedScriptDebugSession;
-        if (build.HasPendingBuild() || !build.GetLastStatus().Succeeded())
+        auto& build = *m_context.managedScriptDebugSession;
+        if (build.HasPendingBuild())
         {
-            error = build.HasPendingBuild() ? "Wait for script compilation before entering Play." : build.GetLastStatus().message;
+            // Entering Play waits for script compilation to finish rather than rejecting the
+            // request; pump the build to completion here (bounded, so a stuck build cannot hang
+            // the editor).
+            NLS_LOG_INFO("[Play] Waiting for script compilation to finish before entering Play.");
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(10);
+            while (build.HasPendingBuild())
+            {
+                build.Poll();
+                if (!build.HasPendingBuild())
+                    break;
+                if (std::chrono::steady_clock::now() >= deadline)
+                {
+                    error = "Timed out waiting for script compilation before entering Play.";
+                    NLS_LOG_ERROR(error);
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+        if (!build.GetLastStatus().Succeeded())
+        {
+            error = build.GetLastStatus().message.empty()
+                ? "Script compilation failed; fix the errors before entering Play."
+                : build.GetLastStatus().message;
             return false;
         }
     }
-    auto& undo = NLS::Core::ServiceLocator::Get<NLS::Editor::Undo::EditorUndoService>();
+    auto& undo = NLS::Core::ServiceLocator::Get<NLS::Editor::EditorUndoService>();
     if (undo.IsPending() || undo.IsPoisoned() || undo.IsFrozen())
     {
         error = "Cannot enter Play while editor history is unavailable.";
@@ -6028,7 +6930,7 @@ bool Editor::Core::EditorActions::EnterPlaySession(uint64_t sessionId, std::stri
     if (undo.HasActiveEditSession())
     {
         const auto cancelled = undo.RequestUndo();
-        if (cancelled.state != NLS::Editor::Undo::UndoRequestState::Completed || undo.HasActiveEditSession())
+        if (cancelled.state != NLS::Editor::UndoRequestState::Completed || undo.HasActiveEditSession())
         {
             error = "The active editor edit could not be cancelled: " + cancelled.message;
             return false;
@@ -6046,54 +6948,57 @@ bool Editor::Core::EditorActions::EnterPlaySession(uint64_t sessionId, std::stri
         }
     }
     const auto domain = undo.BeginPlayDomain(sessionId);
-    if (domain.state != NLS::Editor::Undo::UndoRequestState::Completed) { error = domain.message; return false; }
+    if (domain.state != NLS::Editor::UndoRequestState::Completed) { error = domain.message; return false; }
     m_playMementoValid = true;
-    m_inspectorSelectionBeforePlay=NLS::Editor::Inspector::EditorSelectionService::Get().GetSelection();
-    m_expandedBeforePlay = m_panelsManager.GetPanelAs<NLS::Editor::Panels::Hierarchy>("Hierarchy").CaptureExpandedObjects();
-    if (ImGui::GetCurrentContext() && ImGui::GetCurrentContext()->NavWindow)
-        m_focusedWindowBeforePlay = ImGui::GetCurrentContext()->NavWindow->Name;
+    m_inspectorSelectionBeforePlay=NLS::Editor::EditorSelectionService::Get().GetSelection();
+    // Retained Hierarchy keeps expansion by object identity and needs no legacy widget snapshot.
+    const auto* focused = m_panelsManager.GetRegistry().GetFocused();
+    m_focusedPanelBeforePlay = focused ? focused->GetIdentity() : std::string{};
     if (auto* selected = GetSelectedGameObject()) m_selectionBeforePlay = selected->GetInstanceID();
     else m_selectionBeforePlay = NLS::InstanceID_None;
-    if (ImGui::GetCurrentContext()) m_layoutBeforePlay = ImGui::SaveIniSettingsToMemory();
+    m_layoutBeforePlay = m_panelsManager.CaptureLayout();
     m_prefabStageBeforePlay = std::move(m_context.activePrefabStage);
     m_context.activePrefabStage.reset();
-    undo.Freeze(NLS::Editor::Undo::UndoFreezeReason::PlayMode);
+    undo.Freeze(NLS::Editor::UndoFreezeReason::PlayMode);
     m_playActivationFrozen = true;
     UnselectGameObject();
     if (!NLS::Scripting::ConfigureProjectPhysicsTiming(m_runtimePlaySession,m_context.projectSettings,error)) return false;
-    if (!m_context.sceneManager.BeginPlaySandbox(&error)) return false;
+    const bool preloadReferences = m_context.projectSettings.GetOrDefault<bool>("play_mode_preload_references", false);
+    if (!m_context.sceneManager.BeginPlaySandbox(&error, preloadReferences))
+        return false;
     m_runtimePlaySession.ConfigureInput(m_context.inputManager->GetInputSystem(), &m_context.inputManager->GetPlatformBackend());
     const auto begun = m_runtimePlaySession.Begin(m_context.scriptRuntime, m_context.sceneManager, sessionId, m_context.audioDevice);
     if (!begun.Succeeded()) { error = begun.message; return false; }
     PlayEvent.Invoke();
-    const auto& presentation=m_panelsManager.GetPanelAs<NLS::Editor::Panels::GameView>("Game View").GetPresentation();
-    m_runtimePlaySession.ConfigureUI(m_context.projectAssetsPath,std::max(1u,presentation.width),std::max(1u,presentation.height),1,
-        Settings::EditorSettings::GetGameViewSettingsObject().display);
+    const auto& presentation=m_panelsManager.GetPanelAs<NLS::Editor::GameView>("Game View").GetPresentation();
+    m_runtimePlaySession.ConfigureUI(std::max(1u,presentation.width),std::max(1u,presentation.height),
+        m_context.window ? m_context.window->GetDpiScale() : 1.0f,
+        static_cast<uint32_t>(EditorSettings::GetGameViewSettingsObject().display));
     m_context.sceneManager.GetCurrentScene()->Play();
-    auto& view = m_panelsManager.GetPanelAs<NLS::Editor::Panels::GameView>("Game View");
+    auto& view = m_panelsManager.GetPanelAs<NLS::Editor::GameView>("Game View");
     view.BeginPlayPreview();
-    undo.Unfreeze(NLS::Editor::Undo::UndoFreezeReason::PlayMode);
+    undo.Unfreeze(NLS::Editor::UndoFreezeReason::PlayMode);
     m_playActivationFrozen = false;
     NLS_LOG_INFO("Editor entered Play session " + std::to_string(sessionId));
     return true;
 }
 
-bool Editor::Core::EditorActions::ExitPlaySession(std::string& error)
+bool NLS::Editor::EditorActions::ExitPlaySession(std::string& error)
 {
-    auto& undo = NLS::Core::ServiceLocator::Get<NLS::Editor::Undo::EditorUndoService>();
+    auto& undo = NLS::Core::ServiceLocator::Get<NLS::Editor::EditorUndoService>();
     if (!m_playMementoValid && !m_context.sceneManager.IsPlaySandboxActive() && !m_runtimePlaySession.IsActive() && !undo.GetPlayDomainId()) return true;
     m_runtimePlaySession.PrepareToStop();
     if (undo.IsPending()) { error="An asynchronous editor edit must finish before Play can stop."; return false; }
-    if (m_playActivationFrozen) { undo.Unfreeze(NLS::Editor::Undo::UndoFreezeReason::PlayMode); m_playActivationFrozen=false; }
+    if (m_playActivationFrozen) { undo.Unfreeze(NLS::Editor::UndoFreezeReason::PlayMode); m_playActivationFrozen=false; }
     if (undo.HasActiveEditSession())
     {
         const auto cancelled=undo.RequestUndo();
-        if (cancelled.state != NLS::Editor::Undo::UndoRequestState::Completed) { error=cancelled.message; return false; }
+        if (cancelled.state != NLS::Editor::UndoRequestState::Completed) { error=cancelled.message; return false; }
     }
-    undo.Freeze(NLS::Editor::Undo::UndoFreezeReason::PlayMode);
+    undo.Freeze(NLS::Editor::UndoFreezeReason::PlayMode);
     m_playActivationFrozen=true;
-    if(m_context.driver && Render::Context::DriverRendererAccess::IsThreadedRenderingEnabled(*m_context.driver) &&
-        !Render::Context::DriverRendererAccess::TryDrainThreadedRendering(*m_context.driver))
+    if(m_context.driver && NLS::Render::DriverRendererAccess::IsThreadedRenderingEnabled(*m_context.driver) &&
+        !NLS::Render::DriverRendererAccess::TryDrainThreadedRendering(*m_context.driver))
     {error="Rendering could not retire the Play session. The scene remains protected for Stop recovery.";return false;}
     // Retire gameplay independently of the editor's optional script host.
     // A missing assembly must not trap Stop/Close behind a frozen Undo domain.
@@ -6115,36 +7020,35 @@ bool Editor::Core::EditorActions::ExitPlaySession(std::string& error)
         m_context.activePrefabStage = std::move(m_prefabStageBeforePlay);
         m_prefabStageBeforePlay.reset();
         m_context.sceneManager.SceneLoadEvent.Invoke();
-        m_panelsManager.GetPanelAs<NLS::Editor::Panels::GameView>("Game View").EndPlayPreview();
-        if (!m_layoutBeforePlay.empty() && ImGui::GetCurrentContext())
-            ImGui::LoadIniSettingsFromMemory(m_layoutBeforePlay.c_str(), m_layoutBeforePlay.size());
+        m_panelsManager.GetPanelAs<NLS::Editor::GameView>("Game View").EndPlayPreview();
+        m_panelsManager.RestoreLayout(m_layoutBeforePlay);
         if (m_selectionBeforePlay != NLS::InstanceID_None)
         {
             auto* object = NLS::Object::IDToPointerNoThreadCheck(m_selectionBeforePlay);
             if (auto* selected = dynamic_cast<Engine::GameObject*>(object)) SelectGameObject(*selected);
         }
-        NLS::Editor::Inspector::EditorSelectionService::Get().SetSelection(std::move(m_inspectorSelectionBeforePlay));
-        m_panelsManager.GetPanelAs<NLS::Editor::Panels::Hierarchy>("Hierarchy").RestoreExpandedObjects(m_expandedBeforePlay);
+        NLS::Editor::EditorSelectionService::Get().SetSelection(std::move(m_inspectorSelectionBeforePlay));
+        // Restored only for the panel that captured it: the core panel's expansion survives on its own, and restoring an
+        // empty set into it would be meaningless.
         m_expandedBeforePlay.clear();
-        if (!m_focusedWindowBeforePlay.empty() && ImGui::GetCurrentContext())
-            ImGui::SetWindowFocus(m_focusedWindowBeforePlay.c_str());
-        m_focusedWindowBeforePlay.clear();
+        m_panelsManager.GetRegistry().SetFocused(m_focusedPanelBeforePlay);
+        m_focusedPanelBeforePlay.clear();
         m_playMementoValid = false;
         m_layoutBeforePlay.clear();
         m_selectionBeforePlay = NLS::InstanceID_None;
     }
     const auto restored = undo.EndPlayDomain();
-    if (restored.state != NLS::Editor::Undo::UndoRequestState::Completed) { error=restored.message; return false; }
+    if (restored.state != NLS::Editor::UndoRequestState::Completed) { error=restored.message; return false; }
     if (m_playActivationFrozen)
     {
-        NLS::Core::ServiceLocator::Get<NLS::Editor::Undo::EditorUndoService>().Unfreeze(
-            NLS::Editor::Undo::UndoFreezeReason::PlayMode);
+        NLS::Core::ServiceLocator::Get<NLS::Editor::EditorUndoService>().Unfreeze(
+            NLS::Editor::UndoFreezeReason::PlayMode);
         m_playActivationFrozen = false;
     }
     return true;
 }
 
-Engine::GameObject* Editor::Core::EditorActions::CreateEmptyGameObject(bool p_focusOnCreation, Engine::GameObject* p_parent, const std::string& p_name)
+Engine::GameObject* NLS::Editor::EditorActions::CreateEmptyGameObject(bool p_focusOnCreation, Engine::GameObject* p_parent, const std::string& p_name)
 {
     auto* creationScene = ResolveGameObjectCreationScene(m_context, p_parent);
     if (!creationScene)
@@ -6167,7 +7071,7 @@ Engine::GameObject* Editor::Core::EditorActions::CreateEmptyGameObject(bool p_fo
     return &instance;
 }
 
-Engine::GameObject* Editor::Core::EditorActions::CreateGameObjectWithModel(const std::string& p_path, bool p_focusOnCreation, Engine::GameObject* p_parent, const std::string& p_name)
+Engine::GameObject* NLS::Editor::EditorActions::CreateGameObjectWithModel(const std::string& p_path, bool p_focusOnCreation, Engine::GameObject* p_parent, const std::string& p_name)
 {
     if (const auto primitiveType = NLS::Engine::TryGetPrimitiveTypeFromMeshResourcePath(p_path))
         return CreatePrimitive(*primitiveType, p_focusOnCreation, p_parent);
@@ -6176,8 +7080,8 @@ Engine::GameObject* Editor::Core::EditorActions::CreateGameObjectWithModel(const
     if (!instance)
         return nullptr;
 
-    auto meshFilter = instance->AddComponent<Engine::Components::MeshFilter>();
-    auto meshRenderer = instance->AddComponent<Engine::Components::MeshRenderer>();
+    auto meshFilter = instance->AddComponent<Engine::MeshFilter>();
+    auto meshRenderer = instance->AddComponent<Engine::MeshRenderer>();
 
     meshFilter->SetMeshPath(p_path);
 
@@ -6191,7 +7095,7 @@ Engine::GameObject* Editor::Core::EditorActions::CreateGameObjectWithModel(const
     return instance;
 }
 
-Engine::GameObject* Editor::Core::EditorActions::CreatePrimitive(
+Engine::GameObject* NLS::Editor::EditorActions::CreatePrimitive(
     const Engine::PrimitiveType p_type,
     const bool p_focusOnCreation,
     Engine::GameObject* p_parent)
@@ -6209,7 +7113,7 @@ Engine::GameObject* Editor::Core::EditorActions::CreatePrimitive(
     return instance;
 }
 
-Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAsset(
+Engine::GameObject* NLS::Editor::EditorActions::CreateGameObjectFromAsset(
     const std::string& path,
     bool focusOnCreation,
     Engine::GameObject* p_parent,
@@ -6222,7 +7126,7 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAsset(
         return nullptr;
     }
 
-    if (NLS::Editor::Assets::IsBuiltInResourcePath(path))
+    if (NLS::Editor::IsBuiltInResourcePath(path))
     {
         NLS_LOG_INFO("Creating built-in model GameObject: " + path);
         if (const auto primitiveType = NLS::Engine::TryGetPrimitiveTypeFromMeshResourcePath(path))
@@ -6230,10 +7134,10 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAsset(
         return nullptr;
     }
 
-    if (const auto sprite = NLS::Editor::Assets::ResolveSpriteDragPayload(path, m_context.projectAssetsPath))
+    if (const auto sprite = NLS::Editor::ResolveSpriteDragPayload(path, m_context.projectAssetsPath))
         return CreateGameObjectFromAsset(*sprite, focusOnCreation, p_parent, placementOverride);
 
-    NLS::Editor::Assets::EditorAssetDragDropBridge bridge(m_context.projectAssetsPath);
+    NLS::Editor::EditorAssetDragDropBridge bridge(m_context.projectAssetsPath);
     const auto sceneToken = CaptureSceneMutationToken();
     PendingAssetDropParentGuard parentGuard;
     parentGuard.parentAddress = static_cast<const Engine::GameObject*>(p_parent);
@@ -6256,7 +7160,7 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAsset(
             &m_context.prefabInstanceRegistry,
             p_parent,
             &m_context.importProgressTracker,
-            [this, path, focusOnCreation, creationScene, sceneToken, parentGuard](NLS::Editor::Assets::EditorAssetDragDropBridgeResult importResult)
+            [this, path, focusOnCreation, creationScene, sceneToken, parentGuard](NLS::Editor::EditorAssetDragDropBridgeResult importResult)
             {
                 DelayAction(
                     [this, path, focusOnCreation, creationScene, sceneToken, parentGuard, importResult = std::move(importResult)]() mutable
@@ -6277,7 +7181,7 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAsset(
     }
     ReleaseGameObjectDestroyedListener(parentGuard.destroyedListener);
     parentGuard.destroyedListener = InvalidListenerID;
-    if (!result.handled || result.dragDrop.status != NLS::Editor::Assets::DragDropOperationStatus::Committed ||
+    if (!result.handled || result.dragDrop.status != NLS::Editor::DragDropOperationStatus::Committed ||
         !result.dragDrop.instance.has_value() || !result.dragDrop.instance->instanceRoot)
     {
         NLS_LOG_ERROR("Failed to create GameObject from asset through asset pipeline: " + path);
@@ -6308,30 +7212,30 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAsset(
     return &instance;
 }
 
-Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAsset(
-    const NLS::Editor::Assets::EditorAssetDragPayload& payload,
+Engine::GameObject* NLS::Editor::EditorActions::CreateGameObjectFromAsset(
+    const NLS::Editor::EditorAssetDragPayload& payload,
     bool focusOnCreation,
     Engine::GameObject* p_parent,
     std::optional<Maths::Vector3> placementOverride)
 {
     auto* creationScene = ResolveGameObjectCreationScene(m_context, p_parent);
-    const auto path = NLS::Editor::Assets::GetEditorAssetDragPayloadPath(payload);
+    const auto path = NLS::Editor::GetEditorAssetDragPayloadPath(payload);
     if (!creationScene)
     {
         NLS_LOG_ERROR("Failed to create GameObject from asset without an active scene: " + path);
         return nullptr;
     }
 
-    if (const auto sprite = NLS::Editor::Assets::ResolveSpriteDragPayload(payload))
+    if (const auto sprite = NLS::Editor::ResolveSpriteDragPayload(payload))
     {
-        const auto assetId = NLS::Editor::Assets::GetEditorAssetDragPayloadAssetId(*sprite);
-        const auto key = NLS::Editor::Assets::GetEditorAssetDragPayloadSubAssetKey(*sprite);
+        const auto assetId = NLS::Editor::GetEditorAssetDragPayloadAssetId(*sprite);
+        const auto key = NLS::Editor::GetEditorAssetDragPayloadSubAssetKey(*sprite);
         if (!assetId.IsValid() || !key.starts_with("sprite:")) return nullptr;
-        const auto identifier = Engine::Serialize::ObjectIdentifier::Asset(
-            Engine::Serialize::AssetId(assetId.GetGuid()),
-            Engine::Serialize::MakeLocalIdentifierInFile(assetId.GetGuid(), key), path);
+        const auto identifier = Engine::ObjectIdentifier::Asset(
+            Engine::AssetId(assetId.GetGuid()),
+            Engine::MakeLocalIdentifierInFile(assetId.GetGuid(), key), path);
         std::string error;
-        auto asset = Engine::Assets::LoadSpriteAsset(identifier, error);
+        auto asset = Engine::LoadSpriteAsset(identifier, error);
         if (!asset)
         {
             NLS_LOG_ERROR("Failed to create Sprite GameObject: " + error);
@@ -6339,15 +7243,15 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAsset(
         }
         auto* created = CreateEmptyGameObject(false, p_parent, asset->Capture()->name);
         if (!created) return nullptr;
-        auto* renderer = created->AddComponent<Engine::Components::SpriteRendererComponent>();
+        auto* renderer = created->AddComponent<Engine::SpriteRendererComponent>();
         if (!renderer)
         {
             created->MarkAsDestroy();
             creationScene->DestroyGameObject(*created);
             return nullptr;
         }
-        Engine::Serialize::PPtr<Engine::Assets::SpriteAsset> reference;
-        reference.SetInstanceID(Engine::Serialize::PersistentManager::Instance().ObjectIdentifierToInstanceID(identifier));
+        Engine::ObjectRef<Engine::SpriteAsset> reference;
+        reference.SetInstanceID(Engine::PersistentManager::Instance().ObjectIdentifierToInstanceID(identifier));
         renderer->SetSpriteReference(reference);
         (void)renderer->CaptureSprite();
         if (placementOverride) created->GetTransform()->SetWorldPosition(*placementOverride);
@@ -6356,7 +7260,7 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAsset(
         return created;
     }
 
-    NLS::Editor::Assets::EditorAssetDragDropBridge bridge(m_context.projectAssetsPath);
+    NLS::Editor::EditorAssetDragDropBridge bridge(m_context.projectAssetsPath);
     auto result = bridge.DropImportedAssetHandleIntoHierarchy(
         payload,
         *creationScene,
@@ -6373,7 +7277,7 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAsset(
                 "Imported asset drag handle could not resolve a committed prefab artifact without reimport: " +
                 path +
                 " payloadSubAssetKey=" +
-                NLS::Editor::Assets::GetEditorAssetDragPayloadSubAssetKey(payload) +
+                NLS::Editor::GetEditorAssetDragPayloadSubAssetKey(payload) +
                 " generatedModelPrefab=" +
                 std::to_string(payload.generatedModelPrefab) +
                 " imported=" +
@@ -6396,7 +7300,7 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAsset(
         return CreateGameObjectFromAsset(resourcePath, focusOnCreation, p_parent, placementOverride);
     }
 
-    if (!result.handled || result.dragDrop.status != NLS::Editor::Assets::DragDropOperationStatus::Committed ||
+    if (!result.handled || result.dragDrop.status != NLS::Editor::DragDropOperationStatus::Committed ||
         !result.dragDrop.instance.has_value() || !result.dragDrop.instance->instanceRoot)
     {
         NLS_LOG_ERROR("Failed to create GameObject from asset drag handle: " + path);
@@ -6427,13 +7331,13 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAsset(
     return &instance;
 }
 
-Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAssetNonBlocking(
-    const NLS::Editor::Assets::EditorAssetDragPayload& payload,
+Engine::GameObject* NLS::Editor::EditorActions::CreateGameObjectFromAssetNonBlocking(
+    const NLS::Editor::EditorAssetDragPayload& payload,
     bool focusOnCreation,
     Engine::GameObject* p_parent,
     std::optional<Maths::Vector3> placementOverride)
 {
-    if (const auto sprite = NLS::Editor::Assets::ResolveSpriteDragPayload(payload))
+    if (const auto sprite = NLS::Editor::ResolveSpriteDragPayload(payload))
         return CreateGameObjectFromAsset(*sprite, focusOnCreation, p_parent, placementOverride);
     const auto resourcePath = BuildPrefabResourcePathFromPayload(payload);
     if (resourcePath.empty())
@@ -6444,7 +7348,7 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAssetN
     return CreateGameObjectFromAsset(resourcePath, focusOnCreation, p_parent, placementOverride);
 }
 
-Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAssetBlocking(
+Engine::GameObject* NLS::Editor::EditorActions::CreateGameObjectFromAssetBlocking(
     const std::string& path,
     bool focusOnCreation,
     Engine::GameObject* p_parent,
@@ -6457,13 +7361,13 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAssetB
         return nullptr;
     }
 
-    if (NLS::Editor::Assets::IsBuiltInResourcePath(path))
+    if (NLS::Editor::IsBuiltInResourcePath(path))
         return CreateGameObjectFromAsset(path, focusOnCreation, p_parent, placementOverride);
 
-    if (const auto sprite = NLS::Editor::Assets::ResolveSpriteDragPayload(path, m_context.projectAssetsPath))
+    if (const auto sprite = NLS::Editor::ResolveSpriteDragPayload(path, m_context.projectAssetsPath))
         return CreateGameObjectFromAsset(*sprite, focusOnCreation, p_parent, placementOverride);
 
-    NLS::Editor::Assets::EditorAssetDragDropBridge bridge(m_context.projectAssetsPath);
+    NLS::Editor::EditorAssetDragDropBridge bridge(m_context.projectAssetsPath);
     auto result = bridge.DropModelAssetIntoHierarchy(
         path,
         *creationScene,
@@ -6471,7 +7375,7 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAssetB
         &m_context.prefabInstanceRegistry,
         p_parent,
         &m_context.importProgressTracker);
-    if (!result.handled || result.dragDrop.status != NLS::Editor::Assets::DragDropOperationStatus::Committed ||
+    if (!result.handled || result.dragDrop.status != NLS::Editor::DragDropOperationStatus::Committed ||
         !result.dragDrop.instance.has_value() || !result.dragDrop.instance->instanceRoot)
     {
         auto message = "Failed to synchronously create GameObject from asset: " + path;
@@ -6503,23 +7407,23 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAssetB
     return &instance;
 }
 
-Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAssetBlocking(
-    const NLS::Editor::Assets::EditorAssetDragPayload& payload,
+Engine::GameObject* NLS::Editor::EditorActions::CreateGameObjectFromAssetBlocking(
+    const NLS::Editor::EditorAssetDragPayload& payload,
     bool focusOnCreation,
     Engine::GameObject* p_parent,
     std::optional<Maths::Vector3> placementOverride)
 {
-    if (const auto sprite = NLS::Editor::Assets::ResolveSpriteDragPayload(payload))
+    if (const auto sprite = NLS::Editor::ResolveSpriteDragPayload(payload))
         return CreateGameObjectFromAsset(*sprite, focusOnCreation, p_parent, placementOverride);
     auto* creationScene = ResolveGameObjectCreationScene(m_context, p_parent);
-    const auto path = NLS::Editor::Assets::GetEditorAssetDragPayloadPath(payload);
+    const auto path = NLS::Editor::GetEditorAssetDragPayloadPath(payload);
     if (!creationScene)
     {
         NLS_LOG_ERROR("Failed to synchronously create GameObject from asset without an active scene: " + path);
         return nullptr;
     }
 
-    NLS::Editor::Assets::EditorAssetDragDropBridge bridge(m_context.projectAssetsPath);
+    NLS::Editor::EditorAssetDragDropBridge bridge(m_context.projectAssetsPath);
     auto result = bridge.DropImportedAssetHandleIntoHierarchyBlocking(
         payload,
         *creationScene,
@@ -6527,7 +7431,7 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAssetB
         &m_context.prefabInstanceRegistry,
         p_parent,
         &m_context.importProgressTracker);
-    if (!result.handled || result.dragDrop.status != NLS::Editor::Assets::DragDropOperationStatus::Committed ||
+    if (!result.handled || result.dragDrop.status != NLS::Editor::DragDropOperationStatus::Committed ||
         !result.dragDrop.instance.has_value() || !result.dragDrop.instance->instanceRoot)
     {
         auto message = "Failed to synchronously create GameObject from asset drag handle: " + path;
@@ -6561,9 +7465,9 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromAssetB
     return &instance;
 }
 
-Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromImportedPrefabArtifact(
-    const NLS::Editor::Assets::EditorAssetDragPayload& payload,
-    NLS::Engine::Assets::PrefabArtifact& prefab,
+Engine::GameObject* NLS::Editor::EditorActions::CreateGameObjectFromImportedPrefabArtifact(
+    const NLS::Editor::EditorAssetDragPayload& payload,
+    NLS::Engine::PrefabArtifact& prefab,
     bool focusOnCreation,
     Engine::GameObject* p_parent,
     std::optional<Maths::Vector3> placementOverride,
@@ -6571,16 +7475,16 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromImport
 {
     return CreateGameObjectFromImportedPrefabArtifact(
         payload,
-        static_cast<const NLS::Engine::Assets::PrefabArtifact&>(prefab),
+        static_cast<const NLS::Engine::PrefabArtifact&>(prefab),
         focusOnCreation,
         p_parent,
         placementOverride,
         std::move(previewResourceHandoff));
 }
 
-Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromImportedPrefabArtifact(
-    const NLS::Editor::Assets::EditorAssetDragPayload& payload,
-    const NLS::Engine::Assets::PrefabArtifact& prefab,
+Engine::GameObject* NLS::Editor::EditorActions::CreateGameObjectFromImportedPrefabArtifact(
+    const NLS::Editor::EditorAssetDragPayload& payload,
+    const NLS::Engine::PrefabArtifact& prefab,
     bool focusOnCreation,
     Engine::GameObject* p_parent,
     std::optional<Maths::Vector3> placementOverride,
@@ -6588,14 +7492,14 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromImport
 {
     PreviewResourceHandoffCancelGuard previewHandoffGuard(previewResourceHandoff);
     auto* creationScene = ResolveGameObjectCreationScene(m_context, p_parent);
-    const auto path = NLS::Editor::Assets::GetEditorAssetDragPayloadPath(payload);
+    const auto path = NLS::Editor::GetEditorAssetDragPayloadPath(payload);
     if (!creationScene)
     {
         NLS_LOG_ERROR("Failed to create GameObject from cached imported prefab without an active scene: " + path);
         return nullptr;
     }
 
-    NLS::Editor::Assets::EditorAssetDragDropBridge bridge(m_context.projectAssetsPath);
+    NLS::Editor::EditorAssetDragDropBridge bridge(m_context.projectAssetsPath);
     auto result = bridge.DropImportedPrefabArtifactIntoHierarchy(
         payload,
         prefab,
@@ -6605,7 +7509,7 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromImport
         p_parent,
         &m_context.importProgressTracker);
 
-    if (!result.handled || result.dragDrop.status != NLS::Editor::Assets::DragDropOperationStatus::Committed ||
+    if (!result.handled || result.dragDrop.status != NLS::Editor::DragDropOperationStatus::Committed ||
         !result.dragDrop.instance.has_value() || !result.dragDrop.instance->instanceRoot)
     {
         auto message = "Cached imported prefab drop failed; falling back to asset handle drop: " + path;
@@ -6642,9 +7546,9 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromImport
     return &instance;
 }
 
-Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromImportedPrefabArtifact(
-    const NLS::Editor::Assets::EditorAssetDragPayload& payload,
-    std::shared_ptr<const NLS::Engine::Assets::PrefabArtifact> sharedPrefab,
+Engine::GameObject* NLS::Editor::EditorActions::CreateGameObjectFromImportedPrefabArtifact(
+    const NLS::Editor::EditorAssetDragPayload& payload,
+    std::shared_ptr<const NLS::Engine::PrefabArtifact> sharedPrefab,
     bool focusOnCreation,
     Engine::GameObject* p_parent,
     std::optional<Maths::Vector3> placementOverride,
@@ -6654,21 +7558,21 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromImport
     {
         NLS_LOG_ERROR(
             "Failed to create GameObject from shared imported prefab because the shared artifact is missing: " +
-            NLS::Editor::Assets::GetEditorAssetDragPayloadPath(payload));
+            NLS::Editor::GetEditorAssetDragPayloadPath(payload));
         CancelPreviewResourceHandoff(previewResourceHandoff);
         return nullptr;
     }
 
     PreviewResourceHandoffCancelGuard previewHandoffGuard(previewResourceHandoff);
     auto* creationScene = ResolveGameObjectCreationScene(m_context, p_parent);
-    const auto path = NLS::Editor::Assets::GetEditorAssetDragPayloadPath(payload);
+    const auto path = NLS::Editor::GetEditorAssetDragPayloadPath(payload);
     if (!creationScene)
     {
         NLS_LOG_ERROR("Failed to create GameObject from shared imported prefab without an active scene: " + path);
         return nullptr;
     }
 
-    NLS::Editor::Assets::EditorAssetDragDropBridge bridge(m_context.projectAssetsPath);
+    NLS::Editor::EditorAssetDragDropBridge bridge(m_context.projectAssetsPath);
     auto result = bridge.DropImportedPrefabArtifactIntoHierarchy(
         payload,
         *sharedPrefab,
@@ -6678,7 +7582,7 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromImport
         p_parent,
         &m_context.importProgressTracker);
 
-    if (!result.handled || result.dragDrop.status != NLS::Editor::Assets::DragDropOperationStatus::Committed ||
+    if (!result.handled || result.dragDrop.status != NLS::Editor::DragDropOperationStatus::Committed ||
         !result.dragDrop.instance.has_value() || !result.dragDrop.instance->instanceRoot)
     {
         auto message = "Shared imported prefab drop failed; falling back to asset handle drop: " + path;
@@ -6714,13 +7618,13 @@ Engine::GameObject* NLS::Editor::Core::EditorActions::CreateGameObjectFromImport
     return &instance;
 }
 
-void NLS::Editor::Core::EditorActions::CompletePendingAssetDrop(
+void NLS::Editor::EditorActions::CompletePendingAssetDrop(
     std::string path,
     bool focusOnCreation,
-    Engine::SceneSystem::Scene* scene,
+    Engine::Scene* scene,
     SceneMutationToken sceneToken,
     PendingAssetDropParentGuard parentGuard,
-    NLS::Editor::Assets::EditorAssetDragDropBridgeResult importResult)
+    NLS::Editor::EditorAssetDragDropBridgeResult importResult)
 {
     auto cleanupParentGuard = [this, &parentGuard]
     {
@@ -6756,7 +7660,7 @@ void NLS::Editor::Core::EditorActions::CompletePendingAssetDrop(
         return;
     }
 
-    NLS::Editor::Assets::EditorAssetDragDropBridge bridge(m_context.projectAssetsPath);
+    NLS::Editor::EditorAssetDragDropBridge bridge(m_context.projectAssetsPath);
     auto result = bridge.DropModelAssetIntoHierarchy(
         path,
         *scene,
@@ -6764,7 +7668,7 @@ void NLS::Editor::Core::EditorActions::CompletePendingAssetDrop(
         &m_context.prefabInstanceRegistry,
         liveParent,
         &m_context.importProgressTracker);
-    if (!result.handled || result.dragDrop.status != NLS::Editor::Assets::DragDropOperationStatus::Committed ||
+    if (!result.handled || result.dragDrop.status != NLS::Editor::DragDropOperationStatus::Committed ||
         !result.dragDrop.instance.has_value() || !result.dragDrop.instance->instanceRoot)
     {
         cleanupParentGuard();
@@ -6792,9 +7696,9 @@ void NLS::Editor::Core::EditorActions::CompletePendingAssetDrop(
     cleanupParentGuard();
 }
 
-void NLS::Editor::Core::EditorActions::QueuePrefabInstanceAssetResolution(
-    NLS::Editor::Assets::PrefabInstanceRecord* instance,
-    const NLS::Engine::Assets::PrefabArtifact* sourcePrefab,
+void NLS::Editor::EditorActions::QueuePrefabInstanceAssetResolution(
+    NLS::Editor::PrefabInstanceRecord* instance,
+    const NLS::Engine::PrefabArtifact* sourcePrefab,
     std::string label,
     PrefabInstancePreviewResourceHandoff previewResourceHandoff,
     PrefabInstanceAssetResolutionOptions options)
@@ -6850,7 +7754,7 @@ void NLS::Editor::Core::EditorActions::QueuePrefabInstanceAssetResolution(
     };
 
     auto loadedSourcePrefab = sourcePrefab
-        ? std::optional<NLS::Engine::Assets::PrefabArtifact> {}
+        ? std::optional<NLS::Engine::PrefabArtifact> {}
         : TryLoadPrefabArtifactForRendererResourceResolution(m_context, *instance);
     const auto* prefab = sourcePrefab != nullptr
         ? sourcePrefab
@@ -6868,7 +7772,8 @@ void NLS::Editor::Core::EditorActions::QueuePrefabInstanceAssetResolution(
         return;
     }
 
-    const auto sceneOwnerToken = NLS::Editor::Core::BuildPrefabInstanceResourceOwnerToken(*instance);
+    const auto sceneOwnerToken = NLS::Editor::BuildPrefabInstanceResourceOwnerToken(*instance);
+    const auto queueOwnersBegin = std::chrono::steady_clock::now();
     AcquirePrefabInstanceResourceOwners(sceneOwnerToken, *prefab);
     PromotePrefabInstancePreviewResourceHandoffForCommit(previewResourceHandoff);
     ReleasePrefabInstanceResourceOwnersFromLocatedRegistry(previewResourceHandoff.prewarm.ownerToken);
@@ -6914,7 +7819,8 @@ void NLS::Editor::Core::EditorActions::QueuePrefabInstanceAssetResolution(
     size_t visitedMeshReferences = 0u;
     size_t visitedMaterialReferences = 0u;
     bool usedPreparedRendererDependencyTemplates = false;
-    std::optional<NLS::Editor::Assets::UnifiedPrefabLoadKey> rendererDependencyTemplateKey;
+    std::optional<NLS::Editor::UnifiedPrefabLoadKey> rendererDependencyTemplateKey;
+    const auto queueOwnersEnd = std::chrono::steady_clock::now();
     const auto taskBuildStart = std::chrono::steady_clock::now();
     if (options.rendererDependencyTemplates && !options.rendererDependencyTemplates->empty())
     {
@@ -6929,12 +7835,12 @@ void NLS::Editor::Core::EditorActions::QueuePrefabInstanceAssetResolution(
             visitedMaterialReferences);
     }
     if (!usedPreparedRendererDependencyTemplates && sourcePrefab)
-        rendererDependencyTemplateKey = NLS::Editor::Assets::TryGetImportedPrefabLoadKeyForArtifact(*sourcePrefab);
+        rendererDependencyTemplateKey = NLS::Editor::TryGetImportedPrefabLoadKeyForArtifact(*sourcePrefab);
 
     if (rendererDependencyTemplateKey.has_value())
     {
         if (auto dependencyTemplates =
-                NLS::Editor::Assets::TryGetImportedPrefabRendererDependencyTemplates(*rendererDependencyTemplateKey);
+                NLS::Editor::TryGetImportedPrefabRendererDependencyTemplates(*rendererDependencyTemplateKey);
             dependencyTemplates && !dependencyTemplates->empty())
         {
             usedPreparedRendererDependencyTemplates = BuildPrefabAssetResolutionTasksFromTemplates(
@@ -6963,18 +7869,20 @@ void NLS::Editor::Core::EditorActions::QueuePrefabInstanceAssetResolution(
     }
     const auto taskBuildElapsed = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - taskBuildStart);
-    NLS::Core::Assets::RecordArtifactLoadTelemetry({
-        NLS::Core::Assets::ArtifactLoadTelemetryStage::PrefabRendererTaskBuild,
+    const auto queueLiveIndexBegin = std::chrono::steady_clock::now();
+    NLS::Core::RecordArtifactLoadTelemetry({
+        NLS::Core::ArtifactLoadTelemetryStage::PrefabRendererTaskBuild,
         taskBuildElapsed,
         meshTasks.size() + (materialTasks.size() << 16u),
         label});
-    NLS::Core::Assets::CheckArtifactLoadBudget(
-        NLS::Core::Assets::ArtifactLoadBudgetKind::PrefabRendererTaskBuild,
+    NLS::Core::CheckArtifactLoadBudget(
+        NLS::Core::ArtifactLoadBudgetKind::PrefabRendererTaskBuild,
         std::chrono::duration_cast<std::chrono::milliseconds>(taskBuildElapsed),
         label);
 
     auto liveObjects = BuildRendererResourceLiveObjectIndex(*instance);
     ApplyRendererResourceMaterialPathHints(liveObjects.objectsBySourceId, materialTasks);
+    const auto queueLiveIndexEnd = std::chrono::steady_clock::now();
     std::unordered_map<std::string, std::shared_ptr<MeshArtifactLoadState>> adoptedPreviewMeshLoads;
     AdoptPreviewResourceHandoff(
         liveObjects.objectsBySourceId,
@@ -6997,8 +7905,7 @@ void NLS::Editor::Core::EditorActions::QueuePrefabInstanceAssetResolution(
             resolvedMaterialPaths.insert(NormalizePreviewResourcePathKey(resolved.artifactPath));
         }
         std::unordered_set<std::string> seenMaterialPaths;
-        std::vector<std::string> texturePaths;
-        std::unordered_map<std::string, std::vector<NLS::Render::Resources::Shader*>> shaderPassesBySource;
+        std::unordered_map<std::string, std::vector<NLS::Render::Shader*>> shaderPassesBySource;
         size_t loadedMaterials = 0u;
         size_t missingMaterials = 0u;
         size_t invalidCachedMaterials = 0u;
@@ -7019,19 +7926,19 @@ void NLS::Editor::Core::EditorActions::QueuePrefabInstanceAssetResolution(
                 auto* material = FindCachedMaterialByEquivalentPath(m_context.materialManager, path);
                 if (material && !material->IsValid() &&
                     !material->GetShaderLabSourcePath().empty() &&
-                    NLS::Core::ServiceLocator::Contains<NLS::Core::ResourceManagement::ShaderManager>())
+                    NLS::Core::ServiceLocator::Contains<NLS::Core::ShaderManager>())
                 {
                     const auto& shaderSource = material->GetShaderLabSourcePath();
                     auto [found, inserted] = shaderPassesBySource.try_emplace(shaderSource);
                     if (inserted)
                     {
-                        NLS::Render::Resources::Loaders::MaterialLoader::LoadOptions options;
+                        NLS::Render::MaterialLoader::LoadOptions options;
                         options.loadMissingTextures = false;
                         for (const auto& passPath :
-                            NLS::Render::Resources::Loaders::MaterialLoader::ResolveShaderLabPassArtifactPaths(
+                            NLS::Render::MaterialLoader::ResolveShaderLabPassArtifactPaths(
                                 path, shaderSource, options))
                         {
-                            if (auto* shader = NLS_SERVICE(NLS::Core::ResourceManagement::ShaderManager).GetResource(
+                            if (auto* shader = NLS_SERVICE(NLS::Core::ShaderManager).GetResource(
                                     passPath, true))
                             {
                                 found->second.push_back(shader);
@@ -7059,23 +7966,16 @@ void NLS::Editor::Core::EditorActions::QueuePrefabInstanceAssetResolution(
                 }
                 if (!material)
                 {
-                    material = m_context.materialManager.LoadArtifactWithoutTextures(path);
-                    if (material)
-                        ++loadedMaterials;
-                    else
-                        ++missingMaterials;
-                }
-                if (!material || !material->IsValid())
+                    // Do not call LoadArtifactWithoutTextures here: it registers a shaderless
+                    // material that the queue cannot repair. Material loading stays with the
+                    // asynchronous queue.
+                    ++missingMaterials;
                     continue;
-                for (const auto& [uniform, texturePath] : material->GetTextureResourcePaths())
-                {
-                    (void)uniform;
-                    if (!texturePath.empty())
-                        texturePaths.push_back(texturePath);
                 }
+                if (!material->IsValid())
+                    continue;
             }
         }
-        m_context.textureManager.PrewarmArtifactsBatched(texturePaths);
         NLS_LOG_INFO("[Startup] Task material prewarm paths=" +
             std::to_string(seenMaterialPaths.size()) + " loaded=" +
             std::to_string(loadedMaterials) + " missing=" +
@@ -7088,7 +7988,7 @@ void NLS::Editor::Core::EditorActions::QueuePrefabInstanceAssetResolution(
             firstInvalidMaterialPath + " shaderSources=" +
             std::to_string(shaderPassesBySource.size()) + " firstInvalidForwardResolved=" +
             std::to_string(firstInvalidForwardResolved ? 1u : 0u) + " firstInvalidForwardPath=" +
-            firstInvalidForwardPath + " texturePaths=" + std::to_string(texturePaths.size()));
+            firstInvalidForwardPath + " texturePaths=0");
     }
 
     std::string cachedBindFailureReason;
@@ -7097,6 +7997,20 @@ void NLS::Editor::Core::EditorActions::QueuePrefabInstanceAssetResolution(
         materialTasks,
         liveObjects,
         sceneOwnerToken);
+    const auto queueCachedBindEnd = std::chrono::steady_clock::now();
+    if (options.shareSceneLoadFrameBudget)
+    {
+        const auto toMs = [](std::chrono::steady_clock::duration value)
+        {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(value).count();
+        };
+        NLS_LOG_INFO(
+            "[Startup] Prefab queue stages ownersMs=" +
+            std::to_string(toMs(queueOwnersEnd - queueOwnersBegin)) +
+            " taskBuildMs=" + std::to_string(toMs(taskBuildElapsed)) +
+            " liveIndexMs=" + std::to_string(toMs(queueLiveIndexEnd - queueLiveIndexBegin)) +
+            " postProcessBindMs=" + std::to_string(toMs(queueCachedBindEnd - queueLiveIndexEnd)));
+    }
     if (options.shareSceneLoadFrameBudget &&
         (cachedBindResult.BoundAnything() || !cachedBindResult.FullyBound()))
     {
@@ -7151,7 +8065,11 @@ void NLS::Editor::Core::EditorActions::QueuePrefabInstanceAssetResolution(
         "Queued renderer resource resolution for prefab instance: " +
         label +
         " tasks=" +
-        std::to_string(tasks.size()));
+        std::to_string(tasks.size()) +
+        " shareSceneLoad=" +
+        (options.shareSceneLoadFrameBudget ? "true" : "false") +
+        " progressiveReveal=" +
+        (options.allowProgressiveRevealBeforeAllResourcesReady ? "true" : "false"));
 
     auto& tracker = m_context.importProgressTracker;
     const auto job = tracker.BeginJob(
@@ -7161,7 +8079,7 @@ void NLS::Editor::Core::EditorActions::QueuePrefabInstanceAssetResolution(
             ? std::string(kRendererResourceResolutionTargetPlatform)
             : options.progressTargetPlatform,
         tasks.size());
-    tracker.ReportProgress(job, Assets::ImportPhase::Postprocess, 0.0, "Preparing renderer resources");
+    tracker.ReportProgress(job, ImportPhase::Postprocess, 0.0, "Preparing renderer resources");
 
     auto state = std::make_shared<RendererResourceResolutionState>();
     state->job = job;
@@ -7207,7 +8125,7 @@ void NLS::Editor::Core::EditorActions::QueuePrefabInstanceAssetResolution(
         1);
 }
 
-bool Editor::Core::EditorActions::DestroyGameObject(Engine::GameObject& p_actor)
+bool NLS::Editor::EditorActions::DestroyGameObject(Engine::GameObject& p_actor)
 {
     NLS_EDITOR_UNDO_REQUIRE_MUTATION_CONTEXT("destroying a GameObject through EditorActions");
     RemoveGameObjectFromSelection(p_actor);
@@ -7218,7 +8136,7 @@ bool Editor::Core::EditorActions::DestroyGameObject(Engine::GameObject& p_actor)
     return true;
 }
 
-std::string FindDuplicatedGameObjectUniqueName(Engine::GameObject& p_duplicated, Engine::GameObject& p_newActor, Engine::SceneSystem::Scene& p_scene)
+std::string FindDuplicatedGameObjectUniqueName(Engine::GameObject& p_duplicated, Engine::GameObject& p_newActor, Engine::Scene& p_scene)
 {
     const auto parent = p_newActor.GetParent();
     const auto adjacentGameObjects = parent ? parent->GetChildren() : p_scene.GetGameObjects();
@@ -7233,7 +8151,7 @@ std::string FindDuplicatedGameObjectUniqueName(Engine::GameObject& p_duplicated,
     return Utils::String::GenerateUnique(p_duplicated.GetName(), availabilityChecker);
 }
 
-void Editor::Core::EditorActions::DuplicateGameObject(Engine::GameObject& p_toDuplicate, Engine::GameObject* p_forcedParent, bool p_focus)
+void NLS::Editor::EditorActions::DuplicateGameObject(Engine::GameObject& p_toDuplicate, Engine::GameObject* p_forcedParent, bool p_focus)
 {
     // 	tinyxml2::XMLDocument doc;
     // 	tinyxml2::XMLNode* actorsRoot = doc.NewElement("actors");
@@ -7270,7 +8188,7 @@ void Editor::Core::EditorActions::DuplicateGameObject(Engine::GameObject& p_toDu
     // 		DuplicateGameObject(*child, &newActor, false);
 }
 
-void Editor::Core::EditorActions::SelectGameObject(Engine::GameObject& p_target)
+void NLS::Editor::EditorActions::SelectGameObject(Engine::GameObject& p_target)
 {
     auto* previous = GetSelectedGameObject();
     if (previous == &p_target)
@@ -7279,114 +8197,114 @@ void Editor::Core::EditorActions::SelectGameObject(Engine::GameObject& p_target)
     if (previous != nullptr)
         GameObjectUnselectedEvent.Invoke(*previous);
 
-    Inspector::EditorSelectionService::Get().Select(
-        Inspector::InspectorTargetHandle::FromObject(p_target, Inspector::InspectorTargetKind::GameObject));
+    EditorSelectionService::Get().Select(
+        InspectorTargetHandle::FromObject(p_target, InspectorTargetKind::GameObject));
     GameObjectSelectedEvent.Invoke(p_target);
 }
 
-void Editor::Core::EditorActions::UnselectGameObject()
+void NLS::Editor::EditorActions::UnselectGameObject()
 {
     if (auto* selected = GetSelectedGameObject())
         GameObjectUnselectedEvent.Invoke(*selected);
-    Inspector::EditorSelectionService::Get().Clear();
+    EditorSelectionService::Get().Clear();
 }
 
-bool Editor::Core::EditorActions::IsAnyGameObjectSelected() const
+bool NLS::Editor::EditorActions::IsAnyGameObjectSelected() const
 {
     return !GetSelectedGameObjects().empty();
 }
 
-void Editor::Core::EditorActions::SelectGameObjects(
+void NLS::Editor::EditorActions::SelectGameObjects(
     const std::vector<Engine::GameObject*>& targets, Engine::GameObject* active)
 {
-    Inspector::InspectorTargetSet selection;
+    InspectorTargetSet selection;
     auto* scene = m_context.activePrefabStage && m_context.activePrefabStage->stageScene
         ? m_context.activePrefabStage->stageScene.get() : m_context.sceneManager.GetCurrentScene();
     for (auto* object : targets)
         if (object && object->GetScene() == scene && !object->IsEditorTransient())
-            selection.targets.push_back(Inspector::InspectorTargetHandle::FromObject(
-                *object, Inspector::InspectorTargetKind::GameObject));
+            selection.targets.push_back(InspectorTargetHandle::FromObject(
+                *object, InspectorTargetKind::GameObject));
     if (active)
-        selection.activeTarget = Inspector::InspectorTargetHandle::FromObject(
-            *active, Inspector::InspectorTargetKind::GameObject);
-    Inspector::EditorSelectionService::Get().SetSelection(std::move(selection));
+        selection.activeTarget = InspectorTargetHandle::FromObject(
+            *active, InspectorTargetKind::GameObject);
+    EditorSelectionService::Get().SetSelection(std::move(selection));
 }
 
-std::vector<Engine::GameObject*> Editor::Core::EditorActions::GetSelectedGameObjects() const
+std::vector<Engine::GameObject*> NLS::Editor::EditorActions::GetSelectedGameObjects() const
 {
     std::vector<Engine::GameObject*> objects;
     auto* scene = m_context.activePrefabStage && m_context.activePrefabStage->stageScene
         ? m_context.activePrefabStage->stageScene.get() : m_context.sceneManager.GetCurrentScene();
-    for (const auto& target : Inspector::EditorSelectionService::Get().GetSelection().targets)
-        if (target.kind == Inspector::InspectorTargetKind::GameObject)
-            if (auto* object = dynamic_cast<Engine::GameObject*>(Inspector::NativeReflectionAdapter::ResolveObject(target));
+    for (const auto& target : EditorSelectionService::Get().GetSelection().targets)
+        if (target.kind == InspectorTargetKind::GameObject)
+            if (auto* object = dynamic_cast<Engine::GameObject*>(NativeReflectionAdapter::ResolveObject(target));
                 object && object->GetScene() == scene && !object->IsEditorTransient())
                 objects.push_back(object);
     return objects;
 }
 
-Engine::GameObject* Editor::Core::EditorActions::GetActiveGameObject() const
+Engine::GameObject* NLS::Editor::EditorActions::GetActiveGameObject() const
 {
-    const auto* active = Inspector::EditorSelectionService::Get().GetSelection().Active();
-    if (!active || active->kind != Inspector::InspectorTargetKind::GameObject) return nullptr;
+    const auto* active = EditorSelectionService::Get().GetSelection().Active();
+    if (!active || active->kind != InspectorTargetKind::GameObject) return nullptr;
     const auto objects = GetSelectedGameObjects();
     for (auto* object : objects)
-        if (Inspector::NativeReflectionAdapter::ResolveObject(*active) == object) return object;
+        if (NativeReflectionAdapter::ResolveObject(*active) == object) return object;
     return nullptr;
 }
 
-bool Editor::Core::EditorActions::IsGameObjectSelected(const Engine::GameObject& object) const
+bool NLS::Editor::EditorActions::IsGameObjectSelected(const Engine::GameObject& object) const
 {
-    const auto& selection = Inspector::EditorSelectionService::Get().GetSelection();
+    const auto& selection = EditorSelectionService::Get().GetSelection();
     return std::any_of(selection.targets.begin(), selection.targets.end(), [&object](const auto& target)
     {
-        return target.kind == Inspector::InspectorTargetKind::GameObject && Inspector::NativeReflectionAdapter::ResolveObject(target) == &object;
+        return target.kind == InspectorTargetKind::GameObject && NativeReflectionAdapter::ResolveObject(target) == &object;
     });
 }
 
-void Editor::Core::EditorActions::RemoveGameObjectFromSelection(const Engine::GameObject& object)
+void NLS::Editor::EditorActions::RemoveGameObjectFromSelection(const Engine::GameObject& object)
 {
-    auto& service = Inspector::EditorSelectionService::Get();
+    auto& service = EditorSelectionService::Get();
     auto selection = service.GetSelection();
     std::erase_if(selection.targets, [&object](const auto& target)
     {
-        if (target.kind != Inspector::InspectorTargetKind::GameObject) return false;
-        auto* selected = dynamic_cast<Engine::GameObject*>(Inspector::NativeReflectionAdapter::ResolveObject(target));
+        if (target.kind != InspectorTargetKind::GameObject) return false;
+        auto* selected = dynamic_cast<Engine::GameObject*>(NativeReflectionAdapter::ResolveObject(target));
         return !selected || selected == &object || selected->IsDescendantOf(&object);
     });
     service.SetSelection(std::move(selection));
 }
 
-Engine::GameObject* Editor::Core::EditorActions::GetSelectedGameObject() const
+Engine::GameObject* NLS::Editor::EditorActions::GetSelectedGameObject() const
 {
-    const auto* target = Inspector::EditorSelectionService::Get().GetSelection().Primary();
-    if (target == nullptr || target->kind != Inspector::InspectorTargetKind::GameObject)
+    const auto* target = EditorSelectionService::Get().GetSelection().Primary();
+    if (target == nullptr || target->kind != InspectorTargetKind::GameObject)
         return nullptr;
 
-    return dynamic_cast<Engine::GameObject*>(Inspector::NativeReflectionAdapter::ResolveObject(*target));
+    return dynamic_cast<Engine::GameObject*>(NativeReflectionAdapter::ResolveObject(*target));
 }
 
-void Editor::Core::EditorActions::MoveToTarget(Engine::GameObject& p_target)
+void NLS::Editor::EditorActions::MoveToTarget(Engine::GameObject& p_target)
 {
-    EDITOR_PANEL(Panels::SceneView, "Scene View").GetCameraController().MoveToTarget(p_target);
+    EDITOR_PANEL(SceneView, "Scene View").GetCameraController().MoveToTarget(p_target);
 }
 
-void Editor::Core::EditorActions::CompileShaders()
+void NLS::Editor::EditorActions::CompileShaders()
 {
     for (auto shader : m_context.shaderManager.GetResources())
-        Render::Resources::Loaders::ShaderLoader::Recompile(
+        NLS::Render::ShaderLoader::Recompile(
             *shader.second,
             GetRealPath(shader.second->path),
             m_context.projectAssetsPath);
 }
 
-void Editor::Core::EditorActions::SaveMaterials()
+void NLS::Editor::EditorActions::SaveMaterials()
 {
     for (auto [id, material] : m_context.materialManager.GetResources())
-        Render::Resources::Loaders::MaterialLoader::Save(*material, GetRealPath(material->path));
+        NLS::Render::MaterialLoader::Save(*material, GetRealPath(material->path));
 }
 
-bool Editor::Core::EditorActions::ImportAsset(const std::string& p_initialDestinationDirectory)
+bool NLS::Editor::EditorActions::ImportAsset(const std::string& p_initialDestinationDirectory)
 {
     using namespace Dialogs;
 
@@ -7409,9 +8327,18 @@ bool Editor::Core::EditorActions::ImportAsset(const std::string& p_initialDestin
         {
             std::string destination = saveLocationDialog.Result();
 
-            if (!std::filesystem::exists(destination) || MessageBox("File already exists", "The destination you have selected already exists, importing this file will erase the previous file content, are you sure about that?", MessageBox::EMessageType::WARNING, MessageBox::EButtonLayout::OK_CANCEL).GetUserAction() == MessageBox::EUserAction::OK)
+            if (!NLS::Core::FilesystemQuery::Exists(destination).value || MessageBox("File already exists", "The destination you have selected already exists, importing this file will erase the previous file content, are you sure about that?", MessageBox::EMessageType::WARNING, MessageBox::EButtonLayout::OK_CANCEL).GetUserAction() == MessageBox::EUserAction::OK)
             {
-                std::filesystem::copy(source, destination, std::filesystem::copy_options::overwrite_existing);
+                // Fail-fast preserved as a dialog plus false. Both operands are already narrow strings, so this
+                // crossing involves no path conversion at all.
+                std::string copyDiagnostics;
+                if (!NLS::Core::GetFileSystem().Copy(source, destination,
+                        NLS::Core::CopyOverwritePolicy::kOverwrite, &copyDiagnostics))
+                {
+                    MessageBox("Asset import failed", "The asset could not be copied: " + copyDiagnostics,
+                        MessageBox::EMessageType::ERROR);
+                    return false;
+                }
                 if (!ImportCopiedAssetThroughDatabase(m_context.projectAssetsPath, destination))
                     return false;
                 NLS_LOG_INFO("Asset \"" + destination + "\" imported");
@@ -7423,7 +8350,7 @@ bool Editor::Core::EditorActions::ImportAsset(const std::string& p_initialDestin
     return false;
 }
 
-bool Editor::Core::EditorActions::ImportAssetAtLocation(const std::string& p_destination)
+bool NLS::Editor::EditorActions::ImportAssetAtLocation(const std::string& p_destination)
 {
     using namespace Dialogs;
 
@@ -7439,9 +8366,16 @@ bool Editor::Core::EditorActions::ImportAssetAtLocation(const std::string& p_des
         std::string source = selectAssetDialog.Result()[0];
         std::string destination = p_destination + Utils::PathParser::GetElementName(source);
 
-        if (!std::filesystem::exists(destination) || MessageBox("File already exists", "The destination you have selected already exists, importing this file will erase the previous file content, are you sure about that?", MessageBox::EMessageType::WARNING, MessageBox::EButtonLayout::OK_CANCEL).GetUserAction() == MessageBox::EUserAction::OK)
+        if (!NLS::Core::FilesystemQuery::Exists(destination).value || MessageBox("File already exists", "The destination you have selected already exists, importing this file will erase the previous file content, are you sure about that?", MessageBox::EMessageType::WARNING, MessageBox::EButtonLayout::OK_CANCEL).GetUserAction() == MessageBox::EUserAction::OK)
         {
-            std::filesystem::copy(source, destination, std::filesystem::copy_options::overwrite_existing);
+            std::string copyDiagnostics;
+            if (!NLS::Core::GetFileSystem().Copy(source, destination,
+                    NLS::Core::CopyOverwritePolicy::kOverwrite, &copyDiagnostics))
+            {
+                MessageBox("Asset import failed", "The asset could not be copied: " + copyDiagnostics,
+                    MessageBox::EMessageType::ERROR);
+                return false;
+            }
             if (!ImportCopiedAssetThroughDatabase(m_context.projectAssetsPath, destination))
                 return false;
             NLS_LOG_INFO("Asset \"" + destination + "\" imported");
@@ -7453,7 +8387,7 @@ bool Editor::Core::EditorActions::ImportAssetAtLocation(const std::string& p_des
 }
 
 // Duplicate from AResourceManager.h
-std::string Editor::Core::EditorActions::GetRealPath(const std::string& p_path)
+std::string NLS::Editor::EditorActions::GetRealPath(const std::string& p_path)
 {
     if (p_path.empty())
         return {};
@@ -7475,7 +8409,7 @@ std::string Editor::Core::EditorActions::GetRealPath(const std::string& p_path)
     return result;
 }
 
-std::string Editor::Core::EditorActions::GetResourcePath(const std::string& p_path, bool p_isFromEngine)
+std::string NLS::Editor::EditorActions::GetResourcePath(const std::string& p_path, bool p_isFromEngine)
 {
     std::string result = p_path;
 
@@ -7488,7 +8422,7 @@ std::string Editor::Core::EditorActions::GetResourcePath(const std::string& p_pa
     return result;
 }
 
-void Editor::Core::EditorActions::PropagateFolderRename(std::string p_previousName, std::string p_newName)
+void NLS::Editor::EditorActions::PropagateFolderRename(std::string p_previousName, std::string p_newName)
 {
     p_previousName = Utils::PathParser::MakeNonWindowsStyle(p_previousName);
     p_newName = Utils::PathParser::MakeNonWindowsStyle(p_newName);
@@ -7512,7 +8446,7 @@ void Editor::Core::EditorActions::PropagateFolderRename(std::string p_previousNa
     }
 }
 
-void Editor::Core::EditorActions::PropagateFolderDestruction(std::string p_folderPath)
+void NLS::Editor::EditorActions::PropagateFolderDestruction(std::string p_folderPath)
 {
     for (auto& p : std::filesystem::recursive_directory_iterator(p_folderPath))
     {
@@ -7523,12 +8457,12 @@ void Editor::Core::EditorActions::PropagateFolderDestruction(std::string p_folde
     }
 }
 
-void Editor::Core::EditorActions::PropagateScriptRename(std::string p_previousName, std::string p_newName)
+void NLS::Editor::EditorActions::PropagateScriptRename(std::string p_previousName, std::string p_newName)
 {
 
 }
 
-void Editor::Core::EditorActions::PropagateFileRename(std::string p_previousName, std::string p_newName)
+void NLS::Editor::EditorActions::PropagateFileRename(std::string p_previousName, std::string p_newName)
 {
      p_previousName = GetResourcePath(p_previousName);
      p_newName = GetResourcePath(p_newName);
@@ -7537,98 +8471,98 @@ void Editor::Core::EditorActions::PropagateFileRename(std::string p_previousName
      {
          /* If not a real rename is asked (Not delete) */
  
-         NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::MeshManager>().MoveResource(p_previousName, p_newName);
+         NLS::Core::ServiceLocator::Get<NLS::Core::MeshManager>().MoveResource(p_previousName, p_newName);
  
-         if (NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::TextureManager>().MoveResource(p_previousName, p_newName))
+         if (NLS::Core::ServiceLocator::Get<NLS::Core::TextureManager>().MoveResource(p_previousName, p_newName))
          {
-             Render::Resources::Texture2D* resource = NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::TextureManager>()[p_newName];
+             NLS::Render::Texture2D* resource = NLS::Core::ServiceLocator::Get<NLS::Core::TextureManager>()[p_newName];
              resource->path = p_newName;
          }
  
-         if (NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::ShaderManager>().MoveResource(p_previousName, p_newName))
+         if (NLS::Core::ServiceLocator::Get<NLS::Core::ShaderManager>().MoveResource(p_previousName, p_newName))
          {
-             Render::Resources::Shader* resource = NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::ShaderManager>()[p_newName];
+             NLS::Render::Shader* resource = NLS::Core::ServiceLocator::Get<NLS::Core::ShaderManager>()[p_newName];
              resource->path = p_newName;
          }
  
-         if (NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::MaterialManager>().MoveResource(p_previousName, p_newName))
+         if (NLS::Core::ServiceLocator::Get<NLS::Core::MaterialManager>().MoveResource(p_previousName, p_newName))
          {
-             NLS::Render::Resources::Material* resource = NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::MaterialManager>()[p_newName];
+             NLS::Render::Material* resource = NLS::Core::ServiceLocator::Get<NLS::Core::MaterialManager>()[p_newName];
              resource->path = p_newName;
          }
      }
      else
      {
-         if (auto texture = NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::TextureManager>().GetResource(p_previousName, false))
+         if (auto texture = NLS::Core::ServiceLocator::Get<NLS::Core::TextureManager>().GetResource(p_previousName, false))
          {
-            for (auto [name, instance] : NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::MaterialManager>().GetResources())
+            for (auto [name, instance] : NLS::Core::ServiceLocator::Get<NLS::Core::MaterialManager>().GetResources())
                  if (instance)
                  {
                      std::vector<std::string> textureUniformsToClear;
                      for (const auto& [uniformName, value] : instance->GetUniformsData())
-                         if (value.has_value() && value.type() == typeid(Render::Resources::Texture2D*))
-                             if (std::any_cast<Render::Resources::Texture2D*>(value) == texture)
+                         if (value.has_value() && value.type() == typeid(NLS::Render::Texture2D*))
+                             if (std::any_cast<NLS::Render::Texture2D*>(value) == texture)
                                  textureUniformsToClear.push_back(uniformName);
 
                      for (const auto& uniformName : textureUniformsToClear)
-                         instance->Set<Render::Resources::Texture2D*>(uniformName, nullptr);
+                         instance->Set<NLS::Render::Texture2D*>(uniformName, nullptr);
                  }
  
-             auto& assetView = EDITOR_PANEL(Panels::AssetView, "Asset View");
+             auto& assetView = EDITOR_PANEL(AssetView, "Asset View");
              auto assetViewRes = assetView.GetResource();
-             if (auto pval = std::get_if<Render::Resources::Texture2D*>(&assetViewRes); pval && *pval)
+             if (auto pval = std::get_if<NLS::Render::Texture2D*>(&assetViewRes); pval && *pval)
                  assetView.ClearResource();
  
-             NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::TextureManager>().UnloadResource(p_previousName);
+             NLS::Core::ServiceLocator::Get<NLS::Core::TextureManager>().UnloadResource(p_previousName);
          }
  
-		if (auto shader = NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::ShaderManager>().GetResource(p_previousName, false))
+		if (auto shader = NLS::Core::ServiceLocator::Get<NLS::Core::ShaderManager>().GetResource(p_previousName, false))
 		{
-			for (auto [name, instance] : NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::MaterialManager>().GetResources())
+			for (auto [name, instance] : NLS::Core::ServiceLocator::Get<NLS::Core::MaterialManager>().GetResources())
                  if (instance && instance->GetShader() == shader)
                      instance->SetShader(nullptr);
  
-             NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::ShaderManager>().UnloadResource(p_previousName);
+             NLS::Core::ServiceLocator::Get<NLS::Core::ShaderManager>().UnloadResource(p_previousName);
          }
  
-         if (auto mesh = NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::MeshManager>().GetResource(p_previousName, false))
+         if (auto mesh = NLS::Core::ServiceLocator::Get<NLS::Core::MeshManager>().GetResource(p_previousName, false))
          {
-             auto& assetView = EDITOR_PANEL(Panels::AssetView, "Asset View");
+             auto& assetView = EDITOR_PANEL(AssetView, "Asset View");
              auto assetViewRes = assetView.GetResource();
-             if (auto pval = std::get_if<Render::Resources::Mesh*>(&assetViewRes); pval && *pval)
+             if (auto pval = std::get_if<NLS::Render::Mesh*>(&assetViewRes); pval && *pval)
                  assetView.ClearResource();
  
             if (auto currentScene = m_context.sceneManager.GetCurrentScene())
             {
                  for (auto actor : currentScene->GetGameObjects())
-                     if (auto meshFilter = actor->GetComponent<Engine::Components::MeshFilter>(); meshFilter && meshFilter->ResolveMesh() == mesh)
+                     if (auto meshFilter = actor->GetComponent<Engine::MeshFilter>(); meshFilter && meshFilter->ResolveMesh() == mesh)
                      {
                          meshFilter->SetMesh(nullptr);
                          m_context.sceneManager.MarkCurrentSceneDirty();
                      }
             }
  
-             NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::MeshManager>().UnloadResource(p_previousName);
+             NLS::Core::ServiceLocator::Get<NLS::Core::MeshManager>().UnloadResource(p_previousName);
          }
  
-		if (auto material = NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::MaterialManager>().GetResource(p_previousName, false))
+		if (auto material = NLS::Core::ServiceLocator::Get<NLS::Core::MaterialManager>().GetResource(p_previousName, false))
 		{
-			auto& assetView = EDITOR_PANEL(Panels::AssetView, "Asset View");
+			auto& assetView = EDITOR_PANEL(AssetView, "Asset View");
              auto assetViewRes = assetView.GetResource();
-             if (auto pval = std::get_if<NLS::Render::Resources::Material*>(&assetViewRes); pval && *pval)
+             if (auto pval = std::get_if<NLS::Render::Material*>(&assetViewRes); pval && *pval)
                  assetView.ClearResource();
  
             if (auto currentScene = m_context.sceneManager.GetCurrentScene())
             {
                  for (auto actor : currentScene->GetGameObjects())
-                     if (auto meshRenderer = actor->GetComponent<Engine::Components::MeshRenderer>(); meshRenderer)
+                     if (auto meshRenderer = actor->GetComponent<Engine::MeshRenderer>(); meshRenderer)
                      {
                          meshRenderer->RemoveMaterialByInstance(*material);
                          m_context.sceneManager.MarkCurrentSceneDirty();
                      }
             }
  
-             NLS::Core::ServiceLocator::Get<NLS::Core::ResourceManagement::MaterialManager>().UnloadResource(p_previousName);
+             NLS::Core::ServiceLocator::Get<NLS::Core::MaterialManager>().UnloadResource(p_previousName);
          }
      }
  
@@ -7651,10 +8585,10 @@ void Editor::Core::EditorActions::PropagateFileRename(std::string p_previousName
              break;
      }
  
-	EDITOR_PANEL(Panels::Inspector, "Inspector").Refresh();
+	EDITOR_PANEL(Inspector, "Inspector").Refresh();
 }
 
-void Editor::Core::EditorActions::PropagateFileRenameThroughSavedFilesOfType(const std::string& p_previousName, const std::string& p_newName, Utils::PathParser::EFileType p_fileType)
+void NLS::Editor::EditorActions::PropagateFileRenameThroughSavedFilesOfType(const std::string& p_previousName, const std::string& p_newName, Utils::PathParser::EFileType p_fileType)
 {
     for (auto& entry : std::filesystem::recursive_directory_iterator(m_context.projectAssetsPath))
     {
@@ -7681,13 +8615,19 @@ void Editor::Core::EditorActions::PropagateFileRenameThroughSavedFilesOfType(con
                 in.close();
             }
 
-            std::filesystem::copy_file("TEMP", entry.path(), std::filesystem::copy_options::overwrite_existing);
-            std::filesystem::remove("TEMP");
+            // Fail-fast preserved: the throwing copy_file aborted this loop; the rewrite still does.
+            std::string copyDiagnostics;
+            if (!NLS::Core::GetFileSystem().Copy("TEMP", entry.path().string(),
+                    NLS::Core::CopyOverwritePolicy::kOverwrite, &copyDiagnostics))
+                throw std::runtime_error("repository file could not be written: " +
+                    entry.path().string() + " (" + copyDiagnostics + ")");
+            // Cleanup: the result was ignored before, and an absent "TEMP" is not a failure worth reporting.
+            (void)NLS::Core::GetFileSystem().Delete("TEMP", /*recurse=*/false);
         }
     }
 }
 
-void Editor::Core::EditorActions::RefreshWindowTitle()
+void NLS::Editor::EditorActions::RefreshWindowTitle()
 {
     const auto scenePath = m_context.sceneManager.GetCurrentSceneSourcePath();
     const std::string sceneName = scenePath.empty() ? "Untitled Scene" : GetResourcePath(scenePath);

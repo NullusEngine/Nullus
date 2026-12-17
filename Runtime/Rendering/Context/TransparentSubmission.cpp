@@ -5,7 +5,7 @@
 #include <set>
 #include <tuple>
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
 namespace
 {
@@ -76,10 +76,17 @@ void FinalizeTransparentSubmission(RenderScenePackage& package)
             {
                 // Unkeyed editor overlays retain their final position.
                 if (!a.transparentSortKey || !b.transparentSortKey) return a.transparentSortKey.has_value() && !b.transparentSortKey;
-                return Sprites::SpriteSortLess(*a.transparentSortKey, *b.transparentSortKey);
+                return SpriteSortLess(*a.transparentSortKey, *b.transparentSortKey);
             });
             pass.drawCount = pass.recordedDrawCommands.size();
-            pass.debugName = "SceneTransparentSubmission";
+            // Keep the merged pass identifiable. Overwriting the name with a generic
+            // label erased which feature submitted the transparent work (particles,
+            // sprites, editor overlays), leaving only the aggregate visible to
+            // diagnostics and tests. Merged passes inherit the first contributor's
+            // name, and a count suffix records that the merge happened.
+            const size_t mergedPassCount = p - first;
+            if (mergedPassCount > 1u && !pass.debugName.empty())
+                pass.debugName += "(+" + std::to_string(mergedPassCount - 1u) + ")";
         }
         for (size_t original = first; original < p; ++original) passMap[original] = passes.size();
         passes.push_back(std::move(pass));

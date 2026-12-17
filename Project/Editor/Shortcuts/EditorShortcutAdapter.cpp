@@ -1,9 +1,10 @@
 #include "EditorShortcutAdapter.h"
 #include <algorithm>
+
 #include <array>
 #include <stdexcept>
 
-namespace NLS::Editor::Shortcuts
+namespace NLS::Editor
 {
 namespace
 {
@@ -19,7 +20,9 @@ std::span<const ShortcutDescriptor> EditorShortcutAdapter::ContinuousSettings()
             "Navigation Pointer Delta", "Navigation Wheel Zoom", "Temporary Gizmo Snap", "Cancel Scene Gesture", "Suspend Scene Selection",
             "Pan Canvas", "Canvas Wheel Zoom", "Canvas Horizontal Scroll", "Canvas Vertical Scroll",
             "Bypass Canvas Snapping", "Constrain Canvas Resize", "Toggle Scene Selection", "Add Scene Selection",
-            "Toggle Canvas Selection", "Add Canvas Selection", "Timeline Wheel Zoom"};
+            "Toggle Canvas Selection", "Add Canvas Selection", "Timeline Wheel Zoom",
+            "Scene Vertex Snap", "Toggle Scene Vertex Snap"};
+        static_assert(sizeof(names) / sizeof(names[0]) == static_cast<size_t>(EditorInputAction::Count));
         for (size_t i = 0; i < result.size(); ++i)
         {
             result[i].id = EditorInputActionIds[i]; result[i].displayName = names[i];
@@ -31,6 +34,9 @@ std::span<const ShortcutDescriptor> EditorShortcutAdapter::ContinuousSettings()
                 result[i].context = "ui-designer-selection-controls";
             if (i == static_cast<size_t>(EditorInputAction::VfxTimelineZoom))
             { result[i].context = "vfx-timeline-controls"; result[i].category = "VFX/Timeline"; }
+            if (i == static_cast<size_t>(EditorInputAction::SceneVertexSnap) ||
+                i == static_cast<size_t>(EditorInputAction::SceneToggleVertexSnap))
+            { result[i].context = "scene-pointer-controls"; result[i].category = "Scene View/Snapping"; }
             if (i == static_cast<size_t>(EditorInputAction::SceneCancel)) result[i].context = "scene-input-gesture";
         }
         return result;
@@ -121,6 +127,7 @@ void EditorShortcutAdapter::Rebuild(const std::vector<ShortcutContext>& contexts
     data.id = Guid::NewDeterministic("nullus.editor.default-input");
     m_scopes.clear();
     m_bindingSlots.clear();
+
     auto addContext = [&](const std::string& scope, int priority)
     {
         if (std::find(m_scopes.begin(), m_scopes.end(), scope) != m_scopes.end()) return;
@@ -139,6 +146,7 @@ void EditorShortcutAdapter::Rebuild(const std::vector<ShortcutContext>& contexts
     addContext(ShortcutContexts::Global, 0); addContext(ControlScope, 200);
     addContext(GameControlScope, 210);
     for (const auto& context : contexts) if (context.id != ShortcutContexts::TextInput) addContext(context.id, context.priority);
+
     // Continuous operations retain their resource Action and independent slots;
     // they expose settings without registering empty business Commands.
     auto addContinuous = [&](const ShortcutDescriptor& setting, Input::ActionId id, bool direction)
@@ -161,6 +169,7 @@ void EditorShortcutAdapter::Rebuild(const std::vector<ShortcutContext>& contexts
     };
     for (const auto& setting : NavigationSettings()) addContinuous(setting, NavigationAction(), true);
     for (const auto& setting : ContinuousSettings()) addContinuous(setting, ActionForCommand(setting.id), false);
+
     for (const auto& command : m_commands.GetCommands())
     {
         const bool control = IsSessionControl(command.id) || command.allowDuringTextInput;
@@ -226,11 +235,16 @@ void EditorShortcutAdapter::Rebuild(const std::vector<ShortcutContext>& contexts
             m_commands.TryExecuteCommand(id, invocation);
         }));
     }
+
     std::vector<std::string> diagnostics;
     auto compiled = Input::CompiledInput::Compile(std::move(data), diagnostics);
+
     if (!compiled) throw std::logic_error("Invalid editor input defaults: " + diagnostics.front());
+
     m_user->SetDefinition(compiled);
+
     m_navigationUser->SetDefinition(compiled);
+
     for (size_t i = 0; i < m_continuousHandles.size(); ++i)
         m_continuousHandles[i] = m_navigationUser->FindAction(ActionForCommand(std::string(EditorInputActionIds[i])));
     m_continuousStates = {};

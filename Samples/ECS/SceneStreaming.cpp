@@ -24,9 +24,9 @@ int main()
 {
     try
     {
-        NLS::Base::Jobs::JobSystemConfig jobsConfig; jobsConfig.workerCount = 4; jobsConfig.backgroundWorkerCount = 1;
-        if (!NLS::Base::Jobs::TryInitializeJobSystem(jobsConfig)) return 1;
-        struct JobsLifetime { ~JobsLifetime() { NLS::Base::Jobs::ShutdownJobSystem(); } } jobs;
+        NLS::Base::JobSystemConfig jobsConfig; jobsConfig.workerCount = 4; jobsConfig.backgroundWorkerCount = 1;
+        if (!NLS::Base::TryInitializeJobSystem(jobsConfig)) return 1;
+        struct JobsLifetime { ~JobsLifetime() { NLS::Base::ShutdownJobSystem(); } } jobs;
         struct Files
         {
             std::filesystem::path directory = std::filesystem::path("tmp") /

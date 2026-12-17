@@ -1,7 +1,7 @@
 #pragma once
 #include "Rendering/Context/RenderScenePackage.h"
 
-namespace NLS::Render::Context
+namespace NLS::Render
 {
 // Combine adjacent transparent passes which address the same attachments.
 // Retains resource dependencies and compute preparation before the sorted draws.

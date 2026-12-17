@@ -1,10 +1,11 @@
 #include "ShaderCooker.h"
+#include "CookInputPath.h"
 
 #include "MaterialCompiler/MaterialShaderCompiler.h"
+#include "MaterialCompiler/MaterialGraph.h"
 
 #include "Assets/ArtifactManifest.h"
 #include "Assets/AssetMeta.h"
-#include "Platform/Process/Process.h"
 #include "Rendering/Assets/ShaderArtifact.h"
 #include "Rendering/ShaderCompiler/ShaderCompilationTypes.h"
 #include "Rendering/ShaderLab/ShaderLabParser.h"
@@ -18,42 +19,10 @@
 #include <set>
 #include <sstream>
 
-namespace NLS::Cook::Detail
+namespace NLS::Cook
 {
 namespace
 {
-std::vector<uint8_t> ReadAllBytes(const std::filesystem::path& path)
-{
-    std::ifstream input(path, std::ios::binary | std::ios::ate);
-    if (!input)
-        return {};
-    const auto size = input.tellg();
-    if (size <= 0)
-        return {};
-    std::vector<uint8_t> bytes(static_cast<size_t>(size));
-    input.seekg(0, std::ios::beg);
-    input.read(reinterpret_cast<char*>(bytes.data()), size);
-    return input ? bytes : std::vector<uint8_t> {};
-}
-
-std::string HashFile(const std::filesystem::path& path)
-{
-    const auto bytes = ReadAllBytes(path);
-    return bytes.empty()
-        ? std::string()
-        : NLS::Core::Assets::ToHexString(
-            NLS::Core::Assets::ComputeSha256(bytes.data(), bytes.size()));
-}
-
-std::string NormalizeRelative(
-    const std::filesystem::path& root,
-    const std::filesystem::path& path)
-{
-    std::error_code error;
-    const auto relative = std::filesystem::relative(path, root, error);
-    return error ? path.generic_string() : relative.generic_string();
-}
-
 std::string SanitizePassKey(std::string value)
 {
     if (value.empty())
@@ -70,11 +39,11 @@ std::string SanitizePassKey(std::string value)
 }
 
 void AddKeywordOption(
-    std::vector<NLS::Render::ShaderLab::ShaderLabKeywordSet>& variants,
-    const NLS::Render::ShaderLab::ShaderLabKeywordPragma& pragma,
+    std::vector<NLS::Render::ShaderLabKeywordSet>& variants,
+    const NLS::Render::ShaderLabKeywordPragma& pragma,
     const bool includeOffOption)
 {
-    using NLS::Render::ShaderLab::ShaderLabKeywordSet;
+    using NLS::Render::ShaderLabKeywordSet;
 
     std::vector<std::string> options;
     if (includeOffOption)
@@ -113,10 +82,10 @@ void AddKeywordOption(
     variants = std::move(expanded);
 }
 
-std::vector<NLS::Render::ShaderLab::ShaderLabKeywordSet> BuildKeywordVariants(
-    const NLS::Render::ShaderLab::ShaderLabPassDesc& pass)
+std::vector<NLS::Render::ShaderLabKeywordSet> BuildKeywordVariants(
+    const NLS::Render::ShaderLabPassDesc& pass)
 {
-    using NLS::Render::ShaderLab::ShaderLabKeywordSet;
+    using NLS::Render::ShaderLabKeywordSet;
 
     std::vector<ShaderLabKeywordSet> variants;
     variants.emplace_back();
@@ -144,20 +113,20 @@ std::vector<NLS::Render::ShaderLab::ShaderLabKeywordSet> BuildKeywordVariants(
     return variants;
 }
 
-bool HasFailedStage(const NLS::Render::Assets::ShaderArtifact& artifact)
+bool HasFailedStage(const NLS::Render::ShaderArtifact& artifact)
 {
     return std::any_of(
         artifact.stages.begin(),
         artifact.stages.end(),
-        [](const NLS::Render::Assets::ShaderArtifactStage& stage)
+        [](const NLS::Render::ShaderArtifactStage& stage)
         {
             return stage.output.status !=
-                    NLS::Render::ShaderCompiler::ShaderCompilationStatus::Succeeded ||
+                    NLS::Render::ShaderCompilationStatus::Succeeded ||
                 stage.output.bytecode.empty();
         });
 }
 
-std::string CollectStageDiagnostics(const NLS::Render::Assets::ShaderArtifact& artifact)
+std::string CollectStageDiagnostics(const NLS::Render::ShaderArtifact& artifact)
 {
     std::ostringstream stream;
     for (const auto& stage : artifact.stages)
@@ -169,37 +138,21 @@ std::string CollectStageDiagnostics(const NLS::Render::Assets::ShaderArtifact& a
 }
 } // namespace
 
-bool CookShaderAsset(
+namespace
+{
+bool CookShaderPasses(
     const CookOptions& options,
     const std::filesystem::path& source,
-    const NLS::Core::Assets::AssetMeta& meta,
+    const Render::ShaderLabAssetDesc& shader,
+    const Render::MaterialParameterSchema& parameterSchema,
     ShaderCookOutput& output,
     std::string& error)
 {
     using namespace NLS::Render;
-    namespace Assets = NLS::Render::Assets;
 
-    const auto sourceBytes = ReadAllBytes(source);
-    if (sourceBytes.empty())
-    {
-        error = "shader source is empty or unreadable";
-        return false;
-    }
-    const std::string sourceText(
-        reinterpret_cast<const char*>(sourceBytes.data()),
-        sourceBytes.size());
-    const auto parsed = ShaderLab::ParseShaderLabSource(
-        sourceText,
-        source.generic_string());
-    if (!parsed.Succeeded())
-    {
-        error = parsed.DiagnosticsToString();
-        return false;
-    }
-
-    std::vector<const ShaderLab::ShaderLabPassDesc*> passes;
-    const ShaderLab::ShaderLabPassDesc* primaryPass = nullptr;
-    for (const auto& subShader : parsed.asset.subShaders)
+    std::vector<const ShaderLabPassDesc*> passes;
+    const ShaderLabPassDesc* primaryPass = nullptr;
+    for (const auto& subShader : shader.subShaders)
     {
         for (const auto& pass : subShader.passes)
         {
@@ -221,12 +174,10 @@ bool CookShaderAsset(
         return false;
     }
 
-    const auto sourceRelative = NormalizeRelative(options.projectRoot, source);
+    const auto sourceRelative = NormalizeCookInputPath(options.projectRoot, source).generic_string();
     const auto stem = source.stem().generic_string();
     const auto baseSubAssetKey = "shader:" + stem;
-    const auto parameterSchema = MaterialCompiler::BuildMaterialParameterSchema(
-        parsed.asset,
-        meta.id.ToString());
+
 
     const auto cacheRoot = options.projectRoot / "Library" / "ShaderCache" / "Cook";
     std::vector<std::string> includeDirectories;
@@ -244,18 +195,14 @@ bool CookShaderAsset(
     appendIncludeDirectory(source.parent_path());
     appendIncludeDirectory(source.parent_path().parent_path());
     appendIncludeDirectory(options.assetsRoot / "Engine" / "Shaders");
-#if defined(NLS_ROOT_DIR)
-    appendIncludeDirectory(std::filesystem::path(NLS_ROOT_DIR) / "App" / "Assets" / "Engine" / "Shaders");
-#endif
-    const auto resourceRoots = NLS::Platform::Process::ResolveInstallResourceRoots();
-    appendIncludeDirectory(resourceRoots.engineAssetsRoot / "Shaders");
+    appendIncludeDirectory(options.engineAssetsRoot / "Shaders");
 
-    ShaderCompiler::ShaderTargetPlatform targetPlatform =
-        ShaderCompiler::ShaderTargetPlatform::DXIL;
+    ShaderTargetPlatform targetPlatform =
+        ShaderTargetPlatform::DXIL;
     if (options.target.shaderTarget == "spirv")
-        targetPlatform = ShaderCompiler::ShaderTargetPlatform::SPIRV;
+        targetPlatform = ShaderTargetPlatform::SPIRV;
     else if (options.target.shaderTarget == "glsl")
-        targetPlatform = ShaderCompiler::ShaderTargetPlatform::GLSL;
+        targetPlatform = ShaderTargetPlatform::GLSL;
 
     size_t passOrdinal = 0u;
     for (const auto* pass : passes)
@@ -286,7 +233,7 @@ bool CookShaderAsset(
         compileOptions.targets = {targetPlatform};
         compileOptions.variants = BuildKeywordVariants(*pass);
         compileOptions.variantBudget = 512u;
-        compileOptions.generateGlsl = targetPlatform == ShaderCompiler::ShaderTargetPlatform::GLSL;
+        compileOptions.generateGlsl = targetPlatform == ShaderTargetPlatform::GLSL;
 
         std::shared_ptr<const MaterialCompiler::MaterialDependencySnapshot> dependencies;
         compileOptions.capturedDependencies = &dependencies;
@@ -299,7 +246,7 @@ bool CookShaderAsset(
         artifact.targetPlatform = options.target.artifactPlatform;
         artifact.parameterSchema = parameterSchema;
 
-        if (!Assets::HasUsableShaderArtifactStage(artifact) || HasFailedStage(artifact))
+        if (!HasUsableShaderArtifactStage(artifact) || HasFailedStage(artifact))
         {
             error = sourceRelative + ": ShaderLab pass \"" + displayName +
                 "\" produced no usable " + options.target.shaderTarget + " stage";
@@ -314,38 +261,35 @@ bool CookShaderAsset(
             for (const auto& [key, dependency] : dependencies->sources)
             {
                 (void)key;
-                if (dependency.path.empty())
+                if (dependency.path.empty() || dependency.path == std::filesystem::absolute(generatedPath).lexically_normal())
                     continue;
-                const auto relative = NormalizeRelative(options.projectRoot, dependency.path);
-                if (relative.empty() || relative.rfind("..", 0u) == 0u)
-                    continue;
-                const auto hash = HashFile(dependency.path);
-                if (!hash.empty())
-                {
-                    output.dependencies.push_back({
-                        NLS::Core::Assets::AssetDependencyKind::SourceFileHash,
-                        relative,
-                        hash});
-                }
+                auto relative = NormalizeCookInputPath(options.projectRoot, dependency.path).generic_string();
+                const auto engineRelative = NormalizeCookInputPath(options.engineAssetsRoot, dependency.path).generic_string();
+                if (!engineRelative.empty() && !std::filesystem::path(engineRelative).is_absolute() &&
+                    engineRelative != ".." && !engineRelative.starts_with("../"))
+                    relative = "Assets/Engine/" + engineRelative;
+                const auto hash = NLS::Core::ComputeSha256(
+                    reinterpret_cast<const uint8_t*>(dependency.content.data()), dependency.content.size());
+                output.dependencies.push_back({NLS::Core::AssetDependencyKind::SourceFileHash,
+                    std::move(relative), NLS::Core::ToHexString(hash)});
             }
         }
 
-        auto payload = Assets::SerializeShaderArtifact(artifact);
+        auto payload = SerializeShaderArtifactPayload(artifact);
         if (payload.empty())
         {
             error = sourceRelative + ": shader artifact serialization failed";
             return false;
         }
 
-        NLS::Core::Assets::ArtifactPayload artifactPayload;
+        NLS::Core::ArtifactPayload artifactPayload;
         artifactPayload.subAssetKey = subAssetKey;
-        artifactPayload.artifactType = NLS::Core::Assets::ArtifactType::Shader;
+        artifactPayload.artifactType = NLS::Core::ArtifactType::Shader;
         artifactPayload.loaderId = "shader";
         artifactPayload.displayName = stem + " " + displayName;
         artifactPayload.relativePath =
             std::filesystem::path("shaders") / (stem + "_" + passKey + ".shader");
         artifactPayload.payload = std::move(payload);
-        artifactPayload.dependencies = output.dependencies;
         output.payloads.push_back(std::move(artifactPayload));
 
         if (pass == primaryPass)
@@ -360,4 +304,111 @@ bool CookShaderAsset(
     }
     return true;
 }
-} // namespace NLS::Cook::Detail
+} // namespace
+
+bool CookShaderAsset(
+    const CookOptions& options,
+    const std::filesystem::path& source,
+    const NLS::Core::AssetMeta& meta,
+    ShaderCookOutput& output,
+    std::string& error)
+{
+    using namespace NLS::Render;
+
+    std::ifstream input(source, std::ios::binary);
+    const std::string sourceText{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    if (input.bad() || sourceText.empty())
+    {
+        error = "shader source is empty or unreadable";
+        return false;
+    }
+    const auto parsed = ParseShaderLabSource(
+        sourceText,
+        source.generic_string());
+    if (!parsed.Succeeded())
+    {
+        error = parsed.DiagnosticsToString();
+        return false;
+    }
+
+    const auto schema = MaterialCompiler::BuildMaterialParameterSchema(parsed.asset, meta.id.ToString());
+    return CookShaderPasses(options, source, parsed.asset, schema, output, error);
+}
+
+bool CookShaderGraphAsset(
+    const CookOptions& options,
+    const std::filesystem::path& source,
+    ShaderCookOutput& output,
+    std::string& error)
+{
+    const auto read = [](const std::filesystem::path& path)
+    {
+        std::ifstream file(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+
+    MaterialCompiler::MaterialGraphAsset graph;
+    if (!MaterialCompiler::DeserializeMaterialGraph(read(source), graph, error))
+        return false;
+
+    std::map<std::string, MaterialCompiler::MaterialGraphAsset> functions;
+    const auto generated = MaterialCompiler::GenerateMaterialGraphShader(graph,
+        [&](const Render::MaterialAssetReference& reference) -> std::optional<MaterialCompiler::MaterialGraphAsset>
+        {
+            if (const auto cached = functions.find(reference.Key()); cached != functions.end())
+                return cached->second;
+
+            const auto load = [&](const std::filesystem::path& path)
+                -> std::optional<MaterialCompiler::MaterialGraphAsset>
+            {
+                if (path.extension() != ".shaderfunc")
+                    return std::nullopt;
+                const auto text = read(path);
+                if (text.empty())
+                    return std::nullopt;
+                MaterialCompiler::MaterialGraphAsset function;
+                std::string diagnostic;
+                if (!MaterialCompiler::DeserializeMaterialGraph(text, function, diagnostic) || !function.function)
+                    return std::nullopt;
+                const auto meta = Core::AssetMeta::Load(Core::GetAssetMetaPath(path));
+                if (!reference.guid.empty() && function.id != reference.guid &&
+                    (!meta || meta->id.ToString() != reference.guid))
+                    return std::nullopt;
+
+                const auto hash = Core::ToHexString(Core::ComputeSha256(
+                    reinterpret_cast<const uint8_t*>(text.data()), text.size()));
+                const auto dependencyPath = NormalizeCookInputPath(options.projectRoot, path).generic_string();
+                output.dependencies.push_back({Core::AssetDependencyKind::SourceFileHash, dependencyPath, hash});
+                if (meta && meta->id.IsValid())
+                    output.dependencies.push_back({Core::AssetDependencyKind::SourceAssetGuid, meta->id.ToString(), {}});
+                return functions.emplace(reference.Key(), std::move(function)).first->second;
+            };
+
+            const auto path = std::filesystem::path(reference.path).lexically_normal();
+            if (!path.empty() && !path.has_root_path() && *path.begin() != "..")
+            {
+                for (const auto& root : {options.projectRoot, options.assetsRoot})
+                    if (auto function = load(root / path))
+                        return function;
+            }
+
+            if (reference.guid.empty())
+                return std::nullopt;
+            std::error_code scanError;
+            for (std::filesystem::recursive_directory_iterator it(options.assetsRoot,
+                    std::filesystem::directory_options::skip_permission_denied, scanError), end;
+                    !scanError && it != end; it.increment(scanError))
+            {
+                if (auto function = load(it->path()))
+                    return function;
+            }
+            return std::nullopt;
+        });
+    if (!generated.Succeeded())
+    {
+        error = generated.diagnostics.front().message;
+        return false;
+    }
+    return CookShaderPasses(options, source, generated.shader, generated.schema, output, error);
+}
+} // namespace NLS::Cook

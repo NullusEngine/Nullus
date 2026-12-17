@@ -10,14 +10,16 @@
 #include <optional>
 #include <vector>
 
-namespace NLS::Render::Assets
+namespace NLS::Core { struct SerializedFile; }
+
+namespace NLS::Render
 {
 struct MeshArtifactData
 {
-    std::vector<Geometry::Vertex> vertices;
+    std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
     uint32_t materialIndex = 0u;
-    Geometry::BoundingSphere boundingSphere{};
+    BoundingSphere boundingSphere{};
     bool hasBoundingSphere = false;
 };
 
@@ -26,7 +28,7 @@ struct MeshArtifactHeaderPreview
     uint32_t vertexCount = 0u;
     uint32_t indexCount = 0u;
     uint32_t materialIndex = 0u;
-    Geometry::BoundingSphere boundingSphere {};
+    BoundingSphere boundingSphere {};
     bool hasBoundingSphere = false;
     bool isLODBundle = false;
 };
@@ -44,11 +46,13 @@ struct MeshArtifactBundle
     std::vector<MeshArtifactLODResource> lodResources;
 };
 
+NLS_RENDER_API std::vector<uint8_t> SerializeMeshArtifactPayload(const MeshArtifactData& mesh);
 NLS_RENDER_API std::vector<uint8_t> SerializeMeshArtifact(const MeshArtifactData& mesh);
 NLS_RENDER_API std::optional<MeshArtifactData> DeserializeMeshArtifact(const std::vector<uint8_t>& bytes);
 NLS_RENDER_API std::vector<uint8_t> SerializeMeshArtifactBundle(const MeshArtifactBundle& bundle);
 NLS_RENDER_API std::optional<MeshArtifactBundle> DeserializeMeshArtifactBundle(
     const std::vector<uint8_t>& bytes);
+NLS_RENDER_API std::optional<MeshArtifactBundle> DecodeMeshArtifactBundle(const Core::SerializedFile& artifact);
 NLS_RENDER_API uint32_t SelectMeshArtifactLOD(
     const MeshArtifactBundle& bundle,
     float screenSize,

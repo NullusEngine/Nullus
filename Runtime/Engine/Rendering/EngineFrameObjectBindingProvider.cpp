@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <vector>
 #include <Rendering/Core/ABaseRenderer.h>
@@ -17,12 +18,16 @@
 
 #include "Rendering/EngineDrawableDescriptor.h"
 #include "Rendering/EngineFrameObjectBindingProvider.h"
+#include "Rendering/FrameBindingOwnership.h"
+#include "Profiling/Profiler.h"
 #include "Rendering/IndexedObjectDataShaderSupport.h"
 
 using namespace NLS;
 
 namespace
 {
+    constexpr size_t kMaxCachedFrameBindingsPerSlot = 4u;
+
     constexpr size_t kInitialObjectDataBufferCapacity = 256u;
     constexpr uint32_t kObjectDataSlotShrinkIdleFrameCount = 3u;
     constexpr size_t kIndexedObjectDataShaderSupportCacheMaxEntries = 1024u;
@@ -93,20 +98,52 @@ namespace
     };
 
     thread_local std::unordered_map<
-        const NLS::Engine::Rendering::EngineFrameObjectBindingProvider*,
-        size_t> g_threadBoundCaptureFrameSlots;
-    thread_local std::unordered_map<
-        const NLS::Engine::Rendering::EngineFrameObjectBindingProvider*,
+        const NLS::Engine::EngineFrameObjectBindingProvider*,
         std::optional<size_t>> g_threadResolvedCaptureFrameSlots;
 
 }
 
-namespace NLS::Engine::Rendering
+namespace NLS::Engine
 {
-EngineFrameObjectBindingProvider::EngineFrameObjectBindingProvider(NLS::Render::Core::CompositeRenderer& renderer)
+struct EngineFrameObjectBindingProvider::BoundCaptureSlot
+{
+    const EngineFrameObjectBindingProvider* owner;
+    size_t index;
+    FrameCaptureState* state;
+
+    static auto& Bindings()
+    {
+        static thread_local std::vector<BoundCaptureSlot> bindings;
+        return bindings;
+    }
+
+    static BoundCaptureSlot* Find(const EngineFrameObjectBindingProvider* provider)
+    {
+        auto& bindings = Bindings();
+        for (size_t i = bindings.size(); i > 0; --i)
+        {
+            auto& binding = bindings[i - 1u];
+            if (binding.owner == provider)
+                return &binding;
+        }
+        return nullptr;
+    }
+
+    static void Erase(const EngineFrameObjectBindingProvider* provider)
+    {
+        auto& bindings = Bindings();
+        if (auto* binding = Find(provider))
+        {
+            *binding = bindings.back();
+            bindings.pop_back();
+        }
+    }
+};
+
+EngineFrameObjectBindingProvider::EngineFrameObjectBindingProvider(NLS::Render::CompositeRenderer& renderer)
     : FrameObjectBindingProvider(renderer)
 {
-    m_engineBuffer = std::make_unique<NLS::Render::Buffers::UniformBuffer>(
+    m_engineBuffer = std::make_unique<NLS::Render::UniformBuffer>(
         sizeof(Maths::Matrix4) +
         sizeof(Maths::Matrix4) +
         sizeof(Maths::Matrix4) +
@@ -115,35 +152,33 @@ EngineFrameObjectBindingProvider::EngineFrameObjectBindingProvider(NLS::Render::
         sizeof(Maths::Matrix4),
         0,
         0,
-        NLS::Render::Settings::EAccessSpecifier::STREAM_DRAW);
+        NLS::Render::EAccessSpecifier::STREAM_DRAW);
 
-    m_hlslFrameBuffer = std::make_unique<NLS::Render::Buffers::UniformBuffer>(
+    m_hlslFrameBuffer = std::make_unique<NLS::Render::UniformBuffer>(
         sizeof(Maths::Matrix4) + sizeof(Maths::Vector3) + sizeof(float) + sizeof(Maths::Matrix4),
-        NLS::Render::RHI::BindingPointMap::GetUniformBufferBindingPoint(NLS::Render::RHI::BindingPointMap::kFrameBindingSpace, 0),
+        NLS::Render::BindingPointMap::GetUniformBufferBindingPoint(NLS::Render::BindingPointMap::kFrameBindingSpace, 0),
         0,
-        NLS::Render::Settings::EAccessSpecifier::STREAM_DRAW);
+        NLS::Render::EAccessSpecifier::STREAM_DRAW);
 
-    m_hlslObjectBuffer = std::make_unique<NLS::Render::Buffers::UniformBuffer>(
+    m_hlslObjectBuffer = std::make_unique<NLS::Render::UniformBuffer>(
         sizeof(Maths::Matrix4),
-        NLS::Render::RHI::BindingPointMap::GetUniformBufferBindingPoint(NLS::Render::RHI::BindingPointMap::kObjectBindingSpace, 0),
+        NLS::Render::BindingPointMap::GetUniformBufferBindingPoint(NLS::Render::BindingPointMap::kObjectBindingSpace, 0),
         0,
-        NLS::Render::Settings::EAccessSpecifier::STREAM_DRAW);
+        NLS::Render::EAccessSpecifier::STREAM_DRAW);
 
-    m_hlslObjectBufferAlt = std::make_unique<NLS::Render::Buffers::UniformBuffer>(
+    m_hlslObjectBufferAlt = std::make_unique<NLS::Render::UniformBuffer>(
         sizeof(Maths::Matrix4),
-        NLS::Render::RHI::BindingPointMap::GetUniformBufferBindingPoint(NLS::Render::RHI::BindingPointMap::kObjectBindingSpace, 0),
+        NLS::Render::BindingPointMap::GetUniformBufferBindingPoint(NLS::Render::BindingPointMap::kObjectBindingSpace, 0),
         0,
-        NLS::Render::Settings::EAccessSpecifier::STREAM_DRAW);
+        NLS::Render::EAccessSpecifier::STREAM_DRAW);
 
     m_startTime = std::chrono::high_resolution_clock::now();
 }
 
-NLS::Render::Core::FrameObjectBindingProvider::PreparationState& EngineFrameObjectBindingProvider::ActivePreparationState() const
+NLS::Render::FrameObjectBindingProvider::PreparationState& EngineFrameObjectBindingProvider::ActivePreparationState() const
 {
-    const auto bound = g_threadBoundCaptureFrameSlots.find(this);
-    if (bound == g_threadBoundCaptureFrameSlots.end())
-        return m_preparationState;
-    return const_cast<EngineFrameObjectBindingProvider*>(this)->CaptureStateForSlot(bound->second).preparation;
+    const auto* bound = BoundCaptureSlot::Find(this);
+    return bound ? bound->state->preparation : m_preparationState;
 }
 
 bool EngineFrameObjectBindingProvider::TryReservePreparedFrameResourcesUntil(
@@ -168,7 +203,7 @@ bool EngineFrameObjectBindingProvider::ReservePreparedFrameResources(
         }
 #endif
         if (m_preparedFrameHasObjectDataSlot ||
-            NLS::Render::Context::DriverRendererAccess::GetActiveFrameContextSlotIndex(m_renderer.GetDriver()).has_value())
+            NLS::Render::DriverRendererAccess::GetActiveFrameContextSlotIndex(m_renderer.GetDriver()).has_value())
         {
             const auto slot = ResolveActiveObjectDataSlotIndex();
             if (slot.has_value())
@@ -179,9 +214,9 @@ bool EngineFrameObjectBindingProvider::ReservePreparedFrameResources(
 
     // Retirement may require a capture on another thread. Never wait holding provider state.
     const auto slot = retirementDeadline.has_value()
-        ? NLS::Render::Context::DriverRendererAccess::ReserveReusableFrameContextSlotIndexForPreparedPublication(
+        ? NLS::Render::DriverRendererAccess::ReserveReusableFrameContextSlotIndexForPreparedPublication(
             m_renderer.GetDriver(), *retirementDeadline)
-        : NLS::Render::Context::DriverRendererAccess::ReserveReusableFrameContextSlotIndexForPreparedPublication(
+        : NLS::Render::DriverRendererAccess::ReserveReusableFrameContextSlotIndexForPreparedPublication(
             m_renderer.GetDriver());
     std::lock_guard lock(m_stateMutex);
     if (!slot.has_value())
@@ -207,10 +242,9 @@ uint64_t EngineFrameObjectBindingProvider::GetIndexedObjectDataShaderSupportQuer
 
 std::optional<size_t> EngineFrameObjectBindingProvider::GetBoundCaptureFrameSlotForTesting() const
 {
-    const auto boundIt = g_threadBoundCaptureFrameSlots.find(this);
-    if (boundIt == g_threadBoundCaptureFrameSlots.end())
-        return std::nullopt;
-    return boundIt->second;
+    if (const auto* bound = BoundCaptureSlot::Find(this))
+        return bound->index;
+    return std::nullopt;
 }
 
 uint64_t EngineFrameObjectBindingProvider::GetLegacyObjectBufferWriteCountForTesting() const
@@ -241,14 +275,14 @@ void EngineFrameObjectBindingProvider::ResetObjectDataSlotForTesting(const size_
 #endif
 
 void EngineFrameObjectBindingProvider::PrepareRenderScenePackage(
-    const NLS::Render::Context::RenderFramePacket&,
-    NLS::Render::Context::RenderScenePackage& package) const
+    const NLS::Render::RenderFramePacket&,
+    NLS::Render::RenderScenePackage& package) const
 {
     package.frameDataReady = true;
     package.objectDataReady = true;
 }
 
-void EngineFrameObjectBindingProvider::OnBeginFrame(const NLS::Render::Data::FrameDescriptor& frameDescriptor)
+void EngineFrameObjectBindingProvider::OnBeginFrame(const NLS::Render::FrameDescriptor& frameDescriptor)
 {
     const auto frameGeneration = m_frameGeneration.fetch_add(1u, std::memory_order_relaxed) + 1u;
     if (frameGeneration == 0u)
@@ -263,7 +297,7 @@ void EngineFrameObjectBindingProvider::OnBeginFrame(const NLS::Render::Data::Fra
     m_preparedFrameHasObjectDataSlot = false;
     m_preparedFrameObjectDataSlotReserved = false;
     m_preparedFrameObjectDataSlotUnavailable = false;
-    g_threadBoundCaptureFrameSlots.erase(this);
+    BoundCaptureSlot::Erase(this);
     g_threadResolvedCaptureFrameSlots.erase(this);
 
 
@@ -307,13 +341,13 @@ void EngineFrameObjectBindingProvider::OnBeginFrame(const NLS::Render::Data::Fra
     append(time);
     append(transposedNoTranslation);
     m_pendingFrameConstantsDirty.store(true, std::memory_order_release);
-    auto captureSlot = NLS::Render::Context::DriverRendererAccess::GetActiveFrameContextSlotIndex(m_renderer.GetDriver());
+    auto captureSlot = NLS::Render::DriverRendererAccess::GetActiveFrameContextSlotIndex(m_renderer.GetDriver());
 #if defined(NLS_ENABLE_TEST_HOOKS)
     if (m_activeObjectDataSlotIndexForTesting.has_value())
         captureSlot = m_activeObjectDataSlotIndexForTesting;
 #endif
-    if (!captureSlot.has_value() && NLS::Render::Context::RenderingThreadSystem::IsInGameThread())
-        captureSlot = NLS::Render::Context::DriverRendererAccess::GetReservedFrameContextSlotIndex(m_renderer.GetDriver());
+    if (!captureSlot.has_value() && NLS::Render::RenderingThreadSystem::IsInGameThread())
+        captureSlot = NLS::Render::DriverRendererAccess::GetReservedFrameContextSlotIndex(m_renderer.GetDriver());
     if (captureSlot.has_value())
     {
         // Game helpers and subsequent render capture append to the same frame's allocations.
@@ -325,7 +359,7 @@ void EngineFrameObjectBindingProvider::OnBeginFrame(const NLS::Render::Data::Fra
 void EngineFrameObjectBindingProvider::OnEndFrame()
 {
     ReleaseStalePreparedObjectDataSlotReservation();
-    g_threadBoundCaptureFrameSlots.erase(this);
+    BoundCaptureSlot::Erase(this);
     g_threadResolvedCaptureFrameSlots[this] = std::nullopt;
 }
 
@@ -346,7 +380,7 @@ bool EngineFrameObjectBindingProvider::OnHasReservedPreparedFrameResources() con
 
 bool EngineFrameObjectBindingProvider::OnPrepareDraw(
     PipelineState&,
-    const NLS::Render::Entities::Drawable& drawable)
+    const NLS::Render::Drawable& drawable)
 {
     if (!IsFramePrepared())
         InvalidateObjectDataDeviceCachesIfNeeded();
@@ -360,18 +394,19 @@ bool EngineFrameObjectBindingProvider::OnPrepareDraw(
     captureState.currentDrawPrepared = true;
     captureState.currentDrawObjectConstants = {};
 
-    const auto* descriptor = drawable.TryGetDescriptor<NLS::Render::Data::DrawableObjectDescriptor>();
+    const auto* descriptor = drawable.TryGetDescriptor<NLS::Render::DrawableObjectDescriptor>();
     if (descriptor != nullptr)
     {
         captureState.currentDrawObjectConstants.objectFlags = descriptor->objectFlags;
+        // Dither coverage rides in the otherwise unused padding slot.
+        captureState.currentDrawObjectConstants.padding0 =
+        descriptor->lodFadeCoverage == NLS::Render::DrawableObjectDescriptor::kOpaqueLodCrossFade
+            ? 0u
+            : descriptor->lodFadeCoverage;
         const bool hasExplicitObjectIndex =
-            descriptor->objectIndex != NLS::Render::Data::DrawableObjectDescriptor::kInvalidObjectIndex;
-        if ((hasExplicitObjectIndex || captureState.currentDrawRequiresIndexedObjectData) &&
-            TryPrepareIndexedObjectData(
-                drawable,
-                *descriptor,
-                captureState,
-                &captureState.currentDrawObjectConstants.objectIndex))
+            descriptor->objectIndex != NLS::Render::DrawableObjectDescriptor::kInvalidObjectIndex;
+        const bool prepareIndexed = captureState.currentDrawRequiresIndexedObjectData || (hasExplicitObjectIndex && GetPreparedShader() == nullptr);
+        if (prepareIndexed && TryPrepareIndexedObjectData(drawable, *descriptor, captureState, &captureState.currentDrawObjectConstants.objectIndex))
         {
             return true;
         }
@@ -408,13 +443,13 @@ bool EngineFrameObjectBindingProvider::OnPrepareDraw(
 }
 
 void EngineFrameObjectBindingProvider::OnPrepareExplicitDraw(
-    NLS::Render::RHI::RHICommandBuffer& commandBuffer,
+    NLS::Render::RHICommandBuffer& commandBuffer,
     PipelineState&,
-    const NLS::Render::Entities::Drawable& drawable)
+    const NLS::Render::Drawable& drawable)
 {
     auto& captureState = ActiveCaptureState();
     RefreshExplicitFrameBindingSet();
-    std::shared_ptr<NLS::Render::RHI::RHIBindingSet> objectBindingSet;
+    std::shared_ptr<NLS::Render::RHIBindingSet> objectBindingSet;
     if (captureState.currentDrawUsesIndexedObjectData)
     {
         auto* slot = ResolveActiveObjectDataSlot();
@@ -427,13 +462,13 @@ void EngineFrameObjectBindingProvider::OnPrepareExplicitDraw(
     }
 
     if (captureState.frameBindingSet != nullptr)
-        commandBuffer.BindBindingSet(NLS::Render::RHI::BindingPointMap::kFrameDescriptorSet, captureState.frameBindingSet);
+        commandBuffer.BindBindingSet(NLS::Render::BindingPointMap::kFrameDescriptorSet, captureState.frameBindingSet);
     if (objectBindingSet != nullptr)
-        commandBuffer.BindBindingSet(NLS::Render::RHI::BindingPointMap::kObjectDescriptorSet, objectBindingSet);
+        commandBuffer.BindBindingSet(NLS::Render::BindingPointMap::kObjectDescriptorSet, objectBindingSet);
 }
 
 bool EngineFrameObjectBindingProvider::OnCaptureFrameBindingSet(
-    std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& outBindingSet)
+    std::shared_ptr<NLS::Render::RHIBindingSet>& outBindingSet)
 {
     auto& captureState = ActiveCaptureState();
     RefreshExplicitFrameBindingSet();
@@ -443,7 +478,7 @@ bool EngineFrameObjectBindingProvider::OnCaptureFrameBindingSet(
 
 bool EngineFrameObjectBindingProvider::OnCapturePreparedBindingSets(
     PipelineState& pso,
-    const NLS::Render::Entities::Drawable& drawable,
+    const NLS::Render::Drawable& drawable,
     PreparedBindingSets& outBindings)
 {
     if (!OnCapturePreparedObjectBindingSet(pso, drawable, outBindings))
@@ -457,20 +492,20 @@ bool EngineFrameObjectBindingProvider::OnCapturePreparedBindingSets(
 
 bool EngineFrameObjectBindingProvider::OnCapturePreparedObjectBindingSet(
     PipelineState&,
-    const NLS::Render::Entities::Drawable& drawable,
+    const NLS::Render::Drawable& drawable,
     PreparedBindingSets& outBindings)
 {
     auto& captureState = ActiveCaptureState();
     if (!captureState.currentDrawPrepared)
         return false;
 
-    const auto* descriptor = drawable.TryGetDescriptor<NLS::Render::Data::DrawableObjectDescriptor>();
+    const auto* descriptor = drawable.TryGetDescriptor<NLS::Render::DrawableObjectDescriptor>();
     const bool requiresImmutableBinding = descriptor != nullptr && descriptor->requiresImmutableObjectBinding;
     if (requiresImmutableBinding && captureState.currentDrawUsesIndexedObjectData)
         return false;
 
     ObjectDataFrameSlot* indexedObjectDataSlot = nullptr;
-    std::shared_ptr<NLS::Render::RHI::RHIBindingSet> objectBindingSet;
+    std::shared_ptr<NLS::Render::RHIBindingSet> objectBindingSet;
     if (captureState.currentDrawUsesIndexedObjectData)
     {
         indexedObjectDataSlot = ResolveActiveObjectDataSlot();
@@ -488,7 +523,7 @@ bool EngineFrameObjectBindingProvider::OnCapturePreparedObjectBindingSet(
     }
 
     const bool hasObjectDescriptor =
-        drawable.TryGetDescriptor<NLS::Render::Data::DrawableObjectDescriptor>() != nullptr;
+        drawable.TryGetDescriptor<NLS::Render::DrawableObjectDescriptor>() != nullptr;
     if ((captureState.currentDrawUsesIndexedObjectData || hasObjectDescriptor) &&
         objectBindingSet == nullptr)
     {
@@ -506,7 +541,7 @@ bool EngineFrameObjectBindingProvider::OnCapturePreparedObjectBindingSet(
     outBindings.objectConstants = captureState.currentDrawObjectConstants;
     outBindings.usesObjectIndex = captureState.currentDrawUsesIndexedObjectData &&
         captureState.currentDrawObjectConstants.objectIndex !=
-            NLS::Render::Data::DrawableObjectDescriptor::kInvalidObjectIndex;
+            NLS::Render::DrawableObjectDescriptor::kInvalidObjectIndex;
     outBindings.objectBindingImmutable = !captureState.currentDrawUsesIndexedObjectData &&
         captureState.legacyObjectBindingImmutable;
     return true;
@@ -520,22 +555,77 @@ void EngineFrameObjectBindingProvider::RefreshExplicitFrameBindingSet()
     if (!captureState.frameBindingSetDirty)
         return;
 
-    std::optional<NLS::Render::Context::ScopedFrameResourceContext> frameResources;
+    NLS_PROFILE_NAMED_SCOPE("EngineFrame::PrepareFrameBinding");
+    std::optional<NLS::Render::ScopedFrameResourceContext> frameResources;
     if (const auto slot = ResolveActiveObjectDataSlotIndex(); slot.has_value())
         frameResources.emplace(m_renderer.GetDriver(), *slot);
-    NLS::Render::Core::ABaseRenderer::ExplicitUniformBufferBindingDesc bindingDesc;
-    bindingDesc.set = NLS::Render::RHI::BindingPointMap::kFrameDescriptorSet;
-    bindingDesc.registerSpace = NLS::Render::RHI::BindingPointMap::kFrameBindingSpace;
+    NLS::Render::ABaseRenderer::ExplicitUniformBufferBindingDesc bindingDesc;
+    bindingDesc.set = NLS::Render::BindingPointMap::kFrameDescriptorSet;
+    bindingDesc.registerSpace = NLS::Render::BindingPointMap::kFrameBindingSpace;
     bindingDesc.binding = 0u;
     bindingDesc.range = sizeof(Maths::Matrix4) + sizeof(Maths::Vector3) + sizeof(float) + sizeof(Maths::Matrix4);
     bindingDesc.entryName = "FrameConstants";
     bindingDesc.layoutDebugName = "EngineFrameBindingLayout";
     bindingDesc.setDebugName = "EngineFrameBindingSet";
     bindingDesc.snapshotDebugName = "EngineFrameConstantsSnapshot";
-    bindingDesc.stageMask = NLS::Render::RHI::ShaderStageMask::AllGraphics;
-    auto newBindingSet = m_renderer.CreateExplicitUniformBufferBindingSet(
-        *captureState.frameConstants,
-        bindingDesc);
+    bindingDesc.stageMask = NLS::Render::ShaderStageMask::AllGraphics;
+    const auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_renderer.GetDriver());
+    const auto deviceIdentity = device != nullptr ? device->GetCacheIdentity() : 0u;
+    const bool reuse = deviceIdentity != 0u &&
+        deviceIdentity == m_cachedObjectDataDeviceIdentity;
+    std::shared_ptr<NLS::Render::RHIBindingSet> newBindingSet;
+    if (reuse)
+    {
+        const auto& bytes = captureState.frameConstants->GetShadowData();
+        for (auto it = captureState.frameBindingCache.begin(); it != captureState.frameBindingCache.end();)
+        {
+            if (it->deviceIdentity != deviceIdentity || !CanUpdateFrameBinding(it->binding, it->buffer))
+            {
+                ++it;
+                continue;
+            }
+            NLS::Render::RHIBufferUploadDesc upload;
+            upload.data = bytes.data();
+            upload.dataSize = bytes.size();
+            upload.debugName = "EngineFrameConstantsReuse";
+            if (!it->buffer->UpdateData(upload).Succeeded())
+            {
+                it = captureState.frameBindingCache.erase(it);
+                continue;
+            }
+            NLS_PROFILE_NAMED_SCOPE("EngineFrame::ReuseFrameBindingStorage");
+            newBindingSet = it->binding;
+            break;
+        }
+    }
+    if (newBindingSet == nullptr)
+    {
+        NLS_PROFILE_NAMED_SCOPE("EngineFrame::AllocateFrameBinding");
+        newBindingSet = m_renderer.CreateExplicitUniformBufferBindingSet(*captureState.frameConstants, bindingDesc);
+        if (reuse && newBindingSet != nullptr &&
+            captureState.frameBindingCache.size() < kMaxCachedFrameBindingsPerSlot)
+        {
+            const auto& entries = newBindingSet->GetDesc().entries;
+            if (entries.size() == 1u && entries.front().buffer != nullptr)
+            {
+                const auto& entry = entries.front();
+                const auto& desc = entry.buffer->GetDesc();
+                // Shared snapshot pages stay append-only; only dedicated frame
+                // snapshots can enter this bounded pool.
+                if (entry.buffer != captureState.frameConstants->GetExplicitRHIBufferHandle() &&
+                    entry.type == NLS::Render::BindingType::UniformBuffer &&
+                    entry.bufferOffset == 0u && entry.bufferRange == bindingDesc.range && desc.size == bindingDesc.range &&
+                    desc.usage == NLS::Render::BufferUsageFlags::Uniform &&
+                    desc.memoryUsage == NLS::Render::MemoryUsage::CPUToGPU)
+                    captureState.frameBindingCache.push_back({newBindingSet, entry.buffer, deviceIdentity});
+            }
+        }
+    }
+
+    captureState.frameBindingDeviceIdentity = 0u;
+    if (newBindingSet != nullptr && !newBindingSet->GetDesc().entries.empty() &&
+        newBindingSet->GetDesc().entries.front().buffer != captureState.frameConstants->GetExplicitRHIBufferHandle())
+        captureState.frameBindingDeviceIdentity = deviceIdentity;
 
     captureState.deferredFrameBindingSet = std::move(captureState.frameBindingSet);
     captureState.frameBindingSet = std::move(newBindingSet);
@@ -551,19 +641,19 @@ void EngineFrameObjectBindingProvider::RefreshExplicitLegacyObjectBindingSet(con
         (!requiresImmutableBinding || captureState.legacyObjectBindingImmutable))
         return;
 
-    std::optional<NLS::Render::Context::ScopedFrameResourceContext> frameResources;
+    std::optional<NLS::Render::ScopedFrameResourceContext> frameResources;
     if (const auto slot = ResolveActiveObjectDataSlotIndex(); slot.has_value())
         frameResources.emplace(m_renderer.GetDriver(), *slot);
-    NLS::Render::Core::ABaseRenderer::ExplicitUniformBufferBindingDesc bindingDesc;
-    bindingDesc.set = NLS::Render::RHI::BindingPointMap::kObjectDescriptorSet;
-    bindingDesc.registerSpace = NLS::Render::RHI::BindingPointMap::kObjectBindingSpace;
+    NLS::Render::ABaseRenderer::ExplicitUniformBufferBindingDesc bindingDesc;
+    bindingDesc.set = NLS::Render::BindingPointMap::kObjectDescriptorSet;
+    bindingDesc.registerSpace = NLS::Render::BindingPointMap::kObjectBindingSpace;
     bindingDesc.binding = 0u;
     bindingDesc.range = sizeof(Maths::Matrix4);
     bindingDesc.entryName = "ObjectConstants";
     bindingDesc.layoutDebugName = "EngineObjectBindingLayout";
     bindingDesc.setDebugName = "EngineObjectBindingSet";
     bindingDesc.snapshotDebugName = "EngineObjectConstantsSnapshot";
-    bindingDesc.stageMask = NLS::Render::RHI::ShaderStageMask::AllGraphics;
+    bindingDesc.stageMask = NLS::Render::ShaderStageMask::AllGraphics;
 
     auto& writeBuffer = captureState.useAltObjectBuffer ? *captureState.objectConstantsAltBuffer : *captureState.objectConstantsBuffer;
     // The layout is the same for every draw in the run, so it is resolved once per
@@ -580,7 +670,7 @@ void EngineFrameObjectBindingProvider::RefreshExplicitLegacyObjectBindingSet(con
     // of allocating a dedicated snapshot buffer per draw. The ring lives as long as
     // the frame slot, so the fence that makes the slot reusable is what makes these
     // blocks safe to overwrite again.
-    std::shared_ptr<NLS::Render::RHI::RHIBindingSet> newBindingSet;
+    std::shared_ptr<NLS::Render::RHIBindingSet> newBindingSet;
     captureState.legacyObjectBindingImmutable = false;
     const auto slotIndex = ResolveActiveObjectDataSlotIndex();
     const auto& shadow = writeBuffer.GetShadowData();
@@ -593,7 +683,7 @@ void EngineFrameObjectBindingProvider::RefreshExplicitLegacyObjectBindingSet(con
         {
             const auto blockIndex = objectDataSlot.legacyObjectConstantsCursor;
             const auto byteOffset = static_cast<uint64_t>(blockIndex) * kLegacyObjectConstantsBlockStride;
-            NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+            NLS::Render::RHIBufferUploadDesc uploadDesc;
             uploadDesc.data = shadow.data();
             uploadDesc.dataSize = static_cast<uint64_t>(bindingDesc.range);
             uploadDesc.destinationOffset = byteOffset;
@@ -643,10 +733,9 @@ void EngineFrameObjectBindingProvider::RefreshExplicitLegacyObjectBindingSet(con
 std::optional<size_t> EngineFrameObjectBindingProvider::ResolveActiveObjectDataSlotIndex(
     const std::optional<std::chrono::steady_clock::time_point> retirementDeadline)
 {
-    if (const auto boundIt = g_threadBoundCaptureFrameSlots.find(this);
-        boundIt != g_threadBoundCaptureFrameSlots.end())
+    if (const auto* bound = BoundCaptureSlot::Find(this))
     {
-        const auto slotIndex = boundIt->second;
+        const auto slotIndex = bound->index;
         if (m_objectDataSlots.size() <= slotIndex)
             m_objectDataSlots.resize(slotIndex + 1u);
         return slotIndex;
@@ -675,7 +764,7 @@ std::optional<size_t> EngineFrameObjectBindingProvider::ResolveActiveObjectDataS
 #endif
 
     const auto activeSlotIndex =
-        NLS::Render::Context::DriverRendererAccess::GetActiveFrameContextSlotIndex(m_renderer.GetDriver());
+        NLS::Render::DriverRendererAccess::GetActiveFrameContextSlotIndex(m_renderer.GetDriver());
     if (activeSlotIndex.has_value())
     {
         m_activeObjectDataSlotIndex = activeSlotIndex.value();
@@ -687,10 +776,10 @@ std::optional<size_t> EngineFrameObjectBindingProvider::ResolveActiveObjectDataS
     else
     {
         const auto reusableSlotIndex = retirementDeadline.has_value()
-            ? NLS::Render::Context::DriverRendererAccess::ReserveReusableFrameContextSlotIndexForPreparedPublication(
+            ? NLS::Render::DriverRendererAccess::ReserveReusableFrameContextSlotIndexForPreparedPublication(
                 m_renderer.GetDriver(),
                 retirementDeadline.value())
-            : NLS::Render::Context::DriverRendererAccess::ReserveReusableFrameContextSlotIndexForPreparedPublication(
+            : NLS::Render::DriverRendererAccess::ReserveReusableFrameContextSlotIndexForPreparedPublication(
                 m_renderer.GetDriver(), std::chrono::steady_clock::now());
         if (!reusableSlotIndex.has_value())
         {
@@ -744,10 +833,10 @@ bool EngineFrameObjectBindingProvider::EnsureLegacyObjectConstantsCapacity(
         newCapacity *= 2u;
     }
 
-    NLS::Render::RHI::RHIBufferDesc bufferDesc;
+    NLS::Render::RHIBufferDesc bufferDesc;
     bufferDesc.size = static_cast<uint64_t>(newCapacity) * kLegacyObjectConstantsBlockStride;
-    bufferDesc.usage = NLS::Render::RHI::BufferUsageFlags::Uniform;
-    bufferDesc.memoryUsage = NLS::Render::RHI::MemoryUsage::CPUToGPU;
+    bufferDesc.usage = NLS::Render::BufferUsageFlags::Uniform;
+    bufferDesc.memoryUsage = NLS::Render::MemoryUsage::CPUToGPU;
     bufferDesc.debugName = "EngineLegacyObjectConstantsRing";
     auto buffer = device->CreateBuffer(bufferDesc);
     if (buffer == nullptr)
@@ -773,7 +862,7 @@ void EngineFrameObjectBindingProvider::ReleaseStalePreparedObjectDataSlotReserva
     if (!m_preparedFrameObjectDataSlotReserved)
         return;
 
-    const bool released = NLS::Render::Context::DriverRendererAccess::ReleaseReservedFrameContextSlotIndex(
+    const bool released = NLS::Render::DriverRendererAccess::ReleaseReservedFrameContextSlotIndex(
         m_renderer.GetDriver(),
         m_preparedFrameObjectDataSlotIndex);
     (void)released;
@@ -838,7 +927,7 @@ void EngineFrameObjectBindingProvider::RetireIdleObjectDataSlots()
 
 void EngineFrameObjectBindingProvider::InvalidateObjectDataDeviceCachesIfNeeded()
 {
-    const auto device = NLS::Render::Context::DriverRendererAccess::GetExplicitDevice(m_renderer.GetDriver());
+    const auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_renderer.GetDriver());
     m_explicitDevice = device;
     const auto deviceIdentity = device != nullptr ? device->GetCacheIdentity() : 0u;
     if (deviceIdentity == m_cachedObjectDataDeviceIdentity)
@@ -855,7 +944,7 @@ void EngineFrameObjectBindingProvider::InvalidateObjectDataDeviceCachesIfNeeded(
         }
     }
     m_pendingFrameConstantsDirty.store(true, std::memory_order_release);
-    g_threadBoundCaptureFrameSlots.erase(this);
+    BoundCaptureSlot::Erase(this);
     g_threadResolvedCaptureFrameSlots.erase(this);
     m_objectDataBindingLayout.reset();
     m_objectDataBindingLayoutDeviceIdentity = 0u;
@@ -891,10 +980,10 @@ bool EngineFrameObjectBindingProvider::EnsureObjectDataBufferCapacity(
         newCapacity *= 2u;
     }
 
-    NLS::Render::RHI::RHIBufferDesc bufferDesc;
+    NLS::Render::RHIBufferDesc bufferDesc;
     bufferDesc.size = newCapacity * sizeof(Maths::Matrix4);
-    bufferDesc.usage = NLS::Render::RHI::BufferUsageFlags::ShaderRead;
-    bufferDesc.memoryUsage = NLS::Render::RHI::MemoryUsage::CPUToGPU;
+    bufferDesc.usage = NLS::Render::BufferUsageFlags::ShaderRead;
+    bufferDesc.memoryUsage = NLS::Render::MemoryUsage::CPUToGPU;
     bufferDesc.debugName = "EngineObjectDataBuffer";
     auto buffer = device->CreateBuffer(bufferDesc);
     if (buffer == nullptr)
@@ -902,7 +991,7 @@ bool EngineFrameObjectBindingProvider::EnsureObjectDataBufferCapacity(
 
     if (!slot.objectDataShadow.empty())
     {
-        NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+        NLS::Render::RHIBufferUploadDesc uploadDesc;
         uploadDesc.data = slot.objectDataShadow.data();
         uploadDesc.dataSize = slot.objectDataShadow.size() * sizeof(Maths::Matrix4);
         uploadDesc.destinationOffset = 0u;
@@ -944,10 +1033,10 @@ bool EngineFrameObjectBindingProvider::EnsureIndirectionBufferCapacity(
         newCapacity *= 2u;
     }
 
-    NLS::Render::RHI::RHIBufferDesc bufferDesc;
+    NLS::Render::RHIBufferDesc bufferDesc;
     bufferDesc.size = newCapacity * sizeof(uint32_t);
-    bufferDesc.usage = NLS::Render::RHI::BufferUsageFlags::ShaderRead;
-    bufferDesc.memoryUsage = NLS::Render::RHI::MemoryUsage::CPUToGPU;
+    bufferDesc.usage = NLS::Render::BufferUsageFlags::ShaderRead;
+    bufferDesc.memoryUsage = NLS::Render::MemoryUsage::CPUToGPU;
     bufferDesc.debugName = "EngineInstanceObjectIndexBuffer";
     auto buffer = device->CreateBuffer(bufferDesc);
     if (buffer == nullptr)
@@ -955,7 +1044,7 @@ bool EngineFrameObjectBindingProvider::EnsureIndirectionBufferCapacity(
 
     if (!slot.objectDataIndirectShadow.empty())
     {
-        NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+        NLS::Render::RHIBufferUploadDesc uploadDesc;
         uploadDesc.data = slot.objectDataIndirectShadow.data();
         uploadDesc.dataSize = slot.objectDataIndirectShadow.size() * sizeof(uint32_t);
         uploadDesc.destinationOffset = 0u;
@@ -974,23 +1063,11 @@ void EngineFrameObjectBindingProvider::BindCaptureFrameSlot(const size_t slotInd
 {
     std::lock_guard lock(m_stateMutex);
     // An existing slot retains the producing frame, even after Game has begun another.
-    const auto previous = g_threadBoundCaptureFrameSlots.find(this);
-    const auto previousSlot = previous != g_threadBoundCaptureFrameSlots.end()
-        ? std::optional<size_t>(previous->second) : std::nullopt;
-    g_threadBoundCaptureFrameSlots[this] = slotIndex;
-    try
-    {
-        CaptureStateForSlot(slotIndex);
-    }
-    catch (...)
-    {
-        if (previousSlot.has_value())
-            g_threadBoundCaptureFrameSlots[this] = *previousSlot;
-        else
-            g_threadBoundCaptureFrameSlots.erase(this);
-        throw;
-    }
-    g_threadBoundCaptureFrameSlots[this] = slotIndex;
+    auto& state = CaptureStateForSlot(slotIndex, true);
+    if (auto* bound = BoundCaptureSlot::Find(this))
+        *bound = {this, slotIndex, &state};
+    else
+        BoundCaptureSlot::Bindings().push_back({this, slotIndex, &state});
     g_threadResolvedCaptureFrameSlots[this] = slotIndex;
 }
 
@@ -1002,7 +1079,7 @@ std::function<void(size_t)> EngineFrameObjectBindingProvider::FreezeCaptureFrame
     {
         std::lock_guard captureLock(m_stateMutex);
         BindCaptureFrameSlot(slotIndex);
-        auto& state = CaptureStateForSlot(slotIndex);
+        auto& state = *BoundCaptureSlot::Find(this)->state;
         if (state.lastFrameGeneration != generation && slotIndex < m_objectDataSlots.size())
         {
             auto& slot = m_objectDataSlots[slotIndex];
@@ -1016,11 +1093,22 @@ std::function<void(size_t)> EngineFrameObjectBindingProvider::FreezeCaptureFrame
             slot.usedThisFrame = false;
             slot.deferredBindingSet.reset();
         }
-        state.frameConstants->SetRawData(constants.data(), static_cast<uint32_t>(constants.size()));
+        const auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(m_renderer.GetDriver());
+        const auto& bytes = state.frameConstants->GetShadowData();
+        const bool keepFrameBinding = state.lastFrameGeneration == generation &&
+            !state.frameBindingSetDirty && state.frameBindingSet != nullptr && device != nullptr &&
+            state.frameBindingDeviceIdentity == device->GetCacheIdentity() &&
+            bytes.size() == constants.size() && std::memcmp(bytes.data(), constants.data(), constants.size()) == 0;
+        if (!keepFrameBinding)
+            state.frameConstants->SetRawData(constants.data(), static_cast<uint32_t>(constants.size()));
+        else
+        {
+            NLS_PROFILE_NAMED_SCOPE("EngineFrame::ReuseFrameBindingSnapshot");
+        }
         state.preparation = preparation;
         state.preparation.framePrepared = true;
         state.lastFrameGeneration = generation;
-        state.frameBindingSetDirty = true;
+        state.frameBindingSetDirty = !keepFrameBinding;
         state.legacyObjectBindingSetDirty = true;
     };
 }
@@ -1028,7 +1116,7 @@ std::function<void(size_t)> EngineFrameObjectBindingProvider::FreezeCaptureFrame
 void EngineFrameObjectBindingProvider::UnbindCaptureFrameSlot()
 {
     std::lock_guard lock(m_stateMutex);
-    g_threadBoundCaptureFrameSlots.erase(this);
+    BoundCaptureSlot::Erase(this);
     // Keep this thread's resolution locked for the remainder of the frame. This
     // preserves the old EndFrame behavior without exposing a provider-wide slot
     // to another capture thread.
@@ -1036,7 +1124,7 @@ void EngineFrameObjectBindingProvider::UnbindCaptureFrameSlot()
 }
 
 EngineFrameObjectBindingProvider::FrameCaptureState&
-EngineFrameObjectBindingProvider::CaptureStateForSlot(const size_t slotIndex)
+EngineFrameObjectBindingProvider::CaptureStateForSlot(const size_t slotIndex, const bool binding)
 {
     FrameCaptureState* captureState = nullptr;
     {
@@ -1047,8 +1135,7 @@ EngineFrameObjectBindingProvider::CaptureStateForSlot(const size_t slotIndex)
             m_frameCaptureStates[slotIndex] = std::make_unique<FrameCaptureState>();
         captureState = m_frameCaptureStates[slotIndex].get();
     }
-    const bool bound = g_threadBoundCaptureFrameSlots.find(this) != g_threadBoundCaptureFrameSlots.end();
-    if (!bound || captureState->frameConstants == nullptr)
+    if (captureState->frameConstants == nullptr || (!binding && !BoundCaptureSlot::Find(this)))
     {
         const auto generation = m_frameGeneration.load(std::memory_order_acquire);
         if (captureState->lastFrameGeneration != generation && slotIndex < m_objectDataSlots.size())
@@ -1075,6 +1162,8 @@ EngineFrameObjectBindingProvider::CaptureStateForSlot(const size_t slotIndex)
 
 void EngineFrameObjectBindingProvider::ResetCaptureStateBindings(FrameCaptureState& captureState)
 {
+    captureState.frameBindingCache.clear();
+    captureState.frameBindingDeviceIdentity = 0u;
     captureState.frameBindingSet.reset();
     captureState.legacyObjectBindingSet.reset();
     captureState.deferredFrameBindingSet.reset();
@@ -1095,9 +1184,9 @@ void EngineFrameObjectBindingProvider::ActivateCaptureStateForCurrentFrame(Frame
 
     if (captureState.frameConstants == nullptr)
     {
-        captureState.frameConstants = std::make_unique<NLS::Render::Buffers::UniformBuffer>(m_frameConstantData.size());
-        captureState.objectConstantsBuffer = std::make_unique<NLS::Render::Buffers::UniformBuffer>(sizeof(Maths::Matrix4));
-        captureState.objectConstantsAltBuffer = std::make_unique<NLS::Render::Buffers::UniformBuffer>(sizeof(Maths::Matrix4));
+        captureState.frameConstants = std::make_unique<NLS::Render::UniformBuffer>(m_frameConstantData.size());
+        captureState.objectConstantsBuffer = std::make_unique<NLS::Render::UniformBuffer>(sizeof(Maths::Matrix4));
+        captureState.objectConstantsAltBuffer = std::make_unique<NLS::Render::UniformBuffer>(sizeof(Maths::Matrix4));
     }
     captureState.frameConstants->SetRawData(m_frameConstantData.data(), static_cast<uint32_t>(m_frameConstantData.size()));
     captureState.preparation = m_preparationState;
@@ -1115,11 +1204,8 @@ EngineFrameObjectBindingProvider::FrameCaptureState*
 EngineFrameObjectBindingProvider::TryResolveActiveCaptureState(
     const std::optional<std::chrono::steady_clock::time_point> retirementDeadline)
 {
-    if (const auto boundIt = g_threadBoundCaptureFrameSlots.find(this);
-        boundIt != g_threadBoundCaptureFrameSlots.end())
-    {
-        return &CaptureStateForSlot(boundIt->second);
-    }
+    if (const auto* bound = BoundCaptureSlot::Find(this))
+        return bound->state;
 
     auto resolvedIt = g_threadResolvedCaptureFrameSlots.find(this);
     if (resolvedIt == g_threadResolvedCaptureFrameSlots.end())
@@ -1139,7 +1225,7 @@ EngineFrameObjectBindingProvider::TryResolveActiveCaptureState(
         else
 #endif
         if (const auto activeSlotIndex =
-                NLS::Render::Context::DriverRendererAccess::GetActiveFrameContextSlotIndex(m_renderer.GetDriver());
+                NLS::Render::DriverRendererAccess::GetActiveFrameContextSlotIndex(m_renderer.GetDriver());
             activeSlotIndex.has_value())
         {
             resolvedIt = g_threadResolvedCaptureFrameSlots.emplace(this, activeSlotIndex.value()).first;
@@ -1185,7 +1271,7 @@ EngineFrameObjectBindingProvider::ActiveCaptureState()
     return m_fallbackCaptureState;
 }
 
-std::shared_ptr<NLS::Render::RHI::RHIBindingLayout> EngineFrameObjectBindingProvider::ResolveObjectDataBindingLayout(
+std::shared_ptr<NLS::Render::RHIBindingLayout> EngineFrameObjectBindingProvider::ResolveObjectDataBindingLayout(
     const bool usesInstanceIndirection,
     const uint64_t deviceIdentity)
 {
@@ -1203,42 +1289,42 @@ std::shared_ptr<NLS::Render::RHI::RHIBindingLayout> EngineFrameObjectBindingProv
     if (layout != nullptr)
         return layout;
 
-    NLS::Render::RHI::RHIBindingLayoutDesc layoutDesc;
+    NLS::Render::RHIBindingLayoutDesc layoutDesc;
     layoutDesc.debugName = usesInstanceIndirection
         ? "EngineObjectBindingLayout"
         : "EngineLegacyObjectBindingLayout";
     layoutDesc.entries.push_back({
         "ObjectData",
-        NLS::Render::RHI::BindingType::StructuredBuffer,
-        NLS::Render::RHI::BindingPointMap::kObjectDescriptorSet,
+        NLS::Render::BindingType::StructuredBuffer,
+        NLS::Render::BindingPointMap::kObjectDescriptorSet,
         0u,
         1u,
-        NLS::Render::RHI::ShaderStageMask::Vertex,
-        NLS::Render::RHI::BindingPointMap::kObjectBindingSpace,
+        NLS::Render::ShaderStageMask::Vertex,
+        NLS::Render::BindingPointMap::kObjectBindingSpace,
         static_cast<uint32_t>(sizeof(Maths::Matrix4))
     });
     if (usesInstanceIndirection)
     {
         layoutDesc.entries.push_back({
             "InstanceObjectIndices",
-            NLS::Render::RHI::BindingType::StructuredBuffer,
-            NLS::Render::RHI::BindingPointMap::kObjectDescriptorSet,
+            NLS::Render::BindingType::StructuredBuffer,
+            NLS::Render::BindingPointMap::kObjectDescriptorSet,
             1u,
             1u,
-            NLS::Render::RHI::ShaderStageMask::Vertex,
-            NLS::Render::RHI::BindingPointMap::kObjectBindingSpace,
+            NLS::Render::ShaderStageMask::Vertex,
+            NLS::Render::BindingPointMap::kObjectBindingSpace,
             static_cast<uint32_t>(sizeof(uint32_t))
         });
     }
 
-    layout = NLS::Render::Context::DriverRendererAccess::CreateExplicitBindingLayout(
+    layout = NLS::Render::DriverRendererAccess::CreateExplicitBindingLayout(
         m_renderer.GetDriver(),
         layoutDesc);
     layoutDeviceIdentity = layout != nullptr ? deviceIdentity : 0u;
     return layout;
 }
 
-std::shared_ptr<NLS::Render::RHI::RHIBindingSet> EngineFrameObjectBindingProvider::RefreshExplicitIndexedObjectBindingSet(
+std::shared_ptr<NLS::Render::RHIBindingSet> EngineFrameObjectBindingProvider::RefreshExplicitIndexedObjectBindingSet(
     ObjectDataFrameSlot& slot)
 {
     const bool usesInstanceIndirection =
@@ -1262,12 +1348,12 @@ std::shared_ptr<NLS::Render::RHI::RHIBindingSet> EngineFrameObjectBindingProvide
     if (bindingLayout == nullptr)
         return nullptr;
 
-    NLS::Render::RHI::RHIBindingSetDesc bindingSetDesc;
+    NLS::Render::RHIBindingSetDesc bindingSetDesc;
     bindingSetDesc.layout = bindingLayout;
     bindingSetDesc.debugName = "EngineObjectBindingSet";
     bindingSetDesc.entries.push_back({
         0u,
-        NLS::Render::RHI::BindingType::StructuredBuffer,
+        NLS::Render::BindingType::StructuredBuffer,
         slot.buffer,
         0u,
         slot.buffer->GetDesc().size,
@@ -1279,7 +1365,7 @@ std::shared_ptr<NLS::Render::RHI::RHIBindingSet> EngineFrameObjectBindingProvide
     {
         bindingSetDesc.entries.push_back({
             1u,
-            NLS::Render::RHI::BindingType::StructuredBuffer,
+            NLS::Render::BindingType::StructuredBuffer,
             slot.indirectBuffer,
             0u,
             slot.indirectBuffer->GetDesc().size,
@@ -1289,19 +1375,19 @@ std::shared_ptr<NLS::Render::RHI::RHIBindingSet> EngineFrameObjectBindingProvide
         });
     }
 
-    std::optional<NLS::Render::Context::ScopedFrameResourceContext> frameResources;
+    std::optional<NLS::Render::ScopedFrameResourceContext> frameResources;
     if (const auto slotIndex = ResolveActiveObjectDataSlotIndex(); slotIndex.has_value())
         frameResources.emplace(m_renderer.GetDriver(), *slotIndex);
-    auto newBindingSet = NLS::Render::Context::DriverRendererAccess::CreateExplicitBindingSet(
+    auto newBindingSet = NLS::Render::DriverRendererAccess::CreateExplicitBindingSet(
         m_renderer.GetDriver(),
         bindingSetDesc,
-        NLS::Render::RHI::DescriptorAllocationLifetime::Persistent);
+        NLS::Render::DescriptorAllocationLifetime::Persistent);
     if (newBindingSet == nullptr)
         return nullptr;
 
     // The engine object binding set is built on the driver directly rather than
-    // through the uniform-buffer helper, so report it explicitly or Frame Info
-    // under-reports binding set creation for indexed object-data draws.
+    // through the uniform-buffer helper, so report it explicitly or the frame
+    // telemetry under-reports binding set creation for indexed object-data draws.
     m_renderer.RecordRenderBindingSetCreation();
 
     slot.deferredBindingSet = std::move(slot.bindingSet);
@@ -1312,13 +1398,13 @@ std::shared_ptr<NLS::Render::RHI::RHIBindingSet> EngineFrameObjectBindingProvide
 }
 
 bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
-    const NLS::Render::Entities::Drawable& drawable,
-    const NLS::Render::Data::DrawableObjectDescriptor& descriptor,
+    const NLS::Render::Drawable& drawable,
+    const NLS::Render::DrawableObjectDescriptor& descriptor,
     FrameCaptureState& captureState,
     uint32_t* preparedObjectIndex)
 {
     auto objectIndex = descriptor.objectIndex;
-    auto instanceCount = NLS::Render::Data::ResolveDrawableInstanceCount(drawable).count;
+    auto instanceCount = NLS::Render::ResolveDrawableInstanceCount(drawable).count;
     if (instanceCount == 0u)
         instanceCount = descriptor.objectCount;
     if (instanceCount == 0u)
@@ -1335,16 +1421,10 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
             descriptor.instanceObjectIndices.begin() + static_cast<std::ptrdiff_t>(objectCount),
             [](const uint32_t value)
             {
-                return value != NLS::Render::Data::DrawableObjectDescriptor::kInvalidObjectIndex;
+                return value != NLS::Render::DrawableObjectDescriptor::kInvalidObjectIndex;
             });
     const bool hasExplicitObjectIndex =
-        descriptor.objectIndex != NLS::Render::Data::DrawableObjectDescriptor::kInvalidObjectIndex;
-    const auto* shader = GetPreparedShader();
-    if (shader != nullptr && !ShaderRequiresIndexedObjectData(*shader))
-    {
-        return false;
-    }
-
+        descriptor.objectIndex != NLS::Render::DrawableObjectDescriptor::kInvalidObjectIndex;
     auto* objectDataSlot = ResolveActiveObjectDataSlot();
     if (objectDataSlot == nullptr)
         return false;
@@ -1366,13 +1446,39 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
     constexpr uint8_t kPhysicalSlotFree = 0u;
     constexpr uint8_t kPhysicalSlotTransient = 1u;
     constexpr uint8_t kPhysicalSlotExplicit = 2u;
-    const auto maxObjectDataCount = NLS::Render::Data::GetMaxObjectDataCount();
+    const auto maxObjectDataCount = NLS::Render::GetMaxObjectDataCount();
     const bool usesInstanceIndirection = captureState.currentDrawUsesInstanceObjectIndirection;
+    const uint32_t indirectionBase = objectDataSlot->nextTransientIndirectionIndex;
+    const auto writeIndirection = [&](const uint32_t* slots)
+    {
+        uint32_t lastIndex = 0u;
+        if (!NLS::Render::TryResolveObjectDataRangeEnd(indirectionBase, objectCount, lastIndex) || !EnsureIndirectionBufferCapacity(*objectDataSlot, lastIndex) || !objectDataSlot->indirectBuffer)
+            return false;
+
+        auto& shadow = objectDataSlot->objectDataIndirectShadow;
+        const size_t size = static_cast<size_t>(lastIndex) + 1u;
+        const size_t bytes = static_cast<size_t>(objectCount) * sizeof(uint32_t);
+        if (shadow.size() < size || std::memcmp(slots, shadow.data() + indirectionBase, bytes) != 0)
+        {
+            NLS::Render::RHIBufferUploadDesc upload;
+            upload.data = slots;
+            upload.dataSize = bytes;
+            upload.destinationOffset = static_cast<uint64_t>(indirectionBase) * sizeof(uint32_t);
+            upload.debugName = "EngineInstanceObjectIndexUpdate";
+            if (!objectDataSlot->indirectBuffer->UpdateData(upload).Succeeded())
+                return false;
+            if (shadow.size() < size)
+                shadow.resize(size);
+            std::memcpy(shadow.data() + indirectionBase, slots, bytes);
+        }
+        objectDataSlot->nextTransientIndirectionIndex = lastIndex + 1u;
+        return true;
+    };
+
     const bool canUseSingleObjectFastPath =
         objectCount == 1u &&
         hasExplicitObjectIndex &&
         !hasExplicitObjectIndices &&
-        !usesInstanceIndirection &&
         objectIndex < maxObjectDataCount;
     if (canUseSingleObjectFastPath)
     {
@@ -1392,7 +1498,7 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
             {
                 objectDataSlot->objectDataExplicitLogicalOwnerByPhysicalSlot.resize(
                     static_cast<size_t>(objectIndex) + 1u,
-                    NLS::Render::Data::DrawableObjectDescriptor::kInvalidObjectIndex);
+                    NLS::Render::DrawableObjectDescriptor::kInvalidObjectIndex);
             }
             canClaimIdentitySlot =
                 objectDataSlot->objectDataExplicitLogicalOwnerByPhysicalSlot[objectIndex] == objectIndex;
@@ -1402,14 +1508,14 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
         {
             const bool claimedPhysicalSlot =
                 objectDataSlot->objectDataPhysicalSlotOccupancy[objectIndex] == kPhysicalSlotFree;
-            const auto rollbackFastPath = [objectDataSlot, objectIndex, claimedPhysicalSlot]()
+            const auto rollbackFastPath = [objectDataSlot, objectIndex, claimedPhysicalSlot, indirectionBase]()
             {
-                if (claimedPhysicalSlot)
-                    objectDataSlot->objectDataPhysicalSlotOccupancy[objectIndex] = kPhysicalSlotFree;
-                if (objectIndex < objectDataSlot->objectDataExplicitLogicalOwnerByPhysicalSlot.size())
+                objectDataSlot->nextTransientIndirectionIndex = indirectionBase;
+                if (claimedPhysicalSlot && objectIndex < objectDataSlot->objectDataPhysicalSlotOccupancy.size())
                 {
+                    objectDataSlot->objectDataPhysicalSlotOccupancy[objectIndex] = kPhysicalSlotFree;
                     objectDataSlot->objectDataExplicitLogicalOwnerByPhysicalSlot[objectIndex] =
-                        NLS::Render::Data::DrawableObjectDescriptor::kInvalidObjectIndex;
+                        NLS::Render::DrawableObjectDescriptor::kInvalidObjectIndex;
                 }
                 if (objectIndex < objectDataSlot->objectDataRevisionMetadata.size())
                     objectDataSlot->objectDataRevisionMetadata[objectIndex].valid = false;
@@ -1420,11 +1526,10 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
             {
                 objectDataSlot->objectDataExplicitLogicalOwnerByPhysicalSlot.resize(
                     static_cast<size_t>(objectIndex) + 1u,
-                    NLS::Render::Data::DrawableObjectDescriptor::kInvalidObjectIndex);
+                    NLS::Render::DrawableObjectDescriptor::kInvalidObjectIndex);
             }
             objectDataSlot->objectDataExplicitLogicalOwnerByPhysicalSlot[objectIndex] = objectIndex;
-            if (!EnsureObjectDataBufferCapacity(*objectDataSlot, objectIndex) ||
-                objectDataSlot->buffer == nullptr)
+            if (!EnsureObjectDataBufferCapacity(*objectDataSlot, objectIndex) || objectDataSlot->buffer == nullptr || (usesInstanceIndirection && !writeIndirection(&objectIndex)))
             {
                 rollbackFastPath();
                 m_renderer.RecordObjectDataFastPath(false);
@@ -1433,8 +1538,8 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
 
             const bool canUseRevisionMetadata = descriptor.HasCompleteTrustedSingleObjectDataRevision();
             bool revisionMetadataHit = false;
-            NLS::Render::Data::ObjectDataRevisionFallbackReason fallbackReason =
-                NLS::Render::Data::ObjectDataRevisionFallbackReason::Descriptor;
+            NLS::Render::ObjectDataRevisionFallbackReason fallbackReason =
+                NLS::Render::ObjectDataRevisionFallbackReason::Descriptor;
             if (canUseRevisionMetadata &&
                 objectDataSlot->objectDataRevisionMetadata.size() > objectIndex)
             {
@@ -1442,29 +1547,29 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
                 if (!metadata.valid)
                 {
                     const bool metadataIsUninitialized =
-                        metadata.stableSceneIdentity == NLS::Render::Data::StaticDrawSceneIdentity {} &&
+                        metadata.stableSceneIdentity == NLS::Render::StaticDrawSceneIdentity {} &&
                         metadata.transformRevision == 0u &&
-                        metadata.objectIndex == NLS::Render::Data::DrawableObjectDescriptor::kInvalidObjectIndex &&
+                        metadata.objectIndex == NLS::Render::DrawableObjectDescriptor::kInvalidObjectIndex &&
                         metadata.objectCount == 0u;
                     fallbackReason = metadataIsUninitialized
-                        ? NLS::Render::Data::ObjectDataRevisionFallbackReason::MetadataUninitialized
-                        : NLS::Render::Data::ObjectDataRevisionFallbackReason::MetadataInvalid;
+                        ? NLS::Render::ObjectDataRevisionFallbackReason::MetadataUninitialized
+                        : NLS::Render::ObjectDataRevisionFallbackReason::MetadataInvalid;
                 }
                 else if (metadata.stableSceneIdentity != descriptor.stableSceneIdentity)
                 {
-                    fallbackReason = NLS::Render::Data::ObjectDataRevisionFallbackReason::StableIdentityMismatch;
+                    fallbackReason = NLS::Render::ObjectDataRevisionFallbackReason::StableIdentityMismatch;
                 }
                 else if (metadata.transformRevision != descriptor.transformRevision)
                 {
-                    fallbackReason = NLS::Render::Data::ObjectDataRevisionFallbackReason::TransformMismatch;
+                    fallbackReason = NLS::Render::ObjectDataRevisionFallbackReason::TransformMismatch;
                 }
                 else if (metadata.objectIndex != descriptor.objectIndex)
                 {
-                    fallbackReason = NLS::Render::Data::ObjectDataRevisionFallbackReason::ObjectIndexMismatch;
+                    fallbackReason = NLS::Render::ObjectDataRevisionFallbackReason::ObjectIndexMismatch;
                 }
                 else if (metadata.objectCount != objectCount)
                 {
-                    fallbackReason = NLS::Render::Data::ObjectDataRevisionFallbackReason::ObjectCountMismatch;
+                    fallbackReason = NLS::Render::ObjectDataRevisionFallbackReason::ObjectCountMismatch;
                 }
                 else
                 {
@@ -1473,7 +1578,7 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
             }
             else if (canUseRevisionMetadata)
             {
-                fallbackReason = NLS::Render::Data::ObjectDataRevisionFallbackReason::MetadataUnavailable;
+                fallbackReason = NLS::Render::ObjectDataRevisionFallbackReason::MetadataUnavailable;
             }
 
             if (!revisionMetadataHit)
@@ -1521,7 +1626,7 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
                     ++m_objectDataWorkCountsForTesting.transposeCount;
 #endif
                     const auto transposed = Maths::Matrix4::Transpose(sourceMatrix);
-                    NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+                    NLS::Render::RHIBufferUploadDesc uploadDesc;
                     uploadDesc.data = &transposed;
                     uploadDesc.dataSize = sizeof(Maths::Matrix4);
                     uploadDesc.destinationOffset =
@@ -1574,7 +1679,7 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
             objectDataSlot->idleFrameCount = 0u;
             captureState.currentDrawUsesIndexedObjectData = true;
             if (preparedObjectIndex != nullptr)
-                *preparedObjectIndex = objectIndex;
+                *preparedObjectIndex = usesInstanceIndirection ? indirectionBase : objectIndex;
             return true;
         }
 
@@ -1604,7 +1709,7 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
     else if (hasExplicitObjectIndex)
     {
         uint32_t requestedRangeEnd = 0u;
-        if (!NLS::Render::Data::TryResolveObjectDataRangeEnd(
+        if (!NLS::Render::TryResolveObjectDataRangeEnd(
                 descriptor.objectIndex,
                 objectCount,
                 requestedRangeEnd))
@@ -1673,7 +1778,7 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
         while (candidate < maxObjectDataCount)
         {
             uint32_t lastCandidate = 0u;
-            if (!NLS::Render::Data::TryResolveObjectDataRangeEnd(candidate, count, lastCandidate) ||
+            if (!NLS::Render::TryResolveObjectDataRangeEnd(candidate, count, lastCandidate) ||
                 !ensurePhysicalSlotTracking(lastCandidate))
             {
                 return false;
@@ -1710,10 +1815,16 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
             {
                 objectDataSlot->objectDataExplicitLogicalOwnerByPhysicalSlot.resize(
                     static_cast<size_t>(physicalSlot) + 1u,
-                    NLS::Render::Data::DrawableObjectDescriptor::kInvalidObjectIndex);
+                    NLS::Render::DrawableObjectDescriptor::kInvalidObjectIndex);
             }
             objectDataSlot->objectDataExplicitLogicalOwnerByPhysicalSlot[physicalSlot] = owner;
         };
+        // A preceding single draw can own this slot without an entry in the remapping table.
+        if (logicalIndex < objectDataSlot->objectDataPhysicalSlotOccupancy.size() && objectDataSlot->objectDataPhysicalSlotOccupancy[logicalIndex] == kPhysicalSlotExplicit && logicalIndex < objectDataSlot->objectDataExplicitLogicalOwnerByPhysicalSlot.size() && objectDataSlot->objectDataExplicitLogicalOwnerByPhysicalSlot[logicalIndex] == logicalIndex)
+        {
+            outPhysicalSlot = logicalIndex;
+            return true;
+        }
         if (const auto found = objectDataSlot->explicitObjectPhysicalSlots.find(logicalIndex);
             found != objectDataSlot->explicitObjectPhysicalSlots.end())
         {
@@ -1798,55 +1909,8 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
         return rollbackAndFail();
     }
 
-    uint32_t indirectionBase = 0u;
-    if (usesInstanceIndirection)
-    {
-        indirectionBase = objectDataSlot->nextTransientIndirectionIndex;
-        uint32_t lastIndirectionIndex = 0u;
-        if (!NLS::Render::Data::TryResolveObjectDataRangeEnd(
-                indirectionBase,
-                objectCount,
-                lastIndirectionIndex) ||
-            !EnsureIndirectionBufferCapacity(*objectDataSlot, lastIndirectionIndex) ||
-            objectDataSlot->indirectBuffer == nullptr)
-        {
-            return rollbackAndFail();
-        }
-        objectDataSlot->nextTransientIndirectionIndex = lastIndirectionIndex + 1u;
-
-        bool indirectionChanged =
-            objectDataSlot->objectDataIndirectShadow.size() <
-            static_cast<size_t>(lastIndirectionIndex) + 1u;
-        if (!indirectionChanged)
-        {
-            indirectionChanged = !std::equal(
-                resolvedObjectSlots.begin(),
-                resolvedObjectSlots.end(),
-                objectDataSlot->objectDataIndirectShadow.begin() + indirectionBase);
-        }
-        if (indirectionChanged)
-        {
-            NLS::Render::RHI::RHIBufferUploadDesc indirectionUpload;
-            indirectionUpload.data = resolvedObjectSlots.data();
-            indirectionUpload.dataSize = static_cast<size_t>(objectCount) * sizeof(uint32_t);
-            indirectionUpload.destinationOffset =
-                static_cast<uint64_t>(indirectionBase) * sizeof(uint32_t);
-            indirectionUpload.debugName = "EngineInstanceObjectIndexUpdate";
-            if (!objectDataSlot->indirectBuffer->UpdateData(indirectionUpload).Succeeded())
-                return rollbackAndFail();
-            if (objectDataSlot->objectDataIndirectShadow.size() <
-                static_cast<size_t>(lastIndirectionIndex) + 1u)
-            {
-                objectDataSlot->objectDataIndirectShadow.resize(
-                    static_cast<size_t>(lastIndirectionIndex) + 1u,
-                    0u);
-            }
-            std::copy(
-                resolvedObjectSlots.begin(),
-                resolvedObjectSlots.end(),
-                objectDataSlot->objectDataIndirectShadow.begin() + indirectionBase);
-        }
-    }
+    if (usesInstanceIndirection && !writeIndirection(resolvedObjectSlots.data()))
+        return rollbackAndFail();
 
     const auto requiredShadowSize = static_cast<size_t>(lastObjectIndex) + 1u;
     const auto metadataSlot = resolvedObjectSlots.front();
@@ -1855,13 +1919,13 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
         descriptor.HasCompleteTrustedSingleObjectDataRevision() &&
         descriptor.objectCount == objectCount;
     bool revisionMetadataHit = false;
-    NLS::Render::Data::ObjectDataRevisionFallbackReason fallbackReason =
-        NLS::Render::Data::ObjectDataRevisionFallbackReason::Descriptor;
+    NLS::Render::ObjectDataRevisionFallbackReason fallbackReason =
+        NLS::Render::ObjectDataRevisionFallbackReason::Descriptor;
     if (canUseRevisionMetadata)
     {
         if (objectDataSlot->objectDataRevisionMetadata.size() <= metadataSlot)
         {
-            fallbackReason = NLS::Render::Data::ObjectDataRevisionFallbackReason::MetadataUnavailable;
+            fallbackReason = NLS::Render::ObjectDataRevisionFallbackReason::MetadataUnavailable;
         }
         else
         {
@@ -1869,29 +1933,29 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
             if (!metadata.valid)
             {
                 const bool metadataIsUninitialized =
-                    metadata.stableSceneIdentity == NLS::Render::Data::StaticDrawSceneIdentity {} &&
+                    metadata.stableSceneIdentity == NLS::Render::StaticDrawSceneIdentity {} &&
                     metadata.transformRevision == 0u &&
-                    metadata.objectIndex == NLS::Render::Data::DrawableObjectDescriptor::kInvalidObjectIndex &&
+                    metadata.objectIndex == NLS::Render::DrawableObjectDescriptor::kInvalidObjectIndex &&
                     metadata.objectCount == 0u;
                 fallbackReason = metadataIsUninitialized
-                    ? NLS::Render::Data::ObjectDataRevisionFallbackReason::MetadataUninitialized
-                    : NLS::Render::Data::ObjectDataRevisionFallbackReason::MetadataInvalid;
+                    ? NLS::Render::ObjectDataRevisionFallbackReason::MetadataUninitialized
+                    : NLS::Render::ObjectDataRevisionFallbackReason::MetadataInvalid;
             }
             else if (metadata.stableSceneIdentity != descriptor.stableSceneIdentity)
             {
-                fallbackReason = NLS::Render::Data::ObjectDataRevisionFallbackReason::StableIdentityMismatch;
+                fallbackReason = NLS::Render::ObjectDataRevisionFallbackReason::StableIdentityMismatch;
             }
             else if (metadata.transformRevision != descriptor.transformRevision)
             {
-                fallbackReason = NLS::Render::Data::ObjectDataRevisionFallbackReason::TransformMismatch;
+                fallbackReason = NLS::Render::ObjectDataRevisionFallbackReason::TransformMismatch;
             }
             else if (metadata.objectIndex != descriptor.objectIndex)
             {
-                fallbackReason = NLS::Render::Data::ObjectDataRevisionFallbackReason::ObjectIndexMismatch;
+                fallbackReason = NLS::Render::ObjectDataRevisionFallbackReason::ObjectIndexMismatch;
             }
             else if (metadata.objectCount != objectCount)
             {
-                fallbackReason = NLS::Render::Data::ObjectDataRevisionFallbackReason::ObjectCountMismatch;
+                fallbackReason = NLS::Render::ObjectDataRevisionFallbackReason::ObjectCountMismatch;
             }
             else
             {
@@ -1937,7 +2001,7 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
         ++m_objectDataWorkCountsForTesting.transposeCount;
 #endif
         const auto transposed = Maths::Matrix4::Transpose(sourceMatrix);
-            NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+            NLS::Render::RHIBufferUploadDesc uploadDesc;
             uploadDesc.data = &transposed;
             uploadDesc.dataSize = sizeof(Maths::Matrix4);
             uploadDesc.destinationOffset =
@@ -2009,7 +2073,7 @@ bool EngineFrameObjectBindingProvider::TryPrepareIndexedObjectData(
                     {
                         return Maths::Matrix4::Transpose(matrix);
                     });
-                NLS::Render::RHI::RHIBufferUploadDesc uploadDesc;
+                NLS::Render::RHIBufferUploadDesc uploadDesc;
                 uploadDesc.data = m_objectDataTransposeScratch.data();
                 uploadDesc.dataSize = static_cast<size_t>(objectCount) * sizeof(Maths::Matrix4);
                 uploadDesc.destinationOffset = static_cast<uint64_t>(objectIndex) * sizeof(Maths::Matrix4);
@@ -2084,7 +2148,7 @@ bool EngineFrameObjectBindingProvider::PreparedShaderRequiresIndexedObjectData()
 }
 
 bool EngineFrameObjectBindingProvider::ShaderRequiresIndexedObjectData(
-    const NLS::Render::Resources::Shader& shader) const
+    const NLS::Render::Shader& shader) const
 {
     const auto generation = shader.GetGeneration();
     const auto shaderInstanceId = shader.GetInstanceId();
@@ -2113,7 +2177,7 @@ bool EngineFrameObjectBindingProvider::PreparedShaderUsesInstanceObjectIndirecti
 }
 
 bool EngineFrameObjectBindingProvider::ShaderUsesInstanceObjectIndirection(
-    const NLS::Render::Resources::Shader& shader) const
+    const NLS::Render::Shader& shader) const
 {
     const auto generation = shader.GetGeneration();
     const auto shaderInstanceId = shader.GetInstanceId();
@@ -2124,7 +2188,7 @@ bool EngineFrameObjectBindingProvider::ShaderUsesInstanceObjectIndirection(
         return found->second.second;
     }
 
-    const bool usesIndirection = NLS::Render::Resources::ShaderUsesInstanceObjectIndirection(shader);
+    const bool usesIndirection = NLS::Render::ShaderUsesInstanceObjectIndirection(shader);
     if (m_instanceObjectIndirectionShaderSupportCache.size() >= kIndexedObjectDataShaderSupportCacheMaxEntries)
         m_instanceObjectIndirectionShaderSupportCache.clear();
     m_instanceObjectIndirectionShaderSupportCache[shaderInstanceId] = { generation, usesIndirection };

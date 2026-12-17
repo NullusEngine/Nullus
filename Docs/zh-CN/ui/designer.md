@@ -8,14 +8,14 @@
 
 前置条件：用 `NLS_ENABLE_GAME_UI=ON` 构建编辑器，打开可运行且已经保存的场景。
 
-1. 在 Asset Browser 的项目目录右键，选择 `Create > UI Document`，命名为 `HUD`。编辑器创建 `.ui` 文件并打开 UI Designer；也可双击文件或从 `Window > UI Designer` 找到面板。
-2. 在左侧 Palette 搜索或点击控件，它会作为选中节点的子节点创建；也可以把控件直接拖到画布上的目标位置，按落点创建并定位。
-3. 在画布上拖动元素移动其 `offsetMin`，拖动 8 个手柄改变尺寸；吸附参考线与网格可在工具栏开关。父容器为 `Stack` / `Flex` / `Grid` 时位置由布局决定，手柄会提示不可直接拖动。
-4. 右侧 Inspector 编辑完整布局字段（锚点/枢轴/偏移/尺寸/最小最大尺寸/边距/内边距/间距/宽高比/flexGrow/网格列/裁剪）、样式（背景色/文字色/透明度/可见/启用/交互）与内容（文本/密码/字体尺寸）；字段由编辑器侧反射 ViewModel 驱动，与场景 Inspector 共用同一套属性控件与元数据；多选时不同字段显示 `—`，编辑应用到全部选中节点。3×3 锚点预设会保持元素当前矩形不变。
-5. 层级树支持 `F2` / 双击内联重命名、拖拽排序与换父（拒绝拖入自身子树）、右键菜单（新建/复制/删除/显隐/前后序）与显隐开关。
+1. 在 Asset Browser 的项目目录右键，选择 `Create > UI Document`，命名为 `HUD`。编辑器创建 `.nxml` 文件并打开 UI Designer；也可双击文件或从 `Window > UI Designer` 找到面板。
+2. 在 `Library` 的 `Search controls` 中搜索控件，搜索忽略大小写和空格。点击结果将控件添加到选中的节点下，或将它拖到画布上的父元素。绝对布局使用投放坐标，其他布局由父元素排列。 `Containers`、`Controls` 和 `Fields` 可以折叠，搜索期间自动展开匹配的组。
+3. 在独立滚动的 `Hierarchy` 中选择节点，画布用边框标出选区。`Focus` 居中显示选中的元素，`Fit` 显示整个文档，`100%` 恢复原始比例。用滚轮围绕鼠标位置缩放。
+4. 右侧 Inspector 可修改 `Classes`、文本、布局和可见性等属性。预览实例提供控件专有的可写标量字段。选中 `ProgressBar`，先把 `high-value` 设为 `100`，再把 `value` 设为 `42`。在默认下限为零时，保存并重新打开后，进度应为 42%。
+5. 在画布工具栏点击 `NXML` 查看当前文档的序列化结果，或点击 `NSS` 查看引用路径和已加载的样式规则。再次点击当前标签关闭预览。两个视图均只读，内容经过规范化，可能与原始文件的排版不同。 在 `NSS` 视图中选择元素后，点击 `+  .name` 或 `-  .name` 添加或移除样式类。该操作修改 NXML 节点的 `class`，保留其他类和外部样式表，支持撤销。
 6. 快捷键：`Del` 删除、`Ctrl+D` 复制、`Ctrl+C/V` 复制粘贴、方向键微调 1px（`Shift` 10px）、`F` 适配全部、`Shift+F` 适配选中、`Ctrl+±` 缩放、`Ctrl+0` 100%、`Ctrl+S` 保存、`Esc` 取消当前手势。
-7. 保存写回 `.ui` 文档；仅 warning 的文档允许保存，存在 error 时保存被禁用。Problems 中的行可点击定位到对应元素；关闭/切换/重载有未保存修改的文档会先弹出 Save / Discard / Cancel，磁盘文件被外部修改时面板顶部提示 Reload / Keep Local。
-8. 在场景中创建空对象 `HUD`，通过 Inspector 的组件添加入口加入 `UICanvasComponent`。把 `.ui` 文件拖到 `Document` 引用字段，设置 `Render Mode` 为 `Screen Overlay`。
+7. 保存写回 `.nxml` 文档；仅 warning 的文档允许保存，存在 error 时保存被禁用。Problems 中的行可点击定位到对应元素；关闭/切换/重载有未保存修改的文档会先弹出 Save / Discard / Cancel，磁盘文件被外部修改时面板顶部提示 Reload / Keep Local。
+8. 在场景中创建空对象 `HUD`，通过 Inspector 的组件添加入口加入 `UICanvasComponent`。把 `.nxml` 文件拖到 `Document` 引用字段，设置 `Render Mode` 为 `Screen Overlay`。
 9. 保存场景并进入 Play。Game View 上应出现与设计器画布一致的布局；需要脚本控制时给元素唯一名字，通过 Canvas API 查找。
 
 画布使用运行时 `UIDocument` / `UIElement` 的同一套布局引擎生成预览：文档 revision 变化时重建实例，
@@ -25,10 +25,9 @@
 
 编辑器提供 `UIDocumentDesigner` 面板，用于打开与编辑 UI 文档：
 
-- 打开文档后按 `UIDocument` 的定义构建元素树；
-- 选中节点后在属性区编辑布局、样式、文本与控件属性；
-- 文档模型与运行时实例分离，设计期修改不会直接改动运行中的 `UIDocumentInstance`；
-- 保存写回文档 JSON，刷新后重新实例化并递增代次。
+- 打开 NXML 文档时，设计器把源文件导入为 `VisualTreeAsset`，层级与属性编辑直接作用于资产节点。
+- 画布从资产副本实例化预览。引用的模板在预览中展开，保存时仍保留模板引用和属性覆盖。
+- 保存通过 NXML 写出器更新源文件；Cook 会将模板树嵌入 `VisualTreeAssetCodec` 资产，并按模板源文件哈希失效缓存，因此运行时不依赖原始 NXML 文件。
 
 设计模型的校验逻辑与运行时共用同一套解析代码，因此文档在设计器里能解析、在运行时也能解析；解析失败会给出带路径的诊断，而不是静默丢弃节点。
 

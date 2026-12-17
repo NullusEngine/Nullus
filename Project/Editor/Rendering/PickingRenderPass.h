@@ -4,9 +4,9 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
-#include <variant>
 #include <vector>
 
+#include <Rendering/Context/RenderFramePacket.h>
 #include <Rendering/Entities/Camera.h>
 
 #include <GameObject.h>
@@ -20,123 +20,143 @@
 #include "Rendering/DebugModelRenderer.h"
 #include "Rendering/PickingReadbackLifecycle.h"
 
-namespace NLS::Editor::Rendering
+namespace NLS::Editor
 {
 	/**
 	* Draw the scene for GameObject picking
 	*/
-	class PickingRenderPass : public NLS::Render::Core::ARenderPass
+	class PickingRenderPass : public NLS::Render::ARenderPass
 	{
 	public:
-		using PickingResult =
-			std::optional<
-            std::variant<Engine::GameObject*>
-			>;
+        /// @brief Completed sample. An empty pixel is distinct from a pending readback.
+        struct PickingSample
+        {
+            PickingPoint position;
+            Engine::GameObject* object = nullptr;
+        };
 
-		/**
-		* Constructor
-		* @param p_renderer
-		*/
-		PickingRenderPass(NLS::Render::Core::CompositeRenderer& p_renderer);
+        /**
+         * Constructor
+         * @param p_renderer
+         */
+        PickingRenderPass(NLS::Render::CompositeRenderer& p_renderer);
 
-		/**
-		* Return the picking result at the given position
-		* @param p_x
-		* @param p_y
-		*/
-		PickingResult PickAtRenderCoordinate(uint32_t p_x, uint32_t p_y);
+        /**
+         * @brief Resolves a scene pick, queuing at most one pixel block for the next submission.
+         * @param position Requested texture coordinate.
+         * @param kind Selects exact hover or tolerant click sampling.
+         * @return Completed sample at its original coordinate, or no value while waiting.
+         */
+        [[nodiscard]] std::optional<PickingSample> TryPickAtRenderCoordinate(
+            PickingPoint position, HitProxyPickingRequestKind kind);
         bool SupportsPickingReadback() const;
         bool HasReadablePickingFrame() const;
         uint64_t GetReadablePickingFrameSerial() const;
         uint64_t GetSubmittedPickingFrameSerial() const;
-        std::optional<NLS::Editor::Panels::HitProxyPickingSignature> GetReadablePickingFrameSignature() const;
-        std::optional<NLS::Editor::Panels::HitProxyPickingSignature> GetSubmittedPickingFrameSignature() const;
+        std::optional<NLS::Editor::HitProxyPickingSignature> GetReadablePickingFrameSignature() const;
+        std::optional<NLS::Editor::HitProxyPickingSignature> GetSubmittedPickingFrameSignature() const;
         bool CanResolvePickingRequest(
-            NLS::Editor::Panels::HitProxyPickingRequestKind requestKind,
+            NLS::Editor::HitProxyPickingRequestKind requestKind,
             uint64_t minimumReadablePickingFrameSerial,
-            const NLS::Editor::Panels::HitProxyPickingSignature& requestSignature) const;
-        const std::optional<NLS::Render::Context::RenderPassCommandInput>& GetPreparedThreadedPassInput() const;
-        std::optional<NLS::Render::Context::RenderPassCommandInput> ConsumePreparedThreadedPassInput();
+            const NLS::Editor::HitProxyPickingSignature& requestSignature) const;
+        const std::optional<NLS::Render::RenderPassCommandInput>& GetPreparedThreadedPassInput() const;
+        std::optional<NLS::Render::RenderPassCommandInput> ConsumePreparedThreadedPassInput();
         void DiscardUnpublishedPickingFrame();
 
 		bool ManagesOwnRenderPass() const override { return true; }
 
 	private:
-        void OnBeginFrame(const NLS::Render::Data::FrameDescriptor& p_frameDescriptor) override;
-        virtual void Draw(NLS::Render::Data::PipelineState p_pso) override;
+        void OnBeginFrame(const NLS::Render::FrameDescriptor& p_frameDescriptor) override;
+        virtual void Draw(NLS::Render::PipelineState p_pso) override;
         void PromotePendingFrameIfReadbackAvailable() const;
-        PickingResult DecodePickingResult(
-            const PickingReadbackLifecycle<Engine::SceneSystem::Scene>::Frame& frame,
-            const uint8_t (&pixel)[3]) const;
-        PickingResult DecodePickingPickId(
-            const PickingReadbackLifecycle<Engine::SceneSystem::Scene>::Frame& frame,
+        /// @brief Forgets an outstanding request without invalidating its render-thread destination.
+        void ResetPixelReadback();
+        /**
+         * @brief Looks up a live object in the registry attached to the readable image.
+         * @param frame Frame owning the ID mapping.
+         * @param pickId ID from the RGB readback.
+         * @return Live scene object, or null for background and expired objects.
+         */
+        Engine::GameObject* DecodePickingPickId(
+            const PickingReadbackLifecycle<Engine::Scene>::Frame& frame,
             uint32_t pickId) const;
         void ResetPickingFrameState();
-        PickingReadbackLifecycle<Engine::SceneSystem::Scene>::Frame BuildSubmittedReadbackFrame(
-            Engine::SceneSystem::Scene& scene,
+        PickingReadbackLifecycle<Engine::Scene>::Frame BuildSubmittedReadbackFrame(
+            Engine::Scene& scene,
             uint64_t serial,
             uint64_t readbackGeneration,
-            const NLS::Editor::Panels::HitProxyPickingSignature& signature) const;
-        NLS::Editor::Panels::HitProxyPickingSignature BuildCurrentPickingSignature(
-            Engine::SceneSystem::Scene& scene) const;
+            const NLS::Editor::HitProxyPickingSignature& signature) const;
+        NLS::Editor::HitProxyPickingSignature BuildCurrentPickingSignature(
+            Engine::Scene& scene) const;
         bool CanReuseReadablePickingFrameForSignature(
-            const NLS::Editor::Panels::HitProxyPickingSignature& signature) const;
-        bool RenderPickingScene(NLS::Render::Data::PipelineState p_pso);
-        std::optional<NLS::Render::Context::RenderPassCommandInput> BuildThreadedPassInput(
-            NLS::Render::Data::PipelineState p_pso,
+            const NLS::Editor::HitProxyPickingSignature& signature) const;
+        bool RenderPickingScene(NLS::Render::PipelineState p_pso);
+        std::optional<NLS::Render::RenderPassCommandInput> BuildThreadedPassInput(
+            NLS::Render::PipelineState p_pso,
             uint64_t readbackGeneration,
-            const NLS::Editor::Panels::HitProxyPickingSignature& pickingSignature);
+            const NLS::Editor::HitProxyPickingSignature& pickingSignature);
         bool TryReuseCapturedPickingDrawCommands(
-            const NLS::Editor::Panels::HitProxyPickingSignature& pickingSignature,
-            NLS::Render::Data::PipelineState p_pso,
+            const NLS::Editor::HitProxyPickingSignature& pickingSignature,
+            NLS::Render::PipelineState p_pso,
             bool usesVisibleDrawSources,
-            std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands);
+            std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands);
         void StoreCapturedPickingDrawCommands(
-            const NLS::Editor::Panels::HitProxyPickingSignature& pickingSignature,
-            NLS::Render::Data::PipelineState p_pso,
+            const NLS::Editor::HitProxyPickingSignature& pickingSignature,
+            NLS::Render::PipelineState p_pso,
             bool usesVisibleDrawSources,
-            const std::vector<NLS::Render::Context::RecordedDrawCommandInput>& drawCommands);
+            const std::vector<NLS::Render::RecordedDrawCommandInput>& drawCommands);
         bool TryReuseCachedPickingPixel(
-            const PickingReadbackLifecycle<Engine::SceneSystem::Scene>::Frame& frame,
+            const PickingReadbackLifecycle<Engine::Scene>::Frame& frame,
             uint64_t coordinateKey,
-            PickingResult& outResult);
+            Engine::GameObject*& outResult);
         void StoreCachedPickingPixel(
-            const PickingReadbackLifecycle<Engine::SceneSystem::Scene>::Frame& frame,
+            const PickingReadbackLifecycle<Engine::Scene>::Frame& frame,
             uint64_t coordinateKey,
             uint32_t pickId);
         void CapturePickableModels(
-            NLS::Render::Data::PipelineState p_pso,
-            Engine::SceneSystem::Scene& p_scene,
-            std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands);
-        void AppendPickableSprites(Engine::SceneSystem::Scene& scene,
-            NLS::Render::Context::RenderPassCommandInput& input);
+            NLS::Render::PipelineState p_pso,
+            Engine::Scene& p_scene,
+            std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands);
+        void AppendPickableSprites(Engine::Scene& scene,
+            NLS::Render::RenderPassCommandInput& input);
         void CapturePickableModelSources(
-            const std::vector<Engine::Rendering::ScenePickablePrimitiveDrawSource>& sources,
-            std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands);
+            const std::vector<Engine::ScenePickablePrimitiveDrawSource>& sources,
+            std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands);
         void CapturePickableCameras(
-            NLS::Render::Data::PipelineState p_pso,
-            Engine::SceneSystem::Scene& p_scene,
-            std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands);
+            NLS::Render::PipelineState p_pso,
+            Engine::Scene& p_scene,
+            std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands);
         void CapturePickableLights(
-            NLS::Render::Data::PipelineState p_pso,
-            Engine::SceneSystem::Scene& p_scene,
-            std::vector<NLS::Render::Context::RecordedDrawCommandInput>& outDrawCommands);
-        void DrawPickableModels(NLS::Render::Data::PipelineState p_pso, Engine::SceneSystem::Scene& p_scene);
+            NLS::Render::PipelineState p_pso,
+            Engine::Scene& p_scene,
+            std::vector<NLS::Render::RecordedDrawCommandInput>& outDrawCommands);
+        void DrawPickableModels(NLS::Render::PipelineState p_pso, Engine::Scene& p_scene);
         void DrawPickableModelSources(
-            const std::vector<Engine::Rendering::ScenePickablePrimitiveDrawSource>& sources);
-        void DrawPickableCameras(NLS::Render::Data::PipelineState p_pso, Engine::SceneSystem::Scene& p_scene);
-        void DrawPickableLights(NLS::Render::Data::PipelineState p_pso, Engine::SceneSystem::Scene& p_scene);
+            const std::vector<Engine::ScenePickablePrimitiveDrawSource>& sources);
+        void DrawPickableCameras(NLS::Render::PipelineState p_pso, Engine::Scene& p_scene);
+        void DrawPickableLights(NLS::Render::PipelineState p_pso, Engine::Scene& p_scene);
         uint32_t RegisterPickableGameObject(Engine::GameObject& actor);
         uint32_t RegisterPickableInstance(NLS::InstanceID instanceId);
 
 	private:
         DebugModelRenderer m_debugModelRenderer;
-        Engine::Rendering::SpriteSceneRenderer m_spritePickingRenderer;
-		NLS::Render::Buffers::Framebuffer m_gameObjectPickingFramebuffer;
-		NLS::Render::Resources::Material m_gameObjectPickingMaterial;
-        NLS::Render::Resources::Material m_lightMaterial;
-        mutable PickingReadbackLifecycle<Engine::SceneSystem::Scene> m_readbackLifecycle;
-        std::optional<NLS::Render::Context::RenderPassCommandInput> m_preparedThreadedPassInput;
+        Engine::SpriteSceneRenderer m_spritePickingRenderer;
+		NLS::Render::Framebuffer m_gameObjectPickingFramebuffer;
+		NLS::Render::Material m_gameObjectPickingMaterial;
+        NLS::Render::Material m_lightMaterial;
+        mutable PickingReadbackLifecycle<Engine::Scene> m_readbackLifecycle;
+
+        /// @brief Storage and source identity held until a submitted pixel block completes.
+        struct PendingPixelReadback
+        {
+            uint64_t serial;
+            HitProxyPickingRequestKind kind;
+            PickingRegion region;
+            std::shared_ptr<PickingRegion::Pixels> pixels;
+            std::shared_ptr<NLS::Render::PostSubmitTextureReadbackState> state;
+        };
+        std::optional<PendingPixelReadback> m_pendingPixelReadback;
+        std::optional<NLS::Render::RenderPassCommandInput> m_preparedThreadedPassInput;
         mutable std::vector<NLS::InstanceID> m_submittedPickRegistry;
         mutable std::unordered_map<NLS::InstanceID, uint32_t> m_submittedPickIds;
         uint64_t m_submittedPickingFrameSerial = 0u;
@@ -151,13 +171,13 @@ namespace NLS::Editor::Rendering
         {
             uint64_t deviceIdentity = 0u;
             uint64_t pipelineStateBits = 0u;
-            const NLS::Render::Resources::Shader* pickingShader = nullptr;
+            const NLS::Render::Shader* pickingShader = nullptr;
             uint64_t pickingShaderGeneration = 0u;
-            const NLS::Render::Resources::Shader* helperShader = nullptr;
+            const NLS::Render::Shader* helperShader = nullptr;
             uint64_t helperShaderGeneration = 0u;
             const void* colorAttachmentIdentity = nullptr;
-            const NLS::Render::Resources::Mesh* cameraHelperMesh = nullptr;
-            const NLS::Render::Resources::Mesh* lightHelperMesh = nullptr;
+            const NLS::Render::Mesh* cameraHelperMesh = nullptr;
+            const NLS::Render::Mesh* lightHelperMesh = nullptr;
             float lightBillboardScale = 0.0f;
             bool showCameras = true;
             bool showLights = true;
@@ -165,7 +185,7 @@ namespace NLS::Editor::Rendering
             bool operator==(const PickingCaptureGuards&) const = default;
         };
         PickingCaptureGuards BuildPickingCaptureGuards(
-            NLS::Render::Data::PipelineState p_pso) const;
+            NLS::Render::PipelineState p_pso) const;
 
         /**
          * Captured picking commands own immutable uniform-buffer snapshots. They
@@ -177,10 +197,10 @@ namespace NLS::Editor::Rendering
          */
         struct CapturedPickingDrawCommands
         {
-            NLS::Editor::Panels::HitProxyPickingSignature signature;
+            NLS::Editor::HitProxyPickingSignature signature;
             PickingCaptureGuards guards;
             bool usesVisibleDrawSources = false;
-            std::vector<NLS::Render::Context::RecordedDrawCommandInput> drawCommands;
+            std::vector<NLS::Render::RecordedDrawCommandInput> drawCommands;
             std::vector<NLS::InstanceID> pickRegistry;
             std::unordered_map<NLS::InstanceID, uint32_t> pickIds;
         };
@@ -193,7 +213,7 @@ namespace NLS::Editor::Rendering
          */
         struct CachedPickingPixels
         {
-            NLS::Editor::Panels::HitProxyPickingSignature signature;
+            NLS::Editor::HitProxyPickingSignature signature;
             PickingCaptureGuards guards;
             bool valid = false;
             std::unordered_map<uint64_t, uint32_t> pickIdsByCoordinate;

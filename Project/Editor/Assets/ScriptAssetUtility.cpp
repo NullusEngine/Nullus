@@ -1,5 +1,7 @@
 #include "Assets/ScriptAssetUtility.h"
 
+#include "Core/Filesystem/FileSystemQuery.h"
+
 #include "Assets/AssetMeta.h"
 
 #include <algorithm>
@@ -9,7 +11,7 @@
 #include <string_view>
 #include <vector>
 
-namespace NLS::Editor::Assets
+namespace NLS::Editor
 {
 namespace
 {
@@ -346,7 +348,7 @@ std::optional<NLS::Scripting::ScriptAsset> LoadScriptAsset(
         return std::nullopt;
 
     const auto absolutePath = ResolveProjectScriptPath(projectAssetsFolder, payload);
-    if (absolutePath.empty() || !std::filesystem::is_regular_file(absolutePath))
+    if (absolutePath.empty() || !NLS::Core::FilesystemQuery::IsRegularFile(absolutePath).value)
         return std::nullopt;
 
     std::ifstream input(absolutePath, std::ios::binary);
@@ -387,7 +389,7 @@ std::vector<NLS::Scripting::ScriptAsset> FindProjectScriptAssets(
     const std::filesystem::path& projectAssetsFolder)
 {
     std::vector<NLS::Scripting::ScriptAsset> scripts;
-    if (projectAssetsFolder.empty() || !std::filesystem::is_directory(projectAssetsFolder))
+    if (projectAssetsFolder.empty() || !NLS::Core::FilesystemQuery::IsDirectory(projectAssetsFolder).value)
         return scripts;
 
     std::error_code error;
@@ -411,10 +413,10 @@ std::vector<NLS::Scripting::ScriptAsset> FindProjectScriptAssets(
         if (!IsScriptAssetPath(absolutePath))
             continue;
 
-        const auto meta = NLS::Core::Assets::AssetMeta::Load(
-            NLS::Core::Assets::GetAssetMetaPath(absolutePath));
+        const auto meta = NLS::Core::AssetMeta::Load(
+            NLS::Core::GetAssetMetaPath(absolutePath));
         if (!meta.has_value() || !meta->id.IsValid() ||
-            meta->assetType != NLS::Core::Assets::AssetType::Script)
+            meta->assetType != NLS::Core::AssetType::Script)
         {
             continue;
         }
@@ -428,7 +430,7 @@ std::vector<NLS::Scripting::ScriptAsset> FindProjectScriptAssets(
             editorPath,
             meta->id,
             {},
-            NLS::Core::Assets::ArtifactType::Unknown,
+            NLS::Core::ArtifactType::Unknown,
             false,
             true);
         if (auto asset = LoadScriptAsset(projectAssetsFolder, payload); asset.has_value())
@@ -445,3 +447,5 @@ std::vector<NLS::Scripting::ScriptAsset> FindProjectScriptAssets(
     return scripts;
 }
 }
+
+

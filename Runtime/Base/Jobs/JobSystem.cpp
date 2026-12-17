@@ -1,6 +1,7 @@
 #include "Jobs/JobSystem.h"
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <condition_variable>
 #include <limits>
@@ -17,7 +18,7 @@
 #include "Jobs/JobSafety.h"
 #include "Threading/ExecutionThreadBudget.h"
 
-namespace NLS::Base::Jobs
+namespace NLS::Base
 {
 namespace
 {
@@ -31,6 +32,9 @@ namespace
     uint32_t g_workerCount = 0u;
     bool g_diagnosticsEnabled = false;
     std::shared_ptr<JobQueue> g_jobQueue;
+    // A worker's own queue stays alive until it exits and is joined. This is an
+    // identity/admission gate only; readers never dereference the atomic pointer.
+    std::atomic<JobQueue*> g_acceptingForegroundQueue {nullptr};
 
     struct TerminalStatusKey
     {
@@ -106,7 +110,7 @@ namespace
     uint32_t ResolveHardwareConcurrency()
     {
         const uint32_t hardwareWorkers = std::thread::hardware_concurrency();
-        return hardwareWorkers == 0u ? Threading::kFallbackHardwareConcurrency : hardwareWorkers;
+        return hardwareWorkers == 0u ? kFallbackHardwareConcurrency : hardwareWorkers;
     }
 
     uint32_t ClampResolvedWorkerCount(const uint32_t resolvedWorkerCount)
@@ -126,7 +130,7 @@ namespace
     uint32_t ResolveForegroundWorkerCount(const uint32_t requestedWorkerCount)
     {
         if (requestedWorkerCount == kAutoJobWorkerCount)
-            return ClampResolvedWorkerCount(Threading::ResolveExecutionPoolBudget(ResolveHardwareConcurrency()).jobsForegroundWorkerCount);
+            return ClampResolvedWorkerCount(ResolveExecutionPoolBudget(ResolveHardwareConcurrency()).jobsForegroundWorkerCount);
 
         return ClampResolvedWorkerCount(requestedWorkerCount);
     }
@@ -138,7 +142,7 @@ namespace
     uint32_t ResolveBackgroundWorkerCount(const uint32_t requestedWorkerCount)
     {
         if (requestedWorkerCount == kAutoJobWorkerCount)
-            return ClampResolvedWorkerCount(Threading::ResolveExecutionPoolBudget(ResolveHardwareConcurrency()).jobsBackgroundWorkerCount);
+            return ClampResolvedWorkerCount(ResolveExecutionPoolBudget(ResolveHardwareConcurrency()).jobsBackgroundWorkerCount);
 
         return ClampResolvedWorkerCount(requestedWorkerCount);
     }
@@ -189,8 +193,8 @@ namespace
         if (IsDefaultHandle(handle))
             return JobCompletionStatus::Succeeded;
 
-        if (Internal::IsBackgroundJobHandle(handle))
-            return Internal::GetBackgroundJobCompletionStatus(handle);
+        if (IsBackgroundJobHandle(handle))
+            return GetBackgroundJobCompletionStatus(handle);
 
         auto queue = GetJobQueueSnapshot();
         return queue != nullptr ? queue->GetCompletionStatus(handle) : JobCompletionStatus::Unknown;
@@ -202,7 +206,7 @@ namespace
         {
             if (desc.function == nullptr)
             {
-                Internal::RecordJobViolation(
+                RecordJobViolation(
                     JobViolationKind::NullCallback,
                     0u,
                     "Parallel-for scheduling received a null callback.");
@@ -211,7 +215,7 @@ namespace
         }
         if (desc.iterationCount > static_cast<uint32_t>(std::numeric_limits<int>::max()))
         {
-            Internal::RecordJobViolation(
+            RecordJobViolation(
                 JobViolationKind::InvalidHandle,
                 desc.iterationCount,
                 "Parallel-for iteration count exceeds the native range planner limit.");
@@ -219,7 +223,7 @@ namespace
         }
         if (desc.batchSize > static_cast<uint32_t>(std::numeric_limits<int>::max()))
         {
-            Internal::RecordJobViolation(
+            RecordJobViolation(
                 JobViolationKind::InvalidHandle,
                 desc.batchSize,
                 "Parallel-for batch size exceeds the native range planner limit.");
@@ -229,7 +233,7 @@ namespace
         auto queue = GetAcceptingJobQueueSnapshot();
         if (queue == nullptr)
         {
-            Internal::RecordJobViolation(
+            RecordJobViolation(
                 JobViolationKind::ShutdownSchedulingRejected,
                 0u,
                 "Parallel-for scheduling was rejected because the JobSystem is not accepting work.");
@@ -362,7 +366,7 @@ namespace
             g_diagnosticsEnabled = false;
             return false;
         }
-        if (!Internal::StartBackgroundJobQueue(resolvedBackgroundWorkerCount, config.maxPendingJobCount))
+        if (!StartBackgroundJobQueue(resolvedBackgroundWorkerCount, config.maxPendingJobCount))
         {
             jobQueue->Shutdown(JobSystemShutdownMode::Immediate);
             g_diagnosticsEnabled = false;
@@ -371,8 +375,9 @@ namespace
         g_workerCount = resolvedWorkerCount;
         g_jobQueue = std::move(jobQueue);
         g_initialized = true;
+        g_acceptingForegroundQueue.store(g_jobQueue.get(), std::memory_order_release);
         g_deferredShutdownMode = JobSystemShutdownMode::DrainAcceptedWork;
-        Internal::SetJobDiagnosticsRuntimeState(true, g_workerCount, g_diagnosticsEnabled);
+        SetJobDiagnosticsRuntimeState(true, g_workerCount, g_diagnosticsEnabled);
         return true;
     }
 
@@ -383,10 +388,10 @@ namespace
     {
         if (queue != nullptr)
             queue->StopAcceptingWork();
-        Internal::StopAcceptingBackgroundJobQueue();
+        StopAcceptingBackgroundJobQueue();
         if (mode == JobSystemShutdownMode::DrainAcceptedWork && queue != nullptr)
             queue->KickAllPending();
-        Internal::ShutdownBackgroundJobQueue(mode);
+        ShutdownBackgroundJobQueue(mode);
         if (queue != nullptr)
             queue->Shutdown(mode);
         {
@@ -395,7 +400,7 @@ namespace
             g_workerCount = 0u;
             g_diagnosticsEnabled = false;
             g_jobQueue.reset();
-            Internal::SetJobDiagnosticsRuntimeState(false, 0u, diagnosticsWereEnabled);
+            SetJobDiagnosticsRuntimeState(false, 0u, diagnosticsWereEnabled);
             g_shutdownInProgress = false;
         }
         g_jobSystemLifecycleChanged.notify_all();
@@ -411,7 +416,7 @@ bool TryInitializeJobSystem(const JobSystemConfig& config)
     // Claim that existing pool, without creating or configuring another one.
     if (!g_initialized && !InitializeJobSystemLocked(config))
         return false;
-    Internal::SetMainThreadContinuationOwner(std::this_thread::get_id());
+    SetMainThreadContinuationOwner(std::this_thread::get_id());
     g_explicitOwner = true;
     return true;
 }
@@ -424,16 +429,16 @@ bool InitializeJobSystem(const JobSystemConfig& config)
     if (!g_initialized && !InitializeJobSystemLocked(config))
         return false;
     if (!g_explicitOwner)
-        Internal::SetMainThreadContinuationOwner(std::this_thread::get_id());
+        SetMainThreadContinuationOwner(std::this_thread::get_id());
     g_explicitOwner = true;
     return true;
 }
 
 void ShutdownJobSystem(const JobSystemShutdownMode mode)
 {
-    if (Internal::IsExecutingJobWorkerThread())
+    if (IsExecutingJobWorkerThread())
     {
-        Internal::RecordJobViolation(
+        RecordJobViolation(
             JobViolationKind::ShutdownSchedulingRejected,
             0u,
             "ShutdownJobSystem cannot be called from a JobSystem worker callback.");
@@ -454,6 +459,7 @@ void ShutdownJobSystem(const JobSystemShutdownMode mode)
         if (g_schedulerLeaseCount != 0u)
             return;
         g_shutdownInProgress = true;
+        g_acceptingForegroundQueue.store(nullptr, std::memory_order_release);
         queue = g_jobQueue;
         diagnosticsWereEnabled = g_diagnosticsEnabled;
     }
@@ -462,9 +468,9 @@ void ShutdownJobSystem(const JobSystemShutdownMode mode)
 
 void DrainAcceptedJobs(const std::function<void()>& pump)
 {
-    if (Internal::IsExecutingJobWorkerThread() || !Internal::IsMainThreadContinuationOwner())
+    if (IsExecutingJobWorkerThread() || !IsMainThreadContinuationOwner())
     {
-        Internal::RecordJobViolation(JobViolationKind::SyncWaitDisallowed, 0u,
+        RecordJobViolation(JobViolationKind::SyncWaitDisallowed, 0u,
             "DrainAcceptedJobs must be called by a lifecycle owner outside job callbacks.");
         return;
     }
@@ -475,12 +481,12 @@ void DrainAcceptedJobs(const std::function<void()>& pump)
             pump();
         if (queue != nullptr)
             queue->KickAllPending();
-        Internal::PollBackgroundDependencies();
+        PollBackgroundDependencies();
         DrainMainThreadContinuations();
         const uint64_t foregroundBoundary = queue != nullptr ? queue->GetAcceptedWorkBoundary() : 0u;
-        const uint64_t backgroundBoundary = Internal::GetBackgroundAcceptedWorkBoundary();
+        const uint64_t backgroundBoundary = GetBackgroundAcceptedWorkBoundary();
         const bool foregroundComplete = queue == nullptr || queue->IsAcceptedWorkComplete(foregroundBoundary);
-        const bool backgroundComplete = Internal::IsBackgroundAcceptedWorkComplete(backgroundBoundary);
+        const bool backgroundComplete = IsBackgroundAcceptedWorkComplete(backgroundBoundary);
         if (foregroundComplete && backgroundComplete)
         {
             DrainMainThreadContinuations();
@@ -490,7 +496,7 @@ void DrainAcceptedJobs(const std::function<void()>& pump)
             // continuations. A stable pair of boundaries proves that neither
             // queue published into the other during the completion checks.
             if ((queue == nullptr || queue->GetAcceptedWorkBoundary() == foregroundBoundary) &&
-                Internal::GetBackgroundAcceptedWorkBoundary() == backgroundBoundary)
+                GetBackgroundAcceptedWorkBoundary() == backgroundBoundary)
                 break;
         }
         if (queue == nullptr || !queue->ExecuteOneJob())
@@ -517,7 +523,7 @@ uint32_t GetBackgroundJobWorkerCount()
         if (!g_initialized || g_shutdownInProgress)
             return 0u;
     }
-    return Internal::GetBackgroundJobWorkerCount();
+    return GetBackgroundQueueWorkerCount();
 }
 
 bool ExecuteOneJobQueueJob()
@@ -531,7 +537,7 @@ JobHandle ScheduleJob(const JobScheduleDesc& desc)
     auto queue = GetAcceptingJobQueueSnapshot();
     if (queue == nullptr)
     {
-        Internal::RecordJobViolation(
+        RecordJobViolation(
             JobViolationKind::ShutdownSchedulingRejected,
             0u,
             "Job scheduling was rejected because the JobSystem is not accepting work.");
@@ -546,7 +552,7 @@ JobHandle ScheduleJobDepends(const JobScheduleDesc& desc, const JobHandle depend
     auto queue = GetAcceptingJobQueueSnapshot();
     if (queue == nullptr)
     {
-        Internal::RecordJobViolation(
+        RecordJobViolation(
             JobViolationKind::ShutdownSchedulingRejected,
             0u,
             "Dependent job scheduling was rejected because the JobSystem is not accepting work.");
@@ -567,7 +573,7 @@ JobHandle ScheduleDifferentJobsConcurrent(
     auto queue = GetAcceptingJobQueueSnapshot();
     if (queue == nullptr)
     {
-        Internal::RecordJobViolation(
+        RecordJobViolation(
             JobViolationKind::ShutdownSchedulingRejected,
             0u,
             "Concurrent job scheduling was rejected because the JobSystem is not accepting work.");
@@ -619,37 +625,37 @@ JobHandle ScheduleJobForEach(const JobForEachDesc& desc)
 void Complete(JobHandle& handle)
 {
     CompleteNoClear(handle);
-    const auto status = Internal::GetJobCompletionStatus(handle);
+    const auto status = GetJobCompletionStatus(handle);
     if (IsDefaultHandle(handle) || IsTerminalStatus(status) || status == JobCompletionStatus::Unknown)
         handle = {};
 }
 
 void CompleteNoClear(const JobHandle handle)
 {
-    const auto currentStatus = Internal::GetJobCompletionStatus(handle);
+    const auto currentStatus = GetJobCompletionStatus(handle);
     if (!IsDefaultHandle(handle) &&
         IsJobSyncWaitDisallowedForCurrentThread() &&
         currentStatus == JobCompletionStatus::Pending)
     {
-        Internal::RecordJobViolation(
+        RecordJobViolation(
             JobViolationKind::SyncWaitDisallowed,
             handle.id,
             "Synchronous job completion is disallowed in the current scope.");
         return;
     }
 
-    if (Internal::IsCurrentJobWorkerHandle(handle))
+    if (IsCurrentJobWorkerHandle(handle))
     {
-        Internal::RecordJobViolation(
+        RecordJobViolation(
             JobViolationKind::SyncWaitDisallowed,
             handle.id,
             "A job callback cannot synchronously wait for its own job handle.");
         return;
     }
 
-    if (Internal::IsBackgroundJobHandle(handle))
+    if (IsBackgroundJobHandle(handle))
     {
-        Internal::CompleteBackgroundJob(handle);
+        CompleteBackgroundJob(handle);
         return;
     }
 
@@ -658,7 +664,7 @@ void CompleteNoClear(const JobHandle handle)
     {
         if (!queue->IsKnownHandle(handle))
         {
-            Internal::RecordJobViolation(
+            RecordJobViolation(
                 JobViolationKind::StaleHandle,
                 handle.id,
                 "Completion received an unknown or stale foreground job handle.");
@@ -667,7 +673,7 @@ void CompleteNoClear(const JobHandle handle)
     }
     else if (!IsDefaultHandle(handle))
     {
-        Internal::RecordJobViolation(
+        RecordJobViolation(
             JobViolationKind::StaleHandle,
             handle.id,
             "Completion received a foreground job handle after queue shutdown.");
@@ -688,13 +694,13 @@ bool IsCompleted(const JobHandle handle)
     if (IsDefaultHandle(handle))
         return true;
 
-    if (Internal::IsBackgroundJobHandle(handle))
-        return Internal::IsBackgroundJobCompleted(handle);
+    if (IsBackgroundJobHandle(handle))
+        return IsBackgroundJobCompleted(handle);
 
     auto queue = GetJobQueueSnapshot();
     if (queue == nullptr)
     {
-        Internal::RecordJobViolation(
+        RecordJobViolation(
             JobViolationKind::StaleHandle,
             handle.id,
             "Completion query received a foreground job handle after queue shutdown.");
@@ -703,23 +709,23 @@ bool IsCompleted(const JobHandle handle)
 
     if (!queue->IsKnownHandle(handle))
     {
-        Internal::RecordJobViolation(
+        RecordJobViolation(
             JobViolationKind::StaleHandle,
             handle.id,
             "Completion query received an unknown or stale foreground job handle.");
     }
-    Internal::KickPendingJobForBatch(handle);
+    KickPendingJobForBatch(handle);
     return queue->IsCompleted(handle);
 }
 
 JobCompletionStatus GetCompletionStatus(const JobHandle handle)
 {
-    return Internal::GetJobCompletionStatus(handle);
+    return GetJobCompletionStatus(handle);
 }
 
 bool RequestCancel(const JobHandle handle)
 {
-    if (IsDefaultHandle(handle) || Internal::IsBackgroundJobHandle(handle))
+    if (IsDefaultHandle(handle) || IsBackgroundJobHandle(handle))
         return false;
     auto queue = GetJobQueueSnapshot();
     return queue != nullptr && queue->RequestCancel(handle);
@@ -727,7 +733,7 @@ bool RequestCancel(const JobHandle handle)
 
 bool IsCancellationRequested(const JobHandle handle)
 {
-    if (IsDefaultHandle(handle) || Internal::IsBackgroundJobHandle(handle))
+    if (IsDefaultHandle(handle) || IsBackgroundJobHandle(handle))
         return false;
     auto queue = GetJobQueueSnapshot();
     return queue != nullptr && queue->IsCancellationRequested(handle);
@@ -737,15 +743,15 @@ void ClearWithoutSync(JobHandle& handle)
 {
     if (!IsDefaultHandle(handle))
     {
-        Internal::RecordJobViolation(
+        RecordJobViolation(
             JobViolationKind::ClearedWithoutSync,
             handle.id,
             "Job handle was cleared without waiting for completion.");
     }
 
-    if (Internal::IsBackgroundJobHandle(handle))
+    if (IsBackgroundJobHandle(handle))
     {
-        Internal::ClearBackgroundJob(handle);
+        ClearBackgroundJob(handle);
         handle = {};
         return;
     }
@@ -761,7 +767,7 @@ bool HasBeenSynced(const JobHandle handle)
     if (IsDefaultHandle(handle))
         return true;
 
-    return IsTerminalStatus(Internal::GetJobCompletionStatus(handle));
+    return IsTerminalStatus(GetJobCompletionStatus(handle));
 }
 
 #if defined(NLS_ENABLE_TEST_HOOKS)
@@ -770,6 +776,7 @@ void ResetJobSystemForTesting()
     std::shared_ptr<JobQueue> queue;
     {
         std::lock_guard lock(g_jobSystemMutex);
+        g_acceptingForegroundQueue.store(nullptr, std::memory_order_release);
         queue = std::move(g_jobQueue);
         g_initialized = false;
         g_workerCount = 0u;
@@ -780,16 +787,16 @@ void ResetJobSystemForTesting()
     }
     if (queue != nullptr)
         queue->StopAcceptingWork();
-    Internal::StopAcceptingBackgroundJobQueue();
+    StopAcceptingBackgroundJobQueue();
 
     if (queue != nullptr)
         queue->Shutdown(JobSystemShutdownMode::Immediate);
-    Internal::ShutdownBackgroundJobQueue(JobSystemShutdownMode::Immediate);
+    ShutdownBackgroundJobQueue(JobSystemShutdownMode::Immediate);
 #if defined(NLS_ENABLE_TEST_HOOKS)
-    Internal::ResetBackgroundJobQueueForTesting();
+    ResetBackgroundJobQueueForTesting();
 #endif
-    Internal::ClearBackgroundJobRetiredHistory();
-    Internal::ClearJobTerminalStatusesForTesting();
+    ClearBackgroundJobRetiredHistory();
+    ClearJobTerminalStatusesForTesting();
 
     std::lock_guard lock(g_jobSystemMutex);
     g_jobQueue.reset();
@@ -797,10 +804,15 @@ void ResetJobSystemForTesting()
 }
 #endif
 
-namespace Internal
-{
     bool DispatchJob(const JobScheduleDesc& desc, const bool tailContinuation)
     {
+        if (tailContinuation)
+        {
+            auto* const workerQueue = JobQueue::GetCurrentSingleWorkerQueue();
+            if (workerQueue != nullptr &&
+                workerQueue == g_acceptingForegroundQueue.load(std::memory_order_acquire))
+                return workerQueue->DispatchJob(desc, tailContinuation);
+        }
         auto queue = GetAcceptingJobQueueSnapshot();
         return queue != nullptr && queue->DispatchJob(desc, tailContinuation);
     }
@@ -835,6 +847,7 @@ namespace Internal
             if (g_schedulerLeaseCount != 0u || g_explicitOwner || !g_initialized)
                 return;
             g_shutdownInProgress = true;
+            g_acceptingForegroundQueue.store(nullptr, std::memory_order_release);
             queue = g_jobQueue;
             diagnosticsWereEnabled = g_diagnosticsEnabled;
             mode = g_deferredShutdownMode;
@@ -854,6 +867,7 @@ namespace Internal
                 catch (...)
                 {
                     g_shutdownInProgress = false;
+                    g_acceptingForegroundQueue.store(g_jobQueue.get(), std::memory_order_release);
                     RecordJobViolation(JobViolationKind::ShutdownSchedulingRejected, 0u,
                         "Could not create the final scheduler join owner; call ShutdownJobSystem from the lifecycle owner.");
                     g_jobSystemLifecycleChanged.notify_all();
@@ -1194,5 +1208,4 @@ namespace Internal
 
         return false;
     }
-}
 }

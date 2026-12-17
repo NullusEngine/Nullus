@@ -6,7 +6,7 @@
 
 #include "Undo/EditorUndoService.h"
 
-namespace NLS::Editor::Undo
+namespace NLS::Editor
 {
 // Editor commands may only mutate durable editor state while the global undo
 // service is applying, previewing, or cancelling that mutation. The context is
@@ -58,11 +58,11 @@ private:
 // Use this at editor-side scene and filesystem mutation gateways. It is
 // intentionally Debug-only: release builds retain no assertion overhead.
 void AssertEditorUndoMutationContext(std::string_view operation);
-} // namespace NLS::Editor::Undo
+} // namespace NLS::Editor
 
 #if !defined(NDEBUG)
 #define NLS_EDITOR_UNDO_REQUIRE_MUTATION_CONTEXT(operation) \
-    ::NLS::Editor::Undo::AssertEditorUndoMutationContext(operation)
+    ::NLS::Editor::AssertEditorUndoMutationContext(operation)
 #else
 #define NLS_EDITOR_UNDO_REQUIRE_MUTATION_CONTEXT(operation) ((void)0)
 #endif

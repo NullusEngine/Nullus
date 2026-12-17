@@ -1,4 +1,6 @@
 #include "EditorDebugEndpoint.h"
+#include "Core/Filesystem/FileSystem.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 #include "Profiling/Profiler.h"
 
 #include <algorithm>
@@ -23,7 +25,7 @@
 #include <unistd.h>
 #endif
 
-namespace NLS::Editor::Debugging
+namespace NLS::Editor
 {
 namespace
 {
@@ -94,7 +96,7 @@ std::string MakeSessionId(const std::string& projectId, const uint32_t processId
 std::string FileStamp(const std::filesystem::path& path)
 {
     std::error_code error;
-    if (!std::filesystem::is_regular_file(path, error))
+    if (!NLS::Core::FilesystemQuery::IsRegularFile(path).value)
         return {};
     const auto size = std::filesystem::file_size(path, error);
     if (error)
@@ -204,10 +206,11 @@ bool EditorDebugEndpoint::AcquireInstanceLock(std::string& errorMessage)
 #else
     std::error_code error;
     const auto lockPath = m_projectRoot / "Library" / "IDE" / "Editor.lock";
-    std::filesystem::create_directories(lockPath.parent_path(), error);
-    if (error)
+    std::string directoryDiagnostics;
+    if (!lockPath.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(lockPath.parent_path().string(), &directoryDiagnostics))
+
     {
-        errorMessage = "Unable to create the project Editor lock directory: " + error.message();
+        errorMessage = "Unable to create the project Editor lock directory: " + directoryDiagnostics;
         return false;
     }
     const auto descriptor = ::open(lockPath.c_str(), O_CREAT | O_RDWR, 0600);
@@ -251,8 +254,9 @@ void EditorDebugEndpoint::ReleaseInstanceLock()
 bool EditorDebugEndpoint::WriteInstanceRecord(std::string& errorMessage) const
 {
     std::error_code error;
-    std::filesystem::create_directories(m_instanceRecordPath.parent_path(), error);
-    if (error)
+std::string directoryDiagnostics2;
+    if (!m_instanceRecordPath.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(m_instanceRecordPath.parent_path().string(), &directoryDiagnostics2))
+
     {
         errorMessage = "Unable to create the project debug workspace: " + error.message();
         return false;
@@ -289,7 +293,7 @@ bool EditorDebugEndpoint::WriteInstanceRecord(std::string& errorMessage) const
 void EditorDebugEndpoint::RemoveInstanceRecord() const
 {
     std::error_code error;
-    auto record = std::filesystem::exists(m_instanceRecordPath, error)
+    auto record = NLS::Core::FilesystemQuery::Exists(m_instanceRecordPath).value
         ? std::ifstream(m_instanceRecordPath, std::ios::binary)
         : std::ifstream{};
     if (record)
@@ -298,7 +302,8 @@ void EditorDebugEndpoint::RemoveInstanceRecord() const
         if (!value.is_discarded() && value.value("processId", 0u) == m_info.processId &&
             value.value("processStartTime", 0ull) == m_info.processStartTime)
         {
-            std::filesystem::remove(m_instanceRecordPath, error);
+            // Stale-record cleanup; the endpoint is shutting down and cannot act on a refusal.
+            (void)NLS::Core::GetFileSystem().Delete(m_instanceRecordPath.string(), /*recurse=*/false);
         }
     }
 }
@@ -345,13 +350,15 @@ bool EditorDebugEndpoint::Start(
     }
 #else
     std::error_code error;
-    std::filesystem::create_directories(m_instanceRecordPath.parent_path(), error);
-    if (error)
+std::string directoryDiagnostics3;
+    if (!m_instanceRecordPath.parent_path().empty() && !NLS::Core::GetFileSystem().CreatePath(m_instanceRecordPath.parent_path().string(), &directoryDiagnostics3))
+
     {
         errorMessage = "Unable to create the Editor debug socket directory: " + error.message();
         return false;
     }
-    std::filesystem::remove(m_info.endpoint, error);
+    // The socket path is stale by definition here; a refusal to remove it is reported by the bind below.
+    (void)NLS::Core::GetFileSystem().Delete(m_info.endpoint.string(), /*recurse=*/false);
     m_serverHandle = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (m_serverHandle < 0)
     {
@@ -387,7 +394,7 @@ bool EditorDebugEndpoint::Start(
         ::close(m_serverHandle);
         m_serverHandle = -1;
         std::error_code removeError;
-        std::filesystem::remove(m_info.endpoint, removeError);
+        (void)NLS::Core::GetFileSystem().Delete(m_info.endpoint.string(), /*recurse=*/false);;
 #endif
         return false;
     }
@@ -438,7 +445,7 @@ void EditorDebugEndpoint::Stop()
         m_serverHandle = -1;
     }
     std::error_code error;
-    std::filesystem::remove(m_info.endpoint, error);
+    (void)NLS::Core::GetFileSystem().Delete(m_info.endpoint.string(), /*recurse=*/false);;
 #endif
     {
         std::lock_guard lock(m_queueMutex);

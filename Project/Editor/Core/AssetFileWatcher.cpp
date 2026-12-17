@@ -1,4 +1,5 @@
 #include "Core/AssetFileWatcher.h"
+#include "Core/Filesystem/FileSystemQuery.h"
 #include "Profiling/Profiler.h"
 #include <atomic>
 
@@ -21,7 +22,7 @@
 #include <CoreServices/CoreServices.h>
 #endif
 
-namespace NLS::Editor::Core
+namespace NLS::Editor
 {
 namespace
 {
@@ -64,7 +65,7 @@ struct AssetFileWatcher::Impl
     bool Start(const std::filesystem::path& watchRoot)
     {
         Stop();
-        if (watchRoot.empty() || !std::filesystem::exists(watchRoot) || !std::filesystem::is_directory(watchRoot))
+        if (watchRoot.empty() || !NLS::Core::FilesystemQuery::Exists(watchRoot).value || !NLS::Core::FilesystemQuery::IsDirectory(watchRoot).value)
             return false;
 
         root = watchRoot;
@@ -480,4 +481,4 @@ bool AssetFileWatcher::IsReady() const
 {
     return m_impl->ready;
 }
-} // namespace NLS::Editor::Core
+} // namespace NLS::Editor

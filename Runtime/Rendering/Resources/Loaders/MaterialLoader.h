@@ -2,12 +2,16 @@
 
 #include <filesystem>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "Assets/ArtifactLoadTelemetry.h"
+#include "Rendering/Assets/MaterialAsset.h"
 #include "Rendering/Resources/Material.h"
 
-namespace NLS::Render::Resources::Loaders
+namespace NLS::Core { struct SerializedFileMetadata; }
+
+namespace NLS::Render
 {
 /**
  * Handle the Texture creation and destruction
@@ -25,8 +29,11 @@ public:
         // Stable runtime-manifest resolutions. When present, loading requires no
         // source ShaderLab file, source .meta or editor ArtifactDB.
         std::vector<std::string> shaderPassArtifactPaths;
-        NLS::Core::Assets::ArtifactLoadTelemetryStage shaderPassLoadTelemetryStage =
-            NLS::Core::Assets::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialShaderPassLoad;
+        NLS::Core::ArtifactLoadTelemetryStage shaderPassLoadTelemetryStage =
+            NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPumpMaterialShaderPassLoad;
+        std::vector<Shader*> resolvedShaderPasses;
+        std::unordered_map<std::string, Texture2D*> resolvedTextures;
+        std::unordered_map<std::string, std::shared_ptr<TextureCube>> resolvedCubeTextures;
     };
 
     /**
@@ -40,10 +47,19 @@ public:
      */
     static Material* Create(const std::string& p_path);
     static Material* Create(const std::string& p_path, const LoadOptions& options);
+    static std::shared_ptr<MaterialAsset> ReadArtifact(
+        const std::string& path, const LoadOptions& options,
+        std::string* error = nullptr, size_t* payloadBytes = nullptr);
+    static Material* CreateFromDefinition(
+        const std::string& path, const MaterialAsset& asset, const LoadOptions& options);
     static Material* CreateFromSerializedPayload(
         const std::string& p_path,
         const std::string& p_xml,
-        const LoadOptions& options);
+        const LoadOptions& options, const Core::SerializedFileMetadata* metadata = nullptr);
+    static Material* CreateFromAsset(
+        const std::string& path, const MaterialAsset& asset,
+        const ResolvedMaterialAsset& resolved, const LoadOptions& options,
+        const Core::SerializedFileMetadata* metadata = nullptr);
     static std::vector<std::string> ResolveShaderLabPassArtifactPaths(
         const std::string& materialPath,
         const std::string& shaderSourcePath,
@@ -52,7 +68,6 @@ public:
         const std::string& materialPath,
         const std::string& shaderSourcePath,
         const LoadOptions& options);
-    static std::string ReadSerializedPayload(const std::string& p_path);
 
     // Result-reporting variants used by editor workflows. The existing void
     // entry points remain for callers that do not need to react to failures.
@@ -81,4 +96,4 @@ public:
      */
     static bool Destroy(Material*& p_material);
 };
-} // namespace NLS::Render::Resources::Loaders
+} // namespace NLS::Render

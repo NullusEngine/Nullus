@@ -93,6 +93,8 @@ The Asset Browser provides:
 
 Thumbnails are generated per type: textures, material spheres, model previews, Prefab previews, and a generic icon. A generation failure records a reason and falls back to the type icon instead of leaving a blank entry.
 
+When you browse an imported FBX or glTF model in the grid, the editor loads the meshes and materials for its preview over multiple frames. You can preview the model without placing it in the scene. For large models, the type icon may appear first. The preview replaces it automatically when ready. Expand the model and scroll to its material subassets to see each material on a sphere.
+
 A preview request is scheduled when a previewable object appears in the Project grid. Expand a model to request previews of its visible children. List rows prefer existing icons. Native asset producers can set `AssetObjectRecord::thumbnail` to a shared `AssetThumbnailComposedImage` with packed RGBA8 pixels for `AssetDatabase::CreateAsset` or `AssetDatabase::AddObjectToAsset`. A supplied image enters the browser cache after publication. Omitting it leaves preview generation to the browser.
 
 ## Import flow

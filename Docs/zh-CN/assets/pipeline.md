@@ -75,6 +75,8 @@ Asset Browser 提供：
 
 缩略图按类型生成：纹理、材质球、模型预览、Prefab 预览与通用图标。生成失败时会记录原因并回退到类型图标，而不是留下空白项。
 
+在网格中浏览已导入的 FBX 或 glTF 模型时，编辑器会分帧加载预览需要的网格和材质。无需将模型拖入场景。大型模型首次显示时可能先出现类型图标，预览完成后会自动替换。展开模型并滚动到材质子资产，可以看到带有该材质的完整球体。
+
 预览请求由项目窗口按需发起。展开模型后，网格视图为可见子资产请求缩略图，列表优先显示已有图标。原生资产生产者调用 `AssetDatabase::CreateAsset` 或 `AssetDatabase::AddObjectToAsset` 时，可将 `AssetObjectRecord::thumbnail` 设为持有紧密排列 RGBA8 像素的 `AssetThumbnailComposedImage` 共享指针。提供的图片在资产发布后进入浏览器缓存，省略时由浏览器按需生成。
 
 ## 导入流程

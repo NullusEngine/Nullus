@@ -337,6 +337,7 @@ struct AsyncMeshArtifactRequest
 {
     const MeshManager* owner = nullptr;
     std::string path;
+    // ResolveArtifactResourcePath normalizes the path once before it enters the async tables.
     std::string realPath;
     std::optional<std::filesystem::file_time_type> writeTime;
     std::shared_ptr<std::atomic_bool> cancelled = std::make_shared<std::atomic_bool>(false);
@@ -407,13 +408,6 @@ std::optional<std::filesystem::file_time_type> TryGetLastWriteTime(const std::st
     return writeTime;
 }
 
-bool ArtifactPathMatchesResolvedPath(
-    const std::string& candidateRealPath,
-    const std::string& targetRealPath)
-{
-    return NormalizeResolvedArtifactPath(candidateRealPath) == NormalizeResolvedArtifactPath(targetRealPath);
-}
-
 MeshManager::Mesh* FindCachedMeshByEquivalentArtifactPath(
     MeshManager& manager,
     const std::string& realPath)
@@ -434,9 +428,7 @@ auto FindAsyncMeshRequestByEquivalentArtifactPath(
         requests.end(),
         [&manager, &path, &realPath](const auto& entry)
         {
-            return entry.second.owner == &manager &&
-                (entry.first.path == path ||
-                 ArtifactPathMatchesResolvedPath(entry.second.realPath, realPath));
+            return entry.second.owner == &manager && (entry.first.path == path || entry.second.realPath == realPath);
         });
 }
 
@@ -453,9 +445,7 @@ auto FindFailedMeshLoadByEquivalentArtifactPath(
         failures.end(),
         [&manager, &path, &realPath](const auto& entry)
         {
-            return entry.second.owner == &manager &&
-                (entry.first.path == path ||
-                 ArtifactPathMatchesResolvedPath(entry.second.realPath, realPath));
+            return entry.second.owner == &manager && (entry.first.path == path || entry.second.realPath == realPath);
         });
 }
 
@@ -467,9 +457,7 @@ void EraseCancelledMeshArtifactByEquivalentPath(
 {
     for (auto it = cancelledArtifacts.begin(); it != cancelledArtifacts.end();)
     {
-        if (it->owner == &manager &&
-            (it->path == path ||
-             ArtifactPathMatchesResolvedPath(it->realPath, realPath)))
+        if (it->owner == &manager && (it->path == path || it->realPath == realPath))
         {
             it = cancelledArtifacts.erase(it);
         }
@@ -484,9 +472,7 @@ bool MeshRequestMatchesAnyTrackedPath(
 {
     if (paths.sourcePaths.find(request.path) != paths.sourcePaths.end())
         return true;
-    const auto normalizedRequestPath = NormalizeResolvedArtifactPath(request.realPath);
-    return !normalizedRequestPath.empty() &&
-        paths.normalizedRealPaths.find(normalizedRequestPath) != paths.normalizedRealPaths.end();
+    return !request.realPath.empty() && paths.normalizedRealPaths.contains(request.realPath);
 }
 
 TrackedMeshArtifactPaths BuildTrackedMeshArtifactPaths(const std::unordered_set<std::string>& paths)
@@ -496,7 +482,7 @@ TrackedMeshArtifactPaths BuildTrackedMeshArtifactPaths(const std::unordered_set<
     tracked.normalizedRealPaths.reserve(paths.size());
     for (const auto& path : paths)
     {
-        const auto normalized = NormalizeResolvedArtifactPath(MeshManager::ResolveArtifactResourcePath(path));
+        const auto normalized = MeshManager::ResolveArtifactResourcePath(path);
         if (!normalized.empty())
             tracked.normalizedRealPaths.insert(normalized);
     }
@@ -945,9 +931,7 @@ void PumpAsyncMeshArtifactLoads(
                 g_cancelledAsyncMeshArtifacts.end(),
                 [&request](const auto& entry)
                 {
-                    return entry.owner == request.owner &&
-                        (entry.path == request.path ||
-                        ArtifactPathMatchesResolvedPath(entry.realPath, request.realPath));
+                    return entry.owner == request.owner && (entry.path == request.path || entry.realPath == request.realPath);
                 });
             if (cancelled != g_cancelledAsyncMeshArtifacts.end())
             {
@@ -1829,9 +1813,7 @@ MeshManager::Mesh* MeshManager::RequestAsyncArtifactInternal(
         auto failed = FindFailedMeshLoadByEquivalentArtifactPath(g_failedAsyncMeshArtifacts, *this, path, realPath);
         if (failed != g_failedAsyncMeshArtifacts.end())
         {
-            if (!hasPreparedPayload &&
-                ArtifactPathMatchesResolvedPath(failed->second.realPath, realPath) &&
-                failed->second.writeTime == writeTime)
+            if (!hasPreparedPayload && failed->second.realPath == realPath && failed->second.writeTime == writeTime)
             {
                 return nullptr;
             }
@@ -1944,9 +1926,7 @@ bool MeshManager::IsAsyncArtifactLoadFailed(const std::string& path) const
     const auto writeTime = TryGetLastWriteTime(realPath);
     std::lock_guard lock(g_asyncMeshMutex);
     auto failed = FindFailedMeshLoadByEquivalentArtifactPath(g_failedAsyncMeshArtifacts, *this, path, realPath);
-    return failed != g_failedAsyncMeshArtifacts.end() &&
-        ArtifactPathMatchesResolvedPath(failed->second.realPath, realPath) &&
-        failed->second.writeTime == writeTime;
+    return failed != g_failedAsyncMeshArtifacts.end() && failed->second.realPath == realPath && failed->second.writeTime == writeTime;
 }
 
 bool MeshManager::IsAsyncArtifactLoadPendingExactPath(const std::string& path) const

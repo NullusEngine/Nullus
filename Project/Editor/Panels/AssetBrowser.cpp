@@ -2988,6 +2988,15 @@ void AssetBrowser::PumpFileWatchers()
         MarkContentDirty();
     }
     const auto now = BrowserSeconds();
+    // A retained workspace can skip panel preparation while its cached frame is displayed.
+    const bool idleViewport = IsOpened() && m_visibleThumbnailItemsKnown && !m_visibleThumbnailItems.empty() && now - m_previousFrameAt >= 0.1;
+    if (idleViewport && !m_thumbnailPipelineShutdown && !IsEditorWindowClosing())
+    {
+        const bool pending = m_thumbnailGenerationScopeDirty || m_thumbnailScopeBuildInProgress || m_thumbnailService.GetQueuedRequestCount() != 0u || m_thumbnailService.HasInFlightRequest() || m_thumbnailService.HasQueuedGpuPreviewReadback() || m_thumbnailService.HasQueuedGpuPreviewResourceContinuation();
+        if (pending)
+            (void)SynchronizeContent();
+    }
+
     const bool checkSources = !m_thumbnailPipelineShutdown && now >= m_nextPreviewShaderRefresh;
     if (checkSources && (!m_previewShaderRefresh.valid() || m_previewShaderRefresh.wait_for(std::chrono::seconds(0)) == std::future_status::ready))
     {

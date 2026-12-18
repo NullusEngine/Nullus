@@ -464,6 +464,40 @@ TEST(HierarchyUndoTests, PrefabDropPromotesThePreviewWithoutReplacingIt)
     EditorSelectionService::Get().Clear();
 }
 
+TEST(HierarchyUndoTests, PrefabRedoRestoresDistinctTargetsForSameNamedSiblings)
+{
+    EditorUndoService undo;
+    Engine::Scene scene;
+    auto& preview = scene.CreateGameObject("Model");
+    preview.SetEditorTransient(true);
+    auto& left = scene.CreateGameObject("Part");
+    auto& right = scene.CreateGameObject("Part");
+    left.SetParent(preview);
+    right.SetParent(preview);
+    const Maths::Vector3 leftPosition{-3.0f, 1.0f, 0.0f};
+    const Maths::Vector3 rightPosition{5.0f, 2.0f, 0.0f};
+    left.GetTransform()->SetLocalPosition(leftPosition);
+    right.GetTransform()->SetLocalPosition(rightPosition);
+    const auto scope = SceneScope("model-siblings");
+    const auto leftId = left.GetTransform()->GetInstanceID();
+    const auto rightId = right.GetTransform()->GetInstanceID();
+    const auto rootId = preview.GetInstanceID();
+    ASSERT_TRUE(CommitPrefabDragPreview(undo, preview, nullptr, scope, std::nullopt).Succeeded());
+    ASSERT_EQ(undo.RequestUndo().state, UndoRequestState::Completed);
+    EXPECT_EQ(Object::IDToPointer(leftId), nullptr);
+    EXPECT_EQ(Object::IDToPointer(rightId), nullptr);
+    ASSERT_EQ(undo.RequestRedo().state, UndoRequestState::Completed);
+    const auto* restored = Object::IDToPointer<Engine::GameObject>(rootId);
+    ASSERT_NE(restored, nullptr);
+    const auto& children = restored->GetChildren();
+    ASSERT_EQ(children.size(), 2u);
+    EXPECT_EQ(children[0]->GetTransform()->GetInstanceID(), leftId);
+    EXPECT_EQ(children[1]->GetTransform()->GetInstanceID(), rightId);
+    EXPECT_EQ(children[0]->GetTransform()->GetLocalPosition(), leftPosition);
+    EXPECT_EQ(children[1]->GetTransform()->GetLocalPosition(), rightPosition);
+    EditorSelectionService::Get().Clear();
+}
+
 TEST(HierarchyUndoTests, InvalidPrefabDropPreservesThePreviewAndUndoTimeline)
 {
     EditorUndoService undo;

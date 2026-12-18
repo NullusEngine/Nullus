@@ -123,6 +123,7 @@ namespace NLS::Engine
             prefab.graph.version = 2;
             prefab.graph.documentId = NLS::Guid::NewDeterministic("ObjectGraph.Prefab.Document:" + root.GetName());
             PreassignGameObjectIds(root, context);
+            prefab.graph.objects.reserve(context.ObjectCount());
             const auto rootId = context.GetId(&root, "");
             prefab.graph.root = rootId;
             WriteGameObjectRecursive(root, rootId, context, prefab.graph, GameObjectOwnershipMode::OwnedHierarchy);
@@ -136,6 +137,14 @@ namespace NLS::Engine
             {
                 if (m_scene) PersistentManager::Instance().PruneObjectGraphIds(*m_scene);
             }
+            /// @brief Check whether this graph uses persistent scene identities.
+            /// @return True when template labels are unnecessary.
+            bool UsesSceneIds() const { return m_scene != nullptr; }
+
+            /// @brief Count preassigned game objects and components.
+            /// @return The number of identities assigned in this pass.
+            size_t ObjectCount() const { return m_ids.size(); }
+
             ObjectId GetId(const NLS::Object* object, const std::string& label)
             {
                 if (const auto found = m_ids.find(object); found != m_ids.end())
@@ -202,13 +211,14 @@ namespace NLS::Engine
 
             PropertyValue::ArrayValue components;
             const auto& sourceComponents = gameObject.GetComponents();
+            components.reserve(sourceComponents.size());
             for (size_t index = 0; index < sourceComponents.size(); ++index)
             {
                 auto* component = sourceComponents[index].get();
                 if (!component)
                     continue;
 
-                const auto componentId = context.GetId(component, MakeComponentLabel(objectId, *component, index));
+                const auto componentId = context.GetId(component, "");
                 components.push_back(PropertyValue::OwnedReference(componentId));
                 WriteComponent(*component, componentId, document,context);
             }
@@ -217,6 +227,7 @@ namespace NLS::Engine
             if (ownershipMode == GameObjectOwnershipMode::OwnedHierarchy)
             {
                 PropertyValue::ArrayValue children;
+                children.reserve(gameObject.GetChildren().size());
                 for (auto* child : gameObject.GetChildren())
                 {
                     if (child)
@@ -236,7 +247,8 @@ namespace NLS::Engine
 
         static void PreassignGameObjectIdsRecursive(const GameObject& gameObject, SerializationContext& context, size_t& index)
         {
-            context.GetId(&gameObject, MakeGameObjectLabel(gameObject, index++));
+            context.GetId(&gameObject, context.UsesSceneIds() ? std::string{} : MakeGameObjectLabel(gameObject, index));
+            ++index;
             PreassignComponentIds(gameObject,context);
             for (auto* child : gameObject.GetChildren())
             {
@@ -262,10 +274,18 @@ namespace NLS::Engine
             }
         }
 
-        static void PreassignComponentIds(const GameObject& object,SerializationContext& context)
+        static void PreassignComponentIds(const GameObject& object, SerializationContext& context)
         {
-            const auto owner=context.GetId(&object,"");const auto& components=object.GetComponents();
-            for(size_t i=0;i<components.size();++i)if(components[i])context.GetId(components[i].get(),MakeComponentLabel(owner,*components[i],i));
+            const auto owner = context.GetId(&object, "");
+            const auto& components = object.GetComponents();
+            for (size_t index = 0; index < components.size(); ++index)
+            {
+                if (const auto* component = components[index].get())
+                {
+                    const auto label = context.UsesSceneIds() ? std::string{} : MakeComponentLabel(owner, *component, index);
+                    context.GetId(component, label);
+                }
+            }
         }
 
         static void WriteComponent(const Component& component, ObjectId componentId, ObjectGraphDocument& document,const SerializationContext& context)
@@ -276,8 +296,6 @@ namespace NLS::Engine
                 return id?std::optional<ObjectIdentifier>(ObjectIdentifier::LocalObject(context.GetLocalIdentifier(*id))):std::nullopt;
             });
             record.localIdentifierInFile = context.GetLocalIdentifier(componentId);
-            const auto type = component.GetType();
-            record.debugName = type.IsValid() ? type.GetName() : component.GetObjectTypeName();
             document.objects.push_back(std::move(record));
         }
 
@@ -286,7 +304,9 @@ namespace NLS::Engine
             auto instance = NLS::meta::Variant(
                 const_cast<NLS::Object*>(&object),
                 NLS::meta::variant_policy::WrapObject {});
-            for (const auto& field : type.GetFields())
+            const auto& fields = type.GetFields();
+            record.properties.reserve(fields.size() + 3u);
+            for (const auto& field : fields)
             {
                 const auto value = field.GetValue(instance);
                 record.properties.push_back({field.GetName(), ConvertVariantValue(value,mapper)});
@@ -307,16 +327,6 @@ namespace NLS::Engine
             }
             if (valueType.IsArray())
             {
-                if (NLS::Engine::Internal::IsObjectRefTypeName(valueType.GetArrayType()))
-                {
-                    PropertyValue::ArrayValue values;
-                    const auto array = value.GetArray();
-                    values.reserve(array.Size());
-                    for (size_t index = 0; index < array.Size(); ++index)
-                        values.push_back(ConvertVariantValue(array.GetValue(index),mapper));
-                    return PropertyValue::Array(std::move(values));
-                }
-
                 PropertyValue::ArrayValue values;
                 const auto array = value.GetArray();
                 values.reserve(array.Size());
@@ -345,6 +355,7 @@ namespace NLS::Engine
             if (json.is_array())
             {
                 PropertyValue::ArrayValue values;
+                values.reserve(json.size());
                 for (const auto& item : json)
                     values.push_back(ConvertJsonValue(item));
                 return PropertyValue::Array(std::move(values));
@@ -352,6 +363,7 @@ namespace NLS::Engine
             if (json.is_object())
             {
                 PropertyValue::ObjectValue values;
+                values.reserve(json.size());
                 for (const auto& item : json.items())
                     values.push_back({item.key(), ConvertJsonValue(item.value())});
                 return PropertyValue::Object(std::move(values));

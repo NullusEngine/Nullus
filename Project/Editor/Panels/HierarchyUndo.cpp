@@ -298,13 +298,15 @@ struct ClipboardWorldTransform
     Maths::Quaternion rotation{};
 };
 
-[[nodiscard]] const ObjectRecord* FindRecord(const ObjectGraphDocument& document, const ObjectId& id)
+using SnapshotRecords = std::unordered_map<ObjectId, const ObjectRecord*>;
+
+[[nodiscard]] SnapshotRecords IndexSnapshotRecords(const ObjectGraphDocument& document)
 {
-    const auto found = std::find_if(
-        document.objects.begin(),
-        document.objects.end(),
-        [&id](const ObjectRecord& record) { return record.id == id; });
-    return found == document.objects.end() ? nullptr : &*found;
+    SnapshotRecords records;
+    records.reserve(document.objects.size());
+    for (const auto& record : document.objects)
+        records.emplace(record.id, &record);
+    return records;
 }
 
 [[nodiscard]] ObjectRecord* FindMutableRecord(ObjectGraphDocument& document, const ObjectId& id)
@@ -351,13 +353,14 @@ struct ClipboardWorldTransform
 }
 
 [[nodiscard]] bool CaptureSubtreeObjectTargets(
-    const ObjectGraphDocument& document,
+    const SnapshotRecords& records,
     const ObjectId& objectId,
     Engine::GameObject& gameObject,
     const UndoScopeId& scope,
     std::unordered_map<ObjectId, ObjectUndoTarget>& objectTargets)
 {
-    const auto* record = FindRecord(document, objectId);
+    const auto found = records.find(objectId);
+    const auto* record = found == records.end() ? nullptr : found->second;
     auto gameObjectTarget = ObjectUndoTarget::Capture(gameObject, scope);
     if (record == nullptr || !gameObjectTarget.has_value() ||
         !objectTargets.emplace(objectId, std::move(*gameObjectTarget)).second)
@@ -401,7 +404,7 @@ struct ClipboardWorldTransform
         if (childIndex >= children.size() || reference.GetKind() != PropertyValue::Kind::OwnedReference)
             return false;
         if (!CaptureSubtreeObjectTargets(
-                document,
+                records,
                 reference.GetObjectId(),
                 *children[childIndex],
                 scope,
@@ -427,13 +430,8 @@ struct ClipboardWorldTransform
 
     SubtreeSnapshot snapshot;
     snapshot.prefab = Engine::ObjectGraphSerializer::SerializeSceneSubtree(root);
-    if (!NormalizeSnapshotRootParent(snapshot.prefab) ||
-        !CaptureSubtreeObjectTargets(
-            snapshot.prefab.graph,
-            snapshot.prefab.graph.root,
-            root,
-            scope,
-            snapshot.objectTargets))
+    snapshot.objectTargets.reserve(snapshot.prefab.graph.objects.size());
+    if (!NormalizeSnapshotRootParent(snapshot.prefab) || !CaptureSubtreeObjectTargets(IndexSnapshotRecords(snapshot.prefab.graph), snapshot.prefab.graph.root, root, scope, snapshot.objectTargets))
     {
         return std::nullopt;
     }
@@ -635,13 +633,14 @@ struct ClipboardWorldTransform
 {
     liveObjects.clear();
     liveObjects.reserve(snapshot.objectTargets.size());
+    const auto records = IndexSnapshotRecords(snapshot.prefab.graph);
     for (const auto& [gameObject, objectId] : instantiation.sourceByInstanceObject)
     {
         if (gameObject == nullptr || !liveObjects.emplace(objectId, gameObject).second)
             return false;
 
-        const auto* record = FindRecord(snapshot.prefab.graph, objectId);
-        const auto* componentProperty = record != nullptr ? FindProperty(*record, "components") : nullptr;
+        const auto found = records.find(objectId);
+        const auto* componentProperty = found == records.end() ? nullptr : FindProperty(*found->second, "components");
         if (componentProperty == nullptr || componentProperty->value.GetKind() != PropertyValue::Kind::Array)
             return false;
 

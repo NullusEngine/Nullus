@@ -1,6 +1,7 @@
 #include "Guid.h"
 
 #include <algorithm>
+#include <bit>
 #include <Json/json.hpp>
 #include <random>
 #include <stdexcept>
@@ -54,11 +55,12 @@ namespace NLS
 
     Guid Guid::New()
     {
-        Bytes bytes {};
         std::random_device randomDevice;
-
-        for (size_t index = 0; index < bytes.size(); ++index)
-            bytes[index] = static_cast<uint8_t>(randomDevice());
+        using Word = std::random_device::result_type;
+        std::array<Word, sizeof(Bytes) / sizeof(Word)> words;
+        for (auto& word : words)
+            word = randomDevice();
+        auto bytes = std::bit_cast<Bytes>(words);
 
         ApplyUuidVersionAndVariant(bytes);
         return Guid(bytes);

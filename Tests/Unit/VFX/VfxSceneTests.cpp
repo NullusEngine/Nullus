@@ -4,6 +4,7 @@
 #include <array>
 #include <filesystem>
 #include "Tests/Support/CompiledShaderTestFixture.h"
+#include "Tests/Support/GpuTestWindow.h"
 #include <Guid.h>
 #include <Core/ServiceLocator.h>
 #include <Core/ResourceManagement/ShaderManager.h>

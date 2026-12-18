@@ -30,7 +30,7 @@
 #include "Rendering/Resources/Texture2D.h"
 #include "Rendering/Settings/ELightType.h"
 
-namespace NLS::Editor::Rendering
+namespace NLS::Editor
 {
     namespace
     {

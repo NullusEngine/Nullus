@@ -5160,8 +5160,175 @@ void AssetBrowser::LoadBrowserPreferences()
     RefreshParsedSearch();
 }
 
+namespace
+{
+void PlaceAssetBrowserElement(UI::UIElement& element, float x, float y, float w, float h)
+{
+    UI::UILayoutParams layout;
+    layout.positionType = UI::UIPositionType::Absolute;
+    layout.offsetMin = {x, y};
+    layout.size = {(std::max)(0.0f, w), (std::max)(0.0f, h)};
+    layout.clipChildren = true;
+    element.SetLayout(layout);
+}
+
+void RecordGridThumbnailDraw(const AssetBrowserItem& item, const AssetThumbnailServiceResult* preview, bool hasPreview, uint64_t frame)
+{
+    if (!NLS::Core::IsArtifactLoadTelemetryEnabled())
+        return;
+    auto state = preview ? preview->presentationState : NLS::Editor::ThumbnailPresentationState::Loading;
+    if (!hasPreview && state == NLS::Editor::ThumbnailPresentationState::Ready)
+        state = NLS::Editor::ThumbnailPresentationState::Loading;
+    NLS::Editor::RecordAssetBrowserThumbnailPresentationStateTelemetry(item.projectRelativePath, state, preview);
+    if (hasPreview && state == NLS::Editor::ThumbnailPresentationState::Ready && preview != nullptr && preview->previewQuality == NLS::Editor::ThumbnailPreviewQuality::Canonical)
+        NLS::Editor::RecordAssetBrowserThumbnailCanonicalDrawTelemetry(item.projectRelativePath);
+
+    if (frame % kAssetBrowserThumbnailDrawOutcomeSamplePeriodFrames == 0u)
+    {
+        using NLS::Editor::AssetBrowserThumbnailDrawOutcome;
+        const auto outcome = hasPreview ? AssetBrowserThumbnailDrawOutcome::Thumbnail : ((!preview || preview->fallbackIcon.empty()) ? AssetBrowserThumbnailDrawOutcome::TypeFallback : AssetBrowserThumbnailDrawOutcome::Fallback);
+        NLS::Editor::RecordAssetBrowserThumbnailDrawOutcomeTelemetry(item.projectRelativePath, outcome);
+    }
+}
+} // namespace
+
+struct AssetBrowser::GridThumbnailSlot
+{
+    std::string key;
+    std::string id;
+    size_t index;
+    float displaySize;
+    float previewInset;
+    float previewRadius;
+    float opacity;
+    uint16_t gridFontSize;
+    bool selected;
+    bool onStrip;
+
+    void AddLabel(UI::UIElement& card, const AssetBrowserItem& item, const AssetBrowserGridLayout& gridLayout, bool focused, bool displayPreview) const
+    {
+        const float labelY = displaySize;
+        const float gridLabelHeight = AssetBrowserGridLabelHeight(static_cast<float>(gridFontSize));
+        const float tileWidth = gridLayout.cellWidth;
+        auto labelGroup = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "grid-label/" + id);
+        labelGroup->SetInteractive(false);
+        const bool showType = displayPreview && item.type != AssetBrowserItemType::Texture;
+        const float iconSize = (std::min)(14.0f, gridLabelHeight);
+        const float iconSpace = showType ? iconSize + 2.0f : 0.0f;
+        const float selectionPad = (std::min)(4.0f, gridLayout.horizontalSpacing * 0.5f);
+        const float maxText = tileWidth - iconSpace;
+        const float textWidth = (std::min)(maxText, std::ceil(UI::MeasureTextWidth(item.displayName, gridFontSize)) + 1.0f);
+        const float groupWidth = iconSpace + textWidth;
+        const float groupX = std::round((tileWidth - groupWidth) * 0.5f);
+        if (selected)
+        {
+            auto labelSelection = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "label-selection/" + id);
+            labelSelection->SetInteractive(false);
+            labelSelection->AddClass(focused ? "ab-grid-label-selected" : "ab-grid-label-inactive");
+            PlaceAssetBrowserElement(*labelSelection, -selectionPad, labelY, tileWidth + 2.0f * selectionPad, gridLabelHeight);
+            card.AddChild(std::move(labelSelection));
+        }
+        PlaceAssetBrowserElement(*labelGroup, groupX, labelY, groupWidth, gridLabelHeight);
+        auto& group = card.AddChild(std::move(labelGroup));
+        if (showType && EDITOR_CONTEXT(editorResources))
+        {
+            const auto iconId = item.type == AssetBrowserItemType::Mesh ? ToolbarGrid : AssetIconResolver::Default().ResolveBrowserType(item.type);
+            if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement("grid-label-icon/" + id, iconId, {iconSize, iconSize}, selected ? IconState::Selected : IconState::Normal))
+            {
+                PlaceAssetBrowserElement(*icon, 0.0f, (gridLabelHeight - iconSize) * 0.5f, iconSize, iconSize);
+                group.AddChild(std::move(icon));
+            }
+        }
+        auto text = std::make_unique<UI::Label>("name/" + id);
+        text->SetText(item.displayName);
+        text->AddClass("ab-grid-label-text");
+        if (selected && focused)
+            text->AddClass("ab-grid-label-active");
+        PlaceAssetBrowserElement(*text, iconSpace, 0.0f, textWidth, gridLabelHeight);
+        group.AddChild(std::move(text));
+    }
+
+    void AddImage(UI::UIElement& card, const ThumbnailTextureHandle& texture, std::unique_ptr<UI::Image> image, bool hasPreview) const
+    {
+        image->SetOpacity(opacity);
+        const AssetBrowserRect bounds{{previewInset, previewInset}, {displaySize - previewInset, displaySize - previewInset}};
+        const auto preview = ComputeAssetBrowserThumbnailRect(bounds, texture.width, texture.height);
+        const float imageWidth = preview.max.x - preview.min.x;
+        const float imageHeight = preview.max.y - preview.min.y;
+        if (onStrip && hasPreview)
+        {
+            auto mask = std::make_unique<UI::RectMask2D>("subasset-preview-mask/" + id);
+            mask->SetInteractive(false);
+            mask->SetCornerRadii({previewRadius, previewRadius, previewRadius, previewRadius});
+            PlaceAssetBrowserElement(*mask, preview.min.x, preview.min.y, imageWidth, imageHeight);
+            PlaceAssetBrowserElement(*image, 0.0f, 0.0f, imageWidth, imageHeight);
+            mask->AddChild(std::move(image));
+            card.AddChild(std::move(mask));
+        }
+        else
+        {
+            PlaceAssetBrowserElement(*image, preview.min.x, preview.min.y, imageWidth, imageHeight);
+            card.AddChild(std::move(image));
+        }
+    }
+};
+
+void AssetBrowser::UpdateContent(UI::UIElement& root, float, float)
+{
+    if (m_uploadedThumbnailPaths.empty())
+        return;
+
+    NLS_PROFILE_NAMED_SCOPE("AssetBrowser::UpdateContent.Thumbnails");
+    UI::IdentityScopeGuard identity(GetContentIdentity());
+    std::unordered_set<std::string> uploaded;
+    uploaded.swap(m_uploadedThumbnailPaths);
+    for (const auto& slot : m_gridThumbnailSlots)
+    {
+        const auto found = m_thumbnailResultsByItemKey.find(slot.key);
+        if (found == m_thumbnailResultsByItemKey.end())
+            continue;
+        const auto& result = found->second;
+        if (result.imagePath.empty() || !uploaded.contains(result.imagePath.lexically_normal().generic_string()))
+            continue;
+        auto* card = root.FindByName("asset/" + slot.id);
+        if (!card || slot.index >= m_projectDisplayItems.size() || result.gpuTexture.IsValid())
+        {
+            MarkContentDirty();
+            return;
+        }
+        const auto& item = m_projectDisplayItems[slot.index].item;
+        if (item.projectRelativePath + "#" + item.subAssetKey != slot.id)
+        {
+            MarkContentDirty();
+            return;
+        }
+        const auto texture = ResolveCachedThumbnailTextureHandle(result.imagePath, false, CachedThumbnailTextureColorSpace(result));
+        auto image = MakeThumbnailImage("preview/" + slot.id, texture, slot.selected);
+        if (!image)
+        {
+            MarkContentDirty();
+            return;
+        }
+        const auto remove = [&](const std::string& name)
+        {
+            if (auto* child = card->FindByName(name + slot.id); child && child->GetParent() == card)
+                card->RemoveChild(*child);
+        };
+        remove("type-icon/");
+        remove("subasset-preview-mask/");
+        remove("preview/");
+        remove("label-selection/");
+        remove("grid-label/");
+        slot.AddLabel(*card, item, m_gridLayout, IsFocused() && !m_sidebarFocused, true);
+        slot.AddImage(*card, texture, std::move(image), true);
+        RecordGridThumbnailDraw(item, &result, true, m_thumbnailTextureFrameSerial);
+    }
+}
+
 std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float height)
 {
+    m_uploadedThumbnailPaths.clear();
+    m_gridThumbnailSlots.clear();
     using namespace NLS::Editor;
     const bool searchingNow = HasActiveSearch();
     const bool editingName = m_projectBrowserTextDialog.kind != ProjectBrowserTextDialogKind::None;
@@ -5194,14 +5361,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
     }
     auto previousFileIcons = std::move(m_visibleFileIcons);
     m_visibleFileIcons.clear();
-    const auto place = [](UI::UIElement& element, float x, float y, float w, float h) {
-        UI::UILayoutParams layout;
-        layout.positionType = UI::UIPositionType::Absolute;
-        layout.offsetMin = {x, y};
-        layout.size = {(std::max)(0.0f, w), (std::max)(0.0f, h)};
-        layout.clipChildren = true;
-        element.SetLayout(layout);
-    };
+    static constexpr auto place = PlaceAssetBrowserElement;
     constexpr float gap = 4;
     const float treeRow = GetEditorMetrics().iconSize;
     const auto label = [&](UI::UIElement& parent, std::string id, std::string text, float x, float y, float w)
@@ -6423,23 +6583,8 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
             };
             auto textureId = unpackTexture(texture);
             const bool hasPreview = textureId && textureId->IsValid();
-            if (NLS::Core::IsArtifactLoadTelemetryEnabled() && !preferIcon && previewVisible)
-            {
-                const auto* preview = result == m_thumbnailResultsByItemKey.end() ? nullptr : &result->second;
-                auto state = preview ? preview->presentationState : NLS::Editor::ThumbnailPresentationState::Loading;
-                if (!hasPreview && state == NLS::Editor::ThumbnailPresentationState::Ready)
-                    state = NLS::Editor::ThumbnailPresentationState::Loading;
-                NLS::Editor::RecordAssetBrowserThumbnailPresentationStateTelemetry(item.projectRelativePath, state, preview);
-                if (hasPreview && state == NLS::Editor::ThumbnailPresentationState::Ready && preview != nullptr && preview->previewQuality == NLS::Editor::ThumbnailPreviewQuality::Canonical)
-                    NLS::Editor::RecordAssetBrowserThumbnailCanonicalDrawTelemetry(item.projectRelativePath);
-
-                if (m_thumbnailTextureFrameSerial % kAssetBrowserThumbnailDrawOutcomeSamplePeriodFrames == 0u)
-                {
-                    using NLS::Editor::AssetBrowserThumbnailDrawOutcome;
-                    const auto outcome = hasPreview ? AssetBrowserThumbnailDrawOutcome::Thumbnail : (fallbackIcon.empty() ? AssetBrowserThumbnailDrawOutcome::TypeFallback : AssetBrowserThumbnailDrawOutcome::Fallback);
-                    NLS::Editor::RecordAssetBrowserThumbnailDrawOutcomeTelemetry(item.projectRelativePath, outcome);
-                }
-            }
+            if (!preferIcon && previewVisible)
+                RecordGridThumbnailDraw(item, result == m_thumbnailResultsByItemKey.end() ? nullptr : &result->second, hasPreview, m_thumbnailTextureFrameSerial);
             if (previewVisible && !hasPreview && m_projectAssetDatabaseSnapshot && item.type == AssetBrowserItemType::Texture)
             {
                 if (auto source = ResolveAssetFileIconSource(item, *m_projectAssetDatabaseSnapshot))
@@ -6479,6 +6624,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                     m_projectBrowserInlineRename.focusRequested = false;
                 }
             };
+            GridThumbnailSlot slot{key, id, itemIndex, displaySize, previewInset, previewRadius, subAssetPreviewAlpha, gridFontSize, selected, onStrip};
             if (listMode)
             {
                 const float left = listLabelX + treeIndent;
@@ -6497,42 +6643,9 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                 }
                 else
                 {
-                    auto labelGroup = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "grid-label/" + id);
-                    labelGroup->SetInteractive(false);
-                    const bool showType = displayPreview && item.type != AssetBrowserItemType::Texture;
-                    const float iconSize = (std::min)(14.0f, gridLabelHeight);
-                    const float iconSpace = showType ? iconSize + 2.0f : 0.0f;
-                    const float selectionPad = (std::min)(4.0f, gridLayout.horizontalSpacing * 0.5f);
-                    const float maxText = tileWidth - iconSpace;
-                    const float textWidth = (std::min)(maxText, std::ceil(UI::MeasureTextWidth(item.displayName, gridFontSize)) + 1.0f);
-                    const float groupWidth = iconSpace + textWidth;
-                    const float groupX = std::round((tileWidth - groupWidth) * 0.5f);
-                    if (selected)
-                    {
-                        auto labelSelection = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "label-selection/" + id);
-                        labelSelection->SetInteractive(false);
-                        labelSelection->AddClass(IsFocused() && !m_sidebarFocused ? "ab-grid-label-selected" : "ab-grid-label-inactive");
-                        place(*labelSelection, -selectionPad, labelY, tileWidth + 2.0f * selectionPad, gridLabelHeight);
-                        card.AddChild(std::move(labelSelection));
-                    }
-                    place(*labelGroup, groupX, labelY, groupWidth, gridLabelHeight);
-                    auto& group = card.AddChild(std::move(labelGroup));
-                    if (showType && EDITOR_CONTEXT(editorResources))
-                    {
-                        const auto iconId = item.type == AssetBrowserItemType::Mesh ? ToolbarGrid : AssetIconResolver::Default().ResolveBrowserType(item.type);
-                        if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement("grid-label-icon/" + id, iconId, {iconSize, iconSize}, selected ? IconState::Selected : IconState::Normal))
-                        {
-                            place(*icon, 0.0f, (gridLabelHeight - iconSize) * 0.5f, iconSize, iconSize);
-                            group.AddChild(std::move(icon));
-                        }
-                    }
-                    auto text = std::make_unique<UI::Label>("name/" + id);
-                    text->SetText(item.displayName);
-                    text->AddClass("ab-grid-label-text");
-                    if (selected && IsFocused() && !m_sidebarFocused)
-                        text->AddClass("ab-grid-label-active");
-                    place(*text, iconSpace, 0.0f, textWidth, gridLabelHeight);
-                    group.AddChild(std::move(text));
+                    slot.AddLabel(card, item, gridLayout, IsFocused() && !m_sidebarFocused, displayPreview);
+                    if (previewVisible)
+                        m_gridThumbnailSlots.push_back(slot);
                 }
             }
             if (singleTreeList && item.kind == AssetBrowserItemKind::Folder)
@@ -6672,21 +6785,9 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                 }
                 continue;
             }
-            auto image = std::make_unique<UI::Image>("preview/" + id);
-            UI::ImageOptions options;
-            options.textureId = textureId->value;
-            options.textureGeneration = textureId->generation;
-            options.textureWidth = texture.width;
-            options.textureHeight = texture.height;
-            options.fit = UI::EImageFit::Contain;
-            if (selected && !listMode)
-                options.tint = {0.85f, 0.9f, 1.0f, 1.0f};
-            options.hasTextureUv = true;
-            options.uvTopLeft = {texture.uv.u0, texture.uv.v0};
-            options.uvBottomRight = {texture.uv.u1, texture.uv.v1};
-            (void)image->Synchronize(options);
-            if (display.subAsset && !listMode)
-                image->SetOpacity(subAssetPreviewAlpha);
+            auto image = MakeThumbnailImage("preview/" + id, texture, selected && !listMode);
+            if (!image)
+                continue;
             if (listMode)
             {
                 place(*image, listIconX + treeIndent, 0.0f, treeRow, treeRow);
@@ -6694,25 +6795,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
             }
             else
             {
-                const AssetBrowserRect bounds{{previewInset, previewInset}, {displaySize - previewInset, displaySize - previewInset}};
-                const auto preview = ComputeAssetBrowserThumbnailRect(bounds, texture.width, texture.height);
-                const float imageWidth = preview.max.x - preview.min.x;
-                const float imageHeight = preview.max.y - preview.min.y;
-                if (onStrip && hasPreview)
-                {
-                    auto mask = std::make_unique<UI::RectMask2D>("subasset-preview-mask/" + id);
-                    mask->SetInteractive(false);
-                    mask->SetCornerRadii({previewRadius, previewRadius, previewRadius, previewRadius});
-                    place(*mask, preview.min.x, preview.min.y, imageWidth, imageHeight);
-                    place(*image, 0.0f, 0.0f, imageWidth, imageHeight);
-                    mask->AddChild(std::move(image));
-                    card.AddChild(std::move(mask));
-                }
-                else
-                {
-                    place(*image, preview.min.x, preview.min.y, imageWidth, imageHeight);
-                    card.AddChild(std::move(image));
-                }
+                slot.AddImage(card, texture, std::move(image), hasPreview);
             }
         }
     }
@@ -9311,7 +9394,10 @@ void AssetBrowser::ConsumeCompletedCachedThumbnailTextureDecodes()
                         if (inserted && !atlasUpload)
                             stored->second.lruPosition = m_thumbnailTextureLru.insert(m_thumbnailTextureLru.end(), normalizedPath);
                         m_pickerIcons.Notify(normalizedPath);
-                        if (m_visibleThumbnailImagePaths.find(normalizedPath) != m_visibleThumbnailImagePaths.end())
+                        const bool visible = m_visibleThumbnailImagePaths.contains(normalizedPath);
+                        if (visible && !m_gridThumbnailSlots.empty() && !m_visibleFileIcons.contains(normalizedPath) && !m_projectBrowserInlineRename.active)
+                            m_uploadedThumbnailPaths.insert(normalizedPath);
+                        else if (visible)
                             MarkContentDirty();
 							m_thumbnailTextureRetryAfterFrameByPath.erase(normalizedPath);
 							iterator = m_pendingThumbnailTextureUploadsByPath.erase(iterator);
@@ -11363,7 +11449,7 @@ std::unique_ptr<NLS::UI::Image> NLS::Editor::AssetBrowser::MakeReferenceImage(
 }
 
 std::unique_ptr<NLS::UI::Image> NLS::Editor::AssetBrowser::MakeThumbnailImage(
-    const std::string& name, const ThumbnailTextureHandle& texture)
+    const std::string& name, const ThumbnailTextureHandle& texture, bool selected)
 {
     if (!texture.textureHandle)
         return {};
@@ -11377,6 +11463,8 @@ std::unique_ptr<NLS::UI::Image> NLS::Editor::AssetBrowser::MakeThumbnailImage(
     options.textureWidth = texture.width;
     options.textureHeight = texture.height;
     options.fit = UI::EImageFit::Contain;
+    if (selected)
+        options.tint = {0.85f, 0.9f, 1.0f, 1.0f};
     options.hasTextureUv = true;
     options.uvTopLeft = {texture.uv.u0, texture.uv.v0};
     options.uvBottomRight = {texture.uv.u1, texture.uv.v1};

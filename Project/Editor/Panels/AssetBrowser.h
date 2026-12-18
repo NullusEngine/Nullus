@@ -219,6 +219,12 @@ public:
     /// @brief Pumps asynchronous work and tracks changes to the visible asset presentation.
     void PrepareContent() override;
 
+    /// @brief Applies completed thumbnail uploads to the retained asset grid.
+    /// @param root Current panel content.
+    /// @param width Current panel width.
+    /// @param height Current panel height.
+    void UpdateContent(UI::UIElement& root, float width, float height) override;
+
     /**
      * Clear the asset browser widgets
      */
@@ -539,9 +545,10 @@ private:
     /// @brief Creates a noninteractive image using a resolved view and its atlas coordinates.
     /// @param name Image element name.
     /// @param texture View resolved from the current device.
+    /// @param selected Apply the selected grid tile tint.
     /// @return A fitted image or null for an invalid view.
     [[nodiscard]] static std::unique_ptr<UI::Image> MakeThumbnailImage(
-        const std::string& name, const ThumbnailTextureHandle& texture);
+        const std::string& name, const ThumbnailTextureHandle& texture, bool selected = false);
     /// @brief Finds the file icon still needed by a browser row or picker viewport.
     /// @param key Icon cache key.
     /// @return A borrowed source while a client displays the icon.
@@ -755,6 +762,10 @@ private:
     // change without invalidating the content, which keeps off-screen prefetch from rebuilding the whole grid.
     std::unordered_set<std::string> m_visibleThumbnailItemKeys;
     std::unordered_set<std::string> m_visibleThumbnailImagePaths;
+    /// @brief Layout and item identity for a visible grid placeholder.
+    struct GridThumbnailSlot;
+    std::vector<GridThumbnailSlot> m_gridThumbnailSlots;
+    std::unordered_set<std::string> m_uploadedThumbnailPaths;
     std::unordered_map<std::string, NLS::Editor::AssetFileIconSource> m_visibleFileIcons;
     AssetFileIconSubscriptions m_pickerIcons;
     struct SearchTextureLoad

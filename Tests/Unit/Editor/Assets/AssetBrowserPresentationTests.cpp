@@ -553,6 +553,34 @@ TEST(AssetBrowserPresentationTests, InitialFolderUsesPublishedAssetsAndMutations
     EXPECT_TRUE(PlanAssetDatabaseRefreshScheduling(false, mutation.refreshAssetDatabase, false, true).queueRefreshAfterInFlight);
 }
 
+TEST(AssetBrowserPresentationTests, CameraNavigationDefersNewPreviewsAndRetiresReadbacks)
+{
+    AssetBrowserPostDrawThumbnailPumpInput input;
+    input.nowSeconds = 5.0;
+    input.sceneViewCameraNavigationActive = true;
+    const auto moving = PlanAssetBrowserPostDrawThumbnailPump(input);
+    EXPECT_FALSE(moving.allowGpuPreviewStart);
+    EXPECT_FALSE(moving.allowHeavyGpuPreview);
+
+    AssetBrowserHeavyGpuThumbnailPumpInput pending;
+    pending.hasQueuedWork = true;
+    pending.hasPreviewRenderer = true;
+    pending.sceneViewCameraNavigationActive = true;
+    pending.allowHeavyGpuPreview = moving.allowHeavyGpuPreview;
+    pending.hasQueuedResourceContinuation = true;
+    EXPECT_FALSE(PlanAssetBrowserHeavyGpuThumbnailPump(pending).shouldPump);
+    pending.hasQueuedReadback = true;
+    EXPECT_TRUE(PlanAssetBrowserHeavyGpuThumbnailPump(pending).shouldPump);
+
+    input.sceneViewCameraNavigationActive = false;
+    input.interactive = true;
+    EXPECT_FALSE(PlanAssetBrowserPostDrawThumbnailPump(input).allowGpuPreviewStart);
+    input.interactive = false;
+    const auto idle = PlanAssetBrowserPostDrawThumbnailPump(input);
+    EXPECT_TRUE(idle.allowGpuPreviewStart);
+    EXPECT_TRUE(idle.allowHeavyGpuPreview);
+}
+
 TEST(AssetBrowserPresentationTests, ThumbnailGenerationFollowsNormalizedFolderAndRequestedSize)
 {
     const auto initial = BuildAssetBrowserThumbnailGenerationScopeKey("Assets/Characters", 128u);

@@ -8450,7 +8450,7 @@ void AssetBrowser::PumpThumbnailGeneration(
 		const bool sceneViewCameraNavigationActive)
 {
 	NLS_PROFILE_NAMED_SCOPE("AssetBrowser::PumpThumbnailGeneration");
-	const bool thumbnailInteractive = IsAssetBrowserInteractive();
+    const bool thumbnailInteractive = IsAssetBrowserInteractive() || sceneViewCameraNavigationActive;
 	constexpr uint64_t kAssetBrowserTargetFrameMicroseconds = 16667u;
 	const auto previousFrameElapsedMicroseconds = m_previousFrameSeconds > 0.0f
 		? static_cast<uint64_t>(m_previousFrameSeconds * 1000000.0f)
@@ -8479,7 +8479,9 @@ void AssetBrowser::PumpThumbnailGeneration(
 
     // Avoid building a provisional preview pack while the first artifact snapshot is in flight.
     const bool awaitingSnapshot = !m_projectAssetDatabaseSnapshot && m_projectAssetDatabaseRefreshState.status == NLS::Editor::AssetBrowserAsyncRefreshStatus::Loading;
-    if (!awaitingSnapshot)
+    // Keep the latest viewport dirty while it moves. Completed work and texture uploads can still retire.
+    const bool processVisibleRequests = !awaitingSnapshot && !thumbnailInteractive;
+    if (processVisibleRequests)
         UpdateThumbnailGenerationScope();
 	// Deadline and cancellation maintenance is lifecycle work, not a render
 	// submission. Run it before scheduler admission so a rejected frame cannot
@@ -8541,7 +8543,7 @@ void AssetBrowser::PumpThumbnailGeneration(
 		return;
 
 	const double now = BrowserSeconds();
-    if (!awaitingSnapshot && RecoverVisiblePendingThumbnailPresentations(now) > 0u)
+    if (processVisibleRequests && RecoverVisiblePendingThumbnailPresentations(now) > 0u)
     {
         StartQueuedCachedThumbnailTextureDecodes(kMaxAssetBrowserThumbnailTextureLoadsPerFrame);
     }

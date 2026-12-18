@@ -2113,14 +2113,11 @@ bool AssetBrowserThumbnailItemMatchesResultIdentity(
 AssetBrowserPostDrawThumbnailPumpPermissions PlanAssetBrowserPostDrawThumbnailPump(
     const AssetBrowserPostDrawThumbnailPumpInput& input)
 {
-    // Heavy prefab/model previews are only enabled by the post-draw pump after the current visible scope is queued.
-    if (input.interactive)
+    if (input.interactive || input.sceneViewCameraNavigationActive)
         return {};
     return {
         input.nowSeconds >= input.lightDeferredUntilSeconds,
-        !input.sceneViewCameraNavigationActive &&
-            input.nowSeconds >= input.heavyDeferredUntilSeconds
-    };
+        input.nowSeconds >= input.heavyDeferredUntilSeconds};
 }
 
 AssetBrowserHeavyGpuThumbnailPumpDecision PlanAssetBrowserHeavyGpuThumbnailPump(

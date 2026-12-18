@@ -2505,6 +2505,62 @@ TEST(RenderFrameworkContractTests, DeferredBackgroundPreviewAbortsPrewarmAndChec
     renderer.AbortFrameForBackgroundPreview();
 }
 
+TEST(RenderFrameworkContractTests, BackgroundPreviewPrewarmReusesOnlyUnchangedLivePrefabGeometry)
+{
+    using namespace NLS::Engine;
+    NLS::Render::Driver driver(MakeContractDriverSettings());
+    NLS::Render::DriverTestAccess::PauseThreadedRenderingWorkers(driver);
+    ScopedLocatedDriver located(driver);
+    Scene scene;
+    NLS::Render::Camera camera;
+    NLS::Render::FrameDescriptor frame;
+    frame.renderWidth = frame.renderHeight = 64u;
+    frame.camera = &camera;
+    ASSERT_TRUE(NLS::Render::ABaseRenderer::TryBeginGlobalFrameForBackgroundPreview());
+    struct FrameGuard
+    {
+        ~FrameGuard() { NLS::Render::ABaseRenderer::EndGlobalFrameForBackgroundPreview(); }
+    } guard;
+    DeferredSceneRenderer::ConstructionOptions options;
+    options.loadPipelineResources = false;
+    for (const auto kind : {SceneRendererKind::Forward, SceneRendererKind::Deferred})
+    {
+        auto renderer = CreateSceneRenderer(driver, kind, options);
+        BaseSceneRenderer::BackgroundPreviewDrawCache cache;
+        const auto batch = [&](ScenePreviewKind preview = ScenePreviewKind::Prefab)
+        {
+            renderer->AddDescriptor<BaseSceneRenderer::SceneDescriptor>(CreatePreviewSceneDescriptor(scene, preview));
+            const auto result = renderer->PrewarmBackgroundPreviewDraws(frame, 0u, 1u, std::chrono::microseconds(0), &cache);
+            EXPECT_TRUE(result.complete);
+            EXPECT_FALSE(renderer->IsFrameActive());
+            return cache;
+        };
+
+        auto previous = batch();
+        ASSERT_TRUE(previous);
+        {
+            NLS::Render::Material unrelated;
+        }
+        EXPECT_EQ(previous, batch());
+        scene.MarkRenderContentChanged();
+        EXPECT_NE(previous, batch());
+        previous = cache;
+        camera.SetVisibleLayerMask(camera.GetVisibleLayerMask() ^ 1u);
+        EXPECT_NE(previous, batch());
+        previous = cache;
+        frame.renderWidth += 16u;
+        EXPECT_NE(previous, batch());
+        previous = cache;
+        camera.SetFov(camera.GetFov() + 5.0f);
+        camera.CacheMatrices(frame.renderWidth, frame.renderHeight);
+        EXPECT_NE(previous, batch());
+        previous.reset();
+        std::weak_ptr<BaseSceneRenderer::BackgroundPreviewDrawList> borrowed = cache;
+        EXPECT_FALSE(batch(ScenePreviewKind::Material));
+        EXPECT_TRUE(borrowed.expired());
+    }
+}
+
 TEST(RenderFrameworkContractTests, DefaultSceneRendererFactoryCreatesDeferredRenderer)
 {
     EXPECT_EQ(

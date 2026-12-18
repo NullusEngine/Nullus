@@ -2,6 +2,7 @@
 #include "Containers/Map.h"
 #include <Rendering/Data/LightingDescriptor.h>
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstring>
 #include <cstdlib>
@@ -1292,12 +1293,112 @@ void BaseSceneRenderer::ResolvePreparedScenePassBindingSetPlaceholders(
 	}
 }
 
+struct BaseSceneRenderer::BackgroundPreviewDrawList : AllDrawables
+{
+    struct Key
+    {
+        const BaseSceneRenderer* renderer;
+        const Scene* scene;
+        uint64_t sceneRevision;
+        uint64_t componentsRevision;
+        uint64_t meshEpoch;
+        uint64_t view;
+        uint64_t projection;
+        uint32_t visibleLayers;
+        uint16_t width;
+        uint16_t height;
+        bool cullGeometry;
+        bool explicitTextures;
+        bool allowFallback;
+        bool suppressTextureRequests;
+
+        bool operator==(const Key&) const = default;
+    };
+
+    Key key{};
+    uint64_t materialEpoch = 0u;
+    std::unordered_set<const Material*> materials;
+
+    bool MaterialsUnchanged()
+    {
+        const auto current = Material::GetGlobalMutationEpoch();
+        if (materialEpoch == current)
+            return true;
+
+        // Other editor views mutate materials between batches. A journal gap
+        // or a change to any borrowed material requires a new capture.
+        std::array<Render::MaterialMutationRecord, 256> changes;
+        size_t count = 0u;
+        if (!Material::GetMutationsSince(materialEpoch, changes.data(), changes.size(), count))
+            return false;
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (materials.contains(changes[i].material))
+                return false;
+        }
+        materialEpoch = current;
+        return true;
+    }
+};
+
+std::shared_ptr<const BaseSceneRenderer::AllDrawables> BaseSceneRenderer::ResolveBackgroundPreviewDraws(
+    BackgroundPreviewDrawCache* cache)
+{
+    const auto& descriptor = GetDescriptor<SceneDescriptor>();
+    const auto& frame = GetFrameDescriptor();
+    NLS_PROFILE_NAMED_SCOPE("BackgroundPreview.ResolveDraws");
+    const bool staticPrefab = descriptor.viewOptions.previewKind == ScenePreviewKind::Prefab && !descriptor.viewOptions.includeParticles && descriptor.lodTransitionDeltaSeconds == 0.0f;
+    const bool singleView = descriptor.additiveScenes.empty() && !descriptor.frustumOverride && !descriptor.overrideMaterial;
+    const bool reusable = cache && frame.camera && staticPrefab && singleView && !descriptor.includeSkyboxes && !descriptor.skipSceneDrawables && descriptor.suppressHZBOcclusion;
+    if (!reusable)
+    {
+        if (cache)
+            cache->reset();
+        return std::make_shared<AllDrawables>(ParseScene(Render::FreezeFrameDescriptor(frame)));
+    }
+
+    const auto& camera = *frame.camera;
+    const BackgroundPreviewDrawList::Key key{
+        this,
+        &descriptor.scene,
+        descriptor.scene.GetRenderContentRevision(),
+        descriptor.scene.GetFastAccessComponentsRevision(),
+        Mesh::GetGlobalMutationEpoch(),
+        HashCameraViewCompatibility(camera),
+        HashMatrix(camera.GetProjectionMatrix()),
+        camera.GetVisibleLayerMask(),
+        frame.renderWidth,
+        frame.renderHeight,
+        camera.GetGeometryFrustum() != nullptr,
+        descriptor.requireExplicitMaterialTextures,
+        descriptor.allowDefaultMaterialForUnresolvedExplicitMaterials,
+        descriptor.suppressVisibleMaterialTextureRequests};
+    if (*cache && (*cache)->key == key && (*cache)->viewOptions == descriptor.viewOptions && (*cache)->MaterialsUnchanged())
+        return *cache;
+
+    auto list = std::make_shared<BackgroundPreviewDrawList>();
+    list->key = key;
+    list->materialEpoch = Material::GetGlobalMutationEpoch();
+    {
+        NLS_PROFILE_NAMED_SCOPE("BackgroundPreview.CaptureDraws");
+        static_cast<AllDrawables&>(*list) = ParseScene(Render::FreezeFrameDescriptor(frame));
+    }
+    for (const auto* group : {&list->opaques, &list->decals, &list->transparents, &list->skyboxes})
+    {
+        for (const auto& entry : *group)
+            list->materials.insert(entry.second.material);
+    }
+    *cache = list;
+    return list;
+}
+
 BaseSceneRenderer::BackgroundPreviewDrawPrewarmResult
 BaseSceneRenderer::PrewarmBackgroundPreviewDraws(
-	const Render::FrameDescriptor&,
-	const size_t,
-	const size_t,
-	const std::chrono::microseconds)
+    const Render::FrameDescriptor&,
+    const size_t,
+    const size_t,
+    const std::chrono::microseconds,
+    BackgroundPreviewDrawCache*)
 {
 	return {0u, 0u, false, true};
 }

@@ -131,11 +131,25 @@ namespace NLS::Engine
 			bool supported = false;
 			bool complete = false;
 		};
-		virtual BackgroundPreviewDrawPrewarmResult PrewarmBackgroundPreviewDraws(
-			const Render::FrameDescriptor& frameDescriptor,
-			size_t firstDrawIndex,
-			size_t maxDraws,
-			std::chrono::microseconds timeBudget = std::chrono::milliseconds(1));
+        /** @brief Parsed geometry borrowed from one live preview assembly. */
+        struct BackgroundPreviewDrawList;
+        using BackgroundPreviewDrawCache = std::shared_ptr<BackgroundPreviewDrawList>;
+
+        /**
+         * @brief Prepares a bounded batch of draws without publishing a frame.
+         * @param frameDescriptor Preview camera and target dimensions.
+         * @param firstDrawIndex First unprepared drawable.
+         * @param maxDraws Maximum number of drawables to prepare.
+         * @param timeBudget CPU budget after scene capture.
+         * @param cache Optional list retained only while the same preview proxies are leased.
+         * @return Progress through the preview draws.
+         */
+        virtual BackgroundPreviewDrawPrewarmResult PrewarmBackgroundPreviewDraws(
+            const Render::FrameDescriptor& frameDescriptor,
+            size_t firstDrawIndex,
+            size_t maxDraws,
+            std::chrono::microseconds timeBudget = std::chrono::milliseconds(1),
+            BackgroundPreviewDrawCache* cache = nullptr);
 
 		virtual void DrawModelWithSingleMaterial(
 			PipelineState p_pso,
@@ -238,6 +252,13 @@ namespace NLS::Engine
 #endif
 
 	protected:
+        /**
+         * @brief Reuses the parsed geometry of an unchanged static preview.
+         * @param cache Caller-owned preview list, or null for one batch.
+         * @return Drawables for this batch, independent of frame bindings.
+         */
+        std::shared_ptr<const AllDrawables> ResolveBackgroundPreviewDraws(BackgroundPreviewDrawCache* cache);
+
 		void RefreshSceneLightingDescriptor(Scene& scene);
 		void SetSceneLightingDescriptor();
 		/**

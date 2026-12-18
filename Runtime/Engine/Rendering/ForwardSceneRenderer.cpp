@@ -106,12 +106,13 @@ namespace NLS::Engine
 		BeginSceneFrame(p_frameDescriptor, true);
 	}
 
-	BaseSceneRenderer::BackgroundPreviewDrawPrewarmResult
-	ForwardSceneRenderer::PrewarmBackgroundPreviewDraws(
-		const NLS::Render::FrameDescriptor& frameDescriptor,
-		const size_t firstDrawIndex,
-		const size_t maxDraws,
-		const std::chrono::microseconds timeBudget)
+    BaseSceneRenderer::BackgroundPreviewDrawPrewarmResult
+    ForwardSceneRenderer::PrewarmBackgroundPreviewDraws(
+        const NLS::Render::FrameDescriptor& frameDescriptor,
+        const size_t firstDrawIndex,
+        const size_t maxDraws,
+        const std::chrono::microseconds timeBudget,
+        BackgroundPreviewDrawCache* cache)
 	{
 		BackgroundPreviewDrawPrewarmResult result;
 		result.supported = true;
@@ -119,8 +120,8 @@ namespace NLS::Engine
 		if (!IsFrameActive())
 			return result;
 
-		auto drawables = ParseScene(
-			NLS::Render::FreezeFrameDescriptor(frameDescriptor));
+        const auto batch = ResolveBackgroundPreviewDraws(cache);
+        const auto& drawables = *batch;
 		result.totalDrawCount =
 			drawables.opaques.size() +
 			drawables.decals.size() +

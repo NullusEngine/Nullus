@@ -15,11 +15,13 @@ namespace NLS::Engine
 
 		void BeginFrame(const NLS::Render::FrameDescriptor& p_frameDescriptor) override;
 		void BeginFrameForBackgroundPreview(const NLS::Render::FrameDescriptor& p_frameDescriptor) override;
-		BackgroundPreviewDrawPrewarmResult PrewarmBackgroundPreviewDraws(
-			const NLS::Render::FrameDescriptor& frameDescriptor,
-			size_t firstDrawIndex,
-			size_t maxDraws,
-			std::chrono::microseconds timeBudget = std::chrono::milliseconds(1)) override;
+        /** @brief Prepares a batch of forward preview draws. */
+        BackgroundPreviewDrawPrewarmResult PrewarmBackgroundPreviewDraws(
+            const NLS::Render::FrameDescriptor& frameDescriptor,
+            size_t firstDrawIndex,
+            size_t maxDraws,
+            std::chrono::microseconds timeBudget = std::chrono::milliseconds(1),
+            BackgroundPreviewDrawCache* cache = nullptr) override;
 		void DrawFrame() override;
 
 	protected:

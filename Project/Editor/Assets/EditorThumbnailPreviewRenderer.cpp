@@ -4612,6 +4612,7 @@ private:
         std::shared_ptr<const PreparedPrefabPreview> prepared;
         uint64_t sceneAssemblyRevision = 0u;
         uint64_t residentBindingRevision = 0u;
+        Engine::BaseSceneRenderer::BackgroundPreviewDrawCache drawCache;
         size_t nextDrawItemIndex = 0u;
         size_t nextDrawPrewarmIndex = 0u;
         size_t totalDrawPrewarmCount = 0u;
@@ -6669,6 +6670,7 @@ private:
         if (prepared->residentResources != nullptr &&
             assembly.residentBindingRevision != prepared->residentSnapshotRevision)
         {
+            assembly.drawCache.reset();
             for (auto& [_, material] : assembly.stableMaterials)
             {
                 if (material != nullptr)
@@ -6831,8 +6833,13 @@ private:
             return false;
         }
 
+        // Reapplying camera and light transforms dirties the scene even when
+        // the pose is unchanged. These objects stay leased across warmup batches.
+        if (!assembly.sceneObjectsReady)
+            ConfigureCamera(AssetThumbnailKind::PrefabPreview, BuildPrefabPreviewCameraPlacement(assembly.combinedBounds), result.width, result.height);
+        else
+            m_camera->GetCamera()->CacheMatrices(static_cast<uint16_t>(result.width), static_cast<uint16_t>(result.height));
         assembly.sceneObjectsReady = true;
-        ConfigureCamera(AssetThumbnailKind::PrefabPreview, BuildPrefabPreviewCameraPlacement(assembly.combinedBounds), result.width, result.height);
         RenderCurrentPreviewScene(request, result, residentPartialPreview);
         if (result.rgbaPixels.empty() &&
             (result.diagnostic == "thumbnail-gpu-preview-render-busy" ||
@@ -6992,7 +6999,8 @@ private:
                 frameDescriptor,
                 m_prefabPreviewSceneAssembly.nextDrawPrewarmIndex,
                 kThumbnailPreviewPrefabSceneAssemblyMaximumBatch,
-                ThumbnailPreviewResourcePumpBudget(request));
+                ThumbnailPreviewResourcePumpBudget(request),
+                &m_prefabPreviewSceneAssembly.drawCache);
             if (prewarm.supported)
             {
                 m_prefabPreviewSceneAssembly.nextDrawPrewarmIndex = prewarm.nextDrawIndex;
@@ -7019,6 +7027,7 @@ private:
                 m_prefabPreviewSceneAssembly.drawPrewarmComplete = true;
             }
 
+            m_prefabPreviewSceneAssembly.drawCache.reset();
             // Draw prewarming is renderer preparation, not scene-object
             // lifetime. Persist its cursor independently so switching between
             // visible requests or clearing proxy objects cannot restart a
@@ -7495,6 +7504,7 @@ private:
     void SuspendPrefabPreviewSceneAssembly()
     {
         auto& assembly = m_prefabPreviewSceneAssembly;
+        assembly.drawCache.reset();
         PersistPrefabPreviewDrawPrewarmState(assembly);
         if (!HasIncompletePrefabPreviewSceneAssembly(assembly))
             return;
@@ -7616,6 +7626,7 @@ private:
         if (!sceneTargetLease && m_previewObjects.empty() && !hasMaterial && (!prefab || !prefab->residentResources))
             return nullptr;
 
+        m_prefabPreviewSceneAssembly.drawCache.reset();
         auto keepAlive = std::make_shared<PreviewRenderInputsKeepAlive>();
         keepAlive->sceneTargetLease = std::move(sceneTargetLease);
         keepAlive->mesh = m_meshResources;

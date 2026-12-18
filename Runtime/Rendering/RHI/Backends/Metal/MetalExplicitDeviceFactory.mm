@@ -69,7 +69,7 @@ namespace NLS::Render::Backend
                 {
                     @autoreleasepool
                     {
-                        using namespace NLS::Render::RHI;
+                        using namespace NLS::Render;
                         if (commandBuffer == nil)
                             return RHIQueueOperationResult{RHIQueueOperationStatusCode::InvalidArgument,
                                 debugName + ": Metal command buffer is unavailable"};
@@ -273,7 +273,7 @@ namespace NLS::Render::Backend
             const NLS::Render::RHIBuffer& buffer,
             const NLS::Render::ResourceState state)
         {
-            using namespace NLS::Render::RHI;
+            using namespace NLS::Render;
             if (buffer.GetDesc().memoryUsage == MemoryUsage::CPUToGPU)
                 return state == ResourceState::Unknown || state == ResourceState::GenericRead;
             if (buffer.GetDesc().memoryUsage == MemoryUsage::GPUToCPU)
@@ -283,7 +283,7 @@ namespace NLS::Render::Backend
 
         MTLLoadAction ToMetalLoadAction(const NLS::Render::LoadOp loadOp)
         {
-            using namespace NLS::Render::RHI;
+            using namespace NLS::Render;
             switch (loadOp)
             {
             case LoadOp::Load: return MTLLoadActionLoad;
@@ -302,7 +302,7 @@ namespace NLS::Render::Backend
 
         MTLPrimitiveType ToMetalPrimitiveType(const NLS::Render::PrimitiveTopology topology)
         {
-            using namespace NLS::Render::RHI;
+            using namespace NLS::Render;
             switch (topology)
             {
             case PrimitiveTopology::PointList: return MTLPrimitiveTypePoint;
@@ -326,7 +326,7 @@ namespace NLS::Render::Backend
 
         MTLBlendFactor ToMetalBlendFactor(const NLS::Render::RHIBlendFactor factor)
         {
-            using namespace NLS::Render::RHI;
+            using namespace NLS::Render;
             switch (factor)
             {
             case RHIBlendFactor::Zero: return MTLBlendFactorZero;
@@ -345,7 +345,7 @@ namespace NLS::Render::Backend
 
         MTLBlendOperation ToMetalBlendOperation(const NLS::Render::RHIBlendOp operation)
         {
-            using namespace NLS::Render::RHI;
+            using namespace NLS::Render;
             switch (operation)
             {
             case RHIBlendOp::Subtract: return MTLBlendOperationSubtract;
@@ -359,7 +359,7 @@ namespace NLS::Render::Backend
 
         MTLColorWriteMask ToMetalColorWriteMask(const NLS::Render::RHIColorWriteMask mask)
         {
-            using namespace NLS::Render::RHI;
+            using namespace NLS::Render;
             MTLColorWriteMask result = MTLColorWriteMaskNone;
             if (HasColorWriteMask(mask, RHIColorWriteMask::Red)) result |= MTLColorWriteMaskRed;
             if (HasColorWriteMask(mask, RHIColorWriteMask::Green)) result |= MTLColorWriteMaskGreen;
@@ -368,9 +368,9 @@ namespace NLS::Render::Backend
             return result;
         }
 
-        MTLCompareFunction ToMetalCompareFunction(const NLS::Render::Settings::EComparaisonAlgorithm algorithm)
+        MTLCompareFunction ToMetalCompareFunction(const NLS::Render::EComparaisonAlgorithm algorithm)
         {
-            using NLS::Render::Settings::EComparaisonAlgorithm;
+            using NLS::Render::EComparaisonAlgorithm;
             switch (algorithm)
             {
             case EComparaisonAlgorithm::NEVER: return MTLCompareFunctionNever;
@@ -385,9 +385,9 @@ namespace NLS::Render::Backend
             }
         }
 
-        MTLStencilOperation ToMetalStencilOperation(const NLS::Render::Settings::EOperation operation)
+        MTLStencilOperation ToMetalStencilOperation(const NLS::Render::EOperation operation)
         {
-            using NLS::Render::Settings::EOperation;
+            using NLS::Render::EOperation;
             switch (operation)
             {
             case EOperation::ZERO: return MTLStencilOperationZero;
@@ -453,7 +453,7 @@ namespace NLS::Render::Backend
             const NLS::Render::TextureFormat format,
             const NLS::Render::TextureColorSpace colorSpace)
         {
-            using namespace NLS::Render::RHI;
+            using namespace NLS::Render;
             switch (format)
             {
             case TextureFormat::R8: return MTLPixelFormatR8Unorm;
@@ -578,7 +578,7 @@ namespace NLS::Render::Backend
 
         MTLTextureUsage ToMetalTextureUsage(const NLS::Render::TextureUsageFlags usage)
         {
-            using namespace NLS::Render::RHI;
+            using namespace NLS::Render;
             MTLTextureUsage result = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
             if (HasTextureUsage(usage, TextureUsageFlags::Storage))
                 result |= MTLTextureUsageShaderWrite;
@@ -597,7 +597,7 @@ namespace NLS::Render::Backend
             const MTLPixelFormat pixelFormat,
             const MTLStorageMode storageMode)
         {
-            using namespace NLS::Render::RHI;
+            using namespace NLS::Render;
             const uint32_t layerCount = GetTextureLayerCount(desc.dimension, desc.arrayLayers);
             MTLTextureDescriptor* descriptor = [[MTLTextureDescriptor alloc] init];
             descriptor.textureType = textureType;
@@ -656,7 +656,7 @@ namespace NLS::Render::Backend
             const NLS::Render::RHITextureDesc& textureDesc,
             const NLS::Render::TextureViewType requestedViewType)
         {
-            using namespace NLS::Render::RHI;
+            using namespace NLS::Render;
             TextureViewType viewType = requestedViewType;
             if (viewType == TextureViewType::Auto)
             {
@@ -700,7 +700,7 @@ namespace NLS::Render::Backend
             const NLS::Render::RHITextureDesc& desc,
             std::string& reason)
         {
-            using namespace NLS::Render::RHI;
+            using namespace NLS::Render;
             if (desc.extent.width == 0u || desc.extent.height == 0u || desc.extent.depth == 0u ||
                 desc.mipLevels == 0u || desc.sampleCount == 0u)
             {
@@ -784,7 +784,7 @@ namespace NLS::Render::Backend
             uint32_t& slicePitch,
             std::string& reason)
         {
-            using namespace NLS::Render::RHI;
+            using namespace NLS::Render;
             if (desc.mipLevel >= destinationDesc.mipLevels)
             {
                 reason = "mip level is out of range";
@@ -934,7 +934,7 @@ namespace NLS::Render::Backend
             const NLS::Render::RHITextureDesc& destinationDesc,
             std::string& reason)
         {
-            using namespace NLS::Render::RHI;
+            using namespace NLS::Render;
             if (desc.extent.width == 0u || desc.extent.height == 0u || desc.extent.depth == 0u)
             {
                 reason = "copy extent must be non-empty";
@@ -1096,7 +1096,7 @@ namespace NLS::Render::Backend
             const NLS::Render::RHITextureViewDesc& viewDesc,
             const NLS::Render::RHISubresourceRange& range)
         {
-            using namespace NLS::Render::RHI;
+            using namespace NLS::Render;
             TextureViewType viewType = viewDesc.viewType;
             if (viewType == TextureViewType::Auto)
             {
@@ -1433,7 +1433,7 @@ namespace NLS::Render::Backend
                 const uint32_t width,
                 const uint32_t height,
                 const bool sourceIsBgra,
-                const NLS::Render::Settings::EPixelDataFormat destinationFormat,
+                const NLS::Render::EPixelDataFormat destinationFormat,
                 void* destination)
                 : m_commandBuffer([commandBuffer retain])
                 , m_source(std::move(source))
@@ -1526,8 +1526,8 @@ namespace NLS::Render::Backend
                 const auto* source = static_cast<const uint8_t*>(m_stagingBuffer.contents);
                 auto* destination = static_cast<uint8_t*>(m_destination);
                 const bool destinationIsBgr =
-                    m_destinationFormat == NLS::Render::Settings::EPixelDataFormat::BGR ||
-                    m_destinationFormat == NLS::Render::Settings::EPixelDataFormat::BGRA;
+                    m_destinationFormat == NLS::Render::EPixelDataFormat::BGR ||
+                    m_destinationFormat == NLS::Render::EPixelDataFormat::BGRA;
                 const size_t redIndex = m_sourceIsBgra ? 2u : 0u;
                 const size_t blueIndex = m_sourceIsBgra ? 0u : 2u;
 
@@ -1575,8 +1575,8 @@ namespace NLS::Render::Backend
             uint32_t m_width = 0u;
             uint32_t m_height = 0u;
             bool m_sourceIsBgra = false;
-            NLS::Render::Settings::EPixelDataFormat m_destinationFormat =
-                NLS::Render::Settings::EPixelDataFormat::RGBA;
+            NLS::Render::EPixelDataFormat m_destinationFormat =
+                NLS::Render::EPixelDataFormat::RGBA;
             void* m_destination = nullptr;
             std::mutex m_mutex;
             NLS::Render::RHICompletionStatus m_status{};
@@ -2250,7 +2250,7 @@ namespace NLS::Render::Backend
                 }
                 else
                 {
-                    [m_renderEncoder setCullMode:rasterState.cullFace == NLS::Render::Settings::ECullFace::FRONT
+                    [m_renderEncoder setCullMode:rasterState.cullFace == NLS::Render::ECullFace::FRONT
                         ? MTLCullModeFront
                         : MTLCullModeBack];
                 }
@@ -2472,7 +2472,7 @@ namespace NLS::Render::Backend
                 const uint32_t size,
                 const void* data) override
             {
-                using namespace NLS::Render::RHI;
+                using namespace NLS::Render;
                 if ((m_renderEncoder == nil && m_computeEncoder == nil) || data == nullptr || size == 0u ||
                     (size % sizeof(uint32_t)) != 0u || (offset % sizeof(uint32_t)) != 0u ||
                     offset > kRHIMaxPushConstantBytes || size > kRHIMaxPushConstantBytes - offset)
@@ -2663,7 +2663,7 @@ namespace NLS::Render::Backend
             NLS::Render::RHICommandRecordingResult DrawIndirect(
                 const std::shared_ptr<NLS::Render::RHIBuffer>& arguments, uint64_t offset = 0) override
             {
-                using namespace NLS::Render::RHI;
+                using namespace NLS::Render;
                 const auto valid = ValidateIndirectArguments(arguments,offset,sizeof(RHIDrawIndirectArguments));
                 if (!valid.Succeeded()) return valid;
                 const auto buffer = std::dynamic_pointer_cast<MetalBuffer>(arguments);
@@ -2684,7 +2684,7 @@ namespace NLS::Render::Backend
             NLS::Render::RHICommandRecordingResult DrawIndexedIndirect(
                 const std::shared_ptr<NLS::Render::RHIBuffer>& arguments, uint64_t offset = 0) override
             {
-                using namespace NLS::Render::RHI;
+                using namespace NLS::Render;
                 const auto valid = ValidateIndirectArguments(arguments,offset,sizeof(RHIDrawIndexedIndirectArguments));
                 if (!valid.Succeeded()) return valid;
                 const auto buffer = std::dynamic_pointer_cast<MetalBuffer>(arguments);
@@ -2707,7 +2707,7 @@ namespace NLS::Render::Backend
             NLS::Render::RHICommandRecordingResult DispatchIndirect(
                 const std::shared_ptr<NLS::Render::RHIBuffer>& arguments, uint64_t offset = 0) override
             {
-                using namespace NLS::Render::RHI;
+                using namespace NLS::Render;
                 const auto valid = ValidateIndirectArguments(arguments,offset,sizeof(RHIDispatchIndirectArguments));
                 if (!valid.Succeeded()) return valid;
                 const auto buffer = std::dynamic_pointer_cast<MetalBuffer>(arguments);
@@ -3696,7 +3696,7 @@ namespace NLS::Render::Backend
                 const NLS::Render::RHIBufferDesc& desc,
                 const NLS::Render::RHIBufferUploadDesc& uploadDesc) override
             {
-                using namespace NLS::Render::RHI;
+                using namespace NLS::Render;
                 if (m_device == nil || desc.size == 0u)
                     return nullptr;
                 if (uploadDesc.HasData() &&
@@ -4431,7 +4431,7 @@ namespace NLS::Render::Backend
                         return nullptr;
                     }
 
-                    using namespace NLS::Render::RHI;
+                    using namespace NLS::Render;
                     switch (entry.type)
                     {
                     case BindingType::UniformBuffer:
@@ -5062,8 +5062,8 @@ namespace NLS::Render::Backend
                 const uint32_t y,
                 const uint32_t width,
                 const uint32_t height,
-                const NLS::Render::Settings::EPixelDataFormat format,
-                const NLS::Render::Settings::EPixelDataType type,
+                const NLS::Render::EPixelDataFormat format,
+                const NLS::Render::EPixelDataType type,
                 void* data) override
             {
                 const auto result = ReadPixelsChecked(texture, x, y, width, height, format, type, data);
@@ -5076,8 +5076,8 @@ namespace NLS::Render::Backend
                 const uint32_t y,
                 const uint32_t width,
                 const uint32_t height,
-                const NLS::Render::Settings::EPixelDataFormat format,
-                const NLS::Render::Settings::EPixelDataType type,
+                const NLS::Render::EPixelDataFormat format,
+                const NLS::Render::EPixelDataType type,
                 void* data) override
             {
                 auto result = BeginReadPixels(texture, x, y, width, height, format, type, data);
@@ -5114,8 +5114,8 @@ namespace NLS::Render::Backend
                 const uint32_t y,
                 const uint32_t width,
                 const uint32_t height,
-                const NLS::Render::Settings::EPixelDataFormat format,
-                const NLS::Render::Settings::EPixelDataType type,
+                const NLS::Render::EPixelDataFormat format,
+                const NLS::Render::EPixelDataType type,
                 void* data) override
             {
                 const auto metalTexture = std::dynamic_pointer_cast<MetalTexture>(texture);
@@ -5128,18 +5128,18 @@ namespace NLS::Render::Backend
                 {
                     return { NLS::Render::RHIReadbackStatusCode::InvalidArgument, "Metal readback region is outside the texture" };
                 }
-                if (type != NLS::Render::Settings::EPixelDataType::UNSIGNED_BYTE)
+                if (type != NLS::Render::EPixelDataType::UNSIGNED_BYTE)
                     return { NLS::Render::RHIReadbackStatusCode::UnsupportedFormat, "Metal readback supports only UNSIGNED_BYTE data" };
 
                 size_t destinationBytesPerPixel = 0u;
                 switch (format)
                 {
-                case NLS::Render::Settings::EPixelDataFormat::RGB:
-                case NLS::Render::Settings::EPixelDataFormat::BGR:
+                case NLS::Render::EPixelDataFormat::RGB:
+                case NLS::Render::EPixelDataFormat::BGR:
                     destinationBytesPerPixel = 3u;
                     break;
-                case NLS::Render::Settings::EPixelDataFormat::RGBA:
-                case NLS::Render::Settings::EPixelDataFormat::BGRA:
+                case NLS::Render::EPixelDataFormat::RGBA:
+                case NLS::Render::EPixelDataFormat::BGRA:
                     destinationBytesPerPixel = 4u;
                     break;
                 default:

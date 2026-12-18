@@ -1610,7 +1610,7 @@ public:
     {
         for (const auto& entry : m_entries)
         {
-            auto* object = entry.target.ResolveAs<Engine::GameObject>();
+            auto* object = entry.target.template ResolveAs<Engine::GameObject>();
             if (object == nullptr)
                 return UndoValidationResult::Stale("A GameObject edited in the hierarchy no longer exists.");
             const auto& expected = direction == UndoDirection::Undo ? m_after : entry.before;
@@ -1625,7 +1625,7 @@ public:
         NLS_EDITOR_UNDO_REQUIRE_MUTATION_CONTEXT("changing hierarchy object properties");
         for (const auto& entry : m_entries)
         {
-            auto* object = entry.target.ResolveAs<Engine::GameObject>();
+            auto* object = entry.target.template ResolveAs<Engine::GameObject>();
             if (object == nullptr)
                 return UndoStartResult::Failed("A GameObject edited in the hierarchy no longer exists.");
             m_setter(*object, direction == UndoDirection::Undo ? entry.before : m_after);
@@ -2755,7 +2755,7 @@ static ExecuteResult ExecuteCrossSceneMove(
         if (location.sibling->GetScene() != destinationScene || location.sibling->GetParent() != location.parent)
             return Failed("The sibling insertion target does not belong to the destination group.");
         insertion = std::find_if(destinationOrder->begin(), destinationOrder->end(), [&](const auto& target) {
-            return target.ResolveAs<Engine::GameObject>() == location.sibling;
+            return target.template ResolveAs<Engine::GameObject>() == location.sibling;
         });
         if (insertion == destinationOrder->end())
             return Failed("The sibling insertion target could not be captured.");

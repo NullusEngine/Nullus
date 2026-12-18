@@ -499,6 +499,12 @@ std::vector<std::shared_ptr<const SpriteRenderProxy>> CaptureSpriteRenderProxies
 
 struct SpriteSceneRenderer::State
 {
+    struct MaterialBindings
+    {
+        std::vector<std::shared_ptr<rhi::RHIBuffer>> buffers;
+        std::shared_ptr<rhi::RHIBindingSet> set;
+    };
+
     struct Pipeline
     {
         uint64_t device = 0;
@@ -506,6 +512,7 @@ struct SpriteSceneRenderer::State
         std::shared_ptr<const SpriteShaderSnapshot> program;
         rhi::RHIRenderTargetLayoutDesc targets;
         std::shared_ptr<rhi::RHIBindingLayout> passLayout, materialLayout;
+        std::shared_ptr<const MaterialBindings> material;
         std::shared_ptr<rhi::RHIGraphicsPipeline> pipeline;
     };
     std::vector<Pipeline> pipelines;
@@ -656,6 +663,7 @@ bool SpriteSceneRenderer::AppendPass(std::shared_ptr<rhi::RHIDevice> device, con
         pass.clearDepth ? rhi::ResourceState::DepthWrite : rhi::ResourceState::DepthRead,rhi::PipelineStageMask::DepthStencil,
         pass.clearDepth ? rhi::AccessMask::DepthStencilWrite : rhi::AccessMask::DepthStencilRead});
     std::vector<Maths::Vector4> data;
+    data.reserve(m_state->stats.sorted.size() * (cpuExpanded ? 18u : 6u));
     constexpr uint32_t corners[] {0,1,2,0,2,3};
     for (const auto& sorted : m_state->stats.sorted)
     {
@@ -711,6 +719,43 @@ bool SpriteSceneRenderer::AppendPass(std::shared_ptr<rhi::RHIDevice> device, con
             desc.blendState.renderTargets = {blend}; desc.debugName = "Sprite2DUnlit";
             if (!entry.passLayout || !entry.materialLayout || !desc.pipelineLayout || !desc.vertexShader || !desc.fragmentShader ||
                 !(entry.pipeline = device->CreateGraphicsPipeline(desc))) { error = "Cannot create Sprite pipeline for this target"; return false; }
+            // The immutable program snapshot changes with the material revision and shader variant.
+            auto material = std::make_shared<State::MaterialBindings>();
+            material->buffers.reserve(entry.program->constants.size());
+            rhi::RHIBindingSetDesc bindings;
+            bindings.layout = entry.materialLayout;
+            bindings.entries.reserve(entry.program->constants.size());
+            for (const auto& constant : entry.program->constants)
+            {
+                rhi::RHIBufferDesc desc;
+                desc.size = constant.bytes.size();
+                desc.usage = rhi::BufferUsageFlags::Uniform;
+                desc.memoryUsage = rhi::MemoryUsage::CPUToGPU;
+                rhi::RHIBufferUploadDesc source;
+                source.data = constant.bytes.data();
+                source.dataSize = desc.size;
+                auto buffer = device->CreateBuffer(desc, source);
+                if (!buffer)
+                {
+                    error = "Cannot allocate sprite material constants";
+                    return false;
+                }
+                rhi::RHIBindingSetEntry binding;
+                binding.binding = constant.binding;
+                binding.type = rhi::BindingType::UniformBuffer;
+                binding.buffer = buffer;
+                binding.bufferRange = desc.size;
+                bindings.entries.push_back(std::move(binding));
+                material->buffers.push_back(std::move(buffer));
+            }
+            material->set = device->CreateBindingSet(bindings);
+            if (!material->set)
+            {
+                error = "Cannot bind sprite material constants";
+                return false;
+            }
+            entry.material = std::move(material);
+
             if (m_state->pipelines.size() >= 64) m_state->pipelines.erase(m_state->pipelines.begin());
             m_state->pipelines.push_back(std::move(entry)); pipeline = std::prev(m_state->pipelines.end());
         }
@@ -718,7 +763,7 @@ bool SpriteSceneRenderer::AppendPass(std::shared_ptr<rhi::RHIDevice> device, con
         {
             std::vector<std::shared_ptr<const SpriteRenderProxy>> sprites;
             std::shared_ptr<rhi::RHIBuffer> data, view;
-            std::vector<std::shared_ptr<rhi::RHIBuffer>> material;
+            std::shared_ptr<const State::MaterialBindings> material;
             std::shared_ptr<rhi::RHISampler> sampler;
         };
         auto owner = std::make_shared<DrawOwner>(); owner->data = buffer;
@@ -736,15 +781,8 @@ bool SpriteSceneRenderer::AppendPass(std::shared_ptr<rhi::RHIDevice> device, con
         sampler.type = rhi::BindingType::Sampler; sampler.sampler = owner->sampler;
         bindings.entries = {cb,values,texture,sampler};
         context::RecordedDrawCommandInput command; command.pipeline = pipeline->pipeline; command.passBindingSet = device->CreateBindingSet(bindings);
-        rhi::RHIBindingSetDesc materialBindings; materialBindings.layout = pipeline->materialLayout;
-        for (const auto& constant : first->program->constants)
-        {
-            desc.size = constant.bytes.size(); upload.data = constant.bytes.data(); upload.dataSize = desc.size;
-            auto materialBuffer = device->CreateBuffer(desc,upload); owner->material.push_back(materialBuffer);
-            rhi::RHIBindingSetEntry binding; binding.binding = constant.binding; binding.type = rhi::BindingType::UniformBuffer;
-            binding.buffer = materialBuffer; binding.bufferRange = desc.size; materialBindings.entries.push_back(binding);
-        }
-        command.materialBindingSet = device->CreateBindingSet(materialBindings);
+        owner->material = pipeline->material;
+        command.materialBindingSet = owner->material->set;
         if (!owner->view || !owner->sampler || !command.passBindingSet || !command.materialBindingSet)
         { error = "Cannot bind sprite draw resources"; return false; }
         command.instanceCount = cpuExpanded ? 1 : batch.count;

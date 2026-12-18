@@ -721,6 +721,92 @@ void PromoteQueuedMeshArtifactLoads(
     }
 }
 
+void PublishMeshUpload(MeshManager& manager, const AsyncMeshArtifactRequest& request, NLS::Render::MeshRuntimeUploadResult& upload)
+{
+    if (upload.success)
+    {
+        try
+        {
+            if (!upload.mesh && upload.uploadRequest)
+                upload.mesh.reset(CreateRuntimeMesh(*upload.uploadRequest));
+            if (upload.mesh)
+            {
+                if (!FindCachedMeshByEquivalentArtifactPath(manager, request.realPath))
+                {
+                    manager.RegisterResource(request.path, upload.mesh.get());
+                    upload.mesh.release();
+                }
+                std::lock_guard lock(g_asyncMeshMutex);
+                g_failedAsyncMeshArtifacts.erase({request.owner, request.path});
+                return;
+            }
+        }
+        catch (const std::exception& error)
+        {
+            upload.diagnostic = error.what();
+        }
+        catch (...)
+        {
+            upload.diagnostic = "unknown mesh creation error";
+        }
+    }
+
+    NLS_LOG_ERROR("Async mesh runtime upload failed: " + request.realPath + " error=" + (upload.diagnostic.empty() ? "no mesh produced" : upload.diagnostic));
+    std::lock_guard lock(g_asyncMeshMutex);
+    g_failedAsyncMeshArtifacts[{request.owner, request.path}] = {request.owner, request.realPath, request.writeTime};
+}
+
+constexpr size_t kMaxBuffersPerBatch = 256u;
+constexpr size_t kMaxUploadBytesPerBatch = 32u * 1024u * 1024u;
+
+struct ReadyPreviewMesh
+{
+    AsyncMeshArtifactRequest request;
+    NLS::Render::MeshRuntimeUploadResult upload;
+};
+
+void PublishPreviewMeshBatch(
+    MeshManager& manager,
+    NLS::Render::Driver& driver,
+    std::vector<ReadyPreviewMesh>& ready,
+    std::vector<uint64_t>& sizes)
+{
+    if (ready.empty())
+        return;
+
+    const auto device = NLS::Render::DriverRendererAccess::GetExplicitDevice(driver);
+    if (device && !sizes.empty() && device->BeginInitialBufferUploadBatch(sizes))
+    {
+        // The batch owns the transfer until submission. Never expose a buffer while it is being recorded.
+        for (auto& entry : ready)
+        {
+            try
+            {
+                entry.upload.mesh.reset(CreateRuntimeMesh(*entry.upload.uploadRequest));
+            }
+            catch (...)
+            {
+                entry.upload.success = false;
+            }
+        }
+        const bool submitted = device->EndInitialBufferUploadBatch();
+        for (auto& entry : ready)
+        {
+            auto& upload = entry.upload;
+            if (!submitted || !upload.mesh || !MeshBuffersAreUploaded(*upload.mesh))
+            {
+                upload.success = false;
+                upload.mesh.reset();
+                upload.diagnostic = "preview mesh buffer batch failed";
+            }
+        }
+    }
+    for (auto& entry : ready)
+        PublishMeshUpload(manager, entry.request, entry.upload);
+    ready.clear();
+    sizes.clear();
+}
+
 void PumpAsyncMeshArtifactLoads(
     MeshManager& manager,
     const size_t maxCompletions,
@@ -751,6 +837,9 @@ void PumpAsyncMeshArtifactLoads(
 
     if (auto* driver = NLS::Render::TryGetLocatedDriver(); driver != nullptr)
     {
+        std::vector<ReadyPreviewMesh> ready;
+        std::vector<uint64_t> sizes;
+        size_t bytes = 0;
         for (const auto& [key, uploadRequestId] : runtimeUploads)
         {
             if (completedCount >= maxCompletions)
@@ -779,8 +868,7 @@ void PumpAsyncMeshArtifactLoads(
             {
                 std::lock_guard lock(g_asyncMeshMutex);
                 auto found = g_asyncMeshRequests.find(key);
-                if (found == g_asyncMeshRequests.end() ||
-                    found->second.runtimeUploadRequestId != uploadRequestId)
+                if (found == g_asyncMeshRequests.end() || found->second.runtimeUploadRequestId != uploadRequestId)
                 {
                     continue;
                 }
@@ -788,56 +876,38 @@ void PumpAsyncMeshArtifactLoads(
                 g_asyncMeshRequests.erase(found);
             }
 
-            if (upload.success && (upload.mesh != nullptr || upload.uploadRequest.has_value()))
+            if (request.previewPriority && upload.success && !upload.mesh && upload.uploadRequest)
             {
-                MeshManager::Mesh* mesh = upload.mesh.release();
-                try
+                const auto& payload = *upload.uploadRequest;
+                const auto uploadBytes = payload.ByteSize();
+                const size_t bufferCount = 2u * (1u + payload.lodResources.size());
+                if (uploadBytes > kMaxUploadBytesPerBatch - bytes || sizes.size() + bufferCount > kMaxBuffersPerBatch)
                 {
-                    if (mesh == nullptr)
-                        mesh = CreateRuntimeMesh(*upload.uploadRequest);
-                    if (mesh != nullptr &&
-                        FindCachedMeshByEquivalentArtifactPath(manager, request.realPath) == nullptr)
+                    PublishPreviewMeshBatch(manager, *driver, ready, sizes);
+                    bytes = 0u;
+                }
+                if (uploadBytes <= kMaxUploadBytesPerBatch && bufferCount <= kMaxBuffersPerBatch)
+                {
+                    const auto appendBuffers = [&sizes](const auto& mesh)
                     {
-                        manager.RegisterResource(request.path, mesh);
-                        mesh = nullptr;
-                    }
-                    if (mesh != nullptr)
-                        manager.DestroyResource(mesh);
-                    std::lock_guard lock(g_asyncMeshMutex);
-                    g_failedAsyncMeshArtifacts.erase({ request.owner, request.path });
-                }
-                catch (const std::exception& exception)
-                {
-                    if (mesh != nullptr)
-                        manager.DestroyResource(mesh);
-                    NLS_LOG_ERROR(
-                        "Async mesh runtime materialization failed: " + request.realPath +
-                        " error=" + exception.what());
-                    std::lock_guard lock(g_asyncMeshMutex);
-                    g_failedAsyncMeshArtifacts[{ request.owner, request.path }] =
-                        { request.owner, request.realPath, request.writeTime };
-                }
-                catch (...)
-                {
-                    if (mesh != nullptr)
-                        manager.DestroyResource(mesh);
-                    NLS_LOG_ERROR("Async mesh runtime materialization failed: " + request.realPath + " error=unknown");
-                    std::lock_guard lock(g_asyncMeshMutex);
-                    g_failedAsyncMeshArtifacts[{ request.owner, request.path }] =
-                        { request.owner, request.realPath, request.writeTime };
+                        if (!mesh.vertices.empty())
+                            sizes.push_back(mesh.vertices.size() * sizeof(NLS::Render::Vertex));
+                        if (!mesh.indices.empty())
+                            sizes.push_back(mesh.indices.size() * sizeof(uint32_t));
+                    };
+                    appendBuffers(payload);
+                    for (const auto& level : payload.lodResources)
+                        appendBuffers(level);
+                    bytes += uploadBytes;
+                    ready.push_back({std::move(request), std::move(upload)});
+                    ++completedCount;
+                    continue;
                 }
             }
-            else
-            {
-                NLS_LOG_ERROR(
-                    "Async mesh runtime upload failed: " + request.realPath +
-                    " error=" + (upload.diagnostic.empty() ? "unknown" : upload.diagnostic));
-                std::lock_guard lock(g_asyncMeshMutex);
-                g_failedAsyncMeshArtifacts[{ request.owner, request.path }] =
-                    { request.owner, request.realPath, request.writeTime };
-            }
+            PublishMeshUpload(manager, request, upload);
             ++completedCount;
         }
+        PublishPreviewMeshBatch(manager, *driver, ready, sizes);
     }
 
     // An empty path window is used by preview continuations solely to retire
@@ -1432,8 +1502,6 @@ void MeshManager::PrewarmArtifactsPipelined(
         Candidate candidate;
         NLS::Render::MeshArtifactBundle artifact;
     };
-    constexpr size_t kMaxBuffersPerBatch = 256u;
-    constexpr size_t kMaxUploadBytesPerBatch = 32u * 1024u * 1024u;
     std::vector<Ready> ready;
     ready.reserve(kMaxInFlight);
     std::vector<uint64_t> bufferSizes;

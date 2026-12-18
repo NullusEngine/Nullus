@@ -8830,6 +8830,10 @@ TEST(AssetThumbnailCacheTests, GpuPreviewMeshLoaderUsesArtifactPathForContentAdd
         "Artifacts" /
         BuildArtifactStorageRelativePath(storageName)).generic_string();
     ASSERT_TRUE(IsContentStorageArtifactPath(contentArtifactPath));
+    const auto root = MakeAssetThumbnailCacheRoot();
+    const auto resolved = (root / contentArtifactPath).generic_string();
+    EXPECT_TRUE(ThumbnailPreviewMeshPathUsesArtifactLoaderForTesting(resolved));
+    std::filesystem::remove_all(root);
 
     EXPECT_TRUE(ThumbnailPreviewMeshPathUsesArtifactLoaderForTesting(contentArtifactPath))
         << "Prefab GPU previews must load extensionless Asset Database v2 mesh artifacts through "

@@ -1766,7 +1766,11 @@ MeshManager::Mesh* MeshManager::RequestAsyncArtifactInternal(
     // async load, regardless of the spelling of the request path.
     if (auto* cached = FindCachedMeshByEquivalentArtifactPath(*this, realPath))
         return cached;
-    if (!hasPreparedPayload && !IsMeshArtifactPath(realPath))
+    // Probing a bundle decodes every LOD. The preview worker validates its contents during the actual load.
+    const bool storedPreview = previewPriority && !NLS::Core::TryMakePortableContentArtifactPath(realPath).empty();
+    if (storedPreview && (!IsAuthorizedContentArtifactPath(path) || !IsAuthorizedContentArtifactPath(realPath)))
+        return nullptr;
+    if (!storedPreview && !hasPreparedPayload && !IsMeshArtifactPath(realPath))
         return nullptr;
 
     std::error_code error;

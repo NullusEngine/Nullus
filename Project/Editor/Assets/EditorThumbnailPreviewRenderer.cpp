@@ -1158,7 +1158,7 @@ bool ShouldLoadPreviewMeshThroughArtifactLoader(const std::string& meshPath)
     if (meshPath.empty())
         return false;
 
-    if (NLS::Core::IsContentStorageArtifactPath(meshPath))
+    if (!NLS::Core::TryMakePortableContentArtifactPath(meshPath).empty())
         return true;
 
     std::error_code error;

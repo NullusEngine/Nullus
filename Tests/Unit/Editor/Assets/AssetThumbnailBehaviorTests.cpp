@@ -6180,6 +6180,42 @@ TEST(AssetThumbnailBehaviorTests, StablePreviewMaterialPreservesShaderLabSourceP
     NLS::Render::Shader::DestroyForTesting(forwardShader);
 }
 
+TEST(AssetThumbnailBehaviorTests, StablePreviewMaterialPreservesAllRegisteredPassesAndSourceState)
+{
+    using namespace NLS::Render;
+    const std::string path = "Assets/Custom.shader";
+    const auto makePass = [&](const std::string& mode)
+    {
+        auto* shader = Shader::CreateForTesting(":test/" + mode);
+        shader->SetImportedShaderLabPassForTesting(path, "shader:custom/" + mode + "#0", mode, {});
+        return shader;
+    };
+    auto* forward = makePass("Forward");
+    auto* gBuffer = makePass("GBuffer");
+    auto* depth = makePass("DepthOnly");
+    auto* custom = makePass("CustomLighting");
+    {
+        Material source;
+        source.SetShaderLabSourcePath(path);
+        source.RegisterShaderLabPassShader(forward);
+        source.RegisterShaderLabPassShader(gBuffer);
+        source.RegisterShaderLabPassShader(depth);
+        source.RegisterShaderLabPassShader(custom);
+        source.SetBackfaceCulling(true);
+        auto preview = NLS::Editor::CreateStablePreviewMaterialForTesting(source);
+        EXPECT_EQ(preview->ResolveShaderForLightMode("Forward"), forward);
+        EXPECT_EQ(preview->ResolveShaderForLightMode("GBuffer"), gBuffer);
+        EXPECT_EQ(preview->ResolveShaderForLightMode("DepthOnly"), depth);
+        EXPECT_EQ(preview->ResolveShaderForLightMode("CustomLighting"), custom);
+        EXPECT_FALSE(preview->HasBackfaceCulling());
+        EXPECT_TRUE(source.HasBackfaceCulling());
+    }
+    Shader::DestroyForTesting(custom);
+    Shader::DestroyForTesting(depth);
+    Shader::DestroyForTesting(gBuffer);
+    Shader::DestroyForTesting(forward);
+}
+
 TEST(AssetThumbnailBehaviorTests, StablePreviewMaterialRejectsMismatchedShaderLabFallback)
 {
     auto* mismatchedShader = NLS::Render::Shader::CreateForTesting(":test/mismatched-forward");

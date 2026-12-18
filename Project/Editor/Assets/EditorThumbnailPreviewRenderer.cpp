@@ -2936,27 +2936,13 @@ void ApplyPreviewMaterialStabilization(NLS::Render::Material& material)
 std::unique_ptr<NLS::Render::Material> CreateStablePreviewMaterial(
     NLS::Render::Material& source)
 {
-    auto material = std::make_unique<NLS::Render::Material>(source.GetShader());
-    for (const auto& [name, value] : source.GetUniformsData())
-        material->SetRawParameter(name, value);
-    for (const auto& [name, path] : source.GetTextureResourcePaths())
-        material->SetTextureResourcePath(name, path);
-    for (const auto& keyword : source.GetShaderLabKeywordNames())
-        material->EnableKeyword(keyword);
+    auto material = source.CreateDynamicCopy();
+    // Setting an explicit source can clear the pass map while retaining the primary shader.
     if (source.HasExplicitShaderLabSourcePath())
-    {
-        material->SetShaderLabSourcePath(source.GetShaderLabSourcePath());
-        auto* forwardShader = source.ResolveShaderForLightMode("Forward");
-        material->RegisterShaderLabPassShader(forwardShader != nullptr ? forwardShader : source.GetShader());
-    }
-    material->SetSurfaceMode(source.GetSurfaceMode());
-    material->SetBlendable(source.IsBlendable());
+        material->RegisterShaderLabPassShader(source.GetShader());
     // Thumbnail cameras can observe imported interiors from outside their authored view.
     material->SetBackfaceCulling(false);
     material->SetFrontfaceCulling(false);
-    material->SetDepthTest(source.HasDepthTest());
-    material->SetDepthWriting(source.HasDepthWriting());
-    material->SetColorWriting(source.HasColorWriting());
     ApplyPreviewMaterialStabilization(*material);
     return material;
 }
@@ -7976,6 +7962,11 @@ private:
             {
                 m_defaultMaterial.SetShaderLabSourcePath(shader->GetImportedArtifactSourcePath());
                 m_defaultMaterial.RegisterShaderLabPassShader(shader);
+                for (const auto& [_, pass] : shaderManager.GetResources())
+                {
+                    if (pass && pass->GetImportedArtifactSourcePath() == shader->GetImportedArtifactSourcePath())
+                        m_defaultMaterial.RegisterShaderLabPassShader(pass);
+                }
                 m_defaultMaterial.SetRawParameter("_BaseColor", Maths::Vector4(0.72f, 0.74f, 0.78f, 1.0f));
                 m_defaultMaterial.SetRawParameter("_Metallic", 0.0f);
                 m_defaultMaterial.SetRawParameter("_Roughness", 0.72f);

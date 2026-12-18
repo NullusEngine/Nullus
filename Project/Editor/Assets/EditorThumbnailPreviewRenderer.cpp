@@ -31,6 +31,7 @@
 #include "Jobs/BackgroundJobQueue.h"
 #include "Jobs/JobSystem.h"
 #include "Profiling/PerformanceStageStats.h"
+#include "Profiling/Profiler.h"
 #include "Rendering/Buffers/Framebuffer.h"
 #include "Rendering/Context/DriverAccess.h"
 #include "Rendering/Assets/MeshArtifact.h"
@@ -632,7 +633,7 @@ constexpr std::array<const char*, 2> kThumbnailPreviewKeyLightNames {
 };
 constexpr size_t kMaxGpuPreviewSerializedFileFileBytes = 16u * 1024u * 1024u;
 constexpr size_t kMaxGpuPreviewStructurePayloadBytes = 2u * 1024u * 1024u;
-constexpr size_t kMaxGpuPreviewPrefabGraphObjects = 24000u;
+constexpr size_t kMaxGpuPreviewPrefabGraphObjects = kThumbnailPreviewProxyCapacity;
 constexpr size_t kMaxGpuPreviewPrefabGraphProperties = 160000u;
 constexpr size_t kMaxGpuPreviewPrefabResolvedAssets = 4096u;
 constexpr size_t kMaxPreviewRenderableSnapshotCacheEntries = 64u;
@@ -2265,16 +2266,7 @@ struct PreparedPrefabPreview
     mutable uint64_t sceneAssemblyRevision = 1u;
     mutable uint64_t resourcePlanRevision = 1u;
     mutable std::string diagnostic;
-    mutable bool awaitResidentLoad = false;
 };
-
-bool ShouldDeferLargePrefabPreviewUntilResident(
-    const size_t drawItemCount,
-    const bool residentSnapshotUsed,
-    const NLS::Core::AssetType sourceType)
-{
-    return !residentSnapshotUsed && sourceType != NLS::Core::AssetType::ModelScene && drawItemCount > kMaxColdGpuPreviewPrefabDrawItems;
-}
 
 bool IsResidentSnapshotRegistrationPendingDiagnostic(const std::string& diagnostic)
 {
@@ -2440,6 +2432,46 @@ bool SeedResidentPrefabPreviewResourceState(
 bool PrefabArtifactExceedsGpuPreviewComplexityBudget(
     const NLS::Engine::PrefabArtifact& prefab);
 
+void ResolvePrefabPreviewDependencies(
+    const AssetThumbnailRequest& request,
+    NLS::Engine::PrefabArtifact& prefab)
+{
+    const auto needsResolution = [](const NLS::Engine::PrefabResolvedAsset& asset)
+    {
+        return asset.assetId.IsValid() && asset.artifactPath.empty() && (asset.expectedType == "Mesh" || asset.expectedType == "Material");
+    };
+    if (std::none_of(prefab.resolvedAssets.begin(), prefab.resolvedAssets.end(), needsResolution))
+        return;
+
+    auto published = request.assetDatabaseSnapshot;
+    if (published == nullptr || published->importedAssets == nullptr)
+        published = AssetDatabase::GetPublishedState(MakeProjectEditorAssetRoots(request.projectRoot));
+    if (published == nullptr || published->importedAssets == nullptr)
+        return;
+
+    for (auto& asset : prefab.resolvedAssets)
+    {
+        if (!needsResolution(asset))
+            continue;
+
+        const auto source = published->importedAssets->find(asset.assetId);
+        if (source == published->importedAssets->end())
+            continue;
+        const auto& manifest = source->second.manifest;
+        const auto subAssetKey = NLS::Engine::ExtractPrefabAssetReferenceSubAssetKeyHint(asset.subAssetKey);
+        const auto* artifact = manifest.FindSubAsset(
+            subAssetKey.empty() ? asset.subAssetKey : subAssetKey);
+        if (artifact == nullptr && (asset.subAssetKey.empty() || (!manifest.sourcePath.empty() && NormalizeEditorAssetPath(asset.subAssetKey) == NormalizeEditorAssetPath(manifest.sourcePath))))
+        {
+            artifact = manifest.FindPrimaryArtifact();
+        }
+        if (artifact != nullptr && NLS::Engine::PrefabResolvedAssetTypeForArtifactType(artifact->artifactType) == asset.expectedType)
+        {
+            asset.artifactPath = artifact->artifactPath;
+        }
+    }
+}
+
 PreparedPrefabPreview PreparePrefabPreviewInBackground(const AssetThumbnailRequest& request)
 {
     PreparedPrefabPreview prepared;
@@ -2461,6 +2493,7 @@ PreparedPrefabPreview PreparePrefabPreviewInBackground(const AssetThumbnailReque
 
     const auto buildResourcePlan = [&]()
     {
+        NLS_PROFILE_NAMED_SCOPE("EditorThumbnailPreviewRenderer.BuildResourcePlan");
         if (prepared.residentSnapshotUsed && prepared.residentResources != nullptr)
         {
             prepared.resourcePlan = BuildResidentPrefabPreviewResourcePlan(prepared.snapshot);
@@ -2595,6 +2628,7 @@ PreparedPrefabPreview PreparePrefabPreviewInBackground(const AssetThumbnailReque
     std::optional<NLS::Engine::PrefabArtifact> prefab;
     if (!residentSnapshotUsed)
     {
+        NLS_PROFILE_NAMED_SCOPE("EditorThumbnailPreviewRenderer.LoadPrefab");
         // Use the same shared repository as scene restore, drag/drop, and the
         // CPU thumbnail path even when the persistent prepared-cache directory
         // does not exist yet. The repository first checks the hot/in-flight
@@ -2622,6 +2656,7 @@ PreparedPrefabPreview PreparePrefabPreviewInBackground(const AssetThumbnailReque
     }
     if (!residentSnapshotUsed && !prefab.has_value())
     {
+        NLS_PROFILE_NAMED_SCOPE("EditorThumbnailPreviewRenderer.LoadPrefabFallback");
         const auto& snapshot = request.assetDatabaseSnapshot;
         if (snapshot)
             prefab = AssetDatabase::LoadPrefabArtifactByAssetId(request.assetId, request.subAssetKey, snapshot->roots, snapshot->importedAssets.get());
@@ -2644,7 +2679,11 @@ PreparedPrefabPreview PreparePrefabPreviewInBackground(const AssetThumbnailReque
     }
     else
     {
-        prepared.snapshot = BuildPreviewRenderableSnapshot(*prefab);
+        ResolvePrefabPreviewDependencies(request, *prefab);
+        {
+            NLS_PROFILE_NAMED_SCOPE("EditorThumbnailPreviewRenderer.BuildSnapshot");
+            prepared.snapshot = BuildPreviewRenderableSnapshot(*prefab);
+        }
         prepared.canonicalSnapshot = std::make_shared<const PreviewRenderableSnapshot>(
             prepared.snapshot);
         recordPrepareCheckpoint("snapshot-built", prepared.snapshot.drawItems.size());
@@ -2658,20 +2697,7 @@ PreparedPrefabPreview PreparePrefabPreviewInBackground(const AssetThumbnailReque
         }
         else
         {
-            prepared.awaitResidentLoad = ShouldDeferLargePrefabPreviewUntilResident(
-                prepared.snapshot.drawItems.size(),
-                prepared.residentSnapshotUsed,
-                sourceType);
-            if (prepared.awaitResidentLoad)
-            {
-                recordPrepareCheckpoint(
-                    "awaiting-resident-load",
-                    prepared.snapshot.drawItems.size());
-            }
-            else
-            {
-                buildResourcePlan();
-            }
+            buildResourcePlan();
         }
     }
 
@@ -3231,15 +3257,10 @@ bool ThumbnailPrefabPreparationUsesResidentSnapshotForTesting(
         prepared.diagnostic.empty();
 }
 
-bool ShouldDeferLargePrefabPreviewUntilResidentForTesting(
-    const size_t drawItemCount,
-    const bool residentSnapshotUsed,
-    const std::string& sourceAssetPath)
+std::shared_ptr<const PreviewRenderableSnapshot> PreparePrefabPreviewSnapshotForTesting(
+    const AssetThumbnailRequest& request)
 {
-    return ShouldDeferLargePrefabPreviewUntilResident(
-        drawItemCount,
-        residentSnapshotUsed,
-        NLS::Core::InferAssetType(sourceAssetPath));
+    return PreparePrefabPreviewInBackground(request).canonicalSnapshot;
 }
 
 bool ShouldDeferPrefabPreviewForResourceReadinessForTesting(
@@ -3686,11 +3707,6 @@ public:
                     preparedDiagnostic == "thumbnail-gpu-preview-resources-pending:prefab-prepare=1"
                     ? std::string("thumbnail-gpu-preview-resources-pending:prefab-prepare-job-system=0")
                     : preparedDiagnostic;
-                return result;
-            }
-            if (prepared->awaitResidentLoad)
-            {
-                result.diagnostic = kLargePrefabPreviewAwaitingResidentDiagnostic;
                 return result;
             }
             // A preparation task may have won the race before scene resource

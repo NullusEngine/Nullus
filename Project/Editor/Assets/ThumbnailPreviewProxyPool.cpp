@@ -100,50 +100,52 @@ std::optional<ThumbnailPreviewProxyPool::Lease> ThumbnailPreviewProxyPool::Acqui
         m_state->collectionPending = false;
     }
 
-    for (size_t index = 0u; index < m_state->slots.size(); ++index)
+    if (m_state->activeLeaseCount < m_state->slots.size())
     {
-        auto& slot = m_state->slots[index];
-        if (slot.leased || slot.object == nullptr || !slot.object->IsAlive() ||
-            !allowReuse || !slot.pooled)
-            continue;
-
-        slot.leased = true;
-        ++m_state->activeLeaseCount;
-        ++m_state->reuseHitCount;
-        ++slot.serial;
-        if (slot.serial == 0u)
-            slot.serial = 1u;
-        slot.object->SetName(std::string(debugName));
-        slot.object->SetActive(true);
-        return Lease(m_state, index, slot.serial);
-    }
-
-    // The diagnostic legacy path deliberately does not reuse a live proxy.
-    // Recycle an empty slot, if possible, so repeated A/B runs remain bounded.
-    for (size_t index = 0u; index < m_state->slots.size(); ++index)
-    {
-        auto& slot = m_state->slots[index];
-        if (slot.leased)
-            continue;
-        if (slot.object != nullptr && slot.object->IsAlive())
+        for (size_t index = 0u; index < m_state->slots.size(); ++index)
         {
-            (void)m_state->scene->DestroyGameObject(*slot.object);
-            m_state->scene->CollectGarbages();
+            auto& slot = m_state->slots[index];
+            if (slot.leased || slot.object == nullptr || !slot.object->IsAlive() || !allowReuse || !slot.pooled)
+                continue;
+
+            slot.leased = true;
+            ++m_state->activeLeaseCount;
+            ++m_state->reuseHitCount;
+            ++slot.serial;
+            if (slot.serial == 0u)
+                slot.serial = 1u;
+            slot.object->SetName(std::string(debugName));
+            slot.object->SetActive(true);
+            return Lease(m_state, index, slot.serial);
         }
-        slot.object = nullptr;
-        auto& object = m_state->scene->CreateEditorTransientGameObject(std::string(debugName));
-        object.AddComponent<NLS::Engine::MeshFilter>();
-        object.AddComponent<NLS::Engine::MeshRenderer>();
-        object.SetActive(true);
-        slot.object = &object;
-        slot.leased = true;
-        slot.pooled = allowReuse;
-        ++m_state->activeLeaseCount;
-        ++m_state->allocationCount;
-        ++slot.serial;
-        if (slot.serial == 0u)
-            slot.serial = 1u;
-        return Lease(m_state, index, slot.serial);
+
+        // The diagnostic legacy path deliberately does not reuse a live proxy.
+        // Recycle an empty slot, if possible, so repeated A/B runs remain bounded.
+        for (size_t index = 0u; index < m_state->slots.size(); ++index)
+        {
+            auto& slot = m_state->slots[index];
+            if (slot.leased)
+                continue;
+            if (slot.object != nullptr && slot.object->IsAlive())
+            {
+                (void)m_state->scene->DestroyGameObject(*slot.object);
+                m_state->scene->CollectGarbages();
+            }
+            slot.object = nullptr;
+            auto& object = m_state->scene->CreateEditorTransientGameObject(std::string(debugName));
+            object.AddComponent<NLS::Engine::MeshFilter>();
+            object.AddComponent<NLS::Engine::MeshRenderer>();
+            object.SetActive(true);
+            slot.object = &object;
+            slot.leased = true;
+            slot.pooled = allowReuse;
+            ++m_state->activeLeaseCount;
+            ++m_state->allocationCount;
+            ++slot.serial;
+            if (slot.serial == 0u)
+                slot.serial = 1u;
+            return Lease(m_state, index, slot.serial);
+        }
     }
 
     if (m_state->slots.size() >= m_state->maxObjects)

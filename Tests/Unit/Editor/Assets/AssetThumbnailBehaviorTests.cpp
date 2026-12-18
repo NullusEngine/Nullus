@@ -1086,8 +1086,7 @@ public:
     size_t renderCount = 0u;
 };
 
-class LargePrefabAwaitingResidentPreviewRenderer final :
-    public NLS::Editor::IEditorThumbnailPreviewRenderer
+class IncompletePrefabAwaitingResidentPreviewRenderer final : public NLS::Editor::IEditorThumbnailPreviewRenderer
 {
 public:
     bool Supports(const NLS::Editor::AssetThumbnailRequest& request) const override
@@ -3159,7 +3158,7 @@ TEST(AssetThumbnailBehaviorTests, ImportedModelGpuBudgetFailureStaysGpuPendingWi
     std::filesystem::remove_all(root);
 }
 
-TEST(AssetThumbnailBehaviorTests, LargeColdPrefabStopsThumbnailWorkUntilResident)
+TEST(AssetThumbnailBehaviorTests, IncompletePrefabWaitsForResidentResourcesWithoutRetryingEachFrame)
 {
     const ScopedThumbnailPerformanceJobSystem jobSystem;
     using namespace NLS::Core;
@@ -3182,7 +3181,7 @@ TEST(AssetThumbnailBehaviorTests, LargeColdPrefabStopsThumbnailWorkUntilResident
     request.previewRendererVersion = "large-cold-await-resident:v1";
     request.settingsFingerprint = "large-cold-await-resident";
 
-    LargePrefabAwaitingResidentPreviewRenderer renderer;
+    IncompletePrefabAwaitingResidentPreviewRenderer renderer;
     AssetThumbnailService service;
     ASSERT_EQ(service.RequestAssetPreview(request).status, AssetThumbnailServiceStatus::Pending);
 
@@ -3192,7 +3191,7 @@ TEST(AssetThumbnailBehaviorTests, LargeColdPrefabStopsThumbnailWorkUntilResident
     EXPECT_EQ(deferred->diagnostic, "thumbnail-prefab-preview-awaiting-resident-load");
     EXPECT_EQ(renderer.pumpCount, 1u);
     EXPECT_EQ(renderer.renderCount, 0u)
-        << "A cold large Prefab must stop before mesh/material GPU preparation.";
+        << "A deferred snapshot cannot enter GPU preparation.";
     EXPECT_EQ(service.GetQueuedRequestCount(), 0u);
     EXPECT_FALSE(service.HasQueuedGpuPreviewResourceContinuation());
 
@@ -3640,7 +3639,7 @@ TEST(AssetThumbnailBehaviorTests, LargePrefabEmptyGpuFrameDoesNotScheduleCpuArti
     request.settingsFingerprint = "large-empty-frame-no-cpu-fallback";
 
     TransparentVaryingRgbPreviewRenderer renderer(
-        kMaxColdGpuPreviewPrefabDrawItems + 1u);
+        kMaxCpuFallbackPrefabDrawItems + 1u);
     AssetThumbnailService service;
     ASSERT_EQ(service.RequestAssetPreview(request).status, AssetThumbnailServiceStatus::Pending);
 
@@ -4072,13 +4071,45 @@ TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewDetectsTerminalAsyncMeshFailur
     std::filesystem::remove_all(root);
 }
 
-TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewReusesSnapshotWhileResourcesArePending)
+namespace
+{
+void VerifyColdPreviewDependencyRequests(
+    const std::string& sourcePath,
+    const size_t drawCount,
+    const bool differentMaterialSubAsset = false)
 {
     using namespace NLS::Core;
     using namespace NLS::Editor;
+    using namespace NLS::Engine;
 
     const auto root = MakeThumbnailPerformanceRoot();
     auto prefab = MakePrefabArtifactWithPreviewRendererDependencies();
+    PropertyValue::ArrayValue children;
+    for (size_t index = 1u; index < drawCount; ++index)
+    {
+        const auto makeId = [index](const std::string& component)
+        {
+            return NLS::Engine::ObjectId(NLS::Guid::NewDeterministic(component + std::to_string(index)));
+        };
+        auto object = prefab.graph.objects[0];
+        auto filter = prefab.graph.objects[1];
+        auto renderer = prefab.graph.objects[2];
+        for (auto* record : {&object, &filter, &renderer})
+        {
+            record->id = makeId(record->typeName);
+            record->localIdentifierInFile = MakeLocalIdentifierInFile(record->id);
+        }
+        object.properties = {
+            {"components", PropertyValue::Array({PropertyValue::OwnedReference(filter.id), PropertyValue::OwnedReference(renderer.id)})},
+            {"parent", PropertyValue::ObjectReference(ObjectIdentifier::LocalObject(MakeLocalIdentifierInFile(prefab.graph.root)))},
+            MakePreviewTransformProperty(static_cast<double>(index), 0.0, 0.0, 1.0, 1.0, 1.0)};
+        children.push_back(PropertyValue::OwnedReference(object.id));
+        prefab.graph.objects.push_back(std::move(object));
+        prefab.graph.objects.push_back(std::move(filter));
+        prefab.graph.objects.push_back(std::move(renderer));
+    }
+    prefab.graph.objects.front().properties.push_back({"children", PropertyValue::Array(std::move(children))});
+    ASSERT_EQ(BuildPreviewRenderableSnapshot(prefab).drawItems.size(), drawCount);
     const auto assetId = prefab.assetId;
     const auto prefabPayload = NLS::Engine::ObjectGraphWriter::Write(prefab.graph);
     const auto prefabArtifactPath =
@@ -4093,7 +4124,7 @@ TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewReusesSnapshotWhileResourcesAr
         NLS::Guid::Parse("60606060-6060-4060-8060-606060606060"));
     prefab.resolvedAssets[0].artifactPath = meshArtifactPath;
     prefab.resolvedAssets[1].artifactPath = materialArtifactPath;
-    WriteBinaryFile(root / "Assets" / "Models" / "Hero.fbx", std::vector<uint8_t>{'f', 'b', 'x'});
+    WriteBinaryFile(root / sourcePath, std::vector<uint8_t>(prefabPayload.begin(), prefabPayload.end()));
     WriteBinaryFile(
         root / meshArtifactPath,
         NLS::Render::SerializeMeshArtifact(TriangleMeshArtifact()));
@@ -4113,7 +4144,7 @@ TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewReusesSnapshotWhileResourcesAr
         "surfaceMode=Opaque\n");
     NLS::Core::ArtifactManifest manifest;
     manifest.sourceAssetId = assetId;
-    manifest.importerId = "scene-model";
+    manifest.importerId = sourcePath.ends_with(".prefab") ? "prefab" : "scene-model";
     manifest.importerVersion = 1u;
     manifest.targetPlatform = "editor";
     manifest.primarySubAssetKey = "prefab:Hero";
@@ -4138,7 +4169,49 @@ TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewReusesSnapshotWhileResourcesAr
         "native-material",
         materialArtifactPath,
         "material-hash"));
-    WriteThumbnailPerformanceArtifactDatabase(root, manifest);
+    const bool authoredPrefab = sourcePath.ends_with(".prefab");
+    std::shared_ptr<const AssetDatabasePublishedState> prefabPublication;
+    if (authoredPrefab)
+    {
+        ArtifactManifest meshManifest;
+        meshManifest.sourceAssetId = meshId;
+        meshManifest.targetPlatform = "editor";
+        meshManifest.primarySubAssetKey = "mesh:Hero";
+        meshManifest.subAssets.push_back(manifest.subAssets[1]);
+        ArtifactManifest materialManifest;
+        materialManifest.sourceAssetId = materialId;
+        materialManifest.targetPlatform = "editor";
+        materialManifest.primarySubAssetKey = "material:Hero";
+        materialManifest.subAssets.push_back(manifest.subAssets[2]);
+        if (differentMaterialSubAsset)
+        {
+            materialManifest.primarySubAssetKey = "material:Other";
+            materialManifest.subAssets.front().subAssetKey = "material:Other";
+        }
+        manifest.subAssets.resize(1u);
+        WriteThumbnailPerformanceArtifactDatabaseForSource(root, meshManifest, "Assets/Models/Shared.fbx");
+        WriteThumbnailPerformanceArtifactDatabaseForSource(root, materialManifest, "Assets/Materials/Shared.mat");
+        WriteThumbnailPerformanceArtifactDatabaseForSource(root, manifest, sourcePath);
+
+        auto publication = std::make_shared<ImportedAssetDB::Publication>();
+        publication->emplace(assetId, ImportedAssetDB::PublishedSource{manifest, ArtifactRecordStatus::UpToDate});
+        publication->emplace(meshId, ImportedAssetDB::PublishedSource{meshManifest, ArtifactRecordStatus::UpToDate});
+        publication->emplace(materialId, ImportedAssetDB::PublishedSource{materialManifest, ArtifactRecordStatus::UpToDate});
+        auto state = std::make_shared<AssetDatabasePublishedState>();
+        state->roots = MakeProjectEditorAssetRoots(root);
+        state->importedAssets = publication;
+        prefabPublication = state;
+        ASSERT_TRUE(AssetDatabase::LoadPrefabArtifactByAssetId(
+                        assetId,
+                        "prefab:Hero",
+                        state->roots,
+                        state->importedAssets.get())
+                        .has_value());
+    }
+    else
+    {
+        WriteThumbnailPerformanceArtifactDatabase(root, manifest);
+    }
 
     CountingMeshManager meshManager;
     NLS::Core::MaterialManager materialManager;
@@ -4149,7 +4222,9 @@ TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewReusesSnapshotWhileResourcesAr
     AssetThumbnailRequest request;
     request.projectRoot = root;
     request.assetId = assetId;
-    request.sourceAssetPath = "Assets/Models/Hero.fbx";
+    request.sourceAssetPath = sourcePath;
+    if (authoredPrefab)
+        request.assetDatabaseSnapshot = prefabPublication;
     request.subAssetKey = "prefab:Hero";
     request.artifactPath = prefabArtifactPath;
     request.kind = AssetThumbnailKind::PrefabPreview;
@@ -4163,15 +4238,33 @@ TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewReusesSnapshotWhileResourcesAr
 
     const ScopedThumbnailPerformanceJobSystem jobSystem;
     ASSERT_TRUE(jobSystem.IsInitialized());
+#if defined(NLS_ENABLE_TEST_HOOKS)
+    if (authoredPrefab)
+    {
+        const auto snapshot = PreparePrefabPreviewSnapshotForTesting(request);
+        ASSERT_NE(snapshot, nullptr);
+        ASSERT_EQ(snapshot->drawItems.size(), drawCount);
+        EXPECT_EQ(snapshot->drawItems.front().meshPath, meshArtifactPath);
+        ASSERT_EQ(snapshot->drawItems.front().materialPaths.size(), 1u);
+        EXPECT_EQ(
+            snapshot->drawItems.front().materialPaths.front(),
+            differentMaterialSubAsset ? std::string{} : materialArtifactPath);
+    }
+#endif
     auto& driver = EnsureThumbnailPerformanceTestDriver();
     const ScopedServiceOverride driverOverride(driver);
     EditorThumbnailPreviewRenderer renderer(driver);
     EditorThumbnailPreviewResult first;
-    for (size_t attempt = 0u; attempt < 128u && meshManager.asyncRequestCount == 0u; ++attempt)
+    for (size_t attempt = 0u;
+         attempt < 128u && meshManager.asyncRequestCount == 0u && (first.diagnostic.empty() || first.diagnostic.rfind("thumbnail-gpu-preview-resources-pending", 0u) == 0u);
+         ++attempt)
     {
         first = renderer.Render(request);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (first.diagnostic.empty() || first.diagnostic.rfind("thumbnail-gpu-preview-resources-pending", 0u) == 0u)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    ASSERT_EQ(meshManager.asyncRequestCount, 1u) << first.diagnostic;
+    EXPECT_EQ(meshManager.prewarmCount, 0u);
     ASSERT_TRUE(first.rgbaPixels.empty());
     ExpectResourcesPendingDiagnostic(first.diagnostic);
 
@@ -4180,6 +4273,7 @@ TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewReusesSnapshotWhileResourcesAr
 
     const auto second = renderer.Render(request);
 
+    EXPECT_EQ(meshManager.asyncRequestCount, 1u);
     EXPECT_TRUE(second.rgbaPixels.empty());
     ExpectResourcesPendingDiagnostic(second.diagnostic);
     const auto telemetry = NLS::Core::SnapshotArtifactLoadTelemetry();
@@ -4193,12 +4287,33 @@ TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewReusesSnapshotWhileResourcesAr
         CountArtifactTelemetryStageForPathSuffix(
             telemetry,
             NLS::Core::ArtifactLoadTelemetryStage::ThumbnailGpuPreviewPrepareResources,
-            "Assets/Models/Hero.fbx|prefab:Hero"),
+            sourcePath + "|prefab:Hero"),
         0u)
         << "A cached prefab preview snapshot with pending dependencies should only pump those dependencies, "
            "not rescan and resolve every draw item again on the UI thread.";
 
     std::filesystem::remove_all(root);
+}
+} // namespace
+
+TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewReusesSnapshotWhileResourcesArePending)
+{
+    VerifyColdPreviewDependencyRequests("Assets/Models/Hero.fbx", 1u);
+}
+
+TEST(AssetThumbnailBehaviorTests, LargeAuthoredPrefabRequestsDependenciesWithoutAnOpenScene)
+{
+    VerifyColdPreviewDependencyRequests("Assets/Prefabs/Hero.prefab", 65u);
+}
+
+TEST(AssetThumbnailBehaviorTests, AuthoredPrefabDoesNotResolveAnUnrelatedMaterialSubAsset)
+{
+    VerifyColdPreviewDependencyRequests("Assets/Prefabs/Hero.prefab", 65u, true);
+}
+
+TEST(AssetThumbnailBehaviorTests, LargeImportedModelRequestsSharedMeshOnlyOnce)
+{
+    VerifyColdPreviewDependencyRequests("Assets/Models/Hero.fbx", 128u);
 }
 
 TEST(AssetThumbnailBehaviorTests, ResidentPrefabPreviewUsesReadyResourcesWithoutArtifactOrAsyncLoads)
@@ -6318,22 +6433,6 @@ TEST(AssetThumbnailBehaviorTests, ActiveResourceWorkRefreshesUnchangedProgressTo
         << "A genuinely stalled continuation must still remain eligible for the bounded timeout.";
 }
 
-TEST(AssetThumbnailBehaviorTests, LargeUnloadedPrefabDefersUntilResident)
-{
-    using namespace NLS::Editor;
-
-    EXPECT_TRUE(ShouldDeferLargePrefabPreviewUntilResidentForTesting(405u, false, "Assets/World.prefab"));
-}
-
-TEST(AssetThumbnailBehaviorTests, ImportedModelsCanBuildLargePreviewsWithoutAnOpenScene)
-{
-    using namespace NLS::Editor;
-
-    EXPECT_FALSE(ShouldDeferLargePrefabPreviewUntilResidentForTesting(507u, false, "Assets/Building.fbx"));
-    EXPECT_FALSE(ShouldDeferLargePrefabPreviewUntilResidentForTesting(507u, false, "Assets/Building.FBX"));
-    EXPECT_FALSE(ShouldDeferLargePrefabPreviewUntilResidentForTesting(450u, false, "Assets/Building.gltf"));
-}
-
 TEST(AssetThumbnailBehaviorTests, MeshManagerPumpAsyncLoadsForPathsLeavesUnrelatedThumbnailRequestsPending)
 {
 #if !defined(NLS_ENABLE_TEST_HOOKS)
@@ -7824,21 +7923,6 @@ TEST(AssetThumbnailBehaviorTests, ExactPathMeshPumpSkipsRepeatedArtifactPathReso
     meshManager.UnloadResources();
     std::filesystem::remove_all(root);
 #endif
-}
-
-TEST(AssetThumbnailBehaviorTests, SmallColdPrefabRemainsEligibleForImmediatePreview)
-{
-    using namespace NLS::Editor;
-
-    EXPECT_FALSE(ShouldDeferLargePrefabPreviewUntilResidentForTesting(64u, false));
-    EXPECT_TRUE(ShouldDeferLargePrefabPreviewUntilResidentForTesting(65u, false));
-}
-
-TEST(AssetThumbnailBehaviorTests, ResidentLargePrefabAlwaysUsesLoadedSceneResources)
-{
-    using namespace NLS::Editor;
-
-    EXPECT_FALSE(ShouldDeferLargePrefabPreviewUntilResidentForTesting(2048u, true));
 }
 
 TEST(AssetThumbnailBehaviorTests, PrefabPreviewProxyUsesRealMeshBoundsForCollapsedNodeTransforms)

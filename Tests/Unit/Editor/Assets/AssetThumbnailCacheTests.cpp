@@ -3395,7 +3395,7 @@ TEST(AssetThumbnailCacheTests, ServiceBuildsRequestsFromSourceAndGeneratedItems)
     const auto prefabRequest = BuildAssetThumbnailRequestForItem(root, prefab, 96u);
     ASSERT_TRUE(prefabRequest.has_value());
     EXPECT_EQ(prefabRequest->kind, AssetThumbnailKind::PrefabPreview);
-    EXPECT_EQ(prefabRequest->previewRendererVersion, "asset-browser-thumbnail-renderer:v40");
+    EXPECT_EQ(prefabRequest->previewRendererVersion, "asset-browser-thumbnail-renderer:v41");
     EXPECT_EQ(prefabRequest->settingsFingerprint, "asset-browser-thumbnail:v38-prefab-complete-material-fallback");
     EXPECT_FALSE(prefabRequest->dependencyStamp.empty());
     EXPECT_EQ(prefabRequest->colorSpaceMode, "srgb");
@@ -5941,7 +5941,7 @@ TEST(AssetThumbnailCacheTests, ImportedPrefabThumbnailContinuationIsProcessLocal
     WriteBinaryFile(root / artifactPath, std::vector<uint8_t>{'p'});
 
     auto snapshot = std::make_shared<PreviewRenderableSnapshot>();
-    snapshot->drawItems.resize(kMaxColdGpuPreviewPrefabDrawItems + 1u);
+    snapshot->drawItems.resize(65u);
     snapshot->expectedDrawItemCount = snapshot->drawItems.size();
     const auto importingRegistry = ResidentPrefabPreviewRegistry::Create();
     ASSERT_TRUE(importingRegistry->RegisterImportedPrefabSnapshot(
@@ -6077,24 +6077,6 @@ TEST(AssetThumbnailCacheTests, PendingImportedThumbnailsRetainTopologyUnderInact
     EXPECT_TRUE(registry->GetSnapshotState(secondIdentity, secondFreshness).has_value());
 
     std::filesystem::remove_all(root);
-}
-
-TEST(AssetThumbnailCacheTests, LargePrefabRequiresResidentSnapshotAfterRestart)
-{
-#if !defined(NLS_ENABLE_TEST_HOOKS)
-    GTEST_SKIP() << "NLS_ENABLE_TEST_HOOKS is required to inspect the large Prefab admission policy.";
-#else
-    using namespace NLS::Editor;
-
-    const auto largeDrawItemCount = kMaxColdGpuPreviewPrefabDrawItems + 1u;
-    EXPECT_TRUE(ShouldDeferLargePrefabPreviewUntilResidentForTesting(
-        largeDrawItemCount,
-        false));
-    EXPECT_FALSE(ShouldDeferLargePrefabPreviewUntilResidentForTesting(
-        largeDrawItemCount,
-        true))
-        << "Only a real scene/import resident snapshot may bypass the large Prefab gate.";
-#endif
 }
 
 TEST(AssetThumbnailCacheTests, NewImportContinuationRetriesOlderResourceTimeoutOnce)
@@ -13396,6 +13378,27 @@ TEST(AssetThumbnailCacheTests, ThumbnailPreviewProxyPoolReusesObjectsAndKeepsLea
     EXPECT_NE(second->Serial(), firstSerial);
     EXPECT_EQ(pool.GetReuseHitCount(), 1u);
     EXPECT_EQ(pool.GetAllocationCount(), 1u);
+}
+
+TEST(AssetThumbnailCacheTests, ThumbnailPreviewProxyPoolKeepsLargePrefabLeasesAlive)
+{
+    using namespace NLS::Editor;
+
+    NLS::Engine::Scene scene;
+    ThumbnailPreviewProxyPool pool(scene);
+    std::vector<ThumbnailPreviewProxyPool::Lease> leases;
+    leases.reserve(513u);
+    for (size_t index = 0u; index < 513u; ++index)
+    {
+        auto lease = pool.Acquire("Large prefab preview", false);
+        ASSERT_TRUE(lease.has_value()) << index;
+        ASSERT_NE(lease->Get(), nullptr);
+        leases.push_back(std::move(*lease));
+    }
+
+    EXPECT_EQ(pool.GetActiveLeaseCount(), 513u);
+    EXPECT_EQ(pool.GetObjectCount(), 513u);
+    EXPECT_NE(leases.front().Get(), leases.back().Get());
 }
 
 TEST(AssetThumbnailCacheTests, MaterialPreviewBindsReadyAsyncTextureDependencies)

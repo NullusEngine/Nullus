@@ -40,9 +40,8 @@ namespace NLS::Editor
 {
 struct PreviewRenderableSnapshot;
 
-// Large authored Prefabs wait for resident resources. Large imported models
-// can stream on the GPU, but must not fall back to CPU rasterization.
-inline constexpr size_t kMaxColdGpuPreviewPrefabDrawItems = 64u;
+/// @brief Maximum draw count allowed for CPU recovery after an empty GPU frame.
+inline constexpr size_t kMaxCpuFallbackPrefabDrawItems = 64u;
 
 struct EditorThumbnailPreviewResult
 {
@@ -265,15 +264,11 @@ bool ThumbnailPreviewSnapshotIsCompleteForGpuPrefabPreviewForTesting(
     const PreviewRenderableSnapshot& snapshot);
 bool ThumbnailPrefabPreparationUsesResidentSnapshotForTesting(
     const AssetThumbnailRequest& request);
-/// @brief Checks whether a cold preview must wait for scene resources.
-/// @param drawItemCount Number of draws in the complete preview snapshot.
-/// @param residentSnapshotUsed Whether a resident snapshot is available.
-/// @param sourceAssetPath Source path used to identify model importers.
-/// @return True when a resident scene is required.
-bool ShouldDeferLargePrefabPreviewUntilResidentForTesting(
-    size_t drawItemCount,
-    bool residentSnapshotUsed,
-    const std::string& sourceAssetPath = {});
+/// @brief Builds a prefab preview snapshot through the normal preparation path.
+/// @param request Prefab preview request and published dependency catalog.
+/// @return The prepared snapshot, or null when preparation fails.
+std::shared_ptr<const PreviewRenderableSnapshot> PreparePrefabPreviewSnapshotForTesting(
+    const AssetThumbnailRequest& request);
 bool ShouldDeferPrefabPreviewForResourceReadinessForTesting(
     size_t pendingMeshResourceCount,
     size_t pendingMaterialResourceCount,

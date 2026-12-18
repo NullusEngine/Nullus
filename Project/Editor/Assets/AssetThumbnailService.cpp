@@ -562,7 +562,8 @@ bool UsesPreviewBlit(const AssetThumbnailRequest& request)
     return (request.kind == AssetThumbnailKind::Texture && request.previewRendererVersion == kTextureBlitRendererVersion) || (request.kind == AssetThumbnailKind::AudioWaveform && request.previewRendererVersion == kAudioBlitRendererVersion);
 }
 constexpr const char* kMeshGpuThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v21";
-constexpr const char* kPrefabThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v40";
+constexpr const char* kImportedModelThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v40";
+constexpr const char* kPrefabThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v41";
 constexpr const char* kPbrMaterialThumbnailRendererVersion = "asset-browser-thumbnail-renderer:v22";
 
 std::string FallbackIconForKind(const AssetThumbnailKind kind)
@@ -6619,7 +6620,7 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
             request.previewRendererVersion = kMeshGpuThumbnailRendererVersion;
             break;
         case AssetThumbnailKind::PrefabPreview:
-            request.previewRendererVersion = kPrefabThumbnailRendererVersion;
+            request.previewRendererVersion = NLS::Core::InferAssetType(request.sourceAssetPath) == NLS::Core::AssetType::ModelScene ? kImportedModelThumbnailRendererVersion : kPrefabThumbnailRendererVersion;
             break;
         case AssetThumbnailKind::MaterialSphere:
             request.previewRendererVersion = kPbrMaterialThumbnailRendererVersion;
@@ -9522,11 +9523,7 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
             RestoreDeferredCacheKeys(deferredCacheKeys);
             return result;
         }
-        const bool largePrefabPreview =
-            preview.expectedSceneDrawCount > kMaxColdGpuPreviewPrefabDrawItems ||
-            (preview.previewSnapshot != nullptr &&
-                preview.previewSnapshot->drawItems.size() >
-                    kMaxColdGpuPreviewPrefabDrawItems);
+        const bool largePrefabPreview = preview.expectedSceneDrawCount > kMaxCpuFallbackPrefabDrawItems || (preview.previewSnapshot != nullptr && preview.previewSnapshot->drawItems.size() > kMaxCpuFallbackPrefabDrawItems);
         const bool shouldUseCpuPrefabFallback =
             request.kind == AssetThumbnailKind::PrefabPreview &&
             !largePrefabPreview &&

@@ -15,6 +15,9 @@ class Scene;
 
 namespace NLS::Editor
 {
+/// @brief Maximum number of live transient objects in a preview scene.
+inline constexpr size_t kThumbnailPreviewProxyCapacity = 24000u;
+
 /// Reuses the transient objects used to assemble thumbnail preview scenes.
 ///
 /// A lease is deliberately separate from the pool slot. The lease can be moved
@@ -52,7 +55,7 @@ public:
 
     explicit ThumbnailPreviewProxyPool(
         NLS::Engine::Scene& scene,
-        size_t maxObjects = 512u);
+        size_t maxObjects = kThumbnailPreviewProxyCapacity);
     ~ThumbnailPreviewProxyPool();
 
     ThumbnailPreviewProxyPool(const ThumbnailPreviewProxyPool&) = delete;

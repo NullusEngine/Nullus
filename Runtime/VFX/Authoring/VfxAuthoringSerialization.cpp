@@ -18,6 +18,7 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include <cmath>
 #endif
 
 namespace NLS::VFX

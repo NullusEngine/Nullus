@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <cmath>
 
 #if defined(__APPLE__)
 #include "Rendering/MetalViewportRenderer.h"

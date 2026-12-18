@@ -125,6 +125,7 @@
 #include <Windowing/Inputs/EKey.h>
 #include <Windowing/Inputs/EMouseButton.h>
 #include <Windowing/Inputs/EMouseButtonState.h>
+#include <cmath>
 using namespace NLS::Core;
 using namespace NLS::Editor;
 namespace NLS

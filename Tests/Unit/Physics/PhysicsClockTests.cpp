@@ -3,6 +3,7 @@
 #include <Physics/PhysicsPoseHistory.h>
 
 #include <limits>
+#include <cmath>
 
 using namespace NLS::Physics;
 

@@ -24,6 +24,7 @@
 #include "Rendering/FrameGraph/RdgParityCheck.h"
 
 #include <Rendering/Context/TransparentSubmission.h>
+#include <cmath>
 #include "Assets/SpriteProjectSettings.h"
 #include "Rendering/SceneRenderStoreRegistry.h"
 #include "Rendering/SceneProxySourceRegistry.h"

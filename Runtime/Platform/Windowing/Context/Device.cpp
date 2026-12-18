@@ -27,6 +27,10 @@
 #include "Windowing/Cursor/X11/X11Cursor.h"
 #include <chrono>
 #endif
+#if defined(__APPLE__)
+#include "Windowing/Backends/Cocoa/CocoaWindow.h"
+#include "Windowing/Cursor/Cocoa/CocoaCursor.h"
+#endif
 #include <Image.h>
 #ifdef _WIN32
     #ifndef NOMINMAX

@@ -4,6 +4,7 @@
 #include <functional>
 #include <limits>
 #include <unordered_set>
+#include <cmath>
 
 namespace NLS::VFX
 {

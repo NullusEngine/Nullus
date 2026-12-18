@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <cmath>
 
 #include "Math/Matrix4.h"
 #include "Math/Quaternion.h"

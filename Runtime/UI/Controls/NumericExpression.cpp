@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <vector>
+#include <cmath>
 
 namespace NLS::UI
 {

@@ -776,7 +776,12 @@ Engine::TypeTreeResult AccessorSerializedBackend::BuildTypeTree(
     const bool fixedLayout = m_componentHeaderOnly || !dynamic_cast<const NLS::Scripting::ScriptComponent*>(object);
     if (fixedLayout)
     {
-        if (const auto cached = m_layout.load(); cached && cached->Matches(*object))
+        std::shared_ptr<const FieldLayout> cached;
+        {
+            const std::lock_guard lock(m_layoutMutex);
+            cached = m_layout;
+        }
+        if (cached && cached->Matches(*object))
             return {cached->schema, {}};
     }
 
@@ -787,7 +792,10 @@ Engine::TypeTreeResult AccessorSerializedBackend::BuildTypeTree(
     if (!layout->schema)
         return {nullptr, "Failed to build accessor TypeTree."};
     if (fixedLayout)
-        m_layout.store(layout);
+    {
+        const std::lock_guard lock(m_layoutMutex);
+        m_layout = layout;
+    }
     return {layout->schema, {}};
 }
 
@@ -798,7 +806,11 @@ Engine::StreamResult AccessorSerializedBackend::SerializeTarget(const Serialized
     if (object == nullptr || schema == nullptr) return {nullptr, "Accessor serialized target is no longer valid."};
     std::vector<uint8_t> bytes;
     std::string error;
-    const auto layout = m_layout.load();
+    std::shared_ptr<const FieldLayout> layout;
+    {
+        const std::lock_guard lock(m_layoutMutex);
+        layout = m_layout;
+    }
     const bool useLayout = layout && layout->schema == schema && layout->Matches(*object);
     std::vector<Descriptor> currentFields;
     if (!useLayout)
@@ -923,7 +935,11 @@ SerializedVersionStamp AccessorSerializedBackend::GetVersion(const SerializedTar
         data = combine(data, transform->GetRenderRevision());
 
     // The raw transform and canvas accessors also permit updates outside the component setters.
-    const auto layout = m_layout.load();
+    std::shared_ptr<const FieldLayout> layout;
+    {
+        const std::lock_guard lock(m_layoutMutex);
+        layout = m_layout;
+    }
     const bool useLayout = layout && layout->Matches(*object);
     std::vector<Descriptor> fields;
     if (!useLayout)

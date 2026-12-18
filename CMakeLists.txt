@@ -755,9 +755,16 @@ if(NLS_RENDER_API STREQUAL "Vulkan")
             endif()
         endif()
     endif()
-    # A preinstalled SDK on the host remains a legitimate fallback.
-    find_program(NLS_VULKAN_DXC_EXECUTABLE NAMES dxc.exe dxc
-        HINTS ${_nls_dxc_candidates})
+    # An explicit DXC_PATH names the executable itself, so take it as-is; the manifest and
+    # a host install are searched as directories.
+    set(NLS_VULKAN_DXC_EXECUTABLE "")
+    if(_nls_dxc_env_path AND EXISTS "${_nls_dxc_env_path}")
+        set(NLS_VULKAN_DXC_EXECUTABLE "${_nls_dxc_env_path}")
+    else()
+        # A preinstalled SDK on the host remains a legitimate fallback.
+        find_program(NLS_VULKAN_DXC_EXECUTABLE NAMES dxc.exe dxc
+            HINTS ${_nls_dxc_candidates})
+    endif()
     if(NOT NLS_VULKAN_DXC_EXECUTABLE)
         message(FATAL_ERROR
             "Vulkan requires a native dxc executable for SPIR-V shader compilation. "

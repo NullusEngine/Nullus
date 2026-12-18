@@ -32,6 +32,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
@@ -42,6 +44,26 @@ namespace NLS::meta
     {
         // make sure we always have a reference to the gDatabase
         #define gDatabase ReflectionDatabase::Instance( )
+
+        // std::from_chars has no floating-point overload in libc++, so parse through
+        // strtof/strtod. Those honour the active locale, so the value is only accepted when
+        // the text uses the C locale's decimal point and the whole string was consumed.
+        template<typename TNumber>
+        bool ParseFloatingPoint(const std::string_view text, TNumber& out)
+        {
+            if (text.empty( ) || text.front( ) == ' ' || text.back( ) == ' ')
+                return false;
+
+            std::string buffer(text);
+            char* end = nullptr;
+            if constexpr (std::is_same_v<TNumber, float>)
+                out = std::strtof(buffer.c_str( ), &end);
+            else
+                out = std::strtod(buffer.c_str( ), &end);
+            if (end != buffer.c_str( ) + buffer.size( ))
+                return false;
+            return std::isfinite(static_cast<double>(out));
+        }
 
         Json SerializeNumericEnum(const Enum& enumeration, const Variant& instance)
         {
@@ -584,8 +606,7 @@ namespace NLS::meta
                 if (GetSize( ) == 4u)
                 {
                     float parsed = 0.0f;
-                    const auto result = std::from_chars( text.data( ), text.data( ) + text.size( ), parsed );
-                    if (result.ec != std::errc( ) || result.ptr != text.data( ) + text.size( ))
+                    if (!ParseFloatingPoint( text, parsed ))
                         return false;
                     value = Variant( parsed );
                     return true;
@@ -593,8 +614,7 @@ namespace NLS::meta
                 if (GetSize( ) == 8u)
                 {
                     double parsed = 0.0;
-                    const auto result = std::from_chars( text.data( ), text.data( ) + text.size( ), parsed );
-                    if (result.ec != std::errc( ) || result.ptr != text.data( ) + text.size( ))
+                    if (!ParseFloatingPoint( text, parsed ))
                         return false;
                     value = Variant( parsed );
                     return true;

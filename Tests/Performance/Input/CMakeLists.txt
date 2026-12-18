@@ -77,7 +77,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND BUILD_TESTING)
         "${NLS_INPUT_BENCH_ROOT}/Runtime/Platform/Windowing/Inputs/ControllerInput.cpp"
         "${NLS_INPUT_BENCH_ROOT}/Runtime/Core/Inputs/InputSerialization.cpp")
     target_include_directories(NullusInputReleaseTests PRIVATE
-        "${NLS_INPUT_BENCH_ROOT}/Runtime/Platform" "${NLS_INPUT_BENCH_ROOT}/Runtime/Engine")
+        "${NLS_INPUT_BENCH_ROOT}/Runtime/Platform"
+        "${NLS_INPUT_BENCH_ROOT}/Runtime/Platform/Windowing/Inputs"
+        "${NLS_INPUT_BENCH_ROOT}/Runtime/Engine"
+        "${NLS_INPUT_BENCH_ROOT}/Runtime/Core"
+        "${NLS_INPUT_BENCH_ROOT}/Runtime/Math"
+        "${NLS_INPUT_BENCH_ROOT}/Runtime/Rendering"
+        "${NLS_INPUT_BENCH_ROOT}/Runtime/UI")
     target_compile_definitions(NullusInputReleaseTests PRIVATE NLS_ROOT_DIR="${NLS_INPUT_BENCH_ROOT}")
     target_link_libraries(NullusInputReleaseTests PRIVATE NullusInputBenchCore gtest_main)
     if(MSVC)

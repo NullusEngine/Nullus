@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -207,7 +208,10 @@ bool BuildCommandStreamSnapshot(const RHIUiCommandStreamSnapshot& stream, UiDraw
         pageVertexBase[pageIndex] = static_cast<uint32_t>(drawList.vertices.size());
         pageIndexBase[pageIndex] = static_cast<uint32_t>(drawList.indices.size());
         static_assert(std::is_trivially_copyable_v<UiDrawVertex> && std::is_trivially_copyable_v<NLS::UI::UIDrawVertex>);
-        static_assert(std::is_layout_compatible_v<UiDrawVertex, NLS::UI::UIDrawVertex>);
+        // UiDrawVertex is an alias of NLS::UI::UIDrawVertex (see the using above), so the memcpy
+        // below needs no layout compatibility check beyond the size being the four vectors.
+        static_assert(sizeof(UiDrawVertex) == sizeof(float) * 9u);
+        static_assert(offsetof(UiDrawVertex, position) == 0u);
         if (!page.vertices.empty())
         {
             const auto first = drawList.vertices.size();

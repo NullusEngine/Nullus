@@ -40,7 +40,7 @@ namespace NLS::Render::Backend
 {
     namespace
     {
-        constexpr NLS::Render::RHI::BackendType kMetalBackendType = NLS::Render::RHI::BackendType::Metal;
+        constexpr NLS::Render::BackendType kMetalBackendType = NLS::Render::BackendType::Metal;
         constexpr uint32_t kMetalPushConstantBufferIndex = 30u;
         constexpr uint32_t kMetalPassStorageBufferBase = 23u;
         constexpr uint32_t kMetalSpirvStorageBindingOffset = 64u;
@@ -55,16 +55,16 @@ namespace NLS::Render::Backend
             {
                 [(__bridge id)value release];
             });
-            (void)NLS::Render::Context::RhiCommandListExecutor::Get().DeferRelease({std::move(owner)});
+            (void)NLS::Render::RhiCommandListExecutor::Get().DeferRelease({std::move(owner)});
         }
 
-        NLS::Render::RHI::RHIQueueOperationResult CommitMetalCommandBuffer(
+        NLS::Render::RHIQueueOperationResult CommitMetalCommandBuffer(
             id<MTLCommandBuffer> commandBuffer,
             const std::string& debugName,
             const bool waitForCompletion = false,
             const bool presents = false)
         {
-            return NLS::Render::Context::RhiCommandListExecutor::Get().RunBackendOperation(
+            return NLS::Render::RhiCommandListExecutor::Get().RunBackendOperation(
                 debugName, [commandBuffer, debugName, waitForCompletion]
                 {
                     @autoreleasepool
@@ -79,7 +79,7 @@ namespace NLS::Render::Backend
                             if (completed.status == MTLCommandBufferStatusError)
                             {
                                 const char* message = completed.error.localizedDescription.UTF8String;
-                                NLS::Render::Context::RhiCommandListExecutor::Get().NotifyDeviceLost(
+                                NLS::Render::RhiCommandListExecutor::Get().NotifyDeviceLost(
                                     debugName + ": " + std::string(message != nullptr ? message : "Metal command buffer failed"));
                                 RetainUnsafeMetalResource(completed);
                             }
@@ -92,10 +92,10 @@ namespace NLS::Render::Backend
                             while (commandBuffer.status != MTLCommandBufferStatusCompleted &&
                                 commandBuffer.status != MTLCommandBufferStatusError)
                             {
-                                if (NLS::Render::Context::RhiCommandListExecutor::Get().HasFailed())
+                                if (NLS::Render::RhiCommandListExecutor::Get().HasFailed())
                                 {
                                     result.code = RHIQueueOperationStatusCode::BackendFailure;
-                                    result.message = NLS::Render::Context::RhiCommandListExecutor::Get().GetFailureDiagnostic();
+                                    result.message = NLS::Render::RhiCommandListExecutor::Get().GetFailureDiagnostic();
                                     return result;
                                 }
                                 std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -129,7 +129,7 @@ namespace NLS::Render::Backend
 
         std::optional<uint32_t> ToMetalBufferBindingIndex(const uint32_t bindingSpace, const uint32_t binding)
         {
-            const uint32_t index = NLS::Render::RHI::BindingPointMap::GetUniformBufferBindingPoint(bindingSpace, binding);
+            const uint32_t index = NLS::Render::BindingPointMap::GetUniformBufferBindingPoint(bindingSpace, binding);
             return index < kMetalPushConstantBufferIndex ? std::optional<uint32_t>(index) : std::nullopt;
         }
 
@@ -137,7 +137,7 @@ namespace NLS::Render::Backend
         {
             // Indexed draws use t1, space3 for InstanceObjectIndices, which maps to buffer 21.
             // Keep their b1, space3 push constants in the reserved slot instead of aliasing it.
-            if (bindingSpace == NLS::Render::RHI::BindingPointMap::kObjectBindingSpace && binding == 1u)
+            if (bindingSpace == NLS::Render::BindingPointMap::kObjectBindingSpace && binding == 1u)
                 return kMetalPushConstantBufferIndex;
             return ToMetalBufferBindingIndex(bindingSpace, binding);
         }
@@ -146,7 +146,7 @@ namespace NLS::Render::Backend
         {
             // Pass parameters intentionally use both b0 and t0 in the same register space.
             // Keep storage buffers in a separate Metal buffer range from uniform buffers.
-            if (bindingSpace == NLS::Render::RHI::BindingPointMap::kPassBindingSpace)
+            if (bindingSpace == NLS::Render::BindingPointMap::kPassBindingSpace)
             {
                 const uint32_t index = kMetalPassStorageBufferBase + binding;
                 return index < kMetalPushConstantBufferIndex ? std::optional<uint32_t>(index) : std::nullopt;
@@ -157,22 +157,22 @@ namespace NLS::Render::Backend
 
         std::optional<uint32_t> ToMetalTextureBindingIndex(const uint32_t bindingSpace, const uint32_t binding)
         {
-            const uint32_t index = NLS::Render::RHI::BindingPointMap::GetTextureBindingPoint(bindingSpace, binding);
+            const uint32_t index = NLS::Render::BindingPointMap::GetTextureBindingPoint(bindingSpace, binding);
             return index < 128u ? std::optional<uint32_t>(index) : std::nullopt;
         }
 
         std::optional<uint32_t> ToMetalSamplerBindingIndex(const uint32_t bindingSpace, const uint32_t binding)
         {
-            const uint32_t index = bindingSpace * NLS::Render::RHI::BindingPointMap::kUniformBufferSpaceStride + binding;
+            const uint32_t index = bindingSpace * NLS::Render::BindingPointMap::kUniformBufferSpaceStride + binding;
             return index < 16u ? std::optional<uint32_t>(index) : std::nullopt;
         }
 
         std::optional<uint32_t> ToMetalBindingIndex(
-            const NLS::Render::RHI::BindingType type,
+            const NLS::Render::BindingType type,
             const uint32_t bindingSpace,
             const uint32_t binding)
         {
-            using NLS::Render::RHI::BindingType;
+            using NLS::Render::BindingType;
             switch (type)
             {
             case BindingType::UniformBuffer:
@@ -190,7 +190,7 @@ namespace NLS::Render::Backend
         }
 
         bool ValidateMetalBindingIndexSpan(
-            const NLS::Render::RHI::RHIBindingLayoutEntry& entry,
+            const NLS::Render::RHIBindingLayoutEntry& entry,
             std::string& reason)
         {
             if (entry.count == 0u)
@@ -198,7 +198,7 @@ namespace NLS::Render::Backend
                 reason = "descriptor count must be non-zero";
                 return false;
             }
-            if (entry.stageMask == NLS::Render::RHI::ShaderStageMask::None)
+            if (entry.stageMask == NLS::Render::ShaderStageMask::None)
             {
                 reason = "shader stage mask must be non-empty";
                 return false;
@@ -218,8 +218,8 @@ namespace NLS::Render::Backend
         }
 
         bool AreMetalBindingLayoutEntriesCompatible(
-            const NLS::Render::RHI::RHIBindingLayoutEntry& expected,
-            const NLS::Render::RHI::RHIBindingLayoutEntry& actual)
+            const NLS::Render::RHIBindingLayoutEntry& expected,
+            const NLS::Render::RHIBindingLayoutEntry& actual)
         {
             return expected.type == actual.type &&
                 expected.set == actual.set &&
@@ -229,9 +229,9 @@ namespace NLS::Render::Backend
                 expected.elementStride == actual.elementStride;
         }
 
-        uint32_t GetMetalBindingNamespace(const NLS::Render::RHI::BindingType type)
+        uint32_t GetMetalBindingNamespace(const NLS::Render::BindingType type)
         {
-            using NLS::Render::RHI::BindingType;
+            using NLS::Render::BindingType;
             switch (type)
             {
             case BindingType::UniformBuffer:
@@ -247,31 +247,31 @@ namespace NLS::Render::Backend
             return 3u;
         }
 
-        NLS::Render::RHI::ResourceState ResolveUploadedMetalTextureState(
-            const NLS::Render::RHI::RHITextureDesc& desc)
+        NLS::Render::ResourceState ResolveUploadedMetalTextureState(
+            const NLS::Render::RHITextureDesc& desc)
         {
-            using NLS::Render::RHI::ResourceState;
-            using NLS::Render::RHI::TextureUsageFlags;
-            if (NLS::Render::RHI::HasTextureUsage(desc.usage, TextureUsageFlags::Sampled))
+            using NLS::Render::ResourceState;
+            using NLS::Render::TextureUsageFlags;
+            if (NLS::Render::HasTextureUsage(desc.usage, TextureUsageFlags::Sampled))
                 return ResourceState::ShaderRead;
-            if (NLS::Render::RHI::HasTextureUsage(desc.usage, TextureUsageFlags::Storage))
+            if (NLS::Render::HasTextureUsage(desc.usage, TextureUsageFlags::Storage))
                 return ResourceState::ShaderWrite;
-            if (NLS::Render::RHI::HasTextureUsage(desc.usage, TextureUsageFlags::ColorAttachment))
+            if (NLS::Render::HasTextureUsage(desc.usage, TextureUsageFlags::ColorAttachment))
                 return ResourceState::RenderTarget;
-            if (NLS::Render::RHI::HasTextureUsage(desc.usage, TextureUsageFlags::DepthStencilAttachment))
+            if (NLS::Render::HasTextureUsage(desc.usage, TextureUsageFlags::DepthStencilAttachment))
                 return ResourceState::DepthWrite;
-            if (NLS::Render::RHI::HasTextureUsage(desc.usage, TextureUsageFlags::CopySrc))
+            if (NLS::Render::HasTextureUsage(desc.usage, TextureUsageFlags::CopySrc))
                 return ResourceState::CopySrc;
-            if (NLS::Render::RHI::HasTextureUsage(desc.usage, TextureUsageFlags::CopyDst))
+            if (NLS::Render::HasTextureUsage(desc.usage, TextureUsageFlags::CopyDst))
                 return ResourceState::CopyDst;
-            if (NLS::Render::RHI::HasTextureUsage(desc.usage, TextureUsageFlags::Present))
+            if (NLS::Render::HasTextureUsage(desc.usage, TextureUsageFlags::Present))
                 return ResourceState::Present;
             return ResourceState::Unknown;
         }
 
         bool IsLegalMetalCpuVisibleBufferState(
-            const NLS::Render::RHI::RHIBuffer& buffer,
-            const NLS::Render::RHI::ResourceState state)
+            const NLS::Render::RHIBuffer& buffer,
+            const NLS::Render::ResourceState state)
         {
             using namespace NLS::Render::RHI;
             if (buffer.GetDesc().memoryUsage == MemoryUsage::CPUToGPU)
@@ -281,7 +281,7 @@ namespace NLS::Render::Backend
             return true;
         }
 
-        MTLLoadAction ToMetalLoadAction(const NLS::Render::RHI::LoadOp loadOp)
+        MTLLoadAction ToMetalLoadAction(const NLS::Render::LoadOp loadOp)
         {
             using namespace NLS::Render::RHI;
             switch (loadOp)
@@ -293,14 +293,14 @@ namespace NLS::Render::Backend
             }
         }
 
-        MTLStoreAction ToMetalStoreAction(const NLS::Render::RHI::StoreOp storeOp)
+        MTLStoreAction ToMetalStoreAction(const NLS::Render::StoreOp storeOp)
         {
-            return storeOp == NLS::Render::RHI::StoreOp::Store
+            return storeOp == NLS::Render::StoreOp::Store
                 ? MTLStoreActionStore
                 : MTLStoreActionDontCare;
         }
 
-        MTLPrimitiveType ToMetalPrimitiveType(const NLS::Render::RHI::PrimitiveTopology topology)
+        MTLPrimitiveType ToMetalPrimitiveType(const NLS::Render::PrimitiveTopology topology)
         {
             using namespace NLS::Render::RHI;
             switch (topology)
@@ -324,7 +324,7 @@ namespace NLS::Render::Backend
             }
         }
 
-        MTLBlendFactor ToMetalBlendFactor(const NLS::Render::RHI::RHIBlendFactor factor)
+        MTLBlendFactor ToMetalBlendFactor(const NLS::Render::RHIBlendFactor factor)
         {
             using namespace NLS::Render::RHI;
             switch (factor)
@@ -343,7 +343,7 @@ namespace NLS::Render::Backend
             }
         }
 
-        MTLBlendOperation ToMetalBlendOperation(const NLS::Render::RHI::RHIBlendOp operation)
+        MTLBlendOperation ToMetalBlendOperation(const NLS::Render::RHIBlendOp operation)
         {
             using namespace NLS::Render::RHI;
             switch (operation)
@@ -357,7 +357,7 @@ namespace NLS::Render::Backend
             }
         }
 
-        MTLColorWriteMask ToMetalColorWriteMask(const NLS::Render::RHI::RHIColorWriteMask mask)
+        MTLColorWriteMask ToMetalColorWriteMask(const NLS::Render::RHIColorWriteMask mask)
         {
             using namespace NLS::Render::RHI;
             MTLColorWriteMask result = MTLColorWriteMaskNone;
@@ -402,23 +402,23 @@ namespace NLS::Render::Backend
             }
         }
 
-        MTLSamplerMinMagFilter ToMetalSamplerFilter(const NLS::Render::RHI::TextureFilter filter)
+        MTLSamplerMinMagFilter ToMetalSamplerFilter(const NLS::Render::TextureFilter filter)
         {
-            return filter == NLS::Render::RHI::TextureFilter::Nearest
+            return filter == NLS::Render::TextureFilter::Nearest
                 ? MTLSamplerMinMagFilterNearest
                 : MTLSamplerMinMagFilterLinear;
         }
 
-        MTLSamplerMipFilter ToMetalSamplerMipFilter(const NLS::Render::RHI::TextureMipFilter filter)
+        MTLSamplerMipFilter ToMetalSamplerMipFilter(const NLS::Render::TextureMipFilter filter)
         {
-            return filter == NLS::Render::RHI::TextureMipFilter::Nearest
+            return filter == NLS::Render::TextureMipFilter::Nearest
                 ? MTLSamplerMipFilterNearest
                 : MTLSamplerMipFilterLinear;
         }
 
-        MTLSamplerAddressMode ToMetalSamplerAddressMode(const NLS::Render::RHI::TextureWrap wrap)
+        MTLSamplerAddressMode ToMetalSamplerAddressMode(const NLS::Render::TextureWrap wrap)
         {
-            using NLS::Render::RHI::TextureWrap;
+            using NLS::Render::TextureWrap;
             switch (wrap)
             {
             case TextureWrap::ClampToEdge: return MTLSamplerAddressModeClampToEdge;
@@ -429,9 +429,9 @@ namespace NLS::Render::Backend
             }
         }
 
-        bool UsesMetalBorderColor(const NLS::Render::RHI::SamplerDesc& desc)
+        bool UsesMetalBorderColor(const NLS::Render::SamplerDesc& desc)
         {
-            using NLS::Render::RHI::TextureWrap;
+            using NLS::Render::TextureWrap;
             return desc.wrapU == TextureWrap::ClampToBorder ||
                 desc.wrapV == TextureWrap::ClampToBorder ||
                 desc.wrapW == TextureWrap::ClampToBorder;
@@ -450,8 +450,8 @@ namespace NLS::Render::Backend
         }
 
         MTLPixelFormat ToMetalPixelFormat(
-            const NLS::Render::RHI::TextureFormat format,
-            const NLS::Render::RHI::TextureColorSpace colorSpace)
+            const NLS::Render::TextureFormat format,
+            const NLS::Render::TextureColorSpace colorSpace)
         {
             using namespace NLS::Render::RHI;
             switch (format)
@@ -576,7 +576,7 @@ namespace NLS::Render::Backend
             return true;
         }
 
-        MTLTextureUsage ToMetalTextureUsage(const NLS::Render::RHI::TextureUsageFlags usage)
+        MTLTextureUsage ToMetalTextureUsage(const NLS::Render::TextureUsageFlags usage)
         {
             using namespace NLS::Render::RHI;
             MTLTextureUsage result = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
@@ -592,7 +592,7 @@ namespace NLS::Render::Backend
         }
 
         MTLTextureDescriptor* CreateMetalTextureDescriptor(
-            const NLS::Render::RHI::RHITextureDesc& desc,
+            const NLS::Render::RHITextureDesc& desc,
             const MTLTextureType textureType,
             const MTLPixelFormat pixelFormat,
             const MTLStorageMode storageMode)
@@ -626,9 +626,9 @@ namespace NLS::Render::Backend
                 : 1u;
         }
 
-        std::optional<MTLTextureType> ToMetalTextureType(const NLS::Render::RHI::RHITextureDesc& desc)
+        std::optional<MTLTextureType> ToMetalTextureType(const NLS::Render::RHITextureDesc& desc)
         {
-            using NLS::Render::RHI::TextureDimension;
+            using NLS::Render::TextureDimension;
             switch (desc.dimension)
             {
             case TextureDimension::Texture1D:
@@ -653,8 +653,8 @@ namespace NLS::Render::Backend
         }
 
         std::optional<MTLTextureType> ToMetalTextureViewType(
-            const NLS::Render::RHI::RHITextureDesc& textureDesc,
-            const NLS::Render::RHI::TextureViewType requestedViewType)
+            const NLS::Render::RHITextureDesc& textureDesc,
+            const NLS::Render::TextureViewType requestedViewType)
         {
             using namespace NLS::Render::RHI;
             TextureViewType viewType = requestedViewType;
@@ -697,7 +697,7 @@ namespace NLS::Render::Backend
         }
 
         bool ValidateMetalTextureDesc(
-            const NLS::Render::RHI::RHITextureDesc& desc,
+            const NLS::Render::RHITextureDesc& desc,
             std::string& reason)
         {
             using namespace NLS::Render::RHI;
@@ -777,9 +777,9 @@ namespace NLS::Render::Backend
         }
 
         bool ResolveMetalBufferToTextureCopyLayout(
-            const NLS::Render::RHI::RHIBufferToTextureCopyDesc& desc,
-            const NLS::Render::RHI::RHIBufferDesc& sourceDesc,
-            const NLS::Render::RHI::RHITextureDesc& destinationDesc,
+            const NLS::Render::RHIBufferToTextureCopyDesc& desc,
+            const NLS::Render::RHIBufferDesc& sourceDesc,
+            const NLS::Render::RHITextureDesc& destinationDesc,
             uint32_t& rowPitch,
             uint32_t& slicePitch,
             std::string& reason)
@@ -905,9 +905,9 @@ namespace NLS::Render::Backend
         }
 
         bool ValidateMetalBufferCopyRegion(
-            const NLS::Render::RHI::RHIBufferCopyRegion& region,
-            const NLS::Render::RHI::RHIBufferDesc& sourceDesc,
-            const NLS::Render::RHI::RHIBufferDesc& destinationDesc,
+            const NLS::Render::RHIBufferCopyRegion& region,
+            const NLS::Render::RHIBufferDesc& sourceDesc,
+            const NLS::Render::RHIBufferDesc& destinationDesc,
             std::string& reason)
         {
             if (region.size == 0u)
@@ -929,9 +929,9 @@ namespace NLS::Render::Backend
         }
 
         bool ValidateMetalTextureCopyDesc(
-            const NLS::Render::RHI::RHITextureCopyDesc& desc,
-            const NLS::Render::RHI::RHITextureDesc& sourceDesc,
-            const NLS::Render::RHI::RHITextureDesc& destinationDesc,
+            const NLS::Render::RHITextureCopyDesc& desc,
+            const NLS::Render::RHITextureDesc& sourceDesc,
+            const NLS::Render::RHITextureDesc& destinationDesc,
             std::string& reason)
         {
             using namespace NLS::Render::RHI;
@@ -1092,9 +1092,9 @@ namespace NLS::Render::Backend
         }
 
         bool ValidateMetalTextureView(
-            const NLS::Render::RHI::RHITextureDesc& textureDesc,
-            const NLS::Render::RHI::RHITextureViewDesc& viewDesc,
-            const NLS::Render::RHI::RHISubresourceRange& range)
+            const NLS::Render::RHITextureDesc& textureDesc,
+            const NLS::Render::RHITextureViewDesc& viewDesc,
+            const NLS::Render::RHISubresourceRange& range)
         {
             using namespace NLS::Render::RHI;
             TextureViewType viewType = viewDesc.viewType;
@@ -1136,7 +1136,7 @@ namespace NLS::Render::Backend
             return viewType == TextureViewType::Texture2DArray;
         }
 
-        class MetalAdapter final : public NLS::Render::RHI::RHIAdapter
+        class MetalAdapter final : public NLS::Render::RHIAdapter
         {
         public:
             explicit MetalAdapter(std::string hardware)
@@ -1145,9 +1145,9 @@ namespace NLS::Render::Backend
             }
 
             std::string_view GetDebugName() const override { return "MetalAdapter"; }
-            NLS::Render::RHI::NativeBackendType GetBackendType() const override
+            NLS::Render::NativeBackendType GetBackendType() const override
             {
-                return NLS::Render::RHI::NativeBackendType::Metal;
+                return NLS::Render::NativeBackendType::Metal;
             }
             std::string_view GetVendor() const override { return "Apple"; }
             std::string_view GetHardware() const override { return m_hardware; }
@@ -1156,17 +1156,17 @@ namespace NLS::Render::Backend
             std::string m_hardware;
         };
 
-        class MetalBuffer final : public NLS::Render::RHI::RHIBuffer
+        class MetalBuffer final : public NLS::Render::RHIBuffer
         {
         public:
-            MetalBuffer(id<MTLBuffer> buffer, NLS::Render::RHI::RHIBufferDesc desc)
+            MetalBuffer(id<MTLBuffer> buffer, NLS::Render::RHIBufferDesc desc)
                 : m_buffer([buffer retain])
                 , m_desc(std::move(desc))
             {
-                if (m_desc.memoryUsage == NLS::Render::RHI::MemoryUsage::GPUToCPU)
-                    m_state = NLS::Render::RHI::ResourceState::CopyDst;
-                else if (m_desc.memoryUsage == NLS::Render::RHI::MemoryUsage::CPUToGPU)
-                    m_state = NLS::Render::RHI::ResourceState::GenericRead;
+                if (m_desc.memoryUsage == NLS::Render::MemoryUsage::GPUToCPU)
+                    m_state = NLS::Render::ResourceState::CopyDst;
+                else if (m_desc.memoryUsage == NLS::Render::MemoryUsage::CPUToGPU)
+                    m_state = NLS::Render::ResourceState::GenericRead;
             }
 
             ~MetalBuffer() override
@@ -1175,27 +1175,27 @@ namespace NLS::Render::Backend
             }
 
             std::string_view GetDebugName() const override { return m_desc.debugName; }
-            const NLS::Render::RHI::RHIBufferDesc& GetDesc() const override { return m_desc; }
-            NLS::Render::RHI::ResourceState GetState() const override { return m_state; }
-            void SetState(const NLS::Render::RHI::ResourceState state) { m_state = state; }
+            const NLS::Render::RHIBufferDesc& GetDesc() const override { return m_desc; }
+            NLS::Render::ResourceState GetState() const override { return m_state; }
+            void SetState(const NLS::Render::ResourceState state) { m_state = state; }
             uint64_t GetGPUAddress() const override { return 0u; }
-            NLS::Render::RHI::NativeHandle GetNativeBufferHandle() override
+            NLS::Render::NativeHandle GetNativeBufferHandle() override
             {
                 return { kMetalBackendType, (__bridge void*)m_buffer };
             }
-            NLS::Render::RHI::RHIUpdateResult UpdateData(
-                const NLS::Render::RHI::RHIBufferUploadDesc& uploadDesc) override
+            NLS::Render::RHIUpdateResult UpdateData(
+                const NLS::Render::RHIBufferUploadDesc& uploadDesc) override
             {
                 if (m_buffer == nil || !uploadDesc.HasData() ||
                     uploadDesc.destinationOffset > m_desc.size ||
                     uploadDesc.dataSize > m_desc.size - uploadDesc.destinationOffset)
                 {
-                    return { NLS::Render::RHI::RHIUpdateStatusCode::InvalidArgument, "Invalid Metal buffer upload" };
+                    return { NLS::Render::RHIUpdateStatusCode::InvalidArgument, "Invalid Metal buffer upload" };
                 }
-                if (m_desc.memoryUsage != NLS::Render::RHI::MemoryUsage::CPUToGPU)
+                if (m_desc.memoryUsage != NLS::Render::MemoryUsage::CPUToGPU)
                 {
                     return {
-                        NLS::Render::RHI::RHIUpdateStatusCode::Unsupported,
+                        NLS::Render::RHIUpdateStatusCode::Unsupported,
                         "Metal buffer updates require CPUToGPU memory usage"
                     };
                 }
@@ -1204,7 +1204,7 @@ namespace NLS::Render::Backend
                 if (destination == nullptr)
                 {
                     return {
-                        NLS::Render::RHI::RHIUpdateStatusCode::BackendFailure,
+                        NLS::Render::RHIUpdateStatusCode::BackendFailure,
                         "Metal CPUToGPU buffer is not CPU-visible"
                     };
                 }
@@ -1213,18 +1213,18 @@ namespace NLS::Render::Backend
                     destination + uploadDesc.destinationOffset,
                     uploadDesc.data,
                     uploadDesc.dataSize);
-                return { NLS::Render::RHI::RHIUpdateStatusCode::Success, {} };
+                return { NLS::Render::RHIUpdateStatusCode::Success, {} };
             }
 
             id<MTLBuffer> GetBuffer() const { return m_buffer; }
 
         private:
             id<MTLBuffer> m_buffer = nil;
-            NLS::Render::RHI::RHIBufferDesc m_desc{};
-            NLS::Render::RHI::ResourceState m_state = NLS::Render::RHI::ResourceState::Unknown;
+            NLS::Render::RHIBufferDesc m_desc{};
+            NLS::Render::ResourceState m_state = NLS::Render::ResourceState::Unknown;
         };
 
-        class MetalBufferReadbackCompletionToken final : public NLS::Render::RHI::RHICompletionToken
+        class MetalBufferReadbackCompletionToken final : public NLS::Render::RHICompletionToken
         {
         public:
             MetalBufferReadbackCompletionToken(
@@ -1258,13 +1258,13 @@ namespace NLS::Render::Backend
                 return m_debugName;
             }
 
-            NLS::Render::RHI::RHICompletionStatus Poll() override
+            NLS::Render::RHICompletionStatus Poll() override
             {
                 std::lock_guard lock(m_mutex);
                 if (m_status.IsComplete())
                     return m_status;
-                if (NLS::Render::Context::RhiCommandListExecutor::Get().HasFailed())
-                    return CompleteWithFailure(NLS::Render::Context::RhiCommandListExecutor::Get().GetFailureDiagnostic());
+                if (NLS::Render::RhiCommandListExecutor::Get().HasFailed())
+                    return CompleteWithFailure(NLS::Render::RhiCommandListExecutor::Get().GetFailureDiagnostic());
                 if (m_commandBuffer == nil || m_source == nullptr || m_source->GetBuffer() == nil ||
                     m_readbackBuffer == nil)
                     return CompleteWithFailure("Metal buffer readback completion token is missing backend resources");
@@ -1288,7 +1288,7 @@ namespace NLS::Render::Backend
                         m_destination,
                         sourceBytes + m_readbackOffset,
                         static_cast<size_t>(m_size));
-                    m_status = { NLS::Render::RHI::RHICompletionStatusCode::Success, {} };
+                    m_status = { NLS::Render::RHICompletionStatusCode::Success, {} };
                     return m_status;
                 }
                 case MTLCommandBufferStatusNotEnqueued:
@@ -1296,11 +1296,11 @@ namespace NLS::Render::Backend
                 case MTLCommandBufferStatusCommitted:
                 case MTLCommandBufferStatusScheduled:
                 default:
-                    return { NLS::Render::RHI::RHICompletionStatusCode::Pending, {} };
+                    return { NLS::Render::RHICompletionStatusCode::Pending, {} };
                 }
             }
 
-            NLS::Render::RHI::RHICompletionStatus Wait(const uint64_t timeoutNanoseconds = 0u) override
+            NLS::Render::RHICompletionStatus Wait(const uint64_t timeoutNanoseconds = 0u) override
             {
                 const auto deadline = std::chrono::steady_clock::now() +
                     std::chrono::nanoseconds(timeoutNanoseconds);
@@ -1314,7 +1314,7 @@ namespace NLS::Render::Backend
                     if (timeoutNanoseconds != 0u && now >= deadline)
                     {
                         return {
-                            NLS::Render::RHI::RHICompletionStatusCode::Pending,
+                            NLS::Render::RHICompletionStatusCode::Pending,
                             "Metal buffer readback completion wait timed out"
                         };
                     }
@@ -1324,17 +1324,17 @@ namespace NLS::Render::Backend
             }
 
         private:
-            NLS::Render::RHI::RHICompletionStatus CompleteWithFailure(std::string message)
+            NLS::Render::RHICompletionStatus CompleteWithFailure(std::string message)
             {
                 if (m_commandBuffer != nil && m_commandBuffer.status != MTLCommandBufferStatusCompleted)
                 {
                     RetainUnsafeMetalResource(m_commandBuffer);
                     RetainUnsafeMetalResource(m_readbackBuffer);
                     if (m_source != nullptr)
-                        (void)NLS::Render::Context::RhiCommandListExecutor::Get().DeferRelease({m_source});
+                        (void)NLS::Render::RhiCommandListExecutor::Get().DeferRelease({m_source});
                 }
                 m_status = {
-                    NLS::Render::RHI::RHICompletionStatusCode::Failed,
+                    NLS::Render::RHICompletionStatusCode::Failed,
                     std::move(message)
                 };
                 return m_status;
@@ -1348,16 +1348,16 @@ namespace NLS::Render::Backend
             void* m_destination = nullptr;
             std::string m_debugName;
             std::mutex m_mutex;
-            NLS::Render::RHI::RHICompletionStatus m_status{};
+            NLS::Render::RHICompletionStatus m_status{};
         };
 
-        class MetalTexture final : public NLS::Render::RHI::RHITexture
+        class MetalTexture final : public NLS::Render::RHITexture
         {
         public:
             MetalTexture(
                 id<MTLTexture> texture,
-                NLS::Render::RHI::RHITextureDesc desc,
-                const NLS::Render::RHI::ResourceState initialState = NLS::Render::RHI::ResourceState::Unknown)
+                NLS::Render::RHITextureDesc desc,
+                const NLS::Render::ResourceState initialState = NLS::Render::ResourceState::Unknown)
                 : m_texture([texture retain])
                 , m_desc(std::move(desc))
                 , m_state(initialState)
@@ -1370,16 +1370,16 @@ namespace NLS::Render::Backend
             }
 
             std::string_view GetDebugName() const override { return m_desc.debugName; }
-            const NLS::Render::RHI::RHITextureDesc& GetDesc() const override { return m_desc; }
-            NLS::Render::RHI::ResourceState GetState() const override { return m_state; }
-            void SetState(const NLS::Render::RHI::ResourceState state)
+            const NLS::Render::RHITextureDesc& GetDesc() const override { return m_desc; }
+            NLS::Render::ResourceState GetState() const override { return m_state; }
+            void SetState(const NLS::Render::ResourceState state)
             {
                 m_state = state;
                 m_partialStateDirty = false;
             }
             void MarkPartialStateDirty() { m_partialStateDirty = true; }
             bool HasPartialStateDirty() const { return m_partialStateDirty; }
-            NLS::Render::RHI::NativeHandle GetNativeImageHandle() override
+            NLS::Render::NativeHandle GetNativeImageHandle() override
             {
                 return { kMetalBackendType, (__bridge void*)m_texture };
             }
@@ -1388,8 +1388,8 @@ namespace NLS::Render::Backend
 
         private:
             id<MTLTexture> m_texture = nil;
-            NLS::Render::RHI::RHITextureDesc m_desc{};
-            NLS::Render::RHI::ResourceState m_state = NLS::Render::RHI::ResourceState::Unknown;
+            NLS::Render::RHITextureDesc m_desc{};
+            NLS::Render::ResourceState m_state = NLS::Render::ResourceState::Unknown;
             bool m_partialStateDirty = false;
         };
 
@@ -1420,7 +1420,7 @@ namespace NLS::Render::Backend
             }
         }
 
-        class MetalPixelReadbackCompletionToken final : public NLS::Render::RHI::RHICompletionToken
+        class MetalPixelReadbackCompletionToken final : public NLS::Render::RHICompletionToken
         {
         public:
             MetalPixelReadbackCompletionToken(
@@ -1460,13 +1460,13 @@ namespace NLS::Render::Backend
                 return "MetalPixelReadbackCompletionToken";
             }
 
-            NLS::Render::RHI::RHICompletionStatus Poll() override
+            NLS::Render::RHICompletionStatus Poll() override
             {
                 std::lock_guard lock(m_mutex);
                 if (m_status.IsComplete())
                     return m_status;
-                if (NLS::Render::Context::RhiCommandListExecutor::Get().HasFailed())
-                    return CompleteWithFailure(NLS::Render::Context::RhiCommandListExecutor::Get().GetFailureDiagnostic());
+                if (NLS::Render::RhiCommandListExecutor::Get().HasFailed())
+                    return CompleteWithFailure(NLS::Render::RhiCommandListExecutor::Get().GetFailureDiagnostic());
                 if (m_commandBuffer == nil || m_source == nullptr ||
                     m_source->GetTexture() == nil || m_stagingBuffer == nil ||
                     m_destination == nullptr)
@@ -1486,18 +1486,18 @@ namespace NLS::Render::Backend
                 }
                 case MTLCommandBufferStatusCompleted:
                     CopyToDestination();
-                    m_status = { NLS::Render::RHI::RHICompletionStatusCode::Success, {} };
+                    m_status = { NLS::Render::RHICompletionStatusCode::Success, {} };
                     return m_status;
                 case MTLCommandBufferStatusNotEnqueued:
                 case MTLCommandBufferStatusEnqueued:
                 case MTLCommandBufferStatusCommitted:
                 case MTLCommandBufferStatusScheduled:
                 default:
-                    return { NLS::Render::RHI::RHICompletionStatusCode::Pending, {} };
+                    return { NLS::Render::RHICompletionStatusCode::Pending, {} };
                 }
             }
 
-            NLS::Render::RHI::RHICompletionStatus Wait(const uint64_t timeoutNanoseconds = 0u) override
+            NLS::Render::RHICompletionStatus Wait(const uint64_t timeoutNanoseconds = 0u) override
             {
                 const auto deadline = std::chrono::steady_clock::now() +
                     std::chrono::nanoseconds(timeoutNanoseconds);
@@ -1511,7 +1511,7 @@ namespace NLS::Render::Backend
                     if (timeoutNanoseconds != 0u && now >= deadline)
                     {
                         return {
-                            NLS::Render::RHI::RHICompletionStatusCode::Pending,
+                            NLS::Render::RHICompletionStatusCode::Pending,
                             "Metal pixel readback completion wait timed out"
                         };
                     }
@@ -1550,17 +1550,17 @@ namespace NLS::Render::Backend
                 }
             }
 
-            NLS::Render::RHI::RHICompletionStatus CompleteWithFailure(std::string message)
+            NLS::Render::RHICompletionStatus CompleteWithFailure(std::string message)
             {
                 if (m_commandBuffer != nil && m_commandBuffer.status != MTLCommandBufferStatusCompleted)
                 {
                     RetainUnsafeMetalResource(m_commandBuffer);
                     RetainUnsafeMetalResource(m_stagingBuffer);
                     if (m_source != nullptr)
-                        (void)NLS::Render::Context::RhiCommandListExecutor::Get().DeferRelease({m_source});
+                        (void)NLS::Render::RhiCommandListExecutor::Get().DeferRelease({m_source});
                 }
                 m_status = {
-                    NLS::Render::RHI::RHICompletionStatusCode::Failed,
+                    NLS::Render::RHICompletionStatusCode::Failed,
                     std::move(message)
                 };
                 return m_status;
@@ -1579,15 +1579,15 @@ namespace NLS::Render::Backend
                 NLS::Render::Settings::EPixelDataFormat::RGBA;
             void* m_destination = nullptr;
             std::mutex m_mutex;
-            NLS::Render::RHI::RHICompletionStatus m_status{};
+            NLS::Render::RHICompletionStatus m_status{};
         };
 
-        class MetalTextureView final : public NLS::Render::RHI::RHITextureView
+        class MetalTextureView final : public NLS::Render::RHITextureView
         {
         public:
             MetalTextureView(
-                std::shared_ptr<NLS::Render::RHI::RHITexture> texture,
-                NLS::Render::RHI::RHITextureViewDesc desc,
+                std::shared_ptr<NLS::Render::RHITexture> texture,
+                NLS::Render::RHITextureViewDesc desc,
                 id<MTLTexture> textureView)
                 : m_texture(std::move(texture))
                 , m_desc(std::move(desc))
@@ -1601,17 +1601,17 @@ namespace NLS::Render::Backend
             }
 
             std::string_view GetDebugName() const override { return m_desc.debugName; }
-            const NLS::Render::RHI::RHITextureViewDesc& GetDesc() const override { return m_desc; }
-            const std::shared_ptr<NLS::Render::RHI::RHITexture>& GetTexture() const override { return m_texture; }
-            NLS::Render::RHI::NativeHandle GetNativeShaderResourceView() override
+            const NLS::Render::RHITextureViewDesc& GetDesc() const override { return m_desc; }
+            const std::shared_ptr<NLS::Render::RHITexture>& GetTexture() const override { return m_texture; }
+            NLS::Render::NativeHandle GetNativeShaderResourceView() override
             {
                 return { kMetalBackendType, (__bridge void*)m_textureView };
             }
-            NLS::Render::RHI::NativeHandle GetNativeRenderTargetView() override
+            NLS::Render::NativeHandle GetNativeRenderTargetView() override
             {
                 return { kMetalBackendType, (__bridge void*)m_textureView };
             }
-            NLS::Render::RHI::NativeHandle GetNativeDepthStencilView() override
+            NLS::Render::NativeHandle GetNativeDepthStencilView() override
             {
                 return { kMetalBackendType, (__bridge void*)m_textureView };
             }
@@ -1619,12 +1619,12 @@ namespace NLS::Render::Backend
             id<MTLTexture> GetMetalTextureView() const { return m_textureView; }
 
         private:
-            std::shared_ptr<NLS::Render::RHI::RHITexture> m_texture;
-            NLS::Render::RHI::RHITextureViewDesc m_desc{};
+            std::shared_ptr<NLS::Render::RHITexture> m_texture;
+            NLS::Render::RHITextureViewDesc m_desc{};
             id<MTLTexture> m_textureView = nil;
         };
 
-        class MetalFence final : public NLS::Render::RHI::RHIFence
+        class MetalFence final : public NLS::Render::RHIFence
         {
         public:
             explicit MetalFence(std::string debugName) : m_debugName(std::move(debugName)) {}
@@ -1649,7 +1649,7 @@ namespace NLS::Render::Backend
                     std::chrono::nanoseconds(timeoutNanoseconds);
                 while (!complete())
                 {
-                    if (NLS::Render::Context::RhiCommandListExecutor::Get().HasFailed())
+                    if (NLS::Render::RhiCommandListExecutor::Get().HasFailed())
                         return false;
                     if (timeoutNanoseconds != 0u && std::chrono::steady_clock::now() >= deadline)
                         return false;
@@ -1684,7 +1684,7 @@ namespace NLS::Render::Backend
             std::condition_variable m_condition;
         };
 
-        class MetalSemaphore final : public NLS::Render::RHI::RHISemaphore
+        class MetalSemaphore final : public NLS::Render::RHISemaphore
         {
         public:
             MetalSemaphore(id<MTLDevice> device, std::string debugName)
@@ -1707,15 +1707,15 @@ namespace NLS::Render::Backend
                 return m_event != nil && waitValue != 0u && m_event.signaledValue >= waitValue;
             }
             void Reset() override { m_waitValue.store(0u, std::memory_order_release); }
-            NLS::Render::RHI::NativeHandle GetNativeSemaphoreHandle() override
+            NLS::Render::NativeHandle GetNativeSemaphoreHandle() override
             {
                 return m_event != nil
-                    ? NLS::Render::RHI::NativeHandle {
+                    ? NLS::Render::NativeHandle {
                         kMetalBackendType,
                         (__bridge void*)m_event,
                         m_waitValue.load(std::memory_order_acquire)
                     }
-                    : NLS::Render::RHI::NativeHandle {};
+                    : NLS::Render::NativeHandle {};
             }
 
             bool IsValid() const { return m_event != nil; }
@@ -1742,10 +1742,10 @@ namespace NLS::Render::Backend
             std::atomic_uint64_t m_waitValue { 0u };
         };
 
-        class MetalSampler final : public NLS::Render::RHI::RHISampler
+        class MetalSampler final : public NLS::Render::RHISampler
         {
         public:
-            MetalSampler(id<MTLSamplerState> sampler, NLS::Render::RHI::SamplerDesc desc, std::string debugName)
+            MetalSampler(id<MTLSamplerState> sampler, NLS::Render::SamplerDesc desc, std::string debugName)
                 : m_sampler([sampler retain])
                 , m_desc(std::move(desc))
                 , m_debugName(std::move(debugName))
@@ -1758,8 +1758,8 @@ namespace NLS::Render::Backend
             }
 
             std::string_view GetDebugName() const override { return m_debugName; }
-            const NLS::Render::RHI::SamplerDesc& GetDesc() const override { return m_desc; }
-            NLS::Render::RHI::NativeHandle GetNativeSamplerHandle() override
+            const NLS::Render::SamplerDesc& GetDesc() const override { return m_desc; }
+            NLS::Render::NativeHandle GetNativeSamplerHandle() override
             {
                 return { kMetalBackendType, (__bridge void*)m_sampler };
             }
@@ -1768,62 +1768,62 @@ namespace NLS::Render::Backend
 
         private:
             id<MTLSamplerState> m_sampler = nil;
-            NLS::Render::RHI::SamplerDesc m_desc{};
+            NLS::Render::SamplerDesc m_desc{};
             std::string m_debugName;
         };
 
-        class MetalBindingLayout final : public NLS::Render::RHI::RHIBindingLayout
+        class MetalBindingLayout final : public NLS::Render::RHIBindingLayout
         {
         public:
-            explicit MetalBindingLayout(NLS::Render::RHI::RHIBindingLayoutDesc desc)
+            explicit MetalBindingLayout(NLS::Render::RHIBindingLayoutDesc desc)
                 : m_desc(std::move(desc))
             {
             }
 
             std::string_view GetDebugName() const override { return m_desc.debugName; }
-            const NLS::Render::RHI::RHIBindingLayoutDesc& GetDesc() const override { return m_desc; }
+            const NLS::Render::RHIBindingLayoutDesc& GetDesc() const override { return m_desc; }
 
         private:
-            NLS::Render::RHI::RHIBindingLayoutDesc m_desc{};
+            NLS::Render::RHIBindingLayoutDesc m_desc{};
         };
 
-        class MetalBindingSet final : public NLS::Render::RHI::RHIBindingSet
+        class MetalBindingSet final : public NLS::Render::RHIBindingSet
         {
         public:
-            explicit MetalBindingSet(NLS::Render::RHI::RHIBindingSetDesc desc)
+            explicit MetalBindingSet(NLS::Render::RHIBindingSetDesc desc)
                 : m_desc(std::move(desc))
             {
             }
 
             std::string_view GetDebugName() const override { return m_desc.debugName; }
-            const NLS::Render::RHI::RHIBindingSetDesc& GetDesc() const override { return m_desc; }
+            const NLS::Render::RHIBindingSetDesc& GetDesc() const override { return m_desc; }
 
         private:
-            NLS::Render::RHI::RHIBindingSetDesc m_desc{};
+            NLS::Render::RHIBindingSetDesc m_desc{};
         };
 
-        class MetalPipelineLayout final : public NLS::Render::RHI::RHIPipelineLayout
+        class MetalPipelineLayout final : public NLS::Render::RHIPipelineLayout
         {
         public:
-            explicit MetalPipelineLayout(NLS::Render::RHI::RHIPipelineLayoutDesc desc)
+            explicit MetalPipelineLayout(NLS::Render::RHIPipelineLayoutDesc desc)
                 : m_desc(std::move(desc))
             {
             }
 
             std::string_view GetDebugName() const override { return m_desc.debugName; }
-            const NLS::Render::RHI::RHIPipelineLayoutDesc& GetDesc() const override { return m_desc; }
+            const NLS::Render::RHIPipelineLayoutDesc& GetDesc() const override { return m_desc; }
 
         private:
-            NLS::Render::RHI::RHIPipelineLayoutDesc m_desc{};
+            NLS::Render::RHIPipelineLayoutDesc m_desc{};
         };
 
-        class MetalShaderModule final : public NLS::Render::RHI::RHIShaderModule
+        class MetalShaderModule final : public NLS::Render::RHIShaderModule
         {
         public:
             MetalShaderModule(
                 id<MTLLibrary> library,
                 id<MTLFunction> function,
-                NLS::Render::RHI::RHIShaderModuleDesc desc,
+                NLS::Render::RHIShaderModuleDesc desc,
                 MTLSize threadgroupSize = MTLSizeMake(1u, 1u, 1u))
                 : m_library([library retain])
                 , m_function([function retain])
@@ -1839,24 +1839,24 @@ namespace NLS::Render::Backend
             }
 
             std::string_view GetDebugName() const override { return m_desc.debugName; }
-            const NLS::Render::RHI::RHIShaderModuleDesc& GetDesc() const override { return m_desc; }
+            const NLS::Render::RHIShaderModuleDesc& GetDesc() const override { return m_desc; }
             id<MTLFunction> GetFunction() const { return m_function; }
             MTLSize GetThreadgroupSize() const { return m_threadgroupSize; }
 
         private:
             id<MTLLibrary> m_library = nil;
             id<MTLFunction> m_function = nil;
-            NLS::Render::RHI::RHIShaderModuleDesc m_desc{};
+            NLS::Render::RHIShaderModuleDesc m_desc{};
             MTLSize m_threadgroupSize = MTLSizeMake(1u, 1u, 1u);
         };
 
-        class MetalGraphicsPipeline final : public NLS::Render::RHI::RHIGraphicsPipeline
+        class MetalGraphicsPipeline final : public NLS::Render::RHIGraphicsPipeline
         {
         public:
             MetalGraphicsPipeline(
                 id<MTLRenderPipelineState> pipelineState,
                 id<MTLDepthStencilState> depthStencilState,
-                NLS::Render::RHI::RHIGraphicsPipelineDesc desc)
+                NLS::Render::RHIGraphicsPipelineDesc desc)
                 : m_pipelineState([pipelineState retain])
                 , m_depthStencilState([depthStencilState retain])
                 , m_desc(std::move(desc))
@@ -1870,7 +1870,7 @@ namespace NLS::Render::Backend
             }
 
             std::string_view GetDebugName() const override { return m_desc.debugName; }
-            const NLS::Render::RHI::RHIGraphicsPipelineDesc& GetDesc() const override { return m_desc; }
+            const NLS::Render::RHIGraphicsPipelineDesc& GetDesc() const override { return m_desc; }
             uint64_t GetPipelineHandle() const override
             {
                 return reinterpret_cast<uint64_t>((__bridge void*)m_pipelineState);
@@ -1881,16 +1881,16 @@ namespace NLS::Render::Backend
         private:
             id<MTLRenderPipelineState> m_pipelineState = nil;
             id<MTLDepthStencilState> m_depthStencilState = nil;
-            NLS::Render::RHI::RHIGraphicsPipelineDesc m_desc{};
+            NLS::Render::RHIGraphicsPipelineDesc m_desc{};
         };
 
-        class MetalComputePipeline final : public NLS::Render::RHI::RHIComputePipeline
+        class MetalComputePipeline final : public NLS::Render::RHIComputePipeline
         {
         public:
             MetalComputePipeline(
                 id<MTLComputePipelineState> pipelineState,
                 MTLSize threadgroupSize,
-                NLS::Render::RHI::RHIComputePipelineDesc desc)
+                NLS::Render::RHIComputePipelineDesc desc)
                 : m_pipelineState([pipelineState retain])
                 , m_threadgroupSize(threadgroupSize)
                 , m_desc(std::move(desc))
@@ -1903,17 +1903,17 @@ namespace NLS::Render::Backend
             }
 
             std::string_view GetDebugName() const override { return m_desc.debugName; }
-            const NLS::Render::RHI::RHIComputePipelineDesc& GetDesc() const override { return m_desc; }
+            const NLS::Render::RHIComputePipelineDesc& GetDesc() const override { return m_desc; }
             id<MTLComputePipelineState> GetPipelineState() const { return m_pipelineState; }
             MTLSize GetThreadgroupSize() const { return m_threadgroupSize; }
 
         private:
             id<MTLComputePipelineState> m_pipelineState = nil;
             MTLSize m_threadgroupSize = MTLSizeMake(1u, 1u, 1u);
-            NLS::Render::RHI::RHIComputePipelineDesc m_desc{};
+            NLS::Render::RHIComputePipelineDesc m_desc{};
         };
 
-        class MetalCommandBuffer final : public NLS::Render::RHI::RHICommandBuffer
+        class MetalCommandBuffer final : public NLS::Render::RHICommandBuffer
         {
         public:
             MetalCommandBuffer(id<MTLCommandQueue> queue, std::string debugName)
@@ -1983,7 +1983,7 @@ namespace NLS::Render::Backend
             }
 
             bool IsRecording() const override { return m_recording; }
-            NLS::Render::RHI::NativeHandle GetNativeCommandBuffer() const override
+            NLS::Render::NativeHandle GetNativeCommandBuffer() const override
             {
                 return { kMetalBackendType, (__bridge void*)m_commandBuffer };
             }
@@ -2008,7 +2008,7 @@ namespace NLS::Render::Backend
                 NLS::Base::Profiler::EndGpuScope(event);
             }
 
-            void BeginRenderPass(const NLS::Render::RHI::RHIRenderPassDesc& desc) override
+            void BeginRenderPass(const NLS::Render::RHIRenderPassDesc& desc) override
             {
                 if (!m_recording || m_commandBuffer == nil)
                     return;
@@ -2103,20 +2103,20 @@ namespace NLS::Render::Backend
                         : nullptr;
                     if (texture == nullptr)
                         continue;
-                    const auto range = NLS::Render::RHI::NormalizeTextureSubresourceRange(
+                    const auto range = NLS::Render::NormalizeTextureSubresourceRange(
                         texture->GetDesc(),
                         view->GetDesc().subresourceRange);
                     const bool coversWholeTexture = range.has_value() &&
-                        NLS::Render::RHI::IsFullTextureSubresourceRange(texture->GetDesc(), *range);
+                        NLS::Render::IsFullTextureSubresourceRange(texture->GetDesc(), *range);
                     if (coversWholeTexture)
-                        texture->SetState(NLS::Render::RHI::ResourceState::RenderTarget);
+                        texture->SetState(NLS::Render::ResourceState::RenderTarget);
                     else
                         texture->MarkPartialStateDirty();
                     m_activeRenderPassTransitions.push_back({
                         texture,
                         isBackbufferPass
-                            ? NLS::Render::RHI::ResourceState::Present
-                            : NLS::Render::RHI::ResourceState::Unknown,
+                            ? NLS::Render::ResourceState::Present
+                            : NLS::Render::ResourceState::Unknown,
                         coversWholeTexture
                     });
                 }
@@ -2129,16 +2129,16 @@ namespace NLS::Render::Backend
                         : nullptr;
                     if (texture != nullptr)
                     {
-                        const auto range = NLS::Render::RHI::NormalizeTextureSubresourceRange(
+                        const auto range = NLS::Render::NormalizeTextureSubresourceRange(
                             texture->GetDesc(),
                             view->GetDesc().subresourceRange);
                         const bool coversWholeTexture = range.has_value() &&
-                            NLS::Render::RHI::IsFullTextureSubresourceRange(texture->GetDesc(), *range);
+                            NLS::Render::IsFullTextureSubresourceRange(texture->GetDesc(), *range);
                         if (coversWholeTexture)
                         {
                             texture->SetState(attachment.readOnlyDepthStencil
-                                ? NLS::Render::RHI::ResourceState::DepthRead
-                                : NLS::Render::RHI::ResourceState::DepthWrite);
+                                ? NLS::Render::ResourceState::DepthRead
+                                : NLS::Render::ResourceState::DepthWrite);
                         }
                         else
                         {
@@ -2146,7 +2146,7 @@ namespace NLS::Render::Backend
                         }
                         m_activeRenderPassTransitions.push_back({
                             texture,
-                            NLS::Render::RHI::ResourceState::Unknown,
+                            NLS::Render::ResourceState::Unknown,
                             coversWholeTexture
                         });
                     }
@@ -2164,7 +2164,7 @@ namespace NLS::Render::Backend
                 EndRenderEncoder();
             }
 
-            void SetViewport(const NLS::Render::RHI::RHIViewport& viewport) override
+            void SetViewport(const NLS::Render::RHIViewport& viewport) override
             {
                 if (m_renderEncoder == nil)
                     return;
@@ -2185,7 +2185,7 @@ namespace NLS::Render::Backend
                 }];
             }
 
-            void SetScissor(const NLS::Render::RHI::RHIRect2D& rect) override
+            void SetScissor(const NLS::Render::RHIRect2D& rect) override
             {
                 if (m_renderEncoder == nil || rect.x < 0 || rect.y < 0)
                     return;
@@ -2205,7 +2205,7 @@ namespace NLS::Render::Backend
             }
 
             void BindGraphicsPipeline(
-                const std::shared_ptr<NLS::Render::RHI::RHIGraphicsPipeline>& pipeline) override
+                const std::shared_ptr<NLS::Render::RHIGraphicsPipeline>& pipeline) override
             {
                 m_currentGraphicsPipeline = std::dynamic_pointer_cast<MetalGraphicsPipeline>(pipeline);
                 m_currentComputePipeline.reset();
@@ -2226,7 +2226,7 @@ namespace NLS::Render::Backend
                 const MTLPixelFormat pipelineDepthFormat = pipelineDesc.renderTargetLayout.hasDepth
                     ? ToMetalPixelFormat(
                         pipelineDesc.renderTargetLayout.depthFormat,
-                        NLS::Render::RHI::TextureColorSpace::Linear)
+                        NLS::Render::TextureColorSpace::Linear)
                     : MTLPixelFormatInvalid;
                 if (pipelineDepthFormat != m_activeRenderPassDepthFormat)
                 {
@@ -2261,7 +2261,7 @@ namespace NLS::Render::Backend
             }
 
             void BindComputePipeline(
-                const std::shared_ptr<NLS::Render::RHI::RHIComputePipeline>& pipeline) override
+                const std::shared_ptr<NLS::Render::RHIComputePipeline>& pipeline) override
             {
                 m_currentComputePipeline = std::dynamic_pointer_cast<MetalComputePipeline>(pipeline);
                 m_currentGraphicsPipeline.reset();
@@ -2293,7 +2293,7 @@ namespace NLS::Render::Backend
 
             void BindBindingSet(
                 const uint32_t setIndex,
-                const std::shared_ptr<NLS::Render::RHI::RHIBindingSet>& bindingSet) override
+                const std::shared_ptr<NLS::Render::RHIBindingSet>& bindingSet) override
             {
                 const bool bindCompute = m_computeEncoder != nil && m_renderEncoder == nil;
                 if (m_renderEncoder == nil && !bindCompute)
@@ -2325,7 +2325,7 @@ namespace NLS::Render::Backend
                     return;
                 }
 
-                std::vector<const NLS::Render::RHI::RHIBindingLayoutEntry*> expectedEntries;
+                std::vector<const NLS::Render::RHIBindingLayoutEntry*> expectedEntries;
                 for (const auto& pipelineBindingLayout : m_currentPipelineLayout->GetDesc().bindingLayouts)
                 {
                     const auto metalLayout = std::dynamic_pointer_cast<MetalBindingLayout>(pipelineBindingLayout);
@@ -2342,7 +2342,7 @@ namespace NLS::Render::Backend
 
                 const auto& actualLayoutEntries = actualLayout->GetDesc().entries;
                 const auto actualMatchesExpected = [&expectedEntries, setIndex](
-                    const NLS::Render::RHI::RHIBindingLayoutEntry& actual)
+                    const NLS::Render::RHIBindingLayoutEntry& actual)
                 {
                     if (actual.set != setIndex)
                         return true;
@@ -2385,23 +2385,23 @@ namespace NLS::Render::Backend
                     const auto boundEntry = std::find_if(
                         desc.entries.begin(),
                         desc.entries.end(),
-                        [layoutEntry](const NLS::Render::RHI::RHIBindingSetEntry& candidate)
+                        [layoutEntry](const NLS::Render::RHIBindingSetEntry& candidate)
                         {
                             return layoutEntry != nullptr &&
                                 candidate.binding == layoutEntry->binding &&
                                 candidate.type == layoutEntry->type;
                         });
-                    const NLS::Render::RHI::RHIBindingSetEntry* entry = boundEntry != desc.entries.end()
+                    const NLS::Render::RHIBindingSetEntry* entry = boundEntry != desc.entries.end()
                         ? &(*boundEntry)
                         : nullptr;
                     const auto stageMask = layoutEntry->stageMask;
 
-                    const bool bindVertex = NLS::Render::RHI::HasShaderStage(
-                        stageMask, NLS::Render::RHI::ShaderStageMask::Vertex);
-                    const bool bindFragment = NLS::Render::RHI::HasShaderStage(
-                        stageMask, NLS::Render::RHI::ShaderStageMask::Fragment);
-                    const bool bindComputeStage = bindCompute && NLS::Render::RHI::HasShaderStage(
-                        stageMask, NLS::Render::RHI::ShaderStageMask::Compute);
+                    const bool bindVertex = NLS::Render::HasShaderStage(
+                        stageMask, NLS::Render::ShaderStageMask::Vertex);
+                    const bool bindFragment = NLS::Render::HasShaderStage(
+                        stageMask, NLS::Render::ShaderStageMask::Fragment);
+                    const bool bindComputeStage = bindCompute && NLS::Render::HasShaderStage(
+                        stageMask, NLS::Render::ShaderStageMask::Compute);
                     for (uint32_t descriptorIndex = 0u; descriptorIndex < layoutEntry->count; ++descriptorIndex)
                     {
                         const auto index = ToMetalBindingIndex(
@@ -2413,9 +2413,9 @@ namespace NLS::Render::Backend
 
                         switch (layoutEntry->type)
                         {
-                        case NLS::Render::RHI::BindingType::UniformBuffer:
-                        case NLS::Render::RHI::BindingType::StructuredBuffer:
-                        case NLS::Render::RHI::BindingType::StorageBuffer:
+                        case NLS::Render::BindingType::UniformBuffer:
+                        case NLS::Render::BindingType::StructuredBuffer:
+                        case NLS::Render::BindingType::StorageBuffer:
                         {
                             const auto buffer = entry != nullptr
                                 ? std::dynamic_pointer_cast<MetalBuffer>(entry->buffer)
@@ -2430,8 +2430,8 @@ namespace NLS::Render::Backend
                                 [m_computeEncoder setBuffer:nativeBuffer offset:bufferOffset atIndex:*index];
                             break;
                         }
-                        case NLS::Render::RHI::BindingType::Texture:
-                        case NLS::Render::RHI::BindingType::RWTexture:
+                        case NLS::Render::BindingType::Texture:
+                        case NLS::Render::BindingType::RWTexture:
                         {
                             const auto textureView = entry != nullptr
                                 ? std::dynamic_pointer_cast<MetalTextureView>(entry->textureView)
@@ -2447,7 +2447,7 @@ namespace NLS::Render::Backend
                                 [m_computeEncoder setTexture:nativeTexture atIndex:*index];
                             break;
                         }
-                        case NLS::Render::RHI::BindingType::Sampler:
+                        case NLS::Render::BindingType::Sampler:
                         {
                             const auto sampler = entry != nullptr
                                 ? std::dynamic_pointer_cast<MetalSampler>(entry->sampler)
@@ -2467,7 +2467,7 @@ namespace NLS::Render::Backend
             }
 
             void PushConstants(
-                const NLS::Render::RHI::ShaderStageMask stageMask,
+                const NLS::Render::ShaderStageMask stageMask,
                 const uint32_t offset,
                 const uint32_t size,
                 const void* data) override
@@ -2528,7 +2528,7 @@ namespace NLS::Render::Backend
                 }
             }
 
-            void BindVertexBuffer(const uint32_t slot, const NLS::Render::RHI::RHIVertexBufferView& view) override
+            void BindVertexBuffer(const uint32_t slot, const NLS::Render::RHIVertexBufferView& view) override
             {
                 if (m_renderEncoder == nil || slot >= 8u)
                     return;
@@ -2537,7 +2537,7 @@ namespace NLS::Render::Backend
                     [m_renderEncoder setVertexBuffer:buffer->GetBuffer() offset:view.offset atIndex:slot];
             }
 
-            void BindIndexBuffer(const NLS::Render::RHI::RHIIndexBufferView& view) override
+            void BindIndexBuffer(const NLS::Render::RHIIndexBufferView& view) override
             {
                 const auto buffer = std::dynamic_pointer_cast<MetalBuffer>(view.buffer);
                 m_indexBuffer = buffer != nullptr ? buffer->GetBuffer() : nil;
@@ -2589,10 +2589,10 @@ namespace NLS::Render::Backend
                     drawEvent.countD = vertexOffset;
                     NLS::Render::FrameDebugCaptureStore::Instance().RecordEvent(std::move(drawEvent));
                 }
-                const NSUInteger indexSize = m_indexType == NLS::Render::RHI::IndexType::UInt16 ? 2u : 4u;
+                const NSUInteger indexSize = m_indexType == NLS::Render::IndexType::UInt16 ? 2u : 4u;
                 [m_renderEncoder drawIndexedPrimitives:ToMetalPrimitiveType(m_currentGraphicsPipeline->GetDesc().primitiveTopology)
                                          indexCount:indexCount
-                                          indexType:m_indexType == NLS::Render::RHI::IndexType::UInt16
+                                          indexType:m_indexType == NLS::Render::IndexType::UInt16
                                               ? MTLIndexTypeUInt16
                                               : MTLIndexTypeUInt32
                                         indexBuffer:m_indexBuffer
@@ -2602,7 +2602,7 @@ namespace NLS::Render::Backend
                                        baseInstance:firstInstance];
             }
 
-            NLS::Render::RHI::RHICommandRecordingResult DrawChecked(
+            NLS::Render::RHICommandRecordingResult DrawChecked(
                 const uint32_t vertexCount,
                 const uint32_t instanceCount,
                 const uint32_t firstVertex,
@@ -2611,7 +2611,7 @@ namespace NLS::Render::Backend
                 if (!CanDraw())
                 {
                     return {
-                        NLS::Render::RHI::RHICommandRecordingStatusCode::InvalidArgument,
+                        NLS::Render::RHICommandRecordingStatusCode::InvalidArgument,
                         "Metal draw requires an active render pass and graphics pipeline."
                     };
                 }
@@ -2619,7 +2619,7 @@ namespace NLS::Render::Backend
                 return {};
             }
 
-            NLS::Render::RHI::RHICommandRecordingResult DrawIndexedChecked(
+            NLS::Render::RHICommandRecordingResult DrawIndexedChecked(
                 const uint32_t indexCount,
                 const uint32_t instanceCount,
                 const uint32_t firstIndex,
@@ -2629,7 +2629,7 @@ namespace NLS::Render::Backend
                 if (!CanDraw() || m_indexBuffer == nil)
                 {
                     return {
-                        NLS::Render::RHI::RHICommandRecordingStatusCode::InvalidArgument,
+                        NLS::Render::RHICommandRecordingStatusCode::InvalidArgument,
                         "Metal indexed draw requires an active render pass, graphics pipeline, and index buffer."
                     };
                 }
@@ -2660,8 +2660,8 @@ namespace NLS::Render::Backend
                                   threadsPerThreadgroup:m_currentComputePipeline->GetThreadgroupSize()];
             }
 
-            NLS::Render::RHI::RHICommandRecordingResult DrawIndirect(
-                const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& arguments, uint64_t offset = 0) override
+            NLS::Render::RHICommandRecordingResult DrawIndirect(
+                const std::shared_ptr<NLS::Render::RHIBuffer>& arguments, uint64_t offset = 0) override
             {
                 using namespace NLS::Render::RHI;
                 const auto valid = ValidateIndirectArguments(arguments,offset,sizeof(RHIDrawIndirectArguments));
@@ -2681,8 +2681,8 @@ namespace NLS::Render::Backend
                 return {};
             }
 
-            NLS::Render::RHI::RHICommandRecordingResult DrawIndexedIndirect(
-                const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& arguments, uint64_t offset = 0) override
+            NLS::Render::RHICommandRecordingResult DrawIndexedIndirect(
+                const std::shared_ptr<NLS::Render::RHIBuffer>& arguments, uint64_t offset = 0) override
             {
                 using namespace NLS::Render::RHI;
                 const auto valid = ValidateIndirectArguments(arguments,offset,sizeof(RHIDrawIndexedIndirectArguments));
@@ -2704,8 +2704,8 @@ namespace NLS::Render::Backend
                 return {};
             }
 
-            NLS::Render::RHI::RHICommandRecordingResult DispatchIndirect(
-                const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& arguments, uint64_t offset = 0) override
+            NLS::Render::RHICommandRecordingResult DispatchIndirect(
+                const std::shared_ptr<NLS::Render::RHIBuffer>& arguments, uint64_t offset = 0) override
             {
                 using namespace NLS::Render::RHI;
                 const auto valid = ValidateIndirectArguments(arguments,offset,sizeof(RHIDispatchIndirectArguments));
@@ -2727,9 +2727,9 @@ namespace NLS::Render::Backend
             }
 
             void CopyBuffer(
-                const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& source,
-                const std::shared_ptr<NLS::Render::RHI::RHIBuffer>& destination,
-                const NLS::Render::RHI::RHIBufferCopyRegion& region) override
+                const std::shared_ptr<NLS::Render::RHIBuffer>& source,
+                const std::shared_ptr<NLS::Render::RHIBuffer>& destination,
+                const NLS::Render::RHIBufferCopyRegion& region) override
             {
                 const auto sourceBuffer = std::dynamic_pointer_cast<MetalBuffer>(source);
                 const auto destinationBuffer = std::dynamic_pointer_cast<MetalBuffer>(destination);
@@ -2770,7 +2770,7 @@ namespace NLS::Render::Backend
                                     size:region.size];
             }
 
-            void CopyBufferToTexture(const NLS::Render::RHI::RHIBufferToTextureCopyDesc& desc) override
+            void CopyBufferToTexture(const NLS::Render::RHIBufferToTextureCopyDesc& desc) override
             {
                 const auto source = std::dynamic_pointer_cast<MetalBuffer>(desc.source);
                 const auto destination = std::dynamic_pointer_cast<MetalTexture>(desc.destination);
@@ -2823,7 +2823,7 @@ namespace NLS::Render::Backend
                       destinationOrigin:MTLOriginMake(desc.textureOffset.x, desc.textureOffset.y, desc.textureOffset.z)];
             }
 
-            void CopyTexture(const NLS::Render::RHI::RHITextureCopyDesc& desc) override
+            void CopyTexture(const NLS::Render::RHITextureCopyDesc& desc) override
             {
                 const auto source = std::dynamic_pointer_cast<MetalTexture>(desc.source);
                 const auto destination = std::dynamic_pointer_cast<MetalTexture>(desc.destination);
@@ -2871,18 +2871,18 @@ namespace NLS::Render::Backend
                        destinationOrigin:MTLOriginMake(desc.destinationOffset.x, desc.destinationOffset.y, desc.destinationOffset.z)];
             }
 
-            NLS::Render::RHI::RHICommandRecordingResult BarrierChecked(
-                const NLS::Render::RHI::RHIBarrierDesc& desc) override
+            NLS::Render::RHICommandRecordingResult BarrierChecked(
+                const NLS::Render::RHIBarrierDesc& desc) override
             {
                 if (!m_recording || m_commandBuffer == nil)
                 {
                     return {
-                        NLS::Render::RHI::RHICommandRecordingStatusCode::InvalidArgument,
+                        NLS::Render::RHICommandRecordingStatusCode::InvalidArgument,
                         "Metal barrier requires a recording command buffer."
                     };
                 }
 
-                std::vector<std::pair<std::shared_ptr<MetalBuffer>, NLS::Render::RHI::ResourceState>> buffersToTransition;
+                std::vector<std::pair<std::shared_ptr<MetalBuffer>, NLS::Render::ResourceState>> buffersToTransition;
                 buffersToTransition.reserve(desc.bufferBarriers.size());
                 for (const auto& barrier : desc.bufferBarriers)
                 {
@@ -2890,20 +2890,20 @@ namespace NLS::Render::Backend
                     if (buffer == nullptr)
                     {
                         return {
-                            NLS::Render::RHI::RHICommandRecordingStatusCode::InvalidArgument,
+                            NLS::Render::RHICommandRecordingStatusCode::InvalidArgument,
                             "Metal barrier received a null or non-Metal buffer."
                         };
                     }
-                    if (buffer->GetDesc().memoryUsage != NLS::Render::RHI::MemoryUsage::GPUOnly)
+                    if (buffer->GetDesc().memoryUsage != NLS::Render::MemoryUsage::GPUOnly)
                     {
-                        const auto effectiveBefore = !desc.statesAreExplicit && barrier.before == NLS::Render::RHI::ResourceState::Unknown
+                        const auto effectiveBefore = !desc.statesAreExplicit && barrier.before == NLS::Render::ResourceState::Unknown
                             ? buffer->GetState()
                             : barrier.before;
                         if (!IsLegalMetalCpuVisibleBufferState(*buffer, effectiveBefore) ||
                             !IsLegalMetalCpuVisibleBufferState(*buffer, barrier.after))
                         {
                             return {
-                                NLS::Render::RHI::RHICommandRecordingStatusCode::InvalidArgument,
+                                NLS::Render::RHICommandRecordingStatusCode::InvalidArgument,
                                 "Metal barrier rejected an illegal CPU-visible buffer state transition."
                             };
                         }
@@ -2919,23 +2919,23 @@ namespace NLS::Render::Backend
                     if (texture == nullptr)
                     {
                         return {
-                            NLS::Render::RHI::RHICommandRecordingStatusCode::InvalidArgument,
+                            NLS::Render::RHICommandRecordingStatusCode::InvalidArgument,
                             "Metal barrier received a null or non-Metal texture."
                         };
                     }
-                    const auto normalizedRange = NLS::Render::RHI::NormalizeTextureSubresourceRange(
+                    const auto normalizedRange = NLS::Render::NormalizeTextureSubresourceRange(
                         texture->GetDesc(),
                         barrier.subresourceRange);
                     if (!normalizedRange.has_value())
                     {
                         return {
-                            NLS::Render::RHI::RHICommandRecordingStatusCode::InvalidArgument,
+                            NLS::Render::RHICommandRecordingStatusCode::InvalidArgument,
                             "Metal barrier received an invalid texture subresource range."
                         };
                     }
                     texturesToTransition.emplace_back(
                         texture,
-                        NLS::Render::RHI::IsFullTextureSubresourceRange(texture->GetDesc(), *normalizedRange));
+                        NLS::Render::IsFullTextureSubresourceRange(texture->GetDesc(), *normalizedRange));
                 }
 
                 if (desc.bufferBarriers.empty() && desc.textureBarriers.empty())
@@ -2979,26 +2979,26 @@ namespace NLS::Render::Backend
                 return {};
             }
 
-            void CommitResourceStates(const NLS::Render::RHI::RHIBarrierDesc& desc) override
+            void CommitResourceStates(const NLS::Render::RHIBarrierDesc& desc) override
             {
                 for (const auto& barrier : desc.bufferBarriers)
                     if (const auto buffer = std::dynamic_pointer_cast<MetalBuffer>(barrier.buffer);
-                        buffer != nullptr && buffer->GetDesc().memoryUsage == NLS::Render::RHI::MemoryUsage::GPUOnly)
+                        buffer != nullptr && buffer->GetDesc().memoryUsage == NLS::Render::MemoryUsage::GPUOnly)
                         buffer->SetState(barrier.after);
                 for (const auto& barrier : desc.textureBarriers)
                 {
                     const auto texture = std::dynamic_pointer_cast<MetalTexture>(barrier.texture);
                     if (texture == nullptr)
                         continue;
-                    const auto range = NLS::Render::RHI::NormalizeTextureSubresourceRange(texture->GetDesc(), barrier.subresourceRange);
-                    if (range.has_value() && NLS::Render::RHI::IsFullTextureSubresourceRange(texture->GetDesc(), *range))
+                    const auto range = NLS::Render::NormalizeTextureSubresourceRange(texture->GetDesc(), barrier.subresourceRange);
+                    if (range.has_value() && NLS::Render::IsFullTextureSubresourceRange(texture->GetDesc(), *range))
                         texture->SetState(barrier.after);
                     else
                         texture->MarkPartialStateDirty();
                 }
             }
 
-            void Barrier(const NLS::Render::RHI::RHIBarrierDesc& desc) override
+            void Barrier(const NLS::Render::RHIBarrierDesc& desc) override
             {
                 {
                     NLS::Render::FrameDebugEvent barrierEvent;
@@ -3085,7 +3085,7 @@ namespace NLS::Render::Backend
             struct ActiveRenderPassTransition
             {
                 std::shared_ptr<MetalTexture> texture;
-                NLS::Render::RHI::ResourceState stateAfterEnd = NLS::Render::RHI::ResourceState::Unknown;
+                NLS::Render::ResourceState stateAfterEnd = NLS::Render::ResourceState::Unknown;
                 bool coversWholeTexture = true;
             };
             std::vector<ActiveRenderPassTransition> m_activeRenderPassTransitions;
@@ -3095,22 +3095,22 @@ namespace NLS::Render::Backend
             std::shared_ptr<MetalComputePipeline> m_currentComputePipeline;
             std::vector<NLS::Base::ProfilerGpuScopeEvent> m_gpuProfileScopeStack;
             std::shared_ptr<MetalPipelineLayout> m_currentPipelineLayout;
-            std::vector<NLS::Render::RHI::RHIPushConstantRange> m_boundPushConstantRanges;
-            std::array<uint8_t, NLS::Render::RHI::kRHIMaxPushConstantBytes> m_pushConstantData{};
+            std::vector<NLS::Render::RHIPushConstantRange> m_boundPushConstantRanges;
+            std::array<uint8_t, NLS::Render::kRHIMaxPushConstantBytes> m_pushConstantData{};
             uint32_t m_pushConstantDataSize = 0u;
             id<MTLBuffer> m_indexBuffer = nil;
             uint64_t m_indexBufferOffset = 0u;
-            NLS::Render::RHI::IndexType m_indexType = NLS::Render::RHI::IndexType::UInt32;
+            NLS::Render::IndexType m_indexType = NLS::Render::IndexType::UInt32;
             std::string m_debugName;
             bool m_recording = false;
             bool m_closed = false;
             bool m_submitted = false;
         };
 
-        class MetalCommandPool final : public NLS::Render::RHI::RHICommandPool
+        class MetalCommandPool final : public NLS::Render::RHICommandPool
         {
         public:
-            MetalCommandPool(id<MTLCommandQueue> queue, NLS::Render::RHI::QueueType queueType, std::string debugName)
+            MetalCommandPool(id<MTLCommandQueue> queue, NLS::Render::QueueType queueType, std::string debugName)
                 : m_queue([queue retain])
                 , m_queueType(queueType)
                 , m_debugName(std::move(debugName))
@@ -3123,8 +3123,8 @@ namespace NLS::Render::Backend
             }
 
             std::string_view GetDebugName() const override { return m_debugName; }
-            NLS::Render::RHI::QueueType GetQueueType() const override { return m_queueType; }
-            std::shared_ptr<NLS::Render::RHI::RHICommandBuffer> CreateCommandBuffer(std::string debugName) override
+            NLS::Render::QueueType GetQueueType() const override { return m_queueType; }
+            std::shared_ptr<NLS::Render::RHICommandBuffer> CreateCommandBuffer(std::string debugName) override
             {
                 if (debugName.empty())
                     debugName = m_debugName + ".CommandBuffer";
@@ -3134,14 +3134,14 @@ namespace NLS::Render::Backend
 
         private:
             id<MTLCommandQueue> m_queue = nil;
-            NLS::Render::RHI::QueueType m_queueType;
+            NLS::Render::QueueType m_queueType;
             std::string m_debugName;
         };
 
-        class MetalSwapchain final : public NLS::Render::RHI::RHISwapchain
+        class MetalSwapchain final : public NLS::Render::RHISwapchain
         {
         public:
-            MetalSwapchain(id<MTLDevice> device, NLS::Render::RHI::SwapchainDesc desc)
+            MetalSwapchain(id<MTLDevice> device, NLS::Render::SwapchainDesc desc)
                 : m_device([device retain])
                 , m_desc(std::move(desc))
             {
@@ -3187,11 +3187,11 @@ namespace NLS::Render::Backend
             }
 
             std::string_view GetDebugName() const override { return "MetalSwapchain"; }
-            const NLS::Render::RHI::SwapchainDesc& GetDesc() const override { return m_desc; }
+            const NLS::Render::SwapchainDesc& GetDesc() const override { return m_desc; }
             uint32_t GetImageCount() const override { return m_imageCount; }
-            std::optional<NLS::Render::RHI::RHIAcquiredImage> AcquireNextImage(
-                const std::shared_ptr<NLS::Render::RHI::RHISemaphore>& signalSemaphore,
-                const std::shared_ptr<NLS::Render::RHI::RHIFence>& signalFence) override
+            std::optional<NLS::Render::RHIAcquiredImage> AcquireNextImage(
+                const std::shared_ptr<NLS::Render::RHISemaphore>& signalSemaphore,
+                const std::shared_ptr<NLS::Render::RHIFence>& signalFence) override
             {
                 if (m_layer == nil)
                     return std::nullopt;
@@ -3208,25 +3208,25 @@ namespace NLS::Render::Backend
                 m_drawable = [drawable retain];
                 m_currentImageIndex = m_nextImageIndex;
                 m_nextImageIndex = (m_nextImageIndex + 1u) % m_imageCount;
-                NLS::Render::RHI::RHITextureDesc textureDesc{};
+                NLS::Render::RHITextureDesc textureDesc{};
                 textureDesc.extent = {
                     static_cast<uint32_t>(m_drawable.texture.width),
                     static_cast<uint32_t>(m_drawable.texture.height),
                     1u
                 };
-                textureDesc.dimension = NLS::Render::RHI::TextureDimension::Texture2D;
-                textureDesc.format = NLS::Render::RHI::TextureFormat::RGBA8;
-                textureDesc.usage = NLS::Render::RHI::TextureUsageFlags::ColorAttachment |
-                    NLS::Render::RHI::TextureUsageFlags::Present;
+                textureDesc.dimension = NLS::Render::TextureDimension::Texture2D;
+                textureDesc.format = NLS::Render::TextureFormat::RGBA8;
+                textureDesc.usage = NLS::Render::TextureUsageFlags::ColorAttachment |
+                    NLS::Render::TextureUsageFlags::Present;
                 textureDesc.debugName = "MetalSwapchainDrawable";
                 m_backbufferTexture = std::make_shared<MetalTexture>(
                     m_drawable.texture,
                     std::move(textureDesc),
-                    NLS::Render::RHI::ResourceState::Present);
+                    NLS::Render::ResourceState::Present);
 
-                NLS::Render::RHI::RHITextureViewDesc viewDesc{};
-                viewDesc.viewType = NLS::Render::RHI::TextureViewType::Texture2D;
-                viewDesc.format = NLS::Render::RHI::TextureFormat::RGBA8;
+                NLS::Render::RHITextureViewDesc viewDesc{};
+                viewDesc.viewType = NLS::Render::TextureViewType::Texture2D;
+                viewDesc.format = NLS::Render::TextureFormat::RGBA8;
                 viewDesc.debugName = "MetalSwapchainDrawableView";
                 m_backbufferView = std::make_shared<MetalTextureView>(
                     m_backbufferTexture,
@@ -3236,9 +3236,9 @@ namespace NLS::Render::Backend
                     semaphore->SignalOnCpu();
                 if (const auto fence = std::dynamic_pointer_cast<MetalFence>(signalFence); fence != nullptr)
                     fence->Signal();
-                return NLS::Render::RHI::RHIAcquiredImage { *m_currentImageIndex, m_backbufferView, false };
+                return NLS::Render::RHIAcquiredImage { *m_currentImageIndex, m_backbufferView, false };
             }
-            std::shared_ptr<NLS::Render::RHI::RHITextureView> GetBackbufferView(uint32_t index) override
+            std::shared_ptr<NLS::Render::RHITextureView> GetBackbufferView(uint32_t index) override
             {
                 if (!m_currentImageIndex.has_value() || index != *m_currentImageIndex)
                     return nullptr;
@@ -3253,13 +3253,13 @@ namespace NLS::Render::Backend
                 UpdateDrawableSize(width, height);
                 return true;
             }
-            NLS::Render::RHI::NativeHandle GetNativeSwapchainHandle() override
+            NLS::Render::NativeHandle GetNativeSwapchainHandle() override
             {
                 return { kMetalBackendType, (__bridge void*)m_layer };
             }
             void* GetNativeWindowHandle() const { return m_nativeWindowHandle; }
 
-            NLS::Render::RHI::RHIQueueOperationResult Present(
+            NLS::Render::RHIQueueOperationResult Present(
                 id<MTLCommandQueue> queue,
                 const uint32_t imageIndex,
                 const std::vector<std::shared_ptr<MetalSemaphore>>& waitSemaphores,
@@ -3267,17 +3267,17 @@ namespace NLS::Render::Backend
             {
                 if (queue == nil || m_drawable == nil ||
                     !m_currentImageIndex.has_value() || imageIndex != *m_currentImageIndex)
-                    return {NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument,
+                    return {NLS::Render::RHIQueueOperationStatusCode::InvalidArgument,
                         "Metal swapchain does not own the requested drawable"};
 
                 id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
                 if (commandBuffer == nil)
-                    return {NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure,
+                    return {NLS::Render::RHIQueueOperationStatusCode::BackendFailure,
                         "Metal present could not create a command buffer"};
                 for (const auto& semaphore : waitSemaphores)
                 {
                     if (semaphore == nullptr || semaphore->GetEvent() == nil || semaphore->GetWaitValue() == 0u)
-                        return {NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument,
+                        return {NLS::Render::RHIQueueOperationStatusCode::InvalidArgument,
                             "Metal present received an unscheduled wait semaphore"};
                     [commandBuffer encodeWaitForEvent:semaphore->GetEvent()
                                                value:semaphore->GetWaitValue()];
@@ -3358,19 +3358,19 @@ namespace NLS::Render::Backend
             id<MTLDevice> m_device = nil;
             CAMetalLayer* m_layer = nil;
             id<CAMetalDrawable> m_drawable = nil;
-            NLS::Render::RHI::SwapchainDesc m_desc{};
+            NLS::Render::SwapchainDesc m_desc{};
             uint32_t m_imageCount = 0u;
             uint32_t m_nextImageIndex = 0u;
             std::optional<uint32_t> m_currentImageIndex;
             void* m_nativeWindowHandle = nullptr;
-            std::shared_ptr<NLS::Render::RHI::RHITexture> m_backbufferTexture;
-            std::shared_ptr<NLS::Render::RHI::RHITextureView> m_backbufferView;
+            std::shared_ptr<NLS::Render::RHITexture> m_backbufferTexture;
+            std::shared_ptr<NLS::Render::RHITextureView> m_backbufferView;
         };
 
-        class MetalQueue final : public NLS::Render::RHI::RHIQueue
+        class MetalQueue final : public NLS::Render::RHIQueue
         {
         public:
-            MetalQueue(id<MTLCommandQueue> queue, NLS::Render::RHI::QueueType queueType, std::string debugName)
+            MetalQueue(id<MTLCommandQueue> queue, NLS::Render::QueueType queueType, std::string debugName)
                 : m_queue([queue retain])
                 , m_queueType(queueType)
                 , m_debugName(std::move(debugName))
@@ -3383,19 +3383,19 @@ namespace NLS::Render::Backend
             }
 
             std::string_view GetDebugName() const override { return m_debugName; }
-            NLS::Render::RHI::QueueType GetType() const override { return m_queueType; }
-            void Submit(const NLS::Render::RHI::RHISubmitDesc& submitDesc) override
+            NLS::Render::QueueType GetType() const override { return m_queueType; }
+            void Submit(const NLS::Render::RHISubmitDesc& submitDesc) override
             {
                 (void)SubmitChecked(submitDesc);
             }
-            void Present(const NLS::Render::RHI::RHIPresentDesc& presentDesc) override
+            void Present(const NLS::Render::RHIPresentDesc& presentDesc) override
             {
                 (void)PresentChecked(presentDesc);
             }
-            NLS::Render::RHI::RHIQueueOperationResult SubmitChecked(
-                const NLS::Render::RHI::RHISubmitDesc& submitDesc) override
+            NLS::Render::RHIQueueOperationResult SubmitChecked(
+                const NLS::Render::RHISubmitDesc& submitDesc) override
             {
-                auto result = NLS::Render::Context::RhiCommandListExecutor::Get().RunBackendOperation(
+                auto result = NLS::Render::RhiCommandListExecutor::Get().RunBackendOperation(
                     "MetalQueue::Submit", [this, &submitDesc]
                     {
                         @autoreleasepool { return SubmitOnSubmitLane(submitDesc); }
@@ -3409,8 +3409,8 @@ namespace NLS::Render::Backend
             }
 
         private:
-            NLS::Render::RHI::RHIQueueOperationResult SubmitOnSubmitLane(
-                const NLS::Render::RHI::RHISubmitDesc& submitDesc)
+            NLS::Render::RHIQueueOperationResult SubmitOnSubmitLane(
+                const NLS::Render::RHISubmitDesc& submitDesc)
             {
                 std::vector<std::pair<std::shared_ptr<MetalSemaphore>, uint64_t>> waitSemaphores;
                 waitSemaphores.reserve(submitDesc.waitSemaphores.size());
@@ -3420,7 +3420,7 @@ namespace NLS::Render::Backend
                     if (semaphore == nullptr || !semaphore->IsValid())
                     {
                         return {
-                            NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument,
+                            NLS::Render::RHIQueueOperationStatusCode::InvalidArgument,
                             "Metal queue received a semaphore from another backend."
                         };
                     }
@@ -3428,7 +3428,7 @@ namespace NLS::Render::Backend
                     if (waitValue == 0u)
                     {
                         return {
-                            NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument,
+                            NLS::Render::RHIQueueOperationStatusCode::InvalidArgument,
                             "Metal queue cannot wait on an unscheduled semaphore value."
                         };
                     }
@@ -3443,14 +3443,14 @@ namespace NLS::Render::Backend
                     if (metalCommandBuffer == nullptr)
                     {
                         return {
-                            NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument,
+                            NLS::Render::RHIQueueOperationStatusCode::InvalidArgument,
                             "Metal queue received a command buffer from another backend."
                         };
                     }
                     if (!metalCommandBuffer->IsClosedForSubmission() || metalCommandBuffer->GetMetalCommandBuffer() == nil)
                     {
                         return {
-                            NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument,
+                            NLS::Render::RHIQueueOperationStatusCode::InvalidArgument,
                             "Metal command buffer must be ended before queue submission."
                         };
                     }
@@ -3461,7 +3461,7 @@ namespace NLS::Render::Backend
                 if (submitDesc.signalFence != nullptr && signalFence == nullptr)
                 {
                     return {
-                        NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument,
+                        NLS::Render::RHIQueueOperationStatusCode::InvalidArgument,
                         "Metal queue received a fence from another backend."
                     };
                 }
@@ -3474,7 +3474,7 @@ namespace NLS::Render::Backend
                     if (semaphore == nullptr || !semaphore->IsValid())
                     {
                         return {
-                            NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument,
+                            NLS::Render::RHIQueueOperationStatusCode::InvalidArgument,
                             "Metal queue received a signal semaphore from another backend."
                         };
                     }
@@ -3491,7 +3491,7 @@ namespace NLS::Render::Backend
                     if (waitCommands == nil)
                     {
                         return {
-                            NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure,
+                            NLS::Render::RHIQueueOperationStatusCode::BackendFailure,
                             "Metal queue failed to create GPU semaphore wait commands."
                         };
                     }
@@ -3506,7 +3506,7 @@ namespace NLS::Render::Backend
                     if (completionCommands == nil)
                     {
                         return {
-                            NLS::Render::RHI::RHIQueueOperationStatusCode::BackendFailure,
+                            NLS::Render::RHIQueueOperationStatusCode::BackendFailure,
                             "Metal queue failed to create GPU semaphore signal commands."
                         };
                     }
@@ -3525,7 +3525,7 @@ namespace NLS::Render::Backend
                     }
                 }
 
-                NLS::Render::RHI::RHIQueueOperationResult result{};
+                NLS::Render::RHIQueueOperationResult result{};
                 const auto commit = [&result](id<MTLCommandBuffer> commands, const char* debugName)
                 {
                     auto submission = CommitMetalCommandBuffer(commands, debugName);
@@ -3551,10 +3551,10 @@ namespace NLS::Render::Backend
                 return result;
             }
         public:
-            NLS::Render::RHI::RHIQueueOperationResult PresentChecked(
-                const NLS::Render::RHI::RHIPresentDesc& presentDesc) override
+            NLS::Render::RHIQueueOperationResult PresentChecked(
+                const NLS::Render::RHIPresentDesc& presentDesc) override
             {
-                auto result = NLS::Render::Context::RhiCommandListExecutor::Get().RunBackendOperation(
+                auto result = NLS::Render::RhiCommandListExecutor::Get().RunBackendOperation(
                     "MetalQueue::Present", [this, &presentDesc]
                     {
                         @autoreleasepool { return PresentOnSubmitLane(presentDesc); }
@@ -3568,14 +3568,14 @@ namespace NLS::Render::Backend
             }
 
         private:
-            NLS::Render::RHI::RHIQueueOperationResult PresentOnSubmitLane(
-                const NLS::Render::RHI::RHIPresentDesc& presentDesc)
+            NLS::Render::RHIQueueOperationResult PresentOnSubmitLane(
+                const NLS::Render::RHIPresentDesc& presentDesc)
             {
                 const auto swapchain = std::dynamic_pointer_cast<MetalSwapchain>(presentDesc.swapchain);
                 if (swapchain == nullptr)
                 {
                     return {
-                        NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument,
+                        NLS::Render::RHIQueueOperationStatusCode::InvalidArgument,
                         "Metal queue received a swapchain from another backend."
                     };
                 }
@@ -3583,7 +3583,7 @@ namespace NLS::Render::Backend
                 if (presentDesc.signalFence != nullptr && signalFence == nullptr)
                 {
                     return {
-                        NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument,
+                        NLS::Render::RHIQueueOperationStatusCode::InvalidArgument,
                         "Metal queue received a present fence from another backend."
                     };
                 }
@@ -3595,7 +3595,7 @@ namespace NLS::Render::Backend
                     if (semaphore == nullptr || !semaphore->IsValid() || semaphore->GetWaitValue() == 0u)
                     {
                         return {
-                            NLS::Render::RHI::RHIQueueOperationStatusCode::InvalidArgument,
+                            NLS::Render::RHIQueueOperationStatusCode::InvalidArgument,
                             "Metal present received an invalid or unscheduled wait semaphore."
                         };
                     }
@@ -3610,11 +3610,11 @@ namespace NLS::Render::Backend
 
         private:
             id<MTLCommandQueue> m_queue = nil;
-            NLS::Render::RHI::QueueType m_queueType;
+            NLS::Render::QueueType m_queueType;
             std::string m_debugName;
         };
 
-        class MetalDevice final : public NLS::Render::RHI::RHIDevice
+        class MetalDevice final : public NLS::Render::RHIDevice
         {
         public:
             explicit MetalDevice(id<MTLDevice> device)
@@ -3637,12 +3637,12 @@ namespace NLS::Render::Backend
             }
 
             std::string_view GetDebugName() const override { return "MetalDevice"; }
-            const std::shared_ptr<NLS::Render::RHI::RHIAdapter>& GetAdapter() const override { return m_adapter; }
-            const NLS::Render::RHI::RHIDeviceCapabilities& GetCapabilities() const override { return m_capabilities; }
-            NLS::Render::RHI::NativeRenderDeviceInfo GetNativeDeviceInfo() const override
+            const std::shared_ptr<NLS::Render::RHIAdapter>& GetAdapter() const override { return m_adapter; }
+            const NLS::Render::RHIDeviceCapabilities& GetCapabilities() const override { return m_capabilities; }
+            NLS::Render::NativeRenderDeviceInfo GetNativeDeviceInfo() const override
             {
-                NLS::Render::RHI::NativeRenderDeviceInfo info{};
-                info.backend = NLS::Render::RHI::NativeBackendType::Metal;
+                NLS::Render::NativeRenderDeviceInfo info{};
+                info.backend = NLS::Render::NativeBackendType::Metal;
                 info.device = (__bridge void*)m_device;
                 info.graphicsQueue = (__bridge void*)m_graphicsQueue;
                 info.swapchain = m_swapchainLayer;
@@ -3655,29 +3655,29 @@ namespace NLS::Render::Backend
             {
                 return m_device != nil && m_graphicsQueue != nil && m_computeQueue != nil && m_copyQueue != nil;
             }
-            std::shared_ptr<NLS::Render::RHI::RHIQueue> GetQueue(NLS::Render::RHI::QueueType queueType) override
+            std::shared_ptr<NLS::Render::RHIQueue> GetQueue(NLS::Render::QueueType queueType) override
             {
                 const size_t queueIndex = static_cast<size_t>(queueType);
                 if (queueIndex >= m_queues.size())
                     return nullptr;
                 if (m_queues[queueIndex] == nullptr)
                 {
-                    id<MTLCommandQueue> nativeQueue = queueType == NLS::Render::RHI::QueueType::Compute
+                    id<MTLCommandQueue> nativeQueue = queueType == NLS::Render::QueueType::Compute
                         ? m_computeQueue
-                        : (queueType == NLS::Render::RHI::QueueType::Copy ? m_copyQueue : m_graphicsQueue);
+                        : (queueType == NLS::Render::QueueType::Copy ? m_copyQueue : m_graphicsQueue);
                     m_queues[queueIndex] = std::make_shared<MetalQueue>(
                         nativeQueue,
                         queueType,
-                        queueType == NLS::Render::RHI::QueueType::Graphics
+                        queueType == NLS::Render::QueueType::Graphics
                             ? "MetalGraphicsQueue"
-                            : (queueType == NLS::Render::RHI::QueueType::Compute
+                            : (queueType == NLS::Render::QueueType::Compute
                                 ? "MetalComputeQueue"
                                 : "MetalCopyQueue"));
                 }
                 return m_queues[queueIndex];
             }
-            std::shared_ptr<NLS::Render::RHI::RHISwapchain> CreateSwapchain(
-                const NLS::Render::RHI::SwapchainDesc& desc) override
+            std::shared_ptr<NLS::Render::RHISwapchain> CreateSwapchain(
+                const NLS::Render::SwapchainDesc& desc) override
             {
                 auto swapchain = std::make_shared<MetalSwapchain>(m_device, desc);
                 const auto handle = swapchain->GetNativeSwapchainHandle();
@@ -3692,9 +3692,9 @@ namespace NLS::Render::Backend
                 m_nativeWindowHandle = swapchain->GetNativeWindowHandle();
                 return swapchain;
             }
-            std::shared_ptr<NLS::Render::RHI::RHIBuffer> CreateBuffer(
-                const NLS::Render::RHI::RHIBufferDesc& desc,
-                const NLS::Render::RHI::RHIBufferUploadDesc& uploadDesc) override
+            std::shared_ptr<NLS::Render::RHIBuffer> CreateBuffer(
+                const NLS::Render::RHIBufferDesc& desc,
+                const NLS::Render::RHIBufferUploadDesc& uploadDesc) override
             {
                 using namespace NLS::Render::RHI;
                 if (m_device == nil || desc.size == 0u)
@@ -3787,13 +3787,13 @@ namespace NLS::Render::Backend
                 [staging release];
                 return result;
             }
-            std::shared_ptr<NLS::Render::RHI::RHITexture> CreateTexture(
-                const NLS::Render::RHI::RHITextureDesc& desc,
-                const NLS::Render::RHI::RHITextureUploadDesc& uploadDesc) override
+            std::shared_ptr<NLS::Render::RHITexture> CreateTexture(
+                const NLS::Render::RHITextureDesc& desc,
+                const NLS::Render::RHITextureUploadDesc& uploadDesc) override
             {
                 if (m_device == nil)
                     return nullptr;
-                if (desc.memoryUsage != NLS::Render::RHI::MemoryUsage::GPUOnly)
+                if (desc.memoryUsage != NLS::Render::MemoryUsage::GPUOnly)
                 {
                     NLS_LOG_ERROR("CreateMetalTexture: textures require GPUOnly memory usage, matching DX12.");
                     return nullptr;
@@ -3813,11 +3813,11 @@ namespace NLS::Render::Backend
                 if (pixelFormat == MTLPixelFormatInvalid)
                 {
                     NLS_LOG_WARNING("CreateMetalTexture: unsupported texture format " +
-                        std::string(NLS::Render::RHI::GetTextureFormatName(desc.format)));
+                        std::string(NLS::Render::GetTextureFormatName(desc.format)));
                     return nullptr;
                 }
 
-                const uint32_t layerCount = NLS::Render::RHI::GetTextureLayerCount(
+                const uint32_t layerCount = NLS::Render::GetTextureLayerCount(
                     desc.dimension,
                     desc.arrayLayers);
                 MTLTextureDescriptor* descriptor = CreateMetalTextureDescriptor(
@@ -3835,7 +3835,7 @@ namespace NLS::Render::Backend
                 if (!desc.debugName.empty())
                     texture.label = [NSString stringWithUTF8String:desc.debugName.c_str()];
 
-                const auto* formatInfo = NLS::Render::RHI::GetTextureFormatDescriptor(desc.format);
+                const auto* formatInfo = NLS::Render::GetTextureFormatDescriptor(desc.format);
                 if (uploadDesc.HasData())
                 {
                     if (formatInfo == nullptr || desc.sampleCount > 1u)
@@ -3863,7 +3863,7 @@ namespace NLS::Render::Backend
                         return nullptr;
                     }
 
-                    const uint32_t uploadLayerCount = desc.dimension == NLS::Render::RHI::TextureDimension::Texture3D
+                    const uint32_t uploadLayerCount = desc.dimension == NLS::Render::TextureDimension::Texture3D
                         ? 1u
                         : layerCount;
                     const size_t subresourceCount =
@@ -3886,16 +3886,16 @@ namespace NLS::Render::Backend
                         for (uint32_t mipLevel = 0u; mipLevel < desc.mipLevels; ++mipLevel, ++subresourceIndex)
                         {
                             const uint32_t mipWidth = GetMipDimension(desc.extent.width, mipLevel);
-                            const uint32_t mipHeight = desc.dimension == NLS::Render::RHI::TextureDimension::Texture1D
+                            const uint32_t mipHeight = desc.dimension == NLS::Render::TextureDimension::Texture1D
                                 ? 1u
                                 : GetMipDimension(desc.extent.height, mipLevel);
-                            const uint32_t mipDepth = desc.dimension == NLS::Render::RHI::TextureDimension::Texture3D
+                            const uint32_t mipDepth = desc.dimension == NLS::Render::TextureDimension::Texture3D
                                 ? GetMipDimension(desc.extent.depth, mipLevel)
                                 : 1u;
-                            const uint32_t rowPitch = NLS::Render::RHI::CalculateTextureRowPitch(
+                            const uint32_t rowPitch = NLS::Render::CalculateTextureRowPitch(
                                 desc.format,
                                 mipWidth);
-                            const uint32_t bytesPerImage = NLS::Render::RHI::CalculateTextureSlicePitch(
+                            const uint32_t bytesPerImage = NLS::Render::CalculateTextureSlicePitch(
                                 desc.format,
                                 mipWidth,
                                 mipHeight,
@@ -3930,7 +3930,7 @@ namespace NLS::Render::Backend
                             const void* nativeSource = source;
                             uint32_t nativeRowPitch = rowPitch;
                             uint32_t nativeBytesPerImage = bytesPerImage;
-                            if (desc.format == NLS::Render::RHI::TextureFormat::RGB8)
+                            if (desc.format == NLS::Render::TextureFormat::RGB8)
                             {
                                 if (!ExpandMetalRgb8Upload(
                                     source,
@@ -3954,9 +3954,9 @@ namespace NLS::Render::Backend
                                 nativeBytesPerImage = nativeRowPitch * mipHeight;
                             }
 
-                            MTLRegion region = desc.dimension == NLS::Render::RHI::TextureDimension::Texture1D
+                            MTLRegion region = desc.dimension == NLS::Render::TextureDimension::Texture1D
                                 ? MTLRegionMake1D(0u, mipWidth)
-                                : (desc.dimension == NLS::Render::RHI::TextureDimension::Texture3D
+                                : (desc.dimension == NLS::Render::TextureDimension::Texture3D
                                     ? MTLRegionMake3D(0u, 0u, 0u, mipWidth, mipHeight, mipDepth)
                                     : MTLRegionMake2D(0u, 0u, mipWidth, mipHeight));
                             [stagingTexture replaceRegion:region
@@ -3986,10 +3986,10 @@ namespace NLS::Render::Backend
                         {
                             const MTLSize mipSize = MTLSizeMake(
                                 GetMipDimension(desc.extent.width, mipLevel),
-                                desc.dimension == NLS::Render::RHI::TextureDimension::Texture1D
+                                desc.dimension == NLS::Render::TextureDimension::Texture1D
                                     ? 1u
                                     : GetMipDimension(desc.extent.height, mipLevel),
-                                desc.dimension == NLS::Render::RHI::TextureDimension::Texture3D
+                                desc.dimension == NLS::Render::TextureDimension::Texture3D
                                     ? GetMipDimension(desc.extent.depth, mipLevel)
                                     : 1u);
                             [blit copyFromTexture:stagingTexture
@@ -4023,75 +4023,75 @@ namespace NLS::Render::Backend
 
                 const auto initialState = uploadDesc.HasData()
                     ? ResolveUploadedMetalTextureState(desc)
-                    : NLS::Render::RHI::ResourceState::Unknown;
+                    : NLS::Render::ResourceState::Unknown;
                 auto result = std::make_shared<MetalTexture>(texture, desc, initialState);
                 [texture release];
                 return result;
             }
-            NLS::Render::RHI::RHIUpdateResult UpdateTexture(
-                const NLS::Render::RHI::RHITextureUpdateDesc& desc) override
+            NLS::Render::RHIUpdateResult UpdateTexture(
+                const NLS::Render::RHITextureUpdateDesc& desc) override
             {
                 const auto texture = std::dynamic_pointer_cast<MetalTexture>(desc.texture);
                 if (texture == nullptr || texture->GetTexture() == nil || desc.data == nullptr ||
                     desc.extent.width == 0u || desc.extent.height == 0u || desc.extent.depth == 0u)
                 {
                     return {
-                        NLS::Render::RHI::RHIUpdateStatusCode::InvalidArgument,
+                        NLS::Render::RHIUpdateStatusCode::InvalidArgument,
                         "Invalid Metal texture update"
                     };
                 }
 
                 const auto& textureDesc = texture->GetDesc();
                 const uint32_t mipLevels = (std::max)(textureDesc.mipLevels, 1u);
-                const uint32_t layerCount = textureDesc.dimension == NLS::Render::RHI::TextureDimension::Texture3D
+                const uint32_t layerCount = textureDesc.dimension == NLS::Render::TextureDimension::Texture3D
                     ? 1u
-                    : NLS::Render::RHI::GetTextureLayerCount(textureDesc.dimension, textureDesc.arrayLayers);
+                    : NLS::Render::GetTextureLayerCount(textureDesc.dimension, textureDesc.arrayLayers);
                 if (desc.mipLevel >= mipLevels || desc.arrayLayer >= layerCount ||
-                    (textureDesc.dimension == NLS::Render::RHI::TextureDimension::Texture3D && desc.arrayLayer != 0u))
+                    (textureDesc.dimension == NLS::Render::TextureDimension::Texture3D && desc.arrayLayer != 0u))
                 {
                     return {
-                        NLS::Render::RHI::RHIUpdateStatusCode::InvalidArgument,
+                        NLS::Render::RHIUpdateStatusCode::InvalidArgument,
                         "Metal texture update subresource is out of range"
                     };
                 }
 
                 const uint32_t mipWidth = GetMipDimension(textureDesc.extent.width, desc.mipLevel);
-                const uint32_t mipHeight = textureDesc.dimension == NLS::Render::RHI::TextureDimension::Texture1D
+                const uint32_t mipHeight = textureDesc.dimension == NLS::Render::TextureDimension::Texture1D
                     ? 1u
                     : GetMipDimension(textureDesc.extent.height, desc.mipLevel);
-                const uint32_t mipDepth = textureDesc.dimension == NLS::Render::RHI::TextureDimension::Texture3D
+                const uint32_t mipDepth = textureDesc.dimension == NLS::Render::TextureDimension::Texture3D
                     ? GetMipDimension(textureDesc.extent.depth, desc.mipLevel)
                     : 1u;
                 if (desc.x >= mipWidth || desc.y >= mipHeight || desc.z >= mipDepth ||
                     desc.extent.width > mipWidth - desc.x ||
                     desc.extent.height > mipHeight - desc.y ||
                     desc.extent.depth > mipDepth - desc.z ||
-                    (textureDesc.dimension != NLS::Render::RHI::TextureDimension::Texture3D &&
+                    (textureDesc.dimension != NLS::Render::TextureDimension::Texture3D &&
                         (desc.z != 0u || desc.extent.depth != 1u)))
                 {
                     return {
-                        NLS::Render::RHI::RHIUpdateStatusCode::InvalidArgument,
+                        NLS::Render::RHIUpdateStatusCode::InvalidArgument,
                         "Metal texture update extent is out of range"
                     };
                 }
 
-                const auto* formatInfo = NLS::Render::RHI::GetTextureFormatDescriptor(textureDesc.format);
+                const auto* formatInfo = NLS::Render::GetTextureFormatDescriptor(textureDesc.format);
                 if (formatInfo == nullptr)
                 {
                     return {
-                        NLS::Render::RHI::RHIUpdateStatusCode::Unsupported,
+                        NLS::Render::RHIUpdateStatusCode::Unsupported,
                         "Metal texture update format is unsupported"
                     };
                 }
                 if (textureDesc.sampleCount > 1u)
                 {
                     return {
-                        NLS::Render::RHI::RHIUpdateStatusCode::Unsupported,
+                        NLS::Render::RHIUpdateStatusCode::Unsupported,
                         "Metal texture updates do not support multisampled storage"
                     };
                 }
 
-                const uint32_t minimumRowPitch = NLS::Render::RHI::CalculateTextureRowPitch(
+                const uint32_t minimumRowPitch = NLS::Render::CalculateTextureRowPitch(
                     textureDesc.format,
                     desc.extent.width);
                 const uint32_t rowPitch = desc.rowPitch != 0u ? desc.rowPitch : minimumRowPitch;
@@ -4110,7 +4110,7 @@ namespace NLS::Render::Backend
                     requiredBytes > desc.dataSize)
                 {
                     return {
-                        NLS::Render::RHI::RHIUpdateStatusCode::InvalidArgument,
+                        NLS::Render::RHIUpdateStatusCode::InvalidArgument,
                         "Invalid Metal texture update row pitch"
                     };
                 }
@@ -4133,7 +4133,7 @@ namespace NLS::Render::Backend
                         !alignedOrTouchesBottomEdge || !alignedOrTouchesBackEdge)
                     {
                         return {
-                            NLS::Render::RHI::RHIUpdateStatusCode::InvalidArgument,
+                            NLS::Render::RHIUpdateStatusCode::InvalidArgument,
                             "Compressed Metal texture updates must be block-aligned or reach the mip edge"
                         };
                     }
@@ -4143,7 +4143,7 @@ namespace NLS::Render::Backend
                 const void* nativeData = desc.data;
                 uint32_t nativeRowPitch = rowPitch;
                 uint32_t nativeBytesPerImage = bytesPerImage;
-                if (textureDesc.format == NLS::Render::RHI::TextureFormat::RGB8)
+                if (textureDesc.format == NLS::Render::TextureFormat::RGB8)
                 {
                     if (!ExpandMetalRgb8Upload(
                         desc.data,
@@ -4156,7 +4156,7 @@ namespace NLS::Render::Backend
                         expandedRgb8))
                     {
                         return {
-                            NLS::Render::RHI::RHIUpdateStatusCode::InvalidArgument,
+                            NLS::Render::RHIUpdateStatusCode::InvalidArgument,
                             "Invalid Metal RGB8 texture update layout"
                         };
                     }
@@ -4165,9 +4165,9 @@ namespace NLS::Render::Backend
                     nativeBytesPerImage = nativeRowPitch * desc.extent.height;
                 }
 
-                const MTLRegion region = textureDesc.dimension == NLS::Render::RHI::TextureDimension::Texture1D
+                const MTLRegion region = textureDesc.dimension == NLS::Render::TextureDimension::Texture1D
                     ? MTLRegionMake1D(desc.x, desc.extent.width)
-                    : (textureDesc.dimension == NLS::Render::RHI::TextureDimension::Texture3D
+                    : (textureDesc.dimension == NLS::Render::TextureDimension::Texture3D
                         ? MTLRegionMake3D(
                             desc.x,
                             desc.y,
@@ -4184,7 +4184,7 @@ namespace NLS::Render::Backend
                 if (!textureType.has_value())
                 {
                     return {
-                        NLS::Render::RHI::RHIUpdateStatusCode::Unsupported,
+                        NLS::Render::RHIUpdateStatusCode::Unsupported,
                         "Metal texture update dimension is unsupported"
                     };
                 }
@@ -4198,7 +4198,7 @@ namespace NLS::Render::Backend
                 if (stagingTexture == nil)
                 {
                     return {
-                        NLS::Render::RHI::RHIUpdateStatusCode::BackendFailure,
+                        NLS::Render::RHIUpdateStatusCode::BackendFailure,
                         "Metal texture update failed to create a shared staging texture"
                     };
                 }
@@ -4217,7 +4217,7 @@ namespace NLS::Render::Backend
                 {
                     [stagingTexture release];
                     return {
-                        NLS::Render::RHI::RHIUpdateStatusCode::BackendFailure,
+                        NLS::Render::RHIUpdateStatusCode::BackendFailure,
                         "Metal texture update failed to create staging copy commands"
                     };
                 }
@@ -4245,19 +4245,19 @@ namespace NLS::Render::Backend
                     }
                     [stagingTexture release];
                     return {
-                        NLS::Render::RHI::RHIUpdateStatusCode::BackendFailure,
+                        NLS::Render::RHIUpdateStatusCode::BackendFailure,
                         submission.message
                     };
                 }
                 [stagingTexture release];
-                texture->SetState(textureDesc.usage != NLS::Render::RHI::TextureUsageFlags::None
+                texture->SetState(textureDesc.usage != NLS::Render::TextureUsageFlags::None
                     ? ResolveUploadedMetalTextureState(textureDesc)
                     : texture->GetState());
-                return { NLS::Render::RHI::RHIUpdateStatusCode::Success, {} };
+                return { NLS::Render::RHIUpdateStatusCode::Success, {} };
             }
-            std::shared_ptr<NLS::Render::RHI::RHITextureView> CreateTextureView(
-                const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
-                const NLS::Render::RHI::RHITextureViewDesc& desc) override
+            std::shared_ptr<NLS::Render::RHITextureView> CreateTextureView(
+                const std::shared_ptr<NLS::Render::RHITexture>& texture,
+                const NLS::Render::RHITextureViewDesc& desc) override
             {
                 const auto metalTexture = std::dynamic_pointer_cast<MetalTexture>(texture);
                 if (metalTexture == nullptr)
@@ -4267,7 +4267,7 @@ namespace NLS::Render::Backend
                 if (viewFormat == MTLPixelFormatInvalid)
                     return nullptr;
                 const auto& textureDesc = metalTexture->GetDesc();
-                const auto normalizedRange = NLS::Render::RHI::NormalizeTextureSubresourceRange(
+                const auto normalizedRange = NLS::Render::NormalizeTextureSubresourceRange(
                     textureDesc,
                     desc.subresourceRange);
                 const auto textureType = ToMetalTextureType(textureDesc);
@@ -4278,7 +4278,7 @@ namespace NLS::Render::Backend
 
                 id<MTLTexture> textureView = nil;
                 if (*viewType == *textureType &&
-                    NLS::Render::RHI::IsFullTextureSubresourceRange(textureDesc, *normalizedRange))
+                    NLS::Render::IsFullTextureSubresourceRange(textureDesc, *normalizedRange))
                 {
                     textureView = [metalTexture->GetTexture() newTextureViewWithPixelFormat:viewFormat];
                 }
@@ -4298,8 +4298,8 @@ namespace NLS::Render::Backend
                 [textureView release];
                 return result;
             }
-            std::shared_ptr<NLS::Render::RHI::RHISampler> CreateSampler(
-                const NLS::Render::RHI::SamplerDesc& desc, std::string debugName) override
+            std::shared_ptr<NLS::Render::RHISampler> CreateSampler(
+                const NLS::Render::SamplerDesc& desc, std::string debugName) override
             {
                 if (m_device == nil)
                     return nullptr;
@@ -4341,8 +4341,8 @@ namespace NLS::Render::Backend
                 [sampler release];
                 return result;
             }
-            std::shared_ptr<NLS::Render::RHI::RHIBindingLayout> CreateBindingLayout(
-                const NLS::Render::RHI::RHIBindingLayoutDesc& desc) override
+            std::shared_ptr<NLS::Render::RHIBindingLayout> CreateBindingLayout(
+                const NLS::Render::RHIBindingLayoutDesc& desc) override
             {
                 for (size_t entryIndex = 0u; entryIndex < desc.entries.size(); ++entryIndex)
                 {
@@ -4392,8 +4392,8 @@ namespace NLS::Render::Backend
                 }
                 return std::make_shared<MetalBindingLayout>(desc);
             }
-            std::shared_ptr<NLS::Render::RHI::RHIBindingSet> CreateBindingSet(
-                const NLS::Render::RHI::RHIBindingSetDesc& desc) override
+            std::shared_ptr<NLS::Render::RHIBindingSet> CreateBindingSet(
+                const NLS::Render::RHIBindingSetDesc& desc) override
             {
                 const auto layout = std::dynamic_pointer_cast<MetalBindingLayout>(desc.layout);
                 if (layout == nullptr)
@@ -4526,8 +4526,8 @@ namespace NLS::Render::Backend
                 }
                 return std::make_shared<MetalBindingSet>(desc);
             }
-            std::shared_ptr<NLS::Render::RHI::RHIPipelineLayout> CreatePipelineLayout(
-                const NLS::Render::RHI::RHIPipelineLayoutDesc& desc) override
+            std::shared_ptr<NLS::Render::RHIPipelineLayout> CreatePipelineLayout(
+                const NLS::Render::RHIPipelineLayoutDesc& desc) override
             {
                 for (const auto& layout : desc.bindingLayouts)
                 {
@@ -4536,12 +4536,12 @@ namespace NLS::Render::Backend
                 }
                 for (const auto& range : desc.pushConstants)
                 {
-                    if (range.stageMask == NLS::Render::RHI::ShaderStageMask::None ||
+                    if (range.stageMask == NLS::Render::ShaderStageMask::None ||
                         range.size == 0u ||
                         (range.offset % sizeof(uint32_t)) != 0u ||
                         (range.size % sizeof(uint32_t)) != 0u ||
-                        range.offset > NLS::Render::RHI::kRHIMaxPushConstantBytes ||
-                        range.size > NLS::Render::RHI::kRHIMaxPushConstantBytes - range.offset)
+                        range.offset > NLS::Render::kRHIMaxPushConstantBytes ||
+                        range.size > NLS::Render::kRHIMaxPushConstantBytes - range.offset)
                     {
                         NLS_LOG_ERROR(
                             "CreateMetalPipelineLayout: push constant range must be non-empty, "
@@ -4551,8 +4551,8 @@ namespace NLS::Render::Backend
                 }
                 return std::make_shared<MetalPipelineLayout>(desc);
             }
-            std::shared_ptr<NLS::Render::RHI::RHIShaderModule> CreateShaderModule(
-                const NLS::Render::RHI::RHIShaderModuleDesc& desc) override
+            std::shared_ptr<NLS::Render::RHIShaderModule> CreateShaderModule(
+                const NLS::Render::RHIShaderModuleDesc& desc) override
             {
                 if (m_device == nil || desc.bytecode.empty())
                     return nullptr;
@@ -4577,7 +4577,7 @@ namespace NLS::Render::Backend
                         compiler.set_msl_options(options);
 
                         const auto executionModel = compiler.get_execution_model();
-                        if (desc.stage == NLS::Render::RHI::ShaderStage::Compute)
+                        if (desc.stage == NLS::Render::ShaderStage::Compute)
                         {
                             threadgroupSize = MTLSizeMake(
                                 compiler.get_execution_mode_argument(spv::ExecutionModeLocalSize, 0u),
@@ -4589,9 +4589,9 @@ namespace NLS::Render::Backend
                         const auto& sources = compiler.get_ir().sources;
                         const bool hlsl = std::any_of(sources.begin(), sources.end(),
                             [](const auto& source) { return source.hlsl; });
-                        const auto logicalBinding = [&](const auto& resource, const NLS::Render::RHI::BindingType type)
+                        const auto logicalBinding = [&](const auto& resource, const NLS::Render::BindingType type)
                         {
-                            using NLS::Render::RHI::BindingType;
+                            using NLS::Render::BindingType;
                             const uint32_t space = compiler.get_decoration(resource.id, spv::DecorationDescriptorSet);
                             const uint32_t binding = compiler.get_decoration(resource.id, spv::DecorationBinding);
                             if (!hlsl || space > 3u)
@@ -4613,9 +4613,9 @@ namespace NLS::Render::Backend
                                 const bool readOnly = storageBuffer &&
                                     compiler.get_buffer_block_flags(resource.id).get(spv::DecorationNonWritable);
                                 const auto logical = logicalBinding(resource, !storageBuffer
-                                    ? NLS::Render::RHI::BindingType::UniformBuffer
-                                    : readOnly ? NLS::Render::RHI::BindingType::StructuredBuffer
-                                               : NLS::Render::RHI::BindingType::StorageBuffer);
+                                    ? NLS::Render::BindingType::UniformBuffer
+                                    : readOnly ? NLS::Render::BindingType::StructuredBuffer
+                                               : NLS::Render::BindingType::StorageBuffer);
                                 const uint32_t binding = !hlsl && storageBuffer
                                     ? sourceBinding + kMetalSpirvStorageBindingOffset
                                     : sourceBinding;
@@ -4641,7 +4641,7 @@ namespace NLS::Render::Backend
                                 const uint32_t bindingSpace = compiler.get_decoration(resource.id, spv::DecorationDescriptorSet);
                                 const uint32_t sourceBinding = compiler.get_decoration(resource.id, spv::DecorationBinding);
                                 const auto logical = logicalBinding(resource, writable
-                                    ? NLS::Render::RHI::BindingType::RWTexture : NLS::Render::RHI::BindingType::Texture);
+                                    ? NLS::Render::BindingType::RWTexture : NLS::Render::BindingType::Texture);
                                 const uint32_t binding = hlsl ? sourceBinding : sourceBinding + kMetalSpirvTextureBindingOffset;
                                 if (!hlsl)
                                     compiler.set_decoration(resource.id, spv::DecorationBinding, binding);
@@ -4668,7 +4668,7 @@ namespace NLS::Render::Backend
                             {
                                 const uint32_t bindingSpace = compiler.get_decoration(resource.id, spv::DecorationDescriptorSet);
                                 const uint32_t sourceBinding = compiler.get_decoration(resource.id, spv::DecorationBinding);
-                                const auto logical = logicalBinding(resource, NLS::Render::RHI::BindingType::Sampler);
+                                const auto logical = logicalBinding(resource, NLS::Render::BindingType::Sampler);
                                 const uint32_t binding = hlsl ? sourceBinding : sourceBinding + kMetalSpirvSamplerBindingOffset;
                                 if (!hlsl)
                                     compiler.set_decoration(resource.id, spv::DecorationBinding, binding);
@@ -4743,8 +4743,8 @@ namespace NLS::Render::Backend
                     return nullptr;
                 }
             }
-            std::shared_ptr<NLS::Render::RHI::RHIGraphicsPipeline> CreateGraphicsPipeline(
-                const NLS::Render::RHI::RHIGraphicsPipelineDesc& desc) override
+            std::shared_ptr<NLS::Render::RHIGraphicsPipeline> CreateGraphicsPipeline(
+                const NLS::Render::RHIGraphicsPipelineDesc& desc) override
             {
                 const auto vertexShader = std::dynamic_pointer_cast<MetalShaderModule>(desc.vertexShader);
                 const auto fragmentShader = std::dynamic_pointer_cast<MetalShaderModule>(desc.fragmentShader);
@@ -4768,7 +4768,7 @@ namespace NLS::Render::Backend
                 {
                     const auto format = index < desc.renderTargetLayout.colorFormats.size()
                         ? desc.renderTargetLayout.colorFormats[index]
-                        : NLS::Render::RHI::TextureFormat::RGBA8;
+                        : NLS::Render::TextureFormat::RGBA8;
                     const MTLPixelFormat pixelFormat = ToMetalPixelFormat(
                         format,
                         desc.renderTargetLayout.GetColorSpace(index));
@@ -4782,17 +4782,17 @@ namespace NLS::Render::Backend
                         : 0u;
                     const auto& sourceBlend = blendStateIndex < desc.blendState.renderTargets.size()
                         ? desc.blendState.renderTargets[blendStateIndex]
-                        : NLS::Render::RHI::RHIRenderTargetBlendStateDesc {
+                        : NLS::Render::RHIRenderTargetBlendStateDesc {
                             desc.blendState.enabled,
-                            NLS::Render::RHI::RHIBlendFactor::SrcAlpha,
-                            NLS::Render::RHI::RHIBlendFactor::InvSrcAlpha,
-                            NLS::Render::RHI::RHIBlendOp::Add,
-                            NLS::Render::RHI::RHIBlendFactor::One,
-                            NLS::Render::RHI::RHIBlendFactor::InvSrcAlpha,
-                            NLS::Render::RHI::RHIBlendOp::Add,
+                            NLS::Render::RHIBlendFactor::SrcAlpha,
+                            NLS::Render::RHIBlendFactor::InvSrcAlpha,
+                            NLS::Render::RHIBlendOp::Add,
+                            NLS::Render::RHIBlendFactor::One,
+                            NLS::Render::RHIBlendFactor::InvSrcAlpha,
+                            NLS::Render::RHIBlendOp::Add,
                             desc.blendState.colorWrite
-                                ? NLS::Render::RHI::RHIColorWriteMask::All
-                                : NLS::Render::RHI::RHIColorWriteMask::None
+                                ? NLS::Render::RHIColorWriteMask::All
+                                : NLS::Render::RHIColorWriteMask::None
                         };
                     MTLRenderPipelineColorAttachmentDescriptor* color = descriptor.colorAttachments[index];
                     color.pixelFormat = pixelFormat;
@@ -4810,7 +4810,7 @@ namespace NLS::Render::Backend
                 {
                     const MTLPixelFormat depthFormat = ToMetalPixelFormat(
                         desc.renderTargetLayout.depthFormat,
-                        NLS::Render::RHI::TextureColorSpace::Linear);
+                        NLS::Render::TextureColorSpace::Linear);
                     if (depthFormat == MTLPixelFormatInvalid)
                     {
                         [descriptor release];
@@ -4892,8 +4892,8 @@ namespace NLS::Render::Backend
                 [pipelineState release];
                 return result;
             }
-            std::shared_ptr<NLS::Render::RHI::RHIComputePipeline> CreateComputePipeline(
-                const NLS::Render::RHI::RHIComputePipelineDesc& desc) override
+            std::shared_ptr<NLS::Render::RHIComputePipeline> CreateComputePipeline(
+                const NLS::Render::RHIComputePipelineDesc& desc) override
             {
                 const auto computeShader = std::dynamic_pointer_cast<MetalShaderModule>(desc.computeShader);
                 if (m_device == nil || computeShader == nullptr || computeShader->GetFunction() == nil)
@@ -4917,48 +4917,48 @@ namespace NLS::Render::Backend
                 [pipelineState release];
                 return result;
             }
-            std::shared_ptr<NLS::Render::RHI::RHICommandPool> CreateCommandPool(
-                NLS::Render::RHI::QueueType queueType, std::string debugName) override
+            std::shared_ptr<NLS::Render::RHICommandPool> CreateCommandPool(
+                NLS::Render::QueueType queueType, std::string debugName) override
             {
-                id<MTLCommandQueue> nativeQueue = queueType == NLS::Render::RHI::QueueType::Compute
+                id<MTLCommandQueue> nativeQueue = queueType == NLS::Render::QueueType::Compute
                     ? m_computeQueue
-                    : (queueType == NLS::Render::RHI::QueueType::Copy ? m_copyQueue : m_graphicsQueue);
+                    : (queueType == NLS::Render::QueueType::Copy ? m_copyQueue : m_graphicsQueue);
                 return std::make_shared<MetalCommandPool>(nativeQueue, queueType,
                     debugName.empty() ? "MetalCommandPool" : std::move(debugName));
             }
-            std::shared_ptr<NLS::Render::RHI::RHIFence> CreateFence(std::string debugName) override
+            std::shared_ptr<NLS::Render::RHIFence> CreateFence(std::string debugName) override
             {
                 return std::make_shared<MetalFence>(debugName.empty() ? "MetalFence" : std::move(debugName));
             }
-            std::shared_ptr<NLS::Render::RHI::RHISemaphore> CreateSemaphore(std::string debugName) override
+            std::shared_ptr<NLS::Render::RHISemaphore> CreateSemaphore(std::string debugName) override
             {
                 auto semaphore = std::make_shared<MetalSemaphore>(
                     m_device,
                     debugName.empty() ? "MetalSemaphore" : std::move(debugName));
                 return semaphore->IsValid() ? semaphore : nullptr;
             }
-            NLS::Render::RHI::RHIReadbackResult BeginReadBuffer(
-                const NLS::Render::RHI::RHIBufferReadbackDesc& desc) override
+            NLS::Render::RHIReadbackResult BeginReadBuffer(
+                const NLS::Render::RHIBufferReadbackDesc& desc) override
             {
                 const auto source = std::dynamic_pointer_cast<MetalBuffer>(desc.source);
                 if (source == nullptr || source->GetBuffer() == nil)
                 {
                     return {
-                        NLS::Render::RHI::RHIReadbackStatusCode::InvalidArgument,
+                        NLS::Render::RHIReadbackStatusCode::InvalidArgument,
                         "BeginReadBuffer source is not a valid Metal buffer"
                     };
                 }
                 if (desc.data == nullptr)
                 {
                     return {
-                        NLS::Render::RHI::RHIReadbackStatusCode::InvalidArgument,
+                        NLS::Render::RHIReadbackStatusCode::InvalidArgument,
                         "BeginReadBuffer destination data is null"
                     };
                 }
                 if (desc.size == 0u)
                 {
                     return {
-                        NLS::Render::RHI::RHIReadbackStatusCode::InvalidArgument,
+                        NLS::Render::RHIReadbackStatusCode::InvalidArgument,
                         "BeginReadBuffer size is zero"
                     };
                 }
@@ -4966,7 +4966,7 @@ namespace NLS::Render::Backend
                 if (desc.sourceOffset > sourceSize || desc.size > sourceSize - desc.sourceOffset)
                 {
                     return {
-                        NLS::Render::RHI::RHIReadbackStatusCode::InvalidArgument,
+                        NLS::Render::RHIReadbackStatusCode::InvalidArgument,
                         "BeginReadBuffer range exceeds source buffer size"
                     };
                 }
@@ -4978,7 +4978,7 @@ namespace NLS::Render::Backend
                     if (semaphore == nullptr || !semaphore->IsValid() || semaphore->GetWaitValue() == 0u)
                     {
                         return {
-                            NLS::Render::RHI::RHIReadbackStatusCode::InvalidArgument,
+                            NLS::Render::RHIReadbackStatusCode::InvalidArgument,
                             "BeginReadBuffer received an invalid or unscheduled wait semaphore"
                         };
                     }
@@ -4987,7 +4987,7 @@ namespace NLS::Render::Backend
                 if (m_graphicsQueue == nil)
                 {
                     return {
-                        NLS::Render::RHI::RHIReadbackStatusCode::BackendFailure,
+                        NLS::Render::RHIReadbackStatusCode::BackendFailure,
                         "BeginReadBuffer Metal graphics queue is unavailable"
                     };
                 }
@@ -4998,7 +4998,7 @@ namespace NLS::Render::Backend
                 if (completionMarker == nil)
                 {
                     return {
-                        NLS::Render::RHI::RHIReadbackStatusCode::BackendFailure,
+                        NLS::Render::RHIReadbackStatusCode::BackendFailure,
                         "BeginReadBuffer failed to create a Metal completion command buffer"
                     };
                 }
@@ -5020,7 +5020,7 @@ namespace NLS::Render::Backend
                     {
                         [readbackBuffer release];
                         return {
-                            NLS::Render::RHI::RHIReadbackStatusCode::BackendFailure,
+                            NLS::Render::RHIReadbackStatusCode::BackendFailure,
                             "BeginReadBuffer failed to create private-buffer staging copy commands"
                         };
                     }
@@ -5047,17 +5047,17 @@ namespace NLS::Render::Backend
                 if (!submission.Succeeded())
                 {
                     if (submission.mayHaveQueuedGpuWork)
-                        (void)NLS::Render::Context::RhiCommandListExecutor::Get().DeferRelease({completion});
-                    return {NLS::Render::RHI::RHIReadbackStatusCode::BackendFailure, submission.message};
+                        (void)NLS::Render::RhiCommandListExecutor::Get().DeferRelease({completion});
+                    return {NLS::Render::RHIReadbackStatusCode::BackendFailure, submission.message};
                 }
                 return {
-                    NLS::Render::RHI::RHIReadbackStatusCode::Success,
+                    NLS::Render::RHIReadbackStatusCode::Success,
                     {},
                     std::move(completion)
                 };
             }
             void ReadPixels(
-                const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
+                const std::shared_ptr<NLS::Render::RHITexture>& texture,
                 const uint32_t x,
                 const uint32_t y,
                 const uint32_t width,
@@ -5070,8 +5070,8 @@ namespace NLS::Render::Backend
                 if (!result.Succeeded())
                     NLS_LOG_WARNING("MetalDevice::ReadPixels failed: " + result.message);
             }
-            NLS::Render::RHI::RHIReadbackResult ReadPixelsChecked(
-                const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
+            NLS::Render::RHIReadbackResult ReadPixelsChecked(
+                const std::shared_ptr<NLS::Render::RHITexture>& texture,
                 const uint32_t x,
                 const uint32_t y,
                 const uint32_t width,
@@ -5087,29 +5087,29 @@ namespace NLS::Render::Backend
                 const auto completionStatus = result.completion->Wait();
                 switch (completionStatus.code)
                 {
-                case NLS::Render::RHI::RHICompletionStatusCode::Success:
-                    result.code = NLS::Render::RHI::RHIReadbackStatusCode::Success;
+                case NLS::Render::RHICompletionStatusCode::Success:
+                    result.code = NLS::Render::RHIReadbackStatusCode::Success;
                     result.message = completionStatus.message;
                     return result;
-                case NLS::Render::RHI::RHICompletionStatusCode::DeviceLost:
-                    result.code = NLS::Render::RHI::RHIReadbackStatusCode::DeviceLost;
+                case NLS::Render::RHICompletionStatusCode::DeviceLost:
+                    result.code = NLS::Render::RHIReadbackStatusCode::DeviceLost;
                     result.message = completionStatus.message;
                     return result;
-                case NLS::Render::RHI::RHICompletionStatusCode::Failed:
-                    result.code = NLS::Render::RHI::RHIReadbackStatusCode::BackendFailure;
+                case NLS::Render::RHICompletionStatusCode::Failed:
+                    result.code = NLS::Render::RHIReadbackStatusCode::BackendFailure;
                     result.message = completionStatus.message;
                     return result;
-                case NLS::Render::RHI::RHICompletionStatusCode::Pending:
+                case NLS::Render::RHICompletionStatusCode::Pending:
                 default:
-                    result.code = NLS::Render::RHI::RHIReadbackStatusCode::BackendFailure;
+                    result.code = NLS::Render::RHIReadbackStatusCode::BackendFailure;
                     result.message = completionStatus.message.empty()
                         ? "Metal pixel readback completion did not finish"
                         : completionStatus.message;
                     return result;
                 }
             }
-            NLS::Render::RHI::RHIReadbackResult BeginReadPixels(
-                const std::shared_ptr<NLS::Render::RHI::RHITexture>& texture,
+            NLS::Render::RHIReadbackResult BeginReadPixels(
+                const std::shared_ptr<NLS::Render::RHITexture>& texture,
                 const uint32_t x,
                 const uint32_t y,
                 const uint32_t width,
@@ -5120,16 +5120,16 @@ namespace NLS::Render::Backend
             {
                 const auto metalTexture = std::dynamic_pointer_cast<MetalTexture>(texture);
                 if (metalTexture == nullptr || metalTexture->GetTexture() == nil)
-                    return { NLS::Render::RHI::RHIReadbackStatusCode::InvalidArgument, "Metal readback texture is unavailable" };
+                    return { NLS::Render::RHIReadbackStatusCode::InvalidArgument, "Metal readback texture is unavailable" };
                 if (data == nullptr || width == 0u || height == 0u)
-                    return { NLS::Render::RHI::RHIReadbackStatusCode::InvalidArgument, "Metal readback arguments are invalid" };
+                    return { NLS::Render::RHIReadbackStatusCode::InvalidArgument, "Metal readback arguments are invalid" };
                 if (x >= metalTexture->GetTexture().width || y >= metalTexture->GetTexture().height ||
                     width > metalTexture->GetTexture().width - x || height > metalTexture->GetTexture().height - y)
                 {
-                    return { NLS::Render::RHI::RHIReadbackStatusCode::InvalidArgument, "Metal readback region is outside the texture" };
+                    return { NLS::Render::RHIReadbackStatusCode::InvalidArgument, "Metal readback region is outside the texture" };
                 }
                 if (type != NLS::Render::Settings::EPixelDataType::UNSIGNED_BYTE)
-                    return { NLS::Render::RHI::RHIReadbackStatusCode::UnsupportedFormat, "Metal readback supports only UNSIGNED_BYTE data" };
+                    return { NLS::Render::RHIReadbackStatusCode::UnsupportedFormat, "Metal readback supports only UNSIGNED_BYTE data" };
 
                 size_t destinationBytesPerPixel = 0u;
                 switch (format)
@@ -5143,24 +5143,24 @@ namespace NLS::Render::Backend
                     destinationBytesPerPixel = 4u;
                     break;
                 default:
-                    return { NLS::Render::RHI::RHIReadbackStatusCode::UnsupportedFormat, "Metal readback destination format is unsupported" };
+                    return { NLS::Render::RHIReadbackStatusCode::UnsupportedFormat, "Metal readback destination format is unsupported" };
                 }
 
                 const auto nativeFormat = metalTexture->GetTexture().pixelFormat;
                 const auto sourceBytesPerPixel = GetMetalReadbackBytesPerPixel(nativeFormat);
                 if (!sourceBytesPerPixel.has_value())
-                    return { NLS::Render::RHI::RHIReadbackStatusCode::UnsupportedFormat, "Metal readback source format is unsupported" };
+                    return { NLS::Render::RHIReadbackStatusCode::UnsupportedFormat, "Metal readback source format is unsupported" };
                 if (destinationBytesPerPixel > *sourceBytesPerPixel)
                 {
                     return {
-                        NLS::Render::RHI::RHIReadbackStatusCode::UnsupportedFormat,
+                        NLS::Render::RHIReadbackStatusCode::UnsupportedFormat,
                         "Metal readback destination format requires more channels than the source format provides"
                     };
                 }
                 if (metalTexture->GetTexture().sampleCount != 1u)
                 {
                     return {
-                        NLS::Render::RHI::RHIReadbackStatusCode::UnsupportedFormat,
+                        NLS::Render::RHIReadbackStatusCode::UnsupportedFormat,
                         "Metal readback requires a resolved single-sample texture"
                     };
                 }
@@ -5171,7 +5171,7 @@ namespace NLS::Render::Backend
                 if (static_cast<uint64_t>(width) >
                     static_cast<uint64_t>((std::numeric_limits<NSUInteger>::max)()) / *sourceBytesPerPixel)
                 {
-                    return { NLS::Render::RHI::RHIReadbackStatusCode::InvalidArgument, "Metal readback row size overflows NSUInteger" };
+                    return { NLS::Render::RHIReadbackStatusCode::InvalidArgument, "Metal readback row size overflows NSUInteger" };
                 }
                 const NSUInteger packedRowBytes =
                     static_cast<NSUInteger>(width) * static_cast<NSUInteger>(*sourceBytesPerPixel);
@@ -5180,13 +5180,13 @@ namespace NLS::Render::Backend
                 if (height > 0u && stagingRowBytes >
                     (std::numeric_limits<NSUInteger>::max)() / static_cast<NSUInteger>(height))
                 {
-                    return { NLS::Render::RHI::RHIReadbackStatusCode::InvalidArgument, "Metal readback buffer size overflows NSUInteger" };
+                    return { NLS::Render::RHIReadbackStatusCode::InvalidArgument, "Metal readback buffer size overflows NSUInteger" };
                 }
                 const NSUInteger stagingSize = stagingRowBytes * static_cast<NSUInteger>(height);
                 id<MTLBuffer> stagingBuffer = [m_device newBufferWithLength:stagingSize
                     options:MTLResourceStorageModeShared];
                 if (stagingBuffer == nil)
-                    return { NLS::Render::RHI::RHIReadbackStatusCode::BackendFailure, "Metal readback failed to create staging buffer" };
+                    return { NLS::Render::RHIReadbackStatusCode::BackendFailure, "Metal readback failed to create staging buffer" };
 
                 id<MTLCommandBuffer> readbackCommands = [m_graphicsQueue commandBuffer];
                 id<MTLBlitCommandEncoder> blitEncoder = readbackCommands != nil
@@ -5195,7 +5195,7 @@ namespace NLS::Render::Backend
                 if (readbackCommands == nil || blitEncoder == nil)
                 {
                     [stagingBuffer release];
-                    return { NLS::Render::RHI::RHIReadbackStatusCode::BackendFailure, "Metal readback failed to create staging copy commands" };
+                    return { NLS::Render::RHIReadbackStatusCode::BackendFailure, "Metal readback failed to create staging copy commands" };
                 }
                 [blitEncoder copyFromTexture:metalTexture->GetTexture()
                                  sourceSlice:0u
@@ -5224,88 +5224,88 @@ namespace NLS::Render::Backend
                 if (!submission.Succeeded())
                 {
                     if (submission.mayHaveQueuedGpuWork)
-                        (void)NLS::Render::Context::RhiCommandListExecutor::Get().DeferRelease({completion});
-                    return {NLS::Render::RHI::RHIReadbackStatusCode::BackendFailure, submission.message};
+                        (void)NLS::Render::RhiCommandListExecutor::Get().DeferRelease({completion});
+                    return {NLS::Render::RHIReadbackStatusCode::BackendFailure, submission.message};
                 }
                 return {
-                    NLS::Render::RHI::RHIReadbackStatusCode::Success,
+                    NLS::Render::RHIReadbackStatusCode::Success,
                     {},
                     std::move(completion)
                 };
             }
 
         private:
-            static NLS::Render::RHI::RHIDeviceCapabilities CreateCapabilities(id<MTLDevice> device)
+            static NLS::Render::RHIDeviceCapabilities CreateCapabilities(id<MTLDevice> device)
             {
-                NLS::Render::RHI::RHIDeviceCapabilities capabilities{};
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::BackendReady, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::Graphics, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::Compute, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::DrawIndirect, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::DrawIndexedIndirect, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::DispatchIndirect, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::IndirectFirstInstance, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::AsyncCompute, false,
+                NLS::Render::RHIDeviceCapabilities capabilities{};
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::BackendReady, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::Graphics, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::Compute, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::DrawIndirect, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::DrawIndexedIndirect, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::DispatchIndirect, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::IndirectFirstInstance, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::AsyncCompute, false,
                     "Metal async compute scheduling remains gated to match the current DX12 runtime policy");
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::DedicatedComputeQueue, true,
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::DedicatedComputeQueue, true,
                     "Metal compute command pools use a dedicated MTLCommandQueue with SharedEvent handoffs");
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::CopyQueue, true,
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::CopyQueue, true,
                     "Metal copy command pools use a dedicated MTLCommandQueue with SharedEvent handoffs");
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::Swapchain, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::FramebufferBlit, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::DepthBlit, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::CurrentSceneRenderer, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::OffscreenFramebuffers, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::FramebufferReadback, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::EditorPickingReadback, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::UITextureHandles, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::UITextureAtlasRegionUpload, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::Cubemaps, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::MultiRenderTargets, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::ExplicitBarriers, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::ParallelCommandRecording, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::ParallelCommandTranslation, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::InRenderPassChildCommandBuffers, false,
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::Swapchain, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::FramebufferBlit, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::DepthBlit, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::CurrentSceneRenderer, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::OffscreenFramebuffers, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::FramebufferReadback, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::EditorPickingReadback, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::UITextureHandles, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::UITextureAtlasRegionUpload, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::Cubemaps, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::MultiRenderTargets, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::ExplicitBarriers, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::ParallelCommandRecording, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::ParallelCommandTranslation, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::InRenderPassChildCommandBuffers, false,
                     "Metal records independent command buffers; in-render-pass child encoders are not exposed by the RHI");
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::TransientResourceAllocator, false,
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::TransientResourceAllocator, false,
                     "Metal transient resource allocation is not implemented yet");
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::CentralizedDescriptorManagement, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::PipelineStateCache, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::HierarchicalZBuffer, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::ConservativeOcclusion, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::AsyncReadback, true);
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::UIOverlayFrameGraph, true,
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::CentralizedDescriptorManagement, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::PipelineStateCache, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::HierarchicalZBuffer, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::ConservativeOcclusion, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::AsyncReadback, true);
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::UIOverlayFrameGraph, true,
                     "Metal uses the backend-neutral RHI ImGui overlay pass and ordered swapchain submission");
                 // Metal defaults to a dedicated RHI thread. Tasks mode stays
                 // disabled until thread ownership, UI commit ordering and long-run
                 // stability are verified on device.
-                capabilities.SetFeature(NLS::Render::RHI::RHIDeviceFeature::RhiTasksMode, false,
+                capabilities.SetFeature(NLS::Render::RHIDeviceFeature::RhiTasksMode, false,
                     "Metal RHI tasks mode is gated until thread ownership and concurrent submission are validated on device");
                 capabilities.maxTextureDimension2D = 16384u;
                 capabilities.maxColorAttachments = 8u;
 
                 for (const auto format : {
-                    NLS::Render::RHI::TextureFormat::R8,
-                    NLS::Render::RHI::TextureFormat::RG8,
-                    NLS::Render::RHI::TextureFormat::RGB8,
-                    NLS::Render::RHI::TextureFormat::RGBA8,
-                    NLS::Render::RHI::TextureFormat::R16F,
-                    NLS::Render::RHI::TextureFormat::RG16F,
-                    NLS::Render::RHI::TextureFormat::RGBA16F,
-                    NLS::Render::RHI::TextureFormat::R32F,
-                    NLS::Render::RHI::TextureFormat::RG32F,
-                    NLS::Render::RHI::TextureFormat::RGBA32F,
-                    NLS::Render::RHI::TextureFormat::Depth32F,
-                    NLS::Render::RHI::TextureFormat::Depth24Stencil8 })
+                    NLS::Render::TextureFormat::R8,
+                    NLS::Render::TextureFormat::RG8,
+                    NLS::Render::TextureFormat::RGB8,
+                    NLS::Render::TextureFormat::RGBA8,
+                    NLS::Render::TextureFormat::R16F,
+                    NLS::Render::TextureFormat::RG16F,
+                    NLS::Render::TextureFormat::RGBA16F,
+                    NLS::Render::TextureFormat::R32F,
+                    NLS::Render::TextureFormat::RG32F,
+                    NLS::Render::TextureFormat::RGBA32F,
+                    NLS::Render::TextureFormat::Depth32F,
+                    NLS::Render::TextureFormat::Depth24Stencil8 })
                 {
-                    NLS::Render::RHI::TextureFormatCapability formatCapability{};
+                    NLS::Render::TextureFormatCapability formatCapability{};
                     formatCapability.sampled = true;
                     formatCapability.upload = true;
                     formatCapability.colorAttachment =
-                        format != NLS::Render::RHI::TextureFormat::Depth32F &&
-                        format != NLS::Render::RHI::TextureFormat::Depth24Stencil8;
+                        format != NLS::Render::TextureFormat::Depth32F &&
+                        format != NLS::Render::TextureFormat::Depth24Stencil8;
                     formatCapability.storage = formatCapability.colorAttachment;
-                    const auto* descriptor = NLS::Render::RHI::GetTextureFormatDescriptor(format);
+                    const auto* descriptor = NLS::Render::GetTextureFormatDescriptor(format);
                     formatCapability.supportsSrgbView =
                         descriptor != nullptr && descriptor->supportsSrgbView;
                     capabilities.SetTextureFormatCapability(format, formatCapability);
@@ -5313,14 +5313,14 @@ namespace NLS::Render::Backend
                 if (device != nil && device.supportsBCTextureCompression)
                 {
                     for (const auto format : {
-                        NLS::Render::RHI::TextureFormat::BC1,
-                        NLS::Render::RHI::TextureFormat::BC3,
-                        NLS::Render::RHI::TextureFormat::BC5,
-                        NLS::Render::RHI::TextureFormat::BC7,
-                        NLS::Render::RHI::TextureFormat::BC6H })
+                        NLS::Render::TextureFormat::BC1,
+                        NLS::Render::TextureFormat::BC3,
+                        NLS::Render::TextureFormat::BC5,
+                        NLS::Render::TextureFormat::BC7,
+                        NLS::Render::TextureFormat::BC6H })
                     {
-                        const auto* descriptor = NLS::Render::RHI::GetTextureFormatDescriptor(format);
-                        NLS::Render::RHI::TextureFormatCapability formatCapability{};
+                        const auto* descriptor = NLS::Render::GetTextureFormatDescriptor(format);
+                        NLS::Render::TextureFormatCapability formatCapability{};
                         formatCapability.sampled = true;
                         formatCapability.upload = true;
                         formatCapability.supportsSrgbView =
@@ -5336,10 +5336,10 @@ namespace NLS::Render::Backend
                 if (supportsAppleCompressedFormats)
                 {
                     for (const auto format : {
-                        NLS::Render::RHI::TextureFormat::ASTC4x4,
-                        NLS::Render::RHI::TextureFormat::ETC2RGBA8 })
+                        NLS::Render::TextureFormat::ASTC4x4,
+                        NLS::Render::TextureFormat::ETC2RGBA8 })
                     {
-                        NLS::Render::RHI::TextureFormatCapability formatCapability{};
+                        NLS::Render::TextureFormatCapability formatCapability{};
                         formatCapability.sampled = true;
                         formatCapability.upload = true;
                         formatCapability.supportsSrgbView = true;
@@ -5356,9 +5356,9 @@ namespace NLS::Render::Backend
             id<MTLCommandQueue> m_graphicsQueue = nil;
             id<MTLCommandQueue> m_computeQueue = nil;
             id<MTLCommandQueue> m_copyQueue = nil;
-            std::shared_ptr<NLS::Render::RHI::RHIAdapter> m_adapter;
-            NLS::Render::RHI::RHIDeviceCapabilities m_capabilities{};
-            std::array<std::shared_ptr<NLS::Render::RHI::RHIQueue>, 3u> m_queues{};
+            std::shared_ptr<NLS::Render::RHIAdapter> m_adapter;
+            NLS::Render::RHIDeviceCapabilities m_capabilities{};
+            std::array<std::shared_ptr<NLS::Render::RHIQueue>, 3u> m_queues{};
             void* m_swapchainLayer = nullptr;
             uint32_t m_swapchainImageCount = 0u;
             void* m_platformWindow = nullptr;
@@ -5366,7 +5366,7 @@ namespace NLS::Render::Backend
         };
     }
 
-    std::shared_ptr<NLS::Render::RHI::RHIDevice> CreateMetalRhiDevice(const bool debugMode)
+    std::shared_ptr<NLS::Render::RHIDevice> CreateMetalRhiDevice(const bool debugMode)
     {
         (void)debugMode;
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();

@@ -358,7 +358,7 @@ std::string directoryDiagnostics3;
         return false;
     }
     // The socket path is stale by definition here; a refusal to remove it is reported by the bind below.
-    (void)NLS::Core::GetFileSystem().Delete(m_info.endpoint.string(), /*recurse=*/false);
+    (void)NLS::Core::GetFileSystem().Delete(m_info.endpoint, /*recurse=*/false);
     m_serverHandle = ::socket(AF_UNIX, SOCK_STREAM, 0);
     if (m_serverHandle < 0)
     {
@@ -394,7 +394,7 @@ std::string directoryDiagnostics3;
         ::close(m_serverHandle);
         m_serverHandle = -1;
         std::error_code removeError;
-        (void)NLS::Core::GetFileSystem().Delete(m_info.endpoint.string(), /*recurse=*/false);;
+        (void)NLS::Core::GetFileSystem().Delete(m_info.endpoint, /*recurse=*/false);
 #endif
         return false;
     }
@@ -445,7 +445,7 @@ void EditorDebugEndpoint::Stop()
         m_serverHandle = -1;
     }
     std::error_code error;
-    (void)NLS::Core::GetFileSystem().Delete(m_info.endpoint.string(), /*recurse=*/false);;
+    (void)NLS::Core::GetFileSystem().Delete(m_info.endpoint, /*recurse=*/false);
 #endif
     {
         std::lock_guard lock(m_queueMutex);

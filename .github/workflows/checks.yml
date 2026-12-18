@@ -12,8 +12,16 @@ name: Checks
 on:
   push:
     branches: [main]
+    paths: &check_paths
+      - 'Runtime/**'
+      - 'Project/**'
+      - 'Tests/**'
+      - 'Tools/**'
+      - 'App/Assets/Editor/Icons/**'
+      - '.github/workflows/checks.yml'
   pull_request:
     branches: [main]
+    paths: *check_paths
   workflow_dispatch:
 
 permissions:

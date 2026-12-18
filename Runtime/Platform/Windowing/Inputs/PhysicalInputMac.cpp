@@ -9,6 +9,12 @@ namespace NLS::Windowing
 {
 namespace
 {
+// IOHIDCheckAccess takes IOHIDRequestType and returns IOHIDAccessType. Both are stable ABI
+// enumerations, but not every SDK header exports their macros, so name the two values used
+// here directly.
+constexpr IOHIDRequestType kListenEventRequest = static_cast<IOHIDRequestType>(1);
+constexpr IOHIDAccessType kAccessGranted = static_cast<IOHIDAccessType>(0);
+
 CFStringRef Mode() { return CFSTR("Nullus.PhysicalInput"); }
 std::string Text(CFTypeRef value)
 {
@@ -121,7 +127,7 @@ bool PhysicalInputDevices::Start(uintptr_t mainWindow)
     if (!mainWindow) { p.status.diagnostic = "A native input window is required"; return false; }
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 101500
     if (__builtin_available(macOS 10.15,*))
-        if (IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted)
+        if (IOHIDCheckAccess(kListenEventRequest) != kAccessGranted)
         { p.status.diagnostic = "Input Monitoring access is unavailable; using window aggregate input"; return false; }
 #endif
     p.manager = IOHIDManagerCreate(kCFAllocatorDefault,kIOHIDOptionsTypeNone);

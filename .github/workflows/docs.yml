@@ -3,12 +3,13 @@ name: Documentation
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [main]
-    paths:
+    paths: &docs_paths
       - 'Docs/**'
       - 'Tools/Docs/**'
       - '.github/workflows/docs.yml'
+  push:
+    branches: [main]
+    paths: *docs_paths
   workflow_dispatch:
     inputs:
       publish:

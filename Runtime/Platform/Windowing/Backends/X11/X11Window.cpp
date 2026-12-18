@@ -19,6 +19,10 @@
 
 namespace
 {
+// Xutil.h's Size flag: the window manager reads the program's width/height from the hints.
+// Spelled here because some Xlib header sets no longer export the NSSize macro.
+constexpr long kXSizeHintSize = 1L << 9;
+
 std::mutex g_connectionMutex;
 Display* g_display = nullptr;
 int g_connectionUsers = 0;
@@ -313,7 +317,7 @@ bool X11Window::Create(const WindowCreateParams& params, unsigned long* outError
         XSizeHints* hints = XAllocSizeHints();
         if (hints != nullptr)
         {
-            hints->flags = USPosition | NSSize;
+            hints->flags = USPosition | kXSizeHintSize;
             XSetWMNormalHints(display, m_window, hints);
             XFree(hints);
         }
@@ -326,7 +330,7 @@ bool X11Window::Create(const WindowCreateParams& params, unsigned long* outError
         XSizeHints* hints = XAllocSizeHints();
         if (hints != nullptr)
         {
-            hints->flags = NSSize;
+            hints->flags = kXSizeHintSize;
             XSetWMNormalHints(display, m_window, hints);
             XFree(hints);
         }

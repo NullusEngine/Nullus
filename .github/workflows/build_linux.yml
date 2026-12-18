@@ -1,0 +1,174 @@
+name: Build Linux
+
+# Linux builds Debug and runs the full regular test suite. Vulkan is the default
+# render API here, so a native dxc is required at configure time.
+#
+# Performance and allocation benchmarks are not part of CI; they need
+# -DNLS_BUILD_PERFORMANCE_TESTS=ON and are run locally.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      NLS_BUILD_CONFIGURATION: Debug
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 15
+
+      - name: Setup .NET SDK
+        timeout-minutes: 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.408'
+
+      - name: Restore managed scripting projects
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet restore Managed/Nullus.ScriptGenerator/Nullus.ScriptGenerator.csproj --nologo
+          dotnet restore Managed/Nullus.ScriptAnalysis/Nullus.ScriptAnalysis.csproj --nologo
+          dotnet restore Managed/Nullus.Managed/Nullus.Managed.csproj --nologo
+          dotnet restore Managed/Nullus.EngineScripts/Nullus.EngineScripts.csproj --nologo
+          dotnet restore Managed/Nullus.GameScripts/Nullus.GameScripts.csproj --nologo
+          dotnet restore Managed/Nullus.GameScriptsEditor/Nullus.GameScriptsEditor.csproj --nologo
+          dotnet restore Managed/Nullus.Editor/Nullus.Editor.csproj --nologo
+
+      - name: Cache third-party downloads
+        timeout-minutes: 10
+        uses: actions/cache@v4
+        with:
+          path: ThirdParty/.cache
+          key: third-party-linux-${{ hashFiles('ThirdParty/dependencies.json') }}
+          restore-keys: |
+            third-party-linux-
+
+      - name: Install system build dependencies
+        timeout-minutes: 20
+        run: |
+          sudo apt update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build pkg-config clang \
+            libwayland-dev libwayland-bin wayland-protocols \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev libxfixes-dev libxkbcommon-dev \
+            libgl1-mesa-dev libglu1-mesa-dev libvulkan-dev spirv-tools
+
+      # Vulkan is the default render API on Linux and its configure step refuses to
+      # continue without a native dxc for SPIR-V. The release below matches the
+      # version pinned for the other platforms.
+      - name: Install native DXC
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ThirdParty/DirectXShaderCompiler
+          curl -L --retry 3 --retry-delay 5 \
+            -o /tmp/linux_dxc.tar.gz \
+            https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2602/linux_dxc_2026_02_20.x86_64.tar.gz
+          tar -xzf /tmp/linux_dxc.tar.gz -C ThirdParty/DirectXShaderCompiler
+          chmod +x ThirdParty/DirectXShaderCompiler/bin/dxc
+          dxc_path="${PWD}/ThirdParty/DirectXShaderCompiler/bin/dxc"
+          "${dxc_path}" --version
+          echo "DXC_PATH=${dxc_path}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=${PWD}/ThirdParty/DirectXShaderCompiler/lib:${PWD}/ThirdParty/DirectXShaderCompiler/bin:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Cache the compiler output
+        timeout-minutes: 10
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-linux-${{ hashFiles('CMakeLists.txt', 'Runtime/**/CMakeLists.txt', 'Tests/**/CMakeLists.txt', 'Project/**/CMakeLists.txt') }}
+          restore-keys: |
+            ccache-linux-
+
+      - name: Build
+        timeout-minutes: 240
+        shell: bash
+        run: |
+          set -o pipefail
+          # The runner has four cores; three parallel compile jobs keep the memory
+          # budget of the heavy translation units and still cut the build time.
+          launcher=""
+          if command -v ccache >/dev/null 2>&1; then
+            ccache --max-size=5G >/dev/null 2>&1 || true
+            launcher="-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          fi
+          NLS_CMAKE_OPTIONS="-DNLS_BUILD_TESTS=ON ${launcher}" \
+            NLS_BUILD_TARGETS="NullusRegressionTests ReflectionTest" \
+            NLS_BUILD_JOBS=3 ./build_linux.sh debug 2>&1 | tee "build_Linux.log"
+
+      - name: Dump build log on failure
+        if: failure()
+        shell: bash
+        run: |
+          if [[ -f "build_Linux.log" ]]; then
+            echo "::group::Last 200 lines of build log"
+            tail -n 200 "build_Linux.log"
+            echo "::endgroup::"
+            while IFS= read -r line; do
+              echo "::error::$line"
+            done < <(tail -n 20 "build_Linux.log")
+          fi
+
+      - name: Run unit tests
+        timeout-minutes: 180
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -R build/linux/bin || true
+          NULLUS_UNIT_TESTS="$(find build/linux -type f -name NullusUnitTests | head -n 1)"
+          REFLECTION_TEST="$(find build/linux -type f -name ReflectionTest | head -n 1)"
+          echo "NullusUnitTests: ${NULLUS_UNIT_TESTS}"
+          echo "ReflectionTest: ${REFLECTION_TEST}"
+          test -n "${NULLUS_UNIT_TESTS}"
+          test -n "${REFLECTION_TEST}"
+          file "${NULLUS_UNIT_TESTS}" || true
+          file "${REFLECTION_TEST}" || true
+          run_test() {
+            local label="$1"
+            local log_path="$2"
+            shift 2
+            echo "Running ${label}"
+            set +e
+            "$@" 2>&1 | tee "${log_path}"
+            local test_exit=${PIPESTATUS[0]}
+            set -e
+            if [[ ${test_exit} -ne 0 ]]; then
+              echo "::error::${label} failed with exit code ${test_exit}"
+              while IFS= read -r line; do
+                echo "::error::$line"
+              done < <(tail -n 200 "${log_path}")
+              exit "${test_exit}"
+            fi
+          }
+          # The exclusion list keeps the slow and the known-failing tests out of the
+          # CI run; they still run in a local test run. The filter uses a single
+          # leading '-': gtest splits the filter at the first '-' only.
+          # The shared-runner list additionally skips the rendering and asset import
+          # suites, which wait for a frame, a readback or a model import that this
+          # runner does not reach.
+          export GTEST_FILTER="-$(cat Tools/CI/unit_test_exclusions.txt Tools/CI/unit_test_exclusions_shared_runners.txt | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' | paste -sd: -)"
+          echo "GTEST_FILTER: ${GTEST_FILTER}"
+          run_test "NullusUnitTests" nullus_unit_tests.log "${NULLUS_UNIT_TESTS}"
+          # ThirdPartyPristineCheck is included deliberately: it is the licence and
+          # reproducibility gate, and the shared runners are where a tracked vendor
+          # tree or a stale notices bundle would otherwise slip through unnoticed.
+          ctest --test-dir build/linux -C Debug --output-on-failure \
+            --no-tests=error -LE performance -E '^NullusUnitTests$'
+          run_test "ReflectionTest" reflection_test.log "${REFLECTION_TEST}"

@@ -1,0 +1,163 @@
+name: Build macOS
+
+# macOS builds Release with Metal as the render API. The runner is an Intel host
+# without a usable GPU: the unit test binary opens a software Metal device for the
+# rendering suites and then waits for a frame or a readback that never arrives, so
+# this workflow runs the packaging, property-control and reflection checks only.
+# Windows and Linux run the full suites.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build macOS
+    runs-on: macos-15-intel
+    timeout-minutes: 300
+    env:
+      NLS_BUILD_CONFIGURATION: Release
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 15
+
+      - name: Setup .NET SDK
+        timeout-minutes: 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.408'
+
+      - name: Restore managed scripting projects
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet restore Managed/Nullus.ScriptGenerator/Nullus.ScriptGenerator.csproj --nologo
+          dotnet restore Managed/Nullus.ScriptAnalysis/Nullus.ScriptAnalysis.csproj --nologo
+          dotnet restore Managed/Nullus.Managed/Nullus.Managed.csproj --nologo
+          dotnet restore Managed/Nullus.EngineScripts/Nullus.EngineScripts.csproj --nologo
+          dotnet restore Managed/Nullus.GameScripts/Nullus.GameScripts.csproj --nologo
+          dotnet restore Managed/Nullus.GameScriptsEditor/Nullus.GameScriptsEditor.csproj --nologo
+          dotnet restore Managed/Nullus.Editor/Nullus.Editor.csproj --nologo
+
+      - name: Cache third-party downloads
+        timeout-minutes: 10
+        uses: actions/cache@v4
+        with:
+          path: ThirdParty/.cache
+          key: third-party-macos-${{ hashFiles('ThirdParty/dependencies.json') }}
+          restore-keys: |
+            third-party-macos-
+
+      # Metal is the render API here, but the shader pipeline still wants dxc for
+      # the SPIR-V side of the toolchain, so the SDK is installed the same way.
+      - name: Install native shader compiler
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_version="1.4.335.1"
+          installer_root="${RUNNER_TEMP}/nullus-vulkan-installer"
+          sdk_root="${RUNNER_TEMP}/nullus-vulkan-sdk"
+          mkdir -p "$installer_root"
+          curl --fail --location --retry 3 --retry-delay 5 \
+            "https://sdk.lunarg.com/sdk/download/${sdk_version}/mac/vulkansdk-macos-${sdk_version}.zip" \
+            -o "${RUNNER_TEMP}/nullus-vulkan-sdk.zip"
+          unzip -q "${RUNNER_TEMP}/nullus-vulkan-sdk.zip" -d "$installer_root"
+          installer_app="$(find "$installer_root" -maxdepth 3 -type d -name '*.app' -print -quit)"
+          test -n "$installer_app"
+          installer_executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$installer_app/Contents/Info.plist")"
+          "$installer_app/Contents/MacOS/$installer_executable" \
+            --root "$sdk_root" --accept-licenses --default-answer --confirm-command install copy_only=1
+          dxc_path="${sdk_root}/macOS/bin/dxc"
+          test -x "$dxc_path"
+          export DYLD_LIBRARY_PATH="${sdk_root}/macOS/lib:${DYLD_LIBRARY_PATH:-}"
+          "$dxc_path" --version
+          printf '[numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) {}\n' > "${RUNNER_TEMP}/nullus-dxc-check.hlsl"
+          "$dxc_path" -E main -T cs_6_0 -Fo "${RUNNER_TEMP}/nullus-dxc-check.dxil" "${RUNNER_TEMP}/nullus-dxc-check.hlsl"
+          "$dxc_path" -spirv -E main -T cs_6_0 -Fo "${RUNNER_TEMP}/nullus-dxc-check.spv" "${RUNNER_TEMP}/nullus-dxc-check.hlsl"
+          # Export only compiler paths so CMake keeps the existing backend selection.
+          echo "DXC_PATH=$dxc_path" >> "$GITHUB_ENV"
+          echo "DYLD_LIBRARY_PATH=$DYLD_LIBRARY_PATH" >> "$GITHUB_ENV"
+
+      - name: Cache the compiler output
+        timeout-minutes: 10
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-macos-${{ hashFiles('CMakeLists.txt', 'Runtime/**/CMakeLists.txt', 'Tests/**/CMakeLists.txt', 'Project/**/CMakeLists.txt') }}
+          restore-keys: |
+            ccache-macos-
+
+      - name: Build
+        timeout-minutes: 240
+        shell: bash
+        run: |
+          set -o pipefail
+          # The runner has four cores; three parallel compile jobs keep the memory
+          # budget of the heavy translation units and still cut the build time.
+          launcher=""
+          if command -v ccache >/dev/null 2>&1; then
+            ccache --max-size=5G >/dev/null 2>&1 || true
+            launcher="-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          fi
+          NLS_CMAKE_OPTIONS="-DNLS_BUILD_TESTS=ON ${launcher}" \
+            NLS_BUILD_TARGETS="NullusRegressionTests ReflectionTest" \
+            NLS_BUILD_JOBS=3 ./build_macos.sh release 2>&1 | tee "build_macOS.log"
+
+      - name: Dump build log on failure
+        if: failure()
+        shell: bash
+        run: |
+          if [[ -f "build_macOS.log" ]]; then
+            echo "::group::Last 200 lines of build log"
+            tail -n 200 "build_macOS.log"
+            echo "::endgroup::"
+            while IFS= read -r line; do
+              echo "::error::$line"
+            done < <(tail -n 20 "build_macOS.log")
+          fi
+
+      - name: Run unit tests
+        timeout-minutes: 120
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -R build/macos/bin || true
+          REFLECTION_TEST="$(find build/macos -type f -name ReflectionTest | head -n 1)"
+          echo "ReflectionTest: ${REFLECTION_TEST}"
+          test -n "${REFLECTION_TEST}"
+          file "${REFLECTION_TEST}" || true
+          run_test() {
+            local label="$1"
+            local log_path="$2"
+            shift 2
+            echo "Running ${label}"
+            set +e
+            "$@" 2>&1 | tee "${log_path}"
+            local test_exit=${PIPESTATUS[0]}
+            set -e
+            if [[ ${test_exit} -ne 0 ]]; then
+              echo "::error::${label} failed with exit code ${test_exit}"
+              while IFS= read -r line; do
+                echo "::error::$line"
+              done < <(tail -n 200 "${log_path}")
+              exit "${test_exit}"
+            fi
+          }
+          # No usable GPU on this runner: the rendering suites would wait for a
+          # frame that never arrives, so only the CPU-only executables run.
+          ctest --test-dir build/macos -C Release --output-on-failure \
+            --no-tests=error -LE performance \
+            -R '^(NullusBuildTests|NullusPropertyControlsTests)$'
+          run_test "ReflectionTest" reflection_test.log "${REFLECTION_TEST}"

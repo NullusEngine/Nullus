@@ -50,6 +50,9 @@ list(FILTER NULLUS_UNIT_TEST_FILES EXCLUDE REGEX "/Unit/ECS/")
 if(NOT WIN32)
     list(FILTER NULLUS_UNIT_TEST_FILES EXCLUDE REGEX "/Platform/IME/")
     list(FILTER NULLUS_UNIT_TEST_FILES EXCLUDE REGEX "/DX12[^/]*[.]cpp$")
+    # These exercise the real Win32 window backend and include <Windows.h> unconditionally.
+    list(FILTER NULLUS_UNIT_TEST_FILES EXCLUDE REGEX "/Platform/Win32[^/]*[.]cpp$")
+    list(FILTER NULLUS_UNIT_TEST_FILES EXCLUDE REGEX "/Platform/WindowRuntimeTests[.]cpp$")
 endif()
 
 set(_c_files ${NULLUS_UNIT_TEST_FILES})

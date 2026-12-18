@@ -765,7 +765,28 @@ private:
     std::unordered_set<std::string> m_visibleThumbnailItemKeys;
     std::unordered_set<std::string> m_visibleThumbnailImagePaths;
     /// @brief Layout and item identity for a visible grid placeholder.
-    struct GridThumbnailSlot;
+    struct GridThumbnailSlot
+    {
+        std::string key;
+        std::string id;
+        size_t index;
+        float displaySize;
+        float previewInset;
+        float previewRadius;
+        float opacity;
+        uint16_t gridFontSize;
+        bool selected;
+        bool onStrip;
+        bool hasBoundPreview = false;
+
+        /// @brief Adds the label and preview nodes for this slot to the given card.
+        void AddLabel(UI::UIElement& card, const AssetBrowserItem& item,
+            const AssetBrowserGridLayout& gridLayout, bool focused, bool displayPreview) const;
+
+        /// @brief Adds the thumbnail image node for this slot to the given card.
+        void AddImage(UI::UIElement& card, const ThumbnailTextureHandle& texture,
+            std::unique_ptr<UI::Image> image, bool hasPreview) const;
+    };
     std::vector<GridThumbnailSlot> m_gridThumbnailSlots;
     std::unordered_set<std::string> m_uploadedThumbnailPaths;
     std::unordered_map<std::string, NLS::Editor::AssetFileIconSource> m_visibleFileIcons;

@@ -8,11 +8,13 @@
 #include "Windowing/Window.h"
 
 // The cursor-inside tests send real window messages (WM_MOUSEMOVE / WM_MOUSELEAVE / WM_KILLFOCUS),
-// so the Win32 constants and SendMessageW are needed.
+// so the Win32 constants and SendMessageW are needed. Those tests are Windows-only.
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <Windows.h>
+#endif
 
 using namespace NLS;
 

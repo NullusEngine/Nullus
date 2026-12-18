@@ -5234,87 +5234,72 @@ void RecordGridThumbnailDraw(const AssetBrowserItem& item, const AssetThumbnailS
 }
 } // namespace
 
-struct AssetBrowser::GridThumbnailSlot
+void AssetBrowser::GridThumbnailSlot::AddLabel(UI::UIElement& card, const AssetBrowserItem& item, const AssetBrowserGridLayout& gridLayout, bool focused, bool displayPreview) const
 {
-    std::string key;
-    std::string id;
-    size_t index;
-    float displaySize;
-    float previewInset;
-    float previewRadius;
-    float opacity;
-    uint16_t gridFontSize;
-    bool selected;
-    bool onStrip;
-    bool hasBoundPreview = false;
-
-    void AddLabel(UI::UIElement& card, const AssetBrowserItem& item, const AssetBrowserGridLayout& gridLayout, bool focused, bool displayPreview) const
+    const float labelY = displaySize;
+    const float gridLabelHeight = AssetBrowserGridLabelHeight(static_cast<float>(gridFontSize));
+    const float tileWidth = gridLayout.cellWidth;
+    auto labelGroup = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "grid-label/" + id);
+    labelGroup->SetInteractive(false);
+    const bool showType = displayPreview && item.type != AssetBrowserItemType::Texture;
+    const float iconSize = (std::min)(14.0f, gridLabelHeight);
+    const float iconSpace = showType ? iconSize + 2.0f : 0.0f;
+    const float selectionPad = (std::min)(4.0f, gridLayout.horizontalSpacing * 0.5f);
+    const float maxText = tileWidth - iconSpace;
+    const float textWidth = (std::min)(maxText, std::ceil(UI::MeasureTextWidth(item.displayName, gridFontSize)) + 1.0f);
+    const float groupWidth = iconSpace + textWidth;
+    const float groupX = std::round((tileWidth - groupWidth) * 0.5f);
+    if (selected)
     {
-        const float labelY = displaySize;
-        const float gridLabelHeight = AssetBrowserGridLabelHeight(static_cast<float>(gridFontSize));
-        const float tileWidth = gridLayout.cellWidth;
-        auto labelGroup = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "grid-label/" + id);
-        labelGroup->SetInteractive(false);
-        const bool showType = displayPreview && item.type != AssetBrowserItemType::Texture;
-        const float iconSize = (std::min)(14.0f, gridLabelHeight);
-        const float iconSpace = showType ? iconSize + 2.0f : 0.0f;
-        const float selectionPad = (std::min)(4.0f, gridLayout.horizontalSpacing * 0.5f);
-        const float maxText = tileWidth - iconSpace;
-        const float textWidth = (std::min)(maxText, std::ceil(UI::MeasureTextWidth(item.displayName, gridFontSize)) + 1.0f);
-        const float groupWidth = iconSpace + textWidth;
-        const float groupX = std::round((tileWidth - groupWidth) * 0.5f);
-        if (selected)
-        {
-            auto labelSelection = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "label-selection/" + id);
-            labelSelection->SetInteractive(false);
-            labelSelection->AddClass(focused ? "ab-grid-label-selected" : "ab-grid-label-inactive");
-            PlaceAssetBrowserElement(*labelSelection, -selectionPad, labelY, tileWidth + 2.0f * selectionPad, gridLabelHeight);
-            card.AddChild(std::move(labelSelection));
-        }
-        PlaceAssetBrowserElement(*labelGroup, groupX, labelY, groupWidth, gridLabelHeight);
-        auto& group = card.AddChild(std::move(labelGroup));
-        if (showType && EDITOR_CONTEXT(editorResources))
-        {
-            const auto iconId = item.type == AssetBrowserItemType::Mesh ? ToolbarGrid : AssetIconResolver::Default().ResolveBrowserType(item.type);
-            if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement("grid-label-icon/" + id, iconId, {iconSize, iconSize}, selected ? IconState::Selected : IconState::Normal))
-            {
-                PlaceAssetBrowserElement(*icon, 0.0f, (gridLabelHeight - iconSize) * 0.5f, iconSize, iconSize);
-                group.AddChild(std::move(icon));
-            }
-        }
-        auto text = std::make_unique<UI::Label>("name/" + id);
-        text->SetText(item.displayName);
-        text->AddClass("ab-grid-label-text");
-        if (selected && focused)
-            text->AddClass("ab-grid-label-active");
-        PlaceAssetBrowserElement(*text, iconSpace, 0.0f, textWidth, gridLabelHeight);
-        group.AddChild(std::move(text));
+        auto labelSelection = std::make_unique<UI::UIElement>(UI::UIElementType::Panel, "label-selection/" + id);
+        labelSelection->SetInteractive(false);
+        labelSelection->AddClass(focused ? "ab-grid-label-selected" : "ab-grid-label-inactive");
+        PlaceAssetBrowserElement(*labelSelection, -selectionPad, labelY, tileWidth + 2.0f * selectionPad, gridLabelHeight);
+        card.AddChild(std::move(labelSelection));
     }
-
-    void AddImage(UI::UIElement& card, const ThumbnailTextureHandle& texture, std::unique_ptr<UI::Image> image, bool hasPreview) const
+    PlaceAssetBrowserElement(*labelGroup, groupX, labelY, groupWidth, gridLabelHeight);
+    auto& group = card.AddChild(std::move(labelGroup));
+    if (showType && EDITOR_CONTEXT(editorResources))
     {
-        image->SetOpacity(opacity);
-        const AssetBrowserRect bounds{{previewInset, previewInset}, {displaySize - previewInset, displaySize - previewInset}};
-        const auto preview = ComputeAssetBrowserThumbnailRect(bounds, texture.width, texture.height);
-        const float imageWidth = preview.max.x - preview.min.x;
-        const float imageHeight = preview.max.y - preview.min.y;
-        if (onStrip && hasPreview)
+        const auto iconId = item.type == AssetBrowserItemType::Mesh ? ToolbarGrid : AssetIconResolver::Default().ResolveBrowserType(item.type);
+        if (auto icon = EDITOR_CONTEXT(editorResources)->GetIconPainter().MakeIconElement("grid-label-icon/" + id, iconId, {iconSize, iconSize}, selected ? IconState::Selected : IconState::Normal))
         {
-            auto mask = std::make_unique<UI::RectMask2D>("subasset-preview-mask/" + id);
-            mask->SetInteractive(false);
-            mask->SetCornerRadii({previewRadius, previewRadius, previewRadius, previewRadius});
-            PlaceAssetBrowserElement(*mask, preview.min.x, preview.min.y, imageWidth, imageHeight);
-            PlaceAssetBrowserElement(*image, 0.0f, 0.0f, imageWidth, imageHeight);
-            mask->AddChild(std::move(image));
-            card.AddChild(std::move(mask));
-        }
-        else
-        {
-            PlaceAssetBrowserElement(*image, preview.min.x, preview.min.y, imageWidth, imageHeight);
-            card.AddChild(std::move(image));
+            PlaceAssetBrowserElement(*icon, 0.0f, (gridLabelHeight - iconSize) * 0.5f, iconSize, iconSize);
+            group.AddChild(std::move(icon));
         }
     }
-};
+    auto text = std::make_unique<UI::Label>("name/" + id);
+    text->SetText(item.displayName);
+    text->AddClass("ab-grid-label-text");
+    if (selected && focused)
+        text->AddClass("ab-grid-label-active");
+    PlaceAssetBrowserElement(*text, iconSpace, 0.0f, textWidth, gridLabelHeight);
+    group.AddChild(std::move(text));
+}
+
+void AssetBrowser::GridThumbnailSlot::AddImage(UI::UIElement& card, const ThumbnailTextureHandle& texture, std::unique_ptr<UI::Image> image, bool hasPreview) const
+{
+    image->SetOpacity(opacity);
+    const AssetBrowserRect bounds{{previewInset, previewInset}, {displaySize - previewInset, displaySize - previewInset}};
+    const auto preview = ComputeAssetBrowserThumbnailRect(bounds, texture.width, texture.height);
+    const float imageWidth = preview.max.x - preview.min.x;
+    const float imageHeight = preview.max.y - preview.min.y;
+    if (onStrip && hasPreview)
+    {
+        auto mask = std::make_unique<UI::RectMask2D>("subasset-preview-mask/" + id);
+        mask->SetInteractive(false);
+        mask->SetCornerRadii({previewRadius, previewRadius, previewRadius, previewRadius});
+        PlaceAssetBrowserElement(*mask, preview.min.x, preview.min.y, imageWidth, imageHeight);
+        PlaceAssetBrowserElement(*image, 0.0f, 0.0f, imageWidth, imageHeight);
+        mask->AddChild(std::move(image));
+        card.AddChild(std::move(mask));
+    }
+    else
+    {
+        PlaceAssetBrowserElement(*image, preview.min.x, preview.min.y, imageWidth, imageHeight);
+        card.AddChild(std::move(image));
+    }
+}
 
 void AssetBrowser::ObserveVisibleThumbnailFrame() const
 {

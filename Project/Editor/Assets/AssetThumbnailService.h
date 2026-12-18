@@ -479,6 +479,11 @@ public:
 
     bool IsLoadingAssetPreview(const AssetThumbnailRequest& request) const;
 
+    /// @brief Checks whether a pending tile still has an owner in the generation pipeline.
+    /// @param result Last result delivered to the browser.
+    /// @return True only for the same cache key, request revision and service session.
+    [[nodiscard]] bool HasActivePreviewWork(const AssetThumbnailServiceResult& result) const;
+
     AssetThumbnailServiceResult GetThumbnail(const AssetThumbnailRequest& request);
     std::optional<AssetThumbnailServiceResult> GenerateNextThumbnail();
     std::optional<AssetThumbnailServiceResult> GenerateNextThumbnail(

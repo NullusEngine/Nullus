@@ -5414,6 +5414,13 @@ TEST(AssetThumbnailCacheTests, ResourcePendingContinuationSurvivesRepeatedThumbn
     EXPECT_EQ(resourcePending->status, AssetThumbnailServiceStatus::Pending);
     EXPECT_EQ(service.GetThumbnailState(request), ThumbnailState::WaitingForResources);
     ASSERT_NE(resourcePending->requestRevision, 0u);
+    EXPECT_TRUE(service.HasActivePreviewWork(*resourcePending));
+    auto stale = *resourcePending;
+    ++stale.requestRevision;
+    EXPECT_FALSE(service.HasActivePreviewWork(stale));
+    stale = *resourcePending;
+    ++stale.requestSessionId;
+    EXPECT_FALSE(service.HasActivePreviewWork(stale));
 
     // AssetBrowser polls the same item while its resource continuation is
     // waiting. This must not create a newer revision and strand the original
@@ -5441,6 +5448,7 @@ TEST(AssetThumbnailCacheTests, ResourcePendingContinuationSurvivesRepeatedThumbn
     ASSERT_TRUE(completed.has_value());
     EXPECT_EQ(completed->status, AssetThumbnailServiceStatus::Fresh);
     EXPECT_EQ(service.GetThumbnailState(request), ThumbnailState::Ready);
+    EXPECT_FALSE(service.HasActivePreviewWork(*resourcePending));
 
     service.Shutdown();
     std::filesystem::remove_all(root);

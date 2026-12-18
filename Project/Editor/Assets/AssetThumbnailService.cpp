@@ -7242,6 +7242,31 @@ AssetThumbnailService::FindCoalescibleActiveThumbnailRequest(
     return best;
 }
 
+bool AssetThumbnailService::HasActivePreviewWork(const AssetThumbnailServiceResult& result) const
+{
+    if (result.status != AssetThumbnailServiceStatus::Pending || !result.cacheEntry || result.cacheEntry->cacheKey.empty() || result.presentationKey.empty() || result.requestRevision == 0u)
+        return false;
+
+    const auto& key = result.cacheEntry->cacheKey;
+    const auto matches = [&](const AssetThumbnailRequest& owner)
+    {
+        return owner.requestRevision == result.requestRevision && owner.requestSessionId == result.requestSessionId && owner.presentationKey == result.presentationKey;
+    };
+    const auto owns = [&](const auto& requests)
+    {
+        const auto found = requests.find(key);
+        return found != requests.end() && matches(found->second);
+    };
+    if (owns(m_queuedRequestsByCacheKey) || owns(m_gpuPreviewResourcePendingRequestsByCacheKey) || owns(m_gpuPreviewReadbackPendingRequestsByCacheKey))
+        return true;
+
+    const auto running = [&](const auto& work)
+    {
+        return work.generation == m_generationSerial && work.cacheKey == key && !IsThumbnailGenerationCancelled(work.cancelToken) && matches(work.request);
+    };
+    return std::any_of(m_inFlightThumbnails.begin(), m_inFlightThumbnails.end(), running) || std::any_of(m_deferredPersistenceTickets.begin(), m_deferredPersistenceTickets.end(), running);
+}
+
 bool AssetThumbnailService::IsLoadingAssetPreview(
     const AssetThumbnailRequest& request) const
 {

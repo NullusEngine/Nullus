@@ -7975,7 +7975,7 @@ void AssetBrowser::ApplyThumbnailServiceResult(
     }
 
 	auto recovered = generated;
-	if (recovered.status != NLS::Editor::AssetThumbnailServiceStatus::Fresh &&
+    if (!m_thumbnailService.HasActivePreviewWork(recovered) && recovered.status != NLS::Editor::AssetThumbnailServiceStatus::Fresh &&
 		!recovered.presentationKey.empty() &&
 		!recovered.sourceAssetPath.empty())
 	{
@@ -8219,11 +8219,7 @@ size_t AssetBrowser::RecoverVisiblePendingThumbnailPresentations(
 			item,
 			requestSize);
 		const auto found = m_thumbnailResultsByItemKey.find(itemKey);
-		if (found == m_thumbnailResultsByItemKey.end() ||
-			(found->second.status == NLS::Editor::AssetThumbnailServiceStatus::Fallback && !found->second.refreshPending) ||
-			!NLS::Editor::AssetBrowserThumbnailResultNeedsCanonicalRecovery(found->second) ||
-			found->second.presentationKey.empty() ||
-			found->second.sourceAssetPath.empty())
+        if (found == m_thumbnailResultsByItemKey.end() || (found->second.status == NLS::Editor::AssetThumbnailServiceStatus::Fallback && !found->second.refreshPending) || !NLS::Editor::AssetBrowserThumbnailResultNeedsCanonicalRecovery(found->second) || found->second.presentationKey.empty() || found->second.sourceAssetPath.empty() || m_thumbnailService.HasActivePreviewWork(found->second))
 		{
 			continue;
 		}

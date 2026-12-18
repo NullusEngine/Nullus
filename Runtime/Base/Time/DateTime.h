@@ -72,7 +72,7 @@ struct NLS_BASE_API DateTime
 
     /// Ticks between 0001-01-01 and the Unix epoch. The unit test asserts the round-trip through it,
     /// because an off-by-epoch constant is the failure mode this representation actually has.
-    static const int64_t kUnixEpochInTicks = 621355968000000000LL;
+    static constexpr int64_t kUnixEpochInTicks = 621355968000000000LL;
 
     [[nodiscard]] uint64_t GetSecondsSinceUnixEpoch() const
     {

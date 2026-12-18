@@ -23,7 +23,7 @@ namespace NLS::Windowing
 		* A simple constant used to ignore a value setting (Let the program decide for you)
 		* @note You can you WindowSettings::DontCare only where it is indicated
 		*/
-		static const int32_t DontCare = -1;
+		static constexpr int32_t DontCare = -1;
 
 		/**
 		* Title of the window (Displayed in the title bar)

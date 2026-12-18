@@ -2629,43 +2629,28 @@ NLS_LONG_RUNNING_TEST(EditorAssetDragDropIntegrationPerformanceTests, SceneViewH
     std::filesystem::remove_all(root);
 }
 
-NLS_LONG_RUNNING_TEST(EditorAssetDragDropIntegrationPerformanceTests, SceneViewPrefabDragProxyDescriptorTracksPlacementBeforeRootExists)
+TEST(EditorAssetDragDropTests, ModelDragGuideFollowsThePointerAcrossPreviewCreationAndClearsOnExit)
 {
-    const NLS::Maths::Vector3 firstPlacement { 1.0f, 0.0f, 2.0f };
-    const auto firstDescriptor = NLS::Editor::BuildSceneViewPrefabDragProxyDescriptor(
-        firstPlacement,
-        true,
-        nullptr);
+    using NLS::Editor::BuildSceneViewPrefabDragProxyDescriptor;
+    NLS::Engine::Scene scene;
+    auto& preview = scene.CreateGameObject("Preview", "Scene");
+    const NLS::Maths::Vector3 first{1.0f, 0.0f, 2.0f};
+    const NLS::Maths::Vector3 next{-3.0f, 0.0f, 5.0f};
+    const auto waiting = BuildSceneViewPrefabDragProxyDescriptor(first, true, nullptr);
+    ASSERT_TRUE(waiting);
+    EXPECT_EQ(waiting->position, first);
 
-    ASSERT_TRUE(firstDescriptor.has_value())
-        << "Scene View must have an immediate lightweight visual while the real prefab root is not ready.";
-    EXPECT_EQ(firstDescriptor->position, firstPlacement);
-
-    const NLS::Maths::Vector3 secondPlacement { -3.0f, 0.0f, 5.0f };
-    const auto secondDescriptor = NLS::Editor::BuildSceneViewPrefabDragProxyDescriptor(
-        secondPlacement,
-        true,
-        nullptr);
-
-    ASSERT_TRUE(secondDescriptor.has_value());
-    EXPECT_EQ(secondDescriptor->position, secondPlacement)
-        << "The lightweight drag proxy must follow the latest mouse-resolved placement.";
-    EXPECT_FALSE(NLS::Editor::BuildSceneViewPrefabDragProxyDescriptor(
-        secondPlacement,
-        true,
-        reinterpret_cast<NLS::Engine::GameObject*>(static_cast<uintptr_t>(0x1))).has_value())
-        << "Once a real prefab root exists the debug proxy must stop drawing to avoid double previews.";
-    EXPECT_TRUE(NLS::Editor::BuildSceneViewPrefabDragProxyDescriptor(
-        secondPlacement,
-        true,
-        reinterpret_cast<NLS::Engine::GameObject*>(static_cast<uintptr_t>(0x1)),
-        false).has_value())
-        << "If the real root is still hidden while renderer resources resolve, the lightweight proxy must remain visible.";
-    EXPECT_FALSE(NLS::Editor::BuildSceneViewPrefabDragProxyDescriptor(
-        secondPlacement,
-        false,
-        nullptr).has_value())
-        << "Stale placements must not draw after the drag payload has been cleared.";
+    for (const auto* path : {"Assets/Hero.fbx", "Assets/Hero.gltf", "Assets/Hero.glb"})
+    {
+        SCOPED_TRACE(path);
+        const auto type = NLS::Core::InferAssetType(path);
+        const auto loaded = BuildSceneViewPrefabDragProxyDescriptor(next, true, &preview, type);
+        ASSERT_TRUE(loaded);
+        EXPECT_EQ(loaded->position, next);
+        EXPECT_FALSE(BuildSceneViewPrefabDragProxyDescriptor(next, false, &preview, type));
+        EXPECT_FALSE(BuildSceneViewPrefabDragProxyDescriptor(std::nullopt, true, &preview, type));
+    }
+    EXPECT_FALSE(BuildSceneViewPrefabDragProxyDescriptor(next, true, &preview, NLS::Core::AssetType::Prefab));
 }
 
 NLS_LONG_RUNNING_TEST(EditorAssetDragDropIntegrationPerformanceTests, SceneViewDisablesTrustedRenderRevisionFastPathDuringPrefabDrag)

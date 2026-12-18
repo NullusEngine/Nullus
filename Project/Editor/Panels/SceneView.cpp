@@ -531,6 +531,7 @@ bool ScheduleSceneViewImportedPrefabPreloadOnce(
             try
             {
                 NLS::Editor::EditorAssetDragDropBridge bridge(projectAssetsPath);
+                NLS_PROFILE_NAMED_SCOPE("SceneView::PreloadDragPreview");
                 const auto path = NLS::Editor::GetEditorAssetDragPayloadPath(payload);
                 const auto begin = std::chrono::steady_clock::now();
                 NLS_LOG_INFO("Scene View prefab drag hot-cache preload started: " + path);
@@ -673,9 +674,9 @@ BuildSceneViewPrefabDragProxyDescriptor(
     const std::optional<Maths::Vector3>& placement,
     const bool hasActivePayload,
     const Engine::GameObject* activeRoot,
-    const bool activeRootVisible)
+    const NLS::Core::AssetType assetType)
 {
-    if (!hasActivePayload || (activeRoot != nullptr && activeRootVisible) || !placement.has_value())
+    if (!hasActivePayload || !placement || (activeRoot && assetType != NLS::Core::AssetType::ModelScene))
         return std::nullopt;
 
     DebugSceneRenderer::PrefabDragProxyDescriptor descriptor;
@@ -875,8 +876,12 @@ void SceneView::OnDisplayWindowMenu(UI::GenericMenu& menu)
 
 Maths::Vector2 SceneView::ActiveAssetDragPointer() const
 {
-    if (m_externalAssetDragLocalPointer.has_value())
-        return *m_externalAssetDragLocalPointer;
+    if (m_externalAssetDragLocalPointer)
+    {
+        // GetLocalViewPosition subtracts the image origin in host coordinates.
+        const auto& panel = GetRect();
+        return Maths::Vector2{panel.x, panel.y} + *m_externalAssetDragLocalPointer;
+    }
     return EditorUiScale::FromWindow(*EDITOR_CONTEXT(window)).ToPoints(EDITOR_CONTEXT(inputManager)->GetMousePosition());
 }
 
@@ -890,8 +895,7 @@ void SceneView::HandleViewportAssetDragDrop(const EditorAssetDragPayload* payloa
             CancelActivePrefabDragInstance();
         return;
     }
-    if (localPointer.has_value())
-        m_externalAssetDragLocalPointer = localPointer;
+    m_externalAssetDragLocalPointer = localPointer;
     if (const auto spritePayload = ResolveSpriteDragPayload(*payload))
     {
         CancelActivePrefabDragInstance();
@@ -930,6 +934,7 @@ void SceneView::HandleViewportAssetDragDrop(const EditorAssetDragPayload* payloa
 void SceneView::UpdateActivePrefabDragInstance(
     const NLS::Editor::EditorAssetDragPayload& payload)
 {
+    NLS_PROFILE_NAMED_SCOPE("SceneView::UpdatePrefabDrag");
     const auto key = BuildSceneViewImportedPrefabPayloadKey(payload);
     if (key.empty())
         return;
@@ -966,11 +971,7 @@ void SceneView::UpdateActivePrefabDragInstance(
         CancelActivePrefabDragInstance();
         return;
     }
-
-    const auto placement = ResolveActivePrefabDragPlacement(ActiveAssetDragPointer());
-    if (placement.has_value())
-        m_activeDraggedPrefabProxyPlacement = placement;
-    if (!m_activeDraggedPrefabRoot && !m_activeDraggedPrefabHotCacheKey)
+    else if (!m_activeDraggedPrefabRoot && !m_activeDraggedPrefabHotCacheKey)
         TryRefreshActivePrefabDragHotCacheKey();
 
     if (m_activeDraggedPrefabRoot == nullptr)
@@ -981,6 +982,7 @@ void SceneView::UpdateActivePrefabDragInstance(
             m_activeDraggedPrefabAssetType == NLS::Core::AssetType::Unknown ||
             !m_activeDraggedPrefabHotCacheKey.has_value())
         {
+            m_activeDraggedPrefabPlacement = ResolveActivePrefabDragPlacement(ActiveAssetDragPointer());
             return;
         }
 
@@ -991,6 +993,7 @@ void SceneView::UpdateActivePrefabDragInstance(
         NLS::Editor::EditorAssetDragDropBridge bridge(EDITOR_CONTEXT(projectAssetsPath));
         NLS::Editor::EditorAssetDragDropBridgeResult result;
         {
+            NLS_PROFILE_NAMED_SCOPE("SceneView::InstantiateDragPreview");
             // The drag proxy is live scene state, but it is intentionally not
             // a durable history entry. Keep its creation inside an explicit
             // transient mutation scope so debug builds still detect any
@@ -1015,6 +1018,7 @@ void SceneView::UpdateActivePrefabDragInstance(
             !result.dragDrop.instance.has_value() ||
             result.dragDrop.instance->instanceRoot == nullptr)
         {
+            m_activeDraggedPrefabPlacement = ResolveActivePrefabDragPlacement(ActiveAssetDragPointer());
             return;
         }
 
@@ -1030,14 +1034,12 @@ void SceneView::UpdateActivePrefabDragInstance(
             m_activeDraggedPrefabRootLocalOffset = transform->GetLocalPosition();
             m_activeDraggedPrefabRootWorldPosition = transform->GetWorldPosition();
         }
-        m_activeDraggedPrefabRootAwaitingRendererResources = false;
         if (result.dragDrop.deferredAssetReferenceResolutionRequested)
         {
             NLS::Editor::PrefabInstanceAssetResolutionOptions resolutionOptions;
             resolutionOptions.hideRootUntilRendererResourcesReady = false;
             resolutionOptions.keepRootRenderingSuppressedOnFailure = true;
             resolutionOptions.rendererDependencyTemplates = result.dragDrop.rendererDependencyTemplates;
-            m_activeDraggedPrefabRootAwaitingRendererResources = true;
             EDITOR_EXEC(QueuePrefabInstanceAssetResolution(
                 result.dragDrop.instance ? &*result.dragDrop.instance : nullptr,
                 result.dragDrop.sharedArtifact ? result.dragDrop.sharedArtifact.get() : (result.dragDrop.artifact ? &*result.dragDrop.artifact : nullptr),
@@ -1053,25 +1055,14 @@ void SceneView::UpdateActivePrefabDragInstance(
         CancelActivePrefabDragInstance();
         return;
     }
-    if (m_activeDraggedPrefabRootAwaitingRendererResources &&
-        m_activeDraggedPrefabRoot != nullptr &&
-        m_activeDraggedPrefabRoot->IsAlive())
+    if (m_activeDraggedPrefabRoot && m_activeDraggedPrefabRoot->IsAlive() && m_activeDraggedPrefabRoot->GetTransform())
     {
-        const auto presentation = EDITOR_CONTEXT(prefabInstanceRegistry).GetPresentation(
-            *m_activeDraggedPrefabRoot);
-        m_activeDraggedPrefabRootAwaitingRendererResources =
-            presentation.pendingResources;
-        if (!m_activeDraggedPrefabRootAwaitingRendererResources)
-            m_activeDraggedPrefabProxyPlacement.reset();
-    }
-
-    if (placement.has_value() && m_activeDraggedPrefabRoot != nullptr && m_activeDraggedPrefabRoot->IsAlive() && m_activeDraggedPrefabRoot->GetTransform() != nullptr)
-    {
-        if (!m_activeDraggedPrefabRootAwaitingRendererResources)
-            m_activeDraggedPrefabProxyPlacement.reset();
+        m_activeDraggedPrefabPlacement = ResolveActivePrefabDragPlacement(ActiveAssetDragPointer());
+        if (!m_activeDraggedPrefabPlacement)
+            return;
         const NLS::Editor::ScopedEditorUndoTransientMutationContext transientMutationContext(
             BuildSceneViewUndoScope(*m_activeDraggedPrefabRoot));
-        m_activeDraggedPrefabRoot->GetTransform()->SetWorldPosition(*placement);
+        m_activeDraggedPrefabRoot->GetTransform()->SetWorldPosition(*m_activeDraggedPrefabPlacement);
     }
 }
 
@@ -1116,8 +1107,7 @@ void SceneView::ClearActivePrefabDragState()
     m_activeDraggedPrefabRootWorldPosition.reset();
     m_activeDraggedPrefabRoot = nullptr;
     m_activeDraggedPrefabRootSceneToken.reset();
-    m_activeDraggedPrefabProxyPlacement.reset();
-    m_activeDraggedPrefabRootAwaitingRendererResources = false;
+    m_activeDraggedPrefabPlacement.reset();
 }
 
 void SceneView::CancelActivePrefabDragInstance()
@@ -1155,6 +1145,7 @@ void SceneView::CancelActivePrefabDragInstance()
 }
 bool SceneView::CommitActivePrefabDragInstance()
 {
+    NLS_PROFILE_NAMED_SCOPE("SceneView::CommitPrefabDrag");
     auto* root = m_activeDraggedPrefabRoot;
     if (m_activeDraggedPrefabRootSceneToken.has_value() && !IsActivePrefabDragSceneTokenCurrent(*m_activeDraggedPrefabRootSceneToken))
     {
@@ -1174,7 +1165,7 @@ bool SceneView::CommitActivePrefabDragInstance()
         return false;
     }
 
-    const auto placement = ResolveActivePrefabDragPlacement(ActiveAssetDragPointer());
+    const auto placement = m_activeDraggedPrefabPlacement;
     const auto payload = *m_activeDraggedPrefabPayload;
     const auto scope = BuildSceneViewUndoScope(*scene);
     NLS::Engine::GameObject* commitParent = nullptr;
@@ -1436,7 +1427,12 @@ std::optional<ScenePlacementHit> RaycastSceneCollidersForPlacement(
     std::optional<ScenePlacementHit> best;
     for (auto* object : scene.GetGameObjects())
     {
-        if (!object || object->IsEditorTransient() || !PlacementObjectActiveInHierarchy(*object))
+        if (!object || object->IsEditorTransient())
+            continue;
+        const auto& components = object->GetComponents();
+        const auto firstCollider = std::find_if(components.begin(), components.end(), [](const auto& component)
+                                                { return dynamic_cast<const NLS::Engine::PhysicsColliderComponent*>(component.get()) != nullptr; });
+        if (firstCollider == components.end() || !PlacementObjectActiveInHierarchy(*object))
             continue;
         if (ignoreRoot && (object == ignoreRoot || object->IsDescendantOf(ignoreRoot)))
             continue;
@@ -1450,9 +1446,9 @@ std::optional<ScenePlacementHit> RaycastSceneCollidersForPlacement(
         const auto localOrigin = TransformPlacementPoint(inverse, ray.origin);
         const auto localDirection = TransformPlacementDirection(inverse, ray.direction);
 
-        for (const auto& componentEntry : object->GetComponents())
+        for (auto it = firstCollider; it != components.end(); ++it)
         {
-            const auto* collider = dynamic_cast<const NLS::Engine::PhysicsColliderComponent*>(componentEntry.get());
+            const auto* collider = dynamic_cast<const NLS::Engine::PhysicsColliderComponent*>(it->get());
             if (!collider || collider->IsTrigger())
                 continue;
 
@@ -1522,6 +1518,7 @@ float PlacementGeometryMinDot(const NLS::Engine::GameObject& root, const Maths::
 std::optional<Maths::Vector3> SceneView::ResolveActivePrefabDragPlacement(
     const Maths::Vector2& mousePosition) const
 {
+    NLS_PROFILE_NAMED_SCOPE("SceneView::ResolveDragPlacement");
 #if defined(NLS_ENABLE_TEST_HOOKS)
     if (m_activePrefabDragPlacementOverrideForTesting.has_value())
         return m_activePrefabDragPlacementOverrideForTesting;
@@ -1638,10 +1635,10 @@ SceneView::ValidatePrefabDragProxySceneViewLoopForTesting(
         validation.payloadAcceptedBeforeDelivery = validation.payloadAcceptedBeforeDelivery || m_activeDraggedPrefabPayload.has_value();
 
         const auto descriptor = BuildSceneViewPrefabDragProxyDescriptor(
-            m_activeDraggedPrefabProxyPlacement,
+            m_activeDraggedPrefabPlacement,
             m_activeDraggedPrefabPayload.has_value(),
             m_activeDraggedPrefabRoot,
-            !m_activeDraggedPrefabRootAwaitingRendererResources);
+            m_activeDraggedPrefabAssetType);
         if (!descriptor.has_value())
         {
             validation.followedPlacement = false;
@@ -1761,7 +1758,8 @@ void SceneView::Update(float p_deltaTime)
     UpdateCameraInputContext();
 
     AViewControllable::Update(p_deltaTime);
-    if (m_activeDraggedPrefabPayload.has_value())
+    // The host already routes external drags each frame, including a stationary pointer.
+    if (m_activeDraggedPrefabPayload && !m_externalAssetDragLocalPointer)
         UpdateActivePrefabDragInstance(*m_activeDraggedPrefabPayload);
     m_cameraMovedForPresentation = HasSceneViewCameraMotionForPresentation(
         previousCameraPosition,
@@ -1945,22 +1943,21 @@ void SceneView::InitFrame()
     m_requestPickingFrame = ShouldRequestPickingFrame();
     if (!m_requestPickingFrame)
         m_requestPickingFrameForClick = false;
-    debugRenderer->AddDescriptor<DebugSceneRenderer::DebugSceneDescriptor>({
-        m_highlightedGameObject,
-        selectedGameObject,
-        m_requestPickingFrame,
-        nullptr,
-        m_requestPickingFrameForClick,
-        kSceneViewHoverPickingVisibleDrawBudget,
-        m_pendingClickMinReadablePickingFrameSerial,
-        BuildSceneViewPrefabDragProxyDescriptor(
-            m_activeDraggedPrefabProxyPlacement,
-            m_activeDraggedPrefabPayload.has_value(),
-            m_activeDraggedPrefabRoot,
-            !m_activeDraggedPrefabRootAwaitingRendererResources),
-        BuildSceneViewDebugDrawSettings(sceneSettings),
-        sceneSettings.showSelectionOutline,
-        EDITOR_EXEC(GetSelectedGameObjects())});
+    debugRenderer->AddDescriptor<DebugSceneRenderer::DebugSceneDescriptor>({m_highlightedGameObject,
+                                                                            selectedGameObject,
+                                                                            m_requestPickingFrame,
+                                                                            nullptr,
+                                                                            m_requestPickingFrameForClick,
+                                                                            kSceneViewHoverPickingVisibleDrawBudget,
+                                                                            m_pendingClickMinReadablePickingFrameSerial,
+                                                                            BuildSceneViewPrefabDragProxyDescriptor(
+                                                                                m_activeDraggedPrefabPlacement,
+                                                                                m_activeDraggedPrefabPayload.has_value(),
+                                                                                m_activeDraggedPrefabRoot,
+                                                                                m_activeDraggedPrefabAssetType),
+                                                                            BuildSceneViewDebugDrawSettings(sceneSettings),
+                                                                            sceneSettings.showSelectionOutline,
+                                                                            EDITOR_EXEC(GetSelectedGameObjects())});
 }
 
 Engine::Scene* SceneView::GetScene()

@@ -64,13 +64,20 @@ namespace NLS::Editor
 		friend bool operator==(const SceneViewCameraLensSnapshot&, const SceneViewCameraLensSnapshot&) = default;
 	};
 
-	std::optional<DebugSceneRenderer::PrefabDragProxyDescriptor>
-		BuildSceneViewPrefabDragProxyDescriptor(
-			const std::optional<Maths::Vector3>& placement,
-			bool hasActivePayload,
-			const Engine::GameObject* activeRoot,
-			bool activeRootVisible = true);
-	// Transform-only prefab preview movement must not use the scene-revision fast path.
+    /**
+     * @brief Keep a placement guide on imported models throughout a drag.
+     * @param placement Current world-space drop location.
+     * @param hasActivePayload Whether an asset is being dragged over the view.
+     * @param activeRoot Transient preview root, if created.
+     * @param assetType Source asset type of the active drag.
+     * @return The guide to draw, or no guide for an inactive drag or a visible native prefab.
+     */
+    std::optional<DebugSceneRenderer::PrefabDragProxyDescriptor> BuildSceneViewPrefabDragProxyDescriptor(
+        const std::optional<Maths::Vector3>& placement,
+        bool hasActivePayload,
+        const Engine::GameObject* activeRoot,
+        NLS::Core::AssetType assetType = NLS::Core::AssetType::Unknown);
+    // Transform-only prefab preview movement must not use the scene-revision fast path.
     bool ShouldTrustSceneViewRenderContentRevision(
         bool hasActivePrefabDragPayload,
         bool hasTransientPrefabRoot);
@@ -518,10 +525,9 @@ namespace NLS::Editor
         NLS::Engine::GameObject* m_customParentForDraggedObjects = nullptr;
         Engine::GameObject* m_activeDraggedPrefabRoot = nullptr;
 		std::optional<EditorActions::SceneMutationToken> m_activeDraggedPrefabRootSceneToken;
-		std::optional<Maths::Vector3> m_activeDraggedPrefabProxyPlacement;
-		std::optional<Maths::Vector2> m_externalAssetDragLocalPointer;
-		bool m_activeDraggedPrefabRootAwaitingRendererResources = false;
-		bool m_hasRenderedSceneLoadResourcePlaceholder = false;
+        std::optional<Maths::Vector3> m_activeDraggedPrefabPlacement;
+        std::optional<Maths::Vector2> m_externalAssetDragLocalPointer;
+        bool m_hasRenderedSceneLoadResourcePlaceholder = false;
 #if defined(NLS_ENABLE_TEST_HOOKS)
 		std::optional<Maths::Vector3> m_activePrefabDragPlacementOverrideForTesting;
 		bool m_disableActivePrefabDragPreloadForTesting = false;

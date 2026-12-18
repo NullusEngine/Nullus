@@ -760,17 +760,6 @@ bool IsPendingThumbnailPreviewResourcesDiagnostic(const std::string& diagnostic)
         diagnostic[kResourcesPendingDiagnostic.size()] == ':';
 }
 
-bool IsPendingPrefabPreviewSceneAssemblyDiagnostic(const std::string& diagnostic)
-{
-    constexpr std::string_view kSceneAssemblyPendingDiagnostic =
-        "thumbnail-gpu-preview-resources-pending:prefab-scene-assembly=";
-    return diagnostic.size() > kSceneAssemblyPendingDiagnostic.size() &&
-        diagnostic.compare(
-            0u,
-            kSceneAssemblyPendingDiagnostic.size(),
-            kSceneAssemblyPendingDiagnostic) == 0;
-}
-
 bool IsDeferredThumbnailPreviewPersistenceDiagnostic(const std::string& diagnostic)
 {
     return diagnostic == "thumbnail-gpu-preview-persistence-deferred";
@@ -9201,12 +9190,12 @@ std::optional<AssetThumbnailServiceResult> AssetThumbnailService::GenerateNextTh
             }
             auto submitted = previewRenderer.SubmitPreparedPreview(previewRequest);
             preview = std::move(submitted.preview);
-            if (IsPendingPrefabPreviewSceneAssemblyDiagnostic(preview.diagnostic))
+            if (IsAssetBrowserPrefabPreviewSceneContinuationDiagnostic(preview.diagnostic))
             {
                 // The renderer owns one transient prefab scene. Switching to a
-                // sibling request releases the proxy objects and restarts its
-                // bounded assembly cursor, so keep this continuation selected
-                // until assembly reaches render/readback or a terminal result.
+                // sibling request releases the proxy objects and restarts assembly
+                // or draw prewarming, so keep this continuation selected until
+                // the scene reaches render/readback or a terminal result.
                 m_gpuPreviewSceneAssemblyContinuationCacheKey = *cacheKey;
             }
             else if (m_gpuPreviewSceneAssemblyContinuationCacheKey == *cacheKey)
@@ -13620,9 +13609,9 @@ std::optional<std::string> AssetThumbnailService::PopNextGpuPreviewCacheKey(
             state->second == ThumbnailState::WaitingForResources &&
             request->second.kind == AssetThumbnailKind::PrefabPreview)
         {
-            // Bypass the ordinary one-turn resident yield only while a real
-            // scene assembly is active. CPU/texture work still has its own lane,
-            // and this marker is cleared as soon as assembly stops being pending.
+            // Bypass the ordinary one-turn resident yield while a Prefab scene
+            // assembly or draw prewarm owns the renderer. CPU/texture work keeps
+            // its own lane, and the marker clears as soon as the scene advances.
             m_gpuPreviewResourcePendingDeferredCacheKeys.erase(cacheKey);
             RemoveQueuedCacheKeyOccurrences(cacheKey);
             noteDequeuedCacheKey(false);

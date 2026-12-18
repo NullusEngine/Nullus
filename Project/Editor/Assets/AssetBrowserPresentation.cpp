@@ -2155,6 +2155,14 @@ AssetBrowserHeavyGpuThumbnailPumpDecision PlanAssetBrowserHeavyGpuThumbnailPump(
     return decision;
 }
 
+bool IsAssetBrowserPrefabPreviewSceneContinuationDiagnostic(
+    const std::string_view diagnostic)
+{
+    constexpr std::string_view kSceneAssemblyPrefix = "thumbnail-gpu-preview-resources-pending:prefab-scene-assembly=";
+    constexpr std::string_view kDrawPrewarmPrefix = "thumbnail-gpu-preview-resources-pending:prefab-draw-prewarm=";
+    return (diagnostic.size() > kSceneAssemblyPrefix.size() && diagnostic.rfind(kSceneAssemblyPrefix, 0u) == 0u) || (diagnostic.size() > kDrawPrewarmPrefix.size() && diagnostic.rfind(kDrawPrewarmPrefix, 0u) == 0u);
+}
+
 double PlanAssetBrowserHeavyGpuThumbnailContinuationDelay(
     const bool pending,
     const std::string_view diagnostic,
@@ -2164,10 +2172,7 @@ double PlanAssetBrowserHeavyGpuThumbnailContinuationDelay(
     if (!pending)
         return defaultDelaySeconds;
 
-    if (diagnostic.rfind("thumbnail-gpu-preview-readback-pending", 0u) == 0u ||
-        diagnostic.rfind(
-            "thumbnail-gpu-preview-resources-pending:prefab-scene-assembly=",
-            0u) == 0u)
+    if (diagnostic.rfind("thumbnail-gpu-preview-readback-pending", 0u) == 0u || IsAssetBrowserPrefabPreviewSceneContinuationDiagnostic(diagnostic))
     {
         return 0.0;
     }

@@ -1041,7 +1041,7 @@ public:
     bool suppressPixels = false;
 };
 
-class ResidentAssemblyPendingPreviewRenderer final :
+class ResidentPrefabContinuationPendingPreviewRenderer final :
     public NLS::Editor::IEditorThumbnailPreviewRenderer
 {
 public:
@@ -1056,12 +1056,12 @@ public:
         ++renderCount;
         renderedSubAssetKeys.push_back(request.subAssetKey);
         NLS::Editor::EditorThumbnailPreviewResult result;
-        result.diagnostic =
-            "thumbnail-gpu-preview-resources-pending:prefab-scene-assembly=1/405";
+        result.diagnostic = diagnostic;
         result.resourceProgressToken = renderCount;
         return result;
     }
 
+    std::string diagnostic = "thumbnail-gpu-preview-resources-pending:prefab-scene-assembly=1/405";
     size_t renderCount = 0u;
     std::vector<std::string> renderedSubAssetKeys;
 };
@@ -2670,7 +2670,7 @@ TEST(AssetThumbnailBehaviorTests, CompleteResidentAssemblyYieldsAfterOnePromotio
         registry
     };
 
-    ResidentAssemblyPendingPreviewRenderer renderer;
+    ResidentPrefabContinuationPendingPreviewRenderer renderer;
     AssetThumbnailService service;
     ASSERT_EQ(service.GetThumbnail(request).status, AssetThumbnailServiceStatus::Pending);
     ASSERT_TRUE(service.HasQueuedReadyResidentThumbnail());
@@ -2733,73 +2733,78 @@ TEST(AssetThumbnailBehaviorTests, ReadyResidentQueryPrunesMarkersWithoutLiveOwne
     std::filesystem::remove_all(root);
 }
 
-TEST(AssetThumbnailBehaviorTests, PrefabSceneAssemblyContinuationDoesNotInterleaveRequests)
+TEST(AssetThumbnailBehaviorTests, PrefabSceneContinuationDoesNotInterleaveRequests)
 {
     using namespace NLS::Editor;
 
-    const auto root = MakeThumbnailPerformanceRoot();
-    auto firstRequest = MakeGpuPreviewRequest(root);
-    firstRequest.kind = AssetThumbnailKind::PrefabPreview;
-    firstRequest.subAssetKey = "prefab:AssemblyFirst";
-    firstRequest.previewRendererVersion = "assembly-continuation:v1";
-    firstRequest.settingsFingerprint = "assembly-continuation";
+    const std::array<std::string, 2u> continuationDiagnostics{
+        "thumbnail-gpu-preview-resources-pending:prefab-scene-assembly=1/405",
+        "thumbnail-gpu-preview-resources-pending:prefab-draw-prewarm=1/405"};
+    for (const auto& diagnostic : continuationDiagnostics)
+    {
+        const auto root = MakeThumbnailPerformanceRoot();
+        auto firstRequest = MakeGpuPreviewRequest(root);
+        firstRequest.kind = AssetThumbnailKind::PrefabPreview;
+        firstRequest.subAssetKey = "prefab:AssemblyFirst";
+        firstRequest.previewRendererVersion = "assembly-continuation:v1";
+        firstRequest.settingsFingerprint = "assembly-continuation";
 
-    const auto firstRegistry = ResidentPrefabPreviewRegistry::Create();
-    auto firstSnapshot = std::make_shared<PreviewRenderableSnapshot>();
-    firstSnapshot->drawItems.resize(405u);
-    firstSnapshot->expectedDrawItemCount = 405u;
-    firstRegistry->RegisterSnapshot(
-        "runtime:assembly-first",
-        "deps:v1",
-        firstSnapshot,
-        405u);
-    firstRequest.residentPrefabPreviewSource = ResidentPrefabPreviewSource {
-        "runtime:assembly-first",
-        "deps:v1",
-        firstSnapshot,
-        firstRegistry
-    };
+        const auto firstRegistry = ResidentPrefabPreviewRegistry::Create();
+        auto firstSnapshot = std::make_shared<PreviewRenderableSnapshot>();
+        firstSnapshot->drawItems.resize(405u);
+        firstSnapshot->expectedDrawItemCount = 405u;
+        firstRegistry->RegisterSnapshot(
+            "runtime:assembly-first",
+            "deps:v1",
+            firstSnapshot,
+            405u);
+        firstRequest.residentPrefabPreviewSource = ResidentPrefabPreviewSource{
+            "runtime:assembly-first",
+            "deps:v1",
+            firstSnapshot,
+            firstRegistry};
 
-    ResidentAssemblyPendingPreviewRenderer renderer;
-    AssetThumbnailService service;
-    ASSERT_EQ(service.GetThumbnail(firstRequest).status, AssetThumbnailServiceStatus::Pending);
-    ASSERT_TRUE(service.GenerateNextThumbnail(renderer, true).has_value());
-    ASSERT_EQ(renderer.renderedSubAssetKeys.size(), 1u);
-    EXPECT_EQ(renderer.renderedSubAssetKeys.front(), firstRequest.subAssetKey);
+        ResidentPrefabContinuationPendingPreviewRenderer renderer;
+        renderer.diagnostic = diagnostic;
+        AssetThumbnailService service;
+        ASSERT_EQ(service.GetThumbnail(firstRequest).status, AssetThumbnailServiceStatus::Pending);
+        ASSERT_TRUE(service.GenerateNextThumbnail(renderer, true).has_value());
+        ASSERT_EQ(renderer.renderedSubAssetKeys.size(), 1u);
+        EXPECT_EQ(renderer.renderedSubAssetKeys.front(), firstRequest.subAssetKey);
 
-    auto secondRequest = firstRequest;
-    secondRequest.subAssetKey = "prefab:AssemblySecond";
-    const auto secondRegistry = ResidentPrefabPreviewRegistry::Create();
-    auto secondSnapshot = std::make_shared<PreviewRenderableSnapshot>();
-    secondSnapshot->drawItems.resize(32u);
-    secondSnapshot->expectedDrawItemCount = 32u;
-    secondRegistry->RegisterSnapshot(
-        "runtime:assembly-second",
-        "deps:v1",
-        secondSnapshot,
-        32u);
-    secondRequest.residentPrefabPreviewSource = ResidentPrefabPreviewSource {
-        "runtime:assembly-second",
-        "deps:v1",
-        secondSnapshot,
-        secondRegistry
-    };
+        auto secondRequest = firstRequest;
+        secondRequest.subAssetKey = "prefab:AssemblySecond";
+        const auto secondRegistry = ResidentPrefabPreviewRegistry::Create();
+        auto secondSnapshot = std::make_shared<PreviewRenderableSnapshot>();
+        secondSnapshot->drawItems.resize(32u);
+        secondSnapshot->expectedDrawItemCount = 32u;
+        secondRegistry->RegisterSnapshot(
+            "runtime:assembly-second",
+            "deps:v1",
+            secondSnapshot,
+            32u);
+        secondRequest.residentPrefabPreviewSource = ResidentPrefabPreviewSource{
+            "runtime:assembly-second",
+            "deps:v1",
+            secondSnapshot,
+            secondRegistry};
 
-    ASSERT_EQ(service.GetThumbnail(secondRequest).status, AssetThumbnailServiceStatus::Pending);
-    ASSERT_TRUE(service.HasQueuedReadyResidentThumbnail());
+        ASSERT_EQ(service.GetThumbnail(secondRequest).status, AssetThumbnailServiceStatus::Pending);
+        ASSERT_TRUE(service.HasQueuedReadyResidentThumbnail());
 #if defined(NLS_ENABLE_TEST_HOOKS)
-    service.SetGpuPreviewResourceRequestStartAgeForTesting(secondRequest, std::chrono::seconds(121));
-    EXPECT_EQ(service.GetThumbnail(secondRequest).status, AssetThumbnailServiceStatus::Pending);
-    service.MaintainPendingThumbnailRequests();
-    EXPECT_EQ(service.GetThumbnail(secondRequest).status, AssetThumbnailServiceStatus::Pending);
+        service.SetGpuPreviewResourceRequestStartAgeForTesting(secondRequest, std::chrono::seconds(121));
+        EXPECT_EQ(service.GetThumbnail(secondRequest).status, AssetThumbnailServiceStatus::Pending);
+        service.MaintainPendingThumbnailRequests();
+        EXPECT_EQ(service.GetThumbnail(secondRequest).status, AssetThumbnailServiceStatus::Pending);
 #endif
-    ASSERT_TRUE(service.GenerateNextThumbnail(renderer, true).has_value());
-    ASSERT_EQ(renderer.renderedSubAssetKeys.size(), 2u);
-    EXPECT_EQ(renderer.renderedSubAssetKeys[1], firstRequest.subAssetKey)
-        << "Switching requests during time-sliced scene assembly releases the shared preview "
-           "proxies and restarts both assembly cursors.";
+        ASSERT_TRUE(service.GenerateNextThumbnail(renderer, true).has_value());
+        ASSERT_EQ(renderer.renderedSubAssetKeys.size(), 2u);
+        EXPECT_EQ(renderer.renderedSubAssetKeys[1], firstRequest.subAssetKey)
+            << "Switching requests during scene assembly or draw prewarming releases the shared "
+               "preview proxies and restarts the active continuation.";
 
-    std::filesystem::remove_all(root);
+        std::filesystem::remove_all(root);
+    }
 }
 
 TEST(AssetThumbnailBehaviorTests, ThreadedPrefabReadbackValidatesItsOwnSubmission)
@@ -6293,6 +6298,63 @@ TEST(AssetThumbnailBehaviorTests, ResourceContinuationAdvancesWhenHeavyStartsAre
     EXPECT_TRUE(scheduler.TryBeginHeavyGpuPreview(input))
         << "Existing resource continuations must progress even while new heavy previews are disabled.";
     scheduler.FinishActiveWork(100u);
+}
+
+TEST(AssetThumbnailBehaviorTests, PrefabDrawPrewarmContinuesImmediatelyAndBacksOffAfterOverrun)
+{
+    using namespace NLS::Editor;
+
+    constexpr std::string_view diagnostic = "thumbnail-gpu-preview-resources-pending:prefab-draw-prewarm=128/513";
+    constexpr double resourcePendingDelaySeconds = 0.05;
+    EXPECT_DOUBLE_EQ(
+        PlanAssetBrowserHeavyGpuThumbnailContinuationDelay(
+            true,
+            diagnostic,
+            resourcePendingDelaySeconds,
+            0.25),
+        0.0);
+    EXPECT_DOUBLE_EQ(
+        PlanAssetBrowserHeavyGpuThumbnailContinuationDelay(
+            true,
+            "thumbnail-gpu-preview-resources-pending:mesh=1/2",
+            resourcePendingDelaySeconds,
+            0.25),
+        resourcePendingDelaySeconds);
+
+    AssetBrowserHeavyGpuThumbnailPumpInput input;
+    input.allowHeavyGpuPreview = false;
+    input.hasQueuedWork = true;
+    input.hasQueuedResourceContinuation = true;
+    input.hasPreviewRenderer = true;
+
+    AssetThumbnailRenderScheduler scheduler;
+    scheduler.BeginFrame(1u, false);
+    ASSERT_TRUE(scheduler.TryBeginHeavyGpuPreview(input));
+    scheduler.FinishActiveWork(1000u);
+    scheduler.RecordHeavyGpuPreviewResult(
+        true,
+        true,
+        diagnostic,
+        1.0,
+        resourcePendingDelaySeconds,
+        0.25);
+    EXPECT_DOUBLE_EQ(scheduler.GetNextHeavyGpuPreviewContinuationTime(), 1.0);
+
+    input.nowSeconds = 1.0;
+    scheduler.BeginFrame(2u, false);
+    ASSERT_TRUE(scheduler.TryBeginHeavyGpuPreview(input));
+    scheduler.FinishActiveWork(10000u);
+    scheduler.RecordHeavyGpuPreviewResult(
+        true,
+        true,
+        diagnostic,
+        1.1,
+        resourcePendingDelaySeconds,
+        0.25);
+    EXPECT_NEAR(
+        scheduler.GetNextHeavyGpuPreviewContinuationTime(),
+        1.15,
+        1e-12);
 }
 
 TEST(AssetThumbnailBehaviorTests, HeavyGpuPreviewEventuallyAdvancesAcrossOverTargetFrames)

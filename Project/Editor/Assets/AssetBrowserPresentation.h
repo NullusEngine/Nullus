@@ -1132,6 +1132,14 @@ double PlanAssetBrowserHeavyGpuThumbnailContinuationDelay(
     double resourcePendingDelaySeconds,
     double defaultDelaySeconds);
 
+/**
+ * @brief Identifies a Prefab preview continuation that must retain its scene.
+ * @param diagnostic Preview result diagnostic.
+ * @return Whether the diagnostic describes scene assembly or draw prewarming.
+ */
+bool IsAssetBrowserPrefabPreviewSceneContinuationDiagnostic(
+    std::string_view diagnostic);
+
 AssetBrowserLightGpuThumbnailPumpDecision PlanAssetBrowserLightGpuThumbnailPump(
     const AssetBrowserLightGpuThumbnailPumpInput& input);
 

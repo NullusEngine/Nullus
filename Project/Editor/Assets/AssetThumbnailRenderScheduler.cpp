@@ -359,15 +359,8 @@ void AssetThumbnailRenderScheduler::RecordHeavyGpuPreviewResult(
         diagnostic,
         resourcePendingDelaySeconds,
         defaultDelaySeconds);
-    const bool assemblyContinuation = diagnostic.rfind(
-        "thumbnail-gpu-preview-resources-pending:prefab-scene-assembly=",
-        0u) == 0u;
-    if (assemblyContinuation &&
-        continuationDelay == 0.0 &&
-        m_frameInitialized &&
-        m_consumedMicroseconds > m_frameBudgetMicroseconds &&
-        m_consumedMicroseconds - m_frameBudgetMicroseconds >
-            kSceneAssemblyBackoffMinimumOverrunMicroseconds)
+    const bool prefabSceneContinuation = IsAssetBrowserPrefabPreviewSceneContinuationDiagnostic(diagnostic);
+    if (prefabSceneContinuation && continuationDelay == 0.0 && m_frameInitialized && m_consumedMicroseconds > m_frameBudgetMicroseconds && m_consumedMicroseconds - m_frameBudgetMicroseconds > kSceneAssemblyBackoffMinimumOverrunMicroseconds)
     {
         continuationDelay = resourcePendingDelaySeconds;
     }

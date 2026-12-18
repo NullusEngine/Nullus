@@ -165,8 +165,6 @@ AssetBrowserView AssetBrowserLayout::Instantiate(const AssetBrowserLayoutState& 
     view.splitter->SetInteractive(true);
     view.grid->SetInteractive(true);
     footer->SetInteractive(true);
-    if (!state.twoColumns)
-        content->AddClass("ab-single");
     if (state.sidebarWidth > 0.0f)
     {
         auto layout = view.folders->GetAuthoredLayout();
@@ -196,10 +194,11 @@ AssetBrowserView AssetBrowserLayout::Instantiate(const AssetBrowserLayoutState& 
 
     UI::ScrollViewOptions options;
     options.region.border = false;
+    options.region.backgroundColor = view.folders->GetStyle().backgroundColor;
     view.folders->SynchronizeToLayout(options);
     view.root->LayoutWith(surface);
     const auto& group = buttons->GetLayoutRect();
-    if (state.searching && group.x + group.width > range->GetLayoutRect().width)
+    if (state.searching && group.x + group.width > range->GetLayoutRect().width - range->GetLayout().paddingEdges.z)
     {
         ShowSection(*buttons, false);
         ShowSection(*view.scopeDropdown, true);

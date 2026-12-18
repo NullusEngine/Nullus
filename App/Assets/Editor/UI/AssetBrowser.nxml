@@ -2,58 +2,61 @@
 <NXML xmlns:ui="nullus:ui">
   <style src="AssetBrowser.nss" />
   <ui:VisualElement name="assets-root" class="editor-surface asset-browser" layout-clip-children="true">
-    <ui:ScrollView name="folders" class="ab-folders" />
-    <ui:VisualElement name="sidebar-splitter" class="editor-splitter ab-splitter" />
-    <ui:VisualElement name="browser-content" class="ab-content" layout-clip-children="true">
-      <ui:VisualElement name="browser-toolbar" class="ab-row ab-toolbar" layout-clip-children="true">
-        <ui:Button name="create-menu" class="editor-control editor-inspector-foldout-button ab-tool" tooltip="Create">
-          <ui:Image name="create-menu-icon" class="ab-icon" />
-        </ui:Button>
-        <ui:VisualElement name="search-column" class="ab-search-column">
-          <ui:VisualElement name="search-box" class="ab-search-box" layout-clip-children="true">
-            <ui:Image name="search-icon" class="ab-small-icon" />
-            <ui:TextField name="search" class="ab-search-input" />
-            <ui:Button name="clear-search" class="editor-control editor-inspector-foldout-button ab-clear" tooltip="Clear Search">
-              <ui:Image name="clear-search-icon" class="ab-small-icon" />
-            </ui:Button>
+    <ui:VisualElement name="browser-toolbar" class="ab-toolbar" layout-clip-children="true">
+      <ui:Button name="create-menu" class="editor-control ab-tool ab-create" tooltip="Create">
+        <ui:Image name="create-menu-icon" class="ab-icon" />
+        <ui:Image name="create-menu-caret" class="ab-caret" />
+      </ui:Button>
+      <ui:VisualElement name="search-column" class="ab-search-column">
+        <ui:VisualElement name="search-box" class="ab-search-box" layout-clip-children="true">
+          <ui:Image name="search-icon" class="ab-small-icon" />
+          <ui:TextField name="search" class="ab-search-input" />
+          <ui:Button name="clear-search" class="editor-control ab-clear" tooltip="Clear Search">
+            <ui:Image name="clear-search-icon" class="ab-small-icon" />
+          </ui:Button>
+        </ui:VisualElement>
+      </ui:VisualElement>
+      <ui:Button name="type-filter" class="editor-control ab-tool" tooltip="Search by Type">
+        <ui:Image name="type-filter-icon" class="ab-icon" />
+      </ui:Button>
+      <ui:Button name="label-filter" class="editor-control ab-tool" tooltip="Search by Label">
+        <ui:Image name="label-filter-icon" class="ab-icon" />
+      </ui:Button>
+      <ui:Button name="save-search" class="editor-control ab-tool" tooltip="Save Search">
+        <ui:Image name="save-search-icon" class="ab-icon" />
+      </ui:Button>
+    </ui:VisualElement>
+    <ui:VisualElement name="browser-body" class="ab-body" layout-clip-children="true">
+      <ui:ScrollView name="folders" class="ab-folders" />
+      <ui:VisualElement name="sidebar-splitter" class="ab-splitter" />
+      <ui:VisualElement name="browser-content" class="ab-content" layout-clip-children="true">
+        <ui:VisualElement name="breadcrumbs" class="ab-row ab-breadcrumbs" layout-clip-children="true" />
+        <ui:VisualElement name="search-range" class="ab-row ab-range">
+          <ui:Label name="search-scope-label" text="Search:" class="editor-breadcrumb-current ab-range-label" />
+          <ui:VisualElement name="search-buttons" class="ab-scope-buttons">
+            <ui:Button name="scope-all" text="All" class="editor-control ab-scope ab-scope-all" />
+            <ui:Button name="scope-packages" text="In Packages" class="editor-control ab-scope ab-scope-packages" />
+            <ui:Button name="scope-assets" text="In Assets" class="editor-control ab-scope ab-scope-assets" />
+            <ui:Button name="scope-folder" text="Selected Folder" class="editor-control ab-scope ab-scope-folder" />
           </ui:VisualElement>
+          <ui:Dropdown name="search-scope" class="editor-flat-tool ab-scope-dropdown" />
         </ui:VisualElement>
-        <ui:Button name="type-filter" class="editor-control editor-flat-tool ab-tool" tooltip="Search by Type">
-          <ui:Image name="type-filter-icon" class="ab-icon" />
-        </ui:Button>
-        <ui:Button name="label-filter" class="editor-control editor-flat-tool ab-tool" tooltip="Search by Label">
-          <ui:Image name="label-filter-icon" class="ab-icon" />
-        </ui:Button>
-        <ui:Button name="save-search" class="editor-control editor-inspector-foldout-button ab-tool" tooltip="Save Search">
-          <ui:Image name="save-search-icon" class="ab-icon" />
-        </ui:Button>
-      </ui:VisualElement>
-      <ui:VisualElement name="breadcrumbs" class="ab-row" layout-clip-children="true" />
-      <ui:VisualElement name="search-range" class="ab-row ab-range">
-        <ui:Label name="search-scope-label" text="Search:" class="editor-breadcrumb-current ab-range-label" />
-        <ui:VisualElement name="search-buttons" class="ab-scope-buttons">
-          <ui:Button name="scope-all" text="All" class="editor-control editor-flat-tool ab-scope-all" />
-          <ui:Button name="scope-packages" text="In Packages" class="editor-control editor-flat-tool ab-scope-packages" />
-          <ui:Button name="scope-assets" text="In Assets" class="editor-control editor-flat-tool ab-scope-assets" />
-          <ui:Button name="scope-folder" text="Selected Folder" class="editor-control editor-flat-tool ab-scope-folder" />
+        <ui:VisualElement name="name-editor" class="ab-row ab-name-editor" layout-clip-children="true">
+          <ui:TextField name="asset-name" class="editor-search ab-name" />
+          <ui:Button name="accept-name" class="editor-control ab-confirm" text="Apply" />
+          <ui:Button name="cancel-name" class="editor-control ab-confirm" text="Cancel" />
         </ui:VisualElement>
-        <ui:Dropdown name="search-scope" class="editor-flat-tool ab-scope-dropdown" />
-      </ui:VisualElement>
-      <ui:VisualElement name="name-editor" class="ab-row ab-name-editor" layout-clip-children="true">
-        <ui:TextField name="asset-name" class="editor-search ab-name" />
-        <ui:Button name="accept-name" class="editor-control ab-confirm" text="Apply" />
-        <ui:Button name="cancel-name" class="editor-control ab-confirm" text="Cancel" />
-      </ui:VisualElement>
-      <ui:VisualElement name="asset-viewport" class="ab-viewport" layout-clip-children="true">
-        <ui:VisualElement name="asset-grid" class="ab-grid" layout-clip-children="true" />
-        <ui:Scrollbar name="grid-scrollbar" class="ab-scrollbar" />
-      </ui:VisualElement>
-      <ui:VisualElement name="bottom-bar" class="ab-footer" layout-clip-children="true">
-        <ui:VisualElement name="path-segments" class="ab-path-segments" layout-clip-children="true" />
-        <ui:VisualElement name="path-row" class="ab-path-row">
-          <ui:Image name="selected-path-icon" class="ab-icon" />
-          <ui:Label name="selected-path" class="ab-path-label" layout-clip-children="true" />
-          <ui:Slider name="icon-size" class="ab-size" />
+        <ui:VisualElement name="asset-viewport" class="ab-viewport" layout-clip-children="true">
+          <ui:VisualElement name="asset-grid" class="ab-grid" layout-clip-children="true" />
+          <ui:Scrollbar name="grid-scrollbar" class="ab-scrollbar" />
+        </ui:VisualElement>
+        <ui:VisualElement name="bottom-bar" class="ab-footer" layout-clip-children="true">
+          <ui:VisualElement name="path-segments" class="ab-path-segments" layout-clip-children="true" />
+          <ui:VisualElement name="path-row" class="ab-path-row">
+            <ui:Image name="selected-path-icon" class="ab-icon" />
+            <ui:Label name="selected-path" class="ab-path-label" layout-clip-children="true" />
+            <ui:Slider name="icon-size" class="ab-size" />
+          </ui:VisualElement>
         </ui:VisualElement>
       </ui:VisualElement>
     </ui:VisualElement>

@@ -13,6 +13,7 @@
 #include <UI/Core/IdentityScope.h>
 #include <UI/Core/VisualPanel.h>
 #include <UI/Events/UIInputRouter.h>
+#include <UI/Styling/UIStyleSheet.h>
 
 namespace NLS::Tests
 {
@@ -42,14 +43,23 @@ TEST_F(AssetBrowserLayoutTests, SplitterMovesContentAndKeepsBothViewportsClipped
     auto initial = layout.Instantiate({}, {1000, 400});
     auto resized = layout.Instantiate({.sidebarWidth = 330}, {1000, 400});
     ASSERT_TRUE(initial.root && resized.root);
-    EXPECT_FLOAT_EQ(initial.folders->GetViewExtent().x, 225.0f);
+    const auto* toolbarElement = resized.root->FindByName("browser-toolbar");
+    ASSERT_NE(toolbarElement, nullptr);
+    const auto toolbar = BoundsInPanel(*toolbarElement);
+    const auto folders = BoundsInPanel(*resized.folders);
+    EXPECT_FLOAT_EQ(toolbar.x, 0.0f);
+    EXPECT_FLOAT_EQ(toolbar.width, 1000.0f);
+    EXPECT_FLOAT_EQ(folders.y, toolbar.y + toolbar.height);
+    EXPECT_FLOAT_EQ(folders.y + folders.height, 400.0f);
+    EXPECT_LT(BoundsInPanel(*resized.create).x, folders.width);
+    EXPECT_FLOAT_EQ(BoundsInPanel(*initial.search).x, BoundsInPanel(*resized.search).x);
+    EXPECT_FLOAT_EQ(initial.folders->GetViewExtent().x, 204.0f);
     EXPECT_FLOAT_EQ(resized.folders->GetViewExtent().x, 330.0f);
-    EXPECT_FLOAT_EQ(resized.folders->GetViewExtent().y, 400.0f);
     const auto splitter = BoundsInPanel(*resized.splitter);
     const auto grid = BoundsInPanel(*resized.grid);
     EXPECT_FLOAT_EQ(splitter.x, resized.folders->GetViewExtent().x);
     EXPECT_FLOAT_EQ(splitter.x + splitter.width, grid.x);
-    EXPECT_FLOAT_EQ(initial.grid->GetLayoutRect().width - grid.width, 105.0f);
+    EXPECT_FLOAT_EQ(initial.grid->GetLayoutRect().width - grid.width, folders.width - initial.folders->GetViewExtent().x);
     EXPECT_EQ(resized.root->HitTest({splitter.x + 1, 100}), resized.splitter);
     EXPECT_EQ(resized.root->HitTest({grid.x + 1, grid.y + 1}), resized.grid);
     EXPECT_TRUE(resized.grid->GetLayout().clipChildren);
@@ -118,7 +128,8 @@ TEST_F(AssetBrowserLayoutTests, ToolbarAdaptsToMinimumPanelWidthAndWideWindows)
             EXPECT_LE(bounds.x + bounds.width, width);
             right = bounds.x + bounds.width;
         }
-        EXPECT_LE(view.search->GetLayoutRect().width, 420.0f);
+        EXPECT_GE(view.search->GetLayoutRect().width, 54.0f);
+        EXPECT_LE(view.search->GetLayoutRect().width, 320.0f);
     }
 }
 
@@ -169,22 +180,52 @@ TEST_F(AssetBrowserLayoutTests, LongFooterPathIsClippedBeforeTheSizeSlider)
     EXPECT_TRUE(view.pathLabel->GetLayout().clipChildren);
 }
 
-TEST_F(AssetBrowserLayoutTests, EditorThemeChangesColoursWithoutChangingLayout)
+TEST_F(AssetBrowserLayoutTests, BrowserMatchesEditorSurfacesInBothThemesWithoutChangingLayout)
 {
     struct RestoreTheme
     {
         Editor::EditorThemeKind original = Editor::GetEditorThemeKind();
         ~RestoreTheme() { Editor::SetEditorThemeKind(original); }
     } restore;
-    Editor::SetEditorThemeKind(Editor::EditorThemeKind::Dark);
-    (void)layout.ResolveStyles(Editor::GetEditorNSSTheme());
-    auto dark = layout.Instantiate({}, {800, 360});
-    ASSERT_TRUE(dark.root);
+    const auto checkTheme = [&](Editor::EditorThemeKind kind, const Editor::AssetBrowserView& view)
+    {
+        SCOPED_TRACE(static_cast<int>(kind));
+        ASSERT_TRUE(view.root);
+        const auto* toolbar = view.root->FindByName("browser-toolbar");
+        const auto* searchBox = view.root->FindByName("search-box");
+        ASSERT_NE(toolbar, nullptr);
+        ASSERT_NE(searchBox, nullptr);
 
-    Editor::SetEditorThemeKind(Editor::EditorThemeKind::Light);
-    (void)layout.ResolveStyles(Editor::GetEditorNSSTheme());
-    auto light = layout.Instantiate({}, {800, 360});
-    ASSERT_TRUE(light.root);
+        const auto theme = Editor::GetEditorNSSTheme();
+        UI::UIElement panel(UI::UIElementType::Panel, "reference-panel");
+        panel.AddClass("editor-surface");
+        UI::UIElement topbar(UI::UIElementType::Panel, "reference-toolbar");
+        topbar.AddClass("editor-topbar");
+        UI::TextField search("reference-search");
+        search.AddClass("editor-search");
+        const auto background = theme->Resolve(panel).backgroundColor;
+        EXPECT_EQ(view.root->GetStyle().backgroundColor, background);
+        EXPECT_EQ(view.folders->GetStyle().backgroundColor, background);
+        for (auto* node = view.grid; node != nullptr; node = node->GetParent())
+        {
+            SCOPED_TRACE(node->GetName());
+            const auto color = node->GetStyle().backgroundColor;
+            EXPECT_TRUE(color.a == 0.0f || color == background);
+        }
+        EXPECT_EQ(toolbar->GetStyle().backgroundColor, theme->Resolve(topbar).backgroundColor);
+        EXPECT_EQ(searchBox->GetStyle().backgroundColor, theme->Resolve(search).backgroundColor);
+    };
+    const auto createView = [&](Editor::EditorThemeKind kind)
+    {
+        Editor::SetEditorThemeKind(kind);
+        (void)layout.ResolveStyles(Editor::GetEditorNSSTheme());
+        auto view = layout.Instantiate({}, {800, 360});
+        checkTheme(kind, view);
+        return view;
+    };
+    auto dark = createView(Editor::EditorThemeKind::Dark);
+    auto light = createView(Editor::EditorThemeKind::Light);
+    ASSERT_TRUE(dark.root && light.root);
     EXPECT_NE(dark.root->GetStyle().backgroundColor, light.root->GetStyle().backgroundColor);
     EXPECT_FLOAT_EQ(dark.grid->GetLayoutRect().width, light.grid->GetLayoutRect().width);
     EXPECT_FLOAT_EQ(dark.grid->GetLayoutRect().height, light.grid->GetLayoutRect().height);

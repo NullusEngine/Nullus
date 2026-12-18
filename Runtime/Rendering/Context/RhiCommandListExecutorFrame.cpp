@@ -5173,7 +5173,64 @@ namespace NLS::Render
         if (pendingUploads.empty())
             return 0u;
 
+        constexpr size_t kBatchCount = 8u;
+        constexpr size_t kBatchBytes = 1024u * 1024u;
         size_t recordedCount = 0u;
+        size_t batchBytes = 0u;
+        Render::UploadBatchRequest batch;
+        batch.completionFence = frameContext.frameFence;
+        batch.requireRecordedBackendWork = true;
+        std::vector<DriverImpl::RecordedUiRgba8TextureUpload> records;
+        const auto submit = [&](const Render::UploadBatchRequest& uploads, size_t bytes)
+        {
+            ScopedArtifactTelemetry telemetry{
+                ::NLS::Core::ArtifactLoadTelemetryStage::ThumbnailTextureUploadSubmit,
+                std::chrono::steady_clock::now(),
+                bytes,
+                uploads.debugName};
+            return frameContext.uploadContext->SubmitUploadBatch(commandBuffer, uploads);
+        };
+        const auto flush = [&]
+        {
+            if (records.empty())
+                return;
+            batch.debugName = records.size() == 1u ? records.front().debugName : "UiTextureUploadBatch";
+            const auto result = submit(batch, batchBytes);
+            const bool retryIndividually = !result.accepted && !result.recordedBackendWork && records.size() > 1u;
+            for (size_t index = 0; index < records.size(); ++index)
+            {
+                auto& record = records[index];
+                auto outcome = result;
+                if (retryIndividually)
+                {
+                    // Validation and staging reject a whole batch before recording. Isolate the failing item.
+                    Render::UploadBatchRequest single;
+                    single.completionFence = batch.completionFence;
+                    single.requireRecordedBackendWork = true;
+                    single.debugName = record.debugName;
+                    single.textureUploads.push_back(std::move(batch.textureUploads[index]));
+                    outcome = submit(single, single.textureUploads.front().dataSize);
+                }
+                if (!outcome.accepted)
+                {
+                    if (outcome.diagnostic.empty())
+                        outcome.diagnostic = "failed to record UI RGBA8 texture upload";
+                    DriverImpl::CompletedUiRgba8TextureUpload failure;
+                    failure.width = record.width;
+                    failure.height = record.height;
+                    failure.diagnostic = std::move(outcome.diagnostic);
+                    publishResult(record.requestId, record.byteCount, record.debugName, std::move(failure));
+                    continue;
+                }
+                record.completion = std::move(outcome.completion);
+                std::lock_guard lock(impl.pendingUiRgba8TextureUploadMutex);
+                impl.recordedUiRgba8TextureUploads.push_back(std::move(record));
+                ++recordedCount;
+            }
+            batch.textureUploads.clear();
+            records.clear();
+            batchBytes = 0u;
+        };
         for (auto& request : pendingUploads)
         {
             const auto* formatDescriptor = Render::GetTextureFormatDescriptor(request.format);
@@ -5191,11 +5248,8 @@ namespace NLS::Render
             const uint32_t sourceSlicePitch = request.slicePitch != 0u
                 ? request.slicePitch
                 : formatSlicePitch;
-            const uint32_t sourceRowCount = formatDescriptor != nullptr &&
-                formatDescriptor->blockHeight != 0u
-                ? (request.height + formatDescriptor->blockHeight - 1u) /
-                    formatDescriptor->blockHeight
-                : request.height;
+            const uint32_t blockHeight = formatDescriptor ? (std::max)(1u, static_cast<uint32_t>(formatDescriptor->blockHeight)) : 1u;
+            const auto sourceRowCount = static_cast<uint32_t>((uint64_t{request.height} + blockHeight - 1u) / blockHeight);
             const size_t expectedBytes = static_cast<size_t>(sourceSlicePitch);
             const std::string debugName = request.debugName.empty()
                 ? "UiRgba8TextureUpload"
@@ -5203,13 +5257,12 @@ namespace NLS::Render
             const bool atlasUpload = !request.atlasPageKey.empty();
             const uint32_t textureWidth = atlasUpload ? request.atlasPageSize : request.width;
             const uint32_t textureHeight = atlasUpload ? request.atlasPageSize : request.height;
-            if (formatDescriptor == nullptr ||
-                formatRowPitch == 0u ||
-                formatSlicePitch == 0u ||
-                sourceRowPitch < formatRowPitch ||
-                sourceSlicePitch < sourceRowPitch * sourceRowCount ||
-                request.rgbaPixels.size() < sourceSlicePitch ||
-                expectedBytes == 0u)
+            const bool invalidFormat = !formatDescriptor || !formatRowPitch || !formatSlicePitch;
+            const bool truncated = sourceRowPitch < formatRowPitch || request.rgbaPixels.size() < sourceSlicePitch;
+            const bool invalidSlice = sourceSlicePitch < static_cast<uint64_t>(sourceRowPitch) * sourceRowCount;
+            const bool rowOverflow = sourceRowPitch > UINT32_MAX - (kDx12TextureRowPitchAlignment - 1u);
+            const bool sliceOverflow = static_cast<uint64_t>(AlignTextureUploadPitch(sourceRowPitch)) * sourceRowCount > UINT32_MAX;
+            if (invalidFormat || truncated || invalidSlice || rowOverflow || sliceOverflow || !expectedBytes)
             {
                 publishResult(request.requestId, expectedBytes, debugName, {
                     false,
@@ -5372,7 +5425,6 @@ namespace NLS::Render
             }
             uint32_t uploadRowPitch = 0u;
             size_t uploadBytes = 0u;
-            std::vector<uint8_t> uploadPixels;
             {
                 ScopedArtifactTelemetry preparePixelsTelemetry {
                     ::NLS::Core::ArtifactLoadTelemetryStage::ThumbnailTextureUploadPreparePixels,
@@ -5383,13 +5435,17 @@ namespace NLS::Render
 
                 uploadRowPitch = AlignTextureUploadPitch(sourceRowPitch);
                 uploadBytes = static_cast<size_t>(uploadRowPitch) * sourceRowCount;
-                uploadPixels.resize(uploadBytes, 0u);
-                for (uint32_t row = 0u; row < sourceRowCount; ++row)
+                if (uploadRowPitch != sourceRowPitch)
                 {
-                    std::memcpy(
-                        uploadPixels.data() + static_cast<size_t>(row) * uploadRowPitch,
-                        request.rgbaPixels.data() + static_cast<size_t>(row) * sourceRowPitch,
-                        sourceRowPitch);
+                    std::vector<uint8_t> aligned(uploadBytes);
+                    for (uint32_t row = 0u; row < sourceRowCount; ++row)
+                    {
+                        std::memcpy(
+                            aligned.data() + static_cast<size_t>(row) * uploadRowPitch,
+                            request.rgbaPixels.data() + static_cast<size_t>(row) * sourceRowPitch,
+                            sourceRowPitch);
+                    }
+                    request.rgbaPixels = std::move(aligned);
                 }
             }
 
@@ -5425,8 +5481,8 @@ namespace NLS::Render
 
             Render::UploadTextureRequest uploadRequest;
             uploadRequest.destination = texture;
-            uploadRequest.data = uploadPixels.data();
-            uploadRequest.dataSize = uploadPixels.size();
+            uploadRequest.data = request.rgbaPixels.data();
+            uploadRequest.dataSize = uploadBytes;
             uploadRequest.mipLevel = 0u;
             uploadRequest.arrayLayer = 0u;
             uploadRequest.rowPitch = uploadRowPitch;
@@ -5443,54 +5499,18 @@ namespace NLS::Render
                     : Render::RHIOffset3D {});
             uploadRequest.extent = { request.width, request.height, 1u };
             uploadRequest.debugName = debugName;
-            Render::UploadBatchRequest uploadBatchRequest;
-            uploadBatchRequest.textureUploads.push_back(uploadRequest);
-            uploadBatchRequest.completionFence = frameContext.frameFence;
-            uploadBatchRequest.requireRecordedBackendWork = true;
-            uploadBatchRequest.debugName = debugName;
-            Render::UploadBatchSubmission uploadResult;
-            {
-                ScopedArtifactTelemetry submitTelemetry {
-                    ::NLS::Core::ArtifactLoadTelemetryStage::ThumbnailTextureUploadSubmit,
-                    std::chrono::steady_clock::now(),
-                    uploadBytes,
-                    debugName
-                };
-                uploadResult = frameContext.uploadContext->SubmitUploadBatch(
-                    commandBuffer,
-                    uploadBatchRequest);
-            }
-            if (!uploadResult.accepted)
-            {
-                publishResult(request.requestId, expectedBytes, debugName, {
-                    false,
-                    nullptr,
-                    nullptr,
-                    textureWidth,
-                    textureHeight,
-                    uploadResult.diagnostic.empty()
-                        ? "failed to record UI RGBA8 texture upload"
-                        : uploadResult.diagnostic
-                });
-                continue;
-            }
-
-            {
-                std::lock_guard lock(impl.pendingUiRgba8TextureUploadMutex);
-                impl.recordedUiRgba8TextureUploads.push_back({
-                    request.requestId,
-                    std::move(texture),
-                    std::move(textureView),
-                    std::move(uploadResult.completion),
-                    request.width,
-                    request.height,
-                    expectedBytes,
-                    debugName
-                });
-            }
-            ++recordedCount;
+            const bool standalone = !atlasUpload && !request.targetTexture;
+            const bool batchable = standalone && request.format == Render::TextureFormat::RGBA8 && uploadBytes <= kBatchBytes;
+            if (!batchable || uploadBytes > kBatchBytes - batchBytes)
+                flush();
+            // The pending vector owns the pixels until the batch has been recorded.
+            batch.textureUploads.push_back(std::move(uploadRequest));
+            records.push_back({request.requestId, std::move(texture), std::move(textureView), {}, request.width, request.height, expectedBytes, debugName});
+            batchBytes += uploadBytes;
+            if (!batchable || records.size() == kBatchCount)
+                flush();
         }
-
+        flush();
         return recordedCount;
     }
 

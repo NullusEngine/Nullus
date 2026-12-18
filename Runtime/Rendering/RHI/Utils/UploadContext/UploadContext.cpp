@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <numeric>
 #include <cstring>
 #include <vector>
 
@@ -88,6 +89,7 @@ namespace NLS::Render
             std::shared_ptr<RHIBuffer> staging;
             uint32_t rowPitch = 0;
             uint32_t slicePitch = 0;
+            size_t bufferOffset = 0u;
         };
 
         std::string MemoryUsageName(const MemoryUsage memoryUsage)
@@ -456,17 +458,26 @@ namespace NLS::Render
 
                 std::vector<PreparedTextureUpload> preparedTextureUploads;
                 preparedTextureUploads.reserve(request.textureUploads.size());
-                for (size_t index = 0u; index < request.textureUploads.size(); ++index)
+                std::vector<uint8_t> packed;
+                size_t groupStart = 0u;
+                for (const auto& texture : request.textureUploads)
                 {
-                    if (!PrepareTextureUpload(request.textureUploads[index], request.debugName, index, submission, preparedTextureUploads))
+                    if (!PrepareTextureUpload(texture, request.debugName, submission, preparedTextureUploads, packed, groupStart))
                         return submission;
                 }
+                if (!StageTextureGroup(request.debugName, groupStart, submission, preparedTextureUploads, packed))
+                    return submission;
 
                 for (auto& preparedUpload : preparedBufferUploads)
                     RecordBufferUpload(commandBuffer, preparedUpload);
 
-                for (auto& preparedUpload : preparedTextureUploads)
-                    RecordTextureUpload(commandBuffer, preparedUpload);
+                for (size_t index = 0; index < preparedTextureUploads.size(); ++index)
+                {
+                    auto& upload = preparedTextureUploads[index];
+                    RecordTextureUpload(commandBuffer, upload);
+                    if (index + 1u == preparedTextureUploads.size() || preparedTextureUploads[index + 1u].staging != upload.staging)
+                        RetireStagingBuffer(std::move(upload.staging));
+                }
 
                 submission.diagnostic = "UploadBatch " + request.debugName + " recorded backend upload work";
                 submission.completion = BuildCompletionToken(request, submission.diagnostic);
@@ -574,12 +585,15 @@ namespace NLS::Render
                 return true;
             }
 
+            static constexpr size_t kMaxSharedTextureBytes = 1024u * 1024u;
+
             bool PrepareTextureUpload(
                 const UploadTextureRequest& request,
                 const std::string& batchName,
-                size_t index,
                 UploadBatchSubmission& submission,
-                std::vector<PreparedTextureUpload>& preparedUploads)
+                std::vector<PreparedTextureUpload>& preparedUploads,
+                std::vector<uint8_t>& packed,
+                size_t& groupStart)
             {
                 TextureUploadRegionLayout layout;
                 std::string error;
@@ -590,30 +604,57 @@ namespace NLS::Render
                 const uint64_t rowAlignment = (std::max)(m_backend->TextureRowAlignment(), 1u);
                 const uint64_t sliceAlignment = (std::max)(m_backend->TextureSliceAlignment(), 1u);
                 const uint64_t nativeRow = (uint64_t(layout.rowBytes) + rowAlignment - 1) / rowAlignment * rowAlignment;
-                const uint64_t nativeSlice = (nativeRow * layout.rows + sliceAlignment - 1) / sliceAlignment * sliceAlignment;
-                if (nativeSlice > UINT32_MAX || nativeSlice * request.extent.depth > SIZE_MAX)
+                if (nativeRow > UINT32_MAX)
                     return FailSubmission(submission, "Texture upload staging size overflow");
-                std::vector<uint8_t> packed(static_cast<size_t>(nativeSlice * request.extent.depth));
+                const uint64_t nativeSlice = (nativeRow * layout.rows + sliceAlignment - 1) / sliceAlignment * sliceAlignment;
+                if (nativeSlice > UINT32_MAX)
+                    return FailSubmission(submission, "Texture upload staging size overflow");
+
+                // Grouped RGBA8 copies start at a texel boundary and satisfy the backend's placement alignment.
+                const uint64_t placement = std::lcm(sliceAlignment, uint64_t{4});
+                const uint64_t bytes = nativeSlice * request.extent.depth;
+                if (bytes > SIZE_MAX)
+                    return FailSubmission(submission, "Texture upload staging size overflow");
+                const bool share = request.destination->GetDesc().format == TextureFormat::RGBA8 && bytes <= kMaxSharedTextureBytes;
+                uint64_t offset = (packed.size() + placement - 1u) / placement * placement;
+                if (!packed.empty() && (!share || offset > kMaxSharedTextureBytes - bytes))
+                {
+                    if (!StageTextureGroup(batchName, groupStart, submission, preparedUploads, packed))
+                        return false;
+                    offset = 0u;
+                }
+                packed.resize(static_cast<size_t>(offset + bytes));
                 const auto* source = static_cast<const uint8_t*>(request.data);
                 for (uint32_t z = 0; z < request.extent.depth; ++z)
                     for (uint32_t y = 0; y < layout.rows; ++y)
-                        std::memcpy(packed.data() + z * nativeSlice + y * nativeRow,
-                            source + uint64_t(z) * layout.slicePitch + uint64_t(y) * layout.rowPitch,
-                            layout.rowBytes);
+                        std::memcpy(packed.data() + offset + z * nativeSlice + y * nativeRow,
+                                    source + uint64_t(z) * layout.slicePitch + uint64_t(y) * layout.rowPitch,
+                                    layout.rowBytes);
+                preparedUploads.push_back({&request, {}, static_cast<uint32_t>(nativeRow), static_cast<uint32_t>(nativeSlice), static_cast<size_t>(offset)});
+                return share || StageTextureGroup(batchName, groupStart, submission, preparedUploads, packed);
+            }
+
+            bool StageTextureGroup(
+                const std::string& batchName,
+                size_t& first,
+                UploadBatchSubmission& submission,
+                std::vector<PreparedTextureUpload>& uploads,
+                std::vector<uint8_t>& packed)
+            {
+                if (packed.empty())
+                    return true;
+
+                const auto& name = uploads[first].request->debugName;
                 auto staging = m_backend->CreateStagingBuffer(
                     packed.data(),
                     packed.size(),
-                    request.debugName.empty() ? batchName + "TextureUpload" + std::to_string(index) : request.debugName);
-                if (staging == nullptr)
-                {
-                    return FailSubmission(
-                        submission,
-                        "UploadBatch " + batchName + " textureUploads[" + std::to_string(index) +
-                        "]: backend failed to create staging buffer");
-                }
-
-                preparedUploads.push_back({ &request, std::move(staging),
-                    static_cast<uint32_t>(nativeRow), static_cast<uint32_t>(nativeSlice) });
+                    name.empty() ? batchName + "TextureUpload" + std::to_string(first) : name);
+                if (!staging)
+                    return FailSubmission(submission, "UploadBatch " + batchName + " textureUploads[" + std::to_string(first) + "]: backend failed to create staging buffer");
+                for (size_t index = first; index < uploads.size(); ++index)
+                    uploads[index].staging = staging;
+                first = uploads.size();
+                packed.clear();
                 return true;
             }
 
@@ -644,7 +685,7 @@ namespace NLS::Render
                 RHIBufferToTextureCopyDesc copyDesc;
                 copyDesc.source = preparedUpload.staging;
                 copyDesc.destination = request.destination;
-                copyDesc.bufferOffset = 0u;
+                copyDesc.bufferOffset = preparedUpload.bufferOffset;
                 copyDesc.mipLevel = request.mipLevel;
                 copyDesc.arrayLayer = request.arrayLayer;
                 copyDesc.textureOffset = request.textureOffset;
@@ -654,7 +695,6 @@ namespace NLS::Render
                 commandBuffer.CopyBufferToTexture(copyDesc);
 
                 commandBuffer.Barrier(BuildTextureBarrier(request.destination, ResourceState::CopyDst, afterState));
-                RetireStagingBuffer(std::move(preparedUpload.staging));
             }
 
             bool FailSubmission(UploadBatchSubmission& submission, std::string diagnostic)

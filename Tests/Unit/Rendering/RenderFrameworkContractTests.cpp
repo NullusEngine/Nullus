@@ -1510,6 +1510,63 @@ TEST(RenderFrameworkContractTests, UiRgba8TextureUploadUsesActiveUiCommandBuffer
     EXPECT_EQ(completed->second.height, 1u);
 }
 
+TEST(RenderFrameworkContractTests, UiRgba8TextureUploadsShareSubmissionAndCancelIndependently)
+{
+    using namespace NLS::Render;
+    DriverImpl impl;
+    impl.explicitDevice = std::make_shared<ContractDevice>();
+    impl.pendingUiRgba8TextureUploads.push_back({1u, 1u, 1u, {1, 2, 3, 4}, "first"});
+    impl.pendingUiRgba8TextureUploads.push_back({2u, 2u, 1u, {5, 6, 7, 8, 9, 10, 11, 12}, "second"});
+    auto uploads = std::make_shared<ContractUploadContext>();
+    auto completion = std::make_shared<ContractCompletionToken>(RHICompletionStatus{RHICompletionStatusCode::Pending, {}});
+    uploads->nextBatchSubmission.accepted = true;
+    uploads->nextBatchSubmission.acceptedTextureUploads = 2u;
+    uploads->nextBatchSubmission.completion = completion;
+    RHIFrameContext frame;
+    frame.uploadContext = uploads;
+    frame.frameFence = std::make_shared<ContractFence>();
+    ContractCommandBuffer commands;
+    ASSERT_EQ(Detail::RecordPendingUiRgba8TextureUploads(impl, frame, commands), 2u);
+    EXPECT_EQ(uploads->submitBatchCalls, 1u);
+    EXPECT_EQ(uploads->lastBatchTextureUploadCount, 2u);
+    impl.canceledUiRgba8TextureUploadRequestIds.insert(1u);
+    EXPECT_EQ(Detail::RecordPendingUiRgba8TextureUploads(impl, frame, commands), 0u);
+    EXPECT_EQ(impl.recordedUiRgba8TextureUploads.size(), 2u);
+    EXPECT_TRUE(impl.completedUiRgba8TextureUploads.empty());
+    completion->SetStatus({RHICompletionStatusCode::Success, {}});
+    EXPECT_EQ(Detail::RecordPendingUiRgba8TextureUploads(impl, frame, commands), 0u);
+    ASSERT_EQ(impl.completedUiRgba8TextureUploads.size(), 1u);
+    EXPECT_TRUE(impl.completedUiRgba8TextureUploads.at(2u).success);
+    EXPECT_EQ(impl.completedUiRgba8TextureUploads.at(2u).width, 2u);
+    EXPECT_TRUE(impl.canceledUiRgba8TextureUploadRequestIds.empty());
+}
+
+TEST(RenderFrameworkContractTests, UiUploadBatchRejectionIsolatesTheFailedTexture)
+{
+    using namespace NLS::Render;
+    DriverImpl impl;
+    impl.explicitDevice = std::make_shared<ContractDevice>();
+    impl.pendingUiRgba8TextureUploads.push_back({11u, 1u, 1u, {1, 2, 3, 4}, "accepted"});
+    impl.pendingUiRgba8TextureUploads.push_back({12u, 2u, 1u, {5, 6, 7, 8, 9, 10, 11, 12}, "rejected"});
+    auto uploads = std::make_shared<ContractUploadContext>();
+    uploads->onSubmitTexture = [&]
+    {
+        uploads->nextBatchSubmission.accepted = uploads->lastBatchTextureUploadCount == 1u && uploads->lastTextureExtent.width == 1u;
+        uploads->nextBatchSubmission.diagnostic = "staging rejected";
+    };
+    RHIFrameContext frame;
+    frame.uploadContext = uploads;
+    frame.frameFence = std::make_shared<ContractFence>();
+    ContractCommandBuffer commands;
+    ASSERT_EQ(Detail::RecordPendingUiRgba8TextureUploads(impl, frame, commands), 1u);
+    EXPECT_EQ(uploads->submitBatchCalls, 3u);
+    ASSERT_EQ(impl.recordedUiRgba8TextureUploads.size(), 1u);
+    EXPECT_EQ(impl.recordedUiRgba8TextureUploads.front().requestId, 11u);
+    ASSERT_EQ(impl.completedUiRgba8TextureUploads.size(), 1u);
+    EXPECT_FALSE(impl.completedUiRgba8TextureUploads.at(12u).success);
+    EXPECT_EQ(impl.completedUiRgba8TextureUploads.at(12u).diagnostic, "staging rejected");
+}
+
 TEST(RenderFrameworkContractTests, UiRgba8TextureUploadReportsFailedCompletion)
 {
     using namespace NLS::Render;

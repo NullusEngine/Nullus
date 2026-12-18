@@ -6760,6 +6760,30 @@ bool StoreSuppliedAssetThumbnail(const AssetThumbnailRequest& request, const Ass
     return result.status == AssetThumbnailServiceStatus::Fresh;
 }
 
+bool AssetThumbnailServiceResult::IsProgressOnlyUpdateFor(const AssetThumbnailServiceResult& previous) const
+{
+    const auto isLoading = [](const AssetThumbnailServiceResult& result)
+    {
+        if (result.status != AssetThumbnailServiceStatus::Pending || result.presentationState != ThumbnailPresentationState::Loading)
+            return false;
+        if (result.revokeGpuTexture || result.gpuTexture.IsValid() || result.retainedGpuPresentation || result.retainedImage)
+            return false;
+        return result.cacheEntry && IsPendingThumbnailPreviewResourcesDiagnostic(result.diagnostic);
+    };
+    if (!isLoading(*this) || !isLoading(previous))
+        return false;
+
+    const bool sameRequest = requestRevision != 0u && requestRevision == previous.requestRevision && requestSessionId == previous.requestSessionId;
+    const bool samePresentation = !presentationKey.empty() && presentationKey == previous.presentationKey;
+    if (!sameRequest || !samePresentation || cacheEntry->cacheKey.empty() || cacheEntry->cacheKey != previous.cacheEntry->cacheKey)
+        return false;
+
+    const bool sameSource = requestKind == previous.requestKind && sourceAssetPath == previous.sourceAssetPath && subAssetKey == previous.subAssetKey;
+    const bool sameResident = residentPreviewRevision == previous.residentPreviewRevision && residentPreviewPartial == previous.residentPreviewPartial;
+    const bool sameTile = imagePath == previous.imagePath && fallbackIcon == previous.fallbackIcon && refreshPending == previous.refreshPending;
+    return sameSource && sameResident && sameTile;
+}
+
 bool PromoteAssetThumbnailResultFromPresentationIndex(
     const AssetThumbnailRequest& request,
     AssetThumbnailServiceResult& result)

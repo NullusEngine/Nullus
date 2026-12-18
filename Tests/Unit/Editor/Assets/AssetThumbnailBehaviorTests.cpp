@@ -2733,6 +2733,45 @@ TEST(AssetThumbnailBehaviorTests, ReadyResidentQueryPrunesMarkersWithoutLiveOwne
     std::filesystem::remove_all(root);
 }
 
+TEST(AssetThumbnailBehaviorTests, ResourceProgressCoalescesOnlyForTheSameUnchangedLoadingTile)
+{
+    using namespace NLS::Editor;
+    AssetThumbnailServiceResult tile;
+    tile.status = AssetThumbnailServiceStatus::Pending;
+    tile.presentationState = ThumbnailPresentationState::Loading;
+    tile.presentationKey = "building";
+    tile.requestSessionId = 3u;
+    tile.requestRevision = 7u;
+    tile.cacheEntry = AssetThumbnailCacheEntry{"building-v1", "preview.png", "preview.info"};
+    tile.imagePath = tile.cacheEntry->imagePath;
+    tile.diagnostic = "thumbnail-gpu-preview-resources-pending:prefab-scene-assembly=1/513";
+    auto update = tile;
+    update.diagnostic = "thumbnail-gpu-preview-resources-pending:prefab-draw-prewarm=80/513";
+    EXPECT_TRUE(update.IsProgressOnlyUpdateFor(tile));
+
+    auto changed = update;
+    ++changed.requestRevision;
+    EXPECT_FALSE(changed.IsProgressOnlyUpdateFor(tile));
+    changed = update;
+    changed.cacheEntry->cacheKey = "building-v2";
+    EXPECT_FALSE(changed.IsProgressOnlyUpdateFor(tile));
+    changed = update;
+    changed.retainedImage = ThumbnailRetainedImage{"old.png", "building-v0", 6u};
+    EXPECT_FALSE(changed.IsProgressOnlyUpdateFor(tile));
+    changed = update;
+    changed.revokeGpuTexture = true;
+    EXPECT_FALSE(changed.IsProgressOnlyUpdateFor(tile));
+    changed = update;
+    changed.status = AssetThumbnailServiceStatus::Failed;
+    EXPECT_FALSE(changed.IsProgressOnlyUpdateFor(tile));
+    changed = update;
+    changed.presentationState = ThumbnailPresentationState::Ready;
+    EXPECT_FALSE(changed.IsProgressOnlyUpdateFor(tile));
+    changed = update;
+    changed.diagnostic = "thumbnail-gpu-preview-readback-pending";
+    EXPECT_FALSE(changed.IsProgressOnlyUpdateFor(tile));
+}
+
 TEST(AssetThumbnailBehaviorTests, PrefabSceneContinuationDoesNotInterleaveRequests)
 {
     using namespace NLS::Editor;

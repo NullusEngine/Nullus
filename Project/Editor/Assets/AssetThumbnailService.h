@@ -341,6 +341,13 @@ struct AssetThumbnailServiceResult
     AssetThumbnailGpuTexture gpuTexture;
     uint64_t gpuTextureGeneration = 0u;
     bool revokeGpuTexture = false;
+
+    /**
+     * @brief Identifies repeated resource progress that leaves a loading tile unchanged.
+     * @param previous Result already bound to the tile.
+     * @return True when only progress diagnostics need updating.
+     */
+    [[nodiscard]] bool IsProgressOnlyUpdateFor(const AssetThumbnailServiceResult& previous) const;
 };
 
 // Rehydrates the newest validated canonical image for a stable presentation.

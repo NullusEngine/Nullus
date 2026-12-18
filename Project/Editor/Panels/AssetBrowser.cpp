@@ -7765,6 +7765,22 @@ void AssetBrowser::EnsureThumbnailTextureDeviceIdentity()
 void AssetBrowser::ApplyThumbnailServiceResult(
 	const NLS::Editor::AssetThumbnailServiceResult& generated)
 {
+    // The visible recovery pump separately probes the presentation index for late completions.
+    if (generated.status == AssetThumbnailServiceStatus::Pending && generated.cacheEntry)
+    {
+        const auto binding = m_thumbnailItemKeyByCacheKey.find(generated.cacheEntry->cacheKey);
+        if (binding != m_thumbnailItemKeyByCacheKey.end() && binding->second.size() == 1u)
+        {
+            const auto tile = m_thumbnailResultsByItemKey.find(binding->second.front());
+            if (tile != m_thumbnailResultsByItemKey.end() && generated.IsProgressOnlyUpdateFor(tile->second))
+            {
+                tile->second.diagnostic = generated.diagnostic;
+                RecordAssetBrowserThumbnailResultTelemetry(generated);
+                return;
+            }
+        }
+    }
+
 	auto recovered = generated;
 	if (recovered.status != NLS::Editor::AssetThumbnailServiceStatus::Fresh &&
 		!recovered.presentationKey.empty() &&

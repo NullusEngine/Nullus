@@ -4,7 +4,6 @@
 #include <filesystem>
 
 #include <algorithm>
-#include <atomic>
 #include <unordered_set>
 
 #include <limits>
@@ -35,9 +34,18 @@ struct PersistentManager::ObjectBindings
 
 namespace
 {
-std::atomic<std::shared_ptr<PersistentManager>>& ActiveManager()
+// libc++ has no std::atomic<std::shared_ptr<T>> specialisation, so the active manager is
+// guarded by a mutex. Acquire, Activate and Deactivate run on manager lifetime changes
+// rather than per frame, where the lock is not measurable.
+struct ActiveManagerSlot
 {
-    static std::atomic<std::shared_ptr<PersistentManager>> active;
+    std::mutex mutex;
+    std::shared_ptr<PersistentManager> value;
+};
+
+ActiveManagerSlot& ActiveManager()
+{
+    static ActiveManagerSlot active;
     return active;
 }
 } // namespace
@@ -55,8 +63,11 @@ PersistentManager::~PersistentManager() = default;
 
 std::shared_ptr<PersistentManager> PersistentManager::Acquire()
 {
-    if (auto active = ActiveManager().load(std::memory_order_acquire))
-        return active;
+    {
+        const std::lock_guard lock(ActiveManager().mutex);
+        if (auto active = ActiveManager().value)
+            return active;
+    }
     static const auto initial = std::make_shared<GUIDPersistentManager>(RuntimeAssetManifest{});
     return initial;
 }
@@ -70,13 +81,15 @@ PersistentManager& PersistentManager::Instance()
 
 void PersistentManager::Activate(const std::shared_ptr<PersistentManager>& manager)
 {
-    ActiveManager().store(manager, std::memory_order_release);
+    const std::lock_guard lock(ActiveManager().mutex);
+    ActiveManager().value = manager;
 }
 
 void PersistentManager::Deactivate(const std::shared_ptr<PersistentManager>& manager)
 {
-    auto expected = manager;
-    ActiveManager().compare_exchange_strong(expected, {});
+    const std::lock_guard lock(ActiveManager().mutex);
+    if (ActiveManager().value == manager)
+        ActiveManager().value.reset();
 }
 
 const RuntimeAssetManifest& PersistentManager::GetManifest() const

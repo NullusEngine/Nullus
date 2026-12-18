@@ -169,6 +169,7 @@ Application::Application(const std::string& p_projectPath, const std::string& p_
     const auto* backgroundEnv = std::getenv("NLS_STARTUP_IMPORT_BACKGROUND");
     const bool runImportInBackground =
         backgroundEnv && std::string_view(backgroundEnv) == "1";
+    bool refreshBrowserDatabase = true;
     if (runImportInBackground)
     {
         StartBackgroundStartupImport(startupPreimportOptions);
@@ -187,6 +188,7 @@ Application::Application(const std::string& p_projectPath, const std::string& p_
             },
             &m_context.GetStartupAssetPreimportCacheAnalysisTask());
         HandleStartupImportFinished(startupPreimport);
+        refreshBrowserDatabase = !startupPreimport.succeeded || !startupPreimport.usedCache || startupPreimport.hadRunningJobsAfterCompletion;
     }
 
     auto startupStepBegin = std::chrono::steady_clock::now();
@@ -332,13 +334,15 @@ Application::Application(const std::string& p_projectPath, const std::string& p_
         logStartupStep("RunStartupWatcherPreimport");
         if (startupWatcherPreimport.requiresRuntimeAssetRefresh)
         {
+            refreshBrowserDatabase = true;
             m_context.RefreshRuntimeAssetDatabaseFromArtifactDB();
             if (m_context.IsSceneRenderingAvailable())
                 NLS::Engine::BaseSceneRenderer::PreloadSceneFallbackShader(m_context.shaderManager, false);
             logStartupStep("RefreshRuntimeAssetsAfterWatcherPreimport");
         }
     }
-    m_editor->RefreshProjectAssetBrowser();
+    if (refreshBrowserDatabase)
+        m_editor->RefreshProjectAssetBrowser();
     logStartupStep("RefreshProjectAssetBrowser");
     if (m_context.IsSceneRenderingAvailable())
         NLS::Engine::BaseSceneRenderer::PreloadSceneFallbackShader(m_context.shaderManager, false);

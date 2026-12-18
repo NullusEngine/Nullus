@@ -3017,8 +3017,9 @@ void AssetBrowser::AdoptStartupWatchers(
 	m_projectAssetsWatcher = std::move(projectAssetsWatcher);
 	m_watchersStartupQueued = true;
 	m_watchersReadyRefreshQueued = true;
-	m_startupWatcherPreimportGateOpen = false;
-	RequestRefresh();
+    m_startupWatcherPreimportGateOpen = false;
+    if (!m_engineAssetsWatcher.IsReady() || !m_projectAssetsWatcher.IsReady())
+        RequestRefresh();
 }
 
 NLS::Editor::StartupWatcherPreimportResult AssetBrowser::RunStartupWatcherPreimport(
@@ -3083,9 +3084,10 @@ NLS::Editor::StartupWatcherPreimportResult AssetBrowser::CompleteStartupWatcherP
 	if (!imported.succeeded)
 		return imported;
 
-	m_startupWatcherPreimportGateOpen = true;
-	RequestRefresh();
-	return imported;
+    m_startupWatcherPreimportGateOpen = true;
+    if (imported.requiresRuntimeAssetRefresh)
+        RequestRefresh();
+    return imported;
 }
 
 void AssetBrowser::OpenStartupWatcherPreimportGateDeferred()
@@ -3449,40 +3451,49 @@ void AssetBrowser::RebuildProjectAssetPresentation(
 			NLS::Editor::BeginAssetBrowserAsyncRefresh(m_projectAssetDatabaseRefreshState);
 			try
 			{
-				m_projectAssetDatabaseRefresh = AssetDatabaseRefresh {
-					projectRoot.lexically_normal(),
-					ScheduleAssetBrowserJobFuture(
-						"AssetBrowser.ProjectAssetDatabaseRefresh",
-						[projectRoot = projectRoot.lexically_normal(),
-						 residentPrefabPreviewRegistry = m_residentPrefabPreviewRegistry]() -> AssetDatabaseRefreshResult
-						{
-							AssetDatabaseRefreshResult result;
-							const auto context = std::string("Asset Browser database refresh failed for project root \"") +
-								projectRoot.generic_string() + "\"";
-							try
-							{
+                m_projectAssetDatabaseRefresh = AssetDatabaseRefresh{
+                    projectRoot.lexically_normal(),
+                    ScheduleAssetBrowserJobFuture(
+                        "AssetBrowser.ProjectAssetDatabaseRefresh",
+                        [projectRoot = projectRoot.lexically_normal(),
+                         forceRefresh = refreshPlan.refreshAssetDatabase,
+                         residentPrefabPreviewRegistry = m_residentPrefabPreviewRegistry]() -> AssetDatabaseRefreshResult
+                        {
+                            AssetDatabaseRefreshResult result;
+                            const auto context = std::string("Asset Browser database refresh failed for project root \"") + projectRoot.generic_string() + "\"";
+                            try
+                            {
                                 const auto roots = NLS::Editor::MakeProjectEditorAssetRoots(projectRoot);
                                 NLS::Editor::AssetDatabase::SetResidentPrefabPreviewRegistry(residentPrefabPreviewRegistry, roots);
+                                // Context initializes these mounts before the browser is constructed.
+                                if (!forceRefresh && NLS::Editor::AssetDatabase::IsInitialized(roots))
+                                {
+                                    auto snapshot = NLS::Editor::AssetDatabase::GetPublishedState(roots);
+                                    if (snapshot && snapshot->sources && snapshot->sources->ok && snapshot->snapshotIndex && snapshot->snapshotIndex->status == NLS::Editor::EditorAssetSnapshotStatus::Valid)
+                                    {
+                                        result.snapshot = std::move(snapshot);
+                                        return result;
+                                    }
+                                }
                                 if (!NLS::Editor::AssetDatabase::Refresh(roots))
                                 {
-									result.diagnostic = context + ": refresh returned false.";
-									return result;
-								}
+                                    result.diagnostic = context + ": refresh returned false.";
+                                    return result;
+                                }
                                 result.snapshot = NLS::Editor::AssetDatabase::GetPublishedState(roots);
                             }
-							catch (const std::exception& exception)
-							{
+                            catch (const std::exception& exception)
+                            {
                                 result.snapshot.reset();
                                 result.diagnostic = context + ": " + exception.what();
-							}
-							catch (...)
-							{
+                            }
+                            catch (...)
+                            {
                                 result.snapshot.reset();
                                 result.diagnostic = context + ": unknown error.";
-							}
-						return result;
-					})
-			};
+                            }
+                            return result;
+                        })};
 		}
 		catch (const std::exception& exception)
 		{

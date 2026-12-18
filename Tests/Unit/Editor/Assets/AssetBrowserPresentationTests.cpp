@@ -539,6 +539,20 @@ TEST(AssetBrowserPresentationTests, SearchActivityIgnoresScopeAlone)
     EXPECT_TRUE(AssetBrowserSearchQueryIsActive(options));
 }
 
+TEST(AssetBrowserPresentationTests, InitialFolderUsesPublishedAssetsAndMutationsStillRequestARescan)
+{
+    using namespace NLS::Editor;
+    const auto initial = BuildAssetBrowserRefreshPlan(AssetBrowserRefreshReason::InitialBuild);
+    EXPECT_TRUE(initial.rebuildFolderTree);
+    EXPECT_TRUE(initial.rebuildCurrentFolderItems);
+    EXPECT_FALSE(PlanAssetDatabaseRefreshScheduling(false, initial.refreshAssetDatabase, true, false).startRefresh);
+    EXPECT_TRUE(PlanAssetDatabaseRefreshScheduling(false, initial.refreshAssetDatabase, false, false).startRefresh);
+
+    const auto mutation = BuildAssetBrowserRefreshPlan(AssetBrowserRefreshReason::AssetDatabaseMutation);
+    EXPECT_TRUE(PlanAssetDatabaseRefreshScheduling(false, mutation.refreshAssetDatabase, true, false).startRefresh);
+    EXPECT_TRUE(PlanAssetDatabaseRefreshScheduling(false, mutation.refreshAssetDatabase, false, true).queueRefreshAfterInFlight);
+}
+
 TEST(AssetBrowserPresentationTests, ThumbnailGenerationFollowsNormalizedFolderAndRequestedSize)
 {
     const auto initial = BuildAssetBrowserThumbnailGenerationScopeKey("Assets/Characters", 128u);

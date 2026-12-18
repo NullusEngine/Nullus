@@ -1028,12 +1028,12 @@ constexpr bool AssetBrowserItemTypeDescriptorsAreExhaustive()
 
 static_assert(AssetBrowserItemTypeDescriptorsAreExhaustive());
 
-constexpr std::array<AssetBrowserRefreshReasonDescriptor, kAssetBrowserRefreshReasonCount> kAssetBrowserRefreshReasonDescriptors {{
-    { AssetBrowserRefreshReason::InitialBuild, { true, true, true, true } },
-    { AssetBrowserRefreshReason::AssetDatabaseMutation, { true, true, true, true } },
-    { AssetBrowserRefreshReason::AssetDatabaseReady, { false, false, true, false } },
-    { AssetBrowserRefreshReason::FolderSelection, { false, true, true, true } },
-    { AssetBrowserRefreshReason::FilterChange, { false, false, false, false } }
+constexpr std::array<AssetBrowserRefreshReasonDescriptor, kAssetBrowserRefreshReasonCount> kAssetBrowserRefreshReasonDescriptors = {{
+    {AssetBrowserRefreshReason::InitialBuild, {false, true, true, true}},
+    {AssetBrowserRefreshReason::AssetDatabaseMutation, {true, true, true, true}},
+    {AssetBrowserRefreshReason::AssetDatabaseReady, {false, false, true, false}},
+    {AssetBrowserRefreshReason::FolderSelection, {false, true, true, true}},
+    {AssetBrowserRefreshReason::FilterChange, {false, false, false, false}},
 }};
 
 constexpr bool AssetBrowserRefreshReasonDescriptorsAreExhaustive()

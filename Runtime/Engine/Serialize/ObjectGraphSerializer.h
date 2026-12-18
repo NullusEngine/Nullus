@@ -8,6 +8,8 @@
 
 #include "Components/Component.h"
 #include "GameObject.h"
+#include "Math/Quaternion.h"
+#include "Math/Vector3.h"
 #include "Reflection/Field.h"
 #include "Rendering/ExternalReflection.h"
 #include "Rendering/Resources/Material.h"
@@ -316,15 +318,6 @@ namespace NLS::Engine
         static PropertyValue ConvertVariantValue(const NLS::meta::Variant& value,const SceneReferenceMapper& mapper)
         {
             const auto valueType = value.GetType();
-            if(mapper)
-            {
-                std::optional<InstanceID> instance;
-                if(valueType==NLS_TYPEOF(ObjectRef<GameObject>)) instance=value.GetValue<ObjectRef<GameObject>>().GetInstanceID();
-                else if(valueType==NLS_TYPEOF(ObjectRef<Component>)) instance=value.GetValue<ObjectRef<Component>>().GetInstanceID();
-                else if(valueType==NLS_TYPEOF(ObjectRef<RigidbodyComponent>)) instance=value.GetValue<ObjectRef<RigidbodyComponent>>().GetInstanceID();
-                else if(valueType==NLS_TYPEOF(ObjectRef<Rigidbody2DComponent>)) instance=value.GetValue<ObjectRef<Rigidbody2DComponent>>().GetInstanceID();
-                if(instance) if(const auto reference=mapper(*instance)) return PropertyValue::ObjectReference(*reference);
-            }
             if (valueType.IsArray())
             {
                 PropertyValue::ArrayValue values;
@@ -333,6 +326,51 @@ namespace NLS::Engine
                 for (size_t index = 0; index < array.Size(); ++index)
                     values.push_back(ConvertVariantValue(array.GetValue(index),mapper));
                 return PropertyValue::Array(std::move(values));
+            }
+            // Preserve the field order produced by the JSON object codec, including w before x.
+            switch (valueType.GetKind())
+            {
+                case NLS::meta::TypeKind::Vector3:
+                {
+                    const auto& vector = value.GetValue<Maths::Vector3>();
+                    PropertyValue::ObjectValue result;
+                    result.reserve(3);
+                    result.emplace_back("x", PropertyValue::Number(vector.x));
+                    result.emplace_back("y", PropertyValue::Number(vector.y));
+                    result.emplace_back("z", PropertyValue::Number(vector.z));
+                    return PropertyValue::Object(std::move(result));
+                }
+                case NLS::meta::TypeKind::Quaternion:
+                {
+                    const auto& rotation = value.GetValue<Maths::Quaternion>();
+                    PropertyValue::ObjectValue result;
+                    result.reserve(4);
+                    result.emplace_back("w", PropertyValue::Number(rotation.w));
+                    result.emplace_back("x", PropertyValue::Number(rotation.x));
+                    result.emplace_back("y", PropertyValue::Number(rotation.y));
+                    result.emplace_back("z", PropertyValue::Number(rotation.z));
+                    return PropertyValue::Object(std::move(result));
+                }
+                case NLS::meta::TypeKind::Bool:
+                    return PropertyValue::Bool(value.GetValue<bool>());
+                default:
+                    break;
+            }
+
+            if (mapper)
+            {
+                std::optional<InstanceID> instance;
+                if (valueType == NLS_TYPEOF(ObjectRef<GameObject>))
+                    instance = value.GetValue<ObjectRef<GameObject>>().GetInstanceID();
+                else if (valueType == NLS_TYPEOF(ObjectRef<Component>))
+                    instance = value.GetValue<ObjectRef<Component>>().GetInstanceID();
+                else if (valueType == NLS_TYPEOF(ObjectRef<RigidbodyComponent>))
+                    instance = value.GetValue<ObjectRef<RigidbodyComponent>>().GetInstanceID();
+                else if (valueType == NLS_TYPEOF(ObjectRef<Rigidbody2DComponent>))
+                    instance = value.GetValue<ObjectRef<Rigidbody2DComponent>>().GetInstanceID();
+                if (instance)
+                    if (const auto reference = mapper(*instance))
+                        return PropertyValue::ObjectReference(*reference);
             }
             if (NLS::Engine::Internal::IsObjectRefTypeName(valueType))
                 return NLS::Engine::Internal::SerializeObjectRefValueOrThrow(value);

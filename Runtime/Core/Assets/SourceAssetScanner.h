@@ -30,6 +30,14 @@ public:
     /// @return True when the same generation is still available.
     [[nodiscard]] bool IsCurrent(const std::filesystem::path& directory, uint64_t version) const;
 
+    /// @brief Collects reusable source hashes in one read-only catalog transaction.
+    /// @param directory Source catalog shared with the scanner.
+    /// @param paths Physical input files to check against the committed scan.
+    /// @return SHA-256 values keyed by normalized path, excluding files requiring a fresh hash.
+    [[nodiscard]] std::unordered_map<std::filesystem::path, std::string> ReadCurrentHashes(
+        const std::filesystem::path& directory,
+        std::span<const std::filesystem::path> paths) const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;

@@ -177,6 +177,14 @@ NLS::Core::SourceAssetDBRefreshResult RefreshSources(
 /// @return True when the committed catalog still matches the pass.
 bool IsSourceVersionCurrent(std::span<const EditorAssetRoot> roots, uint64_t version);
 
+/// @brief Retrieves scan hashes for unchanged inputs during artifact validation.
+/// @param root Project mount that owns the source catalog.
+/// @param paths Physical input paths from the imported manifest.
+/// @return Reusable SHA-256 hashes for this validation only.
+std::unordered_map<std::filesystem::path, std::string> ReadCurrentSourceHashes(
+    const EditorAssetRoot& root,
+    std::span<const std::filesystem::path> paths);
+
 /// @brief Selects the default project after its first successful refresh.
 /// @param roots Ordered project mounts.
 /// @return True when the project was refreshed and selected.

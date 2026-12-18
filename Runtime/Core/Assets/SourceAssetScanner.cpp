@@ -143,6 +143,27 @@ bool SourceAssetScanner::IsCurrent(const std::filesystem::path& directory, uint6
     return database.Open(directory, nullptr, true) && database.RefreshVersion() == version;
 }
 
+std::unordered_map<std::filesystem::path, std::string> SourceAssetScanner::ReadCurrentHashes(
+    const std::filesystem::path& directory,
+    std::span<const std::filesystem::path> paths) const
+{
+    std::unordered_map<std::filesystem::path, std::string> result;
+    if (directory.empty() || paths.empty())
+        return result;
+
+    const std::lock_guard lock(m_impl->catalogMutex);
+    SourceAssetDB database;
+    if (!database.Open(directory, nullptr, true))
+        return result;
+
+    const auto snapshot = database.Read();
+    result.reserve(paths.size());
+    for (const auto& path : paths)
+        if (auto hash = snapshot.GetCurrentFileHash(path))
+            result.emplace(path.lexically_normal(), std::move(*hash));
+    return result;
+}
+
 SourceAssetDBRefreshResult SourceAssetScanner::RefreshAndWait(
     const std::filesystem::path& directory,
     std::span<const SourceAssetRoot> roots,

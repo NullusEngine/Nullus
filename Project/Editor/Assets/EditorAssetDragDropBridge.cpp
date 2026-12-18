@@ -2684,72 +2684,42 @@ std::string BuildManifestValidationStamp(
     combined += "|versions=" + std::to_string(kPreparedPrefabReflectionSchemaVersion) + "," +
         std::to_string(kPreparedPrefabSerializationFormatVersion) + "," +
         std::to_string(NLS::Core::kExternalTextureBuildPipelineVersion);
-    std::vector<std::pair<std::string, std::optional<std::filesystem::path>>> pathDependencies;
-    std::unordered_map<std::string, std::optional<std::filesystem::path>> resolvedPathByValue;
-    const auto collectPathDependencies = [&](const std::vector<NLS::Core::AssetDependencyRecord>& dependencies)
+    std::vector<std::optional<std::filesystem::path>> paths;
+    std::unordered_map<std::string, size_t> indexByValue;
+    std::vector<std::pair<std::string_view, size_t>> dependencies;
+    const auto collect = [&](const std::vector<NLS::Core::AssetDependencyRecord>& records)
     {
-        for (const auto& dependency : dependencies)
+        for (const auto& dependency : records)
         {
             if (dependency.kind != NLS::Core::AssetDependencyKind::SourceFileHash &&
                 dependency.kind != NLS::Core::AssetDependencyKind::PathToGuidMapping)
-            {
                 continue;
-            }
-            const auto [resolvedIt, inserted] = resolvedPathByValue.try_emplace(
-                dependency.value,
-                std::nullopt);
+            const auto [entry, inserted] = indexByValue.try_emplace(dependency.value, paths.size());
             if (inserted)
-            {
-                resolvedIt->second = ResolveEditorManifestDependencyPath(projectRoot, dependency.value);
-            }
-            pathDependencies.emplace_back(dependency.value, resolvedIt->second);
+                paths.push_back(ResolveEditorManifestDependencyPath(projectRoot, dependency.value));
+            dependencies.emplace_back(dependency.value, entry->second);
         }
     };
-    collectPathDependencies(manifest.dependencies);
+    collect(manifest.dependencies);
     for (const auto& artifact : manifest.subAssets)
         if (artifact.dependencies)
-            collectPathDependencies(*artifact.dependencies);
+            collect(*artifact.dependencies);
 
-    // File-identity stamps are independent per dependency; compute them in
-    // parallel chunks and join in manifest order so the digest is unchanged.
-    // Stamps are memoized per process: the same manifest is revalidated
-    // several times per session, and statting every dependency file on each
-    // validation dominated warm startup. A changed dependency keeps its old
-    // stamp only until restart or watcher-driven reimport rebuilds inputs.
-    static std::mutex fileStampMemoMutex;
-    static std::unordered_map<std::string, std::string> fileStampMemo;
-    const auto memoizedFileStamp = [](const std::filesystem::path& path)
-    {
-        const std::string key = path.generic_string();
-        {
-            std::lock_guard lock(fileStampMemoMutex);
-            if (const auto found = fileStampMemo.find(key); found != fileStampMemo.end())
-                return found->second;
-        }
-        std::string stamp = BuildSourceFileHashCacheFileStamp(path);
-        {
-            std::lock_guard lock(fileStampMemoMutex);
-            fileStampMemo.emplace(key, stamp);
-        }
-        return stamp;
-    };
-    std::vector<std::string> pathStamps(pathDependencies.size());
+    // Deduplicate within one validation only. A dependency may change before the watcher refreshes the catalog.
+    std::vector<std::string> stamps(paths.size());
     const auto computeStampRange = [&](size_t begin, size_t end)
     {
-        for (size_t index = begin; index < end; ++index)
-        {
-            const auto& [value, path] = pathDependencies[index];
-            pathStamps[index] = path ? memoizedFileStamp(*path) : std::string("missing");
-        }
+        for (size_t i = begin; i < end; ++i)
+            stamps[i] = paths[i] ? BuildSourceFileHashCacheFileStamp(*paths[i]) : "missing";
     };
-    ComputePrefabStampRanges(pathDependencies.size(), computeStampRange);
-    combined.reserve(combined.size() + pathDependencies.size() * 96u);
-    for (size_t index = 0u; index < pathDependencies.size(); ++index)
+    ComputePrefabStampRanges(paths.size(), computeStampRange);
+    combined.reserve(combined.size() + dependencies.size() * 96u);
+    for (const auto& [value, index] : dependencies)
     {
         combined.push_back('|');
-        combined += pathDependencies[index].first;
+        combined += value;
         combined.push_back('@');
-        combined += pathStamps[index];
+        combined += stamps[index];
     }
     return PreparedPrefabCacheTextDigest(combined);
 }
@@ -2850,8 +2820,16 @@ bool ManifestDependenciesAreCurrent(
     const auto options = AssetDatabase::MakeEditorCookOptions(
         root, meta, projectRoot / "Library" / "Artifacts", projectRoot / "Library" / "ArtifactStaging", NLS::Core::ArtifactDatabasePathForProject(projectRoot));
     const auto* database = g_prefabArtifactDatabaseSnapshot && g_prefabArtifactDatabaseSnapshot->database ? g_prefabArtifactDatabaseSnapshot->database.get() : nullptr;
+    std::vector<std::filesystem::path> sourceFiles;
+    for (const auto& dependency : manifest.dependencies)
+    {
+        if (dependency.kind == NLS::Core::AssetDependencyKind::SourceFileHash && NLS::Core::IsArtifactStorageFileName(dependency.hashOrVersion))
+            sourceFiles.emplace_back(projectRoot / dependency.value);
+    }
+    const auto scannedHashes = AssetDatabase::ReadCurrentSourceHashes(root, sourceFiles);
+    scope.AddCounter("reusedSourceHashes", scannedHashes.size());
     if (const auto current = NLS::Cook::AssetCompiler::AreCookedInputsCurrent(
-            options, absoluteAssetPath, meta, manifest, database, true, false))
+            options, absoluteAssetPath, meta, manifest, database, true, false, &scannedHashes))
     {
         if (*current)
             StoreManifestValidationStamp(projectRoot, manifest, validationStamp);
@@ -4333,7 +4311,9 @@ bool EditorAssetDragDropBridge::IsImportedPrefabHotCacheKeyCurrent(
 bool EditorAssetDragDropBridge::PreloadPreparedPrefabHotCache(
     const UnifiedPrefabLoadRequest& request) const
 {
-    if (TryPreloadExistingPreparedPrefabHotCache(request))
+    // The graph loader already checks both caches before reading the Prefab.
+    // Renderer preflight can additionally avoid probing every artifact on a cache hit.
+    if (request.requiredReadiness == UnifiedPrefabReadiness::MeshMaterialTextureReady && TryPreloadExistingPreparedPrefabHotCache(request))
         return true;
 
     const auto loaded = LoadUnifiedPrefabShared(request);

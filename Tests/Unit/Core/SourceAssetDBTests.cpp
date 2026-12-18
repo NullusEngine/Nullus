@@ -331,6 +331,39 @@ TEST(SourceAssetDBTests, ParallelRefreshHashesEachChangedSourceOnce)
     std::filesystem::remove_all(root);
 }
 
+TEST(SourceAssetDBTests, ValidationReusesOnlyUnchangedInputsFromTheSameScan)
+{
+    using namespace NLS::Core;
+    const auto root = MakeTestRoot("validation");
+    const auto source = root / "Assets" / "scene.gltf";
+    const auto buffer = root / "Assets" / "scene.bin";
+    const auto missing = root / "Assets" / "untracked.bin";
+    WriteTextFile(source, "source");
+    WriteTextFile(buffer, "buffer");
+    const std::vector<SourceAssetRoot> mounts{{root / "Assets", false, {}}};
+    const std::vector<std::filesystem::path> files{source, buffer, source, missing};
+    SourceAssetScanner scanner;
+    EXPECT_TRUE(scanner.ReadCurrentHashes(DbDir(root), files).empty());
+    EXPECT_FALSE(std::filesystem::exists(DbDir(root)));
+    const auto scan = scanner.RefreshAndWait(DbDir(root), mounts);
+    ASSERT_TRUE(scan.ok);
+    WriteTextFile(missing, "untracked");
+    const auto hashes = scanner.ReadCurrentHashes(DbDir(root), files);
+    ASSERT_EQ(hashes.size(), 2u);
+    EXPECT_EQ(hashes.at(source), HashContentFile(source));
+    EXPECT_EQ(hashes.at(buffer), HashContentFile(buffer));
+
+    WriteTextFile(buffer, "edited");
+    BumpMtime(buffer);
+    const auto changed = scanner.ReadCurrentHashes(DbDir(root), files);
+    ASSERT_EQ(changed.size(), 1u);
+    EXPECT_EQ(changed.at(source), hashes.at(source));
+    std::filesystem::remove(source);
+    EXPECT_TRUE(scanner.ReadCurrentHashes(DbDir(root), files).empty());
+    EXPECT_TRUE(scanner.IsCurrent(DbDir(root), scan.refreshVersion));
+    std::filesystem::remove_all(root);
+}
+
 TEST(SourceAssetDBTests, ScannerKeepsConcurrentRequestsAndProjectsIsolated)
 {
     using namespace NLS::Core;

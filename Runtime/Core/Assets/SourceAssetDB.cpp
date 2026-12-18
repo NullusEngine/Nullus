@@ -520,6 +520,21 @@ std::optional<std::string> SourceAssetDB::ReadTxn::GetAssetHash(const std::files
     return record ? std::optional<std::string>(record->assetHash) : std::nullopt;
 }
 
+std::optional<std::string> SourceAssetDB::ReadTxn::GetCurrentFileHash(const std::filesystem::path& path) const
+{
+    if (!m_txn)
+        return std::nullopt;
+    MDB_dbi hashes{};
+    std::string error;
+    std::string value;
+    if (!OpenDb(m_txn, "hash", hashes, error, false) || !DbGet(m_txn, hashes, PathKey(path), value))
+        return std::nullopt;
+    auto row = HashDB::Row::Parse(value);
+    if (!row || row->mtime != HashDB::FileMtimeTicks(path))
+        return std::nullopt;
+    return std::move(row->hash);
+}
+
 std::optional<std::string> SourceAssetDB::ReadTxn::GetMetaFileHash(const std::filesystem::path& path) const
 {
     const auto record = GetRecord(path);

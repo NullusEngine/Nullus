@@ -4841,6 +4841,13 @@ bool IsSourceVersionCurrent(std::span<const EditorAssetRoot> roots, uint64_t ver
     return GetScanner()->IsCurrent(directory, version);
 }
 
+std::unordered_map<std::filesystem::path, std::string> ReadCurrentSourceHashes(
+    const EditorAssetRoot& root,
+    std::span<const std::filesystem::path> paths)
+{
+    return GetScanner()->ReadCurrentHashes(GetEditorAssetRootLibraryPath(root) / "SourceAssetDB", paths);
+}
+
 NLS::Core::SourceAssetDBRefreshResult RefreshSources(
     std::span<const EditorAssetRoot> roots,
     std::span<const std::filesystem::path> paths)

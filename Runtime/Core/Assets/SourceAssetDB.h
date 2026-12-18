@@ -118,6 +118,10 @@ public:
         [[nodiscard]] std::optional<SourceAssetDBRecord> GetRecord(const std::filesystem::path& path) const;
         [[nodiscard]] std::optional<SourceAssetDBRecord> GetRecordByGUID(const AssetId& guid) const;
         [[nodiscard]] std::optional<std::string> GetAssetHash(const std::filesystem::path& path) const;
+        /// @brief Reads a scanned SHA-256 only when the file still matches the scan timestamp.
+        /// @param path Physical source or dependency path.
+        /// @return The scan hash, or no value for a changed, missing or untracked file.
+        [[nodiscard]] std::optional<std::string> GetCurrentFileHash(const std::filesystem::path& path) const;
         [[nodiscard]] std::optional<std::string> GetMetaFileHash(const std::filesystem::path& path) const;
         [[nodiscard]] std::optional<std::filesystem::path> GetPathForDeleted(const AssetId& guid) const;
         [[nodiscard]] std::optional<AssetId> GetGUIDForDeleted(const std::filesystem::path& path) const;

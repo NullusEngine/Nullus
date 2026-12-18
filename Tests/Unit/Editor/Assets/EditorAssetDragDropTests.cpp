@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -2515,6 +2516,39 @@ NLS_LONG_RUNNING_TEST(EditorAssetDragDropIntegrationPerformanceTests, PrefabDele
     EXPECT_EQ(lifetimeRegistry.GetActiveOwnerCount(
         ResourceLifetimeResourceType::Mesh,
         "Library/Artifacts/f4/f4ecd92dfc33c7355c091d5b62052282e4a247a586159afdabf06bd39da2036b"), 0u);
+}
+
+NLS_LONG_RUNNING_TEST(EditorAssetDragDropIntegrationPerformanceTests, PrefabKeyRejectsEditedExternalGeometryBeforeCatalogRefresh)
+{
+    const auto root = MakeAssetDragDropRoot();
+    const std::string asset = "Assets/Models/Sections.gltf";
+    const auto buffer = root / "Assets/Models/geometry.bin";
+    auto model = TexturedSingleNodeGltf("Sections");
+    const auto start = model.find("data:application/octet-stream");
+    ASSERT_NE(start, std::string::npos);
+    model.replace(start, model.find('"', start) - start, "geometry.bin");
+    const float positions[] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+    const uint16_t indices[] = {0, 1, 2};
+    std::vector<uint8_t> bytes(sizeof(positions) + sizeof(indices));
+    std::memcpy(bytes.data(), positions, sizeof(positions));
+    std::memcpy(bytes.data() + sizeof(positions), indices, sizeof(indices));
+    WriteBinaryFile(buffer, bytes);
+    WriteBinaryFile(root / "Assets/Textures/HeroBaseColor.png", TinyPng());
+    WriteTextFile(root / asset, model);
+    const auto roots = NLS::Editor::MakeEditorAssetRoots({root});
+    ASSERT_TRUE(NLS::Editor::AssetDatabase::Refresh(roots));
+    ASSERT_TRUE(NLS::Editor::AssetDatabase::ImportAsset(asset, roots));
+    const auto payload = MakeImportedGeneratedModelPayload(roots, asset, "prefab:Sections");
+    NLS::Editor::UnifiedPrefabLoadRequest request;
+    request.source = NLS::Editor::NormalizePrefabSourceIdentity(root, asset, "prefab:Sections", NLS::Editor::GetEditorAssetDragPayloadAssetId(payload), NLS::Core::AssetType::ModelScene);
+    NLS::Editor::EditorAssetDragDropBridge bridge(root / "Assets");
+    ASSERT_TRUE(bridge.BuildUnifiedPrefabLoadKey(request));
+    const float offset = 0.25f;
+    std::memcpy(bytes.data(), &offset, sizeof(offset));
+    WriteBinaryFile(buffer, bytes);
+    std::filesystem::last_write_time(buffer, std::filesystem::last_write_time(buffer) + std::chrono::seconds(2));
+    EXPECT_FALSE(bridge.BuildUnifiedPrefabLoadKey(request));
+    std::filesystem::remove_all(root);
 }
 
 NLS_LONG_RUNNING_TEST(EditorAssetDragDropIntegrationPerformanceTests, RepeatedGeneratedModelDropFastBindsThroughUnifiedHotCache)

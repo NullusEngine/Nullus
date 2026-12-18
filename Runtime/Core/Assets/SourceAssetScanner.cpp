@@ -63,25 +63,44 @@ struct SourceAssetScanner::Impl
 
     std::mutex mutex;
     std::mutex catalogMutex;
-    std::condition_variable_any pending;
+    std::condition_variable pending;
     std::deque<Scan> queue;
-    std::jthread worker;
+    // Set under the mutex before the worker is joined; the wait predicate returns so Run can
+    // leave its loop. std::jthread would carry this as a stop_token, but libc++ does not ship
+    // jthread before LLVM 19.
+    bool stopping = false;
+    std::thread worker;
 
     Impl()
-        : worker([this](std::stop_token stop)
-                 { Run(stop); })
+        : worker([this]
+                 { Run(); })
     {
     }
 
-    void Run(std::stop_token stop)
+    ~Impl()
+    {
+        {
+            const std::lock_guard lock(mutex);
+            stopping = true;
+        }
+        pending.notify_all();
+        if (worker.joinable())
+            worker.join();
+    }
+
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+
+    void Run()
     {
         for (;;)
         {
             Scan scan;
             {
                 std::unique_lock lock(mutex);
-                if (!pending.wait(lock, stop, [this]
-                                  { return !queue.empty(); }))
+                pending.wait(lock, [this]
+                             { return stopping || !queue.empty(); });
+                if (stopping)
                     return;
                 scan = std::move(queue.front());
                 queue.pop_front();

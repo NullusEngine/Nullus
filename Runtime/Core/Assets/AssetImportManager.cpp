@@ -1,5 +1,6 @@
 #include "Assets/AssetImportManager.h"
 
+#include "Jobs/JoinableThread.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -82,9 +83,9 @@ bool ImportBatch(std::span<const Queue::value_type> items, const AssetImportMana
     const auto count = WorkerCount(items.size());
     operations.beginBatch();
     {
-        std::vector<std::jthread> workers;
+        NLS::Base::JoinableThreadGroup workers;
         for (size_t i = 1; i < count; ++i)
-            workers.emplace_back(work);
+            workers.Start(work);
         work();
     }
 

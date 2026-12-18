@@ -7,6 +7,7 @@
 #include <charconv>
 #include <thread>
 #include <vector>
+#include "Jobs/JoinableThread.h"
 
 namespace NLS::Core
 {
@@ -88,9 +89,9 @@ void HashDB::HashEntries(const Rows& cached, std::span<DirEntry> entries)
         }
     };
     const auto workers = std::min<size_t>(std::clamp(std::thread::hardware_concurrency(), 1u, 8u), (entries.size() + 15u) / 16u);
-    std::vector<std::jthread> threads;
+    NLS::Base::JoinableThreadGroup threads;
     for (size_t worker = 1; worker < workers; ++worker)
-        threads.emplace_back(hashEntries);
+        threads.Start(hashEntries);
     hashEntries();
 }
 } // namespace NLS::Core

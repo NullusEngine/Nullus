@@ -1,4 +1,5 @@
 #include "UI/Documents/NxmlAttributeParser.h"
+#include "UI/Styling/NSSParser.h"
 
 #include <charconv>
 #include <cctype>
@@ -141,6 +142,14 @@ bool ApplyNxmlStyleAttribute(UIStyle& style, const std::string_view name, const 
     }
     if (key == "opacity") return Float(text, style.opacity);
     if (key == "cornerradius") return Float(text, style.cornerRadius);
+    if (key == "boxshadow")
+    {
+        const auto shadow = NSSParser::ParseBoxShadow(value);
+        if (!shadow)
+            return false;
+        style.boxShadow = *shadow;
+        return true;
+    }
     if (key == "borderwidth") return Float(text, style.borderWidth);
     if (key == "bordercolor") return Color(text, style.borderColor);
     if (key == "visible") { bool v{}; if (!Boolean(text, v)) return false; style.visible = v; return true; }

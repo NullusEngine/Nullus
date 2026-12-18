@@ -1,6 +1,7 @@
 #include "UI/Documents/NxmlWriter.h"
 
 #include "UI/Layout/UICommon.h"
+#include "UI/Styling/NSSWriter.h"
 
 #include <algorithm>
 #include <charconv>
@@ -186,6 +187,8 @@ namespace
             add("style-border-color", Color(style.borderColor), style.borderColor != defaults.borderColor);
             add("style-border-width", Number(style.borderWidth), style.borderWidth != defaults.borderWidth);
             add("style-corner-radius", Number(style.cornerRadius), style.cornerRadius != defaults.cornerRadius);
+            if (style.boxShadow != defaults.boxShadow || IsAuthored(node, "style-box-shadow"))
+                add("style-box-shadow", NSSWriter::WriteBoxShadow(style.boxShadow), true);
             add("style-opacity", Number(style.opacity), style.opacity != defaults.opacity);
             add("style-visible", style.visible ? "true" : "false", !style.visible || IsAuthored(node, "visible"));
             add("style-enabled", style.enabled ? "true" : "false", !style.enabled || IsAuthored(node, "enabled"));

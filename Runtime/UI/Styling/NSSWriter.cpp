@@ -205,6 +205,8 @@ namespace
         if (patch.interactive) Property(output, "interactive", *patch.interactive ? "true" : "false");
         if (patch.focusRingVisible) Property(output, "focus-ring", *patch.focusRingVisible ? "visible" : "none");
         if (patch.cornerRadius) Property(output, "corner-radius", Number(*patch.cornerRadius));
+        if (patch.boxShadow)
+            Property(output, "box-shadow", NSSWriter::WriteBoxShadow(*patch.boxShadow));
         if (patch.cornerTopLeft) Property(output, "border-top-left-radius", Number(*patch.cornerTopLeft));
         if (patch.cornerTopRight) Property(output, "border-top-right-radius", Number(*patch.cornerTopRight));
         if (patch.cornerBottomRight) Property(output, "border-bottom-right-radius", Number(*patch.cornerBottomRight));
@@ -319,6 +321,13 @@ namespace
         if (patch.overflow) Property(output, "overflow", OverflowText(*patch.overflow));
         if (patch.positionType) Property(output, "position", PositionText(*patch.positionType));
     }
+}
+
+std::string NSSWriter::WriteBoxShadow(const UIBoxShadow& shadow)
+{
+    if (shadow == UIBoxShadow{})
+        return "none";
+    return Number(shadow.offset.x) + "px " + Number(shadow.offset.y) + "px " + Number(shadow.blur) + "px " + Number(shadow.spread) + "px " + ColorText(shadow.color);
 }
 
 std::string NSSWriter::Write(const UIStyleSheet& sheet)

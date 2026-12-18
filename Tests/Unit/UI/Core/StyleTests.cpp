@@ -5,6 +5,7 @@
 #include "UI/Core/UIElement.h"
 #include "UI/Styling/StyleValue.h"
 #include "UI/Styling/NSSParser.h"
+#include "UI/Styling/NSSWriter.h"
 #include "UI/Styling/UIStyleSheet.h"
 #include "UI/Controls/Label.h"
 #include "UI/Controls/Scroller.h"
@@ -930,6 +931,100 @@ TEST(StyleTransitionTests, EachPropertyUsesItsOwnDuration)
     EXPECT_NEAR(element.GetStyle().translate.x, 2.5f, 0.05f);
     element.ApplyStyleTarget(target, 2.1);
     EXPECT_NEAR(element.GetStyle().translate.x, 10.0f, 0.01f);
+}
+
+TEST(NSSParserTests, BoxShadowCascadesAndClearsAfterSerialization)
+{
+    const auto sheet = NSSParser::Parse(R"css(
+        .container { --shade: rgba(20, 40, 80, 0.4); }
+        .card { box-shadow: -2px 3px 4 -1px var(--shade); }
+        .card:hover { box-shadow: none; }
+        .fixed { box-shadow: 1 2 #abcdef80; }
+    )css");
+    ASSERT_TRUE(sheet);
+    const auto saved = NSSParser::Parse(NSSWriter::Write(*sheet));
+    ASSERT_TRUE(saved);
+    UIElement root;
+    root.AddClass("container");
+    auto& card = root.AddChild(std::make_unique<UIElement>());
+    card.AddClass("card");
+    auto& plain = card.AddChild(std::make_unique<UIElement>());
+    auto& fixed = root.AddChild(std::make_unique<UIElement>());
+    fixed.AddClass("fixed");
+    saved->Apply(root);
+    const auto shadow = card.GetStyle().boxShadow;
+    EXPECT_FLOAT_EQ(shadow.offset.x, -2.0f);
+    EXPECT_FLOAT_EQ(shadow.offset.y, 3.0f);
+    EXPECT_FLOAT_EQ(shadow.blur, 4.0f);
+    EXPECT_FLOAT_EQ(shadow.spread, -1.0f);
+    EXPECT_FLOAT_EQ(shadow.color.a, 0.4f);
+    EXPECT_FLOAT_EQ(plain.GetStyle().boxShadow.color.a, 0.0f);
+    EXPECT_FLOAT_EQ(fixed.GetStyle().boxShadow.color.a, 128.0f / 255.0f);
+    card.SetHovered(true);
+    saved->Apply(root);
+    EXPECT_FLOAT_EQ(card.GetStyle().boxShadow.color.a, 0.0f);
+    card.SetHovered(false);
+    saved->Apply(root);
+    EXPECT_EQ(card.GetStyle().boxShadow, shadow);
+}
+
+TEST(NSSParserTests, RejectsInvalidBoxShadowLengthsAndColors)
+{
+    for (const char* value : {"1 2 -1 red", "1em 2 black", "1 2 3 4 5 red", "1 2", "1px red", "0 0 nan black", "0 0 1 #xyz"})
+    {
+        SCOPED_TRACE(value);
+        EXPECT_FALSE(NSSParser::ParseInline(std::string("box-shadow: ") + value));
+    }
+}
+
+TEST(StyleDrawTests, BoxShadowUsesAncestorClipAndSurvivesPaintCache)
+{
+    UIElement root;
+    UILayoutParams parentLayout;
+    parentLayout.size = {120.0f, 80.0f};
+    parentLayout.clipChildren = true;
+    root.SetLayout(parentLayout);
+    auto& child = root.AddChild(std::make_unique<UIElement>());
+    UILayoutParams layout;
+    layout.positionType = UIPositionType::Absolute;
+    layout.size = {40.0f, 24.0f};
+    layout.offsetMin = {15.0f, 12.0f};
+    layout.clipChildren = true;
+    child.SetLayout(layout);
+    UIStyle style;
+    style.backgroundColor = {1.0f, 1.0f, 1.0f, 1.0f};
+    style.cornerRadius = 4.0f;
+    style.boxShadow = {{0.0f, 3.0f}, 2.0f, 0.0f, {0.0f, 0.0f, 0.0f, 0.4f}};
+    child.SetStyle(style);
+    child.SetInteractive(true);
+    root.LayoutWith({120.0f, 80.0f}, 1.0f);
+    const auto rect = child.GetLayoutRect();
+    const auto paint = [&]
+    {
+        UIDrawSnapshot frame;
+        root.BuildDrawSnapshot(frame);
+        return frame;
+    };
+    const auto first = paint();
+    const auto cached = paint();
+    ASSERT_GT(cached.batches.size(), 1u);
+    EXPECT_EQ(first.batches.size(), cached.batches.size());
+    EXPECT_GT(cached.diagnostics.paintBlockHitCount, 0u);
+    const auto& outer = cached.batches.front();
+    const auto& fill = cached.batches.back();
+    ASSERT_LT(outer.clipIndex, cached.clips.size());
+    ASSERT_LT(fill.clipIndex, cached.clips.size());
+    EXPECT_FLOAT_EQ(cached.clips[outer.clipIndex].right, 120.0f);
+    EXPECT_FLOAT_EQ(cached.clips[fill.clipIndex].right, rect.x + rect.width);
+    EXPECT_GT(outer.vertexCount, 4u);
+    float bottom = 0.0f;
+    for (uint32_t i = 0; i < outer.vertexCount; ++i)
+        bottom = (std::max)(bottom, cached.vertices[outer.firstVertex + i].position[1]);
+    EXPECT_FLOAT_EQ(bottom, rect.y + rect.height + 5.0f);
+    EXPECT_NE(root.HitTest({rect.x + 10.0f, bottom - 1.0f}), &child);
+    style.boxShadow = {};
+    child.SetStyle(style);
+    EXPECT_EQ(paint().batches.size(), 1u);
 }
 
 TEST(NSSParserTests, ParsesTextShadowStyle)

@@ -57,6 +57,7 @@ namespace NLS::UI
         std::optional<bool> interactive;
         std::optional<bool> focusRingVisible;
         std::optional<float> cornerRadius;
+        std::optional<UIBoxShadow> boxShadow;
         std::optional<float> cornerTopLeft;
         std::optional<float> cornerTopRight;
         std::optional<float> cornerBottomRight;

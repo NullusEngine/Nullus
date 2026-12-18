@@ -261,6 +261,22 @@ TEST(XmlSyntaxTreeTests, ImportedSheetsUseOwnerPathsAndPreserveSpecificityAndVar
     std::filesystem::remove_all(root);
 }
 
+TEST(XmlSyntaxTreeTests, BoxShadowSurvivesTextAndArtifactRoundTrips)
+{
+    const auto tree = NxmlImporter::Import(R"xml(<VisualElement name="card" style-box-shadow="0 3px 2px -1 #00000066" />)xml");
+    ASSERT_TRUE(tree);
+    const auto saved = NxmlImporter::Import(NxmlWriter::Write(*tree));
+    ASSERT_TRUE(saved);
+    const auto cooked = VisualTreeAssetCodec::Decode(VisualTreeAssetCodec::Encode(*saved));
+    ASSERT_TRUE(cooked);
+    ASSERT_NE(cooked->GetRoot(), nullptr);
+    const auto& shadow = cooked->GetRoot()->style.boxShadow;
+    EXPECT_FLOAT_EQ(shadow.offset.y, 3.0f);
+    EXPECT_FLOAT_EQ(shadow.blur, 2.0f);
+    EXPECT_FLOAT_EQ(shadow.spread, -1.0f);
+    EXPECT_FLOAT_EQ(shadow.color.a, 0.4f);
+}
+
 TEST(XmlSyntaxTreeTests, InlineNssOverridesSheetsAndSurvivesSourceAndArtifactRoundTrip)
 {
     const auto tree = NxmlImporter::Import(R"xml(

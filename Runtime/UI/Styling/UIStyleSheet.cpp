@@ -86,6 +86,8 @@ namespace NLS::UI
         if (focusRingVisible) style.focusRingVisible = *focusRingVisible;
         if (cornerRadius)
             style.cornerRadius = (std::max)(0.0f, *cornerRadius);
+        if (boxShadow)
+            style.boxShadow = *boxShadow;
         if (borderWidth)
             style.borderWidth = (std::max)(0.0f, *borderWidth);
         if (borderColor)

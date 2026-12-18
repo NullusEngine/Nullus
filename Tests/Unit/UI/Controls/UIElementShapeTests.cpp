@@ -96,6 +96,26 @@ TEST(UIElementShapeTests, ANewShapeElementCarriesNothing)
     EXPECT_EQ(element->GetShapePrimitiveCount(), 0u);
 }
 
+TEST(UIElementShapeTests, BoxShadowFollowsTheTriangleInsteadOfTheLayoutRectangle)
+{
+    auto shape = MakeShape(40.0f, 30.0f, 10.0f, 20.0f);
+    shape->AddShapeTriangle({3.0f, 5.0f}, {12.0f, 5.0f}, {7.0f, 11.0f}, kColor);
+    UIStyle style;
+    style.boxShadow = {{-2.0f, 4.0f}, 0.0f, 0.0f, {0.0f, 0.0f, 0.0f, 0.5f}};
+    shape->SetStyle(style);
+    const auto frame = BuildFrameForChild(std::move(shape), 90.0f, 80.0f);
+    ASSERT_EQ(frame.vertices.size(), 6u);
+    for (size_t i = 0; i < 3; ++i)
+    {
+        const auto& shadow = frame.vertices[i];
+        const auto& face = frame.vertices[i + 3u];
+        EXPECT_FLOAT_EQ(shadow.position[0], face.position[0] - 2.0f);
+        EXPECT_FLOAT_EQ(shadow.position[1], face.position[1] + 4.0f);
+        EXPECT_FLOAT_EQ(shadow.color[3], 0.5f);
+        EXPECT_FLOAT_EQ(face.color[0], kColor.r);
+    }
+}
+
 TEST(UIElementShapeTests, ATriangleIsOnePrimitive)
 {
     auto element = MakeShape(32.0f, 32.0f);

@@ -19,6 +19,13 @@ public:
     using ImportPolicy = std::function<bool(const std::filesystem::path&)>;
 
     /**
+     * @brief Parses a resolved box-shadow value shared by NSS and typed NXML attributes.
+     * @param value Offsets, optional blur and spread, and color, or none.
+     * @return Parsed shadow, or no value for malformed lengths or colors.
+     */
+    [[nodiscard]] static std::optional<UIBoxShadow> ParseBoxShadow(std::string_view value);
+
+    /**
      * @brief Loads a sheet and its relative imports in cascade order.
      * @param path Source file path.
      * @param diagnostics Optional source locations and errors.

@@ -579,6 +579,17 @@ namespace NLS::UI
         NumericDrag
     };
 
+    /** @brief A single outer shadow in logical units. Zero color alpha disables drawing. */
+    struct UIBoxShadow
+    {
+        NLS::Maths::Vector2 offset{0.0f, 0.0f};
+        float blur = 0.0f;
+        float spread = 0.0f;
+        NLS::Maths::Color color{0.0f, 0.0f, 0.0f, 0.0f};
+
+        friend bool operator==(const UIBoxShadow&, const UIBoxShadow&) = default;
+    };
+
     STRUCT(NLS_UI_API UIStyle)
     {
         GENERATED_BODY()
@@ -594,6 +605,9 @@ namespace NLS::UI
         // Corner radius in surface pixels. The shared background fill uses it instead of a plain quad, which gives
         // buttons, rows and cards the rounded frame the old hub drew without each control re-implementing it.
         float cornerRadius = 0.0f;
+        UIBoxShadow boxShadow;
+        // Geometry generated at a variable scale can keep the same NSS shadow proportions.
+        float boxShadowScale = 1.0f;
         // Top-left, top-right, bottom-right, bottom-left. When any component is
         // non-zero it is used instead of the uniform cornerRadius.
         NLS::Maths::Vector4 cornerRadii { 0.0f, 0.0f, 0.0f, 0.0f };

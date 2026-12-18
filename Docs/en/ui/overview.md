@@ -154,6 +154,22 @@ Button { background-color: var(--accent, #808080); }
 
 Buttons inside a container with class `warning` use red, and their siblings outside that container use blue. Within one element, specificity wins, followed by source order across the referenced sheets. A missing or cyclic reference uses the optional fallback, which may itself contain `var()`. Without a usable fallback the affected declaration is skipped. Canonical NSS output retains variable declarations and references.
 
+Use `box-shadow` in an NSS rule or an NXML `style` attribute. This card casts a shadow 3 logical units down, reaching 5 units below the bottom edge. Pressing the card hides its shadow.
+
+```css
+:root { --card-shadow: rgba(0, 0, 0, 0.4); }
+.card {
+    background-color: #535353;
+    corner-radius: 8;
+    box-shadow: 0 3px 2px 0 var(--card-shadow);
+}
+.card:active { box-shadow: none; }
+```
+
+Specify horizontal offset, vertical offset, blur radius, spread and color in that order. Lengths accept numbers with or without `px`. Positive offsets move right and down. Blur and spread default to zero. To specify spread, include the blur radius first. Blur must be nonnegative. Negative spread shrinks the shadow. Colors can reference theme variables. Each element accepts one outer shadow. Use `none` to clear it.
+
+You can also use `style-box-shadow="0 3px 2px #00000066"` or set `UIStyle::boxShadow` in C++. Shadows follow the background corners of ordinary controls and the geometry of a populated `Shape`. They draw behind content without changing layout or hit targets. Ancestor clipping still applies.
+
 `UIStyleSheet` supports style patches that apply per state. Available state bits are `Hovered`, `Pressed`, `Focused`, `Disabled`, `Checked`, `Selected`, and `Invalid`.
 
 A patch can override background color, foreground color, opacity, and similar properties. The input router maintains states during interaction, and elements also store `hovered`, `checked`, `selected`, and `invalid` flags.

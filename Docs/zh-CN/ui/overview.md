@@ -154,6 +154,22 @@ Button { background-color: var(--accent, #808080); }
 
 带有 `warning` 类的容器内按钮为红色，容器外的按钮为蓝色。同一元素的多条声明先比较选择器优先级，再比较样式表引用顺序和表内声明顺序。变量缺失或引用成环时使用可选的回退值，回退值可嵌套 `var()`。没有可用回退值时跳过该声明。规范化写出 NSS 时保留变量声明和引用。
 
+在 NSS 或 NXML 的 `style` 属性中使用 `box-shadow`。下面的卡片向下投影 3 个逻辑单位，阴影最远延伸到卡片下沿之外 5 个单位。按下时阴影消失。
+
+```css
+:root { --card-shadow: rgba(0, 0, 0, 0.4); }
+.card {
+    background-color: #535353;
+    corner-radius: 8;
+    box-shadow: 0 3px 2px 0 var(--card-shadow);
+}
+.card:active { box-shadow: none; }
+```
+
+依次填写水平偏移、垂直偏移、模糊半径、扩散量和颜色。长度可写数字或加 `px`。正偏移向右、向下。模糊半径和扩散量都可以省略，默认为 0。指定扩散量时需先写模糊半径。模糊半径必须非负，负扩散量会收缩阴影。颜色支持主题变量。每个控件支持一层外阴影，用 `none` 清除。
+
+也可以写 `style-box-shadow="0 3px 2px #00000066"` 或在 C++ 中设置 `UIStyle::boxShadow`。普通控件沿背景圆角投影，有几何数据的 `Shape` 沿自身轮廓投影。阴影绘制在内容后方，不增加布局尺寸和点击范围，超出祖先裁剪区的部分不可见。
+
 `UIStyleSheet` 支持按状态生效的样式补丁。可用的状态位：
 
 `Hovered`、`Pressed`、`Focused`、`Disabled`、`Checked`、`Selected`、`Invalid`。

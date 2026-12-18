@@ -27,7 +27,7 @@ void PaintSubAssetBand(UI::Shape& shape, const Maths::Rect& rect, float scale, b
     const float middle = rect.height * 0.5f;
     const float halfNotch = 11.0f * scale;
 
-    // Horizontal strips keep the concave continuation cutout open. The same contour casts the shadow.
+    // Horizontal strips keep the concave continuation cutout open.
     Maths::Vector2 previousLeft{rect.x + radius, rect.y};
     Maths::Vector2 previousRight{rect.x + rect.width - radius, rect.y};
     const auto span = [&](float y, float leftInset, float rightInset)
@@ -231,7 +231,6 @@ void AssetBrowserView::AddSubAssetStrip(const AssetBrowserGridLayout& layout, co
     const float left = firstCell.min.x - (marginStart ? 4.0f * scale : layout.horizontalSpacing - 2.0f * scale);
     const float right = lastCell.max.x + (marginEnd ? 10.0f : 4.0f) * scale;
     const float height = layout.cellWidth - 4.0f - 3.5f * scale;
-    const float shadowExtent = 5.0f * scale;
     const float padding = 12.0f * scale;
 
     auto strip = std::make_unique<UI::Shape>("subasset-group-bg/" + std::to_string(begin));
@@ -240,22 +239,15 @@ void AssetBrowserView::AddSubAssetStrip(const AssetBrowserGridLayout& layout, co
     UI::UILayoutParams bounds;
     bounds.positionType = UI::UIPositionType::Absolute;
     bounds.offsetMin = {left - padding, std::round(firstCell.min.y + 4.0f)};
-    bounds.size = {right - left + 2.0f * padding, height + shadowExtent};
+    bounds.size = {right - left + 2.0f * padding, height};
     strip->SetLayout(bounds);
+    auto stripStyle = strip->GetAuthoredStyle();
+    stripStyle.boxShadowScale = scale;
+    strip->SetStyle(stripStyle);
     auto& shape = static_cast<UI::Shape&>(grid->AddChild(std::move(strip)));
     const auto style = styles.Resolve(shape);
     const Maths::Rect face{padding, 0.0f, right - left, height};
     const bool continues = !segment.trueSegmentEnd;
-    constexpr int layers = 5;
-    for (int i = layers; i > 0; --i)
-    {
-        const float amount = static_cast<float>(i) / layers;
-        const float spread = amount * 2.0f * scale;
-        const Maths::Rect shadow{face.x - spread, amount * shadowExtent - spread, face.width + 2.0f * spread, face.height + spread};
-        auto color = style.borderColor;
-        color.a *= (1.0f - 0.8f * amount) / 2.6f;
-        PaintSubAssetBand(shape, shadow, scale, marginStart, continues, color);
-    }
     PaintSubAssetBand(shape, face, scale, marginStart, continues, style.color);
 }
 } // namespace NLS::Editor

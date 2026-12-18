@@ -2089,6 +2089,22 @@ namespace NLS::UI
         return true;
     }
 
+    void UIElement::PaintShadowLayer(UiPaintContext& context, const NLS::Maths::Rect& bounds,
+                                     const NLS::Maths::Color& color) const
+    {
+        const auto& style = CurrentStyle();
+        auto radii = style.cornerRadii;
+        if (radii.x <= 0.0f && radii.y <= 0.0f && radii.z <= 0.0f && radii.w <= 0.0f)
+            radii = {style.cornerRadius, style.cornerRadius, style.cornerRadius, style.cornerRadius};
+        const float expansion = (bounds.width - context.ToSurface(m_layoutRect).width) * 0.5f;
+        const auto expanded = [expansion](float radius)
+        {
+            return radius > 0.0f ? (std::max)(0.0f, radius + expansion) : 0.0f;
+        };
+        radii = {expanded(radii.x), expanded(radii.y), expanded(radii.z), expanded(radii.w)};
+        AddStyleBackground(context.Snapshot(), bounds, radii, ToArray(color), context.GetClipIndex(), context.GetDepth());
+    }
+
     void UIElement::BuildDrawSnapshotInternal(UiPaintContext& context) const
     {
         auto& snapshot = context.Snapshot();
@@ -2194,7 +2210,6 @@ namespace NLS::UI
 
         if (!reusedOwnPaint)
         {
-
             const auto color = CurrentStyle().backgroundColor;
             const auto alpha = std::clamp(color.a * CurrentStyle().opacity, 0.0f, 1.0f);
             // A Mask with showMaskGraphic disabled still defines the stencil shape; it just does not paint the shared
@@ -2206,6 +2221,36 @@ namespace NLS::UI
             // the shared part every element paints.
             if (paintsBackground && surfaceRect.width > 0.0f && surfaceRect.height > 0.0f)
             {
+                const auto& shadow = CurrentStyle().boxShadow;
+                if (shadow.color.a > 0.0f && CurrentStyle().boxShadowScale > 0.0f)
+                {
+                    // An element clips its contents, while only its ancestors clip the outer shadow.
+                    auto shadowContext = context;
+                    shadowContext.SetClipIndex(inheritedClip ? snapshot.AddClip(*inheritedClip) : UIClipIndexNone);
+                    const float zoom = context.GetTransform() ? context.GetTransform()->zoom : 1.0f;
+                    const float scale = zoom * CurrentStyle().boxShadowScale;
+                    const float blur = (std::max)(0.0f, shadow.blur);
+                    const float opacity = std::clamp(shadow.color.a * CurrentStyle().opacity * context.GetInheritedOpacity(), 0.0f, 1.0f);
+                    const int layers = blur > 0.0f ? 5 : 1;
+                    float accumulated = 0.0f;
+                    for (int i = layers - 1; i >= 0; --i)
+                    {
+                        const float t = layers == 1 ? 0.0f : static_cast<float>(i) / (layers - 1);
+                        const float expand = (shadow.spread + blur * (2.0f * t - 1.0f)) * scale;
+                        const NLS::Maths::Rect bounds{surfaceRect.x + shadow.offset.x * scale - expand,
+                                                      surfaceRect.y + shadow.offset.y * scale - expand,
+                                                      surfaceRect.width + 2.0f * expand,
+                                                      surfaceRect.height + 2.0f * expand};
+                        if (bounds.width <= 0.0f || bounds.height <= 0.0f)
+                            continue;
+                        auto tint = shadow.color;
+                        // Weight the outer samples less and keep their combined opacity equal to the authored value.
+                        const float weight = layers == 1 ? 1.0f : (1.0f - 0.8f * t) / 3.0f;
+                        tint.a = std::clamp(opacity * weight / (1.0f - accumulated), 0.0f, 1.0f);
+                        accumulated += opacity * weight;
+                        PaintShadowLayer(shadowContext, bounds, tint);
+                    }
+                }
                 if (alpha > 0.0f)
                 {
                     NLS::Maths::Vector4 radii = CurrentStyle().cornerRadii;

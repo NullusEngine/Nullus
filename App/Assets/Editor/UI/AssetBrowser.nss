@@ -167,8 +167,7 @@ TextField.ab-search-input {
 
 .asset-browser .ab-subasset-slate {
     color: var(--editor-subasset-slate);
-    border-color: var(--editor-subasset-shadow);
-    border-width: 0;
+    box-shadow: 0 3px 2px var(--editor-subasset-shadow);
 }
 
 .asset-browser .ab-preview-selected {

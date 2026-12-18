@@ -450,6 +450,14 @@ namespace NLS::UI
         // frame depend on how many times something was drawn.
         virtual void OnPaint(UiPaintContext& context) const;
 
+        /**
+         * @brief Paints one shadow sample behind this element using its silhouette.
+         * @param context Surface and ancestor clip for the shadow.
+         * @param bounds Offset and expanded surface bounds for this sample.
+         * @param color Shadow color with sample weight and inherited opacity applied.
+         */
+        virtual void PaintShadowLayer(UiPaintContext & context, const NLS::Maths::Rect& bounds, const NLS::Maths::Color& color) const;
+
         // Whether the shared background, border and background-image block is drawn for this element. A stencil
         // Mask that does not show its mask graphic says false; everything else keeps the default and pays nothing
         // extra for the hook.

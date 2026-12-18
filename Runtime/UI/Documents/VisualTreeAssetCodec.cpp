@@ -1,6 +1,7 @@
 #include "UI/Documents/VisualTreeAssetCodec.h"
 
 #include "UI/Documents/NxmlAttributeParser.h"
+#include "UI/Styling/NSSWriter.h"
 
 #include <algorithm>
 #include <charconv>
@@ -101,6 +102,8 @@ namespace
             output << "style color " << Quote(Color(style.color)) << '\n';
         output << "style opacity " << Quote(Number(style.opacity)) << '\n';
         output << "style cornerradius " << Quote(Number(style.cornerRadius)) << '\n';
+        if (style.boxShadow != UIBoxShadow{})
+            output << "style boxshadow " << Quote(NSSWriter::WriteBoxShadow(style.boxShadow)) << '\n';
         output << "style borderwidth " << Quote(Number(style.borderWidth)) << '\n';
         output << "style bordercolor " << Quote(Color(style.borderColor)) << '\n';
         output << "style visible " << (style.visible ? "true" : "false") << '\n';

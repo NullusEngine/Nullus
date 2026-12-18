@@ -49,9 +49,18 @@ public:
 
 protected:
     void OnPaint(UiPaintContext& context) const override;
+    void PaintShadowLayer(UiPaintContext & context, const NLS::Maths::Rect& bounds, const NLS::Maths::Color& color) const override;
     bool AcceptsLocalPick(NLS::Maths::Vector2 point) const override;
 
 private:
+    /**
+     * @brief Emits the retained triangles at the requested bounds.
+     * @param context Current surface, depth and clipping state.
+     * @param bounds Destination of the shape in surface coordinates.
+     * @param shadow Optional shadow color in place of the source colors.
+     */
+    void PaintTriangles(UiPaintContext & context, const NLS::Maths::Rect& bounds, const NLS::Maths::Color* shadow) const;
+
     struct Triangle
     {
         std::array<NLS::Maths::Vector2, 3> points;

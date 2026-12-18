@@ -1297,6 +1297,17 @@ namespace
             patch.textOverflowPosition = *found;
             return true;
         }
+        if (name == "box-shadow")
+        {
+            const auto shadow = NSSParser::ParseBoxShadow(value);
+            if (!shadow)
+            {
+                error = "box-shadow expects none or x y [blur [spread]] color with non-negative blur";
+                return false;
+            }
+            patch.boxShadow = *shadow;
+            return true;
+        }
         if (name == "text-shadow")
         {
             std::istringstream stream(value);
@@ -1499,6 +1510,32 @@ namespace
 
 namespace NLS::UI
 {
+std::optional<UIBoxShadow> NSSParser::ParseBoxShadow(std::string_view value)
+{
+    UIBoxShadow shadow;
+    const auto text = Trim(value);
+    if (text == "none")
+        return shadow;
+
+    // Leave the color intact so rgb() and rgba() can contain spaces.
+    std::array<float*, 4> lengths{&shadow.offset.x, &shadow.offset.y, &shadow.blur, &shadow.spread};
+    size_t start = 0;
+    size_t count = 0;
+    while (count < lengths.size())
+    {
+        const auto end = text.find_first_of(" \t\r\n", start);
+        if (end == std::string::npos || !ParsePixels(text.substr(start, end - start), *lengths[count]))
+            break;
+        ++count;
+        start = text.find_first_not_of(" \t\r\n", end);
+        if (start == std::string::npos)
+            return std::nullopt;
+    }
+    if (count < 2 || shadow.blur < 0.0f || !ParseColor(text.substr(start), shadow.color))
+        return std::nullopt;
+    return shadow;
+}
+
 void UIStyleRule::CollectVariables(NSSVariables& variables) const
 {
     for (const auto& declaration : declarations)

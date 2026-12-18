@@ -272,20 +272,35 @@ void Shape::OnPaint(UiPaintContext& context) const
     if (!context.IsValid() || m_triangles.empty())
         return;
 
-    const auto rect = context.ToSurface(GetLayoutRect());
-    if (rect.width <= 0.0f || rect.height <= 0.0f)
+    PaintTriangles(context, context.ToSurface(GetLayoutRect()), nullptr);
+}
+
+void Shape::PaintShadowLayer(UiPaintContext& context, const NLS::Maths::Rect& bounds, const NLS::Maths::Color& color) const
+{
+    if (m_triangles.empty())
+        UIElement::PaintShadowLayer(context, bounds, color);
+    else
+        PaintTriangles(context, bounds, &color);
+}
+
+void Shape::PaintTriangles(UiPaintContext& context, const NLS::Maths::Rect& rect, const NLS::Maths::Color* shadow) const
+{
+    const auto& layout = GetLayoutRect();
+    if (rect.width <= 0.0f || rect.height <= 0.0f || layout.width <= 0.0f || layout.height <= 0.0f)
         return;
 
+    const float scaleX = rect.width / layout.width;
+    const float scaleY = rect.height / layout.height;
     auto& snapshot = context.Snapshot();
     const auto clipIndex = context.GetClipIndex();
     const auto sortKey = static_cast<uint64_t>(context.GetDepth());
-    const auto opacity = GetStyle().opacity;
+    const auto opacity = shadow ? shadow->a : GetStyle().opacity;
     constexpr uint32_t maxBatchSize = (std::min)(UIRenderDevice::MaxVerticesPerPage, UIRenderDevice::MaxIndicesPerPage);
     const auto firstBatch = snapshot.batches.size();
     for (const auto& triangle : m_triangles)
     {
-        const auto& color = triangle.color;
-        const float alpha = std::clamp(color.a * opacity, 0.0f, 1.0f);
+        const auto& color = shadow ? *shadow : triangle.color;
+        const float alpha = std::clamp(triangle.color.a * opacity, 0.0f, 1.0f);
         if (alpha <= 0.0f)
             continue;
 
@@ -302,7 +317,7 @@ void Shape::OnPaint(UiPaintContext& context) const
         auto& batch = snapshot.batches.back();
         for (const auto& point : triangle.points)
         {
-            snapshot.vertices.push_back({{rect.x + point.x, rect.y + point.y}, {0.0f, 0.0f}, {color.r, color.g, color.b, alpha}});
+            snapshot.vertices.push_back({{rect.x + point.x * scaleX, rect.y + point.y * scaleY}, {0.0f, 0.0f}, {color.r, color.g, color.b, alpha}});
             snapshot.indices.push_back(batch.vertexCount++);
         }
         batch.indexCount = batch.vertexCount;

@@ -6351,10 +6351,22 @@ TEST(AssetThumbnailBehaviorTests, PrefabDrawPrewarmContinuesImmediatelyAndBacksO
         1.1,
         resourcePendingDelaySeconds,
         0.25);
-    EXPECT_NEAR(
+    scheduler.BeginFrame(3u, false);
+    input.nowSeconds = 1.104;
+    EXPECT_FALSE(scheduler.TryBeginHeavyGpuPreview(input));
+    input.nowSeconds = 1.116;
+    ASSERT_TRUE(scheduler.TryBeginHeavyGpuPreview(input));
+    scheduler.FinishActiveWork(10000u);
+    scheduler.RecordHeavyGpuPreviewResult(
+        true,
+        true,
+        "thumbnail-gpu-preview-resources-pending:mesh=1/2",
+        input.nowSeconds,
+        resourcePendingDelaySeconds,
+        0.25);
+    EXPECT_DOUBLE_EQ(
         scheduler.GetNextHeavyGpuPreviewContinuationTime(),
-        1.15,
-        1e-12);
+        input.nowSeconds + resourcePendingDelaySeconds);
 }
 
 TEST(AssetThumbnailBehaviorTests, HeavyGpuPreviewEventuallyAdvancesAcrossOverTargetFrames)

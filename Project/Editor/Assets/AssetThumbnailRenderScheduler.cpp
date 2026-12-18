@@ -7,6 +7,7 @@ namespace NLS::Editor
 namespace
 {
 constexpr uint64_t kSceneAssemblyBackoffMinimumOverrunMicroseconds = 4000u;
+constexpr double kSceneAssemblyOverrunBackoffSeconds = 0.008;
 // Keep the cost estimate stable across short editor spikes. Budget admission
 // still reacts immediately to an over-target frame, while the learned cost
 // follows the 60-frame history required by the thumbnail scheduler contract.
@@ -362,7 +363,8 @@ void AssetThumbnailRenderScheduler::RecordHeavyGpuPreviewResult(
     const bool prefabSceneContinuation = IsAssetBrowserPrefabPreviewSceneContinuationDiagnostic(diagnostic);
     if (prefabSceneContinuation && continuationDelay == 0.0 && m_frameInitialized && m_consumedMicroseconds > m_frameBudgetMicroseconds && m_consumedMicroseconds - m_frameBudgetMicroseconds > kSceneAssemblyBackoffMinimumOverrunMicroseconds)
     {
-        continuationDelay = resourcePendingDelaySeconds;
+        // Assembly and draw prewarm already have work ready for the next frame.
+        continuationDelay = (std::min)(resourcePendingDelaySeconds, kSceneAssemblyOverrunBackoffSeconds);
     }
     const bool resourceContinuation = pending &&
         (diagnostic.rfind("thumbnail-gpu-preview-readback-pending", 0u) == 0u ||

@@ -1,3 +1,7 @@
+#ifndef NOMINMAX
+    #define NOMINMAX
+#endif
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -37,6 +41,7 @@
 #include "Rendering/Resources/Mesh.h"
 #include "Rendering/Settings/DriverSettings.h"
 #include "Rendering/SceneRendererFactory.h"
+#include "SceneSystem/Scene.h"
 #include "Core/ServiceLocator.h"
 #include "Tests/Support/RenderingThreadTestHelpers.h"
 
@@ -2373,6 +2378,59 @@ TEST(RenderFrameworkContractTests, CompletionTokenExposesExplicitPollContract)
 
     EXPECT_TRUE(token.IsComplete());
     EXPECT_EQ(token.pollCalls, 2u);
+}
+
+TEST(RenderFrameworkContractTests, ScenePreviewRoutesShadedAssetsAndIsolatesMeshOverlays)
+{
+    using namespace NLS::Engine;
+    EXPECT_EQ(ResolveSceneRendererKind(ScenePreviewKind::Prefab, SceneRendererKind::Deferred), SceneRendererKind::Deferred);
+    EXPECT_EQ(ResolveSceneRendererKind(ScenePreviewKind::Material, SceneRendererKind::Forward), SceneRendererKind::Forward);
+    EXPECT_EQ(ResolveSceneRendererKind(ScenePreviewKind::Mesh, SceneRendererKind::Deferred), SceneRendererKind::Forward);
+    Scene scene;
+    const auto preview = CreatePreviewSceneDescriptor(scene, ScenePreviewKind::Prefab);
+    EXPECT_TRUE(preview.suppressHZBOcclusion);
+    EXPECT_TRUE(preview.suppressLightGridCompute);
+    EXPECT_FALSE(preview.includeSkyboxes);
+    EXPECT_FALSE(preview.viewOptions.includeParticles);
+    EXPECT_FALSE(preview.viewOptions.postProcessing);
+    EXPECT_EQ(preview.viewOptions.backgroundColor.w, 0.0f);
+    const BaseSceneRenderer::SceneDescriptor normal{scene, std::nullopt, nullptr};
+    EXPECT_TRUE(normal.includeSkyboxes);
+    EXPECT_TRUE(normal.viewOptions.includeParticles);
+    EXPECT_TRUE(normal.viewOptions.postProcessing);
+}
+
+TEST(RenderFrameworkContractTests, DeferredBackgroundPreviewAbortsPrewarmAndChecksPipelineReadiness)
+{
+    using namespace NLS::Engine;
+    NLS::Render::Driver driver(MakeContractDriverSettings());
+    NLS::Render::DriverTestAccess::PauseThreadedRenderingWorkers(driver);
+    ScopedLocatedDriver located(driver);
+    Scene scene;
+    DeferredSceneRenderer::ConstructionOptions options;
+    options.loadPipelineResources = false;
+    DeferredSceneRenderer renderer(driver, options);
+    NLS::Render::Camera camera;
+    NLS::Render::FrameDescriptor frame;
+    frame.renderWidth = frame.renderHeight = 64u;
+    frame.camera = &camera;
+    ASSERT_TRUE(NLS::Render::ABaseRenderer::TryBeginGlobalFrameForBackgroundPreview());
+    struct FrameGuard
+    {
+        ~FrameGuard() { NLS::Render::ABaseRenderer::EndGlobalFrameForBackgroundPreview(); }
+    } guard;
+    renderer.AddDescriptor<BaseSceneRenderer::SceneDescriptor>(CreatePreviewSceneDescriptor(scene, ScenePreviewKind::Prefab));
+    const auto warmup = renderer.PrewarmBackgroundPreviewDraws(frame, 17u, 4u);
+    EXPECT_TRUE(warmup.supported);
+    EXPECT_TRUE(warmup.complete);
+    EXPECT_EQ(warmup.nextDrawIndex, 0u);
+    EXPECT_FALSE(renderer.IsFrameActive());
+    renderer.AddDescriptor<BaseSceneRenderer::SceneDescriptor>(CreatePreviewSceneDescriptor(scene, ScenePreviewKind::Prefab));
+    renderer.BeginFrameForBackgroundPreview(frame);
+    ASSERT_TRUE(renderer.IsFrameActive());
+    EXPECT_TRUE(renderer.IsThreadedFramePublishSkippedForCurrentFrame());
+    EXPECT_FALSE(renderer.GetFrameDescriptor().applyToneMapping);
+    renderer.AbortFrameForBackgroundPreview();
 }
 
 TEST(RenderFrameworkContractTests, DefaultSceneRendererFactoryCreatesDeferredRenderer)

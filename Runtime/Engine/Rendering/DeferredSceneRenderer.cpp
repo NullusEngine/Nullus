@@ -519,6 +519,47 @@ namespace
 		}
 	}
 
+
+    bool IsForwardOpaqueMaterial(const NLS::Render::Material& material)
+    {
+        const auto* shader = material.GetShader();
+        return shader && shader->GetMaterialInterface()->forwardOpaque && !material.IsBlendable();
+    }
+
+    NLS::Render::MaterialPipelineStateOverrides ForwardOpaqueDepthOverrides(const NLS::Engine::SceneRenderOptions& options)
+    {
+        using namespace NLS::Render;
+        MaterialPipelineStateOverrides overrides;
+        overrides.SetColorFormats(std::span<const TextureFormat>{});
+        overrides.SetColorSpaces(std::span<const TextureColorSpace>{});
+        overrides.colorWrite = false;
+        overrides.blending = false;
+        overrides.depthTest = true;
+        overrides.depthWrite = true;
+        overrides.hasDepthAttachment = true;
+        overrides.depthFormat = kDeferredGBufferDepthFormat;
+        ApplySceneGeometryOverrides(options, overrides);
+        overrides.stencilTest = true;
+        overrides.stencilWriteMask = kForwardOpaqueStencilBit;
+        overrides.stencilReadMask = kForwardOpaqueStencilBit;
+        overrides.stencilReference = kForwardOpaqueStencilBit;
+        overrides.stencilCompare = EComparaisonAlgorithm::ALWAYS;
+        overrides.stencilPassOp = EOperation::REPLACE;
+        return overrides;
+    }
+
+    NLS::Render::MaterialPipelineStateOverrides ForwardOpaqueColorOverrides(const NLS::Engine::SceneRenderOptions& options)
+    {
+        NLS::Render::MaterialPipelineStateOverrides overrides;
+        overrides.depthWrite = false;
+        overrides.depthTest = true;
+        overrides.blending = false;
+        overrides.depthCompare = NLS::Render::EComparaisonAlgorithm::EQUAL;
+        ApplySceneGeometryOverrides(options, overrides);
+        overrides.hasDepthAttachment = true;
+        overrides.depthFormat = NLS::Render::kDeferredGBufferDepthFormat;
+        return overrides;
+    }
 }
 
 namespace NLS::Engine
@@ -827,11 +868,6 @@ DeferredSceneRenderer::EstimateThreadedDeferredDrawCounts(const AllDrawables& dr
 			};
 
 		const auto gbufferPso = CreateSceneDefaultPipelineState(*this);
-        const auto isForwardOpaque = [](const NLS::Render::Material& material)
-        {
-            const auto* shader = material.GetShader();
-            return shader && shader->GetMaterialInterface()->forwardOpaque && !material.IsBlendable();
-        };
         const auto device = GetExplicitDevice();
         const auto deviceIdentity = device != nullptr ? device->GetCacheIdentity() : 0u;
         const bool allowBatch = capturedFrame != nullptr && !logPreparedDrawResults && deviceIdentity != 0u && !drawables.opaques.empty() && drawables.viewOptions.geometryMode == SceneGeometryDrawMode::Shaded && drawables.viewOptions.debugMode == SceneDisplayDebugMode::None;
@@ -856,27 +892,12 @@ DeferredSceneRenderer::EstimateThreadedDeferredDrawCounts(const AllDrawables& dr
 			const auto& drawable = entry.second;
 			if (!drawable.material)
 				continue;
-            if (isForwardOpaque(*drawable.material))
+            if (IsForwardOpaqueMaterial(*drawable.material))
             {
                 using namespace NLS::Render;
                 if (!drawable.material->ResolveShaderForLightMode("DepthOnly"))
                     throw std::runtime_error("ForwardOpaque material requires a matching DepthOnly pass");
-                MaterialPipelineStateOverrides overrides;
-                overrides.SetColorFormats(std::span<const TextureFormat>{});
-                overrides.SetColorSpaces(std::span<const TextureColorSpace>{});
-                overrides.colorWrite = false;
-                overrides.blending = false;
-                overrides.depthTest = true;
-                overrides.depthWrite = true;
-                overrides.hasDepthAttachment = true;
-                overrides.depthFormat = kDeferredGBufferDepthFormat;
-                ApplySceneGeometryOverrides(drawables.viewOptions, overrides);
-                overrides.stencilTest = true;
-                overrides.stencilWriteMask = kForwardOpaqueStencilBit;
-                overrides.stencilReadMask = kForwardOpaqueStencilBit;
-                overrides.stencilReference = kForwardOpaqueStencilBit;
-                overrides.stencilCompare = EComparaisonAlgorithm::ALWAYS;
-                overrides.stencilPassOp = EOperation::REPLACE;
+                auto overrides = ForwardOpaqueDepthOverrides(drawables.viewOptions);
                 PreparedRecordedDraw depth;
                 if (!CaptureThreadedPreparedDraw(drawable, overrides, gbufferPso.depthFunc, "DepthOnly", depth) || !QueueThreadedRecordedDraw(std::move(depth), result.forwardOpaqueDepth))
                     throw std::runtime_error("Cannot capture ForwardOpaque DepthOnly pass");
@@ -1079,12 +1100,10 @@ DeferredSceneRenderer::EstimateThreadedDeferredDrawCounts(const AllDrawables& dr
 
             for(const auto& entry:drawables.opaques)
             {
-                const auto& drawable=entry.second;if(!drawable.material || !isForwardOpaque(*drawable.material))continue;
-                NLS::Render::MaterialPipelineStateOverrides overrides;
-                overrides.depthWrite=false;overrides.depthTest=true;overrides.blending=false;
-                overrides.depthCompare=NLS::Render::EComparaisonAlgorithm::EQUAL;
-                ApplySceneGeometryOverrides(drawables.viewOptions, overrides);
-                overrides.hasDepthAttachment=true;overrides.depthFormat=NLS::Render::kDeferredGBufferDepthFormat;
+                const auto& drawable = entry.second;
+                if (!drawable.material || !IsForwardOpaqueMaterial(*drawable.material))
+                    continue;
+                auto overrides = ForwardOpaqueColorOverrides(drawables.viewOptions);
                 PreparedRecordedDraw color;
                 const bool bufferDebug = Render::IsGBufferDebugMode(drawables.viewOptions.debugMode);
                 auto* debugMaterial = bufferDebug ? &ResolveSceneDebugMaterial(*drawable.material, drawables.viewOptions, true, false) : nullptr;
@@ -1235,8 +1254,12 @@ NLS::Render::RenderSceneBuildCommand DeferredSceneRenderer::BuildDeferredRenderS
                 NLS::Render::RegisterPreferredReadbackTexture(
                     package, preferredReadbackTexture, preferredReadbackTextureGeneration);
             package.renderTargetUseCount += additionalRenderTargetUseCount;
-            if (captureInput.drawables) AppendSceneDebugPasses(package, *frozenFrame, *captureInput.drawables);
-            AppendDistanceFieldScenePass(package, *frozenFrame, distanceFieldDebug, packet.frameId, distanceFieldSamplingRequired);
+            if (!captureInput.drawables || captureInput.drawables->viewOptions.previewKind == ScenePreviewKind::None)
+            {
+                if (captureInput.drawables)
+                    AppendSceneDebugPasses(package, *frozenFrame, *captureInput.drawables);
+                AppendDistanceFieldScenePass(package, *frozenFrame, distanceFieldDebug, packet.frameId, distanceFieldSamplingRequired);
+            }
             NLS::Render::FinalizePreparedDeferredScenePackage(package, frameDescriptorForBuilder);
             // RDG parity probe: every deferred package funnels through here, so
             // this is the single point that sees the completed pass plan. It
@@ -1680,12 +1703,25 @@ bool DeferredSceneRenderer::ResolveThreadedSceneCapture(
 
 void DeferredSceneRenderer::BeginFrame(const NLS::Render::FrameDescriptor& p_frameDescriptor)
 {
+    BeginSceneFrame(p_frameDescriptor, false);
+}
+
+void DeferredSceneRenderer::BeginFrameForBackgroundPreview(const Render::FrameDescriptor& frameDescriptor)
+{
+    BeginSceneFrame(frameDescriptor, true);
+}
+
+void DeferredSceneRenderer::BeginSceneFrame(const Render::FrameDescriptor& p_frameDescriptor, bool backgroundPreview)
+{
     NLS_PROFILE_SCOPE();
     NLS_ASSERT(HasFrameObjectBindingProvider(),
         "DeferredSceneRenderer requires a renderer-owned frame/object binding provider.");
     {
         NLS_PROFILE_NAMED_SCOPE("DeferredSceneRenderer::BeginFrame::BaseBeginFrame");
-        BaseSceneRenderer::BeginFrame(p_frameDescriptor);
+        if (backgroundPreview)
+            BaseSceneRenderer::BeginFrameForBackgroundPreview(p_frameDescriptor);
+        else
+            BaseSceneRenderer::BeginFrame(p_frameDescriptor);
     }
     m_skipThreadedFramePublish = false;
     m_pendingThreadedSceneParse.reset();
@@ -1728,9 +1764,86 @@ void DeferredSceneRenderer::BeginFrame(const NLS::Render::FrameDescriptor& p_fra
     }
     m_pendingThreadedSceneParse = std::move(parseInput);
     m_pendingThreadedSceneParseDropper = std::move(parseDropper);
-    m_currentThreadedHZBReadbackHandoff = std::make_shared<DeferredThreadedCaptureInput::HZBReadbackHandoff>();
+    if (!GetDescriptor<SceneDescriptor>().suppressHZBOcclusion)
+        m_currentThreadedHZBReadbackHandoff = std::make_shared<DeferredThreadedCaptureInput::HZBReadbackHandoff>();
     AddDescriptor<DeferredSceneDescriptor>({nullptr, {}, false});
     SetPendingRenderFramePacket(snapshot.value());
+}
+
+BaseSceneRenderer::BackgroundPreviewDrawPrewarmResult DeferredSceneRenderer::PrewarmBackgroundPreviewDraws(
+    const Render::FrameDescriptor& frameDescriptor,
+    size_t firstDrawIndex,
+    size_t maxDraws,
+    std::chrono::microseconds timeBudget)
+{
+    BackgroundPreviewDrawPrewarmResult result;
+    result.supported = true;
+    result.nextDrawIndex = firstDrawIndex;
+    BaseSceneRenderer::BeginFrameForBackgroundPreview(frameDescriptor);
+    if (!IsFrameActive())
+        return result;
+
+    struct PreviewFrame
+    {
+        DeferredSceneRenderer& renderer;
+        ~PreviewFrame()
+        {
+            renderer.SetActivePreparedPassBindingSet(nullptr);
+            renderer.AbortFrameForBackgroundPreview();
+        }
+    } frame{*this};
+    const auto drawables = ParseScene(Render::FreezeFrameDescriptor(GetFrameDescriptor()));
+    result.totalDrawCount = drawables.opaques.size() + drawables.decals.size() + drawables.transparents.size();
+    const auto start = (std::min)(firstDrawIndex, result.totalDrawCount);
+    result.nextDrawIndex = start;
+    const auto count = (std::min)((std::max)(size_t{1}, maxDraws), result.totalDrawCount - start);
+    const auto deadline = std::chrono::steady_clock::now() + timeBudget;
+    const auto depth = CreateSceneDefaultPipelineState(*this).depthFunc;
+    SetActivePreparedPassBindingSet(GetPreparedPassBindingSetPlaceholder());
+    const auto visit = [&](const SceneDrawables& entries, size_t base, const auto& prepare)
+    {
+        const size_t end = (std::min)(base + entries.size(), start + count);
+        while (result.nextDrawIndex >= base && result.nextDrawIndex < end)
+        {
+            if (result.nextDrawIndex != start && std::chrono::steady_clock::now() >= deadline)
+                break;
+            const auto& drawable = entries[result.nextDrawIndex++ - base].second;
+            if (drawable.material && drawable.mesh)
+                prepare(drawable);
+        }
+    };
+    visit(drawables.opaques, 0u, [&](const Drawable& drawable)
+          {
+        PreparedRecordedDraw prepared;
+        if (IsForwardOpaqueMaterial(*drawable.material))
+        {
+            auto overrides = ForwardOpaqueDepthOverrides(drawables.viewOptions);
+            (void)CaptureThreadedPreparedDraw(drawable, overrides, depth, "DepthOnly", prepared);
+            PreparedRecordedDraw color;
+            (void)CaptureThreadedPreparedDraw(drawable, ForwardOpaqueColorOverrides(drawables.viewOptions), Render::EComparaisonAlgorithm::EQUAL, "Forward", color);
+            return;
+        }
+        auto overrides = BuildGBufferMaterialOverrides(*drawable.material);
+        ApplySceneGeometryOverrides(drawables.viewOptions, overrides);
+        auto& material = ResolveGBufferDrawableMaterial(*drawable.material);
+        (void)CaptureThreadedPreparedDraw(drawable, material, overrides, depth, "GBuffer", prepared); });
+    visit(drawables.decals, drawables.opaques.size(), [&](const Drawable& drawable)
+          {
+        if (auto* material = ResolveDeferredDecalDrawableMaterial(*drawable.material))
+        {
+            PreparedRecordedDraw prepared;
+            const auto overrides = BuildDeferredDecalMaterialOverrides(*drawable.material);
+            (void)CaptureThreadedPreparedDraw(drawable, *material, overrides, GetDeferredDecalDepthCompare(), "DeferredDecal", prepared);
+        } });
+    visit(drawables.transparents, drawables.opaques.size() + drawables.decals.size(), [&](const Drawable& drawable)
+          {
+        Render::MaterialPipelineStateOverrides overrides;
+        overrides.depthWrite = false;
+        ApplySceneGeometryOverrides(drawables.viewOptions, overrides);
+        PreparedRecordedDraw prepared;
+        (void)CaptureThreadedPreparedDraw(drawable, overrides, depth, "Forward", prepared); });
+    result.complete = result.nextDrawIndex == result.totalDrawCount;
+    return result;
 }
 
 void DeferredSceneRenderer::DrawFrame()

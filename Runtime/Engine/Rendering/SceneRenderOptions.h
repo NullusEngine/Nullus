@@ -11,6 +11,15 @@
 
 namespace NLS::Engine
 {
+/// @brief Selects which scene features a view may include during an isolated preview.
+enum class ScenePreviewKind : uint8_t
+{
+    None,
+    Material,
+    Prefab,
+    Mesh
+};
+
 enum class SceneGeometryDrawMode : uint8_t
 {
     Shaded,
@@ -48,6 +57,8 @@ struct SceneRenderOptions
 
     std::optional<Render::ECullFace> forwardCullFace;
     std::shared_ptr<Render::Material> forwardWireMaterial;
+
+    ScenePreviewKind previewKind = ScenePreviewKind::None;
 
     bool operator==(const SceneRenderOptions&) const = default;
 };

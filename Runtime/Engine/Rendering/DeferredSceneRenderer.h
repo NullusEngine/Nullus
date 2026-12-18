@@ -365,6 +365,32 @@ namespace NLS::Engine
 			bool m_skipThreadedFramePublish = false;
 			bool m_pipelineResourceAssetsLoaded = false;
 			bool m_deferPipelineResourceAssetsUntilFirstFrame = false;
+
+            /// @brief Captures deferred inputs using the correct global frame ownership.
+            /// @param frameDescriptor View being rendered.
+            /// @param backgroundPreview True when the preview caller already owns the global frame.
+            void BeginSceneFrame(const Render::FrameDescriptor& frameDescriptor, bool backgroundPreview);
+
+        public:
+            /// @brief Begins a deferred scene capture inside a caller-owned background frame.
+            /// @param frameDescriptor Camera and offscreen target for this view.
+            void BeginFrameForBackgroundPreview(const Render::FrameDescriptor& frameDescriptor) override;
+
+            /**
+             * @brief Prepares a bounded range of preview draws without publishing a partial frame.
+             * @param frameDescriptor Camera and offscreen target for the preview.
+             * @param firstDrawIndex First unprepared drawable.
+             * @param maxDraws Maximum number of drawables to prepare.
+             * @param timeBudget CPU time available after scene capture.
+             * @return Next drawable and whether the full scene can be submitted.
+             */
+            BackgroundPreviewDrawPrewarmResult PrewarmBackgroundPreviewDraws(
+                const Render::FrameDescriptor& frameDescriptor,
+                size_t firstDrawIndex,
+                size_t maxDraws,
+                std::chrono::microseconds timeBudget = std::chrono::milliseconds(1)) override;
+
+        private:
 #if defined(NLS_ENABLE_TEST_HOOKS)
 			std::function<void()> m_beforeDeferredDecalShaderDestroyForTesting;
 #endif

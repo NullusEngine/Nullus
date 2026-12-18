@@ -5681,18 +5681,24 @@ private:
                 }
             }
 
-            state.resolvedMaterials[path] = material;
-            state.materialUnavailableSince.erase(path);
             if (state.resourceLifetimeRegistry != nullptr)
             {
-                state.materialHandles.insert_or_assign(
+                auto handle = ResidentPrefabPreviewResources::AcquireRegisteredMaterial(
+                    materialManager,
+                    *state.resourceLifetimeRegistry,
+                    state.ownerToken,
                     path,
-                    materialManager.AcquireMaterialHandle(
-                        *state.resourceLifetimeRegistry,
-                        state.ownerToken,
-                        path,
-                        NLS::Core::ResourceLifetimeOwnerKind::Preview));
+                    material);
+                if (!handle)
+                {
+                    state.materialRequestPaths.erase(path);
+                    deferMaterialPath();
+                    break;
+                }
+                state.materialHandles.insert_or_assign(path, std::move(handle));
             }
+            state.resolvedMaterials[path] = material;
+            state.materialUnavailableSince.erase(path);
 
             if (textureManager != nullptr)
             {

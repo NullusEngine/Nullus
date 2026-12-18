@@ -3,6 +3,7 @@
 #include "Assets/AssetThumbnailService.h"
 #include "Components/MeshFilter.h"
 #include "Components/MeshRenderer.h"
+#include "Core/Assets/ArtifactManifest.h"
 #include "Core/ResourceManagement/MaterialManager.h"
 #include "Core/ResourceManagement/MeshManager.h"
 #include "Core/ResourceManagement/TextureManager.h"
@@ -771,6 +772,42 @@ BuildResidentResourcesFromLiveObjects(
 
 namespace NLS::Editor
 {
+ResidentPrefabPreviewResources::MaterialHandle ResidentPrefabPreviewResources::AcquireRegisteredMaterial(
+    NLS::Core::MaterialManager& manager,
+    NLS::Core::ResourceLifetimeRegistry& registry,
+    const std::string& ownerToken,
+    const std::string& requestedPath,
+    const NLS::Render::Material* material)
+{
+    if (!material)
+        return {};
+
+    const auto acquire = [&](const std::string& path) -> MaterialHandle
+    {
+        auto handle = manager.AcquireRegisteredMaterialHandle(
+            registry,
+            ownerToken,
+            path,
+            NLS::Core::ResourceLifetimeOwnerKind::Preview);
+        if (handle.Get() != material)
+            return {};
+        return handle;
+    };
+    if (auto handle = acquire(requestedPath))
+        return handle;
+
+    const auto portablePath = NLS::Core::TryMakePortableContentArtifactPath(requestedPath);
+    if (!portablePath.empty() && portablePath != requestedPath)
+    {
+        if (auto handle = acquire(portablePath))
+            return handle;
+    }
+
+    RegisteredResourcePaths<NLS::Render::Material> registrations;
+    const auto registeredPath = registrations.Find(manager, material);
+    return registeredPath.empty() ? MaterialHandle{} : acquire(registeredPath);
+}
+
 ResidentPrefabPreviewRegistry::Lease::Lease(
     std::shared_ptr<const PreviewRenderableSnapshot> snapshot,
     std::shared_ptr<const ResidentPrefabPreviewResources> resources,

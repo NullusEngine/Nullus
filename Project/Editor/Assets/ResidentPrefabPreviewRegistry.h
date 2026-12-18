@@ -107,6 +107,20 @@ struct ResidentPrefabPreviewResources final
         const NLS::Core::MeshManager& meshManager,
         const NLS::Core::MaterialManager& materialManager,
         const NLS::Core::TextureManager* textureManager) const;
+
+    /// @brief Acquires a preview lease for an existing material without loading another copy.
+    /// @param manager Manager that resolved the material.
+    /// @param registry Lifetime registry for the preview.
+    /// @param ownerToken Preview owner receiving the lease.
+    /// @param requestedPath Material path in the resource plan.
+    /// @param material Expected material instance, possibly registered under another path.
+    /// @return A handle for the same instance or an empty handle if the registration changed.
+    [[nodiscard]] static MaterialHandle AcquireRegisteredMaterial(
+        NLS::Core::MaterialManager& manager,
+        NLS::Core::ResourceLifetimeRegistry& registry,
+        const std::string& ownerToken,
+        const std::string& requestedPath,
+        const NLS::Render::Material* material);
 };
 
 class ResidentPrefabPreviewRegistry final

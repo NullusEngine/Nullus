@@ -4778,6 +4778,8 @@ TEST(AssetThumbnailBehaviorTests, LiveScenePrefabResourcesAttachWithoutArtifactL
     auto* replacement = materialManager.RegisterResource(materialPath, new NLS::Render::Material());
     ASSERT_NE(replacement, nullptr);
     ASSERT_NE(replacement, material);
+    EXPECT_FALSE(NLS::Editor::ResidentPrefabPreviewResources::AcquireRegisteredMaterial(
+        materialManager, resourceLifetimeRegistry, "stale-preview", materialPath, material));
     meshRenderer->SetMaterialAtIndex(0u, *replacement);
     EXPECT_FALSE(ensureScenePackage().has_value());
     auto refreshed = registry->Acquire(runtimeIdentity, requestFreshness, true);
@@ -5706,9 +5708,19 @@ TEST(AssetThumbnailBehaviorTests, GpuPrefabPreviewPumpDefersUntilMeshesAndMateri
     // Library path while the thumbnail snapshot carries the resolved absolute
     // path. Both must be treated as the same resident resource.
     meshManager.RegisterResource(meshAArtifactPath, makeReadyMesh());
-    materialManager.RegisterResource(
+    auto* readyMaterial = materialManager.RegisterResource(
         materialAArtifactPath,
         new NLS::Render::Material());
+    ResourceLifetimeRegistry lifetime;
+    const auto absoluteMaterialPath = (root / materialAArtifactPath).generic_string();
+    {
+        auto handle = ResidentPrefabPreviewResources::AcquireRegisteredMaterial(
+            materialManager, lifetime, "preview", absoluteMaterialPath, readyMaterial);
+        ASSERT_EQ(handle.Get(), readyMaterial);
+        EXPECT_TRUE(lifetime.HasActiveOwners(ResourceLifetimeResourceType::Material, materialAArtifactPath));
+        EXPECT_FALSE(materialManager.IsResourceRegistered(absoluteMaterialPath));
+    }
+    EXPECT_FALSE(lifetime.HasActiveOwners(ResourceLifetimeResourceType::Material, materialAArtifactPath));
 
     EditorThumbnailPreviewResourcePumpResult mixedPump;
     for (size_t attempt = 0u;

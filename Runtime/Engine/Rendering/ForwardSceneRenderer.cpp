@@ -21,6 +21,7 @@
 #include <Profiling/Profiler.h>
 
 #include "Rendering/ScenePipelineStatePresets.h"
+#include "Rendering/SceneReadbackStats.h"
 
 namespace
 {
@@ -459,17 +460,11 @@ namespace NLS::Engine
 					snapshot.visibleDecalDrawCount = decalDrawCount;
 					snapshot.visibleSkyboxDrawCount = skyboxDrawCount;
 					snapshot.visibleTransparentDrawCount = transparentDrawCount;
-                for (const auto& readback : packet.postSubmitTextureReadbacks)
-                {
-                    if (!readback.state)
-                        continue;
-                    std::lock_guard lock(readback.state->mutex);
-                    if (auto& stats = readback.state->sceneDrawStats)
+                    if (!packet.postSubmitTextureReadbacks.empty())
                     {
-                        *stats = GetLastDrawCallOptimizationStats();
-                        stats->submittedSceneDrawCount = opaqueDrawCount + decalDrawCount + skyboxDrawCount + transparentDrawCount;
+                        const auto submitted = opaqueDrawCount + decalDrawCount + skyboxDrawCount + transparentDrawCount;
+                        PublishSceneReadbackStats(packet, GetLastDrawCallOptimizationStats(), submitted);
                     }
-                }
 					// The rendered draw list is this frame's largest payload and the
 					// builder holds its only remaining owner, so both hops move instead
 					// of copying the whole command vector twice.

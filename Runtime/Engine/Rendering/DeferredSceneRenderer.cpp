@@ -51,6 +51,7 @@
 #include <Profiling/Profiler.h>
 
 #include "Rendering/ScenePipelineStatePresets.h"
+#include "Rendering/SceneReadbackStats.h"
 
 namespace
 {
@@ -1394,6 +1395,12 @@ NLS::Render::RenderSceneBuildCommand DeferredSceneRenderer::BuildDeferredRenderS
                         + " lighting=" + std::to_string(counts.lightingDrawCount)
                         + " skybox=" + std::to_string(snapshot.visibleSkyboxDrawCount)
                         + " target=" + std::to_string(frameDescriptorForBuilder.renderWidth) + "x" + std::to_string(frameDescriptorForBuilder.renderHeight));
+                }
+                if (!packet.postSubmitTextureReadbacks.empty())
+                {
+                    const auto& counts = captureResult.drawCounts;
+                    const auto submitted = counts.gBufferDrawCount + counts.decalDrawCount + counts.transparentDrawCount - captureResult.wireOverlayDrawCount + captureResult.forwardOpaqueColor.size();
+                    PublishSceneReadbackStats(packet, GetLastDrawCallOptimizationStats(), submitted);
                 }
                 queuedDrawCounts.lightingDrawCount = captureResult.drawCounts.lightingDrawCount;
                 queuedDrawCounts.decalDrawCount = captureResult.drawCounts.decalDrawCount;

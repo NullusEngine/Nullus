@@ -41,6 +41,7 @@
 #include "Rendering/Resources/Mesh.h"
 #include "Rendering/Settings/DriverSettings.h"
 #include "Rendering/SceneRendererFactory.h"
+#include "Rendering/SceneReadbackStats.h"
 #include "SceneSystem/Scene.h"
 #include "Core/ServiceLocator.h"
 #include "Tests/Support/RenderingThreadTestHelpers.h"
@@ -2378,6 +2379,28 @@ TEST(RenderFrameworkContractTests, CompletionTokenExposesExplicitPollContract)
 
     EXPECT_TRUE(token.IsComplete());
     EXPECT_EQ(token.pollCalls, 2u);
+}
+
+TEST(RenderFrameworkContractTests, ScenePreviewReadbackUsesOnlySubmittedGeometryAndPreservesOverflow)
+{
+    using namespace NLS::Render;
+    RenderFramePacket packet;
+    auto preview = std::make_shared<PostSubmitTextureReadbackState>();
+    preview->sceneDrawStats.emplace();
+    auto ordinary = std::make_shared<PostSubmitTextureReadbackState>();
+    packet.postSubmitTextureReadbacks.emplace_back().state = preview;
+    packet.postSubmitTextureReadbacks.emplace_back().state = ordinary;
+    packet.postSubmitTextureReadbacks.emplace_back().state.reset();
+    DrawCallOptimizationStats visibility;
+    visibility.rawVisibleObjectCount = 5u;
+    visibility.submittedSceneDrawCount = 5u;
+    visibility.objectDataOverflowDroppedObjectCount = 1u;
+    NLS::Engine::PublishSceneReadbackStats(packet, visibility, 3u);
+    ASSERT_TRUE(preview->sceneDrawStats);
+    EXPECT_EQ(preview->sceneDrawStats->rawVisibleObjectCount, 5u);
+    EXPECT_EQ(preview->sceneDrawStats->submittedSceneDrawCount, 3u);
+    EXPECT_EQ(preview->sceneDrawStats->objectDataOverflowDroppedObjectCount, 1u);
+    EXPECT_FALSE(ordinary->sceneDrawStats);
 }
 
 TEST(RenderFrameworkContractTests, ScenePreviewRoutesShadedAssetsAndIsolatesMeshOverlays)

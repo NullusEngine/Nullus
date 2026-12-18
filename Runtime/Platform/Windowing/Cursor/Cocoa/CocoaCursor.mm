@@ -4,7 +4,7 @@
 
 #include <algorithm>
 
-namespace NLS::Platform::Cocoa
+namespace NLS::Platform
 {
 namespace
 {
@@ -148,4 +148,4 @@ void ReleaseCursorMode(void* nativeWindowHandle)
     [[NSCursor arrowCursor] set];
 }
 
-} // namespace NLS::Platform::Cocoa
+} // namespace NLS::Platform

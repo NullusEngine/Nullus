@@ -335,7 +335,7 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
 // Backend
 // ---------------------------------------------------------------------------------------------
 
-namespace NLS::Platform::Cocoa
+namespace NLS::Platform
 {
 struct CocoaWindow::Impl
 {
@@ -847,4 +847,4 @@ float GetPrimaryMonitorDpiScale()
     return static_cast<float>([screen backingScaleFactor]);
 }
 
-} // namespace NLS::Platform::Cocoa
+} // namespace NLS::Platform

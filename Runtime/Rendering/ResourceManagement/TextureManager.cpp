@@ -1388,20 +1388,21 @@ TextureManager::TryRequestAsyncArtifactInternal(
 	if (path.empty())
 		return result;
 
-	const auto cached = TryGetArtifactResource(path);
-	if (!cached.has_value())
-		return std::nullopt;
-	if (*cached != nullptr && (*cached)->GetTextureHandle() != nullptr)
-	{
-		result.resource = *cached;
-		return result;
-	}
+    const auto cached = TryGetArtifactResource(path);
+    const bool trustedPreviewArtifactPath = previewPriority && NLS::Core::IsContentStorageArtifactPath(path);
+    // A stale alias index must not stall a content-addressed preview. Completion
+    // checks the resolved resource again before publishing the upload.
+    if (!cached && !trustedPreviewArtifactPath)
+        return std::nullopt;
+    if (cached && *cached != nullptr && (*cached)->GetTextureHandle() != nullptr)
+    {
+        result.resource = *cached;
+        return result;
+    }
 
-	const auto realPath = GetRealPath(path);
-	const bool trustedPreviewArtifactPath =
-		previewPriority && NLS::Core::IsContentStorageArtifactPath(path);
-	if (!trustedPreviewArtifactPath && !IsTextureArtifactPath(realPath))
-		return result;
+    const auto realPath = GetRealPath(path);
+    if (!trustedPreviewArtifactPath && !IsTextureArtifactPath(realPath))
+        return result;
 
 	const auto writeTime = TryGetLastWriteTime(realPath);
 	const auto runtimeSignature = CurrentTextureRuntimeSignature();
@@ -1486,8 +1487,12 @@ TextureManager::TryRequestAsyncArtifactInternal(
 		*this,
 		path,
 		realPath);
-	if (CountQueuedTextureRequestsForOwner(*this) >= kMaxTotalAsyncTextureArtifactRequests)
-		return result;
+    if (CountQueuedTextureRequestsForOwner(*this) >= kMaxTotalAsyncTextureArtifactRequests)
+    {
+        if (previewPriority)
+            return std::nullopt;
+        return result;
+    }
 
 	if (HasTextureArtifactStartCapacity(true))
 	{

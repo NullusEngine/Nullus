@@ -1318,31 +1318,9 @@ bool BindReadyMaterialPreviewTextures(
         {
             return probeTextureAsyncState();
         };
-        if (!cachedArtifactTexture.has_value())
-        {
-			// A non-blocking resource probe can yield because a manager lock is
-			// busy. Do not confuse a completed Missing/Failed probe with a
-			// dependency that can still make progress: unsupported model-local
-			// paths must settle to the material's default sampler.
-			const auto probe = textureProbe();
-			if (probe ==
-				NLS::Core::TextureManager::AsyncArtifactLoadProbeResult::Busy ||
-				probe ==
-				NLS::Core::TextureManager::AsyncArtifactLoadProbeResult::Pending)
-			{
-				ready = false;
-				if (probe ==
-					NLS::Core::TextureManager::AsyncArtifactLoadProbeResult::Pending)
-					markPendingResourceTexture();
-			}
-			else if (unavailableTexturePaths != nullptr && !genericPath.empty())
-			{
-				unavailableTexturePaths->insert(genericPath);
-				clearPendingResourceTexture();
-			}
-			continue;
-        }
-        texture = *cachedArtifactTexture;
+        // An unavailable lookup index says nothing about the texture on disk.
+        // Let the non-blocking preview request resolve or queue the dependency.
+        texture = cachedArtifactTexture.value_or(nullptr);
         const bool textureHasGpuHandle =
             texture != nullptr && texture->GetTextureHandle() != nullptr;
         if (!textureHasGpuHandle &&

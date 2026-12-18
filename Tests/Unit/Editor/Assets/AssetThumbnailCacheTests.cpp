@@ -3323,7 +3323,7 @@ TEST(AssetThumbnailCacheTests, ServiceBuildsRequestsFromSourceAndGeneratedItems)
     const auto materialRequest = BuildAssetThumbnailRequestForItem(root, material, 96u);
     ASSERT_TRUE(materialRequest.has_value());
     EXPECT_EQ(materialRequest->kind, AssetThumbnailKind::MaterialSphere);
-    EXPECT_EQ(materialRequest->previewRendererVersion, "asset-browser-thumbnail-renderer:v22");
+    EXPECT_EQ(materialRequest->previewRendererVersion, "asset-browser-thumbnail-renderer:v23");
     EXPECT_EQ(materialRequest->settingsFingerprint, "asset-browser-thumbnail:v21-gpu-black-frame-fallback");
     EXPECT_FALSE(materialRequest->dependencyStamp.empty());
     EXPECT_EQ(materialRequest->colorSpaceMode, "srgb");
@@ -13399,6 +13399,26 @@ TEST(AssetThumbnailCacheTests, ThumbnailPreviewProxyPoolKeepsLargePrefabLeasesAl
     EXPECT_EQ(pool.GetActiveLeaseCount(), 513u);
     EXPECT_EQ(pool.GetObjectCount(), 513u);
     EXPECT_NE(leases.front().Get(), leases.back().Get());
+}
+
+TEST(AssetThumbnailCacheTests, MaterialPreviewDoesNotPublishAnUnboundTextureWhileTheIndexIsDirty)
+{
+    NLS::Core::TextureManager textureManager;
+    ScopedThumbnailServiceOverride<NLS::Core::TextureManager> textureService(textureManager);
+    const std::string path = "Library/Artifacts/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    NLS::Render::Material material;
+    material.SetTextureResourcePath("_BaseMap", path);
+    material.SetRawParameter("_BaseMap", static_cast<NLS::Render::Texture2D*>(nullptr));
+    textureManager.ClearArtifactLookupIndexForTesting();
+    ASSERT_FALSE(textureManager.TryGetArtifactResource(path).has_value());
+    EXPECT_FALSE(NLS::Editor::BindReadyMaterialPreviewTexturesForTesting(material));
+    EXPECT_TRUE(textureManager.IsAsyncArtifactLoadPending(path));
+    textureManager.CancelAsyncArtifact(path, true);
+
+    auto* texture = NLS::Render::Texture2D::WrapExternal(std::make_shared<ThumbnailReadyTexture>(), 1u, 1u).release();
+    textureManager.RegisterResource(path, texture);
+    ASSERT_TRUE(NLS::Editor::BindReadyMaterialPreviewTexturesForTesting(material));
+    EXPECT_EQ(std::any_cast<NLS::Render::Texture2D*>(material.GetUniformsData().at("_BaseMap")), texture);
 }
 
 TEST(AssetThumbnailCacheTests, MaterialPreviewBindsReadyAsyncTextureDependencies)

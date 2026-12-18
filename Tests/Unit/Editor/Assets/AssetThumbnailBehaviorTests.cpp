@@ -8075,9 +8075,9 @@ TEST(AssetThumbnailBehaviorTests, PrefabPreviewResourcePlanDeduplicatesRepeatedD
     EXPECT_EQ(plan.uniqueMaterialLoadPathCount, 2u)
         << "Repeated material slots should be resolved once and then reused across prefab draw items.";
     EXPECT_EQ(plan.dependencyDrawItemInspectionCount, kSponzaLikeDrawItems);
-    ASSERT_TRUE(plan.hasFullWorldBounds);
-    EXPECT_GT(plan.fullWorldBoundsMax.x, 400.0f)
-        << "Proxy selection must retain transform-only full-scene bounds for spatial sampling.";
+    ASSERT_EQ(plan.selectedDrawItemIndices.size(), snapshot.drawItems.size());
+    for (size_t index = 0u; index < snapshot.drawItems.size(); ++index)
+        EXPECT_EQ(plan.selectedDrawItemIndices[index], index);
 }
 
 TEST(AssetThumbnailBehaviorTests, PrefabPreviewSceneAssemblyPendingPreservesSceneObjects)
@@ -8136,47 +8136,40 @@ TEST(AssetThumbnailBehaviorTests, ExactPathMeshPumpSkipsRepeatedArtifactPathReso
 #endif
 }
 
-TEST(AssetThumbnailBehaviorTests, PrefabPreviewProxyUsesRealMeshBoundsForCollapsedNodeTransforms)
+TEST(AssetThumbnailBehaviorTests, PrefabPreviewPlanRetainsCoincidentMeshesWithoutReadingTheirPayloads)
 {
     using namespace NLS::Editor;
 
     const auto root = MakeThumbnailPerformanceRoot();
-    constexpr size_t kDrawItemCount = 96u;
-    constexpr size_t kDominantDrawItemIndex = 48u;
+    AssetThumbnailRequest request;
+    request.projectRoot = root;
+    request.assetId = NLS::Core::AssetId(NLS::Guid::Parse("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"));
+    request.kind = AssetThumbnailKind::PrefabPreview;
 
     PreviewRenderableSnapshot snapshot;
-    snapshot.drawItems.reserve(kDrawItemCount);
-    for (size_t index = 0u; index < kDrawItemCount; ++index)
+    for (size_t index = 0u; index < 3u; ++index)
     {
-        const auto meshPath = root / "Assets" / ("collapsed-mesh-" + std::to_string(index) + ".nmesh");
-        auto mesh = TriangleMeshArtifact();
-        mesh.boundingSphere.position = index == kDominantDrawItemIndex
-            ? NLS::Maths::Vector3(50.0f, 0.0f, 0.0f)
-            : NLS::Maths::Vector3(0.0f, 0.0f, 0.0f);
-        mesh.boundingSphere.radius = index == kDominantDrawItemIndex ? 25.0f : 1.0f;
-        WriteBinaryFile(meshPath, NLS::Render::SerializeMeshArtifact(mesh));
-
         PreviewDrawItem item;
-        item.meshPath = meshPath.generic_string();
+        item.meshPath = "Library/Artifacts/aa/collapsed-mesh-" + std::to_string(index) + ".nmesh";
+        auto mesh = TriangleMeshArtifact();
+        mesh.boundingSphere.position.x = static_cast<float>(index) * 50.0f;
+        WriteBinaryFile(root / item.meshPath, NLS::Render::SerializeMeshArtifact(mesh));
         snapshot.drawItems.push_back(std::move(item));
     }
     snapshot.expectedDrawItemCount = snapshot.drawItems.size();
 
-    AssetThumbnailRequest request;
-    request.projectRoot = root;
-    request.kind = AssetThumbnailKind::PrefabPreview;
+    ASSERT_TRUE(NLS::Core::IsArtifactLoadTelemetryEnabled());
+    NLS::Core::ClearArtifactLoadTelemetry();
     const auto plan = BuildThumbnailPreviewPrefabResourcePlanForTesting(request, snapshot);
+    const auto telemetry = NLS::Core::SnapshotArtifactLoadTelemetry();
 
-    EXPECT_EQ(plan.drawItemCount, kDrawItemCount);
-    EXPECT_NE(
-        std::find(
-            plan.selectedDrawItemIndices.begin(),
-            plan.selectedDrawItemIndices.end(),
-            kDominantDrawItemIndex),
-        plan.selectedDrawItemIndices.end())
-        << "The final proxy must retain a dominant mesh discovered from artifact-header bounds.";
-    EXPECT_EQ(plan.dependencyDrawItemInspectionCount, kDrawItemCount);
-
+    EXPECT_EQ(plan.selectedDrawItemIndices, (std::vector<size_t>{0u, 1u, 2u}));
+    EXPECT_EQ(plan.uniqueMeshLoadPathCount, snapshot.drawItems.size());
+    const auto meshReads = CountArtifactTelemetryStageForPathSuffix(
+        telemetry,
+        NLS::Core::ArtifactLoadTelemetryStage::SerializedFileFileRead,
+        ".nmesh");
+    EXPECT_EQ(meshReads, 0u);
     std::filesystem::remove_all(root);
 }
 
@@ -8353,16 +8346,10 @@ TEST(AssetThumbnailBehaviorTests, PrefabPreviewResourcePlanDoesNotScanEntirePref
 
     MeshManager::ClearAsyncArtifactRequestStateForTesting();
     MeshManager meshManager;
-    MaterialManager materialManager;
     for (size_t index = 0u; index < 4u; ++index)
         EXPECT_EQ(meshManager.RequestAsyncArtifact(snapshot.drawItems[index].meshPath, true), nullptr);
 
-    const auto plan = BuildThumbnailPreviewPrefabResourcePlanWithManagersForTesting(
-        request,
-        snapshot,
-        meshManager,
-        materialManager,
-        4u);
+    const auto plan = BuildThumbnailPreviewPrefabResourcePlanForTesting(request, snapshot, 4u, &meshManager);
 
     EXPECT_TRUE(plan.truncatedForPendingResources)
         << "Already queued pending mesh artifacts should still stop the current prefab resource-planning slice.";

@@ -1785,22 +1785,6 @@ NLS::Render::Mesh* FindRegisteredPreviewMesh(
     return meshManager.GetResource(*equivalentPath, false);
 }
 
-NLS::Render::Material* FindRegisteredPreviewMaterial(
-    NLS::Core::MaterialManager& materialManager,
-    const std::string& materialPath,
-    const std::string& resolvedMaterialPath = {})
-{
-    if (materialPath.empty())
-        return nullptr;
-    if (auto* cached = materialManager.GetResource(materialPath, false))
-        return cached;
-    if (auto* cached = materialManager.FindRegisteredMaterialByResolvedArtifactPath(materialPath))
-        return cached;
-    return !resolvedMaterialPath.empty()
-        ? materialManager.FindRegisteredMaterialByResolvedArtifactPath(resolvedMaterialPath)
-        : materialManager.FindRegisteredMaterialByEquivalentArtifactPath(materialPath);
-}
-
 NLS::Render::Mesh* ResolvePreviewMesh(
     NLS::Core::MeshManager& meshManager,
     const std::string& meshPath,
@@ -1826,102 +1810,11 @@ NLS::Render::Mesh* ResolvePreviewMesh(
     return meshManager.GetResource(meshPath, true);
 }
 
-std::optional<std::filesystem::path> ResolvePrefabPreviewMaterialBudgetPath(
-    const AssetThumbnailRequest& request,
-    const std::string& materialPath,
-    const std::filesystem::path& artifactRoot)
-{
-    if (materialPath.empty() || IsBuiltInPreviewResourcePath(materialPath))
-        return std::nullopt;
-
-    if (auto resolved = ResolveArtifactPath(request, materialPath, artifactRoot);
-        resolved.has_value())
-    {
-        return resolved;
-    }
-    return std::nullopt;
-}
-
-std::optional<std::filesystem::path> ResolvePrefabPreviewMaterialBudgetPath(
-    const AssetThumbnailRequest& request,
-    const std::string& materialPath)
-{
-    if (materialPath.empty() || IsBuiltInPreviewResourcePath(materialPath))
-        return std::nullopt;
-    const auto artifactRoot = NLS::Core::NormalizeAssetPath(
-        request.projectRoot / "Library" / "Artifacts");
-    return ResolvePrefabPreviewMaterialBudgetPath(request, materialPath, artifactRoot);
-}
-
-std::optional<std::filesystem::path> ResolvePrefabPreviewMeshBudgetPath(
-    const AssetThumbnailRequest& request,
-    const std::string& meshPath,
-    const std::filesystem::path& artifactRoot)
-{
-    if (meshPath.empty() || IsBuiltInPreviewResourcePath(meshPath))
-        return std::nullopt;
-    return ResolveArtifactPath(request, meshPath, artifactRoot);
-}
-
-std::optional<std::filesystem::path> ResolvePrefabPreviewMeshBudgetPath(
-    const AssetThumbnailRequest& request,
-    const std::string& meshPath)
-{
-    if (meshPath.empty() || IsBuiltInPreviewResourcePath(meshPath))
-        return std::nullopt;
-    const auto artifactRoot = NLS::Core::NormalizeAssetPath(
-        request.projectRoot / "Library" / "Artifacts");
-    return ResolvePrefabPreviewMeshBudgetPath(request, meshPath, artifactRoot);
-}
-
-std::optional<std::filesystem::path> ResolvePrefabDependencyArtifactBudgetPath(
-    const AssetThumbnailRequest& request,
-    const NLS::Core::AssetId& assetId,
-    const std::string& artifactPath);
-
-std::optional<std::filesystem::path> ResolvePrefabDependencyArtifactBudgetPath(
-    const AssetThumbnailRequest& request,
-    const NLS::Core::AssetId& assetId,
-    const std::string& artifactPath,
-    std::optional<std::vector<EditorAssetRoot>>& cachedRoots);
-
-std::string ResolvePreviewMeshLoadPath(
-    const AssetThumbnailRequest& request,
-    const std::string& meshPath,
-    const NLS::Core::AssetId meshAssetId)
-{
-    const auto genericMeshPath = ToGenericPath(meshPath);
-    auto meshLoadPath = ResolvePrefabPreviewMeshBudgetPath(request, genericMeshPath);
-    if (!meshLoadPath.has_value())
-        meshLoadPath = ResolvePrefabDependencyArtifactBudgetPath(request, meshAssetId, genericMeshPath);
-    return meshLoadPath.has_value()
-        ? ToGenericPath(*meshLoadPath)
-        : genericMeshPath;
-}
-
-std::string ResolvePreviewMaterialLoadPath(
-    const AssetThumbnailRequest& request,
-    const std::string& materialPath,
-    const NLS::Core::AssetId materialAssetId)
-{
-    const auto genericMaterialPath = ToGenericPath(materialPath);
-    auto materialLoadPath = ResolvePrefabPreviewMaterialBudgetPath(request, genericMaterialPath);
-    if (!materialLoadPath.has_value())
-        materialLoadPath = ResolvePrefabDependencyArtifactBudgetPath(request, materialAssetId, genericMaterialPath);
-    return materialLoadPath.has_value()
-        ? ToGenericPath(*materialLoadPath)
-        : genericMaterialPath;
-}
-
 struct PrefabPreviewResourcePlanDrawItem
 {
     size_t drawItemIndex = SIZE_MAX;
     std::string meshLoadPath;
     std::vector<std::string> materialLoadPaths;
-    uint32_t meshVertexCount = 0u;
-    uint32_t meshIndexCount = 0u;
-    NLS::Maths::Vector3 worldBoundsCenter {};
-    float worldBoundsRadius = 0.0f;
 };
 
 struct PrefabPreviewResourcePlan
@@ -1929,12 +1822,9 @@ struct PrefabPreviewResourcePlan
     std::vector<PrefabPreviewResourcePlanDrawItem> drawItems;
     std::unordered_set<std::string> meshLoadPaths;
     std::unordered_set<std::string> materialLoadPaths;
-    NLS::Maths::Vector3 fullWorldBoundsMin {};
-    NLS::Maths::Vector3 fullWorldBoundsMax {};
     std::string diagnostic;
     size_t sourceDrawItemCount = 0u;
     size_t dependencyDrawItemInspectionCount = 0u;
-    bool hasFullWorldBounds = false;
     bool truncatedForPendingResources = false;
 };
 
@@ -1999,235 +1889,143 @@ struct PrefabPreviewDependencyKeyEqual
     }
 };
 
-struct PrefabPreviewMeshDependency
+std::optional<std::filesystem::path> ResolvePrefabPreviewDependencyPath(
+    const AssetThumbnailRequest& request,
+    const std::filesystem::path& projectArtifactRoot,
+    std::optional<std::vector<EditorAssetRoot>>& cachedRoots,
+    const std::string& artifactPath,
+    const NLS::Core::AssetId& assetId)
 {
-    std::optional<std::filesystem::path> budgetPath;
-    std::optional<NLS::Render::MeshArtifactHeaderPreview> header;
-    std::string loadPath;
-};
+    if (artifactPath.empty() || IsBuiltInPreviewResourcePath(artifactPath))
+        return std::nullopt;
+    if (auto path = ResolveArtifactPath(request, artifactPath, projectArtifactRoot))
+        return path;
+    if (!assetId.IsValid())
+        return std::nullopt;
 
-void IncludePrefabPreviewProxyBounds(
-    PrefabPreviewResourcePlan& plan,
-    PrefabPreviewResourcePlanDrawItem& planned,
-    const PreviewDrawItem& drawItem,
-    const std::optional<NLS::Render::BoundingSphere>& localBounds)
-{
-    const auto maxScale = (std::max)({
-        std::abs(drawItem.localScale.x),
-        std::abs(drawItem.localScale.y),
-        std::abs(drawItem.localScale.z)
-    });
-    planned.worldBoundsCenter = drawItem.localPosition;
-    planned.worldBoundsRadius = (std::max)(0.5f * maxScale, 0.001f);
-    if (localBounds.has_value())
+    const auto portableArtifactPath = NLS::Core::TryMakePortableContentArtifactPath(artifactPath);
+    if (portableArtifactPath.empty())
+        return std::nullopt;
+
+    if (!cachedRoots.has_value())
+        cachedRoots = MakeProjectEditorAssetRoots(request.projectRoot);
+
+    const auto rawPath = std::filesystem::path(portableArtifactPath).lexically_normal();
+    for (const auto& root : *cachedRoots)
     {
-        const NLS::Maths::Vector3 scaledCenter {
-            localBounds->position.x * drawItem.localScale.x,
-            localBounds->position.y * drawItem.localScale.y,
-            localBounds->position.z * drawItem.localScale.z
-        };
-        planned.worldBoundsCenter = drawItem.localPosition + NLS::Maths::Quaternion::RotatePoint(
-            scaledCenter,
-            NLS::Maths::Quaternion::Normalize(drawItem.localRotation));
-        planned.worldBoundsRadius = (std::max)(localBounds->radius * maxScale, 0.001f);
+        const auto artifactRoot = GetEditorAssetRootLibraryPath(root) / "Artifacts";
+        const auto candidate = GetEditorAssetRootLibraryPath(root).parent_path() / rawPath;
+        const auto normalized = NLS::Core::NormalizeAssetPath(candidate);
+        if (!normalized.empty() && IsPhysicalRegularFileInsideEditorAssetRoot(normalized, artifactRoot))
+        {
+            return normalized;
+        }
     }
-
-    const auto radius = NLS::Maths::Vector3(
-        planned.worldBoundsRadius,
-        planned.worldBoundsRadius,
-        planned.worldBoundsRadius);
-    const auto itemMin = planned.worldBoundsCenter - radius;
-    const auto itemMax = planned.worldBoundsCenter + radius;
-    if (!plan.hasFullWorldBounds)
-    {
-        plan.fullWorldBoundsMin = itemMin;
-        plan.fullWorldBoundsMax = itemMax;
-        plan.hasFullWorldBounds = true;
-        return;
-    }
-
-    plan.fullWorldBoundsMin.x = (std::min)(plan.fullWorldBoundsMin.x, itemMin.x);
-    plan.fullWorldBoundsMin.y = (std::min)(plan.fullWorldBoundsMin.y, itemMin.y);
-    plan.fullWorldBoundsMin.z = (std::min)(plan.fullWorldBoundsMin.z, itemMin.z);
-    plan.fullWorldBoundsMax.x = (std::max)(plan.fullWorldBoundsMax.x, itemMax.x);
-    plan.fullWorldBoundsMax.y = (std::max)(plan.fullWorldBoundsMax.y, itemMax.y);
-    plan.fullWorldBoundsMax.z = (std::max)(plan.fullWorldBoundsMax.z, itemMax.z);
+    return std::nullopt;
 }
 
 PrefabPreviewResourcePlan BuildPrefabPreviewResourcePlan(
     const AssetThumbnailRequest& request,
     const PreviewRenderableSnapshot& snapshot,
     NLS::Core::MeshManager* meshManager = nullptr,
-    NLS::Core::MaterialManager* materialManager = nullptr,
     size_t maxUnreadyDependencyAttempts = SIZE_MAX)
 {
     PrefabPreviewResourcePlan plan;
     plan.sourceDrawItemCount = snapshot.drawItems.size();
     plan.drawItems.reserve(snapshot.drawItems.size());
-    size_t materialSlotCount = 0u;
-    const auto artifactRoot = NLS::Core::NormalizeAssetPath(
-        request.projectRoot / "Library" / "Artifacts");
-    std::optional<std::vector<EditorAssetRoot>> dependencyAssetRoots;
-    // A canonical prefab thumbnail must represent the complete object. Resource
-    // resolution and scene assembly are already time-sliced downstream, so
-    // dropping draw items here only makes an incomplete image durable.
-    for (size_t drawItemIndex = 0u;
-         drawItemIndex < snapshot.drawItems.size();
-         ++drawItemIndex)
-    {
-        const auto& drawItem = snapshot.drawItems[drawItemIndex];
-        materialSlotCount += drawItem.materialPaths.size();
-        PrefabPreviewResourcePlanDrawItem planned;
-        planned.drawItemIndex = drawItemIndex;
-        IncludePrefabPreviewProxyBounds(plan, planned, drawItem, std::nullopt);
-        plan.drawItems.push_back(std::move(planned));
-    }
+    plan.meshLoadPaths.reserve(snapshot.drawItems.size());
 
-    using DependencyMap = std::unordered_map<
-        PrefabPreviewDependencyKey,
-        std::optional<std::filesystem::path>,
-        PrefabPreviewDependencyKeyHash,
-        PrefabPreviewDependencyKeyEqual>;
+    struct Dependency
+    {
+        std::string loadPath;
+        bool isArtifact;
+    };
     std::unordered_map<
         PrefabPreviewDependencyKey,
-        PrefabPreviewMeshDependency,
+        Dependency,
         PrefabPreviewDependencyKeyHash,
         PrefabPreviewDependencyKeyEqual>
-        meshDependenciesByKey;
-    DependencyMap materialBudgetPathByKey;
-    std::unordered_set<std::string> checkedMaterialBudgetPaths;
-    meshDependenciesByKey.reserve(plan.drawItems.size());
-    materialBudgetPathByKey.reserve(materialSlotCount);
-    checkedMaterialBudgetPaths.reserve(materialSlotCount);
-    plan.meshLoadPaths.reserve(plan.drawItems.size());
-    plan.materialLoadPaths.reserve(materialSlotCount);
-    const NLS::Core::AssetId emptyAssetId;
-
-    size_t unreadyDependencyAttempts = 0u;
-    auto canIncludeDependency = [&unreadyDependencyAttempts, maxUnreadyDependencyAttempts](const bool ready)
+        dependencies;
+    dependencies.reserve(snapshot.drawItems.size());
+    const auto artifactRoot = NLS::Core::NormalizeAssetPath(request.projectRoot / "Library" / "Artifacts");
+    std::optional<std::vector<EditorAssetRoot>> dependencyAssetRoots;
+    const auto resolve = [&](const std::string& path, const NLS::Core::AssetId& assetId) -> const Dependency&
     {
-        if (ready)
-            return true;
-        if (unreadyDependencyAttempts >= maxUnreadyDependencyAttempts)
-            return false;
-        ++unreadyDependencyAttempts;
-        return true;
+        auto genericPath = ToGenericPath(path);
+        const auto cached = dependencies.find(PrefabPreviewDependencyKeyView{genericPath, assetId});
+        if (cached != dependencies.end())
+            return cached->second;
+
+        const auto artifact = ResolvePrefabPreviewDependencyPath(
+            request,
+            artifactRoot,
+            dependencyAssetRoots,
+            genericPath,
+            assetId);
+        Dependency dependency{artifact ? ToGenericPath(*artifact) : genericPath, artifact.has_value()};
+        const auto inserted = dependencies.emplace(
+            PrefabPreviewDependencyKey{std::move(genericPath), assetId},
+            std::move(dependency));
+        return inserted.first->second;
     };
 
+    // Scene assembly frames the camera from loaded meshes, so planning needs no mesh headers.
+    size_t materialSlotCount = 0u;
     {
         NLS_PROFILE_NAMED_SCOPE("ThumbnailPrefabPlan.ResolveMeshes");
-        for (size_t plannedIndex = 0u; plannedIndex < plan.drawItems.size(); ++plannedIndex)
+        size_t unreadyDependencyAttempts = 0u;
+        for (size_t index = 0u; index < snapshot.drawItems.size(); ++index)
         {
-            auto& planned = plan.drawItems[plannedIndex];
-            const auto& drawItem = snapshot.drawItems[planned.drawItemIndex];
+            const auto& drawItem = snapshot.drawItems[index];
             ++plan.dependencyDrawItemInspectionCount;
-
-            const auto genericMeshPath = ToGenericPath(drawItem.meshPath);
-            const PrefabPreviewDependencyKeyView meshKey{genericMeshPath, drawItem.meshAssetId};
-            auto meshDependencyIterator = meshDependenciesByKey.find(meshKey);
-            if (meshDependencyIterator == meshDependenciesByKey.end())
+            const auto& meshPath = resolve(drawItem.meshPath, drawItem.meshAssetId).loadPath;
+            if (meshManager && !meshPath.empty() && !FindRegisteredPreviewMesh(*meshManager, meshPath))
             {
-                PrefabPreviewMeshDependency dependency;
-                dependency.budgetPath = ResolvePrefabPreviewMeshBudgetPath(
-                    request,
-                    genericMeshPath,
-                    artifactRoot);
-                if (!dependency.budgetPath.has_value())
+                if (unreadyDependencyAttempts >= maxUnreadyDependencyAttempts)
                 {
-                    dependency.budgetPath = ResolvePrefabDependencyArtifactBudgetPath(
-                        request,
-                        drawItem.meshAssetId,
-                        genericMeshPath,
-                        dependencyAssetRoots);
+                    plan.truncatedForPendingResources = true;
+                    return plan;
                 }
-                if (dependency.budgetPath.has_value())
-                {
-                    dependency.header = NLS::Render::ReadMeshArtifactHeaderPreview(
-                        *dependency.budgetPath,
-                        kMaxGpuPreviewStructurePayloadBytes);
-                }
-                dependency.loadPath = dependency.budgetPath.has_value() ? ToGenericPath(*dependency.budgetPath) : genericMeshPath;
-                meshDependencyIterator = meshDependenciesByKey.emplace(
-                                                                  PrefabPreviewDependencyKey{genericMeshPath, drawItem.meshAssetId},
-                                                                  std::move(dependency))
-                                             .first;
+                ++unreadyDependencyAttempts;
             }
-            const auto& dependency = meshDependencyIterator->second;
-            planned.meshLoadPath = dependency.loadPath;
-            if (dependency.header.has_value())
-            {
-                planned.meshVertexCount = dependency.header->vertexCount;
-                planned.meshIndexCount = dependency.header->indexCount;
-            }
-            IncludePrefabPreviewProxyBounds(
-                plan,
-                planned,
-                drawItem,
-                dependency.header.has_value() && dependency.header->hasBoundingSphere ? std::optional<NLS::Render::BoundingSphere>(dependency.header->boundingSphere) : std::nullopt);
-            const bool meshReady = planned.meshLoadPath.empty() || meshManager == nullptr || FindRegisteredPreviewMesh(*meshManager, planned.meshLoadPath) != nullptr;
-            if (!canIncludeDependency(meshReady))
-            {
-                plan.truncatedForPendingResources = true;
-                plan.drawItems.resize(plannedIndex);
-                return plan;
-            }
-            if (!planned.meshLoadPath.empty())
-                plan.meshLoadPaths.insert(planned.meshLoadPath);
+            auto& planned = plan.drawItems.emplace_back();
+            planned.drawItemIndex = index;
+            planned.meshLoadPath = meshPath;
+            if (!meshPath.empty())
+                plan.meshLoadPaths.insert(meshPath);
+            materialSlotCount += drawItem.materialPaths.size();
         }
     }
 
     {
         NLS_PROFILE_NAMED_SCOPE("ThumbnailPrefabPlan.ResolveMaterials");
+        const NLS::Core::AssetId emptyAssetId;
+        std::unordered_set<std::string> checkedMaterialBudgetPaths;
+        checkedMaterialBudgetPaths.reserve(materialSlotCount);
+        plan.materialLoadPaths.reserve(materialSlotCount);
         for (auto& planned : plan.drawItems)
         {
             const auto& drawItem = snapshot.drawItems[planned.drawItemIndex];
             planned.materialLoadPaths.reserve(drawItem.materialPaths.size());
             for (size_t materialIndex = 0u; materialIndex < drawItem.materialPaths.size(); ++materialIndex)
             {
-                const auto genericMaterialPath = ToGenericPath(drawItem.materialPaths[materialIndex]);
-                if (genericMaterialPath.empty())
+                const auto& path = drawItem.materialPaths[materialIndex];
+                if (path.empty())
                 {
                     planned.materialLoadPaths.emplace_back();
                     continue;
                 }
-
-                const auto& materialAssetId = materialIndex < drawItem.materialAssetIds.size() ? drawItem.materialAssetIds[materialIndex] : emptyAssetId;
-                const PrefabPreviewDependencyKeyView materialKey{genericMaterialPath, materialAssetId};
-                auto materialBudgetPathIterator = materialBudgetPathByKey.find(materialKey);
-                if (materialBudgetPathIterator == materialBudgetPathByKey.end())
+                const auto& assetId = materialIndex < drawItem.materialAssetIds.size() ? drawItem.materialAssetIds[materialIndex] : emptyAssetId;
+                const auto& material = resolve(path, assetId);
+                const bool checkBudget = material.isArtifact && checkedMaterialBudgetPaths.insert(material.loadPath).second;
+                if (checkBudget && MaterialArtifactExceedsGpuPreviewBudget(material.loadPath))
                 {
-                    auto materialBudgetPath = ResolvePrefabPreviewMaterialBudgetPath(
-                        request,
-                        genericMaterialPath,
-                        artifactRoot);
-                    if (!materialBudgetPath.has_value())
-                    {
-                        materialBudgetPath = ResolvePrefabDependencyArtifactBudgetPath(
-                            request,
-                            materialAssetId,
-                            genericMaterialPath,
-                            dependencyAssetRoots);
-                    }
-                    materialBudgetPathIterator = materialBudgetPathByKey.emplace(
-                                                                            PrefabPreviewDependencyKey{genericMaterialPath, materialAssetId},
-                                                                            std::move(materialBudgetPath))
-                                                     .first;
+                    plan.diagnostic = kGpuPreviewMaterialBudgetExceededDiagnostic;
+                    return plan;
                 }
-                if (materialBudgetPathIterator->second.has_value())
-                {
-                    const auto budgetPathKey = ToGenericPath(*materialBudgetPathIterator->second);
-                    if (checkedMaterialBudgetPaths.insert(budgetPathKey).second && MaterialArtifactExceedsGpuPreviewBudget(*materialBudgetPathIterator->second))
-                    {
-                        plan.diagnostic = kGpuPreviewMaterialBudgetExceededDiagnostic;
-                        return plan;
-                    }
-                }
-                auto materialLoadPath = materialBudgetPathIterator->second.has_value() ? ToGenericPath(*materialBudgetPathIterator->second) : genericMaterialPath;
-                const bool materialReady = materialLoadPath.empty() || materialManager == nullptr || FindRegisteredPreviewMaterial(*materialManager, materialLoadPath) != nullptr;
-                (void)materialReady;
-                if (!materialLoadPath.empty())
-                    plan.materialLoadPaths.insert(materialLoadPath);
-                planned.materialLoadPaths.push_back(std::move(materialLoadPath));
+                if (!material.loadPath.empty())
+                    plan.materialLoadPaths.insert(material.loadPath);
+                planned.materialLoadPaths.push_back(material.loadPath);
             }
         }
     }
@@ -2618,12 +2416,7 @@ PreparedPrefabPreview PreparePrefabPreviewInBackground(const AssetThumbnailReque
         }
         else
         {
-            prepared.resourcePlan = BuildPrefabPreviewResourcePlan(
-                request,
-                prepared.snapshot,
-                nullptr,
-                nullptr,
-                SIZE_MAX);
+            prepared.resourcePlan = BuildPrefabPreviewResourcePlan(request, prepared.snapshot);
             recordPrepareCheckpoint("plan-built", prepared.resourcePlan.drawItems.size());
             prepared.diagnostic = prepared.resourcePlan.diagnostic;
         }
@@ -2893,45 +2686,6 @@ std::string BuildThumbnailGpuPreviewResourcesPendingDiagnostic(
 std::string BuildThumbnailGpuPreviewMeshLoadFailedDiagnostic(const size_t failedMeshCount)
 {
     return std::string("thumbnail-gpu-preview-mesh-load-failed") + "|meshFailed=" + std::to_string(failedMeshCount);
-}
-
-std::optional<std::filesystem::path> ResolvePrefabDependencyArtifactBudgetPath(
-    const AssetThumbnailRequest& request,
-    const NLS::Core::AssetId& assetId,
-    const std::string& artifactPath)
-{
-    std::optional<std::vector<EditorAssetRoot>> roots;
-    return ResolvePrefabDependencyArtifactBudgetPath(request, assetId, artifactPath, roots);
-}
-
-std::optional<std::filesystem::path> ResolvePrefabDependencyArtifactBudgetPath(
-    const AssetThumbnailRequest& request,
-    const NLS::Core::AssetId& assetId,
-    const std::string& artifactPath,
-    std::optional<std::vector<EditorAssetRoot>>& cachedRoots)
-{
-    if (artifactPath.empty() || !assetId.IsValid() || IsBuiltInPreviewResourcePath(artifactPath))
-        return std::nullopt;
-
-    const auto portableArtifactPath = NLS::Core::TryMakePortableContentArtifactPath(artifactPath);
-    if (portableArtifactPath.empty())
-        return std::nullopt;
-
-    if (!cachedRoots.has_value())
-        cachedRoots = MakeProjectEditorAssetRoots(request.projectRoot);
-
-    const auto rawPath = std::filesystem::path(portableArtifactPath).lexically_normal();
-    for (const auto& root : *cachedRoots)
-    {
-        const auto artifactRoot = GetEditorAssetRootLibraryPath(root) / "Artifacts";
-        const auto candidate = GetEditorAssetRootLibraryPath(root).parent_path() / rawPath;
-        const auto normalized = NLS::Core::NormalizeAssetPath(candidate);
-        if (!normalized.empty() && IsPhysicalRegularFileInsideEditorAssetRoot(normalized, artifactRoot))
-        {
-            return normalized;
-        }
-    }
-    return std::nullopt;
 }
 
 struct Bounds
@@ -3336,7 +3090,11 @@ std::string ResolveThumbnailPreviewMeshLoadPathForTesting(
     const std::string& meshPath,
     const NLS::Core::AssetId meshAssetId)
 {
-    return ResolvePreviewMeshLoadPath(request, meshPath, meshAssetId);
+    const auto artifactRoot = NLS::Core::NormalizeAssetPath(request.projectRoot / "Library" / "Artifacts");
+    std::optional<std::vector<EditorAssetRoot>> roots;
+    const auto path = ToGenericPath(meshPath);
+    const auto artifact = ResolvePrefabPreviewDependencyPath(request, artifactRoot, roots, path, meshAssetId);
+    return artifact ? ToGenericPath(*artifact) : path;
 }
 
 ThumbnailPreviewDefaultShaderSelectionForTesting SelectThumbnailPreviewDefaultShaderForTesting(
@@ -3527,69 +3285,23 @@ ThumbnailPreviewRenderStatsForTesting GetLastThumbnailPreviewRenderStatsForTesti
 ThumbnailPreviewPrefabResourcePlanForTesting BuildThumbnailPreviewPrefabResourcePlanForTesting(
     const AssetThumbnailRequest& request,
     const PreviewRenderableSnapshot& snapshot,
-    const size_t maxUnreadyDependencyAttempts)
+    const size_t maxUnreadyDependencyAttempts,
+    NLS::Core::MeshManager* meshManager)
 {
-    NLS::Core::MeshManager meshManager;
-    NLS::Core::MaterialManager materialManager;
-    auto* meshManagerForBudget = maxUnreadyDependencyAttempts == SIZE_MAX ? nullptr : &meshManager;
-    auto* materialManagerForBudget = maxUnreadyDependencyAttempts == SIZE_MAX ? nullptr : &materialManager;
-    const auto plan = BuildPrefabPreviewResourcePlan(
-        request,
-        snapshot,
-        meshManagerForBudget,
-        materialManagerForBudget,
-        maxUnreadyDependencyAttempts);
-    return {
-        plan.drawItems.size(),
-        plan.meshLoadPaths.size(),
-        plan.materialLoadPaths.size(),
-        plan.dependencyDrawItemInspectionCount,
-        plan.truncatedForPendingResources,
-        [&plan]()
-        {
-            std::vector<size_t> indices;
-            indices.reserve(plan.drawItems.size());
-            for (const auto& item : plan.drawItems)
-                indices.push_back(item.drawItemIndex);
-            return indices;
-        }(),
-        plan.fullWorldBoundsMin,
-        plan.fullWorldBoundsMax,
-        plan.hasFullWorldBounds
-    };
-}
-
-ThumbnailPreviewPrefabResourcePlanForTesting BuildThumbnailPreviewPrefabResourcePlanWithManagersForTesting(
-    const AssetThumbnailRequest& request,
-    const PreviewRenderableSnapshot& snapshot,
-    NLS::Core::MeshManager& meshManager,
-    NLS::Core::MaterialManager& materialManager,
-    const size_t maxUnreadyDependencyAttempts)
-{
-    const auto plan = BuildPrefabPreviewResourcePlan(
-        request,
-        snapshot,
-        &meshManager,
-        &materialManager,
-        maxUnreadyDependencyAttempts);
-    return {
-        plan.drawItems.size(),
-        plan.meshLoadPaths.size(),
-        plan.materialLoadPaths.size(),
-        plan.dependencyDrawItemInspectionCount,
-        plan.truncatedForPendingResources,
-        [&plan]()
-        {
-            std::vector<size_t> indices;
-            indices.reserve(plan.drawItems.size());
-            for (const auto& item : plan.drawItems)
-                indices.push_back(item.drawItemIndex);
-            return indices;
-        }(),
-        plan.fullWorldBoundsMin,
-        plan.fullWorldBoundsMax,
-        plan.hasFullWorldBounds
-    };
+    std::optional<NLS::Core::MeshManager> emptyRegistry;
+    if (!meshManager && maxUnreadyDependencyAttempts != SIZE_MAX)
+        meshManager = &emptyRegistry.emplace();
+    const auto plan = BuildPrefabPreviewResourcePlan(request, snapshot, meshManager, maxUnreadyDependencyAttempts);
+    ThumbnailPreviewPrefabResourcePlanForTesting result;
+    result.drawItemCount = plan.drawItems.size();
+    result.uniqueMeshLoadPathCount = plan.meshLoadPaths.size();
+    result.uniqueMaterialLoadPathCount = plan.materialLoadPaths.size();
+    result.dependencyDrawItemInspectionCount = plan.dependencyDrawItemInspectionCount;
+    result.truncatedForPendingResources = plan.truncatedForPendingResources;
+    result.selectedDrawItemIndices.reserve(plan.drawItems.size());
+    for (const auto& item : plan.drawItems)
+        result.selectedDrawItemIndices.push_back(item.drawItemIndex);
+    return result;
 }
 #endif
 

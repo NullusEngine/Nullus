@@ -26,7 +26,6 @@ class RHICompletionToken;
 
 namespace NLS::Core
 {
-class MaterialManager;
 class MeshManager;
 class ShaderManager;
 }
@@ -332,29 +331,29 @@ struct ThumbnailPreviewRenderStatsForTesting
     uint64_t objectDataOverflowDroppedObjectCount = 0u;
 };
 ThumbnailPreviewRenderStatsForTesting GetLastThumbnailPreviewRenderStatsForTesting();
+/// @brief Reports the dependencies and source draw order retained by a Prefab preview plan.
 struct ThumbnailPreviewPrefabResourcePlanForTesting
 {
     size_t drawItemCount = 0u;
     size_t uniqueMeshLoadPathCount = 0u;
-	size_t uniqueMaterialLoadPathCount = 0u;
-	size_t dependencyDrawItemInspectionCount = 0u;
-	bool truncatedForPendingResources = false;
-	std::vector<size_t> selectedDrawItemIndices;
-	NLS::Maths::Vector3 fullWorldBoundsMin {};
-	NLS::Maths::Vector3 fullWorldBoundsMax {};
-	bool hasFullWorldBounds = false;
+    size_t uniqueMaterialLoadPathCount = 0u;
+    size_t dependencyDrawItemInspectionCount = 0u;
+    bool truncatedForPendingResources = false;
+    std::vector<size_t> selectedDrawItemIndices;
 };
-	ThumbnailPreviewPrefabResourcePlanForTesting BuildThumbnailPreviewPrefabResourcePlanForTesting(
-	    const AssetThumbnailRequest& request,
-	    const PreviewRenderableSnapshot& snapshot,
-	    size_t maxUnreadyDependencyAttempts = SIZE_MAX);
-	ThumbnailPreviewPrefabResourcePlanForTesting BuildThumbnailPreviewPrefabResourcePlanWithManagersForTesting(
-	    const AssetThumbnailRequest& request,
-	    const PreviewRenderableSnapshot& snapshot,
-	    NLS::Core::MeshManager& meshManager,
-	    NLS::Core::MaterialManager& materialManager,
-	    size_t maxUnreadyDependencyAttempts = SIZE_MAX);
-	#endif
+
+/// @brief Inspects the Prefab resource plan without scheduling any loads.
+/// @param request Thumbnail request providing the project and asset identity.
+/// @param snapshot Renderers and dependency paths to inspect.
+/// @param maxUnreadyDependencyAttempts Maximum number of pending mesh dependencies to include.
+/// @param meshManager Optional registry for a bounded readiness check.
+/// @return Draw indices, unique resource counts and budget state.
+ThumbnailPreviewPrefabResourcePlanForTesting BuildThumbnailPreviewPrefabResourcePlanForTesting(
+    const AssetThumbnailRequest& request,
+    const PreviewRenderableSnapshot& snapshot,
+    size_t maxUnreadyDependencyAttempts = SIZE_MAX,
+    NLS::Core::MeshManager* meshManager = nullptr);
+#endif
 
 class IEditorThumbnailPreviewRenderer
 {

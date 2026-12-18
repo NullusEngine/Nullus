@@ -943,6 +943,13 @@ std::vector<std::filesystem::path> ResolveMeshArtifactPaths(const AssetThumbnail
 std::vector<std::filesystem::path> ResolveMaterialArtifactPaths(const AssetThumbnailRequest& request)
 {
     std::vector<std::filesystem::path> paths;
+    if (request.artifactType == NLS::Core::ArtifactType::Material && !request.artifactPath.empty() && !NLS::Core::TryMakePortableContentArtifactPath(request.artifactPath).empty())
+    {
+        if (auto resolved = ResolveArtifactPath(request, request.artifactPath))
+            paths.push_back(std::move(*resolved));
+        return paths;
+    }
+
     const auto manifest = LoadManifest(request);
     if (!manifest.has_value())
     {
@@ -5130,6 +5137,8 @@ private:
                 !state.materialPathsToPump.empty() ||
                 !state.pendingTexturePaths.empty() ||
                 !state.pendingThumbnailTexturePaths.empty();
+            if (!NLS::Core::IsArtifactLoadTelemetryEnabled())
+                return finalized;
             if (meshIdentityTelemetry.empty() && !state.unresolvedMeshPaths.empty())
             {
                 const auto& firstMeshPath = state.unresolvedMeshPaths.front();

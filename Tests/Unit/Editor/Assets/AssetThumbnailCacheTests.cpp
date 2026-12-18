@@ -5237,6 +5237,41 @@ TEST(AssetThumbnailCacheTests, GpuPumpImmediatelyContinuesResourcePendingPreview
     std::filesystem::remove_all(root);
 }
 
+TEST(AssetThumbnailCacheTests, LightGpuPumpServesVisibleMaterialBeforeContinuingAPendingPrefab)
+{
+    const ScopedAssetThumbnailCacheJobSystem jobSystem;
+    using namespace NLS::Editor;
+    const auto root = MakeAssetThumbnailCacheRoot();
+    auto prefab = MakeThumbnailRequest(root, "prefab:Building");
+    prefab.kind = AssetThumbnailKind::PrefabPreview;
+    prefab.priority = ThumbnailRequestPriority::Visible;
+    prefab.artifactPath = "Library/Artifacts/71/building";
+    WriteBinaryFile(root / prefab.artifactPath, std::vector<uint8_t>{'p'});
+
+    AssetThumbnailService service;
+    ResourcesPendingThumbnailPreviewRenderer waiting;
+    ASSERT_EQ(service.RequestAssetPreview(prefab).status, AssetThumbnailServiceStatus::Pending);
+    ASSERT_TRUE(service.GenerateNextThumbnail(waiting, true));
+    ASSERT_EQ(service.GetThumbnailState(prefab), ThumbnailState::WaitingForResources);
+
+    auto sphere = MakeThumbnailRequest(root, "material:Stone");
+    sphere.sourceAssetPath = "Assets/Stone.mat";
+    sphere.artifactPath.clear();
+    sphere.kind = AssetThumbnailKind::MaterialSphere;
+    sphere.priority = ThumbnailRequestPriority::Visible;
+    WriteTextFile(root / sphere.sourceAssetPath, "<root><name>Stone</name></root>");
+    ASSERT_EQ(service.RequestAssetPreview(sphere).status, AssetThumbnailServiceStatus::Pending);
+    CapturingThumbnailPreviewRenderer renderer;
+    ASSERT_TRUE(service.GenerateNextThumbnail(renderer, false));
+    ASSERT_TRUE(renderer.lastRenderRequest);
+    EXPECT_EQ(renderer.lastRenderRequest->subAssetKey, sphere.subAssetKey);
+    EXPECT_EQ(service.GetThumbnailState(prefab), ThumbnailState::WaitingForResources);
+    ASSERT_TRUE(service.GenerateNextThumbnail(waiting, false));
+    EXPECT_EQ(waiting.pumpCount, 2u);
+    service.Shutdown();
+    std::filesystem::remove_all(root);
+}
+
 TEST(AssetThumbnailCacheTests, VisibleResourcePendingPrefabKeepsPriorityUntilReady)
 {
     const ScopedAssetThumbnailCacheJobSystem jobSystem;

@@ -1655,19 +1655,21 @@ void AddArtifactFreshnessInputs(
 
 bool IsFileFreshnessInputStillCurrent(
     const AssetThumbnailRequest& request,
-    const AssetThumbnailFreshnessInput& input)
+    const AssetThumbnailFreshnessInput& input,
+    std::optional<std::filesystem::path>& source)
 {
 #if defined(NLS_ENABLE_TEST_HOOKS)
     g_freshnessInputCheckCountForTesting.fetch_add(1u, std::memory_order_relaxed);
 #endif
-    if (input.name == "source-file")
-        return input.stamp == FileStamp(ResolveThumbnailSourcePath(request));
-    if (input.name == "source-meta")
+    if (input.name == "source-file" || input.name == "source-meta")
     {
-        const auto sourcePath = ResolveThumbnailSourcePath(request);
-        if (sourcePath.empty())
+        if (!source)
+            source = ResolveThumbnailSourcePath(request);
+        if (input.name == "source-file")
+            return input.stamp == FileStamp(*source);
+        if (source->empty())
             return input.stamp == "missing";
-        return input.stamp == FileStamp(NLS::Core::GetAssetMetaPath(sourcePath));
+        return input.stamp == FileStamp(NLS::Core::GetAssetMetaPath(*source));
     }
     if (input.name == "artifact-file")
         return input.stamp == FileStamp(ResolveThumbnailArtifactPath(request));
@@ -1710,9 +1712,10 @@ bool IsThumbnailRequestStillFresh(
     if (evaluation != nullptr && evaluation->freshnessCurrent.has_value())
         return *evaluation->freshnessCurrent;
 
+    std::optional<std::filesystem::path> source;
     for (const auto& input : request.freshnessInputs)
     {
-        if (!IsFileFreshnessInputStillCurrent(request, input))
+        if (!IsFileFreshnessInputStillCurrent(request, input, source))
             return false;
     }
     return true;
@@ -13871,10 +13874,11 @@ std::optional<std::string> AssetThumbnailService::PopNextGpuPreviewCacheKey(
     };
 
     auto popGpuPreview = [this, includeHeavyGpuPreviews, &noteDequeuedCacheKey](
-        std::deque<std::string>& queue,
-        const bool countTowardsPriorityBurst)
+                             std::deque<std::string>& queue,
+                             const bool countTowardsPriorityBurst)
         -> std::optional<std::string>
     {
+        auto selected = queue.end();
         for (auto iterator = queue.begin(); iterator != queue.end(); ++iterator)
         {
             const auto requestIterator = m_queuedRequestsByCacheKey.find(*iterator);
@@ -13931,10 +13935,15 @@ std::optional<std::string> AssetThumbnailService::PopNextGpuPreviewCacheKey(
             {
                 continue;
             }
-            if (!resourceContinuation &&
-                !includeHeavyGpuPreviews &&
-                IsHeavyGpuThumbnailPreview(request.kind))
+            if (!includeHeavyGpuPreviews && IsHeavyGpuThumbnailPreview(request.kind))
             {
+                // Keep the first Prefab continuation as a fallback when this lane has no lightweight work.
+                if (resourceContinuation)
+                {
+                    if (selected == queue.end())
+                        selected = iterator;
+                    continue;
+                }
                 m_gpuDeferredHeavyPreviewCacheKeys.insert(*iterator);
                 RecordThumbnailGpuPreviewQueueDecisionTelemetry(
                     "skip-heavy-disabled",
@@ -13943,13 +13952,16 @@ std::optional<std::string> AssetThumbnailService::PopNextGpuPreviewCacheKey(
                 continue;
             }
 
-            auto cacheKey = *iterator;
-            queue.erase(iterator);
-            RemoveQueuedCacheKeyOccurrences(cacheKey);
-            noteDequeuedCacheKey(countTowardsPriorityBurst);
-            return cacheKey;
+            selected = iterator;
+            break;
         }
-        return std::nullopt;
+        if (selected == queue.end())
+            return std::nullopt;
+        auto cacheKey = *selected;
+        queue.erase(selected);
+        RemoveQueuedCacheKeyOccurrences(cacheKey);
+        noteDequeuedCacheKey(countTowardsPriorityBurst);
+        return cacheKey;
     };
 
     // A resident package that just became complete must be rendered before

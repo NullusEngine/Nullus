@@ -276,11 +276,16 @@ namespace
     {
         if (!SkipSeparators(text, offset))
             return false;
-        const char* const begin = text.data() + offset;
-        const auto result = std::from_chars(begin, text.data() + text.size(), value);
-        if (result.ec != std::errc() || result.ptr == begin)
+        // libc++ has no floating-point std::from_chars; strtod reports how much it consumed,
+        // which is what the incremental parser needs to advance the offset.
+        const std::string remainder(text.substr(offset));
+        char* end = nullptr;
+        const double parsed = std::strtod(remainder.c_str(), &end);
+        const std::size_t consumed = end == nullptr ? 0u : static_cast<std::size_t>(end - remainder.c_str());
+        if (consumed == 0u || !std::isfinite(parsed))
             return false;
-        offset = static_cast<size_t>(result.ptr - text.data());
+        value = static_cast<float>(parsed);
+        offset += consumed;
         return true;
     }
 

@@ -63,12 +63,16 @@ namespace
         size_t channelCount = 0u;
         while (offset < value.size() && channelCount < 4u)
         {
-            const char* const numberBegin = value.data() + offset;
-            const auto result = std::from_chars(numberBegin, value.data() + value.size(), channels[channelCount]);
-            if (result.ec != std::errc())
+            // libc++ has no floating-point std::from_chars; strtod reports how much it consumed.
+            const std::string remainder(value.substr(offset));
+            char* end = nullptr;
+            const double parsed = std::strtod(remainder.c_str(), &end);
+            const std::size_t consumed = end == nullptr ? 0u : static_cast<std::size_t>(end - remainder.c_str());
+            if (consumed == 0u || !std::isfinite(parsed))
                 return std::nullopt;
+            channels[channelCount] = static_cast<float>(parsed);
             ++channelCount;
-            offset = static_cast<size_t>(result.ptr - value.data());
+            offset += consumed;
             while (offset < value.size() && std::isspace(static_cast<unsigned char>(value[offset])))
                 ++offset;
             if (offset < value.size())

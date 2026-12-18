@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <string_view>
+#include "Common/ParseFloatingPoint.h"
 
 namespace NLS::UI
 {
@@ -57,8 +58,7 @@ namespace
 
     bool ParseFloatValue(std::string_view text, float& value)
     {
-        const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
-        return result.ec == std::errc() && result.ptr == text.data() + text.size() && std::isfinite(value);
+        return NLS::Base::ParseFloatingPoint(text, value);
     }
 
     bool ParseBoolValue(std::string_view text, bool& value)
@@ -299,9 +299,8 @@ namespace
         else if (name == "value")
         {
             double value = 0.0;
-            const auto result = std::from_chars(valueText.data(),
-                valueText.data() + valueText.size(), value);
-            if (result.ec != std::errc() || result.ptr != valueText.data() + valueText.size())
+            const bool parsed = NLS::Base::ParseFloatingPoint(valueText, value);
+            if (!parsed)
             {
                 if (diagnostics != nullptr)
                     diagnostics->push_back({ path, "invalid value", true });

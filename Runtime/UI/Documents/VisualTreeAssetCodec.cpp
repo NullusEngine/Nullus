@@ -12,6 +12,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include "Common/ParseFloatingPoint.h"
 
 namespace NLS::UI
 {
@@ -324,7 +325,7 @@ namespace
                 else if (kind == "b") { bool value{}; if (!ParseBool(valueText, value)) return false; attribute.value = value; }
                 else if (kind == "i") { int64_t value{}; if (std::from_chars(valueText.data(), valueText.data() + valueText.size(), value).ec != std::errc()) return false; attribute.value = value; }
                 else if (kind == "u") { uint64_t value{}; if (std::from_chars(valueText.data(), valueText.data() + valueText.size(), value).ec != std::errc()) return false; attribute.value = value; }
-                else if (kind == "d") { double value{}; if (std::from_chars(valueText.data(), valueText.data() + valueText.size(), value).ec != std::errc()) return false; attribute.value = value; }
+                else if (kind == "d") { double value{}; if (!NLS::Base::ParseFloatingPoint(valueText, value)) return false; attribute.value = value; }
                 else return false;
                 node.templateOverrides.push_back(std::move(attribute));
             }
@@ -359,8 +360,7 @@ namespace
                 else if (kind == "d")
                 {
                     double value = 0;
-                    const auto result = std::from_chars(valueText.data(), valueText.data() + valueText.size(), value);
-                    if (result.ec != std::errc()) return false;
+                    if (!NLS::Base::ParseFloatingPoint(valueText, value)) return false;
                     attribute.value = value;
                 }
                 else return false;
@@ -414,8 +414,7 @@ namespace
             else if (key == "value" && tokens.size() >= 2u)
             {
                 double value = 0;
-                const auto result = std::from_chars(tokens[1].data(), tokens[1].data() + tokens[1].size(), value);
-                if (result.ec != std::errc()) return false;
+                if (!NLS::Base::ParseFloatingPoint(tokens[1], value)) return false;
                 node.value = value;
             }
             else if (key == "checked" && tokens.size() >= 2u)

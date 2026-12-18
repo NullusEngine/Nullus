@@ -23,7 +23,7 @@ namespace
 // The event context is a single pointer so the delegate does not know about the backend's class.
 struct EventBridge
 {
-    NLS::Platform::Cocoa::CocoaWindow::EventSink sink = nullptr;
+    NLS::Platform::CocoaWindow::EventSink sink = nullptr;
     void* context = nullptr;
     bool closeRequested = false;
 };
@@ -56,7 +56,7 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)isFlipped { return YES; } // top-left origin, matching the engine's convention
 
-- (void)dispatchEvent:(const NLS::Platform::Cocoa::WindowEvent&)event
+- (void)dispatchEvent:(const NLS::Platform::WindowEvent&)event
 {
     EventBridge* bridge = self.bridge;
     if (bridge == nullptr || bridge->sink == nullptr)
@@ -68,13 +68,13 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
 
 - (void)keyDown:(NSEvent*)event
 {
-    NLS::Platform::Cocoa::WindowEvent translated{};
+    NLS::Platform::WindowEvent translated{};
     // AppKit reports auto-repeat as repeated keyDown: with isARepeat set, so it maps onto the
     // engine's KeyDown. The distinction is kept explicit rather than collapsed, because a future
     // KeyRepeat event type would need exactly this flag.
-    translated.type = NLS::Platform::Cocoa::WindowEventType::KeyDown;
+    translated.type = NLS::Platform::WindowEventType::KeyDown;
     translated.scanCode = static_cast<int>(event.keyCode);
-    translated.key = NLS::Platform::Input::Cocoa::KeyFromCocoaKeycode(static_cast<int>(event.keyCode));
+    translated.key = NLS::Platform::KeyFromCocoaKeycode(static_cast<int>(event.keyCode));
     translated.modifiers = ModifiersFromFlags(event.modifierFlags);
     [self dispatchEvent:translated];
 
@@ -87,8 +87,8 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
         const unichar first = [characters characterAtIndex:0];
         if (first >= 0x20 && first != 0x7f)
         {
-            NLS::Platform::Cocoa::WindowEvent character{};
-            character.type = NLS::Platform::Cocoa::WindowEventType::Character;
+            NLS::Platform::WindowEvent character{};
+            character.type = NLS::Platform::WindowEventType::Character;
             character.character = static_cast<uint32_t>(first);
             [self dispatchEvent:character];
         }
@@ -97,10 +97,10 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
 
 - (void)keyUp:(NSEvent*)event
 {
-    NLS::Platform::Cocoa::WindowEvent translated{};
-    translated.type = NLS::Platform::Cocoa::WindowEventType::KeyUp;
+    NLS::Platform::WindowEvent translated{};
+    translated.type = NLS::Platform::WindowEventType::KeyUp;
     translated.scanCode = static_cast<int>(event.keyCode);
-    translated.key = NLS::Platform::Input::Cocoa::KeyFromCocoaKeycode(static_cast<int>(event.keyCode));
+    translated.key = NLS::Platform::KeyFromCocoaKeycode(static_cast<int>(event.keyCode));
     translated.modifiers = ModifiersFromFlags(event.modifierFlags);
     [self dispatchEvent:translated];
 }
@@ -129,12 +129,12 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
     default: return;
     }
 
-    NLS::Platform::Cocoa::WindowEvent translated{};
+    NLS::Platform::WindowEvent translated{};
     translated.type = down
-        ? NLS::Platform::Cocoa::WindowEventType::KeyDown
-        : NLS::Platform::Cocoa::WindowEventType::KeyUp;
+        ? NLS::Platform::WindowEventType::KeyDown
+        : NLS::Platform::WindowEventType::KeyUp;
     translated.scanCode = keycode;
-    translated.key = NLS::Platform::Input::Cocoa::KeyFromCocoaKeycode(keycode);
+    translated.key = NLS::Platform::KeyFromCocoaKeycode(keycode);
     translated.modifiers = ModifiersFromFlags(flags);
     [self dispatchEvent:translated];
 }
@@ -143,8 +143,8 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
 
 - (void)mouseDown:(NSEvent*)event
 {
-    NLS::Platform::Cocoa::WindowEvent translated{};
-    translated.type = NLS::Platform::Cocoa::WindowEventType::MouseDown;
+    NLS::Platform::WindowEvent translated{};
+    translated.type = NLS::Platform::WindowEventType::MouseDown;
     translated.button = 0u;
     const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     translated.x = point.x;
@@ -155,8 +155,8 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
 
 - (void)mouseUp:(NSEvent*)event
 {
-    NLS::Platform::Cocoa::WindowEvent translated{};
-    translated.type = NLS::Platform::Cocoa::WindowEventType::MouseUp;
+    NLS::Platform::WindowEvent translated{};
+    translated.type = NLS::Platform::WindowEventType::MouseUp;
     translated.button = 0u;
     const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     translated.x = point.x;
@@ -167,8 +167,8 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
 
 - (void)rightMouseDown:(NSEvent*)event
 {
-    NLS::Platform::Cocoa::WindowEvent translated{};
-    translated.type = NLS::Platform::Cocoa::WindowEventType::MouseDown;
+    NLS::Platform::WindowEvent translated{};
+    translated.type = NLS::Platform::WindowEventType::MouseDown;
     translated.button = 1u;
     const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     translated.x = point.x;
@@ -178,8 +178,8 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
 
 - (void)rightMouseUp:(NSEvent*)event
 {
-    NLS::Platform::Cocoa::WindowEvent translated{};
-    translated.type = NLS::Platform::Cocoa::WindowEventType::MouseUp;
+    NLS::Platform::WindowEvent translated{};
+    translated.type = NLS::Platform::WindowEventType::MouseUp;
     translated.button = 1u;
     const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     translated.x = point.x;
@@ -189,8 +189,8 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
 
 - (void)otherMouseDown:(NSEvent*)event
 {
-    NLS::Platform::Cocoa::WindowEvent translated{};
-    translated.type = NLS::Platform::Cocoa::WindowEventType::MouseDown;
+    NLS::Platform::WindowEvent translated{};
+    translated.type = NLS::Platform::WindowEventType::MouseDown;
     translated.button = 2u;
     const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     translated.x = point.x;
@@ -200,8 +200,8 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
 
 - (void)otherMouseUp:(NSEvent*)event
 {
-    NLS::Platform::Cocoa::WindowEvent translated{};
-    translated.type = NLS::Platform::Cocoa::WindowEventType::MouseUp;
+    NLS::Platform::WindowEvent translated{};
+    translated.type = NLS::Platform::WindowEventType::MouseUp;
     translated.button = 2u;
     const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     translated.x = point.x;
@@ -211,8 +211,8 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
 
 - (void)mouseMoved:(NSEvent*)event
 {
-    NLS::Platform::Cocoa::WindowEvent translated{};
-    translated.type = NLS::Platform::Cocoa::WindowEventType::PointerMove;
+    NLS::Platform::WindowEvent translated{};
+    translated.type = NLS::Platform::WindowEventType::PointerMove;
     const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     translated.x = point.x;
     translated.y = point.y;
@@ -226,8 +226,8 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
 
 - (void)swipeWithEvent:(NSEvent*)event
 {
-    NLS::Platform::Cocoa::WindowEvent translated{};
-    translated.type = NLS::Platform::Cocoa::WindowEventType::Swipe;
+    NLS::Platform::WindowEvent translated{};
+    translated.type = NLS::Platform::WindowEventType::Swipe;
     translated.x = event.deltaX;
     translated.y = event.deltaY;
     translated.modifiers = ModifiersFromFlags(event.modifierFlags);
@@ -239,8 +239,8 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
     // macOS reports wheel deltas in "lines" and, for a trackpad, with both axes at once. The engine
     // wants a normalized delta, which is what scrollingDeltaY already is when hasPreciseScrollingDeltas
     // is set; otherwise it is a line count, so it is passed through (both are additive per poll).
-    NLS::Platform::Cocoa::WindowEvent translated{};
-    translated.type = NLS::Platform::Cocoa::WindowEventType::Wheel;
+    NLS::Platform::WindowEvent translated{};
+    translated.type = NLS::Platform::WindowEventType::Wheel;
     translated.wheelX = event.scrollingDeltaX;
     translated.wheelY = event.scrollingDeltaY;
     translated.modifiers = ModifiersFromFlags(event.modifierFlags);
@@ -268,8 +268,8 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
     if (bridge != nullptr)
         bridge->closeRequested = true;
 
-    NLS::Platform::Cocoa::WindowEvent event{};
-    event.type = NLS::Platform::Cocoa::WindowEventType::CloseRequested;
+    NLS::Platform::WindowEvent event{};
+    event.type = NLS::Platform::WindowEventType::CloseRequested;
     if (bridge != nullptr && bridge->sink != nullptr)
         bridge->sink(bridge->context, event);
 
@@ -285,8 +285,8 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
     if (bridge == nullptr)
         return;
 
-    NLS::Platform::Cocoa::WindowEvent event{};
-    event.type = NLS::Platform::Cocoa::WindowEventType::Resized;
+    NLS::Platform::WindowEvent event{};
+    event.type = NLS::Platform::WindowEventType::Resized;
     if (bridge->sink != nullptr)
         bridge->sink(bridge->context, event);
 }
@@ -298,8 +298,8 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
     if (bridge == nullptr)
         return;
 
-    NLS::Platform::Cocoa::WindowEvent event{};
-    event.type = NLS::Platform::Cocoa::WindowEventType::Moved;
+    NLS::Platform::WindowEvent event{};
+    event.type = NLS::Platform::WindowEventType::Moved;
     if (bridge->sink != nullptr)
         bridge->sink(bridge->context, event);
 }
@@ -311,8 +311,8 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
     if (bridge == nullptr)
         return;
 
-    NLS::Platform::Cocoa::WindowEvent event{};
-    event.type = NLS::Platform::Cocoa::WindowEventType::FocusGained;
+    NLS::Platform::WindowEvent event{};
+    event.type = NLS::Platform::WindowEventType::FocusGained;
     if (bridge->sink != nullptr)
         bridge->sink(bridge->context, event);
 }
@@ -324,8 +324,8 @@ uint32_t ModifiersFromFlags(NSEventModifierFlags flags)
     if (bridge == nullptr)
         return;
 
-    NLS::Platform::Cocoa::WindowEvent event{};
-    event.type = NLS::Platform::Cocoa::WindowEventType::FocusLost;
+    NLS::Platform::WindowEvent event{};
+    event.type = NLS::Platform::WindowEventType::FocusLost;
     if (bridge->sink != nullptr)
         bridge->sink(bridge->context, event);
 }

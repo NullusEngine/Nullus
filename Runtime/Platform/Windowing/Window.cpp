@@ -787,7 +787,7 @@ bool NLS::Windowing::Window::SetDisplayMode(const uint32_t p_width, const uint32
 #elif defined(__APPLE__)
 	if (m_cocoaWindow != nullptr)
 	{
-		const NLS::Platform::CocoaWindow::WindowState state = m_cocoaWindow->QueryState();
+		const NLS::Platform::WindowState state = m_cocoaWindow->QueryState();
 		clientWidth = state.clientWidth;
 		clientHeight = state.clientHeight;
 	}

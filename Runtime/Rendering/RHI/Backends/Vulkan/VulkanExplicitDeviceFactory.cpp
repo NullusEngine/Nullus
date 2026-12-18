@@ -3372,6 +3372,7 @@ namespace NLS::Render
 				//
 				// The monitor node comes first because vk.xml declares "VkSurfaceFullScreenExclusiveWin32InfoEXT"
 				// as extending VkSwapchainCreateInfoKHR, and it names HMONITOR -- the display, not the window.
+#if defined(_WIN32)
 				VkSurfaceFullScreenExclusiveWin32InfoEXT win32FullScreenExclusiveInfo{};
 				win32FullScreenExclusiveInfo.sType =
 					VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_WIN32_INFO_EXT;
@@ -3386,6 +3387,7 @@ namespace NLS::Render
 
 				win32FullScreenExclusiveInfo.pNext = &fullScreenExclusiveInfo;
 				createInfo.pNext = &win32FullScreenExclusiveInfo;
+#endif
 
 				VkSwapchainKHR newSwapchain = VK_NULL_HANDLE;
 				if (vkCreateSwapchainKHR(m_device, &createInfo, nullptr, &newSwapchain) != VK_SUCCESS)
@@ -3436,10 +3438,12 @@ namespace NLS::Render
 			VkSurfaceKHR m_surface = nullptr;
 			// Monitor for the Win32 full-screen-exclusive struct, received from the device.
 			void* m_hmonitor = nullptr;
+#if defined(_WIN32)
 			// vkAcquireFullScreenExclusiveModeEXT / vkReleaseFullScreenExclusiveModeEXT are device
 			// extension entry points, so they are loaded rather than linked.
 			PFN_vkAcquireFullScreenExclusiveModeEXT m_acquireFullScreenExclusive = nullptr;
 			PFN_vkReleaseFullScreenExclusiveModeEXT m_releaseFullScreenExclusive = nullptr;
+#endif
 			NLS::Render::SwapchainDesc m_desc{};
 			uint32_t m_imageCount = 2;
 			uint32_t m_nextImageIndex = 0;
@@ -5784,6 +5788,7 @@ namespace NLS::Render
 				createInfo.clipped = VK_TRUE;
 				createInfo.oldSwapchain = VK_NULL_HANDLE;
 
+#if defined(_WIN32)
 				// Ask for permission to own the display later. Without ALLOWED here,
 				// vkAcquireFullScreenExclusiveModeEXT fails unconditionally: the swapchain was
 				// never allowed to take the display in the first place.
@@ -5801,6 +5806,7 @@ namespace NLS::Render
 
 				win32FullScreenExclusiveInfo.pNext = &fullScreenExclusiveInfo;
 				createInfo.pNext = &win32FullScreenExclusiveInfo;
+#endif
 
 				VkSwapchainKHR newSwapchain = VK_NULL_HANDLE;
 				if (vkCreateSwapchainKHR(m_device, &createInfo, nullptr, &newSwapchain) != VK_SUCCESS)

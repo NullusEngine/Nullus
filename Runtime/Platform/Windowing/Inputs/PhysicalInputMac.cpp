@@ -2,6 +2,7 @@
 #include "PhysicalInputCommon.h"
 #include <IOKit/hid/IOHIDLib.h>
 #include <IOKit/hid/IOHIDUsageTables.h>
+#include <IOKit/hidsystem/IOHIDLib.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 
@@ -9,9 +10,8 @@ namespace NLS::Windowing
 {
 namespace
 {
-// IOHIDCheckAccess takes IOHIDRequestType and returns IOHIDAccessType. Both are stable ABI
-// enumerations, but not every SDK header exports their macros, so name the two values used
-// here directly.
+// IOHIDRequestType and IOHIDAccessType are stable ABI enumerations whose macros are not
+// exported by every SDK header, so the two values used here are named directly.
 constexpr IOHIDRequestType kListenEventRequest = static_cast<IOHIDRequestType>(1);
 constexpr IOHIDAccessType kAccessGranted = static_cast<IOHIDAccessType>(0);
 
@@ -167,7 +167,7 @@ void PhysicalInputDevices::PreparePoll()
     if (__builtin_available(macOS 10.15,*))
     {
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 101500
-        if (IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted)
+        if (IOHIDCheckAccess(kListenEventRequest) != kAccessGranted)
         { Stop(); p.status.diagnostic = "Input Monitoring access was revoked; using window aggregate input"; }
 #endif
     }

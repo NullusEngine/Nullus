@@ -1000,6 +1000,16 @@ TEST(AssetBrowserPresentationTests, ThumbnailRequestsFollowVisibleRowsAndExpande
     ASSERT_EQ(expanded.size(), 2u);
     EXPECT_EQ(expanded.front().subAssetKey, child.subAssetKey);
     EXPECT_EQ(expanded.back().kind, AssetBrowserItemKind::SourceAsset);
+
+    auto adjacent = child;
+    adjacent.subAssetKey = "mesh:Head";
+    adjacent.projectRelativePath = model.sourceAssetPath + "::" + adjacent.subAssetKey;
+    const auto scrolled = SelectAssetBrowserThumbnailGenerationItems({child, model}, true, {adjacent, folder, child});
+    ASSERT_EQ(scrolled.size(), 3u);
+    EXPECT_EQ(scrolled[0], child);
+    EXPECT_EQ(scrolled[1], model);
+    EXPECT_EQ(scrolled[2], adjacent);
+    EXPECT_TRUE(SelectAssetBrowserThumbnailGenerationItems({}, false, {adjacent}).empty());
 }
 
 TEST(AssetBrowserPresentationTests, TextureWithoutBrowsableChildrenShowsNoFoldout)

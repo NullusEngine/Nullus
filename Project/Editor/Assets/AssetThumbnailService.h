@@ -36,6 +36,10 @@ struct AssetThumbnailRequestBuildContext
     std::unordered_map<std::string, std::string> fileStampsByPath;
     std::unordered_map<std::string, std::filesystem::path> sourcePathsByProjectAndAssetPath;
     std::shared_ptr<const AssetDatabasePublishedState> assetDatabaseSnapshot;
+    // Consecutive children share their source's pack, but never a sibling's freshness.
+    std::shared_ptr<const AssetDatabasePublishedState> packSnapshot;
+    std::string packSourcePath;
+    std::string mainArtifactPath;
     std::shared_ptr<ResidentPrefabPreviewRegistry> residentPrefabPreviewRegistry;
     bool deferManifestLookups = false;
     AssetThumbnailFeatureConfig featureConfig;

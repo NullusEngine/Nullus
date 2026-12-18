@@ -1377,13 +1377,17 @@ AssetBrowserThumbnailTextureFrameReleasePlan PlanAssetBrowserThumbnailTextureFul
     const std::unordered_set<std::string>& usedThisFrame,
     const std::unordered_set<std::string>& pendingRelease);
 
-/// @brief Selects previewable rows once each in display order.
-/// @param visibleItems Rows exposed by the current viewport, including expanded children.
-/// @param visibleItemsKnown Whether the viewport has been laid out.
-/// @return The visible requests or an empty list before layout.
+/**
+ * @brief Orders visible previews before adjacent rows and removes duplicate identities.
+ * @param visibleItems Rows intersecting the viewport.
+ * @param visibleItemsKnown Whether the viewport has been laid out.
+ * @param prefetchItems Adjacent rows eligible for a cache lookup only.
+ * @return Unique preview requests in priority order.
+ */
 std::vector<AssetBrowserItem> SelectAssetBrowserThumbnailGenerationItems(
     const std::vector<AssetBrowserItem>& visibleItems,
-    bool visibleItemsKnown);
+    bool visibleItemsKnown,
+    const std::vector<AssetBrowserItem>& prefetchItems = {});
 
 // Generated sub-assets can be thumbnailable even though they are not opened
 // in the Asset View. Keep thumbnail scheduling independent from that UI

@@ -401,7 +401,12 @@ private:
     bool ApplyProjectAssetDisclosureImmediately(
         const NLS::Editor::AssetBrowserItem& sourceItem);
     void RebuildProjectAssetDisplayItemsIfNeeded();
-    void SetVisibleThumbnailItems(std::vector<NLS::Editor::AssetBrowserItem> visibleItems);
+    /**
+     * @brief Updates screen residency separately from the adjacent rows to prefetch.
+     * @param visibleItems Items whose previews intersect the viewport.
+     * @param prefetchItems Nearby items to read from cache after visible work.
+     */
+    void SetVisibleThumbnailItems(std::vector<AssetBrowserItem> visibleItems, std::vector<AssetBrowserItem> prefetchItems);
     void RefreshVisibleThumbnailImagePaths();
     /**
      * @brief Tests whether a browser row or a reference field needs a decoded image.
@@ -743,6 +748,8 @@ private:
     double m_assetBrowserInteractiveUntil = 0.0;
     std::optional<int> m_assetBrowserUiFeedbackPriorityThroughFrame;
     std::vector<NLS::Editor::AssetBrowserItem> m_visibleThumbnailItems;
+    std::vector<AssetBrowserItem> m_prefetchThumbnailItems;
+    std::unordered_set<std::string> m_prefetchThumbnailImagePaths;
     bool m_visibleThumbnailItemsKnown = false;
     // Item keys and image paths the cached content actually draws. Thumbnail results and textures outside this set can
     // change without invalidating the content, which keeps off-screen prefetch from rebuilding the whole grid.

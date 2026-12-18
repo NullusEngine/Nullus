@@ -6457,12 +6457,15 @@ std::optional<AssetThumbnailRequest> BuildAssetThumbnailRequestForItemWithContex
     request.packArtifactPath = item.artifactPath;
     if (context != nullptr && context->assetDatabaseSnapshot != nullptr)
     {
-        if (const auto mainRecord = AssetDatabase::LoadMainAssetAtPath(
-                *context->assetDatabaseSnapshot, item.sourceAssetPath);
-            mainRecord.has_value() && !mainRecord->artifactPath.empty())
+        if (context->packSnapshot != context->assetDatabaseSnapshot || context->packSourcePath != item.sourceAssetPath)
         {
-            request.packArtifactPath = mainRecord->artifactPath;
+            const auto mainRecord = AssetDatabase::LoadMainAssetAtPath(*context->assetDatabaseSnapshot, item.sourceAssetPath);
+            context->packSnapshot = context->assetDatabaseSnapshot;
+            context->packSourcePath = item.sourceAssetPath;
+            context->mainArtifactPath = mainRecord ? mainRecord->artifactPath : std::string{};
         }
+        if (!context->mainArtifactPath.empty())
+            request.packArtifactPath = context->mainArtifactPath;
     }
     request.generatedSubAsset = item.kind == AssetBrowserItemKind::GeneratedSubAsset;
     request.artifactType = item.artifactType;

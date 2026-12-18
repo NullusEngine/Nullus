@@ -927,8 +927,8 @@ double BrowserSeconds()
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 constexpr size_t kMaxResidentAssetBrowserThumbnailTextures = 256u;
-constexpr size_t kMaxAssetBrowserThumbnailTextureLoadsPerFrame = 4u;
-constexpr size_t kMaxAssetBrowserThumbnailTextureDecodesInFlight = 4u;
+constexpr size_t kMaxAssetBrowserThumbnailTextureLoadsPerFrame = 8u;
+constexpr size_t kMaxAssetBrowserThumbnailTextureDecodesInFlight = 8u;
 constexpr size_t kMaxAssetBrowserThumbnailTextureUploadsPerFrame = 4u;
 constexpr size_t kMaxAssetBrowserInteractiveThumbnailTextureUploadsPerFrame = 2u;
 constexpr size_t kMaxAssetBrowserThumbnailTextureUploadPollsPerFrame = 128u;
@@ -936,9 +936,7 @@ constexpr size_t kMaxAssetBrowserInteractiveThumbnailTextureUploadPollsPerFrame 
 constexpr uint64_t kAssetBrowserThumbnailTextureRetryDelayFrames = 30u;
 constexpr uint64_t kMaxAssetBrowserThumbnailTextureUploadMicrosecondsPerFrame = 2000u;
 constexpr size_t kMaxAssetBrowserThumbnailRequestsPerFrame = 8u;
-constexpr size_t kMaxAssetBrowserInteractiveThumbnailRequestsPerFrame = 4u;
 constexpr size_t kMaxAssetBrowserInteractiveThumbnailStartsPerFrame = 2u;
-constexpr size_t kMaxAssetBrowserInteractiveCachedThumbnailTexturePumpsPerFrame = 4u;
 constexpr uint64_t kMaxAssetBrowserThumbnailRequestMicrosecondsPerFrame = 2000u;
 constexpr size_t kMaxAssetBrowserCompletedThumbnailConsumesPerPump = 8u;
 constexpr uint32_t kMaxAssetBrowserCachedThumbnailTextureDimension = 512u;
@@ -2834,15 +2832,16 @@ void AssetBrowser::PumpPresentation()
 	{
 		(void)EnsureThumbnailPreviewRenderer();
 	}
-	const auto texturePumpDecision = NLS::Editor::PlanAssetBrowserCachedThumbnailTexturePump({
-		interactive,
-		m_thumbnailTextureLoadQueue.size(),
-		m_thumbnailTextureDecodes.size(),
-		m_pendingThumbnailTextureUploadsByPath.size(),
-		0u,
-		kMaxAssetBrowserInteractiveCachedThumbnailTexturePumpsPerFrame
-	});
-	if (texturePumpDecision.shouldPump)
+    const AssetBrowserCachedThumbnailTexturePumpInput texturePumpInput{
+        interactive,
+        m_thumbnailTextureLoadQueue.size(),
+        m_thumbnailTextureDecodes.size(),
+        m_pendingThumbnailTextureUploadsByPath.size(),
+        0u,
+        kMaxAssetBrowserThumbnailTextureLoadsPerFrame,
+    };
+    const auto texturePumpDecision = PlanAssetBrowserCachedThumbnailTexturePump(texturePumpInput);
+    if (texturePumpDecision.shouldPump)
 	{
 		const std::string texturePumpTelemetryPath = m_selectedProjectFolder + "|texture-pump";
 		const size_t texturePumpTelemetryItemCount =
@@ -2856,11 +2855,8 @@ void AssetBrowser::PumpPresentation()
 			&texturePumpTelemetryItemCount,
 			kAssetBrowserThumbnailUiDrawTelemetryMinimum
 		};
-		PumpQueuedCachedThumbnailTextureLoads(
-			interactive
-				? kMaxAssetBrowserInteractiveCachedThumbnailTexturePumpsPerFrame
-				: kMaxAssetBrowserThumbnailTextureLoadsPerFrame);
-	}
+        PumpQueuedCachedThumbnailTextureLoads(kMaxAssetBrowserThumbnailTextureLoadsPerFrame);
+    }
 	PumpRetiredProjectAssetDatabaseRefreshes();
 	PumpProjectFolderTreeRefresh();
 	PumpCurrentFolderItemsRefresh();
@@ -3441,8 +3437,10 @@ void AssetBrowser::RebuildProjectAssetPresentation(
 			m_projectDisplayItems.clear();
 			RetireCurrentProjectAssetDatabase();
 			MarkProjectAssetDisplayItemsDirty();
-			m_visibleThumbnailItems.clear();
-			m_visibleThumbnailItemsKnown = false;
+            m_visibleThumbnailItems.clear();
+            m_prefetchThumbnailItems.clear();
+            m_prefetchThumbnailImagePaths.clear();
+            m_visibleThumbnailItemsKnown = false;
 			m_thumbnailResultsByItemKey.clear();
 			m_thumbnailItemKeyByCacheKey.clear();
 			m_thumbnailItemKeyByPresentationKey.clear();
@@ -4086,7 +4084,8 @@ void AssetBrowser::RebuildProjectAssetDisplayItemsIfNeeded()
 }
 
 void AssetBrowser::SetVisibleThumbnailItems(
-    std::vector<NLS::Editor::AssetBrowserItem> visibleItems)
+    std::vector<AssetBrowserItem> visibleItems,
+    std::vector<AssetBrowserItem> prefetchItems)
 {
 	const size_t visibleThumbnailCount = static_cast<size_t>(std::count_if(
 		visibleItems.begin(),
@@ -4165,12 +4164,9 @@ void AssetBrowser::SetVisibleThumbnailItems(
 			}
 		}
 	}
-	if (!materialEditChanged &&
-		m_visibleThumbnailItemsKnown &&
-		nextFingerprint == m_visibleThumbnailFingerprint &&
-		visibleItems.size() == m_visibleThumbnailCount &&
-		nextRequestSize == m_visibleThumbnailRequestSize)
-	{
+    const bool sameViewport = m_visibleThumbnailItemsKnown && nextFingerprint == m_visibleThumbnailFingerprint && visibleItems.size() == m_visibleThumbnailCount;
+    if (!materialEditChanged && sameViewport && nextRequestSize == m_visibleThumbnailRequestSize && m_prefetchThumbnailItems == prefetchItems)
+    {
 		RefreshVisibleThumbnailImagePaths();
 		RecordAssetBrowserArtifactTelemetryStage(
 			NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawVisibleSetHash,
@@ -4185,8 +4181,9 @@ void AssetBrowser::SetVisibleThumbnailItems(
 		AssetBrowserArtifactTelemetryAccumulatorScope applyTelemetry {
 			applyElapsed
 		};
-		m_visibleThumbnailItems = std::move(visibleItems);
-		m_visibleThumbnailItemsKnown = true;
+        m_visibleThumbnailItems = std::move(visibleItems);
+        m_prefetchThumbnailItems = std::move(prefetchItems);
+        m_visibleThumbnailItemsKnown = true;
 		m_visibleThumbnailFingerprint = nextFingerprint;
 		m_visibleThumbnailCount = m_visibleThumbnailItems.size();
 		m_visibleThumbnailRequestSize = nextRequestSize;
@@ -4230,14 +4227,31 @@ void AssetBrowser::RefreshVisibleThumbnailImagePaths()
         m_visibleThumbnailImagePaths.insert(
             found->second.imagePath.lexically_normal().generic_string());
     }
+    m_prefetchThumbnailImagePaths.clear();
+    for (const auto& item : m_prefetchThumbnailItems)
+    {
+        const auto found = m_thumbnailResultsByItemKey.find(BuildAssetBrowserThumbnailItemKey(item, m_visibleThumbnailRequestSize));
+        if (found != m_thumbnailResultsByItemKey.end() && !found->second.imagePath.empty())
+            m_prefetchThumbnailImagePaths.insert(found->second.imagePath.lexically_normal().generic_string());
+    }
     PruneAssetBrowserThumbnailTextureQueue(
         m_thumbnailTextureLoadQueue, m_thumbnailTexturesQueuedForLoad, m_thumbnailTexturesDecoding, [this](const auto& path)
         { return IsThumbnailImageRequested(path); });
+    if (!m_prefetchThumbnailImagePaths.empty() && (m_thumbnailTextureLoadQueue.size() > 1u || m_thumbnailTextureDecodes.size() > 1u))
+    {
+        const auto foreground = [this](const std::string& path)
+        {
+            return m_visibleThumbnailImagePaths.contains(path) || m_pickerIcons.IsWatched(path);
+        };
+        std::stable_partition(m_thumbnailTextureLoadQueue.begin(), m_thumbnailTextureLoadQueue.end(), foreground);
+        std::stable_partition(m_thumbnailTextureDecodes.begin(), m_thumbnailTextureDecodes.end(), [&](const auto& decode)
+                              { return foreground(decode.normalizedPath); });
+    }
 }
 
 bool AssetBrowser::IsThumbnailImageRequested(const std::string& path) const
 {
-    return m_visibleThumbnailImagePaths.contains(path) || m_pickerIcons.IsWatched(path);
+    return m_visibleThumbnailImagePaths.contains(path) || m_prefetchThumbnailImagePaths.contains(path) || m_pickerIcons.IsWatched(path);
 }
 
 std::string AssetBrowser::ResolveAssetBrowserDropFolderPath(const float x, const float y)
@@ -6032,8 +6046,24 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
         m_assetBrowserInteractiveUntil = BrowserSeconds() + kAssetBrowserScrollIdleDelaySeconds;
         event.StopPropagation(); });
     std::vector<AssetBrowserItem> visible;
+    std::vector<AssetBrowserItem> prefetch;
     const size_t first = static_cast<size_t>((std::max)(0.0f, m_gridOffset - gridLayout.margin) / gridPitchY);
-    const size_t limit = (std::min)(rows, first + static_cast<size_t>(std::ceil(gridHeight / gridPitchY)) + 1u);
+    const float visibleExtent = (std::max)(0.0f, m_gridOffset + gridHeight - gridLayout.margin);
+    const size_t limit = (std::min)(rows, static_cast<size_t>(std::ceil(visibleExtent / gridPitchY)));
+    if (!listMode && gridHeight > 0.0f && first < limit)
+    {
+        const auto addAdjacentRow = [&](size_t rowIndex)
+        {
+            if (rowIndex >= rows)
+                return;
+            const size_t end = (std::min)(m_projectDisplayItems.size(), (rowIndex + 1u) * columns);
+            for (size_t index = rowIndex * columns; index < end; ++index)
+                prefetch.push_back(m_projectDisplayItems[index].item);
+        };
+        addAdjacentRow(limit);
+        if (first > 0u)
+            addAdjacentRow(first - 1u);
+    }
     if (!listMode && !searchingNow)
     {
         for (size_t rowIndex = first; rowIndex < limit; ++rowIndex)
@@ -6359,10 +6389,12 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                 m_dragCopyMode = false;
             });
             const bool preferIcon = listMode && EDITOR_CONTEXT(editorResources) && !ResolveAssetBrowserDisplayFallbackIconId(item.type, {}, item.sourceAssetPath).empty();
+            const float previewTop = yPos + previewInset;
+            const bool previewVisible = listMode || (previewTop < gridHeight && previewTop + previewSize > 0.0f);
             if (!preferIcon)
-                visible.push_back(item);
+                (previewVisible ? visible : prefetch).push_back(item);
             const auto key = BuildAssetBrowserThumbnailItemKey(item, AssetBrowserThumbnailRequestSize(m_thumbnailSize));
-            const auto result = preferIcon ? m_thumbnailResultsByItemKey.end() : m_thumbnailResultsByItemKey.find(key);
+            const auto result = preferIcon || !previewVisible ? m_thumbnailResultsByItemKey.end() : m_thumbnailResultsByItemKey.find(key);
             ThumbnailTextureHandle texture{};
             std::string_view fallbackIcon;
             if (result != m_thumbnailResultsByItemKey.end())
@@ -6391,7 +6423,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
             };
             auto textureId = unpackTexture(texture);
             const bool hasPreview = textureId && textureId->IsValid();
-            if (NLS::Core::IsArtifactLoadTelemetryEnabled() && !preferIcon)
+            if (NLS::Core::IsArtifactLoadTelemetryEnabled() && !preferIcon && previewVisible)
             {
                 const auto* preview = result == m_thumbnailResultsByItemKey.end() ? nullptr : &result->second;
                 auto state = preview ? preview->presentationState : NLS::Editor::ThumbnailPresentationState::Loading;
@@ -6408,7 +6440,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
                     NLS::Editor::RecordAssetBrowserThumbnailDrawOutcomeTelemetry(item.projectRelativePath, outcome);
                 }
             }
-            if (!hasPreview && m_projectAssetDatabaseSnapshot && item.type == AssetBrowserItemType::Texture)
+            if (previewVisible && !hasPreview && m_projectAssetDatabaseSnapshot && item.type == AssetBrowserItemType::Texture)
             {
                 if (auto source = ResolveAssetFileIconSource(item, *m_projectAssetDatabaseSnapshot))
                 {
@@ -6694,7 +6726,7 @@ std::unique_ptr<UI::UIElement> AssetBrowser::BuildContent(float width, float hei
     }
     for (const auto& [fileKey, _] : previousFileIcons)
         ReleaseUnusedFileIcon(fileKey);
-    SetVisibleThumbnailItems(std::move(visible));
+    SetVisibleThumbnailItems(std::move(visible), std::move(prefetch));
     if (maximum > 0.0f && gridHeight > 0.0f)
     {
         auto* scrollbar = view.scrollbar;
@@ -8354,11 +8386,8 @@ void AssetBrowser::PumpThumbnailGeneration(
 		}
 		if (completedThumbnailQueuedTextureLoad)
 		{
-			StartQueuedCachedThumbnailTextureDecodes(
-				thumbnailInteractive
-					? kMaxAssetBrowserInteractiveCachedThumbnailTexturePumpsPerFrame
-					: kMaxAssetBrowserThumbnailTextureLoadsPerFrame);
-		}
+            StartQueuedCachedThumbnailTextureDecodes(kMaxAssetBrowserThumbnailTextureLoadsPerFrame);
+        }
 	}
 	if (IsEditorWindowClosing())
 		return;
@@ -8368,11 +8397,8 @@ void AssetBrowser::PumpThumbnailGeneration(
 	const double now = BrowserSeconds();
     if (!awaitingSnapshot && RecoverVisiblePendingThumbnailPresentations(now) > 0u)
     {
-		StartQueuedCachedThumbnailTextureDecodes(
-			thumbnailInteractive
-				? kMaxAssetBrowserInteractiveCachedThumbnailTexturePumpsPerFrame
-				: kMaxAssetBrowserThumbnailTextureLoadsPerFrame);
-	}
+        StartQueuedCachedThumbnailTextureDecodes(kMaxAssetBrowserThumbnailTextureLoadsPerFrame);
+    }
 	const bool hasPreviewRenderer =
 		m_thumbnailPreviewRenderer != nullptr ||
 		NLS::Render::TryGetLocatedDriver() != nullptr;
@@ -9101,13 +9127,9 @@ void AssetBrowser::ConsumeCompletedCachedThumbnailTextureDecodes()
 		size_t queuedUploadsThisFrame = 0u;
 		size_t deferredReadyUploadsThisFrame = 0u;
 		std::string deferredReadyUploadTelemetryPath;
-		const size_t uploadBudget = IsAssetBrowserInteractive()
-			? kMaxAssetBrowserInteractiveThumbnailTextureUploadsPerFrame
-			: kMaxAssetBrowserThumbnailTextureUploadsPerFrame;
-		const size_t completedPublishBudget = IsAssetBrowserInteractive()
-			? kMaxAssetBrowserInteractiveCachedThumbnailTexturePumpsPerFrame
-			: kMaxAssetBrowserThumbnailTextureLoadsPerFrame;
-		size_t pendingUploadsPolledThisFrame = 0u;
+        const size_t uploadBudget = IsAssetBrowserUiFeedbackPriorityActive() ? kMaxAssetBrowserInteractiveThumbnailTextureUploadsPerFrame : kMaxAssetBrowserThumbnailTextureUploadsPerFrame;
+        const size_t completedPublishBudget = kMaxAssetBrowserThumbnailTextureLoadsPerFrame;
+        size_t pendingUploadsPolledThisFrame = 0u;
 		const size_t pendingUploadPollBudget = IsAssetBrowserInteractive()
 			? kMaxAssetBrowserInteractiveThumbnailTextureUploadPollsPerFrame
 			: kMaxAssetBrowserThumbnailTextureUploadPollsPerFrame;
@@ -10158,6 +10180,7 @@ void AssetBrowser::DestroyCachedThumbnailTextures(const bool force)
         m_thumbnailAtlas.Reset();
     }
     m_thumbnailTextureLoadQueue.clear();
+    m_prefetchThumbnailImagePaths.clear();
     m_thumbnailTexturesQueuedForLoad.clear();
     if (!force)
         m_thumbnailTexturesQueuedForLoad = m_thumbnailTexturesDecoding;
@@ -10268,8 +10291,9 @@ void AssetBrowser::UpdateThumbnailGenerationScope()
 			};
             scopedThumbnailItems = NLS::Editor::SelectAssetBrowserThumbnailGenerationItems(
                 m_visibleThumbnailItems,
-                m_visibleThumbnailItemsKnown);
-		}
+                m_visibleThumbnailItemsKnown,
+                m_prefetchThumbnailItems);
+        }
         std::string nextScopeKey;
         {
             AssetBrowserArtifactTelemetryAccumulatorScope buildKeyTelemetry{buildKeyElapsed};
@@ -10292,242 +10316,221 @@ void AssetBrowser::UpdateThumbnailGenerationScope()
     }
 
 	const auto projectRoot = ProjectRootFromAssetsFolder(m_projectAssetFolder);
-		const size_t requestBudget = IsAssetBrowserInteractive()
-			? kMaxAssetBrowserInteractiveThumbnailRequestsPerFrame
-			: kMaxAssetBrowserThumbnailRequestsPerFrame;
-		const auto requestBudgetStart = std::chrono::steady_clock::now();
-		size_t processedThisFrame = 0u;
-		while (m_pendingThumbnailScopeOffset < m_pendingThumbnailScopeItems.size() &&
-			NLS::Editor::ShouldContinueAssetBrowserThumbnailRequests({
-			processedThisFrame,
-			requestBudget,
-			static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-				std::chrono::steady_clock::now() - requestBudgetStart).count()),
-			kMaxAssetBrowserThumbnailRequestMicrosecondsPerFrame }))
-	{
-			const auto& item = m_pendingThumbnailScopeItems[m_pendingThumbnailScopeOffset++];
-			++processedThisFrame;
-			std::string itemThumbnailKey;
-			{
-				AssetBrowserArtifactTelemetryAccumulatorScope itemKeyTelemetry {
-					itemKeyElapsed
-				};
-				itemThumbnailKey =
-					NLS::Editor::BuildAssetBrowserThumbnailItemKey(item, nextSize);
-			}
-			decltype(m_thumbnailResultsByItemKey)::iterator foundThumbnail;
-			{
-				AssetBrowserArtifactTelemetryAccumulatorScope resultLookupTelemetry {
-					resultLookupElapsed
-				};
-				foundThumbnail = m_thumbnailResultsByItemKey.find(itemThumbnailKey);
-			}
-			const auto ThumbnailResultMatchesRequestCacheKey = [](
-				const NLS::Editor::AssetThumbnailServiceResult& result,
-				const std::string& currentRequestCacheKey)
-			{
-				return result.cacheEntry.has_value() &&
-					result.cacheEntry->cacheKey == currentRequestCacheKey;
-			};
-			if (foundThumbnail != m_thumbnailResultsByItemKey.end() &&
-				foundThumbnail->second.status == NLS::Editor::AssetThumbnailServiceStatus::Fresh &&
-				NLS::Editor::AssetBrowserThumbnailResultHasDisplayImage(foundThumbnail->second))
-			{
-				const auto key = foundThumbnail->second.imagePath.lexically_normal().generic_string();
-				m_thumbnailTexturesFailedToLoad.erase(key);
-				QueueCachedThumbnailTextureLoad(
-					foundThumbnail->second.imagePath,
-					CachedThumbnailTextureColorSpace(foundThumbnail->second));
-			}
-			std::optional<NLS::Editor::AssetThumbnailRequest> request;
-			{
-				AssetBrowserArtifactTelemetryAccumulatorScope buildRequestTelemetry {
-				buildRequestElapsed
-			};
-			request = NLS::Editor::BuildAssetThumbnailRequestForItem(
-					projectRoot,
-					item,
-					nextSize,
-					m_pendingThumbnailRequestContext);
-			}
-				if (!request)
-				{
-					RecordAssetBrowserThumbnailRequestBuildFailureTelemetry(itemThumbnailKey);
-					continue;
-				}
-				const auto currentRequestCacheKey = NLS::Editor::BuildAssetThumbnailCacheKey(*request);
-				const auto currentPresentationKey = NLS::Editor::BuildAssetThumbnailPresentationKey(*request);
-				if (!currentPresentationKey.empty())
-				{
-					auto& itemKeys = m_thumbnailItemKeyByPresentationKey[currentPresentationKey];
-					if (std::find(itemKeys.begin(), itemKeys.end(), itemThumbnailKey) == itemKeys.end())
-						itemKeys.push_back(itemThumbnailKey);
-				}
-				const auto PromoteFreshThumbnailCache = [&](const NLS::Editor::AssetThumbnailCacheEvaluation& evaluation)
-				{
-					if (evaluation.status == NLS::Editor::AssetThumbnailCacheStatus::Fresh &&
-						evaluation.entry.has_value())
-					{
-						NLS::Editor::AssetThumbnailServiceResult cached;
-						cached.status = NLS::Editor::AssetThumbnailServiceStatus::Fresh;
-						cached.presentationState = NLS::Editor::ThumbnailPresentationState::Ready;
-						cached.previewQuality = NLS::Editor::ThumbnailPreviewQuality::Canonical;
-						cached.presentationKey = NLS::Editor::BuildAssetThumbnailPresentationKey(*request);
-						cached.requestRevision = foundThumbnail != m_thumbnailResultsByItemKey.end()
-							? foundThumbnail->second.requestRevision
-							: request->requestRevision;
-						cached.refreshPending = false;
-						cached.failureRetained = false;
-						cached.requestKind = static_cast<uint8_t>(request->kind);
-						cached.cacheEntry = evaluation.entry;
-						cached.imagePath = evaluation.entry->imagePath;
-						if (foundThumbnail != m_thumbnailResultsByItemKey.end())
-						{
-							cached = NLS::Editor::PreserveAssetBrowserThumbnailRetainedImage(
-								foundThumbnail->second,
-								cached);
-							foundThumbnail->second = cached;
-							if (m_visibleThumbnailItemKeys.find(itemThumbnailKey) != m_visibleThumbnailItemKeys.end())
-                                MarkContentDirty();
-						}
-						else
-						{
-							m_thumbnailResultsByItemKey.emplace(itemThumbnailKey, cached);
-							if (m_visibleThumbnailItemKeys.find(itemThumbnailKey) != m_visibleThumbnailItemKeys.end())
-                                MarkContentDirty();
-						}
-						if (!cached.imagePath.empty())
-						{
-							const auto key = cached.imagePath.lexically_normal().generic_string();
-							m_thumbnailTexturesFailedToLoad.erase(key);
-							QueueCachedThumbnailTextureLoad(
-								cached.imagePath,
-								CachedThumbnailTextureColorSpace(request->kind));
-						}
-						return true;
-					}
-					return false;
-				};
-			if (foundThumbnail != m_thumbnailResultsByItemKey.end())
-			{
-				if (foundThumbnail->second.status == NLS::Editor::AssetThumbnailServiceStatus::Fresh &&
-					NLS::Editor::AssetBrowserThumbnailResultHasDisplayImage(foundThumbnail->second) &&
-					ThumbnailResultMatchesRequestCacheKey(foundThumbnail->second, currentRequestCacheKey))
-				{
-					continue;
-				}
-				if (NLS::Editor::AssetBrowserThumbnailResultNeedsCanonicalRecovery(
-						foundThumbnail->second) &&
-					// A completed writer can finish after deferred artifact
-					// resolution or a freshness revision changed the cache key.
-					// Re-evaluate the current request instead of requiring the old
-					// Pending result to carry the exact same key.
-					!currentRequestCacheKey.empty())
-				{
-					const auto evaluation = NLS::Editor::EvaluateAssetThumbnailCache(
-							*request,
-							NLS::Editor::AssetThumbnailCacheIntegrityMode::Fast);
-						if (PromoteFreshThumbnailCache(evaluation))
-							continue;
-					}
-				}
-				{
-					auto prioritizedRequest = *request;
-                    prioritizedRequest.priority = NLS::Editor::ThumbnailRequestPriority::Visible;
-                    if (prioritizedRequest.kind == NLS::Editor::AssetThumbnailKind::MaterialSphere && NLS::Core::ServiceLocator::Contains<NLS::Editor::MaterialEditingService>())
-                    {
-                        auto& materialService = NLS::Core::ServiceLocator::Get<NLS::Editor::MaterialEditingService>();
-                        std::shared_ptr<NLS::Editor::MaterialEditSession> materialSession = materialService.Find(item.absolutePath);
-                        if (materialSession == nullptr && !item.sourceAssetPath.empty())
-                            materialSession = materialService.Find(std::filesystem::path(projectRoot) / item.sourceAssetPath);
-                        if (materialSession != nullptr && materialSession->document.IsDirty() && materialSession->preview != nullptr)
-                        {
-                            prioritizedRequest.temporaryMaterialOverride = materialSession->preview;
-                            prioritizedRequest.dependencyStamp += "|material-edit:" + std::to_string(materialSession->document.Revision());
-                            m_materialThumbnailEditRevisions[item.sourceAssetPath] = materialSession->document.Revision();
-                        }
-			}
-			NLS::Editor::AssetThumbnailServiceResult thumbnail;
-			{
-				AssetBrowserArtifactTelemetryAccumulatorScope requestPreviewTelemetry {
-					requestPreviewElapsed
-				};
-				thumbnail = m_thumbnailService.RequestAssetPreview(prioritizedRequest);
-			}
-				RecordAssetBrowserThumbnailResultTelemetry(
-					thumbnail,
-					NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeRequestPreview);
-				if (NLS::Editor::ShouldRetryAssetBrowserThumbnailRequestAfterBackpressure(
-					thumbnail.diagnostic))
-				{
-					// Queue capacity is transient. Keep this item at the head of the
-					// remaining scope so a later frame retries it after the service pump.
-					--m_pendingThumbnailScopeOffset;
-					break;
-				}
-				foundThumbnail = m_thumbnailResultsByItemKey.find(itemThumbnailKey);
-				bool replaceThumbnailResult = foundThumbnail == m_thumbnailResultsByItemKey.end();
-			if (!replaceThumbnailResult)
-			{
-				const auto& existing = foundThumbnail->second;
-				const bool existingHasDisplay =
-					NLS::Editor::AssetBrowserThumbnailResultHasDisplayImage(existing);
-				const bool incomingHasDisplay =
-					NLS::Editor::AssetBrowserThumbnailResultHasDisplayImage(thumbnail);
-				const bool existingCanonical =
-					existing.presentationState == NLS::Editor::ThumbnailPresentationState::Ready &&
-						existing.previewQuality == NLS::Editor::ThumbnailPreviewQuality::Canonical;
-				const bool incomingCanonical =
-					thumbnail.presentationState == NLS::Editor::ThumbnailPresentationState::Ready &&
-					thumbnail.previewQuality == NLS::Editor::ThumbnailPreviewQuality::Canonical;
-				const bool completesSamePresentation =
-					NLS::Editor::AssetBrowserThumbnailResultCompletesSamePresentation(
-						existing,
-						thumbnail);
-				replaceThumbnailResult =
-					!NLS::Editor::AssetBrowserThumbnailResultRegressesSamePresentation(
-						existing,
-						thumbnail) &&
-					(!NLS::Editor::AssetBrowserThumbnailResultIsOlder(existing, thumbnail) ||
-						completesSamePresentation) &&
-					(!existingHasDisplay || incomingHasDisplay || completesSamePresentation) &&
-					(!existingCanonical || incomingCanonical);
-			}
-			if (replaceThumbnailResult)
-			{
-				if (foundThumbnail != m_thumbnailResultsByItemKey.end())
-				{
-					foundThumbnail->second = NLS::Editor::PreserveAssetBrowserThumbnailRetainedImage(
-						foundThumbnail->second,
-						thumbnail);
-				}
-				else
-				{
-					m_thumbnailResultsByItemKey.emplace(itemThumbnailKey, thumbnail);
-				}
-				if (m_visibleThumbnailItemKeys.find(itemThumbnailKey) != m_visibleThumbnailItemKeys.end())
+    const auto requestBudgetStart = std::chrono::steady_clock::now();
+    size_t processedThisFrame = 0u;
+    const auto hasRequestBudget = [&]
+    {
+        const auto elapsed = std::chrono::steady_clock::now() - requestBudgetStart;
+        const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+        return ShouldContinueAssetBrowserThumbnailRequests({
+            processedThisFrame,
+            kMaxAssetBrowserThumbnailRequestsPerFrame,
+            static_cast<uint64_t>(micros),
+            kMaxAssetBrowserThumbnailRequestMicrosecondsPerFrame,
+        });
+    };
+    while (m_pendingThumbnailScopeOffset < m_pendingThumbnailScopeItems.size() && hasRequestBudget())
+    {
+        const auto& item = m_pendingThumbnailScopeItems[m_pendingThumbnailScopeOffset++];
+        ++processedThisFrame;
+        std::string itemThumbnailKey;
+        {
+            AssetBrowserArtifactTelemetryAccumulatorScope itemKeyTelemetry{
+                itemKeyElapsed};
+            itemThumbnailKey = NLS::Editor::BuildAssetBrowserThumbnailItemKey(item, nextSize);
+        }
+        decltype(m_thumbnailResultsByItemKey)::iterator foundThumbnail;
+        {
+            AssetBrowserArtifactTelemetryAccumulatorScope resultLookupTelemetry{
+                resultLookupElapsed};
+            foundThumbnail = m_thumbnailResultsByItemKey.find(itemThumbnailKey);
+        }
+        const auto ThumbnailResultMatchesRequestCacheKey = [](
+                                                               const NLS::Editor::AssetThumbnailServiceResult& result,
+                                                               const std::string& currentRequestCacheKey)
+        {
+            return result.cacheEntry.has_value() && result.cacheEntry->cacheKey == currentRequestCacheKey;
+        };
+        if (foundThumbnail != m_thumbnailResultsByItemKey.end() && foundThumbnail->second.status == NLS::Editor::AssetThumbnailServiceStatus::Fresh && NLS::Editor::AssetBrowserThumbnailResultHasDisplayImage(foundThumbnail->second))
+        {
+            const auto key = foundThumbnail->second.imagePath.lexically_normal().generic_string();
+            m_thumbnailTexturesFailedToLoad.erase(key);
+            QueueCachedThumbnailTextureLoad(
+                foundThumbnail->second.imagePath,
+                CachedThumbnailTextureColorSpace(foundThumbnail->second));
+        }
+        std::optional<NLS::Editor::AssetThumbnailRequest> request;
+        {
+            AssetBrowserArtifactTelemetryAccumulatorScope buildRequestTelemetry{
+                buildRequestElapsed};
+            request = NLS::Editor::BuildAssetThumbnailRequestForItem(
+                projectRoot,
+                item,
+                nextSize,
+                m_pendingThumbnailRequestContext);
+        }
+        if (!request)
+        {
+            RecordAssetBrowserThumbnailRequestBuildFailureTelemetry(itemThumbnailKey);
+            continue;
+        }
+        const auto currentRequestCacheKey = NLS::Editor::BuildAssetThumbnailCacheKey(*request);
+        const auto currentPresentationKey = NLS::Editor::BuildAssetThumbnailPresentationKey(*request);
+        if (!currentPresentationKey.empty())
+        {
+            auto& itemKeys = m_thumbnailItemKeyByPresentationKey[currentPresentationKey];
+            if (std::find(itemKeys.begin(), itemKeys.end(), itemThumbnailKey) == itemKeys.end())
+                itemKeys.push_back(itemThumbnailKey);
+        }
+        const bool isVisible = m_visibleThumbnailItemKeys.contains(itemThumbnailKey);
+        const auto promoteFreshCache = [&](const AssetThumbnailCacheEvaluation& evaluation)
+        {
+            if (evaluation.status != AssetThumbnailCacheStatus::Fresh || !evaluation.entry)
+                return false;
+
+            AssetThumbnailServiceResult cached;
+            cached.status = AssetThumbnailServiceStatus::Fresh;
+            cached.presentationState = ThumbnailPresentationState::Ready;
+            cached.previewQuality = ThumbnailPreviewQuality::Canonical;
+            cached.presentationKey = currentPresentationKey;
+            cached.requestRevision = foundThumbnail != m_thumbnailResultsByItemKey.end() ? foundThumbnail->second.requestRevision : request->requestRevision;
+            cached.requestKind = static_cast<uint8_t>(request->kind);
+            cached.sourceAssetPath = request->sourceAssetPath;
+            cached.subAssetKey = request->subAssetKey;
+            cached.artifactPath = request->artifactPath;
+            cached.cacheEntry = evaluation.entry;
+            cached.imagePath = evaluation.entry->imagePath;
+            if (foundThumbnail != m_thumbnailResultsByItemKey.end())
+                cached = PreserveAssetBrowserThumbnailRetainedImage(foundThumbnail->second, cached);
+            m_thumbnailResultsByItemKey.insert_or_assign(itemThumbnailKey, cached);
+            RegisterAssetBrowserThumbnailCacheKeyBinding(m_thumbnailItemKeyByCacheKey, cached.cacheEntry->cacheKey, itemThumbnailKey);
+
+            const auto colorSpace = CachedThumbnailTextureColorSpace(cached);
+            m_thumbnailTexturesFailedToLoad.erase(cached.imagePath.lexically_normal().generic_string());
+            if (isVisible && ResolveCachedThumbnailTextureHandle(cached.imagePath, false, colorSpace).textureHandle)
+                MarkContentDirty();
+            else
+                QueueCachedThumbnailTextureLoad(cached.imagePath, colorSpace);
+            return true;
+        };
+        if (!isVisible)
+        {
+            // Adjacent rows may read the cache but must never start rendering a miss.
+            if (foundThumbnail == m_thumbnailResultsByItemKey.end() && !m_thumbnailService.IsPresentationInvalidated(*request))
+                promoteFreshCache(EvaluateAssetThumbnailCache(*request, AssetThumbnailCacheIntegrityMode::Fast));
+            continue;
+        }
+        if (foundThumbnail != m_thumbnailResultsByItemKey.end())
+        {
+            if (foundThumbnail->second.status == NLS::Editor::AssetThumbnailServiceStatus::Fresh && NLS::Editor::AssetBrowserThumbnailResultHasDisplayImage(foundThumbnail->second) && ThumbnailResultMatchesRequestCacheKey(foundThumbnail->second, currentRequestCacheKey))
+            {
+                continue;
+            }
+            if (NLS::Editor::AssetBrowserThumbnailResultNeedsCanonicalRecovery(
+                    foundThumbnail->second)
+                &&
+                // A completed writer can finish after deferred artifact
+                // resolution or a freshness revision changed the cache key.
+                // Re-evaluate the current request instead of requiring the old
+                // Pending result to carry the exact same key.
+                !currentRequestCacheKey.empty())
+            {
+                const auto evaluation = NLS::Editor::EvaluateAssetThumbnailCache(
+                    *request,
+                    NLS::Editor::AssetThumbnailCacheIntegrityMode::Fast);
+                if (promoteFreshCache(evaluation))
+                    continue;
+            }
+        }
+        {
+            auto prioritizedRequest = *request;
+            prioritizedRequest.priority = NLS::Editor::ThumbnailRequestPriority::Visible;
+            if (prioritizedRequest.kind == NLS::Editor::AssetThumbnailKind::MaterialSphere && NLS::Core::ServiceLocator::Contains<NLS::Editor::MaterialEditingService>())
+            {
+                auto& materialService = NLS::Core::ServiceLocator::Get<NLS::Editor::MaterialEditingService>();
+                std::shared_ptr<NLS::Editor::MaterialEditSession> materialSession = materialService.Find(item.absolutePath);
+                if (materialSession == nullptr && !item.sourceAssetPath.empty())
+                    materialSession = materialService.Find(std::filesystem::path(projectRoot) / item.sourceAssetPath);
+                if (materialSession != nullptr && materialSession->document.IsDirty() && materialSession->preview != nullptr)
+                {
+                    prioritizedRequest.temporaryMaterialOverride = materialSession->preview;
+                    prioritizedRequest.dependencyStamp += "|material-edit:" + std::to_string(materialSession->document.Revision());
+                    m_materialThumbnailEditRevisions[item.sourceAssetPath] = materialSession->document.Revision();
+                }
+            }
+            NLS::Editor::AssetThumbnailServiceResult thumbnail;
+            {
+                AssetBrowserArtifactTelemetryAccumulatorScope requestPreviewTelemetry{
+                    requestPreviewElapsed};
+                thumbnail = m_thumbnailService.RequestAssetPreview(prioritizedRequest);
+            }
+            RecordAssetBrowserThumbnailResultTelemetry(
+                thumbnail,
+                NLS::Core::ArtifactLoadTelemetryStage::ThumbnailUiDrawGenerationScopeRequestPreview);
+            if (NLS::Editor::ShouldRetryAssetBrowserThumbnailRequestAfterBackpressure(
+                    thumbnail.diagnostic))
+            {
+                // Queue capacity is transient. Keep this item at the head of the
+                // remaining scope so a later frame retries it after the service pump.
+                --m_pendingThumbnailScopeOffset;
+                break;
+            }
+            foundThumbnail = m_thumbnailResultsByItemKey.find(itemThumbnailKey);
+            bool replaceThumbnailResult = foundThumbnail == m_thumbnailResultsByItemKey.end();
+            if (!replaceThumbnailResult)
+            {
+                const auto& existing = foundThumbnail->second;
+                const bool existingHasDisplay = NLS::Editor::AssetBrowserThumbnailResultHasDisplayImage(existing);
+                const bool incomingHasDisplay = NLS::Editor::AssetBrowserThumbnailResultHasDisplayImage(thumbnail);
+                const bool existingCanonical = existing.presentationState == NLS::Editor::ThumbnailPresentationState::Ready && existing.previewQuality == NLS::Editor::ThumbnailPreviewQuality::Canonical;
+                const bool incomingCanonical = thumbnail.presentationState == NLS::Editor::ThumbnailPresentationState::Ready && thumbnail.previewQuality == NLS::Editor::ThumbnailPreviewQuality::Canonical;
+                const bool completesSamePresentation = NLS::Editor::AssetBrowserThumbnailResultCompletesSamePresentation(
+                    existing,
+                    thumbnail);
+                replaceThumbnailResult = !NLS::Editor::AssetBrowserThumbnailResultRegressesSamePresentation(
+                                             existing,
+                                             thumbnail)
+                                         && (!NLS::Editor::AssetBrowserThumbnailResultIsOlder(existing, thumbnail) || completesSamePresentation) && (!existingHasDisplay || incomingHasDisplay || completesSamePresentation) && (!existingCanonical || incomingCanonical);
+            }
+            if (replaceThumbnailResult)
+            {
+                if (foundThumbnail != m_thumbnailResultsByItemKey.end())
+                {
+                    foundThumbnail->second = NLS::Editor::PreserveAssetBrowserThumbnailRetainedImage(
+                        foundThumbnail->second,
+                        thumbnail);
+                }
+                else
+                {
+                    m_thumbnailResultsByItemKey.emplace(itemThumbnailKey, thumbnail);
+                }
+                // A disk hit becomes drawable only after the texture upload completes.
+                const bool needsUpload = thumbnail.status == AssetThumbnailServiceStatus::Fresh && !thumbnail.gpuTexture.IsValid() && !thumbnail.imagePath.empty();
+                if (!needsUpload || ResolveCachedThumbnailTextureHandle(thumbnail.imagePath, false, CachedThumbnailTextureColorSpace(thumbnail)).textureHandle)
                     MarkContentDirty();
-			}
-			if (thumbnail.status == NLS::Editor::AssetThumbnailServiceStatus::Fresh &&
-				!thumbnail.imagePath.empty())
-			{
-				const auto key = thumbnail.imagePath.lexically_normal().generic_string();
-				m_thumbnailTexturesFailedToLoad.erase(key);
-				QueueCachedThumbnailTextureLoad(
-					thumbnail.imagePath,
-					CachedThumbnailTextureColorSpace(thumbnail));
-			}
-			if (thumbnail.cacheEntry.has_value())
-			{
-				NLS::Editor::RegisterAssetBrowserThumbnailCacheKeyBinding(
-					m_thumbnailItemKeyByCacheKey,
-					thumbnail.cacheEntry->cacheKey,
-					itemThumbnailKey);
-			}
-		}
-	}
+            }
+            if (thumbnail.status == NLS::Editor::AssetThumbnailServiceStatus::Fresh && !thumbnail.imagePath.empty())
+            {
+                const auto key = thumbnail.imagePath.lexically_normal().generic_string();
+                m_thumbnailTexturesFailedToLoad.erase(key);
+                QueueCachedThumbnailTextureLoad(
+                    thumbnail.imagePath,
+                    CachedThumbnailTextureColorSpace(thumbnail));
+            }
+            if (thumbnail.cacheEntry.has_value())
+            {
+                NLS::Editor::RegisterAssetBrowserThumbnailCacheKeyBinding(
+                    m_thumbnailItemKeyByCacheKey,
+                    thumbnail.cacheEntry->cacheKey,
+                    itemThumbnailKey);
+            }
+        }
+    }
     if (processedThisFrame)
+    {
         RefreshVisibleThumbnailImagePaths();
+        StartQueuedCachedThumbnailTextureDecodes(kMaxAssetBrowserThumbnailTextureLoadsPerFrame);
+    }
     if (m_pendingThumbnailScopeOffset >= m_pendingThumbnailScopeItems.size())
     {
         m_pendingThumbnailScopeItems.clear();

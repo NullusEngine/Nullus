@@ -3010,18 +3010,22 @@ AssetBrowserThumbnailTextureFrameReleasePlan PlanAssetBrowserThumbnailTextureFul
 
 std::vector<AssetBrowserItem> SelectAssetBrowserThumbnailGenerationItems(
     const std::vector<AssetBrowserItem>& visibleItems,
-    const bool visibleItemsKnown)
+    const bool visibleItemsKnown,
+    const std::vector<AssetBrowserItem>& prefetchItems)
 {
     if (!visibleItemsKnown)
         return {};
 
     std::vector<AssetBrowserItem> items;
-    items.reserve(visibleItems.size());
+    items.reserve(visibleItems.size() + prefetchItems.size());
     std::unordered_set<std::string> selectedKeys;
-    for (const auto& item : visibleItems)
+    for (const auto* rows : {&visibleItems, &prefetchItems})
     {
-        if (CanGenerateAssetBrowserThumbnail(item) && selectedKeys.insert(BuildAssetBrowserThumbnailItemKey(item, 0u)).second)
-            items.push_back(item);
+        for (const auto& item : *rows)
+        {
+            if (CanGenerateAssetBrowserThumbnail(item) && selectedKeys.insert(BuildAssetBrowserThumbnailItemKey(item, 0u)).second)
+                items.push_back(item);
+        }
     }
     return items;
 }

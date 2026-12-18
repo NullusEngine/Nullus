@@ -1002,17 +1002,11 @@ bool AreCacheEntryPathsContainedCachedForRead(
     return contained;
 }
 
-struct LoadedThumbnailPack
-{
-    std::vector<AssetThumbnailPackEntry> entries;
-    std::vector<AssetThumbnailPackPresentation> presentations;
-};
-
 struct PackCacheEntry
 {
     std::filesystem::file_time_type lastWriteTime {};
     uintmax_t byteSize = 0u;
-    std::shared_ptr<const LoadedThumbnailPack> snapshot;
+    std::shared_ptr<const AssetThumbnailPackSnapshot> snapshot;
 };
 
 // Protected by MetadataCacheMutex. A slow disk read must not repopulate an
@@ -1057,7 +1051,7 @@ std::filesystem::path PackPathForRequest(const AssetThumbnailRequest& request)
     return NormalizePath(directory / (assetHash + ".info"));
 }
 
-std::shared_ptr<const LoadedThumbnailPack> LoadPackCached(const std::filesystem::path& path)
+std::shared_ptr<const AssetThumbnailPackSnapshot> LoadPackCached(const std::filesystem::path& path)
 {
     std::error_code sizeError;
     const auto byteSize = std::filesystem::file_size(path, sizeError);
@@ -1083,8 +1077,8 @@ std::shared_ptr<const LoadedThumbnailPack> LoadPackCached(const std::filesystem:
 #if defined(NLS_ENABLE_TEST_HOOKS)
     g_metadataFileLoadCountForTesting.fetch_add(1u, std::memory_order_relaxed);
 #endif
-    auto loaded = std::make_shared<LoadedThumbnailPack>();
-    if (!ReadAssetThumbnailPack(path, loaded->entries, loaded->presentations, false))
+    auto loaded = std::make_shared<AssetThumbnailPackSnapshot>();
+    if (!ReadAssetThumbnailPack(path, loaded->entries, loaded->presentations, false, &loaded->encodedMetadata))
         return {};
     {
         std::lock_guard<std::mutex> lock(MetadataCacheMutex());
@@ -1189,7 +1183,7 @@ struct ThumbnailPackMatch
     bool hasImage = false;
 };
 
-ThumbnailPackMatch FindThumbnailPackEntries(const LoadedThumbnailPack& pack, const std::string& cacheKey)
+ThumbnailPackMatch FindThumbnailPackEntries(const AssetThumbnailPackSnapshot& pack, const std::string& cacheKey)
 {
     ThumbnailPackMatch match;
     const auto failed = AssetThumbnailCacheStatusStorageToken(AssetThumbnailCacheStatus::Failed);
@@ -1969,7 +1963,7 @@ bool WriteAssetThumbnailCacheMetadataForEntry(
         metadata["imageHash"] = HashBytesForStorage(blob);
     }
 
-    LoadedThumbnailPack pack;
+    AssetThumbnailPackSnapshot pack;
     if (!ReadAssetThumbnailPackForUpdate(entry.metadataPath, pack.entries, pack.presentations))
         return false;
 
@@ -2144,7 +2138,7 @@ std::optional<AssetThumbnailPresentationIndex> ReadAssetThumbnailPresentationInd
 
     if (read.fromPack)
     {
-        LoadedThumbnailPack pack;
+        AssetThumbnailPackSnapshot pack;
         if (ReadAssetThumbnailPack(
                 PackPathForRequest(request), pack.entries, pack.presentations, true))
         {
@@ -2200,7 +2194,7 @@ bool CommitAssetThumbnailPresentationLocked(
     if (&candidateWriteMutex != &presentationWriteMutex)
         candidateWriteLock.lock();
 
-    LoadedThumbnailPack pack;
+    AssetThumbnailPackSnapshot pack;
     (void)ReadAssetThumbnailPack(packPath, pack.entries, pack.presentations, true);
 
     const auto freshToken =
@@ -2324,7 +2318,7 @@ bool DiscardUnreferencedAssetThumbnailCacheCandidate(
         return false;
     }
 
-    LoadedThumbnailPack pack;
+    AssetThumbnailPackSnapshot pack;
     if (ReadAssetThumbnailPack(packPath, pack.entries, pack.presentations, true))
     {
         const size_t before = pack.entries.size();
@@ -2409,7 +2403,7 @@ bool RemoveAssetThumbnailPresentation(const AssetThumbnailRequest& request)
     }
 
     bool removed = false;
-    LoadedThumbnailPack pack;
+    AssetThumbnailPackSnapshot pack;
     if (ReadAssetThumbnailPack(packPath, pack.entries, pack.presentations, true))
     {
         const size_t before = pack.entries.size();
@@ -2544,7 +2538,7 @@ size_t RemoveAssetThumbnailCachesForSourcePath(
     size_t packRemovedCount = 0u;
     for (const auto& removal : packRemovals)
     {
-        LoadedThumbnailPack pack;
+        AssetThumbnailPackSnapshot pack;
         if (!ReadAssetThumbnailPack(removal.path, pack.entries, pack.presentations, true))
             continue;
         const size_t before = pack.entries.size();
@@ -2865,7 +2859,14 @@ bool ReadAssetThumbnailPackEntryBlob(
     std::vector<uint8_t>& blobOut)
 {
     const auto fresh = AssetThumbnailCacheStatusStorageToken(AssetThumbnailCacheStatus::Fresh);
-    return ReadAssetThumbnailPackImage(packPath, cacheKey, fresh, blobOut);
+    const auto key = MetadataCacheKey(packPath);
+    std::shared_ptr<const AssetThumbnailPackSnapshot> snapshot;
+    {
+        std::lock_guard lock(MetadataCacheMutex());
+        if (const auto it = PackCache().find(key); it != PackCache().end())
+            snapshot = it->second.snapshot;
+    }
+    return ReadAssetThumbnailPackImage(packPath, cacheKey, fresh, blobOut, snapshot.get());
 }
 
 
@@ -3033,7 +3034,7 @@ AssetThumbnailDiskCachePruneResult PruneAssetThumbnailDiskCache(
     for (auto& [pathKey, removal] : packRemovalsByPath)
     {
         (void)pathKey;
-        LoadedThumbnailPack pack;
+        AssetThumbnailPackSnapshot pack;
         if (!ReadAssetThumbnailPack(removal.packPath, pack.entries, pack.presentations, true))
             continue;
         const size_t before = pack.entries.size();

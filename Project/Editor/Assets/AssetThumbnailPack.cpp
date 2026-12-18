@@ -34,6 +34,12 @@ constexpr size_t kPreviewFooterSize = 20u;
 constexpr size_t kInfoFooterSize = 20u;
 constexpr uint32_t kMaxImages = 4096u;
 constexpr uint32_t kFormatVersion = 2u;
+// Bound the extra memory retained by the metadata cache for packs with many sub-assets.
+constexpr size_t kMaxCachedMetadataBytes = 128u * 1024u;
+
+#if defined(NLS_ENABLE_TEST_HOOKS)
+thread_local size_t g_packParseCount = 0u;
+#endif
 
 uint64_t LocalIdForCacheKey(const std::string& cacheKey)
 {
@@ -139,6 +145,7 @@ struct PackImageRange
 struct PackDirectory
 {
     nlohmann::json metadata;
+    const AssetThumbnailPackSnapshot* matchingSnapshot = nullptr;
     std::unordered_map<int64_t, PackImageRange> images;
 };
 
@@ -155,7 +162,11 @@ bool ReadPackRange(std::istream& input, const uint64_t offset, const size_t size
     return true;
 }
 
-bool ReadPackDirectory(std::istream& input, PackDirectory& directory)
+bool ReadPackDirectory(
+    std::istream& input,
+    PackDirectory& directory,
+    const AssetThumbnailPackSnapshot* snapshot,
+    std::vector<uint8_t>* encodedMetadata)
 {
     if (!input.seekg(0, std::ios::end))
         return false;
@@ -197,6 +208,17 @@ bool ReadPackDirectory(std::istream& input, PackDirectory& directory)
 
     if (!ReadPackRange(input, infoStart, infoSize, bytes))
         return false;
+    // The size and write time can survive an atomic replacement. Only the open
+    // stream's own footer supplies ranges, even when the JSON is identical.
+    if (snapshot && snapshot->encodedMetadata == bytes)
+    {
+        directory.matchingSnapshot = snapshot;
+        return true;
+    }
+
+#if defined(NLS_ENABLE_TEST_HOOKS)
+    ++g_packParseCount;
+#endif
     auto& root = directory.metadata;
     root = nlohmann::json::parse(bytes.begin(), bytes.end(), nullptr, false);
     if (!root.is_object() || JsonUnsigned(root, "version") != kFormatVersion)
@@ -204,10 +226,57 @@ bool ReadPackDirectory(std::istream& input, PackDirectory& directory)
     const auto entries = root.find("entries");
     if (entries == root.end() || !entries->is_array())
         return false;
-    return std::all_of(entries->begin(), entries->end(), [](const auto& entry)
-                       { return entry.is_object(); });
+    if (!std::all_of(entries->begin(), entries->end(), [](const auto& entry)
+                     { return entry.is_object(); }))
+        return false;
+    if (encodedMetadata && bytes.size() <= kMaxCachedMetadataBytes)
+        *encodedMetadata = std::move(bytes);
+    return true;
+}
+
+bool ReadPackImage(
+    std::istream& input,
+    const std::string& cacheKey,
+    const std::string_view statusToken,
+    std::vector<uint8_t>& blob,
+    const AssetThumbnailPackSnapshot* snapshot)
+{
+    blob.clear();
+    PackDirectory directory;
+    if (!ReadPackDirectory(input, directory, snapshot, nullptr))
+        return false;
+    const auto image = directory.images.find(static_cast<int64_t>(LocalIdForCacheKey(cacheKey)));
+    if (image == directory.images.end())
+        return false;
+    if (const auto* cached = directory.matchingSnapshot)
+    {
+        const auto matches = [&](const auto& entry)
+        {
+            return entry.cacheKey == cacheKey && entry.statusToken == statusToken;
+        };
+        if (!std::any_of(cached->entries.begin(), cached->entries.end(), matches))
+            return false;
+    }
+    else
+    {
+        const auto& entries = directory.metadata.at("entries");
+        const auto matches = [&](const auto& item)
+        {
+            return JsonString(item, "cacheKey") == cacheKey && JsonString(item, "status") == statusToken;
+        };
+        if (!std::any_of(entries.begin(), entries.end(), matches))
+            return false;
+    }
+    return ReadPackRange(input, image->second.offset, image->second.size, blob);
 }
 } // namespace
+
+#if defined(NLS_ENABLE_TEST_HOOKS)
+size_t GetThumbnailPackParseCountForTesting()
+{
+    return g_packParseCount;
+}
+#endif
 
 bool ReadAssetThumbnailPackImage(
     std::istream& input,
@@ -215,32 +284,21 @@ bool ReadAssetThumbnailPackImage(
     const std::string_view statusToken,
     std::vector<uint8_t>& blob)
 {
-    blob.clear();
-    PackDirectory directory;
-    if (!ReadPackDirectory(input, directory))
-        return false;
-    const auto image = directory.images.find(static_cast<int64_t>(LocalIdForCacheKey(cacheKey)));
-    if (image == directory.images.end())
-        return false;
-    for (const auto& item : directory.metadata.at("entries"))
-    {
-        if (JsonString(item, "cacheKey") == cacheKey && JsonString(item, "status") == statusToken)
-            return ReadPackRange(input, image->second.offset, image->second.size, blob);
-    }
-    return false;
+    return ReadPackImage(input, cacheKey, statusToken, blob, nullptr);
 }
 
 bool ReadAssetThumbnailPackImage(
     const std::filesystem::path& path,
     const std::string& cacheKey,
     const std::string_view statusToken,
-    std::vector<uint8_t>& blob)
+    std::vector<uint8_t>& blob,
+    const AssetThumbnailPackSnapshot* snapshot)
 {
 #ifdef _WIN32
     const std::shared_lock lock(PackFileMutex(path));
 #endif
     std::ifstream input(path, std::ios::binary);
-    return ReadAssetThumbnailPackImage(input, cacheKey, statusToken, blob);
+    return ReadPackImage(input, cacheKey, statusToken, blob, snapshot);
 }
 
 namespace
@@ -256,8 +314,11 @@ bool ReadPackFile(
     const std::filesystem::path& path,
     std::vector<AssetThumbnailPackEntry>& entries,
     std::vector<AssetThumbnailPackPresentation>& presentations,
-    const PackReadMode mode)
+    const PackReadMode mode,
+    std::vector<uint8_t>* encodedMetadata = nullptr)
 {
+    if (encodedMetadata)
+        encodedMetadata->clear();
     entries.clear();
     presentations.clear();
 #ifdef _WIN32
@@ -270,7 +331,7 @@ bool ReadPackFile(
         return mode == PackReadMode::Update && !std::filesystem::exists(path, error) && !error;
     }
     PackDirectory directory;
-    if (!ReadPackDirectory(input, directory))
+    if (!ReadPackDirectory(input, directory, nullptr, encodedMetadata))
         return mode == PackReadMode::Update && !input.fail();
     const auto& root = directory.metadata;
     const auto entriesFound = root.find("entries");
@@ -349,9 +410,10 @@ bool ReadAssetThumbnailPack(
     const std::filesystem::path& path,
     std::vector<AssetThumbnailPackEntry>& entries,
     std::vector<AssetThumbnailPackPresentation>& presentations,
-    const bool loadBlobs)
+    const bool loadBlobs,
+    std::vector<uint8_t>* encodedMetadata)
 {
-    return ReadPackFile(path, entries, presentations, loadBlobs ? PackReadMode::Images : PackReadMode::Metadata);
+    return ReadPackFile(path, entries, presentations, loadBlobs ? PackReadMode::Images : PackReadMode::Metadata, encodedMetadata);
 }
 
 bool ReadAssetThumbnailPackForUpdate(

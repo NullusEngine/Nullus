@@ -56,17 +56,33 @@ struct AssetThumbnailPackPresentation
     uint64_t committedSessionId = 0u;
 };
 
+/// @brief Parsed records and the encoded metadata used to verify them against an open file.
+struct AssetThumbnailPackSnapshot
+{
+    std::vector<AssetThumbnailPackEntry> entries;
+    std::vector<AssetThumbnailPackPresentation> presentations;
+    std::vector<uint8_t> encodedMetadata;
+};
+
+#if defined(NLS_ENABLE_TEST_HOOKS)
+/// @brief Returns the number of directory parses on this thread.
+/// @return Number of attempted metadata JSON parses.
+size_t GetThumbnailPackParseCountForTesting();
+#endif
+
 /// @brief Reads a pack file footer.
 /// @param path Pack file to read.
 /// @param entries Receives entry records in stored order.
 /// @param presentations Receives presentation records.
 /// @param loadBlobs When true, each entry blob is filled from the pack.
+/// @param encodedMetadata Optional copy of the validated metadata for subsequent image reads.
 /// @return False when the file is missing or its format is invalid.
 bool ReadAssetThumbnailPack(
     const std::filesystem::path& path,
     std::vector<AssetThumbnailPackEntry>& entries,
     std::vector<AssetThumbnailPackPresentation>& presentations,
-    bool loadBlobs = false);
+    bool loadBlobs = false,
+    std::vector<uint8_t>* encodedMetadata = nullptr);
 
 /**
  * @brief Reads just the matching image from a seekable thumbnail pack.
@@ -88,13 +104,15 @@ bool ReadAssetThumbnailPackImage(
  * @param cacheKey Exact key of the image to extract.
  * @param statusToken Required stored status of the entry.
  * @param blob Receives the encoded image, or an empty vector on failure.
+ * @param snapshot Parsed pack records to reuse only if the encoded metadata matches.
  * @return True if the entry and its entire payload were found.
  */
 bool ReadAssetThumbnailPackImage(
     const std::filesystem::path& path,
     const std::string& cacheKey,
     std::string_view statusToken,
-    std::vector<uint8_t>& blob);
+    std::vector<uint8_t>& blob,
+    const AssetThumbnailPackSnapshot* snapshot = nullptr);
 
 /**
  * @brief Loads images and metadata for a serialized read-modify-write operation.

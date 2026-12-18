@@ -2466,6 +2466,52 @@ TEST(AssetThumbnailCacheTests, EvaluateCacheReusesUnchangedMetadataLoad)
     std::filesystem::remove_all(root);
 }
 
+TEST(AssetThumbnailCacheTests, SiblingPackImagesReuseParsedDirectoryAndCheckCurrentFile)
+{
+    using namespace NLS::Editor;
+    const auto root = MakeAssetThumbnailCacheRoot();
+    const auto request = MakeThumbnailRequest(root, "material:Stone");
+    const auto entry = ResolveAssetThumbnailCacheEntry(request);
+    ASSERT_TRUE(entry);
+    AssetThumbnailPackEntry first;
+    first.cacheKey = entry->cacheKey;
+    first.statusToken = "fresh";
+    first.blob = {1, 2, 3};
+    auto second = first;
+    second.cacheKey[0] = first.cacheKey[0] == 'a' ? 'b' : 'a';
+    second.blob = {4, 5};
+    const auto& path = entry->metadataPath;
+    ASSERT_TRUE(WriteAssetThumbnailPack(path, {first, second}, {}));
+    const auto modified = std::filesystem::last_write_time(path);
+    const auto size = std::filesystem::file_size(path);
+    ASSERT_EQ(EvaluateAssetThumbnailCache(request, AssetThumbnailCacheIntegrityMode::Fast).status, AssetThumbnailCacheStatus::Fresh);
+
+    const auto parses = GetThumbnailPackParseCountForTesting();
+    std::vector<uint8_t> image;
+    ASSERT_TRUE(ReadAssetThumbnailPackEntryBlob(path, second.cacheKey, image));
+    EXPECT_EQ(image, second.blob);
+    ASSERT_TRUE(ReadAssetThumbnailPackEntryBlob(path, first.cacheKey, image));
+    EXPECT_EQ(image, first.blob);
+    EXPECT_EQ(GetThumbnailPackParseCountForTesting(), parses);
+
+    first.blob = {6};
+    second.blob = {7, 8, 9, 10};
+    ASSERT_TRUE(WriteAssetThumbnailPack(path, {first, second}, {}));
+    std::filesystem::last_write_time(path, modified);
+    ASSERT_EQ(std::filesystem::file_size(path), size);
+    ASSERT_TRUE(ReadAssetThumbnailPackEntryBlob(path, second.cacheKey, image));
+    EXPECT_EQ(image, second.blob);
+    EXPECT_EQ(GetThumbnailPackParseCountForTesting(), parses);
+
+    second.statusToken = "stale";
+    ASSERT_TRUE(WriteAssetThumbnailPack(path, {first, second}, {}));
+    std::filesystem::last_write_time(path, modified);
+    ASSERT_EQ(std::filesystem::file_size(path), size);
+    EXPECT_FALSE(ReadAssetThumbnailPackEntryBlob(path, second.cacheKey, image));
+    EXPECT_TRUE(image.empty());
+    std::filesystem::remove_all(root);
+}
+
 TEST(AssetThumbnailCacheTests, FastEvaluateFreshImageSkipsMetadataJsonLoad)
 {
     using namespace NLS::Editor;
